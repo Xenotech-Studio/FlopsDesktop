@@ -1,0 +1,28 @@
+{
+  "name": "FlopsDesktop",
+  "version": "1.0.0",
+  "main": "main.js",
+  "license": "MIT",
+  "scripts": {
+    "start": "webpack serve --config config/webpack.config.js --mode development --open",
+    "electron": "electron .",
+    "dev": "concurrently \"yarn start\" \"wait-on http://localhost:3000 && electron .\""
+  },
+  "dependencies": {
+    "concurrently": "^9.2.1",
+    "electron": "^40.4.1",
+    "react": "^19.2.4",
+    "react-dom": "^19.2.4"
+  },
+  "devDependencies": {
+    "@babel/core": "^7.29.0",
+    "@babel/preset-env": "^7.29.0",
+    "@babel/preset-react": "^7.28.5",
+    "babel-loader": "^10.0.0",
+    "html-webpack-plugin": "^5.6.6",
+    "wait-on": "^9.0.4",
+    "webpack": "^5.105.2",
+    "webpack-cli": "^6.0.1",
+    "webpack-dev-server": "^5.2.3"
+  }
+}
