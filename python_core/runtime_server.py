@@ -1,0 +1,1316 @@
+#!/usr/bin/env python3
+"""Flops Desktop local runtime service.
+
+This runtime is the only component allowed to talk to remote Flops server
+for auth/chat flows. GUI and CLI must call this local API instead.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import re
+import shlex
+import socket
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, Generator, List, Optional, Tuple
+
+
+DEFAULT_REMOTE_BASE_URL = "http://flops.xenotech.studio/"
+DEFAULT_RUNTIME_HOST = "127.0.0.1"
+DEFAULT_RUNTIME_PORT = 18300
+SESSION_DIR = Path.home() / ".flops-desktop"
+SESSION_FILE = SESSION_DIR / "session.json"
+CONFIG_FILE = SESSION_DIR / "config.json"
+DEFAULT_WORKSPACE_ROOT = str(Path.home() / "Projects")
+
+
+class RuntimeErrorResponse(Exception):
+    """Raised when remote server returns an error response."""
+
+    def __init__(self, status_code: int, detail: str):
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+@dataclass
+class Session:
+    user_id: str
+    access_token: str
+    server_base_url: str
+    device_id: str
+
+    def to_dict(self) -> Dict[str, str]:
+        return {
+            "user_id": self.user_id,
+            "access_token": self.access_token,
+            "server_base_url": self.server_base_url,
+            "device_id": self.device_id,
+        }
+
+
+class SessionStore:
+    def __init__(self, session_file: Path):
+        self._file = session_file
+        self._lock = threading.Lock()
+
+    def load(self) -> Optional[Session]:
+        with self._lock:
+            if not self._file.exists():
+                return None
+            payload = json.loads(self._file.read_text(encoding="utf-8"))
+            return Session(
+                user_id=payload["user_id"],
+                access_token=payload["access_token"],
+                server_base_url=payload["server_base_url"],
+                device_id=payload.get("device_id", ""),
+            )
+
+    def save(self, session: Session) -> None:
+        with self._lock:
+            self._file.parent.mkdir(parents=True, exist_ok=True)
+            self._file.write_text(
+                json.dumps(session.to_dict(), ensure_ascii=True, indent=2),
+                encoding="utf-8",
+            )
+
+    def clear(self) -> None:
+        with self._lock:
+            if self._file.exists():
+                self._file.unlink()
+
+
+class AppConfigStore:
+    def __init__(self, config_file: Path):
+        self._file = config_file
+        self._lock = threading.Lock()
+
+    def load(self) -> Dict[str, Any]:
+        with self._lock:
+            if not self._file.exists():
+                payload = {
+                    "workspace_root": DEFAULT_WORKSPACE_ROOT,
+                    "device_id": f"dev_{uuid.uuid4().hex}",
+                    "device_name": f"{platform.system()}-{socket.gethostname()}",
+                }
+                self._file.parent.mkdir(parents=True, exist_ok=True)
+                self._file.write_text(json.dumps(payload, ensure_ascii=True, indent=2), encoding="utf-8")
+                return payload
+            payload = json.loads(self._file.read_text(encoding="utf-8"))
+            workspace_root = str(payload.get("workspace_root") or DEFAULT_WORKSPACE_ROOT)
+            device_id = str(payload.get("device_id") or "")
+            device_name = str(payload.get("device_name") or f"{platform.system()}-{socket.gethostname()}")
+            if not device_id:
+                device_id = f"dev_{uuid.uuid4().hex}"
+                payload["device_id"] = device_id
+                payload["device_name"] = device_name
+                payload["workspace_root"] = workspace_root
+                self._file.write_text(json.dumps(payload, ensure_ascii=True, indent=2), encoding="utf-8")
+            return {
+                "workspace_root": workspace_root,
+                "device_id": device_id,
+                "device_name": device_name,
+            }
+
+    def save(self, config: Dict[str, Any]) -> Dict[str, Any]:
+        current = self.load()
+        workspace_root = str(config.get("workspace_root") or DEFAULT_WORKSPACE_ROOT).strip()
+        if not workspace_root:
+            workspace_root = DEFAULT_WORKSPACE_ROOT
+        payload = {
+            "workspace_root": workspace_root,
+            "device_id": str(config.get("device_id") or current.get("device_id")),
+            "device_name": str(config.get("device_name") or current.get("device_name")),
+        }
+        with self._lock:
+            self._file.parent.mkdir(parents=True, exist_ok=True)
+            self._file.write_text(json.dumps(payload, ensure_ascii=True, indent=2), encoding="utf-8")
+        return payload
+
+
+def _parse_json_line(data_line: str) -> Optional[Dict[str, Any]]:
+    data_line = data_line.strip()
+    if not data_line:
+        return None
+    try:
+        return json.loads(data_line)
+    except json.JSONDecodeError:
+        return None
+
+
+def _extract_repo_url(text: str) -> Optional[str]:
+    http_match = re.search(r"https?://[^\s\"'>]+", text)
+    if http_match:
+        return http_match.group(0).rstrip(").,")
+    ssh_match = re.search(r"git@[^\s\"'>]+:[^\s\"'>]+", text)
+    if ssh_match:
+        return ssh_match.group(0).rstrip(").,")
+    return None
+
+
+def _repo_name_from_url(repo_url: str) -> str:
+    normalized = repo_url.strip().rstrip("/")
+    if normalized.endswith(".git"):
+        normalized = normalized[: -len(".git")]
+    if ":" in normalized and "://" not in normalized and normalized.startswith("git@"):
+        normalized = normalized.split(":")[-1]
+    name = normalized.split("/")[-1]
+    name = name.strip()
+    if not name:
+        raise RuntimeErrorResponse(400, "Cannot infer repository name from URL")
+    return name
+
+
+def _safe_read_text(path: Path, max_bytes: int = 200_000) -> str:
+    data = path.read_bytes()[:max_bytes]
+    return data.decode("utf-8", errors="ignore")
+
+
+def _collect_candidate_files(project_path: Path) -> List[Path]:
+    candidates: List[Path] = []
+    root_candidates = [
+        "README.md",
+        "README.MD",
+        "README",
+        "readme.md",
+        "Readme.md",
+        "CONTRIBUTING.md",
+        "docs/README.md",
+        "docs/readme.md",
+        "docs/getting-started.md",
+        "docs/quickstart.md",
+        "package.json",
+        "pyproject.toml",
+        "requirements.txt",
+        "Pipfile",
+        "Makefile",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+    ]
+    for rel in root_candidates:
+        p = project_path / rel
+        if p.exists() and p.is_file():
+            candidates.append(p)
+    return candidates
+
+
+def _extract_run_steps_from_text(text: str) -> List[str]:
+    patterns = [
+        r"\bnpm install\b",
+        r"\bnpm run dev\b",
+        r"\bnpm run start\b",
+        r"\bnpm start\b",
+        r"\bpnpm install\b",
+        r"\bpnpm dev\b",
+        r"\bpnpm start\b",
+        r"\byarn install\b",
+        r"\byarn dev\b",
+        r"\byarn start\b",
+        r"\bpip install -r requirements\.txt\b",
+        r"\bpip install\b",
+        r"\bpython -m venv\b",
+        r"\bpython3? [\w./-]+\.py\b",
+        r"\buvicorn [^\n`]+",
+        r"\bpoetry install\b",
+        r"\bpoetry run [^\n`]+",
+        r"\bmake\b",
+        r"\bdocker compose up\b",
+        r"\bdocker-compose up\b",
+        r"\bgo run [^\n`]+",
+    ]
+    steps: List[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        line = line.lstrip("-*0123456789. ").strip()
+        for pattern in patterns:
+            if re.search(pattern, line):
+                steps.append(line)
+                break
+    # Keep order but dedupe.
+    seen = set()
+    deduped = []
+    for step in steps:
+        key = step.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(step)
+    return deduped
+
+
+def _fallback_steps_by_files(project_path: Path) -> List[str]:
+    steps: List[str] = []
+    if (project_path / "package.json").exists():
+        steps.extend(["npm install", "npm run dev"])
+    if (project_path / "requirements.txt").exists():
+        steps.extend(["python -m venv .venv", "pip install -r requirements.txt"])
+    if (project_path / "pyproject.toml").exists():
+        steps.extend(["poetry install", "poetry run <entry-command>"])
+    if (project_path / "docker-compose.yml").exists() or (project_path / "docker-compose.yaml").exists():
+        steps.append("docker compose up")
+    if (project_path / "Makefile").exists():
+        steps.append("make")
+    # Deduplicate preserving order.
+    seen = set()
+    deduped = []
+    for item in steps:
+        if item not in seen:
+            seen.add(item)
+            deduped.append(item)
+    return deduped
+
+
+def _build_run_summary(project_path: Path) -> Dict[str, Any]:
+    candidates = _collect_candidate_files(project_path)
+    evidence_files = [str(path.relative_to(project_path)) for path in candidates]
+    extracted_steps: List[str] = []
+    for file_path in candidates:
+        try:
+            content = _safe_read_text(file_path)
+            extracted_steps.extend(_extract_run_steps_from_text(content))
+        except Exception:
+            continue
+
+    # Dedupe extracted steps keeping order.
+    seen = set()
+    run_steps = []
+    for step in extracted_steps:
+        key = step.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        run_steps.append(step)
+
+    if not run_steps:
+        run_steps = _fallback_steps_by_files(project_path)
+
+    confidence = "high" if run_steps and evidence_files else "low"
+    if run_steps and not evidence_files:
+        confidence = "medium"
+
+    notes = []
+    if not run_steps:
+        notes.append("未在 README/docs 中提取到明确运行命令，请手动查看项目文档。")
+    if not evidence_files:
+        notes.append("未找到常见文档或清单文件，推断信息有限。")
+
+    return {
+        "run_steps": run_steps,
+        "evidence_files": evidence_files,
+        "confidence": confidence,
+        "notes": notes,
+    }
+
+
+class RemoteFlopsClient:
+    def _request_json(
+        self,
+        *,
+        method: str,
+        base_url: str,
+        path: str,
+        payload: Optional[Dict[str, Any]] = None,
+        token: Optional[str] = None,
+        query: Optional[Dict[str, str]] = None,
+        extra_headers: Optional[Dict[str, str]] = None,
+        timeout: int = 90,
+    ) -> Any:
+        url = base_url.rstrip("/") + path
+        if query:
+            url += "?" + urllib.parse.urlencode(query)
+
+        data = None
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        if extra_headers:
+            headers.update(extra_headers)
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+
+        request = urllib.request.Request(url=url, data=data, headers=headers, method=method)
+
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                raw = response.read().decode("utf-8")
+                if not raw:
+                    return {}
+                return json.loads(raw)
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8") if exc.fp else ""
+            try:
+                parsed = json.loads(detail)
+                if isinstance(parsed, dict):
+                    detail = str(parsed.get("detail", detail))
+            except json.JSONDecodeError:
+                pass
+            raise RuntimeErrorResponse(exc.code, detail or "remote request failed") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeErrorResponse(502, f"Cannot connect to remote server: {exc}") from exc
+
+    def login(
+        self,
+        *,
+        base_url: str,
+        user_id: str,
+        password: str,
+        device_name: str,
+        device_id: str,
+    ) -> Dict[str, Any]:
+        return self._request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/login",
+            payload={"id": user_id, "password": password, "device_name": device_name, "device_id": device_id},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def validate(self, *, base_url: str, user_id: str, access_token: str) -> Dict[str, Any]:
+        return self._request_json(
+            method="GET",
+            base_url=base_url,
+            path="/api/validate_login",
+            query={"user_id": user_id, "access_token": access_token},
+        )
+
+    def create_conversation(self, *, base_url: str, access_token: str, device_id: str) -> Dict[str, Any]:
+        return self._request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/conversations",
+            token=access_token,
+            payload={},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def get_conversations(self, *, base_url: str, access_token: str, device_id: str) -> List[Dict[str, Any]]:
+        return self._request_json(
+            method="GET",
+            base_url=base_url,
+            path="/api/conversations",
+            token=access_token,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def register_executor(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        user_id: str,
+        device_id: str,
+        device_name: str,
+        workspace_root: str,
+        capabilities: List[str],
+    ) -> Dict[str, Any]:
+        return self._request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/local_executor/register",
+            token=access_token,
+            payload={
+                "user_id": user_id,
+                "device_id": device_id,
+                "device_name": device_name,
+                "workspace_root": workspace_root,
+                "capabilities": capabilities,
+            },
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def heartbeat_executor(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        user_id: str,
+        device_id: str,
+    ) -> Dict[str, Any]:
+        return self._request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/local_executor/heartbeat",
+            token=access_token,
+            payload={"user_id": user_id, "device_id": device_id},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def pull_executor_task(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        user_id: str,
+        device_id: str,
+    ) -> Dict[str, Any]:
+        return self._request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/local_executor/pull_task",
+            token=access_token,
+            payload={"user_id": user_id, "device_id": device_id},
+            extra_headers={"X-Flops-Device-Id": device_id},
+            timeout=20,
+        )
+
+    def submit_executor_task_result(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        user_id: str,
+        device_id: str,
+        task_id: str,
+        status: str,
+        result: Optional[Dict[str, Any]] = None,
+        error: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "user_id": user_id,
+            "device_id": device_id,
+            "task_id": task_id,
+            "status": status,
+        }
+        if status == "completed":
+            payload["result"] = result
+        else:
+            payload["error"] = error or "Local task failed"
+        return self._request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/local_executor/task_result",
+            token=access_token,
+            payload=payload,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def iter_chat_events(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        conversation_id: str,
+        message: str,
+        device_id: str,
+        timeout: int = 180,
+    ) -> Generator[Dict[str, Any], None, None]:
+        url = base_url.rstrip("/") + f"/api/conversations/{conversation_id}/chat"
+        payload = json.dumps({"message": message, "device_id": device_id}).encode("utf-8")
+        request = urllib.request.Request(
+            url=url,
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream",
+                "Authorization": f"Bearer {access_token}",
+                "X-Flops-Device-Id": device_id,
+            },
+            method="POST",
+        )
+
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                for raw in response:
+                    line = raw.decode("utf-8", errors="ignore").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    parsed = _parse_json_line(line[5:].strip())
+                    if parsed is None:
+                        continue
+                    yield parsed
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8") if exc.fp else ""
+            try:
+                parsed = json.loads(detail)
+                if isinstance(parsed, dict):
+                    detail = str(parsed.get("detail", detail))
+            except json.JSONDecodeError:
+                pass
+            raise RuntimeErrorResponse(exc.code, detail or "chat request failed") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeErrorResponse(502, f"Cannot connect to remote server: {exc}") from exc
+
+    def send_chat(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        conversation_id: str,
+        message: str,
+        device_id: str,
+        timeout: int = 180,
+    ) -> Dict[str, Any]:
+        content_parts: List[str] = []
+        events: List[Dict[str, Any]] = []
+        done = False
+
+        for event in self.iter_chat_events(
+            base_url=base_url,
+            access_token=access_token,
+            conversation_id=conversation_id,
+            message=message,
+            device_id=device_id,
+            timeout=timeout,
+        ):
+            events.append(event)
+            if event.get("error"):
+                raise RuntimeErrorResponse(502, str(event["error"]))
+            chunk = event.get("content")
+            if chunk:
+                content_parts.append(chunk)
+            if event.get("done") is True:
+                done = True
+                break
+
+        return {
+            "conversation_id": conversation_id,
+            "assistant_message": "".join(content_parts).strip(),
+            "done": done,
+            "events": events,
+        }
+
+    def cancel_conversation(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        conversation_id: str,
+        device_id: str,
+    ) -> Dict[str, Any]:
+        return self._request_json(
+            method="POST",
+            base_url=base_url,
+            path=f"/api/conversations/{conversation_id}/cancel",
+            token=access_token,
+            payload={"device_id": device_id},
+            extra_headers={"X-Flops-Device-Id": device_id},
+            timeout=15,
+        )
+
+
+class RuntimeService:
+    def __init__(self, store: SessionStore, config_store: AppConfigStore):
+        self.store = store
+        self.config_store = config_store
+        self.remote = RemoteFlopsClient()
+        self._executor_state: Dict[str, Any] = {
+            "registered": False,
+            "last_success_at": None,
+            "last_attempt_at": None,
+            "last_error": None,
+        }
+        self._executor_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._executor_thread: Optional[threading.Thread] = None
+        self._cancel_all_event = threading.Event()
+        self._active_process_lock = threading.Lock()
+        self._active_process: Optional[subprocess.Popen] = None
+
+    def _load_session_or_raise(self) -> Session:
+        session = self.store.load()
+        if not session:
+            raise RuntimeErrorResponse(401, "Not logged in")
+        if not session.device_id:
+            config = self.config_store.load()
+            session.device_id = config["device_id"]
+            self.store.save(session)
+        return session
+
+    def _device_info(self) -> Dict[str, str]:
+        cfg = self.config_store.load()
+        return {
+            "device_id": cfg["device_id"],
+            "device_name": cfg["device_name"],
+            "workspace_root": cfg["workspace_root"],
+        }
+
+    def login(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        user_id = (payload.get("user_id") or "").strip()
+        password = (payload.get("password") or "").strip()
+        server_base_url = (payload.get("server_base_url") or DEFAULT_REMOTE_BASE_URL).strip()
+        config = self.config_store.load()
+        device_name = str(payload.get("device_name") or config["device_name"]).strip()
+        device_id = config["device_id"]
+
+        if not user_id or not password:
+            raise RuntimeErrorResponse(400, "user_id and password are required")
+
+        result = self.remote.login(
+            base_url=server_base_url,
+            user_id=user_id,
+            password=password,
+            device_name=device_name,
+            device_id=device_id,
+        )
+        access_token = result.get("access_token")
+        if not access_token:
+            raise RuntimeErrorResponse(502, "Remote login response missing access_token")
+
+        session = Session(
+            user_id=user_id,
+            access_token=access_token,
+            server_base_url=server_base_url,
+            device_id=device_id,
+        )
+        self.store.save(session)
+        self._touch_executor_presence(force_register=True)
+
+        user_info = result.get("user", {})
+        if isinstance(user_info, dict):
+            user_info.pop("password", None)
+
+        return {
+            "ok": True,
+            "message": "Login successful",
+            "session": session.to_dict(),
+            "user": user_info,
+            "device": {"device_id": device_id, "device_name": device_name},
+        }
+
+    def logout(self) -> Dict[str, Any]:
+        self.store.clear()
+        return {"ok": True, "message": "Local session cleared"}
+
+    def session(self) -> Dict[str, Any]:
+        session = self.store.load()
+        if not session:
+            return {"ok": False, "session": None}
+        if not session.device_id:
+            cfg = self.config_store.load()
+            session.device_id = cfg["device_id"]
+            self.store.save(session)
+        return {"ok": True, "session": session.to_dict()}
+
+    def validate(self) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        result = self.remote.validate(
+            base_url=session.server_base_url,
+            user_id=session.user_id,
+            access_token=session.access_token,
+        )
+        user_info = result.get("user", {})
+        if isinstance(user_info, dict):
+            user_info.pop("password", None)
+        return {"ok": True, "message": result.get("message", "Validated"), "user": user_info}
+
+    def start_conversation(self) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        created = self.remote.create_conversation(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+        )
+        return {"ok": True, "conversation": created}
+
+    def list_conversations(self) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        conversations = self.remote.get_conversations(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+        )
+        return {"ok": True, "conversations": conversations}
+
+    def send_chat(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        self._cancel_all_event.clear()
+        session = self._load_session_or_raise()
+        message = (payload.get("message") or "").strip()
+        conversation_id = (payload.get("conversation_id") or "").strip()
+        if not message:
+            raise RuntimeErrorResponse(400, "message is required")
+
+        if not conversation_id:
+            created = self.remote.create_conversation(
+                base_url=session.server_base_url,
+                access_token=session.access_token,
+                device_id=session.device_id,
+            )
+            conversation_id = created.get("id", "")
+            if not conversation_id:
+                raise RuntimeErrorResponse(502, "Failed to create conversation")
+
+        chat_result = self.remote.send_chat(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            conversation_id=conversation_id,
+            message=message,
+            device_id=session.device_id,
+        )
+        return {"ok": True, **chat_result}
+
+    def cancel_chat(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        conversation_id = str(payload.get("conversation_id") or "").strip()
+        if not conversation_id:
+            raise RuntimeErrorResponse(400, "conversation_id is required")
+
+        # Stop local execution asap.
+        self._cancel_all_event.set()
+        with self._active_process_lock:
+            proc = self._active_process
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+        try:
+            cloud_result = self.remote.cancel_conversation(
+                base_url=session.server_base_url,
+                access_token=session.access_token,
+                conversation_id=conversation_id,
+                device_id=session.device_id,
+            )
+        except RuntimeErrorResponse as exc:
+            return {
+                "ok": True,
+                "message": "Local run stopped (cloud cancel endpoint unavailable)",
+                "local_stopped": True,
+                "cloud_cancelled": False,
+                "cloud_error": f"{exc.status_code}: {exc.detail}",
+            }
+
+        return {"ok": True, "message": "Cancel signal sent", "cloud": cloud_result}
+
+    def runtime_info(self) -> Dict[str, Any]:
+        device = self._device_info()
+        with self._executor_lock:
+            state = dict(self._executor_state)
+        session = self.store.load()
+        return {
+            "ok": True,
+            "device": device,
+            "has_session": session is not None,
+            "executor": state,
+        }
+
+    def get_executor_config(self) -> Dict[str, Any]:
+        config = self.config_store.load()
+        return {"ok": True, "config": config}
+
+    def set_executor_config(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        workspace_root = str(payload.get("workspace_root") or "").strip()
+        if not workspace_root:
+            raise RuntimeErrorResponse(400, "workspace_root is required")
+        expanded = str(Path(os.path.expanduser(workspace_root)).resolve())
+        saved = self.config_store.save({"workspace_root": expanded})
+        return {"ok": True, "config": saved}
+
+    def _workspace_root(self) -> Path:
+        config = self.config_store.load()
+        workspace_root = Path(os.path.expanduser(config["workspace_root"])).resolve()
+        workspace_root.mkdir(parents=True, exist_ok=True)
+        return workspace_root
+
+    def _resolve_workspace_path(self, raw_path: str) -> Path:
+        workspace_root = self._workspace_root()
+        if not raw_path.strip():
+            resolved = workspace_root
+        else:
+            candidate = Path(os.path.expanduser(raw_path))
+            if not candidate.is_absolute():
+                candidate = workspace_root / candidate
+            resolved = candidate.resolve()
+        if resolved != workspace_root and workspace_root not in resolved.parents:
+            raise RuntimeErrorResponse(403, "Path is outside workspace root")
+        return resolved
+
+    def exec_workspace_command(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        self._cancel_all_event.clear()
+        command = str(payload.get("command") or "").strip()
+        if not command:
+            raise RuntimeErrorResponse(400, "command is required")
+        cwd_input = str(payload.get("cwd") or "").strip()
+        timeout_seconds = int(payload.get("timeout_seconds") or 120)
+        timeout_seconds = max(1, min(timeout_seconds, 600))
+
+        try:
+            argv = shlex.split(command)
+        except ValueError as exc:
+            raise RuntimeErrorResponse(400, f"Invalid command format: {exc}") from exc
+        if not argv:
+            raise RuntimeErrorResponse(400, "command is empty")
+
+        allowed_commands = {
+            "git",
+            "ls",
+            "pwd",
+            "cat",
+            "head",
+            "tail",
+            "python",
+            "python3",
+            "node",
+            "npm",
+            "pnpm",
+            "yarn",
+            "pip",
+            "pip3",
+            "poetry",
+            "make",
+            "docker",
+            "docker-compose",
+            "uvicorn",
+        }
+        executable = Path(argv[0]).name
+        if executable not in allowed_commands:
+            raise RuntimeErrorResponse(403, f"Command '{executable}' is not allowed")
+
+        cwd_path = self._resolve_workspace_path(cwd_input)
+        proc: Optional[subprocess.Popen] = None
+        stdout_chunks: List[str] = []
+        stderr_chunks: List[str] = []
+        start_time = time.time()
+        try:
+            proc = subprocess.Popen(  # noqa: S603
+                argv,
+                cwd=str(cwd_path),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            with self._active_process_lock:
+                self._active_process = proc
+
+            while True:
+                if self._cancel_all_event.is_set():
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    raise RuntimeErrorResponse(499, "Command cancelled by user")
+
+                if (time.time() - start_time) > timeout_seconds:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    raise RuntimeErrorResponse(504, f"Command timed out after {timeout_seconds}s")
+
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.1)
+
+            out, err = proc.communicate(timeout=5)
+            if out:
+                stdout_chunks.append(out)
+            if err:
+                stderr_chunks.append(err)
+        except FileNotFoundError as exc:
+            raise RuntimeErrorResponse(500, f"Command not found: {executable}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeErrorResponse(504, f"Command timed out after {timeout_seconds}s") from exc
+        finally:
+            with self._active_process_lock:
+                self._active_process = None
+
+        return {
+            "ok": True,
+            "command": command,
+            "argv": argv,
+            "cwd": str(cwd_path),
+            "exit_code": int(proc.returncode if proc is not None and proc.returncode is not None else 1),
+            "stdout": ("".join(stdout_chunks) or "")[-12000:],
+            "stderr": ("".join(stderr_chunks) or "")[-12000:],
+        }
+
+    def list_workspace_files(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        path_input = str(payload.get("path") or "").strip()
+        max_depth = int(payload.get("max_depth") or 2)
+        max_depth = max(0, min(max_depth, 6))
+
+        base_path = self._resolve_workspace_path(path_input)
+        if not base_path.exists():
+            raise RuntimeErrorResponse(404, "Path does not exist")
+        if not base_path.is_dir():
+            raise RuntimeErrorResponse(400, "Path is not a directory")
+
+        entries: List[Dict[str, Any]] = []
+        base_depth = len(base_path.parts)
+        for root, dirs, files in os.walk(base_path):
+            current = Path(root)
+            depth = len(current.parts) - base_depth
+            if depth > max_depth:
+                dirs[:] = []
+                continue
+
+            dirs[:] = [d for d in dirs if not d.startswith(".git")]
+            for d in dirs:
+                p = current / d
+                entries.append(
+                    {"path": str(p.relative_to(base_path)), "type": "dir", "depth": depth + 1}
+                )
+            for f in files:
+                p = current / f
+                entries.append(
+                    {"path": str(p.relative_to(base_path)), "type": "file", "depth": depth + 1}
+                )
+            if len(entries) >= 1200:
+                break
+
+        return {"ok": True, "base_path": str(base_path), "entries": entries[:1200]}
+
+    def read_workspace_text(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        path_input = str(payload.get("path") or "").strip()
+        if not path_input:
+            raise RuntimeErrorResponse(400, "path is required")
+        max_bytes = int(payload.get("max_bytes") or 200000)
+        max_bytes = max(1000, min(max_bytes, 500000))
+
+        target_path = self._resolve_workspace_path(path_input)
+        if not target_path.exists():
+            raise RuntimeErrorResponse(404, "File does not exist")
+        if not target_path.is_file():
+            raise RuntimeErrorResponse(400, "Path is not a file")
+
+        try:
+            content = _safe_read_text(target_path, max_bytes=max_bytes)
+        except Exception as exc:
+            raise RuntimeErrorResponse(500, f"Failed to read file: {exc}") from exc
+
+        return {
+            "ok": True,
+            "path": str(target_path),
+            "content": content,
+            "truncated": target_path.stat().st_size > max_bytes,
+        }
+
+    def detect_project_run_summary(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        project_path_input = str(payload.get("project_path") or "").strip()
+        if not project_path_input:
+            raise RuntimeErrorResponse(400, "project_path is required")
+        project_path = self._resolve_workspace_path(project_path_input)
+        if not project_path.exists() or not project_path.is_dir():
+            raise RuntimeErrorResponse(404, "project_path does not exist or is not directory")
+
+        summary = _build_run_summary(project_path)
+        return {"ok": True, "project_path": str(project_path), "run_summary": summary}
+
+    def prepare_chat_stream(
+        self, payload: Dict[str, Any]
+    ) -> Tuple[Session, str, Generator[Dict[str, Any], None, None]]:
+        session = self._load_session_or_raise()
+        message = (payload.get("message") or "").strip()
+        conversation_id = (payload.get("conversation_id") or "").strip()
+        if not message:
+            raise RuntimeErrorResponse(400, "message is required")
+
+        if not conversation_id:
+            created = self.remote.create_conversation(
+                base_url=session.server_base_url,
+                access_token=session.access_token,
+                device_id=session.device_id,
+            )
+            conversation_id = created.get("id", "")
+            if not conversation_id:
+                raise RuntimeErrorResponse(502, "Failed to create conversation")
+
+        event_iter = self.remote.iter_chat_events(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            conversation_id=conversation_id,
+            message=message,
+            device_id=session.device_id,
+        )
+        return session, conversation_id, event_iter
+
+    def _touch_executor_presence(self, force_register: bool = False) -> None:
+        session = self.store.load()
+        if not session:
+            return
+        device = self._device_info()
+        capabilities = [
+            "executor.command.exec",
+            "executor.files.list",
+            "executor.files.read",
+            "executor.project.run_summary",
+        ]
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with self._executor_lock:
+            registered = bool(self._executor_state.get("registered"))
+            self._executor_state["last_attempt_at"] = now
+        try:
+            if force_register or not registered:
+                self.remote.register_executor(
+                    base_url=session.server_base_url,
+                    access_token=session.access_token,
+                    user_id=session.user_id,
+                    device_id=device["device_id"],
+                    device_name=device["device_name"],
+                    workspace_root=device["workspace_root"],
+                    capabilities=capabilities,
+                )
+            else:
+                self.remote.heartbeat_executor(
+                    base_url=session.server_base_url,
+                    access_token=session.access_token,
+                    user_id=session.user_id,
+                    device_id=device["device_id"],
+                )
+            with self._executor_lock:
+                self._executor_state["registered"] = True
+                self._executor_state["last_success_at"] = now
+                self._executor_state["last_error"] = None
+        except RuntimeErrorResponse as exc:
+            with self._executor_lock:
+                self._executor_state["registered"] = False
+                self._executor_state["last_error"] = f"{exc.status_code}: {exc.detail}"
+
+    def _run_local_tool_task(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        if tool_name == "local_exec_command":
+            return self.exec_workspace_command(arguments)
+        if tool_name == "local_list_files":
+            return self.list_workspace_files(arguments)
+        if tool_name == "local_read_file":
+            return self.read_workspace_text(arguments)
+        if tool_name == "local_detect_run_summary":
+            return self.detect_project_run_summary(arguments)
+        raise RuntimeErrorResponse(400, f"Unknown local tool: {tool_name}")
+
+    def _pull_and_execute_one_remote_task(self) -> None:
+        session = self.store.load()
+        if not session:
+            return
+        device = self._device_info()
+        try:
+            pulled = self.remote.pull_executor_task(
+                base_url=session.server_base_url,
+                access_token=session.access_token,
+                user_id=session.user_id,
+                device_id=device["device_id"],
+            )
+        except RuntimeErrorResponse as exc:
+            # Cloud may not support task APIs yet; keep silent but observable.
+            with self._executor_lock:
+                self._executor_state["last_error"] = f"{exc.status_code}: {exc.detail}"
+            return
+
+        task = pulled.get("task") if isinstance(pulled, dict) else None
+        if not task:
+            return
+
+        task_id = str(task.get("task_id") or "")
+        tool_name = str(task.get("tool_name") or "")
+        arguments = task.get("arguments")
+        if not isinstance(arguments, dict):
+            arguments = {}
+
+        try:
+            result = self._run_local_tool_task(tool_name, arguments)
+            self.remote.submit_executor_task_result(
+                base_url=session.server_base_url,
+                access_token=session.access_token,
+                user_id=session.user_id,
+                device_id=device["device_id"],
+                task_id=task_id,
+                status="completed",
+                result=result,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.remote.submit_executor_task_result(
+                base_url=session.server_base_url,
+                access_token=session.access_token,
+                user_id=session.user_id,
+                device_id=device["device_id"],
+                task_id=task_id,
+                status="failed",
+                error=str(exc),
+            )
+
+    def start_executor_presence_loop(self) -> None:
+        if self._executor_thread and self._executor_thread.is_alive():
+            return
+
+        def _loop() -> None:
+            # Keep trying; cloud may not support endpoints yet.
+            while not self._stop_event.is_set():
+                try:
+                    self._touch_executor_presence(force_register=False)
+                    # Process at most one remote task per cycle.
+                    self._pull_and_execute_one_remote_task()
+                except Exception:
+                    pass
+                self._stop_event.wait(2)
+
+        self._executor_thread = threading.Thread(target=_loop, name="executor-presence", daemon=True)
+        self._executor_thread.start()
+
+    def stop_executor_presence_loop(self) -> None:
+        self._stop_event.set()
+
+
+def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: Dict[str, Any]) -> None:
+    data = json.dumps(payload, ensure_ascii=True).encode("utf-8")
+    handler.send_response(status)
+    _set_cors_headers(handler)
+    handler.send_header("Content-Type", "application/json; charset=utf-8")
+    handler.send_header("Content-Length", str(len(data)))
+    handler.end_headers()
+    handler.wfile.write(data)
+
+
+def _set_cors_headers(handler: BaseHTTPRequestHandler) -> None:
+    handler.send_header("Access-Control-Allow-Origin", "*")
+    handler.send_header("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
+    handler.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+
+
+def build_handler(service: RuntimeService):
+    class RuntimeHandler(BaseHTTPRequestHandler):
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self.send_response(204)
+            _set_cors_headers(self)
+            self.end_headers()
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = urllib.parse.urlparse(self.path).path
+            try:
+                if path == "/health":
+                    _json_response(self, 200, {"ok": True})
+                    return
+                if path == "/v1/auth/session":
+                    _json_response(self, 200, service.session())
+                    return
+                if path == "/v1/auth/validate":
+                    _json_response(self, 200, service.validate())
+                    return
+                if path == "/v1/chat/conversations":
+                    _json_response(self, 200, service.list_conversations())
+                    return
+                if path == "/v1/runtime/info":
+                    _json_response(self, 200, service.runtime_info())
+                    return
+                if path == "/v1/executor/config":
+                    _json_response(self, 200, service.get_executor_config())
+                    return
+                _json_response(self, 404, {"ok": False, "error": "Not found"})
+            except RuntimeErrorResponse as exc:
+                _json_response(self, exc.status_code, {"ok": False, "error": exc.detail})
+            except Exception as exc:  # pragma: no cover
+                _json_response(self, 500, {"ok": False, "error": str(exc)})
+
+        def do_POST(self) -> None:  # noqa: N802
+            path = urllib.parse.urlparse(self.path).path
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                payload = json.loads(body.decode("utf-8")) if body else {}
+            except json.JSONDecodeError:
+                _json_response(self, 400, {"ok": False, "error": "Invalid JSON payload"})
+                return
+
+            try:
+                if path == "/v1/chat/stream":
+                    _session, conversation_id, event_iter = service.prepare_chat_stream(payload)
+                    self.send_response(200)
+                    _set_cors_headers(self)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+
+                    start_event = {"type": "conversation", "conversation_id": conversation_id, "ok": True}
+                    try:
+                        self.wfile.write(f"data: {json.dumps(start_event, ensure_ascii=True)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
+
+                    for event in event_iter:
+                        if event.get("error"):
+                            raise RuntimeErrorResponse(502, str(event["error"]))
+                        payload_event = {"conversation_id": conversation_id, **event}
+                        try:
+                            self.wfile.write(
+                                f"data: {json.dumps(payload_event, ensure_ascii=True)}\n\n".encode("utf-8")
+                            )
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError):
+                            return
+                        if event.get("done") is True:
+                            break
+
+                    return
+                if path == "/v1/auth/login":
+                    _json_response(self, 200, service.login(payload))
+                    return
+                if path == "/v1/auth/logout":
+                    _json_response(self, 200, service.logout())
+                    return
+                if path == "/v1/chat/start":
+                    _json_response(self, 200, service.start_conversation())
+                    return
+                if path == "/v1/chat/send":
+                    _json_response(self, 200, service.send_chat(payload))
+                    return
+                if path == "/v1/chat/cancel":
+                    _json_response(self, 200, service.cancel_chat(payload))
+                    return
+                if path == "/v1/executor/config":
+                    _json_response(self, 200, service.set_executor_config(payload))
+                    return
+                if path == "/v1/executor/command":
+                    _json_response(self, 200, service.exec_workspace_command(payload))
+                    return
+                if path == "/v1/executor/files/list":
+                    _json_response(self, 200, service.list_workspace_files(payload))
+                    return
+                if path == "/v1/executor/files/read":
+                    _json_response(self, 200, service.read_workspace_text(payload))
+                    return
+                if path == "/v1/executor/project/run-summary":
+                    _json_response(self, 200, service.detect_project_run_summary(payload))
+                    return
+                _json_response(self, 404, {"ok": False, "error": "Not found"})
+            except RuntimeErrorResponse as exc:
+                _json_response(self, exc.status_code, {"ok": False, "error": exc.detail})
+            except Exception as exc:  # pragma: no cover
+                if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+                    return
+                _json_response(self, 500, {"ok": False, "error": str(exc)})
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A003
+            # Keep runtime quiet for GUI/CLI usage.
+            return
+
+    return RuntimeHandler
+
+
+def run_server(host: str, port: int) -> None:
+    service = RuntimeService(store=SessionStore(SESSION_FILE), config_store=AppConfigStore(CONFIG_FILE))
+    service.start_executor_presence_loop()
+    server = ThreadingHTTPServer((host, port), build_handler(service))
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        service.stop_executor_presence_loop()
+        server.server_close()
+
+
+def parse_args() -> Tuple[str, int]:
+    parser = argparse.ArgumentParser(description="Run Flops local runtime service")
+    parser.add_argument("--host", default=DEFAULT_RUNTIME_HOST)
+    parser.add_argument("--port", default=DEFAULT_RUNTIME_PORT, type=int)
+    args = parser.parse_args()
+    return args.host, args.port
+
+
+if __name__ == "__main__":
+    host_arg, port_arg = parse_args()
+    run_server(host_arg, port_arg)

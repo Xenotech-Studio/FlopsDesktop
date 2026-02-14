@@ -2,11 +2,15 @@
   "name": "FlopsDesktop",
   "version": "1.0.0",
   "main": "main.js",
+  "bin": {
+    "flops": "./cli/flops.js"
+  },
   "license": "MIT",
   "scripts": {
-    "start": "webpack serve --config config/webpack.config.js --mode development --open",
+    "start": "webpack serve --config config/webpack.config.js --mode development",
     "electron": "electron .",
-    "dev": "concurrently \"yarn start\" \"wait-on http://localhost:3000 && electron .\""
+    "dev": "concurrently \"yarn start\" \"wait-on http://localhost:3000 && electron .\"",
+    "cli": "node ./cli/flops.js"
   },
   "dependencies": {
     "concurrently": "^9.2.1",
