@@ -124,6 +124,19 @@ function registerIpcHandlers() {
       body: JSON.stringify(payload || {}),
     }),
   );
+  ipcMain.handle("core:chat:safetyDecision", async (_event, payload) =>
+    requestRuntime("/v1/chat/safety/decision", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+  );
+  ipcMain.handle("core:model:getConfig", async () => requestRuntime("/v1/models/config"));
+  ipcMain.handle("core:model:set", async (_event, payload) =>
+    requestRuntime("/v1/models/select", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+  );
 
   ipcMain.handle("core:executor:getConfig", async () => requestRuntime("/v1/executor/config"));
   ipcMain.handle("core:executor:setConfig", async (_event, payload) =>

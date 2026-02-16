@@ -34,6 +34,88 @@ SESSION_DIR = Path.home() / ".flops-desktop"
 SESSION_FILE = SESSION_DIR / "session.json"
 CONFIG_FILE = SESSION_DIR / "config.json"
 DEFAULT_WORKSPACE_ROOT = str(Path.home() / "Projects")
+DEFAULT_ALLOWED_COMMANDS = [
+    "git",
+    "ls",
+    "pwd",
+    "cat",
+    "head",
+    "tail",
+    "rm",
+    "rmdir",
+    "mv",
+    "cp",
+    "mkdir",
+    "touch",
+    "chmod",
+    "chown",
+    "find",
+    "xargs",
+    "sed",
+    "awk",
+    "grep",
+    "python",
+    "python3",
+    "node",
+    "npm",
+    "pnpm",
+    "yarn",
+    "pip",
+    "pip3",
+    "poetry",
+    "make",
+    "docker",
+    "docker-compose",
+    "uvicorn",
+]
+DEFAULT_SENSITIVE_COMMAND_RULES = [
+    {"id": "rm_delete", "pattern": r"\brm\b", "label": "Delete files (rm)", "risk": "high"},
+    {"id": "rmdir_delete", "pattern": r"\brmdir\b", "label": "Delete directories (rmdir)", "risk": "high"},
+    {"id": "move_overwrite", "pattern": r"\bmv\b", "label": "Move or overwrite files (mv)", "risk": "medium"},
+    {"id": "chmod_perm", "pattern": r"\bchmod\b", "label": "Change permissions (chmod)", "risk": "medium"},
+    {"id": "chown_owner", "pattern": r"\bchown\b", "label": "Change ownership (chown)", "risk": "medium"},
+    {"id": "git_hard_reset", "pattern": r"\bgit\s+reset\s+--hard\b", "label": "Git hard reset", "risk": "high"},
+    {"id": "git_clean_force", "pattern": r"\bgit\s+clean\b.*\b-f\b", "label": "Git force clean", "risk": "high"},
+    {"id": "disk_dd", "pattern": r"\bdd\b", "label": "Raw disk write (dd)", "risk": "high"},
+    {"id": "mkfs_format", "pattern": r"\bmkfs\b", "label": "Filesystem format (mkfs)", "risk": "high"},
+    {"id": "kill_process", "pattern": r"\b(kill|pkill|killall)\b", "label": "Kill process", "risk": "medium"},
+    {"id": "sudo_privilege", "pattern": r"\bsudo\b", "label": "Privilege escalation (sudo)", "risk": "high"},
+    {"id": "pipe_shell", "pattern": r"\|\s*(bash|sh|zsh)\b", "label": "Pipe directly into shell", "risk": "high"},
+]
+
+
+def _normalize_allowed_commands(raw_value: Any) -> List[str]:
+    if isinstance(raw_value, list):
+        source = [str(item).strip() for item in raw_value]
+    else:
+        source = []
+    result: List[str] = []
+    for cmd in source:
+        if cmd and cmd not in result:
+            result.append(cmd)
+    if not result:
+        result = list(DEFAULT_ALLOWED_COMMANDS)
+    return result
+
+
+def _normalize_sensitive_rules(raw_value: Any) -> List[Dict[str, str]]:
+    result: List[Dict[str, str]] = []
+    if isinstance(raw_value, list):
+        for item in raw_value:
+            if not isinstance(item, dict):
+                continue
+            rid = str(item.get("id") or "").strip()
+            pattern = str(item.get("pattern") or "").strip()
+            label = str(item.get("label") or rid or pattern).strip()
+            risk = str(item.get("risk") or "medium").strip().lower()
+            if not rid or not pattern:
+                continue
+            if risk not in ["low", "medium", "high"]:
+                risk = "medium"
+            result.append({"id": rid, "pattern": pattern, "label": label, "risk": risk})
+    if not result:
+        result = [dict(item) for item in DEFAULT_SENSITIVE_COMMAND_RULES]
+    return result
 
 
 class RuntimeErrorResponse(Exception):
@@ -104,6 +186,8 @@ class AppConfigStore:
                     "workspace_root": DEFAULT_WORKSPACE_ROOT,
                     "device_id": f"dev_{uuid.uuid4().hex}",
                     "device_name": f"{platform.system()}-{socket.gethostname()}",
+                    "allowed_commands": list(DEFAULT_ALLOWED_COMMANDS),
+                    "sensitive_command_rules": [dict(item) for item in DEFAULT_SENSITIVE_COMMAND_RULES],
                 }
                 self._file.parent.mkdir(parents=True, exist_ok=True)
                 self._file.write_text(json.dumps(payload, ensure_ascii=True, indent=2), encoding="utf-8")
@@ -112,16 +196,22 @@ class AppConfigStore:
             workspace_root = str(payload.get("workspace_root") or DEFAULT_WORKSPACE_ROOT)
             device_id = str(payload.get("device_id") or "")
             device_name = str(payload.get("device_name") or f"{platform.system()}-{socket.gethostname()}")
+            allowed_commands = _normalize_allowed_commands(payload.get("allowed_commands"))
+            sensitive_command_rules = _normalize_sensitive_rules(payload.get("sensitive_command_rules"))
             if not device_id:
                 device_id = f"dev_{uuid.uuid4().hex}"
                 payload["device_id"] = device_id
                 payload["device_name"] = device_name
                 payload["workspace_root"] = workspace_root
+                payload["allowed_commands"] = allowed_commands
+                payload["sensitive_command_rules"] = sensitive_command_rules
                 self._file.write_text(json.dumps(payload, ensure_ascii=True, indent=2), encoding="utf-8")
             return {
                 "workspace_root": workspace_root,
                 "device_id": device_id,
                 "device_name": device_name,
+                "allowed_commands": allowed_commands,
+                "sensitive_command_rules": sensitive_command_rules,
             }
 
     def save(self, config: Dict[str, Any]) -> Dict[str, Any]:
@@ -133,6 +223,10 @@ class AppConfigStore:
             "workspace_root": workspace_root,
             "device_id": str(config.get("device_id") or current.get("device_id")),
             "device_name": str(config.get("device_name") or current.get("device_name")),
+            "allowed_commands": _normalize_allowed_commands(config.get("allowed_commands", current.get("allowed_commands"))),
+            "sensitive_command_rules": _normalize_sensitive_rules(
+                config.get("sensitive_command_rules", current.get("sensitive_command_rules"))
+            ),
         }
         with self._lock:
             self._file.parent.mkdir(parents=True, exist_ok=True)
@@ -406,6 +500,32 @@ class RemoteFlopsClient:
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
+    def get_model_config(self, *, base_url: str, access_token: str, device_id: str) -> Dict[str, Any]:
+        return self._request_json(
+            method="GET",
+            base_url=base_url,
+            path="/api/models/config",
+            token=access_token,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def set_model_config(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        device_id: str,
+        model: str,
+    ) -> Dict[str, Any]:
+        return self._request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/models/select",
+            token=access_token,
+            payload={"model": model},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
     def register_executor(
         self,
         *,
@@ -495,6 +615,25 @@ class RemoteFlopsClient:
             path="/api/local_executor/task_result",
             token=access_token,
             payload=payload,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def submit_sensitive_review_decision(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        conversation_id: str,
+        device_id: str,
+        review_id: str,
+        decision: str,
+    ) -> Dict[str, Any]:
+        return self._request_json(
+            method="POST",
+            base_url=base_url,
+            path=f"/api/conversations/{conversation_id}/safety/decision",
+            token=access_token,
+            payload={"review_id": review_id, "decision": decision, "device_id": device_id},
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
@@ -725,6 +864,28 @@ class RuntimeService:
         )
         return {"ok": True, "conversations": conversations}
 
+    def get_model_config(self) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        payload = self.remote.get_model_config(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+        )
+        return {"ok": True, **payload}
+
+    def set_model_config(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        model = str(payload.get("model") or "").strip()
+        if not model:
+            raise RuntimeErrorResponse(400, "model is required")
+        result = self.remote.set_model_config(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            model=model,
+        )
+        return {"ok": True, **result}
+
     def send_chat(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         self._cancel_all_event.clear()
         session = self._load_session_or_raise()
@@ -798,16 +959,48 @@ class RuntimeService:
             "executor": state,
         }
 
+    def submit_sensitive_review_decision(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        conversation_id = str(payload.get("conversation_id") or "").strip()
+        review_id = str(payload.get("review_id") or "").strip()
+        decision = str(payload.get("decision") or "").strip().lower()
+        if not conversation_id:
+            raise RuntimeErrorResponse(400, "conversation_id is required")
+        if not review_id:
+            raise RuntimeErrorResponse(400, "review_id is required")
+        if decision not in ["approve", "reject"]:
+            raise RuntimeErrorResponse(400, "decision must be approve or reject")
+
+        return self.remote.submit_sensitive_review_decision(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            conversation_id=conversation_id,
+            device_id=session.device_id,
+            review_id=review_id,
+            decision=decision,
+        )
+
     def get_executor_config(self) -> Dict[str, Any]:
         config = self.config_store.load()
         return {"ok": True, "config": config}
 
     def set_executor_config(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        workspace_root = str(payload.get("workspace_root") or "").strip()
-        if not workspace_root:
-            raise RuntimeErrorResponse(400, "workspace_root is required")
-        expanded = str(Path(os.path.expanduser(workspace_root)).resolve())
-        saved = self.config_store.save({"workspace_root": expanded})
+        current = self.config_store.load()
+        next_config: Dict[str, Any] = dict(current)
+
+        if "workspace_root" in payload:
+            workspace_root = str(payload.get("workspace_root") or "").strip()
+            if not workspace_root:
+                raise RuntimeErrorResponse(400, "workspace_root cannot be empty")
+            next_config["workspace_root"] = str(Path(os.path.expanduser(workspace_root)).resolve())
+
+        if "allowed_commands" in payload:
+            next_config["allowed_commands"] = _normalize_allowed_commands(payload.get("allowed_commands"))
+
+        if "sensitive_command_rules" in payload:
+            next_config["sensitive_command_rules"] = _normalize_sensitive_rules(payload.get("sensitive_command_rules"))
+
+        saved = self.config_store.save(next_config)
         return {"ok": True, "config": saved}
 
     def _workspace_root(self) -> Path:
@@ -829,6 +1022,29 @@ class RuntimeService:
             raise RuntimeErrorResponse(403, "Path is outside workspace root")
         return resolved
 
+    def _scan_sensitive_command(self, command: str, rules: List[Dict[str, str]]) -> List[Dict[str, str]]:
+        matched: List[Dict[str, str]] = []
+        normalized = (command or "").strip()
+        if not normalized:
+            return matched
+        for rule in rules:
+            pattern = str(rule.get("pattern") or "").strip()
+            if not pattern:
+                continue
+            try:
+                if re.search(pattern, normalized, flags=re.IGNORECASE):
+                    matched.append(
+                        {
+                            "id": str(rule.get("id") or ""),
+                            "label": str(rule.get("label") or ""),
+                            "risk": str(rule.get("risk") or "medium"),
+                            "pattern": pattern,
+                        }
+                    )
+            except re.error:
+                continue
+        return matched
+
     def exec_workspace_command(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         self._cancel_all_event.clear()
         command = str(payload.get("command") or "").strip()
@@ -837,6 +1053,7 @@ class RuntimeService:
         cwd_input = str(payload.get("cwd") or "").strip()
         timeout_seconds = int(payload.get("timeout_seconds") or 120)
         timeout_seconds = max(1, min(timeout_seconds, 600))
+        double_check_approved = bool(payload.get("__double_check_approved"))
 
         try:
             argv = shlex.split(command)
@@ -844,33 +1061,33 @@ class RuntimeService:
             raise RuntimeErrorResponse(400, f"Invalid command format: {exc}") from exc
         if not argv:
             raise RuntimeErrorResponse(400, "command is empty")
-
-        allowed_commands = {
-            "git",
-            "ls",
-            "pwd",
-            "cat",
-            "head",
-            "tail",
-            "python",
-            "python3",
-            "node",
-            "npm",
-            "pnpm",
-            "yarn",
-            "pip",
-            "pip3",
-            "poetry",
-            "make",
-            "docker",
-            "docker-compose",
-            "uvicorn",
-        }
+        config = self.config_store.load()
+        allowed_commands = set(_normalize_allowed_commands(config.get("allowed_commands")))
         executable = Path(argv[0]).name
         if executable not in allowed_commands:
             raise RuntimeErrorResponse(403, f"Command '{executable}' is not allowed")
 
         cwd_path = self._resolve_workspace_path(cwd_input)
+        sensitive_rules = _normalize_sensitive_rules(config.get("sensitive_command_rules"))
+        matched_rules = self._scan_sensitive_command(command, sensitive_rules)
+        if matched_rules and not double_check_approved:
+            has_high_risk = any(str(item.get("risk")) == "high" for item in matched_rules)
+            decision = "need_confirm_after_warning" if has_high_risk else "need_confirm"
+            advice = (
+                "High-risk command detected. Verify target scope before approving execution."
+                if has_high_risk
+                else "Potentially destructive command detected. Confirm intent before execution."
+            )
+            return {
+                "ok": False,
+                "requires_double_check": True,
+                "decision": decision,
+                "reason": "Local executor policy requires cloud review before running this sensitive command.",
+                "advice": advice,
+                "command": command,
+                "cwd": str(cwd_path),
+                "matched_rules": matched_rules,
+            }
         proc: Optional[subprocess.Popen] = None
         stdout_chunks: List[str] = []
         stderr_chunks: List[str] = []
@@ -1191,6 +1408,9 @@ def build_handler(service: RuntimeService):
                 if path == "/v1/chat/conversations":
                     _json_response(self, 200, service.list_conversations())
                     return
+                if path == "/v1/models/config":
+                    _json_response(self, 200, service.get_model_config())
+                    return
                 if path == "/v1/runtime/info":
                     _json_response(self, 200, service.runtime_info())
                     return
@@ -1230,19 +1450,48 @@ def build_handler(service: RuntimeService):
                     except (BrokenPipeError, ConnectionResetError):
                         return
 
-                    for event in event_iter:
-                        if event.get("error"):
-                            raise RuntimeErrorResponse(502, str(event["error"]))
-                        payload_event = {"conversation_id": conversation_id, **event}
+                    try:
+                        for event in event_iter:
+                            payload_event = {"conversation_id": conversation_id, **event}
+                            try:
+                                self.wfile.write(
+                                    f"data: {json.dumps(payload_event, ensure_ascii=True)}\n\n".encode("utf-8")
+                                )
+                                self.wfile.flush()
+                            except (BrokenPipeError, ConnectionResetError):
+                                return
+                            if event.get("error"):
+                                # Keep upstream error details visible to renderer.
+                                break
+                            if event.get("done") is True:
+                                break
+                    except RuntimeErrorResponse as exc:
+                        # Upstream returned HTTP error before SSE payload, convert it to SSE error event.
+                        error_event = {
+                            "conversation_id": conversation_id,
+                            "error": str(exc.detail),
+                            "done": True,
+                        }
                         try:
                             self.wfile.write(
-                                f"data: {json.dumps(payload_event, ensure_ascii=True)}\n\n".encode("utf-8")
+                                f"data: {json.dumps(error_event, ensure_ascii=True)}\n\n".encode("utf-8")
                             )
                             self.wfile.flush()
                         except (BrokenPipeError, ConnectionResetError):
                             return
-                        if event.get("done") is True:
-                            break
+                    except Exception as exc:  # pragma: no cover
+                        error_event = {
+                            "conversation_id": conversation_id,
+                            "error": str(exc),
+                            "done": True,
+                        }
+                        try:
+                            self.wfile.write(
+                                f"data: {json.dumps(error_event, ensure_ascii=True)}\n\n".encode("utf-8")
+                            )
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError):
+                            return
 
                     return
                 if path == "/v1/auth/login":
@@ -1259,6 +1508,12 @@ def build_handler(service: RuntimeService):
                     return
                 if path == "/v1/chat/cancel":
                     _json_response(self, 200, service.cancel_chat(payload))
+                    return
+                if path == "/v1/chat/safety/decision":
+                    _json_response(self, 200, service.submit_sensitive_review_decision(payload))
+                    return
+                if path == "/v1/models/select":
+                    _json_response(self, 200, service.set_model_config(payload))
                     return
                 if path == "/v1/executor/config":
                     _json_response(self, 200, service.set_executor_config(payload))

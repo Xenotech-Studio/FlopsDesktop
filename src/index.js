@@ -1,253 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import "./app.css";
 
 const DEFAULT_SERVER_URL = "http://flops.xenotech.studio/";
-
-const styles = {
-  page: {
-    minHeight: "100vh",
-    margin: 0,
-    padding: "28px 24px",
-    background: "#f3f5f9",
-    color: "#121826",
-    fontFamily:
-      '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
-    boxSizing: "border-box",
-  },
-  shell: {
-    width: "100%",
-    maxWidth: 980,
-    margin: "0 auto",
-    background: "#ffffff",
-    border: "1px solid #e5e7eb",
-    borderRadius: 14,
-    boxShadow: "0 10px 28px rgba(18, 24, 38, 0.08)",
-    overflow: "hidden",
-  },
-  header: {
-    borderBottom: "1px solid #edf0f5",
-    padding: "20px 22px 16px",
-    display: "grid",
-    gap: 10,
-  },
-  title: {
-    margin: 0,
-    fontSize: 30,
-    lineHeight: 1.15,
-    letterSpacing: "-0.02em",
-  },
-  subtitle: {
-    margin: 0,
-    color: "#4b5565",
-    fontSize: 14,
-  },
-  statusRow: {
-    display: "flex",
-    alignItems: "center",
-    gap: 10,
-    flexWrap: "wrap",
-  },
-  userTag: {
-    background: "#f0f7ff",
-    color: "#084298",
-    border: "1px solid #d5e6ff",
-    borderRadius: 999,
-    padding: "3px 12px",
-    fontSize: 13,
-    fontWeight: 600,
-  },
-  badge: {
-    background: "#e8f8ef",
-    color: "#106b36",
-    border: "1px solid #c8f0d8",
-    borderRadius: 999,
-    padding: "3px 10px",
-    fontSize: 12,
-    fontWeight: 600,
-  },
-  codeChip: {
-    background: "#f8fafc",
-    color: "#334155",
-    border: "1px solid #e2e8f0",
-    borderRadius: 8,
-    padding: "2px 8px",
-    fontSize: 12,
-  },
-  content: {
-    padding: 20,
-    display: "grid",
-    gap: 14,
-  },
-  card: {
-    border: "1px solid #e5e7eb",
-    borderRadius: 12,
-    padding: 14,
-    background: "#ffffff",
-  },
-  formGrid: {
-    display: "grid",
-    gap: 10,
-    maxWidth: 460,
-  },
-  field: {
-    width: "100%",
-    boxSizing: "border-box",
-    border: "1px solid #d1d5db",
-    borderRadius: 10,
-    background: "#ffffff",
-    padding: "10px 12px",
-    outline: "none",
-    fontSize: 14,
-  },
-  actionsRow: {
-    display: "flex",
-    gap: 8,
-    alignItems: "center",
-    flexWrap: "wrap",
-  },
-  conversationMeta: {
-    fontSize: 13,
-    color: "#475569",
-    background: "#f8fafc",
-    border: "1px solid #e2e8f0",
-    borderRadius: 8,
-    padding: "6px 10px",
-  },
-  chatArea: {
-    border: "1px solid #e5e7eb",
-    borderRadius: 12,
-    background: "#f8fafc",
-    padding: 14,
-    minHeight: 340,
-    maxHeight: 520,
-    overflowY: "auto",
-    display: "grid",
-    gap: 10,
-    alignContent: "start",
-  },
-  empty: {
-    color: "#64748b",
-    fontSize: 14,
-  },
-  userBubbleWrap: {
-    display: "flex",
-    justifyContent: "flex-end",
-  },
-  assistantBubbleWrap: {
-    display: "flex",
-    justifyContent: "flex-start",
-  },
-  bubble: {
-    maxWidth: "78%",
-    borderRadius: 12,
-    padding: "10px 12px",
-    lineHeight: 1.45,
-    whiteSpace: "pre-wrap",
-    wordBreak: "break-word",
-    boxShadow: "0 2px 8px rgba(15, 23, 42, 0.06)",
-  },
-  userBubble: {
-    background: "#2563eb",
-    color: "#ffffff",
-    border: "1px solid #1d4ed8",
-  },
-  assistantBubble: {
-    background: "#ffffff",
-    color: "#111827",
-    border: "1px solid #e2e8f0",
-  },
-  bubbleRole: {
-    display: "block",
-    fontSize: 11,
-    opacity: 0.78,
-    marginBottom: 6,
-    fontWeight: 600,
-    textTransform: "uppercase",
-    letterSpacing: "0.04em",
-  },
-  composer: {
-    display: "flex",
-    gap: 8,
-  },
-  toolCardsWrap: {
-    display: "grid",
-    gap: 8,
-    marginTop: 8,
-  },
-  toolCard: {
-    border: "1px solid #dbe4f0",
-    background: "#f8fbff",
-    borderRadius: 10,
-    padding: "8px 10px",
-  },
-  toolCardHeader: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 8,
-    fontSize: 12,
-    color: "#334155",
-    fontWeight: 600,
-    marginBottom: 6,
-  },
-  toolCardBadge: {
-    fontSize: 11,
-    border: "1px solid #c7d8ef",
-    borderRadius: 999,
-    padding: "1px 8px",
-    color: "#335a8a",
-    background: "#eef5ff",
-  },
-  toolCardBody: {
-    fontSize: 12,
-    lineHeight: 1.45,
-    color: "#1e293b",
-    whiteSpace: "pre-wrap",
-    wordBreak: "break-word",
-  },
-  assistantTextBlock: {
-    whiteSpace: "pre-wrap",
-    wordBreak: "break-word",
-    lineHeight: 1.5,
-    fontSize: 15,
-  },
-  error: {
-    margin: 0,
-    padding: "10px 12px",
-    background: "#fff1f1",
-    border: "1px solid #fecaca",
-    color: "#9f1239",
-    borderRadius: 10,
-    whiteSpace: "pre-wrap",
-    fontSize: 14,
-  },
-};
-
-function buttonStyle(kind, disabled) {
-  const shared = {
-    borderRadius: 10,
-    border: "1px solid transparent",
-    padding: "8px 12px",
-    fontSize: 14,
-    fontWeight: 600,
-    cursor: disabled ? "not-allowed" : "pointer",
-    opacity: disabled ? 0.55 : 1,
-  };
-  if (kind === "primary") {
-    return {
-      ...shared,
-      background: "#2563eb",
-      borderColor: "#1d4ed8",
-      color: "#ffffff",
-    };
-  }
-  return {
-    ...shared,
-    background: "#ffffff",
-    borderColor: "#d1d5db",
-    color: "#1f2937",
-  };
-}
 
 function ExpandableResult({ text, maxLines = 3 }) {
   const [expanded, setExpanded] = useState(false);
@@ -255,38 +12,12 @@ function ExpandableResult({ text, maxLines = 3 }) {
   const shouldCollapse = lineCount > maxLines || String(text || "").length > 220;
 
   return (
-    <div>
-      <div
-        style={{
-          whiteSpace: "pre-wrap",
-          wordBreak: "break-word",
-          ...(shouldCollapse && !expanded
-            ? {
-                display: "-webkit-box",
-                WebkitLineClamp: maxLines,
-                WebkitBoxOrient: "vertical",
-                overflow: "hidden",
-              }
-            : {}),
-        }}
-      >
+    <div className="expandable-result">
+      <div className={`expandable-result-text${shouldCollapse && !expanded ? " is-collapsed" : ""}`}>
         {text}
       </div>
       {shouldCollapse ? (
-        <button
-          type="button"
-          onClick={() => setExpanded((v) => !v)}
-          style={{
-            marginTop: 6,
-            border: "1px solid #c7d8ef",
-            background: "#ffffff",
-            color: "#335a8a",
-            borderRadius: 8,
-            fontSize: 11,
-            padding: "2px 8px",
-            cursor: "pointer",
-          }}
-        >
+        <button type="button" onClick={() => setExpanded((v) => !v)} className="expandable-toggle">
           {expanded ? "收起" : "展开"}
         </button>
       ) : null}
@@ -294,8 +25,49 @@ function ExpandableResult({ text, maxLines = 3 }) {
   );
 }
 
+function MarkdownContent({ text }) {
+  const [copied, setCopied] = useState(false);
+  const markdownSource = String(text || "");
+
+  async function handleCopyMarkdown() {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(markdownSource);
+      } else {
+        const textarea = document.createElement("textarea");
+        textarea.value = markdownSource;
+        textarea.setAttribute("readonly", "");
+        textarea.style.position = "absolute";
+        textarea.style.left = "-9999px";
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand("copy");
+        document.body.removeChild(textarea);
+      }
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1200);
+    } catch (_e) {
+      // Keep UI silent if copy fails.
+    }
+  }
+
+  return (
+    <div className="markdown-content-wrap">
+      <div className="markdown-content-toolbar">
+        <button type="button" className="markdown-copy-btn" onClick={handleCopyMarkdown}>
+          {copied ? "已复制" : "复制"}
+        </button>
+      </div>
+      <div className="markdown-content">
+        <ReactMarkdown remarkPlugins={[remarkGfm]}>{markdownSource}</ReactMarkdown>
+      </div>
+    </div>
+  );
+}
+
 function App() {
   const coreApi = window.flopsCore;
+  const [activeTab, setActiveTab] = useState("chat");
   const [serverBaseUrl, setServerBaseUrl] = useState(DEFAULT_SERVER_URL);
   const [userId, setUserId] = useState("");
   const [password, setPassword] = useState("");
@@ -310,13 +82,99 @@ function App() {
   const [streamStatus, setStreamStatus] = useState("");
   const [runtimeInfo, setRuntimeInfo] = useState(null);
   const [runtimeCtlLoading, setRuntimeCtlLoading] = useState(false);
+  const [pendingAttachments, setPendingAttachments] = useState([]);
+  const [availableModels, setAvailableModels] = useState({});
+  const [selectedModel, setSelectedModel] = useState("");
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [submittingSafetyReviewId, setSubmittingSafetyReviewId] = useState("");
   const currentStreamAbortRef = useRef(null);
   const manualStopRef = useRef(false);
+  const attachmentInputRef = useRef(null);
+  const modelMenuRef = useRef(null);
 
   const canSend = useMemo(
     () => Boolean(session && messageInput.trim() && !loading),
     [session, messageInput, loading],
   );
+
+  const fallbackModelName = useMemo(() => {
+    const candidates = [
+      runtimeInfo?.chat?.model,
+      runtimeInfo?.chat?.model_name,
+      runtimeInfo?.model,
+      runtimeInfo?.model_name,
+      runtimeInfo?.executor?.model,
+      runtimeInfo?.executor?.model_name,
+      runtimeInfo?.runtime?.model,
+      runtimeInfo?.runtime?.model_name,
+    ];
+    const found = candidates.find((value) => typeof value === "string" && value.trim());
+    return found ? found.trim() : "current-backend-model";
+  }, [runtimeInfo]);
+
+  const effectiveModelOptions = useMemo(() => {
+    const entries = Object.entries(availableModels);
+    if (entries.length > 0) {
+      return entries
+        .filter(([, modelId]) => typeof modelId === "string" && modelId.trim())
+        .map(([label, modelId]) => ({
+          label: label || modelId,
+          value: modelId.trim(),
+        }));
+    }
+    return [{ label: fallbackModelName, value: fallbackModelName }];
+  }, [availableModels, fallbackModelName]);
+
+  const selectedModelLabel = useMemo(() => {
+    const matched = effectiveModelOptions.find((item) => item.value === selectedModel);
+    if (matched) {
+      return matched.label;
+    }
+    return selectedModel || fallbackModelName;
+  }, [effectiveModelOptions, selectedModel, fallbackModelName]);
+
+  useEffect(() => {
+    function handleDocumentPointerDown(event) {
+      if (modelMenuRef.current && !modelMenuRef.current.contains(event.target)) {
+        setModelMenuOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", handleDocumentPointerDown);
+    return () => {
+      document.removeEventListener("mousedown", handleDocumentPointerDown);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!session || !coreApi || typeof coreApi.getModelConfig !== "function") {
+      setAvailableModels({});
+      setSelectedModel("");
+      setModelMenuOpen(false);
+      return;
+    }
+
+    coreApi
+      .getModelConfig()
+      .then((res) => {
+        const rawMap = res?.available_models;
+        const normalizedMap =
+          rawMap && typeof rawMap === "object" && !Array.isArray(rawMap)
+            ? Object.fromEntries(
+                Object.entries(rawMap)
+                  .filter(([label, modelId]) => typeof label === "string" && typeof modelId === "string")
+                  .map(([label, modelId]) => [label.trim(), modelId.trim()])
+                  .filter(([label, modelId]) => label && modelId),
+              )
+            : {};
+        const firstModel = Object.values(normalizedMap)[0] || fallbackModelName;
+        setAvailableModels(normalizedMap);
+        setSelectedModel(
+          (typeof res?.selected_model === "string" && res.selected_model.trim()) ||
+            firstModel,
+        );
+      })
+      .catch((e) => setError(e.message || String(e)));
+  }, [session, coreApi, fallbackModelName]);
 
   function withTimeout(promise, ms, message) {
     let timerId;
@@ -377,15 +235,20 @@ function App() {
         if (dataLine) {
           const raw = dataLine.slice(5).trim();
           if (raw) {
+            let parsed = null;
             try {
-              const parsed = JSON.parse(raw);
+              parsed = JSON.parse(raw);
+            } catch (_e) {
+              // Ignore malformed frame only.
+              parsed = null;
+            }
+            if (parsed) {
+              // Do not swallow onEvent errors; let caller handle and render them.
               onEvent(parsed);
-              if (parsed && parsed.done === true) {
+              if (parsed.done === true) {
                 shouldStop = true;
                 break;
               }
-            } catch (_e) {
-              // Ignore malformed frame.
             }
           }
         }
@@ -576,6 +439,18 @@ function App() {
                 arguments: eventPayload.arguments ?? "",
               });
             }
+            if (eventPayload.type === "safety_confirmation_required") {
+              setStreamStatus("awaiting_safety_confirmation");
+              upsertToolBlock(eventPayload.tool_name, {
+                status: "awaiting_confirmation",
+                arguments: eventPayload.command || eventPayload.arguments || "",
+                review_id: eventPayload.review_id || "",
+                conversation_id: eventPayload.conversation_id || conversationId || "",
+                review: eventPayload.review || {},
+                command: eventPayload.command || "",
+                cwd: eventPayload.cwd || "",
+              });
+            }
             if (eventPayload.type === "tool_result") {
               setStreamStatus("tool_result");
               upsertToolBlock(eventPayload.tool_name, {
@@ -593,7 +468,7 @@ function App() {
           },
           abortController.signal,
         ),
-        90000,
+        300000,
         "响应超时：已自动结束本轮请求，请重试。",
       );
 
@@ -615,7 +490,8 @@ function App() {
         // Stop 按钮触发的中断：由 stop handler 接管 UI 收尾。
       } else {
         const message = e?.name === "AbortError" ? "已手动停止本轮执行。" : e.message || String(e);
-        setError(message);
+        setError("");
+        setMessages((prev) => [...prev, { role: "error", content: message }]);
         setStreamingText("");
         setCurrentAssistantBlocks([]);
         setStreamStatus("");
@@ -623,6 +499,7 @@ function App() {
     } finally {
       currentStreamAbortRef.current = null;
       manualStopRef.current = false;
+      setSubmittingSafetyReviewId("");
       setLoading(false);
     }
   }
@@ -731,208 +608,494 @@ function App() {
     }
   }
 
-  return (
-    <div style={styles.page}>
-      <div style={styles.shell}>
-        <div style={styles.header}>
-          <h2 style={styles.title}>Flops Desktop</h2>
-          <p style={styles.subtitle}>Core-first Auth + Chat</p>
-          {session ? (
-            <div style={styles.statusRow}>
-              <span style={styles.userTag}>{session.user_id}</span>
-              <span style={styles.badge}>Connected</span>
-              <code style={styles.codeChip}>{session.server_base_url}</code>
-              {runtimeInfo?.device?.device_id ? (
-                <code style={styles.codeChip}>device: {runtimeInfo.device.device_id}</code>
-              ) : null}
-              <span style={styles.codeChip}>
-                executor: {runtimeInfo?.executor?.registered ? "registered" : "pending"}
-              </span>
-              <button
-                onClick={handleRuntimeStart}
-                disabled={runtimeCtlLoading}
-                style={buttonStyle("secondary", runtimeCtlLoading)}
-              >
-                Start Core
-              </button>
-              <button
-                onClick={handleRuntimeRestart}
-                disabled={runtimeCtlLoading}
-                style={buttonStyle("secondary", runtimeCtlLoading)}
-              >
-                Restart Core
-              </button>
-              <button onClick={handleLogout} disabled={loading} style={buttonStyle("secondary", loading)}>
-                Logout
-              </button>
-            </div>
-          ) : (
-            <div style={styles.statusRow}>
-              <span style={styles.badge}>Not logged in</span>
-              <code style={styles.codeChip}>{serverBaseUrl}</code>
-            </div>
-          )}
-        </div>
+  function handlePickAttachments() {
+    if (attachmentInputRef.current) {
+      attachmentInputRef.current.click();
+    }
+  }
 
-        <div style={styles.content}>
-          {error ? <p style={styles.error}>{error}</p> : null}
+  function handleAttachmentSelected(event) {
+    const files = Array.from(event.target.files || []);
+    setPendingAttachments(files);
+    event.target.value = "";
+  }
+
+  function handleRemoveAttachment(indexToRemove) {
+    setPendingAttachments((prev) => prev.filter((_, index) => index !== indexToRemove));
+  }
+
+  async function handleSelectModel(modelName) {
+    const model = String(modelName || "").trim();
+    if (!model) {
+      return;
+    }
+    setModelMenuOpen(false);
+    if (model === selectedModel) {
+      return;
+    }
+
+    const previous = selectedModel;
+    setSelectedModel(model);
+    try {
+      if (!coreApi || typeof coreApi.setModel !== "function") {
+        return;
+      }
+      const res = await coreApi.setModel({ model });
+      if (res?.available_models && typeof res.available_models === "object" && !Array.isArray(res.available_models)) {
+        const normalizedMap = Object.fromEntries(
+          Object.entries(res.available_models)
+            .filter(([label, modelId]) => typeof label === "string" && typeof modelId === "string")
+            .map(([label, modelId]) => [label.trim(), modelId.trim()])
+            .filter(([label, modelId]) => label && modelId),
+        );
+        setAvailableModels(normalizedMap);
+      }
+      if (typeof res?.selected_model === "string" && res.selected_model.trim()) {
+        setSelectedModel(res.selected_model.trim());
+      }
+    } catch (e) {
+      setSelectedModel(previous);
+      setError(e.message || String(e));
+    }
+  }
+
+  function patchToolBlocksByReviewId(reviewId, patch) {
+    if (!reviewId) {
+      return;
+    }
+    setCurrentAssistantBlocks((prev) =>
+      prev.map((block) => (block?.type === "tool" && block.review_id === reviewId ? { ...block, ...patch } : block)),
+    );
+    setMessages((prev) =>
+      prev.map((msg) => {
+        if (!msg?.blocks || !Array.isArray(msg.blocks)) {
+          return msg;
+        }
+        return {
+          ...msg,
+          blocks: msg.blocks.map((block) =>
+            block?.type === "tool" && block.review_id === reviewId ? { ...block, ...patch } : block,
+          ),
+        };
+      }),
+    );
+  }
+
+  async function handleSafetyDecision(payload) {
+    const reviewId = String(payload?.review_id || "").trim();
+    const decision = String(payload?.decision || "").trim();
+    const reviewConversationId = String(payload?.conversation_id || conversationId || "").trim();
+    if (!reviewId || !decision || !reviewConversationId) {
+      return;
+    }
+    if (!coreApi || typeof coreApi.submitSafetyDecision !== "function") {
+      setError("Core bridge is not available for safety decision");
+      return;
+    }
+    try {
+      setSubmittingSafetyReviewId(reviewId);
+      patchToolBlocksByReviewId(reviewId, {
+        status: decision === "approve" ? "confirming" : "rejected_by_user",
+      });
+      await coreApi.submitSafetyDecision({
+        conversation_id: reviewConversationId,
+        review_id: reviewId,
+        decision,
+      });
+      if (decision === "approve") {
+        setStreamStatus("tool_running");
+      }
+    } catch (e) {
+      patchToolBlocksByReviewId(reviewId, { status: "awaiting_confirmation" });
+      setError(e.message || String(e));
+    } finally {
+      setSubmittingSafetyReviewId("");
+    }
+  }
+
+  function renderToolBlock(block, key) {
+    const isAwaitingConfirmation = block.status === "awaiting_confirmation" && Boolean(block.review_id);
+    const isSubmittingThisReview = submittingSafetyReviewId && submittingSafetyReviewId === block.review_id;
+    return (
+      <div key={key} className="tool-card">
+        <div className="tool-card-header">
+          <span>{block.tool_name}</span>
+          <span className="tool-card-badge">{block.status}</span>
+        </div>
+        {block.arguments ? <div className="tool-card-body">args: {String(block.arguments)}</div> : null}
+        {isAwaitingConfirmation ? (
+          <div className="tool-card-body tool-card-safety">
+            {block.cwd ? <div className="tool-card-safety-meta">cwd: {block.cwd}</div> : null}
+            {block.review?.reason ? <div className="tool-card-safety-reason">{block.review.reason}</div> : null}
+            {block.review?.advice ? (
+              <div
+                className={`tool-card-safety-advice${
+                  block.review?.decision === "need_confirm_after_warning" ? " is-danger" : ""
+                }`}
+              >
+                {block.review.advice}
+              </div>
+            ) : null}
+            <div className="tool-card-safety-actions">
+              <button
+                type="button"
+                className="btn btn-secondary tool-card-safety-btn"
+                onClick={() =>
+                  handleSafetyDecision({
+                    review_id: block.review_id,
+                    conversation_id: block.conversation_id || conversationId,
+                    decision: "reject",
+                  })
+                }
+                disabled={Boolean(isSubmittingThisReview)}
+              >
+                拒绝
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary tool-card-safety-btn"
+                onClick={() =>
+                  handleSafetyDecision({
+                    review_id: block.review_id,
+                    conversation_id: block.conversation_id || conversationId,
+                    decision: "approve",
+                  })
+                }
+                disabled={Boolean(isSubmittingThisReview)}
+              >
+                {isSubmittingThisReview ? "提交中..." : "确认执行"}
+              </button>
+            </div>
+          </div>
+        ) : null}
+        {block.result ? (
+          <div className="tool-card-body">
+            <ExpandableResult text={`result: ${JSON.stringify(block.result, null, 2)}`} />
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
+  function renderModelPicker(extraClassName = "") {
+    const rowClassName = `model-row${extraClassName ? ` ${extraClassName}` : ""}`;
+    return (
+      <div className={rowClassName}>
+        <div className="model-select-wrap" ref={modelMenuRef}>
+          <button
+            type="button"
+            className="model-trigger"
+            onClick={() => setModelMenuOpen((prev) => !prev)}
+            aria-haspopup="listbox"
+            aria-expanded={modelMenuOpen}
+          >
+            <span className="model-value">{selectedModelLabel}</span>
+            <svg viewBox="0 0 12 12" className={`model-chevron${modelMenuOpen ? " is-open" : ""}`} aria-hidden="true">
+              <path d="M2.25 4.25L6 8L9.75 4.25" />
+            </svg>
+          </button>
+          {modelMenuOpen ? (
+            <div className="model-menu" role="listbox" aria-label="选择模型">
+              {effectiveModelOptions.map((model) => (
+                <button
+                  key={model.value}
+                  type="button"
+                  className={`model-option${selectedModel === model.value ? " is-selected" : ""}`}
+                  onClick={() => handleSelectModel(model.value)}
+                >
+                  {model.label}
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="app-page">
+      <div className="app-shell">
+        <div className="app-content">
+          {session ? (
+            <div className="tabs">
+              <button
+                type="button"
+                onClick={() => setActiveTab("chat")}
+                className={`tab-button${activeTab === "chat" ? " is-active" : ""}`}
+              >
+                Chat
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab("executer")}
+                className={`tab-button${activeTab === "executer" ? " is-active" : ""}`}
+              >
+                Executer
+              </button>
+            </div>
+          ) : null}
+
+          {error ? <p className="error-message">{error}</p> : null}
 
           {!session ? (
-            <div style={styles.card}>
-              <form onSubmit={handleLogin} style={styles.formGrid}>
+            <div className="card">
+              <div className="section-head">
+                <h3 className="section-title">登录</h3>
+                <code className="code-chip">{serverBaseUrl}</code>
+              </div>
+              <form onSubmit={handleLogin} className="form-grid">
                 <input
-                  style={styles.field}
+                  className="field"
                   placeholder="Server URL"
                   value={serverBaseUrl}
                   onChange={(e) => setServerBaseUrl(e.target.value)}
                   disabled={loading}
                 />
                 <input
-                  style={styles.field}
+                  className="field"
                   placeholder="User ID"
                   value={userId}
                   onChange={(e) => setUserId(e.target.value)}
                   disabled={loading}
                 />
                 <input
-                  style={styles.field}
+                  className="field"
                   placeholder="Password"
                   type="password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   disabled={loading}
                 />
-                <div style={styles.actionsRow}>
-                  <button type="submit" disabled={loading || !userId || !password} style={buttonStyle("primary", loading || !userId || !password)}>
+                <div className="actions-row">
+                  <button type="submit" disabled={loading || !userId || !password} className="btn btn-primary">
                     {loading ? "Logging in..." : "Login"}
                   </button>
                 </div>
               </form>
             </div>
-          ) : (
-            <>
-              <div style={styles.actionsRow}>
-                <button onClick={handleStartConversation} disabled={loading} style={buttonStyle("secondary", loading)}>
-                  New Conversation
-                </button>
-                <span style={styles.conversationMeta}>
-                  Conversation: {conversationId || "auto create on first send"}
-                </span>
-              </div>
+          ) : null}
 
-              <div style={styles.chatArea}>
-                {messages.length === 0 ? (
-                  <div style={styles.empty}>No messages yet. Start with a greeting.</div>
-                ) : (
-                  messages.map((msg, idx) => {
-                    const isUser = msg.role === "user";
-                    return (
-                      <div key={`${msg.role}-${idx}`} style={isUser ? styles.userBubbleWrap : styles.assistantBubbleWrap}>
-                        <div style={{ ...styles.bubble, ...(isUser ? styles.userBubble : styles.assistantBubble) }}>
-                          <span style={styles.bubbleRole}>{isUser ? "You" : "Flops"}</span>
-                          {!isUser && msg.blocks && msg.blocks.length > 0 ? (
-                            <div style={styles.toolCardsWrap}>
-                              {msg.blocks.map((block, blockIdx) =>
+          {session && activeTab === "chat" ? (
+            <>
+              {messages.length === 0 && !loading ? (
+                <div className="chat-empty-stage">
+                  <h1 className="welcome-title">Hi, {session.user_id}</h1>
+                  <p className="welcome-subtitle">欢迎来到 Flops。输入第一句话开始对话。</p>
+                  {pendingAttachments.length > 0 ? (
+                    <div className="attachment-row attachment-row-empty">
+                      {pendingAttachments.map((file, index) => (
+                        <span key={`${file.name}-${index}`} className="attachment-chip">
+                          {file.name}
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveAttachment(index)}
+                            className="attachment-chip-remove"
+                            aria-label={`移除 ${file.name}`}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
+                  <form onSubmit={handleSendMessage} className="composer-centered">
+                    <div className="composer-pill">
+                      <input
+                        ref={attachmentInputRef}
+                        type="file"
+                        multiple
+                        className="hidden-file-input"
+                        onChange={handleAttachmentSelected}
+                      />
+                      <button type="button" onClick={handlePickAttachments} className="attach-button" aria-label="Attach">
+                        <svg viewBox="0 0 24 24" fill="none" className="attach-icon" aria-hidden="true">
+                          <path d="M12 5V19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                          <path d="M5 12H19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                        </svg>
+                      </button>
+                      <input
+                        className="composer-field"
+                        value={messageInput}
+                        onChange={(e) => setMessageInput(e.target.value)}
+                        placeholder="输入你的第一句话..."
+                        disabled={loading}
+                      />
+                      <button type="submit" disabled={!canSend} className="send-button" aria-label="Send">
+                        ↑
+                      </button>
+                    </div>
+                  </form>
+                  {renderModelPicker("model-row-empty")}
+                </div>
+              ) : (
+                <>
+                  <div className="actions-row">
+                    <button onClick={handleStartConversation} disabled={loading} className="btn btn-secondary">
+                      New Conversation
+                    </button>
+                    <span className="conversation-meta">
+                      Conversation: {conversationId || "auto create on first send"}
+                    </span>
+                  </div>
+
+                  <div className="chat-area">
+                    {messages.length === 0 ? (
+                      <div className="empty">No messages yet. Start with a greeting.</div>
+                    ) : (
+                      messages.map((msg, idx) => {
+                        if (msg.role === "error") {
+                          return (
+                            <div key={`${msg.role}-${idx}`} className="chat-error-item">
+                              <p className="error-message">{msg.content}</p>
+                            </div>
+                          );
+                        }
+                        const isUser = msg.role === "user";
+                        return (
+                          <div key={`${msg.role}-${idx}`} className={isUser ? "user-bubble-wrap" : "assistant-bubble-wrap"}>
+                            <div className={`bubble ${isUser ? "user-bubble" : "assistant-bubble"}`}>
+                              {!isUser ? <span className="bubble-role">Flops</span> : null}
+                              {!isUser && msg.blocks && msg.blocks.length > 0 ? (
+                                <div className="tool-cards-wrap">
+                                  {msg.blocks.map((block, blockIdx) =>
+                                    block.type === "text" ? (
+                                      <div key={`msg-text-${idx}-${blockIdx}`} className="assistant-text-block">
+                                        <MarkdownContent text={block.content} />
+                                      </div>
+                                    ) : (
+                                      renderToolBlock(block, `msg-tool-${idx}-${blockIdx}`)
+                                    ),
+                                  )}
+                                </div>
+                              ) : (
+                                isUser ? msg.content : <MarkdownContent text={msg.content} />
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                    {loading ? (
+                      <div className="assistant-bubble-wrap">
+                        <div className="bubble assistant-bubble">
+                          <span className="bubble-role">Flops (streaming)</span>
+                          {streamStatus === "checking_tools" ? "Checking tools..." : null}
+                          {streamStatus === "tool_running" ? "Running local tools..." : null}
+                          {currentAssistantBlocks.length > 0 ? (
+                            <div className="tool-cards-wrap">
+                              {currentAssistantBlocks.map((block, idx) =>
                                 block.type === "text" ? (
-                                  <div key={`msg-text-${idx}-${blockIdx}`} style={styles.assistantTextBlock}>
-                                    {block.content}
+                                  <div key={`stream-text-${idx}`} className="assistant-text-block">
+                                    <MarkdownContent text={block.content} />
                                   </div>
                                 ) : (
-                                  <div key={`msg-tool-${idx}-${blockIdx}`} style={styles.toolCard}>
-                                    <div style={styles.toolCardHeader}>
-                                      <span>{block.tool_name}</span>
-                                      <span style={styles.toolCardBadge}>{block.status}</span>
-                                    </div>
-                                    {block.arguments ? (
-                                      <div style={styles.toolCardBody}>args: {String(block.arguments)}</div>
-                                    ) : null}
-                                    {block.result ? (
-                                      <div style={styles.toolCardBody}>
-                                        <ExpandableResult
-                                          text={`result: ${JSON.stringify(block.result, null, 2)}`}
-                                        />
-                                      </div>
-                                    ) : null}
-                                  </div>
+                                  renderToolBlock(block, `stream-tool-${idx}`)
                                 ),
                               )}
                             </div>
-                          ) : (
-                            msg.content
-                          )}
+                          ) : null}
+                          {currentAssistantBlocks.length === 0 ? (
+                            <div className="tool-cards-wrap">
+                              <div className="assistant-text-block">
+                                <MarkdownContent text={streamingText || "Thinking..."} />
+                              </div>
+                            </div>
+                          ) : null}
                         </div>
                       </div>
-                    );
-                  })
-                )}
-                {loading ? (
-                  <div style={styles.assistantBubbleWrap}>
-                    <div style={{ ...styles.bubble, ...styles.assistantBubble }}>
-                      <span style={styles.bubbleRole}>Flops (streaming)</span>
-                      {streamStatus === "checking_tools" ? "Checking tools..." : null}
-                      {streamStatus === "tool_running" ? "Running local tools..." : null}
-                      {currentAssistantBlocks.length > 0 ? (
-                        <div style={styles.toolCardsWrap}>
-                          {currentAssistantBlocks.map((block, idx) =>
-                            block.type === "text" ? (
-                              <div key={`stream-text-${idx}`} style={styles.assistantTextBlock}>
-                                {block.content}
-                              </div>
-                            ) : (
-                              <div key={`stream-tool-${idx}`} style={styles.toolCard}>
-                                <div style={styles.toolCardHeader}>
-                                  <span>{block.tool_name}</span>
-                                  <span style={styles.toolCardBadge}>{block.status}</span>
-                                </div>
-                                {block.arguments ? (
-                                  <div style={styles.toolCardBody}>args: {String(block.arguments)}</div>
-                                ) : null}
-                                {block.result ? (
-                                  <div style={styles.toolCardBody}>
-                                    <ExpandableResult
-                                      text={`result: ${JSON.stringify(block.result, null, 2)}`}
-                                    />
-                                  </div>
-                                ) : null}
-                              </div>
-                            ),
-                          )}
-                        </div>
-                      ) : null}
-                      {currentAssistantBlocks.length === 0 ? (
-                        <div style={styles.toolCardsWrap}>
-                          <div style={styles.assistantTextBlock}>
-                            {streamingText || "Thinking..."}
-                          </div>
-                        </div>
-                      ) : null}
-                    </div>
+                    ) : null}
                   </div>
-                ) : null}
-              </div>
 
-              <form onSubmit={handleSendMessage} style={styles.composer}>
-                <input
-                  style={styles.field}
-                  value={messageInput}
-                  onChange={(e) => setMessageInput(e.target.value)}
-                  placeholder="Type a message"
-                  disabled={loading}
-                />
-                <button type="submit" disabled={!canSend} style={buttonStyle("primary", !canSend)}>
-                  {loading ? "Sending..." : "Send"}
-                </button>
-                <button
-                  type="button"
-                  onClick={handleStopCurrentRun}
-                  disabled={!loading}
-                  style={buttonStyle("secondary", !loading)}
-                >
-                  Stop
-                </button>
-              </form>
+                  {pendingAttachments.length > 0 ? (
+                    <div className="attachment-row">
+                      {pendingAttachments.map((file, index) => (
+                        <span key={`${file.name}-${index}`} className="attachment-chip">
+                          {file.name}
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveAttachment(index)}
+                            className="attachment-chip-remove"
+                            aria-label={`移除 ${file.name}`}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
+
+                  <form onSubmit={handleSendMessage} className="composer">
+                    <div className="composer-pill">
+                      <input
+                        ref={attachmentInputRef}
+                        type="file"
+                        multiple
+                        className="hidden-file-input"
+                        onChange={handleAttachmentSelected}
+                      />
+                      <button type="button" onClick={handlePickAttachments} className="attach-button" aria-label="Attach">
+                        <svg viewBox="0 0 24 24" fill="none" className="attach-icon" aria-hidden="true">
+                          <path d="M12 5V19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                          <path d="M5 12H19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                        </svg>
+                      </button>
+                      <input
+                        className="composer-field"
+                        value={messageInput}
+                        onChange={(e) => setMessageInput(e.target.value)}
+                        placeholder="Type a message"
+                        disabled={loading}
+                      />
+                      <button
+                        type={loading ? "button" : "submit"}
+                        onClick={loading ? handleStopCurrentRun : undefined}
+                        disabled={loading ? false : !canSend}
+                        className={`send-button${loading ? " is-stop" : ""}`}
+                        aria-label={loading ? "Stop" : "Send"}
+                      >
+                        {loading ? "■" : "↑"}
+                      </button>
+                    </div>
+                  </form>
+                  {renderModelPicker()}
+                </>
+              )}
             </>
-          )}
+          ) : null}
+
+          {session && activeTab === "executer" ? (
+            <div className="card">
+              <div className="section-head">
+                <h3 className="section-title">Executer</h3>
+                <div className="status-row">
+                  <code className="code-chip">{session.server_base_url}</code>
+                </div>
+              </div>
+              <div className="tool-cards-wrap">
+                {runtimeInfo?.device?.device_id ? (
+                  <div className="conversation-meta">Device: {runtimeInfo.device.device_id}</div>
+                ) : null}
+                <div className="conversation-meta">
+                  Executor: {runtimeInfo?.executor?.registered ? "registered" : "pending"}
+                </div>
+                <div className="conversation-meta">
+                  Runtime: {runtimeInfo?.runtime_up ? "running" : "stopped"}
+                </div>
+              </div>
+              <div className="actions-row runtime-actions">
+                <button onClick={handleRuntimeStart} disabled={runtimeCtlLoading} className="btn btn-secondary">
+                  Start Core
+                </button>
+                <button onClick={handleRuntimeRestart} disabled={runtimeCtlLoading} className="btn btn-secondary">
+                  Restart Core
+                </button>
+                <button onClick={handleLogout} disabled={loading} className="btn btn-secondary">
+                  Logout
+                </button>
+              </div>
+            </div>
+          ) : null}
         </div>
       </div>
     </div>
