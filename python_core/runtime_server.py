@@ -559,13 +559,17 @@ class RemoteFlopsClient:
         access_token: str,
         user_id: str,
         device_id: str,
+        capabilities: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"user_id": user_id, "device_id": device_id}
+        if isinstance(capabilities, list):
+            payload["capabilities"] = capabilities
         return self._request_json(
             method="POST",
             base_url=base_url,
             path="/api/local_executor/heartbeat",
             token=access_token,
-            payload={"user_id": user_id, "device_id": device_id},
+            payload=payload,
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
@@ -1277,6 +1281,7 @@ class RuntimeService:
                     access_token=session.access_token,
                     user_id=session.user_id,
                     device_id=device["device_id"],
+                    capabilities=capabilities,
                 )
             with self._executor_lock:
                 self._executor_state["registered"] = True
