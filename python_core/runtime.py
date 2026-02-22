@@ -24,7 +24,7 @@ import uuid
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Generator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
 
 
 DEFAULT_REMOTE_BASE_URL = "http://flops.xenotech.studio/"
@@ -1435,7 +1435,7 @@ def _set_cors_headers(handler: BaseHTTPRequestHandler) -> None:
     handler.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
 
 
-def build_handler(service: RuntimeService):
+def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[], None]] = None):
     class RuntimeHandler(BaseHTTPRequestHandler):
         def do_OPTIONS(self) -> None:  # noqa: N802
             self.send_response(204)
@@ -1582,6 +1582,11 @@ def build_handler(service: RuntimeService):
                 if path == "/v1/executor/project/run-summary":
                     _json_response(self, 200, service.detect_project_run_summary(payload))
                     return
+                if path == "/v1/runtime/shutdown":
+                    _json_response(self, 200, {"ok": True, "message": "Runtime shutdown requested"})
+                    if request_shutdown is not None:
+                        request_shutdown()
+                    return
                 _json_response(self, 404, {"ok": False, "error": "Not found"})
             except RuntimeErrorResponse as exc:
                 _json_response(self, exc.status_code, {"ok": False, "error": exc.detail})
@@ -1600,7 +1605,18 @@ def build_handler(service: RuntimeService):
 def run_server(host: str, port: int) -> None:
     service = RuntimeService(store=SessionStore(SESSION_FILE), config_store=AppConfigStore(CONFIG_FILE))
     service.start_executor_presence_loop()
-    server = ThreadingHTTPServer((host, port), build_handler(service))
+    server_holder: Dict[str, ThreadingHTTPServer] = {}
+
+    def _request_shutdown() -> None:
+        # Avoid shutting down directly in request thread to prevent deadlock.
+        server = server_holder.get("server")
+        if server is None:
+            return
+        threading.Thread(target=server.shutdown, name="runtime-shutdown", daemon=True).start()
+
+    handler_cls = build_handler(service, request_shutdown=_request_shutdown)
+    server = ThreadingHTTPServer((host, port), handler_cls)
+    server_holder["server"] = server
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -7,6 +7,15 @@ const { requestRuntime, waitForRuntimeReady } = require("./bridge/runtimeClient"
 // 是否打开开发者工具侧边栏
 const OPEN_DEV_TOOLS = !app.isPackaged;
 const RUNTIME_POLL_INTERVAL_MS = 2000;
+const IS_SERVICE_MODE = process.argv.includes("--service");
+const SERVICE_PID_FILE = "core-service.pid";
+
+if (IS_SERVICE_MODE) {
+  const gotServiceLock = app.requestSingleInstanceLock({ role: "service" });
+  if (!gotServiceLock) {
+    app.quit();
+  }
+}
 
 let mainWindow;
 let runtimeProcess = null;
@@ -14,6 +23,118 @@ let runtimeOwnedByElectron = false;
 let tray = null;
 let runtimeStatusTimer = null;
 let isQuitting = false;
+
+function spawnDetachedDesktop(args = []) {
+  const spawnArgs = app.isPackaged ? args : [app.getAppPath(), ...args];
+  const child = spawn(process.execPath, spawnArgs, {
+    detached: true,
+    stdio: "ignore",
+  });
+  child.unref();
+}
+
+function getServiceLaunchArgs() {
+  return ["--service"];
+}
+
+function getCoreServiceStartupStatus() {
+  if (!app.isPackaged) {
+    return { ok: true, supported: false, enabled: false, reason: "dev_mode_unsupported" };
+  }
+  const settings = app.getLoginItemSettings({
+    path: process.execPath,
+    args: getServiceLaunchArgs(),
+  });
+  return { ok: true, supported: true, enabled: Boolean(settings.openAtLogin) };
+}
+
+function setCoreServiceStartupEnabled(enabled) {
+  if (!app.isPackaged) {
+    return { ok: true, supported: false, enabled: false, reason: "dev_mode_unsupported" };
+  }
+  app.setLoginItemSettings({
+    openAtLogin: Boolean(enabled),
+    openAsHidden: true,
+    path: process.execPath,
+    args: getServiceLaunchArgs(),
+  });
+  return getCoreServiceStartupStatus();
+}
+
+function getServicePidFilePath() {
+  return path.join(app.getPath("userData"), SERVICE_PID_FILE);
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error && error.code === "EPERM";
+  }
+}
+
+function readServicePid() {
+  try {
+    const pidPath = getServicePidFilePath();
+    if (!fs.existsSync(pidPath)) {
+      return null;
+    }
+    const value = fs.readFileSync(pidPath, "utf8").trim();
+    const pid = Number.parseInt(value, 10);
+    return isPidAlive(pid) ? pid : null;
+  } catch (_error) {
+    return null;
+  }
+}
+
+function writeServicePid() {
+  try {
+    const pidPath = getServicePidFilePath();
+    fs.mkdirSync(path.dirname(pidPath), { recursive: true });
+    fs.writeFileSync(pidPath, String(process.pid), "utf8");
+  } catch (error) {
+    console.error(`failed to write service pid file: ${error.message}`);
+  }
+}
+
+function removeServicePidFile() {
+  try {
+    const pidPath = getServicePidFilePath();
+    if (fs.existsSync(pidPath)) {
+      fs.rmSync(pidPath, { force: true });
+    }
+  } catch (_error) {
+    // ignore cleanup failure
+  }
+}
+
+async function ensureServiceProcess() {
+  if (IS_SERVICE_MODE) {
+    return { ok: true, mode: "already_service_process" };
+  }
+  const servicePid = readServicePid();
+  if (servicePid) {
+    return { ok: true, mode: "already_running", pid: servicePid };
+  }
+  try {
+    spawnDetachedDesktop(getServiceLaunchArgs());
+    for (let i = 0; i < 40; i += 1) {
+      const pid = readServicePid();
+      if (pid) {
+        return { ok: true, mode: "started_new", pid };
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return { ok: false, mode: "pid_not_ready" };
+  } catch (error) {
+    console.error(`failed to launch service process: ${error.message}`);
+    return { ok: false, mode: "spawn_failed" };
+  }
+}
 
 function getPythonCommand() {
   if (process.env.PYTHON_EXECUTABLE) {
@@ -72,12 +193,6 @@ function showMainWindow() {
   mainWindow.focus();
 }
 
-function hideMainWindow() {
-  if (mainWindow && mainWindow.isVisible()) {
-    mainWindow.hide();
-  }
-}
-
 function destroyTray() {
   if (tray) {
     tray.destroy();
@@ -90,10 +205,19 @@ function rebuildTrayMenu(isRuntimeRunning) {
     return;
   }
   const menu = Menu.buildFromTemplate([
-    { label: "Open FlopsDesktop", click: showMainWindow },
+    {
+      label: "Open FlopsDesktop",
+      click: () => {
+        try {
+          spawnDetachedDesktop([]);
+        } catch (error) {
+          console.error(`failed to launch ui process: ${error.message}`);
+        }
+      },
+    },
     { type: "separator" },
     {
-      label: "Start Runtime",
+      label: "Start Core Service",
       enabled: !isRuntimeRunning,
       click: async () => {
         await startPythonRuntime({ forceRestart: false });
@@ -101,7 +225,7 @@ function rebuildTrayMenu(isRuntimeRunning) {
       },
     },
     {
-      label: "Stop Runtime",
+      label: "Stop Core Service",
       enabled: isRuntimeRunning,
       click: async () => {
         await stopRuntimeGracefully();
@@ -109,7 +233,7 @@ function rebuildTrayMenu(isRuntimeRunning) {
       },
     },
     {
-      label: "Restart Runtime",
+      label: "Restart Core Service",
       enabled: isRuntimeRunning,
       click: async () => {
         await restartPythonRuntime();
@@ -118,7 +242,7 @@ function rebuildTrayMenu(isRuntimeRunning) {
     },
     { type: "separator" },
     {
-      label: "Quit",
+      label: "Quit Flops",
       click: async () => {
         isQuitting = true;
         await stopRuntimeGracefully();
@@ -130,28 +254,39 @@ function rebuildTrayMenu(isRuntimeRunning) {
 }
 
 function ensureTrayVisible(isRuntimeRunning) {
-  if (!isRuntimeRunning) {
-    destroyTray();
+  if (!IS_SERVICE_MODE) {
     return;
   }
   if (!tray) {
-    tray = new Tray(makeTrayImage(true));
+    tray = new Tray(makeTrayImage(isRuntimeRunning));
     tray.setTitle("Flops");
-    tray.on("click", showMainWindow);
+    tray.on("click", () => {
+      try {
+        spawnDetachedDesktop([]);
+      } catch (error) {
+        console.error(`failed to launch ui process: ${error.message}`);
+      }
+    });
   } else {
-    tray.setImage(makeTrayImage(true));
+    tray.setImage(makeTrayImage(isRuntimeRunning));
     tray.setTitle("Flops");
   }
-  tray.setToolTip("FlopsDesktop Runtime: running");
-  rebuildTrayMenu(true);
+  tray.setToolTip(`FlopsDesktop Core: ${isRuntimeRunning ? "running" : "stopped"}`);
+  rebuildTrayMenu(isRuntimeRunning);
 }
 
 async function refreshRuntimeIndicator() {
+  if (!IS_SERVICE_MODE) {
+    return;
+  }
   const running = await isRuntimeReachable();
   ensureTrayVisible(running);
 }
 
 function startRuntimeStatusMonitor() {
+  if (!IS_SERVICE_MODE) {
+    return;
+  }
   if (runtimeStatusTimer) {
     clearInterval(runtimeStatusTimer);
   }
@@ -268,11 +403,49 @@ async function restartPythonRuntime() {
   return startPythonRuntime({ forceRestart: false });
 }
 
+async function startCoreServiceFromUi() {
+  const serviceState = await ensureServiceProcess();
+  if (!serviceState.ok) {
+    return { ok: false, mode: serviceState.mode };
+  }
+  const ready = await waitForRuntimeReady(60, 200);
+  return { ok: ready, mode: ready ? "service_running" : "service_start_timeout" };
+}
+
+async function stopCoreServiceFromUi() {
+  await reportExecutorOfflineBestEffort();
+  await requestRuntimeShutdownBestEffort();
+  const servicePid = readServicePid();
+  if (!servicePid) {
+    return { ok: true, mode: "service_not_running" };
+  }
+  try {
+    process.kill(servicePid, "SIGTERM");
+  } catch (error) {
+    return { ok: false, mode: `signal_failed:${error.message}` };
+  }
+
+  for (let i = 0; i < 50; i += 1) {
+    if (!isPidAlive(servicePid)) {
+      removeServicePidFile();
+      return { ok: true, mode: "stopped" };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+
+  return { ok: false, mode: "stop_timeout" };
+}
+
+async function restartCoreServiceFromUi() {
+  await stopCoreServiceFromUi();
+  return startCoreServiceFromUi();
+}
+
 async function requestRuntimeWithAutoStart(pathname, init) {
   try {
     return await requestRuntime(pathname, init);
   } catch (_error) {
-    const state = await startPythonRuntime({ forceRestart: false });
+    const state = IS_SERVICE_MODE ? await startPythonRuntime({ forceRestart: false }) : await startCoreServiceFromUi();
     if (!state.ok) {
       throw _error;
     }
@@ -314,8 +487,37 @@ async function reportExecutorOfflineBestEffort() {
   }
 }
 
+async function requestRuntimeShutdownBestEffort() {
+  try {
+    const reachable = await isRuntimeReachable();
+    if (!reachable) {
+      return { ok: true, mode: "already_stopped" };
+    }
+    await requestRuntime("/v1/runtime/shutdown", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    for (let i = 0; i < 30; i += 1) {
+      const up = await isRuntimeReachable();
+      if (!up) {
+        return { ok: true, mode: "shutdown_confirmed" };
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return { ok: false, mode: "shutdown_timeout" };
+  } catch (_error) {
+    return { ok: false, mode: "shutdown_failed" };
+  }
+}
+
 async function stopRuntimeGracefully() {
   await reportExecutorOfflineBestEffort();
+  const shutdown = await requestRuntimeShutdownBestEffort();
+  if (shutdown.ok) {
+    runtimeProcess = null;
+    runtimeOwnedByElectron = false;
+    return { ok: true, mode: shutdown.mode };
+  }
   return stopPythonRuntime();
 }
 
@@ -348,20 +550,21 @@ function registerIpcHandlers() {
   ipcMain.handle("core:auth:validate", async () => requestRuntimeWithAutoStart("/v1/auth/validate"));
   ipcMain.handle("core:runtime:info", async () => requestRuntimeStatusOnly());
   ipcMain.handle("core:runtime:start", async () => {
-    const res = await startPythonRuntime({ forceRestart: false });
-    await refreshRuntimeIndicator();
+    const res = await startCoreServiceFromUi();
     return res;
   });
   ipcMain.handle("core:runtime:restart", async () => {
-    const res = await restartPythonRuntime();
-    await refreshRuntimeIndicator();
+    const res = await restartCoreServiceFromUi();
     return res;
   });
   ipcMain.handle("core:runtime:stop", async () => {
-    const res = await stopRuntimeGracefully();
-    await refreshRuntimeIndicator();
+    const res = await stopCoreServiceFromUi();
     return res;
   });
+  ipcMain.handle("core:startup:get", async () => getCoreServiceStartupStatus());
+  ipcMain.handle("core:startup:set", async (_event, payload) =>
+    setCoreServiceStartupEnabled(Boolean(payload && payload.enabled)),
+  );
   ipcMain.handle("core:chat:listConversations", async () => requestRuntimeWithAutoStart("/v1/chat/conversations"));
   ipcMain.handle("core:chat:startConversation", async () =>
     requestRuntimeWithAutoStart("/v1/chat/start", {
@@ -452,47 +655,72 @@ function createWindow() {
     mainWindow.webContents.openDevTools();
   }
 
-  mainWindow.on("close", (event) => {
-    if (!isQuitting) {
-      event.preventDefault();
-      hideMainWindow();
-    }
-  });
-
   mainWindow.on("closed", () => {
     mainWindow = null;
   });
 }
 
 app.whenReady().then(async () => {
-  const runtimeState = await startPythonRuntime();
-  if (!runtimeState.ok) {
-    console.error("Python core runtime failed to start in time.");
+  if (IS_SERVICE_MODE && process.platform === "darwin" && app.dock) {
+    app.dock.hide();
   }
+
+  if (IS_SERVICE_MODE) {
+    writeServicePid();
+    const runtimeState = await startPythonRuntime();
+    if (!runtimeState.ok) {
+      console.error("Python core runtime failed to start in time.");
+    }
+    await refreshRuntimeIndicator();
+    startRuntimeStatusMonitor();
+    return;
+  }
+
+  await ensureServiceProcess();
   registerIpcHandlers();
   createWindow();
-  await refreshRuntimeIndicator();
-  startRuntimeStatusMonitor();
 });
 
 app.on("before-quit", () => {
   isQuitting = true;
+  if (!IS_SERVICE_MODE) {
+    return;
+  }
   stopRuntimeStatusMonitor();
   reportExecutorOfflineBestEffort().catch(() => {});
   stopPythonRuntime();
   destroyTray();
+  removeServicePidFile();
 });
 
 app.on("window-all-closed", () => {
-  if (process.platform !== "darwin") {
-    app.quit();
+  if (IS_SERVICE_MODE) {
+    return;
   }
+  app.quit();
 });
 
 app.on("activate", () => {
+  if (IS_SERVICE_MODE) {
+    return;
+  }
   if (!mainWindow) {
     createWindow();
     return;
   }
   showMainWindow();
+});
+
+process.on("SIGTERM", () => {
+  if (IS_SERVICE_MODE) {
+    isQuitting = true;
+    app.quit();
+  }
+});
+
+process.on("SIGINT", () => {
+  if (IS_SERVICE_MODE) {
+    isQuitting = true;
+    app.quit();
+  }
 });

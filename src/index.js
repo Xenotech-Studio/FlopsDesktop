@@ -82,6 +82,8 @@ function App() {
   const [streamStatus, setStreamStatus] = useState("");
   const [runtimeInfo, setRuntimeInfo] = useState(null);
   const [runtimeCtlLoading, setRuntimeCtlLoading] = useState(false);
+  const [startupSetting, setStartupSetting] = useState({ supported: false, enabled: false });
+  const [startupCtlLoading, setStartupCtlLoading] = useState(false);
   const [pendingAttachments, setPendingAttachments] = useState([]);
   const [availableModels, setAvailableModels] = useState({});
   const [selectedModel, setSelectedModel] = useState("");
@@ -306,6 +308,21 @@ function App() {
       return () => clearInterval(timer);
     }
     return undefined;
+  }, [coreApi]);
+
+  useEffect(() => {
+    if (!coreApi || typeof coreApi.startupGet !== "function") {
+      return;
+    }
+    coreApi
+      .startupGet()
+      .then((res) => {
+        setStartupSetting({
+          supported: Boolean(res?.supported),
+          enabled: Boolean(res?.enabled),
+        });
+      })
+      .catch(() => {});
   }, [coreApi]);
 
   async function handleLogin(event) {
@@ -640,6 +657,31 @@ function App() {
       setError(e.message || String(e));
     } finally {
       setRuntimeCtlLoading(false);
+    }
+  }
+
+  async function handleToggleStartup() {
+    setStartupCtlLoading(true);
+    setError("");
+    try {
+      if (
+        !coreApi ||
+        typeof coreApi.startupGet !== "function" ||
+        typeof coreApi.startupSet !== "function"
+      ) {
+        throw new Error("Core bridge is not available");
+      }
+      const current = await coreApi.startupGet();
+      const nextEnabled = !Boolean(current?.enabled);
+      const updated = await coreApi.startupSet({ enabled: nextEnabled });
+      setStartupSetting({
+        supported: Boolean(updated?.supported),
+        enabled: Boolean(updated?.enabled),
+      });
+    } catch (e) {
+      setError(e.message || String(e));
+    } finally {
+      setStartupCtlLoading(false);
     }
   }
 
@@ -1115,18 +1157,33 @@ function App() {
                   Executor: {runtimeInfo?.executor?.registered ? "registered" : "pending"}
                 </div>
                 <div className="conversation-meta">
-                  Runtime: {runtimeUp ? "running" : "stopped"}
+                  Core Service: {runtimeUp ? "running" : "stopped"}
+                </div>
+                <div className="conversation-meta">
+                  Core Service Startup:{" "}
+                  {startupSetting.supported
+                    ? startupSetting.enabled
+                      ? "enabled"
+                      : "disabled"
+                    : "not supported in dev"}
                 </div>
               </div>
               <div className="actions-row runtime-actions">
                 <button onClick={handleRuntimeStart} disabled={runtimeCtlLoading} className="btn btn-secondary">
-                  Start Core
+                  Start Core Service
                 </button>
                 <button onClick={handleRuntimeRestart} disabled={runtimeCtlLoading} className="btn btn-secondary">
-                  Restart Core
+                  Restart Core Service
                 </button>
                 <button onClick={handleRuntimeStop} disabled={runtimeCtlLoading} className="btn btn-secondary">
-                  Stop Core
+                  Stop Core Service
+                </button>
+                <button
+                  onClick={handleToggleStartup}
+                  disabled={startupCtlLoading || !startupSetting.supported}
+                  className="btn btn-secondary"
+                >
+                  {startupSetting.enabled ? "Disable Startup" : "Enable Startup"}
                 </button>
                 <button onClick={handleLogout} disabled={loading} className="btn btn-secondary">
                   Logout

@@ -11,6 +11,8 @@ contextBridge.exposeInMainWorld("flopsCore", {
   runtimeStart: () => ipcRenderer.invoke("core:runtime:start"),
   runtimeRestart: () => ipcRenderer.invoke("core:runtime:restart"),
   runtimeStop: () => ipcRenderer.invoke("core:runtime:stop"),
+  startupGet: () => ipcRenderer.invoke("core:startup:get"),
+  startupSet: (payload) => ipcRenderer.invoke("core:startup:set", payload),
   listConversations: () => ipcRenderer.invoke("core:chat:listConversations"),
   startConversation: () => ipcRenderer.invoke("core:chat:startConversation"),
   sendMessage: (payload) => ipcRenderer.invoke("core:chat:send", payload),
