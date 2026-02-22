@@ -610,10 +610,31 @@ function App() {
     setRuntimeCtlLoading(true);
     setError("");
     try {
-      if (!coreApi || typeof coreApi.runtimeRestart !== "function") {
+      if (
+        !coreApi ||
+        typeof coreApi.runtimeStart !== "function" ||
+        typeof coreApi.runtimeStop !== "function"
+      ) {
         throw new Error("Core bridge is not available");
       }
-      await coreApi.runtimeRestart();
+      await coreApi.runtimeStop();
+      await coreApi.runtimeStart();
+      await refreshRuntimeInfo();
+    } catch (e) {
+      setError(e.message || String(e));
+    } finally {
+      setRuntimeCtlLoading(false);
+    }
+  }
+
+  async function handleRuntimeStop() {
+    setRuntimeCtlLoading(true);
+    setError("");
+    try {
+      if (!coreApi || typeof coreApi.runtimeStop !== "function") {
+        throw new Error("Core bridge is not available");
+      }
+      await coreApi.runtimeStop();
       await refreshRuntimeInfo();
     } catch (e) {
       setError(e.message || String(e));
@@ -1103,6 +1124,9 @@ function App() {
                 </button>
                 <button onClick={handleRuntimeRestart} disabled={runtimeCtlLoading} className="btn btn-secondary">
                   Restart Core
+                </button>
+                <button onClick={handleRuntimeStop} disabled={runtimeCtlLoading} className="btn btn-secondary">
+                  Stop Core
                 </button>
                 <button onClick={handleLogout} disabled={loading} className="btn btn-secondary">
                   Logout

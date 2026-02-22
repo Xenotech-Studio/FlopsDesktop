@@ -573,6 +573,23 @@ class RemoteFlopsClient:
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
+    def offline_executor(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        user_id: str,
+        device_id: str,
+    ) -> Dict[str, Any]:
+        return self._request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/local_executor/offline",
+            token=access_token,
+            payload={"user_id": user_id, "device_id": device_id},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
     def pull_executor_task(
         self,
         *,
@@ -963,6 +980,32 @@ class RuntimeService:
             "has_session": session is not None,
             "executor": state,
         }
+
+    def set_executor_offline(self) -> Dict[str, Any]:
+        session = self.store.load()
+        if not session:
+            with self._executor_lock:
+                self._executor_state["registered"] = False
+            return {"ok": True, "reported": False, "reason": "no_session"}
+
+        device = self._device_info()
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        try:
+            self.remote.offline_executor(
+                base_url=session.server_base_url,
+                access_token=session.access_token,
+                user_id=session.user_id,
+                device_id=device["device_id"],
+            )
+            with self._executor_lock:
+                self._executor_state["registered"] = False
+                self._executor_state["last_success_at"] = now
+                self._executor_state["last_error"] = None
+            return {"ok": True, "reported": True, "device_id": device["device_id"]}
+        except RuntimeErrorResponse as exc:
+            with self._executor_lock:
+                self._executor_state["last_error"] = f"{exc.status_code}: {exc.detail}"
+            return {"ok": False, "reported": False, "error": f"{exc.status_code}: {exc.detail}"}
 
     def submit_sensitive_review_decision(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         session = self._load_session_or_raise()
@@ -1524,6 +1567,9 @@ def build_handler(service: RuntimeService):
                 if path == "/v1/executor/config":
                     _json_response(self, 200, service.set_executor_config(payload))
                     return
+                if path == "/v1/executor/offline":
+                    _json_response(self, 200, service.set_executor_offline())
+                    return
                 if path == "/v1/executor/command":
                     _json_response(self, 200, service.exec_workspace_command(payload))
                     return
@@ -1561,6 +1607,10 @@ def run_server(host: str, port: int) -> None:
         pass
     finally:
         service.stop_executor_presence_loop()
+        try:
+            service.set_executor_offline()
+        except Exception:
+            pass
         server.server_close()
 
 
