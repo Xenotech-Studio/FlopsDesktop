@@ -1,44 +1,93 @@
 #!/usr/bin/env node
 
-const path = require("path");
 const { spawnSync } = require("child_process");
+const path = require("path");
 
-const projectRoot = path.resolve(__dirname, "..");
+const rootDir = path.resolve(__dirname, "..");
 
-function runStep(title, command, args) {
-  console.log(`\n==> ${title}`);
+function run(command, args, options = {}) {
   const result = spawnSync(command, args, {
-    cwd: projectRoot,
     stdio: "inherit",
-    env: process.env,
+    cwd: options.cwd || rootDir,
+    env: options.env || process.env,
   });
+  if (result.error) {
+    throw result.error;
+  }
   if (result.status !== 0) {
-    throw new Error(`${title} failed (exit code: ${result.status ?? "unknown"})`);
+    process.exit(result.status || 1);
   }
 }
 
-function runNodeStep(title, scriptPath, args = []) {
-  runStep(title, process.execPath, [scriptPath, ...args]);
+function runNodeScript(scriptName) {
+  run(process.execPath, [path.join(rootDir, "scripts", scriptName)]);
 }
 
-function main() {
-  console.log("Starting FlopsDesktop full build pipeline...");
-
-  runNodeStep("Build embedded Python runtime", path.join(projectRoot, "scripts", "build-runtime.js"));
-  runNodeStep("Build renderer assets", require.resolve("webpack-cli/bin/cli.js"), [
+function runRendererBuild() {
+  run(process.execPath, [
+    require.resolve("webpack-cli/bin/cli.js"),
     "--config",
     "config/webpack.config.js",
     "--mode",
     "production",
   ]);
-  runNodeStep("Package desktop installers", require.resolve("electron-builder/cli.js"), ["--publish", "never"]);
-
-  console.log("\nBuild pipeline completed successfully.");
 }
 
-try {
-  main();
-} catch (error) {
-  console.error(`\nBuild failed: ${error.message}`);
-  process.exit(1);
+function runDesktopBuild(options = {}) {
+  const { quick = false } = options;
+  const env = quick
+    ? {
+        ...process.env,
+        CSC_IDENTITY_AUTO_DISCOVERY: "false",
+        CSC_FOR_PULL_REQUEST: "true",
+      }
+    : process.env;
+  run(process.execPath, [require.resolve("electron-builder/cli.js"), "--publish", "never"], { env });
 }
+
+function printUsage() {
+  console.log(
+    [
+      "Usage:",
+      "  yarn build [target]",
+      "",
+      "Targets:",
+      "  desktop   Build runtime + renderer + desktop package with signing (default)",
+      "  quick     Build desktop package without signing",
+      "  headless  Build CLI + core headless bundle",
+    ].join("\n"),
+  );
+}
+
+const rawArg = String(process.argv[2] || "").trim().toLowerCase();
+const target = rawArg || "desktop";
+
+if (target === "help" || target === "--help" || target === "-h") {
+  printUsage();
+  process.exit(0);
+}
+
+if (target === "headless") {
+  runNodeScript("build-headless.js");
+  process.exit(0);
+}
+
+if (target === "desktop") {
+  runNodeScript("build-runtime.js");
+  runNodeScript("build-cli.js");
+  runRendererBuild();
+  runDesktopBuild();
+  process.exit(0);
+}
+
+if (target === "quick") {
+  runNodeScript("build-runtime.js");
+  runNodeScript("build-cli.js");
+  runRendererBuild();
+  runDesktopBuild({ quick: true });
+  process.exit(0);
+}
+
+console.error(`Unknown build target: ${target}`);
+printUsage();
+process.exit(1);

@@ -19,6 +19,49 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 RUNTIME_SCRIPT = ROOT_DIR / "python_core" / "runtime.py"
 
 
+def _runtime_binary_names() -> list[str]:
+    if sys.platform.startswith("win"):
+        return ["flops-core.exe", "flops-runtime.exe"]
+    return ["flops-core", "flops-runtime"]
+
+
+def _runtime_binary_candidates() -> list[Path]:
+    names = _runtime_binary_names()
+    candidates: list[Path] = []
+    current_dir = Path(__file__).resolve().parent
+    executable_dir = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else current_dir
+
+    for name in names:
+        candidates.append(executable_dir / name)
+        candidates.append(executable_dir / "flops-core" / name)
+        candidates.append(executable_dir.parent / "flops-core" / name)
+        candidates.append(executable_dir.parent / "runtime" / "flops-core" / name)
+    for name in names:
+        candidates.append(ROOT_DIR / "build" / "runtime" / sys.platform / name)
+        candidates.append(ROOT_DIR / "build" / "runtime" / sys.platform / "flops-core" / name)
+    for name in names:
+        candidates.append(ROOT_DIR / "build" / "runtime" / name)
+        candidates.append(ROOT_DIR / "build" / "runtime" / "flops-core" / name)
+
+    # Deduplicate by resolved string path while preserving order.
+    seen = set()
+    deduped: list[Path] = []
+    for candidate in candidates:
+        key = str(candidate)
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(candidate)
+    return deduped
+
+
+def _locate_runtime_binary() -> Optional[Path]:
+    for candidate in _runtime_binary_candidates():
+        if candidate.exists() and candidate.is_file():
+            return candidate
+    return None
+
+
 def _request(
     path: str,
     method: str = "GET",
@@ -53,9 +96,15 @@ def ensure_runtime() -> None:
     if _runtime_healthy():
         return
 
-    python_cmd = sys.executable or ("python" if sys.platform.startswith("win") else "python3")
+    runtime_binary = _locate_runtime_binary()
+    if runtime_binary:
+        launch_cmd = [str(runtime_binary)]
+    else:
+        python_cmd = sys.executable or ("python" if sys.platform.startswith("win") else "python3")
+        launch_cmd = [python_cmd, str(RUNTIME_SCRIPT)]
+
     subprocess.Popen(  # noqa: S603
-        [python_cmd, str(RUNTIME_SCRIPT)],
+        launch_cmd,
         cwd=str(ROOT_DIR),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

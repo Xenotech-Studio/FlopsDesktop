@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage } = require("electron");
+const { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, dialog } = require("electron");
 const { spawn, spawnSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
@@ -9,6 +9,8 @@ const OPEN_DEV_TOOLS = !app.isPackaged;
 const RUNTIME_POLL_INTERVAL_MS = 2000;
 const IS_SERVICE_MODE = process.argv.includes("--service");
 const SERVICE_PID_FILE = "core-service.pid";
+const CLI_COMMAND_PATH = "/usr/local/bin/flops";
+const CLI_SHIM_MARKER = "# FlopsDesktop CLI shim";
 
 if (IS_SERVICE_MODE) {
   const gotServiceLock = app.requestSingleInstanceLock({ role: "service" });
@@ -23,6 +25,220 @@ let runtimeOwnedByElectron = false;
 let tray = null;
 let runtimeStatusTimer = null;
 let isQuitting = false;
+
+function getPackagedCliBinaryPath() {
+  if (!app.isPackaged) {
+    return null;
+  }
+  const binaryName = process.platform === "win32" ? "flops-cli.exe" : "flops-cli";
+  const bundleDirName = "flops-cli";
+  const candidates = [
+    path.join(process.resourcesPath, "cli", process.platform, bundleDirName, binaryName),
+    path.join(process.resourcesPath, "cli", bundleDirName, binaryName),
+    path.join(process.resourcesPath, "cli", process.platform, binaryName),
+    path.join(process.resourcesPath, "cli", binaryName),
+  ];
+  return candidates.find((candidatePath) => fs.existsSync(candidatePath)) || null;
+}
+
+function escapeShellArg(value) {
+  return String(value).replace(/'/g, "'\\''");
+}
+
+function escapeAppleScriptString(value) {
+  return String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+function runWithMacAdminPrivileges(shellCommand) {
+  const appleScript = `do shell script "${escapeAppleScriptString(shellCommand)}" with administrator privileges`;
+  const result = spawnSync("osascript", ["-e", appleScript], { encoding: "utf8" });
+  if (result.error) {
+    return { ok: false, mode: `osascript_failed:${result.error.message}` };
+  }
+  if (result.status !== 0) {
+    const detail = (result.stderr || result.stdout || "").trim() || "unknown_error";
+    return { ok: false, mode: `authorization_failed:${detail}` };
+  }
+  return { ok: true, mode: "authorized" };
+}
+
+function getCliShimScriptContent() {
+  const cliBinaryPath = getPackagedCliBinaryPath();
+  if (!cliBinaryPath) {
+    return null;
+  }
+  const escapedCliBinary = escapeShellArg(cliBinaryPath);
+  return [
+    "#!/usr/bin/env bash",
+    CLI_SHIM_MARKER,
+    `'${escapedCliBinary}' "$@"`,
+    "",
+  ].join("\n");
+}
+
+function getCliInstallStatus() {
+  if (process.platform !== "darwin") {
+    return { supported: false, installed: false, reason: "unsupported_platform" };
+  }
+  if (!app.isPackaged) {
+    return { supported: false, installed: false, reason: "dev_mode_unsupported" };
+  }
+  if (!fs.existsSync(CLI_COMMAND_PATH)) {
+    return { supported: true, installed: false, path: CLI_COMMAND_PATH };
+  }
+  try {
+    const content = fs.readFileSync(CLI_COMMAND_PATH, "utf8");
+    return {
+      supported: true,
+      installed: content.includes(CLI_SHIM_MARKER),
+      path: CLI_COMMAND_PATH,
+    };
+  } catch (_error) {
+    return { supported: true, installed: true, path: CLI_COMMAND_PATH };
+  }
+}
+
+function installCliCommand() {
+  if (process.platform !== "darwin") {
+    return { ok: false, mode: "unsupported_platform" };
+  }
+  if (!app.isPackaged) {
+    return { ok: false, mode: "dev_mode_unsupported" };
+  }
+  const cliBinaryPath = getPackagedCliBinaryPath();
+  if (!cliBinaryPath) {
+    return { ok: false, mode: "cli_binary_missing" };
+  }
+  const shimContent = getCliShimScriptContent();
+  if (!shimContent) {
+    return { ok: false, mode: "shim_build_failed" };
+  }
+  try {
+    const tempShimPath = path.join(app.getPath("userData"), "flops-cli-shim.tmp");
+    fs.writeFileSync(tempShimPath, shimContent, { encoding: "utf8", mode: 0o755 });
+    fs.chmodSync(tempShimPath, 0o755);
+    const installCmd = `install -m 755 '${escapeShellArg(tempShimPath)}' '${escapeShellArg(CLI_COMMAND_PATH)}'`;
+    const privilegedRun = runWithMacAdminPrivileges(installCmd);
+    fs.rmSync(tempShimPath, { force: true });
+    if (!privilegedRun.ok) {
+      return { ok: false, mode: privilegedRun.mode, path: CLI_COMMAND_PATH };
+    }
+    return { ok: true, mode: "installed", path: CLI_COMMAND_PATH };
+  } catch (error) {
+    return { ok: false, mode: `install_failed:${error.message}`, path: CLI_COMMAND_PATH };
+  }
+}
+
+function uninstallCliCommand() {
+  if (process.platform !== "darwin") {
+    return { ok: false, mode: "unsupported_platform" };
+  }
+  if (!fs.existsSync(CLI_COMMAND_PATH)) {
+    return { ok: true, mode: "already_removed", path: CLI_COMMAND_PATH };
+  }
+  const removeCmd = `rm -f '${escapeShellArg(CLI_COMMAND_PATH)}'`;
+  const privilegedRun = runWithMacAdminPrivileges(removeCmd);
+  if (!privilegedRun.ok) {
+    return { ok: false, mode: privilegedRun.mode, path: CLI_COMMAND_PATH };
+  }
+  return { ok: true, mode: "removed", path: CLI_COMMAND_PATH };
+}
+
+function showInfoDialog(message, detail) {
+  dialog.showMessageBox({
+    type: "info",
+    title: "Flops CLI",
+    message,
+    detail,
+  });
+}
+
+function showErrorDialog(message, detail) {
+  dialog.showMessageBox({
+    type: "error",
+    title: "Flops CLI",
+    message,
+    detail,
+  });
+}
+
+function setupMainMenu() {
+  if (IS_SERVICE_MODE) {
+    return;
+  }
+  const cliStatus = getCliInstallStatus();
+  const canInstall = Boolean(cliStatus.supported && !cliStatus.installed);
+  const canUninstall = Boolean(cliStatus.supported && cliStatus.installed);
+  const template = [
+    {
+      label: app.name,
+      submenu: [{ role: "about" }, { type: "separator" }, { role: "quit" }],
+    },
+    {
+      label: "CLI",
+      submenu: [
+        {
+          label: "Install 'flops' Command",
+          enabled: canInstall,
+          click: () => {
+            const result = installCliCommand();
+            if (result.ok) {
+              showInfoDialog("CLI command installed", `You can now run:\n\nflops --help`);
+            } else {
+              showErrorDialog(
+                "Failed to install CLI command",
+                `Target path: ${CLI_COMMAND_PATH}\n\n${result.mode}`,
+              );
+            }
+            setupMainMenu();
+          },
+        },
+        {
+          label: "Uninstall 'flops' Command",
+          enabled: canUninstall,
+          click: () => {
+            const result = uninstallCliCommand();
+            if (result.ok) {
+              showInfoDialog("CLI command removed", `Removed: ${CLI_COMMAND_PATH}`);
+            } else {
+              showErrorDialog("Failed to remove CLI command", result.mode);
+            }
+            setupMainMenu();
+          },
+        },
+        {
+          label: "Show CLI Install Status",
+          click: () => {
+            const status = getCliInstallStatus();
+            if (!status.supported) {
+              showInfoDialog("CLI install is unavailable", `Reason: ${status.reason}`);
+              return;
+            }
+            showInfoDialog(
+              "CLI install status",
+              status.installed
+                ? `Installed at: ${CLI_COMMAND_PATH}`
+                : `Not installed.\nTarget path: ${CLI_COMMAND_PATH}`,
+            );
+          },
+        },
+      ],
+    },
+    {
+      label: "Edit",
+      submenu: [{ role: "undo" }, { role: "redo" }, { type: "separator" }, { role: "copy" }, { role: "paste" }],
+    },
+    {
+      label: "View",
+      submenu: [{ role: "reload" }, { role: "forceReload" }, { role: "toggleDevTools" }],
+    },
+    {
+      label: "Window",
+      submenu: [{ role: "minimize" }, { role: "zoom" }, { type: "separator" }, { role: "front" }],
+    },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
 
 function spawnDetachedDesktop(args = []) {
   const spawnArgs = app.isPackaged ? args : [app.getAppPath(), ...args];
@@ -144,10 +360,17 @@ function getPythonCommand() {
 }
 
 function getPackagedRuntimeBinaryPath() {
-  const binaryName = process.platform === "win32" ? "flops-runtime.exe" : "flops-runtime";
+  const binaryNames = process.platform === "win32" ? ["flops-core.exe", "flops-runtime.exe"] : ["flops-core", "flops-runtime"];
+  const bundleNames = ["flops-core", "flops-runtime"];
   const candidates = [
-    path.join(process.resourcesPath, "runtime", process.platform, binaryName),
-    path.join(process.resourcesPath, "runtime", binaryName),
+    ...bundleNames.flatMap((bundleName) =>
+      binaryNames.map((binaryName) => path.join(process.resourcesPath, "runtime", process.platform, bundleName, binaryName)),
+    ),
+    ...bundleNames.flatMap((bundleName) =>
+      binaryNames.map((binaryName) => path.join(process.resourcesPath, "runtime", bundleName, binaryName)),
+    ),
+    ...binaryNames.map((binaryName) => path.join(process.resourcesPath, "runtime", process.platform, binaryName)),
+    ...binaryNames.map((binaryName) => path.join(process.resourcesPath, "runtime", binaryName)),
   ];
   return candidates.find((candidatePath) => fs.existsSync(candidatePath)) || null;
 }
@@ -678,6 +901,7 @@ app.whenReady().then(async () => {
 
   await ensureServiceProcess();
   registerIpcHandlers();
+  setupMainMenu();
   createWindow();
 });
 

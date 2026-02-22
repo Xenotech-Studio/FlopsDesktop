@@ -11,9 +11,6 @@
     "electron": "electron .",
     "dev": "concurrently \"yarn start\" \"wait-on http://localhost:3000 && electron .\"",
     "cli": "node ./cli/flops.js",
-    "build:runtime": "node ./scripts/build-runtime.js",
-    "build:renderer": "webpack --config config/webpack.config.js --mode production",
-    "build:desktop": "electron-builder --publish never",
     "build": "node ./scripts/build-all.js"
   },
   "dependencies": {
@@ -56,6 +53,13 @@
       {
         "from": "build/runtime",
         "to": "runtime",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "build/cli",
+        "to": "cli",
         "filter": [
           "**/*"
         ]

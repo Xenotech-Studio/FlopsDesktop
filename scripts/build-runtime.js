@@ -4,94 +4,54 @@ const fs = require("fs");
 const path = require("path");
 const { spawnSync } = require("child_process");
 
-const projectRoot = path.resolve(__dirname, "..");
-const runtimeEntry = path.join(projectRoot, "python_core", "runtime.py");
-const platformOutputDir = path.join(projectRoot, "build", "runtime", process.platform);
-const tempDir = path.join(projectRoot, "build", ".pyinstaller");
-const runtimeName = "flops-runtime";
-const runtimeBinaryName = process.platform === "win32" ? `${runtimeName}.exe` : runtimeName;
-const runtimeBinaryPath = path.join(platformOutputDir, runtimeBinaryName);
+const rootDir = path.resolve(__dirname, "..");
+const runtimeSource = path.join(rootDir, "python_core", "runtime.py");
+const platformKey = process.platform;
+const runtimeDistDir = path.join(rootDir, "build", "runtime", platformKey);
+const workDir = path.join(rootDir, "build", ".pyinstaller-runtime");
+const bundleDirName = "flops-core";
+const binaryName = process.platform === "win32" ? "flops-core.exe" : "flops-core";
 
-function runCommand(command, args, errorMessage) {
-  const result = spawnSync(command, args, {
-    cwd: projectRoot,
-    stdio: "inherit",
-    env: process.env,
-  });
+function run(command, args) {
+  const result = spawnSync(command, args, { stdio: "inherit", cwd: rootDir });
+  if (result.error) {
+    throw result.error;
+  }
   if (result.status !== 0) {
-    throw new Error(errorMessage);
+    process.exit(result.status || 1);
   }
 }
 
-function ensurePyInstaller(pythonCommand) {
-  const check = spawnSync(pythonCommand, ["-m", "PyInstaller", "--version"], {
-    cwd: projectRoot,
-    stdio: "ignore",
-    env: process.env,
-  });
-  if (check.status !== 0) {
-    throw new Error(
-      `PyInstaller not found for ${pythonCommand}. Install it with "${pythonCommand} -m pip install pyinstaller".`,
-    );
-  }
-}
-
-function resolvePythonCommand() {
-  if (process.env.PYTHON_EXECUTABLE) {
-    return process.env.PYTHON_EXECUTABLE;
-  }
-  return process.platform === "win32" ? "python" : "python3";
-}
-
-function cleanTargetBinary() {
-  if (fs.existsSync(runtimeBinaryPath)) {
-    fs.rmSync(runtimeBinaryPath, { force: true });
-  }
-}
-
-function main() {
-  if (!fs.existsSync(runtimeEntry)) {
-    throw new Error(`Runtime entry not found: ${runtimeEntry}`);
-  }
-
-  const pythonCommand = resolvePythonCommand();
-  ensurePyInstaller(pythonCommand);
-
-  fs.mkdirSync(platformOutputDir, { recursive: true });
-  fs.mkdirSync(tempDir, { recursive: true });
-  cleanTargetBinary();
-
-  runCommand(
-    pythonCommand,
-    [
-      "-m",
-      "PyInstaller",
-      "--noconfirm",
-      "--clean",
-      "--onefile",
-      "--name",
-      runtimeName,
-      "--distpath",
-      platformOutputDir,
-      "--workpath",
-      path.join(tempDir, "work"),
-      "--specpath",
-      path.join(tempDir, "spec"),
-      runtimeEntry,
-    ],
-    "Failed to build embedded Python runtime.",
-  );
-
-  if (!fs.existsSync(runtimeBinaryPath)) {
-    throw new Error(`Built runtime not found at: ${runtimeBinaryPath}`);
-  }
-
-  console.log(`Embedded runtime ready: ${runtimeBinaryPath}`);
-}
-
-try {
-  main();
-} catch (error) {
-  console.error(error.message);
+if (!fs.existsSync(runtimeSource)) {
+  console.error(`runtime source not found: ${runtimeSource}`);
   process.exit(1);
 }
+
+fs.mkdirSync(runtimeDistDir, { recursive: true });
+fs.mkdirSync(workDir, { recursive: true });
+fs.rmSync(path.join(runtimeDistDir, bundleDirName), { recursive: true, force: true });
+fs.rmSync(path.join(runtimeDistDir, binaryName), { recursive: true, force: true });
+
+run("python3", [
+  "-m",
+  "PyInstaller",
+  "--noconfirm",
+  "--clean",
+  "--onedir",
+  "--name",
+  bundleDirName,
+  "--distpath",
+  runtimeDistDir,
+  "--workpath",
+  workDir,
+  "--specpath",
+  workDir,
+  runtimeSource,
+]);
+
+const outputPath = path.join(runtimeDistDir, bundleDirName, binaryName);
+if (!fs.existsSync(outputPath)) {
+  console.error(`runtime binary not generated: ${outputPath}`);
+  process.exit(1);
+}
+console.log(`built runtime binary: ${outputPath}`);

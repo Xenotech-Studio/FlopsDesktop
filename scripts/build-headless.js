@@ -1,0 +1,110 @@
+#!/usr/bin/env node
+
+const fs = require("fs");
+const path = require("path");
+const { spawnSync } = require("child_process");
+
+const rootDir = path.resolve(__dirname, "..");
+const platformKey = process.platform;
+const archKey = process.arch;
+const binDir = path.join(rootDir, "build", "headless", "bin");
+const releaseDir = path.join(rootDir, "release");
+const runtimeBinaryName = process.platform === "win32" ? "flops-core.exe" : "flops-core";
+const cliBinaryName = process.platform === "win32" ? "flops-cli.exe" : "flops-cli";
+const runtimeBundleName = "flops-core";
+const cliBundleName = "flops-cli";
+const commandName = process.platform === "win32" ? "flops.cmd" : "flops";
+const runtimeBuiltPath = path.join(rootDir, "build", "runtime", platformKey, runtimeBundleName);
+const cliBuiltPath = path.join(rootDir, "build", "cli", platformKey, cliBundleName);
+
+function run(command, args, options = {}) {
+  const result = spawnSync(command, args, {
+    stdio: "inherit",
+    cwd: options.cwd || rootDir,
+  });
+  if (result.error) {
+    throw result.error;
+  }
+  if (result.status !== 0) {
+    process.exit(result.status || 1);
+  }
+}
+
+function writeFile(filePath, content, mode) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, content, "utf8");
+  if (mode) {
+    fs.chmodSync(filePath, mode);
+  }
+}
+
+run("node", [path.join("scripts", "build-runtime.js")], { cwd: rootDir });
+run("node", [path.join("scripts", "build-cli.js")], { cwd: rootDir });
+
+fs.mkdirSync(binDir, { recursive: true });
+fs.rmSync(path.join(binDir, runtimeBundleName), { recursive: true, force: true });
+fs.rmSync(path.join(binDir, cliBundleName), { recursive: true, force: true });
+
+const runtimeTargetPath = path.join(binDir, runtimeBundleName);
+const cliTargetPath = path.join(binDir, cliBundleName);
+fs.cpSync(runtimeBuiltPath, runtimeTargetPath, { recursive: true });
+fs.cpSync(cliBuiltPath, cliTargetPath, { recursive: true });
+
+if (process.platform === "win32") {
+  writeFile(
+    path.join(binDir, commandName),
+    "@echo off\r\n\"%~dp0flops-cli\\flops-cli.exe\" %*\r\n",
+  );
+} else {
+  writeFile(
+    path.join(binDir, commandName),
+    "#!/usr/bin/env bash\n\"$(dirname \"$0\")/flops-cli/flops-cli\" \"$@\"\n",
+    0o755,
+  );
+}
+
+const packageDirName = `flops-headless-${platformKey}-${archKey}`;
+const stagedDir = path.join(rootDir, "build", "headless", packageDirName);
+const stagedBin = path.join(stagedDir, "bin");
+fs.rmSync(stagedDir, { recursive: true, force: true });
+fs.mkdirSync(stagedBin, { recursive: true });
+
+for (const dirname of [runtimeBundleName, cliBundleName]) {
+  fs.cpSync(path.join(binDir, dirname), path.join(stagedBin, dirname), { recursive: true });
+}
+const commandSource = path.join(binDir, commandName);
+const commandTarget = path.join(stagedBin, commandName);
+fs.copyFileSync(commandSource, commandTarget);
+if (process.platform !== "win32") {
+  fs.chmodSync(commandTarget, 0o755);
+  fs.chmodSync(path.join(stagedBin, runtimeBundleName, runtimeBinaryName), 0o755);
+  fs.chmodSync(path.join(stagedBin, cliBundleName, cliBinaryName), 0o755);
+}
+
+writeFile(
+  path.join(stagedDir, "README.md"),
+  [
+    "# Flops Headless Bundle",
+    "",
+    "- `bin/flops-core/`: Flops Core runtime bundle",
+    "- `bin/flops-cli/`: Flops CLI bundle",
+    "- `bin/flops`: convenience command wrapper",
+    "",
+    "Run commands with:",
+    "",
+    "```bash",
+    "./bin/flops --help",
+    "```",
+    "",
+  ].join("\n"),
+);
+
+fs.mkdirSync(releaseDir, { recursive: true });
+if (process.platform === "win32") {
+  console.log(`headless bundle prepared: ${stagedDir}`);
+  process.exit(0);
+}
+
+const archiveName = `${packageDirName}.tar.gz`;
+run("tar", ["-czf", path.join(releaseDir, archiveName), "-C", path.dirname(stagedDir), packageDirName]);
+console.log(`headless archive generated: ${path.join(releaseDir, archiveName)}`);
