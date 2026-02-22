@@ -16,7 +16,7 @@ from typing import Any, Dict, Optional
 
 RUNTIME_BASE_URL = "http://127.0.0.1:18300"
 ROOT_DIR = Path(__file__).resolve().parents[1]
-RUNTIME_SCRIPT = ROOT_DIR / "python_core" / "runtime_server.py"
+RUNTIME_SCRIPT = ROOT_DIR / "python_core" / "runtime.py"
 
 
 def _request(

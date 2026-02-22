@@ -958,6 +958,7 @@ class RuntimeService:
         session = self.store.load()
         return {
             "ok": True,
+            "runtime_up": True,
             "device": device,
             "has_session": session is not None,
             "executor": state,

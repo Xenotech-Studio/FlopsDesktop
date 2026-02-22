@@ -133,6 +133,20 @@ function App() {
     return selectedModel || fallbackModelName;
   }, [effectiveModelOptions, selectedModel, fallbackModelName]);
 
+  const runtimeUp = useMemo(() => {
+    if (!runtimeInfo) {
+      return false;
+    }
+    if (typeof runtimeInfo.runtime_up === "boolean") {
+      return runtimeInfo.runtime_up;
+    }
+    // Backward compatibility: older runtime info payloads may only expose `ok`.
+    if (typeof runtimeInfo.ok === "boolean") {
+      return runtimeInfo.ok;
+    }
+    return false;
+  }, [runtimeInfo]);
+
   useEffect(() => {
     function handleDocumentPointerDown(event) {
       if (modelMenuRef.current && !modelMenuRef.current.contains(event.target)) {
@@ -1080,7 +1094,7 @@ function App() {
                   Executor: {runtimeInfo?.executor?.registered ? "registered" : "pending"}
                 </div>
                 <div className="conversation-meta">
-                  Runtime: {runtimeInfo?.runtime_up ? "running" : "stopped"}
+                  Runtime: {runtimeUp ? "running" : "stopped"}
                 </div>
               </div>
               <div className="actions-row runtime-actions">
