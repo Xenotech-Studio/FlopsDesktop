@@ -9,6 +9,7 @@ const OPEN_DEV_TOOLS = !app.isPackaged;
 const RUNTIME_POLL_INTERVAL_MS = 2000;
 const IS_SERVICE_MODE = process.argv.includes("--service");
 const SERVICE_PID_FILE = "core-service.pid";
+const SERVICE_LAUNCH_AGENT_LABEL = "com.flops.desktop.service";
 const CLI_COMMAND_PATH = "/usr/local/bin/flops";
 const CLI_SHIM_MARKER = "# FlopsDesktop CLI shim";
 
@@ -253,9 +254,110 @@ function getServiceLaunchArgs() {
   return ["--service"];
 }
 
+function getServiceLaunchAgentPlistPath() {
+  return path.join(app.getPath("home"), "Library", "LaunchAgents", `${SERVICE_LAUNCH_AGENT_LABEL}.plist`);
+}
+
+function escapePlistXml(value) {
+  return String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+function buildServiceLaunchAgentPlist() {
+  const programArgs = [process.execPath, ...getServiceLaunchArgs()]
+    .map((arg) => `    <string>${escapePlistXml(arg)}</string>`)
+    .join("\n");
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+    '<plist version="1.0">',
+    "<dict>",
+    "  <key>Label</key>",
+    `  <string>${SERVICE_LAUNCH_AGENT_LABEL}</string>`,
+    "  <key>ProgramArguments</key>",
+    "  <array>",
+    programArgs,
+    "  </array>",
+    "  <key>RunAtLoad</key>",
+    "  <true/>",
+    "  <key>KeepAlive</key>",
+    "  <false/>",
+    "</dict>",
+    "</plist>",
+    "",
+  ].join("\n");
+}
+
+function installServiceLaunchAgent() {
+  const plistPath = getServiceLaunchAgentPlistPath();
+  try {
+    fs.mkdirSync(path.dirname(plistPath), { recursive: true });
+    fs.writeFileSync(plistPath, buildServiceLaunchAgentPlist(), "utf8");
+    return { ok: true, path: plistPath };
+  } catch (error) {
+    return { ok: false, mode: `launch_agent_write_failed:${error.message}`, path: plistPath };
+  }
+}
+
+function uninstallServiceLaunchAgent() {
+  const plistPath = getServiceLaunchAgentPlistPath();
+  try {
+    if (fs.existsSync(plistPath)) {
+      fs.rmSync(plistPath, { force: true });
+    }
+    return { ok: true, path: plistPath };
+  } catch (error) {
+    return { ok: false, mode: `launch_agent_remove_failed:${error.message}`, path: plistPath };
+  }
+}
+
+function disableLegacyLoginItemBestEffort() {
+  try {
+    app.setLoginItemSettings({
+      openAtLogin: false,
+      path: process.execPath,
+      args: getServiceLaunchArgs(),
+    });
+  } catch (_error) {
+    // ignore legacy settings cleanup errors
+  }
+  try {
+    app.setLoginItemSettings({
+      openAtLogin: false,
+      path: process.execPath,
+      args: [],
+    });
+  } catch (_error) {
+    // ignore legacy settings cleanup errors
+  }
+}
+
+function wasOpenedAtLoginBestEffort() {
+  try {
+    const settings = app.getLoginItemSettings();
+    return Boolean(settings && settings.wasOpenedAtLogin);
+  } catch (_error) {
+    return false;
+  }
+}
+
 function getCoreServiceStartupStatus() {
   if (!app.isPackaged) {
     return { ok: true, supported: false, enabled: false, reason: "dev_mode_unsupported" };
+  }
+  if (process.platform === "darwin") {
+    const plistPath = getServiceLaunchAgentPlistPath();
+    return {
+      ok: true,
+      supported: true,
+      enabled: fs.existsSync(plistPath),
+      mode: "launch_agent",
+      path: plistPath,
+    };
   }
   const settings = app.getLoginItemSettings({
     path: process.execPath,
@@ -267,6 +369,20 @@ function getCoreServiceStartupStatus() {
 function setCoreServiceStartupEnabled(enabled) {
   if (!app.isPackaged) {
     return { ok: true, supported: false, enabled: false, reason: "dev_mode_unsupported" };
+  }
+  if (process.platform === "darwin") {
+    disableLegacyLoginItemBestEffort();
+    const result = enabled ? installServiceLaunchAgent() : uninstallServiceLaunchAgent();
+    if (!result.ok) {
+      return {
+        ok: false,
+        supported: true,
+        enabled: Boolean(enabled),
+        mode: result.mode,
+        path: result.path,
+      };
+    }
+    return getCoreServiceStartupStatus();
   }
   app.setLoginItemSettings({
     openAtLogin: Boolean(enabled),
@@ -896,6 +1012,12 @@ app.whenReady().then(async () => {
     }
     await refreshRuntimeIndicator();
     startRuntimeStatusMonitor();
+    return;
+  }
+
+  if (process.platform === "darwin" && wasOpenedAtLoginBestEffort()) {
+    await ensureServiceProcess();
+    app.quit();
     return;
   }
 

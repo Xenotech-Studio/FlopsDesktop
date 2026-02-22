@@ -1159,14 +1159,35 @@ function App() {
                 <div className="conversation-meta">
                   Core Service: {runtimeUp ? "running" : "stopped"}
                 </div>
-                <div className="conversation-meta">
-                  Core Service Startup:{" "}
-                  {startupSetting.supported
-                    ? startupSetting.enabled
-                      ? "enabled"
-                      : "disabled"
-                    : "not supported in dev"}
-                </div>
+              </div>
+              <div className="startup-toggle-row">
+                <span className="startup-toggle-label">开机自动启动 Core Service</span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={startupSetting.enabled}
+                  onClick={handleToggleStartup}
+                  disabled={startupCtlLoading || !startupSetting.supported}
+                  className={`startup-toggle${startupSetting.enabled ? " is-on" : ""}`}
+                  title={
+                    !startupSetting.supported
+                      ? "当前模式不支持"
+                      : startupSetting.enabled
+                        ? "点击关闭开机自动启动"
+                        : "点击开启开机自动启动"
+                  }
+                >
+                  <span className="startup-toggle-thumb" />
+                </button>
+                <span className="conversation-meta startup-toggle-status">
+                  {!startupSetting.supported
+                    ? "not supported in dev"
+                    : startupCtlLoading
+                      ? "updating..."
+                      : startupSetting.enabled
+                        ? "enabled"
+                        : "disabled"}
+                </span>
               </div>
               <div className="actions-row runtime-actions">
                 <button onClick={handleRuntimeStart} disabled={runtimeCtlLoading} className="btn btn-secondary">
@@ -1177,13 +1198,6 @@ function App() {
                 </button>
                 <button onClick={handleRuntimeStop} disabled={runtimeCtlLoading} className="btn btn-secondary">
                   Stop Core Service
-                </button>
-                <button
-                  onClick={handleToggleStartup}
-                  disabled={startupCtlLoading || !startupSetting.supported}
-                  className="btn btn-secondary"
-                >
-                  {startupSetting.enabled ? "Disable Startup" : "Enable Startup"}
                 </button>
                 <button onClick={handleLogout} disabled={loading} className="btn btn-secondary">
                   Logout

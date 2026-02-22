@@ -166,6 +166,61 @@ input {
   margin-top: 12px;
 }
 
+.startup-toggle-row {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.startup-toggle-label {
+  font-size: 13px;
+  color: #374151;
+  font-weight: 600;
+}
+
+.startup-toggle {
+  width: 44px;
+  height: 24px;
+  border: 1px solid #d1d5db;
+  border-radius: 999px;
+  background: #e5e7eb;
+  padding: 2px;
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.startup-toggle.is-on {
+  background: #2563eb;
+  border-color: #1d4ed8;
+}
+
+.startup-toggle:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.startup-toggle-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.18);
+  transform: translateX(0);
+  transition: transform 120ms ease;
+}
+
+.startup-toggle.is-on .startup-toggle-thumb {
+  transform: translateX(20px);
+}
+
+.startup-toggle-status {
+  padding: 4px 8px;
+}
+
 .btn {
   border-radius: 10px;
   border: 1px solid transparent;
