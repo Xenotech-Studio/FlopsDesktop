@@ -357,6 +357,55 @@ input {
   margin-top: 8px;
 }
 
+.executor-capabilities-section {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid #e5e7eb;
+}
+
+.executor-capabilities-title {
+  font-size: 12px;
+  color: #6b7280;
+  margin-bottom: 8px;
+  font-weight: 500;
+}
+
+.executor-capabilities-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.executor-capability-chip {
+  font-size: 12px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #f3f4f6;
+  border: 1px solid #e5e7eb;
+  color: #374151;
+}
+
+.executor-capability-chip.is-cursor {
+  background: #dbeafe;
+  border-color: #93c5fd;
+  color: #1e40af;
+  font-weight: 500;
+}
+
+.executor-cursor-status {
+  font-size: 13px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+}
+
+.executor-cursor-status-no {
+  background: #f9fafb;
+  border-color: #e5e7eb;
+}
+
 .tool-card {
   border: 1px solid #dbeafe;
   background: #eff6ff;

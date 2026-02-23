@@ -13,6 +13,7 @@ import os
 import platform
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import threading
@@ -116,6 +117,58 @@ def _normalize_sensitive_rules(raw_value: Any) -> List[Dict[str, str]]:
     if not result:
         result = [dict(item) for item in DEFAULT_SENSITIVE_COMMAND_RULES]
     return result
+
+
+def _cursor_cli_path() -> Optional[str]:
+    """Return the path to the Cursor CLI executable, or None if not found.
+
+    Used for both capability detection and execution. Execution must use this path
+    so that subprocess finds cursor even when the runtime process has no shell PATH
+    (e.g. launched from Electron/Dock).
+    Order: 1) PATH (which "cursor"), 2) macOS Cursor.app 常见安装位置.
+    """
+    path = shutil.which("cursor")
+    if path:
+        return path
+    if platform.system() == "Darwin":
+        cursor_bin = Path("/Applications/Cursor.app/Contents/Resources/app/bin/cursor")
+        if cursor_bin.is_file() and os.access(cursor_bin, os.X_OK):
+            return str(cursor_bin)
+    return None
+
+
+def _cursor_cli_available() -> bool:
+    """Return True if Cursor CLI is available (for executor.cursor.agent capability)."""
+    return _cursor_cli_path() is not None
+
+
+def _extract_cursor_stream_json_text(raw_stdout: str) -> str:
+    """从 Cursor CLI --output-format stream-json 的 stdout 中提取助手正文（拼接所有 type==assistant 的 message.content[0].text）。"""
+    if not raw_stdout or not raw_stdout.strip():
+        return ""
+    accumulated: List[str] = []
+    for line in raw_stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if obj.get("type") != "assistant":
+                continue
+            msg = obj.get("message")
+            if not isinstance(msg, dict):
+                continue
+            content = msg.get("content")
+            if not isinstance(content, list) or not content:
+                continue
+            first = content[0]
+            if isinstance(first, dict):
+                text = first.get("text")
+                if isinstance(text, str) and text:
+                    accumulated.append(text)
+        except (json.JSONDecodeError, TypeError):
+            continue
+    return "".join(accumulated)
 
 
 class RuntimeErrorResponse(Exception):
@@ -973,12 +1026,21 @@ class RuntimeService:
         with self._executor_lock:
             state = dict(self._executor_state)
         session = self.store.load()
+        capabilities = [
+            "executor.command.exec",
+            "executor.files.list",
+            "executor.files.read",
+            "executor.project.run_summary",
+        ]
+        if _cursor_cli_available():
+            capabilities.append("executor.cursor.agent")
         return {
             "ok": True,
             "runtime_up": True,
             "device": device,
             "has_session": session is not None,
             "executor": state,
+            "executor_capabilities": capabilities,
         }
 
     def set_executor_offline(self) -> Dict[str, Any]:
@@ -1265,6 +1327,104 @@ class RuntimeService:
         summary = _build_run_summary(project_path)
         return {"ok": True, "project_path": str(project_path), "run_summary": summary}
 
+    def run_cursor_agent(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Run Cursor CLI agent in the workspace. Uses resolved cursor path so subprocess finds it."""
+        cursor_exe = _cursor_cli_path()
+        if not cursor_exe:
+            raise RuntimeErrorResponse(503, "Cursor CLI is not available on this executor (cursor not in PATH)")
+        prompt = str(payload.get("prompt") or "").strip()
+        if not prompt:
+            raise RuntimeErrorResponse(400, "prompt is required for local_cursor_agent")
+        cwd_input = str(payload.get("cwd") or "").strip()
+        timeout_seconds = int(payload.get("timeout_seconds") or 300)
+        timeout_seconds = max(30, min(timeout_seconds, 1800))
+        cwd_path = self._resolve_workspace_path(cwd_input)
+        if not cwd_path.exists() or not cwd_path.is_dir():
+            raise RuntimeErrorResponse(404, f"Workspace path does not exist or is not a directory: {cwd_path}")
+
+        # 默认使用 auto，由 Cursor 自动选模型
+        model = str(payload.get("model") or "auto").strip()
+        # --trust：非交互下自动信任工作区，避免 "Workspace Trust Required" 卡住（官方 headless 文档推荐）
+        # -p：非交互模式，答完即退出。stream-json + stream-partial-output：每行一个 JSON 事件
+        argv = [
+            cursor_exe, "agent", "chat",
+            "--trust",
+            "--model", model,
+            "-p", "--output-format", "stream-json", "--stream-partial-output",
+            prompt,
+        ]
+        proc: Optional[subprocess.Popen] = None
+        stdout_chunks: List[str] = []
+        stderr_chunks: List[str] = []
+        start_time = time.time()
+        try:
+            proc = subprocess.Popen(
+                argv,
+                cwd=str(cwd_path),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            with self._active_process_lock:
+                self._active_process = proc
+
+            while True:
+                if self._cancel_all_event.is_set():
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    raise RuntimeErrorResponse(499, "Cursor agent task cancelled by user")
+
+                if (time.time() - start_time) > timeout_seconds:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    raise RuntimeErrorResponse(
+                        504, f"Cursor agent task timed out after {timeout_seconds}s"
+                    )
+
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.2)
+
+            out, err = proc.communicate(timeout=10)
+            if out:
+                stdout_chunks.append(out)
+            if err:
+                stderr_chunks.append(err)
+            exit_code = int(proc.returncode if proc.returncode is not None else -1)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            raise RuntimeErrorResponse(
+                504, f"Cursor agent task timed out after {timeout_seconds}s"
+            ) from None
+        except FileNotFoundError:
+            raise RuntimeErrorResponse(503, "Cursor CLI executable not found") from None
+        finally:
+            with self._active_process_lock:
+                self._active_process = None
+
+        raw_stdout = "".join(stdout_chunks) or ""
+        stderr_str = ("".join(stderr_chunks) or "")[-24000:]
+        # 从 stream-json 中提取助手正文（type==assistant 的 message.content[0].text 拼接），供模型/用户使用
+        stdout_str = _extract_cursor_stream_json_text(raw_stdout)
+        if not stdout_str:
+            stdout_str = raw_stdout[-24000:]
+        else:
+            stdout_str = stdout_str[-24000:]
+        return {
+            "ok": exit_code == 0,
+            "stdout": stdout_str,
+            "stderr": stderr_str,
+            "exit_code": exit_code,
+            "cwd": str(cwd_path),
+        }
+
     def prepare_chat_stream(
         self, payload: Dict[str, Any]
     ) -> Tuple[Session, str, Generator[Dict[str, Any], None, None]]:
@@ -1304,6 +1464,8 @@ class RuntimeService:
             "executor.files.read",
             "executor.project.run_summary",
         ]
+        if _cursor_cli_available():
+            capabilities.append("executor.cursor.agent")
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         with self._executor_lock:
             registered = bool(self._executor_state.get("registered"))
@@ -1345,6 +1507,8 @@ class RuntimeService:
             return self.read_workspace_text(arguments)
         if tool_name == "local_detect_run_summary":
             return self.detect_project_run_summary(arguments)
+        if tool_name == "local_cursor_agent":
+            return self.run_cursor_agent(arguments)
         raise RuntimeErrorResponse(400, f"Unknown local tool: {tool_name}")
 
     def _pull_and_execute_one_remote_task(self) -> None:

@@ -6,6 +6,18 @@ import "./app.css";
 
 const DEFAULT_SERVER_URL = "http://flops.xenotech.studio/";
 
+/** 执行端 capability 与友好名称（与 runtime 上报一致） */
+const EXECUTOR_CAPABILITY_LABELS = {
+  "executor.command.exec": "执行命令",
+  "executor.files.list": "列出文件",
+  "executor.files.read": "读取文件",
+  "executor.project.run_summary": "项目运行摘要",
+  "executor.cursor.agent": "Cursor Agent",
+};
+function getExecutorCapabilityLabel(cap) {
+  return EXECUTOR_CAPABILITY_LABELS[cap] || cap;
+}
+
 function ExpandableResult({ text, maxLines = 3 }) {
   const [expanded, setExpanded] = useState(false);
   const lineCount = String(text || "").split("\n").length;
@@ -1200,6 +1212,29 @@ function App() {
                   Core Service: {runtimeUp ? "running" : "stopped"}
                 </div>
               </div>
+              {Array.isArray(runtimeInfo?.executor_capabilities) && runtimeInfo.executor_capabilities.length > 0 ? (
+                <div className="executor-capabilities-section">
+                  <div className="executor-capabilities-title">本机支持的能力（已上报给云端的本地工具）</div>
+                  <div className="executor-capabilities-list">
+                    {runtimeInfo.executor_capabilities.map((cap) => (
+                      <span
+                        key={cap}
+                        className={`executor-capability-chip${cap === "executor.cursor.agent" ? " is-cursor" : ""}`}
+                        title={cap}
+                      >
+                        {getExecutorCapabilityLabel(cap)}
+                      </span>
+                    ))}
+                  </div>
+                  {runtimeInfo.executor_capabilities.includes("executor.cursor.agent") ? (
+                    <div className="executor-cursor-status">✅ 支持 Cursor Agent（可使用 local_cursor_agent）</div>
+                  ) : (
+                    <div className="executor-cursor-status executor-cursor-status-no">❌ 未安装 Cursor CLI，安装后本机将自动上报 Cursor Agent 能力</div>
+                  )}
+                </div>
+              ) : runtimeUp ? (
+                <div className="conversation-meta">能力列表加载中…</div>
+              ) : null}
               <div className="startup-toggle-row">
                 <span className="startup-toggle-label">开机自动启动 Core Service</span>
                 <button
