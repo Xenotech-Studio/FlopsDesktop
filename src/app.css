@@ -574,10 +574,20 @@ input {
   white-space: normal;
 }
 
+.markdown-content > *:last-child {
+  margin-bottom: 0;
+}
+
 .markdown-content-wrap {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.markdown-content-wrap.has-copy-at-end .markdown-content-toolbar-end {
+  margin-top: 4px;
+  margin-left: auto;
+  margin-right: 8px;
 }
 
 .markdown-content-toolbar {
@@ -585,15 +595,22 @@ input {
   justify-content: flex-end;
 }
 
+.markdown-content-toolbar-end {
+  flex-shrink: 0;
+}
+
 .markdown-copy-btn {
-  border: 1px solid #d1d5db;
+  border: none;
   background: #ffffff;
   color: #4b5563;
   border-radius: 6px;
   font-size: 12px;
   line-height: 1;
-  padding: 4px 8px;
+  padding: 6px;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .markdown-copy-btn:hover {

@@ -37,7 +37,7 @@ function ExpandableResult({ text, maxLines = 3 }) {
   );
 }
 
-function MarkdownContent({ text }) {
+function MarkdownContent({ text, showCopyButton = false }) {
   const [copied, setCopied] = useState(false);
   const markdownSource = String(text || "");
 
@@ -64,15 +64,22 @@ function MarkdownContent({ text }) {
   }
 
   return (
-    <div className="markdown-content-wrap">
-      <div className="markdown-content-toolbar">
-        <button type="button" className="markdown-copy-btn" onClick={handleCopyMarkdown}>
-          {copied ? "已复制" : "复制"}
-        </button>
-      </div>
+    <div className={`markdown-content-wrap${showCopyButton ? " has-copy-at-end" : ""}`}>
       <div className="markdown-content">
         <ReactMarkdown remarkPlugins={[remarkGfm]}>{markdownSource}</ReactMarkdown>
       </div>
+      {showCopyButton ? (
+        <div className="markdown-content-toolbar markdown-content-toolbar-end">
+          <button type="button" className="markdown-copy-btn" onClick={handleCopyMarkdown} title="复制">
+            {copied ? "已复制" : (
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+              </svg>
+            )}
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -965,7 +972,7 @@ function App() {
             <div className="cursor-agent-reply-error">{errorMsg}</div>
           ) : replyText ? (
             <div className="cursor-agent-reply-body">
-              <MarkdownContent text={replyText} />
+              <MarkdownContent text={replyText} showCopyButton />
             </div>
           ) : isRunning ? (
             <div className="cursor-agent-reply-loading">Cursor 正在分析并输出…</div>
@@ -1214,8 +1221,15 @@ function App() {
                   <div className="chat-area">
                     {messages.length === 0 ? (
                       <div className="empty">No messages yet. Start with a greeting.</div>
-                    ) : (
-                      messages.map((msg, idx) => {
+                    ) : (() => {
+                      let lastAssistantIdx = -1;
+                      for (let i = messages.length - 1; i >= 0; i--) {
+                        if (messages[i].role === "assistant") {
+                          lastAssistantIdx = i;
+                          break;
+                        }
+                      }
+                      return messages.map((msg, idx) => {
                         if (msg.role === "error") {
                           return (
                             <div key={`${msg.role}-${idx}`} className="chat-error-item">
@@ -1224,6 +1238,17 @@ function App() {
                           );
                         }
                         const isUser = msg.role === "user";
+                        const isLastAssistant = !isUser && idx === lastAssistantIdx;
+                        const lastTextBlockIdx =
+                          isLastAssistant && msg.blocks?.length
+                            ? (() => {
+                                let last = -1;
+                                msg.blocks.forEach((b, i) => {
+                                  if (b.type === "text") last = i;
+                                });
+                                return last;
+                              })()
+                            : -1;
                         return (
                           <div key={`${msg.role}-${idx}`} className={isUser ? "user-bubble-wrap" : "assistant-bubble-wrap"}>
                             <div className={`bubble ${isUser ? "user-bubble" : "assistant-bubble"}`}>
@@ -1233,7 +1258,10 @@ function App() {
                                   {msg.blocks.map((block, blockIdx) =>
                                     block.type === "text" ? (
                                       <div key={`msg-text-${idx}-${blockIdx}`} className="assistant-text-block">
-                                        <MarkdownContent text={block.content} />
+                                        <MarkdownContent
+                                          text={block.content}
+                                          showCopyButton={isLastAssistant && blockIdx === lastTextBlockIdx}
+                                        />
                                       </div>
                                     ) : (
                                       renderToolBlock(block, `msg-tool-${idx}-${blockIdx}`)
@@ -1241,13 +1269,13 @@ function App() {
                                   )}
                                 </div>
                               ) : (
-                                isUser ? msg.content : <MarkdownContent text={msg.content} />
+                                isUser ? msg.content : <MarkdownContent text={msg.content} showCopyButton={isLastAssistant} />
                               )}
                             </div>
                           </div>
                         );
-                      })
-                    )}
+                      });
+                    })()}
                     {loading ? (
                       <div className="assistant-bubble-wrap">
                         <div className="bubble assistant-bubble">
