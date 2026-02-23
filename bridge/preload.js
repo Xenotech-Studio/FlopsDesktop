@@ -13,6 +13,8 @@ contextBridge.exposeInMainWorld("flopsCore", {
   runtimeStop: () => ipcRenderer.invoke("core:runtime:stop"),
   startupGet: () => ipcRenderer.invoke("core:startup:get"),
   startupSet: (payload) => ipcRenderer.invoke("core:startup:set", payload),
+  getWindowCloseBehavior: () => ipcRenderer.invoke("core:settings:getWindowCloseBehavior"),
+  setWindowCloseBehavior: (payload) => ipcRenderer.invoke("core:settings:setWindowCloseBehavior", payload),
   listConversations: () => ipcRenderer.invoke("core:chat:listConversations"),
   startConversation: () => ipcRenderer.invoke("core:chat:startConversation"),
   sendMessage: (payload) => ipcRenderer.invoke("core:chat:send", payload),

@@ -12,6 +12,38 @@ const SERVICE_LAUNCH_AGENT_LABEL = "com.flops.desktop.service";
 const TRAY_STARTUP_ARG = "--tray-startup";
 const CLI_COMMAND_PATH = "/usr/local/bin/flops";
 const CLI_SHIM_MARKER = "# FlopsDesktop CLI shim";
+const SETTINGS_FILENAME = "settings.json";
+
+function getSettingsPath() {
+  return path.join(app.getPath("userData"), SETTINGS_FILENAME);
+}
+
+function readWindowCloseSetting() {
+  try {
+    const p = getSettingsPath();
+    if (!fs.existsSync(p)) return { destroyWindowOnClose: true };
+    const raw = fs.readFileSync(p, "utf8");
+    const data = JSON.parse(raw);
+    return {
+      destroyWindowOnClose: typeof data.destroyWindowOnClose === "boolean" ? data.destroyWindowOnClose : true,
+    };
+  } catch (_error) {
+    return { destroyWindowOnClose: true };
+  }
+}
+
+function writeWindowCloseSetting(value) {
+  try {
+    const p = getSettingsPath();
+    const data = { ...readWindowCloseSetting(), ...value };
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify(data, null, 2), "utf8");
+  } catch (_error) {
+    // ignore
+  }
+}
+
+let destroyWindowOnClose = true;
 
 if (IS_TRAY_STARTUP_MODE && process.platform === "darwin") {
   try {
@@ -895,6 +927,16 @@ function registerIpcHandlers() {
   ipcMain.handle("core:startup:set", async (_event, payload) =>
     setCoreServiceStartupEnabled(Boolean(payload && payload.enabled)),
   );
+  ipcMain.handle("core:settings:getWindowCloseBehavior", () => {
+    const s = readWindowCloseSetting();
+    return { destroyWindowOnClose: s.destroyWindowOnClose };
+  });
+  ipcMain.handle("core:settings:setWindowCloseBehavior", (_event, payload) => {
+    const v = Boolean(payload && payload.destroyWindowOnClose);
+    destroyWindowOnClose = v;
+    writeWindowCloseSetting({ destroyWindowOnClose: v });
+    return { destroyWindowOnClose: v };
+  });
   ipcMain.handle("core:chat:listConversations", async () => requestRuntimeWithAutoStart("/v1/chat/conversations"));
   ipcMain.handle("core:chat:startConversation", async () =>
     requestRuntimeWithAutoStart("/v1/chat/start", {
@@ -991,21 +1033,29 @@ function createWindow() {
 
   mainWindow.on("close", (event) => {
     if (!isQuitting) {
-      event.preventDefault();
-      mainWindow.hide();
-      if (process.platform === "darwin" && app.dock) {
-        app.dock.hide();
+      const setting = readWindowCloseSetting();
+      if (!setting.destroyWindowOnClose) {
+        event.preventDefault();
+        mainWindow.hide();
+        if (process.platform === "darwin" && app.dock) {
+          app.dock.hide();
+        }
       }
     }
   });
 
   mainWindow.on("closed", () => {
     mainWindow = null;
+    if (process.platform === "darwin" && app.dock && !isQuitting) {
+      app.dock.hide();
+    }
   });
 }
 
 app.whenReady().then(async () => {
   cleanupOldPathInstancesBestEffort();
+  const winCloseSetting = readWindowCloseSetting();
+  destroyWindowOnClose = winCloseSetting.destroyWindowOnClose;
 
   if (IS_TRAY_STARTUP_MODE && process.platform === "darwin") {
     app.setActivationPolicy("accessory");

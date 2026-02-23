@@ -84,6 +84,8 @@ function App() {
   const [runtimeCtlLoading, setRuntimeCtlLoading] = useState(false);
   const [startupSetting, setStartupSetting] = useState({ supported: false, enabled: false });
   const [startupCtlLoading, setStartupCtlLoading] = useState(false);
+  const [windowCloseBehavior, setWindowCloseBehavior] = useState({ destroyWindowOnClose: true });
+  const [windowCloseCtlLoading, setWindowCloseCtlLoading] = useState(false);
   const [pendingAttachments, setPendingAttachments] = useState([]);
   const [availableModels, setAvailableModels] = useState({});
   const [selectedModel, setSelectedModel] = useState("");
@@ -320,6 +322,20 @@ function App() {
         setStartupSetting({
           supported: Boolean(res?.supported),
           enabled: Boolean(res?.enabled),
+        });
+      })
+      .catch(() => {});
+  }, [coreApi]);
+
+  useEffect(() => {
+    if (!coreApi || typeof coreApi.getWindowCloseBehavior !== "function") {
+      return;
+    }
+    coreApi
+      .getWindowCloseBehavior()
+      .then((res) => {
+        setWindowCloseBehavior({
+          destroyWindowOnClose: typeof res?.destroyWindowOnClose === "boolean" ? res.destroyWindowOnClose : true,
         });
       })
       .catch(() => {});
@@ -682,6 +698,30 @@ function App() {
       setError(e.message || String(e));
     } finally {
       setStartupCtlLoading(false);
+    }
+  }
+
+  async function handleToggleWindowCloseBehavior() {
+    setWindowCloseCtlLoading(true);
+    setError("");
+    try {
+      if (
+        !coreApi ||
+        typeof coreApi.getWindowCloseBehavior !== "function" ||
+        typeof coreApi.setWindowCloseBehavior !== "function"
+      ) {
+        throw new Error("Core bridge is not available");
+      }
+      const current = await coreApi.getWindowCloseBehavior();
+      const nextDestroy = !Boolean(current?.destroyWindowOnClose);
+      const updated = await coreApi.setWindowCloseBehavior({ destroyWindowOnClose: nextDestroy });
+      setWindowCloseBehavior({
+        destroyWindowOnClose: Boolean(updated?.destroyWindowOnClose),
+      });
+    } catch (e) {
+      setError(e.message || String(e));
+    } finally {
+      setWindowCloseCtlLoading(false);
     }
   }
 
@@ -1187,6 +1227,31 @@ function App() {
                       : startupSetting.enabled
                         ? "enabled"
                         : "disabled"}
+                </span>
+              </div>
+              <div className="startup-toggle-row">
+                <span className="startup-toggle-label">关闭窗口时</span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={!windowCloseBehavior.destroyWindowOnClose}
+                  onClick={handleToggleWindowCloseBehavior}
+                  disabled={windowCloseCtlLoading}
+                  className={`startup-toggle${!windowCloseBehavior.destroyWindowOnClose ? " is-on" : ""}`}
+                  title={
+                    windowCloseBehavior.destroyWindowOnClose
+                      ? "当前：关闭即销毁，再次打开为新建窗口。点击改为保留窗口。"
+                      : "当前：关闭仅隐藏，再次打开为恢复。点击改为关闭即销毁。"
+                  }
+                >
+                  <span className="startup-toggle-thumb" />
+                </button>
+                <span className="conversation-meta startup-toggle-status">
+                  {windowCloseCtlLoading
+                    ? "updating..."
+                    : windowCloseBehavior.destroyWindowOnClose
+                      ? "关闭即销毁（再次打开为新建）"
+                      : "关闭仅隐藏（再次打开为恢复）"}
                 </span>
               </div>
               <div className="actions-row runtime-actions">
