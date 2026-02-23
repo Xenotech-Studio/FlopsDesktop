@@ -110,10 +110,19 @@ function App() {
   const [selectedModel, setSelectedModel] = useState("");
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [submittingSafetyReviewId, setSubmittingSafetyReviewId] = useState("");
+  /** 本次窗口内已打开的对话（tab 行）；会持久化，下次启动后首次出现新 tab 时合并到右侧 */
+  const [conversationList, setConversationList] = useState([]);
+  /** 历史对话下拉的完整列表（打开下拉时从服务端拉取） */
+  const [historyList, setHistoryList] = useState([]);
+  /** 上次持久化的「已打开」对话（打开历史时从主进程读取，用于显示灰色 is-open） */
+  const [persistedOpenConversations, setPersistedOpenConversations] = useState([]);
+  const [historyDropdownOpen, setHistoryDropdownOpen] = useState(false);
   const currentStreamAbortRef = useRef(null);
   const manualStopRef = useRef(false);
   const attachmentInputRef = useRef(null);
   const modelMenuRef = useRef(null);
+  const historyDropdownRef = useRef(null);
+  const hasMergedPersistedOpenRef = useRef(false);
 
   const canSend = useMemo(
     () => Boolean(session && messageInput.trim() && !loading),
@@ -175,6 +184,9 @@ function App() {
       if (modelMenuRef.current && !modelMenuRef.current.contains(event.target)) {
         setModelMenuOpen(false);
       }
+      if (historyDropdownRef.current && !historyDropdownRef.current.contains(event.target)) {
+        setHistoryDropdownOpen(false);
+      }
     }
     document.addEventListener("mousedown", handleDocumentPointerDown);
     return () => {
@@ -212,6 +224,104 @@ function App() {
       })
       .catch((e) => setError(e.message || String(e)));
   }, [session, coreApi, fallbackModelName]);
+
+  /** 仅在下拉打开时拉取，用于「历史对话」下拉列表，不参与 tab 行 */
+  async function loadHistoryList() {
+    if (!coreApi || typeof coreApi.listConversations !== "function" || !session) return;
+    try {
+      const res = await coreApi.listConversations();
+      const list = res?.conversations && Array.isArray(res.conversations) ? res.conversations : [];
+      setHistoryList(
+        list.map((c) => ({
+          id: c.id,
+          title: c.title || "新对话",
+          updated_at: c.updated_at,
+        })),
+      );
+    } catch (_e) {
+      setHistoryList([]);
+    }
+  }
+
+  useEffect(() => {
+    if (historyDropdownOpen && session) {
+      loadHistoryList();
+      if (coreApi && typeof coreApi.getOpenConversations === "function") {
+        coreApi.getOpenConversations().then(setPersistedOpenConversations).catch(() => setPersistedOpenConversations([]));
+      } else {
+        setPersistedOpenConversations([]);
+      }
+    }
+  }, [historyDropdownOpen]);
+
+  /** 持久化已打开对话列表到主进程 userData（关窗口后下次可合并到新 tab 右侧） */
+  useEffect(() => {
+    if (!session || conversationList.length === 0 || !coreApi || typeof coreApi.setOpenConversations !== "function")
+      return;
+    if (conversationList.length === 1 && !hasMergedPersistedOpenRef.current) return;
+    coreApi.setOpenConversations(conversationList).catch(() => {});
+  }, [session, conversationList, coreApi]);
+
+  /** 首次出现「本窗口内的新 tab」后，把上次持久化的已打开对话合并到当前列表右侧 */
+  useEffect(() => {
+    if (conversationList.length < 1 || hasMergedPersistedOpenRef.current) return;
+    hasMergedPersistedOpenRef.current = true;
+    if (!coreApi || typeof coreApi.getOpenConversations !== "function") return;
+    coreApi
+      .getOpenConversations()
+      .then((stored) => {
+        if (!Array.isArray(stored) || stored.length === 0) return;
+        setConversationList((prev) => {
+          const ids = new Set(prev.map((c) => c.id));
+          const toAppend = stored.filter((p) => p && p.id && !ids.has(p.id));
+          if (toAppend.length === 0) return prev;
+          return [...prev, ...toAppend];
+        });
+      })
+      .catch(() => {});
+  }, [conversationList.length, coreApi]);
+
+  function serverMessageToLocal(msg) {
+    if (!msg || typeof msg.role !== "string") return null;
+    const role = msg.role;
+    const content = typeof msg.content === "string" ? msg.content : "";
+    if (role === "user") {
+      return { role: "user", content };
+    }
+    if (role === "assistant") {
+      return { role: "assistant", content, blocks: [{ type: "text", content }] };
+    }
+    return null;
+  }
+
+  async function switchToConversation(id) {
+    if (!id || !coreApi || typeof coreApi.getConversation !== "function") return;
+    setHistoryDropdownOpen(false);
+    setLoading(true);
+    setError("");
+    try {
+      const res = await coreApi.getConversation(id);
+      const conv = res?.conversation;
+      const rawMessages = conv?.messages && Array.isArray(conv.messages) ? conv.messages : [];
+      const localMessages = rawMessages.map(serverMessageToLocal).filter(Boolean);
+      setConversationId(id);
+      setMessages(localMessages);
+      setStreamingText("");
+      setCurrentAssistantBlocks([]);
+      setStreamStatus("");
+      if (!conversationList.some((c) => c.id === id)) {
+        setConversationList((prev) => {
+          const has = prev.some((c) => c.id === id);
+          if (has) return prev;
+          return [{ id, title: conv?.title || "新对话", updated_at: conv?.updated_at || "" }, ...prev];
+        });
+      }
+    } catch (e) {
+      setError(e.message || String(e));
+    } finally {
+      setLoading(false);
+    }
+  }
 
   function withTimeout(promise, ms, message) {
     let timerId;
@@ -397,8 +507,15 @@ function App() {
         throw new Error("Core bridge is not available");
       }
       const result = await coreApi.startConversation();
-      setConversationId(result.conversation.id);
-      setMessages([]);
+      const newId = result?.conversation?.id;
+      if (newId) {
+        setConversationId(newId);
+        setMessages([]);
+        setConversationList((prev) => {
+          if (prev.some((c) => c.id === newId)) return prev;
+          return [{ id: newId, title: "新对话", updated_at: new Date().toISOString() }, ...prev];
+        });
+      }
     } catch (e) {
       setError(e.message || String(e));
     } finally {
@@ -487,7 +604,12 @@ function App() {
           },
           (eventPayload) => {
             if (eventPayload.conversation_id && !conversationId) {
-              setConversationId(eventPayload.conversation_id);
+              const cid = eventPayload.conversation_id;
+              setConversationId(cid);
+              setConversationList((prev) => {
+                if (prev.some((c) => c.id === cid)) return prev;
+                return [{ id: cid, title: "新对话", updated_at: new Date().toISOString() }, ...prev];
+              });
             }
             if (eventPayload.error) {
               throw new Error(eventPayload.error);
@@ -1157,7 +1279,40 @@ function App() {
 
           {session && activeTab === "chat" ? (
             <>
-              {messages.length === 0 && !loading ? (
+              {historyDropdownOpen ? (
+                    <div className="conversation-history-view" ref={historyDropdownRef}>
+                      <div className="conversation-history-view-inner">
+                        <div className="conversation-history-head">
+                          <h2 className="conversation-history-panel-title">历史对话</h2>
+                          <button
+                            type="button"
+                            className="conversation-history-close"
+                            onClick={() => setHistoryDropdownOpen(false)}
+                            title="关闭"
+                            aria-label="关闭"
+                          >
+                            ×
+                          </button>
+                        </div>
+                        {historyList.length === 0 ? (
+                          <div className="conversation-history-empty">暂无历史对话</div>
+                        ) : (
+                          <div className="conversation-history-list">
+                            {historyList.map((c) => (
+                              <button
+                                key={c.id}
+                                type="button"
+                                className={`conversation-history-item${conversationId === c.id ? " is-active" : ""}${(conversationList.some((x) => x.id === c.id) || persistedOpenConversations.some((x) => x.id === c.id)) ? " is-open" : ""}`}
+                                onClick={() => switchToConversation(c.id)}
+                              >
+                                <span className="conversation-history-title">{c.title}</span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ) : conversationList.length === 0 ? (
                 <div className="chat-empty-stage">
                   <h1 className="welcome-title">Hi, {session.user_id}</h1>
                   <p className="welcome-subtitle">欢迎来到 Flops。输入第一句话开始对话。</p>
@@ -1178,44 +1333,101 @@ function App() {
                       ))}
                     </div>
                   ) : null}
-                  <form onSubmit={handleSendMessage} className="composer-centered">
-                    <div className="composer-pill">
-                      <input
-                        ref={attachmentInputRef}
-                        type="file"
-                        multiple
-                        className="hidden-file-input"
-                        onChange={handleAttachmentSelected}
-                      />
-                      <button type="button" onClick={handlePickAttachments} className="attach-button" aria-label="Attach">
-                        <svg viewBox="0 0 24 24" fill="none" className="attach-icon" aria-hidden="true">
-                          <path d="M12 5V19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-                          <path d="M5 12H19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-                        </svg>
-                      </button>
-                      <input
-                        className="composer-field"
-                        value={messageInput}
-                        onChange={(e) => setMessageInput(e.target.value)}
-                        placeholder="输入你的第一句话..."
-                        disabled={loading}
-                      />
-                      <button type="submit" disabled={!canSend} className="send-button" aria-label="Send">
-                        ↑
-                      </button>
-                    </div>
-                  </form>
+                  <div className="composer-empty-row">
+                    <form onSubmit={handleSendMessage} className="composer-centered">
+                      <div className="composer-pill">
+                        <input
+                          ref={attachmentInputRef}
+                          type="file"
+                          multiple
+                          className="hidden-file-input"
+                          onChange={handleAttachmentSelected}
+                        />
+                        <button type="button" onClick={handlePickAttachments} className="attach-button" aria-label="Attach">
+                          <svg viewBox="0 0 24 24" fill="none" className="attach-icon" aria-hidden="true">
+                            <path d="M12 5V19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                            <path d="M5 12H19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                          </svg>
+                        </button>
+                        <input
+                          className="composer-field"
+                          value={messageInput}
+                          onChange={(e) => setMessageInput(e.target.value)}
+                          placeholder="输入你的第一句话..."
+                          disabled={loading}
+                        />
+                        <button type="submit" disabled={!canSend} className="send-button" aria-label="Send">
+                          ↑
+                        </button>
+                      </div>
+                    </form>
+                    <button
+                      type="button"
+                      className="composer-empty-history-btn"
+                      onClick={() => setHistoryDropdownOpen(true)}
+                      title="历史对话"
+                      aria-label="历史对话"
+                    >
+                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <path d="M8 6h13" />
+                        <path d="M8 12h13" />
+                        <path d="M8 18h13" />
+                        <path d="M3 6h.01" />
+                        <path d="M3 12h.01" />
+                        <path d="M3 18h.01" />
+                      </svg>
+                    </button>
+                  </div>
                   {renderModelPicker("model-row-empty")}
                 </div>
               ) : (
-                <>
-                  <div className="actions-row">
-                    <button onClick={handleStartConversation} disabled={loading} className="btn btn-secondary">
-                      New Conversation
-                    </button>
-                    <span className="conversation-meta">
-                      Conversation: {conversationId || "auto create on first send"}
-                    </span>
+                  <>
+                  <div className="conversation-bar" ref={historyDropdownRef}>
+                    <div className="conversation-tabs-wrap">
+                      <div className="conversation-tabs">
+                        {conversationList.map((c) => (
+                          <button
+                            key={c.id}
+                            type="button"
+                            className={`conversation-tab${conversationId === c.id ? " is-active" : ""}`}
+                            onClick={() => switchToConversation(c.id)}
+                            title={c.title}
+                          >
+                            <span className="conversation-tab-label">{c.title}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="conversation-bar-actions">
+                      <button
+                        type="button"
+                        className="conversation-icon-btn"
+                        onClick={handleStartConversation}
+                        title="新建对话"
+                        aria-label="新建对话"
+                      >
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <line x1="12" y1="5" x2="12" y2="19" />
+                          <line x1="5" y1="12" x2="19" y2="12" />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        className="conversation-icon-btn"
+                        onClick={() => setHistoryDropdownOpen(true)}
+                        title="历史对话"
+                        aria-label="历史对话"
+                      >
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M8 6h13" />
+                          <path d="M8 12h13" />
+                          <path d="M8 18h13" />
+                          <path d="M3 6h.01" />
+                          <path d="M3 12h.01" />
+                          <path d="M3 18h.01" />
+                        </svg>
+                      </button>
+                    </div>
                   </div>
 
                   <div className="chat-area">
@@ -1361,7 +1573,7 @@ function App() {
                   {renderModelPicker()}
                 </>
               )}
-            </>
+                </>
           ) : null}
 
           {session && activeTab === "executer" ? (

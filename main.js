@@ -13,9 +13,41 @@ const TRAY_STARTUP_ARG = "--tray-startup";
 const CLI_COMMAND_PATH = "/usr/local/bin/flops";
 const CLI_SHIM_MARKER = "# FlopsDesktop CLI shim";
 const SETTINGS_FILENAME = "settings.json";
+const OPEN_CONVERSATIONS_FILENAME = "open-conversations.json";
 
 function getSettingsPath() {
   return path.join(app.getPath("userData"), SETTINGS_FILENAME);
+}
+
+function getOpenConversationsPath() {
+  return path.join(app.getPath("userData"), OPEN_CONVERSATIONS_FILENAME);
+}
+
+function readOpenConversations() {
+  try {
+    const p = getOpenConversationsPath();
+    if (!fs.existsSync(p)) return [];
+    const raw = fs.readFileSync(p, "utf8");
+    const data = JSON.parse(raw);
+    return Array.isArray(data) ? data : [];
+  } catch (_e) {
+    return [];
+  }
+}
+
+let lastOpenConversations = [];
+
+function writeOpenConversations(list) {
+  const data = Array.isArray(list) ? list : [];
+  lastOpenConversations = data;
+  try {
+    const p = getOpenConversationsPath();
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify(data, null, 2), "utf8");
+    return data;
+  } catch (_e) {
+    return [];
+  }
 }
 
 function readWindowCloseSetting() {
@@ -937,7 +969,11 @@ function registerIpcHandlers() {
     writeWindowCloseSetting({ destroyWindowOnClose: v });
     return { destroyWindowOnClose: v };
   });
+  ipcMain.handle("core:openConversations:get", () => readOpenConversations());
+  ipcMain.handle("core:openConversations:set", (_event, list) => writeOpenConversations(list));
   ipcMain.handle("core:chat:listConversations", async () => requestRuntimeWithAutoStart("/v1/chat/conversations"));
+  ipcMain.handle("core:chat:getConversation", async (_event, conversationId) =>
+    requestRuntimeWithAutoStart(`/v1/chat/conversations/${encodeURIComponent(conversationId)}`));
   ipcMain.handle("core:chat:startConversation", async () =>
     requestRuntimeWithAutoStart("/v1/chat/start", {
       method: "POST",
@@ -1031,7 +1067,10 @@ function createWindow() {
     app.dock.show();
   }
 
+  lastOpenConversations = readOpenConversations();
+
   mainWindow.on("close", (event) => {
+    writeOpenConversations(lastOpenConversations);
     if (!isQuitting) {
       const setting = readWindowCloseSetting();
       if (!setting.destroyWindowOnClose) {
