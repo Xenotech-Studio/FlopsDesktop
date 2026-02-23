@@ -142,6 +142,61 @@ def _cursor_cli_available() -> bool:
     return _cursor_cli_path() is not None
 
 
+def _format_cursor_tool_call_step(obj: Dict[str, Any]) -> Optional[str]:
+    """将 Cursor stream-json 的 tool_call (subtype=started) 格式化为一行可读步骤，供流式展示。"""
+    if obj.get("type") != "tool_call" or obj.get("subtype") != "started":
+        return None
+    tc = obj.get("tool_call")
+    if not isinstance(tc, dict):
+        return None
+    try:
+        if tc.get("shellToolCall"):
+            args = tc["shellToolCall"].get("args") or {}
+            cmd = (args.get("command") or "").strip()
+            if cmd:
+                return "\n**[步骤] 执行命令:** `" + cmd.replace("`", "\\`")[:200] + ("..." if len(cmd) > 200 else "") + "`\n"
+        if tc.get("readToolCall"):
+            args = tc["readToolCall"].get("args") or {}
+            path = args.get("path") or "?"
+            return "\n**[步骤] 读取文件:** `" + str(path).replace("`", "\\`") + "`\n"
+        if tc.get("lsToolCall"):
+            args = tc["lsToolCall"].get("args") or {}
+            path = args.get("path") or "."
+            return "\n**[步骤] 列出目录:** `" + str(path).replace("`", "\\`") + "`\n"
+        if tc.get("editToolCall"):
+            args = tc["editToolCall"].get("args") or {}
+            path = args.get("path") or "?"
+            return "\n**[步骤] 编辑文件:** `" + str(path).replace("`", "\\`") + "`\n"
+        if tc.get("grepToolCall"):
+            args = tc["grepToolCall"].get("args") or {}
+            pattern = args.get("pattern") or "?"
+            path = args.get("path") or "."
+            return "\n**[步骤] 搜索:** `" + str(pattern).replace("`", "\\`")[:80] + "` in `" + str(path) + "`\n"
+        if tc.get("globToolCall"):
+            args = tc["globToolCall"].get("args") or {}
+            pattern = args.get("globPattern") or "?"
+            target = args.get("targetDirectory") or "."
+            return "\n**[步骤] Glob:** `" + str(pattern).replace("`", "\\`") + "` in `" + str(target) + "`\n"
+        if tc.get("writeToolCall"):
+            args = tc["writeToolCall"].get("args") or {}
+            path = args.get("path") or "?"
+            return "\n**[步骤] 写入文件:** `" + str(path).replace("`", "\\`") + "`\n"
+        if tc.get("deleteToolCall"):
+            args = tc["deleteToolCall"].get("args") or {}
+            path = args.get("path") or "?"
+            return "\n**[步骤] 删除文件:** `" + str(path).replace("`", "\\`") + "`\n"
+        # 其他 tool_call 类型，用首 key 作为标签
+        for key in ("todoToolCall", "updateTodosToolCall"):
+            if tc.get(key):
+                return "\n**[步骤] 任务列表**\n"
+        first_key = next(iter(tc), None)
+        if first_key:
+            return "\n**[步骤] " + str(first_key) + "**\n"
+    except (TypeError, KeyError, IndexError):
+        pass
+    return None
+
+
 def _extract_cursor_stream_json_text(raw_stdout: str) -> str:
     """从 Cursor CLI --output-format stream-json 的 stdout 中提取助手正文（拼接所有 type==assistant 的 message.content[0].text）。"""
     if not raw_stdout or not raw_stdout.strip():
@@ -739,8 +794,9 @@ class RemoteFlopsClient:
         conversation_id: str,
         message: str,
         device_id: str,
-        timeout: int = 180,
+        timeout: int = 900,
     ) -> Generator[Dict[str, Any], None, None]:
+        """拉取 chat SSE 流。timeout 为整次请求的最长等待（秒），默认 900，避免 local_cursor_agent 长输出时被截断。"""
         url = base_url.rstrip("/") + f"/api/conversations/{conversation_id}/chat"
         payload = json.dumps({"message": message, "device_id": device_id}).encode("utf-8")
         request = urllib.request.Request(
@@ -1358,8 +1414,8 @@ class RuntimeService:
         if not prompt:
             raise RuntimeErrorResponse(400, "prompt is required for local_cursor_agent")
         cwd_input = str(payload.get("cwd") or "").strip()
-        stream_idle_timeout_seconds = int(payload.get("stream_idle_timeout_seconds") or 90)
-        stream_idle_timeout_seconds = max(15, min(stream_idle_timeout_seconds, 300))
+        stream_idle_timeout_seconds = int(payload.get("stream_idle_timeout_seconds") or 300)
+        stream_idle_timeout_seconds = max(60, min(stream_idle_timeout_seconds, 600))
         max_total_seconds = int(payload.get("timeout_seconds") or 0)
         max_total_seconds = max(0, min(max_total_seconds, 7200))  # 0 = no cap
         cwd_path = self._resolve_workspace_path(cwd_input)
@@ -1406,6 +1462,32 @@ class RuntimeService:
                 if session:
 
                     def _read_stdout_and_stream() -> None:
+                        # 批量发送：每 20ms 或累积约 2KB 才 POST 一次，减少「每 chunk 一次 HTTP」带来的延迟
+                        batch_interval = 0.02
+                        batch_max_chars = 2048
+                        batch: List[str] = []
+                        batch_at = 0.0
+
+                        def _flush() -> None:
+                            nonlocal batch_at
+                            if not batch:
+                                return
+                            try:
+                                combined = "".join(batch)
+                                batch.clear()
+                                self.remote.post_task_stream_chunk(
+                                    base_url=session.server_base_url,
+                                    access_token=session.access_token,
+                                    user_id=user_id_tc,
+                                    device_id=device_id_tc,
+                                    task_id=task_id,
+                                    chunk=combined,
+                                )
+                                stream_shared["last_chunk_time"] = time.time()
+                            except Exception:
+                                pass
+                            batch_at = time.time()
+
                         try:
                             for line in iter(proc.stdout.readline, ""):
                                 stream_shared["raw_stdout"].append(line)
@@ -1414,32 +1496,34 @@ class RuntimeService:
                                     continue
                                 try:
                                     obj = json.loads(stripped)
-                                    if obj.get("type") != "assistant":
-                                        continue
-                                    msg = obj.get("message")
-                                    if not isinstance(msg, dict):
-                                        continue
-                                    content = msg.get("content")
-                                    if not isinstance(content, list) or not content:
-                                        continue
-                                    first = content[0]
-                                    if isinstance(first, dict):
-                                        text = first.get("text")
-                                        if isinstance(text, str) and text:
-                                            try:
-                                                self.remote.post_task_stream_chunk(
-                                                    base_url=session.server_base_url,
-                                                    access_token=session.access_token,
-                                                    user_id=user_id_tc,
-                                                    device_id=device_id_tc,
-                                                    task_id=task_id,
-                                                    chunk=text,
-                                                )
-                                                stream_shared["last_chunk_time"] = time.time()
-                                            except Exception:
-                                                pass
+                                    to_send: Optional[str] = None
+                                    if obj.get("type") == "assistant":
+                                        msg = obj.get("message")
+                                        if isinstance(msg, dict):
+                                            content = msg.get("content")
+                                            if isinstance(content, list) and content:
+                                                first = content[0]
+                                                if isinstance(first, dict):
+                                                    text = first.get("text")
+                                                    if isinstance(text, str) and text:
+                                                        to_send = text
+                                    elif obj.get("type") == "tool_call" and obj.get("subtype") == "started":
+                                        to_send = _format_cursor_tool_call_step(obj)
+                                    if to_send:
+                                        batch.append(to_send)
+                                        now = time.time()
+                                        if (
+                                            now - batch_at >= batch_interval
+                                            or sum(len(s) for s in batch) >= batch_max_chars
+                                        ):
+                                            _flush()
                                 except (json.JSONDecodeError, TypeError):
                                     pass
+                            _flush()
+                        except Exception:
+                            pass
+                        try:
+                            _flush()
                         except Exception:
                             pass
 

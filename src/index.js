@@ -507,10 +507,16 @@ function App() {
                   const toolName = eventPayload.tool_name || "local_cursor_agent";
                   for (let i = list.length - 1; i >= 0; i--) {
                     if (list[i].type === "tool" && list[i].tool_name === toolName && list[i].status === "running") {
-                      list[i] = {
-                        ...list[i],
-                        streaming_content: (list[i].streaming_content || "") + chunk,
-                      };
+                      const cur = list[i].streaming_content || "";
+                      let next;
+                      if (chunk.startsWith(cur)) {
+                        next = chunk;
+                      } else if (cur.endsWith(chunk) || chunk === cur) {
+                        next = cur;
+                      } else {
+                        next = cur + chunk;
+                      }
+                      list[i] = { ...list[i], streaming_content: next };
                       break;
                     }
                   }
@@ -547,8 +553,8 @@ function App() {
           },
           abortController.signal,
         ),
-        300000,
-        "响应超时：已自动结束本轮请求，请重试。",
+        900000,
+        "响应超时：已自动结束本轮请求，请重试。（含 Cursor 分析时建议留足 15 分钟）",
       );
 
       if (streamDone || finalText.trim()) {
