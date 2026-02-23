@@ -57,6 +57,29 @@ Flops Desktop 的核心定位不是聊天客户端，而是 Flops 的本地执�
 - CLI 和 GUI 看到同一状态，避免双状态源。
 - 安全策略和审计集中治理。
 
+### 3.3 Desktop v1 当前实现约束（macOS）
+
+为避免后续维护时出现 Dock 图标分裂、状态栏与 Core 状态错位，Desktop v1 明确采用以下行为约束：
+
+- **进程模型**
+  - Electron 主进程承载 GUI + 状态栏（Tray）。
+  - Core 为独立 runtime 进程（`flops-core`），不与 GUI 进程同生命周期。
+  - 兼容启动参数 `--service` 仅用于拉起 runtime 后退出，不承担常驻 UI 能力。
+
+- **Dock / 状态栏语义**
+  - 只允许单个 Dock 应用实例（禁止通过托盘动作再拉起第二个 Electron GUI 进程）。
+  - 关闭窗口后 GUI 可隐藏；状态栏用于恢复窗口。
+  - 状态栏存在性与 Core 运行状态绑定：Core 不可达时应撤掉托盘图标（必要时收口退出驻留进程）。
+
+- **快捷键与退出语义**
+  - `Cmd+W` 与“关闭当前窗口”一致，仅关闭/隐藏窗口，不应默认退出整个应用栈。
+  - `Cmd+Q` 允许按产品策略拦截为“关闭所有 UI、保留后台”；真正退出需显式走托盘 `Quit Flops`。
+  - 托盘菜单中避免语义重复项（如同时存在 `Stop Core Service` 与 `Quit`）。
+
+- **开机启动**
+  - macOS 使用 LaunchAgent 管理开机启动。
+  - LaunchAgent 目标应为 runtime 二进制（`flops-core`），而非 GUI App 进程，以减少 Dock/激活语义冲突。
+
 ## 4. 模块设计
 
 ## 4.1 Capability Registry（能力注册）

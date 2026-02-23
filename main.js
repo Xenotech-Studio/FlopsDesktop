@@ -7,15 +7,23 @@ const { requestRuntime, waitForRuntimeReady } = require("./bridge/runtimeClient"
 // 是否打开开发者工具侧边栏
 const OPEN_DEV_TOOLS = !app.isPackaged;
 const RUNTIME_POLL_INTERVAL_MS = 2000;
-const IS_SERVICE_MODE = process.argv.includes("--service");
-const SERVICE_PID_FILE = "core-service.pid";
+const IS_TRAY_STARTUP_MODE = process.argv.includes("--tray-startup");
 const SERVICE_LAUNCH_AGENT_LABEL = "com.flops.desktop.service";
+const TRAY_STARTUP_ARG = "--tray-startup";
 const CLI_COMMAND_PATH = "/usr/local/bin/flops";
 const CLI_SHIM_MARKER = "# FlopsDesktop CLI shim";
 
-if (IS_SERVICE_MODE) {
-  const gotServiceLock = app.requestSingleInstanceLock({ role: "service" });
-  if (!gotServiceLock) {
+if (IS_TRAY_STARTUP_MODE && process.platform === "darwin") {
+  try {
+    app.setActivationPolicy("prohibited");
+  } catch (_error) {
+    // ignore if policy cannot be applied this early
+  }
+}
+
+if (!IS_TRAY_STARTUP_MODE) {
+  const gotUiLock = app.requestSingleInstanceLock({ role: "ui" });
+  if (!gotUiLock) {
     app.quit();
   }
 }
@@ -24,8 +32,22 @@ let mainWindow;
 let runtimeProcess = null;
 let runtimeOwnedByElectron = false;
 let tray = null;
+let trayMenu = null;
 let runtimeStatusTimer = null;
 let isQuitting = false;
+let isForceQuitRequested = false;
+
+function hideAllWindowsToBackground() {
+  const windows = BrowserWindow.getAllWindows();
+  for (const win of windows) {
+    if (!win.isDestroyed()) {
+      win.hide();
+    }
+  }
+  if (process.platform === "darwin" && app.dock) {
+    app.dock.hide();
+  }
+}
 
 function getPackagedCliBinaryPath() {
   if (!app.isPackaged) {
@@ -164,7 +186,7 @@ function showErrorDialog(message, detail) {
 }
 
 function setupMainMenu() {
-  if (IS_SERVICE_MODE) {
+  if (IS_TRAY_STARTUP_MODE) {
     return;
   }
   const cliStatus = getCliInstallStatus();
@@ -235,27 +257,80 @@ function setupMainMenu() {
     },
     {
       label: "Window",
-      submenu: [{ role: "minimize" }, { role: "zoom" }, { type: "separator" }, { role: "front" }],
+      submenu: [{ role: "close" }, { role: "minimize" }, { role: "zoom" }, { type: "separator" }, { role: "front" }],
     },
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
-function spawnDetachedDesktop(args = []) {
-  const spawnArgs = app.isPackaged ? args : [app.getAppPath(), ...args];
-  const child = spawn(process.execPath, spawnArgs, {
-    detached: true,
-    stdio: "ignore",
-  });
-  child.unref();
+function listFlopsDesktopProcessesBestEffort() {
+  try {
+    const result = spawnSync("pgrep", ["-fal", "FlopsDesktop"], { encoding: "utf8" });
+    if (result.error || result.status !== 0 || !result.stdout) {
+      return [];
+    }
+    return result.stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => {
+        const match = line.match(/^(\d+)\s+(.+)$/);
+        if (!match) {
+          return null;
+        }
+        return {
+          pid: Number.parseInt(match[1], 10),
+          command: match[2],
+        };
+      })
+      .filter(Boolean);
+  } catch (_error) {
+    return [];
+  }
 }
 
-function getServiceLaunchArgs() {
-  return ["--service"];
+function cleanupOldPathInstancesBestEffort() {
+  if (process.platform !== "darwin") {
+    return;
+  }
+  const currentExecPath = String(process.execPath || "");
+  if (!currentExecPath) {
+    return;
+  }
+  const processes = listFlopsDesktopProcessesBestEffort();
+  for (const procInfo of processes) {
+    const pid = Number(procInfo && procInfo.pid);
+    const command = String((procInfo && procInfo.command) || "");
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) {
+      continue;
+    }
+    if (!command.includes("/FlopsDesktop.app/Contents/MacOS/FlopsDesktop")) {
+      continue;
+    }
+    if (command.includes(currentExecPath)) {
+      continue;
+    }
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch (_error) {
+      // ignore cleanup failures
+    }
+  }
 }
 
 function getServiceLaunchAgentPlistPath() {
   return path.join(app.getPath("home"), "Library", "LaunchAgents", `${SERVICE_LAUNCH_AGENT_LABEL}.plist`);
+}
+
+function getServiceLaunchAgentRuntimeTarget() {
+  if (!app.isPackaged) {
+    return null;
+  }
+  return {
+    program: process.execPath,
+    args: [TRAY_STARTUP_ARG],
+    cwd: path.dirname(process.execPath),
+  };
 }
 
 function escapePlistXml(value) {
@@ -268,7 +343,11 @@ function escapePlistXml(value) {
 }
 
 function buildServiceLaunchAgentPlist() {
-  const programArgs = [process.execPath, ...getServiceLaunchArgs()]
+  const runtimeTarget = getServiceLaunchAgentRuntimeTarget();
+  if (!runtimeTarget) {
+    return null;
+  }
+  const programArgs = [runtimeTarget.program, ...runtimeTarget.args]
     .map((arg) => `    <string>${escapePlistXml(arg)}</string>`)
     .join("\n");
   return [
@@ -282,6 +361,8 @@ function buildServiceLaunchAgentPlist() {
     "  <array>",
     programArgs,
     "  </array>",
+    "  <key>WorkingDirectory</key>",
+    `  <string>${escapePlistXml(runtimeTarget.cwd)}</string>`,
     "  <key>RunAtLoad</key>",
     "  <true/>",
     "  <key>KeepAlive</key>",
@@ -294,9 +375,13 @@ function buildServiceLaunchAgentPlist() {
 
 function installServiceLaunchAgent() {
   const plistPath = getServiceLaunchAgentPlistPath();
+  const plistContent = buildServiceLaunchAgentPlist();
+  if (!plistContent) {
+    return { ok: false, mode: "runtime_binary_missing", path: plistPath };
+  }
   try {
     fs.mkdirSync(path.dirname(plistPath), { recursive: true });
-    fs.writeFileSync(plistPath, buildServiceLaunchAgentPlist(), "utf8");
+    fs.writeFileSync(plistPath, plistContent, "utf8");
     return { ok: true, path: plistPath };
   } catch (error) {
     return { ok: false, mode: `launch_agent_write_failed:${error.message}`, path: plistPath };
@@ -315,16 +400,27 @@ function uninstallServiceLaunchAgent() {
   }
 }
 
-function disableLegacyLoginItemBestEffort() {
-  try {
-    app.setLoginItemSettings({
-      openAtLogin: false,
-      path: process.execPath,
-      args: getServiceLaunchArgs(),
-    });
-  } catch (_error) {
-    // ignore legacy settings cleanup errors
+function refreshServiceLaunchAgentPathIfEnabledBestEffort() {
+  if (!app.isPackaged || process.platform !== "darwin") {
+    return;
   }
+  const plistPath = getServiceLaunchAgentPlistPath();
+  if (!fs.existsSync(plistPath)) {
+    return;
+  }
+  try {
+    const current = fs.readFileSync(plistPath, "utf8");
+    const expected = buildServiceLaunchAgentPlist();
+    if (!expected || current === expected) {
+      return;
+    }
+    fs.writeFileSync(plistPath, expected, "utf8");
+  } catch (_error) {
+    // ignore refresh failure
+  }
+}
+
+function disableLegacyLoginItemBestEffort() {
   try {
     app.setLoginItemSettings({
       openAtLogin: false,
@@ -333,15 +429,6 @@ function disableLegacyLoginItemBestEffort() {
     });
   } catch (_error) {
     // ignore legacy settings cleanup errors
-  }
-}
-
-function wasOpenedAtLoginBestEffort() {
-  try {
-    const settings = app.getLoginItemSettings();
-    return Boolean(settings && settings.wasOpenedAtLogin);
-  } catch (_error) {
-    return false;
   }
 }
 
@@ -361,7 +448,7 @@ function getCoreServiceStartupStatus() {
   }
   const settings = app.getLoginItemSettings({
     path: process.execPath,
-    args: getServiceLaunchArgs(),
+    args: [TRAY_STARTUP_ARG],
   });
   return { ok: true, supported: true, enabled: Boolean(settings.openAtLogin) };
 }
@@ -388,84 +475,20 @@ function setCoreServiceStartupEnabled(enabled) {
     openAtLogin: Boolean(enabled),
     openAsHidden: true,
     path: process.execPath,
-    args: getServiceLaunchArgs(),
+    args: [TRAY_STARTUP_ARG],
   });
   return getCoreServiceStartupStatus();
 }
 
-function getServicePidFilePath() {
-  return path.join(app.getPath("userData"), SERVICE_PID_FILE);
-}
-
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) {
-    return false;
-  }
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error && error.code === "EPERM";
-  }
-}
-
-function readServicePid() {
-  try {
-    const pidPath = getServicePidFilePath();
-    if (!fs.existsSync(pidPath)) {
-      return null;
-    }
-    const value = fs.readFileSync(pidPath, "utf8").trim();
-    const pid = Number.parseInt(value, 10);
-    return isPidAlive(pid) ? pid : null;
-  } catch (_error) {
-    return null;
-  }
-}
-
-function writeServicePid() {
-  try {
-    const pidPath = getServicePidFilePath();
-    fs.mkdirSync(path.dirname(pidPath), { recursive: true });
-    fs.writeFileSync(pidPath, String(process.pid), "utf8");
-  } catch (error) {
-    console.error(`failed to write service pid file: ${error.message}`);
-  }
-}
-
-function removeServicePidFile() {
-  try {
-    const pidPath = getServicePidFilePath();
-    if (fs.existsSync(pidPath)) {
-      fs.rmSync(pidPath, { force: true });
-    }
-  } catch (_error) {
-    // ignore cleanup failure
-  }
-}
-
 async function ensureServiceProcess() {
-  if (IS_SERVICE_MODE) {
-    return { ok: true, mode: "already_service_process" };
+  if (await isRuntimeReachable()) {
+    return { ok: true, mode: "already_running" };
   }
-  const servicePid = readServicePid();
-  if (servicePid) {
-    return { ok: true, mode: "already_running", pid: servicePid };
+  const runtimeState = await startPythonRuntime({ forceRestart: false, background: true });
+  if (!runtimeState.ok) {
+    return runtimeState;
   }
-  try {
-    spawnDetachedDesktop(getServiceLaunchArgs());
-    for (let i = 0; i < 40; i += 1) {
-      const pid = readServicePid();
-      if (pid) {
-        return { ok: true, mode: "started_new", pid };
-      }
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-    return { ok: false, mode: "pid_not_ready" };
-  } catch (error) {
-    console.error(`failed to launch service process: ${error.message}`);
-    return { ok: false, mode: "spawn_failed" };
-  }
+  return { ok: true, mode: "started_new" };
 }
 
 function getPythonCommand() {
@@ -514,17 +537,13 @@ function getRuntimeLaunchTarget() {
   };
 }
 
-function makeTrayImage(isRunning) {
-  const fill = isRunning ? "#22c55e" : "#9ca3af";
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle cx="10" cy="10" r="6" fill="${fill}"/></svg>`;
-  const dataUrl = `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`;
-  return nativeImage.createFromDataURL(dataUrl);
-}
-
 function showMainWindow() {
   if (!mainWindow) {
     createWindow();
     return;
+  }
+  if (process.platform === "darwin" && app.dock) {
+    app.dock.show();
   }
   if (!mainWindow.isVisible()) {
     mainWindow.show();
@@ -532,50 +551,33 @@ function showMainWindow() {
   mainWindow.focus();
 }
 
+function makeTrayImage(isRunning) {
+  const fill = isRunning ? "#22c55e" : "#9ca3af";
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle cx="10" cy="10" r="6" fill="${fill}"/></svg>`;
+  const dataUrl = `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`;
+  return nativeImage.createFromDataURL(dataUrl);
+}
+
 function destroyTray() {
   if (tray) {
     tray.destroy();
     tray = null;
   }
+  trayMenu = null;
 }
 
 function rebuildTrayMenu(isRuntimeRunning) {
-  if (!tray) {
-    return;
-  }
-  const menu = Menu.buildFromTemplate([
+  trayMenu = Menu.buildFromTemplate([
     {
       label: "Open FlopsDesktop",
-      click: () => {
-        try {
-          spawnDetachedDesktop([]);
-        } catch (error) {
-          console.error(`failed to launch ui process: ${error.message}`);
-        }
-      },
+      click: () => showMainWindow(),
     },
     { type: "separator" },
-    {
-      label: "Start Core Service",
-      enabled: !isRuntimeRunning,
-      click: async () => {
-        await startPythonRuntime({ forceRestart: false });
-        await refreshRuntimeIndicator();
-      },
-    },
-    {
-      label: "Stop Core Service",
-      enabled: isRuntimeRunning,
-      click: async () => {
-        await stopRuntimeGracefully();
-        await refreshRuntimeIndicator();
-      },
-    },
     {
       label: "Restart Core Service",
       enabled: isRuntimeRunning,
       click: async () => {
-        await restartPythonRuntime();
+        await restartCoreServiceFromUi();
         await refreshRuntimeIndicator();
       },
     },
@@ -583,49 +585,52 @@ function rebuildTrayMenu(isRuntimeRunning) {
     {
       label: "Quit Flops",
       click: async () => {
+        isForceQuitRequested = true;
         isQuitting = true;
-        await stopRuntimeGracefully();
+        await stopCoreServiceFromUi();
         app.quit();
       },
     },
   ]);
-  tray.setContextMenu(menu);
 }
 
 function ensureTrayVisible(isRuntimeRunning) {
-  if (!IS_SERVICE_MODE) {
+  if (!isRuntimeRunning) {
+    destroyTray();
     return;
   }
   if (!tray) {
     tray = new Tray(makeTrayImage(isRuntimeRunning));
     tray.setTitle("Flops");
-    tray.on("click", () => {
-      try {
-        spawnDetachedDesktop([]);
-      } catch (error) {
-        console.error(`failed to launch ui process: ${error.message}`);
+    tray.on("click", () => showMainWindow());
+    tray.on("right-click", () => {
+      if (trayMenu) {
+        tray.popUpContextMenu(trayMenu);
       }
     });
   } else {
     tray.setImage(makeTrayImage(isRuntimeRunning));
     tray.setTitle("Flops");
   }
-  tray.setToolTip(`FlopsDesktop Core: ${isRuntimeRunning ? "running" : "stopped"}`);
+  tray.setToolTip(`Flops Core: ${isRuntimeRunning ? "running" : "stopped"}`);
   rebuildTrayMenu(isRuntimeRunning);
 }
 
 async function refreshRuntimeIndicator() {
-  if (!IS_SERVICE_MODE) {
-    return;
-  }
   const running = await isRuntimeReachable();
   ensureTrayVisible(running);
+  if (running) {
+    return;
+  }
+  const hasVisibleWindows = BrowserWindow.getAllWindows().some((win) => !win.isDestroyed() && win.isVisible());
+  if (!hasVisibleWindows && !isQuitting) {
+    // Keep tray presence strictly bound to runtime health.
+    isForceQuitRequested = true;
+    app.quit();
+  }
 }
 
 function startRuntimeStatusMonitor() {
-  if (!IS_SERVICE_MODE) {
-    return;
-  }
   if (runtimeStatusTimer) {
     clearInterval(runtimeStatusTimer);
   }
@@ -681,7 +686,7 @@ async function isRuntimeReachable() {
 }
 
 async function startPythonRuntime(options = {}) {
-  const { forceRestart = false } = options;
+  const { forceRestart = false, background = false } = options;
   if (forceRestart) {
     stopPythonRuntime();
   }
@@ -703,30 +708,36 @@ async function startPythonRuntime(options = {}) {
     return { ok: false, mode: "runtime_binary_missing" };
   }
 
-  runtimeProcess = spawn(launchTarget.command, launchTarget.args, {
+  const spawned = spawn(launchTarget.command, launchTarget.args, {
     cwd: launchTarget.cwd,
-    stdio: ["ignore", "pipe", "pipe"],
-    detached: process.platform !== "win32",
+    stdio: background ? "ignore" : ["ignore", "pipe", "pipe"],
+    detached: process.platform !== "win32" || background,
   });
 
-  runtimeProcess.on("error", (error) => {
-    console.error(`python runtime process error: ${error.message}`);
-  });
-
-  runtimeProcess.stdout.on("data", (data) => {
-    process.stdout.write(`[python-core] ${data}`);
-  });
-  runtimeProcess.stderr.on("data", (data) => {
-    process.stderr.write(`[python-core] ${data}`);
-  });
-
-  runtimeProcess.on("exit", (code) => {
-    console.log(`python runtime exited: ${code}`);
-    runtimeProcess = null;
+  if (background) {
+    spawned.unref();
     runtimeOwnedByElectron = false;
-  });
+  } else {
+    runtimeProcess = spawned;
+    runtimeProcess.on("error", (error) => {
+      console.error(`python runtime process error: ${error.message}`);
+    });
 
-  runtimeOwnedByElectron = true;
+    runtimeProcess.stdout.on("data", (data) => {
+      process.stdout.write(`[python-core] ${data}`);
+    });
+    runtimeProcess.stderr.on("data", (data) => {
+      process.stderr.write(`[python-core] ${data}`);
+    });
+
+    runtimeProcess.on("exit", (code) => {
+      console.log(`python runtime exited: ${code}`);
+      runtimeProcess = null;
+      runtimeOwnedByElectron = false;
+    });
+
+    runtimeOwnedByElectron = true;
+  }
   // Packaged PyInstaller onefile runtime can take noticeably longer on first launch.
   const maxChecks = app.isPackaged ? 160 : 30;
   const checkIntervalMs = app.isPackaged ? 250 : 200;
@@ -735,11 +746,6 @@ async function startPythonRuntime(options = {}) {
     return { ok: false, mode: "failed_to_start" };
   }
   return { ok: true, mode: "started_new" };
-}
-
-async function restartPythonRuntime() {
-  await stopRuntimeGracefully();
-  return startPythonRuntime({ forceRestart: false });
 }
 
 async function startCoreServiceFromUi() {
@@ -753,26 +759,11 @@ async function startCoreServiceFromUi() {
 
 async function stopCoreServiceFromUi() {
   await reportExecutorOfflineBestEffort();
-  await requestRuntimeShutdownBestEffort();
-  const servicePid = readServicePid();
-  if (!servicePid) {
-    return { ok: true, mode: "service_not_running" };
+  const shutdown = await requestRuntimeShutdownBestEffort();
+  if (shutdown.ok) {
+    return { ok: true, mode: shutdown.mode };
   }
-  try {
-    process.kill(servicePid, "SIGTERM");
-  } catch (error) {
-    return { ok: false, mode: `signal_failed:${error.message}` };
-  }
-
-  for (let i = 0; i < 50; i += 1) {
-    if (!isPidAlive(servicePid)) {
-      removeServicePidFile();
-      return { ok: true, mode: "stopped" };
-    }
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-
-  return { ok: false, mode: "stop_timeout" };
+  return { ok: false, mode: shutdown.mode };
 }
 
 async function restartCoreServiceFromUi() {
@@ -784,7 +775,7 @@ async function requestRuntimeWithAutoStart(pathname, init) {
   try {
     return await requestRuntime(pathname, init);
   } catch (_error) {
-    const state = IS_SERVICE_MODE ? await startPythonRuntime({ forceRestart: false }) : await startCoreServiceFromUi();
+    const state = await startCoreServiceFromUi();
     if (!state.ok) {
       throw _error;
     }
@@ -994,62 +985,74 @@ function createWindow() {
     mainWindow.webContents.openDevTools();
   }
 
+  if (process.platform === "darwin" && app.dock) {
+    app.dock.show();
+  }
+
+  mainWindow.on("close", (event) => {
+    if (!isQuitting) {
+      event.preventDefault();
+      mainWindow.hide();
+      if (process.platform === "darwin" && app.dock) {
+        app.dock.hide();
+      }
+    }
+  });
+
   mainWindow.on("closed", () => {
     mainWindow = null;
   });
 }
 
 app.whenReady().then(async () => {
-  if (IS_SERVICE_MODE && process.platform === "darwin" && app.dock) {
-    app.dock.hide();
+  cleanupOldPathInstancesBestEffort();
+
+  if (IS_TRAY_STARTUP_MODE && process.platform === "darwin") {
+    app.setActivationPolicy("accessory");
+    if (app.dock) {
+      app.dock.hide();
+    }
   }
 
-  if (IS_SERVICE_MODE) {
-    writeServicePid();
-    const runtimeState = await startPythonRuntime();
-    if (!runtimeState.ok) {
-      console.error("Python core runtime failed to start in time.");
-    }
+  if (IS_TRAY_STARTUP_MODE) {
+    await ensureServiceProcess();
     await refreshRuntimeIndicator();
     startRuntimeStatusMonitor();
+    registerIpcHandlers();
+    setupMainMenu();
     return;
   }
 
-  if (process.platform === "darwin" && wasOpenedAtLoginBestEffort()) {
-    await ensureServiceProcess();
-    app.quit();
-    return;
-  }
-
+  refreshServiceLaunchAgentPathIfEnabledBestEffort();
   await ensureServiceProcess();
+  await refreshRuntimeIndicator();
+  startRuntimeStatusMonitor();
   registerIpcHandlers();
   setupMainMenu();
   createWindow();
 });
 
-app.on("before-quit", () => {
-  isQuitting = true;
-  if (!IS_SERVICE_MODE) {
+app.on("before-quit", (event) => {
+  if (!isForceQuitRequested) {
+    // Intercept Cmd+Q: hide all GUI windows but keep tray resident.
+    event.preventDefault();
+    isQuitting = false;
+    hideAllWindowsToBackground();
     return;
   }
+  isQuitting = true;
   stopRuntimeStatusMonitor();
-  reportExecutorOfflineBestEffort().catch(() => {});
-  stopPythonRuntime();
   destroyTray();
-  removeServicePidFile();
 });
 
 app.on("window-all-closed", () => {
-  if (IS_SERVICE_MODE) {
+  if (process.platform === "darwin" && !isQuitting) {
     return;
   }
   app.quit();
 });
 
 app.on("activate", () => {
-  if (IS_SERVICE_MODE) {
-    return;
-  }
   if (!mainWindow) {
     createWindow();
     return;
@@ -1057,16 +1060,26 @@ app.on("activate", () => {
   showMainWindow();
 });
 
-process.on("SIGTERM", () => {
-  if (IS_SERVICE_MODE) {
-    isQuitting = true;
-    app.quit();
+app.on("open-file", (event) => {
+  if (!IS_TRAY_STARTUP_MODE) {
+    return;
   }
+  event.preventDefault();
+  app.quit();
 });
 
-process.on("SIGINT", () => {
-  if (IS_SERVICE_MODE) {
-    isQuitting = true;
-    app.quit();
+app.on("open-url", (event) => {
+  if (!IS_TRAY_STARTUP_MODE) {
+    return;
   }
+  event.preventDefault();
+  app.quit();
 });
+
+app.on("second-instance", () => {
+  if (IS_TRAY_STARTUP_MODE) {
+    return;
+  }
+  showMainWindow();
+});
+
