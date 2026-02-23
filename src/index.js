@@ -862,7 +862,119 @@ function App() {
     }
   }
 
+  function parseCursorAgentArgs(block) {
+    const raw = block.arguments;
+    if (raw == null || raw === "") return { prompt: "", cwd: "" };
+    try {
+      const obj = typeof raw === "string" ? JSON.parse(raw) : raw;
+      return {
+        prompt: String(obj.prompt ?? "").trim(),
+        cwd: String(obj.cwd ?? "").trim(),
+      };
+    } catch (_e) {
+      return { prompt: String(raw).slice(0, 500), cwd: "" };
+    }
+  }
+
+  function renderCursorAgentBlock(block, key) {
+    const { prompt, cwd } = parseCursorAgentArgs(block);
+    const isAwaitingConfirmation = block.status === "awaiting_confirmation" && Boolean(block.review_id);
+    const isSubmittingThisReview = submittingSafetyReviewId && submittingSafetyReviewId === block.review_id;
+
+    if (isAwaitingConfirmation) {
+      return (
+        <div key={key} className="tool-card">
+          <div className="tool-card-header">
+            <span>Cursor Agent</span>
+            <span className="tool-card-badge">{block.status}</span>
+          </div>
+          <div className="tool-card-body tool-card-safety">
+            {block.cwd ? <div className="tool-card-safety-meta">cwd: {block.cwd}</div> : null}
+            {block.review?.reason ? <div className="tool-card-safety-reason">{block.review.reason}</div> : null}
+            {block.review?.advice ? (
+              <div
+                className={`tool-card-safety-advice${
+                  block.review?.decision === "need_confirm_after_warning" ? " is-danger" : ""
+                }`}
+              >
+                {block.review.advice}
+              </div>
+            ) : null}
+            <div className="tool-card-safety-actions">
+              <button
+                type="button"
+                className="btn btn-secondary tool-card-safety-btn"
+                onClick={() =>
+                  handleSafetyDecision({
+                    review_id: block.review_id,
+                    conversation_id: block.conversation_id || conversationId,
+                    decision: "reject",
+                  })
+                }
+                disabled={Boolean(isSubmittingThisReview)}
+              >
+                拒绝
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary tool-card-safety-btn"
+                onClick={() =>
+                  handleSafetyDecision({
+                    review_id: block.review_id,
+                    conversation_id: block.conversation_id || conversationId,
+                    decision: "approve",
+                  })
+                }
+                disabled={Boolean(isSubmittingThisReview)}
+              >
+                {isSubmittingThisReview ? "提交中..." : "确认执行"}
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    const replyText =
+      block.streaming_content ||
+      (block.result && typeof block.result.stdout === "string" ? block.result.stdout : null) ||
+      "";
+    const errorMsg =
+      block.result && typeof block.result.error === "string" ? block.result.error : null;
+    const hasError = Boolean(
+      errorMsg || (block.result && block.result.success === false)
+    );
+    const isRunning = block.status === "running";
+
+    return (
+      <div key={key} className="cursor-agent-wrap">
+        <div className="cursor-agent-prompt-card">
+          <span className="cursor-agent-prompt-label">提问</span>
+          <div className="cursor-agent-prompt-text">{prompt || "(无 prompt)"}</div>
+          {cwd ? <div className="cursor-agent-prompt-meta">cwd: {cwd}</div> : null}
+        </div>
+        <div className="cursor-agent-reply">
+          <span className="cursor-agent-reply-label">回答</span>
+          {hasError && errorMsg ? (
+            <div className="cursor-agent-reply-error">{errorMsg}</div>
+          ) : replyText ? (
+            <div className="cursor-agent-reply-body">
+              <MarkdownContent text={replyText} />
+            </div>
+          ) : isRunning ? (
+            <div className="cursor-agent-reply-loading">Cursor 正在分析并输出…</div>
+          ) : (
+            <div className="cursor-agent-reply-empty">暂无输出</div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   function renderToolBlock(block, key) {
+    if (block.tool_name === "local_cursor_agent") {
+      return renderCursorAgentBlock(block, key);
+    }
     const isAwaitingConfirmation = block.status === "awaiting_confirmation" && Boolean(block.review_id);
     const isSubmittingThisReview = submittingSafetyReviewId && submittingSafetyReviewId === block.review_id;
     return (
