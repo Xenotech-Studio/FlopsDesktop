@@ -692,6 +692,26 @@ class RemoteFlopsClient:
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
+    def post_task_stream_chunk(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        user_id: str,
+        device_id: str,
+        task_id: str,
+        chunk: str,
+    ) -> Dict[str, Any]:
+        return self._request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/local_executor/task_stream",
+            token=access_token,
+            payload={"user_id": user_id, "device_id": device_id, "task_id": task_id, "chunk": chunk},
+            extra_headers={"X-Flops-Device-Id": device_id},
+            timeout=10,
+        )
+
     def submit_sensitive_review_decision(
         self,
         *,
@@ -1327,8 +1347,10 @@ class RuntimeService:
         summary = _build_run_summary(project_path)
         return {"ok": True, "project_path": str(project_path), "run_summary": summary}
 
-    def run_cursor_agent(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Run Cursor CLI agent in the workspace. Uses resolved cursor path so subprocess finds it."""
+    def run_cursor_agent(
+        self, payload: Dict[str, Any], task_context: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        """Run Cursor CLI agent in the workspace. When task_context is set, streams assistant text to server."""
         cursor_exe = _cursor_cli_path()
         if not cursor_exe:
             raise RuntimeErrorResponse(503, "Cursor CLI is not available on this executor (cursor not in PATH)")
@@ -1336,16 +1358,15 @@ class RuntimeService:
         if not prompt:
             raise RuntimeErrorResponse(400, "prompt is required for local_cursor_agent")
         cwd_input = str(payload.get("cwd") or "").strip()
-        timeout_seconds = int(payload.get("timeout_seconds") or 300)
-        timeout_seconds = max(30, min(timeout_seconds, 1800))
+        stream_idle_timeout_seconds = int(payload.get("stream_idle_timeout_seconds") or 90)
+        stream_idle_timeout_seconds = max(15, min(stream_idle_timeout_seconds, 300))
+        max_total_seconds = int(payload.get("timeout_seconds") or 0)
+        max_total_seconds = max(0, min(max_total_seconds, 7200))  # 0 = no cap
         cwd_path = self._resolve_workspace_path(cwd_input)
         if not cwd_path.exists() or not cwd_path.is_dir():
             raise RuntimeErrorResponse(404, f"Workspace path does not exist or is not a directory: {cwd_path}")
 
-        # 默认使用 auto，由 Cursor 自动选模型
         model = str(payload.get("model") or "auto").strip()
-        # --trust：非交互下自动信任工作区，避免 "Workspace Trust Required" 卡住（官方 headless 文档推荐）
-        # -p：非交互模式，答完即退出。stream-json + stream-partial-output：每行一个 JSON 事件
         argv = [
             cursor_exe, "agent", "chat",
             "--trust",
@@ -1357,6 +1378,8 @@ class RuntimeService:
         stdout_chunks: List[str] = []
         stderr_chunks: List[str] = []
         start_time = time.time()
+        stream_shared: Dict[str, Any] = {"raw_stdout": [], "stderr": [], "last_chunk_time": start_time}
+        reader_thread: Optional[threading.Thread] = None
         try:
             proc = subprocess.Popen(
                 argv,
@@ -1368,6 +1391,61 @@ class RuntimeService:
             with self._active_process_lock:
                 self._active_process = proc
 
+            use_stream = bool(
+                task_context
+                and isinstance(task_context, dict)
+                and str(task_context.get("task_id") or "").strip()
+                and str(task_context.get("user_id") or "").strip()
+                and str(task_context.get("device_id") or "").strip()
+            )
+            if use_stream:
+                task_id = str(task_context.get("task_id") or "").strip()
+                user_id_tc = str(task_context.get("user_id") or "").strip()
+                device_id_tc = str(task_context.get("device_id") or "").strip()
+                session = self.store.load()
+                if session:
+
+                    def _read_stdout_and_stream() -> None:
+                        try:
+                            for line in iter(proc.stdout.readline, ""):
+                                stream_shared["raw_stdout"].append(line)
+                                stripped = line.strip()
+                                if not stripped:
+                                    continue
+                                try:
+                                    obj = json.loads(stripped)
+                                    if obj.get("type") != "assistant":
+                                        continue
+                                    msg = obj.get("message")
+                                    if not isinstance(msg, dict):
+                                        continue
+                                    content = msg.get("content")
+                                    if not isinstance(content, list) or not content:
+                                        continue
+                                    first = content[0]
+                                    if isinstance(first, dict):
+                                        text = first.get("text")
+                                        if isinstance(text, str) and text:
+                                            try:
+                                                self.remote.post_task_stream_chunk(
+                                                    base_url=session.server_base_url,
+                                                    access_token=session.access_token,
+                                                    user_id=user_id_tc,
+                                                    device_id=device_id_tc,
+                                                    task_id=task_id,
+                                                    chunk=text,
+                                                )
+                                                stream_shared["last_chunk_time"] = time.time()
+                                            except Exception:
+                                                pass
+                                except (json.JSONDecodeError, TypeError):
+                                    pass
+                        except Exception:
+                            pass
+
+                    reader_thread = threading.Thread(target=_read_stdout_and_stream, daemon=True)
+                    reader_thread.start()
+
             while True:
                 if self._cancel_all_event.is_set():
                     try:
@@ -1376,24 +1454,41 @@ class RuntimeService:
                         pass
                     raise RuntimeErrorResponse(499, "Cursor agent task cancelled by user")
 
-                if (time.time() - start_time) > timeout_seconds:
+                now = time.time()
+                if (now - stream_shared["last_chunk_time"]) >= stream_idle_timeout_seconds:
                     try:
                         proc.terminate()
                     except Exception:
                         pass
-                    raise RuntimeErrorResponse(
-                        504, f"Cursor agent task timed out after {timeout_seconds}s"
-                    )
+                    break
+                if max_total_seconds > 0 and (now - start_time) >= max_total_seconds:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    break
 
                 if proc.poll() is not None:
                     break
                 time.sleep(0.2)
 
-            out, err = proc.communicate(timeout=10)
-            if out:
-                stdout_chunks.append(out)
-            if err:
-                stderr_chunks.append(err)
+            if use_stream and reader_thread is not None and reader_thread.is_alive():
+                reader_thread.join(timeout=15)
+            if use_stream and stream_shared["raw_stdout"]:
+                raw_stdout = "".join(stream_shared["raw_stdout"])
+                stdout_chunks.append(raw_stdout)
+                try:
+                    err_rest = (proc.stderr.read() or "") if proc.stderr else ""
+                    if err_rest:
+                        stderr_chunks.append(err_rest)
+                except Exception:
+                    pass
+            else:
+                out, err = proc.communicate(timeout=10)
+                if out:
+                    stdout_chunks.append(out)
+                if err:
+                    stderr_chunks.append(err)
             exit_code = int(proc.returncode if proc.returncode is not None else -1)
         except subprocess.TimeoutExpired:
             try:
@@ -1401,7 +1496,7 @@ class RuntimeService:
             except Exception:
                 pass
             raise RuntimeErrorResponse(
-                504, f"Cursor agent task timed out after {timeout_seconds}s"
+                504, "Cursor agent task timed out (stream idle or max total)."
             ) from None
         except FileNotFoundError:
             raise RuntimeErrorResponse(503, "Cursor CLI executable not found") from None
@@ -1498,7 +1593,9 @@ class RuntimeService:
                 self._executor_state["registered"] = False
                 self._executor_state["last_error"] = f"{exc.status_code}: {exc.detail}"
 
-    def _run_local_tool_task(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    def _run_local_tool_task(
+        self, tool_name: str, arguments: Dict[str, Any], task: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
         if tool_name == "local_exec_command":
             return self.exec_workspace_command(arguments)
         if tool_name == "local_list_files":
@@ -1508,7 +1605,7 @@ class RuntimeService:
         if tool_name == "local_detect_run_summary":
             return self.detect_project_run_summary(arguments)
         if tool_name == "local_cursor_agent":
-            return self.run_cursor_agent(arguments)
+            return self.run_cursor_agent(arguments, task_context=task)
         raise RuntimeErrorResponse(400, f"Unknown local tool: {tool_name}")
 
     def _pull_and_execute_one_remote_task(self) -> None:
@@ -1540,7 +1637,7 @@ class RuntimeService:
             arguments = {}
 
         try:
-            result = self._run_local_tool_task(tool_name, arguments)
+            result = self._run_local_tool_task(tool_name, arguments, task=task)
             self.remote.submit_executor_task_result(
                 base_url=session.server_base_url,
                 access_token=session.access_token,

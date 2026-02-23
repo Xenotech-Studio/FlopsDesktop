@@ -496,7 +496,27 @@ function App() {
               upsertToolBlock(eventPayload.tool_name, {
                 status: "running",
                 arguments: eventPayload.arguments ?? "",
+                streaming_content: "",
               });
+            }
+            if (eventPayload.type === "tool_stream") {
+              const chunk = typeof eventPayload.chunk === "string" ? eventPayload.chunk : "";
+              if (chunk) {
+                setCurrentAssistantBlocks((prev) => {
+                  const list = [...prev];
+                  const toolName = eventPayload.tool_name || "local_cursor_agent";
+                  for (let i = list.length - 1; i >= 0; i--) {
+                    if (list[i].type === "tool" && list[i].tool_name === toolName && list[i].status === "running") {
+                      list[i] = {
+                        ...list[i],
+                        streaming_content: (list[i].streaming_content || "") + chunk,
+                      };
+                      break;
+                    }
+                  }
+                  return list;
+                });
+              }
             }
             if (eventPayload.type === "safety_confirmation_required") {
               setStreamStatus("awaiting_safety_confirmation");
@@ -895,6 +915,11 @@ function App() {
                 {isSubmittingThisReview ? "提交中..." : "确认执行"}
               </button>
             </div>
+          </div>
+        ) : null}
+        {block.streaming_content ? (
+          <div className="tool-card-body tool-card-streaming">
+            <pre className="tool-streaming-pre">{block.streaming_content}</pre>
           </div>
         ) : null}
         {block.result ? (
