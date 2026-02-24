@@ -130,11 +130,17 @@ function App() {
   const modelMenuRef = useRef(null);
   const historyDropdownRef = useRef(null);
   const hasMergedPersistedOpenRef = useRef(false);
+  const chatBottomRef = useRef(null);
 
   const canSend = useMemo(
     () => Boolean(session && messageInput.trim() && !loading),
     [session, messageInput, loading],
   );
+
+  // 说话（流式）时自动滚动到底部；新消息时也滚到底部
+  useEffect(() => {
+    chatBottomRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+  }, [loading, streamingText, currentAssistantBlocks, messages.length]);
 
   const fallbackModelName = useMemo(() => {
     const candidates = [
@@ -289,6 +295,30 @@ function App() {
     }
   }
 
+  /** 从服务器删除对话（对话对象及全部记录），并刷新历史与已打开列表 */
+  async function handleDeleteConversation(id) {
+    if (!id || !coreApi || typeof coreApi.deleteConversation !== "function") return;
+    try {
+      await coreApi.deleteConversation(id);
+      setHistoryList((prev) => prev.filter((c) => c.id !== id));
+      setConversationList((prev) => prev.filter((c) => c.id !== id));
+      if (conversationId === id) {
+        const remaining = conversationList.filter((c) => c.id !== id);
+        if (remaining.length > 0) {
+          switchToConversation(remaining[0].id);
+        } else {
+          setConversationId("");
+          setMessages([]);
+          setStreamingText("");
+          setCurrentAssistantBlocks([]);
+          setStreamStatus("");
+        }
+      }
+    } catch (e) {
+      setError(e.message || String(e));
+    }
+  }
+
   useEffect(() => {
     if (historyDropdownOpen && session) {
       loadHistoryList();
@@ -366,6 +396,22 @@ function App() {
       setError(e.message || String(e));
     } finally {
       setLoading(false);
+    }
+  }
+
+  function closeConversationTab(id) {
+    const nextList = conversationList.filter((c) => c.id !== id);
+    setConversationList(nextList);
+    if (conversationId === id && nextList.length > 0) {
+      const currentIdx = conversationList.findIndex((c) => c.id === id);
+      const newActive = nextList[Math.min(currentIdx, nextList.length - 1)] ?? nextList[0];
+      switchToConversation(newActive.id);
+    } else if (conversationId === id && nextList.length === 0) {
+      setConversationId("");
+      setMessages([]);
+      setStreamingText("");
+      setCurrentAssistantBlocks([]);
+      setStreamStatus("");
     }
   }
 
@@ -1364,14 +1410,35 @@ function App() {
                         ) : (
                           <div className="conversation-history-list">
                             {historyList.map((c) => (
-                              <button
+                              <div
                                 key={c.id}
-                                type="button"
-                                className={`conversation-history-item${conversationId === c.id ? " is-active" : ""}${(conversationList.some((x) => x.id === c.id) || persistedOpenConversations.some((x) => x.id === c.id)) ? " is-open" : ""}`}
-                                onClick={() => switchToConversation(c.id)}
+                                className={`conversation-history-row${conversationId === c.id ? " is-active" : ""}${(conversationList.some((x) => x.id === c.id) || persistedOpenConversations.some((x) => x.id === c.id)) ? " is-open" : ""}`}
                               >
-                                <span className="conversation-history-title">{c.title}</span>
-                              </button>
+                                <button
+                                  type="button"
+                                  className="conversation-history-item"
+                                  onClick={() => switchToConversation(c.id)}
+                                >
+                                  <span className="conversation-history-title">{c.title}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  className="conversation-history-delete"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleDeleteConversation(c.id);
+                                  }}
+                                  title="删除对话（不可恢复）"
+                                  aria-label="删除此对话"
+                                >
+                                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                    <polyline points="3 6 5 6 21 6" />
+                                    <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                                    <line x1="10" y1="11" x2="10" y2="17" />
+                                    <line x1="14" y1="11" x2="14" y2="17" />
+                                  </svg>
+                                </button>
+                              </div>
                             ))}
                           </div>
                         )}
@@ -1459,6 +1526,24 @@ function App() {
                             title={c.title}
                           >
                             <span className="conversation-tab-label">{c.title}</span>
+                            <span className="conversation-tab-close" aria-hidden="true">
+                              <span
+                                className="conversation-tab-close-hit"
+                                role="button"
+                                tabIndex={-1}
+                                aria-label="关闭此对话"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  closeConversationTab(c.id);
+                                }}
+                              >
+                                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                  <line x1="18" y1="6" x2="6" y2="18" />
+                                  <line x1="6" y1="6" x2="18" y2="18" />
+                                </svg>
+                              </span>
+                              <span className="conversation-tab-close-gradient" />
+                            </span>
                           </button>
                         ))}
                       </div>
@@ -1582,6 +1667,7 @@ function App() {
                         </div>
                       </div>
                     ) : null}
+                    <div ref={chatBottomRef} aria-hidden="true" style={{ height: 0 }} />
                   </div>
 
                   {pendingAttachments.length > 0 ? (

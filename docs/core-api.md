@@ -56,6 +56,7 @@
 |------|------|------|
 | GET | /v1/chat/conversations | 获取当前用户的对话列表。 |
 | GET | /v1/chat/conversations/:id | 获取指定对话详情。 |
+| DELETE | /v1/chat/conversations/:id | 删除指定对话（对话对象及全部消息记录）。代理到服务器 `DELETE /api/conversations/:id`。 |
 | POST | /v1/chat/start | 创建新对话。 |
 | POST | /v1/chat/send | 发送消息。body: `{ message, conversation_id? }`。 |
 | POST | /v1/chat/cancel | 取消当前轮回复。body: `{ conversation_id? }` 等。 |

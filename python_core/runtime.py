@@ -619,6 +619,17 @@ class RemoteFlopsClient:
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
+    def delete_conversation(
+        self, *, base_url: str, access_token: str, device_id: str, conversation_id: str
+    ) -> Dict[str, Any]:
+        return self._request_json(
+            method="DELETE",
+            base_url=base_url,
+            path=f"/api/conversations/{conversation_id}",
+            token=access_token,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
     def get_model_config(self, *, base_url: str, access_token: str, device_id: str) -> Dict[str, Any]:
         return self._request_json(
             method="GET",
@@ -1051,6 +1062,16 @@ class RuntimeService:
             conversation_id=conversation_id,
         )
         return {"ok": True, "conversation": conversation}
+
+    def delete_conversation(self, conversation_id: str) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        self.remote.delete_conversation(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            conversation_id=conversation_id,
+        )
+        return {"ok": True}
 
     def get_model_config(self) -> Dict[str, Any]:
         session = self._load_session_or_raise()
@@ -2002,6 +2023,22 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
             except Exception as exc:  # pragma: no cover
                 if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
                     return
+                _json_response(self, 500, {"ok": False, "error": str(exc)})
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            path = urllib.parse.urlparse(self.path).path
+            try:
+                if path.startswith("/v1/chat/conversations/") and path != "/v1/chat/conversations":
+                    conv_id = path.split("/", 4)[-1]
+                    if conv_id:
+                        _json_response(self, 200, service.delete_conversation(conv_id))
+                    else:
+                        _json_response(self, 404, {"ok": False, "error": "Conversation id required"})
+                    return
+                _json_response(self, 404, {"ok": False, "error": "Not found"})
+            except RuntimeErrorResponse as exc:
+                _json_response(self, exc.status_code, {"ok": False, "error": exc.detail})
+            except Exception as exc:  # pragma: no cover
                 _json_response(self, 500, {"ok": False, "error": str(exc)})
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A003

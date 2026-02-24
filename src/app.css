@@ -403,6 +403,7 @@ input {
   text-overflow: ellipsis;
   white-space: nowrap;
   outline: none;
+  position: relative;
 }
 .conversation-tab:hover {
   background: #e5e7eb;
@@ -416,6 +417,72 @@ input {
   display: block;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+/* 关闭区域容器：仅可交互区可点，渐变层不挡事件 */
+.conversation-tab-close {
+  position: absolute;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  width: 36px;
+  pointer-events: none;
+  color: inherit;
+  flex-shrink: 0;
+}
+/* 渐变层：仅当 hover 到可交互区时显示，不参与点击 */
+.conversation-tab-close-gradient {
+  position: absolute;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  width: 36px;
+  box-sizing: border-box;
+  opacity: 0;
+  pointer-events: none;
+  border-radius: 0 8px 8px 0;
+  /* 与 .conversation-tab 背景一致：默认用略深的灰抵消叠层发白，hover 时 #e5e7eb */
+  background: linear-gradient(to right, transparent 0%, #eaedf1 28%, #eaedf1 100%);
+  z-index: 0;
+}
+.conversation-tab:hover .conversation-tab-close-gradient {
+  background: linear-gradient(to right, transparent 0%, #e5e7eb 28%, #e5e7eb 100%);
+}
+.conversation-tab.is-active .conversation-tab-close-gradient {
+  background: linear-gradient(to right, transparent 0%, #1d4ed8 28%, #1d4ed8 100%);
+}
+.conversation-tab-close-hit:hover ~ .conversation-tab-close-gradient {
+  opacity: 1;
+}
+/* 可交互区：置于最上层以接收 hover，默认透明 hover 时显示叉 + 渐变；左边界右移，仅最右侧一块可点 */
+.conversation-tab-close-hit {
+  position: absolute;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  width: 18px;
+  padding-right: 8px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  pointer-events: auto;
+  cursor: pointer;
+  border-radius: 0 6px 6px 0;
+  opacity: 0;
+  z-index: 1;
+}
+/* 仅 hover 到右侧可点击区域时才显示叉和渐变 */
+.conversation-tab-close-hit:hover {
+  opacity: 1;
+}
+.conversation-tab-close-hit:hover ~ .conversation-tab-close-gradient {
+  opacity: 1;
+}
+.conversation-tab-close-hit:focus {
+  outline: none;
+}
+.conversation-tab-close svg {
+  display: block;
 }
 
 .conversation-bar-actions {
@@ -525,9 +592,39 @@ input {
   text-align: left;
 }
 
+.conversation-history-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 8px;
+  margin: 0 4px 3px;
+  padding-right: 6px;
+}
+.conversation-history-row:last-child {
+  margin-bottom: 0;
+}
+.conversation-history-row:hover {
+  background: #f3f4f6;
+}
+.conversation-history-row.is-open {
+  background: #e5e7eb;
+}
+.conversation-history-row.is-open:hover {
+  background: #d1d5db;
+}
+.conversation-history-row.is-active .conversation-history-item {
+  color: #1d4ed8;
+}
+.conversation-history-row.is-active {
+  background: #dbeafe;
+}
+.conversation-history-row.is-active:hover {
+  background: #dbeafe;
+}
 .conversation-history-item {
+  flex: 1;
+  min-width: 0;
   display: block;
-  width: 100%;
   border: none;
   border-radius: 8px;
   background: transparent;
@@ -539,22 +636,38 @@ input {
   outline: none;
 }
 .conversation-history-item:hover {
-  background: #f3f4f6;
+  background: transparent;
 }
-.conversation-history-item.is-open {
-  background: #e5e7eb;
+.conversation-history-row:hover .conversation-history-item {
+  background: transparent;
+}
+.conversation-history-delete {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #6b7280;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  outline: none;
+  opacity: 0;
+}
+.conversation-history-row:hover .conversation-history-delete {
+  opacity: 1;
+}
+.conversation-history-delete:hover {
+  background: rgba(0, 0, 0, 0.08);
   color: #111827;
 }
-.conversation-history-item.is-open:hover {
-  background: #d1d5db;
-}
-.conversation-history-item.is-active {
-  background: #dbeafe;
+.conversation-history-row.is-active .conversation-history-delete {
   color: #1d4ed8;
 }
-.conversation-history-item.is-active.is-open {
-  background: #dbeafe;
-  color: #1d4ed8;
+.conversation-history-row.is-active .conversation-history-delete:hover {
+  background: rgba(29, 78, 216, 0.15);
 }
 .conversation-history-title {
   display: block;

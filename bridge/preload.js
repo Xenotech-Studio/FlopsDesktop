@@ -21,6 +21,7 @@ contextBridge.exposeInMainWorld("flopsCore", {
   setOpenConversations: (list) => ipcRenderer.invoke("core:openConversations:set", list),
   listConversations: () => ipcRenderer.invoke("core:chat:listConversations"),
   getConversation: (conversationId) => ipcRenderer.invoke("core:chat:getConversation", conversationId),
+  deleteConversation: (conversationId) => ipcRenderer.invoke("core:chat:deleteConversation", conversationId),
   startConversation: () => ipcRenderer.invoke("core:chat:startConversation"),
   sendMessage: (payload) => ipcRenderer.invoke("core:chat:send", payload),
   cancelMessage: (payload) => ipcRenderer.invoke("core:chat:cancel", payload),

@@ -984,6 +984,8 @@ function registerIpcHandlers() {
   ipcMain.handle("core:chat:listConversations", async () => requestRuntimeWithAutoStart("/v1/chat/conversations"));
   ipcMain.handle("core:chat:getConversation", async (_event, conversationId) =>
     requestRuntimeWithAutoStart(`/v1/chat/conversations/${encodeURIComponent(conversationId)}`));
+  ipcMain.handle("core:chat:deleteConversation", async (_event, conversationId) =>
+    requestRuntimeWithAutoStart(`/v1/chat/conversations/${encodeURIComponent(conversationId)}`, { method: "DELETE" }));
   ipcMain.handle("core:chat:startConversation", async () =>
     requestRuntimeWithAutoStart("/v1/chat/start", {
       method: "POST",
