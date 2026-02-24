@@ -855,7 +855,15 @@ input {
 
 .user-bubble-wrap {
   display: flex;
-  justify-content: flex-end;
+  flex-direction: column;
+  align-items: flex-end;
+}
+
+.user-message-time {
+  font-size: 11px;
+  color: #9ca3af;
+  margin-bottom: 5px;
+  line-height: 1.2;
 }
 
 .assistant-bubble-wrap {

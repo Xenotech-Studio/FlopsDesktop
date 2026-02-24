@@ -357,17 +357,137 @@ function App() {
       .catch(() => {});
   }, [conversationList.length, coreApi]);
 
-  function serverMessageToLocal(msg) {
+  /** 从服务端存的 "Message metadata (not user speech): sent_at=...; ..." 系统消息里解析出 metadata，供下一条 user 使用 */
+  function parseMessageMetadataFromSystemContent(content) {
+    if (!content || typeof content !== "string") return null;
+    const sentAtMatch = content.match(/sent_at=([^;\s]+)/);
+    if (!sentAtMatch) return null;
+    const meta = { timestamp: sentAtMatch[1] };
+    const deviceIdMatch = content.match(/device_id=([^;\s]+)/);
+    if (deviceIdMatch && deviceIdMatch[1] !== "null" && deviceIdMatch[1] !== "undefined")
+      meta.device_id = deviceIdMatch[1];
+    return meta;
+  }
+
+  function serverMessageToLocal(msg, inheritedMetadata) {
     if (!msg || typeof msg.role !== "string") return null;
     const role = msg.role;
     const content = typeof msg.content === "string" ? msg.content : "";
+    if (role === "system") return null;
     if (role === "user") {
-      return { role: "user", content };
+      const metadata = inheritedMetadata || msg.metadata || null;
+      return { role: "user", content, metadata };
     }
     if (role === "assistant") {
       return { role: "assistant", content, blocks: [{ type: "text", content }] };
     }
     return null;
+  }
+
+  /** 从单条 tool 消息解析 result（content 常为 JSON 字符串） */
+  function parseToolMessageResult(msg) {
+    if (!msg || msg.role !== "tool") return null;
+    const raw = typeof msg.content === "string" ? msg.content : "";
+    if (!raw.trim()) return null;
+    try {
+      return JSON.parse(raw);
+    } catch (_) {
+      return raw;
+    }
+  }
+
+  /** 将服务端的一轮 assistant/tool 序列合并成一条本地 assistant（含 blocks：按顺序 text + tool 卡片） */
+  function coalesceAssistantTurn(messages) {
+    if (!messages || messages.length === 0) return null;
+    const blocks = [];
+    let fullContent = "";
+    let i = 0;
+    while (i < messages.length) {
+      const msg = messages[i];
+      if (msg.role === "assistant") {
+        const text = (msg.content != null ? String(msg.content) : "").trim();
+        if (text) {
+          blocks.push({ type: "text", content: text });
+          fullContent += (fullContent ? "\n\n" : "") + text;
+        }
+        const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+        if (toolCalls.length > 0) {
+          for (let j = 0; j < toolCalls.length; j++) {
+            const tc = toolCalls[j];
+            const fn = typeof tc === "object" && tc && tc.function ? tc.function : {};
+            const name = (fn.name != null && fn.name !== "") ? fn.name : "unknown";
+            const args = typeof fn.arguments === "string" ? fn.arguments : JSON.stringify(fn.arguments != null ? fn.arguments : {});
+            const toolMsg = messages[i + 1 + j];
+            const result = toolMsg && toolMsg.role === "tool" ? parseToolMessageResult(toolMsg) : null;
+            blocks.push({
+              type: "tool",
+              tool_name: name,
+              status: "completed",
+              arguments: args,
+              result,
+            });
+          }
+          i += 1 + toolCalls.length;
+          continue;
+        }
+        i++;
+      } else if (msg.role === "tool") {
+        i++;
+      } else {
+        i++;
+      }
+    }
+    if (blocks.length === 0) return null;
+    return {
+      role: "assistant",
+      content: fullContent || "(empty)",
+      blocks,
+    };
+  }
+
+  /** 把服务端消息列表转为本地列表：过滤 system；把 metadata 挂到 user 上；将 assistant+tool*+assistant 合并成一条带 blocks 的 assistant */
+  function rawMessagesToLocal(rawMessages) {
+    let pendingMetadata = null;
+    const out = [];
+    let assistantGroup = [];
+    function flushAssistantGroup() {
+      const one = coalesceAssistantTurn(assistantGroup);
+      if (one) out.push(one);
+      assistantGroup = [];
+    }
+    for (const msg of rawMessages || []) {
+      if (!msg || typeof msg.role !== "string") continue;
+      if (msg.role === "system") {
+        const parsed = parseMessageMetadataFromSystemContent(msg.content);
+        if (parsed) pendingMetadata = parsed;
+        continue;
+      }
+      if (msg.role === "user") {
+        flushAssistantGroup();
+        const inherited = pendingMetadata;
+        pendingMetadata = null;
+        const local = serverMessageToLocal(msg, inherited);
+        if (local) out.push(local);
+        continue;
+      }
+      if (msg.role === "assistant" || msg.role === "tool") {
+        assistantGroup.push(msg);
+        continue;
+      }
+    }
+    flushAssistantGroup();
+    return out;
+  }
+
+  function formatMessageTime(isoString) {
+    if (!isoString || typeof isoString !== "string") return "";
+    try {
+      const d = new Date(isoString);
+      if (Number.isNaN(d.getTime())) return "";
+      return d.toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" });
+    } catch {
+      return "";
+    }
   }
 
   async function switchToConversation(id) {
@@ -379,7 +499,7 @@ function App() {
       const res = await coreApi.getConversation(id);
       const conv = res?.conversation;
       const rawMessages = conv?.messages && Array.isArray(conv.messages) ? conv.messages : [];
-      const localMessages = rawMessages.map(serverMessageToLocal).filter(Boolean);
+      const localMessages = rawMessagesToLocal(rawMessages);
       setConversationId(id);
       setMessages(localMessages);
       setStreamingText("");
@@ -627,7 +747,10 @@ function App() {
     setStreamingText("");
     setCurrentAssistantBlocks([]);
     setStreamStatus("thinking");
-    setMessages((prev) => [...prev, { role: "user", content: nextMessage }]);
+    setMessages((prev) => [
+      ...prev,
+      { role: "user", content: nextMessage, metadata: { timestamp: new Date().toISOString() } },
+    ]);
 
     try {
       const abortController = new AbortController();
@@ -1613,6 +1736,9 @@ function App() {
                             : -1;
                         return (
                           <div key={`${msg.role}-${idx}`} className={isUser ? "user-bubble-wrap" : "assistant-bubble-wrap"}>
+                            {isUser && msg.metadata?.timestamp ? (
+                              <div className="user-message-time">{formatMessageTime(msg.metadata.timestamp)}</div>
+                            ) : null}
                             <div className={`bubble ${isUser ? "user-bubble" : "assistant-bubble"}`}>
                               {!isUser ? <span className="bubble-role">Flops</span> : null}
                               {!isUser && msg.blocks && msg.blocks.length > 0 ? (
