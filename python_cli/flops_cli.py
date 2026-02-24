@@ -188,6 +188,44 @@ def run_model(args: argparse.Namespace) -> int:
         return 1
 
 
+def run_allowlist(args: argparse.Namespace) -> int:
+    """查看或设置当前用户的模型 allowlist（需先 login，由 core 代理到服务端）。"""
+    ensure_runtime()
+    try:
+        if getattr(args, "set_ids", None) is not None:
+            ids_raw = args.set_ids
+            model_ids = [s.strip() for s in (ids_raw.split(",") if isinstance(ids_raw, str) else ids_raw) if s.strip()]
+            if not model_ids:
+                print("请至少提供一个模型 ID，例如: flops allowlist --set openrouter/qwen/qwen-plus,openrouter/free", file=sys.stderr)
+                return 1
+            resp = _request("/v1/models/allowlist", method="POST", payload={"model_ids": model_ids})
+            if getattr(args, "json", False):
+                print_json(resp)
+            else:
+                print(resp.get("message", "Allowlist 已更新"))
+                print("当前 allowlist:", resp.get("allowlist_ids", []))
+            return 0
+        resp = _request("/v1/models/config", method="GET")
+        if getattr(args, "json", False):
+            print_json(resp)
+        else:
+            ids = resp.get("allowlist_ids") or []
+            all_models = resp.get("all_models") or {}
+            print("当前 allowlist（下拉框中可见的模型）:")
+            for mid in ids:
+                label = next((k for k, v in all_models.items() if v == mid), mid)
+                print(f"  - {label}: {mid}")
+            if not ids:
+                print("  (空，将使用服务端默认)")
+        return 0
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8")
+        if exc.code == 401:
+            print("未登录或已过期，请先执行: flops login --user-id <id> --password <pwd> [--server <url>]", file=sys.stderr)
+        print(body, file=sys.stderr)
+        return 1
+
+
 def run_chat(args: argparse.Namespace) -> int:
     ensure_runtime()
     payload = {"message": args.message}
@@ -224,6 +262,10 @@ def build_parser() -> argparse.ArgumentParser:
     model = sub.add_parser("model", help="Show current user's model config (requires login)")
     model.add_argument("--json", action="store_true", help="Output full JSON")
 
+    allowlist = sub.add_parser("allowlist", help="View or set model allowlist (requires login)")
+    allowlist.add_argument("--set", dest="set_ids", metavar="IDS", help="Comma-separated model IDs to set as allowlist")
+    allowlist.add_argument("--json", action="store_true", help="Output full JSON")
+
     chat = sub.add_parser("chat", help="Send one chat message")
     chat.add_argument("--message", required=True)
     chat.add_argument("--conversation-id")
@@ -243,6 +285,8 @@ def main() -> int:
         return run_session()
     if args.command == "model":
         return run_model(args)
+    if args.command == "allowlist":
+        return run_allowlist(args)
     if args.command == "chat":
         return run_chat(args)
     parser.print_help()

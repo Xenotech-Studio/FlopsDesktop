@@ -53,14 +53,15 @@ function writeOpenConversations(list) {
 function readWindowCloseSetting() {
   try {
     const p = getSettingsPath();
-    if (!fs.existsSync(p)) return { destroyWindowOnClose: true };
+    if (!fs.existsSync(p)) return { destroyWindowOnClose: true, showModelPriceInDropdown: true };
     const raw = fs.readFileSync(p, "utf8");
     const data = JSON.parse(raw);
     return {
       destroyWindowOnClose: typeof data.destroyWindowOnClose === "boolean" ? data.destroyWindowOnClose : true,
+      showModelPriceInDropdown: data.showModelPriceInDropdown !== false,
     };
   } catch (_error) {
-    return { destroyWindowOnClose: true };
+    return { destroyWindowOnClose: true, showModelPriceInDropdown: true };
   }
 }
 
@@ -969,6 +970,15 @@ function registerIpcHandlers() {
     writeWindowCloseSetting({ destroyWindowOnClose: v });
     return { destroyWindowOnClose: v };
   });
+  ipcMain.handle("core:settings:getShowModelPriceInDropdown", () => {
+    const s = readWindowCloseSetting();
+    return { showModelPriceInDropdown: s.showModelPriceInDropdown !== false };
+  });
+  ipcMain.handle("core:settings:setShowModelPriceInDropdown", (_event, payload) => {
+    const v = payload && payload.showModelPriceInDropdown !== false;
+    writeWindowCloseSetting({ showModelPriceInDropdown: v });
+    return { showModelPriceInDropdown: v };
+  });
   ipcMain.handle("core:openConversations:get", () => readOpenConversations());
   ipcMain.handle("core:openConversations:set", (_event, list) => writeOpenConversations(list));
   ipcMain.handle("core:chat:listConversations", async () => requestRuntimeWithAutoStart("/v1/chat/conversations"));
@@ -1002,6 +1012,12 @@ function registerIpcHandlers() {
   ipcMain.handle("core:model:getConfig", async () => requestRuntimeWithAutoStart("/v1/models/config"));
   ipcMain.handle("core:model:set", async (_event, payload) =>
     requestRuntimeWithAutoStart("/v1/models/select", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+  );
+  ipcMain.handle("core:model:setAllowlist", async (_event, payload) =>
+    requestRuntimeWithAutoStart("/v1/models/allowlist", {
       method: "POST",
       body: JSON.stringify(payload || {}),
     }),

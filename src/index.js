@@ -107,8 +107,10 @@ function App() {
   const [windowCloseCtlLoading, setWindowCloseCtlLoading] = useState(false);
   const [pendingAttachments, setPendingAttachments] = useState([]);
   const [availableModels, setAvailableModels] = useState({});
+  const [modelPriceReference, setModelPriceReference] = useState({});
   const [selectedModel, setSelectedModel] = useState("");
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [showModelPriceInDropdown, setShowModelPriceInDropdown] = useState(true);
   const [submittingSafetyReviewId, setSubmittingSafetyReviewId] = useState("");
   /** 本次窗口内已打开的对话（tab 行）；会持久化，下次启动后首次出现新 tab 时合并到右侧 */
   const [conversationList, setConversationList] = useState([]);
@@ -117,6 +119,11 @@ function App() {
   /** 上次持久化的「已打开」对话（打开历史时从主进程读取，用于显示灰色 is-open） */
   const [persistedOpenConversations, setPersistedOpenConversations] = useState([]);
   const [historyDropdownOpen, setHistoryDropdownOpen] = useState(false);
+  /** 设置页：模型 allowlist 全量数据（all_models, allowlist_ids, model_price_reference） */
+  const [modelConfigForSettings, setModelConfigForSettings] = useState(null);
+  /** 设置页：当前勾选的模型 ID 列表（本地编辑态） */
+  const [allowlistSelectedIds, setAllowlistSelectedIds] = useState([]);
+  const [allowlistSaveError, setAllowlistSaveError] = useState("");
   const currentStreamAbortRef = useRef(null);
   const manualStopRef = useRef(false);
   const attachmentInputRef = useRef(null);
@@ -217,6 +224,7 @@ function App() {
             : {};
         const firstModel = Object.values(normalizedMap)[0] || fallbackModelName;
         setAvailableModels(normalizedMap);
+        setModelPriceReference(res?.model_price_reference && typeof res.model_price_reference === "object" ? res.model_price_reference : {});
         setSelectedModel(
           (typeof res?.selected_model === "string" && res.selected_model.trim()) ||
             firstModel,
@@ -224,6 +232,44 @@ function App() {
       })
       .catch((e) => setError(e.message || String(e)));
   }, [session, coreApi, fallbackModelName]);
+
+  /** 从主进程 settings.json 加载「是否在模型下拉框显示价格」 */
+  useEffect(() => {
+    if (!coreApi || typeof coreApi.getShowModelPriceInDropdown !== "function") return;
+    coreApi
+      .getShowModelPriceInDropdown()
+      .then((res) => {
+        if (res && typeof res.showModelPriceInDropdown === "boolean") {
+          setShowModelPriceInDropdown(res.showModelPriceInDropdown);
+        }
+      })
+      .catch(() => {});
+  }, [coreApi]);
+
+  /** 设置页：进入时拉取 allowlist 全量数据 */
+  useEffect(() => {
+    if (activeTab !== "settings" || !session || !coreApi || typeof coreApi.getModelConfig !== "function") {
+      return;
+    }
+    setAllowlistSaveError("");
+    coreApi
+      .getModelConfig()
+      .then((res) => {
+        const allModels = res?.all_models && typeof res.all_models === "object" ? res.all_models : {};
+        const ids = Array.isArray(res?.allowlist_ids) ? res.allowlist_ids : [];
+        setModelConfigForSettings({
+          all_models: allModels,
+          allowlist_ids: ids,
+          model_price_reference: res?.model_price_reference || {},
+        });
+        setAllowlistSelectedIds(ids);
+      })
+      .catch((e) => {
+        setModelConfigForSettings(null);
+        setAllowlistSelectedIds([]);
+        setAllowlistSaveError(e?.message || String(e));
+      });
+  }, [activeTab, session, coreApi]);
 
   /** 仅在下拉打开时拉取，用于「历史对话」下拉列表，不参与 tab 行 */
   async function loadHistoryList() {
@@ -1197,16 +1243,28 @@ function App() {
           </button>
           {modelMenuOpen ? (
             <div className="model-menu" role="listbox" aria-label="选择模型">
-              {effectiveModelOptions.map((model) => (
-                <button
-                  key={model.value}
-                  type="button"
-                  className={`model-option${selectedModel === model.value ? " is-selected" : ""}`}
-                  onClick={() => handleSelectModel(model.value)}
-                >
-                  {model.label}
-                </button>
-              ))}
+              {effectiveModelOptions.map((model) => {
+                const priceRef = modelPriceReference[model.value];
+                const priceLine =
+                  showModelPriceInDropdown && priceRef !== undefined
+                    ? priceRef === 0
+                      ? "免费"
+                      : typeof priceRef === "object" && priceRef != null
+                        ? `入 $${priceRef.input} · 出 $${priceRef.output} /M`
+                        : null
+                    : null;
+                return (
+                  <button
+                    key={model.value}
+                    type="button"
+                    className={`model-option${selectedModel === model.value ? " is-selected" : ""}${priceLine ? " has-price" : ""}`}
+                    onClick={() => handleSelectModel(model.value)}
+                  >
+                    <span className="model-option-label">{model.label}</span>
+                    {priceLine ? <span className="model-option-price">{priceLine}</span> : null}
+                  </button>
+                );
+              })}
             </div>
           ) : null}
         </div>
@@ -1233,6 +1291,13 @@ function App() {
                 className={`tab-button${activeTab === "executer" ? " is-active" : ""}`}
               >
                 Executer
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab("settings")}
+                className={`tab-button${activeTab === "settings" ? " is-active" : ""}`}
+              >
+                设置
               </button>
             </div>
           ) : null}
@@ -1685,6 +1750,120 @@ function App() {
                 <button onClick={handleLogout} disabled={loading} className="btn btn-secondary">
                   Logout
                 </button>
+              </div>
+            </div>
+          ) : null}
+
+          {session && activeTab === "settings" ? (
+            <div className="settings-page">
+              <div className="card settings-card">
+                <div className="settings-card-head">
+                  <h3 className="section-title">设置</h3>
+                </div>
+                <div className="settings-sections">
+                  <section className="settings-section">
+                    <h4 className="settings-section-title">模型 allowlist</h4>
+                    <p className="settings-section-desc">勾选的模型会出现在聊天页的模型下拉框中，未勾选则不会显示。</p>
+                    <div className="settings-checkbox-row">
+                      <label className="settings-checkbox-label">
+                        <input
+                          type="checkbox"
+                          checked={showModelPriceInDropdown}
+                          onChange={async (e) => {
+                            const v = e.target.checked;
+                            setShowModelPriceInDropdown(v);
+                            if (coreApi && typeof coreApi.setShowModelPriceInDropdown === "function") {
+                              try {
+                                await coreApi.setShowModelPriceInDropdown({ showModelPriceInDropdown: v });
+                              } catch (_) {}
+                            }
+                          }}
+                        />
+                        <span>在聊天页模型下拉框中显示价格</span>
+                      </label>
+                    </div>
+                    {allowlistSaveError ? (
+                      <p className="error-message settings-error">{allowlistSaveError}</p>
+                    ) : null}
+                    {modelConfigForSettings == null ? (
+                      <p className="settings-section-desc">加载中…</p>
+                    ) : (
+                      <>
+                        <div className="allowlist-checkbox-list">
+                          {Object.entries(modelConfigForSettings.all_models || {}).map(([label, modelId]) => {
+                            const checked = allowlistSelectedIds.includes(modelId);
+                            const priceRef = modelConfigForSettings.model_price_reference?.[modelId];
+                            const isFree = priceRef === 0;
+                            const priceObj = typeof priceRef === "object" && priceRef != null ? priceRef : null;
+                            return (
+                              <label
+                                key={modelId}
+                                className={`allowlist-checkbox-row${checked ? " is-checked" : ""}`}
+                              >
+                                <span className="allowlist-checkbox-wrap">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={async () => {
+                                      const prevIds = allowlistSelectedIds;
+                                      const nextIds = checked
+                                        ? prevIds.filter((id) => id !== modelId)
+                                        : [...prevIds, modelId];
+                                      if (nextIds.length === 0) return;
+                                      setAllowlistSelectedIds(nextIds);
+                                      setAllowlistSaveError("");
+                                      if (!coreApi?.setModelAllowlist) return;
+                                      try {
+                                        const res = await coreApi.setModelAllowlist({ model_ids: nextIds });
+                                        setModelConfigForSettings((prev) =>
+                                          prev
+                                            ? {
+                                                ...prev,
+                                                allowlist_ids: res?.allowlist_ids ?? nextIds,
+                                                all_models: res?.all_models ?? prev.all_models,
+                                                model_price_reference: res?.model_price_reference ?? prev.model_price_reference,
+                                              }
+                                            : prev,
+                                        );
+                                        if (res?.available_models && typeof res.available_models === "object") {
+                                          setAvailableModels(res.available_models);
+                                        }
+                                        if (res?.model_price_reference && typeof res.model_price_reference === "object") {
+                                          setModelPriceReference(res.model_price_reference);
+                                        }
+                                        if (typeof res?.selected_model === "string") {
+                                          setSelectedModel(res.selected_model.trim());
+                                        }
+                                      } catch (e) {
+                                        setAllowlistSelectedIds(prevIds);
+                                        const msg = e?.message || String(e);
+                                        setAllowlistSaveError(
+                                          msg.includes("Not found") || msg.includes("404")
+                                            ? "当前 Core 未支持 allowlist 接口，请更新 Core 并实现 POST /v1/models/allowlist（参见 FlopsDesktop/docs/core-api.md）"
+                                            : msg,
+                                        );
+                                      }
+                                    }}
+                                  />
+                                </span>
+                                <span className="allowlist-checkbox-label">{label}</span>
+                                <span className="allowlist-price-wrap">
+                                  {isFree ? (
+                                    <span className="allowlist-price-badge is-free">免费</span>
+                                  ) : priceObj ? (
+                                    <span className="allowlist-price-badge">
+                                      入 ${priceObj.input} · 出 ${priceObj.output} /M
+                                    </span>
+                                  ) : null}
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </>
+                    )}
+                  </section>
+                </div>
               </div>
             </div>
           ) : null}

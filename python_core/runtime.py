@@ -645,6 +645,23 @@ class RemoteFlopsClient:
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
+    def set_model_allowlist(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        device_id: str,
+        model_ids: List[str],
+    ) -> Dict[str, Any]:
+        return self._request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/models/allowlist",
+            token=access_token,
+            payload={"model_ids": model_ids},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
     def register_executor(
         self,
         *,
@@ -1054,6 +1071,22 @@ class RuntimeService:
             access_token=session.access_token,
             device_id=session.device_id,
             model=model,
+        )
+        return {"ok": True, **result}
+
+    def set_model_allowlist(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        model_ids = payload.get("model_ids")
+        if not isinstance(model_ids, list):
+            raise RuntimeErrorResponse(400, "model_ids must be a list")
+        model_ids = [str(x).strip() for x in model_ids if str(x).strip()]
+        if not model_ids:
+            raise RuntimeErrorResponse(400, "model_ids must contain at least one model id")
+        result = self.remote.set_model_allowlist(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            model_ids=model_ids,
         )
         return {"ok": True, **result}
 
@@ -1936,6 +1969,9 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                     return
                 if path == "/v1/models/select":
                     _json_response(self, 200, service.set_model_config(payload))
+                    return
+                if path == "/v1/models/allowlist":
+                    _json_response(self, 200, service.set_model_allowlist(payload))
                     return
                 if path == "/v1/executor/config":
                     _json_response(self, 200, service.set_executor_config(payload))
