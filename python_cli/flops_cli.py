@@ -164,6 +164,30 @@ def run_session() -> int:
         return 1
 
 
+def run_model(args: argparse.Namespace) -> int:
+    """查询当前登录用户在服务器上使用的模型配置（需先 login）。"""
+    ensure_runtime()
+    try:
+        resp = _request("/v1/models/config", method="GET")
+        if getattr(args, "json", False):
+            print_json(resp)
+        else:
+            selected = resp.get("selected_model") or resp.get("default_model") or ""
+            label = resp.get("selected_model_label") or selected
+            if selected:
+                print(f"当前模型: {label}")
+                print(f"模型 ID:  {selected}")
+            else:
+                print_json(resp)
+        return 0
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8")
+        if exc.code == 401:
+            print("未登录或已过期，请先执行: flops login --user-id <id> --password <pwd> [--server <url>]", file=sys.stderr)
+        print(body, file=sys.stderr)
+        return 1
+
+
 def run_chat(args: argparse.Namespace) -> int:
     ensure_runtime()
     payload = {"message": args.message}
@@ -197,6 +221,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("logout", help="Clear local session")
     sub.add_parser("session", help="Show current local session")
 
+    model = sub.add_parser("model", help="Show current user's model config (requires login)")
+    model.add_argument("--json", action="store_true", help="Output full JSON")
+
     chat = sub.add_parser("chat", help="Send one chat message")
     chat.add_argument("--message", required=True)
     chat.add_argument("--conversation-id")
@@ -214,6 +241,8 @@ def main() -> int:
         return run_logout()
     if args.command == "session":
         return run_session()
+    if args.command == "model":
+        return run_model(args)
     if args.command == "chat":
         return run_chat(args)
     parser.print_help()
