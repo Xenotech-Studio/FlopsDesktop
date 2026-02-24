@@ -1637,15 +1637,6 @@ function App() {
                       <div className="conversation-history-view-inner">
                         <div className="conversation-history-head">
                           <h2 className="conversation-history-panel-title">历史对话</h2>
-                          <button
-                            type="button"
-                            className="conversation-history-close"
-                            onClick={() => setHistoryDropdownOpen(false)}
-                            title="关闭"
-                            aria-label="关闭"
-                          >
-                            ×
-                          </button>
                         </div>
                         {historyList.length === 0 ? (
                           <div className="conversation-history-empty">暂无历史对话</div>
@@ -1684,6 +1675,20 @@ function App() {
                             ))}
                           </div>
                         )}
+                        <div className="conversation-history-footer">
+                          <button
+                            type="button"
+                            className="conversation-history-close"
+                            onClick={() => setHistoryDropdownOpen(false)}
+                            title="关闭"
+                            aria-label="关闭"
+                          >
+                            <svg className="conversation-history-close-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                              <line x1="18" y1="6" x2="6" y2="18" />
+                              <line x1="6" y1="6" x2="18" y2="18" />
+                            </svg>
+                          </button>
+                        </div>
                       </div>
                     </div>
                   ) : conversationList.length === 0 ? (
