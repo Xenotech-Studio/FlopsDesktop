@@ -18,17 +18,19 @@ function getExecutorCapabilityLabel(cap) {
   return EXECUTOR_CAPABILITY_LABELS[cap] || cap;
 }
 
-function ExpandableResult({ text, maxLines = 3 }) {
+function ExpandableResult({ text, maxLines = 3, forceExpanded = false, suppressToggle = false }) {
   const [expanded, setExpanded] = useState(false);
   const lineCount = String(text || "").split("\n").length;
-  const shouldCollapse = lineCount > maxLines || String(text || "").length > 220;
+  const shouldCollapse = !forceExpanded && (lineCount > maxLines || String(text || "").length > 220);
+  const isCollapsed = shouldCollapse && !expanded;
+  const showToggle = shouldCollapse && !suppressToggle;
 
   return (
     <div className="expandable-result">
-      <div className={`expandable-result-text${shouldCollapse && !expanded ? " is-collapsed" : ""}`}>
+      <div className={`expandable-result-text${isCollapsed ? " is-collapsed" : ""}`}>
         {text}
       </div>
-      {shouldCollapse ? (
+      {showToggle ? (
         <button type="button" onClick={() => setExpanded((v) => !v)} className="expandable-toggle">
           {expanded ? "收起" : "展开"}
         </button>
@@ -112,6 +114,10 @@ function App() {
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [showModelPriceInDropdown, setShowModelPriceInDropdown] = useState(true);
   const [submittingSafetyReviewId, setSubmittingSafetyReviewId] = useState("");
+  /** 工具卡片展示状态：key -> 'collapsed' | 'preview' | 'full' */
+  const [toolCardViewMode, setToolCardViewMode] = useState({});
+  /** 当底部展开行滚出视口时，在可见区底部显示粘性折叠按钮：key -> true */
+  const [stickyExpandVisibleByKey, setStickyExpandVisibleByKey] = useState({});
   /** 本次窗口内已打开的对话（tab 行）；会持久化，下次启动后首次出现新 tab 时合并到右侧 */
   const [conversationList, setConversationList] = useState([]);
   /** 历史对话下拉的完整列表（打开下拉时从服务端拉取） */
@@ -356,6 +362,27 @@ function App() {
       })
       .catch(() => {});
   }, [conversationList.length, coreApi]);
+
+  /** 当工具卡片底部展开行滚出视口时，显示粘性折叠按钮 */
+  useEffect(() => {
+    const els = document.querySelectorAll(".tool-card-expand-row[data-card-key]");
+    if (els.length === 0) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        setStickyExpandVisibleByKey((prev) => {
+          const next = { ...prev };
+          entries.forEach((entry) => {
+            const k = entry.target.dataset.cardKey;
+            if (k != null) next[k] = !entry.isIntersecting;
+          });
+          return next;
+        });
+      },
+      { root: null, rootMargin: "0px", threshold: 0 }
+    );
+    els.forEach((el) => observer.observe(el));
+    return () => observer.disconnect();
+  }, [messages, currentAssistantBlocks, toolCardViewMode]);
 
   /** 从服务端存的 "Message metadata (not user speech): sent_at=...; ..." 系统消息里解析出 metadata，供下一条 user 使用 */
   function parseMessageMetadataFromSystemContent(content) {
@@ -1321,21 +1348,68 @@ function App() {
     );
   }
 
+  function setToolCardMode(cardKey, mode) {
+    setToolCardViewMode((prev) => ({ ...prev, [cardKey]: mode }));
+  }
+
   function renderToolBlock(block, key) {
     if (block.tool_name === "local_cursor_agent") {
       return renderCursorAgentBlock(block, key);
     }
+    const viewMode = toolCardViewMode[key] ?? "collapsed";
     const isAwaitingConfirmation = block.status === "awaiting_confirmation" && Boolean(block.review_id);
     const isSubmittingThisReview = submittingSafetyReviewId && submittingSafetyReviewId === block.review_id;
+
+    if (viewMode === "collapsed") {
+      return (
+        <div
+          key={key}
+          className="tool-card tool-card-collapsed"
+          role="button"
+          tabIndex={0}
+          onClick={() => setToolCardMode(key, "preview")}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              setToolCardMode(key, "preview");
+            }
+          }}
+          aria-label="点击展开"
+        >
+          <span className="tool-card-collapsed-name">{block.tool_name}</span>
+          <span className={`tool-card-badge tool-card-badge-${block.status === "completed" ? "ok" : "status"}`}>
+            {block.status === "completed" ? "成功" : block.status}
+          </span>
+        </div>
+      );
+    }
+
+    const isFull = viewMode === "full";
+    const showStickyExpand = Boolean(stickyExpandVisibleByKey[key]);
     return (
-      <div key={key} className="tool-card">
+      <div
+        key={key}
+        className={`tool-card${isFull ? " tool-card-full" : ""}`}
+        onClick={() => {
+          if (!isFull) setToolCardMode(key, "collapsed");
+        }}
+        role="button"
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (!isFull && (e.key === "Enter" || e.key === " ")) {
+            e.preventDefault();
+            setToolCardMode(key, "collapsed");
+          }
+        }}
+        aria-label={isFull ? undefined : "点击收起"}
+      >
         <div className="tool-card-header">
           <span>{block.tool_name}</span>
           <span className="tool-card-badge">{block.status}</span>
         </div>
         {block.arguments ? <div className="tool-card-body">args: {String(block.arguments)}</div> : null}
         {isAwaitingConfirmation ? (
-          <div className="tool-card-body tool-card-safety">
+          <div className="tool-card-body tool-card-safety" onClick={(e) => e.stopPropagation()}>
             {block.cwd ? <div className="tool-card-safety-meta">cwd: {block.cwd}</div> : null}
             {block.review?.reason ? <div className="tool-card-safety-reason">{block.review.reason}</div> : null}
             {block.review?.advice ? (
@@ -1386,8 +1460,53 @@ function App() {
         ) : null}
         {block.result ? (
           <div className="tool-card-body">
-            <ExpandableResult text={`result: ${JSON.stringify(block.result, null, 2)}`} />
+            <ExpandableResult
+              text={`result: ${JSON.stringify(block.result, null, 2)}`}
+              forceExpanded={isFull}
+              suppressToggle={!isFull}
+            />
           </div>
+        ) : null}
+        <button
+          type="button"
+          className="tool-card-expand-row"
+          data-card-key={key}
+          onClick={(e) => {
+            e.stopPropagation();
+            setToolCardMode(key, isFull ? "preview" : "full");
+          }}
+          aria-label={isFull ? "收起" : "完全展开"}
+        >
+          <svg
+            className={`tool-card-expand-chevron${isFull ? " is-up" : ""}`}
+            viewBox="0 0 12 12"
+            width="14"
+            height="14"
+            aria-hidden="true"
+          >
+            <path d={isFull ? "M2.25 7.75L6 4L9.75 7.75" : "M2.25 4.25L6 8L9.75 4.25"} stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" fill="none" />
+          </svg>
+        </button>
+        {showStickyExpand ? (
+          <button
+            type="button"
+            className="tool-card-expand-row tool-card-expand-row-sticky"
+            onClick={(e) => {
+              e.stopPropagation();
+              setToolCardMode(key, isFull ? "preview" : "full");
+            }}
+            aria-label={isFull ? "收起" : "完全展开"}
+          >
+            <svg
+              className={`tool-card-expand-chevron${isFull ? " is-up" : ""}`}
+              viewBox="0 0 12 12"
+              width="14"
+              height="14"
+              aria-hidden="true"
+            >
+              <path d={isFull ? "M2.25 7.75L6 4L9.75 7.75" : "M2.25 4.25L6 8L9.75 4.25"} stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" fill="none" />
+            </svg>
+          </button>
         ) : null}
       </div>
     );
