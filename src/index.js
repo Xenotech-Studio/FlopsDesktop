@@ -39,7 +39,7 @@ function ExpandableResult({ text, maxLines = 3, forceExpanded = false, suppressT
   );
 }
 
-function MarkdownContent({ text, showCopyButton = false }) {
+function MarkdownContent({ text, showCopyButton = false, showRegenerateButton = false, onRegenerate, regenerateDisabled = false }) {
   const [copied, setCopied] = useState(false);
   const markdownSource = String(text || "");
 
@@ -65,21 +65,50 @@ function MarkdownContent({ text, showCopyButton = false }) {
     }
   }
 
+  const showToolbar = showCopyButton || (showRegenerateButton && typeof onRegenerate === "function");
+
   return (
-    <div className={`markdown-content-wrap${showCopyButton ? " has-copy-at-end" : ""}`}>
+    <div className={`markdown-content-wrap${showToolbar ? " has-copy-at-end" : ""}`}>
       <div className="markdown-content">
         <ReactMarkdown remarkPlugins={[remarkGfm]}>{markdownSource}</ReactMarkdown>
       </div>
-      {showCopyButton ? (
+      {showToolbar ? (
         <div className="markdown-content-toolbar markdown-content-toolbar-end">
-          <button type="button" className="markdown-copy-btn" onClick={handleCopyMarkdown} title="复制">
-            {copied ? "已复制" : (
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
-                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+          {showRegenerateButton && typeof onRegenerate === "function" ? (
+            <button
+              type="button"
+              className="markdown-regenerate-btn"
+              onClick={onRegenerate}
+              disabled={regenerateDisabled}
+              title="重新回答"
+              aria-label="重新回答"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
+                <path d="M3 3v5h5"/>
               </svg>
-            )}
-          </button>
+            </button>
+          ) : null}
+          {showCopyButton ? (
+            <button
+              type="button"
+              className="markdown-copy-btn"
+              onClick={handleCopyMarkdown}
+              title={copied ? "已复制" : "复制"}
+              aria-label={copied ? "已复制" : "复制"}
+            >
+              {copied ? (
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <polyline points="20 6 9 17 4 12"/>
+                </svg>
+              ) : (
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                </svg>
+              )}
+            </button>
+          ) : null}
         </div>
       ) : null}
     </div>
@@ -948,6 +977,193 @@ function App() {
         const message = e?.name === "AbortError" ? "已手动停止本轮执行。" : e.message || String(e);
         setError("");
         setMessages((prev) => [...prev, { role: "error", content: message }]);
+        setStreamingText("");
+        setCurrentAssistantBlocks([]);
+        setStreamStatus("");
+      }
+    } finally {
+      currentStreamAbortRef.current = null;
+      manualStopRef.current = false;
+      setSubmittingSafetyReviewId("");
+      setLoading(false);
+    }
+  }
+
+  /** 回退到第 (afterUserIndex+1) 条 user 消息处并重新生成该条 AI 回复 */
+  async function handleRegenerate(afterUserIndex) {
+    if (!conversationId || loading || !coreApi?.runtimeBaseUrl || afterUserIndex == null) {
+      return;
+    }
+    setMessages((prev) => {
+      let userCount = 0;
+      let keepThroughIdx = -1;
+      for (let i = 0; i < prev.length; i++) {
+        if (prev[i].role === "user") {
+          userCount++;
+          if (userCount === afterUserIndex + 1) {
+            keepThroughIdx = i;
+            break;
+          }
+        }
+      }
+      if (keepThroughIdx < 0) return prev;
+      return prev.slice(0, keepThroughIdx + 1);
+    });
+    setError("");
+    setLoading(true);
+    setStreamingText("");
+    setCurrentAssistantBlocks([]);
+    setStreamStatus("thinking");
+
+    try {
+      const abortController = new AbortController();
+      currentStreamAbortRef.current = abortController;
+      let finalText = "";
+      let streamDone = false;
+      let localAssistantBlocks = [];
+
+      const syncBlocks = () => {
+        setCurrentAssistantBlocks([...localAssistantBlocks]);
+        finalText = localAssistantBlocks
+          .filter((b) => b.type === "text")
+          .map((b) => b.content)
+          .join("");
+        setStreamingText(finalText);
+      };
+
+      const appendTextChunk = (chunk) => {
+        if (!chunk) return;
+        const last = localAssistantBlocks[localAssistantBlocks.length - 1];
+        if (last && last.type === "text") {
+          last.content += chunk;
+        } else {
+          localAssistantBlocks = [...localAssistantBlocks, { type: "text", content: chunk }];
+        }
+        syncBlocks();
+      };
+
+      const upsertToolBlock = (toolName, patch) => {
+        const normalizedName = String(toolName || "unknown_tool");
+        let updated = false;
+        localAssistantBlocks = localAssistantBlocks.map((item) => {
+          if (
+            !updated &&
+            item.type === "tool" &&
+            item.tool_name === normalizedName &&
+            item.status !== "completed"
+          ) {
+            updated = true;
+            return { ...item, ...patch };
+          }
+          return item;
+        });
+        if (!updated) {
+          localAssistantBlocks = [
+            ...localAssistantBlocks,
+            {
+              type: "tool",
+              tool_name: normalizedName,
+              status: patch.status || "running",
+              arguments: patch.arguments ?? "",
+              result: patch.result ?? null,
+            },
+          ];
+        }
+        syncBlocks();
+      };
+
+      await withTimeout(
+        streamChatMessage(
+          { conversation_id: conversationId, regenerate: true, after_user_index: afterUserIndex },
+          (eventPayload) => {
+            if (eventPayload.error) {
+              throw new Error(eventPayload.error);
+            }
+            if (eventPayload.type === "thinking") {
+              setStreamStatus("thinking");
+            }
+            if (eventPayload.type === "checking_tools") {
+              setStreamStatus("checking_tools");
+            }
+            if (eventPayload.type === "tool_start") {
+              setStreamStatus("tool_running");
+              upsertToolBlock(eventPayload.tool_name, {
+                status: "running",
+                arguments: eventPayload.arguments ?? "",
+                streaming_content: "",
+              });
+            }
+            if (eventPayload.type === "tool_stream") {
+              const chunk = typeof eventPayload.chunk === "string" ? eventPayload.chunk : "";
+              if (chunk) {
+                setCurrentAssistantBlocks((prev) => {
+                  const list = [...prev];
+                  const toolName = eventPayload.tool_name || "local_cursor_agent";
+                  for (let i = list.length - 1; i >= 0; i--) {
+                    if (list[i].type === "tool" && list[i].tool_name === toolName && list[i].status === "running") {
+                      const cur = list[i].streaming_content || "";
+                      const next = chunk.startsWith(cur) ? chunk : cur.endsWith(chunk) || chunk === cur ? cur : cur + chunk;
+                      list[i] = { ...list[i], streaming_content: next };
+                      break;
+                    }
+                  }
+                  return list;
+                });
+              }
+            }
+            if (eventPayload.type === "safety_confirmation_required") {
+              setStreamStatus("awaiting_safety_confirmation");
+              upsertToolBlock(eventPayload.tool_name, {
+                status: "awaiting_confirmation",
+                arguments: eventPayload.command || eventPayload.arguments || "",
+                review_id: eventPayload.review_id || "",
+                conversation_id: eventPayload.conversation_id || conversationId || "",
+                review: eventPayload.review || {},
+                command: eventPayload.command || "",
+                cwd: eventPayload.cwd || "",
+              });
+            }
+            if (eventPayload.type === "tool_result") {
+              setStreamStatus("tool_result");
+              upsertToolBlock(eventPayload.tool_name, {
+                status: "completed",
+                result: eventPayload.result,
+              });
+            }
+            if (typeof eventPayload.content === "string" && eventPayload.content.length > 0) {
+              setStreamStatus("streaming_text");
+              appendTextChunk(eventPayload.content);
+            }
+            if (eventPayload.done === true) {
+              streamDone = true;
+            }
+          },
+          abortController.signal,
+        ),
+        900000,
+        "响应超时：已自动结束本轮请求，请重试。（含 Cursor 分析时建议留足 15 分钟）",
+      );
+
+      if (streamDone || finalText.trim()) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            role: "assistant",
+            content: finalText.trim() || "(empty response)",
+            blocks: localAssistantBlocks,
+          },
+        ]);
+      }
+      setStreamingText("");
+      setCurrentAssistantBlocks([]);
+      setStreamStatus("");
+    } catch (e) {
+      if (e?.name === "AbortError" && manualStopRef.current) {
+        // 由 stop 按钮接管
+      } else {
+        const errMsg = e?.name === "AbortError" ? "已手动停止本轮执行。" : e.message || String(e);
+        setError("");
+        setMessages((prev) => [...prev, { role: "error", content: errMsg }]);
         setStreamingText("");
         setCurrentAssistantBlocks([]);
         setStreamStatus("");
@@ -1848,6 +2064,10 @@ function App() {
                         }
                         const isUser = msg.role === "user";
                         const isLastAssistant = !isUser && idx === lastAssistantIdx;
+                        const afterUserIndex =
+                          !isUser && msg.role === "assistant"
+                            ? messages.slice(0, idx).filter((m) => m.role === "user").length - 1
+                            : -1;
                         const lastTextBlockIdx =
                           isLastAssistant && msg.blocks?.length
                             ? (() => {
@@ -1873,6 +2093,9 @@ function App() {
                                         <MarkdownContent
                                           text={block.content}
                                           showCopyButton={isLastAssistant && blockIdx === lastTextBlockIdx}
+                                          showRegenerateButton={blockIdx === lastTextBlockIdx}
+                                          onRegenerate={afterUserIndex >= 0 ? () => handleRegenerate(afterUserIndex) : undefined}
+                                          regenerateDisabled={!conversationId || loading}
                                         />
                                       </div>
                                     ) : (
@@ -1881,7 +2104,15 @@ function App() {
                                   )}
                                 </div>
                               ) : (
-                                isUser ? msg.content : <MarkdownContent text={msg.content} showCopyButton={isLastAssistant} />
+                                isUser ? msg.content : (
+                                <MarkdownContent
+                                  text={msg.content}
+                                  showCopyButton={isLastAssistant}
+                                  showRegenerateButton
+                                  onRegenerate={afterUserIndex >= 0 ? () => handleRegenerate(afterUserIndex) : undefined}
+                                  regenerateDisabled={!conversationId || loading}
+                                />
+                              )
                               )}
                             </div>
                           </div>

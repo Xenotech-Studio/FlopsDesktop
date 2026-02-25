@@ -833,11 +833,21 @@ class RemoteFlopsClient:
         conversation_id: str,
         message: str,
         device_id: str,
+        regenerate: bool = False,
+        after_user_index: Optional[int] = None,
         timeout: int = 900,
     ) -> Generator[Dict[str, Any], None, None]:
-        """拉取 chat SSE 流。timeout 为整次请求的最长等待（秒），默认 900，避免 local_cursor_agent 长输出时被截断。"""
+        """拉取 chat SSE 流。timeout 为整次请求的最长等待（秒），默认 900，避免 local_cursor_agent 长输出时被截断。
+        regenerate=True 时请求重新回答；after_user_index 为 0-based 的第几条 user 消息后重新生成（不传则最后一条）。"""
         url = base_url.rstrip("/") + f"/api/conversations/{conversation_id}/chat"
-        payload = json.dumps({"message": message, "device_id": device_id}).encode("utf-8")
+        body = {"device_id": device_id}
+        if regenerate:
+            body["regenerate"] = True
+            if after_user_index is not None:
+                body["after_user_index"] = after_user_index
+        else:
+            body["message"] = message
+        payload = json.dumps(body).encode("utf-8")
         request = urllib.request.Request(
             url=url,
             data=payload,
@@ -1685,8 +1695,11 @@ class RuntimeService:
         session = self._load_session_or_raise()
         message = (payload.get("message") or "").strip()
         conversation_id = (payload.get("conversation_id") or "").strip()
-        if not message:
+        regenerate = payload.get("regenerate") is True
+        if not regenerate and not message:
             raise RuntimeErrorResponse(400, "message is required")
+        if regenerate and not conversation_id:
+            raise RuntimeErrorResponse(400, "conversation_id is required for regenerate")
 
         if not conversation_id:
             created = self.remote.create_conversation(
@@ -1698,12 +1711,20 @@ class RuntimeService:
             if not conversation_id:
                 raise RuntimeErrorResponse(502, "Failed to create conversation")
 
+        after_user_index = payload.get("after_user_index")
+        if after_user_index is not None:
+            try:
+                after_user_index = int(after_user_index)
+            except (TypeError, ValueError):
+                after_user_index = None
         event_iter = self.remote.iter_chat_events(
             base_url=session.server_base_url,
             access_token=session.access_token,
             conversation_id=conversation_id,
             message=message,
             device_id=session.device_id,
+            regenerate=regenerate,
+            after_user_index=after_user_index,
         )
         return session, conversation_id, event_iter
 
