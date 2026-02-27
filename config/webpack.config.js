@@ -3,6 +3,11 @@ const HtmlWebpackPlugin = require('html-webpack-plugin');
 
 module.exports = {
     entry: path.resolve(__dirname, '../src/index.js'),
+    resolve: {
+        alias: {
+            '@': path.resolve(__dirname, '../src'),
+        },
+    },
     output: {
         path: path.resolve(__dirname, '../dist'),
         filename: 'bundle.js',
@@ -10,7 +15,7 @@ module.exports = {
     module: {
         rules: [
             {
-                test: /\.js$/,
+                test: /\.(js|jsx)$/,
                 exclude: /node_modules/,
                 use: {
                     loader: 'babel-loader',
