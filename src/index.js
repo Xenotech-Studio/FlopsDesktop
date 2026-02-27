@@ -1618,9 +1618,29 @@ function App() {
     setToolCardViewMode((prev) => ({ ...prev, [cardKey]: mode }));
   }
 
+  function getToolPackageNavLabel(name, argsStr) {
+    let paths = [];
+    try {
+      const obj = typeof argsStr === "string" ? JSON.parse(argsStr || "{}") : argsStr || {};
+      paths = Array.isArray(obj.package_paths) ? obj.package_paths : [];
+    } catch (_) {}
+    const list = paths.map((p) => (typeof p === "string" ? p : String(p))).filter(Boolean);
+    const isOpen = name === "open_tool_packages";
+    if (list.length === 0) return isOpen ? "工具包已激活" : "工具包已关闭";
+    if (list.length === 1) return `${list[0]} 工具包已${isOpen ? "激活" : "关闭"}`;
+    return `${list[0]} 等 ${list.length} 个工具包已${isOpen ? "激活" : "关闭"}`;
+  }
+
   function renderToolBlock(block, key) {
     if (block.tool_name === "local_cursor_agent") {
       return renderCursorAgentBlock(block, key);
+    }
+    if (block.tool_name === "open_tool_packages" || block.tool_name === "close_tool_packages") {
+      return (
+        <div key={key} className="tool-package-nav-line">
+          {getToolPackageNavLabel(block.tool_name, block.arguments)}
+        </div>
+      );
     }
     const viewMode = toolCardViewMode[key] ?? "collapsed";
     const isAwaitingConfirmation = block.status === "awaiting_confirmation" && Boolean(block.review_id);
