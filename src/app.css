@@ -961,6 +961,14 @@ input {
   margin-top: -8px;
 }
 
+/* 工具包打开/关闭：一行灰色小字，不显示为卡片 */
+.tool-package-nav-line {
+  font-size: 12px;
+  color: #9ca3af;
+  line-height: 1.4;
+  padding: 2px 0;
+}
+
 .executor-capabilities-section {
   margin-top: 12px;
   padding-top: 12px;
