@@ -452,6 +452,53 @@ function App() {
     }
   }
 
+  /** 将 [start_doc_recording, text..., stop_doc_recording] 合并为一个 document_block；未结束时也合并为一条（in_progress） */
+  function mergeDocumentBlocks(blocks) {
+    if (!blocks || blocks.length === 0) return blocks;
+    const out = [];
+    let i = 0;
+    while (i < blocks.length) {
+      const b = blocks[i];
+      if (b.type === "tool" && b.tool_name === "start_doc_recording") {
+        const startBlock = b;
+        let docId = null;
+        try {
+          const res = startBlock.result && typeof startBlock.result === "object" ? startBlock.result : {};
+          docId = res.doc_id || null;
+        } catch (_) {}
+        const textParts = [];
+        let j = i + 1;
+        let endBlock = null;
+        while (j < blocks.length) {
+          const next = blocks[j];
+          if (next.type === "text") {
+            textParts.push(next.content || "");
+            j++;
+          } else if (next.type === "tool" && next.tool_name === "stop_doc_recording") {
+            endBlock = next;
+            j++;
+            break;
+          } else {
+            break;
+          }
+        }
+        const content = textParts.join("\n\n").trim();
+        out.push({
+          type: "document_block",
+          doc_id: docId,
+          content,
+          in_progress: !endBlock,
+          start_result: startBlock.result,
+        });
+        i = j;
+        continue;
+      }
+      out.push(b);
+      i++;
+    }
+    return out;
+  }
+
   /** 将服务端的一轮 assistant/tool 序列合并成一条本地 assistant（含 blocks：按顺序 text + tool 卡片） */
   function coalesceAssistantTurn(messages) {
     if (!messages || messages.length === 0) return null;
@@ -461,7 +508,8 @@ function App() {
     while (i < messages.length) {
       const msg = messages[i];
       if (msg.role === "assistant") {
-        const text = (msg.content != null ? String(msg.content) : "").trim();
+        const raw = (msg.content != null ? String(msg.content) : "").trim();
+        const text = raw || "";
         if (text) {
           blocks.push({ type: "text", content: text });
           fullContent += (fullContent ? "\n\n" : "") + text;
@@ -494,10 +542,11 @@ function App() {
       }
     }
     if (blocks.length === 0) return null;
+    const mergedBlocks = mergeDocumentBlocks(blocks);
     return {
       role: "assistant",
       content: fullContent || "(empty)",
-      blocks,
+      blocks: mergedBlocks,
     };
   }
 
@@ -962,8 +1011,8 @@ function App() {
           ...prev,
           {
             role: "assistant",
-            content: finalText.trim() || "(empty response)",
-            blocks: localAssistantBlocks,
+            content: (finalText && finalText.trim()) || "(empty response)",
+            blocks: mergeDocumentBlocks(localAssistantBlocks),
           },
         ]);
       }
@@ -1149,8 +1198,8 @@ function App() {
           ...prev,
           {
             role: "assistant",
-            content: finalText.trim() || "(empty response)",
-            blocks: localAssistantBlocks,
+            content: (finalText && finalText.trim()) || "(empty response)",
+            blocks: mergeDocumentBlocks(localAssistantBlocks),
           },
         ]);
       }
@@ -1188,13 +1237,14 @@ function App() {
         const stoppedPrefix = "[已停止]\n";
         const normalizedText = (snapshotText || "").trim();
         const stoppedText = normalizedText ? `${stoppedPrefix}${normalizedText}` : "[已停止]";
-        const stoppedBlocks =
+        const rawStoppedBlocks =
           snapshotBlocks && snapshotBlocks.length > 0
             ? [
                 { type: "text", content: stoppedPrefix },
                 ...snapshotBlocks,
               ]
             : [{ type: "text", content: stoppedText }];
+        const stoppedBlocks = mergeDocumentBlocks(rawStoppedBlocks);
         setMessages((prev) => [
           ...prev,
           {
@@ -2069,7 +2119,7 @@ function App() {
                             ? messages.slice(0, idx).filter((m) => m.role === "user").length - 1
                             : -1;
                         const lastTextBlockIdx =
-                          isLastAssistant && msg.blocks?.length
+                          !isUser && msg.role === "assistant" && msg.blocks?.length
                             ? (() => {
                                 let last = -1;
                                 msg.blocks.forEach((b, i) => {
@@ -2098,6 +2148,19 @@ function App() {
                                           regenerateDisabled={!conversationId || loading}
                                         />
                                       </div>
+                                    ) : block.type === "document_block" ? (
+                                      <div key={`msg-doc-${idx}-${blockIdx}`} className="document-block-wrap">
+                                        <div className="document-block-label">
+                                          {block.in_progress ? "FlowDoc 文档块（生成中…）" : "FlowDoc 文档块"}
+                                          {block.doc_id ? ` · ${block.doc_id}` : ""}
+                                        </div>
+                                        <div className="document-block-content">
+                                          <MarkdownContent text={block.content || "(空)"} />
+                                        </div>
+                                        <div className="document-block-status">
+                                          {block.in_progress ? "文档生成中。。。" : "文档已保存"}
+                                        </div>
+                                      </div>
                                     ) : (
                                       renderToolBlock(block, `msg-tool-${idx}-${blockIdx}`)
                                     ),
@@ -2125,26 +2188,50 @@ function App() {
                           <span className="bubble-role">Flops (streaming)</span>
                           {streamStatus === "checking_tools" ? "Checking tools..." : null}
                           {streamStatus === "tool_running" ? "Running local tools..." : null}
-                          {currentAssistantBlocks.length > 0 ? (
-                            <div className="tool-cards-wrap">
-                              {currentAssistantBlocks.map((block, idx) =>
-                                block.type === "text" ? (
-                                  <div key={`stream-text-${idx}`} className="assistant-text-block">
-                                    <MarkdownContent text={block.content} />
+                          {(() => {
+                            // 只取其一：currentAssistantBlocks 已含累积文本，不要再并上 streamingText 否则会重复显示
+                            const streamBlocks =
+                              currentAssistantBlocks.length > 0
+                                ? mergeDocumentBlocks(currentAssistantBlocks)
+                                : streamingText
+                                  ? mergeDocumentBlocks([{ type: "text", content: streamingText }])
+                                  : [];
+                            if (streamBlocks.length === 0) {
+                              return (
+                                <div className="tool-cards-wrap">
+                                  <div className="assistant-text-block">
+                                    <MarkdownContent text={streamingText || "Thinking..."} />
                                   </div>
-                                ) : (
-                                  renderToolBlock(block, `stream-tool-${idx}`)
-                                ),
-                              )}
-                            </div>
-                          ) : null}
-                          {currentAssistantBlocks.length === 0 ? (
-                            <div className="tool-cards-wrap">
-                              <div className="assistant-text-block">
-                                <MarkdownContent text={streamingText || "Thinking..."} />
+                                </div>
+                              );
+                            }
+                            return (
+                              <div className="tool-cards-wrap">
+                                {streamBlocks.map((block, idx) =>
+                                  block.type === "text" ? (
+                                    <div key={`stream-text-${idx}`} className="assistant-text-block">
+                                      <MarkdownContent text={block.content} />
+                                    </div>
+                                  ) : block.type === "document_block" ? (
+                                    <div key={`stream-doc-${idx}`} className="document-block-wrap">
+                                      <div className="document-block-label">
+                                        {block.in_progress ? "FlowDoc 文档块（生成中…）" : "FlowDoc 文档块"}
+                                        {block.doc_id ? ` · ${block.doc_id}` : ""}
+                                      </div>
+                                      <div className="document-block-content">
+                                        <MarkdownContent text={block.content || "(空)"} />
+                                      </div>
+                                      <div className="document-block-status">
+                                        {block.in_progress ? "文档生成中。。。" : "文档已保存"}
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    renderToolBlock(block, `stream-tool-${idx}`)
+                                  ),
+                                )}
                               </div>
-                            </div>
-                          ) : null}
+                            );
+                          })()}
                         </div>
                       </div>
                     ) : null}
