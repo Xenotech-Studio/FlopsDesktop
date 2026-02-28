@@ -969,11 +969,6 @@ input {
   padding: 2px 0;
 }
 
-/* 灰字与下方段落之间无间距（抵消 tool-cards-wrap 的 gap） */
-.tool-cards-wrap > .tool-package-nav-line + .assistant-text-block {
-  margin-top: -16px;
-}
-
 .executor-capabilities-section {
   margin-top: 12px;
   padding-top: 12px;
