@@ -630,6 +630,39 @@ class RemoteFlopsClient:
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
+    def upload_flowdoc_snapshot(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        doc_id: str,
+        snapshot_bytes: bytes,
+    ) -> Dict[str, Any]:
+        """POST binary Y.Doc snapshot to FlowDoc via Flops proxy."""
+        url = base_url.rstrip("/") + f"/api/flowdoc/doc/{doc_id}/snapshot"
+        headers = {
+            "Content-Type": "application/octet-stream",
+            "Authorization": f"Bearer {access_token}",
+        }
+        request = urllib.request.Request(url=url, data=snapshot_bytes, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                raw = response.read().decode("utf-8")
+                if not raw:
+                    return {"ok": True}
+                return json.loads(raw)
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8") if exc.fp else ""
+            try:
+                parsed = json.loads(detail)
+                if isinstance(parsed, dict):
+                    detail = str(parsed.get("detail", parsed.get("error", detail)))
+            except json.JSONDecodeError:
+                pass
+            raise RuntimeErrorResponse(exc.code, detail or "remote request failed") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeErrorResponse(502, f"Cannot connect to remote server: {exc}") from exc
+
     def get_model_config(self, *, base_url: str, access_token: str, device_id: str) -> Dict[str, Any]:
         return self._request_json(
             method="GET",
@@ -1728,6 +1761,16 @@ class RuntimeService:
         )
         return session, conversation_id, event_iter
 
+    def upload_flowdoc_snapshot(self, doc_id: str, snapshot_bytes: bytes) -> Dict[str, Any]:
+        """上传 FlowDoc 文档快照到 Flops 服务器（经代理转发到 FlowDoc）。"""
+        session = self._load_session_or_raise()
+        return self.remote.upload_flowdoc_snapshot(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            doc_id=doc_id,
+            snapshot_bytes=snapshot_bytes,
+        )
+
     def _touch_executor_presence(self, force_register: bool = False) -> None:
         session = self.store.load()
         if not session:
@@ -1924,6 +1967,21 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
             path = urllib.parse.urlparse(self.path).path
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length) if length > 0 else b"{}"
+
+            # FlowDoc snapshot: binary upload, path /v1/flowdoc/doc/<doc_id>/snapshot
+            if path.startswith("/v1/flowdoc/doc/") and path.endswith("/snapshot"):
+                parts = path.rstrip("/").split("/")
+                if len(parts) >= 6 and parts[-1] == "snapshot":
+                    doc_id = parts[-2]
+                    try:
+                        result = service.upload_flowdoc_snapshot(doc_id, body)
+                        _json_response(self, 200, result)
+                    except RuntimeErrorResponse as exc:
+                        _json_response(self, exc.status_code, {"ok": False, "error": exc.detail})
+                    except Exception as exc:  # pragma: no cover
+                        _json_response(self, 500, {"ok": False, "error": str(exc)})
+                    return
+
             try:
                 payload = json.loads(body.decode("utf-8")) if body else {}
             except json.JSONDecodeError:

@@ -2,6 +2,9 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { Copy } from "lucide-react";
+import { markdownToYDocSnapshot } from "./flowdoc-editor-core/markdownToYDocSnapshot.js";
+import DocumentBlockEditor from "./flowdoc-editor-core/DocumentBlockEditor.jsx";
 import "./app.css";
 
 const DEFAULT_SERVER_URL = "http://flops.xenotech.studio/";
@@ -35,6 +38,71 @@ function ExpandableResult({ text, maxLines = 3, forceExpanded = false, suppressT
           {expanded ? "收起" : "展开"}
         </button>
       ) : null}
+    </div>
+  );
+}
+
+function DocumentBlockWrap({ block }) {
+  const [editable, setEditable] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const markdownSource = String(block.content || "");
+
+  async function handleCopyMarkdown(e) {
+    e.preventDefault();
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(markdownSource);
+      } else {
+        const textarea = document.createElement("textarea");
+        textarea.value = markdownSource;
+        textarea.setAttribute("readonly", "");
+        textarea.style.position = "absolute";
+        textarea.style.left = "-9999px";
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand("copy");
+        document.body.removeChild(textarea);
+      }
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1200);
+    } catch (_e) {}
+  }
+
+  return (
+    <div className="document-block-wrap">
+      <div className="document-block-label">
+        {block.in_progress ? "FlowDoc 文档块（生成中…）" : "FlowDoc 文档块"}
+        {block.doc_id ? ` · ${block.doc_id}` : ""}
+        <label className="document-block-editable-toggle">
+          <input
+            type="checkbox"
+            checked={editable}
+            onChange={(e) => setEditable(e.target.checked)}
+            disabled={!!block.in_progress}
+          />
+          可编辑
+        </label>
+      </div>
+      <div className="document-block-content">
+        <DocumentBlockEditor
+          content={block.content || ""}
+          docId={block.doc_id}
+          editable={editable && !block.in_progress}
+        />
+      </div>
+      <div className="document-block-status">
+        <span>{block.in_progress ? "文档生成中。。。" : "文档已保存"}</span>
+        <button
+          type="button"
+          className={`document-block-copy-btn ${copied ? "copied" : ""}`}
+          onClick={handleCopyMarkdown}
+          title="复制 Markdown 源码"
+          aria-label="复制 Markdown 源码"
+        >
+          <Copy size={14} />
+          {copied ? <span className="document-block-copy-feedback">已复制</span> : null}
+        </button>
+      </div>
     </div>
   );
 }
@@ -497,6 +565,22 @@ function App() {
       i++;
     }
     return out;
+  }
+
+  /** 将 Markdown 转为 Y.Doc 快照并 POST 到 FlowDoc（经 runtime 代理） */
+  async function saveDocumentToFlowdoc(runtimeBaseUrl, docId, markdownContent) {
+    if (!runtimeBaseUrl || !docId) return;
+    const snapshot = markdownToYDocSnapshot(markdownContent || "");
+    const url = `${runtimeBaseUrl.replace(/\/$/, "")}/v1/flowdoc/doc/${encodeURIComponent(docId)}/snapshot`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: snapshot,
+    });
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`FlowDoc 落盘失败 ${res.status}: ${errText}`);
+    }
   }
 
   /** 将服务端的一轮 assistant/tool 序列合并成一条本地 assistant（含 blocks：按顺序 text + tool 卡片） */
@@ -991,6 +1075,25 @@ function App() {
                 status: "completed",
                 result: eventPayload.result,
               });
+              if (eventPayload.tool_name === "stop_doc_recording") {
+                const docId = eventPayload.result?.doc_id;
+                const startIdx = localAssistantBlocks.findIndex(
+                  (b) => b.type === "tool" && b.tool_name === "start_doc_recording",
+                );
+                const textParts =
+                  startIdx >= 0
+                    ? localAssistantBlocks
+                        .slice(startIdx + 1)
+                        .filter((b) => b.type === "text")
+                        .map((b) => b.content || "")
+                    : [];
+                const content = textParts.join("\n\n").trim();
+                if (docId && coreApi?.runtimeBaseUrl) {
+                  saveDocumentToFlowdoc(coreApi.runtimeBaseUrl, docId, content).catch((err) =>
+                    console.warn("[FlowDoc] 文档落盘失败:", err),
+                  );
+                }
+              }
             }
             if (typeof eventPayload.content === "string" && eventPayload.content.length > 0) {
               setStreamStatus("streaming_text");
@@ -1178,6 +1281,25 @@ function App() {
                 status: "completed",
                 result: eventPayload.result,
               });
+              if (eventPayload.tool_name === "stop_doc_recording") {
+                const docId = eventPayload.result?.doc_id;
+                const startIdx = localAssistantBlocks.findIndex(
+                  (b) => b.type === "tool" && b.tool_name === "start_doc_recording",
+                );
+                const textParts =
+                  startIdx >= 0
+                    ? localAssistantBlocks
+                        .slice(startIdx + 1)
+                        .filter((b) => b.type === "text")
+                        .map((b) => b.content || "")
+                    : [];
+                const content = textParts.join("\n\n").trim();
+                if (docId && coreApi?.runtimeBaseUrl) {
+                  saveDocumentToFlowdoc(coreApi.runtimeBaseUrl, docId, content).catch((err) =>
+                    console.warn("[FlowDoc] 文档落盘失败:", err),
+                  );
+                }
+              }
             }
             if (typeof eventPayload.content === "string" && eventPayload.content.length > 0) {
               setStreamStatus("streaming_text");
@@ -2169,18 +2291,7 @@ function App() {
                                         />
                                       </div>
                                     ) : block.type === "document_block" ? (
-                                      <div key={`msg-doc-${idx}-${blockIdx}`} className="document-block-wrap">
-                                        <div className="document-block-label">
-                                          {block.in_progress ? "FlowDoc 文档块（生成中…）" : "FlowDoc 文档块"}
-                                          {block.doc_id ? ` · ${block.doc_id}` : ""}
-                                        </div>
-                                        <div className="document-block-content">
-                                          <MarkdownContent text={block.content || "(空)"} />
-                                        </div>
-                                        <div className="document-block-status">
-                                          {block.in_progress ? "文档生成中。。。" : "文档已保存"}
-                                        </div>
-                                      </div>
+                                      <DocumentBlockWrap key={`msg-doc-${idx}-${blockIdx}`} block={block} />
                                     ) : (
                                       renderToolBlock(block, `msg-tool-${idx}-${blockIdx}`)
                                     ),
@@ -2233,18 +2344,7 @@ function App() {
                                       <MarkdownContent text={block.content} />
                                     </div>
                                   ) : block.type === "document_block" ? (
-                                    <div key={`stream-doc-${idx}`} className="document-block-wrap">
-                                      <div className="document-block-label">
-                                        {block.in_progress ? "FlowDoc 文档块（生成中…）" : "FlowDoc 文档块"}
-                                        {block.doc_id ? ` · ${block.doc_id}` : ""}
-                                      </div>
-                                      <div className="document-block-content">
-                                        <MarkdownContent text={block.content || "(空)"} />
-                                      </div>
-                                      <div className="document-block-status">
-                                        {block.in_progress ? "文档生成中。。。" : "文档已保存"}
-                                      </div>
-                                    </div>
+                                    <DocumentBlockWrap key={`stream-doc-${idx}`} block={block} />
                                   ) : (
                                     renderToolBlock(block, `stream-tool-${idx}`)
                                   ),
