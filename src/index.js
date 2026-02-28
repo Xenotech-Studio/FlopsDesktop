@@ -45,6 +45,7 @@ function ExpandableResult({ text, maxLines = 3, forceExpanded = false, suppressT
 function DocumentBlockWrap({ block }) {
   const [editable, setEditable] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [hasEditSinceSave, setHasEditSinceSave] = useState(false);
   const markdownSource = String(block.content || "");
 
   async function handleCopyMarkdown(e) {
@@ -88,10 +89,17 @@ function DocumentBlockWrap({ block }) {
           content={block.content || ""}
           docId={block.doc_id}
           editable={editable && !block.in_progress}
+          onEdit={() => setHasEditSinceSave(true)}
         />
       </div>
       <div className="document-block-status">
-        <span>{block.in_progress ? "文档生成中。。。" : "文档已保存"}</span>
+        <span>
+          {block.in_progress
+            ? "文档生成中。。。"
+            : block.saved_snapshot_id && hasEditSinceSave
+              ? "文档已编辑"
+              : "文档已保存"}
+        </span>
         <button
           type="button"
           className={`document-block-copy-btn ${copied ? "copied" : ""}`}
@@ -551,12 +559,14 @@ function App() {
           }
         }
         const content = textParts.join("\n\n").trim();
+        const savedSnapshotId = endBlock?.result && typeof endBlock.result === "object" ? endBlock.result.snapshot_id : null;
         out.push({
           type: "document_block",
           doc_id: docId,
           content,
           in_progress: !endBlock,
           start_result: startBlock.result,
+          saved_snapshot_id: savedSnapshotId ?? null,
         });
         i = j;
         continue;
@@ -567,9 +577,9 @@ function App() {
     return out;
   }
 
-  /** 将 Markdown 转为 Y.Doc 快照并 POST 到 FlowDoc（经 runtime 代理） */
+  /** 将 Markdown 转为 Y.Doc 快照并 POST 到 FlowDoc（经 runtime 代理）。返回 { snapshot_id } 供前端检测增量修改。 */
   async function saveDocumentToFlowdoc(runtimeBaseUrl, docId, markdownContent) {
-    if (!runtimeBaseUrl || !docId) return;
+    if (!runtimeBaseUrl || !docId) return null;
     const snapshot = markdownToYDocSnapshot(markdownContent || "");
     const url = `${runtimeBaseUrl.replace(/\/$/, "")}/v1/flowdoc/doc/${encodeURIComponent(docId)}/snapshot`;
     const res = await fetch(url, {
@@ -581,6 +591,8 @@ function App() {
       const errText = await res.text();
       throw new Error(`FlowDoc 落盘失败 ${res.status}: ${errText}`);
     }
+    const data = await res.json();
+    return data?.snapshot_id ?? null;
   }
 
   /** 将服务端的一轮 assistant/tool 序列合并成一条本地 assistant（含 blocks：按顺序 text + tool 卡片） */
@@ -947,6 +959,8 @@ function App() {
       let finalText = "";
       let streamDone = false;
       let localAssistantBlocks = [];
+      let saveDocDebounceTimer = null;
+      let stopDocSavePromise = null;
 
       const syncBlocks = () => {
         setCurrentAssistantBlocks([...localAssistantBlocks]);
@@ -955,6 +969,18 @@ function App() {
           .map((b) => b.content)
           .join("");
         setStreamingText(finalText);
+        // 流式阶段：有 document_block 且 in_progress 时，debounced 同步到 FlowDoc
+        const merged = mergeDocumentBlocks(localAssistantBlocks);
+        const docBlock = merged.find((b) => b.type === "document_block" && b.in_progress && b.doc_id);
+        if (docBlock && docBlock.content !== undefined && coreApi?.runtimeBaseUrl) {
+          if (saveDocDebounceTimer) clearTimeout(saveDocDebounceTimer);
+          saveDocDebounceTimer = setTimeout(() => {
+            saveDocDebounceTimer = null;
+            saveDocumentToFlowdoc(coreApi.runtimeBaseUrl, docBlock.doc_id, docBlock.content).catch((err) =>
+              console.warn("[FlowDoc] 流式同步失败:", err),
+            );
+          }, 600);
+        }
       };
 
       const appendTextChunk = (chunk) => {
@@ -1089,9 +1115,10 @@ function App() {
                     : [];
                 const content = textParts.join("\n\n").trim();
                 if (docId && coreApi?.runtimeBaseUrl) {
-                  saveDocumentToFlowdoc(coreApi.runtimeBaseUrl, docId, content).catch((err) =>
-                    console.warn("[FlowDoc] 文档落盘失败:", err),
-                  );
+                  stopDocSavePromise = saveDocumentToFlowdoc(coreApi.runtimeBaseUrl, docId, content).catch((err) => {
+                    console.warn("[FlowDoc] 文档落盘失败:", err);
+                    return null;
+                  });
                 }
               }
             }
@@ -1108,6 +1135,18 @@ function App() {
         900000,
         "响应超时：已自动结束本轮请求，请重试。（含 Cursor 分析时建议留足 15 分钟）",
       );
+
+      if (stopDocSavePromise) {
+        const snapshotId = await stopDocSavePromise;
+        if (snapshotId != null) {
+          localAssistantBlocks = localAssistantBlocks.map((item) => {
+            if (item.type === "tool" && item.tool_name === "stop_doc_recording") {
+              return { ...item, result: { ...(item.result || {}), snapshot_id: snapshotId } };
+            }
+            return item;
+          });
+        }
+      }
 
       if (streamDone || finalText.trim()) {
         setMessages((prev) => [
@@ -1173,6 +1212,8 @@ function App() {
       let finalText = "";
       let streamDone = false;
       let localAssistantBlocks = [];
+      let saveDocDebounceTimer = null;
+      let stopDocSavePromise = null;
 
       const syncBlocks = () => {
         setCurrentAssistantBlocks([...localAssistantBlocks]);
@@ -1181,6 +1222,17 @@ function App() {
           .map((b) => b.content)
           .join("");
         setStreamingText(finalText);
+        const merged = mergeDocumentBlocks(localAssistantBlocks);
+        const docBlock = merged.find((b) => b.type === "document_block" && b.in_progress && b.doc_id);
+        if (docBlock && docBlock.content !== undefined && coreApi?.runtimeBaseUrl) {
+          if (saveDocDebounceTimer) clearTimeout(saveDocDebounceTimer);
+          saveDocDebounceTimer = setTimeout(() => {
+            saveDocDebounceTimer = null;
+            saveDocumentToFlowdoc(coreApi.runtimeBaseUrl, docBlock.doc_id, docBlock.content).catch((err) =>
+              console.warn("[FlowDoc] 流式同步失败:", err),
+            );
+          }, 600);
+        }
       };
 
       const appendTextChunk = (chunk) => {
@@ -1295,9 +1347,10 @@ function App() {
                     : [];
                 const content = textParts.join("\n\n").trim();
                 if (docId && coreApi?.runtimeBaseUrl) {
-                  saveDocumentToFlowdoc(coreApi.runtimeBaseUrl, docId, content).catch((err) =>
-                    console.warn("[FlowDoc] 文档落盘失败:", err),
-                  );
+                  stopDocSavePromise = saveDocumentToFlowdoc(coreApi.runtimeBaseUrl, docId, content).catch((err) => {
+                    console.warn("[FlowDoc] 文档落盘失败:", err);
+                    return null;
+                  });
                 }
               }
             }
@@ -1314,6 +1367,18 @@ function App() {
         900000,
         "响应超时：已自动结束本轮请求，请重试。（含 Cursor 分析时建议留足 15 分钟）",
       );
+
+      if (stopDocSavePromise) {
+        const snapshotId = await stopDocSavePromise;
+        if (snapshotId != null) {
+          localAssistantBlocks = localAssistantBlocks.map((item) => {
+            if (item.type === "tool" && item.tool_name === "stop_doc_recording") {
+              return { ...item, result: { ...(item.result || {}), snapshot_id: snapshotId } };
+            }
+            return item;
+          });
+        }
+      }
 
       if (streamDone || finalText.trim()) {
         setMessages((prev) => [
