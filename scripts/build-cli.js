@@ -32,7 +32,8 @@ fs.mkdirSync(workDir, { recursive: true });
 fs.rmSync(path.join(cliDistDir, bundleDirName), { recursive: true, force: true });
 fs.rmSync(path.join(cliDistDir, binaryName), { recursive: true, force: true });
 
-run("python3", [
+const py = process.platform === "win32" ? "python" : "python3";
+run(py, [
   "-m",
   "PyInstaller",
   "--noconfirm",

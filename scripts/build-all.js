@@ -35,13 +35,16 @@ function runRendererBuild() {
 
 function runDesktopBuild(options = {}) {
   const { quick = false } = options;
-  const env = quick
+  const baseEnv = quick
     ? {
         ...process.env,
         CSC_IDENTITY_AUTO_DISCOVERY: "false",
         CSC_FOR_PULL_REQUEST: "true",
       }
     : process.env;
+  // 强制 Node 优先使用 IPv4，避免 electron-builder 下载时 DNS/连接卡住
+  const nodeOpts = [baseEnv.NODE_OPTIONS, "--dns-result-order=ipv4first"].filter(Boolean).join(" ");
+  const env = { ...baseEnv, NODE_OPTIONS: nodeOpts };
   run(process.execPath, [require.resolve("electron-builder/cli.js"), "--publish", "never"], { env });
 }
 

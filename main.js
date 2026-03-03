@@ -1078,7 +1078,9 @@ function createWindow() {
   }
 
   if (OPEN_DEV_TOOLS) {
-    mainWindow.webContents.openDevTools();
+    mainWindow.webContents.once("did-finish-load", () => {
+      mainWindow.webContents.openDevTools();
+    });
   }
 
   if (process.platform === "darwin" && app.dock) {

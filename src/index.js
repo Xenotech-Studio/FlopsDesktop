@@ -235,6 +235,13 @@ function App() {
   /** 设置页：当前勾选的模型 ID 列表（本地编辑态） */
   const [allowlistSelectedIds, setAllowlistSelectedIds] = useState([]);
   const [allowlistSaveError, setAllowlistSaveError] = useState("");
+  /** Executor 配置：默认工作区、允许工作区外路径 */
+  const [executorConfigState, setExecutorConfigState] = useState(null);
+  const [executorConfigLoading, setExecutorConfigLoading] = useState(false);
+  const [executorWorkspaceRoot, setExecutorWorkspaceRoot] = useState("");
+  const [executorAllowOutside, setExecutorAllowOutside] = useState(false);
+  const [executorConfigSaveLoading, setExecutorConfigSaveLoading] = useState(false);
+  const [executorConfigSaveError, setExecutorConfigSaveError] = useState("");
   const currentStreamAbortRef = useRef(null);
   const manualStopRef = useRef(false);
   const attachmentInputRef = useRef(null);
@@ -242,6 +249,11 @@ function App() {
   const historyDropdownRef = useRef(null);
   const hasMergedPersistedOpenRef = useRef(false);
   const chatBottomRef = useRef(null);
+  /** 默认工作区防抖保存：用 ref 存最新输入，避免闭包拿到旧值 */
+  const executorWorkspaceRootRef = useRef("");
+  const executorConfigStateRef = useRef(null);
+  const executorConfigSaveLoadingRef = useRef(false);
+  const executorSaveDebounceRef = useRef(null);
 
   const canSend = useMemo(
     () => Boolean(session && messageInput.trim() && !loading),
@@ -883,6 +895,34 @@ function App() {
       .catch(() => {});
   }, [coreApi]);
 
+  useEffect(() => {
+    if (!runtimeUp || !coreApi || typeof coreApi.getExecutorConfig !== "function") {
+      return;
+    }
+    setExecutorConfigLoading(true);
+    coreApi
+      .getExecutorConfig()
+      .then((res) => {
+        setExecutorConfigState(res);
+        const cfg = res?.config;
+        if (cfg) {
+          const ws = typeof cfg.workspace_root === "string" ? cfg.workspace_root : "";
+          setExecutorWorkspaceRoot(ws);
+          executorWorkspaceRootRef.current = ws;
+          setExecutorAllowOutside(Boolean(cfg.allow_paths_outside_workspace));
+        }
+      })
+      .catch(() => setExecutorConfigState(null))
+      .finally(() => setExecutorConfigLoading(false));
+  }, [coreApi, runtimeUp]);
+
+  useEffect(() => {
+    executorConfigStateRef.current = executorConfigState;
+  }, [executorConfigState]);
+  useEffect(() => {
+    executorConfigSaveLoadingRef.current = executorConfigSaveLoading;
+  }, [executorConfigSaveLoading]);
+
   async function handleLogin(event) {
     event.preventDefault();
     setError("");
@@ -1483,6 +1523,36 @@ function App() {
     }
     const info = await coreApi.runtimeInfo();
     setRuntimeInfo(info);
+  }
+
+  /** 可选 overrides 用于失焦/开关时用当前值保存，而不依赖 state 尚未更新的情况 */
+  async function handleSaveExecutorConfig(overrides = {}) {
+    if (!coreApi || typeof coreApi.setExecutorConfig !== "function") {
+      return;
+    }
+    const workspaceRoot = (overrides.workspace_root ?? executorWorkspaceRoot ?? "").trim();
+    const allowOutside = overrides.allow_paths_outside_workspace ?? executorAllowOutside;
+    if (!workspaceRoot) {
+      setExecutorConfigSaveError("默认工作区路径不能为空");
+      return;
+    }
+    setExecutorConfigSaveError("");
+    setExecutorConfigSaveLoading(true);
+    try {
+      const res = await coreApi.setExecutorConfig({
+        workspace_root: workspaceRoot,
+        allow_paths_outside_workspace: allowOutside,
+      });
+      setExecutorConfigState(res);
+      if (typeof coreApi.runtimeInfo === "function") {
+        const info = await coreApi.runtimeInfo();
+        setRuntimeInfo(info);
+      }
+    } catch (e) {
+      setExecutorConfigSaveError(e?.message || String(e));
+    } finally {
+      setExecutorConfigSaveLoading(false);
+    }
   }
 
   async function handleRuntimeStart() {
@@ -2576,6 +2646,76 @@ function App() {
                       : "关闭仅隐藏（再次打开为恢复）"}
                 </span>
               </div>
+              {runtimeUp ? (
+                <div className="executor-config-section">
+                  <div className="executor-config-title">默认工作区与路径权限</div>
+                  {executorConfigLoading ? (
+                    <div className="conversation-meta">加载中…</div>
+                  ) : (
+                    <>
+                      <div className="executor-config-row">
+                        <label className="executor-config-label">默认工作区目录</label>
+                        <input
+                          type="text"
+                          className="executor-config-input"
+                          value={executorWorkspaceRoot}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            setExecutorWorkspaceRoot(v);
+                            executorWorkspaceRootRef.current = v;
+                            if (executorSaveDebounceRef.current) clearTimeout(executorSaveDebounceRef.current);
+                            executorSaveDebounceRef.current = setTimeout(() => {
+                              executorSaveDebounceRef.current = null;
+                              const trimmed = (executorWorkspaceRootRef.current || "").trim();
+                              if (!trimmed || executorConfigSaveLoadingRef.current) return;
+                              const saved = (executorConfigStateRef.current?.config?.workspace_root ?? "").trim();
+                              if (trimmed === saved) return;
+                              handleSaveExecutorConfig({ workspace_root: trimmed });
+                            }, 1000);
+                          }}
+                          onBlur={() => {
+                            if (executorSaveDebounceRef.current) {
+                              clearTimeout(executorSaveDebounceRef.current);
+                              executorSaveDebounceRef.current = null;
+                            }
+                            const trimmed = (executorWorkspaceRoot || "").trim();
+                            if (!trimmed || executorConfigSaveLoading) return;
+                            if (trimmed === (executorConfigState?.config?.workspace_root ?? "").trim()) return;
+                            handleSaveExecutorConfig({ workspace_root: trimmed });
+                          }}
+                          placeholder={runtimeInfo?.device?.workspace_root || "例如 D:\\Projects"}
+                        />
+                      </div>
+                      <div className="startup-toggle-row">
+                        <span className="startup-toggle-label">允许 AI 访问工作区外路径</span>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={executorAllowOutside}
+                          onClick={() => {
+                            const next = !executorAllowOutside;
+                            setExecutorAllowOutside(next);
+                            const trimmed = (executorWorkspaceRoot || "").trim();
+                            if (trimmed && !executorConfigSaveLoading) {
+                              handleSaveExecutorConfig({ allow_paths_outside_workspace: next });
+                            }
+                          }}
+                          className={`startup-toggle${executorAllowOutside ? " is-on" : ""}`}
+                          title={executorAllowOutside ? "已允许：AI 可操作工作区外的目录（如父目录）" : "关闭时仅允许工作区内的路径"}
+                        >
+                          <span className="startup-toggle-thumb" />
+                        </button>
+                        <span className="conversation-meta startup-toggle-status">
+                          {executorAllowOutside ? "已允许" : "仅工作区内"}
+                        </span>
+                      </div>
+                      {executorConfigSaveError ? (
+                        <div className="conversation-meta executor-config-error">{executorConfigSaveError}</div>
+                      ) : null}
+                    </>
+                  )}
+                </div>
+              ) : null}
               <div className="actions-row runtime-actions">
                 <button onClick={handleRuntimeStart} disabled={runtimeCtlLoading} className="btn btn-secondary">
                   Start Core Service

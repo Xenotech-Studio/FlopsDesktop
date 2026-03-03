@@ -35,6 +35,28 @@ SESSION_DIR = Path.home() / ".flops-desktop"
 SESSION_FILE = SESSION_DIR / "session.json"
 CONFIG_FILE = SESSION_DIR / "config.json"
 DEFAULT_WORKSPACE_ROOT = str(Path.home() / "Projects")
+
+
+def _normalize_workspace_root_for_platform(raw: str) -> str:
+    """确保 workspace_root 在当前平台下有效；若来自另一系统（如 Windows 路径在 Mac 上）则回退为默认。"""
+    raw = str(raw or "").strip() or DEFAULT_WORKSPACE_ROOT
+    if not raw:
+        return DEFAULT_WORKSPACE_ROOT
+    # Windows 风格：盘符 + : + \ 或 /，例如 C:\Users\... 或 C:/Users/...
+    is_windows_style = (
+        len(raw) >= 3
+        and raw[0].isalpha()
+        and raw[1] == ":"
+        and raw[2] in ("\\", "/")
+    )
+    if platform.system() == "Windows":
+        return raw
+    # 当前是 Mac/Linux：若存的是 Windows 路径，无法使用，回退默认
+    if is_windows_style:
+        return DEFAULT_WORKSPACE_ROOT
+    return raw
+
+
 DEFAULT_ALLOWED_COMMANDS = [
     "git",
     "ls",
@@ -292,6 +314,7 @@ class AppConfigStore:
             if not self._file.exists():
                 payload = {
                     "workspace_root": DEFAULT_WORKSPACE_ROOT,
+                    "allow_paths_outside_workspace": False,
                     "device_id": f"dev_{uuid.uuid4().hex}",
                     "device_name": f"{platform.system()}-{socket.gethostname()}",
                     "allowed_commands": list(DEFAULT_ALLOWED_COMMANDS),
@@ -301,7 +324,8 @@ class AppConfigStore:
                 self._file.write_text(json.dumps(payload, ensure_ascii=True, indent=2), encoding="utf-8")
                 return payload
             payload = json.loads(self._file.read_text(encoding="utf-8"))
-            workspace_root = str(payload.get("workspace_root") or DEFAULT_WORKSPACE_ROOT)
+            workspace_root = _normalize_workspace_root_for_platform(payload.get("workspace_root"))
+            allow_paths_outside_workspace = bool(payload.get("allow_paths_outside_workspace", False))
             device_id = str(payload.get("device_id") or "")
             device_name = str(payload.get("device_name") or f"{platform.system()}-{socket.gethostname()}")
             allowed_commands = _normalize_allowed_commands(payload.get("allowed_commands"))
@@ -311,11 +335,13 @@ class AppConfigStore:
                 payload["device_id"] = device_id
                 payload["device_name"] = device_name
                 payload["workspace_root"] = workspace_root
+                payload["allow_paths_outside_workspace"] = allow_paths_outside_workspace
                 payload["allowed_commands"] = allowed_commands
                 payload["sensitive_command_rules"] = sensitive_command_rules
                 self._file.write_text(json.dumps(payload, ensure_ascii=True, indent=2), encoding="utf-8")
             return {
                 "workspace_root": workspace_root,
+                "allow_paths_outside_workspace": allow_paths_outside_workspace,
                 "device_id": device_id,
                 "device_name": device_name,
                 "allowed_commands": allowed_commands,
@@ -324,11 +350,11 @@ class AppConfigStore:
 
     def save(self, config: Dict[str, Any]) -> Dict[str, Any]:
         current = self.load()
-        workspace_root = str(config.get("workspace_root") or DEFAULT_WORKSPACE_ROOT).strip()
-        if not workspace_root:
-            workspace_root = DEFAULT_WORKSPACE_ROOT
+        workspace_root = _normalize_workspace_root_for_platform(config.get("workspace_root"))
+        allow_paths_outside_workspace = bool(config.get("allow_paths_outside_workspace", current.get("allow_paths_outside_workspace", False)))
         payload = {
             "workspace_root": workspace_root,
+            "allow_paths_outside_workspace": allow_paths_outside_workspace,
             "device_id": str(config.get("device_id") or current.get("device_id")),
             "device_name": str(config.get("device_name") or current.get("device_name")),
             "allowed_commands": _normalize_allowed_commands(config.get("allowed_commands", current.get("allowed_commands"))),
@@ -1304,7 +1330,15 @@ class RuntimeService:
         if "sensitive_command_rules" in payload:
             next_config["sensitive_command_rules"] = _normalize_sensitive_rules(payload.get("sensitive_command_rules"))
 
+        if "allow_paths_outside_workspace" in payload:
+            next_config["allow_paths_outside_workspace"] = bool(payload.get("allow_paths_outside_workspace"))
+
         saved = self.config_store.save(next_config)
+        # 立即通知服务器更新执行端信息（含 workspace_root），便于 agent 使用最新工作区
+        try:
+            self._touch_executor_presence(force_register=True)
+        except Exception:
+            pass
         return {"ok": True, "config": saved}
 
     def _workspace_root(self) -> Path:
@@ -1322,7 +1356,9 @@ class RuntimeService:
             if not candidate.is_absolute():
                 candidate = workspace_root / candidate
             resolved = candidate.resolve()
-        if resolved != workspace_root and workspace_root not in resolved.parents:
+        config = self.config_store.load()
+        allow_outside = bool(config.get("allow_paths_outside_workspace", False))
+        if not allow_outside and resolved != workspace_root and workspace_root not in resolved.parents:
             raise RuntimeErrorResponse(403, "Path is outside workspace root")
         return resolved
 

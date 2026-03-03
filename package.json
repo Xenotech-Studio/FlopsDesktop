@@ -11,7 +11,8 @@
         "electron": "electron .",
         "dev": "concurrently \"yarn start\" \"wait-on http://localhost:3000 && electron .\"",
         "cli": "node ./cli/flops.js",
-        "build": "node ./scripts/build-all.js"
+        "build": "node ./scripts/build-all.js",
+        "prebuild-deps": "powershell -ExecutionPolicy Bypass -File ./scripts/pre-download-builder-deps.ps1"
     },
     "dependencies": {
         "@slate-yjs/core": "^1.0.2",
@@ -80,6 +81,8 @@
             "category": "public.app-category.developer-tools"
         },
         "win": {
+            "forceCodeSigning": false,
+            "signAndEditExecutable": false,
             "target": [
                 {
                     "target": "nsis",
