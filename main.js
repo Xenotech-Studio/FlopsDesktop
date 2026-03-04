@@ -4,6 +4,8 @@ const fs = require("fs");
 const path = require("path");
 const { requestRuntime, waitForRuntimeReady } = require("./bridge/runtimeClient");
 
+app.setName("FlopsDesktop");
+
 // 是否打开开发者工具侧边栏
 const OPEN_DEV_TOOLS = !app.isPackaged;
 const RUNTIME_POLL_INTERVAL_MS = 2000;
@@ -101,6 +103,9 @@ let trayMenu = null;
 let runtimeStatusTimer = null;
 let isQuitting = false;
 let isForceQuitRequested = false;
+// 主窗口、托盘、内核等是不同步进程；runtime 暂时不可达时不立刻退出，连续多次失败后再退
+let runtimeDownConsecutiveCount = 0;
+const RUNTIME_DOWN_QUIT_THRESHOLD = 8;
 
 function hideAllWindowsToBackground() {
   const windows = BrowserWindow.getAllWindows();
@@ -616,7 +621,23 @@ function showMainWindow() {
   mainWindow.focus();
 }
 
+const TRAY_ICON_PATH = path.join(__dirname, "assets", "tray-icon.png");
+// 托盘图标像素尺寸；给大一点（如 48/64）在高 DPI 下更清晰，视觉上与其他软件一致
+const TRAY_ICON_SIZE = 64;
+
 function makeTrayImage(isRunning) {
+  if (fs.existsSync(TRAY_ICON_PATH)) {
+    try {
+      const buf = fs.readFileSync(TRAY_ICON_PATH);
+      const img = nativeImage.createFromBuffer(buf);
+      const resized = img.resize({ width: TRAY_ICON_SIZE, height: TRAY_ICON_SIZE });
+      if (!resized.isEmpty()) {
+        return resized;
+      }
+    } catch (_e) {
+      // fallback to SVG below
+    }
+  }
   const fill = isRunning ? "#22c55e" : "#9ca3af";
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle cx="10" cy="10" r="6" fill="${fill}"/></svg>`;
   const dataUrl = `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`;
@@ -683,16 +704,37 @@ function ensureTrayVisible(isRuntimeRunning) {
 
 async function refreshRuntimeIndicator() {
   const running = await isRuntimeReachable();
-  ensureTrayVisible(running);
+  const hasVisibleWindows = BrowserWindow.getAllWindows().some((win) => !win.isDestroyed() && win.isVisible());
+  const hasMainWindow = mainWindow && !mainWindow.isDestroyed();
+
   if (running) {
+    runtimeDownConsecutiveCount = 0;
+    ensureTrayVisible(true);
     return;
   }
-  const hasVisibleWindows = BrowserWindow.getAllWindows().some((win) => !win.isDestroyed() && win.isVisible());
-  if (!hasVisibleWindows && !isQuitting) {
-    // Keep tray presence strictly bound to runtime health.
+  if (hasVisibleWindows) {
+    runtimeDownConsecutiveCount = 0;
+    ensureTrayVisible(false);
+    return;
+  }
+  // 主窗口还在（含未完全显示/加载中）时不因 runtime 不可达退出，避免启动几秒内闪退
+  if (hasMainWindow) {
+    runtimeDownConsecutiveCount = 0;
+    ensureTrayVisible(true);
+    return;
+  }
+  if (isQuitting) {
+    return;
+  }
+
+  runtimeDownConsecutiveCount += 1;
+  if (runtimeDownConsecutiveCount >= RUNTIME_DOWN_QUIT_THRESHOLD) {
+    ensureTrayVisible(false);
     isForceQuitRequested = true;
     app.quit();
+    return;
   }
+  ensureTrayVisible(true);
 }
 
 function startRuntimeStatusMonitor() {
@@ -1059,11 +1101,13 @@ function registerIpcHandlers() {
 }
 
 function createWindow() {
+  const windowIconPath = path.join(__dirname, "assets", "tray-icon.png");
   mainWindow = new BrowserWindow({
     width: OPEN_DEV_TOOLS ? 1600 : 1200,
     height: 800,
     minWidth: 400,
     minHeight: 300,
+    icon: fs.existsSync(windowIconPath) ? windowIconPath : undefined,
     webPreferences: {
       preload: path.join(__dirname, "bridge", "preload.js"),
       contextIsolation: true,
