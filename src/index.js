@@ -1153,6 +1153,14 @@ function App() {
                 return [{ id: cid, title: "新对话", updated_at: new Date().toISOString() }, ...prev];
               });
             }
+            if (eventPayload.type === "conversation_title" && typeof eventPayload.title === "string") {
+              const cid = eventPayload.conversation_id || conversationId;
+              if (cid) {
+                setConversationList((prev) =>
+                  prev.map((c) => (c.id === cid ? { ...c, title: eventPayload.title } : c))
+                );
+              }
+            }
             if (eventPayload.error) {
               throw new Error(eventPayload.error);
             }
