@@ -79,6 +79,7 @@ if (target === "desktop") {
   runNodeScript("build-runtime.js");
   runNodeScript("build-cli.js");
   runRendererBuild();
+  runNodeScript("generate-icon-ico.js");
   runDesktopBuild();
   process.exit(0);
 }
@@ -87,6 +88,7 @@ if (target === "quick") {
   runNodeScript("build-runtime.js");
   runNodeScript("build-cli.js");
   runRendererBuild();
+  runNodeScript("generate-icon-ico.js");
   runDesktopBuild({ quick: true });
   process.exit(0);
 }

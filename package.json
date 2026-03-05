@@ -18,8 +18,8 @@
     },
     "dependencies": {
         "@slate-yjs/core": "^1.0.2",
-        "lucide-react": "^0.562.0",
         "concurrently": "^9.2.1",
+        "lucide-react": "^0.562.0",
         "react": "^19.2.4",
         "react-dom": "^19.2.4",
         "react-markdown": "^10.1.0",
@@ -41,6 +41,7 @@
         "electron-builder": "^26.0.12",
         "html-webpack-plugin": "^5.6.6",
         "style-loader": "^4.0.0",
+        "to-ico": "^1.1.5",
         "wait-on": "^9.0.4",
         "webpack": "^5.105.2",
         "webpack-cli": "^6.0.1",
@@ -86,7 +87,7 @@
             "category": "public.app-category.developer-tools"
         },
         "win": {
-            "icon": "build/icon.png",
+            "icon": "build/icon.ico",
             "executableName": "FlopsDesktop",
             "forceCodeSigning": false,
             "signAndEditExecutable": true,
@@ -100,6 +101,8 @@
             ]
         },
         "nsis": {
+            "installerIcon": "build/icon.ico",
+            "uninstallerIcon": "build/icon.ico",
             "oneClick": false,
             "allowToChangeInstallationDirectory": true,
             "perMachine": true,

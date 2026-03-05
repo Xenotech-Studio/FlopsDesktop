@@ -212,6 +212,9 @@ function App() {
   const [startupCtlLoading, setStartupCtlLoading] = useState(false);
   const [windowCloseBehavior, setWindowCloseBehavior] = useState({ destroyWindowOnClose: true });
   const [windowCloseCtlLoading, setWindowCloseCtlLoading] = useState(false);
+  const [appIcon, setAppIcon] = useState({ appIcon: "tray-icon" });
+  const [appIconOptions, setAppIconOptions] = useState([]);
+  const [appIconCtlLoading, setAppIconCtlLoading] = useState(false);
   const [pendingAttachments, setPendingAttachments] = useState([]);
   const [availableModels, setAvailableModels] = useState({});
   const [modelPriceReference, setModelPriceReference] = useState({});
@@ -891,6 +894,18 @@ function App() {
         setWindowCloseBehavior({
           destroyWindowOnClose: typeof res?.destroyWindowOnClose === "boolean" ? res.destroyWindowOnClose : true,
         });
+      })
+      .catch(() => {});
+  }, [coreApi]);
+
+  useEffect(() => {
+    if (!coreApi || typeof coreApi.getAppIcon !== "function" || typeof coreApi.getAppIconOptions !== "function") {
+      return;
+    }
+    Promise.all([coreApi.getAppIcon(), coreApi.getAppIconOptions()])
+      .then(([iconRes, optionsRes]) => {
+        setAppIcon({ appIcon: typeof iconRes?.appIcon === "string" ? iconRes.appIcon : "tray-icon" });
+        setAppIconOptions(Array.isArray(optionsRes) ? optionsRes : []);
       })
       .catch(() => {});
   }, [coreApi]);
@@ -1654,6 +1669,22 @@ function App() {
       setError(e.message || String(e));
     } finally {
       setWindowCloseCtlLoading(false);
+    }
+  }
+
+  async function handleSelectAppIcon(iconId) {
+    const id = String(iconId || "").trim();
+    if (!id || id === appIcon.appIcon) return;
+    if (!coreApi || typeof coreApi.setAppIcon !== "function") return;
+    setAppIconCtlLoading(true);
+    setError("");
+    try {
+      const updated = await coreApi.setAppIcon({ appIcon: id });
+      setAppIcon({ appIcon: typeof updated?.appIcon === "string" ? updated.appIcon : id });
+    } catch (e) {
+      setError(e.message || String(e));
+    } finally {
+      setAppIconCtlLoading(false);
     }
   }
 
@@ -2644,6 +2675,25 @@ function App() {
                     : windowCloseBehavior.destroyWindowOnClose
                       ? "关闭即销毁（再次打开为新建）"
                       : "关闭仅隐藏（再次打开为恢复）"}
+                </span>
+              </div>
+              <div className="startup-toggle-row">
+                <span className="startup-toggle-label">应用图标</span>
+                <select
+                  className="app-icon-select"
+                  value={appIcon.appIcon}
+                  onChange={(e) => handleSelectAppIcon(e.target.value)}
+                  disabled={appIconCtlLoading || appIconOptions.length === 0}
+                  title="切换任务栏/托盘与窗口上显示的图标"
+                >
+                  {appIconOptions.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <span className="conversation-meta startup-toggle-status">
+                  {appIconCtlLoading ? "updating..." : ""}
                 </span>
               </div>
               {runtimeUp ? (

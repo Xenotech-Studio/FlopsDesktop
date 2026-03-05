@@ -55,15 +55,16 @@ function writeOpenConversations(list) {
 function readWindowCloseSetting() {
   try {
     const p = getSettingsPath();
-    if (!fs.existsSync(p)) return { destroyWindowOnClose: true, showModelPriceInDropdown: true };
+    if (!fs.existsSync(p)) return { destroyWindowOnClose: true, showModelPriceInDropdown: true, appIcon: "tray-icon" };
     const raw = fs.readFileSync(p, "utf8");
     const data = JSON.parse(raw);
     return {
       destroyWindowOnClose: typeof data.destroyWindowOnClose === "boolean" ? data.destroyWindowOnClose : true,
       showModelPriceInDropdown: data.showModelPriceInDropdown !== false,
+      appIcon: typeof data.appIcon === "string" && data.appIcon.trim() ? data.appIcon.trim() : "tray-icon",
     };
   } catch (_error) {
-    return { destroyWindowOnClose: true, showModelPriceInDropdown: true };
+    return { destroyWindowOnClose: true, showModelPriceInDropdown: true, appIcon: "tray-icon" };
   }
 }
 
@@ -621,14 +622,54 @@ function showMainWindow() {
   mainWindow.focus();
 }
 
-const TRAY_ICON_PATH = path.join(__dirname, "assets", "tray-icon.png");
+const ASSETS_DIR = path.join(__dirname, "assets");
+const TRAY_ICON_PATH = path.join(ASSETS_DIR, "tray-icon.png");
 // 托盘图标像素尺寸；给大一点（如 48/64）在高 DPI 下更清晰，视觉上与其他软件一致
 const TRAY_ICON_SIZE = 64;
 
+const APP_ICON_LABELS = {
+  "tray-icon": "默认",
+  "icon-alt": "彩色",
+  "icon-thin": "细体无边框",
+};
+
+function getAppIconOptions() {
+  const options = [];
+  try {
+    if (!fs.existsSync(ASSETS_DIR)) return options;
+    const names = fs.readdirSync(ASSETS_DIR);
+    for (const name of names) {
+      if (!/\.png$/i.test(name)) continue;
+      const id = name.replace(/\.png$/i, "");
+      const fullPath = path.join(ASSETS_DIR, name);
+      if (!fs.existsSync(fullPath)) continue;
+      options.push({
+        id,
+        label: APP_ICON_LABELS[id] || id,
+        path: fullPath,
+      });
+    }
+  } catch (_e) {
+    // ignore
+  }
+  if (options.length === 0) {
+    options.push({ id: "tray-icon", label: "默认", path: TRAY_ICON_PATH });
+  }
+  return options;
+}
+
+function getSelectedIconPath() {
+  const setting = readWindowCloseSetting();
+  const options = getAppIconOptions();
+  const found = options.find((o) => o.id === setting.appIcon);
+  return found ? found.path : TRAY_ICON_PATH;
+}
+
 function makeTrayImage(isRunning) {
-  if (fs.existsSync(TRAY_ICON_PATH)) {
+  const iconPath = getSelectedIconPath();
+  if (fs.existsSync(iconPath)) {
     try {
-      const buf = fs.readFileSync(TRAY_ICON_PATH);
+      const buf = fs.readFileSync(iconPath);
       const img = nativeImage.createFromBuffer(buf);
       const resized = img.resize({ width: TRAY_ICON_SIZE, height: TRAY_ICON_SIZE });
       if (!resized.isEmpty()) {
@@ -642,6 +683,26 @@ function makeTrayImage(isRunning) {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle cx="10" cy="10" r="6" fill="${fill}"/></svg>`;
   const dataUrl = `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`;
   return nativeImage.createFromDataURL(dataUrl);
+}
+
+async function applyAppIconToWindowAndTray() {
+  const iconPath = getSelectedIconPath();
+  let img = null;
+  if (fs.existsSync(iconPath)) {
+    try {
+      img = nativeImage.createFromPath(iconPath);
+      if (img.isEmpty()) img = null;
+    } catch (_e) {
+      // ignore
+    }
+  }
+  if (mainWindow && !mainWindow.isDestroyed() && img && !img.isEmpty()) {
+    mainWindow.setIcon(img);
+  }
+  if (tray) {
+    const running = await isRuntimeReachable();
+    tray.setImage(makeTrayImage(running));
+  }
 }
 
 function destroyTray() {
@@ -1021,6 +1082,20 @@ function registerIpcHandlers() {
     writeWindowCloseSetting({ showModelPriceInDropdown: v });
     return { showModelPriceInDropdown: v };
   });
+  ipcMain.handle("core:settings:getAppIcon", () => {
+    const s = readWindowCloseSetting();
+    return { appIcon: s.appIcon };
+  });
+  ipcMain.handle("core:settings:getAppIconOptions", () => getAppIconOptions());
+  ipcMain.handle("core:settings:setAppIcon", async (_event, payload) => {
+    const id = payload && typeof payload.appIcon === "string" ? payload.appIcon.trim() : "";
+    const options = getAppIconOptions();
+    const valid = options.some((o) => o.id === id);
+    const toSet = valid ? id : "tray-icon";
+    writeWindowCloseSetting({ appIcon: toSet });
+    await applyAppIconToWindowAndTray();
+    return { appIcon: toSet };
+  });
   ipcMain.handle("core:openConversations:get", () => readOpenConversations());
   ipcMain.handle("core:openConversations:set", (_event, list) => writeOpenConversations(list));
   ipcMain.handle("core:chat:listConversations", async () => requestRuntimeWithAutoStart("/v1/chat/conversations"));
@@ -1101,7 +1176,7 @@ function registerIpcHandlers() {
 }
 
 function createWindow() {
-  const windowIconPath = path.join(__dirname, "assets", "tray-icon.png");
+  const windowIconPath = getSelectedIconPath();
   mainWindow = new BrowserWindow({
     width: OPEN_DEV_TOOLS ? 1600 : 1200,
     height: 800,
