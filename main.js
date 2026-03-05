@@ -819,7 +819,7 @@ function killRuntimeProcessTree(pid) {
     return;
   }
   if (process.platform === "win32") {
-    spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore" });
+    spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
     return;
   }
   try {
@@ -880,6 +880,7 @@ async function startPythonRuntime(options = {}) {
     cwd: launchTarget.cwd,
     stdio: background ? "ignore" : ["ignore", "pipe", "pipe"],
     detached: process.platform !== "win32" || background,
+    ...(process.platform === "win32" && { windowsHide: true }),
   });
 
   if (background) {
