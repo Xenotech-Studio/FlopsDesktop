@@ -3,6 +3,8 @@ const { spawn, spawnSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 const { requestRuntime, waitForRuntimeReady } = require("./bridge/runtimeClient");
+const autoUpdater = app.isPackaged ? require("electron-updater").autoUpdater : null;
+const DEFAULT_UPDATE_BASE_URL = "https://api.xenotech.studio";
 
 app.setName("FlopsDesktop");
 
@@ -266,7 +268,18 @@ function setupMainMenu() {
   const template = [
     {
       label: app.name,
-      submenu: [{ role: "about" }, { type: "separator" }, { role: "quit" }],
+      submenu: [
+        { role: "about" },
+        { type: "separator" },
+        {
+          label: "检查更新",
+          click: () => {
+            if (autoUpdater) autoUpdater.checkForUpdates().catch(() => {});
+          },
+        },
+        { type: "separator" },
+        { role: "quit" },
+      ],
     },
     {
       label: "CLI",
@@ -1174,6 +1187,60 @@ function registerIpcHandlers() {
       body: JSON.stringify(payload || {}),
     }),
   );
+
+  ipcMain.handle("app:checkForUpdates", () => {
+    if (autoUpdater) autoUpdater.checkForUpdates().catch(() => {});
+    return { ok: true };
+  });
+  ipcMain.handle("app:quitAndInstall", () => {
+    if (autoUpdater) autoUpdater.quitAndInstall(false, true);
+  });
+}
+
+function setupAutoUpdater() {
+  if (!autoUpdater || !app.isPackaged) return;
+  const base = (process.env.FLOPS_UPDATE_BASE_URL || DEFAULT_UPDATE_BASE_URL).replace(/\/$/, "");
+  const feedURL = `${base}/api/desktop-update`;
+  autoUpdater.setFeedURL({ provider: "generic", url: feedURL });
+  autoUpdater.autoDownload = true;
+  autoUpdater.autoInstallOnAppQuit = true;
+
+  autoUpdater.on("update-available", (info) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("app:update-available", { version: info.version });
+    }
+  });
+  autoUpdater.on("update-not-available", () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("app:update-not-available");
+    }
+  });
+  autoUpdater.on("download-progress", (progress) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("app:update-download-progress", progress);
+    }
+  });
+  autoUpdater.on("update-downloaded", () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("app:update-downloaded");
+    }
+    dialog
+      .showMessageBox({
+        type: "info",
+        title: "更新已就绪",
+        message: "新版本已下载完成，是否立即重启并安装？",
+        buttons: ["立即重启", "稍后"],
+      })
+      .then(({ response }) => {
+        if (response === 0) autoUpdater.quitAndInstall(false, true);
+      })
+      .catch(() => {});
+  });
+  autoUpdater.on("error", (err) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("app:update-error", { message: err.message });
+    }
+  });
 }
 
 function createWindow() {
@@ -1259,6 +1326,7 @@ app.whenReady().then(async () => {
   registerIpcHandlers();
   setupMainMenu();
   createWindow();
+  setupAutoUpdater();
 });
 
 app.on("before-quit", (event) => {

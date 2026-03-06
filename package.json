@@ -12,12 +12,14 @@
         "dev": "concurrently \"yarn start\" \"wait-on http://localhost:3000 && electron .\"",
         "cli": "node ./cli/flops.js",
         "build": "node ./scripts/build-all.js",
+        "build:upload": "node ./scripts/build-and-upload.js",
         "build:install": "node ./scripts/build-and-install.js",
         "builded:install": "node ./scripts/install-silent.js",
         "prebuild-deps": "powershell -ExecutionPolicy Bypass -File ./scripts/pre-download-builder-deps.ps1"
     },
     "dependencies": {
         "@slate-yjs/core": "^1.0.2",
+        "electron-updater": "^6.3.9",
         "concurrently": "^9.2.1",
         "lucide-react": "^0.562.0",
         "react": "^19.2.4",
@@ -32,6 +34,7 @@
         "yjs": "^13.6.15"
     },
     "devDependencies": {
+        "form-data": "^4.0.0",
         "@babel/core": "^7.29.0",
         "@babel/preset-env": "^7.29.0",
         "@babel/preset-react": "^7.28.5",

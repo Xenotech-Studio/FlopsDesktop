@@ -38,5 +38,12 @@ contextBridge.exposeInMainWorld("flopsCore", {
   listFiles: (payload) => ipcRenderer.invoke("core:executor:listFiles", payload),
   readFile: (payload) => ipcRenderer.invoke("core:executor:readFile", payload),
   detectRunSummary: (payload) => ipcRenderer.invoke("core:executor:detectRunSummary", payload),
+  checkForUpdates: () => ipcRenderer.invoke("app:checkForUpdates"),
+  quitAndInstall: () => ipcRenderer.invoke("app:quitAndInstall"),
+  onUpdateAvailable: (cb) => ipcRenderer.on("app:update-available", (_e, data) => cb(data)),
+  onUpdateNotAvailable: (cb) => ipcRenderer.on("app:update-not-available", () => cb()),
+  onUpdateDownloadProgress: (cb) => ipcRenderer.on("app:update-download-progress", (_e, data) => cb(data)),
+  onUpdateDownloaded: (cb) => ipcRenderer.on("app:update-downloaded", () => cb()),
+  onUpdateError: (cb) => ipcRenderer.on("app:update-error", (_e, data) => cb(data)),
 });
 
