@@ -1,15 +1,27 @@
 #!/usr/bin/env node
 /**
  * 构建桌面端并上传到 Flops 后端（写入 COS + Redis），版本默认未发布，需在 Web 后台点击「发布」后客户端才能检测到更新。
- * 环境变量：
- *   FLOPS_SERVER_URL  必填，例如 https://api.xenotech.studio
- *   FLOPS_ACCESS_TOKEN  必填，steven 账号的 Bearer Token（登录后获取）
+ * 配置优先级：FlopsDesktop/upload-config.json（已 gitignore）> 环境变量。
+ * 配置文件格式：{ "FLOPS_SERVER_URL": "https://...", "FLOPS_ACCESS_TOKEN": "..." }
  */
 
 const { spawnSync } = require("child_process");
 const path = require("path");
 const fs = require("fs");
 const rootDir = path.resolve(__dirname, "..");
+
+const configPath = path.join(rootDir, "upload-config.json");
+let baseUrl = (process.env.FLOPS_SERVER_URL || "").trim().replace(/\/$/, "");
+let token = (process.env.FLOPS_ACCESS_TOKEN || "").trim();
+if (fs.existsSync(configPath)) {
+  try {
+    const data = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    baseUrl = (data.FLOPS_SERVER_URL || data.serverUrl || baseUrl).trim().replace(/\/$/, "");
+    token = (data.FLOPS_ACCESS_TOKEN || data.accessToken || token).trim();
+  } catch (e) {
+    console.warn("Warning: could not parse upload-config.json, using env:", e.message);
+  }
+}
 
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, {
@@ -25,24 +37,27 @@ function run(command, args, options = {}) {
 console.log("Building desktop package...");
 run(process.execPath, [path.join(rootDir, "scripts", "build-all.js"), "desktop"]);
 
-// 2) 在 release 目录找 exe
+// 2) 在 release 目录找当前平台的安装包（.exe 或 .dmg）
 const releaseDir = path.join(rootDir, "release");
 if (!fs.existsSync(releaseDir)) {
   console.error("release/ not found");
   process.exit(1);
 }
 const files = fs.readdirSync(releaseDir);
-const exe = files.find((f) => f.endsWith(".exe") && !f.toLowerCase().includes("uninstall"));
-if (!exe) {
-  console.error("No .exe installer found in release/");
+const isWin = process.platform === "win32";
+const installer = isWin
+  ? files.find((f) => f.endsWith(".exe") && !f.toLowerCase().includes("uninstall"))
+  : files.find((f) => f.endsWith(".dmg"));
+if (!installer) {
+  console.error(isWin ? "No .exe installer found in release/" : "No .dmg found in release/");
   process.exit(1);
 }
-const exePath = path.join(releaseDir, exe);
+const installerPath = path.join(releaseDir, installer);
+const platform = installer.endsWith(".exe") ? "win32" : "darwin";
 
-const baseUrl = (process.env.FLOPS_SERVER_URL || "").trim().replace(/\/$/, "");
-const token = (process.env.FLOPS_ACCESS_TOKEN || "").trim();
 if (!baseUrl || !token) {
-  console.error("Set FLOPS_SERVER_URL and FLOPS_ACCESS_TOKEN (steven login token)");
+  console.error("Missing FLOPS_SERVER_URL or FLOPS_ACCESS_TOKEN.");
+  console.error("Create FlopsDesktop/upload-config.json (see Web 管理后台「桌面端版本」一键复制) or set env.");
   process.exit(1);
 }
 
@@ -50,14 +65,42 @@ if (!baseUrl || !token) {
 const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
 const version = (pkg.version || "").trim() || null;
 
+const { Transform } = require("stream");
 const FormData = require("form-data");
 const https = require("https");
 const http = require("http");
 const url = `${baseUrl}/api/admin/desktop-releases/upload`;
 const isHttps = url.startsWith("https");
 const form = new FormData();
-form.append("file", fs.createReadStream(exePath), { filename: exe });
+form.append("file", fs.createReadStream(installerPath), { filename: installer });
+form.append("platform", platform);
 if (version) form.append("version", version);
+
+let totalBytes = 0;
+try {
+  totalBytes = form.getLengthSync();
+} catch (_) {
+  totalBytes = fs.statSync(installerPath).size + 1024;
+}
+
+function formatBytes(n) {
+  if (n >= 1024 * 1024 * 1024) return (n / (1024 * 1024 * 1024)).toFixed(1) + " GB";
+  if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + " MB";
+  if (n >= 1024) return (n / 1024).toFixed(1) + " KB";
+  return n + " B";
+}
+
+const progressStream = new Transform({
+  transform(chunk, _enc, cb) {
+    progressStream.sent = (progressStream.sent || 0) + chunk.length;
+    const pct = totalBytes > 0 ? Math.min(100, (progressStream.sent / totalBytes) * 100) : 0;
+    const barLen = 24;
+    const filled = Math.round((pct / 100) * barLen);
+    const bar = "[" + "=".repeat(filled) + ">".repeat(filled < barLen ? 1 : 0) + " ".repeat(barLen - filled - (filled < barLen ? 1 : 0)) + "]";
+    process.stdout.write(`\r 上传中 ${bar} ${pct.toFixed(1)}% (${formatBytes(progressStream.sent)} / ${formatBytes(totalBytes)})    `);
+    cb(null, chunk);
+  },
+});
 
 const urlObj = new URL(url);
 const options = {
@@ -71,7 +114,9 @@ const options = {
   },
 };
 
+console.log("Uploading to", baseUrl, "...");
 const request = (isHttps ? https : http).request(options, (res) => {
+  process.stdout.write("\r" + " ".repeat(80) + "\r");
   let body = "";
   res.on("data", (c) => (body += c));
   res.on("end", () => {
@@ -79,7 +124,7 @@ const request = (isHttps ? https : http).request(options, (res) => {
       console.log("Upload OK:", body);
       try {
         const j = JSON.parse(body);
-        console.log(`Version ${j.version} uploaded. Publish it in Flops Web Admin to enable auto-update.`);
+        console.log(`Version ${j.version} (${j.platform || platform}) uploaded. Publish it in Flops Web Admin to enable auto-update.`);
       } catch (_) {}
     } else {
       console.error("Upload failed:", res.statusCode, body);
@@ -88,7 +133,8 @@ const request = (isHttps ? https : http).request(options, (res) => {
   });
 });
 request.on("error", (e) => {
+  process.stdout.write("\r" + " ".repeat(80) + "\r");
   console.error("Request error:", e.message);
   process.exit(1);
 });
-form.pipe(request);
+form.pipe(progressStream).pipe(request);
