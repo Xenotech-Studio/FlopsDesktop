@@ -245,6 +245,12 @@ function App() {
   const [executorAllowOutside, setExecutorAllowOutside] = useState(false);
   const [executorConfigSaveLoading, setExecutorConfigSaveLoading] = useState(false);
   const [executorConfigSaveError, setExecutorConfigSaveError] = useState("");
+  /** 应用更新：当前版本、检查状态、新版本号、下载进度、是否已下载完成、错误信息 */
+  const [appVersion, setAppVersion] = useState("");
+  const [updateStatus, setUpdateStatus] = useState("idle"); // idle | checking | available | downloading | downloaded | error
+  const [updateNewVersion, setUpdateNewVersion] = useState("");
+  const [updateProgress, setUpdateProgress] = useState(0);
+  const [updateError, setUpdateError] = useState("");
   const currentStreamAbortRef = useRef(null);
   const manualStopRef = useRef(false);
   const attachmentInputRef = useRef(null);
@@ -908,6 +914,41 @@ function App() {
         setAppIconOptions(Array.isArray(optionsRes) ? optionsRes : []);
       })
       .catch(() => {});
+  }, [coreApi]);
+
+  useEffect(() => {
+    if (!coreApi || typeof coreApi.getAppVersion !== "function") return;
+    coreApi.getAppVersion().then((v) => setAppVersion(String(v || ""))).catch(() => {});
+  }, [coreApi]);
+
+  useEffect(() => {
+    if (!coreApi?.onUpdateAvailable || typeof coreApi.onUpdateAvailable !== "function") return;
+    const unAvail = coreApi.onUpdateAvailable((data) => {
+      setUpdateNewVersion(data?.version || "");
+      setUpdateStatus("available");
+      setUpdateError("");
+    });
+    const unNotAvail = coreApi.onUpdateNotAvailable(() => {
+      setUpdateStatus("idle");
+      setUpdateNewVersion("");
+      setUpdateError("");
+    });
+    const unProgress = coreApi.onUpdateDownloadProgress((data) => {
+      setUpdateStatus("downloading");
+      const p = data?.percent ?? 0;
+      setUpdateProgress(typeof p === "number" ? p : 0);
+    });
+    const unDownloaded = coreApi.onUpdateDownloaded(() => {
+      setUpdateStatus("downloaded");
+      setUpdateProgress(100);
+    });
+    const unError = coreApi.onUpdateError((data) => {
+      setUpdateStatus("error");
+      setUpdateError(data?.message || "检查更新失败");
+    });
+    return () => {
+      [unAvail, unNotAvail, unProgress, unDownloaded, unError].forEach((fn) => typeof fn === "function" && fn());
+    };
   }, [coreApi]);
 
   useEffect(() => {
@@ -1686,6 +1727,19 @@ function App() {
     } finally {
       setAppIconCtlLoading(false);
     }
+  }
+
+  function handleCheckForUpdates() {
+    if (!coreApi || typeof coreApi.checkForUpdates !== "function") return;
+    setUpdateStatus("checking");
+    setUpdateError("");
+    setUpdateNewVersion("");
+    coreApi.checkForUpdates();
+  }
+
+  function handleQuitAndInstall() {
+    if (!coreApi || typeof coreApi.quitAndInstall !== "function") return;
+    coreApi.quitAndInstall();
   }
 
   function handlePickAttachments() {
@@ -2695,6 +2749,39 @@ function App() {
                 <span className="conversation-meta startup-toggle-status">
                   {appIconCtlLoading ? "updating..." : ""}
                 </span>
+              </div>
+              <div className="startup-toggle-row app-update-row">
+                <span className="startup-toggle-label">应用更新</span>
+                <span className="conversation-meta app-update-version">
+                  {appVersion ? `当前版本 ${appVersion}` : "—"}
+                </span>
+                <button
+                  type="button"
+                  className="app-update-check-btn"
+                  onClick={handleCheckForUpdates}
+                  disabled={updateStatus === "checking" || updateStatus === "downloading"}
+                  title="检查是否有新版本"
+                >
+                  {updateStatus === "checking" ? "检查中…" : "检查更新"}
+                </button>
+                <span className="conversation-meta startup-toggle-status app-update-status">
+                  {updateStatus === "idle" && !updateError ? "" : null}
+                  {updateStatus === "checking" ? "正在检查…" : null}
+                  {updateStatus === "available" ? `发现新版本 ${updateNewVersion}，正在下载…` : null}
+                  {updateStatus === "downloading" ? `下载中 ${Math.round(updateProgress)}%` : null}
+                  {updateStatus === "downloaded" ? "新版本已就绪" : null}
+                  {updateStatus === "error" && updateError ? updateError : null}
+                </span>
+                {updateStatus === "downloaded" ? (
+                  <button
+                    type="button"
+                    className="app-update-install-btn"
+                    onClick={handleQuitAndInstall}
+                    title="立即重启并安装新版本"
+                  >
+                    安装并重启
+                  </button>
+                ) : null}
               </div>
               {runtimeUp ? (
                 <div className="executor-config-section">

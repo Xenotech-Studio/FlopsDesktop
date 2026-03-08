@@ -38,12 +38,33 @@ contextBridge.exposeInMainWorld("flopsCore", {
   listFiles: (payload) => ipcRenderer.invoke("core:executor:listFiles", payload),
   readFile: (payload) => ipcRenderer.invoke("core:executor:readFile", payload),
   detectRunSummary: (payload) => ipcRenderer.invoke("core:executor:detectRunSummary", payload),
+  getAppVersion: () => ipcRenderer.invoke("app:getVersion"),
   checkForUpdates: () => ipcRenderer.invoke("app:checkForUpdates"),
   quitAndInstall: () => ipcRenderer.invoke("app:quitAndInstall"),
-  onUpdateAvailable: (cb) => ipcRenderer.on("app:update-available", (_e, data) => cb(data)),
-  onUpdateNotAvailable: (cb) => ipcRenderer.on("app:update-not-available", () => cb()),
-  onUpdateDownloadProgress: (cb) => ipcRenderer.on("app:update-download-progress", (_e, data) => cb(data)),
-  onUpdateDownloaded: (cb) => ipcRenderer.on("app:update-downloaded", () => cb()),
-  onUpdateError: (cb) => ipcRenderer.on("app:update-error", (_e, data) => cb(data)),
+  onUpdateAvailable: (cb) => {
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("app:update-available", handler);
+    return () => ipcRenderer.removeListener("app:update-available", handler);
+  },
+  onUpdateNotAvailable: (cb) => {
+    const handler = () => cb();
+    ipcRenderer.on("app:update-not-available", handler);
+    return () => ipcRenderer.removeListener("app:update-not-available", handler);
+  },
+  onUpdateDownloadProgress: (cb) => {
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("app:update-download-progress", handler);
+    return () => ipcRenderer.removeListener("app:update-download-progress", handler);
+  },
+  onUpdateDownloaded: (cb) => {
+    const handler = () => cb();
+    ipcRenderer.on("app:update-downloaded", handler);
+    return () => ipcRenderer.removeListener("app:update-downloaded", handler);
+  },
+  onUpdateError: (cb) => {
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("app:update-error", handler);
+    return () => ipcRenderer.removeListener("app:update-error", handler);
+  },
 });
 

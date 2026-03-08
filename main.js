@@ -1188,6 +1188,7 @@ function registerIpcHandlers() {
     }),
   );
 
+  ipcMain.handle("app:getVersion", () => app.getVersion());
   ipcMain.handle("app:checkForUpdates", () => {
     if (autoUpdater) autoUpdater.checkForUpdates().catch(() => {});
     return { ok: true };

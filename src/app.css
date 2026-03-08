@@ -794,6 +794,56 @@ input {
   cursor: not-allowed;
 }
 
+.app-update-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.app-update-version {
+  margin-left: 4px;
+  color: #666;
+}
+
+.app-update-check-btn {
+  padding: 4px 10px;
+  font-size: 13px;
+  border-radius: 6px;
+  border: 1px solid #ccc;
+  background: #f5f5f5;
+  color: #333;
+  cursor: pointer;
+}
+
+.app-update-check-btn:hover:not(:disabled) {
+  background: #e8e8e8;
+}
+
+.app-update-check-btn:disabled {
+  opacity: 0.7;
+  cursor: not-allowed;
+}
+
+.app-update-status {
+  flex: 1;
+  min-width: 120px;
+}
+
+.app-update-install-btn {
+  padding: 4px 12px;
+  font-size: 13px;
+  border-radius: 6px;
+  border: 1px solid #0a7b0a;
+  background: #0a7b0a;
+  color: #fff;
+  cursor: pointer;
+}
+
+.app-update-install-btn:hover {
+  background: #096709;
+}
+
 .btn {
   border-radius: 10px;
   border: 1px solid transparent;
