@@ -907,6 +907,189 @@ input {
   background: #096709;
 }
 
+.version-history-section {
+  margin-top: 20px;
+  border-top: 1px solid #e5e5e5;
+  padding-top: 16px;
+}
+
+.version-history-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 10px;
+  min-height: 32px;
+  box-sizing: border-box;
+}
+
+.version-history-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  margin: 0;
+  min-height: 32px;
+  border: none;
+  background: none;
+  cursor: pointer;
+  font: inherit;
+  color: inherit;
+  box-sizing: border-box;
+}
+
+.version-history-toggle:hover:not(:disabled) {
+  color: #555;
+}
+
+.version-history-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0;
+  margin-left: auto;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #666;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.version-history-refresh-btn:hover:not(:disabled) {
+  background: #eee;
+  color: #444;
+}
+
+.version-history-refresh-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.version-history-refresh-icon.spinning {
+  animation: version-history-spin 0.8s linear infinite;
+}
+
+@keyframes version-history-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.version-history-chevron {
+  width: 0;
+  height: 0;
+  border-left: 5px solid transparent;
+  border-right: 5px solid transparent;
+  border-top: 6px solid #666;
+  margin: 0;
+  flex-shrink: 0;
+  transition: transform 0.2s ease;
+}
+
+.version-history-toggle:hover:not(:disabled) .version-history-chevron {
+  border-top-color: #555;
+}
+
+.version-history-chevron.is-expanded {
+  transform: rotate(180deg);
+}
+
+.version-history-title {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: #333;
+  margin: 0;
+  padding: 0;
+}
+
+.version-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  border: 1px solid #e5e5e5;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #e5e5e5;
+}
+
+.version-history-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  background: #fafafa;
+  gap: 12px;
+}
+
+.version-history-item.is-current {
+  background: #f0f0f0;
+}
+
+.version-history-item-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.version-history-version {
+  font-size: 14px;
+  font-weight: 600;
+  color: #222;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.version-history-current-badge {
+  font-size: 11px;
+  font-weight: 500;
+  color: #555;
+  background: #e5e5e5;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+
+.version-history-meta {
+  font-size: 12px;
+  color: #888;
+}
+
+.version-history-item-actions {
+  flex-shrink: 0;
+}
+
+.version-history-install-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+  border-radius: 6px;
+  border: 1px solid #ccc;
+  background: #f5f5f5;
+  color: #333;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.version-history-install-btn:hover:not(:disabled) {
+  background: #e8e8e8;
+  border-color: #bbb;
+}
+
+.version-history-install-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.version-history-downloading {
+  font-size: 12px;
+  color: #666;
+  white-space: nowrap;
+}
+
 .btn {
   border-radius: 10px;
   border: 1px solid transparent;

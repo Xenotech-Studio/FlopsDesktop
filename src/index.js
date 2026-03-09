@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Copy } from "lucide-react";
+import { Copy, RefreshCw } from "lucide-react";
 import { markdownToYDocSnapshot } from "./flowdoc-editor-core/markdownToYDocSnapshot.js";
 import DocumentBlockEditor from "./flowdoc-editor-core/DocumentBlockEditor.jsx";
 import "./app.css";
@@ -252,6 +252,12 @@ function App() {
   const [updateNewVersion, setUpdateNewVersion] = useState("");
   const [updateProgress, setUpdateProgress] = useState(0);
   const [updateError, setUpdateError] = useState("");
+  const [versionHistory, setVersionHistory] = useState([]);
+  const [versionHistoryLoading, setVersionHistoryLoading] = useState(false);
+  const [versionHistoryError, setVersionHistoryError] = useState("");
+  const [downloadingVersion, setDownloadingVersion] = useState("");
+  const [downloadingPercent, setDownloadingPercent] = useState(0);
+  const [versionHistoryExpanded, setVersionHistoryExpanded] = useState(false);
   const currentStreamAbortRef = useRef(null);
   const manualStopRef = useRef(false);
   const attachmentInputRef = useRef(null);
@@ -950,6 +956,15 @@ function App() {
     return () => {
       [unAvail, unNotAvail, unProgress, unDownloaded, unError].forEach((fn) => typeof fn === "function" && fn());
     };
+  }, [coreApi]);
+
+  useEffect(() => {
+    if (!coreApi?.onVersionDownloadProgress) return;
+    const unsub = coreApi.onVersionDownloadProgress((data) => {
+      if (data?.version) setDownloadingVersion(data.version);
+      setDownloadingPercent(data?.percent ?? 0);
+    });
+    return () => typeof unsub === "function" && unsub();
   }, [coreApi]);
 
   useEffect(() => {
@@ -1741,6 +1756,41 @@ function App() {
   function handleQuitAndInstall() {
     if (!coreApi || typeof coreApi.quitAndInstall !== "function") return;
     coreApi.quitAndInstall();
+  }
+
+  async function handleLoadVersionHistory() {
+    if (!coreApi || typeof coreApi.getVersionHistory !== "function") return;
+    setVersionHistoryLoading(true);
+    setVersionHistoryError("");
+    try {
+      const res = await coreApi.getVersionHistory();
+      if (res?.ok) {
+        setVersionHistory(res.releases || []);
+      } else {
+        setVersionHistoryError(res?.error || "获取失败");
+      }
+    } catch (e) {
+      setVersionHistoryError(e?.message || "获取失败");
+    } finally {
+      setVersionHistoryLoading(false);
+    }
+  }
+
+  async function handleDownloadVersion(version, filename) {
+    if (!coreApi || typeof coreApi.downloadVersion !== "function") return;
+    setDownloadingVersion(version);
+    setDownloadingPercent(0);
+    try {
+      const res = await coreApi.downloadVersion({ version, filename });
+      if (!res?.ok) {
+        setVersionHistoryError(res?.error || "下载失败");
+      }
+    } catch (e) {
+      setVersionHistoryError(e?.message || "下载失败");
+    } finally {
+      setDownloadingVersion("");
+      setDownloadingPercent(0);
+    }
   }
 
   function handlePickAttachments() {
@@ -3006,6 +3056,91 @@ function App() {
                         >
                           安装并重启
                         </button>
+                      ) : null}
+                    </div>
+                    <div className="version-history-section">
+                      <div className="version-history-header">
+                        <button
+                          type="button"
+                          className="version-history-toggle"
+                          onClick={() => {
+                            const next = !versionHistoryExpanded;
+                            setVersionHistoryExpanded(next);
+                            if (next && versionHistory.length === 0 && coreApi?.getVersionHistory) {
+                              handleLoadVersionHistory();
+                            }
+                          }}
+                          title={versionHistoryExpanded ? "点击收起" : "点击展开"}
+                        >
+                          <span className={`version-history-chevron${!versionHistoryExpanded ? " is-expanded" : ""}`} />
+                          <h5 className="version-history-title">
+                            历史版本
+                            {versionHistory.length > 0 ? ` (${versionHistory.length})` : ""}
+                          </h5>
+                        </button>
+                        {versionHistoryExpanded ? (
+                          <button
+                            type="button"
+                            className="version-history-refresh-btn"
+                            onClick={handleLoadVersionHistory}
+                            disabled={versionHistoryLoading}
+                            title="刷新列表"
+                          >
+                            <RefreshCw size={16} className={versionHistoryLoading ? "version-history-refresh-icon spinning" : "version-history-refresh-icon"} />
+                          </button>
+                        ) : null}
+                      </div>
+                      {versionHistoryError ? (
+                        <p className="error-message settings-error">{versionHistoryError}</p>
+                      ) : null}
+                      {versionHistoryExpanded ? (
+                        versionHistoryLoading && versionHistory.length === 0 ? (
+                          <p className="settings-section-desc">加载中…</p>
+                        ) : versionHistory.length > 0 ? (
+                        <div className="version-history-list">
+                          {versionHistory.map((rel) => {
+                            const isCurrent = rel.version === appVersion;
+                            const isDownloading = downloadingVersion === rel.version;
+                            return (
+                              <div
+                                key={`${rel.version}-${rel.platform}`}
+                                className={`version-history-item${isCurrent ? " is-current" : ""}`}
+                              >
+                                <div className="version-history-item-info">
+                                  <span className="version-history-version">
+                                    v{rel.version}
+                                    {isCurrent ? <span className="version-history-current-badge">当前</span> : null}
+                                  </span>
+                                  <span className="version-history-meta">
+                                    {rel.platform_label || rel.platform}
+                                    {rel.uploaded_at ? ` · ${rel.uploaded_at.slice(0, 10)}` : ""}
+                                    {rel.size ? ` · ${(rel.size / 1024 / 1024).toFixed(1)} MB` : ""}
+                                  </span>
+                                </div>
+                                <div className="version-history-item-actions">
+                                  {isDownloading ? (
+                                    <span className="version-history-downloading">
+                                      下载中 {downloadingPercent}%
+                                    </span>
+                                  ) : isCurrent ? null : (
+                                    <button
+                                      type="button"
+                                      className="version-history-install-btn"
+                                      onClick={() => handleDownloadVersion(rel.version, rel.filename)}
+                                      disabled={!!downloadingVersion}
+                                      title={`下载并安装 v${rel.version}`}
+                                    >
+                                      安装此版本
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                        ) : (
+                          <p className="settings-section-desc">暂无已发布版本。</p>
+                        )
                       ) : null}
                     </div>
                   </section>

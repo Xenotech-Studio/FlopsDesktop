@@ -41,6 +41,13 @@ contextBridge.exposeInMainWorld("flopsCore", {
   getAppVersion: () => ipcRenderer.invoke("app:getVersion"),
   checkForUpdates: () => ipcRenderer.invoke("app:checkForUpdates"),
   quitAndInstall: () => ipcRenderer.invoke("app:quitAndInstall"),
+  getVersionHistory: () => ipcRenderer.invoke("app:getVersionHistory"),
+  downloadVersion: (payload) => ipcRenderer.invoke("app:downloadVersion", payload),
+  onVersionDownloadProgress: (cb) => {
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("app:version-download-progress", handler);
+    return () => ipcRenderer.removeListener("app:version-download-progress", handler);
+  },
   onUpdateAvailable: (cb) => {
     const handler = (_e, data) => cb(data);
     ipcRenderer.on("app:update-available", handler);

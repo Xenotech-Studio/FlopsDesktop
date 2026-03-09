@@ -1,7 +1,9 @@
-const { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, dialog } = require("electron");
+const { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, dialog, shell } = require("electron");
 const { spawn, spawnSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
+const https = require("https");
+const http = require("http");
 const { requestRuntime, waitForRuntimeReady } = require("./bridge/runtimeClient");
 const autoUpdater = require("electron-updater").autoUpdater;
 const DEFAULT_SERVER_URL = "http://flops.xenotech.studio";
@@ -1207,6 +1209,87 @@ function registerIpcHandlers() {
   });
   ipcMain.handle("app:quitAndInstall", () => {
     if (autoUpdater) autoUpdater.quitAndInstall(false, true);
+  });
+  ipcMain.handle("app:getVersionHistory", async () => {
+    const platform = process.platform === "win32" ? "win32" : "darwin";
+    const url = `${_updateBase}/api/desktop-update/releases?platform=${platform}`;
+    return new Promise((resolve) => {
+      const mod = url.startsWith("https") ? https : http;
+      mod
+        .get(url, (res) => {
+          let body = "";
+          res.on("data", (chunk) => (body += chunk));
+          res.on("end", () => {
+            try {
+              const data = JSON.parse(body);
+              resolve({ ok: true, releases: Array.isArray(data) ? data : [] });
+            } catch (_e) {
+              resolve({ ok: false, releases: [], error: "解析失败" });
+            }
+          });
+        })
+        .on("error", (err) => {
+          resolve({ ok: false, releases: [], error: err.message || "网络错误" });
+        });
+    });
+  });
+  ipcMain.handle("app:downloadVersion", async (_event, payload) => {
+    const { version, filename } = payload || {};
+    if (!version || !filename) {
+      return { ok: false, error: "参数缺失" };
+    }
+    const downloadUrl = `${_updateBase}/api/desktop-update/${encodeURIComponent(filename)}`;
+    const tmpDir = app.getPath("temp");
+    const destPath = path.join(tmpDir, filename);
+
+    return new Promise((resolve) => {
+      const doRequest = (url, redirectCount) => {
+        if (redirectCount > 5) {
+          resolve({ ok: false, error: "重定向次数过多" });
+          return;
+        }
+        const reqMod = url.startsWith("https") ? https : http;
+        reqMod
+          .get(url, (res) => {
+            if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+              doRequest(res.headers.location, redirectCount + 1);
+              return;
+            }
+            if (res.statusCode !== 200) {
+              resolve({ ok: false, error: `HTTP ${res.statusCode}` });
+              return;
+            }
+            const fileStream = fs.createWriteStream(destPath);
+            const totalBytes = parseInt(res.headers["content-length"] || "0", 10);
+            let downloaded = 0;
+            res.on("data", (chunk) => {
+              downloaded += chunk.length;
+              fileStream.write(chunk);
+              if (totalBytes > 0 && mainWindow && !mainWindow.isDestroyed()) {
+                mainWindow.webContents.send("app:version-download-progress", {
+                  version,
+                  percent: Math.round((downloaded / totalBytes) * 100),
+                });
+              }
+            });
+            res.on("end", () => {
+              fileStream.end(() => {
+                shell.openPath(destPath).then(() => {
+                  resolve({ ok: true, path: destPath });
+                });
+              });
+            });
+            res.on("error", (err) => {
+              fileStream.end();
+              resolve({ ok: false, error: err.message || "下载失败" });
+            });
+          })
+          .on("error", (err) => {
+            resolve({ ok: false, error: err.message || "网络错误" });
+          });
+      };
+      doRequest(downloadUrl, 0);
+    });
   });
 }
 
