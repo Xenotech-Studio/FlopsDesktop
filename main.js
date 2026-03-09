@@ -3,8 +3,8 @@ const { spawn, spawnSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 const { requestRuntime, waitForRuntimeReady } = require("./bridge/runtimeClient");
-const autoUpdater = app.isPackaged ? require("electron-updater").autoUpdater : null;
-const DEFAULT_UPDATE_BASE_URL = "https://api.xenotech.studio";
+const autoUpdater = require("electron-updater").autoUpdater;
+const DEFAULT_SERVER_URL = "http://flops.xenotech.studio";
 
 app.setName("FlopsDesktop");
 
@@ -1190,7 +1190,11 @@ function registerIpcHandlers() {
 
   ipcMain.handle("app:getVersion", () => app.getVersion());
   ipcMain.handle("app:checkForUpdates", () => {
-    if (autoUpdater) autoUpdater.checkForUpdates().catch(() => {});
+    autoUpdater.checkForUpdates().catch((err) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send("app:update-error", { message: err?.message || "检查更新失败" });
+      }
+    });
     return { ok: true };
   });
   ipcMain.handle("app:quitAndInstall", () => {
@@ -1199,9 +1203,10 @@ function registerIpcHandlers() {
 }
 
 function setupAutoUpdater() {
-  if (!autoUpdater || !app.isPackaged) return;
-  const base = (process.env.FLOPS_UPDATE_BASE_URL || DEFAULT_UPDATE_BASE_URL).replace(/\/$/, "");
+  if (!autoUpdater) return;
+  const base = (process.env.FLOPS_SERVER_URL || DEFAULT_SERVER_URL).replace(/\/$/, "");
   const feedURL = `${base}/api/desktop-update`;
+  autoUpdater.forceDevUpdateConfig = true;
   autoUpdater.setFeedURL({ provider: "generic", url: feedURL });
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = true;

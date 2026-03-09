@@ -238,6 +238,7 @@ function App() {
   /** 设置页：当前勾选的模型 ID 列表（本地编辑态） */
   const [allowlistSelectedIds, setAllowlistSelectedIds] = useState([]);
   const [allowlistSaveError, setAllowlistSaveError] = useState("");
+  const [activeSettingsSection, setActiveSettingsSection] = useState("models");
   /** Executor 配置：默认工作区、允许工作区外路径 */
   const [executorConfigState, setExecutorConfigState] = useState(null);
   const [executorConfigLoading, setExecutorConfigLoading] = useState(false);
@@ -929,7 +930,7 @@ function App() {
       setUpdateError("");
     });
     const unNotAvail = coreApi.onUpdateNotAvailable(() => {
-      setUpdateStatus("idle");
+      setUpdateStatus("up-to-date");
       setUpdateNewVersion("");
       setUpdateError("");
     });
@@ -2677,112 +2678,6 @@ function App() {
               ) : runtimeUp ? (
                 <div className="conversation-meta">能力列表加载中…</div>
               ) : null}
-              <div className="startup-toggle-row">
-                <span className="startup-toggle-label">开机自动启动 Core Service</span>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={startupSetting.enabled}
-                  onClick={handleToggleStartup}
-                  disabled={startupCtlLoading || !startupSetting.supported}
-                  className={`startup-toggle${startupSetting.enabled ? " is-on" : ""}`}
-                  title={
-                    !startupSetting.supported
-                      ? "当前模式不支持"
-                      : startupSetting.enabled
-                        ? "点击关闭开机自动启动"
-                        : "点击开启开机自动启动"
-                  }
-                >
-                  <span className="startup-toggle-thumb" />
-                </button>
-                <span className="conversation-meta startup-toggle-status">
-                  {!startupSetting.supported
-                    ? "not supported in dev"
-                    : startupCtlLoading
-                      ? "updating..."
-                      : startupSetting.enabled
-                        ? "enabled"
-                        : "disabled"}
-                </span>
-              </div>
-              <div className="startup-toggle-row">
-                <span className="startup-toggle-label">关闭窗口时</span>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={!windowCloseBehavior.destroyWindowOnClose}
-                  onClick={handleToggleWindowCloseBehavior}
-                  disabled={windowCloseCtlLoading}
-                  className={`startup-toggle${!windowCloseBehavior.destroyWindowOnClose ? " is-on" : ""}`}
-                  title={
-                    windowCloseBehavior.destroyWindowOnClose
-                      ? "当前：关闭即销毁，再次打开为新建窗口。点击改为保留窗口。"
-                      : "当前：关闭仅隐藏，再次打开为恢复。点击改为关闭即销毁。"
-                  }
-                >
-                  <span className="startup-toggle-thumb" />
-                </button>
-                <span className="conversation-meta startup-toggle-status">
-                  {windowCloseCtlLoading
-                    ? "updating..."
-                    : windowCloseBehavior.destroyWindowOnClose
-                      ? "关闭即销毁（再次打开为新建）"
-                      : "关闭仅隐藏（再次打开为恢复）"}
-                </span>
-              </div>
-              <div className="startup-toggle-row">
-                <span className="startup-toggle-label">应用图标</span>
-                <select
-                  className="app-icon-select"
-                  value={appIcon.appIcon}
-                  onChange={(e) => handleSelectAppIcon(e.target.value)}
-                  disabled={appIconCtlLoading || appIconOptions.length === 0}
-                  title="切换任务栏/托盘与窗口上显示的图标"
-                >
-                  {appIconOptions.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-                <span className="conversation-meta startup-toggle-status">
-                  {appIconCtlLoading ? "updating..." : ""}
-                </span>
-              </div>
-              <div className="startup-toggle-row app-update-row">
-                <span className="startup-toggle-label">应用更新</span>
-                <span className="conversation-meta app-update-version">
-                  {appVersion ? `当前版本 ${appVersion}` : "—"}
-                </span>
-                <button
-                  type="button"
-                  className="app-update-check-btn"
-                  onClick={handleCheckForUpdates}
-                  disabled={updateStatus === "checking" || updateStatus === "downloading"}
-                  title="检查是否有新版本"
-                >
-                  {updateStatus === "checking" ? "检查中…" : "检查更新"}
-                </button>
-                <span className="conversation-meta startup-toggle-status app-update-status">
-                  {updateStatus === "idle" && !updateError ? "" : null}
-                  {updateStatus === "checking" ? "正在检查…" : null}
-                  {updateStatus === "available" ? `发现新版本 ${updateNewVersion}，正在下载…` : null}
-                  {updateStatus === "downloading" ? `下载中 ${Math.round(updateProgress)}%` : null}
-                  {updateStatus === "downloaded" ? "新版本已就绪" : null}
-                  {updateStatus === "error" && updateError ? updateError : null}
-                </span>
-                {updateStatus === "downloaded" ? (
-                  <button
-                    type="button"
-                    className="app-update-install-btn"
-                    onClick={handleQuitAndInstall}
-                    title="立即重启并安装新版本"
-                  >
-                    安装并重启
-                  </button>
-                ) : null}
-              </div>
               {runtimeUp ? (
                 <div className="executor-config-section">
                   <div className="executor-config-title">默认工作区与路径权限</div>
@@ -2872,11 +2767,28 @@ function App() {
 
           {session && activeTab === "settings" ? (
             <div className="settings-page">
-              <div className="card settings-card">
-                <div className="settings-card-head">
-                  <h3 className="section-title">设置</h3>
-                </div>
+              <nav className="settings-sidebar">
+                <h3 className="settings-sidebar-title">设置</h3>
+                <ul className="settings-sidebar-list">
+                  {[
+                    { id: "models", label: "模型" },
+                    { id: "general", label: "常规" },
+                    { id: "updates", label: "应用更新" },
+                  ].map((item) => (
+                    <li key={item.id}>
+                      <button
+                        className={`settings-sidebar-item${activeSettingsSection === item.id ? " is-active" : ""}`}
+                        onClick={() => setActiveSettingsSection(item.id)}
+                      >
+                        {item.label}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </nav>
+              <div className="settings-main">
                 <div className="settings-sections">
+                  {activeSettingsSection === "models" ? (
                   <section className="settings-section">
                     <h4 className="settings-section-title">模型 allowlist</h4>
                     <p className="settings-section-desc">勾选的模型会出现在聊天页的模型下拉框中，未勾选则不会显示。</p>
@@ -2979,6 +2891,125 @@ function App() {
                       </>
                     )}
                   </section>
+                  ) : null}
+                  {activeSettingsSection === "general" ? (
+                  <section className="settings-section">
+                    <h4 className="settings-section-title">常规</h4>
+                    <div className="startup-toggle-row">
+                      <span className="startup-toggle-label">开机自动启动 Core Service</span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={startupSetting.enabled}
+                        onClick={handleToggleStartup}
+                        disabled={startupCtlLoading || !startupSetting.supported}
+                        className={`startup-toggle${startupSetting.enabled ? " is-on" : ""}`}
+                        title={
+                          !startupSetting.supported
+                            ? "当前模式不支持"
+                            : startupSetting.enabled
+                              ? "点击关闭开机自动启动"
+                              : "点击开启开机自动启动"
+                        }
+                      >
+                        <span className="startup-toggle-thumb" />
+                      </button>
+                      <span className="conversation-meta startup-toggle-status">
+                        {!startupSetting.supported
+                          ? "not supported in dev"
+                          : startupCtlLoading
+                            ? "updating..."
+                            : startupSetting.enabled
+                              ? "enabled"
+                              : "disabled"}
+                      </span>
+                    </div>
+                    <div className="startup-toggle-row">
+                      <span className="startup-toggle-label">关闭窗口时</span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={!windowCloseBehavior.destroyWindowOnClose}
+                        onClick={handleToggleWindowCloseBehavior}
+                        disabled={windowCloseCtlLoading}
+                        className={`startup-toggle${!windowCloseBehavior.destroyWindowOnClose ? " is-on" : ""}`}
+                        title={
+                          windowCloseBehavior.destroyWindowOnClose
+                            ? "当前：关闭即销毁，再次打开为新建窗口。点击改为保留窗口。"
+                            : "当前：关闭仅隐藏，再次打开为恢复。点击改为关闭即销毁。"
+                        }
+                      >
+                        <span className="startup-toggle-thumb" />
+                      </button>
+                      <span className="conversation-meta startup-toggle-status">
+                        {windowCloseCtlLoading
+                          ? "updating..."
+                          : windowCloseBehavior.destroyWindowOnClose
+                            ? "关闭即销毁（再次打开为新建）"
+                            : "关闭仅隐藏（再次打开为恢复）"}
+                      </span>
+                    </div>
+                    <div className="startup-toggle-row">
+                      <span className="startup-toggle-label">应用图标</span>
+                      <select
+                        className="app-icon-select"
+                        value={appIcon.appIcon}
+                        onChange={(e) => handleSelectAppIcon(e.target.value)}
+                        disabled={appIconCtlLoading || appIconOptions.length === 0}
+                        title="切换任务栏/托盘与窗口上显示的图标"
+                      >
+                        {appIconOptions.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                      <span className="conversation-meta startup-toggle-status">
+                        {appIconCtlLoading ? "updating..." : ""}
+                      </span>
+                    </div>
+                  </section>
+                  ) : null}
+                  {activeSettingsSection === "updates" ? (
+                  <section className="settings-section">
+                    <h4 className="settings-section-title">应用更新</h4>
+                    <div className="startup-toggle-row app-update-row">
+                      <span className="startup-toggle-label">当前版本</span>
+                      <span className="conversation-meta app-update-version">
+                        {appVersion ? appVersion : "—"}
+                      </span>
+                      <button
+                        type="button"
+                        className="app-update-check-btn"
+                        onClick={handleCheckForUpdates}
+                        disabled={updateStatus === "checking" || updateStatus === "downloading"}
+                        title="检查是否有新版本"
+                      >
+                        {updateStatus === "checking" ? "检查中…" : "检查更新"}
+                      </button>
+                      {updateStatus !== "idle" || updateError ? (
+                        <span className="conversation-meta startup-toggle-status app-update-status">
+                          {updateStatus === "checking" ? "正在检查…" : null}
+                          {updateStatus === "up-to-date" ? "已是最新版" : null}
+                          {updateStatus === "available" ? `发现新版本 ${updateNewVersion}，正在下载…` : null}
+                          {updateStatus === "downloading" ? `下载中 ${Math.round(updateProgress)}%` : null}
+                          {updateStatus === "downloaded" ? "新版本已就绪" : null}
+                          {updateStatus === "error" && updateError ? updateError : null}
+                        </span>
+                      ) : null}
+                      {updateStatus === "downloaded" ? (
+                        <button
+                          type="button"
+                          className="app-update-install-btn"
+                          onClick={handleQuitAndInstall}
+                          title="立即重启并安装新版本"
+                        >
+                          安装并重启
+                        </button>
+                      ) : null}
+                    </div>
+                  </section>
+                  ) : null}
                 </div>
               </div>
             </div>

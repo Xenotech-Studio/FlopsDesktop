@@ -166,31 +166,96 @@ input {
   font-weight: 700;
 }
 
-/* 设置页：整页浅底，卡片居中 */
+/* 设置页：左侧侧边栏 + 右侧内容，撑满 app-content（抵消其 padding） */
 .settings-page {
+  width: calc(100% + 32px);
+  margin: -14px -16px -14px -16px;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: row;
+  overflow: hidden;
+}
+
+.settings-sidebar {
+  width: 180px;
+  flex-shrink: 0;
+  border-right: 1px solid #e5e5e5;
+  padding: 20px 0;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+
+.settings-sidebar-title {
+  margin: 0 0 16px 0;
+  padding: 0 20px;
+  font-size: 16px;
+  font-weight: 700;
+  color: #171717;
+}
+
+.settings-sidebar-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.settings-sidebar-item {
   width: 100%;
-  max-width: 640px;
-  margin: 0 auto;
-  padding: 8px 0;
+  border: none;
+  background: transparent;
+  text-align: left;
+  font-size: 14px;
+  font-weight: 500;
+  color: #525252;
+  padding: 8px 20px;
+  cursor: pointer;
+  border-radius: 0;
+  transition: background 0.12s ease, color 0.12s ease;
 }
 
-.settings-card {
-  border: 1px solid #e5e5e5;
-  border-radius: 14px;
-  padding: 24px 28px;
-  background: #ffffff;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+.settings-sidebar-item:hover {
+  background: #f3f4f6;
+  color: #111111;
 }
 
-.settings-card-head {
-  margin-bottom: 4px;
+.settings-sidebar-item.is-active {
+  background: #f0f0f0;
+  color: #111111;
+  font-weight: 600;
+  border-right: 2px solid #111111;
+}
+
+.settings-main {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  padding: 20px 28px;
+}
+
+.settings-main::-webkit-scrollbar {
+  width: 6px;
+}
+.settings-main::-webkit-scrollbar-track {
+  background: transparent;
+}
+.settings-main::-webkit-scrollbar-thumb {
+  background: #d4d4d4;
+  border-radius: 3px;
+}
+.settings-main::-webkit-scrollbar-thumb:hover {
+  background: #a3a3a3;
 }
 
 .settings-sections {
   display: flex;
   flex-direction: column;
   gap: 28px;
-  margin-top: 8px;
+  max-width: 600px;
 }
 
 .settings-section-title {
@@ -234,8 +299,6 @@ input {
   flex-direction: column;
   gap: 2px;
   margin: 4px 0 0 0;
-  max-height: 360px;
-  overflow-y: auto;
   padding: 4px 0;
 }
 
