@@ -21,6 +21,9 @@ pnpm-debug.log*
 # 上传配置（含 token，勿提交）
 upload-config.json
 
+# electron-updater 开发模式自动生成
+dev-app-update.yml
+
 # IDE
 .idea/
 .vscode/

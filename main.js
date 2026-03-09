@@ -5,6 +5,14 @@ const path = require("path");
 const { requestRuntime, waitForRuntimeReady } = require("./bridge/runtimeClient");
 const autoUpdater = require("electron-updater").autoUpdater;
 const DEFAULT_SERVER_URL = "http://flops.xenotech.studio";
+const _updateBase = (process.env.FLOPS_SERVER_URL || DEFAULT_SERVER_URL).replace(/\/$/, "");
+const _updateFeedURL = `${_updateBase}/api/desktop-update`;
+if (!app.isPackaged) {
+  const _devYml = path.join(__dirname, "dev-app-update.yml");
+  try { fs.writeFileSync(_devYml, `provider: generic\nurl: ${_updateFeedURL}\n`, "utf8"); } catch (_) {}
+  autoUpdater.forceDevUpdateConfig = true;
+}
+autoUpdater.setFeedURL({ provider: "generic", url: _updateFeedURL });
 
 app.setName("FlopsDesktop");
 
@@ -1204,10 +1212,6 @@ function registerIpcHandlers() {
 
 function setupAutoUpdater() {
   if (!autoUpdater) return;
-  const base = (process.env.FLOPS_SERVER_URL || DEFAULT_SERVER_URL).replace(/\/$/, "");
-  const feedURL = `${base}/api/desktop-update`;
-  autoUpdater.forceDevUpdateConfig = true;
-  autoUpdater.setFeedURL({ provider: "generic", url: feedURL });
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = true;
 
@@ -1234,8 +1238,8 @@ function setupAutoUpdater() {
       .showMessageBox({
         type: "info",
         title: "更新已就绪",
-        message: "新版本已下载完成，是否立即重启并安装？",
-        buttons: ["立即重启", "稍后"],
+        message: "新版本已下载完成，退出 Flops 后将自动安装更新。",
+        buttons: ["退出并安装", "稍后"],
       })
       .then(({ response }) => {
         if (response === 0) autoUpdater.quitAndInstall(false, true);

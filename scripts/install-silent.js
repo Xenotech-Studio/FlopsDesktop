@@ -14,14 +14,18 @@ const rootDir = path.resolve(__dirname, "..");
 const releaseDir = path.join(rootDir, "release");
 
 function findSetupExe() {
-  if (!fs.existsSync(releaseDir)) {
+  const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
+  const version = (pkg.version || "").trim();
+  if (!version) {
+    console.error("package.json 中未指定 version");
     return null;
   }
-  const files = fs.readdirSync(releaseDir);
-  const exact = files.find((f) => /^FlopsDesktop\s+Setup\s+.*\.exe$/i.test(f));
-  if (exact) return path.join(releaseDir, exact);
-  const fallback = files.find((f) => f.endsWith(".exe") && f.includes("Setup"));
-  return fallback ? path.join(releaseDir, fallback) : null;
+  const setupPath = path.join(releaseDir, `FlopsDesktop Setup ${version}.exe`);
+  if (!fs.existsSync(setupPath)) {
+    console.error(`未找到 ${path.basename(setupPath)}，请先执行 yarn build`);
+    return null;
+  }
+  return setupPath;
 }
 
 const setupPath = findSetupExe();

@@ -37,20 +37,25 @@ function run(command, args, options = {}) {
 console.log("Building desktop package...");
 run(process.execPath, [path.join(rootDir, "scripts", "build-all.js"), "desktop"]);
 
-// 2) 在 release 目录找当前平台的安装包（.exe 或 .dmg）
+// 2) 在 release 目录找当前平台的安装包（.exe 或 .dmg），优先匹配当前版本号
 const releaseDir = path.join(rootDir, "release");
 if (!fs.existsSync(releaseDir)) {
   console.error("release/ not found");
   process.exit(1);
 }
+const pkgVersion = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8")).version || "";
 const files = fs.readdirSync(releaseDir);
 const isWin = process.platform === "win32";
-const installer = isWin
-  ? files.find((f) => f.endsWith(".exe") && !f.toLowerCase().includes("uninstall"))
-  : files.find((f) => f.endsWith(".dmg"));
+const candidates = isWin
+  ? files.filter((f) => f.endsWith(".exe") && !f.toLowerCase().includes("uninstall"))
+  : files.filter((f) => f.endsWith(".dmg"));
+const installer = candidates.find((f) => pkgVersion && f.includes(pkgVersion)) || candidates[0];
 if (!installer) {
   console.error(isWin ? "No .exe installer found in release/" : "No .dmg found in release/");
   process.exit(1);
+}
+if (pkgVersion && !installer.includes(pkgVersion)) {
+  console.warn(`Warning: installer "${installer}" does not match package.json version "${pkgVersion}". Old build artifacts may be present in release/.`);
 }
 const installerPath = path.join(releaseDir, installer);
 const platform = installer.endsWith(".exe") ? "win32" : "darwin";
@@ -62,8 +67,7 @@ if (!baseUrl || !token) {
 }
 
 // 3) 上传（版本与 package.json 一致，便于后端记录）
-const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
-const version = (pkg.version || "").trim() || null;
+const version = pkgVersion || null;
 
 const { Transform } = require("stream");
 const FormData = require("form-data");

@@ -54,6 +54,10 @@
         "appId": "studio.xenotech.flopsdesktop",
         "productName": "FlopsDesktop",
         "icon": "build/icon.png",
+        "publish": {
+            "provider": "generic",
+            "url": "http://flops.xenotech.studio/api/desktop-update"
+        },
         "directories": {
             "output": "release",
             "buildResources": "build"
