@@ -9,6 +9,7 @@ const { spawnSync } = require("child_process");
 const path = require("path");
 const fs = require("fs");
 const rootDir = path.resolve(__dirname, "..");
+const buildTarget = (process.argv[2] || "desktop").toLowerCase() === "quick" ? "quick" : "desktop";
 
 const configPath = path.join(rootDir, "upload-config.json");
 let baseUrl = (process.env.FLOPS_SERVER_URL || "").trim().replace(/\/$/, "");
@@ -33,9 +34,9 @@ function run(command, args, options = {}) {
   if (result.status !== 0) process.exit(result.status || 1);
 }
 
-// 1) 先执行完整 desktop 构建
-console.log("Building desktop package...");
-run(process.execPath, [path.join(rootDir, "scripts", "build-all.js"), "desktop"]);
+// 1) 先执行构建（desktop=完整/签名，quick=快速不签名）
+console.log("Building desktop package (" + buildTarget + ")...");
+run(process.execPath, [path.join(rootDir, "scripts", "build-all.js"), buildTarget]);
 
 // 2) 在 release 目录找当前平台的安装包（.exe 或 .dmg），优先匹配当前版本号
 const releaseDir = path.join(rootDir, "release");
@@ -123,18 +124,27 @@ const request = (isHttps ? https : http).request(options, (res) => {
   process.stdout.write("\r" + " ".repeat(80) + "\r");
   let body = "";
   res.on("data", (c) => (body += c));
-  res.on("end", () => {
+  function finish() {
+    request.destroy();
     if (res.statusCode >= 200 && res.statusCode < 300) {
       console.log("Upload OK:", body);
       try {
         const j = JSON.parse(body);
         console.log(`Version ${j.version} (${j.platform || platform}) uploaded. Publish it in Flops Web Admin to enable auto-update.`);
       } catch (_) {}
+      process.exit(0);
     } else {
       console.error("Upload failed:", res.statusCode, body);
       process.exit(1);
     }
-  });
+  }
+  res.on("end", finish);
+  // 服务端已返回 200 但未正确关闭连接时，避免进程一直挂起（如反向代理 keep-alive）
+  if (res.statusCode >= 200 && res.statusCode < 300) {
+    res.setTimeout(5000, () => {
+      if (body.length > 0) finish();
+    });
+  }
 });
 request.on("error", (e) => {
   process.stdout.write("\r" + " ".repeat(80) + "\r");

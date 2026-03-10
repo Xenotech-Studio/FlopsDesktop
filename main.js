@@ -647,8 +647,8 @@ function showMainWindow() {
 
 const ASSETS_DIR = path.join(__dirname, "assets");
 const TRAY_ICON_PATH = path.join(ASSETS_DIR, "tray-icon.png");
-// 托盘图标像素尺寸；给大一点（如 48/64）在高 DPI 下更清晰，视觉上与其他软件一致
-const TRAY_ICON_SIZE = 64;
+// macOS 菜单栏标准 22pt，用 22px；Windows/Linux 可稍大
+const TRAY_ICON_SIZE = process.platform === "darwin" ? 20 : 48;
 
 const APP_ICON_LABELS = {
   "tray-icon": "默认",
@@ -690,22 +690,28 @@ function getSelectedIconPath() {
 
 function makeTrayImage(isRunning) {
   const iconPath = getSelectedIconPath();
+  let out = null;
   if (fs.existsSync(iconPath)) {
     try {
       const buf = fs.readFileSync(iconPath);
       const img = nativeImage.createFromBuffer(buf);
       const resized = img.resize({ width: TRAY_ICON_SIZE, height: TRAY_ICON_SIZE });
-      if (!resized.isEmpty()) {
-        return resized;
-      }
+      if (!resized.isEmpty()) out = resized;
     } catch (_e) {
       // fallback to SVG below
     }
   }
-  const fill = isRunning ? "#22c55e" : "#9ca3af";
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle cx="10" cy="10" r="6" fill="${fill}"/></svg>`;
-  const dataUrl = `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`;
-  return nativeImage.createFromDataURL(dataUrl);
+  if (!out) {
+    const fill = isRunning ? "#22c55e" : "#9ca3af";
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle cx="10" cy="10" r="6" fill="${fill}"/></svg>`;
+    const dataUrl = `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`;
+    out = nativeImage.createFromDataURL(dataUrl);
+  }
+  // macOS 菜单栏图标需设为 template，系统才会按浅/深色栏着色（白/黑）
+  if (out && process.platform === "darwin" && typeof out.setTemplateImage === "function") {
+    out.setTemplateImage(true);
+  }
+  return out;
 }
 
 async function applyAppIconToWindowAndTray() {
@@ -771,7 +777,7 @@ function ensureTrayVisible(isRuntimeRunning) {
   }
   if (!tray) {
     tray = new Tray(makeTrayImage(isRuntimeRunning));
-    tray.setTitle("Flops");
+    tray.setTitle("");
     tray.on("click", () => showMainWindow());
     tray.on("right-click", () => {
       if (trayMenu) {
@@ -780,7 +786,7 @@ function ensureTrayVisible(isRuntimeRunning) {
     });
   } else {
     tray.setImage(makeTrayImage(isRuntimeRunning));
-    tray.setTitle("Flops");
+    tray.setTitle("");
   }
   tray.setToolTip(`Flops Core: ${isRuntimeRunning ? "running" : "stopped"}`);
   rebuildTrayMenu(isRuntimeRunning);
