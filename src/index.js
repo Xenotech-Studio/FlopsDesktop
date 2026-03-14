@@ -233,6 +233,8 @@ function App() {
   /** 上次持久化的「已打开」对话（打开历史时从主进程读取，用于显示灰色 is-open） */
   const [persistedOpenConversations, setPersistedOpenConversations] = useState([]);
   const [historyDropdownOpen, setHistoryDropdownOpen] = useState(false);
+  /** 聊天区 header tab 右键菜单：{ id, x, y } 或 null */
+  const [tabContextMenu, setTabContextMenu] = useState(null);
   /** 设置页：模型 allowlist 全量数据（all_models, allowlist_ids, model_price_reference） */
   const [modelConfigForSettings, setModelConfigForSettings] = useState(null);
   /** 设置页：当前勾选的模型 ID 列表（本地编辑态） */
@@ -263,6 +265,7 @@ function App() {
   const attachmentInputRef = useRef(null);
   const modelMenuRef = useRef(null);
   const historyDropdownRef = useRef(null);
+  const tabContextMenuRef = useRef(null);
   const hasMergedPersistedOpenRef = useRef(false);
   const chatBottomRef = useRef(null);
   /** 默认工作区防抖保存：用 ref 存最新输入，避免闭包拿到旧值 */
@@ -338,6 +341,9 @@ function App() {
       }
       if (historyDropdownRef.current && !historyDropdownRef.current.contains(event.target)) {
         setHistoryDropdownOpen(false);
+      }
+      if (tabContextMenuRef.current && !tabContextMenuRef.current.contains(event.target)) {
+        setTabContextMenu(null);
       }
     }
     document.addEventListener("mousedown", handleDocumentPointerDown);
@@ -1908,20 +1914,22 @@ function App() {
 
   function parseCursorAgentArgs(block) {
     const raw = block.arguments;
-    if (raw == null || raw === "") return { prompt: "", cwd: "" };
+    if (raw == null || raw === "") return { prompt: "", cwd: "", isResumed: false };
     try {
       const obj = typeof raw === "string" ? JSON.parse(raw) : raw;
+      const resumeId = String(obj.resume_session_id ?? "").trim();
       return {
         prompt: String(obj.prompt ?? "").trim(),
         cwd: String(obj.cwd ?? "").trim(),
+        isResumed: Boolean(resumeId),
       };
     } catch (_e) {
-      return { prompt: String(raw).slice(0, 500), cwd: "" };
+      return { prompt: String(raw).slice(0, 500), cwd: "", isResumed: false };
     }
   }
 
   function renderCursorAgentBlock(block, key) {
-    const { prompt, cwd } = parseCursorAgentArgs(block);
+    const { prompt, cwd, isResumed } = parseCursorAgentArgs(block);
     const isAwaitingConfirmation = block.status === "awaiting_confirmation" && Boolean(block.review_id);
     const isSubmittingThisReview = submittingSafetyReviewId && submittingSafetyReviewId === block.review_id;
 
@@ -1993,7 +2001,12 @@ function App() {
     return (
       <div key={key} className="cursor-agent-wrap">
         <div className="cursor-agent-prompt-card">
-          <span className="cursor-agent-prompt-label">提问</span>
+          <div className="cursor-agent-prompt-head">
+            <span className="cursor-agent-prompt-label">提问</span>
+            <span className="cursor-agent-session-badge" title={isResumed ? "本次在已有 Cursor 会话中继续" : "本次新开一轮 Cursor 会话"}>
+              {isResumed ? "恢复会话" : "新建会话"}
+            </span>
+          </div>
           <div className="cursor-agent-prompt-text">{prompt || "(无 prompt)"}</div>
           {cwd ? <div className="cursor-agent-prompt-meta">cwd: {cwd}</div> : null}
         </div>
@@ -2457,6 +2470,10 @@ function App() {
                             type="button"
                             className={`conversation-tab${conversationId === c.id ? " is-active" : ""}`}
                             onClick={() => switchToConversation(c.id)}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              setTabContextMenu({ id: c.id, x: e.clientX, y: e.clientY });
+                            }}
                             title={c.title}
                           >
                             <span className="conversation-tab-label">{c.title}</span>
@@ -2482,6 +2499,38 @@ function App() {
                         ))}
                       </div>
                     </div>
+                    {tabContextMenu && (
+                      <div
+                        ref={tabContextMenuRef}
+                        className="conversation-tab-context-menu"
+                        style={{ left: tabContextMenu.x, top: tabContextMenu.y }}
+                        role="menu"
+                        aria-label="对话 tab 菜单"
+                      >
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="conversation-tab-context-menu-item"
+                          onClick={() => {
+                            closeConversationTab(tabContextMenu.id);
+                            setTabContextMenu(null);
+                          }}
+                        >
+                          关闭
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="conversation-tab-context-menu-item"
+                          onClick={() => {
+                            handleDeleteConversation(tabContextMenu.id);
+                            setTabContextMenu(null);
+                          }}
+                        >
+                          删除
+                        </button>
+                      </div>
+                    )}
                     <div className="conversation-bar-actions">
                       <button
                         type="button"

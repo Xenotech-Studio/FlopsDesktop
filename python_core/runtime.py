@@ -248,6 +248,48 @@ def _extract_cursor_stream_json_text(raw_stdout: str) -> str:
     return "".join(accumulated)
 
 
+def _extract_cursor_session_id(raw_stdout: str) -> Optional[str]:
+    """从 Cursor CLI stream-json 的 stdout 中提取 session_id（任一行 type 为 system 或 result 的 session_id）。"""
+    if not raw_stdout or not raw_stdout.strip():
+        return None
+    for line in raw_stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            sid = obj.get("session_id")
+            if isinstance(sid, str) and sid:
+                return sid
+        except (json.JSONDecodeError, TypeError):
+            continue
+    return None
+
+
+def _persist_cursor_session(
+    cwd_path: Path, cwd_relative: str, session_id: str, prompt_preview: str
+) -> None:
+    """将本次 Cursor 会话元数据追加到该工作目录下的 .flops/cursor_sessions.jsonl。"""
+    try:
+        sessions_dir = cwd_path / ".flops"
+        sessions_dir.mkdir(parents=True, exist_ok=True)
+        path = sessions_dir / "cursor_sessions.jsonl"
+        created_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        line = json.dumps(
+            {
+                "session_id": session_id,
+                "cwd": cwd_relative,
+                "prompt_preview": (prompt_preview or "")[:200],
+                "created_at": created_at,
+            },
+            ensure_ascii=False,
+        ) + "\n"
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(line)
+    except Exception:
+        pass
+
+
 class RuntimeErrorResponse(Exception):
     """Raised when remote server returns an error response."""
 
@@ -1576,19 +1618,27 @@ class RuntimeService:
         if not cwd_path.exists() or not cwd_path.is_dir():
             raise RuntimeErrorResponse(404, f"Workspace path does not exist or is not a directory: {cwd_path}")
 
+        resume_session_id = str(payload.get("resume_session_id") or "").strip() or None
         model = str(payload.get("model") or "auto").strip()
         argv = [
             cursor_exe, "agent", "chat",
             "--trust",
             "--model", model,
             "-p", "--output-format", "stream-json", "--stream-partial-output",
-            prompt,
         ]
+        if resume_session_id:
+            argv.extend(["--resume", resume_session_id])
+        argv.append(prompt)
         proc: Optional[subprocess.Popen] = None
         stdout_chunks: List[str] = []
         stderr_chunks: List[str] = []
         start_time = time.time()
-        stream_shared: Dict[str, Any] = {"raw_stdout": [], "stderr": [], "last_chunk_time": start_time}
+        stream_shared: Dict[str, Any] = {
+            "raw_stdout": [],
+            "stderr": [],
+            "last_chunk_time": start_time,
+            "session_id": None,
+        }
         reader_thread: Optional[threading.Thread] = None
         try:
             proc = subprocess.Popen(
@@ -1650,6 +1700,10 @@ class RuntimeService:
                                     continue
                                 try:
                                     obj = json.loads(stripped)
+                                    if not stream_shared.get("session_id"):
+                                        sid = obj.get("session_id")
+                                        if isinstance(sid, str) and sid:
+                                            stream_shared["session_id"] = sid
                                     to_send: Optional[str] = None
                                     if obj.get("type") == "assistant":
                                         msg = obj.get("message")
@@ -1744,19 +1798,59 @@ class RuntimeService:
 
         raw_stdout = "".join(stdout_chunks) or ""
         stderr_str = ("".join(stderr_chunks) or "")[-24000:]
+        # 从 stream-json 中提取 session_id（用于多轮 resume 与持久化）
+        session_id = None
+        if use_stream and stream_shared.get("session_id"):
+            session_id = stream_shared.get("session_id")
+        if not session_id:
+            session_id = _extract_cursor_session_id(raw_stdout)
+        if session_id and exit_code == 0:
+            _persist_cursor_session(cwd_path, cwd_input or ".", session_id, prompt)
         # 从 stream-json 中提取助手正文（type==assistant 的 message.content[0].text 拼接），供模型/用户使用
         stdout_str = _extract_cursor_stream_json_text(raw_stdout)
         if not stdout_str:
             stdout_str = raw_stdout[-24000:]
         else:
             stdout_str = stdout_str[-24000:]
-        return {
+        result: Dict[str, Any] = {
             "ok": exit_code == 0,
             "stdout": stdout_str,
             "stderr": stderr_str,
             "exit_code": exit_code,
             "cwd": str(cwd_path),
         }
+        if session_id:
+            result["session_id"] = session_id
+        return result
+
+    def list_cursor_agent_sessions(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """列出本执行端上、指定工作目录下已持久化的 Cursor 会话（供「按描述找会话」用）。"""
+        if not _cursor_cli_available():
+            raise RuntimeErrorResponse(503, "Cursor CLI is not available on this executor")
+        cwd_input = str(payload.get("cwd") or "").strip()
+        limit = int(payload.get("limit") or 20)
+        limit = max(1, min(limit, 100))
+        cwd_path = self._resolve_workspace_path(cwd_input)
+        if not cwd_path.exists() or not cwd_path.is_dir():
+            raise RuntimeErrorResponse(404, f"Workspace path does not exist or is not a directory: {cwd_path}")
+        path = cwd_path / ".flops" / "cursor_sessions.jsonl"
+        sessions: List[Dict[str, Any]] = []
+        if path.is_file():
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            sessions.append(json.loads(line))
+                        except (json.JSONDecodeError, TypeError):
+                            continue
+            except OSError:
+                pass
+        # 按时间倒序（新在前），取 limit 条
+        sessions = sessions[-limit:][::-1]
+        return {"ok": True, "cwd": cwd_input or ".", "sessions": sessions}
 
     def prepare_chat_stream(
         self, payload: Dict[str, Any]
@@ -1865,6 +1959,8 @@ class RuntimeService:
             return self.detect_project_run_summary(arguments)
         if tool_name == "local_cursor_agent":
             return self.run_cursor_agent(arguments, task_context=task)
+        if tool_name == "local_cursor_agent_list_sessions":
+            return self.list_cursor_agent_sessions(arguments)
         raise RuntimeErrorResponse(400, f"Unknown local tool: {tool_name}")
 
     def _pull_and_execute_one_remote_task(self) -> None:
