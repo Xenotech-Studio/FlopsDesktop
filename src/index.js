@@ -2,12 +2,34 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Copy, RefreshCw } from "lucide-react";
+import { Copy, RefreshCw, ChevronDown, ChevronRight } from "lucide-react";
 import { markdownToYDocSnapshot } from "./flowdoc-editor-core/markdownToYDocSnapshot.js";
 import DocumentBlockEditor from "./flowdoc-editor-core/DocumentBlockEditor.jsx";
 import "./app.css";
 
 const DEFAULT_SERVER_URL = "http://flops.xenotech.studio/";
+
+/** 从模型 ID 推断供应商（用于 allowlist 分组折叠） */
+function getProviderFromModelId(modelId) {
+  if (!modelId || typeof modelId !== "string") return "其他";
+  const id = String(modelId).trim();
+  if (id.startsWith("openrouter/")) return "OpenRouter";
+  if (id.startsWith("minimax/")) return "MiniMax";
+  if (id.startsWith("dashscope/")) return "DashScope（Qwen 直连）";
+  if (id.startsWith("boundlessai/")) return "BoundlessAI";
+  return "其他";
+}
+const ALLOWLIST_PROVIDER_ORDER = ["OpenRouter", "MiniMax", "DashScope（Qwen 直连）", "BoundlessAI", "其他"];
+
+function groupModelsByProvider(allModels) {
+  const groups = {};
+  for (const [label, modelId] of Object.entries(allModels || {})) {
+    const p = getProviderFromModelId(modelId);
+    if (!groups[p]) groups[p] = [];
+    groups[p].push([label, modelId]);
+  }
+  return groups;
+}
 
 /** 执行端 capability 与友好名称（与 runtime 上报一致） */
 const EXECUTOR_CAPABILITY_LABELS = {
@@ -240,6 +262,13 @@ function App() {
   /** 设置页：当前勾选的模型 ID 列表（本地编辑态） */
   const [allowlistSelectedIds, setAllowlistSelectedIds] = useState([]);
   const [allowlistSaveError, setAllowlistSaveError] = useState("");
+  const [allowlistProvidersExpanded, setAllowlistProvidersExpanded] = useState(() => ({
+    OpenRouter: true,
+    MiniMax: true,
+    "DashScope（Qwen 直连）": true,
+    BoundlessAI: false,
+    "其他": true,
+  }));
   const [activeSettingsSection, setActiveSettingsSection] = useState("models");
   /** Executor 配置：默认工作区、允许工作区外路径 */
   const [executorConfigState, setExecutorConfigState] = useState(null);
@@ -2924,10 +2953,13 @@ function App() {
                       <p className="settings-section-desc">加载中…</p>
                     ) : (
                       <>
-                        <div className="allowlist-checkbox-list">
-                          {Object.entries(modelConfigForSettings.all_models || {}).map(([label, modelId]) => {
+                        {(() => {
+                          const allModels = modelConfigForSettings.all_models || {};
+                          const groups = groupModelsByProvider(allModels);
+                          const priceRefMap = modelConfigForSettings.model_price_reference || {};
+                          const renderRow = (label, modelId) => {
                             const checked = allowlistSelectedIds.includes(modelId);
-                            const priceRef = modelConfigForSettings.model_price_reference?.[modelId];
+                            const priceRef = priceRefMap[modelId];
                             const isFree = priceRef === 0;
                             const priceObj = typeof priceRef === "object" && priceRef != null ? priceRef : null;
                             return (
@@ -2993,8 +3025,35 @@ function App() {
                                 </span>
                               </label>
                             );
-                          })}
-                        </div>
+                          };
+                          return ALLOWLIST_PROVIDER_ORDER.map((provider) => {
+                            const entries = groups[provider];
+                            if (!entries || entries.length === 0) return null;
+                            const isExpanded = allowlistProvidersExpanded[provider] !== false;
+                            return (
+                              <div key={provider} className="allowlist-provider-section">
+                                <button
+                                  type="button"
+                                  className="allowlist-provider-header"
+                                  onClick={() =>
+                                    setAllowlistProvidersExpanded((prev) => ({ ...prev, [provider]: !prev[provider] }))
+                                  }
+                                >
+                                  <span className="allowlist-provider-chevron">
+                                    {isExpanded ? <ChevronDown size={18} /> : <ChevronRight size={18} />}
+                                  </span>
+                                  <span className="allowlist-provider-name">{provider}</span>
+                                  <span className="allowlist-provider-count">{entries.length}</span>
+                                </button>
+                                {isExpanded ? (
+                                  <div className="allowlist-checkbox-list allowlist-provider-body">
+                                    {entries.map(([label, modelId]) => renderRow(label, modelId))}
+                                  </div>
+                                ) : null}
+                              </div>
+                            );
+                          });
+                        })()}
                       </>
                     )}
                   </section>

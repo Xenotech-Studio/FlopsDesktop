@@ -294,6 +294,59 @@ input {
   cursor: pointer;
 }
 
+.allowlist-provider-section {
+  margin-top: 8px;
+  border: 1px solid #e5e5e5;
+  border-radius: 8px;
+  overflow: hidden;
+}
+.allowlist-provider-section:first-of-type {
+  margin-top: 4px;
+}
+.allowlist-provider-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 10px 12px;
+  font-size: 14px;
+  font-weight: 600;
+  color: #262626;
+  background: #fafafa;
+  border: none;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.15s ease;
+}
+.allowlist-provider-header:hover {
+  background: #f0f0f0;
+}
+.allowlist-provider-chevron {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #737373;
+}
+.allowlist-provider-name {
+  flex: 1;
+}
+.allowlist-provider-count {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: #737373;
+  background: #e5e5e5;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+.allowlist-provider-body {
+  border-top: 1px solid #e5e5e5;
+  margin-top: 0;
+  padding: 4px 0 4px 0;
+  max-height: 280px;
+  overflow-y: auto;
+}
 .allowlist-checkbox-list {
   display: flex;
   flex-direction: column;
