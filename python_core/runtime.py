@@ -1292,6 +1292,7 @@ class RuntimeService:
             "executor.command.exec",
             "executor.files.list",
             "executor.files.read",
+            "executor.files.write",
             "executor.project.run_summary",
         ]
         if _cursor_cli_available():
@@ -1528,7 +1529,7 @@ class RuntimeService:
         }
 
     def list_workspace_files(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        path_input = str(payload.get("path") or "").strip()
+        path_input = str(payload.get("path") or payload.get("file_path") or "").strip()
         max_depth = int(payload.get("max_depth") or 2)
         max_depth = max(0, min(max_depth, 6))
 
@@ -1563,12 +1564,79 @@ class RuntimeService:
 
         return {"ok": True, "base_path": str(base_path), "entries": entries[:1200]}
 
-    def read_workspace_text(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        path_input = str(payload.get("path") or "").strip()
+    def write_workspace_text(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        path_input = str(payload.get("path") or payload.get("file_path") or "").strip()
         if not path_input:
-            raise RuntimeErrorResponse(400, "path is required")
+            raise RuntimeErrorResponse(400, "path or file_path is required")
+        content = payload.get("content")
+        if content is None:
+            raise RuntimeErrorResponse(400, "content is required")
+        if not isinstance(content, str):
+            content = str(content)
+
+        target_path = self._resolve_workspace_path(path_input)
+        try:
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.write_text(content, encoding="utf-8")
+        except Exception as exc:
+            raise RuntimeErrorResponse(500, f"Failed to write file: {exc}") from exc
+
+        return {"ok": True, "path": str(target_path), "message": "File written."}
+
+    def edit_workspace_text(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        path_input = str(payload.get("path") or payload.get("file_path") or "").strip()
+        if not path_input:
+            raise RuntimeErrorResponse(400, "path or file_path is required")
+        old_text = payload.get("old_string") or payload.get("oldText")
+        if old_text is None:
+            raise RuntimeErrorResponse(400, "old_string or oldText is required")
+        if not isinstance(old_text, str):
+            old_text = str(old_text)
+        if "new_string" in payload:
+            new_text = payload["new_string"]
+        elif "newText" in payload:
+            new_text = payload["newText"]
+        else:
+            raise RuntimeErrorResponse(400, "new_string or newText is required")
+        if not isinstance(new_text, str):
+            new_text = str(new_text)
+
+        target_path = self._resolve_workspace_path(path_input)
+        if not target_path.exists():
+            raise RuntimeErrorResponse(404, "File does not exist")
+        if not target_path.is_file():
+            raise RuntimeErrorResponse(400, "Path is not a file")
+
+        try:
+            content = target_path.read_text(encoding="utf-8")
+        except Exception as exc:
+            raise RuntimeErrorResponse(500, f"Failed to read file: {exc}") from exc
+
+        if old_text not in content:
+            raise RuntimeErrorResponse(400, "old_string not found in file (exact match required)")
+
+        new_content = content.replace(old_text, new_text, 1)
+        try:
+            target_path.write_text(new_content, encoding="utf-8")
+        except Exception as exc:
+            raise RuntimeErrorResponse(500, f"Failed to write file: {exc}") from exc
+
+        return {"ok": True, "path": str(target_path), "message": "Edit applied."}
+
+    def read_workspace_text(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        path_input = str(payload.get("path") or payload.get("file_path") or "").strip()
+        if not path_input:
+            raise RuntimeErrorResponse(400, "path or file_path is required")
         max_bytes = int(payload.get("max_bytes") or 200000)
         max_bytes = max(1000, min(max_bytes, 500000))
+        offset_line = payload.get("offset")
+        limit_line = payload.get("limit")
+        if offset_line is not None:
+            offset_line = int(offset_line) if isinstance(offset_line, (int, float)) else 1
+            offset_line = max(1, offset_line)
+        if limit_line is not None:
+            limit_line = int(limit_line) if isinstance(limit_line, (int, float)) else 0
+            limit_line = max(0, min(limit_line, 10000))
 
         target_path = self._resolve_workspace_path(path_input)
         if not target_path.exists():
@@ -1581,11 +1649,20 @@ class RuntimeService:
         except Exception as exc:
             raise RuntimeErrorResponse(500, f"Failed to read file: {exc}") from exc
 
+        truncated = target_path.stat().st_size > max_bytes
+        if offset_line is not None or (limit_line is not None and limit_line > 0):
+            lines = content.splitlines()
+            start = (offset_line - 1) if offset_line is not None else 0
+            end = (start + limit_line) if limit_line and limit_line > 0 else len(lines)
+            content = "\n".join(lines[start:end])
+            if end < len(lines):
+                content += f"\n\n[Use offset={end + 1} to continue.]"
+
         return {
             "ok": True,
             "path": str(target_path),
             "content": content,
-            "truncated": target_path.stat().st_size > max_bytes,
+            "truncated": truncated,
         }
 
     def detect_project_run_summary(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -1910,6 +1987,7 @@ class RuntimeService:
             "executor.command.exec",
             "executor.files.list",
             "executor.files.read",
+            "executor.files.write",
             "executor.project.run_summary",
         ]
         if _cursor_cli_available():
@@ -1955,6 +2033,10 @@ class RuntimeService:
             return self.list_workspace_files(arguments)
         if tool_name == "local_read_file":
             return self.read_workspace_text(arguments)
+        if tool_name == "local_write_file":
+            return self.write_workspace_text(arguments)
+        if tool_name == "local_edit_file":
+            return self.edit_workspace_text(arguments)
         if tool_name == "local_detect_run_summary":
             return self.detect_project_run_summary(arguments)
         if tool_name == "local_cursor_agent":
