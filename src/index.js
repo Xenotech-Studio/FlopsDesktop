@@ -1173,9 +1173,17 @@ function App() {
         syncBlocks();
       };
 
+      const findLastToolBlockByIndex = (index) => {
+        for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
+          if (localAssistantBlocks[i].type === "tool" && localAssistantBlocks[i].index === index) return i;
+        }
+        return -1;
+      };
+
       const upsertToolBlockByIndex = (idx, name, patch) => {
-        const i = localAssistantBlocks.findIndex((b) => b.type === "tool" && b.index === idx);
-        if (i >= 0) {
+        const i = findLastToolBlockByIndex(idx);
+        const existingCompleted = i >= 0 && localAssistantBlocks[i].status === "completed";
+        if (i >= 0 && !existingCompleted) {
           localAssistantBlocks[i] = { ...localAssistantBlocks[i], ...patch };
         } else {
           localAssistantBlocks = [
@@ -1224,7 +1232,7 @@ function App() {
             }
             if (eventPayload.type === "tool_call_delta") {
               const idx = eventPayload.index ?? 0;
-              const i = localAssistantBlocks.findIndex((b) => b.type === "tool" && b.index === idx);
+              const i = findLastToolBlockByIndex(idx);
               if (i >= 0) {
                 localAssistantBlocks[i] = { ...localAssistantBlocks[i], arguments: (localAssistantBlocks[i].arguments || "") + (eventPayload.arguments_delta || "") };
                 syncBlocks();
@@ -1236,7 +1244,7 @@ function App() {
             }
             if (eventPayload.type === "tool_call_executing") {
               const idx = eventPayload.index ?? 0;
-              const i = localAssistantBlocks.findIndex((b) => b.type === "tool" && b.index === idx);
+              const i = findLastToolBlockByIndex(idx);
               if (i >= 0) {
                 localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: "running" };
                 setStreamStatus("tool_running");
@@ -1245,7 +1253,7 @@ function App() {
             }
             if (eventPayload.type === "tool_call_done") {
               const idx = eventPayload.index ?? 0;
-              const i = localAssistantBlocks.findIndex((b) => b.type === "tool" && b.index === idx);
+              const i = findLastToolBlockByIndex(idx);
               if (i >= 0) {
                 localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: "completed" };
                 setStreamStatus("tool_result");
@@ -1305,10 +1313,29 @@ function App() {
                 cwd: eventPayload.cwd || "",
               });
             }
+            if (eventPayload.type === "tool_result_chunk") {
+              const idx = eventPayload.index ?? 0;
+              const stdoutAppend = eventPayload.stdout_append;
+              const setObj = eventPayload.set;
+              const i = findLastToolBlockByIndex(idx);
+              if (i >= 0) {
+                let result = localAssistantBlocks[i].result && typeof localAssistantBlocks[i].result === "object"
+                  ? { ...localAssistantBlocks[i].result }
+                  : {};
+                if (typeof stdoutAppend === "string") {
+                  result.stdout = (result.stdout || "") + stdoutAppend;
+                }
+                if (setObj != null && typeof setObj === "object") {
+                  result = { ...result, ...setObj };
+                }
+                localAssistantBlocks[i] = { ...localAssistantBlocks[i], result };
+                syncBlocks();
+              }
+            }
             if (eventPayload.type === "tool_result") {
               setStreamStatus("tool_result");
               if (typeof eventPayload.index === "number") {
-                const i = localAssistantBlocks.findIndex((b) => b.type === "tool" && b.index === eventPayload.index);
+                const i = findLastToolBlockByIndex(eventPayload.index);
                 if (i >= 0) {
                   localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: "completed", result: eventPayload.result };
                   syncBlocks();
@@ -1491,9 +1518,17 @@ function App() {
         syncBlocks();
       };
 
+      const findLastToolBlockByIndex = (index) => {
+        for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
+          if (localAssistantBlocks[i].type === "tool" && localAssistantBlocks[i].index === index) return i;
+        }
+        return -1;
+      };
+
       const upsertToolBlockByIndex = (idx, name, patch) => {
-        const i = localAssistantBlocks.findIndex((b) => b.type === "tool" && b.index === idx);
-        if (i >= 0) {
+        const i = findLastToolBlockByIndex(idx);
+        const existingCompleted = i >= 0 && localAssistantBlocks[i].status === "completed";
+        if (i >= 0 && !existingCompleted) {
           localAssistantBlocks[i] = { ...localAssistantBlocks[i], ...patch };
         } else {
           localAssistantBlocks = [
@@ -1523,7 +1558,7 @@ function App() {
             }
             if (eventPayload.type === "tool_call_delta") {
               const idx = eventPayload.index ?? 0;
-              const i = localAssistantBlocks.findIndex((b) => b.type === "tool" && b.index === idx);
+              const i = findLastToolBlockByIndex(idx);
               if (i >= 0) {
                 localAssistantBlocks[i] = { ...localAssistantBlocks[i], arguments: (localAssistantBlocks[i].arguments || "") + (eventPayload.arguments_delta || "") };
                 syncBlocks();
@@ -1535,7 +1570,7 @@ function App() {
             }
             if (eventPayload.type === "tool_call_executing") {
               const idx = eventPayload.index ?? 0;
-              const i = localAssistantBlocks.findIndex((b) => b.type === "tool" && b.index === idx);
+              const i = findLastToolBlockByIndex(idx);
               if (i >= 0) {
                 localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: "running" };
                 setStreamStatus("tool_running");
@@ -1544,7 +1579,7 @@ function App() {
             }
             if (eventPayload.type === "tool_call_done") {
               const idx = eventPayload.index ?? 0;
-              const i = localAssistantBlocks.findIndex((b) => b.type === "tool" && b.index === idx);
+              const i = findLastToolBlockByIndex(idx);
               if (i >= 0) {
                 localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: "completed" };
                 setStreamStatus("tool_result");
@@ -1597,10 +1632,29 @@ function App() {
                 cwd: eventPayload.cwd || "",
               });
             }
+            if (eventPayload.type === "tool_result_chunk") {
+              const idx = eventPayload.index ?? 0;
+              const stdoutAppend = eventPayload.stdout_append;
+              const setObj = eventPayload.set;
+              const i = findLastToolBlockByIndex(idx);
+              if (i >= 0) {
+                let result = localAssistantBlocks[i].result && typeof localAssistantBlocks[i].result === "object"
+                  ? { ...localAssistantBlocks[i].result }
+                  : {};
+                if (typeof stdoutAppend === "string") {
+                  result.stdout = (result.stdout || "") + stdoutAppend;
+                }
+                if (setObj != null && typeof setObj === "object") {
+                  result = { ...result, ...setObj };
+                }
+                localAssistantBlocks[i] = { ...localAssistantBlocks[i], result };
+                syncBlocks();
+              }
+            }
             if (eventPayload.type === "tool_result") {
               setStreamStatus("tool_result");
               if (typeof eventPayload.index === "number") {
-                const i = localAssistantBlocks.findIndex((b) => b.type === "tool" && b.index === eventPayload.index);
+                const i = findLastToolBlockByIndex(eventPayload.index);
                 if (i >= 0) {
                   localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: "completed", result: eventPayload.result };
                   syncBlocks();
