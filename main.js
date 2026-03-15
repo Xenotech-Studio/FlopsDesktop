@@ -910,6 +910,7 @@ async function startPythonRuntime(options = {}) {
     stdio: background ? "ignore" : ["ignore", "pipe", "pipe"],
     detached: process.platform !== "win32" || background,
     ...(process.platform === "win32" && { windowsHide: true }),
+    env: { ...process.env, FLOPDESKTOP_CORE_VERSION: app.getVersion() },
   });
 
   if (background) {

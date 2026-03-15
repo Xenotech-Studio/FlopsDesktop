@@ -1297,7 +1297,7 @@ class RuntimeService:
         ]
         if _cursor_cli_available():
             capabilities.append("executor.cursor.agent")
-        return {
+        out = {
             "ok": True,
             "runtime_up": True,
             "device": device,
@@ -1305,6 +1305,11 @@ class RuntimeService:
             "executor": state,
             "executor_capabilities": capabilities,
         }
+        # 核心进程版本号，由启动方（如桌面端）通过环境变量注入，便于与软件本体版本对比
+        core_version = os.environ.get("FLOPDESKTOP_CORE_VERSION", "").strip() or None
+        if core_version is not None:
+            out["core_version"] = core_version
+        return out
 
     def set_executor_offline(self) -> Dict[str, Any]:
         session = self.store.load()

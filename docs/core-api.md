@@ -37,7 +37,7 @@
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | /v1/runtime/info | 获取运行时状态（是否已连接服务器、执行器是否已注册等） |
+| GET | /v1/runtime/info | 获取运行时状态（是否已连接服务器、执行器是否已注册等）。响应可包含 `core_version`（字符串，可选）：当前 Core 进程版本号，由启动方注入，便于与桌面端本体版本对比。 |
 | POST | /v1/executor/offline | 上报本机执行器离线 |
 | POST | /v1/runtime/shutdown | 请求 Core 关闭自身 |
 

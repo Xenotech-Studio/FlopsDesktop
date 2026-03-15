@@ -3010,6 +3010,7 @@ function App() {
                 </div>
                 <div className="conversation-meta">
                   Core Service: {runtimeUp ? "running" : "stopped"}
+                  {runtimeInfo?.core_version ? ` · 版本 ${runtimeInfo.core_version}` : null}
                 </div>
               </div>
               {Array.isArray(runtimeInfo?.executor_capabilities) && runtimeInfo.executor_capabilities.length > 0 ? (
