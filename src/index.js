@@ -2884,9 +2884,19 @@ function App() {
                     {loading ? (
                       <div className="assistant-bubble-wrap">
                         <div className="bubble assistant-bubble">
-                          <span className="bubble-role">Flops (streaming)</span>
-                          {streamStatus === "checking_tools" ? "Checking tools..." : null}
-                          {streamStatus === "tool_running" ? "Running local tools..." : null}
+                          <span className="bubble-role">
+                            Flops (
+                            {streamStatus === "thinking"
+                              ? "thinking"
+                              : streamStatus === "checking_tools"
+                                ? "checking tools"
+                                : streamStatus === "tool_running" || streamStatus === "tool_result"
+                                  ? "calling tools"
+                                  : streamStatus === "awaiting_safety_confirmation"
+                                    ? "awaiting confirmation"
+                                    : "talking"}
+                            )
+                          </span>
                           {(() => {
                             // 只取其一：currentAssistantBlocks 已含累积文本，不要再并上 streamingText 否则会重复显示
                             const streamBlocks =
