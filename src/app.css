@@ -988,6 +988,53 @@ input {
   background: #096709;
 }
 
+.version-item-changelog {
+  flex-basis: 100%;
+  width: 100%;
+  margin-top: 2px;
+  padding-top: 0;
+  border-top: none;
+  box-sizing: border-box;
+}
+
+.version-changelog-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  margin: 0;
+  min-height: 22px;
+  border: none;
+  background: none;
+  cursor: pointer;
+  font-size: 12px;
+  color: #666;
+}
+
+.version-changelog-chevron {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #737373;
+}
+
+.version-changelog-toggle:hover {
+  color: #444;
+}
+
+.version-item-changelog .changelog-changes {
+  margin: 2px 0 0 4px;
+  padding-left: 16px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #444;
+}
+
+.version-item-changelog .changelog-change-item {
+  margin-bottom: 1px;
+}
+
 .version-history-section {
   margin-top: 20px;
   border-top: 1px solid #e5e5e5;
@@ -1099,11 +1146,12 @@ input {
 
 .version-history-item {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  padding: 10px 14px;
+  padding: 8px 14px;
   background: #fafafa;
-  gap: 12px;
+  gap: 6px;
 }
 
 .version-history-item.is-current {
@@ -2278,4 +2326,82 @@ input {
   font-size: 11px;
   padding: 2px 8px;
   cursor: pointer;
+}
+
+.welcome-dialog-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  box-sizing: border-box;
+}
+
+.welcome-dialog-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.4);
+}
+
+.welcome-dialog-card {
+  position: relative;
+  width: 100%;
+  max-width: 420px;
+  max-height: 85vh;
+  overflow: auto;
+  background: #ffffff;
+  border-radius: 12px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.2);
+  padding: 20px 24px;
+}
+
+.welcome-dialog-title {
+  font-size: 18px;
+  font-weight: 600;
+  margin: 0 0 10px 0;
+  color: #111;
+}
+
+.welcome-dialog-message {
+  font-size: 14px;
+  color: #444;
+  margin: 0 0 16px 0;
+  line-height: 1.5;
+}
+
+.welcome-dialog-changelog {
+  margin-bottom: 20px;
+  padding: 12px 0 0 0;
+  border-top: 1px solid #eee;
+}
+
+.welcome-dialog-changelog-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #333;
+  margin-bottom: 8px;
+}
+
+.welcome-dialog-card .changelog-changes {
+  margin: 0 0 0 4px;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: #444;
+}
+
+.welcome-dialog-card .changelog-change-item {
+  margin-bottom: 4px;
+}
+
+.welcome-dialog-actions {
+  display: flex;
+  justify-content: center;
+  gap: 10px;
+}
+
+.welcome-dialog-btn {
+  min-width: 80px;
 }

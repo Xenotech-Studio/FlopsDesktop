@@ -6,8 +6,24 @@ import { Copy, RefreshCw, ChevronDown, ChevronRight } from "lucide-react";
 import { markdownToYDocSnapshot } from "./flowdoc-editor-core/markdownToYDocSnapshot.js";
 import DocumentBlockEditor from "./flowdoc-editor-core/DocumentBlockEditor.jsx";
 import "./app.css";
+import changelogData from "./changelog.json";
 
 const DEFAULT_SERVER_URL = "http://flops.xenotech.studio/";
+const LAST_LAUNCHED_VERSION_KEY = "flops-desktop-last-launched-version";
+
+/** 比较版本号 a、b（x.y.z），返回 1 表示 a > b，-1 表示 a < b，0 表示相等 */
+function compareVersions(a, b) {
+  const parts = (v) => String(v || "").split(".").map((n) => parseInt(n, 10) || 0);
+  const pa = parts(a);
+  const pb = parts(b);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const na = pa[i] ?? 0;
+    const nb = pb[i] ?? 0;
+    if (na > nb) return 1;
+    if (na < nb) return -1;
+  }
+  return 0;
+}
 
 /** 从模型 ID 推断供应商（用于 allowlist 分组折叠） */
 function getProviderFromModelId(modelId) {
@@ -289,6 +305,14 @@ function App() {
   const [downloadingVersion, setDownloadingVersion] = useState("");
   const [downloadingPercent, setDownloadingPercent] = useState(0);
   const [versionHistoryExpanded, setVersionHistoryExpanded] = useState(false);
+  /** 展开更新说明的版本号，null 表示都折叠 */
+  const [expandedChangelogVersion, setExpandedChangelogVersion] = useState(null);
+  /** 欢迎弹窗：检测到版本变化（升级/降级）时展示；或从历史版本双击更新说明打开 */
+  const [welcomeDialogOpen, setWelcomeDialogOpen] = useState(false);
+  const [welcomeDialogKind, setWelcomeDialogKind] = useState("upgrade"); // 'upgrade' | 'downgrade'
+  const [welcomeDialogPrevVersion, setWelcomeDialogPrevVersion] = useState("");
+  const [welcomeDialogDisplayVersion, setWelcomeDialogDisplayVersion] = useState(""); // 弹窗中展示的版本（changelog）
+  const [welcomeDialogFromDoubleClick, setWelcomeDialogFromDoubleClick] = useState(false);
   const currentStreamAbortRef = useRef(null);
   const manualStopRef = useRef(false);
   const attachmentInputRef = useRef(null);
@@ -362,6 +386,16 @@ function App() {
     }
     return false;
   }, [runtimeInfo]);
+
+  const changelogByVersion = useMemo(() => {
+    const map = {};
+    if (Array.isArray(changelogData)) {
+      for (const entry of changelogData) {
+        if (entry && entry.version) map[String(entry.version)] = entry;
+      }
+    }
+    return map;
+  }, [changelogData]);
 
   useEffect(() => {
     function handleDocumentPointerDown(event) {
@@ -962,6 +996,26 @@ function App() {
     if (!coreApi || typeof coreApi.getAppVersion !== "function") return;
     coreApi.getAppVersion().then((v) => setAppVersion(String(v || ""))).catch(() => {});
   }, [coreApi]);
+
+  useEffect(() => {
+    if (!appVersion) return;
+    try {
+      const last = (typeof localStorage !== "undefined" && localStorage.getItem(LAST_LAUNCHED_VERSION_KEY)) || "";
+      if (last !== appVersion) {
+        const cmp = last ? compareVersions(last, appVersion) : -1; // 无上次记录视为「首次」，按升级展示欢迎 + changelog
+        setWelcomeDialogPrevVersion(last || "");
+        setWelcomeDialogKind(cmp > 0 ? "downgrade" : "upgrade");
+        setWelcomeDialogDisplayVersion(appVersion);
+        setWelcomeDialogFromDoubleClick(false);
+        setWelcomeDialogOpen(true);
+      }
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(LAST_LAUNCHED_VERSION_KEY, appVersion);
+      }
+    } catch (_e) {
+      /* ignore */
+    }
+  }, [appVersion]);
 
   useEffect(() => {
     if (!coreApi?.onUpdateAvailable || typeof coreApi.onUpdateAvailable !== "function") return;
@@ -3432,53 +3486,153 @@ function App() {
                         <p className="error-message settings-error">{versionHistoryError}</p>
                       ) : null}
                       {versionHistoryExpanded ? (
-                        versionHistoryLoading && versionHistory.length === 0 ? (
-                          <p className="settings-section-desc">加载中…</p>
-                        ) : versionHistory.length > 0 ? (
                         <div className="version-history-list">
-                          {versionHistory.map((rel) => {
-                            const isCurrent = rel.version === appVersion;
-                            const isDownloading = downloadingVersion === rel.version;
-                            return (
-                              <div
-                                key={`${rel.version}-${rel.platform}`}
-                                className={`version-history-item${isCurrent ? " is-current" : ""}`}
-                              >
-                                <div className="version-history-item-info">
-                                  <span className="version-history-version">
-                                    v{rel.version}
-                                    {isCurrent ? <span className="version-history-current-badge">当前</span> : null}
+                          {/* 当前版本卡片（始终展示，默认折叠更新说明） */}
+                          <div className="version-history-item is-current">
+                            <div className="version-history-item-info">
+                              <span className="version-history-version">
+                                v{appVersion}
+                                <span className="version-history-current-badge">当前</span>
+                              </span>
+                              <span className="version-history-meta">当前安装的版本</span>
+                            </div>
+                            <div className="version-history-item-actions" />
+                            {changelogByVersion[appVersion] ? (
+                              <div className="version-item-changelog">
+                                <button
+                                  type="button"
+                                  className="version-changelog-toggle"
+                                  onClick={() =>
+                                    setExpandedChangelogVersion((prev) => (prev === appVersion ? null : appVersion))
+                                  }
+                                  title={expandedChangelogVersion === appVersion ? "点击收起" : "点击展开"}
+                                >
+                                  <span className="version-changelog-chevron">
+                                    {expandedChangelogVersion === appVersion ? (
+                                      <ChevronDown size={16} />
+                                    ) : (
+                                      <ChevronRight size={16} />
+                                    )}
                                   </span>
-                                  <span className="version-history-meta">
-                                    {rel.platform_label || rel.platform}
-                                    {rel.uploaded_at ? ` · ${rel.uploaded_at.slice(0, 10)}` : ""}
-                                    {rel.size ? ` · ${(rel.size / 1024 / 1024).toFixed(1)} MB` : ""}
-                                  </span>
-                                </div>
-                                <div className="version-history-item-actions">
-                                  {isDownloading ? (
-                                    <span className="version-history-downloading">
-                                      下载中 {downloadingPercent}%
-                                    </span>
-                                  ) : isCurrent ? null : (
-                                    <button
-                                      type="button"
-                                      className="version-history-install-btn"
-                                      onClick={() => handleDownloadVersion(rel.version, rel.filename)}
-                                      disabled={!!downloadingVersion}
-                                      title={`下载并安装 v${rel.version}`}
-                                    >
-                                      安装此版本
-                                    </button>
-                                  )}
-                                </div>
+                                  更新说明
+                                </button>
+                                {expandedChangelogVersion === appVersion ? (
+                                  <ul
+                                    className="changelog-changes"
+                                    onDoubleClick={() => {
+                                      setWelcomeDialogDisplayVersion(appVersion);
+                                      setWelcomeDialogFromDoubleClick(true);
+                                      setWelcomeDialogOpen(true);
+                                    }}
+                                    title="双击弹出更新说明弹窗"
+                                  >
+                                    {(changelogByVersion[appVersion].changes || []).map((line, i) => (
+                                      <li key={i} className="changelog-change-item">
+                                        {line}
+                                      </li>
+                                    ))}
+                                  </ul>
+                                ) : null}
                               </div>
-                            );
-                          })}
+                            ) : null}
+                          </div>
+                          {versionHistoryLoading && versionHistory.length === 0 ? (
+                            <p className="settings-section-desc">加载中…</p>
+                          ) : null}
+                          {!versionHistoryLoading && versionHistory.length > 0
+                            ? versionHistory
+                                .filter((rel) => rel.version !== appVersion)
+                                .map((rel) => {
+                                  const isCurrent = false;
+                                const isDownloading = downloadingVersion === rel.version;
+                                const entry = changelogByVersion[rel.version];
+                                return (
+                                  <div
+                                    key={`${rel.version}-${rel.platform}`}
+                                    className={`version-history-item${isCurrent ? " is-current" : ""}`}
+                                  >
+                                    <div className="version-history-item-info">
+                                      <span className="version-history-version">
+                                        v{rel.version}
+                                        {isCurrent ? (
+                                          <span className="version-history-current-badge">当前</span>
+                                        ) : null}
+                                      </span>
+                                      <span className="version-history-meta">
+                                        {rel.platform_label || rel.platform}
+                                        {rel.uploaded_at ? ` · ${rel.uploaded_at.slice(0, 10)}` : ""}
+                                        {rel.size ? ` · ${(rel.size / 1024 / 1024).toFixed(1)} MB` : ""}
+                                      </span>
+                                    </div>
+                                    <div className="version-history-item-actions">
+                                      {isDownloading ? (
+                                        <span className="version-history-downloading">
+                                          下载中 {downloadingPercent}%
+                                        </span>
+                                      ) : isCurrent ? null : (
+                                        <button
+                                          type="button"
+                                          className="version-history-install-btn"
+                                          onClick={() =>
+                                            handleDownloadVersion(rel.version, rel.filename)
+                                          }
+                                          disabled={!!downloadingVersion}
+                                          title={`下载并安装 v${rel.version}`}
+                                        >
+                                          安装此版本
+                                        </button>
+                                      )}
+                                    </div>
+                                    {entry ? (
+                                      <div className="version-item-changelog">
+                                        <button
+                                          type="button"
+                                          className="version-changelog-toggle"
+                                          onClick={() =>
+                                            setExpandedChangelogVersion((prev) =>
+                                              prev === rel.version ? null : rel.version,
+                                            )
+                                          }
+                                          title={
+                                            expandedChangelogVersion === rel.version ? "点击收起" : "点击展开"
+                                          }
+                                        >
+                                          <span className="version-changelog-chevron">
+                                            {expandedChangelogVersion === rel.version ? (
+                                              <ChevronDown size={16} />
+                                            ) : (
+                                              <ChevronRight size={16} />
+                                            )}
+                                          </span>
+                                          更新说明
+                                        </button>
+                                        {expandedChangelogVersion === rel.version ? (
+                                          <ul
+                                            className="changelog-changes"
+                                            onDoubleClick={() => {
+                                              setWelcomeDialogDisplayVersion(rel.version);
+                                              setWelcomeDialogFromDoubleClick(true);
+                                              setWelcomeDialogOpen(true);
+                                            }}
+                                            title="双击弹出更新说明弹窗"
+                                          >
+                                            {(entry.changes || []).map((line, i) => (
+                                              <li key={i} className="changelog-change-item">
+                                                {line}
+                                              </li>
+                                            ))}
+                                          </ul>
+                                        ) : null}
+                                      </div>
+                                    ) : null}
+                                  </div>
+                                );
+                              })
+                            : null}
+                          {!versionHistoryLoading && versionHistory.length === 0 ? (
+                            <p className="settings-section-desc">暂无已发布版本。</p>
+                          ) : null}
                         </div>
-                        ) : (
-                          <p className="settings-section-desc">暂无已发布版本。</p>
-                        )
                       ) : null}
                     </div>
                   </section>
@@ -3489,6 +3643,59 @@ function App() {
           ) : null}
         </div>
       </div>
+      {welcomeDialogOpen ? (
+        <div
+          className="welcome-dialog-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="welcome-dialog-title"
+        >
+          <div className="welcome-dialog-backdrop" onClick={() => setWelcomeDialogOpen(false)} />
+          <div className="welcome-dialog-card">
+            <h2 id="welcome-dialog-title" className="welcome-dialog-title">
+              {welcomeDialogKind === "upgrade"
+                ? welcomeDialogPrevVersion
+                  ? "欢迎使用 Flops 新版本 !"
+                  : "欢迎使用 Flops !"
+                : "版本已切换"}
+            </h2>
+            <p className="welcome-dialog-message">
+              {welcomeDialogFromDoubleClick
+                ? `Flops Desktop v${welcomeDialogDisplayVersion || appVersion}`
+                : welcomeDialogKind === "upgrade"
+                  ? welcomeDialogPrevVersion
+                    ? `已从 v${welcomeDialogPrevVersion} 升级至 v${appVersion}`
+                    : `Flops Desktop v${appVersion}`
+                  : `当前运行版本为 v${appVersion}（上次为 v${welcomeDialogPrevVersion}）`}
+            </p>
+            {(changelogByVersion[welcomeDialogDisplayVersion || appVersion] ||
+              (welcomeDialogKind === "upgrade" && changelogByVersion[appVersion])) ? (
+              <div className="welcome-dialog-changelog">
+                <div className="welcome-dialog-changelog-title">
+                  What&apos;s new in {welcomeDialogDisplayVersion || appVersion}
+                </div>
+                <ul className="changelog-changes">
+                  {((changelogByVersion[welcomeDialogDisplayVersion || appVersion] || changelogByVersion[appVersion])
+                    ?.changes || []).map((line, i) => (
+                    <li key={i} className="changelog-change-item">
+                      {line}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+            <div className="welcome-dialog-actions">
+              <button
+                type="button"
+                className="btn btn-primary welcome-dialog-btn"
+                onClick={() => setWelcomeDialogOpen(false)}
+              >
+                确定
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
