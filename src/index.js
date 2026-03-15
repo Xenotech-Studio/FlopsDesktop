@@ -1173,6 +1173,19 @@ function App() {
         syncBlocks();
       };
 
+      const upsertToolBlockByIndex = (idx, name, patch) => {
+        const i = localAssistantBlocks.findIndex((b) => b.type === "tool" && b.index === idx);
+        if (i >= 0) {
+          localAssistantBlocks[i] = { ...localAssistantBlocks[i], ...patch };
+        } else {
+          localAssistantBlocks = [
+            ...localAssistantBlocks,
+            { type: "tool", index: idx, tool_name: name || "", status: "pending", arguments: "", result: null, ...patch },
+          ];
+        }
+        syncBlocks();
+      };
+
       await withTimeout(
         streamChatMessage(
           {
@@ -1205,13 +1218,55 @@ function App() {
             if (eventPayload.type === "checking_tools") {
               setStreamStatus("checking_tools");
             }
+            if (eventPayload.type === "tool_call_start") {
+              const idx = eventPayload.index ?? 0;
+              upsertToolBlockByIndex(idx, eventPayload.name, { tool_name: eventPayload.name || "", status: "pending", arguments: "", streaming_content: "" });
+            }
+            if (eventPayload.type === "tool_call_delta") {
+              const idx = eventPayload.index ?? 0;
+              const i = localAssistantBlocks.findIndex((b) => b.type === "tool" && b.index === idx);
+              if (i >= 0) {
+                localAssistantBlocks[i] = { ...localAssistantBlocks[i], arguments: (localAssistantBlocks[i].arguments || "") + (eventPayload.arguments_delta || "") };
+                syncBlocks();
+              }
+            }
+            if (eventPayload.type === "tool_call_ready") {
+              const idx = eventPayload.index ?? 0;
+              upsertToolBlockByIndex(idx, eventPayload.name, { tool_name: eventPayload.name || "", arguments: eventPayload.arguments ?? "{}", status: "waiting" });
+            }
+            if (eventPayload.type === "tool_call_executing") {
+              const idx = eventPayload.index ?? 0;
+              const i = localAssistantBlocks.findIndex((b) => b.type === "tool" && b.index === idx);
+              if (i >= 0) {
+                localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: "running" };
+                setStreamStatus("tool_running");
+                syncBlocks();
+              }
+            }
+            if (eventPayload.type === "tool_call_done") {
+              const idx = eventPayload.index ?? 0;
+              const i = localAssistantBlocks.findIndex((b) => b.type === "tool" && b.index === idx);
+              if (i >= 0) {
+                localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: "completed" };
+                setStreamStatus("tool_result");
+                syncBlocks();
+              }
+            }
             if (eventPayload.type === "tool_start") {
               setStreamStatus("tool_running");
-              upsertToolBlock(eventPayload.tool_name, {
-                status: "running",
-                arguments: eventPayload.arguments ?? "",
-                streaming_content: "",
-              });
+              if (typeof eventPayload.index === "number") {
+                upsertToolBlockByIndex(eventPayload.index, eventPayload.tool_name, {
+                  status: "running",
+                  arguments: eventPayload.arguments ?? "",
+                  streaming_content: "",
+                });
+              } else {
+                upsertToolBlock(eventPayload.tool_name, {
+                  status: "running",
+                  arguments: eventPayload.arguments ?? "",
+                  streaming_content: "",
+                });
+              }
             }
             if (eventPayload.type === "tool_stream") {
               const chunk = typeof eventPayload.chunk === "string" ? eventPayload.chunk : "";
@@ -1252,10 +1307,15 @@ function App() {
             }
             if (eventPayload.type === "tool_result") {
               setStreamStatus("tool_result");
-              upsertToolBlock(eventPayload.tool_name, {
-                status: "completed",
-                result: eventPayload.result,
-              });
+              if (typeof eventPayload.index === "number") {
+                const i = localAssistantBlocks.findIndex((b) => b.type === "tool" && b.index === eventPayload.index);
+                if (i >= 0) {
+                  localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: "completed", result: eventPayload.result };
+                  syncBlocks();
+                }
+              } else {
+                upsertToolBlock(eventPayload.tool_name, { status: "completed", result: eventPayload.result });
+              }
               if (eventPayload.tool_name === "stop_doc_recording") {
                 const docId = eventPayload.result?.doc_id;
                 const startIdx = localAssistantBlocks.findIndex(
@@ -1431,6 +1491,19 @@ function App() {
         syncBlocks();
       };
 
+      const upsertToolBlockByIndex = (idx, name, patch) => {
+        const i = localAssistantBlocks.findIndex((b) => b.type === "tool" && b.index === idx);
+        if (i >= 0) {
+          localAssistantBlocks[i] = { ...localAssistantBlocks[i], ...patch };
+        } else {
+          localAssistantBlocks = [
+            ...localAssistantBlocks,
+            { type: "tool", index: idx, tool_name: name || "", status: "pending", arguments: "", result: null, ...patch },
+          ];
+        }
+        syncBlocks();
+      };
+
       await withTimeout(
         streamChatMessage(
           { conversation_id: conversationId, regenerate: true, after_user_index: afterUserIndex },
@@ -1444,13 +1517,55 @@ function App() {
             if (eventPayload.type === "checking_tools") {
               setStreamStatus("checking_tools");
             }
+            if (eventPayload.type === "tool_call_start") {
+              const idx = eventPayload.index ?? 0;
+              upsertToolBlockByIndex(idx, eventPayload.name, { tool_name: eventPayload.name || "", status: "pending", arguments: "", streaming_content: "" });
+            }
+            if (eventPayload.type === "tool_call_delta") {
+              const idx = eventPayload.index ?? 0;
+              const i = localAssistantBlocks.findIndex((b) => b.type === "tool" && b.index === idx);
+              if (i >= 0) {
+                localAssistantBlocks[i] = { ...localAssistantBlocks[i], arguments: (localAssistantBlocks[i].arguments || "") + (eventPayload.arguments_delta || "") };
+                syncBlocks();
+              }
+            }
+            if (eventPayload.type === "tool_call_ready") {
+              const idx = eventPayload.index ?? 0;
+              upsertToolBlockByIndex(idx, eventPayload.name, { tool_name: eventPayload.name || "", arguments: eventPayload.arguments ?? "{}", status: "waiting" });
+            }
+            if (eventPayload.type === "tool_call_executing") {
+              const idx = eventPayload.index ?? 0;
+              const i = localAssistantBlocks.findIndex((b) => b.type === "tool" && b.index === idx);
+              if (i >= 0) {
+                localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: "running" };
+                setStreamStatus("tool_running");
+                syncBlocks();
+              }
+            }
+            if (eventPayload.type === "tool_call_done") {
+              const idx = eventPayload.index ?? 0;
+              const i = localAssistantBlocks.findIndex((b) => b.type === "tool" && b.index === idx);
+              if (i >= 0) {
+                localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: "completed" };
+                setStreamStatus("tool_result");
+                syncBlocks();
+              }
+            }
             if (eventPayload.type === "tool_start") {
               setStreamStatus("tool_running");
-              upsertToolBlock(eventPayload.tool_name, {
-                status: "running",
-                arguments: eventPayload.arguments ?? "",
-                streaming_content: "",
-              });
+              if (typeof eventPayload.index === "number") {
+                upsertToolBlockByIndex(eventPayload.index, eventPayload.tool_name, {
+                  status: "running",
+                  arguments: eventPayload.arguments ?? "",
+                  streaming_content: "",
+                });
+              } else {
+                upsertToolBlock(eventPayload.tool_name, {
+                  status: "running",
+                  arguments: eventPayload.arguments ?? "",
+                  streaming_content: "",
+                });
+              }
             }
             if (eventPayload.type === "tool_stream") {
               const chunk = typeof eventPayload.chunk === "string" ? eventPayload.chunk : "";
@@ -1484,10 +1599,15 @@ function App() {
             }
             if (eventPayload.type === "tool_result") {
               setStreamStatus("tool_result");
-              upsertToolBlock(eventPayload.tool_name, {
-                status: "completed",
-                result: eventPayload.result,
-              });
+              if (typeof eventPayload.index === "number") {
+                const i = localAssistantBlocks.findIndex((b) => b.type === "tool" && b.index === eventPayload.index);
+                if (i >= 0) {
+                  localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: "completed", result: eventPayload.result };
+                  syncBlocks();
+                }
+              } else {
+                upsertToolBlock(eventPayload.tool_name, { status: "completed", result: eventPayload.result });
+              }
               if (eventPayload.tool_name === "stop_doc_recording") {
                 const docId = eventPayload.result?.doc_id;
                 const startIdx = localAssistantBlocks.findIndex(
@@ -1967,7 +2087,7 @@ function App() {
         <div key={key} className="tool-card">
           <div className="tool-card-header">
             <span>Cursor Agent</span>
-            <span className="tool-card-badge">{block.status}</span>
+            <span className="tool-card-badge">{block.status === "completed" ? "成功" : block.status === "pending" ? "参数生成中" : block.status === "waiting" ? "等待执行" : block.status === "running" ? "执行中" : block.status}</span>
           </div>
           <div className="tool-card-body tool-card-safety">
             {block.cwd ? <div className="tool-card-safety-meta">cwd: {block.cwd}</div> : null}
@@ -2107,7 +2227,7 @@ function App() {
         >
           <span className="tool-card-collapsed-name">{block.tool_name}</span>
           <span className={`tool-card-badge tool-card-badge-${block.status === "completed" ? "ok" : "status"}`}>
-            {block.status === "completed" ? "成功" : block.status}
+            {block.status === "completed" ? "成功" : block.status === "pending" ? "参数生成中" : block.status === "waiting" ? "等待执行" : block.status === "running" ? "执行中" : block.status}
           </span>
         </div>
       );
@@ -2134,7 +2254,7 @@ function App() {
       >
         <div className="tool-card-header">
           <span>{block.tool_name}</span>
-          <span className="tool-card-badge">{block.status}</span>
+          <span className="tool-card-badge">{block.status === "completed" ? "成功" : block.status === "pending" ? "参数生成中" : block.status === "waiting" ? "等待执行" : block.status === "running" ? "执行中" : block.status}</span>
         </div>
         {block.arguments ? <div className="tool-card-body">args: {String(block.arguments)}</div> : null}
         {isAwaitingConfirmation ? (
