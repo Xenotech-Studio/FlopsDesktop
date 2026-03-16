@@ -1,3 +1,5 @@
+import { mergeDocumentBlocks, formatMessageTime } from "@/flops-chat-ui";
+
 /** 从服务端存的 "Message metadata (not user speech): sent_at=...; ..." 系统消息里解析出 metadata，供下一条 user 使用 */
 export function parseMessageMetadataFromSystemContent(content) {
   if (!content || typeof content !== "string") return null;
@@ -37,55 +39,7 @@ export function parseToolMessageResult(msg) {
   }
 }
 
-/** 将 [start_doc_recording, text..., stop_doc_recording] 合并为一个 document_block；未结束时也合并为一条（in_progress） */
-export function mergeDocumentBlocks(blocks) {
-  if (!blocks || blocks.length === 0) return blocks;
-  const out = [];
-  let i = 0;
-  while (i < blocks.length) {
-    const b = blocks[i];
-    if (b.type === "tool" && b.tool_name === "start_doc_recording") {
-      const startBlock = b;
-      let docId = null;
-      try {
-        const res = startBlock.result && typeof startBlock.result === "object" ? startBlock.result : {};
-        docId = res.doc_id || null;
-      } catch (_) {}
-      const textParts = [];
-      let j = i + 1;
-      let endBlock = null;
-      while (j < blocks.length) {
-        const next = blocks[j];
-        if (next.type === "text") {
-          textParts.push(next.content || "");
-          j++;
-        } else if (next.type === "tool" && next.tool_name === "stop_doc_recording") {
-          endBlock = next;
-          j++;
-          break;
-        } else {
-          break;
-        }
-      }
-      const content = textParts.join("\n\n").trim();
-      const savedSnapshotId =
-        endBlock?.result && typeof endBlock.result === "object" ? endBlock.result.snapshot_id : null;
-      out.push({
-        type: "document_block",
-        doc_id: docId,
-        content,
-        in_progress: !endBlock,
-        start_result: startBlock.result,
-        saved_snapshot_id: savedSnapshotId ?? null,
-      });
-      i = j;
-      continue;
-    }
-    out.push(b);
-    i++;
-  }
-  return out;
-}
+export { mergeDocumentBlocks } from "@/flops-chat-ui";
 
 /** 将服务端的一轮 assistant/tool 序列合并成一条本地 assistant（含 blocks：按顺序 text + tool 卡片） */
 export function coalesceAssistantTurn(messages) {
@@ -175,13 +129,4 @@ export function rawMessagesToLocal(rawMessages) {
   return out;
 }
 
-export function formatMessageTime(isoString) {
-  if (!isoString || typeof isoString !== "string") return "";
-  try {
-    const d = new Date(isoString);
-    if (Number.isNaN(d.getTime())) return "";
-    return d.toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" });
-  } catch {
-    return "";
-  }
-}
+export { formatMessageTime } from "@/flops-chat-ui";

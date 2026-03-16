@@ -1,9 +1,12 @@
 import React from "react";
-import { mergeDocumentBlocks, formatMessageTime } from "../lib/messageTransform.js";
-import MarkdownContent from "./MarkdownContent.jsx";
+import {
+  mergeDocumentBlocks,
+  formatMessageTime,
+  MarkdownContent,
+  ToolBlockRenderer,
+} from "@/flops-chat-ui";
 import DocumentBlockWrap from "./DocumentBlockWrap.jsx";
 import ModelPicker from "./ModelPicker.jsx";
-import ToolBlockRenderer from "./ToolBlockRenderer.jsx";
 
 export default function ChatTab({
   session,
