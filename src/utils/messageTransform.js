@@ -1,4 +1,4 @@
-import { mergeDocumentBlocks, formatMessageTime } from "@/flops-chat-ui";
+import { mergeDocumentBlocks } from "../flops-chat-ui";
 
 /** 从服务端存的 "Message metadata (not user speech): sent_at=...; ..." 系统消息里解析出 metadata，供下一条 user 使用 */
 export function parseMessageMetadataFromSystemContent(content) {
@@ -38,8 +38,6 @@ export function parseToolMessageResult(msg) {
     return raw;
   }
 }
-
-export { mergeDocumentBlocks } from "@/flops-chat-ui";
 
 /** 将服务端的一轮 assistant/tool 序列合并成一条本地 assistant（含 blocks：按顺序 text + tool 卡片） */
 export function coalesceAssistantTurn(messages) {
@@ -129,4 +127,4 @@ export function rawMessagesToLocal(rawMessages) {
   return out;
 }
 
-export { formatMessageTime } from "@/flops-chat-ui";
+export { mergeDocumentBlocks };

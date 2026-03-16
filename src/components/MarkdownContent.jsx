@@ -1,1 +1,1 @@
-export { MarkdownContent as default } from "@/flops-chat-ui";
+export { MarkdownContent as default } from "../flops-chat-ui";

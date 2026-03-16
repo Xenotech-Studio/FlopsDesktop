@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import {
   mergeDocumentBlocks,
   rawMessagesToLocal,
-} from "./lib/messageTransform.js";
+} from "./utils/messageTransform.js";
 import { saveDocumentToFlowdoc } from "./lib/flowdocApi.js";
 import { withTimeout, streamChatMessage } from "./lib/streamChat.js";
 import { DEFAULT_SERVER_URL, LAST_LAUNCHED_VERSION_KEY } from "./constants.js";

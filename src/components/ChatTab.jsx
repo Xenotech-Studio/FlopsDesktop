@@ -4,7 +4,7 @@ import {
   formatMessageTime,
   MarkdownContent,
   ToolBlockRenderer,
-} from "@/flops-chat-ui";
+} from "../flops-chat-ui";
 import DocumentBlockWrap from "./DocumentBlockWrap.jsx";
 import ModelPicker from "./ModelPicker.jsx";
 

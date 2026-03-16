@@ -1,1 +1,1 @@
-export { ExpandableResult as default } from "@/flops-chat-ui";
+export { ExpandableResult as default } from "../flops-chat-ui";
