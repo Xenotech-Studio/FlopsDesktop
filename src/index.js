@@ -14,6 +14,7 @@ import ExecuterTab from "./components/ExecuterTab.jsx";
 import SettingsTab from "./components/SettingsTab.jsx";
 import ChatTab from "./components/ChatTab.jsx";
 import "./app.css";
+import "./flops-chat-ui/chat-ui.css";
 import changelogData from "./changelog.json";
 
 function App() {
