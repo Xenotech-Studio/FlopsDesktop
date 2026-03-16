@@ -1,0 +1,269 @@
+"""HTTP server and request handler for Flops Desktop runtime API."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import threading
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable, Dict, Optional, Tuple
+
+from ..config import CONFIG_FILE, DEFAULT_RUNTIME_HOST, DEFAULT_RUNTIME_PORT, RuntimeErrorResponse, SESSION_FILE
+from ..storage import AppConfigStore, SessionStore
+from .runtime_service import RuntimeService
+
+
+def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: Dict[str, Any]) -> None:
+    data = json.dumps(payload, ensure_ascii=True).encode("utf-8")
+    handler.send_response(status)
+    _set_cors_headers(handler)
+    handler.send_header("Content-Type", "application/json; charset=utf-8")
+    handler.send_header("Content-Length", str(len(data)))
+    handler.end_headers()
+    handler.wfile.write(data)
+
+
+def _set_cors_headers(handler: BaseHTTPRequestHandler) -> None:
+    handler.send_header("Access-Control-Allow-Origin", "*")
+    handler.send_header("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
+    handler.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+
+
+def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[], None]] = None):
+    class RuntimeHandler(BaseHTTPRequestHandler):
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self.send_response(204)
+            _set_cors_headers(self)
+            self.end_headers()
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = urllib.parse.urlparse(self.path).path
+            try:
+                if path == "/health":
+                    _json_response(self, 200, {"ok": True})
+                    return
+                if path == "/v1/auth/session":
+                    _json_response(self, 200, service.session())
+                    return
+                if path == "/v1/auth/validate":
+                    _json_response(self, 200, service.validate())
+                    return
+                if path == "/v1/chat/conversations":
+                    _json_response(self, 200, service.list_conversations())
+                    return
+                if path.startswith("/v1/chat/conversations/") and path != "/v1/chat/conversations":
+                    conv_id = path.split("/", 4)[-1]
+                    if conv_id:
+                        _json_response(self, 200, service.get_conversation(conv_id))
+                    else:
+                        _json_response(self, 404, {"ok": False, "error": "Conversation id required"})
+                    return
+                if path == "/v1/models/config":
+                    _json_response(self, 200, service.get_model_config())
+                    return
+                if path == "/v1/runtime/info":
+                    _json_response(self, 200, service.runtime_info())
+                    return
+                if path == "/v1/executor/config":
+                    _json_response(self, 200, service.get_executor_config())
+                    return
+                _json_response(self, 404, {"ok": False, "error": "Not found"})
+            except RuntimeErrorResponse as exc:
+                _json_response(self, exc.status_code, {"ok": False, "error": exc.detail})
+            except Exception as exc:  # pragma: no cover
+                _json_response(self, 500, {"ok": False, "error": str(exc)})
+
+        def do_POST(self) -> None:  # noqa: N802
+            path = urllib.parse.urlparse(self.path).path
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length) if length > 0 else b"{}"
+
+            if path.startswith("/v1/flowdoc/doc/") and path.endswith("/snapshot"):
+                parts = path.rstrip("/").split("/")
+                if len(parts) >= 6 and parts[-1] == "snapshot":
+                    doc_id = parts[-2]
+                    try:
+                        result = service.upload_flowdoc_snapshot(doc_id, body)
+                        _json_response(self, 200, result)
+                    except RuntimeErrorResponse as exc:
+                        _json_response(self, exc.status_code, {"ok": False, "error": exc.detail})
+                    except Exception as exc:  # pragma: no cover
+                        _json_response(self, 500, {"ok": False, "error": str(exc)})
+                    return
+
+            try:
+                payload = json.loads(body.decode("utf-8")) if body else {}
+            except json.JSONDecodeError:
+                _json_response(self, 400, {"ok": False, "error": "Invalid JSON payload"})
+                return
+
+            try:
+                if path == "/v1/chat/stream":
+                    _session, conversation_id, event_iter = service.prepare_chat_stream(payload)
+                    self.send_response(200)
+                    _set_cors_headers(self)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+
+                    start_event = {"type": "conversation", "conversation_id": conversation_id, "ok": True}
+                    try:
+                        self.wfile.write(f"data: {json.dumps(start_event, ensure_ascii=True)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
+
+                    try:
+                        for event in event_iter:
+                            payload_event = {"conversation_id": conversation_id, **event}
+                            try:
+                                self.wfile.write(
+                                    f"data: {json.dumps(payload_event, ensure_ascii=True)}\n\n".encode("utf-8")
+                                )
+                                self.wfile.flush()
+                            except (BrokenPipeError, ConnectionResetError):
+                                return
+                            if event.get("error"):
+                                break
+                            if event.get("done") is True:
+                                break
+                    except RuntimeErrorResponse as exc:
+                        error_event = {
+                            "conversation_id": conversation_id,
+                            "error": str(exc.detail),
+                            "done": True,
+                        }
+                        try:
+                            self.wfile.write(
+                                f"data: {json.dumps(error_event, ensure_ascii=True)}\n\n".encode("utf-8")
+                            )
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError):
+                            return
+                    except Exception as exc:  # pragma: no cover
+                        error_event = {
+                            "conversation_id": conversation_id,
+                            "error": str(exc),
+                            "done": True,
+                        }
+                        try:
+                            self.wfile.write(
+                                f"data: {json.dumps(error_event, ensure_ascii=True)}\n\n".encode("utf-8")
+                            )
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError):
+                            return
+
+                    return
+                if path == "/v1/auth/login":
+                    _json_response(self, 200, service.login(payload))
+                    return
+                if path == "/v1/auth/logout":
+                    _json_response(self, 200, service.logout())
+                    return
+                if path == "/v1/chat/start":
+                    _json_response(self, 200, service.start_conversation())
+                    return
+                if path == "/v1/chat/send":
+                    _json_response(self, 200, service.send_chat(payload))
+                    return
+                if path == "/v1/chat/cancel":
+                    _json_response(self, 200, service.cancel_chat(payload))
+                    return
+                if path == "/v1/chat/safety/decision":
+                    _json_response(self, 200, service.submit_sensitive_review_decision(payload))
+                    return
+                if path == "/v1/models/select":
+                    _json_response(self, 200, service.set_model_config(payload))
+                    return
+                if path == "/v1/models/allowlist":
+                    _json_response(self, 200, service.set_model_allowlist(payload))
+                    return
+                if path == "/v1/executor/config":
+                    _json_response(self, 200, service.set_executor_config(payload))
+                    return
+                if path == "/v1/executor/offline":
+                    _json_response(self, 200, service.set_executor_offline())
+                    return
+                if path == "/v1/executor/command":
+                    _json_response(self, 200, service.exec_workspace_command(payload))
+                    return
+                if path == "/v1/executor/files/list":
+                    _json_response(self, 200, service.list_workspace_files(payload))
+                    return
+                if path == "/v1/executor/files/read":
+                    _json_response(self, 200, service.read_workspace_text(payload))
+                    return
+                if path == "/v1/executor/project/run-summary":
+                    _json_response(self, 200, service.detect_project_run_summary(payload))
+                    return
+                if path == "/v1/runtime/shutdown":
+                    _json_response(self, 200, {"ok": True, "message": "Runtime shutdown requested"})
+                    if request_shutdown is not None:
+                        request_shutdown()
+                    return
+                _json_response(self, 404, {"ok": False, "error": "Not found"})
+            except RuntimeErrorResponse as exc:
+                _json_response(self, exc.status_code, {"ok": False, "error": exc.detail})
+            except Exception as exc:  # pragma: no cover
+                if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+                    return
+                _json_response(self, 500, {"ok": False, "error": str(exc)})
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            path = urllib.parse.urlparse(self.path).path
+            try:
+                if path.startswith("/v1/chat/conversations/") and path != "/v1/chat/conversations":
+                    conv_id = path.split("/", 4)[-1]
+                    if conv_id:
+                        _json_response(self, 200, service.delete_conversation(conv_id))
+                    else:
+                        _json_response(self, 404, {"ok": False, "error": "Conversation id required"})
+                    return
+                _json_response(self, 404, {"ok": False, "error": "Not found"})
+            except RuntimeErrorResponse as exc:
+                _json_response(self, exc.status_code, {"ok": False, "error": exc.detail})
+            except Exception as exc:  # pragma: no cover
+                _json_response(self, 500, {"ok": False, "error": str(exc)})
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A003
+            return
+
+    return RuntimeHandler
+
+
+def run_server(host: str, port: int) -> None:
+    service = RuntimeService(store=SessionStore(SESSION_FILE), config_store=AppConfigStore(CONFIG_FILE))
+    service.start_executor_presence_loop()
+    server_holder: Dict[str, ThreadingHTTPServer] = {}
+
+    def _request_shutdown() -> None:
+        server = server_holder.get("server")
+        if server is None:
+            return
+        threading.Thread(target=server.shutdown, name="runtime-shutdown", daemon=True).start()
+
+    handler_cls = build_handler(service, request_shutdown=_request_shutdown)
+    server = ThreadingHTTPServer((host, port), handler_cls)
+    server_holder["server"] = server
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        service.stop_executor_presence_loop()
+        try:
+            service.set_executor_offline()
+        except Exception:
+            pass
+        server.server_close()
+
+
+def parse_args() -> Tuple[str, int]:
+    parser = argparse.ArgumentParser(description="Run Flops local runtime service")
+    parser.add_argument("--host", default=DEFAULT_RUNTIME_HOST)
+    parser.add_argument("--port", default=DEFAULT_RUNTIME_PORT, type=int)
+    args = parser.parse_args()
+    return args.host, args.port

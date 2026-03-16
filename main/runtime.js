@@ -1,0 +1,322 @@
+const { app } = require("electron");
+const { spawn, spawnSync } = require("child_process");
+const fs = require("fs");
+const path = require("path");
+const { requestRuntime, waitForRuntimeReady } = require("../bridge/runtimeClient");
+
+const RUNTIME_POLL_INTERVAL_MS = 2000;
+
+let runtimeProcess = null;
+let runtimeOwnedByElectron = false;
+let runtimeStatusTimer = null;
+
+function getPythonCommand() {
+  if (process.env.PYTHON_EXECUTABLE) {
+    return process.env.PYTHON_EXECUTABLE;
+  }
+  return process.platform === "win32" ? "python" : "python3";
+}
+
+function getPackagedRuntimeBinaryPath() {
+  const binaryNames = process.platform === "win32" ? ["flops-core.exe", "flops-runtime.exe"] : ["flops-core", "flops-runtime"];
+  const bundleNames = ["flops-core", "flops-runtime"];
+  const candidates = [
+    ...bundleNames.flatMap((bundleName) =>
+      binaryNames.map((binaryName) => path.join(process.resourcesPath, "runtime", process.platform, bundleName, binaryName)),
+    ),
+    ...bundleNames.flatMap((bundleName) =>
+      binaryNames.map((binaryName) => path.join(process.resourcesPath, "runtime", bundleName, binaryName)),
+    ),
+    ...binaryNames.map((binaryName) => path.join(process.resourcesPath, "runtime", process.platform, binaryName)),
+    ...binaryNames.map((binaryName) => path.join(process.resourcesPath, "runtime", binaryName)),
+  ];
+  return candidates.find((candidatePath) => fs.existsSync(candidatePath)) || null;
+}
+
+function getRuntimeLaunchTarget() {
+  if (!app.isPackaged) {
+    return {
+      command: getPythonCommand(),
+      args: [path.join(__dirname, "..", "python_core", "runtime.py")],
+      cwd: path.join(__dirname, ".."),
+      label: "python-source",
+    };
+  }
+
+  const runtimeBinaryPath = getPackagedRuntimeBinaryPath();
+  if (!runtimeBinaryPath) {
+    return null;
+  }
+
+  return {
+    command: runtimeBinaryPath,
+    args: [],
+    cwd: path.dirname(runtimeBinaryPath),
+    label: "packaged-runtime",
+  };
+}
+
+function killRuntimeProcessTree(pid) {
+  if (!pid) {
+    return;
+  }
+  if (process.platform === "win32") {
+    spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+    return;
+  }
+  try {
+    process.kill(-pid, "SIGTERM");
+  } catch (_error) {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch (_innerError) {
+      return;
+    }
+  }
+  setTimeout(() => {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch (_error) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch (_innerError) {
+        // ignore if process already exited
+      }
+    }
+  }, 1000).unref();
+}
+
+async function isRuntimeReachable() {
+  try {
+    await requestRuntime("/health");
+    return true;
+  } catch (_error) {
+    return false;
+  }
+}
+
+async function startPythonRuntime(options = {}) {
+  const { forceRestart = false, background = false } = options;
+  if (forceRestart) {
+    stopPythonRuntime();
+  }
+
+  if (runtimeProcess) {
+    const healthy = await waitForRuntimeReady(10, 150);
+    if (healthy) {
+      return { ok: true, mode: "already_running" };
+    }
+  }
+
+  if (await isRuntimeReachable()) {
+    runtimeOwnedByElectron = false;
+    return { ok: true, mode: "connected_existing" };
+  }
+
+  const launchTarget = getRuntimeLaunchTarget();
+  if (!launchTarget) {
+    return { ok: false, mode: "runtime_binary_missing" };
+  }
+
+  const spawned = spawn(launchTarget.command, launchTarget.args, {
+    cwd: launchTarget.cwd,
+    stdio: background ? "ignore" : ["ignore", "pipe", "pipe"],
+    detached: process.platform !== "win32" || background,
+    ...(process.platform === "win32" && { windowsHide: true }),
+    env: { ...process.env, FLOPDESKTOP_CORE_VERSION: app.getVersion() },
+  });
+
+  if (background) {
+    spawned.unref();
+    runtimeOwnedByElectron = false;
+  } else {
+    runtimeProcess = spawned;
+    runtimeProcess.on("error", (error) => {
+      console.error(`python runtime process error: ${error.message}`);
+    });
+
+    runtimeProcess.stdout.on("data", (data) => {
+      process.stdout.write(`[python-core] ${data}`);
+    });
+    runtimeProcess.stderr.on("data", (data) => {
+      process.stderr.write(`[python-core] ${data}`);
+    });
+
+    runtimeProcess.on("exit", (code) => {
+      console.log(`python runtime exited: ${code}`);
+      runtimeProcess = null;
+      runtimeOwnedByElectron = false;
+    });
+
+    runtimeOwnedByElectron = true;
+  }
+  const maxChecks = app.isPackaged ? 160 : 30;
+  const checkIntervalMs = app.isPackaged ? 250 : 200;
+  const ready = await waitForRuntimeReady(maxChecks, checkIntervalMs);
+  if (!ready) {
+    return { ok: false, mode: "failed_to_start" };
+  }
+  return { ok: true, mode: "started_new" };
+}
+
+async function ensureServiceProcess() {
+  if (await isRuntimeReachable()) {
+    return { ok: true, mode: "already_running" };
+  }
+  const runtimeState = await startPythonRuntime({ forceRestart: false, background: true });
+  if (!runtimeState.ok) {
+    return runtimeState;
+  }
+  return { ok: true, mode: "started_new" };
+}
+
+async function startCoreServiceFromUi() {
+  const serviceState = await ensureServiceProcess();
+  if (!serviceState.ok) {
+    return { ok: false, mode: serviceState.mode };
+  }
+  const ready = await waitForRuntimeReady(60, 200);
+  return { ok: ready, mode: ready ? "service_running" : "service_start_timeout" };
+}
+
+async function reportExecutorOfflineBestEffort() {
+  try {
+    const reachable = await isRuntimeReachable();
+    if (!reachable) {
+      return { ok: false, mode: "runtime_unreachable" };
+    }
+    await requestRuntime("/v1/executor/offline", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    return { ok: true, mode: "reported" };
+  } catch (_error) {
+    return { ok: false, mode: "report_failed" };
+  }
+}
+
+async function requestRuntimeShutdownBestEffort() {
+  try {
+    const reachable = await isRuntimeReachable();
+    if (!reachable) {
+      return { ok: true, mode: "already_stopped" };
+    }
+    await requestRuntime("/v1/runtime/shutdown", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    for (let i = 0; i < 30; i += 1) {
+      const up = await isRuntimeReachable();
+      if (!up) {
+        return { ok: true, mode: "shutdown_confirmed" };
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return { ok: false, mode: "shutdown_timeout" };
+  } catch (_error) {
+    return { ok: false, mode: "shutdown_failed" };
+  }
+}
+
+async function stopCoreServiceFromUi() {
+  await reportExecutorOfflineBestEffort();
+  const shutdown = await requestRuntimeShutdownBestEffort();
+  if (shutdown.ok) {
+    return { ok: true, mode: shutdown.mode };
+  }
+  return { ok: false, mode: shutdown.mode };
+}
+
+async function restartCoreServiceFromUi() {
+  await stopCoreServiceFromUi();
+  return startCoreServiceFromUi();
+}
+
+async function requestRuntimeWithAutoStart(pathname, init) {
+  try {
+    return await requestRuntime(pathname, init);
+  } catch (_error) {
+    const state = await startCoreServiceFromUi();
+    if (!state.ok) {
+      throw _error;
+    }
+    return requestRuntime(pathname, init);
+  }
+}
+
+async function requestRuntimeStatusOnly() {
+  try {
+    return await requestRuntime("/v1/runtime/info");
+  } catch (_error) {
+    return {
+      ok: false,
+      runtime_up: false,
+      has_session: false,
+      executor: {
+        registered: false,
+        last_success_at: null,
+        last_attempt_at: null,
+        last_error: "runtime_unreachable",
+      },
+    };
+  }
+}
+
+async function stopRuntimeGracefully() {
+  await reportExecutorOfflineBestEffort();
+  const shutdown = await requestRuntimeShutdownBestEffort();
+  if (shutdown.ok) {
+    runtimeProcess = null;
+    runtimeOwnedByElectron = false;
+    return { ok: true, mode: shutdown.mode };
+  }
+  return stopPythonRuntime();
+}
+
+function stopPythonRuntime() {
+  if (runtimeProcess) {
+    killRuntimeProcessTree(runtimeProcess.pid);
+    runtimeProcess = null;
+    runtimeOwnedByElectron = false;
+    return { ok: true, mode: "stopped_owned_process" };
+  }
+  return { ok: false, mode: "no_owned_process" };
+}
+
+function startRuntimeStatusMonitor(onTick) {
+  if (runtimeStatusTimer) {
+    clearInterval(runtimeStatusTimer);
+  }
+  runtimeStatusTimer = setInterval(() => {
+    onTick().catch(() => {});
+  }, RUNTIME_POLL_INTERVAL_MS);
+}
+
+function stopRuntimeStatusMonitor() {
+  if (runtimeStatusTimer) {
+    clearInterval(runtimeStatusTimer);
+    runtimeStatusTimer = null;
+  }
+}
+
+module.exports = {
+  RUNTIME_POLL_INTERVAL_MS,
+  getRuntimeLaunchTarget,
+  getPythonCommand,
+  getPackagedRuntimeBinaryPath,
+  isRuntimeReachable,
+  startPythonRuntime,
+  stopPythonRuntime,
+  killRuntimeProcessTree,
+  ensureServiceProcess,
+  startCoreServiceFromUi,
+  stopCoreServiceFromUi,
+  restartCoreServiceFromUi,
+  requestRuntimeWithAutoStart,
+  requestRuntimeStatusOnly,
+  reportExecutorOfflineBestEffort,
+  requestRuntimeShutdownBestEffort,
+  stopRuntimeGracefully,
+  startRuntimeStatusMonitor,
+  stopRuntimeStatusMonitor,
+};

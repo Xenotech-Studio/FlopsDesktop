@@ -1,0 +1,275 @@
+"""Remote Flops API used when core acts as client (auth, chat, models, flowdoc)."""
+
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.request
+from typing import Any, Dict, Generator, List, Optional
+
+from ..shared.config import RuntimeErrorResponse
+from ..shared.http import request_json
+from ..shared.json_util import parse_json_line
+
+
+class ClientRemote:
+    """HTTP client for remote Flops server: login, conversations, chat stream, models, flowdoc."""
+
+    def login(
+        self,
+        *,
+        base_url: str,
+        user_id: str,
+        password: str,
+        device_name: str,
+        device_id: str,
+    ) -> Dict[str, Any]:
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/login",
+            payload={"id": user_id, "password": password, "device_name": device_name, "device_id": device_id},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def validate(self, *, base_url: str, user_id: str, access_token: str) -> Dict[str, Any]:
+        return request_json(
+            method="GET",
+            base_url=base_url,
+            path="/api/validate_login",
+            query={"user_id": user_id, "access_token": access_token},
+        )
+
+    def create_conversation(self, *, base_url: str, access_token: str, device_id: str) -> Dict[str, Any]:
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/conversations",
+            token=access_token,
+            payload={},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def get_conversations(self, *, base_url: str, access_token: str, device_id: str) -> List[Dict[str, Any]]:
+        return request_json(
+            method="GET",
+            base_url=base_url,
+            path="/api/conversations",
+            token=access_token,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def get_conversation(
+        self, *, base_url: str, access_token: str, device_id: str, conversation_id: str
+    ) -> Dict[str, Any]:
+        return request_json(
+            method="GET",
+            base_url=base_url,
+            path=f"/api/conversations/{conversation_id}",
+            token=access_token,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def delete_conversation(
+        self, *, base_url: str, access_token: str, device_id: str, conversation_id: str
+    ) -> Dict[str, Any]:
+        return request_json(
+            method="DELETE",
+            base_url=base_url,
+            path=f"/api/conversations/{conversation_id}",
+            token=access_token,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def upload_flowdoc_snapshot(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        doc_id: str,
+        snapshot_bytes: bytes,
+    ) -> Dict[str, Any]:
+        url = base_url.rstrip("/") + f"/api/flowdoc/doc/{doc_id}/snapshot"
+        headers = {
+            "Content-Type": "application/octet-stream",
+            "Authorization": f"Bearer {access_token}",
+        }
+        request = urllib.request.Request(url=url, data=snapshot_bytes, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                raw = response.read().decode("utf-8")
+                if not raw:
+                    return {"ok": True}
+                return json.loads(raw)
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8") if exc.fp else ""
+            try:
+                parsed = json.loads(detail)
+                if isinstance(parsed, dict):
+                    detail = str(parsed.get("detail", parsed.get("error", detail)))
+            except json.JSONDecodeError:
+                pass
+            raise RuntimeErrorResponse(exc.code, detail or "remote request failed") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeErrorResponse(502, f"Cannot connect to remote server: {exc}") from exc
+
+    def get_model_config(self, *, base_url: str, access_token: str, device_id: str) -> Dict[str, Any]:
+        return request_json(
+            method="GET",
+            base_url=base_url,
+            path="/api/models/config",
+            token=access_token,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def set_model_config(
+        self, *, base_url: str, access_token: str, device_id: str, model: str
+    ) -> Dict[str, Any]:
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/models/select",
+            token=access_token,
+            payload={"model": model},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def set_model_allowlist(
+        self, *, base_url: str, access_token: str, device_id: str, model_ids: List[str]
+    ) -> Dict[str, Any]:
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/models/allowlist",
+            token=access_token,
+            payload={"model_ids": model_ids},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def iter_chat_events(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        conversation_id: str,
+        message: str,
+        device_id: str,
+        regenerate: bool = False,
+        after_user_index: Optional[int] = None,
+        timeout: int = 900,
+    ) -> Generator[Dict[str, Any], None, None]:
+        url = base_url.rstrip("/") + f"/api/conversations/{conversation_id}/chat"
+        body = {"device_id": device_id}
+        if regenerate:
+            body["regenerate"] = True
+            if after_user_index is not None:
+                body["after_user_index"] = after_user_index
+        else:
+            body["message"] = message
+        payload = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(
+            url=url,
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream",
+                "Authorization": f"Bearer {access_token}",
+                "X-Flops-Device-Id": device_id,
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                for raw in response:
+                    line = raw.decode("utf-8", errors="ignore").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    parsed = parse_json_line(line[5:].strip())
+                    if parsed is None:
+                        continue
+                    yield parsed
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8") if exc.fp else ""
+            try:
+                parsed = json.loads(detail)
+                if isinstance(parsed, dict):
+                    detail = str(parsed.get("detail", detail))
+            except json.JSONDecodeError:
+                pass
+            raise RuntimeErrorResponse(exc.code, detail or "chat request failed") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeErrorResponse(502, f"Cannot connect to remote server: {exc}") from exc
+
+    def send_chat(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        conversation_id: str,
+        message: str,
+        device_id: str,
+        timeout: int = 180,
+    ) -> Dict[str, Any]:
+        content_parts: List[str] = []
+        events: List[Dict[str, Any]] = []
+        done = False
+        for event in self.iter_chat_events(
+            base_url=base_url,
+            access_token=access_token,
+            conversation_id=conversation_id,
+            message=message,
+            device_id=device_id,
+            timeout=timeout,
+        ):
+            events.append(event)
+            if event.get("error"):
+                raise RuntimeErrorResponse(502, str(event["error"]))
+            chunk = event.get("content")
+            if chunk:
+                content_parts.append(chunk)
+            if event.get("done") is True:
+                done = True
+                break
+        return {
+            "conversation_id": conversation_id,
+            "assistant_message": "".join(content_parts).strip(),
+            "done": done,
+            "events": events,
+        }
+
+    def cancel_conversation(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        conversation_id: str,
+        device_id: str,
+    ) -> Dict[str, Any]:
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path=f"/api/conversations/{conversation_id}/cancel",
+            token=access_token,
+            payload={"device_id": device_id},
+            extra_headers={"X-Flops-Device-Id": device_id},
+            timeout=15,
+        )
+
+    def submit_sensitive_review_decision(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        conversation_id: str,
+        device_id: str,
+        review_id: str,
+        decision: str,
+    ) -> Dict[str, Any]:
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path=f"/api/conversations/{conversation_id}/safety/decision",
+            token=access_token,
+            payload={"review_id": review_id, "decision": decision, "device_id": device_id},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
