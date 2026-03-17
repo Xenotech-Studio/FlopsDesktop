@@ -43,7 +43,7 @@ class RuntimeService:
         self._executor_thread: Optional[threading.Thread] = None
         self._cancel_all_event = threading.Event()
         self._active_process_lock = threading.Lock()
-        self._active_process: Optional[subprocess.Popen] = None
+        self._active_processes: Dict[str, subprocess.Popen] = {}
 
     def _load_session_or_raise(self) -> Session:
         session = self.store.load()
@@ -246,15 +246,16 @@ class RuntimeService:
         if not conversation_id:
             raise RuntimeErrorResponse(400, "conversation_id is required")
 
-        # Stop local execution asap.
+        # Stop local execution asap (all parallel run_tool tasks on this device).
         self._cancel_all_event.set()
         with self._active_process_lock:
-            proc = self._active_process
-        if proc and proc.poll() is None:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
+            procs = list(self._active_processes.values())
+        for proc in procs:
+            if proc and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
 
         try:
             cloud_result = self.client_remote.cancel_conversation(
@@ -421,7 +422,10 @@ class RuntimeService:
         return matched
 
     def exec_workspace_command(
-        self, payload: Dict[str, Any], stream_sender: Optional[Any] = None
+        self,
+        payload: Dict[str, Any],
+        stream_sender: Optional[Any] = None,
+        task_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         self._cancel_all_event.clear()
         command = str(payload.get("command") or "").strip()
@@ -438,6 +442,7 @@ class RuntimeService:
             raise RuntimeErrorResponse(400, f"Invalid command format: {exc}") from exc
         if not argv:
             raise RuntimeErrorResponse(400, "command is empty")
+        executable = Path(argv[0]).name
         config = self.config_store.load()
         # 不做可执行文件白名单拦截：未在敏感规则中提到的指令默认允许执行，安全性由 sensitive_command_rules + AI 复核兜底
         cwd_path = self._resolve_workspace_path(cwd_input)
@@ -473,7 +478,8 @@ class RuntimeService:
                 text=True,
             )
             with self._active_process_lock:
-                self._active_process = proc
+                if task_id:
+                    self._active_processes[task_id] = proc
 
             def _run_reader() -> None:
                 out, err = read_subprocess_stdout_stderr_realtime(
@@ -515,7 +521,8 @@ class RuntimeService:
             raise RuntimeErrorResponse(504, f"Command timed out after {timeout_seconds}s") from exc
         finally:
             with self._active_process_lock:
-                self._active_process = None
+                if task_id and task_id in self._active_processes:
+                    del self._active_processes[task_id]
 
         return {
             "ok": True,
@@ -680,6 +687,7 @@ class RuntimeService:
         payload: Dict[str, Any],
         task_context: Optional[Dict[str, Any]] = None,
         stream_sender: Optional[Any] = None,
+        task_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Run Cursor CLI agent in the workspace. When stream_sender is set, streams output via stream_sender(chunk)."""
         cursor_exe = cursor_cli.cursor_cli_path()
@@ -787,7 +795,8 @@ class RuntimeService:
                 text=True,
             )
             with self._active_process_lock:
-                self._active_process = proc
+                if task_id:
+                    self._active_processes[task_id] = proc
 
             if use_stream and stream_sender:
                 def _run_reader() -> None:
@@ -855,7 +864,8 @@ class RuntimeService:
             raise RuntimeErrorResponse(503, "Cursor CLI executable not found") from None
         finally:
             with self._active_process_lock:
-                self._active_process = None
+                if task_id and task_id in self._active_processes:
+                    del self._active_processes[task_id]
 
         # raw_stdout / stderr_str / exit_code 已在 try 内由 result_holder 与 proc 得到
         # 从 stream-json 中提取 session_id（用于多轮 resume 与持久化）
@@ -969,7 +979,8 @@ class RuntimeService:
         stream_sender: Optional[Any] = None,
     ) -> Dict[str, Any]:
         if tool_name == "local_exec_command":
-            return self.exec_workspace_command(arguments, stream_sender=stream_sender)
+            tid = (task or {}).get("task_id") if isinstance(task, dict) else None
+            return self.exec_workspace_command(arguments, stream_sender=stream_sender, task_id=tid)
         if tool_name == "local_list_files":
             return self.list_workspace_files(arguments)
         if tool_name == "local_read_file":
@@ -981,7 +992,8 @@ class RuntimeService:
         if tool_name == "local_detect_run_summary":
             return self.detect_project_run_summary(arguments)
         if tool_name == "local_cursor_agent":
-            return self.run_cursor_agent(arguments, task_context=task, stream_sender=stream_sender)
+            tid = (task or {}).get("task_id") if isinstance(task, dict) else None
+            return self.run_cursor_agent(arguments, task_context=task, stream_sender=stream_sender, task_id=tid)
         if tool_name == "local_cursor_agent_list_sessions":
             return self.list_cursor_agent_sessions(arguments)
         raise RuntimeErrorResponse(400, f"Unknown local tool: {tool_name}")

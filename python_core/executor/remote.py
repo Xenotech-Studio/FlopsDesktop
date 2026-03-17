@@ -7,7 +7,10 @@ import socket
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional
+
+_EXECUTOR_POOL_MAX_WORKERS = 8
 
 try:
     import websocket
@@ -96,15 +99,40 @@ class ExecutorRemote:
                 print(f"[executor] Connected (device_id={device_id}), server will show device online.", file=sys.stderr)
                 if on_connected:
                     on_connected()
+                ws_send_lock = threading.Lock()
+
                 def _send_update_capabilities() -> None:
                     if get_capabilities:
                         try:
                             caps = get_capabilities()
                             if isinstance(caps, list):
-                                ws.send(json.dumps({"type": "update_capabilities", "capabilities": caps}))
+                                with ws_send_lock:
+                                    ws.send(json.dumps({"type": "update_capabilities", "capabilities": caps}))
                         except Exception:
                             pass
 
+                def _run_one_tool(
+                    tid: str,
+                    tname: str,
+                    args: Dict[str, Any],
+                ) -> None:
+                    def _send_chunk(chunk: str) -> None:
+                        try:
+                            with ws_send_lock:
+                                ws.send(json.dumps({"type": "stream_chunk", "task_id": tid, "chunk": chunk or ""}))
+                        except Exception:
+                            pass
+
+                    try:
+                        result = on_run_tool(_send_chunk, tid, tname, args)
+                        with ws_send_lock:
+                            ws.send(json.dumps({"type": "result", "task_id": tid, "result": result}))
+                    except Exception as e:
+                        with ws_send_lock:
+                            ws.send(json.dumps({"type": "failed", "task_id": tid, "error": str(e)}))
+                    _send_update_capabilities()
+
+                pool = ThreadPoolExecutor(max_workers=_EXECUTOR_POOL_MAX_WORKERS)
                 ws.settimeout(60)
                 while stop_event is None or not stop_event.is_set():
                     try:
@@ -126,22 +154,11 @@ class ExecutorRemote:
                     if not isinstance(arguments, dict):
                         arguments = {}
                     if not task_id or not tool_name:
-                        ws.send(json.dumps({"type": "failed", "task_id": task_id, "error": "missing task_id or tool_name"}))
+                        with ws_send_lock:
+                            ws.send(json.dumps({"type": "failed", "task_id": task_id, "error": "missing task_id or tool_name"}))
                         continue
-
-                    def _send_chunk(chunk: str) -> None:
-                        try:
-                            ws.send(json.dumps({"type": "stream_chunk", "task_id": task_id, "chunk": chunk or ""}))
-                        except Exception:
-                            pass
-
-                    try:
-                        result = on_run_tool(_send_chunk, task_id, tool_name, arguments)
-                        ws.send(json.dumps({"type": "result", "task_id": task_id, "result": result}))
-                        _send_update_capabilities()
-                    except Exception as e:
-                        ws.send(json.dumps({"type": "failed", "task_id": task_id, "error": str(e)}))
-                        _send_update_capabilities()
+                    pool.submit(_run_one_tool, task_id, tool_name, arguments)
+                pool.shutdown(wait=False)
             except Exception as e:
                 print(f"[executor] Disconnected: {e}", file=sys.stderr)
                 if on_disconnected:
