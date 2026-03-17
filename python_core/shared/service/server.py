@@ -235,6 +235,8 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
 
 
 def run_server(host: str, port: int) -> None:
+    import sys
+
     service = RuntimeService(store=SessionStore(SESSION_FILE), config_store=AppConfigStore(CONFIG_FILE))
     service.start_executor_presence_loop()
     server_holder: Dict[str, ThreadingHTTPServer] = {}
@@ -248,6 +250,8 @@ def run_server(host: str, port: int) -> None:
     handler_cls = build_handler(service, request_shutdown=_request_shutdown)
     server = ThreadingHTTPServer((host, port), handler_cls)
     server_holder["server"] = server
+    print(f"[runtime] HTTP server listening on http://{host}:{port}", file=sys.stderr)
+    print("[runtime] Executor will connect via WebSocket when session exists (~/.flops-desktop/session.json).", file=sys.stderr)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

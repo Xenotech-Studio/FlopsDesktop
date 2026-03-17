@@ -20,6 +20,7 @@ from ..config import (
 )
 from ..storage import AppConfigStore, Session, SessionStore
 from ...client.remote import ClientRemote
+from ..subprocess_stream import read_subprocess_stdout_stderr_realtime
 from ...executor import cursor_cli
 from ...executor import run_summary
 from ...executor.remote import ExecutorRemote
@@ -62,6 +63,11 @@ class RuntimeService:
             "workspace_root": cfg["workspace_root"],
         }
 
+    def _set_executor_state(self, registered: bool, last_error: Optional[str]) -> None:
+        with self._executor_lock:
+            self._executor_state["registered"] = registered
+            self._executor_state["last_error"] = last_error
+
     def login(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         user_id = (payload.get("user_id") or "").strip()
         password = (payload.get("password") or "").strip()
@@ -91,7 +97,7 @@ class RuntimeService:
             device_id=device_id,
         )
         self.store.save(session)
-        self._touch_executor_presence(force_register=True)
+        # 执行端上线由 WebSocket 长连接负责，start_executor_presence_loop 会建连并 auth
 
         user_info = result.get("user", {})
         if isinstance(user_info, dict):
@@ -367,11 +373,7 @@ class RuntimeService:
             next_config["allow_paths_outside_workspace"] = bool(payload.get("allow_paths_outside_workspace"))
 
         saved = self.config_store.save(next_config)
-        # 立即通知服务器更新执行端信息（含 workspace_root），便于 agent 使用最新工作区
-        try:
-            self._touch_executor_presence(force_register=True)
-        except Exception:
-            pass
+        # 执行端信息由 WebSocket 建连时上报，配置变更后下次重连会带新 workspace_root
         return {"ok": True, "config": saved}
 
     def _workspace_root(self) -> Path:
@@ -418,7 +420,9 @@ class RuntimeService:
                 continue
         return matched
 
-    def exec_workspace_command(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def exec_workspace_command(
+        self, payload: Dict[str, Any], stream_sender: Optional[Any] = None
+    ) -> Dict[str, Any]:
         self._cancel_all_event.clear()
         command = str(payload.get("command") or "").strip()
         if not command:
@@ -435,11 +439,7 @@ class RuntimeService:
         if not argv:
             raise RuntimeErrorResponse(400, "command is empty")
         config = self.config_store.load()
-        allowed_commands = set(normalize_allowed_commands(config.get("allowed_commands")))
-        executable = Path(argv[0]).name
-        if executable not in allowed_commands:
-            raise RuntimeErrorResponse(403, f"Command '{executable}' is not allowed")
-
+        # 不做可执行文件白名单拦截：未在敏感规则中提到的指令默认允许执行，安全性由 sensitive_command_rules + AI 复核兜底
         cwd_path = self._resolve_workspace_path(cwd_input)
         sensitive_rules = normalize_sensitive_rules(config.get("sensitive_command_rules"))
         matched_rules = self._scan_sensitive_command(command, sensitive_rules)
@@ -462,8 +462,7 @@ class RuntimeService:
                 "matched_rules": matched_rules,
             }
         proc: Optional[subprocess.Popen] = None
-        stdout_chunks: List[str] = []
-        stderr_chunks: List[str] = []
+        result_holder: Dict[str, str] = {}
         start_time = time.time()
         try:
             proc = subprocess.Popen(  # noqa: S603
@@ -475,6 +474,18 @@ class RuntimeService:
             )
             with self._active_process_lock:
                 self._active_process = proc
+
+            def _run_reader() -> None:
+                out, err = read_subprocess_stdout_stderr_realtime(
+                    proc,
+                    stream_sender=stream_sender,
+                    text=True,
+                )
+                result_holder["stdout"] = out
+                result_holder["stderr"] = err
+
+            reader_thread = threading.Thread(target=_run_reader, daemon=True)
+            reader_thread.start()
 
             while True:
                 if self._cancel_all_event.is_set():
@@ -495,11 +506,9 @@ class RuntimeService:
                     break
                 time.sleep(0.1)
 
-            out, err = proc.communicate(timeout=5)
-            if out:
-                stdout_chunks.append(out)
-            if err:
-                stderr_chunks.append(err)
+            reader_thread.join(timeout=15)
+            stdout_str = result_holder.get("stdout", "")
+            stderr_str = result_holder.get("stderr", "")
         except FileNotFoundError as exc:
             raise RuntimeErrorResponse(500, f"Command not found: {executable}") from exc
         except subprocess.TimeoutExpired as exc:
@@ -514,8 +523,8 @@ class RuntimeService:
             "argv": argv,
             "cwd": str(cwd_path),
             "exit_code": int(proc.returncode if proc is not None and proc.returncode is not None else 1),
-            "stdout": ("".join(stdout_chunks) or "")[-12000:],
-            "stderr": ("".join(stderr_chunks) or "")[-12000:],
+            "stdout": (stdout_str or "")[-12000:],
+            "stderr": (stderr_str or "")[-12000:],
         }
 
     def list_workspace_files(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -667,9 +676,12 @@ class RuntimeService:
         return {"ok": True, "project_path": str(project_path), "run_summary": summary}
 
     def run_cursor_agent(
-        self, payload: Dict[str, Any], task_context: Optional[Dict[str, Any]] = None
+        self,
+        payload: Dict[str, Any],
+        task_context: Optional[Dict[str, Any]] = None,
+        stream_sender: Optional[Any] = None,
     ) -> Dict[str, Any]:
-        """Run Cursor CLI agent in the workspace. When task_context is set, streams assistant text to server."""
+        """Run Cursor CLI agent in the workspace. When stream_sender is set, streams output via stream_sender(chunk)."""
         cursor_exe = cursor_cli.cursor_cli_path()
         if not cursor_exe:
             raise RuntimeErrorResponse(503, "Cursor CLI is not available on this executor (cursor not in PATH)")
@@ -697,16 +709,75 @@ class RuntimeService:
             argv.extend(["--resume", resume_session_id])
         argv.append(prompt)
         proc: Optional[subprocess.Popen] = None
-        stdout_chunks: List[str] = []
-        stderr_chunks: List[str] = []
+        result_holder: Dict[str, str] = {}
         start_time = time.time()
         stream_shared: Dict[str, Any] = {
-            "raw_stdout": [],
-            "stderr": [],
             "last_chunk_time": start_time,
             "session_id": None,
         }
         reader_thread: Optional[threading.Thread] = None
+        use_stream = bool(stream_sender) or bool(
+            task_context
+            and isinstance(task_context, dict)
+            and str(task_context.get("task_id") or "").strip()
+            and str(task_context.get("user_id") or "").strip()
+            and str(task_context.get("device_id") or "").strip()
+        )
+        batch_interval = 0.02
+        batch_max_chars = 2048
+        line_buf: List[str] = [""]
+        batch: List[str] = []
+        batch_at = [start_time]
+
+        def _cursor_flush() -> None:
+            if not batch:
+                return
+            try:
+                combined = "".join(batch)
+                batch.clear()
+                stream_sender(combined)
+                stream_shared["last_chunk_time"] = time.time()
+            except Exception:
+                pass
+            batch_at[0] = time.time()  # 重置 batch 时间以便下一轮
+
+        def _cursor_chunk_sender(chunk: str) -> None:
+            line_buf[0] += chunk
+            while "\n" in line_buf[0]:
+                line, line_buf[0] = line_buf[0].split("\n", 1)
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped)
+                    if not stream_shared.get("session_id"):
+                        sid = obj.get("session_id")
+                        if isinstance(sid, str) and sid:
+                            stream_shared["session_id"] = sid
+                    to_send = None
+                    if obj.get("type") == "assistant":
+                        msg = obj.get("message")
+                        if isinstance(msg, dict):
+                            content = msg.get("content")
+                            if isinstance(content, list) and content:
+                                first = content[0]
+                                if isinstance(first, dict):
+                                    text = first.get("text")
+                                    if isinstance(text, str) and text:
+                                        to_send = text
+                    elif obj.get("type") == "tool_call" and obj.get("subtype") == "started":
+                        to_send = cursor_cli.format_cursor_tool_call_step(obj)
+                    if to_send:
+                        batch.append(to_send)
+                        now = time.time()
+                        if (
+                            now - batch_at[0] >= batch_interval
+                            or sum(len(s) for s in batch) >= batch_max_chars
+                        ):
+                            _cursor_flush()
+                except (json.JSONDecodeError, TypeError):
+                    pass
+
         try:
             proc = subprocess.Popen(
                 argv,
@@ -718,92 +789,28 @@ class RuntimeService:
             with self._active_process_lock:
                 self._active_process = proc
 
-            use_stream = bool(
-                task_context
-                and isinstance(task_context, dict)
-                and str(task_context.get("task_id") or "").strip()
-                and str(task_context.get("user_id") or "").strip()
-                and str(task_context.get("device_id") or "").strip()
-            )
-            if use_stream:
-                task_id = str(task_context.get("task_id") or "").strip()
-                user_id_tc = str(task_context.get("user_id") or "").strip()
-                device_id_tc = str(task_context.get("device_id") or "").strip()
-                session = self.store.load()
-                if session:
+            if use_stream and stream_sender:
+                def _run_reader() -> None:
+                    out, err = read_subprocess_stdout_stderr_realtime(
+                        proc,
+                        stream_sender=_cursor_chunk_sender,
+                        stream_stdout_only=True,
+                        text=True,
+                    )
+                    result_holder["stdout"] = out
+                    result_holder["stderr"] = err
+                    _cursor_flush()
 
-                    def _read_stdout_and_stream() -> None:
-                        # 批量发送：每 20ms 或累积约 2KB 才 POST 一次，减少「每 chunk 一次 HTTP」带来的延迟
-                        batch_interval = 0.02
-                        batch_max_chars = 2048
-                        batch: List[str] = []
-                        batch_at = 0.0
+                reader_thread = threading.Thread(target=_run_reader, daemon=True)
+                reader_thread.start()
+            else:
+                def _run_reader_no_stream() -> None:
+                    out, err = read_subprocess_stdout_stderr_realtime(proc, text=True)
+                    result_holder["stdout"] = out
+                    result_holder["stderr"] = err
 
-                        def _flush() -> None:
-                            nonlocal batch_at
-                            if not batch:
-                                return
-                            try:
-                                combined = "".join(batch)
-                                batch.clear()
-                                self.executor_remote.post_task_stream_chunk(
-                                    base_url=session.server_base_url,
-                                    access_token=session.access_token,
-                                    user_id=user_id_tc,
-                                    device_id=device_id_tc,
-                                    task_id=task_id,
-                                    chunk=combined,
-                                )
-                                stream_shared["last_chunk_time"] = time.time()
-                            except Exception:
-                                pass
-                            batch_at = time.time()
-
-                        try:
-                            for line in iter(proc.stdout.readline, ""):
-                                stream_shared["raw_stdout"].append(line)
-                                stripped = line.strip()
-                                if not stripped:
-                                    continue
-                                try:
-                                    obj = json.loads(stripped)
-                                    if not stream_shared.get("session_id"):
-                                        sid = obj.get("session_id")
-                                        if isinstance(sid, str) and sid:
-                                            stream_shared["session_id"] = sid
-                                    to_send: Optional[str] = None
-                                    if obj.get("type") == "assistant":
-                                        msg = obj.get("message")
-                                        if isinstance(msg, dict):
-                                            content = msg.get("content")
-                                            if isinstance(content, list) and content:
-                                                first = content[0]
-                                                if isinstance(first, dict):
-                                                    text = first.get("text")
-                                                    if isinstance(text, str) and text:
-                                                        to_send = text
-                                    elif obj.get("type") == "tool_call" and obj.get("subtype") == "started":
-                                        to_send = cursor_cli.format_cursor_tool_call_step(obj)
-                                    if to_send:
-                                        batch.append(to_send)
-                                        now = time.time()
-                                        if (
-                                            now - batch_at >= batch_interval
-                                            or sum(len(s) for s in batch) >= batch_max_chars
-                                        ):
-                                            _flush()
-                                except (json.JSONDecodeError, TypeError):
-                                    pass
-                            _flush()
-                        except Exception:
-                            pass
-                        try:
-                            _flush()
-                        except Exception:
-                            pass
-
-                    reader_thread = threading.Thread(target=_read_stdout_and_stream, daemon=True)
-                    reader_thread.start()
+                reader_thread = threading.Thread(target=_run_reader_no_stream, daemon=True)
+                reader_thread.start()
 
             while True:
                 if self._cancel_all_event.is_set():
@@ -831,23 +838,10 @@ class RuntimeService:
                     break
                 time.sleep(0.2)
 
-            if use_stream and reader_thread is not None and reader_thread.is_alive():
+            if reader_thread is not None and reader_thread.is_alive():
                 reader_thread.join(timeout=15)
-            if use_stream and stream_shared["raw_stdout"]:
-                raw_stdout = "".join(stream_shared["raw_stdout"])
-                stdout_chunks.append(raw_stdout)
-                try:
-                    err_rest = (proc.stderr.read() or "") if proc.stderr else ""
-                    if err_rest:
-                        stderr_chunks.append(err_rest)
-                except Exception:
-                    pass
-            else:
-                out, err = proc.communicate(timeout=10)
-                if out:
-                    stdout_chunks.append(out)
-                if err:
-                    stderr_chunks.append(err)
+            raw_stdout = result_holder.get("stdout", "")
+            stderr_str = (result_holder.get("stderr", "") or "")[-24000:]
             exit_code = int(proc.returncode if proc.returncode is not None else -1)
         except subprocess.TimeoutExpired:
             try:
@@ -863,8 +857,7 @@ class RuntimeService:
             with self._active_process_lock:
                 self._active_process = None
 
-        raw_stdout = "".join(stdout_chunks) or ""
-        stderr_str = ("".join(stderr_chunks) or "")[-24000:]
+        # raw_stdout / stderr_str / exit_code 已在 try 内由 result_holder 与 proc 得到
         # 从 stream-json 中提取 session_id（用于多轮 resume 与持久化）
         session_id = None
         if use_stream and stream_shared.get("session_id"):
@@ -968,57 +961,15 @@ class RuntimeService:
             snapshot_bytes=snapshot_bytes,
         )
 
-    def _touch_executor_presence(self, force_register: bool = False) -> None:
-        session = self.store.load()
-        if not session:
-            return
-        device = self._device_info()
-        capabilities = [
-            "executor.command.exec",
-            "executor.files.list",
-            "executor.files.read",
-            "executor.files.write",
-            "executor.project.run_summary",
-        ]
-        if cursor_cli.cursor_cli_available():
-            capabilities.append("executor.cursor.agent")
-        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        with self._executor_lock:
-            registered = bool(self._executor_state.get("registered"))
-            self._executor_state["last_attempt_at"] = now
-        try:
-            if force_register or not registered:
-                self.executor_remote.register_executor(
-                    base_url=session.server_base_url,
-                    access_token=session.access_token,
-                    user_id=session.user_id,
-                    device_id=device["device_id"],
-                    device_name=device["device_name"],
-                    workspace_root=device["workspace_root"],
-                    capabilities=capabilities,
-                )
-            else:
-                self.executor_remote.heartbeat_executor(
-                    base_url=session.server_base_url,
-                    access_token=session.access_token,
-                    user_id=session.user_id,
-                    device_id=device["device_id"],
-                    capabilities=capabilities,
-                )
-            with self._executor_lock:
-                self._executor_state["registered"] = True
-                self._executor_state["last_success_at"] = now
-                self._executor_state["last_error"] = None
-        except RuntimeErrorResponse as exc:
-            with self._executor_lock:
-                self._executor_state["registered"] = False
-                self._executor_state["last_error"] = f"{exc.status_code}: {exc.detail}"
-
     def _run_local_tool_task(
-        self, tool_name: str, arguments: Dict[str, Any], task: Optional[Dict[str, Any]] = None
+        self,
+        tool_name: str,
+        arguments: Dict[str, Any],
+        task: Optional[Dict[str, Any]] = None,
+        stream_sender: Optional[Any] = None,
     ) -> Dict[str, Any]:
         if tool_name == "local_exec_command":
-            return self.exec_workspace_command(arguments)
+            return self.exec_workspace_command(arguments, stream_sender=stream_sender)
         if tool_name == "local_list_files":
             return self.list_workspace_files(arguments)
         if tool_name == "local_read_file":
@@ -1030,77 +981,86 @@ class RuntimeService:
         if tool_name == "local_detect_run_summary":
             return self.detect_project_run_summary(arguments)
         if tool_name == "local_cursor_agent":
-            return self.run_cursor_agent(arguments, task_context=task)
+            return self.run_cursor_agent(arguments, task_context=task, stream_sender=stream_sender)
         if tool_name == "local_cursor_agent_list_sessions":
             return self.list_cursor_agent_sessions(arguments)
         raise RuntimeErrorResponse(400, f"Unknown local tool: {tool_name}")
 
-    def _pull_and_execute_one_remote_task(self) -> None:
+    def _handle_ws_run_tool(
+        self,
+        send_chunk: Any,
+        task_id: str,
+        tool_name: str,
+        arguments: Dict[str, Any],
+    ) -> Dict[str, Any]:
         session = self.store.load()
         if not session:
-            return
+            raise RuntimeErrorResponse(401, "Not logged in")
         device = self._device_info()
-        try:
-            pulled = self.executor_remote.pull_executor_task(
-                base_url=session.server_base_url,
-                access_token=session.access_token,
-                user_id=session.user_id,
-                device_id=device["device_id"],
-            )
-        except RuntimeErrorResponse as exc:
-            # Cloud may not support task APIs yet; keep silent but observable.
-            with self._executor_lock:
-                self._executor_state["last_error"] = f"{exc.status_code}: {exc.detail}"
-            return
+        task = {"task_id": task_id, "user_id": session.user_id, "device_id": device["device_id"]}
+        return self._run_local_tool_task(tool_name, arguments, task=task, stream_sender=send_chunk)
 
-        task = pulled.get("task") if isinstance(pulled, dict) else None
-        if not task:
-            return
-
-        task_id = str(task.get("task_id") or "")
-        tool_name = str(task.get("tool_name") or "")
-        arguments = task.get("arguments")
-        if not isinstance(arguments, dict):
-            arguments = {}
-
-        try:
-            result = self._run_local_tool_task(tool_name, arguments, task=task)
-            self.executor_remote.submit_executor_task_result(
-                base_url=session.server_base_url,
-                access_token=session.access_token,
-                user_id=session.user_id,
-                device_id=device["device_id"],
-                task_id=task_id,
-                status="completed",
-                result=result,
-            )
-        except Exception as exc:  # noqa: BLE001
-            self.executor_remote.submit_executor_task_result(
-                base_url=session.server_base_url,
-                access_token=session.access_token,
-                user_id=session.user_id,
-                device_id=device["device_id"],
-                task_id=task_id,
-                status="failed",
-                error=str(exc),
-            )
+    def _get_executor_capabilities_list(self) -> List[str]:
+        """与 get_executor_config() / runtime_info 一致，用于 WS 建连与连接内 update_capabilities。"""
+        caps: List[str] = [
+            "executor.command.exec",
+            "executor.files.list",
+            "executor.files.read",
+            "executor.files.write",
+            "executor.project.run_summary",
+        ]
+        if cursor_cli.cursor_cli_available():
+            caps.append("executor.cursor.agent")
+        return caps
 
     def start_executor_presence_loop(self) -> None:
         if self._executor_thread and self._executor_thread.is_alive():
             return
 
         def _loop() -> None:
-            # Keep trying; cloud may not support endpoints yet.
+            import sys
+            print("[executor] Background thread started, checking session ...", file=sys.stderr)
+            _no_session_log_ts: Optional[float] = None
             while not self._stop_event.is_set():
+                session = self.store.load()
+                if not session:
+                    import sys
+                    import time as _time
+                    now = _time.time()
+                    # 首次立即打日志，之后每 20 秒打一次
+                    if _no_session_log_ts is None or (now - _no_session_log_ts) >= 20:
+                        print("[executor] No session (not logged in). WebSocket will not connect. Login via Desktop or POST /v1/auth/login first.", file=sys.stderr)
+                        _no_session_log_ts = now
+                    self._stop_event.wait(5)
+                    continue
+                _no_session_log_ts = None
+                device = self._device_info()
+                capabilities = self._get_executor_capabilities_list()
                 try:
-                    self._touch_executor_presence(force_register=False)
-                    # Process at most one remote task per cycle.
-                    self._pull_and_execute_one_remote_task()
-                except Exception:
-                    pass
-                self._stop_event.wait(2)
+                    import sys
+                    print(f"[executor] Connecting to server {session.server_base_url} (device_id={device['device_id']}) ...", file=sys.stderr)
+                    self.executor_remote.run_ws_loop(
+                        base_url=session.server_base_url,
+                        access_token=session.access_token,
+                        user_id=session.user_id,
+                        device_id=device["device_id"],
+                        device_name=device["device_name"],
+                        workspace_root=device["workspace_root"],
+                        capabilities=capabilities,
+                        on_run_tool=self._handle_ws_run_tool,
+                        stop_event=self._stop_event,
+                        on_connected=lambda: self._set_executor_state(True, None),
+                        on_disconnected=lambda err: self._set_executor_state(False, err or "disconnected"),
+                        get_capabilities=self._get_executor_capabilities_list,
+                    )
+                except Exception as e:
+                    import sys
+                    print(f"[executor] Error in WS loop: {e}", file=sys.stderr)
+                if self._stop_event.is_set():
+                    return
+                time.sleep(3)
 
-        self._executor_thread = threading.Thread(target=_loop, name="executor-presence", daemon=True)
+        self._executor_thread = threading.Thread(target=_loop, name="executor-ws", daemon=True)
         self._executor_thread.start()
 
     def stop_executor_presence_loop(self) -> None:

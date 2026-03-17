@@ -1,0 +1,3 @@
+# Flops Desktop 本地 runtime 依赖（Executor WebSocket 连接 server 需要）
+# 安装: pip install -r python_core/requirements.txt（在 FlopsDesktop 目录下）
+websocket-client>=1.6.0

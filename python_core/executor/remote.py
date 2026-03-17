@@ -1,16 +1,29 @@
-"""Remote Flops API used when core acts as executor (register, heartbeat, task result)."""
+"""Remote Flops API when core acts as executor: WebSocket 长连接（取代 HTTP 注册/心跳/拉任务/提交结果）。"""
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+import json
+import socket
+import sys
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional
 
-from ..shared.http import request_json
+try:
+    import websocket
+except ImportError:
+    websocket = None  # type: ignore[assignment]
+
+
+def _ws_url_from_base(base_url: str) -> str:
+    base = base_url.rstrip("/").replace("https://", "wss://").replace("http://", "ws://")
+    return base + "/api/ws/executor"
 
 
 class ExecutorRemote:
-    """HTTP client for remote Flops server: executor registration, heartbeat, task pull/result."""
+    """WebSocket 客户端：连接 server，首条 auth，之后接收 run_tool、回复 stream_chunk + result。"""
 
-    def register_executor(
+    def run_ws_loop(
         self,
         *,
         base_url: str,
@@ -20,115 +33,124 @@ class ExecutorRemote:
         device_name: str,
         workspace_root: str,
         capabilities: List[str],
-    ) -> Dict[str, Any]:
-        return request_json(
-            method="POST",
-            base_url=base_url,
-            path="/api/local_executor/register",
-            token=access_token,
-            payload={
-                "user_id": user_id,
+        on_run_tool: Callable[
+            [
+                Callable[[str], None],
+                str,
+                str,
+                Dict[str, Any],
+            ],
+            Dict[str, Any],
+        ],
+        stop_event: Optional[threading.Event] = None,
+        on_connected: Optional[Callable[[], None]] = None,
+        on_disconnected: Optional[Callable[[str], None]] = None,
+        get_capabilities: Optional[Callable[[], List[str]]] = None,
+    ) -> None:
+        """
+        在调用线程中运行 WebSocket 循环：连接、auth、收 run_tool 时调用 on_run_tool(send_chunk, task_id, tool_name, arguments)，
+        send_chunk(chunk) 用于流式输出；返回 result 后发送 result/failed。
+        stop_event 置位时退出。on_connected/on_disconnected 用于更新状态。
+        get_capabilities 若提供，则空闲超时或每次 run_tool 完成后会发送 update_capabilities，便于服务端同步能力变化。
+        """
+        if websocket is None:
+            raise RuntimeError("websocket-client is required for executor. Install with: pip install websocket-client")
+        ws_url = _ws_url_from_base(base_url)
+        while stop_event is None or not stop_event.is_set():
+            try:
+                ws = websocket.create_connection(ws_url, timeout=15)
+            except Exception as e:
+                print(f"[executor] WebSocket connect failed: {e}", file=sys.stderr)
+                if on_disconnected:
+                    on_disconnected(str(e))
+                if stop_event and stop_event.is_set():
+                    return
+                time.sleep(3)
+                continue
+            auth = {
+                "type": "auth",
+                "access_token": access_token,
                 "device_id": device_id,
                 "device_name": device_name,
                 "workspace_root": workspace_root,
                 "capabilities": capabilities,
-            },
-            extra_headers={"X-Flops-Device-Id": device_id},
-        )
+            }
+            try:
+                ws.settimeout(10)
+                ws.send(json.dumps(auth))
+                raw = ws.recv()
+                msg = json.loads(raw) if isinstance(raw, str) else {}
+                if msg.get("type") == "auth_fail":
+                    err = msg.get("error") or "auth failed"
+                    print(f"[executor] Auth failed: {err}", file=sys.stderr)
+                    if on_disconnected:
+                        on_disconnected(err)
+                    ws.close()
+                    time.sleep(5)
+                    continue
+                if msg.get("type") != "auth_ok":
+                    print("[executor] Auth response unexpected, closing.", file=sys.stderr)
+                    ws.close()
+                    time.sleep(5)
+                    continue
+                print(f"[executor] Connected (device_id={device_id}), server will show device online.", file=sys.stderr)
+                if on_connected:
+                    on_connected()
+                def _send_update_capabilities() -> None:
+                    if get_capabilities:
+                        try:
+                            caps = get_capabilities()
+                            if isinstance(caps, list):
+                                ws.send(json.dumps({"type": "update_capabilities", "capabilities": caps}))
+                        except Exception:
+                            pass
 
-    def heartbeat_executor(
-        self,
-        *,
-        base_url: str,
-        access_token: str,
-        user_id: str,
-        device_id: str,
-        capabilities: Optional[List[str]] = None,
-    ) -> Dict[str, Any]:
-        payload: Dict[str, Any] = {"user_id": user_id, "device_id": device_id}
-        if isinstance(capabilities, list):
-            payload["capabilities"] = capabilities
-        return request_json(
-            method="POST",
-            base_url=base_url,
-            path="/api/local_executor/heartbeat",
-            token=access_token,
-            payload=payload,
-            extra_headers={"X-Flops-Device-Id": device_id},
-        )
+                ws.settimeout(60)
+                while stop_event is None or not stop_event.is_set():
+                    try:
+                        raw = ws.recv()
+                    except socket.timeout:
+                        _send_update_capabilities()
+                        continue
+                    except Exception:
+                        break
+                    try:
+                        data = json.loads(raw) if isinstance(raw, str) else {}
+                    except json.JSONDecodeError:
+                        continue
+                    if data.get("type") != "run_tool":
+                        continue
+                    task_id = str(data.get("task_id") or "").strip()
+                    tool_name = str(data.get("tool_name") or "").strip()
+                    arguments = data.get("arguments")
+                    if not isinstance(arguments, dict):
+                        arguments = {}
+                    if not task_id or not tool_name:
+                        ws.send(json.dumps({"type": "failed", "task_id": task_id, "error": "missing task_id or tool_name"}))
+                        continue
 
-    def offline_executor(
-        self, *, base_url: str, access_token: str, user_id: str, device_id: str
-    ) -> Dict[str, Any]:
-        return request_json(
-            method="POST",
-            base_url=base_url,
-            path="/api/local_executor/offline",
-            token=access_token,
-            payload={"user_id": user_id, "device_id": device_id},
-            extra_headers={"X-Flops-Device-Id": device_id},
-        )
+                    def _send_chunk(chunk: str) -> None:
+                        try:
+                            ws.send(json.dumps({"type": "stream_chunk", "task_id": task_id, "chunk": chunk or ""}))
+                        except Exception:
+                            pass
 
-    def pull_executor_task(
-        self, *, base_url: str, access_token: str, user_id: str, device_id: str
-    ) -> Dict[str, Any]:
-        return request_json(
-            method="POST",
-            base_url=base_url,
-            path="/api/local_executor/pull_task",
-            token=access_token,
-            payload={"user_id": user_id, "device_id": device_id},
-            extra_headers={"X-Flops-Device-Id": device_id},
-            timeout=20,
-        )
-
-    def submit_executor_task_result(
-        self,
-        *,
-        base_url: str,
-        access_token: str,
-        user_id: str,
-        device_id: str,
-        task_id: str,
-        status: str,
-        result: Optional[Dict[str, Any]] = None,
-        error: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        payload: Dict[str, Any] = {
-            "user_id": user_id,
-            "device_id": device_id,
-            "task_id": task_id,
-            "status": status,
-        }
-        if status == "completed":
-            payload["result"] = result
-        else:
-            payload["error"] = error or "Local task failed"
-        return request_json(
-            method="POST",
-            base_url=base_url,
-            path="/api/local_executor/task_result",
-            token=access_token,
-            payload=payload,
-            extra_headers={"X-Flops-Device-Id": device_id},
-        )
-
-    def post_task_stream_chunk(
-        self,
-        *,
-        base_url: str,
-        access_token: str,
-        user_id: str,
-        device_id: str,
-        task_id: str,
-        chunk: str,
-    ) -> Dict[str, Any]:
-        return request_json(
-            method="POST",
-            base_url=base_url,
-            path="/api/local_executor/task_stream",
-            token=access_token,
-            payload={"user_id": user_id, "device_id": device_id, "task_id": task_id, "chunk": chunk},
-            extra_headers={"X-Flops-Device-Id": device_id},
-            timeout=10,
-        )
+                    try:
+                        result = on_run_tool(_send_chunk, task_id, tool_name, arguments)
+                        ws.send(json.dumps({"type": "result", "task_id": task_id, "result": result}))
+                        _send_update_capabilities()
+                    except Exception as e:
+                        ws.send(json.dumps({"type": "failed", "task_id": task_id, "error": str(e)}))
+                        _send_update_capabilities()
+            except Exception as e:
+                print(f"[executor] Disconnected: {e}", file=sys.stderr)
+                if on_disconnected:
+                    on_disconnected(str(e))
+            finally:
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+            if stop_event and stop_event.is_set():
+                return
+            time.sleep(2)

@@ -32,14 +32,15 @@ def cursor_cli_path() -> Optional[str]:
 
 
 def format_cursor_tool_call_step(obj: Dict[str, Any]) -> str:
-    """Format a tool_call started event for streaming upstream (one-line summary)."""
+    """Format a tool_call started event for streaming: human-readable one line (前端直接当纯文本展示)."""
     name = obj.get("name") or obj.get("tool_name") or "tool_call"
     args = obj.get("arguments") or obj.get("args") or {}
-    if isinstance(args, dict):
-        args_str = json.dumps(args, ensure_ascii=True)[:200]
-    else:
-        args_str = str(args)[:200]
-    return json.dumps({"type": "tool_call", "name": name, "arguments_preview": args_str}, ensure_ascii=True)
+    if isinstance(args, dict) and args:
+        args_str = json.dumps(args, ensure_ascii=True)[:120].strip()
+        if len(args_str) > 80:
+            args_str = args_str[:77] + "..."
+        return f"\n调用工具: {name}（{args_str}）\n"
+    return f"\n调用工具: {name}\n"
 
 
 def extract_cursor_session_id(raw_stdout: str) -> Optional[str]:

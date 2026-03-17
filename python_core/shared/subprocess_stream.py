@@ -1,0 +1,125 @@
+"""可复用的子进程 stdout/stderr 实时读取与流式发送。
+
+按块读取（非仅按行），从而支持 tqdm、\\r 刷新等「同一行覆盖」式输出。
+供 exec_workspace_command 与 run_cursor_agent 共用。
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from typing import Callable, List, Optional, Tuple
+
+import subprocess
+
+
+def read_subprocess_stdout_stderr_realtime(
+    proc: subprocess.Popen,
+    *,
+    stream_sender: Optional[Callable[[str], None]] = None,
+    stop_event: Optional[threading.Event] = None,
+    stderr_prefix: str = "[stderr] ",
+    stream_stdout_only: bool = False,
+    text: bool = True,
+    chunk_size: int = 4096,
+    batch_interval_sec: float = 0.02,
+    batch_max_chars: int = 2048,
+) -> Tuple[str, str]:
+    """从 proc 实时读取 stdout/stderr（按块，支持 \\r/tqdm 等刷新式输出）。
+
+    若提供 stream_sender，则按 batch_interval_sec / batch_max_chars 批处理后调用。
+    stderr 在流式输出时带 stderr_prefix 前缀；stream_stdout_only=True 时仅对 stdout 调用 stream_sender。
+    若 stop_event 被 set，则在下一次 read 前结束读取并返回已收集内容。
+    本函数会阻塞直到两路管道 EOF，调用方若需在主线程做 cancel/timeout/poll 循环，应在单独线程中调用本函数。
+
+    返回 (完整 stdout 字符串, 完整 stderr 字符串)。
+    """
+    stdout_parts: List[str] = []
+    stderr_parts: List[str] = []
+    stream_pending: List[Tuple[bool, str]] = []  # (is_stderr, chunk)
+    stream_lock = threading.Lock()
+    stream_last_flush = time.time()
+    eof_stdout = threading.Event()
+    eof_stderr = threading.Event()
+
+    def _flush_stream() -> None:
+        nonlocal stream_last_flush
+        with stream_lock:
+            if not stream_pending:
+                return
+            combined_parts: List[str] = []
+            for is_stderr, chunk in stream_pending:
+                if is_stderr and stderr_prefix:
+                    combined_parts.append(stderr_prefix)
+                combined_parts.append(chunk)
+            stream_pending.clear()
+            stream_last_flush = time.time()
+        if combined_parts and stream_sender:
+            try:
+                stream_sender("".join(combined_parts))
+            except Exception:
+                pass
+
+    def _maybe_flush(force: bool = False) -> None:
+        with stream_lock:
+            total = sum(len(s) for _, s in stream_pending)
+            now = time.time()
+            should = (
+                force
+                or total >= batch_max_chars
+                or (batch_interval_sec > 0 and (now - stream_last_flush) >= batch_interval_sec)
+            )
+        if should:
+            _flush_stream()
+
+    def read_stdout() -> None:
+        try:
+            pipe = proc.stdout
+            if pipe is None:
+                return
+            while True:
+                if stop_event and stop_event.is_set():
+                    break
+                data = pipe.read(chunk_size)
+                if not data:
+                    break
+                stdout_parts.append(data)
+                if stream_sender is not None:
+                    with stream_lock:
+                        stream_pending.append((False, data))
+                    _maybe_flush()
+        except (OSError, ValueError):
+            pass
+        finally:
+            eof_stdout.set()
+
+    def read_stderr() -> None:
+        try:
+            pipe = proc.stderr
+            if pipe is None:
+                return
+            while True:
+                if stop_event and stop_event.is_set():
+                    break
+                data = pipe.read(chunk_size)
+                if not data:
+                    break
+                stderr_parts.append(data)
+                if stream_sender is not None and not stream_stdout_only:
+                    with stream_lock:
+                        stream_pending.append((True, data))
+                    _maybe_flush()
+        except (OSError, ValueError):
+            pass
+        finally:
+            eof_stderr.set()
+
+    t_stdout = threading.Thread(target=read_stdout, daemon=True)
+    t_stderr = threading.Thread(target=read_stderr, daemon=True)
+    t_stdout.start()
+    t_stderr.start()
+    t_stdout.join(timeout=300)
+    t_stderr.join(timeout=300)
+    _flush_stream()
+
+    return ("".join(stdout_parts), "".join(stderr_parts))
