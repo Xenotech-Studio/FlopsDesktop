@@ -8,6 +8,7 @@ import { saveDocumentToFlowdoc } from "./lib/flowdocApi.js";
 import { withTimeout, streamChatMessage } from "./lib/streamChat.js";
 import { DEFAULT_SERVER_URL, LAST_LAUNCHED_VERSION_KEY } from "./constants.js";
 import { compareVersions } from "./utils/version.js";
+import { mergeToolResultChunk } from "./utils/toolResultPatch.js";
 import LoginForm from "./components/LoginForm.jsx";
 import WelcomeDialog from "./components/WelcomeDialog.jsx";
 import ExecuterTab from "./components/ExecuterTab.jsx";
@@ -881,19 +882,9 @@ function App() {
             }
             if (eventPayload.type === "tool_result_chunk") {
               const idx = eventPayload.index ?? 0;
-              const stdoutAppend = eventPayload.stdout_append;
-              const setObj = eventPayload.set;
               const i = findLastToolBlockByIndex(idx);
               if (i >= 0) {
-                let result = localAssistantBlocks[i].result && typeof localAssistantBlocks[i].result === "object"
-                  ? { ...localAssistantBlocks[i].result }
-                  : {};
-                if (typeof stdoutAppend === "string") {
-                  result.stdout = (result.stdout || "") + stdoutAppend;
-                }
-                if (setObj != null && typeof setObj === "object") {
-                  result = { ...result, ...setObj };
-                }
+                const result = mergeToolResultChunk(localAssistantBlocks[i].result, eventPayload);
                 localAssistantBlocks[i] = { ...localAssistantBlocks[i], result };
                 syncBlocks();
               }
@@ -1201,19 +1192,9 @@ function App() {
             }
             if (eventPayload.type === "tool_result_chunk") {
               const idx = eventPayload.index ?? 0;
-              const stdoutAppend = eventPayload.stdout_append;
-              const setObj = eventPayload.set;
               const i = findLastToolBlockByIndex(idx);
               if (i >= 0) {
-                let result = localAssistantBlocks[i].result && typeof localAssistantBlocks[i].result === "object"
-                  ? { ...localAssistantBlocks[i].result }
-                  : {};
-                if (typeof stdoutAppend === "string") {
-                  result.stdout = (result.stdout || "") + stdoutAppend;
-                }
-                if (setObj != null && typeof setObj === "object") {
-                  result = { ...result, ...setObj };
-                }
+                const result = mergeToolResultChunk(localAssistantBlocks[i].result, eventPayload);
                 localAssistantBlocks[i] = { ...localAssistantBlocks[i], result };
                 syncBlocks();
               }
