@@ -20,7 +20,7 @@ from ..config import (
 )
 from ..storage import AppConfigStore, Session, SessionStore
 from ...client.remote import ClientRemote
-from ..subprocess_stream import read_subprocess_stdout_stderr_realtime
+from ..subprocess_stream import read_subprocess_stdout_stderr_realtime, windows_subprocess_kwargs
 from ...executor import cursor_cli
 from ...executor import run_summary
 from ...executor.remote import ExecutorRemote
@@ -476,6 +476,7 @@ class RuntimeService:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                **windows_subprocess_kwargs(),
             )
             with self._active_process_lock:
                 if task_id:
@@ -793,6 +794,7 @@ class RuntimeService:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                **windows_subprocess_kwargs(),
             )
             with self._active_process_lock:
                 if task_id:

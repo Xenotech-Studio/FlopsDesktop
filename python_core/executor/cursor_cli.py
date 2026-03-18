@@ -5,24 +5,48 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+from ..shared.subprocess_stream import windows_subprocess_kwargs
+
+# runtime_info 等接口会高频轮询；每次 subprocess 在 Windows 上可能拉起 cmd（.cmd 包装）导致黑框闪现
+_CURSOR_CHECK_TTL_SEC = 300.0
+_cursor_available_cache: Optional[Tuple[bool, float]] = None
 
 
-def cursor_cli_available() -> bool:
+def invalidate_cursor_cli_availability_cache() -> None:
+    """安装 Cursor CLI 后如需立即生效可调用（一般 TTL 内会自动刷新）。"""
+    global _cursor_available_cache
+    _cursor_available_cache = None
+
+
+def cursor_cli_available(force_refresh: bool = False) -> bool:
     """True if cursor CLI is on PATH and supports 'agent' subcommand."""
+    global _cursor_available_cache
+    now = time.monotonic()
+    if not force_refresh and _cursor_available_cache is not None:
+        ok, t0 = _cursor_available_cache
+        if now - t0 < _CURSOR_CHECK_TTL_SEC:
+            return ok
     exe = shutil.which("cursor")
     if not exe:
+        _cursor_available_cache = (False, now)
         return False
     try:
-        r = subprocess.run(
-            [exe, "agent", "--help"],
-            capture_output=True,
-            timeout=10,
-            text=True,
-        )
-        return r.returncode == 0
+        kw = {
+            "capture_output": True,
+            "timeout": 10,
+            "text": True,
+        }
+        kw.update(windows_subprocess_kwargs())
+        r = subprocess.run([exe, "agent", "--help"], **kw)
+        ok = r.returncode == 0
+        _cursor_available_cache = (ok, now)
+        return ok
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        _cursor_available_cache = (False, now)
         return False
 
 

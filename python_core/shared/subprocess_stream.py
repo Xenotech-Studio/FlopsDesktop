@@ -6,11 +6,31 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
-from typing import Callable, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import subprocess
+
+
+def windows_subprocess_kwargs() -> Dict[str, Any]:
+    """Windows: CREATE_NO_WINDOW + hidden startupinfo so Core 子进程不弹出 cmd 黑框。"""
+    if sys.platform != "win32":
+        return {}
+    out: Dict[str, Any] = {}
+    cnw = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if cnw:
+        out["creationflags"] = cnw
+    if hasattr(subprocess, "STARTUPINFO"):
+        try:
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 0)
+            si.wShowWindow = 0  # SW_HIDE
+            out["startupinfo"] = si
+        except (AttributeError, TypeError):
+            pass
+    return out
 
 
 def read_subprocess_stdout_stderr_realtime(
