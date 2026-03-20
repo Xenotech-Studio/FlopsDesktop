@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, dialog, shell } = require("electron");
+const { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, dialog, shell, nativeTheme } = require("electron");
 const { spawnSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
@@ -189,6 +189,8 @@ function setupMainMenu() {
 
 const ASSETS_DIR = path.join(__dirname, "assets");
 const TRAY_ICON_PATH = path.join(ASSETS_DIR, "tray-icon.png");
+/** 托盘：与「默认」「细体无边框」设置共用，线为黑白稿，便于 Windows 明暗着色 / macOS Template */
+const TRAY_ICON_LINED_PATH = path.join(ASSETS_DIR, "icon-thin.png");
 const TRAY_ICON_SIZE = process.platform === "darwin" ? 20 : 48;
 
 const APP_ICON_LABELS = {
@@ -223,15 +225,174 @@ function getSelectedIconPath() {
   return found ? found.path : TRAY_ICON_PATH;
 }
 
+/**
+ * SystemUsesLightTheme: 0 = 任务栏深色, 1 = 任务栏浅色（与「应用」主题的 AppsUseLightTheme 无关）。
+ * 参考: https://stackoverflow.com/questions/60837862 — 键缺失时任务栏侧常按深色处理。
+ * reg.exe 在部分区域设置/输出格式下难解析，优先用 PowerShell 取整数值。
+ */
+function windowsSystemUsesLightThemeDword() {
+  if (process.platform !== "win32") return null;
+  const sysRoot = process.env.SystemRoot || "C:\\Windows";
+  const psExe = path.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  try {
+    if (fs.existsSync(psExe)) {
+      const out = spawnSync(
+        psExe,
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          "Get-ItemPropertyValue -LiteralPath 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize' -Name SystemUsesLightTheme -ErrorAction SilentlyContinue | Write-Output",
+        ],
+        { encoding: "utf8", windowsHide: true, timeout: 8000 },
+      );
+      if (!out.error && typeof out.stdout === "string") {
+        const stdout = out.stdout.replace(/^\uFEFF/, "");
+        const line = stdout.split(/\r?\n/).find((s) => /^\s*(0x)?[0-9a-fA-F]+\s*$/i.test(s.trim()));
+        if (line !== undefined) {
+          const t = line.trim().toLowerCase();
+          const n = t.startsWith("0x") ? Number.parseInt(t.slice(2), 16) : Number.parseInt(t, 10);
+          if (Number.isFinite(n)) return n;
+        }
+      }
+    }
+  } catch (_e) {}
+
+  try {
+    const out = spawnSync(
+      "reg",
+      ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "/v", "SystemUsesLightTheme"],
+      { encoding: "utf8", windowsHide: true, timeout: 5000 },
+    );
+    const text = `${out.stdout || ""}\n${out.stderr || ""}`;
+    const lm = text.match(/SystemUsesLightTheme[^\r\n]*/i);
+    if (lm) {
+      const nm = lm[0].match(/(0x[0-9a-fA-F]+|\d+)/);
+      if (nm) {
+        const t = nm[1].toLowerCase();
+        const n = t.startsWith("0x") ? Number.parseInt(t.slice(2), 16) : Number.parseInt(t, 10);
+        if (Number.isFinite(n)) return n;
+      }
+    }
+  } catch (_e) {}
+
+  return null;
+}
+
+function windowsTaskbarIsDarkFromRegistry() {
+  if (process.platform !== "win32") return null;
+  const dword = windowsSystemUsesLightThemeDword();
+  if (dword === null) {
+    // 读不到该值时，多数讨论里任务栏按深色兜底（缺省 0）
+    return true;
+  }
+  if (dword === 0) return true;
+  if (dword === 1) return false;
+  return dword !== 1;
+}
+
+/**
+ * 托盘是否踩在深色任务栏上：注册表优先，其次 Electron 系统一体化 UI，再退回 shouldUseDarkColors。
+ */
+function windowsTrayUsesDarkTaskbar() {
+  const fromReg = windowsTaskbarIsDarkFromRegistry();
+  if (fromReg !== null) return fromReg;
+  if (typeof nativeTheme.shouldUseDarkColorsForSystemIntegratedUI === "boolean") {
+    return nativeTheme.shouldUseDarkColorsForSystemIntegratedUI;
+  }
+  return nativeTheme.shouldUseDarkColors;
+}
+
+/**
+ * 托盘位图：设置「默认」或「细体无边框」时都使用 icon-thin.png（存在时）。
+ * 窗口图标仍用 getSelectedIconPath()（默认仍显示粗线稿、细体仍显示细线稿）。
+ */
+function getEffectiveTrayIconPath() {
+  const setting = settings.readWindowCloseSetting();
+  const basePath = getSelectedIconPath();
+  const useLinedTray = setting.appIcon === "tray-icon" || setting.appIcon === "icon-thin";
+  if (useLinedTray && fs.existsSync(TRAY_ICON_LINED_PATH)) {
+    return TRAY_ICON_LINED_PATH;
+  }
+  return basePath;
+}
+
+/**
+ * Windows：浅色任务栏黑标、深色任务栏白标。用于默认/细体在托盘上的统一细体稿。
+ * getBitmap 为 BGRA、premultiplied alpha；部分环境下行可能有 padding，需按 stride 遍历。
+ */
+function windowsTrayMonochromeTint(resizedImg) {
+  if (process.platform !== "win32") return resizedImg;
+  const winSettings = settings.readWindowCloseSetting();
+  if (winSettings.appIcon !== "tray-icon" && winSettings.appIcon !== "icon-thin") return resizedImg;
+  const preferLightGlyph = windowsTrayUsesDarkTaskbar();
+  const size = resizedImg.getSize();
+  const width = size.width;
+  const height = size.height;
+  if (width === 0 || height === 0) return resizedImg;
+  let bitmap;
+  try {
+    bitmap = resizedImg.getBitmap({ scaleFactor: 1 });
+  } catch (_e) {
+    return resizedImg;
+  }
+  if (!bitmap || bitmap.length === 0) return resizedImg;
+  const tightBytes = width * height * 4;
+  if (bitmap.length < tightBytes) return resizedImg;
+
+  let packed;
+  if (bitmap.length === tightBytes) {
+    packed = Buffer.from(bitmap);
+  } else {
+    const stride = bitmap.length / height;
+    if (!Number.isInteger(stride) || stride < width * 4) return resizedImg;
+    packed = Buffer.alloc(tightBytes);
+    for (let y = 0; y < height; y++) {
+      bitmap.copy(packed, y * width * 4, y * stride, y * stride + width * 4);
+    }
+  }
+
+  for (let i = 0; i < tightBytes; i += 4) {
+    const a = packed[i + 3];
+    if (a === 0) continue;
+    if (preferLightGlyph) {
+      const v = Math.round((255 * a) / 255);
+      packed[i] = v;
+      packed[i + 1] = v;
+      packed[i + 2] = v;
+    } else {
+      packed[i] = 0;
+      packed[i + 1] = 0;
+      packed[i + 2] = 0;
+    }
+  }
+  try {
+    const tinted = nativeImage.createFromBitmap(packed, {
+      width,
+      height,
+      scaleFactor: 1,
+    });
+    return tinted.isEmpty() ? resizedImg : tinted;
+  } catch (_e) {
+    return resizedImg;
+  }
+}
+
 function makeTrayImage(isRunning) {
-  const iconPath = getSelectedIconPath();
+  const iconPath = getEffectiveTrayIconPath();
   let out = null;
   if (fs.existsSync(iconPath)) {
     try {
       const buf = fs.readFileSync(iconPath);
       const img = nativeImage.createFromBuffer(buf);
       const resized = img.resize({ width: TRAY_ICON_SIZE, height: TRAY_ICON_SIZE });
-      if (!resized.isEmpty()) out = resized;
+      if (!resized.isEmpty()) {
+        const useMonochromeTint =
+          process.platform === "win32" &&
+          (path.resolve(iconPath) === path.resolve(TRAY_ICON_PATH) ||
+            path.resolve(iconPath) === path.resolve(TRAY_ICON_LINED_PATH));
+        out = useMonochromeTint ? windowsTrayMonochromeTint(resized) : resized;
+      }
     } catch (_e) {}
   }
   if (!out) {
@@ -241,7 +402,10 @@ function makeTrayImage(isRunning) {
     out = nativeImage.createFromDataURL(dataUrl);
   }
   if (out && process.platform === "darwin" && typeof out.setTemplateImage === "function") {
-    out.setTemplateImage(true);
+    const s = settings.readWindowCloseSetting();
+    if (s.appIcon === "tray-icon" || s.appIcon === "icon-thin") {
+      out.setTemplateImage(true);
+    }
   }
   return out;
 }
@@ -333,6 +497,18 @@ function ensureTrayVisible(isRuntimeRunning) {
   tray.setToolTip(`Flops Core: ${isRuntimeRunning ? "running" : "stopped"}`);
   rebuildTrayMenu(isRuntimeRunning);
 }
+
+function refreshTrayIconForSystemTheme() {
+  if (process.platform !== "win32" || !tray) return;
+  runtime.isRuntimeReachable().then((running) => {
+    if (!tray) return;
+    try {
+      tray.setImage(makeTrayImage(running));
+    } catch (_e) {}
+  });
+}
+
+nativeTheme.on("updated", refreshTrayIconForSystemTheme);
 
 async function refreshRuntimeIndicator() {
   const running = await runtime.isRuntimeReachable();
