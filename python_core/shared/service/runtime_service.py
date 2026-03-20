@@ -24,6 +24,7 @@ from ..subprocess_stream import read_subprocess_stdout_stderr_realtime, windows_
 from ...executor import cursor_cli
 from ...executor import run_summary
 from ...executor.remote import ExecutorRemote
+from ...executor.shell_runner import run_via_user_shell
 
 
 class RuntimeService:
@@ -43,7 +44,7 @@ class RuntimeService:
         self._executor_thread: Optional[threading.Thread] = None
         self._cancel_all_event = threading.Event()
         self._active_process_lock = threading.Lock()
-        self._active_processes: Dict[str, subprocess.Popen] = {}
+        self._active_processes: Dict[str, Any] = {}
 
     def _load_session_or_raise(self) -> Session:
         session = self.store.load()
@@ -469,33 +470,24 @@ class RuntimeService:
         proc: Optional[subprocess.Popen] = None
         result_holder: Dict[str, str] = {}
         start_time = time.time()
+        stop_reader = threading.Event()
         try:
-            proc = subprocess.Popen(  # noqa: S603
-                argv,
-                cwd=str(cwd_path),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                **windows_subprocess_kwargs(),
+            proc, reader_thread, result_holder = run_via_user_shell(
+                command,
+                str(cwd_path),
+                env=dict(os.environ),
+                stream_sender=stream_sender,
+                stop_event=stop_reader,
             )
             with self._active_process_lock:
                 if task_id:
                     self._active_processes[task_id] = proc
 
-            def _run_reader() -> None:
-                out, err = read_subprocess_stdout_stderr_realtime(
-                    proc,
-                    stream_sender=stream_sender,
-                    text=True,
-                )
-                result_holder["stdout"] = out
-                result_holder["stderr"] = err
-
-            reader_thread = threading.Thread(target=_run_reader, daemon=True)
             reader_thread.start()
 
             while True:
                 if self._cancel_all_event.is_set():
+                    stop_reader.set()
                     try:
                         proc.terminate()
                     except Exception:
@@ -503,6 +495,7 @@ class RuntimeService:
                     raise RuntimeErrorResponse(499, "Command cancelled by user")
 
                 if (time.time() - start_time) > timeout_seconds:
+                    stop_reader.set()
                     try:
                         proc.terminate()
                     except Exception:
@@ -530,6 +523,7 @@ class RuntimeService:
             "command": command,
             "argv": argv,
             "cwd": str(cwd_path),
+            "executor_via_user_shell": True,
             "exit_code": int(proc.returncode if proc is not None and proc.returncode is not None else 1),
             "stdout": (stdout_str or "")[-12000:],
             "stderr": (stderr_str or "")[-12000:],

@@ -1,0 +1,292 @@
+"""通过用户默认 shell（登录 + 交互语义）执行命令，尽量贴近系统终端环境。
+
+- Unix/macOS: PTY + ``SHELL -il <script>``，子进程继承 ``env``（通常为 Core 的完整环境）。
+- Windows: 优先 ``pwsh -Login -File``（加载登录配置），否则 ``powershell -File``；无 PTY，沿用既有无窗口启动参数。
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import signal
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+
+import subprocess
+
+from ..shared.subprocess_stream import read_subprocess_stdout_stderr_realtime, windows_subprocess_kwargs
+
+
+def default_user_shell() -> str:
+    if sys.platform == "win32":
+        comspec = os.environ.get("COMSPEC") or ""
+        if comspec and os.path.isfile(comspec):
+            return comspec
+        return r"C:\Windows\System32\cmd.exe"
+    shell = (os.environ.get("SHELL") or "").strip()
+    if shell and os.path.isfile(shell):
+        return shell
+    for candidate in ("/bin/zsh", "/bin/bash"):
+        if os.path.isfile(candidate):
+            return candidate
+    return "/bin/sh"
+
+
+def _merge_stdout_stderr_for_pty(text: str, stream_sender: Optional[Callable[[str], None]]) -> None:
+    if stream_sender and text:
+        try:
+            stream_sender(text)
+        except Exception:
+            pass
+
+
+def _read_pty_master(
+    master_fd: int,
+    *,
+    stream_sender: Optional[Callable[[str], None]] = None,
+    stop_event: Optional[threading.Event] = None,
+    chunk_size: int = 4096,
+    batch_interval_sec: float = 0.02,
+    batch_max_chars: int = 2048,
+) -> str:
+    parts: List[str] = []
+    pending: List[str] = []
+    pending_lock = threading.Lock()
+    last_flush = time.time()
+
+    def flush() -> None:
+        nonlocal last_flush
+        with pending_lock:
+            if not pending:
+                return
+            combined = "".join(pending)
+            pending.clear()
+            last_flush = time.time()
+        _merge_stdout_stderr_for_pty(combined, stream_sender)
+
+    try:
+        while True:
+            if stop_event and stop_event.is_set():
+                break
+            try:
+                data = os.read(master_fd, chunk_size)
+            except OSError:
+                break
+            if not data:
+                break
+            text = data.decode("utf-8", errors="replace")
+            parts.append(text)
+            if stream_sender is not None:
+                with pending_lock:
+                    pending.append(text)
+                    total = sum(len(s) for s in pending)
+                    now = time.time()
+                    should_flush = total >= batch_max_chars or (now - last_flush) >= batch_interval_sec
+                if should_flush:
+                    flush()
+    finally:
+        if stream_sender:
+            flush()
+    return "".join(parts)
+
+
+class _PtyJob:
+    """最小 Popen 形状：供超时/cancel 循环与 _active_processes 使用（仅 Unix PTY 路径）。"""
+
+    def __init__(self, pid: int, master_fd: int) -> None:
+        self.pid = pid
+        self.stdout = None
+        self.stderr = None
+        self._master_fd = master_fd
+        self.returncode: Optional[int] = None
+
+    def poll(self) -> Optional[int]:  # noqa: D401
+        if self.returncode is not None:
+            return self.returncode
+        try:
+            pid, status = os.waitpid(self.pid, os.WNOHANG)
+        except ChildProcessError:
+            self.returncode = 0
+            return self.returncode
+        if pid == 0:
+            return None
+        if os.WIFEXITED(status):
+            self.returncode = os.WEXITSTATUS(status)
+        elif os.WIFSIGNALED(status):
+            self.returncode = 128 + os.WTERMSIG(status)
+        else:
+            self.returncode = 1
+        return self.returncode
+
+    def terminate(self) -> None:
+        try:
+            os.kill(self.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+    def close_master(self) -> None:
+        try:
+            os.close(self._master_fd)
+        except OSError:
+            pass
+
+
+def run_via_user_shell(
+    command: str,
+    cwd: str,
+    *,
+    env: Optional[Dict[str, str]] = None,
+    stream_sender: Optional[Callable[[str], None]] = None,
+    stop_event: Optional[threading.Event] = None,
+) -> Tuple[Union[subprocess.Popen, _PtyJob], threading.Thread, Dict[str, str]]:
+    """启动命令；返回 (proc_or_pty_job, reader_thread, result_holder)。
+
+    Unix 下 PTY 合并流写入 result_holder[\"stdout\"]；Windows 下 stdout/stderr 分写。
+    """
+    result_holder: Dict[str, str] = {}
+    child_env = dict(env or os.environ)
+
+    if sys.platform == "win32":
+        proc, reader_thread = _start_windows_powershell(command, cwd, child_env, stream_sender, stop_event, result_holder)
+        return proc, reader_thread, result_holder
+
+    proc, reader_thread = _start_unix_pty_shell(command, cwd, child_env, stream_sender, stop_event, result_holder)
+    return proc, reader_thread, result_holder
+
+
+def _start_windows_powershell(
+    command: str,
+    cwd: str,
+    env: Dict[str, str],
+    stream_sender: Optional[Callable[[str], None]],
+    stop_event: Optional[threading.Event],
+    result_holder: Dict[str, str],
+) -> Tuple[subprocess.Popen, threading.Thread]:
+    fd, path = tempfile.mkstemp(suffix=".ps1", prefix="flops-exec-")
+    try:
+        os.close(fd)
+        with open(path, "w", encoding="utf-8-sig", newline="\n") as f:
+            f.write(command)
+            if not command.endswith("\n"):
+                f.write("\n")
+        pwsh = shutil.which("pwsh")
+        if pwsh:
+            argv = [pwsh, "-Login", "-NoLogo", "-ExecutionPolicy", "Bypass", "-File", path]
+        else:
+            ps = shutil.which("powershell") or r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+            argv = [ps, "-NoLogo", "-ExecutionPolicy", "Bypass", "-File", path]
+
+        proc = subprocess.Popen(  # noqa: S603
+            argv,
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            **windows_subprocess_kwargs(),
+        )
+
+        script_path_holder = {"path": path}
+
+        def _run_reader() -> None:
+            try:
+                out, err = read_subprocess_stdout_stderr_realtime(
+                    proc,
+                    stream_sender=stream_sender,
+                    stop_event=stop_event,
+                    text=True,
+                )
+                result_holder["stdout"] = out or ""
+                result_holder["stderr"] = err or ""
+            finally:
+                p = script_path_holder.get("path")
+                if p:
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
+                    script_path_holder["path"] = ""
+
+        return proc, threading.Thread(target=_run_reader, daemon=True)
+    except Exception:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+
+
+def _start_unix_pty_shell(
+    command: str,
+    cwd: str,
+    env: Dict[str, str],
+    stream_sender: Optional[Callable[[str], None]],
+    stop_event: Optional[threading.Event],
+    result_holder: Dict[str, str],
+) -> Tuple[_PtyJob, threading.Thread]:
+    import pty  # Unix only
+
+    shell = default_user_shell()
+    resolved = shutil.which(shell) if not os.path.isfile(shell) else shell
+    if not resolved or not os.path.isfile(resolved):
+        resolved = shutil.which("zsh") or shutil.which("bash") or "/bin/sh"
+
+    script_fd, script_path = tempfile.mkstemp(suffix=".sh", prefix="flops-exec-")
+    try:
+        os.close(script_fd)
+        with open(script_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write("#!/bin/sh\nset +e\n")
+            f.write(command)
+            if not command.endswith("\n"):
+                f.write("\n")
+        os.chmod(script_path, 0o700)
+
+        master_fd, slave_fd = pty.openpty()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.close(master_fd)
+                os.setsid()
+                os.dup2(slave_fd, 0)
+                os.dup2(slave_fd, 1)
+                os.dup2(slave_fd, 2)
+                if slave_fd > 2:
+                    os.close(slave_fd)
+                os.chdir(cwd)
+                argv0 = os.path.basename(resolved)
+                os.execve(resolved, [argv0, "-il", script_path], env)
+            except Exception:
+                sys.exit(127)
+            sys.exit(127)
+
+        os.close(slave_fd)
+        job = _PtyJob(pid, master_fd)
+
+        script_holder = {"path": script_path}
+
+        def _run_reader() -> None:
+            try:
+                combined = _read_pty_master(master_fd, stream_sender=stream_sender, stop_event=stop_event)
+                result_holder["stdout"] = combined
+                result_holder["stderr"] = ""
+            finally:
+                job.close_master()
+                p = script_holder.get("path")
+                if p:
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
+                    script_holder["path"] = ""
+
+        return job, threading.Thread(target=_run_reader, daemon=True)
+    except Exception:
+        try:
+            os.unlink(script_path)
+        except OSError:
+            pass
+        raise
+

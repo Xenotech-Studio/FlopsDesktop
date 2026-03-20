@@ -56,6 +56,58 @@ function getRuntimeLaunchTarget() {
   };
 }
 
+/** 与交互式登录 shell 对齐的 PATH，供 Core 子进程继承（失败则沿用 process.env）。 */
+function tryGetLoginPathForCore() {
+  try {
+    if (process.platform === "win32") {
+      const sysRoot = process.env.SystemRoot || "C:\\Windows";
+      const psExe = path.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+      if (!fs.existsSync(psExe)) {
+        return null;
+      }
+      const r = spawnSync(
+        psExe,
+        [
+          "-NoLogo",
+          "-NoProfile",
+          "-Command",
+          "$u=[Environment]::GetEnvironmentVariable('Path','User');$m=[Environment]::GetEnvironmentVariable('Path','Machine');if($m -and $u){$m+';'+$u}elseif($m){$m}else{$u}",
+        ],
+        { encoding: "utf8", timeout: 12000, windowsHide: true },
+      );
+      if (r.error || r.status !== 0) {
+        return null;
+      }
+      const p = (r.stdout || "").replace(/\r/g, "").trim();
+      return p || null;
+    }
+    const shell = process.env.SHELL || "/bin/zsh";
+    if (!fs.existsSync(shell)) {
+      return null;
+    }
+    const r = spawnSync(shell, ["-ilc", 'printf %s "$PATH"'], {
+      encoding: "utf8",
+      timeout: 12000,
+    });
+    if (r.error || r.status !== 0) {
+      return null;
+    }
+    const p = (r.stdout || "").trim();
+    return p || null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+function buildCoreProcessEnv() {
+  const next = { ...process.env, FLOPDESKTOP_CORE_VERSION: app.getVersion() };
+  const loginPath = tryGetLoginPathForCore();
+  if (loginPath) {
+    next.PATH = loginPath;
+  }
+  return next;
+}
+
 function killRuntimeProcessTree(pid) {
   if (!pid) {
     return;
@@ -123,7 +175,7 @@ async function startPythonRuntime(options = {}) {
     stdio: background ? "ignore" : ["ignore", "pipe", "pipe"],
     detached: process.platform !== "win32" || background,
     ...(process.platform === "win32" && { windowsHide: true }),
-    env: { ...process.env, FLOPDESKTOP_CORE_VERSION: app.getVersion() },
+    env: buildCoreProcessEnv(),
   });
 
   if (background) {

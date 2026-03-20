@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useCallback } from "react";
 import {
   mergeDocumentBlocks,
   formatMessageTime,
@@ -57,6 +57,16 @@ export default function ChatTab({
   showModelPriceInDropdown,
   handleSelectModel,
 }) {
+  const setToolCardMode = useCallback(
+    (k, m) => {
+      setToolCardViewMode((prev) => {
+        if (prev[k] === m) return prev;
+        return { ...prev, [k]: m };
+      });
+    },
+    [setToolCardViewMode],
+  );
+
   if (historyDropdownOpen) {
     return (
       <div className="conversation-history-view" ref={historyDropdownRef}>
@@ -204,8 +214,6 @@ export default function ChatTab({
   }
 
   // conversationList.length > 0: conversation bar + chat area + composer
-  const setToolCardMode = (k, m) => setToolCardViewMode((prev) => ({ ...prev, [k]: m }));
-
   return (
     <>
       <div className="conversation-bar" ref={historyDropdownRef}>
