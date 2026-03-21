@@ -1,7 +1,8 @@
-import React, { useCallback } from "react";
+import React, { useCallback, useRef } from "react";
 import ModelPicker from "./ModelPicker.jsx";
 import ChatConversationPanel from "./ChatConversationPanel.jsx";
 import AppStreamMirror from "./AppStreamMirror.jsx";
+import { useComposerStackedLayout } from "../utils/useComposerStackedLayout.js";
 
 export default function ChatTab({
   session,
@@ -69,6 +70,22 @@ export default function ChatTab({
       });
     },
     [setToolCardViewMode],
+  );
+
+  const emptyComposerTextareaRef = useRef(null);
+  const emptyComposerStacked = useComposerStackedLayout(messageInput, emptyComposerTextareaRef);
+
+  const handleEmptyComposerKeyDown = useCallback(
+    (e) => {
+      if (e.key !== "Enter") return;
+      if (e.shiftKey) return;
+      if (e.nativeEvent.isComposing) return;
+      e.preventDefault();
+      if (loading) return;
+      if (!canSend) return;
+      e.currentTarget.form?.requestSubmit();
+    },
+    [loading, canSend],
   );
 
   if (historyDropdownOpen) {
@@ -158,7 +175,7 @@ export default function ChatTab({
         ) : null}
         <div className="composer-empty-row">
           <form onSubmit={handleSendMessage} className="composer-centered">
-            <div className="composer-pill">
+            <div className={`composer-pill${emptyComposerStacked ? " composer-pill--stacked" : ""}`}>
               <input
                 ref={attachmentInputRef}
                 type="file"
@@ -172,12 +189,17 @@ export default function ChatTab({
                   <path d="M5 12H19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
                 </svg>
               </button>
-              <input
+              <textarea
+                ref={emptyComposerTextareaRef}
                 className="composer-field"
+                rows={1}
                 value={messageInput}
                 onChange={(e) => setMessageInput(e.target.value)}
+                onKeyDown={handleEmptyComposerKeyDown}
                 placeholder="输入你的第一句话..."
                 disabled={loading}
+                autoComplete="off"
+                spellCheck
               />
               <button type="submit" disabled={!canSend} className="send-button" aria-label="Send">
                 ↑

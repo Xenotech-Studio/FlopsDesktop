@@ -21,6 +21,7 @@ import {
 } from "../utils/formatUsage.js";
 import { withTimeout, streamChatMessage, streamChatV2SubscribeLoop } from "../lib/streamChat.js";
 import { createAssistantChatStreamSession } from "../lib/createAssistantChatStreamSession.js";
+import { useComposerStackedLayout } from "../utils/useComposerStackedLayout.js";
 
 function isConversationNotFoundError(e) {
   const m = String(e?.message || e || "").toLowerCase();
@@ -75,6 +76,7 @@ function ChatConversationPanel({
   const currentStreamAbortRef = useRef(null);
   const manualStopRef = useRef(false);
   const attachmentInputRef = useRef(null);
+  const messageTextareaRef = useRef(null);
   const chatBottomRef = useRef(null);
   const fileCardScrollRefs = useRef({});
   const loadedRef = useRef(false);
@@ -135,6 +137,21 @@ function ChatConversationPanel({
   const canSend = useMemo(
     () => Boolean(session && messageInput.trim() && !loading),
     [session, messageInput, loading],
+  );
+
+  const composerStacked = useComposerStackedLayout(messageInput, messageTextareaRef);
+
+  const handleComposerKeyDown = useCallback(
+    (e) => {
+      if (e.key !== "Enter") return;
+      if (e.shiftKey) return;
+      if (e.nativeEvent.isComposing) return;
+      e.preventDefault();
+      if (loading) return;
+      if (!canSend) return;
+      e.currentTarget.form?.requestSubmit();
+    },
+    [loading, canSend],
   );
 
   const setToolCardMode = useCallback(
@@ -892,7 +909,7 @@ function ChatConversationPanel({
       {!conversationDeleted ? (
         <div className="composer-stack">
           <form onSubmit={handleSendMessage} className="composer">
-            <div className="composer-pill">
+            <div className={`composer-pill${composerStacked ? " composer-pill--stacked" : ""}`}>
               <input
                 ref={attachmentInputRef}
                 type="file"
@@ -906,12 +923,17 @@ function ChatConversationPanel({
                   <path d="M5 12H19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
                 </svg>
               </button>
-              <input
+              <textarea
+                ref={messageTextareaRef}
                 className="composer-field"
+                rows={1}
                 value={messageInput}
                 onChange={(e) => setMessageInput(e.target.value)}
+                onKeyDown={handleComposerKeyDown}
                 placeholder="Type a message"
                 disabled={loading}
+                autoComplete="off"
+                spellCheck
               />
               <button
                 type={loading ? "button" : "submit"}
