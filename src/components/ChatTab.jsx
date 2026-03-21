@@ -1,4 +1,4 @@
-import React, { useCallback, useRef } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import ModelPicker from "./ModelPicker.jsx";
 import ChatConversationPanel from "./ChatConversationPanel.jsx";
 import AppStreamMirror from "./AppStreamMirror.jsx";
@@ -61,6 +61,8 @@ export default function ChatTab({
   onPanelStreamingChange,
   showTokenUsageInChat,
   usageCurrencyDisplay,
+  welcomeComposerFocusTick = 0,
+  welcomeEntranceSkipToken = 0,
 }) {
   const setToolCardMode = useCallback(
     (k, m) => {
@@ -73,7 +75,81 @@ export default function ChatTab({
   );
 
   const emptyComposerTextareaRef = useRef(null);
+  const emptyStageRef = useRef(null);
+  /** 与 welcomeEntranceSkipToken 同步：切 tab 回 Chat 时 token 增大，跳过本场挂载的进场（快捷键会改 tick 以取消跳过） */
+  const lastHandledWelcomeSkipTokenRef = useRef(0);
+  const prevWelcomeComposerFocusTickRef = useRef(welcomeComposerFocusTick);
+  const skipWelcomeEntranceForTabRemountRef = useRef(false);
+  /** 仅当 tick 相对上次递增时聚焦（避免 tick>0 时切回 Chat 再次自动聚焦） */
+  const lastAppliedWelcomeFocusTickRef = useRef(welcomeComposerFocusTick);
   const emptyComposerStacked = useComposerStackedLayout(messageInput, emptyComposerTextareaRef);
+
+  /** 每次进入欢迎态（含全局快捷键）重播入场强调动效；网格渐隐与输入条 welcomeComposerDock 回落段对齐 */
+  useEffect(() => {
+    const tickChanged = welcomeComposerFocusTick !== prevWelcomeComposerFocusTickRef.current;
+    prevWelcomeComposerFocusTickRef.current = welcomeComposerFocusTick;
+    if (tickChanged) {
+      skipWelcomeEntranceForTabRemountRef.current = false;
+    }
+
+    if (conversationList.length !== 0 || historyDropdownOpen) return;
+    const el = emptyStageRef.current;
+    if (!el) return;
+
+    if (!tickChanged && welcomeEntranceSkipToken > lastHandledWelcomeSkipTokenRef.current) {
+      lastHandledWelcomeSkipTokenRef.current = welcomeEntranceSkipToken;
+      skipWelcomeEntranceForTabRemountRef.current = true;
+      return;
+    }
+    if (skipWelcomeEntranceForTabRemountRef.current && !tickChanged) {
+      return;
+    }
+    skipWelcomeEntranceForTabRemountRef.current = false;
+    /* 须与 app.css 中 .composer-empty-row 的 welcomeComposerDock / .composer-pill 的 welcomePillHalo 一致 */
+    const COMPOSER_DOCK_DELAY_MS = 180;
+    const COMPOSER_DOCK_DURATION_MS = 1050;
+    const COMPOSER_SETTLE_START_RATIO = 0.58;
+    const GRID_FADE_START_MS = COMPOSER_DOCK_DELAY_MS + COMPOSER_DOCK_DURATION_MS * COMPOSER_SETTLE_START_RATIO;
+    const GRID_FADE_DURATION_MS = COMPOSER_DOCK_DURATION_MS * (1 - COMPOSER_SETTLE_START_RATIO);
+    const PILL_HALO_DELAY_MS = 240;
+    const PILL_HALO_DURATION_MS = 1150;
+    const ENTER_CLEANUP_MS = PILL_HALO_DELAY_MS + PILL_HALO_DURATION_MS;
+    let cancelled = false;
+    el.classList.remove("chat-empty-stage--enter");
+    el.classList.remove("chat-empty-stage--exit-grid");
+    const r1 = requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (!cancelled) el.classList.add("chat-empty-stage--enter");
+      });
+    });
+    const tGridFade = window.setTimeout(() => {
+      if (!cancelled) el.classList.add("chat-empty-stage--exit-grid");
+    }, GRID_FADE_START_MS);
+    const tCleanup = window.setTimeout(() => {
+      if (!cancelled) {
+        el.classList.remove("chat-empty-stage--enter");
+        el.classList.remove("chat-empty-stage--exit-grid");
+      }
+    }, ENTER_CLEANUP_MS);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(r1);
+      window.clearTimeout(tGridFade);
+      window.clearTimeout(tCleanup);
+      el.classList.remove("chat-empty-stage--enter");
+      el.classList.remove("chat-empty-stage--exit-grid");
+    };
+  }, [conversationList.length, historyDropdownOpen, welcomeComposerFocusTick, welcomeEntranceSkipToken]);
+
+  useLayoutEffect(() => {
+    if (conversationList.length !== 0 || historyDropdownOpen) return;
+    const el = emptyComposerTextareaRef.current;
+    if (!el || el.disabled) return;
+    const tick = welcomeComposerFocusTick;
+    if (tick <= lastAppliedWelcomeFocusTickRef.current) return;
+    lastAppliedWelcomeFocusTickRef.current = tick;
+    el.focus({ preventScroll: true });
+  }, [welcomeComposerFocusTick, conversationList.length, historyDropdownOpen]);
 
   const handleEmptyComposerKeyDown = useCallback(
     (e) => {
@@ -153,7 +229,7 @@ export default function ChatTab({
 
   if (conversationList.length === 0) {
     return (
-      <div className="chat-empty-stage">
+      <div ref={emptyStageRef} className="chat-empty-stage">
         <h1 className="welcome-title">Hi, {session?.user_id ?? "用户"}</h1>
         <p className="welcome-subtitle">欢迎来到 Flops。输入第一句话开始对话。</p>
         {pendingAttachments.length > 0 ? (

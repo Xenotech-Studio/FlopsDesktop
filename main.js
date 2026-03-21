@@ -1,4 +1,15 @@
-const { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, dialog, shell, nativeTheme } = require("electron");
+const {
+  app,
+  BrowserWindow,
+  Menu,
+  Tray,
+  ipcMain,
+  nativeImage,
+  dialog,
+  shell,
+  nativeTheme,
+  globalShortcut,
+} = require("electron");
 const { spawnSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
@@ -28,6 +39,10 @@ const OPEN_DEV_TOOLS = !app.isPackaged;
 const IS_TRAY_STARTUP_MODE = process.argv.includes("--tray-startup");
 const TRAY_STARTUP_ARG = "--tray-startup";
 const RUNTIME_DOWN_QUIT_THRESHOLD = 8;
+
+/** macOS：Option+Space；Windows/Linux：Win/Super+Space（Windows 上可能与系统输入法切换冲突，注册失败时见控制台） */
+const GLOBAL_QUICK_OPEN_ACCELERATOR =
+  process.platform === "darwin" ? "Alt+Space" : "Super+Space";
 
 if (IS_TRAY_STARTUP_MODE && process.platform === "darwin") {
   try {
@@ -442,6 +457,48 @@ function showMainWindow() {
   mainWindow.focus();
 }
 
+function sendQuickOpenNewChatToRenderer() {
+  const win = mainWindow;
+  if (!win || win.isDestroyed()) return;
+  const wc = win.webContents;
+  if (wc.isDestroyed()) return;
+  const fire = () => {
+    if (!wc.isDestroyed()) wc.send("app:quick-open-new-chat");
+  };
+  if (wc.isLoading()) {
+    wc.once("did-finish-load", fire);
+  } else {
+    fire();
+  }
+}
+
+function quickOpenNewChatFromGlobalShortcut() {
+  if (!mainWindow) {
+    createWindow();
+  } else {
+    showMainWindow();
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.focus();
+    } catch (_e) {}
+  }
+  sendQuickOpenNewChatToRenderer();
+}
+
+function registerGlobalQuickOpenShortcut() {
+  try {
+    const ok = globalShortcut.register(GLOBAL_QUICK_OPEN_ACCELERATOR, quickOpenNewChatFromGlobalShortcut);
+    if (!ok) {
+      console.warn(
+        `[FlopsDesktop] Global shortcut not registered: ${GLOBAL_QUICK_OPEN_ACCELERATOR} (may be reserved by the OS or in use)`,
+      );
+    }
+  } catch (err) {
+    console.warn("[FlopsDesktop] Global shortcut register error:", err?.message || err);
+  }
+}
+
 function destroyTray() {
   if (tray) {
     tray.destroy();
@@ -676,6 +733,7 @@ app.whenReady().then(async () => {
       shell,
     });
     setupMainMenu();
+    registerGlobalQuickOpenShortcut();
     return;
   }
 
@@ -706,6 +764,11 @@ app.whenReady().then(async () => {
   setupMainMenu();
   createWindow();
   setupAutoUpdater();
+  registerGlobalQuickOpenShortcut();
+});
+
+app.on("will-quit", () => {
+  globalShortcut.unregisterAll();
 });
 
 app.on("before-quit", (event) => {

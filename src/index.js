@@ -101,6 +101,21 @@ function App() {
   const [downloadingVersion, setDownloadingVersion] = useState("");
   const [downloadingPercent, setDownloadingPercent] = useState(0);
   const [versionHistoryExpanded, setVersionHistoryExpanded] = useState(false);
+  /** 全局快捷键打开欢迎页时递增，供 ChatTab 聚焦居中输入框 */
+  const [welcomeComposerFocusTick, setWelcomeComposerFocusTick] = useState(0);
+  /** 仅点击主导航从非 Chat 切回 Chat 时递增，用于跳过欢迎页进场动画（快捷键不切 token，仍会播动画） */
+  const [welcomeEntranceSkipToken, setWelcomeEntranceSkipToken] = useState(0);
+
+  const selectMainTab = useCallback(
+    (next) => {
+      if (next === "chat" && activeTab !== "chat") {
+        setWelcomeEntranceSkipToken((t) => t + 1);
+      }
+      setActiveTab(next);
+    },
+    [activeTab],
+  );
+
   /** 展开更新说明的版本号，null 表示都折叠 */
   const [expandedChangelogVersion, setExpandedChangelogVersion] = useState(null);
   /** 欢迎弹窗：检测到版本变化（升级/降级）时展示；或从历史版本双击更新说明打开 */
@@ -1454,6 +1469,50 @@ function App() {
     }
   }
 
+  /** 与首次进入聊天一致：无 tab、居中输入框；不预创建服务端对话 */
+  function resetToWelcomeChatLayout() {
+    const cid = conversationIdRef.current;
+    if (currentStreamAbortRef.current) {
+      try {
+        currentStreamAbortRef.current.abort();
+      } catch (_e) {}
+      currentStreamAbortRef.current = null;
+    }
+    manualStopRef.current = false;
+    if (coreApi && typeof coreApi.cancelMessage === "function" && cid) {
+      coreApi.cancelMessage({ conversation_id: cid }).catch(() => {});
+    }
+    setConversationList([]);
+    setConversationId("");
+    setMessages([]);
+    setMessageInput("");
+    setPendingAttachments([]);
+    setStreamingFromEmptyLayout(false);
+    setStreamingText("");
+    setCurrentAssistantBlocks([]);
+    setStreamStatus("");
+    setLoading(false);
+    setHistoryDropdownOpen(false);
+    setTabContextMenu(null);
+    setToolCardViewMode({});
+    setStickyExpandVisibleByKey({});
+    setPanelStreamingById({});
+    setError("");
+    setSubmittingSafetyReviewId("");
+    if (coreApi && typeof coreApi.setOpenConversations === "function") {
+      coreApi.setOpenConversations([]).catch(() => {});
+    }
+  }
+
+  useEffect(() => {
+    if (!coreApi || typeof coreApi.onQuickOpenNewChat !== "function") return undefined;
+    return coreApi.onQuickOpenNewChat(() => {
+      setActiveTab("chat");
+      resetToWelcomeChatLayout();
+      setWelcomeComposerFocusTick((n) => n + 1);
+    });
+  }, [coreApi]);
+
   async function handleLogout() {
     setLoading(true);
     setError("");
@@ -1874,21 +1933,21 @@ function App() {
             <div className="tabs">
               <button
                 type="button"
-                onClick={() => setActiveTab("chat")}
+                onClick={() => selectMainTab("chat")}
                 className={`tab-button${activeTab === "chat" ? " is-active" : ""}`}
               >
                 Chat
               </button>
               <button
                 type="button"
-                onClick={() => setActiveTab("executer")}
+                onClick={() => selectMainTab("executer")}
                 className={`tab-button${activeTab === "executer" ? " is-active" : ""}`}
               >
                 Executer
               </button>
               <button
                 type="button"
-                onClick={() => setActiveTab("settings")}
+                onClick={() => selectMainTab("settings")}
                 className={`tab-button${activeTab === "settings" ? " is-active" : ""}`}
               >
                 设置
@@ -1969,6 +2028,8 @@ function App() {
               onPanelError={setError}
               showTokenUsageInChat={showTokenUsageInChat}
               usageCurrencyDisplay={usageCurrencyDisplay}
+              welcomeComposerFocusTick={welcomeComposerFocusTick}
+              welcomeEntranceSkipToken={welcomeEntranceSkipToken}
             />
           ) : null}
 
