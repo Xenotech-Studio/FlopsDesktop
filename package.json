@@ -1,6 +1,6 @@
 {
     "name": "FlopsDesktop",
-    "version": "0.0.7",
+    "version": "0.0.8",
     "main": "main.js",
     "bin": {
         "flops": "./cli/flops.js"

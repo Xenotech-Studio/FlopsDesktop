@@ -28,6 +28,7 @@
 - **请求格式**：JSON，`Content-Type: application/json`。
 - **认证**：需要登录的接口由 Core 在代理到服务器时自动附加当前 session 的 `Authorization: Bearer {access_token}`；调用方只需保证已通过 Core 完成登录（见认证接口）。
 - **健康检查**：`GET /health`，用于探测 Core 是否已启动。
+- **桌面端兼容**：Electron 主进程与渲染进程对本地 Core 请求优先使用本文档中的 `/core/*`；若收到 **HTTP 404**，会自动再试与路径等价的 **`/v1/*`**（旧版 Core 仍只注册 `v1` 时，可正常完成登录、`runtime/shutdown` 等）。
 
 ---
 
@@ -37,50 +38,58 @@
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | /v1/runtime/info | 获取运行时状态（是否已连接服务器、执行器是否已注册等）。响应可包含 `core_version`（字符串，可选）：当前 Core 进程版本号，由启动方注入，便于与桌面端本体版本对比。 |
-| POST | /v1/executor/offline | 上报本机执行器离线 |
-| POST | /v1/runtime/shutdown | 请求 Core 关闭自身 |
+| GET | /core/runtime/info | 获取运行时状态（是否已连接服务器、执行器是否已注册等）。响应可包含 `core_version`（字符串，可选）：当前 Core 进程版本号，由启动方注入，便于与桌面端本体版本对比。 |
+| POST | /core/executor/offline | 上报本机执行器离线 |
+| POST | /core/runtime/shutdown | 请求 Core 关闭自身 |
 
 ### 3.2 认证
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| POST | /v1/auth/login | 登录。body: `{ user_id, password, server_base_url, device_name }`。Core 向服务器发起登录并保存 session。 |
-| POST | /v1/auth/logout | 登出，清除本地 session。 |
-| GET | /v1/auth/session | 获取当前 session（若已登录）。 |
-| GET | /v1/auth/validate | 校验当前 session 是否仍有效。 |
+| POST | /core/auth/login | 登录。body: `{ user_id, password, server_base_url, device_name }`。Core 向服务器发起登录并保存 session。 |
+| POST | /core/auth/logout | 登出，清除本地 session。 |
+| GET | /core/auth/session | 获取当前 session（若已登录）。 |
+| GET | /core/auth/validate | 校验当前 session 是否仍有效。 |
 
 ### 3.3 聊天
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | /v1/chat/conversations | 获取当前用户的对话列表。 |
-| GET | /v1/chat/conversations/:id | 获取指定对话详情。 |
-| DELETE | /v1/chat/conversations/:id | 删除指定对话（对话对象及全部消息记录）。代理到服务器 `DELETE /api/conversations/:id`。 |
-| POST | /v1/chat/start | 创建新对话。 |
-| POST | /v1/chat/send | 发送消息。body: `{ message, conversation_id? }`。 |
-| POST | /v1/chat/cancel | 取消当前轮回复。body: `{ conversation_id? }` 等。 |
-| POST | /v1/chat/safety/decision | 提交安全确认（工具执行确认）。body 由前端约定。 |
-| GET (SSE) | /v1/chat/stream | 流式接收回复（Server-Sent Events）。参数由前端约定。 |
+| GET | /core/chat/conversations | 获取当前用户的对话列表。 |
+| GET | /core/chat/conversations/:id | 获取指定对话详情。 |
+| DELETE | /core/chat/conversations/:id | 删除指定对话（对话对象及全部消息记录）。代理到服务器 `DELETE /api/conversations/:id`。 |
+| POST | /core/chat/start | 创建新对话。 |
+| POST | /core/chat/send | 发送消息。body: `{ message, conversation_id? }`。 |
+| POST | /core/chat/cancel | 取消当前轮回复。body: `{ conversation_id? }` 等。 |
+| POST | /core/chat/safety/decision | 提交安全确认（工具执行确认）。body 由前端约定。 |
+| POST (SSE) | /core/chat/stream | 流式接收回复（Server-Sent Events）。body 可为发消息、`regenerate`、或 `subscribe_only`+`run_id`+`replay_from`（与 Web `chat_v2` 一致）；Core 代理到远端 `POST .../api/conversations/{id}/chat_v2`。 |
 
 ### 3.4 模型
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | /v1/models/config | 获取当前用户的模型配置。代理到服务器 `GET /api/models/config`，返回包含 `available_models`（当前 allowlist 内的模型）、`all_models`（全量目录）、`allowlist_ids`（当前用户勾选的模型 ID 列表）、`selected_model`、`default_model`、`model_price_reference` 等。 |
-| POST | /v1/models/select | 设置当前使用的模型。body: `{ "model": "<model_id>" }`。代理到服务器 `POST /api/models/select`。 |
-| POST | /v1/models/allowlist | 设置当前用户的模型 allowlist。body: `{ "model_ids": ["id1", "id2", ...] }`。**需在 Core 中实现**：代理到服务器 `POST {server_base_url}/api/models/allowlist`，携带当前 session 的 Authorization。返回与 GET /v1/models/config 结构一致（含更新后的 `allowlist_ids`、`available_models` 等）。若未实现，GUI/CLI 会收到 404。 |
+| GET | /core/models/config | 获取当前用户的模型配置。代理到服务器 `GET /api/models/config`，返回包含 `available_models`（当前 allowlist 内的模型）、`all_models`（全量目录）、`allowlist_ids`（当前用户勾选的模型 ID 列表）、`selected_model`、`default_model`、`model_price_reference` 等。 |
+| POST | /core/models/select | 设置当前使用的模型。body: `{ "model": "<model_id>" }`。代理到服务器 `POST /api/models/select`。 |
+| POST | /core/models/allowlist | 设置当前用户的模型 allowlist。body: `{ "model_ids": ["id1", "id2", ...] }`。**需在 Core 中实现**：代理到服务器 `POST {server_base_url}/api/models/allowlist`，携带当前 session 的 Authorization。返回与 GET /core/models/config 结构一致（含更新后的 `allowlist_ids`、`available_models` 等）。若未实现，GUI/CLI 会收到 404。 |
 
-### 3.5 执行器
+### 3.5 用户用量与显示偏好
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | /v1/executor/config | 获取执行器配置。 |
-| POST | /v1/executor/config | 设置执行器配置。 |
-| POST | /v1/executor/command | 执行命令。 |
-| POST | /v1/executor/files/list | 列出文件。 |
-| POST | /v1/executor/files/read | 读取文件内容。 |
-| POST | /v1/executor/project/run-summary | 获取项目运行摘要。 |
+| GET | /core/user/usage-summary?days=90 | 当前用户用量汇总（UTC 按日聚合等）。代理到 `GET {server_base_url}/api/user/usage-summary`。`days` 1–366，默认 90。 |
+| GET | /core/user/layout-preferences | 读取布局/显示偏好（含 `show_token_usage_in_chat`、`usage_currency_display` 等）。代理到 `GET .../api/user/layout-preferences`。 |
+| POST | /core/user/layout-preferences | 合并写入显示偏好。body 为 JSON 对象，字段与 Web 端一致。代理到 `POST .../api/user/layout-preferences`。 |
+
+### 3.6 执行器
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | /core/executor/config | 获取执行器配置。 |
+| POST | /core/executor/config | 设置执行器配置。 |
+| POST | /core/executor/command | 执行命令。 |
+| POST | /core/executor/files/list | 列出文件。 |
+| POST | /core/executor/files/read | 读取文件内容。 |
+| POST | /core/executor/project/run-summary | 获取项目运行摘要。 |
 
 ---
 
@@ -88,9 +97,11 @@
 
 除健康检查、运行时启停、本机执行器上报等本地行为外，Core 的多数接口会**代理**到用户登录时指定的 Flops 服务器（`server_base_url`），并在请求头中带上该用户的 `Authorization: Bearer {access_token}`。具体路径对应关系由 Core 实现决定，例如：
 
-- `GET /v1/models/config` → `GET {server_base_url}/api/models/config`
-- `POST /v1/models/select` → `POST {server_base_url}/api/models/select`
-- `POST /v1/models/allowlist` → `POST {server_base_url}/api/models/allowlist`
+- `GET /core/models/config` → `GET {server_base_url}/api/models/config`
+- `POST /core/models/select` → `POST {server_base_url}/api/models/select`
+- `POST /core/models/allowlist` → `POST {server_base_url}/api/models/allowlist`
+- `GET /core/user/usage-summary` → `GET {server_base_url}/api/user/usage-summary`
+- `GET|POST /core/user/layout-preferences` → 同上路径的 `layout-preferences`
 - 认证、聊天、执行器等同理，对应服务器端相应 API。
 
 服务器端 API 的详细定义见项目根目录下面向**整个系统/服务端**的文档，不在此 Core API 文档中重复。

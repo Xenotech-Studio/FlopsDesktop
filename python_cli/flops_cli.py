@@ -128,7 +128,7 @@ def run_login(args: argparse.Namespace) -> int:
     ensure_runtime()
     try:
         resp = _request(
-            "/v1/auth/login",
+            "/core/auth/login",
             method="POST",
             payload={
                 "user_id": args.user_id,
@@ -147,7 +147,7 @@ def run_login(args: argparse.Namespace) -> int:
 def run_logout() -> int:
     ensure_runtime()
     try:
-        print_json(_request("/v1/auth/logout", method="POST", payload={}))
+        print_json(_request("/core/auth/logout", method="POST", payload={}))
         return 0
     except urllib.error.HTTPError as exc:
         print(exc.read().decode("utf-8"), file=sys.stderr)
@@ -157,7 +157,7 @@ def run_logout() -> int:
 def run_session() -> int:
     ensure_runtime()
     try:
-        print_json(_request("/v1/auth/session", method="GET"))
+        print_json(_request("/core/auth/session", method="GET"))
         return 0
     except urllib.error.HTTPError as exc:
         print(exc.read().decode("utf-8"), file=sys.stderr)
@@ -168,7 +168,7 @@ def run_model(args: argparse.Namespace) -> int:
     """查询当前登录用户在服务器上使用的模型配置（需先 login）。"""
     ensure_runtime()
     try:
-        resp = _request("/v1/models/config", method="GET")
+        resp = _request("/core/models/config", method="GET")
         if getattr(args, "json", False):
             print_json(resp)
         else:
@@ -198,14 +198,14 @@ def run_allowlist(args: argparse.Namespace) -> int:
             if not model_ids:
                 print("请至少提供一个模型 ID，例如: flops allowlist --set openrouter/qwen/qwen-plus,openrouter/free", file=sys.stderr)
                 return 1
-            resp = _request("/v1/models/allowlist", method="POST", payload={"model_ids": model_ids})
+            resp = _request("/core/models/allowlist", method="POST", payload={"model_ids": model_ids})
             if getattr(args, "json", False):
                 print_json(resp)
             else:
                 print(resp.get("message", "Allowlist 已更新"))
                 print("当前 allowlist:", resp.get("allowlist_ids", []))
             return 0
-        resp = _request("/v1/models/config", method="GET")
+        resp = _request("/core/models/config", method="GET")
         if getattr(args, "json", False):
             print_json(resp)
         else:
@@ -232,7 +232,7 @@ def run_chat(args: argparse.Namespace) -> int:
     if args.conversation_id:
         payload["conversation_id"] = args.conversation_id
     try:
-        resp = _request("/v1/chat/send", method="POST", payload=payload, timeout=240)
+        resp = _request("/core/chat/send", method="POST", payload=payload, timeout=240)
         answer = resp.get("assistant_message", "")
         if args.json:
             print_json(resp)

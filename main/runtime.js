@@ -237,7 +237,7 @@ async function reportExecutorOfflineBestEffort() {
     if (!reachable) {
       return { ok: false, mode: "runtime_unreachable" };
     }
-    await requestRuntime("/v1/executor/offline", {
+    await requestRuntime("/core/executor/offline", {
       method: "POST",
       body: JSON.stringify({}),
     });
@@ -253,7 +253,7 @@ async function requestRuntimeShutdownBestEffort() {
     if (!reachable) {
       return { ok: true, mode: "already_stopped" };
     }
-    await requestRuntime("/v1/runtime/shutdown", {
+    await requestRuntime("/core/runtime/shutdown", {
       method: "POST",
       body: JSON.stringify({}),
     });
@@ -298,7 +298,7 @@ async function requestRuntimeWithAutoStart(pathname, init) {
 
 async function requestRuntimeStatusOnly() {
   try {
-    return await requestRuntime("/v1/runtime/info");
+    return await requestRuntime("/core/runtime/info");
   } catch (_error) {
     return {
       ok: false,

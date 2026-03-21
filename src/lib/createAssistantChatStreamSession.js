@@ -1,0 +1,297 @@
+import { mergeDocumentBlocks } from "../flops-chat-ui";
+import { saveDocumentToFlowdoc } from "./flowdocApi.js";
+import { mergeToolResultChunk } from "../utils/toolResultPatch.js";
+
+/**
+ * 与 FlopsWeb chat_v2 SSE 对齐的助手流：解析事件并维护 localAssistantBlocks / finalText。
+ * 供发送、重新回答、subscribe_only 恢复共用。
+ */
+export function createAssistantChatStreamSession({
+  panelId,
+  coreApi,
+  onConversationMetaUpdate,
+  setStreamStatus,
+  setCurrentAssistantBlocks,
+  setStreamingText,
+  allowConversationTitle = false,
+}) {
+  let finalText = "";
+  let streamDone = false;
+  let localAssistantBlocks = [];
+  let saveDocDebounceTimer = null;
+  let stopDocSavePromise = null;
+
+  const syncBlocks = () => {
+    setCurrentAssistantBlocks([...localAssistantBlocks]);
+    finalText = localAssistantBlocks
+      .filter((b) => b.type === "text")
+      .map((b) => b.content)
+      .join("");
+    setStreamingText(finalText);
+    const merged = mergeDocumentBlocks(localAssistantBlocks);
+    const docBlock = merged.find((b) => b.type === "document_block" && b.in_progress && b.doc_id);
+    if (docBlock && docBlock.content !== undefined && coreApi?.runtimeBaseUrl) {
+      if (saveDocDebounceTimer) clearTimeout(saveDocDebounceTimer);
+      saveDocDebounceTimer = setTimeout(() => {
+        saveDocDebounceTimer = null;
+        saveDocumentToFlowdoc(coreApi.runtimeBaseUrl, docBlock.doc_id, docBlock.content).catch((err) =>
+          console.warn("[FlowDoc] 流式同步失败:", err),
+        );
+      }, 600);
+    }
+  };
+
+  const appendTextChunk = (chunk) => {
+    if (!chunk) return;
+    const last = localAssistantBlocks[localAssistantBlocks.length - 1];
+    if (last && last.type === "text") {
+      last.content += chunk;
+    } else {
+      localAssistantBlocks = [...localAssistantBlocks, { type: "text", content: chunk }];
+    }
+    syncBlocks();
+  };
+
+  const upsertToolBlock = (toolName, patch) => {
+    const normalizedName = String(toolName || "unknown_tool");
+    let updated = false;
+    localAssistantBlocks = localAssistantBlocks.map((item) => {
+      if (!updated && item.type === "tool" && item.tool_name === normalizedName && item.status !== "completed") {
+        updated = true;
+        return { ...item, ...patch };
+      }
+      return item;
+    });
+    if (!updated) {
+      localAssistantBlocks = [
+        ...localAssistantBlocks,
+        {
+          type: "tool",
+          tool_name: normalizedName,
+          status: patch.status || "running",
+          arguments: patch.arguments ?? "",
+          result: patch.result ?? null,
+        },
+      ];
+    }
+    syncBlocks();
+  };
+
+  const findLastToolBlockByIndex = (index) => {
+    for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
+      if (localAssistantBlocks[i].type === "tool" && localAssistantBlocks[i].index === index) return i;
+    }
+    return -1;
+  };
+
+  const upsertToolBlockByIndex = (idx, name, patch) => {
+    const i = findLastToolBlockByIndex(idx);
+    const existingCompleted = i >= 0 && localAssistantBlocks[i].status === "completed";
+    if (i >= 0 && !existingCompleted) {
+      localAssistantBlocks[i] = { ...localAssistantBlocks[i], ...patch };
+    } else {
+      localAssistantBlocks = [
+        ...localAssistantBlocks,
+        {
+          type: "tool",
+          index: idx,
+          tool_name: name || "",
+          status: "pending",
+          arguments: "",
+          result: null,
+          ...patch,
+        },
+      ];
+    }
+    syncBlocks();
+  };
+
+  function onEvent(eventPayload) {
+    if (eventPayload.type === "v2_run") return;
+    if (allowConversationTitle && eventPayload.type === "conversation_title" && typeof eventPayload.title === "string") {
+      onConversationMetaUpdate?.(panelId, { title: eventPayload.title });
+    }
+    if (eventPayload.error) {
+      throw new Error(eventPayload.error);
+    }
+    if (eventPayload.type === "thinking") {
+      setStreamStatus("thinking");
+    }
+    if (eventPayload.type === "checking_tools") {
+      setStreamStatus("checking_tools");
+    }
+    if (eventPayload.type === "tool_call_start") {
+      const idx = eventPayload.index ?? 0;
+      upsertToolBlockByIndex(idx, eventPayload.name, {
+        tool_name: eventPayload.name || "",
+        status: "pending",
+        arguments: "",
+        streaming_content: "",
+      });
+    }
+    if (eventPayload.type === "tool_call_delta") {
+      const idx = eventPayload.index ?? 0;
+      const i = findLastToolBlockByIndex(idx);
+      if (i >= 0) {
+        localAssistantBlocks[i] = {
+          ...localAssistantBlocks[i],
+          arguments: (localAssistantBlocks[i].arguments || "") + (eventPayload.arguments_delta || ""),
+        };
+        syncBlocks();
+      }
+    }
+    if (eventPayload.type === "tool_call_ready") {
+      const idx = eventPayload.index ?? 0;
+      upsertToolBlockByIndex(idx, eventPayload.name, {
+        tool_name: eventPayload.name || "",
+        arguments: eventPayload.arguments ?? "{}",
+        status: "waiting",
+      });
+    }
+    if (eventPayload.type === "tool_call_executing") {
+      const idx = eventPayload.index ?? 0;
+      const i = findLastToolBlockByIndex(idx);
+      if (i >= 0) {
+        localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: "running" };
+        setStreamStatus("tool_running");
+        syncBlocks();
+      }
+    }
+    if (eventPayload.type === "tool_call_done") {
+      const idx = eventPayload.index ?? 0;
+      const i = findLastToolBlockByIndex(idx);
+      if (i >= 0) {
+        localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: "completed" };
+        setStreamStatus("tool_result");
+        syncBlocks();
+      }
+    }
+    if (eventPayload.type === "tool_start") {
+      setStreamStatus("tool_running");
+      if (typeof eventPayload.index === "number") {
+        upsertToolBlockByIndex(eventPayload.index, eventPayload.tool_name, {
+          status: "running",
+          arguments: eventPayload.arguments ?? "",
+          streaming_content: "",
+        });
+      } else {
+        upsertToolBlock(eventPayload.tool_name, {
+          status: "running",
+          arguments: eventPayload.arguments ?? "",
+          streaming_content: "",
+        });
+      }
+    }
+    if (eventPayload.type === "tool_stream") {
+      const chunk = typeof eventPayload.chunk === "string" ? eventPayload.chunk : "";
+      if (chunk) {
+        setCurrentAssistantBlocks((prev) => {
+          const list = [...prev];
+          const toolName = eventPayload.tool_name || "local_cursor_agent";
+          for (let i = list.length - 1; i >= 0; i--) {
+            if (list[i].type === "tool" && list[i].tool_name === toolName && list[i].status === "running") {
+              const cur = list[i].streaming_content || "";
+              let next;
+              if (chunk.startsWith(cur)) {
+                next = chunk;
+              } else if (cur.endsWith(chunk) || chunk === cur) {
+                next = cur;
+              } else {
+                next = cur + chunk;
+              }
+              list[i] = { ...list[i], streaming_content: next };
+              break;
+            }
+          }
+          return list;
+        });
+      }
+    }
+    if (eventPayload.type === "safety_confirmation_required") {
+      setStreamStatus("awaiting_safety_confirmation");
+      upsertToolBlock(eventPayload.tool_name, {
+        status: "awaiting_confirmation",
+        arguments: eventPayload.command || eventPayload.arguments || "",
+        review_id: eventPayload.review_id || "",
+        conversation_id: eventPayload.conversation_id || panelId || "",
+        review: eventPayload.review || {},
+        command: eventPayload.command || "",
+        cwd: eventPayload.cwd || "",
+      });
+    }
+    if (eventPayload.type === "tool_result_chunk") {
+      const idx = eventPayload.index ?? 0;
+      const i = findLastToolBlockByIndex(idx);
+      if (i >= 0) {
+        const result = mergeToolResultChunk(localAssistantBlocks[i].result, eventPayload);
+        localAssistantBlocks[i] = { ...localAssistantBlocks[i], result };
+        syncBlocks();
+      }
+    }
+    if (eventPayload.type === "tool_result") {
+      setStreamStatus("tool_result");
+      if (typeof eventPayload.index === "number") {
+        const i = findLastToolBlockByIndex(eventPayload.index);
+        if (i >= 0) {
+          localAssistantBlocks[i] = {
+            ...localAssistantBlocks[i],
+            status: "completed",
+            result: eventPayload.result,
+          };
+          syncBlocks();
+        }
+      } else {
+        upsertToolBlock(eventPayload.tool_name, { status: "completed", result: eventPayload.result });
+      }
+      if (eventPayload.tool_name === "stop_doc_recording") {
+        const docId = eventPayload.result?.doc_id;
+        const startIdx = localAssistantBlocks.findIndex((b) => b.type === "tool" && b.tool_name === "start_doc_recording");
+        const textParts =
+          startIdx >= 0
+            ? localAssistantBlocks
+                .slice(startIdx + 1)
+                .filter((b) => b.type === "text")
+                .map((b) => b.content || "")
+            : [];
+        const content = textParts.join("\n\n").trim();
+        if (docId && coreApi?.runtimeBaseUrl) {
+          stopDocSavePromise = saveDocumentToFlowdoc(coreApi.runtimeBaseUrl, docId, content).catch((err) => {
+            console.warn("[FlowDoc] 文档落盘失败:", err);
+            return null;
+          });
+        }
+      }
+    }
+    if (typeof eventPayload.content === "string" && eventPayload.content.length > 0) {
+      setStreamStatus("streaming_text");
+      appendTextChunk(eventPayload.content);
+    }
+    if (eventPayload.done === true) {
+      streamDone = true;
+    }
+  }
+
+  return {
+    onEvent,
+    async applyStopDocSnapshot() {
+      if (stopDocSavePromise) {
+        const snapshotId = await stopDocSavePromise;
+        if (snapshotId != null) {
+          localAssistantBlocks = localAssistantBlocks.map((item) => {
+            if (item.type === "tool" && item.tool_name === "stop_doc_recording") {
+              return { ...item, result: { ...(item.result || {}), snapshot_id: snapshotId } };
+            }
+            return item;
+          });
+        }
+      }
+      finalText = localAssistantBlocks
+        .filter((b) => b.type === "text")
+        .map((b) => b.content)
+        .join("");
+    },
+    getStreamDone: () => streamDone,
+    getFinalText: () => finalText,
+    getLocalAssistantBlocks: () => localAssistantBlocks,
+  };
+}

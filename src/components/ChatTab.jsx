@@ -1,15 +1,11 @@
 import React, { useCallback } from "react";
-import {
-  mergeDocumentBlocks,
-  formatMessageTime,
-  MarkdownContent,
-  ToolBlockRenderer,
-} from "../flops-chat-ui";
-import DocumentBlockWrap from "./DocumentBlockWrap.jsx";
 import ModelPicker from "./ModelPicker.jsx";
+import ChatConversationPanel from "./ChatConversationPanel.jsx";
+import AppStreamMirror from "./AppStreamMirror.jsx";
 
 export default function ChatTab({
   session,
+  coreApi,
   historyDropdownOpen,
   setHistoryDropdownOpen,
   historyDropdownRef,
@@ -17,7 +13,8 @@ export default function ChatTab({
   conversationList,
   conversationId,
   persistedOpenConversations,
-  switchToConversation,
+  selectConversation,
+  openOrSelectConversation,
   closeConversationTab,
   handleDeleteConversation,
   handleStartConversation,
@@ -56,6 +53,11 @@ export default function ChatTab({
   modelPriceReference,
   showModelPriceInDropdown,
   handleSelectModel,
+  streamingFromEmptyLayout,
+  updateConversationMeta,
+  onPanelError,
+  panelStreamingById,
+  onPanelStreamingChange,
 }) {
   const setToolCardMode = useCallback(
     (k, m) => {
@@ -86,7 +88,7 @@ export default function ChatTab({
                   <button
                     type="button"
                     className="conversation-history-item"
-                    onClick={() => switchToConversation(c.id)}
+                    onClick={() => openOrSelectConversation(c.id, { title: c.title, updated_at: c.updated_at })}
                   >
                     <span className="conversation-history-title">{c.title}</span>
                   </button>
@@ -219,12 +221,16 @@ export default function ChatTab({
       <div className="conversation-bar" ref={historyDropdownRef}>
         <div className="conversation-tabs-wrap">
           <div className="conversation-tabs">
-            {conversationList.map((c) => (
+            {conversationList.map((c) => {
+              const tabStreaming =
+                Boolean(panelStreamingById?.[c.id]) ||
+                Boolean(streamingFromEmptyLayout && conversationId === c.id && loading);
+              return (
               <button
                 key={c.id}
                 type="button"
-                className={`conversation-tab${conversationId === c.id ? " is-active" : ""}`}
-                onClick={() => switchToConversation(c.id)}
+                className={`conversation-tab${conversationId === c.id ? " is-active" : ""}${tabStreaming ? " is-streaming" : ""}`}
+                onClick={() => selectConversation(c.id)}
                 onContextMenu={(e) => {
                   e.preventDefault();
                   setTabContextMenu({ id: c.id, x: e.clientX, y: e.clientY });
@@ -232,6 +238,11 @@ export default function ChatTab({
                 title={c.title}
               >
                 <span className="conversation-tab-label">{c.title}</span>
+                {tabStreaming ? (
+                  <span className="conversation-tab-stream-slot" aria-hidden="true">
+                    <span className="conversation-tab-stream-spinner" />
+                  </span>
+                ) : null}
                 <span className="conversation-tab-close" aria-hidden="true">
                   <span
                     className="conversation-tab-close-hit"
@@ -251,7 +262,8 @@ export default function ChatTab({
                   <span className="conversation-tab-close-gradient" />
                 </span>
               </button>
-            ))}
+            );
+            })}
           </div>
         </div>
         {tabContextMenu ? (
@@ -318,259 +330,78 @@ export default function ChatTab({
         </div>
       </div>
 
-      <div className="chat-area">
-        {messages.length === 0 ? (
-          <div className="empty">No messages yet. Start with a greeting.</div>
-        ) : (() => {
-          let lastAssistantIdx = -1;
-          for (let i = messages.length - 1; i >= 0; i--) {
-            if (messages[i].role === "assistant") {
-              lastAssistantIdx = i;
-              break;
-            }
-          }
-          return messages.map((msg, idx) => {
-            if (msg.role === "error") {
-              const afterUserIndexErr = messages.slice(0, idx).filter((m) => m.role === "user").length - 1;
-              return (
-                <div key={`${msg.role}-${idx}`} className="chat-error-item">
-                  <p className="error-message">{msg.content}</p>
-                  {afterUserIndexErr >= 0 ? (
-                    <div className="markdown-content-toolbar markdown-content-toolbar-end">
-                      <button
-                        type="button"
-                        className="markdown-regenerate-btn"
-                        onClick={() => handleRegenerate(afterUserIndexErr)}
-                        disabled={!conversationId || loading}
-                        title="重新回答"
-                        aria-label="重新回答"
-                      >
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                          <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
-                          <path d="M3 3v5h5"/>
-                        </svg>
-                      </button>
-                    </div>
-                  ) : null}
-                </div>
-              );
-            }
-            const isUser = msg.role === "user";
-            const isLastAssistant = !isUser && idx === lastAssistantIdx;
-            const afterUserIndex =
-              !isUser && msg.role === "assistant"
-                ? messages.slice(0, idx).filter((m) => m.role === "user").length - 1
-                : -1;
-            const lastTextBlockIdx =
-              !isUser && msg.role === "assistant" && msg.blocks?.length
-                ? (() => {
-                    let last = -1;
-                    msg.blocks.forEach((b, i) => {
-                      if (b.type === "text") last = i;
-                    });
-                    return last;
-                  })()
-                : -1;
-            return (
-              <div key={`${msg.role}-${idx}`} className={isUser ? "user-bubble-wrap" : "assistant-bubble-wrap"}>
-                {isUser && msg.metadata?.timestamp ? (
-                  <div className="user-message-time">{formatMessageTime(msg.metadata.timestamp)}</div>
-                ) : null}
-                <div className={`bubble ${isUser ? "user-bubble" : "assistant-bubble"}`}>
-                  {!isUser ? <span className="bubble-role">Flops</span> : null}
-                  {!isUser && msg.blocks && msg.blocks.length > 0 ? (
-                    <>
-                      <div className="tool-cards-wrap">
-                        {msg.blocks.map((block, blockIdx) =>
-                          block.type === "text" ? (
-                            <div key={`msg-text-${idx}-${blockIdx}`} className="assistant-text-block">
-                              <MarkdownContent
-                                text={block.content}
-                                showCopyButton={isLastAssistant && blockIdx === lastTextBlockIdx}
-                                showRegenerateButton={blockIdx === lastTextBlockIdx}
-                                onRegenerate={afterUserIndex >= 0 ? () => handleRegenerate(afterUserIndex) : undefined}
-                                regenerateDisabled={!conversationId || loading}
-                              />
-                            </div>
-                          ) : block.type === "document_block" ? (
-                            <DocumentBlockWrap key={`msg-doc-${idx}-${blockIdx}`} block={block} />
-                          ) : (
-                            <ToolBlockRenderer
-                              key={`msg-tool-${idx}-${blockIdx}`}
-                              block={block}
-                              cardKey={`msg-tool-${idx}-${blockIdx}`}
-                              conversationId={conversationId}
-                              toolCardViewMode={toolCardViewMode}
-                              setToolCardMode={setToolCardMode}
-                              stickyExpandVisibleByKey={stickyExpandVisibleByKey}
-                              fileCardScrollRefs={fileCardScrollRefs}
-                              onSafetyDecision={handleSafetyDecision}
-                              submittingSafetyReviewId={submittingSafetyReviewId}
-                            />
-                          ),
-                        )}
-                      </div>
-                      {lastTextBlockIdx === -1 && afterUserIndex >= 0 ? (
-                        <div className="markdown-content-toolbar markdown-content-toolbar-end">
-                          <button
-                            type="button"
-                            className="markdown-regenerate-btn"
-                            onClick={() => handleRegenerate(afterUserIndex)}
-                            disabled={!conversationId || loading}
-                            title="重新回答"
-                            aria-label="重新回答"
-                          >
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                              <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
-                              <path d="M3 3v5h5"/>
-                            </svg>
-                          </button>
-                        </div>
-                      ) : null}
-                    </>
-                  ) : isUser ? (
-                    msg.content
-                  ) : (
-                    <MarkdownContent
-                      text={msg.content}
-                      showCopyButton={isLastAssistant}
-                      showRegenerateButton
-                      onRegenerate={afterUserIndex >= 0 ? () => handleRegenerate(afterUserIndex) : undefined}
-                      regenerateDisabled={!conversationId || loading}
-                    />
-                  )}
-                </div>
-              </div>
-            );
-          });
-        })()}
-        {loading ? (
-          <div className="assistant-bubble-wrap">
-            <div className="bubble assistant-bubble">
-              <span className="bubble-role">
-                Flops (
-                {streamStatus === "thinking"
-                  ? "thinking"
-                  : streamStatus === "checking_tools"
-                    ? "checking tools"
-                    : streamStatus === "tool_running" || streamStatus === "tool_result"
-                      ? "calling tools"
-                      : streamStatus === "awaiting_safety_confirmation"
-                        ? "awaiting confirmation"
-                        : "talking"}
-                )
-              </span>
-              {(() => {
-                const streamBlocks =
-                  currentAssistantBlocks.length > 0
-                    ? mergeDocumentBlocks(currentAssistantBlocks)
-                    : streamingText
-                      ? mergeDocumentBlocks([{ type: "text", content: streamingText }])
-                      : [];
-                if (streamBlocks.length === 0) {
-                  return (
-                    <div className="tool-cards-wrap">
-                      <div className="assistant-text-block">
-                        <MarkdownContent text={streamingText || "Thinking..."} />
-                      </div>
-                    </div>
-                  );
-                }
-                return (
-                  <div className="tool-cards-wrap">
-                    {streamBlocks.map((block, idx) =>
-                      block.type === "text" ? (
-                        <div key={`stream-text-${idx}`} className="assistant-text-block">
-                          <MarkdownContent text={block.content} />
-                        </div>
-                      ) : block.type === "document_block" ? (
-                        <DocumentBlockWrap key={`stream-doc-${idx}`} block={block} />
-                      ) : (
-                        <ToolBlockRenderer
-                          key={`stream-tool-${idx}`}
-                          block={block}
-                          cardKey={`stream-tool-${idx}`}
-                          conversationId={conversationId}
-                          toolCardViewMode={toolCardViewMode}
-                          setToolCardMode={setToolCardMode}
-                          stickyExpandVisibleByKey={stickyExpandVisibleByKey}
-                          fileCardScrollRefs={fileCardScrollRefs}
-                          onSafetyDecision={handleSafetyDecision}
-                          submittingSafetyReviewId={submittingSafetyReviewId}
-                        />
-                      ),
-                    )}
-                  </div>
-                );
-              })()}
+      <div className="chat-panels-stack">
+        {conversationList.map((c) => {
+          const isActive = c.id === conversationId;
+          const mirrorHere = Boolean(streamingFromEmptyLayout && isActive);
+          return (
+            <div
+              key={c.id}
+              className={`chat-panel-layer${isActive ? " is-active" : ""}`}
+              inert={!isActive || undefined}
+              aria-hidden={!isActive}
+            >
+              {mirrorHere ? (
+                <AppStreamMirror
+                  conversationId={c.id}
+                  messages={messages}
+                  loading={loading}
+                  streamStatus={streamStatus}
+                  currentAssistantBlocks={currentAssistantBlocks}
+                  streamingText={streamingText}
+                  toolCardViewMode={toolCardViewMode}
+                  setToolCardMode={setToolCardMode}
+                  stickyExpandVisibleByKey={stickyExpandVisibleByKey}
+                  fileCardScrollRefs={fileCardScrollRefs}
+                  handleSafetyDecision={handleSafetyDecision}
+                  submittingSafetyReviewId={submittingSafetyReviewId}
+                  chatBottomRef={chatBottomRef}
+                  pendingAttachments={pendingAttachments}
+                  handleRemoveAttachment={handleRemoveAttachment}
+                  handlePickAttachments={handlePickAttachments}
+                  attachmentInputRef={attachmentInputRef}
+                  handleAttachmentSelected={handleAttachmentSelected}
+                  messageInput={messageInput}
+                  setMessageInput={setMessageInput}
+                  canSend={canSend}
+                  handleSendMessage={handleSendMessage}
+                  handleStopCurrentRun={handleStopCurrentRun}
+                  handleRegenerate={handleRegenerate}
+                  modelMenuRef={modelMenuRef}
+                  modelMenuOpen={modelMenuOpen}
+                  setModelMenuOpen={setModelMenuOpen}
+                  selectedModel={selectedModel}
+                  selectedModelLabel={selectedModelLabel}
+                  effectiveModelOptions={effectiveModelOptions}
+                  modelPriceReference={modelPriceReference}
+                  showModelPriceInDropdown={showModelPriceInDropdown}
+                  handleSelectModel={handleSelectModel}
+                />
+              ) : (
+                <ChatConversationPanel
+                  panelId={c.id}
+                  isActive={isActive}
+                  session={session}
+                  coreApi={coreApi}
+                  onConversationMetaUpdate={updateConversationMeta}
+                  onError={onPanelError}
+                  onRequestCloseTab={closeConversationTab}
+                  onStreamingChange={onPanelStreamingChange}
+                  modelMenuRef={modelMenuRef}
+                  modelMenuOpen={modelMenuOpen}
+                  setModelMenuOpen={setModelMenuOpen}
+                  selectedModel={selectedModel}
+                  selectedModelLabel={selectedModelLabel}
+                  effectiveModelOptions={effectiveModelOptions}
+                  modelPriceReference={modelPriceReference}
+                  showModelPriceInDropdown={showModelPriceInDropdown}
+                  handleSelectModel={handleSelectModel}
+                />
+              )}
             </div>
-          </div>
-        ) : null}
-        <div ref={chatBottomRef} aria-hidden="true" style={{ height: 0 }} />
+          );
+        })}
       </div>
-
-      {pendingAttachments.length > 0 ? (
-        <div className="attachment-row">
-          {pendingAttachments.map((file, index) => (
-            <span key={`${file.name}-${index}`} className="attachment-chip">
-              {file.name}
-              <button
-                type="button"
-                onClick={() => handleRemoveAttachment(index)}
-                className="attachment-chip-remove"
-                aria-label={`移除 ${file.name}`}
-              >
-                ×
-              </button>
-            </span>
-          ))}
-        </div>
-      ) : null}
-
-      <form onSubmit={handleSendMessage} className="composer">
-        <div className="composer-pill">
-          <input
-            ref={attachmentInputRef}
-            type="file"
-            multiple
-            className="hidden-file-input"
-            onChange={handleAttachmentSelected}
-          />
-          <button type="button" onClick={handlePickAttachments} className="attach-button" aria-label="Attach">
-            <svg viewBox="0 0 24 24" fill="none" className="attach-icon" aria-hidden="true">
-              <path d="M12 5V19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-              <path d="M5 12H19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-            </svg>
-          </button>
-          <input
-            className="composer-field"
-            value={messageInput}
-            onChange={(e) => setMessageInput(e.target.value)}
-            placeholder="Type a message"
-            disabled={loading}
-          />
-          <button
-            type={loading ? "button" : "submit"}
-            onClick={loading ? handleStopCurrentRun : undefined}
-            disabled={loading ? false : !canSend}
-            className={`send-button${loading ? " is-stop" : ""}`}
-            aria-label={loading ? "Stop" : "Send"}
-          >
-            {loading ? "■" : "↑"}
-          </button>
-        </div>
-      </form>
-      <ModelPicker
-        menuRef={modelMenuRef}
-        isOpen={modelMenuOpen}
-        onOpenChange={setModelMenuOpen}
-        selectedModel={selectedModel}
-        selectedModelLabel={selectedModelLabel}
-        options={effectiveModelOptions}
-        modelPriceReference={modelPriceReference}
-        showModelPriceInDropdown={showModelPriceInDropdown}
-        onSelect={handleSelectModel}
-      />
     </>
   );
 }

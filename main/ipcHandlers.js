@@ -28,21 +28,21 @@ function registerIpcHandlers(opts) {
   const stopCoreServiceFromUi = runtime.stopCoreServiceFromUi.bind(runtime);
 
   ipcMain.handle("core:auth:login", async (_event, payload) =>
-    requestRuntimeWithAutoStart("/v1/auth/login", {
+    requestRuntimeWithAutoStart("/core/auth/login", {
       method: "POST",
       body: JSON.stringify(payload || {}),
     }),
   );
 
   ipcMain.handle("core:auth:logout", async () =>
-    requestRuntimeWithAutoStart("/v1/auth/logout", {
+    requestRuntimeWithAutoStart("/core/auth/logout", {
       method: "POST",
       body: JSON.stringify({}),
     }),
   );
 
-  ipcMain.handle("core:auth:session", async () => requestRuntimeWithAutoStart("/v1/auth/session"));
-  ipcMain.handle("core:auth:validate", async () => requestRuntimeWithAutoStart("/v1/auth/validate"));
+  ipcMain.handle("core:auth:session", async () => requestRuntimeWithAutoStart("/core/auth/session"));
+  ipcMain.handle("core:auth:validate", async () => requestRuntimeWithAutoStart("/core/auth/validate"));
   ipcMain.handle("core:runtime:info", async () => requestRuntimeStatusOnly());
   ipcMain.handle("core:runtime:start", async () => startCoreServiceFromUi());
   ipcMain.handle("core:runtime:restart", async () => restartCoreServiceFromUi());
@@ -89,77 +89,105 @@ function registerIpcHandlers(opts) {
     if (typeof setLastOpenConversations === "function") setLastOpenConversations(list);
     return settings.writeOpenConversations(list);
   });
-  ipcMain.handle("core:chat:listConversations", async () => requestRuntimeWithAutoStart("/v1/chat/conversations"));
-  ipcMain.handle("core:chat:getConversation", async (_event, conversationId) =>
-    requestRuntimeWithAutoStart(`/v1/chat/conversations/${encodeURIComponent(conversationId)}`));
+  ipcMain.handle("core:chat:listConversations", async () => requestRuntimeWithAutoStart("/core/chat/conversations"));
+  ipcMain.handle("core:chat:getConversation", async (_event, conversationId) => {
+    try {
+      return await requestRuntimeWithAutoStart(
+        `/core/chat/conversations/${encodeURIComponent(conversationId)}`,
+      );
+    } catch (e) {
+      const msg = String(e?.message || e || "").toLowerCase();
+      if (msg.includes("conversation not found")) {
+        return { notFound: true };
+      }
+      throw e;
+    }
+  });
   ipcMain.handle("core:chat:deleteConversation", async (_event, conversationId) =>
-    requestRuntimeWithAutoStart(`/v1/chat/conversations/${encodeURIComponent(conversationId)}`, { method: "DELETE" }));
+    requestRuntimeWithAutoStart(`/core/chat/conversations/${encodeURIComponent(conversationId)}`, { method: "DELETE" }));
   ipcMain.handle("core:chat:startConversation", async () =>
-    requestRuntimeWithAutoStart("/v1/chat/start", {
+    requestRuntimeWithAutoStart("/core/chat/start", {
       method: "POST",
       body: JSON.stringify({}),
     }),
   );
 
   ipcMain.handle("core:chat:send", async (_event, payload) =>
-    requestRuntimeWithAutoStart("/v1/chat/send", {
+    requestRuntimeWithAutoStart("/core/chat/send", {
       method: "POST",
       body: JSON.stringify(payload || {}),
     }),
   );
   ipcMain.handle("core:chat:cancel", async (_event, payload) =>
-    requestRuntimeWithAutoStart("/v1/chat/cancel", {
+    requestRuntimeWithAutoStart("/core/chat/cancel", {
       method: "POST",
       body: JSON.stringify(payload || {}),
     }),
   );
   ipcMain.handle("core:chat:safetyDecision", async (_event, payload) =>
-    requestRuntimeWithAutoStart("/v1/chat/safety/decision", {
+    requestRuntimeWithAutoStart("/core/chat/safety/decision", {
       method: "POST",
       body: JSON.stringify(payload || {}),
     }),
   );
-  ipcMain.handle("core:model:getConfig", async () => requestRuntimeWithAutoStart("/v1/models/config"));
+  ipcMain.handle("core:model:getConfig", async () => requestRuntimeWithAutoStart("/core/models/config"));
   ipcMain.handle("core:model:set", async (_event, payload) =>
-    requestRuntimeWithAutoStart("/v1/models/select", {
+    requestRuntimeWithAutoStart("/core/models/select", {
       method: "POST",
       body: JSON.stringify(payload || {}),
     }),
   );
   ipcMain.handle("core:model:setAllowlist", async (_event, payload) =>
-    requestRuntimeWithAutoStart("/v1/models/allowlist", {
+    requestRuntimeWithAutoStart("/core/models/allowlist", {
       method: "POST",
       body: JSON.stringify(payload || {}),
     }),
   );
 
-  ipcMain.handle("core:executor:getConfig", async () => requestRuntimeWithAutoStart("/v1/executor/config"));
+  ipcMain.handle("core:user:usageSummary", async (_event, payload) => {
+    const days =
+      payload && typeof payload.days === "number" && Number.isFinite(payload.days)
+        ? Math.min(366, Math.max(1, Math.floor(payload.days)))
+        : 90;
+    return requestRuntimeWithAutoStart(`/core/user/usage-summary?days=${days}`);
+  });
+  ipcMain.handle("core:user:layoutPreferencesGet", async () =>
+    requestRuntimeWithAutoStart("/core/user/layout-preferences"),
+  );
+  ipcMain.handle("core:user:layoutPreferencesSet", async (_event, payload) =>
+    requestRuntimeWithAutoStart("/core/user/layout-preferences", {
+      method: "POST",
+      body: JSON.stringify(payload && typeof payload === "object" ? payload : {}),
+    }),
+  );
+
+  ipcMain.handle("core:executor:getConfig", async () => requestRuntimeWithAutoStart("/core/executor/config"));
   ipcMain.handle("core:executor:setConfig", async (_event, payload) =>
-    requestRuntimeWithAutoStart("/v1/executor/config", {
+    requestRuntimeWithAutoStart("/core/executor/config", {
       method: "POST",
       body: JSON.stringify(payload || {}),
     }),
   );
   ipcMain.handle("core:executor:execCommand", async (_event, payload) =>
-    requestRuntimeWithAutoStart("/v1/executor/command", {
+    requestRuntimeWithAutoStart("/core/executor/command", {
       method: "POST",
       body: JSON.stringify(payload || {}),
     }),
   );
   ipcMain.handle("core:executor:listFiles", async (_event, payload) =>
-    requestRuntimeWithAutoStart("/v1/executor/files/list", {
+    requestRuntimeWithAutoStart("/core/executor/files/list", {
       method: "POST",
       body: JSON.stringify(payload || {}),
     }),
   );
   ipcMain.handle("core:executor:readFile", async (_event, payload) =>
-    requestRuntimeWithAutoStart("/v1/executor/files/read", {
+    requestRuntimeWithAutoStart("/core/executor/files/read", {
       method: "POST",
       body: JSON.stringify(payload || {}),
     }),
   );
   ipcMain.handle("core:executor:detectRunSummary", async (_event, payload) =>
-    requestRuntimeWithAutoStart("/v1/executor/project/run-summary", {
+    requestRuntimeWithAutoStart("/core/executor/project/run-summary", {
       method: "POST",
       body: JSON.stringify(payload || {}),
     }),

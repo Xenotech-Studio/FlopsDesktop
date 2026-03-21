@@ -63,6 +63,68 @@ input {
   min-height: 0;
 }
 
+/* 多会话叠放：仅当前 tab 可见，其余 Panel 仍挂载 */
+.chat-panels-stack {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.chat-panel-layer {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+}
+/* 非当前 tab：提示浏览器可跳过大量离屏内容的绘制（Chromium） */
+.chat-panel-layer:not(.is-active) {
+  content-visibility: auto;
+  contain-intrinsic-size: 0 480px;
+}
+.chat-panel-layer.is-active {
+  visibility: visible;
+  z-index: 1;
+  pointer-events: auto;
+  content-visibility: visible;
+}
+
+/* 会话已在服务端删除：居中提示 */
+.chat-area.chat-area--conversation-deleted {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: min(50vh, 360px);
+}
+.chat-conversation-deleted {
+  text-align: center;
+  padding: 32px 24px;
+  max-width: 360px;
+}
+.chat-conversation-deleted-text {
+  margin: 0 0 20px;
+  font-size: 15px;
+  line-height: 1.5;
+  color: #4b5563;
+}
+.chat-conversation-deleted-close {
+  padding: 10px 28px;
+  font-size: 14px;
+  font-weight: 500;
+  color: #fff;
+  background: #111827;
+  border: none;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.chat-conversation-deleted-close:hover {
+  background: #374151;
+}
+
 /* 聊天区占满到界面左右边缘（抵消 app-content 的 padding） */
 .app-content .chat-area {
   margin-left: -16px;
@@ -534,6 +596,48 @@ input {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.conversation-tab.is-streaming .conversation-tab-label {
+  padding-right: 20px;
+}
+/* 流式进行中：右侧小转圈（与关闭同区；hover tab 时隐藏以露出关闭） */
+.conversation-tab-stream-slot {
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 14px;
+  height: 14px;
+  pointer-events: none;
+  z-index: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+}
+.conversation-tab.is-streaming:not(:hover) .conversation-tab-stream-slot {
+  opacity: 1;
+}
+.conversation-tab:hover .conversation-tab-stream-slot {
+  opacity: 0;
+}
+@keyframes conversation-tab-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.conversation-tab-stream-spinner {
+  width: 11px;
+  height: 11px;
+  box-sizing: border-box;
+  border: 2px solid rgba(82, 82, 82, 0.35);
+  border-top-color: rgba(82, 82, 82, 0.95);
+  border-radius: 50%;
+  animation: conversation-tab-spin 0.7s linear infinite;
+}
+.conversation-tab.is-active .conversation-tab-stream-spinner {
+  border-color: rgba(255, 255, 255, 0.25);
+  border-top-color: rgba(255, 255, 255, 0.92);
+}
 /* 关闭区域容器：仅可交互区可点，渐变层不挡事件 */
 .conversation-tab-close {
   position: absolute;
@@ -561,15 +665,13 @@ input {
   z-index: 0;
 }
 .conversation-tab:hover .conversation-tab-close-gradient {
+  opacity: 1;
   background: linear-gradient(to right, transparent 0%, #e5e5e5 28%, #e5e5e5 100%);
 }
 .conversation-tab.is-active .conversation-tab-close-gradient {
   background: linear-gradient(to right, transparent 0%, #000000 28%, #000000 100%);
 }
-.conversation-tab-close-hit:hover ~ .conversation-tab-close-gradient {
-  opacity: 1;
-}
-/* 可交互区：置于最上层以接收 hover，默认透明 hover 时显示叉 + 渐变；左边界右移，仅最右侧一块可点 */
+/* 可交互区：置于最上层；仅 hover 整个 tab 时可点，避免未 hover 时挡在转圈/标题上误触关闭 */
 .conversation-tab-close-hit {
   position: absolute;
   right: 0;
@@ -581,18 +683,15 @@ input {
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  pointer-events: auto;
+  pointer-events: none;
   cursor: pointer;
   border-radius: 0 6px 6px 0;
   opacity: 0;
-  z-index: 1;
+  z-index: 2;
 }
-/* 仅 hover 到右侧可点击区域时才显示叉和渐变 */
-.conversation-tab-close-hit:hover {
+.conversation-tab:hover .conversation-tab-close-hit {
   opacity: 1;
-}
-.conversation-tab-close-hit:hover ~ .conversation-tab-close-gradient {
-  opacity: 1;
+  pointer-events: auto;
 }
 .conversation-tab-close-hit:focus {
   outline: none;

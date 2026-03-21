@@ -152,15 +152,23 @@ class ClientRemote:
         base_url: str,
         access_token: str,
         conversation_id: str,
-        message: str,
         device_id: str,
+        message: str = "",
         regenerate: bool = False,
         after_user_index: Optional[int] = None,
+        subscribe_only: bool = False,
+        run_id: str = "",
+        replay_from: int = 0,
         timeout: int = 900,
     ) -> Generator[Dict[str, Any], None, None]:
-        url = base_url.rstrip("/") + f"/api/conversations/{conversation_id}/chat"
-        body = {"device_id": device_id}
-        if regenerate:
+        """Stream chat events via server chat_v2 (aligned with FlopsWeb)."""
+        url = base_url.rstrip("/") + f"/api/conversations/{conversation_id}/chat_v2"
+        body: Dict[str, Any] = {"device_id": device_id}
+        if subscribe_only:
+            body["subscribe_only"] = True
+            body["run_id"] = str(run_id or "").strip()
+            body["replay_from"] = max(0, int(replay_from))
+        elif regenerate:
             body["regenerate"] = True
             if after_user_index is not None:
                 body["after_user_index"] = after_user_index
@@ -271,5 +279,36 @@ class ClientRemote:
             path=f"/api/conversations/{conversation_id}/safety/decision",
             token=access_token,
             payload={"review_id": review_id, "decision": decision, "device_id": device_id},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def get_usage_summary(self, *, base_url: str, access_token: str, device_id: str, days: int) -> Dict[str, Any]:
+        return request_json(
+            method="GET",
+            base_url=base_url,
+            path="/api/user/usage-summary",
+            token=access_token,
+            query={"days": str(max(1, min(366, int(days))))},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def get_layout_preferences(self, *, base_url: str, access_token: str, device_id: str) -> Dict[str, Any]:
+        return request_json(
+            method="GET",
+            base_url=base_url,
+            path="/api/user/layout-preferences",
+            token=access_token,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def set_layout_preferences(
+        self, *, base_url: str, access_token: str, device_id: str, prefs: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/user/layout-preferences",
+            token=access_token,
+            payload=prefs,
             extra_headers={"X-Flops-Device-Id": device_id},
         )

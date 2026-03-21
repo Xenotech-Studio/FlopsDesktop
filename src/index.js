@@ -1,9 +1,6 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import {
-  mergeDocumentBlocks,
-  rawMessagesToLocal,
-} from "./utils/messageTransform.js";
+import { mergeDocumentBlocks } from "./utils/messageTransform.js";
 import { saveDocumentToFlowdoc } from "./lib/flowdocApi.js";
 import { withTimeout, streamChatMessage } from "./lib/streamChat.js";
 import { DEFAULT_SERVER_URL, LAST_LAUNCHED_VERSION_KEY } from "./constants.js";
@@ -49,12 +46,16 @@ function App() {
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [showModelPriceInDropdown, setShowModelPriceInDropdown] = useState(true);
   const [submittingSafetyReviewId, setSubmittingSafetyReviewId] = useState("");
-  /** 工具卡片展示状态：key -> 'collapsed' | 'preview' | 'full' */
+  /** 空欢迎页首条发送后、tab 已出现但本轮流式仍由 App 状态驱动时，由 ChatTab 镜像展示 */
+  const [streamingFromEmptyLayout, setStreamingFromEmptyLayout] = useState(false);
+  /** 工具卡片展示状态：key -> 'collapsed' | 'preview' | 'full'（仅首条流式镜像路径使用） */
   const [toolCardViewMode, setToolCardViewMode] = useState({});
   /** 当底部展开行滚出视口时，在可见区底部显示粘性折叠按钮：key -> true */
   const [stickyExpandVisibleByKey, setStickyExpandVisibleByKey] = useState({});
   /** 本次窗口内已打开的对话（tab 行）；会持久化，下次启动后首次出现新 tab 时合并到右侧 */
   const [conversationList, setConversationList] = useState([]);
+  /** 各已挂载 Panel 是否正在流式回答（tab 右侧 loading，关闭 tab 时随列表修剪） */
+  const [panelStreamingById, setPanelStreamingById] = useState({});
   /** 历史对话下拉的完整列表（打开下拉时从服务端拉取） */
   const [historyList, setHistoryList] = useState([]);
   /** 上次持久化的「已打开」对话（打开历史时从主进程读取，用于显示灰色 is-open） */
@@ -110,26 +111,28 @@ function App() {
   const tabContextMenuRef = useRef(null);
   const hasMergedPersistedOpenRef = useRef(false);
   const chatBottomRef = useRef(null);
-  /** 流式文件工具卡片内容容器 ref，用于半展开时滚到底部显示最新行 */
   const fileCardScrollRefs = useRef({});
   /** 默认工作区防抖保存：用 ref 存最新输入，避免闭包拿到旧值 */
   const executorWorkspaceRootRef = useRef("");
   const executorConfigStateRef = useRef(null);
   const executorConfigSaveLoadingRef = useRef(false);
   const executorSaveDebounceRef = useRef(null);
+  const conversationListRef = useRef(conversationList);
+  const conversationIdRef = useRef(conversationId);
+  const streamingFromEmptyLayoutRef = useRef(streamingFromEmptyLayout);
 
   const canSend = useMemo(
     () => Boolean(session && messageInput.trim() && !loading),
     [session, messageInput, loading],
   );
 
-  // 说话（流式）时自动滚动到底部；新消息时也滚到底部
   useEffect(() => {
+    if (!streamingFromEmptyLayout) return;
     chatBottomRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
-  }, [loading, streamingText, currentAssistantBlocks, messages.length]);
+  }, [streamingFromEmptyLayout, loading, streamingText, currentAssistantBlocks, messages.length]);
 
-  // 半展开流式时，文件工具卡片内容区滚到底部，始终显示最后若干行
   useEffect(() => {
+    if (!streamingFromEmptyLayout) return;
     const merged = mergeDocumentBlocks(currentAssistantBlocks);
     merged.forEach((block, idx) => {
       if (block.type !== "tool") return;
@@ -138,7 +141,60 @@ function App() {
       const el = fileCardScrollRefs.current[`stream-tool-${idx}`];
       if (el) el.scrollTop = el.scrollHeight;
     });
-  }, [currentAssistantBlocks]);
+  }, [streamingFromEmptyLayout, currentAssistantBlocks]);
+
+  useEffect(() => {
+    if (!streamingFromEmptyLayout) return;
+    const els = document.querySelectorAll(".tool-card-expand-row[data-card-key]");
+    if (els.length === 0) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        setStickyExpandVisibleByKey((prev) => {
+          const next = { ...prev };
+          entries.forEach((entry) => {
+            const k = entry.target.dataset.cardKey;
+            if (k != null) next[k] = !entry.isIntersecting;
+          });
+          return next;
+        });
+      },
+      { root: null, rootMargin: "0px", threshold: 0 },
+    );
+    els.forEach((el) => observer.observe(el));
+    return () => observer.disconnect();
+  }, [streamingFromEmptyLayout, messages, currentAssistantBlocks, toolCardViewMode]);
+
+  useEffect(() => {
+    conversationListRef.current = conversationList;
+    conversationIdRef.current = conversationId;
+    streamingFromEmptyLayoutRef.current = streamingFromEmptyLayout;
+  }, [conversationList, conversationId, streamingFromEmptyLayout]);
+
+  useEffect(() => {
+    const ids = new Set(conversationList.map((c) => c.id));
+    setPanelStreamingById((prev) => {
+      let changed = false;
+      const next = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (ids.has(k)) next[k] = v;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [conversationList]);
+
+  const onPanelStreamingChange = useCallback((id, streaming) => {
+    if (!id) return;
+    setPanelStreamingById((prev) => {
+      if (streaming) {
+        if (prev[id] === true) return prev;
+        return { ...prev, [id]: true };
+      }
+      if (!(id in prev)) return prev;
+      const { [id]: _removed, ...rest } = prev;
+      return rest;
+    });
+  }, []);
 
   const fallbackModelName = useMemo(() => {
     const candidates = [
@@ -301,6 +357,29 @@ function App() {
           updated_at: c.updated_at,
         })),
       );
+      /** 服务端列表为权威：已打开 tab 中已被删除的对话从 tab 行移除（持久化由 setOpenConversations effect 跟进） */
+      const serverIds = new Set(list.map((c) => c.id).filter(Boolean));
+      const prevTabs = conversationListRef.current;
+      const protectId =
+        streamingFromEmptyLayoutRef.current && conversationIdRef.current
+          ? conversationIdRef.current
+          : null;
+      const nextTabs = prevTabs.filter((c) => c && c.id && (serverIds.has(c.id) || c.id === protectId));
+      if (nextTabs.length !== prevTabs.length) {
+        setConversationList(nextTabs);
+        const cur = conversationIdRef.current;
+        if (cur && !nextTabs.some((t) => t.id === cur)) {
+          const fallback = nextTabs[0]?.id ?? "";
+          setConversationId(fallback);
+          if (nextTabs.length === 0) {
+            setStreamingFromEmptyLayout(false);
+            setMessages([]);
+            setStreamingText("");
+            setCurrentAssistantBlocks([]);
+            setStreamStatus("");
+          }
+        }
+      }
     } catch (_e) {
       setHistoryList([]);
     }
@@ -316,9 +395,10 @@ function App() {
       if (conversationId === id) {
         const remaining = conversationList.filter((c) => c.id !== id);
         if (remaining.length > 0) {
-          switchToConversation(remaining[0].id);
+          selectConversation(remaining[0].id);
         } else {
           setConversationId("");
+          setStreamingFromEmptyLayout(false);
           setMessages([]);
           setStreamingText("");
           setCurrentAssistantBlocks([]);
@@ -368,71 +448,51 @@ function App() {
       .catch(() => {});
   }, [conversationList.length, coreApi]);
 
-  /** 当工具卡片底部展开行滚出视口时，显示粘性折叠按钮 */
-  useEffect(() => {
-    const els = document.querySelectorAll(".tool-card-expand-row[data-card-key]");
-    if (els.length === 0) return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        setStickyExpandVisibleByKey((prev) => {
-          const next = { ...prev };
-          entries.forEach((entry) => {
-            const k = entry.target.dataset.cardKey;
-            if (k != null) next[k] = !entry.isIntersecting;
-          });
-          return next;
-        });
-      },
-      { root: null, rootMargin: "0px", threshold: 0 }
-    );
-    els.forEach((el) => observer.observe(el));
-    return () => observer.disconnect();
-  }, [messages, currentAssistantBlocks, toolCardViewMode]);
-
-  async function switchToConversation(id) {
-    if (!id || !coreApi || typeof coreApi.getConversation !== "function") return;
+  function selectConversation(id) {
+    if (!id) return;
     setHistoryDropdownOpen(false);
-    setLoading(true);
-    setError("");
-    try {
-      const res = await coreApi.getConversation(id);
-      const conv = res?.conversation;
-      const rawMessages = conv?.messages && Array.isArray(conv.messages) ? conv.messages : [];
-      const localMessages = rawMessagesToLocal(rawMessages);
-      setConversationId(id);
-      setMessages(localMessages);
-      setStreamingText("");
-      setCurrentAssistantBlocks([]);
-      setStreamStatus("");
-      if (!conversationList.some((c) => c.id === id)) {
-        setConversationList((prev) => {
-          const has = prev.some((c) => c.id === id);
-          if (has) return prev;
-          return [{ id, title: conv?.title || "新对话", updated_at: conv?.updated_at || "" }, ...prev];
-        });
-      }
-    } catch (e) {
-      setError(e.message || String(e));
-    } finally {
-      setLoading(false);
-    }
+    setConversationId(id);
   }
 
-  function closeConversationTab(id) {
-    const nextList = conversationList.filter((c) => c.id !== id);
+  /** 从历史或外部打开：保证在已打开列表中并选中（各 Panel 自行 getConversation） */
+  function openOrSelectConversation(id, seed = null) {
+    if (!id) return;
+    setHistoryDropdownOpen(false);
+    setConversationId(id);
+    setConversationList((prev) => {
+      if (prev.some((c) => c.id === id)) return prev;
+      const title = seed?.title || "新对话";
+      const updated_at = seed?.updated_at || "";
+      return [{ id, title, updated_at }, ...prev];
+    });
+  }
+
+  const updateConversationMeta = useCallback((id, patch) => {
+    setConversationList((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)));
+  }, []);
+
+  const closeConversationTab = useCallback((id) => {
+    if (!id) return;
+    const prevList = conversationListRef.current;
+    const currentIdx = prevList.findIndex((c) => c.id === id);
+    const nextList = prevList.filter((c) => c.id !== id);
+    if (nextList.length === prevList.length) return;
     setConversationList(nextList);
-    if (conversationId === id && nextList.length > 0) {
-      const currentIdx = conversationList.findIndex((c) => c.id === id);
-      const newActive = nextList[Math.min(currentIdx, nextList.length - 1)] ?? nextList[0];
-      switchToConversation(newActive.id);
-    } else if (conversationId === id && nextList.length === 0) {
-      setConversationId("");
+    setConversationId((cur) => {
+      if (cur !== id) return cur;
+      setHistoryDropdownOpen(false);
+      if (nextList.length > 0) {
+        const pickIdx = currentIdx >= 0 ? Math.min(currentIdx, nextList.length - 1) : 0;
+        return (nextList[pickIdx] ?? nextList[0]).id;
+      }
+      setStreamingFromEmptyLayout(false);
       setMessages([]);
       setStreamingText("");
       setCurrentAssistantBlocks([]);
       setStreamStatus("");
-    }
-  }
+      return "";
+    });
+  }, []);
 
   useEffect(() => {
     if (!coreApi || typeof coreApi.session !== "function") {
@@ -614,6 +674,7 @@ function App() {
       setPassword("");
       setMessages([]);
       setConversationId("");
+      setStreamingFromEmptyLayout(false);
       if (typeof coreApi.runtimeInfo === "function") {
         const info = await coreApi.runtimeInfo();
         setRuntimeInfo(info);
@@ -651,8 +712,14 @@ function App() {
 
   async function handleSendMessage(event) {
     event.preventDefault();
+    if (conversationList.length > 0 && !streamingFromEmptyLayout) {
+      return;
+    }
     if (!canSend) {
       return;
+    }
+    if (conversationList.length === 0) {
+      setStreamingFromEmptyLayout(true);
     }
     const nextMessage = messageInput.trim();
     setMessageInput("");
@@ -780,7 +847,7 @@ function App() {
               const cid = eventPayload.conversation_id || conversationId;
               if (cid) {
                 setConversationList((prev) =>
-                  prev.map((c) => (c.id === cid ? { ...c, title: eventPayload.title } : c))
+                  prev.map((c) => (c.id === cid ? { ...c, title: eventPayload.title } : c)),
                 );
               }
             }
@@ -975,6 +1042,11 @@ function App() {
       currentStreamAbortRef.current = null;
       manualStopRef.current = false;
       setSubmittingSafetyReviewId("");
+      setStreamingFromEmptyLayout(false);
+      setMessages([]);
+      setStreamingText("");
+      setCurrentAssistantBlocks([]);
+      setStreamStatus("");
       setLoading(false);
     }
   }
@@ -1345,6 +1417,7 @@ function App() {
       await coreApi.logout();
       setSession(null);
       setConversationId("");
+      setStreamingFromEmptyLayout(false);
       setMessages([]);
       setStreamingText("");
     } catch (e) {
@@ -1602,7 +1675,7 @@ function App() {
       const msg = e?.message || String(e);
       setAllowlistSaveError(
         msg.includes("Not found") || msg.includes("404")
-          ? "当前 Core 未支持 allowlist 接口，请更新 Core 并实现 POST /v1/models/allowlist（参见 FlopsDesktop/docs/core-api.md）"
+          ? "当前 Core 未支持 allowlist 接口，请更新 Core 并实现 POST /core/models/allowlist（参见 FlopsDesktop/docs/core-api.md）"
           : msg,
       );
     }
@@ -1767,6 +1840,7 @@ function App() {
           {session && activeTab === "chat" ? (
             <ChatTab
               session={session}
+              coreApi={coreApi}
               historyDropdownOpen={historyDropdownOpen}
               setHistoryDropdownOpen={setHistoryDropdownOpen}
               historyDropdownRef={historyDropdownRef}
@@ -1774,7 +1848,8 @@ function App() {
               conversationList={conversationList}
               conversationId={conversationId}
               persistedOpenConversations={persistedOpenConversations}
-              switchToConversation={switchToConversation}
+              selectConversation={selectConversation}
+              openOrSelectConversation={openOrSelectConversation}
               closeConversationTab={closeConversationTab}
               handleDeleteConversation={handleDeleteConversation}
               handleStartConversation={handleStartConversation}
@@ -1804,6 +1879,7 @@ function App() {
               handleSafetyDecision={handleSafetyDecision}
               submittingSafetyReviewId={submittingSafetyReviewId}
               chatBottomRef={chatBottomRef}
+              streamingFromEmptyLayout={streamingFromEmptyLayout}
               modelMenuRef={modelMenuRef}
               modelMenuOpen={modelMenuOpen}
               setModelMenuOpen={setModelMenuOpen}
@@ -1813,6 +1889,10 @@ function App() {
               modelPriceReference={modelPriceReference}
               showModelPriceInDropdown={showModelPriceInDropdown}
               handleSelectModel={handleSelectModel}
+              updateConversationMeta={updateConversationMeta}
+              panelStreamingById={panelStreamingById}
+              onPanelStreamingChange={onPanelStreamingChange}
+              onPanelError={setError}
             />
           ) : null}
 

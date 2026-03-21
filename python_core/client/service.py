@@ -236,6 +236,30 @@ class ClientService:
         message = (payload.get("message") or "").strip()
         conversation_id = (payload.get("conversation_id") or "").strip()
         regenerate = payload.get("regenerate") is True
+        subscribe_only = payload.get("subscribe_only") is True
+        run_id = str(payload.get("run_id") or "").strip()
+
+        if subscribe_only:
+            if not conversation_id:
+                raise RuntimeErrorResponse(400, "conversation_id is required")
+            if not run_id:
+                raise RuntimeErrorResponse(400, "run_id is required for subscribe_only")
+            try:
+                rf = int(payload.get("replay_from") or 0)
+            except (TypeError, ValueError):
+                rf = 0
+            event_iter = self.remote.iter_chat_events(
+                base_url=session.server_base_url,
+                access_token=session.access_token,
+                conversation_id=conversation_id,
+                device_id=session.device_id,
+                message="",
+                subscribe_only=True,
+                run_id=run_id,
+                replay_from=max(0, rf),
+            )
+            return session, conversation_id, event_iter
+
         if not regenerate and not message:
             raise RuntimeErrorResponse(400, "message is required")
         if regenerate and not conversation_id:

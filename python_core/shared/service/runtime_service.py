@@ -214,6 +214,46 @@ class RuntimeService:
         )
         return {"ok": True, **result}
 
+    def get_user_usage_summary(self, days: int) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        try:
+            d = int(days)
+        except (TypeError, ValueError):
+            d = 90
+        d = max(1, min(366, d))
+        payload = self.client_remote.get_usage_summary(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            days=d,
+        )
+        if not isinstance(payload, dict):
+            return {"ok": True}
+        return {"ok": True, **payload}
+
+    def get_layout_preferences(self) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        prefs = self.client_remote.get_layout_preferences(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+        )
+        if not isinstance(prefs, dict):
+            prefs = {}
+        return {"ok": True, "preferences": prefs}
+
+    def set_layout_preferences(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        result = self.client_remote.set_layout_preferences(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            prefs=payload if isinstance(payload, dict) else {},
+        )
+        if not isinstance(result, dict):
+            return {"ok": True}
+        return {"ok": True, **result}
+
     def send_chat(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         self._cancel_all_event.clear()
         session = self._load_session_or_raise()
@@ -925,6 +965,30 @@ class RuntimeService:
         message = (payload.get("message") or "").strip()
         conversation_id = (payload.get("conversation_id") or "").strip()
         regenerate = payload.get("regenerate") is True
+        subscribe_only = payload.get("subscribe_only") is True
+        run_id = str(payload.get("run_id") or "").strip()
+
+        if subscribe_only:
+            if not conversation_id:
+                raise RuntimeErrorResponse(400, "conversation_id is required")
+            if not run_id:
+                raise RuntimeErrorResponse(400, "run_id is required for subscribe_only")
+            try:
+                rf = int(payload.get("replay_from") or 0)
+            except (TypeError, ValueError):
+                rf = 0
+            event_iter = self.client_remote.iter_chat_events(
+                base_url=session.server_base_url,
+                access_token=session.access_token,
+                conversation_id=conversation_id,
+                device_id=session.device_id,
+                message="",
+                subscribe_only=True,
+                run_id=run_id,
+                replay_from=max(0, rf),
+            )
+            return session, conversation_id, event_iter
+
         if not regenerate and not message:
             raise RuntimeErrorResponse(400, "message is required")
         if regenerate and not conversation_id:
@@ -1037,7 +1101,7 @@ class RuntimeService:
                     now = _time.time()
                     # 首次立即打日志，之后每 20 秒打一次
                     if _no_session_log_ts is None or (now - _no_session_log_ts) >= 20:
-                        print("[executor] No session (not logged in). WebSocket will not connect. Login via Desktop or POST /v1/auth/login first.", file=sys.stderr)
+                        print("[executor] No session (not logged in). WebSocket will not connect. Login via Desktop or POST /core/auth/login first.", file=sys.stderr)
                         _no_session_log_ts = now
                     self._stop_event.wait(5)
                     continue

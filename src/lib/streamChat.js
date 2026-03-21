@@ -1,3 +1,5 @@
+import { fetchRuntimeCoreOrV1 } from "./runtimeCoreOrV1Fetch.js";
+
 export function withTimeout(promise, ms, message) {
   let timerId;
   const timeoutPromise = new Promise((_, reject) => {
@@ -8,18 +10,19 @@ export function withTimeout(promise, ms, message) {
   });
 }
 
+const CHAT_V2_RECONNECT_MAX = 8;
+const CHAT_V2_RECONNECT_DELAY_MS = 300;
+
 /**
- * 流式请求 /v1/chat/stream，按 SSE 解析并回调 onEvent(parsed)。
- * @param {string} runtimeBaseUrl - runtime 基地址（无尾斜杠亦可）
- * @param {object} payload - 请求体
- * @param {function} onEvent - 每条 data 解析后调用 onEvent(parsed)
- * @param {AbortSignal} [signal] - 可选 AbortSignal
+ * 流式请求本地 Core `POST /core/chat/stream`（SSE），由 Core 代理到服务器 `chat_v2`。
+ * payload 可为：发消息、regenerate、或 subscribe_only 恢复（与 FlopsWeb 一致）。
+ * 旧 Core 仅暴露 `/v1/chat/stream` 时自动回退。
  */
 export async function streamChatMessage(runtimeBaseUrl, payload, onEvent, signal) {
   if (!runtimeBaseUrl) {
     throw new Error("Core bridge is not available");
   }
-  const response = await fetch(`${runtimeBaseUrl.replace(/\/$/, "")}/v1/chat/stream`, {
+  const response = await fetchRuntimeCoreOrV1(runtimeBaseUrl, "/core/chat/stream", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -89,5 +92,37 @@ export async function streamChatMessage(runtimeBaseUrl, payload, onEvent, signal
       }
       break;
     }
+  }
+}
+
+/**
+ * chat_v2 subscribe_only：断线后按 replay_from 重连，与 FlopsWeb 行为对齐。
+ */
+export async function streamChatV2SubscribeLoop(runtimeBaseUrl, { conversation_id, run_id }, onEvent, signal) {
+  let replayFrom = 0;
+  for (let reconnectAttempt = 0; ; reconnectAttempt += 1) {
+    if (signal?.aborted) return;
+    const payload = {
+      conversation_id,
+      subscribe_only: true,
+      run_id,
+      replay_from: reconnectAttempt === 0 ? 0 : replayFrom,
+    };
+    let completed = false;
+    await streamChatMessage(
+      runtimeBaseUrl,
+      payload,
+      (parsed) => {
+        replayFrom += 1;
+        onEvent(parsed);
+        if (parsed.done === true) completed = true;
+      },
+      signal,
+    );
+    if (signal?.aborted || completed) return;
+    if (reconnectAttempt >= CHAT_V2_RECONNECT_MAX) {
+      throw new Error("chat_v2 订阅重连次数已达上限");
+    }
+    await new Promise((r) => setTimeout(r, CHAT_V2_RECONNECT_DELAY_MS));
   }
 }

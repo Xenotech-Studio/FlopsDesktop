@@ -38,35 +38,48 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
             self.end_headers()
 
         def do_GET(self) -> None:  # noqa: N802
-            path = urllib.parse.urlparse(self.path).path
+            parsed_url = urllib.parse.urlparse(self.path)
+            path = parsed_url.path
             try:
                 if path == "/health":
                     _json_response(self, 200, {"ok": True})
                     return
-                if path == "/v1/auth/session":
+                if path == "/core/auth/session":
                     _json_response(self, 200, service.session())
                     return
-                if path == "/v1/auth/validate":
+                if path == "/core/auth/validate":
                     _json_response(self, 200, service.validate())
                     return
-                if path == "/v1/chat/conversations":
+                if path == "/core/chat/conversations":
                     _json_response(self, 200, service.list_conversations())
                     return
-                if path.startswith("/v1/chat/conversations/") and path != "/v1/chat/conversations":
+                if path.startswith("/core/chat/conversations/") and path != "/core/chat/conversations":
                     conv_id = path.split("/", 4)[-1]
                     if conv_id:
                         _json_response(self, 200, service.get_conversation(conv_id))
                     else:
                         _json_response(self, 404, {"ok": False, "error": "Conversation id required"})
                     return
-                if path == "/v1/models/config":
+                if path == "/core/models/config":
                     _json_response(self, 200, service.get_model_config())
                     return
-                if path == "/v1/runtime/info":
+                if path == "/core/runtime/info":
                     _json_response(self, 200, service.runtime_info())
                     return
-                if path == "/v1/executor/config":
+                if path == "/core/executor/config":
                     _json_response(self, 200, service.get_executor_config())
+                    return
+                if path == "/core/user/usage-summary":
+                    qs = urllib.parse.parse_qs(parsed_url.query or "")
+                    raw_days = (qs.get("days") or ["90"])[0]
+                    try:
+                        days = int(raw_days)
+                    except (TypeError, ValueError):
+                        days = 90
+                    _json_response(self, 200, service.get_user_usage_summary(days))
+                    return
+                if path == "/core/user/layout-preferences":
+                    _json_response(self, 200, service.get_layout_preferences())
                     return
                 _json_response(self, 404, {"ok": False, "error": "Not found"})
             except RuntimeErrorResponse as exc:
@@ -79,7 +92,7 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length) if length > 0 else b"{}"
 
-            if path.startswith("/v1/flowdoc/doc/") and path.endswith("/snapshot"):
+            if path.startswith("/core/flowdoc/doc/") and path.endswith("/snapshot"):
                 parts = path.rstrip("/").split("/")
                 if len(parts) >= 6 and parts[-1] == "snapshot":
                     doc_id = parts[-2]
@@ -99,7 +112,7 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                 return
 
             try:
-                if path == "/v1/chat/stream":
+                if path == "/core/chat/stream":
                     _session, conversation_id, event_iter = service.prepare_chat_stream(payload)
                     self.send_response(200)
                     _set_cors_headers(self)
@@ -157,52 +170,55 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                             return
 
                     return
-                if path == "/v1/auth/login":
+                if path == "/core/auth/login":
                     _json_response(self, 200, service.login(payload))
                     return
-                if path == "/v1/auth/logout":
+                if path == "/core/auth/logout":
                     _json_response(self, 200, service.logout())
                     return
-                if path == "/v1/chat/start":
+                if path == "/core/chat/start":
                     _json_response(self, 200, service.start_conversation())
                     return
-                if path == "/v1/chat/send":
+                if path == "/core/chat/send":
                     _json_response(self, 200, service.send_chat(payload))
                     return
-                if path == "/v1/chat/cancel":
+                if path == "/core/chat/cancel":
                     _json_response(self, 200, service.cancel_chat(payload))
                     return
-                if path == "/v1/chat/safety/decision":
+                if path == "/core/chat/safety/decision":
                     _json_response(self, 200, service.submit_sensitive_review_decision(payload))
                     return
-                if path == "/v1/models/select":
+                if path == "/core/models/select":
                     _json_response(self, 200, service.set_model_config(payload))
                     return
-                if path == "/v1/models/allowlist":
+                if path == "/core/models/allowlist":
                     _json_response(self, 200, service.set_model_allowlist(payload))
                     return
-                if path == "/v1/executor/config":
+                if path == "/core/executor/config":
                     _json_response(self, 200, service.set_executor_config(payload))
                     return
-                if path == "/v1/executor/offline":
+                if path == "/core/executor/offline":
                     _json_response(self, 200, service.set_executor_offline())
                     return
-                if path == "/v1/executor/command":
+                if path == "/core/executor/command":
                     _json_response(self, 200, service.exec_workspace_command(payload))
                     return
-                if path == "/v1/executor/files/list":
+                if path == "/core/executor/files/list":
                     _json_response(self, 200, service.list_workspace_files(payload))
                     return
-                if path == "/v1/executor/files/read":
+                if path == "/core/executor/files/read":
                     _json_response(self, 200, service.read_workspace_text(payload))
                     return
-                if path == "/v1/executor/project/run-summary":
+                if path == "/core/executor/project/run-summary":
                     _json_response(self, 200, service.detect_project_run_summary(payload))
                     return
-                if path == "/v1/runtime/shutdown":
+                if path == "/core/runtime/shutdown":
                     _json_response(self, 200, {"ok": True, "message": "Runtime shutdown requested"})
                     if request_shutdown is not None:
                         request_shutdown()
+                    return
+                if path == "/core/user/layout-preferences":
+                    _json_response(self, 200, service.set_layout_preferences(payload))
                     return
                 _json_response(self, 404, {"ok": False, "error": "Not found"})
             except RuntimeErrorResponse as exc:
@@ -215,7 +231,7 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
         def do_DELETE(self) -> None:  # noqa: N802
             path = urllib.parse.urlparse(self.path).path
             try:
-                if path.startswith("/v1/chat/conversations/") and path != "/v1/chat/conversations":
+                if path.startswith("/core/chat/conversations/") and path != "/core/chat/conversations":
                     conv_id = path.split("/", 4)[-1]
                     if conv_id:
                         _json_response(self, 200, service.delete_conversation(conv_id))
