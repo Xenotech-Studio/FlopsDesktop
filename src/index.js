@@ -4,6 +4,7 @@ import { mergeDocumentBlocks } from "./utils/messageTransform.js";
 import { saveDocumentToFlowdoc } from "./lib/flowdocApi.js";
 import { withTimeout, streamChatMessage } from "./lib/streamChat.js";
 import { DEFAULT_SERVER_URL, LAST_LAUNCHED_VERSION_KEY } from "./constants.js";
+import { normalizeUsageCurrencyMode } from "./constants/pricingDisplay.js";
 import { compareVersions } from "./utils/version.js";
 import { mergeToolResultChunk } from "./utils/toolResultPatch.js";
 import LoginForm from "./components/LoginForm.jsx";
@@ -76,6 +77,11 @@ function App() {
     "其他": true,
   }));
   const [activeSettingsSection, setActiveSettingsSection] = useState("models");
+  const [showTokenUsageInChat, setShowTokenUsageInChat] = useState(true);
+  const [usageCurrencyDisplay, setUsageCurrencyDisplay] = useState(() => normalizeUsageCurrencyMode());
+  const [usageSummary, setUsageSummary] = useState(null);
+  const [usageSummaryError, setUsageSummaryError] = useState(null);
+  const [usageSummaryLoading, setUsageSummaryLoading] = useState(false);
   /** Executor 配置：默认工作区、允许工作区外路径 */
   const [executorConfigState, setExecutorConfigState] = useState(null);
   const [executorConfigLoading, setExecutorConfigLoading] = useState(false);
@@ -318,6 +324,47 @@ function App() {
       })
       .catch(() => {});
   }, [coreApi]);
+
+  const loadUsageSummary = useCallback(async () => {
+    if (!coreApi || typeof coreApi.getUsageSummary !== "function") return;
+    setUsageSummaryLoading(true);
+    setUsageSummaryError(null);
+    try {
+      const data = await coreApi.getUsageSummary({ days: 90 });
+      if (data && data.ok === false) {
+        throw new Error(data.error || "加载失败");
+      }
+      const { ok: _ok, error: _err, ...rest } = data || {};
+      setUsageSummary(Object.keys(rest).length > 0 ? rest : null);
+    } catch (e) {
+      setUsageSummaryError(e?.message || String(e));
+      setUsageSummary(null);
+    } finally {
+      setUsageSummaryLoading(false);
+    }
+  }, [coreApi]);
+
+  useEffect(() => {
+    if (!session || !coreApi || typeof coreApi.getLayoutPreferences !== "function") return;
+    coreApi
+      .getLayoutPreferences()
+      .then((res) => {
+        const p = res?.preferences;
+        if (!p || typeof p !== "object") return;
+        if (typeof p.show_token_usage_in_chat === "boolean") {
+          setShowTokenUsageInChat(p.show_token_usage_in_chat);
+        }
+        if (p.usage_currency_display != null) {
+          setUsageCurrencyDisplay(normalizeUsageCurrencyMode(p.usage_currency_display));
+        }
+      })
+      .catch(() => {});
+  }, [session, coreApi]);
+
+  useEffect(() => {
+    if (activeTab !== "settings" || activeSettingsSection !== "usage" || !session) return;
+    loadUsageSummary();
+  }, [activeTab, activeSettingsSection, session, loadUsageSummary]);
 
   /** 设置页：进入时拉取 allowlist 全量数据 */
   useEffect(() => {
@@ -1420,6 +1467,10 @@ function App() {
       setStreamingFromEmptyLayout(false);
       setMessages([]);
       setStreamingText("");
+      setShowTokenUsageInChat(true);
+      setUsageCurrencyDisplay(normalizeUsageCurrencyMode());
+      setUsageSummary(null);
+      setUsageSummaryError(null);
     } catch (e) {
       setError(e.message || String(e));
     } finally {
@@ -1637,6 +1688,29 @@ function App() {
       try {
         await coreApi.setShowModelPriceInDropdown({ showModelPriceInDropdown: checked });
       } catch (_) {}
+    }
+  }
+
+  async function handleShowTokenUsageInChatChange(checked) {
+    setShowTokenUsageInChat(checked);
+    if (coreApi && typeof coreApi.setLayoutPreferences === "function") {
+      try {
+        await coreApi.setLayoutPreferences({ show_token_usage_in_chat: checked });
+      } catch (_) {
+        /* ignore */
+      }
+    }
+  }
+
+  async function handleUsageCurrencyDisplayChange(mode) {
+    const next = normalizeUsageCurrencyMode(mode);
+    setUsageCurrencyDisplay(next);
+    if (coreApi && typeof coreApi.setLayoutPreferences === "function") {
+      try {
+        await coreApi.setLayoutPreferences({ usage_currency_display: next });
+      } catch (_) {
+        /* ignore */
+      }
     }
   }
 
@@ -1893,6 +1967,8 @@ function App() {
               panelStreamingById={panelStreamingById}
               onPanelStreamingChange={onPanelStreamingChange}
               onPanelError={setError}
+              showTokenUsageInChat={showTokenUsageInChat}
+              usageCurrencyDisplay={usageCurrencyDisplay}
             />
           ) : null}
 
@@ -1990,6 +2066,14 @@ function App() {
               downloadingVersion={downloadingVersion}
               downloadingPercent={downloadingPercent}
               onDownloadVersion={handleDownloadVersion}
+              showTokenUsageInChat={showTokenUsageInChat}
+              onShowTokenUsageInChatChange={handleShowTokenUsageInChatChange}
+              usageCurrencyDisplay={usageCurrencyDisplay}
+              onUsageCurrencyDisplayChange={handleUsageCurrencyDisplayChange}
+              usageSummary={usageSummary}
+              usageSummaryLoading={usageSummaryLoading}
+              usageSummaryError={usageSummaryError}
+              onRefreshUsageSummary={loadUsageSummary}
             />
                     ) : null}
                                   </div>

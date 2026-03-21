@@ -1,7 +1,13 @@
 import React from "react";
 import { ChevronDown, ChevronRight, RefreshCw } from "lucide-react";
 import { ALLOWLIST_PROVIDER_ORDER } from "../constants.js";
+import {
+  USAGE_CURRENCY_USD,
+  USAGE_CURRENCY_CNY,
+  USAGE_CURRENCY_BOTH,
+} from "../constants/pricingDisplay.js";
 import { groupModelsByProvider } from "../utils/models.js";
+import UsageStatsPanel from "./UsageStatsPanel.jsx";
 
 export default function SettingsTab({
   activeSection,
@@ -47,10 +53,19 @@ export default function SettingsTab({
   downloadingVersion,
   downloadingPercent,
   onDownloadVersion,
+  showTokenUsageInChat,
+  onShowTokenUsageInChatChange,
+  usageCurrencyDisplay,
+  onUsageCurrencyDisplayChange,
+  usageSummary,
+  usageSummaryLoading,
+  usageSummaryError,
+  onRefreshUsageSummary,
 }) {
   const sections = [
     { id: "models", label: "模型" },
     { id: "general", label: "常规" },
+    { id: "usage", label: "用量统计" },
     { id: "updates", label: "应用更新" },
   ];
 
@@ -241,6 +256,89 @@ export default function SettingsTab({
                 <span className="conversation-meta startup-toggle-status">
                   {appIconCtlLoading ? "updating..." : ""}
                 </span>
+              </div>
+            </section>
+          ) : null}
+
+          {activeSection === "usage" ? (
+            <section className="settings-section">
+              <h4 className="settings-section-title">对话中的用量显示</h4>
+              <p className="settings-section-desc">
+                与 Web 端共用服务端偏好：是否在每条助手回复旁显示本段 token 与参考价；关闭后聊天区不再展示用量行，本页仍可查看汇总。
+              </p>
+              <div className="settings-checkbox-row">
+                <label className="settings-checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={showTokenUsageInChat}
+                    onChange={(e) => onShowTokenUsageInChatChange(e.target.checked)}
+                  />
+                  <span>在对话中显示 token 用量</span>
+                </label>
+              </div>
+              <h4 className="settings-section-title" style={{ marginTop: "1.25rem" }}>
+                用量金额显示
+              </h4>
+              <p className="settings-section-desc">
+                「参考价」以何种货币展示（人民币由美元按固定汇率换算，与 Web 一致）。
+              </p>
+              <div className="settings-checkbox-row settings-usage-currency-row">
+                <label className="settings-checkbox-label">
+                  <input
+                    type="radio"
+                    name="usage-currency-desktop"
+                    checked={usageCurrencyDisplay === USAGE_CURRENCY_USD}
+                    onChange={() => onUsageCurrencyDisplayChange(USAGE_CURRENCY_USD)}
+                  />
+                  <span>仅美元</span>
+                </label>
+                <label className="settings-checkbox-label">
+                  <input
+                    type="radio"
+                    name="usage-currency-desktop"
+                    checked={usageCurrencyDisplay === USAGE_CURRENCY_CNY}
+                    onChange={() => onUsageCurrencyDisplayChange(USAGE_CURRENCY_CNY)}
+                  />
+                  <span>仅人民币</span>
+                </label>
+                <label className="settings-checkbox-label">
+                  <input
+                    type="radio"
+                    name="usage-currency-desktop"
+                    checked={usageCurrencyDisplay === USAGE_CURRENCY_BOTH}
+                    onChange={() => onUsageCurrencyDisplayChange(USAGE_CURRENCY_BOTH)}
+                  />
+                  <span>美元 + 人民币</span>
+                </label>
+              </div>
+              <h4 className="settings-section-title" style={{ marginTop: "1.25rem" }}>
+                用量统计（参考）
+              </h4>
+              <button
+                type="button"
+                className="settings-refresh-usage"
+                onClick={onRefreshUsageSummary}
+                disabled={usageSummaryLoading}
+              >
+                {usageSummaryLoading ? "刷新中…" : "刷新"}
+              </button>
+              <div className="settings-usage-body">
+                <UsageStatsPanel
+                  usageCurrencyDisplay={usageCurrencyDisplay}
+                  usageSummary={usageSummary}
+                  loading={usageSummaryLoading}
+                  error={usageSummaryError}
+                  noteClassName="usage-stats-note"
+                  sectionClassName="usage-stats-section"
+                  labelClassName="usage-stats-label"
+                  listClassName="usage-stats-list"
+                  dailyClassName="usage-stats-daily"
+                  monthClassName="usage-stats-month"
+                  dateClassName="usage-stats-date"
+                  numsClassName="usage-stats-nums"
+                  mutedClassName="usage-stats-muted"
+                  errClassName="usage-stats-err"
+                />
               </div>
             </section>
           ) : null}

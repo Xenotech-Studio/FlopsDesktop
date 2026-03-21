@@ -58,6 +58,8 @@ export default function ChatTab({
   onPanelError,
   panelStreamingById,
   onPanelStreamingChange,
+  showTokenUsageInChat,
+  usageCurrencyDisplay,
 }) {
   const setToolCardMode = useCallback(
     (k, m) => {
@@ -396,6 +398,8 @@ export default function ChatTab({
                   modelPriceReference={modelPriceReference}
                   showModelPriceInDropdown={showModelPriceInDropdown}
                   handleSelectModel={handleSelectModel}
+                  showTokenUsageInChat={showTokenUsageInChat}
+                  usageCurrencyDisplay={usageCurrencyDisplay}
                 />
               )}
             </div>

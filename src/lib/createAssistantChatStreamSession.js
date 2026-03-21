@@ -14,6 +14,7 @@ export function createAssistantChatStreamSession({
   setCurrentAssistantBlocks,
   setStreamingText,
   allowConversationTitle = false,
+  onUsageEvent,
 }) {
   let finalText = "";
   let streamDone = false;
@@ -265,6 +266,9 @@ export function createAssistantChatStreamSession({
     if (typeof eventPayload.content === "string" && eventPayload.content.length > 0) {
       setStreamStatus("streaming_text");
       appendTextChunk(eventPayload.content);
+    }
+    if (eventPayload.type === "usage") {
+      onUsageEvent?.(eventPayload);
     }
     if (eventPayload.done === true) {
       streamDone = true;

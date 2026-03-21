@@ -4,10 +4,21 @@ import {
   formatMessageTime,
   MarkdownContent,
   ToolBlockRenderer,
+  UsageHoverTooltip,
+  USAGE_HINT_INLINE_ELLIPSIS_CLASS,
 } from "../flops-chat-ui";
 import DocumentBlockWrap from "./DocumentBlockWrap.jsx";
 import ModelPicker from "./ModelPicker.jsx";
-import { rawMessagesToLocal } from "../utils/messageTransform.js";
+import {
+  rawMessagesToLocal,
+  mapRawMessageIndexToLocalAssistantIndex,
+  resolveLocalAssistantIndexFromRawUsageIndex,
+} from "../utils/messageTransform.js";
+import {
+  formatUsageTiny,
+  formatUsageHoverDetail,
+  formatConversationUsageHeaderLine,
+} from "../utils/formatUsage.js";
 import { withTimeout, streamChatMessage, streamChatV2SubscribeLoop } from "../lib/streamChat.js";
 import { createAssistantChatStreamSession } from "../lib/createAssistantChatStreamSession.js";
 
@@ -39,8 +50,13 @@ function ChatConversationPanel({
   modelPriceReference,
   showModelPriceInDropdown,
   handleSelectModel,
+  showTokenUsageInChat = true,
+  usageCurrencyDisplay = "both",
 }) {
   const [messages, setMessages] = useState([]);
+  const [rawServerMessages, setRawServerMessages] = useState([]);
+  const [usageStats, setUsageStats] = useState(null);
+  const [usageRuns, setUsageRuns] = useState([]);
   const [messageInput, setMessageInput] = useState("");
   const [pendingAttachments, setPendingAttachments] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -63,6 +79,58 @@ function ChatConversationPanel({
   const fileCardScrollRefs = useRef({});
   const loadedRef = useRef(false);
   const chatAreaRef = useRef(null);
+
+  const mergeUsageFromStreamEvent = useCallback((ev) => {
+    if (!ev || typeof ev !== "object") return;
+    if (ev.usage_stats) setUsageStats(ev.usage_stats);
+    if (ev.usage_run) {
+      setUsageRuns((prev) => {
+        const ur = [...prev];
+        const ix = ur.findIndex((r) => r.run_id === ev.usage_run.run_id);
+        if (ix >= 0) ur[ix] = ev.usage_run;
+        else ur.push(ev.usage_run);
+        return ur;
+      });
+    }
+  }, []);
+
+  const hydrateFromServerConversation = useCallback(async () => {
+    if (!panelId || !coreApi || typeof coreApi.getConversation !== "function") return false;
+    try {
+      const res = await coreApi.getConversation(panelId);
+      if (res && res.notFound === true) return false;
+      const conv = res?.conversation;
+      if (!conv) return false;
+      const raw = conv.messages && Array.isArray(conv.messages) ? conv.messages : [];
+      setRawServerMessages(raw);
+      setUsageStats(conv.usage_stats ?? null);
+      setUsageRuns(Array.isArray(conv.usage_runs) ? conv.usage_runs : []);
+      setMessages(rawMessagesToLocal(raw));
+      return true;
+    } catch {
+      return false;
+    }
+  }, [panelId, coreApi]);
+
+  const usageByAssistantIdx = useMemo(() => {
+    const m = {};
+    const runs = usageRuns;
+    const raw = rawServerMessages;
+    if (!Array.isArray(runs)) return m;
+    const rawToLocal = Array.isArray(raw) && raw.length > 0 ? mapRawMessageIndexToLocalAssistantIndex(raw) : null;
+    for (const r of runs) {
+      const rawIdx = r.last_message_index;
+      let localIdx = -1;
+      if (rawToLocal) {
+        localIdx = resolveLocalAssistantIndexFromRawUsageIndex(rawToLocal, rawIdx);
+      }
+      if (localIdx < 0 && typeof rawIdx === "number" && rawIdx >= 0) {
+        localIdx = rawIdx;
+      }
+      if (localIdx >= 0 && r.usage) m[localIdx] = r.usage;
+    }
+    return m;
+  }, [usageRuns, rawServerMessages]);
 
   const canSend = useMemo(
     () => Boolean(session && messageInput.trim() && !loading),
@@ -133,6 +201,9 @@ function ChatConversationPanel({
     setConversationDeleted(false);
     setV2ResumeRunId(null);
     v2ResumeInFlightRef.current = false;
+    setRawServerMessages([]);
+    setUsageStats(null);
+    setUsageRuns([]);
   }, [panelId]);
 
   useEffect(() => {
@@ -162,6 +233,9 @@ function ChatConversationPanel({
             }
             const conv = res?.conversation;
             const rawMessages = conv?.messages && Array.isArray(conv.messages) ? conv.messages : [];
+            setRawServerMessages(rawMessages);
+            setUsageStats(conv?.usage_stats ?? null);
+            setUsageRuns(Array.isArray(conv?.usage_runs) ? conv.usage_runs : []);
             const localMessages = rawMessagesToLocal(rawMessages);
             setMessages(localMessages);
             onConversationMetaUpdate?.(panelId, {
@@ -225,6 +299,7 @@ function ChatConversationPanel({
         setCurrentAssistantBlocks,
         setStreamingText,
         allowConversationTitle: false,
+        onUsageEvent: mergeUsageFromStreamEvent,
       });
       try {
         await withTimeout(
@@ -239,7 +314,11 @@ function ChatConversationPanel({
         );
         if (cancelled) return;
         await session.applyStopDocSnapshot();
-        if (session.getStreamDone() || session.getFinalText().trim()) {
+        const hydrated = await hydrateFromServerConversation();
+        if (
+          !hydrated &&
+          (session.getStreamDone() || session.getFinalText().trim())
+        ) {
           setMessages((prev) => [
             ...prev,
             {
@@ -265,10 +344,7 @@ function ChatConversationPanel({
             currentStreamAbortRef.current = null;
           }
           try {
-            const res = await coreApi.getConversation(panelId);
-            if (res && !res.notFound && res.conversation?.messages && Array.isArray(res.conversation.messages)) {
-              setMessages(rawMessagesToLocal(res.conversation.messages));
-            }
+            await hydrateFromServerConversation();
           } catch (_e) {
             /* ignore */
           }
@@ -281,7 +357,17 @@ function ChatConversationPanel({
       ac.abort();
       v2ResumeInFlightRef.current = false;
     };
-  }, [v2ResumeRunId, panelId, bootLoading, conversationDeleted, coreApi, onConversationMetaUpdate, onError]);
+  }, [
+    v2ResumeRunId,
+    panelId,
+    bootLoading,
+    conversationDeleted,
+    coreApi,
+    onConversationMetaUpdate,
+    onError,
+    mergeUsageFromStreamEvent,
+    hydrateFromServerConversation,
+  ]);
 
   function handlePickAttachments() {
     attachmentInputRef.current?.click();
@@ -371,6 +457,7 @@ function ChatConversationPanel({
         setCurrentAssistantBlocks,
         setStreamingText,
         allowConversationTitle: true,
+        onUsageEvent: mergeUsageFromStreamEvent,
       });
       await withTimeout(
         streamChatMessage(
@@ -384,7 +471,8 @@ function ChatConversationPanel({
       );
 
       await session.applyStopDocSnapshot();
-      if (session.getStreamDone() || session.getFinalText().trim()) {
+      const hydratedSend = await hydrateFromServerConversation();
+      if (!hydratedSend && (session.getStreamDone() || session.getFinalText().trim())) {
         setMessages((prev) => [
           ...prev,
           {
@@ -450,6 +538,7 @@ function ChatConversationPanel({
         setCurrentAssistantBlocks,
         setStreamingText,
         allowConversationTitle: false,
+        onUsageEvent: mergeUsageFromStreamEvent,
       });
       await withTimeout(
         streamChatMessage(
@@ -463,7 +552,8 @@ function ChatConversationPanel({
       );
 
       await session.applyStopDocSnapshot();
-      if (session.getStreamDone() || session.getFinalText().trim()) {
+      const hydratedRegen = await hydrateFromServerConversation();
+      if (!hydratedRegen && (session.getStreamDone() || session.getFinalText().trim())) {
         setMessages((prev) => [
           ...prev,
           {
@@ -612,6 +702,19 @@ function ChatConversationPanel({
                         return last;
                       })()
                     : -1;
+                const segmentUsageHint =
+                  showTokenUsageInChat && usageByAssistantIdx[idx]
+                    ? formatUsageTiny(usageByAssistantIdx[idx], { currencyMode: usageCurrencyDisplay })
+                    : undefined;
+                const segmentUsageHover =
+                  showTokenUsageInChat && usageByAssistantIdx[idx]
+                    ? formatUsageHoverDetail(usageByAssistantIdx[idx], {
+                        currencyMode: usageCurrencyDisplay,
+                        modelPriceReference,
+                        selectedModelId: selectedModel,
+                        scope: "segment",
+                      })
+                    : undefined;
                 return (
                   <div key={`${msg.role}-${idx}`} className={isUser ? "user-bubble-wrap" : "assistant-bubble-wrap"}>
                     {isUser && msg.metadata?.timestamp ? (
@@ -631,6 +734,12 @@ function ChatConversationPanel({
                                     showRegenerateButton={blockIdx === lastTextBlockIdx}
                                     onRegenerate={afterUserIndex >= 0 ? () => handleRegenerate(afterUserIndex) : undefined}
                                     regenerateDisabled={!panelId || loading}
+                                    usageHint={
+                                      blockIdx === lastTextBlockIdx ? segmentUsageHint : undefined
+                                    }
+                                    usageHoverTitle={
+                                      blockIdx === lastTextBlockIdx ? segmentUsageHover : undefined
+                                    }
                                   />
                                 </div>
                               ) : block.type === "document_block" ? (
@@ -651,6 +760,15 @@ function ChatConversationPanel({
                               ),
                             )}
                           </div>
+                          {showTokenUsageInChat && usageByAssistantIdx[idx] && lastTextBlockIdx < 0 ? (
+                            <div className="assistant-text-block assistant-usage-toolbar-only">
+                              <MarkdownContent
+                                text=""
+                                usageHint={segmentUsageHint}
+                                usageHoverTitle={segmentUsageHover}
+                              />
+                            </div>
+                          ) : null}
                           {lastTextBlockIdx === -1 && afterUserIndex >= 0 ? (
                             <div className="markdown-content-toolbar markdown-content-toolbar-end">
                               <button
@@ -678,6 +796,8 @@ function ChatConversationPanel({
                           showRegenerateButton
                           onRegenerate={afterUserIndex >= 0 ? () => handleRegenerate(afterUserIndex) : undefined}
                           regenerateDisabled={!panelId || loading}
+                          usageHint={segmentUsageHint}
+                          usageHoverTitle={segmentUsageHover}
                         />
                       )}
                     </div>
@@ -770,52 +890,82 @@ function ChatConversationPanel({
       ) : null}
 
       {!conversationDeleted ? (
-      <form onSubmit={handleSendMessage} className="composer">
-        <div className="composer-pill">
-          <input
-            ref={attachmentInputRef}
-            type="file"
-            multiple
-            className="hidden-file-input"
-            onChange={handleAttachmentSelected}
-          />
-          <button type="button" onClick={handlePickAttachments} className="attach-button" aria-label="Attach">
-            <svg viewBox="0 0 24 24" fill="none" className="attach-icon" aria-hidden="true">
-              <path d="M12 5V19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-              <path d="M5 12H19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-            </svg>
-          </button>
-          <input
-            className="composer-field"
-            value={messageInput}
-            onChange={(e) => setMessageInput(e.target.value)}
-            placeholder="Type a message"
-            disabled={loading}
-          />
-          <button
-            type={loading ? "button" : "submit"}
-            onClick={loading ? handleStopCurrentRun : undefined}
-            disabled={loading ? false : !canSend}
-            className={`send-button${loading ? " is-stop" : ""}`}
-            aria-label={loading ? "Stop" : "Send"}
-          >
-            {loading ? "■" : "↑"}
-          </button>
+        <div className="composer-stack">
+          <form onSubmit={handleSendMessage} className="composer">
+            <div className="composer-pill">
+              <input
+                ref={attachmentInputRef}
+                type="file"
+                multiple
+                className="hidden-file-input"
+                onChange={handleAttachmentSelected}
+              />
+              <button type="button" onClick={handlePickAttachments} className="attach-button" aria-label="Attach">
+                <svg viewBox="0 0 24 24" fill="none" className="attach-icon" aria-hidden="true">
+                  <path d="M12 5V19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                  <path d="M5 12H19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                </svg>
+              </button>
+              <input
+                className="composer-field"
+                value={messageInput}
+                onChange={(e) => setMessageInput(e.target.value)}
+                placeholder="Type a message"
+                disabled={loading}
+              />
+              <button
+                type={loading ? "button" : "submit"}
+                onClick={loading ? handleStopCurrentRun : undefined}
+                disabled={loading ? false : !canSend}
+                className={`send-button${loading ? " is-stop" : ""}`}
+                aria-label={loading ? "Stop" : "Send"}
+              >
+                {loading ? "■" : "↑"}
+              </button>
+            </div>
+          </form>
+          {isActive ||
+          (showTokenUsageInChat && usageStats && panelId && !bootLoading) ? (
+            <div className="composer-model-usage-row">
+              {isActive ? (
+                <ModelPicker
+                  menuRef={modelMenuRef}
+                  isOpen={modelMenuOpen}
+                  onOpenChange={setModelMenuOpen}
+                  selectedModel={selectedModel}
+                  selectedModelLabel={selectedModelLabel}
+                  options={effectiveModelOptions}
+                  modelPriceReference={modelPriceReference}
+                  showModelPriceInDropdown={showModelPriceInDropdown}
+                  onSelect={handleSelectModel}
+                />
+              ) : (
+                <span className="composer-model-usage-row__spacer" aria-hidden />
+              )}
+              {showTokenUsageInChat && usageStats && panelId && !bootLoading ? (
+                <div className="desktop-chat-usage-composer-footer">
+                  <UsageHoverTooltip
+                    className={USAGE_HINT_INLINE_ELLIPSIS_CLASS}
+                    content={formatUsageHoverDetail(usageStats, {
+                      currencyMode: usageCurrencyDisplay,
+                      modelPriceReference,
+                      selectedModelId: selectedModel,
+                      scope: "conversation",
+                    })}
+                    placement="above"
+                    align="end"
+                  >
+                    <span className="desktop-chat-usage-composer-footer-text">
+                      {formatConversationUsageHeaderLine(usageStats, {
+                        currencyMode: usageCurrencyDisplay,
+                      })}
+                    </span>
+                  </UsageHoverTooltip>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
         </div>
-      </form>
-      ) : null}
-      {isActive && !conversationDeleted ? (
-        <ModelPicker
-          menuRef={modelMenuRef}
-          isOpen={modelMenuOpen}
-          onOpenChange={setModelMenuOpen}
-          selectedModel={selectedModel}
-          selectedModelLabel={selectedModelLabel}
-          options={effectiveModelOptions}
-          modelPriceReference={modelPriceReference}
-          showModelPriceInDropdown={showModelPriceInDropdown}
-          onSelect={handleSelectModel}
-        />
       ) : null}
     </>
   );

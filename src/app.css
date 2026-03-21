@@ -505,6 +505,159 @@ input {
   color: #b91c1c;
 }
 
+.settings-refresh-usage {
+  margin-top: 8px;
+  margin-bottom: 12px;
+  padding: 6px 14px;
+  border-radius: 8px;
+  border: 1px solid #d4d4d4;
+  background: #fafafa;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.settings-refresh-usage:hover:not(:disabled) {
+  background: #f0f0f0;
+}
+
+.settings-refresh-usage:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.settings-usage-body {
+  margin-top: 4px;
+}
+
+.settings-usage-currency-row {
+  flex-wrap: wrap;
+  gap: 12px 20px;
+}
+
+.usage-stats-note {
+  font-size: 12px;
+  color: #737373;
+  margin: 0 0 12px;
+  line-height: 1.45;
+}
+
+.usage-stats-section {
+  margin-bottom: 16px;
+}
+
+.usage-stats-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #404040;
+  margin-bottom: 6px;
+}
+
+.usage-stats-list,
+.usage-stats-daily {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  font-size: 13px;
+}
+
+.usage-stats-list li,
+.usage-stats-daily li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: baseline;
+  padding: 6px 0;
+  border-bottom: 1px solid #f0f0f0;
+}
+
+.usage-stats-list li:last-child,
+.usage-stats-daily li:last-child {
+  border-bottom: none;
+}
+
+.usage-stats-month,
+.usage-stats-date {
+  min-width: 88px;
+  color: #525252;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-stats-nums {
+  color: #171717;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-stats-muted {
+  color: #a3a3a3;
+  font-size: 13px;
+}
+
+.usage-stats-err {
+  color: #b91c1c;
+  font-size: 13px;
+}
+
+/* 输入框 + 下一行：模型下拉与累计用量同一行 */
+.composer-stack {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 640px;
+  align-self: center;
+  gap: 4px;
+}
+
+.composer-stack .composer {
+  max-width: none;
+  width: 100%;
+}
+
+.composer-model-usage-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0 8px 0 12px;
+  margin-top: 0;
+  margin-bottom: -4px;
+  min-height: 22px;
+}
+
+.composer-model-usage-row > .model-row {
+  flex: 1;
+  min-width: 0;
+  max-width: none;
+  width: auto;
+  margin: 0;
+  padding: 0;
+  align-self: center;
+}
+
+.composer-model-usage-row__spacer {
+  flex: 1;
+  min-width: 0;
+  min-height: 1px;
+}
+
+.desktop-chat-usage-composer-footer {
+  display: flex;
+  justify-content: flex-end;
+  flex-shrink: 0;
+  max-width: min(52%, 360px);
+  padding: 0;
+  box-sizing: border-box;
+}
+
+.desktop-chat-usage-composer-footer-text {
+  font-size: 12px;
+  color: #737373;
+  cursor: default;
+  text-align: right;
+}
+
 .form-grid {
   display: grid;
   gap: 10px;
@@ -1422,7 +1575,9 @@ input {
   border: none;
   border-radius: 0;
   background: #ffffff;
+  /* 底部多留一点，避免最后一条消息贴住滚动区下沿、像被输入框「截断」 */
   padding: 14px;
+  margin-bottom: 6px;
   min-height: 0;
   flex: 1;
   overflow-y: scroll; /* 始终预留滚动条宽度，轨道透明，避免无滚动时右侧边距变窄 */
@@ -1756,16 +1911,69 @@ input {
   color: #525252;
 }
 
+/* 单行：[+][输入][发送]；多行：输入占满首行，次行 [+] 与 [发送] 分居两侧 */
 .composer-pill {
   flex: 1;
-  display: flex;
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  grid-template-rows: auto;
   align-items: center;
-  gap: 4px;
+  column-gap: 4px;
   border: 1px solid #d4d4d4;
-  border-radius: 999px;
+  /* 圆角由 fitComposerTextarea 写入：单行 = 当前药丸高度的一半，多行 = 26px */
+  border-radius: 24px;
+  transition: border-radius 160ms ease;
   background: #ffffff;
   padding: 6px 8px;
   min-height: 48px;
+}
+
+.composer-pill > .hidden-file-input {
+  display: none;
+}
+
+.composer-pill > .attach-button {
+  grid-column: 1;
+  grid-row: 1;
+}
+
+.composer-pill > textarea.composer-field {
+  grid-column: 2;
+  grid-row: 1;
+  min-width: 0;
+  width: 100%;
+}
+
+.composer-pill > .send-button {
+  grid-column: 3;
+  grid-row: 1;
+}
+
+.composer-pill--stacked {
+  grid-template-rows: auto auto;
+  row-gap: 0px;
+  align-items: center;
+  /* 全宽输入时整体比单行多留一点左右边距 */
+  padding: 6px 12px 8px;
+}
+
+.composer-pill--stacked > textarea.composer-field {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  /* 多行：左右留白；底部与单行顶对齐感一致，仅略留一点与按钮行的缝 */
+  padding: 8px 12px 6px;
+}
+
+.composer-pill--stacked > .attach-button {
+  grid-column: 1;
+  grid-row: 2;
+  justify-self: start;
+}
+
+.composer-pill--stacked > .send-button {
+  grid-column: 3;
+  grid-row: 2;
+  justify-self: end;
 }
 
 .composer-field {
@@ -1776,6 +1984,19 @@ input {
   outline: none;
   font-size: 15px;
   min-height: 0;
+}
+
+/* 多行输入：自动折行 + JS 控制高度（见 fitComposerTextarea.js 上限） */
+textarea.composer-field {
+  display: block;
+  width: 100%;
+  margin: 0;
+  box-sizing: border-box;
+  resize: none;
+  overflow-y: auto;
+  line-height: 1.45;
+  min-height: 40px;
+  max-height: 220px;
 }
 
 .hidden-file-input {

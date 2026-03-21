@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useCallback, useRef } from "react";
 import {
   mergeDocumentBlocks,
   formatMessageTime,
@@ -7,6 +7,7 @@ import {
 } from "../flops-chat-ui";
 import DocumentBlockWrap from "./DocumentBlockWrap.jsx";
 import ModelPicker from "./ModelPicker.jsx";
+import { useComposerStackedLayout } from "../utils/useComposerStackedLayout.js";
 
 /** 首条消息：tab 已出现但本轮流式仍由 App 状态驱动时的镜像 UI */
 export default function AppStreamMirror({
@@ -44,6 +45,22 @@ export default function AppStreamMirror({
   showModelPriceInDropdown,
   handleSelectModel,
 }) {
+  const messageTextareaRef = useRef(null);
+  const composerStacked = useComposerStackedLayout(messageInput, messageTextareaRef);
+
+  const handleComposerKeyDown = useCallback(
+    (e) => {
+      if (e.key !== "Enter") return;
+      if (e.shiftKey) return;
+      if (e.nativeEvent.isComposing) return;
+      e.preventDefault();
+      if (loading) return;
+      if (!canSend) return;
+      e.currentTarget.form?.requestSubmit();
+    },
+    [loading, canSend],
+  );
+
   return (
     <>
       <div className="chat-area">
@@ -258,7 +275,7 @@ export default function AppStreamMirror({
       ) : null}
 
       <form onSubmit={handleSendMessage} className="composer">
-        <div className="composer-pill">
+        <div className={`composer-pill${composerStacked ? " composer-pill--stacked" : ""}`}>
           <input
             ref={attachmentInputRef}
             type="file"
@@ -272,12 +289,17 @@ export default function AppStreamMirror({
               <path d="M5 12H19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
             </svg>
           </button>
-          <input
+          <textarea
+            ref={messageTextareaRef}
             className="composer-field"
+            rows={1}
             value={messageInput}
             onChange={(e) => setMessageInput(e.target.value)}
+            onKeyDown={handleComposerKeyDown}
             placeholder="Type a message"
             disabled={loading}
+            autoComplete="off"
+            spellCheck
           />
           <button
             type={loading ? "button" : "submit"}
