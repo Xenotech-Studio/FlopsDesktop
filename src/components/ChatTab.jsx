@@ -95,8 +95,12 @@ export default function ChatTab({
   const lastHandledWelcomeSkipTokenRef = useRef(0);
   const prevWelcomeComposerFocusTickRef = useRef(welcomeComposerFocusTick);
   const skipWelcomeEntranceForTabRemountRef = useRef(false);
-  /** 仅当 tick 相对上次递增时聚焦（避免 tick>0 时切回 Chat 再次自动聚焦） */
-  const lastAppliedWelcomeFocusTickRef = useRef(welcomeComposerFocusTick);
+  /**
+   * 仅当 tick 严格大于上次已应用值时聚焦。
+   * 初始为 -1：避免 Win 冷启动时主进程 replay 先把 tick 加到 1、首屏 welcomeComposerFocusTick 已是 1，
+   * 若用 useRef(welcomeComposerFocusTick) 会得到 lastApplied=1，导致 1<=1 永远不 focus。
+   */
+  const lastAppliedWelcomeFocusTickRef = useRef(-1);
   const emptyComposerStacked = useComposerStackedLayout(messageInput, emptyComposerTextareaRef);
 
   const welcomeAgentCount = Array.isArray(agentPickerOptions) ? agentPickerOptions.length : agentIdsLength;
@@ -140,29 +144,43 @@ export default function ChatTab({
     const PILL_HALO_DURATION_MS = 1150;
     const ENTER_CLEANUP_MS = PILL_HALO_DELAY_MS + PILL_HALO_DURATION_MS;
     let cancelled = false;
-    el.classList.remove("chat-empty-stage--enter");
-    el.classList.remove("chat-empty-stage--exit-grid");
-    const r1 = requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        if (!cancelled) el.classList.add("chat-empty-stage--enter");
-      });
-    });
-    const tGridFade = window.setTimeout(() => {
-      if (!cancelled) el.classList.add("chat-empty-stage--exit-grid");
-    }, GRID_FADE_START_MS);
-    const tCleanup = window.setTimeout(() => {
-      if (!cancelled) {
-        el.classList.remove("chat-empty-stage--enter");
-        el.classList.remove("chat-empty-stage--exit-grid");
-      }
-    }, ENTER_CLEANUP_MS);
-    return () => {
-      cancelled = true;
-      cancelAnimationFrame(r1);
-      window.clearTimeout(tGridFade);
-      window.clearTimeout(tCleanup);
+    let rafId = 0;
+    let tGridFade = 0;
+    let tCleanup = 0;
+
+    function runWelcomeEntranceOnce() {
       el.classList.remove("chat-empty-stage--enter");
       el.classList.remove("chat-empty-stage--exit-grid");
+      void el.offsetWidth;
+      rafId = requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          if (!cancelled) el.classList.add("chat-empty-stage--enter");
+        });
+      });
+      tGridFade = window.setTimeout(() => {
+        if (!cancelled) el.classList.add("chat-empty-stage--exit-grid");
+      }, GRID_FADE_START_MS);
+      tCleanup = window.setTimeout(() => {
+        if (!cancelled) {
+          el.classList.remove("chat-empty-stage--enter");
+          el.classList.remove("chat-empty-stage--exit-grid");
+        }
+      }, ENTER_CLEANUP_MS);
+    }
+
+    function cleanupTimersAndClasses() {
+      if (rafId) cancelAnimationFrame(rafId);
+      if (tGridFade) window.clearTimeout(tGridFade);
+      if (tCleanup) window.clearTimeout(tCleanup);
+      el.classList.remove("chat-empty-stage--enter");
+      el.classList.remove("chat-empty-stage--exit-grid");
+    }
+
+    /* 不在此等待 visibilitychange：部分 Windows/Electron 组合下该事件不可靠，会导致永远不播进场 */
+    runWelcomeEntranceOnce();
+    return () => {
+      cancelled = true;
+      cleanupTimersAndClasses();
     };
   }, [conversationList.length, historyDropdownOpen, welcomeComposerFocusTick, welcomeEntranceSkipToken]);
 
@@ -176,38 +194,32 @@ export default function ChatTab({
     el.focus({ preventScroll: true });
   }, [welcomeComposerFocusTick, conversationList.length, historyDropdownOpen]);
 
-  /** 欢迎页：焦点在欢迎区内任意处时 Tab / Shift+Tab 循环切换 agent（不仅输入框） */
-  useEffect(() => {
-    if (conversationList.length !== 0 || historyDropdownOpen) return;
-    if (typeof handleCycleDraftAgent !== "function") return;
-    if (welcomeAgentCount <= 1) return;
-
-    function focusIsInsideWelcome(root) {
-      const ae = document.activeElement;
-      if (ae instanceof Node && root.contains(ae)) return true;
-      return false;
-    }
-
-    function onDocKeyDown(e) {
+  /**
+   * 欢迎页：Tab / Shift+Tab 循环切换 agent。
+   * 使用欢迎区根节点 capture 而非 document，避免 Windows 上 Electron/Chromium 在 textarea 上
+   * 对 Tab 的默认焦点行为在 document 捕获阶段无法可靠 preventDefault。
+   */
+  const handleWelcomeTabCapture = useCallback(
+    (e) => {
+      if (welcomeAgentCount <= 1) return;
+      if (typeof handleCycleDraftAgent !== "function") return;
       if (e.key !== "Tab" && e.code !== "Tab") return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
-      /* Tab 不参与 IME；勿用 isComposing 判断，部分环境会误判导致整段逻辑被跳过 */
       const root = emptyStageRef.current;
       if (!root) return;
       const t = e.target;
       const targetInside = t instanceof Node && root.contains(t);
-      const activeInside = focusIsInsideWelcome(root);
+      const ae = document.activeElement;
+      const activeInside = ae instanceof Node && root.contains(ae);
       if (!targetInside && !activeInside) return;
 
       e.preventDefault();
       e.stopPropagation();
       handleCycleDraftAgent(e.shiftKey ? -1 : 1);
       runWelcomeAgentTabWiggle();
-    }
-
-    document.addEventListener("keydown", onDocKeyDown, true);
-    return () => document.removeEventListener("keydown", onDocKeyDown, true);
-  }, [conversationList.length, historyDropdownOpen, handleCycleDraftAgent, welcomeAgentCount, runWelcomeAgentTabWiggle]);
+    },
+    [welcomeAgentCount, handleCycleDraftAgent, runWelcomeAgentTabWiggle],
+  );
 
   const handleEmptyComposerKeyDown = useCallback(
     (e) => {
@@ -426,7 +438,7 @@ export default function ChatTab({
 
   if (conversationList.length === 0) {
     return (
-      <div ref={emptyStageRef} className="chat-empty-stage">
+      <div ref={emptyStageRef} className="chat-empty-stage" onKeyDownCapture={handleWelcomeTabCapture}>
         <h1 className="welcome-title">Hi, {session?.user_id ?? "用户"}</h1>
         <p className="welcome-subtitle">
           这里是 {(draftComposerAgentLabel || "").trim() || "Flops"}。输入第一句话开始对话。

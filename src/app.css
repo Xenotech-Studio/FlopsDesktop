@@ -2667,24 +2667,17 @@ input {
     transition: none;
   }
 
-  .chat-empty-stage--enter::before,
-  .chat-empty-stage--enter::after,
-  .chat-empty-stage--enter .welcome-title,
-  .chat-empty-stage--enter .welcome-subtitle,
-  .chat-empty-stage--enter .attachment-row-empty,
-  .chat-empty-stage--enter .composer-empty-row,
-  .chat-empty-stage--enter .composer-empty-history-btn,
-  .chat-empty-stage--enter .chat-composer-model-agent-row,
-  .chat-empty-stage--enter .composer-empty-row .composer-pill {
-    animation: none !important;
-  }
-
-  .chat-empty-stage::before {
+  /*
+   * 不再在 reduce 下关闭欢迎页进场动画：Windows 常默认开启「动画效果/减少动态效果」，
+   * 会导致与 Mac 观感严重不一致；欢迎页为短时强调动效，保留与产品期望一致。
+   * 未加 .chat-empty-stage--enter 时的静态兜底仍作用于非进场态，避免与进场 keyframes 抢样式。
+   */
+  .chat-empty-stage:not(.chat-empty-stage--enter)::before {
     opacity: 0.72;
     transform: translate(-50%, -50%) scale(1);
   }
 
-  .chat-empty-stage::after {
+  .chat-empty-stage:not(.chat-empty-stage--enter)::after {
     opacity: 0.35;
   }
 

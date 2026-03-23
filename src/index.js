@@ -1586,6 +1586,13 @@ function App() {
     });
   }, [coreApi]);
 
+  useEffect(() => {
+    if (!coreApi || typeof coreApi.onReplayWelcomeEntrance !== "function") return undefined;
+    return coreApi.onReplayWelcomeEntrance(() => {
+      setWelcomeComposerFocusTick((n) => n + 1);
+    });
+  }, [coreApi]);
+
   async function handleLogout() {
     setLoading(true);
     setError("");

@@ -40,9 +40,8 @@ const IS_TRAY_STARTUP_MODE = process.argv.includes("--tray-startup");
 const TRAY_STARTUP_ARG = "--tray-startup";
 const RUNTIME_DOWN_QUIT_THRESHOLD = 8;
 
-/** macOS：Option+Space；Windows/Linux：Win/Super+Space（Windows 上可能与系统输入法切换冲突，注册失败时见控制台） */
-const GLOBAL_QUICK_OPEN_ACCELERATOR =
-  process.platform === "darwin" ? "Alt+Space" : "Super+Space";
+/** 全局「新开对话」：各平台统一 Shift+Space（避免 Windows 上 Win+Space 与系统冲突；注册失败时见控制台） */
+const GLOBAL_QUICK_OPEN_ACCELERATOR = "Shift+Space";
 
 if (IS_TRAY_STARTUP_MODE && process.platform === "darwin") {
   try {
@@ -473,8 +472,9 @@ function sendQuickOpenNewChatToRenderer() {
 }
 
 function quickOpenNewChatFromGlobalShortcut() {
+  const createdNew = !mainWindow;
   if (!mainWindow) {
-    createWindow();
+    createWindow({ fromQuickOpenWin32: process.platform === "win32" });
   } else {
     showMainWindow();
   }
@@ -483,7 +483,9 @@ function quickOpenNewChatFromGlobalShortcut() {
       mainWindow.focus();
     } catch (_e) {}
   }
-  sendQuickOpenNewChatToRenderer();
+  if (!(createdNew && process.platform === "win32")) {
+    sendQuickOpenNewChatToRenderer();
+  }
 }
 
 function registerGlobalQuickOpenShortcut() {
@@ -599,20 +601,58 @@ async function refreshRuntimeIndicator() {
   ensureTrayVisible(true);
 }
 
-function createWindow() {
+function createWindow(options = {}) {
+  const fromQuickOpenWin32 = Boolean(options.fromQuickOpenWin32);
   const windowIconPath = getSelectedIconPath();
+  /** Windows：先隐藏直到 ready-to-show，避免首帧未合成时欢迎页 CSS 动画被跳过或跑完才可见（与 Mac 观感对齐） */
+  const win32DeferredShow = process.platform === "win32";
   mainWindow = new BrowserWindow({
     width: OPEN_DEV_TOOLS ? 1600 : 1200,
     height: 800,
     minWidth: 400,
     minHeight: 300,
     icon: fs.existsSync(windowIconPath) ? windowIconPath : undefined,
+    ...(win32DeferredShow ? { show: false, backgroundColor: "#ffffff" } : {}),
     webPreferences: {
       preload: path.join(__dirname, "bridge", "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
+      /* Windows：避免后台节流影响首屏计时/CSS 动画合成 */
+      ...(win32DeferredShow ? { backgroundThrottling: false } : {}),
     },
   });
+
+  if (win32DeferredShow) {
+    mainWindow.once("ready-to-show", () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      mainWindow.show();
+      try {
+        mainWindow.focus();
+      } catch (_e) {}
+      /**
+       * 下一事件循环再发 IPC：窗口已 show，Compositor 标记可见；避免欢迎页 CSS 动画在隐藏文档上跑完。
+       * 冷启动发 replay-welcome-entrance；若本次窗口来自全局快捷键创建，则只发 quick-open-new-chat（避免双次 tick）。
+       */
+      setImmediate(() => {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        const wc = mainWindow.webContents;
+        if (wc.isDestroyed()) return;
+        if (fromQuickOpenWin32) {
+          wc.send("app:quick-open-new-chat");
+        } else {
+          /**
+           * 下一 macrotask 再发：保证 show 已完成；preload 会缓冲早于订阅的消息。
+           */
+          setTimeout(() => {
+            if (!mainWindow || mainWindow.isDestroyed()) return;
+            const w = mainWindow.webContents;
+            if (w.isDestroyed()) return;
+            w.send("app:replay-welcome-entrance");
+          }, 0);
+        }
+      });
+    });
+  }
 
   if (app.isPackaged) {
     mainWindow.loadFile(path.join(__dirname, "dist", "index.html"));

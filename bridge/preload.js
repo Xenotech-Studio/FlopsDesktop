@@ -1,8 +1,23 @@
 const { contextBridge, ipcRenderer } = require("electron");
 const RUNTIME_BASE_URL = process.env.FLOPS_RUNTIME_URL || "http://127.0.0.1:18300";
 
+let replayWelcomeEntrancePending = false;
+const replayWelcomeEntranceListeners = new Set();
+ipcRenderer.on("app:replay-welcome-entrance", () => {
+  if (replayWelcomeEntranceListeners.size === 0) {
+    replayWelcomeEntrancePending = true;
+    return;
+  }
+  replayWelcomeEntranceListeners.forEach((fn) => {
+    try {
+      fn();
+    } catch (_e) {}
+  });
+});
+
 contextBridge.exposeInMainWorld("flopsCore", {
   runtimeBaseUrl: RUNTIME_BASE_URL,
+  platform: process.platform,
   login: (payload) => ipcRenderer.invoke("core:auth:login", payload),
   logout: () => ipcRenderer.invoke("core:auth:logout"),
   session: () => ipcRenderer.invoke("core:auth:session"),
@@ -86,6 +101,18 @@ contextBridge.exposeInMainWorld("flopsCore", {
     const handler = () => cb();
     ipcRenderer.on("app:quick-open-new-chat", handler);
     return () => ipcRenderer.removeListener("app:quick-open-new-chat", handler);
+  },
+  /**
+   * Windows：主进程在首窗 show 后发 app:replay-welcome-entrance；可能早于 React 注册，preload 缓冲 pending。
+   */
+  onReplayWelcomeEntrance: (cb) => {
+    const fn = () => cb();
+    replayWelcomeEntranceListeners.add(fn);
+    if (replayWelcomeEntrancePending) {
+      replayWelcomeEntrancePending = false;
+      queueMicrotask(fn);
+    }
+    return () => replayWelcomeEntranceListeners.delete(fn);
   },
 });
 
