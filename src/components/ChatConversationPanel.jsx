@@ -8,6 +8,7 @@ import {
   USAGE_HINT_INLINE_ELLIPSIS_CLASS,
 } from "../flops-chat-ui";
 import DocumentBlockWrap from "./DocumentBlockWrap.jsx";
+import AgentPicker from "./AgentPicker.jsx";
 import ModelPicker from "./ModelPicker.jsx";
 import {
   rawMessagesToLocal,
@@ -45,6 +46,10 @@ function ChatConversationPanel({
   modelMenuRef,
   modelMenuOpen,
   setModelMenuOpen,
+  agentMenuRef,
+  agentMenuOpen,
+  setAgentMenuOpen,
+  agentComposerDisplayLabel,
   selectedModel,
   selectedModelLabel,
   effectiveModelOptions,
@@ -103,6 +108,15 @@ function ChatConversationPanel({
       if (res && res.notFound === true) return false;
       const conv = res?.conversation;
       if (!conv) return false;
+      onConversationMetaUpdate?.(panelId, {
+        title: conv.title || "新对话",
+        updated_at: conv.updated_at || "",
+        created_at: conv.created_at || "",
+        message_count: Array.isArray(conv.messages) ? conv.messages.length : 0,
+        bound_agent_id: conv.bound_agent_id || "",
+        agent_profile: conv.agent_profile || {},
+        memory_impressions: Array.isArray(conv.memory_impressions) ? conv.memory_impressions : [],
+      });
       const raw = conv.messages && Array.isArray(conv.messages) ? conv.messages : [];
       setRawServerMessages(raw);
       setUsageStats(conv.usage_stats ?? null);
@@ -950,17 +964,29 @@ function ChatConversationPanel({
           (showTokenUsageInChat && usageStats && panelId && !bootLoading) ? (
             <div className="composer-model-usage-row">
               {isActive ? (
-                <ModelPicker
-                  menuRef={modelMenuRef}
-                  isOpen={modelMenuOpen}
-                  onOpenChange={setModelMenuOpen}
-                  selectedModel={selectedModel}
-                  selectedModelLabel={selectedModelLabel}
-                  options={effectiveModelOptions}
-                  modelPriceReference={modelPriceReference}
-                  showModelPriceInDropdown={showModelPriceInDropdown}
-                  onSelect={handleSelectModel}
-                />
+                <div className="composer-model-agent-inline">
+                  <ModelPicker
+                    menuRef={modelMenuRef}
+                    isOpen={modelMenuOpen}
+                    onOpenChange={setModelMenuOpen}
+                    selectedModel={selectedModel}
+                    selectedModelLabel={selectedModelLabel}
+                    options={effectiveModelOptions}
+                    modelPriceReference={modelPriceReference}
+                    showModelPriceInDropdown={showModelPriceInDropdown}
+                    onSelect={handleSelectModel}
+                  />
+                  <AgentPicker
+                    menuRef={agentMenuRef}
+                    isOpen={agentMenuOpen}
+                    onOpenChange={setAgentMenuOpen}
+                    readOnly
+                    displayLabel={agentComposerDisplayLabel}
+                    options={[]}
+                    selectedAgentId=""
+                    onSelect={() => {}}
+                  />
+                </div>
               ) : (
                 <span className="composer-model-usage-row__spacer" aria-hidden />
               )}

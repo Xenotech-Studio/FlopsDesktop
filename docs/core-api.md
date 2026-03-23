@@ -79,6 +79,8 @@
 | GET | /core/user/usage-summary?days=90 | 当前用户用量汇总（UTC 按日聚合等）。代理到 `GET {server_base_url}/api/user/usage-summary`。`days` 1–366，默认 90。 |
 | GET | /core/user/layout-preferences | 读取布局/显示偏好（含 `show_token_usage_in_chat`、`usage_currency_display` 等）。代理到 `GET .../api/user/layout-preferences`。 |
 | POST | /core/user/layout-preferences | 合并写入显示偏好。body 为 JSON 对象，字段与 Web 端一致。代理到 `POST .../api/user/layout-preferences`。 |
+| GET | /core/agentf?file=…&meta=1 | 读取逻辑 agent 文件。`file` 例：`default/SOUL.md`。代理到 `GET {server_base_url}/api/agentf?file=…&meta=1`，返回 `content`、`file`、`max_chars`。 |
+| POST | /core/agentf?file=… | 写入逻辑文件。body: `{ "content": "..." }`。代理到 `POST {server_base_url}/api/agentf?file=…`。 |
 
 ### 3.6 执行器
 
@@ -102,6 +104,7 @@
 - `POST /core/models/allowlist` → `POST {server_base_url}/api/models/allowlist`
 - `GET /core/user/usage-summary` → `GET {server_base_url}/api/user/usage-summary`
 - `GET|POST /core/user/layout-preferences` → 同上路径的 `layout-preferences`
+- `GET|POST /core/agentf?file=…` → `GET|POST {server_base_url}/api/agentf?file=…`（`meta=1` 用于读取 JSON 元数据）
 - 认证、聊天、执行器等同理，对应服务器端相应 API。
 
 服务器端 API 的详细定义见项目根目录下面向**整个系统/服务端**的文档，不在此 Core API 文档中重复。

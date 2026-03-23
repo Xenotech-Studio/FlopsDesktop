@@ -1,4 +1,6 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { formatAgentDisplayLabel } from "../utils/agentDisplay.js";
+import AgentPicker from "./AgentPicker.jsx";
 import ModelPicker from "./ModelPicker.jsx";
 import ChatConversationPanel from "./ChatConversationPanel.jsx";
 import AppStreamMirror from "./AppStreamMirror.jsx";
@@ -61,8 +63,18 @@ export default function ChatTab({
   onPanelStreamingChange,
   showTokenUsageInChat,
   usageCurrencyDisplay,
+  onOpenAgentMemorySettings,
   welcomeComposerFocusTick = 0,
   welcomeEntranceSkipToken = 0,
+  agentMenuRef,
+  agentMenuOpen,
+  setAgentMenuOpen,
+  agentPickerOptions,
+  draftAgentId,
+  draftComposerAgentLabel,
+  handleSelectAgent,
+  handleCycleDraftAgent,
+  agentIdsLength = 0,
 }) {
   const setToolCardMode = useCallback(
     (k, m) => {
@@ -76,6 +88,9 @@ export default function ChatTab({
 
   const emptyComposerTextareaRef = useRef(null);
   const emptyStageRef = useRef(null);
+  /** 欢迎页：Tab 切换 agent 时包一层做轻微摆动 */
+  const welcomeAgentShakeWrapRef = useRef(null);
+  const [conversationInfoModalId, setConversationInfoModalId] = useState("");
   /** 与 welcomeEntranceSkipToken 同步：切 tab 回 Chat 时 token 增大，跳过本场挂载的进场（快捷键会改 tick 以取消跳过） */
   const lastHandledWelcomeSkipTokenRef = useRef(0);
   const prevWelcomeComposerFocusTickRef = useRef(welcomeComposerFocusTick);
@@ -83,6 +98,16 @@ export default function ChatTab({
   /** 仅当 tick 相对上次递增时聚焦（避免 tick>0 时切回 Chat 再次自动聚焦） */
   const lastAppliedWelcomeFocusTickRef = useRef(welcomeComposerFocusTick);
   const emptyComposerStacked = useComposerStackedLayout(messageInput, emptyComposerTextareaRef);
+
+  const welcomeAgentCount = Array.isArray(agentPickerOptions) ? agentPickerOptions.length : agentIdsLength;
+
+  const runWelcomeAgentTabWiggle = useCallback(() => {
+    const el = welcomeAgentShakeWrapRef.current;
+    if (!el) return;
+    el.classList.remove("welcome-agent-tab-wiggle");
+    void el.offsetWidth;
+    el.classList.add("welcome-agent-tab-wiggle");
+  }, []);
 
   /** 每次进入欢迎态（含全局快捷键）重播入场强调动效；网格渐隐与输入条 welcomeComposerDock 回落段对齐 */
   useEffect(() => {
@@ -105,7 +130,7 @@ export default function ChatTab({
       return;
     }
     skipWelcomeEntranceForTabRemountRef.current = false;
-    /* 须与 app.css 中 .composer-empty-row 的 welcomeComposerDock / .composer-pill 的 welcomePillHalo 一致 */
+    /* 须与 app.css 中 .composer-empty-row 的 welcomeComposerDock / .composer-pill 的 welcomePillHalo / .chat-composer-model-agent-row 的 welcomeLineIn 一致 */
     const COMPOSER_DOCK_DELAY_MS = 180;
     const COMPOSER_DOCK_DURATION_MS = 1050;
     const COMPOSER_SETTLE_START_RATIO = 0.58;
@@ -151,11 +176,44 @@ export default function ChatTab({
     el.focus({ preventScroll: true });
   }, [welcomeComposerFocusTick, conversationList.length, historyDropdownOpen]);
 
+  /** 欢迎页：焦点在欢迎区内任意处时 Tab / Shift+Tab 循环切换 agent（不仅输入框） */
+  useEffect(() => {
+    if (conversationList.length !== 0 || historyDropdownOpen) return;
+    if (typeof handleCycleDraftAgent !== "function") return;
+    if (welcomeAgentCount <= 1) return;
+
+    function focusIsInsideWelcome(root) {
+      const ae = document.activeElement;
+      if (ae instanceof Node && root.contains(ae)) return true;
+      return false;
+    }
+
+    function onDocKeyDown(e) {
+      if (e.key !== "Tab" && e.code !== "Tab") return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      /* Tab 不参与 IME；勿用 isComposing 判断，部分环境会误判导致整段逻辑被跳过 */
+      const root = emptyStageRef.current;
+      if (!root) return;
+      const t = e.target;
+      const targetInside = t instanceof Node && root.contains(t);
+      const activeInside = focusIsInsideWelcome(root);
+      if (!targetInside && !activeInside) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+      handleCycleDraftAgent(e.shiftKey ? -1 : 1);
+      runWelcomeAgentTabWiggle();
+    }
+
+    document.addEventListener("keydown", onDocKeyDown, true);
+    return () => document.removeEventListener("keydown", onDocKeyDown, true);
+  }, [conversationList.length, historyDropdownOpen, handleCycleDraftAgent, welcomeAgentCount, runWelcomeAgentTabWiggle]);
+
   const handleEmptyComposerKeyDown = useCallback(
     (e) => {
       if (e.key !== "Enter") return;
       if (e.shiftKey) return;
-      if (e.nativeEvent.isComposing) return;
+      if (e.isComposing || e.nativeEvent?.isComposing) return;
       e.preventDefault();
       if (loading) return;
       if (!canSend) return;
@@ -163,6 +221,40 @@ export default function ChatTab({
     },
     [loading, canSend],
   );
+
+  const handleModelMenuOpenChange = useCallback(
+    (open) => {
+      setModelMenuOpen(open);
+      if (open) setAgentMenuOpen(false);
+    },
+    [setModelMenuOpen, setAgentMenuOpen],
+  );
+
+  const handleAgentMenuOpenChange = useCallback(
+    (open) => {
+      setAgentMenuOpen(open);
+      if (open) setModelMenuOpen(false);
+    },
+    [setModelMenuOpen, setAgentMenuOpen],
+  );
+
+  const activeConversation = useMemo(
+    () => conversationList.find((c) => c.id === conversationId) || null,
+    [conversationList, conversationId],
+  );
+
+  const activeConversationAgentLabel = useMemo(() => {
+    const prof = activeConversation?.agent_profile;
+    const name = typeof prof?.display_name === "string" ? prof.display_name.trim() : "";
+    if (name) return name;
+    const bound = String(activeConversation?.bound_agent_id || "").trim();
+    return formatAgentDisplayLabel(bound || "default");
+  }, [activeConversation]);
+
+  const conversationInfoSummary =
+    conversationInfoModalId && conversationList.length > 0
+      ? conversationList.find((c) => c.id === conversationInfoModalId) || null
+      : null;
 
   if (historyDropdownOpen) {
     return (
@@ -227,11 +319,118 @@ export default function ChatTab({
     );
   }
 
+  if (conversationInfoSummary) {
+    return (
+      <div className="conversation-history-view">
+        <div className="conversation-history-view-inner">
+          <div className="conversation-history-head">
+            <h2 className="conversation-history-panel-title">对话信息</h2>
+          </div>
+          <div className="conversation-info-summary-list">
+            <div className="conversation-info-summary-item">
+              <span className="conversation-info-summary-label">标题</span>
+              <span className="conversation-info-summary-value">
+                {conversationInfoSummary.title || "新对话"}
+              </span>
+            </div>
+            <div className="conversation-info-summary-item">
+              <span className="conversation-info-summary-label">对话 ID</span>
+              <span className="conversation-info-summary-value conversation-info-summary-mono">
+                {conversationInfoSummary.id}
+              </span>
+            </div>
+            <div className="conversation-info-summary-item">
+              <span className="conversation-info-summary-label">逻辑 agent</span>
+              <span className="conversation-info-summary-value">
+                {conversationInfoSummary.agent_profile?.display_name ||
+                  conversationInfoSummary.bound_agent_id ||
+                  "default"}
+              </span>
+            </div>
+            <div className="conversation-info-summary-item">
+              <span className="conversation-info-summary-label">消息条数</span>
+              <span className="conversation-info-summary-value">
+                {conversationInfoSummary.message_count ?? "—"}
+              </span>
+            </div>
+            <div className="conversation-info-summary-item conversation-info-summary-item-block">
+              <span className="conversation-info-summary-label">本对话的对话印象</span>
+              {Array.isArray(conversationInfoSummary.memory_impressions) &&
+              conversationInfoSummary.memory_impressions.length > 0 ? (
+                <ul className="conversation-info-summary-impressions">
+                  {conversationInfoSummary.memory_impressions.map((seg, idx) => (
+                    <li
+                      key={seg.segment_id || `seg-${idx}`}
+                      className="conversation-info-summary-impression-item"
+                    >
+                      <div className="conversation-info-summary-impression-meta">
+                        {seg.calendar_day || seg.started_at || "—"}
+                      </div>
+                      <pre className="conversation-info-summary-impression-pre">
+                        {typeof seg.summary === "string" ? seg.summary : ""}
+                      </pre>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <div className="conversation-info-summary-empty">暂无</div>
+              )}
+            </div>
+            <div className="conversation-info-summary-item">
+              <span className="conversation-info-summary-label">中长期记忆</span>
+              <span className="conversation-info-summary-value">
+                <button
+                  type="button"
+                  className="conversation-info-summary-link"
+                  onClick={() => {
+                    onOpenAgentMemorySettings?.(
+                      String(conversationInfoSummary.bound_agent_id || "").trim(),
+                    );
+                    setConversationInfoModalId("");
+                  }}
+                >
+                  查看 &gt;&gt;
+                </button>
+              </span>
+            </div>
+          </div>
+          <div className="conversation-history-footer">
+            <button
+              type="button"
+              className="conversation-history-close"
+              onClick={() => setConversationInfoModalId("")}
+              title="关闭"
+              aria-label="关闭"
+            >
+              <svg
+                className="conversation-history-close-icon"
+                width="18"
+                height="18"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (conversationList.length === 0) {
     return (
       <div ref={emptyStageRef} className="chat-empty-stage">
         <h1 className="welcome-title">Hi, {session?.user_id ?? "用户"}</h1>
-        <p className="welcome-subtitle">欢迎来到 Flops。输入第一句话开始对话。</p>
+        <p className="welcome-subtitle">
+          这里是 {(draftComposerAgentLabel || "").trim() || "Flops"}。输入第一句话开始对话。
+        </p>
         {pendingAttachments.length > 0 ? (
           <div className="attachment-row attachment-row-empty">
             {pendingAttachments.map((file, index) => (
@@ -299,18 +498,38 @@ export default function ChatTab({
             </svg>
           </button>
         </div>
-        <ModelPicker
-          menuRef={modelMenuRef}
-          isOpen={modelMenuOpen}
-          onOpenChange={setModelMenuOpen}
-          selectedModel={selectedModel}
-          selectedModelLabel={selectedModelLabel}
-          options={effectiveModelOptions}
-          modelPriceReference={modelPriceReference}
-          showModelPriceInDropdown={showModelPriceInDropdown}
-          onSelect={handleSelectModel}
-          extraClassName="model-row-empty"
-        />
+        <div className="chat-composer-model-agent-row chat-empty-model-agent-row">
+          <ModelPicker
+            menuRef={modelMenuRef}
+            isOpen={modelMenuOpen}
+            onOpenChange={handleModelMenuOpenChange}
+            selectedModel={selectedModel}
+            selectedModelLabel={selectedModelLabel}
+            options={effectiveModelOptions}
+            modelPriceReference={modelPriceReference}
+            showModelPriceInDropdown={showModelPriceInDropdown}
+            onSelect={handleSelectModel}
+            extraClassName="model-row-empty"
+          />
+          <div
+            ref={welcomeAgentShakeWrapRef}
+            className="welcome-agent-picker-shake"
+            onAnimationEnd={(e) => {
+              e.currentTarget.classList.remove("welcome-agent-tab-wiggle");
+            }}
+          >
+            <AgentPicker
+              menuRef={agentMenuRef}
+              isOpen={agentMenuOpen}
+              onOpenChange={handleAgentMenuOpenChange}
+              readOnly={false}
+              displayLabel={draftComposerAgentLabel}
+              options={agentPickerOptions}
+              selectedAgentId={draftAgentId}
+              onSelect={handleSelectAgent}
+            />
+          </div>
+        </div>
       </div>
     );
   }
@@ -379,6 +598,17 @@ export default function ChatTab({
               role="menuitem"
               className="conversation-tab-context-menu-item"
               onClick={() => {
+                setConversationInfoModalId(tabContextMenu.id);
+                setTabContextMenu(null);
+              }}
+            >
+              查看对话信息
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="conversation-tab-context-menu-item"
+              onClick={() => {
                 closeConversationTab(tabContextMenu.id);
                 setTabContextMenu(null);
               }}
@@ -434,6 +664,13 @@ export default function ChatTab({
         {conversationList.map((c) => {
           const isActive = c.id === conversationId;
           const mirrorHere = Boolean(streamingFromEmptyLayout && isActive);
+          const panelAgentLabel = (() => {
+            const prof = c.agent_profile;
+            const name = typeof prof?.display_name === "string" ? prof.display_name.trim() : "";
+            if (name) return name;
+            const bound = String(c.bound_agent_id || "").trim();
+            return formatAgentDisplayLabel(bound || "default");
+          })();
           return (
             <div
               key={c.id}
@@ -469,7 +706,11 @@ export default function ChatTab({
                   handleRegenerate={handleRegenerate}
                   modelMenuRef={modelMenuRef}
                   modelMenuOpen={modelMenuOpen}
-                  setModelMenuOpen={setModelMenuOpen}
+                  setModelMenuOpen={handleModelMenuOpenChange}
+                  agentMenuRef={agentMenuRef}
+                  agentMenuOpen={agentMenuOpen}
+                  setAgentMenuOpen={handleAgentMenuOpenChange}
+                  agentComposerDisplayLabel={activeConversationAgentLabel}
                   selectedModel={selectedModel}
                   selectedModelLabel={selectedModelLabel}
                   effectiveModelOptions={effectiveModelOptions}
@@ -489,7 +730,11 @@ export default function ChatTab({
                   onStreamingChange={onPanelStreamingChange}
                   modelMenuRef={modelMenuRef}
                   modelMenuOpen={modelMenuOpen}
-                  setModelMenuOpen={setModelMenuOpen}
+                  setModelMenuOpen={handleModelMenuOpenChange}
+                  agentMenuRef={agentMenuRef}
+                  agentMenuOpen={agentMenuOpen}
+                  setAgentMenuOpen={handleAgentMenuOpenChange}
+                  agentComposerDisplayLabel={panelAgentLabel}
                   selectedModel={selectedModel}
                   selectedModelLabel={selectedModelLabel}
                   effectiveModelOptions={effectiveModelOptions}

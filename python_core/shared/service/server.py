@@ -26,7 +26,7 @@ def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: Dict[s
 
 def _set_cors_headers(handler: BaseHTTPRequestHandler) -> None:
     handler.send_header("Access-Control-Allow-Origin", "*")
-    handler.send_header("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
+    handler.send_header("Access-Control-Allow-Methods", "GET,POST,PUT,OPTIONS")
     handler.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
 
 
@@ -81,6 +81,25 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                 if path == "/core/user/layout-preferences":
                     _json_response(self, 200, service.get_layout_preferences())
                     return
+                if path == "/core/agentf":
+                    qs = urllib.parse.parse_qs(parsed_url.query or "")
+                    file_param = (qs.get("file") or [""])[0].strip()
+                    if not file_param:
+                        _json_response(self, 400, {"ok": False, "error": "file query parameter is required"})
+                        return
+                    _json_response(self, 200, service.get_agentf(file_param))
+                    return
+                if path == "/core/agentf/agent-ids":
+                    _json_response(self, 200, service.get_agent_ids())
+                    return
+                if path == "/core/agent/profile":
+                    qs = urllib.parse.parse_qs(parsed_url.query or "")
+                    agent_id = (qs.get("agent_id") or [""])[0].strip()
+                    if not agent_id:
+                        _json_response(self, 400, {"ok": False, "error": "agent_id query parameter is required"})
+                        return
+                    _json_response(self, 200, service.get_agent_profile(agent_id))
+                    return
                 _json_response(self, 404, {"ok": False, "error": "Not found"})
             except RuntimeErrorResponse as exc:
                 _json_response(self, exc.status_code, {"ok": False, "error": exc.detail})
@@ -88,7 +107,8 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                 _json_response(self, 500, {"ok": False, "error": str(exc)})
 
         def do_POST(self) -> None:  # noqa: N802
-            path = urllib.parse.urlparse(self.path).path
+            parsed_post = urllib.parse.urlparse(self.path)
+            path = parsed_post.path
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length) if length > 0 else b"{}"
 
@@ -177,7 +197,7 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                     _json_response(self, 200, service.logout())
                     return
                 if path == "/core/chat/start":
-                    _json_response(self, 200, service.start_conversation())
+                    _json_response(self, 200, service.start_conversation(payload))
                     return
                 if path == "/core/chat/send":
                     _json_response(self, 200, service.send_chat(payload))
@@ -220,6 +240,19 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                 if path == "/core/user/layout-preferences":
                     _json_response(self, 200, service.set_layout_preferences(payload))
                     return
+                if path == "/core/agentf":
+                    qs = urllib.parse.parse_qs(parsed_post.query or "")
+                    file_param = (qs.get("file") or [""])[0].strip()
+                    if not file_param:
+                        _json_response(self, 400, {"ok": False, "error": "file query parameter is required"})
+                        return
+                    merged = dict(payload) if isinstance(payload, dict) else {}
+                    merged["file"] = file_param
+                    _json_response(self, 200, service.set_agentf(merged))
+                    return
+                if path == "/core/agent/profile":
+                    _json_response(self, 200, service.set_agent_profile(payload))
+                    return
                 _json_response(self, 404, {"ok": False, "error": "Not found"})
             except RuntimeErrorResponse as exc:
                 _json_response(self, exc.status_code, {"ok": False, "error": exc.detail})
@@ -227,6 +260,9 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                 if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
                     return
                 _json_response(self, 500, {"ok": False, "error": str(exc)})
+
+        def do_PUT(self) -> None:  # noqa: N802
+            return self.do_POST()
 
         def do_DELETE(self) -> None:  # noqa: N802
             path = urllib.parse.urlparse(self.path).path

@@ -63,6 +63,12 @@ input {
   min-height: 0;
 }
 
+/* 设置页与聊天区一样占满主内容区剩余高度 */
+.app-content > .settings-page {
+  flex: 1;
+  min-height: 0;
+}
+
 /* 多会话叠放：仅当前 tab 可见，其余 Panel 仍挂载 */
 .chat-panels-stack {
   position: relative;
@@ -228,10 +234,10 @@ input {
   font-weight: 700;
 }
 
-/* 设置页：左侧侧边栏 + 右侧内容，撑满 app-content（抵消其 padding） */
+/* 设置页：左侧侧边栏 + 右侧内容，撑满 app-content（抵消其 padding，贴齐左右与底边） */
 .settings-page {
   width: calc(100% + 32px);
-  margin: -14px -16px -14px -16px;
+  margin: -14px -16px -16px -16px;
   flex: 1;
   min-height: 0;
   display: flex;
@@ -297,6 +303,164 @@ input {
   min-width: 0;
   overflow-y: auto;
   padding: 20px 28px;
+}
+
+/* Agents：主栏不整体滚动，由下方编辑区承担纵向滚动（对齐 Web） */
+.settings-main--agents {
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  padding: 0 16px;
+  box-sizing: border-box;
+}
+
+.settings-main--agents .settings-sections {
+  max-width: none;
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  gap: 0;
+}
+
+.settings-section--agents {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.settings-agents-head {
+  flex-shrink: 0;
+  padding: 20px 0 12px 0;
+}
+
+.settings-agents-workspace {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: #ffffff;
+}
+
+.settings-agent-editor-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: #f9fafb;
+}
+
+.settings-agent-basic-fields {
+  flex-shrink: 0;
+  padding: 12px 0;
+  background: #ffffff;
+}
+
+/* 紧贴在文件 tab 下方：收紧与「显示名 / 称呼名」行的间距 */
+.settings-agents-workspace > .settings-agent-tabs-wrap--file {
+  margin-bottom: 4px;
+}
+
+.settings-agents-workspace > .settings-agent-tabs-wrap--file .settings-agent-tab-row {
+  margin-bottom: 4px;
+}
+
+.settings-agent-editor-body > .settings-agent-basic-fields:first-child {
+  padding-top: 6px;
+}
+
+.settings-agent-basic-fields .settings-agent-profile-grid {
+  margin-bottom: 0;
+}
+
+.settings-agent-day-strip {
+  flex-shrink: 0;
+  padding: 8px 0 0 0;
+  background: #ffffff;
+}
+
+.settings-agent-day-strip .settings-agent-tab-row {
+  margin-bottom: 8px;
+  border-bottom: none;
+}
+
+.settings-main--agents .settings-agent-editor.settings-agent-code-editor {
+  flex: 1 1 0;
+  min-height: 0;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 14px 18px 20px;
+  border: 1px solid #d4d4d4;
+  border-radius: 8px;
+  resize: none;
+  font-family:
+    ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    Monaco,
+    Consolas,
+    "Liberation Mono",
+    monospace;
+  font-size: 13px;
+  line-height: 1.55;
+  tab-size: 2;
+  background: #f9fafb;
+  color: #111;
+  caret-color: #111;
+  overflow: auto;
+  outline: none;
+}
+
+.settings-main--agents .settings-agent-editor.settings-agent-code-editor::placeholder {
+  color: #9ca3af;
+}
+
+.settings-agents-footer {
+  flex-shrink: 0;
+  padding: 6px 0 8px;
+  background: #ffffff;
+}
+
+/* 底部栏内复用 startup-toggle-row，去掉默认 margin-top 避免 footer 过高 */
+.settings-agents-footer .startup-toggle-row {
+  margin-top: 0;
+  gap: 8px;
+}
+
+.settings-agents-footer-row {
+  justify-content: space-between;
+}
+
+/* 左侧状态文案：不要 chip 式灰底与描边（.conversation-meta 全局样式） */
+.settings-agents-footer .startup-toggle-status {
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 0;
+  box-shadow: none;
+}
+
+.settings-agents-footer-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-agents-footer .settings-refresh-usage {
+  margin-top: 0;
+  margin-bottom: 0;
+  padding: 5px 12px;
+  font-size: 12px;
+}
+
+.settings-refresh-usage-ghost {
+  background: #fff;
 }
 
 .settings-main::-webkit-scrollbar {
@@ -530,8 +694,190 @@ input {
 }
 
 .settings-usage-currency-row {
+  display: flex;
   flex-wrap: wrap;
   gap: 12px 20px;
+}
+
+.settings-agent-editor {
+  width: 100%;
+  min-height: 260px;
+  border: 1px solid #d4d4d4;
+  border-radius: 8px;
+  background: #fff;
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: #222;
+  resize: vertical;
+}
+
+.settings-agent-tabs-wrap {
+  margin-bottom: 12px;
+}
+
+.settings-agent-tab-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0;
+  border-bottom: 1px solid #e5e7eb;
+  margin-bottom: 10px;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.settings-agent-tab {
+  border: 1px solid transparent;
+  border-bottom: none;
+  background: transparent;
+  color: #6b7280;
+  border-radius: 8px 8px 0 0;
+  padding: 8px 12px;
+  font-size: 13px;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: all 120ms ease;
+  white-space: nowrap;
+  margin-bottom: -1px;
+}
+
+.settings-agent-tab:hover {
+  color: #111827;
+  background: #f9fafb;
+}
+
+.settings-agent-tab.is-active {
+  border-color: #e5e7eb;
+  background: #ffffff;
+  color: #111827;
+  font-weight: 600;
+}
+
+.settings-agent-day-row {
+  margin-bottom: 12px;
+}
+
+.settings-agent-tab--day {
+  font-size: 12px;
+  padding: 7px 10px;
+}
+
+.settings-agent-profile-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.settings-agent-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.settings-agent-field-label {
+  font-size: 12px;
+  color: #6b7280;
+}
+
+.conversation-info-summary-list {
+  overflow-y: auto;
+  padding: 10px 0;
+  flex: 1;
+  min-height: 0;
+}
+
+.conversation-info-summary-item {
+  padding: 10px 0;
+  border-bottom: 1px solid #f1f1f1;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.conversation-info-summary-item-block {
+  display: block;
+}
+
+.conversation-info-summary-item:last-child {
+  border-bottom: none;
+}
+
+.conversation-info-summary-label {
+  flex-shrink: 0;
+  min-width: 74px;
+  color: #6b7280;
+  font-size: 12px;
+}
+
+.conversation-info-summary-value {
+  color: #111827;
+  font-size: 13px;
+  word-break: break-word;
+}
+
+.conversation-info-summary-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  font-size: 12px;
+}
+
+.conversation-info-summary-impressions {
+  margin: 8px 0 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.conversation-info-summary-impression-item {
+  border: 1px solid #ececec;
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: #fafafa;
+}
+
+.conversation-info-summary-impression-meta {
+  font-size: 12px;
+  color: #6b7280;
+}
+
+.conversation-info-summary-impression-pre {
+  margin: 6px 0 0 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #242424;
+}
+
+.conversation-info-summary-empty {
+  margin-top: 8px;
+  color: #808080;
+  font-size: 13px;
+}
+
+/* 对话信息：摘要行内链接样式（语义为 button，外观为文字链接） */
+.conversation-info-summary-link {
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  font: inherit;
+  font-size: 13px;
+  color: #2563eb;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+  text-align: left;
+}
+.conversation-info-summary-link:hover {
+  color: #1d4ed8;
+}
+.conversation-info-summary-link:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
+  border-radius: 2px;
 }
 
 .usage-stats-note {
@@ -634,6 +980,44 @@ input {
   margin: 0;
   padding: 0;
   align-self: center;
+}
+
+.composer-model-usage-row > .composer-model-agent-inline {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 10px 14px;
+}
+
+.composer-model-agent-inline > .agent-picker-row {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  color: #525252;
+  font-size: 13px;
+  line-height: 1.25;
+}
+
+/* 模型与 Agent 紧接排列；覆盖 .model-row 的 width:100% 与左侧 padding */
+.composer-model-agent-inline > .model-row {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: none;
+  width: auto;
+  margin: 0;
+  padding: 0;
+  padding-left: 0;
+  align-self: center;
+}
+
+.composer-model-agent-mirror-row {
+  padding-left: 12px;
+}
+
+.app-stream-mirror-composer-stack {
+  max-width: 640px;
 }
 
 .composer-model-usage-row__spacer {
@@ -1701,7 +2085,8 @@ input {
   animation: welcomeHistoryBtnIn 0.65s cubic-bezier(0.34, 1.2, 0.64, 1) 0.42s both;
 }
 
-.chat-empty-stage--enter .model-row-empty {
+/* 模型 + Agent 整行一起入场（与原先仅模型行同一套 welcomeLineIn） */
+.chat-empty-stage--enter .chat-composer-model-agent-row {
   animation: welcomeLineIn 0.7s ease 0.36s both;
 }
 
@@ -2006,6 +2391,87 @@ input {
   margin-top: -2px;
 }
 
+/* 欢迎页：模型后紧接 Agent（同一行、左起顺排，不两端对齐） */
+.chat-composer-model-agent-row {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 10px 16px;
+  width: 100%;
+  max-width: 640px;
+  align-self: center;
+  margin-top: -2px;
+  margin-bottom: -4px;
+  padding-left: 20px;
+  box-sizing: border-box;
+}
+
+.chat-composer-model-agent-row .agent-picker-row {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  color: #525252;
+  font-size: 13px;
+  line-height: 1.25;
+}
+
+/* 欢迎页：Tab 切换 agent 时轻微横向摆动 */
+.chat-composer-model-agent-row .welcome-agent-picker-shake {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  transform-origin: center center;
+}
+
+@keyframes welcomeAgentTabWiggle {
+  0%,
+  100% {
+    transform: translateX(0);
+  }
+  18% {
+    transform: translateX(-5px);
+  }
+  36% {
+    transform: translateX(5px);
+  }
+  54% {
+    transform: translateX(-3px);
+  }
+  72% {
+    transform: translateX(3px);
+  }
+  88% {
+    transform: translateX(-1px);
+  }
+}
+
+.welcome-agent-picker-shake.welcome-agent-tab-wiggle {
+  animation: welcomeAgentTabWiggle 0.38s cubic-bezier(0.34, 1.15, 0.64, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .welcome-agent-picker-shake.welcome-agent-tab-wiggle {
+    animation: none !important;
+  }
+}
+
+.chat-composer-model-agent-row .chat-agent-readonly-label {
+  user-select: none;
+}
+
+/* 覆盖 .model-row 的 width:100%，否则模型独占一行；与 Agent 紧挨 */
+.chat-composer-model-agent-row > .model-row-empty {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: none;
+  width: auto;
+  margin: 0;
+  padding: 0;
+  padding-left: 0;
+}
+
 .model-select-wrap {
   position: relative;
   display: inline-flex;
@@ -2208,7 +2674,7 @@ input {
   .chat-empty-stage--enter .attachment-row-empty,
   .chat-empty-stage--enter .composer-empty-row,
   .chat-empty-stage--enter .composer-empty-history-btn,
-  .chat-empty-stage--enter .model-row-empty,
+  .chat-empty-stage--enter .chat-composer-model-agent-row,
   .chat-empty-stage--enter .composer-empty-row .composer-pill {
     animation: none !important;
   }

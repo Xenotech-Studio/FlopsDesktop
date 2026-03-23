@@ -138,12 +138,15 @@ class RuntimeService:
             user_info.pop("password", None)
         return {"ok": True, "message": result.get("message", "Validated"), "user": user_info}
 
-    def start_conversation(self) -> Dict[str, Any]:
+    def start_conversation(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         session = self._load_session_or_raise()
+        payload = payload or {}
+        bound = str(payload.get("bound_agent_id") or "").strip()
         created = self.client_remote.create_conversation(
             base_url=session.server_base_url,
             access_token=session.access_token,
             device_id=session.device_id,
+            bound_agent_id=bound if bound else None,
         )
         return {"ok": True, "conversation": created}
 
@@ -254,6 +257,86 @@ class RuntimeService:
             return {"ok": True}
         return {"ok": True, **result}
 
+    def get_agentf(self, file: str) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        f = (file or "").strip() or "default/SOUL.md"
+        data = self.client_remote.get_agentf(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            file=f,
+        )
+        if not isinstance(data, dict):
+            return {"ok": True, "content": "", "file": f, "max_chars": 32000}
+        return {"ok": True, **data}
+
+    def set_agentf(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        file = "default/SOUL.md"
+        content = ""
+        if isinstance(payload, dict):
+            if payload.get("file"):
+                file = str(payload.get("file") or "").strip() or "default/SOUL.md"
+            c = payload.get("content")
+            if c is not None and not isinstance(c, str):
+                raise RuntimeErrorResponse(400, "content must be a string")
+            content = c if isinstance(c, str) else ""
+        result = self.client_remote.set_agentf(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            file=file,
+            content=content,
+        )
+        if not isinstance(result, dict):
+            return {"ok": True}
+        return {"ok": True, **result}
+
+    def get_agent_ids(self) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        data = self.client_remote.get_agent_ids(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+        )
+        if not isinstance(data, dict):
+            return {"ok": True, "agent_ids": []}
+        return {"ok": True, **data}
+
+    def get_agent_profile(self, agent_id: str) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        aid = (agent_id or "").strip()
+        if not aid:
+            raise RuntimeErrorResponse(400, "agent_id is required")
+        data = self.client_remote.get_agent_profile(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            agent_id=aid,
+        )
+        if not isinstance(data, dict):
+            return {"ok": True, "agent_id": aid, "display_name": "", "call_name": ""}
+        return {"ok": True, **data}
+
+    def set_agent_profile(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        aid = str(payload.get("agent_id") or "").strip()
+        if not aid:
+            raise RuntimeErrorResponse(400, "agent_id is required")
+        display_name = str(payload.get("display_name") or "")
+        call_name = str(payload.get("call_name") or "")
+        data = self.client_remote.set_agent_profile(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            agent_id=aid,
+            display_name=display_name,
+            call_name=call_name,
+        )
+        if not isinstance(data, dict):
+            return {"ok": True, "agent_id": aid, "display_name": display_name, "call_name": call_name}
+        return {"ok": True, **data}
+
     def send_chat(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         self._cancel_all_event.clear()
         session = self._load_session_or_raise()
@@ -263,10 +346,12 @@ class RuntimeService:
             raise RuntimeErrorResponse(400, "message is required")
 
         if not conversation_id:
+            bound_agent = str(payload.get("bound_agent_id") or "").strip()
             created = self.client_remote.create_conversation(
                 base_url=session.server_base_url,
                 access_token=session.access_token,
                 device_id=session.device_id,
+                bound_agent_id=bound_agent if bound_agent else None,
             )
             conversation_id = created.get("id", "")
             if not conversation_id:
@@ -995,10 +1080,12 @@ class RuntimeService:
             raise RuntimeErrorResponse(400, "conversation_id is required for regenerate")
 
         if not conversation_id:
+            bound_agent = str(payload.get("bound_agent_id") or "").strip()
             created = self.client_remote.create_conversation(
                 base_url=session.server_base_url,
                 access_token=session.access_token,
                 device_id=session.device_id,
+                bound_agent_id=bound_agent if bound_agent else None,
             )
             conversation_id = created.get("id", "")
             if not conversation_id:

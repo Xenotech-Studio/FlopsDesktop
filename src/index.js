@@ -15,6 +15,7 @@ import ChatTab from "./components/ChatTab.jsx";
 import "./app.css";
 import "./flops-chat-ui/chat-ui.css";
 import changelogData from "./changelog.json";
+import { formatAgentDisplayLabel } from "./utils/agentDisplay.js";
 
 function App() {
   const coreApi = window.flopsCore;
@@ -45,6 +46,10 @@ function App() {
   const [modelPriceReference, setModelPriceReference] = useState({});
   const [selectedModel, setSelectedModel] = useState("");
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [agentMenuOpen, setAgentMenuOpen] = useState(false);
+  const [agentIds, setAgentIds] = useState([]);
+  const [draftAgentId, setDraftAgentId] = useState("");
+  const [draftAgentProfile, setDraftAgentProfile] = useState({ display_name: "", call_name: "" });
   const [showModelPriceInDropdown, setShowModelPriceInDropdown] = useState(true);
   const [submittingSafetyReviewId, setSubmittingSafetyReviewId] = useState("");
   /** 空欢迎页首条发送后、tab 已出现但本轮流式仍由 App 状态驱动时，由 ChatTab 镜像展示 */
@@ -77,6 +82,8 @@ function App() {
     "其他": true,
   }));
   const [activeSettingsSection, setActiveSettingsSection] = useState("models");
+  const [settingsAgentsTargetAgentId, setSettingsAgentsTargetAgentId] = useState("");
+  const [settingsAgentsFocusToken, setSettingsAgentsFocusToken] = useState(0);
   const [showTokenUsageInChat, setShowTokenUsageInChat] = useState(true);
   const [usageCurrencyDisplay, setUsageCurrencyDisplay] = useState(() => normalizeUsageCurrencyMode());
   const [usageSummary, setUsageSummary] = useState(null);
@@ -128,6 +135,7 @@ function App() {
   const manualStopRef = useRef(false);
   const attachmentInputRef = useRef(null);
   const modelMenuRef = useRef(null);
+  const agentMenuRef = useRef(null);
   const historyDropdownRef = useRef(null);
   const tabContextMenuRef = useRef(null);
   const hasMergedPersistedOpenRef = useRef(false);
@@ -281,6 +289,9 @@ function App() {
     function handleDocumentPointerDown(event) {
       if (modelMenuRef.current && !modelMenuRef.current.contains(event.target)) {
         setModelMenuOpen(false);
+      }
+      if (agentMenuRef.current && !agentMenuRef.current.contains(event.target)) {
+        setAgentMenuOpen(false);
       }
       if (historyDropdownRef.current && !historyDropdownRef.current.contains(event.target)) {
         setHistoryDropdownOpen(false);
@@ -584,6 +595,49 @@ function App() {
     }
     return undefined;
   }, [coreApi]);
+
+  /** 欢迎页（无已打开 tab）：拉取逻辑 agent 列表与草稿展示名 */
+  useEffect(() => {
+    if (!session || !coreApi?.getAgentIds || conversationList.length !== 0) return;
+    let cancelled = false;
+    coreApi
+      .getAgentIds()
+      .then((res) => {
+        if (cancelled) return;
+        const ids = Array.isArray(res?.agent_ids) ? res.agent_ids.map(String) : [];
+        setAgentIds(ids);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [session, coreApi, conversationList.length]);
+
+  useEffect(() => {
+    if (conversationList.length !== 0) return;
+    if (!agentIds.length) return;
+    setDraftAgentId((prev) => (prev && agentIds.includes(prev) ? prev : agentIds[0]));
+  }, [conversationList.length, agentIds]);
+
+  useEffect(() => {
+    if (!session || !coreApi?.getAgentProfile || conversationList.length !== 0 || !draftAgentId) return;
+    let cancelled = false;
+    coreApi
+      .getAgentProfile({ agent_id: draftAgentId })
+      .then((data) => {
+        if (cancelled) return;
+        setDraftAgentProfile({
+          display_name: typeof data?.display_name === "string" ? data.display_name : "",
+          call_name: typeof data?.call_name === "string" ? data.call_name : "",
+        });
+      })
+      .catch(() => {
+        if (!cancelled) setDraftAgentProfile({ display_name: "", call_name: "" });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [session, coreApi, conversationList.length, draftAgentId]);
 
   useEffect(() => {
     if (!coreApi || typeof coreApi.startupGet !== "function") {
@@ -889,20 +943,39 @@ function App() {
         syncBlocks();
       };
 
+      const boundAgentForSend = String(draftAgentId || "").trim();
+      const boundProfileSnap = {
+        display_name: typeof draftAgentProfile?.display_name === "string" ? draftAgentProfile.display_name : "",
+        call_name: typeof draftAgentProfile?.call_name === "string" ? draftAgentProfile.call_name : "",
+      };
+      const streamPayload = {
+        conversation_id: conversationId || undefined,
+        message: nextMessage,
+      };
+      if (!String(conversationId || "").trim() && boundAgentForSend) {
+        streamPayload.bound_agent_id = boundAgentForSend;
+      }
+
       await withTimeout(
         streamChatMessage(
           coreApi.runtimeBaseUrl,
-          {
-            conversation_id: conversationId || undefined,
-            message: nextMessage,
-          },
+          streamPayload,
           (eventPayload) => {
             if (eventPayload.conversation_id && !conversationId) {
               const cid = eventPayload.conversation_id;
               setConversationId(cid);
               setConversationList((prev) => {
                 if (prev.some((c) => c.id === cid)) return prev;
-                return [{ id: cid, title: "新对话", updated_at: new Date().toISOString() }, ...prev];
+                return [
+                  {
+                    id: cid,
+                    title: "新对话",
+                    updated_at: new Date().toISOString(),
+                    bound_agent_id: boundAgentForSend,
+                    agent_profile: boundProfileSnap,
+                  },
+                  ...prev,
+                ];
               });
             }
             if (eventPayload.type === "conversation_title" && typeof eventPayload.title === "string") {
@@ -1820,6 +1893,13 @@ function App() {
     setWelcomeDialogOpen(true);
   }
 
+  const handleOpenAgentMemorySettings = useCallback((agentId) => {
+    setActiveTab("settings");
+    setActiveSettingsSection("agents");
+    setSettingsAgentsTargetAgentId(String(agentId || "").trim());
+    setSettingsAgentsFocusToken((x) => x + 1);
+  }, []);
+
   function handlePickAttachments() {
     if (attachmentInputRef.current) {
       attachmentInputRef.current.click();
@@ -1836,11 +1916,46 @@ function App() {
     setPendingAttachments((prev) => prev.filter((_, index) => index !== indexToRemove));
   }
 
+  const agentPickerOptions = useMemo(
+    () => agentIds.map((id) => ({ value: id, label: formatAgentDisplayLabel(id) })),
+    [agentIds],
+  );
+
+  const draftComposerAgentLabel = useMemo(() => {
+    const dn = (draftAgentProfile.display_name || "").trim();
+    if (dn) return dn;
+    return formatAgentDisplayLabel(draftAgentId);
+  }, [draftAgentProfile.display_name, draftAgentId]);
+
+  const handleSelectAgent = useCallback((agentId) => {
+    const id = String(agentId || "").trim();
+    if (!id) return;
+    setDraftAgentId(id);
+    setAgentMenuOpen(false);
+  }, []);
+
+  /** 欢迎页：Tab / Shift+Tab 按 agent 列表顺序切换草稿（与下拉选项顺序一致） */
+  const handleCycleDraftAgent = useCallback((delta) => {
+    setModelMenuOpen(false);
+    setAgentMenuOpen(false);
+    setDraftAgentId((prev) => {
+      if (!Array.isArray(agentIds) || agentIds.length === 0) return prev;
+      const ids = agentIds;
+      const cur = String(prev || "").trim();
+      let idx = ids.indexOf(cur);
+      if (idx < 0) idx = 0;
+      const len = ids.length;
+      const nextIdx = ((idx + delta) % len + len) % len;
+      return ids[nextIdx] ?? prev;
+    });
+  }, [agentIds]);
+
   async function handleSelectModel(modelName) {
     const model = String(modelName || "").trim();
     if (!model) {
       return;
     }
+    setAgentMenuOpen(false);
     setModelMenuOpen(false);
     if (model === selectedModel) {
       return;
@@ -2028,8 +2143,18 @@ function App() {
               onPanelError={setError}
               showTokenUsageInChat={showTokenUsageInChat}
               usageCurrencyDisplay={usageCurrencyDisplay}
+              onOpenAgentMemorySettings={handleOpenAgentMemorySettings}
               welcomeComposerFocusTick={welcomeComposerFocusTick}
               welcomeEntranceSkipToken={welcomeEntranceSkipToken}
+              agentMenuRef={agentMenuRef}
+              agentMenuOpen={agentMenuOpen}
+              setAgentMenuOpen={setAgentMenuOpen}
+              agentPickerOptions={agentPickerOptions}
+              draftAgentId={draftAgentId}
+              draftComposerAgentLabel={draftComposerAgentLabel}
+              handleSelectAgent={handleSelectAgent}
+              handleCycleDraftAgent={handleCycleDraftAgent}
+              agentIdsLength={agentIds.length}
             />
           ) : null}
 
@@ -2085,6 +2210,7 @@ function App() {
 
           {session && activeTab === "settings" ? (
             <SettingsTab
+              coreApi={coreApi}
               activeSection={activeSettingsSection}
               onSectionChange={setActiveSettingsSection}
               showModelPriceInDropdown={showModelPriceInDropdown}
@@ -2135,6 +2261,8 @@ function App() {
               usageSummaryLoading={usageSummaryLoading}
               usageSummaryError={usageSummaryError}
               onRefreshUsageSummary={loadUsageSummary}
+              initialAgentId={settingsAgentsTargetAgentId}
+              focusAgentsToken={settingsAgentsFocusToken}
             />
                     ) : null}
                                   </div>

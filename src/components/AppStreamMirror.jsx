@@ -6,6 +6,7 @@ import {
   ToolBlockRenderer,
 } from "../flops-chat-ui";
 import DocumentBlockWrap from "./DocumentBlockWrap.jsx";
+import AgentPicker from "./AgentPicker.jsx";
 import ModelPicker from "./ModelPicker.jsx";
 import { useComposerStackedLayout } from "../utils/useComposerStackedLayout.js";
 
@@ -38,6 +39,10 @@ export default function AppStreamMirror({
   modelMenuRef,
   modelMenuOpen,
   setModelMenuOpen,
+  agentMenuRef,
+  agentMenuOpen,
+  setAgentMenuOpen,
+  agentComposerDisplayLabel,
   selectedModel,
   selectedModelLabel,
   effectiveModelOptions,
@@ -274,55 +279,71 @@ export default function AppStreamMirror({
         </div>
       ) : null}
 
-      <form onSubmit={handleSendMessage} className="composer">
-        <div className={`composer-pill${composerStacked ? " composer-pill--stacked" : ""}`}>
-          <input
-            ref={attachmentInputRef}
-            type="file"
-            multiple
-            className="hidden-file-input"
-            onChange={handleAttachmentSelected}
-          />
-          <button type="button" onClick={handlePickAttachments} className="attach-button" aria-label="Attach">
-            <svg viewBox="0 0 24 24" fill="none" className="attach-icon" aria-hidden="true">
-              <path d="M12 5V19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-              <path d="M5 12H19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-            </svg>
-          </button>
-          <textarea
-            ref={messageTextareaRef}
-            className="composer-field"
-            rows={1}
-            value={messageInput}
-            onChange={(e) => setMessageInput(e.target.value)}
-            onKeyDown={handleComposerKeyDown}
-            placeholder="Type a message"
-            disabled={loading}
-            autoComplete="off"
-            spellCheck
-          />
-          <button
-            type={loading ? "button" : "submit"}
-            onClick={loading ? handleStopCurrentRun : undefined}
-            disabled={loading ? false : !canSend}
-            className={`send-button${loading ? " is-stop" : ""}`}
-            aria-label={loading ? "Stop" : "Send"}
-          >
-            {loading ? "■" : "↑"}
-          </button>
+      <div className="composer-stack app-stream-mirror-composer-stack">
+        <form onSubmit={handleSendMessage} className="composer">
+          <div className={`composer-pill${composerStacked ? " composer-pill--stacked" : ""}`}>
+            <input
+              ref={attachmentInputRef}
+              type="file"
+              multiple
+              className="hidden-file-input"
+              onChange={handleAttachmentSelected}
+            />
+            <button type="button" onClick={handlePickAttachments} className="attach-button" aria-label="Attach">
+              <svg viewBox="0 0 24 24" fill="none" className="attach-icon" aria-hidden="true">
+                <path d="M12 5V19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                <path d="M5 12H19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+              </svg>
+            </button>
+            <textarea
+              ref={messageTextareaRef}
+              className="composer-field"
+              rows={1}
+              value={messageInput}
+              onChange={(e) => setMessageInput(e.target.value)}
+              onKeyDown={handleComposerKeyDown}
+              placeholder="Type a message"
+              disabled={loading}
+              autoComplete="off"
+              spellCheck
+            />
+            <button
+              type={loading ? "button" : "submit"}
+              onClick={loading ? handleStopCurrentRun : undefined}
+              disabled={loading ? false : !canSend}
+              className={`send-button${loading ? " is-stop" : ""}`}
+              aria-label={loading ? "Stop" : "Send"}
+            >
+              {loading ? "■" : "↑"}
+            </button>
+          </div>
+        </form>
+        <div className="composer-model-usage-row composer-model-agent-mirror-row">
+          <div className="composer-model-agent-inline">
+            <ModelPicker
+              menuRef={modelMenuRef}
+              isOpen={modelMenuOpen}
+              onOpenChange={setModelMenuOpen}
+              selectedModel={selectedModel}
+              selectedModelLabel={selectedModelLabel}
+              options={effectiveModelOptions}
+              modelPriceReference={modelPriceReference}
+              showModelPriceInDropdown={showModelPriceInDropdown}
+              onSelect={handleSelectModel}
+            />
+            <AgentPicker
+              menuRef={agentMenuRef}
+              isOpen={agentMenuOpen}
+              onOpenChange={setAgentMenuOpen}
+              readOnly
+              displayLabel={agentComposerDisplayLabel}
+              options={[]}
+              selectedAgentId=""
+              onSelect={() => {}}
+            />
+          </div>
         </div>
-      </form>
-      <ModelPicker
-        menuRef={modelMenuRef}
-        isOpen={modelMenuOpen}
-        onOpenChange={setModelMenuOpen}
-        selectedModel={selectedModel}
-        selectedModelLabel={selectedModelLabel}
-        options={effectiveModelOptions}
-        modelPriceReference={modelPriceReference}
-        showModelPriceInDropdown={showModelPriceInDropdown}
-        onSelect={handleSelectModel}
-      />
+      </div>
     </>
   );
 }

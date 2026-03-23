@@ -97,7 +97,7 @@ function registerIpcHandlers(opts) {
       );
     } catch (e) {
       const msg = String(e?.message || e || "").toLowerCase();
-      if (msg.includes("conversation not found")) {
+      if (msg.includes("conversation not found") || msg.includes("not found")) {
         return { notFound: true };
       }
       throw e;
@@ -105,10 +105,10 @@ function registerIpcHandlers(opts) {
   });
   ipcMain.handle("core:chat:deleteConversation", async (_event, conversationId) =>
     requestRuntimeWithAutoStart(`/core/chat/conversations/${encodeURIComponent(conversationId)}`, { method: "DELETE" }));
-  ipcMain.handle("core:chat:startConversation", async () =>
+  ipcMain.handle("core:chat:startConversation", async (_event, payload) =>
     requestRuntimeWithAutoStart("/core/chat/start", {
       method: "POST",
-      body: JSON.stringify({}),
+      body: JSON.stringify(payload || {}),
     }),
   );
 
@@ -158,6 +158,48 @@ function registerIpcHandlers(opts) {
     requestRuntimeWithAutoStart("/core/user/layout-preferences", {
       method: "POST",
       body: JSON.stringify(payload && typeof payload === "object" ? payload : {}),
+    }),
+  );
+  ipcMain.handle("core:agentf:get", async (_event, payload) => {
+    const file =
+      payload && typeof payload.file === "string" && payload.file.trim()
+        ? payload.file.trim()
+        : "default/SOUL.md";
+    const q = new URLSearchParams({ file, meta: "1" });
+    return requestRuntimeWithAutoStart(`/core/agentf?${q.toString()}`);
+  });
+  ipcMain.handle("core:agentf:set", async (_event, payload) => {
+    const file =
+      payload && typeof payload.file === "string" && payload.file.trim()
+        ? payload.file.trim()
+        : "default/SOUL.md";
+    const content = payload && typeof payload.content === "string" ? payload.content : "";
+    const q = new URLSearchParams({ file });
+    return requestRuntimeWithAutoStart(`/core/agentf?${q.toString()}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content }),
+    });
+  });
+  ipcMain.handle("core:agentf:agentIds", async () =>
+    requestRuntimeWithAutoStart("/core/agentf/agent-ids"),
+  );
+  ipcMain.handle("core:agent:profile:get", async (_event, payload) => {
+    const agentId =
+      payload && typeof payload.agent_id === "string" && payload.agent_id.trim()
+        ? payload.agent_id.trim()
+        : "";
+    if (!agentId) {
+      throw new Error("agent_id is required");
+    }
+    const q = new URLSearchParams({ agent_id: agentId });
+    return requestRuntimeWithAutoStart(`/core/agent/profile?${q.toString()}`);
+  });
+  ipcMain.handle("core:agent:profile:set", async (_event, payload) =>
+    requestRuntimeWithAutoStart("/core/agent/profile", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload || {}),
     }),
   );
 

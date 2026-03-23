@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, RefreshCw } from "lucide-react";
 import { ALLOWLIST_PROVIDER_ORDER } from "../constants.js";
 import {
@@ -9,7 +9,20 @@ import {
 import { groupModelsByProvider } from "../utils/models.js";
 import UsageStatsPanel from "./UsageStatsPanel.jsx";
 
+/** 与 FlopsWeb `Settings.jsx` 对齐：显示名/称呼名长度上限 */
+const AGENT_NAME_MAX = 64;
+const DEFAULT_SOUL_MAX = 32000;
+const DEFAULT_MEMORY_LONG_MAX = 32000;
+const DEFAULT_MEMORY_RECENT_MAX = 12000;
+const DEFAULT_MEMORY_DAY_MAX = 8000;
+
+function readMaxChars(res, fallback) {
+  const n = res?.max_chars;
+  return typeof n === "number" && Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+
 export default function SettingsTab({
+  coreApi,
   activeSection,
   onSectionChange,
   // models
@@ -61,13 +74,266 @@ export default function SettingsTab({
   usageSummaryLoading,
   usageSummaryError,
   onRefreshUsageSummary,
+  initialAgentId,
+  focusAgentsToken,
 }) {
+  const [agentIds, setAgentIds] = useState([]);
+  const [agentIdsLoading, setAgentIdsLoading] = useState(false);
+  const [agentErr, setAgentErr] = useState("");
+  const [selectedAgentId, setSelectedAgentId] = useState("");
+  const [agentFileTab, setAgentFileTab] = useState("basic");
+  const [displayName, setDisplayName] = useState("");
+  const [callName, setCallName] = useState("");
+  const [profileSaving, setProfileSaving] = useState(false);
+  const [soulText, setSoulText] = useState("");
+  const [memoryLongText, setMemoryLongText] = useState("");
+  const [memoryRecentText, setMemoryRecentText] = useState("");
+  const [memoryDayText, setMemoryDayText] = useState("");
+  const [memoryDayDate, setMemoryDayDate] = useState("");
+  const [agentSaveLoading, setAgentSaveLoading] = useState(false);
+  const [agentSaveOk, setAgentSaveOk] = useState(false);
+  const [agentDraftBase, setAgentDraftBase] = useState(null);
+  const [soulMax, setSoulMax] = useState(DEFAULT_SOUL_MAX);
+  const [memoryLongMax, setMemoryLongMax] = useState(DEFAULT_MEMORY_LONG_MAX);
+  const [memoryRecentMax, setMemoryRecentMax] = useState(DEFAULT_MEMORY_RECENT_MAX);
+  const [memoryDayMax, setMemoryDayMax] = useState(DEFAULT_MEMORY_DAY_MAX);
+
+  const memoryDayCandidates = useMemo(() => {
+    const out = [];
+    for (let i = 0; i < 7; i++) {
+      const d = new Date();
+      d.setHours(0, 0, 0, 0);
+      d.setDate(d.getDate() - i);
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, "0");
+      const day = String(d.getDate()).padStart(2, "0");
+      out.push(`${y}-${m}-${day}`);
+    }
+    return out;
+  }, []);
+
+  const loadAgentIds = useCallback(async () => {
+    if (!coreApi?.getAgentIds) return;
+    setAgentIdsLoading(true);
+    setAgentErr("");
+    try {
+      const res = await coreApi.getAgentIds();
+      const ids = Array.isArray(res?.agent_ids) ? res.agent_ids.map(String) : [];
+      setAgentIds(ids);
+      setSelectedAgentId((prev) => (prev && ids.includes(prev) ? prev : ids[0] || ""));
+    } catch (e) {
+      setAgentErr(e?.message || String(e));
+      setAgentIds([]);
+      setSelectedAgentId("");
+    } finally {
+      setAgentIdsLoading(false);
+    }
+  }, [coreApi]);
+
+  const loadAgentFiles = useCallback(async () => {
+    if (!selectedAgentId || !coreApi?.getAgentFile) return;
+    setAgentErr("");
+    const today = memoryDayCandidates[0] || "";
+    try {
+      const [soul, longMem, recentMem, dayMem, profile] = await Promise.all([
+        coreApi.getAgentFile({ file: `${selectedAgentId}/SOUL.md` }),
+        coreApi.getAgentFile({ file: `${selectedAgentId}/MEMORY.md` }),
+        coreApi.getAgentFile({ file: `${selectedAgentId}/MEMORY_RECENT.md` }),
+        coreApi.getAgentFile({ file: `${selectedAgentId}/memory/${today}.md` }),
+        coreApi.getAgentProfile ? coreApi.getAgentProfile({ agent_id: selectedAgentId }) : Promise.resolve({}),
+      ]);
+      setSoulText(typeof soul?.content === "string" ? soul.content : "");
+      setSoulMax(readMaxChars(soul, DEFAULT_SOUL_MAX));
+      setMemoryLongText(typeof longMem?.content === "string" ? longMem.content : "");
+      setMemoryLongMax(readMaxChars(longMem, DEFAULT_MEMORY_LONG_MAX));
+      setMemoryRecentText(typeof recentMem?.content === "string" ? recentMem.content : "");
+      setMemoryRecentMax(readMaxChars(recentMem, DEFAULT_MEMORY_RECENT_MAX));
+      setMemoryDayText(typeof dayMem?.content === "string" ? dayMem.content : "");
+      setMemoryDayMax(readMaxChars(dayMem, DEFAULT_MEMORY_DAY_MAX));
+      setMemoryDayDate(today);
+      setDisplayName(typeof profile?.display_name === "string" ? profile.display_name : "");
+      setCallName(typeof profile?.call_name === "string" ? profile.call_name : "");
+      setAgentDraftBase({
+        soulText: typeof soul?.content === "string" ? soul.content : "",
+        memoryLongText: typeof longMem?.content === "string" ? longMem.content : "",
+        memoryRecentText: typeof recentMem?.content === "string" ? recentMem.content : "",
+        memoryDayText: typeof dayMem?.content === "string" ? dayMem.content : "",
+        memoryDayDate: today,
+        displayName: typeof profile?.display_name === "string" ? profile.display_name : "",
+        callName: typeof profile?.call_name === "string" ? profile.call_name : "",
+      });
+    } catch (e) {
+      setAgentErr(e?.message || String(e));
+    }
+  }, [coreApi, selectedAgentId, memoryDayCandidates]);
+
+  useEffect(() => {
+    if (activeSection !== "agents") return;
+    loadAgentIds();
+  }, [activeSection, loadAgentIds]);
+
+  useEffect(() => {
+    if (activeSection !== "agents" || !selectedAgentId) return;
+    loadAgentFiles();
+  }, [activeSection, selectedAgentId, loadAgentFiles]);
+
+  useEffect(() => {
+    if (activeSection !== "agents") return;
+    const aid = String(initialAgentId || "").trim();
+    if (!aid) return;
+    setSelectedAgentId(aid);
+    setAgentFileTab("memory-long");
+  }, [activeSection, initialAgentId, focusAgentsToken]);
+
+  const saveAgentsMemory = useCallback(async () => {
+    if (!selectedAgentId || !coreApi?.setAgentFile) return;
+    setAgentSaveLoading(true);
+    setAgentErr("");
+    setAgentSaveOk(false);
+    try {
+      await coreApi.setAgentFile({ file: `${selectedAgentId}/SOUL.md`, content: soulText });
+      await coreApi.setAgentFile({ file: `${selectedAgentId}/MEMORY.md`, content: memoryLongText });
+      await coreApi.setAgentFile({ file: `${selectedAgentId}/MEMORY_RECENT.md`, content: memoryRecentText });
+      if (memoryDayDate) {
+        await coreApi.setAgentFile({
+          file: `${selectedAgentId}/memory/${memoryDayDate}.md`,
+          content: memoryDayText,
+        });
+      }
+      if (coreApi?.setAgentProfile) {
+        setProfileSaving(true);
+        await coreApi.setAgentProfile({
+          agent_id: selectedAgentId,
+          display_name: displayName,
+          call_name: callName,
+        });
+      }
+      setAgentDraftBase({
+        soulText,
+        memoryLongText,
+        memoryRecentText,
+        memoryDayText,
+        memoryDayDate,
+        displayName,
+        callName,
+      });
+      setAgentSaveOk(true);
+      setTimeout(() => setAgentSaveOk(false), 1800);
+    } catch (e) {
+      setAgentErr(e?.message || String(e));
+    } finally {
+      setProfileSaving(false);
+      setAgentSaveLoading(false);
+    }
+  }, [
+    coreApi,
+    selectedAgentId,
+    soulText,
+    memoryLongText,
+    memoryRecentText,
+    memoryDayDate,
+    memoryDayText,
+    displayName,
+    callName,
+  ]);
+
+  const switchDayMemory = useCallback(
+    async (dt) => {
+      if (!selectedAgentId || !coreApi?.getAgentFile || !dt || dt === memoryDayDate) return;
+      setAgentErr("");
+      try {
+        const res = await coreApi.getAgentFile({ file: `${selectedAgentId}/memory/${dt}.md` });
+        setMemoryDayDate(dt);
+        setMemoryDayMax(readMaxChars(res, DEFAULT_MEMORY_DAY_MAX));
+        const nextText = typeof res?.content === "string" ? res.content : "";
+        setMemoryDayText(nextText);
+        setAgentDraftBase((prev) =>
+          prev
+            ? {
+                ...prev,
+                memoryDayDate: dt,
+                memoryDayText: nextText,
+              }
+            : prev,
+        );
+      } catch (e) {
+        setAgentErr(e?.message || String(e));
+      }
+    },
+    [coreApi, selectedAgentId, memoryDayDate],
+  );
+
   const sections = [
     { id: "models", label: "模型" },
     { id: "general", label: "常规" },
+    { id: "agents", label: "Agents" },
     { id: "usage", label: "用量统计" },
     { id: "updates", label: "应用更新" },
   ];
+
+  const hasAgentDraftChanges = useMemo(() => {
+    if (!agentDraftBase) return false;
+    return (
+      soulText !== agentDraftBase.soulText ||
+      memoryLongText !== agentDraftBase.memoryLongText ||
+      memoryRecentText !== agentDraftBase.memoryRecentText ||
+      memoryDayText !== agentDraftBase.memoryDayText ||
+      memoryDayDate !== agentDraftBase.memoryDayDate ||
+      displayName !== agentDraftBase.displayName ||
+      callName !== agentDraftBase.callName
+    );
+  }, [
+    agentDraftBase,
+    soulText,
+    memoryLongText,
+    memoryRecentText,
+    memoryDayText,
+    memoryDayDate,
+    displayName,
+    callName,
+  ]);
+
+  const handleResetAgentDraft = useCallback(() => {
+    if (!agentDraftBase) return;
+    setSoulText(agentDraftBase.soulText);
+    setMemoryLongText(agentDraftBase.memoryLongText);
+    setMemoryRecentText(agentDraftBase.memoryRecentText);
+    setMemoryDayText(agentDraftBase.memoryDayText);
+    setMemoryDayDate(agentDraftBase.memoryDayDate);
+    setDisplayName(agentDraftBase.displayName);
+    setCallName(agentDraftBase.callName);
+    setAgentSaveOk(false);
+    setAgentErr("");
+  }, [agentDraftBase]);
+
+  const agentFooterPrimaryText = useMemo(() => {
+    if (agentFileTab === "basic") {
+      return `名称 ${displayName.length}/${AGENT_NAME_MAX} · ${callName.length}/${AGENT_NAME_MAX} · SOUL ${soulText.length}/${soulMax}`;
+    }
+    if (agentFileTab === "memory-long") {
+      return `长期记忆 ${memoryLongText.length}/${memoryLongMax}`;
+    }
+    if (agentFileTab === "memory-recent") {
+      return `近期记忆 ${memoryRecentText.length}/${memoryRecentMax}`;
+    }
+    if (agentFileTab === "memory-day") {
+      return `每日记忆 ${memoryDayDate || "—"} · ${memoryDayText.length}/${memoryDayMax}`;
+    }
+    return "";
+  }, [
+    agentFileTab,
+    displayName,
+    callName,
+    soulText,
+    soulMax,
+    memoryLongText,
+    memoryLongMax,
+    memoryRecentText,
+    memoryRecentMax,
+    memoryDayDate,
+    memoryDayText,
+    memoryDayMax,
+  ]);
 
   return (
     <div className="settings-page">
@@ -86,7 +352,7 @@ export default function SettingsTab({
           ))}
         </ul>
       </nav>
-      <div className="settings-main">
+      <div className={`settings-main${activeSection === "agents" ? " settings-main--agents" : ""}`}>
         <div className="settings-sections">
           {activeSection === "models" ? (
             <section className="settings-section">
@@ -256,6 +522,177 @@ export default function SettingsTab({
                 <span className="conversation-meta startup-toggle-status">
                   {appIconCtlLoading ? "updating..." : ""}
                 </span>
+              </div>
+            </section>
+          ) : null}
+
+          {activeSection === "agents" ? (
+            <section className="settings-section settings-section--agents">
+              <div className="settings-agents-head">
+                <h4 className="settings-section-title">Agents 与记忆系统</h4>
+                {agentErr ? <p className="error-message settings-error">{agentErr}</p> : null}
+              </div>
+
+              <div className="settings-agents-workspace">
+                <div className="settings-agent-tabs-wrap">
+                  <div className="settings-agent-tab-row">
+                    {agentIds.length > 0 ? (
+                      agentIds.map((id) => (
+                        <button
+                          key={id}
+                          type="button"
+                          className={`settings-agent-tab${selectedAgentId === id ? " is-active" : ""}`}
+                          onClick={() => setSelectedAgentId(id)}
+                        >
+                          {id}
+                        </button>
+                      ))
+                    ) : (
+                      <span className="conversation-meta startup-toggle-status">
+                        {agentIdsLoading ? "加载 Agent 中..." : "暂无可用 Agent"}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="settings-agent-tabs-wrap settings-agent-tabs-wrap--file">
+                  <div className="settings-agent-tab-row">
+                    {[
+                      ["basic", "SOUL"],
+                      ["memory-long", "长期记忆"],
+                      ["memory-recent", "近期记忆"],
+                      ["memory-day", "每日记忆"],
+                    ].map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        className={`settings-agent-tab${agentFileTab === id ? " is-active" : ""}`}
+                        onClick={() => setAgentFileTab(id)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="settings-agent-editor-body">
+                  {agentFileTab === "basic" ? (
+                    <>
+                      <div className="settings-agent-basic-fields">
+                        <div className="settings-agent-profile-grid">
+                          <label className="settings-agent-field">
+                            <span className="settings-agent-field-label">显示名</span>
+                            <input
+                              type="text"
+                              className="app-icon-select"
+                              value={displayName}
+                              onChange={(e) => setDisplayName(e.target.value)}
+                              placeholder="默认如 FLOPS"
+                              maxLength={AGENT_NAME_MAX}
+                            />
+                          </label>
+                          <label className="settings-agent-field">
+                            <span className="settings-agent-field-label">称呼名</span>
+                            <input
+                              type="text"
+                              className="app-icon-select"
+                              value={callName}
+                              onChange={(e) => setCallName(e.target.value)}
+                              placeholder="例如：小智"
+                              maxLength={AGENT_NAME_MAX}
+                            />
+                          </label>
+                        </div>
+                      </div>
+                      <textarea
+                        className="settings-agent-editor settings-agent-code-editor"
+                        value={soulText}
+                        onChange={(e) => setSoulText(e.target.value)}
+                        placeholder="SOUL.md"
+                        maxLength={soulMax + 500}
+                        spellCheck={false}
+                      />
+                    </>
+                  ) : null}
+                  {agentFileTab === "memory-long" ? (
+                    <textarea
+                      className="settings-agent-editor settings-agent-code-editor"
+                      value={memoryLongText}
+                      onChange={(e) => setMemoryLongText(e.target.value)}
+                      placeholder="MEMORY.md（长期记忆）"
+                      maxLength={memoryLongMax + 500}
+                      spellCheck={false}
+                    />
+                  ) : null}
+                  {agentFileTab === "memory-recent" ? (
+                    <textarea
+                      className="settings-agent-editor settings-agent-code-editor"
+                      value={memoryRecentText}
+                      onChange={(e) => setMemoryRecentText(e.target.value)}
+                      placeholder="MEMORY_RECENT.md（近期记忆）"
+                      maxLength={memoryRecentMax + 500}
+                      spellCheck={false}
+                    />
+                  ) : null}
+                  {agentFileTab === "memory-day" ? (
+                    <>
+                      <div className="settings-agent-day-strip">
+                        <div className="settings-agent-tab-row settings-agent-day-row">
+                          {memoryDayCandidates.map((dt) => (
+                            <button
+                              key={dt}
+                              type="button"
+                              className={`settings-agent-tab settings-agent-tab--day${memoryDayDate === dt ? " is-active" : ""}`}
+                              onClick={() => void switchDayMemory(dt)}
+                            >
+                              {dt.slice(5)}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <textarea
+                        className="settings-agent-editor settings-agent-code-editor"
+                        value={memoryDayText}
+                        onChange={(e) => setMemoryDayText(e.target.value)}
+                        placeholder={`memory/${memoryDayDate || "YYYY-MM-DD"}.md`}
+                        maxLength={memoryDayMax + 500}
+                        spellCheck={false}
+                      />
+                    </>
+                  ) : null}
+                </div>
+              </div>
+
+              <div className="settings-agents-footer">
+                <div className="startup-toggle-row settings-agents-footer-row">
+                  <span className="conversation-meta startup-toggle-status">
+                    {agentFooterPrimaryText}
+                    {agentSaveLoading || profileSaving ? " · 保存中..." : ""}
+                    {agentSaveOk ? " · 已保存" : ""}
+                  </span>
+                  <div className="settings-agents-footer-actions">
+                    {hasAgentDraftChanges ? (
+                      <button
+                        type="button"
+                        className="settings-refresh-usage settings-refresh-usage-ghost"
+                        onClick={handleResetAgentDraft}
+                        disabled={agentSaveLoading || profileSaving}
+                      >
+                        取消
+                      </button>
+                    ) : null}
+                    {hasAgentDraftChanges ? (
+                      <button
+                        type="button"
+                        className="settings-refresh-usage"
+                        onClick={() => void saveAgentsMemory()}
+                        disabled={!selectedAgentId || agentSaveLoading || profileSaving}
+                      >
+                        保存
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
               </div>
             </section>
           ) : null}

@@ -40,13 +40,25 @@ class ClientRemote:
             query={"user_id": user_id, "access_token": access_token},
         )
 
-    def create_conversation(self, *, base_url: str, access_token: str, device_id: str) -> Dict[str, Any]:
+    def create_conversation(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        device_id: str,
+        bound_agent_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {}
+        if bound_agent_id is not None:
+            aid = str(bound_agent_id).strip()
+            if aid:
+                payload["bound_agent_id"] = aid
         return request_json(
             method="POST",
             base_url=base_url,
             path="/api/conversations",
             token=access_token,
-            payload={},
+            payload=payload,
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
@@ -310,5 +322,72 @@ class ClientRemote:
             path="/api/user/layout-preferences",
             token=access_token,
             payload=prefs,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def get_agentf(self, *, base_url: str, access_token: str, device_id: str, file: str) -> Dict[str, Any]:
+        return request_json(
+            method="GET",
+            base_url=base_url,
+            path="/api/agentf",
+            token=access_token,
+            query={"file": file, "meta": "1"},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def set_agentf(
+        self, *, base_url: str, access_token: str, device_id: str, file: str, content: str
+    ) -> Dict[str, Any]:
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/agentf",
+            token=access_token,
+            query={"file": file},
+            payload={"content": content if isinstance(content, str) else ""},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def get_agent_ids(self, *, base_url: str, access_token: str, device_id: str) -> Dict[str, Any]:
+        return request_json(
+            method="GET",
+            base_url=base_url,
+            path="/api/agentf/agent-ids",
+            token=access_token,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def get_agent_profile(
+        self, *, base_url: str, access_token: str, device_id: str, agent_id: str
+    ) -> Dict[str, Any]:
+        return request_json(
+            method="GET",
+            base_url=base_url,
+            path="/api/agent/profile",
+            token=access_token,
+            query={"agent_id": agent_id},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def set_agent_profile(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        device_id: str,
+        agent_id: str,
+        display_name: str,
+        call_name: str,
+    ) -> Dict[str, Any]:
+        return request_json(
+            method="PUT",
+            base_url=base_url,
+            path="/api/agent/profile",
+            token=access_token,
+            payload={
+                "agent_id": agent_id,
+                "display_name": display_name,
+                "call_name": call_name,
+            },
             extra_headers={"X-Flops-Device-Id": device_id},
         )
