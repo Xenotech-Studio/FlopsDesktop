@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.0.9",
+    "date": "2026-03-24",
+    "changes": [
+      "Option/Win+Space 全局新开对话",
+      "Agent 绑定、Soul 与档案"
+    ]
+  },
+  {
     "version": "0.0.8",
     "date": "2026-03-21",
     "changes": [
