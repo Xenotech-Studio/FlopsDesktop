@@ -479,14 +479,24 @@ def repl_pt_conversation_hint_plain(state: Dict[str, Any]) -> str:
 def repl_pt_prompt_message_html(
     state: Dict[str, Any], buffer_text: str = ""
 ) -> HTML:
-    """两行 message：上行灰色会话提示，下行 To: / COMMAND（随 invalidate 重绘）。"""
+    """message：会话提示 +（可选）补全候选 + To:/COMMAND（随 invalidate 重绘）。"""
     hint_esc = html.escape(repl_pt_conversation_hint_plain(state))
     gray = f'<style fg="#888888">{hint_esc}</style>'
+    cand_line = ""
+    raw_cands = state.get("_tab_completion_candidates")
+    if isinstance(raw_cands, list) and raw_cands:
+        cands = [str(x).strip() for x in raw_cands if str(x).strip()]
+        if cands:
+            preview = cands[:6]
+            body = "\n".join(f"- {item}" for item in preview)
+            if len(cands) > len(preview):
+                body += f"\n... (+{len(cands) - len(preview)})"
+            cand_line = f'\n<style fg="#6f6f6f">候选:\n{html.escape(body)}</style>'
     name = repl_display_name(state)
     n_esc = html.escape(name)
     if buffer_text.startswith("/"):
-        return HTML(f"\n{gray}\n<b>COMMAND</b> &gt; ")
-    return HTML(f"\n{gray}\nTo: <b>{n_esc}</b> &gt; ")
+        return HTML(f"\n{gray}{cand_line}\n<b>COMMAND</b> &gt; ")
+    return HTML(f"\n{gray}{cand_line}\nTo: <b>{n_esc}</b> &gt; ")
 
 
 def fetch_repl_conversations_list() -> tuple[List[Dict[str, Any]], Optional[str]]:
@@ -1308,10 +1318,11 @@ def print_interactive_help() -> None:
 prompt_toolkit 下灰色提示与「To: … >」已由输入区渲染，发送后不会再次打印用户行；
 请求在后台进行时仍会立刻出现下一轮可编辑输入行（回复画在输入区上方）。
 若上一条仍在生成中又发送，会提示稍候。
-Tab 或 F2 可在多个 agent 间循环（会清空当前会话 id，下一条新建对话）；
+Tab 可补全 `/...` 指令（若有多个候选会先补到公共前缀并显示候选列表）；
+F2 可在多个 agent 间循环（会清空当前会话 id，下一条新建对话）；
 输入区为空时 Esc 可打开会话列表，Enter 选中进入（↑↓ 移动）；选中后会清屏并载入该会话历史。
 `/history` 可重新拉取当前会话历史（会清屏后再打印）。
-无 Tab 或 IDE 占用快捷键时可用指令 `/agent`。
+IDE 占用快捷键时可用指令 `/agent`。
 系统指令：行首 `/core …`，与「flops <子命令>」相同，并额外支持：
   /core status     本机 runtime 信息（GET /core/runtime/info）
   /core restart    杀掉监听 core 端口的进程并重新拉起（不经过 core API）
@@ -1415,6 +1426,42 @@ def run_executer_slash_line(rest: str) -> None:
         )
     except urllib.error.HTTPError as exc:
         print(exc.read().decode("utf-8"), file=sys.stderr)
+
+
+def _slash_command_completion_items() -> List[str]:
+    """交互命令补全清单（只展示规范拼写）。"""
+    return [
+        "/help",
+        "/history",
+        "/agent",
+        "/core",
+        "/core status",
+        "/core restart",
+        "/core help",
+        "/executer",
+        "/executer config.allow_paths_outside_workspace get",
+        "/executer config.allow_paths_outside_workspace set ",
+        "/executer config.workspace_root get",
+        "/executer config.workspace_root set ",
+        "/exit",
+        "/quit",
+    ]
+
+
+def _compute_slash_completion(prefix: str) -> Tuple[Optional[str], List[str]]:
+    """返回(补全文本或None, 候选项)。多候选时补到最长公共前缀。"""
+    text = prefix or ""
+    if not text.startswith("/"):
+        return None, []
+    candidates = [item for item in _slash_command_completion_items() if item.startswith(text)]
+    if not candidates:
+        return None, []
+    if len(candidates) == 1:
+        return candidates[0], candidates
+    common = os.path.commonprefix(candidates)
+    if len(common) > len(text):
+        return common, candidates
+    return None, candidates
 
 
 def run_core_slash_line(
@@ -1558,7 +1605,7 @@ def handle_interactive_line(
 def _run_interactive_plain(state: Dict[str, Any], parser: argparse.ArgumentParser) -> int:
     if not _HAS_PROMPT_TOOLKIT:
         print(
-            "提示：安装 prompt_toolkit 后可使用 Tab 切换 agent：pip install -r python_cli/requirements.txt",
+            "提示：安装 prompt_toolkit 后可使用 Tab 补全命令、F2 切换 agent：pip install -r python_cli/requirements.txt",
             file=sys.stderr,
         )
     while True:
@@ -1580,9 +1627,26 @@ def _run_interactive_pt(state: Dict[str, Any], parser: argparse.ArgumentParser) 
         repl_notify_agent_cycle(state)
         event.app.invalidate()  # type: ignore[attr-defined]
 
-    # Tab 在多数终端里即 Keys.ControlI（"c-i"）；eager 以压过默认 menu-complete。
-    # 另绑 F2：部分 IDE/终端会拦截 Tab。
-    bindings.add(Keys.ControlI, eager=True)(_on_agent_hotkey)
+    def _on_tab_complete(event: object) -> None:
+        buf = event.app.current_buffer  # type: ignore[attr-defined]
+        before = buf.text[: buf.cursor_position]
+        if before.startswith("/"):
+            completed, candidates = _compute_slash_completion(before)
+            state["_tab_completion_candidates"] = candidates if len(candidates) > 1 else []
+            if completed is not None:
+                buf.text = completed + buf.text[buf.cursor_position :]
+                buf.cursor_position = len(completed)
+            event.app.invalidate()  # type: ignore[attr-defined]
+            return
+        state["_tab_completion_candidates"] = []
+        # 非 slash 命令：保持老行为（空输入时切 agent），避免打断聊天输入体验。
+        if not buf.text:
+            _on_agent_hotkey(event)
+            return
+        buf.insert_text("\t")
+
+    # Tab 用于命令补全；F2 用于切换 agent。
+    bindings.add(Keys.ControlI, eager=True)(_on_tab_complete)
     bindings.add("f2", eager=True)(_on_agent_hotkey)
 
     def _on_esc_open_conversation_list(event: object) -> None:
@@ -1612,6 +1676,7 @@ def _run_interactive_pt(state: Dict[str, Any], parser: argparse.ArgumentParser) 
     )
 
     def _invalidate_on_buffer_text_changed(_buf: object) -> None:
+        state["_tab_completion_candidates"] = []
         get_app().invalidate()
 
     session.default_buffer.on_text_changed += _invalidate_on_buffer_text_changed
@@ -1675,7 +1740,7 @@ def run_interactive() -> int:
     if not _HAS_PROMPT_TOOLKIT:
         print(
             "Flops CLI — 对话模式。提示符为 To: <显示名> >；"
-            "多 agent 时可用 Tab 或 F2 切换（需 prompt_toolkit），亦可随时输入 /agent；"
+            "多 agent 时可用 F2 切换（需 prompt_toolkit），亦可随时输入 /agent；"
             "系统指令用 /core（如 /core status、/core restart）。/help 说明，/exit 退出。"
         )
     if not is_logged_in():
@@ -1683,7 +1748,7 @@ def run_interactive() -> int:
     refresh_repl_agents(state)
     if _HAS_PROMPT_TOOLKIT:
         print(
-            "Flops CLI — /help 说明；Esc 会话；/history 重载；Tab/F2·/agent 切 agent；/exit 退出。"
+            "Flops CLI — /help 说明；Tab 补全命令；Esc 会话；/history 重载；F2·/agent 切 agent；/exit 退出。"
         )
         return _run_interactive_pt(state, parser)
     return _run_interactive_plain(state, parser)
