@@ -1316,9 +1316,105 @@ Tab 或 F2 可在多个 agent 间循环（会清空当前会话 id，下一条�
   /core status     本机 runtime 信息（GET /core/runtime/info）
   /core restart    杀掉监听 core 端口的进程并重新拉起（不经过 core API）
   /core help       显示 flops 子命令帮助
+Executer 指令：行首 `/executer …`（兼容 `/executor …`）：
+  /executer config.allow_paths_outside_workspace get
+  /executer config.allow_paths_outside_workspace set true|false
+  /executer config.workspace_root get
+  /executer config.workspace_root set <path>
 其它：/help 显示本说明；/exit、/quit 退出。
 """
     )
+
+
+def _parse_bool_text(raw: str) -> Optional[bool]:
+    val = (raw or "").strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
+def run_executer_slash_line(rest: str) -> None:
+    """解析 `/executer`（兼容 `/executor`）后的字符串，读写 core executor config。"""
+    usage = (
+        "用法:\n"
+        "  /executer config.allow_paths_outside_workspace get\n"
+        "  /executer config.allow_paths_outside_workspace set true|false\n"
+        "  /executer config.workspace_root get\n"
+        "  /executer config.workspace_root set <path>"
+    )
+    if not rest.strip():
+        print(usage)
+        return
+    try:
+        parts = shlex.split(rest)
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return
+    if len(parts) < 2:
+        print(usage, file=sys.stderr)
+        return
+    key = parts[0].strip().lower()
+    action = parts[1].strip().lower()
+    if key not in ("config.allow_paths_outside_workspace", "config.workspace_root"):
+        print(f"不支持的键：{parts[0]}", file=sys.stderr)
+        print(usage, file=sys.stderr)
+        return
+    if action not in ("get", "set"):
+        print(f"不支持的动作：{parts[1]}", file=sys.stderr)
+        print(usage, file=sys.stderr)
+        return
+
+    ensure_runtime()
+    try:
+        current = _request("/core/executor/config", method="GET")
+    except urllib.error.HTTPError as exc:
+        print(exc.read().decode("utf-8"), file=sys.stderr)
+        return
+    cfg = current.get("config") if isinstance(current, dict) else {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+
+    if action == "get":
+        if key == "config.allow_paths_outside_workspace":
+            print(str(bool(cfg.get("allow_paths_outside_workspace", False))).lower())
+        else:
+            print(str(cfg.get("workspace_root", "")))
+        return
+
+    # set
+    if len(parts) < 3:
+        print("set 需要提供值", file=sys.stderr)
+        print(usage, file=sys.stderr)
+        return
+    raw_value = " ".join(parts[2:]).strip()
+    payload: Dict[str, Any] = {}
+    if key == "config.allow_paths_outside_workspace":
+        parsed = _parse_bool_text(raw_value)
+        if parsed is None:
+            print("布尔值仅支持：true/false/1/0/yes/no/on/off", file=sys.stderr)
+            return
+        payload["allow_paths_outside_workspace"] = parsed
+    else:
+        if not raw_value:
+            print("workspace_root 不能为空", file=sys.stderr)
+            return
+        payload["workspace_root"] = raw_value
+    try:
+        saved = _request("/core/executor/config", method="POST", payload=payload)
+        saved_cfg = saved.get("config") if isinstance(saved, dict) else {}
+        if not isinstance(saved_cfg, dict):
+            saved_cfg = {}
+        print_json(
+            {
+                "ok": True,
+                "allow_paths_outside_workspace": bool(saved_cfg.get("allow_paths_outside_workspace", False)),
+                "workspace_root": str(saved_cfg.get("workspace_root", "")),
+            }
+        )
+    except urllib.error.HTTPError as exc:
+        print(exc.read().decode("utf-8"), file=sys.stderr)
 
 
 def run_core_slash_line(
@@ -1445,7 +1541,15 @@ def handle_interactive_line(
             rest = line[5:].strip() if len(line) > 5 else ""
             run_core_slash_line(rest, parser, state)
             return None
-        print("未知指令。用 /core … 执行系统命令（例：/core status），/help 查看说明。", file=sys.stderr)
+        if line == "/executer" or line.startswith("/executer "):
+            rest = line[9:].strip() if len(line) > 9 else ""
+            run_executer_slash_line(rest)
+            return None
+        if line == "/executor" or line.startswith("/executor "):
+            rest = line[9:].strip() if len(line) > 9 else ""
+            run_executer_slash_line(rest)
+            return None
+        print("未知指令。可用 /core … 或 /executer …（例：/executer config.workspace_root get），/help 查看说明。", file=sys.stderr)
         return None
     run_chat_repl_line(line, state)
     return None
