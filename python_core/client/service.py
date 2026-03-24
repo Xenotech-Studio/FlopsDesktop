@@ -183,6 +183,7 @@ class ClientService:
         session = self._load_session_or_raise()
         message = (payload.get("message") or "").strip()
         conversation_id = (payload.get("conversation_id") or "").strip()
+        bound_agent_id = (payload.get("bound_agent_id") or "").strip()
         if not message:
             raise RuntimeErrorResponse(400, "message is required")
 
@@ -191,6 +192,7 @@ class ClientService:
                 base_url=session.server_base_url,
                 access_token=session.access_token,
                 device_id=session.device_id,
+                bound_agent_id=bound_agent_id or None,
             )
             conversation_id = created.get("id", "")
             if not conversation_id:

@@ -2,15 +2,12 @@
     "name": "FlopsDesktop",
     "version": "0.0.9",
     "main": "main.js",
-    "bin": {
-        "flops": "./cli/flops.js"
-    },
     "license": "MIT",
     "scripts": {
         "start": "webpack serve --config config/webpack.config.js --mode development",
         "electron": "electron .",
         "dev": "concurrently \"yarn start\" \"wait-on http://localhost:3000 && electron .\"",
-        "cli": "node ./cli/flops.js",
+        "cli": "node scripts/run-cli-dev.js",
         "build": "node ./scripts/build-all.js",
         "build:upload": "node ./scripts/build-and-upload.js",
         "build:install": "node ./scripts/build-and-install.js",
@@ -69,7 +66,6 @@
             "bridge/**/*",
             "dist/**/*",
             "python_core/**/*",
-            "cli/**/*",
             "package.json"
         ],
         "extraResources": [

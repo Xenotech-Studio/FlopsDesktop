@@ -30,6 +30,13 @@ def _set_cors_headers(handler: BaseHTTPRequestHandler) -> None:
     handler.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
 
 
+def _normalize_api_path(path: str) -> str:
+    """Strip trailing slash so /core/agents/ matches /core/agents."""
+    if len(path) > 1 and path.endswith("/"):
+        return path[:-1]
+    return path
+
+
 def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[], None]] = None):
     class RuntimeHandler(BaseHTTPRequestHandler):
         def do_OPTIONS(self) -> None:  # noqa: N802
@@ -39,7 +46,7 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
 
         def do_GET(self) -> None:  # noqa: N802
             parsed_url = urllib.parse.urlparse(self.path)
-            path = parsed_url.path
+            path = _normalize_api_path(parsed_url.path)
             try:
                 if path == "/health":
                     _json_response(self, 200, {"ok": True})
@@ -52,6 +59,9 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                     return
                 if path == "/core/chat/conversations":
                     _json_response(self, 200, service.list_conversations())
+                    return
+                if path == "/core/agents":
+                    _json_response(self, 200, service.list_agents())
                     return
                 if path.startswith("/core/chat/conversations/") and path != "/core/chat/conversations":
                     conv_id = path.split("/", 4)[-1]
@@ -107,8 +117,7 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                 _json_response(self, 500, {"ok": False, "error": str(exc)})
 
         def do_POST(self) -> None:  # noqa: N802
-            parsed_post = urllib.parse.urlparse(self.path)
-            path = parsed_post.path
+            path = _normalize_api_path(urllib.parse.urlparse(self.path).path)
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length) if length > 0 else b"{}"
 
@@ -265,7 +274,7 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
             return self.do_POST()
 
         def do_DELETE(self) -> None:  # noqa: N802
-            path = urllib.parse.urlparse(self.path).path
+            path = _normalize_api_path(urllib.parse.urlparse(self.path).path)
             try:
                 if path.startswith("/core/chat/conversations/") and path != "/core/chat/conversations":
                     conv_id = path.split("/", 4)[-1]

@@ -62,6 +62,32 @@ class ClientRemote:
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
+    def get_agent_ids(self, *, base_url: str, access_token: str, device_id: str) -> List[str]:
+        r = request_json(
+            method="GET",
+            base_url=base_url,
+            path="/api/agentf/agent-ids",
+            token=access_token,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+        if isinstance(r, dict):
+            raw = r.get("agent_ids")
+            if isinstance(raw, list):
+                return [str(x).strip() for x in raw if str(x).strip()]
+        return []
+
+    def get_agent_profile_remote(
+        self, *, base_url: str, access_token: str, device_id: str, agent_id: str
+    ) -> Dict[str, Any]:
+        return request_json(
+            method="GET",
+            base_url=base_url,
+            path="/api/agent/profile",
+            token=access_token,
+            query={"agent_id": agent_id},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
     def get_conversations(self, *, base_url: str, access_token: str, device_id: str) -> List[Dict[str, Any]]:
         return request_json(
             method="GET",

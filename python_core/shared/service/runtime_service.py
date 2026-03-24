@@ -159,6 +159,32 @@ class RuntimeService:
         )
         return {"ok": True, "conversations": conversations}
 
+    def list_agents(self) -> Dict[str, Any]:
+        """当前用户在远端已绑定的逻辑 agent 列表及显示名（供 CLI 提示符等）。"""
+        session = self._load_session_or_raise()
+        ids = self.client_remote.get_agent_ids(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+        )
+        agents: List[Dict[str, str]] = []
+        for aid in ids:
+            dn = aid
+            try:
+                prof = self.client_remote.get_agent_profile_remote(
+                    base_url=session.server_base_url,
+                    access_token=session.access_token,
+                    device_id=session.device_id,
+                    agent_id=aid,
+                )
+                if isinstance(prof, dict):
+                    dn = (prof.get("display_name") or "").strip() or aid
+            except RuntimeErrorResponse:
+                # 单个 profile 失败不应导致整表为空（否则 CLI 会误以为没有 agent）。
+                pass
+            agents.append({"agent_id": aid, "display_name": dn})
+        return {"ok": True, "agents": agents}
+
     def get_conversation(self, conversation_id: str) -> Dict[str, Any]:
         session = self._load_session_or_raise()
         conversation = self.client_remote.get_conversation(
@@ -342,6 +368,7 @@ class RuntimeService:
         session = self._load_session_or_raise()
         message = (payload.get("message") or "").strip()
         conversation_id = (payload.get("conversation_id") or "").strip()
+        bound_agent_id = (payload.get("bound_agent_id") or "").strip()
         if not message:
             raise RuntimeErrorResponse(400, "message is required")
 
@@ -1049,6 +1076,7 @@ class RuntimeService:
         session = self._load_session_or_raise()
         message = (payload.get("message") or "").strip()
         conversation_id = (payload.get("conversation_id") or "").strip()
+        bound_agent_id = (payload.get("bound_agent_id") or "").strip()
         regenerate = payload.get("regenerate") is True
         subscribe_only = payload.get("subscribe_only") is True
         run_id = str(payload.get("run_id") or "").strip()

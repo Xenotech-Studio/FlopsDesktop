@@ -55,12 +55,94 @@ def cursor_cli_path() -> Optional[str]:
     return shutil.which("cursor")
 
 
+def _coerce_tool_args_dict(raw: Any) -> Dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            o = json.loads(raw)
+            return o if isinstance(o, dict) else {}
+        except (json.JSONDecodeError, TypeError):
+            return {}
+    return {}
+
+
+def _trunc_cli(s: str, max_len: int) -> str:
+    t = (s or "").strip()
+    if len(t) <= max_len:
+        return t
+    if max_len <= 1:
+        return "…"
+    return t[: max_len - 1] + "…"
+
+
+def _compact_tool_line(tool_name: str, d: Dict[str, Any]) -> Optional[str]:
+    """与桌面 ToolBlock「预览/折叠」类似的一行摘要，避免整段 JSON 塞进流式正文。"""
+    n = (tool_name or "").strip()
+    if n == "local_exec_command":
+        cmd = str(d.get("command") or "").strip()
+        cwd = str(d.get("cwd") or "").strip()
+        if not cmd:
+            return None
+        extra = f" · cwd {_trunc_cli(cwd, 40)}" if cwd else ""
+        return _trunc_cli(f"$ {cmd}{extra}", 120)
+    if n == "local_write_file":
+        path = str(d.get("path") or d.get("file_path") or "").strip()
+        return f"写入 {_trunc_cli(path, 88)}" if path else None
+    if n == "local_edit_file":
+        path = str(d.get("path") or d.get("file_path") or "").strip()
+        return f"编辑 {_trunc_cli(path, 88)}" if path else None
+    if n == "read_pages":
+        urls = d.get("urls")
+        if isinstance(urls, list) and urls:
+            u = str(urls[0] or "").strip()
+            if u:
+                return f"阅读 {_trunc_cli(u, 80)}"
+        u2 = str(d.get("url") or "").strip()
+        return f"阅读 {_trunc_cli(u2, 80)}" if u2 else None
+    if n == "search_engine":
+        q = d.get("queries")
+        if isinstance(q, list) and q:
+            parts = [str(x).strip() for x in q[:3] if x]
+            if parts:
+                tail = f" 等{len(q)}条" if len(q) > 3 else ""
+                return _trunc_cli(f"搜索 {' · '.join(parts)}{tail}", 120)
+        q1 = d.get("query")
+        if isinstance(q1, str) and q1.strip():
+            return _trunc_cli(f"搜索 {q1.strip()}", 120)
+        return None
+    if n in ("open_tool_packages", "close_tool_packages"):
+        paths = d.get("package_paths")
+        plist: List[str] = []
+        if isinstance(paths, list):
+            plist = [str(p) for p in paths if p]
+        verb = "激活" if n == "open_tool_packages" else "关闭"
+        if not plist:
+            return f"工具包已{verb}"
+        if len(plist) == 1:
+            return f"{plist[0]} 工具包已{verb}"
+        return f"{_trunc_cli(plist[0], 48)} 等 {len(plist)} 个工具包已{verb}"
+    if n in ("run_cursor_agent", "cursor_agent"):
+        pr = str(d.get("prompt") or "").strip()
+        cwd = str(d.get("cwd") or "").strip()
+        if pr:
+            return _trunc_cli(f"Cursor · {pr}", 112)
+        if cwd:
+            return f"Cursor · cwd {_trunc_cli(cwd, 72)}"
+        return None
+    return None
+
+
 def format_cursor_tool_call_step(obj: Dict[str, Any]) -> str:
-    """Format a tool_call started event for streaming: human-readable one line (前端直接当纯文本展示)."""
-    name = obj.get("name") or obj.get("tool_name") or "tool_call"
-    args = obj.get("arguments") or obj.get("args") or {}
-    if isinstance(args, dict) and args:
-        args_str = json.dumps(args, ensure_ascii=True)[:120].strip()
+    """Format a tool_call started event for streaming: 单行摘要（CLI 不比 GUI 卡片展开全部细节）。"""
+    name = str(obj.get("name") or obj.get("tool_name") or "tool_call").strip() or "tool_call"
+    raw = obj.get("arguments") or obj.get("args") or {}
+    d = _coerce_tool_args_dict(raw)
+    summary = _compact_tool_line(name, d)
+    if summary:
+        return f"\n调用工具: {name} — {summary}\n"
+    if d:
+        args_str = json.dumps(d, ensure_ascii=True)[:120].strip()
         if len(args_str) > 80:
             args_str = args_str[:77] + "..."
         return f"\n调用工具: {name}（{args_str}）\n"

@@ -1,20 +1,56 @@
 #!/usr/bin/env python3
-"""Flops CLI entrypoint (talks to local python core runtime only)."""
+"""Flops CLI entrypoint (talks to local python core runtime only).
+
+与 GUI 一致：执行任意会访问 core 的子命令前，都会通过 ensure_runtime() 检测本机
+core（默认 127.0.0.1:18300）是否就绪；若未运行则自动拉起。默认优先本机 flops-core 二进制，
+再回退到 python_core/runtime.py。仅当设置环境变量 FLOPS_CLI_USE_RUNTIME_SOURCE=1 时（yarn cli 脚本会设）
+才优先用当前解释器运行本仓库 runtime.py，便于与源码同步。
+
+无命令行参数时进入对话模式：直接输入为聊天内容；以 `/core` 开头的行为系统指令（如 `/core status`）。
+若带参数启动则仍为一次性子命令（login / restart / session / chat …）。
+"""
 
 from __future__ import annotations
 
 import argparse
+import getpass
+import html
 import json
+import os
+import re
+import shlex
+import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
+from urllib.parse import quote
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Generator, List, Optional, Tuple
 
+try:
+    import readline  # noqa: F401 — 交互模式下启用行编辑与历史（若系统提供）
+except ImportError:
+    pass
+
+try:
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.application.current import get_app
+    from prompt_toolkit.formatted_text import HTML
+    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.keys import Keys
+
+    _HAS_PROMPT_TOOLKIT = True
+except ImportError:
+    _HAS_PROMPT_TOOLKIT = False
+    Keys = None  # type: ignore[assignment,misc]
 
 RUNTIME_BASE_URL = "http://127.0.0.1:18300"
+DEFAULT_SERVER_URL = "https://flops.xenotech.studio/"
 ROOT_DIR = Path(__file__).resolve().parents[1]
 RUNTIME_SCRIPT = ROOT_DIR / "python_core" / "runtime.py"
 
@@ -92,16 +128,24 @@ def _runtime_healthy() -> bool:
         return False
 
 
-def ensure_runtime() -> None:
-    if _runtime_healthy():
-        return
+def _env_truthy(name: str) -> bool:
+    v = (os.environ.get(name) or "").strip().lower()
+    return v in ("1", "true", "yes", "on")
 
-    runtime_binary = _locate_runtime_binary()
-    if runtime_binary:
-        launch_cmd = [str(runtime_binary)]
-    else:
+
+def _spawn_runtime_subprocess() -> None:
+    """后台启动 core。yarn cli 设 FLOPS_CLI_USE_RUNTIME_SOURCE=1 时优先 runtime.py；否则优先二进制。"""
+    prefer_source = _env_truthy("FLOPS_CLI_USE_RUNTIME_SOURCE") and RUNTIME_SCRIPT.is_file()
+    if prefer_source:
         python_cmd = sys.executable or ("python" if sys.platform.startswith("win") else "python3")
         launch_cmd = [python_cmd, str(RUNTIME_SCRIPT)]
+    else:
+        runtime_binary = _locate_runtime_binary()
+        if runtime_binary:
+            launch_cmd = [str(runtime_binary)]
+        else:
+            python_cmd = sys.executable or ("python" if sys.platform.startswith("win") else "python3")
+            launch_cmd = [python_cmd, str(RUNTIME_SCRIPT)]
 
     subprocess.Popen(  # noqa: S603
         launch_cmd,
@@ -112,6 +156,14 @@ def ensure_runtime() -> None:
         start_new_session=True,
     )
 
+
+def ensure_runtime() -> None:
+    """保证本机 core 已监听 RUNTIME_BASE_URL；不在则后台启动。"""
+    if _runtime_healthy():
+        return
+
+    _spawn_runtime_subprocess()
+
     for _ in range(30):
         if _runtime_healthy():
             return
@@ -120,11 +172,673 @@ def ensure_runtime() -> None:
     raise RuntimeError("Python core runtime did not start in time")
 
 
+def _parse_runtime_port() -> int:
+    from urllib.parse import urlparse
+
+    u = urlparse(RUNTIME_BASE_URL)
+    if u.port is not None:
+        return int(u.port)
+    return 443 if (u.scheme or "").lower() == "https" else 80
+
+
+def _get_listener_pids_on_port(port: int) -> List[int]:
+    """尽量解析监听 TCP port 的 PID（不依赖 core 配合）。Unix：lsof / ss / fuser；Windows：netstat。"""
+    pids: set[int] = set()
+    if sys.platform.startswith("win"):
+        try:
+            out = subprocess.check_output(
+                ["netstat", "-ano"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=15,
+            )
+        except (subprocess.CalledProcessError, FileNotFoundError, OSError):
+            return []
+        for line in out.splitlines():
+            if "LISTENING" not in line:
+                continue
+            parts = line.split()
+            if len(parts) < 5:
+                continue
+            local = parts[1]
+            if not (local.endswith(f":{port}") or local.endswith(f"]:{port}")):
+                continue
+            try:
+                pids.add(int(parts[-1]))
+            except ValueError:
+                continue
+        return sorted(pids)
+
+    for cmd in (
+        ["lsof", "-nP", "-i", f"TCP:{port}", "-sTCP:LISTEN", "-t"],
+        ["lsof", "-i", f"TCP:{port}", "-sTCP:LISTEN", "-t"],
+    ):
+        try:
+            out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, timeout=15)
+        except (subprocess.CalledProcessError, FileNotFoundError, OSError):
+            continue
+        for line in out.strip().splitlines():
+            s = line.strip()
+            if s.isdigit():
+                pids.add(int(s))
+        if pids:
+            return sorted(pids)
+
+    try:
+        out = subprocess.check_output(
+            ["ss", "-lntp", f"sport = :{port}"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=15,
+        )
+        for m in re.finditer(r"pid=(\d+)", out):
+            pids.add(int(m.group(1)))
+    except (subprocess.CalledProcessError, FileNotFoundError, OSError):
+        pass
+
+    if not pids:
+        try:
+            out = subprocess.check_output(
+                ["fuser", f"{port}/tcp"],
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=15,
+            )
+            # 形如 "18300/tcp:            1234  5678"，勿把行首端口当 PID
+            m = re.search(r":\s*(.+)", out)
+            if m:
+                for tok in re.split(r"\s+", m.group(1).strip()):
+                    if tok.isdigit():
+                        pids.add(int(tok))
+        except (subprocess.CalledProcessError, FileNotFoundError, OSError):
+            pass
+
+    return sorted(pids)
+
+
+def _pid_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _signal_pid(pid: int, sig: int) -> None:
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        print(f"[restart] 无权限向 PID {pid} 发信号", file=sys.stderr)
+
+
+def _kill_pid_hard(pid: int) -> None:
+    if sys.platform.startswith("win"):
+        subprocess.run(
+            ["taskkill", "/F", "/PID", str(pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+            check=False,
+        )
+    else:
+        _signal_pid(pid, signal.SIGKILL)
+
+
+def run_core_restart() -> int:
+    """结束监听 core 端口的进程并重新拉起 runtime（不调用 core 的 shutdown API）。"""
+    port = _parse_runtime_port()
+    me = os.getpid()
+    was_healthy = _runtime_healthy()
+    pids = [p for p in _get_listener_pids_on_port(port) if p != me and p > 0]
+
+    if not pids and was_healthy:
+        print(
+            f"[restart] /health 仍成功，但无法解析占用端口 {port} 的进程。"
+            " 请安装 lsof（macOS/Linux）或确保可用 ss/fuser（Linux），"
+            "或手动结束监听该端口的进程后再执行。",
+            file=sys.stderr,
+        )
+        return 1
+
+    if pids:
+        print(f"[restart] 结束监听端口 {port} 的进程: {pids}", file=sys.stderr)
+        for pid in pids:
+            _signal_pid(pid, signal.SIGTERM)
+        deadline = time.time() + 6.0
+        while time.time() < deadline:
+            alive = [p for p in pids if _pid_exists(p)]
+            if not alive:
+                break
+            time.sleep(0.15)
+        alive = [p for p in pids if _pid_exists(p)]
+        if alive:
+            print(f"[restart] 仍在运行，强制结束: {alive}", file=sys.stderr)
+            for pid in alive:
+                _kill_pid_hard(pid)
+            time.sleep(0.25)
+    else:
+        print(f"[restart] 端口 {port} 上无监听进程，将直接启动 core。", file=sys.stderr)
+
+    deadline = time.time() + 8.0
+    while time.time() < deadline and _runtime_healthy():
+        time.sleep(0.1)
+    if _runtime_healthy():
+        print("[restart] 旧进程仍未退出，请手动检查后重试。", file=sys.stderr)
+        return 1
+
+    try:
+        ensure_runtime()
+    except RuntimeError as exc:
+        print(f"[restart] 启动失败: {exc}", file=sys.stderr)
+        return 1
+    print("[restart] 本机 core 已重新启动。", file=sys.stderr)
+    return 0
+
+
 def print_json(payload: Dict[str, Any]) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
-def run_login(args: argparse.Namespace) -> int:
+def is_logged_in() -> bool:
+    """询问 core 本地是否已有会话（与 GUI 共用存储）。"""
+    ensure_runtime()
+    try:
+        data = _request("/core/auth/session", method="GET", timeout=15)
+        return data.get("ok") is True and data.get("session") is not None
+    except (urllib.error.HTTPError, OSError, ValueError, json.JSONDecodeError):
+        return False
+
+
+def default_repl_state() -> Dict[str, Any]:
+    return {
+        "conversation_id": None,
+        "conversation_title": None,
+        "_repl_chat_busy": False,
+        "agents": [],
+        "agent_idx": 0,
+        "bound_agent_id": "",
+    }
+
+
+def refresh_repl_agents(state: Dict[str, Any]) -> None:
+    """从 core 拉取当前用户的逻辑 agent 及显示名（需已登录）。"""
+    ensure_runtime()
+    state.pop("_agents_error", None)
+    state.pop("_agents_hint", None)
+    if not is_logged_in():
+        state["agents"] = []
+        state["agent_idx"] = 0
+        state["bound_agent_id"] = ""
+        return
+    try:
+        data = _request("/core/agents", method="GET", timeout=30)
+        agents = data.get("agents") if isinstance(data, dict) else None
+        if not isinstance(agents, list) or not agents:
+            state["agents"] = []
+            state["agent_idx"] = 0
+            state["bound_agent_id"] = ""
+            return
+        state["agents"] = agents
+        idx = int(state.get("agent_idx") or 0)
+        idx = max(0, min(idx, len(agents) - 1))
+        state["agent_idx"] = idx
+        state["bound_agent_id"] = str(agents[idx].get("agent_id") or "").strip()
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read().decode("utf-8")
+        except Exception:
+            body = ""
+        state["_agents_error"] = (body or str(exc.reason))[:500]
+        if exc.code == 404 and "Not found" in (body or ""):
+            state["_agents_hint"] = (
+                "提示：HTTP 404「Not found」通常表示本机 core 仍是旧版本（尚未注册 GET /core/agents），"
+                "或 18300 端口上不是本仓库的 runtime。请结束旧进程后重开 CLI（例如先关掉旧 Flops Desktop / 再运行 python_core/runtime.py）。"
+            )
+        state["agents"] = []
+        state["bound_agent_id"] = ""
+        state["agent_idx"] = 0
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        state["_agents_error"] = str(exc)[:500]
+        state["agents"] = []
+        state["bound_agent_id"] = ""
+        state["agent_idx"] = 0
+
+
+def repl_display_name(state: Dict[str, Any]) -> str:
+    agents: List[Dict[str, Any]] = state.get("agents") or []
+    if not agents:
+        return "FLOPS"
+    idx = int(state.get("agent_idx") or 0) % len(agents)
+    a = agents[idx]
+    dn = str(a.get("display_name") or "").strip()
+    aid = str(a.get("agent_id") or "").strip()
+    return dn or aid or "FLOPS"
+
+
+def repl_cycle_agent(state: Dict[str, Any]) -> None:
+    agents: List[Dict[str, Any]] = state.get("agents") or []
+    if len(agents) < 2:
+        return
+    nxt = (int(state.get("agent_idx") or 0) + 1) % len(agents)
+    state["agent_idx"] = nxt
+    state["bound_agent_id"] = str(agents[nxt].get("agent_id") or "").strip()
+    state["conversation_id"] = None
+    state["conversation_title"] = None
+
+
+def repl_notify_agent_cycle(state: Dict[str, Any]) -> None:
+    """切换 agent：成功时仅更新提示符（Tab/F2/ /agent）；失败时 stderr 说明原因。"""
+    if not is_logged_in():
+        print("[agent] 未登录，无法列出 agent。请先 /core login。", file=sys.stderr)
+        return
+    # 避免沿用启动时的空列表：登录或远端变更后未自动刷新会导致一直显示 0 个。
+    refresh_repl_agents(state)
+    agents: List[Dict[str, Any]] = state.get("agents") or []
+    if len(agents) < 2:
+        extra = ""
+        if state.get("_agents_error"):
+            extra = f" 拉取失败详情：{state['_agents_error'][:240]}"
+        hint = ""
+        if state.get("_agents_hint"):
+            hint = "\n" + state["_agents_hint"]
+        print(
+            f"[agent] 当前仅 {len(agents)} 个逻辑 agent（已向本机 core 刷新），循环切换需要至少 2 个。"
+            " 若网页里能看到多个，请确认 CLI 已用同一账号登录同一远端（可先 /core session 看 server_base_url）。"
+            + extra
+            + hint,
+            file=sys.stderr,
+        )
+        return
+    repl_cycle_agent(state)
+
+
+def repl_prompt_plain(state: Dict[str, Any]) -> str:
+    return f"To: {repl_display_name(state)} > "
+
+
+def repl_pt_conversation_hint_plain(state: Dict[str, Any]) -> str:
+    """输入区上方灰色行：新对话或当前会话（标题优先，否则短 id）。"""
+    cid = state.get("conversation_id")
+    if not cid:
+        return "新对话"
+    title = (state.get("conversation_title") or "").strip()
+    cs = str(cid)
+    if len(cs) > 22:
+        cs = cs[:20] + "…"
+    if title:
+        if len(title) > 52:
+            title = title[:49] + "…"
+        return f"当前会话 · {title}"
+    return f"当前会话 · {cs}"
+
+
+def repl_pt_prompt_message_html(
+    state: Dict[str, Any], buffer_text: str = ""
+) -> HTML:
+    """两行 message：上行灰色会话提示，下行 To: / COMMAND（随 invalidate 重绘）。"""
+    hint_esc = html.escape(repl_pt_conversation_hint_plain(state))
+    gray = f'<style fg="#888888">{hint_esc}</style>'
+    name = repl_display_name(state)
+    n_esc = html.escape(name)
+    if buffer_text.startswith("/"):
+        return HTML(f"\n{gray}\n<b>COMMAND</b> &gt; ")
+    return HTML(f"\n{gray}\nTo: <b>{n_esc}</b> &gt; ")
+
+
+def fetch_repl_conversations_list() -> tuple[List[Dict[str, Any]], Optional[str]]:
+    """GET /core/chat/conversations；返回 (列表, 错误说明)。"""
+    ensure_runtime()
+    try:
+        data = _request("/core/chat/conversations", method="GET", timeout=60)
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read().decode("utf-8")
+        except Exception:
+            body = ""
+        return [], (body or str(exc.reason))[:400]
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        return [], str(exc)[:400]
+    raw = data.get("conversations") if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        return [], "响应缺少 conversations 列表"
+    out: List[Dict[str, Any]] = [c for c in raw if isinstance(c, dict) and str(c.get("id") or "").strip()]
+    return out, None
+
+
+def _format_picker_conv_label(c: Dict[str, Any]) -> str:
+    title = str(c.get("title") or "").strip() or "(无标题)"
+    cid = str(c.get("id") or "")
+    short = (cid[:10] + "…") if len(cid) > 12 else cid
+    mc = c.get("message_count")
+    extra = f" · {mc} 条" if isinstance(mc, int) else ""
+    ba = str(c.get("bound_agent_id") or "").strip()
+    if ba:
+        extra += f" · agent={ba}"
+    s = f"{title}  [{short}]{extra}"
+    # 单行一条，避免换行后光标行与逻辑行错位，影响视口滚动。
+    if len(s) > 118:
+        s = s[:115] + "…"
+    return s
+
+
+def _repl_apply_conversation_choice(state: Dict[str, Any], conv: Dict[str, Any]) -> None:
+    cid = str(conv.get("id") or "").strip()
+    state["conversation_id"] = cid or None
+    state["conversation_title"] = str(conv.get("title") or "").strip() or None
+    ba = str(conv.get("bound_agent_id") or "").strip()
+    agents: List[Dict[str, Any]] = state.get("agents") or []
+    if ba and agents:
+        for i, a in enumerate(agents):
+            if str(a.get("agent_id") or "").strip() == ba:
+                state["agent_idx"] = i
+                state["bound_agent_id"] = ba
+                break
+
+
+def fetch_repl_conversation_detail(
+    conversation_id: str,
+) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """GET /core/chat/conversations/{id}，返回 (conversation 字典, 错误说明)。"""
+    cid = str(conversation_id or "").strip()
+    if not cid:
+        return None, "conversation_id 为空"
+    ensure_runtime()
+    path = "/core/chat/conversations/" + quote(cid, safe="")
+    try:
+        data = _request(path, method="GET", timeout=90)
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read().decode("utf-8")
+        except Exception:
+            body = ""
+        return None, (body or str(exc.reason))[:500]
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        return None, str(exc)[:500]
+    if not isinstance(data, dict):
+        return None, "响应格式错误"
+    conv = data.get("conversation")
+    if isinstance(conv, dict):
+        return conv, None
+    return None, "响应缺少 conversation"
+
+
+_REPL_TRANSCRIPT_BODY_LIMIT = 32000
+
+
+def _repl_message_body_for_display(msg: Dict[str, Any]) -> str:
+    content = msg.get("content")
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                if item.get("type") == "text" and "text" in item:
+                    parts.append(str(item.get("text") or ""))
+                else:
+                    try:
+                        parts.append(json.dumps(item, ensure_ascii=False)[:4000])
+                    except (TypeError, ValueError):
+                        parts.append(str(item)[:4000])
+            else:
+                parts.append(str(item))
+        return "\n".join(parts)
+    if isinstance(content, dict):
+        try:
+            return json.dumps(content, ensure_ascii=False, indent=2)
+        except (TypeError, ValueError):
+            return str(content)
+    return str(content)
+
+
+def _repl_trunc_transcript_body(text: str, limit: int = _REPL_TRANSCRIPT_BODY_LIMIT) -> str:
+    t = text.rstrip()
+    if len(t) <= limit:
+        return t
+    return t[: max(0, limit - 40)] + f"\n… (已截断，原文约 {len(t)} 字符)"
+
+
+def _repl_should_skip_system_transcript(body: str) -> bool:
+    """纯元数据的 system 行不打印，避免刷屏。"""
+    b = body.strip()
+    return "Message metadata" in b and "sent_at=" in b and len(b) < 400
+
+
+def _repl_print_transcript_user_turn(dn: str, body: str) -> None:
+    if not body:
+        print(f"To: {dn} > ")
+        return
+    lines = body.split("\n")
+    print(f"To: {dn} > {lines[0]}")
+    for ln in lines[1:]:
+        print(ln)
+
+
+def print_repl_conversation_transcript(conv: Dict[str, Any], state: Dict[str, Any]) -> None:
+    """将服务端会话 messages 按序打印到 stdout；格式与 REPL 一致：To: … / {dn}: …。"""
+    cid = str(conv.get("id") or "").strip()
+    title = str(conv.get("title") or "").strip() or "(无标题)"
+    raw = conv.get("messages")
+    msgs: List[Dict[str, Any]] = [m for m in raw if isinstance(m, dict)] if isinstance(raw, list) else []
+    dn = repl_display_name(state)
+    head = f"已载入会话 · {title} · 共 {len(msgs)} 条（服务端顺序）"
+    if cid:
+        head += f" · id={cid}"
+    print(head + "\n")
+    for m in msgs:
+        role = str(m.get("role") or "").strip().lower()
+        body = _repl_trunc_transcript_body(_repl_message_body_for_display(m))
+        if role == "system":
+            if _repl_should_skip_system_transcript(body):
+                continue
+            one = body.replace("\n", " ")[:500]
+            print(f"{dn}: (system) {one}")
+        elif role == "user":
+            _repl_print_transcript_user_turn(dn, body)
+        elif role == "assistant":
+            lines = body.split("\n") if body else [""]
+            print(f"{dn}: {lines[0]}")
+            for ln in lines[1:]:
+                print(ln)
+        elif role == "tool":
+            print(f"{dn}: (tool) {body}")
+        else:
+            print(f"{dn}: ({role}) {body}")
+        print()
+
+
+def repl_clear_terminal_for_new_transcript() -> None:
+    """在打印新会话 transcript 前清屏，避免上一会话载入的长记录仍占满屏幕。
+
+    使用 ANSI 清显示区并回光标左上角；部分终端会同时清空可清掉的滚动缓冲。
+    非 TTY（管道重定向）下不操作。
+    """
+    if not sys.stdout.isatty():
+        return
+    try:
+        sys.stdout.write("\033[2J\033[H")
+        sys.stdout.write("\033[3J")
+        sys.stdout.flush()
+    except OSError:
+        pass
+
+
+def repl_load_and_print_conversation_history(
+    state: Dict[str, Any], *, clear_terminal: bool = True
+) -> None:
+    """根据 state['conversation_id'] 拉取完整会话并打印 transcript。"""
+    cid = str(state.get("conversation_id") or "").strip()
+    if not cid:
+        return
+    conv, err = fetch_repl_conversation_detail(cid)
+    if err:
+        print(f"[repl] 载入会话历史失败：{err}", file=sys.stderr)
+        return
+    if conv:
+        t = str(conv.get("title") or "").strip()
+        state["conversation_title"] = t or None
+        if clear_terminal:
+            repl_clear_terminal_for_new_transcript()
+        print_repl_conversation_transcript(conv, state)
+
+
+def run_repl_conversation_picker_pt(state: Dict[str, Any]) -> None:
+    """非全屏模态（与主 REPL 相同，不占 alternate screen）：列出远端会话，↑↓ + Enter 进入，Esc 取消。"""
+    if not _HAS_PROMPT_TOOLKIT:
+        return
+    from prompt_toolkit.application import Application
+    from prompt_toolkit.formatted_text import StyleAndTextTuples
+    from prompt_toolkit.key_binding.key_bindings import KeyBindings
+    from prompt_toolkit.filters import Condition
+    from prompt_toolkit.layout import Layout
+    from prompt_toolkit.layout.containers import HSplit, ScrollOffsets, Window
+    from prompt_toolkit.layout.controls import FormattedTextControl
+    from prompt_toolkit.layout.dimension import Dimension as D
+    from prompt_toolkit.layout.margins import ConditionalMargin, ScrollbarMargin
+    from prompt_toolkit.widgets import Label
+
+    if not is_logged_in():
+        print("[repl] 未登录，无法拉取会话列表。请先 /core login。", file=sys.stderr)
+        return
+
+    convs, err = fetch_repl_conversations_list()
+    if err:
+        print(f"[repl] 拉取会话列表失败：{err}", file=sys.stderr)
+
+    rows: List[tuple[str, str]] = []
+    for c in convs:
+        cid = str(c.get("id") or "").strip()
+        if cid:
+            rows.append((cid, _format_picker_conv_label(c)))
+
+    cur = str(state.get("conversation_id") or "").strip()
+    idx = {"i": 0}
+    if rows and cur:
+        for i, (rid, _) in enumerate(rows):
+            if rid == cur:
+                idx["i"] = i
+                break
+
+    kb = KeyBindings()
+
+    def _fragments() -> StyleAndTextTuples:
+        out: StyleAndTextTuples = []
+        if not rows:
+            out.append(("", " （暂无会话，Enter / Esc 返回）"))
+            return out
+        for i, (_cid, label) in enumerate(rows):
+            style = "reverse" if i == idx["i"] else ""
+            prefix = "› " if i == idx["i"] else "  "
+            # 与 RadioList 相同：逻辑光标落在选中行，Window 才会纵向滚动视口。
+            if i == idx["i"]:
+                out.append(("[SetCursorPosition]", ""))
+            out.append((style, prefix + label))
+            out.append(("", "\n"))
+        if out and out[-1][1] == "\n":
+            out.pop()
+        return out
+
+    @kb.add("up")
+    def _up(event: object) -> None:  # noqa: ANN001
+        if rows:
+            idx["i"] = max(0, idx["i"] - 1)
+            event.app.invalidate()  # type: ignore[attr-defined]
+
+    @kb.add("down")
+    def _down(event: object) -> None:  # noqa: ANN001
+        if rows:
+            idx["i"] = min(len(rows) - 1, idx["i"] + 1)
+            event.app.invalidate()  # type: ignore[attr-defined]
+
+    @kb.add("enter")
+    def _accept(event: object) -> None:  # noqa: ANN001
+        if rows:
+            event.app.exit(result=rows[idx["i"]][0])  # type: ignore[attr-defined]
+        else:
+            event.app.exit(result=None)  # type: ignore[attr-defined]
+
+    @kb.add("escape")
+    def _cancel(event: object) -> None:  # noqa: ANN001
+        event.app.exit(result=None)  # type: ignore[attr-defined]
+
+    ctrl = FormattedTextControl(_fragments, key_bindings=kb, focusable=True, show_cursor=False)
+    picker_max_lines = 18
+    list_h = max(1, min(len(rows) if rows else 1, picker_max_lines))
+    list_win = Window(
+        ctrl,
+        height=D(max=list_h),
+        wrap_lines=False,
+        scroll_offsets=ScrollOffsets(top=1, bottom=1),
+        right_margins=[
+            ConditionalMargin(
+                margin=ScrollbarMargin(display_arrows=True),
+                filter=Condition(lambda: len(rows) > picker_max_lines),
+            ),
+        ],
+    )
+    body = HSplit(
+        [
+            Label(text="选择会话（↑↓ 移动，Enter 进入，Esc 返回）", dont_extend_height=True),
+            list_win,
+        ],
+        padding=1,
+    )
+
+    app = Application(
+        layout=Layout(body, focused_element=list_win),
+        full_screen=False,
+        erase_when_done=True,
+        mouse_support=True,
+    )
+    chosen: Optional[str] = app.run()
+    if not chosen:
+        return
+    conv = next((c for c in convs if str(c.get("id") or "").strip() == chosen), None)
+    if conv:
+        _repl_apply_conversation_choice(state, conv)
+        repl_load_and_print_conversation_history(state)
+
+
+def prompt_login_interactive(repl_state: Optional[Dict[str, Any]] = None) -> bool:
+    """交互式登录；成功返回 True，用户跳过或失败返回 False。成功且传入 repl_state 时会刷新 agent 列表。"""
+    ensure_runtime()
+    print("需要登录（账号为 user_id）。直接回车可跳过，仍可使用 /core status 等命令。")
+    while True:
+        try:
+            uid = input("账号 (user_id): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return False
+        if not uid:
+            print("已跳过登录。", file=sys.stderr)
+            return False
+        try:
+            pw = getpass.getpass("密码: ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return False
+        args = argparse.Namespace(
+            user_id=uid,
+            password=pw,
+            server=DEFAULT_SERVER_URL,
+            device_name="FlopsDesktopCLI",
+        )
+        if run_login(args, quiet=True) == 0:
+            if repl_state is not None:
+                refresh_repl_agents(repl_state)
+            return True
+        print("登录失败，请重试或检查网络。", file=sys.stderr)
+
+
+def run_login(args: argparse.Namespace, quiet: bool = False) -> int:
     ensure_runtime()
     try:
         resp = _request(
@@ -137,7 +851,10 @@ def run_login(args: argparse.Namespace) -> int:
                 "device_name": args.device_name,
             },
         )
-        print_json(resp)
+        if quiet:
+            print("登录成功。可以开始对话。")
+        else:
+            print_json(resp)
         return 0
     except urllib.error.HTTPError as exc:
         print(exc.read().decode("utf-8"), file=sys.stderr)
@@ -246,17 +963,430 @@ def run_chat(args: argparse.Namespace) -> int:
         return 1
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Flops CLI (core-backed)")
+
+def _repl_clear_tty_line_start() -> None:
+    """清当前行（从列 0 起整行擦除），便于覆盖 Responding 占位。"""
+    sys.stdout.write("\x1b[2K\r")
+
+
+def _repl_chat_prepare(message: str, state: Dict[str, Any]) -> Optional[Tuple[Dict[str, Any], str]]:
+    """构造 /core/chat/send 的 payload 与显示名；未登录且用户跳过登录时返回 None。"""
+    ensure_runtime()
+    if not is_logged_in():
+        if not prompt_login_interactive(state):
+            return None
+        refresh_repl_agents(state)
+    dn = repl_display_name(state)
+    payload: Dict[str, Any] = {"message": message}
+    cid = state.get("conversation_id")
+    if cid:
+        payload["conversation_id"] = cid
+    else:
+        ba = (state.get("bound_agent_id") or "").strip()
+        if ba:
+            payload["bound_agent_id"] = ba
+    return payload, dn
+
+
+def _iter_core_chat_stream_events(
+    payload: Dict[str, Any], timeout: int = 240
+) -> Generator[Dict[str, Any], None, None]:
+    """调用 /core/chat/stream 并逐条产出 SSE data 事件。"""
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url=f"{RUNTIME_BASE_URL}/core/chat/stream",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        for raw in resp:
+            line = raw.decode("utf-8", errors="ignore").strip()
+            if not line.startswith("data:"):
+                continue
+            raw_json = line[5:].strip()
+            if not raw_json:
+                continue
+            try:
+                parsed = json.loads(raw_json)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            yield parsed
+
+
+def _repl_chat_http_and_print(
+    payload: Dict[str, Any],
+    dn: str,
+    state: Dict[str, Any],
+    *,
+    tty: bool,
+    stream_via_print: bool,
+    echo_user_plain: bool,
+) -> int:
+    """发起 chat 请求并写出 Responding / 回复。
+
+    stream_via_print=True：供 prompt_toolkit + patch_stdout + 后台线程使用（print 会画在输入区上方）。
+    stream_via_print=False：普通 readline REPL，同步写在 TTY 上用清行覆盖 Responding。
+    """
+    if echo_user_plain:
+        _repl_print_transcript_user_turn(dn, payload["message"])
+    assistant_pad = "  "
+    wrap_cols = 0
+    term_cols = 120
+    if tty and stream_via_print:
+        term_cols = shutil.get_terminal_size((120, 20)).columns
+        wrap_cols = max(20, term_cols - len(assistant_pad))
+    def _normalize_stream_chunk(value: Any) -> str:
+        text = str(value or "")
+        # 某些上游 chunk 会带 \r（回到行首），终端会表现为“新 chunk 覆盖旧内容”。
+        # CLI 期望自然生长文本，这里去掉覆盖控制符。
+        return text.replace("\r", "")
+
+    rendered = ""
+    had_content = False
+    pending_line = ""
+    tool_last_status: Dict[str, str] = {}
+    tool_name_by_key: Dict[str, str] = {}
+    active_tool_key: Optional[str] = None
+    active_tool_line_open = False
+    thinking_open = False
+
+    def _append_chunk(value: Any) -> None:
+        nonlocal rendered, had_content
+        chunk = _normalize_stream_chunk(value)
+        if not chunk:
+            return
+        # 兼容两类流：delta 增量流 + snapshot 全量流（含多行文本）。
+        if chunk.startswith(rendered):
+            delta = chunk[len(rendered) :]
+            rendered = chunk
+        elif rendered.startswith(chunk):
+            delta = ""
+        elif rendered.endswith(chunk) or chunk == rendered:
+            delta = ""
+        else:
+            # 通用去重：计算 rendered 后缀与 chunk 前缀的最大重叠，避免重复刷屏。
+            overlap = 0
+            max_overlap = min(len(rendered), len(chunk))
+            for k in range(max_overlap, 0, -1):
+                if rendered.endswith(chunk[:k]):
+                    overlap = k
+                    break
+            delta = chunk[overlap:]
+            rendered += delta
+        if not delta:
+            return
+        _clear_thinking_line_and_gap()
+        had_content = True
+        if stream_via_print:
+            nonlocal pending_line
+            pending_line += delta
+            # patch_stdout 下按“完整行”输出最稳定；token 级同一行重绘容易覆盖旧内容。
+            while "\n" in pending_line:
+                line, pending_line = pending_line.split("\n", 1)
+                _print_wrapped_padded(line, end_newline=True)
+        else:
+            sys.stdout.write(delta)
+            sys.stdout.flush()
+
+    def _print_wrapped_padded(text: str, *, end_newline: bool) -> None:
+        if not stream_via_print:
+            return
+        s = text or ""
+        if wrap_cols <= 0:
+            if end_newline:
+                print(assistant_pad + s, flush=True)
+            else:
+                print(assistant_pad + s, end="", flush=True)
+            return
+        if not s:
+            if end_newline:
+                print(assistant_pad, flush=True)
+            return
+
+        def _char_cols(ch: str) -> int:
+            if not ch:
+                return 0
+            if unicodedata.combining(ch):
+                return 0
+            return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+        lines: List[str] = []
+        cur: List[str] = []
+        cur_cols = 0
+        for ch in s:
+            w = _char_cols(ch)
+            # 至少放一个字符，避免 wrap_cols 很小时死循环或空分片。
+            if cur and (cur_cols + w) > wrap_cols:
+                lines.append("".join(cur))
+                cur = [ch]
+                cur_cols = w
+            else:
+                cur.append(ch)
+                cur_cols += w
+        if cur:
+            lines.append("".join(cur))
+
+        for i, seg in enumerate(lines):
+            is_last = i == (len(lines) - 1)
+            if is_last and not end_newline:
+                print(assistant_pad + seg, end="", flush=True)
+            else:
+                print(assistant_pad + seg, flush=True)
+
+    def _flush_pending_line() -> None:
+        nonlocal pending_line
+        if stream_via_print and pending_line:
+            _print_wrapped_padded(pending_line, end_newline=True)
+            pending_line = ""
+
+    def _clear_thinking_line_and_gap() -> None:
+        nonlocal thinking_open
+        if not (stream_via_print and thinking_open):
+            return
+        # 不依赖 ANSI：用空格覆盖 Thinking 行，并保留一空行再进入正文。
+        print("\r" + (" " * max(20, term_cols)) + "\r", end="", flush=True)
+        print("", flush=True)
+        thinking_open = False
+
+    def _finalize_active_tool_line() -> None:
+        nonlocal active_tool_key, active_tool_line_open
+        if stream_via_print and active_tool_line_open:
+            # 结束当前工具状态行，避免后续普通输出覆盖这一行。
+            print("", flush=True)
+            active_tool_line_open = False
+            active_tool_key = None
+
+    def _tool_key(ev: Dict[str, Any]) -> str:
+        idx = ev.get("index")
+        if isinstance(idx, int):
+            return f"#{idx}"
+        name = str(ev.get("tool_name") or ev.get("name") or "").strip()
+        return name or "tool"
+
+    def _tool_name(ev: Dict[str, Any]) -> str:
+        key = _tool_key(ev)
+        name = str(ev.get("tool_name") or ev.get("name") or "").strip()
+        if name:
+            tool_name_by_key[key] = name
+            return name
+        cached = tool_name_by_key.get(key)
+        if cached:
+            return cached
+        idx = ev.get("index")
+        if isinstance(idx, int):
+            return f"tool#{idx}"
+        return "tool"
+
+    def _print_tool_event(ev: Dict[str, Any]) -> None:
+        nonlocal active_tool_key, active_tool_line_open
+        t = str(ev.get("type") or "").strip()
+        if not t:
+            return
+        key = _tool_key(ev)
+        name = _tool_name(ev)
+        status: Optional[str] = None
+        if t in ("tool_call_start", "tool_call_ready"):
+            status = "start"
+        elif t in ("tool_call_executing", "tool_start"):
+            status = "running"
+        elif t in ("tool_call_done", "tool_result"):
+            status = "done"
+        elif t in ("safety_confirmation_required",):
+            status = "awaiting_confirmation"
+        else:
+            return
+
+        if tool_last_status.get(key) == status:
+            return
+        tool_last_status[key] = status
+
+        _clear_thinking_line_and_gap()
+        _flush_pending_line()
+        msg = f"{dn}: [tool] {status} {name}"
+        if stream_via_print:
+            # 同一工具在同一行内原地更新；切换工具前先收尾上一行。
+            if active_tool_line_open and active_tool_key != key:
+                _finalize_active_tool_line()
+            if not active_tool_line_open:
+                print(assistant_pad + msg, end="", flush=True)
+                active_tool_line_open = True
+                active_tool_key = key
+            else:
+                print("\r" + assistant_pad + msg, end="", flush=True)
+            if status in ("done", "awaiting_confirmation"):
+                _finalize_active_tool_line()
+        else:
+            sys.stdout.write(msg + "\n")
+            sys.stdout.flush()
+
+    try:
+        if tty:
+            if stream_via_print:
+                print(f"\n{assistant_pad}{dn}: Thinking...", flush=True)
+                thinking_open = True
+            else:
+                sys.stdout.write(f"{dn}: Thinking...\n")
+                sys.stdout.flush()
+
+        saw_done = False
+        try:
+            for ev in _iter_core_chat_stream_events(payload, timeout=240):
+                cid = ev.get("conversation_id")
+                if cid:
+                    state["conversation_id"] = str(cid)
+                if ev.get("error"):
+                    raise RuntimeError(str(ev.get("error")))
+                _print_tool_event(ev)
+                _append_chunk(ev.get("content"))
+                if ev.get("done") is True:
+                    saw_done = True
+                    break
+        except (urllib.error.HTTPError, OSError, ValueError, json.JSONDecodeError):
+            # 兼容旧 core：回退一次性 /core/chat/send。
+            resp = _request("/core/chat/send", method="POST", payload=payload, timeout=240)
+            fallback_cid = resp.get("conversation_id")
+            if fallback_cid:
+                state["conversation_id"] = fallback_cid
+            _append_chunk(resp.get("assistant_message", ""))
+            saw_done = True
+
+        if not saw_done and not had_content:
+            # 既没有 done 也没有内容，避免静默失败。
+            raise RuntimeError("stream ended without content")
+
+        if tty:
+            _finalize_active_tool_line()
+            _clear_thinking_line_and_gap()
+            if not had_content:
+                if stream_via_print:
+                    print("(空回复)", end="", flush=True)
+                else:
+                    sys.stdout.write("(空回复)")
+                    sys.stdout.flush()
+            elif stream_via_print and pending_line:
+                # done 时把最后未换行的残片补出来。
+                _print_wrapped_padded(pending_line, end_newline=False)
+                pending_line = ""
+            if stream_via_print:
+                print("\n", flush=True)
+            else:
+                sys.stdout.write("\n\n")
+                sys.stdout.flush()
+        else:
+            if not had_content:
+                print(f"{dn}: (空回复)")
+
+        return 0
+    except Exception as exc:
+        if tty and not stream_via_print:
+            _repl_clear_tty_line_start()
+            sys.stdout.flush()
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
+def run_chat_repl_line(message: str, state: Dict[str, Any]) -> int:
+    """对话模式（非 prompt_toolkit）：同步发送并打印；维护 conversation_id。"""
+    prep = _repl_chat_prepare(message, state)
+    if prep is None:
+        return 1
+    payload, dn = prep
+    tty = sys.stdout.isatty()
+    return _repl_chat_http_and_print(
+        payload, dn, state, tty=tty, stream_via_print=False, echo_user_plain=True
+    )
+
+
+def print_interactive_help() -> None:
+    print(
+        """\
+对话：直接输入文字（会连续同一会话）。
+提示符为「To: <显示名> >」，发送后同屏显示「<显示名>: …」的回复（无单独「【用户】」行）。
+prompt_toolkit 下灰色提示与「To: … >」已由输入区渲染，发送后不会再次打印用户行；
+请求在后台进行时仍会立刻出现下一轮可编辑输入行（回复画在输入区上方）。
+若上一条仍在生成中又发送，会提示稍候。
+Tab 或 F2 可在多个 agent 间循环（会清空当前会话 id，下一条新建对话）；
+输入区为空时 Esc 可打开会话列表，Enter 选中进入（↑↓ 移动）；选中后会清屏并载入该会话历史。
+`/history` 可重新拉取当前会话历史（会清屏后再打印）。
+无 Tab 或 IDE 占用快捷键时可用指令 `/agent`。
+系统指令：行首 `/core …`，与「flops <子命令>」相同，并额外支持：
+  /core status     本机 runtime 信息（GET /core/runtime/info）
+  /core restart    杀掉监听 core 端口的进程并重新拉起（不经过 core API）
+  /core help       显示 flops 子命令帮助
+其它：/help 显示本说明；/exit、/quit 退出。
+"""
+    )
+
+
+def run_core_slash_line(
+    rest: str, parser: argparse.ArgumentParser, repl_state: Optional[Dict[str, Any]] = None
+) -> None:
+    """解析 `/core` 后的字符串：status / help 特判，其余交给 argparse。"""
+    if not rest.strip():
+        print_interactive_help()
+        return
+    try:
+        parts = shlex.split(rest)
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return
+    if not parts:
+        print_interactive_help()
+        return
+    head = parts[0].lower()
+    if head == "status":
+        ensure_runtime()
+        try:
+            print_json(_request("/core/runtime/info"))
+        except urllib.error.HTTPError as exc:
+            print(exc.read().decode("utf-8"), file=sys.stderr)
+        return
+    if head == "help":
+        parser.print_help()
+        return
+    try:
+        args = parser.parse_args(parts)
+    except SystemExit:
+        return
+    except argparse.ArgumentError as e:
+        print(e, file=sys.stderr)
+        return
+    code = dispatch(args)
+    if repl_state is not None:
+        cmd = getattr(args, "command", None)
+        if cmd == "login" and code == 0:
+            refresh_repl_agents(repl_state)
+        elif cmd == "restart" and code == 0:
+            refresh_repl_agents(repl_state)
+        elif cmd == "logout" and code == 0:
+            repl_state["agents"] = []
+            repl_state["agent_idx"] = 0
+            repl_state["bound_agent_id"] = ""
+            repl_state["conversation_id"] = None
+            repl_state["conversation_title"] = None
+
+
+def build_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
+    kwargs: dict[str, Any] = {"description": "Flops CLI (core-backed)"}
+    if sys.version_info >= (3, 9):
+        kwargs["exit_on_error"] = exit_on_error
+    parser = argparse.ArgumentParser(**kwargs)
     sub = parser.add_subparsers(dest="command", required=True)
 
     login = sub.add_parser("login", help="Login via python core")
     login.add_argument("--user-id", required=True)
     login.add_argument("--password", required=True)
-    login.add_argument("--server", default="http://flops.xenotech.studio/")
+    login.add_argument("--server", default=DEFAULT_SERVER_URL)
     login.add_argument("--device-name", default="FlopsDesktopCLI")
 
     sub.add_parser("logout", help="Clear local session")
+    sub.add_parser(
+        "restart",
+        help="Kill process(es) listening on the core TCP port and start runtime again (no core API)",
+    )
     sub.add_parser("session", help="Show current local session")
 
     model = sub.add_parser("model", help="Show current user's model config (requires login)")
@@ -273,14 +1403,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> int:
-    parser = build_parser()
-    args = parser.parse_args()
-
+def dispatch(args: argparse.Namespace) -> int:
     if args.command == "login":
         return run_login(args)
     if args.command == "logout":
         return run_logout()
+    if args.command == "restart":
+        return run_core_restart()
     if args.command == "session":
         return run_session()
     if args.command == "model":
@@ -289,8 +1418,179 @@ def main() -> int:
         return run_allowlist(args)
     if args.command == "chat":
         return run_chat(args)
-    parser.print_help()
     return 1
+
+
+def handle_interactive_line(
+    line: str, state: Dict[str, Any], parser: argparse.ArgumentParser
+) -> Optional[int]:
+    """处理一行输入；返回 0 表示退出 REPL，None 表示继续。"""
+    line = line.strip()
+    if not line:
+        return None
+    if line.startswith("/"):
+        low = line.lower()
+        if low in ("/exit", "/quit", "/q"):
+            return 0
+        if low in ("/help", "/?"):
+            print_interactive_help()
+            return None
+        if low in ("/agent", "/next", "/a"):
+            repl_notify_agent_cycle(state)
+            return None
+        if low in ("/history", "/hist"):
+            repl_load_and_print_conversation_history(state)
+            return None
+        if line == "/core" or line.startswith("/core "):
+            rest = line[5:].strip() if len(line) > 5 else ""
+            run_core_slash_line(rest, parser, state)
+            return None
+        print("未知指令。用 /core … 执行系统命令（例：/core status），/help 查看说明。", file=sys.stderr)
+        return None
+    run_chat_repl_line(line, state)
+    return None
+
+
+def _run_interactive_plain(state: Dict[str, Any], parser: argparse.ArgumentParser) -> int:
+    if not _HAS_PROMPT_TOOLKIT:
+        print(
+            "提示：安装 prompt_toolkit 后可使用 Tab 切换 agent：pip install -r python_cli/requirements.txt",
+            file=sys.stderr,
+        )
+    while True:
+        try:
+            line = input(repl_prompt_plain(state))
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        ex = handle_interactive_line(line, state, parser)
+        if ex == 0:
+            return 0
+
+
+def _run_interactive_pt(state: Dict[str, Any], parser: argparse.ArgumentParser) -> int:
+    assert Keys is not None
+    bindings = KeyBindings()
+
+    def _on_agent_hotkey(event: object) -> None:
+        repl_notify_agent_cycle(state)
+        event.app.invalidate()  # type: ignore[attr-defined]
+
+    # Tab 在多数终端里即 Keys.ControlI（"c-i"）；eager 以压过默认 menu-complete。
+    # 另绑 F2：部分 IDE/终端会拦截 Tab。
+    bindings.add(Keys.ControlI, eager=True)(_on_agent_hotkey)
+    bindings.add("f2", eager=True)(_on_agent_hotkey)
+
+    def _on_esc_open_conversation_list(event: object) -> None:
+        # 避免误触：仅当输入为空时打开列表（与多数「Esc 返回」习惯一致）。
+        from prompt_toolkit.application.run_in_terminal import run_in_terminal
+
+        buf = event.app.current_buffer  # type: ignore[attr-defined]
+        if buf.text:
+            return
+
+        # 不用 exit() 结束 prompt：在同一次 PromptSession 内用 run_in_terminal 跑列表，
+        # 返回后重绘 message（灰行 + To:），随会话更新。
+        # in_executor=True：回调若在主协程里同步执行，内层 Application.run() 会 asyncio.run()
+        # 与当前事件循环冲突；放到线程里则无嵌套 loop 问题。
+        def _pick() -> None:
+            run_repl_conversation_picker_pt(state)
+
+        run_in_terminal(_pick, in_executor=True)
+
+    bindings.add(Keys.Escape, eager=True)(_on_esc_open_conversation_list)
+
+    session = PromptSession(
+        key_bindings=bindings,
+        completer=None,
+        complete_while_typing=False,
+        erase_when_done=True,
+    )
+
+    def _invalidate_on_buffer_text_changed(_buf: object) -> None:
+        get_app().invalidate()
+
+    session.default_buffer.on_text_changed += _invalidate_on_buffer_text_changed
+
+    from prompt_toolkit.patch_stdout import patch_stdout
+
+    with patch_stdout():
+        while True:
+            try:
+                line = session.prompt(
+                    message=lambda: repl_pt_prompt_message_html(
+                        state, session.default_buffer.text
+                    )
+                )
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return 0
+
+            stripped = line.strip()
+            if not stripped:
+                continue
+
+            if stripped.startswith("/"):
+                ex = handle_interactive_line(line, state, parser)
+                if ex == 0:
+                    return 0
+                continue
+
+            if state.get("_repl_chat_busy"):
+                print("[repl] 上一条仍在回复中，请稍候再发送。", flush=True)
+                continue
+
+            prep = _repl_chat_prepare(stripped, state)
+            if prep is None:
+                continue
+
+            payload, dn = prep
+            _repl_print_transcript_user_turn(dn, stripped)
+            state["_repl_chat_busy"] = True
+
+            def _chat_worker() -> None:
+                try:
+                    _repl_chat_http_and_print(
+                        payload,
+                        dn,
+                        state,
+                        tty=sys.stdout.isatty(),
+                        stream_via_print=True,
+                        echo_user_plain=False,
+                    )
+                finally:
+                    state["_repl_chat_busy"] = False
+
+            threading.Thread(target=_chat_worker, daemon=True).start()
+
+
+def run_interactive() -> int:
+    """无参数：对话模式；普通行发聊天，`/core …` 为系统指令。"""
+    parser = build_parser(exit_on_error=False) if sys.version_info >= (3, 9) else build_parser()
+    state = default_repl_state()
+    if not _HAS_PROMPT_TOOLKIT:
+        print(
+            "Flops CLI — 对话模式。提示符为 To: <显示名> >；"
+            "多 agent 时可用 Tab 或 F2 切换（需 prompt_toolkit），亦可随时输入 /agent；"
+            "系统指令用 /core（如 /core status、/core restart）。/help 说明，/exit 退出。"
+        )
+    if not is_logged_in():
+        prompt_login_interactive(state)
+    refresh_repl_agents(state)
+    if _HAS_PROMPT_TOOLKIT:
+        print(
+            "Flops CLI — /help 说明；Esc 会话；/history 重载；Tab/F2·/agent 切 agent；/exit 退出。"
+        )
+        return _run_interactive_pt(state, parser)
+    return _run_interactive_plain(state, parser)
+
+
+def main() -> int:
+    if len(sys.argv) <= 1:
+        return run_interactive()
+    parser = build_parser()
+    args = parser.parse_args()
+    return dispatch(args)
 
 
 if __name__ == "__main__":

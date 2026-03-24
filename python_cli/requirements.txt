@@ -1,0 +1,2 @@
+# 可选：对话模式 Tab 切换 agent 需要
+prompt_toolkit>=3.0.0
