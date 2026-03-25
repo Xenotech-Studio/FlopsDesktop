@@ -58,7 +58,21 @@ if (process.platform === "win32") {
 } else {
   writeFile(
     path.join(binDir, commandName),
-    "#!/usr/bin/env bash\n\"$(dirname \"$0\")/flops-cli/flops-cli\" \"$@\"\n",
+    [
+      "#!/usr/bin/env bash",
+      "set -e",
+      "",
+      '# Resolve symlink so "flops" works from ~/.local/bin',
+      'SOURCE="${BASH_SOURCE[0]}"',
+      'while [ -h "$SOURCE" ]; do',
+      '  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"',
+      '  SOURCE="$(readlink "$SOURCE")"',
+      '  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"',
+      "done",
+      'DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"',
+      '"$DIR/flops-cli/flops-cli" "$@"',
+      "",
+    ].join("\n"),
     0o755,
   );
 }

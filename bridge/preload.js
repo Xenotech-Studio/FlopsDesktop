@@ -62,6 +62,7 @@ contextBridge.exposeInMainWorld("flopsCore", {
   readFile: (payload) => ipcRenderer.invoke("core:executor:readFile", payload),
   detectRunSummary: (payload) => ipcRenderer.invoke("core:executor:detectRunSummary", payload),
   getAppVersion: () => ipcRenderer.invoke("app:getVersion"),
+  openExternal: (url) => ipcRenderer.invoke("app:openExternal", url),
   checkForUpdates: () => ipcRenderer.invoke("app:checkForUpdates"),
   quitAndInstall: () => ipcRenderer.invoke("app:quitAndInstall"),
   getVersionHistory: () => ipcRenderer.invoke("app:getVersionHistory"),

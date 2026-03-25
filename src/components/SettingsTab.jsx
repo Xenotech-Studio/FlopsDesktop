@@ -76,7 +76,22 @@ export default function SettingsTab({
   onRefreshUsageSummary,
   initialAgentId,
   focusAgentsToken,
+  /** 当前登录使用的服务器根 URL，用于「命令行 CLI」页拉取 /api/cli/info */
+  serverBaseUrl = "",
 }) {
+  const handleOpenCliDownload = useCallback(async () => {
+    const url = "https://flops.xenotech.studio/download";
+    try {
+      if (coreApi?.openExternal) {
+        await coreApi.openExternal(url);
+        return;
+      }
+    } catch (_e) {}
+    try {
+      window.open(url, "_blank", "noopener,noreferrer");
+    } catch (_e) {}
+  }, [coreApi]);
+
   const [agentIds, setAgentIds] = useState([]);
   const [agentIdsLoading, setAgentIdsLoading] = useState(false);
   const [agentErr, setAgentErr] = useState("");
@@ -93,6 +108,10 @@ export default function SettingsTab({
   const [agentSaveLoading, setAgentSaveLoading] = useState(false);
   const [agentSaveOk, setAgentSaveOk] = useState(false);
   const [agentDraftBase, setAgentDraftBase] = useState(null);
+  const [cliInfo, setCliInfo] = useState(null);
+  const [cliInfoLoading, setCliInfoLoading] = useState(false);
+  const [cliInfoErr, setCliInfoErr] = useState(null);
+  const [cliCopyOk, setCliCopyOk] = useState(false);
   const [soulMax, setSoulMax] = useState(DEFAULT_SOUL_MAX);
   const [memoryLongMax, setMemoryLongMax] = useState(DEFAULT_MEMORY_LONG_MAX);
   const [memoryRecentMax, setMemoryRecentMax] = useState(DEFAULT_MEMORY_RECENT_MAX);
@@ -185,6 +204,31 @@ export default function SettingsTab({
     setAgentFileTab("memory-long");
   }, [activeSection, initialAgentId, focusAgentsToken]);
 
+  useEffect(() => {
+    if (activeSection !== "cli" || !String(serverBaseUrl || "").trim()) return;
+    let cancelled = false;
+    const base = String(serverBaseUrl).replace(/\/$/, "");
+    setCliInfoLoading(true);
+    setCliInfoErr(null);
+    (async () => {
+      try {
+        const res = await fetch(`${base}/api/cli/info`);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data?.detail || res.statusText || "加载失败");
+        }
+        if (!cancelled) setCliInfo(data);
+      } catch (e) {
+        if (!cancelled) setCliInfoErr(e?.message || String(e));
+      } finally {
+        if (!cancelled) setCliInfoLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSection, serverBaseUrl]);
+
   const saveAgentsMemory = useCallback(async () => {
     if (!selectedAgentId || !coreApi?.setAgentFile) return;
     setAgentSaveLoading(true);
@@ -268,6 +312,7 @@ export default function SettingsTab({
     { id: "general", label: "常规" },
     { id: "agents", label: "Agents" },
     { id: "usage", label: "用量统计" },
+    { id: "cli", label: "命令行 CLI" },
     { id: "updates", label: "应用更新" },
   ];
 
@@ -523,6 +568,18 @@ export default function SettingsTab({
                   {appIconCtlLoading ? "updating..." : ""}
                 </span>
               </div>
+              <div className="startup-toggle-row">
+                <span className="startup-toggle-label">命令行 CLI</span>
+                <button
+                  type="button"
+                  className="app-update-check-btn"
+                  onClick={handleOpenCliDownload}
+                  title="在系统默认浏览器打开下载页"
+                >
+                  安装 CLI
+                </button>
+                <span className="conversation-meta startup-toggle-status">打开下载页</span>
+              </div>
             </section>
           ) : null}
 
@@ -777,6 +834,60 @@ export default function SettingsTab({
                   errClassName="usage-stats-err"
                 />
               </div>
+            </section>
+          ) : null}
+
+          {activeSection === "cli" ? (
+            <section className="settings-section">
+              <h4 className="settings-section-title">命令行安装（Linux / macOS）</h4>
+              <p className="settings-section-desc">
+                以下命令连接当前账号使用的服务器（{String(serverBaseUrl || "").trim() || "—"}）。管理员需在 Web
+                后台发布对应平台的 headless 包后，在线安装脚本才能拉到压缩包。
+              </p>
+              {!String(serverBaseUrl || "").trim() ? (
+                <p className="settings-section-desc">请先登录以获取服务器地址。</p>
+              ) : null}
+              {cliInfoLoading ? <p className="settings-section-desc">加载中…</p> : null}
+              {cliInfoErr ? <p className="settings-soul-err">{cliInfoErr}</p> : null}
+              {cliInfo?.install_shell_one_liner ? (
+                <>
+                  <pre className="settings-cli-snippet">{cliInfo.install_shell_one_liner}</pre>
+                  <button
+                    type="button"
+                    className="app-update-check-btn"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(cliInfo.install_shell_one_liner);
+                        setCliCopyOk(true);
+                        setTimeout(() => setCliCopyOk(false), 2000);
+                      } catch {
+                        setCliCopyOk(false);
+                      }
+                    }}
+                  >
+                    {cliCopyOk ? "已复制" : "复制命令"}
+                  </button>
+                </>
+              ) : null}
+              {cliInfo?.note ? (
+                <p className="settings-section-desc" style={{ marginTop: "12px" }}>
+                  {cliInfo.note}
+                </p>
+              ) : null}
+              {Array.isArray(cliInfo?.published) && cliInfo.published.length > 0 ? (
+                <div style={{ marginTop: "12px" }}>
+                  <h4 className="settings-section-title" style={{ fontSize: "14px", marginBottom: "6px" }}>
+                    当前已发布的包
+                  </h4>
+                  <ul className="settings-section-desc" style={{ margin: 0, paddingLeft: "1.25rem" }}>
+                    {cliInfo.published.map((row) => (
+                      <li key={`${row.version}-${row.variant}`}>
+                        {row.variant} · v{row.version} · {row.archive_ext || "—"}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
             </section>
           ) : null}
 

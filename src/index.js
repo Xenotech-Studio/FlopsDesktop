@@ -2270,6 +2270,7 @@ function App() {
               onRefreshUsageSummary={loadUsageSummary}
               initialAgentId={settingsAgentsTargetAgentId}
               focusAgentsToken={settingsAgentsFocusToken}
+              serverBaseUrl={serverBaseUrl}
             />
                     ) : null}
                                   </div>

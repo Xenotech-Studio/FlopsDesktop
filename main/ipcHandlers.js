@@ -89,6 +89,13 @@ function registerIpcHandlers(opts) {
     if (typeof setLastOpenConversations === "function") setLastOpenConversations(list);
     return settings.writeOpenConversations(list);
   });
+
+  ipcMain.handle("app:openExternal", async (_event, url) => {
+    const s = typeof url === "string" ? url.trim() : "";
+    if (!s) return { ok: false, error: "url required" };
+    await shell.openExternal(s);
+    return { ok: true };
+  });
   ipcMain.handle("core:chat:listConversations", async () => requestRuntimeWithAutoStart("/core/chat/conversations"));
   ipcMain.handle("core:chat:getConversation", async (_event, conversationId) => {
     try {

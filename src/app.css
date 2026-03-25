@@ -305,6 +305,19 @@ input {
   padding: 20px 28px;
 }
 
+.settings-cli-snippet {
+  margin: 12px 0;
+  padding: 12px 14px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  border-radius: 8px;
+  background: #f3f4f6;
+  border: 1px solid #e5e7eb;
+}
+
 /* Agents：主栏不整体滚动，由下方编辑区承担纵向滚动（对齐 Web） */
 .settings-main--agents {
   overflow: hidden;
