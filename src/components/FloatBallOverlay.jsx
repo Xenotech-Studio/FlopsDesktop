@@ -39,7 +39,7 @@ export default function FloatBallOverlay() {
     };
   }, [deskPet]);
 
-  const onTap = useCallback(() => {
+  const onOpenMainDoubleTap = useCallback(() => {
     if (deskPet && typeof deskPet.openMain === "function") {
       deskPet.openMain().catch(() => {});
     }
@@ -58,8 +58,8 @@ export default function FloatBallOverlay() {
 
   return (
     <FloatBallShell
-      ariaLabel="打开 FlopsDesktop，拖动可移动"
-      onTap={onTap}
+      ariaLabel="双击打开 FlopsDesktop，拖动可移动"
+      onTap={onOpenMainDoubleTap}
       onMoveBy={onMoveBy}
     >
       {(interaction) => <VisualComponent interaction={interaction} />}

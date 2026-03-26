@@ -41,8 +41,12 @@ const IS_TRAY_STARTUP_MODE = process.argv.includes("--tray-startup");
 const TRAY_STARTUP_ARG = "--tray-startup";
 const RUNTIME_DOWN_QUIT_THRESHOLD = 8;
 
-/** 全局「新开对话」：各平台统一 Shift+Space（避免 Windows 上 Win+Space 与系统冲突；注册失败时见控制台） */
-const GLOBAL_QUICK_OPEN_ACCELERATOR = "Shift+Space";
+/**
+ * 全局「新开对话」：与渲染层 `app:quick-open-new-chat` 一致（欢迎页 + 聚焦居中输入）。
+ * - Shift+Space：各平台统一（避免 Windows 上 Win+Space 与系统冲突）
+ * - Control+Shift+G：即 Ctrl+Shift+G（macOS 为 Control 键，非 Command）
+ */
+const GLOBAL_QUICK_OPEN_ACCELERATORS = ["Shift+Space", "Control+Shift+G"];
 
 if (IS_TRAY_STARTUP_MODE && process.platform === "darwin") {
   try {
@@ -443,6 +447,16 @@ async function applyAppIconToWindowAndTray() {
   }
 }
 
+/** 将焦点交给主窗口内的网页（仅 BrowserWindow.focus 时，部分平台下 textarea.focus 不会生效） */
+function focusMainWindowWebContents() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const wc = mainWindow.webContents;
+  if (!wc || wc.isDestroyed() || typeof wc.focus !== "function") return;
+  try {
+    wc.focus();
+  } catch (_e) {}
+}
+
 function showMainWindow() {
   if (!mainWindow) {
     createWindow();
@@ -455,6 +469,7 @@ function showMainWindow() {
     mainWindow.show();
   }
   mainWindow.focus();
+  focusMainWindowWebContents();
 }
 
 function sendQuickOpenNewChatToRenderer() {
@@ -483,6 +498,7 @@ function quickOpenNewChatFromGlobalShortcut() {
     try {
       mainWindow.focus();
     } catch (_e) {}
+    focusMainWindowWebContents();
   }
   if (!(createdNew && process.platform === "win32")) {
     sendQuickOpenNewChatToRenderer();
@@ -490,15 +506,17 @@ function quickOpenNewChatFromGlobalShortcut() {
 }
 
 function registerGlobalQuickOpenShortcut() {
-  try {
-    const ok = globalShortcut.register(GLOBAL_QUICK_OPEN_ACCELERATOR, quickOpenNewChatFromGlobalShortcut);
-    if (!ok) {
-      console.warn(
-        `[FlopsDesktop] Global shortcut not registered: ${GLOBAL_QUICK_OPEN_ACCELERATOR} (may be reserved by the OS or in use)`,
-      );
+  for (const accelerator of GLOBAL_QUICK_OPEN_ACCELERATORS) {
+    try {
+      const ok = globalShortcut.register(accelerator, quickOpenNewChatFromGlobalShortcut);
+      if (!ok) {
+        console.warn(
+          `[FlopsDesktop] Global shortcut not registered: ${accelerator} (may be reserved by the OS or in use)`,
+        );
+      }
+    } catch (err) {
+      console.warn(`[FlopsDesktop] Global shortcut register error (${accelerator}):`, err?.message || err);
     }
-  } catch (err) {
-    console.warn("[FlopsDesktop] Global shortcut register error:", err?.message || err);
   }
 }
 
@@ -646,6 +664,7 @@ function createWindow(options = {}) {
       try {
         mainWindow.focus();
       } catch (_e) {}
+      focusMainWindowWebContents();
       /**
        * 下一事件循环再发 IPC：窗口已 show，Compositor 标记可见；避免欢迎页 CSS 动画在隐藏文档上跑完。
        * 冷启动发 replay-welcome-entrance；若本次窗口来自全局快捷键创建，则只发 quick-open-new-chat（避免双次 tick）。

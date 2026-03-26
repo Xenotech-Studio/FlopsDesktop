@@ -97,7 +97,7 @@ contextBridge.exposeInMainWorld("flopsCore", {
     ipcRenderer.on("app:update-error", handler);
     return () => ipcRenderer.removeListener("app:update-error", handler);
   },
-  /** 全局快捷键：聚焦窗口并回到欢迎页（居中输入，不预建对话）（由主进程发送） */
+  /** 全局快捷键（Shift+Space 或 Ctrl+Shift+G）：聚焦窗口并回到欢迎页（居中输入，不预建对话）（由主进程发送） */
   onQuickOpenNewChat: (cb) => {
     const handler = () => cb();
     ipcRenderer.on("app:quick-open-new-chat", handler);

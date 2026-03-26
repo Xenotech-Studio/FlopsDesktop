@@ -191,7 +191,19 @@ export default function ChatTab({
     const tick = welcomeComposerFocusTick;
     if (tick <= lastAppliedWelcomeFocusTickRef.current) return;
     lastAppliedWelcomeFocusTickRef.current = tick;
-    el.focus({ preventScroll: true });
+    const focusComposer = () => {
+      const t = emptyComposerTextareaRef.current;
+      if (!t || t.disabled) return;
+      t.focus({ preventScroll: true });
+    };
+    focusComposer();
+    /* 全局快捷键唤起时，部分 Electron/系统组合下仅 layout 阶段 focus 会被吞；下一任务与入场动画稍后各补一次 */
+    const t0 = window.setTimeout(focusComposer, 0);
+    const t1 = window.setTimeout(focusComposer, 280);
+    return () => {
+      window.clearTimeout(t0);
+      window.clearTimeout(t1);
+    };
   }, [welcomeComposerFocusTick, conversationList.length, historyDropdownOpen]);
 
   /**
