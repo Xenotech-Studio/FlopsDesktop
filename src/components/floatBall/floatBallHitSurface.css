@@ -1,0 +1,49 @@
+/* FloatBallShell 根节点：纯交互命中区，不带具体视觉约束。 */
+
+.float-ball-hit {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  box-sizing: border-box;
+  border-radius: 0;
+  overflow: visible;
+  cursor: grab;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  touch-action: none;
+  isolation: isolate;
+  background: transparent;
+  transition: box-shadow 0.22s ease, filter 0.22s ease;
+}
+
+/* 默认壳层仅保留轻反馈。 */
+.float-ball-hit:hover {
+  filter: brightness(1.02);
+}
+
+.float-ball-hit:active {
+  cursor: grabbing;
+  filter: brightness(0.98);
+}
+
+.float-ball-hit:focus-visible {
+  outline: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .float-ball-hit {
+    transition: none;
+  }
+
+  .float-ball-hit:hover,
+  .float-ball-hit:active {
+    filter: none;
+  }
+
+  .float-ball-hit:focus-visible {
+    filter: none;
+  }
+}

@@ -115,5 +115,16 @@ contextBridge.exposeInMainWorld("flopsCore", {
     }
     return () => replayWelcomeEntranceListeners.delete(fn);
   },
+  /** 桌宠：仅主进程 + 本地设置，不经 Runtime Core HTTP */
+  deskPet: {
+    getSettings: () => ipcRenderer.invoke("app:deskPet:getSettings"),
+    setFloatBallSize: (payload) => ipcRenderer.invoke("app:deskPet:setFloatBallSize", payload),
+    setStyle: (payload) => ipcRenderer.invoke("app:deskPet:setStyle", payload),
+    moveBy: (payload) => ipcRenderer.invoke("app:deskPet:moveBy", payload),
+    openMain: () => ipcRenderer.invoke("app:deskPet:openMain"),
+    getState: () => ipcRenderer.invoke("app:deskPet:getState"),
+    setEnabled: (payload) => ipcRenderer.invoke("app:deskPet:setEnabled", payload),
+    reload: () => ipcRenderer.invoke("app:deskPet:reload"),
+  },
 });
 

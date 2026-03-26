@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, RefreshCw } from "lucide-react";
 import { ALLOWLIST_PROVIDER_ORDER } from "../constants.js";
 import {
@@ -116,6 +116,48 @@ export default function SettingsTab({
   const [memoryLongMax, setMemoryLongMax] = useState(DEFAULT_MEMORY_LONG_MAX);
   const [memoryRecentMax, setMemoryRecentMax] = useState(DEFAULT_MEMORY_RECENT_MAX);
   const [memoryDayMax, setMemoryDayMax] = useState(DEFAULT_MEMORY_DAY_MAX);
+
+  const [deskPetEnabled, setDeskPetEnabled] = useState(false);
+  const [deskPetSize, setDeskPetSize] = useState(60);
+  const [deskPetMin, setDeskPetMin] = useState(40);
+  const [deskPetMax, setDeskPetMax] = useState(100);
+  const [deskPetDefault, setDeskPetDefault] = useState(60);
+  const [deskPetStyle, setDeskPetStyle] = useState("orb");
+  const [deskPetStyleOptions, setDeskPetStyleOptions] = useState([{ id: "orb", label: "Orb（默认）" }]);
+  const [deskPetLoaded, setDeskPetLoaded] = useState(false);
+  const [deskPetBusy, setDeskPetBusy] = useState(false);
+  const [deskPetErr, setDeskPetErr] = useState("");
+  const deskPetLoadCancelRef = useRef(false);
+  const deskPetSizeDebounceRef = useRef(null);
+
+  const applyDeskPetSettings = useCallback((r) => {
+    const min = Number(r?.floatBallSizeMin) || 40;
+    const max = Number(r?.floatBallSizeMax) || 100;
+    const def = Number(r?.floatBallSizeDefault) || 60;
+    const styleId =
+      typeof r?.floatBallStyle === "string" && r.floatBallStyle.trim() ? r.floatBallStyle.trim() : "orb";
+    const options = Array.isArray(r?.floatBallStyleOptions)
+      ? r.floatBallStyleOptions
+          .map((opt) => ({
+            id: typeof opt?.id === "string" ? opt.id.trim() : "",
+            label: typeof opt?.label === "string" ? opt.label.trim() : "",
+          }))
+          .filter((opt) => opt.id)
+      : [];
+    const sizeRaw =
+      r?.floatBallSize != null && Number.isFinite(r.floatBallSize)
+        ? Number(r.floatBallSize)
+        : Number(r?.floatBallSizeDefault) || def;
+    const size = Math.max(min, Math.min(max, Math.round(sizeRaw)));
+
+    setDeskPetEnabled(Boolean(r?.floatBallEnabled));
+    setDeskPetMin(min);
+    setDeskPetMax(max);
+    setDeskPetDefault(def);
+    setDeskPetStyle(styleId);
+    setDeskPetStyleOptions(options.length > 0 ? options : [{ id: "orb", label: "Orb（默认）" }]);
+    setDeskPetSize(size);
+  }, []);
 
   const memoryDayCandidates = useMemo(() => {
     const out = [];
@@ -307,9 +349,42 @@ export default function SettingsTab({
     [coreApi, selectedAgentId, memoryDayDate],
   );
 
+  useEffect(() => {
+    return () => {
+      if (deskPetSizeDebounceRef.current) clearTimeout(deskPetSizeDebounceRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (activeSection !== "deskPet") {
+      deskPetLoadCancelRef.current = true;
+      return;
+    }
+    if (!coreApi?.deskPet?.getSettings) return;
+    deskPetLoadCancelRef.current = false;
+    setDeskPetErr("");
+    (async () => {
+      try {
+        const r = await coreApi.deskPet.getSettings();
+        if (deskPetLoadCancelRef.current) return;
+        applyDeskPetSettings(r);
+        setDeskPetLoaded(true);
+      } catch (e) {
+        if (!deskPetLoadCancelRef.current) {
+          setDeskPetErr(e?.message || String(e));
+          setDeskPetLoaded(false);
+        }
+      }
+    })();
+    return () => {
+      deskPetLoadCancelRef.current = true;
+    };
+  }, [activeSection, applyDeskPetSettings, coreApi]);
+
   const sections = [
     { id: "models", label: "模型" },
     { id: "general", label: "常规" },
+    { id: "deskPet", label: "桌宠" },
     { id: "agents", label: "Agents" },
     { id: "usage", label: "用量统计" },
     { id: "cli", label: "命令行 CLI" },
@@ -579,6 +654,153 @@ export default function SettingsTab({
                   安装 CLI
                 </button>
                 <span className="conversation-meta startup-toggle-status">打开下载页</span>
+              </div>
+            </section>
+          ) : null}
+
+          {activeSection === "deskPet" ? (
+            <section className="settings-section">
+              <h4 className="settings-section-title">桌宠</h4>
+              <p className="settings-section-desc">
+                桌面悬浮光球。也可在系统托盘菜单中开关、重新加载。
+              </p>
+              {deskPetErr ? <p className="error-message settings-error">{deskPetErr}</p> : null}
+              <div className="startup-toggle-row">
+                <span className="startup-toggle-label">显示桌面悬浮球</span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={deskPetEnabled}
+                  disabled={deskPetBusy || !deskPetLoaded || !coreApi?.deskPet?.setEnabled}
+                  onClick={async () => {
+                    if (!coreApi?.deskPet?.setEnabled || deskPetBusy) return;
+                    setDeskPetBusy(true);
+                    setDeskPetErr("");
+                    try {
+                      const next = !deskPetEnabled;
+                      await coreApi.deskPet.setEnabled({ enabled: next });
+                      setDeskPetEnabled(next);
+                    } catch (e) {
+                      setDeskPetErr(e?.message || String(e));
+                    } finally {
+                      setDeskPetBusy(false);
+                    }
+                  }}
+                  className={`startup-toggle${deskPetEnabled ? " is-on" : ""}`}
+                  title={deskPetEnabled ? "点击关闭悬浮球" : "点击显示悬浮球"}
+                >
+                  <span className="startup-toggle-thumb" />
+                </button>
+                <span className="conversation-meta startup-toggle-status">
+                  {!deskPetLoaded
+                    ? "加载中…"
+                    : deskPetBusy
+                      ? "处理中…"
+                      : deskPetEnabled
+                        ? "已开启"
+                        : "已关闭"}
+                </span>
+              </div>
+              <div className="startup-toggle-row" style={{ marginTop: 12 }}>
+                <span className="startup-toggle-label">桌宠样式</span>
+                <select
+                  className="app-icon-select"
+                  value={deskPetStyle}
+                  disabled={deskPetBusy || !deskPetLoaded || !coreApi?.deskPet?.setStyle || deskPetStyleOptions.length === 0}
+                  onChange={async (e) => {
+                    const next = String(e.target.value || "").trim();
+                    if (!next || next === deskPetStyle || !coreApi?.deskPet?.setStyle) return;
+                    setDeskPetBusy(true);
+                    setDeskPetErr("");
+                    try {
+                      await coreApi.deskPet.setStyle({ floatBallStyle: next });
+                      if (coreApi?.deskPet?.getSettings) {
+                        const r = await coreApi.deskPet.getSettings();
+                        applyDeskPetSettings(r);
+                      } else {
+                        setDeskPetStyle(next);
+                      }
+                    } catch (err) {
+                      setDeskPetErr(err?.message || String(err));
+                    } finally {
+                      setDeskPetBusy(false);
+                    }
+                  }}
+                  title="切换桌宠视觉样式"
+                >
+                  {deskPetStyleOptions.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label || opt.id}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div style={{ marginTop: 18 }}>
+                <div
+                  className="startup-toggle-row"
+                  style={{ alignItems: "center", flexWrap: "wrap", rowGap: 8, columnGap: 12 }}
+                >
+                  <span className="startup-toggle-label">桌宠尺寸</span>
+                  <button
+                    type="button"
+                    disabled={
+                      deskPetBusy || !deskPetLoaded || !coreApi?.deskPet?.setFloatBallSize || deskPetSize === deskPetDefault
+                    }
+                    onClick={async () => {
+                      if (!coreApi?.deskPet?.setFloatBallSize) return;
+                      setDeskPetSize(deskPetDefault);
+                      setDeskPetBusy(true);
+                      setDeskPetErr("");
+                      try {
+                        await coreApi.deskPet.setFloatBallSize({ floatBallSize: deskPetDefault });
+                      } catch (e) {
+                        setDeskPetErr(e?.message || String(e));
+                      } finally {
+                        setDeskPetBusy(false);
+                      }
+                    }}
+                    style={{
+                      border: "none",
+                      background: "transparent",
+                      cursor: deskPetBusy ? "not-allowed" : "pointer",
+                      color: "#6366f1",
+                      textDecoration: "underline",
+                      padding: 0,
+                      font: "inherit",
+                    }}
+                  >
+                    恢复默认（{deskPetDefault}px）
+                  </button>
+                </div>
+                <input
+                  type="range"
+                  min={deskPetMin}
+                  max={deskPetMax}
+                  step={1}
+                  value={deskPetSize}
+                  disabled={deskPetBusy || !deskPetLoaded || !coreApi?.deskPet?.setFloatBallSize}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    if (!Number.isFinite(v)) return;
+                    setDeskPetSize(v);
+                    if (deskPetSizeDebounceRef.current) clearTimeout(deskPetSizeDebounceRef.current);
+                    deskPetSizeDebounceRef.current = setTimeout(async () => {
+                      deskPetSizeDebounceRef.current = null;
+                      if (!coreApi?.deskPet?.setFloatBallSize) return;
+                      try {
+                        await coreApi.deskPet.setFloatBallSize({ floatBallSize: v });
+                        setDeskPetErr("");
+                      } catch (err) {
+                        setDeskPetErr(err?.message || String(err));
+                      }
+                    }, 450);
+                  }}
+                  style={{ width: "100%", maxWidth: 360, marginTop: 10, display: "block" }}
+                  aria-label="悬浮球边长"
+                />
+                <p className="settings-section-desc" style={{ marginTop: 10 }}>
+                  小 ↔ 大（滑动后自动应用）。
+                </p>
               </div>
             </section>
           ) : null}

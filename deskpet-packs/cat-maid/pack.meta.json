@@ -1,0 +1,9 @@
+{
+  "id": "cat-maid",
+  "label": "猫娘（趴趴）",
+  "size": {
+    "min": 60,
+    "max": 200,
+    "default": 80
+  }
+}

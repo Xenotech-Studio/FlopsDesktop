@@ -1,0 +1,34 @@
+.float-catmaid-wrap {
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.float-catmaid-image {
+  --catmaid-scale: 1;
+  --catmaid-flip: 1;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  user-select: none;
+  -webkit-user-drag: none;
+  transition: transform 120ms ease;
+  transform-origin: center center;
+  transform: scaleX(var(--catmaid-flip)) scale(var(--catmaid-scale));
+}
+
+.float-catmaid-wrap[data-mode="hover"] .float-catmaid-image {
+  --catmaid-scale: 1.02;
+}
+
+.float-catmaid-wrap[data-mode="dragging"] .float-catmaid-image {
+  --catmaid-scale: 1.04;
+}
+
+.float-catmaid-wrap[data-mirrored="1"] .float-catmaid-image {
+  --catmaid-flip: -1;
+}

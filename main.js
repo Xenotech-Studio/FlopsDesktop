@@ -20,6 +20,7 @@ const cliInstall = require("./main/cliInstall");
 const launchAgent = require("./main/launchAgent");
 const runtime = require("./main/runtime");
 const { registerIpcHandlers } = require("./main/ipcHandlers");
+const floatBall = require("./main/floatBall");
 
 const DEFAULT_SERVER_URL = "http://flops.xenotech.studio";
 const _updateBase = (process.env.FLOPS_SERVER_URL || DEFAULT_SERVER_URL).replace(/\/$/, "");
@@ -72,7 +73,7 @@ function getMainWindow() {
 function hideAllWindowsToBackground() {
   const windows = BrowserWindow.getAllWindows();
   for (const win of windows) {
-    if (!win.isDestroyed()) {
+    if (!win.isDestroyed() && !floatBall.isFloatBallWindow(win)) {
       win.hide();
     }
   }
@@ -510,10 +511,26 @@ function destroyTray() {
 }
 
 function rebuildTrayMenu(isRuntimeRunning) {
+  const floatBallOn = settings.readWindowCloseSetting().floatBallEnabled === true;
   trayMenu = Menu.buildFromTemplate([
     {
       label: "Open FlopsDesktop",
       click: () => showMainWindow(),
+    },
+    {
+      label: "显示悬浮球",
+      type: "checkbox",
+      checked: floatBallOn,
+      click: (item) => {
+        floatBall.setEnabled(Boolean(item.checked));
+      },
+    },
+    {
+      label: "重新加载悬浮球",
+      enabled: floatBallOn,
+      click: () => {
+        floatBall.reloadFloatBallWindow();
+      },
     },
     { type: "separator" },
     {
@@ -748,6 +765,16 @@ app.whenReady().then(async () => {
     }
   }
 
+  floatBall.configure({
+    app,
+    appRoot: __dirname,
+    fs,
+    settings,
+    getSelectedIconPath,
+    showMainWindow,
+    onTrayMenuStale: refreshRuntimeIndicator,
+  });
+
   if (IS_TRAY_STARTUP_MODE) {
     await runtime.ensureServiceProcess();
     await refreshRuntimeIndicator();
@@ -772,8 +799,10 @@ app.whenReady().then(async () => {
       updateBaseUrl: _updateBase,
       shell,
     });
+    floatBall.registerIpcHandlers(ipcMain);
     setupMainMenu();
     registerGlobalQuickOpenShortcut();
+    floatBall.showIfEnabled();
     return;
   }
 
@@ -801,8 +830,10 @@ app.whenReady().then(async () => {
     updateBaseUrl: _updateBase,
     shell,
   });
+  floatBall.registerIpcHandlers(ipcMain);
   setupMainMenu();
   createWindow();
+  floatBall.showIfEnabled();
   setupAutoUpdater();
   registerGlobalQuickOpenShortcut();
 });
@@ -819,6 +850,7 @@ app.on("before-quit", (event) => {
     return;
   }
   isQuitting = true;
+  floatBall.destroyFloatBallWindow();
   runtime.stopRuntimeStatusMonitor();
   destroyTray();
 });

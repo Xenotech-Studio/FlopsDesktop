@@ -8,6 +8,7 @@ import { normalizeUsageCurrencyMode } from "./constants/pricingDisplay.js";
 import { compareVersions } from "./utils/version.js";
 import { mergeToolResultChunk } from "./utils/toolResultPatch.js";
 import LoginForm from "./components/LoginForm.jsx";
+import FloatBallOverlay from "./components/FloatBallOverlay.jsx";
 import WelcomeDialog from "./components/WelcomeDialog.jsx";
 import ExecuterTab from "./components/ExecuterTab.jsx";
 import SettingsTab from "./components/SettingsTab.jsx";
@@ -2289,5 +2290,14 @@ function App() {
   );
 }
 
+const floatBallHash = (() => {
+  try {
+    const raw = String(window.location.hash || "").replace(/^#/, "");
+    return raw === "float-ball" || raw === "/float-ball";
+  } catch (_e) {
+    return false;
+  }
+})();
+
 const root = createRoot(document.getElementById("root"));
-root.render(<App />);
+root.render(floatBallHash ? <FloatBallOverlay /> : <App />);
