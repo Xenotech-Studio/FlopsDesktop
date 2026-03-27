@@ -1,3 +1,4 @@
+const fs = require("fs");
 const path = require("path");
 const { BrowserWindow, screen } = require("electron");
 const { computeQuickChatWindowPlacement } = require("./deskPetQuickChatGeometry");
@@ -21,6 +22,8 @@ const DESK_PET_STYLE_OPTIONS = [
   { id: "orb", label: "Orb（默认）" },
   { id: "cat-maid", label: "猫娘（趴趴）" },
 ];
+/** 首次落位、无保存坐标时相对工作区右下角的边距（与 defaultBounds 一致） */
+const FLOAT_BALL_WORK_MARGIN = 16;
 
 let floatBallWindow = null;
 let moveSaveTimer = null;
@@ -33,7 +36,275 @@ const QUICK_CHAT_EXPAND_EXTRA = 360;
 const QUICK_CHAT_PANEL_W = 280;
 const QUICK_CHAT_GAP = 10;
 
+/** 快捷对话窗每次从 hide 到 show 时通知渲染层（用于重置仅内存中的 UI 状态，如焦点环） */
+function notifyDeskPetQuickChatShown(wc) {
+  if (!wc || wc.isDestroyed()) return;
+  try {
+    wc.send("app:deskPet:quick-chat-shown");
+  } catch (_e) {}
+}
+
 let ctx = null;
+
+/**
+ * 与 appRoot 无关：相对本文件解析，避免 __dirname（main.js）与 deskpet-packs 相对关系不一致时读不到。
+ * 打包后一般为 app.asar/main/floatBall.js → ../deskpet-packs（与 package.json files 一致）。
+ */
+function readDeskPetPackMeta(styleId) {
+  if (!styleId || typeof styleId !== "string") return null;
+  try {
+    const rel = path.join(__dirname, "..", "deskpet-packs", styleId, "pack.meta.json");
+    if (fs.existsSync(rel)) {
+      return JSON.parse(fs.readFileSync(rel, "utf8"));
+    }
+    if (ctx && ctx.appRoot) {
+      const fromRoot = path.join(ctx.appRoot, "deskpet-packs", styleId, "pack.meta.json");
+      if (fs.existsSync(fromRoot)) {
+        return JSON.parse(fs.readFileSync(fromRoot, "utf8"));
+      }
+    }
+  } catch (_e) {
+    return null;
+  }
+  return null;
+}
+
+function normalizePackAlignInset(raw) {
+  if (!raw || typeof raw !== "object") {
+    return { top: 0, right: 0, bottom: 0, left: 0 };
+  }
+  const top = Number(raw.top);
+  const right = Number(raw.right);
+  const bottom = Number(raw.bottom);
+  const left = Number(raw.left);
+  return {
+    top: Number.isFinite(top) ? top : 0,
+    right: Number.isFinite(right) ? right : 0,
+    bottom: Number.isFinite(bottom) ? bottom : 0,
+    left: Number.isFinite(left) ? left : 0,
+  };
+}
+
+/** 与 alignInset 相同参考边长（size.default）→ 乘 scale 得屏幕 px，供快捷对话几何使用 */
+function scaledPackFourEdges(raw, scale) {
+  const e = normalizePackAlignInset(raw);
+  const sc = Number(scale);
+  const k = Number.isFinite(sc) && sc > 0 ? sc : 1;
+  return {
+    top: e.top * k,
+    right: e.right * k,
+    bottom: e.bottom * k,
+    left: e.left * k,
+  };
+}
+
+function packAlignRefDefaultFromMeta(meta) {
+  const d = meta && meta.size && meta.size.default;
+  const n = Number(d);
+  return Number.isFinite(n) && n > 0 ? n : 60;
+}
+
+/**
+ * pack.meta.alignAnchor：显式指定 alignInset 作用在视觉球体的哪两条边。
+ * 未写时：快捷对话布局里根据球窗 getBounds 相对工作区取 **最近边**（与几何模块 zone 判定一致）。
+ */
+function normalizeAlignAnchor(raw) {
+  const def = { horizontal: "right", vertical: "bottom" };
+  if (raw == null) return { ...def };
+  if (typeof raw === "string") {
+    const s = raw
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, "")
+      .replace(/-/g, "");
+    const corners = {
+      bottomright: { horizontal: "right", vertical: "bottom" },
+      bottomleft: { horizontal: "left", vertical: "bottom" },
+      topright: { horizontal: "right", vertical: "top" },
+      topleft: { horizontal: "left", vertical: "top" },
+    };
+    if (corners[s]) return { ...corners[s] };
+    return { ...def };
+  }
+  if (typeof raw !== "object") return { ...def };
+  const pickH = (v) => {
+    const x = String(v == null ? "" : v)
+      .trim()
+      .toLowerCase();
+    if (x === "none") return null;
+    if (x === "left" || x === "right") return x;
+    return def.horizontal;
+  };
+  const pickV = (v) => {
+    const x = String(v == null ? "" : v)
+      .trim()
+      .toLowerCase();
+    if (x === "none") return null;
+    if (x === "top" || x === "bottom") return x;
+    return def.vertical;
+  };
+  const hasH = Object.prototype.hasOwnProperty.call(raw, "horizontal");
+  const hasV = Object.prototype.hasOwnProperty.call(raw, "vertical");
+  return {
+    horizontal: hasH ? pickH(raw.horizontal) : def.horizontal,
+    vertical: hasV ? pickV(raw.vertical) : def.vertical,
+  };
+}
+
+function hasExplicitPackAlignAnchor(meta) {
+  if (!meta || typeof meta !== "object") return false;
+  if (!Object.prototype.hasOwnProperty.call(meta, "alignAnchor")) return false;
+  const a = meta.alignAnchor;
+  if (a == null) return false;
+  if (typeof a === "string" && !a.trim()) return false;
+  return true;
+}
+
+function inferAlignAnchorFromNearestWorkEdges(wa, winX, winY, winW, winH) {
+  const cx = winX + winW / 2;
+  const cy = winY + winH / 2;
+  const distLeft = cx - wa.x;
+  const distRight = wa.x + wa.width - cx;
+  const distTop = cy - wa.y;
+  const distBottom = wa.y + wa.height - cy;
+  return {
+    horizontal: distRight <= distLeft ? "right" : "left",
+    vertical: distBottom <= distTop ? "bottom" : "top",
+  };
+}
+
+function readPackAlignParts(style) {
+  const id = normalizeBallStyle(style);
+  const meta = readDeskPetPackMeta(id);
+  if (!meta) return null;
+  const ins = normalizePackAlignInset(meta.alignInset);
+  const ref = packAlignRefDefaultFromMeta(meta);
+  return { meta, ins, ref };
+}
+
+/**
+ * 快捷对话窗跟贴用：在球窗 getBounds 基础上，按 pack.meta.alignInset（相对 size.default，按窗宽缩放）
+ * 与最近工作区边（或显式 alignAnchor）收缩出「视觉球体」屏幕矩形。
+ */
+function computeVisualBallScreenRect(style, wb) {
+  const parts = readPackAlignParts(style);
+  const vl = wb.x;
+  const vt = wb.y;
+  const vr = wb.x + wb.width;
+  const vb = wb.y + wb.height;
+  if (!parts) return { left: vl, top: vt, right: vr, bottom: vb };
+  const { meta, ins, ref } = parts;
+  const sz = Math.max(1, Math.round(wb.width) || 1);
+  const scale = sz / Math.max(1, ref);
+  let wa;
+  try {
+    const d = screen.getDisplayNearestPoint({
+      x: Math.round(wb.x + wb.width / 2),
+      y: Math.round(wb.y + wb.height / 2),
+    });
+    wa = d.workArea || d.bounds;
+  } catch (_e) {
+    wa = screen.getPrimaryDisplay().workArea;
+  }
+  const anchor = hasExplicitPackAlignAnchor(meta)
+    ? normalizeAlignAnchor(meta.alignAnchor)
+    : inferAlignAnchorFromNearestWorkEdges(wa, wb.x, wb.y, wb.width, wb.height);
+  let l = vl;
+  let t = vt;
+  let r = vr;
+  let b = vb;
+  if (anchor.horizontal === "right") r -= ins.right * scale;
+  else if (anchor.horizontal === "left") l += ins.left * scale;
+  if (anchor.vertical === "bottom") b -= ins.bottom * scale;
+  else if (anchor.vertical === "top") t += ins.top * scale;
+  if (r < l) r = l;
+  if (b < t) b = t;
+  return { left: l, top: t, right: r, bottom: b };
+}
+
+function workAreaDefaultSeedTL(ballSizePx) {
+  const wa = screen.getPrimaryDisplay().workArea;
+  const sz = Math.max(1, Math.round(Number(ballSizePx)) || 1);
+  return {
+    x: wa.x + wa.width - sz - FLOAT_BALL_WORK_MARGIN,
+    y: wa.y + wa.height - sz - FLOAT_BALL_WORK_MARGIN,
+  };
+}
+
+/** 球窗仅用 settings 里的坐标（不含 alignInset）；alignInset 只影响快捷对话窗布局 */
+function syncFloatBallWindowFromStoredPosition() {
+  if (!ctx || !floatBallWindow || floatBallWindow.isDestroyed()) return;
+  const b = floatBallWindow.getBounds();
+  const sz = Math.max(1, b.width);
+  const cfg = readCfg();
+  const { x: rawX, y: rawY } = workAreaDefaultSeedTL(sz);
+  const x = cfg.x !== null ? cfg.x : rawX;
+  const y = cfg.y !== null ? cfg.y : rawY;
+  try {
+    floatBallWindow.setPosition(Math.round(x), Math.round(y));
+  } catch (_e) {}
+  repositionDeskPetQuickChatIfOpen();
+}
+
+/**
+ * 识别「关窗口 / 退出应用」类快捷键（与主窗口菜单 Close、Quit 常用组合对齐）。
+ * - 悬浮球窗：转交主窗口处理。
+ * - 快捷对话窗：仅收起对话层，不退出应用、不转主窗口。
+ */
+function isCloseWindowChord(input) {
+  const w = input.code === "KeyW" || String(input.key || "").toLowerCase() === "w";
+  if (w) {
+    if (process.platform === "darwin") {
+      return Boolean(input.meta && !input.control && !input.alt);
+    }
+    return Boolean(
+      (input.meta && !input.control && !input.alt) || (input.control && !input.meta && !input.alt),
+    );
+  }
+  if (process.platform === "win32" || process.platform === "linux") {
+    if (input.alt && !input.meta && input.code === "F4") return true;
+  }
+  return false;
+}
+
+function isQuitApplicationChord(input) {
+  const q = input.code === "KeyQ" || String(input.key || "").toLowerCase() === "q";
+  if (!q) return false;
+  if (process.platform === "darwin") {
+    return Boolean(input.meta && !input.control && !input.alt);
+  }
+  return Boolean(input.control && !input.meta && !input.alt);
+}
+
+function attachDeskPetCloseShortcutForward(wc) {
+  if (!wc || typeof wc.on !== "function") return;
+  wc.on("before-input-event", (event, input) => {
+    if (!ctx || typeof ctx.forwardCloseShortcutFromDeskPetToMain !== "function") return;
+    if (wc.isDestroyed()) return;
+    if (input.isAutoRepeat || input.type !== "keyDown") return;
+    if (isQuitApplicationChord(input)) {
+      event.preventDefault();
+      ctx.forwardCloseShortcutFromDeskPetToMain("quitApplication");
+      return;
+    }
+    if (isCloseWindowChord(input)) {
+      event.preventDefault();
+      ctx.forwardCloseShortcutFromDeskPetToMain("closeWindow");
+    }
+  });
+}
+
+/** 快捷对话浮层：W/Q / Alt+F4 等只收起输入层，不关桌宠球、不转主窗口 */
+function attachDeskPetQuickChatDismissOnly(wc) {
+  if (!wc || typeof wc.on !== "function") return;
+  wc.on("before-input-event", (event, input) => {
+    if (wc.isDestroyed()) return;
+    if (input.isAutoRepeat || input.type !== "keyDown") return;
+    if (!isQuitApplicationChord(input) && !isCloseWindowChord(input)) return;
+    event.preventDefault();
+    hideDeskPetQuickChat();
+  });
+}
 
 function isFloatBallWindow(win) {
   return Boolean(win && win === floatBallWindow);
@@ -50,11 +321,23 @@ function isDeskPetFloatingFamilyWindow(win) {
 function applyDeskPetQuickChatBounds() {
   if (!floatBallWindow || floatBallWindow.isDestroyed()) return;
   if (!deskPetQuickChatWindow || deskPetQuickChatWindow.isDestroyed()) return;
+  if (!ctx) return;
   const wb = floatBallWindow.getBounds();
   const sz = getBallSizePx();
+  const style = normalizeBallStyle(ctx.settings.readWindowCloseSetting().floatBallStyle);
+  const ballVisualRect = computeVisualBallScreenRect(style, wb);
+  const parts = readPackAlignParts(style);
+  const ref = parts?.ref ?? 60;
+  const meta = parts?.meta;
+  const k = sz / Math.max(1, ref);
+  const quickChatWorkEdgeInsetPx = scaledPackFourEdges(meta?.quickChatWorkEdgeOffset, k);
+  const quickChatBallGapInsetPx = scaledPackFourEdges(meta?.quickChatBallGapOffset, k);
   const { rect, layout } = computeQuickChatWindowPlacement({
     ballWindowBounds: wb,
     ballSize: sz,
+    ballVisualRect,
+    quickChatWorkEdgeInsetPx,
+    quickChatBallGapInsetPx,
     expandExtra: quickChatExpandExtraPx,
     panelWidth: QUICK_CHAT_PANEL_W,
     panelGap: QUICK_CHAT_GAP,
@@ -110,6 +393,7 @@ function ensureDeskPetQuickChatWindow() {
     },
   });
   deskPetQuickChatWindow = quick;
+  attachDeskPetQuickChatDismissOnly(quick.webContents);
   try {
     if (process.platform === "darwin") {
       quick.setAlwaysOnTop(true, "floating");
@@ -131,6 +415,7 @@ function ensureDeskPetQuickChatWindow() {
     try {
       deskPetQuickChatWindow.show();
     } catch (_e) {}
+    notifyDeskPetQuickChatShown(deskPetQuickChatWindow.webContents);
     try {
       deskPetQuickChatWindow.focus();
     } catch (_e) {}
@@ -158,6 +443,7 @@ function showDeskPetQuickChat() {
   try {
     w.show();
   } catch (_e) {}
+  notifyDeskPetQuickChatShown(w.webContents);
   try {
     w.focus();
   } catch (_e) {}
@@ -173,6 +459,28 @@ function hideDeskPetQuickChat() {
     } catch (_e) {}
   }
   return { ok: true, open: false };
+}
+
+/** 桌宠悬浮球已开启且球窗存在（供全局快捷键分流） */
+function isDeskPetBallActive() {
+  if (!readCfg().enabled) return false;
+  return Boolean(floatBallWindow && !floatBallWindow.isDestroyed());
+}
+
+/** 桌宠快捷对话处于「打开」状态（用户已点开或等价操作） */
+function isDeskPetQuickChatPanelOpen() {
+  return deskPetQuickChatOpen === true;
+}
+
+/** 全局快捷键：仅打开桌宠快捷对话（与单击球一致） */
+function openDeskPetQuickChatFromGlobalShortcut() {
+  return showDeskPetQuickChat();
+}
+
+/** 打开主窗口新开对话前收起桌宠输入层，避免叠在主窗口上 */
+function hideDeskPetQuickChatIfOpen() {
+  if (!deskPetQuickChatOpen) return;
+  hideDeskPetQuickChat();
 }
 
 function readCfg() {
@@ -243,6 +551,7 @@ function writeStoredSizeForStyle(style, size) {
   });
 }
 
+/** 返回悬浮球窗口左上角坐标（与 BrowserWindow 一致，不含 alignInset） */
 function readStoredPosForStyle(settingsObj, style) {
   const byStyle = settingsObj && settingsObj[FLOAT_BALL_POS_BY_STYLE_KEY];
   if (byStyle && typeof byStyle === "object") {
@@ -265,6 +574,7 @@ function readStoredPosForStyle(settingsObj, style) {
   return { x: null, y: null };
 }
 
+/** x,y 为球窗左上角屏幕坐标（与 getBounds().x/.y 一致） */
 function writeStoredPosForStyle(style, x, y) {
   if (!ctx) return;
   const s = ctx.settings.readWindowCloseSetting();
@@ -279,13 +589,13 @@ function writeStoredPosForStyle(style, x, y) {
   });
 }
 
+/** 首次放置时球窗位置（不含 pack alignInset；跟贴偏移仅作用于快捷对话窗） */
 function defaultBounds() {
-  const wa = screen.getPrimaryDisplay().workArea;
-  const margin = 16;
   const sz = getBallSizePx();
+  const { x: rawX, y: rawY } = workAreaDefaultSeedTL(sz);
   return {
-    x: wa.x + wa.width - sz - margin,
-    y: wa.y + wa.height - sz - margin,
+    x: rawX,
+    y: rawY,
     width: sz,
     height: sz,
   };
@@ -312,6 +622,7 @@ function destroyFloatBallWindow() {
 function createFloatBallWindow() {
   if (!ctx) return null;
   if (floatBallWindow && !floatBallWindow.isDestroyed()) {
+    syncFloatBallWindowFromStoredPosition();
     floatBallWindow.show();
     try {
       floatBallWindow.focus();
@@ -322,12 +633,14 @@ function createFloatBallWindow() {
   const cfg = readCfg();
   const def = defaultBounds();
   const sz = getBallSizePx();
+  const displayX = cfg.x !== null ? cfg.x : def.x;
+  const displayY = cfg.y !== null ? cfg.y : def.y;
   const windowIconPath = ctx.getSelectedIconPath();
   const win = new BrowserWindow({
     width: sz,
     height: sz,
-    x: cfg.x !== null ? Math.round(cfg.x) : def.x,
-    y: cfg.y !== null ? Math.round(cfg.y) : def.y,
+    x: Math.round(displayX),
+    y: Math.round(displayY),
     frame: false,
     transparent: true,
     /** macOS / Win11 默认会给无边框窗加「系统圆角」，和内容圆叠在一起会像圆角矩形 */
@@ -348,6 +661,7 @@ function createFloatBallWindow() {
   });
 
   floatBallWindow = win;
+  attachDeskPetCloseShortcutForward(win.webContents);
   try {
     if (process.platform === "darwin") {
       win.setAlwaysOnTop(true, "floating");
@@ -364,9 +678,9 @@ function createFloatBallWindow() {
   const savePos = () => {
     if (!ctx || !floatBallWindow || floatBallWindow.isDestroyed()) return;
     try {
-      const [bx, by] = floatBallWindow.getPosition();
+      const b = floatBallWindow.getBounds();
       const style = normalizeBallStyle(ctx.settings.readWindowCloseSetting().floatBallStyle);
-      writeStoredPosForStyle(style, bx, by);
+      writeStoredPosForStyle(style, Math.round(b.x), Math.round(b.y));
     } catch (_e) {}
   };
 
@@ -512,9 +826,14 @@ function registerIpcHandlers(ipcMain) {
     if (deskPetQuickChatOpen) applyDeskPetQuickChatBounds();
     return { ok: true };
   });
-  ipcMain.handle("app:deskPet:openMain", () => {
+  ipcMain.handle("app:deskPet:openMain", (_event, payload) => {
     hideDeskPetQuickChat();
-    openMainWindow();
+    const nav = payload && typeof payload === "object" ? payload.navigate : null;
+    if (nav && ctx && typeof ctx.openMainWindowWithNavigate === "function") {
+      ctx.openMainWindowWithNavigate(nav);
+    } else {
+      openMainWindow();
+    }
     return { ok: true };
   });
   ipcMain.handle("app:deskPet:getState", () => ({
@@ -542,4 +861,8 @@ module.exports = {
   registerIpcHandlers,
   getBallSizePx,
   DEFAULT_BALL_SIZE,
+  isDeskPetBallActive,
+  isDeskPetQuickChatPanelOpen,
+  openDeskPetQuickChatFromGlobalShortcut,
+  hideDeskPetQuickChatIfOpen,
 };

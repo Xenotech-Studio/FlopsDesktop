@@ -15,6 +15,21 @@ ipcRenderer.on("app:replay-welcome-entrance", () => {
   });
 });
 
+/** 主进程主导航（设置分区等）；可能早于 React 挂载，缓冲最后一条 */
+let mainNavigatePending = null;
+const mainNavigateListeners = new Set();
+ipcRenderer.on("app:main-navigate", (_e, data) => {
+  if (mainNavigateListeners.size === 0) {
+    mainNavigatePending = data;
+    return;
+  }
+  mainNavigateListeners.forEach((fn) => {
+    try {
+      fn(data);
+    } catch (_e) {}
+  });
+});
+
 contextBridge.exposeInMainWorld("flopsCore", {
   runtimeBaseUrl: RUNTIME_BASE_URL,
   platform: process.platform,
@@ -97,7 +112,10 @@ contextBridge.exposeInMainWorld("flopsCore", {
     ipcRenderer.on("app:update-error", handler);
     return () => ipcRenderer.removeListener("app:update-error", handler);
   },
-  /** 全局快捷键（Shift+Space 或 Ctrl+Shift+G）：聚焦窗口并回到欢迎页（居中输入，不预建对话）（由主进程发送） */
+  /** 全局「新开对话」快捷键配置（主键可改，另见 getQuickOpenGlobalShortcut 返回的 secondaryAccelerator） */
+  getQuickOpenGlobalShortcut: () => ipcRenderer.invoke("core:settings:getQuickOpenGlobalShortcut"),
+  setQuickOpenGlobalShortcut: (payload) => ipcRenderer.invoke("core:settings:setQuickOpenGlobalShortcut", payload),
+  /** 全局快捷键触发：主窗口欢迎页（居中输入）；主进程在桌宠场景下可能先只开桌宠输入框（由主进程发送） */
   onQuickOpenNewChat: (cb) => {
     const handler = () => cb();
     ipcRenderer.on("app:quick-open-new-chat", handler);
@@ -115,6 +133,17 @@ contextBridge.exposeInMainWorld("flopsCore", {
     }
     return () => replayWelcomeEntranceListeners.delete(fn);
   },
+  /** 主窗口打开后切换到指定主标签 / 设置子分区（由主进程发送） */
+  onMainNavigate: (cb) => {
+    const fn = (payload) => cb(payload);
+    mainNavigateListeners.add(fn);
+    if (mainNavigatePending != null) {
+      const p = mainNavigatePending;
+      mainNavigatePending = null;
+      queueMicrotask(() => fn(p));
+    }
+    return () => mainNavigateListeners.delete(fn);
+  },
   /** 桌宠：仅主进程 + 本地设置，不经 Runtime Core HTTP */
   deskPet: {
     getSettings: () => ipcRenderer.invoke("app:deskPet:getSettings"),
@@ -130,7 +159,13 @@ contextBridge.exposeInMainWorld("flopsCore", {
       ipcRenderer.on("app:deskPet:quick-chat-layout", handler);
       return () => ipcRenderer.removeListener("app:deskPet:quick-chat-layout", handler);
     },
-    openMain: () => ipcRenderer.invoke("app:deskPet:openMain"),
+    /** 主进程每次 show 快捷对话窗时发送（hide 不销毁 WebContents，需据此重置面板状态） */
+    onQuickChatShown: (cb) => {
+      const handler = () => cb();
+      ipcRenderer.on("app:deskPet:quick-chat-shown", handler);
+      return () => ipcRenderer.removeListener("app:deskPet:quick-chat-shown", handler);
+    },
+    openMain: (payload) => ipcRenderer.invoke("app:deskPet:openMain", payload && typeof payload === "object" ? payload : {}),
     getState: () => ipcRenderer.invoke("app:deskPet:getState"),
     setEnabled: (payload) => ipcRenderer.invoke("app:deskPet:setEnabled", payload),
     reload: () => ipcRenderer.invoke("app:deskPet:reload"),

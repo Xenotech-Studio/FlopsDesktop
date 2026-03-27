@@ -2,6 +2,8 @@ const fs = require("fs");
 const http = require("http");
 const https = require("https");
 const path = require("path");
+const quickOpenGlobal = require("./quickOpenGlobalShortcut");
+
 function registerIpcHandlers(opts) {
   const {
     ipcMain,
@@ -18,6 +20,7 @@ function registerIpcHandlers(opts) {
     autoUpdater,
     updateBaseUrl,
     shell,
+    reregisterGlobalQuickOpenShortcut,
   } = opts;
 
   const requestRuntimeWithAutoStart = runtime.requestRuntimeWithAutoStart.bind(runtime);
@@ -82,6 +85,54 @@ function registerIpcHandlers(opts) {
     settings.writeWindowCloseSetting({ appIcon: toSet });
     await applyAppIconToWindowAndTray();
     return { appIcon: toSet };
+  });
+  ipcMain.handle("core:settings:getQuickOpenGlobalShortcut", () => {
+    const s = settings.readWindowCloseSetting();
+    const sum = quickOpenGlobal.getRegistrationSummary();
+    return {
+      platform: process.platform,
+      primary: quickOpenGlobal.resolvePrimaryFromSettings(s),
+      primaryRegistered: sum.primaryRegistered,
+      secondaryRegistered: sum.secondaryRegistered,
+      secondaryAccelerator: sum.secondaryAccelerator,
+    };
+  });
+  ipcMain.handle("core:settings:setQuickOpenGlobalShortcut", (_event, payload) => {
+    const norm = quickOpenGlobal.normalizePrimaryInput(payload && payload.primary);
+    if (!norm.ok) {
+      return { ok: false, error: norm.error, platform: process.platform };
+    }
+    const prev = settings.readWindowCloseSetting();
+    const prevStored =
+      typeof prev.quickOpenGlobalPrimaryAccelerator === "string"
+        ? prev.quickOpenGlobalPrimaryAccelerator
+        : undefined;
+    settings.writeWindowCloseSetting({ quickOpenGlobalPrimaryAccelerator: norm.value });
+    if (typeof reregisterGlobalQuickOpenShortcut === "function") {
+      reregisterGlobalQuickOpenShortcut();
+    }
+    const sum = quickOpenGlobal.getRegistrationSummary();
+    if (!sum.primaryRegistered) {
+      settings.writeWindowCloseSetting({
+        quickOpenGlobalPrimaryAccelerator: prevStored,
+      });
+      if (typeof reregisterGlobalQuickOpenShortcut === "function") {
+        reregisterGlobalQuickOpenShortcut();
+      }
+      return {
+        ok: false,
+        error: "主快捷键未能注册（格式无效或被系统占用），已恢复上一项。",
+        primary: quickOpenGlobal.resolvePrimaryFromSettings(settings.readWindowCloseSetting()),
+        platform: process.platform,
+        ...quickOpenGlobal.getRegistrationSummary(),
+      };
+    }
+    return {
+      ok: true,
+      primary: norm.value,
+      platform: process.platform,
+      ...quickOpenGlobal.getRegistrationSummary(),
+    };
   });
   ipcMain.handle("core:openConversations:get", () => settings.readOpenConversations());
   ipcMain.handle("core:openConversations:set", (_event, list) => {

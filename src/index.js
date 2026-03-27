@@ -40,6 +40,8 @@ function App() {
   const [startupCtlLoading, setStartupCtlLoading] = useState(false);
   const [windowCloseBehavior, setWindowCloseBehavior] = useState({ destroyWindowOnClose: true });
   const [windowCloseCtlLoading, setWindowCloseCtlLoading] = useState(false);
+  /** 主进程全局「新开对话」快捷键（主键 + 备用注册状态） */
+  const [quickOpenGlobalShortcut, setQuickOpenGlobalShortcut] = useState(null);
   const [appIcon, setAppIcon] = useState({ appIcon: "tray-icon" });
   const [appIconOptions, setAppIconOptions] = useState([]);
   const [appIconCtlLoading, setAppIconCtlLoading] = useState(false);
@@ -666,6 +668,18 @@ function App() {
         setWindowCloseBehavior({
           destroyWindowOnClose: typeof res?.destroyWindowOnClose === "boolean" ? res.destroyWindowOnClose : true,
         });
+      })
+      .catch(() => {});
+  }, [coreApi]);
+
+  useEffect(() => {
+    if (!coreApi || typeof coreApi.getQuickOpenGlobalShortcut !== "function") return;
+    coreApi
+      .getQuickOpenGlobalShortcut()
+      .then((res) => {
+        if (res && typeof res.primary === "string") {
+          setQuickOpenGlobalShortcut(res);
+        }
       })
       .catch(() => {});
   }, [coreApi]);
@@ -1589,6 +1603,20 @@ function App() {
   }, [coreApi]);
 
   useEffect(() => {
+    if (!coreApi || typeof coreApi.onMainNavigate !== "function") return undefined;
+    return coreApi.onMainNavigate((payload) => {
+      if (!payload || typeof payload !== "object") return;
+      if (payload.tab === "settings") {
+        selectMainTab("settings");
+        const sec = payload.settingsSection;
+        if (typeof sec === "string" && sec.trim()) {
+          setActiveSettingsSection(sec.trim());
+        }
+      }
+    });
+  }, [coreApi, selectMainTab]);
+
+  useEffect(() => {
     if (!coreApi || typeof coreApi.onReplayWelcomeEntrance !== "function") return undefined;
     return coreApi.onReplayWelcomeEntrance(() => {
       setWelcomeComposerFocusTick((n) => n + 1);
@@ -1758,6 +1786,27 @@ function App() {
       setWindowCloseCtlLoading(false);
     }
   }
+
+  const handleApplyQuickOpenGlobalShortcut = useCallback(
+    async (primary) => {
+      if (!coreApi || typeof coreApi.setQuickOpenGlobalShortcut !== "function") {
+        return { ok: false, error: "当前环境无法修改快捷键" };
+      }
+      const res = await coreApi.setQuickOpenGlobalShortcut({ primary });
+      if (res && typeof res.primary === "string") {
+        setQuickOpenGlobalShortcut((prev) => ({
+          ...(prev || {}),
+          primary: res.primary,
+          primaryRegistered: res.primaryRegistered,
+          secondaryRegistered: res.secondaryRegistered,
+          secondaryAccelerator: res.secondaryAccelerator,
+          platform: res.platform ?? prev?.platform,
+        }));
+      }
+      return res;
+    },
+    [coreApi],
+  );
 
   async function handleSelectAppIcon(iconId) {
     const id = String(iconId || "").trim();
@@ -2238,6 +2287,8 @@ function App() {
               windowCloseBehavior={windowCloseBehavior}
               onToggleWindowClose={handleToggleWindowCloseBehavior}
               windowCloseCtlLoading={windowCloseCtlLoading}
+              quickOpenGlobalShortcut={quickOpenGlobalShortcut}
+              onApplyQuickOpenGlobalShortcut={handleApplyQuickOpenGlobalShortcut}
               appIcon={appIcon}
               onSelectAppIcon={handleSelectAppIcon}
               appIconOptions={appIconOptions}

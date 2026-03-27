@@ -41,6 +41,8 @@ export default function SettingsTab({
   windowCloseBehavior,
   onToggleWindowClose,
   windowCloseCtlLoading,
+  quickOpenGlobalShortcut,
+  onApplyQuickOpenGlobalShortcut,
   appIcon,
   onSelectAppIcon,
   appIconOptions,
@@ -158,6 +160,50 @@ export default function SettingsTab({
     setDeskPetStyleOptions(options.length > 0 ? options : [{ id: "orb", label: "Orb（默认）" }]);
     setDeskPetSize(size);
   }, []);
+
+  const [quickOpenBusy, setQuickOpenBusy] = useState(false);
+  const [quickOpenErr, setQuickOpenErr] = useState("");
+  const [customShortcutDraft, setCustomShortcutDraft] = useState("");
+  const [quickOpenUiMode, setQuickOpenUiMode] = useState(null);
+
+  const quickOpenDarwin = quickOpenGlobalShortcut?.platform === "darwin";
+  const quickOpenPrimary = quickOpenGlobalShortcut?.primary ?? "Shift+Space";
+  const quickOpenDerivedPreset = useMemo(() => {
+    if (quickOpenPrimary === "Shift+Space") return "shift";
+    if (quickOpenDarwin && quickOpenPrimary === "Alt+Space") return "alt";
+    return "custom";
+  }, [quickOpenDarwin, quickOpenPrimary]);
+
+  const quickOpenPresetSelection = quickOpenUiMode ?? quickOpenDerivedPreset;
+
+  useEffect(() => {
+    setQuickOpenUiMode(null);
+  }, [quickOpenPrimary]);
+
+  useEffect(() => {
+    if (quickOpenDerivedPreset === "custom") {
+      setCustomShortcutDraft(quickOpenPrimary);
+    }
+  }, [quickOpenDerivedPreset, quickOpenPrimary]);
+
+  const applyQuickOpenPrimary = useCallback(
+    async (nextPrimary) => {
+      if (!onApplyQuickOpenGlobalShortcut) return;
+      setQuickOpenBusy(true);
+      setQuickOpenErr("");
+      try {
+        const res = await onApplyQuickOpenGlobalShortcut(nextPrimary);
+        if (!res?.ok) {
+          setQuickOpenErr(typeof res?.error === "string" ? res.error : "未能保存快捷键");
+        }
+      } catch (e) {
+        setQuickOpenErr(e?.message || String(e));
+      } finally {
+        setQuickOpenBusy(false);
+      }
+    },
+    [onApplyQuickOpenGlobalShortcut],
+  );
 
   const memoryDayCandidates = useMemo(() => {
     const out = [];
@@ -624,6 +670,104 @@ export default function SettingsTab({
                       : "关闭仅隐藏（再次打开为恢复）"}
                 </span>
               </div>
+              {quickOpenGlobalShortcut ? (
+                <div className="settings-quick-open-block">
+                  <div className="settings-quick-open-title">全局快捷键（新开对话）</div>
+                  <p className="settings-section-desc settings-quick-open-desc">
+                    主窗口已显示时：按下后主窗口会切到聊天欢迎页并聚焦输入。主窗口未显示且已开启桌宠、桌宠快捷对话未打开时，第一次只打开桌宠输入框，再按一次则打开主窗口并回到欢迎页。未开启桌宠时行为与「直接打开主窗口」一致。另会尝试注册备用{" "}
+                    <code className="settings-code-inline">{quickOpenGlobalShortcut.secondaryAccelerator || "Control+Shift+G"}</code>
+                    （与主键相同时只注册其一）。自定义须为 Electron Accelerator 格式，可参考官方文档「Accelerator」。
+                  </p>
+                  <div className="settings-quick-open-options" role="radiogroup" aria-label="全局新开对话主快捷键">
+                    <label className="settings-quick-open-option">
+                      <input
+                        type="radio"
+                        name="flops-quick-open-preset"
+                        checked={quickOpenPresetSelection === "shift"}
+                        disabled={quickOpenBusy}
+                        onChange={() => {
+                          setQuickOpenUiMode(null);
+                          applyQuickOpenPrimary("Shift+Space");
+                        }}
+                      />
+                      <span>Shift + 空格（默认）</span>
+                    </label>
+                    {quickOpenDarwin ? (
+                      <label className="settings-quick-open-option">
+                        <input
+                          type="radio"
+                          name="flops-quick-open-preset"
+                          checked={quickOpenPresetSelection === "alt"}
+                          disabled={quickOpenBusy}
+                          onChange={() => {
+                            setQuickOpenUiMode(null);
+                            applyQuickOpenPrimary("Alt+Space");
+                          }}
+                        />
+                        <span>Option + 空格（Alt+Space）</span>
+                      </label>
+                    ) : null}
+                    <label className="settings-quick-open-option">
+                      <input
+                        type="radio"
+                        name="flops-quick-open-preset"
+                        checked={quickOpenPresetSelection === "custom"}
+                        disabled={quickOpenBusy}
+                        onChange={() => {
+                          setQuickOpenUiMode("custom");
+                          if (quickOpenDerivedPreset === "custom") {
+                            setCustomShortcutDraft(quickOpenPrimary);
+                          } else {
+                            setCustomShortcutDraft("");
+                          }
+                        }}
+                      />
+                      <span>自定义</span>
+                    </label>
+                  </div>
+                  {quickOpenPresetSelection === "custom" ? (
+                    <div className="settings-quick-open-custom-row">
+                      <input
+                        type="text"
+                        className="settings-quick-open-input"
+                        value={customShortcutDraft}
+                        onChange={(e) => setCustomShortcutDraft(e.target.value)}
+                        placeholder="例如 CommandOrControl+Shift+N"
+                        disabled={quickOpenBusy}
+                        spellCheck={false}
+                        autoComplete="off"
+                        aria-label="自定义全局快捷键（Electron Accelerator）"
+                      />
+                      <button
+                        type="button"
+                        className="app-update-check-btn"
+                        disabled={quickOpenBusy}
+                        onClick={() => {
+                          const t = customShortcutDraft.trim();
+                          if (!t) {
+                            setQuickOpenErr("请填写自定义快捷键（Electron Accelerator 格式）");
+                            return;
+                          }
+                          applyQuickOpenPrimary(t);
+                        }}
+                      >
+                        应用
+                      </button>
+                    </div>
+                  ) : null}
+                  {quickOpenErr ? <p className="error-message settings-error">{quickOpenErr}</p> : null}
+                  {quickOpenGlobalShortcut.primaryRegistered === false ? (
+                    <p className="error-message settings-error">
+                      当前主快捷键未能注册（可能被系统或其他应用占用），请换一组组合。
+                    </p>
+                  ) : null}
+                  <p className="conversation-meta startup-toggle-status">
+                    {quickOpenBusy ? "正在应用…" : `当前主键：${quickOpenPrimary}`}
+                  </p>
+                </div>
+              ) : (
+                <p className="settings-section-desc">正在加载快捷键设置…</p>
+              )}
               <div className="startup-toggle-row">
                 <span className="startup-toggle-label">应用图标</span>
                 <select

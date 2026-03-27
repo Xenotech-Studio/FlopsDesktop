@@ -21,6 +21,7 @@ const launchAgent = require("./main/launchAgent");
 const runtime = require("./main/runtime");
 const { registerIpcHandlers } = require("./main/ipcHandlers");
 const floatBall = require("./main/floatBall");
+const quickOpenGlobal = require("./main/quickOpenGlobalShortcut");
 
 const DEFAULT_SERVER_URL = "http://flops.xenotech.studio";
 const _updateBase = (process.env.FLOPS_SERVER_URL || DEFAULT_SERVER_URL).replace(/\/$/, "");
@@ -43,10 +44,9 @@ const RUNTIME_DOWN_QUIT_THRESHOLD = 8;
 
 /**
  * 全局「新开对话」：与渲染层 `app:quick-open-new-chat` 一致（欢迎页 + 聚焦居中输入）。
- * - Shift+Space：各平台统一（避免 Windows 上 Win+Space 与系统冲突）
- * - Control+Shift+G：即 Ctrl+Shift+G（macOS 为 Control 键，非 Command）
+ * 主快捷键默认 Shift+Space，可在设置中修改；另固定尝试注册备用 Control+Shift+G（见 main/quickOpenGlobalShortcut.js）。
+ * 主窗口未显示时：若桌宠已开启且快捷对话未打开，第一次快捷键只打开桌宠输入框；再按或快捷对话已开则打开主窗口并走欢迎页。
  */
-const GLOBAL_QUICK_OPEN_ACCELERATORS = ["Shift+Space", "Control+Shift+G"];
 
 if (IS_TRAY_STARTUP_MODE && process.platform === "darwin") {
   try {
@@ -466,6 +466,22 @@ function focusMainWindowWebContents() {
   } catch (_e) {}
 }
 
+/** 桌宠聚焦时 Cmd/Ctrl+W、Cmd/Ctrl+Q（及 Win/Linux Alt+F4）转给主窗口的关闭/退出逻辑 */
+function forwardCloseShortcutFromDeskPetToMain(action) {
+  if (action === "quitApplication") {
+    app.quit();
+    return;
+  }
+  if (action === "closeWindow") {
+    const win = mainWindow;
+    if (!win || win.isDestroyed()) return;
+    try {
+      win.focus();
+    } catch (_e) {}
+    win.close();
+  }
+}
+
 function showMainWindow() {
   if (!mainWindow) {
     createWindow();
@@ -479,6 +495,39 @@ function showMainWindow() {
   }
   mainWindow.focus();
   focusMainWindowWebContents();
+}
+
+/** 主窗口渲染进程导航（如打开设置指定分区）；早于 React 订阅时由 preload 缓冲 */
+function sendMainNavigateToRenderer(payload) {
+  const win = mainWindow;
+  if (!win || win.isDestroyed()) return;
+  const wc = win.webContents;
+  if (wc.isDestroyed()) return;
+  const data = payload && typeof payload === "object" ? payload : {};
+  const fire = () => {
+    if (!wc.isDestroyed()) wc.send("app:main-navigate", data);
+  };
+  if (wc.isLoading()) {
+    wc.once("did-finish-load", fire);
+  } else {
+    fire();
+  }
+}
+
+/** 显示主窗口并通知渲染层切换标签（如设置 → 桌宠） */
+function openMainWindowWithNavigate(navPayload) {
+  if (!mainWindow) {
+    createWindow();
+  } else {
+    showMainWindow();
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.focus();
+    } catch (_e) {}
+    focusMainWindowWebContents();
+  }
+  sendMainNavigateToRenderer(navPayload || {});
 }
 
 function sendQuickOpenNewChatToRenderer() {
@@ -496,7 +545,30 @@ function sendQuickOpenNewChatToRenderer() {
   }
 }
 
+function isMainWindowVisibleForGlobalQuickOpen() {
+  return Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible());
+}
+
+/**
+ * 全局「新开对话」：主窗口已显示时与历史行为一致；
+ * 主窗口未显示且桌宠球存在、快捷对话未开时，第一次只打开桌宠输入框；再按或桌宠未开则走主窗口欢迎页。
+ */
 function quickOpenNewChatFromGlobalShortcut() {
+  if (isMainWindowVisibleForGlobalQuickOpen()) {
+    runQuickOpenNewChatMainWindowFlow();
+    return;
+  }
+  if (floatBall.isDeskPetBallActive()) {
+    if (!floatBall.isDeskPetQuickChatPanelOpen()) {
+      floatBall.openDeskPetQuickChatFromGlobalShortcut();
+      return;
+    }
+  }
+  floatBall.hideDeskPetQuickChatIfOpen();
+  runQuickOpenNewChatMainWindowFlow();
+}
+
+function runQuickOpenNewChatMainWindowFlow() {
   const createdNew = !mainWindow;
   if (!mainWindow) {
     createWindow({ fromQuickOpenWin32: process.platform === "win32" });
@@ -515,18 +587,11 @@ function quickOpenNewChatFromGlobalShortcut() {
 }
 
 function registerGlobalQuickOpenShortcut() {
-  for (const accelerator of GLOBAL_QUICK_OPEN_ACCELERATORS) {
-    try {
-      const ok = globalShortcut.register(accelerator, quickOpenNewChatFromGlobalShortcut);
-      if (!ok) {
-        console.warn(
-          `[FlopsDesktop] Global shortcut not registered: ${accelerator} (may be reserved by the OS or in use)`,
-        );
-      }
-    } catch (err) {
-      console.warn(`[FlopsDesktop] Global shortcut register error (${accelerator}):`, err?.message || err);
-    }
-  }
+  quickOpenGlobal.registerQuickOpenGlobalShortcuts(globalShortcut, settings, quickOpenNewChatFromGlobalShortcut);
+}
+
+function reregisterGlobalQuickOpenShortcut() {
+  registerGlobalQuickOpenShortcut();
 }
 
 function destroyTray() {
@@ -800,6 +865,8 @@ app.whenReady().then(async () => {
     settings,
     getSelectedIconPath,
     showMainWindow,
+    openMainWindowWithNavigate,
+    forwardCloseShortcutFromDeskPetToMain,
     onTrayMenuStale: refreshRuntimeIndicator,
   });
 
@@ -826,6 +893,7 @@ app.whenReady().then(async () => {
       autoUpdater,
       updateBaseUrl: _updateBase,
       shell,
+      reregisterGlobalQuickOpenShortcut,
     });
     floatBall.registerIpcHandlers(ipcMain);
     setupMainMenu();
@@ -857,6 +925,7 @@ app.whenReady().then(async () => {
     autoUpdater,
     updateBaseUrl: _updateBase,
     shell,
+    reregisterGlobalQuickOpenShortcut,
   });
   floatBall.registerIpcHandlers(ipcMain);
   setupMainMenu();

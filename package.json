@@ -66,6 +66,7 @@
             "assets/**/*",
             "bridge/**/*",
             "dist/**/*",
+            "deskpet-packs/**/*",
             "python_core/**/*",
             "package.json"
         ],

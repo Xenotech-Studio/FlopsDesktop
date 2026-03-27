@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { CornerDownLeft } from "lucide-react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { CornerDownLeft, ListTodo, MessageSquare, Settings } from "lucide-react";
 import { streamChatMessage, withTimeout } from "../lib/streamChat.js";
 
 const INPUT_PLACEHOLDER = "input for quick chat";
@@ -25,12 +25,31 @@ function previewText(full, expanded) {
   return `${t.slice(0, PREVIEW_CHAR_LIMIT)}…`;
 }
 
+/** 与 composing 输入条同侧：列看 hAlign，行看 panelSide（与 desk-pet-quick-chat-window-root 修饰一致） */
+function quickActionsJustifyClass(layout) {
+  if (!layout) return "desk-pet-quick-chat__actions--align-start";
+  if (layout.kind === "column") {
+    return layout.hAlign === "left"
+      ? "desk-pet-quick-chat__actions--align-start"
+      : "desk-pet-quick-chat__actions--align-end";
+  }
+  return layout.panelSide === "left"
+    ? "desk-pet-quick-chat__actions--align-end"
+    : "desk-pet-quick-chat__actions--align-start";
+}
+
 /**
+ * @param {object | null} [props.layout] 主进程布局，用于首条发送前操作条与输入同左/同右
  * @param {(expanded: boolean) => void} [props.onReplyExpandChange] 展开长回复时抬高悬浮窗
  * @param {'top' | 'bottom'} [props.stackInputPlacement] 输入在块顶/底，气泡朝另一方向延伸（行左右边 / 列顶底边）
  * @param {'tl' | 'tr' | 'bl' | 'br'} [props.bubbleTail] 小圆角朝向球（由布局推算）
  */
-export default function DeskPetQuickChatPanel({ onReplyExpandChange, stackInputPlacement, bubbleTail = "bl" }) {
+export default function DeskPetQuickChatPanel({
+  layout = null,
+  onReplyExpandChange,
+  stackInputPlacement,
+  bubbleTail = "bl",
+}) {
   const core = typeof window !== "undefined" ? window.flopsCore : null;
   const [sessionOk, setSessionOk] = useState(null);
   const [input, setInput] = useState("");
@@ -40,6 +59,8 @@ export default function DeskPetQuickChatPanel({ onReplyExpandChange, stackInputP
   const [bannerError, setBannerError] = useState("");
   /** 当前输入区是否可视单行（含软换行前）：控制 ↵ 与文字垂直居中 vs 贴底对齐 */
   const [inputSingleVisualRow, setInputSingleVisualRow] = useState(true);
+  /** 首次在面板内按 Tab 切换焦点前不显示边框高亮（避免打开窗后自动聚焦输入框时出现环） */
+  const [kbdFocusRings, setKbdFocusRings] = useState(false);
   const abortRef = useRef(null);
   const asideRef = useRef(null);
   const inputWrapRef = useRef(null);
@@ -50,6 +71,75 @@ export default function DeskPetQuickChatPanel({ onReplyExpandChange, stackInputP
   const hasAssistantContent = busy || assistantText.length > 0;
   const bubbleChrome = hasAssistantContent;
   const inputChrome = !hasAssistantContent;
+
+  const actionsAlignClass = useMemo(() => quickActionsJustifyClass(layout), [layout]);
+
+  const onOpenMainChat = useCallback(() => {
+    const dp = core?.deskPet;
+    if (dp && typeof dp.openMain === "function") {
+      dp.openMain().catch(() => {});
+    }
+  }, [core]);
+
+  const onOpenDeskPetSettings = useCallback(() => {
+    const dp = core?.deskPet;
+    if (dp && typeof dp.openMain === "function") {
+      dp
+        .openMain({
+          navigate: { tab: "settings", settingsSection: "deskPet" },
+        })
+        .catch(() => {});
+    }
+  }, [core]);
+
+  /** 单击球 / 全局快捷键打开本窗后聚焦输入；双 rAF 略晚于布局与主进程 win.focus */
+  const focusQuickChatInput = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el || el.disabled) return;
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        try {
+          el.focus({ preventScroll: true });
+        } catch (_e) {
+          try {
+            el.focus();
+          } catch (_e2) {}
+        }
+      });
+    });
+  }, []);
+
+  /** 勿依赖 layout：拖动球时布局会持续推送，会反复抢焦点 */
+  useLayoutEffect(() => {
+    focusQuickChatInput();
+  }, [focusQuickChatInput]);
+
+  useEffect(() => {
+    const onWinFocus = () => focusQuickChatInput();
+    let wasHidden = document.visibilityState === "hidden";
+    const onVis = () => {
+      const hidden = document.visibilityState === "hidden";
+      if (wasHidden && !hidden) {
+        setKbdFocusRings(false);
+      }
+      wasHidden = hidden;
+      if (!hidden) focusQuickChatInput();
+    };
+    window.addEventListener("focus", onWinFocus);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.removeEventListener("focus", onWinFocus);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [focusQuickChatInput]);
+
+  useEffect(() => {
+    const dp = core?.deskPet;
+    if (!dp || typeof dp.onQuickChatShown !== "function") return undefined;
+    return dp.onQuickChatShown(() => {
+      setKbdFocusRings(false);
+    });
+  }, [core]);
 
   useEffect(() => {
     if (typeof onReplyExpandChange !== "function") return;
@@ -170,11 +260,43 @@ export default function DeskPetQuickChatPanel({ onReplyExpandChange, stackInputP
     [runSend],
   );
 
+  /** textarea 内 Tab 默认会插入 \\t，导致无法在工具栏/展开按钮间切换焦点 */
+  const FOCUSABLE_IN_ASIDE_SELECTOR =
+    'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+  const onAsideKeyDownCapture = useCallback((e) => {
+    if (e.key !== "Tab") return;
+    setKbdFocusRings(true);
+  }, []);
+
+  const focusAdjacentInQuickChatAside = useCallback((activeEl, backward) => {
+    const root = asideRef.current;
+    if (!root || !activeEl) return;
+    const candidates = Array.from(root.querySelectorAll(FOCUSABLE_IN_ASIDE_SELECTOR)).filter((node) => {
+      if (!(node instanceof HTMLElement)) return false;
+      if (node.disabled) return false;
+      if (node.getAttribute("tabindex") === "-1") return false;
+      if (typeof node.checkVisibility === "function" && !node.checkVisibility()) return false;
+      return true;
+    });
+    if (candidates.length === 0) return;
+    const idx = candidates.indexOf(activeEl);
+    if (idx < 0) return;
+    const n = candidates.length;
+    const nextIdx = backward ? (idx - 1 + n) % n : (idx + 1) % n;
+    candidates[nextIdx].focus();
+  }, []);
+
   /** 主菜单 Edit 曾缺 selectAll；托盘模式可能无菜单。此处保证 Cmd/Ctrl+A 能全选。 */
   const onTextareaKeyDown = useCallback(
     (e) => {
       if (busy) return;
       if (e.isComposing || e.nativeEvent?.isComposing) return;
+      if (e.key === "Tab") {
+        e.preventDefault();
+        focusAdjacentInQuickChatAside(textareaRef.current, e.shiftKey);
+        return;
+      }
       const mod = e.metaKey || e.ctrlKey;
       if (mod && (e.key === "a" || e.key === "A")) {
         e.preventDefault();
@@ -187,7 +309,7 @@ export default function DeskPetQuickChatPanel({ onReplyExpandChange, stackInputP
       }
       onKeyDown(e);
     },
-    [busy, onKeyDown],
+    [busy, focusAdjacentInQuickChatAside, onKeyDown],
   );
 
   const syncInputLayout = useCallback(() => {
@@ -328,6 +450,59 @@ export default function DeskPetQuickChatPanel({ onReplyExpandChange, stackInputP
     </div>
   );
 
+  const preComposeToolbar =
+    inputChrome ? (
+      <div
+        className={`desk-pet-quick-chat__actions ${actionsAlignClass}`}
+        role="toolbar"
+        aria-label="快捷操作"
+      >
+        <button
+          type="button"
+          className="desk-pet-quick-chat__action-btn"
+          onClick={onOpenDeskPetSettings}
+          title="打开设置 · 桌宠"
+          aria-label="打开主窗口设置中的桌宠选项"
+        >
+          <Settings className="desk-pet-quick-chat__action-btn-icon" size={18} strokeWidth={2} aria-hidden />
+        </button>
+        <button
+          type="button"
+          className="desk-pet-quick-chat__action-btn"
+          disabled
+          title="开始任务（即将支持）"
+          aria-label="开始任务，即将支持"
+        >
+          <ListTodo className="desk-pet-quick-chat__action-btn-icon" size={18} strokeWidth={2} aria-hidden />
+        </button>
+        <button
+          type="button"
+          className="desk-pet-quick-chat__action-btn"
+          onClick={onOpenMainChat}
+          title="打开主窗口聊天"
+          aria-label="打开主窗口聊天"
+        >
+          <MessageSquare className="desk-pet-quick-chat__action-btn-icon" size={18} strokeWidth={2} aria-hidden />
+        </button>
+      </div>
+    ) : null;
+
+  const inputStackEl = (
+    <div className="desk-pet-quick-chat__input-stack">
+      {stackInputPlacement === "top" ? (
+        <>
+          {inputEl}
+          {preComposeToolbar}
+        </>
+      ) : (
+        <>
+          {preComposeToolbar}
+          {inputEl}
+        </>
+      )}
+    </div>
+  );
+
   const errorEl = bannerError ? (
     <p className="desk-pet-quick-chat__error" role="alert">
       {bannerError}
@@ -356,23 +531,29 @@ export default function DeskPetQuickChatPanel({ onReplyExpandChange, stackInputP
     "desk-pet-quick-chat",
     stackInputPlacement === "top" ? "desk-pet-quick-chat--stack-input-top" : "",
     stackInputPlacement === "bottom" ? "desk-pet-quick-chat--stack-input-bottom" : "",
+    kbdFocusRings ? "desk-pet-quick-chat--kbd-focus-rings" : "",
   ]
     .filter(Boolean)
     .join(" ");
 
   return (
-    <aside ref={asideRef} className={asideClass} aria-label="桌宠快捷对话">
+    <aside
+      ref={asideRef}
+      className={asideClass}
+      aria-label="桌宠快捷对话"
+      onKeyDownCapture={onAsideKeyDownCapture}
+    >
       {stackInputPlacement === "top" ? (
         <>
           {errorEl}
-          {inputEl}
+          {inputStackEl}
           {bubbleBlock}
         </>
       ) : (
         <>
           {errorEl}
           {bubbleBlock}
-          {inputEl}
+          {inputStackEl}
         </>
       )}
     </aside>

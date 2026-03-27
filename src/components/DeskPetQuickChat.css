@@ -29,7 +29,16 @@
    * 与 DeskPetQuickChatPanel MIN_COMPOSE_WRAP_PX 保持一致；改文案或字号时请同步改大。
    */
   --desk-pet-input-wrap-min-w: 220px;
+  /* 键盘焦点高亮：用 border，宽度固定避免跳动 */
+  --desk-pet-focus-ring-w: 1px;
+  --desk-pet-focus-ring: rgba(255, 255, 255, 0.45);
+  --desk-pet-focus-ring-expand: rgba(255, 255, 255, 0.35);
 }
+
+/*
+ * 焦点边框默认不显示，避免窗体打开后脚本聚焦输入框时出现高亮。
+ * 面板内首次按下 Tab / Shift+Tab 后由 JS 加上 .desk-pet-quick-chat--kbd-focus-rings 再启用下列规则。
+ */
 
 /* 行（左右边）与列（顶底边）：输入在上则气泡向下长；输入在下则气泡向上长 */
 .desk-pet-quick-chat--stack-input-top,
@@ -126,7 +135,7 @@
   align-self: flex-start;
   margin: 0 0 0 6px;
   padding: 2px 8px;
-  border: none;
+  border: var(--desk-pet-focus-ring-w) solid transparent;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.1);
   color: rgba(255, 255, 255, 0.88);
@@ -140,9 +149,12 @@
   background: rgba(255, 255, 255, 0.16);
 }
 
-.desk-pet-quick-chat__expand:focus-visible {
-  outline: 1px solid rgba(255, 255, 255, 0.35);
-  outline-offset: 2px;
+.desk-pet-quick-chat__expand:focus {
+  outline: none;
+}
+
+.desk-pet-quick-chat--kbd-focus-rings .desk-pet-quick-chat__expand:focus-visible {
+  border-color: var(--desk-pet-focus-ring-expand);
 }
 
 .desk-pet-quick-chat__error {
@@ -152,6 +164,73 @@
   line-height: 1.35;
   color: #ffb4b4;
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
+}
+
+/* 输入 + 首条发送前操作条：竖向间距；输入在顶时操作条在输入下方，反之在上方 */
+.desk-pet-quick-chat__input-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+}
+
+/* 首条发送前：胶囊图标按钮行，与 composing 输入同左/同右（全宽行 + justify-content） */
+.desk-pet-quick-chat__actions {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 6px;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.desk-pet-quick-chat__actions--align-start {
+  justify-content: flex-start;
+}
+
+.desk-pet-quick-chat__actions--align-end {
+  justify-content: flex-end;
+}
+
+.desk-pet-quick-chat__action-btn {
+  box-sizing: border-box;
+  height: var(--desk-pet-input-capsule-single-h);
+  min-width: calc(var(--desk-pet-input-capsule-single-h) + 10px);
+  padding: 0 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: var(--desk-pet-focus-ring-w) solid transparent;
+  border-radius: var(--desk-pet-input-capsule-radius);
+  background: rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  color: inherit;
+  cursor: pointer;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+}
+
+.desk-pet-quick-chat__action-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.desk-pet-quick-chat__action-btn:focus {
+  outline: none;
+}
+
+.desk-pet-quick-chat--kbd-focus-rings .desk-pet-quick-chat__action-btn:focus-visible {
+  border-color: var(--desk-pet-focus-ring);
+}
+
+.desk-pet-quick-chat__action-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.desk-pet-quick-chat__action-btn-icon {
+  flex-shrink: 0;
+  display: block;
 }
 
 /* 输入行：右侧 ↵；单行图标垂直居中，多行与底部留白一致（flex-end + wrap 下 padding） */
@@ -171,10 +250,16 @@
 
 .desk-pet-quick-chat__input-wrap--chrome {
   padding: 5px 10px 5px 14px;
+  border: var(--desk-pet-focus-ring-w) solid transparent;
   border-radius: var(--desk-pet-input-capsule-radius);
   background: rgba(255, 255, 255, 0.16);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
+}
+
+.desk-pet-quick-chat--kbd-focus-rings
+  .desk-pet-quick-chat__input-wrap--chrome:focus-within:has(.desk-pet-quick-chat__input:focus-visible) {
+  border-color: var(--desk-pet-focus-ring);
 }
 
 /* 首条发送前：宽度由脚本按单行文字拉长，直至 100% 后再变多行（见 DeskPetQuickChatPanel syncInputLayout） */
@@ -193,7 +278,8 @@
   height: auto;
   margin: 0;
   padding: 5px 0;
-  border: none;
+  padding-left: 2px;
+  border: var(--desk-pet-focus-ring-w) solid transparent;
   border-radius: 0;
   background: transparent;
   color: inherit;
@@ -211,6 +297,7 @@
 
 .desk-pet-quick-chat__input-wrap--chrome .desk-pet-quick-chat__input {
   padding: 0;
+  border: none;
 }
 
 .desk-pet-quick-chat__input-return {
@@ -235,6 +322,13 @@
 
 .desk-pet-quick-chat__input:focus {
   outline: none;
+}
+
+/* 无胶囊底时：焦点边框画在 textarea 上；有 chrome 时由外层 wrap 的 :focus-within 承担 */
+.desk-pet-quick-chat--kbd-focus-rings
+  .desk-pet-quick-chat__input-wrap:not(.desk-pet-quick-chat__input-wrap--chrome)
+  .desk-pet-quick-chat__input:focus-visible {
+  border-color: var(--desk-pet-focus-ring);
 }
 
 .desk-pet-quick-chat__input:disabled {

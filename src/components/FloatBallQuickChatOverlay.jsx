@@ -72,6 +72,7 @@ export default function FloatBallQuickChatOverlay() {
   return (
     <div className={rootClassName}>
       <DeskPetQuickChatPanel
+        layout={layout}
         bubbleTail={bubbleTail}
         stackInputPlacement={stackInputPlacement}
         onReplyExpandChange={(expanded) => {

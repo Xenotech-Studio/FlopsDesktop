@@ -512,6 +512,73 @@ input {
   line-height: 1.5;
 }
 
+.settings-quick-open-desc {
+  margin-bottom: 10px;
+}
+
+.settings-code-inline {
+  padding: 1px 6px;
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  background: #f0f0f0;
+  border-radius: 4px;
+}
+
+.settings-quick-open-block {
+  margin: 0 0 18px 0;
+  padding: 12px 14px;
+  border: 1px solid #e5e5e5;
+  border-radius: 8px;
+  background: #fafafa;
+}
+
+.settings-quick-open-title {
+  margin: 0 0 4px 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: #262626;
+}
+
+.settings-quick-open-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.settings-quick-open-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  color: #404040;
+  cursor: pointer;
+}
+
+.settings-quick-open-option input {
+  margin: 0;
+  accent-color: #000000;
+  cursor: pointer;
+}
+
+.settings-quick-open-custom-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.settings-quick-open-input {
+  flex: 1;
+  min-width: 200px;
+  padding: 6px 10px;
+  font-size: 13px;
+  border: 1px solid #d4d4d4;
+  border-radius: 6px;
+  background: #fff;
+}
+
 .settings-checkbox-row {
   margin: 0 0 12px 0;
 }

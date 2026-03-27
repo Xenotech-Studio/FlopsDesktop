@@ -8,19 +8,21 @@ import "./floatBallHitSurface.css";
 
 const DEFAULT_CLICK_MAX_MS = 450;
 const DEFAULT_LONG_PRESS_MS = 160;
-const DOUBLE_TAP_MAX_MS = 420;
+const DOUBLE_TAP_MAX_MS = 150;
 const DOUBLE_TAP_MAX_PX = 28;
+/** 晚于双击时间窗 1ms 再认定单击，避免与第二次点击同一时刻与 setTimeout 抢顺序 */
+const SINGLE_TAP_DEFER_MS = DOUBLE_TAP_MAX_MS + 1;
 const DRAG_IDLE_DECAY_FRAME = 0.78;
 const DRAG_IDLE_DEADZONE = 0.03;
 
 /**
  * 悬浮球「外壳」：命中区、指针捕获、拖动位移、双击判定、交互状态聚合。
- * 外观由 children(interaction) 决定，与主进程仅通过 onTap（双击）/ onMoveBy 通信；单击只更新 interaction，供桌宠视觉独立响应。
+ * 外观由 children(interaction) 决定，与主进程通过 onTap（双次轻点）/ onSingleTap（单击，延后触发）/ onMoveBy 通信。
  *
  * @param {object} props
  * @param {(interaction: import('./floatBallInteractionState.js').FloatBallInteractionState) => React.ReactNode} props.children
  * @param {() => void} props.onTap 连续两次轻点（时间/位移窗口内）时触发，用于打开主界面等
- * @param {() => void} [props.onSingleTap] 指针轻点一次时触发（双击的第一下也会触发；键盘不触发）
+ * @param {() => void} [props.onSingleTap] 指针单次轻点：在双次判定时间窗结束且未命中第二次时触发（键盘不触发）
  * @param {(dx: number, dy: number) => void} props.onMoveBy
  * @param {string} [props.ariaLabel]
  * @param {string} [props.className]
@@ -65,6 +67,14 @@ export default function FloatBallShell({
   const lastClientRef = useRef({ x: null, y: null });
   /** @type {React.MutableRefObject<{ time: number; x: number; y: number } | null>} */
   const doubleTapRef = useRef(null);
+  const singleTapDeferTimerRef = useRef(0);
+
+  const clearSingleTapDeferTimer = useCallback(() => {
+    if (singleTapDeferTimerRef.current) {
+      clearTimeout(singleTapDeferTimerRef.current);
+      singleTapDeferTimerRef.current = 0;
+    }
+  }, []);
 
   const applyPointerTap = useCallback(
     (clientX, clientY) => {
@@ -74,20 +84,27 @@ export default function FloatBallShell({
         const dist = Math.hypot(clientX - prev.x, clientY - prev.y);
         if (dist <= DOUBLE_TAP_MAX_PX) {
           doubleTapRef.current = null;
+          clearSingleTapDeferTimer();
           onTap();
           return;
         }
       }
+      clearSingleTapDeferTimer();
       doubleTapRef.current = { time: now, x: clientX, y: clientY };
       if (typeof onSingleTap === "function") {
-        onSingleTap();
+        singleTapDeferTimerRef.current = window.setTimeout(() => {
+          singleTapDeferTimerRef.current = 0;
+          doubleTapRef.current = null;
+          onSingleTap();
+        }, SINGLE_TAP_DEFER_MS);
       }
     },
-    [onTap, onSingleTap],
+    [onTap, onSingleTap, clearSingleTapDeferTimer],
   );
 
   /** 无障碍：仅双次 Enter/Space 打开主界面，避免误触旁侧面板 */
   const applyKeyboardDoubleTapOnly = useCallback(() => {
+    clearSingleTapDeferTimer();
     const now = Date.now();
     const prev = doubleTapRef.current;
     if (prev && now - prev.time <= DOUBLE_TAP_MAX_MS) {
@@ -96,7 +113,7 @@ export default function FloatBallShell({
       return;
     }
     doubleTapRef.current = { time: now, x: 0, y: 0 };
-  }, [onTap]);
+  }, [onTap, clearSingleTapDeferTimer]);
 
   const publish = useCallback(() => {
     const ix = ixRef.current;
@@ -282,8 +299,9 @@ export default function FloatBallShell({
     () => () => {
       clearLongPressTimer();
       stopDragSettleLoop();
+      clearSingleTapDeferTimer();
     },
-    [clearLongPressTimer, stopDragSettleLoop],
+    [clearLongPressTimer, clearSingleTapDeferTimer, stopDragSettleLoop],
   );
 
   return (

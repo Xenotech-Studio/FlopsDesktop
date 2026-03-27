@@ -1,6 +1,7 @@
 const { app } = require("electron");
 const fs = require("fs");
 const path = require("path");
+const { DEFAULT_PRIMARY, resolvePrimaryFromSettings } = require("./quickOpenGlobalShortcut");
 
 const SETTINGS_FILENAME = "settings.json";
 const OPEN_CONVERSATIONS_FILENAME = "open-conversations.json";
@@ -77,6 +78,7 @@ function readWindowCloseSetting() {
         floatBallSizeByStyle: undefined,
         floatBallPosByStyle: undefined,
         floatBallStyle: "orb",
+        quickOpenGlobalPrimaryAccelerator: DEFAULT_PRIMARY,
       };
     const raw = fs.readFileSync(p, "utf8");
     const data = JSON.parse(raw);
@@ -93,6 +95,7 @@ function readWindowCloseSetting() {
       floatBallPosByStyle: normalizeFloatBallPosByStyle(data.floatBallPosByStyle),
       floatBallStyle:
         typeof data.floatBallStyle === "string" && data.floatBallStyle.trim() ? data.floatBallStyle.trim() : "orb",
+      quickOpenGlobalPrimaryAccelerator: resolvePrimaryFromSettings(data),
     };
   } catch (_error) {
     return {
@@ -104,6 +107,7 @@ function readWindowCloseSetting() {
       floatBallSizeByStyle: undefined,
       floatBallPosByStyle: undefined,
       floatBallStyle: "orb",
+      quickOpenGlobalPrimaryAccelerator: DEFAULT_PRIMARY,
     };
   }
 }
