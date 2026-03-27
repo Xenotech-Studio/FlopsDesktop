@@ -1610,7 +1610,8 @@ function App() {
         selectMainTab("settings");
         const sec = payload.settingsSection;
         if (typeof sec === "string" && sec.trim()) {
-          setActiveSettingsSection(sec.trim());
+          const id = sec.trim();
+          setActiveSettingsSection(id === "cli" ? "general" : id);
         }
       }
     });
@@ -2323,7 +2324,6 @@ function App() {
               onRefreshUsageSummary={loadUsageSummary}
               initialAgentId={settingsAgentsTargetAgentId}
               focusAgentsToken={settingsAgentsFocusToken}
-              serverBaseUrl={serverBaseUrl}
             />
                     ) : null}
                                   </div>

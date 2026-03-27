@@ -78,8 +78,6 @@ export default function SettingsTab({
   onRefreshUsageSummary,
   initialAgentId,
   focusAgentsToken,
-  /** 当前登录使用的服务器根 URL，用于「命令行 CLI」页拉取 /api/cli/info */
-  serverBaseUrl = "",
 }) {
   const handleOpenCliDownload = useCallback(async () => {
     const url = "https://flops.xenotech.studio/download";
@@ -110,10 +108,6 @@ export default function SettingsTab({
   const [agentSaveLoading, setAgentSaveLoading] = useState(false);
   const [agentSaveOk, setAgentSaveOk] = useState(false);
   const [agentDraftBase, setAgentDraftBase] = useState(null);
-  const [cliInfo, setCliInfo] = useState(null);
-  const [cliInfoLoading, setCliInfoLoading] = useState(false);
-  const [cliInfoErr, setCliInfoErr] = useState(null);
-  const [cliCopyOk, setCliCopyOk] = useState(false);
   const [soulMax, setSoulMax] = useState(DEFAULT_SOUL_MAX);
   const [memoryLongMax, setMemoryLongMax] = useState(DEFAULT_MEMORY_LONG_MAX);
   const [memoryRecentMax, setMemoryRecentMax] = useState(DEFAULT_MEMORY_RECENT_MAX);
@@ -123,7 +117,6 @@ export default function SettingsTab({
   const [deskPetSize, setDeskPetSize] = useState(60);
   const [deskPetMin, setDeskPetMin] = useState(40);
   const [deskPetMax, setDeskPetMax] = useState(100);
-  const [deskPetDefault, setDeskPetDefault] = useState(60);
   const [deskPetStyle, setDeskPetStyle] = useState("orb");
   const [deskPetStyleOptions, setDeskPetStyleOptions] = useState([{ id: "orb", label: "Orb（默认）" }]);
   const [deskPetLoaded, setDeskPetLoaded] = useState(false);
@@ -155,7 +148,6 @@ export default function SettingsTab({
     setDeskPetEnabled(Boolean(r?.floatBallEnabled));
     setDeskPetMin(min);
     setDeskPetMax(max);
-    setDeskPetDefault(def);
     setDeskPetStyle(styleId);
     setDeskPetStyleOptions(options.length > 0 ? options : [{ id: "orb", label: "Orb（默认）" }]);
     setDeskPetSize(size);
@@ -292,31 +284,6 @@ export default function SettingsTab({
     setAgentFileTab("memory-long");
   }, [activeSection, initialAgentId, focusAgentsToken]);
 
-  useEffect(() => {
-    if (activeSection !== "cli" || !String(serverBaseUrl || "").trim()) return;
-    let cancelled = false;
-    const base = String(serverBaseUrl).replace(/\/$/, "");
-    setCliInfoLoading(true);
-    setCliInfoErr(null);
-    (async () => {
-      try {
-        const res = await fetch(`${base}/api/cli/info`);
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          throw new Error(data?.detail || res.statusText || "加载失败");
-        }
-        if (!cancelled) setCliInfo(data);
-      } catch (e) {
-        if (!cancelled) setCliInfoErr(e?.message || String(e));
-      } finally {
-        if (!cancelled) setCliInfoLoading(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [activeSection, serverBaseUrl]);
-
   const saveAgentsMemory = useCallback(async () => {
     if (!selectedAgentId || !coreApi?.setAgentFile) return;
     setAgentSaveLoading(true);
@@ -433,7 +400,6 @@ export default function SettingsTab({
     { id: "deskPet", label: "桌宠" },
     { id: "agents", label: "Agents" },
     { id: "usage", label: "用量统计" },
-    { id: "cli", label: "命令行 CLI" },
     { id: "updates", label: "应用更新" },
   ];
 
@@ -880,44 +846,12 @@ export default function SettingsTab({
                 </select>
               </div>
               <div style={{ marginTop: 18 }}>
-                <div
-                  className="startup-toggle-row"
-                  style={{ alignItems: "center", flexWrap: "wrap", rowGap: 8, columnGap: 12 }}
-                >
+                <div className="startup-toggle-row" style={{ marginTop: 0 }}>
                   <span className="startup-toggle-label">桌宠尺寸</span>
-                  <button
-                    type="button"
-                    disabled={
-                      deskPetBusy || !deskPetLoaded || !coreApi?.deskPet?.setFloatBallSize || deskPetSize === deskPetDefault
-                    }
-                    onClick={async () => {
-                      if (!coreApi?.deskPet?.setFloatBallSize) return;
-                      setDeskPetSize(deskPetDefault);
-                      setDeskPetBusy(true);
-                      setDeskPetErr("");
-                      try {
-                        await coreApi.deskPet.setFloatBallSize({ floatBallSize: deskPetDefault });
-                      } catch (e) {
-                        setDeskPetErr(e?.message || String(e));
-                      } finally {
-                        setDeskPetBusy(false);
-                      }
-                    }}
-                    style={{
-                      border: "none",
-                      background: "transparent",
-                      cursor: deskPetBusy ? "not-allowed" : "pointer",
-                      color: "#6366f1",
-                      textDecoration: "underline",
-                      padding: 0,
-                      font: "inherit",
-                    }}
-                  >
-                    恢复默认（{deskPetDefault}px）
-                  </button>
                 </div>
                 <input
                   type="range"
+                  className="settings-deskpet-size-range"
                   min={deskPetMin}
                   max={deskPetMax}
                   step={1}
@@ -939,7 +873,6 @@ export default function SettingsTab({
                       }
                     }, 450);
                   }}
-                  style={{ width: "100%", maxWidth: 360, marginTop: 10, display: "block" }}
                   aria-label="悬浮球边长"
                 />
                 <p className="settings-section-desc" style={{ marginTop: 10 }}>
@@ -1200,60 +1133,6 @@ export default function SettingsTab({
                   errClassName="usage-stats-err"
                 />
               </div>
-            </section>
-          ) : null}
-
-          {activeSection === "cli" ? (
-            <section className="settings-section">
-              <h4 className="settings-section-title">命令行安装（Linux / macOS）</h4>
-              <p className="settings-section-desc">
-                以下命令连接当前账号使用的服务器（{String(serverBaseUrl || "").trim() || "—"}）。管理员需在 Web
-                后台发布对应平台的 headless 包后，在线安装脚本才能拉到压缩包。
-              </p>
-              {!String(serverBaseUrl || "").trim() ? (
-                <p className="settings-section-desc">请先登录以获取服务器地址。</p>
-              ) : null}
-              {cliInfoLoading ? <p className="settings-section-desc">加载中…</p> : null}
-              {cliInfoErr ? <p className="settings-soul-err">{cliInfoErr}</p> : null}
-              {cliInfo?.install_shell_one_liner ? (
-                <>
-                  <pre className="settings-cli-snippet">{cliInfo.install_shell_one_liner}</pre>
-                  <button
-                    type="button"
-                    className="app-update-check-btn"
-                    onClick={async () => {
-                      try {
-                        await navigator.clipboard.writeText(cliInfo.install_shell_one_liner);
-                        setCliCopyOk(true);
-                        setTimeout(() => setCliCopyOk(false), 2000);
-                      } catch {
-                        setCliCopyOk(false);
-                      }
-                    }}
-                  >
-                    {cliCopyOk ? "已复制" : "复制命令"}
-                  </button>
-                </>
-              ) : null}
-              {cliInfo?.note ? (
-                <p className="settings-section-desc" style={{ marginTop: "12px" }}>
-                  {cliInfo.note}
-                </p>
-              ) : null}
-              {Array.isArray(cliInfo?.published) && cliInfo.published.length > 0 ? (
-                <div style={{ marginTop: "12px" }}>
-                  <h4 className="settings-section-title" style={{ fontSize: "14px", marginBottom: "6px" }}>
-                    当前已发布的包
-                  </h4>
-                  <ul className="settings-section-desc" style={{ margin: 0, paddingLeft: "1.25rem" }}>
-                    {cliInfo.published.map((row) => (
-                      <li key={`${row.version}-${row.variant}`}>
-                        {row.variant} · v{row.version} · {row.archive_ext || "—"}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              ) : null}
             </section>
           ) : null}
 
