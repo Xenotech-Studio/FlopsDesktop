@@ -20,6 +20,7 @@ const DRAG_IDLE_DEADZONE = 0.03;
  * @param {object} props
  * @param {(interaction: import('./floatBallInteractionState.js').FloatBallInteractionState) => React.ReactNode} props.children
  * @param {() => void} props.onTap 连续两次轻点（时间/位移窗口内）时触发，用于打开主界面等
+ * @param {() => void} [props.onSingleTap] 指针轻点一次时触发（双击的第一下也会触发；键盘不触发）
  * @param {(dx: number, dy: number) => void} props.onMoveBy
  * @param {string} [props.ariaLabel]
  * @param {string} [props.className]
@@ -31,6 +32,7 @@ const DRAG_IDLE_DEADZONE = 0.03;
 export default function FloatBallShell({
   children,
   onTap,
+  onSingleTap,
   onMoveBy,
   ariaLabel = "悬浮球",
   className = "",
@@ -64,7 +66,7 @@ export default function FloatBallShell({
   /** @type {React.MutableRefObject<{ time: number; x: number; y: number } | null>} */
   const doubleTapRef = useRef(null);
 
-  const tryDoubleTap = useCallback(
+  const applyPointerTap = useCallback(
     (clientX, clientY) => {
       const now = Date.now();
       const prev = doubleTapRef.current;
@@ -77,9 +79,24 @@ export default function FloatBallShell({
         }
       }
       doubleTapRef.current = { time: now, x: clientX, y: clientY };
+      if (typeof onSingleTap === "function") {
+        onSingleTap();
+      }
     },
-    [onTap],
+    [onTap, onSingleTap],
   );
+
+  /** 无障碍：仅双次 Enter/Space 打开主界面，避免误触旁侧面板 */
+  const applyKeyboardDoubleTapOnly = useCallback(() => {
+    const now = Date.now();
+    const prev = doubleTapRef.current;
+    if (prev && now - prev.time <= DOUBLE_TAP_MAX_MS) {
+      doubleTapRef.current = null;
+      onTap();
+      return;
+    }
+    doubleTapRef.current = { time: now, x: 0, y: 0 };
+  }, [onTap]);
 
   const publish = useCallback(() => {
     const ix = ixRef.current;
@@ -234,11 +251,11 @@ export default function FloatBallShell({
         e.currentTarget.releasePointerCapture(e.pointerId);
       } catch (_err) {}
       if (!d.didDrag && !d.longPressTriggered && Date.now() - d.startTime <= clickMaxMs) {
-        tryDoubleTap(e.clientX, e.clientY);
+        applyPointerTap(e.clientX, e.clientY);
       }
       publish();
     },
-    [clearLongPressTimer, clickMaxMs, publish, stopDragSettleLoop, tryDoubleTap],
+    [applyPointerTap, clearLongPressTimer, clickMaxMs, publish, stopDragSettleLoop],
   );
 
   const onPointerCancel = useCallback(
@@ -279,7 +296,7 @@ export default function FloatBallShell({
       onKeyDown={(e) => {
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
-          tryDoubleTap(0, 0);
+          applyKeyboardDoubleTapOnly();
         }
       }}
       onPointerEnter={onPointerEnter}

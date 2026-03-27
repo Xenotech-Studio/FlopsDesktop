@@ -1,11 +1,13 @@
 const path = require("path");
 const { BrowserWindow, screen } = require("electron");
+const { computeQuickChatWindowPlacement } = require("./deskPetQuickChatGeometry");
 
 /**
  * 桌宠（悬浮球）仅 Electron 主进程 + 本地 settings.json，不经 Flops Runtime「Core」HTTP。
- * IPC 使用 app:deskPet:*，与 core:chat / core:auth 等区分。
+ * 快捷对话为独立 BrowserWindow（`float-ball-quick`），与球窗分离。
  */
 const FLOAT_BALL_WEB_HASH = "float-ball";
+const FLOAT_BALL_QUICK_CHAT_HASH = "float-ball-quick";
 /** 未在 settings.json 写 floatBallSize 时使用；改此常数后需重启整个应用才会生效 */
 const DEFAULT_BALL_SIZE = 60;
 const DEFAULT_BALL_STYLE = "orb";
@@ -22,10 +24,155 @@ const DESK_PET_STYLE_OPTIONS = [
 
 let floatBallWindow = null;
 let moveSaveTimer = null;
+let deskPetQuickChatWindow = null;
+/** 用户是否希望快捷对话窗打开（隐藏时仍为 true 则球移动时要跟贴） */
+let deskPetQuickChatOpen = false;
+let quickChatExpandExtraPx = 0;
+const QUICK_CHAT_PANEL_MIN_H = 260;
+const QUICK_CHAT_EXPAND_EXTRA = 360;
+const QUICK_CHAT_PANEL_W = 280;
+const QUICK_CHAT_GAP = 10;
+
 let ctx = null;
 
 function isFloatBallWindow(win) {
   return Boolean(win && win === floatBallWindow);
+}
+
+function isDeskPetQuickChatWindow(win) {
+  return Boolean(win && win === deskPetQuickChatWindow);
+}
+
+function isDeskPetFloatingFamilyWindow(win) {
+  return isFloatBallWindow(win) || isDeskPetQuickChatWindow(win);
+}
+
+function applyDeskPetQuickChatBounds() {
+  if (!floatBallWindow || floatBallWindow.isDestroyed()) return;
+  if (!deskPetQuickChatWindow || deskPetQuickChatWindow.isDestroyed()) return;
+  const wb = floatBallWindow.getBounds();
+  const sz = getBallSizePx();
+  const { rect, layout } = computeQuickChatWindowPlacement({
+    ballWindowBounds: wb,
+    ballSize: sz,
+    expandExtra: quickChatExpandExtraPx,
+    panelWidth: QUICK_CHAT_PANEL_W,
+    panelGap: QUICK_CHAT_GAP,
+    panelMinHeight: QUICK_CHAT_PANEL_MIN_H,
+  });
+  try {
+    deskPetQuickChatWindow.setBounds(rect);
+  } catch (_e) {}
+  try {
+    const wc = deskPetQuickChatWindow.webContents;
+    if (!wc.isDestroyed()) wc.send("app:deskPet:quick-chat-layout", layout);
+  } catch (_e) {}
+}
+
+function repositionDeskPetQuickChatIfOpen() {
+  if (!deskPetQuickChatOpen) return;
+  applyDeskPetQuickChatBounds();
+}
+
+function destroyDeskPetQuickChatWindow() {
+  deskPetQuickChatOpen = false;
+  quickChatExpandExtraPx = 0;
+  if (deskPetQuickChatWindow && !deskPetQuickChatWindow.isDestroyed()) {
+    try {
+      deskPetQuickChatWindow.destroy();
+    } catch (_e) {}
+  }
+  deskPetQuickChatWindow = null;
+}
+
+function ensureDeskPetQuickChatWindow() {
+  if (deskPetQuickChatWindow && !deskPetQuickChatWindow.isDestroyed()) return deskPetQuickChatWindow;
+  if (!ctx) return null;
+  const windowIconPath = ctx.getSelectedIconPath();
+  const quick = new BrowserWindow({
+    width: QUICK_CHAT_PANEL_W,
+    height: QUICK_CHAT_PANEL_MIN_H,
+    frame: false,
+    transparent: true,
+    roundedCorners: false,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    resizable: false,
+    hasShadow: false,
+    focusable: true,
+    show: false,
+    icon: ctx.fs.existsSync(windowIconPath) ? windowIconPath : undefined,
+    webPreferences: {
+      preload: path.join(ctx.appRoot, "bridge", "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  });
+  deskPetQuickChatWindow = quick;
+  try {
+    if (process.platform === "darwin") {
+      quick.setAlwaysOnTop(true, "floating");
+      quick.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    } else {
+      quick.setVisibleOnAllWorkspaces(true);
+    }
+  } catch (_e) {}
+
+  quick.on("closed", () => {
+    deskPetQuickChatWindow = null;
+    deskPetQuickChatOpen = false;
+  });
+
+  quick.webContents.once("did-finish-load", () => {
+    if (!deskPetQuickChatOpen) return;
+    if (!deskPetQuickChatWindow || deskPetQuickChatWindow.isDestroyed()) return;
+    applyDeskPetQuickChatBounds();
+    try {
+      deskPetQuickChatWindow.show();
+    } catch (_e) {}
+    try {
+      deskPetQuickChatWindow.focus();
+    } catch (_e) {}
+  });
+
+  if (ctx.app.isPackaged) {
+    quick.loadFile(path.join(ctx.appRoot, "dist", "index.html"), { hash: FLOAT_BALL_QUICK_CHAT_HASH });
+  } else {
+    quick.loadURL(`http://localhost:3000/#/${FLOAT_BALL_QUICK_CHAT_HASH}`);
+  }
+
+  return quick;
+}
+
+function showDeskPetQuickChat() {
+  if (!floatBallWindow || floatBallWindow.isDestroyed()) return { ok: false, error: "no ball" };
+  deskPetQuickChatOpen = true;
+  quickChatExpandExtraPx = 0;
+  const w = ensureDeskPetQuickChatWindow();
+  if (!w) return { ok: false, error: "no ctx" };
+  if (w.webContents.isLoading()) {
+    return { ok: true, open: true };
+  }
+  applyDeskPetQuickChatBounds();
+  try {
+    w.show();
+  } catch (_e) {}
+  try {
+    w.focus();
+  } catch (_e) {}
+  return { ok: true, open: true };
+}
+
+function hideDeskPetQuickChat() {
+  deskPetQuickChatOpen = false;
+  quickChatExpandExtraPx = 0;
+  if (deskPetQuickChatWindow && !deskPetQuickChatWindow.isDestroyed()) {
+    try {
+      deskPetQuickChatWindow.hide();
+    } catch (_e) {}
+  }
+  return { ok: true, open: false };
 }
 
 function readCfg() {
@@ -149,6 +296,7 @@ function configure(c) {
 }
 
 function destroyFloatBallWindow() {
+  destroyDeskPetQuickChatWindow();
   if (moveSaveTimer) {
     clearTimeout(moveSaveTimer);
     moveSaveTimer = null;
@@ -223,6 +371,7 @@ function createFloatBallWindow() {
   };
 
   win.on("move", () => {
+    repositionDeskPetQuickChatIfOpen();
     if (moveSaveTimer) clearTimeout(moveSaveTimer);
     moveSaveTimer = setTimeout(savePos, 400);
   });
@@ -346,9 +495,25 @@ function registerIpcHandlers(ipcMain) {
     } catch (_e) {
       return { ok: false };
     }
+    repositionDeskPetQuickChatIfOpen();
+    return { ok: true };
+  });
+  ipcMain.handle("app:deskPet:toggleQuickChat", () => {
+    if (deskPetQuickChatOpen) return hideDeskPetQuickChat();
+    return showDeskPetQuickChat();
+  });
+  ipcMain.handle("app:deskPet:setQuickChatExpandExtra", (_event, payload) => {
+    const expanded = Boolean(payload && payload.expanded);
+    quickChatExpandExtraPx = expanded ? QUICK_CHAT_EXPAND_EXTRA : 0;
+    if (deskPetQuickChatOpen) applyDeskPetQuickChatBounds();
+    return { ok: true };
+  });
+  ipcMain.handle("app:deskPet:syncQuickChatLayout", () => {
+    if (deskPetQuickChatOpen) applyDeskPetQuickChatBounds();
     return { ok: true };
   });
   ipcMain.handle("app:deskPet:openMain", () => {
+    hideDeskPetQuickChat();
     openMainWindow();
     return { ok: true };
   });
@@ -369,6 +534,7 @@ function registerIpcHandlers(ipcMain) {
 module.exports = {
   configure,
   isFloatBallWindow,
+  isDeskPetFloatingFamilyWindow,
   destroyFloatBallWindow,
   setEnabled,
   showIfEnabled,

@@ -1,0 +1,315 @@
+/* 桌宠快捷区：发送前输入框有底，发送后气泡有底；气泡折叠不滚动，超长用展开 */
+
+.desk-pet-quick-chat {
+  box-sizing: border-box;
+  width: 280px;
+  flex: 0 0 280px;
+  max-height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding: 0;
+  margin: 0;
+  background: none;
+  border: none;
+  box-shadow: none;
+  color: rgba(255, 255, 255, 0.95);
+  font-size: 13px;
+  line-height: 1.5;
+  user-select: text;
+  -webkit-font-smoothing: antialiased;
+  /**
+   * 单行有底色胶囊高度 = wrap 上下 padding(5+5) + 输入区单行(line-height 26) = 36px。
+   * 圆角半径固定为该行高的一半（与 9999px 药丸在单行时等效，多行时为固定圆角）。
+   */
+  --desk-pet-input-capsule-single-h: 36px;
+  --desk-pet-input-capsule-radius: calc(var(--desk-pet-input-capsule-single-h) / 2);
+  /**
+   * 输入条（含图标列）写死最小宽度，需能盖住 placeholder「input for quick chat」+ 左右 padding + ↵。
+   * 与 DeskPetQuickChatPanel MIN_COMPOSE_WRAP_PX 保持一致；改文案或字号时请同步改大。
+   */
+  --desk-pet-input-wrap-min-w: 220px;
+}
+
+/* 行（左右边）与列（顶底边）：输入在上则气泡向下长；输入在下则气泡向上长 */
+.desk-pet-quick-chat--stack-input-top,
+.desk-pet-quick-chat--stack-input-bottom {
+  flex: 1;
+  align-self: stretch;
+  min-height: 0;
+  height: 100%;
+  max-height: none;
+}
+
+.desk-pet-quick-chat--stack-input-top {
+  justify-content: flex-start;
+}
+
+.desk-pet-quick-chat--stack-input-top .desk-pet-quick-chat__bubble-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  justify-content: flex-start;
+}
+
+.desk-pet-quick-chat--stack-input-bottom {
+  justify-content: flex-end;
+}
+
+.desk-pet-quick-chat--stack-input-bottom .desk-pet-quick-chat__bubble-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  justify-content: flex-end;
+}
+
+.desk-pet-quick-chat__bubble-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* 气泡：默认无底色；--tail-* 为小圆角朝向球（顺序：左上 右上 右下 左下） */
+.desk-pet-quick-chat__bubble {
+  margin: 0;
+  min-height: 2.5em;
+  padding: 10px 14px;
+  border-radius: 18px;
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  font-size: 13px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+}
+
+.desk-pet-quick-chat__bubble--tail-tl {
+  border-radius: 6px 18px 18px 18px;
+}
+
+.desk-pet-quick-chat__bubble--tail-tr {
+  border-radius: 18px 6px 18px 18px;
+}
+
+.desk-pet-quick-chat__bubble--tail-br {
+  border-radius: 18px 18px 6px 18px;
+}
+
+.desk-pet-quick-chat__bubble--tail-bl {
+  border-radius: 18px 18px 18px 6px;
+}
+
+/* 有回复/思考内容且非「准备下一条」时：气泡样式 */
+.desk-pet-quick-chat__bubble--chrome {
+  background: rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+/* 折叠：不滚动，裁切 */
+.desk-pet-quick-chat__bubble--clamped {
+  max-height: 5.75em;
+  overflow: hidden;
+}
+
+.desk-pet-quick-chat__bubble--expanded {
+  max-height: none;
+  overflow: visible;
+}
+
+.desk-pet-quick-chat__bubble--streaming {
+  opacity: 0.92;
+}
+
+.desk-pet-quick-chat__expand {
+  align-self: flex-start;
+  margin: 0 0 0 6px;
+  padding: 2px 8px;
+  border: none;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  color: rgba(255, 255, 255, 0.88);
+  font-size: 11px;
+  line-height: 1.3;
+  cursor: pointer;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+}
+
+.desk-pet-quick-chat__expand:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.desk-pet-quick-chat__expand:focus-visible {
+  outline: 1px solid rgba(255, 255, 255, 0.35);
+  outline-offset: 2px;
+}
+
+.desk-pet-quick-chat__error {
+  margin: 0;
+  padding: 0;
+  font-size: 11px;
+  line-height: 1.35;
+  color: #ffb4b4;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
+}
+
+/* 输入行：右侧 ↵；单行图标垂直居中，多行与底部留白一致（flex-end + wrap 下 padding） */
+.desk-pet-quick-chat__input-wrap {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  width: 100%;
+  min-width: var(--desk-pet-input-wrap-min-w);
+  min-height: var(--desk-pet-input-capsule-single-h);
+  box-sizing: border-box;
+}
+
+.desk-pet-quick-chat__input-wrap--single-row {
+  align-items: center;
+}
+
+.desk-pet-quick-chat__input-wrap--chrome {
+  padding: 5px 10px 5px 14px;
+  border-radius: var(--desk-pet-input-capsule-radius);
+  background: rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+/* 首条发送前：宽度由脚本按单行文字拉长，直至 100% 后再变多行（见 DeskPetQuickChatPanel syncInputLayout） */
+.desk-pet-quick-chat__input-wrap--composing {
+  width: fit-content;
+  max-width: 100%;
+  min-width: var(--desk-pet-input-wrap-min-w);
+}
+
+.desk-pet-quick-chat__input {
+  box-sizing: border-box;
+  flex: 1 1 auto;
+  min-width: 0;
+  width: auto;
+  min-height: 26px;
+  height: auto;
+  margin: 0;
+  padding: 5px 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 26px;
+  caret-color: rgba(255, 255, 255, 0.95);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+  resize: none;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  vertical-align: top;
+}
+
+.desk-pet-quick-chat__input-wrap--chrome .desk-pet-quick-chat__input {
+  padding: 0;
+}
+
+.desk-pet-quick-chat__input-return {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.42;
+  color: inherit;
+  user-select: none;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.35));
+}
+
+.desk-pet-quick-chat__input-return-icon {
+  flex-shrink: 0;
+  display: block;
+}
+
+.desk-pet-quick-chat__input::placeholder {
+  color: rgba(255, 255, 255, 0.42);
+}
+
+.desk-pet-quick-chat__input:focus {
+  outline: none;
+}
+
+.desk-pet-quick-chat__input:disabled {
+  opacity: 0.5;
+}
+
+.desk-pet-quick-chat__input-wrap:has(.desk-pet-quick-chat__input:disabled) .desk-pet-quick-chat__input-return {
+  opacity: 0.25;
+}
+
+/* 仅悬浮球窗口：整窗即球 */
+.float-ball-overlay-root--ball-only {
+  display: flex;
+  align-items: stretch;
+  justify-content: stretch;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+}
+
+/* 快捷对话独立窗口根：宽于 280 时靠向球一侧对齐面板 */
+.desk-pet-quick-chat-window-root {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+.desk-pet-quick-chat-window-root--col.desk-pet-quick-chat-window-root--h-left {
+  align-items: flex-start;
+}
+
+.desk-pet-quick-chat-window-root--col.desk-pet-quick-chat-window-root--h-right {
+  align-items: flex-end;
+}
+
+.desk-pet-quick-chat-window-root--col {
+  min-height: 100%;
+}
+
+.desk-pet-quick-chat-window-root--row {
+  flex-direction: row;
+  align-items: stretch;
+  justify-content: flex-end;
+  min-height: 100%;
+}
+
+.desk-pet-quick-chat-window-root--row.desk-pet-quick-chat-window-root--panel-right {
+  flex-direction: row-reverse;
+  justify-content: flex-end;
+}
+
+.desk-pet-quick-chat-window-root--h-left .desk-pet-quick-chat__input-wrap--composing {
+  align-self: flex-start;
+}
+
+.desk-pet-quick-chat-window-root--h-right .desk-pet-quick-chat__input-wrap--composing {
+  align-self: flex-end;
+}
+
+.desk-pet-quick-chat-window-root--panel-left .desk-pet-quick-chat__input-wrap--composing {
+  align-self: flex-end;
+}
+
+.desk-pet-quick-chat-window-root--panel-right .desk-pet-quick-chat__input-wrap--composing {
+  align-self: flex-start;
+}
+
+.float-ball-dock {
+  flex-shrink: 0;
+  position: relative;
+  width: 100%;
+  height: 100%;
+}

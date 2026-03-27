@@ -2,10 +2,11 @@ import React, { useCallback, useEffect, useState } from "react";
 import { FloatBallShell, getDeskPetVisualComponent } from "./floatBall/index.js";
 
 /**
- * Electron 悬浮球路由入口：文档透明背景 + Shell（交互/命中区） + 可替换的 Visual。
+ * Electron 悬浮球路由入口：仅球体命中区 + Visual；快捷对话在独立窗口。
  */
 export default function FloatBallOverlay() {
   const [visualStyle, setVisualStyle] = useState("orb");
+  const [ballSize, setBallSize] = useState(60);
 
   useEffect(() => {
     document.documentElement.style.background = "transparent";
@@ -25,13 +26,17 @@ export default function FloatBallOverlay() {
 
   useEffect(() => {
     let cancelled = false;
-    if (!deskPet?.getSettings) return;
+    if (!deskPet?.getSettings) return undefined;
     (async () => {
       try {
         const s = await deskPet.getSettings();
         if (cancelled) return;
         const id = typeof s?.floatBallStyle === "string" ? s.floatBallStyle.trim() : "";
         setVisualStyle(id || "orb");
+        const sz = Number(s?.floatBallSizeEffective);
+        if (Number.isFinite(sz) && sz > 0) {
+          setBallSize(Math.round(sz));
+        }
       } catch (_e) {}
     })();
     return () => {
@@ -43,6 +48,11 @@ export default function FloatBallOverlay() {
     if (deskPet && typeof deskPet.openMain === "function") {
       deskPet.openMain().catch(() => {});
     }
+  }, [deskPet]);
+
+  const toggleQuickChat = useCallback(() => {
+    if (!deskPet || typeof deskPet.toggleQuickChat !== "function") return;
+    deskPet.toggleQuickChat().catch(() => {});
   }, [deskPet]);
 
   const onMoveBy = useCallback(
@@ -57,12 +67,17 @@ export default function FloatBallOverlay() {
   const VisualComponent = getDeskPetVisualComponent(visualStyle);
 
   return (
-    <FloatBallShell
-      ariaLabel="双击打开 FlopsDesktop，拖动可移动"
-      onTap={onOpenMainDoubleTap}
-      onMoveBy={onMoveBy}
-    >
-      {(interaction) => <VisualComponent interaction={interaction} />}
-    </FloatBallShell>
+    <div className="float-ball-overlay-root float-ball-overlay-root--ball-only">
+      <div className="float-ball-dock" style={{ width: ballSize, height: ballSize }}>
+        <FloatBallShell
+          ariaLabel="单击打开快捷对话，双击打开 FlopsDesktop，拖动可移动"
+          onTap={onOpenMainDoubleTap}
+          onSingleTap={toggleQuickChat}
+          onMoveBy={onMoveBy}
+        >
+          {(interaction) => <VisualComponent interaction={interaction} />}
+        </FloatBallShell>
+      </div>
+    </div>
   );
 }

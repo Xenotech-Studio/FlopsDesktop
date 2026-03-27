@@ -9,6 +9,7 @@ import { compareVersions } from "./utils/version.js";
 import { mergeToolResultChunk } from "./utils/toolResultPatch.js";
 import LoginForm from "./components/LoginForm.jsx";
 import FloatBallOverlay from "./components/FloatBallOverlay.jsx";
+import FloatBallQuickChatOverlay from "./components/FloatBallQuickChatOverlay.jsx";
 import WelcomeDialog from "./components/WelcomeDialog.jsx";
 import ExecuterTab from "./components/ExecuterTab.jsx";
 import SettingsTab from "./components/SettingsTab.jsx";
@@ -2290,14 +2291,22 @@ function App() {
   );
 }
 
-const floatBallHash = (() => {
+const floatBallRoute = (() => {
   try {
     const raw = String(window.location.hash || "").replace(/^#/, "");
-    return raw === "float-ball" || raw === "/float-ball";
+    if (raw === "float-ball" || raw === "/float-ball") return "ball";
+    if (raw === "float-ball-quick" || raw === "/float-ball-quick") return "quick";
+    return null;
   } catch (_e) {
-    return false;
+    return null;
   }
 })();
 
 const root = createRoot(document.getElementById("root"));
-root.render(floatBallHash ? <FloatBallOverlay /> : <App />);
+if (floatBallRoute === "ball") {
+  root.render(<FloatBallOverlay />);
+} else if (floatBallRoute === "quick") {
+  root.render(<FloatBallQuickChatOverlay />);
+} else {
+  root.render(<App />);
+}

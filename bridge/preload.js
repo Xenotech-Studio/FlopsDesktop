@@ -121,6 +121,15 @@ contextBridge.exposeInMainWorld("flopsCore", {
     setFloatBallSize: (payload) => ipcRenderer.invoke("app:deskPet:setFloatBallSize", payload),
     setStyle: (payload) => ipcRenderer.invoke("app:deskPet:setStyle", payload),
     moveBy: (payload) => ipcRenderer.invoke("app:deskPet:moveBy", payload),
+    toggleQuickChat: () => ipcRenderer.invoke("app:deskPet:toggleQuickChat"),
+    setQuickChatExpandExtra: (payload) =>
+      ipcRenderer.invoke("app:deskPet:setQuickChatExpandExtra", payload),
+    syncQuickChatLayout: () => ipcRenderer.invoke("app:deskPet:syncQuickChatLayout"),
+    onQuickChatLayout: (cb) => {
+      const handler = (_e, layout) => cb(layout);
+      ipcRenderer.on("app:deskPet:quick-chat-layout", handler);
+      return () => ipcRenderer.removeListener("app:deskPet:quick-chat-layout", handler);
+    },
     openMain: () => ipcRenderer.invoke("app:deskPet:openMain"),
     getState: () => ipcRenderer.invoke("app:deskPet:getState"),
     setEnabled: (payload) => ipcRenderer.invoke("app:deskPet:setEnabled", payload),

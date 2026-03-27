@@ -77,7 +77,7 @@ function getMainWindow() {
 function hideAllWindowsToBackground() {
   const windows = BrowserWindow.getAllWindows();
   for (const win of windows) {
-    if (!win.isDestroyed() && !floatBall.isFloatBallWindow(win)) {
+    if (!win.isDestroyed() && !floatBall.isDeskPetFloatingFamilyWindow(win)) {
       win.hide();
     }
   }
@@ -192,7 +192,16 @@ function setupMainMenu() {
     },
     {
       label: "Edit",
-      submenu: [{ role: "undo" }, { role: "redo" }, { type: "separator" }, { role: "copy" }, { role: "paste" }],
+      submenu: [
+        { role: "undo" },
+        { role: "redo" },
+        { type: "separator" },
+        { role: "cut" },
+        { role: "copy" },
+        { role: "paste" },
+        { type: "separator" },
+        { role: "selectAll" },
+      ],
     },
     {
       label: "View",
