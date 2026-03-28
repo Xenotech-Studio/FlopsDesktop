@@ -159,6 +159,12 @@ contextBridge.exposeInMainWorld("flopsCore", {
       ipcRenderer.on("app:deskPet:quick-chat-layout", handler);
       return () => ipcRenderer.removeListener("app:deskPet:quick-chat-layout", handler);
     },
+    /** 主进程原地调整球窗尺寸后通知球窗渲染层（避免整窗销毁重建） */
+    onBallSizeApplied: (cb) => {
+      const handler = (_e, data) => cb(data);
+      ipcRenderer.on("app:deskPet:ball-size-applied", handler);
+      return () => ipcRenderer.removeListener("app:deskPet:ball-size-applied", handler);
+    },
     /** 主进程每次 show 快捷对话窗时发送（hide 不销毁 WebContents，需据此重置面板状态） */
     onQuickChatShown: (cb) => {
       const handler = () => cb();

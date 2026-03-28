@@ -44,6 +44,16 @@ export default function FloatBallOverlay() {
     };
   }, [deskPet]);
 
+  useEffect(() => {
+    if (!deskPet?.onBallSizeApplied) return undefined;
+    return deskPet.onBallSizeApplied((data) => {
+      const sz = Number(data?.floatBallSize);
+      if (Number.isFinite(sz) && sz > 0) {
+        setBallSize(Math.round(sz));
+      }
+    });
+  }, [deskPet]);
+
   const onOpenMainDoubleTap = useCallback(() => {
     if (deskPet && typeof deskPet.openMain === "function") {
       deskPet.openMain().catch(() => {});

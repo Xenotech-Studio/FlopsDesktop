@@ -725,7 +725,27 @@ function showIfEnabled() {
   }
 }
 
-/** 销毁并重建悬浮窗（重新读 settings 里的 floatBallSize）；仅勾选开启时有效 */
+/** 原地改球窗边长（不销毁窗口），避免 Win/Linux 上销毁瞬间触发 window-all-closed → 误退出/误藏主窗 */
+function applyFloatBallSizeInPlace(sizePx) {
+  if (!floatBallWindow || floatBallWindow.isDestroyed()) return false;
+  const sz = Math.max(1, Math.round(Number(sizePx)) || 1);
+  const b = floatBallWindow.getBounds();
+  try {
+    floatBallWindow.setBounds({ x: b.x, y: b.y, width: sz, height: sz });
+  } catch (_e) {
+    return false;
+  }
+  repositionDeskPetQuickChatIfOpen();
+  try {
+    const wc = floatBallWindow.webContents;
+    if (wc && !wc.isDestroyed()) {
+      wc.send("app:deskPet:ball-size-applied", { floatBallSize: sz });
+    }
+  } catch (_e) {}
+  return true;
+}
+
+/** 销毁并重建悬浮窗（样式切换等）；仅勾选开启时有效 */
 function reloadFloatBallWindow() {
   if (!ctx) return;
   if (!readCfg().enabled) return;
@@ -788,7 +808,11 @@ function registerIpcHandlers(ipcMain) {
     const bounds = getSizeBoundsByStyle(style);
     const clamped = clampSizeByBounds(n, bounds);
     writeStoredSizeForStyle(style, clamped);
-    reloadFloatBallWindow();
+    if (readCfg().enabled) {
+      if (!applyFloatBallSizeInPlace(clamped)) {
+        createFloatBallWindow();
+      }
+    }
     return { ok: true, floatBallSize: clamped };
   });
   ipcMain.handle("app:deskPet:setStyle", (_event, payload) => {
