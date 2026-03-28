@@ -684,6 +684,11 @@ function ChatConversationPanel({
         ) : null}
         {!conversationDeleted && messages.length > 0
           ? (() => {
+              const lastMsg = messages[messages.length - 1];
+              const showNoAssistantReplyHint = !loading && !bootLoading && lastMsg?.role === "user";
+              const noReplyAfterUserIndex = showNoAssistantReplyHint
+                ? messages.filter((m) => m.role === "user").length - 1
+                : -1;
               let lastAssistantIdx = -1;
               for (let i = messages.length - 1; i >= 0; i--) {
                 if (messages[i].role === "assistant") {
@@ -691,7 +696,9 @@ function ChatConversationPanel({
                   break;
                 }
               }
-              return messages.map((msg, idx) => {
+              return (
+                <>
+                  {messages.map((msg, idx) => {
                 if (msg.role === "error") {
                   const afterUserIndexErr = messages.slice(0, idx).filter((m) => m.role === "user").length - 1;
                   return (
@@ -834,7 +841,26 @@ function ChatConversationPanel({
                     </div>
                   </div>
                 );
-              });
+                  })}
+                  {showNoAssistantReplyHint && noReplyAfterUserIndex >= 0 ? (
+                    <div className="assistant-bubble-wrap" key="no-assistant-reply-hint">
+                      <div className="bubble assistant-bubble">
+                        <span className="bubble-role">Flops</span>
+                        <div className="tool-cards-wrap">
+                          <div className="assistant-text-block assistant-empty-reply-block">
+                            <MarkdownContent
+                              text="Flops未回复任何内容"
+                              showRegenerateButton
+                              onRegenerate={() => handleRegenerate(noReplyAfterUserIndex)}
+                              regenerateDisabled={!panelId || loading}
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  ) : null}
+                </>
+              );
             })()
           : null}
         {!conversationDeleted && loading ? (

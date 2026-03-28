@@ -73,6 +73,11 @@ export default function AppStreamMirror({
           <div className="empty">No messages yet. Start with a greeting.</div>
         ) : (
           (() => {
+            const lastMsg = messages[messages.length - 1];
+            const showNoAssistantReplyHint = !loading && lastMsg?.role === "user";
+            const noReplyAfterUserIndex = showNoAssistantReplyHint
+              ? messages.filter((m) => m.role === "user").length - 1
+              : -1;
             let lastAssistantIdx = -1;
             for (let i = messages.length - 1; i >= 0; i--) {
               if (messages[i].role === "assistant") {
@@ -80,7 +85,9 @@ export default function AppStreamMirror({
                 break;
               }
             }
-            return messages.map((msg, idx) => {
+            return (
+              <>
+                {messages.map((msg, idx) => {
               if (msg.role === "error") {
                 const afterUserIndexErr = messages.slice(0, idx).filter((m) => m.role === "user").length - 1;
                 return (
@@ -193,7 +200,26 @@ export default function AppStreamMirror({
                   </div>
                 </div>
               );
-            });
+                })}
+                {showNoAssistantReplyHint && noReplyAfterUserIndex >= 0 ? (
+                  <div className="assistant-bubble-wrap" key="no-assistant-reply-hint">
+                    <div className="bubble assistant-bubble">
+                      <span className="bubble-role">Flops</span>
+                      <div className="tool-cards-wrap">
+                        <div className="assistant-text-block assistant-empty-reply-block">
+                          <MarkdownContent
+                            text="Flops未回复任何内容"
+                            showRegenerateButton
+                            onRegenerate={() => handleRegenerate(noReplyAfterUserIndex)}
+                            regenerateDisabled={!conversationId || loading}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+              </>
+            );
           })()
         )}
         {loading ? (
