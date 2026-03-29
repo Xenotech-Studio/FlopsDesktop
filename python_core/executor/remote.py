@@ -36,23 +36,16 @@ class ExecutorRemote:
         device_name: str,
         workspace_root: str,
         capabilities: List[str],
-        on_run_tool: Callable[
-            [
-                Callable[[str], None],
-                str,
-                str,
-                Dict[str, Any],
-            ],
-            Dict[str, Any],
-        ],
+        # 第 5 参 send_meta(set_dict) 可选：推送结构化字段（如 executor_elapsed_seconds），由服务端经 tool_result_chunk set 合并
+        on_run_tool: Callable[..., Dict[str, Any]],
         stop_event: Optional[threading.Event] = None,
         on_connected: Optional[Callable[[], None]] = None,
         on_disconnected: Optional[Callable[[str], None]] = None,
         get_capabilities: Optional[Callable[[], List[str]]] = None,
     ) -> None:
         """
-        在调用线程中运行 WebSocket 循环：连接、auth、收 run_tool 时调用 on_run_tool(send_chunk, task_id, tool_name, arguments)，
-        send_chunk(chunk) 用于流式输出；返回 result 后发送 result/failed。
+        在调用线程中运行 WebSocket 循环：连接、auth、收 run_tool 时调用 on_run_tool(send_chunk, task_id, tool_name, arguments, send_meta)，
+        send_chunk(chunk) 用于流式输出；send_meta(set_dict) 可选，用于推送结构化字段（如累计耗时）；返回 result 后发送 result/failed。
         stop_event 置位时退出。on_connected/on_disconnected 用于更新状态。
         get_capabilities 若提供，则空闲超时或每次 run_tool 完成后会发送 update_capabilities，便于服务端同步能力变化。
         """
@@ -123,8 +116,22 @@ class ExecutorRemote:
                         except Exception:
                             pass
 
+                    def _send_meta(set_payload: Dict[str, Any]) -> None:
+                        if not set_payload:
+                            return
+                        try:
+                            with ws_send_lock:
+                                ws.send(
+                                    json.dumps(
+                                        {"type": "stream_meta", "task_id": tid, "set": set_payload},
+                                        ensure_ascii=False,
+                                    )
+                                )
+                        except Exception:
+                            pass
+
                     try:
-                        result = on_run_tool(_send_chunk, tid, tname, args)
+                        result = on_run_tool(_send_chunk, tid, tname, args, _send_meta)
                         with ws_send_lock:
                             ws.send(json.dumps({"type": "result", "task_id": tid, "result": result}))
                     except Exception as e:

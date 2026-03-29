@@ -606,6 +606,7 @@ class RuntimeService:
         payload: Dict[str, Any],
         stream_sender: Optional[Any] = None,
         task_id: Optional[str] = None,
+        meta_sender: Optional[Any] = None,
     ) -> Dict[str, Any]:
         self._cancel_all_event.clear()
         command = str(payload.get("command") or "").strip()
@@ -649,6 +650,21 @@ class RuntimeService:
         result_holder: Dict[str, str] = {}
         start_time = time.time()
         stop_reader = threading.Event()
+        meta_stop = threading.Event()
+        meta_thread: Optional[threading.Thread] = None
+
+        def _emit_elapsed_meta() -> None:
+            if not meta_sender:
+                return
+            try:
+                meta_sender({"executor_elapsed_seconds": max(0, int(time.time() - start_time))})
+            except Exception:
+                pass
+
+        def _meta_tick_loop() -> None:
+            while not meta_stop.wait(1.0):
+                _emit_elapsed_meta()
+
         try:
             proc, reader_thread, result_holder = run_via_user_shell(
                 command,
@@ -662,6 +678,10 @@ class RuntimeService:
                     self._active_processes[task_id] = proc
 
             reader_thread.start()
+
+            if meta_sender:
+                meta_thread = threading.Thread(target=_meta_tick_loop, name="exec-elapsed-meta", daemon=True)
+                meta_thread.start()
 
             while True:
                 if self._cancel_all_event.is_set():
@@ -692,10 +712,15 @@ class RuntimeService:
         except subprocess.TimeoutExpired as exc:
             raise RuntimeErrorResponse(504, f"Command timed out after {timeout_seconds}s") from exc
         finally:
+            _emit_elapsed_meta()
+            meta_stop.set()
+            if meta_thread is not None:
+                meta_thread.join(timeout=2.0)
             with self._active_process_lock:
                 if task_id and task_id in self._active_processes:
                     del self._active_processes[task_id]
 
+        elapsed_final = max(0, int(time.time() - start_time))
         return {
             "ok": True,
             "command": command,
@@ -705,6 +730,8 @@ class RuntimeService:
             "exit_code": int(proc.returncode if proc is not None and proc.returncode is not None else 1),
             "stdout": (stdout_str or "")[-12000:],
             "stderr": (stderr_str or "")[-12000:],
+            "executor_timeout_seconds": int(timeout_seconds),
+            "executor_elapsed_seconds": elapsed_final,
         }
 
     def list_workspace_files(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -1176,10 +1203,16 @@ class RuntimeService:
         arguments: Dict[str, Any],
         task: Optional[Dict[str, Any]] = None,
         stream_sender: Optional[Any] = None,
+        meta_sender: Optional[Any] = None,
     ) -> Dict[str, Any]:
         if tool_name == "local_exec_command":
             tid = (task or {}).get("task_id") if isinstance(task, dict) else None
-            return self.exec_workspace_command(arguments, stream_sender=stream_sender, task_id=tid)
+            return self.exec_workspace_command(
+                arguments,
+                stream_sender=stream_sender,
+                task_id=tid,
+                meta_sender=meta_sender,
+            )
         if tool_name == "local_list_files":
             return self.list_workspace_files(arguments)
         if tool_name == "local_read_file":
@@ -1203,13 +1236,20 @@ class RuntimeService:
         task_id: str,
         tool_name: str,
         arguments: Dict[str, Any],
+        send_meta: Optional[Any] = None,
     ) -> Dict[str, Any]:
         session = self.store.load()
         if not session:
             raise RuntimeErrorResponse(401, "Not logged in")
         device = self._device_info()
         task = {"task_id": task_id, "user_id": session.user_id, "device_id": device["device_id"]}
-        return self._run_local_tool_task(tool_name, arguments, task=task, stream_sender=send_chunk)
+        return self._run_local_tool_task(
+            tool_name,
+            arguments,
+            task=task,
+            stream_sender=send_chunk,
+            meta_sender=send_meta,
+        )
 
     def _get_executor_capabilities_list(self) -> List[str]:
         """与 get_executor_config() / runtime_info 一致，用于 WS 建连与连接内 update_capabilities。"""
