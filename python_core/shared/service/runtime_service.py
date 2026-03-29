@@ -26,6 +26,33 @@ from ...executor import run_summary
 from ...executor.remote import ExecutorRemote
 from ...executor.shell_runner import run_via_user_shell
 
+# 与 Flops server.py 本地工具超时策略一致：不在此使用 120/300 等短 fallback；缺省按一天，硬上限一天。
+_TOOL_TIMEOUT_CAP_SEC = 86400
+
+
+def _executor_timeout_seconds(raw: Any) -> int:
+    """payload 未提供或非法或非正时，按「一天」处理（与 server 端缺省一致）。"""
+    if raw is None or (isinstance(raw, str) and not str(raw).strip()):
+        return _TOOL_TIMEOUT_CAP_SEC
+    try:
+        v = int(raw)
+    except (TypeError, ValueError):
+        return _TOOL_TIMEOUT_CAP_SEC
+    if v <= 0:
+        return _TOOL_TIMEOUT_CAP_SEC
+    return max(1, min(v, _TOOL_TIMEOUT_CAP_SEC))
+
+
+def _cursor_agent_total_cap_seconds(raw: Any) -> int:
+    """0 表示不按总时长截断；否则限制在 1～86400 秒。"""
+    if raw is None or (isinstance(raw, str) and not str(raw).strip()):
+        return 0
+    try:
+        v = int(raw)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(v, _TOOL_TIMEOUT_CAP_SEC))
+
 
 class RuntimeService:
     def __init__(self, store: SessionStore, config_store: AppConfigStore):
@@ -585,8 +612,7 @@ class RuntimeService:
         if not command:
             raise RuntimeErrorResponse(400, "command is required")
         cwd_input = str(payload.get("cwd") or "").strip()
-        timeout_seconds = int(payload.get("timeout_seconds") or 120)
-        timeout_seconds = max(1, min(timeout_seconds, 600))
+        timeout_seconds = _executor_timeout_seconds(payload.get("timeout_seconds"))
         double_check_approved = bool(payload.get("__double_check_approved"))
 
         try:
@@ -844,10 +870,8 @@ class RuntimeService:
         if not prompt:
             raise RuntimeErrorResponse(400, "prompt is required for local_cursor_agent")
         cwd_input = str(payload.get("cwd") or "").strip()
-        stream_idle_timeout_seconds = int(payload.get("stream_idle_timeout_seconds") or 300)
-        stream_idle_timeout_seconds = max(60, min(stream_idle_timeout_seconds, 600))
-        max_total_seconds = int(payload.get("timeout_seconds") or 0)
-        max_total_seconds = max(0, min(max_total_seconds, 7200))  # 0 = no cap
+        stream_idle_timeout_seconds = _executor_timeout_seconds(payload.get("stream_idle_timeout_seconds"))
+        max_total_seconds = _cursor_agent_total_cap_seconds(payload.get("timeout_seconds"))
         cwd_path = self._resolve_workspace_path(cwd_input)
         if not cwd_path.exists() or not cwd_path.is_dir():
             raise RuntimeErrorResponse(404, f"Workspace path does not exist or is not a directory: {cwd_path}")
