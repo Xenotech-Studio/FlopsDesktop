@@ -6,7 +6,7 @@ import { withTimeout, streamChatMessage } from "./lib/streamChat.js";
 import { DEFAULT_SERVER_URL, LAST_LAUNCHED_VERSION_KEY } from "./constants.js";
 import { normalizeUsageCurrencyMode } from "./constants/pricingDisplay.js";
 import { compareVersions } from "./utils/version.js";
-import { mergeToolResultChunk } from "./utils/toolResultPatch.js";
+import { mergeToolResultChunk } from "./flops-chat-ui/utils/toolResultPatch.js";
 import LoginForm from "./components/LoginForm.jsx";
 import FloatBallOverlay from "./components/FloatBallOverlay.jsx";
 import FloatBallQuickChatOverlay from "./components/FloatBallQuickChatOverlay.jsx";

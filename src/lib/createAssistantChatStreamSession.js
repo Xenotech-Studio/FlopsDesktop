@@ -1,6 +1,6 @@
 import { mergeDocumentBlocks } from "../flops-chat-ui";
 import { saveDocumentToFlowdoc } from "./flowdocApi.js";
-import { mergeToolResultChunk } from "../utils/toolResultPatch.js";
+import { mergeToolResultChunk } from "../flops-chat-ui/utils/toolResultPatch.js";
 
 /**
  * 与 FlopsWeb chat_v2 SSE 对齐的助手流：解析事件并维护 localAssistantBlocks / finalText。
