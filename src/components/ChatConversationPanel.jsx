@@ -1,4 +1,4 @@
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState, Fragment } from "react";
 import {
   mergeDocumentBlocks,
   formatMessageTime,
@@ -6,6 +6,8 @@ import {
   ToolBlockRenderer,
   UsageHoverTooltip,
   USAGE_HINT_INLINE_ELLIPSIS_CLASS,
+  ContextCompressDivider,
+  resolveContextCompressDividerPlacement,
 } from "../flops-chat-ui";
 import DocumentBlockWrap from "./DocumentBlockWrap.jsx";
 import AgentPicker from "./AgentPicker.jsx";
@@ -19,6 +21,7 @@ import {
   formatUsageTiny,
   formatUsageHoverDetail,
   formatConversationUsageHeaderLine,
+  getConversationContextCompressMessagePercent,
 } from "../utils/formatUsage.js";
 import { withTimeout, streamChatMessage, streamChatV2SubscribeLoop } from "../lib/streamChat.js";
 import { createAssistantChatStreamSession } from "../lib/createAssistantChatStreamSession.js";
@@ -27,6 +30,42 @@ import { useComposerStackedLayout } from "../utils/useComposerStackedLayout.js";
 function isConversationNotFoundError(e) {
   const m = String(e?.message || e || "").toLowerCase();
   return m.includes("conversation not found");
+}
+
+/** `.chat-area` 等滚动容器内将摘要锚点滚到大致垂直居中 */
+function scrollChatToContextCompressCentered(scrollRootRef) {
+  const container = scrollRootRef?.current;
+  if (!container) return;
+  const anchor = container.querySelector("[data-flops-context-compress-anchor]");
+  if (!anchor) return;
+  const cr = container.getBoundingClientRect();
+  const er = anchor.getBoundingClientRect();
+  const anchorTopInContent = container.scrollTop + (er.top - cr.top);
+  const target = anchorTopInContent - container.clientHeight / 2 + er.height / 2;
+  const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+  container.scrollTo({ top: Math.min(maxScroll, Math.max(0, target)), behavior: "smooth" });
+}
+
+const TOOL_PACKAGE_NAV_NAMES = ["open_tool_packages", "close_tool_packages"];
+
+function isToolPackageNav(name) {
+  return TOOL_PACKAGE_NAV_NAMES.includes(name);
+}
+
+function getToolPackageNavLabel(name, args) {
+  let paths = [];
+  try {
+    const raw = typeof args === "string" ? args : args && typeof args === "object" ? JSON.stringify(args) : "{}";
+    const obj = typeof raw === "string" ? JSON.parse(raw || "{}") : raw;
+    paths = Array.isArray(obj.package_paths) ? obj.package_paths : [];
+  } catch (_) {
+    /* ignore */
+  }
+  const list = paths.map((p) => (typeof p === "string" ? p : String(p))).filter(Boolean);
+  const isOpen = name === "open_tool_packages";
+  if (list.length === 0) return isOpen ? "工具包已激活" : "工具包已关闭";
+  if (list.length === 1) return `${list[0]} 工具包已${isOpen ? "激活" : "关闭"}`;
+  return `${list[0]} 等 ${list.length} 个工具包已${isOpen ? "激活" : "关闭"}`;
 }
 
 /**
@@ -63,6 +102,8 @@ function ChatConversationPanel({
   const [rawServerMessages, setRawServerMessages] = useState([]);
   const [usageStats, setUsageStats] = useState(null);
   const [usageRuns, setUsageRuns] = useState([]);
+  const [activeContextSummaryId, setActiveContextSummaryId] = useState(null);
+  const [contextSummaries, setContextSummaries] = useState([]);
   const [messageInput, setMessageInput] = useState("");
   const [pendingAttachments, setPendingAttachments] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -121,6 +162,12 @@ function ChatConversationPanel({
       setRawServerMessages(raw);
       setUsageStats(conv.usage_stats ?? null);
       setUsageRuns(Array.isArray(conv.usage_runs) ? conv.usage_runs : []);
+      setActiveContextSummaryId(
+        typeof conv.active_context_summary_id === "string" && conv.active_context_summary_id.trim()
+          ? conv.active_context_summary_id.trim()
+          : null,
+      );
+      setContextSummaries(Array.isArray(conv.context_summaries) ? conv.context_summaries : []);
       setMessages(rawMessagesToLocal(raw));
       return true;
     } catch {
@@ -147,6 +194,51 @@ function ChatConversationPanel({
     }
     return m;
   }, [usageRuns, rawServerMessages]);
+
+  const conversationForContextCompress = useMemo(
+    () => ({
+      messages: rawServerMessages,
+      context_summaries: contextSummaries,
+      active_context_summary_id: activeContextSummaryId,
+    }),
+    [rawServerMessages, contextSummaries, activeContextSummaryId],
+  );
+
+  const contextCompressMessagePercent = useMemo(
+    () => getConversationContextCompressMessagePercent(conversationForContextCompress),
+    [
+      conversationForContextCompress,
+      conversationForContextCompress?.active_context_summary_id,
+      conversationForContextCompress?.context_summaries,
+      conversationForContextCompress?.messages,
+    ],
+  );
+
+  const lastAssistantMessageIndex = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i]?.role === "assistant") return i;
+    }
+    return -1;
+  }, [messages]);
+
+  const contextCompressScrollToAnchorTitle = "滚动到「摘要」位置（尽量居中）";
+
+  const scrollToContextCompressAnchor = useCallback(() => {
+    scrollChatToContextCompressCentered(chatAreaRef);
+  }, []);
+
+  const contextCompressPlacement = useMemo(
+    () =>
+      resolveContextCompressDividerPlacement({
+        messageCount: messages.length,
+        rawMessages: rawServerMessages,
+        contextSummaries,
+        activeContextSummaryId,
+      }),
+    [messages.length, rawServerMessages, contextSummaries, activeContextSummaryId],
+  );
+
+  const streamBlocksForUi = useMemo(() => mergeDocumentBlocks(currentAssistantBlocks), [currentAssistantBlocks]);
 
   const canSend = useMemo(
     () => Boolean(session && messageInput.trim() && !loading),
@@ -235,6 +327,8 @@ function ChatConversationPanel({
     setRawServerMessages([]);
     setUsageStats(null);
     setUsageRuns([]);
+    setActiveContextSummaryId(null);
+    setContextSummaries([]);
   }, [panelId]);
 
   useEffect(() => {
@@ -267,6 +361,12 @@ function ChatConversationPanel({
             setRawServerMessages(rawMessages);
             setUsageStats(conv?.usage_stats ?? null);
             setUsageRuns(Array.isArray(conv?.usage_runs) ? conv.usage_runs : []);
+            setActiveContextSummaryId(
+              typeof conv?.active_context_summary_id === "string" && conv.active_context_summary_id.trim()
+                ? conv.active_context_summary_id.trim()
+                : null,
+            );
+            setContextSummaries(Array.isArray(conv?.context_summaries) ? conv.context_summaries : []);
             const localMessages = rawMessagesToLocal(rawMessages);
             setMessages(localMessages);
             onConversationMetaUpdate?.(panelId, {
@@ -658,6 +758,73 @@ function ChatConversationPanel({
     }
   }
 
+  const renderBlock = (
+    block,
+    blockIdx,
+    keyPrefix,
+    _isStreaming = false,
+    regenOpts = null,
+    usageHint = null,
+    usageHoverTitle = null,
+    compressHint = null,
+    onCompressClick = null,
+    compressAriaLabel = null,
+  ) => {
+    if (block.type === "text") {
+      return (
+        <div key={`${keyPrefix}-text-${blockIdx}`} className="assistant-text-block">
+          <MarkdownContent
+            text={block.content}
+            showCopyButton={regenOpts?.showCopyButton ?? false}
+            showRegenerateButton={regenOpts?.showRegenerateButton ?? false}
+            onRegenerate={regenOpts?.onRegenerate}
+            regenerateDisabled={regenOpts?.disabled}
+            usageHint={usageHint || undefined}
+            usageHoverTitle={usageHoverTitle || undefined}
+            compressHint={compressHint || undefined}
+            onCompressClick={typeof onCompressClick === "function" ? onCompressClick : undefined}
+            compressAriaLabel={
+              typeof compressAriaLabel === "string" && compressAriaLabel.trim()
+                ? compressAriaLabel.trim()
+                : undefined
+            }
+          />
+        </div>
+      );
+    }
+    if (block.type === "document_block") {
+      return (
+        <div key={`${keyPrefix}-doc-${blockIdx}`} className="assistant-doc-block">
+          文档块
+        </div>
+      );
+    }
+    if (block.type === "tool") {
+      if (isToolPackageNav(block.tool_name)) {
+        return (
+          <div key={`${keyPrefix}-tool-nav-${blockIdx}`} className="tool-call-package-nav">
+            {getToolPackageNavLabel(block.tool_name, block.arguments)}
+          </div>
+        );
+      }
+      return (
+        <ToolBlockRenderer
+          key={`${keyPrefix}-tool-${blockIdx}`}
+          block={block}
+          cardKey={`${keyPrefix}-tool-${blockIdx}`}
+          conversationId={panelId}
+          toolCardViewMode={toolCardViewMode}
+          setToolCardMode={setToolCardMode}
+          stickyExpandVisibleByKey={stickyExpandVisibleByKey}
+          fileCardScrollRefs={fileCardScrollRefs}
+          onSafetyDecision={handleSafetyDecision}
+          submittingSafetyReviewId={submittingSafetyReviewId}
+        />
+      );
+    }
+    return null;
+  };
+
   return (
     <>
       <div
@@ -740,11 +907,11 @@ function ChatConversationPanel({
                         return last;
                       })()
                     : -1;
-                const segmentUsageHint =
+                const segmentTiny =
                   showTokenUsageInChat && usageByAssistantIdx[idx]
                     ? formatUsageTiny(usageByAssistantIdx[idx], { currencyMode: usageCurrencyDisplay })
-                    : undefined;
-                const segmentUsageHover =
+                    : "";
+                const segmentUsageHoverBase =
                   showTokenUsageInChat && usageByAssistantIdx[idx]
                     ? formatUsageHoverDetail(usageByAssistantIdx[idx], {
                         currencyMode: usageCurrencyDisplay,
@@ -752,58 +919,134 @@ function ChatConversationPanel({
                         selectedModelId: selectedModel,
                         scope: "segment",
                       })
-                    : undefined;
+                    : "";
+                const showCompressOnThisAssistant =
+                  showTokenUsageInChat &&
+                  panelId &&
+                  contextCompressMessagePercent != null &&
+                  idx === lastAssistantMessageIndex &&
+                  !loading;
+                const compressUsagePart = showCompressOnThisAssistant
+                  ? `${contextCompressMessagePercent}%已压缩`
+                  : "";
+                const ccPl = contextCompressPlacement;
+                const ccInside =
+                  ccPl?.kind === "insideAssistantBlocks" && ccPl.assistantMessageIndex === idx;
+                const ccBlockInsert =
+                  ccInside && Array.isArray(msg.blocks) && msg.blocks.length > 0
+                    ? Math.min(ccPl.insertBeforeBlockIndex, msg.blocks.length)
+                    : -1;
+
+                if (isUser) {
+                  return (
+                    <Fragment key={`user-${idx}`}>
+                      {contextCompressPlacement?.kind === "beforeIndex" &&
+                      idx === contextCompressPlacement.insertBeforeIndex ? (
+                        <ContextCompressDivider
+                          activeSummary={contextCompressPlacement.activeSummary}
+                          rawMessages={rawServerMessages}
+                        />
+                      ) : null}
+                      <div className="user-bubble-wrap">
+                        {msg.metadata?.timestamp ? (
+                          <div className="user-message-time">{formatMessageTime(msg.metadata.timestamp)}</div>
+                        ) : null}
+                        <div className="bubble user-bubble">{msg.content}</div>
+                      </div>
+                    </Fragment>
+                  );
+                }
+
+                const regenDisabled = !panelId || loading || bootLoading;
+                const onRegenerateForThis = afterUserIndex >= 0 ? () => handleRegenerate(afterUserIndex) : undefined;
+                const canRegenerate = afterUserIndex >= 0;
+
                 return (
-                  <div key={`${msg.role}-${idx}`} className={isUser ? "user-bubble-wrap" : "assistant-bubble-wrap"}>
-                    {isUser && msg.metadata?.timestamp ? (
-                      <div className="user-message-time">{formatMessageTime(msg.metadata.timestamp)}</div>
-                    ) : null}
-                    <div className={`bubble ${isUser ? "user-bubble" : "assistant-bubble"}`}>
-                      {!isUser ? <span className="bubble-role">Flops</span> : null}
-                      {!isUser && msg.blocks && msg.blocks.length > 0 ? (
+                  <div key={`assistant-${idx}`} className="assistant-bubble-wrap">
+                    <div className="bubble assistant-bubble">
+                      <span className="bubble-role">Flops</span>
+                      {msg.blocks && msg.blocks.length > 0 ? (
                         <>
                           <div className="tool-cards-wrap">
-                            {msg.blocks.map((block, blockIdx) =>
-                              block.type === "text" ? (
-                                <div key={`msg-text-${idx}-${blockIdx}`} className="assistant-text-block">
-                                  <MarkdownContent
-                                    text={block.content}
-                                    showCopyButton={isLastAssistant && blockIdx === lastTextBlockIdx}
-                                    showRegenerateButton={blockIdx === lastTextBlockIdx}
-                                    onRegenerate={afterUserIndex >= 0 ? () => handleRegenerate(afterUserIndex) : undefined}
-                                    regenerateDisabled={!panelId || loading}
-                                    usageHint={
-                                      blockIdx === lastTextBlockIdx ? segmentUsageHint : undefined
+                            {msg.blocks.map((block, blockIdx) => {
+                              const regenOpts =
+                                block.type === "text" && blockIdx === lastTextBlockIdx
+                                  ? {
+                                      onRegenerate: onRegenerateForThis,
+                                      disabled: regenDisabled,
+                                      showCopyButton: true,
+                                      showRegenerateButton: canRegenerate,
                                     }
-                                    usageHoverTitle={
-                                      blockIdx === lastTextBlockIdx ? segmentUsageHover : undefined
-                                    }
-                                  />
-                                </div>
-                              ) : block.type === "document_block" ? (
-                                <DocumentBlockWrap key={`msg-doc-${idx}-${blockIdx}`} block={block} />
-                              ) : (
-                                <ToolBlockRenderer
-                                  key={`msg-tool-${idx}-${blockIdx}`}
-                                  block={block}
-                                  cardKey={`${panelId}-msg-tool-${idx}-${blockIdx}`}
-                                  conversationId={panelId}
-                                  toolCardViewMode={toolCardViewMode}
-                                  setToolCardMode={setToolCardMode}
-                                  stickyExpandVisibleByKey={stickyExpandVisibleByKey}
-                                  fileCardScrollRefs={fileCardScrollRefs}
-                                  onSafetyDecision={handleSafetyDecision}
-                                  submittingSafetyReviewId={submittingSafetyReviewId}
-                                />
-                              ),
-                            )}
+                                  : null;
+                              const usageHintForBlock =
+                                block.type === "text" && blockIdx === lastTextBlockIdx
+                                  ? segmentTiny || undefined
+                                  : undefined;
+                              const usageHoverForBlock =
+                                block.type === "text" && blockIdx === lastTextBlockIdx
+                                  ? segmentUsageHoverBase || undefined
+                                  : undefined;
+                              const compressHintForBlock =
+                                block.type === "text" &&
+                                blockIdx === lastTextBlockIdx &&
+                                showCompressOnThisAssistant
+                                  ? compressUsagePart || undefined
+                                  : undefined;
+                              return (
+                                <Fragment key={`msg-${idx}-blkwrap-${blockIdx}`}>
+                                  {ccInside && ccBlockInsert === blockIdx && blockIdx < msg.blocks.length ? (
+                                    <ContextCompressDivider
+                                      activeSummary={ccPl.activeSummary}
+                                      rawMessages={rawServerMessages}
+                                    />
+                                  ) : null}
+                                  {block.type === "document_block" ? (
+                                    <DocumentBlockWrap key={`msg-doc-${idx}-${blockIdx}`} block={block} />
+                                  ) : (
+                                    renderBlock(
+                                      block,
+                                      blockIdx,
+                                      `msg-${idx}`,
+                                      false,
+                                      regenOpts,
+                                      usageHintForBlock,
+                                      usageHoverForBlock,
+                                      compressHintForBlock,
+                                      showCompressOnThisAssistant && blockIdx === lastTextBlockIdx
+                                        ? scrollToContextCompressAnchor
+                                        : null,
+                                      showCompressOnThisAssistant && blockIdx === lastTextBlockIdx
+                                        ? contextCompressScrollToAnchorTitle
+                                        : null,
+                                    )
+                                  )}
+                                </Fragment>
+                              );
+                            })}
+                            {ccInside && ccBlockInsert >= msg.blocks.length ? (
+                              <ContextCompressDivider
+                                activeSummary={ccPl.activeSummary}
+                                rawMessages={rawServerMessages}
+                              />
+                            ) : null}
                           </div>
-                          {showTokenUsageInChat && usageByAssistantIdx[idx] && lastTextBlockIdx < 0 ? (
+                          {showTokenUsageInChat &&
+                          (segmentTiny || compressUsagePart) &&
+                          lastTextBlockIdx < 0 ? (
                             <div className="assistant-text-block assistant-usage-toolbar-only">
                               <MarkdownContent
                                 text=""
-                                usageHint={segmentUsageHint}
-                                usageHoverTitle={segmentUsageHover}
+                                usageHint={segmentTiny || undefined}
+                                usageHoverTitle={segmentUsageHoverBase || undefined}
+                                compressHint={compressUsagePart || undefined}
+                                onCompressClick={
+                                  showCompressOnThisAssistant ? scrollToContextCompressAnchor : undefined
+                                }
+                                compressAriaLabel={
+                                  showCompressOnThisAssistant
+                                    ? contextCompressScrollToAnchorTitle
+                                    : undefined
+                                }
                               />
                             </div>
                           ) : null}
@@ -825,23 +1068,46 @@ function ChatConversationPanel({
                             </div>
                           ) : null}
                         </>
-                      ) : isUser ? (
-                        msg.content
                       ) : (
-                        <MarkdownContent
-                          text={msg.content}
-                          showCopyButton={isLastAssistant}
-                          showRegenerateButton
-                          onRegenerate={afterUserIndex >= 0 ? () => handleRegenerate(afterUserIndex) : undefined}
-                          regenerateDisabled={!panelId || loading}
-                          usageHint={segmentUsageHint}
-                          usageHoverTitle={segmentUsageHover}
-                        />
+                        <>
+                          {ccInside && ccPl.insertBeforeBlockIndex <= 0 ? (
+                            <ContextCompressDivider
+                              activeSummary={ccPl.activeSummary}
+                              rawMessages={rawServerMessages}
+                            />
+                          ) : null}
+                          <div className="assistant-text-block">
+                            <MarkdownContent
+                              text={msg.content || ""}
+                              showCopyButton={isLastAssistant}
+                              showRegenerateButton={canRegenerate}
+                              onRegenerate={onRegenerateForThis}
+                              regenerateDisabled={regenDisabled}
+                              usageHint={segmentTiny || undefined}
+                              usageHoverTitle={segmentUsageHoverBase || undefined}
+                              compressHint={compressUsagePart || undefined}
+                              onCompressClick={
+                                showCompressOnThisAssistant ? scrollToContextCompressAnchor : undefined
+                              }
+                              compressAriaLabel={
+                                showCompressOnThisAssistant
+                                  ? contextCompressScrollToAnchorTitle
+                                  : undefined
+                              }
+                            />
+                          </div>
+                        </>
                       )}
                     </div>
                   </div>
                 );
                   })}
+                  {contextCompressPlacement?.kind === "afterLastVisible" && messages.length > 0 ? (
+                    <ContextCompressDivider
+                      activeSummary={contextCompressPlacement.activeSummary}
+                      rawMessages={rawServerMessages}
+                    />
+                  ) : null}
                   {showNoAssistantReplyHint && noReplyAfterUserIndex >= 0 ? (
                     <div className="assistant-bubble-wrap" key="no-assistant-reply-hint">
                       <div className="bubble assistant-bubble">
@@ -880,17 +1146,35 @@ function ChatConversationPanel({
                 )
               </span>
               {(() => {
+                const compressOnStream =
+                  showTokenUsageInChat && panelId && contextCompressMessagePercent != null;
+                const streamCompressHint = compressOnStream
+                  ? `${contextCompressMessagePercent}%已压缩`
+                  : undefined;
                 const streamBlocks =
-                  currentAssistantBlocks.length > 0
-                    ? mergeDocumentBlocks(currentAssistantBlocks)
+                  streamBlocksForUi.length > 0
+                    ? streamBlocksForUi
                     : streamingText
                       ? mergeDocumentBlocks([{ type: "text", content: streamingText }])
                       : [];
+                let streamLastTextIdx = -1;
+                for (let i = 0; i < streamBlocks.length; i++) {
+                  if (streamBlocks[i]?.type === "text") streamLastTextIdx = i;
+                }
                 if (streamBlocks.length === 0) {
                   return (
                     <div className="tool-cards-wrap">
                       <div className="assistant-text-block">
-                        <MarkdownContent text={streamingText || "Thinking..."} />
+                        <MarkdownContent
+                          text={streamingText || "Thinking..."}
+                          compressHint={streamCompressHint}
+                          onCompressClick={
+                            compressOnStream ? scrollToContextCompressAnchor : undefined
+                          }
+                          compressAriaLabel={
+                            compressOnStream ? contextCompressScrollToAnchorTitle : undefined
+                          }
+                        />
                       </div>
                     </div>
                   );
@@ -898,25 +1182,29 @@ function ChatConversationPanel({
                 return (
                   <div className="tool-cards-wrap">
                     {streamBlocks.map((block, idx) =>
-                      block.type === "text" ? (
-                        <div key={`stream-text-${idx}`} className="assistant-text-block">
-                          <MarkdownContent text={block.content} />
-                        </div>
-                      ) : block.type === "document_block" ? (
+                      block.type === "document_block" ? (
                         <DocumentBlockWrap key={`stream-doc-${idx}`} block={block} />
                       ) : (
-                        <ToolBlockRenderer
-                          key={`stream-tool-${idx}`}
-                          block={block}
-                          cardKey={`${panelId}-stream-tool-${idx}`}
-                          conversationId={panelId}
-                          toolCardViewMode={toolCardViewMode}
-                          setToolCardMode={setToolCardMode}
-                          stickyExpandVisibleByKey={stickyExpandVisibleByKey}
-                          fileCardScrollRefs={fileCardScrollRefs}
-                          onSafetyDecision={handleSafetyDecision}
-                          submittingSafetyReviewId={submittingSafetyReviewId}
-                        />
+                        renderBlock(
+                          block,
+                          idx,
+                          "stream",
+                          true,
+                          null,
+                          undefined,
+                          undefined,
+                          block.type === "text" && idx === streamLastTextIdx ? streamCompressHint : undefined,
+                          compressOnStream &&
+                            block.type === "text" &&
+                            idx === streamLastTextIdx
+                            ? scrollToContextCompressAnchor
+                            : null,
+                          compressOnStream &&
+                            block.type === "text" &&
+                            idx === streamLastTextIdx
+                            ? contextCompressScrollToAnchorTitle
+                            : null,
+                        )
                       ),
                     )}
                   </div>

@@ -177,6 +177,211 @@ export function mapRawMessageIndexToLocalAssistantIndex(rawMessages) {
   return rawToLocal;
 }
 
+/**
+ * 原始 messages 每条记录下标 → rawMessagesToLocal 合并后的「气泡」下标（user 一条一泡，assistant+tool 多合一泡）。
+ */
+export function mapRawMessageIndexToLocalBubbleIndex(rawMessages) {
+  const rawToLocal = new Map();
+  let pendingMetadata = null;
+  const out = [];
+  let assistantGroup = [];
+
+  function flushAssistantGroup() {
+    if (assistantGroup.length === 0) return;
+    const groupMsgs = assistantGroup.map((x) => x.msg);
+    const one = coalesceAssistantTurn(groupMsgs);
+    if (one) {
+      out.push(one);
+      const localIdx = out.length - 1;
+      for (const { rawIndex } of assistantGroup) {
+        rawToLocal.set(rawIndex, localIdx);
+      }
+    }
+    assistantGroup = [];
+  }
+
+  const arr = rawMessages || [];
+  for (let i = 0; i < arr.length; i++) {
+    const msg = arr[i];
+    if (!msg || typeof msg.role !== "string") continue;
+    if (msg.role === "system") {
+      const parsed = parseMessageMetadataFromSystemContent(msg.content);
+      if (parsed) pendingMetadata = parsed;
+      continue;
+    }
+    if (msg.role === "user") {
+      flushAssistantGroup();
+      const inherited = pendingMetadata;
+      pendingMetadata = null;
+      const local = serverMessageToLocal(msg, inherited);
+      if (local) {
+        out.push(local);
+        rawToLocal.set(i, out.length - 1);
+      }
+      continue;
+    }
+    if (msg.role === "assistant" || msg.role === "tool") {
+      assistantGroup.push({ msg, rawIndex: i });
+      continue;
+    }
+  }
+  flushAssistantGroup();
+  return rawToLocal;
+}
+
+function insertBeforePreMergeToPostMerge(blocks, insertBeforePre) {
+  if (insertBeforePre <= 0) return 0;
+  if (!blocks || blocks.length === 0) return 0;
+  let i = 0;
+  let post = 0;
+  while (i < blocks.length) {
+    if (insertBeforePre === i) return post;
+    const b = blocks[i];
+    if (b.type === "tool" && b.tool_name === "start_doc_recording") {
+      let j = i + 1;
+      while (j < blocks.length) {
+        const next = blocks[j];
+        if (next.type === "text") {
+          if (insertBeforePre === j) return post;
+          j++;
+        } else if (next.type === "tool" && next.tool_name === "stop_doc_recording") {
+          if (insertBeforePre === j) return post;
+          j++;
+          break;
+        } else {
+          break;
+        }
+      }
+      post++;
+      i = j;
+      continue;
+    }
+    post++;
+    i++;
+  }
+  return post;
+}
+
+function extractAssistantGroupContainingRawIndex(arr, e) {
+  let pendingMetadata = null;
+  let assistantGroup = [];
+  for (let i = 0; i < arr.length; i++) {
+    const msg = arr[i];
+    if (!msg || typeof msg.role !== "string") continue;
+    if (msg.role === "system") {
+      const parsed = parseMessageMetadataFromSystemContent(msg.content);
+      if (parsed) pendingMetadata = parsed;
+      continue;
+    }
+    if (msg.role === "user") {
+      if (assistantGroup.some((x) => x.rawIndex === e)) return assistantGroup;
+      assistantGroup = [];
+      pendingMetadata = null;
+      continue;
+    }
+    if (msg.role === "assistant" || msg.role === "tool") {
+      assistantGroup.push({ msg, rawIndex: i });
+      continue;
+    }
+  }
+  if (assistantGroup.some((x) => x.rawIndex === e)) return assistantGroup;
+  return null;
+}
+
+function buildPreMergeBlocksWithRawStarts(group) {
+  const blocks = [];
+  const starts = [];
+  const messages = group.map((x) => x.msg);
+  let i = 0;
+  while (i < messages.length) {
+    const msg = messages[i];
+    const rawIdx = group[i].rawIndex;
+    if (msg.role === "assistant") {
+      const raw = (msg.content != null ? String(msg.content) : "").trim();
+      const text = raw || "";
+      if (text) {
+        blocks.push({ type: "text", content: text });
+        starts.push(rawIdx);
+      }
+      const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+      if (toolCalls.length > 0) {
+        for (let j = 0; j < toolCalls.length; j++) {
+          const tc = toolCalls[j];
+          const fn = typeof tc === "object" && tc && tc.function ? tc.function : {};
+          const name = fn.name != null && fn.name !== "" ? fn.name : "unknown";
+          const args =
+            typeof fn.arguments === "string"
+              ? fn.arguments
+              : JSON.stringify(fn.arguments != null ? fn.arguments : {});
+          const toolMsg = messages[i + 1 + j];
+          const result = toolMsg && toolMsg.role === "tool" ? parseToolMessageResult(toolMsg) : null;
+          const toolRawIdx = group[i + 1 + j].rawIndex;
+          blocks.push({
+            type: "tool",
+            tool_name: name,
+            status: "completed",
+            arguments: args,
+            result,
+          });
+          starts.push(toolRawIdx);
+        }
+        i += 1 + toolCalls.length;
+        continue;
+      }
+      i++;
+    } else if (msg.role === "tool") {
+      i++;
+    } else {
+      i++;
+    }
+  }
+  return { blocks, starts };
+}
+
+function findInsertBeforePreIndex(starts, e) {
+  for (let b = 0; b < starts.length; b++) {
+    if (starts[b] >= e) return b;
+  }
+  return starts.length;
+}
+
+export function rawCoversExclusiveEndToVisualPlacement(rawMessages, coversExclusiveEnd) {
+  const e =
+    typeof coversExclusiveEnd === "number" && Number.isFinite(coversExclusiveEnd)
+      ? Math.floor(coversExclusiveEnd)
+      : NaN;
+  const arr = rawMessages || [];
+  if (!Array.isArray(arr) || arr.length === 0 || !Number.isFinite(e) || e < 0 || e >= arr.length) {
+    return null;
+  }
+  const msgAtE = arr[e];
+  if (!msgAtE || typeof msgAtE.role !== "string") return null;
+
+  const bubbleMap = mapRawMessageIndexToLocalBubbleIndex(arr);
+  if (!bubbleMap.has(e)) return null;
+  const localIdx = bubbleMap.get(e);
+
+  if (msgAtE.role === "user") {
+    return { kind: "beforeBubble", insertBeforeIndex: localIdx, coversExclusiveEndRaw: e };
+  }
+
+  if (msgAtE.role !== "assistant" && msgAtE.role !== "tool") return null;
+
+  const group = extractAssistantGroupContainingRawIndex(arr, e);
+  if (!group || group.length === 0) return null;
+
+  const { blocks: preBlocks, starts } = buildPreMergeBlocksWithRawStarts(group);
+  const insertBeforePre = findInsertBeforePreIndex(starts, e);
+  const insertBeforeBlockIndex = insertBeforePreMergeToPostMerge(preBlocks, insertBeforePre);
+
+  return {
+    kind: "insideAssistant",
+    assistantMessageIndex: localIdx,
+    insertBeforeBlockIndex,
+    coversExclusiveEndRaw: e,
+  };
+}
+
 /** 将 usage 的 last_message_index（原始下标）解析为本地 assistant 气泡下标 */
 export function resolveLocalAssistantIndexFromRawUsageIndex(rawToLocal, rawIdx) {
   if (!(rawToLocal instanceof Map) || typeof rawIdx !== "number" || rawIdx < 0) return -1;
