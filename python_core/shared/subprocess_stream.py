@@ -6,12 +6,25 @@
 
 from __future__ import annotations
 
+import codecs
+import locale
 import sys
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import subprocess
+
+
+def preferred_pipe_decode_encoding() -> str:
+    """Windows 管道上子进程输出编码：与 text=True 时 Popen 默认策略对齐，避免乱码。"""
+    try:
+        enc = (locale.getpreferredencoding(False) or "").strip()
+        if enc:
+            return enc
+    except Exception:
+        pass
+    return "utf-8"
 
 
 def windows_subprocess_kwargs() -> Dict[str, Any]:
@@ -41,6 +54,7 @@ def read_subprocess_stdout_stderr_realtime(
     stderr_prefix: str = "[stderr] ",
     stream_stdout_only: bool = False,
     text: bool = True,
+    pipe_encoding: Optional[str] = None,
     chunk_size: int = 4096,
     batch_interval_sec: float = 0.02,
     batch_max_chars: int = 2048,
@@ -52,8 +66,15 @@ def read_subprocess_stdout_stderr_realtime(
     若 stop_event 被 set，则在下一次 read 前结束读取并返回已收集内容。
     本函数会阻塞直到两路管道 EOF，调用方若需在主线程做 cancel/timeout/poll 循环，应在单独线程中调用本函数。
 
+    **Windows**：子进程 stdout 接管道时，text=True 会在 Python 侧做块缓冲，常见表现是「进程结束后才看到输出」。
+    应对方式：Popen(..., text=False, bufsize=0) + 本函数 text=False，按块用 pipe_encoding 解码（增量解码器处理拆码点）。
+
     返回 (完整 stdout 字符串, 完整 stderr 字符串)。
     """
+    decode_enc = pipe_encoding or preferred_pipe_decode_encoding()
+    stdout_decoder = codecs.getincrementaldecoder(decode_enc)(errors="replace")
+    stderr_decoder = codecs.getincrementaldecoder(decode_enc)(errors="replace")
+
     stdout_parts: List[str] = []
     stderr_parts: List[str] = []
     stream_pending: List[Tuple[bool, str]] = []  # (is_stderr, chunk)
@@ -102,11 +123,25 @@ def read_subprocess_stdout_stderr_realtime(
                     break
                 data = pipe.read(chunk_size)
                 if not data:
+                    if not text:
+                        tail = stdout_decoder.decode(b"", final=True)
+                        if tail:
+                            stdout_parts.append(tail)
+                            if stream_sender is not None:
+                                with stream_lock:
+                                    stream_pending.append((False, tail))
+                                _maybe_flush()
                     break
-                stdout_parts.append(data)
-                if stream_sender is not None:
+                if text:
+                    stdout_parts.append(data)
+                    chunk_s = data
+                else:
+                    chunk_s = stdout_decoder.decode(bytes(data))
+                    if chunk_s:
+                        stdout_parts.append(chunk_s)
+                if stream_sender is not None and chunk_s:
                     with stream_lock:
-                        stream_pending.append((False, data))
+                        stream_pending.append((False, chunk_s))
                     _maybe_flush()
         except (OSError, ValueError):
             pass
@@ -123,11 +158,25 @@ def read_subprocess_stdout_stderr_realtime(
                     break
                 data = pipe.read(chunk_size)
                 if not data:
+                    if not text:
+                        tail = stderr_decoder.decode(b"", final=True)
+                        if tail:
+                            stderr_parts.append(tail)
+                            if stream_sender is not None and not stream_stdout_only:
+                                with stream_lock:
+                                    stream_pending.append((True, tail))
+                                _maybe_flush()
                     break
-                stderr_parts.append(data)
-                if stream_sender is not None and not stream_stdout_only:
+                if text:
+                    stderr_parts.append(data)
+                    chunk_s = data
+                else:
+                    chunk_s = stderr_decoder.decode(bytes(data))
+                    if chunk_s:
+                        stderr_parts.append(chunk_s)
+                if stream_sender is not None and not stream_stdout_only and chunk_s:
                     with stream_lock:
-                        stream_pending.append((True, data))
+                        stream_pending.append((True, chunk_s))
                     _maybe_flush()
         except (OSError, ValueError):
             pass

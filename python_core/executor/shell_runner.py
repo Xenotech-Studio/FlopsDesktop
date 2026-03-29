@@ -179,12 +179,16 @@ def _start_windows_powershell(
             ps = shutil.which("powershell") or r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
             argv = [ps, "-NoLogo", "-ExecutionPolicy", "Bypass", "-File", path]
 
+        # 管道 + text=True 时 Python 侧 TextIOWrapper 往往整块缓冲，表现为「进程结束才看到输出」；
+        # 与 Unix PTY（子进程以为 TTY、curl/tqdm 会频繁 flush）行为对齐：二进制管道 + bufsize=0，由 reader 按块解码。
         proc = subprocess.Popen(  # noqa: S603
             argv,
             cwd=cwd,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            text=False,
+            bufsize=0,
             env=env,
             **windows_subprocess_kwargs(),
         )
@@ -193,11 +197,13 @@ def _start_windows_powershell(
 
         def _run_reader() -> None:
             try:
+                # 与 Unix PTY 一致：stdout/stderr 合并进一路流式展示。curl 等进度在 stderr，加 [stderr] 会像「乱入」。
                 out, err = read_subprocess_stdout_stderr_realtime(
                     proc,
                     stream_sender=stream_sender,
                     stop_event=stop_event,
-                    text=True,
+                    text=False,
+                    stderr_prefix="",
                 )
                 result_holder["stdout"] = out or ""
                 result_holder["stderr"] = err or ""

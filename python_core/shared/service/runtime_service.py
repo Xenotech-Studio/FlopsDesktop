@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shlex
+import sys
 import subprocess
 import threading
 import time
@@ -985,14 +986,18 @@ class RuntimeService:
                     pass
 
         try:
-            proc = subprocess.Popen(
-                argv,
-                cwd=str(cwd_path),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                **windows_subprocess_kwargs(),
-            )
+            # Windows：管道 + text=True 时 TextIOWrapper 常块缓冲，流式日志要到进程结束才吐出；用二进制+bufsize=0 按块解码。
+            _cursor_pipe_text = sys.platform != "win32"
+            _popen_kw: Dict[str, Any] = {
+                "cwd": str(cwd_path),
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "stdin": subprocess.DEVNULL,
+                "text": _cursor_pipe_text,
+            }
+            if not _cursor_pipe_text:
+                _popen_kw["bufsize"] = 0
+            proc = subprocess.Popen(argv, **_popen_kw, **windows_subprocess_kwargs())
             with self._active_process_lock:
                 if task_id:
                     self._active_processes[task_id] = proc
@@ -1003,7 +1008,7 @@ class RuntimeService:
                         proc,
                         stream_sender=_cursor_chunk_sender,
                         stream_stdout_only=True,
-                        text=True,
+                        text=_cursor_pipe_text,
                     )
                     result_holder["stdout"] = out
                     result_holder["stderr"] = err
@@ -1013,7 +1018,7 @@ class RuntimeService:
                 reader_thread.start()
             else:
                 def _run_reader_no_stream() -> None:
-                    out, err = read_subprocess_stdout_stderr_realtime(proc, text=True)
+                    out, err = read_subprocess_stdout_stderr_realtime(proc, text=_cursor_pipe_text)
                     result_holder["stdout"] = out
                     result_holder["stderr"] = err
 
