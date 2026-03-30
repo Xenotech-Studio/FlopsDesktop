@@ -293,6 +293,26 @@ function registerIpcHandlers(opts) {
   );
 
   ipcMain.handle("app:getVersion", () => app.getVersion());
+  ipcMain.handle("app:getBundledManifest", () => {
+    const fs = require("fs");
+    const path = require("path");
+    const candidates = [
+      path.join(__dirname, "bundled-manifest.json"),
+      path.join(__dirname, "..", "bundled-manifest.json"),
+    ];
+    let lastErr = null;
+    for (const p of candidates) {
+      try {
+        if (fs.existsSync(p)) {
+          const m = JSON.parse(fs.readFileSync(p, "utf8"));
+          return { ok: true, manifest: m };
+        }
+      } catch (e) {
+        lastErr = e.message || String(e);
+      }
+    }
+    return { ok: false, error: lastErr || "bundled-manifest.json not found" };
+  });
   ipcMain.handle("app:checkForUpdates", () => {
     autoUpdater.checkForUpdates().catch((err) => {
       const mainWindow = getMainWindow();

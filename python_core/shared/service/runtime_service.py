@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Tuple
 
+from ..core_version import read_core_version_string
 from ..config import (
     DEFAULT_REMOTE_BASE_URL,
     RuntimeErrorResponse,
@@ -478,9 +479,9 @@ class RuntimeService:
             "executor": state,
             "executor_capabilities": capabilities,
         }
-        # 核心进程版本号，由启动方（如桌面端）通过环境变量注入，便于与软件本体版本对比
-        core_version = os.environ.get("FLOPDESKTOP_CORE_VERSION", "").strip() or None
-        if core_version is not None:
+        # 仅读 python_core/version.txt（忽略启动方注入的环境变量）
+        core_version = read_core_version_string().strip() or None
+        if core_version:
             out["core_version"] = core_version
         return out
 

@@ -38,7 +38,7 @@
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | /core/runtime/info | 获取运行时状态（是否已连接服务器、执行器是否已注册等）。响应可包含 `core_version`（字符串，可选）：当前 Core 进程版本号，由启动方注入，便于与桌面端本体版本对比。 |
+| GET | /core/runtime/info | 获取运行时状态（是否已连接服务器、执行器是否已注册等）。响应可包含 `core_version`（字符串，可选）：**当前运行中的 Core** 对外宣称的语义化版本，**仅**由 Core 读取本机 `python_core/version.txt` 首行得到；**不**读取环境变量 `FLOPDESKTOP_CORE_VERSION`（启动方注入亦无效）。用于与 Electron **应用版本**区分，并与服务器记录的「随包 Core」对照。 |
 | POST | /core/executor/offline | 上报本机执行器离线 |
 | POST | /core/runtime/shutdown | 请求 Core 关闭自身 |
 
@@ -108,3 +108,7 @@
 - 认证、聊天、执行器等同理，对应服务器端相应 API。
 
 服务器端 API 的详细定义见项目根目录下面向**整个系统/服务端**的文档，不在此 Core API 文档中重复。
+
+### 4.1 执行器 WebSocket 与 `core_version`
+
+本机 Core 在连接部署端**执行器 WebSocket** 时，首条 `auth` 消息中应携带 `core_version` 字段，语义与上文 `GET /core/runtime/info` 的 `core_version` 一致。服务器可将该版本与配置的最低支持版本比较；过旧时返回 `auth_fail`，客户端应提示升级桌面端或 headless 包。

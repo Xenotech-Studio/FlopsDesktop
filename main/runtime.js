@@ -99,8 +99,21 @@ function tryGetLoginPathForCore() {
   }
 }
 
+/** 不传给 Core 子进程的环境变量名（桌面/CLI 自身版本等，Core 只认 python_core/version.txt）。 */
+const CORE_SPAWN_STRIP_ENV_KEYS = new Set([
+  "FLOPDESKTOP_CORE_VERSION",
+  "FLOPS_DESKTOP_VERSION",
+  "FLOPS_GUI_VERSION",
+  "FLOPS_APP_VERSION",
+  "FLOPS_CLI_VERSION",
+  "npm_package_version",
+]);
+
 function buildCoreProcessEnv() {
-  const next = { ...process.env, FLOPDESKTOP_CORE_VERSION: app.getVersion() };
+  const next = { ...process.env };
+  for (const k of CORE_SPAWN_STRIP_ENV_KEYS) {
+    delete next[k];
+  }
   const loginPath = tryGetLoginPathForCore();
   if (loginPath) {
     next.PATH = loginPath;

@@ -17,6 +17,8 @@ try:
 except ImportError:
     websocket = None  # type: ignore[assignment]
 
+from ..shared.core_version import read_core_version_string
+
 
 def _ws_url_from_base(base_url: str) -> str:
     base = base_url.rstrip("/").replace("https://", "wss://").replace("http://", "ws://")
@@ -63,6 +65,7 @@ class ExecutorRemote:
                     return
                 time.sleep(3)
                 continue
+            core_ver = read_core_version_string().strip()
             auth = {
                 "type": "auth",
                 "access_token": access_token,
@@ -71,6 +74,8 @@ class ExecutorRemote:
                 "workspace_root": workspace_root,
                 "capabilities": capabilities,
             }
+            if core_ver:
+                auth["core_version"] = core_ver
             try:
                 ws.settimeout(10)
                 ws.send(json.dumps(auth))

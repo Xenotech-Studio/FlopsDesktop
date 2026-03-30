@@ -78,6 +78,7 @@ if (target === "headless") {
 if (target === "desktop") {
   runNodeScript("build-runtime.js");
   runNodeScript("build-cli.js");
+  runNodeScript("write-bundled-manifest.js");
   runRendererBuild();
   runNodeScript("generate-icon-ico.js");
   runDesktopBuild();
@@ -87,6 +88,7 @@ if (target === "desktop") {
 if (target === "quick") {
   runNodeScript("build-runtime.js");
   runNodeScript("build-cli.js");
+  runNodeScript("write-bundled-manifest.js");
   runRendererBuild();
   runNodeScript("generate-icon-ico.js");
   runDesktopBuild({ quick: true });

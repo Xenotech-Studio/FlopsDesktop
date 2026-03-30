@@ -112,6 +112,8 @@ function App() {
   const [downloadingVersion, setDownloadingVersion] = useState("");
   const [downloadingPercent, setDownloadingPercent] = useState(0);
   const [versionHistoryExpanded, setVersionHistoryExpanded] = useState(false);
+  /** 构建时写入的随包 Core 版本等（bundled-manifest.json） */
+  const [bundledManifest, setBundledManifest] = useState(null);
   /** 全局快捷键打开欢迎页时递增，供 ChatTab 聚焦居中输入框 */
   const [welcomeComposerFocusTick, setWelcomeComposerFocusTick] = useState(0);
   /** 仅点击主导航从非 Chat 切回 Chat 时递增，用于跳过欢迎页进场动画（快捷键不切 token，仍会播动画） */
@@ -699,6 +701,16 @@ function App() {
   useEffect(() => {
     if (!coreApi || typeof coreApi.getAppVersion !== "function") return;
     coreApi.getAppVersion().then((v) => setAppVersion(String(v || ""))).catch(() => {});
+  }, [coreApi]);
+
+  useEffect(() => {
+    if (!coreApi || typeof coreApi.getBundledManifest !== "function") return;
+    coreApi
+      .getBundledManifest()
+      .then((r) => {
+        if (r?.ok && r.manifest) setBundledManifest(r.manifest);
+      })
+      .catch(() => {});
   }, [coreApi]);
 
   useEffect(() => {
@@ -2308,6 +2320,8 @@ function App() {
               versionHistoryLoading={versionHistoryLoading}
               versionHistoryError={versionHistoryError}
               changelogByVersion={changelogByVersion}
+              bundledManifest={bundledManifest}
+              runtimeInfo={runtimeInfo}
               expandedChangelogVersion={expandedChangelogVersion}
               onExpandedChangelogVersionChange={setExpandedChangelogVersion}
               onOpenWelcomeDialog={handleOpenWelcomeDialog}

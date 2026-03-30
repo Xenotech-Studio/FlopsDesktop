@@ -4,6 +4,7 @@
     "main": "main.js",
     "license": "MIT",
     "scripts": {
+        "postinstall": "node scripts/write-bundled-manifest.js",
         "start": "webpack serve --config config/webpack.config.js --mode development",
         "electron": "electron .",
         "dev": "concurrently \"yarn start\" \"wait-on http://localhost:3000 && electron .\"",
@@ -68,6 +69,7 @@
             "dist/**/*",
             "deskpet-packs/**/*",
             "python_core/**/*",
+            "bundled-manifest.json",
             "package.json"
         ],
         "extraResources": [

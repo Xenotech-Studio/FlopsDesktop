@@ -6,6 +6,9 @@ dist/
 out/
 release/
 
+# 由 postinstall / build-all 生成（源：package.json、src/changelog.json、python_core/version.txt 等）
+bundled-manifest.json
+
 # Logs
 *.log
 npm-debug.log*

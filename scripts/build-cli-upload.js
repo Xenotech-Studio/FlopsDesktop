@@ -16,6 +16,7 @@ const path = require("path");
 const fs = require("fs");
 
 const rootDir = path.resolve(__dirname, "..");
+const releaseMeta = require("./release-metadata.js");
 const configPath = path.join(rootDir, "upload-config.json");
 const cliVersionPath = path.join(rootDir, "cli_version.txt");
 let baseUrl = (process.env.FLOPS_SERVER_URL || "").trim().replace(/\/$/, "");
@@ -37,7 +38,7 @@ function getCliVersion() {
     const v = String(fs.readFileSync(cliVersionPath, "utf8")).trim();
     if (v) return v;
   }
-  return "0.0.1";
+  return "0.0.2";
 }
 
 function run(command, args, options = {}) {
@@ -116,6 +117,10 @@ function uploadOne() {
   form.append("file", fileBlob, filename);
   form.append("version", cliVersion);
   form.append("variant", variant);
+  const coreV = releaseMeta.readCoreVersion(rootDir);
+  form.append("bundled_core_version", coreV);
+  form.append("artifact_changelog_json", releaseMeta.readCliChangelogJsonString(rootDir));
+  form.append("core_changelog_json", releaseMeta.readCoreChangelogJsonString(rootDir));
   return fetch(`${baseUrl}/api/admin/cli-releases/upload`, {
     method: "POST",
     headers: {

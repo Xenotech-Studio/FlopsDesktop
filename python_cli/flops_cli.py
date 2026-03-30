@@ -119,6 +119,16 @@ def _request(
     return json.loads(raw) if raw else {}
 
 
+def fetch_core_runtime_info(timeout: int = 25) -> Dict[str, Any]:
+    """拉取本机 runtime 状态。与 Electron `bridge/runtimeClient.js` 一致：优先 GET /core/runtime/info，404 时回退 GET /v1/runtime/info（旧版 Core 仅注册 v1）。"""
+    try:
+        return _request("/core/runtime/info", timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+        return _request("/v1/runtime/info", timeout=timeout)
+
+
 def _runtime_healthy() -> bool:
     try:
         req = urllib.request.Request(url=f"{RUNTIME_BASE_URL}/health", method="GET")
@@ -131,6 +141,23 @@ def _runtime_healthy() -> bool:
 def _env_truthy(name: str) -> bool:
     v = (os.environ.get(name) or "").strip().lower()
     return v in ("1", "true", "yes", "on")
+
+
+# 启动 Core 时不传入父进程里可能存在的桌面/CLI 版本类变量（Core 只读 python_core/version.txt）
+_CORE_SPAWN_STRIP_ENV = frozenset(
+    {
+        "FLOPDESKTOP_CORE_VERSION",
+        "FLOPS_DESKTOP_VERSION",
+        "FLOPS_GUI_VERSION",
+        "FLOPS_APP_VERSION",
+        "FLOPS_CLI_VERSION",
+        "npm_package_version",
+    }
+)
+
+
+def _env_for_core_spawn() -> dict:
+    return {k: v for k, v in os.environ.items() if k not in _CORE_SPAWN_STRIP_ENV}
 
 
 def _spawn_runtime_subprocess() -> None:
@@ -154,6 +181,7 @@ def _spawn_runtime_subprocess() -> None:
         stderr=subprocess.DEVNULL,
         stdin=subprocess.DEVNULL,
         start_new_session=True,
+        env=_env_for_core_spawn(),
     )
 
 
@@ -341,6 +369,78 @@ def run_core_restart() -> int:
 
 def print_json(payload: Dict[str, Any]) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def _extract_core_version_for_display(data: Dict[str, Any]) -> str:
+    """从 runtime/info 类响应中解析 Core 版本（新字段 core_version 与旧版可能使用的别名）。"""
+    if not isinstance(data, dict):
+        return ""
+    for key in ("core_version", "runtime_version", "coreVersion", "runtimeVersion"):
+        raw = data.get(key)
+        if raw is not None and str(raw).strip():
+            return str(raw).strip()
+    ver = data.get("version")
+    if isinstance(ver, str) and ver.strip():
+        return ver.strip()
+    rt = data.get("runtime")
+    if isinstance(rt, dict):
+        for key in ("version", "core_version", "coreVersion"):
+            raw = rt.get(key)
+            if raw is not None and str(raw).strip():
+                return str(raw).strip()
+    return ""
+
+
+def print_runtime_status_human(data: Dict[str, Any]) -> None:
+    """将 runtime/info JSON 格式化为多行；版本字段见 _extract_core_version_for_display。"""
+    ok = data.get("ok")
+    runtime_up = bool(data.get("runtime_up"))
+    has_session = bool(data.get("has_session"))
+    core_ver = _extract_core_version_for_display(data)
+
+    print("── 本机 Core（/core/runtime/info，旧 Core 可能为 /v1/runtime/info）──")
+    if ok is False:
+        print("  状态:         ok=false（响应异常，以下为尽力展示）")
+    print(
+        f"  Core 版本:    {core_ver or '（响应中无版本字段：旧版 Core 或未随包 version.txt）'}"
+    )
+    print(f"  Runtime:      {'运行中' if runtime_up else '未就绪'}")
+    print(f"  会话:         {'已登录' if has_session else '未登录'}")
+
+    device = data.get("device")
+    if isinstance(device, dict):
+        dn = str(device.get("device_name") or "").strip() or "—"
+        did = str(device.get("device_id") or "").strip() or "—"
+        wr = device.get("workspace_root")
+        print(f"  设备:         {dn}")
+        print(f"  设备 ID:      {did}")
+        if wr:
+            print(f"  工作区:       {wr}")
+
+    executor = data.get("executor")
+    caps = data.get("executor_capabilities")
+    if isinstance(executor, dict) or (isinstance(caps, list) and caps):
+        if isinstance(executor, dict):
+            reg = executor.get("registered")
+            print(f"  执行器注册:   {'是' if reg else '否'}")
+            err = executor.get("last_error")
+            if err:
+                print(f"  最近错误:     {err}")
+        if isinstance(caps, list) and caps:
+            joined = ", ".join(str(c) for c in caps)
+            print(f"  执行器能力:   {joined}")
+
+
+def print_interactive_core_hint() -> None:
+    """进入对话模式时打一行摘要（fetch_core_runtime_info，与 GUI 同路径）。"""
+    try:
+        ri = fetch_core_runtime_info(timeout=25)
+    except (OSError, urllib.error.HTTPError, ValueError, json.JSONDecodeError):
+        print("[core] 无法连接本机 Core（默认 http://127.0.0.1:18300）", file=sys.stderr)
+        return
+    cv = _extract_core_version_for_display(ri) or "版本未上报"
+    up = bool(ri.get("runtime_up"))
+    print(f"[core] {cv} · {'运行中' if up else '未就绪'} · 详请 /core status")
 
 
 def is_logged_in() -> bool:
@@ -1324,7 +1424,8 @@ F2 可在多个 agent 间循环（会清空当前会话 id，下一条新建对�
 `/history` 可重新拉取当前会话历史（会清屏后再打印）。
 IDE 占用快捷键时可用指令 `/agent`。
 系统指令：行首 `/core …`，与「flops <子命令>」相同，并额外支持：
-  /core status     本机 runtime 信息（GET /core/runtime/info）
+  /core status     本机 runtime 可读摘要（优先 /core/runtime/info，404 时同 GUI 回退 /v1）
+  /core status json  同上接口的完整 JSON（脚本用）
   /core restart    杀掉监听 core 端口的进程并重新拉起（不经过 core API）
   /core help       显示 flops 子命令帮助
 Executer 指令：行首 `/executer …`（兼容 `/executor …`）：
@@ -1436,6 +1537,7 @@ def _slash_command_completion_items() -> List[str]:
         "/agent",
         "/core",
         "/core status",
+        "/core status json",
         "/core restart",
         "/core help",
         "/executer",
@@ -1483,9 +1585,17 @@ def run_core_slash_line(
     if head == "status":
         ensure_runtime()
         try:
-            print_json(_request("/core/runtime/info"))
+            info = fetch_core_runtime_info()
         except urllib.error.HTTPError as exc:
             print(exc.read().decode("utf-8"), file=sys.stderr)
+            return
+        tail = [p.lower() for p in parts[1:]]
+        if tail == ["json"]:
+            print_json(info)
+        elif not tail:
+            print_runtime_status_human(info)
+        else:
+            print("用法: /core status  或  /core status json", file=sys.stderr)
         return
     if head == "help":
         parser.print_help()
@@ -1750,6 +1860,8 @@ def run_interactive() -> int:
         print(
             "Flops CLI — /help 说明；Tab 补全命令；Esc 会话；/history 重载；F2·/agent 切 agent；/exit 退出。"
         )
+    print_interactive_core_hint()
+    if _HAS_PROMPT_TOOLKIT:
         return _run_interactive_pt(state, parser)
     return _run_interactive_plain(state, parser)
 

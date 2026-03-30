@@ -12,7 +12,7 @@ CLI 会通过 **PyInstaller** 打成独立目录（例如 `flops-cli/`，内含 
 
 **当前**：解压安装包（zip 等）后，直接运行包内提供的入口即可（见下节 Headless 目录结构）。
 
-**在线安装（Linux / macOS）**：Flops 服务端提供 `GET /api/cli/install`（bash 脚本）与 `GET /api/cli/info`（JSON，含可复制的一行 `curl … | bash`）。管理员在 Web 后台上传并发布 headless 包后，用户可在 **Web / 桌面端设置 →「命令行 CLI」** 复制指令。维护者在本仓库执行 **`yarn cli:build-upload`**（见 `scripts/build-cli-upload.js`）可构建并上传 `flops-headless-*.tar.gz`。上传使用的 CLI 版本号来自 `cli_version.txt`（可用环境变量 `FLOPS_CLI_VERSION` 临时覆盖）。脚本会把包解压到 `~/.local/share/flops-cli/versions/<版本>` 并 `ln -sf …/bin/flops ~/.local/bin/flops`（若包为 zip 则仅支持手动下载，脚本会提示）。
+**在线安装（Linux / macOS）**：Flops 服务端提供 `GET /api/cli/install`（bash 脚本）与 `GET /api/cli/info`（JSON，含可复制的一行 `curl … | bash`）。管理员在 Web 后台上传并发布 headless 包后，用户可在 **Web / 桌面端设置 →「命令行 CLI」** 复制指令。维护者在本仓库执行 **`yarn cli:build-upload`**（见 `scripts/build-cli-upload.js`）可构建并上传 `flops-headless-*.tar.gz`。上传使用的 CLI 版本号来自 `cli_version.txt`（可用环境变量 `FLOPS_CLI_VERSION` 临时覆盖）；**发版说明**维护在 **`python_cli/changelog.json`**（与 `src/changelog.json` 相同结构：对象数组）。每次上传会把**整份** `python_cli/changelog.json` 与 **整份** `python_core/changelog.json` 一并提交，覆盖服务端对应存储。脚本会把包解压到 `~/.local/share/flops-cli/versions/<版本>` 并 `ln -sf …/bin/flops ~/.local/bin/flops`（若包为 zip 则仅支持手动下载，脚本会提示）。
 
 若分发的是 **Headless 整包**（由 `scripts/build-headless.js` 产出，常见再打成 **zip** 或 Linux/macOS 下的 **`*.tar.gz`**），目录内通常包含：
 

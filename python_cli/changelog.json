@@ -1,0 +1,17 @@
+[
+  {
+    "version": "0.0.2",
+    "date": "2026-03-30",
+    "changes": [
+      "/core status 改为可读摘要；启动时展示 Core 一行（GET /core/runtime/info，404 时回退 /v1，与 Electron 一致）",
+      "上传 headless 时 artifact 说明优先取自本文件（与桌面 src/changelog.json 同结构）"
+    ]
+  },
+  {
+    "version": "0.0.1",
+    "date": "2026-03-30",
+    "changes": [
+      "Headless CLI 初版：与本机 Core 对话、登录、模型与执行器配置等"
+    ]
+  }
+]

@@ -15,6 +15,7 @@ const { spawnSync } = require("child_process");
 const path = require("path");
 const fs = require("fs");
 const rootDir = path.resolve(__dirname, "..");
+const releaseMeta = require("./release-metadata.js");
 const buildTarget = (process.argv[2] || "desktop").toLowerCase() === "quick" ? "quick" : "desktop";
 
 const configPath = path.join(rootDir, "upload-config.json");
@@ -108,6 +109,10 @@ function uploadOne(item) {
     form.append("platform", item.platform);
     if (version) form.append("version", version);
     if (item.artifact) form.append("artifact", item.artifact);
+    const coreV = releaseMeta.readCoreVersion(rootDir);
+    form.append("bundled_core_version", coreV);
+    form.append("artifact_changelog_json", releaseMeta.readDesktopChangelogJsonString(rootDir));
+    form.append("core_changelog_json", releaseMeta.readCoreChangelogJsonString(rootDir));
 
     let totalBytes = 0;
     try {

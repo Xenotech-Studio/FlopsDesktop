@@ -16,6 +16,21 @@ const DEFAULT_MEMORY_LONG_MAX = 32000;
 const DEFAULT_MEMORY_RECENT_MAX = 12000;
 const DEFAULT_MEMORY_DAY_MAX = 8000;
 
+/** 服务端 artifact_changelog：整库数组（新）或旧版单对象 { version, changes }，按本条发行版本取 changes */
+function linesFromArtifactChangelog(artifact, releaseVersion) {
+  if (artifact == null) return [];
+  if (Array.isArray(artifact)) {
+    const ver = String(releaseVersion ?? "").trim();
+    const entry = artifact.find((e) => e && String(e.version) === ver);
+    const c = entry?.changes;
+    return Array.isArray(c) ? c.map((x) => String(x ?? "").trim()).filter(Boolean) : [];
+  }
+  if (typeof artifact === "object" && Array.isArray(artifact.changes)) {
+    return artifact.changes.map((x) => String(x ?? "").trim()).filter(Boolean);
+  }
+  return [];
+}
+
 function readMaxChars(res, fallback) {
   const n = res?.max_chars;
   return typeof n === "number" && Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
@@ -62,6 +77,8 @@ export default function SettingsTab({
   versionHistoryLoading,
   versionHistoryError,
   changelogByVersion,
+  bundledManifest,
+  runtimeInfo,
   expandedChangelogVersion,
   onExpandedChangelogVersionChange,
   onOpenWelcomeDialog,
@@ -1233,6 +1250,50 @@ export default function SettingsTab({
                         <span className="version-history-meta">当前安装的版本</span>
                       </div>
                       <div className="version-history-item-actions" />
+                      {bundledManifest?.bundled_core_version ? (
+                        <p className="conversation-meta version-core-meta">
+                          随包 Core：v{bundledManifest.bundled_core_version}
+                        </p>
+                      ) : null}
+                      {runtimeInfo?.core_version ? (
+                        <p className="conversation-meta version-core-meta">
+                          当前运行 Core：v{runtimeInfo.core_version}
+                        </p>
+                      ) : null}
+                      {bundledManifest?.core_changelog_entry?.changes?.length ? (
+                        <div className="version-item-changelog">
+                          <button
+                            type="button"
+                            className="version-changelog-toggle"
+                            onClick={() =>
+                              onExpandedChangelogVersionChange(
+                                expandedChangelogVersion === "__core_bundled__" ? null : "__core_bundled__",
+                              )
+                            }
+                            title={
+                              expandedChangelogVersion === "__core_bundled__" ? "点击收起" : "点击展开"
+                            }
+                          >
+                            <span className="version-changelog-chevron">
+                              {expandedChangelogVersion === "__core_bundled__" ? (
+                                <ChevronDown size={16} />
+                              ) : (
+                                <ChevronRight size={16} />
+                              )}
+                            </span>
+                            随包 Core 更新说明
+                          </button>
+                          {expandedChangelogVersion === "__core_bundled__" ? (
+                            <ul className="changelog-changes">
+                              {(bundledManifest.core_changelog_entry.changes || []).map((line, i) => (
+                                <li key={i} className="changelog-change-item">
+                                  {line}
+                                </li>
+                              ))}
+                            </ul>
+                          ) : null}
+                        </div>
+                      ) : null}
                       {changelogByVersion[appVersion] ? (
                         <div className="version-item-changelog">
                           <button
@@ -1283,6 +1344,24 @@ export default function SettingsTab({
                           .map((rel) => {
                             const isDownloading = downloadingVersion === rel.version;
                             const entry = changelogByVersion[rel.version];
+                            const linesFromServer = linesFromArtifactChangelog(
+                              rel.artifact_changelog,
+                              rel.version,
+                            );
+                            const displayLines =
+                              entry?.changes?.length > 0 ? entry.changes : linesFromServer;
+                            const coreBlocks = Array.isArray(rel.core_changelog) ? rel.core_changelog : [];
+                            let coreLines = [];
+                            const bcvRel = rel.bundled_core_version;
+                            if (bcvRel) {
+                              const hit = coreBlocks.find((c) => c && String(c.version) === String(bcvRel));
+                              coreLines = Array.isArray(hit?.changes) ? hit.changes : [];
+                            } else if (
+                              coreBlocks.length === 1 &&
+                              Array.isArray(coreBlocks[0]?.changes)
+                            ) {
+                              coreLines = coreBlocks[0].changes;
+                            }
                             return (
                               <div
                                 key={`${rel.version}-${rel.platform}`}
@@ -1299,6 +1378,9 @@ export default function SettingsTab({
                                       : ""}
                                     {rel.size
                                       ? ` · ${(rel.size / 1024 / 1024).toFixed(1)} MB`
+                                      : ""}
+                                    {rel.bundled_core_version
+                                      ? ` · 随包 Core ${rel.bundled_core_version}`
                                       : ""}
                                   </span>
                                 </div>
@@ -1321,47 +1403,89 @@ export default function SettingsTab({
                                     </button>
                                   )}
                                 </div>
-                                {entry ? (
+                                {displayLines.length > 0 || coreLines.length > 0 ? (
                                   <div className="version-item-changelog">
-                                    <button
-                                      type="button"
-                                      className="version-changelog-toggle"
-                                      onClick={() =>
-                                        onExpandedChangelogVersionChange(
-                                          expandedChangelogVersion === rel.version
-                                            ? null
-                                            : rel.version,
-                                        )
-                                      }
-                                      title={
-                                        expandedChangelogVersion === rel.version
-                                          ? "点击收起"
-                                          : "点击展开"
-                                      }
-                                    >
-                                      <span className="version-changelog-chevron">
+                                    {displayLines.length > 0 ? (
+                                      <>
+                                        <button
+                                          type="button"
+                                          className="version-changelog-toggle"
+                                          onClick={() =>
+                                            onExpandedChangelogVersionChange(
+                                              expandedChangelogVersion === rel.version
+                                                ? null
+                                                : rel.version,
+                                            )
+                                          }
+                                          title={
+                                            expandedChangelogVersion === rel.version
+                                              ? "点击收起"
+                                              : "点击展开"
+                                          }
+                                        >
+                                          <span className="version-changelog-chevron">
+                                            {expandedChangelogVersion === rel.version ? (
+                                              <ChevronDown size={16} />
+                                            ) : (
+                                              <ChevronRight size={16} />
+                                            )}
+                                          </span>
+                                          更新说明
+                                        </button>
                                         {expandedChangelogVersion === rel.version ? (
-                                          <ChevronDown size={16} />
-                                        ) : (
-                                          <ChevronRight size={16} />
-                                        )}
-                                      </span>
-                                      更新说明
-                                    </button>
-                                    {expandedChangelogVersion === rel.version ? (
-                                      <ul
-                                        className="changelog-changes"
-                                        onDoubleClick={() =>
-                                          onOpenWelcomeDialog(rel.version, true)
-                                        }
-                                        title="双击弹出更新说明弹窗"
-                                      >
-                                        {(entry.changes || []).map((line, i) => (
-                                          <li key={i} className="changelog-change-item">
-                                            {line}
-                                          </li>
-                                        ))}
-                                      </ul>
+                                          <ul
+                                            className="changelog-changes"
+                                            onDoubleClick={() =>
+                                              onOpenWelcomeDialog(rel.version, true)
+                                            }
+                                            title="双击弹出更新说明弹窗"
+                                          >
+                                            {displayLines.map((line, i) => (
+                                              <li key={i} className="changelog-change-item">
+                                                {line}
+                                              </li>
+                                            ))}
+                                          </ul>
+                                        ) : null}
+                                      </>
+                                    ) : null}
+                                    {coreLines.length > 0 ? (
+                                      <>
+                                        <button
+                                          type="button"
+                                          className="version-changelog-toggle"
+                                          onClick={() =>
+                                            onExpandedChangelogVersionChange(
+                                              expandedChangelogVersion === `${rel.version}:core`
+                                                ? null
+                                                : `${rel.version}:core`,
+                                            )
+                                          }
+                                          title={
+                                            expandedChangelogVersion === `${rel.version}:core`
+                                              ? "点击收起"
+                                              : "点击展开"
+                                          }
+                                        >
+                                          <span className="version-changelog-chevron">
+                                            {expandedChangelogVersion === `${rel.version}:core` ? (
+                                              <ChevronDown size={16} />
+                                            ) : (
+                                              <ChevronRight size={16} />
+                                            )}
+                                          </span>
+                                          随包 Core 更新说明
+                                        </button>
+                                        {expandedChangelogVersion === `${rel.version}:core` ? (
+                                          <ul className="changelog-changes">
+                                            {coreLines.map((line, i) => (
+                                              <li key={`c-${i}`} className="changelog-change-item">
+                                                {line}
+                                              </li>
+                                            ))}
+                                          </ul>
+                                        ) : null}
+                                      </>
                                     ) : null}
                                   </div>
                                 ) : null}

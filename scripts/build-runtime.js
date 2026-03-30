@@ -32,6 +32,21 @@ fs.mkdirSync(workDir, { recursive: true });
 fs.rmSync(path.join(runtimeDistDir, bundleDirName), { recursive: true, force: true });
 fs.rmSync(path.join(runtimeDistDir, binaryName), { recursive: true, force: true });
 
+// Core 通过 python_core/shared/core_version.py 读同包内 version.txt / changelog.json；
+// PyInstaller 不会自动收集这些非 .py 文件，需显式打入，否则打包后 core_version 恒为空。
+const addDataSep = process.platform === "win32" ? ";" : ":";
+const coreVersionTxt = path.join(rootDir, "python_core", "version.txt");
+const coreChangelogJson = path.join(rootDir, "python_core", "changelog.json");
+const addDataArgs = [];
+for (const absPath of [coreVersionTxt, coreChangelogJson]) {
+  if (fs.existsSync(absPath)) {
+    addDataArgs.push(
+      "--add-data",
+      `${path.resolve(absPath)}${addDataSep}python_core`,
+    );
+  }
+}
+
 const py = process.platform === "win32" ? "python" : "python3";
 run(py, [
   "-m",
@@ -47,6 +62,7 @@ run(py, [
   workDir,
   "--specpath",
   workDir,
+  ...addDataArgs,
   runtimeSource,
 ]);
 
