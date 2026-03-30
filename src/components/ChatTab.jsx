@@ -496,7 +496,6 @@ export default function ChatTab({
                 onChange={(e) => setMessageInput(e.target.value)}
                 onKeyDown={handleEmptyComposerKeyDown}
                 placeholder="输入你的第一句话..."
-                disabled={loading}
                 autoComplete="off"
                 spellCheck
               />

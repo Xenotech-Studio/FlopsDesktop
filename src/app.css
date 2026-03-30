@@ -99,11 +99,8 @@ input {
   content-visibility: visible;
 }
 
-/* 会话已在服务端删除：居中提示 */
+/* 会话已在服务端删除：居中提示（滚动在 .chat-area-scroll 内处理） */
 .chat-area.chat-area--conversation-deleted {
-  display: flex;
-  align-items: center;
-  justify-content: center;
   min-height: min(50vh, 360px);
 }
 .chat-conversation-deleted {
@@ -139,24 +136,20 @@ input {
   padding-right: 16px;
 }
 
-/* 聊天区滚动条：只保留 bar，轨道透明无边框 */
-.chat-area::-webkit-scrollbar {
+/* 聊天区滚动条：实际滚动容器为 .chat-area-scroll，只保留 bar，轨道透明无边框 */
+.chat-area-scroll::-webkit-scrollbar {
   width: 8px;
 }
-.chat-area::-webkit-scrollbar-track {
+.chat-area-scroll::-webkit-scrollbar-track {
   background: transparent;
   border: none;
 }
-.chat-area::-webkit-scrollbar-thumb {
+.chat-area-scroll::-webkit-scrollbar-thumb {
   background: rgba(0, 0, 0, 0.22);
   border-radius: 4px;
 }
-.chat-area::-webkit-scrollbar-thumb:hover {
+.chat-area-scroll::-webkit-scrollbar-thumb:hover {
   background: rgba(0, 0, 0, 0.32);
-}
-.chat-area {
-  scrollbar-width: thin;
-  scrollbar-color: rgba(0, 0, 0, 0.22) transparent;
 }
 
 .tabs {
@@ -2237,6 +2230,7 @@ input {
   box-shadow: 0 0 0 3px rgba(0, 0, 0, 0.07), 0 4px 14px rgba(0, 0, 0, 0.06);
 }
 
+/* 外层：在 flex 列里占满剩余高度并裁切；内层 .chat-area-scroll 负责滚动与消息网格 */
 .chat-area {
   border: none;
   border-radius: 0;
@@ -2246,10 +2240,30 @@ input {
   margin-bottom: 6px;
   min-height: 0;
   flex: 1;
-  overflow-y: scroll; /* 始终预留滚动条宽度，轨道透明，避免无滚动时右侧边距变窄 */
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.chat-area-scroll {
+  flex: 1;
+  min-height: 0;
+  /* 与原先 .chat-area 一致：始终预留滚动条槽位，避免无滚动时右侧边距跳变 */
+  overflow-y: scroll;
+  overflow-x: hidden;
   display: grid;
   gap: 10px;
   align-content: start;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(0, 0, 0, 0.22) transparent;
+}
+
+/* 会话已删除：内层居中展示提示，不出现双滚动条 */
+.chat-area-scroll.chat-area-scroll--conversation-deleted {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
 }
 
 .executor-capabilities-section {

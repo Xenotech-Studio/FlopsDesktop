@@ -1,15 +1,11 @@
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState, Fragment } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   mergeDocumentBlocks,
-  formatMessageTime,
-  MarkdownContent,
-  ToolBlockRenderer,
   UsageHoverTooltip,
   USAGE_HINT_INLINE_ELLIPSIS_CLASS,
-  ContextCompressDivider,
   resolveContextCompressDividerPlacement,
 } from "../flops-chat-ui";
-import DocumentBlockWrap from "./DocumentBlockWrap.jsx";
+import ChatConversationMessages from "./ChatConversationMessages.jsx";
 import AgentPicker from "./AgentPicker.jsx";
 import ModelPicker from "./ModelPicker.jsx";
 import {
@@ -18,7 +14,6 @@ import {
   resolveLocalAssistantIndexFromRawUsageIndex,
 } from "../utils/messageTransform.js";
 import {
-  formatUsageTiny,
   formatUsageHoverDetail,
   formatConversationUsageHeaderLine,
   getConversationContextCompressMessagePercent,
@@ -44,28 +39,6 @@ function scrollChatToContextCompressCentered(scrollRootRef) {
   const target = anchorTopInContent - container.clientHeight / 2 + er.height / 2;
   const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
   container.scrollTo({ top: Math.min(maxScroll, Math.max(0, target)), behavior: "smooth" });
-}
-
-const TOOL_PACKAGE_NAV_NAMES = ["open_tool_packages", "close_tool_packages"];
-
-function isToolPackageNav(name) {
-  return TOOL_PACKAGE_NAV_NAMES.includes(name);
-}
-
-function getToolPackageNavLabel(name, args) {
-  let paths = [];
-  try {
-    const raw = typeof args === "string" ? args : args && typeof args === "object" ? JSON.stringify(args) : "{}";
-    const obj = typeof raw === "string" ? JSON.parse(raw || "{}") : raw;
-    paths = Array.isArray(obj.package_paths) ? obj.package_paths : [];
-  } catch (_) {
-    /* ignore */
-  }
-  const list = paths.map((p) => (typeof p === "string" ? p : String(p))).filter(Boolean);
-  const isOpen = name === "open_tool_packages";
-  if (list.length === 0) return isOpen ? "工具包已激活" : "工具包已关闭";
-  if (list.length === 1) return `${list[0]} 工具包已${isOpen ? "激活" : "关闭"}`;
-  return `${list[0]} 等 ${list.length} 个工具包已${isOpen ? "激活" : "关闭"}`;
 }
 
 /**
@@ -220,8 +193,6 @@ function ChatConversationPanel({
     }
     return -1;
   }, [messages]);
-
-  const contextCompressScrollToAnchorTitle = "滚动到「摘要」位置（尽量居中）";
 
   const scrollToContextCompressAnchor = useCallback(() => {
     scrollChatToContextCompressCentered(chatAreaRef);
@@ -758,462 +729,57 @@ function ChatConversationPanel({
     }
   }
 
-  const renderBlock = (
-    block,
-    blockIdx,
-    keyPrefix,
-    _isStreaming = false,
-    regenOpts = null,
-    usageHint = null,
-    usageHoverTitle = null,
-    compressHint = null,
-    onCompressClick = null,
-    compressAriaLabel = null,
-  ) => {
-    if (block.type === "text") {
-      return (
-        <div key={`${keyPrefix}-text-${blockIdx}`} className="assistant-text-block">
-          <MarkdownContent
-            text={block.content}
-            showCopyButton={regenOpts?.showCopyButton ?? false}
-            showRegenerateButton={regenOpts?.showRegenerateButton ?? false}
-            onRegenerate={regenOpts?.onRegenerate}
-            regenerateDisabled={regenOpts?.disabled}
-            usageHint={usageHint || undefined}
-            usageHoverTitle={usageHoverTitle || undefined}
-            compressHint={compressHint || undefined}
-            onCompressClick={typeof onCompressClick === "function" ? onCompressClick : undefined}
-            compressAriaLabel={
-              typeof compressAriaLabel === "string" && compressAriaLabel.trim()
-                ? compressAriaLabel.trim()
-                : undefined
-            }
-          />
-        </div>
-      );
-    }
-    if (block.type === "document_block") {
-      return (
-        <div key={`${keyPrefix}-doc-${blockIdx}`} className="assistant-doc-block">
-          文档块
-        </div>
-      );
-    }
-    if (block.type === "tool") {
-      if (isToolPackageNav(block.tool_name)) {
-        return (
-          <div key={`${keyPrefix}-tool-nav-${blockIdx}`} className="tool-call-package-nav">
-            {getToolPackageNavLabel(block.tool_name, block.arguments)}
-          </div>
-        );
-      }
-      return (
-        <ToolBlockRenderer
-          key={`${keyPrefix}-tool-${blockIdx}`}
-          block={block}
-          cardKey={`${keyPrefix}-tool-${blockIdx}`}
-          conversationId={panelId}
-          toolCardViewMode={toolCardViewMode}
-          setToolCardMode={setToolCardMode}
-          stickyExpandVisibleByKey={stickyExpandVisibleByKey}
-          fileCardScrollRefs={fileCardScrollRefs}
-          onSafetyDecision={handleSafetyDecision}
-          submittingSafetyReviewId={submittingSafetyReviewId}
-        />
-      );
-    }
-    return null;
-  };
+  const handleRegenerateRef = useRef(handleRegenerate);
+  handleRegenerateRef.current = handleRegenerate;
+  const requestRegenerate = useCallback((afterUserIndex) => {
+    void handleRegenerateRef.current?.(afterUserIndex);
+  }, []);
+
+  const handleSafetyDecisionRef = useRef(handleSafetyDecision);
+  handleSafetyDecisionRef.current = handleSafetyDecision;
+  const requestSafetyDecision = useCallback((payload) => {
+    void handleSafetyDecisionRef.current?.(payload);
+  }, []);
 
   return (
     <>
       <div
         className={`chat-area${conversationDeleted ? " chat-area--conversation-deleted" : ""}`}
-        ref={chatAreaRef}
       >
-        {conversationDeleted ? (
-          <div className="chat-conversation-deleted">
-            <p className="chat-conversation-deleted-text">对话已删除，点击关闭</p>
-            <button
-              type="button"
-              className="chat-conversation-deleted-close"
-              onClick={() => onRequestCloseTab?.(panelId)}
-            >
-              关闭
-            </button>
-          </div>
-        ) : null}
-        {!conversationDeleted && bootLoading && messages.length === 0 ? (
-          <div className="empty">加载中…</div>
-        ) : null}
-        {!conversationDeleted && !bootLoading && messages.length === 0 ? (
-          <div className="empty">No messages yet. Start with a greeting.</div>
-        ) : null}
-        {!conversationDeleted && messages.length > 0
-          ? (() => {
-              const lastMsg = messages[messages.length - 1];
-              const showNoAssistantReplyHint = !loading && !bootLoading && lastMsg?.role === "user";
-              const noReplyAfterUserIndex = showNoAssistantReplyHint
-                ? messages.filter((m) => m.role === "user").length - 1
-                : -1;
-              let lastAssistantIdx = -1;
-              for (let i = messages.length - 1; i >= 0; i--) {
-                if (messages[i].role === "assistant") {
-                  lastAssistantIdx = i;
-                  break;
-                }
-              }
-              return (
-                <>
-                  {messages.map((msg, idx) => {
-                if (msg.role === "error") {
-                  const afterUserIndexErr = messages.slice(0, idx).filter((m) => m.role === "user").length - 1;
-                  return (
-                    <div key={`${msg.role}-${idx}`} className="chat-error-item">
-                      <p className="error-message">{msg.content}</p>
-                      {afterUserIndexErr >= 0 ? (
-                        <div className="markdown-content-toolbar markdown-content-toolbar-end">
-                          <button
-                            type="button"
-                            className="markdown-regenerate-btn"
-                            onClick={() => handleRegenerate(afterUserIndexErr)}
-                            disabled={!panelId || loading}
-                            title="重新回答"
-                            aria-label="重新回答"
-                          >
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                              <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
-                              <path d="M3 3v5h5" />
-                            </svg>
-                          </button>
-                        </div>
-                      ) : null}
-                    </div>
-                  );
-                }
-                const isUser = msg.role === "user";
-                const isLastAssistant = !isUser && idx === lastAssistantIdx;
-                const afterUserIndex =
-                  !isUser && msg.role === "assistant"
-                    ? messages.slice(0, idx).filter((m) => m.role === "user").length - 1
-                    : -1;
-                const lastTextBlockIdx =
-                  !isUser && msg.role === "assistant" && msg.blocks?.length
-                    ? (() => {
-                        let last = -1;
-                        msg.blocks.forEach((b, i) => {
-                          if (b.type === "text") last = i;
-                        });
-                        return last;
-                      })()
-                    : -1;
-                const segmentTiny =
-                  showTokenUsageInChat && usageByAssistantIdx[idx]
-                    ? formatUsageTiny(usageByAssistantIdx[idx], { currencyMode: usageCurrencyDisplay })
-                    : "";
-                const segmentUsageHoverBase =
-                  showTokenUsageInChat && usageByAssistantIdx[idx]
-                    ? formatUsageHoverDetail(usageByAssistantIdx[idx], {
-                        currencyMode: usageCurrencyDisplay,
-                        modelPriceReference,
-                        selectedModelId: selectedModel,
-                        scope: "segment",
-                      })
-                    : "";
-                const showCompressOnThisAssistant =
-                  showTokenUsageInChat &&
-                  panelId &&
-                  contextCompressMessagePercent != null &&
-                  idx === lastAssistantMessageIndex &&
-                  !loading;
-                const compressUsagePart = showCompressOnThisAssistant
-                  ? `${contextCompressMessagePercent}%已压缩`
-                  : "";
-                const ccPl = contextCompressPlacement;
-                const ccInside =
-                  ccPl?.kind === "insideAssistantBlocks" && ccPl.assistantMessageIndex === idx;
-                const ccBlockInsert =
-                  ccInside && Array.isArray(msg.blocks) && msg.blocks.length > 0
-                    ? Math.min(ccPl.insertBeforeBlockIndex, msg.blocks.length)
-                    : -1;
-
-                if (isUser) {
-                  return (
-                    <Fragment key={`user-${idx}`}>
-                      {contextCompressPlacement?.kind === "beforeIndex" &&
-                      idx === contextCompressPlacement.insertBeforeIndex ? (
-                        <ContextCompressDivider
-                          activeSummary={contextCompressPlacement.activeSummary}
-                          rawMessages={rawServerMessages}
-                        />
-                      ) : null}
-                      <div className="user-bubble-wrap">
-                        {msg.metadata?.timestamp ? (
-                          <div className="user-message-time">{formatMessageTime(msg.metadata.timestamp)}</div>
-                        ) : null}
-                        <div className="bubble user-bubble">{msg.content}</div>
-                      </div>
-                    </Fragment>
-                  );
-                }
-
-                const regenDisabled = !panelId || loading || bootLoading;
-                const onRegenerateForThis = afterUserIndex >= 0 ? () => handleRegenerate(afterUserIndex) : undefined;
-                const canRegenerate = afterUserIndex >= 0;
-
-                return (
-                  <div key={`assistant-${idx}`} className="assistant-bubble-wrap">
-                    <div className="bubble assistant-bubble">
-                      <span className="bubble-role">Flops</span>
-                      {msg.blocks && msg.blocks.length > 0 ? (
-                        <>
-                          <div className="tool-cards-wrap">
-                            {msg.blocks.map((block, blockIdx) => {
-                              const regenOpts =
-                                block.type === "text" && blockIdx === lastTextBlockIdx
-                                  ? {
-                                      onRegenerate: onRegenerateForThis,
-                                      disabled: regenDisabled,
-                                      showCopyButton: true,
-                                      showRegenerateButton: canRegenerate,
-                                    }
-                                  : null;
-                              const usageHintForBlock =
-                                block.type === "text" && blockIdx === lastTextBlockIdx
-                                  ? segmentTiny || undefined
-                                  : undefined;
-                              const usageHoverForBlock =
-                                block.type === "text" && blockIdx === lastTextBlockIdx
-                                  ? segmentUsageHoverBase || undefined
-                                  : undefined;
-                              const compressHintForBlock =
-                                block.type === "text" &&
-                                blockIdx === lastTextBlockIdx &&
-                                showCompressOnThisAssistant
-                                  ? compressUsagePart || undefined
-                                  : undefined;
-                              return (
-                                <Fragment key={`msg-${idx}-blkwrap-${blockIdx}`}>
-                                  {ccInside && ccBlockInsert === blockIdx && blockIdx < msg.blocks.length ? (
-                                    <ContextCompressDivider
-                                      activeSummary={ccPl.activeSummary}
-                                      rawMessages={rawServerMessages}
-                                    />
-                                  ) : null}
-                                  {block.type === "document_block" ? (
-                                    <DocumentBlockWrap key={`msg-doc-${idx}-${blockIdx}`} block={block} />
-                                  ) : (
-                                    renderBlock(
-                                      block,
-                                      blockIdx,
-                                      `msg-${idx}`,
-                                      false,
-                                      regenOpts,
-                                      usageHintForBlock,
-                                      usageHoverForBlock,
-                                      compressHintForBlock,
-                                      showCompressOnThisAssistant && blockIdx === lastTextBlockIdx
-                                        ? scrollToContextCompressAnchor
-                                        : null,
-                                      showCompressOnThisAssistant && blockIdx === lastTextBlockIdx
-                                        ? contextCompressScrollToAnchorTitle
-                                        : null,
-                                    )
-                                  )}
-                                </Fragment>
-                              );
-                            })}
-                            {ccInside && ccBlockInsert >= msg.blocks.length ? (
-                              <ContextCompressDivider
-                                activeSummary={ccPl.activeSummary}
-                                rawMessages={rawServerMessages}
-                              />
-                            ) : null}
-                          </div>
-                          {showTokenUsageInChat &&
-                          (segmentTiny || compressUsagePart) &&
-                          lastTextBlockIdx < 0 ? (
-                            <div className="assistant-text-block assistant-usage-toolbar-only">
-                              <MarkdownContent
-                                text=""
-                                usageHint={segmentTiny || undefined}
-                                usageHoverTitle={segmentUsageHoverBase || undefined}
-                                compressHint={compressUsagePart || undefined}
-                                onCompressClick={
-                                  showCompressOnThisAssistant ? scrollToContextCompressAnchor : undefined
-                                }
-                                compressAriaLabel={
-                                  showCompressOnThisAssistant
-                                    ? contextCompressScrollToAnchorTitle
-                                    : undefined
-                                }
-                              />
-                            </div>
-                          ) : null}
-                          {lastTextBlockIdx === -1 && afterUserIndex >= 0 ? (
-                            <div className="markdown-content-toolbar markdown-content-toolbar-end">
-                              <button
-                                type="button"
-                                className="markdown-regenerate-btn"
-                                onClick={() => handleRegenerate(afterUserIndex)}
-                                disabled={!panelId || loading}
-                                title="重新回答"
-                                aria-label="重新回答"
-                              >
-                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                                  <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
-                                  <path d="M3 3v5h5" />
-                                </svg>
-                              </button>
-                            </div>
-                          ) : null}
-                        </>
-                      ) : (
-                        <>
-                          {ccInside && ccPl.insertBeforeBlockIndex <= 0 ? (
-                            <ContextCompressDivider
-                              activeSummary={ccPl.activeSummary}
-                              rawMessages={rawServerMessages}
-                            />
-                          ) : null}
-                          <div className="assistant-text-block">
-                            <MarkdownContent
-                              text={msg.content || ""}
-                              showCopyButton={isLastAssistant}
-                              showRegenerateButton={canRegenerate}
-                              onRegenerate={onRegenerateForThis}
-                              regenerateDisabled={regenDisabled}
-                              usageHint={segmentTiny || undefined}
-                              usageHoverTitle={segmentUsageHoverBase || undefined}
-                              compressHint={compressUsagePart || undefined}
-                              onCompressClick={
-                                showCompressOnThisAssistant ? scrollToContextCompressAnchor : undefined
-                              }
-                              compressAriaLabel={
-                                showCompressOnThisAssistant
-                                  ? contextCompressScrollToAnchorTitle
-                                  : undefined
-                              }
-                            />
-                          </div>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                );
-                  })}
-                  {contextCompressPlacement?.kind === "afterLastVisible" && messages.length > 0 ? (
-                    <ContextCompressDivider
-                      activeSummary={contextCompressPlacement.activeSummary}
-                      rawMessages={rawServerMessages}
-                    />
-                  ) : null}
-                  {showNoAssistantReplyHint && noReplyAfterUserIndex >= 0 ? (
-                    <div className="assistant-bubble-wrap" key="no-assistant-reply-hint">
-                      <div className="bubble assistant-bubble">
-                        <span className="bubble-role">Flops</span>
-                        <div className="tool-cards-wrap">
-                          <div className="assistant-text-block assistant-empty-reply-block">
-                            <MarkdownContent
-                              text="Flops未回复任何内容"
-                              showRegenerateButton
-                              onRegenerate={() => handleRegenerate(noReplyAfterUserIndex)}
-                              regenerateDisabled={!panelId || loading}
-                            />
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  ) : null}
-                </>
-              );
-            })()
-          : null}
-        {!conversationDeleted && loading ? (
-          <div className="assistant-bubble-wrap">
-            <div className="bubble assistant-bubble">
-              <span className="bubble-role">
-                Flops (
-                {streamStatus === "thinking"
-                  ? "thinking"
-                  : streamStatus === "checking_tools"
-                    ? "checking tools"
-                    : streamStatus === "tool_running" || streamStatus === "tool_result"
-                      ? "calling tools"
-                      : streamStatus === "awaiting_safety_confirmation"
-                        ? "awaiting confirmation"
-                        : "talking"}
-                )
-              </span>
-              {(() => {
-                const compressOnStream =
-                  showTokenUsageInChat && panelId && contextCompressMessagePercent != null;
-                const streamCompressHint = compressOnStream
-                  ? `${contextCompressMessagePercent}%已压缩`
-                  : undefined;
-                const streamBlocks =
-                  streamBlocksForUi.length > 0
-                    ? streamBlocksForUi
-                    : streamingText
-                      ? mergeDocumentBlocks([{ type: "text", content: streamingText }])
-                      : [];
-                let streamLastTextIdx = -1;
-                for (let i = 0; i < streamBlocks.length; i++) {
-                  if (streamBlocks[i]?.type === "text") streamLastTextIdx = i;
-                }
-                if (streamBlocks.length === 0) {
-                  return (
-                    <div className="tool-cards-wrap">
-                      <div className="assistant-text-block">
-                        <MarkdownContent
-                          text={streamingText || "Thinking..."}
-                          compressHint={streamCompressHint}
-                          onCompressClick={
-                            compressOnStream ? scrollToContextCompressAnchor : undefined
-                          }
-                          compressAriaLabel={
-                            compressOnStream ? contextCompressScrollToAnchorTitle : undefined
-                          }
-                        />
-                      </div>
-                    </div>
-                  );
-                }
-                return (
-                  <div className="tool-cards-wrap">
-                    {streamBlocks.map((block, idx) =>
-                      block.type === "document_block" ? (
-                        <DocumentBlockWrap key={`stream-doc-${idx}`} block={block} />
-                      ) : (
-                        renderBlock(
-                          block,
-                          idx,
-                          "stream",
-                          true,
-                          null,
-                          undefined,
-                          undefined,
-                          block.type === "text" && idx === streamLastTextIdx ? streamCompressHint : undefined,
-                          compressOnStream &&
-                            block.type === "text" &&
-                            idx === streamLastTextIdx
-                            ? scrollToContextCompressAnchor
-                            : null,
-                          compressOnStream &&
-                            block.type === "text" &&
-                            idx === streamLastTextIdx
-                            ? contextCompressScrollToAnchorTitle
-                            : null,
-                        )
-                      ),
-                    )}
-                  </div>
-                );
-              })()}
-            </div>
-          </div>
-        ) : null}
-        <div ref={chatBottomRef} aria-hidden="true" style={{ height: 0 }} />
+        <div
+          ref={chatAreaRef}
+          className={`chat-area-scroll${conversationDeleted ? " chat-area-scroll--conversation-deleted" : ""}`}
+        >
+          <ChatConversationMessages
+            chatBottomRef={chatBottomRef}
+            conversationDeleted={conversationDeleted}
+            panelId={panelId}
+            onRequestCloseTab={onRequestCloseTab}
+            bootLoading={bootLoading}
+            messages={messages}
+            loading={loading}
+            streamingText={streamingText}
+            streamBlocksForUi={streamBlocksForUi}
+            streamStatus={streamStatus}
+            rawServerMessages={rawServerMessages}
+            usageByAssistantIdx={usageByAssistantIdx}
+            contextCompressPlacement={contextCompressPlacement}
+            contextCompressMessagePercent={contextCompressMessagePercent}
+            lastAssistantMessageIndex={lastAssistantMessageIndex}
+            showTokenUsageInChat={showTokenUsageInChat}
+            usageCurrencyDisplay={usageCurrencyDisplay}
+            modelPriceReference={modelPriceReference}
+            selectedModel={selectedModel}
+            scrollToContextCompressAnchor={scrollToContextCompressAnchor}
+            toolCardViewMode={toolCardViewMode}
+            setToolCardMode={setToolCardMode}
+            stickyExpandVisibleByKey={stickyExpandVisibleByKey}
+            fileCardScrollRefs={fileCardScrollRefs}
+            submittingSafetyReviewId={submittingSafetyReviewId}
+            requestRegenerate={requestRegenerate}
+            requestSafetyDecision={requestSafetyDecision}
+          />
+        </div>
       </div>
 
       {!conversationDeleted && pendingAttachments.length > 0 ? (
@@ -1259,7 +825,7 @@ function ChatConversationPanel({
                 onChange={(e) => setMessageInput(e.target.value)}
                 onKeyDown={handleComposerKeyDown}
                 placeholder="Type a message"
-                disabled={loading}
+                disabled={bootLoading}
                 autoComplete="off"
                 spellCheck
               />
