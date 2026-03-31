@@ -2673,14 +2673,18 @@ input {
   position: absolute;
   left: -10px;
   bottom: calc(100% + 6px);
+  box-sizing: border-box;
   min-width: 220px;
+  width: max-content;
+  max-width: min(720px, calc(100vw - 2rem));
   background: #ffffff;
   border: 1px solid #e5e5e5;
   border-radius: 10px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
   padding: 0;
   z-index: 30;
-  overflow: hidden;
+  overflow-x: auto;
+  overflow-y: hidden;
 }
 
 .model-option {
@@ -2712,9 +2716,19 @@ input {
   gap: 8px;
 }
 
+.model-option.has-price .model-option-label {
+  flex: 0 0 auto;
+  min-width: max-content;
+  white-space: nowrap;
+}
+
 .model-option-label {
-  flex: 1;
-  min-width: 0;
+  flex: 0 1 auto;
+  min-width: max-content;
+}
+
+.model-option:not(.has-price) .model-option-label {
+  white-space: nowrap;
 }
 
 .model-option-price {
