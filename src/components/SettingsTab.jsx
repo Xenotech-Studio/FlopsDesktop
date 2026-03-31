@@ -1,12 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, RefreshCw } from "lucide-react";
-import { ALLOWLIST_PROVIDER_ORDER } from "../constants.js";
 import {
   USAGE_CURRENCY_USD,
   USAGE_CURRENCY_CNY,
   USAGE_CURRENCY_BOTH,
 } from "../constants/pricingDisplay.js";
-import { groupModelsByProvider } from "../utils/models.js";
+import {
+  groupModelsByProvider,
+  getAllowlistProviderKeyFromModelId,
+  providerKeyLabel,
+} from "../utils/models.js";
 import UsageStatsPanel from "./UsageStatsPanel.jsx";
 
 /** 与 FlopsWeb `Settings.jsx` 对齐：显示名/称呼名长度上限 */
@@ -46,6 +49,8 @@ export default function SettingsTab({
   allowlistSaveError,
   modelConfigForSettings,
   allowlistSelectedIds,
+  allowlistProviderKeys,
+  onAllowlistProviderKeyToggle,
   onAllowlistModelToggle,
   allowlistProvidersExpanded,
   onAllowlistProviderToggle,
@@ -507,7 +512,8 @@ export default function SettingsTab({
             <section className="settings-section">
               <h4 className="settings-section-title">模型 allowlist</h4>
               <p className="settings-section-desc">
-                勾选的模型会出现在聊天页的模型下拉框中，未勾选则不会显示。
+                聊天页模型列表 = 已启用供应商 ∩ 下方模型勾选 ∩（Flops Resource Node 还须在线节点上报该模型）。每个分组标题：展开箭头 →
+                整供应商开关 → 名称与模型数量。
               </p>
               <div className="settings-checkbox-row">
                 <label className="settings-checkbox-label">
@@ -526,12 +532,21 @@ export default function SettingsTab({
                 <p className="settings-section-desc">加载中…</p>
               ) : (
                 <>
+                  <p className="settings-section-desc">以下为各模型是否在目录中勾选（可先于启用供应商预勾选）。</p>
                   {(function renderAllowlist() {
                     const allModels = modelConfigForSettings.all_models || {};
                     const groups = groupModelsByProvider(allModels);
+                    const catalog = modelConfigForSettings.allowlist_provider_catalog || [];
+                    const orderKeys =
+                      catalog.length > 0
+                        ? catalog.map((e) => e && e.key).filter(Boolean)
+                        : [...new Set(Object.keys(groups))].sort();
                     const priceRefMap = modelConfigForSettings.model_price_reference || {};
                     const renderRow = (label, modelId) => {
                       const checked = allowlistSelectedIds.includes(modelId);
+                      const vendorAllowed = (allowlistProviderKeys || []).includes(
+                        getAllowlistProviderKeyFromModelId(modelId),
+                      );
                       const priceRef = priceRefMap[modelId];
                       const isFree = priceRef === 0;
                       const priceObj =
@@ -539,7 +554,7 @@ export default function SettingsTab({
                       return (
                         <label
                           key={modelId}
-                          className={`allowlist-checkbox-row${checked ? " is-checked" : ""}`}
+                          className={`allowlist-checkbox-row${checked ? " is-checked" : ""}${vendorAllowed ? "" : " allowlist-row--vendor-off"}`}
                         >
                           <span className="allowlist-checkbox-wrap">
                             <input
@@ -561,27 +576,49 @@ export default function SettingsTab({
                         </label>
                       );
                     };
-                    return ALLOWLIST_PROVIDER_ORDER.map((provider) => {
-                      const entries = groups[provider];
+                    return orderKeys.map((providerKey) => {
+                      const entries = groups[providerKey];
                       if (!entries || entries.length === 0) return null;
-                      const isExpanded = allowlistProvidersExpanded[provider] !== false;
+                      const isExpanded = allowlistProvidersExpanded[providerKey] !== false;
+                      const providerTitle = providerKeyLabel(catalog, providerKey);
+                      const vendorChecked = (allowlistProviderKeys || []).includes(providerKey);
                       return (
-                        <div key={provider} className="allowlist-provider-section">
-                          <button
-                            type="button"
-                            className="allowlist-provider-header"
-                            onClick={() => onAllowlistProviderToggle(provider)}
-                          >
-                            <span className="allowlist-provider-chevron">
-                              {isExpanded ? (
-                                <ChevronDown size={18} />
-                              ) : (
-                                <ChevronRight size={18} />
-                              )}
-                            </span>
-                            <span className="allowlist-provider-name">{provider}</span>
-                            <span className="allowlist-provider-count">{entries.length}</span>
-                          </button>
+                        <div key={providerKey} className="allowlist-provider-section">
+                          <div className="allowlist-provider-header">
+                            <button
+                              type="button"
+                              className="allowlist-provider-expand-btn"
+                              onClick={() => onAllowlistProviderToggle(providerKey)}
+                              aria-expanded={isExpanded}
+                              aria-label={isExpanded ? "收起该供应商模型列表" : "展开该供应商模型列表"}
+                            >
+                              <span className="allowlist-provider-chevron">
+                                {isExpanded ? (
+                                  <ChevronDown size={18} />
+                                ) : (
+                                  <ChevronRight size={18} />
+                                )}
+                              </span>
+                            </button>
+                            <label
+                              className="allowlist-provider-vendor-toggle"
+                              title="启用后，该供应商下已勾选的模型才会出现在聊天页列表"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={vendorChecked}
+                                onChange={() => onAllowlistProviderKeyToggle(providerKey, vendorChecked)}
+                              />
+                            </label>
+                            <button
+                              type="button"
+                              className="allowlist-provider-title-btn"
+                              onClick={() => onAllowlistProviderToggle(providerKey)}
+                            >
+                              <span className="allowlist-provider-name">{providerTitle}</span>
+                              <span className="allowlist-provider-count">{entries.length}</span>
+                            </button>
+                          </div>
                           {isExpanded ? (
                             <div className="allowlist-checkbox-list allowlist-provider-body">
                               {entries.map(([label, modelId]) => renderRow(label, modelId))}

@@ -223,6 +223,9 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                 if path == "/core/models/allowlist":
                     _json_response(self, 200, service.set_model_allowlist(payload))
                     return
+                if path == "/core/models/provider_allowlist":
+                    _json_response(self, 200, service.set_provider_allowlist(payload))
+                    return
                 if path == "/core/executor/config":
                     _json_response(self, 200, service.set_executor_config(payload))
                     return

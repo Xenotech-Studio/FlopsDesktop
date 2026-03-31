@@ -68,9 +68,10 @@
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | /core/models/config | 获取当前用户的模型配置。代理到服务器 `GET /api/models/config`，返回包含 `available_models`（当前 allowlist 内的模型）、`all_models`（全量目录）、`allowlist_ids`（当前用户勾选的模型 ID 列表）、`selected_model`、`default_model`、`model_price_reference` 等。 |
+| GET | /core/models/config | 获取当前用户的模型配置。代理到服务器 `GET /api/models/config`，返回包含 `available_models`（模型 allowlist ∩ 供应商 allowlist ∩ flops 在线后的可切换列表）、`all_models`（全量目录）、`allowlist_ids`、`allowlist_provider_keys`（供应商 allowlist，与 `model_id` 路由首段一致的 key）、`allowlist_provider_catalog`（`{ key, label }[]`，供应商展示顺序与名称，**以服务端为准**）、`selected_model`、`default_model`、`model_price_reference` 等。 |
 | POST | /core/models/select | 设置当前使用的模型。body: `{ "model": "<model_id>" }`。代理到服务器 `POST /api/models/select`。 |
 | POST | /core/models/allowlist | 设置当前用户的模型 allowlist。body: `{ "model_ids": ["id1", "id2", ...] }`。**需在 Core 中实现**：代理到服务器 `POST {server_base_url}/api/models/allowlist`，携带当前 session 的 Authorization。返回与 GET /core/models/config 结构一致（含更新后的 `allowlist_ids`、`available_models` 等）。若未实现，GUI/CLI 会收到 404。 |
+| POST | /core/models/provider_allowlist | 设置当前用户的供应商 allowlist。body: `{ "providers": ["openrouter", "flops", ...] }`（与 `model_id` 前缀一致；服务端兼容旧版人读标签）。代理到服务器 `POST {server_base_url}/api/models/provider_allowlist`。返回与 GET /core/models/config 结构一致。 |
 
 ### 3.5 用户用量与显示偏好
 
@@ -102,6 +103,7 @@
 - `GET /core/models/config` → `GET {server_base_url}/api/models/config`
 - `POST /core/models/select` → `POST {server_base_url}/api/models/select`
 - `POST /core/models/allowlist` → `POST {server_base_url}/api/models/allowlist`
+- `POST /core/models/provider_allowlist` → `POST {server_base_url}/api/models/provider_allowlist`
 - `GET /core/user/usage-summary` → `GET {server_base_url}/api/user/usage-summary`
 - `GET|POST /core/user/layout-preferences` → 同上路径的 `layout-preferences`
 - `GET|POST /core/agentf?file=…` → `GET|POST {server_base_url}/api/agentf?file=…`（`meta=1` 用于读取 JSON 元数据）

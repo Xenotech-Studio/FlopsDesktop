@@ -179,6 +179,22 @@ class ClientService:
         )
         return {"ok": True, **result}
 
+    def set_provider_allowlist(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        providers = payload.get("providers")
+        if not isinstance(providers, list):
+            raise RuntimeErrorResponse(400, "providers must be a list")
+        providers = [str(x).strip() for x in providers if str(x).strip()]
+        if not providers:
+            raise RuntimeErrorResponse(400, "providers must contain at least one label")
+        result = self.remote.set_provider_allowlist(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            providers=providers,
+        )
+        return {"ok": True, **result}
+
     def send_chat(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         session = self._load_session_or_raise()
         message = (payload.get("message") or "").strip()

@@ -62,6 +62,7 @@ contextBridge.exposeInMainWorld("flopsCore", {
   getModelConfig: () => ipcRenderer.invoke("core:model:getConfig"),
   setModel: (payload) => ipcRenderer.invoke("core:model:set", payload),
   setModelAllowlist: (payload) => ipcRenderer.invoke("core:model:setAllowlist", payload),
+  setProviderAllowlist: (payload) => ipcRenderer.invoke("core:model:setProviderAllowlist", payload),
   getUsageSummary: (payload) => ipcRenderer.invoke("core:user:usageSummary", payload),
   getLayoutPreferences: () => ipcRenderer.invoke("core:user:layoutPreferencesGet"),
   setLayoutPreferences: (payload) => ipcRenderer.invoke("core:user:layoutPreferencesSet", payload),

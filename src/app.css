@@ -592,20 +592,71 @@ input {
 .allowlist-provider-header {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   width: 100%;
-  padding: 10px 12px;
+  padding: 8px 10px 8px 8px;
   font-size: 14px;
   font-weight: 600;
   color: #262626;
   background: #fafafa;
   border: none;
-  cursor: pointer;
   text-align: left;
   transition: background 0.15s ease;
 }
 .allowlist-provider-header:hover {
   background: #f0f0f0;
+}
+.allowlist-provider-expand-btn {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px;
+  margin: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  border-radius: 6px;
+  color: inherit;
+}
+.allowlist-provider-expand-btn:hover {
+  background: rgba(0, 0, 0, 0.06);
+}
+.allowlist-provider-vendor-toggle {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 4px;
+  margin: 0;
+  cursor: pointer;
+}
+.allowlist-provider-vendor-toggle input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: #000000;
+  cursor: pointer;
+}
+.allowlist-provider-title-btn {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 4px 8px;
+  margin: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  border-radius: 6px;
+  font: inherit;
+  font-weight: 600;
+  color: inherit;
+  text-align: left;
+}
+.allowlist-provider-title-btn:hover {
+  background: rgba(0, 0, 0, 0.06);
 }
 .allowlist-provider-chevron {
   flex-shrink: 0;
@@ -616,6 +667,7 @@ input {
 }
 .allowlist-provider-name {
   flex: 1;
+  min-width: 0;
 }
 .allowlist-provider-count {
   flex-shrink: 0;
@@ -632,6 +684,9 @@ input {
   padding: 4px 0 4px 0;
   max-height: 280px;
   overflow-y: auto;
+}
+.allowlist-row--vendor-off {
+  opacity: 0.48;
 }
 .allowlist-checkbox-list {
   display: flex;

@@ -184,6 +184,18 @@ class ClientRemote:
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
+    def set_provider_allowlist(
+        self, *, base_url: str, access_token: str, device_id: str, providers: List[str]
+    ) -> Dict[str, Any]:
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/models/provider_allowlist",
+            token=access_token,
+            payload={"providers": providers},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
     def iter_chat_events(
         self,
         *,

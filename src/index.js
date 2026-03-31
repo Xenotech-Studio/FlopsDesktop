@@ -19,6 +19,48 @@ import "./flops-chat-ui/chat-ui.css";
 import changelogData from "./changelog.json";
 import { formatAgentDisplayLabel } from "./utils/agentDisplay.js";
 
+/** 顺序与合法 key 以服务端 `allowlist_provider_catalog` 为准；legacy 人读标签仅对照 catalog 的 label */
+function normalizeAllowlistProviderKeys(arr, catalog) {
+  const orderKeys = Array.isArray(catalog) ? catalog.map((e) => e && e.key).filter(Boolean) : [];
+  const labelToKey = Object.fromEntries(
+    (Array.isArray(catalog) ? catalog : [])
+      .filter((e) => e && e.label)
+      .map((e) => [String(e.label), e.key]),
+  );
+  const keySet = new Set(orderKeys);
+  const seen = new Set();
+  for (const x of Array.isArray(arr) ? arr : []) {
+    const s = String(x).trim();
+    if (!s) continue;
+    let k = null;
+    if (keySet.size) {
+      if (keySet.has(s)) k = s;
+      else if (keySet.has(s.toLowerCase())) k = s.toLowerCase();
+      else k = labelToKey[s] || null;
+    } else {
+      k = s;
+    }
+    if (k && (!keySet.size || keySet.has(k)) && !seen.has(k)) seen.add(k);
+  }
+  if (seen.size === 0) {
+    return orderKeys.length ? orderKeys.slice() : [];
+  }
+  return orderKeys.length ? orderKeys.filter((k) => seen.has(k)) : Array.from(seen);
+}
+
+function providerKeysFromConfigResponse(res) {
+  const cat = res?.allowlist_provider_catalog;
+  const raw = Array.isArray(res?.allowlist_provider_keys)
+    ? res.allowlist_provider_keys
+    : Array.isArray(res?.allowlist_provider_labels)
+      ? res.allowlist_provider_labels
+      : null;
+  if (raw == null) {
+    return normalizeAllowlistProviderKeys([], cat);
+  }
+  return normalizeAllowlistProviderKeys(raw, cat);
+}
+
 function App() {
   const coreApi = window.flopsCore;
   const [activeTab, setActiveTab] = useState("chat");
@@ -77,15 +119,9 @@ function App() {
   const [modelConfigForSettings, setModelConfigForSettings] = useState(null);
   /** 设置页：当前勾选的模型 ID 列表（本地编辑态） */
   const [allowlistSelectedIds, setAllowlistSelectedIds] = useState([]);
+  const [allowlistProviderKeys, setAllowlistProviderKeys] = useState(() => []);
   const [allowlistSaveError, setAllowlistSaveError] = useState("");
-  const [allowlistProvidersExpanded, setAllowlistProvidersExpanded] = useState(() => ({
-    OpenRouter: true,
-    MiniMax: true,
-    "DashScope（Qwen 直连）": true,
-    BoundlessAI: false,
-    "Flops Resource Node": true,
-    "其他": true,
-  }));
+  const [allowlistProvidersExpanded, setAllowlistProvidersExpanded] = useState(() => ({}));
   const [activeSettingsSection, setActiveSettingsSection] = useState("models");
   const [settingsAgentsTargetAgentId, setSettingsAgentsTargetAgentId] = useState("");
   const [settingsAgentsFocusToken, setSettingsAgentsFocusToken] = useState(0);
@@ -341,6 +377,7 @@ function App() {
           (typeof res?.selected_model === "string" && res.selected_model.trim()) ||
             firstModel,
         );
+        setAllowlistProviderKeys(providerKeysFromConfigResponse(res));
       })
       .catch((e) => setError(e.message || String(e)));
   }, [session, coreApi, fallbackModelName]);
@@ -410,9 +447,15 @@ function App() {
       .then((res) => {
         const allModels = res?.all_models && typeof res.all_models === "object" ? res.all_models : {};
         const ids = Array.isArray(res?.allowlist_ids) ? res.allowlist_ids : [];
+        const prov = providerKeysFromConfigResponse(res);
+        setAllowlistProviderKeys(prov);
         setModelConfigForSettings({
           all_models: allModels,
           allowlist_ids: ids,
+          allowlist_provider_keys: prov,
+          allowlist_provider_catalog: Array.isArray(res?.allowlist_provider_catalog)
+            ? res.allowlist_provider_catalog
+            : [],
           model_price_reference: res?.model_price_reference || {},
         });
         setAllowlistSelectedIds(ids);
@@ -423,6 +466,21 @@ function App() {
         setAllowlistSaveError(e?.message || String(e));
       });
   }, [activeTab, session, coreApi]);
+
+  /** 供应商分组折叠默认值：新进 key 时 boundlessai 默认收起，其余展开 */
+  useEffect(() => {
+    const cat = modelConfigForSettings?.allowlist_provider_catalog;
+    if (!Array.isArray(cat) || cat.length === 0) return;
+    setAllowlistProvidersExpanded((prev) => {
+      const next = { ...prev };
+      for (const e of cat) {
+        const key = e && e.key;
+        if (!key || Object.prototype.hasOwnProperty.call(next, key)) continue;
+        next[key] = key !== "boundlessai";
+      }
+      return next;
+    });
+  }, [modelConfigForSettings?.allowlist_provider_catalog]);
 
   /** 仅在下拉打开时拉取，用于「历史对话」下拉列表，不参与 tab 行 */
   async function loadHistoryList() {
@@ -1918,6 +1976,70 @@ function App() {
     }
   }
 
+  async function handleAllowlistProviderKeyToggle(providerKey, currentlyChecked) {
+    const prevProv = allowlistProviderKeys;
+    const next = currentlyChecked
+      ? prevProv.filter((p) => p !== providerKey)
+      : [...prevProv, providerKey];
+    if (next.length === 0) return;
+    const cat = modelConfigForSettings?.allowlist_provider_catalog;
+    const orderKeys = Array.isArray(cat) ? cat.map((e) => e && e.key).filter(Boolean) : [];
+    const ordered = orderKeys.length ? orderKeys.filter((k) => next.includes(k)) : [...next];
+    setAllowlistProviderKeys(ordered);
+    setAllowlistSaveError("");
+    if (!coreApi?.setProviderAllowlist) {
+      setAllowlistProviderKeys(prevProv);
+      return;
+    }
+    try {
+      const res = await coreApi.setProviderAllowlist({ providers: ordered });
+      const prov = providerKeysFromConfigResponse(res);
+      setAllowlistProviderKeys(prov);
+      setModelConfigForSettings((prev) =>
+        prev
+          ? {
+              ...prev,
+              allowlist_provider_keys: prov,
+              allowlist_provider_catalog: Array.isArray(res?.allowlist_provider_catalog)
+                ? res.allowlist_provider_catalog
+                : prev.allowlist_provider_catalog,
+              allowlist_ids: res?.allowlist_ids ?? prev.allowlist_ids,
+              all_models: res?.all_models ?? prev.all_models,
+              model_price_reference: res?.model_price_reference ?? prev.model_price_reference,
+            }
+          : prev,
+      );
+      refreshModelSwitcherFromAllowlistResponse(res);
+    } catch (e) {
+      setAllowlistProviderKeys(prevProv);
+      const msg = e?.message || String(e);
+      setAllowlistSaveError(
+        msg.includes("Not found") || msg.includes("404")
+          ? "当前 Core 或服务器未支持供应商 allowlist，请更新后再试。"
+          : msg,
+      );
+    }
+  }
+
+  function refreshModelSwitcherFromAllowlistResponse(res) {
+    if (res?.available_models && typeof res.available_models === "object") {
+      const rawMap = res.available_models;
+      const normalizedMap = Object.fromEntries(
+        Object.entries(rawMap)
+          .filter(([label, id]) => typeof label === "string" && typeof id === "string")
+          .map(([label, id]) => [label.trim(), id.trim()])
+          .filter(([label, id]) => label && id),
+      );
+      setAvailableModels(normalizedMap);
+    }
+    if (res?.model_price_reference && typeof res.model_price_reference === "object") {
+      setModelPriceReference(res.model_price_reference);
+    }
+    if (typeof res?.selected_model === "string" && res.selected_model.trim()) {
+      setSelectedModel(res.selected_model.trim());
+    }
+  }
+
   async function handleAllowlistModelToggle(modelId, currentlyChecked) {
     const prevIds = allowlistSelectedIds;
     const nextIds = currentlyChecked
@@ -1929,6 +2051,11 @@ function App() {
     if (!coreApi?.setModelAllowlist) return;
     try {
       const res = await coreApi.setModelAllowlist({ model_ids: nextIds });
+      const prov =
+        Array.isArray(res?.allowlist_provider_keys) || Array.isArray(res?.allowlist_provider_labels)
+          ? providerKeysFromConfigResponse(res)
+          : null;
+      if (prov) setAllowlistProviderKeys(prov);
       setModelConfigForSettings((prev) =>
         prev
           ? {
@@ -1936,18 +2063,14 @@ function App() {
               allowlist_ids: res?.allowlist_ids ?? nextIds,
               all_models: res?.all_models ?? prev.all_models,
               model_price_reference: res?.model_price_reference ?? prev.model_price_reference,
+              ...(prov ? { allowlist_provider_keys: prov } : {}),
+              ...(Array.isArray(res?.allowlist_provider_catalog)
+                ? { allowlist_provider_catalog: res.allowlist_provider_catalog }
+                : {}),
             }
           : prev,
       );
-      if (res?.available_models && typeof res.available_models === "object") {
-        setAvailableModels(res.available_models);
-      }
-      if (res?.model_price_reference && typeof res.model_price_reference === "object") {
-        setModelPriceReference(res.model_price_reference);
-      }
-      if (typeof res?.selected_model === "string") {
-        setSelectedModel(res.selected_model.trim());
-      }
+      refreshModelSwitcherFromAllowlistResponse(res);
     } catch (e) {
       setAllowlistSelectedIds(prevIds);
       const msg = e?.message || String(e);
@@ -2290,6 +2413,8 @@ function App() {
               allowlistSaveError={allowlistSaveError}
               modelConfigForSettings={modelConfigForSettings}
               allowlistSelectedIds={allowlistSelectedIds}
+              allowlistProviderKeys={allowlistProviderKeys}
+              onAllowlistProviderKeyToggle={handleAllowlistProviderKeyToggle}
               onAllowlistModelToggle={handleAllowlistModelToggle}
               allowlistProvidersExpanded={allowlistProvidersExpanded}
               onAllowlistProviderToggle={(provider) =>

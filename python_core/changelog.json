@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.1.1",
+    "date": "2026-03-31",
+    "changes": [
+      "新增 POST /core/models/provider_allowlist，代理服务器 /api/models/provider_allowlist，用于供应商级模型可见性",
+      "preload 暴露 setProviderAllowlist；core-api 文档补充说明"
+    ]
+  },
+  {
     "version": "0.1.0",
     "date": "2026-03-30",
     "changes": [
