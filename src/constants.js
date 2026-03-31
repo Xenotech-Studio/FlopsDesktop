@@ -6,6 +6,7 @@ export const ALLOWLIST_PROVIDER_ORDER = [
   "MiniMax",
   "DashScope（Qwen 直连）",
   "BoundlessAI",
+  "Flops Resource Node",
   "其他",
 ];
 

@@ -3,6 +3,7 @@ export function getProviderFromModelId(modelId) {
   if (!modelId || typeof modelId !== "string") return "其他";
   const id = String(modelId).trim();
   if (id.startsWith("openrouter/")) return "OpenRouter";
+  if (id.startsWith("flops/")) return "Flops Resource Node";
   if (id.startsWith("minimax/")) return "MiniMax";
   if (id.startsWith("dashscope/")) return "DashScope（Qwen 直连）";
   if (id.startsWith("boundlessai/")) return "BoundlessAI";

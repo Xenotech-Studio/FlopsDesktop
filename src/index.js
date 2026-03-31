@@ -83,6 +83,7 @@ function App() {
     MiniMax: true,
     "DashScope（Qwen 直连）": true,
     BoundlessAI: false,
+    "Flops Resource Node": true,
     "其他": true,
   }));
   const [activeSettingsSection, setActiveSettingsSection] = useState("models");
