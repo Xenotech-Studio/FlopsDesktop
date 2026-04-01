@@ -7,7 +7,7 @@
         "postinstall": "node scripts/write-bundled-manifest.js",
         "start": "webpack serve --config config/webpack.config.js --mode development",
         "electron": "electron .",
-        "dev": "concurrently \"yarn start\" \"wait-on http://localhost:3000 && electron .\"",
+        "dev": "concurrently \"yarn start\" \"wait-on http://localhost:4000 && electron .\"",
         "cli": "node scripts/run-cli-dev.js",
         "build": "node ./scripts/build-all.js",
         "build:upload": "node ./scripts/build-and-upload.js",

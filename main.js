@@ -767,7 +767,7 @@ function createWindow(options = {}) {
   if (app.isPackaged) {
     mainWindow.loadFile(path.join(__dirname, "dist", "index.html"));
   } else {
-    mainWindow.loadURL("http://localhost:3000");
+    mainWindow.loadURL("http://localhost:4000");
   }
 
   if (OPEN_DEV_TOOLS) {

@@ -1364,7 +1364,21 @@ input {
   padding: 4px 0;
   overflow: hidden;
 }
-.conversation-tab-context-menu-item {
+
+/* 工具卡片右键菜单（portal 到 body，略高于 tab 菜单避免被遮挡） */
+.tool-card-context-menu {
+  position: fixed;
+  z-index: 110;
+  min-width: 160px;
+  background: #ffffff;
+  border: 1px solid #e5e5e5;
+  border-radius: 8px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
+  padding: 4px 0;
+  overflow: hidden;
+}
+.conversation-tab-context-menu-item,
+.tool-card-context-menu-item {
   display: block;
   width: 100%;
   padding: 8px 14px;
@@ -1376,8 +1390,13 @@ input {
   cursor: pointer;
   outline: none;
 }
-.conversation-tab-context-menu-item:hover {
+.conversation-tab-context-menu-item:hover,
+.tool-card-context-menu-item:hover:not(:disabled) {
   background: #f3f4f6;
+}
+.tool-card-context-menu-item:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .conversation-bar-actions {

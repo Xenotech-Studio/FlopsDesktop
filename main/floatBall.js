@@ -424,7 +424,7 @@ function ensureDeskPetQuickChatWindow() {
   if (ctx.app.isPackaged) {
     quick.loadFile(path.join(ctx.appRoot, "dist", "index.html"), { hash: FLOAT_BALL_QUICK_CHAT_HASH });
   } else {
-    quick.loadURL(`http://localhost:3000/#/${FLOAT_BALL_QUICK_CHAT_HASH}`);
+    quick.loadURL(`http://localhost:4000/#/${FLOAT_BALL_QUICK_CHAT_HASH}`);
   }
 
   return quick;
@@ -693,7 +693,7 @@ function createFloatBallWindow() {
   if (ctx.app.isPackaged) {
     win.loadFile(path.join(ctx.appRoot, "dist", "index.html"), { hash: FLOAT_BALL_WEB_HASH });
   } else {
-    win.loadURL(`http://localhost:3000/#/${FLOAT_BALL_WEB_HASH}`);
+    win.loadURL(`http://localhost:4000/#/${FLOAT_BALL_WEB_HASH}`);
   }
 
   win.once("ready-to-show", () => {
