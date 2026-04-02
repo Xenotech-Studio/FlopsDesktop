@@ -37,7 +37,8 @@ autoUpdater.setFeedURL({ provider: "generic", url: _updateFeedURL });
 
 app.setName("FlopsDesktop");
 
-const OPEN_DEV_TOOLS = !app.isPackaged;
+/** 未打包（如 `yarn dev`）：不自动开 DevTools，由主窗口 F12 切换 */
+const IS_UNPACKAGED = !app.isPackaged;
 const IS_TRAY_STARTUP_MODE = process.argv.includes("--tray-startup");
 const TRAY_STARTUP_ARG = "--tray-startup";
 const RUNTIME_DOWN_QUIT_THRESHOLD = 8;
@@ -716,7 +717,7 @@ function createWindow(options = {}) {
   /** Windows：先隐藏直到 ready-to-show，避免首帧未合成时欢迎页 CSS 动画被跳过或跑完才可见（与 Mac 观感对齐） */
   const win32DeferredShow = process.platform === "win32";
   mainWindow = new BrowserWindow({
-    width: OPEN_DEV_TOOLS ? 1600 : 1200,
+    width: 1200,
     height: 800,
     minWidth: 400,
     minHeight: 300,
@@ -770,9 +771,29 @@ function createWindow(options = {}) {
     mainWindow.loadURL("http://localhost:4000");
   }
 
-  if (OPEN_DEV_TOOLS) {
-    mainWindow.webContents.once("did-finish-load", () => {
-      mainWindow.webContents.openDevTools();
+  if (IS_UNPACKAGED) {
+    const MAIN_WIDTH_NORMAL = 1200;
+    const MAIN_WIDTH_WITH_DEVTOOLS = 1600;
+    const resizeMainForDevTools = (withDevtools) => {
+      const win = mainWindow;
+      if (!win || win.isDestroyed()) return;
+      try {
+        const [, height] = win.getSize();
+        const targetW = withDevtools ? MAIN_WIDTH_WITH_DEVTOOLS : MAIN_WIDTH_NORMAL;
+        win.setSize(targetW, height, false);
+      } catch (_e) {}
+    };
+    mainWindow.webContents.on("devtools-opened", () => resizeMainForDevTools(true));
+    mainWindow.webContents.on("devtools-closed", () => resizeMainForDevTools(false));
+
+    mainWindow.webContents.on("before-input-event", (event, input) => {
+      if (input.type !== "keyDown" || input.key !== "F12") return;
+      event.preventDefault();
+      const wc = mainWindow.webContents;
+      if (!wc || wc.isDestroyed()) return;
+      try {
+        wc.toggleDevTools();
+      } catch (_e) {}
     });
   }
 
