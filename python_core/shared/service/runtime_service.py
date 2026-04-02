@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
 import shlex
+import shutil
 import sys
 import subprocess
 import threading
 import time
+import zipfile
 from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 from typing import Any, Dict, Generator, List, Optional, Tuple
 
 from ..core_version import read_core_version_string
@@ -30,6 +35,30 @@ from ...executor.shell_runner import run_via_user_shell
 
 # 与 Flops server.py 本地工具超时策略一致：不在此使用 120/300 等短 fallback；缺省按一天，硬上限一天。
 _TOOL_TIMEOUT_CAP_SEC = 86400
+_SKILL_ZIP_MAX_BYTES = 50 * 1024 * 1024
+
+
+def _safe_unzip_bytes_to_dir(zip_bytes: bytes, dest_dir: Path) -> int:
+    """将 zip 字节安全解压到 dest_dir（拒绝 zip slip / ..）。"""
+    dest_dir = dest_dir.resolve()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    written = 0
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        for info in zf.infolist():
+            name = info.filename.replace("\\", "/")
+            if info.is_dir() or name.endswith("/"):
+                continue
+            parts = Path(name).parts
+            if ".." in parts or Path(name).is_absolute():
+                raise RuntimeErrorResponse(400, f"Unsafe path in zip: {info.filename!r}")
+            target = (dest_dir / name).resolve()
+            if target != dest_dir and dest_dir not in target.parents:
+                raise RuntimeErrorResponse(400, f"Zip slip refused: {info.filename!r}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out)
+            written += 1
+    return written
 
 
 def _executor_timeout_seconds(raw: Any) -> int:
@@ -484,6 +513,7 @@ class RuntimeService:
             "executor.files.read",
             "executor.files.write",
             "executor.project.run_summary",
+            "executor.skills.install",
         ]
         if cursor_cli.cursor_cli_available():
             capabilities.append("executor.cursor.agent")
@@ -889,6 +919,69 @@ class RuntimeService:
             "truncated": truncated,
         }
 
+    def install_skill_from_flops_artifact(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Flops 内部：从服务端临时 URL 下载技能 zip，解压到 workspace 的 skills/ 树下（特化能力，非泛化包安装）。"""
+        url = str(payload.get("download_url") or "").strip()
+        if not url:
+            raise RuntimeErrorResponse(400, "download_url is required")
+        extract_rel = str(payload.get("extract_to_relative") or "").strip()
+        if not extract_rel:
+            raise RuntimeErrorResponse(400, "extract_to_relative is required")
+        overwrite = bool(payload.get("overwrite"))
+        slug = str(payload.get("slug") or "").strip()
+        installed_version = str(payload.get("installed_version") or "").strip()
+        timeout_sec = _executor_timeout_seconds(payload.get("timeout_seconds"))
+
+        dest_dir = self._resolve_workspace_path(extract_rel)
+        skills_root = (self._workspace_root() / "skills").resolve()
+        if skills_root != dest_dir and skills_root not in dest_dir.parents:
+            raise RuntimeErrorResponse(
+                400,
+                "Skill install target must be under the workspace skills/ directory (specialized skill install only).",
+            )
+
+        if dest_dir.exists():
+            if not overwrite:
+                return {
+                    "ok": False,
+                    "error": f"Target directory already exists: {extract_rel}. Pass overwrite=true to replace.",
+                    "path": str(dest_dir),
+                }
+            try:
+                shutil.rmtree(dest_dir)
+            except Exception as exc:
+                raise RuntimeErrorResponse(500, f"Failed to remove existing directory: {exc}") from exc
+
+        req = Request(url, headers={"User-Agent": "FlopsExecutor/1.0"})
+        try:
+            with urlopen(req, timeout=timeout_sec) as resp:
+                data = resp.read()
+        except HTTPError as exc:
+            return {"ok": False, "error": f"Download failed HTTP {exc.code}: {exc.reason}"}
+        except URLError as exc:
+            return {"ok": False, "error": f"Download failed: {exc.reason}"}
+        except Exception as exc:
+            return {"ok": False, "error": f"Download failed: {exc}"}
+
+        if len(data) > _SKILL_ZIP_MAX_BYTES:
+            return {"ok": False, "error": f"Downloaded payload exceeds max allowed size ({_SKILL_ZIP_MAX_BYTES} bytes)"}
+
+        try:
+            n = _safe_unzip_bytes_to_dir(data, dest_dir)
+        except RuntimeErrorResponse:
+            raise
+        except Exception as exc:
+            return {"ok": False, "error": f"Failed to extract zip: {exc}"}
+
+        return {
+            "ok": True,
+            "extract_to_relative": extract_rel,
+            "extract_to": str(dest_dir),
+            "files_written": n,
+            "slug": slug,
+            "installed_version": installed_version,
+        }
+
     def detect_project_run_summary(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         project_path_input = str(payload.get("project_path") or "").strip()
         if not project_path_input:
@@ -1250,6 +1343,8 @@ class RuntimeService:
             return self.run_cursor_agent(arguments, task_context=task, stream_sender=stream_sender, task_id=tid)
         if tool_name == "local_cursor_agent_list_sessions":
             return self.list_cursor_agent_sessions(arguments)
+        if tool_name == "_flops_install_skill_extract":
+            return self.install_skill_from_flops_artifact(arguments)
         raise RuntimeErrorResponse(400, f"Unknown local tool: {tool_name}")
 
     def _handle_ws_run_tool(
@@ -1281,6 +1376,7 @@ class RuntimeService:
             "executor.files.read",
             "executor.files.write",
             "executor.project.run_summary",
+            "executor.skills.install",
         ]
         if cursor_cli.cursor_cli_available():
             caps.append("executor.cursor.agent")
