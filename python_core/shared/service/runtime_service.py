@@ -33,10 +33,12 @@ from ...executor import cursor_cli
 from ...executor import run_summary
 from ...executor.remote import ExecutorRemote
 from ...executor.shell_runner import run_via_user_shell
+from ..skill_invoke_prepare import normalize_skill_tool_package_paths, parse_skill_md_frontmatter
 
 # 与 Flops server.py 本地工具超时策略一致：不在此使用 120/300 等短 fallback；缺省按一天，硬上限一天。
 _TOOL_TIMEOUT_CAP_SEC = 86400
 _SKILL_ZIP_MAX_BYTES = 50 * 1024 * 1024
+_SKILL_INVOKE_MAX_BODY_CHARS = 120_000
 
 
 def _safe_unzip_bytes_to_dir(zip_bytes: bytes, dest_dir: Path) -> int:
@@ -1000,6 +1002,65 @@ class RuntimeService:
             "installed_version": installed_version,
         }
 
+    def prepare_skill_invoke_for_flops(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Flops 内部：读取已安装技能的 SKILL.md，解析 frontmatter 中的 flops_open_tool_packages，
+        返回正文供服务端注入 system；路径必须落在 workspace 的 skills/ 树下。
+        """
+        slug = str(payload.get("skill_slug") or payload.get("slug") or "").strip()
+        if not slug or len(slug) > 160:
+            return {"ok": False, "error": "skill_slug is required"}
+        if any(ch in slug for ch in ["/", "\\"]) or ".." in slug:
+            return {"ok": False, "error": "Invalid skill_slug"}
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", slug):
+            return {"ok": False, "error": "Invalid skill_slug characters"}
+
+        rel_raw = str(payload.get("skills_relative_path") or "").strip()
+        if rel_raw:
+            extract_rel = rel_raw.replace("\\", "/").strip("/")
+            if not extract_rel.startswith("skills/") or ".." in extract_rel.split("/"):
+                return {"ok": False, "error": "skills_relative_path must start with skills/ and must not contain '..'"}
+        else:
+            extract_rel = f"skills/{slug}"
+
+        skill_dir = self._resolve_workspace_path(extract_rel)
+        skills_root = (self._workspace_root() / "skills").resolve()
+        if skills_root != skill_dir and skills_root not in skill_dir.parents:
+            return {"ok": False, "error": "Skill path must be under workspace skills/"}
+
+        skill_md = skill_dir / "SKILL.md"
+        if not skill_md.is_file():
+            return {"ok": False, "error": f"SKILL.md not found at {extract_rel}/SKILL.md"}
+
+        try:
+            raw = skill_md.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return {"ok": False, "error": f"Failed to read SKILL.md: {exc}"}
+
+        meta, body = parse_skill_md_frontmatter(raw)
+        packages = normalize_skill_tool_package_paths(meta.get("flops_open_tool_packages") or [])
+        if len(body) > _SKILL_INVOKE_MAX_BODY_CHARS:
+            return {
+                "ok": False,
+                "error": f"SKILL.md body too large (max {_SKILL_INVOKE_MAX_BODY_CHARS} chars)",
+            }
+
+        skill_dir_str = str(skill_dir)
+        if os.name == "nt":
+            skill_dir_str = skill_dir_str.replace("\\", "/")
+        header = f"Base directory for this skill: {skill_dir_str}\n\n"
+        full_body = header + body
+
+        return {
+            "ok": True,
+            "skill_slug": slug,
+            "skill_md_relative": f"{extract_rel}/SKILL.md",
+            "extract_to_relative": extract_rel,
+            "open_tool_packages": packages,
+            "body": full_body,
+            "body_char_count": len(full_body),
+        }
+
     def detect_project_run_summary(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         project_path_input = str(payload.get("project_path") or "").strip()
         if not project_path_input:
@@ -1363,6 +1424,8 @@ class RuntimeService:
             return self.list_cursor_agent_sessions(arguments)
         if tool_name == "_flops_install_skill_extract":
             return self.install_skill_from_flops_artifact(arguments)
+        if tool_name == "_flops_invoke_skill_prepare":
+            return self.prepare_skill_invoke_for_flops(arguments)
         raise RuntimeErrorResponse(400, f"Unknown local tool: {tool_name}")
 
     def _handle_ws_run_tool(
@@ -1395,6 +1458,7 @@ class RuntimeService:
             "executor.files.write",
             "executor.project.run_summary",
             "executor.skills.install",
+            "executor.skills.invoke",
         ]
         if cursor_cli.cursor_cli_available():
             caps.append("executor.cursor.agent")
