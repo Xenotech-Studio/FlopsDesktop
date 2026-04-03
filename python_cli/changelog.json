@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.0.3",
+    "date": "2026-04-03",
+    "changes": [
+      "修复pager导致的本地命令行执行卡死问题 (比如git show)",
+      "支持skill本地安装"
+    ]
+  },
+  {
     "version": "0.0.2",
     "date": "2026-03-30",
     "changes": [
