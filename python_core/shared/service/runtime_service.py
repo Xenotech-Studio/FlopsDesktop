@@ -27,6 +27,7 @@ from ..config import (
 )
 from ..storage import AppConfigStore, Session, SessionStore
 from ...client.remote import ClientRemote
+from ..exec_stream_sanitize import ExecStreamSanitizeState, strip_leading_pager_tui_full
 from ..subprocess_stream import read_subprocess_stdout_stderr_realtime, windows_subprocess_kwargs
 from ...executor import cursor_cli
 from ...executor import run_summary
@@ -713,12 +714,25 @@ class RuntimeService:
             while not meta_stop.wait(1.0):
                 _emit_elapsed_meta()
 
+        sanitize_state: Optional[ExecStreamSanitizeState] = None
+        stream_for_shell = stream_sender
+        if stream_sender is not None:
+            sanitize_state = ExecStreamSanitizeState()
+            _raw_stream = stream_sender
+
+            def _stream_for_shell(text: str) -> None:
+                piece = sanitize_state.feed(text)
+                if piece:
+                    _raw_stream(piece)
+
+            stream_for_shell = _stream_for_shell
+
         try:
             proc, reader_thread, result_holder = run_via_user_shell(
                 command,
                 str(cwd_path),
                 env=dict(os.environ),
-                stream_sender=stream_sender,
+                stream_sender=stream_for_shell,
                 stop_event=stop_reader,
             )
             with self._active_process_lock:
@@ -753,8 +767,12 @@ class RuntimeService:
                 time.sleep(0.1)
 
             reader_thread.join(timeout=15)
-            stdout_str = result_holder.get("stdout", "")
-            stderr_str = result_holder.get("stderr", "")
+            if sanitize_state is not None and stream_sender is not None:
+                tail = sanitize_state.flush()
+                if tail:
+                    stream_sender(tail)
+            stdout_str = strip_leading_pager_tui_full(result_holder.get("stdout", "") or "")
+            stderr_str = strip_leading_pager_tui_full(result_holder.get("stderr", "") or "")
         except FileNotFoundError as exc:
             raise RuntimeErrorResponse(500, f"Command not found: {executable}") from exc
         except subprocess.TimeoutExpired as exc:

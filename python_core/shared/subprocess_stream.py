@@ -15,6 +15,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import subprocess
 
+from .stream_debug_log import log_exec_stream
+
 
 def preferred_pipe_decode_encoding() -> str:
     """Windows 管道上子进程输出编码：与 text=True 时 Popen 默认策略对齐，避免乱码。"""
@@ -96,8 +98,10 @@ def read_subprocess_stdout_stderr_realtime(
             stream_pending.clear()
             stream_last_flush = time.time()
         if combined_parts and stream_sender:
+            payload = "".join(combined_parts)
+            log_exec_stream("win_pipe_flush", payload)
             try:
-                stream_sender("".join(combined_parts))
+                stream_sender(payload)
             except Exception:
                 pass
 

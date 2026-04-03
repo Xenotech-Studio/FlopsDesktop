@@ -7,7 +7,7 @@ core（默认 127.0.0.1:18300）是否就绪；若未运行则自动拉起。默
 才优先用当前解释器运行本仓库 runtime.py，便于与源码同步。
 
 无命令行参数时进入对话模式：直接输入为聊天内容；以 `/core` 开头的行为系统指令（如 `/core status`）。
-若带参数启动则仍为一次性子命令（login / restart / session / chat …）。
+若带参数启动则仍为一次性子命令（login / restart / stop / session / chat …）。
 """
 
 from __future__ import annotations
@@ -300,7 +300,7 @@ def _signal_pid(pid: int, sig: int) -> None:
     except ProcessLookupError:
         pass
     except PermissionError:
-        print(f"[restart] 无权限向 PID {pid} 发信号", file=sys.stderr)
+        print(f"[core] 无权限向 PID {pid} 发信号", file=sys.stderr)
 
 
 def _kill_pid_hard(pid: int) -> None:
@@ -364,6 +364,57 @@ def run_core_restart() -> int:
         print(f"[restart] 启动失败: {exc}", file=sys.stderr)
         return 1
     print("[restart] 本机 core 已重新启动。", file=sys.stderr)
+    return 0
+
+
+def run_core_stop() -> int:
+    """结束监听 core 端口的进程，不重新拉起（便于改用手动 python runtime.py / 发行版外调试）。"""
+    port = _parse_runtime_port()
+    me = os.getpid()
+    was_healthy = _runtime_healthy()
+    pids = [p for p in _get_listener_pids_on_port(port) if p != me and p > 0]
+
+    if not pids and was_healthy:
+        print(
+            f"[stop] /health 仍成功，但无法解析占用端口 {port} 的进程。"
+            " 请安装 lsof（macOS/Linux）或确保可用 ss/fuser（Linux），"
+            "或手动结束监听该端口的进程后再执行。",
+            file=sys.stderr,
+        )
+        return 1
+
+    if not pids:
+        print(f"[stop] 端口 {port} 上无监听进程，本机 core 已处于停止状态。", file=sys.stderr)
+        return 0
+
+    print(f"[stop] 结束监听端口 {port} 的进程: {pids}", file=sys.stderr)
+    for pid in pids:
+        _signal_pid(pid, signal.SIGTERM)
+    deadline = time.time() + 6.0
+    while time.time() < deadline:
+        alive = [p for p in pids if _pid_exists(p)]
+        if not alive:
+            break
+        time.sleep(0.15)
+    alive = [p for p in pids if _pid_exists(p)]
+    if alive:
+        print(f"[stop] 仍在运行，强制结束: {alive}", file=sys.stderr)
+        for pid in alive:
+            _kill_pid_hard(pid)
+        time.sleep(0.25)
+
+    deadline = time.time() + 8.0
+    while time.time() < deadline and _runtime_healthy():
+        time.sleep(0.1)
+    if _runtime_healthy():
+        print("[stop] 旧进程仍未退出，请手动检查后重试。", file=sys.stderr)
+        return 1
+
+    print(
+        "[stop] 本机 core 已停止。可手动启动源码 core，例如在 FlopsDesktop 目录："
+        "PYTHONPATH=. python3 python_core/runtime.py",
+        file=sys.stderr,
+    )
     return 0
 
 
@@ -1427,6 +1478,7 @@ IDE 占用快捷键时可用指令 `/agent`。
   /core status     本机 runtime 可读摘要（优先 /core/runtime/info，404 时同 GUI 回退 /v1）
   /core status json  同上接口的完整 JSON（脚本用）
   /core restart    杀掉监听 core 端口的进程并重新拉起（不经过 core API）
+  /core stop       仅结束监听 core 端口的进程，不自动拉起（便于改用手动 python runtime.py）
   /core help       显示 flops 子命令帮助
 Executer 指令：行首 `/executer …`（兼容 `/executor …`）：
   /executer config.allow_paths_outside_workspace get
@@ -1539,6 +1591,7 @@ def _slash_command_completion_items() -> List[str]:
         "/core status",
         "/core status json",
         "/core restart",
+        "/core stop",
         "/core help",
         "/executer",
         "/executer config.allow_paths_outside_workspace get",
@@ -1614,6 +1667,11 @@ def run_core_slash_line(
             refresh_repl_agents(repl_state)
         elif cmd == "restart" and code == 0:
             refresh_repl_agents(repl_state)
+        elif cmd == "stop" and code == 0:
+            # 不可调用 refresh_repl_agents：其内部 ensure_runtime() 会再次自动拉起 core。
+            repl_state["agents"] = []
+            repl_state["agent_idx"] = 0
+            repl_state["bound_agent_id"] = ""
         elif cmd == "logout" and code == 0:
             repl_state["agents"] = []
             repl_state["agent_idx"] = 0
@@ -1640,6 +1698,10 @@ def build_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
         "restart",
         help="Kill process(es) listening on the core TCP port and start runtime again (no core API)",
     )
+    sub.add_parser(
+        "stop",
+        help="Kill process(es) listening on the core TCP port only; do not start runtime (for manual python core)",
+    )
     sub.add_parser("session", help="Show current local session")
 
     model = sub.add_parser("model", help="Show current user's model config (requires login)")
@@ -1663,6 +1725,8 @@ def dispatch(args: argparse.Namespace) -> int:
         return run_logout()
     if args.command == "restart":
         return run_core_restart()
+    if args.command == "stop":
+        return run_core_stop()
     if args.command == "session":
         return run_session()
     if args.command == "model":

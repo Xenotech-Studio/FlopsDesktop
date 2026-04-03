@@ -17,7 +17,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import subprocess
 
+from ..shared.noninteractive_exec_env import merge_noninteractive_exec_env
 from ..shared.subprocess_stream import read_subprocess_stdout_stderr_realtime, windows_subprocess_kwargs
+from ..shared.stream_debug_log import log_exec_run_start, log_exec_stream
 
 
 def default_user_shell() -> str:
@@ -37,6 +39,7 @@ def default_user_shell() -> str:
 
 def _merge_stdout_stderr_for_pty(text: str, stream_sender: Optional[Callable[[str], None]]) -> None:
     if stream_sender and text:
+        log_exec_stream("stream_batch", text)
         try:
             stream_sender(text)
         except Exception:
@@ -78,6 +81,7 @@ def _read_pty_master(
             if not data:
                 break
             text = data.decode("utf-8", errors="replace")
+            log_exec_stream("pty_os_read", text)
             parts.append(text)
             if stream_sender is not None:
                 with pending_lock:
@@ -147,7 +151,8 @@ def run_via_user_shell(
     Unix 下 PTY 合并流写入 result_holder[\"stdout\"]；Windows 下 stdout/stderr 分写。
     """
     result_holder: Dict[str, str] = {}
-    child_env = dict(env or os.environ)
+    child_env = merge_noninteractive_exec_env(dict(env) if env is not None else os.environ)
+    log_exec_run_start(command, cwd, "win32" if sys.platform == "win32" else "unix")
 
     if sys.platform == "win32":
         proc, reader_thread = _start_windows_powershell(command, cwd, child_env, stream_sender, stop_event, result_holder)
