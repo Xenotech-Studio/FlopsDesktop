@@ -44,12 +44,14 @@ class ExecutorRemote:
         on_connected: Optional[Callable[[], None]] = None,
         on_disconnected: Optional[Callable[[str], None]] = None,
         get_capabilities: Optional[Callable[[], List[str]]] = None,
+        get_workspace_skills: Optional[Callable[[], List[Dict[str, Any]]]] = None,
     ) -> None:
         """
         在调用线程中运行 WebSocket 循环：连接、auth、收 run_tool 时调用 on_run_tool(send_chunk, task_id, tool_name, arguments, send_meta)，
         send_chunk(chunk) 用于流式输出；send_meta(set_dict) 可选，用于推送结构化字段（如累计耗时）；返回 result 后发送 result/failed。
         stop_event 置位时退出。on_connected/on_disconnected 用于更新状态。
         get_capabilities 若提供，则空闲超时或每次 run_tool 完成后会发送 update_capabilities，便于服务端同步能力变化。
+        get_workspace_skills 若提供，则 auth 与上述时机会发送 workspace_skills，写入 Redis 中长期状态。
         """
         if websocket is None:
             raise RuntimeError("websocket-client is required for executor. Install with: pip install websocket-client")
@@ -76,6 +78,13 @@ class ExecutorRemote:
             }
             if core_ver:
                 auth["core_version"] = core_ver
+            if get_workspace_skills:
+                try:
+                    wsk = get_workspace_skills()
+                    if isinstance(wsk, list):
+                        auth["workspace_skills"] = wsk
+                except Exception:
+                    pass
             try:
                 ws.settimeout(10)
                 ws.send(json.dumps(auth))
@@ -108,6 +117,25 @@ class ExecutorRemote:
                                     ws.send(json.dumps({"type": "update_capabilities", "capabilities": caps}))
                         except Exception:
                             pass
+
+                def _send_update_workspace_skills() -> None:
+                    if get_workspace_skills:
+                        try:
+                            wsk = get_workspace_skills()
+                            if isinstance(wsk, list):
+                                with ws_send_lock:
+                                    ws.send(
+                                        json.dumps(
+                                            {"type": "update_workspace_skills", "workspace_skills": wsk},
+                                            ensure_ascii=False,
+                                        )
+                                    )
+                        except Exception:
+                            pass
+
+                def _send_executor_sync_payloads() -> None:
+                    _send_update_capabilities()
+                    _send_update_workspace_skills()
 
                 def _run_one_tool(
                     tid: str,
@@ -142,7 +170,7 @@ class ExecutorRemote:
                     except Exception as e:
                         with ws_send_lock:
                             ws.send(json.dumps({"type": "failed", "task_id": tid, "error": str(e)}))
-                    _send_update_capabilities()
+                    _send_executor_sync_payloads()
 
                 pool = ThreadPoolExecutor(max_workers=_EXECUTOR_POOL_MAX_WORKERS)
                 ws.settimeout(60)
@@ -150,7 +178,7 @@ class ExecutorRemote:
                     try:
                         raw = ws.recv()
                     except socket.timeout:
-                        _send_update_capabilities()
+                        _send_executor_sync_payloads()
                         continue
                     except Exception:
                         break

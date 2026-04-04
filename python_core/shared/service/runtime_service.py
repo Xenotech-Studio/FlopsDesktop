@@ -1464,6 +1464,13 @@ class RuntimeService:
             caps.append("executor.cursor.agent")
         return caps
 
+    def _list_workspace_skills_for_redis(self) -> List[Dict[str, Any]]:
+        from ..workspace_skills_scan import list_workspace_skills_manifest
+
+        device = self._device_info()
+        root = str(device.get("workspace_root") or "").strip()
+        return list_workspace_skills_manifest(root)
+
     def start_executor_presence_loop(self) -> None:
         if self._executor_thread and self._executor_thread.is_alive():
             return
@@ -1503,6 +1510,7 @@ class RuntimeService:
                         on_connected=lambda: self._set_executor_state(True, None),
                         on_disconnected=lambda err: self._set_executor_state(False, err or "disconnected"),
                         get_capabilities=self._get_executor_capabilities_list,
+                        get_workspace_skills=self._list_workspace_skills_for_redis,
                     )
                 except Exception as e:
                     import sys
