@@ -122,7 +122,7 @@ function ChatConversationMessagesInner({
     if (block.type === "tool") {
       if (isToolPackageNav(block.tool_name)) {
         return (
-          <div key={`${keyPrefix}-tool-nav-${blockIdx}`} className="tool-call-package-nav">
+          <div key={`${keyPrefix}-tool-nav-${blockIdx}`} className="tool-package-nav-line">
             {getToolPackageNavLabel(block.tool_name, block.arguments)}
           </div>
         );
