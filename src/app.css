@@ -183,10 +183,11 @@ input {
   -webkit-appearance: none;
 }
 
+/* 与用户消息气泡一致：黑底 + 略柔亮字，在浅灰 tabs 条上区分度更大 */
 .tab-button.is-active {
-  color: #171717;
-  background: #ffffff;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  color: #e8e8e8;
+  background: #000000;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12), 0 1px 2px rgba(0, 0, 0, 0.12);
 }
 
 .status-row {
@@ -1239,9 +1240,11 @@ input {
   background: #e5e5e5;
   color: #111111;
 }
+/* 与底部选中态、用户消息气泡一致（浅主题下气泡为 #000） */
 .conversation-tab.is-active {
   background: #000000;
-  color: #ffffff;
+  color: #e8e8e8;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12), 0 1px 2px rgba(0, 0, 0, 0.08);
 }
 .conversation-tab-label {
   display: block;
@@ -1287,8 +1290,8 @@ input {
   animation: conversation-tab-spin 0.7s linear infinite;
 }
 .conversation-tab.is-active .conversation-tab-stream-spinner {
-  border-color: rgba(255, 255, 255, 0.25);
-  border-top-color: rgba(255, 255, 255, 0.92);
+  border-color: rgba(232, 232, 232, 0.22);
+  border-top-color: rgba(248, 248, 248, 0.85);
 }
 /* 关闭区域容器：仅可交互区可点，渐变层不挡事件 */
 .conversation-tab-close {
@@ -2330,6 +2333,199 @@ input {
   align-content: start;
   scrollbar-width: thin;
   scrollbar-color: rgba(0, 0, 0, 0.22) transparent;
+  /* 对话消息列表：略小于应用默认；用户气泡等继承此值。不含底部 composer-stack。 */
+  font-size: 13px;
+}
+
+/* flops-chat-ui 内写死 px 的块，与上面基线对齐 */
+.chat-area-scroll .assistant-text-block {
+  font-size: 13px;
+}
+
+.chat-area-scroll .empty {
+  font-size: 12px;
+}
+
+.chat-area-scroll .error-message {
+  font-size: 12px;
+}
+
+.chat-area-scroll .cursor-agent-reply-body {
+  font-size: 13px;
+}
+
+.chat-area-scroll .cursor-agent-reply-loading,
+.chat-area-scroll .cursor-agent-reply-empty,
+.chat-area-scroll .cursor-agent-reply-error {
+  font-size: 12px;
+}
+
+.chat-area-scroll .context-compress-summary-markdown .markdown-content {
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+/* 复制 / 重新生成：SVG 使用 currentColor，与消息区次要字色协调（暗黑由 theme-desktop 覆盖） */
+.chat-area-scroll .markdown-copy-btn,
+.chat-area-scroll .markdown-regenerate-btn {
+  color: #6a6a74;
+}
+
+.chat-area-scroll .markdown-copy-btn:hover,
+.chat-area-scroll .markdown-regenerate-btn:hover:not(:disabled) {
+  color: #4a4a52;
+}
+
+/* 工具调用卡：字号与消息区一致；浅色模式略压主文对比度，不那么刺眼 */
+.chat-area-scroll .tool-card-collapsed-name,
+.chat-area-scroll .tool-card-collapsed-tail {
+  font-size: 11px;
+}
+
+.chat-area-scroll .tool-card-collapsed-name,
+.chat-area-scroll .tool-card-header {
+  color: #3a3a42;
+}
+
+.chat-area-scroll .tool-card-collapsed-tail {
+  color: #5f5f6a;
+}
+
+.chat-area-scroll .tool-card-header {
+  font-size: 11px;
+}
+
+.chat-area-scroll .tool-card-header-edit-summary {
+  font-size: 10px;
+  color: #6a6a74;
+}
+
+.chat-area-scroll .tool-card-badge {
+  font-size: 10px;
+  color: #5f5f6a;
+}
+
+.chat-area-scroll .tool-card-body,
+.chat-area-scroll .tool-card-body-muted,
+.chat-area-scroll .tool-card-diff-pre {
+  font-size: 11px;
+}
+
+.chat-area-scroll .tool-card-body,
+.chat-area-scroll .tool-card-diff-pre {
+  color: #3a3a42;
+}
+
+.chat-area-scroll .tool-card-body-muted {
+  color: #6a6a74;
+}
+
+.chat-area-scroll .tool-card-diff-label {
+  font-size: 10px;
+  color: #6a6a74;
+}
+
+.chat-area-scroll .tool-card:not(.tool-card-full):not(.tool-card-streaming) .tool-card-diff::after,
+.chat-area-scroll .tool-card:not(.tool-card-full):not(.tool-card-streaming) .tool-card-write-preview::after {
+  font-size: 11px;
+  color: #6a6a74;
+}
+
+.chat-area-scroll .tool-card-expand-row {
+  color: #6a6a74;
+}
+
+.chat-area-scroll .tool-card-expand-row:hover {
+  color: #4a4a52;
+}
+
+.chat-area-scroll .tool-card-read-pages .tool-card-header-main {
+  font-size: 11px;
+}
+
+.chat-area-scroll .tool-card-exec .tool-card-exec-body {
+  font-size: 12px;
+  color: #35353c;
+}
+
+.chat-area-scroll .tool-card-exec-prompt {
+  color: #35353c;
+}
+
+.chat-area-scroll .tool-card-exec-cwd {
+  color: #8b8b96;
+}
+
+.chat-area-scroll .tool-card-exec-loading,
+.chat-area-scroll .tool-card-exec-exit {
+  font-size: 11px;
+  color: #6a6a74;
+}
+
+.chat-area-scroll .tool-card-header-command {
+  font-size: 11px;
+}
+
+.chat-area-scroll .tool-card-header-exec-meta {
+  font-size: 10px;
+  color: #6a6a74;
+}
+
+.chat-area-scroll .tool-card-safety-meta {
+  font-size: 10px;
+}
+
+.chat-area-scroll .tool-card-search-queries-prefix,
+.chat-area-scroll .tool-card-search-query-chip {
+  font-size: 11px;
+}
+
+.chat-area-scroll .tool-card-search-query-chip {
+  color: #6a6a74;
+}
+
+.chat-area-scroll .tool-card-search-query-chip:hover {
+  color: #4a4a52;
+}
+
+.chat-area-scroll .tool-card-search-query-chip.is-open {
+  color: #3a3a42;
+}
+
+.chat-area-scroll .tool-card-search-hero-head {
+  font-size: 11px;
+}
+
+.chat-area-scroll .tool-card-search-goal-inline {
+  color: #6a6a74;
+}
+
+.chat-area-scroll .tool-card-search-hero-label-inline {
+  color: #5c5c64;
+}
+
+.chat-area-scroll .tool-card-search-result-link,
+.chat-area-scroll .tool-card-search-result-title {
+  font-size: 13px;
+  color: #2f2f36;
+}
+
+.chat-area-scroll .tool-card-search-result-desc {
+  font-size: 11px;
+  color: #6a6a74;
+}
+
+.chat-area-scroll .tool-card-search-muted,
+.chat-area-scroll .tool-card-search-error {
+  font-size: 12px;
+}
+
+.chat-area-scroll .tool-card-search-per-query-list {
+  font-size: 11px;
+}
+
+.chat-area-scroll .tool-card-search-per-query-list .tool-card-search-result-link {
+  font-size: 11px;
 }
 
 /* 会话已删除：内层居中展示提示，不出现双滚动条 */

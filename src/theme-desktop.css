@@ -50,14 +50,15 @@ html[data-theme="dark"] .tabs {
   border-color: var(--dt-border);
 }
 
-html[data-theme="dark"] .tab-button {
-  color: var(--dt-text-dim);
+/* button 在 color-scheme:dark 下偶发 UA 字色覆盖，用元素 + 类抬高优先级 */
+html[data-theme="dark"] button.tab-button {
+  color: var(--color-text-muted);
 }
 
-html[data-theme="dark"] .tab-button.is-active {
-  color: var(--dt-text);
-  background: var(--dt-hover);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+html[data-theme="dark"] button.tab-button.is-active {
+  background: var(--chat-user-bubble-bg);
+  color: var(--chat-user-bubble-fg);
+  box-shadow: inset 0 0 0 1px var(--dt-border), 0 1px 3px rgba(0, 0, 0, 0.4);
 }
 
 html[data-theme="dark"] .card {
@@ -149,43 +150,52 @@ html[data-theme="dark"] .chat-empty-stage::after {
     linear-gradient(90deg, rgba(255, 255, 255, 0.035) 1px, transparent 1px);
 }
 
-html[data-theme="dark"] .conversation-tab {
+html[data-theme="dark"] button.conversation-tab {
   background: var(--dt-muted);
-  color: var(--dt-text-dim);
+  color: var(--color-text-muted);
 }
 
-html[data-theme="dark"] .conversation-tab:hover {
+html[data-theme="dark"] button.conversation-tab:hover {
   background: var(--dt-hover);
-  color: var(--dt-text);
+  color: var(--color-text-body);
 }
 
-/* 当前 tab：仍用深色面 + 描边，不用白 pill */
-html[data-theme="dark"] .conversation-tab.is-active {
-  background: var(--dt-hover);
-  color: var(--dt-text);
+/* 选中：与用户消息气泡同一底/字色，和未选 dt-muted 区分更明显 */
+html[data-theme="dark"] button.conversation-tab.is-active {
+  background: var(--chat-user-bubble-bg);
+  color: var(--chat-user-bubble-fg);
   box-shadow: inset 0 0 0 1px var(--dt-border);
+}
+
+html[data-theme="dark"] button.conversation-tab.is-active .conversation-tab-label {
+  color: inherit;
 }
 
 html[data-theme="dark"] .conversation-tab-stream-spinner {
   border-color: rgba(180, 180, 190, 0.25);
-  border-top-color: rgba(220, 220, 230, 0.75);
+  border-top-color: rgba(200, 200, 210, 0.65);
 }
 
-html[data-theme="dark"] .conversation-tab.is-active .conversation-tab-stream-spinner {
-  border-color: rgba(235, 235, 240, 0.2);
-  border-top-color: rgba(235, 235, 240, 0.88);
+html[data-theme="dark"] button.conversation-tab.is-active .conversation-tab-stream-spinner {
+  border-color: rgba(201, 201, 209, 0.22);
+  border-top-color: rgba(220, 220, 228, 0.55);
 }
 
 html[data-theme="dark"] .conversation-tab-close-gradient {
   background: linear-gradient(to right, transparent 0%, var(--dt-muted) 28%, var(--dt-muted) 100%);
 }
 
-html[data-theme="dark"] .conversation-tab:hover .conversation-tab-close-gradient {
+html[data-theme="dark"] button.conversation-tab:hover .conversation-tab-close-gradient {
   background: linear-gradient(to right, transparent 0%, var(--dt-hover) 28%, var(--dt-hover) 100%);
 }
 
-html[data-theme="dark"] .conversation-tab.is-active .conversation-tab-close-gradient {
-  background: linear-gradient(to right, transparent 0%, var(--dt-hover) 28%, var(--dt-hover) 100%);
+html[data-theme="dark"] button.conversation-tab.is-active .conversation-tab-close-gradient {
+  background: linear-gradient(
+    to right,
+    transparent 0%,
+    var(--chat-user-bubble-bg) 28%,
+    var(--chat-user-bubble-bg) 100%
+  );
 }
 
 html[data-theme="dark"] .conversation-icon-btn {
@@ -897,29 +907,40 @@ html[data-theme="dark"] .tool-card-collapsed:focus-visible {
 }
 
 html[data-theme="dark"] .tool-card-collapsed-name {
-  color: var(--dt-text);
+  color: var(--color-text-body);
 }
 
 html[data-theme="dark"] .tool-card-collapsed-tail {
-  color: var(--dt-text-dim);
+  color: var(--color-text-muted);
 }
 
 html[data-theme="dark"] .tool-card-badge-ok {
-  color: var(--dt-text-dim);
+  color: var(--color-text-muted);
   background: var(--dt-hover);
   border-color: var(--dt-border);
 }
 
 html[data-theme="dark"] .tool-card-badge {
   border-color: var(--dt-border);
-  color: var(--dt-text-dim);
+  color: var(--color-text-muted);
   background: var(--dt-hover);
 }
 
-html[data-theme="dark"] .tool-card-header-edit-summary,
+html[data-theme="dark"] .tool-card-header-edit-summary {
+  color: var(--color-text-muted);
+}
+
 html[data-theme="dark"] .tool-card-body,
 html[data-theme="dark"] .tool-card-diff-pre {
-  color: var(--dt-text);
+  color: var(--color-text-body);
+}
+
+html[data-theme="dark"] .tool-card-diff-label {
+  color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .tool-card-body-muted {
+  color: var(--color-text-muted);
 }
 
 html[data-theme="dark"] .tool-card-diff-old {
@@ -928,7 +949,7 @@ html[data-theme="dark"] .tool-card-diff-old {
 
 html[data-theme="dark"] .tool-card:not(.tool-card-full):not(.tool-card-streaming) .tool-card-diff::after,
 html[data-theme="dark"] .tool-card:not(.tool-card-full):not(.tool-card-streaming) .tool-card-write-preview::after {
-  color: var(--dt-text-dim);
+  color: var(--color-text-muted);
   background: linear-gradient(transparent, var(--dt-muted));
 }
 
@@ -939,7 +960,16 @@ html[data-theme="dark"] .tool-card-exec {
 
 html[data-theme="dark"] .tool-card-exec .tool-card-exec-body,
 html[data-theme="dark"] .tool-card-exec-prompt {
-  color: var(--dt-text);
+  color: var(--color-text-body);
+}
+
+html[data-theme="dark"] .tool-card-exec-cwd {
+  color: var(--color-text-subtle);
+}
+
+html[data-theme="dark"] .tool-card-exec-loading,
+html[data-theme="dark"] .tool-card-exec-exit {
+  color: var(--color-text-muted);
 }
 
 html[data-theme="dark"] .cursor-agent-prompt-card {
@@ -1006,16 +1036,20 @@ html[data-theme="dark"] .tool-card-safety-advice.is-danger {
 }
 
 html[data-theme="dark"] .tool-card-safety-reason {
-  color: var(--dt-text-dim);
+  color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .tool-card-safety-meta {
+  color: var(--color-text-muted);
 }
 
 html[data-theme="dark"] .tool-card-expand-row {
   border-top-color: var(--dt-border);
-  color: var(--dt-text-dim);
+  color: var(--color-text-muted);
 }
 
 html[data-theme="dark"] .tool-card-expand-row:hover {
-  color: var(--dt-text);
+  color: var(--color-text-strong);
   background: var(--dt-hover);
 }
 
@@ -1024,7 +1058,15 @@ html[data-theme="dark"] .tool-card-expand-row-sticky {
 }
 
 html[data-theme="dark"] .tool-card-header {
-  color: var(--dt-text);
+  color: var(--color-text-body);
+}
+
+html[data-theme="dark"] .tool-card-header-command {
+  color: var(--color-text-body);
+}
+
+html[data-theme="dark"] .tool-card-header-exec-meta {
+  color: var(--color-text-muted);
 }
 
 html[data-theme="dark"] .markdown-usage-sep {
@@ -1063,12 +1105,13 @@ html[data-theme="dark"] .markdown-compress-hint--plain {
 html[data-theme="dark"] .markdown-copy-btn,
 html[data-theme="dark"] .markdown-regenerate-btn {
   background: var(--dt-hover);
-  color: var(--dt-text);
+  color: var(--color-text-muted);
 }
 
 html[data-theme="dark"] .markdown-copy-btn:hover,
 html[data-theme="dark"] .markdown-regenerate-btn:hover:not(:disabled) {
   background: var(--dt-strong);
+  color: var(--color-text-strong);
 }
 
 html[data-theme="dark"] .markdown-content pre {
@@ -1202,23 +1245,33 @@ html[data-theme="dark"] .tool-card-search-hero {
 
 html[data-theme="dark"] .tool-card-search-queries-prefix,
 html[data-theme="dark"] .tool-card-search-goal-inline {
-  color: var(--dt-text-dim);
+  color: var(--color-text-muted);
 }
 
 html[data-theme="dark"] .tool-card-search-query-chip {
-  color: var(--dt-text-dim);
+  color: var(--color-text-muted);
 }
 
-html[data-theme="dark"] .tool-card-search-query-chip:hover {
-  color: var(--dt-text);
-}
-
+html[data-theme="dark"] .tool-card-search-query-chip:hover,
 html[data-theme="dark"] .tool-card-search-query-chip.is-open {
-  color: var(--dt-text);
+  color: var(--color-text-strong);
 }
 
 html[data-theme="dark"] .tool-card-search-hero-label-inline {
-  color: var(--dt-text-dim);
+  color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .tool-card-search-result-link,
+html[data-theme="dark"] .tool-card-search-result-title {
+  color: var(--color-text-strong);
+}
+
+html[data-theme="dark"] .tool-card-search-result-desc {
+  color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .tool-card-search-muted {
+  color: var(--color-text-muted);
 }
 
 html[data-theme="dark"] .tool-card-search-hero-sep {
