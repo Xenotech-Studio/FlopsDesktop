@@ -6,6 +6,13 @@ const { DEFAULT_PRIMARY, resolvePrimaryFromSettings } = require("./quickOpenGlob
 const SETTINGS_FILENAME = "settings.json";
 const OPEN_CONVERSATIONS_FILENAME = "open-conversations.json";
 
+const APPEARANCE_MODES = ["system", "light", "dark"];
+
+function normalizeAppearanceMode(value) {
+  const v = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return APPEARANCE_MODES.includes(v) ? v : "system";
+}
+
 function normalizeFloatBallSizeByStyle(input) {
   if (!input || typeof input !== "object") return undefined;
   const out = {};
@@ -73,6 +80,7 @@ function readWindowCloseSetting() {
         destroyWindowOnClose: true,
         showModelPriceInDropdown: true,
         appIcon: "tray-icon",
+        appearance: "system",
         floatBallEnabled: false,
         floatBallSize: undefined,
         floatBallSizeByStyle: undefined,
@@ -86,6 +94,7 @@ function readWindowCloseSetting() {
       destroyWindowOnClose: typeof data.destroyWindowOnClose === "boolean" ? data.destroyWindowOnClose : true,
       showModelPriceInDropdown: data.showModelPriceInDropdown !== false,
       appIcon: typeof data.appIcon === "string" && data.appIcon.trim() ? data.appIcon.trim() : "tray-icon",
+      appearance: normalizeAppearanceMode(data.appearance),
       floatBallEnabled: data.floatBallEnabled === true,
       floatBallX: typeof data.floatBallX === "number" && Number.isFinite(data.floatBallX) ? data.floatBallX : undefined,
       floatBallY: typeof data.floatBallY === "number" && Number.isFinite(data.floatBallY) ? data.floatBallY : undefined,
@@ -102,6 +111,7 @@ function readWindowCloseSetting() {
       destroyWindowOnClose: true,
       showModelPriceInDropdown: true,
       appIcon: "tray-icon",
+      appearance: "system",
       floatBallEnabled: false,
       floatBallSize: undefined,
       floatBallSizeByStyle: undefined,
@@ -126,6 +136,8 @@ function writeWindowCloseSetting(value) {
 module.exports = {
   SETTINGS_FILENAME,
   OPEN_CONVERSATIONS_FILENAME,
+  APPEARANCE_MODES,
+  normalizeAppearanceMode,
   getSettingsPath,
   getOpenConversationsPath,
   readOpenConversations,

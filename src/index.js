@@ -16,8 +16,13 @@ import SettingsTab from "./components/SettingsTab.jsx";
 import ChatTab from "./components/ChatTab.jsx";
 import "./app.css";
 import "./flops-chat-ui/chat-ui.css";
+import "./theme-desktop.css";
 import changelogData from "./changelog.json";
 import { formatAgentDisplayLabel } from "./utils/agentDisplay.js";
+
+function normalizeAppearanceMode(value) {
+  return value === "light" || value === "dark" || value === "system" ? value : "system";
+}
 
 /** 顺序与合法 key 以服务端 `allowlist_provider_catalog` 为准；legacy 人读标签仅对照 catalog 的 label */
 function normalizeAllowlistProviderKeys(arr, catalog) {
@@ -87,6 +92,8 @@ function App() {
   const [appIcon, setAppIcon] = useState({ appIcon: "tray-icon" });
   const [appIconOptions, setAppIconOptions] = useState([]);
   const [appIconCtlLoading, setAppIconCtlLoading] = useState(false);
+  /** 界面主题：system 跟随 OS，light / dark 固定 */
+  const [appearanceMode, setAppearanceMode] = useState("system");
   const [pendingAttachments, setPendingAttachments] = useState([]);
   const [availableModels, setAvailableModels] = useState({});
   const [modelPriceReference, setModelPriceReference] = useState({});
@@ -756,6 +763,34 @@ function App() {
       })
       .catch(() => {});
   }, [coreApi]);
+
+  useEffect(() => {
+    if (!coreApi || typeof coreApi.getAppearance !== "function") return;
+    coreApi
+      .getAppearance()
+      .then((res) => {
+        if (res && typeof res.appearance === "string") {
+          setAppearanceMode(normalizeAppearanceMode(res.appearance));
+        }
+      })
+      .catch(() => {});
+  }, [coreApi]);
+
+  useEffect(() => {
+    const apply = (t) => {
+      document.documentElement.dataset.theme = t;
+      document.documentElement.style.colorScheme = t === "dark" ? "dark" : "light";
+    };
+    if (appearanceMode === "system") {
+      const mq = window.matchMedia("(prefers-color-scheme: dark)");
+      const sync = () => apply(mq.matches ? "dark" : "light");
+      sync();
+      mq.addEventListener("change", sync);
+      return () => mq.removeEventListener("change", sync);
+    }
+    apply(appearanceMode === "dark" ? "dark" : "light");
+    return undefined;
+  }, [appearanceMode]);
 
   useEffect(() => {
     if (!coreApi || typeof coreApi.getAppVersion !== "function") return;
@@ -1896,6 +1931,20 @@ function App() {
     }
   }
 
+  async function handleAppearanceModeChange(mode) {
+    const next = normalizeAppearanceMode(mode);
+    setAppearanceMode(next);
+    if (!coreApi || typeof coreApi.setAppearance !== "function") return;
+    try {
+      const res = await coreApi.setAppearance({ appearance: next });
+      if (res && typeof res.appearance === "string") {
+        setAppearanceMode(normalizeAppearanceMode(res.appearance));
+      }
+    } catch (_e) {
+      /* ignore */
+    }
+  }
+
   function handleCheckForUpdates() {
     if (!coreApi || typeof coreApi.checkForUpdates !== "function") return;
     setUpdateStatus("checking");
@@ -2432,6 +2481,8 @@ function App() {
               onSelectAppIcon={handleSelectAppIcon}
               appIconOptions={appIconOptions}
               appIconCtlLoading={appIconCtlLoading}
+              appearanceMode={appearanceMode}
+              onAppearanceModeChange={handleAppearanceModeChange}
               appVersion={appVersion}
               onCheckForUpdates={handleCheckForUpdates}
               updateStatus={updateStatus}

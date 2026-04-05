@@ -45,6 +45,8 @@ contextBridge.exposeInMainWorld("flopsCore", {
   startupSet: (payload) => ipcRenderer.invoke("core:startup:set", payload),
   getWindowCloseBehavior: () => ipcRenderer.invoke("core:settings:getWindowCloseBehavior"),
   setWindowCloseBehavior: (payload) => ipcRenderer.invoke("core:settings:setWindowCloseBehavior", payload),
+  getAppearance: () => ipcRenderer.invoke("core:settings:getAppearance"),
+  setAppearance: (payload) => ipcRenderer.invoke("core:settings:setAppearance", payload),
   getShowModelPriceInDropdown: () => ipcRenderer.invoke("core:settings:getShowModelPriceInDropdown"),
   setShowModelPriceInDropdown: (payload) => ipcRenderer.invoke("core:settings:setShowModelPriceInDropdown", payload),
   getAppIcon: () => ipcRenderer.invoke("core:settings:getAppIcon"),

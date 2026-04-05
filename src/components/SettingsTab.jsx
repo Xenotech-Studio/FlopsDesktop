@@ -67,6 +67,8 @@ export default function SettingsTab({
   onSelectAppIcon,
   appIconOptions,
   appIconCtlLoading,
+  appearanceMode,
+  onAppearanceModeChange,
   // updates
   appVersion,
   onCheckForUpdates,
@@ -636,6 +638,36 @@ export default function SettingsTab({
           {activeSection === "general" ? (
             <section className="settings-section">
               <h4 className="settings-section-title">常规</h4>
+              <p className="settings-section-desc">选择浅色、深色，或与系统外观一致。</p>
+              <div className="settings-checkbox-row settings-usage-currency-row">
+                <label className="settings-checkbox-label">
+                  <input
+                    type="radio"
+                    name="flops-appearance-mode"
+                    checked={appearanceMode === "system"}
+                    onChange={() => onAppearanceModeChange?.("system")}
+                  />
+                  <span>跟随系统</span>
+                </label>
+                <label className="settings-checkbox-label">
+                  <input
+                    type="radio"
+                    name="flops-appearance-mode"
+                    checked={appearanceMode === "light"}
+                    onChange={() => onAppearanceModeChange?.("light")}
+                  />
+                  <span>浅色</span>
+                </label>
+                <label className="settings-checkbox-label">
+                  <input
+                    type="radio"
+                    name="flops-appearance-mode"
+                    checked={appearanceMode === "dark"}
+                    onChange={() => onAppearanceModeChange?.("dark")}
+                  />
+                  <span>深色</span>
+                </label>
+              </div>
               <div className="startup-toggle-row">
                 <span className="startup-toggle-label">开机自动启动 Core Service</span>
                 <button

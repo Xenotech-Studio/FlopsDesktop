@@ -63,6 +63,15 @@ function registerIpcHandlers(opts) {
     settings.writeWindowCloseSetting({ destroyWindowOnClose: v });
     return { destroyWindowOnClose: v };
   });
+  ipcMain.handle("core:settings:getAppearance", () => {
+    const s = settings.readWindowCloseSetting();
+    return { appearance: settings.normalizeAppearanceMode(s.appearance) };
+  });
+  ipcMain.handle("core:settings:setAppearance", (_event, payload) => {
+    const next = settings.normalizeAppearanceMode(payload && payload.appearance);
+    settings.writeWindowCloseSetting({ appearance: next });
+    return { appearance: next };
+  });
   ipcMain.handle("core:settings:getShowModelPriceInDropdown", () => {
     const s = settings.readWindowCloseSetting();
     return { showModelPriceInDropdown: s.showModelPriceInDropdown !== false };
