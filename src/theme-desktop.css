@@ -1061,6 +1061,10 @@ html[data-theme="dark"] .tool-card-header {
   color: var(--color-text-body);
 }
 
+html[data-theme="dark"] .tool-card-header-icon {
+  color: var(--color-text-muted);
+}
+
 html[data-theme="dark"] .tool-card-header-command {
   color: var(--color-text-body);
 }
