@@ -6,7 +6,7 @@ core（默认 127.0.0.1:18300）是否就绪；若未运行则自动拉起。默
 再回退到 python_core/runtime.py。仅当设置环境变量 FLOPS_CLI_USE_RUNTIME_SOURCE=1 时（yarn cli 脚本会设）
 才优先用当前解释器运行本仓库 runtime.py，便于与源码同步。
 
-无命令行参数时进入对话模式：直接输入为聊天内容；以 `/core` 开头的行为系统指令（如 `/core status`）。
+无命令行参数时进入对话模式：直接输入为聊天内容；以 `/core`、`/executer`、`/skills` 开头的行为系统指令（如 `/core status`、`/skills show`）。
 若带参数启动则仍为一次性子命令（login / restart / stop / session / chat …）。
 """
 
@@ -1485,6 +1485,9 @@ Executer 指令：行首 `/executer …`（兼容 `/executor …`）：
   /executer config.allow_paths_outside_workspace set true|false
   /executer config.workspace_root get
   /executer config.workspace_root set <path>
+技能（临时，后续可能移除；需 Core ≥0.1.6）：行首 `/skills …`
+  /skills show
+  /skills migrate [--dry-run] [--overwrite]
 其它：/help 显示本说明；/exit、/quit 退出。
 """
     )
@@ -1497,6 +1500,62 @@ def _parse_bool_text(raw: str) -> Optional[bool]:
     if val in ("0", "false", "no", "off"):
         return False
     return None
+
+
+def run_skills_slash_line(rest: str) -> None:
+    """
+    临时：将旧版 workspace/skills/ 迁至 .flops/skills/；后续计划删除本指令族。
+    """
+    usage = (
+        "用法（临时能力，后续版本可能移除；需 Core ≥0.1.6）：\n"
+        "  /skills show                列出工作区 .flops/skills/ 与 skills/ 下技能\n"
+        "  /skills migrate             迁移 skills/ → .flops/skills/（仅含 SKILL.md 的目录）\n"
+        "  /skills migrate --dry-run   仅预览不写盘\n"
+        "  /skills migrate --overwrite 目标目录已存在时先删除再迁移（危险）"
+    )
+    if not rest.strip():
+        print(usage)
+        return
+    try:
+        parts = shlex.split(rest)
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return
+    sub = parts[0].strip().lower()
+    if sub == "show":
+        ensure_runtime()
+        try:
+            data = _request("/core/executor/skills/show", method="GET", timeout=60)
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            if exc.code == 404:
+                print("本机 Core 无 GET /core/executor/skills/show，请升级 Core（0.1.6+）。", file=sys.stderr)
+            else:
+                print(body, file=sys.stderr)
+            return
+        print_json(data)
+        return
+    if sub == "migrate":
+        ensure_runtime()
+        dry_run = "--dry-run" in parts or any(p.lower() == "dry-run" for p in parts[1:])
+        overwrite = "--overwrite" in parts or any(p.lower() == "overwrite" for p in parts[1:])
+        payload = {"dry_run": dry_run, "overwrite": overwrite}
+        try:
+            data = _request("/core/executor/skills/migrate", method="POST", payload=payload, timeout=120)
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            if exc.code == 404:
+                print("本机 Core 无 POST /core/executor/skills/migrate，请升级 Core（0.1.6+）。", file=sys.stderr)
+            else:
+                print(body, file=sys.stderr)
+            return
+        print_json(data)
+        dep = (data.get("deprecation") if isinstance(data, dict) else None) or ""
+        if dep:
+            print(dep, file=sys.stderr)
+        return
+    print(f"未知子命令：{parts[0]}", file=sys.stderr)
+    print(usage, file=sys.stderr)
 
 
 def run_executer_slash_line(rest: str) -> None:
@@ -1598,6 +1657,10 @@ def _slash_command_completion_items() -> List[str]:
         "/executer config.allow_paths_outside_workspace set ",
         "/executer config.workspace_root get",
         "/executer config.workspace_root set ",
+        "/skills",
+        "/skills show",
+        "/skills migrate",
+        "/skills migrate --dry-run",
         "/exit",
         "/quit",
     ]
@@ -1770,7 +1833,14 @@ def handle_interactive_line(
             rest = line[9:].strip() if len(line) > 9 else ""
             run_executer_slash_line(rest)
             return None
-        print("未知指令。可用 /core … 或 /executer …（例：/executer config.workspace_root get），/help 查看说明。", file=sys.stderr)
+        if line == "/skills" or line.startswith("/skills "):
+            rest = line[7:].strip() if len(line) > 7 else ""
+            run_skills_slash_line(rest)
+            return None
+        print(
+            "未知指令。可用 /core …、/executer …、/skills …（例：/skills show），/help 查看说明。",
+            file=sys.stderr,
+        )
         return None
     run_chat_repl_line(line, state)
     return None

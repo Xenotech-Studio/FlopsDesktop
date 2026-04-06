@@ -27,6 +27,10 @@ from ..config import (
     normalize_sensitive_rules,
 )
 from ..storage import AppConfigStore, Session, SessionStore
+from ..workspace_skills_paths import (
+    default_skill_directory_candidates,
+    is_allowed_skill_directory_relative,
+)
 from ...client.remote import ClientRemote
 from ..exec_stream_sanitize import ExecStreamSanitizeState, strip_leading_pager_tui_full
 from ...executor import cursor_cli
@@ -700,6 +704,20 @@ class RuntimeService:
             raise RuntimeErrorResponse(403, "Path is outside workspace root")
         return resolved
 
+    def _workspace_skill_root_paths(self) -> List[Path]:
+        root = self._workspace_root()
+        return [
+            (root / ".flops" / "skills").resolve(),
+            (root / "skills").resolve(),
+        ]
+
+    def _is_path_under_any_workspace_skill_root(self, path: Path) -> bool:
+        path = path.resolve()
+        for sr in self._workspace_skill_root_paths():
+            if path == sr or sr in path.parents:
+                return True
+        return False
+
     def _scan_sensitive_command(self, command: str, rules: List[Dict[str, str]]) -> List[Dict[str, str]]:
         matched: List[Dict[str, str]] = []
         normalized = (command or "").strip()
@@ -1011,7 +1029,7 @@ class RuntimeService:
         }
 
     def install_skill_from_flops_artifact(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Flops 内部：从服务端临时 URL 下载技能 zip，解压到 workspace 的 skills/ 树下（特化能力，非泛化包安装）。"""
+        """Flops 内部：从服务端临时 URL 下载技能 zip，解压到 .flops/skills/ 或兼容路径 skills/（特化能力）。"""
         url = str(payload.get("download_url") or "").strip()
         if not url:
             raise RuntimeErrorResponse(400, "download_url is required")
@@ -1024,11 +1042,10 @@ class RuntimeService:
         timeout_sec = _executor_timeout_seconds(payload.get("timeout_seconds"))
 
         dest_dir = self._resolve_workspace_path(extract_rel)
-        skills_root = (self._workspace_root() / "skills").resolve()
-        if skills_root != dest_dir and skills_root not in dest_dir.parents:
+        if not self._is_path_under_any_workspace_skill_root(dest_dir):
             raise RuntimeErrorResponse(
                 400,
-                "Skill install target must be under the workspace skills/ directory (specialized skill install only).",
+                "Skill install target must be under workspace .flops/skills/ or skills/ (specialized skill install only).",
             )
 
         if dest_dir.exists():
@@ -1076,7 +1093,7 @@ class RuntimeService:
     def prepare_skill_invoke_for_flops(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """
         Flops 内部：读取已安装技能的 SKILL.md，解析 frontmatter 中的 flops_open_tool_packages，
-        返回正文供服务端注入 system；路径必须落在 workspace 的 skills/ 树下。
+        返回正文供服务端注入；路径须在 .flops/skills/ 或兼容路径 skills/ 下。未指定路径时优先 .flops/skills/{slug}。
         """
         raw_slug = None
         for _k in ("skill_slug", "slug", "package_slug", "skill_name", "skill"):
@@ -1096,17 +1113,32 @@ class RuntimeService:
             return {"ok": False, "error": "Invalid skill_slug characters"}
 
         rel_raw = str(payload.get("skills_relative_path") or "").strip()
+        skill_dir: Optional[Path] = None
         if rel_raw:
             extract_rel = rel_raw.replace("\\", "/").strip("/")
-            if not extract_rel.startswith("skills/") or ".." in extract_rel.split("/"):
-                return {"ok": False, "error": "skills_relative_path must start with skills/ and must not contain '..'"}
+            if not is_allowed_skill_directory_relative(extract_rel):
+                return {
+                    "ok": False,
+                    "error": "skills_relative_path must be under .flops/skills/ or skills/ and must not contain '..'",
+                }
+            skill_dir = self._resolve_workspace_path(extract_rel)
         else:
-            extract_rel = f"skills/{slug}"
+            extract_rel = ""
+            for cand in default_skill_directory_candidates(slug):
+                d = self._resolve_workspace_path(cand)
+                if (d / "SKILL.md").is_file():
+                    extract_rel = cand
+                    skill_dir = d
+                    break
+            if not extract_rel or skill_dir is None:
+                c0, c1 = default_skill_directory_candidates(slug)
+                return {
+                    "ok": False,
+                    "error": f"SKILL.md not found at {c0}/SKILL.md or {c1}/SKILL.md",
+                }
 
-        skill_dir = self._resolve_workspace_path(extract_rel)
-        skills_root = (self._workspace_root() / "skills").resolve()
-        if skills_root != skill_dir and skills_root not in skill_dir.parents:
-            return {"ok": False, "error": "Skill path must be under workspace skills/"}
+        if not self._is_path_under_any_workspace_skill_root(skill_dir):
+            return {"ok": False, "error": "Skill path must be under workspace .flops/skills/ or skills/"}
 
         skill_md = skill_dir / "SKILL.md"
         if not skill_md.is_file():
@@ -1520,6 +1552,111 @@ class RuntimeService:
         device = self._device_info()
         root = str(device.get("workspace_root") or "").strip()
         return list_workspace_skills_manifest(root)
+
+    def get_executor_workspace_skills_show(self) -> Dict[str, Any]:
+        """GET /core/executor/skills/show：按位置列出技能与合并后的有效列表（与 WS 上报一致）。"""
+        from ..workspace_skills_scan import list_workspace_skills_manifest, list_workspace_skills_split_by_location
+
+        device = self._device_info()
+        root = str(device.get("workspace_root") or "").strip()
+        by_loc = list_workspace_skills_split_by_location(root)
+        merged = list_workspace_skills_manifest(root)
+        return {
+            "ok": True,
+            "workspace_root": root,
+            "by_location": by_loc,
+            "effective_for_model": merged,
+            "note": "effective_for_model 与执行端上报 workspace_skills 一致：同名 slug 以 .flops/skills 为准。",
+        }
+
+    def migrate_executor_workspace_skills_legacy(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        POST /core/executor/skills/migrate：将 workspace/skills/<slug>/ 迁至 .flops/skills/<slug>/。
+        仅处理含 SKILL.md 的子目录；目标已存在时默认跳过，可 overwrite=true 先删再迁。
+        临时能力，未来可能移除。
+        """
+        dry_run = bool(payload.get("dry_run"))
+        overwrite = bool(payload.get("overwrite"))
+        root = self._workspace_root()
+        legacy = (root / "skills").resolve()
+        dest_root = (root / ".flops" / "skills").resolve()
+
+        moved: List[Dict[str, Any]] = []
+        would_move: List[Dict[str, Any]] = []
+        skipped: List[Dict[str, Any]] = []
+        errors: List[Dict[str, Any]] = []
+
+        if not legacy.is_dir():
+            return {
+                "ok": True,
+                "dry_run": dry_run,
+                "overwrite": overwrite,
+                "workspace_root": str(root),
+                "moved": [],
+                "would_move": [],
+                "skipped": [],
+                "errors": [],
+                "message": "legacy skills/ 不存在，无需迁移",
+                "deprecation": "This migrate API is temporary; may be removed in a future core version.",
+            }
+
+        dest_root.mkdir(parents=True, exist_ok=True)
+
+        for entry in sorted(legacy.iterdir(), key=lambda p: p.name.lower()):
+            if not entry.is_dir() or entry.name.startswith("."):
+                continue
+            skill_md = entry / "SKILL.md"
+            if not skill_md.is_file():
+                continue
+            slug = entry.name.strip()
+            if not slug:
+                continue
+            rel_from = f"skills/{slug}"
+            rel_to = f".flops/skills/{slug}"
+            dest = dest_root / slug
+
+            if dest.exists():
+                if overwrite:
+                    rec = {"slug": slug, "from": rel_from, "to": rel_to}
+                    if dry_run:
+                        rec["action"] = "would_remove_target_then_move"
+                        would_move.append(rec)
+                    else:
+                        try:
+                            shutil.rmtree(dest)
+                            shutil.move(str(entry), str(dest))
+                            moved.append(rec)
+                        except OSError as exc:
+                            errors.append({"slug": slug, "error": str(exc)})
+                else:
+                    skipped.append(
+                        {
+                            "slug": slug,
+                            "reason": "target_exists",
+                            "detail": rel_to,
+                            "hint": "使用 overwrite=true 可删除目标目录后迁移，或先手动处理冲突",
+                        }
+                    )
+            elif dry_run:
+                would_move.append({"slug": slug, "from": rel_from, "to": rel_to, "action": "would_move"})
+            else:
+                try:
+                    shutil.move(str(entry), str(dest))
+                    moved.append({"slug": slug, "from": rel_from, "to": rel_to})
+                except OSError as exc:
+                    errors.append({"slug": slug, "error": str(exc)})
+
+        return {
+            "ok": len(errors) == 0,
+            "dry_run": dry_run,
+            "overwrite": overwrite,
+            "workspace_root": str(root),
+            "moved": moved,
+            "would_move": would_move,
+            "skipped": skipped,
+            "errors": errors,
+            "deprecation": "This migrate API is temporary; may be removed in a future core version.",
+        }
 
     def start_executor_presence_loop(self) -> None:
         if self._executor_thread and self._executor_thread.is_alive():

@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
-"""扫描 workspace 下 skills/*/SKILL.md，供执行端向服务端上报 workspace_skills（Redis 长期状态）。"""
+"""扫描 workspace 下 .flops/skills/ 与 skills/ 中的 SKILL.md，供执行端上报 workspace_skills（Redis）。"""
 
 from __future__ import annotations
 
 import os
 from typing import Any, Dict, List
+
+from .workspace_skills_paths import workspace_skill_root_relpaths
 
 
 def _description_from_skill_md_head(raw: str) -> str:
@@ -25,15 +27,11 @@ def _description_from_skill_md_head(raw: str) -> str:
     return ""
 
 
-def list_workspace_skills_manifest(workspace_root: str) -> List[Dict[str, Any]]:
-    """
-    返回服务端 _normalize_workspace_skills_list 可消费的条目列表：
-    skill_slug、skill_md_relative、可选 description。
-    """
+def _scan_one_skills_tree(workspace_root: str, skills_relpath: str) -> List[Dict[str, Any]]:
     root = (workspace_root or "").strip()
     if not root:
         return []
-    skills_root = os.path.join(root, "skills")
+    skills_root = os.path.join(root, *skills_relpath.replace("\\", "/").split("/"))
     if not os.path.isdir(skills_root):
         return []
     out: List[Dict[str, Any]] = []
@@ -56,9 +54,36 @@ def list_workspace_skills_manifest(workspace_root: str) -> List[Dict[str, Any]]:
         slug = name.strip()
         if not slug:
             continue
-        rel = f"skills/{slug}/SKILL.md".replace("\\", "/")
+        rel = f"{skills_relpath}/{slug}/SKILL.md".replace("\\", "/")
         item: Dict[str, Any] = {"skill_slug": slug, "skill_md_relative": rel}
         if desc:
             item["description"] = desc
         out.append(item)
     return out
+
+
+def list_workspace_skills_split_by_location(workspace_root: str) -> Dict[str, List[Dict[str, Any]]]:
+    """按目录分别列出（不做 slug 去重），供 CLI show 与排查。"""
+    root = (workspace_root or "").strip()
+    return {
+        ".flops/skills": _scan_one_skills_tree(root, ".flops/skills"),
+        "skills": _scan_one_skills_tree(root, "skills"),
+    }
+
+
+def list_workspace_skills_manifest(workspace_root: str) -> List[Dict[str, Any]]:
+    """
+    返回服务端 _normalize_workspace_skills_list 可消费的条目列表：
+    skill_slug、skill_md_relative、可选 description。
+
+    同时扫描 .flops/skills/ 与旧版 skills/；同名 slug 以 .flops/skills 为准。
+    """
+    by_slug: Dict[str, Dict[str, Any]] = {}
+    for relpath in workspace_skill_root_relpaths():
+        for item in _scan_one_skills_tree(workspace_root, relpath):
+            slug = str(item.get("skill_slug") or "").strip()
+            if not slug:
+                continue
+            if slug not in by_slug:
+                by_slug[slug] = item
+    return [by_slug[k] for k in sorted(by_slug.keys())]

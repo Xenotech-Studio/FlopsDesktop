@@ -79,6 +79,9 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                 if path == "/core/executor/config":
                     _json_response(self, 200, service.get_executor_config())
                     return
+                if path == "/core/executor/skills/show":
+                    _json_response(self, 200, service.get_executor_workspace_skills_show())
+                    return
                 if path == "/core/user/usage-summary":
                     qs = urllib.parse.parse_qs(parsed_url.query or "")
                     raw_days = (qs.get("days") or ["90"])[0]
@@ -243,6 +246,9 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                     return
                 if path == "/core/executor/project/run-summary":
                     _json_response(self, 200, service.detect_project_run_summary(payload))
+                    return
+                if path == "/core/executor/skills/migrate":
+                    _json_response(self, 200, service.migrate_executor_workspace_skills_legacy(payload))
                     return
                 if path == "/core/runtime/shutdown":
                     _json_response(self, 200, {"ok": True, "message": "Runtime shutdown requested"})

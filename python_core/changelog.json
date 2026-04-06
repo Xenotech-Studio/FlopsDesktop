@@ -1,5 +1,19 @@
 [
   {
+    "version": "0.1.6",
+    "date": "2026-04-07",
+    "changes": [
+      "skills存储位置更新为.flops文件夹"
+    ]
+  },
+  {
+    "version": "0.1.5",
+    "date": "2026-04-07",
+    "changes": [
+      "skills存储位置更新为.flops文件夹"
+    ]
+  },
+  {
     "version": "0.1.4",
     "date": "2026-04-06",
     "changes": [
