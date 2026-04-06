@@ -10,6 +10,7 @@ import AgentPicker from "./AgentPicker.jsx";
 import ModelPicker from "./ModelPicker.jsx";
 import {
   rawMessagesToLocal,
+  truncateMessagesAfterLastUser,
   mapRawMessageIndexToLocalAssistantIndex,
   resolveLocalAssistantIndexFromRawUsageIndex,
 } from "../utils/messageTransform.js";
@@ -115,38 +116,49 @@ function ChatConversationPanel({
     }
   }, []);
 
-  const hydrateFromServerConversation = useCallback(async () => {
-    if (!panelId || !coreApi || typeof coreApi.getConversation !== "function") return false;
-    try {
-      const res = await coreApi.getConversation(panelId);
-      if (res && res.notFound === true) return false;
-      const conv = res?.conversation;
-      if (!conv) return false;
-      onConversationMetaUpdate?.(panelId, {
-        title: conv.title || "新对话",
-        updated_at: conv.updated_at || "",
-        created_at: conv.created_at || "",
-        message_count: Array.isArray(conv.messages) ? conv.messages.length : 0,
-        bound_agent_id: conv.bound_agent_id || "",
-        agent_profile: conv.agent_profile || {},
-        memory_impressions: Array.isArray(conv.memory_impressions) ? conv.memory_impressions : [],
-      });
-      const raw = conv.messages && Array.isArray(conv.messages) ? conv.messages : [];
-      setRawServerMessages(raw);
-      setUsageStats(conv.usage_stats ?? null);
-      setUsageRuns(Array.isArray(conv.usage_runs) ? conv.usage_runs : []);
-      setActiveContextSummaryId(
-        typeof conv.active_context_summary_id === "string" && conv.active_context_summary_id.trim()
-          ? conv.active_context_summary_id.trim()
-          : null,
-      );
-      setContextSummaries(Array.isArray(conv.context_summaries) ? conv.context_summaries : []);
-      setMessages(rawMessagesToLocal(raw));
-      return true;
-    } catch {
-      return false;
-    }
-  }, [panelId, coreApi]);
+  const hydrateFromServerConversation = useCallback(
+    async (options = {}) => {
+      if (!panelId || !coreApi || typeof coreApi.getConversation !== "function") return false;
+      try {
+        const res = await coreApi.getConversation(panelId);
+        if (res && res.notFound === true) return false;
+        const conv = res?.conversation;
+        if (!conv) return false;
+        onConversationMetaUpdate?.(panelId, {
+          title: conv.title || "新对话",
+          updated_at: conv.updated_at || "",
+          created_at: conv.created_at || "",
+          message_count: Array.isArray(conv.messages) ? conv.messages.length : 0,
+          bound_agent_id: conv.bound_agent_id || "",
+          agent_profile: conv.agent_profile || {},
+          memory_impressions: Array.isArray(conv.memory_impressions) ? conv.memory_impressions : [],
+        });
+        const raw = conv.messages && Array.isArray(conv.messages) ? conv.messages : [];
+        setRawServerMessages(raw);
+        setUsageStats(conv.usage_stats ?? null);
+        setUsageRuns(Array.isArray(conv.usage_runs) ? conv.usage_runs : []);
+        setActiveContextSummaryId(
+          typeof conv.active_context_summary_id === "string" && conv.active_context_summary_id.trim()
+            ? conv.active_context_summary_id.trim()
+            : null,
+        );
+        setContextSummaries(Array.isArray(conv.context_summaries) ? conv.context_summaries : []);
+        let local = rawMessagesToLocal(raw);
+        if (
+          options.truncateForActiveV2 &&
+          typeof conv.active_chat_v2_run_id === "string" &&
+          conv.active_chat_v2_run_id.trim()
+        ) {
+          local = truncateMessagesAfterLastUser(local);
+        }
+        setMessages(local);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [panelId, coreApi, onConversationMetaUpdate],
+  );
 
   const usageByAssistantIdx = useMemo(() => {
     const m = {};
@@ -402,6 +414,9 @@ function ChatConversationPanel({
         setStreamingText,
         allowConversationTitle: false,
         onUsageEvent: mergeUsageFromStreamEvent,
+        onHistoryRevision: () => {
+          void hydrateFromServerConversation({ truncateForActiveV2: true });
+        },
       });
       try {
         await withTimeout(
@@ -560,6 +575,9 @@ function ChatConversationPanel({
         setStreamingText,
         allowConversationTitle: true,
         onUsageEvent: mergeUsageFromStreamEvent,
+        onHistoryRevision: () => {
+          void hydrateFromServerConversation({ truncateForActiveV2: true });
+        },
       });
       await withTimeout(
         streamChatMessage(
@@ -641,6 +659,9 @@ function ChatConversationPanel({
         setStreamingText,
         allowConversationTitle: false,
         onUsageEvent: mergeUsageFromStreamEvent,
+        onHistoryRevision: () => {
+          void hydrateFromServerConversation({ truncateForActiveV2: true });
+        },
       });
       await withTimeout(
         streamChatMessage(

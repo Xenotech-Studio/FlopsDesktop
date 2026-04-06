@@ -1007,7 +1007,16 @@ class RuntimeService:
         Flops 内部：读取已安装技能的 SKILL.md，解析 frontmatter 中的 flops_open_tool_packages，
         返回正文供服务端注入 system；路径必须落在 workspace 的 skills/ 树下。
         """
-        slug = str(payload.get("skill_slug") or payload.get("slug") or "").strip()
+        raw_slug = None
+        for _k in ("skill_slug", "slug", "package_slug", "skill_name", "skill"):
+            _v = payload.get(_k)
+            if _v is None or isinstance(_v, (list, dict)):
+                continue
+            if isinstance(_v, str) and not _v.strip():
+                continue
+            raw_slug = _v
+            break
+        slug = str(raw_slug or "").strip()
         if not slug or len(slug) > 160:
             return {"ok": False, "error": "skill_slug is required"}
         if any(ch in slug for ch in ["/", "\\"]) or ".." in slug:

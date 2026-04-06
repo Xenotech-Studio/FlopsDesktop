@@ -100,6 +100,17 @@ export function coalesceAssistantTurn(messages) {
   };
 }
 
+/** v2 流式进行中：去掉最后一条 user 之后的未完成回复，避免与 currentAssistantBlocks 重复展示 */
+export function truncateMessagesAfterLastUser(messages) {
+  if (!Array.isArray(messages)) return messages;
+  let lastUserIdx = -1;
+  for (let i = 0; i < messages.length; i++) {
+    if (messages[i]?.role === "user") lastUserIdx = i;
+  }
+  if (lastUserIdx < 0) return messages;
+  return messages.slice(0, lastUserIdx + 1);
+}
+
 /** 把服务端消息列表转为本地列表：过滤 system；把 metadata 挂到 user 上；将 assistant+tool*+assistant 合并成一条带 blocks 的 assistant */
 export function rawMessagesToLocal(rawMessages) {
   let pendingMetadata = null;

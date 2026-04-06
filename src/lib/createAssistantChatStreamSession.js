@@ -15,6 +15,8 @@ export function createAssistantChatStreamSession({
   setStreamingText,
   allowConversationTitle = false,
   onUsageEvent,
+  /** SSE history_revision：持久化消息被服务端修订，需与 GET 会话对齐（流式中勿清块） */
+  onHistoryRevision,
 }) {
   let finalText = "";
   let streamDone = false;
@@ -269,6 +271,9 @@ export function createAssistantChatStreamSession({
     }
     if (eventPayload.type === "usage") {
       onUsageEvent?.(eventPayload);
+    }
+    if (eventPayload.type === "history_revision") {
+      onHistoryRevision?.(eventPayload);
     }
     if (eventPayload.done === true) {
       streamDone = true;
