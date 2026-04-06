@@ -145,17 +145,24 @@ def run_via_user_shell(
     env: Optional[Dict[str, str]] = None,
     stream_sender: Optional[Callable[[str], None]] = None,
     stop_event: Optional[threading.Event] = None,
+    pipe_encoding: Optional[str] = None,
 ) -> Tuple[Union[subprocess.Popen, _PtyJob], threading.Thread, Dict[str, str]]:
     """启动命令；返回 (proc_or_pty_job, reader_thread, result_holder)。
 
     Unix 下 PTY 合并流写入 result_holder[\"stdout\"]；Windows 下 stdout/stderr 分写。
+
+    pipe_encoding：仅 Windows 管道解码用（见 subprocess_stream.read_subprocess_stdout_stderr_realtime）。
+    中文 Windows 默认 locale 常为 GBK，若子进程输出 UTF-8（如 Cursor stream-json），应传 ``\"utf-8\"``。
+    Unix PTY 读端在 _read_pty_master 中固定 UTF-8，此参数无效。
     """
     result_holder: Dict[str, str] = {}
     child_env = merge_noninteractive_exec_env(dict(env) if env is not None else os.environ)
     log_exec_run_start(command, cwd, "win32" if sys.platform == "win32" else "unix")
 
     if sys.platform == "win32":
-        proc, reader_thread = _start_windows_powershell(command, cwd, child_env, stream_sender, stop_event, result_holder)
+        proc, reader_thread = _start_windows_powershell(
+            command, cwd, child_env, stream_sender, stop_event, result_holder, pipe_encoding
+        )
         return proc, reader_thread, result_holder
 
     proc, reader_thread = _start_unix_pty_shell(command, cwd, child_env, stream_sender, stop_event, result_holder)
@@ -169,6 +176,7 @@ def _start_windows_powershell(
     stream_sender: Optional[Callable[[str], None]],
     stop_event: Optional[threading.Event],
     result_holder: Dict[str, str],
+    pipe_encoding: Optional[str] = None,
 ) -> Tuple[subprocess.Popen, threading.Thread]:
     fd, path = tempfile.mkstemp(suffix=".ps1", prefix="flops-exec-")
     try:
@@ -209,6 +217,7 @@ def _start_windows_powershell(
                     stop_event=stop_event,
                     text=False,
                     stderr_prefix="",
+                    pipe_encoding=pipe_encoding,
                 )
                 result_holder["stdout"] = out or ""
                 result_holder["stderr"] = err or ""

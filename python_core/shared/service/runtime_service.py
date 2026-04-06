@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -28,7 +29,6 @@ from ..config import (
 from ..storage import AppConfigStore, Session, SessionStore
 from ...client.remote import ClientRemote
 from ..exec_stream_sanitize import ExecStreamSanitizeState, strip_leading_pager_tui_full
-from ..subprocess_stream import read_subprocess_stdout_stderr_realtime, windows_subprocess_kwargs
 from ...executor import cursor_cli
 from ...executor import run_summary
 from ...executor.remote import ExecutorRemote
@@ -39,6 +39,77 @@ from ..skill_invoke_prepare import normalize_skill_tool_package_paths, parse_ski
 _TOOL_TIMEOUT_CAP_SEC = 86400
 _SKILL_ZIP_MAX_BYTES = 50 * 1024 * 1024
 _SKILL_INVOKE_MAX_BODY_CHARS = 120_000
+
+
+def _powershell_single_quoted_literal(s: str) -> str:
+    """PowerShell 单引号字符串字面量（' 转义为 ''）。"""
+    return "'" + (s or "").replace("'", "''") + "'"
+
+
+def _build_cursor_agent_shell_command(
+    *,
+    exe: str,
+    sub: List[str],
+    model: str,
+    resume_session_id: Optional[str],
+    prompt: str,
+) -> str:
+    """
+    与 exec_workspace_command 一致：交给 run_via_user_shell（Windows: pwsh -Login / Unix: 登录 shell PTY）。
+
+    Windows 用 PowerShell 脚本 + Base64 传 prompt，避免引号/换行转义问题。
+    Unix 用 shlex.join 单行命令。
+    """
+    if sys.platform == "win32":
+        elems: List[str] = []
+        for p in sub:
+            elems.append(_powershell_single_quoted_literal(p))
+        elems.extend(
+            [
+                _powershell_single_quoted_literal("--trust"),
+                _powershell_single_quoted_literal("--model"),
+                _powershell_single_quoted_literal(model),
+                _powershell_single_quoted_literal("-p"),
+                _powershell_single_quoted_literal("--output-format"),
+                _powershell_single_quoted_literal("stream-json"),
+                _powershell_single_quoted_literal("--stream-partial-output"),
+            ]
+        )
+        if resume_session_id:
+            elems.extend(
+                [
+                    _powershell_single_quoted_literal("--resume"),
+                    _powershell_single_quoted_literal(resume_session_id),
+                ]
+            )
+        b64 = base64.b64encode((prompt or "").encode("utf-8")).decode("ascii")
+        lines = [
+            f"$exe = {_powershell_single_quoted_literal(exe)}",
+            "$promptText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String("
+            + _powershell_single_quoted_literal(b64)
+            + "))",
+            "$arguments = @(",
+            ",\n".join(f"  {e}" for e in elems),
+            ")",
+            "$arguments += $promptText",
+            "& $exe @arguments",
+        ]
+        return "\n".join(lines)
+    argv: List[str] = [
+        exe,
+        *sub,
+        "--trust",
+        "--model",
+        model,
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--stream-partial-output",
+    ]
+    if resume_session_id:
+        argv.extend(["--resume", resume_session_id])
+    argv.append(prompt)
+    return shlex.join(argv)
 
 
 def _safe_unzip_bytes_to_dir(zip_bytes: bytes, dest_dir: Path) -> int:
@@ -1089,9 +1160,12 @@ class RuntimeService:
         task_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Run Cursor CLI agent in the workspace. When stream_sender is set, streams output via stream_sender(chunk)."""
-        cursor_exe = cursor_cli.cursor_cli_path()
-        if not cursor_exe:
-            raise RuntimeErrorResponse(503, "Cursor CLI is not available on this executor (cursor not in PATH)")
+        exe, sub = cursor_cli.resolve_cursor_agent_cli()
+        if not exe or not sub:
+            raise RuntimeErrorResponse(
+                503,
+                "Cursor Agent CLI is not available on this executor (`agent` not on PATH; install via official CLI)",
+            )
         prompt = str(payload.get("prompt") or "").strip()
         if not prompt:
             raise RuntimeErrorResponse(400, "prompt is required for local_cursor_agent")
@@ -1104,21 +1178,21 @@ class RuntimeService:
 
         resume_session_id = str(payload.get("resume_session_id") or "").strip() or None
         model = str(payload.get("model") or "auto").strip()
-        argv = [
-            cursor_exe, "agent", "chat",
-            "--trust",
-            "--model", model,
-            "-p", "--output-format", "stream-json", "--stream-partial-output",
-        ]
-        if resume_session_id:
-            argv.extend(["--resume", resume_session_id])
-        argv.append(prompt)
-        proc: Optional[subprocess.Popen] = None
+        shell_cmd = _build_cursor_agent_shell_command(
+            exe=exe,
+            sub=sub,
+            model=model,
+            resume_session_id=resume_session_id,
+            prompt=prompt,
+        )
+        proc: Optional[Any] = None
         result_holder: Dict[str, str] = {}
         start_time = time.time()
         stream_shared: Dict[str, Any] = {
             "last_chunk_time": start_time,
             "session_id": None,
+            # 已向 stream_sender 发出的助手正文累计（累计快照 / 碎片拼接 合一）
+            "assistant_emitted": "",
         }
         reader_thread: Optional[threading.Thread] = None
         use_stream = bool(stream_sender) or bool(
@@ -1159,19 +1233,7 @@ class RuntimeService:
                         sid = obj.get("session_id")
                         if isinstance(sid, str) and sid:
                             stream_shared["session_id"] = sid
-                    to_send = None
-                    if obj.get("type") == "assistant":
-                        msg = obj.get("message")
-                        if isinstance(msg, dict):
-                            content = msg.get("content")
-                            if isinstance(content, list) and content:
-                                first = content[0]
-                                if isinstance(first, dict):
-                                    text = first.get("text")
-                                    if isinstance(text, str) and text:
-                                        to_send = text
-                    elif obj.get("type") == "tool_call" and obj.get("subtype") == "started":
-                        to_send = cursor_cli.format_cursor_tool_call_step(obj)
+                    to_send = cursor_cli.cursor_stream_line_to_chunk(obj, stream_shared)
                     if to_send:
                         batch.append(to_send)
                         now = time.time()
@@ -1183,48 +1245,30 @@ class RuntimeService:
                 except (json.JSONDecodeError, TypeError):
                     pass
 
+        stop_reader = threading.Event()
+        stream_for_shell: Optional[Any] = None
+        if use_stream and stream_sender:
+            stream_for_shell = _cursor_chunk_sender
+
         try:
-            # Windows：管道 + text=True 时 TextIOWrapper 常块缓冲，流式日志要到进程结束才吐出；用二进制+bufsize=0 按块解码。
-            _cursor_pipe_text = sys.platform != "win32"
-            _popen_kw: Dict[str, Any] = {
-                "cwd": str(cwd_path),
-                "stdout": subprocess.PIPE,
-                "stderr": subprocess.PIPE,
-                "stdin": subprocess.DEVNULL,
-                "text": _cursor_pipe_text,
-            }
-            if not _cursor_pipe_text:
-                _popen_kw["bufsize"] = 0
-            proc = subprocess.Popen(argv, **_popen_kw, **windows_subprocess_kwargs())
+            # 与 exec_workspace_command 一致：run_via_user_shell（登录 shell / PTY + merge_noninteractive_exec_env）
+            proc, reader_thread, result_holder = run_via_user_shell(
+                shell_cmd,
+                str(cwd_path),
+                env=dict(os.environ),
+                stream_sender=stream_for_shell,
+                stop_event=stop_reader,
+                # Cursor stream-json 为 UTF-8；中文 Windows 上 preferred_pipe_decode_encoding 常为 GBK，会乱码
+                pipe_encoding="utf-8",
+            )
             with self._active_process_lock:
                 if task_id:
                     self._active_processes[task_id] = proc
-
-            if use_stream and stream_sender:
-                def _run_reader() -> None:
-                    out, err = read_subprocess_stdout_stderr_realtime(
-                        proc,
-                        stream_sender=_cursor_chunk_sender,
-                        stream_stdout_only=True,
-                        text=_cursor_pipe_text,
-                    )
-                    result_holder["stdout"] = out
-                    result_holder["stderr"] = err
-                    _cursor_flush()
-
-                reader_thread = threading.Thread(target=_run_reader, daemon=True)
-                reader_thread.start()
-            else:
-                def _run_reader_no_stream() -> None:
-                    out, err = read_subprocess_stdout_stderr_realtime(proc, text=_cursor_pipe_text)
-                    result_holder["stdout"] = out
-                    result_holder["stderr"] = err
-
-                reader_thread = threading.Thread(target=_run_reader_no_stream, daemon=True)
-                reader_thread.start()
+            reader_thread.start()
 
             while True:
                 if self._cancel_all_event.is_set():
+                    stop_reader.set()
                     try:
                         proc.terminate()
                     except Exception:
@@ -1233,12 +1277,14 @@ class RuntimeService:
 
                 now = time.time()
                 if (now - stream_shared["last_chunk_time"]) >= stream_idle_timeout_seconds:
+                    stop_reader.set()
                     try:
                         proc.terminate()
                     except Exception:
                         pass
                     break
                 if max_total_seconds > 0 and (now - start_time) >= max_total_seconds:
+                    stop_reader.set()
                     try:
                         proc.terminate()
                     except Exception:
@@ -1251,19 +1297,13 @@ class RuntimeService:
 
             if reader_thread is not None and reader_thread.is_alive():
                 reader_thread.join(timeout=15)
+            if use_stream and stream_sender:
+                _cursor_flush()
             raw_stdout = result_holder.get("stdout", "")
             stderr_str = (result_holder.get("stderr", "") or "")[-24000:]
-            exit_code = int(proc.returncode if proc.returncode is not None else -1)
-        except subprocess.TimeoutExpired:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-            raise RuntimeErrorResponse(
-                504, "Cursor agent task timed out (stream idle or max total)."
-            ) from None
+            exit_code = int(proc.returncode if proc is not None and proc.returncode is not None else -1)
         except FileNotFoundError:
-            raise RuntimeErrorResponse(503, "Cursor CLI executable not found") from None
+            raise RuntimeErrorResponse(503, "`agent` executable not found on PATH") from None
         finally:
             with self._active_process_lock:
                 if task_id and task_id in self._active_processes:
@@ -1290,6 +1330,7 @@ class RuntimeService:
             "stderr": stderr_str,
             "exit_code": exit_code,
             "cwd": str(cwd_path),
+            "executor_via_user_shell": True,
         }
         if session_id:
             result["session_id"] = session_id
@@ -1298,7 +1339,7 @@ class RuntimeService:
     def list_cursor_agent_sessions(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """列出本执行端上、指定工作目录下已持久化的 Cursor 会话（供「按描述找会话」用）。"""
         if not cursor_cli.cursor_cli_available():
-            raise RuntimeErrorResponse(503, "Cursor CLI is not available on this executor")
+            raise RuntimeErrorResponse(503, "Cursor Agent CLI is not available on this executor (`agent` not on PATH)")
         cwd_input = str(payload.get("cwd") or "").strip()
         limit = int(payload.get("limit") or 20)
         limit = max(1, min(limit, 100))

@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.0.5",
+    "date": "2026-04-06",
+    "changes": [
+      "内置 Core 0.1.4：修复本地 cursor use 能力"
+    ]
+  },
+  {
     "version": "0.0.4",
     "date": "2026-04-06",
     "changes": [

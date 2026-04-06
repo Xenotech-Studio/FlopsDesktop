@@ -1,4 +1,8 @@
-"""Cursor CLI detection and stream-json parsing (agent chat --output-format stream-json)."""
+"""Cursor Agent CLI detection and stream-json parsing.
+
+官方安装（如 Windows: ``irm 'https://cursor.com/install?win32=true' | iex``）后，PATH 上为 ``agent``，
+调用形态为 ``agent chat ...``。不再探测 ``cursor`` 可执行文件。
+"""
 
 from __future__ import annotations
 
@@ -16,6 +20,18 @@ _CURSOR_CHECK_TTL_SEC = 300.0
 _cursor_available_cache: Optional[Tuple[bool, float]] = None
 
 
+def resolve_cursor_agent_cli() -> Tuple[Optional[str], List[str]]:
+    """
+    本机 Cursor Agent CLI：PATH 上的 ``agent``，参数前缀为 ``["chat"]``（即 ``agent chat ...``）。
+
+    无 ``agent`` 时返回 ``(None, [])``。
+    """
+    agent = shutil.which("agent")
+    if agent:
+        return agent, ["chat"]
+    return None, []
+
+
 def invalidate_cursor_cli_availability_cache() -> None:
     """安装 Cursor CLI 后如需立即生效可调用（一般 TTL 内会自动刷新）。"""
     global _cursor_available_cache
@@ -23,14 +39,14 @@ def invalidate_cursor_cli_availability_cache() -> None:
 
 
 def cursor_cli_available(force_refresh: bool = False) -> bool:
-    """True if cursor CLI is on PATH and supports 'agent' subcommand."""
+    """True if ``agent`` 在 PATH 上且 ``agent chat --help`` 成功。"""
     global _cursor_available_cache
     now = time.monotonic()
     if not force_refresh and _cursor_available_cache is not None:
         ok, t0 = _cursor_available_cache
         if now - t0 < _CURSOR_CHECK_TTL_SEC:
             return ok
-    exe = shutil.which("cursor")
+    exe, _prefix = resolve_cursor_agent_cli()
     if not exe:
         _cursor_available_cache = (False, now)
         return False
@@ -41,7 +57,7 @@ def cursor_cli_available(force_refresh: bool = False) -> bool:
             "text": True,
         }
         kw.update(windows_subprocess_kwargs())
-        r = subprocess.run([exe, "agent", "--help"], **kw)
+        r = subprocess.run([exe, "chat", "--help"], **kw)
         ok = r.returncode == 0
         _cursor_available_cache = (ok, now)
         return ok
@@ -51,8 +67,9 @@ def cursor_cli_available(force_refresh: bool = False) -> bool:
 
 
 def cursor_cli_path() -> Optional[str]:
-    """Path to cursor executable, or None."""
-    return shutil.which("cursor")
+    """PATH 上的 ``agent`` 可执行文件路径；无则 None。"""
+    exe, _ = resolve_cursor_agent_cli()
+    return exe
 
 
 def _coerce_tool_args_dict(raw: Any) -> Dict[str, Any]:
@@ -74,6 +91,115 @@ def _trunc_cli(s: str, max_len: int) -> str:
     if max_len <= 1:
         return "…"
     return t[: max_len - 1] + "…"
+
+
+_CURSOR_TOOL_CALL_ORDER = (
+    "shellToolCall",
+    "readToolCall",
+    "editToolCall",
+    "grepToolCall",
+    "lsToolCall",
+    "globToolCall",
+    "todoToolCall",
+    "updateTodosToolCall",
+    "writeToolCall",
+    "deleteToolCall",
+)
+
+
+def _tool_call_key_to_label(key: str) -> str:
+    k = str(key or "")
+    if k.endswith("ToolCall"):
+        return k[: -len("ToolCall")].lower()
+    return k.lower() or "tool"
+
+
+def _extract_cursor_tool_call_name_args(obj: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+    """解析 Cursor stream-json 的 ``tool_call`` 嵌套结构（``shellToolCall.args`` 等）或旧版顶层 ``name``/``args``。"""
+    legacy = obj.get("name") or obj.get("tool_name")
+    if isinstance(legacy, str) and legacy.strip():
+        raw = obj.get("arguments") or obj.get("args") or {}
+        return legacy.strip(), _coerce_tool_args_dict(raw)
+    tc = obj.get("tool_call")
+    if not isinstance(tc, dict):
+        return "tool_call", {}
+    for k in _CURSOR_TOOL_CALL_ORDER:
+        inner = tc.get(k)
+        if not isinstance(inner, dict):
+            continue
+        args = inner.get("args")
+        d = _coerce_tool_args_dict(args if isinstance(args, dict) else {})
+        return _tool_call_key_to_label(k), d
+    for k, inner in tc.items():
+        if isinstance(inner, dict) and "args" in inner:
+            d = _coerce_tool_args_dict(inner.get("args"))
+            return _tool_call_key_to_label(str(k)), d
+    return "tool", {}
+
+
+def _compact_cursor_native_stream_tool_line(tool_name: str, d: Dict[str, Any]) -> Optional[str]:
+    """Cursor 官方 CLI ``tool_call.*ToolCall.args`` 的一行摘要（与 tarq.net 文档中的 jq 分支对应）。"""
+    n = (tool_name or "").strip().lower()
+    if n == "shell":
+        cmd = str(d.get("command") or "").strip()
+        cwd = str(d.get("cwd") or "").strip()
+        if not cmd:
+            return None
+        extra = f" · cwd {_trunc_cli(cwd, 40)}" if cwd else ""
+        return _trunc_cli(f"$ {cmd}{extra}", 120)
+    if n == "read":
+        path = str(d.get("path") or "").strip()
+        if not path:
+            return None
+        off, lim = d.get("offset"), d.get("limit")
+        if off is not None or lim is not None:
+            return _trunc_cli(f"读取 {path} (offset={off}, limit={lim})", 120)
+        return f"读取 {_trunc_cli(path, 88)}"
+    if n == "edit":
+        path = str(d.get("path") or "").strip()
+        return f"编辑 {_trunc_cli(path, 88)}" if path else None
+    if n == "grep":
+        pat = str(d.get("pattern") or "").strip()
+        path = str(d.get("path") or "").strip()
+        if pat and path:
+            return _trunc_cli(f"grep {pat!r} · {path}", 120)
+        if pat:
+            return _trunc_cli(f"grep {pat!r}", 120)
+        return None
+    if n == "ls":
+        path = str(d.get("path") or "").strip()
+        return f"列出 {_trunc_cli(path, 88)}" if path else None
+    if n == "glob":
+        gp = str(d.get("globPattern") or "").strip()
+        td = str(d.get("targetDirectory") or "").strip()
+        if gp and td:
+            return _trunc_cli(f"glob {gp} · {td}", 120)
+        if gp:
+            return _trunc_cli(f"glob {gp}", 120)
+        return None
+    if n == "todo":
+        merge = d.get("merge")
+        todos = d.get("todos")
+        n_t = len(todos) if isinstance(todos, list) else 0
+        mode = "merge" if merge else "create"
+        return f"待办 {mode} · {n_t} 项"
+    if n == "updatetodos":
+        merge = d.get("merge")
+        todos = d.get("todos")
+        n_t = len(todos) if isinstance(todos, list) else 0
+        mode = "merge" if merge else "create"
+        return f"更新待办 {mode} · {n_t} 项"
+    if n == "write":
+        path = str(d.get("path") or "").strip()
+        ft = d.get("fileText")
+        nch = len(ft) if isinstance(ft, str) else 0
+        if path:
+            return f"写入 {_trunc_cli(path, 56)}（{nch} 字符）"
+        return None
+    if n == "delete":
+        path = str(d.get("path") or "").strip()
+        return f"删除 {_trunc_cli(path, 88)}" if path else None
+    return None
 
 
 def _compact_tool_line(tool_name: str, d: Dict[str, Any]) -> Optional[str]:
@@ -130,14 +256,17 @@ def _compact_tool_line(tool_name: str, d: Dict[str, Any]) -> Optional[str]:
         if cwd:
             return f"Cursor · cwd {_trunc_cli(cwd, 72)}"
         return None
+    native = _compact_cursor_native_stream_tool_line(n, d)
+    if native:
+        return native
     return None
 
 
 def format_cursor_tool_call_step(obj: Dict[str, Any]) -> str:
     """Format a tool_call started event for streaming: 单行摘要（CLI 不比 GUI 卡片展开全部细节）。"""
-    name = str(obj.get("name") or obj.get("tool_name") or "tool_call").strip() or "tool_call"
-    raw = obj.get("arguments") or obj.get("args") or {}
-    d = _coerce_tool_args_dict(raw)
+    name, d = _extract_cursor_tool_call_name_args(obj)
+    if not name:
+        name = "tool_call"
     summary = _compact_tool_line(name, d)
     if summary:
         return f"\n调用工具: {name} — {summary}\n"
@@ -147,6 +276,50 @@ def format_cursor_tool_call_step(obj: Dict[str, Any]) -> str:
             args_str = args_str[:77] + "..."
         return f"\n调用工具: {name}（{args_str}）\n"
     return f"\n调用工具: {name}\n"
+
+
+def cursor_stream_line_to_chunk(obj: Dict[str, Any], stream_shared: Dict[str, Any]) -> Optional[str]:
+    """
+    将单行 stream-json 对象转为与 ``run_cursor_agent`` 流式输出一致的片段。
+
+    ``stream_shared`` 须含 ``assistant_emitted``（str），用于与流式相同的累计快照去重。
+    ``type==result`` 返回 ``None``（最终正文由 ``extract_cursor_stream_json_text`` 另行处理）。
+    """
+    to_send: Optional[str] = None
+    if obj.get("type") == "assistant":
+        msg = obj.get("message")
+        if isinstance(msg, dict):
+            content = msg.get("content")
+            if isinstance(content, list) and content:
+                first = content[0]
+                if isinstance(first, dict):
+                    text = first.get("text")
+                    if isinstance(text, str) and text:
+                        emitted = str(stream_shared.get("assistant_emitted") or "")
+                        if text.startswith(emitted):
+                            to_send = text[len(emitted) :]
+                            stream_shared["assistant_emitted"] = text
+                        elif emitted and emitted.startswith(text):
+                            to_send = None
+                        elif emitted and text in emitted and len(text) >= 80:
+                            to_send = None
+                        elif (
+                            emitted
+                            and len(text) >= 200
+                            and len(emitted) >= 200
+                            and emitted in text
+                            and len(text) <= int(len(emitted) * 1.12) + 80
+                        ):
+                            to_send = None
+                            stream_shared["assistant_emitted"] = text
+                        else:
+                            to_send = text
+                            stream_shared["assistant_emitted"] = emitted + text
+    elif obj.get("type") == "result":
+        return None
+    elif obj.get("type") == "tool_call" and obj.get("subtype") == "started":
+        to_send = format_cursor_tool_call_step(obj)
+    return to_send
 
 
 def extract_cursor_session_id(raw_stdout: str) -> Optional[str]:
@@ -186,28 +359,31 @@ def persist_cursor_session(cwd_path: Path, cwd_input: str, session_id: str, prom
 
 
 def extract_cursor_stream_json_text(raw_stdout: str) -> str:
-    """Extract assistant text from stream-json: type==assistant, message.content[0].text concatenated."""
-    parts: List[str] = []
+    """从 stream-json 取与流式一致的完整正文（供最终 tool_result）。
+
+    使用与 ``run_cursor_agent`` 流式相同的 assistant 去重逻辑，并穿插 ``tool_call`` 摘要行。
+    若仅有 ``type==result`` 而无可解析的 assistant/工具行（极少见），再退回 ``result`` 字符串。
+    """
+    stream_shared: Dict[str, Any] = {"assistant_emitted": ""}
+    chunks: List[str] = []
+    last_result: Optional[str] = None
     for line in raw_stdout.splitlines():
         line = line.strip()
         if not line:
             continue
         try:
             obj = json.loads(line)
-            if obj.get("type") != "assistant":
+            if obj.get("type") == "result":
+                r = obj.get("result")
+                if isinstance(r, str) and r.strip():
+                    last_result = r
                 continue
-            msg = obj.get("message")
-            if not isinstance(msg, dict):
-                continue
-            content = msg.get("content")
-            if not isinstance(content, list) or not content:
-                continue
-            first = content[0]
-            if not isinstance(first, dict):
-                continue
-            text = first.get("text")
-            if isinstance(text, str) and text:
-                parts.append(text)
+            c = cursor_stream_line_to_chunk(obj, stream_shared)
+            if c:
+                chunks.append(c)
         except (json.JSONDecodeError, TypeError):
             continue
-    return "".join(parts)
+    joined = "".join(chunks)
+    if joined.strip():
+        return joined
+    return last_result or ""
