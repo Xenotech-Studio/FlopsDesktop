@@ -21,7 +21,6 @@ function registerIpcHandlers(opts) {
     updateBaseUrl,
     shell,
     reregisterGlobalQuickOpenShortcut,
-    syncMainWindowTitleBarOverlay,
   } = opts;
 
   const requestRuntimeWithAutoStart = runtime.requestRuntimeWithAutoStart.bind(runtime);
@@ -71,11 +70,6 @@ function registerIpcHandlers(opts) {
   ipcMain.handle("core:settings:setAppearance", (_event, payload) => {
     const next = settings.normalizeAppearanceMode(payload && payload.appearance);
     settings.writeWindowCloseSetting({ appearance: next });
-    if (typeof syncMainWindowTitleBarOverlay === "function") {
-      try {
-        syncMainWindowTitleBarOverlay();
-      } catch (_e) {}
-    }
     return { appearance: next };
   });
   ipcMain.handle("core:settings:getShowModelPriceInDropdown", () => {
@@ -160,6 +154,47 @@ function registerIpcHandlers(opts) {
     if (!s) return { ok: false, error: "url required" };
     await shell.openExternal(s);
     return { ok: true };
+  });
+
+  ipcMain.handle("app:window:minimize", () => {
+    const w = getMainWindow();
+    if (!w || w.isDestroyed()) return { ok: false };
+    try {
+      w.minimize();
+      return { ok: true };
+    } catch (_e) {
+      return { ok: false };
+    }
+  });
+  ipcMain.handle("app:window:toggleMaximize", () => {
+    const w = getMainWindow();
+    if (!w || w.isDestroyed()) return { ok: false, isMaximized: false };
+    try {
+      if (w.isMaximized()) w.unmaximize();
+      else w.maximize();
+      return { ok: true, isMaximized: w.isMaximized() };
+    } catch (_e) {
+      return { ok: false, isMaximized: false };
+    }
+  });
+  ipcMain.handle("app:window:close", () => {
+    const w = getMainWindow();
+    if (!w || w.isDestroyed()) return { ok: false };
+    try {
+      w.close();
+      return { ok: true };
+    } catch (_e) {
+      return { ok: false };
+    }
+  });
+  ipcMain.handle("app:window:getMaximized", () => {
+    const w = getMainWindow();
+    if (!w || w.isDestroyed()) return { isMaximized: false };
+    try {
+      return { isMaximized: w.isMaximized() };
+    } catch (_e) {
+      return { isMaximized: false };
+    }
   });
   ipcMain.handle("core:chat:listConversations", async () => requestRuntimeWithAutoStart("/core/chat/conversations"));
   ipcMain.handle("core:chat:getConversation", async (_event, conversationId) => {

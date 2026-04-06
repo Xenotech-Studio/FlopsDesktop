@@ -146,20 +146,6 @@ function effectiveAppearanceIsDark() {
   return nativeTheme.shouldUseDarkColors;
 }
 
-/** Windows frameless：同步 titleBarOverlay 与当前深浅色 */
-function syncMainWindowTitleBarOverlay() {
-  if (process.platform !== "win32" || !mainWindow || mainWindow.isDestroyed()) return;
-  try {
-    if (typeof mainWindow.setTitleBarOverlay !== "function") return;
-    const dark = effectiveAppearanceIsDark();
-    mainWindow.setTitleBarOverlay({
-      color: dark ? "#121214" : "#ffffff",
-      symbolColor: dark ? "#ebebf0" : "#171717",
-      height: 40,
-    });
-  } catch (_e) {}
-}
-
 function hideAllWindowsToBackground() {
   const windows = BrowserWindow.getAllWindows();
   for (const win of windows) {
@@ -774,7 +760,6 @@ function refreshTrayIconForSystemTheme() {
 
 function onNativeThemeUpdated() {
   refreshTrayIconForSystemTheme();
-  syncMainWindowTitleBarOverlay();
 }
 nativeTheme.on("updated", onNativeThemeUpdated);
 
@@ -816,17 +801,9 @@ function createWindow(options = {}) {
   const windowIconPath = getSelectedIconPath();
   /**
    * macOS：hiddenInset 保留原生红绿灯 + 可拖标题区，避免 frame:false 时网页盖住按钮。
-   * Windows：frameless + titleBarOverlay 在右侧绘最小化/最大化/关闭；网页顶栏勿铺满 drag 以免挡住按钮。
+   * Windows：frameless；标题栏按钮由渲染进程绘制（见 preload `windowMinimize` 等），顶栏右侧勿铺满 drag。
    * Linux：默认带系统标题栏。
    */
-  const win32TitleBarOverlay =
-    process.platform === "win32"
-      ? {
-          color: effectiveAppearanceIsDark() ? "#121214" : "#ffffff",
-          symbolColor: effectiveAppearanceIsDark() ? "#ebebf0" : "#171717",
-          height: 40,
-        }
-      : undefined;
   /** Windows：先隐藏直到 ready-to-show，避免首帧未合成时欢迎页 CSS 动画被跳过或跑完才可见（与 Mac 观感对齐） */
   const win32DeferredShow = process.platform === "win32";
   mainWindow = new BrowserWindow({
@@ -842,7 +819,6 @@ function createWindow(options = {}) {
         }
       : {}),
     ...(process.platform === "win32" ? { frame: false } : {}),
-    ...(win32TitleBarOverlay ? { titleBarOverlay: win32TitleBarOverlay } : {}),
     icon: fs.existsSync(windowIconPath) ? windowIconPath : undefined,
     ...(win32DeferredShow
       ? { show: false, backgroundColor: effectiveAppearanceIsDark() ? "#121214" : "#ffffff" }
@@ -909,7 +885,20 @@ function createWindow(options = {}) {
     });
   }
 
-  syncMainWindowTitleBarOverlay();
+  if (process.platform === "win32" && mainWindow && !mainWindow.isDestroyed()) {
+    const sendWinMaximized = () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      try {
+        mainWindow.webContents.send("app:window-maximized-state", {
+          isMaximized: mainWindow.isMaximized(),
+        });
+      } catch (_e) {}
+    };
+    mainWindow.on("maximize", sendWinMaximized);
+    mainWindow.on("unmaximize", sendWinMaximized);
+    mainWindow.on("enter-full-screen", sendWinMaximized);
+    mainWindow.on("leave-full-screen", sendWinMaximized);
+  }
 
   if (process.platform === "darwin" && app.dock) {
     app.dock.show();
@@ -1029,7 +1018,6 @@ app.whenReady().then(async () => {
       updateBaseUrl: _updateBase,
       shell,
       reregisterGlobalQuickOpenShortcut,
-      syncMainWindowTitleBarOverlay,
     });
     floatBall.registerIpcHandlers(ipcMain);
     setupMainMenu();
@@ -1062,7 +1050,6 @@ app.whenReady().then(async () => {
     updateBaseUrl: _updateBase,
     shell,
     reregisterGlobalQuickOpenShortcut,
-    syncMainWindowTitleBarOverlay,
   });
   floatBall.registerIpcHandlers(ipcMain);
   setupMainMenu();

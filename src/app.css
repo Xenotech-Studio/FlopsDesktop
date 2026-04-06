@@ -54,13 +54,13 @@ input {
   flex-direction: column;
 }
 
-/* Windows frameless：整行默认可拖窗口；仅右侧留出 no-drag，避免挡住 titleBarOverlay 按钮 */
+/* Windows frameless：与 Win11 默认标题栏同高（32px）；右侧按钮 46×32（与系统 Chrome 一致） */
 .window-caption-row {
   flex-shrink: 0;
   display: flex;
   flex-direction: row;
   align-items: stretch;
-  height: 40px;
+  height: 24px;
   width: 100%;
   box-sizing: border-box;
   -webkit-app-region: drag;
@@ -68,17 +68,68 @@ input {
 .window-drag-strip {
   flex: 1;
   min-width: 0;
-  min-height: 40px;
+  min-height: 32px;
   -webkit-app-region: drag;
   background: #ffffff;
   box-sizing: border-box;
 }
-.window-caption-controls-spacer {
-  flex: 0 0 138px;
-  min-width: 138px;
-  min-height: 40px;
+.window-caption-controls {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  min-height: 32px;
   -webkit-app-region: no-drag;
   box-sizing: border-box;
+}
+.window-caption-btn {
+  width: 46px;
+  min-width: 46px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  color: #171717;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: default;
+  flex-shrink: 0;
+  -webkit-app-region: no-drag;
+}
+/* Segoe Fluent Icons / MDL2：系统标题栏同款字形 */
+.window-caption-glyph {
+  font-family: "Segoe Fluent Icons", "Segoe MDL2 Assets", sans-serif;
+  font-size: 11px;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  font-weight: normal;
+  font-style: normal;
+  -webkit-font-smoothing: antialiased;
+}
+.window-caption-btn:hover {
+  background: rgba(0, 0, 0, 0.06);
+}
+.window-caption-btn:active {
+  background: rgba(0, 0, 0, 0.1);
+}
+.window-caption-btn:focus-visible {
+  outline: 2px solid rgba(0, 95, 184, 0.9);
+  outline-offset: -2px;
+}
+.window-caption-btn-close:hover {
+  background: #e81123;
+  color: #ffffff;
+}
+.window-caption-btn-close:active {
+  background: #b30c1c;
+  color: #ffffff;
 }
 
 /* macOS hiddenInset：网页会盖住系统标题栏可拖区，需单独一条 -webkit-app-region: drag（红绿灯由系统优先命中） */
@@ -241,7 +292,7 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   -webkit-app-region: no-drag;
 }
 html.electron-frameless-win .app-content > .tabs {
-  margin-top: -25px;
+  margin-top: -20px;
 }
 html.electron-macos-inset-titlebar .app-content > .tabs {
   margin-top: -25px;

@@ -46,9 +46,26 @@ html[data-theme="dark"] .app-shell {
 }
 
 html[data-theme="dark"] .window-drag-strip,
-html[data-theme="dark"] .window-caption-controls-spacer,
 html[data-theme="dark"] .window-macos-drag-strip {
   background: var(--dt-bg);
+}
+
+html[data-theme="dark"] .window-caption-btn {
+  color: var(--dt-text);
+}
+html[data-theme="dark"] .window-caption-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+html[data-theme="dark"] .window-caption-btn:active {
+  background: rgba(255, 255, 255, 0.12);
+}
+html[data-theme="dark"] .window-caption-btn-close:hover {
+  background: #e81123;
+  color: #ffffff;
+}
+html[data-theme="dark"] .window-caption-btn-close:active {
+  background: #b30c1c;
+  color: #ffffff;
 }
 
 html[data-theme="dark"] .tabs {

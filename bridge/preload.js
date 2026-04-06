@@ -137,6 +137,16 @@ contextBridge.exposeInMainWorld("flopsCore", {
     }
     return () => replayWelcomeEntranceListeners.delete(fn);
   },
+  /** Windows frameless：主窗口标题栏按钮（最小化 / 最大化 / 关闭） */
+  windowMinimize: () => ipcRenderer.invoke("app:window:minimize"),
+  windowToggleMaximize: () => ipcRenderer.invoke("app:window:toggleMaximize"),
+  windowClose: () => ipcRenderer.invoke("app:window:close"),
+  windowGetMaximized: () => ipcRenderer.invoke("app:window:getMaximized"),
+  onWindowMaximizedState: (cb) => {
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("app:window-maximized-state", handler);
+    return () => ipcRenderer.removeListener("app:window-maximized-state", handler);
+  },
   /** 主窗口打开后切换到指定主标签 / 设置子分区（由主进程发送） */
   onMainNavigate: (cb) => {
     const fn = (payload) => cb(payload);

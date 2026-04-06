@@ -20,6 +20,14 @@ import "./theme-desktop.css";
 import changelogData from "./changelog.json";
 import { formatAgentDisplayLabel } from "./utils/agentDisplay.js";
 
+/** Windows Segoe Fluent / MDL2：与系统标题栏相同的 Chrome 图标码位 */
+const WIN_CAPTION_GLYPH = {
+  minimize: "\uE921",
+  maximize: "\uE922",
+  restore: "\uE923",
+  close: "\uE8BB",
+};
+
 function normalizeAppearanceMode(value) {
   return value === "light" || value === "dark" || value === "system" ? value : "system";
 }
@@ -181,6 +189,8 @@ function App() {
   const [welcomeDialogPrevVersion, setWelcomeDialogPrevVersion] = useState("");
   const [welcomeDialogDisplayVersion, setWelcomeDialogDisplayVersion] = useState(""); // 弹窗中展示的版本（changelog）
   const [welcomeDialogFromDoubleClick, setWelcomeDialogFromDoubleClick] = useState(false);
+  /** Windows frameless：主进程最大化状态（用于标题栏「还原」图标） */
+  const [winCaptionMaximized, setWinCaptionMaximized] = useState(false);
   const currentStreamAbortRef = useRef(null);
   const manualStopRef = useRef(false);
   const attachmentInputRef = useRef(null);
@@ -222,6 +232,53 @@ function App() {
 
   const showMacCaptionDrag =
     typeof window !== "undefined" && window.flopsCore && window.flopsCore.platform === "darwin";
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const core = window.flopsCore;
+    if (!core || core.platform !== "win32") return;
+    let unsub = () => {};
+    (async () => {
+      try {
+        const r = await core.windowGetMaximized();
+        if (r && typeof r.isMaximized === "boolean") setWinCaptionMaximized(r.isMaximized);
+      } catch (_e) {}
+    })();
+    if (typeof core.onWindowMaximizedState === "function") {
+      unsub = core.onWindowMaximizedState((data) => {
+        if (data && typeof data.isMaximized === "boolean") setWinCaptionMaximized(data.isMaximized);
+      });
+    }
+    return () => {
+      try {
+        unsub();
+      } catch (_e) {}
+    };
+  }, []);
+
+  const onWinDragStripDoubleClick = useCallback((e) => {
+    e.preventDefault();
+    const core = window.flopsCore;
+    if (!core || core.platform !== "win32") return;
+    core.windowToggleMaximize?.();
+  }, []);
+
+  const onWinCaptionMinimize = useCallback(() => {
+    window.flopsCore?.windowMinimize?.();
+  }, []);
+
+  const onWinCaptionToggleMaximize = useCallback(async () => {
+    const core = window.flopsCore;
+    if (!core?.windowToggleMaximize) return;
+    try {
+      const r = await core.windowToggleMaximize();
+      if (r && typeof r.isMaximized === "boolean") setWinCaptionMaximized(r.isMaximized);
+    } catch (_e) {}
+  }, []);
+
+  const onWinCaptionClose = useCallback(() => {
+    window.flopsCore?.windowClose?.();
+  }, []);
 
   useEffect(() => {
     if (!streamingFromEmptyLayout) return;
@@ -2306,9 +2363,44 @@ function App() {
     <div className="app-page">
       <div className="app-shell">
         {showWindowsCaptionDrag ? (
-          <div className="window-caption-row" aria-hidden="true">
-            <div className="window-drag-strip" />
-            <div className="window-caption-controls-spacer" />
+          <div className="window-caption-row">
+            <div
+              className="window-drag-strip"
+              aria-hidden="true"
+              onDoubleClick={onWinDragStripDoubleClick}
+            />
+            <div className="window-caption-controls" role="toolbar" aria-label="窗口">
+              <button
+                type="button"
+                className="window-caption-btn"
+                aria-label="最小化"
+                onClick={onWinCaptionMinimize}
+              >
+                <span className="window-caption-glyph" aria-hidden="true">
+                  {WIN_CAPTION_GLYPH.minimize}
+                </span>
+              </button>
+              <button
+                type="button"
+                className="window-caption-btn"
+                aria-label={winCaptionMaximized ? "还原" : "最大化"}
+                onClick={onWinCaptionToggleMaximize}
+              >
+                <span className="window-caption-glyph" aria-hidden="true">
+                  {winCaptionMaximized ? WIN_CAPTION_GLYPH.restore : WIN_CAPTION_GLYPH.maximize}
+                </span>
+              </button>
+              <button
+                type="button"
+                className="window-caption-btn window-caption-btn-close"
+                aria-label="关闭"
+                onClick={onWinCaptionClose}
+              >
+                <span className="window-caption-glyph" aria-hidden="true">
+                  {WIN_CAPTION_GLYPH.close}
+                </span>
+              </button>
+            </div>
           </div>
         ) : null}
         {showMacCaptionDrag ? <div className="window-macos-drag-strip" aria-hidden="true" /> : null}
