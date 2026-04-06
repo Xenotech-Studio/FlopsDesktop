@@ -183,11 +183,11 @@ input {
   -webkit-appearance: none;
 }
 
-/* 与用户消息气泡一致：黑底 + 略柔亮字，在浅灰 tabs 条上区分度更大 */
+/* 亮色：选中项白底浮在浅灰胶囊上（暗色见 theme-desktop.css） */
 .tab-button.is-active {
-  color: #e8e8e8;
-  background: #000000;
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12), 0 1px 2px rgba(0, 0, 0, 0.12);
+  color: #171717;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
 }
 
 .status-row {
