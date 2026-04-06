@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { mergeDocumentBlocks } from "./utils/messageTransform.js";
 import { saveDocumentToFlowdoc } from "./lib/flowdocApi.js";
@@ -204,6 +204,24 @@ function App() {
     () => Boolean(session && messageInput.trim() && !loading),
     [session, messageInput, loading],
   );
+
+  /** macOS hiddenInset / Win frameless：顶栏布局类名 */
+  useLayoutEffect(() => {
+    const core = typeof window !== "undefined" ? window.flopsCore : null;
+    if (!core) return;
+    const root = document.documentElement;
+    if (core.platform === "darwin") {
+      root.classList.add("electron-macos-inset-titlebar");
+    } else if (core.platform === "win32") {
+      root.classList.add("electron-frameless-win");
+    }
+  }, []);
+
+  const showWindowsCaptionDrag =
+    typeof window !== "undefined" && window.flopsCore && window.flopsCore.platform === "win32";
+
+  const showMacCaptionDrag =
+    typeof window !== "undefined" && window.flopsCore && window.flopsCore.platform === "darwin";
 
   useEffect(() => {
     if (!streamingFromEmptyLayout) return;
@@ -2287,6 +2305,13 @@ function App() {
   return (
     <div className="app-page">
       <div className="app-shell">
+        {showWindowsCaptionDrag ? (
+          <div className="window-caption-row" aria-hidden="true">
+            <div className="window-drag-strip" />
+            <div className="window-caption-controls-spacer" />
+          </div>
+        ) : null}
+        {showMacCaptionDrag ? <div className="window-macos-drag-strip" aria-hidden="true" /> : null}
         <div className="app-content">
           {session ? (
             <div className="tabs">

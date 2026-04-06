@@ -21,6 +21,7 @@ function registerIpcHandlers(opts) {
     updateBaseUrl,
     shell,
     reregisterGlobalQuickOpenShortcut,
+    syncMainWindowTitleBarOverlay,
   } = opts;
 
   const requestRuntimeWithAutoStart = runtime.requestRuntimeWithAutoStart.bind(runtime);
@@ -70,6 +71,11 @@ function registerIpcHandlers(opts) {
   ipcMain.handle("core:settings:setAppearance", (_event, payload) => {
     const next = settings.normalizeAppearanceMode(payload && payload.appearance);
     settings.writeWindowCloseSetting({ appearance: next });
+    if (typeof syncMainWindowTitleBarOverlay === "function") {
+      try {
+        syncMainWindowTitleBarOverlay();
+      } catch (_e) {}
+    }
     return { appearance: next };
   });
   ipcMain.handle("core:settings:getShowModelPriceInDropdown", () => {

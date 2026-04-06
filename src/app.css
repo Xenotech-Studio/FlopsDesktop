@@ -54,6 +54,44 @@ input {
   flex-direction: column;
 }
 
+/* Windows frameless：整行默认可拖窗口；仅右侧留出 no-drag，避免挡住 titleBarOverlay 按钮 */
+.window-caption-row {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  height: 40px;
+  width: 100%;
+  box-sizing: border-box;
+  -webkit-app-region: drag;
+}
+.window-drag-strip {
+  flex: 1;
+  min-width: 0;
+  min-height: 40px;
+  -webkit-app-region: drag;
+  background: #ffffff;
+  box-sizing: border-box;
+}
+.window-caption-controls-spacer {
+  flex: 0 0 138px;
+  min-width: 138px;
+  min-height: 40px;
+  -webkit-app-region: no-drag;
+  box-sizing: border-box;
+}
+
+/* macOS hiddenInset：网页会盖住系统标题栏可拖区，需单独一条 -webkit-app-region: drag（红绿灯由系统优先命中） */
+.window-macos-drag-strip {
+  flex-shrink: 0;
+  width: 100%;
+  height: 28px;
+  min-height: 28px;
+  -webkit-app-region: drag;
+  background: #ffffff;
+  box-sizing: border-box;
+}
+
 .app-content {
   padding: 16px;
   display: flex;
@@ -61,6 +99,16 @@ input {
   gap: 14px;
   flex: 1;
   min-height: 0;
+}
+
+/* Win：顶栏行已占高度，略减上内边距 */
+html.electron-frameless-win .app-content {
+  padding-top: 12px;
+}
+
+/* macOS hiddenInset：顶栏 drag-strip 已占位；左右与 Win 一致用 16px，避免整块主区域被整体右移 */
+html.electron-macos-inset-titlebar .app-content {
+  padding-top: 12px;
 }
 
 /* 设置页与聊天区一样占满主内容区剩余高度 */
@@ -183,6 +231,20 @@ input {
   background: #f3f4f6;
   border: 1px solid #e5e5e5;
   border-radius: 999px;
+}
+
+/* Electron：Chat/Executer/设置 上移叠在顶栏拖拽区上（tab 可点；用户接受遮挡拖拽条） */
+html.electron-frameless-win .app-content > .tabs,
+html.electron-macos-inset-titlebar .app-content > .tabs {
+  position: relative;
+  z-index: 2;
+  -webkit-app-region: no-drag;
+}
+html.electron-frameless-win .app-content > .tabs {
+  margin-top: -25px;
+}
+html.electron-macos-inset-titlebar .app-content > .tabs {
+  margin-top: -25px;
 }
 
 .tab-button {

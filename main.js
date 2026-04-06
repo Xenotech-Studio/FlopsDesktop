@@ -37,7 +37,7 @@ autoUpdater.setFeedURL({ provider: "generic", url: _updateFeedURL });
 
 app.setName("FlopsDesktop");
 
-/** 未打包（如 `yarn dev`）：不自动开 DevTools，由主窗口 F12 切换 */
+/** 未打包（如 `yarn dev`）：不自动开 DevTools；F12 独立窗口、Shift+F12 窗口内右侧停靠 */
 const IS_UNPACKAGED = !app.isPackaged;
 const IS_TRAY_STARTUP_MODE = process.argv.includes("--tray-startup");
 const TRAY_STARTUP_ARG = "--tray-startup";
@@ -62,6 +62,11 @@ if (!IS_TRAY_STARTUP_MODE) {
   }
 }
 
+/** 主窗口默认尺寸（与 createWindow 一致；停靠 DevTools 时在宽度上加 MAIN_DEVTOOLS_DOCKED_EXTRA_WIDTH） */
+const MAIN_WINDOW_DEFAULT_WIDTH = 815;
+const MAIN_WINDOW_DEFAULT_HEIGHT = 650;
+const MAIN_DEVTOOLS_DOCKED_EXTRA_WIDTH = 700;
+
 let mainWindow;
 let tray = null;
 let trayMenu = null;
@@ -70,12 +75,26 @@ let isForceQuitRequested = false;
 let destroyWindowOnClose = true;
 let lastOpenConversations = [];
 let runtimeDownConsecutiveCount = 0;
+/** 当前是否已对「窗口内停靠 DevTools」加宽主窗（仅 Shift+F12 路径；关闭任意 DevTools 时需恢复） */
+let mainDockedDevToolsWidthBumpApplied = false;
 
 function getMainWindow() {
   return mainWindow;
 }
 
-/** 开发者工具以独立窗口打开（不占用主窗口宽度）；F12 与菜单共用 */
+function resizeMainWindowForDockedDevTools(expanded) {
+  const win = mainWindow;
+  if (!win || win.isDestroyed()) return;
+  try {
+    const [, h] = win.getSize();
+    const w = expanded
+      ? MAIN_WINDOW_DEFAULT_WIDTH + MAIN_DEVTOOLS_DOCKED_EXTRA_WIDTH
+      : MAIN_WINDOW_DEFAULT_WIDTH;
+    win.setSize(w, h, false);
+  } catch (_e) {}
+}
+
+/** 开发者工具独立窗口；未打包时 F12、View 菜单共用 */
 function toggleDevToolsDetached(focusedWindow) {
   const win = focusedWindow || getMainWindow();
   if (!win || win.isDestroyed()) return;
@@ -84,9 +103,60 @@ function toggleDevToolsDetached(focusedWindow) {
   try {
     if (wc.isDevToolsOpened()) {
       wc.closeDevTools();
+      if (mainDockedDevToolsWidthBumpApplied) {
+        resizeMainWindowForDockedDevTools(false);
+        mainDockedDevToolsWidthBumpApplied = false;
+      }
     } else {
       wc.openDevTools({ mode: "detach" });
     }
+  } catch (_e) {}
+}
+
+/** 未打包时 Shift+F12：在主窗口右侧停靠打开/关闭；打开时主窗加宽 700px（与历史逻辑一致） */
+function toggleDevToolsDockedRight(focusedWindow) {
+  const win = focusedWindow || getMainWindow();
+  if (!win || win.isDestroyed()) return;
+  const wc = win.webContents;
+  if (!wc || wc.isDestroyed()) return;
+  try {
+    if (wc.isDevToolsOpened()) {
+      wc.closeDevTools();
+      if (mainDockedDevToolsWidthBumpApplied) {
+        resizeMainWindowForDockedDevTools(false);
+        mainDockedDevToolsWidthBumpApplied = false;
+      }
+    } else {
+      const onOpened = () => {
+        resizeMainWindowForDockedDevTools(true);
+        mainDockedDevToolsWidthBumpApplied = true;
+      };
+      wc.once("devtools-opened", onOpened);
+      wc.openDevTools({ mode: "right" });
+    }
+  } catch (_e) {}
+}
+
+/** 与渲染层 data-theme 一致：用于 Win 标题栏叠加层等系统 UI */
+function effectiveAppearanceIsDark() {
+  const s = settings.readWindowCloseSetting();
+  const mode = settings.normalizeAppearanceMode(s.appearance);
+  if (mode === "dark") return true;
+  if (mode === "light") return false;
+  return nativeTheme.shouldUseDarkColors;
+}
+
+/** Windows frameless：同步 titleBarOverlay 与当前深浅色 */
+function syncMainWindowTitleBarOverlay() {
+  if (process.platform !== "win32" || !mainWindow || mainWindow.isDestroyed()) return;
+  try {
+    if (typeof mainWindow.setTitleBarOverlay !== "function") return;
+    const dark = effectiveAppearanceIsDark();
+    mainWindow.setTitleBarOverlay({
+      color: dark ? "#121214" : "#ffffff",
+      symbolColor: dark ? "#ebebf0" : "#171717",
+      height: 40,
+    });
   } catch (_e) {}
 }
 
@@ -702,7 +772,11 @@ function refreshTrayIconForSystemTheme() {
   });
 }
 
-nativeTheme.on("updated", refreshTrayIconForSystemTheme);
+function onNativeThemeUpdated() {
+  refreshTrayIconForSystemTheme();
+  syncMainWindowTitleBarOverlay();
+}
+nativeTheme.on("updated", onNativeThemeUpdated);
 
 async function refreshRuntimeIndicator() {
   const running = await runtime.isRuntimeReachable();
@@ -737,19 +811,42 @@ async function refreshRuntimeIndicator() {
 }
 
 function createWindow(options = {}) {
+  mainDockedDevToolsWidthBumpApplied = false;
   const fromQuickOpenWin32 = Boolean(options.fromQuickOpenWin32);
   const windowIconPath = getSelectedIconPath();
-  const MAIN_DEFAULT_WIDTH = 815;
-  const MAIN_DEFAULT_HEIGHT = 700;
+  /**
+   * macOS：hiddenInset 保留原生红绿灯 + 可拖标题区，避免 frame:false 时网页盖住按钮。
+   * Windows：frameless + titleBarOverlay 在右侧绘最小化/最大化/关闭；网页顶栏勿铺满 drag 以免挡住按钮。
+   * Linux：默认带系统标题栏。
+   */
+  const win32TitleBarOverlay =
+    process.platform === "win32"
+      ? {
+          color: effectiveAppearanceIsDark() ? "#121214" : "#ffffff",
+          symbolColor: effectiveAppearanceIsDark() ? "#ebebf0" : "#171717",
+          height: 40,
+        }
+      : undefined;
   /** Windows：先隐藏直到 ready-to-show，避免首帧未合成时欢迎页 CSS 动画被跳过或跑完才可见（与 Mac 观感对齐） */
   const win32DeferredShow = process.platform === "win32";
   mainWindow = new BrowserWindow({
-    width: MAIN_DEFAULT_WIDTH,
-    height: MAIN_DEFAULT_HEIGHT,
+    width: MAIN_WINDOW_DEFAULT_WIDTH,
+    height: MAIN_WINDOW_DEFAULT_HEIGHT,
     minWidth: 400,
     minHeight: 300,
+    ...(process.platform === "darwin"
+      ? {
+          frame: true,
+          titleBarStyle: "hiddenInset",
+          trafficLightPosition: { x: 12, y: 12 },
+        }
+      : {}),
+    ...(process.platform === "win32" ? { frame: false } : {}),
+    ...(win32TitleBarOverlay ? { titleBarOverlay: win32TitleBarOverlay } : {}),
     icon: fs.existsSync(windowIconPath) ? windowIconPath : undefined,
-    ...(win32DeferredShow ? { show: false, backgroundColor: "#ffffff" } : {}),
+    ...(win32DeferredShow
+      ? { show: false, backgroundColor: effectiveAppearanceIsDark() ? "#121214" : "#ffffff" }
+      : {}),
     webPreferences: {
       preload: path.join(__dirname, "bridge", "preload.js"),
       contextIsolation: true,
@@ -802,9 +899,17 @@ function createWindow(options = {}) {
     mainWindow.webContents.on("before-input-event", (event, input) => {
       if (input.type !== "keyDown" || input.key !== "F12") return;
       event.preventDefault();
-      toggleDevToolsDetached(mainWindow);
+      const wc = mainWindow.webContents;
+      if (!wc || wc.isDestroyed()) return;
+      if (input.shift) {
+        toggleDevToolsDockedRight(mainWindow);
+      } else {
+        toggleDevToolsDetached(mainWindow);
+      }
     });
   }
+
+  syncMainWindowTitleBarOverlay();
 
   if (process.platform === "darwin" && app.dock) {
     app.dock.show();
@@ -924,6 +1029,7 @@ app.whenReady().then(async () => {
       updateBaseUrl: _updateBase,
       shell,
       reregisterGlobalQuickOpenShortcut,
+      syncMainWindowTitleBarOverlay,
     });
     floatBall.registerIpcHandlers(ipcMain);
     setupMainMenu();
@@ -956,6 +1062,7 @@ app.whenReady().then(async () => {
     updateBaseUrl: _updateBase,
     shell,
     reregisterGlobalQuickOpenShortcut,
+    syncMainWindowTitleBarOverlay,
   });
   floatBall.registerIpcHandlers(ipcMain);
   setupMainMenu();

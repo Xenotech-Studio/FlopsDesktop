@@ -45,6 +45,12 @@ html[data-theme="dark"] .app-shell {
   color: var(--dt-text);
 }
 
+html[data-theme="dark"] .window-drag-strip,
+html[data-theme="dark"] .window-caption-controls-spacer,
+html[data-theme="dark"] .window-macos-drag-strip {
+  background: var(--dt-bg);
+}
+
 html[data-theme="dark"] .tabs {
   background: var(--dt-muted);
   border-color: var(--dt-border);
