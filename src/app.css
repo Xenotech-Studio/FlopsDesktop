@@ -77,6 +77,16 @@ input {
   display: flex;
   flex-direction: column;
 }
+
+/* Chat 页仅此栈顶到窗口左右缘，消息区滚动条贴屏幕侧（抵消 .app-content 的 16px padding） */
+.app-content > .chat-panels-stack {
+  margin-left: -16px;
+  margin-right: -16px;
+  /* 收紧与上方 .conversation-bar 之间的空隙（flex gap 仍在，此项抵消一部分） */
+  margin-top: -8px;
+  width: calc(100% + 32px);
+  max-width: none;
+}
 .chat-panel-layer {
   position: absolute;
   inset: 0;
@@ -128,27 +138,35 @@ input {
   background: #374151;
 }
 
-/* 聊天区占满到界面左右边缘（抵消 app-content 的 padding） */
+/* 聊天区：左缘 = 对话 tab 行基线(14px) + 与右侧滚动条槽等宽的补偿；右侧留少许空隙；上内边距略减 */
 .app-content .chat-area {
-  margin-left: -16px;
-  margin-right: -16px;
-  padding-left: 22px;
-  padding-right: 16px;
+  margin-left: 0;
+  margin-right: 0;
+  padding-left: calc(14px + var(--chat-area-scrollbar-gutter));
+  padding-right: 0px;
+  padding-top: 6px;
 }
 
-/* 聊天区滚动条：实际滚动容器为 .chat-area-scroll，只保留 bar，轨道透明无边框 */
+/* 聊天区滚动条：轨道常透明；滑块仅在悬停/焦点在可滚动区内时显示（避免占位条一直显眼）
+   width 须与 .chat-area 上 --chat-area-scrollbar-gutter 一致，便于左侧 padding 与之抵消 */
 .chat-area-scroll::-webkit-scrollbar {
-  width: 8px;
+  width: var(--chat-area-scrollbar-gutter);
 }
 .chat-area-scroll::-webkit-scrollbar-track {
   background: transparent;
   border: none;
 }
 .chat-area-scroll::-webkit-scrollbar-thumb {
-  background: rgba(0, 0, 0, 0.22);
-  border-radius: 4px;
+  background: transparent;
+  border-radius: 6px;
+  transition: background-color 0.2s ease;
 }
-.chat-area-scroll::-webkit-scrollbar-thumb:hover {
+.chat-area-scroll:hover::-webkit-scrollbar-thumb,
+.chat-area-scroll:focus-within::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.22);
+}
+.chat-area-scroll:hover::-webkit-scrollbar-thumb:hover,
+.chat-area-scroll:focus-within::-webkit-scrollbar-thumb:hover {
   background: rgba(0, 0, 0, 0.32);
 }
 
@@ -240,10 +258,11 @@ input {
 }
 
 .settings-sidebar {
-  width: 180px;
+  min-width: 130px;
+  width: calc(60px + 10%);
   flex-shrink: 0;
   border-right: 1px solid #e5e5e5;
-  padding: 20px 0;
+  padding: 10px 0;
   display: flex;
   flex-direction: column;
   overflow-y: auto;
@@ -251,7 +270,7 @@ input {
 
 .settings-sidebar-title {
   margin: 0 0 16px 0;
-  padding: 0 20px;
+  padding: 0 14px;
   font-size: 16px;
   font-weight: 700;
   color: #171717;
@@ -274,7 +293,7 @@ input {
   font-size: 14px;
   font-weight: 500;
   color: #525252;
-  padding: 8px 20px;
+  padding: 8px 14px;
   cursor: pointer;
   border-radius: 0;
   transition: background 0.12s ease, color 0.12s ease;
@@ -2320,6 +2339,10 @@ input {
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  /* 消息列最大宽度；滚动条仍在全宽的 .chat-area-scroll 右缘 */
+  --chat-content-max-width: 768px;
+  /* 与 .chat-area-scroll::-webkit-scrollbar width 一致；.app-content .chat-area 左侧多加等量 padding 与右侧槽对称 */
+  --chat-area-scrollbar-gutter: 9px;
 }
 
 .chat-area-scroll {
@@ -2328,13 +2351,31 @@ input {
   /* 与原先 .chat-area 一致：始终预留滚动条槽位，避免无滚动时右侧边距跳变 */
   overflow-y: scroll;
   overflow-x: hidden;
+  display: block;
+  /* 内容与滚动条之间的空隙（WebKit 下滑块在槽内，padding 在条与正文之间） */
+  padding-right: 7px;
+  /* auto 比 thin 更易点按；WebKit 宽度见上 ::-webkit-scrollbar */
+  scrollbar-width: auto;
+  scrollbar-color: transparent transparent;
+  /* 对话消息列表：略小于应用默认；用户气泡等继承此值。不含底部 composer-stack。 */
+  font-size: 13px;
+}
+
+.chat-area-scroll:hover,
+.chat-area-scroll:focus-within {
+  scrollbar-color: rgba(0, 0, 0, 0.22) transparent;
+}
+
+/* 实际消息网格：限宽居中；父级 .chat-area-scroll 保持全宽以贴合窗口右缘滚动条 */
+.chat-area-scroll-inner {
+  max-width: var(--chat-content-max-width);
+  width: 100%;
+  margin-left: auto;
+  margin-right: auto;
+  box-sizing: border-box;
   display: grid;
   gap: 10px;
   align-content: start;
-  scrollbar-width: thin;
-  scrollbar-color: rgba(0, 0, 0, 0.22) transparent;
-  /* 对话消息列表：略小于应用默认；用户气泡等继承此值。不含底部 composer-stack。 */
-  font-size: 13px;
 }
 
 /* flops-chat-ui 内写死 px 的块，与上面基线对齐 */
@@ -2379,9 +2420,20 @@ input {
 /* 会话已删除：内层居中展示提示，不出现双滚动条 */
 .chat-area-scroll.chat-area-scroll--conversation-deleted {
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
   overflow: hidden;
+}
+
+.chat-area-scroll--conversation-deleted .chat-area-scroll-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  max-width: var(--chat-content-max-width);
+  flex: 0 0 auto;
 }
 
 .executor-capabilities-section {

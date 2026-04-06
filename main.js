@@ -75,6 +75,21 @@ function getMainWindow() {
   return mainWindow;
 }
 
+/** 开发者工具以独立窗口打开（不占用主窗口宽度）；F12 与菜单共用 */
+function toggleDevToolsDetached(focusedWindow) {
+  const win = focusedWindow || getMainWindow();
+  if (!win || win.isDestroyed()) return;
+  const wc = win.webContents;
+  if (!wc || wc.isDestroyed()) return;
+  try {
+    if (wc.isDevToolsOpened()) {
+      wc.closeDevTools();
+    } else {
+      wc.openDevTools({ mode: "detach" });
+    }
+  } catch (_e) {}
+}
+
 function hideAllWindowsToBackground() {
   const windows = BrowserWindow.getAllWindows();
   for (const win of windows) {
@@ -206,7 +221,17 @@ function setupMainMenu() {
     },
     {
       label: "View",
-      submenu: [{ role: "reload" }, { role: "forceReload" }, { role: "toggleDevTools" }],
+      submenu: [
+        { role: "reload" },
+        { role: "forceReload" },
+        {
+          label: "Toggle Developer Tools",
+          accelerator: process.platform === "darwin" ? "Alt+Command+I" : "Ctrl+Shift+I",
+          click: (_item, browserWindow) => {
+            toggleDevToolsDetached(browserWindow);
+          },
+        },
+      ],
     },
     {
       label: "Window",
@@ -714,11 +739,13 @@ async function refreshRuntimeIndicator() {
 function createWindow(options = {}) {
   const fromQuickOpenWin32 = Boolean(options.fromQuickOpenWin32);
   const windowIconPath = getSelectedIconPath();
+  const MAIN_DEFAULT_WIDTH = 815;
+  const MAIN_DEFAULT_HEIGHT = 700;
   /** Windows：先隐藏直到 ready-to-show，避免首帧未合成时欢迎页 CSS 动画被跳过或跑完才可见（与 Mac 观感对齐） */
   const win32DeferredShow = process.platform === "win32";
   mainWindow = new BrowserWindow({
-    width: 1200,
-    height: 800,
+    width: MAIN_DEFAULT_WIDTH,
+    height: MAIN_DEFAULT_HEIGHT,
     minWidth: 400,
     minHeight: 300,
     icon: fs.existsSync(windowIconPath) ? windowIconPath : undefined,
@@ -772,28 +799,10 @@ function createWindow(options = {}) {
   }
 
   if (IS_UNPACKAGED) {
-    const MAIN_WIDTH_NORMAL = 1200;
-    const MAIN_WIDTH_WITH_DEVTOOLS = 1600;
-    const resizeMainForDevTools = (withDevtools) => {
-      const win = mainWindow;
-      if (!win || win.isDestroyed()) return;
-      try {
-        const [, height] = win.getSize();
-        const targetW = withDevtools ? MAIN_WIDTH_WITH_DEVTOOLS : MAIN_WIDTH_NORMAL;
-        win.setSize(targetW, height, false);
-      } catch (_e) {}
-    };
-    mainWindow.webContents.on("devtools-opened", () => resizeMainForDevTools(true));
-    mainWindow.webContents.on("devtools-closed", () => resizeMainForDevTools(false));
-
     mainWindow.webContents.on("before-input-event", (event, input) => {
       if (input.type !== "keyDown" || input.key !== "F12") return;
       event.preventDefault();
-      const wc = mainWindow.webContents;
-      if (!wc || wc.isDestroyed()) return;
-      try {
-        wc.toggleDevTools();
-      } catch (_e) {}
+      toggleDevToolsDetached(mainWindow);
     });
   }
 

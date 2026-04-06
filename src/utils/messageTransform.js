@@ -12,10 +12,17 @@ export function parseMessageMetadataFromSystemContent(content) {
   return meta;
 }
 
+function metaFlagTruthy(v) {
+  return v === true || v === 1 || v === "true";
+}
+
 /** 服务端 isMeta user：不入 UI，且不打断 assistant+tool 连续合并（判定须与 serverMessageToLocal 一致） */
 export function rawUserMessageIsMetaOnly(msg) {
   if (!msg || typeof msg.role !== "string" || msg.role !== "user") return false;
-  return msg.isMeta === true || (msg.metadata && msg.metadata.isMeta === true);
+  if (metaFlagTruthy(msg.isMeta)) return true;
+  const md = msg.metadata;
+  if (md && typeof md === "object" && metaFlagTruthy(md.isMeta)) return true;
+  return false;
 }
 
 export function serverMessageToLocal(msg, inheritedMetadata) {

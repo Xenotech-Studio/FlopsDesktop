@@ -771,6 +771,7 @@ function ChatConversationPanel({
           ref={chatAreaRef}
           className={`chat-area-scroll${conversationDeleted ? " chat-area-scroll--conversation-deleted" : ""}`}
         >
+          <div className="chat-area-scroll-inner">
           <ChatConversationMessages
             chatBottomRef={chatBottomRef}
             conversationDeleted={conversationDeleted}
@@ -800,6 +801,7 @@ function ChatConversationPanel({
             requestRegenerate={requestRegenerate}
             requestSafetyDecision={requestSafetyDecision}
           />
+          </div>
         </div>
       </div>
 

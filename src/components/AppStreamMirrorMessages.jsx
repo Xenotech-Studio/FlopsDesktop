@@ -46,6 +46,7 @@ function AppStreamMirrorMessagesInner({
   return (
     <div className="chat-area">
       <div className="chat-area-scroll">
+        <div className="chat-area-scroll-inner">
         {messages.length === 0 ? (
           <div className="empty">No messages yet. Start with a greeting.</div>
         ) : (
@@ -275,6 +276,7 @@ function AppStreamMirrorMessagesInner({
           </div>
         ) : null}
         <div ref={chatBottomRef} aria-hidden="true" style={{ height: 0 }} />
+        </div>
       </div>
     </div>
   );
