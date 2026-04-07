@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.0.8",
+    "date": "2026-04-07",
+    "changes": [
+      "配套 Core 0.1.7：GitHub 技能安装与 ClawHub 同源（服务端 COS 缓存）；skills 默认 .flops/skills"
+    ]
+  },
+  {
     "version": "0.0.7",
     "date": "2026-04-07",
     "changes": [

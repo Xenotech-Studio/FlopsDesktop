@@ -1081,6 +1081,14 @@ class RuntimeService:
         except Exception as exc:
             return {"ok": False, "error": f"Failed to extract zip: {exc}"}
 
+        if bool(payload.get("strip_single_archive_root")):
+            self._hoist_github_archive_single_root(dest_dir)
+            if not (dest_dir / "SKILL.md").is_file():
+                return {
+                    "ok": False,
+                    "error": "No SKILL.md at skill root after GitHub extract. Ensure the repository has SKILL.md at its root (standard Agent Skills layout).",
+                }
+
         return {
             "ok": True,
             "extract_to_relative": extract_rel,
@@ -1089,6 +1097,22 @@ class RuntimeService:
             "slug": slug,
             "installed_version": installed_version,
         }
+
+    def _hoist_github_archive_single_root(self, dest: Path) -> None:
+        """GitHub archive zips contain one top-level folder `repo-ref/`; lift contents to dest."""
+        dest = dest.resolve()
+        if (dest / "SKILL.md").is_file():
+            return
+        subs = [p for p in dest.iterdir() if p.name not in (".", "..")]
+        if len(subs) != 1 or not subs[0].is_dir():
+            return
+        sub = subs[0]
+        for item in sub.iterdir():
+            shutil.move(str(item), str(dest / item.name))
+        try:
+            sub.rmdir()
+        except OSError:
+            pass
 
     def prepare_skill_invoke_for_flops(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """

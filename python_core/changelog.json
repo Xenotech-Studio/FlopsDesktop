@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.7",
+    "date": "2026-04-07",
+    "changes": [
+      "技能安装：支持 GitHub 上的 Sills"
+    ]
+  },
+  {
     "version": "0.1.6",
     "date": "2026-04-07",
     "changes": [
