@@ -139,6 +139,16 @@ def _safe_unzip_bytes_to_dir(zip_bytes: bytes, dest_dir: Path) -> int:
     return written
 
 
+def _is_skill_zip_noise_path(path: Path) -> bool:
+    """解压后根目录里常见的无关项：不参与「是否只有一个顶层文件夹」的判断。"""
+    name = path.name
+    if name == "__MACOSX" or name == ".DS_Store":
+        return True
+    if name.startswith("._"):
+        return True
+    return False
+
+
 def _executor_timeout_seconds(raw: Any) -> int:
     """payload 未提供或非法或非正时，按「一天」处理（与 server 端缺省一致）。"""
     if raw is None or (isinstance(raw, str) and not str(raw).strip()):
@@ -1081,8 +1091,12 @@ class RuntimeService:
         except Exception as exc:
             return {"ok": False, "error": f"Failed to extract zip: {exc}"}
 
-        if bool(payload.get("strip_single_archive_root")):
+        # 缺省剥离一层（与 GitHub archive、多数 registry zip 一致）；显式 false 可关闭
+        _raw_strip = payload.get("strip_single_archive_root")
+        _do_strip = True if _raw_strip is None else bool(_raw_strip)
+        if _do_strip:
             self._hoist_github_archive_single_root(dest_dir)
+            self._remove_skill_zip_noise_entries(dest_dir)
             if not (dest_dir / "SKILL.md").is_file():
                 return {
                     "ok": False,
@@ -1098,21 +1112,117 @@ class RuntimeService:
             "installed_version": installed_version,
         }
 
-    def _hoist_github_archive_single_root(self, dest: Path) -> None:
-        """GitHub archive zips contain one top-level folder `repo-ref/`; lift contents to dest."""
+    def _remove_skill_zip_noise_entries(self, dest: Path) -> None:
+        """删除 __MACOSX、.DS_Store 等，避免占用目录列表或干扰浏览。"""
         dest = dest.resolve()
-        if (dest / "SKILL.md").is_file():
-            return
-        subs = [p for p in dest.iterdir() if p.name not in (".", "..")]
-        if len(subs) != 1 or not subs[0].is_dir():
-            return
-        sub = subs[0]
-        for item in sub.iterdir():
-            shutil.move(str(item), str(dest / item.name))
+        for p in list(dest.iterdir()):
+            if not _is_skill_zip_noise_path(p):
+                continue
+            try:
+                if p.is_dir():
+                    shutil.rmtree(p, ignore_errors=True)
+                else:
+                    p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _hoist_github_archive_single_root(self, dest: Path, *, max_steps: int = 8) -> None:
+        """
+        将 zip 内单层根目录（如 `repo-main/`）提升到 dest 根下；若仍缺 SKILL.md 且仅有一个子目录则继续提升（多层嵌套）。
+        忽略 __MACOSX、.DS_Store 等，避免「两个顶层项」导致无法 hoist。
+        """
+        dest = dest.resolve()
+        for _ in range(max_steps):
+            if (dest / "SKILL.md").is_file():
+                return
+            subs = [p for p in dest.iterdir() if not _is_skill_zip_noise_path(p)]
+            if len(subs) != 1 or not subs[0].is_dir():
+                return
+            sub = subs[0]
+            for item in sub.iterdir():
+                shutil.move(str(item), str(dest / item.name))
+            try:
+                sub.rmdir()
+            except OSError:
+                pass
+
+    def _resolve_skill_package_dir_for_uninstall(
+        self, skill_slug: str, skill_md_relative: str
+    ) -> Tuple[Optional[Path], Optional[str]]:
+        """定位要删除的技能目录（含 SKILL.md 的那一层），并校验路径安全。"""
+        slug = str(skill_slug or "").strip()
+        rel_md = str(skill_md_relative or "").strip().replace("\\", "/")
+        skill_dir: Optional[Path] = None
+        if rel_md:
+            if not rel_md.lower().endswith("skill.md"):
+                rel_md = f"{rel_md.rstrip('/')}/SKILL.md"
+            try:
+                md_path = self._resolve_workspace_path(rel_md)
+            except RuntimeErrorResponse as exc:
+                return None, str(exc.detail or exc)
+            skill_dir = md_path.parent
+        elif slug:
+            for cand in default_skill_directory_candidates(slug):
+                try:
+                    md_path = self._resolve_workspace_path(f"{cand}/SKILL.md")
+                except RuntimeErrorResponse:
+                    continue
+                if md_path.is_file():
+                    skill_dir = md_path.parent
+                    break
+            if skill_dir is None:
+                c0, c1 = default_skill_directory_candidates(slug)
+                return (
+                    None,
+                    f"No SKILL.md found for skill_slug {slug!r} (tried {c0}/ and {c1}/).",
+                )
+        else:
+            return None, "skill_slug or skill_md_relative is required"
+
+        wr = self._workspace_root()
         try:
-            sub.rmdir()
-        except OSError:
-            pass
+            rel_skill = str(skill_dir.relative_to(wr)).replace("\\", "/")
+        except ValueError:
+            return None, "Skill path is outside workspace"
+        if not is_allowed_skill_directory_relative(rel_skill):
+            return None, "Skill path is not under .flops/skills/ or skills/"
+
+        skill_resolved = skill_dir.resolve()
+        roots = self._workspace_skill_root_paths()
+        if skill_resolved in roots:
+            return None, "Refusing to remove skill root directory itself"
+        for sr in roots:
+            try:
+                rel = skill_resolved.relative_to(sr)
+            except ValueError:
+                continue
+            if len(rel.parts) < 1:
+                continue
+            return skill_resolved, None
+
+        return None, "Skill directory is not under workspace skill roots"
+
+    def uninstall_skill_from_flops_workspace(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """删除工作区内技能包目录（.flops/skills/<slug> 或 skills/<slug>）。"""
+        skill_dir, err = self._resolve_skill_package_dir_for_uninstall(
+            str(payload.get("skill_slug") or payload.get("slug") or ""),
+            str(payload.get("skill_md_relative") or ""),
+        )
+        if err:
+            return {"ok": False, "error": err}
+        if not skill_dir.is_dir():
+            return {"ok": False, "error": "Skill directory does not exist or is not a folder"}
+        root = self._workspace_root()
+        try:
+            rel_removed = str(skill_dir.relative_to(root)).replace("\\", "/")
+        except ValueError:
+            rel_removed = ""
+        slug_out = str(payload.get("skill_slug") or payload.get("slug") or "").strip() or skill_dir.name
+        try:
+            shutil.rmtree(skill_dir)
+        except OSError as exc:
+            return {"ok": False, "error": f"Failed to remove skill directory: {exc}"}
+        return {"ok": True, "removed_relative": rel_removed, "skill_slug": slug_out}
 
     def prepare_skill_invoke_for_flops(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -1530,6 +1640,8 @@ class RuntimeService:
             return self.list_cursor_agent_sessions(arguments)
         if tool_name == "_flops_install_skill_extract":
             return self.install_skill_from_flops_artifact(arguments)
+        if tool_name == "_flops_uninstall_skill":
+            return self.uninstall_skill_from_flops_workspace(arguments)
         if tool_name == "_flops_invoke_skill_prepare":
             return self.prepare_skill_invoke_for_flops(arguments)
         raise RuntimeErrorResponse(400, f"Unknown local tool: {tool_name}")
