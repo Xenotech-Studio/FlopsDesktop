@@ -6,7 +6,7 @@ core（默认 127.0.0.1:18300）是否就绪；若未运行则自动拉起。默
 再回退到 python_core/runtime.py。仅当设置环境变量 FLOPS_CLI_USE_RUNTIME_SOURCE=1 时（yarn cli 脚本会设）
 才优先用当前解释器运行本仓库 runtime.py，便于与源码同步。
 
-无命令行参数时进入对话模式：直接输入为聊天内容；以 `/core`、`/executer`、`/skills` 开头的行为系统指令（如 `/core status`、`/skills show`）。
+无命令行参数时进入对话模式：直接输入为聊天内容；以 `/core`、`/executer`、`/skills` 开头的行为系统指令（如 `/core status`、`/skills show`、`/skills search …`、`/skills install …`）。
 若带参数启动则仍为一次性子命令（login / restart / stop / session / chat …）。
 """
 
@@ -28,7 +28,7 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
-from urllib.parse import quote
+from urllib.parse import quote, urlencode, urlparse
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Tuple
 
@@ -419,6 +419,10 @@ def run_core_stop() -> int:
 
 
 def print_json(payload: Dict[str, Any]) -> None:
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def print_json_value(payload: Any) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
@@ -1485,9 +1489,10 @@ Executer 指令：行首 `/executer …`（兼容 `/executor …`）：
   /executer config.allow_paths_outside_workspace set true|false
   /executer config.workspace_root get
   /executer config.workspace_root set <path>
-技能（临时，后续可能移除；需 Core ≥0.1.6）：行首 `/skills …`
-  /skills show
-  /skills migrate [--dry-run] [--overwrite]
+技能（本机 + 远端目录；发现/安装需已登录）：行首 `/skills …`
+  /skills show | migrate | uninstall <slug>
+  /skills devices | hot | discover | search <描述> | detail <slug> | install <slug|GitHub URL>
+  可加 --json 输出完整 JSON；install 可 --executor <device_id>。详见仅输入 /skills。
 其它：/help 显示本说明；/exit、/quit 退出。
 """
     )
@@ -1502,16 +1507,184 @@ def _parse_bool_text(raw: str) -> Optional[bool]:
     return None
 
 
+def _request_get(path: str, query: Optional[Dict[str, str]] = None, timeout: int = 120) -> Any:
+    qflat = {k: str(v) for k, v in (query or {}).items() if v is not None and str(v).strip() != ""}
+    if qflat:
+        path = f"{path}?{urlencode(qflat)}"
+    return _request(path, method="GET", timeout=timeout)
+
+
+def _skills_split_pos_and_flags(argv: List[str]) -> Tuple[List[str], Dict[str, str]]:
+    """解析 `--name value` / `--flag`；其余为位置参数（顺序保留）。"""
+    pos: List[str] = []
+    flags: Dict[str, str] = {}
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a.startswith("--"):
+            name = a[2:].replace("-", "_")
+            if i + 1 < len(argv) and not argv[i + 1].startswith("-"):
+                flags[name] = argv[i + 1]
+                i += 2
+            else:
+                flags[name] = "1"
+                i += 1
+            continue
+        pos.append(a)
+        i += 1
+    return pos, flags
+
+
+def _skills_wants_json(flags: Dict[str, str]) -> bool:
+    return flags.get("json", "").lower() in ("1", "true", "yes", "on")
+
+
+def _skills_is_github_install_url(s: str) -> bool:
+    """与 Flops 服务端 install-to-executor 一致：公开 GitHub 仓库 HTTPS 链接（github.com）。"""
+    t = (s or "").strip()
+    if not t.startswith(("http://", "https://")):
+        return False
+    try:
+        host = (urlparse(t).netloc or "").split(":")[0].lower()
+    except Exception:
+        return False
+    return host in ("github.com", "www.github.com")
+
+
+def _skills_print_http_error(exc: urllib.error.HTTPError, not_found_hint: str = "") -> None:
+    body = exc.read().decode("utf-8", errors="replace")
+    if exc.code == 404 and not_found_hint:
+        print(not_found_hint, file=sys.stderr)
+    elif exc.code in (401, 403):
+        print("远端拒绝访问，请先执行 /core login。", file=sys.stderr)
+        if body.strip():
+            print(body, file=sys.stderr)
+    else:
+        print(body or str(exc), file=sys.stderr)
+
+
+def _skills_slug_from_hot_item(item: Any) -> str:
+    if not item or not isinstance(item, dict):
+        return ""
+    return str(item.get("slug") or item.get("skill_slug") or item.get("skillSlug") or "").strip()
+
+
+def _skills_slug_from_search_entry(entry: Any) -> str:
+    if not entry or not isinstance(entry, dict):
+        return ""
+    return str(entry.get("slug") or entry.get("skill_slug") or entry.get("skillSlug") or "").strip()
+
+
+def _skills_print_hot_human(data: Dict[str, Any]) -> None:
+    items = data.get("items") if isinstance(data.get("items"), list) else []
+    if not items:
+        print("(当前排序下无条目)")
+        return
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        slug = _skills_slug_from_hot_item(it)
+        lv = it.get("latestVersion")
+        ver = ""
+        if isinstance(lv, dict):
+            ver = str(lv.get("version") or "").strip()
+        sm = str(it.get("summary") or "").strip().replace("\n", " ")
+        if len(sm) > 120:
+            sm = sm[:117] + "..."
+        line = slug or "(无 slug)"
+        if ver:
+            line += f"  v{ver}"
+        if sm:
+            line += f"  — {sm}"
+        print(line)
+
+
+def _skills_print_search_human(data: Dict[str, Any]) -> None:
+    results = data.get("results") if isinstance(data.get("results"), list) else []
+    if not results:
+        print("(无匹配)")
+        return
+    for en in results:
+        if not isinstance(en, dict):
+            continue
+        slug = _skills_slug_from_search_entry(en)
+        name = str(en.get("displayName") or "").strip()
+        sc = en.get("score")
+        line = slug or "(无 slug)"
+        if name and name != slug:
+            line += f"  ({name})"
+        if isinstance(sc, (int, float)):
+            line += f"  score={sc:.4f}"
+        print(line)
+
+
+def _skills_print_devices_human(data: Dict[str, Any]) -> None:
+    devices = data.get("devices") if isinstance(data.get("devices"), list) else []
+    if not devices:
+        print("(无设备记录)")
+        return
+    for d in devices:
+        if not isinstance(d, dict):
+            continue
+        did = str(d.get("device_id") or "").strip()
+        nm = str(d.get("device_name") or "").strip() or did
+        on = "在线" if d.get("online") else "离线"
+        wr = str(d.get("workspace_root") or "").strip()
+        print(f"  {did}  {nm}  {on}" + (f"  — {wr}" if wr else ""))
+
+
+def _skills_pick_executor_id(flags: Dict[str, str]) -> Tuple[Optional[str], str]:
+    """返回 (executor_id, error_message)。"""
+    ex = (flags.get("executor") or "").strip()
+    if ex:
+        return ex, ""
+    ensure_runtime()
+    try:
+        sess = _request("/core/auth/session", method="GET", timeout=15)
+    except Exception as exc:
+        return None, f"无法读取会话：{exc}"
+    if not sess.get("ok") or not sess.get("session"):
+        return None, "未登录，请先 /core login。"
+    local_id = str(sess.get("session", {}).get("device_id") or "").strip()
+    try:
+        devs = _request_get("/core/local_executor/devices", {}, timeout=60)
+    except urllib.error.HTTPError as exc:
+        return None, exc.read().decode("utf-8", errors="replace").strip() or str(exc)
+    devices = devs.get("devices") if isinstance(devs, dict) else []
+    if not isinstance(devices, list):
+        devices = []
+    online = [d for d in devices if isinstance(d, dict) and d.get("online")]
+    if local_id:
+        for d in online:
+            if str(d.get("device_id") or "").strip() == local_id:
+                return local_id, ""
+    if len(online) == 1:
+        eid = str(online[0].get("device_id") or "").strip()
+        if eid:
+            return eid, ""
+    return (
+        None,
+        "无法自动选择执行端：请指定 --executor <device_id>，或先执行 /skills devices 查看在线设备。",
+    )
+
+
 def run_skills_slash_line(rest: str) -> None:
-    """
-    临时：将旧版 workspace/skills/ 迁至 .flops/skills/；后续计划删除本指令族。
-    """
+    """交互式 /skills：本机工作区 + 经 Core 代理的发现/安装（需已登录）。"""
     usage = (
-        "用法（临时能力，后续版本可能移除；需 Core ≥0.1.6）：\n"
-        "  /skills show                列出工作区 .flops/skills/ 与 skills/ 下技能\n"
-        "  /skills migrate             迁移 skills/ → .flops/skills/（仅含 SKILL.md 的目录）\n"
-        "  /skills migrate --dry-run   仅预览不写盘\n"
-        "  /skills migrate --overwrite 目标目录已存在时先删除再迁移（危险）"
+        "用法（需本机 Core；发现/安装需已 /core login）：\n"
+        "  本机工作区\n"
+        "  /skills show                  JSON：.flops/skills 与 skills 扫描结果\n"
+        "  /skills migrate [--dry-run] [--overwrite]\n"
+        "  /skills uninstall <slug>      删除工作区内该技能目录（.flops/skills 或 skills）\n"
+        "  远端目录（ClawHub 等）\n"
+        "  /skills devices               列出执行端（安装目标）\n"
+        "  /skills hot [--sort trending|newest|…] [--limit N] [--registry clawhub] [--clawhub_site URL]\n"
+        "  /skills discover              同 hot\n"
+        "  /skills search <描述...>      语义搜索（多词可直接跟在后面）\n"
+        "  /skills detail <slug> [--versions]\n"
+        "  /skills install <slug|github_url> [目录名] [--executor ID] [--registry clawhub] [--clawhub_site URL]\n"
+        "    GitHub：https://github.com/owner/repo 或 …/tree/branch；可选第二参数为 .flops/skills 下目录名；可 --github_ref ref\n"
+        "  输出：默认人类可读；加 --json 打印完整 JSON（脚本用）。"
     )
     if not rest.strip():
         print(usage)
@@ -1521,39 +1694,219 @@ def run_skills_slash_line(rest: str) -> None:
     except ValueError as e:
         print(e, file=sys.stderr)
         return
-    sub = parts[0].strip().lower()
-    if sub == "show":
-        ensure_runtime()
-        try:
-            data = _request("/core/executor/skills/show", method="GET", timeout=60)
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
-            if exc.code == 404:
-                print("本机 Core 无 GET /core/executor/skills/show，请升级 Core（0.1.6+）。", file=sys.stderr)
-            else:
-                print(body, file=sys.stderr)
-            return
-        print_json(data)
-        return
+    sub_raw = parts[0].strip().lower()
+    alias = {"discover": "hot"}
+    sub = alias.get(sub_raw, sub_raw)
+
     if sub == "migrate":
-        ensure_runtime()
         dry_run = "--dry-run" in parts or any(p.lower() == "dry-run" for p in parts[1:])
         overwrite = "--overwrite" in parts or any(p.lower() == "overwrite" for p in parts[1:])
+        ensure_runtime()
         payload = {"dry_run": dry_run, "overwrite": overwrite}
         try:
             data = _request("/core/executor/skills/migrate", method="POST", payload=payload, timeout=120)
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
-            if exc.code == 404:
-                print("本机 Core 无 POST /core/executor/skills/migrate，请升级 Core（0.1.6+）。", file=sys.stderr)
-            else:
-                print(body, file=sys.stderr)
+            _skills_print_http_error(
+                exc,
+                "本机 Core 无 POST /core/executor/skills/migrate，请升级 Core。",
+            )
             return
         print_json(data)
         dep = (data.get("deprecation") if isinstance(data, dict) else None) or ""
         if dep:
             print(dep, file=sys.stderr)
         return
+
+    if sub == "show":
+        ensure_runtime()
+        try:
+            data = _request("/core/executor/skills/show", method="GET", timeout=60)
+        except urllib.error.HTTPError as exc:
+            _skills_print_http_error(
+                exc,
+                "本机 Core 无 GET /core/executor/skills/show，请升级 Core。",
+            )
+            return
+        print_json(data)
+        return
+
+    pos, flags = _skills_split_pos_and_flags(parts[1:])
+    want_json = _skills_wants_json(flags)
+
+    if sub == "uninstall":
+        if not pos:
+            print("请指定技能 slug：/skills uninstall <slug>", file=sys.stderr)
+            print(usage, file=sys.stderr)
+            return
+        slug = pos[0].strip()
+        if not slug:
+            print("slug 不能为空", file=sys.stderr)
+            return
+        ensure_runtime()
+        try:
+            data = _request(
+                "/core/executor/skills/uninstall",
+                method="POST",
+                payload={"skill_slug": slug},
+                timeout=120,
+            )
+        except urllib.error.HTTPError as exc:
+            _skills_print_http_error(
+                exc,
+                "本机 Core 无 POST /core/executor/skills/uninstall，请升级 Core。",
+            )
+            return
+        if want_json:
+            print_json_value(data)
+            return
+        if isinstance(data, dict) and data.get("ok") is True:
+            print(f"已卸载：{data.get('skill_slug', slug)}  ({data.get('removed_relative', '')})")
+        else:
+            err = (data.get("error") if isinstance(data, dict) else None) or str(data)
+            print(err, file=sys.stderr)
+        return
+
+    if sub == "devices":
+        ensure_runtime()
+        try:
+            data = _request_get("/core/local_executor/devices", {}, timeout=60)
+        except urllib.error.HTTPError as exc:
+            _skills_print_http_error(exc, "")
+            return
+        if want_json:
+            print_json_value(data)
+        else:
+            if isinstance(data, dict) and data.get("success") is False:
+                print(data.get("error") or "请求失败", file=sys.stderr)
+                return
+            _skills_print_devices_human(data if isinstance(data, dict) else {})
+        return
+
+    if sub == "hot":
+        ensure_runtime()
+        query = {
+            "registry": (flags.get("registry") or "clawhub").strip(),
+            "sort": (flags.get("sort") or "trending").strip(),
+            "limit": (flags.get("limit") or "12").strip(),
+        }
+        cs = (flags.get("clawhub_site") or "").strip()
+        if cs:
+            query["clawhub_site"] = cs
+        try:
+            data = _request_get("/core/skill-registry/hot", query, timeout=90)
+        except urllib.error.HTTPError as exc:
+            _skills_print_http_error(exc, "")
+            return
+        if want_json:
+            print_json_value(data)
+        else:
+            if not isinstance(data, dict) or data.get("success") is not True:
+                print((data.get("error") if isinstance(data, dict) else None) or "请求失败", file=sys.stderr)
+                return
+            _skills_print_hot_human(data)
+        return
+
+    if sub == "search":
+        q = " ".join(pos).strip()
+        if not q:
+            print("请提供搜索描述，例如：/skills search 整理 PDF", file=sys.stderr)
+            print(usage, file=sys.stderr)
+            return
+        ensure_runtime()
+        query = {
+            "registry": (flags.get("registry") or "clawhub").strip(),
+            "q": q,
+            "limit": (flags.get("limit") or "30").strip(),
+        }
+        cs = (flags.get("clawhub_site") or "").strip()
+        if cs:
+            query["clawhub_site"] = cs
+        try:
+            data = _request_get("/core/skill-registry/search", query, timeout=90)
+        except urllib.error.HTTPError as exc:
+            _skills_print_http_error(exc, "")
+            return
+        if want_json:
+            print_json_value(data)
+        else:
+            if not isinstance(data, dict) or data.get("success") is not True:
+                print((data.get("error") if isinstance(data, dict) else None) or "请求失败", file=sys.stderr)
+                return
+            _skills_print_search_human(data)
+        return
+
+    if sub == "detail":
+        if not pos:
+            print("请指定：/skills detail <slug>", file=sys.stderr)
+            print(usage, file=sys.stderr)
+            return
+        slug = pos[0].strip()
+        ensure_runtime()
+        iv = flags.get("versions", "").lower() in ("1", "true", "yes", "on")
+        query = {
+            "registry": (flags.get("registry") or "clawhub").strip(),
+            "skill_slug": slug,
+            "include_versions": "true" if iv else "false",
+        }
+        cs = (flags.get("clawhub_site") or "").strip()
+        if cs:
+            query["clawhub_site"] = cs
+        try:
+            data = _request_get("/core/skill-registry/detail", query, timeout=90)
+        except urllib.error.HTTPError as exc:
+            _skills_print_http_error(exc, "")
+            return
+        print_json_value(data)
+        return
+
+    if sub == "install":
+        if not pos:
+            print("请指定：/skills install <slug|github_url> [目录名]", file=sys.stderr)
+            print(usage, file=sys.stderr)
+            return
+        first = pos[0].strip()
+        if not first:
+            print("安装目标不能为空", file=sys.stderr)
+            return
+        ensure_runtime()
+        ex_id, err = _skills_pick_executor_id(flags)
+        if not ex_id:
+            print(err, file=sys.stderr)
+            return
+        body: Dict[str, Any] = {"executor_id": ex_id}
+        if _skills_is_github_install_url(first):
+            body["github_url"] = first
+            gr = (flags.get("github_ref") or "").strip()
+            if gr:
+                body["github_ref"] = gr
+            if len(pos) >= 2:
+                folder = pos[1].strip()
+                if folder:
+                    body["skill_slug"] = folder
+            if flags.get("overwrite", "").lower() in ("1", "true", "yes", "on"):
+                body["overwrite"] = True
+        else:
+            body["registry"] = (flags.get("registry") or "clawhub").strip()
+            body["skill_slug"] = first
+            cs = (flags.get("clawhub_site") or "").strip()
+            if cs:
+                body["clawhub_site"] = cs
+        try:
+            data = _request(
+                "/core/skill-registry/install-to-executor",
+                method="POST",
+                payload=body,
+                timeout=120,
+            )
+        except urllib.error.HTTPError as exc:
+            _skills_print_http_error(exc, "")
+            return
+        if want_json:
+            print_json_value(data)
+        else:
+            print("安装已提交，执行端将下载并解压到工作区 .flops/skills/（仍兼容 skills/）。可使用 /skills show 查看本机扫描结果。")
+        return
+
     print(f"未知子命令：{parts[0]}", file=sys.stderr)
     print(usage, file=sys.stderr)
 
@@ -1661,6 +2014,13 @@ def _slash_command_completion_items() -> List[str]:
         "/skills show",
         "/skills migrate",
         "/skills migrate --dry-run",
+        "/skills uninstall ",
+        "/skills devices",
+        "/skills hot",
+        "/skills discover",
+        "/skills search ",
+        "/skills detail ",
+        "/skills install ",
         "/exit",
         "/quit",
     ]
