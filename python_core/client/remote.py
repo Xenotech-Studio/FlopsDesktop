@@ -429,3 +429,60 @@ class ClientRemote:
             },
             extra_headers={"X-Flops-Device-Id": device_id},
         )
+
+    def skill_registry_hot(self, *, base_url: str, access_token: str, query: Dict[str, str]) -> Any:
+        return request_json(
+            method="GET",
+            base_url=base_url,
+            path="/api/skill-registry/hot",
+            token=access_token,
+            query=query or None,
+        )
+
+    def skill_registry_search(self, *, base_url: str, access_token: str, query: Dict[str, str]) -> Any:
+        return request_json(
+            method="GET",
+            base_url=base_url,
+            path="/api/skill-registry/search",
+            token=access_token,
+            query=query or None,
+        )
+
+    def skill_registry_detail(self, *, base_url: str, access_token: str, query: Dict[str, str]) -> Any:
+        return request_json(
+            method="GET",
+            base_url=base_url,
+            path="/api/skill-registry/detail",
+            token=access_token,
+            query=query or None,
+        )
+
+    def local_executor_devices(self, *, base_url: str, access_token: str) -> Any:
+        return request_json(
+            method="GET",
+            base_url=base_url,
+            path="/api/local_executor/devices",
+            token=access_token,
+        )
+
+    def skill_registry_install_to_executor(
+        self, *, base_url: str, access_token: str, payload: Dict[str, Any]
+    ) -> Any:
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/skill-registry/install-to-executor",
+            token=access_token,
+            payload=payload,
+        )
+
+    def skill_registry_uninstall_from_executor(
+        self, *, base_url: str, access_token: str, payload: Dict[str, Any]
+    ) -> Any:
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/skill-registry/uninstall-from-executor",
+            token=access_token,
+            payload=payload,
+        )

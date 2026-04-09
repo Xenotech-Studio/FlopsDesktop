@@ -1729,8 +1729,71 @@ class RuntimeService:
             "workspace_root": root,
             "by_location": by_loc,
             "effective_for_model": merged,
-            "note": "effective_for_model 与执行端上报 workspace_skills 一致：同名 slug 以 .flops/skills 为准。",
         }
+
+    @staticmethod
+    def _skill_registry_query_flat(raw: Dict[str, Any]) -> Dict[str, str]:
+        out: Dict[str, str] = {}
+        if not isinstance(raw, dict):
+            return out
+        for k, v in raw.items():
+            ks = str(k).strip()
+            if not ks or v is None:
+                continue
+            vs = str(v).strip()
+            if not vs:
+                continue
+            out[ks] = vs
+        return out
+
+    def proxy_skill_registry_hot(self, query: Dict[str, Any]) -> Any:
+        session = self._load_session_or_raise()
+        return self.client_remote.skill_registry_hot(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            query=self._skill_registry_query_flat(query),
+        )
+
+    def proxy_skill_registry_search(self, query: Dict[str, Any]) -> Any:
+        session = self._load_session_or_raise()
+        return self.client_remote.skill_registry_search(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            query=self._skill_registry_query_flat(query),
+        )
+
+    def proxy_skill_registry_detail(self, query: Dict[str, Any]) -> Any:
+        session = self._load_session_or_raise()
+        return self.client_remote.skill_registry_detail(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            query=self._skill_registry_query_flat(query),
+        )
+
+    def proxy_local_executor_devices(self) -> Any:
+        session = self._load_session_or_raise()
+        return self.client_remote.local_executor_devices(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+        )
+
+    def proxy_skill_registry_install(self, payload: Dict[str, Any]) -> Any:
+        session = self._load_session_or_raise()
+        body = payload if isinstance(payload, dict) else {}
+        return self.client_remote.skill_registry_install_to_executor(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            payload=body,
+        )
+
+    def proxy_skill_registry_uninstall(self, payload: Dict[str, Any]) -> Any:
+        session = self._load_session_or_raise()
+        body = payload if isinstance(payload, dict) else {}
+        return self.client_remote.skill_registry_uninstall_from_executor(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            payload=body,
+        )
 
     def migrate_executor_workspace_skills_legacy(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """

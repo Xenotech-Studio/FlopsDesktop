@@ -113,6 +113,21 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                         return
                     _json_response(self, 200, service.get_agent_profile(agent_id))
                     return
+                if path == "/core/skill-registry/hot":
+                    flat = {k: vals[0] for k, vals in urllib.parse.parse_qs(parsed_url.query or "").items() if vals}
+                    _json_response(self, 200, service.proxy_skill_registry_hot(flat))
+                    return
+                if path == "/core/skill-registry/search":
+                    flat = {k: vals[0] for k, vals in urllib.parse.parse_qs(parsed_url.query or "").items() if vals}
+                    _json_response(self, 200, service.proxy_skill_registry_search(flat))
+                    return
+                if path == "/core/skill-registry/detail":
+                    flat = {k: vals[0] for k, vals in urllib.parse.parse_qs(parsed_url.query or "").items() if vals}
+                    _json_response(self, 200, service.proxy_skill_registry_detail(flat))
+                    return
+                if path == "/core/local_executor/devices":
+                    _json_response(self, 200, service.proxy_local_executor_devices())
+                    return
                 _json_response(self, 404, {"ok": False, "error": "Not found"})
             except RuntimeErrorResponse as exc:
                 _json_response(self, exc.status_code, {"ok": False, "error": exc.detail})
@@ -250,6 +265,9 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                 if path == "/core/executor/skills/migrate":
                     _json_response(self, 200, service.migrate_executor_workspace_skills_legacy(payload))
                     return
+                if path == "/core/executor/skills/uninstall":
+                    _json_response(self, 200, service.uninstall_skill_from_flops_workspace(payload))
+                    return
                 if path == "/core/runtime/shutdown":
                     _json_response(self, 200, {"ok": True, "message": "Runtime shutdown requested"})
                     if request_shutdown is not None:
@@ -258,8 +276,14 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                 if path == "/core/user/layout-preferences":
                     _json_response(self, 200, service.set_layout_preferences(payload))
                     return
+                if path == "/core/skill-registry/install-to-executor":
+                    _json_response(self, 200, service.proxy_skill_registry_install(payload))
+                    return
+                if path == "/core/skill-registry/uninstall-from-executor":
+                    _json_response(self, 200, service.proxy_skill_registry_uninstall(payload))
+                    return
                 if path == "/core/agentf":
-                    qs = urllib.parse.parse_qs(parsed_post.query or "")
+                    qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query or "")
                     file_param = (qs.get("file") or [""])[0].strip()
                     if not file_param:
                         _json_response(self, 400, {"ok": False, "error": "file query parameter is required"})
