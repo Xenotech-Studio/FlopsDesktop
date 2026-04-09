@@ -9,6 +9,9 @@ from __future__ import annotations
 
 from typing import List
 
+# 与 Flops 服务端约定：安装来源元数据（权威在工作区；Redis / workspace_skills 仅为缓存展示）
+FLOPS_SKILL_SOURCE_FILENAME = "flops-skill-source.json"
+
 
 def normalize_skill_rel(rel: str) -> str:
     return str(rel or "").replace("\\", "/").strip("/")

@@ -14,6 +14,7 @@ import subprocess
 import threading
 import time
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -27,7 +28,9 @@ from ..config import (
     normalize_sensitive_rules,
 )
 from ..storage import AppConfigStore, Session, SessionStore
+from ..flops_skill_source import sanitize_skill_source_record
 from ..workspace_skills_paths import (
+    FLOPS_SKILL_SOURCE_FILENAME,
     default_skill_directory_candidates,
     is_allowed_skill_directory_relative,
 )
@@ -1103,7 +1106,28 @@ class RuntimeService:
                     "error": "No SKILL.md at skill root after GitHub extract. Ensure the repository has SKILL.md at its root (standard Agent Skills layout).",
                 }
 
-        return {
+        written_src: Optional[Dict[str, Any]] = None
+        base_rec = payload.get("skill_source_record")
+        if isinstance(base_rec, dict):
+            merged_rec = dict(base_rec)
+            if installed_version:
+                merged_rec["installed_version"] = installed_version
+            san = sanitize_skill_source_record(merged_rec)
+            if san:
+                san = dict(san)
+                san["installed_at"] = datetime.now(timezone.utc).isoformat()
+                if installed_version:
+                    san["installed_version"] = installed_version
+                try:
+                    (dest_dir / FLOPS_SKILL_SOURCE_FILENAME).write_text(
+                        json.dumps(san, ensure_ascii=False, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+                    written_src = san
+                except OSError:
+                    written_src = None
+
+        out: Dict[str, Any] = {
             "ok": True,
             "extract_to_relative": extract_rel,
             "extract_to": str(dest_dir),
@@ -1111,6 +1135,9 @@ class RuntimeService:
             "slug": slug,
             "installed_version": installed_version,
         }
+        if written_src:
+            out["skill_source"] = written_src
+        return out
 
     def _remove_skill_zip_noise_entries(self, dest: Path) -> None:
         """删除 __MACOSX、.DS_Store 等，避免占用目录列表或干扰浏览。"""

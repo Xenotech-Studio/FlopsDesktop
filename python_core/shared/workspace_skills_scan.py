@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 from typing import Any, Dict, List
 
+from .flops_skill_source import read_skill_source_from_skill_dir
 from .workspace_skills_paths import workspace_skill_root_relpaths
 
 
@@ -58,6 +59,9 @@ def _scan_one_skills_tree(workspace_root: str, skills_relpath: str) -> List[Dict
         item: Dict[str, Any] = {"skill_slug": slug, "skill_md_relative": rel}
         if desc:
             item["description"] = desc
+        ss = read_skill_source_from_skill_dir(skill_dir)
+        if ss:
+            item["skill_source"] = ss
         out.append(item)
     return out
 
@@ -74,7 +78,7 @@ def list_workspace_skills_split_by_location(workspace_root: str) -> Dict[str, Li
 def list_workspace_skills_manifest(workspace_root: str) -> List[Dict[str, Any]]:
     """
     返回服务端 _normalize_workspace_skills_list 可消费的条目列表：
-    skill_slug、skill_md_relative、可选 description。
+    skill_slug、skill_md_relative、可选 description、可选 skill_source（来自 flops-skill-source.json）。
 
     同时扫描 .flops/skills/ 与旧版 skills/；同名 slug 以 .flops/skills 为准。
     """
