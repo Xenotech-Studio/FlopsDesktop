@@ -317,6 +317,50 @@ function registerIpcHandlers(opts) {
   );
 
   ipcMain.handle("core:executor:getConfig", async () => requestRuntimeWithAutoStart("/core/executor/config"));
+  ipcMain.handle("core:executor:skillsShow", async () =>
+    requestRuntimeWithAutoStart("/core/executor/skills/show"),
+  );
+
+  function skillRegistryQueryPath(basePath, queryObj) {
+    const params = new URLSearchParams();
+    if (queryObj && typeof queryObj === "object") {
+      for (const [k, v] of Object.entries(queryObj)) {
+        if (v == null) continue;
+        const s = String(v).trim();
+        if (s === "") continue;
+        params.set(k, s);
+      }
+    }
+    const q = params.toString();
+    return q ? `${basePath}?${q}` : basePath;
+  }
+  ipcMain.handle("core:skillRegistry:hot", async (_event, queryObj) =>
+    requestRuntimeWithAutoStart(skillRegistryQueryPath("/core/skill-registry/hot", queryObj)),
+  );
+  ipcMain.handle("core:skillRegistry:search", async (_event, queryObj) =>
+    requestRuntimeWithAutoStart(skillRegistryQueryPath("/core/skill-registry/search", queryObj)),
+  );
+  ipcMain.handle("core:skillRegistry:detail", async (_event, queryObj) =>
+    requestRuntimeWithAutoStart(skillRegistryQueryPath("/core/skill-registry/detail", queryObj)),
+  );
+  ipcMain.handle("core:localExecutor:devices", async () =>
+    requestRuntimeWithAutoStart("/core/local_executor/devices"),
+  );
+  ipcMain.handle("core:skillRegistry:install", async (_event, payload) =>
+    requestRuntimeWithAutoStart("/core/skill-registry/install-to-executor", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload && typeof payload === "object" ? payload : {}),
+    }),
+  );
+  ipcMain.handle("core:skillRegistry:uninstall", async (_event, payload) =>
+    requestRuntimeWithAutoStart("/core/skill-registry/uninstall-from-executor", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload && typeof payload === "object" ? payload : {}),
+    }),
+  );
+
   ipcMain.handle("core:executor:setConfig", async (_event, payload) =>
     requestRuntimeWithAutoStart("/core/executor/config", {
       method: "POST",
@@ -347,6 +391,21 @@ function registerIpcHandlers(opts) {
       body: JSON.stringify(payload || {}),
     }),
   );
+
+  ipcMain.handle("app:openLocalPath", async (_event, payload) => {
+    const raw = payload && typeof payload.path === "string" ? payload.path.trim() : "";
+    if (!raw || raw.includes("\0")) {
+      return { ok: false, error: "无效路径" };
+    }
+    let normalized;
+    try {
+      normalized = path.resolve(raw);
+    } catch (_e) {
+      return { ok: false, error: "无效路径" };
+    }
+    const err = await shell.openPath(normalized);
+    return err ? { ok: false, error: err } : { ok: true };
+  });
 
   ipcMain.handle("app:getVersion", () => app.getVersion());
   ipcMain.handle("app:getBundledManifest", () => {

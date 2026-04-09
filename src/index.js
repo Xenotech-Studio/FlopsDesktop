@@ -2632,6 +2632,8 @@ function App() {
               onRefreshUsageSummary={loadUsageSummary}
               initialAgentId={settingsAgentsTargetAgentId}
               focusAgentsToken={settingsAgentsFocusToken}
+              onGoToExecutorTab={() => selectMainTab("executer")}
+              session={session}
             />
                     ) : null}
                                   </div>

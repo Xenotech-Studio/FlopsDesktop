@@ -637,6 +637,212 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   border-radius: 4px;
 }
 
+/* 设置 → 本地技能 */
+.settings-skills-local-toolbar {
+  margin: 0 0 12px 0;
+}
+
+.settings-skills-local-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings-skills-local-refresh-icon {
+  flex-shrink: 0;
+}
+
+.settings-skills-local-workspace-block {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 16px 0;
+  padding: 10px 12px;
+  border: 1px solid #e5e5e5;
+  border-radius: 8px;
+  background: #fafafa;
+}
+
+.settings-skills-local-workspace-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-skills-local-workspace-label {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: #525252;
+}
+
+.settings-skills-local-path {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  color: #262626;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-skills-local-workspace-open-btn {
+  flex-shrink: 0;
+}
+
+.settings-skills-local-note {
+  margin-top: -8px;
+  margin-bottom: 16px;
+  font-size: 12px;
+}
+
+.settings-skills-local-heading {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.settings-skills-local-heading-title {
+  margin-bottom: 0 !important;
+}
+
+.settings-skills-local-subtitle {
+  margin: 18px 0 8px 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: #262626;
+}
+
+.settings-skills-local-subtitle--row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings-skills-local-skills-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 18px 0 8px 0;
+  flex-wrap: wrap;
+}
+
+.settings-skills-local-subtitle--in-head {
+  margin: 0;
+}
+
+.settings-skills-local-refresh-btn--head {
+  flex-shrink: 0;
+}
+
+.settings-skills-local-group {
+  margin-bottom: 16px;
+  padding: 10px 12px;
+  border: 1px solid #e5e5e5;
+  border-radius: 8px;
+  background: #fff;
+}
+
+.settings-skills-local-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.settings-skills-local-group-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #262626;
+}
+
+.settings-skills-local-count {
+  font-size: 12px;
+  color: #737373;
+}
+
+.settings-skills-local-empty {
+  margin-bottom: 0 !important;
+}
+
+.settings-skills-local-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.settings-skills-local-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 10px;
+  border-radius: 6px;
+  background: #f9fafb;
+  border: 1px solid #ececec;
+}
+
+.settings-skills-local-row-main {
+  flex: 1;
+  min-width: 160px;
+}
+
+.settings-skills-local-slug {
+  font-size: 14px;
+  font-weight: 600;
+  color: #171717;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings-skills-local-badge {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #e5e7eb;
+  color: #4b5563;
+}
+
+.settings-skills-local-desc {
+  font-size: 12px;
+  color: #525252;
+  margin-top: 4px;
+  line-height: 1.45;
+}
+
+.settings-skills-local-relpath {
+  margin-top: 4px;
+  font-size: 11px;
+  color: #737373;
+}
+
+.settings-skills-local-relpath code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  word-break: break-all;
+}
+
+.settings-skills-local-open-btn {
+  flex-shrink: 0;
+  align-self: flex-start;
+}
+
+.settings-skills-local-global-open-err {
+  margin-top: 12px;
+  margin-bottom: 0;
+}
+
 .settings-quick-open-block {
   margin: 0 0 18px 0;
   padding: 12px 14px;

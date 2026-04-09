@@ -11,6 +11,7 @@ import {
   providerKeyLabel,
 } from "../utils/models.js";
 import UsageStatsPanel from "./UsageStatsPanel.jsx";
+import SettingsSkillsHub from "./SettingsSkillsHub.jsx";
 
 /** 与 FlopsWeb `Settings.jsx` 对齐：显示名/称呼名长度上限 */
 const AGENT_NAME_MAX = 64;
@@ -102,6 +103,8 @@ export default function SettingsTab({
   onRefreshUsageSummary,
   initialAgentId,
   focusAgentsToken,
+  onGoToExecutorTab,
+  session,
 }) {
   const handleOpenCliDownload = useCallback(async () => {
     const url = "https://flops.xenotech.studio/download";
@@ -423,6 +426,7 @@ export default function SettingsTab({
     { id: "general", label: "常规" },
     { id: "deskPet", label: "桌宠" },
     { id: "agents", label: "Agents" },
+    { id: "skills", label: "技能" },
     { id: "usage", label: "用量统计" },
     { id: "updates", label: "应用更新" },
   ];
@@ -1137,6 +1141,10 @@ export default function SettingsTab({
                 </div>
               </div>
             </section>
+          ) : null}
+
+          {activeSection === "skills" ? (
+            <SettingsSkillsHub coreApi={coreApi} onGoToExecutorTab={onGoToExecutorTab} session={session} />
           ) : null}
 
           {activeSection === "usage" ? (
