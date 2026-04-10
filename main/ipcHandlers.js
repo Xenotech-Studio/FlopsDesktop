@@ -212,6 +212,15 @@ function registerIpcHandlers(opts) {
   });
   ipcMain.handle("core:chat:deleteConversation", async (_event, conversationId) =>
     requestRuntimeWithAutoStart(`/core/chat/conversations/${encodeURIComponent(conversationId)}`, { method: "DELETE" }));
+  ipcMain.handle("core:flowdoc:treeItem", async (_event, payload) => {
+    const docId = payload && String(payload.doc_id || payload.docId || "").trim();
+    if (!docId) {
+      return { success: false, id: "", reason: "missing doc_id" };
+    }
+    const conversationId = payload && String(payload.conversation_id || "").trim();
+    const q = conversationId ? `?conversation_id=${encodeURIComponent(conversationId)}` : "";
+    return requestRuntimeWithAutoStart(`/core/flowdoc/tree/item/${encodeURIComponent(docId)}${q}`);
+  });
   ipcMain.handle("core:chat:startConversation", async (_event, payload) =>
     requestRuntimeWithAutoStart("/core/chat/start", {
       method: "POST",

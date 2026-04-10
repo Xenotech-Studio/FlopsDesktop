@@ -1634,6 +1634,38 @@ class RuntimeService:
             snapshot_bytes=snapshot_bytes,
         )
 
+    def get_flowdoc_tree_item_meta(self, doc_id: str, conversation_id: str = "") -> Dict[str, Any]:
+        """供桌面端工具卡片解析文档标题；请求远端 Flops，再代理 FlowDoc。
+
+        响应不使用顶层 ``error`` 键，避免 Electron ``requestRuntime`` 将 200 JSON 误判为异常。
+        """
+        session = self._load_session_or_raise()
+        did = str(doc_id or "").strip()
+        if not did:
+            return {"success": False, "id": "", "reason": "missing doc_id"}
+        cid = str(conversation_id or "").strip()
+        try:
+            r = self.client_remote.get_flowdoc_tree_item(
+                base_url=session.server_base_url,
+                access_token=session.access_token,
+                device_id=session.device_id,
+                doc_id=did,
+                conversation_id=cid or None,
+            )
+        except RuntimeErrorResponse as e:
+            return {"success": False, "id": did, "reason": str(e.detail)}
+        if not isinstance(r, dict):
+            return {"success": False, "id": did, "reason": "invalid response"}
+        if r.get("success") is False:
+            return {
+                "success": False,
+                "id": str(r.get("id") or did),
+                "reason": str(r.get("error") or "request failed"),
+            }
+        raw_name = r.get("name")
+        name = str(raw_name).strip() if raw_name is not None else ""
+        return {"success": True, "id": str(r.get("id") or did), "name": name or None}
+
     def _run_local_tool_task(
         self,
         tool_name: str,

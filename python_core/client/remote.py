@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, Generator, List, Optional
 
@@ -150,6 +151,31 @@ class ClientRemote:
             raise RuntimeErrorResponse(exc.code, detail or "remote request failed") from exc
         except urllib.error.URLError as exc:
             raise RuntimeErrorResponse(502, f"Cannot connect to remote server: {exc}") from exc
+
+    def get_flowdoc_tree_item(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        device_id: str,
+        doc_id: str,
+        conversation_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Fetch FlowDoc tree item meta via Flops GET /api/flowdoc/tree/item/{id}."""
+        did = str(doc_id or "").strip()
+        query: Optional[Dict[str, str]] = None
+        cid = str(conversation_id or "").strip()
+        if cid:
+            query = {"conversation_id": cid}
+        return request_json(
+            method="GET",
+            base_url=base_url,
+            path=f"/api/flowdoc/tree/item/{urllib.parse.quote(did, safe='')}",
+            query=query,
+            token=access_token,
+            extra_headers={"X-Flops-Device-Id": device_id},
+            timeout=20,
+        )
 
     def get_model_config(self, *, base_url: str, access_token: str, device_id: str) -> Dict[str, Any]:
         return request_json(

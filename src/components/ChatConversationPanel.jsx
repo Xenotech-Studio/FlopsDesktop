@@ -4,6 +4,7 @@ import {
   UsageHoverTooltip,
   USAGE_HINT_INLINE_ELLIPSIS_CLASS,
   resolveContextCompressDividerPlacement,
+  FlowDocItemMetaProvider,
 } from "../flops-chat-ui";
 import ChatConversationMessages from "./ChatConversationMessages.jsx";
 import AgentPicker from "./AgentPicker.jsx";
@@ -762,6 +763,26 @@ function ChatConversationPanel({
     void handleSafetyDecisionRef.current?.(payload);
   }, []);
 
+  const fetchFlowDocItemName = useCallback(
+    async (docId, convId) => {
+      const api = coreApi;
+      if (!api || typeof api.flowdocTreeItem !== "function") return null;
+      const cid = String(convId ?? panelId ?? "").trim();
+      try {
+        const data = await api.flowdocTreeItem({
+          doc_id: docId,
+          conversation_id: cid,
+        });
+        if (!data || !data.success || data.name == null) return null;
+        const n = String(data.name).trim();
+        return n || null;
+      } catch {
+        return null;
+      }
+    },
+    [coreApi, panelId],
+  );
+
   return (
     <>
       <div
@@ -772,35 +793,37 @@ function ChatConversationPanel({
           className={`chat-area-scroll${conversationDeleted ? " chat-area-scroll--conversation-deleted" : ""}`}
         >
           <div className="chat-area-scroll-inner">
-          <ChatConversationMessages
-            chatBottomRef={chatBottomRef}
-            conversationDeleted={conversationDeleted}
-            panelId={panelId}
-            onRequestCloseTab={onRequestCloseTab}
-            bootLoading={bootLoading}
-            messages={messages}
-            loading={loading}
-            streamingText={streamingText}
-            streamBlocksForUi={streamBlocksForUi}
-            streamStatus={streamStatus}
-            rawServerMessages={rawServerMessages}
-            usageByAssistantIdx={usageByAssistantIdx}
-            contextCompressPlacement={contextCompressPlacement}
-            contextCompressMessagePercent={contextCompressMessagePercent}
-            lastAssistantMessageIndex={lastAssistantMessageIndex}
-            showTokenUsageInChat={showTokenUsageInChat}
-            usageCurrencyDisplay={usageCurrencyDisplay}
-            modelPriceReference={modelPriceReference}
-            selectedModel={selectedModel}
-            scrollToContextCompressAnchor={scrollToContextCompressAnchor}
-            toolCardViewMode={toolCardViewMode}
-            setToolCardMode={setToolCardMode}
-            stickyExpandVisibleByKey={stickyExpandVisibleByKey}
-            fileCardScrollRefs={fileCardScrollRefs}
-            submittingSafetyReviewId={submittingSafetyReviewId}
-            requestRegenerate={requestRegenerate}
-            requestSafetyDecision={requestSafetyDecision}
-          />
+          <FlowDocItemMetaProvider conversationId={panelId} fetchItemName={fetchFlowDocItemName}>
+            <ChatConversationMessages
+              chatBottomRef={chatBottomRef}
+              conversationDeleted={conversationDeleted}
+              panelId={panelId}
+              onRequestCloseTab={onRequestCloseTab}
+              bootLoading={bootLoading}
+              messages={messages}
+              loading={loading}
+              streamingText={streamingText}
+              streamBlocksForUi={streamBlocksForUi}
+              streamStatus={streamStatus}
+              rawServerMessages={rawServerMessages}
+              usageByAssistantIdx={usageByAssistantIdx}
+              contextCompressPlacement={contextCompressPlacement}
+              contextCompressMessagePercent={contextCompressMessagePercent}
+              lastAssistantMessageIndex={lastAssistantMessageIndex}
+              showTokenUsageInChat={showTokenUsageInChat}
+              usageCurrencyDisplay={usageCurrencyDisplay}
+              modelPriceReference={modelPriceReference}
+              selectedModel={selectedModel}
+              scrollToContextCompressAnchor={scrollToContextCompressAnchor}
+              toolCardViewMode={toolCardViewMode}
+              setToolCardMode={setToolCardMode}
+              stickyExpandVisibleByKey={stickyExpandVisibleByKey}
+              fileCardScrollRefs={fileCardScrollRefs}
+              submittingSafetyReviewId={submittingSafetyReviewId}
+              requestRegenerate={requestRegenerate}
+              requestSafetyDecision={requestSafetyDecision}
+            />
+          </FlowDocItemMetaProvider>
           </div>
         </div>
       </div>
