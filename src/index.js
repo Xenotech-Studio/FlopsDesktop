@@ -7,6 +7,7 @@ import { DEFAULT_SERVER_URL, LAST_LAUNCHED_VERSION_KEY } from "./constants.js";
 import { normalizeUsageCurrencyMode } from "./constants/pricingDisplay.js";
 import { compareVersions } from "./utils/version.js";
 import { mergeToolResultChunk } from "./flops-chat-ui/utils/toolResultPatch.js";
+import { mergeToolBlockResultForSafetyEvent } from "./lib/mergeToolBlockResultForSafetyEvent.js";
 import LoginForm from "./components/LoginForm.jsx";
 import FloatBallOverlay from "./components/FloatBallOverlay.jsx";
 import FloatBallQuickChatOverlay from "./components/FloatBallQuickChatOverlay.jsx";
@@ -1269,15 +1270,43 @@ function App() {
             }
             if (eventPayload.type === "safety_confirmation_required") {
               setStreamStatus("awaiting_safety_confirmation");
-              upsertToolBlock(eventPayload.tool_name, {
-                status: "awaiting_confirmation",
-                arguments: eventPayload.command || eventPayload.arguments || "",
-                review_id: eventPayload.review_id || "",
-                conversation_id: eventPayload.conversation_id || conversationId || "",
-                review: eventPayload.review || {},
-                command: eventPayload.command || "",
-                cwd: eventPayload.cwd || "",
-              });
+              const toolName = eventPayload.tool_name || "";
+              let updated = false;
+              for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
+                const item = localAssistantBlocks[i];
+                if (item.type === "tool" && item.tool_name === toolName && item.status !== "completed") {
+                  const merged = mergeToolBlockResultForSafetyEvent(item.result, eventPayload);
+                  localAssistantBlocks[i] = {
+                    ...item,
+                    status: "awaiting_confirmation",
+                    arguments: eventPayload.command || eventPayload.arguments || item.arguments,
+                    review_id: eventPayload.review_id || "",
+                    conversation_id: eventPayload.conversation_id || conversationId || "",
+                    review: eventPayload.review || {},
+                    command: eventPayload.command || "",
+                    cwd: eventPayload.cwd || item.cwd || "",
+                    ...(merged != null ? { result: merged } : {}),
+                  };
+                  updated = true;
+                  break;
+                }
+              }
+              if (!updated) {
+                const merged = mergeToolBlockResultForSafetyEvent(null, eventPayload);
+                localAssistantBlocks.push({
+                  type: "tool",
+                  tool_name: toolName,
+                  status: "awaiting_confirmation",
+                  arguments: eventPayload.command || eventPayload.arguments || "",
+                  review_id: eventPayload.review_id || "",
+                  conversation_id: eventPayload.conversation_id || conversationId || "",
+                  review: eventPayload.review || {},
+                  command: eventPayload.command || "",
+                  cwd: eventPayload.cwd || "",
+                  result: merged,
+                });
+              }
+              syncBlocks();
             }
             if (eventPayload.type === "tool_result_chunk") {
               const idx = eventPayload.index ?? 0;
@@ -1584,15 +1613,43 @@ function App() {
             }
             if (eventPayload.type === "safety_confirmation_required") {
               setStreamStatus("awaiting_safety_confirmation");
-              upsertToolBlock(eventPayload.tool_name, {
-                status: "awaiting_confirmation",
-                arguments: eventPayload.command || eventPayload.arguments || "",
-                review_id: eventPayload.review_id || "",
-                conversation_id: eventPayload.conversation_id || conversationId || "",
-                review: eventPayload.review || {},
-                command: eventPayload.command || "",
-                cwd: eventPayload.cwd || "",
-              });
+              const toolName = eventPayload.tool_name || "";
+              let updated = false;
+              for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
+                const item = localAssistantBlocks[i];
+                if (item.type === "tool" && item.tool_name === toolName && item.status !== "completed") {
+                  const merged = mergeToolBlockResultForSafetyEvent(item.result, eventPayload);
+                  localAssistantBlocks[i] = {
+                    ...item,
+                    status: "awaiting_confirmation",
+                    arguments: eventPayload.command || eventPayload.arguments || item.arguments,
+                    review_id: eventPayload.review_id || "",
+                    conversation_id: eventPayload.conversation_id || conversationId || "",
+                    review: eventPayload.review || {},
+                    command: eventPayload.command || "",
+                    cwd: eventPayload.cwd || item.cwd || "",
+                    ...(merged != null ? { result: merged } : {}),
+                  };
+                  updated = true;
+                  break;
+                }
+              }
+              if (!updated) {
+                const merged = mergeToolBlockResultForSafetyEvent(null, eventPayload);
+                localAssistantBlocks.push({
+                  type: "tool",
+                  tool_name: toolName,
+                  status: "awaiting_confirmation",
+                  arguments: eventPayload.command || eventPayload.arguments || "",
+                  review_id: eventPayload.review_id || "",
+                  conversation_id: eventPayload.conversation_id || conversationId || "",
+                  review: eventPayload.review || {},
+                  command: eventPayload.command || "",
+                  cwd: eventPayload.cwd || "",
+                  result: merged,
+                });
+              }
+              syncBlocks();
             }
             if (eventPayload.type === "tool_result_chunk") {
               const idx = eventPayload.index ?? 0;

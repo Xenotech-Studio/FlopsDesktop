@@ -1,6 +1,7 @@
 import { mergeDocumentBlocks } from "../flops-chat-ui";
 import { saveDocumentToFlowdoc } from "./flowdocApi.js";
 import { mergeToolResultChunk } from "../flops-chat-ui/utils/toolResultPatch.js";
+import { mergeToolBlockResultForSafetyEvent } from "./mergeToolBlockResultForSafetyEvent.js";
 
 /**
  * 与 FlopsWeb chat_v2 SSE 对齐的助手流：解析事件并维护 localAssistantBlocks / finalText。
@@ -212,15 +213,43 @@ export function createAssistantChatStreamSession({
     }
     if (eventPayload.type === "safety_confirmation_required") {
       setStreamStatus("awaiting_safety_confirmation");
-      upsertToolBlock(eventPayload.tool_name, {
-        status: "awaiting_confirmation",
-        arguments: eventPayload.command || eventPayload.arguments || "",
-        review_id: eventPayload.review_id || "",
-        conversation_id: eventPayload.conversation_id || panelId || "",
-        review: eventPayload.review || {},
-        command: eventPayload.command || "",
-        cwd: eventPayload.cwd || "",
-      });
+      const toolName = eventPayload.tool_name || "";
+      let updated = false;
+      for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
+        const item = localAssistantBlocks[i];
+        if (item.type === "tool" && item.tool_name === toolName && item.status !== "completed") {
+          const merged = mergeToolBlockResultForSafetyEvent(item.result, eventPayload);
+          localAssistantBlocks[i] = {
+            ...item,
+            status: "awaiting_confirmation",
+            arguments: eventPayload.command || eventPayload.arguments || item.arguments,
+            review_id: eventPayload.review_id || "",
+            conversation_id: eventPayload.conversation_id || panelId || "",
+            review: eventPayload.review || {},
+            command: eventPayload.command || "",
+            cwd: eventPayload.cwd || item.cwd || "",
+            ...(merged != null ? { result: merged } : {}),
+          };
+          updated = true;
+          break;
+        }
+      }
+      if (!updated) {
+        const merged = mergeToolBlockResultForSafetyEvent(null, eventPayload);
+        localAssistantBlocks.push({
+          type: "tool",
+          tool_name: toolName,
+          status: "awaiting_confirmation",
+          arguments: eventPayload.command || eventPayload.arguments || "",
+          review_id: eventPayload.review_id || "",
+          conversation_id: eventPayload.conversation_id || panelId || "",
+          review: eventPayload.review || {},
+          command: eventPayload.command || "",
+          cwd: eventPayload.cwd || "",
+          result: merged,
+        });
+      }
+      syncBlocks();
     }
     if (eventPayload.type === "tool_result_chunk") {
       const idx = eventPayload.index ?? 0;
