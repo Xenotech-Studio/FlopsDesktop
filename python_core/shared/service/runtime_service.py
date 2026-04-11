@@ -25,7 +25,6 @@ from ..config import (
     DEFAULT_REMOTE_BASE_URL,
     RuntimeErrorResponse,
     normalize_allowed_commands,
-    normalize_sensitive_rules,
 )
 from ..storage import AppConfigStore, Session, SessionStore
 from ..flops_skill_source import sanitize_skill_source_record
@@ -711,9 +710,6 @@ class RuntimeService:
         if "allowed_commands" in payload:
             next_config["allowed_commands"] = normalize_allowed_commands(payload.get("allowed_commands"))
 
-        if "sensitive_command_rules" in payload:
-            next_config["sensitive_command_rules"] = normalize_sensitive_rules(payload.get("sensitive_command_rules"))
-
         if "allow_paths_outside_workspace" in payload:
             next_config["allow_paths_outside_workspace"] = bool(payload.get("allow_paths_outside_workspace"))
 
@@ -756,29 +752,6 @@ class RuntimeService:
                 return True
         return False
 
-    def _scan_sensitive_command(self, command: str, rules: List[Dict[str, str]]) -> List[Dict[str, str]]:
-        matched: List[Dict[str, str]] = []
-        normalized = (command or "").strip()
-        if not normalized:
-            return matched
-        for rule in rules:
-            pattern = str(rule.get("pattern") or "").strip()
-            if not pattern:
-                continue
-            try:
-                if re.search(pattern, normalized, flags=re.IGNORECASE):
-                    matched.append(
-                        {
-                            "id": str(rule.get("id") or ""),
-                            "label": str(rule.get("label") or ""),
-                            "risk": str(rule.get("risk") or "medium"),
-                            "pattern": pattern,
-                        }
-                    )
-            except re.error:
-                continue
-        return matched
-
     def exec_workspace_command(
         self,
         payload: Dict[str, Any],
@@ -792,7 +765,6 @@ class RuntimeService:
             raise RuntimeErrorResponse(400, "command is required")
         cwd_input = str(payload.get("cwd") or "").strip()
         timeout_seconds = _executor_timeout_seconds(payload.get("timeout_seconds"))
-        double_check_approved = bool(payload.get("__double_check_approved"))
 
         if _windows_command_line_invokes_cmd_exe(command):
             return {
@@ -819,29 +791,7 @@ class RuntimeService:
         if not argv:
             raise RuntimeErrorResponse(400, "command is empty")
         executable = Path(argv[0]).name
-        config = self.config_store.load()
-        # 不做可执行文件白名单拦截：未在敏感规则中提到的指令默认允许执行，安全性由 sensitive_command_rules + AI 复核兜底
         cwd_path = self._resolve_workspace_path(cwd_input)
-        sensitive_rules = normalize_sensitive_rules(config.get("sensitive_command_rules"))
-        matched_rules = self._scan_sensitive_command(command, sensitive_rules)
-        if matched_rules and not double_check_approved:
-            has_high_risk = any(str(item.get("risk")) == "high" for item in matched_rules)
-            decision = "need_confirm_after_warning" if has_high_risk else "need_confirm"
-            advice = (
-                "High-risk command detected. Verify target scope before approving execution."
-                if has_high_risk
-                else "Potentially destructive command detected. Confirm intent before execution."
-            )
-            return {
-                "ok": False,
-                "requires_double_check": True,
-                "decision": decision,
-                "reason": "Local executor policy requires cloud review before running this sensitive command.",
-                "advice": advice,
-                "command": command,
-                "cwd": str(cwd_path),
-                "matched_rules": matched_rules,
-            }
         proc: Optional[subprocess.Popen] = None
         result_holder: Dict[str, str] = {}
         start_time = time.time()

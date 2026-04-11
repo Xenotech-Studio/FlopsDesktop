@@ -13,10 +13,8 @@ from typing import Any, Dict, Optional
 
 from ..config import (
     DEFAULT_ALLOWED_COMMANDS,
-    DEFAULT_SENSITIVE_COMMAND_RULES,
     DEFAULT_WORKSPACE_ROOT,
     normalize_allowed_commands,
-    normalize_sensitive_rules,
     normalize_workspace_root_for_platform,
 )
 
@@ -82,7 +80,6 @@ class AppConfigStore:
                     "device_id": f"dev_{uuid.uuid4().hex}",
                     "device_name": f"{platform.system()}-{socket.gethostname()}",
                     "allowed_commands": list(DEFAULT_ALLOWED_COMMANDS),
-                    "sensitive_command_rules": [dict(item) for item in DEFAULT_SENSITIVE_COMMAND_RULES],
                 }
                 self._file.parent.mkdir(parents=True, exist_ok=True)
                 self._file.write_text(json.dumps(payload, ensure_ascii=True, indent=2), encoding="utf-8")
@@ -93,7 +90,6 @@ class AppConfigStore:
             device_id = str(payload.get("device_id") or "")
             device_name = str(payload.get("device_name") or f"{platform.system()}-{socket.gethostname()}")
             allowed_commands = normalize_allowed_commands(payload.get("allowed_commands"))
-            sensitive_command_rules = normalize_sensitive_rules(payload.get("sensitive_command_rules"))
             if not device_id:
                 device_id = f"dev_{uuid.uuid4().hex}"
                 payload["device_id"] = device_id
@@ -101,7 +97,7 @@ class AppConfigStore:
                 payload["workspace_root"] = workspace_root
                 payload["allow_paths_outside_workspace"] = allow_paths_outside_workspace
                 payload["allowed_commands"] = allowed_commands
-                payload["sensitive_command_rules"] = sensitive_command_rules
+                payload.pop("sensitive_command_rules", None)
                 self._file.write_text(json.dumps(payload, ensure_ascii=True, indent=2), encoding="utf-8")
             return {
                 "workspace_root": workspace_root,
@@ -109,7 +105,6 @@ class AppConfigStore:
                 "device_id": device_id,
                 "device_name": device_name,
                 "allowed_commands": allowed_commands,
-                "sensitive_command_rules": sensitive_command_rules,
             }
 
     def save(self, config_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -125,9 +120,6 @@ class AppConfigStore:
             "device_name": str(config_data.get("device_name") or current.get("device_name")),
             "allowed_commands": normalize_allowed_commands(
                 config_data.get("allowed_commands", current.get("allowed_commands"))
-            ),
-            "sensitive_command_rules": normalize_sensitive_rules(
-                config_data.get("sensitive_command_rules", current.get("sensitive_command_rules"))
             ),
         }
         with self._lock:
