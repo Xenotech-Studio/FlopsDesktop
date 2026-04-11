@@ -1,6 +1,6 @@
-"""Constants and config normalization. Shared by client and executor."""
+"""默认配置与归一化（`defaults.py`）。供 client 与 executor 共用。"""
 
-from .constants import (
+from .defaults import (
     CONFIG_FILE,
     DEFAULT_ALLOWED_COMMANDS,
     DEFAULT_REMOTE_BASE_URL,

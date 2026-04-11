@@ -212,6 +212,14 @@ def _compact_tool_line(tool_name: str, d: Dict[str, Any]) -> Optional[str]:
             return None
         extra = f" · cwd {_trunc_cli(cwd, 40)}" if cwd else ""
         return _trunc_cli(f"$ {cmd}{extra}", 120)
+    if n == "local_delete":
+        p = str(d.get("path") or d.get("file_path") or "").strip()
+        ds = str(d.get("description") or "").strip()
+        if p and ds:
+            return _trunc_cli(f"删除 {_trunc_cli(p, 56)} · {ds}", 120)
+        return f"删除 {_trunc_cli(p, 88)}" if p else None
+    if n == "local_powershell_help":
+        return "PowerShell 语法参考"
     if n == "local_write_file":
         path = str(d.get("path") or d.get("file_path") or "").strip()
         return f"写入 {_trunc_cli(path, 88)}" if path else None

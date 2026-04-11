@@ -41,11 +41,23 @@ from ...executor import run_summary
 from ...executor.remote import ExecutorRemote
 from ...executor.shell_runner import run_via_user_shell
 from ..skill_invoke_prepare import normalize_skill_tool_package_paths, parse_skill_md_frontmatter
+from ..powershell_help_reference import build_local_powershell_help_result
 
 # 与 Flops server.py 本地工具超时策略一致：不在此使用 120/300 等短 fallback；缺省按一天，硬上限一天。
 _TOOL_TIMEOUT_CAP_SEC = 86400
 _SKILL_ZIP_MAX_BYTES = 50 * 1024 * 1024
 _SKILL_INVOKE_MAX_BODY_CHARS = 120_000
+
+# Windows：执行端把整段命令写入 .ps1 后用 PowerShell -File 执行；嵌套 `cmd /c` 极易引号错位导致灾难性路径解析。
+_CMD_EXE_SWITCH_RE = re.compile(r"(?i)\bcmd(?:\.exe)?\s+/[ck]\b")
+# local_delete 预检：避免单次统计拖太久。
+_DELETE_PREFLIGHT_MAX_FILES = 300_000
+
+
+def _windows_command_line_invokes_cmd_exe(command: str) -> bool:
+    if sys.platform != "win32":
+        return False
+    return bool(_CMD_EXE_SWITCH_RE.search(command or ""))
 
 
 def _powershell_single_quoted_literal(s: str) -> str:
@@ -603,6 +615,7 @@ class RuntimeService:
             "executor.files.list",
             "executor.files.read",
             "executor.files.write",
+            "executor.files.delete",
             "executor.project.run_summary",
             "executor.skills.install",
         ]
@@ -769,6 +782,24 @@ class RuntimeService:
         timeout_seconds = _executor_timeout_seconds(payload.get("timeout_seconds"))
         double_check_approved = bool(payload.get("__double_check_approved"))
 
+        if _windows_command_line_invokes_cmd_exe(command):
+            return {
+                "ok": False,
+                "success": False,
+                "error": (
+                    "Windows 执行端禁止通过 cmd.exe（如 cmd /c、cmd /k）执行命令："
+                    "本机实际由 PowerShell 脚本承载，cmd 式引号/转义与 PowerShell 规则冲突，曾导致路径解析错误等严重事故。"
+                    "请改写为纯 PowerShell 语句（勿再包一层 cmd）；删除文件或目录请优先使用 local_delete 工具。"
+                ),
+                "blocked_reason": "windows_cmd_invocation_not_allowed",
+                "policy_hint": (
+                    "示例：用 `Remove-Item -LiteralPath 'D:\\path\\dir' -Recurse -Force` 代替 `cmd /c rmdir /s /q ...`；"
+                    "路径用单引号 LiteralPath，避免在双引号里使用 `\\\"`。"
+                ),
+                "command": command,
+                "cwd": cwd_input.strip() or str(self._workspace_root()),
+            }
+
         try:
             argv = shlex.split(command)
         except ValueError as exc:
@@ -902,6 +933,145 @@ class RuntimeService:
             "stderr": (stderr_str or "")[-12000:],
             "executor_timeout_seconds": int(timeout_seconds),
             "executor_elapsed_seconds": elapsed_final,
+        }
+
+    def _preflight_delete_stats(self, target: Path) -> Dict[str, Any]:
+        """删除前统计：体积、文件数等；超大目录在文件数上限处截断并标记 truncated。"""
+        try:
+            resolved = target.resolve()
+        except OSError:
+            resolved = target
+        if resolved.is_file() or (resolved.is_symlink() and not resolved.is_dir()):
+            try:
+                sz = int(resolved.stat().st_size)
+            except OSError:
+                sz = 0
+            return {
+                "kind": "file",
+                "path": str(resolved),
+                "file_count": 1,
+                "dir_count": 0,
+                "total_bytes": sz,
+                "truncated": False,
+            }
+        if not resolved.is_dir():
+            return {
+                "kind": "other",
+                "path": str(resolved),
+                "file_count": 0,
+                "dir_count": 0,
+                "total_bytes": 0,
+                "truncated": False,
+            }
+        fc = 0
+        dc = 0
+        total = 0
+        truncated = False
+        for root, dirs, files in os.walk(resolved, topdown=True, followlinks=False):
+            dc += len(dirs)
+            for name in files:
+                fp = Path(root) / name
+                try:
+                    total += int(fp.stat().st_size)
+                except OSError:
+                    pass
+                fc += 1
+                if fc >= _DELETE_PREFLIGHT_MAX_FILES:
+                    truncated = True
+                    dirs[:] = []
+                    break
+            if truncated:
+                break
+        return {
+            "kind": "directory",
+            "path": str(resolved),
+            "file_count": fc,
+            "dir_count": dc,
+            "total_bytes": total,
+            "truncated": truncated,
+            "max_files_scanned": _DELETE_PREFLIGHT_MAX_FILES,
+        }
+
+    def delete_workspace_path(
+        self,
+        payload: Dict[str, Any],
+        stream_sender: Optional[Any] = None,
+        task_id: Optional[str] = None,
+        meta_sender: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """删除工作区内文件或目录；首次调用仅做预检并触发云端复核，复核通过后带 __double_check_approved 再执行。"""
+        _ = stream_sender, task_id, meta_sender
+        path_input = str(payload.get("path") or payload.get("file_path") or "").strip()
+        description = str(payload.get("description") or "").strip()
+        double_check_approved = bool(payload.get("__double_check_approved"))
+
+        if not path_input:
+            raise RuntimeErrorResponse(400, "path or file_path is required")
+
+        workspace_root = self._workspace_root()
+        target = self._resolve_workspace_path(path_input).resolve()
+
+        if not target.exists():
+            return {
+                "ok": False,
+                "success": False,
+                "error": "Path does not exist",
+                "path": str(target),
+            }
+
+        wsr = workspace_root.resolve()
+        if wsr == target:
+            return {
+                "ok": False,
+                "success": False,
+                "error": "Refusing to delete workspace root directory",
+                "path": str(target),
+            }
+
+        preflight = self._preflight_delete_stats(target)
+
+        if not double_check_approved:
+            return {
+                "ok": False,
+                "requires_double_check": True,
+                "decision": "need_confirm_after_warning",
+                "reason": (
+                    "Deleting files or directories is irreversible; "
+                    "a cloud safety review is required before execution."
+                ),
+                "advice": (
+                    "Use local_delete for workspace removals instead of shell delete commands. "
+                    "Review preflight_stats (size/file_count) against the user request."
+                ),
+                "command": f"local_delete: {target}",
+                "delete_target": str(target),
+                "description": description,
+                "preflight_stats": preflight,
+                "cwd": str(wsr),
+                "matched_rules": [
+                    {
+                        "id": "local_delete_tool",
+                        "label": "Workspace delete (local_delete)",
+                        "pattern": "",
+                        "risk": "high",
+                    }
+                ],
+            }
+
+        try:
+            if target.is_dir():
+                shutil.rmtree(target)
+            else:
+                target.unlink()
+        except OSError as exc:
+            return {"ok": False, "success": False, "error": str(exc), "path": str(target)}
+
+        return {
+            "ok": True,
+            "success": True,
+            "deleted": str(target),
+            "preflight_stats": preflight,
+            "message": "Deleted.",
         }
 
     def list_workspace_files(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -1682,6 +1852,17 @@ class RuntimeService:
                 task_id=tid,
                 meta_sender=meta_sender,
             )
+        if tool_name == "local_delete":
+            tid = (task or {}).get("task_id") if isinstance(task, dict) else None
+            return self.delete_workspace_path(
+                arguments,
+                stream_sender=stream_sender,
+                task_id=tid,
+                meta_sender=meta_sender,
+            )
+        if tool_name == "local_powershell_help":
+            _ = stream_sender, meta_sender, task, arguments
+            return build_local_powershell_help_result()
         if tool_name == "local_list_files":
             return self.list_workspace_files(arguments)
         if tool_name == "local_read_file":
@@ -1733,6 +1914,7 @@ class RuntimeService:
             "executor.files.list",
             "executor.files.read",
             "executor.files.write",
+            "executor.files.delete",
             "executor.project.run_summary",
             "executor.skills.install",
             "executor.skills.invoke",

@@ -1,4 +1,4 @@
-"""Constants and config normalization for Flops Desktop runtime."""
+"""执行端默认配置：工作区路径、允许命令列表、敏感命令规则及归一化函数。"""
 
 from __future__ import annotations
 
@@ -23,6 +23,9 @@ DEFAULT_ALLOWED_COMMANDS = [
 DEFAULT_SENSITIVE_COMMAND_RULES = [
     {"id": "rm_delete", "pattern": r"\brm\b", "label": "Delete files (rm)", "risk": "high"},
     {"id": "rmdir_delete", "pattern": r"\brmdir\b", "label": "Delete directories (rmdir)", "risk": "high"},
+    {"id": "win_cmd_rd", "pattern": r"\brd\b", "label": "Windows CMD remove directory (rd)", "risk": "high"},
+    {"id": "win_cmd_del", "pattern": r"\b(del|erase)\b", "label": "Windows CMD delete (del/erase)", "risk": "high"},
+    {"id": "ps_remove_item", "pattern": r"\bRemove-Item\b", "label": "PowerShell Remove-Item", "risk": "high"},
     {"id": "move_overwrite", "pattern": r"\bmv\b", "label": "Move or overwrite files (mv)", "risk": "medium"},
     {"id": "chmod_perm", "pattern": r"\bchmod\b", "label": "Change permissions (chmod)", "risk": "medium"},
     {"id": "chown_owner", "pattern": r"\bchown\b", "label": "Change ownership (chown)", "risk": "medium"},
