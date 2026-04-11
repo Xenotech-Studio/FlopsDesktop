@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.0.18",
+    "date": "2026-04-11",
+    "changes": [
+      "紧急更新 Core 0.1.9：windows端的高危指令拦截表更新",
+      "windows上强制使用powershell, 以及对此的若干优化"
+    ]
+  },
+  {
     "version": "0.0.17",
     "date": "2026-04-09",
     "changes": [

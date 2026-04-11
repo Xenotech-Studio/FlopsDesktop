@@ -52,6 +52,18 @@ _SKILL_INVOKE_MAX_BODY_CHARS = 120_000
 _CMD_EXE_SWITCH_RE = re.compile(r"(?i)\bcmd(?:\.exe)?\s+/[ck]\b")
 # local_delete 预检：避免单次统计拖太久。
 _DELETE_PREFLIGHT_MAX_FILES = 300_000
+# 预检遍历大目录时，每隔若干文件推送一次 meta，便于桌面端显示进度。
+_DELETE_PREFLIGHT_META_EVERY_FILES = 5000
+
+
+def _safe_local_tool_meta_send(meta_sender: Optional[Any], payload: Dict[str, Any]) -> None:
+    """经 Executor WS stream_meta 上传到 Flops，再进入聊天 SSE tool_result_chunk.set。"""
+    if not meta_sender or not isinstance(payload, dict) or not payload:
+        return
+    try:
+        meta_sender(dict(payload))
+    except Exception:
+        pass
 
 
 def _windows_command_line_invokes_cmd_exe(command: str) -> bool:
@@ -935,7 +947,9 @@ class RuntimeService:
             "executor_elapsed_seconds": elapsed_final,
         }
 
-    def _preflight_delete_stats(self, target: Path) -> Dict[str, Any]:
+    def _preflight_delete_stats(
+        self, target: Path, meta_sender: Optional[Any] = None
+    ) -> Dict[str, Any]:
         """删除前统计：体积、文件数等；超大目录在文件数上限处截断并标记 truncated。"""
         try:
             resolved = target.resolve()
@@ -976,6 +990,15 @@ class RuntimeService:
                 except OSError:
                     pass
                 fc += 1
+                if meta_sender and fc % _DELETE_PREFLIGHT_META_EVERY_FILES == 0:
+                    _safe_local_tool_meta_send(
+                        meta_sender,
+                        {
+                            "executor_delete_phase": "preflight",
+                            "executor_delete_status_zh": "信息收集中…",
+                            "executor_delete_preflight_files_scanned": fc,
+                        },
+                    )
                 if fc >= _DELETE_PREFLIGHT_MAX_FILES:
                     truncated = True
                     dirs[:] = []
@@ -1000,7 +1023,7 @@ class RuntimeService:
         meta_sender: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """删除工作区内文件或目录；首次调用仅做预检并触发云端复核，复核通过后带 __double_check_approved 再执行。"""
-        _ = stream_sender, task_id, meta_sender
+        _ = stream_sender, task_id
         path_input = str(payload.get("path") or payload.get("file_path") or "").strip()
         description = str(payload.get("description") or "").strip()
         double_check_approved = bool(payload.get("__double_check_approved"))
@@ -1028,7 +1051,18 @@ class RuntimeService:
                 "path": str(target),
             }
 
-        preflight = self._preflight_delete_stats(target)
+        if meta_sender and not double_check_approved:
+            _safe_local_tool_meta_send(
+                meta_sender,
+                {
+                    "executor_delete_phase": "preflight",
+                    "executor_delete_status_zh": "信息收集中…",
+                },
+            )
+
+        preflight = self._preflight_delete_stats(
+            target, meta_sender=meta_sender if not double_check_approved else None
+        )
 
         if not double_check_approved:
             return {
@@ -1057,6 +1091,15 @@ class RuntimeService:
                     }
                 ],
             }
+
+        if meta_sender:
+            _safe_local_tool_meta_send(
+                meta_sender,
+                {
+                    "executor_delete_phase": "deleting",
+                    "executor_delete_status_zh": "正在删除…",
+                },
+            )
 
         try:
             if target.is_dir():
