@@ -41,7 +41,8 @@ function arePropsEqual(prev, next) {
     prev.fileCardScrollRefs === next.fileCardScrollRefs &&
     prev.submittingSafetyReviewId === next.submittingSafetyReviewId &&
     prev.requestRegenerate === next.requestRegenerate &&
-    prev.requestSafetyDecision === next.requestSafetyDecision
+    prev.requestSafetyDecision === next.requestSafetyDecision &&
+    prev.onActivateCowriterFromDoc === next.onActivateCowriterFromDoc
   );
 }
 
@@ -73,6 +74,7 @@ function ChatConversationMessagesInner({
   submittingSafetyReviewId,
   requestRegenerate,
   requestSafetyDecision,
+  onActivateCowriterFromDoc,
 }) {
   const streamBlocksForLoadingBubble = useMemo(() => {
     if (streamBlocksForUi.length > 0) return streamBlocksForUi;
@@ -140,6 +142,7 @@ function ChatConversationMessagesInner({
           fileCardScrollRefs={fileCardScrollRefs}
           onSafetyDecision={requestSafetyDecision}
           submittingSafetyReviewId={submittingSafetyReviewId}
+          onActivateCowriterFromDoc={onActivateCowriterFromDoc}
         />
       );
     }

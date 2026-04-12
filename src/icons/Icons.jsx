@@ -17,6 +17,8 @@ import {
   ListOrdered as LucideListOrdered,
   List as LucideList,
   GripVertical as LucideGripVertical,
+  ChevronRight as LucideChevronRight,
+  Trash2 as LucideTrash2,
 } from 'lucide-react'
 
 const withProps = (Icon, defaultSize = 14) =>
@@ -36,3 +38,5 @@ export const Image = withProps(LucideImage)
 export const ListOrdered = withProps(LucideListOrdered)
 export const List = withProps(LucideList)
 export const GripVertical = withProps(LucideGripVertical)
+export const ChevronRight = withProps(LucideChevronRight)
+export const Trash2 = withProps(LucideTrash2)

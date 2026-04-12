@@ -1,4 +1,4 @@
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   mergeDocumentBlocks,
   UsageHoverTooltip,
@@ -23,6 +23,16 @@ import {
 import { withTimeout, streamChatMessage, streamChatV2SubscribeLoop } from "../lib/streamChat.js";
 import { createAssistantChatStreamSession } from "../lib/createAssistantChatStreamSession.js";
 import { useComposerStackedLayout } from "../utils/useComposerStackedLayout.js";
+import CowriterDocPane from "./CowriterDocPane.jsx";
+import {
+  readChatLayoutMap,
+  persistChatLayoutEntry,
+  normalizeCowriterLayoutFromSaved,
+  defaultCowriterPaneWidthPx,
+  clampCowriterPaneWidthPx,
+  effectiveCowriterPaneWidthPx,
+} from "../lib/cowriterLayoutStorage.js";
+import { setFlowdocRemoteBase } from "../apis/file_to_url.js";
 
 function isConversationNotFoundError(e) {
   const m = String(e?.message || e || "").toLowerCase();
@@ -49,6 +59,7 @@ function scrollChatToContextCompressCentered(scrollRootRef) {
 function ChatConversationPanel({
   panelId,
   isActive,
+  /** 登录会话：CoWriter 直连远端 FlowDoc 所需 */
   session,
   coreApi,
   onConversationMetaUpdate,
@@ -102,6 +113,267 @@ function ChatConversationPanel({
   const fileCardScrollRefs = useRef({});
   const loadedRef = useRef(false);
   const chatAreaRef = useRef(null);
+
+  const getAuthHeaders = useCallback(() => {
+    const tok = String(session?.access_token || "").trim();
+    const dev = String(session?.device_id || "").trim();
+    const h = {};
+    if (tok) h.Authorization = `Bearer ${tok}`;
+    if (dev) h["X-Flops-Device-Id"] = dev;
+    return h;
+  }, [session]);
+
+  const [chatLayoutMode, setChatLayoutMode] = useState("default");
+  const [cowriterOpenDocIds, setCowriterOpenDocIds] = useState([]);
+  const [cowriterActiveDocId, setCowriterActiveDocId] = useState(null);
+  const cowriterLayoutHydratingRef = useRef(false);
+  const [cowriterPaneWidth, setCowriterPaneWidth] = useState(() =>
+    clampCowriterPaneWidthPx(defaultCowriterPaneWidthPx()),
+  );
+  const [cowriterPaneResizing, setCowriterPaneResizing] = useState(false);
+  const cowriterPaneResizingRef = useRef(false);
+  const cowriterPaneResizeStartX = useRef(0);
+  const cowriterPaneResizeStartWidth = useRef(0);
+  const cowriterPaneWidthRef = useRef(cowriterPaneWidth);
+  /** `.chat-body` 行宽（文档壳 + 聊天列），用于文档有效宽度与拖拽钳制 */
+  const chatBodyRef = useRef(null);
+  const [chatBodyRowWidthPx, setChatBodyRowWidthPx] = useState(0);
+  const chatBodyRowWidthRef = useRef(0);
+  /** 不缓存拖拽宽度：每次从「非 CoWriter」进入 CoWriter 时用当前默认公式 */
+  const cowriterWasVisibleRef = useRef(false);
+  /** 用户拖过文档区分隔条后为 true；为 false 时行宽变化会按默认比例重算宽度（解决欢迎页小窗→ensureCowriterLayoutSize 放大后文档仍过窄） */
+  const cowriterPaneUserDraggedRef = useRef(false);
+  /** 供异步 IPC / resize 回调判断当前是否仍处于 CoWriter（避免闭包过期） */
+  const cowriterLayoutSyncRef = useRef(false);
+
+  useEffect(() => {
+    cowriterPaneWidthRef.current = cowriterPaneWidth;
+  }, [cowriterPaneWidth]);
+
+  useEffect(() => {
+    chatBodyRowWidthRef.current = chatBodyRowWidthPx;
+  }, [chatBodyRowWidthPx]);
+
+  useEffect(() => {
+    cowriterPaneResizingRef.current = cowriterPaneResizing;
+  }, [cowriterPaneResizing]);
+
+  useEffect(() => {
+    cowriterWasVisibleRef.current = false;
+  }, [panelId]);
+
+  useEffect(() => {
+    cowriterLayoutSyncRef.current =
+      chatLayoutMode === "cowriter" &&
+      cowriterOpenDocIds.length > 0 &&
+      !conversationDeleted;
+  }, [chatLayoutMode, cowriterOpenDocIds.length, conversationDeleted]);
+
+  useEffect(() => {
+    const vis =
+      chatLayoutMode === "cowriter" &&
+      cowriterOpenDocIds.length > 0 &&
+      !conversationDeleted;
+    if (vis && !cowriterWasVisibleRef.current) {
+      cowriterPaneUserDraggedRef.current = false;
+      const row = chatBodyRowWidthRef.current > 0 ? chatBodyRowWidthRef.current : undefined;
+      setCowriterPaneWidth(clampCowriterPaneWidthPx(defaultCowriterPaneWidthPx(), row));
+    }
+    cowriterWasVisibleRef.current = vis;
+  }, [chatLayoutMode, cowriterOpenDocIds.length, conversationDeleted]);
+
+  /**
+   * 未手动拖过分栏时：`.chat-body` 行宽变化则按当前窗口默认比例重算文档宽度。
+   * 避免先在小窗（欢迎页）算死窄宽度，随后主进程放大窗口后文档仍保持旧值。
+   */
+  useEffect(() => {
+    if (!isActive) return;
+    if (!cowriterLayoutSyncRef.current || cowriterPaneUserDraggedRef.current) return;
+    if (cowriterPaneResizingRef.current) return;
+    if (chatBodyRowWidthPx <= 0) return;
+    setCowriterPaneWidth(clampCowriterPaneWidthPx(defaultCowriterPaneWidthPx(), chatBodyRowWidthPx));
+  }, [chatBodyRowWidthPx, isActive]);
+
+  /** 测量 `.chat-body` 行宽 */
+  useLayoutEffect(() => {
+    const el = chatBodyRef.current;
+    if (!el) return;
+    const w = Math.round(el.getBoundingClientRect().width);
+    if (w > 0) setChatBodyRowWidthPx(w);
+  }, [panelId, isActive]);
+
+  useEffect(() => {
+    const el = chatBodyRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver((entries) => {
+      const cr = entries[0]?.contentRect?.width;
+      if (typeof cr === "number" && Number.isFinite(cr)) {
+        setChatBodyRowWidthPx(Math.round(cr));
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [panelId, isActive]);
+
+  useEffect(() => {
+    if (!cowriterPaneResizing) return;
+
+    const handleMouseMove = (e) => {
+      const deltaX = e.clientX - cowriterPaneResizeStartX.current;
+      const row = chatBodyRowWidthRef.current;
+      const next = clampCowriterPaneWidthPx(
+        cowriterPaneResizeStartWidth.current + deltaX,
+        row > 0 ? row : undefined,
+      );
+      setCowriterPaneWidth(next);
+    };
+
+    const handleMouseUp = () => {
+      cowriterPaneUserDraggedRef.current = true;
+      setCowriterPaneResizing(false);
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+    };
+
+    document.addEventListener("mousemove", handleMouseMove);
+    document.addEventListener("mouseup", handleMouseUp);
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "col-resize";
+
+    return () => {
+      document.removeEventListener("mousemove", handleMouseMove);
+      document.removeEventListener("mouseup", handleMouseUp);
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+    };
+  }, [cowriterPaneResizing]);
+
+  const onCowriterPaneResizeStart = useCallback((e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    cowriterPaneResizeStartX.current = e.clientX;
+    cowriterPaneResizeStartWidth.current = cowriterPaneWidthRef.current;
+    setCowriterPaneResizing(true);
+  }, []);
+
+  useEffect(() => {
+    const cid = String(panelId || "").trim();
+    if (!cid) {
+      cowriterLayoutHydratingRef.current = false;
+      setChatLayoutMode("default");
+      setCowriterOpenDocIds([]);
+      setCowriterActiveDocId(null);
+      return;
+    }
+    cowriterLayoutHydratingRef.current = true;
+    const saved = readChatLayoutMap()[cid];
+    const norm = normalizeCowriterLayoutFromSaved(saved);
+    if (norm) {
+      setChatLayoutMode("cowriter");
+      setCowriterOpenDocIds(norm.ids);
+      setCowriterActiveDocId(norm.active);
+    } else {
+      setChatLayoutMode("default");
+      setCowriterOpenDocIds([]);
+      setCowriterActiveDocId(null);
+    }
+  }, [panelId]);
+
+  useEffect(() => {
+    const cid = String(panelId || "").trim();
+    if (!cid) return;
+    if (cowriterLayoutHydratingRef.current) {
+      cowriterLayoutHydratingRef.current = false;
+      return;
+    }
+    if (
+      chatLayoutMode === "cowriter" &&
+      cowriterOpenDocIds.length > 0 &&
+      cowriterActiveDocId &&
+      cowriterOpenDocIds.includes(cowriterActiveDocId)
+    ) {
+      persistChatLayoutEntry(cid, {
+        layoutMode: "cowriter",
+        cowriterDocIds: cowriterOpenDocIds,
+        cowriterActiveDocId: cowriterActiveDocId,
+        cowriterDocId: cowriterActiveDocId,
+      });
+    } else if (chatLayoutMode === "default") {
+      persistChatLayoutEntry(cid, {
+        layoutMode: "default",
+        cowriterDocIds: [],
+        cowriterActiveDocId: null,
+        cowriterDocId: null,
+      });
+    }
+  }, [chatLayoutMode, cowriterOpenDocIds, cowriterActiveDocId, panelId]);
+
+  useEffect(() => {
+    if (
+      chatLayoutMode !== "cowriter" ||
+      cowriterOpenDocIds.length === 0 ||
+      (cowriterActiveDocId && cowriterOpenDocIds.includes(cowriterActiveDocId))
+    ) {
+      return;
+    }
+    setCowriterActiveDocId(cowriterOpenDocIds[0]);
+  }, [chatLayoutMode, cowriterOpenDocIds, cowriterActiveDocId]);
+
+  const onActivateCowriterFromDoc = useCallback((docId) => {
+    const d = String(docId || "").trim();
+    if (!d) return;
+    setChatLayoutMode("cowriter");
+    setCowriterOpenDocIds((prev) => (prev.includes(d) ? prev : [...prev, d]));
+    setCowriterActiveDocId(d);
+  }, []);
+
+  const removeCowriterDoc = useCallback((docId) => {
+    const id = String(docId || "").trim();
+    if (!id) return;
+    setCowriterOpenDocIds((prev) => {
+      const next = prev.filter((x) => x !== id);
+      if (next.length === 0) {
+        setChatLayoutMode("default");
+        setCowriterActiveDocId(null);
+      } else {
+        setCowriterActiveDocId((cur) => (cur === id ? next[0] : cur));
+      }
+      return next;
+    });
+  }, []);
+
+  const exitCowriterLayout = useCallback(() => {
+    setChatLayoutMode("default");
+    setCowriterOpenDocIds([]);
+    setCowriterActiveDocId(null);
+  }, []);
+
+  useEffect(() => {
+    setFlowdocRemoteBase(session?.server_base_url || "");
+  }, [session?.server_base_url]);
+
+  useEffect(() => {
+    if (
+      !isActive ||
+      chatLayoutMode !== "cowriter" ||
+      cowriterOpenDocIds.length === 0 ||
+      conversationDeleted
+    ) {
+      return;
+    }
+    const api = typeof window !== "undefined" ? window.flopsCore : null;
+    if (!api || typeof api.ensureCowriterLayoutSize !== "function") {
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      await api.ensureCowriterLayoutSize();
+      if (cancelled) return;
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isActive, chatLayoutMode, cowriterOpenDocIds.length, conversationDeleted, panelId]);
 
   const mergeUsageFromStreamEvent = useCallback((ev) => {
     if (!ev || typeof ev !== "object") return;
@@ -783,8 +1055,51 @@ function ChatConversationPanel({
     [coreApi, panelId],
   );
 
+  const cowriterVisible =
+    chatLayoutMode === "cowriter" &&
+    cowriterOpenDocIds.length > 0 &&
+    !conversationDeleted &&
+    String(session?.access_token || "").trim().length > 0 &&
+    String(session?.server_base_url || "").trim().length > 0;
+
+  const cowriterPaneEffectiveWidthPx = useMemo(() => {
+    if (!cowriterVisible) return cowriterPaneWidth;
+    const row = chatBodyRowWidthPx;
+    return effectiveCowriterPaneWidthPx(cowriterPaneWidth, row);
+  }, [cowriterVisible, cowriterPaneWidth, chatBodyRowWidthPx]);
+
   return (
-    <>
+    <FlowDocItemMetaProvider conversationId={panelId} fetchItemName={fetchFlowDocItemName}>
+    <div ref={chatBodyRef} className={`chat-body${cowriterVisible ? " chat-body--cowriter" : ""}`}>
+      {cowriterVisible ? (
+        <div
+          className={`cowriter-doc-pane-shell${
+            cowriterPaneResizing ? " cowriter-doc-pane-shell--resizing" : ""
+          }`}
+          style={{ width: `${cowriterPaneEffectiveWidthPx}px` }}
+        >
+          <CowriterDocPane
+            openDocIds={cowriterOpenDocIds}
+            activeDocId={cowriterActiveDocId}
+            conversationId={panelId}
+            serverBaseUrl={session?.server_base_url || ""}
+            getAuthHeaders={getAuthHeaders}
+            token={session?.access_token || ""}
+            onSelectDoc={setCowriterActiveDocId}
+            onCloseDoc={removeCowriterDoc}
+            onClosePane={exitCowriterLayout}
+          />
+          <div
+            className="cowriter-doc-pane-resize-handle"
+            onMouseDown={onCowriterPaneResizeStart}
+            title="拖拽调整文档区宽度"
+            role="separator"
+            aria-orientation="vertical"
+            aria-valuenow={cowriterPaneEffectiveWidthPx}
+          />
+        </div>
+      ) : null}
+      <div className="chat-body-main">
       <div
         className={`chat-area${conversationDeleted ? " chat-area--conversation-deleted" : ""}`}
       >
@@ -793,7 +1108,6 @@ function ChatConversationPanel({
           className={`chat-area-scroll${conversationDeleted ? " chat-area-scroll--conversation-deleted" : ""}`}
         >
           <div className="chat-area-scroll-inner">
-          <FlowDocItemMetaProvider conversationId={panelId} fetchItemName={fetchFlowDocItemName}>
             <ChatConversationMessages
               chatBottomRef={chatBottomRef}
               conversationDeleted={conversationDeleted}
@@ -822,126 +1136,139 @@ function ChatConversationPanel({
               submittingSafetyReviewId={submittingSafetyReviewId}
               requestRegenerate={requestRegenerate}
               requestSafetyDecision={requestSafetyDecision}
+              onActivateCowriterFromDoc={onActivateCowriterFromDoc}
             />
-          </FlowDocItemMetaProvider>
           </div>
         </div>
       </div>
 
-      {!conversationDeleted && pendingAttachments.length > 0 ? (
-        <div className="attachment-row">
-          {pendingAttachments.map((file, index) => (
-            <span key={`${file.name}-${index}`} className="attachment-chip">
-              {file.name}
-              <button
-                type="button"
-                onClick={() => handleRemoveAttachment(index)}
-                className="attachment-chip-remove"
-                aria-label={`移除 ${file.name}`}
-              >
-                ×
-              </button>
-            </span>
-          ))}
-        </div>
-      ) : null}
-
       {!conversationDeleted ? (
-        <div className="composer-stack">
-          <form onSubmit={handleSendMessage} className="composer">
-            <div className={`composer-pill${composerStacked ? " composer-pill--stacked" : ""}`}>
-              <input
-                ref={attachmentInputRef}
-                type="file"
-                multiple
-                className="hidden-file-input"
-                onChange={handleAttachmentSelected}
-              />
-              <button type="button" onClick={handlePickAttachments} className="attach-button" aria-label="Attach">
-                <svg viewBox="0 0 24 24" fill="none" className="attach-icon" aria-hidden="true">
-                  <path d="M12 5V19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-                  <path d="M5 12H19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-                </svg>
-              </button>
-              <textarea
-                ref={messageTextareaRef}
-                className="composer-field"
-                rows={1}
-                value={messageInput}
-                onChange={(e) => setMessageInput(e.target.value)}
-                onKeyDown={handleComposerKeyDown}
-                placeholder="Type a message"
-                disabled={bootLoading}
-                autoComplete="off"
-                spellCheck
-              />
-              <button
-                type={loading ? "button" : "submit"}
-                onClick={loading ? handleStopCurrentRun : undefined}
-                disabled={loading ? false : !canSend}
-                className={`send-button${loading ? " is-stop" : ""}`}
-                aria-label={loading ? "Stop" : "Send"}
-              >
-                {loading ? "■" : "↑"}
-              </button>
-            </div>
-          </form>
-          {isActive ||
-          (showTokenUsageInChat && usageStats && panelId && !bootLoading) ? (
-            <div className="composer-model-usage-row">
-              {isActive ? (
-                <div className="composer-model-agent-inline">
-                  <ModelPicker
-                    menuRef={modelMenuRef}
-                    isOpen={modelMenuOpen}
-                    onOpenChange={setModelMenuOpen}
-                    selectedModel={selectedModel}
-                    selectedModelLabel={selectedModelLabel}
-                    options={effectiveModelOptions}
-                    modelPriceReference={modelPriceReference}
-                    showModelPriceInDropdown={showModelPriceInDropdown}
-                    onSelect={handleSelectModel}
-                  />
-                  <AgentPicker
-                    menuRef={agentMenuRef}
-                    isOpen={agentMenuOpen}
-                    onOpenChange={setAgentMenuOpen}
-                    readOnly
-                    displayLabel={agentComposerDisplayLabel}
-                    options={[]}
-                    selectedAgentId=""
-                    onSelect={() => {}}
-                  />
-                </div>
-              ) : (
-                <span className="composer-model-usage-row__spacer" aria-hidden />
-              )}
-              {showTokenUsageInChat && usageStats && panelId && !bootLoading ? (
-                <div className="desktop-chat-usage-composer-footer">
-                  <UsageHoverTooltip
-                    className={USAGE_HINT_INLINE_ELLIPSIS_CLASS}
-                    content={formatUsageHoverDetail(usageStats, {
-                      currencyMode: usageCurrencyDisplay,
-                      modelPriceReference,
-                      selectedModelId: selectedModel,
-                      scope: "conversation",
-                    })}
-                    placement="above"
-                    align="end"
-                  >
-                    <span className="desktop-chat-usage-composer-footer-text">
-                      {formatConversationUsageHeaderLine(usageStats, {
-                        currencyMode: usageCurrencyDisplay,
-                      })}
-                    </span>
-                  </UsageHoverTooltip>
+        <div className="chat-composer-wrap">
+          <div className="chat-composer-backdrop" aria-hidden="true" />
+          <div className="chat-composer-chrome-parent">
+            <div className="chat-composer-chrome">
+              <div className="chat-input-container">
+                {pendingAttachments.length > 0 ? (
+                  <div className="attachment-row">
+                    {pendingAttachments.map((file, index) => (
+                      <span key={`${file.name}-${index}`} className="attachment-chip">
+                        {file.name}
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveAttachment(index)}
+                          className="attachment-chip-remove"
+                          aria-label={`移除 ${file.name}`}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
+                <form onSubmit={handleSendMessage} className="chat-composer-inline-form">
+                  <div className={`composer-pill${composerStacked ? " composer-pill--stacked" : ""}`}>
+                    <input
+                      ref={attachmentInputRef}
+                      type="file"
+                      multiple
+                      className="hidden-file-input"
+                      onChange={handleAttachmentSelected}
+                    />
+                    <button
+                      type="button"
+                      onClick={handlePickAttachments}
+                      className="attach-button"
+                      aria-label="Attach"
+                    >
+                      <svg viewBox="0 0 24 24" fill="none" className="attach-icon" aria-hidden="true">
+                        <path d="M12 5V19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                        <path d="M5 12H19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                      </svg>
+                    </button>
+                    <textarea
+                      ref={messageTextareaRef}
+                      className="composer-field"
+                      rows={1}
+                      value={messageInput}
+                      onChange={(e) => setMessageInput(e.target.value)}
+                      onKeyDown={handleComposerKeyDown}
+                      placeholder="Type a message"
+                      disabled={bootLoading}
+                      autoComplete="off"
+                      spellCheck
+                    />
+                    <button
+                      type={loading ? "button" : "submit"}
+                      onClick={loading ? handleStopCurrentRun : undefined}
+                      disabled={loading ? false : !canSend}
+                      className={`send-button${loading ? " is-stop" : ""}`}
+                      aria-label={loading ? "Stop" : "Send"}
+                    >
+                      {loading ? "■" : "↑"}
+                    </button>
+                  </div>
+                </form>
+              </div>
+              {isActive ||
+              (showTokenUsageInChat && usageStats && panelId && !bootLoading) ? (
+                <div className="chat-composer-model-agent-row">
+                  {isActive ? (
+                    <div className="composer-model-agent-inline">
+                      <ModelPicker
+                        menuRef={modelMenuRef}
+                        isOpen={modelMenuOpen}
+                        onOpenChange={setModelMenuOpen}
+                        selectedModel={selectedModel}
+                        selectedModelLabel={selectedModelLabel}
+                        options={effectiveModelOptions}
+                        modelPriceReference={modelPriceReference}
+                        showModelPriceInDropdown={showModelPriceInDropdown}
+                        onSelect={handleSelectModel}
+                      />
+                      <AgentPicker
+                        menuRef={agentMenuRef}
+                        isOpen={agentMenuOpen}
+                        onOpenChange={setAgentMenuOpen}
+                        readOnly
+                        displayLabel={agentComposerDisplayLabel}
+                        options={[]}
+                        selectedAgentId=""
+                        onSelect={() => {}}
+                      />
+                    </div>
+                  ) : (
+                    <span className="composer-model-usage-row__spacer" aria-hidden />
+                  )}
+                  {showTokenUsageInChat && usageStats && panelId && !bootLoading ? (
+                    <div className="desktop-chat-usage-composer-footer">
+                      <UsageHoverTooltip
+                        className={USAGE_HINT_INLINE_ELLIPSIS_CLASS}
+                        content={formatUsageHoverDetail(usageStats, {
+                          currencyMode: usageCurrencyDisplay,
+                          modelPriceReference,
+                          selectedModelId: selectedModel,
+                          scope: "conversation",
+                        })}
+                        placement="above"
+                        align="end"
+                      >
+                        <span className="desktop-chat-usage-composer-footer-text">
+                          {formatConversationUsageHeaderLine(usageStats, {
+                            currencyMode: usageCurrencyDisplay,
+                          })}
+                        </span>
+                      </UsageHoverTooltip>
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
             </div>
-          ) : null}
+          </div>
         </div>
       ) : null}
-    </>
+      </div>
+    </div>
+    </FlowDocItemMetaProvider>
   );
 }
 

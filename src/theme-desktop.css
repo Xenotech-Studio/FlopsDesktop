@@ -353,9 +353,20 @@ html[data-theme="dark"] .model-select-wrap {
   color: var(--dt-text-dim);
 }
 
+html[data-theme="dark"] .chat-composer-backdrop {
+  background: var(--dt-bg);
+}
+
+html[data-theme="dark"] .chat-composer-backdrop::before {
+  background: linear-gradient(to top, var(--dt-bg), transparent);
+}
+
 html[data-theme="dark"] .composer-pill {
   background: var(--dt-raised);
   border-color: var(--dt-border);
+  box-shadow:
+    0 0 20px rgba(0, 0, 0, 0.5),
+    0 0 1px rgba(0, 0, 0, 0.55);
 }
 
 html[data-theme="dark"] textarea.composer-field,

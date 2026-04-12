@@ -17,6 +17,7 @@ import SettingsTab from "./components/SettingsTab.jsx";
 import ChatTab from "./components/ChatTab.jsx";
 import "./app.css";
 import "./flops-chat-ui/chat-ui.css";
+import "./cowriter-desktop.css";
 import "./theme-desktop.css";
 import changelogData from "./changelog.json";
 import { formatAgentDisplayLabel } from "./utils/agentDisplay.js";

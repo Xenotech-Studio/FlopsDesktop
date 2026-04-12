@@ -22,6 +22,7 @@ const runtime = require("./main/runtime");
 const { registerIpcHandlers } = require("./main/ipcHandlers");
 const floatBall = require("./main/floatBall");
 const quickOpenGlobal = require("./main/quickOpenGlobalShortcut");
+const { UI_LAYOUT_LOCAL_STORAGE_KEYS } = require("./main/uiLayoutCacheKeys");
 
 const DEFAULT_SERVER_URL = "http://flops.xenotech.studio";
 const _updateBase = (process.env.FLOPS_SERVER_URL || DEFAULT_SERVER_URL).replace(/\/$/, "");
@@ -91,6 +92,28 @@ function resizeMainWindowForDockedDevTools(expanded) {
       ? MAIN_WINDOW_DEFAULT_WIDTH + MAIN_DEVTOOLS_DOCKED_EXTRA_WIDTH
       : MAIN_WINDOW_DEFAULT_WIDTH;
     win.setSize(w, h, false);
+  } catch (_e) {}
+}
+
+/**
+ * 全局快捷键唤起欢迎页（居中输入）时：固定为默认小窗，不沿用 CoWriter 等放大后的尺寸。
+ * 若 Shift+F12 停靠 DevTools 已加宽，则保持与 createWindow 一致的加宽宽度。
+ */
+function resizeMainWindowToWelcomeDefaultSize() {
+  const win = mainWindow;
+  if (!win || win.isDestroyed()) return;
+  try {
+    if (win.isFullScreen()) {
+      win.setFullScreen(false);
+    }
+    if (win.isMaximized()) {
+      win.unmaximize();
+    }
+    const w = mainDockedDevToolsWidthBumpApplied
+      ? MAIN_WINDOW_DEFAULT_WIDTH + MAIN_DEVTOOLS_DOCKED_EXTRA_WIDTH
+      : MAIN_WINDOW_DEFAULT_WIDTH;
+    win.setSize(w, MAIN_WINDOW_DEFAULT_HEIGHT, false);
+    win.center();
   } catch (_e) {}
 }
 
@@ -196,6 +219,64 @@ function cleanupOldPathInstancesBestEffort() {
   }
 }
 
+async function clearMainWindowUiLayoutCacheFromMenu() {
+  const win = BrowserWindow.getFocusedWindow() || getMainWindow();
+  if (!win || win.isDestroyed()) {
+    await dialog.showMessageBox({
+      type: "warning",
+      title: "FlopsDesktop",
+      message: "没有可用窗口",
+      detail: "请先打开主窗口后再试。",
+    });
+    return;
+  }
+  const wc = win.webContents;
+  if (!wc || wc.isDestroyed()) return;
+  const script = `
+    (function () {
+      const keys = ${JSON.stringify(UI_LAYOUT_LOCAL_STORAGE_KEYS)};
+      let removed = 0;
+      try {
+        for (const k of keys) {
+          if (localStorage.getItem(k) != null) {
+            localStorage.removeItem(k);
+            removed++;
+          }
+        }
+        return { ok: true, removed };
+      } catch (e) {
+        return { ok: false, error: String(e && e.message ? e.message : e) };
+      }
+    })()
+  `;
+  try {
+    const result = await wc.executeJavaScript(script, true);
+    if (result && result.ok) {
+      await dialog.showMessageBox(win, {
+        type: "info",
+        title: "FlopsDesktop",
+        message: "已清除界面布局本地缓存",
+        detail:
+          "已移除 CoWriter 等与分栏相关的本地记录。新打开或切换会话后将使用默认布局。\n若当前界面未立刻变化，可在「视图」中使用「重新加载」。",
+      });
+    } else {
+      await dialog.showMessageBox(win, {
+        type: "error",
+        title: "FlopsDesktop",
+        message: "清除失败",
+        detail: String((result && result.error) || "unknown"),
+      });
+    }
+  } catch (e) {
+    await dialog.showMessageBox(win, {
+      type: "error",
+      title: "FlopsDesktop",
+      message: "清除失败",
+      detail: String(e && e.message ? e.message : e),
+    });
+  }
+}
+
 function setupMainMenu() {
   if (IS_TRAY_STARTUP_MODE) return;
   const cliStatus = cliInstall.getCliInstallStatus();
@@ -213,6 +294,17 @@ function setupMainMenu() {
             if (autoUpdater) autoUpdater.checkForUpdates().catch(() => {});
           },
         },
+        ...(process.platform === "darwin"
+          ? [
+              { type: "separator" },
+              {
+                label: "清除界面布局缓存…",
+                click: () => {
+                  void clearMainWindowUiLayoutCacheFromMenu();
+                },
+              },
+            ]
+          : []),
         { type: "separator" },
         { role: "quit" },
       ],
@@ -655,6 +747,7 @@ function runQuickOpenNewChatMainWindowFlow() {
   if (!mainWindow) {
     createWindow({ fromQuickOpenWin32: process.platform === "win32" });
   } else {
+    resizeMainWindowToWelcomeDefaultSize();
     showMainWindow();
   }
   if (mainWindow && !mainWindow.isDestroyed()) {

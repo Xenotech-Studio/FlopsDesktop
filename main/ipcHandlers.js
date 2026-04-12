@@ -2,6 +2,7 @@ const fs = require("fs");
 const http = require("http");
 const https = require("https");
 const path = require("path");
+const { screen } = require("electron");
 const quickOpenGlobal = require("./quickOpenGlobalShortcut");
 
 function registerIpcHandlers(opts) {
@@ -194,6 +195,35 @@ function registerIpcHandlers(opts) {
       return { isMaximized: w.isMaximized() };
     } catch (_e) {
       return { isMaximized: false };
+    }
+  });
+  /** CoWriter：当前窗口小于工作区预设时放大；已更大则不变；最大化/全屏跳过 */
+  ipcMain.handle("app:window:ensureCowriterLayoutSize", () => {
+    const win = getMainWindow();
+    if (!win || win.isDestroyed()) return { ok: false };
+    try {
+      if (win.isMaximized() || win.isFullScreen()) return { ok: true, skipped: true };
+      const bounds = win.getBounds();
+      const { workArea } = screen.getDisplayMatching(bounds);
+      const margin = 20;
+      const targetW = Math.min(1280, Math.max(815, workArea.width - margin * 2));
+      const targetH = Math.min(840, Math.max(650, workArea.height - margin * 2));
+      const [cw, ch] = win.getSize();
+      const nextW = Math.max(cw, targetW);
+      const nextH = Math.max(ch, targetH);
+      if (nextW === cw && nextH === ch) return { ok: true, unchanged: true };
+      win.setSize(nextW, nextH, false);
+      const b2 = win.getBounds();
+      let nx = b2.x;
+      let ny = b2.y;
+      if (nx < workArea.x) nx = workArea.x;
+      if (ny < workArea.y) ny = workArea.y;
+      if (nx + b2.width > workArea.x + workArea.width) nx = workArea.x + workArea.width - b2.width;
+      if (ny + b2.height > workArea.y + workArea.height) ny = workArea.y + workArea.height - b2.height;
+      if (nx !== b2.x || ny !== b2.y) win.setPosition(Math.round(nx), Math.round(ny));
+      return { ok: true, width: nextW, height: nextH };
+    } catch (_e) {
+      return { ok: false };
     }
   });
   ipcMain.handle("core:chat:listConversations", async () => requestRuntimeWithAutoStart("/core/chat/conversations"));

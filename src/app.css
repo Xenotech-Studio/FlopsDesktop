@@ -144,7 +144,7 @@ input {
 }
 
 .app-content {
-  padding: 16px;
+  padding: 16px 0 0;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -157,7 +157,7 @@ html.electron-frameless-win .app-content {
   padding-top: 12px;
 }
 
-/* macOS hiddenInset：顶栏 drag-strip 已占位；左右与 Win 一致用 16px，避免整块主区域被整体右移 */
+/* macOS hiddenInset：顶栏 drag-strip 已占位；主区左右底贴窗口缘（与 .app-content 仅保留顶内边距一致） */
 html.electron-macos-inset-titlebar .app-content {
   padding-top: 12px;
 }
@@ -177,13 +177,13 @@ html.electron-macos-inset-titlebar .app-content {
   flex-direction: column;
 }
 
-/* Chat 页仅此栈顶到窗口左右缘，消息区滚动条贴屏幕侧（抵消 .app-content 的 16px padding） */
+/* Chat 页主栈左右贴窗口缘（.app-content 已无水平 padding，无需负 margin 拉宽） */
 .app-content > .chat-panels-stack {
-  margin-left: -16px;
-  margin-right: -16px;
+  margin-left: 0;
+  margin-right: 0;
   /* 收紧与上方 .conversation-bar 之间的空隙（flex gap 仍在，此项抵消一部分） */
   margin-top: -8px;
-  width: calc(100% + 32px);
+  width: 100%;
   max-width: none;
 }
 .chat-panel-layer {
@@ -359,10 +359,10 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   font-weight: 700;
 }
 
-/* 设置页：左侧侧边栏 + 右侧内容，撑满 app-content（抵消其 padding，贴齐左右与底边） */
+/* 设置页：左侧侧边栏 + 右侧内容，撑满 app-content（仅抵消与上方 tab 区的 flex gap） */
 .settings-page {
-  width: calc(100% + 32px);
-  margin: -14px -16px -16px -16px;
+  width: 100%;
+  margin: -14px 0 0;
   flex: 1;
   min-height: 0;
   display: flex;
@@ -1397,7 +1397,116 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   font-size: 13px;
 }
 
-/* 输入框 + 下一行：模型下拉与累计用量同一行 */
+/* 对话底部输入区：与 FlopsWeb Chat.css 对齐（实底 + 上缘渐变在 backdrop；chrome 与消息列同宽） */
+.chat-composer-wrap {
+  position: relative;
+  z-index: 1;
+  flex-shrink: 0;
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.chat-composer-backdrop {
+  position: absolute;
+  inset: 0;
+  right: var(--chat-main-scrollbar-gutter, 12px);
+  z-index: 0;
+  background: var(--color-bg, #ffffff);
+  pointer-events: none;
+}
+
+.chat-composer-backdrop::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: var(--chat-main-scrollbar-gutter, 12px);
+  bottom: 100%;
+  height: var(--chat-composer-backdrop-fade-height, 40px);
+  pointer-events: none;
+  background: linear-gradient(to top, var(--color-bg, #ffffff), transparent);
+}
+
+.chat-composer-chrome-parent {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding-inline: var(--space-content, 16px);
+  pointer-events: none;
+}
+
+.chat-composer-chrome {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 auto;
+  width: min(100%, calc(var(--chat-content-max-width, 768px) + 10px));
+  margin-right: 10px;
+  box-sizing: border-box;
+  padding: 0 0 var(--chat-composer-chrome-padding-bottom, 20px);
+  background: transparent;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.chat-composer-chrome .chat-input-container,
+.chat-composer-chrome .chat-composer-model-agent-row {
+  pointer-events: auto;
+}
+
+.chat-input-container {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 0 6px;
+  border-top: none;
+  background: transparent;
+}
+
+.chat-composer-inline-form {
+  display: contents;
+}
+
+.chat-input-container .attachment-row {
+  max-width: none;
+  align-self: stretch;
+}
+
+.chat-composer-chrome > .chat-composer-model-agent-row {
+  width: 100%;
+  max-width: none;
+  align-self: stretch;
+  margin-top: 2px;
+  margin-bottom: 0;
+  padding: 0 0 0 15px;
+}
+
+.chat-composer-chrome .chat-composer-model-agent-row > .composer-model-agent-inline {
+  display: contents;
+}
+
+.chat-composer-chrome .chat-composer-model-agent-row > .desktop-chat-usage-composer-footer {
+  margin-left: auto;
+}
+
+.chat-composer-wrap .chat-composer-model-agent-row > .model-row {
+  width: auto;
+  max-width: 100%;
+  flex: 0 1 auto;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+}
+
+/* App Stream 镜像等：旧类名包裹，结构同 chat-composer-wrap */
 .composer-stack {
   display: flex;
   flex-direction: column;
@@ -1470,8 +1579,9 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   padding-left: 12px;
 }
 
-.app-stream-mirror-composer-stack {
-  max-width: 640px;
+/* 镜像 composer 与主会话同套 chrome；旧640 限宽由 .chat-composer-chrome 继承消息列变量 */
+.app-stream-mirror-composer-wrap {
+  width: 100%;
 }
 
 .composer-model-usage-row__spacer {
@@ -3175,21 +3285,28 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   color: #525252;
 }
 
-/* 单行：[+][输入][发送]；多行：输入占满首行，次行 [+] 与 [发送] 分居两侧 */
+/* 单行：[+][输入][发送]；多行：输入占满首行，次行 [+] 与 [发送] 分居两侧（视觉与 FlopsWeb 一致） */
 .composer-pill {
   flex: 1;
+  width: 100%;
   display: grid;
   grid-template-columns: auto 1fr auto;
   grid-template-rows: auto;
   align-items: center;
   column-gap: 4px;
-  border: 1px solid #d4d4d4;
-  /* 圆角由 fitComposerTextarea 写入：单行 = 当前药丸高度的一半，多行 = 26px */
-  border-radius: 24px;
-  transition: border-radius 160ms ease;
-  background: #ffffff;
+  border: 1px solid color-mix(in srgb, var(--color-border, #e5e5e5) 72%, transparent);
+  border-radius: var(--composer-pill-radius, 27px);
+  transition:
+    border-color var(--transition-fast, 0.12s ease),
+    box-shadow var(--transition-fast, 0.12s ease),
+    border-radius 160ms ease;
+  background: var(--color-bg, #ffffff);
   padding: 6px 8px;
-  min-height: 48px;
+  min-height: var(--composer-pill-height, 54px);
+  box-sizing: border-box;
+  box-shadow:
+    0 0 10px color-mix(in srgb, var(--color-text, #111111) 6%, transparent),
+    0 0 32px color-mix(in srgb, var(--color-text, #111111) 5%, transparent);
 }
 
 .composer-pill > .hidden-file-input {
@@ -3211,6 +3328,22 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
 .composer-pill > .send-button {
   grid-column: 3;
   grid-row: 1;
+  flex-shrink: 0;
+  box-shadow: 0 0 3px rgba(0, 0, 0, 0.14);
+  transition: background 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.composer-pill > .send-button:hover:not(:disabled) {
+  background: #262626;
+  border-color: #262626;
+}
+
+.composer-pill > .send-button:disabled {
+  border-color: #a3a3a3;
+  background: #a3a3a3;
+  cursor: not-allowed;
+  opacity: 0.6;
+  box-shadow: none;
 }
 
 .composer-pill--stacked {
@@ -3300,12 +3433,42 @@ textarea.composer-field {
   display: block;
   width: 100%;
   margin: 0;
+  border: none;
+  background: transparent;
+  padding: 8px 0;
+  outline: none;
+  font-size: 15px;
+  font-family: inherit;
+  color: var(--color-text, #111111);
   box-sizing: border-box;
   resize: none;
   overflow-y: auto;
   line-height: 1.45;
   min-height: 40px;
   max-height: 220px;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+textarea.composer-field::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+textarea.composer-field::placeholder {
+  color: var(--color-text-muted, #525252);
+}
+
+textarea.composer-field:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
+}
+
+textarea.composer-field:focus,
+textarea.composer-field:focus-visible {
+  outline: none;
+  box-shadow: none;
 }
 
 .hidden-file-input {
@@ -3332,8 +3495,13 @@ textarea.composer-field {
   transition: background-color 120ms ease;
 }
 
-.attach-button:hover {
+.attach-button:hover:not(:disabled) {
   background: #f3f4f6;
+}
+
+.attach-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
 }
 
 .attach-icon {

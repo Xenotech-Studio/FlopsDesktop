@@ -152,6 +152,8 @@ contextBridge.exposeInMainWorld("flopsCore", {
   windowToggleMaximize: () => ipcRenderer.invoke("app:window:toggleMaximize"),
   windowClose: () => ipcRenderer.invoke("app:window:close"),
   windowGetMaximized: () => ipcRenderer.invoke("app:window:getMaximized"),
+  /** CoWriter：主窗口小于预设时放大（退出 CoWriter 不缩小） */
+  ensureCowriterLayoutSize: () => ipcRenderer.invoke("app:window:ensureCowriterLayoutSize"),
   onWindowMaximizedState: (cb) => {
     const handler = (_e, data) => cb(data);
     ipcRenderer.on("app:window-maximized-state", handler);
