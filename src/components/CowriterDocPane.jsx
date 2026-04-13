@@ -1,10 +1,11 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
-import { X } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ListTree, X } from "lucide-react";
 import * as Y from "yjs";
 import RichEditor from "../flowdoc-editor-core/Editor.jsx";
 import { FastapiWSProvider } from "../flowdoc-editor-core/SyncProvider.js";
 import { DocTreeManager } from "../tree/DocTreeManager.js";
 import { formatFlowDocCardHeaderTitle, useFlowDocItemTitle } from "../flops-chat-ui";
+import CowriterFlowDocTreeSidebar from "./CowriterFlowDocTreeSidebar.jsx";
 
 function flowdocTxBase(serverBaseUrl) {
   const s = String(serverBaseUrl || "").trim().replace(/\/$/, "");
@@ -198,11 +199,37 @@ export default function CowriterDocPane({
   getAuthHeaders,
   token,
   onSelectDoc,
+  onOpenDoc,
   onCloseDoc,
   onClosePane,
 }) {
   const ids = Array.isArray(openDocIds) ? openDocIds : [];
   const tabsScrollRef = useRef(null);
+  const [treeSidebarOpen, setTreeSidebarOpen] = useState(false);
+
+  const treeBase = flowdocTxBase(serverBaseUrl);
+  const paneTreeManager = useMemo(
+    () =>
+      new DocTreeManager({
+        getAuthHeaders,
+        getConversationId: () => String(conversationId || "").trim(),
+        baseUrl: treeBase,
+      }),
+    [getAuthHeaders, conversationId, treeBase],
+  );
+
+  const openDocFromTree = useCallback(
+    (docId) => {
+      const id = typeof docId === "string" ? docId.trim() : "";
+      if (!id) return;
+      if (typeof onOpenDoc === "function") {
+        onOpenDoc(id);
+      } else if (ids.includes(id)) {
+        onSelectDoc?.(id);
+      }
+    },
+    [onOpenDoc, onSelectDoc, ids],
+  );
 
   useEffect(() => {
     if (ids.length <= 1) return undefined;
@@ -219,27 +246,50 @@ export default function CowriterDocPane({
   }, [ids.length]);
 
   return (
-    <aside className="cowriter-doc-pane" aria-label="文档区">
+    <aside
+      className={`cowriter-doc-pane${treeSidebarOpen ? " cowriter-doc-pane--flowdoc-tree-open" : ""}`}
+      aria-label="文档区"
+    >
+      <CowriterFlowDocTreeSidebar
+        open={treeSidebarOpen}
+        onClose={() => setTreeSidebarOpen(false)}
+        treeManager={paneTreeManager}
+        activeDocId={activeDocId}
+        onOpenDocument={openDocFromTree}
+      />
       <div className="cowriter-doc-floating-bar">
-        {ids.length > 1 ? (
-          <div className="cowriter-doc-tabs" role="tablist" aria-label="已打开的文档">
-            <div className="cowriter-doc-tabs-scroll" ref={tabsScrollRef}>
-              <div className="cowriter-doc-tabs-track">
-                {ids.map((docId) => (
-                  <CowriterDocTabSegment
-                    key={docId}
-                    docId={docId}
-                    conversationId={conversationId}
-                    isActive={docId === activeDocId}
-                    onSelect={onSelectDoc}
-                    onCloseTab={onCloseDoc}
-                    allowClose
-                  />
-                ))}
+        <div className="cowriter-doc-tabs" role="tablist" aria-label="已打开的文档">
+          <div className="cowriter-doc-tabs-scroll" ref={tabsScrollRef}>
+            <div className="cowriter-doc-tabs-track">
+              <div className="cowriter-doc-catalog-in-track">
+                <button
+                  type="button"
+                  className="cowriter-doc-catalog-inline-btn"
+                  onClick={() => setTreeSidebarOpen((v) => !v)}
+                  title="文档目录"
+                  aria-label="打开或关闭 FlowDoc 文档树"
+                  aria-expanded={treeSidebarOpen}
+                  aria-controls="cowriter-flowdoc-tree-panel"
+                >
+                  <ListTree size={14} strokeWidth={2} aria-hidden />
+                </button>
               </div>
+              {ids.length > 1
+                ? ids.map((docId) => (
+                    <CowriterDocTabSegment
+                      key={docId}
+                      docId={docId}
+                      conversationId={conversationId}
+                      isActive={docId === activeDocId}
+                      onSelect={onSelectDoc}
+                      onCloseTab={onCloseDoc}
+                      allowClose
+                    />
+                  ))
+                : null}
             </div>
           </div>
-        ) : null}
+        </div>
         <div className="cowriter-doc-close-slot">
           <button
             type="button"

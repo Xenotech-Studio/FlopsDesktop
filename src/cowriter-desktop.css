@@ -81,7 +81,7 @@
   --chat-cowriter-split-top-edge: 15px;
   /* 文档编辑区：顶缘与滚动区内边距之间的外边距；顶渐变从该高度之下开始，避免整段只靠 padding 顶出一块纯色 */
   --cowriter-rich-editor-top-gap: 22px;
-  /* margin-top + padding-top 目标总和（与 .cowriter-rich-editor-wrap 一致）；有 tab 时在 .cowriter-doc-pane:has(.cowriter-doc-tabs) 加大 */
+  /* margin-top + padding-top 目标总和（与 .cowriter-rich-editor-wrap 一致）；有多文档切换 tab 时在 .cowriter-doc-pane:has(.cowriter-doc-tab-segment) 加大 */
   --cowriter-rich-editor-content-inset-top: 64px;
 }
 
@@ -200,8 +200,8 @@ html[data-theme="dark"] .cowriter-doc-pane {
     0 0 1px rgba(0, 0, 0, 0.6);
 }
 
-/* 多 tab 悬浮顶栏：增大正文顶总留白；顶渐变 ::before 的 top 随 --cowriter-rich-editor-top-gap 下移 */
-.cowriter-doc-pane:has(.cowriter-doc-tabs) {
+/* 多文档 tab 悬浮顶栏：增大正文顶总留白；单文档仅目录钮时不匹配 */
+.cowriter-doc-pane:has(.cowriter-doc-tab-segment) {
   --cowriter-rich-editor-top-gap: 30px;
   --cowriter-rich-editor-content-inset-top: 92px;
 }
@@ -212,13 +212,25 @@ html[data-theme="dark"] .cowriter-doc-pane {
   top: var(--cowriter-doc-bar-inset);
   left: var(--cowriter-doc-bar-inset);
   right: var(--cowriter-doc-bar-inset);
-  z-index: 21;
+  /* 恒低于文档树遮罩(19)与抽屉(20)，避免关闭抽屉时顶栏先抬升挡住滑出动画 */
+  z-index: 18;
   display: flex;
   flex-direction: row;
   align-items: flex-start;
   /* margin-right:auto 在 .cowriter-doc-tabs 上：多标签时顶左、关闭在右；仅关闭时单元素仍靠右 */
   justify-content: flex-end;
   gap: var(--cowriter-doc-bar-inset);
+  pointer-events: none;
+  opacity: 1;
+  transition: opacity 0.2s ease;
+}
+
+/* 文档树打开：顶栏淡出（层级见上，恒为 18） */
+.cowriter-doc-pane--flowdoc-tree-open .cowriter-doc-floating-bar {
+  opacity: 0;
+}
+
+.cowriter-doc-pane--flowdoc-tree-open .cowriter-doc-floating-bar * {
   pointer-events: none;
 }
 
@@ -286,6 +298,15 @@ html[data-theme="dark"] .cowriter-doc-tabs-track {
   box-shadow: none;
 }
 
+/* 仅目录圆钮、无文档 tab时：不要灰色胶囊底 */
+.cowriter-doc-tabs-track:not(:has(.cowriter-doc-tab-segment)) {
+  background: transparent;
+}
+
+html[data-theme="dark"] .cowriter-doc-tabs-track:not(:has(.cowriter-doc-tab-segment)) {
+  background: transparent;
+}
+
 .cowriter-doc-tab-segment {
   display: flex;
   flex-direction: row;
@@ -296,13 +317,6 @@ html[data-theme="dark"] .cowriter-doc-tabs-track {
   min-height: var(--cowriter-doc-tab-capsule-height);
   border-radius: 999px;
   overflow: hidden;
-}
-
-/* 仅一个标签：按内容宽度，不拉满整行 */
-.cowriter-doc-tabs-track:has(> .cowriter-doc-tab-segment:only-child) .cowriter-doc-tab-segment {
-  flex: 0 0 auto;
-  min-width: 0;
-  max-width: min(200px, 34vw);
 }
 
 .cowriter-doc-tab-segment--active {
@@ -354,6 +368,11 @@ html[data-theme="dark"] .cowriter-doc-tab-segment--active {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 紧跟目录后的首个文档 tab：减小左侧留白，与目录更贴近 */
+.cowriter-doc-catalog-in-track + .cowriter-doc-tab-segment .cowriter-doc-tab-segment-main {
+  padding-left: 6px;
 }
 
 .cowriter-doc-tab-segment-dismiss {
@@ -498,6 +517,84 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
     38px 48px 54px;
 }
 
+/* 文档区滚动条：轨道无背景，仅滑块（与 .chat-area-scroll 一致） */
+.cowriter-rich-editor-wrap,
+.cowriter-doc-md-wrap {
+  scrollbar-width: auto;
+  scrollbar-color: transparent transparent;
+}
+
+.cowriter-rich-editor-wrap:hover,
+.cowriter-rich-editor-wrap:focus-within,
+.cowriter-doc-md-wrap:hover,
+.cowriter-doc-md-wrap:focus-within {
+  scrollbar-color: rgba(0, 0, 0, 0.22) transparent;
+}
+
+.cowriter-rich-editor-wrap::-webkit-scrollbar,
+.cowriter-doc-md-wrap::-webkit-scrollbar {
+  width: var(--chat-main-scrollbar-gutter, 12px);
+}
+
+.cowriter-rich-editor-wrap::-webkit-scrollbar-track,
+.cowriter-doc-md-wrap::-webkit-scrollbar-track {
+  background: transparent;
+  border: none;
+}
+
+.cowriter-rich-editor-wrap::-webkit-scrollbar-thumb,
+.cowriter-doc-md-wrap::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 6px;
+  transition: background-color 0.2s ease;
+}
+
+.cowriter-rich-editor-wrap:hover::-webkit-scrollbar-thumb,
+.cowriter-rich-editor-wrap:focus-within::-webkit-scrollbar-thumb,
+.cowriter-doc-md-wrap:hover::-webkit-scrollbar-thumb,
+.cowriter-doc-md-wrap:focus-within::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.22);
+}
+
+.cowriter-rich-editor-wrap:hover::-webkit-scrollbar-thumb:hover,
+.cowriter-rich-editor-wrap:focus-within::-webkit-scrollbar-thumb:hover,
+.cowriter-doc-md-wrap:hover::-webkit-scrollbar-thumb:hover,
+.cowriter-doc-md-wrap:focus-within::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 0, 0, 0.32);
+}
+
+html[data-theme="dark"] .cowriter-rich-editor-wrap,
+html[data-theme="dark"] .cowriter-doc-md-wrap {
+  scrollbar-color: transparent transparent;
+}
+
+html[data-theme="dark"] .cowriter-rich-editor-wrap:hover,
+html[data-theme="dark"] .cowriter-rich-editor-wrap:focus-within,
+html[data-theme="dark"] .cowriter-doc-md-wrap:hover,
+html[data-theme="dark"] .cowriter-doc-md-wrap:focus-within {
+  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+}
+
+html[data-theme="dark"] .cowriter-rich-editor-wrap::-webkit-scrollbar-thumb,
+html[data-theme="dark"] .cowriter-doc-md-wrap::-webkit-scrollbar-thumb {
+  background: transparent;
+  transition: background-color 0.2s ease;
+}
+
+html[data-theme="dark"] .cowriter-rich-editor-wrap:hover::-webkit-scrollbar-thumb,
+html[data-theme="dark"] .cowriter-rich-editor-wrap:focus-within::-webkit-scrollbar-thumb,
+html[data-theme="dark"] .cowriter-doc-md-wrap:hover::-webkit-scrollbar-thumb,
+html[data-theme="dark"] .cowriter-doc-md-wrap:focus-within::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+html[data-theme="dark"] .cowriter-rich-editor-wrap:hover::-webkit-scrollbar-thumb:hover,
+html[data-theme="dark"] .cowriter-rich-editor-wrap:focus-within::-webkit-scrollbar-thumb:hover,
+html[data-theme="dark"] .cowriter-doc-md-wrap:hover::-webkit-scrollbar-thumb:hover,
+html[data-theme="dark"] .cowriter-doc-md-wrap:focus-within::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.34);
+}
+
 .cowriter-doc-pane-body {
   flex: 1;
   min-height: 0;
@@ -596,4 +693,252 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
 
 .chat-area-scroll button.tool-card-cowriter-doc-title-link:hover {
   text-decoration-color: currentColor;
+}
+
+/* FlowDoc 文档树：目录与 tab 同轨；目录列固定 28px（勿用 margin-right 撑宽轨道） */
+.cowriter-doc-catalog-in-track {
+  flex: 0 0 var(--cowriter-doc-tab-capsule-height);
+  width: var(--cowriter-doc-tab-capsule-height);
+  min-width: var(--cowriter-doc-tab-capsule-height);
+  max-width: var(--cowriter-doc-tab-capsule-height);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  align-self: center;
+}
+
+.cowriter-doc-catalog-inline-btn {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--cowriter-doc-tab-capsule-height);
+  height: var(--cowriter-doc-tab-capsule-height);
+  min-width: var(--cowriter-doc-tab-capsule-height);
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+
+.cowriter-doc-catalog-inline-btn:hover {
+  color: var(--color-text);
+  background: color-mix(in srgb, #000 12%, transparent);
+}
+
+html[data-theme="dark"] .cowriter-doc-catalog-inline-btn:hover {
+  background: color-mix(in srgb, #000 42%, transparent);
+}
+
+.cowriter-doc-catalog-inline-btn:focus-visible {
+  outline: 2px solid var(--color-accent, #2563eb);
+  outline-offset: 2px;
+}
+
+.cowriter-flowdoc-tree-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 19;
+  background: color-mix(in srgb, var(--color-text, #111111) 18%, transparent);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s ease;
+}
+
+.cowriter-flowdoc-tree-backdrop--visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.cowriter-flowdoc-tree-panel {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 20;
+  width: min(288px, 86%);
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--color-bg, #ffffff);
+  border-right: none;
+  box-shadow: none;
+  transform: translateX(-100%);
+  transition:
+    transform 0.22s ease,
+    box-shadow 0.22s ease;
+  pointer-events: none;
+}
+
+/* 收起时无阴影，避免 translate后晕影仍压在文档区左缘 */
+.cowriter-flowdoc-tree-panel--open {
+  transform: translateX(0);
+  pointer-events: auto;
+  border-right: 1px solid var(--color-border, #e5e5e5);
+  box-shadow: 4px 0 24px color-mix(in srgb, var(--color-text, #111111) 8%, transparent);
+}
+
+html[data-theme="dark"] .cowriter-flowdoc-tree-panel--open {
+  box-shadow: 4px 0 28px rgba(0, 0, 0, 0.45);
+}
+
+.cowriter-flowdoc-tree-panel-header {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 14px 12px 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--color-border, #e5e5e5) 65%, transparent);
+}
+
+.cowriter-flowdoc-tree-panel-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text, #111111);
+}
+
+.cowriter-flowdoc-tree-panel-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+}
+
+.cowriter-flowdoc-tree-panel-close:hover {
+  background: color-mix(in srgb, #000 12%, transparent);
+  color: var(--color-text);
+}
+
+html[data-theme="dark"] .cowriter-flowdoc-tree-panel-close:hover {
+  background: color-mix(in srgb, #000 42%, transparent);
+}
+
+.cowriter-flowdoc-tree-panel-close:focus-visible {
+  outline: 2px solid var(--color-accent, #2563eb);
+  outline-offset: 2px;
+}
+
+.cowriter-flowdoc-tree-panel-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 8px 0 12px;
+  -webkit-overflow-scrolling: touch;
+}
+
+.cowriter-flowdoc-tree-hint,
+.cowriter-flowdoc-tree-error {
+  margin: 0 12px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--color-text-muted);
+}
+
+.cowriter-flowdoc-tree-error {
+  color: var(--color-danger, #b91c1c);
+}
+
+.cowriter-flowdoc-tree-list {
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.cowriter-flowdoc-tree-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  min-height: 30px;
+  padding-right: 8px;
+  box-sizing: border-box;
+}
+
+.cowriter-flowdoc-tree-row--active .cowriter-flowdoc-tree-label-btn {
+  font-weight: 600;
+  color: var(--color-text, #111111);
+}
+
+.cowriter-flowdoc-tree-chevron {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+}
+
+.cowriter-flowdoc-tree-chevron:hover {
+  background: var(--color-bg-muted, #f3f4f6);
+  color: var(--color-text);
+}
+
+.cowriter-flowdoc-tree-chevron-icon {
+  transition: transform 0.15s ease;
+}
+
+.cowriter-flowdoc-tree-chevron--open .cowriter-flowdoc-tree-chevron-icon {
+  transform: rotate(90deg);
+}
+
+.cowriter-flowdoc-tree-chevron-spacer {
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+}
+
+.cowriter-flowdoc-tree-icon {
+  flex-shrink: 0;
+  display: inline-flex;
+  color: var(--color-text-muted);
+}
+
+.cowriter-flowdoc-tree-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text-body, #262626);
+}
+
+.cowriter-flowdoc-tree-label-btn {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  font: inherit;
+  font-size: inherit;
+  color: var(--color-text-body, #262626);
+  text-align: left;
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.cowriter-flowdoc-tree-label-btn:hover {
+  color: var(--color-text, #111111);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }

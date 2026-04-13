@@ -1086,6 +1086,7 @@ function ChatConversationPanel({
             getAuthHeaders={getAuthHeaders}
             token={session?.access_token || ""}
             onSelectDoc={setCowriterActiveDocId}
+            onOpenDoc={onActivateCowriterFromDoc}
             onCloseDoc={removeCowriterDoc}
             onClosePane={exitCowriterLayout}
           />
