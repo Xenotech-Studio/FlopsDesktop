@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ListTree, X } from "lucide-react";
 import * as Y from "yjs";
 import RichEditor from "../flowdoc-editor-core/Editor.jsx";
@@ -27,6 +27,16 @@ function flowdocWsServerUrl(serverBaseUrl) {
 function flowdocHttpApiRoot(serverBaseUrl) {
   const s = String(serverBaseUrl || "").trim().replace(/\/$/, "");
   return s ? `${s}/api/flowdoc` : "";
+}
+
+/** Mac：Command+点击；Windows/Linux：Ctrl+点击。Shift+点击亦保留目录（避免 Mac 上 Ctrl+左键触发系统菜单） */
+function flowDocTreeClickKeepsSidebarOpen(e) {
+  if (!e) return false;
+  if (e.shiftKey) return true;
+  const mac =
+    typeof navigator !== "undefined" &&
+    (/(?:Mac|iPhone|iPad|iPod)/i.test(navigator.platform || "") || /Mac OS/i.test(navigator.userAgent || ""));
+  return mac ? e.metaKey : e.ctrlKey;
 }
 
 /** 与 FlowTask ProjectViewToggle 一致：灰色轨道 + 选中项白色浮片；多文档时可关单页 */
@@ -205,7 +215,9 @@ export default function CowriterDocPane({
 }) {
   const ids = Array.isArray(openDocIds) ? openDocIds : [];
   const tabsScrollRef = useRef(null);
+  const tabsTrackRef = useRef(null);
   const [treeSidebarOpen, setTreeSidebarOpen] = useState(false);
+  const [tabsScrollOverflowing, setTabsScrollOverflowing] = useState(false);
 
   const treeBase = flowdocTxBase(serverBaseUrl);
   const paneTreeManager = useMemo(
@@ -219,17 +231,60 @@ export default function CowriterDocPane({
   );
 
   const openDocFromTree = useCallback(
-    (docId) => {
+    (docId, e) => {
       const id = typeof docId === "string" ? docId.trim() : "";
       if (!id) return;
+      const keepTreeOpen = flowDocTreeClickKeepsSidebarOpen(e);
       if (typeof onOpenDoc === "function") {
         onOpenDoc(id);
       } else if (ids.includes(id)) {
         onSelectDoc?.(id);
+      } else {
+        return;
       }
+      if (!keepTreeOpen) setTreeSidebarOpen(false);
     },
     [onOpenDoc, onSelectDoc, ids],
   );
+
+  const openDocIdsKey = ids.join("\0");
+
+  const syncTabsScrollOverflow = useCallback(() => {
+    const el = tabsScrollRef.current;
+    if (!el) return;
+    const next = el.scrollWidth > el.clientWidth + 1;
+    setTabsScrollOverflowing((prev) => (prev === next ? prev : next));
+  }, []);
+
+  useLayoutEffect(() => {
+    const scrollEl = tabsScrollRef.current;
+    const trackEl = tabsTrackRef.current;
+    if (!scrollEl) return undefined;
+
+    let raf = 0;
+    const scheduleSync = () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(syncTabsScrollOverflow);
+    };
+
+    scheduleSync();
+
+    const ro = new ResizeObserver(scheduleSync);
+    ro.observe(scrollEl);
+    if (trackEl) ro.observe(trackEl);
+
+    let mo;
+    if (trackEl && typeof MutationObserver !== "undefined") {
+      mo = new MutationObserver(scheduleSync);
+      mo.observe(trackEl, { subtree: true, childList: true, characterData: true });
+    }
+
+    return () => {
+      cancelAnimationFrame(raf);
+      ro.disconnect();
+      mo?.disconnect();
+    };
+  }, [openDocIdsKey, activeDocId, conversationId, syncTabsScrollOverflow, tabsScrollOverflowing]);
 
   useEffect(() => {
     if (ids.length <= 1) return undefined;
@@ -243,7 +298,38 @@ export default function CowriterDocPane({
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
-  }, [ids.length]);
+  }, [ids.length, tabsScrollOverflowing]);
+
+  const docTabsTrack = (
+    <div className="cowriter-doc-tabs-track" ref={tabsTrackRef}>
+      <div className="cowriter-doc-catalog-in-track">
+        <button
+          type="button"
+          className="cowriter-doc-catalog-inline-btn"
+          onClick={() => setTreeSidebarOpen((v) => !v)}
+          title="文档目录"
+          aria-label="打开或关闭 FlowDoc 文档树"
+          aria-expanded={treeSidebarOpen}
+          aria-controls="cowriter-flowdoc-tree-panel"
+        >
+          <ListTree size={14} strokeWidth={2} aria-hidden />
+        </button>
+      </div>
+      {ids.length > 1
+        ? ids.map((docId) => (
+            <CowriterDocTabSegment
+              key={docId}
+              docId={docId}
+              conversationId={conversationId}
+              isActive={docId === activeDocId}
+              onSelect={onSelectDoc}
+              onCloseTab={onCloseDoc}
+              allowClose
+            />
+          ))
+        : null}
+    </div>
+  );
 
   return (
     <aside
@@ -259,36 +345,17 @@ export default function CowriterDocPane({
       />
       <div className="cowriter-doc-floating-bar">
         <div className="cowriter-doc-tabs" role="tablist" aria-label="已打开的文档">
-          <div className="cowriter-doc-tabs-scroll" ref={tabsScrollRef}>
-            <div className="cowriter-doc-tabs-track">
-              <div className="cowriter-doc-catalog-in-track">
-                <button
-                  type="button"
-                  className="cowriter-doc-catalog-inline-btn"
-                  onClick={() => setTreeSidebarOpen((v) => !v)}
-                  title="文档目录"
-                  aria-label="打开或关闭 FlowDoc 文档树"
-                  aria-expanded={treeSidebarOpen}
-                  aria-controls="cowriter-flowdoc-tree-panel"
-                >
-                  <ListTree size={14} strokeWidth={2} aria-hidden />
-                </button>
+          {tabsScrollOverflowing ? (
+            <div className="cowriter-doc-tabs-scroll-shell">
+              <div className="cowriter-doc-tabs-scroll cowriter-doc-tabs-scroll--overflowing" ref={tabsScrollRef}>
+                {docTabsTrack}
               </div>
-              {ids.length > 1
-                ? ids.map((docId) => (
-                    <CowriterDocTabSegment
-                      key={docId}
-                      docId={docId}
-                      conversationId={conversationId}
-                      isActive={docId === activeDocId}
-                      onSelect={onSelectDoc}
-                      onCloseTab={onCloseDoc}
-                      allowClose
-                    />
-                  ))
-                : null}
             </div>
-          </div>
+          ) : (
+            <div className="cowriter-doc-tabs-scroll" ref={tabsScrollRef}>
+              {docTabsTrack}
+            </div>
+          )}
         </div>
         <div className="cowriter-doc-close-slot">
           <button

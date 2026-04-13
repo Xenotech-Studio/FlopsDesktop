@@ -62,7 +62,7 @@ function FlowDocTreeRows({ tree, parentId, depth, expanded, toggle, activeDocId,
                   type="button"
                   className="cowriter-flowdoc-tree-label-btn"
                   title={label}
-                  onClick={() => onOpenDocument(node.id)}
+                  onClick={(e) => onOpenDocument(node.id, e)}
                 >
                   {label}
                 </button>
