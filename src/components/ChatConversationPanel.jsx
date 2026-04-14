@@ -126,6 +126,9 @@ function ChatConversationPanel({
   const [chatLayoutMode, setChatLayoutMode] = useState("default");
   const [cowriterOpenDocIds, setCowriterOpenDocIds] = useState([]);
   const [cowriterActiveDocId, setCowriterActiveDocId] = useState(null);
+  /** 工具卡打开文档时携带锚点，供 RichEditor 滚动并短暂高亮 */
+  const [cowriterFocusAnchor, setCowriterFocusAnchor] = useState(null);
+  const cowriterFocusAnchorSeqRef = useRef(0);
   const cowriterLayoutHydratingRef = useRef(false);
   const [cowriterPaneWidth, setCowriterPaneWidth] = useState(() =>
     clampCowriterPaneWidthPx(defaultCowriterPaneWidthPx()),
@@ -319,17 +322,42 @@ function ChatConversationPanel({
     setCowriterActiveDocId(cowriterOpenDocIds[0]);
   }, [chatLayoutMode, cowriterOpenDocIds, cowriterActiveDocId]);
 
-  const onActivateCowriterFromDoc = useCallback((docId) => {
+  const onCowriterFocusAnchorHandled = useCallback((requestId) => {
+    setCowriterFocusAnchor((prev) => (prev && prev.requestId === requestId ? null : prev));
+  }, []);
+
+  const onActivateCowriterFromDoc = useCallback((docId, options = {}) => {
     const d = String(docId || "").trim();
     if (!d) return;
     setChatLayoutMode("cowriter");
     setCowriterOpenDocIds((prev) => (prev.includes(d) ? prev : [...prev, d]));
     setCowriterActiveDocId(d);
+    const anchorText =
+      options && typeof options.anchorText === "string" ? options.anchorText.trim() : "";
+    const anchorOldString =
+      options && typeof options.anchorOldString === "string" ? options.anchorOldString : "";
+    const anchorNewString =
+      options && typeof options.anchorNewString === "string" ? options.anchorNewString : "";
+    const hasFocus =
+      Boolean(anchorText) || Boolean(anchorOldString.trim()) || Boolean(anchorNewString.trim());
+    if (hasFocus) {
+      cowriterFocusAnchorSeqRef.current += 1;
+      setCowriterFocusAnchor({
+        requestId: cowriterFocusAnchorSeqRef.current,
+        docId: d,
+        anchorText,
+        anchorOldString,
+        anchorNewString,
+      });
+    } else {
+      setCowriterFocusAnchor(null);
+    }
   }, []);
 
   const removeCowriterDoc = useCallback((docId) => {
     const id = String(docId || "").trim();
     if (!id) return;
+    setCowriterFocusAnchor((prev) => (prev && prev.docId === id ? null : prev));
     setCowriterOpenDocIds((prev) => {
       const next = prev.filter((x) => x !== id);
       if (next.length === 0) {
@@ -346,6 +374,7 @@ function ChatConversationPanel({
     setChatLayoutMode("default");
     setCowriterOpenDocIds([]);
     setCowriterActiveDocId(null);
+    setCowriterFocusAnchor(null);
   }, []);
 
   useEffect(() => {
@@ -1089,6 +1118,8 @@ function ChatConversationPanel({
             onOpenDoc={onActivateCowriterFromDoc}
             onCloseDoc={removeCowriterDoc}
             onClosePane={exitCowriterLayout}
+            focusAnchorRequest={cowriterFocusAnchor}
+            onFocusAnchorHandled={onCowriterFocusAnchorHandled}
           />
           <div
             className="cowriter-doc-pane-resize-handle"

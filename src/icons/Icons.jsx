@@ -19,6 +19,7 @@ import {
   GripVertical as LucideGripVertical,
   ChevronRight as LucideChevronRight,
   Trash2 as LucideTrash2,
+  Link as LucideLink,
 } from 'lucide-react'
 
 const withProps = (Icon, defaultSize = 14) =>
@@ -40,3 +41,4 @@ export const List = withProps(LucideList)
 export const GripVertical = withProps(LucideGripVertical)
 export const ChevronRight = withProps(LucideChevronRight)
 export const Trash2 = withProps(LucideTrash2)
+export const Link = withProps(LucideLink)

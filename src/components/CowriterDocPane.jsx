@@ -6,6 +6,7 @@ import { FastapiWSProvider } from "../flowdoc-editor-core/SyncProvider.js";
 import { DocTreeManager } from "../tree/DocTreeManager.js";
 import { formatFlowDocCardHeaderTitle, useFlowDocItemTitle } from "../flops-chat-ui";
 import CowriterFlowDocTreeSidebar from "./CowriterFlowDocTreeSidebar.jsx";
+import FlowDocToast from "./FlowDocToast.jsx";
 
 function flowdocTxBase(serverBaseUrl) {
   const s = String(serverBaseUrl || "").trim().replace(/\/$/, "");
@@ -84,7 +85,16 @@ function CowriterDocTabSegment({ docId, conversationId, isActive, onSelect, onCl
 /**
  * 单个文档：Yjs + WS + RichEditor；隐藏时仍挂载以保持协同连接。
  */
-function CowriterSingleDocSession({ docId, conversationId, getAuthHeaders, token, serverBaseUrl, hidden }) {
+function CowriterSingleDocSession({
+  docId,
+  conversationId,
+  getAuthHeaders,
+  token,
+  serverBaseUrl,
+  hidden,
+  focusAnchorRequest,
+  onFocusAnchorHandled,
+}) {
   const id = typeof docId === "string" ? docId.trim() : "";
 
   const treeBase = flowdocTxBase(serverBaseUrl);
@@ -190,7 +200,15 @@ function CowriterSingleDocSession({ docId, conversationId, getAuthHeaders, token
         ) : null}
         {!missingTokenMsg && provider ? (
           <div className="cowriter-rich-editor-wrap">
-            <RichEditor ydoc={ydoc} provider={provider} docId={id} treeManager={treeManager} />
+            <RichEditor
+              ydoc={ydoc}
+              provider={provider}
+              docId={id}
+              treeManager={treeManager}
+              focusAnchorRequest={focusAnchorRequest}
+              onFocusAnchorHandled={onFocusAnchorHandled}
+              editorPaneHidden={hidden}
+            />
           </div>
         ) : null}
       </div>
@@ -212,12 +230,31 @@ export default function CowriterDocPane({
   onOpenDoc,
   onCloseDoc,
   onClosePane,
+  focusAnchorRequest,
+  onFocusAnchorHandled,
 }) {
   const ids = Array.isArray(openDocIds) ? openDocIds : [];
   const tabsScrollRef = useRef(null);
   const tabsTrackRef = useRef(null);
   const [treeSidebarOpen, setTreeSidebarOpen] = useState(false);
   const [tabsScrollOverflowing, setTabsScrollOverflowing] = useState(false);
+  const [flowdocToast, setFlowdocToast] = useState({ isOpen: false, message: "", type: "info" });
+
+  useEffect(() => {
+    const handleFlowdocToast = (event) => {
+      const detail = event?.detail || {};
+      const message = typeof detail.message === "string" ? detail.message : "";
+      if (!message) return;
+      const type = typeof detail.type === "string" ? detail.type : "info";
+      setFlowdocToast({ isOpen: true, message, type });
+    };
+    window.addEventListener("flowdoc-toast", handleFlowdocToast);
+    return () => window.removeEventListener("flowdoc-toast", handleFlowdocToast);
+  }, []);
+
+  const dismissFlowdocToast = useCallback(() => {
+    setFlowdocToast((t) => ({ ...t, isOpen: false }));
+  }, []);
 
   const treeBase = flowdocTxBase(serverBaseUrl);
   const paneTreeManager = useMemo(
@@ -379,9 +416,19 @@ export default function CowriterDocPane({
             token={token}
             serverBaseUrl={serverBaseUrl}
             hidden={docId !== activeDocId}
+            focusAnchorRequest={
+              focusAnchorRequest && focusAnchorRequest.docId === docId ? focusAnchorRequest : null
+            }
+            onFocusAnchorHandled={onFocusAnchorHandled}
           />
         ))}
       </div>
+      <FlowDocToast
+        isOpen={flowdocToast.isOpen}
+        message={flowdocToast.message}
+        type={flowdocToast.type}
+        onClose={dismissFlowdocToast}
+      />
     </aside>
   );
 }
