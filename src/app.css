@@ -1850,6 +1850,12 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   cursor: default;
 }
 
+.tool-card-context-menu-sep {
+  height: 1px;
+  margin: 4px 0;
+  background: #e5e5e5;
+}
+
 .conversation-bar-actions {
   display: flex;
   align-items: center;

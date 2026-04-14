@@ -261,6 +261,10 @@ html[data-theme="dark"] .tool-card-context-menu-item:hover:not(:disabled) {
   background: var(--dt-muted);
 }
 
+html[data-theme="dark"] .tool-card-context-menu-sep {
+  background: var(--dt-border);
+}
+
 html[data-theme="dark"] .conversation-history-head {
   border-bottom-color: var(--dt-border);
 }
@@ -1053,10 +1057,22 @@ html[data-theme="dark"] .tool-card-badge-ok {
   border-color: var(--dt-border);
 }
 
+html[data-theme="dark"] .tool-card-badge-err {
+  color: #fda29b;
+  background: rgba(240, 68, 56, 0.16);
+  border-color: rgba(240, 68, 56, 0.4);
+}
+
 html[data-theme="dark"] .tool-card-badge {
   border-color: var(--dt-border);
   color: var(--color-text-muted);
   background: var(--dt-hover);
+}
+
+html[data-theme="dark"] .tool-card-flowdoc-tool-error {
+  color: #fda29b;
+  background: rgba(240, 68, 56, 0.12);
+  border-color: rgba(240, 68, 56, 0.35);
 }
 
 html[data-theme="dark"] .tool-card-header-edit-summary {

@@ -342,11 +342,22 @@ function ChatConversationPanel({
       options && Array.isArray(options.affectedBlockIds)
         ? options.affectedBlockIds.map((x) => String(x || "").trim()).filter(Boolean)
         : [];
+    const affectedTopLevelIndices =
+      options && Array.isArray(options.affectedTopLevelIndices)
+        ? [
+            ...new Set(
+              options.affectedTopLevelIndices
+                .map((x) => Math.floor(Number(x)))
+                .filter((n) => Number.isFinite(n) && n >= 0),
+            ),
+          ].sort((a, b) => a - b)
+        : [];
     const hasFocus =
       Boolean(anchorText) ||
       Boolean(anchorOldString.trim()) ||
       Boolean(anchorNewString.trim()) ||
-      affectedBlockIds.length > 0;
+      affectedBlockIds.length > 0 ||
+      affectedTopLevelIndices.length > 0;
     if (hasFocus) {
       cowriterFocusAnchorSeqRef.current += 1;
       setCowriterFocusAnchor({
@@ -356,6 +367,7 @@ function ChatConversationPanel({
         anchorOldString,
         anchorNewString,
         ...(affectedBlockIds.length > 0 ? { affectedBlockIds } : {}),
+        ...(affectedTopLevelIndices.length > 0 ? { affectedTopLevelIndices } : {}),
       });
     } else {
       setCowriterFocusAnchor(null);
