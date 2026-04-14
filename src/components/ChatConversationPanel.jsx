@@ -338,8 +338,15 @@ function ChatConversationPanel({
       options && typeof options.anchorOldString === "string" ? options.anchorOldString : "";
     const anchorNewString =
       options && typeof options.anchorNewString === "string" ? options.anchorNewString : "";
+    const affectedBlockIds =
+      options && Array.isArray(options.affectedBlockIds)
+        ? options.affectedBlockIds.map((x) => String(x || "").trim()).filter(Boolean)
+        : [];
     const hasFocus =
-      Boolean(anchorText) || Boolean(anchorOldString.trim()) || Boolean(anchorNewString.trim());
+      Boolean(anchorText) ||
+      Boolean(anchorOldString.trim()) ||
+      Boolean(anchorNewString.trim()) ||
+      affectedBlockIds.length > 0;
     if (hasFocus) {
       cowriterFocusAnchorSeqRef.current += 1;
       setCowriterFocusAnchor({
@@ -348,6 +355,7 @@ function ChatConversationPanel({
         anchorText,
         anchorOldString,
         anchorNewString,
+        ...(affectedBlockIds.length > 0 ? { affectedBlockIds } : {}),
       });
     } else {
       setCowriterFocusAnchor(null);
