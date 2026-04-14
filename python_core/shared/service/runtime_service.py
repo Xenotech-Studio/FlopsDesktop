@@ -377,6 +377,21 @@ class RuntimeService:
         )
         return {"ok": True}
 
+    def patch_cowriter_layout(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        cid = str(payload.get("conversation_id") or "").strip()
+        if not cid:
+            raise RuntimeErrorResponse(400, "conversation_id is required")
+        body = {k: v for k, v in payload.items() if k != "conversation_id"}
+        result = self.client_remote.patch_cowriter_layout(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            conversation_id=cid,
+            body=body,
+        )
+        return result if isinstance(result, dict) else {"ok": True}
+
     def get_model_config(self) -> Dict[str, Any]:
         session = self._load_session_or_raise()
         payload = self.client_remote.get_model_config(

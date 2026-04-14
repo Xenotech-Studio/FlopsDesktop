@@ -240,6 +240,15 @@ function registerIpcHandlers(opts) {
       throw e;
     }
   });
+  ipcMain.handle("core:chat:patchCowriterLayout", async (_event, payload) => {
+    const cid = String(payload?.conversation_id || "").trim();
+    if (!cid) throw new Error("conversation_id is required");
+    const { conversation_id: _omit, ...body } = payload || {};
+    return requestRuntimeWithAutoStart(
+      `/core/chat/conversations/${encodeURIComponent(cid)}/cowriter-layout`,
+      { method: "POST", body: JSON.stringify(body || {}) },
+    );
+  });
   ipcMain.handle("core:chat:deleteConversation", async (_event, conversationId) =>
     requestRuntimeWithAutoStart(`/core/chat/conversations/${encodeURIComponent(conversationId)}`, { method: "DELETE" }));
   ipcMain.handle("core:flowdoc:treeItem", async (_event, payload) => {

@@ -18,6 +18,8 @@ export function createAssistantChatStreamSession({
   onUsageEvent,
   /** SSE history_revision：持久化消息被服务端修订，需与 GET 会话对齐（流式中勿清块） */
   onHistoryRevision,
+  /** SSE cowriter_layout：服务端 FlowDoc 工具已更新会话 CoWriter 布局（不入消息表） */
+  onCowriterLayout,
 }) {
   let finalText = "";
   let streamDone = false;
@@ -303,6 +305,9 @@ export function createAssistantChatStreamSession({
     }
     if (eventPayload.type === "history_revision") {
       onHistoryRevision?.(eventPayload);
+    }
+    if (eventPayload.type === "cowriter_layout") {
+      onCowriterLayout?.(eventPayload);
     }
     if (eventPayload.done === true) {
       streamDone = true;

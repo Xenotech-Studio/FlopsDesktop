@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.11",
+    "date": "2026-04-14",
+    "changes": [
+      "支持CoWriter布局更新"
+    ]
+  },
+  {
     "version": "0.1.10",
     "date": "2026-04-11",
     "changes": [

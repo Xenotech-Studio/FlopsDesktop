@@ -120,6 +120,24 @@ class ClientRemote:
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
+    def patch_cowriter_layout(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        device_id: str,
+        conversation_id: str,
+        body: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path=f"/api/conversations/{conversation_id}/cowriter_layout",
+            token=access_token,
+            payload=body,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
     def upload_flowdoc_snapshot(
         self,
         *,
