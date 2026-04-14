@@ -168,6 +168,20 @@ html.electron-macos-inset-titlebar .app-content {
   min-height: 0;
 }
 
+/* Chat 页：顶栏 + 多会话栈；变量供 .conversation-bar 与 .chat-area 左右基线对齐 */
+.app-content > .chat-tab-layout {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  /* 与 .chat-area --chat-area-scrollbar-gutter 一致；左右取「单列 chat / CoWriter」两侧较大值，避免分栏开关时顶栏左右跳动 */
+  --conv-bar-scrollbar-gutter: 9px;
+  --conversation-bar-pad-inline-start: calc(14px + var(--conv-bar-scrollbar-gutter));
+  --conversation-bar-pad-inline-end: calc(10px + var(--conv-bar-scrollbar-gutter));
+}
+
 /* 多会话叠放：仅当前 tab 可见，其余 Panel 仍挂载 */
 .chat-panels-stack {
   position: relative;
@@ -178,7 +192,7 @@ html.electron-macos-inset-titlebar .app-content {
 }
 
 /* Chat 页主栈左右贴窗口缘（.app-content 已无水平 padding，无需负 margin 拉宽） */
-.app-content > .chat-panels-stack {
+.chat-tab-layout > .chat-panels-stack {
   margin-left: 0;
   margin-right: 0;
   /* 收紧与上方 .conversation-bar 之间的空隙（flex gap 仍在，此项抵消一部分） */
@@ -1630,14 +1644,20 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   flex-wrap: wrap;
 }
 
-/* 对话栏：左侧会话 tab，右侧新建/历史图标按钮（统一高度 30px 上下对齐） */
+/* 对话栏：左侧会话 tab，右侧新建/历史图标按钮（统一高度 30px 上下对齐）
+   左右 padding 与 .chat-area / CoWriter 分栏正文边距对齐（变量见 .chat-tab-layout）
+   z-index：主栈 .chat-panels-stack 有 margin-top 负值与顶栏重叠，须叠在聊天区之上以免被挡住 */
 .conversation-bar {
+  position: relative;
+  z-index: 2;
+  background: var(--color-bg, #ffffff);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-left: 6px;
-  margin-right: 6px;
+  box-sizing: border-box;
+  padding-inline-start: var(--conversation-bar-pad-inline-start, calc(14px + 9px));
+  padding-inline-end: var(--conversation-bar-pad-inline-end, calc(10px + 9px));
   height: 30px;
   flex-shrink: 0;
 }

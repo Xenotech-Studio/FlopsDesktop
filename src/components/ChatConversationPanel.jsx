@@ -68,6 +68,8 @@ function ChatConversationPanel({
   onRequestCloseTab,
   /** 流式回答进行中时上报，供顶部 tab 显示 loading */
   onStreamingChange,
+  /** 激活且 CoWriter 显隐变化时同步到 ChatTab，用于顶栏左内边距（见 cowriter-desktop.css变量） */
+  onActivePanelCowriterChange,
   modelMenuRef,
   modelMenuOpen,
   setModelMenuOpen,
@@ -1184,6 +1186,11 @@ function ChatConversationPanel({
     const row = chatBodyRowWidthPx;
     return effectiveCowriterPaneWidthPx(cowriterPaneWidth, row);
   }, [cowriterVisible, cowriterPaneWidth, chatBodyRowWidthPx]);
+
+  useLayoutEffect(() => {
+    if (!onActivePanelCowriterChange || !isActive) return;
+    onActivePanelCowriterChange(cowriterVisible);
+  }, [isActive, cowriterVisible, onActivePanelCowriterChange]);
 
   return (
     <FlowDocItemMetaProvider conversationId={panelId} fetchItemName={fetchFlowDocItemName}>

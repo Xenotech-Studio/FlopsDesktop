@@ -1,4 +1,22 @@
 /* CoWriter（Desktop）：布局与 FlopsWeb 对齐；消息滚动区为 .chat-area-scroll */
+
+/*
+ * 会话顶栏（.conversation-bar）在 CoWriter 模式下的左右内边距（纯聊天仍用 app.css .chat-tab-layout 默认）。
+ * --cowriter-conversation-bar-inline-start：左侧；默认与文档壳 --chat-doc-composer-inline 同为 16px。
+ * --cowriter-conversation-bar-scroll-pad：右侧滚动条内侧留白；单列统一为 10px，CoWriter 默认12px（略大），按需改数值。
+ */
+:root {
+  --cowriter-conversation-bar-inline-start: 16px;
+  --cowriter-conversation-bar-scroll-pad: 12px;
+}
+
+.app-content > .chat-tab-layout.chat-tab-layout--cowriter {
+  --conversation-bar-pad-inline-start: var(--cowriter-conversation-bar-inline-start);
+  --conversation-bar-pad-inline-end: calc(
+    var(--cowriter-conversation-bar-scroll-pad) + var(--conv-bar-scrollbar-gutter)
+  );
+}
+
 .chat-body {
   flex: 1;
   min-height: 0;
@@ -183,8 +201,11 @@
   flex-direction: column;
   min-height: 0;
   border: none;
-  /* 27px = FlopsWeb --composer-pill-height/2，与 .chat-body--cowriter 上变量一致 */
-  border-radius: var(--composer-pill-radius, 27px);
+  /* 27px = FlopsWeb --composer-pill-height/2；左下角单独收小，贴近 macOS 窗口圆角，减轻「文档比窗更圆」 */
+  --cowriter-doc-pane-radius: var(--composer-pill-radius, 27px);
+  --cowriter-doc-pane-radius-bl: 12px;
+  border-radius: var(--cowriter-doc-pane-radius) var(--cowriter-doc-pane-radius) var(--cowriter-doc-pane-radius)
+    var(--cowriter-doc-pane-radius-bl);
   background: var(--color-bg, #ffffff);
   overflow: hidden;
   box-shadow:

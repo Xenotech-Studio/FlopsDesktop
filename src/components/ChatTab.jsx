@@ -103,6 +103,12 @@ export default function ChatTab({
   const lastAppliedWelcomeFocusTickRef = useRef(-1);
   const emptyComposerStacked = useComposerStackedLayout(messageInput, emptyComposerTextareaRef);
 
+  /** 当前激活会话处于 CoWriter 分栏时加在 .chat-tab-layout 上，用于顶栏左内边距变量 */
+  const [activePanelCowriterLayout, setActivePanelCowriterLayout] = useState(false);
+  const onActivePanelCowriterChange = useCallback((v) => {
+    setActivePanelCowriterLayout(Boolean(v));
+  }, []);
+
   const welcomeAgentCount = Array.isArray(agentPickerOptions) ? agentPickerOptions.length : agentIdsLength;
 
   const runWelcomeAgentTabWiggle = useCallback(() => {
@@ -559,7 +565,9 @@ export default function ChatTab({
 
   // conversationList.length > 0: conversation bar + chat area + composer
   return (
-    <>
+    <div
+      className={`chat-tab-layout${activePanelCowriterLayout ? " chat-tab-layout--cowriter" : ""}`}
+    >
       <div className="conversation-bar" ref={historyDropdownRef}>
         <div className="conversation-tabs-wrap">
           <div className="conversation-tabs">
@@ -751,6 +759,7 @@ export default function ChatTab({
                   onError={onPanelError}
                   onRequestCloseTab={closeConversationTab}
                   onStreamingChange={onPanelStreamingChange}
+                  onActivePanelCowriterChange={onActivePanelCowriterChange}
                   modelMenuRef={modelMenuRef}
                   modelMenuOpen={modelMenuOpen}
                   setModelMenuOpen={handleModelMenuOpenChange}
@@ -772,6 +781,6 @@ export default function ChatTab({
           );
         })}
       </div>
-    </>
+    </div>
   );
 }
