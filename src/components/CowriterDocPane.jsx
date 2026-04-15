@@ -34,7 +34,8 @@ function flowdocHttpApiRoot(serverBaseUrl) {
 }
 
 const TEXT_PRESET_MENU_EST_W = 240;
-const TEXT_PRESET_MENU_EST_H = 148;
+/** 含「全屏打开」+ 分隔 + 字号分组 */
+const TEXT_PRESET_MENU_EST_H = 200;
 
 function clampCowriterTextPresetMenuPos(clientX, clientY) {
   const pad = 8;
@@ -194,9 +195,6 @@ function CowriterSingleDocSession({
     };
   }, [id, conversationId, ydoc, getAuthHeaders, token, authReady, tokenOk, wsServerUrl]);
 
-  const root = String(serverBaseUrl || "").trim().replace(/\/$/, "");
-  const externalHref = root && id ? `${root}/${id}` : "";
-
   if (!id) return null;
 
   return (
@@ -232,18 +230,6 @@ function CowriterSingleDocSession({
           </div>
         ) : null}
       </div>
-      {externalHref ? (
-        <div className="cowriter-doc-pane-footer">
-          <a
-            href={externalHref}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="cowriter-doc-pane-external-link"
-          >
-            在 FlowDoc 全屏打开
-          </a>
-        </div>
-      ) : null}
     </div>
   );
 }
@@ -266,8 +252,16 @@ export default function CowriterDocPane({
   onFocusAnchorHandled,
   chromeTextPreset,
   onChromeTextPresetChange,
+  /** 桌面端：经 Electron `shell.openExternal` 在系统默认浏览器打开 */
+  coreApi,
 }) {
   const ids = useMemo(() => (Array.isArray(openDocIds) ? openDocIds : []), [openDocIds]);
+  const flowdocFullscreenHref = useMemo(() => {
+    const root = String(serverBaseUrl || "").trim().replace(/\/$/, "");
+    const id = String(activeDocId || "").trim();
+    if (!root || !id) return "";
+    return `${root}/${id}`;
+  }, [serverBaseUrl, activeDocId]);
   const tabsScrollRef = useRef(null);
   const tabsTrackRef = useRef(null);
   const [treeSidebarOpen, setTreeSidebarOpen] = useState(false);
@@ -297,11 +291,27 @@ export default function CowriterDocPane({
   }, [textPresetMenuPos]);
 
   const handleDocStackContextMenu = useCallback((e) => {
-    if (e.target.closest(".cowriter-doc-pane-footer")) return;
     e.preventDefault();
     const { x, y } = clampCowriterTextPresetMenuPos(e.clientX, e.clientY);
     setTextPresetMenuPos({ x, y });
   }, []);
+
+  const openFlowdocInSystemBrowser = useCallback(
+    async (url) => {
+      const u = String(url || "").trim();
+      if (!u) return;
+      if (coreApi && typeof coreApi.openExternal === "function") {
+        try {
+          await coreApi.openExternal(u);
+          return;
+        } catch {
+          /* 回退到窗口打开（例如纯 Web 调试） */
+        }
+      }
+      window.open(u, "_blank", "noopener,noreferrer");
+    },
+    [coreApi],
+  );
 
   useEffect(() => {
     const handleFlowdocToast = (event) => {
@@ -498,10 +508,26 @@ export default function CowriterDocPane({
           ref={textPresetMenuRef}
           className="cowriter-doc-text-preset-menu"
           role="menu"
-          aria-label="文档字号"
+          aria-label="文档区快捷菜单"
           style={{ left: textPresetMenuPos.x, top: textPresetMenuPos.y }}
           onPointerDown={(ev) => ev.stopPropagation()}
         >
+          {flowdocFullscreenHref ? (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className="cowriter-doc-text-preset-menu-item"
+                onClick={() => {
+                  setTextPresetMenuPos(null);
+                  void openFlowdocInSystemBrowser(flowdocFullscreenHref);
+                }}
+              >
+                在 FlowDoc 全屏打开
+              </button>
+              <hr className="cowriter-doc-context-menu-sep" aria-hidden />
+            </>
+          ) : null}
           <div className="cowriter-doc-text-preset-menu-heading">文档字号</div>
           {[
             { value: "small", label: "更小" },

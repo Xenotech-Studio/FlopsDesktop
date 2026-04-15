@@ -1247,6 +1247,7 @@ function ChatConversationPanel({
             onFocusAnchorHandled={onCowriterFocusAnchorHandled}
             chromeTextPreset={cowriterChromeTextPreset}
             onChromeTextPresetChange={setCowriterChromeTextPreset}
+            coreApi={coreApi}
           />
           <div
             className="cowriter-doc-pane-resize-handle"

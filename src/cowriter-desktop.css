@@ -226,6 +226,12 @@
   pointer-events: none;
 }
 
+.cowriter-doc-context-menu-sep {
+  margin: 4px 0;
+  border: none;
+  border-top: 1px solid color-mix(in srgb, var(--color-border, #e5e5e5) 60%, transparent);
+}
+
 .cowriter-doc-text-preset-menu-item {
   display: block;
   width: 100%;
@@ -864,18 +870,6 @@ html[data-theme="dark"] .cowriter-doc-md-wrap:focus-within::-webkit-scrollbar-th
   margin: 0;
   font-size: 11px;
   color: var(--color-text-muted);
-}
-
-.cowriter-doc-pane-footer {
-  flex-shrink: 0;
-  padding: 6px 10px;
-  border-top: 1px solid color-mix(in srgb, var(--color-border) 38%, transparent);
-  background: var(--color-bg);
-}
-
-.cowriter-doc-pane-external-link {
-  font-size: 12px;
-  color: var(--color-text);
 }
 
 .cowriter-doc-pane-placeholder {
