@@ -1,5 +1,10 @@
 /** Desktop：每会话 CoWriter 布局持久化（与 Web 结构兼容） */
 
+import {
+  COWRITER_PANE_MAX_WIDTH_CAP_PX,
+  normalizeCowriterChromeTextPreset,
+} from "../utils/cowriterEditorChromePreset.js";
+
 /** 主进程 macOS 菜单「清除界面布局缓存」删除的键须与此一致，见 `main/uiLayoutCacheKeys.js` */
 export const CHAT_LAYOUT_STORAGE_KEY = "flops-desktop-conversation-layout-v1";
 
@@ -51,38 +56,56 @@ export function normalizeCowriterLayoutFromSaved(saved) {
   return one ? { ids: [one], active: one } : null;
 }
 
-/** 左侧文档区默认宽度（与窗口成比例；不持久化，每次进入 CoWriter 用当前公式） */
-export function defaultCowriterPaneWidthPx() {
-  if (typeof window === "undefined") return 600;
+/**
+ * 左侧文档区默认宽度（与 FlopsWeb cowriterPaneMetrics 一致）
+ * @param {string} [chromeTextPreset]
+ */
+export function defaultCowriterPaneWidthPx(chromeTextPreset = "default") {
+  const p = normalizeCowriterChromeTextPreset(chromeTextPreset);
+  if (typeof window === "undefined") {
+    if (p === "small") return 520;
+    if (p === "compact") return 560;
+    return 600;
+  }
   const w = window.innerWidth;
-  return Math.min(Math.round(w * 0.58), 720);
-}
-
-export function maxCowriterPaneWidthPx() {
-  if (typeof window === "undefined") return 920;
-  return Math.min(960, Math.floor(window.innerWidth * 0.72));
+  if (p === "default") {
+    return Math.min(Math.round(w * 0.58), 720);
+  }
+  const maxCap = maxCowriterPaneWidthPx(p);
+  const frac = p === "small" ? 0.52 : 0.55;
+  return Math.min(Math.round(w * frac), Math.round(maxCap * 0.9));
 }
 
 /**
- * 在「文档壳 + 左右 margin + 聊天列至少 CHAT_COWRITER_MIN_WIDTH_PX」约束下，
- * 文档内容区（inline width）允许的最大像素。
- * @param {number} rowInnerWidthPx `.chat-body` 行内容宽度
+ * @param {string} [chromeTextPreset]
  */
-export function maxCowriterPaneWidthForRow(rowInnerWidthPx) {
+export function maxCowriterPaneWidthPx(chromeTextPreset = "default") {
+  const p = normalizeCowriterChromeTextPreset(chromeTextPreset);
+  const cap = COWRITER_PANE_MAX_WIDTH_CAP_PX[p] ?? COWRITER_PANE_MAX_WIDTH_CAP_PX.default;
+  if (typeof window === "undefined") return cap;
+  return Math.min(cap, Math.floor(window.innerWidth * 0.72));
+}
+
+/**
+ * @param {number} rowInnerWidthPx `.chat-body` 行内容宽度
+ * @param {string} [chromeTextPreset]
+ */
+export function maxCowriterPaneWidthForRow(rowInnerWidthPx, chromeTextPreset = "default") {
   const row = Math.floor(Number(rowInnerWidthPx));
-  if (!Number.isFinite(row) || row <= 0) return maxCowriterPaneWidthPx();
+  if (!Number.isFinite(row) || row <= 0) return maxCowriterPaneWidthPx(chromeTextPreset);
   const byChat = row - COWRITER_DOC_SHELL_MARGIN_H_PX - CHAT_COWRITER_MIN_WIDTH_PX;
   const maxByRow = Math.max(0, byChat);
-  return Math.min(maxCowriterPaneWidthPx(), maxByRow);
+  return Math.min(maxCowriterPaneWidthPx(chromeTextPreset), maxByRow);
 }
 
 /**
  * 用户保存的文档宽度与当前行宽下的「有效」展示宽度（不修改用户保存值）。
  * @param {number} userW
  * @param {number} rowInnerWidthPx
+ * @param {string} [chromeTextPreset]
  */
-export function effectiveCowriterPaneWidthPx(userW, rowInnerWidthPx) {
-  const maxAllowed = maxCowriterPaneWidthForRow(rowInnerWidthPx);
+export function effectiveCowriterPaneWidthPx(userW, rowInnerWidthPx, chromeTextPreset = "default") {
+  const maxAllowed = maxCowriterPaneWidthForRow(rowInnerWidthPx, chromeTextPreset);
   const u = Math.round(Number(userW));
   if (!Number.isFinite(u)) return maxAllowed;
   return Math.min(u, maxAllowed);
@@ -92,14 +115,15 @@ export function effectiveCowriterPaneWidthPx(userW, rowInnerWidthPx) {
  * 拖拽或初始化时钳制「用户设定」的文档宽度。
  * @param {number} w
  * @param {number} [rowInnerWidthPx] 若缺省或无效，仅按全局 min/max（与旧行为一致）
+ * @param {string} [chromeTextPreset]
  */
-export function clampCowriterPaneWidthPx(w, rowInnerWidthPx) {
+export function clampCowriterPaneWidthPx(w, rowInnerWidthPx, chromeTextPreset = "default") {
   if (rowInnerWidthPx == null || !Number.isFinite(Number(rowInnerWidthPx)) || Number(rowInnerWidthPx) <= 0) {
     const min = 320;
-    const max = maxCowriterPaneWidthPx();
+    const max = maxCowriterPaneWidthPx(chromeTextPreset);
     return Math.max(min, Math.min(max, Math.round(Number(w))));
   }
-  const maxAllowed = maxCowriterPaneWidthForRow(rowInnerWidthPx);
+  const maxAllowed = maxCowriterPaneWidthForRow(rowInnerWidthPx, chromeTextPreset);
   const minAllowed = Math.min(320, maxAllowed);
   const x = Math.round(Number(w));
   if (!Number.isFinite(x)) return minAllowed;

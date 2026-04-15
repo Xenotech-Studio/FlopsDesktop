@@ -31,6 +31,10 @@ import {
   clampCowriterPaneWidthPx,
   effectiveCowriterPaneWidthPx,
 } from "../lib/cowriterLayoutStorage.js";
+import {
+  COWRITER_CHROME_TEXT_PRESET_STORAGE_KEY,
+  readCowriterChromeTextPreset,
+} from "../utils/cowriterEditorChromePreset.js";
 import { focusOptionsFromServerFocus, serverFocusBodyFromOptions } from "../lib/cowriterServerLayout.js";
 import { setFlowdocRemoteBase } from "../apis/file_to_url.js";
 
@@ -133,9 +137,11 @@ function ChatConversationPanel({
   const cowriterFocusAnchorSeqRef = useRef(0);
   /** 与服务端 cowriter_layout_seq 对齐；SSE 仅当 seq 更大时应用 */
   const cowriterLayoutSeqRef = useRef(0);
-  const [cowriterPaneWidth, setCowriterPaneWidth] = useState(() =>
-    clampCowriterPaneWidthPx(defaultCowriterPaneWidthPx()),
-  );
+  const [cowriterChromeTextPreset, setCowriterChromeTextPreset] = useState(() => readCowriterChromeTextPreset());
+  const [cowriterPaneWidth, setCowriterPaneWidth] = useState(() => {
+    const preset = readCowriterChromeTextPreset();
+    return clampCowriterPaneWidthPx(defaultCowriterPaneWidthPx(preset), undefined, preset);
+  });
   const [cowriterPaneResizing, setCowriterPaneResizing] = useState(false);
   const cowriterPaneResizingRef = useRef(false);
   const cowriterPaneResizeStartX = useRef(0);
@@ -165,6 +171,14 @@ function ChatConversationPanel({
   }, [cowriterPaneResizing]);
 
   useEffect(() => {
+    try {
+      window.localStorage.setItem(COWRITER_CHROME_TEXT_PRESET_STORAGE_KEY, cowriterChromeTextPreset);
+    } catch {
+      /* ignore */
+    }
+  }, [cowriterChromeTextPreset]);
+
+  useEffect(() => {
     cowriterWasVisibleRef.current = false;
   }, [panelId]);
 
@@ -183,10 +197,12 @@ function ChatConversationPanel({
     if (vis && !cowriterWasVisibleRef.current) {
       cowriterPaneUserDraggedRef.current = false;
       const row = chatBodyRowWidthRef.current > 0 ? chatBodyRowWidthRef.current : undefined;
-      setCowriterPaneWidth(clampCowriterPaneWidthPx(defaultCowriterPaneWidthPx(), row));
+      setCowriterPaneWidth(
+        clampCowriterPaneWidthPx(defaultCowriterPaneWidthPx(cowriterChromeTextPreset), row, cowriterChromeTextPreset),
+      );
     }
     cowriterWasVisibleRef.current = vis;
-  }, [chatLayoutMode, cowriterOpenDocIds.length, conversationDeleted]);
+  }, [chatLayoutMode, cowriterOpenDocIds.length, conversationDeleted, cowriterChromeTextPreset]);
 
   /**
    * 未手动拖过分栏时：`.chat-body` 行宽变化则按当前窗口默认比例重算文档宽度。
@@ -197,8 +213,14 @@ function ChatConversationPanel({
     if (!cowriterLayoutSyncRef.current || cowriterPaneUserDraggedRef.current) return;
     if (cowriterPaneResizingRef.current) return;
     if (chatBodyRowWidthPx <= 0) return;
-    setCowriterPaneWidth(clampCowriterPaneWidthPx(defaultCowriterPaneWidthPx(), chatBodyRowWidthPx));
-  }, [chatBodyRowWidthPx, isActive]);
+    setCowriterPaneWidth(
+      clampCowriterPaneWidthPx(
+        defaultCowriterPaneWidthPx(cowriterChromeTextPreset),
+        chatBodyRowWidthPx,
+        cowriterChromeTextPreset,
+      ),
+    );
+  }, [chatBodyRowWidthPx, isActive, cowriterChromeTextPreset]);
 
   /** 测量 `.chat-body` 行宽 */
   useLayoutEffect(() => {
@@ -230,6 +252,7 @@ function ChatConversationPanel({
       const next = clampCowriterPaneWidthPx(
         cowriterPaneResizeStartWidth.current + deltaX,
         row > 0 ? row : undefined,
+        cowriterChromeTextPreset,
       );
       setCowriterPaneWidth(next);
     };
@@ -252,7 +275,7 @@ function ChatConversationPanel({
       document.body.style.userSelect = "";
       document.body.style.cursor = "";
     };
-  }, [cowriterPaneResizing]);
+  }, [cowriterPaneResizing, cowriterChromeTextPreset]);
 
   const onCowriterPaneResizeStart = useCallback((e) => {
     e.preventDefault();
@@ -1184,8 +1207,14 @@ function ChatConversationPanel({
   const cowriterPaneEffectiveWidthPx = useMemo(() => {
     if (!cowriterVisible) return cowriterPaneWidth;
     const row = chatBodyRowWidthPx;
-    return effectiveCowriterPaneWidthPx(cowriterPaneWidth, row);
-  }, [cowriterVisible, cowriterPaneWidth, chatBodyRowWidthPx]);
+    return effectiveCowriterPaneWidthPx(cowriterPaneWidth, row, cowriterChromeTextPreset);
+  }, [cowriterVisible, cowriterPaneWidth, chatBodyRowWidthPx, cowriterChromeTextPreset]);
+
+  useEffect(() => {
+    if (!cowriterVisible) return;
+    if (chatBodyRowWidthPx <= 0) return;
+    setCowriterPaneWidth((w) => clampCowriterPaneWidthPx(w, chatBodyRowWidthPx, cowriterChromeTextPreset));
+  }, [cowriterChromeTextPreset, cowriterVisible, chatBodyRowWidthPx]);
 
   useLayoutEffect(() => {
     if (!onActivePanelCowriterChange || !isActive) return;
@@ -1200,6 +1229,7 @@ function ChatConversationPanel({
           className={`cowriter-doc-pane-shell${
             cowriterPaneResizing ? " cowriter-doc-pane-shell--resizing" : ""
           }`}
+          data-cowriter-chrome-text-preset={cowriterChromeTextPreset}
           style={{ width: `${cowriterPaneEffectiveWidthPx}px` }}
         >
           <CowriterDocPane
@@ -1215,6 +1245,8 @@ function ChatConversationPanel({
             onClosePane={exitCowriterLayout}
             focusAnchorRequest={cowriterFocusAnchor}
             onFocusAnchorHandled={onCowriterFocusAnchorHandled}
+            chromeTextPreset={cowriterChromeTextPreset}
+            onChromeTextPresetChange={setCowriterChromeTextPreset}
           />
           <div
             className="cowriter-doc-pane-resize-handle"
