@@ -6,6 +6,7 @@ import {
   ToolBlockRenderer,
   ToolPackageNavLineContent,
   ContextCompressDivider,
+  UserMessageContent,
 } from "../flops-chat-ui";
 import DocumentBlockWrap from "./DocumentBlockWrap.jsx";
 import { formatUsageTiny, formatUsageHoverDetail } from "../utils/formatUsage.js";
@@ -275,7 +276,9 @@ function ChatConversationMessagesInner({
                           {msg.metadata?.timestamp ? (
                             <div className="user-message-time">{formatMessageTime(msg.metadata.timestamp)}</div>
                           ) : null}
-                          <div className="bubble user-bubble">{msg.content}</div>
+                          <div className="bubble user-bubble">
+                            <UserMessageContent content={msg.content} />
+                          </div>
                         </div>
                       </Fragment>
                     );

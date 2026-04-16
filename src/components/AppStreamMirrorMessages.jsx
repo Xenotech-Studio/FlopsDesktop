@@ -1,5 +1,11 @@
 import React, { memo, useMemo } from "react";
-import { mergeDocumentBlocks, formatMessageTime, MarkdownContent, ToolBlockRenderer } from "../flops-chat-ui";
+import {
+  mergeDocumentBlocks,
+  formatMessageTime,
+  MarkdownContent,
+  ToolBlockRenderer,
+  UserMessageContent,
+} from "../flops-chat-ui";
 import DocumentBlockWrap from "./DocumentBlockWrap.jsx";
 
 function arePropsEqual(prev, next) {
@@ -187,7 +193,7 @@ function AppStreamMirrorMessagesInner({
                             ) : null}
                           </>
                         ) : isUser ? (
-                          msg.content
+                          <UserMessageContent content={msg.content} />
                         ) : (
                           <MarkdownContent
                             text={msg.content}
