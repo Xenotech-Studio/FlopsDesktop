@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { ListTree, X } from "lucide-react";
 import * as Y from "yjs";
 import RichEditor from "../flowdoc-editor-core/Editor.jsx";
+import PaperEditor from "../flowdoc-editor-core/PaperEditor.jsx";
 import { FastapiWSProvider } from "../flowdoc-editor-core/SyncProvider.js";
 import { DocTreeManager } from "../tree/DocTreeManager.js";
 import { formatFlowDocCardHeaderTitle, useFlowDocItemTitle } from "../flops-chat-ui";
@@ -99,7 +100,7 @@ function CowriterDocTabSegment({ docId, conversationId, isActive, onSelect, onCl
 }
 
 /**
- * 单个文档：Yjs + WS + RichEditor；隐藏时仍挂载以保持协同连接。
+ * 单个文档：富文本为 Yjs + WS + RichEditor；Paper 为 PaperEditor（无 Yjs）。隐藏时富文本仍挂载以保持协同连接。
  */
 function CowriterSingleDocSession({
   docId,
@@ -111,6 +112,7 @@ function CowriterSingleDocSession({
   focusAnchorRequest,
   onFocusAnchorHandled,
   chromeTextPreset,
+  coreApi,
 }) {
   const id = typeof docId === "string" ? docId.trim() : "";
 
@@ -125,10 +127,10 @@ function CowriterSingleDocSession({
     [getAuthHeaders, conversationId, treeBase],
   );
 
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- 按 docId 换新文档
-  const ydoc = useMemo(() => new Y.Doc(), [id]);
-
-  const [provider, setProvider] = useState(null);
+  const [docKind, setDocKind] = useState("loading");
+  const [paperPdfUrl, setPaperPdfUrl] = useState("");
+  const [paperMeta, setPaperMeta] = useState(null);
+  const [docLoadError, setDocLoadError] = useState("");
 
   const authReady = typeof getAuthHeaders === "function";
   const tokenOk = typeof token === "string" && token.trim().length > 0;
@@ -137,8 +139,60 @@ function CowriterSingleDocSession({
   const httpRoot = flowdocHttpApiRoot(serverBaseUrl);
   const wsServerUrl = flowdocWsServerUrl(serverBaseUrl);
 
+  const externalHref =
+    id && String(serverBaseUrl || "").trim()
+      ? `${String(serverBaseUrl).trim().replace(/\/$/, "")}/${id}`
+      : "";
+
   useEffect(() => {
-    if (!id || !authReady || !tokenOk || !httpRoot) return undefined;
+    if (!id || !authReady || !tokenOk) {
+      setDocKind("loading");
+      setPaperMeta(null);
+      setPaperPdfUrl("");
+      setDocLoadError("");
+      return undefined;
+    }
+    let cancelled = false;
+    setDocKind("loading");
+    setDocLoadError("");
+    (async () => {
+      try {
+        const item = await treeManager.getItem(id);
+        if (cancelled) return;
+        const t = item?.type;
+        if (t === "paper") {
+          const meta = item.meta && typeof item.meta === "object" ? item.meta : {};
+          setPaperPdfUrl(typeof meta.pdf_url === "string" ? meta.pdf_url : "");
+          setPaperMeta({ ...meta });
+          setDocKind("paper");
+        } else if (t === "document") {
+          setPaperMeta(null);
+          setPaperPdfUrl("");
+          setDocKind("rich");
+        } else {
+          setPaperMeta(null);
+          setPaperPdfUrl("");
+          setDocKind("unsupported");
+        }
+      } catch (e) {
+        if (!cancelled) {
+          setDocLoadError(e?.message || "加载文档信息失败");
+          setDocKind("error");
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [id, treeManager, authReady, tokenOk]);
+
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- 按 docId 换新文档
+  const ydoc = useMemo(() => new Y.Doc(), [id]);
+
+  const [provider, setProvider] = useState(null);
+
+  useEffect(() => {
+    if (docKind !== "rich" || !id || !authReady || !tokenOk || !httpRoot) return undefined;
     const ac = new AbortController();
     const cid = String(conversationId || "").trim();
     const q = cid ? `?conversation_id=${encodeURIComponent(cid)}` : "";
@@ -158,10 +212,10 @@ function CowriterSingleDocSession({
       }
     })();
     return () => ac.abort();
-  }, [id, conversationId, ydoc, getAuthHeaders, authReady, tokenOk, httpRoot]);
+  }, [docKind, id, conversationId, ydoc, getAuthHeaders, authReady, tokenOk, httpRoot]);
 
   useEffect(() => {
-    if (!id || !authReady || !tokenOk || !wsServerUrl) {
+    if (docKind !== "rich" || !id || !authReady || !tokenOk || !wsServerUrl) {
       return undefined;
     }
 
@@ -193,9 +247,68 @@ function CowriterSingleDocSession({
       }
       window.setTimeout(() => setProvider(null), 0);
     };
-  }, [id, conversationId, ydoc, getAuthHeaders, token, authReady, tokenOk, wsServerUrl]);
+  }, [docKind, id, conversationId, ydoc, getAuthHeaders, token, authReady, tokenOk, wsServerUrl]);
 
   if (!id) return null;
+
+  let body = null;
+  if (!missingTokenMsg) {
+    if (docKind === "loading") {
+      body = (
+        <div className="cowriter-doc-pane-placeholder" aria-busy="true">
+          <p>正在加载文档…</p>
+        </div>
+      );
+    } else if (docKind === "error") {
+      body = (
+        <div className="cowriter-doc-pane-placeholder cowriter-doc-pane-error">
+          <p>{docLoadError}</p>
+        </div>
+      );
+    } else if (docKind === "unsupported") {
+      body = (
+        <div className="cowriter-doc-pane-placeholder">
+          <p className="cowriter-doc-pane-empty">此文档类型暂不能在 Cowriter 中打开（当前支持富文本与 Paper）。</p>
+        </div>
+      );
+    } else if (docKind === "paper") {
+      body = (
+        <div className="cowriter-doc-pane-body cowriter-doc-pane-body--paper cowriter-doc-session-body">
+          <PaperEditor
+            docId={id}
+            pdfUrl={paperPdfUrl}
+            paperMeta={paperMeta}
+            onPdfUrlChange={setPaperPdfUrl}
+            onPaperMetaChange={setPaperMeta}
+            viewModeTogglePlacement="bottom"
+          />
+        </div>
+      );
+    } else if (docKind === "rich") {
+      body = (
+        <div className="cowriter-doc-pane-body cowriter-doc-pane-body--rich cowriter-doc-session-body">
+          {!provider ? (
+            <div className="cowriter-doc-pane-placeholder" aria-busy="true">
+              <p>正在连接协同编辑…</p>
+            </div>
+          ) : (
+            <div className="cowriter-rich-editor-wrap">
+              <RichEditor
+                ydoc={ydoc}
+                provider={provider}
+                docId={id}
+                treeManager={treeManager}
+                focusAnchorRequest={focusAnchorRequest}
+                onFocusAnchorHandled={onFocusAnchorHandled}
+                editorPaneHidden={hidden}
+                chromeTextPreset={chromeTextPreset}
+              />
+            </div>
+          )}
+        </div>
+      );
+    }
+  }
 
   return (
     <div
@@ -204,32 +317,33 @@ function CowriterSingleDocSession({
       aria-labelledby={`cowriter-tab-${id}`}
       hidden={hidden}
     >
-      <div className="cowriter-doc-pane-body cowriter-doc-pane-body--rich cowriter-doc-session-body">
-        {missingTokenMsg ? (
+      {missingTokenMsg ? (
+        <div className="cowriter-doc-pane-body cowriter-doc-pane-body--rich cowriter-doc-session-body">
           <div className="cowriter-doc-pane-placeholder cowriter-doc-pane-error">
             <p>{missingTokenMsg}</p>
           </div>
-        ) : null}
-        {!missingTokenMsg && !provider ? (
-          <div className="cowriter-doc-pane-placeholder" aria-busy="true">
-            <p>正在连接协同编辑…</p>
-          </div>
-        ) : null}
-        {!missingTokenMsg && provider ? (
-          <div className="cowriter-rich-editor-wrap">
-            <RichEditor
-              ydoc={ydoc}
-              provider={provider}
-              docId={id}
-              treeManager={treeManager}
-              focusAnchorRequest={focusAnchorRequest}
-              onFocusAnchorHandled={onFocusAnchorHandled}
-              editorPaneHidden={hidden}
-              chromeTextPreset={chromeTextPreset}
-            />
-          </div>
-        ) : null}
-      </div>
+        </div>
+      ) : (
+        body
+      )}
+      {externalHref ? (
+        <div className="cowriter-doc-pane-footer">
+          <a
+            href={externalHref}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="cowriter-doc-pane-external-link"
+            onClick={(e) => {
+              if (coreApi && typeof coreApi.openExternal === "function") {
+                e.preventDefault();
+                void coreApi.openExternal(externalHref);
+              }
+            }}
+          >
+            在 FlowDoc 全屏打开
+          </a>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -291,6 +405,7 @@ export default function CowriterDocPane({
   }, [textPresetMenuPos]);
 
   const handleDocStackContextMenu = useCallback((e) => {
+    if (e.target.closest(".cowriter-doc-pane-footer")) return;
     e.preventDefault();
     const { x, y } = clampCowriterTextPresetMenuPos(e.clientX, e.clientY);
     setTextPresetMenuPos({ x, y });
@@ -494,6 +609,7 @@ export default function CowriterDocPane({
             }
             onFocusAnchorHandled={onFocusAnchorHandled}
             chromeTextPreset={chromeTextPreset}
+            coreApi={coreApi}
           />
         ))}
       </div>
