@@ -1,21 +1,21 @@
 const path = require('path');
+const webpack = require('webpack');
 const HtmlWebpackPlugin = require('html-webpack-plugin');
 
-const paperPdfViewerLib = path.resolve(
-    __dirname,
-    '../src/flowdoc-editor-core/paperPdfViewerLib.js',
-);
-const paperPdfViewerLibWebpack = path.resolve(
-    __dirname,
-    '../src/flowdoc-editor-core/paperPdfViewerLib.webpack.js',
+const rootDir = path.resolve(__dirname, '..');
+const paperPdfViewerLibWebpack = path.join(
+    rootDir,
+    'src',
+    'flowdoc-editor-core',
+    'paperPdfViewerLib.webpack.js',
 );
 
 module.exports = {
     entry: path.resolve(__dirname, '../src/index.js'),
     resolve: {
+        modules: [path.join(rootDir, 'node_modules'), 'node_modules'],
         alias: {
             '@': path.resolve(__dirname, '../src'),
-            [paperPdfViewerLib]: paperPdfViewerLibWebpack,
         },
     },
     output: {
@@ -52,6 +52,12 @@ module.exports = {
         ],
     },
     plugins: [
+        // beforeResolve 匹配的是 request（如 ./paperPdfViewerLib.js），不是绝对路径；限定 context 避免误伤
+        new webpack.NormalModuleReplacementPlugin(/^\.\/paperPdfViewerLib\.js$/, (resolveData) => {
+            const ctx = String(resolveData.context || '').replace(/\\/g, '/');
+            if (!ctx.includes('flowdoc-editor-core')) return;
+            resolveData.request = paperPdfViewerLibWebpack;
+        }),
         new HtmlWebpackPlugin({
             template: path.resolve(__dirname, '../public/index.html'),
         }),
