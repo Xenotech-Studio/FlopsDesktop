@@ -280,6 +280,7 @@ function CowriterSingleDocSession({
             paperMeta={paperMeta}
             onPdfUrlChange={setPaperPdfUrl}
             onPaperMetaChange={setPaperMeta}
+            getAuthHeaders={getAuthHeaders}
             viewModeTogglePlacement="bottom"
           />
         </div>

@@ -1,11 +1,21 @@
 const path = require('path');
 const HtmlWebpackPlugin = require('html-webpack-plugin');
 
+const paperPdfViewerLib = path.resolve(
+    __dirname,
+    '../src/flowdoc-editor-core/paperPdfViewerLib.js',
+);
+const paperPdfViewerLibWebpack = path.resolve(
+    __dirname,
+    '../src/flowdoc-editor-core/paperPdfViewerLib.webpack.js',
+);
+
 module.exports = {
     entry: path.resolve(__dirname, '../src/index.js'),
     resolve: {
         alias: {
             '@': path.resolve(__dirname, '../src'),
+            [paperPdfViewerLib]: paperPdfViewerLibWebpack,
         },
     },
     output: {
@@ -14,6 +24,10 @@ module.exports = {
     },
     module: {
         rules: [
+            {
+                test: /pdf\.worker\.min\.mjs$/,
+                type: 'asset/resource',
+            },
             {
                 test: /\.(js|jsx)$/,
                 exclude: /node_modules/,
