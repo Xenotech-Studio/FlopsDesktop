@@ -280,8 +280,6 @@ html[data-theme="dark"] .cowriter-doc-text-preset-menu-item--active {
   --cowriter-doc-tab-min-width: 72px;
   /* 横向滚动时目录右侧渐变向右多伸出的距离（可与 --cowriter-doc-tab-capsule-height 同量级微调） */
   --cowriter-doc-catalog-fade-past-edge: 28px;
-  /* Paper：底渐变用 mask 在底部留出该高度不叠色；条带仍 bottom:0 贴底 */
-  --cowriter-doc-paper-bottom-fade-offset: calc(60px + max(14px, env(safe-area-inset-bottom, 0px)));
   position: relative;
   display: flex;
   flex-direction: column;
@@ -749,7 +747,7 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
   margin-top: var(--cowriter-rich-editor-top-gap, 12px);
 }
 
-/* 正文区顶/底：仅均匀渐变；Paper 底条见下条（贴底 + mask） */
+/* 正文区顶/底：仅均匀渐变；Paper 底条在 PDF/HTML 视口内 */
 .cowriter-doc-pane-body--rich::before,
 .cowriter-doc-pane-body--rich::after,
 .cowriter-doc-pane-body--paper::before {
@@ -773,43 +771,23 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
   background: linear-gradient(to top, var(--color-bg, #ffffff), transparent);
 }
 
-.cowriter-doc-pane-body--paper::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: var(--chat-main-scrollbar-gutter, 12px);
-  bottom: 0;
-  height: calc(
-    var(--cowriter-doc-paper-bottom-fade-offset) + var(--chat-composer-backdrop-fade-height, 40px)
-  );
-  pointer-events: none;
-  z-index: 2;
-  background: linear-gradient(
-    to top,
-    transparent 0px,
-    var(--color-bg, #ffffff) var(--cowriter-doc-paper-bottom-fade-offset),
-    transparent 100%
-  );
-  -webkit-mask-image: linear-gradient(
-    to top,
-    transparent 0,
-    transparent var(--cowriter-doc-paper-bottom-fade-offset),
-    #000 var(--cowriter-doc-paper-bottom-fade-offset),
-    #000 100%
-  );
-  mask-image: linear-gradient(
-    to top,
-    transparent 0,
-    transparent var(--cowriter-doc-paper-bottom-fade-offset),
-    #000 var(--cowriter-doc-paper-bottom-fade-offset),
-    #000 100%
-  );
-}
-
 .cowriter-doc-pane-body--rich > *,
 .cowriter-doc-pane-body--paper > * {
   position: relative;
   z-index: 0;
+}
+
+.cowriter-doc-pane-body--paper .paper-pdfjs-root::after,
+.cowriter-doc-pane-body--paper .paper-html-view::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: var(--chat-composer-backdrop-fade-height, 40px);
+  pointer-events: none;
+  z-index: 4;
+  background: linear-gradient(to top, var(--color-bg, #ffffff), transparent);
 }
 
 .cowriter-rich-editor-wrap {
