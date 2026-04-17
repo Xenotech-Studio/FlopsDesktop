@@ -37,6 +37,7 @@ import {
 } from "../utils/cowriterEditorChromePreset.js";
 import { focusOptionsFromServerFocus, serverFocusBodyFromOptions } from "../lib/cowriterServerLayout.js";
 import { setFlowdocRemoteBase } from "../apis/file_to_url.js";
+import { setAuthHeadersGetter } from "../userSystem/app/index.js";
 
 function isConversationNotFoundError(e) {
   const m = String(e?.message || e || "").toLowerCase();
@@ -128,6 +129,11 @@ function ChatConversationPanel({
     if (dev) h["X-Flops-Device-Id"] = dev;
     return h;
   }, [session]);
+
+  useEffect(() => {
+    setAuthHeadersGetter(() => getAuthHeaders);
+    return () => setAuthHeadersGetter(null);
+  }, [getAuthHeaders]);
 
   const [chatLayoutMode, setChatLayoutMode] = useState("default");
   const [cowriterOpenDocIds, setCowriterOpenDocIds] = useState([]);
