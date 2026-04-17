@@ -128,16 +128,17 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                 if path == "/core/local_executor/devices":
                     _json_response(self, 200, service.proxy_local_executor_devices())
                     return
-                if path.startswith("/core/flowdoc/tree/item/"):
-                    item_suffix = path.split("/core/flowdoc/tree/item/", 1)[-1]
-                    doc_item_id = (item_suffix or "").strip()
-                    if not doc_item_id:
-                        _json_response(self, 400, {"success": False, "id": "", "reason": "missing doc_id"})
+                for _fd_prefix in ("/core/flowdoc/tree/item/", "/v1/flowdoc/tree/item/"):
+                    if path.startswith(_fd_prefix):
+                        item_suffix = path.split(_fd_prefix, 1)[-1]
+                        doc_item_id = (item_suffix or "").strip()
+                        if not doc_item_id:
+                            _json_response(self, 400, {"success": False, "id": "", "reason": "missing doc_id"})
+                            return
+                        qs = urllib.parse.parse_qs(parsed_url.query or "")
+                        conv = (qs.get("conversation_id") or [""])[0].strip()
+                        _json_response(self, 200, service.get_flowdoc_tree_item_meta(doc_item_id, conv))
                         return
-                    qs = urllib.parse.parse_qs(parsed_url.query or "")
-                    conv = (qs.get("conversation_id") or [""])[0].strip()
-                    _json_response(self, 200, service.get_flowdoc_tree_item_meta(doc_item_id, conv))
-                    return
                 _json_response(self, 404, {"ok": False, "error": "Not found"})
             except RuntimeErrorResponse as exc:
                 _json_response(self, exc.status_code, {"ok": False, "error": exc.detail})

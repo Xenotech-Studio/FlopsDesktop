@@ -258,7 +258,12 @@ function registerIpcHandlers(opts) {
     }
     const conversationId = payload && String(payload.conversation_id || "").trim();
     const q = conversationId ? `?conversation_id=${encodeURIComponent(conversationId)}` : "";
-    return requestRuntimeWithAutoStart(`/core/flowdoc/tree/item/${encodeURIComponent(docId)}${q}`);
+    try {
+      return await requestRuntimeWithAutoStart(`/core/flowdoc/tree/item/${encodeURIComponent(docId)}${q}`);
+    } catch (e) {
+      const msg = String(e?.message || e || "runtime_request_failed");
+      return { success: false, id: docId, reason: msg };
+    }
   });
   ipcMain.handle("core:chat:startConversation", async (_event, payload) =>
     requestRuntimeWithAutoStart("/core/chat/start", {
