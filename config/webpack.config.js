@@ -3,6 +3,9 @@ const webpack = require('webpack');
 const HtmlWebpackPlugin = require('html-webpack-plugin');
 
 const rootDir = path.resolve(__dirname, '..');
+/** 与 FlopsWeb `vite.config` 一致：dev 时把相对 `/api` 转到 Flops，避免仅开 webpack 时 404 */
+const devApiProxyTarget =
+    process.env.FLOPS_DEV_API_TARGET || process.env.FLOPS_WEB_PROXY_TARGET || 'https://flops.xenotech.studio';
 const paperPdfViewerLibWebpack = path.join(
     rootDir,
     'src',
@@ -67,5 +70,27 @@ module.exports = {
         port: 4000,
         hot: true,
         open: false,
+        proxy: [
+            {
+                context: ['/api/flowdoc/ws'],
+                target: devApiProxyTarget,
+                changeOrigin: true,
+                secure: true,
+                ws: true,
+            },
+            {
+                context: ['/api/ws'],
+                target: devApiProxyTarget,
+                changeOrigin: true,
+                secure: true,
+                ws: true,
+            },
+            {
+                context: ['/api'],
+                target: devApiProxyTarget,
+                changeOrigin: true,
+                secure: true,
+            },
+        ],
     },
 };

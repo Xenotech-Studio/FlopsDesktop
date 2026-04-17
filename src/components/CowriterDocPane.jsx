@@ -281,6 +281,7 @@ function CowriterSingleDocSession({
             onPdfUrlChange={setPaperPdfUrl}
             onPaperMetaChange={setPaperMeta}
             getAuthHeaders={getAuthHeaders}
+            remoteApiBase={String(serverBaseUrl || "").trim().replace(/\/$/, "")}
             viewModeTogglePlacement="bottom"
           />
         </div>
