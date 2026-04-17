@@ -280,7 +280,7 @@ html[data-theme="dark"] .cowriter-doc-text-preset-menu-item--active {
   --cowriter-doc-tab-min-width: 72px;
   /* 横向滚动时目录右侧渐变向右多伸出的距离（可与 --cowriter-doc-tab-capsule-height 同量级微调） */
   --cowriter-doc-catalog-fade-past-edge: 28px;
-  /* Paper：底渐变从此高度起向上淡入，避开底部 PDF/HTML 切换、页数/缩放条与 safe-area */
+  /* Paper：底渐变用 mask 在底部留出该高度不叠色；条带仍 bottom:0 贴底 */
   --cowriter-doc-paper-bottom-fade-offset: calc(60px + max(14px, env(safe-area-inset-bottom, 0px)));
   position: relative;
   display: flex;
@@ -749,11 +749,10 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
   margin-top: var(--cowriter-rich-editor-top-gap, 12px);
 }
 
-/* 正文区顶/底：仅均匀渐变（无纯色带），高度与聊天 composer 上沿渐变一致；Paper 与富文本一致 */
+/* 正文区顶/底：仅均匀渐变；Paper 底条见下条（贴底 + mask） */
 .cowriter-doc-pane-body--rich::before,
 .cowriter-doc-pane-body--rich::after,
-.cowriter-doc-pane-body--paper::before,
-.cowriter-doc-pane-body--paper::after {
+.cowriter-doc-pane-body--paper::before {
   content: '';
   position: absolute;
   left: 0;
@@ -775,8 +774,31 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
 }
 
 .cowriter-doc-pane-body--paper::after {
-  bottom: var(--cowriter-doc-paper-bottom-fade-offset);
+  content: '';
+  position: absolute;
+  left: 0;
+  right: var(--chat-main-scrollbar-gutter, 12px);
+  bottom: 0;
+  height: calc(
+    var(--cowriter-doc-paper-bottom-fade-offset) + var(--chat-composer-backdrop-fade-height, 40px)
+  );
+  pointer-events: none;
+  z-index: 2;
   background: linear-gradient(to top, var(--color-bg, #ffffff), transparent);
+  -webkit-mask-image: linear-gradient(
+    to top,
+    transparent 0,
+    transparent var(--cowriter-doc-paper-bottom-fade-offset),
+    #000 calc(var(--cowriter-doc-paper-bottom-fade-offset) + 6px),
+    #000 100%
+  );
+  mask-image: linear-gradient(
+    to top,
+    transparent 0,
+    transparent var(--cowriter-doc-paper-bottom-fade-offset),
+    #000 calc(var(--cowriter-doc-paper-bottom-fade-offset) + 6px),
+    #000 100%
+  );
 }
 
 .cowriter-doc-pane-body--rich > *,
