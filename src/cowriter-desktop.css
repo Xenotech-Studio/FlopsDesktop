@@ -784,19 +784,24 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
   );
   pointer-events: none;
   z-index: 2;
-  background: linear-gradient(to top, var(--color-bg, #ffffff), transparent);
+  background: linear-gradient(
+    to top,
+    transparent 0px,
+    var(--color-bg, #ffffff) var(--cowriter-doc-paper-bottom-fade-offset),
+    transparent 100%
+  );
   -webkit-mask-image: linear-gradient(
     to top,
     transparent 0,
     transparent var(--cowriter-doc-paper-bottom-fade-offset),
-    #000 calc(var(--cowriter-doc-paper-bottom-fade-offset) + 6px),
+    #000 var(--cowriter-doc-paper-bottom-fade-offset),
     #000 100%
   );
   mask-image: linear-gradient(
     to top,
     transparent 0,
     transparent var(--cowriter-doc-paper-bottom-fade-offset),
-    #000 calc(var(--cowriter-doc-paper-bottom-fade-offset) + 6px),
+    #000 var(--cowriter-doc-paper-bottom-fade-offset),
     #000 100%
   );
 }
