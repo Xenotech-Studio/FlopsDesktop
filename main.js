@@ -26,15 +26,19 @@ const { UI_LAYOUT_LOCAL_STORAGE_KEYS } = require("./main/uiLayoutCacheKeys");
 
 const DEFAULT_SERVER_URL = "http://flops.xenotech.studio";
 const _updateBase = (process.env.FLOPS_SERVER_URL || DEFAULT_SERVER_URL).replace(/\/$/, "");
-const _updateFeedURL = `${_updateBase}/api/desktop-update`;
+/** Intel Mac 使用独立 feed，以便拉取 x64 的 latest-mac.yml（Apple 芯片仍为 /api/desktop-update）。 */
+const _desktopUpdateFeedBase =
+  process.platform === "darwin" && process.arch !== "arm64"
+    ? `${_updateBase}/api/desktop-update-mac-x64`
+    : `${_updateBase}/api/desktop-update`;
 if (!app.isPackaged) {
   const _devYml = path.join(__dirname, "dev-app-update.yml");
   try {
-    fs.writeFileSync(_devYml, `provider: generic\nurl: ${_updateFeedURL}\n`, "utf8");
+    fs.writeFileSync(_devYml, `provider: generic\nurl: ${_desktopUpdateFeedBase}\n`, "utf8");
   } catch (_) {}
   autoUpdater.forceDevUpdateConfig = true;
 }
-autoUpdater.setFeedURL({ provider: "generic", url: _updateFeedURL });
+autoUpdater.setFeedURL({ provider: "generic", url: _desktopUpdateFeedBase });
 
 app.setName("FlopsDesktop");
 

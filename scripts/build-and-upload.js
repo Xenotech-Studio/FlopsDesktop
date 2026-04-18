@@ -4,10 +4,10 @@
  * 配置优先级：FlopsDesktop/upload-config.json（已 gitignore）> 环境变量。
  * 配置文件格式：{ "FLOPS_SERVER_URL": "https://...", "FLOPS_ACCESS_TOKEN": "..." }
  *
- * 后端约定（macOS）：
- * - 同一版本会收到两次 POST：artifact=zip、artifact=dmg。需合并为一条记录，Web 后台只显示一个版本。
- * - 自动更新接口（electron-updater）：返回该版本的 .zip 下载地址。
- * - Web 后台「下载」按钮：返回该版本的 .dmg 下载地址。
+ * 后端约定（macOS，按架构分两条记录）：
+ * - platform=darwin-arm64（Apple 芯片）或 darwin-x64（Intel），由 release/ 目录或环境变量 FLOPS_DESKTOP_MAC_PLATFORM 判定。
+ * - 同一架构同一版本两次 POST：artifact=zip、artifact=dmg，合并为一条记录。
+ * - Apple 芯片自动更新：/api/desktop-update/latest-mac.yml；Intel：客户端 feed 指向 …/api/desktop-update-mac-x64。
  * - 若某版本缺少 zip 或 dmg 任一，则该版本视为损坏：Web 不展示、自动更新接口不返回该版本。
  */
 
@@ -16,7 +16,13 @@ const path = require("path");
 const fs = require("fs");
 const rootDir = path.resolve(__dirname, "..");
 const releaseMeta = require("./release-metadata.js");
-const buildTarget = (process.argv[2] || "desktop").toLowerCase() === "quick" ? "quick" : "desktop";
+const rawBuildTarget = (process.argv[2] || "desktop").toLowerCase();
+const buildTarget =
+  rawBuildTarget === "quick"
+    ? "quick"
+    : rawBuildTarget === "desktop-mac-x64"
+      ? "desktop-mac-x64"
+      : "desktop";
 
 const configPath = path.join(rootDir, "upload-config.json");
 let baseUrl = (process.env.FLOPS_SERVER_URL || "").trim().replace(/\/$/, "");
@@ -55,6 +61,21 @@ const pkgVersion = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json")
 const files = fs.readdirSync(releaseDir);
 const isWin = process.platform === "win32";
 
+function detectMacDistributionPlatform() {
+  const env = (process.env.FLOPS_DESKTOP_MAC_PLATFORM || "").trim().toLowerCase();
+  if (env === "darwin-arm64" || env === "darwin-x64") return env;
+  if (buildTarget === "desktop-mac-x64") return "darwin-x64";
+  const hasArmDir = fs.existsSync(path.join(releaseDir, "mac-arm64"));
+  const hasX64Dir = fs.existsSync(path.join(releaseDir, "mac-x64"));
+  if (hasX64Dir && !hasArmDir) return "darwin-x64";
+  if (hasArmDir && !hasX64Dir) return "darwin-arm64";
+  if (hasArmDir && hasX64Dir) {
+    return process.arch === "arm64" ? "darwin-arm64" : "darwin-x64";
+  }
+  if (fs.existsSync(path.join(releaseDir, "mac"))) return "darwin-arm64";
+  return "darwin-arm64";
+}
+
 /** 要上传的项：{ path, filename, platform, artifact }，artifact 仅 macOS 有：zip | dmg */
 let toUpload = [];
 if (isWin) {
@@ -76,8 +97,10 @@ if (isWin) {
     if (!dmgFile) console.error("  - 缺少 .dmg（Web 后台下载需要）");
     process.exit(1);
   }
-  toUpload.push({ path: path.join(releaseDir, zipFile), filename: zipFile, platform: "darwin", artifact: "zip" });
-  toUpload.push({ path: path.join(releaseDir, dmgFile), filename: dmgFile, platform: "darwin", artifact: "dmg" });
+  const macPlatform = detectMacDistributionPlatform();
+  console.log("macOS upload platform:", macPlatform);
+  toUpload.push({ path: path.join(releaseDir, zipFile), filename: zipFile, platform: macPlatform, artifact: "zip" });
+  toUpload.push({ path: path.join(releaseDir, dmgFile), filename: dmgFile, platform: macPlatform, artifact: "dmg" });
 }
 
 if (!baseUrl || !token) {

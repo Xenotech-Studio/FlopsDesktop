@@ -494,7 +494,10 @@ function registerIpcHandlers(opts) {
     if (autoUpdater) autoUpdater.quitAndInstall(false, true);
   });
   ipcMain.handle("app:getVersionHistory", async () => {
-    const platform = process.platform === "win32" ? "win32" : "darwin";
+    let platform = "win32";
+    if (process.platform === "darwin") {
+      platform = process.arch === "arm64" ? "darwin-arm64" : "darwin-x64";
+    }
     const url = `${updateBaseUrl}/api/desktop-update/releases?platform=${platform}`;
     return new Promise((resolve) => {
       const mod = url.startsWith("https") ? https : http;

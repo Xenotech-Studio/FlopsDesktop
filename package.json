@@ -11,6 +11,8 @@
         "cli": "node scripts/run-cli-dev.js",
         "build": "node ./scripts/build-all.js",
         "build:upload": "node ./scripts/build-and-upload.js",
+        "build:mac-x64": "node ./scripts/build-all.js desktop-mac-x64",
+        "build:upload:mac-x64": "node ./scripts/build-and-upload.js desktop-mac-x64",
         "cli:build-upload": "node ./scripts/build-cli-upload.js",
         "build:install": "node ./scripts/build-and-install.js",
         "builded:install": "node ./scripts/install-silent.js",
@@ -93,6 +95,9 @@
             "target": [
                 "dmg",
                 "zip"
+            ],
+            "arch": [
+                "arm64"
             ],
             "category": "public.app-category.developer-tools"
         },
