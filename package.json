@@ -1,6 +1,6 @@
 {
     "name": "FlopsDesktop",
-    "version": "0.0.18",
+    "version": "0.0.19",
     "main": "main.js",
     "license": "MIT",
     "scripts": {
@@ -96,9 +96,7 @@
                 "dmg",
                 "zip"
             ],
-            "arch": [
-                "arm64"
-            ],
+            "defaultArch": "arm64",
             "category": "public.app-category.developer-tools"
         },
         "win": {
