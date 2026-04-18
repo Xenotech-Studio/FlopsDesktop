@@ -1507,8 +1507,72 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   display: contents;
 }
 
-.chat-composer-chrome .chat-composer-model-agent-row > .desktop-chat-usage-composer-footer {
+.chat-composer-chrome .chat-composer-model-agent-row > .chat-composer-trailing-widgets {
   margin-left: auto;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.chat-composer-chrome .chat-composer-trailing-widgets > .desktop-chat-usage-composer-footer {
+  margin-left: 0;
+}
+
+.chat-composer-wrap .usage-hover-tooltip-trigger.chat-composer-context-ring-tooltip {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  line-height: 0;
+  flex-shrink: 0;
+}
+
+.chat-composer-wrap
+  .usage-hover-tooltip-trigger.chat-composer-context-ring-tooltip.usage-hover-tooltip-trigger--clickable {
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.chat-composer-wrap
+  .usage-hover-tooltip-trigger.chat-composer-context-ring-tooltip.usage-hover-tooltip-trigger--clickable:focus-visible {
+  outline: 2px solid #3b82f6;
+  outline-offset: 2px;
+}
+
+.chat-composer-context-ring-pack {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  font-size: 16px;
+  line-height: 1;
+}
+
+.chat-composer-context-ring-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.composer-context-ring-svg {
+  display: block;
+  flex-shrink: 0;
+}
+
+.composer-context-ring-svg .composer-context-ring-track {
+  stroke: #d4d4d4;
+  opacity: 0.95;
+}
+
+.composer-context-ring-svg .composer-context-ring-progress {
+  stroke: #737373;
 }
 
 .chat-composer-wrap .chat-composer-model-agent-row > .model-row {

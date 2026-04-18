@@ -7,6 +7,7 @@ import {
   FlowDocItemMetaProvider,
 } from "../flops-chat-ui";
 import ChatConversationMessages from "./ChatConversationMessages.jsx";
+import ComposerContextRing from "./ComposerContextRing.jsx";
 import AgentPicker from "./AgentPicker.jsx";
 import ModelPicker from "./ModelPicker.jsx";
 import {
@@ -18,6 +19,8 @@ import {
 import {
   formatUsageHoverDetail,
   formatConversationUsageHeaderLine,
+  formatContextComposerHoverDetail,
+  getComposerContextRingPercent,
   getConversationContextCompressMessagePercent,
 } from "../utils/formatUsage.js";
 import { withTimeout, streamChatMessage, streamChatV2SubscribeLoop } from "../lib/streamChat.js";
@@ -96,6 +99,7 @@ function ChatConversationPanel({
   const [usageRuns, setUsageRuns] = useState([]);
   const [activeContextSummaryId, setActiveContextSummaryId] = useState(null);
   const [contextSummaries, setContextSummaries] = useState([]);
+  const [contextProjectionL1, setContextProjectionL1] = useState(null);
   const [messageInput, setMessageInput] = useState("");
   const [pendingAttachments, setPendingAttachments] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -530,6 +534,11 @@ function ChatConversationPanel({
             : null,
         );
         setContextSummaries(Array.isArray(conv.context_summaries) ? conv.context_summaries : []);
+        setContextProjectionL1(
+          conv.context_projection_l1 && typeof conv.context_projection_l1 === "object"
+            ? conv.context_projection_l1
+            : null,
+        );
         let local = rawMessagesToLocal(raw);
         if (
           options.truncateForActiveV2 &&
@@ -580,26 +589,39 @@ function ChatConversationPanel({
       messages: rawServerMessages,
       context_summaries: contextSummaries,
       active_context_summary_id: activeContextSummaryId,
+      context_projection_l1: contextProjectionL1,
     }),
-    [rawServerMessages, contextSummaries, activeContextSummaryId],
+    [rawServerMessages, contextSummaries, activeContextSummaryId, contextProjectionL1],
   );
 
-  const contextCompressMessagePercent = useMemo(
-    () => getConversationContextCompressMessagePercent(conversationForContextCompress),
-    [
-      conversationForContextCompress,
-      conversationForContextCompress?.active_context_summary_id,
-      conversationForContextCompress?.context_summaries,
-      conversationForContextCompress?.messages,
-    ],
-  );
-
-  const lastAssistantMessageIndex = useMemo(() => {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i]?.role === "assistant") return i;
+  const composerContextMeter = useMemo(() => {
+    if (!showTokenUsageInChat || !panelId || bootLoading || conversationDeleted) {
+      return null;
     }
-    return -1;
-  }, [messages]);
+    const ringPct = getComposerContextRingPercent(conversationForContextCompress);
+    if (ringPct == null) return null;
+    const msgPct = getConversationContextCompressMessagePercent(conversationForContextCompress);
+    const scrollable = msgPct != null;
+    let hoverDetail = formatContextComposerHoverDetail(conversationForContextCompress, {
+      includeScrollHint: scrollable,
+    }).trim();
+    if (!hoverDetail) {
+      hoverDetail = `约 ${Math.round(ringPct)}%`;
+    }
+    const ariaLabel =
+      hoverDetail.replace(/\n/g, " ").trim() + (scrollable ? " 点击跳转摘要分界。" : "");
+    return { ringPercent: ringPct, hoverDetail, scrollable, ariaLabel };
+  }, [
+    showTokenUsageInChat,
+    panelId,
+    bootLoading,
+    conversationDeleted,
+    conversationForContextCompress,
+    conversationForContextCompress?.active_context_summary_id,
+    conversationForContextCompress?.context_summaries,
+    conversationForContextCompress?.messages,
+    conversationForContextCompress?.context_projection_l1,
+  ]);
 
   const scrollToContextCompressAnchor = useCallback(() => {
     scrollChatToContextCompressCentered(chatAreaRef);
@@ -707,6 +729,7 @@ function ChatConversationPanel({
     setUsageRuns([]);
     setActiveContextSummaryId(null);
     setContextSummaries([]);
+    setContextProjectionL1(null);
   }, [panelId]);
 
   useEffect(() => {
@@ -745,6 +768,11 @@ function ChatConversationPanel({
                 : null,
             );
             setContextSummaries(Array.isArray(conv?.context_summaries) ? conv.context_summaries : []);
+            setContextProjectionL1(
+              conv?.context_projection_l1 && typeof conv.context_projection_l1 === "object"
+                ? conv.context_projection_l1
+                : null,
+            );
             const localMessages = rawMessagesToLocal(rawMessages);
             setMessages(localMessages);
             if (conv?.cowriter_layout != null && typeof conv.cowriter_layout === "object") {
@@ -1282,13 +1310,10 @@ function ChatConversationPanel({
               rawServerMessages={rawServerMessages}
               usageByAssistantIdx={usageByAssistantIdx}
               contextCompressPlacement={contextCompressPlacement}
-              contextCompressMessagePercent={contextCompressMessagePercent}
-              lastAssistantMessageIndex={lastAssistantMessageIndex}
               showTokenUsageInChat={showTokenUsageInChat}
               usageCurrencyDisplay={usageCurrencyDisplay}
               modelPriceReference={modelPriceReference}
               selectedModel={selectedModel}
-              scrollToContextCompressAnchor={scrollToContextCompressAnchor}
               toolCardViewMode={toolCardViewMode}
               setToolCardMode={setToolCardMode}
               stickyExpandVisibleByKey={stickyExpandVisibleByKey}
@@ -1370,7 +1395,7 @@ function ChatConversationPanel({
                 </form>
               </div>
               {isActive ||
-              (showTokenUsageInChat && usageStats && panelId && !bootLoading) ? (
+              (showTokenUsageInChat && panelId && !bootLoading && (usageStats || composerContextMeter)) ? (
                 <div className="chat-composer-model-agent-row">
                   {isActive ? (
                     <div className="composer-model-agent-inline">
@@ -1399,27 +1424,50 @@ function ChatConversationPanel({
                   ) : (
                     <span className="composer-model-usage-row__spacer" aria-hidden />
                   )}
-                  {showTokenUsageInChat && usageStats && panelId && !bootLoading ? (
-                    <div className="desktop-chat-usage-composer-footer">
+                  <div className="chat-composer-trailing-widgets">
+                    {composerContextMeter ? (
                       <UsageHoverTooltip
-                        className={USAGE_HINT_INLINE_ELLIPSIS_CLASS}
-                        content={formatUsageHoverDetail(usageStats, {
-                          currencyMode: usageCurrencyDisplay,
-                          modelPriceReference,
-                          selectedModelId: selectedModel,
-                          scope: "conversation",
-                        })}
+                        content={composerContextMeter.hoverDetail}
                         placement="above"
                         align="end"
+                        onTriggerClick={
+                          composerContextMeter.scrollable ? scrollToContextCompressAnchor : undefined
+                        }
+                        triggerTitle={
+                          composerContextMeter.scrollable ? "点击滚动到摘要位置" : undefined
+                        }
+                        className="chat-composer-context-ring-tooltip"
                       >
-                        <span className="desktop-chat-usage-composer-footer-text">
-                          {formatConversationUsageHeaderLine(usageStats, {
-                            currencyMode: usageCurrencyDisplay,
-                          })}
+                        <span className="chat-composer-context-ring-pack">
+                          <span className="chat-composer-context-ring-sr-only">
+                            {composerContextMeter.ariaLabel}
+                          </span>
+                          <ComposerContextRing percent={composerContextMeter.ringPercent} />
                         </span>
                       </UsageHoverTooltip>
-                    </div>
-                  ) : null}
+                    ) : null}
+                    {showTokenUsageInChat && usageStats && panelId && !bootLoading ? (
+                      <div className="desktop-chat-usage-composer-footer">
+                        <UsageHoverTooltip
+                          className={USAGE_HINT_INLINE_ELLIPSIS_CLASS}
+                          content={formatUsageHoverDetail(usageStats, {
+                            currencyMode: usageCurrencyDisplay,
+                            modelPriceReference,
+                            selectedModelId: selectedModel,
+                            scope: "conversation",
+                          })}
+                          placement="above"
+                          align="end"
+                        >
+                          <span className="desktop-chat-usage-composer-footer-text">
+                            {formatConversationUsageHeaderLine(usageStats, {
+                              currencyMode: usageCurrencyDisplay,
+                            })}
+                          </span>
+                        </UsageHoverTooltip>
+                      </div>
+                    ) : null}
+                  </div>
                 </div>
               ) : null}
             </div>

@@ -386,6 +386,15 @@ html[data-theme="dark"] .attach-button {
   color: var(--dt-text-dim);
 }
 
+html[data-theme="dark"] .composer-context-ring-svg .composer-context-ring-track {
+  stroke: var(--dt-border);
+  opacity: 1;
+}
+
+html[data-theme="dark"] .composer-context-ring-svg .composer-context-ring-progress {
+  stroke: var(--dt-text-dim);
+}
+
 html[data-theme="dark"] .attach-button:hover {
   background: var(--dt-muted);
 }

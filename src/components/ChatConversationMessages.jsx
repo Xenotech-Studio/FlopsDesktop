@@ -12,8 +12,6 @@ import DocumentBlockWrap from "./DocumentBlockWrap.jsx";
 import { formatUsageTiny, formatUsageHoverDetail } from "../utils/formatUsage.js";
 import { isToolPackageNav } from "../utils/chatToolPackageNav.js";
 
-const CONTEXT_COMPRESS_SCROLL_TO_ANCHOR_TITLE = "滚动到「摘要」位置（尽量居中）";
-
 function arePropsEqual(prev, next) {
   return (
     prev.chatBottomRef === next.chatBottomRef &&
@@ -29,13 +27,10 @@ function arePropsEqual(prev, next) {
     prev.rawServerMessages === next.rawServerMessages &&
     prev.usageByAssistantIdx === next.usageByAssistantIdx &&
     prev.contextCompressPlacement === next.contextCompressPlacement &&
-    prev.contextCompressMessagePercent === next.contextCompressMessagePercent &&
-    prev.lastAssistantMessageIndex === next.lastAssistantMessageIndex &&
     prev.showTokenUsageInChat === next.showTokenUsageInChat &&
     prev.usageCurrencyDisplay === next.usageCurrencyDisplay &&
     prev.modelPriceReference === next.modelPriceReference &&
     prev.selectedModel === next.selectedModel &&
-    prev.scrollToContextCompressAnchor === next.scrollToContextCompressAnchor &&
     prev.toolCardViewMode === next.toolCardViewMode &&
     prev.setToolCardMode === next.setToolCardMode &&
     prev.stickyExpandVisibleByKey === next.stickyExpandVisibleByKey &&
@@ -61,13 +56,10 @@ function ChatConversationMessagesInner({
   rawServerMessages,
   usageByAssistantIdx,
   contextCompressPlacement,
-  contextCompressMessagePercent,
-  lastAssistantMessageIndex,
   showTokenUsageInChat,
   usageCurrencyDisplay,
   modelPriceReference,
   selectedModel,
-  scrollToContextCompressAnchor,
   toolCardViewMode,
   setToolCardMode,
   stickyExpandVisibleByKey,
@@ -245,16 +237,6 @@ function ChatConversationMessagesInner({
                           scope: "segment",
                         })
                       : "";
-                  const showCompressOnThisAssistant =
-                    showTokenUsageInChat &&
-                    panelId &&
-                    contextCompressMessagePercent != null &&
-                    idx === lastAssistantMessageIndex &&
-                    !loading &&
-                    !bootLoading;
-                  const compressUsagePart = showCompressOnThisAssistant
-                    ? `${contextCompressMessagePercent}%已压缩`
-                    : "";
                   const ccPl = contextCompressPlacement;
                   const ccInside = ccPl?.kind === "insideAssistantBlocks" && ccPl.assistantMessageIndex === idx;
                   const ccBlockInsert =
@@ -313,12 +295,6 @@ function ChatConversationMessagesInner({
                                   block.type === "text" && blockIdx === lastTextBlockIdx
                                     ? segmentUsageHoverBase || undefined
                                     : undefined;
-                                const compressHintForBlock =
-                                  block.type === "text" &&
-                                  blockIdx === lastTextBlockIdx &&
-                                  showCompressOnThisAssistant
-                                    ? compressUsagePart || undefined
-                                    : undefined;
                                 return (
                                   <Fragment key={`msg-${idx}-blkwrap-${blockIdx}`}>
                                     {ccInside && ccBlockInsert === blockIdx && blockIdx < msg.blocks.length ? (
@@ -337,13 +313,9 @@ function ChatConversationMessagesInner({
                                         regenOpts,
                                         usageHintForBlock,
                                         usageHoverForBlock,
-                                        compressHintForBlock,
-                                        showCompressOnThisAssistant && blockIdx === lastTextBlockIdx
-                                          ? scrollToContextCompressAnchor
-                                          : null,
-                                        showCompressOnThisAssistant && blockIdx === lastTextBlockIdx
-                                          ? CONTEXT_COMPRESS_SCROLL_TO_ANCHOR_TITLE
-                                          : null,
+                                        null,
+                                        null,
+                                        null,
                                       )
                                     )}
                                   </Fragment>
@@ -356,21 +328,12 @@ function ChatConversationMessagesInner({
                                 />
                               ) : null}
                             </div>
-                            {showTokenUsageInChat && (segmentTiny || compressUsagePart) && lastTextBlockIdx < 0 ? (
+                            {showTokenUsageInChat && segmentTiny && lastTextBlockIdx < 0 ? (
                               <div className="assistant-text-block assistant-usage-toolbar-only">
                                 <MarkdownContent
                                   text=""
                                   usageHint={segmentTiny || undefined}
                                   usageHoverTitle={segmentUsageHoverBase || undefined}
-                                  compressHint={compressUsagePart || undefined}
-                                  onCompressClick={
-                                    showCompressOnThisAssistant ? scrollToContextCompressAnchor : undefined
-                                  }
-                                  compressAriaLabel={
-                                    showCompressOnThisAssistant
-                                      ? CONTEXT_COMPRESS_SCROLL_TO_ANCHOR_TITLE
-                                      : undefined
-                                  }
                                 />
                               </div>
                             ) : null}
@@ -419,15 +382,6 @@ function ChatConversationMessagesInner({
                                 regenerateDisabled={regenDisabled}
                                 usageHint={segmentTiny || undefined}
                                 usageHoverTitle={segmentUsageHoverBase || undefined}
-                                compressHint={compressUsagePart || undefined}
-                                onCompressClick={
-                                  showCompressOnThisAssistant ? scrollToContextCompressAnchor : undefined
-                                }
-                                compressAriaLabel={
-                                  showCompressOnThisAssistant
-                                    ? CONTEXT_COMPRESS_SCROLL_TO_ANCHOR_TITLE
-                                    : undefined
-                                }
                               />
                             </div>
                           </>
@@ -480,24 +434,12 @@ function ChatConversationMessagesInner({
               )
             </span>
             {(() => {
-              /* 与 FlopsMobile 一致：流式轮次中不在占位气泡上展示「x%已压缩」 */
-              const compressOnStream = false;
-              const streamCompressHint = undefined;
               const streamBlocks = streamBlocksForLoadingBubble;
-              let streamLastTextIdx = -1;
-              for (let i = 0; i < streamBlocks.length; i++) {
-                if (streamBlocks[i]?.type === "text") streamLastTextIdx = i;
-              }
               if (streamBlocks.length === 0) {
                 return (
                   <div className="tool-cards-wrap">
                     <div className="assistant-text-block">
-                      <MarkdownContent
-                        text={streamingText || "Thinking..."}
-                        compressHint={streamCompressHint}
-                        onCompressClick={compressOnStream ? scrollToContextCompressAnchor : undefined}
-                        compressAriaLabel={compressOnStream ? CONTEXT_COMPRESS_SCROLL_TO_ANCHOR_TITLE : undefined}
-                      />
+                      <MarkdownContent text={streamingText || "Thinking..."} />
                     </div>
                   </div>
                 );
@@ -508,21 +450,7 @@ function ChatConversationMessagesInner({
                     block.type === "document_block" ? (
                       <DocumentBlockWrap key={`stream-doc-${idx}`} block={block} />
                     ) : (
-                      renderBlock(
-                        block,
-                        idx,
-                        "stream",
-                        null,
-                        undefined,
-                        undefined,
-                        block.type === "text" && idx === streamLastTextIdx ? streamCompressHint : undefined,
-                        compressOnStream && block.type === "text" && idx === streamLastTextIdx
-                          ? scrollToContextCompressAnchor
-                          : null,
-                        compressOnStream && block.type === "text" && idx === streamLastTextIdx
-                          ? CONTEXT_COMPRESS_SCROLL_TO_ANCHOR_TITLE
-                          : null,
-                      )
+                      renderBlock(block, idx, "stream", null, undefined, undefined, null, null, null)
                     ),
                   )}
                 </div>
