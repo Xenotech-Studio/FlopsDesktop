@@ -24,8 +24,8 @@ import { formatAgentDisplayLabel } from "./utils/agentDisplay.js";
 import { setFlowdocRemoteBase } from "./apis/file_to_url.js";
 import {
   useChatImageAttachments,
-  getReadyCosUrlsFromPendingAttachments,
-  buildMultimodalUserMessage,
+  getReadyAttachmentsForSend,
+  buildChatOutboundMessage,
 } from "./utils/chatImageAttachments.js";
 
 /** Windows Segoe Fluent / MDL2：与系统标题栏相同的 Chrome 图标码位 */
@@ -1075,24 +1075,24 @@ function App() {
     }
     const textPart = messageInput.trim();
     const filesSnapshot = [...pendingAttachments];
-    const readyUrls = getReadyCosUrlsFromPendingAttachments(filesSnapshot);
-    const hasReadyImages = readyUrls.length > 0;
+    const readyItems = getReadyAttachmentsForSend(filesSnapshot);
+    const hasReadyAttachments = readyItems.length > 0;
 
-    if (!textPart && !hasReadyImages) return;
+    if (!textPart && !hasReadyAttachments) return;
     if (filesSnapshot.some((a) => a.status === "uploading")) {
-      window.alert("图片仍在上传，请稍候再发送");
+      window.alert("附件仍在上传，请稍候再发送");
       return;
     }
     if (filesSnapshot.some((a) => a.status === "error")) {
-      window.alert("有图片上传失败，请移除后再发送");
+      window.alert("有附件上传失败，请移除后再发送");
       return;
     }
-    if (filesSnapshot.length > 0 && !hasReadyImages) {
-      window.alert("请等待图片上传完成");
+    if (filesSnapshot.length > 0 && !hasReadyAttachments) {
+      window.alert("请等待附件上传完成");
       return;
     }
 
-    const userMessage = buildMultimodalUserMessage(textPart, readyUrls);
+    const userMessage = buildChatOutboundMessage(textPart, readyItems);
 
     if (conversationList.length === 0) {
       setStreamingFromEmptyLayout(true);

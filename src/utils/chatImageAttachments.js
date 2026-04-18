@@ -1,11 +1,86 @@
 import { useCallback, useRef, useState } from "react";
 import { uploadFilesForChatApi } from "../apis/file_to_url.js";
 
+/** @typedef {"image" | "file"} ChatAttachmentKind */
+
+/**
+ * 加号选择的文件：图片走多模态 image_url；其余（PDF 等）上传 COS 后以 flops_attachment 仅传 URL。
+ * @param {File} file
+ * @returns {ChatAttachmentKind}
+ */
+export function classifyChatAttachmentKind(file) {
+  const t = String(file?.type || "");
+  if (t.startsWith("image/")) {
+    return "image";
+  }
+  return "file";
+}
+
 /** @param {Array<{ status?: string, cosUrl?: string | null }>} pendingAttachments */
 export function getReadyCosUrlsFromPendingAttachments(pendingAttachments) {
+  return getReadyAttachmentsForSend(pendingAttachments)
+    .filter((a) => a.kind === "image")
+    .map((a) => a.url);
+}
+
+/**
+ * @param {Array<{ status?: string, cosUrl?: string | null, kind?: ChatAttachmentKind }>} pendingAttachments
+ * @returns {Array<{ url: string, filename: string, mimeType: string, kind: ChatAttachmentKind }>}
+ */
+export function getReadyAttachmentsForSend(pendingAttachments) {
   return (pendingAttachments || [])
     .filter((a) => a.status === "ready" && a.cosUrl)
-    .map((a) => a.cosUrl);
+    .map((a) => ({
+      url: a.cosUrl,
+      filename: String(a.name || "attachment"),
+      mimeType: String(a.mimeType || ""),
+      kind: a.kind === "image" ? "image" : "file",
+    }));
+}
+
+/**
+ * @param {string} textTrim
+ * @param {Array<{ url: string, filename: string, mimeType: string, kind: ChatAttachmentKind }>} readyItems
+ * @returns {string | Array<Record<string, unknown>>}
+ */
+export function buildChatOutboundMessage(textTrim, readyItems) {
+  const items = readyItems || [];
+  if (items.length === 0) {
+    return textTrim;
+  }
+
+  const hasImages = items.some((x) => x.kind === "image");
+  const hasFiles = items.some((x) => x.kind === "file");
+  let text = textTrim;
+  if (!text) {
+    if (hasImages && !hasFiles) {
+      text = "请结合图片回复。";
+    } else if (hasFiles && !hasImages) {
+      text = "请根据聊天附件处理（附件仅提供 URL，需时请用工具读取内容）。";
+    } else {
+      text = "请结合图片与附件处理（非图片附件仅提供 URL，需时请用工具读取内容）。";
+    }
+  }
+
+  /** @type {Array<Record<string, unknown>>} */
+  const parts = [{ type: "text", text }];
+  for (const it of items) {
+    if (it.kind === "image") {
+      parts.push({ type: "image_url", image_url: { url: it.url } });
+    } else {
+      const row = {
+        type: "flops_attachment",
+        url: it.url,
+        filename: it.filename,
+        presentation: "url_only",
+      };
+      if (it.mimeType) {
+        row.mime_type = it.mimeType;
+      }
+      parts.push(row);
+    }
+  }
+  return parts;
 }
 
 /**
@@ -14,16 +89,13 @@ export function getReadyCosUrlsFromPendingAttachments(pendingAttachments) {
  * @returns {string | Array<{ type: string, text?: string, image_url?: { url: string } }>}
  */
 export function buildMultimodalUserMessage(textTrim, readyUrls) {
-  const urls = readyUrls || [];
-  if (urls.length === 0) {
-    return textTrim;
-  }
-  const parts = [];
-  parts.push({ type: "text", text: textTrim || "请结合图片回复。" });
-  for (const u of urls) {
-    parts.push({ type: "image_url", image_url: { url: u } });
-  }
-  return parts;
+  const items = (readyUrls || []).map((url) => ({
+    url,
+    filename: "",
+    mimeType: "",
+    kind: /** @type {ChatAttachmentKind} */ ("image"),
+  }));
+  return buildChatOutboundMessage(textTrim, items);
 }
 
 /**
@@ -49,21 +121,23 @@ export function useChatImageAttachments({ getServerBaseUrl, getUploadHeaders }) 
 
   const handleAttachmentSelected = useCallback(
     (event) => {
-      const files = Array.from(event.target.files || []).filter((f) =>
-        String(f.type || "").startsWith("image/"),
-      );
+      const raw = Array.from(event.target.files || []);
       event.target.value = "";
-      if (!files.length) return;
+      if (!raw.length) return;
 
-      for (const file of files) {
+      for (const file of raw) {
         const id = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-        const previewUrl = URL.createObjectURL(file);
+        const kind = classifyChatAttachmentKind(file);
+        const previewUrl = kind === "image" ? URL.createObjectURL(file) : null;
+        const mimeType = String(file.type || "");
         setPendingAttachments((prev) => [
           ...prev,
           {
             id,
             file,
             name: file.name,
+            kind,
+            mimeType,
             previewUrl,
             cosUrl: null,
             status: "uploading",

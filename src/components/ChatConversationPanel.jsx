@@ -43,8 +43,8 @@ import { setFlowdocRemoteBase } from "../apis/file_to_url.js";
 import PendingImageAttachmentsRow from "./PendingImageAttachmentsRow.jsx";
 import {
   useChatImageAttachments,
-  getReadyCosUrlsFromPendingAttachments,
-  buildMultimodalUserMessage,
+  getReadyAttachmentsForSend,
+  buildChatOutboundMessage,
 } from "../utils/chatImageAttachments.js";
 
 function isConversationNotFoundError(e) {
@@ -1007,24 +1007,24 @@ function ChatConversationPanel({
     if (!canSend) return;
     const textPart = messageInput.trim();
     const filesSnapshot = [...pendingAttachments];
-    const readyUrls = getReadyCosUrlsFromPendingAttachments(filesSnapshot);
-    const hasReadyImages = readyUrls.length > 0;
+    const readyItems = getReadyAttachmentsForSend(filesSnapshot);
+    const hasReadyAttachments = readyItems.length > 0;
 
-    if ((!textPart && !hasReadyImages) || loading) return;
+    if ((!textPart && !hasReadyAttachments) || loading) return;
     if (filesSnapshot.some((a) => a.status === "uploading")) {
-      window.alert("图片仍在上传，请稍候再发送");
+      window.alert("附件仍在上传，请稍候再发送");
       return;
     }
     if (filesSnapshot.some((a) => a.status === "error")) {
-      window.alert("有图片上传失败，请移除后再发送");
+      window.alert("有附件上传失败，请移除后再发送");
       return;
     }
-    if (filesSnapshot.length > 0 && !hasReadyImages) {
-      window.alert("请等待图片上传完成");
+    if (filesSnapshot.length > 0 && !hasReadyAttachments) {
+      window.alert("请等待附件上传完成");
       return;
     }
 
-    const userMessage = buildMultimodalUserMessage(textPart, readyUrls);
+    const userMessage = buildChatOutboundMessage(textPart, readyItems);
     setMessageInput("");
     clearPendingAttachments();
     onError?.("");
@@ -1375,7 +1375,7 @@ function ChatConversationPanel({
                     <input
                       ref={attachmentInputRef}
                       type="file"
-                      accept="image/png,image/jpeg,image/jpg,image/gif,image/webp"
+                      accept="*/*"
                       multiple
                       className="hidden-file-input"
                       onChange={handleAttachmentSelected}
@@ -1384,7 +1384,7 @@ function ChatConversationPanel({
                       type="button"
                       onClick={handlePickAttachments}
                       className="attach-button"
-                      aria-label="Attach"
+                      aria-label="添加附件"
                     >
                       <svg viewBox="0 0 24 24" fill="none" className="attach-icon" aria-hidden="true">
                         <path d="M12 5V19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />

@@ -103,12 +103,17 @@ export default function AppStreamMirror({
                   <input
                     ref={attachmentInputRef}
                     type="file"
-                    accept="image/png,image/jpeg,image/jpg,image/gif,image/webp"
+                    accept="*/*"
                     multiple
                     className="hidden-file-input"
                     onChange={handleAttachmentSelected}
                   />
-                  <button type="button" onClick={handlePickAttachments} className="attach-button" aria-label="Attach">
+                  <button
+                    type="button"
+                    onClick={handlePickAttachments}
+                    className="attach-button"
+                    aria-label="添加附件"
+                  >
                     <svg viewBox="0 0 24 24" fill="none" className="attach-icon" aria-hidden="true">
                       <path d="M12 5V19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
                       <path d="M5 12H19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />

@@ -3706,6 +3706,20 @@ textarea.composer-field:focus-visible {
   display: block;
 }
 
+.attachment-thumb--file {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 22px;
+  line-height: 1;
+  object-fit: initial;
+  background: #e5e7eb;
+}
+
+.attachment-chip-file .attachment-thumb-wrap {
+  background: #e5e7eb;
+}
+
 .attachment-thumb-badge {
   position: absolute;
   inset: 0;

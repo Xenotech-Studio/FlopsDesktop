@@ -70,7 +70,7 @@ export async function uploadFilesForChatApi(files, opts) {
     .trim()
     .replace(/\/$/, "");
   if (!root) {
-    throw new Error("未配置服务器地址，无法上传图片");
+    throw new Error("未配置服务器地址，无法上传附件");
   }
   const uploadUrl = `${root}/api/file_to_url`;
   const headers = { ...(opts?.headers || {}) };

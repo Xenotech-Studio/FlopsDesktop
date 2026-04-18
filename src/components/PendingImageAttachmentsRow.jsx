@@ -9,13 +9,17 @@ export default function PendingImageAttachmentsRow({ items, onRemove, className 
         <span
           key={att.id || `${att.name}-${index}`}
           className={`attachment-chip attachment-chip-image${
-            att.status === "error" ? " attachment-chip--error" : ""
-          }`}
+            att.kind === "file" ? " attachment-chip-file" : ""
+          }${att.status === "error" ? " attachment-chip--error" : ""}`}
         >
           <span className="attachment-thumb-wrap">
             {att.previewUrl ? (
               <img src={att.previewUrl} alt="" className="attachment-thumb" />
-            ) : null}
+            ) : (
+              <span className="attachment-thumb attachment-thumb--file" aria-hidden="true">
+                📎
+              </span>
+            )}
             {att.status === "uploading" ? (
               <span className="attachment-thumb-badge">上传中</span>
             ) : null}
