@@ -462,6 +462,18 @@ html[data-theme="dark"] .attachment-chip-remove {
   color: var(--dt-text-dim);
 }
 
+html[data-theme="dark"] .attachment-thumb-wrap {
+  background: var(--dt-muted);
+}
+
+html[data-theme="dark"] .attachment-chip-filename {
+  color: var(--dt-text-dim);
+}
+
+html[data-theme="dark"] .attachment-chip-image.attachment-chip--error {
+  border-color: #f87171;
+}
+
 html[data-theme="dark"] .settings-page {
   background: var(--dt-bg);
 }

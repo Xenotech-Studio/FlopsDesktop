@@ -4,6 +4,7 @@ import AgentPicker from "./AgentPicker.jsx";
 import ModelPicker from "./ModelPicker.jsx";
 import ChatConversationPanel from "./ChatConversationPanel.jsx";
 import AppStreamMirror from "./AppStreamMirror.jsx";
+import PendingImageAttachmentsRow from "./PendingImageAttachmentsRow.jsx";
 import { useComposerStackedLayout } from "../utils/useComposerStackedLayout.js";
 
 export default function ChatTab({
@@ -461,29 +462,18 @@ export default function ChatTab({
         <p className="welcome-subtitle">
           这里是 {(draftComposerAgentLabel || "").trim() || "Flops"}。输入第一句话开始对话。
         </p>
-        {pendingAttachments.length > 0 ? (
-          <div className="attachment-row attachment-row-empty">
-            {pendingAttachments.map((file, index) => (
-              <span key={`${file.name}-${index}`} className="attachment-chip">
-                {file.name}
-                <button
-                  type="button"
-                  onClick={() => handleRemoveAttachment(index)}
-                  className="attachment-chip-remove"
-                  aria-label={`移除 ${file.name}`}
-                >
-                  ×
-                </button>
-              </span>
-            ))}
-          </div>
-        ) : null}
+        <PendingImageAttachmentsRow
+          items={pendingAttachments}
+          onRemove={handleRemoveAttachment}
+          className="attachment-row-empty"
+        />
         <div className="composer-empty-row">
           <form onSubmit={handleSendMessage} className="composer-centered">
             <div className={`composer-pill${emptyComposerStacked ? " composer-pill--stacked" : ""}`}>
               <input
                 ref={attachmentInputRef}
                 type="file"
+                accept="image/png,image/jpeg,image/jpg,image/gif,image/webp"
                 multiple
                 className="hidden-file-input"
                 onChange={handleAttachmentSelected}

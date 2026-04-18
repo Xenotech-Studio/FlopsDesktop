@@ -58,3 +58,41 @@ export function uploadFileToURL(file, folder, callback, onProgress) {
   xhr.open("POST", url);
   xhr.send(formData);
 }
+
+/**
+ * 对话图片上传：POST 远端 `/api/file_to_url`（与 FlopsWeb 一致）。
+ * @param {File[]} files
+ * @param {{ baseUrl: string, headers?: Record<string, string> }} opts
+ * @returns {Promise<Array<{ name: string, url: string }>>}
+ */
+export async function uploadFilesForChatApi(files, opts) {
+  const root = String(opts?.baseUrl || "")
+    .trim()
+    .replace(/\/$/, "");
+  if (!root) {
+    throw new Error("未配置服务器地址，无法上传图片");
+  }
+  const uploadUrl = `${root}/api/file_to_url`;
+  const headers = { ...(opts?.headers || {}) };
+  const out = [];
+  for (const file of files) {
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("folder", "");
+    const res = await fetch(uploadUrl, {
+      method: "POST",
+      headers,
+      body: fd,
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || `上传失败: ${res.status}`);
+    }
+    const data = await res.json();
+    if (!data.url) {
+      throw new Error("上传未返回 URL");
+    }
+    out.push({ name: file.name, url: data.url });
+  }
+  return out;
+}

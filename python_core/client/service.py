@@ -6,6 +6,11 @@ from typing import Any, Dict, Generator, Tuple
 
 from ..shared.config import DEFAULT_REMOTE_BASE_URL, RuntimeErrorResponse
 from ..shared.storage import AppConfigStore, Session, SessionStore
+from ..shared.chat_payload import (
+    normalize_outbound_message,
+    outbound_message_is_nonempty,
+    scalar_str_from_payload,
+)
 from .remote import ClientRemote
 
 
@@ -197,10 +202,10 @@ class ClientService:
 
     def send_chat(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         session = self._load_session_or_raise()
-        message = (payload.get("message") or "").strip()
-        conversation_id = (payload.get("conversation_id") or "").strip()
-        bound_agent_id = (payload.get("bound_agent_id") or "").strip()
-        if not message:
+        message = normalize_outbound_message(payload)
+        conversation_id = scalar_str_from_payload(payload.get("conversation_id"))
+        bound_agent_id = scalar_str_from_payload(payload.get("bound_agent_id"))
+        if not outbound_message_is_nonempty(message):
             raise RuntimeErrorResponse(400, "message is required")
 
         if not conversation_id:
@@ -251,8 +256,8 @@ class ClientService:
         self, payload: Dict[str, Any]
     ) -> Tuple[Session, str, Generator[Dict[str, Any], None, None]]:
         session = self._load_session_or_raise()
-        message = (payload.get("message") or "").strip()
-        conversation_id = (payload.get("conversation_id") or "").strip()
+        message = normalize_outbound_message(payload)
+        conversation_id = scalar_str_from_payload(payload.get("conversation_id"))
         regenerate = payload.get("regenerate") is True
         subscribe_only = payload.get("subscribe_only") is True
         run_id = str(payload.get("run_id") or "").strip()
@@ -278,7 +283,7 @@ class ClientService:
             )
             return session, conversation_id, event_iter
 
-        if not regenerate and not message:
+        if not regenerate and not outbound_message_is_nonempty(message):
             raise RuntimeErrorResponse(400, "message is required")
         if regenerate and not conversation_id:
             raise RuntimeErrorResponse(400, "conversation_id is required for regenerate")

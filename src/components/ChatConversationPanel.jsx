@@ -40,6 +40,12 @@ import {
 } from "../utils/cowriterEditorChromePreset.js";
 import { focusOptionsFromServerFocus, serverFocusBodyFromOptions } from "../lib/cowriterServerLayout.js";
 import { setFlowdocRemoteBase } from "../apis/file_to_url.js";
+import PendingImageAttachmentsRow from "./PendingImageAttachmentsRow.jsx";
+import {
+  useChatImageAttachments,
+  getReadyCosUrlsFromPendingAttachments,
+  buildMultimodalUserMessage,
+} from "../utils/chatImageAttachments.js";
 
 function isConversationNotFoundError(e) {
   const m = String(e?.message || e || "").toLowerCase();
@@ -101,7 +107,6 @@ function ChatConversationPanel({
   const [contextSummaries, setContextSummaries] = useState([]);
   const [contextProjectionL1, setContextProjectionL1] = useState(null);
   const [messageInput, setMessageInput] = useState("");
-  const [pendingAttachments, setPendingAttachments] = useState([]);
   const [loading, setLoading] = useState(false);
   const [streamingText, setStreamingText] = useState("");
   const [currentAssistantBlocks, setCurrentAssistantBlocks] = useState([]);
@@ -117,7 +122,6 @@ function ChatConversationPanel({
 
   const currentStreamAbortRef = useRef(null);
   const manualStopRef = useRef(false);
-  const attachmentInputRef = useRef(null);
   const messageTextareaRef = useRef(null);
   const chatBottomRef = useRef(null);
   const fileCardScrollRefs = useRef({});
@@ -132,6 +136,26 @@ function ChatConversationPanel({
     if (dev) h["X-Flops-Device-Id"] = dev;
     return h;
   }, [session]);
+
+  const getServerBaseUrl = useCallback(
+    () =>
+      String(session?.server_base_url || "")
+        .trim()
+        .replace(/\/$/, ""),
+    [session],
+  );
+
+  const {
+    pendingAttachments,
+    attachmentInputRef,
+    handlePickAttachments,
+    handleAttachmentSelected,
+    handleRemoveAttachment,
+    clearPendingAttachments,
+  } = useChatImageAttachments({
+    getServerBaseUrl,
+    getUploadHeaders: getAuthHeaders,
+  });
 
   const [chatLayoutMode, setChatLayoutMode] = useState("default");
   const [cowriterOpenDocIds, setCowriterOpenDocIds] = useState([]);
@@ -640,10 +664,13 @@ function ChatConversationPanel({
 
   const streamBlocksForUi = useMemo(() => mergeDocumentBlocks(currentAssistantBlocks), [currentAssistantBlocks]);
 
-  const canSend = useMemo(
-    () => Boolean(session && messageInput.trim() && !loading),
-    [session, messageInput, loading],
-  );
+  const canSend = useMemo(() => {
+    if (!session || loading) return false;
+    const text = messageInput.trim();
+    const hasReady = pendingAttachments.some((a) => a.status === "ready" && a.cosUrl);
+    if (pendingAttachments.some((a) => a.status === "uploading" || a.status === "error")) return false;
+    return Boolean(text || hasReady);
+  }, [session, messageInput, loading, pendingAttachments]);
 
   const composerStacked = useComposerStackedLayout(messageInput, messageTextareaRef);
 
@@ -927,20 +954,6 @@ function ChatConversationPanel({
     applyCowriterLayoutFromServerPayload,
   ]);
 
-  function handlePickAttachments() {
-    attachmentInputRef.current?.click();
-  }
-
-  function handleAttachmentSelected(event) {
-    const files = Array.from(event.target.files || []);
-    setPendingAttachments(files);
-    event.target.value = "";
-  }
-
-  function handleRemoveAttachment(indexToRemove) {
-    setPendingAttachments((prev) => prev.filter((_, index) => index !== indexToRemove));
-  }
-
   function patchToolBlocksByReviewId(reviewId, patch) {
     if (!reviewId) return;
     setCurrentAssistantBlocks((prev) =>
@@ -992,8 +1005,28 @@ function ChatConversationPanel({
   async function handleSendMessage(event) {
     event.preventDefault();
     if (!canSend) return;
-    const nextMessage = messageInput.trim();
+    const textPart = messageInput.trim();
+    const filesSnapshot = [...pendingAttachments];
+    const readyUrls = getReadyCosUrlsFromPendingAttachments(filesSnapshot);
+    const hasReadyImages = readyUrls.length > 0;
+
+    if ((!textPart && !hasReadyImages) || loading) return;
+    if (filesSnapshot.some((a) => a.status === "uploading")) {
+      window.alert("图片仍在上传，请稍候再发送");
+      return;
+    }
+    if (filesSnapshot.some((a) => a.status === "error")) {
+      window.alert("有图片上传失败，请移除后再发送");
+      return;
+    }
+    if (filesSnapshot.length > 0 && !hasReadyImages) {
+      window.alert("请等待图片上传完成");
+      return;
+    }
+
+    const userMessage = buildMultimodalUserMessage(textPart, readyUrls);
     setMessageInput("");
+    clearPendingAttachments();
     onError?.("");
     setLoading(true);
     setStreamingText("");
@@ -1001,7 +1034,7 @@ function ChatConversationPanel({
     setStreamStatus("thinking");
     setMessages((prev) => [
       ...prev,
-      { role: "user", content: nextMessage, metadata: { timestamp: new Date().toISOString() } },
+      { role: "user", content: userMessage, metadata: { timestamp: new Date().toISOString() } },
     ]);
 
     try {
@@ -1024,7 +1057,7 @@ function ChatConversationPanel({
       await withTimeout(
         streamChatMessage(
           coreApi.runtimeBaseUrl,
-          { conversation_id: panelId, message: nextMessage },
+          { conversation_id: panelId, message: userMessage },
           session.onEvent,
           abortController.signal,
         ),
@@ -1333,28 +1366,16 @@ function ChatConversationPanel({
           <div className="chat-composer-chrome-parent">
             <div className="chat-composer-chrome">
               <div className="chat-input-container">
-                {pendingAttachments.length > 0 ? (
-                  <div className="attachment-row">
-                    {pendingAttachments.map((file, index) => (
-                      <span key={`${file.name}-${index}`} className="attachment-chip">
-                        {file.name}
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveAttachment(index)}
-                          className="attachment-chip-remove"
-                          aria-label={`移除 ${file.name}`}
-                        >
-                          ×
-                        </button>
-                      </span>
-                    ))}
-                  </div>
-                ) : null}
+                <PendingImageAttachmentsRow
+                  items={pendingAttachments}
+                  onRemove={handleRemoveAttachment}
+                />
                 <form onSubmit={handleSendMessage} className="chat-composer-inline-form">
                   <div className={`composer-pill${composerStacked ? " composer-pill--stacked" : ""}`}>
                     <input
                       ref={attachmentInputRef}
                       type="file"
+                      accept="image/png,image/jpeg,image/jpg,image/gif,image/webp"
                       multiple
                       className="hidden-file-input"
                       onChange={handleAttachmentSelected}

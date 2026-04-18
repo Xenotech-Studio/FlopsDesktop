@@ -21,6 +21,12 @@ import "./cowriter-desktop.css";
 import "./theme-desktop.css";
 import changelogData from "./changelog.json";
 import { formatAgentDisplayLabel } from "./utils/agentDisplay.js";
+import { setFlowdocRemoteBase } from "./apis/file_to_url.js";
+import {
+  useChatImageAttachments,
+  getReadyCosUrlsFromPendingAttachments,
+  buildMultimodalUserMessage,
+} from "./utils/chatImageAttachments.js";
 
 /** Windows Segoe Fluent / MDL2：与系统标题栏相同的 Chrome 图标码位 */
 const WIN_CAPTION_GLYPH = {
@@ -104,7 +110,6 @@ function App() {
   const [appIconCtlLoading, setAppIconCtlLoading] = useState(false);
   /** 界面主题：system 跟随 OS，light / dark 固定 */
   const [appearanceMode, setAppearanceMode] = useState("system");
-  const [pendingAttachments, setPendingAttachments] = useState([]);
   const [availableModels, setAvailableModels] = useState({});
   const [modelPriceReference, setModelPriceReference] = useState({});
   const [selectedModel, setSelectedModel] = useState("");
@@ -195,7 +200,6 @@ function App() {
   const [winCaptionMaximized, setWinCaptionMaximized] = useState(false);
   const currentStreamAbortRef = useRef(null);
   const manualStopRef = useRef(false);
-  const attachmentInputRef = useRef(null);
   const modelMenuRef = useRef(null);
   const agentMenuRef = useRef(null);
   const historyDropdownRef = useRef(null);
@@ -212,10 +216,46 @@ function App() {
   const conversationIdRef = useRef(conversationId);
   const streamingFromEmptyLayoutRef = useRef(streamingFromEmptyLayout);
 
-  const canSend = useMemo(
-    () => Boolean(session && messageInput.trim() && !loading),
-    [session, messageInput, loading],
+  const getServerBaseUrlForUpload = useCallback(
+    () =>
+      String(session?.server_base_url || "")
+        .trim()
+        .replace(/\/$/, ""),
+    [session],
   );
+
+  const getUploadHeaders = useCallback(() => {
+    const tok = String(session?.access_token || "").trim();
+    const dev = String(session?.device_id || "").trim();
+    const h = {};
+    if (tok) h.Authorization = `Bearer ${tok}`;
+    if (dev) h["X-Flops-Device-Id"] = dev;
+    return h;
+  }, [session]);
+
+  const {
+    pendingAttachments,
+    attachmentInputRef,
+    handlePickAttachments,
+    handleAttachmentSelected,
+    handleRemoveAttachment,
+    clearPendingAttachments,
+  } = useChatImageAttachments({
+    getServerBaseUrl: getServerBaseUrlForUpload,
+    getUploadHeaders,
+  });
+
+  useEffect(() => {
+    setFlowdocRemoteBase(session?.server_base_url || "");
+  }, [session?.server_base_url]);
+
+  const canSend = useMemo(() => {
+    if (!session || loading) return false;
+    const text = messageInput.trim();
+    const hasReady = pendingAttachments.some((a) => a.status === "ready" && a.cosUrl);
+    if (pendingAttachments.some((a) => a.status === "uploading" || a.status === "error")) return false;
+    return Boolean(text || hasReady);
+  }, [session, messageInput, loading, pendingAttachments]);
 
   /** macOS hiddenInset / Win frameless：顶栏布局类名 */
   useLayoutEffect(() => {
@@ -1033,11 +1073,32 @@ function App() {
     if (!canSend) {
       return;
     }
+    const textPart = messageInput.trim();
+    const filesSnapshot = [...pendingAttachments];
+    const readyUrls = getReadyCosUrlsFromPendingAttachments(filesSnapshot);
+    const hasReadyImages = readyUrls.length > 0;
+
+    if (!textPart && !hasReadyImages) return;
+    if (filesSnapshot.some((a) => a.status === "uploading")) {
+      window.alert("图片仍在上传，请稍候再发送");
+      return;
+    }
+    if (filesSnapshot.some((a) => a.status === "error")) {
+      window.alert("有图片上传失败，请移除后再发送");
+      return;
+    }
+    if (filesSnapshot.length > 0 && !hasReadyImages) {
+      window.alert("请等待图片上传完成");
+      return;
+    }
+
+    const userMessage = buildMultimodalUserMessage(textPart, readyUrls);
+
     if (conversationList.length === 0) {
       setStreamingFromEmptyLayout(true);
     }
-    const nextMessage = messageInput.trim();
     setMessageInput("");
+    clearPendingAttachments();
     setError("");
     setLoading(true);
     setStreamingText("");
@@ -1045,7 +1106,7 @@ function App() {
     setStreamStatus("thinking");
     setMessages((prev) => [
       ...prev,
-      { role: "user", content: nextMessage, metadata: { timestamp: new Date().toISOString() } },
+      { role: "user", content: userMessage, metadata: { timestamp: new Date().toISOString() } },
     ]);
 
     try {
@@ -1149,7 +1210,7 @@ function App() {
       };
       const streamPayload = {
         conversation_id: conversationId || undefined,
-        message: nextMessage,
+        message: userMessage,
       };
       if (!String(conversationId || "").trim() && boundAgentForSend) {
         streamPayload.bound_agent_id = boundAgentForSend;
@@ -2276,22 +2337,6 @@ function App() {
     setSettingsAgentsTargetAgentId(String(agentId || "").trim());
     setSettingsAgentsFocusToken((x) => x + 1);
   }, []);
-
-  function handlePickAttachments() {
-    if (attachmentInputRef.current) {
-      attachmentInputRef.current.click();
-    }
-  }
-
-  function handleAttachmentSelected(event) {
-    const files = Array.from(event.target.files || []);
-    setPendingAttachments(files);
-    event.target.value = "";
-  }
-
-  function handleRemoveAttachment(indexToRemove) {
-    setPendingAttachments((prev) => prev.filter((_, index) => index !== indexToRemove));
-  }
 
   const agentPickerOptions = useMemo(
     () => agentIds.map((id) => ({ value: id, label: formatAgentDisplayLabel(id) })),

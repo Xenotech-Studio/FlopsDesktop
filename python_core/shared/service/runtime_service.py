@@ -41,6 +41,11 @@ from ...executor.remote import ExecutorRemote
 from ...executor.shell_runner import run_via_user_shell
 from ..skill_invoke_prepare import normalize_skill_tool_package_paths, parse_skill_md_frontmatter
 from ..powershell_help_reference import build_local_powershell_help_result
+from ..chat_payload import (
+    normalize_outbound_message,
+    outbound_message_is_nonempty,
+    scalar_str_from_payload,
+)
 
 # 与 Flops server.py 本地工具超时策略一致：不在此使用 120/300 等短 fallback；缺省按一天，硬上限一天。
 _TOOL_TIMEOUT_CAP_SEC = 86400
@@ -569,14 +574,14 @@ class RuntimeService:
     def send_chat(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         self._cancel_all_event.clear()
         session = self._load_session_or_raise()
-        message = (payload.get("message") or "").strip()
-        conversation_id = (payload.get("conversation_id") or "").strip()
-        bound_agent_id = (payload.get("bound_agent_id") or "").strip()
-        if not message:
+        message = normalize_outbound_message(payload)
+        conversation_id = scalar_str_from_payload(payload.get("conversation_id"))
+        bound_agent_id = scalar_str_from_payload(payload.get("bound_agent_id"))
+        if not outbound_message_is_nonempty(message):
             raise RuntimeErrorResponse(400, "message is required")
 
         if not conversation_id:
-            bound_agent = str(payload.get("bound_agent_id") or "").strip()
+            bound_agent = scalar_str_from_payload(payload.get("bound_agent_id"))
             created = self.client_remote.create_conversation(
                 base_url=session.server_base_url,
                 access_token=session.access_token,
@@ -1740,9 +1745,9 @@ class RuntimeService:
         self, payload: Dict[str, Any]
     ) -> Tuple[Session, str, Generator[Dict[str, Any], None, None]]:
         session = self._load_session_or_raise()
-        message = (payload.get("message") or "").strip()
-        conversation_id = (payload.get("conversation_id") or "").strip()
-        bound_agent_id = (payload.get("bound_agent_id") or "").strip()
+        message = normalize_outbound_message(payload)
+        conversation_id = scalar_str_from_payload(payload.get("conversation_id"))
+        bound_agent_id = scalar_str_from_payload(payload.get("bound_agent_id"))
         regenerate = payload.get("regenerate") is True
         subscribe_only = payload.get("subscribe_only") is True
         run_id = str(payload.get("run_id") or "").strip()
@@ -1768,13 +1773,13 @@ class RuntimeService:
             )
             return session, conversation_id, event_iter
 
-        if not regenerate and not message:
+        if not regenerate and not outbound_message_is_nonempty(message):
             raise RuntimeErrorResponse(400, "message is required")
         if regenerate and not conversation_id:
             raise RuntimeErrorResponse(400, "conversation_id is required for regenerate")
 
         if not conversation_id:
-            bound_agent = str(payload.get("bound_agent_id") or "").strip()
+            bound_agent = scalar_str_from_payload(payload.get("bound_agent_id"))
             created = self.client_remote.create_conversation(
                 base_url=session.server_base_url,
                 access_token=session.access_token,

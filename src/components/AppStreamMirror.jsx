@@ -1,5 +1,6 @@
 import React, { useCallback, useRef } from "react";
 import AppStreamMirrorMessages from "./AppStreamMirrorMessages.jsx";
+import PendingImageAttachmentsRow from "./PendingImageAttachmentsRow.jsx";
 import AgentPicker from "./AgentPicker.jsx";
 import ModelPicker from "./ModelPicker.jsx";
 import { useComposerStackedLayout } from "../utils/useComposerStackedLayout.js";
@@ -96,28 +97,13 @@ export default function AppStreamMirror({
         <div className="chat-composer-chrome-parent">
           <div className="chat-composer-chrome">
             <div className="chat-input-container">
-              {pendingAttachments.length > 0 ? (
-                <div className="attachment-row">
-                  {pendingAttachments.map((file, index) => (
-                    <span key={`${file.name}-${index}`} className="attachment-chip">
-                      {file.name}
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveAttachment(index)}
-                        className="attachment-chip-remove"
-                        aria-label={`移除 ${file.name}`}
-                      >
-                        ×
-                      </button>
-                    </span>
-                  ))}
-                </div>
-              ) : null}
+              <PendingImageAttachmentsRow items={pendingAttachments} onRemove={handleRemoveAttachment} />
               <form onSubmit={handleSendMessage} className="chat-composer-inline-form">
                 <div className={`composer-pill${composerStacked ? " composer-pill--stacked" : ""}`}>
                   <input
                     ref={attachmentInputRef}
                     type="file"
+                    accept="image/png,image/jpeg,image/jpg,image/gif,image/webp"
                     multiple
                     className="hidden-file-input"
                     onChange={handleAttachmentSelected}

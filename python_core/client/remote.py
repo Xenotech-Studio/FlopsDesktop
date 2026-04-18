@@ -247,7 +247,7 @@ class ClientRemote:
         access_token: str,
         conversation_id: str,
         device_id: str,
-        message: str = "",
+        message: Any = "",
         regenerate: bool = False,
         after_user_index: Optional[int] = None,
         subscribe_only: bool = False,
@@ -308,7 +308,7 @@ class ClientRemote:
         base_url: str,
         access_token: str,
         conversation_id: str,
-        message: str,
+        message: Any,
         device_id: str,
         timeout: int = 180,
     ) -> Dict[str, Any]:
