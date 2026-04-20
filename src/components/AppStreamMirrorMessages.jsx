@@ -193,7 +193,7 @@ function AppStreamMirrorMessagesInner({
                             ) : null}
                           </>
                         ) : isUser ? (
-                          <UserMessageContent content={msg.content} />
+                          <UserMessageContent content={msg.content} metadata={msg.metadata} />
                         ) : (
                           <MarkdownContent
                             text={msg.content}
