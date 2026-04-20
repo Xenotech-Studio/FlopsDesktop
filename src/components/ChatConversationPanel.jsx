@@ -1213,7 +1213,7 @@ function ChatConversationPanel({
       const snapshotText = streamingText;
 
       if ((snapshotBlocks && snapshotBlocks.length > 0) || (snapshotText && snapshotText.trim())) {
-        const stopNote = "[已停止]";
+        const stopNote = "用户手动打断回复";
         const normalizedText = (snapshotText || "").trim();
         const stoppedText = normalizedText ? `${normalizedText}\n\n${stopNote}` : stopNote;
         const rawStoppedBlocks =
