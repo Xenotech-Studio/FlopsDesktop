@@ -52,6 +52,7 @@ import {
   getReadyAttachmentsForSend,
   buildChatOutboundMessage,
 } from "../utils/chatImageAttachments.js";
+import { userMessageRegenDisabledConversationPanel } from "../utils/userMessageEditAvailability.js";
 
 function isConversationNotFoundError(e) {
   const m = String(e?.message || e || "").toLowerCase();
@@ -799,6 +800,19 @@ function ChatConversationPanel({
 
   const streamBlocksForUi = useMemo(() => mergeDocumentBlocks(currentAssistantBlocks), [currentAssistantBlocks]);
 
+  const userMessageRegenDisabled = useMemo(
+    () =>
+      userMessageRegenDisabledConversationPanel({
+        panelId,
+        bootLoading,
+        loading,
+        streamingText,
+        currentAssistantBlocks,
+        streamStatus,
+      }),
+    [panelId, bootLoading, loading, streamingText, currentAssistantBlocks, streamStatus],
+  );
+
   const canSend = useMemo(() => {
     if (!session || loading) return false;
     const text = messageInput.trim();
@@ -1509,6 +1523,7 @@ function ChatConversationPanel({
               requestRegenerate={requestRegenerate}
               requestSafetyDecision={requestSafetyDecision}
               onActivateCowriterFromDoc={onActivateCowriterFromDoc}
+              userMessageRegenDisabled={userMessageRegenDisabled}
             />
           </div>
         </div>

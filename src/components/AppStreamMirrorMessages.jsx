@@ -24,7 +24,8 @@ function arePropsEqual(prev, next) {
     prev.fileCardScrollRefs === next.fileCardScrollRefs &&
     prev.submittingSafetyReviewId === next.submittingSafetyReviewId &&
     prev.requestRegenerate === next.requestRegenerate &&
-    prev.requestSafetyDecision === next.requestSafetyDecision
+    prev.requestSafetyDecision === next.requestSafetyDecision &&
+    prev.userMessageRegenDisabled === next.userMessageRegenDisabled
   );
 }
 
@@ -45,6 +46,7 @@ function AppStreamMirrorMessagesInner({
   submittingSafetyReviewId,
   requestRegenerate,
   requestSafetyDecision,
+  userMessageRegenDisabled,
 }) {
   const streamBlocks = useMemo(() => {
     if (currentAssistantBlocks.length > 0) return mergeDocumentBlocks(currentAssistantBlocks);
@@ -119,7 +121,7 @@ function AppStreamMirrorMessagesInner({
                         metadata={msg.metadata}
                         afterUserIndex={afterUserIndex}
                         requestRegenerate={requestRegenerate}
-                        regenDisabled={!conversationId}
+                        regenDisabled={userMessageRegenDisabled}
                         editingActive={editingUserAfterIndex === afterUserIndex}
                         onRequestEdit={() => setEditingUserAfterIndex(afterUserIndex)}
                         onDismissEdit={() => setEditingUserAfterIndex(null)}

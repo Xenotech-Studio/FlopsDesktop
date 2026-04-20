@@ -39,7 +39,8 @@ function arePropsEqual(prev, next) {
     prev.setEditingUserAfterIndex === next.setEditingUserAfterIndex &&
     prev.requestRegenerate === next.requestRegenerate &&
     prev.requestSafetyDecision === next.requestSafetyDecision &&
-    prev.onActivateCowriterFromDoc === next.onActivateCowriterFromDoc
+    prev.onActivateCowriterFromDoc === next.onActivateCowriterFromDoc &&
+    prev.userMessageRegenDisabled === next.userMessageRegenDisabled
   );
 }
 
@@ -71,6 +72,7 @@ function ChatConversationMessagesInner({
   requestRegenerate,
   requestSafetyDecision,
   onActivateCowriterFromDoc,
+  userMessageRegenDisabled,
 }) {
   const streamBlocksForLoadingBubble = useMemo(() => {
     if (streamBlocksForUi.length > 0) return streamBlocksForUi;
@@ -263,7 +265,7 @@ function ChatConversationMessagesInner({
                           metadata={msg.metadata}
                           afterUserIndex={afterUserIndex}
                           requestRegenerate={requestRegenerate}
-                          regenDisabled={!panelId || bootLoading}
+                          regenDisabled={userMessageRegenDisabled}
                           editingActive={editingUserAfterIndex === afterUserIndex}
                           onRequestEdit={() => setEditingUserAfterIndex(afterUserIndex)}
                           onDismissEdit={() => setEditingUserAfterIndex(null)}

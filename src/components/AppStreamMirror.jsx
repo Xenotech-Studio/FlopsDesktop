@@ -1,9 +1,10 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import AppStreamMirrorMessages from "./AppStreamMirrorMessages.jsx";
 import PendingImageAttachmentsRow from "./PendingImageAttachmentsRow.jsx";
 import AgentPicker from "./AgentPicker.jsx";
 import ModelPicker from "./ModelPicker.jsx";
 import { useComposerStackedLayout } from "../utils/useComposerStackedLayout.js";
+import { userMessageRegenDisabledStreamMirror } from "../utils/userMessageEditAvailability.js";
 
 /** 首条消息：tab 已出现但本轮流式仍由 App 状态驱动时的镜像 UI */
 export default function AppStreamMirror({
@@ -78,6 +79,18 @@ export default function AppStreamMirror({
     void handleSafetyDecisionRef.current?.(payload);
   }, []);
 
+  const userMessageRegenDisabled = useMemo(
+    () =>
+      userMessageRegenDisabledStreamMirror({
+        conversationId,
+        loading,
+        streamingText,
+        currentAssistantBlocks,
+        streamStatus,
+      }),
+    [conversationId, loading, streamingText, currentAssistantBlocks, streamStatus],
+  );
+
   return (
     <>
       <AppStreamMirrorMessages
@@ -97,6 +110,7 @@ export default function AppStreamMirror({
         submittingSafetyReviewId={submittingSafetyReviewId}
         requestRegenerate={requestRegenerate}
         requestSafetyDecision={requestSafetyDecision}
+        userMessageRegenDisabled={userMessageRegenDisabled}
       />
 
       <div className="chat-composer-wrap app-stream-mirror-composer-wrap">
