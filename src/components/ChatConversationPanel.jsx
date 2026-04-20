@@ -1213,12 +1213,12 @@ function ChatConversationPanel({
       const snapshotText = streamingText;
 
       if ((snapshotBlocks && snapshotBlocks.length > 0) || (snapshotText && snapshotText.trim())) {
-        const stoppedPrefix = "[已停止]\n";
+        const stopNote = "[已停止]";
         const normalizedText = (snapshotText || "").trim();
-        const stoppedText = normalizedText ? `${stoppedPrefix}${normalizedText}` : "[已停止]";
+        const stoppedText = normalizedText ? `${normalizedText}\n\n${stopNote}` : stopNote;
         const rawStoppedBlocks =
           snapshotBlocks && snapshotBlocks.length > 0
-            ? [{ type: "text", content: stoppedPrefix }, ...snapshotBlocks]
+            ? [...snapshotBlocks, { type: "text", content: stopNote }]
             : [{ type: "text", content: stoppedText }];
         const stoppedBlocks = mergeDocumentBlocks(rawStoppedBlocks);
         setMessages((prev) => [
