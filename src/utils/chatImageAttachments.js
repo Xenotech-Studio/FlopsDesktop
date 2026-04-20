@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from "react";
-import { uploadFilesForChatApi } from "../apis/file_to_url.js";
+import { uploadFileForChatApi } from "../apis/file_to_url.js";
 
 /** @typedef {"image" | "file"} ChatAttachmentKind */
 
@@ -106,11 +106,10 @@ export function useChatImageAttachments({ getServerBaseUrl, getUploadHeaders }) 
   const attachmentInputRef = useRef(null);
 
   const uploadOne = useCallback(
-    async (file) => {
+    async (file, onProgress) => {
       const baseUrl = getServerBaseUrl();
       const headers = typeof getUploadHeaders === "function" ? getUploadHeaders() : {};
-      const [uploaded] = await uploadFilesForChatApi([file], { baseUrl, headers });
-      return uploaded;
+      return uploadFileForChatApi(file, { baseUrl, headers }, onProgress);
     },
     [getServerBaseUrl, getUploadHeaders],
   );
@@ -141,19 +140,30 @@ export function useChatImageAttachments({ getServerBaseUrl, getUploadHeaders }) 
             previewUrl,
             cosUrl: null,
             status: "uploading",
+            uploadProgress: 0,
             error: null,
           },
         ]);
         void (async () => {
           try {
-            const uploaded = await uploadOne(file);
+            const uploaded = await uploadOne(file, (pct) => {
+              setPendingAttachments((prev) =>
+                prev.map((x) => (x.id === id ? { ...x, uploadProgress: pct } : x)),
+              );
+            });
             setPendingAttachments((prev) =>
-              prev.map((x) => (x.id === id ? { ...x, status: "ready", cosUrl: uploaded.url } : x)),
+              prev.map((x) =>
+                x.id === id
+                  ? { ...x, status: "ready", cosUrl: uploaded.url, uploadProgress: undefined }
+                  : x,
+              ),
             );
           } catch (err) {
             setPendingAttachments((prev) =>
               prev.map((x) =>
-                x.id === id ? { ...x, status: "error", error: err?.message || "上传失败" } : x,
+                x.id === id
+                  ? { ...x, status: "error", error: err?.message || "上传失败", uploadProgress: undefined }
+                  : x,
               ),
             );
           }

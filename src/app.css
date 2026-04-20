@@ -3738,6 +3738,43 @@ textarea.composer-field:focus-visible {
   background: rgba(185, 28, 28, 0.85);
 }
 
+/* 上传进度：底边条 + 顶部小字百分比（与 FlopsWeb Chat 一致） */
+.attachment-thumb-progress-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: rgba(0, 0, 0, 0.22);
+  z-index: 1;
+  pointer-events: none;
+}
+
+.attachment-thumb-progress-fill {
+  display: block;
+  height: 100%;
+  background: color-mix(in srgb, var(--color-focus, #60a5fa) 85%, transparent);
+  border-radius: 0 2px 2px 0;
+  transition: width 0.1s ease-out;
+}
+
+.attachment-thumb-badge--compact-pct {
+  inset: auto;
+  top: 4px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: auto;
+  min-width: 0;
+  bottom: auto;
+  right: auto;
+  height: auto;
+  padding: 2px 5px;
+  border-radius: 4px;
+  font-size: 9px;
+  font-weight: 600;
+  z-index: 2;
+}
+
 .attachment-chip-filename {
   flex: 1;
   min-width: 0;

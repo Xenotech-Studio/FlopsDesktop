@@ -21,7 +21,35 @@ export default function PendingImageAttachmentsRow({ items, onRemove, className 
               </span>
             )}
             {att.status === "uploading" ? (
-              <span className="attachment-thumb-badge">上传中</span>
+              <>
+                {typeof att.uploadProgress === "number" &&
+                att.uploadProgress >= 0 &&
+                att.uploadProgress < 100 ? (
+                  <span className="attachment-thumb-progress-track" aria-hidden="true">
+                    <span
+                      className="attachment-thumb-progress-fill"
+                      style={{
+                        width: `${Math.min(100, Math.max(0, att.uploadProgress))}%`,
+                      }}
+                    />
+                  </span>
+                ) : null}
+                <span
+                  className={`attachment-thumb-badge${
+                    typeof att.uploadProgress === "number" &&
+                    att.uploadProgress > 0 &&
+                    att.uploadProgress < 100
+                      ? " attachment-thumb-badge--compact-pct"
+                      : ""
+                  }`}
+                >
+                  {typeof att.uploadProgress === "number" &&
+                  att.uploadProgress > 0 &&
+                  att.uploadProgress < 100
+                    ? `${att.uploadProgress}%`
+                    : "上传中…"}
+                </span>
+              </>
             ) : null}
             {att.status === "error" ? (
               <span className="attachment-thumb-badge attachment-thumb-badge--err" title={att.error || ""}>
