@@ -127,35 +127,45 @@ function approxChineseChars(n) {
   return `${s.replace(/\.0+$/, "").replace(/(\.\d*?)0+$/, "$1")}万`;
 }
 
-export function formatContextProjectionL1Compact(projection) {
-  if (!projection || typeof projection !== "object") return "";
+function contextProjectionCombinedTotals(projection) {
+  if (!projection || typeof projection !== "object") return null;
+  const primary = Number(projection.primary_system_l1_chars);
+  const sumInj = Number(projection.summary_injection_l1_chars);
   const tail = Number(projection.verbatim_tail_l1_chars);
-  const max = Number(projection.verbatim_max_chars);
-  if (!Number.isFinite(tail) || tail < 0 || !Number.isFinite(max) || max <= 0) return "";
-  const pct = Math.min(100, Math.max(0, Math.round((tail / max) * 100)));
-  return `L1 ${pct}%·${approxChineseChars(tail)}/${approxChineseChars(max)}`;
+  const tools = Number(projection.tools_schema_l1_chars);
+  const cap = Number(projection.verbatim_max_chars);
+  const prim = Number.isFinite(primary) && primary > 0 ? primary : 0;
+  const sumN = Number.isFinite(sumInj) && sumInj >= 0 ? sumInj : 0;
+  const tailN = Number.isFinite(tail) && tail >= 0 ? tail : 0;
+  const toolsN = Number.isFinite(tools) && tools >= 0 ? tools : 0;
+  if (!Number.isFinite(cap) || cap <= 0) return null;
+  const total = prim + sumN + tailN + toolsN;
+  const pct = Math.min(100, Math.max(0, Math.round((total / cap) * 100)));
+  return { total, denom: cap, pct };
+}
+
+export function formatContextProjectionL1Compact(projection) {
+  const c = contextProjectionCombinedTotals(projection);
+  if (!c) return "";
+  return `L1 ${c.pct}%·${approxChineseChars(c.total)}/${approxChineseChars(c.denom)}`;
 }
 
 export function getComposerContextRingPercent(conversation) {
   if (!conversation || typeof conversation !== "object") return null;
   const p = conversation.context_projection_l1;
   if (p && typeof p === "object") {
-    const tail = Number(p.verbatim_tail_l1_chars);
-    const max = Number(p.verbatim_max_chars);
-    if (Number.isFinite(tail) && tail >= 0 && Number.isFinite(max) && max > 0) {
-      return Math.min(100, Math.max(0, (tail / max) * 100));
+    const c = contextProjectionCombinedTotals(p);
+    if (c) {
+      return Math.min(100, Math.max(0, (c.total / c.denom) * 100));
     }
   }
   return getConversationContextCompressMessagePercent(conversation);
 }
 
 export function formatContextProjectionL1Aria(projection) {
-  if (!projection || typeof projection !== "object") return "";
-  const tail = Number(projection.verbatim_tail_l1_chars);
-  const max = Number(projection.verbatim_max_chars);
-  if (!Number.isFinite(tail) || tail < 0 || !Number.isFinite(max) || max <= 0) return "";
-  const pct = Math.min(100, Math.max(0, Math.round((tail / max) * 100)));
-  return `逐字 ${approxChineseChars(tail)}/${approxChineseChars(max)}，${pct}%`;
+  const c = contextProjectionCombinedTotals(projection);
+  if (!c) return "";
+  return `上下文约 ${approxChineseChars(c.total)}/${approxChineseChars(c.denom)}，${c.pct}%`;
 }
 
 export function formatContextComposerHoverDetail(conversation, options = {}) {
@@ -163,11 +173,9 @@ export function formatContextComposerHoverDetail(conversation, options = {}) {
   const lines = [];
   const p = conversation?.context_projection_l1;
   if (p && typeof p === "object") {
-    const tail = Number(p.verbatim_tail_l1_chars);
-    const max = Number(p.verbatim_max_chars);
-    if (Number.isFinite(tail) && tail >= 0 && Number.isFinite(max) && max > 0) {
-      const pct = Math.min(100, Math.max(0, Math.round((tail / max) * 100)));
-      lines.push(`逐字 ${approxChineseChars(tail)}/${approxChineseChars(max)} · ${pct}%`);
+    const c = contextProjectionCombinedTotals(p);
+    if (c && c.denom > 0) {
+      lines.push(`约 ${approxChineseChars(c.total)}/${approxChineseChars(c.denom)} · ${c.pct}%`);
     }
   }
   const msgPct = getConversationContextCompressMessagePercent(conversation);
