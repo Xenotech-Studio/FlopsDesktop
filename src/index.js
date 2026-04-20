@@ -1834,7 +1834,7 @@ function App() {
 
       // 先把已显示内容固化到消息历史，避免 Stop 后消失。
       if ((snapshotBlocks && snapshotBlocks.length > 0) || (snapshotText && snapshotText.trim())) {
-        const stopNote = "用户手动打断回复";
+        const stopNote = "[用户手动打断回复]";
         const normalizedText = (snapshotText || "").trim();
         const stoppedText = normalizedText ? `${normalizedText}\n\n${stopNote}` : stopNote;
         const rawStoppedBlocks =
