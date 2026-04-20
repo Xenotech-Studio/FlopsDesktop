@@ -118,6 +118,8 @@ function ChatConversationPanel({
   const [conversationDeleted, setConversationDeleted] = useState(false);
   /** 服务端仍有进行中的 chat_v2 run 时，由 getConversation 填入，用于 subscribe_only 恢复 */
   const [v2ResumeRunId, setV2ResumeRunId] = useState(null);
+  /** 同时仅允许一条用户消息处于编辑态：afterUserIndex，null 表示无 */
+  const [editingUserAfterIndex, setEditingUserAfterIndex] = useState(null);
   const v2ResumeInFlightRef = useRef(false);
 
   const currentStreamAbortRef = useRef(null);
@@ -208,6 +210,10 @@ function ChatConversationPanel({
 
   useEffect(() => {
     cowriterWasVisibleRef.current = false;
+  }, [panelId]);
+
+  useEffect(() => {
+    setEditingUserAfterIndex(null);
   }, [panelId]);
 
   useEffect(() => {
@@ -1099,8 +1105,14 @@ function ChatConversationPanel({
     }
   }
 
-  async function handleRegenerate(afterUserIndex) {
-    if (!panelId || loading || !coreApi?.runtimeBaseUrl || afterUserIndex == null) return;
+  async function handleRegenerate(afterUserIndex, editedMessage) {
+    if (!panelId || !coreApi?.runtimeBaseUrl || afterUserIndex == null) return;
+    if (editedMessage === undefined && loading) return;
+
+    if (editedMessage !== undefined && loading) {
+      await handleStopCurrentRun();
+    }
+
     setMessages((prev) => {
       let userCount = 0;
       let keepThroughIdx = -1;
@@ -1114,7 +1126,11 @@ function ChatConversationPanel({
         }
       }
       if (keepThroughIdx < 0) return prev;
-      return prev.slice(0, keepThroughIdx + 1);
+      const sliced = prev.slice(0, keepThroughIdx + 1);
+      if (editedMessage === undefined) return sliced;
+      return sliced.map((m, i) =>
+        i === keepThroughIdx && m.role === "user" ? { ...m, content: editedMessage } : m,
+      );
     });
     onError?.("");
     setLoading(true);
@@ -1142,7 +1158,12 @@ function ChatConversationPanel({
       await withTimeout(
         streamChatMessage(
           coreApi.runtimeBaseUrl,
-          { conversation_id: panelId, regenerate: true, after_user_index: afterUserIndex },
+          {
+            conversation_id: panelId,
+            regenerate: true,
+            after_user_index: afterUserIndex,
+            ...(editedMessage !== undefined ? { message: editedMessage } : {}),
+          },
           session.onEvent,
           abortController.signal,
         ),
@@ -1228,8 +1249,8 @@ function ChatConversationPanel({
 
   const handleRegenerateRef = useRef(handleRegenerate);
   handleRegenerateRef.current = handleRegenerate;
-  const requestRegenerate = useCallback((afterUserIndex) => {
-    void handleRegenerateRef.current?.(afterUserIndex);
+  const requestRegenerate = useCallback((afterUserIndex, editedMessage) => {
+    void handleRegenerateRef.current?.(afterUserIndex, editedMessage);
   }, []);
 
   const handleSafetyDecisionRef = useRef(handleSafetyDecision);
@@ -1352,6 +1373,8 @@ function ChatConversationPanel({
               stickyExpandVisibleByKey={stickyExpandVisibleByKey}
               fileCardScrollRefs={fileCardScrollRefs}
               submittingSafetyReviewId={submittingSafetyReviewId}
+              editingUserAfterIndex={editingUserAfterIndex}
+              setEditingUserAfterIndex={setEditingUserAfterIndex}
               requestRegenerate={requestRegenerate}
               requestSafetyDecision={requestSafetyDecision}
               onActivateCowriterFromDoc={onActivateCowriterFromDoc}

@@ -2893,8 +2893,12 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   margin-right: auto;
   box-sizing: border-box;
   display: grid;
-  gap: 10px;
+  gap: 8px;
   align-content: start;
+}
+
+.chat-area-scroll-inner > .user-bubble-wrap + .assistant-bubble-wrap {
+  margin-top: -2px;
 }
 
 /* flops-chat-ui 内写死 px 的块，与上面基线对齐 */

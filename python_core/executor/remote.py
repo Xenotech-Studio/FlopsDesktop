@@ -40,6 +40,7 @@ class ExecutorRemote:
         capabilities: List[str],
         # 第 5 参 send_meta(set_dict) 可选：推送结构化字段（如 executor_elapsed_seconds），由服务端经 tool_result_chunk set 合并
         on_run_tool: Callable[..., Dict[str, Any]],
+        on_cancel_tool: Optional[Callable[[str], None]] = None,
         stop_event: Optional[threading.Event] = None,
         on_connected: Optional[Callable[[], None]] = None,
         on_disconnected: Optional[Callable[[str], None]] = None,
@@ -49,6 +50,7 @@ class ExecutorRemote:
         """
         在调用线程中运行 WebSocket 循环：连接、auth、收 run_tool 时调用 on_run_tool(send_chunk, task_id, tool_name, arguments, send_meta)，
         send_chunk(chunk) 用于流式输出；send_meta(set_dict) 可选，用于推送结构化字段（如累计耗时）；返回 result 后发送 result/failed。
+        收 cancel_tool 时调用 on_cancel_tool(task_id)，用于终止该任务子进程（与对话「停止」联动）。
         stop_event 置位时退出。on_connected/on_disconnected 用于更新状态。
         get_capabilities 若提供，则空闲超时或每次 run_tool 完成后会发送 update_capabilities，便于服务端同步能力变化。
         get_workspace_skills 若提供，则 auth 与上述时机会发送 workspace_skills，写入 Redis 中长期状态。
@@ -185,6 +187,14 @@ class ExecutorRemote:
                     try:
                         data = json.loads(raw) if isinstance(raw, str) else {}
                     except json.JSONDecodeError:
+                        continue
+                    if data.get("type") == "cancel_tool":
+                        ctid = str(data.get("task_id") or "").strip()
+                        if ctid and on_cancel_tool:
+                            try:
+                                on_cancel_tool(ctid)
+                            except Exception:
+                                pass
                         continue
                     if data.get("type") != "run_tool":
                         continue

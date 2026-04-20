@@ -1474,10 +1474,14 @@ function App() {
     }
   }
 
-  /** 回退到第 (afterUserIndex+1) 条 user 消息处并重新生成该条 AI 回复 */
-  async function handleRegenerate(afterUserIndex) {
-    if (!conversationId || loading || !coreApi?.runtimeBaseUrl || afterUserIndex == null) {
+  /** 回退到第 (afterUserIndex+1) 条 user 消息处并重新生成该条 AI 回复；editedMessage 可选，先替换该条 user 正文 */
+  async function handleRegenerate(afterUserIndex, editedMessage) {
+    if (!conversationId || !coreApi?.runtimeBaseUrl || afterUserIndex == null) {
       return;
+    }
+    if (editedMessage === undefined && loading) return;
+    if (editedMessage !== undefined && loading) {
+      await handleStopCurrentRun();
     }
     setMessages((prev) => {
       let userCount = 0;
@@ -1492,7 +1496,11 @@ function App() {
         }
       }
       if (keepThroughIdx < 0) return prev;
-      return prev.slice(0, keepThroughIdx + 1);
+      const sliced = prev.slice(0, keepThroughIdx + 1);
+      if (editedMessage === undefined) return sliced;
+      return sliced.map((m, i) =>
+        i === keepThroughIdx && m.role === "user" ? { ...m, content: editedMessage } : m,
+      );
     });
     setError("");
     setLoading(true);
@@ -1594,7 +1602,12 @@ function App() {
       await withTimeout(
         streamChatMessage(
           coreApi.runtimeBaseUrl,
-          { conversation_id: conversationId, regenerate: true, after_user_index: afterUserIndex },
+          {
+            conversation_id: conversationId,
+            regenerate: true,
+            after_user_index: afterUserIndex,
+            ...(editedMessage !== undefined ? { message: editedMessage } : {}),
+          },
           (eventPayload) => {
             if (eventPayload.error) {
               throw new Error(eventPayload.error);

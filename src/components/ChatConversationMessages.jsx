@@ -1,12 +1,11 @@
 import React, { Fragment, memo, useMemo } from "react";
 import {
   mergeDocumentBlocks,
-  formatMessageTime,
   MarkdownContent,
   ToolBlockRenderer,
   ToolPackageNavLineContent,
   ContextCompressDivider,
-  UserMessageContent,
+  UserMessageBubbleRow,
 } from "../flops-chat-ui";
 import DocumentBlockWrap from "./DocumentBlockWrap.jsx";
 import { formatUsageTiny, formatUsageHoverDetail } from "../utils/formatUsage.js";
@@ -36,6 +35,8 @@ function arePropsEqual(prev, next) {
     prev.stickyExpandVisibleByKey === next.stickyExpandVisibleByKey &&
     prev.fileCardScrollRefs === next.fileCardScrollRefs &&
     prev.submittingSafetyReviewId === next.submittingSafetyReviewId &&
+    prev.editingUserAfterIndex === next.editingUserAfterIndex &&
+    prev.setEditingUserAfterIndex === next.setEditingUserAfterIndex &&
     prev.requestRegenerate === next.requestRegenerate &&
     prev.requestSafetyDecision === next.requestSafetyDecision &&
     prev.onActivateCowriterFromDoc === next.onActivateCowriterFromDoc
@@ -65,6 +66,8 @@ function ChatConversationMessagesInner({
   stickyExpandVisibleByKey,
   fileCardScrollRefs,
   submittingSafetyReviewId,
+  editingUserAfterIndex,
+  setEditingUserAfterIndex,
   requestRegenerate,
   requestSafetyDecision,
   onActivateCowriterFromDoc,
@@ -245,6 +248,7 @@ function ChatConversationMessagesInner({
                       : -1;
 
                   if (isUser) {
+                    const afterUserIndex = messages.slice(0, idx + 1).filter((m) => m.role === "user").length - 1;
                     return (
                       <Fragment key={`user-${idx}`}>
                         {contextCompressPlacement?.kind === "beforeIndex" &&
@@ -254,14 +258,16 @@ function ChatConversationMessagesInner({
                             rawMessages={rawServerMessages}
                           />
                         ) : null}
-                        <div className="user-bubble-wrap">
-                          {msg.metadata?.timestamp ? (
-                            <div className="user-message-time">{formatMessageTime(msg.metadata.timestamp)}</div>
-                          ) : null}
-                          <div className="bubble user-bubble">
-                            <UserMessageContent content={msg.content} metadata={msg.metadata} />
-                          </div>
-                        </div>
+                        <UserMessageBubbleRow
+                          content={msg.content}
+                          metadata={msg.metadata}
+                          afterUserIndex={afterUserIndex}
+                          requestRegenerate={requestRegenerate}
+                          regenDisabled={!panelId || bootLoading}
+                          editingActive={editingUserAfterIndex === afterUserIndex}
+                          onRequestEdit={() => setEditingUserAfterIndex(afterUserIndex)}
+                          onDismissEdit={() => setEditingUserAfterIndex(null)}
+                        />
                       </Fragment>
                     );
                   }

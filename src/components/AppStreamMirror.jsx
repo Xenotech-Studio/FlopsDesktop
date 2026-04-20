@@ -1,4 +1,4 @@
-import React, { useCallback, useRef } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import AppStreamMirrorMessages from "./AppStreamMirrorMessages.jsx";
 import PendingImageAttachmentsRow from "./PendingImageAttachmentsRow.jsx";
 import AgentPicker from "./AgentPicker.jsx";
@@ -45,8 +45,13 @@ export default function AppStreamMirror({
   showModelPriceInDropdown,
   handleSelectModel,
 }) {
+  const [editingUserAfterIndex, setEditingUserAfterIndex] = useState(null);
   const messageTextareaRef = useRef(null);
   const composerStacked = useComposerStackedLayout(messageInput, messageTextareaRef);
+
+  useEffect(() => {
+    setEditingUserAfterIndex(null);
+  }, [conversationId]);
 
   const handleComposerKeyDown = useCallback(
     (e) => {
@@ -63,8 +68,8 @@ export default function AppStreamMirror({
 
   const handleRegenerateRef = useRef(handleRegenerate);
   handleRegenerateRef.current = handleRegenerate;
-  const requestRegenerate = useCallback((afterUserIndex) => {
-    void handleRegenerateRef.current?.(afterUserIndex);
+  const requestRegenerate = useCallback((afterUserIndex, editedMessage) => {
+    void handleRegenerateRef.current?.(afterUserIndex, editedMessage);
   }, []);
 
   const handleSafetyDecisionRef = useRef(handleSafetyDecision);
@@ -83,6 +88,8 @@ export default function AppStreamMirror({
         currentAssistantBlocks={currentAssistantBlocks}
         streamingText={streamingText}
         conversationId={conversationId}
+        editingUserAfterIndex={editingUserAfterIndex}
+        setEditingUserAfterIndex={setEditingUserAfterIndex}
         toolCardViewMode={toolCardViewMode}
         setToolCardMode={setToolCardMode}
         stickyExpandVisibleByKey={stickyExpandVisibleByKey}

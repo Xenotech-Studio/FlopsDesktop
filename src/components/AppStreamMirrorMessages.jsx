@@ -1,10 +1,9 @@
 import React, { memo, useMemo } from "react";
 import {
   mergeDocumentBlocks,
-  formatMessageTime,
   MarkdownContent,
   ToolBlockRenderer,
-  UserMessageContent,
+  UserMessageBubbleRow,
 } from "../flops-chat-ui";
 import DocumentBlockWrap from "./DocumentBlockWrap.jsx";
 
@@ -17,6 +16,8 @@ function arePropsEqual(prev, next) {
     prev.currentAssistantBlocks === next.currentAssistantBlocks &&
     prev.streamingText === next.streamingText &&
     prev.conversationId === next.conversationId &&
+    prev.editingUserAfterIndex === next.editingUserAfterIndex &&
+    prev.setEditingUserAfterIndex === next.setEditingUserAfterIndex &&
     prev.toolCardViewMode === next.toolCardViewMode &&
     prev.setToolCardMode === next.setToolCardMode &&
     prev.stickyExpandVisibleByKey === next.stickyExpandVisibleByKey &&
@@ -35,6 +36,8 @@ function AppStreamMirrorMessagesInner({
   currentAssistantBlocks,
   streamingText,
   conversationId,
+  editingUserAfterIndex,
+  setEditingUserAfterIndex,
   toolCardViewMode,
   setToolCardMode,
   stickyExpandVisibleByKey,
@@ -107,14 +110,29 @@ function AppStreamMirrorMessagesInner({
                       </div>
                     );
                   }
-                  const isUser = msg.role === "user";
-                  const isLastAssistant = !isUser && idx === lastAssistantIdx;
+                  if (msg.role === "user") {
+                    const afterUserIndex = messages.slice(0, idx + 1).filter((m) => m.role === "user").length - 1;
+                    return (
+                      <UserMessageBubbleRow
+                        key={`user-${idx}`}
+                        content={msg.content}
+                        metadata={msg.metadata}
+                        afterUserIndex={afterUserIndex}
+                        requestRegenerate={requestRegenerate}
+                        regenDisabled={!conversationId}
+                        editingActive={editingUserAfterIndex === afterUserIndex}
+                        onRequestEdit={() => setEditingUserAfterIndex(afterUserIndex)}
+                        onDismissEdit={() => setEditingUserAfterIndex(null)}
+                      />
+                    );
+                  }
+                  const isLastAssistant = idx === lastAssistantIdx;
                   const afterUserIndex =
-                    !isUser && msg.role === "assistant"
+                    msg.role === "assistant"
                       ? messages.slice(0, idx).filter((m) => m.role === "user").length - 1
                       : -1;
                   const lastTextBlockIdx =
-                    !isUser && msg.role === "assistant" && msg.blocks?.length
+                    msg.role === "assistant" && msg.blocks?.length
                       ? (() => {
                           let last = -1;
                           msg.blocks.forEach((b, i) => {
@@ -124,13 +142,10 @@ function AppStreamMirrorMessagesInner({
                         })()
                       : -1;
                   return (
-                    <div key={`${msg.role}-${idx}`} className={isUser ? "user-bubble-wrap" : "assistant-bubble-wrap"}>
-                      {isUser && msg.metadata?.timestamp ? (
-                        <div className="user-message-time">{formatMessageTime(msg.metadata.timestamp)}</div>
-                      ) : null}
-                      <div className={`bubble ${isUser ? "user-bubble" : "assistant-bubble"}`}>
-                        {!isUser ? <span className="bubble-role">Flops</span> : null}
-                        {!isUser && msg.blocks && msg.blocks.length > 0 ? (
+                    <div key={`${msg.role}-${idx}`} className="assistant-bubble-wrap">
+                      <div className="bubble assistant-bubble">
+                        <span className="bubble-role">Flops</span>
+                        {msg.blocks && msg.blocks.length > 0 ? (
                           <>
                             <div className="tool-cards-wrap">
                               {msg.blocks.map((block, blockIdx) =>
@@ -192,8 +207,6 @@ function AppStreamMirrorMessagesInner({
                               </div>
                             ) : null}
                           </>
-                        ) : isUser ? (
-                          <UserMessageContent content={msg.content} metadata={msg.metadata} />
                         ) : (
                           <MarkdownContent
                             text={msg.content}

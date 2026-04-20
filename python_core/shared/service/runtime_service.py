@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
-from typing import Any, Dict, Generator, List, Optional, Tuple
+from typing import Any, Dict, Generator, List, Optional, Set, Tuple
 
 from ..core_version import read_core_version_string
 from ..config import (
@@ -222,6 +222,22 @@ class RuntimeService:
         self._cancel_all_event = threading.Event()
         self._active_process_lock = threading.Lock()
         self._active_processes: Dict[str, Any] = {}
+        # 服务端经 WS 下发 cancel_tool(task_id) 时标记，执行循环内 terminate 子进程（与全量 cancel_chat 的 _cancel_all_event 并存）
+        self._cancelled_tool_task_ids: Set[str] = set()
+
+    def cancel_executor_tool_task(self, task_id: str) -> None:
+        """由执行端 WebSocket 收到 cancel_tool 时调用：终止该 task 对应子进程。"""
+        tid = str(task_id or "").strip()
+        if not tid:
+            return
+        with self._active_process_lock:
+            self._cancelled_tool_task_ids.add(tid)
+            proc = self._active_processes.get(tid)
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
 
     def _load_session_or_raise(self) -> Session:
         session = self.store.load()
@@ -617,6 +633,8 @@ class RuntimeService:
                     proc.terminate()
                 except Exception:
                     pass
+        with self._active_process_lock:
+            self._cancelled_tool_task_ids.clear()
 
         try:
             cloud_result = self.client_remote.cancel_conversation(
@@ -863,6 +881,13 @@ class RuntimeService:
                 meta_thread.start()
 
             while True:
+                if task_id and task_id in self._cancelled_tool_task_ids:
+                    stop_reader.set()
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    raise RuntimeErrorResponse(499, "Command cancelled by user")
                 if self._cancel_all_event.is_set():
                     stop_reader.set()
                     try:
@@ -902,6 +927,8 @@ class RuntimeService:
             with self._active_process_lock:
                 if task_id and task_id in self._active_processes:
                     del self._active_processes[task_id]
+                if task_id:
+                    self._cancelled_tool_task_ids.discard(task_id)
 
         elapsed_final = max(0, int(time.time() - start_time))
         return {
@@ -1643,6 +1670,13 @@ class RuntimeService:
             reader_thread.start()
 
             while True:
+                if task_id and task_id in self._cancelled_tool_task_ids:
+                    stop_reader.set()
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    raise RuntimeErrorResponse(499, "Cursor agent task cancelled by user")
                 if self._cancel_all_event.is_set():
                     stop_reader.set()
                     try:
@@ -1684,6 +1718,8 @@ class RuntimeService:
             with self._active_process_lock:
                 if task_id and task_id in self._active_processes:
                     del self._active_processes[task_id]
+                if task_id:
+                    self._cancelled_tool_task_ids.discard(task_id)
 
         # raw_stdout / stderr_str / exit_code 已在 try 内由 result_holder 与 proc 得到
         # 从 stream-json 中提取 session_id（用于多轮 resume 与持久化）
@@ -2146,6 +2182,7 @@ class RuntimeService:
                         workspace_root=device["workspace_root"],
                         capabilities=capabilities,
                         on_run_tool=self._handle_ws_run_tool,
+                        on_cancel_tool=self.cancel_executor_tool_task,
                         stop_event=self._stop_event,
                         on_connected=lambda: self._set_executor_state(True, None),
                         on_disconnected=lambda err: self._set_executor_state(False, err or "disconnected"),
