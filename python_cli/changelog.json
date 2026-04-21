@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.0.11",
+    "date": "2026-04-20",
+    "changes": [
+      "配套 Core 0.1.13",
+      "多模态 flops_attachment（非图片）；执行器 cancel_tool 按 task 打断本地命令"
+    ]
+  },
+  {
     "version": "0.0.10",
     "date": "2026-04-18",
     "changes": [

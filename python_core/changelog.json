@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.1.13",
+    "date": "2026-04-20",
+    "changes": [
+      "多模态载荷支持 flops_attachment（非图片仅传 COS URL），列表消息非空校验与 Web 对齐",
+      "执行器 WebSocket 支持 cancel_tool，按 task 终止本地子进程"
+    ]
+  },
+  {
     "version": "0.1.12",
     "date": "2026-04-18",
     "changes": [
