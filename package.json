@@ -4,7 +4,7 @@
     "main": "main.js",
     "license": "MIT",
     "scripts": {
-        "postinstall": "node scripts/write-bundled-manifest.js",
+        "postinstall": "node scripts/init-submodules.js && node scripts/write-bundled-manifest.js",
         "start": "webpack serve --config config/webpack.config.js --mode development",
         "electron": "electron .",
         "dev": "concurrently \"yarn start\" \"wait-on http://localhost:4000 && electron .\"",
