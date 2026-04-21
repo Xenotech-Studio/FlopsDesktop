@@ -27,6 +27,15 @@ import {
   getReadyAttachmentsForSend,
   buildChatOutboundMessage,
 } from "./utils/chatImageAttachments.js";
+import { initSync } from "./userSystem/index.js";
+
+// 与 FlopsWeb 一致：供 flowdoc-editor-core 内 requestUserInfo / peekUserInfo
+initSync({
+  apiBase: "/api",
+  storagePrefix: "flops",
+  storageUserIdKey: "flops_userId",
+  storageTokenKey: "flops_accessToken",
+});
 
 /** Windows Segoe Fluent / MDL2：与系统标题栏相同的 Chrome 图标码位 */
 const WIN_CAPTION_GLYPH = {

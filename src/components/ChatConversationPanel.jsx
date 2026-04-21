@@ -1464,6 +1464,19 @@ function ChatConversationPanel({
             serverBaseUrl={session?.server_base_url || ""}
             getAuthHeaders={getAuthHeaders}
             token={session?.access_token || ""}
+            collabUser={
+              session?.user_id
+                ? {
+                    id: String(session.user_id),
+                    nickname:
+                      typeof session?.nickname === "string"
+                        ? session.nickname
+                        : typeof session?.display_name === "string"
+                          ? session.display_name
+                          : "",
+                  }
+                : null
+            }
             onSelectDoc={setCowriterActiveDocId}
             onOpenDoc={onActivateCowriterFromDoc}
             onCloseDoc={removeCowriterDoc}

@@ -4,3 +4,6 @@
 [submodule "src/flops-chat-ui"]
 	path = src/flops-chat-ui
 	url = git@github.com:Xenotech-Studio/flops-chat-ui.git
+[submodule "src/userSystem"]
+	path = src/userSystem
+	url = git@github.com:Xenotech-Studio/FlowUserSystemSDK.git

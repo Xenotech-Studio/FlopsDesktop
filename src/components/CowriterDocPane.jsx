@@ -141,6 +141,7 @@ function CowriterConnectedDocSession({
   paperViewModeTogglePlacement = "bottom",
   paperHeaderSlotId = "flowdoc-paper-header-slot",
   coreApi,
+  collabUser = null,
 }) {
   const id = typeof docId === "string" ? docId.trim() : "";
 
@@ -258,6 +259,13 @@ function CowriterConnectedDocSession({
       accessToken: token.trim(),
       snapshotSearch,
       getSnapshotHeaders: () => getAuthHeaders(),
+      collabUser:
+        collabUser && collabUser.id
+          ? {
+              id: String(collabUser.id),
+              nickname: typeof collabUser.nickname === "string" ? collabUser.nickname : "",
+            }
+          : null,
     });
 
     let cancelled = false;
@@ -276,6 +284,14 @@ function CowriterConnectedDocSession({
       window.setTimeout(() => setProvider(null), 0);
     };
   }, [docKind, id, conversationId, ydoc, getAuthHeaders, token, authReady, tokenOk, wsServerUrl]);
+
+  useEffect(() => {
+    if (!provider || !collabUser?.id) return;
+    provider.setUser({
+      id: String(collabUser.id),
+      nickname: typeof collabUser.nickname === "string" ? collabUser.nickname : "",
+    });
+  }, [provider, collabUser?.id, collabUser?.nickname]);
 
   if (!id) return null;
 
@@ -333,6 +349,7 @@ function CowriterConnectedDocSession({
                 onFocusAnchorHandled={onFocusAnchorHandled}
                 editorPaneHidden={hidden}
                 chromeTextPreset={chromeTextPreset}
+                viewerUserId={collabUser?.id ? String(collabUser.id) : null}
               />
             </div>
           )}
@@ -418,6 +435,7 @@ export default function CowriterDocPane({
   tabTitleOverrides = {},
   /** 本地草稿 tab id → 正在流式生成的 Markdown 正文 */
   localDraftMarkdownByDocId = {},
+  collabUser = null,
 }) {
   const ids = useMemo(() => (Array.isArray(openDocIds) ? openDocIds : []), [openDocIds]);
   const flowdocFullscreenHref = useMemo(() => {
@@ -674,6 +692,7 @@ export default function CowriterDocPane({
             paperHeaderSlotId={cowriterPaperHeaderSlotId}
             coreApi={coreApi}
             localDraftMarkdown={localDraftMarkdownByDocId[docId] ?? ""}
+            collabUser={collabUser}
           />
         ))}
       </div>
