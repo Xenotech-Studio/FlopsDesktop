@@ -226,7 +226,7 @@ def _compact_tool_line(tool_name: str, d: Dict[str, Any]) -> Optional[str]:
     if n == "local_edit_file":
         path = str(d.get("path") or d.get("file_path") or "").strip()
         return f"编辑 {_trunc_cli(path, 88)}" if path else None
-    if n == "read_pages":
+    if n in ("read_page_subagent", "read_pages"):
         urls = d.get("urls")
         if isinstance(urls, list) and urls:
             u = str(urls[0] or "").strip()
