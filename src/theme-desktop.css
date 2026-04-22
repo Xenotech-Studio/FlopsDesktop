@@ -792,6 +792,25 @@ html[data-theme="dark"] .settings-agents-footer {
   background: var(--dt-bg);
 }
 
+html[data-theme="dark"] .settings-agent-tabs-head-title {
+  color: var(--dt-text-dim);
+}
+
+html[data-theme="dark"] .settings-agent-tabs-head-icon {
+  color: var(--dt-text-dim);
+  opacity: 0.75;
+}
+
+html[data-theme="dark"] .settings-agent-tabs-head-icon:hover {
+  background: var(--dt-muted);
+  color: var(--dt-text);
+  opacity: 1;
+}
+
+html[data-theme="dark"] .settings-agent-order-handle {
+  color: var(--dt-text-dim);
+}
+
 html[data-theme="dark"] .settings-agent-tab-row {
   border-bottom-color: var(--dt-border);
 }

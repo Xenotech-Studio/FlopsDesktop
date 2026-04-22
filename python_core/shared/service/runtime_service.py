@@ -557,6 +557,22 @@ class RuntimeService:
             return {"ok": True, "agent_ids": []}
         return {"ok": True, **data}
 
+    def set_agent_id_order(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        raw = payload.get("agent_ids")
+        if not isinstance(raw, list):
+            raise RuntimeErrorResponse(400, "agent_ids must be a list")
+        agent_ids: List[str] = [str(x).strip() for x in raw if str(x).strip()]
+        data = self.client_remote.set_agent_id_order(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            agent_ids=agent_ids,
+        )
+        if not isinstance(data, dict):
+            return {"ok": True, "agent_ids": agent_ids}
+        return {"ok": True, **data}
+
     def get_agent_profile(self, agent_id: str) -> Dict[str, Any]:
         session = self._load_session_or_raise()
         aid = (agent_id or "").strip()

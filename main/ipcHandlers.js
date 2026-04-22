@@ -350,6 +350,13 @@ function registerIpcHandlers(opts) {
   ipcMain.handle("core:agentf:agentIds", async () =>
     requestRuntimeWithAutoStart("/core/agentf/agent-ids"),
   );
+  ipcMain.handle("core:agentf:agentOrder:set", async (_event, payload) =>
+    requestRuntimeWithAutoStart("/core/agentf/agent-order", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload && typeof payload === "object" ? payload : {}),
+    }),
+  );
   ipcMain.handle("core:agent:profile:get", async (_event, payload) => {
     const agentId =
       payload && typeof payload.agent_id === "string" && payload.agent_id.trim()

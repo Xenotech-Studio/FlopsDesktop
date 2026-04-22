@@ -80,6 +80,7 @@ contextBridge.exposeInMainWorld("flopsCore", {
   skillRegistryInstall: (payload) => ipcRenderer.invoke("core:skillRegistry:install", payload),
   skillRegistryUninstall: (payload) => ipcRenderer.invoke("core:skillRegistry:uninstall", payload),
   getAgentIds: () => ipcRenderer.invoke("core:agentf:agentIds"),
+  setAgentIdOrder: (payload) => ipcRenderer.invoke("core:agentf:agentOrder:set", payload),
   getAgentProfile: (payload) => ipcRenderer.invoke("core:agent:profile:get", payload),
   setAgentProfile: (payload) => ipcRenderer.invoke("core:agent:profile:set", payload),
   getAgentFile: (payload) => ipcRenderer.invoke("core:agentf:get", payload),

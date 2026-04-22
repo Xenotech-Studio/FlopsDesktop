@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, RefreshCw } from "lucide-react";
+import { ArrowUpDown, Check, ChevronDown, ChevronRight, GripVertical, RefreshCw } from "lucide-react";
 import {
   USAGE_CURRENCY_USD,
   USAGE_CURRENCY_CNY,
@@ -120,6 +120,7 @@ export default function SettingsTab({
   }, [coreApi]);
 
   const [agentIds, setAgentIds] = useState([]);
+  const [agentReorderMode, setAgentReorderMode] = useState(false);
   const [agentIdsLoading, setAgentIdsLoading] = useState(false);
   const [agentErr, setAgentErr] = useState("");
   const [selectedAgentId, setSelectedAgentId] = useState("");
@@ -151,6 +152,7 @@ export default function SettingsTab({
   const [deskPetErr, setDeskPetErr] = useState("");
   const deskPetLoadCancelRef = useRef(false);
   const deskPetSizeDebounceRef = useRef(null);
+  const agentDragIdRef = useRef(null);
 
   const applyDeskPetSettings = useCallback((r) => {
     const min = Number(r?.floatBallSizeMin) || 40;
@@ -256,6 +258,53 @@ export default function SettingsTab({
     }
   }, [coreApi]);
 
+  const handleAgentDragStart = useCallback((e, id) => {
+    agentDragIdRef.current = id;
+    e.dataTransfer.setData("text/plain", id);
+    e.dataTransfer.effectAllowed = "move";
+  }, []);
+
+  const handleAgentDragEnd = useCallback(() => {
+    agentDragIdRef.current = null;
+  }, []);
+
+  const handleAgentRowDragOver = useCallback((e) => {
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+  }, []);
+
+  const handleAgentRowDrop = useCallback(
+    async (e, targetId) => {
+      e.preventDefault();
+      const fromId = (agentDragIdRef.current || e.dataTransfer.getData("text/plain") || "").trim();
+      agentDragIdRef.current = null;
+      if (!fromId || fromId === targetId) return;
+      const from = agentIds.indexOf(fromId);
+      const to = agentIds.indexOf(targetId);
+      if (from < 0 || to < 0) return;
+      const next = [...agentIds];
+      const [item] = next.splice(from, 1);
+      next.splice(to, 0, item);
+      setAgentIds(next);
+      setAgentErr("");
+      if (typeof coreApi?.setAgentIdOrder !== "function") {
+        setAgentErr("当前客户端版本不支持保存排序，请更新。");
+        void loadAgentIds();
+        return;
+      }
+      try {
+        const res = await coreApi.setAgentIdOrder({ agent_ids: next });
+        if (res && res.ok === false) {
+          throw new Error(res?.error || "保存失败");
+        }
+      } catch (err) {
+        setAgentErr(err?.message || String(err));
+        void loadAgentIds();
+      }
+    },
+    [agentIds, coreApi, loadAgentIds],
+  );
+
   const loadAgentFiles = useCallback(async () => {
     if (!selectedAgentId || !coreApi?.getAgentFile) return;
     setAgentErr("");
@@ -294,9 +343,16 @@ export default function SettingsTab({
   }, [coreApi, selectedAgentId, memoryDayCandidates]);
 
   useEffect(() => {
-    if (activeSection !== "agents") return;
+    if (activeSection !== "agents") {
+      setAgentReorderMode(false);
+      return;
+    }
     loadAgentIds();
   }, [activeSection, loadAgentIds]);
+
+  useEffect(() => {
+    if (agentIds.length < 2) setAgentReorderMode(false);
+  }, [agentIds.length]);
 
   useEffect(() => {
     if (activeSection !== "agents" || !selectedAgentId) return;
@@ -981,18 +1037,75 @@ export default function SettingsTab({
 
               <div className="settings-agents-workspace">
                 <div className="settings-agent-tabs-wrap">
+                  {agentIds.length > 0 ? (
+                    <div className="settings-agent-tabs-head">
+                      <span className="settings-agent-tabs-head-title">AGENTS</span>
+                      {agentIds.length > 1 ? (
+                        <div className="settings-agent-tabs-head-actions">
+                          {agentReorderMode ? (
+                            <button
+                              type="button"
+                              className="settings-agent-tabs-head-icon"
+                              title="完成排序"
+                              aria-label="完成排序"
+                              onClick={() => setAgentReorderMode(false)}
+                            >
+                              <Check size={13} strokeWidth={1.5} aria-hidden />
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="settings-agent-tabs-head-icon"
+                              title="调整顺序"
+                              aria-label="调整顺序"
+                              onClick={() => setAgentReorderMode(true)}
+                            >
+                              <ArrowUpDown size={13} strokeWidth={1.5} aria-hidden />
+                            </button>
+                          )}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
                   <div className="settings-agent-tab-row">
                     {agentIds.length > 0 ? (
-                      agentIds.map((id) => (
-                        <button
-                          key={id}
-                          type="button"
-                          className={`settings-agent-tab${selectedAgentId === id ? " is-active" : ""}`}
-                          onClick={() => setSelectedAgentId(id)}
-                        >
-                          {id}
-                        </button>
-                      ))
+                      agentIds.map((id) =>
+                        agentReorderMode && agentIds.length > 1 ? (
+                          <div
+                            key={id}
+                            className="settings-agent-order-row"
+                            onDragOver={handleAgentRowDragOver}
+                            onDrop={(ev) => handleAgentRowDrop(ev, id)}
+                          >
+                            <span
+                              className="settings-agent-order-handle"
+                              draggable
+                              onDragStart={(ev) => handleAgentDragStart(ev, id)}
+                              onDragEnd={handleAgentDragEnd}
+                              title="拖曳排序"
+                              aria-label={`拖曳排序 ${id}`}
+                            >
+                              <GripVertical size={14} aria-hidden />
+                            </span>
+                            <button
+                              type="button"
+                              className={`settings-agent-tab${selectedAgentId === id ? " is-active" : ""}`}
+                              onClick={() => setSelectedAgentId(id)}
+                            >
+                              {id}
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            key={id}
+                            type="button"
+                            className={`settings-agent-tab${selectedAgentId === id ? " is-active" : ""}`}
+                            onClick={() => setSelectedAgentId(id)}
+                          >
+                            {id}
+                          </button>
+                        ),
+                      )
                     ) : (
                       <span className="conversation-meta startup-toggle-status">
                         {agentIdsLoading ? "加载 Agent 中..." : "暂无可用 Agent"}

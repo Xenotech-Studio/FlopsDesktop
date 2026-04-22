@@ -315,6 +315,9 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                 if path == "/core/agent/profile":
                     _json_response(self, 200, service.set_agent_profile(payload))
                     return
+                if path == "/core/agentf/agent-order":
+                    _json_response(self, 200, service.set_agent_id_order(payload if isinstance(payload, dict) else {}))
+                    return
                 _json_response(self, 404, {"ok": False, "error": "Not found"})
             except RuntimeErrorResponse as exc:
                 _json_response(self, exc.status_code, {"ok": False, "error": exc.detail})

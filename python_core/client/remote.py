@@ -439,6 +439,18 @@ class ClientRemote:
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
+    def set_agent_id_order(
+        self, *, base_url: str, access_token: str, device_id: str, agent_ids: List[str]
+    ) -> Dict[str, Any]:
+        return request_json(
+            method="PUT",
+            base_url=base_url,
+            path="/api/agentf/agent-order",
+            token=access_token,
+            payload={"agent_ids": agent_ids},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
     def get_agent_profile(
         self, *, base_url: str, access_token: str, device_id: str, agent_id: str
     ) -> Dict[str, Any]:
