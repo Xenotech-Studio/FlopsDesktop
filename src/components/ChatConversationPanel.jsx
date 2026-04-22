@@ -41,6 +41,10 @@ import {
   isCowriterCreateDraftDocId,
 } from "../utils/cowriterCreateDocDraft.js";
 import {
+  resolveCowriterActivationTarget,
+  resolveCowriterLayoutFromServerIds,
+} from "../utils/cowriterSubdocActivation.js";
+import {
   COWRITER_CHROME_TEXT_PRESET_STORAGE_KEY,
   readCowriterChromeTextPreset,
 } from "../utils/cowriterEditorChromePreset.js";
@@ -154,6 +158,13 @@ function ChatConversationPanel({
     [session],
   );
 
+  const panelIdRef = useRef(panelId);
+  panelIdRef.current = panelId;
+  const getAuthHeadersRef = useRef(getAuthHeaders);
+  getAuthHeadersRef.current = getAuthHeaders;
+  const getServerBaseUrlRef = useRef(getServerBaseUrl);
+  getServerBaseUrlRef.current = getServerBaseUrl;
+
   const {
     pendingAttachments,
     attachmentInputRef,
@@ -177,9 +188,13 @@ function ChatConversationPanel({
   const deleteDocCowriterSettledRef = useRef(new Set());
   /** 工具卡打开文档时携带锚点，供 RichEditor 滚动并短暂高亮 */
   const [cowriterFocusAnchor, setCowriterFocusAnchor] = useState(null);
+  /** 打开锚点后切换到内嵌 subdoc tab（仅 paper 等由 CowriterDocPane 消费） */
+  const [cowriterPendingSubdocTab, setCowriterPendingSubdocTab] = useState(null);
   const cowriterFocusAnchorSeqRef = useRef(0);
   /** 与服务端 cowriter_layout_seq 对齐；SSE 仅当 seq 更大时应用 */
   const cowriterLayoutSeqRef = useRef(0);
+  /** 非 hydrate 的 SSE 布局异步应用：丢弃过期的 in-flight 解析结果 */
+  const cowriterLayoutApplyGenRef = useRef(0);
   const [cowriterChromeTextPreset, setCowriterChromeTextPreset] = useState(() => readCowriterChromeTextPreset());
   const [cowriterPaneWidth, setCowriterPaneWidth] = useState(() => {
     const preset = readCowriterChromeTextPreset();
@@ -336,37 +351,62 @@ function ChatConversationPanel({
     const hydrate = Boolean(opts.hydrate);
     const seq = Math.floor(Number(payload?.seq));
     if (!hydrate && (!Number.isFinite(seq) || seq <= cowriterLayoutSeqRef.current)) return;
-    if (Number.isFinite(seq)) cowriterLayoutSeqRef.current = seq;
     const layout = payload?.layout;
     if (!layout || typeof layout !== "object") return;
     const mode = String(layout.layout_mode || "").trim();
     if (mode === "default") {
+      cowriterLayoutApplyGenRef.current += 1;
+      if (Number.isFinite(seq)) cowriterLayoutSeqRef.current = seq;
       setChatLayoutMode("default");
       setCowriterOpenDocIds([]);
       setCowriterActiveDocId(null);
       setCowriterFocusAnchor(null);
+      setCowriterPendingSubdocTab(null);
       return;
     }
-    const rawIds = Array.isArray(layout.doc_ids) ? layout.doc_ids : [];
-    let ids = [...new Set(rawIds.map((x) => String(x || "").trim()).filter(Boolean))];
-    const active = String(layout.active_doc_id || "").trim();
-    if (active && !ids.includes(active)) ids = [...ids, active];
-    if (!ids.length) return;
-    const act = active && ids.includes(active) ? active : ids[0];
-    setChatLayoutMode("cowriter");
-    setCowriterOpenDocIds(ids);
-    setCowriterActiveDocId(act);
-    const fo = focusOptionsFromServerFocus(layout.focus);
-    if (fo && act) {
-      cowriterFocusAnchorSeqRef.current += 1;
-      setCowriterFocusAnchor({
-        requestId: cowriterFocusAnchorSeqRef.current,
-        docId: act,
-        ...fo,
+
+    const myGen = ++cowriterLayoutApplyGenRef.current;
+    void (async () => {
+      const rawIds = Array.isArray(layout.doc_ids) ? layout.doc_ids : [];
+      const activeRaw = String(layout.active_doc_id || "").trim();
+      const cid = String(panelIdRef.current || "").trim();
+      const resolved = await resolveCowriterLayoutFromServerIds(rawIds, activeRaw, {
+        getAuthHeaders: () => getAuthHeadersRef.current(),
+        conversationId: cid,
+        serverBaseUrl: getServerBaseUrlRef.current(),
       });
-    } else {
-      setCowriterFocusAnchor(null);
-    }
+
+      if (!resolved || !resolved.openDocIds.length) return;
+      if (!hydrate && myGen !== cowriterLayoutApplyGenRef.current) return;
+      if (!hydrate && Number.isFinite(seq) && seq <= cowriterLayoutSeqRef.current) return;
+
+      if (Number.isFinite(seq)) cowriterLayoutSeqRef.current = seq;
+
+      const { openDocIds, activeDocId, embeddedSubdocId, focusDocId } = resolved;
+      setChatLayoutMode("cowriter");
+      setCowriterOpenDocIds(openDocIds);
+      setCowriterActiveDocId(activeDocId);
+      if (embeddedSubdocId) {
+        setCowriterPendingSubdocTab({ anchorId: activeDocId, subdocId: embeddedSubdocId });
+        window.dispatchEvent(
+          new CustomEvent("flowdocAnchorSubdocsRefresh", { detail: { anchorDocId: activeDocId } }),
+        );
+      } else {
+        setCowriterPendingSubdocTab(null);
+      }
+      const fo = focusOptionsFromServerFocus(layout.focus);
+      const fd = String(focusDocId || activeDocId || "").trim();
+      if (fo && fd) {
+        cowriterFocusAnchorSeqRef.current += 1;
+        setCowriterFocusAnchor({
+          requestId: cowriterFocusAnchorSeqRef.current,
+          docId: fd,
+          ...fo,
+        });
+      } else {
+        setCowriterFocusAnchor(null);
+      }
+    })();
   }, []);
 
   useEffect(() => {
@@ -377,6 +417,7 @@ function ChatConversationPanel({
       setCowriterOpenDocIds([]);
       setCowriterActiveDocId(null);
       setCowriterFocusAnchor(null);
+      setCowriterPendingSubdocTab(null);
       createDocFromMdSettledRef.current = new Set();
       deleteDocCowriterSettledRef.current = new Set();
       setCowriterDraftMarkdownByDocId({});
@@ -388,6 +429,7 @@ function ChatConversationPanel({
     setCowriterOpenDocIds([]);
     setCowriterActiveDocId(null);
     setCowriterFocusAnchor(null);
+    setCowriterPendingSubdocTab(null);
     createDocFromMdSettledRef.current = new Set();
     deleteDocCowriterSettledRef.current = new Set();
     setCowriterDraftMarkdownByDocId({});
@@ -435,69 +477,90 @@ function ChatConversationPanel({
     setCowriterFocusAnchor((prev) => (prev && prev.requestId === requestId ? null : prev));
   }, []);
 
-  const onActivateCowriterFromDoc = useCallback((docId, options = {}) => {
-    const d = String(docId || "").trim();
-    if (!d) return;
-    const cid = String(panelId || "").trim();
-    setChatLayoutMode("cowriter");
-    setCowriterOpenDocIds((prev) => {
-      const next = prev.includes(d) ? prev : [...prev, d];
-      const foc = serverFocusBodyFromOptions(options);
-      const api = typeof window !== "undefined" ? window.flopsCore : null;
-      if (cid && api && typeof api.patchCowriterLayout === "function") {
-        const serverIds = cowriterLayoutDocIdsForServer(next);
-        void api.patchCowriterLayout({
-          conversation_id: cid,
-          layout_mode: "cowriter",
-          doc_ids: serverIds.length > 0 ? serverIds : [d],
-          active_doc_id: d,
-          ...(foc ? { focus: foc } : {}),
+  const onConsumeCowriterPendingSubdocTab = useCallback(() => {
+    setCowriterPendingSubdocTab(null);
+  }, []);
+
+  const onActivateCowriterFromDoc = useCallback(
+    (docId, options = {}) => {
+      void (async () => {
+        const d0 = String(docId || "").trim();
+        if (!d0) return;
+        const cid = String(panelId || "").trim();
+        const { anchorDocId, embeddedSubdocId } = await resolveCowriterActivationTarget(d0, {
+          getAuthHeaders,
+          conversationId: cid,
+          serverBaseUrl: getServerBaseUrl(),
         });
-      }
-      return next;
-    });
-    setCowriterActiveDocId(d);
-    const anchorText =
-      options && typeof options.anchorText === "string" ? options.anchorText.trim() : "";
-    const anchorOldString =
-      options && typeof options.anchorOldString === "string" ? options.anchorOldString : "";
-    const anchorNewString =
-      options && typeof options.anchorNewString === "string" ? options.anchorNewString : "";
-    const affectedBlockIds =
-      options && Array.isArray(options.affectedBlockIds)
-        ? options.affectedBlockIds.map((x) => String(x || "").trim()).filter(Boolean)
-        : [];
-    const affectedTopLevelIndices =
-      options && Array.isArray(options.affectedTopLevelIndices)
-        ? [
-            ...new Set(
-              options.affectedTopLevelIndices
-                .map((x) => Math.floor(Number(x)))
-                .filter((n) => Number.isFinite(n) && n >= 0),
-            ),
-          ].sort((a, b) => a - b)
-        : [];
-    const hasFocus =
-      Boolean(anchorText) ||
-      Boolean(anchorOldString.trim()) ||
-      Boolean(anchorNewString.trim()) ||
-      affectedBlockIds.length > 0 ||
-      affectedTopLevelIndices.length > 0;
-    if (hasFocus) {
-      cowriterFocusAnchorSeqRef.current += 1;
-      setCowriterFocusAnchor({
-        requestId: cowriterFocusAnchorSeqRef.current,
-        docId: d,
-        anchorText,
-        anchorOldString,
-        anchorNewString,
-        ...(affectedBlockIds.length > 0 ? { affectedBlockIds } : {}),
-        ...(affectedTopLevelIndices.length > 0 ? { affectedTopLevelIndices } : {}),
-      });
-    } else {
-      setCowriterFocusAnchor(null);
-    }
-  }, [panelId]);
+        const d = String(anchorDocId || "").trim() || d0;
+        const api = typeof window !== "undefined" ? window.flopsCore : null;
+        setChatLayoutMode("cowriter");
+        setCowriterOpenDocIds((prev) => {
+          const withoutSubTab = d0 !== d ? prev.filter((x) => String(x) !== d0) : prev;
+          const next = withoutSubTab.includes(d) ? withoutSubTab : [...withoutSubTab, d];
+          const foc = serverFocusBodyFromOptions(options);
+          if (cid && api && typeof api.patchCowriterLayout === "function") {
+            const serverIds = cowriterLayoutDocIdsForServer(next);
+            void api.patchCowriterLayout({
+              conversation_id: cid,
+              layout_mode: "cowriter",
+              doc_ids: serverIds.length > 0 ? serverIds : [d],
+              active_doc_id: d,
+              ...(foc ? { focus: foc } : {}),
+            });
+          }
+          return next;
+        });
+        setCowriterActiveDocId(d);
+        if (embeddedSubdocId) {
+          setCowriterPendingSubdocTab({ anchorId: d, subdocId: embeddedSubdocId });
+        } else {
+          setCowriterPendingSubdocTab(null);
+        }
+        const anchorText =
+          options && typeof options.anchorText === "string" ? options.anchorText.trim() : "";
+        const anchorOldString =
+          options && typeof options.anchorOldString === "string" ? options.anchorOldString : "";
+        const anchorNewString =
+          options && typeof options.anchorNewString === "string" ? options.anchorNewString : "";
+        const affectedBlockIds =
+          options && Array.isArray(options.affectedBlockIds)
+            ? options.affectedBlockIds.map((x) => String(x || "").trim()).filter(Boolean)
+            : [];
+        const affectedTopLevelIndices =
+          options && Array.isArray(options.affectedTopLevelIndices)
+            ? [
+                ...new Set(
+                  options.affectedTopLevelIndices
+                    .map((x) => Math.floor(Number(x)))
+                    .filter((n) => Number.isFinite(n) && n >= 0),
+                ),
+              ].sort((a, b) => a - b)
+            : [];
+        const hasFocus =
+          Boolean(anchorText) ||
+          Boolean(anchorOldString.trim()) ||
+          Boolean(anchorNewString.trim()) ||
+          affectedBlockIds.length > 0 ||
+          affectedTopLevelIndices.length > 0;
+        if (hasFocus) {
+          cowriterFocusAnchorSeqRef.current += 1;
+          setCowriterFocusAnchor({
+            requestId: cowriterFocusAnchorSeqRef.current,
+            docId: d0,
+            anchorText,
+            anchorOldString,
+            anchorNewString,
+            ...(affectedBlockIds.length > 0 ? { affectedBlockIds } : {}),
+            ...(affectedTopLevelIndices.length > 0 ? { affectedTopLevelIndices } : {}),
+          });
+        } else {
+          setCowriterFocusAnchor(null);
+        }
+      })();
+    },
+    [getAuthHeaders, getServerBaseUrl, panelId],
+  );
 
   const removeCowriterDoc = useCallback((docId) => {
     const id = String(docId || "").trim();
@@ -1483,6 +1546,8 @@ function ChatConversationPanel({
             onClosePane={exitCowriterLayout}
             focusAnchorRequest={cowriterFocusAnchor}
             onFocusAnchorHandled={onCowriterFocusAnchorHandled}
+            pendingSubdocTab={cowriterPendingSubdocTab}
+            onConsumePendingSubdocTab={onConsumeCowriterPendingSubdocTab}
             chromeTextPreset={cowriterChromeTextPreset}
             onChromeTextPresetChange={setCowriterChromeTextPreset}
             coreApi={coreApi}

@@ -2,6 +2,7 @@ import { mergeDocumentBlocks } from "../flops-chat-ui";
 import { saveDocumentToFlowdoc } from "./flowdocApi.js";
 import { mergeToolResultChunk } from "../flops-chat-ui/utils/toolResultPatch.js";
 import { mergeToolBlockResultForSafetyEvent } from "./mergeToolBlockResultForSafetyEvent.js";
+import { dispatchCowriterAnchorSubdocsRefreshForToolResult } from "../utils/cowriterSubdocActivation.js";
 
 /**
  * 与 FlopsWeb chat_v2 SSE 对齐的助手流：解析事件并维护 localAssistantBlocks / finalText。
@@ -277,6 +278,7 @@ export function createAssistantChatStreamSession({
       } else {
         upsertToolBlock(eventPayload.tool_name, { status: "completed", result: eventPayload.result });
       }
+      dispatchCowriterAnchorSubdocsRefreshForToolResult(eventPayload.tool_name, eventPayload.result);
       if (eventPayload.tool_name === "stop_doc_recording") {
         const docId = eventPayload.result?.doc_id;
         const startIdx = localAssistantBlocks.findIndex((b) => b.type === "tool" && b.tool_name === "start_doc_recording");

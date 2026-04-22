@@ -165,6 +165,19 @@ export function createDocTreeClient({ getAuthHeaders, baseUrl = "/api/tree", get
     return true;
   }
 
+  /** 内嵌文档移入侧栏树，与宿主同级（与 FlowDoc docTreeClient 一致） */
+  async function promoteSubdocToTree(itemId) {
+    const res = await fetch(
+      `${baseUrl}/item/${encodeURIComponent(itemId)}/promote-subdoc${qs()}`,
+      getFetchOptions({ method: "POST", body: "{}" }),
+    );
+    const data = await res.json();
+    if (!txResponseOk(data)) throw new Error(data.error || data.message || "Failed to promote subdoc");
+    const raw = extractItemPayload(data);
+    if (!raw) throw new Error(data.error || data.message || "Failed to promote subdoc");
+    return normalizeTreeItem(raw);
+  }
+
   async function updateChildrenOrder(itemId, childrenIds) {
     const res = await fetch(
       `${baseUrl}/item/${itemId}/children-order${qs()}`,
@@ -196,6 +209,7 @@ export function createDocTreeClient({ getAuthHeaders, baseUrl = "/api/tree", get
     updateItem,
     updateDocTitle: (docId, title) => updateItem(docId, { name: title }),
     deleteItem,
+    promoteSubdocToTree,
     moveItem: (itemId, newParentId) => updateItem(itemId, { parentId: newParentId }),
     updateChildrenOrder,
   };
