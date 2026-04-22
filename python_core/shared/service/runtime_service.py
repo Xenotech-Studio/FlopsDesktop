@@ -39,7 +39,11 @@ from ...executor import cursor_cli
 from ...executor import run_summary
 from ...executor.remote import ExecutorRemote
 from ...executor.shell_runner import run_via_user_shell
-from ..skill_invoke_prepare import normalize_skill_tool_package_paths, parse_skill_md_frontmatter
+from ..skill_invoke_prepare import (
+    build_flops_skill_invoke_visibility_preamble,
+    normalize_skill_tool_package_paths,
+    parse_skill_md_frontmatter,
+)
 from ..powershell_help_reference import build_local_powershell_help_result
 from ..chat_payload import (
     normalize_outbound_message,
@@ -1531,8 +1535,22 @@ class RuntimeService:
         skill_dir_str = str(skill_dir)
         if os.name == "nt":
             skill_dir_str = skill_dir_str.replace("\\", "/")
-        header = f"Base directory for this skill: {skill_dir_str}\n\n"
-        full_body = header + body
+        try:
+            top_level = sorted(os.listdir(skill_dir))
+        except OSError:
+            top_level = []
+        ws_root = str(self._workspace_root() or "")
+        if os.name == "nt":
+            ws_root = ws_root.replace("\\", "/")
+        skill_root_rel = str(extract_rel).replace("\\", "/").strip("/")
+        visibility = build_flops_skill_invoke_visibility_preamble(
+            skill_root_abs=skill_dir_str,
+            skill_root_rel=skill_root_rel,
+            workspace_root=ws_root,
+            open_tool_packages=packages,
+            top_level_entries=top_level,
+        )
+        full_body = visibility + body
 
         return {
             "ok": True,
