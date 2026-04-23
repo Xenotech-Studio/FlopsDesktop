@@ -70,13 +70,35 @@
   flex-shrink: 0;
 }
 
-/* Cowriter：与文档并排时聊天列更窄，左右留白小于单列（上下仍用 --space-content） */
-.chat-body--cowriter .chat-body-main {
-  --chat-cowriter-inline-pad: 10px;
-  min-width: max(0px, var(--chat-cowriter-column-min-width, 360px));
+.chat-body--cowriter:not(.chat-body--cowriter-wide-tree) .cowriter-doc-pane-shell {
+  margin-left: calc(var(--chat-doc-composer-inline) + var(--cowriter-group-padding-left, 0px));
 }
 
-/* CoWriter：聊天列仍用 .chat-body-main 的 --chat-content-max-width（768），不另收窄；左内边距与分栏对齐 */
+/* Cowriter：与文档并排时聊天列更窄；聊天列拉满剩余宽度，滚动条贴窗口右缘 */
+.chat-body--cowriter .chat-body-main {
+  --chat-cowriter-inline-pad: 10px;
+  --chat-content-max-width: 640px;
+  min-width: max(0px, var(--chat-cowriter-column-min-width, 360px));
+  flex: 1;
+  max-width: none;
+}
+
+/* 与 FlopsWeb：内层限宽区在整列内靠左，右侧为背景延展区 */
+.app-content .chat-body--cowriter .chat-area-scroll-inner {
+  margin-left: 0;
+  margin-right: auto;
+}
+
+.app-content .chat-body--cowriter .chat-composer-chrome-parent {
+  align-items: flex-start;
+}
+
+.app-content .chat-body--cowriter .chat-composer-chrome {
+  margin-left: 0;
+  margin-right: auto;
+}
+
+/* CoWriter：聊天区 max-width 见上（640px）；左内边距与分栏对齐 */
 .app-content .chat-body--cowriter .chat-area {
   padding-left: 10px;
 }
@@ -101,6 +123,87 @@
   --cowriter-rich-editor-top-gap: 22px;
   /* margin-top + padding-top 目标总和（与 .cowriter-rich-editor-wrap 一致）；有多文档切换 tab 时在 .cowriter-doc-pane:has(.cowriter-doc-tab-segment) 加大 */
   --cowriter-rich-editor-content-inset-top: 64px;
+  position: relative;
+}
+
+/*
+ * 外置目录树：flex 子项，与 FlopsWeb 一致；无边框/阴影/遮罩
+ */
+.chat-body--cowriter .cowriter-external-tree-wrap {
+  flex: 0 0 var(--cowriter-external-tree-width, 240px);
+  width: var(--cowriter-external-tree-width, 240px);
+  min-width: var(--cowriter-external-tree-width, 240px);
+  max-width: var(--cowriter-external-tree-width, 240px);
+  margin-left: var(--cowriter-group-padding-left, 0px);
+  margin-top: var(--chat-cowriter-split-top-edge);
+  margin-bottom: var(--chat-doc-composer-bottom);
+  margin-right: 12px;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  pointer-events: auto;
+  position: relative;
+}
+
+.cowriter-external-tree-resize-handle {
+  position: absolute;
+  top: 0;
+  right: -30px;
+  width: 8px;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 20;
+  background: transparent;
+  touch-action: none;
+}
+
+.cowriter-external-tree-resize-handle::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: auto;
+  right: 0;
+  width: 1.5px;
+  height: 100%;
+  background: var(--color-border, #e5e5e5);
+  opacity: 0;
+  transition: opacity 0.15s;
+  pointer-events: none;
+}
+
+.cowriter-external-tree-resize-handle:hover::before,
+.cowriter-external-tree-resize-handle:active::before {
+  opacity: 1;
+}
+
+.cowriter-external-tree-wrap .cowriter-flowdoc-tree-backdrop {
+  display: none;
+}
+.cowriter-external-tree-wrap .cowriter-flowdoc-tree-panel {
+  position: relative;
+  inset: auto;
+  transform: none;
+  width: 100%;
+  max-width: 100%;
+  background: transparent;
+  border-right: none;
+  box-shadow: none;
+  transition: none;
+  pointer-events: auto;
+  flex: 1;
+  min-height: 0;
+}
+.cowriter-external-tree-wrap .cowriter-flowdoc-tree-panel--open {
+  box-shadow: none;
+  border-right: none;
+}
+.cowriter-external-tree-wrap .cowriter-flowdoc-tree-panel-header {
+  border-bottom: none;
+  padding: 14px 12px 8px;
+}
+.cowriter-external-tree-wrap .cowriter-flowdoc-tree-panel-close {
+  display: none;
 }
 
 .chat-body--cowriter .chat-body-main::before {
@@ -1131,7 +1234,7 @@ html[data-theme="dark"] .cowriter-doc-catalog-inline-btn:hover {
   bottom: 0;
   left: 0;
   z-index: 20;
-  width: min(288px, 86%);
+  width: min(var(--cowriter-external-tree-width, 240px), 86%);
   max-width: 100%;
   display: flex;
   flex-direction: column;

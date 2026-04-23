@@ -1034,6 +1034,7 @@ export default function CowriterDocPane({
   tabTitleOverrides = {},
   localDraftMarkdownByDocId = {},
   collabUser = null,
+  hideInlineTreeUI = false,
 }) {
   const ids = useMemo(() => (Array.isArray(openDocIds) ? openDocIds : []), [openDocIds]);
   const cowriterPaperHeaderSlotId = useMemo(
@@ -1175,19 +1176,21 @@ export default function CowriterDocPane({
 
   const docTabsTrack = (
     <div className="cowriter-doc-tabs-track" ref={tabsTrackRef}>
-      <div className="cowriter-doc-catalog-in-track">
-        <button
-          type="button"
-          className="cowriter-doc-catalog-inline-btn"
-          onClick={() => setTreeSidebarOpen((v) => !v)}
-          title="文档目录"
-          aria-label="打开或关闭 FlowDoc 文档树"
-          aria-expanded={treeSidebarOpen}
-          aria-controls="cowriter-flowdoc-tree-panel"
-        >
-          <ListTree size={14} strokeWidth={2} aria-hidden />
-        </button>
-      </div>
+      {!hideInlineTreeUI ? (
+        <div className="cowriter-doc-catalog-in-track">
+          <button
+            type="button"
+            className="cowriter-doc-catalog-inline-btn"
+            onClick={() => setTreeSidebarOpen((v) => !v)}
+            title="文档目录"
+            aria-label="打开或关闭 FlowDoc 文档树"
+            aria-expanded={treeSidebarOpen}
+            aria-controls="cowriter-flowdoc-tree-panel"
+          >
+            <ListTree size={14} strokeWidth={2} aria-hidden />
+          </button>
+        </div>
+      ) : null}
       {ids.length > 1
         ? ids.map((docId) => (
             <CowriterDocTabSegment
@@ -1207,16 +1210,20 @@ export default function CowriterDocPane({
 
   return (
     <aside
-      className={`cowriter-doc-pane${treeSidebarOpen ? ' cowriter-doc-pane--flowdoc-tree-open' : ''}`}
+      className={`cowriter-doc-pane${
+        !hideInlineTreeUI && treeSidebarOpen ? ' cowriter-doc-pane--flowdoc-tree-open' : ''
+      }`}
       aria-label="文档区"
     >
-      <CowriterFlowDocTreeSidebar
-        open={treeSidebarOpen}
-        onClose={() => setTreeSidebarOpen(false)}
-        treeManager={paneTreeManager}
-        activeDocId={activeDocId}
-        onOpenDocument={openDocFromTree}
-      />
+      {!hideInlineTreeUI ? (
+        <CowriterFlowDocTreeSidebar
+          open={treeSidebarOpen}
+          onClose={() => setTreeSidebarOpen(false)}
+          treeManager={paneTreeManager}
+          activeDocId={activeDocId}
+          onOpenDocument={openDocFromTree}
+        />
+      ) : null}
       <div className="cowriter-doc-floating-bar">
         {ids.length === 1 ? (
           <div className="cowriter-doc-paper-header-center" aria-hidden="true">

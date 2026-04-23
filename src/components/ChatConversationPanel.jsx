@@ -27,6 +27,8 @@ import { withTimeout, streamChatMessage, streamChatV2SubscribeLoop } from "../li
 import { createAssistantChatStreamSession } from "../lib/createAssistantChatStreamSession.js";
 import { useComposerStackedLayout } from "../utils/useComposerStackedLayout.js";
 import CowriterDocPane from "./CowriterDocPane.jsx";
+import CowriterFlowDocTreeSidebar from "./CowriterFlowDocTreeSidebar.jsx";
+import { DocTreeManager } from "../tree/DocTreeManager.js";
 import {
   readChatLayoutMap,
   normalizeCowriterLayoutFromSaved,
@@ -57,6 +59,11 @@ import {
   buildChatOutboundMessage,
 } from "../utils/chatImageAttachments.js";
 import { userMessageRegenDisabledConversationPanel } from "../utils/userMessageEditAvailability.js";
+
+/** 与 FlopsWeb Chat.jsx 一致：外置目录宽度 localStorage、默认与偏置参数 */
+const COWRITER_EXTERNAL_TREE_WIDTH_STORAGE_KEY = "flopsCowriterExternalTreeWidth";
+const COWRITER_EXTERNAL_TREE_DEFAULT_WIDTH_PX = 240;
+const COWRITER_EXTERNAL_TREE_OFFSET_MAX_DIFF_PX = 100;
 
 function isConversationNotFoundError(e) {
   const m = String(e?.message || e || "").toLowerCase();
@@ -215,6 +222,72 @@ function ChatConversationPanel({
   const cowriterPaneUserDraggedRef = useRef(false);
   /** 供异步 IPC / resize 回调判断当前是否仍处于 CoWriter（避免闭包过期） */
   const cowriterLayoutSyncRef = useRef(false);
+
+  const [cowriterExternalTreeWidth, setCowriterExternalTreeWidth] = useState(() => {
+    try {
+      const saved = localStorage.getItem(COWRITER_EXTERNAL_TREE_WIDTH_STORAGE_KEY);
+      if (saved) {
+        const n = parseInt(saved, 10);
+        if (Number.isFinite(n) && n >= 120 && n <= 600) return n;
+      }
+    } catch {
+      /* ignore */
+    }
+    return COWRITER_EXTERNAL_TREE_DEFAULT_WIDTH_PX;
+  });
+  const [cowriterExternalTreeResizing, setCowriterExternalTreeResizing] = useState(false);
+  const cowriterExternalTreeResizingRef = useRef(false);
+  const cowriterExternalTreeResizeStartX = useRef(0);
+  const cowriterExternalTreeResizeStartWidth = useRef(0);
+  const cowriterExternalTreeWidthRef = useRef(cowriterExternalTreeWidth);
+
+  useEffect(() => {
+    cowriterExternalTreeWidthRef.current = cowriterExternalTreeWidth;
+  }, [cowriterExternalTreeWidth]);
+
+  useEffect(() => {
+    cowriterExternalTreeResizingRef.current = cowriterExternalTreeResizing;
+  }, [cowriterExternalTreeResizing]);
+
+  useEffect(() => {
+    if (!cowriterExternalTreeResizing) return;
+    const handleMouseMove = (e) => {
+      const deltaX = e.clientX - cowriterExternalTreeResizeStartX.current;
+      const next = Math.max(120, Math.min(600, cowriterExternalTreeResizeStartWidth.current + deltaX));
+      setCowriterExternalTreeWidth(next);
+    };
+    const handleMouseUp = () => {
+      setCowriterExternalTreeResizing(false);
+      try {
+        localStorage.setItem(
+          COWRITER_EXTERNAL_TREE_WIDTH_STORAGE_KEY,
+          String(cowriterExternalTreeWidthRef.current),
+        );
+      } catch {
+        /* ignore */
+      }
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+    };
+    document.addEventListener("mousemove", handleMouseMove);
+    document.addEventListener("mouseup", handleMouseUp);
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "col-resize";
+    return () => {
+      document.removeEventListener("mousemove", handleMouseMove);
+      document.removeEventListener("mouseup", handleMouseUp);
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+    };
+  }, [cowriterExternalTreeResizing]);
+
+  const onCowriterExternalTreeResizeStart = useCallback((e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    cowriterExternalTreeResizeStartX.current = e.clientX;
+    cowriterExternalTreeResizeStartWidth.current = cowriterExternalTreeWidthRef.current;
+    setCowriterExternalTreeResizing(true);
+  }, []);
 
   useEffect(() => {
     cowriterPaneWidthRef.current = cowriterPaneWidth;
@@ -560,6 +633,21 @@ function ChatConversationPanel({
       })();
     },
     [getAuthHeaders, getServerBaseUrl, panelId],
+  );
+
+  const cowriterFlowdocTxBase = useMemo(() => {
+    const s = String(session?.server_base_url || "").trim().replace(/\/$/, "");
+    if (s) return `${s}/api/flowdoc/tx`;
+    return "/api/flowdoc/tx";
+  }, [session?.server_base_url]);
+
+  const openDocFromExternalTree = useCallback(
+    (docId) => {
+      const doc = typeof docId === "string" ? docId.trim() : "";
+      if (!doc) return;
+      onActivateCowriterFromDoc(doc);
+    },
+    [onActivateCowriterFromDoc],
   );
 
   const removeCowriterDoc = useCallback((docId) => {
@@ -1498,6 +1586,50 @@ function ChatConversationPanel({
     return effectiveCowriterPaneWidthPx(cowriterPaneWidth, row, cowriterChromeTextPreset);
   }, [cowriterVisible, cowriterPaneWidth, chatBodyRowWidthPx, cowriterChromeTextPreset]);
 
+  const cowriterExternalTreeManager = useMemo(() => {
+    if (!cowriterVisible) return null;
+    return new DocTreeManager({
+      getAuthHeaders,
+      getConversationId: () => String(panelId || "").trim(),
+      baseUrl: cowriterFlowdocTxBase,
+    });
+  }, [cowriterVisible, getAuthHeaders, panelId, cowriterFlowdocTxBase]);
+
+  /**
+   * 与 FlopsWeb Chat.jsx 一致：外置树阈值与偏置留白。
+   * CHAT_MAIN_MAX_W = 内容 640 + 单侧 inline 12（FlopsWeb 简化为 652）+ 与文档壳 margin 40 对齐。
+   */
+  const cowriterWideTreeActive = useMemo(() => {
+    if (!cowriterVisible) return false;
+    const CHAT_MAIN_MAX_W = 652;
+    const DOC_SHELL_MARGIN_H = 40;
+    const TREE_OCCUPY_W = cowriterExternalTreeWidth + 12;
+    const SAFE_PADDING = 40;
+    const totalNeeded =
+      TREE_OCCUPY_W + cowriterPaneEffectiveWidthPx + DOC_SHELL_MARGIN_H + CHAT_MAIN_MAX_W + SAFE_PADDING;
+    return chatBodyRowWidthPx >= totalNeeded;
+  }, [cowriterVisible, cowriterPaneEffectiveWidthPx, chatBodyRowWidthPx, cowriterExternalTreeWidth]);
+
+  const cowriterGroupPaddingLeft = useMemo(() => {
+    if (!cowriterVisible) return 0;
+    const CHAT_MAIN_MAX_W = 652;
+    const DOC_SHELL_MARGIN_H = 40;
+    const TREE_OCCUPY_W = cowriterWideTreeActive ? cowriterExternalTreeWidth + 12 : 0;
+    const groupW = TREE_OCCUPY_W + cowriterPaneEffectiveWidthPx + DOC_SHELL_MARGIN_H + CHAT_MAIN_MAX_W;
+    const freeSpace = chatBodyRowWidthPx - groupW;
+    if (freeSpace <= 0) return 0;
+    const maxDiff = COWRITER_EXTERNAL_TREE_OFFSET_MAX_DIFF_PX;
+    if (maxDiff === 0) {
+      return freeSpace / 2;
+    }
+    const threshold = maxDiff * 3;
+    if (freeSpace < threshold) {
+      return freeSpace / 3;
+    } else {
+      return (freeSpace - maxDiff) / 2;
+    }
+  }, [cowriterVisible, cowriterWideTreeActive, cowriterExternalTreeWidth, cowriterPaneEffectiveWidthPx, chatBodyRowWidthPx]);
+
   useEffect(() => {
     if (!cowriterVisible) return;
     if (chatBodyRowWidthPx <= 0) return;
@@ -1511,7 +1643,37 @@ function ChatConversationPanel({
 
   return (
     <FlowDocItemMetaProvider conversationId={panelId} fetchItemName={fetchFlowDocItemName}>
-    <div ref={chatBodyRef} className={`chat-body${cowriterVisible ? " chat-body--cowriter" : ""}`}>
+    <div
+      ref={chatBodyRef}
+      className={`chat-body${cowriterVisible ? " chat-body--cowriter" : ""}${
+        cowriterWideTreeActive ? " chat-body--cowriter-wide-tree" : ""
+      }`}
+      style={{
+        ...(cowriterWideTreeActive
+          ? { "--cowriter-external-tree-width": `${cowriterExternalTreeWidth}px` }
+          : {}),
+        "--cowriter-group-padding-left": `${cowriterGroupPaddingLeft}px`,
+      }}
+    >
+      {cowriterVisible && cowriterWideTreeActive && cowriterExternalTreeManager ? (
+        <div className="cowriter-external-tree-wrap" aria-label="外置文档目录">
+          <CowriterFlowDocTreeSidebar
+            open
+            onClose={() => {}}
+            treeManager={cowriterExternalTreeManager}
+            activeDocId={cowriterActiveDocId}
+            onOpenDocument={openDocFromExternalTree}
+          />
+          <div
+            className="cowriter-external-tree-resize-handle"
+            onMouseDown={onCowriterExternalTreeResizeStart}
+            title="拖拽调整目录宽度"
+            role="separator"
+            aria-orientation="vertical"
+            aria-valuenow={cowriterExternalTreeWidth}
+          />
+        </div>
+      ) : null}
       {cowriterVisible ? (
         <div
           className={`cowriter-doc-pane-shell${
@@ -1553,6 +1715,7 @@ function ChatConversationPanel({
             coreApi={coreApi}
             tabTitleOverrides={cowriterDraftTabTitleByDocId}
             localDraftMarkdownByDocId={cowriterDraftMarkdownByDocId}
+            hideInlineTreeUI={cowriterWideTreeActive}
           />
           <div
             className="cowriter-doc-pane-resize-handle"
