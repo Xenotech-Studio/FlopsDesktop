@@ -1978,10 +1978,10 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   overflow: hidden;
 }
 
-/* 工具卡片右键菜单（portal 到 body，略高于 tab 菜单避免被遮挡） */
+/* 工具卡片右键菜单（portal 到 body；z-index 须高于聊天区浮层） */
 .tool-card-context-menu {
   position: fixed;
-  z-index: 110;
+  z-index: 100050;
   min-width: 160px;
   background: #ffffff;
   border: 1px solid #e5e5e5;
