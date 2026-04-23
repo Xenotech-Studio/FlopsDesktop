@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.0.12",
+    "date": "2026-04-23",
+    "changes": [
+      "配套 Core 0.1.14",
+      "配套 Core：local_exec_command 环境配置（env profile / conda 能力位 / 无进程缓存的 conda 探测与 Flops 端 schema 裁剪）"
+    ]
+  },
+  {
     "version": "0.0.11",
     "date": "2026-04-22",
     "changes": [
