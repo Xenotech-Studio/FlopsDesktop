@@ -100,6 +100,76 @@ def _powershell_single_quoted_literal(s: str) -> str:
     return "'" + (s or "").replace("'", "''") + "'"
 
 
+# ── local_exec_command env profile（conda / venv）──────────────────────────
+# 与 Flops server.py 的 schema 一致：`conda_env` / `conda_prefix` / `venv` 三者互斥、可选。
+# 新客户端声明 capability `executor.command.env_profile` 后，Flops 服务端会把这三个字段
+# **透传**到执行端；此处由执行端自己按 sys.platform 进行 shell 包装（比服务端基于 device_name 前缀更可靠）。
+# 旧版 Flops 服务端永远不会发来这些字段（服务端剥离），因此旧版与新版执行端的行为都稳定。
+_ENV_PROFILE_FIELDS: Tuple[str, ...] = ("conda_env", "conda_prefix", "venv")
+_ENV_PROFILE_CONDA_NAME_RE = re.compile(r"^[A-Za-z0-9._\-]+$")
+# 路径字段不能带引号/反引号/美元符/换行，避免拼接进包装字符串时被 shell 解释或越界
+_ENV_PROFILE_PATH_FORBIDDEN_RE = re.compile(r'[`$"\n\r\x00]')
+
+
+def _validate_local_exec_env_profile(payload: Dict[str, Any]) -> Optional[str]:
+    """返回错误描述；无错误返回 None。校验 conda_env/conda_prefix/venv 三字段互斥 + 值合法。"""
+    selected: List[Tuple[str, str]] = []
+    for key in _ENV_PROFILE_FIELDS:
+        v = str(payload.get(key) or "").strip()
+        if v:
+            selected.append((key, v))
+    if not selected:
+        return None
+    if len(selected) > 1:
+        names = ", ".join(k for k, _ in selected)
+        return (
+            f"local_exec_command env profile 参数互斥，只能在 conda_env / conda_prefix / venv 三者中择一；"
+            f"当前同时提供了: {names}。"
+        )
+    key, val = selected[0]
+    if key == "conda_env":
+        if not _ENV_PROFILE_CONDA_NAME_RE.match(val):
+            return (
+                "conda_env 必须仅包含字母、数字、点、下划线、连字符（匹配 ^[A-Za-z0-9._-]+$）；"
+                "其它字符可能被 shell 解释导致注入风险。"
+            )
+    else:
+        if _ENV_PROFILE_PATH_FORBIDDEN_RE.search(val):
+            return (
+                f"{key} 路径包含禁止字符（反引号、$、双引号、换行、NUL）；"
+                "请改用普通文件路径或不要包含可被 shell 解释的特殊字符。"
+            )
+    return None
+
+
+def _apply_local_exec_env_profile_wrap(command: str, payload: Dict[str, Any]) -> str:
+    """按 payload 中声明的环境把 command 包装一层。调用方应先通过 `_validate_local_exec_env_profile`。
+
+    - conda_env → `conda run -n "<env>" --no-capture-output <cmd>`
+    - conda_prefix → `conda run -p "<prefix>" --no-capture-output <cmd>`
+    - venv（Windows）→ `& "<venv>\\Scripts\\Activate.ps1"; if ($?) { <cmd> }`
+    - venv（Unix）   → `. '<venv>/bin/activate' && <cmd>`
+    - 三字段都未提供 → 原样返回
+    """
+    conda_env = str(payload.get("conda_env") or "").strip()
+    conda_prefix = str(payload.get("conda_prefix") or "").strip()
+    venv = str(payload.get("venv") or "").strip()
+    if conda_env:
+        return f'conda run -n "{conda_env}" --no-capture-output {command}'
+    if conda_prefix:
+        return f'conda run -p "{conda_prefix}" --no-capture-output {command}'
+    if venv:
+        trimmed = venv.rstrip("/\\")
+        if sys.platform == "win32":
+            activate = trimmed + "\\Scripts\\Activate.ps1"
+            return f'& "{activate}"; if ($?) {{ {command} }}'
+        activate = trimmed + "/bin/activate"
+        # 校验已挡掉单引号之外的危险字符；单引号本身用 POSIX 经典转义兼容
+        quoted = "'" + activate.replace("'", "'\"'\"'") + "'"
+        return f". {quoted} && {command}"
+    return command
+
+
 def _build_cursor_agent_shell_command(
     *,
     exe: str,
@@ -696,6 +766,7 @@ class RuntimeService:
         session = self.store.load()
         capabilities = [
             "executor.command.exec",
+            "executor.command.env_profile",
             "executor.files.list",
             "executor.files.read",
             "executor.files.write",
@@ -838,6 +909,20 @@ class RuntimeService:
             raise RuntimeErrorResponse(400, "command is required")
         cwd_input = str(payload.get("cwd") or "").strip()
         timeout_seconds = _executor_timeout_seconds(payload.get("timeout_seconds"))
+
+        # env profile（conda_env / conda_prefix / venv）：仅在新版 Flops 服务端经过能力协商后才会透传；
+        # 旧版服务端永远不会发来这些字段。校验失败直接结构化返回，便于聊天 UI 显示。
+        env_profile_err = _validate_local_exec_env_profile(payload)
+        if env_profile_err:
+            return {
+                "ok": False,
+                "success": False,
+                "error": env_profile_err,
+                "blocked_reason": "invalid_env_profile",
+                "command": command,
+                "cwd": cwd_input.strip() or str(self._workspace_root()),
+            }
+        command = _apply_local_exec_env_profile_wrap(command, payload)
 
         if _windows_command_line_invokes_cmd_exe(command):
             return {
@@ -2010,6 +2095,7 @@ class RuntimeService:
         """与 get_executor_config() / runtime_info 一致，用于 WS 建连与连接内 update_capabilities。"""
         caps: List[str] = [
             "executor.command.exec",
+            "executor.command.env_profile",
             "executor.files.list",
             "executor.files.read",
             "executor.files.write",
