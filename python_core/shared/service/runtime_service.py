@@ -54,7 +54,22 @@ from ..chat_payload import (
 # 与 Flops server.py 本地工具超时策略一致：不在此使用 120/300 等短 fallback；缺省按一天，硬上限一天。
 _TOOL_TIMEOUT_CAP_SEC = 86400
 _SKILL_ZIP_MAX_BYTES = 50 * 1024 * 1024
-_SKILL_INVOKE_MAX_BODY_CHARS = 120_000
+
+
+def _skill_invoke_max_body_chars() -> int:
+    """
+    去 frontmatter 后的 SKILL 正文单段长度上限。默认 120000；可用环境变量
+    FLOPS_SKILL_INVOKE_MAX_BODY_CHARS 覆盖（建议 4096～2000000）。
+    """
+    raw = (os.environ.get("FLOPS_SKILL_INVOKE_MAX_BODY_CHARS") or "").strip()
+    if raw:
+        try:
+            n = int(raw, 10)
+            if 4096 <= n <= 2_000_000:
+                return n
+        except ValueError:
+            pass
+    return 120_000
 
 # Windows：执行端把整段命令写入 .ps1 后用 PowerShell -File 执行；嵌套 `cmd /c` 极易引号错位导致灾难性路径解析。
 _CMD_EXE_SWITCH_RE = re.compile(r"(?i)\bcmd(?:\.exe)?\s+/[ck]\b")
@@ -1542,10 +1557,11 @@ class RuntimeService:
 
         meta, body = parse_skill_md_frontmatter(raw)
         packages = normalize_skill_tool_package_paths(meta.get("flops_open_tool_packages") or [])
-        if len(body) > _SKILL_INVOKE_MAX_BODY_CHARS:
+        _max_body = _skill_invoke_max_body_chars()
+        if len(body) > _max_body:
             return {
                 "ok": False,
-                "error": f"SKILL.md body too large (max {_SKILL_INVOKE_MAX_BODY_CHARS} chars)",
+                "error": f"SKILL.md body too large (max {_max_body} chars)",
             }
 
         skill_dir_str = str(skill_dir)
