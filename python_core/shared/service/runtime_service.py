@@ -117,10 +117,9 @@ _ENV_PROFILE_PATH_FORBIDDEN_RE = re.compile(r'[`$"\n\r\x00]')
 #   1) `shutil.which("conda")`：利用 python_core 进程的 PATH；
 #   2) 一组常见安装路径：部分用户只在 shell rc 里 `conda init`，python_core 进程里 PATH 拿不到，
 #      但实际登录 shell（zsh -il / bash -il / pwsh -Login）能找到 conda。用路径兜底避免漏报。
-# 结果在进程生命周期内缓存；若用户中途装了 conda，需要重启 Core 才会重新声明。
-_CONDA_AVAILABLE_CACHE: Optional[bool] = None
-
-
+# **不做进程内缓存**：每次构建能力列表（runtime_info / _get_executor_capabilities_list，含 WS
+# update_capabilities）都会重新探测，用户新装 conda 后下一轮能力上报即生效。local_exec 包装
+# 路径用同一函数，每次执行命令也会重新探测，与能力展示一致。
 def _candidate_conda_install_paths() -> List[Path]:
     home = Path.home()
     if sys.platform == "win32":
@@ -148,25 +147,19 @@ def _candidate_conda_install_paths() -> List[Path]:
 
 
 def _detect_conda_available() -> bool:
-    """探测一次，结果缓存。返回 True 表示：本机安装了 conda，agent 可以用 conda_env/conda_prefix。"""
-    global _CONDA_AVAILABLE_CACHE
-    if _CONDA_AVAILABLE_CACHE is not None:
-        return _CONDA_AVAILABLE_CACHE
+    """每次调用都重新探测。True 表示本机能定位到 conda，可声明 `executor.command.conda` 并在包装时使用 conda run。"""
     try:
         if shutil.which("conda"):
-            _CONDA_AVAILABLE_CACHE = True
             return True
         for p in _candidate_conda_install_paths():
             try:
                 if p.exists():
-                    _CONDA_AVAILABLE_CACHE = True
                     return True
             except OSError:
                 # 网络驱动器 / 权限问题 → 跳过该候选
                 continue
     except Exception:
         pass
-    _CONDA_AVAILABLE_CACHE = False
     return False
 
 
