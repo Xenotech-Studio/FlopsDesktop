@@ -1,10 +1,13 @@
 [
   {
     "version": "0.0.11",
-    "date": "2026-04-20",
+    "date": "2026-04-22",
     "changes": [
       "配套 Core 0.1.13",
-      "多模态 flops_attachment（非图片）；执行器 cancel_tool 按 task 打断本地命令"
+      "多模态 flops_attachment（非图片）；执行器 cancel_tool 按 task 打断本地命令",
+      "配套 Core：读页工具 read_page_subagent / read_pages 的一行摘要一致",
+      "配套 Core：执行端技能 invoke 可见性导言",
+      "配套 Core：自定义 Agent 列表顺序经 runtime 同步至云端"
     ]
   },
   {
