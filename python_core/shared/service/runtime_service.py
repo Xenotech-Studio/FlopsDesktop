@@ -110,6 +110,65 @@ _ENV_PROFILE_CONDA_NAME_RE = re.compile(r"^[A-Za-z0-9._\-]+$")
 # 路径字段不能带引号/反引号/美元符/换行，避免拼接进包装字符串时被 shell 解释或越界
 _ENV_PROFILE_PATH_FORBIDDEN_RE = re.compile(r'[`$"\n\r\x00]')
 
+# —— conda 可用性探测 ——
+# 仅当本机能找到 conda 可执行文件时，runtime_info / _get_executor_capabilities_list 才会声明
+# capability `executor.command.conda`；Flops 服务端据此决定是否把 conda_env / conda_prefix 暴露给
+# LLM 工具 schema。探测包含两层：
+#   1) `shutil.which("conda")`：利用 python_core 进程的 PATH；
+#   2) 一组常见安装路径：部分用户只在 shell rc 里 `conda init`，python_core 进程里 PATH 拿不到，
+#      但实际登录 shell（zsh -il / bash -il / pwsh -Login）能找到 conda。用路径兜底避免漏报。
+# 结果在进程生命周期内缓存；若用户中途装了 conda，需要重启 Core 才会重新声明。
+_CONDA_AVAILABLE_CACHE: Optional[bool] = None
+
+
+def _candidate_conda_install_paths() -> List[Path]:
+    home = Path.home()
+    if sys.platform == "win32":
+        return [
+            home / "miniconda3" / "Scripts" / "conda.exe",
+            home / "anaconda3" / "Scripts" / "conda.exe",
+            home / "miniforge3" / "Scripts" / "conda.exe",
+            home / "mambaforge" / "Scripts" / "conda.exe",
+            Path("C:/ProgramData/miniconda3/Scripts/conda.exe"),
+            Path("C:/ProgramData/Anaconda3/Scripts/conda.exe"),
+        ]
+    return [
+        home / "miniconda3" / "bin" / "conda",
+        home / "anaconda3" / "bin" / "conda",
+        home / "miniforge3" / "bin" / "conda",
+        home / "mambaforge" / "bin" / "conda",
+        Path("/opt/conda/bin/conda"),
+        Path("/opt/miniconda3/bin/conda"),
+        Path("/opt/anaconda3/bin/conda"),
+        Path("/opt/homebrew/Caskroom/miniconda/base/bin/conda"),  # Apple Silicon Homebrew
+        Path("/usr/local/Caskroom/miniconda/base/bin/conda"),      # Intel macOS Homebrew
+        Path("/usr/local/miniconda3/bin/conda"),
+        Path("/usr/local/anaconda3/bin/conda"),
+    ]
+
+
+def _detect_conda_available() -> bool:
+    """探测一次，结果缓存。返回 True 表示：本机安装了 conda，agent 可以用 conda_env/conda_prefix。"""
+    global _CONDA_AVAILABLE_CACHE
+    if _CONDA_AVAILABLE_CACHE is not None:
+        return _CONDA_AVAILABLE_CACHE
+    try:
+        if shutil.which("conda"):
+            _CONDA_AVAILABLE_CACHE = True
+            return True
+        for p in _candidate_conda_install_paths():
+            try:
+                if p.exists():
+                    _CONDA_AVAILABLE_CACHE = True
+                    return True
+            except OSError:
+                # 网络驱动器 / 权限问题 → 跳过该候选
+                continue
+    except Exception:
+        pass
+    _CONDA_AVAILABLE_CACHE = False
+    return False
+
 
 def _validate_local_exec_env_profile(payload: Dict[str, Any]) -> Optional[str]:
     """返回错误描述；无错误返回 None。校验 conda_env/conda_prefix/venv 三字段互斥 + 值合法。"""
@@ -150,10 +209,17 @@ def _apply_local_exec_env_profile_wrap(command: str, payload: Dict[str, Any]) ->
     - venv（Windows）→ `& "<venv>\\Scripts\\Activate.ps1"; if ($?) { <cmd> }`
     - venv（Unix）   → `. '<venv>/bin/activate' && <cmd>`
     - 三字段都未提供 → 原样返回
+    - **兜底**：若本机未检测到 conda 但 payload 里带了 conda_env/conda_prefix，
+      说明上游（老版 Flops 服务端或未根据 cap 裁剪 schema 的客户端）发来了本机跑不动的参数。
+      此时静默退回到原命令，按「当前默认环境」运行；这与能力协商层约定一致 —— schema 侧没有 `conda` cap
+      时就不应该把这两个参数暴露给 agent，执行端这里做的是最后一道防御。
     """
     conda_env = str(payload.get("conda_env") or "").strip()
     conda_prefix = str(payload.get("conda_prefix") or "").strip()
     venv = str(payload.get("venv") or "").strip()
+    if conda_env or conda_prefix:
+        if not _detect_conda_available():
+            return command
     if conda_env:
         return f'conda run -n "{conda_env}" --no-capture-output {command}'
     if conda_prefix:
@@ -776,6 +842,8 @@ class RuntimeService:
         ]
         if cursor_cli.cursor_cli_available():
             capabilities.append("executor.cursor.agent")
+        if _detect_conda_available():
+            capabilities.append("executor.command.conda")
         out = {
             "ok": True,
             "runtime_up": True,
@@ -2106,6 +2174,8 @@ class RuntimeService:
         ]
         if cursor_cli.cursor_cli_available():
             caps.append("executor.cursor.agent")
+        if _detect_conda_available():
+            caps.append("executor.command.conda")
         return caps
 
     def _list_workspace_skills_for_redis(self) -> List[Dict[str, Any]]:

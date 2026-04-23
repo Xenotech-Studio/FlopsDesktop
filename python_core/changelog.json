@@ -9,7 +9,8 @@
       "执行端技能 invoke：注入可见性导言（技能根目录、顶层条目、软引导 list/read 流程等）",
       "Runtime 支持将自定义 Agent 顺序写入云端：`PUT /core/agentf/agent-order`（转发 `/api/agentf/agent-order`）",
       "技能 invoke：SKILL 正文注入默认上限 120000 字符，可用环境变量 FLOPS_SKILL_INVOKE_MAX_BODY_CHARS 在 4096～2000000 间覆盖",
-      "local_exec_command 原生支持 env profile（conda_env / conda_prefix / venv，三者互斥）：按 sys.platform 自动包装 conda run / . activate / PowerShell Activate.ps1；含输入校验（conda_env 名字白名单，路径字段禁反引号/$/双引号/换行/NUL）；新增 capability executor.command.env_profile，Flops 服务端据此决定透传或自己降级包装，兼容旧版服务端（旧版服务端永远不发这三个字段）"
+      "local_exec_command 原生支持 env profile（conda_env / conda_prefix / venv，三者互斥）：按 sys.platform 自动包装 conda run / . activate / PowerShell Activate.ps1；含输入校验（conda_env 名字白名单，路径字段禁反引号/$/双引号/换行/NUL）；新增 capability executor.command.env_profile，Flops 服务端据此决定透传或自己降级包装，兼容旧版服务端（旧版服务端永远不发这三个字段）",
+      "local_exec_command 探测本机 conda 安装（shutil.which + 常见安装路径），仅在检测到时才声明 capability executor.command.conda；Flops 服务端据此决定是否把 conda_env / conda_prefix 暴露给 LLM 工具 schema；若执行端未装 conda 但 payload 仍带 conda_env/conda_prefix（会话历史残留等），静默退回默认环境执行（兜底）"
     ]
   },
   {
