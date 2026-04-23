@@ -7,7 +7,8 @@
       "执行器 WebSocket 支持 cancel_tool，按 task 终止本地子进程",
       "工具流式一行摘要：读页工具兼容 read_page_subagent 与旧名 read_pages",
       "执行端技能 invoke：注入可见性导言（技能根目录、顶层条目、软引导 list/read 流程等）",
-      "Runtime 支持将自定义 Agent 顺序写入云端：`PUT /core/agentf/agent-order`（转发 `/api/agentf/agent-order`）"
+      "Runtime 支持将自定义 Agent 顺序写入云端：`PUT /core/agentf/agent-order`（转发 `/api/agentf/agent-order`）",
+      "技能 invoke：SKILL 正文注入默认上限 120000 字符，可用环境变量 FLOPS_SKILL_INVOKE_MAX_BODY_CHARS 在 4096～2000000 间覆盖"
     ]
   },
   {
