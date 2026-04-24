@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.1.15",
+    "date": "2026-04-24",
+    "changes": [
+      "执行端 `runtime_service`：在 Unix 上对 `conda_env` / `conda_prefix` 的 `conda run` 包装为 `bash -c`，先注入 `LD_LIBRARY_PATH`（`$CONDA_PREFIX/lib` 与 `site-packages/torch/lib`）再执行原 command，与 Flops 服务端行为对齐，缓解 C++/CUDA 扩展在未先 `import torch` 时缺 `libc10` 等问题；`conda_prefix` 路径在 Unix 上用 `shlex.quote` 拼接。",
+      "桌面端 `getAllowlistProviderKeyFromModelId` 支持 `aiprimetech/` 模型 id 前缀，与主站及 FlopsWeb 的供应商目录一致。"
+    ]
+  },
+  {
     "version": "0.1.14",
     "date": "2026-04-23",
     "changes": [

@@ -1,5 +1,14 @@
 [
   {
+    "version": "0.0.13",
+    "date": "2026-04-24",
+    "changes": [
+      "配套 Core 0.1.15",
+      "配套 Core：Unix 上 conda_env/conda_prefix 的 conda run 经 bash 注入 LD_LIBRARY_PATH（与 Flops 服务端对齐）",
+      "配套桌面：allowlist 识别 aiprimetech/ 模型前缀"
+    ]
+  },
+  {
     "version": "0.0.12",
     "date": "2026-04-23",
     "changes": [
