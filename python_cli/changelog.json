@@ -3,21 +3,21 @@
     "version": "0.0.13",
     "date": "2026-04-24",
     "changes": [
-      "配套 Core 0.1.15"
+      "配套 Core 0.1.15：修复 conda 下 PyTorch CUDA 扩展加载、支持 AI Prime Tech"
     ]
   },
   {
     "version": "0.0.12",
     "date": "2026-04-23",
     "changes": [
-      "配套 Core 0.1.14"
+      "配套 Core 0.1.14：本地命令可在指定 conda / venv 环境执行"
     ]
   },
   {
     "version": "0.0.11",
     "date": "2026-04-22",
     "changes": [
-      "配套 Core 0.1.13"
+      "配套 Core 0.1.13：支持非图片附件、可中断本地命令、技能目录导引"
     ]
   },
   {

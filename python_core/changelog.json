@@ -3,7 +3,7 @@
     "version": "0.1.15",
     "date": "2026-04-24",
     "changes": [
-      "conda 环境下 PyTorch C++/CUDA 扩展无需先 `import torch` 即可加载（Linux/macOS 自动补齐 LD_LIBRARY_PATH）",
+      "修复 Linux/macOS 上 conda 环境中 PyTorch CUDA 扩展的加载问题",
       "支持 AI Prime Tech 模型供应商"
     ]
   },
@@ -11,8 +11,8 @@
     "version": "0.1.14",
     "date": "2026-04-23",
     "changes": [
-      "`local_exec_command` 新增 `conda_env` / `conda_prefix` / `venv` 参数，可直接在指定环境中执行命令，无需手写 `conda activate`",
-      "未装 conda 的执行端自动隐藏 conda 相关参数，避免误用"
+      "本地命令可直接在指定 conda / venv 环境中执行",
+      "未装 conda 的执行端不再暴露 conda 相关参数"
     ]
   },
   {
@@ -21,7 +21,7 @@
     "changes": [
       "聊天支持发送非图片附件（文件、PDF 等）",
       "可中断正在执行的本地命令",
-      "技能调用时注入技能根目录导引，便于模型查找辅件",
+      "技能调用时注入目录导引，便于查找辅件",
       "自定义 Agent 顺序同步至云端"
     ]
   },
