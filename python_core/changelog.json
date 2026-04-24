@@ -3,30 +3,26 @@
     "version": "0.1.15",
     "date": "2026-04-24",
     "changes": [
-      "执行端 `runtime_service`：在 Unix 上对 `conda_env` / `conda_prefix` 的 `conda run` 包装为 `bash -c`，先注入 `LD_LIBRARY_PATH`（`$CONDA_PREFIX/lib` 与 `site-packages/torch/lib`）再执行原 command，与 Flops 服务端行为对齐，缓解 C++/CUDA 扩展在未先 `import torch` 时缺 `libc10` 等问题；`conda_prefix` 路径在 Unix 上用 `shlex.quote` 拼接。",
-      "桌面端 `getAllowlistProviderKeyFromModelId` 支持 `aiprimetech/` 模型 id 前缀，与主站及 FlopsWeb 的供应商目录一致。"
+      "conda 环境下 PyTorch C++/CUDA 扩展无需先 `import torch` 即可加载（Linux/macOS 自动补齐 LD_LIBRARY_PATH）",
+      "支持 AI Prime Tech 模型供应商"
     ]
   },
   {
     "version": "0.1.14",
     "date": "2026-04-23",
     "changes": [
-      "local_exec_command conda 包装（非 Windows）：conda_env/conda_prefix 在 conda run 内用 bash -c 先展开 LD_LIBRARY_PATH（$CONDA_PREFIX/lib 与 $CONDA_PREFIX/lib/python*/site-packages/torch/lib），再执行原 command，与 conda activate 后常见动态库可见性对齐；Flops server.py 旧版执行端回退包装路径同步；server 侧 -p 路径用 shlex.quote",
-      "local_exec_command 原生支持 env profile（conda_env / conda_prefix / venv，三者互斥）：按 sys.platform 自动包装 conda run / . activate / PowerShell Activate.ps1；含输入校验（conda_env 名字白名单，路径字段禁反引号/$/双引号/换行/NUL）；新增 capability executor.command.env_profile，Flops 服务端据此决定透传或自己降级包装，兼容旧版服务端（旧版服务端永远不发这三个字段）",
-      "local_exec_command 探测本机 conda 安装（shutil.which + 常见安装路径），仅在检测到时才声明 capability executor.command.conda；Flops 服务端据此决定是否把 conda_env / conda_prefix 暴露给 LLM 工具 schema；若执行端未装 conda 但 payload 仍带 conda_env/conda_prefix（会话历史残留等），静默退回默认环境执行（兜底）",
-      "conda 探测不做进程内缓存：每次构建能力列表（含 WS update_capabilities）与每次 local_exec 包装时均重新检测，新装/卸载 conda 后无需重启 Core 即与下一轮能力/命令对齐"
+      "`local_exec_command` 新增 `conda_env` / `conda_prefix` / `venv` 参数，可直接在指定环境中执行命令，无需手写 `conda activate`",
+      "未装 conda 的执行端自动隐藏 conda 相关参数，避免误用"
     ]
   },
   {
     "version": "0.1.13",
     "date": "2026-04-22",
     "changes": [
-      "多模态载荷支持 flops_attachment（非图片仅传 COS URL），列表消息非空校验与 Web 对齐",
-      "执行器 WebSocket 支持 cancel_tool，按 task 终止本地子进程",
-      "工具流式一行摘要：读页工具兼容 read_page_subagent 与旧名 read_pages",
-      "执行端技能 invoke：注入可见性导言（技能根目录、顶层条目、软引导 list/read 流程等）",
-      "Runtime 支持将自定义 Agent 顺序写入云端：`PUT /core/agentf/agent-order`（转发 `/api/agentf/agent-order`）",
-      "技能 invoke：SKILL 正文注入默认上限 120000 字符，可用环境变量 FLOPS_SKILL_INVOKE_MAX_BODY_CHARS 在 4096～2000000 间覆盖"
+      "聊天支持发送非图片附件（文件、PDF 等）",
+      "可中断正在执行的本地命令",
+      "技能调用时注入技能根目录导引，便于模型查找辅件",
+      "自定义 Agent 顺序同步至云端"
     ]
   },
   {

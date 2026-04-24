@@ -3,29 +3,21 @@
     "version": "0.0.13",
     "date": "2026-04-24",
     "changes": [
-      "配套 Core 0.1.15",
-      "配套 Core：Unix 上 conda_env/conda_prefix 的 conda run 经 bash 注入 LD_LIBRARY_PATH（与 Flops 服务端对齐）",
-      "配套桌面：allowlist 识别 aiprimetech/ 模型前缀"
+      "配套 Core 0.1.15"
     ]
   },
   {
     "version": "0.0.12",
     "date": "2026-04-23",
     "changes": [
-      "配套 Core 0.1.14",
-      "配套 Core：local_exec_command 环境配置（env profile / conda 能力位 / 无进程缓存的 conda 探测与 Flops 端 schema 裁剪）"
+      "配套 Core 0.1.14"
     ]
   },
   {
     "version": "0.0.11",
     "date": "2026-04-22",
     "changes": [
-      "配套 Core 0.1.13",
-      "多模态 flops_attachment（非图片）；执行器 cancel_tool 按 task 打断本地命令",
-      "配套 Core：读页工具 read_page_subagent / read_pages 的一行摘要一致",
-      "配套 Core：执行端技能 invoke 可见性导言",
-      "配套 Core：自定义 Agent 列表顺序经 runtime 同步至云端",
-      "配套 Core：FLOPS_SKILL_INVOKE_MAX_BODY_CHARS 可调 SKILL 注入正文长度（默认 120000，范围 4096～2000000）"
+      "配套 Core 0.1.13"
     ]
   },
   {

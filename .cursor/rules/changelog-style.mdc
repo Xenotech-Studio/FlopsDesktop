@@ -1,0 +1,21 @@
+---
+description: changelog.json 写给最终用户看（应用内更新面板 / CLI 发布说明），不是 commit body。不要堆函数名、shell 片段、capability 常量、env var 范围等实现细节；讲用户能感受到的结果。
+globs: ["**/changelog.json"]
+alwaysApply: false
+---
+
+`python_core/changelog.json`、`python_cli/changelog.json`、`src/changelog.json` 都是面向最终用户的更新说明（会展示在应用内「关于/更新」面板与 CLI 发布说明）。写条目时：
+
+- 一条 = 一件事，控制在一行，约 15～40 字。
+- 讲用户能看到/感受到的结果（能做什么、修好了什么、兼容性变化），不讲内部如何实现。
+- 不引用函数名、私有文件名、私有常量名、capability 常量（如 `_LOCAL_EXEC_CONDA_RUN_LD_SH_PREFIX`、`executor.command.env_profile`、`update_capabilities`）。
+- 数字（默认值/上限/范围）仅在用户会自己调整时才保留，否则省略。
+- 内部细节（shell 拼接、输入校验白名单、WS 通道字段、schema 裁剪逻辑、与旧版兼容的回退路径等）留在 git commit description 或 PR 说明里，不进 changelog。
+
+反例：
+> `local_exec_command` conda 包装（非 Windows）：`conda_env`/`conda_prefix` 在 `conda run` 内用 `bash -c` 先展开 `LD_LIBRARY_PATH`（`$CONDA_PREFIX/lib` 与 `$CONDA_PREFIX/lib/python*/site-packages/torch/lib`），再执行原 command，与 `conda activate` 后常见动态库可见性对齐；Flops server.py 旧版执行端回退包装路径同步；server 侧 -p 路径用 `shlex.quote`
+
+正例：
+> conda 环境下 PyTorch C++/CUDA 扩展无需先 `import torch` 即可加载（Linux/macOS 自动补齐 LD_LIBRARY_PATH）
+
+`python_cli/changelog.json` 跟随 Core 版本时，**一行「配套 Core X.Y.Z」即可**，细节由 Core changelog 承载，不要在 CLI 里重复一遍。
