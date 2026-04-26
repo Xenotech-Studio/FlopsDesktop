@@ -152,6 +152,8 @@ export default function SettingsTab({
   const [deskPetErr, setDeskPetErr] = useState("");
   const deskPetLoadCancelRef = useRef(false);
   const deskPetSizeDebounceRef = useRef(null);
+  /** 桌宠尺寸滑块拖动中：在拇指上方显示当前 px */
+  const [deskPetSizeSliding, setDeskPetSizeSliding] = useState(false);
   const agentDragIdRef = useRef(null);
 
   const applyDeskPetSettings = useCallback((r) => {
@@ -194,6 +196,14 @@ export default function SettingsTab({
     if (quickOpenDarwin && quickOpenPrimary === "Alt+Space") return "alt";
     return "custom";
   }, [quickOpenDarwin, quickOpenPrimary]);
+
+  const deskPetSizeThumbPct = useMemo(() => {
+    const span = deskPetMax - deskPetMin;
+    if (!Number.isFinite(span) || span <= 0) return 0;
+    const v = Number(deskPetSize);
+    if (!Number.isFinite(v)) return 0;
+    return ((v - deskPetMin) / span) * 100;
+  }, [deskPetSize, deskPetMin, deskPetMax]);
 
   const quickOpenPresetSelection = quickOpenUiMode ?? quickOpenDerivedPreset;
 
@@ -450,6 +460,17 @@ export default function SettingsTab({
       if (deskPetSizeDebounceRef.current) clearTimeout(deskPetSizeDebounceRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    if (!deskPetSizeSliding) return undefined;
+    const end = () => setDeskPetSizeSliding(false);
+    window.addEventListener("pointerup", end);
+    window.addEventListener("pointercancel", end);
+    return () => {
+      window.removeEventListener("pointerup", end);
+      window.removeEventListener("pointercancel", end);
+    };
+  }, [deskPetSizeSliding]);
 
   useEffect(() => {
     if (activeSection !== "deskPet") {
@@ -995,32 +1016,47 @@ export default function SettingsTab({
                 <div className="startup-toggle-row" style={{ marginTop: 0 }}>
                   <span className="startup-toggle-label">桌宠尺寸</span>
                 </div>
-                <input
-                  type="range"
-                  className="settings-deskpet-size-range"
-                  min={deskPetMin}
-                  max={deskPetMax}
-                  step={1}
-                  value={deskPetSize}
-                  disabled={deskPetBusy || !deskPetLoaded || !coreApi?.deskPet?.setFloatBallSize}
-                  onChange={(e) => {
-                    const v = Number(e.target.value);
-                    if (!Number.isFinite(v)) return;
-                    setDeskPetSize(v);
-                    if (deskPetSizeDebounceRef.current) clearTimeout(deskPetSizeDebounceRef.current);
-                    deskPetSizeDebounceRef.current = setTimeout(async () => {
-                      deskPetSizeDebounceRef.current = null;
-                      if (!coreApi?.deskPet?.setFloatBallSize) return;
-                      try {
-                        await coreApi.deskPet.setFloatBallSize({ floatBallSize: v });
-                        setDeskPetErr("");
-                      } catch (err) {
-                        setDeskPetErr(err?.message || String(err));
-                      }
-                    }, 450);
-                  }}
-                  aria-label="悬浮球边长"
-                />
+                <div className="settings-deskpet-size-range-wrap">
+                  {deskPetSizeSliding ? (
+                    <span
+                      className="settings-deskpet-size-thumb-label"
+                      style={{ left: `${deskPetSizeThumbPct}%` }}
+                      aria-hidden
+                    >
+                      {Math.round(deskPetSize)} px
+                    </span>
+                  ) : null}
+                  <input
+                    type="range"
+                    className="settings-deskpet-size-range"
+                    min={deskPetMin}
+                    max={deskPetMax}
+                    step={1}
+                    value={deskPetSize}
+                    disabled={deskPetBusy || !deskPetLoaded || !coreApi?.deskPet?.setFloatBallSize}
+                    onPointerDown={() => {
+                      if (deskPetBusy || !deskPetLoaded || !coreApi?.deskPet?.setFloatBallSize) return;
+                      setDeskPetSizeSliding(true);
+                    }}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      if (!Number.isFinite(v)) return;
+                      setDeskPetSize(v);
+                      if (deskPetSizeDebounceRef.current) clearTimeout(deskPetSizeDebounceRef.current);
+                      deskPetSizeDebounceRef.current = setTimeout(async () => {
+                        deskPetSizeDebounceRef.current = null;
+                        if (!coreApi?.deskPet?.setFloatBallSize) return;
+                        try {
+                          await coreApi.deskPet.setFloatBallSize({ floatBallSize: v });
+                          setDeskPetErr("");
+                        } catch (err) {
+                          setDeskPetErr(err?.message || String(err));
+                        }
+                      }, 450);
+                    }}
+                    aria-label="悬浮球边长"
+                  />
+                </div>
                 <p className="settings-section-desc" style={{ marginTop: 10 }}>
                   小 ↔ 大（滑动后自动应用）。
                 </p>

@@ -4,8 +4,9 @@
   "size": {
     "min": 60,
     "max": 200,
-    "default": 80
+    "default": 120
   },
   "alignInset": { "top": 16, "right": 0, "bottom": 9, "left": 0 },
+  "movableRegionEdgeOffset": { "top": 0, "right": -10, "bottom": -18, "left": -10 },
   "quickChatBallGapOffset": { "top": -5, "right": 5, "bottom": -4, "left": 8 }
 }

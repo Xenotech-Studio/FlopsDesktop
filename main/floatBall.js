@@ -14,15 +14,16 @@ const DEFAULT_BALL_SIZE = 60;
 const DEFAULT_BALL_STYLE = "orb";
 const FLOAT_BALL_SIZE_BY_STYLE_KEY = "floatBallSizeByStyle";
 const FLOAT_BALL_POS_BY_STYLE_KEY = "floatBallPosByStyle";
+/** 无 pack 或 size 非法时的回退（与各 deskpet-packs 里 pack 元数据默认一致，便于对照） */
 const DESK_PET_STYLE_SIZE_BOUNDS = {
   orb: { min: 40, max: 100, default: 60 },
-  "cat-maid": { min: 120, max: 240, default: 168 },
+  "cat-maid": { min: 40, max: 200, default: 80 },
 };
 const DESK_PET_STYLE_OPTIONS = [
   { id: "orb", label: "Orb（默认）" },
   { id: "cat-maid", label: "猫娘（趴趴）" },
 ];
-/** 首次落位、无保存坐标时相对工作区右下角的边距（与 defaultBounds 一致） */
+/** 首次落位、无保存坐标时相对整屏右下角的边距（用 bounds 含 macOS Dock 区，不刻意让开） */
 const FLOAT_BALL_WORK_MARGIN = 16;
 
 let floatBallWindow = null;
@@ -45,6 +46,146 @@ function notifyDeskPetQuickChatShown(wc) {
 }
 
 let ctx = null;
+let screenLayoutListenersBound = false;
+
+/**
+ * 将球窗限制在整屏 bounds 内，且「视觉球体」在 pack.meta.movableRegionEdgeOffset
+ * 相对整屏四边内缩/外扩后的可移动带内（与 alignInset 同：设计单位、按 size.default 与窗宽比例缩放）；
+ * 与 quickChatBallGapOffset 无关，各自独立。
+ * 边 offset 为负时：在对应方向「外扩」可移动区，此时球窗也允许略越出整屏该边，否则只钳视觉、窗仍被压在 rect 内，负值不生效。
+ * styleOpt 可省略，则从 ctx 读当前桌宠样式（无 ctx 时用默认 orb）。
+ * @returns {{ x: number, y: number }}
+ */
+function clampFloatBallToDisplayBounds(x, y, w, h, styleOpt) {
+  const width = Math.max(1, Math.round(Number(w)) || 1);
+  const height = Math.max(1, Math.round(Number(h)) || 1);
+  let ix = Math.round(Number(x)) || 0;
+  let iy = Math.round(Number(y)) || 0;
+  let rect;
+  try {
+    const d = screen.getDisplayMatching({ x: ix, y: iy, width, height });
+    rect = d.bounds;
+  } catch (_e) {
+    rect = screen.getPrimaryDisplay().bounds;
+  }
+
+  const style =
+    styleOpt != null
+      ? normalizeBallStyle(styleOpt)
+      : ctx
+        ? normalizeBallStyle(ctx.settings.readWindowCloseSetting().floatBallStyle)
+        : DEFAULT_BALL_STYLE;
+  const parts = readPackAlignParts(style);
+  const ref = parts?.ref ?? 60;
+  const k = width / Math.max(1, ref);
+  const moveEdge = scaledPackFourEdges(parts?.meta?.movableRegionEdgeOffset, k);
+  const visMinX = rect.x + moveEdge.left;
+  const visMinY = rect.y + moveEdge.top;
+  const visMaxX = rect.x + rect.width - moveEdge.right;
+  const visMaxY = rect.y + rect.height - moveEdge.bottom;
+  const innerW = visMaxX - visMinX;
+  const innerH = visMaxY - visMinY;
+  const useVisualMovable = Number.isFinite(innerW) && Number.isFinite(innerH) && innerW > 0 && innerH > 0;
+
+  /** 负的 movableRegionEdgeOffset 时放宽整窗可落位框；正数/未写仍等价于原 rect 硬边 */
+  const clampWindowToLooseRect = () => {
+    const le = moveEdge;
+    const winXMin = rect.x + Math.min(0, le.left);
+    const winXMax = rect.x + rect.width - Math.min(0, le.right) - width;
+    const winYMin = rect.y + Math.min(0, le.top);
+    const winYMax = rect.y + rect.height - Math.min(0, le.bottom) - height;
+    const availW = rect.width - Math.min(0, le.left) - Math.min(0, le.right);
+    const availH = rect.height - Math.min(0, le.top) - Math.min(0, le.bottom);
+    if (winXMax < winXMin || winYMax < winYMin || !Number.isFinite(availW) || !Number.isFinite(availH)) {
+      if (width >= rect.width) ix = rect.x;
+      else {
+        if (ix < rect.x) ix = rect.x;
+        if (ix + width > rect.x + rect.width) ix = rect.x + rect.width - width;
+      }
+      if (height >= rect.height) iy = rect.y;
+      else {
+        if (iy < rect.y) iy = rect.y;
+        if (iy + height > rect.y + rect.height) iy = rect.y + rect.height - height;
+      }
+      return;
+    }
+    if (width >= availW) ix = winXMin;
+    else {
+      if (ix < winXMin) ix = winXMin;
+      if (ix > winXMax) ix = winXMax;
+    }
+    if (height >= availH) iy = winYMin;
+    else {
+      if (iy < winYMin) iy = winYMin;
+      if (iy > winYMax) iy = winYMax;
+    }
+  };
+
+  clampWindowToLooseRect();
+
+  if (useVisualMovable) {
+    let v = computeVisualBallScreenRect(style, { x: ix, y: iy, width, height });
+    const vw = v.right - v.left;
+    const vh = v.bottom - v.top;
+    if (vw <= innerW && vh <= innerH) {
+      for (let pass = 0; pass < 5; pass += 1) {
+        v = computeVisualBallScreenRect(style, { x: ix, y: iy, width, height });
+        let moved = false;
+        if (v.left < visMinX) {
+          ix += visMinX - v.left;
+          moved = true;
+        }
+        if (v.top < visMinY) {
+          iy += visMinY - v.top;
+          moved = true;
+        }
+        v = computeVisualBallScreenRect(style, { x: ix, y: iy, width, height });
+        if (v.right > visMaxX) {
+          ix -= v.right - visMaxX;
+          moved = true;
+        }
+        if (v.bottom > visMaxY) {
+          iy -= v.bottom - visMaxY;
+          moved = true;
+        }
+        clampWindowToLooseRect();
+        if (!moved) break;
+      }
+    }
+  }
+
+  clampWindowToLooseRect();
+  return { x: Math.round(ix), y: Math.round(iy) };
+}
+
+/** 显示配置变化时：若球窗已被挤出当前整屏则拉回并写回设置 */
+function ensureFloatBallWithinDisplayBounds() {
+  if (!ctx || !floatBallWindow || floatBallWindow.isDestroyed()) return;
+  const b = floatBallWindow.getBounds();
+  const { x, y } = clampFloatBallToDisplayBounds(b.x, b.y, b.width, b.height);
+  if (x === b.x && y === b.y) return;
+  try {
+    floatBallWindow.setPosition(x, y);
+  } catch (_e) {}
+  try {
+    const style = normalizeBallStyle(ctx.settings.readWindowCloseSetting().floatBallStyle);
+    writeStoredPosForStyle(style, x, y);
+  } catch (_e) {}
+  repositionDeskPetQuickChatIfOpen();
+}
+
+function bindFloatBallScreenLayoutListeners() {
+  if (screenLayoutListenersBound) return;
+  screenLayoutListenersBound = true;
+  const onLayout = () => {
+    try {
+      ensureFloatBallWithinDisplayBounds();
+    } catch (_e) {}
+  };
+  screen.on("display-metrics-changed", onLayout);
+  screen.on("display-added", onLayout);
+  screen.on("display-removed", onLayout);
+}
 
 /**
  * 与 appRoot 无关：相对本文件解析，避免 __dirname（main.js）与 deskpet-packs 相对关系不一致时读不到。
@@ -196,19 +337,19 @@ function computeVisualBallScreenRect(style, wb) {
   const { meta, ins, ref } = parts;
   const sz = Math.max(1, Math.round(wb.width) || 1);
   const scale = sz / Math.max(1, ref);
-  let wa;
+  let refRect;
   try {
     const d = screen.getDisplayNearestPoint({
       x: Math.round(wb.x + wb.width / 2),
       y: Math.round(wb.y + wb.height / 2),
     });
-    wa = d.workArea || d.bounds;
+    refRect = d.bounds;
   } catch (_e) {
-    wa = screen.getPrimaryDisplay().workArea;
+    refRect = screen.getPrimaryDisplay().bounds;
   }
   const anchor = hasExplicitPackAlignAnchor(meta)
     ? normalizeAlignAnchor(meta.alignAnchor)
-    : inferAlignAnchorFromNearestWorkEdges(wa, wb.x, wb.y, wb.width, wb.height);
+    : inferAlignAnchorFromNearestWorkEdges(refRect, wb.x, wb.y, wb.width, wb.height);
   let l = vl;
   let t = vt;
   let r = vr;
@@ -222,12 +363,12 @@ function computeVisualBallScreenRect(style, wb) {
   return { left: l, top: t, right: r, bottom: b };
 }
 
-function workAreaDefaultSeedTL(ballSizePx) {
-  const wa = screen.getPrimaryDisplay().workArea;
+function displayBoundsDefaultSeedTL(ballSizePx) {
+  const b = screen.getPrimaryDisplay().bounds;
   const sz = Math.max(1, Math.round(Number(ballSizePx)) || 1);
   return {
-    x: wa.x + wa.width - sz - FLOAT_BALL_WORK_MARGIN,
-    y: wa.y + wa.height - sz - FLOAT_BALL_WORK_MARGIN,
+    x: b.x + b.width - sz - FLOAT_BALL_WORK_MARGIN,
+    y: b.y + b.height - sz - FLOAT_BALL_WORK_MARGIN,
   };
 }
 
@@ -237,12 +378,19 @@ function syncFloatBallWindowFromStoredPosition() {
   const b = floatBallWindow.getBounds();
   const sz = Math.max(1, b.width);
   const cfg = readCfg();
-  const { x: rawX, y: rawY } = workAreaDefaultSeedTL(sz);
-  const x = cfg.x !== null ? cfg.x : rawX;
-  const y = cfg.y !== null ? cfg.y : rawY;
+  const { x: rawX, y: rawY } = displayBoundsDefaultSeedTL(sz);
+  const x0 = cfg.x !== null ? cfg.x : rawX;
+  const y0 = cfg.y !== null ? cfg.y : rawY;
+  const { x, y } = clampFloatBallToDisplayBounds(x0, y0, sz, sz);
   try {
-    floatBallWindow.setPosition(Math.round(x), Math.round(y));
+    floatBallWindow.setPosition(x, y);
   } catch (_e) {}
+  if (x !== x0 || y !== y0) {
+    try {
+      const style = normalizeBallStyle(ctx.settings.readWindowCloseSetting().floatBallStyle);
+      writeStoredPosForStyle(style, x, y);
+    } catch (_e) {}
+  }
   repositionDeskPetQuickChatIfOpen();
 }
 
@@ -511,9 +659,32 @@ function normalizeBallStyle(style) {
   return DESK_PET_STYLE_OPTIONS.some((opt) => opt.id === id) ? id : DEFAULT_BALL_STYLE;
 }
 
+/**
+ * 边长 min/max/default：优先读 deskpet-packs 下各样式的 pack.meta.json 的 size，否则用 DESK_PET_STYLE_SIZE_BOUNDS。
+ * @returns {{ min: number, max: number, default: number }}
+ */
 function getSizeBoundsByStyle(style) {
-  const normalized = normalizeBallStyle(style);
-  return DESK_PET_STYLE_SIZE_BOUNDS[normalized] || DESK_PET_STYLE_SIZE_BOUNDS[DEFAULT_BALL_STYLE];
+  const id = normalizeBallStyle(style);
+  const fallback = DESK_PET_STYLE_SIZE_BOUNDS[id] || DESK_PET_STYLE_SIZE_BOUNDS[DEFAULT_BALL_STYLE];
+  const meta = readDeskPetPackMeta(id);
+  const sz = meta && meta.size;
+  if (!sz || typeof sz !== "object") {
+    return { ...fallback };
+  }
+  const min = Number(sz.min);
+  const max = Number(sz.max);
+  if (!Number.isFinite(min) || !Number.isFinite(max) || min >= max) {
+    return { ...fallback };
+  }
+  const minR = Math.round(min);
+  const maxR = Math.round(max);
+  let def = Number(sz.default);
+  if (!Number.isFinite(def)) {
+    def = fallback.default;
+  }
+  def = Math.round(def);
+  def = Math.min(maxR, Math.max(minR, def));
+  return { min: minR, max: maxR, default: def };
 }
 
 function clampSizeByBounds(n, bounds) {
@@ -592,7 +763,7 @@ function writeStoredPosForStyle(style, x, y) {
 /** 首次放置时球窗位置（不含 pack alignInset；跟贴偏移仅作用于快捷对话窗） */
 function defaultBounds() {
   const sz = getBallSizePx();
-  const { x: rawX, y: rawY } = workAreaDefaultSeedTL(sz);
+  const { x: rawX, y: rawY } = displayBoundsDefaultSeedTL(sz);
   return {
     x: rawX,
     y: rawY,
@@ -603,6 +774,7 @@ function defaultBounds() {
 
 function configure(c) {
   ctx = c;
+  bindFloatBallScreenLayoutListeners();
 }
 
 function destroyFloatBallWindow() {
@@ -633,8 +805,15 @@ function createFloatBallWindow() {
   const cfg = readCfg();
   const def = defaultBounds();
   const sz = getBallSizePx();
-  const displayX = cfg.x !== null ? cfg.x : def.x;
-  const displayY = cfg.y !== null ? cfg.y : def.y;
+  const rawX = cfg.x !== null ? cfg.x : def.x;
+  const rawY = cfg.y !== null ? cfg.y : def.y;
+  const { x: displayX, y: displayY } = clampFloatBallToDisplayBounds(rawX, rawY, sz, sz);
+  if (displayX !== rawX || displayY !== rawY) {
+    try {
+      const style = normalizeBallStyle(ctx.settings.readWindowCloseSetting().floatBallStyle);
+      writeStoredPosForStyle(style, displayX, displayY);
+    } catch (_e) {}
+  }
   const windowIconPath = ctx.getSelectedIconPath();
   const win = new BrowserWindow({
     width: sz,
@@ -735,6 +914,13 @@ function applyFloatBallSizeInPlace(sizePx) {
   } catch (_e) {
     return false;
   }
+  const b2 = floatBallWindow.getBounds();
+  const { x: cx, y: cy } = clampFloatBallToDisplayBounds(b2.x, b2.y, b2.width, b2.height);
+  if (cx !== b2.x || cy !== b2.y) {
+    try {
+      floatBallWindow.setPosition(cx, cy);
+    } catch (_e) {}
+  }
   repositionDeskPetQuickChatIfOpen();
   try {
     const wc = floatBallWindow.webContents;
@@ -829,7 +1015,9 @@ function registerIpcHandlers(ipcMain) {
     if (dx === 0 && dy === 0) return { ok: true };
     try {
       const [x, y] = floatBallWindow.getPosition();
-      floatBallWindow.setPosition(Math.round(x + dx), Math.round(y + dy));
+      const b = floatBallWindow.getBounds();
+      const { x: nx, y: ny } = clampFloatBallToDisplayBounds(x + dx, y + dy, b.width, b.height);
+      floatBallWindow.setPosition(nx, ny);
     } catch (_e) {
       return { ok: false };
     }

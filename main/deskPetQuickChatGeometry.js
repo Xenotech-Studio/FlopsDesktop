@@ -226,7 +226,8 @@ function computeQuickChatWindowPlacement(opts) {
   } catch (_e) {
     display = screen.getPrimaryDisplay();
   }
-  const wa = display.workArea || display.bounds;
+  // 与桌宠球一致：用整屏 bounds，不把对话窗强压在 workArea 内而让开 macOS Dock
+  const wa = display.bounds;
 
   const visW = Math.max(1, ballRight - ballLeft);
   const visH = Math.max(1, ballBottom - ballTop);

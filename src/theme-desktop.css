@@ -679,6 +679,13 @@ html[data-theme="dark"] .settings-deskpet-size-range {
   accent-color: #8e8e93;
 }
 
+html[data-theme="dark"] .settings-deskpet-size-thumb-label {
+  color: var(--dt-text);
+  background: var(--dt-raised);
+  border-color: var(--dt-border);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+
 html[data-theme="dark"] .allowlist-provider-section {
   border-color: var(--dt-border);
   background: var(--dt-muted);

@@ -2323,10 +2323,37 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
 }
 
 /* 桌宠尺寸：与设置页中性灰一致，避免系统默认蓝色 accent */
-.settings-deskpet-size-range {
+.settings-deskpet-size-range-wrap {
+  position: relative;
   width: 100%;
   max-width: 360px;
   margin-top: 10px;
+}
+
+.settings-deskpet-size-thumb-label {
+  position: absolute;
+  bottom: 100%;
+  left: 0;
+  margin-bottom: 6px;
+  transform: translateX(-50%);
+  padding: 3px 8px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  color: #222;
+  background: #fff;
+  border: 1px solid #ccc;
+  border-radius: 6px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.settings-deskpet-size-range {
+  width: 100%;
+  max-width: 360px;
+  margin-top: 0;
   display: block;
   accent-color: #404040;
 }
