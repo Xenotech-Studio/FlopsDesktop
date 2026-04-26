@@ -226,6 +226,15 @@ def _compact_tool_line(tool_name: str, d: Dict[str, Any]) -> Optional[str]:
     if n == "local_edit_file":
         path = str(d.get("path") or d.get("file_path") or "").strip()
         return f"编辑 {_trunc_cli(path, 88)}" if path else None
+    if n == "local_file_to_attachment_url":
+        path = str(d.get("path") or d.get("file_path") or "").strip()
+        return f"上传为附件 URL · {_trunc_cli(path, 72)}" if path else "上传为附件 URL"
+    if n == "local_url_to_workspace_file":
+        u = str(d.get("url") or "").strip()
+        dest = str(d.get("directory") or d.get("dest_dir") or "").strip()
+        if u and dest:
+            return f"下载到本地 · {_trunc_cli(dest, 40)} ← {_trunc_cli(u, 56)}"
+        return f"下载到本地 · {_trunc_cli(u or dest, 100)}" if (u or dest) else None
     if n in ("read_page_subagent", "read_pages"):
         urls = d.get("urls")
         if isinstance(urls, list) and urls:

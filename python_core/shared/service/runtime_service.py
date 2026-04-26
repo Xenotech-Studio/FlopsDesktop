@@ -5,8 +5,10 @@ from __future__ import annotations
 import base64
 import io
 import json
+import mimetypes
 import os
 import re
+import uuid
 import shlex
 import shutil
 import sys
@@ -17,6 +19,7 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
+from urllib.parse import unquote, urlparse
 from urllib.request import Request, urlopen
 from typing import Any, Dict, Generator, List, Optional, Set, Tuple
 
@@ -54,6 +57,94 @@ from ..chat_payload import (
 # 与 Flops server.py 本地工具超时策略一致：不在此使用 120/300 等短 fallback；缺省按一天，硬上限一天。
 _TOOL_TIMEOUT_CAP_SEC = 86400
 _SKILL_ZIP_MAX_BYTES = 50 * 1024 * 1024
+
+
+def _attachment_transfer_max_bytes() -> int:
+    """与 Flops server.py /api/file_to_url 单文件上限对齐（可用 FLOPS_FILE_TO_URL_MAX_BYTES 覆盖）。"""
+    raw = (os.environ.get("FLOPS_FILE_TO_URL_MAX_BYTES") or "").strip()
+    if raw:
+        try:
+            return max(1024, int(raw, 10))
+        except ValueError:
+            pass
+    try:
+        from config import FILE_TO_URL_MAX_BYTES as _m  # type: ignore
+
+        return max(1024, int(_m))
+    except Exception:
+        return 52_428_800
+
+
+def _basename_for_upload(name: str) -> str:
+    b = (name or "file.bin").replace("\\", "/").split("/")[-1].strip()
+    if not b or b in (".", ".."):
+        b = "file.bin"
+    return b
+
+
+def _is_allowed_tencent_cos_https_url(url: str) -> bool:
+    """仅允许腾讯云 COS 公网 HTTPS 直链，降低 open redirect / SSRF 面。"""
+    try:
+        p = urlparse(url)
+    except Exception:
+        return False
+    if (p.scheme or "").lower() != "https":
+        return False
+    host = (p.hostname or "").lower()
+    if not host:
+        return False
+    return host.endswith(".myqcloud.com")
+
+
+def _build_multipart_file_to_url(
+    *,
+    file_bytes: bytes,
+    filename: str,
+    content_type: Optional[str],
+    folder: str,
+) -> Tuple[str, bytes]:
+    boundary = f"----FlopsForm{uuid.uuid4().hex}"
+    crlf = b"\r\n"
+    parts: List[bytes] = []
+    if folder.strip():
+        parts.append(f"--{boundary}\r\n".encode("utf-8", errors="replace"))
+        parts.append(b'Content-Disposition: form-data; name="folder"\r\n\r\n')
+        parts.append(folder.strip().encode("utf-8", errors="replace"))
+        parts.append(crlf)
+    parts.append(f"--{boundary}\r\n".encode("utf-8", errors="replace"))
+    fn = _basename_for_upload(filename)
+    disp = (
+        f'Content-Disposition: form-data; name="file"; filename="{fn.replace(chr(34), "_")}"\r\n'
+    )
+    parts.append(disp.encode("utf-8", errors="replace"))
+    ct = (content_type or "application/octet-stream").strip() or "application/octet-stream"
+    parts.append(f"Content-Type: {ct}\r\n\r\n".encode("utf-8", errors="replace"))
+    parts.append(file_bytes)
+    parts.append(crlf + f"--{boundary}--\r\n".encode("ascii"))
+    return boundary, b"".join(parts)
+
+
+def _filename_from_content_disposition(header: str) -> str:
+    h = header or ""
+    m = re.search(r"filename\*=(?:UTF-8''|utf-8'')([^;]+)", h, re.I)
+    if m:
+        return _basename_for_upload(unquote(m.group(1).strip().strip('"')))
+    m2 = re.search(r'filename="([^"]+)"', h)
+    if m2:
+        return _basename_for_upload(m2.group(1))
+    m3 = re.search(r"filename=([^;\s]+)", h)
+    if m3:
+        return _basename_for_upload(m3.group(1).strip('"'))
+    return ""
+
+
+def _resolved_path_is_under_dir(file_path: Path, directory: Path) -> bool:
+    try:
+        f = file_path.resolve()
+        d = directory.resolve()
+    except OSError:
+        return False
+    return f == d or d in f.parents
 
 
 def _skill_invoke_max_body_chars() -> int:
@@ -1447,6 +1538,206 @@ class RuntimeService:
             "truncated": truncated,
         }
 
+    def local_file_to_attachment_url(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """读取执行端本地文件，经 Flops /api/file_to_url 上传 COS，返回与聊天附件同源的 HTTPS URL。"""
+        session = self.store.load()
+        if not session:
+            return {"ok": False, "success": False, "error": "Not logged in"}
+        path_input = str(payload.get("path") or payload.get("file_path") or "").strip()
+        if not path_input:
+            return {"ok": False, "success": False, "error": "path or file_path is required"}
+        folder = str(payload.get("folder") or "").strip()
+
+        try:
+            target_path = self._resolve_workspace_path(path_input)
+        except RuntimeErrorResponse as exc:
+            return {"ok": False, "success": False, "error": str(exc.detail)}
+        if not target_path.exists():
+            return {"ok": False, "success": False, "error": "File does not exist"}
+        if not target_path.is_file():
+            return {"ok": False, "success": False, "error": "Path is not a file"}
+
+        max_b = _attachment_transfer_max_bytes()
+        try:
+            sz = target_path.stat().st_size
+        except OSError as exc:
+            return {"ok": False, "success": False, "error": f"stat failed: {exc}"}
+        if sz > max_b:
+            return {
+                "ok": False,
+                "success": False,
+                "error": f"File too large ({sz} bytes; max {max_b})",
+            }
+
+        try:
+            data = target_path.read_bytes()
+        except OSError as exc:
+            return {"ok": False, "success": False, "error": f"Failed to read file: {exc}"}
+
+        safe_name = _basename_for_upload(target_path.name)
+        mime_guess, _enc = mimetypes.guess_type(safe_name)
+        content_type = mime_guess or "application/octet-stream"
+
+        boundary, body = _build_multipart_file_to_url(
+            file_bytes=data,
+            filename=safe_name,
+            content_type=content_type,
+            folder=folder,
+        )
+        base = (session.server_base_url or "").strip().rstrip("/")
+        if not base:
+            return {"ok": False, "success": False, "error": "server_base_url is not configured"}
+        url_api = base + "/api/file_to_url"
+        headers = {
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "User-Agent": "FlopsExecutor/1.0",
+        }
+        tok = (session.access_token or "").strip()
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+        req = Request(url=url_api, data=body, headers=headers, method="POST")
+        try:
+            with urlopen(req, timeout=120) as resp:
+                raw = resp.read().decode("utf-8")
+        except HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+            return {
+                "ok": False,
+                "success": False,
+                "error": f"Upload failed HTTP {exc.code}: {detail or exc.reason}",
+            }
+        except URLError as exc:
+            return {"ok": False, "success": False, "error": f"Upload failed: {exc.reason}"}
+        except Exception as exc:
+            return {"ok": False, "success": False, "error": f"Upload failed: {exc}"}
+
+        try:
+            parsed = json.loads(raw) if raw.strip() else {}
+        except json.JSONDecodeError:
+            return {"ok": False, "success": False, "error": "Invalid JSON from file_to_url"}
+        out_url = str(parsed.get("url") or "").strip()
+        if not out_url:
+            return {"ok": False, "success": False, "error": "file_to_url returned no url"}
+
+        return {
+            "ok": True,
+            "success": True,
+            "url": out_url,
+            "filename": safe_name,
+            "mime_type": content_type,
+            "size_bytes": len(data),
+            "path": str(target_path),
+        }
+
+    def local_url_to_workspace_file(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """从腾讯云 COS HTTPS URL 下载文件，写入工作区（或允许时工作区外）目标目录。"""
+        raw_url = str(payload.get("url") or "").strip()
+        if not raw_url:
+            return {"ok": False, "success": False, "error": "url is required"}
+        if not _is_allowed_tencent_cos_https_url(raw_url):
+            return {
+                "ok": False,
+                "success": False,
+                "error": "Only https URLs on *.myqcloud.com (Tencent COS) are allowed",
+            }
+
+        dest_input = str(payload.get("directory") or payload.get("dest_dir") or "").strip()
+        if not dest_input:
+            return {"ok": False, "success": False, "error": "directory or dest_dir is required"}
+        filename_opt = str(payload.get("filename") or "").strip()
+
+        try:
+            dest_dir = self._resolve_workspace_path(dest_input)
+        except RuntimeErrorResponse as exc:
+            return {"ok": False, "success": False, "error": str(exc.detail)}
+
+        max_b = _attachment_transfer_max_bytes()
+        timeout_sec = int(payload.get("timeout_seconds") or 120)
+        timeout_sec = max(10, min(timeout_sec, _TOOL_TIMEOUT_CAP_SEC))
+
+        req0 = Request(raw_url, headers={"User-Agent": "FlopsExecutor/1.0"}, method="GET")
+        try:
+            with urlopen(req0, timeout=timeout_sec) as resp:
+                final_url = (resp.geturl() or "").strip() or raw_url
+                if not _is_allowed_tencent_cos_https_url(final_url):
+                    return {
+                        "ok": False,
+                        "success": False,
+                        "error": "Redirect led to a non-allowed URL",
+                    }
+                cl = resp.headers.get("Content-Length")
+                if cl:
+                    try:
+                        if int(cl) > max_b:
+                            return {
+                                "ok": False,
+                                "success": False,
+                                "error": f"Content-Length {cl} exceeds max {max_b}",
+                            }
+                    except ValueError:
+                        pass
+                out_name = filename_opt
+                if not out_name:
+                    out_name = _filename_from_content_disposition(
+                        str(resp.headers.get("Content-Disposition") or "")
+                    )
+                if not out_name:
+                    path_seg = (urlparse(final_url).path or "").rstrip("/").split("/")[-1]
+                    out_name = _basename_for_upload(path_seg) if path_seg else "download.bin"
+                out_name = _basename_for_upload(out_name)
+
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                out_path = dest_dir / out_name
+                if not _resolved_path_is_under_dir(out_path, dest_dir):
+                    return {"ok": False, "success": False, "error": "Refusing to write outside target directory"}
+
+                total = 0
+                block = 256 * 1024
+                try:
+                    with out_path.open("wb") as f:
+                        while True:
+                            chunk = resp.read(block)
+                            if not chunk:
+                                break
+                            total += len(chunk)
+                            if total > max_b:
+                                try:
+                                    out_path.unlink()
+                                except OSError:
+                                    pass
+                                return {
+                                    "ok": False,
+                                    "success": False,
+                                    "error": f"Download exceeded max size ({max_b} bytes)",
+                                }
+                            f.write(chunk)
+                except OSError as exc:
+                    try:
+                        if out_path.exists():
+                            out_path.unlink()
+                    except OSError:
+                        pass
+                    return {"ok": False, "success": False, "error": f"Failed to write file: {exc}"}
+        except HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+            return {
+                "ok": False,
+                "success": False,
+                "error": f"Download failed HTTP {exc.code}: {detail or exc.reason}",
+            }
+        except URLError as exc:
+            return {"ok": False, "success": False, "error": f"Download failed: {exc.reason}"}
+        except Exception as exc:
+            return {"ok": False, "success": False, "error": f"Download failed: {exc}"}
+
+        return {
+            "ok": True,
+            "success": True,
+            "path": str(out_path),
+            "url": final_url,
+            "size_bytes": total,
+        }
+
     def install_skill_from_flops_artifact(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Flops 内部：从服务端临时 URL 下载技能 zip，解压到 .flops/skills/ 或兼容路径 skills/（特化能力）。"""
         url = str(payload.get("download_url") or "").strip()
@@ -2133,6 +2424,10 @@ class RuntimeService:
             return self.edit_workspace_text(arguments)
         if tool_name == "local_detect_run_summary":
             return self.detect_project_run_summary(arguments)
+        if tool_name == "local_file_to_attachment_url":
+            return self.local_file_to_attachment_url(arguments)
+        if tool_name == "local_url_to_workspace_file":
+            return self.local_url_to_workspace_file(arguments)
         if tool_name == "local_cursor_agent":
             tid = (task or {}).get("task_id") if isinstance(task, dict) else None
             return self.run_cursor_agent(arguments, task_context=task, stream_sender=stream_sender, task_id=tid)
