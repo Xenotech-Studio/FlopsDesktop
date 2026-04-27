@@ -2046,13 +2046,15 @@ class RuntimeService:
                     if total_sz > 0:
                         qparams["expected_bytes"] = str(total_sz)
                     url_api = f"{url_api_base}?{urlencode(qparams)}"
+                    # progress=None：见上方注释——SSE 路径下顶层 bytes_* 会被 chat card 当兜底,
+                    # 与 SSE sr 抢标尺导致「先涨后掉」。
                     st, rb = _http_post_chunks_streaming(
                         url_api,
                         _build_chunks_iter(lambda: stop_event.is_set() or self._f2u_tool_cancelled(eff_task_id)),
                         total_body_len,
                         headers,
                         upload_timeout,
-                        progress,
+                        None,
                         upload_phase="uploading",
                         should_stop=lambda: stop_event.is_set() or self._f2u_tool_cancelled(eff_task_id),
                     )
@@ -2068,13 +2070,10 @@ class RuntimeService:
                     return True
                 return self._f2u_tool_cancelled(eff_task_id)
 
-            if progress:
-                progress.emit(
-                    phase="uploading",
-                    bytes_done=0,
-                    bytes_total=total_body_len,
-                    force=True,
-                )
+            # SSE 路径下不在本地 emitter 推 phase=uploading 的 bytes_done/bytes_total：
+            # chat card pickSegServerRow 会在 SSE 首帧到达前把顶层 bytes_* 当成 server_receive 的兜底，
+            # 表现为「客户端已发字节」按 multipart body 标尺先增长 → SSE 首帧 sr.bytes_total 出现后瞬间切到 sr 的 0/低值 →「先涨后掉」。
+            # 进度全部交由 SSE（sr/cu）权威驱动；这里仅靠之前发送的 progress_mode=dual 已让 UI 进入双轨布局。
             t_sse = threading.Thread(
                 target=_forward_f2u_cos_progress_sse,
                 args=(base, progress_id, tok, meta_sender, _should_stop_f2u),
