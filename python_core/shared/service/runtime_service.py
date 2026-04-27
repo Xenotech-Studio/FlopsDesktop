@@ -25,7 +25,7 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urlparse, urljoin
 from urllib.request import Request, urlopen
-from typing import Any, Callable, Dict, Generator, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Set, Tuple
 
 from ..core_version import read_core_version_string
 from ..config import (
@@ -91,6 +91,7 @@ def _build_multipart_file_to_url(
     content_type: Optional[str],
     folder: str,
 ) -> Tuple[str, bytes]:
+    """整段在内存里构造 multipart 包；保留给小载荷或内存可承受的退化路径。流式上传走 _multipart_envelope_for_file。"""
     boundary = f"----FlopsForm{uuid.uuid4().hex}"
     crlf = b"\r\n"
     parts: List[bytes] = []
@@ -110,6 +111,40 @@ def _build_multipart_file_to_url(
     parts.append(file_bytes)
     parts.append(crlf + f"--{boundary}--\r\n".encode("ascii"))
     return boundary, b"".join(parts)
+
+
+def _multipart_envelope_for_file(
+    *,
+    filename: str,
+    content_type: Optional[str],
+    folder: str,
+    file_size: int,
+) -> Tuple[str, bytes, bytes, int]:
+    """
+    返回 (boundary, prologue, epilogue, total_body_len)，不读取文件本体。
+    上传时按 prologue → 边读边发文件 → epilogue 拼装，避免把整个文件先读入内存。
+    folder 顺序与 _build_multipart_file_to_url 一致：folder 在 file 之前（服务端流式解析依赖该顺序）。
+    """
+    boundary = f"----FlopsForm{uuid.uuid4().hex}"
+    crlf = b"\r\n"
+    pro: List[bytes] = []
+    if folder.strip():
+        pro.append(f"--{boundary}\r\n".encode("utf-8", errors="replace"))
+        pro.append(b'Content-Disposition: form-data; name="folder"\r\n\r\n')
+        pro.append(folder.strip().encode("utf-8", errors="replace"))
+        pro.append(crlf)
+    pro.append(f"--{boundary}\r\n".encode("utf-8", errors="replace"))
+    fn = _basename_for_upload(filename)
+    disp = (
+        f'Content-Disposition: form-data; name="file"; filename="{fn.replace(chr(34), "_")}"\r\n'
+    )
+    pro.append(disp.encode("utf-8", errors="replace"))
+    ct = (content_type or "application/octet-stream").strip() or "application/octet-stream"
+    pro.append(f"Content-Type: {ct}\r\n\r\n".encode("utf-8", errors="replace"))
+    prologue = b"".join(pro)
+    epilogue = crlf + f"--{boundary}--\r\n".encode("ascii")
+    total = len(prologue) + int(max(0, file_size)) + len(epilogue)
+    return boundary, prologue, epilogue, total
 
 
 def _filename_from_content_disposition(header: str) -> str:
@@ -285,6 +320,74 @@ def _http_post_bytes_streaming(
                     bytes_done=sent,
                     bytes_total=body_len,
                     force=(sent >= body_len),
+                )
+        resp = conn.getresponse()
+        try:
+            raw = resp.read()
+        finally:
+            resp.close()
+        return int(resp.status), raw
+    finally:
+        conn.close()
+
+
+class _UploadCancelled(Exception):
+    """should_stop 触发的内部信号，由 local_file_to_attachment_url 转换成 Cancelled 返回。"""
+
+
+def _http_post_chunks_streaming(
+    url: str,
+    chunks: Iterable[bytes],
+    content_length: int,
+    headers: Dict[str, str],
+    timeout: float,
+    progress: Optional[_AttachmentTransferProgressEmitter],
+    *,
+    upload_phase: str = "uploading",
+    should_stop: Optional[Callable[[], bool]] = None,
+) -> Tuple[int, bytes]:
+    """
+    以已知 Content-Length 的分块流上传请求体（不缓存到内存）；进度按真实已发送字节驱动。
+    chunks：任意 bytes 迭代器（外部按需 open/read 文件即可）。should_stop：定期回调，True 则中止并抛 _UploadCancelled。
+    """
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    if not host:
+        raise ValueError("URL missing host")
+    scheme = (parsed.scheme or "http").lower()
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    port = parsed.port
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    h_lower = {str(k).lower(): str(v) for k, v in headers.items()}
+    h_lower["content-length"] = str(int(content_length))
+
+    if scheme == "https":
+        ctx = ssl.create_default_context()
+        conn = HTTPSConnection(host, port, timeout=timeout, context=ctx)
+    else:
+        conn = HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.putrequest("POST", path)
+        for hk, hv in h_lower.items():
+            conn.putheader(hk.replace("_", "-") if "_" in hk else hk, hv)
+        conn.endheaders()
+        sent = 0
+        for chunk in chunks:
+            if not chunk:
+                continue
+            if should_stop is not None and should_stop():
+                raise _UploadCancelled()
+            conn.send(chunk)
+            sent += len(chunk)
+            if progress:
+                progress.emit(
+                    phase=upload_phase,
+                    bytes_done=sent,
+                    bytes_total=int(content_length),
+                    force=(sent >= int(content_length)),
                 )
         resp = conn.getresponse()
         try:
@@ -1871,7 +1974,8 @@ class RuntimeService:
         except OSError as exc:
             return {"ok": False, "success": False, "error": f"stat failed: {exc}"}
 
-        # 与后续 progress_id+SSE 双通道一致：reading 阶段就要让前端走双进度布局（否则仅扁平 phase 时 dualUpload 为 false）
+        # 与后续 progress_id+SSE 双通道一致：进入流式上传前先声明 progress_mode，
+        # 否则仅扁平 phase 时 dualUpload=false。流式后没有独立 reading 阶段，read/upload 合并到 uploading。
         if use_cos_progress_sse:
             _safe_local_tool_meta_send(
                 meta_sender,
@@ -1883,37 +1987,15 @@ class RuntimeService:
                 },
             )
 
-        if progress:
-            progress.emit(phase="reading", bytes_done=0, bytes_total=total_sz, force=True)
-        data = bytearray()
-        read_block = 256 * 1024
-        try:
-            with target_path.open("rb") as f:
-                while True:
-                    if self._f2u_tool_cancelled(eff_task_id):
-                        self._discard_f2u_task_id(eff_task_id)
-                        return {"ok": False, "success": False, "error": "Cancelled"}
-                    chunk = f.read(read_block)
-                    if not chunk:
-                        break
-                    data.extend(chunk)
-                    if progress:
-                        progress.emit(phase="reading", bytes_done=len(data), bytes_total=total_sz)
-        except OSError as exc:
-            return {"ok": False, "success": False, "error": f"Failed to read file: {exc}"}
-        if progress:
-            progress.emit(phase="reading", bytes_done=len(data), bytes_total=total_sz, force=True)
-
-        data_b = bytes(data)
         safe_name = _basename_for_upload(target_path.name)
         mime_guess, _enc = mimetypes.guess_type(safe_name)
         content_type = mime_guess or "application/octet-stream"
 
-        boundary, body = _build_multipart_file_to_url(
-            file_bytes=data_b,
+        boundary, prologue, epilogue, total_body_len = _multipart_envelope_for_file(
             filename=safe_name,
             content_type=content_type,
             folder=folder,
+            file_size=total_sz,
         )
         base = (session.server_base_url or "").strip().rstrip("/")
         if not base:
@@ -1922,8 +2004,8 @@ class RuntimeService:
         # 仅非 SSE 路径下用「客户端 send 字节」按 multipart→file 比例合成 server_receive；
         # SSE 路径（use_cos_progress_sse）由服务端 Redis 写入的真实字节做权威源——若两条都在写
         # attachment_transfer.server_receive，TCP 缓冲态 vs 服务端实收会互相覆盖，进度条来回跳。
-        if progress and len(body) > 0 and not use_cos_progress_sse:
-            progress.set_f2u_multipart_to_file(len(data_b), len(body))
+        if progress and total_body_len > 0 and not use_cos_progress_sse:
+            progress.set_f2u_multipart_to_file(total_sz, total_body_len)
         headers = {
             "Content-Type": f"multipart/form-data; boundary={boundary}",
             "User-Agent": "FlopsExecutor/1.0",
@@ -1932,6 +2014,24 @@ class RuntimeService:
             headers["Authorization"] = f"Bearer {tok}"
         upload_timeout = float(int(payload.get("timeout_seconds") or 7200))
         upload_timeout = max(60.0, min(upload_timeout, float(_TOOL_TIMEOUT_CAP_SEC)))
+
+        read_block = 256 * 1024
+
+        def _build_chunks_iter(should_stop: Callable[[], bool]) -> Generator[bytes, None, None]:
+            """边读边发：prologue → 文件分块（每 256KB） → epilogue。should_stop True 时直接 return（外层 helper 抛 _UploadCancelled）。"""
+            yield prologue
+            try:
+                with target_path.open("rb") as f:
+                    while True:
+                        if should_stop():
+                            return
+                        chunk = f.read(read_block)
+                        if not chunk:
+                            break
+                        yield chunk
+            except OSError as exc:  # 内层 IO 异常向上传播，由 helper 关闭连接
+                raise RuntimeError(f"Failed to read file: {exc}") from exc
+            yield epilogue
 
         if use_cos_progress_sse:
             progress_id = str(uuid.uuid4())
@@ -1942,17 +2042,19 @@ class RuntimeService:
             def _do_post() -> None:
                 try:
                     qparams = {"progress_id": progress_id}
-                    # 须为「文件」字节数，与服务端 UploadFile 累计一致；非整段 multipart body 长度
-                    if len(data_b) > 0:
-                        qparams["expected_bytes"] = str(len(data_b))
+                    # 「文件」字节数，与服务端 server_receive 一致；非整段 multipart body
+                    if total_sz > 0:
+                        qparams["expected_bytes"] = str(total_sz)
                     url_api = f"{url_api_base}?{urlencode(qparams)}"
-                    st, rb = _http_post_bytes_streaming(
+                    st, rb = _http_post_chunks_streaming(
                         url_api,
-                        body,
+                        _build_chunks_iter(lambda: stop_event.is_set() or self._f2u_tool_cancelled(eff_task_id)),
+                        total_body_len,
                         headers,
                         upload_timeout,
                         progress,
                         upload_phase="uploading",
+                        should_stop=lambda: stop_event.is_set() or self._f2u_tool_cancelled(eff_task_id),
                     )
                     post_result["status"] = int(st)
                     post_result["raw"] = rb
@@ -1970,7 +2072,7 @@ class RuntimeService:
                 progress.emit(
                     phase="uploading",
                     bytes_done=0,
-                    bytes_total=len(body),
+                    bytes_total=total_body_len,
                     force=True,
                 )
             t_sse = threading.Thread(
@@ -1991,23 +2093,32 @@ class RuntimeService:
                 self._discard_f2u_task_id(eff_task_id)
                 return {"ok": False, "success": False, "error": "Cancelled"}
             if post_exc:
-                return {"ok": False, "success": False, "error": f"Upload failed: {post_exc[0]}"}
+                exc0 = post_exc[0]
+                if isinstance(exc0, _UploadCancelled):
+                    self._discard_f2u_task_id(eff_task_id)
+                    return {"ok": False, "success": False, "error": "Cancelled"}
+                return {"ok": False, "success": False, "error": f"Upload failed: {exc0}"}
             status = int(post_result.get("status") or 0)
             raw_b = post_result.get("raw") or b""
             raw = raw_b.decode("utf-8", errors="replace") if isinstance(raw_b, (bytes, bytearray)) else str(raw_b)
         else:
             if progress:
-                progress.emit(phase="uploading", bytes_done=0, bytes_total=len(body), force=True)
+                progress.emit(phase="uploading", bytes_done=0, bytes_total=total_body_len, force=True)
             try:
-                status, raw_b = _http_post_bytes_streaming(
+                status, raw_b = _http_post_chunks_streaming(
                     url_api_base,
-                    body,
+                    _build_chunks_iter(lambda: self._f2u_tool_cancelled(eff_task_id)),
+                    total_body_len,
                     headers,
                     upload_timeout,
                     progress,
                     upload_phase="uploading",
+                    should_stop=lambda: self._f2u_tool_cancelled(eff_task_id),
                 )
                 raw = raw_b.decode("utf-8", errors="replace")
+            except _UploadCancelled:
+                self._discard_f2u_task_id(eff_task_id)
+                return {"ok": False, "success": False, "error": "Cancelled"}
             except Exception as exc:
                 return {"ok": False, "success": False, "error": f"Upload failed: {exc}"}
 
@@ -2018,7 +2129,7 @@ class RuntimeService:
                 "error": f"Upload failed HTTP {status}: {raw[:2000] if raw else ''}",
             }
         if progress:
-            progress.emit(phase="done", bytes_done=len(body), bytes_total=len(body), force=True)
+            progress.emit(phase="done", bytes_done=total_body_len, bytes_total=total_body_len, force=True)
 
         try:
             parsed = json.loads(raw) if raw.strip() else {}
@@ -2029,7 +2140,7 @@ class RuntimeService:
             return {"ok": False, "success": False, "error": "file_to_url returned no url"}
 
         self._discard_f2u_task_id(eff_task_id)
-        fb = int(len(data_b))
+        fb = int(total_sz)
         # 最终 tool_result / 会话落库仅有执行端 return 体；stream_meta 的进度在 chunk 里，不合并进 persist 的 content。
         # 此处写入与 SSE 结束时一致的双通道快照，便于排查与展示「完整上传」态。
         return {
