@@ -1,0 +1,626 @@
+import { Fragment, useMemo, forwardRef, useImperativeHandle } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
+import { defaultRangeExtractor } from '@tanstack/virtual-core';
+import { MarkdownContent, ContextCompressDivider, UserMessageBubbleRow } from '../flops-chat-ui';
+import { formatUsageHoverDetail, formatUsageTiny } from '../utils/formatUsage.js';
+
+/**
+ * 与 resolveContextCompressDividerPlacement 结果对应，在 virtualRows 里找到要滚到的那一行（含分界的行）。
+ * @param {Array<{ k: string, i?: number, noReplyJ?: number }>} virtualRows
+ * @param {object | null} placement
+ * @returns {number} 下标，找不到为 -1
+ */
+export function getVirtualRowIndexForContextPlacement(virtualRows, placement) {
+  if (!placement || !Array.isArray(virtualRows) || virtualRows.length === 0) {
+    return -1;
+  }
+  if (placement.kind === 'beforeIndex') {
+    for (let j = 0; j < virtualRows.length; j += 1) {
+      if (virtualRows[j].k === 'cc-before') {
+        return j;
+      }
+    }
+    return -1;
+  }
+  if (placement.kind === 'afterLastVisible') {
+    for (let j = 0; j < virtualRows.length; j += 1) {
+      if (virtualRows[j].k === 'cc-after') {
+        return j;
+      }
+    }
+    return -1;
+  }
+  if (placement.kind === 'insideAssistantBlocks') {
+    const ai = placement.assistantMessageIndex;
+    if (typeof ai !== 'number' || !Number.isFinite(ai)) {
+      return -1;
+    }
+    for (let j = 0; j < virtualRows.length; j += 1) {
+      const r = virtualRows[j];
+      if (r.k === 'asst' && r.i === ai) {
+        return j;
+      }
+    }
+    return -1;
+  }
+  return -1;
+}
+
+/**
+ * 长对话时仅挂载视口附近消息行，滚动父为 .chat-messages（getScrollElement）。
+ * 行模型与「逻辑气泡」一一对应：before/after 压缩分界、user、assistant、无回复、独立流式气泡等。
+ * ref.scrollToEnd()：用 virtualizer.scrollToIndex(last, end)，与 getMaxScrollOffset 对齐，避免只设 scrollTop 时停在「最后一行中间」。
+ */
+const VirtualMessageList = forwardRef(function VirtualMessageList(
+  {
+  chatMessagesScrollRef,
+  messages,
+  conversation,
+  conversationId,
+  conversationFetchLoading,
+  lastAssistantMessageIndex,
+  contextCompressPlacement,
+  modelConfigSnapshot,
+  usageByAssistantIdx,
+  showTokenUsageInChat,
+  usageCurrencyDisplay,
+  onActivateCowriterFromDoc,
+  requestRegenerate,
+  requestContinueAgent,
+  loading,
+  streaming,
+  streamingFromResume,
+  currentAssistantBlocks,
+  streamBlocks,
+  streamStatusLabel,
+  assistantBubbleName,
+  editingUserAfterIndex,
+  setEditingUserAfterIndex,
+  mergeStreamIntoLastAssistant,
+  canContinueAgentTail,
+  renderBlock,
+  /** 桌面：error 角色消息渲染；不传则忽略 error 行 */
+  renderErrorRow,
+  /** 桌面：用户消息重新生成按钮额外禁用条件 */
+  userMessageRegenDisabled,
+  },
+  ref,
+) {
+  const userCountBefore = useMemo(() => {
+    const n = messages.length;
+    const acc = new Array(n + 1);
+    acc[0] = 0;
+    for (let i = 0; i < n; i += 1) {
+      acc[i + 1] = acc[i] + (messages[i]?.role === 'user' ? 1 : 0);
+    }
+    return acc;
+  }, [messages]);
+
+  const virtualRows = useMemo(() => {
+    if (conversationFetchLoading) return [];
+    const rows = [];
+    const ccPl = contextCompressPlacement;
+    const n = messages.length;
+    for (let idx = 0; idx < n; idx += 1) {
+      if (ccPl?.kind === 'beforeIndex' && idx === ccPl.insertBeforeIndex) {
+        rows.push({ k: 'cc-before' });
+      }
+      const msg = messages[idx];
+      if (msg?.role === 'user') {
+        rows.push({ k: 'user', i: idx });
+      } else if (msg?.role === 'assistant') {
+        rows.push({ k: 'asst', i: idx });
+      } else if (msg?.role === 'error' && typeof renderErrorRow === 'function') {
+        rows.push({ k: 'error', i: idx });
+      }
+    }
+    if (ccPl?.kind === 'afterLastVisible' && n > 0) {
+      rows.push({ k: 'cc-after' });
+    }
+    const showNo = n > 0 && !loading && !streaming && messages[n - 1]?.role === 'user';
+    if (showNo) {
+      const noReplyJ = userCountBefore[n] - 1;
+      if (noReplyJ >= 0) {
+        rows.push({ k: 'no-reply', noReplyJ });
+      }
+    }
+    if (streaming && !mergeStreamIntoLastAssistant) {
+      rows.push({ k: 'stream' });
+    }
+    return rows;
+  }, [
+    messages,
+    contextCompressPlacement,
+    conversationFetchLoading,
+    loading,
+    streaming,
+    mergeStreamIntoLastAssistant,
+    userCountBefore,
+    renderErrorRow,
+  ]);
+
+  /** 流式并到最后一条 assistant 时，该气泡内带 continue 区，必须始终挂载（即使用户上滚到更早消息） */
+  const pinnedAsstRowIndex = useMemo(() => {
+    if (!mergeStreamIntoLastAssistant || !streaming) return -1;
+    for (let i = 0; i < virtualRows.length; i += 1) {
+      const r = virtualRows[i];
+      if (r.k === 'asst' && r.i === lastAssistantMessageIndex) {
+        return i;
+      }
+    }
+    return -1;
+  }, [virtualRows, mergeStreamIntoLastAssistant, streaming, lastAssistantMessageIndex]);
+
+  const virtualizer = useVirtualizer({
+    count: virtualRows.length,
+    getScrollElement: () => (chatMessagesScrollRef ? chatMessagesScrollRef.current : null),
+    estimateSize: () => 140,
+    overscan: 6,
+    /** 与 .chat-messages-inner 底缝、底部锚点协调 */
+    scrollPaddingEnd: 8,
+    rangeExtractor: (range) => {
+      const base = defaultRangeExtractor(range);
+      if (pinnedAsstRowIndex < 0) return base;
+      if (base.includes(pinnedAsstRowIndex)) return base;
+      return [...base, pinnedAsstRowIndex].sort((a, b) => a - b);
+    },
+    getItemKey: (index) => {
+      const r = virtualRows[index];
+      if (!r) return `row-${String(index)}`;
+      if (r.k === 'user' || r.k === 'asst') {
+        return `${r.k}-${r.i}`;
+      }
+      if (r.k === 'no-reply') {
+        return `no-reply-${r.noReplyJ}`;
+      }
+      return r.k;
+    },
+  });
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      scrollToEnd: () => {
+        const n = virtualRows.length;
+        if (n === 0) return;
+        const lastIdx = n - 1;
+        const run = () => {
+          virtualizer.scrollToIndex(lastIdx, { align: 'end', behavior: 'auto' });
+        };
+        run();
+        requestAnimationFrame(() => {
+          run();
+          requestAnimationFrame(run);
+        });
+      },
+      /**
+       * 先滚到含「摘要分界」的虚拟行（挂载 DOM），再交外层用 querySelector 做垂直微调。
+       * @param {object | null} placement
+       * @param {() => void} [onRowVisible]
+       */
+      scrollToContextCompressAnchor: (placement, onRowVisible) => {
+        const rowIdx = getVirtualRowIndexForContextPlacement(virtualRows, placement);
+        if (rowIdx < 0) {
+          if (typeof onRowVisible === 'function') {
+            onRowVisible();
+          }
+          return;
+        }
+        virtualizer.scrollToIndex(rowIdx, { align: 'center', behavior: 'auto' });
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            if (typeof onRowVisible === 'function') {
+              onRowVisible();
+            }
+          });
+        });
+      },
+    }),
+    [virtualizer, virtualRows],
+  );
+
+  function renderUserAtIdx(idx) {
+    const msg = messages[idx];
+    if (!msg || msg.role !== 'user') return null;
+    const afterUserIndex = userCountBefore[idx + 1] - 1;
+    return (
+      <UserMessageBubbleRow
+        content={msg.content}
+        metadata={msg.metadata}
+        afterUserIndex={afterUserIndex}
+        requestRegenerate={requestRegenerate}
+        regenDisabled={
+          !conversationId ||
+          conversationFetchLoading ||
+          (loading && !streaming) ||
+          !!userMessageRegenDisabled
+        }
+        editingActive={editingUserAfterIndex === afterUserIndex}
+        onRequestEdit={() => setEditingUserAfterIndex(afterUserIndex)}
+        onDismissEdit={() => setEditingUserAfterIndex(null)}
+      />
+    );
+  }
+
+  function renderAssistantAtIdx(idx) {
+    const msg = messages[idx];
+    if (!msg || msg.role !== 'assistant') return null;
+    const isLastAssistantInThread = idx === lastAssistantMessageIndex;
+    const afterUserIndex = userCountBefore[idx] - 1;
+    const regenDisabled = !conversationId || loading || streaming || conversationFetchLoading;
+    const onRegenerateForThis = afterUserIndex >= 0 ? () => requestRegenerate(afterUserIndex) : undefined;
+    const canRegenerate = afterUserIndex >= 0;
+    let lastTextBlockIdx = -1;
+    if (msg.blocks && msg.blocks.length > 0) {
+      msg.blocks.forEach((b, i) => {
+        if (b.type === 'text') lastTextBlockIdx = i;
+      });
+    }
+    const segmentTiny =
+      showTokenUsageInChat && usageByAssistantIdx[idx]
+        ? formatUsageTiny(usageByAssistantIdx[idx], { currencyMode: usageCurrencyDisplay })
+        : '';
+    const segmentUsageHoverBase =
+      showTokenUsageInChat && usageByAssistantIdx[idx]
+        ? formatUsageHoverDetail(usageByAssistantIdx[idx], {
+            currencyMode: usageCurrencyDisplay,
+            modelPriceReference: modelConfigSnapshot.model_price_reference,
+            selectedModelId: modelConfigSnapshot.selected_model,
+            scope: 'segment',
+          })
+        : '';
+    const ccPl = contextCompressPlacement;
+    const ccInside = ccPl?.kind === 'insideAssistantBlocks' && ccPl.assistantMessageIndex === idx;
+    const ccBlockInsert =
+      ccInside && Array.isArray(msg.blocks) && msg.blocks.length > 0
+        ? Math.min(ccPl.insertBeforeBlockIndex, msg.blocks.length)
+        : -1;
+    const pinContinueStream = mergeStreamIntoLastAssistant && isLastAssistantInThread;
+    const hideStreamToolbar = pinContinueStream;
+
+    return (
+      <div className="assistant-bubble-wrap">
+        <div className="bubble assistant-bubble">
+          <span className="bubble-role">{assistantBubbleName}</span>
+          {msg.blocks && msg.blocks.length > 0 ? (
+            <>
+              <div className="tool-cards-wrap">
+                {msg.blocks.map((block, blockIdx) => {
+                  const showContinueAgentHere = isLastAssistantInThread && canContinueAgentTail;
+                  const regenOpts =
+                    block.type === 'text' && blockIdx === lastTextBlockIdx
+                      ? {
+                          onRegenerate: onRegenerateForThis,
+                          disabled: regenDisabled,
+                          showCopyButton: !hideStreamToolbar,
+                          showRegenerateButton: canRegenerate && !hideStreamToolbar,
+                          showContinueAgentButton: showContinueAgentHere && !hideStreamToolbar,
+                          onContinueAgent:
+                            showContinueAgentHere && typeof requestContinueAgent === 'function'
+                              ? requestContinueAgent
+                              : undefined,
+                          continueAgentDisabled: regenDisabled,
+                        }
+                      : null;
+                  const usageHintForBlock =
+                    block.type === 'text' &&
+                    blockIdx === lastTextBlockIdx &&
+                    isLastAssistantInThread &&
+                    !hideStreamToolbar
+                      ? segmentTiny || undefined
+                      : undefined;
+                  const usageHoverForBlock =
+                    block.type === 'text' &&
+                    blockIdx === lastTextBlockIdx &&
+                    isLastAssistantInThread &&
+                    !hideStreamToolbar
+                      ? segmentUsageHoverBase || undefined
+                      : undefined;
+                  return (
+                    <Fragment key={`msg-${idx}-blkwrap-${blockIdx}`}>
+                      {ccInside && ccBlockInsert === blockIdx && blockIdx < msg.blocks.length ? (
+                        <ContextCompressDivider
+                          activeSummary={ccPl.activeSummary}
+                          rawMessages={conversation?.messages}
+                        />
+                      ) : null}
+                      {renderBlock(
+                        block,
+                        blockIdx,
+                        `msg-${idx}`,
+                        regenOpts,
+                        usageHintForBlock,
+                        usageHoverForBlock,
+                        null,
+                        null,
+                        null,
+                        onActivateCowriterFromDoc,
+                        pinContinueStream && block.type === 'text' ? false : undefined,
+                      )}
+                    </Fragment>
+                  );
+                })}
+                {ccInside && ccBlockInsert >= msg.blocks.length ? (
+                  <ContextCompressDivider
+                    activeSummary={ccPl.activeSummary}
+                    rawMessages={conversation?.messages}
+                  />
+                ) : null}
+              </div>
+              {lastTextBlockIdx < 0 &&
+              canRegenerate &&
+              onRegenerateForThis &&
+              !pinContinueStream &&
+              !(showTokenUsageInChat && isLastAssistantInThread && segmentTiny) ? (
+                <div className="markdown-content-toolbar markdown-content-toolbar-end">
+                  <button
+                    type="button"
+                    className="markdown-regenerate-btn"
+                    onClick={onRegenerateForThis}
+                    disabled={regenDisabled}
+                    title="重新回答"
+                    aria-label="重新回答"
+                  >
+                    <svg
+                      width="16"
+                      height="16"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                      <path d="M3 3v5h5" />
+                    </svg>
+                  </button>
+                  {isLastAssistantInThread &&
+                  canContinueAgentTail &&
+                  typeof requestContinueAgent === 'function' ? (
+                    <button
+                      type="button"
+                      className="markdown-continue-agent-btn"
+                      onClick={requestContinueAgent}
+                      disabled={regenDisabled}
+                      title="继续生成"
+                      aria-label="继续生成"
+                    >
+                      <svg
+                        width="16"
+                        height="16"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M6 5l6 6 6-6" />
+                        <path d="M6 13l6 6 6-6" />
+                      </svg>
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+              {showTokenUsageInChat &&
+              isLastAssistantInThread &&
+              segmentTiny &&
+              lastTextBlockIdx < 0 &&
+              !pinContinueStream ? (
+                <div className="assistant-text-block assistant-usage-toolbar-only">
+                  <MarkdownContent
+                    text=""
+                    showRegenerateButton={canRegenerate && !hideStreamToolbar}
+                    onRegenerate={onRegenerateForThis}
+                    regenerateDisabled={regenDisabled}
+                    showContinueAgentButton={!!canContinueAgentTail && !hideStreamToolbar}
+                    onContinueAgent={canContinueAgentTail ? requestContinueAgent : undefined}
+                    continueAgentDisabled={regenDisabled}
+                    usageHint={!hideStreamToolbar ? segmentTiny || undefined : undefined}
+                    usageHoverTitle={!hideStreamToolbar ? segmentUsageHoverBase || undefined : undefined}
+                  />
+                </div>
+              ) : null}
+            </>
+          ) : (
+            <>
+              {ccInside && ccPl.insertBeforeBlockIndex <= 0 ? (
+                <ContextCompressDivider
+                  activeSummary={ccPl.activeSummary}
+                  rawMessages={conversation?.messages}
+                />
+              ) : null}
+              <div className="assistant-text-block">
+                <MarkdownContent
+                  deferredMarkdown={pinContinueStream ? false : undefined}
+                  text={msg.content || ''}
+                  showCopyButton={!hideStreamToolbar}
+                  showRegenerateButton={canRegenerate && !hideStreamToolbar}
+                  onRegenerate={onRegenerateForThis}
+                  regenerateDisabled={regenDisabled}
+                  showContinueAgentButton={
+                    isLastAssistantInThread && canContinueAgentTail && !hideStreamToolbar
+                  }
+                  onContinueAgent={
+                    isLastAssistantInThread && canContinueAgentTail ? requestContinueAgent : undefined
+                  }
+                  continueAgentDisabled={regenDisabled}
+                  usageHint={isLastAssistantInThread && !hideStreamToolbar ? segmentTiny || undefined : undefined}
+                  usageHoverTitle={
+                    isLastAssistantInThread && !hideStreamToolbar ? segmentUsageHoverBase || undefined : undefined
+                  }
+                />
+              </div>
+            </>
+          )}
+          {pinContinueStream ? (
+            <div className="assistant-continue-stream" aria-live="polite">
+              {streamBlocks.length > 0 ? (
+                <div className="tool-cards-wrap">
+                  {streamBlocks.map((block, blockIdx) =>
+                    renderBlock(
+                      block,
+                      blockIdx,
+                      'stream-cont',
+                      null,
+                      undefined,
+                      undefined,
+                      null,
+                      null,
+                      null,
+                      onActivateCowriterFromDoc,
+                    ),
+                  )}
+                </div>
+              ) : (
+                <div className="assistant-text-block assistant-continue-hint">
+                  <MarkdownContent
+                    deferredMarkdown={false}
+                    text={
+                      currentAssistantBlocks
+                        .filter((b) => b.type === 'text')
+                        .map((b) => b.content)
+                        .join('')
+                        .trim() || (streamingFromResume ? 'Resuming…' : 'Thinking…')
+                    }
+                  />
+                </div>
+              )}
+            </div>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
+
+  function renderVRow(row) {
+    switch (row.k) {
+      case 'cc-before':
+        return (
+          <ContextCompressDivider
+            activeSummary={contextCompressPlacement?.activeSummary}
+            rawMessages={conversation?.messages}
+          />
+        );
+      case 'cc-after':
+        return (
+          <ContextCompressDivider
+            activeSummary={contextCompressPlacement?.activeSummary}
+            rawMessages={conversation?.messages}
+          />
+        );
+      case 'user':
+        return renderUserAtIdx(row.i);
+      case 'asst':
+        return renderAssistantAtIdx(row.i);
+      case 'error':
+        return typeof renderErrorRow === 'function' ? renderErrorRow(row.i) : null;
+      case 'no-reply': {
+        const noReplyJ = row.noReplyJ;
+        const regenDisabled = !conversationId || loading || streaming || conversationFetchLoading;
+        if (noReplyJ < 0) return null;
+        return (
+          <div className="assistant-bubble-wrap">
+            <div className="bubble assistant-bubble">
+              <span className="bubble-role">{assistantBubbleName}</span>
+              <div className="tool-cards-wrap">
+                <div className="assistant-text-block assistant-empty-reply-block">
+                  <MarkdownContent
+                    text="Flops未回复任何内容"
+                    showRegenerateButton
+                    onRegenerate={() => requestRegenerate(noReplyJ)}
+                    regenerateDisabled={regenDisabled}
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      }
+      case 'stream':
+        return (
+          <div className="assistant-bubble-wrap">
+            <div className="bubble assistant-bubble">
+              <span className="bubble-role">
+                {assistantBubbleName} ({streamStatusLabel})
+              </span>
+              {streamBlocks.length > 0 ? (
+                <div className="tool-cards-wrap">
+                  {streamBlocks.map((block, blockIdx) =>
+                    renderBlock(
+                      block,
+                      blockIdx,
+                      'stream',
+                      null,
+                      undefined,
+                      undefined,
+                      null,
+                      null,
+                      null,
+                      onActivateCowriterFromDoc,
+                    ),
+                  )}
+                </div>
+              ) : (
+                <div className="assistant-text-block">
+                  <MarkdownContent
+                    deferredMarkdown={false}
+                    text={
+                      currentAssistantBlocks
+                        .filter((b) => b.type === 'text')
+                        .map((b) => b.content)
+                        .join('')
+                        .trim() || (streamingFromResume ? 'Resuming…' : 'Thinking…')
+                    }
+                  />
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      default:
+        return null;
+    }
+  }
+
+  if (virtualRows.length === 0) {
+    return null;
+  }
+
+  return (
+    <div
+      className="chat-virtual-outer"
+      style={{
+        position: 'relative',
+        width: '100%',
+        height: virtualizer.getTotalSize(),
+      }}
+    >
+      {virtualizer.getVirtualItems().map((vi) => {
+        const gapped = vi.index < virtualRows.length - 1;
+        return (
+          <div
+            key={String(vi.key)}
+            className={gapped ? 'chat-virtual-row chat-virtual-row--gapped' : 'chat-virtual-row'}
+            data-index={vi.index}
+            ref={virtualizer.measureElement}
+            style={{
+              position: 'absolute',
+              top: 0,
+              left: 0,
+              width: '100%',
+              transform: `translateY(${vi.start}px)`,
+            }}
+          >
+            {renderVRow(virtualRows[vi.index])}
+          </div>
+        );
+      })}
+    </div>
+  );
+});
+
+export default VirtualMessageList;

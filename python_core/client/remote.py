@@ -99,13 +99,47 @@ class ClientRemote:
         )
 
     def get_conversation(
-        self, *, base_url: str, access_token: str, device_id: str, conversation_id: str
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        device_id: str,
+        conversation_id: str,
+        messages_limit: Optional[int] = None,
     ) -> Dict[str, Any]:
+        query: Optional[Dict[str, str]] = None
+        if messages_limit is not None:
+            try:
+                ml = int(messages_limit)
+                if ml > 0:
+                    query = {"messages_limit": str(ml)}
+            except (TypeError, ValueError):
+                pass
         return request_json(
             method="GET",
             base_url=base_url,
             path=f"/api/conversations/{conversation_id}",
             token=access_token,
+            query=query,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def get_conversation_messages_before(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        device_id: str,
+        conversation_id: str,
+        before_index: int,
+        limit: int,
+    ) -> Dict[str, Any]:
+        return request_json(
+            method="GET",
+            base_url=base_url,
+            path=f"/api/conversations/{conversation_id}/messages/before",
+            token=access_token,
+            query={"before_index": str(before_index), "limit": str(limit)},
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 

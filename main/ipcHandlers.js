@@ -228,11 +228,19 @@ function registerIpcHandlers(opts) {
     }
   });
   ipcMain.handle("core:chat:listConversations", async () => requestRuntimeWithAutoStart("/core/chat/conversations"));
-  ipcMain.handle("core:chat:getConversation", async (_event, conversationId) => {
+  ipcMain.handle("core:chat:getConversation", async (_event, payload) => {
+    const id =
+      typeof payload === "string"
+        ? payload
+        : String(payload?.conversationId || payload?.conversation_id || "").trim();
+    if (!id) throw new Error("conversationId is required");
+    const ml = payload && typeof payload === "object" ? payload.messagesLimit ?? payload.messages_limit : null;
+    const qs =
+      ml != null && String(ml).trim() !== ""
+        ? `?messages_limit=${encodeURIComponent(String(ml).trim())}`
+        : "";
     try {
-      return await requestRuntimeWithAutoStart(
-        `/core/chat/conversations/${encodeURIComponent(conversationId)}`,
-      );
+      return await requestRuntimeWithAutoStart(`/core/chat/conversations/${encodeURIComponent(id)}${qs}`);
     } catch (e) {
       const msg = String(e?.message || e || "").toLowerCase();
       if (msg.includes("conversation not found") || msg.includes("not found")) {
@@ -240,6 +248,17 @@ function registerIpcHandlers(opts) {
       }
       throw e;
     }
+  });
+  ipcMain.handle("core:chat:getConversationMessagesBefore", async (_event, payload) => {
+    const cid = String(payload?.conversationId || payload?.conversation_id || "").trim();
+    const before = payload?.before_index ?? payload?.beforeIndex;
+    const limit = payload?.limit ?? 200;
+    if (!cid) throw new Error("conversationId is required");
+    if (before == null) throw new Error("before_index is required");
+    const q = `?before_index=${encodeURIComponent(String(before))}&limit=${encodeURIComponent(String(limit))}`;
+    return requestRuntimeWithAutoStart(
+      `/core/chat/conversations/${encodeURIComponent(cid)}/messages/before${q}`,
+    );
   });
   ipcMain.handle("core:chat:patchCowriterLayout", async (_event, payload) => {
     const cid = String(payload?.conversation_id || "").trim();

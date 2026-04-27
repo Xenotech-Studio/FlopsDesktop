@@ -2997,12 +2997,41 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   margin-left: auto;
   margin-right: auto;
   box-sizing: border-box;
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: 8px;
-  align-content: start;
+  align-items: stretch;
+  min-width: 0;
 }
 
 .chat-area-scroll-inner > .user-bubble-wrap + .assistant-bubble-wrap {
+  margin-top: -2px;
+}
+
+.chat-load-older-hint {
+  text-align: center;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-secondary, #6b7280);
+  padding: 4px 8px 0;
+  flex-shrink: 0;
+}
+
+html[data-theme="dark"] .chat-load-older-hint {
+  color: var(--text-secondary, #9ca3af);
+}
+
+.chat-virtual-outer {
+  position: relative;
+  width: 100%;
+}
+
+.chat-virtual-row--gapped {
+  box-sizing: border-box;
+  padding-bottom: 8px;
+}
+
+.chat-area-scroll-inner .chat-virtual-row:has(.user-bubble-wrap) + .chat-virtual-row:has(.assistant-bubble-wrap) {
   margin-top: -2px;
 }
 

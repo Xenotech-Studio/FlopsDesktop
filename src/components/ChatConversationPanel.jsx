@@ -5,6 +5,7 @@ import {
   USAGE_HINT_INLINE_ELLIPSIS_CLASS,
   resolveContextCompressDividerPlacement,
   FlowDocItemMetaProvider,
+  ChatScrollRootContext,
 } from "../flops-chat-ui";
 import ChatConversationMessages from "./ChatConversationMessages.jsx";
 import ComposerContextRing from "./ComposerContextRing.jsx";
@@ -64,6 +65,56 @@ import { userMessageRegenDisabledConversationPanel } from "../utils/userMessageE
 const COWRITER_EXTERNAL_TREE_WIDTH_STORAGE_KEY = "flopsCowriterExternalTreeWidth";
 const COWRITER_EXTERNAL_TREE_DEFAULT_WIDTH_PX = 240;
 const COWRITER_EXTERNAL_TREE_OFFSET_MAX_DIFF_PX = 100;
+
+/** 与 FlopsWeb Chat.jsx 一致：首屏消息窗口与上滚分页 */
+const CHAT_MESSAGES_INITIAL_LIMIT = 400;
+const CHAT_MESSAGES_LOAD_OLDER = 200;
+
+function applyMessageWindowFromApiPayload(setter, conv) {
+  const mw = conv && conv.messages_window;
+  if (mw && typeof mw.total === "number") {
+    setter({
+      total: mw.total,
+      viewStart: mw.returned_start,
+      hasOlder: !!mw.has_older,
+    });
+  } else {
+    setter(null);
+  }
+}
+
+function conversationMessageCountForMeta(conv) {
+  const mw = conv?.messages_window;
+  if (mw && typeof mw.total === "number") return mw.total;
+  const m = conv?.messages;
+  return Array.isArray(m) ? m.length : 0;
+}
+
+/** 贴底：优先虚拟列表 scrollToEnd，否则直接滚滚动容器 */
+function snapChatThreadToEndDesktop(scrollRootRef, virtualMessageListRef) {
+  if (virtualMessageListRef?.current?.scrollToEnd) {
+    virtualMessageListRef.current.scrollToEnd();
+    return;
+  }
+  const list = scrollRootRef?.current;
+  if (!list) return;
+  const apply = () => {
+    list.scrollTop = Math.max(0, list.scrollHeight - list.clientHeight);
+  };
+  apply();
+  requestAnimationFrame(() => {
+    apply();
+    requestAnimationFrame(apply);
+  });
+}
+
+function scrollThreadIfNearBottomDesktop(scrollRootRef, behavior) {
+  const list = scrollRootRef?.current;
+  if (!list) return;
+  const threshold = 100;
+  const isNearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < threshold;
+  if (isNearBottom) list.scrollTo({ top: list.scrollHeight, behavior });
+}
 
 function isConversationNotFoundError(e) {
   const m = String(e?.message || e || "").toLowerCase();
@@ -139,14 +190,20 @@ function ChatConversationPanel({
   /** 同时仅允许一条用户消息处于编辑态：afterUserIndex，null 表示无 */
   const [editingUserAfterIndex, setEditingUserAfterIndex] = useState(null);
   const v2ResumeInFlightRef = useRef(false);
+  const [messageWindowMeta, setMessageWindowMeta] = useState(null);
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
 
   const currentStreamAbortRef = useRef(null);
   const manualStopRef = useRef(false);
   const messageTextareaRef = useRef(null);
   const chatBottomRef = useRef(null);
+  const virtualMessageListRef = useRef(null);
+  const olderScrollRestoreRef = useRef(null);
   const fileCardScrollRefs = useRef({});
   const loadedRef = useRef(false);
   const chatAreaRef = useRef(null);
+  /** 与 Web conversation.active_chat_v2_run_id 一致，供上滚 prepend 后是否 truncate 本地消息 */
+  const serverActiveChatV2RunIdRef = useRef(null);
 
   const getAuthHeaders = useCallback(() => {
     const tok = String(session?.access_token || "").trim();
@@ -822,15 +879,19 @@ function ChatConversationPanel({
     async (options = {}) => {
       if (!panelId || !coreApi || typeof coreApi.getConversation !== "function") return false;
       try {
-        const res = await coreApi.getConversation(panelId);
+        const res = await coreApi.getConversation(panelId, { messagesLimit: CHAT_MESSAGES_INITIAL_LIMIT });
         if (res && res.notFound === true) return false;
         const conv = res?.conversation;
         if (!conv) return false;
+        applyMessageWindowFromApiPayload(setMessageWindowMeta, conv);
+        const arid = conv?.active_chat_v2_run_id;
+        serverActiveChatV2RunIdRef.current =
+          typeof arid === "string" && arid.trim() ? arid.trim() : null;
         onConversationMetaUpdate?.(panelId, {
           title: conv.title || "新对话",
           updated_at: conv.updated_at || "",
           created_at: conv.created_at || "",
-          message_count: Array.isArray(conv.messages) ? conv.messages.length : 0,
+          message_count: conversationMessageCountForMeta(conv),
           bound_agent_id: conv.bound_agent_id || "",
           agent_profile: conv.agent_profile || {},
           memory_impressions: Array.isArray(conv.memory_impressions) ? conv.memory_impressions : [],
@@ -874,6 +935,75 @@ function ChatConversationPanel({
     },
     [panelId, coreApi, onConversationMetaUpdate, applyCowriterLayoutFromServerPayload],
   );
+
+  const loadOlderMessages = useCallback(async () => {
+    if (!panelId || !coreApi?.getConversationMessagesBefore) return;
+    if (loadingOlderMessages) return;
+    if (!messageWindowMeta?.hasOlder) return;
+    const vs = messageWindowMeta.viewStart;
+    if (vs == null || vs <= 0) return;
+    const curRaw = rawServerMessages;
+    if (!Array.isArray(curRaw)) return;
+
+    const scrollEl = chatAreaRef.current;
+    const prev =
+      scrollEl && scrollEl.scrollTop < 160 ? { h: scrollEl.scrollHeight, t: scrollEl.scrollTop } : null;
+
+    setLoadingOlderMessages(true);
+    try {
+      const data = await coreApi.getConversationMessagesBefore({
+        conversationId: panelId,
+        before_index: vs,
+        limit: CHAT_MESSAGES_LOAD_OLDER,
+      });
+      const older = Array.isArray(data.messages) ? data.messages : [];
+      const w = data.window;
+      if (!w || typeof w.total !== "number") return;
+
+      const combined = [...older, ...curRaw];
+      setRawServerMessages(combined);
+      let lm = rawMessagesToLocal(combined);
+      if (serverActiveChatV2RunIdRef.current) {
+        lm = truncateMessagesAfterLastUser(lm);
+      }
+      setMessages(lm);
+      setMessageWindowMeta({
+        total: w.total,
+        viewStart: w.returned_start,
+        hasOlder: !!w.has_older,
+      });
+      if (prev && scrollEl) {
+        olderScrollRestoreRef.current = { el: scrollEl, prevH: prev.h, prevT: prev.t };
+      }
+    } catch {
+      /* 上滚分页失败保持当前视窗 */
+    } finally {
+      setLoadingOlderMessages(false);
+    }
+  }, [panelId, coreApi, loadingOlderMessages, messageWindowMeta, rawServerMessages]);
+
+  useLayoutEffect(() => {
+    const r = olderScrollRestoreRef.current;
+    if (!r) return;
+    olderScrollRestoreRef.current = null;
+    const { el, prevH, prevT } = r;
+    if (!el) return;
+    const delta = el.scrollHeight - prevH;
+    el.scrollTop = prevT + delta;
+  }, [messages.length]);
+
+  useEffect(() => {
+    const el = chatAreaRef.current;
+    if (!el || !panelId) return;
+    const onScroll = () => {
+      if (el.scrollTop > 160) return;
+      if (loadingOlderMessages) return;
+      if (!messageWindowMeta?.hasOlder) return;
+      void loadOlderMessages();
+    };
+    el.addEventListener("scroll", onScroll, { passive: true });
+    return () => el.removeEventListener("scroll", onScroll);
+  }, [panelId, loadingOlderMessages, messageWindowMeta, loadOlderMessages]);
 
   const usageByAssistantIdx = useMemo(() => {
     const m = {};
@@ -934,10 +1064,6 @@ function ChatConversationPanel({
     conversationForContextCompress?.context_projection_l1,
   ]);
 
-  const scrollToContextCompressAnchor = useCallback(() => {
-    scrollChatToContextCompressCentered(chatAreaRef);
-  }, []);
-
   const contextCompressPlacement = useMemo(
     () =>
       resolveContextCompressDividerPlacement({
@@ -945,9 +1071,27 @@ function ChatConversationPanel({
         rawMessages: rawServerMessages,
         contextSummaries,
         activeContextSummaryId,
+        rawViewOffset: messageWindowMeta != null ? messageWindowMeta.viewStart : 0,
+        rawTotal:
+          messageWindowMeta != null
+            ? messageWindowMeta.total
+            : Array.isArray(rawServerMessages)
+              ? rawServerMessages.length
+              : 0,
       }),
-    [messages.length, rawServerMessages, contextSummaries, activeContextSummaryId],
+    [messages.length, rawServerMessages, contextSummaries, activeContextSummaryId, messageWindowMeta],
   );
+
+  const scrollToContextCompressAnchor = useCallback(() => {
+    const doFine = () => {
+      scrollChatToContextCompressCentered(chatAreaRef);
+    };
+    if (virtualMessageListRef.current?.scrollToContextCompressAnchor) {
+      virtualMessageListRef.current.scrollToContextCompressAnchor(contextCompressPlacement, doFine);
+      return;
+    }
+    doFine();
+  }, [contextCompressPlacement]);
 
   const streamBlocksForUi = useMemo(() => mergeDocumentBlocks(currentAssistantBlocks), [currentAssistantBlocks]);
 
@@ -1005,13 +1149,25 @@ function ChatConversationPanel({
     };
   }, [panelId, loading, onStreamingChange]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!isActive) return;
-    const frame = requestAnimationFrame(() => {
-      chatBottomRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [isActive, loading, streamingText, currentAssistantBlocks, messages.length]);
+    const root = chatAreaRef.current;
+    if (!root) return;
+    const streamingFromResumeUi = Boolean(v2ResumeRunId && loading);
+    if (bootLoading || !loading || streamingFromResumeUi) {
+      snapChatThreadToEndDesktop(chatAreaRef, virtualMessageListRef);
+      return;
+    }
+    scrollThreadIfNearBottomDesktop(chatAreaRef, "smooth");
+  }, [
+    isActive,
+    messages,
+    currentAssistantBlocks,
+    bootLoading,
+    loading,
+    v2ResumeRunId,
+    streamingText,
+  ]);
 
   useEffect(() => {
     const merged = mergeDocumentBlocks(currentAssistantBlocks);
@@ -1057,6 +1213,8 @@ function ChatConversationPanel({
     setActiveContextSummaryId(null);
     setContextSummaries([]);
     setContextProjectionL1(null);
+    setMessageWindowMeta(null);
+    serverActiveChatV2RunIdRef.current = null;
   }, [panelId]);
 
   useEffect(() => {
@@ -1072,7 +1230,7 @@ function ChatConversationPanel({
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
           if (cancelled) return;
           try {
-            const res = await coreApi.getConversation(panelId);
+            const res = await coreApi.getConversation(panelId, { messagesLimit: CHAT_MESSAGES_INITIAL_LIMIT });
             if (cancelled) return;
             if (res && res.notFound === true) {
               if (attempt + 1 < maxAttempts) {
@@ -1085,6 +1243,10 @@ function ChatConversationPanel({
               return;
             }
             const conv = res?.conversation;
+            applyMessageWindowFromApiPayload(setMessageWindowMeta, conv);
+            const aridBoot = conv?.active_chat_v2_run_id;
+            serverActiveChatV2RunIdRef.current =
+              typeof aridBoot === "string" && aridBoot.trim() ? aridBoot.trim() : null;
             const rawMessages = conv?.messages && Array.isArray(conv.messages) ? conv.messages : [];
             setRawServerMessages(rawMessages);
             setUsageStats(conv?.usage_stats ?? null);
@@ -1100,7 +1262,13 @@ function ChatConversationPanel({
                 ? conv.context_projection_l1
                 : null,
             );
-            const localMessages = rawMessagesToLocal(rawMessages);
+            let localMessages = rawMessagesToLocal(rawMessages);
+            if (
+              typeof conv?.active_chat_v2_run_id === "string" &&
+              conv.active_chat_v2_run_id.trim()
+            ) {
+              localMessages = truncateMessagesAfterLastUser(localMessages);
+            }
             setMessages(localMessages);
             if (conv?.cowriter_layout != null && typeof conv.cowriter_layout === "object") {
               const sq = Math.floor(Number(conv.cowriter_layout_seq ?? 0));
@@ -1731,13 +1899,24 @@ function ChatConversationPanel({
       <div
         className={`chat-area${conversationDeleted ? " chat-area--conversation-deleted" : ""}`}
       >
+        <ChatScrollRootContext.Provider value={chatAreaRef}>
         <div
           ref={chatAreaRef}
           className={`chat-area-scroll${conversationDeleted ? " chat-area-scroll--conversation-deleted" : ""}`}
         >
           <div className="chat-area-scroll-inner">
+            {messageWindowMeta?.hasOlder ? (
+              <div
+                className="chat-load-older-hint"
+                aria-live={loadingOlderMessages ? "polite" : "off"}
+              >
+                {loadingOlderMessages ? "加载更早消息…" : "上滚加载更早消息"}
+              </div>
+            ) : null}
             <ChatConversationMessages
               chatBottomRef={chatBottomRef}
+              chatMessagesScrollRef={chatAreaRef}
+              virtualMessageListRef={virtualMessageListRef}
               conversationDeleted={conversationDeleted}
               panelId={panelId}
               onRequestCloseTab={onRequestCloseTab}
@@ -1765,9 +1944,12 @@ function ChatConversationPanel({
               requestSafetyDecision={requestSafetyDecision}
               onActivateCowriterFromDoc={onActivateCowriterFromDoc}
               userMessageRegenDisabled={userMessageRegenDisabled}
+              streamingFromResume={Boolean(v2ResumeRunId && loading)}
+              currentAssistantBlocks={currentAssistantBlocks}
             />
           </div>
         </div>
+        </ChatScrollRootContext.Provider>
       </div>
 
       {!conversationDeleted ? (

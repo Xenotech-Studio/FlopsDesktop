@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.18",
+    "date": "2026-04-27",
+    "changes": [
+      "GET 拉取会话支持 messages_limit；新增 messages/before 供桌面端上滚分页历史消息"
+    ]
+  },
+  {
     "version": "0.1.17",
     "date": "2026-04-27",
     "changes": [

@@ -730,15 +730,31 @@ class RuntimeService:
             agents.append({"agent_id": aid, "display_name": dn})
         return {"ok": True, "agents": agents}
 
-    def get_conversation(self, conversation_id: str) -> Dict[str, Any]:
+    def get_conversation(
+        self, conversation_id: str, messages_limit: Optional[int] = None
+    ) -> Dict[str, Any]:
         session = self._load_session_or_raise()
         conversation = self.client_remote.get_conversation(
             base_url=session.server_base_url,
             access_token=session.access_token,
             device_id=session.device_id,
             conversation_id=conversation_id,
+            messages_limit=messages_limit,
         )
         return {"ok": True, "conversation": conversation}
+
+    def get_conversation_messages_before(
+        self, conversation_id: str, before_index: int, limit: int
+    ) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        return self.client_remote.get_conversation_messages_before(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            conversation_id=conversation_id,
+            before_index=before_index,
+            limit=limit,
+        )
 
     def delete_conversation(self, conversation_id: str) -> Dict[str, Any]:
         session = self._load_session_or_raise()

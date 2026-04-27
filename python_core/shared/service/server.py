@@ -64,11 +64,46 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                     _json_response(self, 200, service.list_agents())
                     return
                 if path.startswith("/core/chat/conversations/") and path != "/core/chat/conversations":
-                    conv_id = path.split("/", 4)[-1]
-                    if conv_id:
-                        _json_response(self, 200, service.get_conversation(conv_id))
-                    else:
+                    tail = path[len("/core/chat/conversations/") :]
+                    if tail.endswith("/messages/before"):
+                        conv_id = tail[: -len("/messages/before")].strip("/")
+                        if not conv_id:
+                            _json_response(self, 404, {"ok": False, "error": "Conversation id required"})
+                            return
+                        qs = urllib.parse.parse_qs(parsed_url.query or "")
+                        raw_b = (qs.get("before_index") or ["0"])[0]
+                        raw_l = (qs.get("limit") or ["200"])[0]
+                        try:
+                            before_i = int(raw_b)
+                            lim = int(raw_l)
+                        except (TypeError, ValueError):
+                            _json_response(
+                                self, 400, {"ok": False, "error": "invalid before_index or limit"}
+                            )
+                            return
+                        lim = max(1, min(lim, 2000))
+                        _json_response(
+                            self,
+                            200,
+                            service.get_conversation_messages_before(conv_id, before_i, lim),
+                        )
+                        return
+                    conv_id = tail.strip("/")
+                    if not conv_id:
                         _json_response(self, 404, {"ok": False, "error": "Conversation id required"})
+                        return
+                    ml_raw = urllib.parse.parse_qs(parsed_url.query or "").get("messages_limit")
+                    messages_limit = None
+                    if ml_raw:
+                        try:
+                            messages_limit = int((ml_raw[0] or "0").strip())
+                            if messages_limit <= 0:
+                                messages_limit = None
+                        except (TypeError, ValueError):
+                            messages_limit = None
+                    _json_response(
+                        self, 200, service.get_conversation(conv_id, messages_limit=messages_limit)
+                    )
                     return
                 if path == "/core/models/config":
                     _json_response(self, 200, service.get_model_config())

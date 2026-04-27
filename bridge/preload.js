@@ -55,7 +55,9 @@ contextBridge.exposeInMainWorld("flopsCore", {
   getOpenConversations: () => ipcRenderer.invoke("core:openConversations:get"),
   setOpenConversations: (list) => ipcRenderer.invoke("core:openConversations:set", list),
   listConversations: () => ipcRenderer.invoke("core:chat:listConversations"),
-  getConversation: (conversationId) => ipcRenderer.invoke("core:chat:getConversation", conversationId),
+  getConversation: (conversationId, options) =>
+    ipcRenderer.invoke("core:chat:getConversation", { conversationId, ...(options && typeof options === "object" ? options : {}) }),
+  getConversationMessagesBefore: (payload) => ipcRenderer.invoke("core:chat:getConversationMessagesBefore", payload),
   patchCowriterLayout: (payload) => ipcRenderer.invoke("core:chat:patchCowriterLayout", payload),
   deleteConversation: (conversationId) => ipcRenderer.invoke("core:chat:deleteConversation", conversationId),
   /** FlowDoc 工具卡片：经 Core 向远端 Flops 查询文档显示名 */
