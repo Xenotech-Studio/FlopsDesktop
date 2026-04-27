@@ -376,26 +376,35 @@ def _forward_f2u_cos_progress_sse(
                 payload = json.loads(raw_j)
             except json.JSONDecodeError:
                 continue
-            phase_raw = payload.get("phase")
-            phase = str(phase_raw).strip() if phase_raw is not None else ""
-            # 本地读盘与 POST 由执行端上报；忽略 Redis 的 preparing，避免覆盖 reading/uploading。
-            if phase == "cos_upload":
-                done = int(payload.get("bytes_done") or 0)
-                bt = payload.get("bytes_total")
-                tot: Optional[int] = None
-                if isinstance(bt, (int, float)) and not isinstance(bt, bool):
-                    tot = int(bt)
-                _safe_local_tool_meta_send(
-                    meta_sender,
-                    {
-                        "attachment_transfer": {
-                            "direction": "upload",
-                            "phase": phase,
-                            "bytes_done": done,
-                            "bytes_total": tot,
-                        }
-                    },
-                )
+            sr = payload.get("server_receive")
+            cu = payload.get("cos_upload")
+            if isinstance(sr, dict) or isinstance(cu, dict):
+                att: Dict[str, Any] = {"direction": "upload"}
+                if isinstance(sr, dict):
+                    att["server_receive"] = sr
+                if isinstance(cu, dict):
+                    att["cos_upload"] = cu
+                _safe_local_tool_meta_send(meta_sender, {"attachment_transfer": att})
+            else:
+                phase_raw = payload.get("phase")
+                phase = str(phase_raw).strip() if phase_raw is not None else ""
+                if phase == "cos_upload":
+                    done = int(payload.get("bytes_done") or 0)
+                    bt = payload.get("bytes_total")
+                    tot: Optional[int] = None
+                    if isinstance(bt, (int, float)) and not isinstance(bt, bool):
+                        tot = int(bt)
+                    _safe_local_tool_meta_send(
+                        meta_sender,
+                        {
+                            "attachment_transfer": {
+                                "direction": "upload",
+                                "phase": phase,
+                                "bytes_done": done,
+                                "bytes_total": tot,
+                            }
+                        },
+                    )
             if payload.get("done") is True:
                 break
     except Exception:
