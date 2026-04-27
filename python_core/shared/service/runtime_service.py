@@ -23,7 +23,7 @@ from http.client import HTTPConnection, HTTPSConnection
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, unquote, urlencode, urlparse
+from urllib.parse import quote, unquote, urlencode, urlparse, urljoin
 from urllib.request import Request, urlopen
 from typing import Any, Callable, Dict, Generator, List, Optional, Set, Tuple
 
@@ -186,6 +186,12 @@ class _AttachmentTransferProgressEmitter:
         self._last_mono = 0.0
         self._last_done = -1
         self._last_phase = ""
+        # (文件字节数, multipart body 总字节)；uploading 时附带 server_receive，与 Redis/SSE 标尺一致
+        self._f2u_multipart_to_file: Optional[Tuple[int, int]] = None
+
+    def set_f2u_multipart_to_file(self, file_total: int, multipart_body_total: int) -> None:
+        if file_total > 0 and multipart_body_total > 0:
+            self._f2u_multipart_to_file = (int(file_total), int(multipart_body_total))
 
     def emit(
         self,
@@ -208,17 +214,27 @@ class _AttachmentTransferProgressEmitter:
                     return
         self._last_mono = now
         self._last_done = done
-        _safe_local_tool_meta_send(
-            self._meta_sender,
-            {
-                "attachment_transfer": {
-                    "direction": self._direction,
-                    "phase": phase,
-                    "bytes_done": done,
-                    "bytes_total": tot,
+        att: Dict[str, Any] = {
+            "direction": self._direction,
+            "phase": phase,
+            "bytes_done": done,
+            "bytes_total": tot,
+        }
+        if (
+            phase == "uploading"
+            and self._f2u_multipart_to_file is not None
+            and tot is not None
+            and int(tot) > 0
+        ):
+            ft, btot = self._f2u_multipart_to_file
+            if ft > 0 and btot > 0:
+                file_done = min(ft, int(round(done * ft / btot)))
+                att["server_receive"] = {
+                    "bytes_done": file_done,
+                    "bytes_total": ft,
+                    "done": False,
                 }
-            },
-        )
+        _safe_local_tool_meta_send(self._meta_sender, {"attachment_transfer": att})
 
 
 def _http_post_bytes_streaming(
@@ -287,16 +303,18 @@ def _forward_f2u_cos_progress_sse(
     meta_sender: Any,
     should_stop: Callable[[], bool],
 ) -> None:
-    """订阅 GET /api/file_to_url/progress：转发 cos_upload；遇 404 等重试；should_stop 含用户取消。"""
+    """订阅 GET …/api/file_to_url/progress：转发 cos_upload；遇 404 等重试；should_stop 含用户取消。"""
     conn: Optional[http.client.HTTPConnection] = None
     try:
-        p = urlparse((base_url or "").strip())
-        host = (p.hostname or "").strip()
+        root = (base_url or "").strip().rstrip("/") + "/"
+        full = urljoin(root, f"api/file_to_url/progress?progress_id={quote(progress_id, safe='')}")
+        pu = urlparse(full)
+        host = (pu.hostname or "").strip()
         if not host:
             return
-        use_ssl = (p.scheme or "http").lower() == "https"
-        port = int(p.port) if p.port else (443 if use_ssl else 80)
-        path = f"/api/file_to_url/progress?progress_id={quote(progress_id, safe='')}"
+        use_ssl = (pu.scheme or "http").lower() == "https"
+        port = int(pu.port) if pu.port else (443 if use_ssl else 80)
+        path_q = (pu.path or "/") + (("?" + pu.query) if pu.query else "")
         headers = {
             "Authorization": f"Bearer {access_token}",
             "Accept": "text/event-stream",
@@ -320,7 +338,7 @@ def _forward_f2u_cos_progress_sse(
                     )
                 else:
                     conn = http.client.HTTPConnection(host, port, timeout=300)
-                conn.request("GET", path, headers=headers)
+                conn.request("GET", path_q, headers=headers)
                 resp = conn.getresponse()
                 status = int(resp.status)
                 if status == 200:
@@ -348,12 +366,9 @@ def _forward_f2u_cos_progress_sse(
             time.sleep(0.1)
         if conn is None or resp is None or int(resp.status) != 200:
             return
-        try:
-            sock = getattr(conn, "sock", None)
-            if sock is not None:
-                sock.settimeout(2.0)
-        except Exception:
-            pass
+        # 勿对 SSE 设短读超时：服务端可能数秒内 JSON 未变（极少见），2s 超时只会徒增空转读重试。
+        # 服务端每帧带 _sse_tick 以穿透代理缓冲；此处按 sr/cu/done 去重再发 WS，避免同值刷屏。
+        last_prog_sig: Optional[str] = None
         while not should_stop():
             try:
                 line = resp.fp.readline()
@@ -379,7 +394,21 @@ def _forward_f2u_cos_progress_sse(
             sr = payload.get("server_receive")
             cu = payload.get("cos_upload")
             if isinstance(sr, dict) or isinstance(cu, dict):
-                att: Dict[str, Any] = {"direction": "upload"}
+                sig = json.dumps(
+                    {"sr": sr, "cu": cu, "done": bool(payload.get("done"))},
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+                if sig == last_prog_sig:
+                    if payload.get("done") is True:
+                        break
+                    continue
+                last_prog_sig = sig
+                att: Dict[str, Any] = {
+                    "direction": "upload",
+                    "progress_mode": "dual",
+                    "phase": "done" if payload.get("done") is True else "uploading",
+                }
                 if isinstance(sr, dict):
                     att["server_receive"] = sr
                 if isinstance(cu, dict):
@@ -1842,6 +1871,18 @@ class RuntimeService:
         except OSError as exc:
             return {"ok": False, "success": False, "error": f"stat failed: {exc}"}
 
+        # 与后续 progress_id+SSE 双通道一致：reading 阶段就要让前端走双进度布局（否则仅扁平 phase 时 dualUpload 为 false）
+        if use_cos_progress_sse:
+            _safe_local_tool_meta_send(
+                meta_sender,
+                {
+                    "attachment_transfer": {
+                        "direction": "upload",
+                        "progress_mode": "dual",
+                    }
+                },
+            )
+
         if progress:
             progress.emit(phase="reading", bytes_done=0, bytes_total=total_sz, force=True)
         data = bytearray()
@@ -1877,7 +1918,12 @@ class RuntimeService:
         base = (session.server_base_url or "").strip().rstrip("/")
         if not base:
             return {"ok": False, "success": False, "error": "server_base_url is not configured"}
-        url_api_base = f"{base}/api/file_to_url"
+        url_api_base = urljoin(base + "/", "api/file_to_url")
+        # 仅非 SSE 路径下用「客户端 send 字节」按 multipart→file 比例合成 server_receive；
+        # SSE 路径（use_cos_progress_sse）由服务端 Redis 写入的真实字节做权威源——若两条都在写
+        # attachment_transfer.server_receive，TCP 缓冲态 vs 服务端实收会互相覆盖，进度条来回跳。
+        if progress and len(body) > 0 and not use_cos_progress_sse:
+            progress.set_f2u_multipart_to_file(len(data_b), len(body))
         headers = {
             "Content-Type": f"multipart/form-data; boundary={boundary}",
             "User-Agent": "FlopsExecutor/1.0",
@@ -1895,7 +1941,11 @@ class RuntimeService:
 
             def _do_post() -> None:
                 try:
-                    url_api = f"{url_api_base}?{urlencode({'progress_id': progress_id})}"
+                    qparams = {"progress_id": progress_id}
+                    # 须为「文件」字节数，与服务端 UploadFile 累计一致；非整段 multipart body 长度
+                    if len(data_b) > 0:
+                        qparams["expected_bytes"] = str(len(data_b))
+                    url_api = f"{url_api_base}?{urlencode(qparams)}"
                     st, rb = _http_post_bytes_streaming(
                         url_api,
                         body,
@@ -1979,14 +2029,31 @@ class RuntimeService:
             return {"ok": False, "success": False, "error": "file_to_url returned no url"}
 
         self._discard_f2u_task_id(eff_task_id)
+        fb = int(len(data_b))
+        # 最终 tool_result / 会话落库仅有执行端 return 体；stream_meta 的进度在 chunk 里，不合并进 persist 的 content。
+        # 此处写入与 SSE 结束时一致的双通道快照，便于排查与展示「完整上传」态。
         return {
             "ok": True,
             "success": True,
             "url": out_url,
             "filename": safe_name,
             "mime_type": content_type,
-            "size_bytes": len(data_b),
+            "size_bytes": fb,
             "path": str(target_path),
+            "attachment_transfer": {
+                "direction": "upload",
+                "progress_mode": "dual",
+                "server_receive": {
+                    "bytes_done": fb,
+                    "bytes_total": fb,
+                    "done": True,
+                },
+                "cos_upload": {
+                    "bytes_done": fb,
+                    "bytes_total": fb,
+                    "done": True,
+                },
+            },
         }
 
     def local_url_to_workspace_file(

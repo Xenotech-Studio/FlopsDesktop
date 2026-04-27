@@ -6,7 +6,10 @@ import { withTimeout, streamChatMessage } from "./lib/streamChat.js";
 import { DEFAULT_SERVER_URL, LAST_LAUNCHED_VERSION_KEY } from "./constants.js";
 import { normalizeUsageCurrencyMode } from "./constants/pricingDisplay.js";
 import { compareVersions } from "./utils/version.js";
-import { mergeToolResultChunk } from "./flops-chat-ui/utils/toolResultPatch.js";
+import {
+  mergeToolResultChunk,
+  mergeFinalToolResultPreserveAttachmentTransfer,
+} from "./flops-chat-ui/utils/toolResultPatch.js";
 import { mergeToolBlockResultForSafetyEvent } from "./lib/mergeToolBlockResultForSafetyEvent.js";
 import LoginForm from "./components/LoginForm.jsx";
 import FloatBallOverlay from "./components/FloatBallOverlay.jsx";
@@ -1172,7 +1175,11 @@ function App() {
             item.status !== "completed"
           ) {
             updated = true;
-            return { ...item, ...patch };
+            const mergedPatch = { ...patch };
+            if (patch.status === "completed" && patch.result !== undefined) {
+              mergedPatch.result = mergeFinalToolResultPreserveAttachmentTransfer(item.result, patch.result);
+            }
+            return { ...item, ...mergedPatch };
           }
           return item;
         });
@@ -1393,7 +1400,12 @@ function App() {
               if (typeof eventPayload.index === "number") {
                 const i = findLastToolBlockByIndex(eventPayload.index);
                 if (i >= 0) {
-                  localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: "completed", result: eventPayload.result };
+                  const prevR = localAssistantBlocks[i].result;
+                  localAssistantBlocks[i] = {
+                    ...localAssistantBlocks[i],
+                    status: "completed",
+                    result: mergeFinalToolResultPreserveAttachmentTransfer(prevR, eventPayload.result),
+                  };
                   syncBlocks();
                 }
               } else {
@@ -1568,7 +1580,11 @@ function App() {
             item.status !== "completed"
           ) {
             updated = true;
-            return { ...item, ...patch };
+            const mergedPatch = { ...patch };
+            if (patch.status === "completed" && patch.result !== undefined) {
+              mergedPatch.result = mergeFinalToolResultPreserveAttachmentTransfer(item.result, patch.result);
+            }
+            return { ...item, ...mergedPatch };
           }
           return item;
         });
@@ -1749,7 +1765,12 @@ function App() {
               if (typeof eventPayload.index === "number") {
                 const i = findLastToolBlockByIndex(eventPayload.index);
                 if (i >= 0) {
-                  localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: "completed", result: eventPayload.result };
+                  const prevR = localAssistantBlocks[i].result;
+                  localAssistantBlocks[i] = {
+                    ...localAssistantBlocks[i],
+                    status: "completed",
+                    result: mergeFinalToolResultPreserveAttachmentTransfer(prevR, eventPayload.result),
+                  };
                   syncBlocks();
                 }
               } else {

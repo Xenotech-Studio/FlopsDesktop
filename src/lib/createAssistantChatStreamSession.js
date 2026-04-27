@@ -1,6 +1,9 @@
 import { mergeDocumentBlocks } from "../flops-chat-ui";
 import { saveDocumentToFlowdoc } from "./flowdocApi.js";
-import { mergeToolResultChunk } from "../flops-chat-ui/utils/toolResultPatch.js";
+import {
+  mergeToolResultChunk,
+  mergeFinalToolResultPreserveAttachmentTransfer,
+} from "../flops-chat-ui/utils/toolResultPatch.js";
 import { mergeToolBlockResultForSafetyEvent } from "./mergeToolBlockResultForSafetyEvent.js";
 import { dispatchCowriterAnchorSubdocsRefreshForToolResult } from "../utils/cowriterSubdocActivation.js";
 
@@ -65,7 +68,11 @@ export function createAssistantChatStreamSession({
     localAssistantBlocks = localAssistantBlocks.map((item) => {
       if (!updated && item.type === "tool" && item.tool_name === normalizedName && item.status !== "completed") {
         updated = true;
-        return { ...item, ...patch };
+        const mergedPatch = { ...patch };
+        if (patch.status === "completed" && patch.result !== undefined) {
+          mergedPatch.result = mergeFinalToolResultPreserveAttachmentTransfer(item.result, patch.result);
+        }
+        return { ...item, ...mergedPatch };
       }
       return item;
     });
@@ -268,10 +275,11 @@ export function createAssistantChatStreamSession({
       if (typeof eventPayload.index === "number") {
         const i = findLastToolBlockByIndex(eventPayload.index);
         if (i >= 0) {
+          const prevR = localAssistantBlocks[i].result;
           localAssistantBlocks[i] = {
             ...localAssistantBlocks[i],
             status: "completed",
-            result: eventPayload.result,
+            result: mergeFinalToolResultPreserveAttachmentTransfer(prevR, eventPayload.result),
           };
           syncBlocks();
         }
