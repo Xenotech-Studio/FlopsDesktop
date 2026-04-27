@@ -17,11 +17,12 @@ import threading
 import time
 import zipfile
 import ssl
+import http.client
 from http.client import HTTPConnection, HTTPSConnection
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlencode, urlparse
 from urllib.request import Request, urlopen
 from typing import Any, Dict, Generator, List, Optional, Set, Tuple
 
@@ -276,6 +277,86 @@ def _http_post_bytes_streaming(
         return int(resp.status), raw
     finally:
         conn.close()
+
+
+def _forward_f2u_cos_progress_sse(
+    base_url: str,
+    progress_id: str,
+    access_token: str,
+    meta_sender: Any,
+    stop_event: threading.Event,
+) -> None:
+    """订阅 Flops GET /api/file_to_url/progress，将 Redis 中的 COS 进度经 stream_meta 回传聊天工具卡。"""
+    conn: Optional[http.client.HTTPConnection] = None
+    try:
+        p = urlparse((base_url or "").strip())
+        host = (p.hostname or "").strip()
+        if not host:
+            return
+        use_ssl = (p.scheme or "http").lower() == "https"
+        port = int(p.port) if p.port else (443 if use_ssl else 80)
+        path = f"/api/file_to_url/progress?progress_id={quote(progress_id, safe='')}"
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "text/event-stream",
+            "User-Agent": "FlopsExecutor/1.0",
+        }
+        if use_ssl:
+            conn = http.client.HTTPSConnection(
+                host, port, timeout=60, context=ssl.create_default_context()
+            )
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=60)
+        conn.request("GET", path, headers=headers)
+        resp = conn.getresponse()
+        if int(resp.status) != 200:
+            return
+        while not stop_event.is_set():
+            line = resp.fp.readline()
+            if not line:
+                break
+            try:
+                s = line.decode("utf-8", errors="replace").strip()
+            except Exception:
+                continue
+            if not s.startswith("data:"):
+                continue
+            raw_j = s[5:].strip()
+            if not raw_j:
+                continue
+            try:
+                payload = json.loads(raw_j)
+            except json.JSONDecodeError:
+                continue
+            phase = payload.get("phase")
+            if phase not in ("preparing", "cos_upload"):
+                continue
+            done = int(payload.get("bytes_done") or 0)
+            bt = payload.get("bytes_total")
+            tot: Optional[int] = None
+            if isinstance(bt, (int, float)) and not isinstance(bt, bool):
+                tot = int(bt)
+            _safe_local_tool_meta_send(
+                meta_sender,
+                {
+                    "attachment_transfer": {
+                        "direction": "upload",
+                        "phase": str(phase),
+                        "bytes_done": done,
+                        "bytes_total": tot,
+                    }
+                },
+            )
+            if payload.get("done") is True:
+                break
+    except Exception:
+        pass
+    finally:
+        try:
+            if conn is not None:
+                conn.close()
+        except Exception:
+            pass
 
 
 def _windows_command_line_invokes_cmd_exe(command: str) -> bool:
@@ -1673,7 +1754,13 @@ class RuntimeService:
         if not target_path.is_file():
             return {"ok": False, "success": False, "error": "Path is not a file"}
 
-        progress = _AttachmentTransferProgressEmitter(meta_sender, direction="upload") if meta_sender else None
+        tok = (session.access_token or "").strip()
+        use_cos_progress_sse = bool(meta_sender and tok)
+        progress = (
+            None
+            if use_cos_progress_sse
+            else (_AttachmentTransferProgressEmitter(meta_sender, direction="upload") if meta_sender else None)
+        )
         try:
             total_sz = int(target_path.stat().st_size)
         except OSError as exc:
@@ -1711,30 +1798,79 @@ class RuntimeService:
         base = (session.server_base_url or "").strip().rstrip("/")
         if not base:
             return {"ok": False, "success": False, "error": "server_base_url is not configured"}
-        url_api = base + "/api/file_to_url"
+        url_api_base = f"{base}/api/file_to_url"
         headers = {
             "Content-Type": f"multipart/form-data; boundary={boundary}",
             "User-Agent": "FlopsExecutor/1.0",
         }
-        tok = (session.access_token or "").strip()
         if tok:
             headers["Authorization"] = f"Bearer {tok}"
         upload_timeout = float(int(payload.get("timeout_seconds") or 7200))
         upload_timeout = max(60.0, min(upload_timeout, float(_TOOL_TIMEOUT_CAP_SEC)))
-        if progress:
-            progress.emit(phase="uploading", bytes_done=0, bytes_total=len(body), force=True)
-        try:
-            status, raw_b = _http_post_bytes_streaming(
-                url_api,
-                body,
-                headers,
-                upload_timeout,
-                progress,
-                upload_phase="uploading",
+
+        if use_cos_progress_sse:
+            progress_id = str(uuid.uuid4())
+            _safe_local_tool_meta_send(
+                meta_sender,
+                {
+                    "attachment_transfer": {
+                        "direction": "upload",
+                        "phase": "preparing",
+                        "bytes_done": 0,
+                        "bytes_total": None,
+                    }
+                },
             )
-            raw = raw_b.decode("utf-8", errors="replace")
-        except Exception as exc:
-            return {"ok": False, "success": False, "error": f"Upload failed: {exc}"}
+            stop_event = threading.Event()
+            post_result: Dict[str, Any] = {}
+            post_exc: List[BaseException] = []
+
+            def _do_post() -> None:
+                try:
+                    url_api = f"{url_api_base}?{urlencode({'progress_id': progress_id})}"
+                    st, rb = _http_post_bytes_streaming(
+                        url_api, body, headers, upload_timeout, None
+                    )
+                    post_result["status"] = int(st)
+                    post_result["raw"] = rb
+                except BaseException as e:
+                    post_exc.append(e)
+                finally:
+                    stop_event.set()
+
+            t_post = threading.Thread(target=_do_post, daemon=True)
+            t_post.start()
+            time.sleep(0.08)
+            t_sse = threading.Thread(
+                target=_forward_f2u_cos_progress_sse,
+                args=(base, progress_id, tok, meta_sender, stop_event),
+                daemon=True,
+            )
+            t_sse.start()
+            t_post.join()
+            stop_event.set()
+            t_sse.join(timeout=5.0)
+            if post_exc:
+                return {"ok": False, "success": False, "error": f"Upload failed: {post_exc[0]}"}
+            status = int(post_result.get("status") or 0)
+            raw_b = post_result.get("raw") or b""
+            raw = raw_b.decode("utf-8", errors="replace") if isinstance(raw_b, (bytes, bytearray)) else str(raw_b)
+        else:
+            if progress:
+                progress.emit(phase="uploading", bytes_done=0, bytes_total=len(body), force=True)
+            try:
+                status, raw_b = _http_post_bytes_streaming(
+                    url_api_base,
+                    body,
+                    headers,
+                    upload_timeout,
+                    progress,
+                    upload_phase="uploading",
+                )
+                raw = raw_b.decode("utf-8", errors="replace")
+            except Exception as exc:
+                return {"ok": False, "success": False, "error": f"Upload failed: {exc}"}
+
         if status != 200:
             return {
                 "ok": False,
