@@ -16,6 +16,8 @@ import subprocess
 import threading
 import time
 import zipfile
+import ssl
+from http.client import HTTPConnection, HTTPSConnection
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -57,22 +59,6 @@ from ..chat_payload import (
 # 与 Flops server.py 本地工具超时策略一致：不在此使用 120/300 等短 fallback；缺省按一天，硬上限一天。
 _TOOL_TIMEOUT_CAP_SEC = 86400
 _SKILL_ZIP_MAX_BYTES = 50 * 1024 * 1024
-
-
-def _attachment_transfer_max_bytes() -> int:
-    """与 Flops server.py /api/file_to_url 单文件上限对齐（可用 FLOPS_FILE_TO_URL_MAX_BYTES 覆盖）。"""
-    raw = (os.environ.get("FLOPS_FILE_TO_URL_MAX_BYTES") or "").strip()
-    if raw:
-        try:
-            return max(1024, int(raw, 10))
-        except ValueError:
-            pass
-    try:
-        from config import FILE_TO_URL_MAX_BYTES as _m  # type: ignore
-
-        return max(1024, int(_m))
-    except Exception:
-        return 52_428_800
 
 
 def _basename_for_upload(name: str) -> str:
@@ -178,6 +164,118 @@ def _safe_local_tool_meta_send(meta_sender: Optional[Any], payload: Dict[str, An
         meta_sender(dict(payload))
     except Exception:
         pass
+
+
+class _AttachmentTransferProgressEmitter:
+    """节流推送 attachment_transfer，经 stream_meta → SSE tool_result_chunk.set。"""
+
+    def __init__(
+        self,
+        meta_sender: Optional[Any],
+        *,
+        direction: str,
+        min_interval_s: float = 0.12,
+        min_step_bytes: int = 256 * 1024,
+    ) -> None:
+        self._meta_sender = meta_sender
+        self._direction = direction
+        self._min_interval_s = min_interval_s
+        self._min_step_bytes = min_step_bytes
+        self._last_mono = 0.0
+        self._last_done = -1
+        self._last_phase = ""
+
+    def emit(
+        self,
+        *,
+        phase: str,
+        bytes_done: int,
+        bytes_total: Optional[int],
+        force: bool = False,
+    ) -> None:
+        if not self._meta_sender:
+            return
+        now = time.monotonic()
+        done = max(0, int(bytes_done))
+        tot = int(bytes_total) if bytes_total is not None else None
+        phase_changed = phase != self._last_phase
+        self._last_phase = phase
+        if not force and not phase_changed:
+            if self._last_done >= 0 and (done - self._last_done) < self._min_step_bytes:
+                if (now - self._last_mono) < self._min_interval_s:
+                    return
+        self._last_mono = now
+        self._last_done = done
+        _safe_local_tool_meta_send(
+            self._meta_sender,
+            {
+                "attachment_transfer": {
+                    "direction": self._direction,
+                    "phase": phase,
+                    "bytes_done": done,
+                    "bytes_total": tot,
+                }
+            },
+        )
+
+
+def _http_post_bytes_streaming(
+    url: str,
+    body: bytes,
+    headers: Dict[str, str],
+    timeout: float,
+    progress: Optional[_AttachmentTransferProgressEmitter],
+    *,
+    upload_phase: str = "uploading",
+) -> Tuple[int, bytes]:
+    """分块写入请求体以便上报上传进度；返回 (status_code, response_body)。"""
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    if not host:
+        raise ValueError("URL missing host")
+    scheme = (parsed.scheme or "http").lower()
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    port = parsed.port
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    body_len = len(body)
+    h_lower = {str(k).lower(): str(v) for k, v in headers.items()}
+    if "content-length" not in h_lower:
+        h_lower["content-length"] = str(body_len)
+
+    if scheme == "https":
+        ctx = ssl.create_default_context()
+        conn = HTTPSConnection(host, port, timeout=timeout, context=ctx)
+    else:
+        conn = HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.putrequest("POST", path)
+        for hk, hv in h_lower.items():
+            conn.putheader(hk.replace("_", "-") if "_" in hk else hk, hv)
+        conn.endheaders()
+        sent = 0
+        block = 256 * 1024
+        while sent < body_len:
+            piece = body[sent : sent + block]
+            conn.send(piece)
+            sent += len(piece)
+            if progress:
+                progress.emit(
+                    phase=upload_phase,
+                    bytes_done=sent,
+                    bytes_total=body_len,
+                    force=(sent >= body_len),
+                )
+        resp = conn.getresponse()
+        try:
+            raw = resp.read()
+        finally:
+            resp.close()
+        return int(resp.status), raw
+    finally:
+        conn.close()
 
 
 def _windows_command_line_invokes_cmd_exe(command: str) -> bool:
@@ -1538,8 +1636,10 @@ class RuntimeService:
             "truncated": truncated,
         }
 
-    def local_file_to_attachment_url(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """读取执行端本地文件，经 Flops /api/file_to_url 上传 COS，返回与聊天附件同源的 HTTPS URL。"""
+    def local_file_to_attachment_url(
+        self, payload: Dict[str, Any], meta_sender: Optional[Any] = None
+    ) -> Dict[str, Any]:
+        """读取执行端本地文件，经 Flops /api/file_to_url 上传 COS，返回与聊天附件同源的 HTTPS URL。单文件大小由服务端 FILE_TO_URL_MAX_BYTES 等限制，执行端不做预检。"""
         session = self.store.load()
         if not session:
             return {"ok": False, "success": False, "error": "Not logged in"}
@@ -1557,29 +1657,37 @@ class RuntimeService:
         if not target_path.is_file():
             return {"ok": False, "success": False, "error": "Path is not a file"}
 
-        max_b = _attachment_transfer_max_bytes()
+        progress = _AttachmentTransferProgressEmitter(meta_sender, direction="upload") if meta_sender else None
         try:
-            sz = target_path.stat().st_size
+            total_sz = int(target_path.stat().st_size)
         except OSError as exc:
             return {"ok": False, "success": False, "error": f"stat failed: {exc}"}
-        if sz > max_b:
-            return {
-                "ok": False,
-                "success": False,
-                "error": f"File too large ({sz} bytes; max {max_b})",
-            }
 
+        if progress:
+            progress.emit(phase="reading", bytes_done=0, bytes_total=total_sz, force=True)
+        data = bytearray()
+        read_block = 256 * 1024
         try:
-            data = target_path.read_bytes()
+            with target_path.open("rb") as f:
+                while True:
+                    chunk = f.read(read_block)
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                    if progress:
+                        progress.emit(phase="reading", bytes_done=len(data), bytes_total=total_sz)
         except OSError as exc:
             return {"ok": False, "success": False, "error": f"Failed to read file: {exc}"}
+        if progress:
+            progress.emit(phase="reading", bytes_done=len(data), bytes_total=total_sz, force=True)
 
+        data_b = bytes(data)
         safe_name = _basename_for_upload(target_path.name)
         mime_guess, _enc = mimetypes.guess_type(safe_name)
         content_type = mime_guess or "application/octet-stream"
 
         boundary, body = _build_multipart_file_to_url(
-            file_bytes=data,
+            file_bytes=data_b,
             filename=safe_name,
             content_type=content_type,
             folder=folder,
@@ -1595,21 +1703,30 @@ class RuntimeService:
         tok = (session.access_token or "").strip()
         if tok:
             headers["Authorization"] = f"Bearer {tok}"
-        req = Request(url=url_api, data=body, headers=headers, method="POST")
+        upload_timeout = float(int(payload.get("timeout_seconds") or 7200))
+        upload_timeout = max(60.0, min(upload_timeout, float(_TOOL_TIMEOUT_CAP_SEC)))
+        if progress:
+            progress.emit(phase="uploading", bytes_done=0, bytes_total=len(body), force=True)
         try:
-            with urlopen(req, timeout=120) as resp:
-                raw = resp.read().decode("utf-8")
-        except HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+            status, raw_b = _http_post_bytes_streaming(
+                url_api,
+                body,
+                headers,
+                upload_timeout,
+                progress,
+                upload_phase="uploading",
+            )
+            raw = raw_b.decode("utf-8", errors="replace")
+        except Exception as exc:
+            return {"ok": False, "success": False, "error": f"Upload failed: {exc}"}
+        if status != 200:
             return {
                 "ok": False,
                 "success": False,
-                "error": f"Upload failed HTTP {exc.code}: {detail or exc.reason}",
+                "error": f"Upload failed HTTP {status}: {raw[:2000] if raw else ''}",
             }
-        except URLError as exc:
-            return {"ok": False, "success": False, "error": f"Upload failed: {exc.reason}"}
-        except Exception as exc:
-            return {"ok": False, "success": False, "error": f"Upload failed: {exc}"}
+        if progress:
+            progress.emit(phase="done", bytes_done=len(body), bytes_total=len(body), force=True)
 
         try:
             parsed = json.loads(raw) if raw.strip() else {}
@@ -1625,11 +1742,13 @@ class RuntimeService:
             "url": out_url,
             "filename": safe_name,
             "mime_type": content_type,
-            "size_bytes": len(data),
+            "size_bytes": len(data_b),
             "path": str(target_path),
         }
 
-    def local_url_to_workspace_file(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def local_url_to_workspace_file(
+        self, payload: Dict[str, Any], meta_sender: Optional[Any] = None
+    ) -> Dict[str, Any]:
         """从腾讯云 COS HTTPS URL 下载文件，写入工作区（或允许时工作区外）目标目录。"""
         raw_url = str(payload.get("url") or "").strip()
         if not raw_url:
@@ -1651,9 +1770,9 @@ class RuntimeService:
         except RuntimeErrorResponse as exc:
             return {"ok": False, "success": False, "error": str(exc.detail)}
 
-        max_b = _attachment_transfer_max_bytes()
         timeout_sec = int(payload.get("timeout_seconds") or 120)
         timeout_sec = max(10, min(timeout_sec, _TOOL_TIMEOUT_CAP_SEC))
+        progress = _AttachmentTransferProgressEmitter(meta_sender, direction="download") if meta_sender else None
 
         req0 = Request(raw_url, headers={"User-Agent": "FlopsExecutor/1.0"}, method="GET")
         try:
@@ -1665,17 +1784,15 @@ class RuntimeService:
                         "success": False,
                         "error": "Redirect led to a non-allowed URL",
                     }
-                cl = resp.headers.get("Content-Length")
-                if cl:
+                cl_raw = resp.headers.get("Content-Length")
+                bytes_total: Optional[int] = None
+                if cl_raw:
                     try:
-                        if int(cl) > max_b:
-                            return {
-                                "ok": False,
-                                "success": False,
-                                "error": f"Content-Length {cl} exceeds max {max_b}",
-                            }
+                        bytes_total = int(cl_raw)
                     except ValueError:
-                        pass
+                        bytes_total = None
+                if progress:
+                    progress.emit(phase="downloading", bytes_done=0, bytes_total=bytes_total, force=True)
                 out_name = filename_opt
                 if not out_name:
                     out_name = _filename_from_content_disposition(
@@ -1691,26 +1808,22 @@ class RuntimeService:
                 if not _resolved_path_is_under_dir(out_path, dest_dir):
                     return {"ok": False, "success": False, "error": "Refusing to write outside target directory"}
 
-                total = 0
                 block = 256 * 1024
+                total = 0
                 try:
                     with out_path.open("wb") as f:
                         while True:
                             chunk = resp.read(block)
                             if not chunk:
                                 break
-                            total += len(chunk)
-                            if total > max_b:
-                                try:
-                                    out_path.unlink()
-                                except OSError:
-                                    pass
-                                return {
-                                    "ok": False,
-                                    "success": False,
-                                    "error": f"Download exceeded max size ({max_b} bytes)",
-                                }
                             f.write(chunk)
+                            total += len(chunk)
+                            if progress:
+                                progress.emit(
+                                    phase="downloading",
+                                    bytes_done=total,
+                                    bytes_total=bytes_total,
+                                )
                 except OSError as exc:
                     try:
                         if out_path.exists():
@@ -1718,6 +1831,13 @@ class RuntimeService:
                     except OSError:
                         pass
                     return {"ok": False, "success": False, "error": f"Failed to write file: {exc}"}
+                if progress:
+                    progress.emit(
+                        phase="done",
+                        bytes_done=total,
+                        bytes_total=bytes_total if bytes_total is not None else total,
+                        force=True,
+                    )
         except HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
             return {
@@ -2425,9 +2545,9 @@ class RuntimeService:
         if tool_name == "local_detect_run_summary":
             return self.detect_project_run_summary(arguments)
         if tool_name == "local_file_to_attachment_url":
-            return self.local_file_to_attachment_url(arguments)
+            return self.local_file_to_attachment_url(arguments, meta_sender=meta_sender)
         if tool_name == "local_url_to_workspace_file":
-            return self.local_url_to_workspace_file(arguments)
+            return self.local_url_to_workspace_file(arguments, meta_sender=meta_sender)
         if tool_name == "local_cursor_agent":
             tid = (task or {}).get("task_id") if isinstance(task, dict) else None
             return self.run_cursor_agent(arguments, task_context=task, stream_sender=stream_sender, task_id=tid)
