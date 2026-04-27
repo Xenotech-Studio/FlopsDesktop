@@ -19,6 +19,7 @@ function registerIpcHandlers(opts) {
     getDestroyWindowOnClose,
     setDestroyWindowOnClose,
     autoUpdater,
+    runQuitAndInstallUpdate,
     updateBaseUrl,
     shell,
     reregisterGlobalQuickOpenShortcut,
@@ -498,7 +499,9 @@ function registerIpcHandlers(opts) {
     return { ok: true };
   });
   ipcMain.handle("app:quitAndInstall", () => {
-    if (autoUpdater) autoUpdater.quitAndInstall(false, true);
+    if (autoUpdater && typeof runQuitAndInstallUpdate === "function") {
+      return runQuitAndInstallUpdate();
+    }
   });
   ipcMain.handle("app:getVersionHistory", async () => {
     let platform = "win32";

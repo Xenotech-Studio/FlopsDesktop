@@ -87,6 +87,21 @@ function getMainWindow() {
   return mainWindow;
 }
 
+/**
+ * 与 tray「Quit」一致：before-quit 在 !isForceQuitRequested 时会 preventDefault；electron-updater
+ * 的 quitAndInstall 须先设 isForceQuitRequested，否则安装流程不会真正退出。先停 Core 再装，减轻
+ * 仅关主窗时子进程未退的残留（ARM 上更易遇到）。
+ */
+async function runQuitAndInstallUpdate() {
+  isForceQuitRequested = true;
+  try {
+    await runtime.stopCoreServiceFromUi();
+  } catch (_e) {}
+  if (autoUpdater) {
+    autoUpdater.quitAndInstall(false, true);
+  }
+}
+
 function resizeMainWindowForDockedDevTools(expanded) {
   const win = mainWindow;
   if (!win || win.isDestroyed()) return;
@@ -1055,8 +1070,8 @@ function setupAutoUpdater() {
         message: "新版本已下载完成，退出 Flops 后将自动安装更新。",
         buttons: ["退出并安装", "稍后"],
       })
-      .then(({ response }) => {
-        if (response === 0) autoUpdater.quitAndInstall(false, true);
+      .then(async ({ response }) => {
+        if (response === 0) await runQuitAndInstallUpdate();
       })
       .catch(() => {});
   });
@@ -1112,6 +1127,7 @@ app.whenReady().then(async () => {
         destroyWindowOnClose = v;
       },
       autoUpdater,
+      runQuitAndInstallUpdate,
       updateBaseUrl: _updateBase,
       shell,
       reregisterGlobalQuickOpenShortcut,
@@ -1144,6 +1160,7 @@ app.whenReady().then(async () => {
       destroyWindowOnClose = v;
     },
     autoUpdater,
+    runQuitAndInstallUpdate,
     updateBaseUrl: _updateBase,
     shell,
     reregisterGlobalQuickOpenShortcut,
