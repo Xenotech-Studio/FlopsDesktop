@@ -286,7 +286,7 @@ def _forward_f2u_cos_progress_sse(
     meta_sender: Any,
     stop_event: threading.Event,
 ) -> None:
-    """订阅 Flops GET /api/file_to_url/progress，将 Redis 中的 COS 进度经 stream_meta 回传聊天工具卡。"""
+    """订阅 Flops GET /api/file_to_url/progress：仅转发 phase=cos_upload（done 时结束），避免 preparing 覆盖执行端 reading/uploading。"""
     conn: Optional[http.client.HTTPConnection] = None
     try:
         p = urlparse((base_url or "").strip())
@@ -329,24 +329,24 @@ def _forward_f2u_cos_progress_sse(
             except json.JSONDecodeError:
                 continue
             phase = payload.get("phase")
-            if phase not in ("preparing", "cos_upload"):
-                continue
-            done = int(payload.get("bytes_done") or 0)
-            bt = payload.get("bytes_total")
-            tot: Optional[int] = None
-            if isinstance(bt, (int, float)) and not isinstance(bt, bool):
-                tot = int(bt)
-            _safe_local_tool_meta_send(
-                meta_sender,
-                {
-                    "attachment_transfer": {
-                        "direction": "upload",
-                        "phase": str(phase),
-                        "bytes_done": done,
-                        "bytes_total": tot,
-                    }
-                },
-            )
+            # 本地读盘与 POST multipart 由执行端自行上报 reading / uploading；忽略 Redis 的 preparing，避免覆盖客户端进度。
+            if phase == "cos_upload":
+                done = int(payload.get("bytes_done") or 0)
+                bt = payload.get("bytes_total")
+                tot: Optional[int] = None
+                if isinstance(bt, (int, float)) and not isinstance(bt, bool):
+                    tot = int(bt)
+                _safe_local_tool_meta_send(
+                    meta_sender,
+                    {
+                        "attachment_transfer": {
+                            "direction": "upload",
+                            "phase": str(phase),
+                            "bytes_done": done,
+                            "bytes_total": tot,
+                        }
+                    },
+                )
             if payload.get("done") is True:
                 break
     except Exception:
@@ -1757,9 +1757,9 @@ class RuntimeService:
         tok = (session.access_token or "").strip()
         use_cos_progress_sse = bool(meta_sender and tok)
         progress = (
-            None
-            if use_cos_progress_sse
-            else (_AttachmentTransferProgressEmitter(meta_sender, direction="upload") if meta_sender else None)
+            _AttachmentTransferProgressEmitter(meta_sender, direction="upload")
+            if meta_sender
+            else None
         )
         try:
             total_sz = int(target_path.stat().st_size)
@@ -1810,17 +1810,6 @@ class RuntimeService:
 
         if use_cos_progress_sse:
             progress_id = str(uuid.uuid4())
-            _safe_local_tool_meta_send(
-                meta_sender,
-                {
-                    "attachment_transfer": {
-                        "direction": "upload",
-                        "phase": "preparing",
-                        "bytes_done": 0,
-                        "bytes_total": None,
-                    }
-                },
-            )
             stop_event = threading.Event()
             post_result: Dict[str, Any] = {}
             post_exc: List[BaseException] = []
@@ -1829,7 +1818,12 @@ class RuntimeService:
                 try:
                     url_api = f"{url_api_base}?{urlencode({'progress_id': progress_id})}"
                     st, rb = _http_post_bytes_streaming(
-                        url_api, body, headers, upload_timeout, None
+                        url_api,
+                        body,
+                        headers,
+                        upload_timeout,
+                        progress,
+                        upload_phase="uploading",
                     )
                     post_result["status"] = int(st)
                     post_result["raw"] = rb
