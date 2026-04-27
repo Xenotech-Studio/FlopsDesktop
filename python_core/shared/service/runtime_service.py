@@ -90,6 +90,7 @@ def _build_multipart_file_to_url(
     filename: str,
     content_type: Optional[str],
     folder: str,
+    conversation_id: str = "",
 ) -> Tuple[str, bytes]:
     """整段在内存里构造 multipart 包；保留给小载荷或内存可承受的退化路径。流式上传走 _multipart_envelope_for_file。"""
     boundary = f"----FlopsForm{uuid.uuid4().hex}"
@@ -99,6 +100,11 @@ def _build_multipart_file_to_url(
         parts.append(f"--{boundary}\r\n".encode("utf-8", errors="replace"))
         parts.append(b'Content-Disposition: form-data; name="folder"\r\n\r\n')
         parts.append(folder.strip().encode("utf-8", errors="replace"))
+        parts.append(crlf)
+    if conversation_id.strip():
+        parts.append(f"--{boundary}\r\n".encode("utf-8", errors="replace"))
+        parts.append(b'Content-Disposition: form-data; name="conversation_id"\r\n\r\n')
+        parts.append(conversation_id.strip().encode("utf-8", errors="replace"))
         parts.append(crlf)
     parts.append(f"--{boundary}\r\n".encode("utf-8", errors="replace"))
     fn = _basename_for_upload(filename)
@@ -119,11 +125,12 @@ def _multipart_envelope_for_file(
     content_type: Optional[str],
     folder: str,
     file_size: int,
+    conversation_id: str = "",
 ) -> Tuple[str, bytes, bytes, int]:
     """
     返回 (boundary, prologue, epilogue, total_body_len)，不读取文件本体。
     上传时按 prologue → 边读边发文件 → epilogue 拼装，避免把整个文件先读入内存。
-    folder 顺序与 _build_multipart_file_to_url 一致：folder 在 file 之前（服务端流式解析依赖该顺序）。
+    顺序与 _build_multipart_file_to_url 一致：folder → conversation_id → file（服务端流式解析依赖该顺序）。
     """
     boundary = f"----FlopsForm{uuid.uuid4().hex}"
     crlf = b"\r\n"
@@ -132,6 +139,11 @@ def _multipart_envelope_for_file(
         pro.append(f"--{boundary}\r\n".encode("utf-8", errors="replace"))
         pro.append(b'Content-Disposition: form-data; name="folder"\r\n\r\n')
         pro.append(folder.strip().encode("utf-8", errors="replace"))
+        pro.append(crlf)
+    if conversation_id.strip():
+        pro.append(f"--{boundary}\r\n".encode("utf-8", errors="replace"))
+        pro.append(b'Content-Disposition: form-data; name="conversation_id"\r\n\r\n')
+        pro.append(conversation_id.strip().encode("utf-8", errors="replace"))
         pro.append(crlf)
     pro.append(f"--{boundary}\r\n".encode("utf-8", errors="replace"))
     fn = _basename_for_upload(filename)
@@ -1942,6 +1954,7 @@ class RuntimeService:
         payload: Dict[str, Any],
         meta_sender: Optional[Any] = None,
         task_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """读取执行端本地文件，经 Flops /api/file_to_url 上传 COS，返回与聊天附件同源的 HTTPS URL。单文件大小由服务端 FILE_TO_URL_MAX_BYTES 等限制，执行端不做预检。"""
         session = self.store.load()
@@ -1952,6 +1965,7 @@ class RuntimeService:
         if not path_input:
             return {"ok": False, "success": False, "error": "path or file_path is required"}
         folder = str(payload.get("folder") or "").strip()
+        cid = str(conversation_id or payload.get("conversation_id") or "").strip()
 
         try:
             target_path = self._resolve_workspace_path(path_input)
@@ -1996,6 +2010,7 @@ class RuntimeService:
             content_type=content_type,
             folder=folder,
             file_size=total_sz,
+            conversation_id=cid,
         )
         base = (session.server_base_url or "").strip().rstrip("/")
         if not base:
@@ -2966,8 +2981,13 @@ class RuntimeService:
             return self.detect_project_run_summary(arguments)
         if tool_name == "local_file_to_attachment_url":
             tid = (task or {}).get("task_id") if isinstance(task, dict) else None
+            tc = (task or {}).get("conversation_id") if isinstance(task, dict) else None
+            conv = str(tc).strip() if tc is not None else ""
             return self.local_file_to_attachment_url(
-                arguments, meta_sender=meta_sender, task_id=tid
+                arguments,
+                meta_sender=meta_sender,
+                task_id=tid,
+                conversation_id=conv or None,
             )
         if tool_name == "local_url_to_workspace_file":
             return self.local_url_to_workspace_file(arguments, meta_sender=meta_sender)
@@ -2991,12 +3011,18 @@ class RuntimeService:
         tool_name: str,
         arguments: Dict[str, Any],
         send_meta: Optional[Any] = None,
+        conversation_id: str = "",
     ) -> Dict[str, Any]:
         session = self.store.load()
         if not session:
             raise RuntimeErrorResponse(401, "Not logged in")
         device = self._device_info()
-        task = {"task_id": task_id, "user_id": session.user_id, "device_id": device["device_id"]}
+        task = {
+            "task_id": task_id,
+            "user_id": session.user_id,
+            "device_id": device["device_id"],
+            "conversation_id": str(conversation_id or "").strip(),
+        }
         return self._run_local_tool_task(
             tool_name,
             arguments,

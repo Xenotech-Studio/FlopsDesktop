@@ -39,7 +39,7 @@ class ExecutorRemote:
         workspace_root: str,
         capabilities: List[str],
         # 第 5 参 send_meta(set_dict) 可选：推送结构化字段（如 executor_elapsed_seconds），由服务端经 tool_result_chunk set 合并
-        on_run_tool: Callable[..., Dict[str, Any]],
+        on_run_tool: Callable[..., Dict[str, Any]],  # (send_chunk, task_id, tool_name, arguments, send_meta, conversation_id?)
         on_cancel_tool: Optional[Callable[[str], None]] = None,
         stop_event: Optional[threading.Event] = None,
         on_connected: Optional[Callable[[], None]] = None,
@@ -48,7 +48,7 @@ class ExecutorRemote:
         get_workspace_skills: Optional[Callable[[], List[Dict[str, Any]]]] = None,
     ) -> None:
         """
-        在调用线程中运行 WebSocket 循环：连接、auth、收 run_tool 时调用 on_run_tool(send_chunk, task_id, tool_name, arguments, send_meta)，
+        在调用线程中运行 WebSocket 循环：连接、auth、收 run_tool 时调用 on_run_tool(..., send_meta, conversation_id)，
         send_chunk(chunk) 用于流式输出；send_meta(set_dict) 可选，用于推送结构化字段（如累计耗时）；返回 result 后发送 result/failed。
         收 cancel_tool 时调用 on_cancel_tool(task_id)，用于终止该任务子进程（与对话「停止」联动）。
         stop_event 置位时退出。on_connected/on_disconnected 用于更新状态。
@@ -143,6 +143,7 @@ class ExecutorRemote:
                     tid: str,
                     tname: str,
                     args: Dict[str, Any],
+                    conversation_id: str = "",
                 ) -> None:
                     def _send_chunk(chunk: str) -> None:
                         try:
@@ -166,7 +167,9 @@ class ExecutorRemote:
                             pass
 
                     try:
-                        result = on_run_tool(_send_chunk, tid, tname, args, _send_meta)
+                        result = on_run_tool(
+                            _send_chunk, tid, tname, args, _send_meta, conversation_id
+                        )
                         with ws_send_lock:
                             ws.send(json.dumps({"type": "result", "task_id": tid, "result": result}))
                     except Exception as e:
@@ -203,11 +206,12 @@ class ExecutorRemote:
                     arguments = data.get("arguments")
                     if not isinstance(arguments, dict):
                         arguments = {}
+                    conv_id = str(data.get("conversation_id") or "").strip()
                     if not task_id or not tool_name:
                         with ws_send_lock:
                             ws.send(json.dumps({"type": "failed", "task_id": task_id, "error": "missing task_id or tool_name"}))
                         continue
-                    pool.submit(_run_one_tool, task_id, tool_name, arguments)
+                    pool.submit(_run_one_tool, task_id, tool_name, arguments, conv_id)
                 pool.shutdown(wait=False)
             except Exception as e:
                 print(f"[executor] Disconnected: {e}", file=sys.stderr)
