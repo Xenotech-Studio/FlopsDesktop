@@ -13,6 +13,7 @@ import shlex
 import shutil
 import sys
 import subprocess
+import socket
 import threading
 import time
 import zipfile
@@ -24,7 +25,7 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urlparse
 from urllib.request import Request, urlopen
-from typing import Any, Dict, Generator, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Generator, List, Optional, Set, Tuple
 
 from ..core_version import read_core_version_string
 from ..config import (
@@ -284,9 +285,9 @@ def _forward_f2u_cos_progress_sse(
     progress_id: str,
     access_token: str,
     meta_sender: Any,
-    stop_event: threading.Event,
+    should_stop: Callable[[], bool],
 ) -> None:
-    """订阅 GET /api/file_to_url/progress：转发 cos_upload；遇 404 等重试（POST 稍晚才登记 progress_id 时常见）。"""
+    """订阅 GET /api/file_to_url/progress：转发 cos_upload；遇 404 等重试；should_stop 含用户取消。"""
     conn: Optional[http.client.HTTPConnection] = None
     try:
         p = urlparse((base_url or "").strip())
@@ -304,7 +305,7 @@ def _forward_f2u_cos_progress_sse(
         }
         deadline = time.monotonic() + 25.0
         resp: Optional[http.client.HTTPResponse] = None
-        while time.monotonic() < deadline and not stop_event.is_set():
+        while time.monotonic() < deadline and not should_stop():
             try:
                 if conn is not None:
                     try:
@@ -347,8 +348,19 @@ def _forward_f2u_cos_progress_sse(
             time.sleep(0.1)
         if conn is None or resp is None or int(resp.status) != 200:
             return
-        while not stop_event.is_set():
-            line = resp.fp.readline()
+        try:
+            sock = getattr(conn, "sock", None)
+            if sock is not None:
+                sock.settimeout(2.0)
+        except Exception:
+            pass
+        while not should_stop():
+            try:
+                line = resp.fp.readline()
+            except (socket.timeout, OSError):
+                if should_stop():
+                    break
+                continue
             if not line:
                 break
             try:
@@ -708,6 +720,20 @@ class RuntimeService:
                 proc.terminate()
             except Exception:
                 pass
+
+    def _f2u_tool_cancelled(self, task_id: Optional[str]) -> bool:
+        """对话停止（_cancel_all_event）或 WS cancel_tool 时视为取消。"""
+        if self._cancel_all_event.is_set():
+            return True
+        tid = str(task_id or "").strip()
+        return bool(tid) and tid in self._cancelled_tool_task_ids
+
+    def _discard_f2u_task_id(self, task_id: Optional[str]) -> None:
+        tid = str(task_id or "").strip()
+        if not tid:
+            return
+        with self._active_process_lock:
+            self._cancelled_tool_task_ids.discard(tid)
 
     def _load_session_or_raise(self) -> Session:
         session = self.store.load()
@@ -1771,12 +1797,16 @@ class RuntimeService:
         }
 
     def local_file_to_attachment_url(
-        self, payload: Dict[str, Any], meta_sender: Optional[Any] = None
+        self,
+        payload: Dict[str, Any],
+        meta_sender: Optional[Any] = None,
+        task_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """读取执行端本地文件，经 Flops /api/file_to_url 上传 COS，返回与聊天附件同源的 HTTPS URL。单文件大小由服务端 FILE_TO_URL_MAX_BYTES 等限制，执行端不做预检。"""
         session = self.store.load()
         if not session:
             return {"ok": False, "success": False, "error": "Not logged in"}
+        eff_task_id = str(task_id or "").strip() or None
         path_input = str(payload.get("path") or payload.get("file_path") or "").strip()
         if not path_input:
             return {"ok": False, "success": False, "error": "path or file_path is required"}
@@ -1810,6 +1840,9 @@ class RuntimeService:
         try:
             with target_path.open("rb") as f:
                 while True:
+                    if self._f2u_tool_cancelled(eff_task_id):
+                        self._discard_f2u_task_id(eff_task_id)
+                        return {"ok": False, "success": False, "error": "Cancelled"}
                     chunk = f.read(read_block)
                     if not chunk:
                         break
@@ -1869,6 +1902,11 @@ class RuntimeService:
                 finally:
                     stop_event.set()
 
+            def _should_stop_f2u() -> bool:
+                if stop_event.is_set():
+                    return True
+                return self._f2u_tool_cancelled(eff_task_id)
+
             if progress:
                 progress.emit(
                     phase="uploading",
@@ -1878,15 +1916,21 @@ class RuntimeService:
                 )
             t_sse = threading.Thread(
                 target=_forward_f2u_cos_progress_sse,
-                args=(base, progress_id, tok, meta_sender, stop_event),
+                args=(base, progress_id, tok, meta_sender, _should_stop_f2u),
                 daemon=True,
             )
             t_post = threading.Thread(target=_do_post, daemon=True)
             t_sse.start()
             t_post.start()
-            t_post.join()
+            while t_post.is_alive():
+                if self._f2u_tool_cancelled(eff_task_id):
+                    stop_event.set()
+                t_post.join(timeout=0.25)
             stop_event.set()
             t_sse.join(timeout=30.0)
+            if self._f2u_tool_cancelled(eff_task_id):
+                self._discard_f2u_task_id(eff_task_id)
+                return {"ok": False, "success": False, "error": "Cancelled"}
             if post_exc:
                 return {"ok": False, "success": False, "error": f"Upload failed: {post_exc[0]}"}
             status = int(post_result.get("status") or 0)
@@ -1925,6 +1969,7 @@ class RuntimeService:
         if not out_url:
             return {"ok": False, "success": False, "error": "file_to_url returned no url"}
 
+        self._discard_f2u_task_id(eff_task_id)
         return {
             "ok": True,
             "success": True,
@@ -2734,7 +2779,10 @@ class RuntimeService:
         if tool_name == "local_detect_run_summary":
             return self.detect_project_run_summary(arguments)
         if tool_name == "local_file_to_attachment_url":
-            return self.local_file_to_attachment_url(arguments, meta_sender=meta_sender)
+            tid = (task or {}).get("task_id") if isinstance(task, dict) else None
+            return self.local_file_to_attachment_url(
+                arguments, meta_sender=meta_sender, task_id=tid
+            )
         if tool_name == "local_url_to_workspace_file":
             return self.local_url_to_workspace_file(arguments, meta_sender=meta_sender)
         if tool_name == "local_cursor_agent":
