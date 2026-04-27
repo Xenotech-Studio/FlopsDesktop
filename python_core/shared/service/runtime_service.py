@@ -286,7 +286,7 @@ def _forward_f2u_cos_progress_sse(
     meta_sender: Any,
     stop_event: threading.Event,
 ) -> None:
-    """订阅 Flops GET /api/file_to_url/progress：仅转发 phase=cos_upload（done 时结束），避免 preparing 覆盖执行端 reading/uploading。"""
+    """订阅 GET /api/file_to_url/progress：转发 cos_upload；遇 404 等重试（POST 稍晚才登记 progress_id 时常见）。"""
     conn: Optional[http.client.HTTPConnection] = None
     try:
         p = urlparse((base_url or "").strip())
@@ -300,16 +300,52 @@ def _forward_f2u_cos_progress_sse(
             "Authorization": f"Bearer {access_token}",
             "Accept": "text/event-stream",
             "User-Agent": "FlopsExecutor/1.0",
+            "Connection": "close",
         }
-        if use_ssl:
-            conn = http.client.HTTPSConnection(
-                host, port, timeout=60, context=ssl.create_default_context()
-            )
-        else:
-            conn = http.client.HTTPConnection(host, port, timeout=60)
-        conn.request("GET", path, headers=headers)
-        resp = conn.getresponse()
-        if int(resp.status) != 200:
+        deadline = time.monotonic() + 25.0
+        resp: Optional[http.client.HTTPResponse] = None
+        while time.monotonic() < deadline and not stop_event.is_set():
+            try:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    conn = None
+                resp = None
+                if use_ssl:
+                    conn = http.client.HTTPSConnection(
+                        host, port, timeout=300, context=ssl.create_default_context()
+                    )
+                else:
+                    conn = http.client.HTTPConnection(host, port, timeout=300)
+                conn.request("GET", path, headers=headers)
+                resp = conn.getresponse()
+                status = int(resp.status)
+                if status == 200:
+                    break
+                try:
+                    resp.read()
+                except Exception:
+                    pass
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = None
+                resp = None
+                if status not in (404, 408, 429, 502, 503, 504):
+                    return
+            except Exception:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                conn = None
+                resp = None
+            time.sleep(0.1)
+        if conn is None or resp is None or int(resp.status) != 200:
             return
         while not stop_event.is_set():
             line = resp.fp.readline()
@@ -328,8 +364,9 @@ def _forward_f2u_cos_progress_sse(
                 payload = json.loads(raw_j)
             except json.JSONDecodeError:
                 continue
-            phase = payload.get("phase")
-            # 本地读盘与 POST multipart 由执行端自行上报 reading / uploading；忽略 Redis 的 preparing，避免覆盖客户端进度。
+            phase_raw = payload.get("phase")
+            phase = str(phase_raw).strip() if phase_raw is not None else ""
+            # 本地读盘与 POST 由执行端上报；忽略 Redis 的 preparing，避免覆盖 reading/uploading。
             if phase == "cos_upload":
                 done = int(payload.get("bytes_done") or 0)
                 bt = payload.get("bytes_total")
@@ -341,7 +378,7 @@ def _forward_f2u_cos_progress_sse(
                     {
                         "attachment_transfer": {
                             "direction": "upload",
-                            "phase": str(phase),
+                            "phase": phase,
                             "bytes_done": done,
                             "bytes_total": tot,
                         }
@@ -1832,18 +1869,24 @@ class RuntimeService:
                 finally:
                     stop_event.set()
 
-            t_post = threading.Thread(target=_do_post, daemon=True)
-            t_post.start()
-            time.sleep(0.08)
+            if progress:
+                progress.emit(
+                    phase="uploading",
+                    bytes_done=0,
+                    bytes_total=len(body),
+                    force=True,
+                )
             t_sse = threading.Thread(
                 target=_forward_f2u_cos_progress_sse,
                 args=(base, progress_id, tok, meta_sender, stop_event),
                 daemon=True,
             )
+            t_post = threading.Thread(target=_do_post, daemon=True)
             t_sse.start()
+            t_post.start()
             t_post.join()
             stop_event.set()
-            t_sse.join(timeout=5.0)
+            t_sse.join(timeout=30.0)
             if post_exc:
                 return {"ok": False, "success": False, "error": f"Upload failed: {post_exc[0]}"}
             status = int(post_result.get("status") or 0)
