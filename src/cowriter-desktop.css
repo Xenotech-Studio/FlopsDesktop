@@ -93,7 +93,9 @@
   align-items: flex-start;
 }
 
+/* 与 .chat-area-scroll-inner 同宽：全局 composer 含 +10px 是为单列居中时与滚动条对齐；Cowriter 内层已限宽 640，勿再加宽输入条 */
 .app-content .chat-body--cowriter .chat-composer-chrome {
+  width: min(100%, var(--chat-content-max-width));
   margin-left: 0;
   margin-right: auto;
 }
@@ -101,6 +103,11 @@
 /* CoWriter：聊天区 max-width 见上（640px）；左内边距与分栏对齐 */
 .app-content .chat-body--cowriter .chat-area {
   padding-left: 10px;
+  /*
+   * app.css 在 .chat-area 上定义 --chat-content-max-width:768，会盖住 .chat-body-main 的 Cowriter(640)。
+   * composer 挂在 chat-body-main 下、不在 .chat-area 内 → 仍为 640，消息网格却读到 768，表现为向右“多出一截”。
+   */
+  --chat-content-max-width: inherit;
 }
 .chat-body--cowriter .chat-area-scroll {
   padding-left: 0;
@@ -399,6 +406,11 @@ html[data-theme="dark"] .cowriter-doc-text-preset-menu-item--active {
     0 0 0 1px color-mix(in srgb, var(--color-border, #e5e5e5) 50%, transparent),
     0 2px 10px color-mix(in srgb, var(--color-text, #111111) 5%, transparent),
     0 10px 32px color-mix(in srgb, var(--color-text, #111111) 4%, transparent);
+}
+
+/* 外置目录侧栏：文档左侧不再贴宿主窗口圆角，左下角不必单独收半径 */
+.chat-body--cowriter-wide-tree .cowriter-doc-pane {
+  --cowriter-doc-pane-radius-bl: var(--cowriter-doc-pane-radius);
 }
 
 html[data-theme="dark"] .cowriter-doc-pane {

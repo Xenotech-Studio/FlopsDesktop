@@ -829,11 +829,6 @@ function CowriterConnectedDocSession({
     coreApi,
   ]);
 
-  const externalHref =
-    id && String(serverBaseUrl || '').trim()
-      ? `${String(serverBaseUrl).trim().replace(/\/$/, '')}/${id}`
-      : '';
-
   if (!id) return null;
 
   let body = null;
@@ -924,24 +919,6 @@ function CowriterConnectedDocSession({
         ) : (
           body
         )}
-        {externalHref ? (
-          <div className="cowriter-doc-pane-footer">
-            <a
-              href={externalHref}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="cowriter-doc-pane-external-link"
-              onClick={(e) => {
-                if (coreApi && typeof coreApi.openExternal === 'function') {
-                  e.preventDefault();
-                  void coreApi.openExternal(externalHref);
-                }
-              }}
-            >
-              在 FlowDoc 全屏打开
-            </a>
-          </div>
-        ) : null}
       </div>
       {subdocTabMenuOpenId && subdocTabMenuPlacement
         ? createPortal(
