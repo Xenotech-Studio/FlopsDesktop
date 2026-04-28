@@ -34,6 +34,7 @@ import {
   buildChatOutboundMessage,
 } from "./utils/chatImageAttachments.js";
 import { authStorage, initSync } from "./userSystem/index.js";
+import loginErrorMessage from "./utils/loginErrorMessage.js";
 
 // 与 FlopsWeb 一致：供 flowdoc-editor-core 内 requestUserInfo / peekUserInfo
 initSync({
@@ -114,7 +115,6 @@ function providerKeysFromConfigResponse(res) {
 function App() {
   const coreApi = window.flopsCore;
   const [activeTab, setActiveTab] = useState("chat");
-  const [serverBaseUrl, setServerBaseUrl] = useState(DEFAULT_SERVER_URL);
   const [userId, setUserId] = useState("");
   const [password, setPassword] = useState("");
   const [session, setSession] = useState(null);
@@ -785,7 +785,6 @@ function App() {
         if (res && res.session) {
           setSession(res.session);
           setUserId(res.session.user_id || "");
-          setServerBaseUrl(res.session.server_base_url || DEFAULT_SERVER_URL);
           syncAuthStorageFromSession(res.session);
         } else {
           authStorage.clear();
@@ -1041,9 +1040,9 @@ function App() {
         throw new Error("Core bridge is not available");
       }
       const result = await coreApi.login({
-        user_id: userId,
+        user_id: userId.trim(),
         password,
-        server_base_url: serverBaseUrl,
+        server_base_url: DEFAULT_SERVER_URL,
         device_name: "FlopsDesktopGUI",
       });
       setSession(result.session);
@@ -1057,7 +1056,7 @@ function App() {
         setRuntimeInfo(info);
       }
     } catch (e) {
-      setError(e.message || String(e));
+      setError(loginErrorMessage(e));
     } finally {
       setLoading(false);
     }
@@ -2621,7 +2620,7 @@ function App() {
           </div>
         ) : null}
         {showMacCaptionDrag ? <div className="window-macos-drag-strip" aria-hidden="true" /> : null}
-        <div className="app-content">
+        <div className={`app-content${session ? "" : " app-content--prelogin"}`}>
           {session ? (
             <div className="tabs">
               <button
@@ -2641,18 +2640,17 @@ function App() {
             </div>
           ) : null}
 
-          {error ? <p className="error-message">{error}</p> : null}
+          {session && error ? <p className="error-message">{error}</p> : null}
 
           {!session ? (
             <LoginForm
-              serverBaseUrl={serverBaseUrl}
-              onServerBaseUrlChange={setServerBaseUrl}
               userId={userId}
               onUserIdChange={setUserId}
               password={password}
               onPasswordChange={setPassword}
               loading={loading}
               onSubmit={handleLogin}
+              loginError={error}
             />
           ) : null}
 

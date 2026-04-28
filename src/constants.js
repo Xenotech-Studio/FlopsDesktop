@@ -1,4 +1,5 @@
-export const DEFAULT_SERVER_URL = "http://flops.xenotech.studio/";
+/** 桌面客户端登录与 API 默认网关（固定生产环境） */
+export const DEFAULT_SERVER_URL = "https://flops.xenotech.studio";
 export const LAST_LAUNCHED_VERSION_KEY = "flops-desktop-last-launched-version";
 
 /** 执行端 capability 与友好名称（与 runtime 上报一致） */

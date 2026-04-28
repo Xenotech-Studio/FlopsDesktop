@@ -162,6 +162,22 @@ html.electron-macos-inset-titlebar .app-content {
   padding-top: 12px;
 }
 
+/* 未登录：主内容区上下留白对称并纵向居中；水平收窄登录块 */
+.app-content.app-content--prelogin {
+  justify-content: center;
+  align-items: center;
+  flex: 1;
+  min-height: 0;
+  padding: 28px 0 28px;
+  box-sizing: border-box;
+}
+
+html.electron-frameless-win .app-content.app-content--prelogin,
+html.electron-macos-inset-titlebar .app-content.app-content--prelogin {
+  padding-top: 24px;
+  padding-bottom: 28px;
+}
+
 /* 设置页与聊天区一样占满主内容区剩余高度 */
 .app-content > .settings-page {
   flex: 1;
@@ -371,6 +387,63 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   font-size: 16px;
   color: #171717;
   font-weight: 700;
+}
+
+/* 登录：无外框；仅与主界面共用 .section-title / .field / .btn */
+.login-screen {
+  width: min(360px, 92vw);
+  margin-inline: auto;
+  align-self: center;
+  flex-shrink: 0;
+  padding-inline: 4px;
+  box-sizing: border-box;
+}
+
+.login-panel {
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.login-panel-head.section-head {
+  justify-content: center;
+  margin-bottom: 18px;
+}
+
+.login-panel-head .section-title {
+  flex: unset;
+}
+
+.login-alert {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-size: 13px;
+  line-height: 1.45;
+  box-sizing: border-box;
+}
+
+.login-alert--error {
+  color: #991b1b;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+}
+
+/* 登录表单：略收紧行距 */
+.login-form-grid.form-grid {
+  max-width: none;
+  gap: 12px;
+}
+
+.login-actions-row {
+  display: flex;
+  width: 100%;
+  margin-top: 6px;
 }
 
 /* 设置页：左侧侧边栏 + 右侧内容，撑满 app-content（仅抵消与上方 tab 区的 flex gap） */
@@ -2763,6 +2836,13 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   background: #ffffff;
   border-color: #d4d4d4;
   color: #262626;
+}
+
+/* 登录：主按钮与输入同宽（须置于 .btn 之后，否则会继承 width:112px） */
+.btn.btn-primary.login-submit-primary {
+  width: 100%;
+  min-width: 0;
+  align-self: stretch;
 }
 
 .conversation-meta {
