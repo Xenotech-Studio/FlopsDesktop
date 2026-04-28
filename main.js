@@ -20,6 +20,7 @@ const cliInstall = require("./main/cliInstall");
 const launchAgent = require("./main/launchAgent");
 const runtime = require("./main/runtime");
 const { registerIpcHandlers } = require("./main/ipcHandlers");
+const { warmupMacosFilesystemPrivacyProbes } = require("./main/macosFilesystemPrivacyProbe");
 const floatBall = require("./main/floatBall");
 const quickOpenGlobal = require("./main/quickOpenGlobalShortcut");
 const { UI_LAYOUT_LOCAL_STORAGE_KEYS } = require("./main/uiLayoutCacheKeys");
@@ -86,6 +87,47 @@ let mainDockedDevToolsWidthBumpApplied = false;
 function getMainWindow() {
   return mainWindow;
 }
+
+/**
+ * Executor / 桌面端：系统「选择文件夹」对话框（macOS securityScopedBookmarks）。
+ * 必须于 app.ready 之前注册：若仅放在 registerIpcHandlers 且主流程 await 异常，会出现
+ *「No handler registered for app:chooseDirectoryForFilesystemAccess」；与 Core 是否运行无关。
+ */
+ipcMain.handle("app:chooseDirectoryForFilesystemAccess", async () => {
+  const win = typeof getMainWindow === "function" ? getMainWindow() : null;
+  const bw = win && typeof win.isDestroyed === "function" && !win.isDestroyed() ? win : null;
+
+  /** @type {import("electron").OpenDialogOptions} */
+  const opts = {
+    title: "授予文件夹访问",
+    buttonLabel: "选择文件夹",
+    properties: ["openDirectory"],
+    message:
+      process.platform === "darwin"
+        ? "请选择本会话里 Executor 常读写的目录（例如你的工作区或其上级）。\n" +
+            "若在 macOS 上首次访问受保护路径，可能会出现系统权限提示。"
+        : "请选择本会话里 Executor 常读写的目录（例如你的工作区或其上级）。",
+  };
+  if (process.platform === "darwin") {
+    opts.securityScopedBookmarks = true;
+  }
+
+  try {
+    const result = await dialog.showOpenDialog(bw, opts);
+    if (result.canceled) {
+      return { ok: false, error: "cancelled" };
+    }
+    const filePaths = Array.isArray(result.filePaths) ? result.filePaths.filter(Boolean) : [];
+    if (filePaths.length === 0) {
+      return { ok: false, error: "cancelled" };
+    }
+    return { ok: true, paths: filePaths };
+  } catch (e) {
+    return { ok: false, error: e?.message || String(e) };
+  }
+});
+
+ipcMain.handle("app:warmMacosFilesystemPrivacyProbes", () => warmupMacosFilesystemPrivacyProbes());
 
 /**
  * 与 tray「Quit」一致：before-quit 在 !isForceQuitRequested 时会 preventDefault；electron-updater

@@ -472,6 +472,10 @@ function registerIpcHandlers(opts) {
     }),
   );
 
+  ipcMain.handle("core:system:macosFilesystemPrivacyProbe", async () =>
+    requestRuntimeWithAutoStart("/core/system/macos-filesystem-privacy-probe", { method: "GET" }),
+  );
+
   ipcMain.handle("app:openLocalPath", async (_event, payload) => {
     const raw = payload && typeof payload.path === "string" ? payload.path.trim() : "";
     if (!raw || raw.includes("\0")) {
@@ -486,6 +490,8 @@ function registerIpcHandlers(opts) {
     const err = await shell.openPath(normalized);
     return err ? { ok: false, error: err } : { ok: true };
   });
+
+  /** @see main.js `app:chooseDirectoryForFilesystemAccess`（须早注册，故放在主入口） */
 
   ipcMain.handle("app:getVersion", () => app.getVersion());
   ipcMain.handle("app:getBundledManifest", () => {

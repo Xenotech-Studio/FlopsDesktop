@@ -4048,12 +4048,109 @@ button.executor-core-id-btn:hover .executor-core-id--full {
   display: flex;
   align-items: center;
   gap: 10px;
+  flex-wrap: wrap;
 }
 
 .executor-switch-label {
   flex: 1;
   font-size: 13px;
   color: #262626;
+}
+
+.executor-switch-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.executor-fs-shield-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* 悬停说明：portaled + fixed，避免 Electron 原生 title 延迟/不显示，且不被设置主栏 overflow 裁剪 */
+.executor-fs-shield-tooltip.executor-fs-shield-tooltip--fixed {
+  box-sizing: border-box;
+  padding: 8px 10px;
+  max-height: min(200px, 40vh);
+  overflow-y: auto;
+  font-size: 12px;
+  line-height: 1.45;
+  font-weight: 400;
+  text-align: left;
+  white-space: normal;
+  word-break: break-word;
+  color: #171717;
+  background: #ffffff;
+  border: 1px solid #e5e5e5;
+  border-radius: 8px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
+}
+
+/* 与 `.startup-toggle` 同高 24px（宽 44 的跑道旁放 24×24 图标按钮） */
+.executor-fs-shield-btn {
+  box-sizing: border-box;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  margin: 0;
+  border: 1px solid #d4d4d4;
+  border-radius: 8px;
+  background: #fafafa;
+  color: #404040;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition:
+    background 0.12s ease,
+    border-color 0.12s ease,
+    box-shadow 0.12s ease;
+}
+
+.executor-fs-shield-btn:hover:not(:disabled) {
+  background: #f3f4f6;
+  border-color: #c4c4c4;
+}
+
+.executor-fs-shield-btn:active:not(:disabled) {
+  background: #e5e5e5;
+}
+
+.executor-fs-shield-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.executor-fs-shield-btn:disabled.executor-fs-shield-btn--busy {
+  opacity: 1;
+  cursor: wait;
+}
+
+@keyframes executor-fs-shield-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.executor-fs-shield-spinner {
+  display: block;
+  animation: executor-fs-shield-spin 0.75s linear infinite;
+}
+
+.executor-fs-shield-btn:focus-visible {
+  outline: 2px solid rgba(0, 95, 184, 0.55);
+  outline-offset: 1px;
+}
+
+.executor-fs-hook-status {
+  margin: 8px 0 0;
+  padding: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #525252;
 }
 
 .btn-compact {

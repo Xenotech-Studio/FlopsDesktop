@@ -96,6 +96,11 @@ contextBridge.exposeInMainWorld("flopsCore", {
   getBundledManifest: () => ipcRenderer.invoke("app:getBundledManifest"),
   openExternal: (url) => ipcRenderer.invoke("app:openExternal", url),
   openLocalPath: (payload) => ipcRenderer.invoke("app:openLocalPath", payload),
+  chooseDirectoryForFilesystemAccess: () => ipcRenderer.invoke("app:chooseDirectoryForFilesystemAccess"),
+  /** macOS：对常用用户路径做 stat/opendir，触发系统文件访问类提示（与选文件夹书签不同） */
+  warmMacosFilesystemPrivacyProbes: () => ipcRenderer.invoke("app:warmMacosFilesystemPrivacyProbes"),
+  /** macOS：由 Core（Python）进程对相同思路的路径再试探一遍（与主进程分列 TCC） */
+  warmMacosFilesystemPrivacyProbeViaCore: () => ipcRenderer.invoke("core:system:macosFilesystemPrivacyProbe"),
   checkForUpdates: () => ipcRenderer.invoke("app:checkForUpdates"),
   quitAndInstall: () => ipcRenderer.invoke("app:quitAndInstall"),
   getVersionHistory: () => ipcRenderer.invoke("app:getVersionHistory"),

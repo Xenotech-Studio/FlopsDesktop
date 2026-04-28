@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Monitor, Play, RotateCw, Square } from "lucide-react";
+import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { Loader2, Monitor, Play, RotateCw, Shield, Square } from "lucide-react";
 import { getExecutorCapabilityLabel, RUNTIME_INFO_POLL_INTERVAL_MS } from "../constants.js";
 
 /**
@@ -41,7 +42,11 @@ function deriveExecutorCardState(p) {
 /**
  * 设置 → Executor：本机作为执行端的运行状态、少量手动操作与路径策略。
  */
+const MAC_FS_SHIELD_TOOLTIP =
+  "【macOS 一次性向导】**先后两步**：先在 **Electron 主进程**对上述常用路径逐项访问；再在 **Flops Core（Python）进程**中重复一遍同名路径。**系统可能为多张「是否允许访问…」**；两处都跑完本条向导才结束。仍不能替代「系统设置 → 隐私与安全性」里的全盘权限。需 Core 已在本机就绪（可先启动桌面或稍后由向导自动拉起）。";
+
 export default function ExecuterTab({
+  coreApi,
   session,
   runtimeInfo,
   runtimeUp,
@@ -63,6 +68,82 @@ export default function ExecuterTab({
   runtimeControlError,
   onExecutorDeviceNameSave,
 }) {
+  const fsShieldTooltipId = useId();
+  const fsShieldWrapRef = useRef(null);
+  const fsShieldTipRef = useRef(null);
+  const fsShieldHideTimerRef = useRef(null);
+  const [fsShieldTipOpen, setFsShieldTipOpen] = useState(false);
+  const [fsShieldTipRect, setFsShieldTipRect] = useState(null);
+
+  const clearFsShieldHideTimer = useCallback(() => {
+    if (fsShieldHideTimerRef.current != null) {
+      clearTimeout(fsShieldHideTimerRef.current);
+      fsShieldHideTimerRef.current = null;
+    }
+  }, []);
+
+  const positionFsShieldTip = useCallback(() => {
+    const el = fsShieldWrapRef.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const pad = 10;
+    const maxW = Math.min(320, window.innerWidth - 2 * pad);
+    /** 卡片右边与图标按钮右边对齐（再夹进可视区域） */
+    let left = r.right - maxW;
+    left = Math.max(pad, Math.min(left, window.innerWidth - maxW - pad));
+    /** 卡片底边与图标按钮顶边仅留 gap；高度用实测值，不用假定大高度（避免整块「飘在上空」） */
+    const gap = 6;
+    const tipEl = fsShieldTipRef.current;
+    let h = tipEl?.getBoundingClientRect?.()?.height ?? 0;
+    if (!(h > 0)) {
+      h = 96;
+    }
+
+    let top = r.top - gap - h;
+    let placementBelow = false;
+    if (top < pad) {
+      placementBelow = true;
+      top = r.bottom + gap;
+    }
+
+    if (placementBelow && top + h > window.innerHeight - pad) {
+      top = Math.max(pad, window.innerHeight - pad - h);
+    }
+
+    setFsShieldTipRect({ top, left, width: maxW });
+  }, []);
+
+  const scheduleCloseFsShieldTip = useCallback(() => {
+    clearFsShieldHideTimer();
+    fsShieldHideTimerRef.current = window.setTimeout(() => {
+      setFsShieldTipOpen(false);
+      setFsShieldTipRect(null);
+    }, 120);
+  }, [clearFsShieldHideTimer]);
+
+  const openFsShieldTip = useCallback(() => {
+    clearFsShieldHideTimer();
+    positionFsShieldTip();
+    setFsShieldTipOpen(true);
+  }, [clearFsShieldHideTimer, positionFsShieldTip]);
+
+  useLayoutEffect(() => {
+    if (!fsShieldTipOpen) {
+      setFsShieldTipRect(null);
+      return;
+    }
+    positionFsShieldTip();
+    const onMove = () => positionFsShieldTip();
+    window.addEventListener("resize", onMove);
+    window.addEventListener("scroll", onMove, true);
+    return () => {
+      window.removeEventListener("resize", onMove);
+      window.removeEventListener("scroll", onMove, true);
+    };
+  }, [fsShieldTipOpen, positionFsShieldTip]);
+
+  useEffect(() => () => clearFsShieldHideTimer(), [clearFsShieldHideTimer]);
+
   const deviceId = runtimeInfo?.device?.device_id ? String(runtimeInfo.device.device_id) : "";
   const coreVer = runtimeInfo?.core_version ? String(runtimeInfo.core_version) : "";
   const execReg = Boolean(runtimeInfo?.executor?.registered);
@@ -136,6 +217,13 @@ export default function ExecuterTab({
 
   useEffect(() => () => clearDeviceIdCopyTimer(), [clearDeviceIdCopyTimer]);
 
+  useEffect(
+    () => () => {
+      if (fsWarmTimerRef.current) clearTimeout(fsWarmTimerRef.current);
+    },
+    [],
+  );
+
   const copyDeviceId = useCallback(async () => {
     if (!deviceId) return;
     try {
@@ -151,6 +239,79 @@ export default function ExecuterTab({
   const [deviceNameEditing, setDeviceNameEditing] = useState(false);
   const [deviceNameDraft, setDeviceNameDraft] = useState("");
   const deviceNameInputRef = useRef(null);
+
+  /** macOS：主进程逐项访问常用路径，触发系统「文件访问」类提示（不等同于选文件夹 security-scoped bookmark） */
+  const [fsWarmBusy, setFsWarmBusy] = useState(false);
+  const [fsWarmHint, setFsWarmHint] = useState("");
+  const fsWarmTimerRef = useRef(null);
+  const fsWarmRunRef = useRef(false);
+
+  useEffect(() => {
+    if (!fsWarmBusy) return;
+    clearFsShieldHideTimer();
+    setFsShieldTipOpen(false);
+    setFsShieldTipRect(null);
+  }, [fsWarmBusy, clearFsShieldHideTimer]);
+
+  const runFilesystemAccessWarmup = useCallback(async () => {
+    if (
+      !coreApi?.warmMacosFilesystemPrivacyProbes ||
+      typeof coreApi?.warmMacosFilesystemPrivacyProbeViaCore !== "function" ||
+      fsWarmRunRef.current
+    ) {
+      return;
+    }
+    fsWarmRunRef.current = true;
+    if (fsWarmTimerRef.current) {
+      clearTimeout(fsWarmTimerRef.current);
+      fsWarmTimerRef.current = null;
+    }
+    setFsWarmBusy(true);
+    setFsWarmHint("");
+    try {
+      const mainR = await coreApi.warmMacosFilesystemPrivacyProbes();
+      if (!mainR || mainR.ok !== true) {
+        const e = typeof mainR?.error === "string" ? mainR.error : "";
+        setFsWarmHint(e || "主进程未完成探测");
+        fsWarmTimerRef.current = setTimeout(() => setFsWarmHint(""), 8000);
+        return;
+      }
+      let coreR;
+      try {
+        coreR = await coreApi.warmMacosFilesystemPrivacyProbeViaCore();
+      } catch (e) {
+        setFsWarmHint(
+          `Electron 主进程已探测完毕；访问 Core 向导失败（请确认 Flops Core 在本机可达并已更新）：${
+            e?.message || String(e)
+          }`,
+        );
+        fsWarmTimerRef.current = setTimeout(() => setFsWarmHint(""), 11000);
+        return;
+      }
+      if (!coreR || coreR.ok !== true) {
+        const e = typeof coreR?.error === "string" ? coreR.error : "";
+        setFsWarmHint(`主进程已完成；Core 侧未完成：${e || "未知错误"}`);
+        fsWarmTimerRef.current = setTimeout(() => setFsWarmHint(""), 9000);
+        return;
+      }
+      const mainCnt =
+        typeof mainR.count === "number" ? mainR.count : Array.isArray(mainR.probes) ? mainR.probes.length : 0;
+      const coreCnt =
+        typeof coreR.count === "number" ? coreR.count : Array.isArray(coreR.probes) ? coreR.probes.length : 0;
+      setFsWarmHint(
+        mainCnt > 0 && coreCnt > 0
+          ? `探测结束：Electron 主进程已试探 ${mainCnt} 条路径；Flops Core（Python）已试探 ${coreCnt} 条路径（请在此前弹出的对话框中逐项处理）。`
+          : "探测结束：主进程与 Core 均已完成向导。",
+      );
+      fsWarmTimerRef.current = setTimeout(() => setFsWarmHint(""), 11000);
+    } catch (e) {
+      setFsWarmHint(e?.message || String(e));
+      fsWarmTimerRef.current = setTimeout(() => setFsWarmHint(""), 6000);
+    } finally {
+      fsWarmRunRef.current = false;
+      setFsWarmBusy(false);
+    }
+  }, [coreApi]);
 
   useEffect(() => {
     if (!deviceNameEditing || !deviceNameInputRef.current) return;
@@ -195,6 +356,7 @@ export default function ExecuterTab({
   }, [canEditDeviceName, cancelEditDeviceName, deviceName, deviceNameDraft, onExecutorDeviceNameSave]);
 
   return (
+    <>
     <div className="executor-tab-root">
       {executorConfigSaveError ? (
         <div className="executor-tab-save-error" role="alert">
@@ -404,23 +566,108 @@ export default function ExecuterTab({
               </label>
               <div className="executor-switch-row">
                 <span className="executor-switch-label">允许访问工作区外路径</span>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={executorAllowOutside}
-                  onClick={onExecutorAllowOutsideToggle}
-                  className={`startup-toggle${executorAllowOutside ? " is-on" : ""}`}
-                  title={
-                    executorAllowOutside ? "已允许操作父目录等工作区外路径（仍存在安全检查）" : "仅限默认工作区目录树下操作"
-                  }
-                >
-                  <span className="startup-toggle-thumb" />
-                </button>
+                <div className="executor-switch-controls">
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={executorAllowOutside}
+                    onClick={() => {
+                      const turningOn = !executorAllowOutside;
+                      onExecutorAllowOutsideToggle();
+                      if (
+                        turningOn &&
+                        coreApi?.platform === "darwin" &&
+                        typeof coreApi?.warmMacosFilesystemPrivacyProbes === "function" &&
+                        typeof coreApi?.warmMacosFilesystemPrivacyProbeViaCore === "function"
+                      ) {
+                        void runFilesystemAccessWarmup();
+                      }
+                    }}
+                    className={`startup-toggle${executorAllowOutside ? " is-on" : ""}`}
+                    title={
+                      executorAllowOutside ? "已允许操作父目录等工作区外路径（仍存在安全检查）" : "仅限默认工作区目录树下操作"
+                    }
+                  >
+                    <span className="startup-toggle-thumb" />
+                  </button>
+                  {coreApi?.platform === "darwin" &&
+                  typeof coreApi?.warmMacosFilesystemPrivacyProbes === "function" &&
+                  typeof coreApi?.warmMacosFilesystemPrivacyProbeViaCore === "function" ? (
+                    <div
+                      ref={fsShieldWrapRef}
+                      className="executor-fs-shield-wrap"
+                      onPointerEnter={() => {
+                        if (!fsWarmBusy) openFsShieldTip();
+                      }}
+                      onPointerLeave={(e) => {
+                        const next = e.relatedTarget;
+                        if (
+                          next instanceof Node &&
+                          fsShieldTipRef.current &&
+                          typeof fsShieldTipRef.current.contains === "function" &&
+                          fsShieldTipRef.current.contains(next)
+                        ) {
+                          return;
+                        }
+                        scheduleCloseFsShieldTip();
+                      }}
+                    >
+                      <button
+                        type="button"
+                        className={`executor-fs-shield-btn${fsWarmBusy ? " executor-fs-shield-btn--busy" : ""}`}
+                        aria-label={
+                          fsWarmBusy
+                            ? "正在逐个访问路径以触发系统权限，请稍候"
+                            : "一次性触发 macOS 常用路径的文件访问系统提示"
+                        }
+                        aria-busy={fsWarmBusy}
+                        aria-describedby={fsShieldTipOpen && !fsWarmBusy ? fsShieldTooltipId : undefined}
+                        disabled={fsWarmBusy}
+                        onClick={() => void runFilesystemAccessWarmup()}
+                      >
+                        {fsWarmBusy ? (
+                          <Loader2 size={14} strokeWidth={2} className="executor-fs-shield-spinner" aria-hidden />
+                        ) : (
+                          <Shield size={14} strokeWidth={2} aria-hidden />
+                        )}
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
               </div>
+              {coreApi?.platform === "darwin" && fsWarmHint ? (
+                <p className="executor-fs-hook-status" role="status">
+                  {fsWarmHint}
+                </p>
+              ) : null}
             </>
           )}
         </section>
       ) : null}
     </div>
+    {fsShieldTipOpen &&
+    fsShieldTipRect &&
+    typeof document !== "undefined" &&
+    createPortal(
+      <div
+        ref={fsShieldTipRef}
+        id={fsShieldTooltipId}
+        role="tooltip"
+        className="executor-fs-shield-tooltip executor-fs-shield-tooltip--fixed"
+        style={{
+          position: "fixed",
+          top: fsShieldTipRect.top,
+          left: fsShieldTipRect.left,
+          width: fsShieldTipRect.width,
+          zIndex: 100002,
+        }}
+        onPointerEnter={clearFsShieldHideTimer}
+        onPointerLeave={scheduleCloseFsShieldTip}
+      >
+        {MAC_FS_SHIELD_TOOLTIP}
+      </div>,
+      document.body,
+    )}
+    </>
   );
 }

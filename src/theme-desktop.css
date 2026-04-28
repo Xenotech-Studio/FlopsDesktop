@@ -735,6 +735,28 @@ html[data-theme="dark"] .executor-switch-label {
   color: var(--dt-text);
 }
 
+html[data-theme="dark"] .executor-fs-shield-btn {
+  border-color: var(--dt-border);
+  background: var(--dt-muted);
+  color: var(--dt-text);
+}
+
+html[data-theme="dark"] .executor-fs-shield-btn:hover:not(:disabled) {
+  background: var(--dt-hover);
+  border-color: var(--dt-border);
+}
+
+html[data-theme="dark"] .executor-fs-hook-status {
+  color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .executor-fs-shield-tooltip.executor-fs-shield-tooltip--fixed {
+  background: var(--dt-raised);
+  border-color: var(--dt-border);
+  color: var(--dt-text);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+
 html[data-theme="dark"] .settings-sidebar-title {
   color: var(--dt-text);
 }

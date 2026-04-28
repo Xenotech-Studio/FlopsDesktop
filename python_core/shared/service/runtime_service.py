@@ -1335,6 +1335,12 @@ class RuntimeService:
 
         return {"ok": True, "message": "Cancel signal sent", "cloud": cloud_result}
 
+    def warm_macos_filesystem_privacy_probe(self) -> Dict[str, Any]:
+        """桌面端向导：在 Python Core 进程中对用户目录做试探访问，触发与主进程分离的 TCC 提示。"""
+        from ..macos_fs_privacy_probe import run_python_probe
+
+        return run_python_probe()
+
     def runtime_info(self) -> Dict[str, Any]:
         device = self._device_info()
         with self._executor_lock:

@@ -1950,6 +1950,7 @@ export default function SettingsTab({
                 本机作为执行端：与对话侧配合的 Core 状态、可手动启停与路径策略。
               </p>
               <ExecuterTab
+                coreApi={coreApi}
                 session={session}
                 runtimeInfo={runtimeInfo}
                 runtimeUp={runtimeUp}

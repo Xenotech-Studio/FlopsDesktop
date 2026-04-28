@@ -163,6 +163,9 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                 if path == "/core/local_executor/devices":
                     _json_response(self, 200, service.proxy_local_executor_devices())
                     return
+                if path == "/core/system/macos-filesystem-privacy-probe":
+                    _json_response(self, 200, service.warm_macos_filesystem_privacy_probe())
+                    return
                 for _fd_prefix in ("/core/flowdoc/tree/item/", "/v1/flowdoc/tree/item/"):
                     if path.startswith(_fd_prefix):
                         item_suffix = path.split(_fd_prefix, 1)[-1]
