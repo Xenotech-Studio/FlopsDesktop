@@ -12,28 +12,30 @@ export default function SettingsSkillsHub({ coreApi, onGoToExecutorTab, session 
 
   return (
     <div className="settings-skills-hub-wrap">
-      <div className="settings-agent-tabs-wrap" role="tablist" aria-label="技能">
-        <div className="settings-agent-tab-row">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={topTab === "manage"}
-            aria-label="本机工作区已安装技能"
-            className={`settings-agent-tab${topTab === "manage" ? " is-active" : ""}`}
-            onClick={() => setTopTab("manage")}
-          >
-            本地
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={topTab === "discover"}
-            aria-label="目录浏览与安装技能"
-            className={`settings-agent-tab${topTab === "discover" ? " is-active" : ""}`}
-            onClick={() => setTopTab("discover")}
-          >
-            发现
-          </button>
+      <div className="settings-skills-hub-tabbar">
+        <div className="settings-agent-tabs-wrap" role="tablist" aria-label="技能">
+          <div className="settings-agent-tab-row">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={topTab === "manage"}
+              aria-label="本机工作区已安装技能"
+              className={`settings-agent-tab${topTab === "manage" ? " is-active" : ""}`}
+              onClick={() => setTopTab("manage")}
+            >
+              本地
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={topTab === "discover"}
+              aria-label="目录浏览与安装技能"
+              className={`settings-agent-tab${topTab === "discover" ? " is-active" : ""}`}
+              onClick={() => setTopTab("discover")}
+            >
+              发现
+            </button>
+          </div>
         </div>
       </div>
       {topTab === "manage" ? (

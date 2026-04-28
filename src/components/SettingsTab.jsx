@@ -1,5 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowUpDown, Check, ChevronDown, ChevronRight, GripVertical, RefreshCw } from "lucide-react";
+import {
+  ArrowUpDown,
+  BrainCog,
+  ChartColumn,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Cpu,
+  Download,
+  GripVertical,
+  PawPrint,
+  RefreshCw,
+  SlidersHorizontal,
+  Zap,
+} from "lucide-react";
 import {
   USAGE_CURRENCY_USD,
   USAGE_CURRENCY_CNY,
@@ -498,14 +512,15 @@ export default function SettingsTab({
     };
   }, [activeSection, applyDeskPetSettings, coreApi]);
 
+  /** 侧栏图标与 FlopsWeb `SETTINGS_SECTIONS` 对齐：同类目用同一 lucide 图标 */
   const sections = [
-    { id: "models", label: "模型" },
-    { id: "general", label: "常规" },
-    { id: "deskPet", label: "桌宠" },
-    { id: "agents", label: "Agents" },
-    { id: "skills", label: "技能" },
-    { id: "usage", label: "用量统计" },
-    { id: "updates", label: "应用更新" },
+    { id: "general", label: "常规", Icon: SlidersHorizontal },
+    { id: "models", label: "模型", Icon: Cpu },
+    { id: "usage", label: "用量统计", Icon: ChartColumn },
+    { id: "agents", label: "身份与记忆", Icon: BrainCog },
+    { id: "deskPet", label: "桌宠", Icon: PawPrint },
+    { id: "skills", label: "技能", Icon: Zap },
+    { id: "updates", label: "应用更新", Icon: Download },
   ];
 
   const hasAgentDraftChanges = useMemo(() => {
@@ -577,22 +592,29 @@ export default function SettingsTab({
       <nav className="settings-sidebar">
         <h3 className="settings-sidebar-title">设置</h3>
         <ul className="settings-sidebar-list">
-          {sections.map((item) => (
-            <li key={item.id}>
-              <button
-                className={`settings-sidebar-item${activeSection === item.id ? " is-active" : ""}`}
-                onClick={() => onSectionChange(item.id)}
-              >
-                {item.label}
-              </button>
-            </li>
-          ))}
+          {sections.map((item) => {
+            const SidebarIcon = item.Icon;
+            return (
+              <li key={item.id}>
+                <button
+                  type="button"
+                  className={`settings-sidebar-item${activeSection === item.id ? " is-active" : ""}`}
+                  onClick={() => onSectionChange(item.id)}
+                >
+                  <span className="settings-sidebar-item-icon" aria-hidden>
+                    <SidebarIcon size={16} strokeWidth={2} />
+                  </span>
+                  <span className="settings-sidebar-item-label">{item.label}</span>
+                </button>
+              </li>
+            );
+          })}
         </ul>
       </nav>
       <div className={`settings-main${activeSection === "agents" ? " settings-main--agents" : ""}`}>
         <div className="settings-sections">
           {activeSection === "models" ? (
-            <section className="settings-section">
+            <section className="settings-section settings-section--models-allowlist">
               <h4 className="settings-section-title">模型 allowlist</h4>
               <p className="settings-section-desc">
                 聊天页模型列表 = 已启用供应商 ∩ 下方模型勾选 ∩（Flops Resource Node 还须在线节点上报该模型）。每个分组标题：展开箭头 →
@@ -662,9 +684,13 @@ export default function SettingsTab({
                     return orderKeys.map((providerKey) => {
                       const entries = groups[providerKey];
                       if (!entries || entries.length === 0) return null;
-                      const isExpanded = allowlistProvidersExpanded[providerKey] !== false;
+                      const isExpanded = allowlistProvidersExpanded[providerKey] === true;
                       const providerTitle = providerKeyLabel(catalog, providerKey);
                       const vendorChecked = (allowlistProviderKeys || []).includes(providerKey);
+                      const totalModels = entries.length;
+                      const startedModels = vendorChecked
+                        ? entries.filter(([_, modelId]) => allowlistSelectedIds.includes(modelId)).length
+                        : 0;
                       return (
                         <div key={providerKey} className="allowlist-provider-section">
                           <div className="allowlist-provider-header">
@@ -677,9 +703,9 @@ export default function SettingsTab({
                             >
                               <span className="allowlist-provider-chevron">
                                 {isExpanded ? (
-                                  <ChevronDown size={18} />
+                                  <ChevronDown size={15} aria-hidden />
                                 ) : (
-                                  <ChevronRight size={18} />
+                                  <ChevronRight size={15} aria-hidden />
                                 )}
                               </span>
                             </button>
@@ -699,7 +725,12 @@ export default function SettingsTab({
                               onClick={() => onAllowlistProviderToggle(providerKey)}
                             >
                               <span className="allowlist-provider-name">{providerTitle}</span>
-                              <span className="allowlist-provider-count">{entries.length}</span>
+                              <span
+                                className="allowlist-provider-count"
+                                title="供应商已启用且已在目录中勾选：可用模型数 / 该供应商下列出的模型总数"
+                              >
+                                {startedModels}/{totalModels} 已启动
+                              </span>
                             </button>
                           </div>
                           {isExpanded ? (
@@ -1067,86 +1098,83 @@ export default function SettingsTab({
           {activeSection === "agents" ? (
             <section className="settings-section settings-section--agents">
               <div className="settings-agents-head">
-                <h4 className="settings-section-title">Agents 与记忆系统</h4>
+                <h4 className="settings-section-title">身份与记忆</h4>
                 {agentErr ? <p className="error-message settings-error">{agentErr}</p> : null}
               </div>
 
               <div className="settings-agents-workspace">
                 <div className="settings-agent-tabs-wrap">
-                  {agentIds.length > 0 ? (
-                    <div className="settings-agent-tabs-head">
-                      <span className="settings-agent-tabs-head-title">AGENTS</span>
-                      {agentIds.length > 1 ? (
-                        <div className="settings-agent-tabs-head-actions">
-                          {agentReorderMode ? (
-                            <button
-                              type="button"
-                              className="settings-agent-tabs-head-icon"
-                              title="完成排序"
-                              aria-label="完成排序"
-                              onClick={() => setAgentReorderMode(false)}
+                  <div className="settings-agent-tabs-line">
+                    <div className="settings-agent-tab-row settings-agent-tab-row--agent-ids">
+                      {agentIds.length > 0 ? (
+                        agentIds.map((id) =>
+                          agentReorderMode && agentIds.length > 1 ? (
+                            <div
+                              key={id}
+                              className="settings-agent-order-row"
+                              onDragOver={handleAgentRowDragOver}
+                              onDrop={(ev) => handleAgentRowDrop(ev, id)}
                             >
-                              <Check size={13} strokeWidth={1.5} aria-hidden />
-                            </button>
+                              <span
+                                className="settings-agent-order-handle"
+                                draggable
+                                onDragStart={(ev) => handleAgentDragStart(ev, id)}
+                                onDragEnd={handleAgentDragEnd}
+                                title="拖曳排序"
+                                aria-label={`拖曳排序 ${id}`}
+                              >
+                                <GripVertical size={14} aria-hidden />
+                              </span>
+                              <button
+                                type="button"
+                                className={`settings-agent-tab${selectedAgentId === id ? " is-active" : ""}`}
+                                onClick={() => setSelectedAgentId(id)}
+                              >
+                                {id}
+                              </button>
+                            </div>
                           ) : (
                             <button
-                              type="button"
-                              className="settings-agent-tabs-head-icon"
-                              title="调整顺序"
-                              aria-label="调整顺序"
-                              onClick={() => setAgentReorderMode(true)}
-                            >
-                              <ArrowUpDown size={13} strokeWidth={1.5} aria-hidden />
-                            </button>
-                          )}
-                        </div>
-                      ) : null}
-                    </div>
-                  ) : null}
-                  <div className="settings-agent-tab-row">
-                    {agentIds.length > 0 ? (
-                      agentIds.map((id) =>
-                        agentReorderMode && agentIds.length > 1 ? (
-                          <div
-                            key={id}
-                            className="settings-agent-order-row"
-                            onDragOver={handleAgentRowDragOver}
-                            onDrop={(ev) => handleAgentRowDrop(ev, id)}
-                          >
-                            <span
-                              className="settings-agent-order-handle"
-                              draggable
-                              onDragStart={(ev) => handleAgentDragStart(ev, id)}
-                              onDragEnd={handleAgentDragEnd}
-                              title="拖曳排序"
-                              aria-label={`拖曳排序 ${id}`}
-                            >
-                              <GripVertical size={14} aria-hidden />
-                            </span>
-                            <button
+                              key={id}
                               type="button"
                               className={`settings-agent-tab${selectedAgentId === id ? " is-active" : ""}`}
                               onClick={() => setSelectedAgentId(id)}
                             >
                               {id}
                             </button>
-                          </div>
+                          ),
+                        )
+                      ) : (
+                        <span className="conversation-meta startup-toggle-status">
+                          {agentIdsLoading ? "加载 Agent 中..." : "暂无可用 Agent"}
+                        </span>
+                      )}
+                    </div>
+                    {agentIds.length > 1 ? (
+                      <div className="settings-agent-tabs-head-actions">
+                        {agentReorderMode ? (
+                          <button
+                            type="button"
+                            className="settings-agent-tabs-head-icon"
+                            title="完成排序"
+                            aria-label="完成排序"
+                            onClick={() => setAgentReorderMode(false)}
+                          >
+                            <Check size={13} strokeWidth={1.5} aria-hidden />
+                          </button>
                         ) : (
                           <button
-                            key={id}
                             type="button"
-                            className={`settings-agent-tab${selectedAgentId === id ? " is-active" : ""}`}
-                            onClick={() => setSelectedAgentId(id)}
+                            className="settings-agent-tabs-head-icon"
+                            title="调整顺序"
+                            aria-label="调整顺序"
+                            onClick={() => setAgentReorderMode(true)}
                           >
-                            {id}
+                            <ArrowUpDown size={13} strokeWidth={1.5} aria-hidden />
                           </button>
-                        ),
-                      )
-                    ) : (
-                      <span className="conversation-meta startup-toggle-status">
-                        {agentIdsLoading ? "加载 Agent 中..." : "暂无可用 Agent"}
-                      </span>
-                    )}
+                        )}
+                      </div>
+                    ) : null}
                   </div>
                 </div>
 

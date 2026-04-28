@@ -5,6 +5,48 @@
   margin: 0 auto;
 }
 
+/**
+ * 顶部「本地 / 发现」：sticky 在 .settings-main 滚动条视口顶端，不改为内部滚动，
+ * 纵向滚动条仍附着在主内容列最右侧（与整页一致）。
+ *
+ * 「更上方仍会透出」的处理：不透明背景 + stacking + ::before 向上垫一条同色带，
+ * 盖住主栏 padding-top 等区域与内容上滑时在顶层的缝 / 错位。
+ *
+ * z-index 须低于下拉（.skills-hub-registry-menu: 50）、高于下方滚动正文。
+ */
+.settings-skills-hub-tabbar {
+  position: sticky;
+  top: 0;
+  z-index: 45;
+  padding: 4px 0 0;
+  margin-bottom: 0;
+  background: #ffffff;
+  isolation: isolate;
+}
+
+.settings-skills-hub-tabbar::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 100%;
+  height: 28px;
+  background: inherit;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.settings-skills-hub-tabbar .settings-agent-tabs-wrap {
+  position: relative;
+  z-index: 1;
+  margin-bottom: 0;
+}
+
+.settings-skills-hub-tabbar .settings-agent-tab-row {
+  position: relative;
+  z-index: 1;
+}
+
 /* 顶栏 tab 与 Agents 页共用 app.css：.settings-agent-tabs-wrap / .settings-agent-tab-row / .settings-agent-tab */
 
 /* 问号悬停说明：弹层 left:0 相对「标题行」父级左对齐，勿在 .settings-help-hint 上设 position */

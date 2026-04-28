@@ -506,6 +506,10 @@ html[data-theme="dark"] .settings-main {
   background: var(--dt-bg);
 }
 
+html[data-theme="dark"] .settings-skills-hub-tabbar {
+  background: var(--dt-bg);
+}
+
 html[data-theme="dark"] .settings-main::-webkit-scrollbar-thumb {
   background: var(--dt-strong);
 }
@@ -742,6 +746,7 @@ html[data-theme="dark"] .allowlist-provider-name {
 
 html[data-theme="dark"] .allowlist-provider-count {
   color: var(--dt-text-dim);
+  background: var(--dt-strong);
 }
 
 html[data-theme="dark"] .allowlist-checkbox-list::-webkit-scrollbar-thumb {
@@ -799,8 +804,8 @@ html[data-theme="dark"] .settings-agents-footer {
   background: var(--dt-bg);
 }
 
-html[data-theme="dark"] .settings-agent-tabs-head-title {
-  color: var(--dt-text-dim);
+html[data-theme="dark"] .settings-agent-tabs-line {
+  border-bottom-color: var(--dt-border);
 }
 
 html[data-theme="dark"] .settings-agent-tabs-head-icon {

@@ -156,7 +156,7 @@ function App() {
   const [allowlistProviderKeys, setAllowlistProviderKeys] = useState(() => []);
   const [allowlistSaveError, setAllowlistSaveError] = useState("");
   const [allowlistProvidersExpanded, setAllowlistProvidersExpanded] = useState(() => ({}));
-  const [activeSettingsSection, setActiveSettingsSection] = useState("models");
+  const [activeSettingsSection, setActiveSettingsSection] = useState("general");
   const [settingsAgentsTargetAgentId, setSettingsAgentsTargetAgentId] = useState("");
   const [settingsAgentsFocusToken, setSettingsAgentsFocusToken] = useState(0);
   const [showTokenUsageInChat, setShowTokenUsageInChat] = useState(true);
@@ -602,21 +602,6 @@ function App() {
         setAllowlistSaveError(e?.message || String(e));
       });
   }, [activeTab, session, coreApi]);
-
-  /** 供应商分组折叠默认值：新进 key 时 boundlessai 默认收起，其余展开 */
-  useEffect(() => {
-    const cat = modelConfigForSettings?.allowlist_provider_catalog;
-    if (!Array.isArray(cat) || cat.length === 0) return;
-    setAllowlistProvidersExpanded((prev) => {
-      const next = { ...prev };
-      for (const e of cat) {
-        const key = e && e.key;
-        if (!key || Object.prototype.hasOwnProperty.call(next, key)) continue;
-        next[key] = key !== "boundlessai";
-      }
-      return next;
-    });
-  }, [modelConfigForSettings?.allowlist_provider_catalog]);
 
   /** 仅在下拉打开时拉取，用于「历史对话」下拉列表，不参与 tab 行 */
   async function loadHistoryList() {
