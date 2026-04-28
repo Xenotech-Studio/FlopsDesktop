@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.0.16",
+    "date": "2026-04-29",
+    "changes": [
+      "配套 Core 0.1.18：分页历史、流式附件、macOS Core 协同"
+    ]
+  },
+  {
     "version": "0.0.15",
     "date": "2026-04-27",
     "changes": [
