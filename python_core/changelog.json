@@ -3,7 +3,10 @@
     "version": "0.1.18",
     "date": "2026-04-27",
     "changes": [
-      "GET 拉取会话支持 messages_limit；新增 messages/before 供桌面端上滚分页历史消息"
+      "GET 拉取会话支持 messages_limit；新增 messages/before 供桌面端上滚分页历史消息",
+      "本地上传附件改为分段读取上传，大文件更省内存",
+      "附件上传进度展示更完整，可随时取消且不反复提示",
+      "macOS：权限向导可在 Core 侧再试探常用目录"
     ]
   },
   {
