@@ -13,6 +13,7 @@ import {
   Monitor,
   RefreshCw,
   SlidersHorizontal,
+  User,
   Zap,
 } from "lucide-react";
 import {
@@ -28,6 +29,9 @@ import {
 import UsageStatsPanel from "./UsageStatsPanel.jsx";
 import SettingsSkillsHub from "./SettingsSkillsHub.jsx";
 import ExecuterTab from "./ExecuterTab.jsx";
+import EditProfileModal from "../userSystem/app/EditProfileModal.jsx";
+import ChangePasswordModal from "../userSystem/app/ChangePasswordModal.jsx";
+import AccountSecurityModal from "../userSystem/app/AccountSecurityModal.jsx";
 
 /** 与 FlopsWeb `Settings.jsx` 对齐：显示名/称呼名长度上限 */
 const AGENT_NAME_MAX = 64;
@@ -140,6 +144,7 @@ export default function SettingsTab({
   runtimeInfoRefreshing,
   runtimeControlError,
   session,
+  onLogout,
 }) {
   const handleOpenCliDownload = useCallback(async () => {
     const url = "https://flops.xenotech.studio/download";
@@ -533,6 +538,69 @@ export default function SettingsTab({
     };
   }, [activeSection, applyDeskPetSettings, coreApi]);
 
+  const [accountProfile, setAccountProfile] = useState(null);
+  const [accountProfileLoading, setAccountProfileLoading] = useState(false);
+  const [accountProfileError, setAccountProfileError] = useState("");
+  const [editProfileOpen, setEditProfileOpen] = useState(false);
+  const [changePasswordOpen, setChangePasswordOpen] = useState(false);
+  const [accountSecurityOpen, setAccountSecurityOpen] = useState(false);
+
+  const loadAccountProfile = useCallback(async () => {
+    if (!coreApi || typeof coreApi.validate !== "function" || !session) return;
+    setAccountProfileLoading(true);
+    setAccountProfileError("");
+    try {
+      const res = await coreApi.validate();
+      if (!res || res.ok === false) {
+        setAccountProfile(null);
+        setAccountProfileError(
+          typeof res?.error === "string" && res.error.trim() ? res.error : "无法加载用户信息",
+        );
+        return;
+      }
+      const u = res.user && typeof res.user === "object" ? res.user : {};
+      const id =
+        (typeof u.id === "string" && u.id.trim()) ||
+        (typeof u.user_id === "string" && u.user_id.trim()) ||
+        (session.user_id != null ? String(session.user_id).trim() : "");
+      setAccountProfile({
+        id,
+        nickname:
+          typeof u.nickname === "string"
+            ? u.nickname
+            : typeof u.display_name === "string"
+              ? u.display_name
+              : "",
+        avatarUrl:
+          typeof u.avatar_url === "string"
+            ? u.avatar_url
+            : typeof u.avatarUrl === "string"
+              ? u.avatarUrl
+              : "",
+      });
+    } catch (e) {
+      setAccountProfile(null);
+      setAccountProfileError(e?.message || String(e));
+    } finally {
+      setAccountProfileLoading(false);
+    }
+  }, [coreApi, session]);
+
+  useEffect(() => {
+    if (activeSection !== "account") return;
+    loadAccountProfile();
+  }, [activeSection, loadAccountProfile]);
+
+  const editProfileModalUser = useMemo(() => {
+    const id = session?.user_id != null ? String(session.user_id) : accountProfile?.id;
+    if (!id) return null;
+    return {
+      id,
+      nickname: accountProfile?.nickname ?? "",
+      avatarUrl: accountProfile?.avatarUrl ?? "",
+    };
+  }, [session, accountProfile]);
+
   /** 侧栏图标与 FlopsWeb `SETTINGS_SECTIONS` 对齐：同类目用同一 lucide 图标 */
   const sections = [
     { id: "general", label: "常规", Icon: SlidersHorizontal },
@@ -542,6 +610,7 @@ export default function SettingsTab({
     { id: "deskPet", label: "桌宠", Icon: PawPrint },
     { id: "skills", label: "技能", Icon: Zap },
     { id: "updates", label: "应用更新", Icon: Download },
+    { id: "account", label: "账号", Icon: User },
   ];
 
   const hasAgentDraftChanges = useMemo(() => {
@@ -1795,6 +1864,85 @@ export default function SettingsTab({
             </section>
           ) : null}
 
+          {activeSection === "account" ? (
+            <section className="settings-section">
+              <h4 className="settings-section-title">账号</h4>
+              <p className="settings-section-desc">
+                管理头像、昵称、登录密码与各设备登录会话；与 Flops Web 使用同一套后端。
+              </p>
+              {accountProfileLoading && accountProfile == null ? (
+                <p className="settings-section-desc">加载中…</p>
+              ) : null}
+              {accountProfileError ? <p className="error-message settings-error">{accountProfileError}</p> : null}
+              <div className="settings-account-overview">
+                <div className="settings-account-avatar-wrap" aria-hidden>
+                  {accountProfile?.avatarUrl ? (
+                    <img
+                      className="settings-account-avatar-img"
+                      src={accountProfile.avatarUrl}
+                      alt=""
+                    />
+                  ) : (
+                    <div className="settings-account-avatar-placeholder" aria-hidden>
+                      {(() => {
+                        const n = accountProfile?.nickname?.trim();
+                        if (n) return n.slice(0, 1).toUpperCase();
+                        const uid = session?.user_id != null ? String(session.user_id) : "";
+                        return uid ? uid.slice(0, 1).toUpperCase() : "?";
+                      })()}
+                    </div>
+                  )}
+                </div>
+                <div className="settings-account-meta">
+                  <div className="settings-account-name">
+                    {accountProfile?.nickname?.trim() ? accountProfile.nickname : "未设置昵称"}
+                  </div>
+                  <div className="settings-account-id">
+                    <span className="settings-account-id-label">用户 ID</span>
+                    <code>{session?.user_id != null ? String(session.user_id) : "—"}</code>
+                  </div>
+                </div>
+              </div>
+              <div className="settings-account-actions">
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={!editProfileModalUser}
+                  onClick={() => setEditProfileOpen(true)}
+                >
+                  编辑资料
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={!session?.user_id}
+                  onClick={() => setChangePasswordOpen(true)}
+                >
+                  修改密码
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={!session?.user_id}
+                  onClick={() => setAccountSecurityOpen(true)}
+                >
+                  账号与安全
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={!onLogout}
+                  onClick={() => {
+                    if (!window.confirm("确定在本设备退出登录？")) return;
+                    onLogout?.();
+                  }}
+                >
+                  退出登录
+                </button>
+              </div>
+            </section>
+          ) : null}
+
           {activeSection === "executor" ? (
             <section className="settings-section settings-section--executor">
               <h4 className="settings-section-title">Executor</h4>
@@ -1826,6 +1974,29 @@ export default function SettingsTab({
             </section>
           ) : null}
         </div>
+        <EditProfileModal
+          open={editProfileOpen}
+          onClose={() => setEditProfileOpen(false)}
+          user={editProfileModalUser}
+          onSaved={() => {
+            loadAccountProfile();
+          }}
+        />
+        <ChangePasswordModal
+          open={changePasswordOpen}
+          onClose={() => setChangePasswordOpen(false)}
+          userId={session?.user_id != null ? String(session.user_id) : ""}
+          onSuccess={() => setChangePasswordOpen(false)}
+        />
+        <AccountSecurityModal
+          open={accountSecurityOpen}
+          onClose={() => setAccountSecurityOpen(false)}
+          userId={session?.user_id != null ? String(session.user_id) : ""}
+          onRevokedCurrentSession={async () => {
+            setAccountSecurityOpen(false);
+            await onLogout?.();
+          }}
+        />
       </div>
     </div>
   );

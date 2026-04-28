@@ -33,7 +33,7 @@ import {
   getReadyAttachmentsForSend,
   buildChatOutboundMessage,
 } from "./utils/chatImageAttachments.js";
-import { initSync } from "./userSystem/index.js";
+import { authStorage, initSync } from "./userSystem/index.js";
 
 // 与 FlopsWeb 一致：供 flowdoc-editor-core 内 requestUserInfo / peekUserInfo
 initSync({
@@ -42,6 +42,20 @@ initSync({
   storageUserIdKey: "flops_userId",
   storageTokenKey: "flops_accessToken",
 });
+
+/** 桌面 session 与用户系统 localStorage（EditProfile / 会话 API）共用同一套 token */
+function syncAuthStorageFromSession(sess) {
+  const uid =
+    sess &&
+    (typeof sess.user_id === "string"
+      ? sess.user_id.trim()
+      : sess.user_id != null
+        ? String(sess.user_id).trim()
+        : "");
+  const tok = sess && String(sess.access_token ?? "").trim();
+  if (uid && tok) authStorage.set(uid, tok);
+  else authStorage.clear();
+}
 
 /** Windows Segoe Fluent / MDL2：与系统标题栏相同的 Chrome 图标码位 */
 const WIN_CAPTION_GLYPH = {
@@ -772,6 +786,9 @@ function App() {
           setSession(res.session);
           setUserId(res.session.user_id || "");
           setServerBaseUrl(res.session.server_base_url || DEFAULT_SERVER_URL);
+          syncAuthStorageFromSession(res.session);
+        } else {
+          authStorage.clear();
         }
       })
       .catch((e) => setError(e.message || String(e)));
@@ -1030,6 +1047,7 @@ function App() {
         device_name: "FlopsDesktopGUI",
       });
       setSession(result.session);
+      syncAuthStorageFromSession(result.session);
       setPassword("");
       setMessages([]);
       setConversationId("");
@@ -1964,6 +1982,7 @@ function App() {
         throw new Error("Core bridge is not available");
       }
       await coreApi.logout();
+      authStorage.clear();
       setSession(null);
       setRuntimeControlError("");
       setConversationId("");
@@ -2821,6 +2840,7 @@ function App() {
               runtimeInfoRefreshing={runtimeInfoRefreshing}
               runtimeControlError={runtimeControlError}
               session={session}
+              onLogout={handleLogout}
             />
           ) : null}
         </div>
