@@ -389,10 +389,48 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   width: calc(60px + 10%);
   flex-shrink: 0;
   border-right: 1px solid #e5e5e5;
-  padding: 10px 0;
+  padding: 10px 0 0;
   display: flex;
   flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.settings-sidebar-main {
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  padding-bottom: 4px;
+}
+
+.settings-sidebar-footer {
+  flex-shrink: 0;
+  margin-top: auto;
+  padding: 8px 0 10px;
+  border-top: 1px solid #e5e5e5;
+  background: #fafafa;
+  transition: background 0.12s ease, box-shadow 0.12s ease;
+}
+
+/* Executor 选中：整块底栏（含上下留白）变暗，右侧条；避免仅中间一行有底色 */
+.settings-sidebar-footer:has(.settings-sidebar-item.is-active) {
+  background: #f0f0f0;
+  box-shadow: inset -2px 0 0 #111111;
+}
+
+.settings-sidebar-footer:has(.settings-sidebar-item.is-active) .settings-sidebar-item.is-active {
+  background: transparent;
+  border-right: none;
+}
+
+/* 底栏 hover：整块（含留白）同色，不简单独一行按钮 */
+.settings-sidebar-footer:not(:has(.settings-sidebar-item.is-active)):hover {
+  background: #f3f4f6;
+}
+
+.settings-sidebar-footer:has(.settings-sidebar-item.is-active):hover {
+  background: #e8e9eb;
+  box-shadow: inset -2px 0 0 #111111;
 }
 
 .settings-sidebar-title {
@@ -449,6 +487,10 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
 .settings-sidebar-item:hover {
   background: #f3f4f6;
   color: #111111;
+}
+
+.settings-sidebar-footer .settings-sidebar-item:hover {
+  background: transparent;
 }
 
 .settings-sidebar-item.is-active {
@@ -3232,6 +3274,639 @@ html[data-theme="dark"] .chat-load-older-hint {
 
 .executor-config-actions {
   margin-top: 8px;
+}
+
+/* 设置 → Executor：紧凑摘要与操作行 */
+.settings-section--executor .settings-section-desc--executor-lead {
+  margin-bottom: 12px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #737373;
+}
+
+.executor-tab-root {
+  max-width: 640px;
+}
+
+.executor-tab-save-error {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid #fecaca;
+  background: #fffbfb;
+  color: #b91c1c;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.executor-core-card {
+  display: block;
+  /* 右、下略收紧；整体上移、略紧凑 */
+  padding: 10px 10px 8px 10px;
+  box-sizing: border-box;
+  position: relative;
+  overflow: visible;
+  border: 1px solid #e5e5e5;
+  border-radius: 12px;
+  background: #ffffff;
+  transition:
+    border-color 0.12s ease,
+    box-shadow 0.12s ease,
+    background 0.12s ease,
+    opacity 0.12s ease;
+}
+
+/* 左侧（图标+三行文案）与右侧操作列整体上沿对齐 */
+.executor-core-card-body {
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  cursor: default;
+}
+
+.executor-core-card-right {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: flex-start;
+  gap: 12px;
+  /* flex 行间空隙也继承此处，避免出现「缝里箭头、钮上手型」交替 */
+  cursor: pointer;
+}
+
+.executor-core-card-dot-slot {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  /* 与下方工具栏同列右对齐；圆点可点区域与 30×30 图标钮用相近内边距（见 button.executor-core-status-dot-wrap） */
+}
+
+/* Core 卡片四态：绿=就绪，黄=请稍候，红=异常，灰=Core 未运行 */
+.executor-core-card:hover {
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+}
+
+.executor-core-card.state-ready {
+  border-color: #86efac;
+  background: #f0fdf4;
+}
+
+.executor-core-card.state-ready:hover {
+  border-color: #4ade80;
+}
+
+.executor-core-card.state-waiting {
+  border-color: #fcd34d;
+  background: #fffbeb;
+}
+
+.executor-core-card.state-waiting:hover {
+  border-color: #fbbf24;
+}
+
+.executor-core-card.state-error {
+  border-color: #fca5a5;
+  background: #fef2f2;
+}
+
+.executor-core-card.state-error:hover {
+  border-color: #f87171;
+}
+
+.executor-core-card.state-offline {
+  border-color: #e5e5e5;
+  background: #f3f4f6;
+}
+
+.executor-core-card.state-offline:hover {
+  border-color: #d4d4d4;
+}
+
+.executor-core-card.state-ready .executor-core-card-icon {
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid rgba(134, 239, 172, 0.65);
+  color: #15803d;
+}
+
+.executor-core-card.state-waiting .executor-core-card-icon {
+  background: rgba(255, 255, 255, 0.78);
+  border: 1px solid rgba(252, 211, 77, 0.75);
+  color: #a16207;
+}
+
+.executor-core-card.state-error .executor-core-card-icon {
+  background: rgba(255, 255, 255, 0.82);
+  border: 1px solid rgba(252, 165, 165, 0.95);
+  color: #b91c1c;
+}
+
+.executor-core-card.state-offline .executor-core-card-icon {
+  background: #ebebeb;
+  color: #525252;
+  border: none;
+}
+
+.executor-core-card-left {
+  flex: 1;
+  min-width: 0;
+  cursor: default;
+  user-select: none;
+}
+
+.executor-core-card-identity {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.executor-core-card-icon {
+  flex-shrink: 0;
+  width: 40px;
+  height: 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  background: #f5f5f5;
+  color: #404040;
+}
+
+.executor-core-card-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.executor-core-card-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px 10px;
+  line-height: 1.28;
+}
+
+.executor-core-device-name {
+  font-size: 15px;
+  font-weight: 650;
+  color: #171717;
+  letter-spacing: -0.01em;
+  line-height: 1.28;
+}
+
+.executor-core-device-name--editable {
+  cursor: text;
+  border-radius: 4px;
+}
+
+.executor-core-device-name--editable:hover {
+  background: rgba(0, 0, 0, 0.04);
+}
+
+.executor-core-device-name-input {
+  /* 与 `.executor-core-device-name` 同一条行高盒子；避免 UA input 默认 min-height / 内边距把行撑高 */
+  flex: 1;
+  min-width: 0;
+  display: block;
+  margin: 0;
+  padding: 0;
+  padding-block: 0;
+  padding-inline: 0;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 0;
+  overflow: visible;
+  appearance: none;
+  -webkit-appearance: none;
+  border-radius: 4px;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  resize: none;
+  font: inherit;
+  font-size: 15px;
+  font-weight: 650;
+  font-family: inherit;
+  letter-spacing: -0.01em;
+  line-height: 1.28;
+  color: #171717;
+  /* Chromium/Electron：收紧到内容行高，减少与 span 的视觉高度差 */
+  field-sizing: content;
+}
+
+.executor-core-device-name-input::placeholder {
+  color: #a3a3a3;
+}
+
+.executor-core-device-name-input:focus {
+  outline: none;
+}
+
+.executor-core-device-name-input:focus-visible {
+  outline: none;
+  box-shadow:
+    inset 0 0 0 1px rgba(59, 130, 246, 0.55),
+    0 0 0 2px rgba(59, 130, 246, 0.18);
+}
+
+.executor-core-device-name-input:disabled {
+  opacity: 0.72;
+}
+
+.executor-core-card-title-row input.executor-core-device-name-input {
+  max-width: 100%;
+}
+
+.executor-core-version-row {
+  margin-top: 0;
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.executor-core-version-label {
+  font-weight: 600;
+  color: #737373;
+}
+
+.executor-core-version-value {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: #404040;
+}
+
+button.executor-core-status-dot-wrap {
+  margin: 0;
+  /* 与 .executor-icon-btn 30×16 图标在 30×30 内的留白约 (30-16)/2 对齐 */
+  padding: 7px;
+  border: none;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+button.executor-core-status-dot-wrap:disabled {
+  /* inherit .executor-core-card-right cursor:pointer，避免出现「缝里手型、点上箭头」交替；刷新期间不禁用半透明 */
+  cursor: inherit;
+}
+
+.executor-core-status-dot-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  outline: none;
+}
+
+.executor-core-status-dot-wrap:focus-visible {
+  border-radius: 999px;
+  box-shadow: 0 0 0 2px #ffffff, 0 0 0 4px #93c5fd;
+}
+
+.executor-core-status-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.executor-core-status-dot.state-ready {
+  background: #22c55e;
+  box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.28);
+}
+
+.executor-core-status-dot.state-waiting {
+  background: #eab308;
+  box-shadow: 0 0 0 3px rgba(234, 179, 8, 0.28);
+}
+
+.executor-core-status-dot.state-error {
+  background: #ef4444;
+  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.26);
+}
+
+.executor-core-status-dot.state-offline {
+  background: #9ca3af;
+  box-shadow: 0 0 0 3px rgba(156, 163, 175, 0.28);
+}
+
+.executor-core-status-tooltip {
+  display: none;
+  position: absolute;
+  left: auto;
+  right: 0;
+  top: calc(100% + 8px);
+  z-index: 20;
+  box-sizing: border-box;
+  /* 固定宽度，避免 「运行中」↔「--」 或内容变化时整块 hover 排版抖动 */
+  width: min(260px, calc(100vw - 48px));
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid #e8e8e8;
+  background: #ffffff;
+  box-shadow:
+    0 4px 6px -1px rgba(0, 0, 0, 0.06),
+    0 10px 28px -6px rgba(0, 0, 0, 0.11);
+  font-size: 12px;
+  line-height: 1.4;
+  color: #262626;
+  text-align: left;
+  pointer-events: none;
+}
+
+.executor-core-status-dot-wrap:hover .executor-core-status-tooltip,
+.executor-core-status-dot-wrap:focus-within .executor-core-status-tooltip {
+  display: block;
+}
+
+.executor-core-status-tooltip-grid {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 12px;
+  row-gap: 6px;
+  align-items: start;
+}
+
+/* Core 等短文案列：占位宽度 ≥「运行中」等，切换到「--」时列宽不变 */
+.executor-core-status-tooltip-v--short-status {
+  min-width: 3.75em;
+}
+
+.executor-core-status-tooltip-v--version-slot {
+  min-width: 7ch;
+}
+
+.executor-core-status-tooltip-k {
+  padding-top: 0.5px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: #737373;
+  white-space: nowrap;
+}
+
+.executor-core-status-tooltip-v {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: #171717;
+  word-break: break-word;
+}
+
+.executor-core-status-tooltip-v--mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+}
+
+.executor-core-status-tooltip-v--err {
+  font-weight: 500;
+  color: #b91c1c;
+}
+
+.executor-core-status-tooltip-foot {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid #f0f0f0;
+}
+
+.executor-core-status-tooltip-hint {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  font-weight: 400;
+  color: #737373;
+}
+
+.executor-core-card-meta {
+  margin-top: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.executor-core-id-copy-wrap {
+  position: relative;
+  max-width: 100%;
+  user-select: text;
+}
+
+button.executor-core-id-btn {
+  margin: 0;
+  padding: 0;
+  max-width: 100%;
+  border: none;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 4px;
+  -webkit-tap-highlight-color: transparent;
+}
+
+button.executor-core-id-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.45);
+}
+
+button.executor-core-id-btn:hover .executor-core-id--full {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.executor-core-id {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-size: 11px;
+  color: #525252;
+}
+
+/* 宽度够用时不省略：整串展示并可换行；窄时仍可多行铺满卡片宽 */
+.executor-core-id--full {
+  display: inline;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  white-space: normal;
+}
+
+.executor-core-id-pop {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  margin-top: 6px;
+  z-index: 6;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid #e5e5e5;
+  background: #ffffff;
+  box-shadow:
+    0 8px 22px rgba(0, 0, 0, 0.1),
+    0 0 0 1px rgba(0, 0, 0, 0.03);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  color: #171717;
+  white-space: nowrap;
+}
+
+.executor-core-id-pop--err {
+  color: #b91c1c;
+  border-color: #fecaca;
+  background: #fffefe;
+}
+
+.executor-core-id--muted {
+  font-family: inherit;
+  color: #a3a3a3;
+}
+
+.executor-core-meta-sep {
+  color: #d4d4d4;
+}
+
+.executor-core-card-actions {
+  flex-shrink: 0;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+}
+
+.executor-icon-btn {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: #404040;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.executor-icon-btn:hover:not(:disabled) {
+  background: rgba(0, 0, 0, 0.06);
+}
+
+.executor-icon-btn:active:not(:disabled) {
+  background: rgba(0, 0, 0, 0.1);
+}
+
+.executor-icon-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.45);
+}
+
+.executor-icon-btn:disabled {
+  opacity: 0.38;
+  cursor: inherit;
+}
+
+.executor-icon-btn svg {
+  pointer-events: none;
+}
+
+@keyframes executor-icon-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.executor-icon-spin {
+  animation: executor-icon-spin 0.9s linear infinite;
+}
+
+.executor-tab-section {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid #e5e5e5;
+}
+
+.executor-tab-section:first-child {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: none;
+}
+
+.executor-tab-section--compact {
+  margin-top: 0;
+  padding-top: 0;
+}
+
+.executor-muted-line {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: #737373;
+}
+
+.executor-inline-heading {
+  margin-bottom: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #404040;
+}
+
+.executor-hint-line {
+  margin: 8px 0 0;
+  font-size: 11px;
+  line-height: 1.35;
+  color: #6b7280;
+}
+
+.executor-hint-line--warn {
+  color: #b45309;
+}
+
+.executor-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 10px;
+}
+
+.executor-field-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: #525252;
+}
+
+.executor-switch-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.executor-switch-label {
+  flex: 1;
+  font-size: 13px;
+  color: #262626;
+}
+
+.btn-compact {
+  padding: 6px 12px;
+  font-size: 12px;
 }
 
 .document-block-editable-toggle {

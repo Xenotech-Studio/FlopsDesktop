@@ -13,3 +13,6 @@ export const EXECUTOR_CAPABILITY_LABELS = {
 export function getExecutorCapabilityLabel(cap) {
   return EXECUTOR_CAPABILITY_LABELS[cap] || cap;
 }
+
+/** 与 index.js 中 `coreApi.runtimeInfo` 轮询间隔一致（Executor 卡片提示用） */
+export const RUNTIME_INFO_POLL_INTERVAL_MS = 8000;

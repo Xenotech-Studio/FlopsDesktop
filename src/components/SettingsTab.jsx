@@ -10,6 +10,7 @@ import {
   Download,
   GripVertical,
   PawPrint,
+  Monitor,
   RefreshCw,
   SlidersHorizontal,
   Zap,
@@ -26,6 +27,7 @@ import {
 } from "../utils/models.js";
 import UsageStatsPanel from "./UsageStatsPanel.jsx";
 import SettingsSkillsHub from "./SettingsSkillsHub.jsx";
+import ExecuterTab from "./ExecuterTab.jsx";
 
 /** 与 FlopsWeb `Settings.jsx` 对齐：显示名/称呼名长度上限 */
 const AGENT_NAME_MAX = 64;
@@ -118,6 +120,25 @@ export default function SettingsTab({
   initialAgentId,
   focusAgentsToken,
   onGoToExecutorTab,
+  /** Executor（本机执行端，由设置页底部入口进入） */
+  runtimeUp,
+  executorConfigLoading,
+  executorConfigSaveLoading,
+  executorWorkspaceRoot,
+  onExecutorWorkspaceChange,
+  onExecutorWorkspaceBlur,
+  executorAllowOutside,
+  onExecutorAllowOutsideToggle,
+  executorConfigSaveError,
+  onExecutorDeviceNameSave,
+  executorWorkspacePlaceholder,
+  onRuntimeStart,
+  onRuntimeRestart,
+  onRuntimeStop,
+  onRefreshRuntimeInfo,
+  runtimeCtlLoading,
+  runtimeInfoRefreshing,
+  runtimeControlError,
   session,
 }) {
   const handleOpenCliDownload = useCallback(async () => {
@@ -589,27 +610,45 @@ export default function SettingsTab({
 
   return (
     <div className="settings-page">
-      <nav className="settings-sidebar">
+      <nav className="settings-sidebar" aria-label="设置分区">
         <h3 className="settings-sidebar-title">设置</h3>
-        <ul className="settings-sidebar-list">
-          {sections.map((item) => {
-            const SidebarIcon = item.Icon;
-            return (
-              <li key={item.id}>
-                <button
-                  type="button"
-                  className={`settings-sidebar-item${activeSection === item.id ? " is-active" : ""}`}
-                  onClick={() => onSectionChange(item.id)}
-                >
-                  <span className="settings-sidebar-item-icon" aria-hidden>
-                    <SidebarIcon size={16} strokeWidth={2} />
-                  </span>
-                  <span className="settings-sidebar-item-label">{item.label}</span>
-                </button>
-              </li>
-            );
-          })}
-        </ul>
+        <div className="settings-sidebar-main">
+          <ul className="settings-sidebar-list">
+            {sections.map((item) => {
+              const SidebarIcon = item.Icon;
+              return (
+                <li key={item.id}>
+                  <button
+                    type="button"
+                    className={`settings-sidebar-item${activeSection === item.id ? " is-active" : ""}`}
+                    onClick={() => onSectionChange(item.id)}
+                  >
+                    <span className="settings-sidebar-item-icon" aria-hidden>
+                      <SidebarIcon size={16} strokeWidth={2} />
+                    </span>
+                    <span className="settings-sidebar-item-label">{item.label}</span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+        <div className="settings-sidebar-footer">
+          <ul className="settings-sidebar-list">
+            <li>
+              <button
+                type="button"
+                className={`settings-sidebar-item${activeSection === "executor" ? " is-active" : ""}`}
+                onClick={() => onSectionChange("executor")}
+              >
+                <span className="settings-sidebar-item-icon" aria-hidden>
+                  <Monitor size={16} strokeWidth={2} />
+                </span>
+                <span className="settings-sidebar-item-label">Executor</span>
+              </button>
+            </li>
+          </ul>
+        </div>
       </nav>
       <div className={`settings-main${activeSection === "agents" ? " settings-main--agents" : ""}`}>
         <div className="settings-sections">
@@ -1753,6 +1792,37 @@ export default function SettingsTab({
                   </div>
                 ) : null}
               </div>
+            </section>
+          ) : null}
+
+          {activeSection === "executor" ? (
+            <section className="settings-section settings-section--executor">
+              <h4 className="settings-section-title">Executor</h4>
+              <p className="settings-section-desc settings-section-desc--executor-lead">
+                本机作为执行端：与对话侧配合的 Core 状态、可手动启停与路径策略。
+              </p>
+              <ExecuterTab
+                session={session}
+                runtimeInfo={runtimeInfo}
+                runtimeUp={runtimeUp}
+                executorConfigLoading={executorConfigLoading}
+                executorConfigSaveLoading={executorConfigSaveLoading}
+                executorWorkspaceRoot={executorWorkspaceRoot}
+                onExecutorWorkspaceChange={onExecutorWorkspaceChange}
+                onExecutorWorkspaceBlur={onExecutorWorkspaceBlur}
+                executorAllowOutside={executorAllowOutside}
+                onExecutorAllowOutsideToggle={onExecutorAllowOutsideToggle}
+                executorConfigSaveError={executorConfigSaveError}
+                onExecutorDeviceNameSave={onExecutorDeviceNameSave}
+                workspacePlaceholder={executorWorkspacePlaceholder}
+                onRuntimeStart={onRuntimeStart}
+                onRuntimeRestart={onRuntimeRestart}
+                onRuntimeStop={onRuntimeStop}
+                onRefreshRuntimeInfo={onRefreshRuntimeInfo}
+                runtimeCtlLoading={runtimeCtlLoading}
+                runtimeInfoRefreshing={runtimeInfoRefreshing}
+                runtimeControlError={runtimeControlError}
+              />
             </section>
           ) : null}
         </div>

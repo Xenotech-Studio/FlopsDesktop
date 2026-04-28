@@ -1435,8 +1435,16 @@ class RuntimeService:
         if "allow_paths_outside_workspace" in payload:
             next_config["allow_paths_outside_workspace"] = bool(payload.get("allow_paths_outside_workspace"))
 
+        if "device_name" in payload:
+            dn = str(payload.get("device_name") or "").strip()
+            if not dn:
+                raise RuntimeErrorResponse(400, "device_name cannot be empty")
+            if len(dn) > 128:
+                raise RuntimeErrorResponse(400, "device_name too long (max 128)")
+            next_config["device_name"] = dn
+
         saved = self.config_store.save(next_config)
-        # 执行端信息由 WebSocket 建连时上报，配置变更后下次重连会带新 workspace_root
+        # 执行端信息由 WebSocket 建连时上报，配置变更后下次重连会带新 workspace_root / device_name
         return {"ok": True, "config": saved}
 
     def _workspace_root(self) -> Path:

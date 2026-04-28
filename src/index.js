@@ -3,7 +3,11 @@ import { createRoot } from "react-dom/client";
 import { mergeDocumentBlocks } from "./utils/messageTransform.js";
 import { saveDocumentToFlowdoc } from "./lib/flowdocApi.js";
 import { withTimeout, streamChatMessage } from "./lib/streamChat.js";
-import { DEFAULT_SERVER_URL, LAST_LAUNCHED_VERSION_KEY } from "./constants.js";
+import {
+  DEFAULT_SERVER_URL,
+  LAST_LAUNCHED_VERSION_KEY,
+  RUNTIME_INFO_POLL_INTERVAL_MS,
+} from "./constants.js";
 import { normalizeUsageCurrencyMode } from "./constants/pricingDisplay.js";
 import { compareVersions } from "./utils/version.js";
 import {
@@ -15,7 +19,6 @@ import LoginForm from "./components/LoginForm.jsx";
 import FloatBallOverlay from "./components/FloatBallOverlay.jsx";
 import FloatBallQuickChatOverlay from "./components/FloatBallQuickChatOverlay.jsx";
 import WelcomeDialog from "./components/WelcomeDialog.jsx";
-import ExecuterTab from "./components/ExecuterTab.jsx";
 import SettingsTab from "./components/SettingsTab.jsx";
 import ChatTab from "./components/ChatTab.jsx";
 import "./app.css";
@@ -110,7 +113,11 @@ function App() {
   const [currentAssistantBlocks, setCurrentAssistantBlocks] = useState([]);
   const [streamStatus, setStreamStatus] = useState("");
   const [runtimeInfo, setRuntimeInfo] = useState(null);
+  /** 手动拉取 runtimeInfo（如 Executor 点击状态圆点时）期间的 UI 占位与 loading */
+  const [runtimeInfoRefreshing, setRuntimeInfoRefreshing] = useState(false);
   const [runtimeCtlLoading, setRuntimeCtlLoading] = useState(false);
+  /** Executor 启停/重启等操作时最近一次的错误文案（用于设置页 Core 卡片红点）。refreshRuntimeInfo 失败不写此项 */
+  const [runtimeControlError, setRuntimeControlError] = useState("");
   const [startupSetting, setStartupSetting] = useState({ supported: false, enabled: false });
   const [startupCtlLoading, setStartupCtlLoading] = useState(false);
   const [windowCloseBehavior, setWindowCloseBehavior] = useState({ destroyWindowOnClose: true });
@@ -776,7 +783,7 @@ function App() {
         .catch((e) => setError(e.message || String(e)));
       const timer = setInterval(() => {
         coreApi.runtimeInfo().then((res) => setRuntimeInfo(res)).catch(() => {});
-      }, 8000);
+      }, RUNTIME_INFO_POLL_INTERVAL_MS);
       return () => clearInterval(timer);
     }
     return undefined;
@@ -1958,6 +1965,7 @@ function App() {
       }
       await coreApi.logout();
       setSession(null);
+      setRuntimeControlError("");
       setConversationId("");
       setStreamingFromEmptyLayout(false);
       setMessages([]);
@@ -1973,12 +1981,21 @@ function App() {
     }
   }
 
-  async function refreshRuntimeInfo() {
+  /**
+   * @param {{ trackLoading?: boolean }} [options] - trackLoading：为 true 时在请求期间设置 runtimeInfoRefreshing
+   */
+  async function refreshRuntimeInfo(options = {}) {
+    const trackLoading = Boolean(options.trackLoading);
     if (!coreApi || typeof coreApi.runtimeInfo !== "function") {
       return;
     }
-    const info = await coreApi.runtimeInfo();
-    setRuntimeInfo(info);
+    if (trackLoading) setRuntimeInfoRefreshing(true);
+    try {
+      const info = await coreApi.runtimeInfo();
+      setRuntimeInfo(info);
+    } finally {
+      if (trackLoading) setRuntimeInfoRefreshing(false);
+    }
   }
 
   /** 可选 overrides 用于失焦/开关时用当前值保存，而不依赖 state 尚未更新的情况 */
@@ -2011,17 +2028,57 @@ function App() {
     }
   }
 
+  /** 仅更新本地配置的 `device_name`（与 workspace 必填校验无关）；写入后刷新 runtime_info */
+  async function handleSaveExecutorDeviceName(nextRaw) {
+    if (!coreApi || typeof coreApi.setExecutorConfig !== "function") {
+      return;
+    }
+    const next = String(nextRaw ?? "").trim();
+    if (!next) {
+      setExecutorConfigSaveError("设备名称不能为空");
+      throw new Error("device_name_empty");
+    }
+    if (next.length > 128) {
+      setExecutorConfigSaveError("设备名称过长（最多 128 个字符）");
+      throw new Error("device_name_too_long");
+    }
+    const prev = String(executorConfigState?.config?.device_name ?? "").trim();
+    if (next === prev) {
+      setExecutorConfigSaveError("");
+      return;
+    }
+    setExecutorConfigSaveError("");
+    setExecutorConfigSaveLoading(true);
+    try {
+      const res = await coreApi.setExecutorConfig({ device_name: next });
+      setExecutorConfigState(res);
+      if (typeof coreApi.runtimeInfo === "function") {
+        const info = await coreApi.runtimeInfo();
+        setRuntimeInfo(info);
+      }
+    } catch (e) {
+      setExecutorConfigSaveError(e?.message || String(e));
+      throw e;
+    } finally {
+      setExecutorConfigSaveLoading(false);
+    }
+  }
+
   async function handleRuntimeStart() {
     setRuntimeCtlLoading(true);
     setError("");
+    setRuntimeControlError("");
     try {
       if (!coreApi || typeof coreApi.runtimeStart !== "function") {
         throw new Error("Core bridge is not available");
       }
       await coreApi.runtimeStart();
       await refreshRuntimeInfo();
+      setRuntimeControlError("");
     } catch (e) {
-      setError(e.message || String(e));
+      const msg = e.message || String(e);
+      setError(msg);
+      setRuntimeControlError(msg);
     } finally {
       setRuntimeCtlLoading(false);
     }
@@ -2030,6 +2087,7 @@ function App() {
   async function handleRuntimeRestart() {
     setRuntimeCtlLoading(true);
     setError("");
+    setRuntimeControlError("");
     try {
       if (
         !coreApi ||
@@ -2041,8 +2099,11 @@ function App() {
       await coreApi.runtimeStop();
       await coreApi.runtimeStart();
       await refreshRuntimeInfo();
+      setRuntimeControlError("");
     } catch (e) {
-      setError(e.message || String(e));
+      const msg = e.message || String(e);
+      setError(msg);
+      setRuntimeControlError(msg);
     } finally {
       setRuntimeCtlLoading(false);
     }
@@ -2051,14 +2112,18 @@ function App() {
   async function handleRuntimeStop() {
     setRuntimeCtlLoading(true);
     setError("");
+    setRuntimeControlError("");
     try {
       if (!coreApi || typeof coreApi.runtimeStop !== "function") {
         throw new Error("Core bridge is not available");
       }
       await coreApi.runtimeStop();
       await refreshRuntimeInfo();
+      setRuntimeControlError("");
     } catch (e) {
-      setError(e.message || String(e));
+      const msg = e.message || String(e);
+      setError(msg);
+      setRuntimeControlError(msg);
     } finally {
       setRuntimeCtlLoading(false);
     }
@@ -2363,6 +2428,11 @@ function App() {
     setSettingsAgentsFocusToken((x) => x + 1);
   }, []);
 
+  const handleGoToExecutorInSettings = useCallback(() => {
+    selectMainTab("settings");
+    setActiveSettingsSection("executor");
+  }, [selectMainTab]);
+
   const agentPickerOptions = useMemo(
     () => agentIds.map((id) => ({ value: id, label: formatAgentDisplayLabel(id) })),
     [agentIds],
@@ -2544,13 +2614,6 @@ function App() {
               </button>
               <button
                 type="button"
-                onClick={() => selectMainTab("executer")}
-                className={`tab-button${activeTab === "executer" ? " is-active" : ""}`}
-              >
-                Executer
-              </button>
-              <button
-                type="button"
                 onClick={() => selectMainTab("settings")}
                 className={`tab-button${activeTab === "settings" ? " is-active" : ""}`}
               >
@@ -2647,56 +2710,6 @@ function App() {
             />
           ) : null}
 
-          {session && activeTab === "executer" ? (
-            <ExecuterTab
-              session={session}
-              runtimeInfo={runtimeInfo}
-              runtimeUp={runtimeUp}
-              executorConfigLoading={executorConfigLoading}
-              executorWorkspaceRoot={executorWorkspaceRoot}
-              onExecutorWorkspaceChange={(v) => {
-                            setExecutorWorkspaceRoot(v);
-                            executorWorkspaceRootRef.current = v;
-                            if (executorSaveDebounceRef.current) clearTimeout(executorSaveDebounceRef.current);
-                            executorSaveDebounceRef.current = setTimeout(() => {
-                              executorSaveDebounceRef.current = null;
-                              const trimmed = (executorWorkspaceRootRef.current || "").trim();
-                              if (!trimmed || executorConfigSaveLoadingRef.current) return;
-                              const saved = (executorConfigStateRef.current?.config?.workspace_root ?? "").trim();
-                              if (trimmed === saved) return;
-                              handleSaveExecutorConfig({ workspace_root: trimmed });
-                            }, 1000);
-                          }}
-              onExecutorWorkspaceBlur={() => {
-                            if (executorSaveDebounceRef.current) {
-                              clearTimeout(executorSaveDebounceRef.current);
-                              executorSaveDebounceRef.current = null;
-                            }
-                            const trimmed = (executorWorkspaceRoot || "").trim();
-                            if (!trimmed || executorConfigSaveLoading) return;
-                            if (trimmed === (executorConfigState?.config?.workspace_root ?? "").trim()) return;
-                            handleSaveExecutorConfig({ workspace_root: trimmed });
-                          }}
-              executorAllowOutside={executorAllowOutside}
-              onExecutorAllowOutsideToggle={() => {
-                            const next = !executorAllowOutside;
-                            setExecutorAllowOutside(next);
-                            const trimmed = (executorWorkspaceRoot || "").trim();
-                            if (trimmed && !executorConfigSaveLoading) {
-                              handleSaveExecutorConfig({ allow_paths_outside_workspace: next });
-                            }
-                          }}
-              executorConfigSaveError={executorConfigSaveError}
-              workspacePlaceholder={runtimeInfo?.device?.workspace_root || "例如 D:\\Projects"}
-              onRuntimeStart={handleRuntimeStart}
-              onRuntimeRestart={handleRuntimeRestart}
-              onRuntimeStop={handleRuntimeStop}
-              onLogout={handleLogout}
-              runtimeCtlLoading={runtimeCtlLoading}
-              loading={loading}
-            />
-          ) : null}
-
           {session && activeTab === "settings" ? (
             <SettingsTab
               coreApi={coreApi}
@@ -2760,12 +2773,58 @@ function App() {
               onRefreshUsageSummary={loadUsageSummary}
               initialAgentId={settingsAgentsTargetAgentId}
               focusAgentsToken={settingsAgentsFocusToken}
-              onGoToExecutorTab={() => selectMainTab("executer")}
+              onGoToExecutorTab={handleGoToExecutorInSettings}
+              runtimeUp={runtimeUp}
+              executorConfigLoading={executorConfigLoading}
+              executorConfigSaveLoading={executorConfigSaveLoading}
+              executorWorkspaceRoot={executorWorkspaceRoot}
+              onExecutorWorkspaceChange={(v) => {
+                setExecutorWorkspaceRoot(v);
+                executorWorkspaceRootRef.current = v;
+                if (executorSaveDebounceRef.current) clearTimeout(executorSaveDebounceRef.current);
+                executorSaveDebounceRef.current = setTimeout(() => {
+                  executorSaveDebounceRef.current = null;
+                  const trimmed = (executorWorkspaceRootRef.current || "").trim();
+                  if (!trimmed || executorConfigSaveLoadingRef.current) return;
+                  const saved = (executorConfigStateRef.current?.config?.workspace_root ?? "").trim();
+                  if (trimmed === saved) return;
+                  handleSaveExecutorConfig({ workspace_root: trimmed });
+                }, 1000);
+              }}
+              onExecutorWorkspaceBlur={() => {
+                if (executorSaveDebounceRef.current) {
+                  clearTimeout(executorSaveDebounceRef.current);
+                  executorSaveDebounceRef.current = null;
+                }
+                const trimmed = (executorWorkspaceRoot || "").trim();
+                if (!trimmed || executorConfigSaveLoading) return;
+                if (trimmed === (executorConfigState?.config?.workspace_root ?? "").trim()) return;
+                handleSaveExecutorConfig({ workspace_root: trimmed });
+              }}
+              executorAllowOutside={executorAllowOutside}
+              onExecutorAllowOutsideToggle={() => {
+                const next = !executorAllowOutside;
+                setExecutorAllowOutside(next);
+                const trimmed = (executorWorkspaceRoot || "").trim();
+                if (trimmed && !executorConfigSaveLoading) {
+                  handleSaveExecutorConfig({ allow_paths_outside_workspace: next });
+                }
+              }}
+              executorConfigSaveError={executorConfigSaveError}
+              onExecutorDeviceNameSave={handleSaveExecutorDeviceName}
+              executorWorkspacePlaceholder={runtimeInfo?.device?.workspace_root || "例如 D:\\Projects"}
+              onRuntimeStart={handleRuntimeStart}
+              onRuntimeRestart={handleRuntimeRestart}
+              onRuntimeStop={handleRuntimeStop}
+              onRefreshRuntimeInfo={refreshRuntimeInfo}
+              runtimeCtlLoading={runtimeCtlLoading}
+              runtimeInfoRefreshing={runtimeInfoRefreshing}
+              runtimeControlError={runtimeControlError}
               session={session}
             />
-                    ) : null}
-                                  </div>
-                              </div>
+          ) : null}
+        </div>
+      </div>
       <WelcomeDialog
         open={welcomeDialogOpen}
         onClose={() => setWelcomeDialogOpen(false)}
