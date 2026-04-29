@@ -4,6 +4,9 @@ import { DocTreeManager } from "../tree/DocTreeManager.js";
 
 /**
  * 输入区加号：本地上传 / FlowDoc 文档（与 FlopsWeb Chat 一致）。
+ *
+ * 优先使用 onPickFlowDocRef({ docId, title }) 创建 flowdoc_full 指针引用（chip 形式）；
+ * 若调用方未提供，则降级走旧路径：把 `[FlowDoc 文档] doc_id: ...` 文本插入 textarea。
  */
 export default function ComposerAttachWithFlowdoc({
   disabled,
@@ -13,6 +16,7 @@ export default function ComposerAttachWithFlowdoc({
   getAuthHeaders,
   flowdocTxBase,
   getConversationId,
+  onPickFlowDocRef = null,
 }) {
   const domSafeId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const panelId = `composer-flowdoc-pick-${domSafeId}`;
@@ -32,19 +36,27 @@ export default function ComposerAttachWithFlowdoc({
     [getAuthHeaders, getConversationId, flowdocTxBase],
   );
 
-  const insertLine = useCallback(
+  const handlePickedDoc = useCallback(
     (docId, label) => {
       const id = String(docId || "").trim();
       if (!id) return;
       const name = String(label || "").trim();
+      if (typeof onPickFlowDocRef === "function") {
+        onPickFlowDocRef({ docId: id, title: name || id });
+        requestAnimationFrame(() => messageTextareaRef?.current?.focus?.());
+        return;
+      }
+      // 降级：旧路径——只插一行文本标记，无 chip
       const line = name ? `[FlowDoc 文档] doc_id: ${id} · ${name}` : `[FlowDoc 文档] doc_id: ${id}`;
-      setMessageInput((prev) => {
-        const t = String(prev || "").trimEnd();
-        return t ? `${t}\n\n${line}\n` : `${line}\n`;
-      });
+      if (typeof setMessageInput === "function") {
+        setMessageInput((prev) => {
+          const t = String(prev || "").trimEnd();
+          return t ? `${t}\n\n${line}\n` : `${line}\n`;
+        });
+      }
       requestAnimationFrame(() => messageTextareaRef?.current?.focus?.());
     },
-    [setMessageInput, messageTextareaRef],
+    [onPickFlowDocRef, setMessageInput, messageTextareaRef],
   );
 
   useEffect(() => {
@@ -140,7 +152,7 @@ export default function ComposerAttachWithFlowdoc({
           openDocIds={[]}
           onPickDocument={(id, detail) => {
             setPickOpen(false);
-            insertLine(id, detail?.label);
+            handlePickedDoc(id, detail?.label);
           }}
         />
       ) : null}

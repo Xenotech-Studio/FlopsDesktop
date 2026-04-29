@@ -154,6 +154,8 @@ function CowriterConnectedDocSession({
   collabUser = null,
   /** 桌面端：经 Electron shell 在系统浏览器打开外链 */
   coreApi = null,
+  /** 选区→聊天引用：可选回调；提供时 RichEditor 选区悬浮工具栏新增"引用到聊天" */
+  onPickSelectionAsChatRef = null,
 }) {
   const id = typeof docId === 'string' ? docId.trim() : '';
 
@@ -894,6 +896,7 @@ function CowriterConnectedDocSession({
                 editorPaneHidden={hidden}
                 chromeTextPreset={chromeTextPreset}
                 viewerUserId={collabUser?.id ? String(collabUser.id) : null}
+                onPickSelectionAsChatRef={onPickSelectionAsChatRef}
               />
             </div>
           )}
@@ -1012,6 +1015,8 @@ export default function CowriterDocPane({
   localDraftMarkdownByDocId = {},
   collabUser = null,
   hideInlineTreeUI = false,
+  /** 选区→聊天引用：可选回调；签名 ({ docId, title, selectionMd }) => void */
+  onPickSelectionAsChatRef = null,
 }) {
   const ids = useMemo(() => (Array.isArray(openDocIds) ? openDocIds : []), [openDocIds]);
   const cowriterPaperHeaderSlotId = useMemo(
@@ -1259,6 +1264,7 @@ export default function CowriterDocPane({
             localDraftMarkdown={localDraftMarkdownByDocId[docId] ?? ''}
             collabUser={collabUser}
             coreApi={coreApi}
+            onPickSelectionAsChatRef={onPickSelectionAsChatRef}
           />
         ))}
       </div>
