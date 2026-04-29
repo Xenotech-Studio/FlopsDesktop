@@ -1198,6 +1198,7 @@ export default function CowriterDocPane({
           onClose={() => setTreeSidebarOpen(false)}
           treeManager={paneTreeManager}
           activeDocId={activeDocId}
+          openDocIds={ids}
           onOpenDocument={openDocFromTree}
         />
       ) : null}

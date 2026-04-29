@@ -1830,6 +1830,7 @@ function ChatConversationPanel({
             onClose={() => {}}
             treeManager={cowriterExternalTreeManager}
             activeDocId={cowriterActiveDocId}
+            openDocIds={cowriterOpenDocIds}
             onOpenDocument={openDocFromExternalTree}
           />
           <div
