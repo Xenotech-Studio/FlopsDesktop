@@ -6,6 +6,7 @@ import ChatConversationPanel from "./ChatConversationPanel.jsx";
 import AppStreamMirror from "./AppStreamMirror.jsx";
 import PendingImageAttachmentsRow from "./PendingImageAttachmentsRow.jsx";
 import { useComposerStackedLayout } from "../utils/useComposerStackedLayout.js";
+import ComposerAttachWithFlowdoc from "./ComposerAttachWithFlowdoc.jsx";
 
 export default function ChatTab({
   session,
@@ -27,7 +28,6 @@ export default function ChatTab({
   tabContextMenuRef,
   pendingAttachments,
   handleRemoveAttachment,
-  handlePickAttachments,
   attachmentInputRef,
   handleAttachmentSelected,
   messageInput,
@@ -103,6 +103,23 @@ export default function ChatTab({
    */
   const lastAppliedWelcomeFocusTickRef = useRef(-1);
   const emptyComposerStacked = useComposerStackedLayout(messageInput, emptyComposerTextareaRef);
+
+  const desktopChatGetAuthHeaders = useCallback(() => {
+    const tok = String(session?.access_token || "").trim();
+    const dev = String(session?.device_id || "").trim();
+    const h = {};
+    if (tok) h.Authorization = `Bearer ${tok}`;
+    if (dev) h["X-Flops-Device-Id"] = dev;
+    return h;
+  }, [session]);
+
+  const desktopChatFlowdocTxBase = useMemo(() => {
+    const s = String(session?.server_base_url || "").trim().replace(/\/$/, "");
+    if (s) return `${s}/api/flowdoc/tx`;
+    return "/api/flowdoc/tx";
+  }, [session?.server_base_url]);
+
+  const welcomeFlowdocConversationId = useCallback(() => String(conversationId || "").trim(), [conversationId]);
 
   /** 当前激活会话处于 CoWriter 分栏时加在 .chat-tab-layout 上，用于顶栏左内边距变量 */
   const [activePanelCowriterLayout, setActivePanelCowriterLayout] = useState(false);
@@ -478,12 +495,15 @@ export default function ChatTab({
                 className="hidden-file-input"
                 onChange={handleAttachmentSelected}
               />
-              <button type="button" onClick={handlePickAttachments} className="attach-button" aria-label="添加附件">
-                <svg viewBox="0 0 24 24" fill="none" className="attach-icon" aria-hidden="true">
-                  <path d="M12 5V19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-                  <path d="M5 12H19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-                </svg>
-              </button>
+              <ComposerAttachWithFlowdoc
+                disabled={loading}
+                attachmentInputRef={attachmentInputRef}
+                setMessageInput={setMessageInput}
+                messageTextareaRef={emptyComposerTextareaRef}
+                getAuthHeaders={desktopChatGetAuthHeaders}
+                flowdocTxBase={desktopChatFlowdocTxBase}
+                getConversationId={welcomeFlowdocConversationId}
+              />
               <textarea
                 ref={emptyComposerTextareaRef}
                 className="composer-field"
@@ -716,9 +736,10 @@ export default function ChatTab({
                   chatBottomRef={chatBottomRef}
                   pendingAttachments={pendingAttachments}
                   handleRemoveAttachment={handleRemoveAttachment}
-                  handlePickAttachments={handlePickAttachments}
                   attachmentInputRef={attachmentInputRef}
                   handleAttachmentSelected={handleAttachmentSelected}
+                  getAuthHeaders={desktopChatGetAuthHeaders}
+                  flowdocTxBase={desktopChatFlowdocTxBase}
                   messageInput={messageInput}
                   setMessageInput={setMessageInput}
                   canSend={canSend}

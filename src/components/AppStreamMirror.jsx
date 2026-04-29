@@ -5,6 +5,7 @@ import AgentPicker from "./AgentPicker.jsx";
 import ModelPicker from "./ModelPicker.jsx";
 import { useComposerStackedLayout } from "../utils/useComposerStackedLayout.js";
 import { userMessageRegenDisabledStreamMirror } from "../utils/userMessageEditAvailability.js";
+import ComposerAttachWithFlowdoc from "./ComposerAttachWithFlowdoc.jsx";
 
 /** 首条消息：tab 已出现但本轮流式仍由 App 状态驱动时的镜像 UI */
 export default function AppStreamMirror({
@@ -23,9 +24,10 @@ export default function AppStreamMirror({
   chatBottomRef,
   pendingAttachments,
   handleRemoveAttachment,
-  handlePickAttachments,
   attachmentInputRef,
   handleAttachmentSelected,
+  getAuthHeaders,
+  flowdocTxBase,
   messageInput,
   setMessageInput,
   canSend,
@@ -49,6 +51,8 @@ export default function AppStreamMirror({
   const [editingUserAfterIndex, setEditingUserAfterIndex] = useState(null);
   const messageTextareaRef = useRef(null);
   const composerStacked = useComposerStackedLayout(messageInput, messageTextareaRef);
+
+  const getConversationIdMirror = useCallback(() => String(conversationId || "").trim(), [conversationId]);
 
   useEffect(() => {
     setEditingUserAfterIndex(null);
@@ -129,17 +133,15 @@ export default function AppStreamMirror({
                     className="hidden-file-input"
                     onChange={handleAttachmentSelected}
                   />
-                  <button
-                    type="button"
-                    onClick={handlePickAttachments}
-                    className="attach-button"
-                    aria-label="添加附件"
-                  >
-                    <svg viewBox="0 0 24 24" fill="none" className="attach-icon" aria-hidden="true">
-                      <path d="M12 5V19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-                      <path d="M5 12H19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-                    </svg>
-                  </button>
+                  <ComposerAttachWithFlowdoc
+                    disabled={loading}
+                    attachmentInputRef={attachmentInputRef}
+                    setMessageInput={setMessageInput}
+                    messageTextareaRef={messageTextareaRef}
+                    getAuthHeaders={getAuthHeaders}
+                    flowdocTxBase={flowdocTxBase}
+                    getConversationId={getConversationIdMirror}
+                  />
                   <textarea
                     ref={messageTextareaRef}
                     className="composer-field"

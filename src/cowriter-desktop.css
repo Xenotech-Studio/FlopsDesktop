@@ -1272,6 +1272,31 @@ html[data-theme="dark"] .cowriter-flowdoc-tree-panel--open {
   box-shadow: 4px 0 28px rgba(0, 0, 0, 0.45);
 }
 
+.cowriter-flowdoc-tree-backdrop--fixed {
+  position: fixed;
+  inset: 0;
+  z-index: 10040;
+}
+
+.cowriter-flowdoc-tree-panel--dialog.cowriter-flowdoc-tree-panel--open {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  right: auto;
+  bottom: auto;
+  width: min(420px, 92vw);
+  max-height: min(72vh, 560px);
+  transform: translate(-50%, -50%);
+  z-index: 10050;
+  border-radius: 14px;
+  border-right: 1px solid var(--color-border, #e5e5e5);
+  box-shadow: 0 16px 48px color-mix(in srgb, var(--color-text, #111111) 22%, transparent);
+}
+
+html[data-theme="dark"] .cowriter-flowdoc-tree-panel--dialog.cowriter-flowdoc-tree-panel--open {
+  box-shadow: 0 16px 52px rgba(0, 0, 0, 0.55);
+}
+
 .cowriter-flowdoc-tree-panel-header {
   flex-shrink: 0;
   display: flex;

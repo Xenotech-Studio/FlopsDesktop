@@ -1,0 +1,149 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState, useId } from "react";
+import CowriterFlowDocTreeSidebar from "./CowriterFlowDocTreeSidebar.jsx";
+import { DocTreeManager } from "../tree/DocTreeManager.js";
+
+/**
+ * 输入区加号：本地上传 / FlowDoc 文档（与 FlopsWeb Chat 一致）。
+ */
+export default function ComposerAttachWithFlowdoc({
+  disabled,
+  attachmentInputRef,
+  setMessageInput,
+  messageTextareaRef,
+  getAuthHeaders,
+  flowdocTxBase,
+  getConversationId,
+}) {
+  const domSafeId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  const panelId = `composer-flowdoc-pick-${domSafeId}`;
+  const menuDomId = `composer-attach-menu-${domSafeId}`;
+
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [pickOpen, setPickOpen] = useState(false);
+  const wrapRef = useRef(null);
+
+  const treeManager = useMemo(
+    () =>
+      new DocTreeManager({
+        getAuthHeaders,
+        getConversationId,
+        baseUrl: flowdocTxBase,
+      }),
+    [getAuthHeaders, getConversationId, flowdocTxBase],
+  );
+
+  const insertLine = useCallback(
+    (docId, label) => {
+      const id = String(docId || "").trim();
+      if (!id) return;
+      const name = String(label || "").trim();
+      const line = name ? `[FlowDoc 文档] doc_id: ${id} · ${name}` : `[FlowDoc 文档] doc_id: ${id}`;
+      setMessageInput((prev) => {
+        const t = String(prev || "").trimEnd();
+        return t ? `${t}\n\n${line}\n` : `${line}\n`;
+      });
+      requestAnimationFrame(() => messageTextareaRef?.current?.focus?.());
+    },
+    [setMessageInput, messageTextareaRef],
+  );
+
+  useEffect(() => {
+    if (!menuOpen && !pickOpen) return;
+    const onKey = (e) => {
+      if (e.key !== "Escape") return;
+      if (pickOpen) setPickOpen(false);
+      else setMenuOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [menuOpen, pickOpen]);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onDown = (e) => {
+      const el = wrapRef.current;
+      if (!el || el.contains(e.target)) return;
+      setMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [menuOpen]);
+
+  const onToggleMenu = () => {
+    if (disabled) return;
+    setMenuOpen((v) => !v);
+  };
+
+  const onLocal = () => {
+    setMenuOpen(false);
+    requestAnimationFrame(() => attachmentInputRef?.current?.click?.());
+  };
+
+  const onFlowDoc = () => {
+    setMenuOpen(false);
+    setPickOpen(true);
+  };
+
+  return (
+    <>
+      <div className="composer-attach-wrap" ref={wrapRef}>
+        <button
+          type="button"
+          onClick={onToggleMenu}
+          className="attach-button"
+          aria-label="添加附件"
+          aria-expanded={menuOpen}
+          aria-haspopup="menu"
+          aria-controls={menuOpen ? menuDomId : undefined}
+          disabled={disabled}
+        >
+          <svg viewBox="0 0 24 24" fill="none" className="attach-icon" aria-hidden="true">
+            <path d="M12 5V19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+            <path d="M5 12H19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+          </svg>
+        </button>
+        {menuOpen ? (
+          <div id={menuDomId} className="composer-attach-menu" role="menu" aria-label="附件来源">
+            <button
+              type="button"
+              role="menuitem"
+              className="composer-attach-menu__item"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                onLocal();
+              }}
+            >
+              本地上传…
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="composer-attach-menu__item"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                onFlowDoc();
+              }}
+            >
+              FlowDoc 文档…
+            </button>
+          </div>
+        ) : null}
+      </div>
+      {pickOpen ? (
+        <CowriterFlowDocTreeSidebar
+          open
+          presentation="dialog"
+          panelId={panelId}
+          onClose={() => setPickOpen(false)}
+          treeManager={treeManager}
+          activeDocId=""
+          openDocIds={[]}
+          onPickDocument={(id, detail) => {
+            setPickOpen(false);
+            insertLine(id, detail?.label);
+          }}
+        />
+      ) : null}
+    </>
+  );
+}

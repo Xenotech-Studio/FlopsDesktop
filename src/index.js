@@ -269,7 +269,6 @@ function App() {
   const {
     pendingAttachments,
     attachmentInputRef,
-    handlePickAttachments,
     handleAttachmentSelected,
     handleRemoveAttachment,
     clearPendingAttachments,
@@ -2675,7 +2674,6 @@ function App() {
               tabContextMenuRef={tabContextMenuRef}
               pendingAttachments={pendingAttachments}
               handleRemoveAttachment={handleRemoveAttachment}
-              handlePickAttachments={handlePickAttachments}
               attachmentInputRef={attachmentInputRef}
               handleAttachmentSelected={handleAttachmentSelected}
               messageInput={messageInput}

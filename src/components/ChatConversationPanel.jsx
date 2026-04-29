@@ -54,6 +54,7 @@ import {
 import { focusOptionsFromServerFocus, serverFocusBodyFromOptions } from "../lib/cowriterServerLayout.js";
 import { setFlowdocRemoteBase } from "../apis/file_to_url.js";
 import PendingImageAttachmentsRow from "./PendingImageAttachmentsRow.jsx";
+import ComposerAttachWithFlowdoc from "./ComposerAttachWithFlowdoc.jsx";
 import {
   useChatImageAttachments,
   getReadyAttachmentsForSend,
@@ -232,7 +233,6 @@ function ChatConversationPanel({
   const {
     pendingAttachments,
     attachmentInputRef,
-    handlePickAttachments,
     handleAttachmentSelected,
     handleRemoveAttachment,
     clearPendingAttachments,
@@ -697,6 +697,8 @@ function ChatConversationPanel({
     if (s) return `${s}/api/flowdoc/tx`;
     return "/api/flowdoc/tx";
   }, [session?.server_base_url]);
+
+  const getConversationIdForFlowdocPick = useCallback(() => String(panelId || "").trim(), [panelId]);
 
   const openDocFromExternalTree = useCallback(
     (docId) => {
@@ -1973,17 +1975,15 @@ function ChatConversationPanel({
                       className="hidden-file-input"
                       onChange={handleAttachmentSelected}
                     />
-                    <button
-                      type="button"
-                      onClick={handlePickAttachments}
-                      className="attach-button"
-                      aria-label="添加附件"
-                    >
-                      <svg viewBox="0 0 24 24" fill="none" className="attach-icon" aria-hidden="true">
-                        <path d="M12 5V19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-                        <path d="M5 12H19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-                      </svg>
-                    </button>
+                    <ComposerAttachWithFlowdoc
+                      disabled={bootLoading}
+                      attachmentInputRef={attachmentInputRef}
+                      setMessageInput={setMessageInput}
+                      messageTextareaRef={messageTextareaRef}
+                      getAuthHeaders={getAuthHeaders}
+                      flowdocTxBase={cowriterFlowdocTxBase}
+                      getConversationId={getConversationIdForFlowdocPick}
+                    />
                     <textarea
                       ref={messageTextareaRef}
                       className="composer-field"

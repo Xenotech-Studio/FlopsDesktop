@@ -4509,9 +4509,13 @@ button.executor-core-id-btn:hover .executor-core-id--full {
   display: none;
 }
 
-.composer-pill > .attach-button {
+.composer-pill > .composer-attach-wrap {
   grid-column: 1;
   grid-row: 1;
+  position: relative;
+  z-index: 210;
+  align-self: center;
+  justify-self: start;
 }
 
 .composer-pill > textarea.composer-field {
@@ -4557,7 +4561,7 @@ button.executor-core-id-btn:hover .executor-core-id--full {
   padding: 8px 12px 6px;
 }
 
-.composer-pill--stacked > .attach-button {
+.composer-pill--stacked > .composer-attach-wrap {
   grid-column: 1;
   grid-row: 2;
   justify-self: start;
@@ -4583,7 +4587,7 @@ button.executor-core-id-btn:hover .executor-core-id--full {
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.05), 0 10px 28px rgba(0, 0, 0, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.95);
 }
 
-.chat-empty-stage .composer-pill .attach-button:hover {
+.chat-empty-stage .composer-pill .composer-attach-wrap .attach-button:hover {
   background: #f3f4f6;
   color: #525252;
 }
@@ -4704,6 +4708,42 @@ textarea.composer-field:focus-visible {
   width: 18px;
   height: 18px;
   display: block;
+}
+
+.composer-attach-menu {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  min-width: 200px;
+  padding: 6px;
+  background: var(--color-bg-card, #fff);
+  border: 1px solid var(--color-border, #e2e4e9);
+  border-radius: 12px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12), 0 2px 8px rgba(0, 0, 0, 0.06);
+  z-index: 220;
+  backdrop-filter: blur(8px);
+}
+
+.composer-attach-menu__item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 10px 12px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-text, #111111);
+  font-size: 14px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.composer-attach-menu__item:hover {
+  background: color-mix(in srgb, var(--color-text, #111111) 8%, transparent);
+}
+
+html[data-theme="dark"] .composer-attach-menu {
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
 }
 
 .send-button {

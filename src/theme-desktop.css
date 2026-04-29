@@ -427,7 +427,7 @@ html[data-theme="dark"] .chat-empty-stage .composer-centered:focus-within .compo
   box-shadow: 0 0 0 1px var(--dt-border);
 }
 
-html[data-theme="dark"] .chat-empty-stage .composer-pill .attach-button:hover {
+html[data-theme="dark"] .chat-empty-stage .composer-pill .composer-attach-wrap .attach-button:hover {
   background: var(--dt-muted);
 }
 
