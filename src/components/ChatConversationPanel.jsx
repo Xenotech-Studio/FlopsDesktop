@@ -220,6 +220,18 @@ function ChatConversationPanel({
 
   const currentStreamAbortRef = useRef(null);
   const manualStopRef = useRef(false);
+  /** B1：unmount 时（关闭 tab / resetToWelcomeChatLayout 等）取消进行中的 stream，避免后台跑空。 */
+  useEffect(() => {
+    return () => {
+      const ac = currentStreamAbortRef.current;
+      if (ac) {
+        try {
+          ac.abort();
+        } catch (_e) {}
+        currentStreamAbortRef.current = null;
+      }
+    };
+  }, []);
   const messageTextareaRef = useRef(null);
   /**
    * B1：panelId 从 "" → 真实 cid 的过渡。

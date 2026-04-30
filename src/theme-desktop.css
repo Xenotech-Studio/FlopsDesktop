@@ -45,6 +45,11 @@ html[data-theme="dark"] .app-shell {
   color: var(--dt-text);
 }
 
+/* B1：chat-tab overlay 在深色主题下与 layout 同色（避免历史/对话信息浮层显示为亮白） */
+html[data-theme="dark"] .chat-tab-overlay {
+  background: var(--dt-bg);
+}
+
 html[data-theme="dark"] .window-drag-strip,
 html[data-theme="dark"] .window-macos-drag-strip {
   background: var(--dt-bg);

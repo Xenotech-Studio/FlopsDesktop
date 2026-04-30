@@ -184,8 +184,11 @@ html.electron-macos-inset-titlebar .app-content.app-content--prelogin {
   min-height: 0;
 }
 
-/* Chat 页：顶栏 + 多会话栈；变量供 .conversation-bar 与 .chat-area 左右基线对齐 */
+/* Chat 页：顶栏 + 多会话栈；变量供 .conversation-bar 与 .chat-area 左右基线对齐
+   B1：position:relative 以便 .chat-tab-overlay 在历史下拉/对话信息打开时绝对叠加，避免下方
+   ChatConversationPanel 实例（包括欢迎面板的草稿）被 unmount。 */
 .app-content > .chat-tab-layout {
+  position: relative;
   flex: 1;
   min-height: 0;
   min-width: 0;
@@ -196,6 +199,16 @@ html.electron-macos-inset-titlebar .app-content.app-content--prelogin {
   --conv-bar-scrollbar-gutter: 9px;
   --conversation-bar-pad-inline-start: calc(14px + var(--conv-bar-scrollbar-gutter));
   --conversation-bar-pad-inline-end: calc(10px + var(--conv-bar-scrollbar-gutter));
+}
+
+/* B1：历史 / 对话信息 overlay 叠在 chat-tab-layout 之上，覆盖整个 layout 区域 */
+.chat-tab-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  background: #ffffff;
 }
 
 /* 多会话叠放：仅当前 tab 可见，其余 Panel 仍挂载 */

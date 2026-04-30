@@ -1,8 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { mergeDocumentBlocks } from "./utils/messageTransform.js";
-import { saveDocumentToFlowdoc } from "./lib/flowdocApi.js";
-import { withTimeout, streamChatMessage } from "./lib/streamChat.js";
 import {
   DEFAULT_SERVER_URL,
   LAST_LAUNCHED_VERSION_KEY,
@@ -10,11 +7,6 @@ import {
 } from "./constants.js";
 import { normalizeUsageCurrencyMode } from "./constants/pricingDisplay.js";
 import { compareVersions } from "./utils/version.js";
-import {
-  mergeToolResultChunk,
-  mergeFinalToolResultPreserveAttachmentTransfer,
-} from "./flops-chat-ui/utils/toolResultPatch.js";
-import { mergeToolBlockResultForSafetyEvent } from "./lib/mergeToolBlockResultForSafetyEvent.js";
 import LoginForm from "./components/LoginForm.jsx";
 import FloatBallOverlay from "./components/FloatBallOverlay.jsx";
 import FloatBallQuickChatOverlay from "./components/FloatBallQuickChatOverlay.jsx";
@@ -28,12 +20,6 @@ import "./theme-desktop.css";
 import changelogData from "./changelog.json";
 import { formatAgentDisplayLabel } from "./utils/agentDisplay.js";
 import { setFlowdocRemoteBase } from "./apis/file_to_url.js";
-import {
-  useChatImageAttachments,
-  getReadyAttachmentsForSend,
-  buildChatOutboundMessage,
-} from "./utils/chatImageAttachments.js";
-import { useComposerRefs } from "./utils/useComposerRefs.js";
 import { authStorage, initSync } from "./userSystem/index.js";
 import loginErrorMessage from "./utils/loginErrorMessage.js";
 
@@ -120,18 +106,8 @@ function App() {
   const [password, setPassword] = useState("");
   const [session, setSession] = useState(null);
   const [conversationId, setConversationId] = useState("");
-  const [messageInput, setMessageInput] = useState("");
-  /**
-   * 顶层 composer refs：B1 后已无消费者（欢迎页与镜像都没了）。
-   * 留着只是为了 App.handleSendMessage 还在引用，step 4 会一起拆掉。
-   */
-  const composerRefs = useComposerRefs({ setTextValue: setMessageInput });
-  const [messages, setMessages] = useState([]);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
-  const [streamingText, setStreamingText] = useState("");
-  const [currentAssistantBlocks, setCurrentAssistantBlocks] = useState([]);
-  const [streamStatus, setStreamStatus] = useState("");
   const [runtimeInfo, setRuntimeInfo] = useState(null);
   /** 手动拉取 runtimeInfo（如 Executor 点击状态圆点时）期间的 UI 占位与 loading */
   const [runtimeInfoRefreshing, setRuntimeInfoRefreshing] = useState(false);
@@ -158,13 +134,6 @@ function App() {
   const [draftAgentId, setDraftAgentId] = useState("");
   const [draftAgentProfile, setDraftAgentProfile] = useState({ display_name: "", call_name: "" });
   const [showModelPriceInDropdown, setShowModelPriceInDropdown] = useState(true);
-  const [submittingSafetyReviewId, setSubmittingSafetyReviewId] = useState("");
-  /** 空欢迎页首条发送后、tab 已出现但本轮流式仍由 App 状态驱动时，由 ChatTab 镜像展示 */
-  const [streamingFromEmptyLayout, setStreamingFromEmptyLayout] = useState(false);
-  /** 工具卡片展示状态：key -> 'collapsed' | 'preview' | 'full'（仅首条流式镜像路径使用） */
-  const [toolCardViewMode, setToolCardViewMode] = useState({});
-  /** 当底部展开行滚出视口时，在可见区底部显示粘性折叠按钮：key -> true */
-  const [stickyExpandVisibleByKey, setStickyExpandVisibleByKey] = useState({});
   /** 本次窗口内已打开的对话（tab 行）；会持久化，下次启动后首次出现新 tab 时合并到右侧 */
   const [conversationList, setConversationList] = useState([]);
   /**
@@ -245,15 +214,11 @@ function App() {
   const [welcomeDialogFromDoubleClick, setWelcomeDialogFromDoubleClick] = useState(false);
   /** Windows frameless：主进程最大化状态（用于标题栏「还原」图标） */
   const [winCaptionMaximized, setWinCaptionMaximized] = useState(false);
-  const currentStreamAbortRef = useRef(null);
-  const manualStopRef = useRef(false);
   const modelMenuRef = useRef(null);
   const agentMenuRef = useRef(null);
   const historyDropdownRef = useRef(null);
   const tabContextMenuRef = useRef(null);
   const hasMergedPersistedOpenRef = useRef(false);
-  const chatBottomRef = useRef(null);
-  const fileCardScrollRefs = useRef({});
   /** 默认工作区防抖保存：用 ref 存最新输入，避免闭包拿到旧值 */
   const executorWorkspaceRootRef = useRef("");
   const executorConfigStateRef = useRef(null);
@@ -261,48 +226,10 @@ function App() {
   const executorSaveDebounceRef = useRef(null);
   const conversationListRef = useRef(conversationList);
   const conversationIdRef = useRef(conversationId);
-  const streamingFromEmptyLayoutRef = useRef(streamingFromEmptyLayout);
-
-  const getServerBaseUrlForUpload = useCallback(
-    () =>
-      String(session?.server_base_url || "")
-        .trim()
-        .replace(/\/$/, ""),
-    [session],
-  );
-
-  const getUploadHeaders = useCallback(() => {
-    const tok = String(session?.access_token || "").trim();
-    const dev = String(session?.device_id || "").trim();
-    const h = {};
-    if (tok) h.Authorization = `Bearer ${tok}`;
-    if (dev) h["X-Flops-Device-Id"] = dev;
-    return h;
-  }, [session]);
-
-  const {
-    pendingAttachments,
-    attachmentInputRef,
-    handleAttachmentSelected,
-    handleRemoveAttachment,
-    clearPendingAttachments,
-  } = useChatImageAttachments({
-    getServerBaseUrl: getServerBaseUrlForUpload,
-    getUploadHeaders,
-  });
 
   useEffect(() => {
     setFlowdocRemoteBase(session?.server_base_url || "");
   }, [session?.server_base_url]);
-
-  const canSend = useMemo(() => {
-    if (!session || loading) return false;
-    const text = messageInput.trim();
-    const hasReady = pendingAttachments.some((a) => a.status === "ready" && a.cosUrl);
-    const hasComposerRefs = composerRefs.pendingRefs.length > 0;
-    if (pendingAttachments.some((a) => a.status === "uploading" || a.status === "error")) return false;
-    return Boolean(text || hasReady || hasComposerRefs);
-  }, [session, messageInput, loading, pendingAttachments, composerRefs.pendingRefs.length]);
 
   /** macOS hiddenInset / Win frameless：顶栏布局类名 */
   useLayoutEffect(() => {
@@ -370,48 +297,9 @@ function App() {
   }, []);
 
   useEffect(() => {
-    if (!streamingFromEmptyLayout) return;
-    chatBottomRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
-  }, [streamingFromEmptyLayout, loading, streamingText, currentAssistantBlocks, messages.length]);
-
-  useEffect(() => {
-    if (!streamingFromEmptyLayout) return;
-    const merged = mergeDocumentBlocks(currentAssistantBlocks);
-    merged.forEach((block, idx) => {
-      if (block.type !== "tool") return;
-      if (block.tool_name !== "local_edit_file" && block.tool_name !== "local_write_file") return;
-      if (block.status !== "pending" && block.status !== "running") return;
-      const el = fileCardScrollRefs.current[`stream-tool-${idx}`];
-      if (el) el.scrollTop = el.scrollHeight;
-    });
-  }, [streamingFromEmptyLayout, currentAssistantBlocks]);
-
-  useEffect(() => {
-    if (!streamingFromEmptyLayout) return;
-    const els = document.querySelectorAll(".tool-card-expand-row[data-card-key]");
-    if (els.length === 0) return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        setStickyExpandVisibleByKey((prev) => {
-          const next = { ...prev };
-          entries.forEach((entry) => {
-            const k = entry.target.dataset.cardKey;
-            if (k != null) next[k] = !entry.isIntersecting;
-          });
-          return next;
-        });
-      },
-      { root: null, rootMargin: "0px", threshold: 0 },
-    );
-    els.forEach((el) => observer.observe(el));
-    return () => observer.disconnect();
-  }, [streamingFromEmptyLayout, messages, currentAssistantBlocks, toolCardViewMode]);
-
-  useEffect(() => {
     conversationListRef.current = conversationList;
     conversationIdRef.current = conversationId;
-    streamingFromEmptyLayoutRef.current = streamingFromEmptyLayout;
-  }, [conversationList, conversationId, streamingFromEmptyLayout]);
+  }, [conversationList, conversationId]);
 
   useEffect(() => {
     const ids = new Set(conversationList.map((c) => c.id));
@@ -651,13 +539,13 @@ function App() {
           updated_at: c.updated_at,
         })),
       );
-      /** 服务端列表为权威：已打开 tab 中已被删除的对话从 tab 行移除（持久化由 setOpenConversations effect 跟进） */
+      /**
+       * 服务端列表为权威：已打开 tab 中已被删除的对话从 tab 行移除（持久化由 setOpenConversations effect 跟进）。
+       * B1：欢迎面板刚发出首条消息、server 还未把新 cid 写进 list 时，不要把欢迎槽位接管的 cid 当成「已删除」误清掉。
+       */
       const serverIds = new Set(list.map((c) => c.id).filter(Boolean));
       const prevTabs = conversationListRef.current;
-      const protectId =
-        streamingFromEmptyLayoutRef.current && conversationIdRef.current
-          ? conversationIdRef.current
-          : null;
+      const protectId = welcomeAdoptedCid || null;
       const nextTabs = prevTabs.filter((c) => c && c.id && (serverIds.has(c.id) || c.id === protectId));
       if (nextTabs.length !== prevTabs.length) {
         setConversationList(nextTabs);
@@ -665,13 +553,6 @@ function App() {
         if (cur && !nextTabs.some((t) => t.id === cur)) {
           const fallback = nextTabs[0]?.id ?? "";
           setConversationId(fallback);
-          if (nextTabs.length === 0) {
-            setStreamingFromEmptyLayout(false);
-            setMessages([]);
-            setStreamingText("");
-            setCurrentAssistantBlocks([]);
-            setStreamStatus("");
-          }
         }
       }
     } catch (_e) {
@@ -700,11 +581,6 @@ function App() {
           selectConversation(remaining[0].id);
         } else {
           setConversationId("");
-          setStreamingFromEmptyLayout(false);
-          setMessages([]);
-          setStreamingText("");
-          setCurrentAssistantBlocks([]);
-          setStreamStatus("");
         }
       }
     } catch (e) {
@@ -795,11 +671,6 @@ function App() {
         const pickIdx = currentIdx >= 0 ? Math.min(currentIdx, nextList.length - 1) : 0;
         return (nextList[pickIdx] ?? nextList[0]).id;
       }
-      setStreamingFromEmptyLayout(false);
-      setMessages([]);
-      setStreamingText("");
-      setCurrentAssistantBlocks([]);
-      setStreamStatus("");
       return "";
     });
   }, []);
@@ -807,7 +678,6 @@ function App() {
   /**
    * B1：欢迎面板首条消息发出后 server 回了 cid，由欢迎面板（panelId="" 模式）通过 onConversationCreated 上拋。
    * 这里做 conversationList 头插 + 选中 + 标记 welcomeAdoptedCid（让 ChatTab 在 panel map 里跳过该 cid，仍由欢迎槽位渲染）。
-   * 不再走 App 顶层 handleSendMessage 的「先 setStreamingFromEmptyLayout(true)、再首事件 setConversationId」那条老路径。
    */
   const handleWelcomeConversationCreated = useCallback((cid, info) => {
     const id = String(cid || "").trim();
@@ -1103,9 +973,7 @@ function App() {
       setSession(result.session);
       syncAuthStorageFromSession(result.session);
       setPassword("");
-      setMessages([]);
       setConversationId("");
-      setStreamingFromEmptyLayout(false);
       if (typeof coreApi.runtimeInfo === "function") {
         const info = await coreApi.runtimeInfo();
         setRuntimeInfo(info);
@@ -1128,7 +996,6 @@ function App() {
       const newId = result?.conversation?.id;
       if (newId) {
         setConversationId(newId);
-        setMessages([]);
         setConversationList((prev) => {
           if (prev.some((c) => c.id === newId)) return prev;
           return [{ id: newId, title: "新对话", updated_at: new Date().toISOString() }, ...prev];
@@ -1141,867 +1008,20 @@ function App() {
     }
   }
 
-  async function handleSendMessage(event) {
-    event.preventDefault();
-    if (conversationList.length > 0 && !streamingFromEmptyLayout) {
-      return;
-    }
-    if (!canSend) {
-      return;
-    }
-    const textPart = messageInput.trim();
-    const filesSnapshot = [...pendingAttachments];
-    const readyItems = getReadyAttachmentsForSend(filesSnapshot);
-    const hasReadyAttachments = readyItems.length > 0;
-    const hasComposerRefs = composerRefs.pendingRefs.length > 0;
-
-    if (!textPart && !hasReadyAttachments && !hasComposerRefs) return;
-    if (filesSnapshot.some((a) => a.status === "uploading")) {
-      window.alert("附件仍在上传，请稍候再发送");
-      return;
-    }
-    if (filesSnapshot.some((a) => a.status === "error")) {
-      window.alert("有附件上传失败，请移除后再发送");
-      return;
-    }
-    if (filesSnapshot.length > 0 && !hasReadyAttachments) {
-      window.alert("请等待附件上传完成");
-      return;
-    }
-
-    const userMessage = buildChatOutboundMessage(textPart, readyItems);
-    const refsSnapshot = composerRefs.snapshot(textPart);
-
-    if (conversationList.length === 0) {
-      setStreamingFromEmptyLayout(true);
-    }
-    setMessageInput("");
-    clearPendingAttachments();
-    composerRefs.clear();
-    setError("");
-    setLoading(true);
-    setStreamingText("");
-    setCurrentAssistantBlocks([]);
-    setStreamStatus("thinking");
-    {
-      const optimisticMeta = { timestamp: new Date().toISOString() };
-      if (refsSnapshot.length > 0) optimisticMeta.flops_refs = refsSnapshot;
-      setMessages((prev) => [
-        ...prev,
-        { role: "user", content: userMessage, metadata: optimisticMeta },
-      ]);
-    }
-
-    try {
-      const abortController = new AbortController();
-      currentStreamAbortRef.current = abortController;
-      let finalText = "";
-      let streamDone = false;
-      let localAssistantBlocks = [];
-      let saveDocDebounceTimer = null;
-      let stopDocSavePromise = null;
-
-      const syncBlocks = () => {
-        setCurrentAssistantBlocks([...localAssistantBlocks]);
-        finalText = localAssistantBlocks
-          .filter((b) => b.type === "text")
-          .map((b) => b.content)
-          .join("");
-        setStreamingText(finalText);
-        // 流式阶段：有 document_block 且 in_progress 时，debounced 同步到 FlowDoc
-        const merged = mergeDocumentBlocks(localAssistantBlocks);
-        const docBlock = merged.find((b) => b.type === "document_block" && b.in_progress && b.doc_id);
-        if (docBlock && docBlock.content !== undefined && coreApi?.runtimeBaseUrl) {
-          if (saveDocDebounceTimer) clearTimeout(saveDocDebounceTimer);
-          saveDocDebounceTimer = setTimeout(() => {
-            saveDocDebounceTimer = null;
-            saveDocumentToFlowdoc(coreApi.runtimeBaseUrl, docBlock.doc_id, docBlock.content).catch((err) =>
-              console.warn("[FlowDoc] 流式同步失败:", err),
-            );
-          }, 600);
-        }
-      };
-
-      const appendTextChunk = (chunk) => {
-        if (!chunk) {
-          return;
-        }
-        const last = localAssistantBlocks[localAssistantBlocks.length - 1];
-        if (last && last.type === "text") {
-          last.content += chunk;
-        } else {
-          localAssistantBlocks = [...localAssistantBlocks, { type: "text", content: chunk }];
-        }
-        syncBlocks();
-      };
-
-      const upsertToolBlock = (toolName, patch) => {
-        const normalizedName = String(toolName || "unknown_tool");
-        let updated = false;
-        localAssistantBlocks = localAssistantBlocks.map((item) => {
-          if (
-            !updated &&
-            item.type === "tool" &&
-            item.tool_name === normalizedName &&
-            item.status !== "completed"
-          ) {
-            updated = true;
-            const mergedPatch = { ...patch };
-            if (patch.status === "completed" && patch.result !== undefined) {
-              mergedPatch.result = mergeFinalToolResultPreserveAttachmentTransfer(item.result, patch.result);
-            }
-            return { ...item, ...mergedPatch };
-          }
-          return item;
-        });
-        if (!updated) {
-          localAssistantBlocks = [
-            ...localAssistantBlocks,
-            {
-              type: "tool",
-              tool_name: normalizedName,
-              status: patch.status || "running",
-              arguments: patch.arguments ?? "",
-              result: patch.result ?? null,
-            },
-          ];
-        }
-        syncBlocks();
-      };
-
-      const findLastToolBlockByIndex = (index) => {
-        for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
-          if (localAssistantBlocks[i].type === "tool" && localAssistantBlocks[i].index === index) return i;
-        }
-        return -1;
-      };
-
-      const upsertToolBlockByIndex = (idx, name, patch) => {
-        const i = findLastToolBlockByIndex(idx);
-        const existingCompleted = i >= 0 && localAssistantBlocks[i].status === "completed";
-        if (i >= 0 && !existingCompleted) {
-          localAssistantBlocks[i] = { ...localAssistantBlocks[i], ...patch };
-        } else {
-          localAssistantBlocks = [
-            ...localAssistantBlocks,
-            { type: "tool", index: idx, tool_name: name || "", status: "pending", arguments: "", result: null, ...patch },
-          ];
-        }
-        syncBlocks();
-      };
-
-      const boundAgentForSend = String(draftAgentId || "").trim();
-      const boundProfileSnap = {
-        display_name: typeof draftAgentProfile?.display_name === "string" ? draftAgentProfile.display_name : "",
-        call_name: typeof draftAgentProfile?.call_name === "string" ? draftAgentProfile.call_name : "",
-      };
-      const streamPayload = {
-        conversation_id: conversationId || undefined,
-        message: userMessage,
-      };
-      if (refsSnapshot.length > 0) {
-        streamPayload.flops_refs = refsSnapshot;
-      }
-      if (!String(conversationId || "").trim() && boundAgentForSend) {
-        streamPayload.bound_agent_id = boundAgentForSend;
-      }
-
-      await withTimeout(
-        streamChatMessage(
-          coreApi.runtimeBaseUrl,
-          streamPayload,
-          (eventPayload) => {
-            if (eventPayload.conversation_id && !conversationId) {
-              const cid = eventPayload.conversation_id;
-              setConversationId(cid);
-              setConversationList((prev) => {
-                if (prev.some((c) => c.id === cid)) return prev;
-                return [
-                  {
-                    id: cid,
-                    title: "新对话",
-                    updated_at: new Date().toISOString(),
-                    bound_agent_id: boundAgentForSend,
-                    agent_profile: boundProfileSnap,
-                  },
-                  ...prev,
-                ];
-              });
-            }
-            if (eventPayload.type === "conversation_title" && typeof eventPayload.title === "string") {
-              const cid = eventPayload.conversation_id || conversationId;
-              if (cid) {
-                setConversationList((prev) =>
-                  prev.map((c) => (c.id === cid ? { ...c, title: eventPayload.title } : c)),
-                );
-              }
-            }
-            if (eventPayload.error) {
-              throw new Error(eventPayload.error);
-            }
-            if (eventPayload.type === "thinking") {
-              setStreamStatus("thinking");
-            }
-            if (eventPayload.type === "checking_tools") {
-              setStreamStatus("checking_tools");
-            }
-            if (eventPayload.type === "tool_call_start") {
-              const idx = eventPayload.index ?? 0;
-              upsertToolBlockByIndex(idx, eventPayload.name, { tool_name: eventPayload.name || "", status: "pending", arguments: "", streaming_content: "" });
-            }
-            if (eventPayload.type === "tool_call_delta") {
-              const idx = eventPayload.index ?? 0;
-              const i = findLastToolBlockByIndex(idx);
-              if (i >= 0) {
-                localAssistantBlocks[i] = { ...localAssistantBlocks[i], arguments: (localAssistantBlocks[i].arguments || "") + (eventPayload.arguments_delta || "") };
-                syncBlocks();
-              }
-            }
-            if (eventPayload.type === "tool_call_ready") {
-              const idx = eventPayload.index ?? 0;
-              upsertToolBlockByIndex(idx, eventPayload.name, { tool_name: eventPayload.name || "", arguments: eventPayload.arguments ?? "{}", status: "waiting" });
-            }
-            if (eventPayload.type === "tool_call_executing") {
-              const idx = eventPayload.index ?? 0;
-              const i = findLastToolBlockByIndex(idx);
-              if (i >= 0) {
-                localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: "running" };
-                setStreamStatus("tool_running");
-                syncBlocks();
-              }
-            }
-            if (eventPayload.type === "tool_call_done") {
-              const idx = eventPayload.index ?? 0;
-              const i = findLastToolBlockByIndex(idx);
-              if (i >= 0) {
-                localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: "completed" };
-                setStreamStatus("tool_result");
-                syncBlocks();
-              }
-            }
-            if (eventPayload.type === "tool_start") {
-              setStreamStatus("tool_running");
-              if (typeof eventPayload.index === "number") {
-                upsertToolBlockByIndex(eventPayload.index, eventPayload.tool_name, {
-                  status: "running",
-                  arguments: eventPayload.arguments ?? "",
-                  streaming_content: "",
-                });
-              } else {
-                upsertToolBlock(eventPayload.tool_name, {
-                  status: "running",
-                  arguments: eventPayload.arguments ?? "",
-                  streaming_content: "",
-                });
-              }
-            }
-            if (eventPayload.type === "tool_stream") {
-              const chunk = typeof eventPayload.chunk === "string" ? eventPayload.chunk : "";
-              if (chunk) {
-                setCurrentAssistantBlocks((prev) => {
-                  const list = [...prev];
-                  const toolName = eventPayload.tool_name || "local_cursor_agent";
-                  for (let i = list.length - 1; i >= 0; i--) {
-                    if (list[i].type === "tool" && list[i].tool_name === toolName && list[i].status === "running") {
-                      const cur = list[i].streaming_content || "";
-                      let next;
-                      if (chunk.startsWith(cur)) {
-                        next = chunk;
-                      } else if (cur.endsWith(chunk) || chunk === cur) {
-                        next = cur;
-                      } else {
-                        next = cur + chunk;
-                      }
-                      list[i] = { ...list[i], streaming_content: next };
-                      break;
-                    }
-                  }
-                  return list;
-                });
-              }
-            }
-            if (eventPayload.type === "safety_confirmation_required") {
-              setStreamStatus("awaiting_safety_confirmation");
-              const toolName = eventPayload.tool_name || "";
-              let updated = false;
-              for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
-                const item = localAssistantBlocks[i];
-                if (item.type === "tool" && item.tool_name === toolName && item.status !== "completed") {
-                  const merged = mergeToolBlockResultForSafetyEvent(item.result, eventPayload);
-                  localAssistantBlocks[i] = {
-                    ...item,
-                    status: "awaiting_confirmation",
-                    arguments: eventPayload.command || eventPayload.arguments || item.arguments,
-                    review_id: eventPayload.review_id || "",
-                    conversation_id: eventPayload.conversation_id || conversationId || "",
-                    review: eventPayload.review || {},
-                    command: eventPayload.command || "",
-                    cwd: eventPayload.cwd || item.cwd || "",
-                    ...(merged != null ? { result: merged } : {}),
-                  };
-                  updated = true;
-                  break;
-                }
-              }
-              if (!updated) {
-                const merged = mergeToolBlockResultForSafetyEvent(null, eventPayload);
-                localAssistantBlocks.push({
-                  type: "tool",
-                  tool_name: toolName,
-                  status: "awaiting_confirmation",
-                  arguments: eventPayload.command || eventPayload.arguments || "",
-                  review_id: eventPayload.review_id || "",
-                  conversation_id: eventPayload.conversation_id || conversationId || "",
-                  review: eventPayload.review || {},
-                  command: eventPayload.command || "",
-                  cwd: eventPayload.cwd || "",
-                  result: merged,
-                });
-              }
-              syncBlocks();
-            }
-            if (eventPayload.type === "tool_result_chunk") {
-              const idx = eventPayload.index ?? 0;
-              const i = findLastToolBlockByIndex(idx);
-              if (i >= 0) {
-                const result = mergeToolResultChunk(localAssistantBlocks[i].result, eventPayload);
-                localAssistantBlocks[i] = { ...localAssistantBlocks[i], result };
-                syncBlocks();
-              }
-            }
-            if (eventPayload.type === "tool_result") {
-              setStreamStatus("tool_result");
-              if (typeof eventPayload.index === "number") {
-                const i = findLastToolBlockByIndex(eventPayload.index);
-                if (i >= 0) {
-                  const prevR = localAssistantBlocks[i].result;
-                  localAssistantBlocks[i] = {
-                    ...localAssistantBlocks[i],
-                    status: "completed",
-                    result: mergeFinalToolResultPreserveAttachmentTransfer(prevR, eventPayload.result),
-                  };
-                  syncBlocks();
-                }
-              } else {
-                upsertToolBlock(eventPayload.tool_name, { status: "completed", result: eventPayload.result });
-              }
-              if (eventPayload.tool_name === "stop_doc_recording") {
-                const docId = eventPayload.result?.doc_id;
-                const startIdx = localAssistantBlocks.findIndex(
-                  (b) => b.type === "tool" && b.tool_name === "start_doc_recording",
-                );
-                const textParts =
-                  startIdx >= 0
-                    ? localAssistantBlocks
-                        .slice(startIdx + 1)
-                        .filter((b) => b.type === "text")
-                        .map((b) => b.content || "")
-                    : [];
-                const content = textParts.join("\n\n").trim();
-                if (docId && coreApi?.runtimeBaseUrl) {
-                  stopDocSavePromise = saveDocumentToFlowdoc(coreApi.runtimeBaseUrl, docId, content).catch((err) => {
-                    console.warn("[FlowDoc] 文档落盘失败:", err);
-                    return null;
-                  });
-                }
-              }
-            }
-            if (typeof eventPayload.content === "string" && eventPayload.content.length > 0) {
-              setStreamStatus("streaming_text");
-              appendTextChunk(eventPayload.content);
-            }
-            if (eventPayload.done === true) {
-              streamDone = true;
-            }
-          },
-          abortController.signal,
-        ),
-        900000,
-        "响应超时：已自动结束本轮请求，请重试。（含 Cursor 分析时建议留足 15 分钟）",
-      );
-
-      if (stopDocSavePromise) {
-        const snapshotId = await stopDocSavePromise;
-        if (snapshotId != null) {
-          localAssistantBlocks = localAssistantBlocks.map((item) => {
-            if (item.type === "tool" && item.tool_name === "stop_doc_recording") {
-              return { ...item, result: { ...(item.result || {}), snapshot_id: snapshotId } };
-            }
-            return item;
-          });
-        }
-      }
-
-      if (streamDone || finalText.trim()) {
-        setMessages((prev) => [
-          ...prev,
-          {
-            role: "assistant",
-            content: (finalText && finalText.trim()) || "(empty response)",
-            blocks: mergeDocumentBlocks(localAssistantBlocks),
-          },
-        ]);
-      }
-      setStreamingText("");
-      setCurrentAssistantBlocks([]);
-      setStreamStatus("");
-    } catch (e) {
-      if (e?.name === "AbortError" && manualStopRef.current) {
-        // Stop 按钮触发的中断：由 stop handler 接管 UI 收尾。
-      } else {
-        const message = e?.name === "AbortError" ? "已手动停止本轮执行。" : e.message || String(e);
-        setError("");
-        setMessages((prev) => [...prev, { role: "error", content: message }]);
-        setStreamingText("");
-        setCurrentAssistantBlocks([]);
-        setStreamStatus("");
-      }
-    } finally {
-      currentStreamAbortRef.current = null;
-      manualStopRef.current = false;
-      setSubmittingSafetyReviewId("");
-      setStreamingFromEmptyLayout(false);
-      setMessages([]);
-      setStreamingText("");
-      setCurrentAssistantBlocks([]);
-      setStreamStatus("");
-      setLoading(false);
-    }
-  }
-
-  /** 回退到第 (afterUserIndex+1) 条 user 消息处并重新生成该条 AI 回复；editedMessage 可选，先替换该条 user 正文 */
-  async function handleRegenerate(afterUserIndex, editedMessage) {
-    if (!conversationId || !coreApi?.runtimeBaseUrl || afterUserIndex == null) {
-      return;
-    }
-    if (editedMessage === undefined && loading) return;
-    if (editedMessage !== undefined && loading) {
-      await handleStopCurrentRun();
-    }
-    setMessages((prev) => {
-      let userCount = 0;
-      let keepThroughIdx = -1;
-      for (let i = 0; i < prev.length; i++) {
-        if (prev[i].role === "user") {
-          userCount++;
-          if (userCount === afterUserIndex + 1) {
-            keepThroughIdx = i;
-            break;
-          }
-        }
-      }
-      if (keepThroughIdx < 0) return prev;
-      const sliced = prev.slice(0, keepThroughIdx + 1);
-      if (editedMessage === undefined) return sliced;
-      return sliced.map((m, i) =>
-        i === keepThroughIdx && m.role === "user" ? { ...m, content: editedMessage } : m,
-      );
-    });
-    setError("");
-    setLoading(true);
-    setStreamingText("");
-    setCurrentAssistantBlocks([]);
-    setStreamStatus("thinking");
-
-    try {
-      const abortController = new AbortController();
-      currentStreamAbortRef.current = abortController;
-      let finalText = "";
-      let streamDone = false;
-      let localAssistantBlocks = [];
-      let saveDocDebounceTimer = null;
-      let stopDocSavePromise = null;
-
-      const syncBlocks = () => {
-        setCurrentAssistantBlocks([...localAssistantBlocks]);
-        finalText = localAssistantBlocks
-          .filter((b) => b.type === "text")
-          .map((b) => b.content)
-          .join("");
-        setStreamingText(finalText);
-        const merged = mergeDocumentBlocks(localAssistantBlocks);
-        const docBlock = merged.find((b) => b.type === "document_block" && b.in_progress && b.doc_id);
-        if (docBlock && docBlock.content !== undefined && coreApi?.runtimeBaseUrl) {
-          if (saveDocDebounceTimer) clearTimeout(saveDocDebounceTimer);
-          saveDocDebounceTimer = setTimeout(() => {
-            saveDocDebounceTimer = null;
-            saveDocumentToFlowdoc(coreApi.runtimeBaseUrl, docBlock.doc_id, docBlock.content).catch((err) =>
-              console.warn("[FlowDoc] 流式同步失败:", err),
-            );
-          }, 600);
-        }
-      };
-
-      const appendTextChunk = (chunk) => {
-        if (!chunk) return;
-        const last = localAssistantBlocks[localAssistantBlocks.length - 1];
-        if (last && last.type === "text") {
-          last.content += chunk;
-        } else {
-          localAssistantBlocks = [...localAssistantBlocks, { type: "text", content: chunk }];
-        }
-        syncBlocks();
-      };
-
-      const upsertToolBlock = (toolName, patch) => {
-        const normalizedName = String(toolName || "unknown_tool");
-        let updated = false;
-        localAssistantBlocks = localAssistantBlocks.map((item) => {
-          if (
-            !updated &&
-            item.type === "tool" &&
-            item.tool_name === normalizedName &&
-            item.status !== "completed"
-          ) {
-            updated = true;
-            const mergedPatch = { ...patch };
-            if (patch.status === "completed" && patch.result !== undefined) {
-              mergedPatch.result = mergeFinalToolResultPreserveAttachmentTransfer(item.result, patch.result);
-            }
-            return { ...item, ...mergedPatch };
-          }
-          return item;
-        });
-        if (!updated) {
-          localAssistantBlocks = [
-            ...localAssistantBlocks,
-            {
-              type: "tool",
-              tool_name: normalizedName,
-              status: patch.status || "running",
-              arguments: patch.arguments ?? "",
-              result: patch.result ?? null,
-            },
-          ];
-        }
-        syncBlocks();
-      };
-
-      const findLastToolBlockByIndex = (index) => {
-        for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
-          if (localAssistantBlocks[i].type === "tool" && localAssistantBlocks[i].index === index) return i;
-        }
-        return -1;
-      };
-
-      const upsertToolBlockByIndex = (idx, name, patch) => {
-        const i = findLastToolBlockByIndex(idx);
-        const existingCompleted = i >= 0 && localAssistantBlocks[i].status === "completed";
-        if (i >= 0 && !existingCompleted) {
-          localAssistantBlocks[i] = { ...localAssistantBlocks[i], ...patch };
-        } else {
-          localAssistantBlocks = [
-            ...localAssistantBlocks,
-            { type: "tool", index: idx, tool_name: name || "", status: "pending", arguments: "", result: null, ...patch },
-          ];
-        }
-        syncBlocks();
-      };
-
-      await withTimeout(
-        streamChatMessage(
-          coreApi.runtimeBaseUrl,
-          {
-            conversation_id: conversationId,
-            regenerate: true,
-            after_user_index: afterUserIndex,
-            ...(editedMessage !== undefined ? { message: editedMessage } : {}),
-          },
-          (eventPayload) => {
-            if (eventPayload.error) {
-              throw new Error(eventPayload.error);
-            }
-            if (eventPayload.type === "thinking") {
-              setStreamStatus("thinking");
-            }
-            if (eventPayload.type === "checking_tools") {
-              setStreamStatus("checking_tools");
-            }
-            if (eventPayload.type === "tool_call_start") {
-              const idx = eventPayload.index ?? 0;
-              upsertToolBlockByIndex(idx, eventPayload.name, { tool_name: eventPayload.name || "", status: "pending", arguments: "", streaming_content: "" });
-            }
-            if (eventPayload.type === "tool_call_delta") {
-              const idx = eventPayload.index ?? 0;
-              const i = findLastToolBlockByIndex(idx);
-              if (i >= 0) {
-                localAssistantBlocks[i] = { ...localAssistantBlocks[i], arguments: (localAssistantBlocks[i].arguments || "") + (eventPayload.arguments_delta || "") };
-                syncBlocks();
-              }
-            }
-            if (eventPayload.type === "tool_call_ready") {
-              const idx = eventPayload.index ?? 0;
-              upsertToolBlockByIndex(idx, eventPayload.name, { tool_name: eventPayload.name || "", arguments: eventPayload.arguments ?? "{}", status: "waiting" });
-            }
-            if (eventPayload.type === "tool_call_executing") {
-              const idx = eventPayload.index ?? 0;
-              const i = findLastToolBlockByIndex(idx);
-              if (i >= 0) {
-                localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: "running" };
-                setStreamStatus("tool_running");
-                syncBlocks();
-              }
-            }
-            if (eventPayload.type === "tool_call_done") {
-              const idx = eventPayload.index ?? 0;
-              const i = findLastToolBlockByIndex(idx);
-              if (i >= 0) {
-                localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: "completed" };
-                setStreamStatus("tool_result");
-                syncBlocks();
-              }
-            }
-            if (eventPayload.type === "tool_start") {
-              setStreamStatus("tool_running");
-              if (typeof eventPayload.index === "number") {
-                upsertToolBlockByIndex(eventPayload.index, eventPayload.tool_name, {
-                  status: "running",
-                  arguments: eventPayload.arguments ?? "",
-                  streaming_content: "",
-                });
-              } else {
-                upsertToolBlock(eventPayload.tool_name, {
-                  status: "running",
-                  arguments: eventPayload.arguments ?? "",
-                  streaming_content: "",
-                });
-              }
-            }
-            if (eventPayload.type === "tool_stream") {
-              const chunk = typeof eventPayload.chunk === "string" ? eventPayload.chunk : "";
-              if (chunk) {
-                setCurrentAssistantBlocks((prev) => {
-                  const list = [...prev];
-                  const toolName = eventPayload.tool_name || "local_cursor_agent";
-                  for (let i = list.length - 1; i >= 0; i--) {
-                    if (list[i].type === "tool" && list[i].tool_name === toolName && list[i].status === "running") {
-                      const cur = list[i].streaming_content || "";
-                      const next = chunk.startsWith(cur) ? chunk : cur.endsWith(chunk) || chunk === cur ? cur : cur + chunk;
-                      list[i] = { ...list[i], streaming_content: next };
-                      break;
-                    }
-                  }
-                  return list;
-                });
-              }
-            }
-            if (eventPayload.type === "safety_confirmation_required") {
-              setStreamStatus("awaiting_safety_confirmation");
-              const toolName = eventPayload.tool_name || "";
-              let updated = false;
-              for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
-                const item = localAssistantBlocks[i];
-                if (item.type === "tool" && item.tool_name === toolName && item.status !== "completed") {
-                  const merged = mergeToolBlockResultForSafetyEvent(item.result, eventPayload);
-                  localAssistantBlocks[i] = {
-                    ...item,
-                    status: "awaiting_confirmation",
-                    arguments: eventPayload.command || eventPayload.arguments || item.arguments,
-                    review_id: eventPayload.review_id || "",
-                    conversation_id: eventPayload.conversation_id || conversationId || "",
-                    review: eventPayload.review || {},
-                    command: eventPayload.command || "",
-                    cwd: eventPayload.cwd || item.cwd || "",
-                    ...(merged != null ? { result: merged } : {}),
-                  };
-                  updated = true;
-                  break;
-                }
-              }
-              if (!updated) {
-                const merged = mergeToolBlockResultForSafetyEvent(null, eventPayload);
-                localAssistantBlocks.push({
-                  type: "tool",
-                  tool_name: toolName,
-                  status: "awaiting_confirmation",
-                  arguments: eventPayload.command || eventPayload.arguments || "",
-                  review_id: eventPayload.review_id || "",
-                  conversation_id: eventPayload.conversation_id || conversationId || "",
-                  review: eventPayload.review || {},
-                  command: eventPayload.command || "",
-                  cwd: eventPayload.cwd || "",
-                  result: merged,
-                });
-              }
-              syncBlocks();
-            }
-            if (eventPayload.type === "tool_result_chunk") {
-              const idx = eventPayload.index ?? 0;
-              const i = findLastToolBlockByIndex(idx);
-              if (i >= 0) {
-                const result = mergeToolResultChunk(localAssistantBlocks[i].result, eventPayload);
-                localAssistantBlocks[i] = { ...localAssistantBlocks[i], result };
-                syncBlocks();
-              }
-            }
-            if (eventPayload.type === "tool_result") {
-              setStreamStatus("tool_result");
-              if (typeof eventPayload.index === "number") {
-                const i = findLastToolBlockByIndex(eventPayload.index);
-                if (i >= 0) {
-                  const prevR = localAssistantBlocks[i].result;
-                  localAssistantBlocks[i] = {
-                    ...localAssistantBlocks[i],
-                    status: "completed",
-                    result: mergeFinalToolResultPreserveAttachmentTransfer(prevR, eventPayload.result),
-                  };
-                  syncBlocks();
-                }
-              } else {
-                upsertToolBlock(eventPayload.tool_name, { status: "completed", result: eventPayload.result });
-              }
-              if (eventPayload.tool_name === "stop_doc_recording") {
-                const docId = eventPayload.result?.doc_id;
-                const startIdx = localAssistantBlocks.findIndex(
-                  (b) => b.type === "tool" && b.tool_name === "start_doc_recording",
-                );
-                const textParts =
-                  startIdx >= 0
-                    ? localAssistantBlocks
-                        .slice(startIdx + 1)
-                        .filter((b) => b.type === "text")
-                        .map((b) => b.content || "")
-                    : [];
-                const content = textParts.join("\n\n").trim();
-                if (docId && coreApi?.runtimeBaseUrl) {
-                  stopDocSavePromise = saveDocumentToFlowdoc(coreApi.runtimeBaseUrl, docId, content).catch((err) => {
-                    console.warn("[FlowDoc] 文档落盘失败:", err);
-                    return null;
-                  });
-                }
-              }
-            }
-            if (typeof eventPayload.content === "string" && eventPayload.content.length > 0) {
-              setStreamStatus("streaming_text");
-              appendTextChunk(eventPayload.content);
-            }
-            if (eventPayload.done === true) {
-              streamDone = true;
-            }
-          },
-          abortController.signal,
-        ),
-        900000,
-        "响应超时：已自动结束本轮请求，请重试。（含 Cursor 分析时建议留足 15 分钟）",
-      );
-
-      if (stopDocSavePromise) {
-        const snapshotId = await stopDocSavePromise;
-        if (snapshotId != null) {
-          localAssistantBlocks = localAssistantBlocks.map((item) => {
-            if (item.type === "tool" && item.tool_name === "stop_doc_recording") {
-              return { ...item, result: { ...(item.result || {}), snapshot_id: snapshotId } };
-            }
-            return item;
-          });
-        }
-      }
-
-      if (streamDone || finalText.trim()) {
-        setMessages((prev) => [
-          ...prev,
-          {
-            role: "assistant",
-            content: (finalText && finalText.trim()) || "(empty response)",
-            blocks: mergeDocumentBlocks(localAssistantBlocks),
-          },
-        ]);
-      }
-      setStreamingText("");
-      setCurrentAssistantBlocks([]);
-      setStreamStatus("");
-    } catch (e) {
-      if (e?.name === "AbortError" && manualStopRef.current) {
-        // 由 stop 按钮接管
-      } else {
-        const errMsg = e?.name === "AbortError" ? "已手动停止本轮执行。" : e.message || String(e);
-        setError("");
-        setMessages((prev) => [...prev, { role: "error", content: errMsg }]);
-        setStreamingText("");
-        setCurrentAssistantBlocks([]);
-        setStreamStatus("");
-      }
-    } finally {
-      currentStreamAbortRef.current = null;
-      manualStopRef.current = false;
-      setSubmittingSafetyReviewId("");
-      setLoading(false);
-    }
-  }
-
-  async function handleStopCurrentRun() {
-    setError("");
-    try {
-      manualStopRef.current = true;
-      const snapshotBlocks = currentAssistantBlocks;
-      const snapshotText = streamingText;
-
-      // 先把已显示内容固化到消息历史，避免 Stop 后消失。
-      if ((snapshotBlocks && snapshotBlocks.length > 0) || (snapshotText && snapshotText.trim())) {
-        const stopNote = "[用户手动打断回复]";
-        const normalizedText = (snapshotText || "").trim();
-        const stoppedText = normalizedText ? `${normalizedText}\n\n${stopNote}` : stopNote;
-        const rawStoppedBlocks =
-          snapshotBlocks && snapshotBlocks.length > 0
-            ? [...snapshotBlocks, { type: "text", content: stopNote }]
-            : [{ type: "text", content: stoppedText }];
-        const stoppedBlocks = mergeDocumentBlocks(rawStoppedBlocks);
-        setMessages((prev) => [
-          ...prev,
-          {
-            role: "assistant",
-            content: stoppedText,
-            blocks: stoppedBlocks,
-          },
-        ]);
-      }
-
-      if (currentStreamAbortRef.current) {
-        currentStreamAbortRef.current.abort();
-      }
-      if (coreApi && typeof coreApi.cancelMessage === "function" && conversationId) {
-        await coreApi.cancelMessage({ conversation_id: conversationId });
-      }
-    } catch (e) {
-      setError(e.message || String(e));
-    } finally {
-      setLoading(false);
-      setStreamStatus("");
-      setStreamingText("");
-      setCurrentAssistantBlocks([]);
-    }
-  }
-
-  /** 与首次进入聊天一致：无 tab、居中输入框；不预创建服务端对话 */
+  /**
+   * 与首次进入聊天一致：清空 tab 列表 + 强制欢迎槽位换 key 重挂载（清干净 React state，包括草稿）。
+   * B1：流式由各 ChatConversationPanel 自管，panel unmount 时会 abort in-flight stream，无需在此层 cancel。
+   */
   function resetToWelcomeChatLayout() {
-    const cid = conversationIdRef.current;
-    if (currentStreamAbortRef.current) {
-      try {
-        currentStreamAbortRef.current.abort();
-      } catch (_e) {}
-      currentStreamAbortRef.current = null;
-    }
-    manualStopRef.current = false;
-    if (coreApi && typeof coreApi.cancelMessage === "function" && cid) {
-      coreApi.cancelMessage({ conversation_id: cid }).catch(() => {});
-    }
     setConversationList([]);
     setConversationId("");
-    setMessages([]);
-    setMessageInput("");
-    setPendingAttachments([]);
-    setStreamingFromEmptyLayout(false);
-    setStreamingText("");
-    setCurrentAssistantBlocks([]);
-    setStreamStatus("");
+    setWelcomeAdoptedCid("");
+    setWelcomeSlotInstance((v) => v + 1);
     setLoading(false);
     setHistoryDropdownOpen(false);
     setTabContextMenu(null);
-    setToolCardViewMode({});
-    setStickyExpandVisibleByKey({});
     setPanelStreamingById({});
     setError("");
-    setSubmittingSafetyReviewId("");
     if (coreApi && typeof coreApi.setOpenConversations === "function") {
       coreApi.setOpenConversations([]).catch(() => {});
     }
@@ -2050,9 +1070,6 @@ function App() {
       setSession(null);
       setRuntimeControlError("");
       setConversationId("");
-      setStreamingFromEmptyLayout(false);
-      setMessages([]);
-      setStreamingText("");
       setShowTokenUsageInChat(true);
       setUsageCurrencyDisplay(normalizeUsageCurrencyMode());
       setUsageSummary(null);
@@ -2586,60 +1603,6 @@ function App() {
     }
   }
 
-  function patchToolBlocksByReviewId(reviewId, patch) {
-    if (!reviewId) {
-      return;
-    }
-    setCurrentAssistantBlocks((prev) =>
-      prev.map((block) => (block?.type === "tool" && block.review_id === reviewId ? { ...block, ...patch } : block)),
-    );
-    setMessages((prev) =>
-      prev.map((msg) => {
-        if (!msg?.blocks || !Array.isArray(msg.blocks)) {
-          return msg;
-        }
-        return {
-          ...msg,
-          blocks: msg.blocks.map((block) =>
-            block?.type === "tool" && block.review_id === reviewId ? { ...block, ...patch } : block,
-          ),
-        };
-      }),
-    );
-  }
-
-  async function handleSafetyDecision(payload) {
-    const reviewId = String(payload?.review_id || "").trim();
-    const decision = String(payload?.decision || "").trim();
-    const reviewConversationId = String(payload?.conversation_id || conversationId || "").trim();
-    if (!reviewId || !decision || !reviewConversationId) {
-      return;
-    }
-    if (!coreApi || typeof coreApi.submitSafetyDecision !== "function") {
-      setError("Core bridge is not available for safety decision");
-      return;
-    }
-    try {
-      setSubmittingSafetyReviewId(reviewId);
-      patchToolBlocksByReviewId(reviewId, {
-        status: decision === "approve" ? "confirming" : "rejected_by_user",
-      });
-      await coreApi.submitSafetyDecision({
-        conversation_id: reviewConversationId,
-        review_id: reviewId,
-        decision,
-      });
-      if (decision === "approve") {
-        setStreamStatus("tool_running");
-      }
-    } catch (e) {
-      patchToolBlocksByReviewId(reviewId, { status: "awaiting_confirmation" });
-      setError(e.message || String(e));
-    } finally {
-      setSubmittingSafetyReviewId("");
-    }
-  }
-
   return (
     <div className="app-page">
       <div className="app-shell">
@@ -2738,29 +1701,6 @@ function App() {
               tabContextMenu={tabContextMenu}
               setTabContextMenu={setTabContextMenu}
               tabContextMenuRef={tabContextMenuRef}
-              pendingAttachments={pendingAttachments}
-              handleRemoveAttachment={handleRemoveAttachment}
-              attachmentInputRef={attachmentInputRef}
-              handleAttachmentSelected={handleAttachmentSelected}
-              messageInput={messageInput}
-              setMessageInput={setMessageInput}
-              canSend={canSend}
-              loading={loading}
-              handleSendMessage={handleSendMessage}
-              handleStopCurrentRun={handleStopCurrentRun}
-              handleRegenerate={handleRegenerate}
-              messages={messages}
-              streamStatus={streamStatus}
-              currentAssistantBlocks={currentAssistantBlocks}
-              streamingText={streamingText}
-              toolCardViewMode={toolCardViewMode}
-              setToolCardViewMode={setToolCardViewMode}
-              stickyExpandVisibleByKey={stickyExpandVisibleByKey}
-              fileCardScrollRefs={fileCardScrollRefs}
-              handleSafetyDecision={handleSafetyDecision}
-              submittingSafetyReviewId={submittingSafetyReviewId}
-              chatBottomRef={chatBottomRef}
-              streamingFromEmptyLayout={streamingFromEmptyLayout}
               modelMenuRef={modelMenuRef}
               modelMenuOpen={modelMenuOpen}
               setModelMenuOpen={setModelMenuOpen}
@@ -2787,10 +1727,6 @@ function App() {
               draftComposerAgentLabel={draftComposerAgentLabel}
               handleSelectAgent={handleSelectAgent}
               handleCycleDraftAgent={handleCycleDraftAgent}
-              agentIdsLength={agentIds.length}
-              composerPendingRefs={composerRefs.pendingRefs}
-              onPickFlowDocRef={composerRefs.pickFlowDocRef}
-              onRemoveComposerRef={composerRefs.removeRef}
               welcomeAdoptedCid={welcomeAdoptedCid}
               welcomeSlotInstance={welcomeSlotInstance}
               onWelcomeConversationCreated={handleWelcomeConversationCreated}

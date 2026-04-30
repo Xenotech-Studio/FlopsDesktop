@@ -84,173 +84,9 @@ export default function ChatTab({
       ? conversationList.find((c) => c.id === conversationInfoModalId) || null
       : null;
 
-  if (historyDropdownOpen) {
-    return (
-      <div className="conversation-history-view" ref={historyDropdownRef}>
-        <div className="conversation-history-view-inner">
-          <div className="conversation-history-head">
-            <h2 className="conversation-history-panel-title">历史对话</h2>
-          </div>
-          {historyList.length === 0 ? (
-            <div className="conversation-history-empty">暂无历史对话</div>
-          ) : (
-            <div className="conversation-history-list">
-              {historyList.map((c) => (
-                <div
-                  key={c.id}
-                  className={`conversation-history-row${conversationId === c.id ? " is-active" : ""}${(conversationList.some((x) => x.id === c.id) || persistedOpenConversations.some((x) => x.id === c.id)) ? " is-open" : ""}`}
-                >
-                  <button
-                    type="button"
-                    className="conversation-history-item"
-                    onClick={() => openOrSelectConversation(c.id, { title: c.title, updated_at: c.updated_at })}
-                  >
-                    <span className="conversation-history-title">{c.title}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="conversation-history-delete"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleDeleteConversation(c.id);
-                    }}
-                    title="删除对话（不可恢复）"
-                    aria-label="删除此对话"
-                  >
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                      <polyline points="3 6 5 6 21 6" />
-                      <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-                      <line x1="10" y1="11" x2="10" y2="17" />
-                      <line x1="14" y1="11" x2="14" y2="17" />
-                    </svg>
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-          <div className="conversation-history-footer">
-            <button
-              type="button"
-              className="conversation-history-close"
-              onClick={() => setHistoryDropdownOpen(false)}
-              title="关闭"
-              aria-label="关闭"
-            >
-              <svg className="conversation-history-close-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <line x1="18" y1="6" x2="6" y2="18" />
-                <line x1="6" y1="6" x2="18" y2="18" />
-              </svg>
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  if (conversationInfoSummary) {
-    return (
-      <div className="conversation-history-view">
-        <div className="conversation-history-view-inner">
-          <div className="conversation-history-head">
-            <h2 className="conversation-history-panel-title">对话信息</h2>
-          </div>
-          <div className="conversation-info-summary-list">
-            <div className="conversation-info-summary-item">
-              <span className="conversation-info-summary-label">标题</span>
-              <span className="conversation-info-summary-value">
-                {conversationInfoSummary.title || "新对话"}
-              </span>
-            </div>
-            <div className="conversation-info-summary-item">
-              <span className="conversation-info-summary-label">对话 ID</span>
-              <span className="conversation-info-summary-value conversation-info-summary-mono">
-                {conversationInfoSummary.id}
-              </span>
-            </div>
-            <div className="conversation-info-summary-item">
-              <span className="conversation-info-summary-label">逻辑 agent</span>
-              <span className="conversation-info-summary-value">
-                {conversationInfoSummary.agent_profile?.display_name ||
-                  conversationInfoSummary.bound_agent_id ||
-                  "default"}
-              </span>
-            </div>
-            <div className="conversation-info-summary-item">
-              <span className="conversation-info-summary-label">消息条数</span>
-              <span className="conversation-info-summary-value">
-                {conversationInfoSummary.message_count ?? "—"}
-              </span>
-            </div>
-            <div className="conversation-info-summary-item conversation-info-summary-item-block">
-              <span className="conversation-info-summary-label">本对话的对话印象</span>
-              {Array.isArray(conversationInfoSummary.memory_impressions) &&
-              conversationInfoSummary.memory_impressions.length > 0 ? (
-                <ul className="conversation-info-summary-impressions">
-                  {conversationInfoSummary.memory_impressions.map((seg, idx) => (
-                    <li
-                      key={seg.segment_id || `seg-${idx}`}
-                      className="conversation-info-summary-impression-item"
-                    >
-                      <div className="conversation-info-summary-impression-meta">
-                        {seg.calendar_day || seg.started_at || "—"}
-                      </div>
-                      <pre className="conversation-info-summary-impression-pre">
-                        {typeof seg.summary === "string" ? seg.summary : ""}
-                      </pre>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <div className="conversation-info-summary-empty">暂无</div>
-              )}
-            </div>
-            <div className="conversation-info-summary-item">
-              <span className="conversation-info-summary-label">中长期记忆</span>
-              <span className="conversation-info-summary-value">
-                <button
-                  type="button"
-                  className="conversation-info-summary-link"
-                  onClick={() => {
-                    onOpenAgentMemorySettings?.(
-                      String(conversationInfoSummary.bound_agent_id || "").trim(),
-                    );
-                    setConversationInfoModalId("");
-                  }}
-                >
-                  查看 &gt;&gt;
-                </button>
-              </span>
-            </div>
-          </div>
-          <div className="conversation-history-footer">
-            <button
-              type="button"
-              className="conversation-history-close"
-              onClick={() => setConversationInfoModalId("")}
-              title="关闭"
-              aria-label="关闭"
-            >
-              <svg
-                className="conversation-history-close-icon"
-                width="18"
-                height="18"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <line x1="18" y1="6" x2="6" y2="18" />
-                <line x1="6" y1="6" x2="18" y2="18" />
-              </svg>
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
+  /* B1：历史/对话信息以 overlay 形式叠在 chat-tab-layout 之上，避免卸载下面的 ChatConversationPanel
+     （否则欢迎面板的草稿、各 panel 的本地 UI state 会在 overlay 开关之间被丢弃）。 */
+  const overlayActive = Boolean(historyDropdownOpen || conversationInfoSummary);
 
   /* B1：欢迎槽位渲染条件：要么欢迎面板已适配 cid（panelId 是 cid），要么 conversationList 为空（panelId 仍为 ""） */
   const showWelcomeSlot = Boolean(welcomeAdoptedCid) || conversationList.length === 0;
@@ -266,10 +102,15 @@ export default function ChatTab({
   // 始终用同一棵布局（chat-tab-layout）；conversationList 为空时仅渲染欢迎槽位（无 conversation bar）
   return (
     <div
-      className={`chat-tab-layout${activePanelCowriterLayout ? " chat-tab-layout--cowriter" : ""}`}
+      className={`chat-tab-layout${activePanelCowriterLayout ? " chat-tab-layout--cowriter" : ""}${overlayActive ? " chat-tab-layout--overlay-active" : ""}`}
     >
       {conversationList.length > 0 ? (
-      <div className="conversation-bar" ref={historyDropdownRef}>
+      <div
+        className="conversation-bar"
+        ref={overlayActive ? null : historyDropdownRef}
+        inert={overlayActive || undefined}
+        aria-hidden={overlayActive || undefined}
+      >
         <div className="conversation-tabs-wrap">
           <div className="conversation-tabs">
             {conversationList.map((c) => {
@@ -391,7 +232,11 @@ export default function ChatTab({
       </div>
       ) : null}
 
-      <div className="chat-panels-stack">
+      <div
+        className="chat-panels-stack"
+        inert={overlayActive || undefined}
+        aria-hidden={overlayActive || undefined}
+      >
         {showWelcomeSlot ? (
           <div
             key={welcomeSlotKey}
@@ -487,6 +332,173 @@ export default function ChatTab({
           );
         })}
       </div>
+      {overlayActive ? (
+        <div className="chat-tab-overlay">
+          {historyDropdownOpen ? (
+            <div className="conversation-history-view" ref={historyDropdownRef}>
+              <div className="conversation-history-view-inner">
+                <div className="conversation-history-head">
+                  <h2 className="conversation-history-panel-title">历史对话</h2>
+                </div>
+                {historyList.length === 0 ? (
+                  <div className="conversation-history-empty">暂无历史对话</div>
+                ) : (
+                  <div className="conversation-history-list">
+                    {historyList.map((c) => (
+                      <div
+                        key={c.id}
+                        className={`conversation-history-row${conversationId === c.id ? " is-active" : ""}${(conversationList.some((x) => x.id === c.id) || persistedOpenConversations.some((x) => x.id === c.id)) ? " is-open" : ""}`}
+                      >
+                        <button
+                          type="button"
+                          className="conversation-history-item"
+                          onClick={() =>
+                            openOrSelectConversation(c.id, { title: c.title, updated_at: c.updated_at })
+                          }
+                        >
+                          <span className="conversation-history-title">{c.title}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="conversation-history-delete"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleDeleteConversation(c.id);
+                          }}
+                          title="删除对话（不可恢复）"
+                          aria-label="删除此对话"
+                        >
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                            <polyline points="3 6 5 6 21 6" />
+                            <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                            <line x1="10" y1="11" x2="10" y2="17" />
+                            <line x1="14" y1="11" x2="14" y2="17" />
+                          </svg>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div className="conversation-history-footer">
+                  <button
+                    type="button"
+                    className="conversation-history-close"
+                    onClick={() => setHistoryDropdownOpen(false)}
+                    title="关闭"
+                    aria-label="关闭"
+                  >
+                    <svg className="conversation-history-close-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <line x1="18" y1="6" x2="6" y2="18" />
+                      <line x1="6" y1="6" x2="18" y2="18" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : conversationInfoSummary ? (
+            <div className="conversation-history-view">
+              <div className="conversation-history-view-inner">
+                <div className="conversation-history-head">
+                  <h2 className="conversation-history-panel-title">对话信息</h2>
+                </div>
+                <div className="conversation-info-summary-list">
+                  <div className="conversation-info-summary-item">
+                    <span className="conversation-info-summary-label">标题</span>
+                    <span className="conversation-info-summary-value">
+                      {conversationInfoSummary.title || "新对话"}
+                    </span>
+                  </div>
+                  <div className="conversation-info-summary-item">
+                    <span className="conversation-info-summary-label">对话 ID</span>
+                    <span className="conversation-info-summary-value conversation-info-summary-mono">
+                      {conversationInfoSummary.id}
+                    </span>
+                  </div>
+                  <div className="conversation-info-summary-item">
+                    <span className="conversation-info-summary-label">逻辑 agent</span>
+                    <span className="conversation-info-summary-value">
+                      {conversationInfoSummary.agent_profile?.display_name ||
+                        conversationInfoSummary.bound_agent_id ||
+                        "default"}
+                    </span>
+                  </div>
+                  <div className="conversation-info-summary-item">
+                    <span className="conversation-info-summary-label">消息条数</span>
+                    <span className="conversation-info-summary-value">
+                      {conversationInfoSummary.message_count ?? "—"}
+                    </span>
+                  </div>
+                  <div className="conversation-info-summary-item conversation-info-summary-item-block">
+                    <span className="conversation-info-summary-label">本对话的对话印象</span>
+                    {Array.isArray(conversationInfoSummary.memory_impressions) &&
+                    conversationInfoSummary.memory_impressions.length > 0 ? (
+                      <ul className="conversation-info-summary-impressions">
+                        {conversationInfoSummary.memory_impressions.map((seg, idx) => (
+                          <li
+                            key={seg.segment_id || `seg-${idx}`}
+                            className="conversation-info-summary-impression-item"
+                          >
+                            <div className="conversation-info-summary-impression-meta">
+                              {seg.calendar_day || seg.started_at || "—"}
+                            </div>
+                            <pre className="conversation-info-summary-impression-pre">
+                              {typeof seg.summary === "string" ? seg.summary : ""}
+                            </pre>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <div className="conversation-info-summary-empty">暂无</div>
+                    )}
+                  </div>
+                  <div className="conversation-info-summary-item">
+                    <span className="conversation-info-summary-label">中长期记忆</span>
+                    <span className="conversation-info-summary-value">
+                      <button
+                        type="button"
+                        className="conversation-info-summary-link"
+                        onClick={() => {
+                          onOpenAgentMemorySettings?.(
+                            String(conversationInfoSummary.bound_agent_id || "").trim(),
+                          );
+                          setConversationInfoModalId("");
+                        }}
+                      >
+                        查看 &gt;&gt;
+                      </button>
+                    </span>
+                  </div>
+                </div>
+                <div className="conversation-history-footer">
+                  <button
+                    type="button"
+                    className="conversation-history-close"
+                    onClick={() => setConversationInfoModalId("")}
+                    title="关闭"
+                    aria-label="关闭"
+                  >
+                    <svg
+                      className="conversation-history-close-icon"
+                      width="18"
+                      height="18"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <line x1="18" y1="6" x2="6" y2="18" />
+                      <line x1="6" y1="6" x2="18" y2="18" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }
