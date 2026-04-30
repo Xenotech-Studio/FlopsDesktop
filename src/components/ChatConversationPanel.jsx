@@ -1265,6 +1265,9 @@ function ChatConversationPanel({
   }, [isActive, messages, currentAssistantBlocks, toolCardViewMode]);
 
   useEffect(() => {
+    /* B1：欢迎面板 panelId="" → cid 的"自我接管"不算切换会话，不要清掉用户在 streaming 中
+       继续拼的 composerRefs；其它字段在欢迎态本就是空的，重置等价无操作。 */
+    if (assignedCidRef.current && assignedCidRef.current === panelId) return;
     composerRefs.clear();
     setConversationDeleted(false);
     setV2ResumeRunId(null);
