@@ -122,9 +122,8 @@ function App() {
   const [conversationId, setConversationId] = useState("");
   const [messageInput, setMessageInput] = useState("");
   /**
-   * 顶层 composer refs：与 ChatTab 欢迎页 + AppStreamMirror 共享同一份；
-   * ChatConversationPanel 各自一个 hook 实例，与本份独立。
-   * 不传 getTextareaEl：欢迎/镜像窗口很短，refs 插入到末尾即可。
+   * 顶层 composer refs：B1 后已无消费者（欢迎页与镜像都没了）。
+   * 留着只是为了 App.handleSendMessage 还在引用，step 4 会一起拆掉。
    */
   const composerRefs = useComposerRefs({ setTextValue: setMessageInput });
   const [messages, setMessages] = useState([]);

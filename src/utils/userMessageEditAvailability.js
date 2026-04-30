@@ -26,18 +26,3 @@ export function userMessageRegenDisabledConversationPanel({
   });
   return !String(panelId || "").trim() || bootLoading || (loading && !streamActive);
 }
-
-export function userMessageRegenDisabledStreamMirror({
-  conversationId,
-  loading,
-  streamingText,
-  currentAssistantBlocks,
-  streamStatus,
-}) {
-  const streamActive = isAssistantStreamActiveForUserEdit({
-    streamingText,
-    currentAssistantBlocks,
-    streamStatus,
-  });
-  return !String(conversationId || "").trim() || (loading && !streamActive);
-}

@@ -8,10 +8,8 @@ import { truncateMentionTitle, formatMentionLineRange } from "./chatRefs.js";
  * - 插入 ref 时把 mention_text 写进 textarea：
  *   传 getTextareaEl 时按光标位置插；不传或返回 null 时追加到末尾
  *
- * 三个 composer 站点（ChatConversationPanel / AppStreamMirror / ChatTab 欢迎页）
- * 共享同一份 hook 实现；hook 实例数与发送源数一致：
- * - ChatConversationPanel：每个会话一个
- * - 欢迎页 + AppStreamMirror：共用 index.js 顶层一个（与 messageInput 同生命周期）
+ * 现在所有 composer 站点都是 ChatConversationPanel 实例（含 panelId="" 欢迎槽位），
+ * 每个 panel 实例自己拿一份 hook；index.js 顶层那份在 step 4 一并清掉。
  */
 export function useComposerRefs({ setTextValue, getTextareaEl } = {}) {
   const refDataByKeyRef = useRef(new Map());
