@@ -168,6 +168,14 @@ function App() {
   const [stickyExpandVisibleByKey, setStickyExpandVisibleByKey] = useState({});
   /** 本次窗口内已打开的对话（tab 行）；会持久化，下次启动后首次出现新 tab 时合并到右侧 */
   const [conversationList, setConversationList] = useState([]);
+  /**
+   * B1：欢迎面板是 ChatTab 始终挂载的 ChatConversationPanel 实例（panelId 由 "" 适配为新 cid）。
+   * - 没适配 cid 时（=""）：欢迎面板还在原生 welcome chrome；conversationList 可为空也可为非空（用户开了别的 tab）
+   * - 适配 cid 后：欢迎面板的 panelId 变成 cid；conversationList[0].id === welcomeAdoptedCid，被 ChatTab 在 panel map 里跳过
+   * - 用户关闭这个 cid：bump welcomeSlotInstance 让欢迎面板换 key 重挂载（清干净 React state）
+   */
+  const [welcomeAdoptedCid, setWelcomeAdoptedCid] = useState("");
+  const [welcomeSlotInstance, setWelcomeSlotInstance] = useState(0);
   /** 各已挂载 Panel 是否正在流式回答（tab 右侧 loading，关闭 tab 时随列表修剪） */
   const [panelStreamingById, setPanelStreamingById] = useState({});
   /** 历史对话下拉的完整列表（打开下拉时从服务端拉取） */
@@ -679,6 +687,14 @@ function App() {
       await coreApi.deleteConversation(id);
       setHistoryList((prev) => prev.filter((c) => c.id !== id));
       setConversationList((prev) => prev.filter((c) => c.id !== id));
+      /* B1: 删除欢迎面板适配的 cid → 重置欢迎槽位（与 closeConversationTab 一致） */
+      setWelcomeAdoptedCid((adopted) => {
+        if (adopted && adopted === id) {
+          setWelcomeSlotInstance((v) => v + 1);
+          return "";
+        }
+        return adopted;
+      });
       if (conversationId === id) {
         const remaining = conversationList.filter((c) => c.id !== id);
         if (remaining.length > 0) {
@@ -765,6 +781,14 @@ function App() {
     const nextList = prevList.filter((c) => c.id !== id);
     if (nextList.length === prevList.length) return;
     setConversationList(nextList);
+    /* B1: 关掉的是欢迎面板适配的 cid → 释放欢迎槽位（key 重挂载，清干净 React state）回到空欢迎页 */
+    setWelcomeAdoptedCid((adopted) => {
+      if (adopted && adopted === id) {
+        setWelcomeSlotInstance((v) => v + 1);
+        return "";
+      }
+      return adopted;
+    });
     setConversationId((cur) => {
       if (cur !== id) return cur;
       setHistoryDropdownOpen(false);
@@ -778,6 +802,31 @@ function App() {
       setCurrentAssistantBlocks([]);
       setStreamStatus("");
       return "";
+    });
+  }, []);
+
+  /**
+   * B1：欢迎面板首条消息发出后 server 回了 cid，由欢迎面板（panelId="" 模式）通过 onConversationCreated 上拋。
+   * 这里做 conversationList 头插 + 选中 + 标记 welcomeAdoptedCid（让 ChatTab 在 panel map 里跳过该 cid，仍由欢迎槽位渲染）。
+   * 不再走 App 顶层 handleSendMessage 的「先 setStreamingFromEmptyLayout(true)、再首事件 setConversationId」那条老路径。
+   */
+  const handleWelcomeConversationCreated = useCallback((cid, info) => {
+    const id = String(cid || "").trim();
+    if (!id) return;
+    const boundAgentId = String(info?.boundAgentId || "").trim();
+    setWelcomeAdoptedCid((cur) => (cur ? cur : id));
+    setConversationId((cur) => (cur ? cur : id));
+    setConversationList((prev) => {
+      if (prev.some((c) => c.id === id)) return prev;
+      return [
+        {
+          id,
+          title: "新对话",
+          updated_at: new Date().toISOString(),
+          ...(boundAgentId ? { bound_agent_id: boundAgentId } : {}),
+        },
+        ...prev,
+      ];
     });
   }, []);
 
@@ -2743,6 +2792,9 @@ function App() {
               composerPendingRefs={composerRefs.pendingRefs}
               onPickFlowDocRef={composerRefs.pickFlowDocRef}
               onRemoveComposerRef={composerRefs.removeRef}
+              welcomeAdoptedCid={welcomeAdoptedCid}
+              welcomeSlotInstance={welcomeSlotInstance}
+              onWelcomeConversationCreated={handleWelcomeConversationCreated}
             />
           ) : null}
 

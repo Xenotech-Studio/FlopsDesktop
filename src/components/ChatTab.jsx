@@ -1,12 +1,6 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useState } from "react";
 import { formatAgentDisplayLabel } from "../utils/agentDisplay.js";
-import AgentPicker from "./AgentPicker.jsx";
-import ModelPicker from "./ModelPicker.jsx";
 import ChatConversationPanel from "./ChatConversationPanel.jsx";
-import AppStreamMirror from "./AppStreamMirror.jsx";
-import PendingImageAttachmentsRow from "./PendingImageAttachmentsRow.jsx";
-import DesktopChatComposerPill from "./DesktopChatComposerPill.jsx";
-import ComposerRefChipRow from "./ComposerRefChipRow.jsx";
 
 export default function ChatTab({
   session,
@@ -26,28 +20,6 @@ export default function ChatTab({
   tabContextMenu,
   setTabContextMenu,
   tabContextMenuRef,
-  pendingAttachments,
-  handleRemoveAttachment,
-  attachmentInputRef,
-  handleAttachmentSelected,
-  messageInput,
-  setMessageInput,
-  canSend,
-  loading,
-  handleSendMessage,
-  handleStopCurrentRun,
-  handleRegenerate,
-  messages,
-  streamStatus,
-  currentAssistantBlocks,
-  streamingText,
-  toolCardViewMode,
-  setToolCardViewMode,
-  stickyExpandVisibleByKey,
-  fileCardScrollRefs,
-  handleSafetyDecision,
-  submittingSafetyReviewId,
-  chatBottomRef,
   modelMenuRef,
   modelMenuOpen,
   setModelMenuOpen,
@@ -57,7 +29,6 @@ export default function ChatTab({
   modelPriceReference,
   showModelPriceInDropdown,
   handleSelectModel,
-  streamingFromEmptyLayout,
   updateConversationMeta,
   onPanelError,
   panelStreamingById,
@@ -75,190 +46,22 @@ export default function ChatTab({
   draftComposerAgentLabel,
   handleSelectAgent,
   handleCycleDraftAgent,
-  agentIdsLength = 0,
-  /** 由 index.js useComposerRefs 注入；欢迎页与 AppStreamMirror 共用同一份 */
-  composerPendingRefs = [],
-  onPickFlowDocRef,
-  onRemoveComposerRef,
-}) {
-  const setToolCardMode = useCallback(
-    (k, m) => {
-      setToolCardViewMode((prev) => {
-        if (prev[k] === m) return prev;
-        return { ...prev, [k]: m };
-      });
-    },
-    [setToolCardViewMode],
-  );
-
-  const emptyComposerTextareaRef = useRef(null);
-  const emptyStageRef = useRef(null);
-  /** 欢迎页：Tab 切换 agent 时包一层做轻微摆动 */
-  const welcomeAgentShakeWrapRef = useRef(null);
-  const [conversationInfoModalId, setConversationInfoModalId] = useState("");
-  /** 与 welcomeEntranceSkipToken 同步：切 tab 回 Chat 时 token 增大，跳过本场挂载的进场（快捷键会改 tick 以取消跳过） */
-  const lastHandledWelcomeSkipTokenRef = useRef(0);
-  const prevWelcomeComposerFocusTickRef = useRef(welcomeComposerFocusTick);
-  const skipWelcomeEntranceForTabRemountRef = useRef(false);
   /**
-   * 仅当 tick 严格大于上次已应用值时聚焦。
-   * 初始为 -1：避免 Win 冷启动时主进程 replay 先把 tick 加到 1、首屏 welcomeComposerFocusTick 已是 1，
-   * 若用 useRef(welcomeComposerFocusTick) 会得到 lastApplied=1，导致 1<=1 永远不 focus。
+   * B1：欢迎面板适配的 cid 与槽位实例号。
+   * - welcomeAdoptedCid !== "" 时，conversationList 里 id 等于它的那一项由欢迎槽位渲染（map 跳过该项）
+   * - welcomeSlotInstance 变化 → 欢迎槽位换 key 重挂载（清干净 React state）
    */
-  const lastAppliedWelcomeFocusTickRef = useRef(-1);
-
-  const desktopChatGetAuthHeaders = useCallback(() => {
-    const tok = String(session?.access_token || "").trim();
-    const dev = String(session?.device_id || "").trim();
-    const h = {};
-    if (tok) h.Authorization = `Bearer ${tok}`;
-    if (dev) h["X-Flops-Device-Id"] = dev;
-    return h;
-  }, [session]);
-
-  const desktopChatFlowdocTxBase = useMemo(() => {
-    const s = String(session?.server_base_url || "").trim().replace(/\/$/, "");
-    if (s) return `${s}/api/flowdoc/tx`;
-    return "/api/flowdoc/tx";
-  }, [session?.server_base_url]);
-
-  const welcomeFlowdocConversationId = useCallback(() => String(conversationId || "").trim(), [conversationId]);
+  welcomeAdoptedCid = "",
+  welcomeSlotInstance = 0,
+  onWelcomeConversationCreated,
+}) {
+  const [conversationInfoModalId, setConversationInfoModalId] = useState("");
 
   /** 当前激活会话处于 CoWriter 分栏时加在 .chat-tab-layout 上，用于顶栏左内边距变量 */
   const [activePanelCowriterLayout, setActivePanelCowriterLayout] = useState(false);
   const onActivePanelCowriterChange = useCallback((v) => {
     setActivePanelCowriterLayout(Boolean(v));
   }, []);
-
-  const welcomeAgentCount = Array.isArray(agentPickerOptions) ? agentPickerOptions.length : agentIdsLength;
-
-  const runWelcomeAgentTabWiggle = useCallback(() => {
-    const el = welcomeAgentShakeWrapRef.current;
-    if (!el) return;
-    el.classList.remove("welcome-agent-tab-wiggle");
-    void el.offsetWidth;
-    el.classList.add("welcome-agent-tab-wiggle");
-  }, []);
-
-  /** 每次进入欢迎态（含全局快捷键）重播入场强调动效；网格渐隐与输入条 welcomeComposerDock 回落段对齐 */
-  useEffect(() => {
-    const tickChanged = welcomeComposerFocusTick !== prevWelcomeComposerFocusTickRef.current;
-    prevWelcomeComposerFocusTickRef.current = welcomeComposerFocusTick;
-    if (tickChanged) {
-      skipWelcomeEntranceForTabRemountRef.current = false;
-    }
-
-    if (conversationList.length !== 0 || historyDropdownOpen) return;
-    const el = emptyStageRef.current;
-    if (!el) return;
-
-    if (!tickChanged && welcomeEntranceSkipToken > lastHandledWelcomeSkipTokenRef.current) {
-      lastHandledWelcomeSkipTokenRef.current = welcomeEntranceSkipToken;
-      skipWelcomeEntranceForTabRemountRef.current = true;
-      return;
-    }
-    if (skipWelcomeEntranceForTabRemountRef.current && !tickChanged) {
-      return;
-    }
-    skipWelcomeEntranceForTabRemountRef.current = false;
-    /* 须与 app.css 中 .composer-empty-row 的 welcomeComposerDock / .composer-pill 的 welcomePillHalo / .chat-composer-model-agent-row 的 welcomeLineIn 一致 */
-    const COMPOSER_DOCK_DELAY_MS = 180;
-    const COMPOSER_DOCK_DURATION_MS = 1050;
-    const COMPOSER_SETTLE_START_RATIO = 0.58;
-    const GRID_FADE_START_MS = COMPOSER_DOCK_DELAY_MS + COMPOSER_DOCK_DURATION_MS * COMPOSER_SETTLE_START_RATIO;
-    const GRID_FADE_DURATION_MS = COMPOSER_DOCK_DURATION_MS * (1 - COMPOSER_SETTLE_START_RATIO);
-    const PILL_HALO_DELAY_MS = 240;
-    const PILL_HALO_DURATION_MS = 1150;
-    const ENTER_CLEANUP_MS = PILL_HALO_DELAY_MS + PILL_HALO_DURATION_MS;
-    let cancelled = false;
-    let rafId = 0;
-    let tGridFade = 0;
-    let tCleanup = 0;
-
-    function runWelcomeEntranceOnce() {
-      el.classList.remove("chat-empty-stage--enter");
-      el.classList.remove("chat-empty-stage--exit-grid");
-      void el.offsetWidth;
-      rafId = requestAnimationFrame(() => {
-        requestAnimationFrame(() => {
-          if (!cancelled) el.classList.add("chat-empty-stage--enter");
-        });
-      });
-      tGridFade = window.setTimeout(() => {
-        if (!cancelled) el.classList.add("chat-empty-stage--exit-grid");
-      }, GRID_FADE_START_MS);
-      tCleanup = window.setTimeout(() => {
-        if (!cancelled) {
-          el.classList.remove("chat-empty-stage--enter");
-          el.classList.remove("chat-empty-stage--exit-grid");
-        }
-      }, ENTER_CLEANUP_MS);
-    }
-
-    function cleanupTimersAndClasses() {
-      if (rafId) cancelAnimationFrame(rafId);
-      if (tGridFade) window.clearTimeout(tGridFade);
-      if (tCleanup) window.clearTimeout(tCleanup);
-      el.classList.remove("chat-empty-stage--enter");
-      el.classList.remove("chat-empty-stage--exit-grid");
-    }
-
-    /* 不在此等待 visibilitychange：部分 Windows/Electron 组合下该事件不可靠，会导致永远不播进场 */
-    runWelcomeEntranceOnce();
-    return () => {
-      cancelled = true;
-      cleanupTimersAndClasses();
-    };
-  }, [conversationList.length, historyDropdownOpen, welcomeComposerFocusTick, welcomeEntranceSkipToken]);
-
-  useLayoutEffect(() => {
-    if (conversationList.length !== 0 || historyDropdownOpen) return;
-    const el = emptyComposerTextareaRef.current;
-    if (!el || el.disabled) return;
-    const tick = welcomeComposerFocusTick;
-    if (tick <= lastAppliedWelcomeFocusTickRef.current) return;
-    lastAppliedWelcomeFocusTickRef.current = tick;
-    const focusComposer = () => {
-      const t = emptyComposerTextareaRef.current;
-      if (!t || t.disabled) return;
-      t.focus({ preventScroll: true });
-    };
-    focusComposer();
-    /* 全局快捷键唤起时，部分 Electron/系统组合下仅 layout 阶段 focus 会被吞；下一任务与入场动画稍后各补一次 */
-    const t0 = window.setTimeout(focusComposer, 0);
-    const t1 = window.setTimeout(focusComposer, 280);
-    return () => {
-      window.clearTimeout(t0);
-      window.clearTimeout(t1);
-    };
-  }, [welcomeComposerFocusTick, conversationList.length, historyDropdownOpen]);
-
-  /**
-   * 欢迎页：Tab / Shift+Tab 循环切换 agent。
-   * 使用欢迎区根节点 capture 而非 document，避免 Windows 上 Electron/Chromium 在 textarea 上
-   * 对 Tab 的默认焦点行为在 document 捕获阶段无法可靠 preventDefault。
-   */
-  const handleWelcomeTabCapture = useCallback(
-    (e) => {
-      if (welcomeAgentCount <= 1) return;
-      if (typeof handleCycleDraftAgent !== "function") return;
-      if (e.key !== "Tab" && e.code !== "Tab") return;
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-      const root = emptyStageRef.current;
-      if (!root) return;
-      const t = e.target;
-      const targetInside = t instanceof Node && root.contains(t);
-      const ae = document.activeElement;
-      const activeInside = ae instanceof Node && root.contains(ae);
-      if (!targetInside && !activeInside) return;
-
-      e.preventDefault();
-      e.stopPropagation();
-      handleCycleDraftAgent(e.shiftKey ? -1 : 1);
-      runWelcomeAgentTabWiggle();
-    },
-    [welcomeAgentCount, handleCycleDraftAgent, runWelcomeAgentTabWiggle],
-  );
 
   const handleModelMenuOpenChange = useCallback(
     (open) => {
@@ -275,19 +78,6 @@ export default function ChatTab({
     },
     [setModelMenuOpen, setAgentMenuOpen],
   );
-
-  const activeConversation = useMemo(
-    () => conversationList.find((c) => c.id === conversationId) || null,
-    [conversationList, conversationId],
-  );
-
-  const activeConversationAgentLabel = useMemo(() => {
-    const prof = activeConversation?.agent_profile;
-    const name = typeof prof?.display_name === "string" ? prof.display_name.trim() : "";
-    if (name) return name;
-    const bound = String(activeConversation?.bound_agent_id || "").trim();
-    return formatAgentDisplayLabel(bound || "default");
-  }, [activeConversation]);
 
   const conversationInfoSummary =
     conversationInfoModalId && conversationList.length > 0
@@ -462,104 +252,28 @@ export default function ChatTab({
     );
   }
 
-  if (conversationList.length === 0) {
-    return (
-      <div ref={emptyStageRef} className="chat-empty-stage" onKeyDownCapture={handleWelcomeTabCapture}>
-        <h1 className="welcome-title">Hi, {session?.user_id ?? "用户"}</h1>
-        <p className="welcome-subtitle">
-          这里是 {(draftComposerAgentLabel || "").trim() || "Flops"}。输入第一句话开始对话。
-        </p>
-        <PendingImageAttachmentsRow
-          items={pendingAttachments}
-          onRemove={handleRemoveAttachment}
-          className="attachment-row-empty"
-        />
-        <ComposerRefChipRow items={composerPendingRefs} onRemove={onRemoveComposerRef} />
-        <div className="composer-empty-row">
-          <DesktopChatComposerPill
-            value={messageInput}
-            onChange={setMessageInput}
-            onSubmit={handleSendMessage}
-            loading={loading}
-            canSend={canSend}
-            disabled={loading}
-            textareaDisabled={false}
-            attachmentInputRef={attachmentInputRef}
-            onAttachmentSelected={handleAttachmentSelected}
-            getAuthHeaders={desktopChatGetAuthHeaders}
-            flowdocTxBase={desktopChatFlowdocTxBase}
-            getConversationId={welcomeFlowdocConversationId}
-            onPickFlowDocRef={onPickFlowDocRef}
-            messageTextareaRef={emptyComposerTextareaRef}
-            placeholder="输入你的第一句话..."
-            showStopButton={false}
-            className="composer-centered"
-          />
-          <button
-            type="button"
-            className="composer-empty-history-btn"
-            onClick={() => setHistoryDropdownOpen(true)}
-            title="历史对话"
-            aria-label="历史对话"
-          >
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M8 6h13" />
-              <path d="M8 12h13" />
-              <path d="M8 18h13" />
-              <path d="M3 6h.01" />
-              <path d="M3 12h.01" />
-              <path d="M3 18h.01" />
-            </svg>
-          </button>
-        </div>
-        <div className="chat-composer-model-agent-row chat-empty-model-agent-row">
-          <ModelPicker
-            menuRef={modelMenuRef}
-            isOpen={modelMenuOpen}
-            onOpenChange={handleModelMenuOpenChange}
-            selectedModel={selectedModel}
-            selectedModelLabel={selectedModelLabel}
-            options={effectiveModelOptions}
-            modelPriceReference={modelPriceReference}
-            showModelPriceInDropdown={showModelPriceInDropdown}
-            onSelect={handleSelectModel}
-            extraClassName="model-row-empty"
-          />
-          <div
-            ref={welcomeAgentShakeWrapRef}
-            className="welcome-agent-picker-shake"
-            onAnimationEnd={(e) => {
-              e.currentTarget.classList.remove("welcome-agent-tab-wiggle");
-            }}
-          >
-            <AgentPicker
-              menuRef={agentMenuRef}
-              isOpen={agentMenuOpen}
-              onOpenChange={handleAgentMenuOpenChange}
-              readOnly={false}
-              displayLabel={draftComposerAgentLabel}
-              options={agentPickerOptions}
-              selectedAgentId={draftAgentId}
-              onSelect={handleSelectAgent}
-            />
-          </div>
-        </div>
-      </div>
-    );
-  }
+  /* B1：欢迎槽位渲染条件：要么欢迎面板已适配 cid（panelId 是 cid），要么 conversationList 为空（panelId 仍为 ""） */
+  const showWelcomeSlot = Boolean(welcomeAdoptedCid) || conversationList.length === 0;
+  /* 欢迎槽位接管 welcomeAdoptedCid 这条 tab，map 时跳过它 */
+  const visibleConvList = welcomeAdoptedCid
+    ? conversationList.filter((c) => c.id !== welcomeAdoptedCid)
+    : conversationList;
+  const welcomeSlotKey = `welcome-slot-${welcomeSlotInstance}`;
+  const welcomeSlotIsActive = welcomeAdoptedCid
+    ? welcomeAdoptedCid === conversationId
+    : !String(conversationId || "").trim();
 
-  // conversationList.length > 0: conversation bar + chat area + composer
+  // 始终用同一棵布局（chat-tab-layout）；conversationList 为空时仅渲染欢迎槽位（无 conversation bar）
   return (
     <div
       className={`chat-tab-layout${activePanelCowriterLayout ? " chat-tab-layout--cowriter" : ""}`}
     >
+      {conversationList.length > 0 ? (
       <div className="conversation-bar" ref={historyDropdownRef}>
         <div className="conversation-tabs-wrap">
           <div className="conversation-tabs">
             {conversationList.map((c) => {
-              const tabStreaming =
-                Boolean(panelStreamingById?.[c.id]) ||
-                Boolean(streamingFromEmptyLayout && conversationId === c.id && loading);
+              const tabStreaming = Boolean(panelStreamingById?.[c.id]);
               return (
               <button
                 key={c.id}
@@ -675,11 +389,60 @@ export default function ChatTab({
           </button>
         </div>
       </div>
+      ) : null}
 
       <div className="chat-panels-stack">
-        {conversationList.map((c) => {
+        {showWelcomeSlot ? (
+          <div
+            key={welcomeSlotKey}
+            className={`chat-panel-layer${welcomeSlotIsActive ? " is-active" : ""}`}
+            inert={!welcomeSlotIsActive || undefined}
+            aria-hidden={!welcomeSlotIsActive}
+          >
+            <ChatConversationPanel
+              panelId={welcomeAdoptedCid || ""}
+              isActive={welcomeSlotIsActive}
+              session={session}
+              coreApi={coreApi}
+              onConversationMetaUpdate={updateConversationMeta}
+              onError={onPanelError}
+              onRequestCloseTab={closeConversationTab}
+              onStreamingChange={onPanelStreamingChange}
+              onActivePanelCowriterChange={onActivePanelCowriterChange}
+              modelMenuRef={modelMenuRef}
+              modelMenuOpen={modelMenuOpen}
+              setModelMenuOpen={handleModelMenuOpenChange}
+              agentMenuRef={agentMenuRef}
+              agentMenuOpen={agentMenuOpen}
+              setAgentMenuOpen={handleAgentMenuOpenChange}
+              agentComposerDisplayLabel={draftComposerAgentLabel}
+              selectedModel={selectedModel}
+              selectedModelLabel={selectedModelLabel}
+              effectiveModelOptions={effectiveModelOptions}
+              modelPriceReference={modelPriceReference}
+              showModelPriceInDropdown={showModelPriceInDropdown}
+              handleSelectModel={handleSelectModel}
+              showTokenUsageInChat={showTokenUsageInChat}
+              usageCurrencyDisplay={usageCurrencyDisplay}
+              isWelcomeChrome
+              welcomeUserId={session?.user_id || ""}
+              welcomeAgentLabel={draftComposerAgentLabel}
+              welcomeOpenHistory={() => setHistoryDropdownOpen(true)}
+              welcomeAgentEditable
+              welcomeAgentPickerOptions={agentPickerOptions}
+              welcomeDraftAgentId={draftAgentId}
+              welcomeOnSelectAgent={handleSelectAgent}
+              welcomeOnCycleAgent={handleCycleDraftAgent}
+              welcomeBoundAgentId={draftAgentId}
+              welcomeFocusTick={welcomeComposerFocusTick}
+              welcomeEntranceSkipToken={welcomeEntranceSkipToken}
+              welcomeHistoryDropdownOpen={historyDropdownOpen}
+              onConversationCreated={onWelcomeConversationCreated}
+            />
+          </div>
+        ) : null}
+        {visibleConvList.map((c) => {
           const isActive = c.id === conversationId;
-          const mirrorHere = Boolean(streamingFromEmptyLayout && isActive);
           const panelAgentLabel = (() => {
             const prof = c.agent_profile;
             const name = typeof prof?.display_name === "string" ? prof.display_name.trim() : "";
@@ -694,78 +457,32 @@ export default function ChatTab({
               inert={!isActive || undefined}
               aria-hidden={!isActive}
             >
-              {mirrorHere ? (
-                <AppStreamMirror
-                  conversationId={c.id}
-                  messages={messages}
-                  loading={loading}
-                  streamStatus={streamStatus}
-                  currentAssistantBlocks={currentAssistantBlocks}
-                  streamingText={streamingText}
-                  toolCardViewMode={toolCardViewMode}
-                  setToolCardMode={setToolCardMode}
-                  stickyExpandVisibleByKey={stickyExpandVisibleByKey}
-                  fileCardScrollRefs={fileCardScrollRefs}
-                  handleSafetyDecision={handleSafetyDecision}
-                  submittingSafetyReviewId={submittingSafetyReviewId}
-                  chatBottomRef={chatBottomRef}
-                  pendingAttachments={pendingAttachments}
-                  handleRemoveAttachment={handleRemoveAttachment}
-                  attachmentInputRef={attachmentInputRef}
-                  handleAttachmentSelected={handleAttachmentSelected}
-                  getAuthHeaders={desktopChatGetAuthHeaders}
-                  flowdocTxBase={desktopChatFlowdocTxBase}
-                  messageInput={messageInput}
-                  setMessageInput={setMessageInput}
-                  canSend={canSend}
-                  handleSendMessage={handleSendMessage}
-                  handleStopCurrentRun={handleStopCurrentRun}
-                  handleRegenerate={handleRegenerate}
-                  composerPendingRefs={composerPendingRefs}
-                  onPickFlowDocRef={onPickFlowDocRef}
-                  onRemoveComposerRef={onRemoveComposerRef}
-                  modelMenuRef={modelMenuRef}
-                  modelMenuOpen={modelMenuOpen}
-                  setModelMenuOpen={handleModelMenuOpenChange}
-                  agentMenuRef={agentMenuRef}
-                  agentMenuOpen={agentMenuOpen}
-                  setAgentMenuOpen={handleAgentMenuOpenChange}
-                  agentComposerDisplayLabel={activeConversationAgentLabel}
-                  selectedModel={selectedModel}
-                  selectedModelLabel={selectedModelLabel}
-                  effectiveModelOptions={effectiveModelOptions}
-                  modelPriceReference={modelPriceReference}
-                  showModelPriceInDropdown={showModelPriceInDropdown}
-                  handleSelectModel={handleSelectModel}
-                />
-              ) : (
-                <ChatConversationPanel
-                  panelId={c.id}
-                  isActive={isActive}
-                  session={session}
-                  coreApi={coreApi}
-                  onConversationMetaUpdate={updateConversationMeta}
-                  onError={onPanelError}
-                  onRequestCloseTab={closeConversationTab}
-                  onStreamingChange={onPanelStreamingChange}
-                  onActivePanelCowriterChange={onActivePanelCowriterChange}
-                  modelMenuRef={modelMenuRef}
-                  modelMenuOpen={modelMenuOpen}
-                  setModelMenuOpen={handleModelMenuOpenChange}
-                  agentMenuRef={agentMenuRef}
-                  agentMenuOpen={agentMenuOpen}
-                  setAgentMenuOpen={handleAgentMenuOpenChange}
-                  agentComposerDisplayLabel={panelAgentLabel}
-                  selectedModel={selectedModel}
-                  selectedModelLabel={selectedModelLabel}
-                  effectiveModelOptions={effectiveModelOptions}
-                  modelPriceReference={modelPriceReference}
-                  showModelPriceInDropdown={showModelPriceInDropdown}
-                  handleSelectModel={handleSelectModel}
-                  showTokenUsageInChat={showTokenUsageInChat}
-                  usageCurrencyDisplay={usageCurrencyDisplay}
-                />
-              )}
+              <ChatConversationPanel
+                panelId={c.id}
+                isActive={isActive}
+                session={session}
+                coreApi={coreApi}
+                onConversationMetaUpdate={updateConversationMeta}
+                onError={onPanelError}
+                onRequestCloseTab={closeConversationTab}
+                onStreamingChange={onPanelStreamingChange}
+                onActivePanelCowriterChange={onActivePanelCowriterChange}
+                modelMenuRef={modelMenuRef}
+                modelMenuOpen={modelMenuOpen}
+                setModelMenuOpen={handleModelMenuOpenChange}
+                agentMenuRef={agentMenuRef}
+                agentMenuOpen={agentMenuOpen}
+                setAgentMenuOpen={handleAgentMenuOpenChange}
+                agentComposerDisplayLabel={panelAgentLabel}
+                selectedModel={selectedModel}
+                selectedModelLabel={selectedModelLabel}
+                effectiveModelOptions={effectiveModelOptions}
+                modelPriceReference={modelPriceReference}
+                showModelPriceInDropdown={showModelPriceInDropdown}
+                handleSelectModel={handleSelectModel}
+                showTokenUsageInChat={showTokenUsageInChat}
+                usageCurrencyDisplay={usageCurrencyDisplay}
+              />
             </div>
           );
         })}
