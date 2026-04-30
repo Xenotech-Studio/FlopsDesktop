@@ -169,6 +169,29 @@ function ChatConversationPanel({
   handleSelectModel,
   showTokenUsageInChat = true,
   usageCurrencyDisplay = "both",
+  /**
+   * B1：欢迎页模式
+   * panelId === "" 且 isWelcomeChrome 为 true 时，render 欢迎装饰（标题/副标题/历史按钮 + 可写 agent picker），
+   * 不渲染消息区与 Cowriter 分栏；首条发送会让 server 自行生成 cid 并通过 onConversationCreated 回调上拋。
+   */
+  isWelcomeChrome = false,
+  welcomeUserId = "",
+  welcomeAgentLabel = "",
+  welcomeOpenHistory,
+  welcomeAgentEditable = false,
+  welcomeAgentPickerOptions = [],
+  welcomeDraftAgentId = "",
+  welcomeOnSelectAgent,
+  welcomeOnCycleAgent,
+  /** 首发携带的 bound_agent_id（仅 panelId="" 时生效） */
+  welcomeBoundAgentId = "",
+  /** 首发完成后 server 返回新 cid 时回调；签名 (cid, { boundAgentId }) */
+  onConversationCreated,
+  /** 入场动画 / 聚焦：与原 ChatTab 欢迎页 effect 等价 */
+  welcomeFocusTick = 0,
+  welcomeEntranceSkipToken = 0,
+  /** 历史下拉打开时不播入场动画（与原 ChatTab effect 一致） */
+  welcomeHistoryDropdownOpen = false,
 }) {
   const [messages, setMessages] = useState([]);
   const [rawServerMessages, setRawServerMessages] = useState([]);
@@ -198,6 +221,21 @@ function ChatConversationPanel({
   const currentStreamAbortRef = useRef(null);
   const manualStopRef = useRef(false);
   const messageTextareaRef = useRef(null);
+  /**
+   * B1：panelId 从 "" → 真实 cid 的过渡。
+   * 首条 send 时 panelId 为空，server 在 SSE 第一帧塞 conversation_id；写入此 ref 后通过 onConversationCreated 上拋。
+   * 之后父层会把 conversationList 加上此 cid，进而把本面板的 panelId prop 也变成 cid。
+   * boot effect 用此 ref 跳过"刚刚自己创建的会话"的 GET（已经在内存里、还在 stream 中，重新 hydrate 会盖掉乐观状态）。
+   */
+  const assignedCidRef = useRef("");
+  /** B1：welcome 模式专用 refs（动画 stage、agent 摆动包裹、焦点 tick 防重复） */
+  const emptyStageRef = useRef(null);
+  const welcomeAgentShakeWrapRef = useRef(null);
+  /** -1：避免与首屏 tick=1 冲突（与原 ChatTab 同语义） */
+  const lastAppliedWelcomeFocusTickRef = useRef(-1);
+  const prevWelcomeFocusTickRef = useRef(welcomeFocusTick);
+  const lastHandledWelcomeSkipTokenRef = useRef(0);
+  const skipWelcomeEntranceForTabRemountRef = useRef(false);
   const composerRefs = useComposerRefs({
     setTextValue: setMessageInput,
     getTextareaEl: () => messageTextareaRef.current,
@@ -884,9 +922,11 @@ function ChatConversationPanel({
 
   const hydrateFromServerConversation = useCallback(
     async (options = {}) => {
-      if (!panelId || !coreApi || typeof coreApi.getConversation !== "function") return false;
+      /* B1: 首发刚发出、parent 还没把 panelId 同步成新 cid 时，用 ref 兜底 */
+      const cid = String(panelId || "").trim() || assignedCidRef.current || "";
+      if (!cid || !coreApi || typeof coreApi.getConversation !== "function") return false;
       try {
-        const res = await coreApi.getConversation(panelId, { messagesLimit: CHAT_MESSAGES_INITIAL_LIMIT });
+        const res = await coreApi.getConversation(cid, { messagesLimit: CHAT_MESSAGES_INITIAL_LIMIT });
         if (res && res.notFound === true) return false;
         const conv = res?.conversation;
         if (!conv) return false;
@@ -894,7 +934,7 @@ function ChatConversationPanel({
         const arid = conv?.active_chat_v2_run_id;
         serverActiveChatV2RunIdRef.current =
           typeof arid === "string" && arid.trim() ? arid.trim() : null;
-        onConversationMetaUpdate?.(panelId, {
+        onConversationMetaUpdate?.(cid, {
           title: conv.title || "新对话",
           updated_at: conv.updated_at || "",
           created_at: conv.created_at || "",
@@ -1231,6 +1271,11 @@ function ChatConversationPanel({
     let cancelled = false;
     if (loadedRef.current) return () => {};
     if (!panelId || !coreApi || typeof coreApi.getConversation !== "function") return () => {};
+    /* B1: 刚由本面板 send 创建的会话，messages 已带乐观 user + 进行中流式；server GET 会拿不到 user 还在 dedup 的瞬态，直接跳过 */
+    if (assignedCidRef.current && assignedCidRef.current === panelId) {
+      loadedRef.current = true;
+      return () => {};
+    }
 
     (async () => {
       setBootLoading(true);
@@ -1520,6 +1565,8 @@ function ChatConversationPanel({
     try {
       const abortController = new AbortController();
       currentStreamAbortRef.current = abortController;
+      /* B1：panelId="" 时让 server 自己生成 cid；首发可附带 bound_agent_id（与原 index.js 顶层 handleSendMessage 行为一致） */
+      const sendingFromWelcome = !String(panelId || "").trim();
       const session = createAssistantChatStreamSession({
         panelId,
         coreApi,
@@ -1534,15 +1581,34 @@ function ChatConversationPanel({
         },
         onCowriterLayout: (ev) => applyCowriterLayoutFromServerPayload(ev),
       });
+      const wrapOnEvent = (eventPayload) => {
+        if (sendingFromWelcome && eventPayload && typeof eventPayload === "object") {
+          const cidFromEvent = String(eventPayload.conversation_id || "").trim();
+          if (cidFromEvent && !assignedCidRef.current) {
+            assignedCidRef.current = cidFromEvent;
+            try {
+              onConversationCreated?.(cidFromEvent, {
+                boundAgentId: String(welcomeBoundAgentId || "").trim(),
+              });
+            } catch (e) {
+              console.warn("[ChatConversationPanel] onConversationCreated callback threw:", e);
+            }
+          }
+        }
+        return session.onEvent(eventPayload);
+      };
       await withTimeout(
         streamChatMessage(
           coreApi.runtimeBaseUrl,
           {
-            conversation_id: panelId,
+            ...(sendingFromWelcome ? {} : { conversation_id: panelId }),
             message: userMessage,
             ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
+            ...(sendingFromWelcome && String(welcomeBoundAgentId || "").trim()
+              ? { bound_agent_id: String(welcomeBoundAgentId).trim() }
+              : {}),
           },
-          session.onEvent,
+          wrapOnEvent,
           abortController.signal,
         ),
         900000,
@@ -1712,8 +1778,9 @@ function ChatConversationPanel({
       if (currentStreamAbortRef.current) {
         currentStreamAbortRef.current.abort();
       }
-      if (coreApi && typeof coreApi.cancelMessage === "function" && panelId) {
-        await coreApi.cancelMessage({ conversation_id: panelId });
+      const cidForCancel = String(panelId || "").trim() || assignedCidRef.current || "";
+      if (coreApi && typeof coreApi.cancelMessage === "function" && cidForCancel) {
+        await coreApi.cancelMessage({ conversation_id: cidForCancel });
       }
     } catch (e) {
       onError?.(e.message || String(e));
@@ -1824,6 +1891,233 @@ function ChatConversationPanel({
     if (!onActivePanelCowriterChange || !isActive) return;
     onActivePanelCowriterChange(cowriterVisible);
   }, [isActive, cowriterVisible, onActivePanelCowriterChange]);
+
+  /* ====================== B1 welcome chrome ====================== */
+
+  /** 渲染欢迎装饰的条件：父层声明 isWelcomeChrome，并且本面板还在"未发"状态（无 panelId、无内部 assigned cid、无消息、不在 loading） */
+  const showWelcomeChrome =
+    isWelcomeChrome &&
+    !String(panelId || "").trim() &&
+    !assignedCidRef.current &&
+    messages.length === 0 &&
+    !loading;
+  const welcomeAgentCount = Array.isArray(welcomeAgentPickerOptions) ? welcomeAgentPickerOptions.length : 0;
+
+  const runWelcomeAgentTabWiggle = useCallback(() => {
+    const el = welcomeAgentShakeWrapRef.current;
+    if (!el) return;
+    el.classList.remove("welcome-agent-tab-wiggle");
+    void el.offsetWidth;
+    el.classList.add("welcome-agent-tab-wiggle");
+  }, []);
+
+  const handleWelcomeTabCapture = useCallback(
+    (e) => {
+      if (welcomeAgentCount <= 1) return;
+      if (typeof welcomeOnCycleAgent !== "function") return;
+      if (e.key !== "Tab" && e.code !== "Tab") return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const root = emptyStageRef.current;
+      if (!root) return;
+      const t = e.target;
+      const targetInside = t instanceof Node && root.contains(t);
+      const ae = document.activeElement;
+      const activeInside = ae instanceof Node && root.contains(ae);
+      if (!targetInside && !activeInside) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+      welcomeOnCycleAgent(e.shiftKey ? -1 : 1);
+      runWelcomeAgentTabWiggle();
+    },
+    [welcomeAgentCount, welcomeOnCycleAgent, runWelcomeAgentTabWiggle],
+  );
+
+  /** 入场动画：与原 ChatTab 中 emptyStageRef 上同名 effect 完全等价（class 名、时序常量保持一致） */
+  useEffect(() => {
+    const tickChanged = welcomeFocusTick !== prevWelcomeFocusTickRef.current;
+    prevWelcomeFocusTickRef.current = welcomeFocusTick;
+    if (tickChanged) {
+      skipWelcomeEntranceForTabRemountRef.current = false;
+    }
+
+    if (!showWelcomeChrome || welcomeHistoryDropdownOpen) return;
+    const el = emptyStageRef.current;
+    if (!el) return;
+
+    if (!tickChanged && welcomeEntranceSkipToken > lastHandledWelcomeSkipTokenRef.current) {
+      lastHandledWelcomeSkipTokenRef.current = welcomeEntranceSkipToken;
+      skipWelcomeEntranceForTabRemountRef.current = true;
+      return;
+    }
+    if (skipWelcomeEntranceForTabRemountRef.current && !tickChanged) {
+      return;
+    }
+    skipWelcomeEntranceForTabRemountRef.current = false;
+    /* 须与 app.css 中 .composer-empty-row 的 welcomeComposerDock / .composer-pill 的 welcomePillHalo / .chat-composer-model-agent-row 的 welcomeLineIn 一致 */
+    const COMPOSER_DOCK_DELAY_MS = 180;
+    const COMPOSER_DOCK_DURATION_MS = 1050;
+    const COMPOSER_SETTLE_START_RATIO = 0.58;
+    const GRID_FADE_START_MS = COMPOSER_DOCK_DELAY_MS + COMPOSER_DOCK_DURATION_MS * COMPOSER_SETTLE_START_RATIO;
+    const PILL_HALO_DELAY_MS = 240;
+    const PILL_HALO_DURATION_MS = 1150;
+    const ENTER_CLEANUP_MS = PILL_HALO_DELAY_MS + PILL_HALO_DURATION_MS;
+    let cancelled = false;
+    let rafId = 0;
+    let tGridFade = 0;
+    let tCleanup = 0;
+
+    function runWelcomeEntranceOnce() {
+      el.classList.remove("chat-empty-stage--enter");
+      el.classList.remove("chat-empty-stage--exit-grid");
+      void el.offsetWidth;
+      rafId = requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          if (!cancelled) el.classList.add("chat-empty-stage--enter");
+        });
+      });
+      tGridFade = window.setTimeout(() => {
+        if (!cancelled) el.classList.add("chat-empty-stage--exit-grid");
+      }, GRID_FADE_START_MS);
+      tCleanup = window.setTimeout(() => {
+        if (!cancelled) {
+          el.classList.remove("chat-empty-stage--enter");
+          el.classList.remove("chat-empty-stage--exit-grid");
+        }
+      }, ENTER_CLEANUP_MS);
+    }
+
+    function cleanupTimersAndClasses() {
+      if (rafId) cancelAnimationFrame(rafId);
+      if (tGridFade) window.clearTimeout(tGridFade);
+      if (tCleanup) window.clearTimeout(tCleanup);
+      el.classList.remove("chat-empty-stage--enter");
+      el.classList.remove("chat-empty-stage--exit-grid");
+    }
+
+    runWelcomeEntranceOnce();
+    return () => {
+      cancelled = true;
+      cleanupTimersAndClasses();
+    };
+  }, [showWelcomeChrome, welcomeHistoryDropdownOpen, welcomeFocusTick, welcomeEntranceSkipToken]);
+
+  /** 焦点：与原 ChatTab 中 emptyComposerTextareaRef focus effect 等价 */
+  useLayoutEffect(() => {
+    if (!showWelcomeChrome || welcomeHistoryDropdownOpen) return;
+    const el = messageTextareaRef.current;
+    if (!el || el.disabled) return;
+    const tick = welcomeFocusTick;
+    if (tick <= lastAppliedWelcomeFocusTickRef.current) return;
+    lastAppliedWelcomeFocusTickRef.current = tick;
+    const focusComposer = () => {
+      const t = messageTextareaRef.current;
+      if (!t || t.disabled) return;
+      t.focus({ preventScroll: true });
+    };
+    focusComposer();
+    /* 全局快捷键唤起时，部分 Electron/系统组合下仅 layout 阶段 focus 会被吞；下一任务与入场动画稍后各补一次 */
+    const t0 = window.setTimeout(focusComposer, 0);
+    const t1 = window.setTimeout(focusComposer, 280);
+    return () => {
+      window.clearTimeout(t0);
+      window.clearTimeout(t1);
+    };
+  }, [welcomeFocusTick, showWelcomeChrome, welcomeHistoryDropdownOpen]);
+
+  /* ===================== /B1 welcome chrome ===================== */
+
+  if (showWelcomeChrome) {
+    return (
+      <FlowDocItemMetaProvider conversationId="" fetchItemName={fetchFlowDocItemName}>
+        <div
+          ref={emptyStageRef}
+          className="chat-empty-stage"
+          onKeyDownCapture={handleWelcomeTabCapture}
+        >
+          <h1 className="welcome-title">Hi, {welcomeUserId || "用户"}</h1>
+          <p className="welcome-subtitle">
+            这里是 {(welcomeAgentLabel || "").trim() || "Flops"}。输入第一句话开始对话。
+          </p>
+          <PendingImageAttachmentsRow
+            items={pendingAttachments}
+            onRemove={handleRemoveAttachment}
+            className="attachment-row-empty"
+          />
+          <ComposerRefChipRow items={composerRefs.pendingRefs} onRemove={composerRefs.removeRef} />
+          <div className="composer-empty-row">
+            <DesktopChatComposerPill
+              value={messageInput}
+              onChange={setMessageInput}
+              onSubmit={handleSendMessage}
+              loading={loading}
+              canSend={canSend}
+              disabled={loading}
+              textareaDisabled={false}
+              attachmentInputRef={attachmentInputRef}
+              onAttachmentSelected={handleAttachmentSelected}
+              getAuthHeaders={getAuthHeaders}
+              flowdocTxBase={cowriterFlowdocTxBase}
+              getConversationId={getConversationIdForFlowdocPick}
+              onPickFlowDocRef={handlePickFlowDocRef}
+              messageTextareaRef={messageTextareaRef}
+              placeholder="输入你的第一句话..."
+              showStopButton={false}
+              className="composer-centered"
+            />
+            <button
+              type="button"
+              className="composer-empty-history-btn"
+              onClick={() => welcomeOpenHistory?.()}
+              title="历史对话"
+              aria-label="历史对话"
+            >
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M8 6h13" />
+                <path d="M8 12h13" />
+                <path d="M8 18h13" />
+                <path d="M3 6h.01" />
+                <path d="M3 12h.01" />
+                <path d="M3 18h.01" />
+              </svg>
+            </button>
+          </div>
+          <div className="chat-composer-model-agent-row chat-empty-model-agent-row">
+            <ModelPicker
+              menuRef={modelMenuRef}
+              isOpen={modelMenuOpen}
+              onOpenChange={setModelMenuOpen}
+              selectedModel={selectedModel}
+              selectedModelLabel={selectedModelLabel}
+              options={effectiveModelOptions}
+              modelPriceReference={modelPriceReference}
+              showModelPriceInDropdown={showModelPriceInDropdown}
+              onSelect={handleSelectModel}
+              extraClassName="model-row-empty"
+            />
+            <div
+              ref={welcomeAgentShakeWrapRef}
+              className="welcome-agent-picker-shake"
+              onAnimationEnd={(e) => {
+                e.currentTarget.classList.remove("welcome-agent-tab-wiggle");
+              }}
+            >
+              <AgentPicker
+                menuRef={agentMenuRef}
+                isOpen={agentMenuOpen}
+                onOpenChange={setAgentMenuOpen}
+                readOnly={!welcomeAgentEditable}
+                displayLabel={agentComposerDisplayLabel}
+                options={welcomeAgentEditable ? welcomeAgentPickerOptions : []}
+                selectedAgentId={welcomeAgentEditable ? welcomeDraftAgentId : ""}
+                onSelect={welcomeAgentEditable ? welcomeOnSelectAgent : () => {}}
+              />
+            </div>
+          </div>
+        </div>
+      </FlowDocItemMetaProvider>
+    );
+  }
 
   return (
     <FlowDocItemMetaProvider conversationId={panelId} fetchItemName={fetchFlowDocItemName}>
