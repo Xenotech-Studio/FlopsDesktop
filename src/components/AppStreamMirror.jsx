@@ -3,9 +3,9 @@ import AppStreamMirrorMessages from "./AppStreamMirrorMessages.jsx";
 import PendingImageAttachmentsRow from "./PendingImageAttachmentsRow.jsx";
 import AgentPicker from "./AgentPicker.jsx";
 import ModelPicker from "./ModelPicker.jsx";
-import { useComposerStackedLayout } from "../utils/useComposerStackedLayout.js";
 import { userMessageRegenDisabledStreamMirror } from "../utils/userMessageEditAvailability.js";
-import ComposerAttachWithFlowdoc from "./ComposerAttachWithFlowdoc.jsx";
+import DesktopChatComposerPill from "./DesktopChatComposerPill.jsx";
+import ComposerRefChipRow from "./ComposerRefChipRow.jsx";
 
 /** 首条消息：tab 已出现但本轮流式仍由 App 状态驱动时的镜像 UI */
 export default function AppStreamMirror({
@@ -34,6 +34,10 @@ export default function AppStreamMirror({
   handleSendMessage,
   handleStopCurrentRun,
   handleRegenerate,
+  /** 上层 useComposerRefs 提供：与 ChatTab 欢迎页共享，发送时由 index.js handleSendMessage 读取 */
+  composerPendingRefs = [],
+  onPickFlowDocRef,
+  onRemoveComposerRef,
   modelMenuRef,
   modelMenuOpen,
   setModelMenuOpen,
@@ -50,26 +54,12 @@ export default function AppStreamMirror({
 }) {
   const [editingUserAfterIndex, setEditingUserAfterIndex] = useState(null);
   const messageTextareaRef = useRef(null);
-  const composerStacked = useComposerStackedLayout(messageInput, messageTextareaRef);
 
   const getConversationIdMirror = useCallback(() => String(conversationId || "").trim(), [conversationId]);
 
   useEffect(() => {
     setEditingUserAfterIndex(null);
   }, [conversationId]);
-
-  const handleComposerKeyDown = useCallback(
-    (e) => {
-      if (e.key !== "Enter") return;
-      if (e.shiftKey) return;
-      if (e.nativeEvent.isComposing) return;
-      e.preventDefault();
-      if (loading) return;
-      if (!canSend) return;
-      e.currentTarget.form?.requestSubmit();
-    },
-    [loading, canSend],
-  );
 
   const handleRegenerateRef = useRef(handleRegenerate);
   handleRegenerateRef.current = handleRegenerate;
@@ -123,47 +113,24 @@ export default function AppStreamMirror({
           <div className="chat-composer-chrome">
             <div className="chat-input-container">
               <PendingImageAttachmentsRow items={pendingAttachments} onRemove={handleRemoveAttachment} />
-              <form onSubmit={handleSendMessage} className="chat-composer-inline-form">
-                <div className={`composer-pill${composerStacked ? " composer-pill--stacked" : ""}`}>
-                  <input
-                    ref={attachmentInputRef}
-                    type="file"
-                    accept="*/*"
-                    multiple
-                    className="hidden-file-input"
-                    onChange={handleAttachmentSelected}
-                  />
-                  <ComposerAttachWithFlowdoc
-                    disabled={loading}
-                    attachmentInputRef={attachmentInputRef}
-                    setMessageInput={setMessageInput}
-                    messageTextareaRef={messageTextareaRef}
-                    getAuthHeaders={getAuthHeaders}
-                    flowdocTxBase={flowdocTxBase}
-                    getConversationId={getConversationIdMirror}
-                  />
-                  <textarea
-                    ref={messageTextareaRef}
-                    className="composer-field"
-                    rows={1}
-                    value={messageInput}
-                    onChange={(e) => setMessageInput(e.target.value)}
-                    onKeyDown={handleComposerKeyDown}
-                    placeholder="Type a message"
-                    autoComplete="off"
-                    spellCheck
-                  />
-                  <button
-                    type={loading ? "button" : "submit"}
-                    onClick={loading ? handleStopCurrentRun : undefined}
-                    disabled={loading ? false : !canSend}
-                    className={`send-button${loading ? " is-stop" : ""}`}
-                    aria-label={loading ? "Stop" : "Send"}
-                  >
-                    {loading ? "■" : "↑"}
-                  </button>
-                </div>
-              </form>
+              <ComposerRefChipRow items={composerPendingRefs} onRemove={onRemoveComposerRef} />
+              <DesktopChatComposerPill
+                value={messageInput}
+                onChange={setMessageInput}
+                onSubmit={handleSendMessage}
+                onStop={handleStopCurrentRun}
+                loading={loading}
+                canSend={canSend}
+                disabled={loading}
+                textareaDisabled={false}
+                attachmentInputRef={attachmentInputRef}
+                onAttachmentSelected={handleAttachmentSelected}
+                getAuthHeaders={getAuthHeaders}
+                flowdocTxBase={flowdocTxBase}
+                getConversationId={getConversationIdMirror}
+                onPickFlowDocRef={onPickFlowDocRef}
+                messageTextareaRef={messageTextareaRef}
+              />
             </div>
             <div className="chat-composer-model-agent-row composer-model-agent-mirror-row">
               <div className="composer-model-agent-inline">

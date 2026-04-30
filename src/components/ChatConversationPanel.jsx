@@ -26,7 +26,6 @@ import {
 } from "../utils/formatUsage.js";
 import { withTimeout, streamChatMessage, streamChatV2SubscribeLoop } from "../lib/streamChat.js";
 import { createAssistantChatStreamSession } from "../lib/createAssistantChatStreamSession.js";
-import { useComposerStackedLayout } from "../utils/useComposerStackedLayout.js";
 import CowriterDocPane from "./CowriterDocPane.jsx";
 import CowriterFlowDocTreeSidebar from "./CowriterFlowDocTreeSidebar.jsx";
 import { DocTreeManager } from "../tree/DocTreeManager.js";
@@ -54,13 +53,14 @@ import {
 import { focusOptionsFromServerFocus, serverFocusBodyFromOptions } from "../lib/cowriterServerLayout.js";
 import { setFlowdocRemoteBase } from "../apis/file_to_url.js";
 import PendingImageAttachmentsRow from "./PendingImageAttachmentsRow.jsx";
-import ComposerAttachWithFlowdoc from "./ComposerAttachWithFlowdoc.jsx";
+import DesktopChatComposerPill from "./DesktopChatComposerPill.jsx";
+import ComposerRefChipRow from "./ComposerRefChipRow.jsx";
 import {
   useChatImageAttachments,
   getReadyAttachmentsForSend,
   buildChatOutboundMessage,
 } from "../utils/chatImageAttachments.js";
-import { truncateMentionTitle, formatMentionLineRange } from "../utils/chatRefs.js";
+import { useComposerRefs } from "../utils/useComposerRefs.js";
 import { userMessageRegenDisabledConversationPanel } from "../utils/userMessageEditAvailability.js";
 
 /** 与 FlopsWeb Chat.jsx 一致：外置目录宽度 localStorage、默认与偏置参数 */
@@ -198,9 +198,10 @@ function ChatConversationPanel({
   const currentStreamAbortRef = useRef(null);
   const manualStopRef = useRef(false);
   const messageTextareaRef = useRef(null);
-  /** 完整 flops_refs 记录；发送时按 composerPendingRefs 顺序回填 */
-  const refDataByKeyRef = useRef(new Map());
-  const [composerPendingRefs, setComposerPendingRefs] = useState([]);
+  const composerRefs = useComposerRefs({
+    setTextValue: setMessageInput,
+    getTextareaEl: () => messageTextareaRef.current,
+  });
   const chatBottomRef = useRef(null);
   const virtualMessageListRef = useRef(null);
   const olderScrollRestoreRef = useRef(null);
@@ -1114,131 +1115,30 @@ function ChatConversationPanel({
     [panelId, bootLoading, loading, streamingText, currentAssistantBlocks, streamStatus],
   );
 
-  const insertMentionIntoMessageInput = useCallback((mentionText) => {
-    const mt = String(mentionText || "");
-    if (!mt) return;
-    setMessageInput((prev) => {
-      const el = messageTextareaRef.current;
-      const p = String(prev || "");
-      const start = el && typeof el.selectionStart === "number" ? el.selectionStart : p.length;
-      const end = el && typeof el.selectionEnd === "number" ? el.selectionEnd : p.length;
-      const ins = `${mt} `;
-      return p.slice(0, start) + ins + p.slice(end);
-    });
-  }, []);
-
-  const registerComposerRef = useCallback(
-    (fullRecord) => {
-      if (!fullRecord || typeof fullRecord !== "object") return;
-      const key = String(fullRecord.key || "").trim();
-      if (!key) return;
-      refDataByKeyRef.current.set(key, fullRecord);
-      const mt = typeof fullRecord.mention_text === "string" ? fullRecord.mention_text : "";
-      const label = mt.startsWith("@") ? mt.slice(1) : mt;
-      const isPointer = !String(fullRecord.content_md || "").trim();
-      const n =
-        typeof fullRecord.char_count === "number"
-          ? fullRecord.char_count
-          : String(fullRecord.content_md || "").length;
-      const subtitle = isPointer ? "按需阅读" : `${n} 字`;
-      setComposerPendingRefs((prev) => [...prev.filter((x) => x.key !== key), { key, label, subtitle, isPointer }]);
-      insertMentionIntoMessageInput(mt);
-    },
-    [insertMentionIntoMessageInput],
-  );
-
   const handlePickFlowDocRef = useCallback(
-    ({ docId, title }) => {
-      const id = String(docId || "").trim();
-      if (!id) return;
-      const name = String(title || "").trim() || id;
-      registerComposerRef({
-        key: `flowdoc_full:${id}`,
-        kind: "flowdoc_full",
-        title: name,
-        content_md: "",
-        char_count: 0,
-        captured_at: Math.floor(Date.now() / 1000),
-        source: { doc_id: id },
-        mention_text: `@${truncateMentionTitle(name)}`,
-      });
+    (payload) => {
+      composerRefs.pickFlowDocRef(payload);
       requestAnimationFrame(() => messageTextareaRef.current?.focus?.());
     },
-    [registerComposerRef],
+    [composerRefs],
   );
 
   const handlePickSelectionAsChatRef = useCallback(
     (payload) => {
-      const { docId, title, selectionMd, lineStart, lineEnd } = payload || {};
-      const id = typeof docId === "string" ? docId.trim() : "";
-      const md = typeof selectionMd === "string" ? selectionMd : "";
-      if (!id || !md.trim()) return;
-      const titleStr = String(title || id);
-      const titleShort = truncateMentionTitle(titleStr);
-      const lineSuffix = formatMentionLineRange(lineStart, lineEnd);
-      const mention = lineSuffix ? `@${titleShort} ${lineSuffix}` : `@${titleShort}·摘录`;
-      const head = md.slice(0, 24).replace(/\s+/g, " ");
-      const lineKey = lineSuffix ? lineSuffix.slice(1, -1) : "noLine";
-      const key = `flowdoc_selection:${id}:${lineKey}:${md.length}:${head}`;
-      registerComposerRef({
-        key,
-        kind: "flowdoc_selection",
-        title: titleStr,
-        content_md: md,
-        char_count: md.length,
-        captured_at: Math.floor(Date.now() / 1000),
-        source: {
-          doc_id: id,
-          ...(Number.isInteger(lineStart) && lineStart > 0 ? { line_start: lineStart } : {}),
-          ...(Number.isInteger(lineEnd) && lineEnd > 0 ? { line_end: lineEnd } : {}),
-        },
-        mention_text: mention,
-      });
+      composerRefs.pickSelectionAsChatRef(payload);
       requestAnimationFrame(() => messageTextareaRef.current?.focus?.());
     },
-    [registerComposerRef],
+    [composerRefs],
   );
-
-  const removeComposerRef = useCallback((key) => {
-    const data = refDataByKeyRef.current.get(key);
-    refDataByKeyRef.current.delete(key);
-    setComposerPendingRefs((prev) => prev.filter((x) => x.key !== key));
-    if (data && typeof data.mention_text === "string" && data.mention_text) {
-      const mt = data.mention_text;
-      setMessageInput((prev) => {
-        const p = String(prev || "");
-        const idx = p.indexOf(mt);
-        if (idx === -1) return p;
-        let end = idx + mt.length;
-        if (end < p.length && p[end] === " ") end += 1;
-        return p.slice(0, idx) + p.slice(end);
-      });
-    }
-  }, []);
 
   const canSend = useMemo(() => {
     if (!session || loading) return false;
     const text = messageInput.trim();
-    const hasComposerRefs = composerPendingRefs.length > 0;
+    const hasComposerRefs = composerRefs.pendingRefs.length > 0;
     const hasReady = pendingAttachments.some((a) => a.status === "ready" && a.cosUrl);
     if (pendingAttachments.some((a) => a.status === "uploading" || a.status === "error")) return false;
     return Boolean(text || hasReady || hasComposerRefs);
-  }, [session, messageInput, loading, pendingAttachments, composerPendingRefs.length]);
-
-  const composerStacked = useComposerStackedLayout(messageInput, messageTextareaRef);
-
-  const handleComposerKeyDown = useCallback(
-    (e) => {
-      if (e.key !== "Enter") return;
-      if (e.shiftKey) return;
-      if (e.nativeEvent.isComposing) return;
-      e.preventDefault();
-      if (loading) return;
-      if (!canSend) return;
-      e.currentTarget.form?.requestSubmit();
-    },
-    [loading, canSend],
-  );
+  }, [session, messageInput, loading, pendingAttachments, composerRefs.pendingRefs.length]);
 
   const setToolCardMode = useCallback(
     (k, m) => {
@@ -1313,8 +1213,7 @@ function ChatConversationPanel({
   }, [isActive, messages, currentAssistantBlocks, toolCardViewMode]);
 
   useEffect(() => {
-    refDataByKeyRef.current = new Map();
-    setComposerPendingRefs([]);
+    composerRefs.clear();
     setConversationDeleted(false);
     setV2ResumeRunId(null);
     v2ResumeInFlightRef.current = false;
@@ -1588,7 +1487,7 @@ function ChatConversationPanel({
     const filesSnapshot = [...pendingAttachments];
     const readyItems = getReadyAttachmentsForSend(filesSnapshot);
     const hasReadyAttachments = readyItems.length > 0;
-    const hasComposerRefs = composerPendingRefs.length > 0;
+    const hasComposerRefs = composerRefs.pendingRefs.length > 0;
 
     if ((!textPart && !hasReadyAttachments && !hasComposerRefs) || loading) return;
     if (filesSnapshot.some((a) => a.status === "uploading")) {
@@ -1605,14 +1504,10 @@ function ChatConversationPanel({
     }
 
     const userMessage = buildChatOutboundMessage(textPart, readyItems);
-    const orderedKeys = composerPendingRefs.map((x) => x.key);
-    const refsSnapshot = orderedKeys
-      .map((k) => refDataByKeyRef.current.get(k))
-      .filter((r) => r && (!textPart || textPart.includes(r.mention_text)));
+    const refsSnapshot = composerRefs.snapshot(textPart);
     setMessageInput("");
     clearPendingAttachments();
-    refDataByKeyRef.current = new Map();
-    setComposerPendingRefs([]);
+    composerRefs.clear();
     onError?.("");
     setLoading(true);
     setStreamingText("");
@@ -2085,74 +1980,26 @@ function ChatConversationPanel({
                   items={pendingAttachments}
                   onRemove={handleRemoveAttachment}
                 />
-                {composerPendingRefs.length > 0 ? (
-                  <div className="ref-chip-row" role="list" aria-label="待发送引用">
-                    {composerPendingRefs.map((item) => (
-                      <div
-                        key={item.key}
-                        className={`ref-chip${item.isPointer ? " ref-chip--pointer" : " ref-chip--excerpt"}`}
-                        role="listitem"
-                      >
-                        <span className="ref-chip__icon" aria-hidden="true">
-                          📄
-                        </span>
-                        <span className="ref-chip__title">{item.label}</span>
-                        <span className="ref-chip__sub">{item.subtitle}</span>
-                        <button
-                          type="button"
-                          className="ref-chip__remove"
-                          onClick={() => removeComposerRef(item.key)}
-                          aria-label="移除引用"
-                        >
-                          ×
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                ) : null}
-                <form onSubmit={handleSendMessage} className="chat-composer-inline-form">
-                  <div className={`composer-pill${composerStacked ? " composer-pill--stacked" : ""}`}>
-                    <input
-                      ref={attachmentInputRef}
-                      type="file"
-                      accept="*/*"
-                      multiple
-                      className="hidden-file-input"
-                      onChange={handleAttachmentSelected}
-                    />
-                    <ComposerAttachWithFlowdoc
-                      disabled={bootLoading}
-                      attachmentInputRef={attachmentInputRef}
-                      setMessageInput={setMessageInput}
-                      messageTextareaRef={messageTextareaRef}
-                      getAuthHeaders={getAuthHeaders}
-                      flowdocTxBase={cowriterFlowdocTxBase}
-                      getConversationId={getConversationIdForFlowdocPick}
-                      onPickFlowDocRef={handlePickFlowDocRef}
-                    />
-                    <textarea
-                      ref={messageTextareaRef}
-                      className="composer-field"
-                      rows={1}
-                      value={messageInput}
-                      onChange={(e) => setMessageInput(e.target.value)}
-                      onKeyDown={handleComposerKeyDown}
-                      placeholder="Type a message"
-                      disabled={bootLoading}
-                      autoComplete="off"
-                      spellCheck
-                    />
-                    <button
-                      type={loading ? "button" : "submit"}
-                      onClick={loading ? handleStopCurrentRun : undefined}
-                      disabled={loading ? false : !canSend}
-                      className={`send-button${loading ? " is-stop" : ""}`}
-                      aria-label={loading ? "Stop" : "Send"}
-                    >
-                      {loading ? "■" : "↑"}
-                    </button>
-                  </div>
-                </form>
+                <ComposerRefChipRow
+                  items={composerRefs.pendingRefs}
+                  onRemove={composerRefs.removeRef}
+                />
+                <DesktopChatComposerPill
+                  value={messageInput}
+                  onChange={setMessageInput}
+                  onSubmit={handleSendMessage}
+                  onStop={handleStopCurrentRun}
+                  loading={loading}
+                  canSend={canSend}
+                  disabled={bootLoading}
+                  attachmentInputRef={attachmentInputRef}
+                  onAttachmentSelected={handleAttachmentSelected}
+                  getAuthHeaders={getAuthHeaders}
+                  flowdocTxBase={cowriterFlowdocTxBase}
+                  getConversationId={getConversationIdForFlowdocPick}
+                  onPickFlowDocRef={handlePickFlowDocRef}
+                  messageTextareaRef={messageTextareaRef}
+                />
               </div>
               {isActive ||
               (showTokenUsageInChat && panelId && !bootLoading && (usageStats || composerContextMeter)) ? (

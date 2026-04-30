@@ -5,8 +5,8 @@ import ModelPicker from "./ModelPicker.jsx";
 import ChatConversationPanel from "./ChatConversationPanel.jsx";
 import AppStreamMirror from "./AppStreamMirror.jsx";
 import PendingImageAttachmentsRow from "./PendingImageAttachmentsRow.jsx";
-import { useComposerStackedLayout } from "../utils/useComposerStackedLayout.js";
-import ComposerAttachWithFlowdoc from "./ComposerAttachWithFlowdoc.jsx";
+import DesktopChatComposerPill from "./DesktopChatComposerPill.jsx";
+import ComposerRefChipRow from "./ComposerRefChipRow.jsx";
 
 export default function ChatTab({
   session,
@@ -76,6 +76,10 @@ export default function ChatTab({
   handleSelectAgent,
   handleCycleDraftAgent,
   agentIdsLength = 0,
+  /** 由 index.js useComposerRefs 注入；欢迎页与 AppStreamMirror 共用同一份 */
+  composerPendingRefs = [],
+  onPickFlowDocRef,
+  onRemoveComposerRef,
 }) {
   const setToolCardMode = useCallback(
     (k, m) => {
@@ -102,7 +106,6 @@ export default function ChatTab({
    * 若用 useRef(welcomeComposerFocusTick) 会得到 lastApplied=1，导致 1<=1 永远不 focus。
    */
   const lastAppliedWelcomeFocusTickRef = useRef(-1);
-  const emptyComposerStacked = useComposerStackedLayout(messageInput, emptyComposerTextareaRef);
 
   const desktopChatGetAuthHeaders = useCallback(() => {
     const tok = String(session?.access_token || "").trim();
@@ -255,19 +258,6 @@ export default function ChatTab({
       runWelcomeAgentTabWiggle();
     },
     [welcomeAgentCount, handleCycleDraftAgent, runWelcomeAgentTabWiggle],
-  );
-
-  const handleEmptyComposerKeyDown = useCallback(
-    (e) => {
-      if (e.key !== "Enter") return;
-      if (e.shiftKey) return;
-      if (e.isComposing || e.nativeEvent?.isComposing) return;
-      e.preventDefault();
-      if (loading) return;
-      if (!canSend) return;
-      e.currentTarget.form?.requestSubmit();
-    },
-    [loading, canSend],
   );
 
   const handleModelMenuOpenChange = useCallback(
@@ -484,42 +474,27 @@ export default function ChatTab({
           onRemove={handleRemoveAttachment}
           className="attachment-row-empty"
         />
+        <ComposerRefChipRow items={composerPendingRefs} onRemove={onRemoveComposerRef} />
         <div className="composer-empty-row">
-          <form onSubmit={handleSendMessage} className="composer-centered">
-            <div className={`composer-pill${emptyComposerStacked ? " composer-pill--stacked" : ""}`}>
-              <input
-                ref={attachmentInputRef}
-                type="file"
-                accept="*/*"
-                multiple
-                className="hidden-file-input"
-                onChange={handleAttachmentSelected}
-              />
-              <ComposerAttachWithFlowdoc
-                disabled={loading}
-                attachmentInputRef={attachmentInputRef}
-                setMessageInput={setMessageInput}
-                messageTextareaRef={emptyComposerTextareaRef}
-                getAuthHeaders={desktopChatGetAuthHeaders}
-                flowdocTxBase={desktopChatFlowdocTxBase}
-                getConversationId={welcomeFlowdocConversationId}
-              />
-              <textarea
-                ref={emptyComposerTextareaRef}
-                className="composer-field"
-                rows={1}
-                value={messageInput}
-                onChange={(e) => setMessageInput(e.target.value)}
-                onKeyDown={handleEmptyComposerKeyDown}
-                placeholder="输入你的第一句话..."
-                autoComplete="off"
-                spellCheck
-              />
-              <button type="submit" disabled={!canSend} className="send-button" aria-label="Send">
-                ↑
-              </button>
-            </div>
-          </form>
+          <DesktopChatComposerPill
+            value={messageInput}
+            onChange={setMessageInput}
+            onSubmit={handleSendMessage}
+            loading={loading}
+            canSend={canSend}
+            disabled={loading}
+            textareaDisabled={false}
+            attachmentInputRef={attachmentInputRef}
+            onAttachmentSelected={handleAttachmentSelected}
+            getAuthHeaders={desktopChatGetAuthHeaders}
+            flowdocTxBase={desktopChatFlowdocTxBase}
+            getConversationId={welcomeFlowdocConversationId}
+            onPickFlowDocRef={onPickFlowDocRef}
+            messageTextareaRef={emptyComposerTextareaRef}
+            placeholder="输入你的第一句话..."
+            showStopButton={false}
+            className="composer-centered"
+          />
           <button
             type="button"
             className="composer-empty-history-btn"
@@ -746,6 +721,9 @@ export default function ChatTab({
                   handleSendMessage={handleSendMessage}
                   handleStopCurrentRun={handleStopCurrentRun}
                   handleRegenerate={handleRegenerate}
+                  composerPendingRefs={composerPendingRefs}
+                  onPickFlowDocRef={onPickFlowDocRef}
+                  onRemoveComposerRef={onRemoveComposerRef}
                   modelMenuRef={modelMenuRef}
                   modelMenuOpen={modelMenuOpen}
                   setModelMenuOpen={handleModelMenuOpenChange}

@@ -33,6 +33,7 @@ import {
   getReadyAttachmentsForSend,
   buildChatOutboundMessage,
 } from "./utils/chatImageAttachments.js";
+import { useComposerRefs } from "./utils/useComposerRefs.js";
 import { authStorage, initSync } from "./userSystem/index.js";
 import loginErrorMessage from "./utils/loginErrorMessage.js";
 
@@ -120,6 +121,12 @@ function App() {
   const [session, setSession] = useState(null);
   const [conversationId, setConversationId] = useState("");
   const [messageInput, setMessageInput] = useState("");
+  /**
+   * 顶层 composer refs：与 ChatTab 欢迎页 + AppStreamMirror 共享同一份；
+   * ChatConversationPanel 各自一个 hook 实例，与本份独立。
+   * 不传 getTextareaEl：欢迎/镜像窗口很短，refs 插入到末尾即可。
+   */
+  const composerRefs = useComposerRefs({ setTextValue: setMessageInput });
   const [messages, setMessages] = useState([]);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -285,9 +292,10 @@ function App() {
     if (!session || loading) return false;
     const text = messageInput.trim();
     const hasReady = pendingAttachments.some((a) => a.status === "ready" && a.cosUrl);
+    const hasComposerRefs = composerRefs.pendingRefs.length > 0;
     if (pendingAttachments.some((a) => a.status === "uploading" || a.status === "error")) return false;
-    return Boolean(text || hasReady);
-  }, [session, messageInput, loading, pendingAttachments]);
+    return Boolean(text || hasReady || hasComposerRefs);
+  }, [session, messageInput, loading, pendingAttachments, composerRefs.pendingRefs.length]);
 
   /** macOS hiddenInset / Win frameless：顶栏布局类名 */
   useLayoutEffect(() => {
@@ -1097,8 +1105,9 @@ function App() {
     const filesSnapshot = [...pendingAttachments];
     const readyItems = getReadyAttachmentsForSend(filesSnapshot);
     const hasReadyAttachments = readyItems.length > 0;
+    const hasComposerRefs = composerRefs.pendingRefs.length > 0;
 
-    if (!textPart && !hasReadyAttachments) return;
+    if (!textPart && !hasReadyAttachments && !hasComposerRefs) return;
     if (filesSnapshot.some((a) => a.status === "uploading")) {
       window.alert("附件仍在上传，请稍候再发送");
       return;
@@ -1113,21 +1122,27 @@ function App() {
     }
 
     const userMessage = buildChatOutboundMessage(textPart, readyItems);
+    const refsSnapshot = composerRefs.snapshot(textPart);
 
     if (conversationList.length === 0) {
       setStreamingFromEmptyLayout(true);
     }
     setMessageInput("");
     clearPendingAttachments();
+    composerRefs.clear();
     setError("");
     setLoading(true);
     setStreamingText("");
     setCurrentAssistantBlocks([]);
     setStreamStatus("thinking");
-    setMessages((prev) => [
-      ...prev,
-      { role: "user", content: userMessage, metadata: { timestamp: new Date().toISOString() } },
-    ]);
+    {
+      const optimisticMeta = { timestamp: new Date().toISOString() };
+      if (refsSnapshot.length > 0) optimisticMeta.flops_refs = refsSnapshot;
+      setMessages((prev) => [
+        ...prev,
+        { role: "user", content: userMessage, metadata: optimisticMeta },
+      ]);
+    }
 
     try {
       const abortController = new AbortController();
@@ -1236,6 +1251,9 @@ function App() {
         conversation_id: conversationId || undefined,
         message: userMessage,
       };
+      if (refsSnapshot.length > 0) {
+        streamPayload.flops_refs = refsSnapshot;
+      }
       if (!String(conversationId || "").trim() && boundAgentForSend) {
         streamPayload.bound_agent_id = boundAgentForSend;
       }
@@ -2722,6 +2740,9 @@ function App() {
               handleSelectAgent={handleSelectAgent}
               handleCycleDraftAgent={handleCycleDraftAgent}
               agentIdsLength={agentIds.length}
+              composerPendingRefs={composerRefs.pendingRefs}
+              onPickFlowDocRef={composerRefs.pickFlowDocRef}
+              onRemoveComposerRef={composerRefs.removeRef}
             />
           ) : null}
 
