@@ -2858,6 +2858,11 @@ class RuntimeService:
         regenerate = payload.get("regenerate") is True
         subscribe_only = payload.get("subscribe_only") is True
         run_id = str(payload.get("run_id") or "").strip()
+        flops_refs = None
+        if isinstance(payload, dict):
+            _raw_refs = payload.get("flops_refs")
+            if isinstance(_raw_refs, list) and len(_raw_refs) > 0:
+                flops_refs = _raw_refs
 
         if subscribe_only:
             if not conversation_id:
@@ -2880,7 +2885,7 @@ class RuntimeService:
             )
             return session, conversation_id, event_iter
 
-        if not regenerate and not outbound_message_is_nonempty(message):
+        if not regenerate and not outbound_message_is_nonempty(message) and not flops_refs:
             raise RuntimeErrorResponse(400, "message is required")
         if regenerate and not conversation_id:
             raise RuntimeErrorResponse(400, "conversation_id is required for regenerate")
@@ -2911,6 +2916,7 @@ class RuntimeService:
             device_id=session.device_id,
             regenerate=regenerate,
             after_user_index=after_user_index,
+            flops_refs=flops_refs,
         )
         return session, conversation_id, event_iter
 

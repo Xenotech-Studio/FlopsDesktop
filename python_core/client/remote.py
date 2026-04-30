@@ -288,6 +288,7 @@ class ClientRemote:
         run_id: str = "",
         replay_from: int = 0,
         timeout: int = 900,
+        flops_refs: Optional[Any] = None,
     ) -> Generator[Dict[str, Any], None, None]:
         """Stream chat events via server chat_v2 (aligned with FlopsWeb)."""
         url = base_url.rstrip("/") + f"/api/conversations/{conversation_id}/chat_v2"
@@ -300,8 +301,18 @@ class ClientRemote:
             body["regenerate"] = True
             if after_user_index is not None:
                 body["after_user_index"] = after_user_index
+            if message not in (None, ""):
+                if not (isinstance(message, list) and len(message) == 0):
+                    body["message"] = message
         else:
             body["message"] = message
+        if (
+            not subscribe_only
+            and flops_refs is not None
+            and isinstance(flops_refs, list)
+            and len(flops_refs) > 0
+        ):
+            body["flops_refs"] = flops_refs
         payload = json.dumps(body).encode("utf-8")
         req = urllib.request.Request(
             url=url,
