@@ -25,6 +25,14 @@ html[data-theme="dark"] {
   --color-text-strong: #dcdce3;
   --color-text-muted: #8f8f9a;
   --color-text-subtle: #65656f;
+  /*
+   * 与 FlopsWeb index.css 暗色段对齐：ComposerRefChipRow / UserMessageContent 的 .ref-chip
+   * 使用 --color-bg-muted、--color-border-strong、--color-text。若仅在 .skills-hub 内定义，
+   * 对话区内变量为空 → background/border 整行失效，历史气泡里 inline pill 会融进用户气泡。
+   */
+  --color-bg-muted: var(--dt-muted);
+  --color-border-strong: var(--dt-strong);
+  --color-text: var(--dt-text);
 
   --chat-assistant-bubble-bg: transparent;
   --chat-assistant-bubble-fg: var(--color-text-body);

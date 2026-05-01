@@ -13,6 +13,22 @@ body,
   box-sizing: border-box;
 }
 
+/*
+ * 与 FlopsWeb index.css :root 对齐的最小设计 token（浅色默认）。
+ * 供 .ref-chip / flops-chat-ui 等使用；避免仅依赖 html[data-theme="dark"] 时浅色下变量缺失。
+ */
+:root {
+  --color-bg: #ffffff;
+  --color-bg-muted: #f3f4f6;
+  --color-text: #111111;
+  --color-text-strong: #171717;
+  --color-text-body: #262626;
+  --color-text-muted: #525252;
+  --color-text-subtle: #737373;
+  --color-border: #e5e5e5;
+  --color-border-strong: #d4d4d4;
+}
+
 body {
   background: #ffffff;
   color: #111111;
@@ -4785,6 +4801,15 @@ html[data-theme="dark"] .composer-attach-menu {
   border-style: dashed;
 }
 
+/* inline：嵌在用户气泡正文里，与 Web Chat.css 一致 */
+.ref-chip--inline {
+  margin: 0 2px;
+  vertical-align: baseline;
+  padding: 1px 8px;
+  font-size: 12px;
+  max-width: 320px;
+}
+
 .ref-chip__icon {
   font-size: 13px;
   line-height: 1;
@@ -4796,7 +4821,8 @@ html[data-theme="dark"] .composer-attach-menu {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 180px;
+  /* JS 已按视觉宽度截短标题；放宽给 (start-end) 行号留空间，与 Web 一致 */
+  max-width: 240px;
 }
 
 .ref-chip__sub {
