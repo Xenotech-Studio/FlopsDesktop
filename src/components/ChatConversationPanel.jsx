@@ -563,10 +563,12 @@ function ChatConversationPanel({
 
   const applyCowriterLayoutFromServerPayload = useCallback((payload, opts = {}) => {
     const hydrate = Boolean(opts.hydrate);
+    const hydrateDone = () => (hydrate ? Promise.resolve() : undefined);
+
     const seq = Math.floor(Number(payload?.seq));
-    if (!hydrate && (!Number.isFinite(seq) || seq <= cowriterLayoutSeqRef.current)) return;
+    if (!hydrate && (!Number.isFinite(seq) || seq <= cowriterLayoutSeqRef.current)) return hydrateDone();
     const layout = payload?.layout;
-    if (!layout || typeof layout !== "object") return;
+    if (!layout || typeof layout !== "object") return hydrateDone();
     const mode = String(layout.layout_mode || "").trim();
     if (mode === "default") {
       cowriterLayoutApplyGenRef.current += 1;
@@ -576,11 +578,11 @@ function ChatConversationPanel({
       setCowriterActiveDocId(null);
       setCowriterFocusAnchor(null);
       setCowriterPendingSubdocTab(null);
-      return;
+      return hydrateDone();
     }
 
     const myGen = ++cowriterLayoutApplyGenRef.current;
-    void (async () => {
+    const run = async () => {
       const rawIds = Array.isArray(layout.doc_ids) ? layout.doc_ids : [];
       const activeRaw = String(layout.active_doc_id || "").trim();
       const cid = String(panelIdRef.current || "").trim();
@@ -620,7 +622,11 @@ function ChatConversationPanel({
       } else {
         setCowriterFocusAnchor(null);
       }
-    })();
+    };
+
+    if (hydrate) return run();
+    void run();
+    return undefined;
   }, []);
 
   useEffect(() => {
@@ -648,6 +654,12 @@ function ChatConversationPanel({
     deleteDocCowriterSettledRef.current = new Set();
     setCowriterDraftMarkdownByDocId({});
     setCowriterDraftTabTitleByDocId({});
+    const norm = normalizeCowriterLayoutFromSaved(readChatLayoutMap()[cid]);
+    if (norm) {
+      setChatLayoutMode("cowriter");
+      setCowriterOpenDocIds(norm.ids);
+      setCowriterActiveDocId(norm.active);
+    }
   }, [panelId]);
 
   useEffect(() => {
@@ -1011,10 +1023,22 @@ function ChatConversationPanel({
         if (conv.cowriter_layout != null && typeof conv.cowriter_layout === "object") {
           const sq = Math.floor(Number(conv.cowriter_layout_seq ?? 0));
           cowriterLayoutSeqRef.current = Number.isFinite(sq) ? sq : 0;
-          applyCowriterLayoutFromServerPayload(
-            { seq: cowriterLayoutSeqRef.current, layout: conv.cowriter_layout },
-            { hydrate: true },
-          );
+          try {
+            await applyCowriterLayoutFromServerPayload(
+              { seq: cowriterLayoutSeqRef.current, layout: conv.cowriter_layout },
+              { hydrate: true },
+            );
+          } catch (e) {
+            console.warn("[cowriter_layout hydrate]", e);
+          }
+        } else {
+          const saved = readChatLayoutMap()[cid];
+          const norm = normalizeCowriterLayoutFromSaved(saved);
+          if (norm) {
+            setChatLayoutMode("cowriter");
+            setCowriterOpenDocIds(norm.ids);
+            setCowriterActiveDocId(norm.active);
+          }
         }
         return true;
       } catch {
@@ -1414,10 +1438,14 @@ function ChatConversationPanel({
             if (conv?.cowriter_layout != null && typeof conv.cowriter_layout === "object") {
               const sq = Math.floor(Number(conv.cowriter_layout_seq ?? 0));
               cowriterLayoutSeqRef.current = Number.isFinite(sq) ? sq : 0;
-              applyCowriterLayoutFromServerPayload(
-                { seq: cowriterLayoutSeqRef.current, layout: conv.cowriter_layout },
-                { hydrate: true },
-              );
+              try {
+                await applyCowriterLayoutFromServerPayload(
+                  { seq: cowriterLayoutSeqRef.current, layout: conv.cowriter_layout },
+                  { hydrate: true },
+                );
+              } catch (e) {
+                console.warn("[cowriter_layout hydrate]", e);
+              }
             } else {
               const saved = readChatLayoutMap()[panelId];
               const norm = normalizeCowriterLayoutFromSaved(saved);
