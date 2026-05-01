@@ -349,12 +349,23 @@ function renderLeaf({ attributes, children }) {
   return <span {...attributes}>{children}</span>;
 }
 
+/** 中文等 IME 组合输入中：勿把 Enter 当成发送 / 勿强插换行（候选栏回车选字依赖默认行为） */
+function isEventDuringImeComposition(reactKeyboardEvent, imeComposingRef) {
+  const ne = reactKeyboardEvent.nativeEvent;
+  if (imeComposingRef?.current) return true;
+  if (typeof ne.isComposing === "boolean" && ne.isComposing) return true;
+  if (ne.keyCode === 229) return true;
+  if (reactKeyboardEvent.key === "Process") return true;
+  return false;
+}
+
 const MiniSlateComposer = forwardRef(function MiniSlateComposer(
   { disabled = false, placeholder = "", onChange, onSend, onKeyDown: onKeyDownProp },
   ref,
 ) {
   const editor = useMemo(() => withInlinesAndVoids(withReact(withHistory(createEditor()))), []);
   const editableContainerRef = useRef(null);
+  const imeComposingRef = useRef(false);
   const [initialValue] = useState(() => EMPTY_VALUE);
 
   const reportChange = useCallback(() => {
@@ -439,11 +450,13 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       }
 
       if (e.key === "Enter" && !e.shiftKey) {
+        if (isEventDuringImeComposition(e, imeComposingRef)) return;
         e.preventDefault();
         if (typeof onSend === "function") onSend();
         return;
       }
       if (e.key === "Enter" && e.shiftKey) {
+        if (isEventDuringImeComposition(e, imeComposingRef)) return;
         e.preventDefault();
         Transforms.splitNodes(editor, { always: true });
         Transforms.setNodes(editor, { type: "paragraph" });
@@ -460,6 +473,12 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
           placeholder={placeholder}
           renderElement={renderElement}
           renderLeaf={renderLeaf}
+          onCompositionStart={() => {
+            imeComposingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            imeComposingRef.current = false;
+          }}
           onKeyDown={handleKeyDown}
           spellCheck={false}
           autoCorrect="off"
