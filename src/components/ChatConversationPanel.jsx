@@ -239,6 +239,13 @@ function ChatConversationPanel({
   }, []);
   const composerRef = useRef(null);
   const refDataByKeyRef = useRef(new Map());
+  const editComposerBridgeRef = useRef(null);
+  const onEditComposerBridgeReady = useCallback((bridge) => {
+    editComposerBridgeRef.current = bridge;
+  }, []);
+  const onEditComposerBridgeClear = useCallback(() => {
+    editComposerBridgeRef.current = null;
+  }, []);
   /**
    * B1：panelId 从 "" → 真实 cid 的过渡。
    * 首条 send 时 panelId 为空，server 在 SSE 第一帧塞 conversation_id；写入此 ref 后通过 onConversationCreated 上拋。
@@ -1225,7 +1232,7 @@ function ChatConversationPanel({
       const id = String(payload?.docId || "").trim();
       if (!id) return;
       const name = String(payload?.title || "").trim() || id;
-      insertRefIntoComposer({
+      const refPayload = {
         key: `flowdoc_full:${id}`,
         kind: "flowdoc_full",
         title: name,
@@ -1234,7 +1241,14 @@ function ChatConversationPanel({
         captured_at: Math.floor(Date.now() / 1000),
         source: { doc_id: id },
         mention_text: `@${truncateMentionTitle(name)}`,
-      });
+      };
+      const bridge = editComposerBridgeRef.current;
+      if (bridge) {
+        bridge.insertRef(refPayload);
+        requestAnimationFrame(() => bridge.focus?.());
+        return;
+      }
+      insertRefIntoComposer(refPayload);
       requestAnimationFrame(() => composerRef.current?.focus?.());
     },
     [insertRefIntoComposer],
@@ -1253,7 +1267,7 @@ function ChatConversationPanel({
       const head = md.slice(0, 24).replace(/\s+/g, " ");
       const lineKey = lineSuffix ? lineSuffix.slice(1, -1) : "noLine";
       const key = `flowdoc_selection:${id}:${lineKey}:${md.length}:${head}`;
-      insertRefIntoComposer({
+      const refPayload = {
         key,
         kind: "flowdoc_selection",
         title: titleStr,
@@ -1266,7 +1280,14 @@ function ChatConversationPanel({
           ...(Number.isInteger(lineEnd) && lineEnd > 0 ? { line_end: lineEnd } : {}),
         },
         mention_text: mention,
-      });
+      };
+      const bridge = editComposerBridgeRef.current;
+      if (bridge) {
+        bridge.insertRef(refPayload);
+        requestAnimationFrame(() => bridge.focus?.());
+        return;
+      }
+      insertRefIntoComposer(refPayload);
       requestAnimationFrame(() => composerRef.current?.focus?.());
     },
     [insertRefIntoComposer],
@@ -1767,8 +1788,18 @@ function ChatConversationPanel({
     }
   }
 
-  async function handleRegenerate(afterUserIndex, editedMessage) {
+  async function handleRegenerate(afterUserIndex, editedPayload) {
     if (!panelId || !coreApi?.runtimeBaseUrl || afterUserIndex == null) return;
+    let editedMessage = undefined;
+    let editedFlopsRefs = undefined;
+    if (editedPayload !== undefined) {
+      if (typeof editedPayload === "string") {
+        editedMessage = editedPayload;
+      } else if (editedPayload && typeof editedPayload === "object") {
+        editedMessage = editedPayload.message;
+        editedFlopsRefs = editedPayload.flops_refs;
+      }
+    }
     if (editedMessage === undefined && loading) return;
 
     if (editedMessage !== undefined && loading) {
@@ -1790,9 +1821,16 @@ function ChatConversationPanel({
       if (keepThroughIdx < 0) return prev;
       const sliced = prev.slice(0, keepThroughIdx + 1);
       if (editedMessage === undefined) return sliced;
-      return sliced.map((m, i) =>
-        i === keepThroughIdx && m.role === "user" ? { ...m, content: editedMessage } : m,
-      );
+      return sliced.map((m, i) => {
+        if (i !== keepThroughIdx || m.role !== "user") return m;
+        const nextMeta = { ...(m.metadata || {}) };
+        if (Array.isArray(editedFlopsRefs) && editedFlopsRefs.length > 0) {
+          nextMeta.flops_refs = editedFlopsRefs;
+        } else {
+          delete nextMeta.flops_refs;
+        }
+        return { ...m, content: editedMessage, metadata: nextMeta };
+      });
     });
     onError?.("");
     setLoading(true);
@@ -1825,6 +1863,9 @@ function ChatConversationPanel({
             regenerate: true,
             after_user_index: afterUserIndex,
             ...(editedMessage !== undefined ? { message: editedMessage } : {}),
+            ...(Array.isArray(editedFlopsRefs) && editedFlopsRefs.length > 0
+              ? { flops_refs: editedFlopsRefs }
+              : {}),
           },
           session.onEvent,
           abortController.signal,
@@ -2373,6 +2414,8 @@ function ChatConversationPanel({
               userMessageRegenDisabled={userMessageRegenDisabled}
               streamingFromResume={Boolean(v2ResumeRunId && loading)}
               currentAssistantBlocks={currentAssistantBlocks}
+              onEditComposerBridgeReady={onEditComposerBridgeReady}
+              onEditComposerBridgeClear={onEditComposerBridgeClear}
             />
           </div>
         </div>

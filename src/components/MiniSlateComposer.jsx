@@ -10,6 +10,7 @@ import {
 import { createEditor, Editor, Element, Node, Range, Text, Transforms } from "slate";
 import { Editable, ReactEditor, Slate, withReact } from "slate-react";
 import { withHistory } from "slate-history";
+import { buildSlateDocumentFromUserMessageContent } from "../flops-chat-ui/composerHydrateFromUserMessage.js";
 
 /**
  * 聊天输入框：替代 <textarea> 的最小富文本编辑器，支持两种 inline-void pill：
@@ -237,6 +238,23 @@ function removeRefByKey(editor, key) {
   }
 }
 
+function replaceEditorChildren(editor, paragraphNodes) {
+  const frag =
+    Array.isArray(paragraphNodes) && paragraphNodes.length > 0
+      ? paragraphNodes.map((p) => JSON.parse(JSON.stringify(p)))
+      : [{ type: "paragraph", children: [{ text: "" }] }];
+  Transforms.deselect(editor);
+  Editor.withoutNormalizing(editor, () => {
+    while (editor.children.length > 0) {
+      Transforms.removeNodes(editor, { at: [0] });
+    }
+    for (let i = 0; i < frag.length; i += 1) {
+      Transforms.insertNodes(editor, frag[i], { at: [i] });
+    }
+  });
+  Transforms.select(editor, Editor.end(editor, []));
+}
+
 function measureIsMultiline(domEl) {
   if (!domEl) return false;
   const cs = getComputedStyle(domEl);
@@ -393,6 +411,16 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       },
       clearSkillPill: () => {
         clearSkillPill(editor);
+        reportChange();
+      },
+      hydrateWithUserMessageContent: (content, flopsRefs) => {
+        try {
+          ReactEditor.focus(editor);
+        } catch {
+          /* ignore */
+        }
+        const doc = buildSlateDocumentFromUserMessageContent(content, flopsRefs);
+        replaceEditorChildren(editor, doc);
         reportChange();
       },
     }),

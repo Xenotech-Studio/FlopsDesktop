@@ -45,7 +45,9 @@ function arePropsEqual(prev, next) {
     prev.onActivateCowriterFromDoc === next.onActivateCowriterFromDoc &&
     prev.userMessageRegenDisabled === next.userMessageRegenDisabled &&
     prev.streamingFromResume === next.streamingFromResume &&
-    prev.currentAssistantBlocks === next.currentAssistantBlocks
+    prev.currentAssistantBlocks === next.currentAssistantBlocks &&
+    prev.onEditComposerBridgeReady === next.onEditComposerBridgeReady &&
+    prev.onEditComposerBridgeClear === next.onEditComposerBridgeClear
   );
 }
 
@@ -82,6 +84,8 @@ function ChatConversationMessagesInner({
   userMessageRegenDisabled,
   streamingFromResume = false,
   currentAssistantBlocks = [],
+  onEditComposerBridgeReady,
+  onEditComposerBridgeClear,
 }) {
   const streamBlocksEffective = useMemo(() => {
     if (streamBlocksForUi.length > 0) return streamBlocksForUi;
@@ -292,6 +296,8 @@ function ChatConversationMessagesInner({
           assistantBubbleName="Flops"
           editingUserAfterIndex={editingUserAfterIndex}
           setEditingUserAfterIndex={setEditingUserAfterIndex}
+          onEditComposerBridgeReady={onEditComposerBridgeReady}
+          onEditComposerBridgeClear={onEditComposerBridgeClear}
           mergeStreamIntoLastAssistant={false}
           canContinueAgentTail={false}
           renderBlock={renderBlock}
