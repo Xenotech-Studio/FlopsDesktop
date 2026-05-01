@@ -12,6 +12,8 @@ export default function ComposerAttachWithFlowdoc({
   disabled,
   attachmentInputRef,
   setMessageInput,
+  /** Slate composer：选 FlowDoc 后聚焦编辑器（优先于 messageTextareaRef） */
+  composerRef = null,
   messageTextareaRef,
   getAuthHeaders,
   flowdocTxBase,
@@ -41,9 +43,18 @@ export default function ComposerAttachWithFlowdoc({
       const id = String(docId || "").trim();
       if (!id) return;
       const name = String(label || "").trim();
+      const focusAfterPick = () => {
+        requestAnimationFrame(() => {
+          if (composerRef?.current?.focus) {
+            composerRef.current.focus();
+            return;
+          }
+          messageTextareaRef?.current?.focus?.();
+        });
+      };
       if (typeof onPickFlowDocRef === "function") {
         onPickFlowDocRef({ docId: id, title: name || id });
-        requestAnimationFrame(() => messageTextareaRef?.current?.focus?.());
+        focusAfterPick();
         return;
       }
       // 降级：旧路径——只插一行文本标记，无 chip
@@ -54,9 +65,9 @@ export default function ComposerAttachWithFlowdoc({
           return t ? `${t}\n\n${line}\n` : `${line}\n`;
         });
       }
-      requestAnimationFrame(() => messageTextareaRef?.current?.focus?.());
+      focusAfterPick();
     },
-    [onPickFlowDocRef, setMessageInput, messageTextareaRef],
+    [onPickFlowDocRef, setMessageInput, messageTextareaRef, composerRef],
   );
 
   useEffect(() => {

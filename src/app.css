@@ -4579,14 +4579,27 @@ button.executor-core-id-btn:hover .executor-core-id--full {
   grid-template-rows: auto auto;
   row-gap: 0px;
   align-items: center;
-  /* 全宽输入时整体比单行多留一点左右边距 */
+  /* 全宽输入时整体比单行多留一点左右边距；圆角与 FlopsWeb 多行 slate 一致 */
   padding: 6px 12px 8px;
+  border-radius: 26px;
 }
 
-.composer-pill--stacked > textarea.composer-field {
+/* MiniSlate：输入区占 grid 第 2 列（与 textarea 版对齐） */
+.composer-pill > .composer-input-wrap {
+  grid-column: 2;
+  grid-row: 1;
+  min-width: 0;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  overflow: hidden;
+}
+
+.composer-pill--stacked > .composer-input-wrap {
   grid-column: 1 / -1;
   grid-row: 1;
-  /* 多行：左右留白；底部与单行顶对齐感一致，仅略留一点与按钮行的缝 */
   padding: 8px 12px 6px;
 }
 
@@ -4600,6 +4613,84 @@ button.executor-core-id-btn:hover .executor-core-id--full {
   grid-column: 3;
   grid-row: 2;
   justify-self: end;
+}
+
+.composer-field.composer-field--slate {
+  display: block;
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  margin: 0;
+  border: none;
+  background: transparent;
+  padding: 8px 0;
+  outline: none;
+  font-size: 15px;
+  line-height: 1.45;
+  font-family: inherit;
+  color: var(--color-text, #111111);
+  min-height: 40px;
+  max-height: 220px;
+  overflow-y: auto;
+  box-sizing: border-box;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.composer-field.composer-field--slate::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.composer-field.composer-field--slate [data-slate-placeholder] {
+  color: var(--color-text-muted, #525252) !important;
+  opacity: 1 !important;
+}
+
+.composer-skill-token--inline {
+  display: inline-flex;
+  vertical-align: baseline;
+  margin-right: 4px;
+  cursor: default;
+}
+
+.composer-skill-token {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: color-mix(in srgb, var(--color-text, #111111) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--color-border, #e5e5e5) 80%, transparent);
+  color: var(--color-text, #111111);
+  border-radius: 8px;
+  padding: 3px 4px 3px 7px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  user-select: none;
+  cursor: default;
+  margin-bottom: 2px;
+  transition: background 0.1s, box-shadow 0.1s;
+}
+
+.composer-skill-token__icon {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  opacity: 0.75;
+}
+
+.composer-skill-token__slug {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 12.5px;
+  letter-spacing: -0.01em;
+}
+
+.composer-pill:has(.composer-field--slate[contenteditable="false"]) {
+  opacity: 0.65;
+  cursor: not-allowed;
 }
 
 /* 欢迎页专用：输入「药丸」层次；聚焦输入框时与 hover 同款阴影（无额外描边环） */

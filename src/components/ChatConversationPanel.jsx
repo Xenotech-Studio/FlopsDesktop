@@ -54,13 +54,12 @@ import { focusOptionsFromServerFocus, serverFocusBodyFromOptions } from "../lib/
 import { setFlowdocRemoteBase } from "../apis/file_to_url.js";
 import PendingImageAttachmentsRow from "./PendingImageAttachmentsRow.jsx";
 import DesktopChatComposerPill from "./DesktopChatComposerPill.jsx";
-import ComposerRefChipRow from "./ComposerRefChipRow.jsx";
+import { truncateMentionTitle, formatMentionLineRange } from "../utils/chatRefs.js";
 import {
   useChatImageAttachments,
   getReadyAttachmentsForSend,
   buildChatOutboundMessage,
 } from "../utils/chatImageAttachments.js";
-import { useComposerRefs } from "../utils/useComposerRefs.js";
 import { userMessageRegenDisabledConversationPanel } from "../utils/userMessageEditAvailability.js";
 
 /** 与 FlopsWeb Chat.jsx 一致：外置目录宽度 localStorage、默认与偏置参数 */
@@ -200,7 +199,13 @@ function ChatConversationPanel({
   const [activeContextSummaryId, setActiveContextSummaryId] = useState(null);
   const [contextSummaries, setContextSummaries] = useState([]);
   const [contextProjectionL1, setContextProjectionL1] = useState(null);
-  const [messageInput, setMessageInput] = useState("");
+  const [composerSnapshot, setComposerSnapshot] = useState({
+    text: "",
+    skillSlug: null,
+    refKeys: [],
+    isMultiline: false,
+    isEmpty: true,
+  });
   const [loading, setLoading] = useState(false);
   const [streamingText, setStreamingText] = useState("");
   const [currentAssistantBlocks, setCurrentAssistantBlocks] = useState([]);
@@ -232,7 +237,8 @@ function ChatConversationPanel({
       }
     };
   }, []);
-  const messageTextareaRef = useRef(null);
+  const composerRef = useRef(null);
+  const refDataByKeyRef = useRef(new Map());
   /**
    * B1：panelId 从 "" → 真实 cid 的过渡。
    * 首条 send 时 panelId 为空，server 在 SSE 第一帧塞 conversation_id；写入此 ref 后通过 onConversationCreated 上拋。
@@ -248,10 +254,33 @@ function ChatConversationPanel({
   const prevWelcomeFocusTickRef = useRef(welcomeFocusTick);
   const lastHandledWelcomeSkipTokenRef = useRef(0);
   const skipWelcomeEntranceForTabRemountRef = useRef(false);
-  const composerRefs = useComposerRefs({
-    setTextValue: setMessageInput,
-    getTextareaEl: () => messageTextareaRef.current,
-  });
+  const insertRefIntoComposer = useCallback((ref) => {
+    if (!ref || typeof ref !== "object") return;
+    const key = String(ref.key || "").trim();
+    const kind = String(ref.kind || "").trim();
+    const title = String(ref.title || "").trim();
+    if (!key || !kind || !title) return;
+    const explicitMention = typeof ref.mention_text === "string" ? ref.mention_text.trim() : "";
+    const mention = explicitMention || `@${truncateMentionTitle(title)}`;
+    const cm = typeof ref.content_md === "string" ? ref.content_md : "";
+    const fullRecord = {
+      key,
+      kind,
+      title,
+      content_md: cm,
+      char_count: typeof ref.char_count === "number" ? ref.char_count : cm.length,
+      captured_at: typeof ref.captured_at === "number" ? ref.captured_at : Math.floor(Date.now() / 1000),
+      source: ref.source && typeof ref.source === "object" ? ref.source : {},
+      mention_text: mention,
+    };
+    refDataByKeyRef.current.set(key, fullRecord);
+    composerRef.current?.insertRefPill({
+      key,
+      mention_text: mention,
+      title: mention.replace(/^@/, ""),
+      content_md: cm,
+    });
+  }, []);
   const chatBottomRef = useRef(null);
   const virtualMessageListRef = useRef(null);
   const olderScrollRestoreRef = useRef(null);
@@ -1169,28 +1198,62 @@ function ChatConversationPanel({
 
   const handlePickFlowDocRef = useCallback(
     (payload) => {
-      composerRefs.pickFlowDocRef(payload);
-      requestAnimationFrame(() => messageTextareaRef.current?.focus?.());
+      const id = String(payload?.docId || "").trim();
+      if (!id) return;
+      const name = String(payload?.title || "").trim() || id;
+      insertRefIntoComposer({
+        key: `flowdoc_full:${id}`,
+        kind: "flowdoc_full",
+        title: name,
+        content_md: "",
+        char_count: 0,
+        captured_at: Math.floor(Date.now() / 1000),
+        source: { doc_id: id },
+        mention_text: `@${truncateMentionTitle(name)}`,
+      });
+      requestAnimationFrame(() => composerRef.current?.focus?.());
     },
-    [composerRefs],
+    [insertRefIntoComposer],
   );
 
   const handlePickSelectionAsChatRef = useCallback(
     (payload) => {
-      composerRefs.pickSelectionAsChatRef(payload);
-      requestAnimationFrame(() => messageTextareaRef.current?.focus?.());
+      const { docId, title, selectionMd, lineStart, lineEnd } = payload || {};
+      const id = typeof docId === "string" ? docId.trim() : "";
+      const md = typeof selectionMd === "string" ? selectionMd : "";
+      if (!id || !md.trim()) return;
+      const titleStr = String(title || id);
+      const titleShort = truncateMentionTitle(titleStr);
+      const lineSuffix = formatMentionLineRange(lineStart, lineEnd);
+      const mention = lineSuffix ? `@${titleShort} ${lineSuffix}` : `@${titleShort}·摘录`;
+      const head = md.slice(0, 24).replace(/\s+/g, " ");
+      const lineKey = lineSuffix ? lineSuffix.slice(1, -1) : "noLine";
+      const key = `flowdoc_selection:${id}:${lineKey}:${md.length}:${head}`;
+      insertRefIntoComposer({
+        key,
+        kind: "flowdoc_selection",
+        title: titleStr,
+        content_md: md,
+        char_count: md.length,
+        captured_at: Math.floor(Date.now() / 1000),
+        source: {
+          doc_id: id,
+          ...(Number.isInteger(lineStart) && lineStart > 0 ? { line_start: lineStart } : {}),
+          ...(Number.isInteger(lineEnd) && lineEnd > 0 ? { line_end: lineEnd } : {}),
+        },
+        mention_text: mention,
+      });
+      requestAnimationFrame(() => composerRef.current?.focus?.());
     },
-    [composerRefs],
+    [insertRefIntoComposer],
   );
 
   const canSend = useMemo(() => {
     if (!session || loading) return false;
-    const text = messageInput.trim();
-    const hasComposerRefs = composerRefs.pendingRefs.length > 0;
     const hasReady = pendingAttachments.some((a) => a.status === "ready" && a.cosUrl);
     if (pendingAttachments.some((a) => a.status === "uploading" || a.status === "error")) return false;
-    return Boolean(text || hasReady || hasComposerRefs);
-  }, [session, messageInput, loading, pendingAttachments, composerRefs.pendingRefs.length]);
+    return Boolean(!composerSnapshot.isEmpty || hasReady);
+  }, [session, loading, pendingAttachments, composerSnapshot.isEmpty]);
 
   const setToolCardMode = useCallback(
     (k, m) => {
@@ -1266,9 +1329,17 @@ function ChatConversationPanel({
 
   useEffect(() => {
     /* B1：欢迎面板 panelId="" → cid 的"自我接管"不算切换会话，不要清掉用户在 streaming 中
-       继续拼的 composerRefs；其它字段在欢迎态本就是空的，重置等价无操作。 */
+       继续拼的草稿；其它字段在欢迎态本就是空的，重置等价无操作。 */
     if (assignedCidRef.current && assignedCidRef.current === panelId) return;
-    composerRefs.clear();
+    composerRef.current?.clear();
+    refDataByKeyRef.current = new Map();
+    setComposerSnapshot({
+      text: "",
+      skillSlug: null,
+      refKeys: [],
+      isMultiline: false,
+      isEmpty: true,
+    });
     setConversationDeleted(false);
     setV2ResumeRunId(null);
     v2ResumeInFlightRef.current = false;
@@ -1543,13 +1614,18 @@ function ChatConversationPanel({
   async function handleSendMessage(event) {
     event.preventDefault();
     if (!canSend) return;
-    const textPart = messageInput.trim();
+    const editorText = composerRef.current?.getText() || "";
+    const editorRefKeys = composerRef.current?.getRefKeys() || [];
+    const textPart = editorText.trim();
     const filesSnapshot = [...pendingAttachments];
     const readyItems = getReadyAttachmentsForSend(filesSnapshot);
     const hasReadyAttachments = readyItems.length > 0;
-    const hasComposerRefs = composerRefs.pendingRefs.length > 0;
+    const refsSnapshot = editorRefKeys
+      .map((k) => refDataByKeyRef.current.get(k))
+      .filter((r) => r && typeof r === "object");
+    const hasRefs = refsSnapshot.length > 0;
 
-    if ((!textPart && !hasReadyAttachments && !hasComposerRefs) || loading) return;
+    if ((!textPart && !hasReadyAttachments && !hasRefs) || loading) return;
     if (filesSnapshot.some((a) => a.status === "uploading")) {
       window.alert("附件仍在上传，请稍候再发送");
       return;
@@ -1564,10 +1640,9 @@ function ChatConversationPanel({
     }
 
     const userMessage = buildChatOutboundMessage(textPart, readyItems);
-    const refsSnapshot = composerRefs.snapshot(textPart);
-    setMessageInput("");
+    composerRef.current?.clear();
+    refDataByKeyRef.current = new Map();
     clearPendingAttachments();
-    composerRefs.clear();
     onError?.("");
     setLoading(true);
     setStreamingText("");
@@ -2020,15 +2095,11 @@ function ChatConversationPanel({
   /** 焦点：与原 ChatTab 中 emptyComposerTextareaRef focus effect 等价 */
   useLayoutEffect(() => {
     if (!showWelcomeChrome || welcomeHistoryDropdownOpen) return;
-    const el = messageTextareaRef.current;
-    if (!el || el.disabled) return;
     const tick = welcomeFocusTick;
     if (tick <= lastAppliedWelcomeFocusTickRef.current) return;
     lastAppliedWelcomeFocusTickRef.current = tick;
     const focusComposer = () => {
-      const t = messageTextareaRef.current;
-      if (!t || t.disabled) return;
-      t.focus({ preventScroll: true });
+      composerRef.current?.focus?.();
     };
     focusComposer();
     /* 全局快捷键唤起时，部分 Electron/系统组合下仅 layout 阶段 focus 会被吞；下一任务与入场动画稍后各补一次 */
@@ -2059,11 +2130,11 @@ function ChatConversationPanel({
             onRemove={handleRemoveAttachment}
             className="attachment-row-empty"
           />
-          <ComposerRefChipRow items={composerRefs.pendingRefs} onRemove={composerRefs.removeRef} />
           <div className="composer-empty-row">
             <DesktopChatComposerPill
-              value={messageInput}
-              onChange={setMessageInput}
+              composerRef={composerRef}
+              composerSnapshot={composerSnapshot}
+              onComposerChange={setComposerSnapshot}
               onSubmit={handleSendMessage}
               loading={loading}
               canSend={canSend}
@@ -2075,8 +2146,9 @@ function ChatConversationPanel({
               flowdocTxBase={cowriterFlowdocTxBase}
               getConversationId={getConversationIdForFlowdocPick}
               onPickFlowDocRef={handlePickFlowDocRef}
-              messageTextareaRef={messageTextareaRef}
-              placeholder="输入你的第一句话..."
+              placeholder={
+                composerSnapshot.skillSlug ? "追加内容（可选）…" : "输入你的第一句话..."
+              }
               showStopButton={false}
               className="composer-centered"
             />
@@ -2289,13 +2361,10 @@ function ChatConversationPanel({
                   items={pendingAttachments}
                   onRemove={handleRemoveAttachment}
                 />
-                <ComposerRefChipRow
-                  items={composerRefs.pendingRefs}
-                  onRemove={composerRefs.removeRef}
-                />
                 <DesktopChatComposerPill
-                  value={messageInput}
-                  onChange={setMessageInput}
+                  composerRef={composerRef}
+                  composerSnapshot={composerSnapshot}
+                  onComposerChange={setComposerSnapshot}
                   onSubmit={handleSendMessage}
                   onStop={handleStopCurrentRun}
                   loading={loading}
@@ -2307,7 +2376,9 @@ function ChatConversationPanel({
                   flowdocTxBase={cowriterFlowdocTxBase}
                   getConversationId={getConversationIdForFlowdocPick}
                   onPickFlowDocRef={handlePickFlowDocRef}
-                  messageTextareaRef={messageTextareaRef}
+                  placeholder={
+                    composerSnapshot.skillSlug ? "追加内容（可选）…" : "Type a message"
+                  }
                 />
               </div>
               {isActive ||

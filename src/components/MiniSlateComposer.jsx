@@ -1,0 +1,446 @@
+import {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { createEditor, Editor, Element, Node, Range, Text, Transforms } from "slate";
+import { Editable, ReactEditor, Slate, withReact } from "slate-react";
+import { withHistory } from "slate-history";
+
+/**
+ * 聊天输入框：替代 <textarea> 的最小富文本编辑器，支持两种 inline-void pill：
+ * - skill-pill：仅出现在第一个段落首位，对应原 activeSkillToken（/slug）
+ * - ref-pill：可出现在任何位置，对应一条 flops_refs 引用项
+ *
+ * 与 FlopsWeb `MiniSlateComposer.jsx` 同源；桌面端复用同一套 Slate 模型与 imperative API。
+ */
+
+const PILL_TYPES = new Set(["ref-pill", "skill-pill"]);
+
+const EMPTY_VALUE = [{ type: "paragraph", children: [{ text: "" }] }];
+
+function isPillElement(node) {
+  return Element.isElement(node) && PILL_TYPES.has(node.type);
+}
+
+function withInlinesAndVoids(editor) {
+  const { isInline, isVoid, isElementReadOnly, markableVoid } = editor;
+  editor.isInline = (element) => (isPillElement(element) ? true : isInline(element));
+  editor.isVoid = (element) => (isPillElement(element) ? true : isVoid(element));
+  editor.isElementReadOnly = (element) => (isPillElement(element) ? true : isElementReadOnly(element));
+  editor.markableVoid = (element) => (isPillElement(element) ? true : markableVoid(element));
+  return editor;
+}
+
+function extractTextFromValue(nodes) {
+  const out = [];
+  let firstParagraph = true;
+  for (const node of nodes) {
+    if (!Element.isElement(node)) continue;
+    if (!firstParagraph) out.push("\n");
+    firstParagraph = false;
+    walkParagraph(node, out);
+  }
+  return out.join("");
+}
+
+function walkParagraph(paraNode, out) {
+  for (const child of paraNode.children || []) {
+    if (Text.isText(child)) {
+      out.push(child.text || "");
+    } else if (Element.isElement(child)) {
+      if (child.type === "skill-pill") {
+        out.push(`/${String(child.slug || "").trim()}\n`);
+      } else if (child.type === "ref-pill") {
+        out.push(String(child.mention || ""));
+      }
+    }
+  }
+}
+
+function isEditorEmpty(editor) {
+  const value = editor.children;
+  if (!Array.isArray(value) || value.length === 0) return true;
+  if (value.length > 1) return false;
+  const para = value[0];
+  if (!Element.isElement(para)) return true;
+  const kids = para.children || [];
+  if (kids.length === 0) return true;
+  for (const c of kids) {
+    if (Text.isText(c)) {
+      if (c.text && c.text.length > 0) return false;
+    } else if (Element.isElement(c)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function extractSkillSlug(editor) {
+  const value = editor.children;
+  if (!Array.isArray(value) || value.length === 0) return null;
+  const first = value[0];
+  if (!Element.isElement(first)) return null;
+  for (const child of first.children || []) {
+    if (Element.isElement(child) && child.type === "skill-pill") {
+      const slug = String(child.slug || "").trim();
+      return slug || null;
+    }
+    if (Text.isText(child)) {
+      if ((child.text || "").length > 0) return null;
+    }
+  }
+  return null;
+}
+
+function extractRefKeys(editor) {
+  const seen = new Set();
+  const out = [];
+  for (const [node] of Node.descendants(editor)) {
+    if (Element.isElement(node) && node.type === "ref-pill") {
+      const k = String(node.refKey || "");
+      if (k && !seen.has(k)) {
+        seen.add(k);
+        out.push(k);
+      }
+    }
+  }
+  return out;
+}
+
+function getLeadingPlainTextOfFirstParagraph(editor) {
+  const value = editor.children;
+  if (!Array.isArray(value) || value.length === 0) return "";
+  const first = value[0];
+  if (!Element.isElement(first)) return "";
+  let buf = "";
+  for (const child of first.children || []) {
+    if (Text.isText(child)) {
+      buf += child.text || "";
+    } else {
+      break;
+    }
+  }
+  return buf;
+}
+
+function clearEditor(editor) {
+  Transforms.deselect(editor);
+  const childCount = editor.children.length;
+  Editor.withoutNormalizing(editor, () => {
+    for (let i = childCount - 1; i >= 0; i--) {
+      Transforms.removeNodes(editor, { at: [i] });
+    }
+    Transforms.insertNodes(editor, EMPTY_VALUE[0], { at: [0] });
+  });
+  Transforms.select(editor, Editor.start(editor, [0]));
+}
+
+function insertRefPillAtSelection(editor, refData) {
+  const refKey = String(refData?.key || "").trim();
+  const mention = String(refData?.mention_text || "").trim() || `@${String(refData?.title || "").trim()}`;
+  if (!refKey || !mention) return;
+
+  for (const [node] of Node.descendants(editor)) {
+    if (Element.isElement(node) && node.type === "ref-pill" && String(node.refKey || "") === refKey) {
+      return;
+    }
+  }
+
+  const pillNode = {
+    type: "ref-pill",
+    refKey,
+    mention,
+    title: String(refData?.title || ""),
+    isPointer: !(typeof refData?.content_md === "string" && refData.content_md.length > 0),
+    children: [{ text: "" }],
+  };
+
+  if (!editor.selection) {
+    const end = Editor.end(editor, []);
+    Transforms.select(editor, end);
+  } else if (Range.isExpanded(editor.selection)) {
+    Transforms.collapse(editor, { edge: "end" });
+  }
+
+  Editor.withoutNormalizing(editor, () => {
+    Transforms.insertNodes(editor, [pillNode, { text: " " }]);
+    Transforms.move(editor);
+  });
+}
+
+function insertSkillPillFromSlash(editor, slug) {
+  const cleanSlug = String(slug || "").trim();
+  if (!cleanSlug) return;
+
+  Editor.withoutNormalizing(editor, () => {
+    let existingPath = null;
+    for (const [node, path] of Node.children(editor, [0])) {
+      if (Element.isElement(node) && node.type === "skill-pill") {
+        existingPath = path;
+        break;
+      }
+    }
+    if (existingPath) {
+      Transforms.setNodes(editor, { slug: cleanSlug }, { at: existingPath });
+      return;
+    }
+
+    const leading = getLeadingPlainTextOfFirstParagraph(editor);
+    const m = leading.match(/^\/[^\s]*/);
+    if (m) {
+      const removeLen = m[0].length;
+      Transforms.delete(editor, {
+        at: {
+          anchor: { path: [0, 0], offset: 0 },
+          focus: { path: [0, 0], offset: removeLen },
+        },
+      });
+    }
+
+    const pillNode = {
+      type: "skill-pill",
+      slug: cleanSlug,
+      children: [{ text: "" }],
+    };
+    Transforms.insertNodes(editor, pillNode, { at: [0, 0] });
+    const start = Editor.start(editor, [0]);
+    Transforms.select(editor, start);
+    Transforms.move(editor);
+  });
+}
+
+function clearSkillPill(editor) {
+  for (const [node, path] of Node.children(editor, [0])) {
+    if (Element.isElement(node) && node.type === "skill-pill") {
+      Transforms.removeNodes(editor, { at: path });
+      return;
+    }
+  }
+}
+
+function removeRefByKey(editor, key) {
+  const target = String(key || "");
+  if (!target) return;
+  const matches = [];
+  for (const [node, path] of Node.descendants(editor)) {
+    if (Element.isElement(node) && node.type === "ref-pill" && String(node.refKey || "") === target) {
+      matches.push(path);
+    }
+  }
+  for (let i = matches.length - 1; i >= 0; i--) {
+    Transforms.removeNodes(editor, { at: matches[i] });
+  }
+}
+
+function measureIsMultiline(domEl) {
+  if (!domEl) return false;
+  const cs = getComputedStyle(domEl);
+  const lh = parseFloat(cs.lineHeight);
+  const linePx = Number.isFinite(lh) && lh > 0 ? lh : 22;
+  const pt = parseFloat(cs.paddingTop) || 0;
+  const pb = parseFloat(cs.paddingBottom) || 0;
+  const inner = Math.max(0, domEl.scrollHeight - pt - pb);
+  return inner > linePx * 1.48;
+}
+
+const DefaultElement = (props) => {
+  const { attributes, children } = props;
+  return (
+    <p
+      {...attributes}
+      style={{
+        margin: 0,
+        padding: 0,
+        whiteSpace: "pre-wrap",
+        wordBreak: "break-word",
+      }}
+    >
+      {children}
+    </p>
+  );
+};
+
+const SkillPillElement = (props) => {
+  const { attributes, children, element } = props;
+  return (
+    <span {...attributes}>
+      <span
+        contentEditable={false}
+        className="composer-skill-token composer-skill-token--inline"
+        title={`/${element.slug}`}
+        style={{ userSelect: "none" }}
+      >
+        <svg
+          className="composer-skill-token__icon"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" />
+        </svg>
+        <span className="composer-skill-token__slug">/{element.slug}</span>
+      </span>
+      {children}
+    </span>
+  );
+};
+
+const RefPillElement = (props) => {
+  const { attributes, children, element } = props;
+  const isPointer = Boolean(element.isPointer);
+  const label = String(element.title || element.mention || "").replace(/^@/, "") || "(引用)";
+  return (
+    <span {...attributes}>
+      <span
+        contentEditable={false}
+        className={`ref-chip ref-chip--inline${isPointer ? " ref-chip--pointer" : " ref-chip--excerpt"}`}
+        title={String(element.mention || label).replace(/^@/, "")}
+        style={{ userSelect: "none" }}
+      >
+        <span className="ref-chip__icon" aria-hidden="true">
+          📄
+        </span>
+        <span className="ref-chip__title">{label}</span>
+      </span>
+      {children}
+    </span>
+  );
+};
+
+function renderElement(props) {
+  switch (props.element.type) {
+    case "skill-pill":
+      return <SkillPillElement {...props} />;
+    case "ref-pill":
+      return <RefPillElement {...props} />;
+    default:
+      return <DefaultElement {...props} />;
+  }
+}
+
+function renderLeaf({ attributes, children }) {
+  return <span {...attributes}>{children}</span>;
+}
+
+const MiniSlateComposer = forwardRef(function MiniSlateComposer(
+  { disabled = false, placeholder = "", onChange, onSend, onKeyDown: onKeyDownProp },
+  ref,
+) {
+  const editor = useMemo(() => withInlinesAndVoids(withReact(withHistory(createEditor()))), []);
+  const editableContainerRef = useRef(null);
+  const [initialValue] = useState(() => EMPTY_VALUE);
+
+  const reportChange = useCallback(() => {
+    if (typeof onChange !== "function") return;
+    const text = extractTextFromValue(editor.children);
+    const skillSlug = extractSkillSlug(editor);
+    const refKeys = extractRefKeys(editor);
+    const empty = isEditorEmpty(editor);
+    const isMultiline = measureIsMultiline(editableContainerRef.current);
+    onChange({ text, skillSlug, refKeys, isMultiline, isEmpty: empty });
+  }, [editor, onChange]);
+
+  useEffect(() => {
+    reportChange();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      focus: () => {
+        try {
+          ReactEditor.focus(editor);
+        } catch {
+          /* 编辑器未挂载 */
+        }
+      },
+      isEmpty: () => isEditorEmpty(editor),
+      getText: () => extractTextFromValue(editor.children),
+      getSkillSlug: () => extractSkillSlug(editor),
+      getRefKeys: () => extractRefKeys(editor),
+      clear: () => {
+        clearEditor(editor);
+        reportChange();
+      },
+      insertRefPill: (refData) => {
+        try {
+          if (!editor.selection) {
+            ReactEditor.focus(editor);
+          }
+        } catch {
+          /* ignore */
+        }
+        insertRefPillAtSelection(editor, refData);
+        reportChange();
+      },
+      removeRefByKey: (key) => {
+        removeRefByKey(editor, key);
+        reportChange();
+      },
+      insertSkillPillFromSlash: (slug) => {
+        insertSkillPillFromSlash(editor, slug);
+        reportChange();
+      },
+      clearSkillPill: () => {
+        clearSkillPill(editor);
+        reportChange();
+      },
+    }),
+    [editor, reportChange],
+  );
+
+  const onSlateChange = useCallback(() => {
+    reportChange();
+  }, [reportChange]);
+
+  const handleKeyDown = useCallback(
+    (e) => {
+      if (typeof onKeyDownProp === "function") {
+        onKeyDownProp(e);
+        if (e.defaultPrevented) return;
+      }
+
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        if (typeof onSend === "function") onSend();
+        return;
+      }
+      if (e.key === "Enter" && e.shiftKey) {
+        e.preventDefault();
+        Transforms.splitNodes(editor, { always: true });
+        Transforms.setNodes(editor, { type: "paragraph" });
+      }
+    },
+    [editor, onKeyDownProp, onSend],
+  );
+
+  return (
+    <Slate editor={editor} initialValue={initialValue} onChange={onSlateChange}>
+      <div ref={editableContainerRef} className="composer-field composer-field--slate">
+        <Editable
+          readOnly={disabled}
+          placeholder={placeholder}
+          renderElement={renderElement}
+          renderLeaf={renderLeaf}
+          onKeyDown={handleKeyDown}
+          spellCheck={false}
+          autoCorrect="off"
+          suppressContentEditableWarning
+          style={{ outline: "none", minHeight: 24, lineHeight: "22px" }}
+        />
+      </div>
+    </Slate>
+  );
+});
+
+export default MiniSlateComposer;
