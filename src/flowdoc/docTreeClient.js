@@ -2,6 +2,8 @@
  * 文档树客户端（与 FlowDoc /api/tree 契约一致）
  * Desktop Cowriter 直连远端 Flops：`{serverBase}/api/flowdoc/tx`
  */
+import { fetchFlowdocTxItemGetJson } from "./txItemSharedFetch.js";
+
 export function getSubtreeFromFlatTree(flatTree, rootId) {
   const byId = new Map(flatTree.map((item) => [item.id, item]));
   const root = byId.get(rootId);
@@ -89,8 +91,14 @@ export function createDocTreeClient({ getAuthHeaders, baseUrl = "/api/tree", get
   }
 
   async function getItem(itemId) {
-    const res = await fetch(`${baseUrl}/item/${itemId}${qs()}`, getFetchOptions());
-    const data = await res.json();
+    const iid = String(itemId ?? "").trim();
+    if (!iid) throw new Error("Failed to get item");
+    const data = await fetchFlowdocTxItemGetJson({
+      baseUrl,
+      itemId: iid,
+      conversationQuery: qs(),
+      getAuthHeaders,
+    });
     if (!txResponseOk(data)) throw new Error(data.error || data.message || "Failed to get item");
     const raw = extractItemPayload(data);
     if (!raw) throw new Error(data.error || data.message || "Failed to get item");
