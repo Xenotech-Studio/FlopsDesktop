@@ -35,6 +35,8 @@ import {
   defaultCowriterPaneWidthPx,
   clampCowriterPaneWidthPx,
   effectiveCowriterPaneWidthPx,
+  readCowriterDocPaneWidthFromStorage,
+  persistCowriterDocPaneWidthPx,
 } from "../lib/cowriterLayoutStorage.js";
 import {
   makeCowriterCreateDraftDocId,
@@ -353,6 +355,10 @@ function ChatConversationPanel({
   const [cowriterChromeTextPreset, setCowriterChromeTextPreset] = useState(() => readCowriterChromeTextPreset());
   const [cowriterPaneWidth, setCowriterPaneWidth] = useState(() => {
     const preset = readCowriterChromeTextPreset();
+    const stored = readCowriterDocPaneWidthFromStorage();
+    if (stored != null) {
+      return clampCowriterPaneWidthPx(stored, undefined, preset);
+    }
     return clampCowriterPaneWidthPx(defaultCowriterPaneWidthPx(preset), undefined, preset);
   });
   const [cowriterPaneResizing, setCowriterPaneResizing] = useState(false);
@@ -366,8 +372,8 @@ function ChatConversationPanel({
   const chatBodyRowWidthRef = useRef(0);
   /** 不缓存拖拽宽度：每次从「非 CoWriter」进入 CoWriter 时用当前默认公式 */
   const cowriterWasVisibleRef = useRef(false);
-  /** 用户拖过文档区分隔条后为 true；为 false 时行宽变化会按默认比例重算宽度（解决欢迎页小窗→ensureCowriterLayoutSize 放大后文档仍过窄） */
-  const cowriterPaneUserDraggedRef = useRef(false);
+  /** true：已读过本地持久化宽度，或本次会话用户拖过文档区分隔条；为 false 时行宽变化按默认比例重算 */
+  const cowriterPanePinnedRef = useRef(readCowriterDocPaneWidthFromStorage() != null);
   /** 供异步 IPC / resize 回调判断当前是否仍处于 CoWriter（避免闭包过期） */
   const cowriterLayoutSyncRef = useRef(false);
 
@@ -478,31 +484,38 @@ function ChatConversationPanel({
       cowriterOpenDocIds.length > 0 &&
       !conversationDeleted;
     if (vis && !cowriterWasVisibleRef.current) {
-      cowriterPaneUserDraggedRef.current = false;
       const row = chatBodyRowWidthRef.current > 0 ? chatBodyRowWidthRef.current : undefined;
-      setCowriterPaneWidth(
-        clampCowriterPaneWidthPx(defaultCowriterPaneWidthPx(cowriterChromeTextPreset), row, cowriterChromeTextPreset),
-      );
+      if (!cowriterPanePinnedRef.current) {
+        setCowriterPaneWidth(
+          clampCowriterPaneWidthPx(defaultCowriterPaneWidthPx(cowriterChromeTextPreset), row, cowriterChromeTextPreset),
+        );
+      } else {
+        setCowriterPaneWidth((w) => clampCowriterPaneWidthPx(w, row, cowriterChromeTextPreset));
+      }
     }
     cowriterWasVisibleRef.current = vis;
   }, [chatLayoutMode, cowriterOpenDocIds.length, conversationDeleted, cowriterChromeTextPreset]);
 
   /**
-   * 未手动拖过分栏时：`.chat-body` 行宽变化则按当前窗口默认比例重算文档宽度。
+   * 未持久化且未手动拖过分栏时：`.chat-body` 行宽变化则按当前窗口默认比例重算文档宽度。
    * 避免先在小窗（欢迎页）算死窄宽度，随后主进程放大窗口后文档仍保持旧值。
    */
   useEffect(() => {
     if (!isActive) return;
-    if (!cowriterLayoutSyncRef.current || cowriterPaneUserDraggedRef.current) return;
+    if (!cowriterLayoutSyncRef.current) return;
     if (cowriterPaneResizingRef.current) return;
     if (chatBodyRowWidthPx <= 0) return;
-    setCowriterPaneWidth(
-      clampCowriterPaneWidthPx(
-        defaultCowriterPaneWidthPx(cowriterChromeTextPreset),
-        chatBodyRowWidthPx,
-        cowriterChromeTextPreset,
-      ),
-    );
+    if (!cowriterPanePinnedRef.current) {
+      setCowriterPaneWidth(
+        clampCowriterPaneWidthPx(
+          defaultCowriterPaneWidthPx(cowriterChromeTextPreset),
+          chatBodyRowWidthPx,
+          cowriterChromeTextPreset,
+        ),
+      );
+    } else {
+      setCowriterPaneWidth((w) => clampCowriterPaneWidthPx(w, chatBodyRowWidthPx, cowriterChromeTextPreset));
+    }
   }, [chatBodyRowWidthPx, isActive, cowriterChromeTextPreset]);
 
   /** 测量 `.chat-body` 行宽 */
@@ -541,7 +554,8 @@ function ChatConversationPanel({
     };
 
     const handleMouseUp = () => {
-      cowriterPaneUserDraggedRef.current = true;
+      cowriterPanePinnedRef.current = true;
+      persistCowriterDocPaneWidthPx(cowriterPaneWidthRef.current);
       setCowriterPaneResizing(false);
       document.body.style.userSelect = "";
       document.body.style.cursor = "";

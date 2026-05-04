@@ -8,6 +8,31 @@ import {
 /** 主进程 macOS 菜单「清除界面布局缓存」删除的键须与此一致，见 `main/uiLayoutCacheKeys.js` */
 export const CHAT_LAYOUT_STORAGE_KEY = "flops-desktop-conversation-layout-v1";
 
+/** CoWriter 文档区分栏宽度（px），Web/Desktop 共用键名；与 FlopsWeb Chat.jsx 一致 */
+export const COWRITER_DOC_PANE_WIDTH_STORAGE_KEY = "flopsCowriterDocPaneWidth";
+
+export function readCowriterDocPaneWidthFromStorage() {
+  try {
+    const raw = localStorage.getItem(COWRITER_DOC_PANE_WIDTH_STORAGE_KEY);
+    if (!raw) return null;
+    const n = parseInt(String(raw).trim(), 10);
+    if (!Number.isFinite(n) || n < 280 || n > 4000) return null;
+    return n;
+  } catch {
+    return null;
+  }
+}
+
+export function persistCowriterDocPaneWidthPx(w) {
+  try {
+    const x = Math.round(Number(w));
+    if (!Number.isFinite(x)) return;
+    localStorage.setItem(COWRITER_DOC_PANE_WIDTH_STORAGE_KEY, String(x));
+  } catch {
+    /* ignore */
+  }
+}
+
 /** 与 cowriter-desktop.css 中 `.chat-body--cowriter .chat-body-main` 期望的最小宽度一致 */
 export const CHAT_COWRITER_MIN_WIDTH_PX = 360;
 
