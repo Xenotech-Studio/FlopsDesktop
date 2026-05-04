@@ -33,6 +33,70 @@ export function persistCowriterDocPaneWidthPx(w) {
   }
 }
 
+/** 与 FlopsWeb `cowriterPaneMetrics.js` 同 key */
+export const COWRITER_CHAT_CONTENT_MAX_WIDTH_STORAGE_KEY = "flopsCowriterChatContentMaxWidthPx";
+export const COWRITER_CHAT_CONTENT_MAX_DEFAULT_PX = 640;
+export const COWRITER_CHAT_CONTENT_MIN_PX = 360;
+export const COWRITER_CHAT_CONTENT_HARD_MAX_PX = 1200;
+/** 须与 cowriter-desktop.css `.chat-body--cowriter` 下 `--chat-cowriter-inline-pad` 一致 */
+export const COWRITER_DESKTOP_CHAT_INLINE_PAD_PX = 10;
+
+export function readCowriterChatContentMaxWidthFromStorage() {
+  try {
+    const raw = localStorage.getItem(COWRITER_CHAT_CONTENT_MAX_WIDTH_STORAGE_KEY);
+    if (!raw) return null;
+    const n = parseInt(String(raw).trim(), 10);
+    if (!Number.isFinite(n)) return null;
+    return n;
+  } catch {
+    return null;
+  }
+}
+
+export function persistCowriterChatContentMaxWidthPx(w) {
+  try {
+    const x = Math.round(Number(w));
+    if (!Number.isFinite(x)) return;
+    localStorage.setItem(COWRITER_CHAT_CONTENT_MAX_WIDTH_STORAGE_KEY, String(x));
+  } catch {
+    /* ignore */
+  }
+}
+
+export function clampCowriterChatContentMaxWidthPx(
+  userPx,
+  mainInnerWidthPx,
+  inlinePadPx = COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
+) {
+  const min = COWRITER_CHAT_CONTENT_MIN_PX;
+  const maxByMain =
+    mainInnerWidthPx > 0
+      ? Math.max(min, Math.floor(mainInnerWidthPx - 2 * inlinePadPx))
+      : COWRITER_CHAT_CONTENT_HARD_MAX_PX;
+  const max = Math.min(COWRITER_CHAT_CONTENT_HARD_MAX_PX, maxByMain);
+  const x = Math.round(Number(userPx));
+  if (!Number.isFinite(x)) return COWRITER_CHAT_CONTENT_MAX_DEFAULT_PX;
+  return Math.max(min, Math.min(max, x));
+}
+
+/** 与 FlopsWeb `cowriterPaneMetrics.maxCowriterChatContentWidthForMainPx` 语义一致 */
+export function maxCowriterChatContentWidthForMainPx(
+  mainInnerWidthPx,
+  inlinePadPx = COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
+) {
+  if (mainInnerWidthPx <= 0) return 0;
+  const min = COWRITER_CHAT_CONTENT_MIN_PX;
+  const maxByMain = Math.max(min, Math.floor(mainInnerWidthPx - 2 * inlinePadPx));
+  return Math.min(COWRITER_CHAT_CONTENT_HARD_MAX_PX, maxByMain);
+}
+
+export function cowriterChatMainOuterWidthPx(
+  contentMaxPx,
+  inlinePadPx = COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
+) {
+  return Math.round(Number(contentMaxPx)) + 2 * inlinePadPx;
+}
+
 /** 与 cowriter-desktop.css 中 `.chat-body--cowriter .chat-body-main` 期望的最小宽度一致 */
 export const CHAT_COWRITER_MIN_WIDTH_PX = 360;
 

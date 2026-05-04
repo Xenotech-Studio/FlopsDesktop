@@ -37,6 +37,13 @@ import {
   effectiveCowriterPaneWidthPx,
   readCowriterDocPaneWidthFromStorage,
   persistCowriterDocPaneWidthPx,
+  readCowriterChatContentMaxWidthFromStorage,
+  persistCowriterChatContentMaxWidthPx,
+  clampCowriterChatContentMaxWidthPx,
+  maxCowriterChatContentWidthForMainPx,
+  cowriterChatMainOuterWidthPx,
+  COWRITER_CHAT_CONTENT_MAX_DEFAULT_PX,
+  COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
 } from "../lib/cowriterLayoutStorage.js";
 import {
   makeCowriterCreateDraftDocId,
@@ -368,6 +375,9 @@ function ChatConversationPanel({
   const cowriterPaneWidthRef = useRef(cowriterPaneWidth);
   /** `.chat-body` 行宽（文档壳 + 聊天列），用于文档有效宽度与拖拽钳制 */
   const chatBodyRef = useRef(null);
+  const chatBodyMainRef = useRef(null);
+  const [chatBodyMainWidthPx, setChatBodyMainWidthPx] = useState(0);
+  const chatBodyMainWidthRef = useRef(0);
   const [chatBodyRowWidthPx, setChatBodyRowWidthPx] = useState(0);
   const chatBodyRowWidthRef = useRef(0);
   /** 不缓存拖拽宽度：每次从「非 CoWriter」进入 CoWriter 时用当前默认公式 */
@@ -376,6 +386,19 @@ function ChatConversationPanel({
   const cowriterPanePinnedRef = useRef(readCowriterDocPaneWidthFromStorage() != null);
   /** 供异步 IPC / resize 回调判断当前是否仍处于 CoWriter（避免闭包过期） */
   const cowriterLayoutSyncRef = useRef(false);
+
+  const [cowriterChatContentUserPx, setCowriterChatContentUserPx] = useState(() => {
+    const s = readCowriterChatContentMaxWidthFromStorage();
+    if (s != null) {
+      return clampCowriterChatContentMaxWidthPx(s, 0, COWRITER_DESKTOP_CHAT_INLINE_PAD_PX);
+    }
+    return COWRITER_CHAT_CONTENT_MAX_DEFAULT_PX;
+  });
+  const [cowriterChatContentResizing, setCowriterChatContentResizing] = useState(false);
+  const cowriterChatContentResizingRef = useRef(false);
+  const cowriterChatResizeStartX = useRef(0);
+  const cowriterChatResizeStartUserPx = useRef(0);
+  const cowriterChatContentUserPxRef = useRef(cowriterChatContentUserPx);
 
   const [cowriterExternalTreeWidth, setCowriterExternalTreeWidth] = useState(() => {
     try {
@@ -450,6 +473,18 @@ function ChatConversationPanel({
   useEffect(() => {
     chatBodyRowWidthRef.current = chatBodyRowWidthPx;
   }, [chatBodyRowWidthPx]);
+
+  useEffect(() => {
+    chatBodyMainWidthRef.current = chatBodyMainWidthPx;
+  }, [chatBodyMainWidthPx]);
+
+  useEffect(() => {
+    cowriterChatContentUserPxRef.current = cowriterChatContentUserPx;
+  }, [cowriterChatContentUserPx]);
+
+  useEffect(() => {
+    cowriterChatContentResizingRef.current = cowriterChatContentResizing;
+  }, [cowriterChatContentResizing]);
 
   useEffect(() => {
     cowriterPaneResizingRef.current = cowriterPaneResizing;
@@ -539,6 +574,26 @@ function ChatConversationPanel({
     return () => ro.disconnect();
   }, [panelId, isActive]);
 
+  useLayoutEffect(() => {
+    const el = chatBodyMainRef.current;
+    if (!el) return;
+    const w = Math.round(el.getBoundingClientRect().width);
+    if (w > 0) setChatBodyMainWidthPx(w);
+  }, [panelId, isActive, chatLayoutMode, cowriterOpenDocIds.length]);
+
+  useEffect(() => {
+    const el = chatBodyMainRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver((entries) => {
+      const cr = entries[0]?.contentRect?.width;
+      if (typeof cr === "number" && Number.isFinite(cr)) {
+        setChatBodyMainWidthPx(Math.round(cr));
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [panelId, isActive]);
+
   useEffect(() => {
     if (!cowriterPaneResizing) return;
 
@@ -573,6 +628,48 @@ function ChatConversationPanel({
       document.body.style.cursor = "";
     };
   }, [cowriterPaneResizing, cowriterChromeTextPreset]);
+
+  useEffect(() => {
+    if (!cowriterChatContentResizing) return;
+
+    const handleMouseMove = (e) => {
+      const deltaX = e.clientX - cowriterChatResizeStartX.current;
+      const mainW = chatBodyMainWidthRef.current;
+      const next = clampCowriterChatContentMaxWidthPx(
+        cowriterChatResizeStartUserPx.current + deltaX,
+        mainW > 0 ? mainW : undefined,
+        COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
+      );
+      setCowriterChatContentUserPx(next);
+    };
+
+    const handleMouseUp = () => {
+      setCowriterChatContentResizing(false);
+      persistCowriterChatContentMaxWidthPx(cowriterChatContentUserPxRef.current);
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+    };
+
+    document.addEventListener("mousemove", handleMouseMove);
+    document.addEventListener("mouseup", handleMouseUp);
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "col-resize";
+
+    return () => {
+      document.removeEventListener("mousemove", handleMouseMove);
+      document.removeEventListener("mouseup", handleMouseUp);
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+    };
+  }, [cowriterChatContentResizing]);
+
+  const onCowriterChatContentResizeStart = useCallback((e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    cowriterChatResizeStartX.current = e.clientX;
+    cowriterChatResizeStartUserPx.current = cowriterChatContentUserPxRef.current;
+    setCowriterChatContentResizing(true);
+  }, []);
 
   const onCowriterPaneResizeStart = useCallback((e) => {
     e.preventDefault();
@@ -2010,6 +2107,40 @@ function ChatConversationPanel({
     return effectiveCowriterPaneWidthPx(cowriterPaneWidth, row, cowriterChromeTextPreset);
   }, [cowriterVisible, cowriterPaneWidth, chatBodyRowWidthPx, cowriterChromeTextPreset]);
 
+  const effectiveCowriterChatContentMaxPx = useMemo(() => {
+    if (!cowriterVisible) {
+      return clampCowriterChatContentMaxWidthPx(
+        cowriterChatContentUserPx,
+        0,
+        COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
+      );
+    }
+    return clampCowriterChatContentMaxWidthPx(
+      cowriterChatContentUserPx,
+      chatBodyMainWidthPx,
+      COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
+    );
+  }, [cowriterVisible, cowriterChatContentUserPx, chatBodyMainWidthPx]);
+
+  /** 与 FlopsWeb Chat.jsx 一致：窄窗下正文已占满列宽时隐藏右侧拖拽条，避免 handle 的 left+gap 溢出触发横向滚动；拖拽中仍显示 */
+  const cowriterChatColumnResizeHandleEligible = useMemo(() => {
+    if (!cowriterVisible || chatBodyMainWidthPx <= 0) return false;
+    const cap = maxCowriterChatContentWidthForMainPx(
+      chatBodyMainWidthPx,
+      COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
+    );
+    return effectiveCowriterChatContentMaxPx < cap;
+  }, [cowriterVisible, chatBodyMainWidthPx, effectiveCowriterChatContentMaxPx]);
+
+  const showCowriterChatColumnResizeHandle =
+    cowriterVisible &&
+    (cowriterChatContentResizing || cowriterChatColumnResizeHandleEligible);
+
+  const cowriterChatMainLayoutOuterPx = useMemo(
+    () => cowriterChatMainOuterWidthPx(effectiveCowriterChatContentMaxPx, COWRITER_DESKTOP_CHAT_INLINE_PAD_PX),
+    [effectiveCowriterChatContentMaxPx],
+  );
+
   const cowriterExternalTreeManager = useMemo(() => {
     if (!cowriterVisible) return null;
     return new DocTreeManager({
@@ -2021,22 +2152,22 @@ function ChatConversationPanel({
 
   /**
    * 与 FlopsWeb Chat.jsx 一致：外置树阈值与偏置留白。
-   * CHAT_MAIN_MAX_W = 内容 640 + 单侧 inline 12（FlopsWeb 简化为 652）+ 与文档壳 margin 40 对齐。
+   * CHAT_MAIN_MAX_W = cowriterChatMainLayoutOuterPx（正文 max-width + 左右 inline pad）。
    */
   const cowriterWideTreeActive = useMemo(() => {
     if (!cowriterVisible) return false;
-    const CHAT_MAIN_MAX_W = 652;
+    const CHAT_MAIN_MAX_W = cowriterChatMainLayoutOuterPx;
     const DOC_SHELL_MARGIN_H = 40;
     const TREE_OCCUPY_W = cowriterExternalTreeWidth + 12;
     const SAFE_PADDING = 40;
     const totalNeeded =
       TREE_OCCUPY_W + cowriterPaneEffectiveWidthPx + DOC_SHELL_MARGIN_H + CHAT_MAIN_MAX_W + SAFE_PADDING;
     return chatBodyRowWidthPx >= totalNeeded;
-  }, [cowriterVisible, cowriterPaneEffectiveWidthPx, chatBodyRowWidthPx, cowriterExternalTreeWidth]);
+  }, [cowriterVisible, cowriterPaneEffectiveWidthPx, chatBodyRowWidthPx, cowriterExternalTreeWidth, cowriterChatMainLayoutOuterPx]);
 
   const cowriterGroupPaddingLeft = useMemo(() => {
     if (!cowriterVisible) return 0;
-    const CHAT_MAIN_MAX_W = 652;
+    const CHAT_MAIN_MAX_W = cowriterChatMainLayoutOuterPx;
     const DOC_SHELL_MARGIN_H = 40;
     const TREE_OCCUPY_W = cowriterWideTreeActive ? cowriterExternalTreeWidth + 12 : 0;
     const groupW = TREE_OCCUPY_W + cowriterPaneEffectiveWidthPx + DOC_SHELL_MARGIN_H + CHAT_MAIN_MAX_W;
@@ -2052,7 +2183,7 @@ function ChatConversationPanel({
     } else {
       return (freeSpace - maxDiff) / 2;
     }
-  }, [cowriterVisible, cowriterWideTreeActive, cowriterExternalTreeWidth, cowriterPaneEffectiveWidthPx, chatBodyRowWidthPx]);
+  }, [cowriterVisible, cowriterWideTreeActive, cowriterExternalTreeWidth, cowriterPaneEffectiveWidthPx, chatBodyRowWidthPx, cowriterChatMainLayoutOuterPx]);
 
   useEffect(() => {
     if (!cowriterVisible) return;
@@ -2377,7 +2508,18 @@ function ChatConversationPanel({
           />
         </div>
       ) : null}
-      <div className="chat-body-main">
+      <div
+        className={`chat-body-main${
+          showCowriterChatColumnResizeHandle ? " chat-body-main--cowriter-chat-handle" : ""
+        }`}
+        ref={chatBodyMainRef}
+        style={
+          cowriterVisible
+            ? { "--chat-content-max-width": `${effectiveCowriterChatContentMaxPx}px` }
+            : undefined
+        }
+      >
+      <div className="chat-body-main__stack">
       <div
         className={`chat-area${conversationDeleted ? " chat-area--conversation-deleted" : ""}`}
       >
@@ -2545,6 +2687,19 @@ function ChatConversationPanel({
             </div>
           </div>
         </div>
+      ) : null}
+      </div>
+      {showCowriterChatColumnResizeHandle ? (
+        <div
+          className={`chat-cowriter-chat-column-resize-handle${
+            cowriterChatContentResizing ? " chat-cowriter-chat-column-resize-handle--active" : ""
+          }`}
+          onMouseDown={onCowriterChatContentResizeStart}
+          title="拖拽调整对话正文宽度"
+          role="separator"
+          aria-orientation="vertical"
+          aria-valuenow={effectiveCowriterChatContentMaxPx}
+        />
       ) : null}
       </div>
     </div>

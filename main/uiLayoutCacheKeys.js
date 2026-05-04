@@ -8,6 +8,7 @@
 const UI_LAYOUT_LOCAL_STORAGE_KEYS = [
   "flops-desktop-conversation-layout-v1",
   "flopsCowriterDocPaneWidth",
+  "flopsCowriterChatContentMaxWidthPx",
 ];
 
 module.exports = { UI_LAYOUT_LOCAL_STORAGE_KEYS };
