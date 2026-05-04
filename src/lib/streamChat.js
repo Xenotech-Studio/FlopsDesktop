@@ -113,7 +113,17 @@ export async function streamChatV2SubscribeLoop(runtimeBaseUrl, { conversation_i
       runtimeBaseUrl,
       payload,
       (parsed) => {
-        replayFrom += 1;
+        if (typeof parsed._replay_from === "number" && Number.isFinite(parsed._replay_from)) {
+          replayFrom = parsed._replay_from;
+        } else if (
+          parsed.type === "v2_buffer_cursor" &&
+          typeof parsed.replay_from === "number" &&
+          Number.isFinite(parsed.replay_from)
+        ) {
+          replayFrom = parsed.replay_from;
+        } else {
+          replayFrom += 1;
+        }
         onEvent(parsed);
         if (parsed.done === true) completed = true;
       },
