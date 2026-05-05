@@ -30,3 +30,7 @@ alwaysApply: false
 - ✅ `配套 Core 0.1.15：修复 conda 下 PyTorch CUDA 扩展加载、支持 AI Prime Tech`
 - ✅ `配套 Core 0.1.14：本地命令可在指定 conda / venv 环境执行`
 - ❌ `配套 Core 0.1.15`（光版本号无信息量）
+
+---
+
+与 **正式发布 tag、package 版本号、TestFlight/APK 发包前自检** 相关的流程约定见同目录 **`release-tag-versioning.mdc`**（面向维护者，不是 changelog 正文文风）。
