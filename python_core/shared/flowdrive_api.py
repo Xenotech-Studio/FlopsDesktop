@@ -47,19 +47,24 @@ def ensure_drive_root(session: Session) -> str:
     return str(rid)
 
 
-def flowdrive_list(session: Session, parent_id: Optional[str]) -> List[Dict[str, Any]]:
+def drive_list_children(session: Session, parent_folder_id: str) -> List[Dict[str, Any]]:
+    """列出指定父文件夹下的条目（直连 drive /files，与网页按名解析路径共用）。"""
     base = drive_api_base()
-    pid = (parent_id or "").strip() or ensure_drive_root(session)
     raw = request_json(
         method="GET",
         base_url=base,
         path="/files",
         token=session.access_token,
-        query={"parentId": pid},
+        query={"parentId": parent_folder_id},
     )
     if not isinstance(raw, list):
         raise RuntimeErrorResponse(502, "unexpected /files response")
     return raw
+
+
+def flowdrive_list(session: Session, parent_id: Optional[str]) -> List[Dict[str, Any]]:
+    pid = (parent_id or "").strip() or ensure_drive_root(session)
+    return drive_list_children(session, pid)
 
 
 def _multipart_form_upload_body(

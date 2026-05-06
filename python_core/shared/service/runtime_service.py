@@ -1375,19 +1375,18 @@ class RuntimeService:
         return out
 
     def flowdrive_ls(self, parent_id: Optional[str] = None) -> Dict[str, Any]:
-        """列网盘目录：Core → Flops /api/drive/ls → flowdriveserver（与 Agent 工具同源）。"""
+        """列网盘目录：Core → Flops /api/drive/ls（parent 可先解析路径/id，与网页一致）。"""
+        from ..flowdrive_paths import resolve_drive_folder_ref
         from ..http import request_json
 
         session = self._load_session_or_raise()
-        q: Optional[Dict[str, str]] = None
-        if parent_id and str(parent_id).strip():
-            q = {"parent_id": str(parent_id).strip()}
+        resolved = resolve_drive_folder_ref(session, parent_id)
         raw = request_json(
             method="GET",
             base_url=session.server_base_url,
             path="/api/drive/ls",
             token=session.access_token,
-            query=q,
+            query={"parent_id": resolved},
         )
         if not isinstance(raw, dict):
             raise RuntimeErrorResponse(502, "unexpected drive ls response")
@@ -1399,30 +1398,31 @@ class RuntimeService:
     def flowdrive_upload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """本机文件上传网盘：直连 flowdriveserver（与本地工具将共用的 flowdrive_api）。"""
         from ..flowdrive_api import flowdrive_upload_file
+        from ..flowdrive_paths import resolve_drive_folder_ref
 
         session = self._load_session_or_raise()
         paths = payload.get("paths")
         if not isinstance(paths, list) or not paths:
             raise RuntimeErrorResponse(400, "paths (non-empty list) is required")
         raw_parent = payload.get("parent_id")
-        if raw_parent is not None:
-            p = str(raw_parent).strip()
-            parent_id = p or None
-        else:
-            parent_id = None
+        if raw_parent is not None and isinstance(raw_parent, str) and not raw_parent.strip():
+            raw_parent = None
+        parent_folder_id = resolve_drive_folder_ref(session, raw_parent)
         results: List[Dict[str, Any]] = []
         for p in paths:
-            results.append(flowdrive_upload_file(session, str(p), parent_id))
+            results.append(flowdrive_upload_file(session, str(p), parent_folder_id))
         return {"ok": True, "results": results}
 
     def flowdrive_download(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """网盘文件下载到本机：直连 flowdriveserver / COS（与本地工具共用 flowdrive_api）。"""
         from ..flowdrive_api import flowdrive_download_to_path
+        from ..flowdrive_paths import resolve_file_ref
 
         session = self._load_session_or_raise()
-        file_id = str(payload.get("file_id") or "").strip()
-        if not file_id:
-            raise RuntimeErrorResponse(400, "file_id is required")
+        file_ref = str(payload.get("file_id") or "").strip()
+        if not file_ref:
+            raise RuntimeErrorResponse(400, "file_id is required (id=UUID or path/to/file.pdf)")
+        file_id = resolve_file_ref(session, file_ref)
         output_path = payload.get("output_path")
         if output_path is not None:
             o = str(output_path).strip()

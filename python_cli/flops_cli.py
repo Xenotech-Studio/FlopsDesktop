@@ -2242,14 +2242,30 @@ def build_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
     drive = sub.add_parser("drive", help="FlowDrive：ls 经 Flops 代理；upload/download 由 Core 直连 drive")
     dsub = drive.add_subparsers(dest="drive_cmd", required=True)
     d_ls = dsub.add_parser("ls", help="列出目录（默认网盘根）")
-    d_ls.add_argument("--parent", dest="parent_id", default=None, metavar="ID", help="父文件夹 ID")
+    d_ls.add_argument(
+        "--parent",
+        dest="parent_id",
+        default=None,
+        metavar="REF",
+        help="目录：网页路径 文件夹/子目录、或 id=<UUID>、或裸 UUID（默认网盘根）",
+    )
     d_ls.add_argument("--json", action="store_true")
     d_up = dsub.add_parser("upload", help="上传本机文件到网盘某目录")
     d_up.add_argument("paths", nargs="+", metavar="PATH")
-    d_up.add_argument("--parent", dest="parent_id", default=None, metavar="ID", help="目标父文件夹 ID（默认网盘根）")
+    d_up.add_argument(
+        "--parent",
+        dest="parent_id",
+        default=None,
+        metavar="REF",
+        help="目标目录：同 ls --parent（默认网盘根）",
+    )
     d_up.add_argument("--json", action="store_true")
     d_dl = dsub.add_parser("download", help="从网盘下载文件到本机")
-    d_dl.add_argument("file_id", metavar="FILE_ID")
+    d_dl.add_argument(
+        "file_id",
+        metavar="FILE",
+        help="文件：网页路径 目录/文件名、或 id=<UUID>、或裸 UUID",
+    )
     d_dl.add_argument("-o", "--output", dest="output", default=None, help="本地保存路径")
     d_dl.add_argument("--json", action="store_true")
     return parser
