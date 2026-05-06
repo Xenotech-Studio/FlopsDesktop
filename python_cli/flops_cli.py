@@ -448,6 +448,22 @@ def _drive_format_bytes(raw: Any) -> str:
     return f"{s} {units[i]}"
 
 
+_DRIVE_LS_ROW_INDENT = "  "
+
+
+def _drive_ls_current_dir_line(resp: Dict[str, Any]) -> str:
+    """ls 人类可读时首行：当前目录（路径或回退 id）。"""
+    pp = resp.get("parent_path")
+    pid = resp.get("parent_id")
+    if pp is not None:
+        if pp == "":
+            return "📂 当前目录: /（网盘根）"
+        return f"📂 当前目录: {pp}"
+    if pid:
+        return f"📂 当前目录 parent_id: {pid}"
+    return "📂 当前目录: (未知)"
+
+
 def _extract_core_version_for_display(data: Dict[str, Any]) -> str:
     """从 runtime/info 类响应中解析 Core 版本（新字段 core_version 与旧版可能使用的别名）。"""
     if not isinstance(data, dict):
@@ -1166,6 +1182,7 @@ def run_drive(args: argparse.Namespace) -> int:
             if getattr(args, "json", False):
                 print_json(resp)
             else:
+                print(_drive_ls_current_dir_line(resp))
                 for f in resp.get("files") or []:
                     if not isinstance(f, dict):
                         continue
@@ -1174,16 +1191,8 @@ def run_drive(args: argparse.Namespace) -> int:
                     name = f.get("name", "")
                     fid = f.get("id", "")
                     size_s = "—" if t == "folder" else _drive_format_bytes(f.get("size", 0))
-                    print(f"{icon}\t{name}\t{fid}\t{size_s}")
-                pid = resp.get("parent_id")
-                pp = resp.get("parent_path")
-                if pp is not None:
-                    if pp == "":
-                        print("📂 当前目录: /（网盘根）", file=sys.stderr)
-                    else:
-                        print(f"📂 当前目录: {pp}", file=sys.stderr)
-                elif pid:
-                    print(f"📂 当前目录 parent_id: {pid}", file=sys.stderr)
+                    # 左侧整体缩进；图标与文件名紧挨，再 tab 分隔 id / 大小
+                    print(f"{_DRIVE_LS_ROW_INDENT}{icon}{name}\t{fid}\t{size_s}")
             return 0
         if args.drive_cmd == "upload":
             resp_any = _request(
