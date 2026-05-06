@@ -426,6 +426,28 @@ def print_json_value(payload: Any) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
+def _drive_format_bytes(raw: Any) -> str:
+    """用于 ls 列表的文件大小（文件夹显示为 —）。"""
+    try:
+        b = int(raw)
+    except (TypeError, ValueError):
+        return "—"
+    if b < 0:
+        return "—"
+    if b == 0:
+        return "0 B"
+    units = ("B", "KB", "MB", "GB", "TB")
+    x = float(b)
+    i = 0
+    while x >= 1024.0 and i < len(units) - 1:
+        x /= 1024.0
+        i += 1
+    if i == 0:
+        return f"{int(x)} B"
+    s = f"{x:.2f}".rstrip("0").rstrip(".")
+    return f"{s} {units[i]}"
+
+
 def _extract_core_version_for_display(data: Dict[str, Any]) -> str:
     """从 runtime/info 类响应中解析 Core 版本（新字段 core_version 与旧版可能使用的别名）。"""
     if not isinstance(data, dict):
@@ -1148,11 +1170,14 @@ def run_drive(args: argparse.Namespace) -> int:
                     if not isinstance(f, dict):
                         continue
                     t = f.get("type", "?")
-                    mark = "d" if t == "folder" else "f"
-                    print(f"{mark}\t{f.get('name', '')}\t{f.get('id', '')}\t{f.get('size', 0)}")
+                    icon = "📁" if t == "folder" else "📄"
+                    name = f.get("name", "")
+                    fid = f.get("id", "")
+                    size_s = "—" if t == "folder" else _drive_format_bytes(f.get("size", 0))
+                    print(f"{icon}\t{name}\t{fid}\t{size_s}")
                 pid = resp.get("parent_id")
                 if pid:
-                    print(f"# parent_id={pid}", file=sys.stderr)
+                    print(f"📂 当前目录 parent_id: {pid}", file=sys.stderr)
             return 0
         if args.drive_cmd == "upload":
             resp_any = _request(
@@ -1180,7 +1205,7 @@ def run_drive(args: argparse.Namespace) -> int:
                         name = str(file_obj.get("name") or "")
                     if not name and i < len(paths):
                         name = paths[i]
-                    print(f"OK\t{name}\t{r.get('message', '')}")
+                    print(f"✅  {name}\t{r.get('message', '')}")
             return 0
         if args.drive_cmd == "download":
             resp_any = _request(
