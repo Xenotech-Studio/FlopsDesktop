@@ -1374,6 +1374,61 @@ class RuntimeService:
             out["core_version"] = core_version
         return out
 
+    def flowdrive_ls(self, parent_id: Optional[str] = None) -> Dict[str, Any]:
+        """列网盘目录：Core → Flops /api/drive/ls → flowdriveserver（与 Agent 工具同源）。"""
+        from ..http import request_json
+
+        session = self._load_session_or_raise()
+        q: Optional[Dict[str, str]] = None
+        if parent_id and str(parent_id).strip():
+            q = {"parent_id": str(parent_id).strip()}
+        raw = request_json(
+            method="GET",
+            base_url=session.server_base_url,
+            path="/api/drive/ls",
+            token=session.access_token,
+            query=q,
+        )
+        if not isinstance(raw, dict):
+            raise RuntimeErrorResponse(502, "unexpected drive ls response")
+        files = raw.get("files")
+        if not isinstance(files, list):
+            raise RuntimeErrorResponse(502, "unexpected drive ls files")
+        return {"ok": True, "parent_id": raw.get("parent_id"), "files": files}
+
+    def flowdrive_upload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """本机文件上传网盘：直连 flowdriveserver（与本地工具将共用的 flowdrive_api）。"""
+        from ..flowdrive_api import flowdrive_upload_file
+
+        session = self._load_session_or_raise()
+        paths = payload.get("paths")
+        if not isinstance(paths, list) or not paths:
+            raise RuntimeErrorResponse(400, "paths (non-empty list) is required")
+        raw_parent = payload.get("parent_id")
+        if raw_parent is not None:
+            p = str(raw_parent).strip()
+            parent_id = p or None
+        else:
+            parent_id = None
+        results: List[Dict[str, Any]] = []
+        for p in paths:
+            results.append(flowdrive_upload_file(session, str(p), parent_id))
+        return {"ok": True, "results": results}
+
+    def flowdrive_download(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """网盘文件下载到本机：直连 flowdriveserver / COS（与本地工具共用 flowdrive_api）。"""
+        from ..flowdrive_api import flowdrive_download_to_path
+
+        session = self._load_session_or_raise()
+        file_id = str(payload.get("file_id") or "").strip()
+        if not file_id:
+            raise RuntimeErrorResponse(400, "file_id is required")
+        output_path = payload.get("output_path")
+        if output_path is not None:
+            o = str(output_path).strip()
+            output_path = o or None
+        return flowdrive_download_to_path(session, file_id, output_path)
+
     def set_executor_offline(self) -> Dict[str, Any]:
         session = self.store.load()
         if not session:

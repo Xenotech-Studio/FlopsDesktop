@@ -1128,6 +1128,81 @@ def run_chat(args: argparse.Namespace) -> int:
         return 1
 
 
+def run_drive(args: argparse.Namespace) -> int:
+    """网盘：ls 走 Core→Flops→drive；upload/download 在 Core 内直连 drive（与本地工具同源）。"""
+    ensure_runtime()
+    try:
+        if args.drive_cmd == "ls":
+            q: Optional[Dict[str, str]] = None
+            if getattr(args, "parent_id", None):
+                q = {"parent_id": args.parent_id}
+            resp_any = _request_get("/core/drive/ls", query=q, timeout=120)
+            if not isinstance(resp_any, dict):
+                print_json_value(resp_any)
+                return 0
+            resp = resp_any
+            if getattr(args, "json", False):
+                print_json(resp)
+            else:
+                for f in resp.get("files") or []:
+                    if not isinstance(f, dict):
+                        continue
+                    t = f.get("type", "?")
+                    mark = "d" if t == "folder" else "f"
+                    print(f"{mark}\t{f.get('name', '')}\t{f.get('id', '')}\t{f.get('size', 0)}")
+                pid = resp.get("parent_id")
+                if pid:
+                    print(f"# parent_id={pid}", file=sys.stderr)
+            return 0
+        if args.drive_cmd == "upload":
+            resp_any = _request(
+                "/core/drive/upload",
+                method="POST",
+                payload={"paths": list(args.paths), "parent_id": getattr(args, "parent_id", None)},
+                timeout=7200,
+            )
+            if not isinstance(resp_any, dict):
+                print_json_value(resp_any)
+                return 0
+            resp = resp_any
+            if getattr(args, "json", False):
+                print_json(resp)
+            else:
+                results = resp.get("results") or []
+                paths = list(args.paths)
+                for i, r in enumerate(results):
+                    if not isinstance(r, dict):
+                        print(str(r))
+                        continue
+                    file_obj = r.get("file")
+                    name = ""
+                    if isinstance(file_obj, dict):
+                        name = str(file_obj.get("name") or "")
+                    if not name and i < len(paths):
+                        name = paths[i]
+                    print(f"OK\t{name}\t{r.get('message', '')}")
+            return 0
+        if args.drive_cmd == "download":
+            resp_any = _request(
+                "/core/drive/download",
+                method="POST",
+                payload={"file_id": args.file_id, "output_path": getattr(args, "output", None)},
+                timeout=7200,
+            )
+            if not isinstance(resp_any, dict):
+                print_json_value(resp_any)
+                return 0
+            resp = resp_any
+            if getattr(args, "json", False):
+                print_json(resp)
+            else:
+                print(resp.get("path", ""))
+            return 0
+    except urllib.error.HTTPError as exc:
+        print(exc.read().decode("utf-8"), file=sys.stderr)
+        return 1
+    return 1
+
 
 def _repl_clear_tty_line_start() -> None:
     """清当前行（从列 0 起整行擦除），便于覆盖 Responding 占位。"""
@@ -2138,6 +2213,20 @@ def build_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
     chat.add_argument("--message", required=True)
     chat.add_argument("--conversation-id")
     chat.add_argument("--json", action="store_true")
+
+    drive = sub.add_parser("drive", help="FlowDrive：ls 经 Flops 代理；upload/download 由 Core 直连 drive")
+    dsub = drive.add_subparsers(dest="drive_cmd", required=True)
+    d_ls = dsub.add_parser("ls", help="列出目录（默认网盘根）")
+    d_ls.add_argument("--parent", dest="parent_id", default=None, metavar="ID", help="父文件夹 ID")
+    d_ls.add_argument("--json", action="store_true")
+    d_up = dsub.add_parser("upload", help="上传本机文件到网盘某目录")
+    d_up.add_argument("paths", nargs="+", metavar="PATH")
+    d_up.add_argument("--parent", dest="parent_id", default=None, metavar="ID", help="目标父文件夹 ID（默认网盘根）")
+    d_up.add_argument("--json", action="store_true")
+    d_dl = dsub.add_parser("download", help="从网盘下载文件到本机")
+    d_dl.add_argument("file_id", metavar="FILE_ID")
+    d_dl.add_argument("-o", "--output", dest="output", default=None, help="本地保存路径")
+    d_dl.add_argument("--json", action="store_true")
     return parser
 
 
@@ -2158,6 +2247,8 @@ def dispatch(args: argparse.Namespace) -> int:
         return run_allowlist(args)
     if args.command == "chat":
         return run_chat(args)
+    if args.command == "drive":
+        return run_drive(args)
     return 1
 
 

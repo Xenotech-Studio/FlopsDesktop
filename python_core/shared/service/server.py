@@ -111,6 +111,12 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                 if path == "/core/runtime/info":
                     _json_response(self, 200, service.runtime_info())
                     return
+                if path == "/core/drive/ls":
+                    qs = urllib.parse.parse_qs(parsed_url.query or "")
+                    raw_parent = (qs.get("parent_id") or [""])[0].strip()
+                    parent = raw_parent or None
+                    _json_response(self, 200, service.flowdrive_ls(parent))
+                    return
                 if path == "/core/executor/config":
                     _json_response(self, 200, service.get_executor_config())
                     return
@@ -333,6 +339,12 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                     return
                 if path == "/core/user/layout-preferences":
                     _json_response(self, 200, service.set_layout_preferences(payload))
+                    return
+                if path == "/core/drive/upload":
+                    _json_response(self, 200, service.flowdrive_upload(payload))
+                    return
+                if path == "/core/drive/download":
+                    _json_response(self, 200, service.flowdrive_download(payload))
                     return
                 if path == "/core/skill-registry/install-to-executor":
                     _json_response(self, 200, service.proxy_skill_registry_install(payload))
