@@ -107,6 +107,63 @@ CLI 会通过 **PyInstaller** 打成独立目录（例如 `flops-cli/`，内含 
 
 ---
 
+## 网盘（`drive`）
+
+列出、上传、下载 **FlowDrive** 网盘内容。**需已登录**（`login` 或交互里按提示登录），且本机 **Core 正常运行**（默认同端口 `18300`）。
+
+- **`drive ls`**：列表经 **Core → Flops 代理** 访问网盘元数据接口（与网页列表同源）。
+- **`drive upload` / `drive download`**：由 **Core 直连网盘存储域名**传文件，不经 Flops 转发文件流。
+
+从源码目录开发时，子命令前多写一层 `--`，例如 **`yarn cli -- drive ls`**；已安装 `flops` 时直接 **`flops drive ls`**。
+
+### 目录 / 文件怎么写（`--parent` 与下载目标）
+
+与网页地址栏「从网盘根起的路径」一致（模块说明见 `python_core/shared/flowdrive_paths.py`）：
+
+| 写法 | 含义 |
+|------|------|
+| **省略** `--parent` | 网盘根目录（你账号下自动创建的「drive」根之下用户可见区域，与 CLI 打印的「当前目录」一致）。 |
+| **`文件夹/子文件夹`** | 从根起用 `/` 分隔，按**文件夹名**逐级解析；**不区分大小写**（路径不要以单独的 `/` 开头）。 |
+| **`id=<UUID>`** 或 **裸 UUID** | 直接使用该文件夹或文件的 ID（与网页只用 ID 打开等价）。 |
+
+下载命令里的 **`FILE`**：可以是 **`id=<uuid>`**、**裸 UUID**，或 **`资料/报告.pdf`** 这类「根相对路径」（**最后一段是文件名**）。
+
+### 常用示例
+
+```bash
+# 列出当前网盘根下内容（人类可读表格）
+flops drive ls
+
+# 列出某子目录（路径含空格时请加引号）
+flops drive ls --parent "公司资料/周报"
+
+# 使用文件夹 id
+flops drive ls --parent id=a1b2c3d4-e5f6-7890-abcd-ef1234567890
+
+# 原始 JSON（含 parent_id、每条文件的 id / name / size 等）
+flops drive ls --json
+
+# 上传一个或多个本地文件到网盘根
+flops drive upload ./笔记.txt ./图.png
+
+# 上传到指定目录
+flops drive upload ./笔记.txt --parent "共享/项目A"
+
+# 按文件 id 下载到指定本地路径
+flops drive download f76c4e6c-3d24-4c56-b34d-b7a08789499e -o /tmp/论文.pdf
+
+# 按「目录路径 + 文件名」下载（从网盘根解析）
+flops drive download "资料/论文.pdf" -o /tmp/论文.pdf
+```
+
+上传/下载结果也可加 **`--json`**，便于脚本解析。
+
+### 与交互模式的关系
+
+网盘子命令是 **外壳一次性执行**用的；交互 REPL 里如需同等能力，可用 **`/core drive ls`**（及带 `--parent` 等参数），与上面 `flops drive …` 等价。
+
+---
+
 ## 故障排查
 
 - **Core 起不来 / 一直连不上 18300**：确认无其它程序占用该端口；若曾用旧版 Flops Desktop 或其它 runtime，先结束对应进程再重试。开发时可用 `yarn cli` 确保拉起的是本仓库 `runtime.py`。
