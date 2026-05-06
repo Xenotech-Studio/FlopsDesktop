@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import re
 import urllib.parse
-from typing import List, Optional
+from typing import List, Optional, Set
 
 from .config import RuntimeErrorResponse
-from .flowdrive_api import drive_list_children, ensure_drive_root
+from .flowdrive_api import drive_get_item, drive_list_children, ensure_drive_root
 from .storage import Session
 
 _UUID_RE = re.compile(
@@ -118,3 +118,31 @@ def resolve_file_ref(session: Session, ref: str) -> str:
     if explicit:
         return explicit
     return resolve_path_to_file_id(session, s)
+
+
+def folder_id_to_display_path(session: Session, folder_id: str) -> Optional[str]:
+    """网盘根→该文件夹的相对路径（网页 `*` 段）；根目录返回 ''；无法解析（环、断链）返回 None。"""
+    root = ensure_drive_root(session)
+    fid = str(folder_id).strip()
+    if fid == root:
+        return ""
+    segments: List[str] = []
+    current: Optional[str] = fid
+    visited: Set[str] = set()
+    while current and current != root:
+        if current in visited:
+            return None
+        visited.add(current)
+        try:
+            meta = drive_get_item(session, current)
+        except RuntimeErrorResponse:
+            return None
+        if meta.get("type") != "folder":
+            return None
+        segments.append(str(meta.get("name") or "?"))
+        pid = meta.get("parentId")
+        current = str(pid).strip() if pid else None
+    if current != root:
+        return None
+    segments.reverse()
+    return "/".join(segments)

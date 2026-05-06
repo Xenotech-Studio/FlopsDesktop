@@ -1176,7 +1176,13 @@ def run_drive(args: argparse.Namespace) -> int:
                     size_s = "—" if t == "folder" else _drive_format_bytes(f.get("size", 0))
                     print(f"{icon}\t{name}\t{fid}\t{size_s}")
                 pid = resp.get("parent_id")
-                if pid:
+                pp = resp.get("parent_path")
+                if pp is not None:
+                    if pp == "":
+                        print("📂 当前目录: /（网盘根）", file=sys.stderr)
+                    else:
+                        print(f"📂 当前目录: {pp}", file=sys.stderr)
+                elif pid:
                     print(f"📂 当前目录 parent_id: {pid}", file=sys.stderr)
             return 0
         if args.drive_cmd == "upload":

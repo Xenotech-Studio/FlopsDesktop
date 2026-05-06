@@ -1376,7 +1376,7 @@ class RuntimeService:
 
     def flowdrive_ls(self, parent_id: Optional[str] = None) -> Dict[str, Any]:
         """列网盘目录：Core → Flops /api/drive/ls（parent 可先解析路径/id，与网页一致）。"""
-        from ..flowdrive_paths import resolve_drive_folder_ref
+        from ..flowdrive_paths import folder_id_to_display_path, resolve_drive_folder_ref
         from ..http import request_json
 
         session = self._load_session_or_raise()
@@ -1393,7 +1393,16 @@ class RuntimeService:
         files = raw.get("files")
         if not isinstance(files, list):
             raise RuntimeErrorResponse(502, "unexpected drive ls files")
-        return {"ok": True, "parent_id": raw.get("parent_id"), "files": files}
+        parent_id_val = raw.get("parent_id")
+        parent_path: Optional[str] = None
+        if parent_id_val is not None:
+            parent_path = folder_id_to_display_path(session, str(parent_id_val))
+        return {
+            "ok": True,
+            "parent_id": parent_id_val,
+            "parent_path": parent_path,
+            "files": files,
+        }
 
     def flowdrive_upload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """本机文件上传网盘：直连 flowdriveserver（与本地工具将共用的 flowdrive_api）。"""

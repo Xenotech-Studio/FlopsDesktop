@@ -47,6 +47,21 @@ def ensure_drive_root(session: Session) -> str:
     return str(rid)
 
 
+def drive_get_item(session: Session, item_id: str) -> Dict[str, Any]:
+    """GET /files/{id} 元数据（文件或文件夹）。"""
+    base = drive_api_base()
+    fid = urllib.parse.quote(str(item_id).strip(), safe="")
+    meta = request_json(
+        method="GET",
+        base_url=base,
+        path=f"/files/{fid}",
+        token=session.access_token,
+    )
+    if not isinstance(meta, dict):
+        raise RuntimeErrorResponse(502, "unexpected /files/{id} response")
+    return meta
+
+
 def drive_list_children(session: Session, parent_folder_id: str) -> List[Dict[str, Any]]:
     """列出指定父文件夹下的条目（直连 drive /files，与网页按名解析路径共用）。"""
     base = drive_api_base()
@@ -172,16 +187,7 @@ def flowdrive_download_to_path(
     timeout_sec: int = 7200,
     chunk: int = 256 * 1024,
 ) -> Dict[str, Any]:
-    base = drive_api_base()
-    fid = urllib.parse.quote(str(file_id).strip(), safe="")
-    meta = request_json(
-        method="GET",
-        base_url=base,
-        path=f"/files/{fid}",
-        token=session.access_token,
-    )
-    if not isinstance(meta, dict):
-        raise RuntimeErrorResponse(502, "unexpected file metadata response")
+    meta = drive_get_item(session, file_id)
     if meta.get("type") == "folder":
         raise RuntimeErrorResponse(400, "cannot download a folder")
     url = meta.get("url")
