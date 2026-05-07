@@ -1598,7 +1598,7 @@ IDE 占用快捷键时可用指令 `/agent`。
   /core status json  同上接口的完整 JSON（脚本用）
   /core restart    杀掉监听 core 端口的进程并重新拉起（不经过 core API）
   /core stop       仅结束监听 core 端口的进程，不自动拉起（便于改用手动 python runtime.py）
-  /core help       显示 flops 子命令帮助
+  /core help       显示 flops 子命令帮助（网盘说明见 flops drive --help）
 Executer 指令：行首 `/executer …`（兼容 `/executor …`）：
   /executer config.allow_paths_outside_workspace get
   /executer config.allow_paths_outside_workspace set true|false
@@ -2219,11 +2219,31 @@ def run_core_slash_line(
 
 
 def build_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
-    kwargs: dict[str, Any] = {"description": "Flops CLI (core-backed)"}
+    kwargs: dict[str, Any] = {
+        "description": (
+            "Flops 命令行：只与本机 Core 通信（默认 http://127.0.0.1:18300），"
+            "大流量网盘读写不经 Flops Web 转发。\n"
+            "不带参数启动进入交互对话；带子命令则为一次性执行（login / session / drive …）。"
+        ),
+        "formatter_class": argparse.RawDescriptionHelpFormatter,
+        "epilog": (
+            "常用示例：\n"
+            "  %(prog)s login --user-id <id> --password <pwd>\n"
+            "  %(prog)s session\n"
+            "  %(prog)s chat --message \"你好\"\n"
+            "  %(prog)s drive ls\n"
+            "  %(prog)s drive download REF -o /path/to/file   # REF 形态见 %(prog)s drive --help\n"
+            "\n"
+            "子命令详解：%(prog)s <子命令> --help\n"
+            "网盘专题：%(prog)s drive --help 与 %(prog)s drive download --help\n"
+            "交互内建说明：启动时不带参数，输入 /help 或 /core help\n"
+            "维护文档：python_cli/README.md、仓库 docs/core-api.md"
+        ),
+    }
     if sys.version_info >= (3, 9):
         kwargs["exit_on_error"] = exit_on_error
     parser = argparse.ArgumentParser(**kwargs)
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=True, title="子命令", metavar="<命令>")
 
     login = sub.add_parser("login", help="Login via python core")
     login.add_argument("--user-id", required=True)
@@ -2254,8 +2274,36 @@ def build_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
     chat.add_argument("--conversation-id")
     chat.add_argument("--json", action="store_true")
 
-    drive = sub.add_parser("drive", help="FlowDrive：ls 经 Flops 代理；upload/download 由 Core 直连 drive")
-    dsub = drive.add_subparsers(dest="drive_cmd", required=True)
+    drive_epilog = (
+        "子命令概览：\n"
+        "  ls       列出目录（默认网盘根）。--parent 为文件夹路径，或 id=<UUID>/裸 UUID。\n"
+        "  upload   上传本地文件；--parent 目标目录，规则同 ls。\n"
+        "  download 下载到本机。REF 支持多种形式（完整参数说明见 %(prog)s download --help）：\n"
+        "           · 自身网盘路径：公司资料/a.pdf（前导 / 可选；含空格请加引号）\n"
+        "           · drive://<用户ID|~>/路径   （~ 表示自己；必须显式用户段）\n"
+        "           · id=<UUID>（整串无斜杠；裸 UUID 不再作为 ID）\n"
+        "           · https://drive.xenotech.studio/<用户>/路径\n"
+        "           · https://*.myqcloud.com/... 腾讯云 COS 直链（可不登录）\n"
+        "\n"
+        "说明：ls / upload / 下载「自身网盘路径」需已登录；他人公开路径按服务端 publicShare；"
+        "COS 直链下载可不依赖登录。\n"
+    )
+    drive = sub.add_parser(
+        "drive",
+        help="FlowDrive 网盘：ls 经代理；upload/download 由 Core 直连存储",
+        description=(
+            "FlowDrive 网盘。列表元数据经 Core→Flops 代理；"
+            "上传与下载正文由 Core 直连网盘 API / COS。"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=drive_epilog,
+    )
+    dsub = drive.add_subparsers(
+        dest="drive_cmd",
+        required=True,
+        title="drive 子命令",
+        metavar="<ls|upload|download>",
+    )
     d_ls = dsub.add_parser("ls", help="列出目录（默认网盘根）")
     d_ls.add_argument(
         "--parent",
