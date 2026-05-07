@@ -1229,10 +1229,14 @@ def run_drive(args: argparse.Namespace) -> int:
                     print(f"✅  {name}\t{r.get('message', '')}")
             return 0
         if args.drive_cmd == "configure":
+            if getattr(args, "shared", False):
+                public_share = True
+            else:
+                public_share = getattr(args, "share_switch", "") == "on"
             resp_any = _request(
                 "/core/drive/share",
                 method="POST",
-                payload={"ref": args.ref, "public_share": bool(args.public_share)},
+                payload={"ref": args.ref, "public_share": public_share},
                 timeout=120,
             )
             if not isinstance(resp_any, dict):
@@ -2306,7 +2310,7 @@ def build_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
         "子命令概览：\n"
         "  ls       列出目录（默认网盘根）。--parent 为文件夹路径，或 id=<UUID>/裸 UUID。\n"
         "  upload    上传本地文件；--parent 目标目录；--share 上传后即为公开分享。\n"
-        "  configure 对已存在文件/文件夹设置公开分享：REF + --share|--no-share。\n"
+        "  configure 对已存在文件/文件夹设置公开分享：REF + --shared 或 --share [on|off]（默认 on）。\n"
         "  download 下载到本机。REF 支持多种形式（完整参数说明见 %(prog)s download --help）：\n"
         "           · 自身网盘路径：公司资料/a.pdf（前导 / 可选；含空格请加引号）\n"
         "           · drive://<用户ID|~>/路径   （~ 表示自己；必须显式用户段）\n"
@@ -2364,8 +2368,20 @@ def build_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
         help="目标：网盘路径（最后一段为文件名）或 id=<UUID> / 裸 UUID",
     )
     _cf = d_cf.add_mutually_exclusive_group(required=True)
-    _cf.add_argument("--share", action="store_const", const=True, dest="public_share", help="打开公开分享")
-    _cf.add_argument("--no-share", action="store_const", const=False, dest="public_share", help="关闭公开分享")
+    _cf.add_argument(
+        "--shared",
+        action="store_true",
+        help="打开公开分享（等同 --share 或 --share on）",
+    )
+    _cf.add_argument(
+        "--share",
+        nargs="?",
+        const="on",
+        choices=["on", "off"],
+        dest="share_switch",
+        metavar="on|off",
+        help="公开分享：on 或不写参数为打开，off 为关闭",
+    )
     d_cf.add_argument("--json", action="store_true")
     d_dl = dsub.add_parser("download", help="从网盘下载文件到本机")
     d_dl.add_argument(

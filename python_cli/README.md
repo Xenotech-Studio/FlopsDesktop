@@ -113,7 +113,7 @@ CLI 会通过 **PyInstaller** 打成独立目录（例如 `flops-cli/`，内含 
 
 - **`drive ls`**：列表经 **Core → Flops 代理** 访问网盘元数据接口（与网页列表同源）。
 - **`drive upload` / `drive download`**：由 **Core 直连网盘存储域名**传文件，不经 Flops 转发文件流。
-- **`drive configure`**：对已存在文件或文件夹设置是否公开分享（`--share` / `--no-share`），需登录。
+- **`drive configure`**：对已存在文件或文件夹设置是否公开分享（`--shared` 或 `--share on` / `--share off`），需登录。
 
 从源码目录开发时，子命令前多写一层 `--`，例如 **`yarn cli -- drive ls`**；已安装 `flops` 时直接 **`flops drive ls`**。
 
@@ -171,10 +171,12 @@ flops drive upload ./笔记.txt ./图.png
 flops drive upload ./对外材料.pdf --parent "共享/外发" --share
 
 # 对已存在的文件关闭公开分享
-flops drive configure "共享/外发/对外材料.pdf" --no-share
+flops drive configure "共享/外发/对外材料.pdf" --share off
 
-# 按 id 打开公开分享
+# 按 id 打开公开分享（以下三种等价）
 flops drive configure id=a1b2c3d4-e5f6-7890-abcd-ef1234567890 --share
+flops drive configure id=a1b2c3d4-e5f6-7890-abcd-ef1234567890 --share on
+flops drive configure id=a1b2c3d4-e5f6-7890-abcd-ef1234567890 --shared
 
 # === 下载（download）：五种 ref 形态 ===
 
