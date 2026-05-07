@@ -1195,10 +1195,16 @@ def run_drive(args: argparse.Namespace) -> int:
                     print(f"{_DRIVE_LS_ROW_INDENT}{icon}{name}\t{fid}\t{size_s}")
             return 0
         if args.drive_cmd == "upload":
+            payload: Dict[str, Any] = {
+                "paths": list(args.paths),
+                "parent_id": getattr(args, "parent_id", None),
+            }
+            if getattr(args, "share", False):
+                payload["public_share"] = True
             resp_any = _request(
                 "/core/drive/upload",
                 method="POST",
-                payload={"paths": list(args.paths), "parent_id": getattr(args, "parent_id", None)},
+                payload=payload,
                 timeout=7200,
             )
             if not isinstance(resp_any, dict):
@@ -1221,6 +1227,28 @@ def run_drive(args: argparse.Namespace) -> int:
                     if not name and i < len(paths):
                         name = paths[i]
                     print(f"✅  {name}\t{r.get('message', '')}")
+            return 0
+        if args.drive_cmd == "configure":
+            resp_any = _request(
+                "/core/drive/share",
+                method="POST",
+                payload={"ref": args.ref, "public_share": bool(args.public_share)},
+                timeout=120,
+            )
+            if not isinstance(resp_any, dict):
+                print_json_value(resp_any)
+                return 0
+            resp = resp_any
+            if getattr(args, "json", False):
+                print_json(resp)
+            else:
+                f = resp.get("file") if isinstance(resp, dict) else None
+                if isinstance(f, dict):
+                    name = str(f.get("name") or "")
+                    ps = f.get("publicShare")
+                    print(f"✅  {name}\t公开分享: {ps}")
+                else:
+                    print(str(resp.get("message", resp)))
             return 0
         if args.drive_cmd == "download":
             resp_any = _request(
@@ -2277,7 +2305,8 @@ def build_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
     drive_epilog = (
         "子命令概览：\n"
         "  ls       列出目录（默认网盘根）。--parent 为文件夹路径，或 id=<UUID>/裸 UUID。\n"
-        "  upload   上传本地文件；--parent 目标目录，规则同 ls。\n"
+        "  upload    上传本地文件；--parent 目标目录；--share 上传后即为公开分享。\n"
+        "  configure 对已存在文件/文件夹设置公开分享：REF + --share|--no-share。\n"
         "  download 下载到本机。REF 支持多种形式（完整参数说明见 %(prog)s download --help）：\n"
         "           · 自身网盘路径：公司资料/a.pdf（前导 / 可选；含空格请加引号）\n"
         "           · drive://<用户ID|~>/路径   （~ 表示自己；必须显式用户段）\n"
@@ -2285,7 +2314,7 @@ def build_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
         "           · https://drive.xenotech.studio/<用户>/路径\n"
         "           · https://*.myqcloud.com/... 腾讯云 COS 直链（可不登录）\n"
         "\n"
-        "说明：ls / upload / 下载「自身网盘路径」需已登录；他人公开路径按服务端 publicShare；"
+        "说明：ls / upload / configure / 下载「自身网盘路径」需已登录；他人公开路径按服务端 publicShare；"
         "COS 直链下载可不依赖登录。\n"
     )
     drive = sub.add_parser(
@@ -2302,7 +2331,7 @@ def build_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
         dest="drive_cmd",
         required=True,
         title="drive 子命令",
-        metavar="<ls|upload|download>",
+        metavar="<ls|upload|configure|download>",
     )
     d_ls = dsub.add_parser("ls", help="列出目录（默认网盘根）")
     d_ls.add_argument(
@@ -2322,7 +2351,22 @@ def build_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
         metavar="REF",
         help="目标目录：同 ls --parent（默认网盘根）",
     )
+    d_up.add_argument(
+        "--share",
+        action="store_true",
+        help="上传成功后标记为公开分享（同一批文件均生效）",
+    )
     d_up.add_argument("--json", action="store_true")
+    d_cf = dsub.add_parser("configure", help="调整已存在文件/文件夹的公开分享等选项")
+    d_cf.add_argument(
+        "ref",
+        metavar="REF",
+        help="目标：网盘路径（最后一段为文件名）或 id=<UUID> / 裸 UUID",
+    )
+    _cf = d_cf.add_mutually_exclusive_group(required=True)
+    _cf.add_argument("--share", action="store_const", const=True, dest="public_share", help="打开公开分享")
+    _cf.add_argument("--no-share", action="store_const", const=False, dest="public_share", help="关闭公开分享")
+    d_cf.add_argument("--json", action="store_true")
     d_dl = dsub.add_parser("download", help="从网盘下载文件到本机")
     d_dl.add_argument(
         "ref",

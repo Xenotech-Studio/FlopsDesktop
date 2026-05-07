@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.0.23",
+    "date": "2026-05-08",
+    "changes": [
+      "随包 Core：网盘上传 --share、configure 改分享"
+    ]
+  },
+  {
     "version": "0.0.22",
     "date": "2026-05-07",
     "changes": [

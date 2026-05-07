@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.0.18",
+    "date": "2026-05-08",
+    "changes": [
+      "配套 Core 0.1.20：上传 --share、已传用 configure 改分享"
+    ]
+  },
+  {
     "version": "0.0.17",
     "date": "2026-05-07",
     "changes": [

@@ -88,6 +88,7 @@ def _multipart_form_upload_body(
     file_name: str,
     file_bytes: bytes,
     content_type: str = "application/octet-stream",
+    public_share: bool = False,
 ) -> tuple[str, bytes]:
     boundary = uuid.uuid4().hex
     nl = b"\r\n"
@@ -101,6 +102,8 @@ def _multipart_form_upload_body(
 
     add_field("parentId", parent_id)
     add_field("folder", "")
+    if public_share:
+        add_field("publicShare", "true")
     parts.append(f"--{boundary}".encode("ascii"))
     disp = f'Content-Disposition: form-data; name="file"; filename="{file_name}"'
     parts.append(disp.encode("utf-8"))
@@ -118,6 +121,7 @@ def flowdrive_upload_file(
     local_path: str,
     parent_id: Optional[str],
     *,
+    public_share: bool = False,
     timeout_sec: int = 7200,
 ) -> Dict[str, Any]:
     p = Path(local_path).expanduser()
@@ -143,6 +147,7 @@ def flowdrive_upload_file(
         file_name=safe_name,
         file_bytes=data,
         content_type=ctype,
+        public_share=public_share,
     )
 
     base = drive_api_base()
@@ -231,6 +236,22 @@ def flowdrive_stream_url_to_path(
         raise RuntimeErrorResponse(502, f"download connection failed: {exc}") from exc
 
     return {"ok": True, "path": str(dest.resolve()), "url": str(url)}
+
+
+def flowdrive_set_public_share(session: Session, file_id: str, public_share: bool) -> Dict[str, Any]:
+    """PUT /files/{id}：更新 publicShare（公开分享开关）。"""
+    base = drive_api_base()
+    fid = urllib.parse.quote(str(file_id).strip(), safe="")
+    r = request_json(
+        method="PUT",
+        base_url=base,
+        path=f"/files/{fid}",
+        token=session.access_token,
+        payload={"publicShare": bool(public_share)},
+    )
+    if not isinstance(r, dict):
+        raise RuntimeErrorResponse(502, "unexpected PUT /files/{id} response")
+    return r
 
 
 def flowdrive_public_resolve_path(owner_user_id: str, relative_path: str) -> Dict[str, Any]:

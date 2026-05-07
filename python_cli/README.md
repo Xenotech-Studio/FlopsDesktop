@@ -109,10 +109,11 @@ CLI 会通过 **PyInstaller** 打成独立目录（例如 `flops-cli/`，内含 
 
 ## 网盘（`drive`）
 
-列出、上传、下载 **FlowDrive** 网盘内容。`download` 走广义 ref（含跨用户公开分享、COS 直链）时**可以**不依赖登录态；`ls` / `upload` / 自身网盘下载仍然**需已登录**（`login` 或交互里按提示登录）。本机 **Core 正常运行**（默认同端口 `18300`）。
+列出、上传、下载 **FlowDrive** 网盘内容。`download` 走广义 ref（含跨用户公开分享、COS 直链）时**可以**不依赖登录态；`ls` / `upload` / `configure` / 自身网盘下载仍然**需已登录**（`login` 或交互里按提示登录）。本机 **Core 正常运行**（默认同端口 `18300`）。
 
 - **`drive ls`**：列表经 **Core → Flops 代理** 访问网盘元数据接口（与网页列表同源）。
 - **`drive upload` / `drive download`**：由 **Core 直连网盘存储域名**传文件，不经 Flops 转发文件流。
+- **`drive configure`**：对已存在文件或文件夹设置是否公开分享（`--share` / `--no-share`），需登录。
 
 从源码目录开发时，子命令前多写一层 `--`，例如 **`yarn cli -- drive ls`**；已安装 `flops` 时直接 **`flops drive ls`**。
 
@@ -166,8 +167,14 @@ flops drive ls --json
 # 上传一个或多个本地文件到网盘根
 flops drive upload ./笔记.txt ./图.png
 
-# 上传到指定目录
-flops drive upload ./笔记.txt --parent "共享/项目A"
+# 上传到指定目录，且上传后即公开分享（匿名可读，受服务端 publicShare 规则约束）
+flops drive upload ./对外材料.pdf --parent "共享/外发" --share
+
+# 对已存在的文件关闭公开分享
+flops drive configure "共享/外发/对外材料.pdf" --no-share
+
+# 按 id 打开公开分享
+flops drive configure id=a1b2c3d4-e5f6-7890-abcd-ef1234567890 --share
 
 # === 下载（download）：五种 ref 形态 ===
 

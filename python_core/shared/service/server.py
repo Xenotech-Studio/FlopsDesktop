@@ -343,6 +343,9 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                 if path == "/core/drive/upload":
                     _json_response(self, 200, service.flowdrive_upload(payload))
                     return
+                if path == "/core/drive/share":
+                    _json_response(self, 200, service.flowdrive_set_share(payload))
+                    return
                 if path == "/core/drive/download":
                     _json_response(self, 200, service.flowdrive_download(payload))
                     return

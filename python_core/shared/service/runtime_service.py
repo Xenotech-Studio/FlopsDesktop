@@ -1417,10 +1417,45 @@ class RuntimeService:
         if raw_parent is not None and isinstance(raw_parent, str) and not raw_parent.strip():
             raw_parent = None
         parent_folder_id = resolve_drive_folder_ref(session, raw_parent)
+        raw_ps = payload.get("public_share")
+        if raw_ps is None:
+            raw_ps = payload.get("share")
+
+        def _coerce_public_share(raw: Any) -> bool:
+            if isinstance(raw, bool):
+                return raw
+            if raw is None:
+                return False
+            return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+        public_share = _coerce_public_share(raw_ps)
         results: List[Dict[str, Any]] = []
         for p in paths:
-            results.append(flowdrive_upload_file(session, str(p), parent_folder_id))
+            results.append(
+                flowdrive_upload_file(
+                    session, str(p), parent_folder_id, public_share=public_share
+                )
+            )
         return {"ok": True, "results": results}
+
+    def flowdrive_set_share(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """已上传文件/文件夹：开启或关闭公开分享（PUT /files/{id}）。"""
+        from ..flowdrive_api import flowdrive_set_public_share
+        from ..flowdrive_paths import resolve_file_ref
+
+        session = self._load_session_or_raise()
+        ref = str(payload.get("ref") or payload.get("file_id") or "").strip()
+        if not ref:
+            raise RuntimeErrorResponse(
+                400, "ref is required (path or id=<UUID> / 裸 UUID，同 ls --parent)"
+            )
+        ps = payload.get("public_share")
+        if ps is None:
+            ps = payload.get("publicShare")
+        if not isinstance(ps, bool):
+            raise RuntimeErrorResponse(400, "public_share must be a boolean")
+        fid = resolve_file_ref(session, ref)
+        return flowdrive_set_public_share(session, fid, ps)
 
     def flowdrive_download(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """网盘文件下载到本机：按 ref 形态分流（id / 自身路径 / 跨用户公开路径 / COS 直链）。
