@@ -1226,7 +1226,7 @@ def run_drive(args: argparse.Namespace) -> int:
             resp_any = _request(
                 "/core/drive/download",
                 method="POST",
-                payload={"file_id": args.file_id, "output_path": getattr(args, "output", None)},
+                payload={"ref": args.ref, "output_path": getattr(args, "output", None)},
                 timeout=7200,
             )
             if not isinstance(resp_any, dict):
@@ -2277,9 +2277,13 @@ def build_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
     d_up.add_argument("--json", action="store_true")
     d_dl = dsub.add_parser("download", help="从网盘下载文件到本机")
     d_dl.add_argument(
-        "file_id",
-        metavar="FILE",
-        help="文件：网页路径 目录/文件名、或 id=<UUID>、或裸 UUID",
+        "ref",
+        metavar="REF",
+        help=(
+            "引用：自身路径 [/]公司资料/foo.pdf | drive://<user|~>/<path> | "
+            "id=<UUID>（严格、无斜杠）| https://drive.xenotech.studio/<user>/<path> | "
+            "https://*.myqcloud.com/...（路径含空格/中文请加引号）"
+        ),
     )
     d_dl.add_argument("-o", "--output", dest="output", default=None, help="本地保存路径")
     d_dl.add_argument("--json", action="store_true")

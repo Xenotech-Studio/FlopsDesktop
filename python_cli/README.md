@@ -109,14 +109,14 @@ CLI 会通过 **PyInstaller** 打成独立目录（例如 `flops-cli/`，内含 
 
 ## 网盘（`drive`）
 
-列出、上传、下载 **FlowDrive** 网盘内容。**需已登录**（`login` 或交互里按提示登录），且本机 **Core 正常运行**（默认同端口 `18300`）。
+列出、上传、下载 **FlowDrive** 网盘内容。`download` 走广义 ref（含跨用户公开分享、COS 直链）时**可以**不依赖登录态；`ls` / `upload` / 自身网盘下载仍然**需已登录**（`login` 或交互里按提示登录）。本机 **Core 正常运行**（默认同端口 `18300`）。
 
 - **`drive ls`**：列表经 **Core → Flops 代理** 访问网盘元数据接口（与网页列表同源）。
 - **`drive upload` / `drive download`**：由 **Core 直连网盘存储域名**传文件，不经 Flops 转发文件流。
 
 从源码目录开发时，子命令前多写一层 `--`，例如 **`yarn cli -- drive ls`**；已安装 `flops` 时直接 **`flops drive ls`**。
 
-### 目录 / 文件怎么写（`--parent` 与下载目标）
+### 目录 ref（`drive ls` / `drive upload` 的 `--parent`）
 
 与网页地址栏「从网盘根起的路径」一致（模块说明见 `python_core/shared/flowdrive_paths.py`）：
 
@@ -126,7 +126,27 @@ CLI 会通过 **PyInstaller** 打成独立目录（例如 `flops-cli/`，内含 
 | **`文件夹/子文件夹`** | 从根起用 `/` 分隔，按**文件夹名**逐级解析；**不区分大小写**（路径不要以单独的 `/` 开头）。 |
 | **`id=<UUID>`** 或 **裸 UUID** | 直接使用该文件夹或文件的 ID（与网页只用 ID 打开等价）。 |
 
-下载命令里的 **`FILE`**：可以是 **`id=<uuid>`**、**裸 UUID**，或 **`资料/报告.pdf`** 这类「根相对路径」（**最后一段是文件名**）。
+> `--parent` 兼容裸 UUID，是历史行为。`download REF` 已收紧（见下）。
+
+### 文件 ref（`drive download <REF>`）
+
+下载命令的 `<REF>` 接受**五种形态**，**优先级自上而下**判断：
+
+| 形态 | 示例 | 说明 |
+|------|------|------|
+| 自身网盘路径 | `公司资料/产品手册.pdf`、`/公司资料/产品手册.pdf` | 当前登录用户网盘下，前导 `/` 可有可无；最后一段是文件名（不区分大小写）；含空格/中文请加引号。 |
+| `drive://<userid \| ~>/<path>` | `drive://steven/公司资料/产品手册.pdf`、`drive://~/公司资料/产品手册.pdf` | 显式指定网盘所有者；`~` 表示当前登录用户。**必须**给 userid，`drive://公司资料/...`（缺省 userid）会被拒绝。 |
+| `id=<UUID>` 严格形 | `id=6f9d8a3e-1c2b-4f5a-9abc-1234567890ab` | 整串恰为 `id=` + UUID 且**不含斜杠**。 |
+| 网页 URL | `https://drive.xenotech.studio/<userid>/<path>` | FlowDrive 网页分享/直接访问的 URL；跨用户须命中 `publicShare` 链。 |
+| 腾讯云 COS HTTPS 直链 | `https://flowdrive-12345.cos.ap-shanghai.myqcloud.com/raw/x.bin?sign=...` | 仅限 `*.myqcloud.com`。**这条不需要登录态**。 |
+
+**已经不再支持**（行为变更）：
+- **裸 UUID**（如 `flops drive download 6f9d8a3e-…`）：现在被当作「文件名为该 UUID 的相对路径」，通常 404；要按 ID 下载请用 `id=<UUID>` 显式形式。
+- 其他域名的 `https://` URL（如 `example.com`）：直接拒绝，避免变 wget。
+
+**歧义化解**：仅当整串**恰好**是 `id=<UUID>` 且不含 `/` 时才识别为 ID；像 `id=foo/bar.pdf` 一律按路径解析（保留「文件夹名以 `id=` 开头」的合法用法）。
+
+**用户ID 限制**：FlowDrive 用户ID 必须为 ASCII 英数字 + `_`/`-`（首位非连接符，长度 ≤64），且不可为 `~`。任何不符合的 user 段在 `drive://` / 网页 URL 里会被拒绝。
 
 ### 常用示例
 
@@ -149,11 +169,24 @@ flops drive upload ./笔记.txt ./图.png
 # 上传到指定目录
 flops drive upload ./笔记.txt --parent "共享/项目A"
 
-# 按文件 id 下载到指定本地路径
-flops drive download f76c4e6c-3d24-4c56-b34d-b7a08789499e -o /tmp/论文.pdf
+# === 下载（download）：五种 ref 形态 ===
 
-# 按「目录路径 + 文件名」下载（从网盘根解析）
-flops drive download "资料/论文.pdf" -o /tmp/论文.pdf
+# 自身网盘相对路径（前导 / 可有可无，含中文/空格请加引号）
+flops drive download "公司资料/产品手册.pdf" -o /tmp/手册.pdf
+flops drive download "/公司资料/产品手册.pdf"
+
+# 显式指定用户的 drive:// 路径（~ 表示自己）
+flops drive download "drive://steven/公司资料/产品手册.pdf" -o ~/Downloads/x.pdf
+flops drive download "drive://~/公司资料/产品手册.pdf"
+
+# 严格按 ID（必须 id=<UUID> 形式）
+flops drive download id=6f9d8a3e-1c2b-4f5a-9abc-1234567890ab -o /tmp/论文.pdf
+
+# 网页 URL（自己的或别人公开分享）
+flops drive download "https://drive.xenotech.studio/steven/公司资料/产品手册.pdf"
+
+# 腾讯云 COS HTTPS 直链（无需登录）
+flops drive download "https://flowdrive-12345.cos.ap-shanghai.myqcloud.com/raw/x.bin?sign=..."
 ```
 
 上传/下载结果也可加 **`--json`**，便于脚本解析。
@@ -161,6 +194,10 @@ flops drive download "资料/论文.pdf" -o /tmp/论文.pdf
 ### 与交互模式的关系
 
 网盘子命令是 **外壳一次性执行**用的；交互 REPL 里如需同等能力，可用 **`/core drive ls`**（及带 `--parent` 等参数），与上面 `flops drive …` 等价。
+
+### Agent 工具：`local_flowdrive_download`
+
+云端 Agent 也有等价能力：在 `/tools/flowdrive` 包下注册的 **`local_flowdrive_download`** 工具接受同一组 ref 形态（自身路径、`drive://<user|~>/<path>`、`id=<UUID>`、网页 URL、COS 直链），**下载到执行端本机**（即用户这台 Flops Desktop）。Agent 调用时只需传 `ref`、可选 `output_path`、多机时传 `executor_id`；语义与 CLI `drive download` 一致。需要执行端在线并具备 `executor.files.write`。
 
 ---
 

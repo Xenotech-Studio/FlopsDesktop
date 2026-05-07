@@ -179,30 +179,40 @@ def flowdrive_upload_file(
     return out
 
 
-def flowdrive_download_to_path(
-    session: Session,
-    file_id: str,
+def _filename_from_url(url: str) -> str:
+    """从 URL path 末段（urldecode）猜文件名；空/含非法字符时回退 download.bin。"""
+    parsed = urllib.parse.urlparse(url)
+    path = parsed.path or ""
+    last = path.rsplit("/", 1)[-1] if "/" in path else path
+    name = urllib.parse.unquote(last).strip()
+    if not name or "/" in name or "\r" in name or "\n" in name:
+        return "download.bin"
+    return name
+
+
+def flowdrive_stream_url_to_path(
+    url: str,
     output_path: Optional[str],
     *,
+    suggested_name: Optional[str] = None,
     timeout_sec: int = 7200,
     chunk: int = 256 * 1024,
 ) -> Dict[str, Any]:
-    meta = drive_get_item(session, file_id)
-    if meta.get("type") == "folder":
-        raise RuntimeErrorResponse(400, "cannot download a folder")
-    url = meta.get("url")
-    if not url:
-        raise RuntimeErrorResponse(400, "file has no url (not on COS)")
+    """直接 GET 一个绝对 URL 写入本地（不带认证 header）。
 
-    name = str(meta.get("name") or file_id).strip() or str(file_id)
+    用于：1) 已拿到 COS 预签名 URL 的下载；2) 用户提供的腾讯云 COS 直链。
+    返回 `{"ok": True, "path": <绝对路径>, "url": <原 URL>}`。
+    """
+    if not url or not str(url).strip():
+        raise RuntimeErrorResponse(400, "missing url")
+
+    name = (suggested_name or "").strip() or _filename_from_url(url)
     if output_path and str(output_path).strip():
         dest = Path(str(output_path).strip()).expanduser()
     else:
         dest = Path.cwd() / name
-
     if dest.exists() and dest.is_dir():
         dest = dest / name
-
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     req = urllib.request.Request(str(url), method="GET")
@@ -220,5 +230,52 @@ def flowdrive_download_to_path(
     except urllib.error.URLError as exc:
         raise RuntimeErrorResponse(502, f"download connection failed: {exc}") from exc
 
-    return {"ok": True, "path": str(dest.resolve()), "meta": meta}
+    return {"ok": True, "path": str(dest.resolve()), "url": str(url)}
+
+
+def flowdrive_public_resolve_path(owner_user_id: str, relative_path: str) -> Dict[str, Any]:
+    """匿名解析公开分享下的条目：GET /api/public/drive/resolve-path?ownerUserId&path。
+
+    返回原始响应 `{"kind": "file"|"folder", "item": {...}}`；item 含 `url`（仅 file）。
+    须命中 `publicShare` 链，否则服务端返回 404。
+    """
+    base = drive_api_base()
+    raw = request_json(
+        method="GET",
+        base_url=base,
+        path="/public/drive/resolve-path",
+        token=None,
+        query={"ownerUserId": str(owner_user_id), "path": str(relative_path)},
+    )
+    if not isinstance(raw, dict):
+        raise RuntimeErrorResponse(502, "unexpected /public/drive/resolve-path response")
+    return raw
+
+
+def flowdrive_download_to_path(
+    session: Session,
+    file_id: str,
+    output_path: Optional[str],
+    *,
+    timeout_sec: int = 7200,
+    chunk: int = 256 * 1024,
+) -> Dict[str, Any]:
+    """已认证：按 `file_id` 取元数据 → 用其中的 `url` 流式下载到本地。"""
+    meta = drive_get_item(session, file_id)
+    if meta.get("type") == "folder":
+        raise RuntimeErrorResponse(400, "cannot download a folder")
+    url = meta.get("url")
+    if not url:
+        raise RuntimeErrorResponse(400, "file has no url (not on COS)")
+
+    name = str(meta.get("name") or file_id).strip() or str(file_id)
+    out = flowdrive_stream_url_to_path(
+        str(url),
+        output_path,
+        suggested_name=name,
+        timeout_sec=timeout_sec,
+        chunk=chunk,
+    )
+    out["meta"] = meta
+    return out
 

@@ -1423,20 +1423,78 @@ class RuntimeService:
         return {"ok": True, "results": results}
 
     def flowdrive_download(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """网盘文件下载到本机：直连 flowdriveserver / COS（与本地工具共用 flowdrive_api）。"""
-        from ..flowdrive_api import flowdrive_download_to_path
-        from ..flowdrive_paths import resolve_file_ref
+        """网盘文件下载到本机：按 ref 形态分流（id / 自身路径 / 跨用户公开路径 / COS 直链）。
 
-        session = self._load_session_or_raise()
-        file_ref = str(payload.get("file_id") or "").strip()
-        if not file_ref:
-            raise RuntimeErrorResponse(400, "file_id is required (id=UUID or path/to/file.pdf)")
-        file_id = resolve_file_ref(session, file_ref)
+        - `id=<UUID>` / 自身路径：必须登录，走已认证 API。
+        - 显式跨用户路径（`drive://<user>/<path>` 或 `https://drive.../...`）：
+            若与当前登录用户匹配则走已认证；否则走 `/api/public/drive/resolve-path`。
+        - `https://*.myqcloud.com/...` COS 直链：直接 GET，不需要登录态。
+        """
+        from ..flowdrive_api import (
+            flowdrive_download_to_path,
+            flowdrive_public_resolve_path,
+            flowdrive_stream_url_to_path,
+        )
+        from ..flowdrive_paths import parse_drive_ref, resolve_path_to_file_id
+
+        ref_raw = payload.get("ref")
+        if ref_raw is None or not str(ref_raw).strip():
+            ref_raw = payload.get("file_id")  # 兼容老 CLI / 调用方
+        ref = str(ref_raw or "").strip()
+        if not ref:
+            raise RuntimeErrorResponse(
+                400,
+                "ref is required (id=<UUID> | path/to/file | drive://user/path | https://...)",
+            )
+        parsed = parse_drive_ref(ref)
+
         output_path = payload.get("output_path")
         if output_path is not None:
             o = str(output_path).strip()
             output_path = o or None
-        return flowdrive_download_to_path(session, file_id, output_path)
+
+        kind = parsed.get("kind")
+
+        if kind == "id":
+            session = self._load_session_or_raise()
+            return flowdrive_download_to_path(session, str(parsed["id"]), output_path)
+
+        if kind == "self_path":
+            session = self._load_session_or_raise()
+            file_id = resolve_path_to_file_id(session, "/".join(parsed["segments"]))
+            return flowdrive_download_to_path(session, file_id, output_path)
+
+        if kind == "user_path":
+            target_user = str(parsed["user_id"])
+            segments = list(parsed["segments"])
+            session = self.store.load()
+            # 显式 user_id 与当前登录态相同：走已认证（即便没设公开分享也能下）。
+            if session and target_user == session.user_id:
+                file_id = resolve_path_to_file_id(session, "/".join(segments))
+                return flowdrive_download_to_path(session, file_id, output_path)
+            # 跨用户：走匿名公开 API（须命中 publicShare 链）。
+            rel = "/".join(segments)
+            resolved = flowdrive_public_resolve_path(target_user, rel)
+            r_kind = resolved.get("kind")
+            item = resolved.get("item") or {}
+            if r_kind != "file":
+                raise RuntimeErrorResponse(
+                    400, f"reference does not point to a file (resolved kind={r_kind!r})"
+                )
+            url = item.get("url")
+            if not url:
+                raise RuntimeErrorResponse(400, "file has no url (not on COS)")
+            name = str(item.get("name") or "").strip()
+            out = flowdrive_stream_url_to_path(
+                str(url), output_path, suggested_name=name or None
+            )
+            out["meta"] = item
+            return out
+
+        if kind == "cos_url":
+            return flowdrive_stream_url_to_path(str(parsed["url"]), output_path)
+
+        raise RuntimeErrorResponse(500, f"unhandled drive ref kind: {kind!r}")
 
     def set_executor_offline(self) -> Dict[str, Any]:
         session = self.store.load()
@@ -3075,6 +3133,8 @@ class RuntimeService:
             )
         if tool_name == "local_url_to_workspace_file":
             return self.local_url_to_workspace_file(arguments, meta_sender=meta_sender)
+        if tool_name == "local_flowdrive_download":
+            return self.flowdrive_download(arguments)
         if tool_name == "local_cursor_agent":
             tid = (task or {}).get("task_id") if isinstance(task, dict) else None
             return self.run_cursor_agent(arguments, task_context=task, stream_sender=stream_sender, task_id=tid)
