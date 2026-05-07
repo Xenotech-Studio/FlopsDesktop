@@ -12,8 +12,10 @@ alwaysApply: false
 - 数字（默认值/上限/范围）仅在用户会自己调整时才保留，否则省略；一句话里不要塞两个数字。
 - 内部细节（shell 拼接、输入校验白名单、WS 通道字段、schema 裁剪逻辑、与旧版兼容的回退路径等）留在 git commit description 或 PR 说明里，不进 changelog。
 - 写完 5 秒内快速自检：每条都能像"朋友给朋友解释这个版本更新了什么"那样念出来吗？不能就再砍。
+- **不要和 Flops Web「对打」**：changelog 只描述**本客户端**用户能感知的新增或修复。避免「对齐网页版」「与 Web 一致」等表述；**新增就写新增**，**修好就写修好**，不借其他端来衬托。
 
 反例（禁止）：
+> 聊天引用展示对齐网页版、与 Web 一致（应写「输入区可展示引用与技能胶囊」等**本端事实**）
 > `local_exec_command` conda 包装（非 Windows）：`conda_env`/`conda_prefix` 在 `conda run` 内用 `bash -c` 先展开 `LD_LIBRARY_PATH`（`$CONDA_PREFIX/lib` 与 `$CONDA_PREFIX/lib/python*/site-packages/torch/lib`），再执行原 command，与 `conda activate` 后常见动态库可见性对齐；Flops server.py 旧版执行端回退包装路径同步；server 侧 -p 路径用 `shlex.quote`
 
 较啰嗦（不要）：
@@ -30,6 +32,13 @@ alwaysApply: false
 - ✅ `配套 Core 0.1.15：修复 conda 下 PyTorch CUDA 扩展加载、支持 AI Prime Tech`
 - ✅ `配套 Core 0.1.14：本地命令可在指定 conda / venv 环境执行`
 - ❌ `配套 Core 0.1.15`（光版本号无信息量）
+
+---
+
+## 维护节奏（与发版解耦）
+
+- 只要合并进主干的代码带来**用户可感知**的行为或文案变化，应在**同一批工作**里更新对应 `changelog.json`（可与功能改动同一 PR，或紧随其后的小提交）。**不要**默认留到「快发版了再通读仓库补课」。
+- 发版前的版本号 bump 是对外宣称与 tag 的收口；**变更叙述应已在开发过程中写就**，发版时只做核对与浓缩，而不是从零梳理 diff。
 
 ---
 
