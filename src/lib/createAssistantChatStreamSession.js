@@ -18,6 +18,8 @@ export function createAssistantChatStreamSession({
   setStreamStatus,
   setCurrentAssistantBlocks,
   setStreamingText,
+  /** Phase 4 reload-pending banner：可选；不传则忽略 */
+  setReloadPending,
   allowConversationTitle = false,
   onUsageEvent,
   /** SSE history_revision：持久化消息被服务端修订，需与 GET 会话对齐（流式中勿清块） */
@@ -128,6 +130,13 @@ export function createAssistantChatStreamSession({
     if (eventPayload.error) {
       throw new Error(eventPayload.error);
     }
+    /* Phase 4 reload-pending：server SIGTERM 时主动通知；UI 显示 banner，
+       API 层会自动断开 reader 进入 reconnect。任何后续 chunk 来时把 banner 清掉。 */
+    if (eventPayload.type === "v2_reload_pending") {
+      setReloadPending?.(true);
+      return;
+    }
+    setReloadPending?.(false);
     if (eventPayload.type === "thinking") {
       setStreamStatus("thinking");
     }

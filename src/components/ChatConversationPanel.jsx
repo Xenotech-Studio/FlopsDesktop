@@ -219,6 +219,9 @@ function ChatConversationPanel({
   const [streamingText, setStreamingText] = useState("");
   const [currentAssistantBlocks, setCurrentAssistantBlocks] = useState([]);
   const [streamStatus, setStreamStatus] = useState("");
+  /** server SIGTERM 期间收到 v2_reload_pending：消息流末尾显示「服务器热更新中」banner，
+   *  下一次 fetch 收到任意非 reload_pending 事件时清掉。 */
+  const [reloadPending, setReloadPending] = useState(false);
   const [toolCardViewMode, setToolCardViewMode] = useState({});
   const [stickyExpandVisibleByKey, setStickyExpandVisibleByKey] = useState({});
   const [submittingSafetyReviewId, setSubmittingSafetyReviewId] = useState("");
@@ -1647,6 +1650,7 @@ function ChatConversationPanel({
         setStreamStatus,
         setCurrentAssistantBlocks,
         setStreamingText,
+        setReloadPending,
         allowConversationTitle: false,
         onUsageEvent: mergeUsageFromStreamEvent,
         onHistoryRevision: () => {
@@ -1824,6 +1828,7 @@ function ChatConversationPanel({
         setStreamStatus,
         setCurrentAssistantBlocks,
         setStreamingText,
+        setReloadPending,
         allowConversationTitle: true,
         onUsageEvent: mergeUsageFromStreamEvent,
         onHistoryRevision: () => {
@@ -1959,6 +1964,7 @@ function ChatConversationPanel({
         setStreamStatus,
         setCurrentAssistantBlocks,
         setStreamingText,
+        setReloadPending,
         allowConversationTitle: false,
         onUsageEvent: mergeUsageFromStreamEvent,
         onHistoryRevision: () => {
@@ -2573,6 +2579,14 @@ function ChatConversationPanel({
               onEditComposerBridgeReady={onEditComposerBridgeReady}
               onEditComposerBridgeClear={onEditComposerBridgeClear}
             />
+            {reloadPending ? (
+              <div className="chat-reload-pending-banner" aria-live="polite">
+                <span className="chat-reload-pending-banner__dot" />
+                <span className="chat-reload-pending-banner__dot" />
+                <span className="chat-reload-pending-banner__dot" />
+                <span className="chat-reload-pending-banner__text">服务器热更新中，稍后将继续…</span>
+              </div>
+            ) : null}
           </div>
         </div>
         </ChatScrollRootContext.Provider>
