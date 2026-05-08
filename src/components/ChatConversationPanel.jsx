@@ -1853,15 +1853,19 @@ function ChatConversationPanel({
         return session.onEvent(eventPayload);
       };
       await withTimeout(
-        streamChatMessage(
+        // 改用 SubscribeLoop with initialPayload：第一次按 message 发，断后自动转 subscribe_only +
+        // replay_from 续上。让 server reload 不打断 desktop 上正在进行的对话。
+        streamChatV2SubscribeLoop(
           coreApi.runtimeBaseUrl,
           {
             ...(sendingFromWelcome ? {} : { conversation_id: panelId }),
-            message: userMessage,
-            ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
-            ...(sendingFromWelcome && String(welcomeBoundAgentId || "").trim()
-              ? { bound_agent_id: String(welcomeBoundAgentId).trim() }
-              : {}),
+            initialPayload: {
+              message: userMessage,
+              ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
+              ...(sendingFromWelcome && String(welcomeBoundAgentId || "").trim()
+                ? { bound_agent_id: String(welcomeBoundAgentId).trim() }
+                : {}),
+            },
           },
           wrapOnEvent,
           abortController.signal,
@@ -1973,16 +1977,19 @@ function ChatConversationPanel({
         onCowriterLayout: (ev) => applyCowriterLayoutFromServerPayload(ev),
       });
       await withTimeout(
-        streamChatMessage(
+        // Phase 4: regenerate 也通过 SubscribeLoop with initialPayload 走 reconnect-aware 路径
+        streamChatV2SubscribeLoop(
           coreApi.runtimeBaseUrl,
           {
             conversation_id: panelId,
-            regenerate: true,
-            after_user_index: afterUserIndex,
-            ...(editedMessage !== undefined ? { message: editedMessage } : {}),
-            ...(Array.isArray(editedFlopsRefs) && editedFlopsRefs.length > 0
-              ? { flops_refs: editedFlopsRefs }
-              : {}),
+            initialPayload: {
+              regenerate: true,
+              after_user_index: afterUserIndex,
+              ...(editedMessage !== undefined ? { message: editedMessage } : {}),
+              ...(Array.isArray(editedFlopsRefs) && editedFlopsRefs.length > 0
+                ? { flops_refs: editedFlopsRefs }
+                : {}),
+            },
           },
           session.onEvent,
           abortController.signal,

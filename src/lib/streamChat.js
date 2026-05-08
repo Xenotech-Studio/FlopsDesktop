@@ -115,24 +115,58 @@ export async function streamChatMessage(runtimeBaseUrl, payload, onEvent, signal
 }
 
 /**
- * chat_v2 subscribe_only：断线后按 replay_from 重连，与 FlopsWeb 行为对齐。
+ * chat_v2 with auto-reconnect：第一次按 initialPayload 发（新消息 / regenerate / continue_agent），
+ * 断后自动转 subscribe_only + replay_from 续上。无 initialPayload 时退化为纯 subscribe_only 模式
+ * （等价于原 streamChatV2SubscribeLoop 行为）。
+ *
+ * onEvent 内捕获 conversation_id / v2_run.run_id 让欢迎页"创建会话 + 发首条消息"路径也能 reconnect。
  */
-export async function streamChatV2SubscribeLoop(runtimeBaseUrl, { conversation_id, run_id }, onEvent, signal) {
+export async function streamChatV2SubscribeLoop(runtimeBaseUrl, init, onEvent, signal) {
+  let conversation_id = String(init?.conversation_id || "").trim();
+  let v2RunId = String(init?.run_id || "").trim();
+  const initialPayload = init?.initialPayload || null;
   let replayFrom = 0;
   for (let reconnectAttempt = 0; ; reconnectAttempt += 1) {
     if (signal?.aborted) return;
-    const payload = {
-      conversation_id,
-      subscribe_only: true,
-      run_id,
-      replay_from: reconnectAttempt === 0 ? 0 : replayFrom,
-    };
+    let payload;
+    if (reconnectAttempt === 0 && initialPayload) {
+      payload = {
+        ...(conversation_id ? { conversation_id } : {}),
+        ...initialPayload,
+      };
+    } else {
+      if (!v2RunId) {
+        // eslint-disable-next-line no-console
+        console.warn("[chat_v2 desktop] cannot reconnect: missing run_id");
+        throw new Error("流中断且缺少 run_id，无法恢复");
+      }
+      if (!conversation_id) {
+        // eslint-disable-next-line no-console
+        console.warn("[chat_v2 desktop] cannot reconnect: missing conversation_id");
+        throw new Error("流中断且缺少 conversation_id，无法恢复");
+      }
+      payload = {
+        conversation_id,
+        subscribe_only: true,
+        run_id: v2RunId,
+        replay_from: replayFrom,
+      };
+    }
     let completed = false;
     try {
       await streamChatMessage(
         runtimeBaseUrl,
         payload,
         (parsed) => {
+          // 捕获 conversation_id（欢迎页创建新会话场景）+ v2_run.run_id（发完消息后由 server 推）
+          if (parsed && typeof parsed === "object") {
+            if (!conversation_id && typeof parsed.conversation_id === "string" && parsed.conversation_id) {
+              conversation_id = parsed.conversation_id;
+            }
+            if (parsed.type === "v2_run" && typeof parsed.run_id === "string" && parsed.run_id) {
+              v2RunId = parsed.run_id;
+            }
+          }
           if (typeof parsed._replay_from === "number" && Number.isFinite(parsed._replay_from)) {
             replayFrom = parsed._replay_from;
           } else if (
@@ -144,8 +178,6 @@ export async function streamChatV2SubscribeLoop(runtimeBaseUrl, { conversation_i
           } else {
             replayFrom += 1;
           }
-          /* Phase 4: server SIGTERM 时主动通知，应用层信号让 client 立刻退出 reader 走 reconnect。
-             不带 done=true（避免 completed=true 提前结束 reconnect 循环）。透传给上层 UI 显示 banner。 */
           onEvent(parsed);
           if (parsed.done === true) completed = true;
         },
@@ -162,6 +194,8 @@ export async function streamChatV2SubscribeLoop(runtimeBaseUrl, { conversation_i
     if (reconnectAttempt >= CHAT_V2_RECONNECT_MAX) {
       throw new Error("chat_v2 订阅重连次数已达上限");
     }
+    // eslint-disable-next-line no-console
+    console.warn(`[chat_v2 desktop] reconnecting (attempt ${reconnectAttempt + 1}) with run_id=${v2RunId}, replayFrom=${replayFrom}`);
     await new Promise((r) => setTimeout(r, CHAT_V2_RECONNECT_DELAY_MS));
   }
 }
