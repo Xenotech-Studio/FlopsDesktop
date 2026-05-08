@@ -225,11 +225,15 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                     return
                 if path == "/core/chat/stream":
                     _session, conversation_id, event_iter = service.prepare_chat_stream(payload)
+                    # SSE 长流：用 Connection: close 而不是 keep-alive。 do_POST return 后让
+                    # BaseHTTPRequestHandler 真的关闭 TCP，UI fetch reader 才能拿到 done=true 触发 reconnect。
+                    # 配 self.close_connection=True 强制 handle() 主循环退出。
+                    self.close_connection = True
                     self.send_response(200)
                     _set_cors_headers(self)
                     self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                     self.send_header("Cache-Control", "no-cache")
-                    self.send_header("Connection", "keep-alive")
+                    self.send_header("Connection", "close")
                     self.end_headers()
 
                     start_event = {"type": "conversation", "conversation_id": conversation_id, "ok": True}
@@ -252,6 +256,12 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                             if event.get("error"):
                                 break
                             if event.get("done") is True:
+                                break
+                            # server reload 信号：转发给 UI 后立即 break。理由：urllib 的 SSE 长连接在
+                            # 上游 ASGI graceful close 时不一定及时检测到 FIN（keep-alive + chunked 缓冲），
+                            # for-loop 会卡死等下一个 yield。server 已明示 reload，没必要再等 transport EOF。
+                            # break 后 finally 主动 close 上游 generator，handler return → TCP 关 → UI reconnect。
+                            if event.get("type") == "v2_reload_pending":
                                 break
                     except RuntimeErrorResponse as exc:
                         error_event = {
@@ -279,6 +289,13 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                             self.wfile.flush()
                         except (BrokenPipeError, ConnectionResetError):
                             return
+                    finally:
+                        # 显式关闭上游 generator：让 iter_chat_events 内的 with urlopen() context
+                        # 立即退出，上游 TCP 连接释放，不依赖 GC 时机。
+                        try:
+                            event_iter.close()
+                        except Exception:
+                            pass
 
                     return
                 if path == "/core/auth/login":

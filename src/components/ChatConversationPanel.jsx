@@ -1450,6 +1450,7 @@ function ChatConversationPanel({
     loading,
     v2ResumeRunId,
     streamingText,
+    reloadPending,
   ]);
 
   useEffect(() => {

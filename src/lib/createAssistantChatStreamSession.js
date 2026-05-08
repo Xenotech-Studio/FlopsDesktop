@@ -137,7 +137,12 @@ export function createAssistantChatStreamSession({
       // eslint-disable-next-line no-console
       console.warn(`[chat_v2 desktop onEvent] ${eventPayload.type} → setReloadPending(false)`);
     }
-    setReloadPending?.(false);
+    // Core 的本地 start_event {type: "conversation"} 在每次开新 fetch（包括 reconnect）时都会先发，
+    // 它不证明 server 已恢复，不能用它清 banner——否则 reconnect 200 一回来 banner 就被清了。
+    // 其他事件都来自 server (chat_v2 输出)，到达 = server 在线 → 清 banner。
+    if (eventPayload.type !== "conversation") {
+      setReloadPending?.(false);
+    }
     if (eventPayload.type === "v2_run") return;
     if (allowConversationTitle && eventPayload.type === "conversation_title" && typeof eventPayload.title === "string") {
       onConversationMetaUpdate?.(panelId, { title: eventPayload.title });

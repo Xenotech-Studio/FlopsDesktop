@@ -73,6 +73,19 @@ module.exports = {
         port: 4000,
         hot: true,
         open: false,
+        client: {
+            overlay: {
+                errors: true,
+                warnings: false,
+                // ResizeObserver loop 是浏览器无害 warning（FlowDoc Yjs / 大段编辑器 reflow 触发），
+                // webpack-dev-server 把它当 fatal error 弹全屏 overlay 挡住界面，过滤掉。
+                runtimeErrors: (error) => {
+                    const msg = error?.message || String(error || "");
+                    if (msg.includes("ResizeObserver loop")) return false;
+                    return true;
+                },
+            },
+        },
         proxy: [
             {
                 context: ['/api/flowdoc/ws'],
