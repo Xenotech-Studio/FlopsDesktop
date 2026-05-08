@@ -84,13 +84,6 @@
                 "filter": [
                     "**/*"
                 ]
-            },
-            {
-                "from": "build/cli",
-                "to": "cli",
-                "filter": [
-                    "**/*"
-                ]
             }
         ],
         "mac": {

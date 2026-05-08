@@ -16,7 +16,6 @@ const path = require("path");
 const autoUpdater = require("electron-updater").autoUpdater;
 
 const settings = require("./main/settings");
-const cliInstall = require("./main/cliInstall");
 const launchAgent = require("./main/launchAgent");
 const runtime = require("./main/runtime");
 const { registerIpcHandlers } = require("./main/ipcHandlers");
@@ -340,9 +339,6 @@ async function clearMainWindowUiLayoutCacheFromMenu() {
 
 function setupMainMenu() {
   if (IS_TRAY_STARTUP_MODE) return;
-  const cliStatus = cliInstall.getCliInstallStatus();
-  const canInstall = Boolean(cliStatus.supported && !cliStatus.installed);
-  const canUninstall = Boolean(cliStatus.supported && cliStatus.installed);
   const template = [
     {
       label: app.name,
@@ -368,51 +364,6 @@ function setupMainMenu() {
           : []),
         { type: "separator" },
         { role: "quit" },
-      ],
-    },
-    {
-      label: "CLI",
-      submenu: [
-        {
-          label: "Install 'flops' Command",
-          enabled: canInstall,
-          click: () => {
-            const result = cliInstall.installCliCommand();
-            if (result.ok) {
-              cliInstall.showInfoDialog("CLI command installed", "You can now run:\n\nflops --help");
-            } else {
-              cliInstall.showErrorDialog("Failed to install CLI command", `Target path: ${cliInstall.CLI_COMMAND_PATH}\n\n${result.mode}`);
-            }
-            setupMainMenu();
-          },
-        },
-        {
-          label: "Uninstall 'flops' Command",
-          enabled: canUninstall,
-          click: () => {
-            const result = cliInstall.uninstallCliCommand();
-            if (result.ok) {
-              cliInstall.showInfoDialog("CLI command removed", `Removed: ${cliInstall.CLI_COMMAND_PATH}`);
-            } else {
-              cliInstall.showErrorDialog("Failed to remove CLI command", result.mode);
-            }
-            setupMainMenu();
-          },
-        },
-        {
-          label: "Show CLI Install Status",
-          click: () => {
-            const status = cliInstall.getCliInstallStatus();
-            if (!status.supported) {
-              cliInstall.showInfoDialog("CLI install is unavailable", `Reason: ${status.reason}`);
-              return;
-            }
-            cliInstall.showInfoDialog(
-              "CLI install status",
-              status.installed ? `Installed at: ${cliInstall.CLI_COMMAND_PATH}` : `Not installed.\nTarget path: ${cliInstall.CLI_COMMAND_PATH}`,
-            );
-          },
-        },
       ],
     },
     {

@@ -84,7 +84,6 @@ if (target === "headless") {
 
 if (target === "desktop") {
   runNodeScript("build-runtime.js");
-  runNodeScript("build-cli.js");
   runNodeScript("write-bundled-manifest.js");
   runRendererBuild();
   runNodeScript("generate-icon-ico.js");
@@ -94,7 +93,6 @@ if (target === "desktop") {
 
 if (target === "quick") {
   runNodeScript("build-runtime.js");
-  runNodeScript("build-cli.js");
   runNodeScript("write-bundled-manifest.js");
   runRendererBuild();
   runNodeScript("generate-icon-ico.js");
@@ -105,7 +103,6 @@ if (target === "quick") {
 if (target === "desktop-mac-x64") {
   // Electron 打 x64；随包 PyInstaller 仍为本机架构，完整 Intel 安装包建议在 Intel Mac 或 x64 CI 上构建。
   runNodeScript("build-runtime.js");
-  runNodeScript("build-cli.js");
   runNodeScript("write-bundled-manifest.js");
   runRendererBuild();
   runNodeScript("generate-icon-ico.js");
