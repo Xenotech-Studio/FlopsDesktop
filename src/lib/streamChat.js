@@ -59,6 +59,13 @@ export async function streamChatMessage(runtimeBaseUrl, payload, onEvent, signal
       if (err?.name === "AbortError") throw err;
       // eslint-disable-next-line no-console
       console.warn("[chat_v2 desktop] reader interrupted, will reconnect:", err?.message || err);
+      /* 兜底：server 在 SIGKILL 之前来不及把 v2_reload_pending chunk 送出时，client 收不到该事件。
+         reader 抛错时主动 fabricate 一个让上层 onEvent 显示 banner。 */
+      try {
+        onEvent({ type: "v2_reload_pending", message: "服务器热更新中，稍后将继续" });
+      } catch (_e) {
+        /* ignore */
+      }
       break;
     }
     const { value, done } = readResult;

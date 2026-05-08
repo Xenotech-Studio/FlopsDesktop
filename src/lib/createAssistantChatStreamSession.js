@@ -123,6 +123,14 @@ export function createAssistantChatStreamSession({
   };
 
   function onEvent(eventPayload) {
+    /* Phase 4 reload-pending：必须在所有早期 return（v2_run / error / etc）之前处理。
+       reload reconnect 后 buffer replay 第一条往往是 v2_run，会被下面 early return 吞掉，
+       如果 setReloadPending(false) 放后面就永远清不掉 banner。 */
+    if (eventPayload.type === "v2_reload_pending") {
+      setReloadPending?.(true);
+      return;
+    }
+    setReloadPending?.(false);
     if (eventPayload.type === "v2_run") return;
     if (allowConversationTitle && eventPayload.type === "conversation_title" && typeof eventPayload.title === "string") {
       onConversationMetaUpdate?.(panelId, { title: eventPayload.title });
@@ -130,13 +138,6 @@ export function createAssistantChatStreamSession({
     if (eventPayload.error) {
       throw new Error(eventPayload.error);
     }
-    /* Phase 4 reload-pending：server SIGTERM 时主动通知；UI 显示 banner，
-       API 层会自动断开 reader 进入 reconnect。任何后续 chunk 来时把 banner 清掉。 */
-    if (eventPayload.type === "v2_reload_pending") {
-      setReloadPending?.(true);
-      return;
-    }
-    setReloadPending?.(false);
     if (eventPayload.type === "thinking") {
       setStreamStatus("thinking");
     }
