@@ -18,6 +18,7 @@ except ImportError:
     websocket = None  # type: ignore[assignment]
 
 from ..shared.core_version import read_core_version_string
+from .result_outbox import get_outbox
 
 
 def _ws_url_from_base(base_url: str) -> str:
@@ -110,6 +111,36 @@ class ExecutorRemote:
                     on_connected()
                 ws_send_lock = threading.Lock()
 
+                # Phase 5.B：auth_ok 后第一件事——把 outbox 里所有未 ACK 的 result/failed 按 created_at 顺序重发。
+                # 覆盖"server reload 期间工具跑完了，但 result 当时发不出去"的场景。
+                try:
+                    pending_to_replay = get_outbox().iter_pending()
+                    if pending_to_replay:
+                        print(
+                            f"[executor] Replaying {len(pending_to_replay)} pending result(s) from outbox after reconnect",
+                            file=sys.stderr,
+                        )
+                        for tid, payload in pending_to_replay:
+                            try:
+                                with ws_send_lock:
+                                    ws.send(json.dumps(payload, ensure_ascii=False))
+                                get_outbox().mark_sent(tid)
+                            except Exception as send_err:
+                                print(
+                                    f"[executor] outbox replay send failed task={tid}: {send_err}",
+                                    file=sys.stderr,
+                                )
+                                break  # ws 又断了；后续 reconnect 会再试
+                except Exception as ob_err:
+                    print(f"[executor] outbox replay error: {ob_err}", file=sys.stderr)
+                # 顺便清掉超过 24h 的死信（防止本地 SQLite 无限增长）。
+                try:
+                    pruned = get_outbox().prune_old()
+                    if pruned > 0:
+                        print(f"[executor] outbox pruned {pruned} stale entry(ies)", file=sys.stderr)
+                except Exception:
+                    pass
+
                 def _send_update_capabilities() -> None:
                     if get_capabilities:
                         try:
@@ -166,15 +197,29 @@ class ExecutorRemote:
                         except Exception:
                             pass
 
+                    # Phase 5.B：result/failed 必须先进 outbox 再尝试发送，让"ws.send 抛错或 ACK 没回来"
+                    # 也能在 server 重新上线后通过 replay_outbox 上送。
                     try:
                         result = on_run_tool(
                             _send_chunk, tid, tname, args, _send_meta, conversation_id
                         )
-                        with ws_send_lock:
-                            ws.send(json.dumps({"type": "result", "task_id": tid, "result": result}))
+                        payload = {"type": "result", "task_id": tid, "result": result}
                     except Exception as e:
+                        payload = {"type": "failed", "task_id": tid, "error": str(e)}
+                    try:
+                        get_outbox().put(tid, payload)
+                    except Exception as ob_err:
+                        print(f"[executor] outbox.put failed for task {tid}: {ob_err}", file=sys.stderr)
+                    try:
                         with ws_send_lock:
-                            ws.send(json.dumps({"type": "failed", "task_id": tid, "error": str(e)}))
+                            ws.send(json.dumps(payload, ensure_ascii=False))
+                        try:
+                            get_outbox().mark_sent(tid)
+                        except Exception:
+                            pass
+                    except Exception:
+                        # ws 断了——结果在 outbox 里，等 reconnect 后 replay 或 retry loop 处理
+                        pass
                     _send_executor_sync_payloads()
 
                 pool = ThreadPoolExecutor(max_workers=_EXECUTOR_POOL_MAX_WORKERS)
@@ -196,6 +241,15 @@ class ExecutorRemote:
                         if ctid and on_cancel_tool:
                             try:
                                 on_cancel_tool(ctid)
+                            except Exception:
+                                pass
+                        continue
+                    if data.get("type") == "tool_result_ack":
+                        # Phase 5.B：server 确认收到 result，从 outbox 删条目（同一 task_id 不再重发）。
+                        atid = str(data.get("task_id") or "").strip()
+                        if atid:
+                            try:
+                                get_outbox().ack(atid)
                             except Exception:
                                 pass
                         continue
