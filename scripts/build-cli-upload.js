@@ -138,7 +138,10 @@ function uploadOne() {
   console.log("Upload CLI headless:", tarballPath, "variant=", variant, "version=", cliVersion);
   try {
     await uploadOne();
-    console.log("Upload OK. Publish in Flops Web Admin → CLI 版本.");
+    const betaCmd = `curl -fsSL '${baseUrl}/api/cli/install' | bash -s -- --beta`;
+    console.log("Upload OK — current state: BETA (uploaded but unpublished).");
+    console.log(`  Beta testers can install with:\n    ${betaCmd}`);
+    console.log("  Stable users will not see this version until you publish in Flops Web Admin → CLI 版本.");
   } catch (e) {
     console.error("Upload failed:", e.message || e);
     process.exit(1);
