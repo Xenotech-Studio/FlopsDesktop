@@ -127,8 +127,15 @@ export function createAssistantChatStreamSession({
        reload reconnect 后 buffer replay 第一条往往是 v2_run，会被下面 early return 吞掉，
        如果 setReloadPending(false) 放后面就永远清不掉 banner。 */
     if (eventPayload.type === "v2_reload_pending") {
+      // eslint-disable-next-line no-console
+      console.warn("[chat_v2 desktop onEvent] v2_reload_pending → setReloadPending(true)");
       setReloadPending?.(true);
       return;
+    }
+    if (eventPayload.type === "v2_run" || eventPayload.type === "v2_step_rollback") {
+      // 这两个事件不带 content，但出现 = server 还活着，安全清 banner
+      // eslint-disable-next-line no-console
+      console.warn(`[chat_v2 desktop onEvent] ${eventPayload.type} → setReloadPending(false)`);
     }
     setReloadPending?.(false);
     if (eventPayload.type === "v2_run") return;
