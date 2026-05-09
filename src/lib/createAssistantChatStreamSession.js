@@ -247,24 +247,36 @@ export function createAssistantChatStreamSession({
       setStreamStatus("awaiting_safety_confirmation");
       const toolName = eventPayload.tool_name || "";
       let updated = false;
-      for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
-        const item = localAssistantBlocks[i];
-        if (item.type === "tool" && item.tool_name === toolName && item.status !== "completed") {
-          const merged = mergeToolBlockResultForSafetyEvent(item.result, eventPayload);
-          localAssistantBlocks[i] = {
-            ...item,
-            status: "awaiting_confirmation",
-            arguments: eventPayload.command || eventPayload.arguments || item.arguments,
-            review_id: eventPayload.review_id || "",
-            conversation_id: eventPayload.conversation_id || panelId || "",
-            review: eventPayload.review || {},
-            command: eventPayload.command || "",
-            cwd: eventPayload.cwd || item.cwd || "",
-            ...(merged != null ? { result: merged } : {}),
-          };
-          updated = true;
-          break;
+      // 优先按 index 精准命中，避免并行多工具时落到错的卡上；老服务端不带 index 时回退按 tool_name 找
+      let attachedIdx = -1;
+      if (typeof eventPayload.index === "number") {
+        const ix = findLastToolBlockByIndex(eventPayload.index);
+        if (ix >= 0 && localAssistantBlocks[ix].status !== "completed") attachedIdx = ix;
+      }
+      if (attachedIdx < 0) {
+        for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
+          const item = localAssistantBlocks[i];
+          if (item.type === "tool" && item.tool_name === toolName && item.status !== "completed") {
+            attachedIdx = i;
+            break;
+          }
         }
+      }
+      if (attachedIdx >= 0) {
+        const item = localAssistantBlocks[attachedIdx];
+        const merged = mergeToolBlockResultForSafetyEvent(item.result, eventPayload);
+        localAssistantBlocks[attachedIdx] = {
+          ...item,
+          status: "awaiting_confirmation",
+          arguments: eventPayload.command || eventPayload.arguments || item.arguments,
+          review_id: eventPayload.review_id || "",
+          conversation_id: eventPayload.conversation_id || panelId || "",
+          review: eventPayload.review || {},
+          command: eventPayload.command || "",
+          cwd: eventPayload.cwd || item.cwd || "",
+          ...(merged != null ? { result: merged } : {}),
+        };
+        updated = true;
       }
       if (!updated) {
         const merged = mergeToolBlockResultForSafetyEvent(null, eventPayload);
