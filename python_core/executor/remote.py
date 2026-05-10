@@ -42,6 +42,7 @@ class ExecutorRemote:
         # 第 5 参 send_meta(set_dict) 可选：推送结构化字段（如 executor_elapsed_seconds），由服务端经 tool_result_chunk set 合并
         on_run_tool: Callable[..., Dict[str, Any]],  # (send_chunk, task_id, tool_name, arguments, send_meta, conversation_id?)
         on_cancel_tool: Optional[Callable[[str], None]] = None,
+        on_set_device_name: Optional[Callable[[str], str]] = None,
         stop_event: Optional[threading.Event] = None,
         on_connected: Optional[Callable[[], None]] = None,
         on_disconnected: Optional[Callable[[str], None]] = None,
@@ -252,6 +253,30 @@ class ExecutorRemote:
                                 get_outbox().ack(atid)
                             except Exception:
                                 pass
+                        continue
+                    if data.get("type") == "set_device_name":
+                        new_name = str(data.get("device_name") or "").strip()
+                        req_id = str(data.get("request_id") or "").strip()
+                        ack: Dict[str, Any] = {"type": "set_device_name_ack", "request_id": req_id}
+                        if not on_set_device_name:
+                            ack["ok"] = False
+                            ack["error"] = "set_device_name handler not mounted"
+                        elif not new_name:
+                            ack["ok"] = False
+                            ack["error"] = "device_name cannot be empty"
+                        else:
+                            try:
+                                saved = on_set_device_name(new_name)
+                                ack["ok"] = True
+                                ack["device_name"] = saved
+                            except Exception as e:
+                                ack["ok"] = False
+                                ack["error"] = str(e)
+                        try:
+                            with ws_send_lock:
+                                ws.send(json.dumps(ack, ensure_ascii=False))
+                        except Exception:
+                            pass
                         continue
                     if data.get("type") != "run_tool":
                         continue

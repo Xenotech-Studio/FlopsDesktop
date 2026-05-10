@@ -1610,6 +1610,11 @@ class RuntimeService:
         # 执行端信息由 WebSocket 建连时上报，配置变更后下次重连会带新 workspace_root / device_name
         return {"ok": True, "config": saved}
 
+    def _handle_ws_set_device_name(self, new_name: str) -> str:
+        """server 通过 WS 下发改名指令时的 handler：复用 set_executor_config 的校验与持久化，返回保存后的 device_name。"""
+        res = self.set_executor_config({"device_name": new_name})
+        return str((res.get("config") or {}).get("device_name") or "")
+
     def _workspace_root(self) -> Path:
         config = self.config_store.load()
         workspace_root = Path(os.path.expanduser(config["workspace_root"])).resolve()
@@ -3440,6 +3445,7 @@ class RuntimeService:
                         capabilities=capabilities,
                         on_run_tool=self._handle_ws_run_tool,
                         on_cancel_tool=self.cancel_executor_tool_task,
+                        on_set_device_name=self._handle_ws_set_device_name,
                         stop_event=self._stop_event,
                         on_connected=lambda: self._set_executor_state(True, None),
                         on_disconnected=lambda err: self._set_executor_state(False, err or "disconnected"),
