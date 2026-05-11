@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.0.21",
+    "date": "2026-05-11",
+    "changes": [
+      "配套 Core 0.1.23：执行端命令支持后台模式 + task_list / task_stop"
+    ]
+  },
+  {
     "version": "0.0.20",
     "date": "2026-05-11",
     "changes": [
