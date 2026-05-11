@@ -6,15 +6,18 @@
 - spawn 立即返回 {task_id, pid, log_path}，进程在独立会话/进程组里继续跑（脱离父进程）。
 - stdout/stderr 合并落到本机磁盘文件，模型用 local_read_file 自己读 tail，不进 tool result。
 - 进程退出由一个 daemon 线程感知，通过外部注入的 async_event_sender 推 task_finished 给 server。
+  发送失败的事件挂在记录上等下次 WS 重连时重发（通过 set_async_event_sender 的钩子）。
 - kill 走整个 process group：避免只杀掉 leader 进程留下孙进程的常见坑。
+- 后台 GC 线程定期回收 24h 前的非 running 记录及其 log 文件。
+- 解释器退出（atexit）时 SIGTERM 自己起的所有 running 任务，避免泄露孤儿进程。
 
-注册表在执行端进程内存里。执行端重启即丢失。可接受——
-真正的进程也跟着没了，恢复一份"幽灵记录"没有意义。
+注册表在执行端进程内存里。执行端强制重启即丢失任务记录——但同时进程也就没了，
+所以"看不见"和"实际不在"是一致的，不需要持久化。
 """
 from __future__ import annotations
 
+import atexit
 import os
-import shlex
 import signal
 import subprocess
 import sys
@@ -26,6 +29,13 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 _IS_WINDOWS = sys.platform.startswith("win")
+
+# 调参常量集中放这里，方便后续单点调整
+_DEFAULT_TASK_RETENTION_SECONDS = 24 * 3600
+_DEFAULT_GC_INTERVAL_SECONDS = 600  # 10 min
+_DEFAULT_LOG_TAIL_BYTES = 2048
+_WAIT_TIMEOUT_CAP_SECONDS = 180.0
+_SHUTDOWN_GRACE_SECONDS_DEFAULT = 2.0
 
 
 def default_task_log_dir() -> Path:
@@ -46,31 +56,146 @@ def _now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
+def _read_log_tail(log_path: str, max_bytes: int = _DEFAULT_LOG_TAIL_BYTES) -> Dict[str, Any]:
+    """读 log 文件尾部 max_bytes 字节，截到首个换行边界避免半行。
+    返回 {"text", "size", "truncated"}：truncated=True 表示前面还有更多。"""
+    try:
+        size = os.path.getsize(log_path)
+    except Exception:
+        return {"text": "", "size": 0, "truncated": False}
+    if size <= 0:
+        return {"text": "", "size": 0, "truncated": False}
+    try:
+        with open(log_path, "rb") as f:
+            seek_to = max(0, size - max_bytes)
+            f.seek(seek_to)
+            data = f.read()
+    except Exception:
+        return {"text": "", "size": size, "truncated": False}
+    truncated = seek_to > 0
+    if truncated:
+        # 半行起始：丢到第一个换行后
+        nl = data.find(b"\n")
+        if 0 <= nl < len(data) - 1:
+            data = data[nl + 1:]
+    text = data.decode("utf-8", errors="replace")
+    return {"text": text, "size": size, "truncated": truncated}
+
+
 class BgTaskRegistry:
     """进程内后台任务表。线程安全；不持久化。"""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        retention_seconds: float = _DEFAULT_TASK_RETENTION_SECONDS,
+        gc_interval_seconds: float = _DEFAULT_GC_INTERVAL_SECONDS,
+        log_tail_bytes: int = _DEFAULT_LOG_TAIL_BYTES,
+    ) -> None:
         self._lock = threading.Lock()
         self._tasks: Dict[str, Dict[str, Any]] = {}
         # 外部注入：在 WS 已建立时，bg_task_registry 通过它把 task_finished 发给 server
         self._async_event_sender: Optional[Callable[[Dict[str, Any]], None]] = None
+        self._retention_seconds = float(retention_seconds)
+        self._gc_interval = float(gc_interval_seconds)
+        self._log_tail_bytes = int(log_tail_bytes)
+        self._shutdown_event = threading.Event()
+        self._gc_thread = threading.Thread(
+            target=self._gc_loop, name="bg-task-gc", daemon=True
+        )
+        self._gc_thread.start()
+        # 注册 atexit 让进程退出时杀掉自己起的 bg 任务
+        atexit.register(self._atexit_shutdown)
 
-    def set_async_event_sender(self, sender: Optional[Callable[[Dict[str, Any]], None]]) -> None:
+    # ── 异步事件发送通道 ───────────────────────────────────────────────────
+    def set_async_event_sender(
+        self, sender: Optional[Callable[[Dict[str, Any]], None]]
+    ) -> None:
+        """WS 建好/断开时由 executor.remote 调。建好 (non-None) 时顺手把之前没发出去的
+        finished 事件重发一遍——覆盖 watcher 触发但 WS 恰好断开的窗口。"""
         with self._lock:
+            prev = self._async_event_sender
             self._async_event_sender = sender
+        if sender is not None and prev is None:
+            self._reemit_pending_finished()
 
-    def _emit_finished(self, payload: Dict[str, Any]) -> None:
+    def _emit_finished(self, task_id: str) -> bool:
+        """根据当前注册表记录构造 task_finished payload 并尝试发送。成功标 _finished_emitted。
+        返回是否真的成功送出（不含异步：sender 抛错算失败）。"""
         with self._lock:
+            rec = self._tasks.get(task_id)
+            if rec is None:
+                return False
             sender = self._async_event_sender
         if sender is None:
-            # WS 还没建好：丢掉。下一次 server 看到的就是 task_list 里的 exited 记录。
-            return
+            return False
+        payload = self._build_finished_payload(task_id)
+        if payload is None:
+            return False
         try:
             sender(payload)
         except Exception as e:
-            # 不要因为发送失败把守护线程搞炸
-            print(f"[bg_task_registry] emit task_finished failed: {e}", file=sys.stderr)
+            print(
+                f"[bg_task_registry] emit task_finished failed for {task_id}: {e}",
+                file=sys.stderr,
+            )
+            return False
+        with self._lock:
+            r = self._tasks.get(task_id)
+            if r is not None:
+                r["_finished_emitted"] = True
+                r["_finished_emitted_at"] = _now_iso()
+        return True
 
+    def _reemit_pending_finished(self) -> None:
+        """重连后把所有 status != running 且 _finished_emitted == False 的记录重发一遍。"""
+        with self._lock:
+            candidates = [
+                tid
+                for tid, r in self._tasks.items()
+                if r.get("status") != "running" and not r.get("_finished_emitted")
+            ]
+        if not candidates:
+            return
+        print(
+            f"[bg_task_registry] re-emitting {len(candidates)} pending task_finished event(s) on reconnect",
+            file=sys.stderr,
+        )
+        for tid in candidates:
+            self._emit_finished(tid)
+
+    def _build_finished_payload(self, task_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            r = self._tasks.get(task_id)
+            if r is None:
+                return None
+            snap = {k: v for k, v in r.items() if not k.startswith("_")}
+        log_path = snap.get("log_path") or ""
+        tail = _read_log_tail(log_path, self._log_tail_bytes) if log_path else {
+            "text": "",
+            "size": 0,
+            "truncated": False,
+        }
+        return {
+            "type": "task_finished",
+            "task_id": task_id,
+            "status": snap.get("status"),
+            "exit_code": snap.get("exit_code"),
+            "runtime_seconds": snap.get("runtime_seconds"),
+            "log_path": log_path,
+            "log_size_bytes": tail.get("size") or 0,
+            "log_tail": tail.get("text") or "",
+            "log_tail_truncated": bool(tail.get("truncated")),
+            "command": snap.get("command", ""),
+            "description": snap.get("description", ""),
+            "cwd": snap.get("cwd", ""),
+            "conversation_id": snap.get("conversation_id", ""),
+            "user_id": snap.get("user_id", ""),
+            "device_id": snap.get("device_id", ""),
+            "ended_at": snap.get("ended_at", ""),
+        }
+
+    # ── spawn / watch ────────────────────────────────────────────────────
     def spawn(
         self,
         *,
@@ -81,14 +206,9 @@ class BgTaskRegistry:
         user_id: str = "",
         device_id: str = "",
         task_id: Optional[str] = None,
+        description: str = "",
         log_dir: Optional[Path] = None,
     ) -> Dict[str, Any]:
-        """以脱离父进程的方式启动 command，立刻返回 {task_id, pid, log_path, ...}。
-
-        Unix：start_new_session=True 让子进程成为独立 session leader & process group leader，
-        这样杀 pgid 能带走孙进程。stdout/stderr 合并重定向到 log_path。
-        Windows：DETACHED_PROCESS + CREATE_NEW_PROCESS_GROUP。
-        """
         if not command or not command.strip():
             raise ValueError("command is required for background task")
 
@@ -99,9 +219,7 @@ class BgTaskRegistry:
         ldir = log_dir or default_task_log_dir()
         log_path = ldir / f"{tid}.log"
 
-        # 通过 shell 解释命令（一致于 local_exec_command 的预期：用户写的是 shell 字符串而非 argv）
         if _IS_WINDOWS:
-            # PowerShell 走 -Command 单行解释；保持与 local_exec_command 习惯一致
             shell_argv = ["powershell", "-NoProfile", "-NonInteractive", "-Command", command]
             creationflags = 0
             try:
@@ -113,11 +231,9 @@ class BgTaskRegistry:
                 pass
             popen_kwargs = {"creationflags": creationflags}
         else:
-            # /bin/sh -c 让用户能写管道、引号等
             shell_argv = ["/bin/sh", "-c", command]
             popen_kwargs = {"start_new_session": True}
 
-        # 打开 log 文件——子进程拥有 fd，父进程可以关掉自己这边
         log_fp = open(log_path, "ab", buffering=0)
         try:
             proc = subprocess.Popen(
@@ -136,32 +252,38 @@ class BgTaskRegistry:
             except Exception:
                 pass
             raise
-        # 父进程持有的 fd 关掉；子进程自己保留
         try:
             log_fp.close()
         except Exception:
             pass
 
         started_at = _now_iso()
+        started_at_ts = time.time()
+        finished_event = threading.Event()
         record = {
             "task_id": tid,
             "pid": int(proc.pid),
+            "description": (description or "").strip(),
             "command": command,
             "cwd": cwd,
             "log_path": str(log_path),
             "started_at": started_at,
-            "started_at_ts": time.time(),
+            "started_at_ts": started_at_ts,
             "status": "running",
             "exit_code": None,
+            "ended_at": None,
+            "ended_at_ts": None,
+            "runtime_seconds": None,
             "conversation_id": conversation_id,
             "user_id": user_id,
             "device_id": device_id,
-            "_proc": proc,  # 不导出给外部，仅 watcher 用
+            "_proc": proc,
+            "_finished_event": finished_event,
+            "_finished_emitted": False,
         }
         with self._lock:
             self._tasks[tid] = record
 
-        # 守护线程：等子进程退出 → 更新表 → 发 task_finished
         watcher = threading.Thread(
             target=self._watch_proc,
             args=(tid,),
@@ -174,6 +296,7 @@ class BgTaskRegistry:
             "task_id": tid,
             "pid": int(proc.pid),
             "log_path": str(log_path),
+            "description": record["description"],
             "command": command,
             "cwd": cwd,
             "started_at": started_at,
@@ -192,13 +315,12 @@ class BgTaskRegistry:
             print(f"[bg_task_registry] wait failed for {task_id}: {e}", file=sys.stderr)
 
         ended_at = _now_iso()
-        runtime_seconds = max(0, int(time.time() - rec.get("started_at_ts", time.time())))
+        ended_at_ts = time.time()
+        runtime_seconds = max(0, int(ended_at_ts - rec.get("started_at_ts", ended_at_ts)))
         with self._lock:
             r = self._tasks.get(task_id)
             if r is not None:
                 prev_status = r.get("status")
-                # stop() 路径下 prev_status 可能是 killing（信号已发但 stop 还没把状态落到 killed）
-                # 或 killed（stop 已经走完）。两种都视为人为中止。
                 if prev_status in ("killing", "killed"):
                     final_status = "killed"
                 else:
@@ -206,52 +328,27 @@ class BgTaskRegistry:
                 r["status"] = final_status
                 r["exit_code"] = int(exit_code) if exit_code is not None else None
                 r["ended_at"] = ended_at
+                r["ended_at_ts"] = ended_at_ts
                 r["runtime_seconds"] = runtime_seconds
                 r.pop("_proc", None)
-                payload_status = final_status
+                ev = r.get("_finished_event")
             else:
-                payload_status = "exited"
+                ev = None
+        if ev is not None:
+            ev.set()
+        # 尝试发送；发送失败时记录留在表里，下次 set_async_event_sender 重接会重发
+        self._emit_finished(task_id)
 
-        log_size = 0
-        try:
-            log_size = os.path.getsize(rec["log_path"])
-        except Exception:
-            pass
-
-        self._emit_finished(
-            {
-                "type": "task_finished",
-                "task_id": task_id,
-                "status": payload_status,
-                "exit_code": int(exit_code) if exit_code is not None else None,
-                "runtime_seconds": runtime_seconds,
-                "log_path": rec["log_path"],
-                "log_size_bytes": log_size,
-                "command": rec.get("command", ""),
-                "cwd": rec.get("cwd", ""),
-                "conversation_id": rec.get("conversation_id", ""),
-                "user_id": rec.get("user_id", ""),
-                "device_id": rec.get("device_id", ""),
-                "ended_at": ended_at,
-            }
-        )
-
+    # ── 查询 ────────────────────────────────────────────────────────────
     def list_tasks(self, *, include_running_only: bool = False) -> List[Dict[str, Any]]:
         with self._lock:
             recs = list(self._tasks.values())
-        # 按启动时间倒序：最近的在前
         recs.sort(key=lambda r: r.get("started_at_ts", 0), reverse=True)
         out: List[Dict[str, Any]] = []
         for r in recs:
             if include_running_only and r.get("status") != "running":
                 continue
-            out.append(
-                {
-                    k: v
-                    for k, v in r.items()
-                    if not k.startswith("_")
-                }
-            )
+            out.append({k: v for k, v in r.items() if not k.startswith("_")})
         return out
 
     def get_task(self, task_id: str) -> Optional[Dict[str, Any]]:
@@ -261,8 +358,60 @@ class BgTaskRegistry:
                 return None
             return {k: v for k, v in r.items() if not k.startswith("_")}
 
+    # ── 等待（同步阻塞，模型显式选择，server 侧有 timeout 兜底）─────────────
+    def wait_task(self, task_id: str, timeout_seconds: float = 30.0) -> Dict[str, Any]:
+        """等指定任务退出，最多 timeout_seconds 秒。已经退出的立即返回。
+        timeout 上限 180s——超过自动 clamp，避免模型瞎传卡死 LLM 回合。"""
+        ts = max(0.1, min(float(timeout_seconds or 30.0), _WAIT_TIMEOUT_CAP_SECONDS))
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            if rec is None:
+                return {"ok": False, "error": f"task not found: {task_id}", "task_id": task_id}
+            current_status = rec.get("status")
+            ev = rec.get("_finished_event")
+        if current_status != "running" or ev is None:
+            return self._wait_result_finished(task_id)
+        wait_started = time.time()
+        completed = ev.wait(timeout=ts)
+        elapsed = time.time() - wait_started
+        if completed:
+            return self._wait_result_finished(task_id, waited_seconds=elapsed)
+        return {
+            "ok": True,
+            "status": "still_running",
+            "task_id": task_id,
+            "waited_seconds": int(elapsed),
+            "timeout_seconds": int(ts),
+        }
+
+    def _wait_result_finished(self, task_id: str, waited_seconds: float = 0.0) -> Dict[str, Any]:
+        snap = self.get_task(task_id)
+        if snap is None:
+            return {"ok": False, "error": f"task not found: {task_id}", "task_id": task_id}
+        log_path = snap.get("log_path") or ""
+        tail = _read_log_tail(log_path, self._log_tail_bytes) if log_path else {
+            "text": "",
+            "size": 0,
+            "truncated": False,
+        }
+        return {
+            "ok": True,
+            "status": "finished",
+            "task_id": task_id,
+            "final_status": snap.get("status"),
+            "exit_code": snap.get("exit_code"),
+            "runtime_seconds": snap.get("runtime_seconds"),
+            "waited_seconds": int(waited_seconds),
+            "log_path": log_path,
+            "log_size_bytes": tail.get("size") or 0,
+            "log_tail": tail.get("text") or "",
+            "log_tail_truncated": bool(tail.get("truncated")),
+            "description": snap.get("description", ""),
+            "command": snap.get("command", ""),
+        }
+
+    # ── 停止单任务 ──────────────────────────────────────────────────────
     def stop(self, task_id: str, *, grace_seconds: float = 3.0) -> Dict[str, Any]:
-        """杀掉整个进程组：先 SIGTERM，等 grace_seconds，仍活就 SIGKILL。"""
         with self._lock:
             rec = self._tasks.get(task_id)
         if rec is None:
@@ -279,7 +428,6 @@ class BgTaskRegistry:
         if proc is None:
             return {"ok": False, "error": f"task {task_id} has no live process handle"}
 
-        # 标 killed 以便 watcher 把状态固化为 killed 而不是 exited
         with self._lock:
             r = self._tasks.get(task_id)
             if r is not None and r.get("status") == "running":
@@ -287,7 +435,6 @@ class BgTaskRegistry:
 
         try:
             if _IS_WINDOWS:
-                # Windows 没有 process group SIGTERM 概念；用 taskkill /F /T 杀进程树
                 try:
                     subprocess.run(
                         ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
@@ -323,7 +470,6 @@ class BgTaskRegistry:
                     r["status"] = "running"
             return {"ok": False, "error": f"stop failed: {e}", "task_id": task_id}
 
-        # 把状态显式标为 killed —— watcher 拿到这个状态后会保留它
         with self._lock:
             r = self._tasks.get(task_id)
             if r is not None and r.get("status") in ("running", "killing"):
@@ -335,6 +481,78 @@ class BgTaskRegistry:
             "status": "killed",
             "pid": rec.get("pid"),
         }
+
+    # ── 进程退出钩子 ────────────────────────────────────────────────────
+    def shutdown(self, grace_seconds: float = _SHUTDOWN_GRACE_SECONDS_DEFAULT) -> None:
+        """主动停止所有 running 任务并停 GC 线程。runtime_service / atexit 调用。"""
+        with self._lock:
+            running_tids = [
+                tid for tid, r in self._tasks.items() if r.get("status") == "running"
+            ]
+        if running_tids:
+            print(
+                f"[bg_task_registry] shutdown: killing {len(running_tids)} running bg task(s)",
+                file=sys.stderr,
+            )
+        for tid in running_tids:
+            try:
+                self.stop(tid, grace_seconds=grace_seconds)
+            except Exception as e:
+                print(f"[bg_task_registry] shutdown stop {tid} failed: {e}", file=sys.stderr)
+        self._shutdown_event.set()
+
+    def _atexit_shutdown(self) -> None:
+        # atexit 时不依赖 sender，能杀就杀
+        try:
+            self.shutdown(grace_seconds=_SHUTDOWN_GRACE_SECONDS_DEFAULT)
+        except Exception:
+            pass
+
+    # ── GC ─────────────────────────────────────────────────────────────
+    def _gc_loop(self) -> None:
+        # 启动延迟一会儿再首次扫，避免冷启动时和 watcher 抢锁
+        if self._shutdown_event.wait(min(60.0, self._gc_interval)):
+            return
+        while not self._shutdown_event.is_set():
+            try:
+                self._gc_once()
+            except Exception as e:
+                print(f"[bg_task_registry] gc error: {e}", file=sys.stderr)
+            if self._shutdown_event.wait(self._gc_interval):
+                return
+
+    def _gc_once(self) -> None:
+        cutoff = time.time() - self._retention_seconds
+        evict: List[tuple] = []
+        with self._lock:
+            for tid, r in list(self._tasks.items()):
+                if r.get("status") == "running":
+                    continue
+                ended_at_ts = r.get("ended_at_ts")
+                if ended_at_ts is None:
+                    # 没记录 ended_at_ts 的（旧路径），按启动时间老化
+                    ended_at_ts = r.get("started_at_ts") or 0
+                if ended_at_ts < cutoff:
+                    evict.append((tid, r.get("log_path")))
+            for tid, _ in evict:
+                self._tasks.pop(tid, None)
+        for tid, log_path in evict:
+            if not log_path:
+                continue
+            try:
+                os.unlink(log_path)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                print(
+                    f"[bg_task_registry] gc unlink {log_path} failed: {e}",
+                    file=sys.stderr,
+                )
+        if evict:
+            print(
+                f"[bg_task_registry] gc evicted {len(evict)} task record(s) older than {int(self._retention_seconds)}s",
+                file=sys.stderr,
+            )
 
 
 _GLOBAL_REGISTRY: Optional[BgTaskRegistry] = None

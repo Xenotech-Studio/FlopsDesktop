@@ -3,7 +3,7 @@
     "version": "0.1.23",
     "date": "2026-05-11",
     "changes": [
-      "命令支持后台模式 + 新增 task_list / task_stop（killpg 杀整组）"
+      "命令支持后台模式：task_list/stop/wait + 完成自动附 log_tail + GC + 断线重发 + 优雅退出"
     ]
   },
   {

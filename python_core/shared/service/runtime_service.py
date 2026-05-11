@@ -1685,11 +1685,9 @@ class RuntimeService:
             session_bg = self.store.load()
             user_id_bg = session_bg.user_id if session_bg else ""
             device_info_bg = self._device_info()
-            conversation_id_bg = ""
-            # 这里没有 conversation_id 入参；调用方走 _run_local_tool_task → 用 task 字段把
-            # conversation_id 透出来到外层。我们在 _run_local_tool_task 里把 conversation_id
-            # 通过 payload["_conversation_id"] 注入到 background 分支，server 端反查时用得上。
+            # conversation_id / description 通过 _run_local_tool_task 注入到 payload 私字段
             conversation_id_bg = str(payload.get("_conversation_id") or "").strip()
+            description_bg = str(payload.get("description") or "").strip()
             try:
                 spawn_info = get_bg_task_registry().spawn(
                     command=command,
@@ -1699,6 +1697,7 @@ class RuntimeService:
                     user_id=user_id_bg,
                     device_id=device_info_bg.get("device_id", ""),
                     task_id=task_id,  # 复用服务端下发的 task_id 作为后台任务 id
+                    description=description_bg,
                 )
             except Exception as e:
                 return {
@@ -1714,6 +1713,7 @@ class RuntimeService:
                 "task_id": spawn_info["task_id"],
                 "pid": spawn_info["pid"],
                 "log_path": spawn_info["log_path"],
+                "description": spawn_info.get("description") or "",
                 "command": command,
                 "cwd": str(cwd_path_bg),
                 "started_at": spawn_info["started_at"],
@@ -3202,6 +3202,16 @@ class RuntimeService:
             except (TypeError, ValueError):
                 grace = 3.0
             return get_bg_task_registry().stop(tid.strip(), grace_seconds=max(0.0, grace))
+        if tool_name == "local_task_wait":
+            tid = (arguments or {}).get("task_id") if isinstance(arguments, dict) else None
+            if not isinstance(tid, str) or not tid.strip():
+                return {"ok": False, "error": "task_id is required"}
+            t_raw = (arguments or {}).get("timeout_seconds") if isinstance(arguments, dict) else None
+            try:
+                t = float(t_raw) if t_raw is not None else 30.0
+            except (TypeError, ValueError):
+                t = 30.0
+            return get_bg_task_registry().wait_task(tid.strip(), timeout_seconds=max(0.1, t))
         if tool_name == "local_delete":
             tid = (task or {}).get("task_id") if isinstance(task, dict) else None
             return self.delete_workspace_path(
@@ -3292,6 +3302,7 @@ class RuntimeService:
             "executor.skills.invoke",
             "executor.task.list",
             "executor.task.stop",
+            "executor.task.wait",
         ]
         if cursor_cli.cursor_cli_available():
             caps.append("executor.cursor.agent")
@@ -3530,4 +3541,9 @@ class RuntimeService:
 
     def stop_executor_presence_loop(self) -> None:
         self._stop_event.set()
+        # 关停时一并杀掉自己起的后台任务，避免泄露孤儿进程；atexit 也兜底但前置做更稳妥。
+        try:
+            get_bg_task_registry().shutdown(grace_seconds=2.0)
+        except Exception:
+            pass
 
