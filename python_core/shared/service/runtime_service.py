@@ -46,6 +46,7 @@ from ...executor import cursor_cli
 from ...executor import run_summary
 from ...executor.remote import ExecutorRemote
 from ...executor.shell_runner import run_via_user_shell
+from ...executor.bg_task_registry import get_registry as get_bg_task_registry
 from ..skill_invoke_prepare import (
     build_flops_skill_invoke_visibility_preamble,
     normalize_skill_tool_package_paths,
@@ -1678,6 +1679,47 @@ class RuntimeService:
             }
         command = _apply_local_exec_env_profile_wrap(command, payload)
 
+        # ── 后台模式：脱离父子关系跑，立刻返回，避免聊天卡死 ─────────────────
+        if bool(payload.get("background")):
+            cwd_path_bg = self._resolve_workspace_path(cwd_input)
+            session_bg = self.store.load()
+            user_id_bg = session_bg.user_id if session_bg else ""
+            device_info_bg = self._device_info()
+            conversation_id_bg = ""
+            # 这里没有 conversation_id 入参；调用方走 _run_local_tool_task → 用 task 字段把
+            # conversation_id 透出来到外层。我们在 _run_local_tool_task 里把 conversation_id
+            # 通过 payload["_conversation_id"] 注入到 background 分支，server 端反查时用得上。
+            conversation_id_bg = str(payload.get("_conversation_id") or "").strip()
+            try:
+                spawn_info = get_bg_task_registry().spawn(
+                    command=command,
+                    cwd=str(cwd_path_bg),
+                    env=dict(os.environ),
+                    conversation_id=conversation_id_bg,
+                    user_id=user_id_bg,
+                    device_id=device_info_bg.get("device_id", ""),
+                    task_id=task_id,  # 复用服务端下发的 task_id 作为后台任务 id
+                )
+            except Exception as e:
+                return {
+                    "ok": False,
+                    "success": False,
+                    "error": f"spawn background task failed: {e}",
+                    "command": command,
+                    "cwd": str(cwd_path_bg),
+                }
+            return {
+                "ok": True,
+                "background": True,
+                "task_id": spawn_info["task_id"],
+                "pid": spawn_info["pid"],
+                "log_path": spawn_info["log_path"],
+                "command": command,
+                "cwd": str(cwd_path_bg),
+                "started_at": spawn_info["started_at"],
+                "executor_via_user_shell": False,
+            }
+
         if _windows_command_line_invokes_cmd_exe(command):
             return {
                 "ok": False,
@@ -3134,12 +3176,32 @@ class RuntimeService:
     ) -> Dict[str, Any]:
         if tool_name == "local_exec_command":
             tid = (task or {}).get("task_id") if isinstance(task, dict) else None
+            # background 分支需要 conversation_id 以便服务端反查归属；通过 payload 私字段透传
+            if isinstance(arguments, dict) and bool(arguments.get("background")):
+                arguments = dict(arguments)
+                arguments["_conversation_id"] = (
+                    (task or {}).get("conversation_id") if isinstance(task, dict) else ""
+                ) or ""
             return self.exec_workspace_command(
                 arguments,
                 stream_sender=stream_sender,
                 task_id=tid,
                 meta_sender=meta_sender,
             )
+        if tool_name == "local_task_list":
+            include_running_only = bool((arguments or {}).get("running_only")) if isinstance(arguments, dict) else False
+            tasks = get_bg_task_registry().list_tasks(include_running_only=include_running_only)
+            return {"ok": True, "tasks": tasks, "count": len(tasks)}
+        if tool_name == "local_task_stop":
+            tid = (arguments or {}).get("task_id") if isinstance(arguments, dict) else None
+            if not isinstance(tid, str) or not tid.strip():
+                return {"ok": False, "error": "task_id is required"}
+            grace_raw = (arguments or {}).get("grace_seconds") if isinstance(arguments, dict) else None
+            try:
+                grace = float(grace_raw) if grace_raw is not None else 3.0
+            except (TypeError, ValueError):
+                grace = 3.0
+            return get_bg_task_registry().stop(tid.strip(), grace_seconds=max(0.0, grace))
         if tool_name == "local_delete":
             tid = (task or {}).get("task_id") if isinstance(task, dict) else None
             return self.delete_workspace_path(
@@ -3220,6 +3282,7 @@ class RuntimeService:
         caps: List[str] = [
             "executor.command.exec",
             "executor.command.env_profile",
+            "executor.command.background",
             "executor.files.list",
             "executor.files.read",
             "executor.files.write",
@@ -3227,6 +3290,8 @@ class RuntimeService:
             "executor.project.run_summary",
             "executor.skills.install",
             "executor.skills.invoke",
+            "executor.task.list",
+            "executor.task.stop",
         ]
         if cursor_cli.cursor_cli_available():
             caps.append("executor.cursor.agent")
@@ -3451,6 +3516,7 @@ class RuntimeService:
                         on_disconnected=lambda err: self._set_executor_state(False, err or "disconnected"),
                         get_capabilities=self._get_executor_capabilities_list,
                         get_workspace_skills=self._list_workspace_skills_for_redis,
+                        set_async_event_sender=get_bg_task_registry().set_async_event_sender,
                     )
                 except Exception as e:
                     import sys
