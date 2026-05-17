@@ -35,6 +35,8 @@ export default function ChatTab({
   onPanelStreamingChange,
   showTokenUsageInChat,
   usageCurrencyDisplay,
+  modelThinkingStrengths,
+  hideShortThinking,
   onOpenAgentMemorySettings,
   welcomeComposerFocusTick = 0,
   welcomeEntranceSkipToken = 0,
@@ -269,6 +271,8 @@ export default function ChatTab({
               handleSelectModel={handleSelectModel}
               showTokenUsageInChat={showTokenUsageInChat}
               usageCurrencyDisplay={usageCurrencyDisplay}
+              modelThinkingStrengths={modelThinkingStrengths}
+              hideShortThinking={hideShortThinking}
               isWelcomeChrome
               welcomeUserId={session?.user_id || ""}
               welcomeAgentLabel={draftComposerAgentLabel}

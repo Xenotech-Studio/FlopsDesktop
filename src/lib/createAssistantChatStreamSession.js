@@ -64,6 +64,30 @@ export function createAssistantChatStreamSession({
     syncBlocks();
   };
 
+  const appendThinkingChunk = (chunk) => {
+    if (!chunk) return;
+    const last = localAssistantBlocks[localAssistantBlocks.length - 1];
+    if (last && last.type === "thinking" && !last.closed) {
+      last.content += chunk;
+      syncBlocks();
+    } else {
+      localAssistantBlocks = [
+        ...localAssistantBlocks,
+        { type: "thinking", content: chunk, closed: false, startedAt: Date.now() },
+      ];
+      syncBlocks();
+    }
+  };
+
+  const closeOpenThinking = () => {
+    const last = localAssistantBlocks[localAssistantBlocks.length - 1];
+    if (last && last.type === "thinking" && !last.closed) {
+      last.closed = true;
+      last.endedAt = Date.now();
+      syncBlocks();
+    }
+  };
+
   const upsertToolBlock = (toolName, patch) => {
     const normalizedName = String(toolName || "unknown_tool");
     let updated = false;
@@ -153,10 +177,19 @@ export function createAssistantChatStreamSession({
     if (eventPayload.type === "thinking") {
       setStreamStatus("thinking");
     }
+    if (eventPayload.type === "thinking_delta") {
+      setStreamStatus("thinking");
+      appendThinkingChunk(typeof eventPayload.content === "string" ? eventPayload.content : "");
+      return;
+    }
     if (eventPayload.type === "checking_tools") {
       setStreamStatus("checking_tools");
     }
+    if (eventPayload.type === "step_complete") {
+      closeOpenThinking();
+    }
     if (eventPayload.type === "tool_call_start") {
+      closeOpenThinking();
       const idx = eventPayload.index ?? 0;
       upsertToolBlockByIndex(idx, eventPayload.name, {
         tool_name: eventPayload.name || "",
@@ -342,6 +375,7 @@ export function createAssistantChatStreamSession({
     }
     if (typeof eventPayload.content === "string" && eventPayload.content.length > 0) {
       setStreamStatus("streaming_text");
+      closeOpenThinking();
       appendTextChunk(eventPayload.content);
     }
     if (eventPayload.type === "usage") {

@@ -115,6 +115,8 @@ export default function SettingsTab({
   onDownloadVersion,
   showTokenUsageInChat,
   onShowTokenUsageInChatChange,
+  hideShortThinking,
+  onHideShortThinkingChange,
   usageCurrencyDisplay,
   onUsageCurrencyDisplayChange,
   usageSummary,
@@ -1446,6 +1448,14 @@ export default function SettingsTab({
                     onChange={(e) => onShowTokenUsageInChatChange(e.target.checked)}
                   />
                   <span>在对话中显示 token 用量</span>
+                </label>
+                <label className="settings-checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={!!hideShortThinking}
+                    onChange={(e) => onHideShortThinkingChange?.(e.target.checked)}
+                  />
+                  <span>隐藏 3 秒以内的短思考</span>
                 </label>
               </div>
               <h4 className="settings-section-title" style={{ marginTop: "1.25rem" }}>

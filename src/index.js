@@ -165,6 +165,10 @@ function App() {
   const [settingsAgentsFocusToken, setSettingsAgentsFocusToken] = useState(0);
   const [showTokenUsageInChat, setShowTokenUsageInChat] = useState(true);
   const [usageCurrencyDisplay, setUsageCurrencyDisplay] = useState(() => normalizeUsageCurrencyMode());
+  /** 用户偏好：闭合且 < 3s 的短思考整块不渲染（默认开启，与 web 一致） */
+  const [hideShortThinking, setHideShortThinking] = useState(true);
+  /** /models/config.model_thinking_strengths：每个 model_id → 支持的思考强度档列表 */
+  const [modelThinkingStrengths, setModelThinkingStrengths] = useState({});
   const [usageSummary, setUsageSummary] = useState(null);
   const [usageSummaryError, setUsageSummaryError] = useState(null);
   const [usageSummaryLoading, setUsageSummaryLoading] = useState(false);
@@ -432,6 +436,11 @@ function App() {
         const firstModel = Object.values(normalizedMap)[0] || fallbackModelName;
         setAvailableModels(normalizedMap);
         setModelPriceReference(res?.model_price_reference && typeof res.model_price_reference === "object" ? res.model_price_reference : {});
+        setModelThinkingStrengths(
+          res?.model_thinking_strengths && typeof res.model_thinking_strengths === "object" && !Array.isArray(res.model_thinking_strengths)
+            ? res.model_thinking_strengths
+            : {},
+        );
         setSelectedModel(
           (typeof res?.selected_model === "string" && res.selected_model.trim()) ||
             firstModel,
@@ -482,6 +491,9 @@ function App() {
         if (!p || typeof p !== "object") return;
         if (typeof p.show_token_usage_in_chat === "boolean") {
           setShowTokenUsageInChat(p.show_token_usage_in_chat);
+        }
+        if (typeof p.hide_short_thinking === "boolean") {
+          setHideShortThinking(p.hide_short_thinking);
         }
         if (p.usage_currency_display != null) {
           setUsageCurrencyDisplay(normalizeUsageCurrencyMode(p.usage_currency_display));
@@ -1071,6 +1083,7 @@ function App() {
       setRuntimeControlError("");
       setConversationId("");
       setShowTokenUsageInChat(true);
+      setHideShortThinking(true);
       setUsageCurrencyDisplay(normalizeUsageCurrencyMode());
       setUsageSummary(null);
       setUsageSummaryError(null);
@@ -1397,6 +1410,18 @@ function App() {
     }
   }
 
+  async function handleHideShortThinkingChange(checked) {
+    const next = !!checked;
+    setHideShortThinking(next);
+    if (coreApi && typeof coreApi.setLayoutPreferences === "function") {
+      try {
+        await coreApi.setLayoutPreferences({ hide_short_thinking: next });
+      } catch (_) {
+        /* ignore */
+      }
+    }
+  }
+
   async function handleUsageCurrencyDisplayChange(mode) {
     const next = normalizeUsageCurrencyMode(mode);
     setUsageCurrencyDisplay(next);
@@ -1716,6 +1741,8 @@ function App() {
               onPanelError={setError}
               showTokenUsageInChat={showTokenUsageInChat}
               usageCurrencyDisplay={usageCurrencyDisplay}
+              modelThinkingStrengths={modelThinkingStrengths}
+              hideShortThinking={hideShortThinking}
               onOpenAgentMemorySettings={handleOpenAgentMemorySettings}
               welcomeComposerFocusTick={welcomeComposerFocusTick}
               welcomeEntranceSkipToken={welcomeEntranceSkipToken}
@@ -1788,6 +1815,8 @@ function App() {
               onDownloadVersion={handleDownloadVersion}
               showTokenUsageInChat={showTokenUsageInChat}
               onShowTokenUsageInChatChange={handleShowTokenUsageInChatChange}
+              hideShortThinking={hideShortThinking}
+              onHideShortThinkingChange={handleHideShortThinkingChange}
               usageCurrencyDisplay={usageCurrencyDisplay}
               onUsageCurrencyDisplayChange={handleUsageCurrencyDisplayChange}
               usageSummary={usageSummary}

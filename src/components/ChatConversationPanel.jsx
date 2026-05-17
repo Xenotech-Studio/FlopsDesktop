@@ -11,6 +11,7 @@ import ChatConversationMessages from "./ChatConversationMessages.jsx";
 import ComposerContextRing from "./ComposerContextRing.jsx";
 import AgentPicker from "./AgentPicker.jsx";
 import ModelPicker from "./ModelPicker.jsx";
+import ThinkingStrengthPicker from "./ThinkingStrengthPicker.jsx";
 import {
   rawMessagesToLocal,
   truncateMessagesAfterLastUser,
@@ -177,6 +178,10 @@ function ChatConversationPanel({
   handleSelectModel,
   showTokenUsageInChat = true,
   usageCurrencyDisplay = "both",
+  /** 每个 model_id 对应的可下发思考强度档（来自 /api/models/config 的 model_thinking_strengths） */
+  modelThinkingStrengths = {},
+  /** 用户偏好：闭合且 < 3s 的思考块不渲染（与 web 一致） */
+  hideShortThinking = true,
   /**
    * B1：欢迎页模式
    * panelId === "" 且 isWelcomeChrome 为 true 时，render 欢迎装饰（标题/副标题/历史按钮 + 可写 agent picker），
@@ -234,6 +239,30 @@ function ChatConversationPanel({
   const v2ResumeInFlightRef = useRef(false);
   const [messageWindowMeta, setMessageWindowMeta] = useState(null);
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
+  /** 当前选中的思考强度（与 web Chat.jsx 一致）：null 视作默认（server 自动决策）。
+   *  切模型后由下面的 effect 自动复位到该模型「最贴近 auto」的默认档。 */
+  const [thinkingStrength, setThinkingStrength] = useState(null);
+
+  /** 当前模型支持的思考强度档（来自 /models/config 的 model_thinking_strengths[selectedModel]） */
+  const currentModelThinkingOptions = useMemo(() => {
+    const m = modelThinkingStrengths || {};
+    const list = m[selectedModel];
+    return Array.isArray(list) ? list : [];
+  }, [modelThinkingStrengths, selectedModel]);
+
+  /** 切模型时复位 thinkingStrength：优先 adaptive > medium > high > low > enabled；都没有则置空（server 默认）。
+   *  与 web Chat.jsx 行为一致。 */
+  useEffect(() => {
+    const opts = currentModelThinkingOptions;
+    if (!Array.isArray(opts) || opts.length === 0) {
+      if (thinkingStrength !== null) setThinkingStrength(null);
+      return;
+    }
+    const priority = ["adaptive", "medium", "high", "low", "enabled"];
+    const nextDefault = priority.find((s) => opts.includes(s)) || null;
+    if (thinkingStrength !== nextDefault) setThinkingStrength(nextDefault);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅在模型/可选档变化时复位，刻意不响应 thinkingStrength 自身
+  }, [selectedModel, currentModelThinkingOptions]);
 
   const currentStreamAbortRef = useRef(null);
   const manualStopRef = useRef(false);
@@ -1866,6 +1895,7 @@ function ChatConversationPanel({
               ...(sendingFromWelcome && String(welcomeBoundAgentId || "").trim()
                 ? { bound_agent_id: String(welcomeBoundAgentId).trim() }
                 : {}),
+              ...(thinkingStrength ? { thinking_strength: thinkingStrength } : {}),
             },
           },
           wrapOnEvent,
@@ -1990,6 +2020,7 @@ function ChatConversationPanel({
               ...(Array.isArray(editedFlopsRefs) && editedFlopsRefs.length > 0
                 ? { flops_refs: editedFlopsRefs }
                 : {}),
+              ...(thinkingStrength ? { thinking_strength: thinkingStrength } : {}),
             },
           },
           session.onEvent,
@@ -2410,6 +2441,12 @@ function ChatConversationPanel({
               onSelect={handleSelectModel}
               extraClassName="model-row-empty"
             />
+            <ThinkingStrengthPicker
+              options={currentModelThinkingOptions}
+              value={thinkingStrength}
+              onChange={setThinkingStrength}
+              extraClassName="model-row-empty"
+            />
             <div
               ref={welcomeAgentShakeWrapRef}
               className="welcome-agent-picker-shake"
@@ -2569,6 +2606,7 @@ function ChatConversationPanel({
               contextCompressPlacement={contextCompressPlacement}
               showTokenUsageInChat={showTokenUsageInChat}
               usageCurrencyDisplay={usageCurrencyDisplay}
+              hideShortThinking={hideShortThinking}
               modelPriceReference={modelPriceReference}
               selectedModel={selectedModel}
               toolCardViewMode={toolCardViewMode}
@@ -2645,6 +2683,11 @@ function ChatConversationPanel({
                         modelPriceReference={modelPriceReference}
                         showModelPriceInDropdown={showModelPriceInDropdown}
                         onSelect={handleSelectModel}
+                      />
+                      <ThinkingStrengthPicker
+                        options={currentModelThinkingOptions}
+                        value={thinkingStrength}
+                        onChange={setThinkingStrength}
                       />
                       <AgentPicker
                         menuRef={agentMenuRef}

@@ -8,6 +8,7 @@ import {
   UserMessageBubbleRow,
 } from "../flops-chat-ui";
 import DocumentBlockWrap from "./DocumentBlockWrap.jsx";
+import ThinkingBlock from "./ThinkingBlock.jsx";
 import { formatUsageTiny, formatUsageHoverDetail } from "../utils/formatUsage.js";
 import { isToolPackageNav } from "../utils/chatToolPackageNav.js";
 import VirtualMessageList from "./VirtualMessageList.jsx";
@@ -31,6 +32,7 @@ function arePropsEqual(prev, next) {
     prev.contextCompressPlacement === next.contextCompressPlacement &&
     prev.showTokenUsageInChat === next.showTokenUsageInChat &&
     prev.usageCurrencyDisplay === next.usageCurrencyDisplay &&
+    prev.hideShortThinking === next.hideShortThinking &&
     prev.modelPriceReference === next.modelPriceReference &&
     prev.selectedModel === next.selectedModel &&
     prev.toolCardViewMode === next.toolCardViewMode &&
@@ -69,6 +71,7 @@ function ChatConversationMessagesInner({
   contextCompressPlacement,
   showTokenUsageInChat,
   usageCurrencyDisplay,
+  hideShortThinking = true,
   modelPriceReference,
   selectedModel,
   toolCardViewMode,
@@ -170,6 +173,15 @@ function ChatConversationMessagesInner({
           </div>
         );
       }
+      if (block.type === "thinking") {
+        return (
+          <ThinkingBlock
+            key={`${keyPrefix}-thinking-${blockIdx}`}
+            block={block}
+            hideShortThinking={hideShortThinking}
+          />
+        );
+      }
       if (block.type === "document_block") {
         return (
           <div key={`${keyPrefix}-doc-${blockIdx}`} className="assistant-doc-block">
@@ -212,6 +224,7 @@ function ChatConversationMessagesInner({
       requestSafetyDecision,
       submittingSafetyReviewId,
       onActivateCowriterFromDoc,
+      hideShortThinking,
     ],
   );
 

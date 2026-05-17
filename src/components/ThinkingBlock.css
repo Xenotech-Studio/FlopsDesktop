@@ -1,0 +1,129 @@
+/* 折叠态视觉对齐工具卡的 collapsed 行：11px 小灰字 + 一枚 Brain icon。 */
+.thinking-block {
+  margin: 2px 0 0;
+  font-size: 11px;
+  color: #5f5f6a;
+  line-height: 1.5;
+}
+
+
+.thinking-block-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: transparent;
+  border: 0;
+  padding: 1px 4px;
+  margin: 0 0 0 -4px;
+  font-size: inherit;
+  color: inherit;
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.thinking-block-toggle:hover {
+  background: var(--color-bg-subtle, rgba(0, 0, 0, 0.05));
+}
+
+.thinking-block-icon {
+  display: inline-block;
+  vertical-align: middle;
+  opacity: 0.85;
+  flex: 0 0 auto;
+}
+
+.thinking-block-label {
+  font-weight: 400;
+}
+
+/* 流式状态：标签后挂一个脉动小圆点，含义 "still thinking" */
+.thinking-block.live .thinking-block-label::after {
+  content: '';
+  display: inline-block;
+  width: 4px;
+  height: 4px;
+  margin-left: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  vertical-align: middle;
+  animation: thinking-block-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes thinking-block-pulse {
+  0%, 100% { opacity: 0.25; }
+  50%      { opacity: 0.85; }
+}
+
+/* margin-left: 5px 让 2px 竖线的中点(x=6)对齐上方 12px Brain 图标的水平中点：
+   toggle 的 margin-left:-4 + padding-left:4 = 图标 left 处于父容器 x=0，图标中点 x=6。
+   margin-top: -3px 抵掉 toggle 行盒(line-height 1.5 * 11px) 在 12px 图标下方的视觉空隙
+   (约 2.25px) + toggle 自身 padding-bottom:1px，让竖线顶端紧贴图标底部。 */
+.thinking-block-body {
+  margin-top: -3px;
+  margin-left: 5px;
+  padding: 6px 10px 0;
+  border-left: 2px solid var(--color-border, #d0d7de);
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+  font-style: italic;
+  opacity: 0.92;
+  font-size: 11px;
+  color: #3a3a42;
+}
+
+/* 流式：限高约 2 行 + 自动滚到底，刚好让用户瞄一眼"正在想啥"，不会霸占屏幕。 */
+.thinking-block-body.streaming {
+  max-height: 3.4em;
+  overflow-y: auto;
+}
+
+/* 折叠态下方间距收紧：目标无论 next 是工具卡还是正文都视觉一致、紧凑。
+   - 工具卡 next：默认是 wrap gap 8px → 用 thinking-block margin-bottom:-4 收成 4px
+   - 正文 next：默认是 wrap gap 8px + markdown 标题 / 段落自身 margin-top(13~24px)
+     → 同样 -4 收 gap，再把 markdown 第一个子的 margin-top 砍到 0，最终也是 4px
+   展开态保留 wrap 自身 gap，给"块底 ↔ 下文"更多呼吸空间。 */
+.tool-cards-wrap > .thinking-block.closed {
+  margin-bottom: -4px;
+}
+.tool-cards-wrap > .thinking-block.closed + .assistant-text-block .markdown-content > :first-child,
+.tool-cards-wrap > .thinking-block.closed + .assistant-text-block .markdown-content-wrap > .markdown-content > :first-child {
+  margin-top: 0;
+}
+/* 展开态：在 wrap 自身 gap 之上再加 8px，让块底到下文有更明显的呼吸距离 */
+.tool-cards-wrap > .thinking-block.open {
+  margin-bottom: 8px;
+}
+
+/* 流式中隐藏滚动条样式（仍可滚动），避免 2 行容器里塞滚动条很丑 */
+.thinking-block-body.streaming::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+}
+.thinking-block-body.streaming {
+  scrollbar-width: none;
+}
+
+@media (prefers-color-scheme: dark) {
+  .thinking-block {
+    color: #8b949e;
+  }
+  .thinking-block-toggle:hover {
+    background: rgba(255, 255, 255, 0.06);
+  }
+  .thinking-block-body {
+    border-left-color: #30363d;
+    color: #c9d1d9;
+  }
+}
+
+html[data-theme="dark"] .thinking-block {
+  color: #8b949e;
+}
+html[data-theme="dark"] .thinking-block-toggle:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+html[data-theme="dark"] .thinking-block-body {
+  border-left-color: #30363d;
+  color: #c9d1d9;
+}
