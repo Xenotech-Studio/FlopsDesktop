@@ -331,6 +331,8 @@ export default function ChatTab({
                 handleSelectModel={handleSelectModel}
                 showTokenUsageInChat={showTokenUsageInChat}
                 usageCurrencyDisplay={usageCurrencyDisplay}
+                modelThinkingStrengths={modelThinkingStrengths}
+                hideShortThinking={hideShortThinking}
               />
             </div>
           );
