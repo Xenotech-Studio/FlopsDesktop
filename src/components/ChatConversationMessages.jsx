@@ -279,11 +279,14 @@ function ChatConversationMessagesInner({
           </button>
         </div>
       ) : null}
-      {!conversationDeleted && bootLoading && messages.length === 0 ? <div className="empty">加载中…</div> : null}
+      {!conversationDeleted && bootLoading ? <div className="empty">加载中…</div> : null}
       {!conversationDeleted && !bootLoading && messages.length === 0 ? (
         <div className="empty">No messages yet. Start with a greeting.</div>
       ) : null}
-      {!conversationDeleted && messages.length > 0 ? (
+      {/* 与 web 端 conversationFetchLoading 守卫等价：bootLoading 期间不渲染 messages，
+         避免 setMessages 落在 await applyCowriterLayout 之前时，先 paint 一帧"居中 + default 布局"
+         再 paint 一帧 cowriter 布局——也就是"先对话居中、过一会儿才变成 cowriter 双栏"那个老 bug。 */}
+      {!conversationDeleted && !bootLoading && messages.length > 0 ? (
         <VirtualMessageList
           ref={virtualMessageListRef}
           chatMessagesScrollRef={chatMessagesScrollRef}
