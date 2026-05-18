@@ -3,8 +3,7 @@
     "version": "0.0.22",
     "date": "2026-05-18",
     "changes": [
-      "配套 Core 0.1.24：改密 / 资料 / 头像 / 会话管理全部走 core，Desktop GUI 彻底脱钩 SDK",
-      "配套 Core 0.1.24：远端 login 切 SRP-6a，明文密码不再走 HTTP"
+      "配套 Core 0.1.24：远端登录改 SRP-6a，明文密码不再走 HTTP"
     ]
   },
   {
