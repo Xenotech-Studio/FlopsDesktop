@@ -51,6 +51,13 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                 if path == "/health":
                     _json_response(self, 200, {"ok": True})
                     return
+                if path.startswith("/core/user/") and path != "/core/user/update" and path != "/core/user/avatar":
+                    uid = urllib.parse.unquote(path[len("/core/user/"):]).strip("/")
+                    if not uid:
+                        _json_response(self, 404, {"ok": False, "error": "user_id required"})
+                        return
+                    _json_response(self, 200, service.get_user_info(uid))
+                    return
                 if path == "/core/auth/session":
                     _json_response(self, 200, service.session())
                     return
@@ -303,6 +310,27 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                     return
                 if path == "/core/auth/logout":
                     _json_response(self, 200, service.logout())
+                    return
+                if path == "/core/auth/change_password":
+                    _json_response(self, 200, service.change_password(payload))
+                    return
+                if path == "/core/auth/sessions":
+                    _json_response(self, 200, service.list_my_sessions())
+                    return
+                if path == "/core/auth/revoke_session":
+                    _json_response(self, 200, service.revoke_session(payload))
+                    return
+                if path == "/core/auth/logout_all":
+                    _json_response(self, 200, service.logout_all_devices())
+                    return
+                if path == "/core/auth/manual_token":
+                    _json_response(self, 200, service.create_manual_token(payload))
+                    return
+                if path == "/core/user/update":
+                    _json_response(self, 200, service.update_user_profile(payload))
+                    return
+                if path == "/core/user/avatar":
+                    _json_response(self, 200, service.upload_user_avatar(payload))
                     return
                 if path == "/core/chat/start":
                     _json_response(self, 200, service.start_conversation(payload))

@@ -29,9 +29,9 @@ import {
 import UsageStatsPanel from "./UsageStatsPanel.jsx";
 import SettingsSkillsHub from "./SettingsSkillsHub.jsx";
 import ExecuterTab from "./ExecuterTab.jsx";
-import EditProfileModal from "../userSystem/app/EditProfileModal.jsx";
-import ChangePasswordModal from "../userSystem/app/ChangePasswordModal.jsx";
-import AccountSecurityModal from "../userSystem/app/AccountSecurityModal.jsx";
+import EditProfileModal from "./userAuth/EditProfileModal.jsx";
+import ChangePasswordModal from "./userAuth/ChangePasswordModal.jsx";
+import AccountSecurityModal from "./userAuth/AccountSecurityModal.jsx";
 
 /** 与 FlopsWeb `Settings.jsx` 对齐：显示名/称呼名长度上限 */
 const AGENT_NAME_MAX = 64;

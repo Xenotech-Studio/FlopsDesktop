@@ -3,6 +3,7 @@
     "version": "0.1.24",
     "date": "2026-05-18",
     "changes": [
+      "改密 / 用户资料 / 头像 / 会话管理 / manual token 全套搬进 core，Desktop GUI 不再依赖 JS SDK",
       "远端 login 切 SRP-6a + argon2id 预哈希，明文密码不再走 HTTP"
     ]
   },

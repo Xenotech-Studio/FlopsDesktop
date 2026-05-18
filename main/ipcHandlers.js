@@ -47,6 +47,58 @@ function registerIpcHandlers(opts) {
 
   ipcMain.handle("core:auth:session", async () => requestRuntimeWithAutoStart("/core/auth/session"));
   ipcMain.handle("core:auth:validate", async () => requestRuntimeWithAutoStart("/core/auth/validate"));
+
+  // ---- 改密 / 用户资料 / 会话管理（替代原 SDK 调用路径）----
+
+  ipcMain.handle("core:auth:changePassword", async (_event, payload) =>
+    requestRuntimeWithAutoStart("/core/auth/change_password", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+  );
+
+  ipcMain.handle("core:auth:listSessions", async () =>
+    requestRuntimeWithAutoStart("/core/auth/sessions"),
+  );
+
+  ipcMain.handle("core:auth:revokeSession", async (_event, payload) =>
+    requestRuntimeWithAutoStart("/core/auth/revoke_session", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+  );
+
+  ipcMain.handle("core:auth:logoutAll", async () =>
+    requestRuntimeWithAutoStart("/core/auth/logout_all", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  );
+
+  ipcMain.handle("core:auth:createManualToken", async (_event, payload) =>
+    requestRuntimeWithAutoStart("/core/auth/manual_token", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+  );
+
+  ipcMain.handle("core:user:get", async (_event, userId) =>
+    requestRuntimeWithAutoStart(`/core/user/${encodeURIComponent(String(userId || ""))}`),
+  );
+
+  ipcMain.handle("core:user:update", async (_event, payload) =>
+    requestRuntimeWithAutoStart("/core/user/update", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+  );
+
+  ipcMain.handle("core:user:avatar", async (_event, payload) =>
+    requestRuntimeWithAutoStart("/core/user/avatar", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+  );
   ipcMain.handle("core:runtime:info", async () => requestRuntimeStatusOnly());
   ipcMain.handle("core:runtime:start", async () => startCoreServiceFromUi());
   ipcMain.handle("core:runtime:restart", async () => restartCoreServiceFromUi());

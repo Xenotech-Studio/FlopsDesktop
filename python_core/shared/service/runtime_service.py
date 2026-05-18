@@ -959,6 +959,122 @@ class RuntimeService:
         self.store.clear()
         return {"ok": True, "message": "Local session cleared"}
 
+    # ---------- 改密 / 资料 / 会话管理（替代 Desktop GUI 原来用 JS SDK 走的那一套） ----------
+
+    def change_password(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        old_pw = (payload.get("old_password") or "").strip()
+        new_pw = (payload.get("new_password") or "").strip()
+        if not old_pw or not new_pw:
+            raise RuntimeErrorResponse(400, "old_password and new_password are required")
+        result = self.client_remote.change_password(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            user_id=session.user_id,
+            old_password=old_pw,
+            new_password=new_pw,
+            device_id=session.device_id,
+        )
+        return {"ok": True, "message": result.get("message", "Password changed successfully")}
+
+    def get_user_info(self, user_id: str) -> Dict[str, Any]:
+        session = self.store.load()
+        base_url = session.server_base_url if session else DEFAULT_REMOTE_BASE_URL
+        token = session.access_token if session else None
+        device_id = session.device_id if session and session.device_id else self.config_store.load()["device_id"]
+        user = self.client_remote.get_user(
+            base_url=base_url, user_id=user_id, access_token=token, device_id=device_id,
+        )
+        if isinstance(user, dict):
+            for k in ("password", "srp_verifier", "password_envelope"):
+                user.pop(k, None)
+        return {"ok": True, "user": user}
+
+    def update_user_profile(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        # 强制 user_id = 当前 session，防止 GUI 误传/恶意改别人
+        data = {k: v for k, v in (payload or {}).items() if k not in ("password", "srp_verifier", "password_envelope", "srp_salt")}
+        data["id"] = session.user_id
+        result = self.client_remote.update_user(
+            base_url=session.server_base_url, user_data=data, device_id=session.device_id,
+        )
+        user = result.get("user", {}) if isinstance(result, dict) else {}
+        if isinstance(user, dict):
+            for k in ("password", "srp_verifier", "password_envelope"):
+                user.pop(k, None)
+        return {"ok": True, "message": result.get("message", "User updated"), "user": user}
+
+    def upload_user_avatar(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        file_b64 = payload.get("file_base64") or ""
+        filename = payload.get("filename") or "avatar.png"
+        content_type = payload.get("content_type") or "image/png"
+        if not file_b64:
+            raise RuntimeErrorResponse(400, "file_base64 is required")
+        import base64 as _b64
+        try:
+            file_bytes = _b64.b64decode(file_b64)
+        except Exception as e:
+            raise RuntimeErrorResponse(400, f"invalid file_base64: {e}")
+        result = self.client_remote.upload_avatar(
+            base_url=session.server_base_url, file_bytes=file_bytes,
+            filename=filename, content_type=content_type,
+            access_token=session.access_token, device_id=session.device_id,
+        )
+        return {"ok": True, **(result if isinstance(result, dict) else {})}
+
+    def list_my_sessions(self) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        result = self.client_remote.list_sessions(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+        )
+        return {"ok": True, **(result if isinstance(result, dict) else {})}
+
+    def revoke_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        target = (payload.get("target_access_token") or "").strip()
+        if not target:
+            raise RuntimeErrorResponse(400, "target_access_token is required")
+        result = self.client_remote.revoke_session(
+            base_url=session.server_base_url, user_id=session.user_id,
+            target_access_token=target, device_id=session.device_id,
+        )
+        # 如果作废的就是当前 session，本地也清掉
+        if target == session.access_token:
+            self.store.clear()
+        return {"ok": True, **(result if isinstance(result, dict) else {})}
+
+    def logout_all_devices(self) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        result = self.client_remote.logout_all_devices(
+            base_url=session.server_base_url, user_id=session.user_id,
+            current_access_token=session.access_token, device_id=session.device_id,
+        )
+        # 本地 session 也作废（自己的 token 也被 server 干掉了）
+        self.store.clear()
+        return {"ok": True, **(result if isinstance(result, dict) else {})}
+
+    def create_manual_token(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        device_name = (payload.get("device_name") or "").strip()
+        if not device_name:
+            raise RuntimeErrorResponse(400, "device_name is required")
+        ttl_raw = payload.get("ttl_seconds")
+        ttl_seconds: Optional[int]
+        if ttl_raw is None or (isinstance(ttl_raw, (int, float)) and ttl_raw <= 0):
+            ttl_seconds = None
+        else:
+            try:
+                ttl_seconds = int(ttl_raw)
+            except (TypeError, ValueError):
+                raise RuntimeErrorResponse(400, "ttl_seconds must be an integer")
+        return self.client_remote.create_manual_token(
+            base_url=session.server_base_url, access_token=session.access_token,
+            device_name=device_name, ttl_seconds=ttl_seconds, device_id=session.device_id,
+        )
+
     def session(self) -> Dict[str, Any]:
         session = self.store.load()
         if not session:

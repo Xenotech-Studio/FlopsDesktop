@@ -9,7 +9,7 @@ import urllib.request
 from typing import Any, Dict, Generator, List, Optional
 
 from ..shared.config import RuntimeErrorResponse
-from ..shared.http import request_json
+from ..shared.http import request_json, request_multipart
 from ..shared.json_util import parse_json_line
 
 
@@ -42,6 +42,102 @@ class ClientRemote:
             base_url=base_url,
             path="/api/validate_login",
             query={"user_id": user_id, "access_token": access_token},
+        )
+
+    # ---------- 用户信息 / 资料 / 头像 ----------
+
+    def get_user(self, *, base_url: str, user_id: str, access_token: Optional[str], device_id: str) -> Dict[str, Any]:
+        query: Dict[str, str] = {}
+        if access_token:
+            query["access_token"] = access_token
+        return request_json(
+            method="GET",
+            base_url=base_url,
+            path=f"/api/user/{urllib.parse.quote(user_id, safe='')}",
+            query=query or None,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def update_user(self, *, base_url: str, user_data: Dict[str, Any], device_id: str) -> Dict[str, Any]:
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/user",
+            payload=user_data,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def upload_avatar(
+        self, *, base_url: str, file_bytes: bytes, filename: str,
+        content_type: str, access_token: str, device_id: str,
+    ) -> Dict[str, Any]:
+        return request_multipart(
+            base_url=base_url,
+            path="/api/upload_avatar",
+            file_bytes=file_bytes,
+            file_field="file",
+            file_name=filename,
+            content_type=content_type,
+            token=access_token,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    # ---------- 改密 / 会话管理 ----------
+
+    def change_password(
+        self, *, base_url: str, access_token: str, user_id: str,
+        old_password: str, new_password: str, device_id: str,
+    ) -> Dict[str, Any]:
+        # 内嵌 SRP+envelope 实现见 ./srp_client.py
+        from .srp_client import srp_change_password
+        return srp_change_password(
+            base_url=base_url, access_token=access_token, user_id=user_id,
+            old_password=old_password, new_password=new_password, device_id=device_id,
+        )
+
+    def list_sessions(self, *, base_url: str, access_token: str, device_id: str) -> Dict[str, Any]:
+        return request_json(
+            method="GET",
+            base_url=base_url,
+            path="/api/my_sessions",
+            token=access_token,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def revoke_session(
+        self, *, base_url: str, user_id: str, target_access_token: str, device_id: str,
+    ) -> Dict[str, Any]:
+        # /api/logout 接受 {id, access_token} —— access_token 是要作废的 token，不是当前调用方
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/logout",
+            payload={"id": user_id, "access_token": target_access_token},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def logout_all_devices(
+        self, *, base_url: str, user_id: str, current_access_token: str, device_id: str,
+    ) -> Dict[str, Any]:
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/logout_all_devices",
+            payload={"id": user_id, "access_token": current_access_token},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def create_manual_token(
+        self, *, base_url: str, access_token: str, device_name: str,
+        ttl_seconds: Optional[int], device_id: str,
+    ) -> Dict[str, Any]:
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/manual_token",
+            token=access_token,
+            payload={"device_name": device_name, "ttl_seconds": ttl_seconds},
+            extra_headers={"X-Flops-Device-Id": device_id},
         )
 
     def create_conversation(

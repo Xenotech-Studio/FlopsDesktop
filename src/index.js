@@ -20,29 +20,13 @@ import "./theme-desktop.css";
 import changelogData from "./changelog.json";
 import { formatAgentDisplayLabel } from "./utils/agentDisplay.js";
 import { setFlowdocRemoteBase } from "./apis/file_to_url.js";
-import { authStorage, initSync } from "./userSystem/index.js";
 import loginErrorMessage from "./utils/loginErrorMessage.js";
 
-// 与 FlopsWeb 一致：供 flowdoc-editor-core 内 requestUserInfo / peekUserInfo
-initSync({
-  apiBase: "/api",
-  storagePrefix: "flops",
-  storageUserIdKey: "flops_userId",
-  storageTokenKey: "flops_accessToken",
-});
-
-/** 桌面 session 与用户系统 localStorage（EditProfile / 会话 API）共用同一套 token */
-function syncAuthStorageFromSession(sess) {
-  const uid =
-    sess &&
-    (typeof sess.user_id === "string"
-      ? sess.user_id.trim()
-      : sess.user_id != null
-        ? String(sess.user_id).trim()
-        : "");
-  const tok = sess && String(sess.access_token ?? "").trim();
-  if (uid && tok) authStorage.set(uid, tok);
-  else authStorage.clear();
+// Desktop GUI 不再依赖 JS SDK；所有原本走 SDK 的操作（改密 / 会话 / 资料 / 头像 / 拉别人信息）
+// 都迁到 IPC → python_core (window.flopsCore.*)。本地 token 只保存在 core 的 session store。
+// 留这个函数签名是为了不动 setSession 调用点；它现在是空操作。
+function syncAuthStorageFromSession(_sess) {
+  // no-op: token 已经在 core session 里，UI 直接读 sess.access_token
 }
 
 /** Windows Segoe Fluent / MDL2：与系统标题栏相同的 Chrome 图标码位 */
