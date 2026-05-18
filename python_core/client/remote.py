@@ -25,12 +25,15 @@ class ClientRemote:
         device_name: str,
         device_id: str,
     ) -> Dict[str, Any]:
-        return request_json(
-            method="POST",
+        # SRP-6a：明文密码不出本进程；服务端只见挑战 + proof。
+        # 见 ./srp_client.py + backend/user_system/srp_apis.py。
+        from .srp_client import srp_login  # 延迟 import，避免常规请求路径强依赖 srptools/argon2
+        return srp_login(
             base_url=base_url,
-            path="/api/login",
-            payload={"id": user_id, "password": password, "device_name": device_name, "device_id": device_id},
-            extra_headers={"X-Flops-Device-Id": device_id},
+            user_id=user_id,
+            password=password,
+            device_name=device_name,
+            device_id=device_id,
         )
 
     def validate(self, *, base_url: str, user_id: str, access_token: str) -> Dict[str, Any]:
