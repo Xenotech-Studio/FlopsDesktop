@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.24",
+    "date": "2026-05-18",
+    "changes": [
+      "远端 login 切 SRP-6a + argon2id 预哈希，明文密码不再走 HTTP"
+    ]
+  },
+  {
     "version": "0.1.23",
     "date": "2026-05-11",
     "changes": [

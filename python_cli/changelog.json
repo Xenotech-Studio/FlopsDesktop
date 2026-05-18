@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.0.22",
+    "date": "2026-05-18",
+    "changes": [
+      "配套 Core 0.1.24：远端 login 切 SRP-6a，明文密码不再走 HTTP"
+    ]
+  },
+  {
     "version": "0.0.21",
     "date": "2026-05-11",
     "changes": [
