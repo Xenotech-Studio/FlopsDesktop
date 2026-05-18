@@ -707,8 +707,6 @@ function App() {
           setSession(res.session);
           setUserId(res.session.user_id || "");
           syncAuthStorageFromSession(res.session);
-        } else {
-          authStorage.clear();
         }
       })
       .catch((e) => setError(e.message || String(e)));
@@ -1062,7 +1060,6 @@ function App() {
         throw new Error("Core bridge is not available");
       }
       await coreApi.logout();
-      authStorage.clear();
       setSession(null);
       setRuntimeControlError("");
       setConversationId("");
