@@ -97,6 +97,7 @@ export default function SettingsTab({
   updateNewVersion,
   updateProgress,
   updateError,
+  clientOutdated,
   onQuitAndInstall,
   versionHistoryExpanded,
   onVersionHistoryExpandToggle,
@@ -1528,6 +1529,26 @@ export default function SettingsTab({
           {activeSection === "updates" ? (
             <section className="settings-section">
               <h4 className="settings-section-title">应用更新</h4>
+              {clientOutdated ? (
+                <div
+                  className="app-update-banner"
+                  style={{
+                    margin: "0 0 12px",
+                    padding: "10px 14px",
+                    borderRadius: 8,
+                    background: "rgba(220, 38, 38, 0.12)",
+                    border: "1px solid rgba(220, 38, 38, 0.45)",
+                    color: "var(--text-primary, #111)",
+                    fontSize: 13,
+                    lineHeight: 1.55,
+                  }}
+                >
+                  服务器已不再支持当前版本
+                  {clientOutdated.reported ? ` ${clientOutdated.reported}` : ""}
+                  {clientOutdated.min ? `（要求 ≥ ${clientOutdated.min}）` : ""}
+                  ，请点击下方"检查更新"下载新版本。
+                </div>
+              ) : null}
               <div className="startup-toggle-row app-update-row">
                 <span className="startup-toggle-label">当前版本</span>
                 <span className="conversation-meta app-update-version">

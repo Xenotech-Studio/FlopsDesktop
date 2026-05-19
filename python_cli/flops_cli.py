@@ -53,6 +53,61 @@ RUNTIME_BASE_URL = "http://127.0.0.1:18300"
 DEFAULT_SERVER_URL = "https://flops.xenotech.studio/"
 ROOT_DIR = Path(__file__).resolve().parents[1]
 RUNTIME_SCRIPT = ROOT_DIR / "python_core" / "runtime.py"
+CLI_VERSION_TXT = ROOT_DIR / "cli_version.txt"
+
+
+def _local_cli_version() -> str:
+    env = (os.environ.get("FLOPS_CLI_VERSION") or "").strip()
+    if env:
+        return env
+    try:
+        return (CLI_VERSION_TXT.read_text(encoding="utf-8") or "").strip() or "0.0.0"
+    except OSError:
+        return "0.0.0"
+
+
+def _semver_tuple(v: str) -> tuple:
+    parts: list[int] = []
+    for s in (v or "").strip().split("."):
+        try:
+            parts.append(int(s))
+        except ValueError:
+            parts.append(0)
+    return tuple(parts) if parts else (0,)
+
+
+def _print_cli_version_hint_if_outdated() -> None:
+    """启动时打 server 的 /api/client/compatibility 比较 cli 版本——过低就提示一行升级。
+    不阻断 CLI；网络异常 / 字段缺失全部静默退化。"""
+    try:
+        url = DEFAULT_SERVER_URL.rstrip("/") + "/api/client/compatibility"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "X-Client-Platform": "cli",
+                "X-Client-Version": _local_cli_version(),
+            },
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            data = json.loads(resp.read().decode("utf-8") or "{}")
+    except Exception:
+        return
+    table = (data or {}).get("min_supported_versions") or {}
+    minimum = str(table.get("cli") or "0.0.0").strip() or "0.0.0"
+    if minimum == "0.0.0":
+        return
+    local = _local_cli_version()
+    if _semver_tuple(local) >= _semver_tuple(minimum):
+        return
+    msg = (
+        f"\n[Flops CLI] 当前版本 {local} 已不再受服务器支持（要求 ≥ {minimum}）。"
+        f"\n             请到 {DEFAULT_SERVER_URL} 下载页查看升级命令。\n"
+    )
+    try:
+        sys.stderr.write(msg)
+    except Exception:
+        pass
 
 
 def _runtime_binary_names() -> list[str]:
@@ -2620,6 +2675,7 @@ def run_interactive() -> int:
 
 
 def main() -> int:
+    _print_cli_version_hint_if_outdated()
     if len(sys.argv) <= 1:
         return run_interactive()
     parser = build_parser()

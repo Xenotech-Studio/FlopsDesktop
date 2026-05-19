@@ -21,6 +21,10 @@ import changelogData from "./changelog.json";
 import { formatAgentDisplayLabel } from "./utils/agentDisplay.js";
 import { setFlowdocRemoteBase } from "./apis/file_to_url.js";
 import loginErrorMessage from "./utils/loginErrorMessage.js";
+import { installClientCompat } from "./lib/clientCompat.js";
+
+// 客户端最低支持版本网关：所有 fetch 自带 X-Client-Platform=desktop / Version，命中 426 弹强制升级遮罩
+installClientCompat();
 
 // Desktop GUI 不再依赖 JS SDK；所有原本走 SDK 的操作（改密 / 会话 / 资料 / 头像 / 拉别人信息）
 // 都迁到 IPC → python_core (window.flopsCore.*)。本地 token 只保存在 core 的 session store。
@@ -169,6 +173,8 @@ function App() {
   const [updateNewVersion, setUpdateNewVersion] = useState("");
   const [updateProgress, setUpdateProgress] = useState(0);
   const [updateError, setUpdateError] = useState("");
+  /** 服务器返回 426：当前 Desktop 版本已被网关拒绝。null 表示未命中。 */
+  const [clientOutdated, setClientOutdated] = useState(null);
   const [versionHistory, setVersionHistory] = useState([]);
   const [versionHistoryLoading, setVersionHistoryLoading] = useState(false);
   const [versionHistoryError, setVersionHistoryError] = useState("");
@@ -921,6 +927,22 @@ function App() {
     });
     return () => typeof unsub === "function" && unsub();
   }, [coreApi]);
+
+  // 客户端最低支持版本：网络层命中 426 → 自动切到设置-应用更新 + 顶部横幅
+  // 不阻断 UI，否则用户无法走应用内更新流程。
+  useEffect(() => {
+    const onOutdated = (ev) => {
+      const detail = ev?.detail || {};
+      setClientOutdated({
+        min: String(detail.min || ""),
+        reported: String(detail.reported || ""),
+      });
+      setActiveTab("settings");
+      setActiveSettingsSection("updates");
+    };
+    window.addEventListener("flops:client-outdated", onOutdated);
+    return () => window.removeEventListener("flops:client-outdated", onOutdated);
+  }, []);
 
   useEffect(() => {
     if (!runtimeUp || !coreApi || typeof coreApi.getExecutorConfig !== "function") {
@@ -1778,6 +1800,7 @@ function App() {
               updateNewVersion={updateNewVersion}
               updateProgress={updateProgress}
               updateError={updateError}
+              clientOutdated={clientOutdated}
               onQuitAndInstall={handleQuitAndInstall}
               versionHistoryExpanded={versionHistoryExpanded}
               onVersionHistoryExpandToggle={setVersionHistoryExpanded}
