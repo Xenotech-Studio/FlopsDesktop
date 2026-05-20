@@ -206,19 +206,17 @@ export default function ChatTab({
             type="button"
             className="conversation-icon-btn"
             onClick={() => {
-              // Phase 4：默认加密（本机有 K_user 时）
+              // 新对话始终加密；本机无 K_user 直接报错引导重登
               const hasKUser = (() => {
                 try { return Boolean(window.localStorage?.getItem('flowuser_kUser')); } catch { return false; }
               })();
-              handleStartConversation(hasKUser ? { encrypted: true } : undefined);
-            }}
-            onContextMenu={(e) => {
-              e.preventDefault();
-              if (window.confirm('新建明文对话（legacy）？\n\n明文对话：消息会以明文存 server。默认新对话已是端到端加密，明文仅用于公开分享 / 调试。')) {
-                handleStartConversation();
+              if (!hasKUser) {
+                window.alert('本机暂未持有加密主密钥（K_user），请重新登录以解锁新建对话能力。');
+                return;
               }
+              handleStartConversation({ encrypted: true });
             }}
-            title="左键：新建对话（默认加密）；右键：新建明文对话（legacy）"
+            title="新建对话（端到端加密）"
             aria-label="新建对话"
           >
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
