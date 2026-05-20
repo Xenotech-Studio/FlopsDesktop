@@ -5,6 +5,22 @@
   max-height: min(90vh, 640px);
 }
 
+.user-system-security-srp-lock {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: 6px;
+  color: var(--color-success, #2e8b57);
+  vertical-align: -2px;
+  cursor: help;
+  opacity: 0.85;
+  transition: opacity 0.15s ease;
+}
+
+.user-system-security-srp-lock:hover {
+  opacity: 1;
+}
+
 .user-system-security-body {
   gap: 12px;
   min-height: 120px;

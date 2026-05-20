@@ -155,6 +155,16 @@ export default function AccountSecurityModal({ open, onClose, userId, onRevokedC
           {userId ? (
             <div className="user-system-edit-profile-userid">
               用户 ID：<code>{userId}</code>
+              <span
+                className="user-system-security-srp-lock"
+                title="当前为加密登录：登录走 SRP 协议，密码不会以明文形式离开本机或被服务器持久化。"
+                aria-label="加密登录"
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                  <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                  <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                </svg>
+              </span>
             </div>
           ) : null}
 
