@@ -206,7 +206,13 @@ export default function ChatTab({
             type="button"
             className="conversation-icon-btn"
             onClick={handleStartConversation}
-            title="新建对话"
+            onContextMenu={(e) => {
+              e.preventDefault();
+              if (window.confirm('新建加密对话？\n\n加密对话：消息 / 工具 / 思考全部端到端密文，server 即便被拖库也看不到原文。')) {
+                handleStartConversation({ encrypted: true });
+              }
+            }}
+            title="左键：新建对话；右键：新建加密对话"
             aria-label="新建对话"
           >
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">

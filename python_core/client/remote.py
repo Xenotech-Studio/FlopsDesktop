@@ -149,12 +149,20 @@ class ClientRemote:
         access_token: str,
         device_id: str,
         bound_agent_id: Optional[str] = None,
+        encrypted: bool = False,
+        k_conv_blob: Optional[str] = None,
     ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {}
         if bound_agent_id is not None:
             aid = str(bound_agent_id).strip()
             if aid:
                 payload["bound_agent_id"] = aid
+        if encrypted:
+            if not k_conv_blob:
+                from ..shared.config import RuntimeErrorResponse
+                raise RuntimeErrorResponse(400, "encrypted=True requires k_conv_blob")
+            payload["encrypted"] = True
+            payload["k_conv_blob"] = k_conv_blob
         return request_json(
             method="POST",
             base_url=base_url,

@@ -1139,12 +1139,41 @@ class RuntimeService:
         session = self._load_session_or_raise()
         payload = payload or {}
         bound = str(payload.get("bound_agent_id") or "").strip()
+        # 加密对话：现场生成 K_conv，用 session.k_user_base64 派出的 K_user 包成
+        # k_conv_blob，跟创建一起 POST；创建成功后缓存 K_conv 让后续 chat_v2 自动附 k_conv_wire
+        encrypted = bool(payload.get("encrypted"))
+        k_conv_blob: Optional[str] = None
+        kconv_bytes: Optional[bytes] = None
+        if encrypted:
+            if not session.k_user_base64:
+                raise RuntimeErrorResponse(400, "本机无 K_user（未登录或未 materialize），无法创建加密对话")
+            try:
+                import base64 as _b64, secrets as _secrets
+                from client.srp_client import _aes_gcm_encrypt
+                k_user_bytes = _b64.b64decode(session.k_user_base64)
+                kconv_bytes = _secrets.token_bytes(32)
+                k_conv_blob = _b64.b64encode(_aes_gcm_encrypt(kconv_bytes, k_user_bytes)).decode("ascii")
+            except RuntimeErrorResponse:
+                raise
+            except Exception as e:
+                raise RuntimeErrorResponse(500, f"加密对话密钥生成失败: {e}")
         created = self.client_remote.create_conversation(
             base_url=session.server_base_url,
             access_token=session.access_token,
             device_id=session.device_id,
             bound_agent_id=bound if bound else None,
+            encrypted=encrypted,
+            k_conv_blob=k_conv_blob,
         )
+        # 创建成功后注册 K_conv 到缓存
+        if encrypted and kconv_bytes is not None and isinstance(created, dict):
+            conv_id = str(created.get("id") or "").strip()
+            if conv_id:
+                try:
+                    from client.srp_client import set_cached_kconv
+                    set_cached_kconv(conv_id, kconv_bytes)
+                except Exception:
+                    pass
         return {"ok": True, "conversation": created}
 
     def list_conversations(self) -> Dict[str, Any]:

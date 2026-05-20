@@ -1008,14 +1008,17 @@ function App() {
     }
   }
 
-  async function handleStartConversation() {
+  async function handleStartConversation(opts) {
     setError("");
     setLoading(true);
     try {
       if (!coreApi || typeof coreApi.startConversation !== "function") {
         throw new Error("Core bridge is not available");
       }
-      const result = await coreApi.startConversation();
+      // 加密对话：right-click → "新建加密对话"。core 端 start_conversation 会现场
+      // generate K_conv（用 session.k_user_base64 派生）+ POST encrypted+k_conv_blob
+      const payload = opts && opts.encrypted ? { encrypted: true } : undefined;
+      const result = await coreApi.startConversation(payload);
       const newId = result?.conversation?.id;
       if (newId) {
         setConversationId(newId);
