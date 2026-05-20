@@ -390,8 +390,13 @@ class ClientRemote:
         replay_from: int = 0,
         timeout: int = 900,
         flops_refs: Optional[Any] = None,
+        k_conv_bytes: Optional[bytes] = None,
     ) -> Generator[Dict[str, Any], None, None]:
-        """Stream chat events via server chat_v2 (aligned with FlopsWeb)."""
+        """Stream chat events via server chat_v2 (aligned with FlopsWeb).
+
+        k_conv_bytes 给 = 加密对话：自动用 transport.pub 包成 k_conv_wire 附 body；
+        SSE 收到 encrypted_chunk type 时用 K_conv 解出内层 JSON 再 yield。
+        """
         url = base_url.rstrip("/") + f"/api/conversations/{conversation_id}/chat_v2"
         body: Dict[str, Any] = {"device_id": device_id}
         if subscribe_only:
@@ -414,6 +419,11 @@ class ClientRemote:
             and len(flops_refs) > 0
         ):
             body["flops_refs"] = flops_refs
+        # 加密对话：拿 transport.pub 包 K_conv 进 body
+        if k_conv_bytes is not None:
+            from .srp_client import fetch_transport_pubkey, wrap_kconv_for_wire
+            pem = fetch_transport_pubkey(base_url, device_id)
+            body["k_conv_wire"] = wrap_kconv_for_wire(k_conv_bytes, pem)
         payload = json.dumps(body).encode("utf-8")
         req = urllib.request.Request(
             url=url,
@@ -435,6 +445,17 @@ class ClientRemote:
                     parsed = parse_json_line(line[5:].strip())
                     if parsed is None:
                         continue
+                    # 加密对话：encrypted_chunk wrapper → 解出 inner JSON 再 yield
+                    if (
+                        k_conv_bytes is not None
+                        and isinstance(parsed, dict)
+                        and parsed.get("type") == "encrypted_chunk"
+                    ):
+                        from .srp_client import decrypt_sse_event_local
+                        inner = decrypt_sse_event_local(parsed, k_conv_bytes)
+                        if inner is None:
+                            continue  # 解不开就跳过
+                        parsed = inner
                     yield parsed
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8") if exc.fp else ""

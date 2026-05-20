@@ -175,6 +175,135 @@ def srp_upload_k_user(
     )
 
 
+# =====================================================================
+# K_conv (per-conversation) helpers + transport.pub fetch + 缓存
+# 与 FlowUserSystemSDK/core/data_crypto.js + FlopsMobile/src/lib/srp.ts
+# + backend/conversation_system/message_crypto.py 字节级互通。
+# =====================================================================
+
+_ENCRYPTED_MSG_FIELDS = (
+    ("content", "content_ciphertext"),
+    ("tool_calls", "tool_calls_ciphertext"),
+    ("reasoning_content", "reasoning_content_ciphertext"),
+    ("reasoning_seconds", "reasoning_seconds_ciphertext"),
+)
+
+# 进程级缓存（per Desktop core 进程）：conv_id -> K_conv 字节
+_kconv_cache: Dict[str, bytes] = {}
+# transport.pub 启动后拉一次，forever 缓存（轮换罕见）
+_transport_pubkey_pem: Optional[str] = None
+
+
+def fetch_transport_pubkey(base_url: str, device_id: str) -> str:
+    global _transport_pubkey_pem
+    if _transport_pubkey_pem:
+        return _transport_pubkey_pem
+    data = request_json(
+        method="GET",
+        base_url=base_url,
+        path="/api/transport/pubkey",
+        extra_headers={"X-Flops-Device-Id": device_id},
+    )
+    pem = data.get("pubkey_pem") if isinstance(data, dict) else None
+    if not pem:
+        raise RuntimeErrorResponse(502, "transport pubkey_pem missing")
+    _transport_pubkey_pem = pem
+    return pem
+
+
+def reset_transport_pubkey_cache() -> None:
+    global _transport_pubkey_pem
+    _transport_pubkey_pem = None
+
+
+def derive_kconv_from_blob(k_conv_blob_b64: str, k_user_bytes: bytes) -> bytes:
+    if not k_conv_blob_b64 or len(k_user_bytes) != _KEY_LEN:
+        raise RuntimeErrorResponse(500, "derive_kconv_from_blob: invalid inputs")
+    blob = base64.b64decode(k_conv_blob_b64)
+    kconv = _aes_gcm_decrypt(blob, k_user_bytes)
+    if len(kconv) != _KEY_LEN:
+        raise RuntimeErrorResponse(500, "K_conv must be 32 bytes")
+    return kconv
+
+
+def wrap_kconv_for_wire(kconv_bytes: bytes, transport_pub_pem: str) -> str:
+    """RSA-OAEP-SHA256(K_conv, transport.pub) → base64。"""
+    if len(kconv_bytes) != _KEY_LEN:
+        raise RuntimeErrorResponse(500, f"K_conv must be {_KEY_LEN} bytes")
+    pub = serialization.load_pem_public_key(transport_pub_pem.encode("utf-8"))
+    if not isinstance(pub, rsa.RSAPublicKey):
+        raise RuntimeErrorResponse(500, "transport pubkey is not RSA")
+    ct = pub.encrypt(
+        kconv_bytes,
+        padding.OAEP(
+            mgf=padding.MGF1(algorithm=hashes.SHA256()),
+            algorithm=hashes.SHA256(),
+            label=None,
+        ),
+    )
+    return base64.b64encode(ct).decode("ascii")
+
+
+def set_cached_kconv(conv_id: str, kconv_bytes: bytes) -> None:
+    if not conv_id or len(kconv_bytes) != _KEY_LEN:
+        return
+    _kconv_cache[conv_id] = kconv_bytes
+
+
+def get_cached_kconv(conv_id: str) -> Optional[bytes]:
+    if not conv_id:
+        return None
+    return _kconv_cache.get(conv_id)
+
+
+def clear_cached_kconv(conv_id: Optional[str] = None) -> None:
+    if conv_id:
+        _kconv_cache.pop(conv_id, None)
+    else:
+        _kconv_cache.clear()
+
+
+def decrypt_message_local(msg: Dict[str, Any], k_conv: bytes) -> Dict[str, Any]:
+    """每个 ciphertext 字段独立解；某字段坏不影响其他字段。"""
+    if not isinstance(msg, dict):
+        return msg
+    out = dict(msg)
+    for plain_key, ct_key in _ENCRYPTED_MSG_FIELDS:
+        if ct_key not in out:
+            continue
+        blob_b64 = out.pop(ct_key)
+        try:
+            blob = base64.b64decode(blob_b64)
+            pt = _aes_gcm_decrypt(blob, k_conv)
+            out[plain_key] = json.loads(pt.decode("utf-8"))
+        except Exception as e:
+            out[plain_key] = f"[encrypted {plain_key} — decrypt failed: {type(e).__name__}]"
+    return out
+
+
+def decrypt_sse_event_local(event: Dict[str, Any], k_conv: bytes) -> Optional[Dict[str, Any]]:
+    """SSE 事件如果是 encrypted_chunk wrapper，解出 inner JSON 返回；否则原样返回。
+    解不开返回 None（调用方应跳过此 chunk）。"""
+    if not isinstance(event, dict):
+        return event
+    if event.get("type") != "encrypted_chunk":
+        return event
+    ct_b64 = event.get("ciphertext")
+    if not isinstance(ct_b64, str) or not ct_b64:
+        return None
+    try:
+        blob = base64.b64decode(ct_b64)
+        pt = _aes_gcm_decrypt(blob, k_conv)
+        return json.loads(pt.decode("utf-8"))
+    except Exception:
+        return None
+
+
+# 在 srp_login() 头部 import json 已隐式（用过 json.dumps 的话）。补一个 import json 在
+# 顶部确保 decrypt_message_local 能用。
+import json  # noqa: E402  (intentional late import for module clarity)
+
+
 def srp_login(
     *,
     base_url: str,

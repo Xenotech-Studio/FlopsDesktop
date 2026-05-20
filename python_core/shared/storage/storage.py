@@ -25,14 +25,21 @@ class Session:
     access_token: str
     server_base_url: str
     device_id: str
+    # Phase 1+: 本机主密钥 K_user（base64 32B）。chat_v2 加密 conv 时用它派生 K_conv。
+    # 跟 renderer 的 localStorage 'flops_kUser' 等价 —— 两边都是 client-side；
+    # python_core 直接持有避免每次 chat 都得 IPC 问一遍 renderer。
+    k_user_base64: str = ""
 
     def to_dict(self) -> Dict[str, str]:
-        return {
+        d = {
             "user_id": self.user_id,
             "access_token": self.access_token,
             "server_base_url": self.server_base_url,
             "device_id": self.device_id,
         }
+        if self.k_user_base64:
+            d["k_user_base64"] = self.k_user_base64
+        return d
 
 
 class SessionStore:
@@ -50,6 +57,7 @@ class SessionStore:
                 access_token=payload["access_token"],
                 server_base_url=payload["server_base_url"],
                 device_id=payload.get("device_id", ""),
+                k_user_base64=payload.get("k_user_base64", ""),
             )
 
     def save(self, session: Session) -> None:

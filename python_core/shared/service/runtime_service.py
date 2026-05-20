@@ -934,11 +934,14 @@ class RuntimeService:
         if not access_token:
             raise RuntimeErrorResponse(502, "Remote login response missing access_token")
 
+        # K_user 由 srp_client 在 srp_login 里 materialize 完后塞在 result["k_user_base64"]
+        k_user_b64 = result.get("k_user_base64") if isinstance(result, dict) else None
         session = Session(
             user_id=user_id,
             access_token=access_token,
             server_base_url=server_base_url,
             device_id=device_id,
+            k_user_base64=str(k_user_b64 or ""),
         )
         self.store.save(session)
         # 执行端上线由 WebSocket 长连接负责，start_executor_presence_loop 会建连并 auth
@@ -963,6 +966,14 @@ class RuntimeService:
 
     def logout(self) -> Dict[str, Any]:
         self.store.clear()
+        # 顺手清掉 K_conv 内存缓存 + transport.pub 缓存（重新登录 transport.pub 仍有效，
+        # 但为了对齐 Web logout 的"全清"语义，清掉无害）
+        try:
+            from client.srp_client import clear_cached_kconv, reset_transport_pubkey_cache
+            clear_cached_kconv()
+            reset_transport_pubkey_cache()
+        except Exception:
+            pass
         return {"ok": True, "message": "Local session cleared"}
 
     # ---------- 改密 / 资料 / 会话管理（替代 Desktop GUI 原来用 JS SDK 走的那一套） ----------
@@ -973,9 +984,9 @@ class RuntimeService:
         new_pw = (payload.get("new_password") or "").strip()
         if not old_pw or not new_pw:
             raise RuntimeErrorResponse(400, "old_password and new_password are required")
-        # renderer 把本机当前 K_user（如有）传上来，让 srp_client 用 KDK_new 重封；
-        # 没传就让 srp_client 新建一把 K_user（顺手 materialize 体系）
-        current_k_user = payload.get("current_k_user_base64") or None
+        # renderer 把本机当前 K_user（如有）传上来；fallback 到 python_core session 里
+        # 持有的 k_user_base64（同一把，写存两处便于 chat 路径不用每次走 IPC）
+        current_k_user = payload.get("current_k_user_base64") or session.k_user_base64 or None
         result = self.client_remote.change_password(
             base_url=session.server_base_url,
             access_token=session.access_token,
@@ -985,11 +996,23 @@ class RuntimeService:
             device_id=session.device_id,
             current_k_user_base64=current_k_user,
         )
+        # 改密后 K_user 明文不变；session 里的 base64 保持同值，但显式覆盖一下以防 server 返回更新
+        new_k_user_b64 = result.get("k_user_base64") if isinstance(result, dict) else None
+        if new_k_user_b64:
+            session.k_user_base64 = new_k_user_b64
+            try:
+                self.store.save(session)
+            except Exception:
+                pass
+            try:
+                from client.srp_client import clear_cached_kconv
+                clear_cached_kconv()  # K_user 概念上没变，但保险起见清掉所有 K_conv 缓存
+            except Exception:
+                pass
         return {
             "ok": True,
             "message": result.get("message", "Password changed successfully"),
-            # 调用方拿到后更新 localStorage 'flowuser_kUser'
-            "k_user_base64": result.get("k_user_base64") if isinstance(result, dict) else None,
+            "k_user_base64": new_k_user_b64,
         }
 
     def get_user_info(self, user_id: str) -> Dict[str, Any]:
@@ -1170,13 +1193,34 @@ class RuntimeService:
             conversation_id=conversation_id,
             messages_limit=messages_limit,
         )
+        # 加密对话：本机派 K_conv 解 messages，让 renderer 拿到的是明文
+        if isinstance(conversation, dict) and conversation.get("encrypted"):
+            try:
+                from client.srp_client import (
+                    get_cached_kconv, set_cached_kconv,
+                    derive_kconv_from_blob, decrypt_message_local,
+                )
+                kconv = get_cached_kconv(conversation_id)
+                if kconv is None and conversation.get("k_conv_blob") and session.k_user_base64:
+                    import base64 as _b64
+                    k_user_bytes = _b64.b64decode(session.k_user_base64)
+                    kconv = derive_kconv_from_blob(conversation["k_conv_blob"], k_user_bytes)
+                    set_cached_kconv(conversation_id, kconv)
+                if kconv is not None and isinstance(conversation.get("messages"), list):
+                    conversation["messages"] = [
+                        decrypt_message_local(m, kconv) if isinstance(m, dict) else m
+                        for m in conversation["messages"]
+                    ]
+            except Exception:
+                # 解密失败：messages 保留 sentinel，UI 起码不崩
+                pass
         return {"ok": True, "conversation": conversation}
 
     def get_conversation_messages_before(
         self, conversation_id: str, before_index: int, limit: int
     ) -> Dict[str, Any]:
         session = self._load_session_or_raise()
-        return self.client_remote.get_conversation_messages_before(
+        result = self.client_remote.get_conversation_messages_before(
             base_url=session.server_base_url,
             access_token=session.access_token,
             device_id=session.device_id,
@@ -1184,6 +1228,21 @@ class RuntimeService:
             before_index=before_index,
             limit=limit,
         )
+        # 加密对话：older messages 也要本地解
+        try:
+            kconv = self._resolve_kconv_for_conv(self._load_session_or_raise(), conversation_id)
+        except Exception:
+            kconv = None
+        if kconv is not None and isinstance(result, dict) and isinstance(result.get("messages"), list):
+            try:
+                from client.srp_client import decrypt_message_local
+                result["messages"] = [
+                    decrypt_message_local(m, kconv) if isinstance(m, dict) else m
+                    for m in result["messages"]
+                ]
+            except Exception:
+                pass
+        return result
 
     def delete_conversation(self, conversation_id: str) -> Dict[str, Any]:
         session = self._load_session_or_raise()
@@ -3183,6 +3242,39 @@ class RuntimeService:
         sessions = sessions[-limit:][::-1]
         return {"ok": True, "cwd": cwd_input or ".", "sessions": sessions}
 
+    def _resolve_kconv_for_conv(self, session: Session, conversation_id: str) -> Optional[bytes]:
+        """加密对话：拿 conv meta 检查 encrypted；是则用 session.k_user_base64 派 K_conv 缓存。
+        非加密 / 缺 K_user / GET 失败 都返回 None（chat 走老明文路径）。"""
+        if not conversation_id:
+            return None
+        try:
+            from client.srp_client import (
+                get_cached_kconv, set_cached_kconv, derive_kconv_from_blob,
+            )
+            cached = get_cached_kconv(conversation_id)
+            if cached is not None:
+                return cached
+            # 拉 conv meta 看 encrypted
+            conv = self.client_remote.get_conversation(
+                base_url=session.server_base_url,
+                access_token=session.access_token,
+                conversation_id=conversation_id,
+                device_id=session.device_id,
+            )
+            if not isinstance(conv, dict) or not conv.get("encrypted"):
+                return None
+            k_conv_blob = conv.get("k_conv_blob")
+            if not k_conv_blob or not session.k_user_base64:
+                return None
+            import base64 as _b64
+            k_user_bytes = _b64.b64decode(session.k_user_base64)
+            kconv = derive_kconv_from_blob(k_conv_blob, k_user_bytes)
+            set_cached_kconv(conversation_id, kconv)
+            return kconv
+        except Exception:
+            # 任何失败都退化为明文路径（server 端会自动 sentinel；不爆栈）
+            return None
+
     def prepare_chat_stream(
         self, payload: Dict[str, Any]
     ) -> Tuple[Session, str, Generator[Dict[str, Any], None, None]]:
@@ -3217,6 +3309,7 @@ class RuntimeService:
                 subscribe_only=True,
                 run_id=run_id,
                 replay_from=max(0, rf),
+                k_conv_bytes=self._resolve_kconv_for_conv(session, conversation_id),
             )
             return session, conversation_id, event_iter
 
@@ -3252,6 +3345,7 @@ class RuntimeService:
             regenerate=regenerate,
             after_user_index=after_user_index,
             flops_refs=flops_refs,
+            k_conv_bytes=self._resolve_kconv_for_conv(session, conversation_id),
         )
         return session, conversation_id, event_iter
 
