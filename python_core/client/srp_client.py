@@ -161,18 +161,44 @@ def srp_upload_k_user(
     access_token: str,
     device_id: str,
     k_user_blob: str,
+    k_user_envelope: Optional[str] = None,
 ) -> Dict[str, Any]:
     """老用户首次 SRP 登录后用 KDK 现场算出的 K_user_blob 上传一次。
     服务端拒绝覆盖已有 k_user_blob（409）；调用方应吞 409 当 no-op。
+
+    k_user_envelope: 可选；K_user 用 steven.pub RSA-OAEP 包的 base64，给 Tier 3 recovery 用。
     """
+    payload: Dict[str, Any] = {"k_user_blob": k_user_blob}
+    if k_user_envelope:
+        payload["k_user_envelope"] = k_user_envelope
     return request_json(
         method="POST",
         base_url=base_url,
         path="/api/srp/upload_k_user",
         token=access_token,
-        payload={"k_user_blob": k_user_blob},
+        payload=payload,
         extra_headers={"X-Flops-Device-Id": device_id},
     )
+
+
+def encrypt_envelope_bytes(plaintext_bytes: bytes, pubkey_pem: str) -> str:
+    """RSA-4096 OAEP-SHA256(bytes, pubkey) → base64。给 K_user envelope (Tier 3) 用。
+    与 backend/user_system/envelope.py + Web SDK + Mobile 字节级互通。
+    """
+    if not isinstance(plaintext_bytes, (bytes, bytearray)):
+        raise RuntimeErrorResponse(500, "plaintext_bytes must be bytes")
+    key = serialization.load_pem_public_key(pubkey_pem.encode("utf-8"))
+    if not isinstance(key, rsa.RSAPublicKey):
+        raise RuntimeErrorResponse(500, "pubkey is not RSA")
+    ct = key.encrypt(
+        bytes(plaintext_bytes),
+        padding.OAEP(
+            mgf=padding.MGF1(algorithm=hashes.SHA256()),
+            algorithm=hashes.SHA256(),
+            label=None,
+        ),
+    )
+    return base64.b64encode(ct).decode("ascii")
 
 
 # =====================================================================
@@ -370,12 +396,20 @@ def srp_login(
         elif access_token:
             k_user = _generate_k_user()
             blob = _wrap_k_user(k_user, kdk)
+            # 顺手包 K_user envelope 给 Tier 3 recovery 用（用 steven.pub）
+            k_user_envelope: Optional[str] = None
+            try:
+                pem = _fetch_recovery_pubkey(base_url, device_id)
+                k_user_envelope = encrypt_envelope_bytes(k_user, pem)
+            except Exception:
+                pass  # envelope 失败不阻塞 K_user 上传
             try:
                 srp_upload_k_user(
                     base_url=base_url,
                     access_token=access_token,
                     device_id=device_id,
                     k_user_blob=blob,
+                    k_user_envelope=k_user_envelope,
                 )
                 data["k_user_base64"] = base64.b64encode(k_user).decode("ascii")
             except RuntimeErrorResponse as up_err:
