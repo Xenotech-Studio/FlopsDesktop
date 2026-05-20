@@ -25,6 +25,16 @@ function tokenFingerprint(token) {
   return `···${t.slice(-8)}`;
 }
 
+// 与 FlowUserSystemSDK 的 storage key 保持一致；Phase 1 起由登录 / 注册流程写入。
+function hasLocalKUser() {
+  try {
+    const v = window.localStorage?.getItem('flowuser_kUser');
+    return typeof v === 'string' && v.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 账号安全：查看全部登录会话；点击行查看详情；「⋯」菜单退出该会话。
  *
@@ -155,16 +165,18 @@ export default function AccountSecurityModal({ open, onClose, userId, onRevokedC
           {userId ? (
             <div className="user-system-edit-profile-userid">
               用户 ID：<code>{userId}</code>
-              <span
-                className="user-system-security-srp-lock"
-                title="当前为加密登录：登录走 SRP 协议，密码不会以明文形式离开本机或被服务器持久化。"
-                aria-label="加密登录"
-              >
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-                  <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
-                  <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-                </svg>
-              </span>
+              {hasLocalKUser() ? (
+                <span
+                  className="user-system-security-srp-lock"
+                  title="安全设备：本机持有加密主密钥（K_user），具备加密通讯能力，可创建端到端加密对话。"
+                  aria-label="安全设备 — 具备加密通讯能力"
+                >
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                    <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                    <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                  </svg>
+                </span>
+              ) : null}
             </div>
           ) : null}
 
