@@ -988,6 +988,13 @@ function App() {
       });
       setSession(result.session);
       syncAuthStorageFromSession(result.session);
+      // K_user (Phase 1)：python_core 在 srp_login 里 materialize 完后塞在
+      // result.k_user_base64；落本机 localStorage 让小锁亮起，后续 K_conv 用
+      try {
+        if (result?.k_user_base64) {
+          window.localStorage?.setItem("flowuser_kUser", result.k_user_base64);
+        }
+      } catch {}
       setPassword("");
       setConversationId("");
       if (typeof coreApi.runtimeInfo === "function") {
@@ -1083,6 +1090,8 @@ function App() {
       }
       await coreApi.logout();
       setSession(null);
+      // 登出清掉本机 K_user，避免下次登录前小锁误亮 / 加密对话被旧 key 错解
+      try { window.localStorage?.removeItem("flowuser_kUser"); } catch {}
       setRuntimeControlError("");
       setConversationId("");
       setShowTokenUsageInChat(true);

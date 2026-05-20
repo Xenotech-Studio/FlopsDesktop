@@ -12,11 +12,14 @@ from __future__ import annotations
 
 import base64
 import secrets
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from argon2.low_level import Type, hash_secret_raw
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from srptools import SRPClientSession, SRPContext, constants
 from srptools.utils import hex_from
 
@@ -97,6 +100,81 @@ def _fetch_recovery_pubkey(base_url: str, device_id: str) -> str:
     return pem
 
 
+# =====================================================================
+# Phase 1：用户数据加密体系（K_user / KDK / AES-GCM）
+# 与 FlowUserSystemSDK/core/data_crypto.js + FlopsMobile/src/lib/srp.ts
+# + backend/data_crypto/aes.py 字节级互通。
+# =====================================================================
+
+_KEY_LEN = 32
+_NONCE_LEN = 12
+_KDK_INFO_PREFIX = b"kuser/"
+
+
+def _derive_kdk(srp_password_hex: str, salt_hex: str, user_id: str) -> bytes:
+    """KDK = HKDF-SHA256(IKM=srp_password, salt=SRP salt, info='kuser/' + userId, 32)。"""
+    return HKDF(
+        algorithm=hashes.SHA256(),
+        length=_KEY_LEN,
+        salt=bytes.fromhex(salt_hex),
+        info=_KDK_INFO_PREFIX + user_id.encode("utf-8"),
+    ).derive(bytes.fromhex(srp_password_hex))
+
+
+def _aes_gcm_encrypt(plaintext: bytes, key: bytes) -> bytes:
+    """nonce(12) || ciphertext || tag(16)。每次调用 nonce 不重复（GCM 复用 nonce = 灾难）。"""
+    if len(key) != _KEY_LEN:
+        raise RuntimeErrorResponse(500, f"K_user key must be {_KEY_LEN} bytes")
+    nonce = secrets.token_bytes(_NONCE_LEN)
+    ct = AESGCM(key).encrypt(nonce, plaintext, None)
+    return nonce + ct
+
+
+def _aes_gcm_decrypt(blob: bytes, key: bytes) -> bytes:
+    if len(key) != _KEY_LEN:
+        raise RuntimeErrorResponse(500, f"K_user key must be {_KEY_LEN} bytes")
+    if len(blob) < _NONCE_LEN + 16:
+        raise RuntimeErrorResponse(500, "K_user blob too short")
+    nonce = blob[:_NONCE_LEN]
+    ct = blob[_NONCE_LEN:]
+    try:
+        return AESGCM(key).decrypt(nonce, ct, None)
+    except InvalidTag as e:
+        raise RuntimeErrorResponse(500, "K_user AES-GCM auth tag verification failed") from e
+
+
+def _wrap_k_user(k_user: bytes, kdk: bytes) -> str:
+    return base64.b64encode(_aes_gcm_encrypt(k_user, kdk)).decode("ascii")
+
+
+def _unwrap_k_user(blob_b64: str, kdk: bytes) -> bytes:
+    return _aes_gcm_decrypt(base64.b64decode(blob_b64), kdk)
+
+
+def _generate_k_user() -> bytes:
+    return secrets.token_bytes(_KEY_LEN)
+
+
+def srp_upload_k_user(
+    *,
+    base_url: str,
+    access_token: str,
+    device_id: str,
+    k_user_blob: str,
+) -> Dict[str, Any]:
+    """老用户首次 SRP 登录后用 KDK 现场算出的 K_user_blob 上传一次。
+    服务端拒绝覆盖已有 k_user_blob（409）；调用方应吞 409 当 no-op。
+    """
+    return request_json(
+        method="POST",
+        base_url=base_url,
+        path="/api/srp/upload_k_user",
+        token=access_token,
+        payload={"k_user_blob": k_user_blob},
+        extra_headers={"X-Flops-Device-Id": device_id},
+    )
+
+
 def srp_login(
     *,
     base_url: str,
@@ -150,6 +228,36 @@ def srp_login(
     if not cli.verify_proof(m2_bytes):
         raise RuntimeErrorResponse(502, "Server proof (M2) verification failed")
 
+    # K_user 生命周期（Phase 1）：与 Web SDK / Mobile 行为一致。
+    # 任何 K_user 异常都不影响登录主流程，只是 result 里不带 k_user_base64
+    # —— renderer 拿不到就当本机暂无 K_user（小锁不亮）。
+    access_token = data.get("access_token")
+    try:
+        kdk = _derive_kdk(srp_pw, salt_hex, user_id)
+        server_blob = data.get("k_user_blob")
+        if server_blob:
+            k_user = _unwrap_k_user(server_blob, kdk)
+            data["k_user_base64"] = base64.b64encode(k_user).decode("ascii")
+        elif access_token:
+            k_user = _generate_k_user()
+            blob = _wrap_k_user(k_user, kdk)
+            try:
+                srp_upload_k_user(
+                    base_url=base_url,
+                    access_token=access_token,
+                    device_id=device_id,
+                    k_user_blob=blob,
+                )
+                data["k_user_base64"] = base64.b64encode(k_user).decode("ascii")
+            except RuntimeErrorResponse as up_err:
+                # 409 = 别的设备已传过；下次登录会从 server 拿正确的，本机这把先弃
+                if getattr(up_err, "status_code", None) != 409:
+                    # 其他错误也是 best-effort 失败
+                    pass
+    except Exception:
+        # K_user 任何异常都不影响 access_token；renderer 端就 "本机暂无 K_user"
+        pass
+
     return data
 
 
@@ -161,12 +269,16 @@ def srp_change_password(
     old_password: str,
     new_password: str,
     device_id: str,
+    current_k_user_base64: Optional[str] = None,
 ) -> Dict[str, Any]:
     """改密。流程：
       1) 用旧密码完成一次 SRP challenge + M1 证明持有
       2) 拉公钥，本地算新 salt / verifier / envelope
-      3) POST /api/srp/change_password 带 old_session_id / old_A / old_M1 +
-         salt / verifier / envelope；服务端 verify old M1 后写入新凭据
+      3) 重封 K_user（复用 current_k_user_base64；没有就新建一把）
+      4) POST /api/srp/change_password 带 old_session_id / old_A / old_M1 +
+         salt / verifier / envelope + k_user_blob
+
+    返回 server 响应里塞 k_user_base64 字段，方便调用方更新本机 K_user。
     """
     # 1) 旧密码 SRP proof
     ch = request_json(
@@ -200,8 +312,22 @@ def srp_change_password(
     new_verifier = _compute_verifier(user_id, new_srp_pw, new_salt)
     new_envelope = _encrypt_envelope(new_password, pubkey_pem)
 
-    # 3) 提交
-    return request_json(
+    # 3) K_user 重封：复用本机现有 K_user；没有就新建（也算 materialize 一把）
+    k_user_bytes: Optional[bytes] = None
+    if current_k_user_base64:
+        try:
+            b = base64.b64decode(current_k_user_base64)
+            if len(b) == _KEY_LEN:
+                k_user_bytes = b
+        except Exception:
+            k_user_bytes = None
+    if k_user_bytes is None:
+        k_user_bytes = _generate_k_user()
+    new_kdk = _derive_kdk(new_srp_pw, new_salt, user_id)
+    rewrapped_k_user_blob = _wrap_k_user(k_user_bytes, new_kdk)
+
+    # 4) 提交
+    result = request_json(
         method="POST",
         base_url=base_url,
         path="/api/srp/change_password",
@@ -213,6 +339,10 @@ def srp_change_password(
             "salt": new_salt,
             "verifier": new_verifier,
             "envelope": new_envelope,
+            "k_user_blob": rewrapped_k_user_blob,
         },
         extra_headers={"X-Flops-Device-Id": device_id},
     )
+    if isinstance(result, dict):
+        result["k_user_base64"] = base64.b64encode(k_user_bytes).decode("ascii")
+    return result

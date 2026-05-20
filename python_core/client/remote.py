@@ -87,12 +87,14 @@ class ClientRemote:
     def change_password(
         self, *, base_url: str, access_token: str, user_id: str,
         old_password: str, new_password: str, device_id: str,
+        current_k_user_base64: Optional[str] = None,
     ) -> Dict[str, Any]:
-        # 内嵌 SRP+envelope 实现见 ./srp_client.py
+        # 内嵌 SRP+envelope+K_user 重封实现见 ./srp_client.py
         from .srp_client import srp_change_password
         return srp_change_password(
             base_url=base_url, access_token=access_token, user_id=user_id,
             old_password=old_password, new_password=new_password, device_id=device_id,
+            current_k_user_base64=current_k_user_base64,
         )
 
     def list_sessions(self, *, base_url: str, access_token: str, device_id: str) -> Dict[str, Any]:

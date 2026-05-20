@@ -72,7 +72,18 @@ export default function ChangePasswordModal({ open, onClose, userId, onSuccess }
         if (!core || typeof core.changePassword !== 'function') {
           throw new Error('Core bridge is not available');
         }
-        await core.changePassword({ old_password: oldPassword, new_password: newPassword });
+        // K_user 重封：本机现有的 K_user 上传，让 python_core 用 KDK_new 重封；
+        // 成功后 python_core 返回 k_user_base64（同一把明文，新包装），更新 localStorage
+        let currentKUser = null;
+        try { currentKUser = window.localStorage?.getItem('flowuser_kUser') || null; } catch {}
+        const result = await core.changePassword({
+          old_password: oldPassword,
+          new_password: newPassword,
+          current_k_user_base64: currentKUser,
+        });
+        if (result?.k_user_base64) {
+          try { window.localStorage?.setItem('flowuser_kUser', result.k_user_base64); } catch {}
+        }
         setIsSaving(false);
         reset();
         onClose();

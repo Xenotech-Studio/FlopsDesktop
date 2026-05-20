@@ -947,12 +947,18 @@ class RuntimeService:
         if isinstance(user_info, dict):
             user_info.pop("password", None)
 
+        # K_user 由 srp_client.srp_login materialize 后塞在 result["k_user_base64"]；
+        # renderer 拿到后写入 localStorage 'flowuser_kUser' 让小锁亮起。
+        # 不存在 = 本机暂无 K_user（renderer 端不报错，UI 上小锁不亮）。
+        k_user_b64 = result.get("k_user_base64") if isinstance(result, dict) else None
+
         return {
             "ok": True,
             "message": "Login successful",
             "session": session.to_dict(),
             "user": user_info,
             "device": {"device_id": device_id, "device_name": device_name},
+            "k_user_base64": k_user_b64,
         }
 
     def logout(self) -> Dict[str, Any]:
@@ -967,6 +973,9 @@ class RuntimeService:
         new_pw = (payload.get("new_password") or "").strip()
         if not old_pw or not new_pw:
             raise RuntimeErrorResponse(400, "old_password and new_password are required")
+        # renderer 把本机当前 K_user（如有）传上来，让 srp_client 用 KDK_new 重封；
+        # 没传就让 srp_client 新建一把 K_user（顺手 materialize 体系）
+        current_k_user = payload.get("current_k_user_base64") or None
         result = self.client_remote.change_password(
             base_url=session.server_base_url,
             access_token=session.access_token,
@@ -974,8 +983,14 @@ class RuntimeService:
             old_password=old_pw,
             new_password=new_pw,
             device_id=session.device_id,
+            current_k_user_base64=current_k_user,
         )
-        return {"ok": True, "message": result.get("message", "Password changed successfully")}
+        return {
+            "ok": True,
+            "message": result.get("message", "Password changed successfully"),
+            # 调用方拿到后更新 localStorage 'flowuser_kUser'
+            "k_user_base64": result.get("k_user_base64") if isinstance(result, dict) else None,
+        }
 
     def get_user_info(self, user_id: str) -> Dict[str, Any]:
         session = self.store.load()
