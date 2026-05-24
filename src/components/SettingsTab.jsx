@@ -40,6 +40,16 @@ const DEFAULT_MEMORY_LONG_MAX = 32000;
 const DEFAULT_MEMORY_RECENT_MAX = 12000;
 const DEFAULT_MEMORY_DAY_MAX = 8000;
 
+/** 与 FlowUserSystemSDK / AccountSecurityModal 共用判定：本机持有 K_user。 */
+function hasLocalKUser() {
+  try {
+    const v = window.localStorage?.getItem("flowuser_kUser");
+    return typeof v === "string" && v.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 /** 服务端 artifact_changelog：整库数组（新）或旧版单对象 { version, changes }，按本条发行版本取 changes */
 function linesFromArtifactChangelog(artifact, releaseVersion) {
   if (artifact == null) return [];
@@ -1927,6 +1937,18 @@ export default function SettingsTab({
                 <div className="settings-account-meta">
                   <div className="settings-account-name">
                     {accountProfile?.nickname?.trim() ? accountProfile.nickname : "未设置昵称"}
+                    {hasLocalKUser() ? (
+                      <span
+                        className="settings-account-name-lock"
+                        title="安全设备：本机持有加密主密钥（K_user），具备加密通讯能力，可创建端到端加密对话。"
+                        aria-label="安全设备 — 具备加密通讯能力"
+                      >
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                          <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                          <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                        </svg>
+                      </span>
+                    ) : null}
                   </div>
                   <div className="settings-account-id">
                     <span className="settings-account-id-label">用户 ID</span>

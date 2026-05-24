@@ -1,6 +1,6 @@
 {
     "name": "FlopsDesktop",
-    "version": "0.0.22",
+    "version": "0.1.0",
     "main": "main.js",
     "license": "MIT",
     "scripts": {

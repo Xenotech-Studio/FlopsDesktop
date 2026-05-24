@@ -399,11 +399,16 @@ class ClientRemote:
         timeout: int = 900,
         flops_refs: Optional[Any] = None,
         k_conv_bytes: Optional[bytes] = None,
+        k_agent_bytes: Optional[bytes] = None,
     ) -> Generator[Dict[str, Any], None, None]:
         """Stream chat events via server chat_v2 (aligned with FlopsWeb).
 
         k_conv_bytes 给 = 加密对话：自动用 transport.pub 包成 k_conv_wire 附 body；
         SSE 收到 encrypted_chunk type 时用 K_conv 解出内层 JSON 再 yield。
+
+        k_agent_bytes 给 = bound agent 是 encrypted：自动用 transport.pub 包成
+        k_agent_wire 附 body。server 校验 encrypted agent 的 chat_v2 必须带，
+        否则 400。
         """
         url = base_url.rstrip("/") + f"/api/conversations/{conversation_id}/chat_v2"
         body: Dict[str, Any] = {"device_id": device_id}
@@ -427,11 +432,18 @@ class ClientRemote:
             and len(flops_refs) > 0
         ):
             body["flops_refs"] = flops_refs
-        # 加密对话：拿 transport.pub 包 K_conv 进 body
-        if k_conv_bytes is not None:
-            from .srp_client import fetch_transport_pubkey, wrap_kconv_for_wire
+        # 加密对话 / agent：拿 transport.pub 包 K_conv / K_agent 进 body
+        if k_conv_bytes is not None or k_agent_bytes is not None:
+            from .srp_client import (
+                fetch_transport_pubkey,
+                wrap_kconv_for_wire,
+                wrap_kagent_for_wire,
+            )
             pem = fetch_transport_pubkey(base_url, device_id)
-            body["k_conv_wire"] = wrap_kconv_for_wire(k_conv_bytes, pem)
+            if k_conv_bytes is not None:
+                body["k_conv_wire"] = wrap_kconv_for_wire(k_conv_bytes, pem)
+            if k_agent_bytes is not None:
+                body["k_agent_wire"] = wrap_kagent_for_wire(k_agent_bytes, pem)
         payload = json.dumps(body).encode("utf-8")
         req = urllib.request.Request(
             url=url,

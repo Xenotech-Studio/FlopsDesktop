@@ -289,6 +289,67 @@ def clear_cached_kconv(conv_id: Optional[str] = None) -> None:
         _kconv_cache.clear()
 
 
+# ============================================================
+# K_agent（per-agent）
+# ============================================================
+# 跟 K_conv 完全平行：server 在 agent record 存 k_agent_blob = AES-GCM(K_agent,
+# K_user)；client 拿到后用 K_user 解出 K_agent 缓存（per agent_id，多个 conv
+# 共享同一 K_agent）。chat_v2 发送时若 bound agent 是 encrypted，把 K_agent 用
+# transport.pub 包成 k_agent_wire 附在 body 里。
+#
+# Web / Mobile 规范实现：FlopsWeb/src/userSystem/core/data_crypto.js 的 K_agent
+# 段、FlopsMobile/src/lib/srp.ts。
+
+_kagent_cache: Dict[str, bytes] = {}
+
+
+def derive_kagent_from_blob(k_agent_blob_b64: str, k_user_bytes: bytes) -> bytes:
+    if not k_agent_blob_b64 or len(k_user_bytes) != _KEY_LEN:
+        raise RuntimeErrorResponse(500, "derive_kagent_from_blob: invalid inputs")
+    blob = base64.b64decode(k_agent_blob_b64)
+    kagent = _aes_gcm_decrypt(blob, k_user_bytes)
+    if len(kagent) != _KEY_LEN:
+        raise RuntimeErrorResponse(500, "K_agent must be 32 bytes")
+    return kagent
+
+
+def wrap_kagent_for_wire(kagent_bytes: bytes, transport_pub_pem: str) -> str:
+    """RSA-OAEP-SHA256(K_agent, transport.pub) → base64。每次 chat_v2 POST 重算。"""
+    if len(kagent_bytes) != _KEY_LEN:
+        raise RuntimeErrorResponse(500, f"K_agent must be {_KEY_LEN} bytes")
+    pub = serialization.load_pem_public_key(transport_pub_pem.encode("utf-8"))
+    if not isinstance(pub, rsa.RSAPublicKey):
+        raise RuntimeErrorResponse(500, "transport pubkey is not RSA")
+    ct = pub.encrypt(
+        kagent_bytes,
+        padding.OAEP(
+            mgf=padding.MGF1(algorithm=hashes.SHA256()),
+            algorithm=hashes.SHA256(),
+            label=None,
+        ),
+    )
+    return base64.b64encode(ct).decode("ascii")
+
+
+def set_cached_kagent(agent_id: str, kagent_bytes: bytes) -> None:
+    if not agent_id or len(kagent_bytes) != _KEY_LEN:
+        return
+    _kagent_cache[agent_id] = kagent_bytes
+
+
+def get_cached_kagent(agent_id: str) -> Optional[bytes]:
+    if not agent_id:
+        return None
+    return _kagent_cache.get(agent_id)
+
+
+def clear_cached_kagent(agent_id: Optional[str] = None) -> None:
+    if agent_id:
+        _kagent_cache.pop(agent_id, None)
+    else:
+        _kagent_cache.clear()
+
+
 def decrypt_message_local(msg: Dict[str, Any], k_conv: bytes) -> Dict[str, Any]:
     """每个 ciphertext 字段独立解；某字段坏不影响其他字段。"""
     if not isinstance(msg, dict):

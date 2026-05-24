@@ -969,8 +969,13 @@ class RuntimeService:
         # 顺手清掉 K_conv 内存缓存 + transport.pub 缓存（重新登录 transport.pub 仍有效，
         # 但为了对齐 Web logout 的"全清"语义，清掉无害）
         try:
-            from client.srp_client import clear_cached_kconv, reset_transport_pubkey_cache
+            from ...client.srp_client import (
+                clear_cached_kconv,
+                clear_cached_kagent,
+                reset_transport_pubkey_cache,
+            )
             clear_cached_kconv()
+            clear_cached_kagent()
             reset_transport_pubkey_cache()
         except Exception:
             pass
@@ -1005,8 +1010,9 @@ class RuntimeService:
             except Exception:
                 pass
             try:
-                from client.srp_client import clear_cached_kconv
+                from ...client.srp_client import clear_cached_kconv, clear_cached_kagent
                 clear_cached_kconv()  # K_user 概念上没变，但保险起见清掉所有 K_conv 缓存
+                clear_cached_kagent()
             except Exception:
                 pass
         return {
@@ -1149,7 +1155,7 @@ class RuntimeService:
                 raise RuntimeErrorResponse(400, "本机无 K_user（未登录或未 materialize），无法创建加密对话")
             try:
                 import base64 as _b64, secrets as _secrets
-                from client.srp_client import _aes_gcm_encrypt
+                from ...client.srp_client import _aes_gcm_encrypt
                 k_user_bytes = _b64.b64decode(session.k_user_base64)
                 kconv_bytes = _secrets.token_bytes(32)
                 k_conv_blob = _b64.b64encode(_aes_gcm_encrypt(kconv_bytes, k_user_bytes)).decode("ascii")
@@ -1170,7 +1176,7 @@ class RuntimeService:
             conv_id = str(created.get("id") or "").strip()
             if conv_id:
                 try:
-                    from client.srp_client import set_cached_kconv
+                    from ...client.srp_client import set_cached_kconv
                     set_cached_kconv(conv_id, kconv_bytes)
                 except Exception:
                     pass
@@ -1183,6 +1189,39 @@ class RuntimeService:
             access_token=session.access_token,
             device_id=session.device_id,
         )
+        # 加密 conv title 本地解：列表里每条 encrypted conv 都带
+        # (title_ciphertext, k_conv_blob)，用 K_user 派 K_conv 后本地解出 title 写回。
+        # 单条解失败保留原 sentinel，不抛错；K_user 缺失整段跳过。
+        try:
+            if isinstance(conversations, list) and session.k_user_base64:
+                from ...client.srp_client import (
+                    derive_kconv_from_blob,
+                    get_cached_kconv,
+                    set_cached_kconv,
+                    _aes_gcm_decrypt,
+                )
+                import base64 as _b64
+                import json as _json
+                k_user_bytes = _b64.b64decode(session.k_user_base64)
+                for c in conversations:
+                    if not isinstance(c, dict) or not c.get("encrypted"):
+                        continue
+                    ct = c.get("title_ciphertext")
+                    if not ct:
+                        continue
+                    try:
+                        kconv = get_cached_kconv(c.get("id", ""))
+                        if kconv is None and c.get("k_conv_blob"):
+                            kconv = derive_kconv_from_blob(c["k_conv_blob"], k_user_bytes)
+                            set_cached_kconv(c.get("id", ""), kconv)
+                        if not kconv:
+                            continue
+                        pt = _aes_gcm_decrypt(_b64.b64decode(ct), kconv)
+                        c["title"] = _json.loads(pt.decode("utf-8"))
+                    except Exception:
+                        pass
+        except Exception:
+            pass
         return {"ok": True, "conversations": conversations}
 
     def list_agents(self) -> Dict[str, Any]:
@@ -1225,7 +1264,7 @@ class RuntimeService:
         # 加密对话：本机派 K_conv 解 messages，让 renderer 拿到的是明文
         if isinstance(conversation, dict) and conversation.get("encrypted"):
             try:
-                from client.srp_client import (
+                from ...client.srp_client import (
                     get_cached_kconv, set_cached_kconv,
                     derive_kconv_from_blob, decrypt_message_local,
                 )
@@ -1235,11 +1274,24 @@ class RuntimeService:
                     k_user_bytes = _b64.b64decode(session.k_user_base64)
                     kconv = derive_kconv_from_blob(conversation["k_conv_blob"], k_user_bytes)
                     set_cached_kconv(conversation_id, kconv)
-                if kconv is not None and isinstance(conversation.get("messages"), list):
-                    conversation["messages"] = [
-                        decrypt_message_local(m, kconv) if isinstance(m, dict) else m
-                        for m in conversation["messages"]
-                    ]
+                if kconv is not None:
+                    if isinstance(conversation.get("messages"), list):
+                        conversation["messages"] = [
+                            decrypt_message_local(m, kconv) if isinstance(m, dict) else m
+                            for m in conversation["messages"]
+                        ]
+                    # conv 自身的 title 也是密文 + sentinel；renderer 顶栏读
+                    # conversation.title，得就地替换。
+                    ct = conversation.get("title_ciphertext")
+                    if isinstance(ct, str) and ct:
+                        try:
+                            from ...client.srp_client import _aes_gcm_decrypt
+                            import base64 as _b64
+                            import json as _json
+                            pt = _aes_gcm_decrypt(_b64.b64decode(ct), kconv)
+                            conversation["title"] = _json.loads(pt.decode("utf-8"))
+                        except Exception:
+                            pass
             except Exception:
                 # 解密失败：messages 保留 sentinel，UI 起码不崩
                 pass
@@ -1264,7 +1316,7 @@ class RuntimeService:
             kconv = None
         if kconv is not None and isinstance(result, dict) and isinstance(result.get("messages"), list):
             try:
-                from client.srp_client import decrypt_message_local
+                from ...client.srp_client import decrypt_message_local
                 result["messages"] = [
                     decrypt_message_local(m, kconv) if isinstance(m, dict) else m
                     for m in result["messages"]
@@ -3277,7 +3329,7 @@ class RuntimeService:
         if not conversation_id:
             return None
         try:
-            from client.srp_client import (
+            from ...client.srp_client import (
                 get_cached_kconv, set_cached_kconv, derive_kconv_from_blob,
             )
             cached = get_cached_kconv(conversation_id)
@@ -3302,6 +3354,50 @@ class RuntimeService:
             return kconv
         except Exception:
             # 任何失败都退化为明文路径（server 端会自动 sentinel；不爆栈）
+            return None
+
+    def _resolve_kagent_for_conv(self, session: Session, conversation_id: str) -> Optional[bytes]:
+        """加密 agent：从 conv meta 的 agent_profile 拿 k_agent_blob，用 K_user 派
+        K_agent 缓存（per agent_id，多 conv 共享）。chat_v2 给加密 agent 不带
+        k_agent_wire 时 server 会 400。
+
+        非加密 agent / 缺 K_user / GET 失败 都返回 None。"""
+        if not conversation_id:
+            return None
+        try:
+            from ...client.srp_client import (
+                get_cached_kagent, set_cached_kagent, derive_kagent_from_blob,
+            )
+            # 拉 conv meta 看 agent_profile.encrypted + k_agent_blob
+            conv = self.client_remote.get_conversation(
+                base_url=session.server_base_url,
+                access_token=session.access_token,
+                conversation_id=conversation_id,
+                device_id=session.device_id,
+            )
+            if not isinstance(conv, dict):
+                return None
+            agent_profile = conv.get("agent_profile") or {}
+            if not isinstance(agent_profile, dict) or not agent_profile.get("encrypted"):
+                return None
+            agent_id = str(
+                agent_profile.get("agent_id") or conv.get("bound_agent_id") or ""
+            ).strip()
+            if not agent_id:
+                return None
+            cached = get_cached_kagent(agent_id)
+            if cached is not None:
+                return cached
+            k_agent_blob = agent_profile.get("k_agent_blob")
+            if not k_agent_blob or not session.k_user_base64:
+                return None
+            import base64 as _b64
+            k_user_bytes = _b64.b64decode(session.k_user_base64)
+            kagent = derive_kagent_from_blob(k_agent_blob, k_user_bytes)
+            set_cached_kagent(agent_id, kagent)
+            return kagent
+        except Exception:
+            # 失败退化为不发 k_agent_wire（server 会 400，但比崩进程好定位）
             return None
 
     def prepare_chat_stream(
@@ -3339,6 +3435,7 @@ class RuntimeService:
                 run_id=run_id,
                 replay_from=max(0, rf),
                 k_conv_bytes=self._resolve_kconv_for_conv(session, conversation_id),
+                k_agent_bytes=self._resolve_kagent_for_conv(session, conversation_id),
             )
             return session, conversation_id, event_iter
 
@@ -3375,6 +3472,7 @@ class RuntimeService:
             after_user_index=after_user_index,
             flops_refs=flops_refs,
             k_conv_bytes=self._resolve_kconv_for_conv(session, conversation_id),
+            k_agent_bytes=self._resolve_kagent_for_conv(session, conversation_id),
         )
         return session, conversation_id, event_iter
 

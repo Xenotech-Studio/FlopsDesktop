@@ -3481,6 +3481,23 @@ html[data-theme="dark"] .chat-reload-pending-banner {
   margin-bottom: 4px;
 }
 
+/* 加密小锁 — 与 AccountSecurityModal 的 .user-system-security-srp-lock 视觉一致 */
+.settings-account-name-lock {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: 6px;
+  color: var(--color-success, #2e8b57);
+  vertical-align: -2px;
+  cursor: help;
+  opacity: 0.85;
+  transition: opacity 0.15s ease;
+}
+
+.settings-account-name-lock:hover {
+  opacity: 1;
+}
+
 .settings-account-id {
   font-size: 12px;
   color: #737373;
@@ -5239,4 +5256,74 @@ html[data-theme="dark"] .composer-attach-menu {
 
 .welcome-dialog-btn {
   min-width: 80px;
+}
+
+/* 全屏暗色面板（无白卡片）— 与 FlopsMobile EncryptionReloginOverlay 风格一致：
+ *   backdrop = rgba(15,15,18,0.94), 标题白色 22px, 正文半透明白 14px, pill 按钮。 */
+.encryption-relogin-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1100;
+  background: rgba(15, 15, 18, 0.94);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  box-sizing: border-box;
+}
+
+.encryption-relogin-card {
+  width: 100%;
+  max-width: 420px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.encryption-relogin-title {
+  margin: 0;
+  color: #ffffff;
+  font-size: 22px;
+  font-weight: 600;
+  text-align: center;
+}
+
+.encryption-relogin-message {
+  margin: 0;
+  color: rgba(255, 255, 255, 0.82);
+  font-size: 14px;
+  line-height: 22px;
+  text-align: center;
+}
+
+.encryption-relogin-actions {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.encryption-relogin-btn {
+  padding: 12px 22px;
+  border-radius: 9999px;
+  font-size: 14px;
+  font-weight: 600;
+  border: 1px solid transparent;
+  cursor: pointer;
+  line-height: 1;
+}
+
+.encryption-relogin-btn-primary {
+  background: #ffffff;
+  color: #111111;
+}
+
+.encryption-relogin-btn-ghost {
+  background: transparent;
+  border-color: rgba(255, 255, 255, 0.35);
+  color: #ffffff;
+  font-weight: 500;
 }

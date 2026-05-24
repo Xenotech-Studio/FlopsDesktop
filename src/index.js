@@ -11,6 +11,7 @@ import LoginForm from "./components/LoginForm.jsx";
 import FloatBallOverlay from "./components/FloatBallOverlay.jsx";
 import FloatBallQuickChatOverlay from "./components/FloatBallQuickChatOverlay.jsx";
 import WelcomeDialog from "./components/WelcomeDialog.jsx";
+import EncryptionReloginOverlay from "./components/EncryptionReloginOverlay.jsx";
 import SettingsTab from "./components/SettingsTab.jsx";
 import ChatTab from "./components/ChatTab.jsx";
 import "./app.css";
@@ -1904,6 +1905,7 @@ function App() {
         fromDoubleClick={welcomeDialogFromDoubleClick}
         changelogByVersion={changelogByVersion}
       />
+      <EncryptionReloginOverlay session={session} onLogout={handleLogout} />
     </div>
   );
 }
