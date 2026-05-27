@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.1",
+    "date": "2026-05-27",
+    "changes": [
+      "启动 banner 加 [cli] 当前版本号一行(与 [core] / [user]+[device] 配齐)"
+    ]
+  },
+  {
     "version": "0.1.0",
     "date": "2026-05-27",
     "changes": [

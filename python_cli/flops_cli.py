@@ -733,13 +733,15 @@ def print_runtime_status_human(data: Dict[str, Any]) -> None:
 
 
 def print_interactive_core_hint() -> None:
-    """进入对话模式时的 core/身份 banner（fetch_core_runtime_info,与 GUI 同路径）。
+    """进入对话模式时的 banner:[cli] / [core] / [user] · [device] 三行配齐。
 
     顺手做两件 0.1.0 引入的事:
       - cli 同包期望 core 版本 ≠ 本机 core 当前版本 → 看 executor_running_tasks_count
         为 0 则静默 restart core(自动捡起新版二进制),非 0 则警告由用户决定;
       - 显示当前登录账号 + device 一行,防 cli 被别的账号 session 占着没察觉。
     """
+    # 0.1.1: 顶部加一行 [cli] X.Y.Z,与下方 [core] 版本配对,用户一眼看出 cli/core 各是几
+    print(f"[cli] {_local_cli_version()}")
     try:
         ri = fetch_core_runtime_info(timeout=25)
     except (OSError, urllib.error.HTTPError, ValueError, json.JSONDecodeError):
