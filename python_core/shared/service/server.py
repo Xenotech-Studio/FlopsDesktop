@@ -27,7 +27,7 @@ def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: Dict[s
 def _set_cors_headers(handler: BaseHTTPRequestHandler) -> None:
     handler.send_header("Access-Control-Allow-Origin", "*")
     handler.send_header("Access-Control-Allow-Methods", "GET,POST,PUT,OPTIONS")
-    handler.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+    handler.send_header("Access-Control-Allow-Headers", "*")
 
 
 def _normalize_api_path(path: str) -> str:
