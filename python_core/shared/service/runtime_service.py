@@ -63,6 +63,14 @@ from ..chat_payload import (
 _TOOL_TIMEOUT_CAP_SEC = 86400
 _SKILL_ZIP_MAX_BYTES = 50 * 1024 * 1024
 
+# local_read_file 命中这些扩展名时走视觉路径(上传 COS + 注入 isMeta user),不再当文本读。
+# SVG 故意不在内:模型可直接看 XML 源码,无需走视觉通道。
+_AGENT_VISION_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+# 长边或字节数任一超阈值触发 Pillow 缩放;低于阈值的小图直接原图上传,保细节。
+_AGENT_VISION_RESIZE_LONG_EDGE = 2048
+_AGENT_VISION_RESIZE_BYTES = 4 * 1024 * 1024
+_AGENT_VISION_RESIZE_JPEG_QUALITY = 82
+
 
 def _basename_for_upload(name: str) -> str:
     b = (name or "file.bin").replace("\\", "/").split("/")[-1].strip()
@@ -2417,6 +2425,11 @@ class RuntimeService:
         if not target_path.is_file():
             raise RuntimeErrorResponse(400, "Path is not a file")
 
+        # 图片扩展名:走 COS 上传 + isMeta user 注入路径,模型直接获得视觉输入。
+        # 退化:Pillow 不可用时不做缩放,大图依赖 server 端 FILE_TO_URL_MAX_BYTES 兜底。
+        if target_path.suffix.lower() in _AGENT_VISION_IMAGE_EXTS:
+            return self._read_image_for_agent_vision(target_path)
+
         try:
             content = run_summary.safe_read_text(target_path, max_bytes=max_bytes)
         except Exception as exc:
@@ -2436,6 +2449,122 @@ class RuntimeService:
             "path": str(target_path),
             "content": content,
             "truncated": truncated,
+        }
+
+    def _maybe_resize_image_for_vision(
+        self, src: Path
+    ) -> Tuple[Path, Dict[str, Any], Optional[Path]]:
+        """长边或字节超阈值时用 Pillow 缩到 2048 边、JPEG q=82,写工作区临时文件。
+
+        返回 (用于上传的路径, 元数据, 需要 caller 删除的临时文件路径 or None)。
+        Pillow 不可用或读图失败时直接返回原图路径,不阻断流程。
+        """
+        meta: Dict[str, Any] = {"resized": False}
+        try:
+            from PIL import Image  # type: ignore
+        except ImportError:
+            return src, meta, None
+
+        try:
+            with Image.open(src) as img:
+                orig_w, orig_h = img.size
+                file_size = src.stat().st_size
+                meta["original_width"] = orig_w
+                meta["original_height"] = orig_h
+                need_resize = (
+                    max(orig_w, orig_h) > _AGENT_VISION_RESIZE_LONG_EDGE
+                    or file_size > _AGENT_VISION_RESIZE_BYTES
+                )
+                if not need_resize:
+                    meta["width"] = orig_w
+                    meta["height"] = orig_h
+                    return src, meta, None
+                img2 = img.copy()
+
+            img2.thumbnail(
+                (_AGENT_VISION_RESIZE_LONG_EDGE, _AGENT_VISION_RESIZE_LONG_EDGE),
+                Image.Resampling.LANCZOS,
+            )
+            # JPEG 不支持 alpha,带透明的统一展平到白底再存
+            if img2.mode in ("RGBA", "LA"):
+                bg = Image.new("RGB", img2.size, (255, 255, 255))
+                bg.paste(img2, mask=img2.split()[-1])
+                img2 = bg
+            elif img2.mode == "P":
+                img2 = img2.convert("RGBA")
+                bg = Image.new("RGB", img2.size, (255, 255, 255))
+                bg.paste(img2, mask=img2.split()[-1])
+                img2 = bg
+            elif img2.mode != "RGB":
+                img2 = img2.convert("RGB")
+
+            tmp_dir = self._workspace_root() / ".flops_tmp" / "vision"
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            tmp_path = tmp_dir / f"{uuid.uuid4().hex}.jpg"
+            img2.save(
+                tmp_path,
+                "JPEG",
+                quality=_AGENT_VISION_RESIZE_JPEG_QUALITY,
+                optimize=True,
+            )
+            meta["resized"] = True
+            meta["width"] = img2.size[0]
+            meta["height"] = img2.size[1]
+            return tmp_path, meta, tmp_path
+        except Exception:
+            return src, meta, None
+
+    def _read_image_for_agent_vision(self, target_path: Path) -> Dict[str, Any]:
+        """local_read_file 命中图片扩展时:Pillow 量尺寸+按需缩放→走 local_file_to_attachment_url 上传 COS。
+
+        返回结构里 kind="image" 是服务端注入 isMeta user image_url 的判别 key。
+        """
+        try:
+            original_bytes = int(target_path.stat().st_size)
+        except OSError as exc:
+            return {
+                "ok": False,
+                "success": False,
+                "error": f"stat failed: {exc}",
+                "path": str(target_path),
+            }
+
+        upload_path, meta, tmp_to_clean = self._maybe_resize_image_for_vision(target_path)
+        try:
+            upload_result = self.local_file_to_attachment_url(
+                {"path": str(upload_path), "folder": "agent-vision"},
+            )
+        finally:
+            if tmp_to_clean is not None:
+                try:
+                    tmp_to_clean.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        if not upload_result.get("ok"):
+            return {
+                "ok": False,
+                "success": False,
+                "error": upload_result.get("error") or "image upload failed",
+                "path": str(target_path),
+            }
+
+        return {
+            "ok": True,
+            "success": True,
+            "kind": "image",
+            "path": str(target_path),
+            "filename": target_path.name,
+            "url": upload_result.get("url"),
+            "mime_type": upload_result.get("mime_type"),
+            "original_bytes": original_bytes,
+            "displayed_bytes": upload_result.get("size_bytes"),
+            "width": meta.get("width"),
+            "height": meta.get("height"),
+            "resized": bool(meta.get("resized")),
+            "original_width": meta.get("original_width"),
+            "original_height": meta.get("original_height"),
+            "hint": "图片已转 COS URL,服务端会在本轮工具结果后追加 isMeta user 的 image_url,下一轮你即可直接观察图像内容。",
         }
 
     def local_file_to_attachment_url(
