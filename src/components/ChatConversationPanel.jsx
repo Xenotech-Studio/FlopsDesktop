@@ -4,6 +4,7 @@ import {
   UsageHoverTooltip,
   USAGE_HINT_INLINE_ELLIPSIS_CLASS,
   resolveContextCompressDividerPlacement,
+  RegenerateConfirmModal,
   FlowDocItemMetaProvider,
   ChatScrollRootContext,
 } from "../flops-chat-ui";
@@ -208,6 +209,9 @@ function ChatConversationPanel({
 }) {
   const [messages, setMessages] = useState([]);
   const [rawServerMessages, setRawServerMessages] = useState([]);
+  /** 重新回复非最新 user 命中 server 409 安全闸时弹的自定义确认 modal；null = 关闭。
+   *  shape: { detail, afterUserIndex, editedPayload } */
+  const [regenConfirmRequest, setRegenConfirmRequest] = useState(null);
   const [usageStats, setUsageStats] = useState(null);
   const [usageRuns, setUsageRuns] = useState([]);
   const [activeContextSummaryId, setActiveContextSummaryId] = useState(null);
@@ -2060,35 +2064,14 @@ function ChatConversationPanel({
         e.detail.error === "non_latest_regenerate_requires_confirm" &&
         !confirmNonLatestRegenerate
       ) {
-        // server 安全闸：本次 regenerate target 不是最新 user，会丢中间消息——弹窗二次确认。
-        // 不能优先用 setMessages 的"已截断"中间态，得先 hydrate 把 UI 拉回真实状态再问用户。
+        // server 安全闸：本次 regenerate target 不是最新 user，会丢中间消息。
+        // 先把 UI 从乐观截断态拉回真实状态，再开自定义全屏 modal（共享自 flops-chat-ui）。
         await hydrateFromServerConversation();
-        const d = e.detail;
-        const lines = [
-          "这次重新回复的不是最新一条 user 消息，会丢掉中间所有消息。",
-          "",
-          `要重新回复的：${d.target_preview || "(无预览)"}`,
-          `当前最新 user：${d.latest_preview || "(无预览)"}`,
-          `会丢掉 ${d.messages_to_drop ?? "?"} 条消息。`,
-          "",
-          "确定继续吗？",
-        ];
-        const ok = typeof window !== "undefined" && window.confirm(lines.join("\n"));
-        if (ok) {
-          // 重试时带 confirm 标志绕过安全闸
-          setStreamingText("");
-          setCurrentAssistantBlocks([]);
-          setStreamStatus("");
-          setLoading(false);
-          currentStreamAbortRef.current = null;
-          manualStopRef.current = false;
-          setSubmittingSafetyReviewId("");
-          await handleRegenerateRef.current?.(afterUserIndex, editedPayload, {
-            confirmNonLatestRegenerate: true,
-          });
-          return;
-        }
-        // 用户取消：UI 已 hydrate，啥也不留
+        setRegenConfirmRequest({
+          detail: e.detail,
+          afterUserIndex,
+          editedPayload,
+        });
       } else {
         const errMsg = e?.name === "AbortError" ? "已手动停止本轮执行。" : e.message || String(e);
         onError?.("");
@@ -2809,6 +2792,22 @@ function ChatConversationPanel({
       ) : null}
       </div>
     </div>
+    <RegenerateConfirmModal
+      open={Boolean(regenConfirmRequest)}
+      detail={regenConfirmRequest?.detail}
+      onCancel={() => setRegenConfirmRequest(null)}
+      onConfirm={() => {
+        const payload = regenConfirmRequest;
+        setRegenConfirmRequest(null);
+        if (payload) {
+          void handleRegenerateRef.current?.(
+            payload.afterUserIndex,
+            payload.editedPayload,
+            { confirmNonLatestRegenerate: true },
+          );
+        }
+      }}
+    />
     </FlowDocItemMetaProvider>
   );
 }
