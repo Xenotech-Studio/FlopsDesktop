@@ -1965,10 +1965,11 @@ function ChatConversationPanel({
     }
 
     setMessages((prev) => {
+      // afterUserIndex 数的是非 isMeta user（跟 server / VirtualMessageList 口径一致）
       let userCount = 0;
       let keepThroughIdx = -1;
       for (let i = 0; i < prev.length; i++) {
-        if (prev[i].role === "user") {
+        if (prev[i].role === "user" && !prev[i].isMeta) {
           userCount++;
           if (userCount === afterUserIndex + 1) {
             keepThroughIdx = i;
