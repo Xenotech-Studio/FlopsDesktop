@@ -31,15 +31,35 @@ export async function streamChatMessage(runtimeBaseUrl, payload, onEvent, signal
   });
   if (!response.ok) {
     let detail = `Runtime stream failed: ${response.status}`;
+    let structured = null;
     try {
       const errorPayload = await response.json();
       if (errorPayload && errorPayload.error) {
         detail = errorPayload.error;
       }
+      // FastAPI HTTPException 形态：{ detail: { error: "...", message, ... } }
+      // 把 detail 完整带回去，让上层针对特定 error code（如 regenerate 二次确认）弹窗处理。
+      if (
+        errorPayload &&
+        errorPayload.detail &&
+        typeof errorPayload.detail === "object"
+      ) {
+        structured = errorPayload.detail;
+        if (typeof structured.message === "string") {
+          detail = structured.message;
+        } else if (typeof structured.error === "string") {
+          detail = structured.error;
+        }
+      }
     } catch (_e) {
       // Ignore parse error and use fallback message.
     }
-    throw new Error(detail);
+    const err = new Error(detail);
+    if (structured) {
+      err.httpStatus = response.status;
+      err.detail = structured;
+    }
+    throw err;
   }
   if (!response.body) {
     throw new Error("Runtime stream response has no body");

@@ -1939,7 +1939,7 @@ function ChatConversationPanel({
     }
   }
 
-  async function handleRegenerate(afterUserIndex, editedPayload) {
+  async function handleRegenerate(afterUserIndex, editedPayload, opts) {
     if (!panelId || !coreApi?.runtimeBaseUrl || afterUserIndex == null) return;
     let editedMessage = undefined;
     let editedFlopsRefs = undefined;
@@ -1951,7 +1951,10 @@ function ChatConversationPanel({
         editedFlopsRefs = editedPayload.flops_refs;
       }
     }
-    if (editedMessage === undefined && loading) return;
+    const confirmNonLatestRegenerate = Boolean(opts && opts.confirmNonLatestRegenerate);
+    // 内部 confirm-retry 路径豁免 loading bail：外层 catch 把 loading 清掉了但闭包里
+    // loading 还是 true（state 异步未刷新），不豁免就被这行直接 return 掉。
+    if (editedMessage === undefined && loading && !confirmNonLatestRegenerate) return;
 
     if (editedMessage !== undefined && loading) {
       await handleStopCurrentRun();
@@ -2021,6 +2024,9 @@ function ChatConversationPanel({
                 ? { flops_refs: editedFlopsRefs }
                 : {}),
               ...(thinkingStrength ? { thinking_strength: thinkingStrength } : {}),
+              ...(confirmNonLatestRegenerate
+                ? { confirm_non_latest_regenerate: true }
+                : {}),
             },
           },
           session.onEvent,
@@ -2048,6 +2054,41 @@ function ChatConversationPanel({
     } catch (e) {
       if (e?.name === "AbortError" && manualStopRef.current) {
         /* stop handler */
+      } else if (
+        e &&
+        e.detail &&
+        e.detail.error === "non_latest_regenerate_requires_confirm" &&
+        !confirmNonLatestRegenerate
+      ) {
+        // server 安全闸：本次 regenerate target 不是最新 user，会丢中间消息——弹窗二次确认。
+        // 不能优先用 setMessages 的"已截断"中间态，得先 hydrate 把 UI 拉回真实状态再问用户。
+        await hydrateFromServerConversation();
+        const d = e.detail;
+        const lines = [
+          "这次重新回复的不是最新一条 user 消息，会丢掉中间所有消息。",
+          "",
+          `要重新回复的：${d.target_preview || "(无预览)"}`,
+          `当前最新 user：${d.latest_preview || "(无预览)"}`,
+          `会丢掉 ${d.messages_to_drop ?? "?"} 条消息。`,
+          "",
+          "确定继续吗？",
+        ];
+        const ok = typeof window !== "undefined" && window.confirm(lines.join("\n"));
+        if (ok) {
+          // 重试时带 confirm 标志绕过安全闸
+          setStreamingText("");
+          setCurrentAssistantBlocks([]);
+          setStreamStatus("");
+          setLoading(false);
+          currentStreamAbortRef.current = null;
+          manualStopRef.current = false;
+          setSubmittingSafetyReviewId("");
+          await handleRegenerateRef.current?.(afterUserIndex, editedPayload, {
+            confirmNonLatestRegenerate: true,
+          });
+          return;
+        }
+        // 用户取消：UI 已 hydrate，啥也不留
       } else {
         const errMsg = e?.name === "AbortError" ? "已手动停止本轮执行。" : e.message || String(e);
         onError?.("");
