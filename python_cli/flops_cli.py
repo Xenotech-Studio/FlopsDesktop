@@ -53,13 +53,34 @@ RUNTIME_BASE_URL = "http://127.0.0.1:18300"
 DEFAULT_SERVER_URL = "https://flops.xenotech.studio/"
 ROOT_DIR = Path(__file__).resolve().parents[1]
 RUNTIME_SCRIPT = ROOT_DIR / "python_core" / "runtime.py"
+# 源码态:cli_version.txt 在 FlopsDesktop 根目录(ROOT_DIR)。
+# PyInstaller bundled 态:__file__ 的相对位置已被打散,只有 sys._MEIPASS 才指
+# 向解压后真实根;build-cli.js 把 cli_version.txt 放到 _MEIPASS 顶层。
+# 不区分场景的话 bundled 下 fallback "0.0.0" → server min-version gate 拒入。
 CLI_VERSION_TXT = ROOT_DIR / "cli_version.txt"
+
+
+def _bundled_resource_root() -> Path | None:
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        return Path(base)
+    return None
 
 
 def _local_cli_version() -> str:
     env = (os.environ.get("FLOPS_CLI_VERSION") or "").strip()
     if env:
         return env
+    # bundled 优先:PyInstaller --add-data 把 cli_version.txt 放在 _MEIPASS 顶层
+    bundled_root = _bundled_resource_root()
+    if bundled_root is not None:
+        try:
+            v = (bundled_root / "cli_version.txt").read_text(encoding="utf-8").strip()
+            if v:
+                return v
+        except OSError:
+            pass
+    # 源码态 fallback:从 ROOT_DIR 读
     try:
         return (CLI_VERSION_TXT.read_text(encoding="utf-8") or "").strip() or "0.0.0"
     except OSError:

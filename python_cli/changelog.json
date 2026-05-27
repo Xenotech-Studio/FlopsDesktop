@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.0.24",
+    "date": "2026-05-27",
+    "changes": [
+      "修：CLI 自报版本永远 0.0.0 被 server 426 拒入（PyInstaller 缺 cli_version.txt 资源）"
+    ]
+  },
+  {
     "version": "0.0.23",
     "date": "2026-05-27",
     "changes": [
