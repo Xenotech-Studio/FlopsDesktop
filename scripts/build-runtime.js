@@ -63,6 +63,10 @@ run(py, [
   "--specpath",
   workDir,
   ...addDataArgs,
+  // Pillow 在 runtime_service.py 是函数体 try-import (_maybe_resize_image_for_vision),
+  // PyInstaller AST 扫描会漏 PIL 内部插件子模块 (JpegImagePlugin / PngImagePlugin / ...)。
+  // 显式 collect-all PIL,确保 local_read_file 读图分支在 bundled 包里能跑。
+  "--collect-all=PIL",
   runtimeSource,
 ]);
 
