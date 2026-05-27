@@ -1640,6 +1640,15 @@ class RuntimeService:
             capabilities.append("executor.cursor.agent")
         if _detect_conda_available():
             capabilities.append("executor.command.conda")
+        # 给 CLI 自动 restart core 用:本机正在跑的 executor 后台任务数。
+        # CLI 检测到 cli 自带 expected_core_version != 当前 core_version 时,只在这个
+        # 数为 0 才自动 restart;否则警告等用户先停任务,避免误杀长跑进程。
+        try:
+            executor_running_tasks_count = len(
+                get_bg_task_registry().list_tasks(include_running_only=True)
+            )
+        except Exception:
+            executor_running_tasks_count = 0
         out = {
             "ok": True,
             "runtime_up": True,
@@ -1647,6 +1656,7 @@ class RuntimeService:
             "has_session": session is not None,
             "executor": state,
             "executor_capabilities": capabilities,
+            "executor_running_tasks_count": executor_running_tasks_count,
         }
         # 仅读 python_core/version.txt（忽略启动方注入的环境变量）
         core_version = read_core_version_string().strip() or None

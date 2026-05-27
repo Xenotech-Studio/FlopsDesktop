@@ -87,6 +87,77 @@ def _local_cli_version() -> str:
         return "0.0.0"
 
 
+def _expected_core_version() -> str:
+    """CLI 包构建时同包 core 版本(scripts/build-cli.js 把 python_core/version.txt
+    复制为 expected_core_version.txt 嵌进 cli bundle)。本机 core 与此不一致 →
+    新版 cli 启动时认为该重启 core(若 executor 后台无任务)。源码态从同仓
+    python_core/version.txt 读取。"""
+    bundled_root = _bundled_resource_root()
+    if bundled_root is not None:
+        try:
+            v = (bundled_root / "expected_core_version.txt").read_text(encoding="utf-8").strip()
+            if v:
+                return v
+        except OSError:
+            pass
+    src_core_ver = ROOT_DIR / "python_core" / "version.txt"
+    try:
+        return (src_core_ver.read_text(encoding="utf-8") or "").strip()
+    except OSError:
+        return ""
+
+
+def _current_cli_variant() -> str:
+    """与 scripts/build-cli-upload.js 推断同款:linux-x64 / macos-arm64 / windows-x64 ..."""
+    import platform as _plat
+    osname = (_plat.system() or "").lower()
+    if osname == "darwin":
+        osname = "macos"
+    elif osname.startswith("linux"):
+        osname = "linux"
+    elif osname.startswith("win"):
+        osname = "windows"
+    arch = (_plat.machine() or "").lower()
+    if arch in ("x86_64", "amd64"):
+        arch = "x64"
+    elif arch in ("aarch64", "arm64"):
+        arch = "arm64"
+    return f"{osname}-{arch}"
+
+
+def _fetch_latest_cli_meta(timeout: float = 5.0) -> Optional[Dict[str, Any]]:
+    """拉 server /api/cli/meta/<variant>,返回 {version, variant, ...};失败 None。"""
+    server = (os.environ.get("FLOPS_SERVER_URL") or "").strip().rstrip("/") or DEFAULT_SERVER_URL.rstrip("/")
+    variant = _current_cli_variant()
+    url = f"{server}/api/cli/meta/{variant}"
+    try:
+        req = urllib.request.Request(url=url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            raw = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _fetch_current_user_label() -> Optional[str]:
+    """问 core /core/auth/session 拿当前登录的 user_id;未登录或失败返 None。
+    供启动 banner 显示"我现在是谁",防 cli 被别的账号 session 占着没看见。"""
+    try:
+        data = _request("/core/auth/session", method="GET", timeout=5)
+    except (urllib.error.HTTPError, OSError, ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        return None
+    session = data.get("session")
+    if not isinstance(session, dict):
+        return None
+    uid = str(session.get("user_id") or "").strip()
+    return uid or None
+
+
 def _semver_tuple(v: str) -> tuple:
     parts: list[int] = []
     for s in (v or "").strip().split("."):
@@ -439,7 +510,14 @@ def run_core_restart() -> int:
     except RuntimeError as exc:
         print(f"[restart] 启动失败: {exc}", file=sys.stderr)
         return 1
-    print("[restart] 本机 core 已重新启动。", file=sys.stderr)
+    # 重启完顺手探一下新 core 版本,确认确实换上了(0.1.0 新增):
+    # 不论是手动 /core restart 还是版本不匹配触发的静默 restart,反馈都更明确。
+    try:
+        ri = fetch_core_runtime_info(timeout=10)
+        new_ver = _extract_core_version_for_display(ri) or "（未上报）"
+        print(f"[restart] 本机 core 已重新启动,当前版本 {new_ver}。", file=sys.stderr)
+    except (OSError, urllib.error.HTTPError, ValueError, json.JSONDecodeError):
+        print("[restart] 本机 core 已重新启动(版本探测失败)。", file=sys.stderr)
     return 0
 
 
@@ -492,6 +570,60 @@ def run_core_stop() -> int:
         file=sys.stderr,
     )
     return 0
+
+
+def run_upgrade() -> int:
+    """就地升级到最新 stable cli:跑服务端发布的 install 脚本(curl ... | bash)。
+
+    脚本会下载 headless tar.gz、解压到 ~/.local/share/flops-cli/versions/<latest>,
+    更新 ~/.local/bin/flops 符号链接。跑完后建议用户重新启动 flops。
+    """
+    server = (os.environ.get("FLOPS_SERVER_URL") or "").strip().rstrip("/") or DEFAULT_SERVER_URL.rstrip("/")
+    install_url = f"{server}/api/cli/install"
+    print(f"[upgrade] 拉取并执行 {install_url} ...", file=sys.stderr)
+    rc = subprocess.call(f"curl -fsSL '{install_url}' | bash", shell=True)
+    if rc == 0:
+        print("[upgrade] 完成。请重新运行 `flops` 进入新版本。", file=sys.stderr)
+    else:
+        print(f"[upgrade] 失败(exit {rc})。可手动执行: curl -fsSL '{install_url}' | bash", file=sys.stderr)
+    return rc
+
+
+def _maybe_prompt_self_update(*, interactive: bool) -> None:
+    """启动 banner 时探一次 server latest;比当前 cli 新就提示。
+    交互模式 + stdin tty + 未设 FLOPS_CLI_NO_UPDATE_PROMPT 时再 prompt y/N。
+    任何网络/解析错误都 silent fall through,不阻断启动。"""
+    if _env_truthy("FLOPS_CLI_NO_UPDATE_PROMPT") and not interactive:
+        return  # 非交互环境下还能彻底关掉提示(自动化场景)
+    meta = _fetch_latest_cli_meta(timeout=3.0)
+    if not meta:
+        return
+    latest = str(meta.get("version") or "").strip()
+    local = _local_cli_version()
+    if not latest or not local:
+        return
+    if _semver_tuple(latest) <= _semver_tuple(local):
+        return
+    print(
+        f"[update] 检测到 cli 新版 {latest}(当前 {local})。一行升级:"
+        f"\n         curl -fsSL '{(os.environ.get('FLOPS_SERVER_URL') or DEFAULT_SERVER_URL).rstrip('/')}/api/cli/install' | bash",
+        file=sys.stderr,
+    )
+    if not interactive:
+        return
+    if _env_truthy("FLOPS_CLI_NO_UPDATE_PROMPT"):
+        return
+    if not sys.stdin.isatty():
+        return
+    try:
+        ans = input(f"立即升级到 {latest}? [y/N] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print("", file=sys.stderr)
+        return
+    if ans in ("y", "yes"):
+        rc = run_upgrade()
+        # 不论成败,升级动作走完后直接退出当前 cli 进程,要求用户重启进新二进制
+        sys.exit(rc)
 
 
 def print_json(payload: Dict[str, Any]) -> None:
@@ -601,15 +733,63 @@ def print_runtime_status_human(data: Dict[str, Any]) -> None:
 
 
 def print_interactive_core_hint() -> None:
-    """进入对话模式时打一行摘要（fetch_core_runtime_info，与 GUI 同路径）。"""
+    """进入对话模式时的 core/身份 banner（fetch_core_runtime_info,与 GUI 同路径）。
+
+    顺手做两件 0.1.0 引入的事:
+      - cli 同包期望 core 版本 ≠ 本机 core 当前版本 → 看 executor_running_tasks_count
+        为 0 则静默 restart core(自动捡起新版二进制),非 0 则警告由用户决定;
+      - 显示当前登录账号 + device 一行,防 cli 被别的账号 session 占着没察觉。
+    """
     try:
         ri = fetch_core_runtime_info(timeout=25)
     except (OSError, urllib.error.HTTPError, ValueError, json.JSONDecodeError):
         print("[core] 无法连接本机 Core（默认 http://127.0.0.1:18300）", file=sys.stderr)
         return
+
+    # Pillar 4: core 版本对齐 + 自动 restart(无后台任务时)
+    expected = _expected_core_version()
+    actual = _extract_core_version_for_display(ri)
+    if expected and actual and expected != actual:
+        running = int(ri.get("executor_running_tasks_count") or 0)
+        if running == 0:
+            print(
+                f"[core] 检测到本机 core {actual} 与本 cli 同包期望 {expected} 不一致,"
+                f"且无 executor 后台任务,自动重启拾取新版 ...",
+                file=sys.stderr,
+            )
+            rc = run_core_restart()
+            if rc == 0:
+                try:
+                    ri = fetch_core_runtime_info(timeout=10)
+                except (OSError, urllib.error.HTTPError, ValueError, json.JSONDecodeError):
+                    pass
+        else:
+            print(
+                f"[core] 本机 core {actual} 与本 cli 同包期望 {expected} 不一致,"
+                f"但有 {running} 个 executor 后台任务在跑,不自动重启;"
+                f"待任务停止后请运行 /core restart。",
+                file=sys.stderr,
+            )
+
     cv = _extract_core_version_for_display(ri) or "版本未上报"
     up = bool(ri.get("runtime_up"))
     print(f"[core] {cv} · {'运行中' if up else '未就绪'} · 详请 /core status")
+
+    # Pillar 2: 账号 + device 信息一行(0.1.0)
+    device = ri.get("device") if isinstance(ri.get("device"), dict) else {}
+    dn = str(device.get("device_name") or "").strip()
+    did = str(device.get("device_id") or "").strip()
+    user_label = _fetch_current_user_label() or "(未登录)"
+    short_did = did[:16] if did else ""
+    if short_did and dn:
+        device_label = f"{short_did} ({dn})"
+    elif short_did:
+        device_label = short_did
+    elif dn:
+        device_label = dn
+    else:
+        device_label = "—"
+    print(f"[user] {user_label}  ·  [device] {device_label}")
 
 
 def is_logged_in() -> bool:
@@ -2368,6 +2548,10 @@ def build_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
         "stop",
         help="Kill process(es) listening on the core TCP port only; do not start runtime (for manual python core)",
     )
+    sub.add_parser(
+        "upgrade",
+        help="Upgrade flops CLI in-place via the server install script (curl … | bash).",
+    )
     sub.add_parser("session", help="Show current local session")
 
     model = sub.add_parser("model", help="Show current user's model config (requires login)")
@@ -2483,6 +2667,8 @@ def dispatch(args: argparse.Namespace) -> int:
         return run_core_restart()
     if args.command == "stop":
         return run_core_stop()
+    if args.command == "upgrade":
+        return run_upgrade()
     if args.command == "session":
         return run_session()
     if args.command == "model":
@@ -2697,7 +2883,14 @@ def run_interactive() -> int:
 
 def main() -> int:
     _print_cli_version_hint_if_outdated()
-    if len(sys.argv) <= 1:
+    # Pillar 3 (0.1.0):server 上有更高 stable 版本时 banner 提示,交互模式 prompt 一键升级。
+    # 网络/解析任何错误都 silent fall through;不阻断启动。
+    interactive = len(sys.argv) <= 1
+    try:
+        _maybe_prompt_self_update(interactive=interactive)
+    except Exception:
+        pass
+    if interactive:
         return run_interactive()
     parser = build_parser()
     args = parser.parse_args()

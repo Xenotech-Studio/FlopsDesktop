@@ -45,6 +45,18 @@ for (const absPath of [cliVersionTxt, cliChangelogJson]) {
   }
 }
 
+// CLI 0.1.0+ 自动 restart core 决策依赖"打包时同包 core 版本":snapshot 当前
+// python_core/version.txt 内容为 expected_core_version.txt 嵌入 cli bundle。
+// 用户机器上若本地 core 版本 != 此值,且无 executor 后台任务时,cli 自动重启。
+const coreVersionSrc = path.join(rootDir, "python_core", "version.txt");
+const cliExtraDir = path.join(rootDir, "build", ".cli-extra");
+fs.mkdirSync(cliExtraDir, { recursive: true });
+const expectedCoreVersionPath = path.join(cliExtraDir, "expected_core_version.txt");
+if (fs.existsSync(coreVersionSrc)) {
+  fs.copyFileSync(coreVersionSrc, expectedCoreVersionPath);
+  addDataArgs.push("--add-data", `${expectedCoreVersionPath}${addDataSep}.`);
+}
+
 const py = process.platform === "win32" ? "python" : "python3";
 run(py, [
   "-m",

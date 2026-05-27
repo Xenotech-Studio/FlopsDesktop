@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.26",
+    "date": "2026-05-27",
+    "changes": [
+      "runtime_info 暴露 executor_running_tasks_count 字段，配合 CLI 0.1.0 的版本不匹配自动重启决策"
+    ]
+  },
+  {
     "version": "0.1.25",
     "date": "2026-05-27",
     "changes": [

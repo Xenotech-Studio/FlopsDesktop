@@ -1,5 +1,15 @@
 [
   {
+    "version": "0.1.0",
+    "date": "2026-05-27",
+    "changes": [
+      "启动 banner 显示当前账号 + device 一行（防 cli 被别的账号 session 占着没察觉）",
+      "新增 flops upgrade 子命令 + 启动检测新 stable 版本时提示一键升级（FLOPS_CLI_NO_UPDATE_PROMPT 可关）",
+      "cli 同包期望 core 版本与本机 core 不一致时,若无 executor 后台任务则自动重启拾取新版,否则警告",
+      "/core restart（含自动）完成后立即打印当前 core 版本号"
+    ]
+  },
+  {
     "version": "0.0.24",
     "date": "2026-05-27",
     "changes": [
