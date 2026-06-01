@@ -380,11 +380,11 @@ function ChatConversationPanel({
   const [chatLayoutMode, setChatLayoutMode] = useState("default");
   const [cowriterOpenDocIds, setCowriterOpenDocIds] = useState([]);
   const [cowriterActiveDocId, setCowriterActiveDocId] = useState(null);
-  /** create_doc_from_md 流式阶段：本地草稿正文与 tab 标题 */
+  /** doc_create_from_md 流式阶段：本地草稿正文与 tab 标题 */
   const [cowriterDraftMarkdownByDocId, setCowriterDraftMarkdownByDocId] = useState({});
   const [cowriterDraftTabTitleByDocId, setCowriterDraftTabTitleByDocId] = useState({});
   const createDocFromMdSettledRef = useRef(new Set());
-  /** 已对某次 delete_doc 工具结果处理过 CoWriter 关页，避免重复 patch */
+  /** 已对某次 doc_delete 工具结果处理过 CoWriter 关页，避免重复 patch */
   const deleteDocCowriterSettledRef = useRef(new Set());
   /** 工具卡打开文档时携带锚点，供 RichEditor 滚动并短暂高亮 */
   const [cowriterFocusAnchor, setCowriterFocusAnchor] = useState(null);
@@ -821,7 +821,7 @@ function ChatConversationPanel({
     let latest = null;
     for (let i = currentAssistantBlocks.length - 1; i >= 0; i--) {
       const b = currentAssistantBlocks[i];
-      if (b.type !== "tool" || b.tool_name !== "create_doc_from_md") continue;
+      if (b.type !== "tool" || b.tool_name !== "doc_create_from_md") continue;
       if (b.status === "completed") continue;
       const idx = typeof b.index === "number" ? b.index : 0;
       const pendingId = makeCowriterCreateDraftDocId(panelId, idx);
@@ -1002,7 +1002,7 @@ function ChatConversationPanel({
   useEffect(() => {
     if (!panelId || conversationDeleted) return;
     for (const b of currentAssistantBlocks) {
-      if (b.type !== "tool" || b.tool_name !== "create_doc_from_md" || b.status !== "completed") continue;
+      if (b.type !== "tool" || b.tool_name !== "doc_create_from_md" || b.status !== "completed") continue;
       const idx = typeof b.index === "number" ? b.index : -1;
       if (idx < 0) continue;
       const pendingId = makeCowriterCreateDraftDocId(panelId, idx);
@@ -1055,14 +1055,14 @@ function ChatConversationPanel({
   useEffect(() => {
     if (!panelId || conversationDeleted) return;
     for (const b of currentAssistantBlocks) {
-      if (b.type !== "tool" || b.tool_name !== "delete_doc" || b.status !== "completed") continue;
+      if (b.type !== "tool" || b.tool_name !== "doc_delete" || b.status !== "completed") continue;
       const r = b.result;
       if (!r || typeof r !== "object") continue;
       const deletedRaw = r.deleted;
       if (!Array.isArray(deletedRaw) || deletedRaw.length === 0) continue;
       const idx = typeof b.index === "number" ? b.index : -1;
       const settleKey =
-        idx >= 0 ? `${panelId}:${idx}:delete_doc` : `${panelId}:delete_doc:${JSON.stringify(deletedRaw)}`;
+        idx >= 0 ? `${panelId}:${idx}:doc_delete` : `${panelId}:doc_delete:${JSON.stringify(deletedRaw)}`;
       if (deleteDocCowriterSettledRef.current.has(settleKey)) continue;
       deleteDocCowriterSettledRef.current.add(settleKey);
       const ids = [...new Set(deletedRaw.map((x) => String(x || "").trim()).filter(Boolean))];
