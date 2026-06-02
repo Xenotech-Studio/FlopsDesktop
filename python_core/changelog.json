@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.27",
+    "date": "2026-06-03",
+    "changes": [
+      "local_read_file 超长读取改为头尾都保留（不再只留开头）+ 回传 total_lines / start_line 等导航元数据，日志/进度文件不再被误判最新行"
+    ]
+  },
+  {
     "version": "0.1.26",
     "date": "2026-05-27",
     "changes": [

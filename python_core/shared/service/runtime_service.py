@@ -2440,25 +2440,50 @@ class RuntimeService:
         if target_path.suffix.lower() in _AGENT_VISION_IMAGE_EXTS:
             return self._read_image_for_agent_vision(target_path)
 
+        has_range = offset_line is not None or (limit_line is not None and limit_line > 0)
         try:
-            content = run_summary.safe_read_text(target_path, max_bytes=max_bytes)
+            total_bytes = target_path.stat().st_size
+            if has_range:
+                # 显式行区间：仍按 max_bytes 读头部再切行（区间读取不做头尾保留）
+                head_text = run_summary.safe_read_text(target_path, max_bytes=max_bytes)
+                lines = head_text.splitlines()
+                # total_lines：文件能整段装进 max_bytes 时直接用；否则流式数全文
+                total_lines = (
+                    len(lines)
+                    if total_bytes <= max_bytes
+                    else run_summary.count_text_lines(target_path)
+                )
+                start = (offset_line - 1) if offset_line is not None else 0
+                end = (start + limit_line) if limit_line and limit_line > 0 else len(lines)
+                sliced = lines[start:end]
+                content = "\n".join(sliced)
+                start_line = start + 1
+                returned_lines = len(sliced)
+                truncated = total_bytes > max_bytes
+                if end < len(lines):
+                    content += (
+                        f"\n\n[本次到第 {start + returned_lines} 行；全文共 {total_lines} 行，"
+                        f"用 offset={end + 1} 继续读。]"
+                    )
+            else:
+                # 整文件读取：超长时头尾各留一段、中间省略，避免只留开头误导（如日志进度）
+                content, truncated, total_lines = run_summary.safe_read_text_head_tail(
+                    target_path, max_bytes=max_bytes
+                )
+                start_line = 1
+                returned_lines = (content.count("\n") + 1) if content else 0
         except Exception as exc:
             raise RuntimeErrorResponse(500, f"Failed to read file: {exc}") from exc
-
-        truncated = target_path.stat().st_size > max_bytes
-        if offset_line is not None or (limit_line is not None and limit_line > 0):
-            lines = content.splitlines()
-            start = (offset_line - 1) if offset_line is not None else 0
-            end = (start + limit_line) if limit_line and limit_line > 0 else len(lines)
-            content = "\n".join(lines[start:end])
-            if end < len(lines):
-                content += f"\n\n[Use offset={end + 1} to continue.]"
 
         return {
             "ok": True,
             "path": str(target_path),
             "content": content,
             "truncated": truncated,
+            "total_lines": total_lines,
+            "total_bytes": total_bytes,
+            "start_line": start_line,
+            "returned_lines": returned_lines,
         }
 
     def _maybe_resize_image_for_vision(

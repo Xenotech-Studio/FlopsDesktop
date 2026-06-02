@@ -48,6 +48,60 @@ def safe_read_text(path: Path, max_bytes: int = 200_000) -> str:
     return data.decode("utf-8", errors="ignore")
 
 
+def count_text_lines(path: Path) -> int:
+    """流式统计文件行数（按换行符 +1），不把整文件读进内存。空文件返回 0。"""
+    newlines = 0
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            newlines += chunk.count(b"\n")
+    try:
+        size = path.stat().st_size
+    except OSError:
+        size = 0
+    return (newlines + 1) if size else 0
+
+
+def safe_read_text_head_tail(path: Path, max_bytes: int = 200_000):
+    """读整文件；超 max_bytes 时头尾各留一段、中间省略（而非只留开头）。
+
+    对只增不减的日志尤其重要：纯留开头会让读取者把"开头的截断点"误当成最新进度，
+    保留尾部才能看到真正的末尾。头 60% / 尾 40%，两端在换行处裁齐避免半行。
+    返回 (content, truncated, total_lines)。
+    """
+    raw = path.read_bytes()
+    total = len(raw)
+    total_lines = (raw.count(b"\n") + 1) if total else 0
+    if total <= max_bytes:
+        return raw.decode("utf-8", errors="ignore"), False, total_lines
+
+    head_budget = (max_bytes * 3) // 5
+    tail_budget = max_bytes - head_budget
+    head = raw[:head_budget].decode("utf-8", errors="ignore")
+    tail = raw[total - tail_budget:].decode("utf-8", errors="ignore")
+    # 头部丢掉结尾残行，尾部丢掉开头残行
+    nl = head.rfind("\n")
+    if nl != -1:
+        head = head[:nl]
+    nl = tail.find("\n")
+    if nl != -1:
+        tail = tail[nl + 1:]
+    omitted = total - head_budget - tail_budget
+    marker = (
+        "\n\n"
+        "===== ⚠ 文件过长，中间已省略（这不是文件的真实结尾邻近处）=====\n"
+        f"全文共 {total_lines} 行 / 约 {total} 字节；本次只回传了【开头 {head_budget} 字节】"
+        f"+【结尾 {tail_budget} 字节】，中间约 {omitted} 字节未包含。\n"
+        "上方是文件开头、下方是文件真正的结尾（含最后几行）。\n"
+        "如果你在看日志/进度，请以【下方结尾部分】为准，不要把上方开头的最后一行当成最新状态。\n"
+        f"需要中间内容：用 offset（起始行，1-based，全文共 {total_lines} 行）配合 limit 分页读取。\n"
+        "===== ⬇ 以下为文件结尾部分 ⬇ =====\n\n"
+    )
+    return head + marker + tail, True, total_lines
+
+
 def collect_candidate_files(project_path: Path) -> List[Path]:
     candidates: List[Path] = []
     root_candidates = [
