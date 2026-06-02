@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import difflib
 import io
 import json
 import mimetypes
@@ -2391,6 +2392,19 @@ class RuntimeService:
             raise RuntimeErrorResponse(400, "new_string or newText is required")
         if not isinstance(new_text, str):
             new_text = str(new_text)
+        if new_text == old_text:
+            raise RuntimeErrorResponse(
+                400, "new_string is identical to old_string — nothing to change"
+            )
+
+        def _coerce_bool(raw: Any) -> bool:
+            if isinstance(raw, bool):
+                return raw
+            if raw is None:
+                return False
+            return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+        replace_all = _coerce_bool(payload.get("replace_all"))
 
         target_path = self._resolve_workspace_path(path_input)
         if not target_path.exists():
@@ -2403,16 +2417,72 @@ class RuntimeService:
         except Exception as exc:
             raise RuntimeErrorResponse(500, f"Failed to read file: {exc}") from exc
 
-        if old_text not in content:
+        occurrences = content.count(old_text)
+        if occurrences == 0:
             raise RuntimeErrorResponse(400, "old_string not found in file (exact match required)")
+        # 唯一性守卫：非唯一且未显式 replace_all → 拒绝，避免静默替换错位置
+        if occurrences > 1 and not replace_all:
+            raise RuntimeErrorResponse(
+                400,
+                f"Found {occurrences} matches of old_string in the file, but replace_all is false. "
+                f"To replace every occurrence set replace_all=true; to replace just one, add more "
+                f"surrounding context so old_string uniquely identifies the target.",
+            )
 
-        new_content = content.replace(old_text, new_text, 1)
+        if replace_all:
+            new_content = content.replace(old_text, new_text)
+            replaced_count = occurrences
+        else:
+            new_content = content.replace(old_text, new_text, 1)
+            replaced_count = 1
+
+        # 命中行号（1-based），给模型自验落点用
+        match_lines: List[int] = []
+        search_from = 0
+        while True:
+            idx = content.find(old_text, search_from)
+            if idx < 0:
+                break
+            match_lines.append(content.count("\n", 0, idx) + 1)
+            search_from = idx + max(len(old_text), 1)
+            if not replace_all or len(match_lines) >= 50:
+                break
+
         try:
             target_path.write_text(new_content, encoding="utf-8")
         except Exception as exc:
             raise RuntimeErrorResponse(500, f"Failed to write file: {exc}") from exc
 
-        return {"ok": True, "path": str(target_path), "message": "Edit applied."}
+        # 富返回：unified diff（截断）+ 命中行号 + 替换计数，给模型确切的成功反馈
+        diff_lines = list(
+            difflib.unified_diff(
+                content.splitlines(),
+                new_content.splitlines(),
+                fromfile="before",
+                tofile="after",
+                lineterm="",
+                n=3,
+            )
+        )
+        diff_truncated = False
+        if len(diff_lines) > 200:
+            diff_lines = diff_lines[:200]
+            diff_truncated = True
+        diff_text = "\n".join(diff_lines)
+        if len(diff_text) > 8000:
+            diff_text = diff_text[:8000]
+            diff_truncated = True
+
+        plural = "s" if replaced_count != 1 else ""
+        return {
+            "ok": True,
+            "path": str(target_path),
+            "message": f"Edit applied ({replaced_count} replacement{plural}).",
+            "replaced_count": replaced_count,
+            "match_lines": match_lines,
+            "diff": diff_text,
+            "diff_truncated": diff_truncated,
+        }
 
     def read_workspace_text(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         path_input = str(payload.get("path") or payload.get("file_path") or "").strip()
