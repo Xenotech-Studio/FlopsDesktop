@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.2",
+    "date": "2026-06-03",
+    "changes": [
+      "随包 core 升级至 0.1.27：local_read_file 超长读取改头尾保留 + 回传 total_lines 等导航元数据"
+    ]
+  },
+  {
     "version": "0.1.1",
     "date": "2026-05-27",
     "changes": [
