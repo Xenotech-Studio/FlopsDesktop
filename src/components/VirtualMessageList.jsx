@@ -3,6 +3,7 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { defaultRangeExtractor } from '@tanstack/virtual-core';
 import { MarkdownContent, ContextCompressDivider, UserMessageBubbleRow } from '../flops-chat-ui';
 import { formatUsageHoverDetail, formatUsageTiny } from '../utils/formatUsage.js';
+import TaskEventCard from './TaskEventCard.jsx';
 
 /**
  * 与 resolveContextCompressDividerPlacement 结果对应，在 virtualRows 里找到要滚到的那一行（含分界的行）。
@@ -66,6 +67,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   usageCurrencyDisplay,
   onActivateCowriterFromDoc,
   requestRegenerate,
+  requestReprocess,
   requestContinueAgent,
   loading,
   streaming,
@@ -116,6 +118,8 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
         rows.push({ k: 'user', i: idx });
       } else if (msg?.role === 'assistant') {
         rows.push({ k: 'asst', i: idx });
+      } else if (msg?.role === 'task_event') {
+        rows.push({ k: 'task-event', i: idx });
       } else if (msg?.role === 'error' && typeof renderErrorRow === 'function') {
         rows.push({ k: 'error', i: idx });
       }
@@ -173,7 +177,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
     getItemKey: (index) => {
       const r = virtualRows[index];
       if (!r) return `row-${String(index)}`;
-      if (r.k === 'user' || r.k === 'asst') {
+      if (r.k === 'user' || r.k === 'asst' || r.k === 'task-event') {
         return `${r.k}-${r.i}`;
       }
       if (r.k === 'no-reply') {
@@ -524,6 +528,22 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
         return renderUserAtIdx(row.i);
       case 'asst':
         return renderAssistantAtIdx(row.i);
+      case 'task-event': {
+        const tmsg = messages[row.i];
+        if (!tmsg || tmsg.role !== 'task_event') return null;
+        const tid = tmsg.task_event && tmsg.task_event.task_id ? String(tmsg.task_event.task_id) : '';
+        const onReprocess =
+          tid && typeof requestReprocess === 'function' ? () => requestReprocess(tid) : undefined;
+        return (
+          <TaskEventCard
+            taskEvent={tmsg.task_event}
+            content={tmsg.content}
+            variant="trigger"
+            onReprocess={onReprocess}
+            reprocessDisabled={!conversationId || loading || streaming || conversationFetchLoading}
+          />
+        );
+      }
       case 'error':
         return typeof renderErrorRow === 'function' ? renderErrorRow(row.i) : null;
       case 'no-reply': {

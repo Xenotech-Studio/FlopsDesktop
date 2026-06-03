@@ -308,6 +308,15 @@ class ExecutorRemote:
                     if not isinstance(arguments, dict):
                         arguments = {}
                     conv_id = str(data.get("conversation_id") or "").strip()
+                    # 加密对话的后台任务：server 随 run_tool 下发 K_user-包裹的 k_conv_blob /
+                    # k_agent_blob，executor 据此（用本机 K_user）在 task_finished 时算出 k_conv_wire
+                    # 供服务端自主起 run。塞进 arguments 私字段，随 background 分支流到 spawn。
+                    _kcb = data.get("k_conv_blob")
+                    if isinstance(_kcb, str) and _kcb.strip():
+                        arguments = {**arguments, "_k_conv_blob": _kcb.strip()}
+                    _kab = data.get("k_agent_blob")
+                    if isinstance(_kab, str) and _kab.strip():
+                        arguments = {**arguments, "_k_agent_blob": _kab.strip()}
                     if not task_id or not tool_name:
                         with ws_send_lock:
                             ws.send(json.dumps({"type": "failed", "task_id": task_id, "error": "missing task_id or tool_name"}))

@@ -804,6 +804,49 @@ def is_logged_in() -> bool:
         return False
 
 
+def _fetch_session_security() -> Dict[str, Any]:
+    """返回 {logged_in, has_k_user}。拿不到 core 时不误伤（不触发引导）。
+    has_k_user 判定：优先用 core 新增的 has_k_user 字段；老 core 没这字段时回退读
+    session.k_user_base64（所有 core 版本都返回），避免对老 core 误报死循环。"""
+    try:
+        data = _request("/core/auth/session", method="GET", timeout=15)
+    except (urllib.error.HTTPError, OSError, ValueError, json.JSONDecodeError):
+        return {"logged_in": False, "has_k_user": True}  # 探测失败不误伤
+    sess = data.get("session") if isinstance(data.get("session"), dict) else None
+    logged_in = bool(data.get("ok") and sess is not None)
+    has_k_user = bool(data.get("has_k_user")) or bool(
+        str((sess or {}).get("k_user_base64") or "").strip()
+    )
+    return {"logged_in": logged_in, "has_k_user": has_k_user}
+
+
+def ensure_secure_login(state: Optional[Dict[str, Any]] = None) -> None:
+    """安全登录门：已登录但本机缺 K_user（非密码/SRP 安全登录）时，加密对话端到端解密、
+    后台任务自主触发等依赖本机 K_user 的能力都不可用。引导用户退出并用密码重新登录，
+    直到取得 K_user 或用户明确跳过。未登录 / 探测失败不在此处理。"""
+    for _ in range(3):  # 最多引导几轮，避免死循环
+        sec = _fetch_session_security()
+        if not sec["logged_in"] or sec["has_k_user"]:
+            return  # 未登录（交给别处）或已是安全登录 → 放行
+        print("", file=sys.stderr)
+        print("⚠ [安全登录] 当前为不安全登录：本机缺少 K_user。", file=sys.stderr)
+        print("  加密对话的端到端解密、后台任务的自主触发等功能将无法工作。", file=sys.stderr)
+        print("  通常是用旧凭据/令牌登录、未走密码登录所致；需退出并用密码重新登录以生成 K_user。", file=sys.stderr)
+        try:
+            ans = input("现在退出并重新登录？[Y/n] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("已跳过（基础功能可用；加密/自主触发不可用）。", file=sys.stderr)
+            return
+        if ans in ("n", "no"):
+            print("已跳过（基础功能可用；加密/自主触发不可用）。", file=sys.stderr)
+            return
+        run_logout()
+        if not prompt_login_interactive(state):
+            print("未完成登录（加密/自主触发不可用）。", file=sys.stderr)
+            return
+    print("[安全登录] 多次重登仍未取得 K_user，请确认账号已启用安全登录后再试。", file=sys.stderr)
+
+
 def default_repl_state() -> Dict[str, Any]:
     return {
         "conversation_id": None,
@@ -2872,6 +2915,8 @@ def run_interactive() -> int:
         )
     if not is_logged_in():
         prompt_login_interactive(state)
+    # 安全登录门：已登录但缺 K_user（非密码登录）→ 引导退出并重新登录（加密/自主触发依赖 K_user）
+    ensure_secure_login(state)
     refresh_repl_agents(state)
     if _HAS_PROMPT_TOOLKIT:
         print(

@@ -96,6 +96,10 @@ class BgTaskRegistry:
         self._tasks: Dict[str, Dict[str, Any]] = {}
         # 外部注入：在 WS 已建立时，bg_task_registry 通过它把 task_finished 发给 server
         self._async_event_sender: Optional[Callable[[Dict[str, Any]], None]] = None
+        # 外部注入（runtime_service 提供）：把 K_user-包裹的 k_conv_blob / k_agent_blob 现场
+        # 解出 K_conv / K_agent 再用 server transport.pub 包成 wire。返回 {"k_conv_wire","k_agent_wire"}。
+        # registry 本身不碰密钥/网络，保持低层纯净。
+        self._wire_provider: Optional[Callable[[str, str], Dict[str, str]]] = None
         self._retention_seconds = float(retention_seconds)
         self._gc_interval = float(gc_interval_seconds)
         self._log_tail_bytes = int(log_tail_bytes)
@@ -118,6 +122,13 @@ class BgTaskRegistry:
             self._async_event_sender = sender
         if sender is not None and prev is None:
             self._reemit_pending_finished()
+
+    def set_wire_provider(
+        self, provider: Optional[Callable[[str, str], Dict[str, str]]]
+    ) -> None:
+        """注入「blob → wire」转换器（runtime_service 用本机 K_user + server transport.pub 实现）。"""
+        with self._lock:
+            self._wire_provider = provider
 
     def _emit_finished(self, task_id: str) -> bool:
         """根据当前注册表记录构造 task_finished payload 并尝试发送。成功标 _finished_emitted。
@@ -170,6 +181,25 @@ class BgTaskRegistry:
             if r is None:
                 return None
             snap = {k: v for k, v in r.items() if not k.startswith("_")}
+            k_conv_blob = str(r.get("_k_conv_blob") or "")
+            k_agent_blob = str(r.get("_k_agent_blob") or "")
+            wire_provider = self._wire_provider
+        # 加密对话：现场把 blob 转成 wire，供服务端为本对话自主起 run 拿到 K_conv（服务端零持有）。
+        # 失败/无 provider 时静默——加密对话的自主触发届时 server 端会安全跳过（记 warning）。
+        wires: Dict[str, str] = {}
+        if wire_provider is not None and (k_conv_blob or k_agent_blob):
+            try:
+                got = wire_provider(k_conv_blob, k_agent_blob)
+                if isinstance(got, dict):
+                    if got.get("k_conv_wire"):
+                        wires["k_conv_wire"] = str(got["k_conv_wire"])
+                    if got.get("k_agent_wire"):
+                        wires["k_agent_wire"] = str(got["k_agent_wire"])
+            except Exception as e:
+                print(
+                    f"[bg_task_registry] wire_provider failed for {task_id}: {e}",
+                    file=sys.stderr,
+                )
         log_path = snap.get("log_path") or ""
         tail = _read_log_tail(log_path, self._log_tail_bytes) if log_path else {
             "text": "",
@@ -193,6 +223,7 @@ class BgTaskRegistry:
             "user_id": snap.get("user_id", ""),
             "device_id": snap.get("device_id", ""),
             "ended_at": snap.get("ended_at", ""),
+            **wires,
         }
 
     # ── spawn / watch ────────────────────────────────────────────────────
@@ -208,6 +239,8 @@ class BgTaskRegistry:
         task_id: Optional[str] = None,
         description: str = "",
         log_dir: Optional[Path] = None,
+        k_conv_blob: str = "",
+        k_agent_blob: str = "",
     ) -> Dict[str, Any]:
         if not command or not command.strip():
             raise ValueError("command is required for background task")
@@ -277,6 +310,10 @@ class BgTaskRegistry:
             "conversation_id": conversation_id,
             "user_id": user_id,
             "device_id": device_id,
+            # K_user-包裹的密钥 blob（仅加密对话有），下划线前缀：不进 task_finished 快照，
+            # 只在 _build_finished_payload 里喂给 wire_provider 算 wire。
+            "_k_conv_blob": (k_conv_blob or "").strip(),
+            "_k_agent_blob": (k_agent_blob or "").strip(),
             "_proc": proc,
             "_finished_event": finished_event,
             "_finished_emitted": False,

@@ -1978,6 +1978,10 @@ class RuntimeService:
             # conversation_id / description 通过 _run_local_tool_task 注入到 payload 私字段
             conversation_id_bg = str(payload.get("_conversation_id") or "").strip()
             description_bg = str(payload.get("description") or "").strip()
+            # 加密对话：server 随 run_tool 下发的 K_user-包裹密钥 blob（remote.py 注入私字段）。
+            # 存进任务记录，task_finished 时由 registry 的 wire_provider 算 k_conv_wire 回传。
+            k_conv_blob_bg = str(payload.get("_k_conv_blob") or "").strip()
+            k_agent_blob_bg = str(payload.get("_k_agent_blob") or "").strip()
             try:
                 spawn_info = get_bg_task_registry().spawn(
                     command=command,
@@ -1988,6 +1992,8 @@ class RuntimeService:
                     device_id=device_info_bg.get("device_id", ""),
                     task_id=task_id,  # 复用服务端下发的 task_id 作为后台任务 id
                     description=description_bg,
+                    k_conv_blob=k_conv_blob_bg,
+                    k_agent_blob=k_agent_blob_bg,
                 )
             except Exception as e:
                 return {
@@ -4094,6 +4100,44 @@ class RuntimeService:
                 _no_session_log_ts = None
                 device = self._device_info()
                 capabilities = self._get_executor_capabilities_list()
+
+                # 加密对话后台任务：注册 blob→wire 转换器，task_finished 时把 K_user-包裹的
+                # k_conv_blob / k_agent_blob 现场解出再用 server transport.pub 包成 wire 回传，
+                # 让服务端为本对话自主起 run 拿到 K_conv（服务端零持有）。每次重连用当前 session 重设。
+                def _bg_wire_provider(
+                    k_conv_blob: str,
+                    k_agent_blob: str,
+                    _session: Any = session,
+                    _device: Dict[str, Any] = device,
+                ) -> Dict[str, str]:
+                    out: Dict[str, str] = {}
+                    ku_b64 = str(getattr(_session, "k_user_base64", "") or "").strip()
+                    if not ku_b64:
+                        return out
+                    try:
+                        from ...client.srp_client import (
+                            derive_kconv_from_blob,
+                            fetch_transport_pubkey,
+                            wrap_kconv_for_wire,
+                        )
+                        k_user = base64.b64decode(ku_b64)
+                        pub = fetch_transport_pubkey(_session.server_base_url, _device["device_id"])
+                        if k_conv_blob:
+                            out["k_conv_wire"] = wrap_kconv_for_wire(
+                                derive_kconv_from_blob(k_conv_blob, k_user), pub
+                            )
+                        if k_agent_blob:
+                            out["k_agent_wire"] = wrap_kconv_for_wire(
+                                derive_kconv_from_blob(k_agent_blob, k_user), pub
+                            )
+                    except Exception as e:
+                        print(f"[executor] bg wire provider error: {e}", file=sys.stderr)
+                    return out
+
+                try:
+                    get_bg_task_registry().set_wire_provider(_bg_wire_provider)
+                except Exception:
+                    pass
                 try:
                     import sys
                     print(f"[executor] Connecting to server {session.server_base_url} (device_id={device['device_id']}) ...", file=sys.stderr)

@@ -89,12 +89,15 @@ class ClientService:
     def session(self) -> Dict[str, Any]:
         session = self.store.load()
         if not session:
-            return {"ok": False, "session": None}
+            return {"ok": False, "session": None, "has_k_user": False}
         if not session.device_id:
             cfg = self.config_store.load()
             session.device_id = cfg["device_id"]
             self.store.save(session)
-        return {"ok": True, "session": session.to_dict()}
+        # has_k_user：是否为"安全登录"（本机已 materialize K_user）。只回布尔，不泄露 K_user 值。
+        # 加密对话端到端解密、后台任务自主触发（executor 现算 k_conv_wire）等都依赖它。
+        has_k_user = bool((getattr(session, "k_user_base64", "") or "").strip())
+        return {"ok": True, "session": session.to_dict(), "has_k_user": has_k_user}
 
     def validate(self) -> Dict[str, Any]:
         session = self._load_session_or_raise()

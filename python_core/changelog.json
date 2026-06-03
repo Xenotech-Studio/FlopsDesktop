@@ -1,5 +1,19 @@
 [
   {
+    "version": "0.2.1",
+    "date": "2026-06-03",
+    "changes": [
+      "/core/auth/session 增 has_k_user 布尔（是否安全登录/本机已 materialize K_user），供 CLI 做安全登录门，不泄露 K_user 值"
+    ]
+  },
+  {
+    "version": "0.2.0",
+    "date": "2026-06-03",
+    "changes": [
+      "后台任务完成回传 K_conv / K_agent wire（本机 K_user 现解），让服务端能为加密对话在 agent 空闲时自主触发新一轮"
+    ]
+  },
+  {
     "version": "0.1.27",
     "date": "2026-06-03",
     "changes": [

@@ -25,6 +25,41 @@ export function rawUserMessageIsMetaOnly(msg) {
   return false;
 }
 
+/** 后台任务完成事件（isMeta user + kind=task_event）：不进 LLM 视角，但要在对话流里渲染成全宽灰条 */
+export function rawUserMessageIsTaskEvent(msg) {
+  if (!msg || msg.role !== "user") return false;
+  if (msg.kind !== "task_event") return false;
+  if (metaFlagTruthy(msg.isMeta)) return true;
+  const md = msg.metadata;
+  if (md && typeof md === "object" && metaFlagTruthy(md.isMeta)) return true;
+  return false;
+}
+
+/** task_event 原始消息 → 独立气泡（触发：自成一个 turn 头） */
+function taskEventToLocal(msg) {
+  return {
+    role: "task_event",
+    content: typeof msg.content === "string" ? msg.content : "",
+    task_event: msg.task_event || null,
+    arrival: msg.arrival || "trigger",
+  };
+}
+
+/** task_event 原始消息 → assistant turn 内的 inline block（穿插：并入当前工作块，不另起 turn） */
+function taskEventToBlock(msg) {
+  return {
+    type: "task_event",
+    content: typeof msg.content === "string" ? msg.content : "",
+    task_event: msg.task_event || null,
+    arrival: msg.arrival || "injection",
+  };
+}
+
+/** 穿插判定：arrival==='injection' 的 task_event 要并入当前 assistant turn 渲染 */
+function rawTaskEventIsInjection(msg) {
+  return rawUserMessageIsTaskEvent(msg) && msg.arrival === "injection";
+}
+
 export function serverMessageToLocal(msg, inheritedMetadata) {
   if (!msg || typeof msg.role !== "string") return null;
   const role = msg.role;
@@ -37,6 +72,7 @@ export function serverMessageToLocal(msg, inheritedMetadata) {
         : "";
   if (role === "system") return null;
   if (role === "user") {
+    if (rawUserMessageIsTaskEvent(msg)) return taskEventToLocal(msg);
     if (rawUserMessageIsMetaOnly(msg)) return null;
     const metadata = inheritedMetadata || msg.metadata || null;
     return { role: "user", content, metadata };
@@ -120,6 +156,9 @@ export function coalesceAssistantTurn(messages) {
       i++;
     } else if (msg.role === "tool") {
       i++;
+    } else if (msg.role === "user" && msg.kind === "task_event") {
+      blocks.push(taskEventToBlock(msg));
+      i++;
     } else {
       i++;
     }
@@ -138,7 +177,8 @@ export function truncateMessagesAfterLastUser(messages) {
   if (!Array.isArray(messages)) return messages;
   let lastUserIdx = -1;
   for (let i = 0; i < messages.length; i++) {
-    if (messages[i]?.role === "user") lastUserIdx = i;
+    // task_event（后台任务灰条）按边界保留，避免流式时被截掉
+    if (messages[i]?.role === "user" || messages[i]?.role === "task_event") lastUserIdx = i;
   }
   if (lastUserIdx < 0) return messages;
   return messages.slice(0, lastUserIdx + 1);
@@ -162,6 +202,17 @@ export function rawMessagesToLocal(rawMessages) {
       continue;
     }
     if (msg.role === "user") {
+      if (rawUserMessageIsTaskEvent(msg)) {
+        if (rawTaskEventIsInjection(msg) && assistantGroup.length > 0) {
+          assistantGroup.push(msg);
+          pendingMetadata = null;
+          continue;
+        }
+        flushAssistantGroup();
+        pendingMetadata = null;
+        out.push(taskEventToLocal(msg));
+        continue;
+      }
       if (rawUserMessageIsMetaOnly(msg)) {
         pendingMetadata = null;
         continue;
@@ -216,6 +267,17 @@ export function mapRawMessageIndexToLocalAssistantIndex(rawMessages) {
       continue;
     }
     if (msg.role === "user") {
+      if (rawUserMessageIsTaskEvent(msg)) {
+        if (rawTaskEventIsInjection(msg) && assistantGroup.length > 0) {
+          assistantGroup.push({ msg, rawIndex: i });
+          pendingMetadata = null;
+          continue;
+        }
+        flushAssistantGroup();
+        pendingMetadata = null;
+        out.push(taskEventToLocal(msg));
+        continue;
+      }
       if (rawUserMessageIsMetaOnly(msg)) {
         pendingMetadata = null;
         continue;
@@ -269,6 +331,18 @@ export function mapRawMessageIndexToLocalBubbleIndex(rawMessages) {
       continue;
     }
     if (msg.role === "user") {
+      if (rawUserMessageIsTaskEvent(msg)) {
+        if (rawTaskEventIsInjection(msg) && assistantGroup.length > 0) {
+          assistantGroup.push({ msg, rawIndex: i });
+          pendingMetadata = null;
+          continue;
+        }
+        flushAssistantGroup();
+        pendingMetadata = null;
+        out.push(taskEventToLocal(msg));
+        rawToLocal.set(i, out.length - 1);
+        continue;
+      }
       if (rawUserMessageIsMetaOnly(msg)) {
         pendingMetadata = null;
         continue;
@@ -337,6 +411,10 @@ function extractAssistantGroupContainingRawIndex(arr, e) {
       continue;
     }
     if (msg.role === "user") {
+      if (rawTaskEventIsInjection(msg) && assistantGroup.length > 0) {
+        assistantGroup.push({ msg, rawIndex: i });
+        continue;
+      }
       if (rawUserMessageIsMetaOnly(msg)) {
         pendingMetadata = null;
         continue;
@@ -397,6 +475,10 @@ function buildPreMergeBlocksWithRawStarts(group) {
       }
       i++;
     } else if (msg.role === "tool") {
+      i++;
+    } else if (msg.role === "user" && msg.kind === "task_event") {
+      blocks.push(taskEventToBlock(msg));
+      starts.push(rawIdx);
       i++;
     } else {
       i++;

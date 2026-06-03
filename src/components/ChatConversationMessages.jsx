@@ -9,6 +9,7 @@ import {
 } from "../flops-chat-ui";
 import DocumentBlockWrap from "./DocumentBlockWrap.jsx";
 import ThinkingBlock from "./ThinkingBlock.jsx";
+import TaskEventCard from "./TaskEventCard.jsx";
 import { formatUsageTiny, formatUsageHoverDetail } from "../utils/formatUsage.js";
 import { isToolPackageNav } from "../utils/chatToolPackageNav.js";
 import VirtualMessageList from "./VirtualMessageList.jsx";
@@ -43,6 +44,7 @@ function arePropsEqual(prev, next) {
     prev.editingUserAfterIndex === next.editingUserAfterIndex &&
     prev.setEditingUserAfterIndex === next.setEditingUserAfterIndex &&
     prev.requestRegenerate === next.requestRegenerate &&
+    prev.requestReprocess === next.requestReprocess &&
     prev.requestSafetyDecision === next.requestSafetyDecision &&
     prev.onActivateCowriterFromDoc === next.onActivateCowriterFromDoc &&
     prev.userMessageRegenDisabled === next.userMessageRegenDisabled &&
@@ -82,6 +84,7 @@ function ChatConversationMessagesInner({
   editingUserAfterIndex,
   setEditingUserAfterIndex,
   requestRegenerate,
+  requestReprocess,
   requestSafetyDecision,
   onActivateCowriterFromDoc,
   userMessageRegenDisabled,
@@ -180,6 +183,13 @@ function ChatConversationMessagesInner({
             block={block}
             hideShortThinking={hideShortThinking}
           />
+        );
+      }
+      if (block.type === "task_event") {
+        return (
+          <div key={`${keyPrefix}-taskevent-${blockIdx}`} className="task-event-inline">
+            <TaskEventCard taskEvent={block.task_event} content={block.content} variant="injection" />
+          </div>
         );
       }
       if (block.type === "document_block") {
@@ -302,6 +312,7 @@ function ChatConversationMessagesInner({
           usageCurrencyDisplay={usageCurrencyDisplay}
           onActivateCowriterFromDoc={onActivateCowriterFromDoc}
           requestRegenerate={requestRegenerate}
+          requestReprocess={requestReprocess}
           requestContinueAgent={undefined}
           loading={loading}
           streaming={loading}

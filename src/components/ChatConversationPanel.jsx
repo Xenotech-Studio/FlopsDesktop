@@ -1944,7 +1944,10 @@ function ChatConversationPanel({
   }
 
   async function handleRegenerate(afterUserIndex, editedPayload, opts) {
-    if (!panelId || !coreApi?.runtimeBaseUrl || afterUserIndex == null) return;
+    // P1d：trigger task_event 的"重新处理"——按 task_event.task_id 锚定，afterUserIndex 可为 null
+    const reprocessTaskId =
+      opts && typeof opts.reprocessTaskId === "string" ? opts.reprocessTaskId.trim() : "";
+    if (!panelId || !coreApi?.runtimeBaseUrl || (afterUserIndex == null && !reprocessTaskId)) return;
     let editedMessage = undefined;
     let editedFlopsRefs = undefined;
     if (editedPayload !== undefined) {
@@ -1965,15 +1968,25 @@ function ChatConversationPanel({
     }
 
     setMessages((prev) => {
-      // afterUserIndex 数的是非 isMeta user（跟 server / VirtualMessageList 口径一致）
-      let userCount = 0;
       let keepThroughIdx = -1;
-      for (let i = 0; i < prev.length; i++) {
-        if (prev[i].role === "user" && !prev[i].isMeta) {
-          userCount++;
-          if (userCount === afterUserIndex + 1) {
+      if (reprocessTaskId) {
+        for (let i = 0; i < prev.length; i++) {
+          const m = prev[i];
+          if (m?.role === "task_event" && m?.task_event && m.task_event.task_id === reprocessTaskId) {
             keepThroughIdx = i;
             break;
+          }
+        }
+      } else {
+        // afterUserIndex 数的是非 isMeta user（跟 server / VirtualMessageList 口径一致）
+        let userCount = 0;
+        for (let i = 0; i < prev.length; i++) {
+          if (prev[i].role === "user" && !prev[i].isMeta) {
+            userCount++;
+            if (userCount === afterUserIndex + 1) {
+              keepThroughIdx = i;
+              break;
+            }
           }
         }
       }
@@ -2023,7 +2036,9 @@ function ChatConversationPanel({
             conversation_id: panelId,
             initialPayload: {
               regenerate: true,
-              after_user_index: afterUserIndex,
+              ...(reprocessTaskId
+                ? { regenerate_after_task_id: reprocessTaskId }
+                : { after_user_index: afterUserIndex }),
               ...(editedMessage !== undefined ? { message: editedMessage } : {}),
               ...(Array.isArray(editedFlopsRefs) && editedFlopsRefs.length > 0
                 ? { flops_refs: editedFlopsRefs }
@@ -2136,6 +2151,12 @@ function ChatConversationPanel({
   handleRegenerateRef.current = handleRegenerate;
   const requestRegenerate = useCallback((afterUserIndex, editedMessage) => {
     void handleRegenerateRef.current?.(afterUserIndex, editedMessage);
+  }, []);
+  /** trigger task_event 卡的"重新处理"：按 task_id 截断其后并让 agent 重新处理该后台事件 */
+  const requestReprocess = useCallback((taskId) => {
+    const tid = typeof taskId === "string" ? taskId.trim() : "";
+    if (!tid) return;
+    void handleRegenerateRef.current?.(null, undefined, { reprocessTaskId: tid });
   }, []);
 
   const handleSafetyDecisionRef = useRef(handleSafetyDecision);
@@ -2642,6 +2663,7 @@ function ChatConversationPanel({
               editingUserAfterIndex={editingUserAfterIndex}
               setEditingUserAfterIndex={setEditingUserAfterIndex}
               requestRegenerate={requestRegenerate}
+              requestReprocess={requestReprocess}
               requestSafetyDecision={requestSafetyDecision}
               onActivateCowriterFromDoc={onActivateCowriterFromDoc}
               userMessageRegenDisabled={userMessageRegenDisabled}
