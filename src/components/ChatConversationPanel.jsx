@@ -1688,6 +1688,21 @@ function ChatConversationPanel({
         setCurrentAssistantBlocks,
         onUserInjection: (content) =>
           setLiveInjections((p) => p.filter((it) => it.text !== content)),
+        onSendQueueTrigger: ({ assistantBlocks, assistantText, content, metadata }) => {
+          // 定格当前 assistant 回合 + 加 user trigger 气泡 + 移除已消费待发条（done 再 re-fetch 纠正）
+          if ((assistantBlocks && assistantBlocks.length > 0) || (assistantText && assistantText.trim())) {
+            setMessages((prev) => [
+              ...prev,
+              { role: "assistant", content: assistantText, blocks: assistantBlocks },
+            ]);
+          }
+          const _tc = typeof content === "string" ? content : "";
+          setMessages((prev) => [
+            ...prev,
+            { role: "user", content: _tc, metadata: metadata || {}, arrival: "trigger" },
+          ]);
+          setSendQueue((q) => q.filter((it) => it.text !== _tc));
+        },
         setStreamingText,
         setReloadPending,
         allowConversationTitle: false,
@@ -1874,6 +1889,21 @@ function ChatConversationPanel({
         setCurrentAssistantBlocks,
         onUserInjection: (content) =>
           setLiveInjections((p) => p.filter((it) => it.text !== content)),
+        onSendQueueTrigger: ({ assistantBlocks, assistantText, content, metadata }) => {
+          // 定格当前 assistant 回合 + 加 user trigger 气泡 + 移除已消费待发条（done 再 re-fetch 纠正）
+          if ((assistantBlocks && assistantBlocks.length > 0) || (assistantText && assistantText.trim())) {
+            setMessages((prev) => [
+              ...prev,
+              { role: "assistant", content: assistantText, blocks: assistantBlocks },
+            ]);
+          }
+          const _tc = typeof content === "string" ? content : "";
+          setMessages((prev) => [
+            ...prev,
+            { role: "user", content: _tc, metadata: metadata || {}, arrival: "trigger" },
+          ]);
+          setSendQueue((q) => q.filter((it) => it.text !== _tc));
+        },
         setStreamingText,
         setReloadPending,
         allowConversationTitle: true,
@@ -2034,6 +2064,21 @@ function ChatConversationPanel({
         setCurrentAssistantBlocks,
         onUserInjection: (content) =>
           setLiveInjections((p) => p.filter((it) => it.text !== content)),
+        onSendQueueTrigger: ({ assistantBlocks, assistantText, content, metadata }) => {
+          // 定格当前 assistant 回合 + 加 user trigger 气泡 + 移除已消费待发条（done 再 re-fetch 纠正）
+          if ((assistantBlocks && assistantBlocks.length > 0) || (assistantText && assistantText.trim())) {
+            setMessages((prev) => [
+              ...prev,
+              { role: "assistant", content: assistantText, blocks: assistantBlocks },
+            ]);
+          }
+          const _tc = typeof content === "string" ? content : "";
+          setMessages((prev) => [
+            ...prev,
+            { role: "user", content: _tc, metadata: metadata || {}, arrival: "trigger" },
+          ]);
+          setSendQueue((q) => q.filter((it) => it.text !== _tc));
+        },
         setStreamingText,
         setReloadPending,
         allowConversationTitle: false,

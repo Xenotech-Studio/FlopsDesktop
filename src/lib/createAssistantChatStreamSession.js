@@ -28,6 +28,9 @@ export function createAssistantChatStreamSession({
   onCowriterLayout,
   /** P2 SSE user_injection：用户「立刻穿插」消息流式推来，内联进当前工作块；回调让上层撤掉乐观钉 */
   onUserInjection,
+  /** P2 SSE send_queue_trigger：流式中途消费待发队首作为 trigger 用户回合 → 上层定格当前 assistant
+   *  回合 + 加 user 气泡 + 移除待发条；session 这里负责重置流式累积块。 */
+  onSendQueueTrigger,
 }) {
   let finalText = "";
   let streamDone = false;
@@ -200,6 +203,26 @@ export function createAssistantChatStreamSession({
       if (typeof onUserInjection === "function") {
         try {
           onUserInjection(eventPayload.content);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    if (eventPayload.type === "send_queue_trigger") {
+      // P2：消费待发队首作为新 trigger 用户回合。先把当前 assistant 回合的块/文本交给上层定格，
+      //     再重置本 session 的流式累积块，让续跑的新回合从空白开始（done 再 re-fetch 纠正）。
+      const assistantBlocks = mergeDocumentBlocks(localAssistantBlocks);
+      const assistantText = finalText;
+      localAssistantBlocks = [];
+      syncBlocks();
+      if (typeof onSendQueueTrigger === "function") {
+        try {
+          onSendQueueTrigger({
+            assistantBlocks,
+            assistantText,
+            content: eventPayload.content,
+            metadata: eventPayload.metadata,
+          });
         } catch {
           /* ignore */
         }
