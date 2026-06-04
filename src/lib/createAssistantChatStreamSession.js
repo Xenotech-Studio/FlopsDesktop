@@ -26,6 +26,8 @@ export function createAssistantChatStreamSession({
   onHistoryRevision,
   /** SSE cowriter_layout：服务端 FlowDoc 工具已更新会话 CoWriter 布局（不入消息表） */
   onCowriterLayout,
+  /** P2 SSE user_injection：用户「立刻穿插」消息流式推来，内联进当前工作块；回调让上层撤掉乐观钉 */
+  onUserInjection,
 }) {
   let finalText = "";
   let streamDone = false;
@@ -187,6 +189,21 @@ export function createAssistantChatStreamSession({
     }
     if (eventPayload.type === "step_complete") {
       closeOpenThinking();
+    }
+    if (eventPayload.type === "user_injection") {
+      // P2 用户「立刻穿插」：内联进当前流式工作块，并回调上层撤掉乐观钉
+      localAssistantBlocks = [
+        ...localAssistantBlocks,
+        { type: "user_injection", content: eventPayload.content, arrival: "injection" },
+      ];
+      syncBlocks();
+      if (typeof onUserInjection === "function") {
+        try {
+          onUserInjection(eventPayload.content);
+        } catch {
+          /* ignore */
+        }
+      }
     }
     if (eventPayload.type === "tool_call_start") {
       closeOpenThinking();

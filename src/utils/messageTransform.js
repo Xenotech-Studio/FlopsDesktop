@@ -60,6 +60,27 @@ function rawTaskEventIsInjection(msg) {
   return rawUserMessageIsTaskEvent(msg) && msg.arrival === "injection";
 }
 
+/** P2 真实用户消息的「立刻穿插」：role=user、arrival=injection、非 task_event、非纯 meta */
+function rawUserMessageIsInjection(msg) {
+  return (
+    !!msg &&
+    msg.role === "user" &&
+    msg.kind !== "task_event" &&
+    msg.arrival === "injection" &&
+    !rawUserMessageIsMetaOnly(msg)
+  );
+}
+
+/** 穿插用户消息 → assistant turn 内 inline block */
+function userInjectionToBlock(msg) {
+  return {
+    type: "user_injection",
+    content: msg.content,
+    metadata: msg.metadata && typeof msg.metadata === "object" ? msg.metadata : null,
+    arrival: "injection",
+  };
+}
+
 export function serverMessageToLocal(msg, inheritedMetadata) {
   if (!msg || typeof msg.role !== "string") return null;
   const role = msg.role;
@@ -159,6 +180,9 @@ export function coalesceAssistantTurn(messages) {
     } else if (msg.role === "user" && msg.kind === "task_event") {
       blocks.push(taskEventToBlock(msg));
       i++;
+    } else if (msg.role === "user" && msg.arrival === "injection") {
+      blocks.push(userInjectionToBlock(msg));
+      i++;
     } else {
       i++;
     }
@@ -202,6 +226,11 @@ export function rawMessagesToLocal(rawMessages) {
       continue;
     }
     if (msg.role === "user") {
+      if (rawUserMessageIsInjection(msg) && assistantGroup.length > 0) {
+        assistantGroup.push(msg);
+        pendingMetadata = null;
+        continue;
+      }
       if (rawUserMessageIsTaskEvent(msg)) {
         if (rawTaskEventIsInjection(msg) && assistantGroup.length > 0) {
           assistantGroup.push(msg);
@@ -267,6 +296,11 @@ export function mapRawMessageIndexToLocalAssistantIndex(rawMessages) {
       continue;
     }
     if (msg.role === "user") {
+      if (rawUserMessageIsInjection(msg) && assistantGroup.length > 0) {
+        assistantGroup.push({ msg, rawIndex: i });
+        pendingMetadata = null;
+        continue;
+      }
       if (rawUserMessageIsTaskEvent(msg)) {
         if (rawTaskEventIsInjection(msg) && assistantGroup.length > 0) {
           assistantGroup.push({ msg, rawIndex: i });
@@ -331,6 +365,11 @@ export function mapRawMessageIndexToLocalBubbleIndex(rawMessages) {
       continue;
     }
     if (msg.role === "user") {
+      if (rawUserMessageIsInjection(msg) && assistantGroup.length > 0) {
+        assistantGroup.push({ msg, rawIndex: i });
+        pendingMetadata = null;
+        continue;
+      }
       if (rawUserMessageIsTaskEvent(msg)) {
         if (rawTaskEventIsInjection(msg) && assistantGroup.length > 0) {
           assistantGroup.push({ msg, rawIndex: i });
@@ -411,7 +450,10 @@ function extractAssistantGroupContainingRawIndex(arr, e) {
       continue;
     }
     if (msg.role === "user") {
-      if (rawTaskEventIsInjection(msg) && assistantGroup.length > 0) {
+      if (
+        (rawTaskEventIsInjection(msg) || rawUserMessageIsInjection(msg)) &&
+        assistantGroup.length > 0
+      ) {
         assistantGroup.push({ msg, rawIndex: i });
         continue;
       }
@@ -478,6 +520,10 @@ function buildPreMergeBlocksWithRawStarts(group) {
       i++;
     } else if (msg.role === "user" && msg.kind === "task_event") {
       blocks.push(taskEventToBlock(msg));
+      starts.push(rawIdx);
+      i++;
+    } else if (msg.role === "user" && msg.arrival === "injection") {
+      blocks.push(userInjectionToBlock(msg));
       starts.push(rawIdx);
       i++;
     } else {

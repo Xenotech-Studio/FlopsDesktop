@@ -74,6 +74,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   streamingFromResume,
   currentAssistantBlocks,
   streamBlocks,
+  liveInjections,
   streamStatusLabel,
   assistantBubbleName,
   editingUserAfterIndex,
@@ -501,9 +502,25 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                   />
                 </div>
               )}
+              {renderLiveInjections('stream-cont')}
             </div>
           ) : null}
         </div>
+      </div>
+    );
+  }
+
+  function renderLiveInjections(keyPrefix) {
+    if (!Array.isArray(liveInjections) || liveInjections.length === 0) return null;
+    return (
+      <div className="stream-live-injections">
+        {liveInjections.map((inj, i) =>
+          renderBlock(
+            { type: 'user_injection', content: inj.text, arrival: 'injection' },
+            i,
+            `${keyPrefix}-inj`,
+          ),
+        )}
       </div>
     );
   }
@@ -606,6 +623,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                   />
                 </div>
               )}
+              {renderLiveInjections('stream')}
             </div>
           </div>
         );

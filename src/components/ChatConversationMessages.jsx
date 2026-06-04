@@ -27,6 +27,7 @@ function arePropsEqual(prev, next) {
     prev.loading === next.loading &&
     prev.streamingText === next.streamingText &&
     prev.streamBlocksForUi === next.streamBlocksForUi &&
+    prev.liveInjections === next.liveInjections &&
     prev.streamStatus === next.streamStatus &&
     prev.rawServerMessages === next.rawServerMessages &&
     prev.usageByAssistantIdx === next.usageByAssistantIdx &&
@@ -67,6 +68,7 @@ function ChatConversationMessagesInner({
   loading,
   streamingText,
   streamBlocksForUi,
+  liveInjections,
   streamStatus,
   rawServerMessages,
   usageByAssistantIdx,
@@ -189,6 +191,23 @@ function ChatConversationMessagesInner({
         return (
           <div key={`${keyPrefix}-taskevent-${blockIdx}`} className="task-event-inline">
             <TaskEventCard taskEvent={block.task_event} content={block.content} variant="injection" />
+          </div>
+        );
+      }
+      if (block.type === "user_injection") {
+        const _uiText =
+          typeof block.content === "string"
+            ? block.content
+            : Array.isArray(block.content)
+              ? block.content
+                  .filter((p) => p && p.type === "text" && typeof p.text === "string")
+                  .map((p) => p.text)
+                  .join("")
+              : "";
+        return (
+          <div key={`${keyPrefix}-userinj-${blockIdx}`} className="user-injection-inline">
+            <span className="user-injection-tag">穿插</span>
+            <span className="user-injection-text">{_uiText}</span>
           </div>
         );
       }
@@ -319,6 +338,7 @@ function ChatConversationMessagesInner({
           streamingFromResume={streamingFromResume}
           currentAssistantBlocks={currentAssistantEffective}
           streamBlocks={streamBlocksEffective}
+          liveInjections={liveInjections}
           streamStatusLabel={streamStatusLabel}
           assistantBubbleName="Flops"
           editingUserAfterIndex={editingUserAfterIndex}
