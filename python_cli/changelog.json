@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.6",
+    "date": "2026-06-04",
+    "changes": [
+      "随包 core 升级至 0.2.2：send_queue 代理，桌面端 agent 跑动时可排队/穿插用户消息"
+    ]
+  },
+  {
     "version": "0.1.5",
     "date": "2026-06-03",
     "changes": [

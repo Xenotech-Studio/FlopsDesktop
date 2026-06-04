@@ -33,13 +33,20 @@ export default function DesktopChatComposerPill({
     isMultiline: composerSnapshot.isMultiline,
   });
 
+  const isEmpty = Boolean(composerSnapshot.isEmpty);
   const handleComposerSend = useCallback(() => {
-    if (loading) return;
+    // P2：跑动中有字 → 入待发队列（提交走 onSubmit 分流）；空则不动（停止只走按钮）
+    if (loading) {
+      if (isEmpty) return;
+      formRef.current?.requestSubmit();
+      return;
+    }
     if (!canSend) return;
     formRef.current?.requestSubmit();
-  }, [loading, canSend]);
+  }, [loading, canSend, isEmpty]);
 
-  const isStopMode = Boolean(loading && showStopButton);
+  // 仅在跑动中且 composer 为空时才是「停止」；跑动中有字则是「入队发送」(↑)
+  const isStopMode = Boolean(loading && showStopButton && isEmpty);
 
   return (
     <form ref={formRef} onSubmit={onSubmit} className={className || "chat-composer-inline-form"}>
@@ -73,7 +80,7 @@ export default function DesktopChatComposerPill({
         <button
           type={isStopMode ? "button" : "submit"}
           onClick={isStopMode ? onStop : undefined}
-          disabled={isStopMode ? false : !canSend}
+          disabled={isStopMode ? false : loading ? isEmpty : !canSend}
           className={`send-button${isStopMode ? " is-stop" : ""}`}
           aria-label={isStopMode ? "Stop" : "Send"}
         >

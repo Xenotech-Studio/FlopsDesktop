@@ -263,6 +263,71 @@ class ClientRemote:
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
+    def enqueue_send_queue(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        device_id: str,
+        conversation_id: str,
+        message: Any,
+        flops_refs: Optional[Any] = None,
+        k_conv_bytes: Optional[bytes] = None,
+    ) -> Dict[str, Any]:
+        """P2 待发队列入队（agent 在跑时用户发的消息）。加密对话：用 transport.pub 包 K_conv
+        成 k_conv_wire 附 body，server 用它解 K_conv 把 content 加密落盘（明文不出本机）。"""
+        body: Dict[str, Any] = {"message": message, "device_id": device_id}
+        if flops_refs is not None and isinstance(flops_refs, list) and len(flops_refs) > 0:
+            body["flops_refs"] = flops_refs
+        if k_conv_bytes is not None:
+            from .srp_client import fetch_transport_pubkey, wrap_kconv_for_wire
+            pem = fetch_transport_pubkey(base_url, device_id)
+            body["k_conv_wire"] = wrap_kconv_for_wire(k_conv_bytes, pem)
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path=f"/api/conversations/{conversation_id}/send_queue",
+            token=access_token,
+            payload=body,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def get_send_queue(
+        self, *, base_url: str, access_token: str, device_id: str, conversation_id: str
+    ) -> Dict[str, Any]:
+        return request_json(
+            method="GET",
+            base_url=base_url,
+            path=f"/api/conversations/{conversation_id}/send_queue",
+            token=access_token,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def delete_send_queue_item(
+        self, *, base_url: str, access_token: str, device_id: str, conversation_id: str, item_id: str
+    ) -> Dict[str, Any]:
+        return request_json(
+            method="DELETE",
+            base_url=base_url,
+            path=f"/api/conversations/{conversation_id}/send_queue/{item_id}",
+            token=access_token,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def inject_send_queue_item(
+        self, *, base_url: str, access_token: str, device_id: str, conversation_id: str, item_id: str
+    ) -> Dict[str, Any]:
+        """立刻穿插：把该待发项移出队列 → 进穿插队列，活跃 run 边界 drain 喂进当前 run。
+        content 已在入队时加密落盘，inject 无需再带 k_conv_wire。"""
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path=f"/api/conversations/{conversation_id}/send_queue/{item_id}/inject",
+            token=access_token,
+            payload={},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
     def patch_cowriter_layout(
         self,
         *,

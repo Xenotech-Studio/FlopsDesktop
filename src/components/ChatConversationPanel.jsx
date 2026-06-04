@@ -227,6 +227,9 @@ function ChatConversationPanel({
   const [loading, setLoading] = useState(false);
   const [streamingText, setStreamingText] = useState("");
   const [currentAssistantBlocks, setCurrentAssistantBlocks] = useState([]);
+  /** P2 待发队列（agent 在跑时用户发的消息排这里，服务端存、多端可见）+ 立刻穿插乐观钉 */
+  const [sendQueue, setSendQueue] = useState([]);
+  const [liveInjections, setLiveInjections] = useState([]);
   const [streamStatus, setStreamStatus] = useState("");
   /** server SIGTERM 期间收到 v2_reload_pending：消息流末尾显示「服务器热更新中」banner，
    *  下一次 fetch 收到任意非 reload_pending 事件时清掉。 */
@@ -1683,6 +1686,8 @@ function ChatConversationPanel({
         onConversationMetaUpdate,
         setStreamStatus,
         setCurrentAssistantBlocks,
+        onUserInjection: (content) =>
+          setLiveInjections((p) => p.filter((it) => it.text !== content)),
         setStreamingText,
         setReloadPending,
         allowConversationTitle: false,
@@ -1823,6 +1828,12 @@ function ChatConversationPanel({
       .filter((r) => r && typeof r === "object");
     const hasRefs = refsSnapshot.length > 0;
 
+    // P2：agent 在跑时发送 → 入待发队列（不打断当前 run）；空发送由按钮走停止，不会进这里
+    if (loading && String(panelId || "").trim()) {
+      if (textPart || hasRefs) void enqueueMessage();
+      return;
+    }
+
     if ((!textPart && !hasReadyAttachments && !hasRefs) || loading) return;
     if (filesSnapshot.some((a) => a.status === "uploading")) {
       window.alert("附件仍在上传，请稍候再发送");
@@ -1861,6 +1872,8 @@ function ChatConversationPanel({
         onConversationMetaUpdate,
         setStreamStatus,
         setCurrentAssistantBlocks,
+        onUserInjection: (content) =>
+          setLiveInjections((p) => p.filter((it) => it.text !== content)),
         setStreamingText,
         setReloadPending,
         allowConversationTitle: true,
@@ -2019,6 +2032,8 @@ function ChatConversationPanel({
         onConversationMetaUpdate,
         setStreamStatus,
         setCurrentAssistantBlocks,
+        onUserInjection: (content) =>
+          setLiveInjections((p) => p.filter((it) => it.text !== content)),
         setStreamingText,
         setReloadPending,
         allowConversationTitle: false,
@@ -2146,6 +2161,120 @@ function ChatConversationPanel({
       setCurrentAssistantBlocks([]);
     }
   }
+
+  // ---- P2 待发队列：agent 在跑时用户发消息走这里（不打断当前 run），加密 wire 由 Core 现场算 ----
+  const _extractQueueText = (content) => {
+    if (typeof content === "string") return content;
+    if (Array.isArray(content)) {
+      return content
+        .filter((p) => p && p.type === "text" && typeof p.text === "string")
+        .map((p) => p.text)
+        .join("");
+    }
+    return "";
+  };
+  const fetchSendQueue = useCallback(
+    async (cid) => {
+      const id = String(cid || panelId || "").trim();
+      if (!id || !coreApi?.getSendQueue) return;
+      try {
+        const data = await coreApi.getSendQueue(id);
+        if (String(panelId || "").trim() !== id) return;
+        const items = Array.isArray(data?.items) ? data.items : [];
+        setSendQueue(items.map((m) => ({ id: m?.id, text: _extractQueueText(m?.content) })));
+      } catch {
+        /* ignore */
+      }
+    },
+    [coreApi, panelId],
+  );
+  /** 入队一条（agent 跑时发送走这里）。乐观显示 + 失败回滚。Core 用缓存的 K_conv 加密落盘。 */
+  const enqueueMessage = useCallback(async () => {
+    const id = String(panelId || "").trim();
+    if (!id || !coreApi?.enqueueSendQueue) return;
+    const editorText = (composerRef.current?.getText() || "").trim();
+    const editorRefKeys = composerRef.current?.getRefKeys() || [];
+    const refsSnapshot = editorRefKeys
+      .map((k) => refDataByKeyRef.current.get(k))
+      .filter((r) => r && typeof r === "object");
+    if (!editorText && refsSnapshot.length === 0) return;
+    const tempId = `tmp-${Date.now()}`;
+    setSendQueue((q) => [...q, { id: tempId, text: editorText, pending: true }]);
+    composerRef.current?.clear?.();
+    refDataByKeyRef.current = new Map();
+    try {
+      const data = await coreApi.enqueueSendQueue({
+        conversation_id: id,
+        message: editorText,
+        ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
+      });
+      const newId = data?.id;
+      setSendQueue((q) =>
+        q.map((it) => (it.id === tempId ? { id: newId || tempId, text: editorText } : it)),
+      );
+    } catch (e) {
+      setSendQueue((q) => q.filter((it) => it.id !== tempId));
+      onError?.(e?.message || String(e));
+    }
+  }, [coreApi, panelId, onError]);
+  const deleteQueueItem = useCallback(
+    async (itemId) => {
+      const id = String(panelId || "").trim();
+      setSendQueue((q) => q.filter((it) => it.id !== itemId));
+      if (!id || !itemId || String(itemId).startsWith("tmp-") || !coreApi?.deleteSendQueueItem) return;
+      try {
+        await coreApi.deleteSendQueueItem({ conversationId: id, itemId });
+      } catch {
+        /* ignore */
+      }
+    },
+    [coreApi, panelId],
+  );
+  /** 把某条待发改为「立刻穿插」：移出队列 → 注入当前活跃 run（乐观钉在流式末尾）。 */
+  const injectQueueItem = useCallback(
+    async (itemId) => {
+      const id = String(panelId || "").trim();
+      if (!id || !itemId || String(itemId).startsWith("tmp-") || !coreApi?.injectSendQueueItem) return;
+      let injText = "";
+      setSendQueue((q) => {
+        const found = q.find((it) => it.id === itemId);
+        if (found) injText = found.text || "";
+        return q.filter((it) => it.id !== itemId);
+      });
+      if (injText) setLiveInjections((p) => [...p, { id: itemId, text: injText }]);
+      try {
+        await coreApi.injectSendQueueItem({ conversationId: id, itemId });
+      } catch {
+        /* ignore */
+      }
+    },
+    [coreApi, panelId],
+  );
+  // 打开对话 / 流式起止时同步待发队列（消费由服务端在回合收尾做，这里拉最新态）
+  useEffect(() => {
+    if (String(panelId || "").trim()) fetchSendQueue(panelId);
+    else setSendQueue([]);
+    if (!loading) setLiveInjections([]); // 流结束清掉乐观穿插（持久化版已在 messages 里）
+  }, [panelId, loading, fetchSendQueue]);
+  // 持久化的穿插用户消息（user_injection block）到达 messages 后，移除对应的乐观钉，避免重复
+  useEffect(() => {
+    setLiveInjections((prev) => {
+      if (prev.length === 0) return prev;
+      const persisted = new Set();
+      for (const m of messages) {
+        if (m && m.role === "assistant" && Array.isArray(m.blocks)) {
+          for (const b of m.blocks) {
+            if (b && b.type === "user_injection") {
+              persisted.add(typeof b.content === "string" ? b.content : "");
+            }
+          }
+        }
+      }
+      if (persisted.size === 0) return prev;
+      const next = prev.filter((it) => !persisted.has(it.text));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [messages]);
 
   const handleRegenerateRef = useRef(handleRegenerate);
   handleRegenerateRef.current = handleRegenerate;
@@ -2669,6 +2798,7 @@ function ChatConversationPanel({
               userMessageRegenDisabled={userMessageRegenDisabled}
               streamingFromResume={Boolean(v2ResumeRunId && loading)}
               currentAssistantBlocks={currentAssistantBlocks}
+              liveInjections={liveInjections}
               onEditComposerBridgeReady={onEditComposerBridgeReady}
               onEditComposerBridgeClear={onEditComposerBridgeClear}
             />
@@ -2691,6 +2821,39 @@ function ChatConversationPanel({
           <div className="chat-composer-chrome-parent">
             <div className="chat-composer-chrome">
               <div className="chat-input-container">
+                {sendQueue.length > 0 ? (
+                  <div className="send-queue" aria-label="待发消息队列">
+                    {sendQueue.map((it) => (
+                      <div
+                        key={it.id}
+                        className={`send-queue-item${it.pending ? " send-queue-item--pending" : ""}`}
+                      >
+                        <span className="send-queue-text">{it.text || "（空）"}</span>
+                        <div className="send-queue-actions">
+                          {loading ? (
+                            <button
+                              type="button"
+                              className="send-queue-btn"
+                              onClick={() => injectQueueItem(it.id)}
+                              title="立刻穿插：注入当前回复，agent 马上看到"
+                            >
+                              穿插
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="send-queue-btn send-queue-btn--del"
+                            onClick={() => deleteQueueItem(it.id)}
+                            title="移除"
+                            aria-label="移除待发消息"
+                          >
+                            ✕
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
                 <PendingImageAttachmentsRow
                   items={pendingAttachments}
                   onRemove={handleRemoveAttachment}

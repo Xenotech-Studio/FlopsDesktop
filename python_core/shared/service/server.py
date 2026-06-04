@@ -72,6 +72,13 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                     return
                 if path.startswith("/core/chat/conversations/") and path != "/core/chat/conversations":
                     tail = path[len("/core/chat/conversations/") :]
+                    if tail.endswith("/send_queue"):
+                        conv_id = tail[: -len("/send_queue")].strip("/")
+                        if not conv_id:
+                            _json_response(self, 404, {"ok": False, "error": "Conversation id required"})
+                            return
+                        _json_response(self, 200, service.get_send_queue(conv_id))
+                        return
                     if tail.endswith("/messages/before"):
                         conv_id = tail[: -len("/messages/before")].strip("/")
                         if not conv_id:
@@ -221,6 +228,26 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                 return
 
             try:
+                if path.startswith("/core/chat/conversations/") and path.endswith("/send_queue"):
+                    conv_id = path[: -len("/send_queue")].rsplit("/", 1)[-1]
+                    if not conv_id:
+                        _json_response(self, 400, {"ok": False, "error": "conversation id required"})
+                        return
+                    merged = dict(payload) if isinstance(payload, dict) else {}
+                    merged["conversation_id"] = conv_id
+                    _json_response(self, 200, service.enqueue_send_queue(merged))
+                    return
+                if path.startswith("/core/chat/conversations/") and path.endswith("/inject"):
+                    # /core/chat/conversations/{id}/send_queue/{item_id}/inject
+                    inner = path[len("/core/chat/conversations/") : -len("/inject")]
+                    parts = [p for p in inner.split("/") if p]
+                    if len(parts) >= 3 and parts[-2] == "send_queue":
+                        conv_id = parts[0]
+                        item_id = parts[-1]
+                        _json_response(self, 200, service.inject_send_queue_item(conv_id, item_id))
+                        return
+                    _json_response(self, 400, {"ok": False, "error": "invalid inject path"})
+                    return
                 if path.startswith("/core/chat/conversations/") and path.endswith("/cowriter-layout"):
                     conv_id = path[: -len("/cowriter-layout")].rsplit("/", 1)[-1]
                     if conv_id:
@@ -430,6 +457,15 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
         def do_DELETE(self) -> None:  # noqa: N802
             path = _normalize_api_path(urllib.parse.urlparse(self.path).path)
             try:
+                if path.startswith("/core/chat/conversations/"):
+                    # /core/chat/conversations/{id}/send_queue/{item_id}
+                    inner = path[len("/core/chat/conversations/") :]
+                    parts = [p for p in inner.split("/") if p]
+                    if len(parts) >= 3 and parts[-2] == "send_queue":
+                        _json_response(
+                            self, 200, service.delete_send_queue_item(parts[0], parts[-1])
+                        )
+                        return
                 if path.startswith("/core/chat/conversations/") and path != "/core/chat/conversations":
                     conv_id = path.split("/", 4)[-1]
                     if conv_id:

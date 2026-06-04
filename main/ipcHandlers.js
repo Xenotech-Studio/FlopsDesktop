@@ -323,6 +323,41 @@ function registerIpcHandlers(opts) {
   });
   ipcMain.handle("core:chat:deleteConversation", async (_event, conversationId) =>
     requestRuntimeWithAutoStart(`/core/chat/conversations/${encodeURIComponent(conversationId)}`, { method: "DELETE" }));
+  // P2 待发队列：渲染端传明文 message，加密对话的 k_conv_wire 由 Core 现场算（明文不出本机）
+  ipcMain.handle("core:chat:enqueueSendQueue", async (_event, payload) => {
+    const cid = String(payload?.conversation_id || payload?.conversationId || "").trim();
+    if (!cid) throw new Error("conversation_id is required");
+    const { conversation_id: _o1, conversationId: _o2, ...body } = payload || {};
+    return requestRuntimeWithAutoStart(
+      `/core/chat/conversations/${encodeURIComponent(cid)}/send_queue`,
+      { method: "POST", body: JSON.stringify(body || {}) },
+    );
+  });
+  ipcMain.handle("core:chat:getSendQueue", async (_event, conversationId) => {
+    const cid = String(conversationId || "").trim();
+    if (!cid) throw new Error("conversationId is required");
+    return requestRuntimeWithAutoStart(
+      `/core/chat/conversations/${encodeURIComponent(cid)}/send_queue`,
+    );
+  });
+  ipcMain.handle("core:chat:deleteSendQueueItem", async (_event, payload) => {
+    const cid = String(payload?.conversationId || payload?.conversation_id || "").trim();
+    const iid = String(payload?.itemId || payload?.item_id || "").trim();
+    if (!cid || !iid) throw new Error("conversationId and itemId are required");
+    return requestRuntimeWithAutoStart(
+      `/core/chat/conversations/${encodeURIComponent(cid)}/send_queue/${encodeURIComponent(iid)}`,
+      { method: "DELETE" },
+    );
+  });
+  ipcMain.handle("core:chat:injectSendQueueItem", async (_event, payload) => {
+    const cid = String(payload?.conversationId || payload?.conversation_id || "").trim();
+    const iid = String(payload?.itemId || payload?.item_id || "").trim();
+    if (!cid || !iid) throw new Error("conversationId and itemId are required");
+    return requestRuntimeWithAutoStart(
+      `/core/chat/conversations/${encodeURIComponent(cid)}/send_queue/${encodeURIComponent(iid)}/inject`,
+      { method: "POST", body: "{}" },
+    );
+  });
   ipcMain.handle("core:flowdoc:treeItem", async (_event, payload) => {
     const docId = payload && String(payload.doc_id || payload.docId || "").trim();
     if (!docId) {

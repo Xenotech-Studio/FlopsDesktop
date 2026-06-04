@@ -1344,6 +1344,80 @@ class RuntimeService:
         )
         return {"ok": True}
 
+    # ---- P2 待发队列（agent 在跑时用户发消息排队 / 立刻穿插）。渲染端只传明文，
+    #      加密对话的 k_conv_wire 由 core 现场算（同 chat_v2 自动附 wire 的范式）。----
+    def enqueue_send_queue(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        cid = str(payload.get("conversation_id") or "").strip()
+        if not cid:
+            raise RuntimeErrorResponse(400, "conversation_id is required")
+        message = payload.get("message")
+        flops_refs = payload.get("flops_refs")
+        return self.client_remote.enqueue_send_queue(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            conversation_id=cid,
+            message=message,
+            flops_refs=flops_refs if isinstance(flops_refs, list) else None,
+            k_conv_bytes=self._resolve_kconv_for_conv(session, cid),
+        )
+
+    def get_send_queue(self, conversation_id: str) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        cid = str(conversation_id or "").strip()
+        if not cid:
+            raise RuntimeErrorResponse(400, "conversation_id is required")
+        result = self.client_remote.get_send_queue(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            conversation_id=cid,
+        )
+        # 加密对话：item 的 content_ciphertext 本机解成明文，让 renderer 直接显示
+        try:
+            kconv = self._resolve_kconv_for_conv(session, cid)
+        except Exception:
+            kconv = None
+        if kconv is not None and isinstance(result, dict) and isinstance(result.get("items"), list):
+            try:
+                from ...client.srp_client import decrypt_message_local
+                result["items"] = [
+                    decrypt_message_local(it, kconv) if isinstance(it, dict) else it
+                    for it in result["items"]
+                ]
+            except Exception:
+                pass
+        return result
+
+    def delete_send_queue_item(self, conversation_id: str, item_id: str) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        cid = str(conversation_id or "").strip()
+        iid = str(item_id or "").strip()
+        if not cid or not iid:
+            raise RuntimeErrorResponse(400, "conversation_id and item_id are required")
+        return self.client_remote.delete_send_queue_item(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            conversation_id=cid,
+            item_id=iid,
+        )
+
+    def inject_send_queue_item(self, conversation_id: str, item_id: str) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        cid = str(conversation_id or "").strip()
+        iid = str(item_id or "").strip()
+        if not cid or not iid:
+            raise RuntimeErrorResponse(400, "conversation_id and item_id are required")
+        return self.client_remote.inject_send_queue_item(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            conversation_id=cid,
+            item_id=iid,
+        )
+
     def patch_cowriter_layout(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         session = self._load_session_or_raise()
         cid = str(payload.get("conversation_id") or "").strip()
