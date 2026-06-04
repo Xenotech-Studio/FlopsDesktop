@@ -230,6 +230,9 @@ function ChatConversationPanel({
   /** P2 待发队列（agent 在跑时用户发的消息排这里，服务端存、多端可见）+ 立刻穿插乐观钉 */
   const [sendQueue, setSendQueue] = useState([]);
   const [liveInjections, setLiveInjections] = useState([]);
+  /** sendQueue 最新镜像：injectQueueItem 同步取被点项文本（不能靠 setSendQueue updater 副作用，那是异步的） */
+  const sendQueueRef = useRef([]);
+  sendQueueRef.current = sendQueue;
   const [streamStatus, setStreamStatus] = useState("");
   /** server SIGTERM 期间收到 v2_reload_pending：消息流末尾显示「服务器热更新中」banner，
    *  下一次 fetch 收到任意非 reload_pending 事件时清掉。 */
@@ -2280,12 +2283,10 @@ function ChatConversationPanel({
     async (itemId) => {
       const id = String(panelId || "").trim();
       if (!id || !itemId || String(itemId).startsWith("tmp-") || !coreApi?.injectSendQueueItem) return;
-      let injText = "";
-      setSendQueue((q) => {
-        const found = q.find((it) => it.id === itemId);
-        if (found) injText = found.text || "";
-        return q.filter((it) => it.id !== itemId);
-      });
+      // 同步从 ref 取文本（不能靠 setSendQueue updater 副作用，那是异步的，乐观钉会拿不到文本）
+      const found = sendQueueRef.current.find((it) => it.id === itemId);
+      const injText = found ? found.text || "" : "";
+      setSendQueue((q) => q.filter((it) => it.id !== itemId));
       if (injText) setLiveInjections((p) => [...p, { id: itemId, text: injText }]);
       try {
         await coreApi.injectSendQueueItem({ conversationId: id, itemId });
