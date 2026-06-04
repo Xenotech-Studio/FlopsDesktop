@@ -208,6 +208,19 @@ export function createAssistantChatStreamSession({
         }
       }
     }
+    if (eventPayload.type === "task_event") {
+      // 活跃 run 期间穿插进来的后台任务事件（成功/失败一视同仁）→ 实时内联卡片
+      localAssistantBlocks = [
+        ...localAssistantBlocks,
+        {
+          type: "task_event",
+          task_event: eventPayload.task_event,
+          content: eventPayload.content,
+          arrival: eventPayload.arrival || "injection",
+        },
+      ];
+      syncBlocks();
+    }
     if (eventPayload.type === "send_queue_trigger") {
       // P2：消费待发队首作为新 trigger 用户回合。先把当前 assistant 回合的块/文本交给上层定格，
       //     再重置本 session 的流式累积块，让续跑的新回合从空白开始（done 再 re-fetch 纠正）。
