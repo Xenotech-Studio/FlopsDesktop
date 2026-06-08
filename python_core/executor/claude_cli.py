@@ -638,6 +638,69 @@ def claude_select_agent_blocks(
             "blocks": [dict(blocks[i], index=i) for i in range(start, end)]}
 
 
+def claude_extract_pending_question(blocks: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """若子 agent 在用 AskUserQuestion 向用户提问（headless 下会得到占位、把问题抛出后结束本轮），
+    返回 {questions:[...]} 供上层结构化呈现/桥接。取最后一个 AskUserQuestion 工具步的 input.questions。
+    """
+    last = None
+    for b in blocks or []:
+        if isinstance(b, dict) and b.get("type") == "tool" and str(b.get("tool_name") or "") == "AskUserQuestion":
+            last = b
+    if not last:
+        return None
+    try:
+        args = json.loads(last.get("arguments") or "{}")
+    except (json.JSONDecodeError, TypeError):
+        args = {}
+    qs = args.get("questions") if isinstance(args, dict) else None
+    if isinstance(qs, list) and qs:
+        return {"questions": qs}
+    return None
+
+
+def claude_obj_askuq_tool_id(obj: Dict[str, Any]) -> Optional[str]:
+    """若这条 stream-json 是 assistant 消息且含 AskUserQuestion 的 tool_use，返回其 tool_use id；否则 None。
+
+    用于流式中第一时间发现子 agent 在提问——headless 下该工具会被当场取消、claude 随后还会
+    "看起来被取消了…"地继续说话；上层据此在取消结果落定后立刻打断进程，不让它继续。
+    """
+    if not isinstance(obj, dict) or obj.get("type") != "assistant":
+        return None
+    msg = obj.get("message")
+    if not isinstance(msg, dict):
+        return None
+    content = msg.get("content")
+    if not isinstance(content, list):
+        return None
+    for b in content:
+        if (
+            isinstance(b, dict)
+            and b.get("type") == "tool_use"
+            and str(b.get("name") or "") == "AskUserQuestion"
+        ):
+            tid = b.get("id")
+            if isinstance(tid, str) and tid:
+                return tid
+    return None
+
+
+def claude_truncate_blocks_at_askuq(blocks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """把 agent_blocks 截断到「最后一个 AskUserQuestion 工具块」为止（含该块），丢弃其后的所有块。
+
+    headless 下 AskUserQuestion 被取消后 claude 会再补一段"看起来被取消了，需要重试吗"的废话——
+    截掉它,让子 agent 卡只停在"提问/已转交",不显示那句矛盾的话。无 AskUserQuestion 则原样返回。
+    """
+    if not isinstance(blocks, list) or not blocks:
+        return blocks
+    last_idx = -1
+    for i, b in enumerate(blocks):
+        if isinstance(b, dict) and b.get("type") == "tool" and str(b.get("tool_name") or "") == "AskUserQuestion":
+            last_idx = i
+    if last_idx < 0:
+        return blocks
+    return blocks[: last_idx + 1]
+
+
 def claude_read_native_session(abs_cwd: Optional[str], session_id: str) -> Optional[Dict[str, Any]]:
     """读取某 session 的完整 transcript → agent_blocks（复用同款 parser）。"""
     sid = str(session_id or "").strip()

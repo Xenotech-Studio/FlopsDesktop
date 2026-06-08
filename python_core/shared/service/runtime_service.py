@@ -3867,6 +3867,19 @@ class RuntimeService:
                             self._mark_agent_session_running("claude", sid)
                     if claude_cli.claude_feed_agent_blocks(obj, blocks_state):
                         _claude_send_blocks_snapshot()
+                    # 子 agent 调 AskUserQuestion：headless 下会被当场取消、claude 随后还会继续"看起来被取消了…"。
+                    # 一旦其取消结果落定（session 完整、可 resume），就让主循环立刻打断进程，不让它继续说话。
+                    if not stream_shared.get("ask_uq_seen"):
+                        _uq_tid = claude_cli.claude_obj_askuq_tool_id(obj)
+                        if _uq_tid:
+                            stream_shared["ask_uq_seen"] = True
+                            stream_shared["ask_uq_tid"] = _uq_tid
+                            stream_shared["ask_uq_seen_at"] = time.time()
+                    elif not stream_shared.get("ask_uq_resolved"):
+                        _uq_tid = stream_shared.get("ask_uq_tid")
+                        _blk = blocks_state["tool_index"].get(_uq_tid) if _uq_tid else None
+                        if _blk is not None and _blk.get("status") == "completed":
+                            stream_shared["ask_uq_resolved"] = True
                     to_send = claude_cli.claude_stream_line_to_chunk(obj, stream_shared)
                     if to_send:
                         batch.append(to_send)
@@ -3920,6 +3933,18 @@ class RuntimeService:
                     raise RuntimeErrorResponse(499, "Claude agent task cancelled by user")
 
                 now = time.time()
+                # AskUserQuestion 已被取消（或出现后 >3s 仍未落定的兜底）→ 立刻打断，不让 claude 继续说话
+                if stream_shared.get("ask_uq_resolved") or (
+                    stream_shared.get("ask_uq_seen")
+                    and (now - stream_shared.get("ask_uq_seen_at", now)) > 3.0
+                ):
+                    stop_reader.set()
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    stream_shared["ask_uq_interrupted"] = True
+                    break
                 if (now - stream_shared["last_chunk_time"]) >= stream_idle_timeout_seconds:
                     stop_reader.set()
                     try:
@@ -3958,12 +3983,16 @@ class RuntimeService:
                 if task_id:
                     self._cancelled_tool_task_ids.discard(task_id)
 
+        # 因 AskUserQuestion 被我们主动打断：进程被 terminate（exit_code≠0），但这不是失败——
+        # 视作成功收尾，且要正常持久化 session（claude 已把会话写盘，可 resume 续接）。
+        ask_uq_interrupted = bool(stream_shared.get("ask_uq_interrupted"))
+
         session_id = None
         if use_stream and stream_shared.get("session_id"):
             session_id = stream_shared.get("session_id")
         if not session_id:
             session_id = claude_cli.extract_claude_session_id(raw_stdout)
-        if session_id and exit_code == 0:
+        if session_id and (exit_code == 0 or ask_uq_interrupted):
             claude_cli.persist_claude_session(cwd_path, cwd_input or ".", session_id, prompt)
         stdout_str = claude_cli.extract_claude_stream_json_text(raw_stdout)
         if not stdout_str:
@@ -3971,7 +4000,7 @@ class RuntimeService:
         else:
             stdout_str = stdout_str[-24000:]
         result: Dict[str, Any] = {
-            "ok": exit_code == 0,
+            "ok": exit_code == 0 or ask_uq_interrupted,
             "stdout": stdout_str,
             "stderr": stderr_str,
             "exit_code": exit_code,
@@ -3980,11 +4009,18 @@ class RuntimeService:
         }
         agent_blocks = claude_cli.claude_stream_json_to_agent_blocks(raw_stdout)
         if agent_blocks:
+            # 子 agent 在用 AskUserQuestion 提问 → 结构化暴露，供主 agent 用 ask_user_question 桥接给用户
+            pq = claude_cli.claude_extract_pending_question(agent_blocks)
+            if pq:
+                result["pending_question"] = pq
+                # 截掉 AskUserQuestion 之后的"看起来被取消了…"废话，子 agent 卡只停在提问
+                agent_blocks = claude_cli.claude_truncate_blocks_at_askuq(agent_blocks)
+                result["interrupted_for_question"] = True
             result["agent_blocks"] = agent_blocks
         if session_id:
             result["session_id"] = session_id
         # 续接未命中 session：给出结构化、准确的失败原因，避免上层瞎猜"连接断了"
-        if exit_code != 0 and resume_session_id and claude_cli.claude_stdout_indicates_session_not_found(raw_stdout):
+        if exit_code != 0 and not ask_uq_interrupted and resume_session_id and claude_cli.claude_stdout_indicates_session_not_found(raw_stdout):
             located = claude_cli.claude_find_session_cwd(resume_session_id)
             result["error_code"] = "session_not_found"
             if located:
