@@ -471,6 +471,122 @@ def claude_list_native_sessions(
     return out[: max(1, min(int(limit or 20), 100))]
 
 
+def claude_find_session_cwd(session_id: str) -> Optional[str]:
+    """跨所有项目目录找 <session_id>.jsonl，读出它记录的 cwd。
+    claude `--resume` 按 cwd(项目目录)定位会话——续接必须在该 cwd 下跑，否则 "No conversation found"。
+    """
+    sid = str(session_id or "").strip()
+    if not sid:
+        return None
+    root = claude_projects_root()
+    if not root.is_dir():
+        return None
+    for d in root.iterdir():
+        if not d.is_dir():
+            continue
+        f = d / f"{sid}.jsonl"
+        if not f.is_file():
+            continue
+        try:
+            for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                o = json.loads(line)
+                cwd = o.get("cwd")
+                if isinstance(cwd, str) and cwd.strip():
+                    return cwd.strip()
+        except (OSError, json.JSONDecodeError, TypeError):
+            return None
+        return None
+    return None
+
+
+def claude_stdout_indicates_session_not_found(raw_stdout: str) -> bool:
+    """claude resume 未命中 session 的特征串。"""
+    return "No conversation found with session ID" in (raw_stdout or "")
+
+
+def _claude_block_summary_line(idx: int, blk: Dict[str, Any]) -> str:
+    """outline 模式：单个 block 压成一行（序号 + 类型 + 工具名/摘要 或文本片段）。"""
+    t = blk.get("type")
+    if t == "tool":
+        name = str(blk.get("tool_name") or "tool")
+        try:
+            d = json.loads(blk.get("arguments") or "{}")
+        except (json.JSONDecodeError, TypeError):
+            d = {}
+        summ = _compact_claude_tool_line(name, d if isinstance(d, dict) else {}) or ""
+        line = f"#{idx} tool:{name}"
+        if summ:
+            line += f" — {summ}"
+        return line
+    if t == "thinking":
+        return f"#{idx} thinking: {_trunc_cli(str(blk.get('content') or ''), 80)}"
+    return f"#{idx} text: {_trunc_cli(str(blk.get('content') or ''), 80)}"
+
+
+def _claude_block_search_text(blk: Dict[str, Any]) -> str:
+    parts = [str(blk.get("content") or ""), str(blk.get("tool_name") or ""), str(blk.get("arguments") or "")]
+    r = blk.get("result")
+    if isinstance(r, dict):
+        parts.append(str(r.get("stdout") or ""))
+    return " ".join(parts).lower()
+
+
+def claude_select_agent_blocks(
+    blocks: List[Dict[str, Any]],
+    *,
+    mode: str = "outline",
+    offset: int = 0,
+    limit: int = 0,
+    tail: int = 0,
+    keyword: str = "",
+    context: int = 0,
+) -> Dict[str, Any]:
+    """按 mode 从 agent_blocks 取子集（避免长会话全量过线）：
+    - outline：每 block 一行摘要 + 总数
+    - range：offset/limit 或 tail=N
+    - grep：keyword 命中 block + 上下 context 个邻居
+    - full：全量（带上限标记）
+    """
+    blocks = blocks or []
+    total = len(blocks)
+    mode = (mode or "outline").strip().lower()
+    if mode == "outline":
+        return {"mode": "outline", "total_blocks": total, "outline": [_claude_block_summary_line(i, b) for i, b in enumerate(blocks)]}
+    if mode == "grep":
+        kw = (keyword or "").strip().lower()
+        if not kw:
+            return {"mode": "grep", "total_blocks": total, "matched": 0, "blocks": [], "error": "keyword is required for grep mode"}
+        ctx = max(0, min(int(context or 0), 10))
+        hits = [i for i, b in enumerate(blocks) if kw in _claude_block_search_text(b)]
+        sel = set()
+        for i in hits:
+            for j in range(max(0, i - ctx), min(total, i + ctx + 1)):
+                sel.add(j)
+        idxs = sorted(sel)
+        return {
+            "mode": "grep", "total_blocks": total, "matched": len(hits), "returned": len(idxs),
+            "blocks": [dict(blocks[i], index=i) for i in idxs],
+        }
+    if mode == "full":
+        cap = 400
+        sel = blocks[:cap]
+        return {"mode": "full", "total_blocks": total, "returned": len(sel), "truncated": total > cap,
+                "blocks": [dict(b, index=i) for i, b in enumerate(sel)]}
+    # range（默认）
+    if tail and int(tail) > 0:
+        start = max(0, total - int(tail))
+        end = total
+    else:
+        start = max(0, int(offset or 0))
+        lim = int(limit or 0) or 30
+        end = min(total, start + lim)
+    return {"mode": "range", "total_blocks": total, "offset": start, "returned": max(0, end - start),
+            "blocks": [dict(blocks[i], index=i) for i in range(start, end)]}
+
+
 def claude_read_native_session(abs_cwd: Optional[str], session_id: str) -> Optional[Dict[str, Any]]:
     """读取某 session 的完整 transcript → agent_blocks（复用同款 parser）。"""
     sid = str(session_id or "").strip()

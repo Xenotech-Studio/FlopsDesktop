@@ -3,7 +3,7 @@
     "version": "0.1.7",
     "date": "2026-06-08",
     "changes": [
-      "随包 core 升级至 0.2.4：执行端支持读取 claude 原生会话，供统一 subagent 工具查找/查看会话",
+      "随包 core 升级至 0.2.3：统一 subagent 工具包（claude/cursor 子 agent 的新开/续接/查找/查看会话），执行端读取 claude 原生会话",
       "Cursor/Claude 子 agent 的工具调用按主 agent 同款工具卡显示",
       "主动升级增强：flops upgrade --beta/--version 与 REPL 内 /upgrade [beta|<版本号>]，可主动升到 beta 或指定版本，不再只能装 stable"
     ]

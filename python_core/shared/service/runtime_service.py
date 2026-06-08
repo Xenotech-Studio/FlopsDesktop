@@ -3775,6 +3775,13 @@ class RuntimeService:
         resume_session_id = str(payload.get("resume_session_id") or "").strip() or None
         if resume_session_id:
             self._mark_agent_session_running("claude", resume_session_id)
+            # claude --resume 按 cwd 定位会话：自动改到该 session 真正所在的 cwd，
+            # 避免调用方漏传/传错 cwd 导致 "No conversation found"（续接必须在原 cwd 下跑）。
+            real_cwd = claude_cli.claude_find_session_cwd(resume_session_id)
+            if real_cwd:
+                rp = Path(real_cwd)
+                if rp.is_dir():
+                    cwd_path = rp
         model = str(payload.get("model") or "").strip()
         shell_cmd = _build_claude_agent_shell_command(
             exe=exe,
@@ -3958,6 +3965,22 @@ class RuntimeService:
             result["agent_blocks"] = agent_blocks
         if session_id:
             result["session_id"] = session_id
+        # 续接未命中 session：给出结构化、准确的失败原因，避免上层瞎猜"连接断了"
+        if exit_code != 0 and resume_session_id and claude_cli.claude_stdout_indicates_session_not_found(raw_stdout):
+            located = claude_cli.claude_find_session_cwd(resume_session_id)
+            result["error_code"] = "session_not_found"
+            if located:
+                result["session_real_cwd"] = located
+                result["error"] = (
+                    f"claude 未能 resume 该 session（{resume_session_id}）。该会话实际在 cwd={located}；"
+                    f"已自动改到该 cwd 重试仍失败——可能 claude 版本/索引问题，建议用 subagent_start 新开。"
+                )
+            else:
+                result["error"] = (
+                    f"claude 未找到该 session（{resume_session_id}）：本执行端 ~/.claude 下不存在该会话文件，"
+                    f"session_id 可能有误/已过期/属于其它执行端。请先用 subagent_find_sessions 核对正确的 session_id，"
+                    f"或用 subagent_start 新开。注意：这是会话查找失败，**不是连接断开**。"
+                )
         return result
 
     def _mark_agent_session_running(self, agent_type: str, session_id: Optional[str]) -> None:
@@ -4030,7 +4053,7 @@ class RuntimeService:
         return {"ok": True, "cwd": cwd_input or ".", "agent_type": "claude", "sessions": sessions}
 
     def get_claude_agent_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """读取某 claude 会话的完整 transcript → agent_blocks（前端可用同款工具卡渲染）。"""
+        """读取某 claude 会话 transcript，按 mode 取子集（outline/range/grep/full）避免长会话全量过线。"""
         if not claude_cli.claude_cli_available():
             raise RuntimeErrorResponse(503, "Claude Code CLI is not available on this executor (`claude` not on PATH)")
         session_id = str(payload.get("session_id") or "").strip()
@@ -4045,8 +4068,25 @@ class RuntimeService:
         data = claude_cli.claude_read_native_session(abs_cwd, session_id)
         if not data:
             return {"ok": False, "error": f"Claude session not found: {session_id}", "session_id": session_id}
+        all_blocks = data.pop("agent_blocks", []) or []
+
+        def _int(v, d=0):
+            try:
+                return int(v)
+            except (TypeError, ValueError):
+                return d
+
+        selection = claude_cli.claude_select_agent_blocks(
+            all_blocks,
+            mode=str(payload.get("mode") or "outline"),
+            offset=_int(payload.get("offset")),
+            limit=_int(payload.get("limit")),
+            tail=_int(payload.get("tail")),
+            keyword=str(payload.get("keyword") or ""),
+            context=_int(payload.get("context")),
+        )
         running = session_id in self._running_agent_session_ids("claude")
-        data.update({"ok": True, "agent_type": "claude", "running": running})
+        data.update({"ok": True, "agent_type": "claude", "running": running, **selection})
         return data
 
     def get_cursor_agent_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
