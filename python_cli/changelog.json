@@ -1,8 +1,18 @@
 [
   {
-    "version": "0.1.6",
-    "date": "2026-06-04",
+    "version": "0.1.7",
+    "date": "2026-06-08",
     "changes": [
+      "随包 core 升级至 0.2.4：执行端支持读取 claude 原生会话，供统一 subagent 工具查找/查看会话",
+      "Cursor/Claude 子 agent 的工具调用按主 agent 同款工具卡显示",
+      "主动升级增强：flops upgrade --beta/--version 与 REPL 内 /upgrade [beta|<版本号>]，可主动升到 beta 或指定版本，不再只能装 stable"
+    ]
+  },
+  {
+    "version": "0.1.6",
+    "date": "2026-06-06",
+    "changes": [
+      "新增对 Claude Code CLI Agent 的支持（local_claude_agent，多轮/会话续接，与 Cursor 对称）",
       "随包 core 升级至 0.2.2：send_queue 代理，桌面端 agent 跑动时可排队/穿插用户消息"
     ]
   },

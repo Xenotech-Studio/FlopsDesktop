@@ -1,8 +1,23 @@
 [
   {
-    "version": "0.2.2",
-    "date": "2026-06-04",
+    "version": "0.2.4",
+    "date": "2026-06-08",
     "changes": [
+      "执行端支持读取 claude 原生会话（~/.claude/projects）：供统一 subagent 工具按关键词/时间/运行中实时查找会话、查看会话内容（transcript→结构化）"
+    ]
+  },
+  {
+    "version": "0.2.3",
+    "date": "2026-06-08",
+    "changes": [
+      "Cursor/Claude 子 agent 的内部工具调用结构化下发 agent_blocks（含入参与输出），前端按主 agent 同款工具卡渲染与存储"
+    ]
+  },
+  {
+    "version": "0.2.2",
+    "date": "2026-06-06",
+    "changes": [
+      "新增 local_claude_agent：执行端跑 Claude Code CLI Agent（多轮/会话续接/流式），与 local_cursor_agent 对称",
       "新增 send_queue 代理端点（入队/列/删/穿插），k_conv_wire 本机现算、列表就地解密；桌面端 agent 跑动时可排队/穿插用户消息"
     ]
   },

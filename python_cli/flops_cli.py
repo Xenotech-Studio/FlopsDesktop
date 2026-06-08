@@ -572,21 +572,76 @@ def run_core_stop() -> int:
     return 0
 
 
-def run_upgrade() -> int:
-    """就地升级到最新 stable cli:跑服务端发布的 install 脚本(curl ... | bash)。
+def run_upgrade(channel: str = "stable", version: str = "") -> int:
+    """就地升级 cli:跑服务端发布的 install 脚本(curl ... | bash)。
 
-    脚本会下载 headless tar.gz、解压到 ~/.local/share/flops-cli/versions/<latest>,
+    脚本会下载 headless tar.gz、解压到 ~/.local/share/flops-cli/versions/<ver>,
     更新 ~/.local/bin/flops 符号链接。跑完后建议用户重新启动 flops。
+
+    - channel="stable"(默认):装最新已发布版。
+    - channel="beta":装最新 beta(已上传未发布)。
+    - version="X.Y.Z":装该确切版本(published 或 beta 均可),优先级高于 channel。
     """
     server = (os.environ.get("FLOPS_SERVER_URL") or "").strip().rstrip("/") or DEFAULT_SERVER_URL.rstrip("/")
-    install_url = f"{server}/api/cli/install"
-    print(f"[upgrade] 拉取并执行 {install_url} ...", file=sys.stderr)
-    rc = subprocess.call(f"curl -fsSL '{install_url}' | bash", shell=True)
+    version = (version or "").strip()
+    if version:
+        variant = _current_cli_variant()
+        install_url = f"{server}/api/cli/install?version={quote(version)}&variant={quote(variant)}"
+        cmd = f"curl -fsSL '{install_url}' | bash"
+        label = f"version {version}"
+    elif channel == "beta":
+        install_url = f"{server}/api/cli/install"
+        cmd = f"curl -fsSL '{install_url}' | bash -s -- --beta"
+        label = "beta"
+    else:
+        install_url = f"{server}/api/cli/install"
+        cmd = f"curl -fsSL '{install_url}' | bash"
+        label = "stable"
+    print(f"[upgrade] ({label}) 拉取并执行 install 脚本 ...", file=sys.stderr)
+    rc = subprocess.call(cmd, shell=True)
     if rc == 0:
         print("[upgrade] 完成。请重新运行 `flops` 进入新版本。", file=sys.stderr)
     else:
-        print(f"[upgrade] 失败(exit {rc})。可手动执行: curl -fsSL '{install_url}' | bash", file=sys.stderr)
+        print(f"[upgrade] 失败(exit {rc})。可手动执行: {cmd}", file=sys.stderr)
     return rc
+
+
+def run_upgrade_slash_line(rest: str) -> None:
+    """REPL 内 ``/upgrade [beta|stable|<版本号>]``（也认 --beta / --version X.Y.Z）。
+
+    例：``/upgrade``（stable）、``/upgrade beta``、``/upgrade 0.1.6``。
+    升级会替换磁盘上的二进制与 ~/.local/bin/flops 软链；当前 REPL 仍是旧进程，
+    跑完后 /exit 重开 flops 即进新版本。
+    """
+    toks = rest.split()
+    channel = "stable"
+    version = ""
+    i = 0
+    while i < len(toks):
+        t = toks[i].lower()
+        if t in ("beta", "--beta"):
+            channel = "beta"
+        elif t in ("stable", "--stable"):
+            channel = "stable"
+        elif t in ("--version", "-v"):
+            i += 1
+            if i < len(toks):
+                version = toks[i]
+            else:
+                print("[upgrade] --version 后需跟版本号，如 /upgrade --version 0.1.6", file=sys.stderr)
+                return
+        elif t and (t[0].isdigit() or t.startswith("v") and t[1:2].isdigit()):
+            version = toks[i].lstrip("vV")
+        else:
+            print(
+                f"[upgrade] 未识别参数：{toks[i]}（用法：/upgrade [beta|stable|<版本号>]）",
+                file=sys.stderr,
+            )
+            return
+        i += 1
+    rc = run_upgrade(channel=channel, version=version)
+    if rc == 0:
+        print("[upgrade] 新版本已就位，/exit 后重开 flops 即生效。", file=sys.stderr)
 
 
 def _maybe_prompt_self_update(*, interactive: bool) -> None:
@@ -1941,6 +1996,10 @@ Executer 指令：行首 `/executer …`（兼容 `/executor …`）：
   /skills show | migrate | uninstall <slug>
   /skills devices | hot | discover | search <描述> | detail <slug> | install <slug|GitHub URL>
   可加 --json 输出完整 JSON；install 可 --executor <device_id>。详见仅输入 /skills。
+升级：行首 `/upgrade …`（就地替换二进制与软链，/exit 重开生效）：
+  /upgrade            升级到最新 stable
+  /upgrade beta       升级到最新 beta（已上传未发布）
+  /upgrade <版本号>   升级/降级到指定确切版本（如 /upgrade 0.1.6，beta 亦可）
 其它：/help 显示本说明；/exit、/quit 退出。
 """
     )
@@ -2469,6 +2528,9 @@ def _slash_command_completion_items() -> List[str]:
         "/skills search ",
         "/skills detail ",
         "/skills install ",
+        "/upgrade",
+        "/upgrade beta",
+        "/upgrade stable",
         "/exit",
         "/quit",
     ]
@@ -2593,9 +2655,17 @@ def build_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
         "stop",
         help="Kill process(es) listening on the core TCP port only; do not start runtime (for manual python core)",
     )
-    sub.add_parser(
+    upgrade_p = sub.add_parser(
         "upgrade",
         help="Upgrade flops CLI in-place via the server install script (curl … | bash).",
+    )
+    upgrade_p.add_argument(
+        "--beta", action="store_true",
+        help="Install latest beta (uploaded but not yet published) instead of stable.",
+    )
+    upgrade_p.add_argument(
+        "--version", dest="version", metavar="X.Y.Z", default="",
+        help="Install this exact version (published or beta); overrides --beta.",
     )
     sub.add_parser("session", help="Show current local session")
 
@@ -2713,7 +2783,8 @@ def dispatch(args: argparse.Namespace) -> int:
     if args.command == "stop":
         return run_core_stop()
     if args.command == "upgrade":
-        return run_upgrade()
+        ch = "beta" if getattr(args, "beta", False) else "stable"
+        return run_upgrade(channel=ch, version=(getattr(args, "version", "") or ""))
     if args.command == "session":
         return run_session()
     if args.command == "model":
@@ -2763,8 +2834,12 @@ def handle_interactive_line(
             rest = line[7:].strip() if len(line) > 7 else ""
             run_skills_slash_line(rest)
             return None
+        if line == "/upgrade" or line.startswith("/upgrade "):
+            rest = line[8:].strip() if len(line) > 8 else ""
+            run_upgrade_slash_line(rest)
+            return None
         print(
-            "未知指令。可用 /core …、/executer …、/skills …（例：/skills show），/help 查看说明。",
+            "未知指令。可用 /core …、/executer …、/skills …、/upgrade …（例：/skills show、/upgrade beta），/help 查看说明。",
             file=sys.stderr,
         )
         return None

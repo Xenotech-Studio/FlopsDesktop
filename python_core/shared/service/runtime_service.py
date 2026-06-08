@@ -44,6 +44,7 @@ from ..workspace_skills_paths import (
 from ...client.remote import ClientRemote
 from ..exec_stream_sanitize import ExecStreamSanitizeState, strip_leading_pager_tui_full
 from ...executor import cursor_cli
+from ...executor import claude_cli
 from ...executor import run_summary
 from ...executor.remote import ExecutorRemote
 from ...executor.shell_runner import run_via_user_shell
@@ -792,6 +793,75 @@ def _build_cursor_agent_shell_command(
     return shlex.join(argv)
 
 
+def _build_claude_agent_shell_command(
+    *,
+    exe: str,
+    model: str,
+    resume_session_id: Optional[str],
+    prompt: str,
+) -> str:
+    """
+    与 _build_cursor_agent_shell_command 同构：交给 run_via_user_shell（Windows: pwsh / Unix: 登录 shell PTY）。
+
+    headless 调用：``claude -p --output-format stream-json --verbose --permission-mode bypassPermissions``。
+    bypassPermissions 对标 Cursor 的 ``--trust``（执行端为用户自有可信环境，赋予全权以便自动完成任务）。
+    工作目录由 run_via_user_shell 的 cwd 决定（claude 无 --cwd，读进程 cwd）。
+    model 为空 / auto / default 时不传 --model（用执行端 claude 的默认模型）。
+    """
+    pass_model = model and model.strip().lower() not in ("", "auto", "default")
+    if sys.platform == "win32":
+        elems: List[str] = [
+            _powershell_single_quoted_literal("-p"),
+            _powershell_single_quoted_literal("--output-format"),
+            _powershell_single_quoted_literal("stream-json"),
+            _powershell_single_quoted_literal("--verbose"),
+            _powershell_single_quoted_literal("--permission-mode"),
+            _powershell_single_quoted_literal("bypassPermissions"),
+        ]
+        if pass_model:
+            elems.extend(
+                [
+                    _powershell_single_quoted_literal("--model"),
+                    _powershell_single_quoted_literal(model),
+                ]
+            )
+        if resume_session_id:
+            elems.extend(
+                [
+                    _powershell_single_quoted_literal("--resume"),
+                    _powershell_single_quoted_literal(resume_session_id),
+                ]
+            )
+        b64 = base64.b64encode((prompt or "").encode("utf-8")).decode("ascii")
+        lines = [
+            f"$exe = {_powershell_single_quoted_literal(exe)}",
+            "$promptText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String("
+            + _powershell_single_quoted_literal(b64)
+            + "))",
+            "$arguments = @(",
+            ",\n".join(f"  {e}" for e in elems),
+            ")",
+            "$arguments += $promptText",
+            "& $exe @arguments",
+        ]
+        return "\n".join(lines)
+    argv: List[str] = [
+        exe,
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--permission-mode",
+        "bypassPermissions",
+    ]
+    if pass_model:
+        argv.extend(["--model", model])
+    if resume_session_id:
+        argv.extend(["--resume", resume_session_id])
+    argv.append(prompt)
+    return shlex.join(argv)
+
+
 def _safe_unzip_bytes_to_dir(zip_bytes: bytes, dest_dir: Path) -> int:
     """将 zip 字节安全解压到 dest_dir（拒绝 zip slip / ..）。"""
     dest_dir = dest_dir.resolve()
@@ -867,6 +937,8 @@ class RuntimeService:
         self._cancel_all_event = threading.Event()
         self._active_process_lock = threading.Lock()
         self._active_processes: Dict[str, Any] = {}
+        # 正在运行的 subagent 会话：agent_type -> {session_id, ...}（供 find 的 running 过滤）
+        self._running_agent_sessions: Dict[str, Set[str]] = {}
         # 服务端经 WS 下发 cancel_tool(task_id) 时标记，执行循环内 terminate 子进程（与全量 cancel_chat 的 _cancel_all_event 并存）
         self._cancelled_tool_task_ids: Set[str] = set()
 
@@ -1713,6 +1785,8 @@ class RuntimeService:
         ]
         if cursor_cli.cursor_cli_available():
             capabilities.append("executor.cursor.agent")
+        if claude_cli.claude_cli_available():
+            capabilities.append("executor.claude.agent")
         if _detect_conda_available():
             capabilities.append("executor.command.conda")
         # 给 CLI 自动 restart core 用:本机正在跑的 executor 后台任务数。
@@ -3421,8 +3495,13 @@ class RuntimeService:
         task_context: Optional[Dict[str, Any]] = None,
         stream_sender: Optional[Any] = None,
         task_id: Optional[str] = None,
+        meta_sender: Optional[Any] = None,
     ) -> Dict[str, Any]:
-        """Run Cursor CLI agent in the workspace. When stream_sender is set, streams output via stream_sender(chunk)."""
+        """Run Cursor CLI agent in the workspace. When stream_sender is set, streams output via stream_sender(chunk).
+
+        当 meta_sender 可用时周期性 send_meta({"agent_blocks": <快照>})，前端按主 agent 同款结构化渲染；
+        定稿落 result["agent_blocks"]。（Cursor 工具输出字段形态待执行端实测，无输出时仅入参块。）
+        """
         exe, sub = cursor_cli.resolve_cursor_agent_cli()
         if not exe or not sub:
             raise RuntimeErrorResponse(
@@ -3440,6 +3519,8 @@ class RuntimeService:
             raise RuntimeErrorResponse(404, f"Workspace path does not exist or is not a directory: {cwd_path}")
 
         resume_session_id = str(payload.get("resume_session_id") or "").strip() or None
+        if resume_session_id:
+            self._mark_agent_session_running("cursor", resume_session_id)
         model = str(payload.get("model") or "auto").strip()
         shell_cmd = _build_cursor_agent_shell_command(
             exe=exe,
@@ -3470,6 +3551,22 @@ class RuntimeService:
         line_buf: List[str] = [""]
         batch: List[str] = []
         batch_at = [start_time]
+        # 结构化子 agent block（与主 agent 同构）：直播经 meta_sender 推 set:{agent_blocks}，定稿落 result
+        blocks_state = cursor_cli.cursor_agent_blocks_init()
+        meta_at = [start_time]
+        meta_interval = 0.25
+
+        def _cursor_send_blocks_snapshot(force: bool = False) -> None:
+            if not meta_sender:
+                return
+            now = time.time()
+            if not force and (now - meta_at[0]) < meta_interval:
+                return
+            meta_at[0] = now
+            try:
+                meta_sender({"agent_blocks": list(blocks_state["blocks"])})
+            except Exception:
+                pass
 
         def _cursor_flush() -> None:
             if not batch:
@@ -3496,6 +3593,9 @@ class RuntimeService:
                         sid = obj.get("session_id")
                         if isinstance(sid, str) and sid:
                             stream_shared["session_id"] = sid
+                            self._mark_agent_session_running("cursor", sid)
+                    if cursor_cli.cursor_feed_agent_blocks(obj, blocks_state):
+                        _cursor_send_blocks_snapshot()
                     to_send = cursor_cli.cursor_stream_line_to_chunk(obj, stream_shared)
                     if to_send:
                         batch.append(to_send)
@@ -3569,12 +3669,15 @@ class RuntimeService:
                 reader_thread.join(timeout=15)
             if use_stream and stream_sender:
                 _cursor_flush()
+            _cursor_send_blocks_snapshot(force=True)
             raw_stdout = result_holder.get("stdout", "")
             stderr_str = (result_holder.get("stderr", "") or "")[-24000:]
             exit_code = int(proc.returncode if proc is not None and proc.returncode is not None else -1)
         except FileNotFoundError:
             raise RuntimeErrorResponse(503, "`agent` executable not found on PATH") from None
         finally:
+            self._unmark_agent_session_running("cursor", resume_session_id)
+            self._unmark_agent_session_running("cursor", stream_shared.get("session_id"))
             with self._active_process_lock:
                 if task_id and task_id in self._active_processes:
                     del self._active_processes[task_id]
@@ -3604,6 +3707,9 @@ class RuntimeService:
             "cwd": str(cwd_path),
             "executor_via_user_shell": True,
         }
+        agent_blocks = cursor_cli.cursor_stream_json_to_agent_blocks(raw_stdout)
+        if agent_blocks:
+            result["agent_blocks"] = agent_blocks
         if session_id:
             result["session_id"] = session_id
         return result
@@ -3636,6 +3742,321 @@ class RuntimeService:
         # 按时间倒序（新在前），取 limit 条
         sessions = sessions[-limit:][::-1]
         return {"ok": True, "cwd": cwd_input or ".", "sessions": sessions}
+
+    def run_claude_agent(
+        self,
+        payload: Dict[str, Any],
+        task_context: Optional[Dict[str, Any]] = None,
+        stream_sender: Optional[Any] = None,
+        task_id: Optional[str] = None,
+        meta_sender: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Run Claude Code CLI agent in the workspace. When stream_sender is set, streams output via stream_sender(chunk).
+
+        当 meta_sender 可用时，会周期性 send_meta({"agent_blocks": <快照>})，让前端把子 agent 的
+        工具调用按主 agent 同款的结构化 block 实时渲染；定稿时 result["agent_blocks"] 落最终数组。
+        """
+        exe = claude_cli.resolve_claude_cli()
+        if not exe:
+            raise RuntimeErrorResponse(
+                503,
+                "Claude Code CLI is not available on this executor (`claude` not on PATH)",
+            )
+        prompt = str(payload.get("prompt") or "").strip()
+        if not prompt:
+            raise RuntimeErrorResponse(400, "prompt is required for local_claude_agent")
+        cwd_input = str(payload.get("cwd") or "").strip()
+        stream_idle_timeout_seconds = _executor_timeout_seconds(payload.get("stream_idle_timeout_seconds"))
+        max_total_seconds = _cursor_agent_total_cap_seconds(payload.get("timeout_seconds"))
+        cwd_path = self._resolve_workspace_path(cwd_input)
+        if not cwd_path.exists() or not cwd_path.is_dir():
+            raise RuntimeErrorResponse(404, f"Workspace path does not exist or is not a directory: {cwd_path}")
+
+        resume_session_id = str(payload.get("resume_session_id") or "").strip() or None
+        if resume_session_id:
+            self._mark_agent_session_running("claude", resume_session_id)
+        model = str(payload.get("model") or "").strip()
+        shell_cmd = _build_claude_agent_shell_command(
+            exe=exe,
+            model=model,
+            resume_session_id=resume_session_id,
+            prompt=prompt,
+        )
+        proc: Optional[Any] = None
+        result_holder: Dict[str, str] = {}
+        start_time = time.time()
+        stream_shared: Dict[str, Any] = {
+            "last_chunk_time": start_time,
+            "session_id": None,
+        }
+        reader_thread: Optional[threading.Thread] = None
+        use_stream = bool(stream_sender) or bool(
+            task_context
+            and isinstance(task_context, dict)
+            and str(task_context.get("task_id") or "").strip()
+            and str(task_context.get("user_id") or "").strip()
+            and str(task_context.get("device_id") or "").strip()
+        )
+        batch_interval = 0.02
+        batch_max_chars = 2048
+        line_buf: List[str] = [""]
+        batch: List[str] = []
+        batch_at = [start_time]
+        # 结构化子 agent block（与主 agent 同构）：直播经 meta_sender 推 set:{agent_blocks}，定稿落 result
+        blocks_state = claude_cli.claude_agent_blocks_init()
+        meta_at = [start_time]
+        meta_interval = 0.25
+
+        def _claude_send_blocks_snapshot(force: bool = False) -> None:
+            if not meta_sender:
+                return
+            now = time.time()
+            if not force and (now - meta_at[0]) < meta_interval:
+                return
+            meta_at[0] = now
+            try:
+                meta_sender({"agent_blocks": list(blocks_state["blocks"])})
+            except Exception:
+                pass
+
+        def _claude_flush() -> None:
+            if not batch:
+                return
+            try:
+                combined = "".join(batch)
+                batch.clear()
+                stream_sender(combined)
+                stream_shared["last_chunk_time"] = time.time()
+            except Exception:
+                pass
+            batch_at[0] = time.time()
+
+        def _claude_chunk_sender(chunk: str) -> None:
+            line_buf[0] += chunk
+            while "\n" in line_buf[0]:
+                line, line_buf[0] = line_buf[0].split("\n", 1)
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped)
+                    if not stream_shared.get("session_id"):
+                        sid = obj.get("session_id")
+                        if isinstance(sid, str) and sid:
+                            stream_shared["session_id"] = sid
+                            self._mark_agent_session_running("claude", sid)
+                    if claude_cli.claude_feed_agent_blocks(obj, blocks_state):
+                        _claude_send_blocks_snapshot()
+                    to_send = claude_cli.claude_stream_line_to_chunk(obj, stream_shared)
+                    if to_send:
+                        batch.append(to_send)
+                        now = time.time()
+                        if (
+                            now - batch_at[0] >= batch_interval
+                            or sum(len(s) for s in batch) >= batch_max_chars
+                        ):
+                            _claude_flush()
+                except (json.JSONDecodeError, TypeError):
+                    pass
+
+        stop_reader = threading.Event()
+        stream_for_shell: Optional[Any] = None
+        if use_stream and stream_sender:
+            stream_for_shell = _claude_chunk_sender
+
+        try:
+            proc, reader_thread, result_holder = run_via_user_shell(
+                shell_cmd,
+                str(cwd_path),
+                env=dict(os.environ),
+                stream_sender=stream_for_shell,
+                stop_event=stop_reader,
+                pipe_encoding="utf-8",
+            )
+            with self._active_process_lock:
+                if task_id:
+                    self._active_processes[task_id] = proc
+            reader_thread.start()
+
+            while True:
+                if task_id and task_id in self._cancelled_tool_task_ids:
+                    stop_reader.set()
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    raise RuntimeErrorResponse(499, "Claude agent task cancelled by user")
+                if self._cancel_all_event.is_set():
+                    stop_reader.set()
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    raise RuntimeErrorResponse(499, "Claude agent task cancelled by user")
+
+                now = time.time()
+                if (now - stream_shared["last_chunk_time"]) >= stream_idle_timeout_seconds:
+                    stop_reader.set()
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    break
+                if max_total_seconds > 0 and (now - start_time) >= max_total_seconds:
+                    stop_reader.set()
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    break
+
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.2)
+
+            if reader_thread is not None and reader_thread.is_alive():
+                reader_thread.join(timeout=15)
+            if use_stream and stream_sender:
+                _claude_flush()
+            _claude_send_blocks_snapshot(force=True)
+            raw_stdout = result_holder.get("stdout", "")
+            stderr_str = (result_holder.get("stderr", "") or "")[-24000:]
+            exit_code = int(proc.returncode if proc is not None and proc.returncode is not None else -1)
+        except FileNotFoundError:
+            raise RuntimeErrorResponse(503, "`claude` executable not found on PATH") from None
+        finally:
+            self._unmark_agent_session_running("claude", resume_session_id)
+            self._unmark_agent_session_running("claude", stream_shared.get("session_id"))
+            with self._active_process_lock:
+                if task_id and task_id in self._active_processes:
+                    del self._active_processes[task_id]
+                if task_id:
+                    self._cancelled_tool_task_ids.discard(task_id)
+
+        session_id = None
+        if use_stream and stream_shared.get("session_id"):
+            session_id = stream_shared.get("session_id")
+        if not session_id:
+            session_id = claude_cli.extract_claude_session_id(raw_stdout)
+        if session_id and exit_code == 0:
+            claude_cli.persist_claude_session(cwd_path, cwd_input or ".", session_id, prompt)
+        stdout_str = claude_cli.extract_claude_stream_json_text(raw_stdout)
+        if not stdout_str:
+            stdout_str = raw_stdout[-24000:]
+        else:
+            stdout_str = stdout_str[-24000:]
+        result: Dict[str, Any] = {
+            "ok": exit_code == 0,
+            "stdout": stdout_str,
+            "stderr": stderr_str,
+            "exit_code": exit_code,
+            "cwd": str(cwd_path),
+            "executor_via_user_shell": True,
+        }
+        agent_blocks = claude_cli.claude_stream_json_to_agent_blocks(raw_stdout)
+        if agent_blocks:
+            result["agent_blocks"] = agent_blocks
+        if session_id:
+            result["session_id"] = session_id
+        return result
+
+    def _mark_agent_session_running(self, agent_type: str, session_id: Optional[str]) -> None:
+        if not session_id:
+            return
+        with self._active_process_lock:
+            self._running_agent_sessions.setdefault(agent_type, set()).add(str(session_id))
+
+    def _unmark_agent_session_running(self, agent_type: str, session_id: Optional[str]) -> None:
+        if not session_id:
+            return
+        with self._active_process_lock:
+            s = self._running_agent_sessions.get(agent_type)
+            if s:
+                s.discard(str(session_id))
+
+    def _running_agent_session_ids(self, agent_type: str) -> Set[str]:
+        with self._active_process_lock:
+            return set(self._running_agent_sessions.get(agent_type) or set())
+
+    @staticmethod
+    def _parse_ts_to_epoch(raw: Any) -> float:
+        """把 updated_after/before 解析为 epoch 秒：支持 epoch 数字 / ISO8601 / YYYY-MM-DD。"""
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            return 0.0
+        if isinstance(raw, (int, float)):
+            return float(raw)
+        s = str(raw).strip()
+        try:
+            return float(s)
+        except ValueError:
+            pass
+        for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+            try:
+                return time.mktime(time.strptime(s.replace("Z", "").split(".")[0], fmt))
+            except ValueError:
+                continue
+        return 0.0
+
+    def list_claude_agent_sessions(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """实时列出本执行端 claude 原生会话（~/.claude/projects 权威源），支持 keyword/时间/running 过滤。
+
+        cwd 给定则限定该项目；不给则跨所有项目。回退：原生目录不存在时读 .flops 索引。
+        """
+        if not claude_cli.claude_cli_available():
+            raise RuntimeErrorResponse(503, "Claude Code CLI is not available on this executor (`claude` not on PATH)")
+        cwd_input = str(payload.get("cwd") or "").strip()
+        limit = max(1, min(int(payload.get("limit") or 20), 100))
+        keyword = str(payload.get("keyword") or "").strip()
+        running_only = bool(payload.get("running"))
+        ua = self._parse_ts_to_epoch(payload.get("updated_after"))
+        ub = self._parse_ts_to_epoch(payload.get("updated_before"))
+        abs_cwd: Optional[str] = None
+        if cwd_input:
+            cwd_path = self._resolve_workspace_path(cwd_input)
+            if not cwd_path.exists() or not cwd_path.is_dir():
+                raise RuntimeErrorResponse(404, f"Workspace path does not exist or is not a directory: {cwd_path}")
+            abs_cwd = str(cwd_path)
+        running_ids = self._running_agent_session_ids("claude")
+        sessions = claude_cli.claude_list_native_sessions(
+            abs_cwd,
+            keyword=keyword,
+            updated_after=ua,
+            updated_before=ub,
+            running_ids=running_ids,
+            limit=limit if not running_only else 100,
+        )
+        if running_only:
+            sessions = [s for s in sessions if s.get("running")][:limit]
+        return {"ok": True, "cwd": cwd_input or ".", "agent_type": "claude", "sessions": sessions}
+
+    def get_claude_agent_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """读取某 claude 会话的完整 transcript → agent_blocks（前端可用同款工具卡渲染）。"""
+        if not claude_cli.claude_cli_available():
+            raise RuntimeErrorResponse(503, "Claude Code CLI is not available on this executor (`claude` not on PATH)")
+        session_id = str(payload.get("session_id") or "").strip()
+        if not session_id:
+            raise RuntimeErrorResponse(400, "session_id is required for subagent_get_session")
+        cwd_input = str(payload.get("cwd") or "").strip()
+        abs_cwd: Optional[str] = None
+        if cwd_input:
+            cwd_path = self._resolve_workspace_path(cwd_input)
+            if cwd_path.exists() and cwd_path.is_dir():
+                abs_cwd = str(cwd_path)
+        data = claude_cli.claude_read_native_session(abs_cwd, session_id)
+        if not data:
+            return {"ok": False, "error": f"Claude session not found: {session_id}", "session_id": session_id}
+        running = session_id in self._running_agent_session_ids("claude")
+        data.update({"ok": True, "agent_type": "claude", "running": running})
+        return data
+
+    def get_cursor_agent_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Cursor 原生 transcript 格式待逆向；Phase 1b 暂不支持读取内容。"""
+        return {
+            "ok": False,
+            "error": "查看 cursor 会话内容暂未支持（cursor 原生存储格式待适配）；可用 subagent_find_sessions 列会话并 subagent_continue 续接。",
+            "agent_type": "cursor",
+            "session_id": str(payload.get("session_id") or "").strip(),
+        }
 
     def _resolve_kconv_for_conv(self, session: Session, conversation_id: str) -> Optional[bytes]:
         """加密对话：拿 conv meta 检查 encrypted；是则用 session.k_user_base64 派 K_conv 缓存。
@@ -3915,9 +4336,18 @@ class RuntimeService:
             return self.flowdrive_download(arguments)
         if tool_name == "local_cursor_agent":
             tid = (task or {}).get("task_id") if isinstance(task, dict) else None
-            return self.run_cursor_agent(arguments, task_context=task, stream_sender=stream_sender, task_id=tid)
+            return self.run_cursor_agent(arguments, task_context=task, stream_sender=stream_sender, task_id=tid, meta_sender=meta_sender)
         if tool_name == "local_cursor_agent_list_sessions":
             return self.list_cursor_agent_sessions(arguments)
+        if tool_name == "local_cursor_agent_get_session":
+            return self.get_cursor_agent_session(arguments)
+        if tool_name == "local_claude_agent":
+            tid = (task or {}).get("task_id") if isinstance(task, dict) else None
+            return self.run_claude_agent(arguments, task_context=task, stream_sender=stream_sender, task_id=tid, meta_sender=meta_sender)
+        if tool_name == "local_claude_agent_list_sessions":
+            return self.list_claude_agent_sessions(arguments)
+        if tool_name == "local_claude_agent_get_session":
+            return self.get_claude_agent_session(arguments)
         if tool_name == "_flops_install_skill_extract":
             return self.install_skill_from_flops_artifact(arguments)
         if tool_name == "_flops_uninstall_skill":
@@ -3972,6 +4402,8 @@ class RuntimeService:
         ]
         if cursor_cli.cursor_cli_available():
             caps.append("executor.cursor.agent")
+        if claude_cli.claude_cli_available():
+            caps.append("executor.claude.agent")
         if _detect_conda_available():
             caps.append("executor.command.conda")
         return caps

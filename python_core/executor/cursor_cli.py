@@ -375,6 +375,95 @@ def persist_cursor_session(cwd_path: Path, cwd_input: str, session_id: str, prom
         f.write(json.dumps(record, ensure_ascii=True) + "\n")
 
 
+def _cursor_tool_result_output(obj: Dict[str, Any]) -> str:
+    """尽力从 cursor tool_call 完成事件里取输出文本（字段形态未在本机实测，多路兜底）。"""
+    for k in ("output", "result", "stdout", "content"):
+        v = obj.get(k)
+        if isinstance(v, str) and v.strip():
+            return v
+        if isinstance(v, dict):
+            for kk in ("output", "stdout", "content", "text"):
+                vv = v.get(kk)
+                if isinstance(vv, str) and vv.strip():
+                    return vv
+    tc = obj.get("tool_call")
+    if isinstance(tc, dict):
+        for _k, inner in tc.items():
+            if isinstance(inner, dict):
+                for kk in ("result", "output", "stdout", "content"):
+                    vv = inner.get(kk)
+                    if isinstance(vv, str) and vv.strip():
+                        return vv
+    return ""
+
+
+def cursor_agent_blocks_init() -> Dict[str, Any]:
+    """增量构建 cursor 子 agent block 数组的状态（含 assistant 累计去重用的 assistant_emitted）。"""
+    return {"blocks": [], "assistant_emitted": "", "_last_tool": None}
+
+
+def cursor_feed_agent_blocks(obj: Dict[str, Any], state: Dict[str, Any]) -> bool:
+    """喂一条 cursor stream-json 对象，原地更新 state['blocks']；有变化返回 True。
+
+    与 claude 同构产出 {type:'text'|'tool', ...}。assistant 文本走与流式相同的累计快照去重，
+    增量并入末尾文本块（被工具块打断后自然起新文本块）；tool_call started 产出工具块入参，
+    completed/result/error 尽力回填输出（字段形态待 cursor 执行端实测）。
+    """
+    t = obj.get("type")
+    if t == "assistant":
+        delta = cursor_stream_line_to_chunk(obj, state)
+        if delta:
+            if state["blocks"] and state["blocks"][-1].get("type") == "text":
+                state["blocks"][-1]["content"] += delta
+            else:
+                state["blocks"].append({"type": "text", "content": delta})
+            return True
+        return False
+    if t == "tool_call" and obj.get("subtype") == "started":
+        name, args = _extract_cursor_tool_call_name_args(obj)
+        blk = {
+            "type": "tool",
+            "tool_name": name or "tool",
+            "arguments": json.dumps(args or {}, ensure_ascii=False),
+            "result": None,
+            "status": "running",
+        }
+        state["blocks"].append(blk)
+        state["_last_tool"] = blk
+        return True
+    if t == "tool_call" and obj.get("subtype") in ("completed", "result", "finished", "success", "error"):
+        blk = state.get("_last_tool")
+        if isinstance(blk, dict) and blk.get("status") == "running":
+            out = _cursor_tool_result_output(obj)
+            blk["result"] = {"stdout": out, "success": obj.get("subtype") != "error"}
+            blk["status"] = "completed"
+            return True
+    return False
+
+
+def cursor_finalize_agent_blocks(state: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """收尾：仍 running 的工具块标记 completed（best-effort）。返回 blocks 列表。"""
+    for blk in state["blocks"]:
+        if blk.get("type") == "tool" and blk.get("status") == "running":
+            blk["status"] = "completed"
+    return state["blocks"]
+
+
+def cursor_stream_json_to_agent_blocks(raw_stdout: str) -> List[Dict[str, Any]]:
+    """从完整 stream-json stdout 构建 cursor 子 agent block 数组（定稿用，供 result.agent_blocks）。"""
+    state = cursor_agent_blocks_init()
+    for line in raw_stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        cursor_feed_agent_blocks(obj, state)
+    return cursor_finalize_agent_blocks(state)
+
+
 def extract_cursor_stream_json_text(raw_stdout: str) -> str:
     """从 stream-json 取与流式一致的完整正文（供最终 tool_result）。
 

@@ -1,0 +1,527 @@
+"""Claude Code CLI detection and stream-json parsing.
+
+官方安装后 PATH 上为 ``claude``，headless 调用形态为 ``claude -p <prompt> --output-format stream-json``。
+与 :mod:`cursor_cli` 平行：检测 / 单行 stream-json → 流式片段 / 会话持久化。
+
+与 Cursor 的关键差异：
+- Claude 的 ``assistant`` 消息是「按轮完整下发」的内容块（text / thinking / tool_use），
+  不是 Cursor 那种累计快照，故无需快照去重——逐块拼接即可。
+- 工具结果走独立的 ``user`` 消息（``content[].type == "tool_result"``）。
+- ``session_id`` 在 ``system/init`` 与 ``result`` 行均带。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from ..shared.subprocess_stream import windows_subprocess_kwargs
+
+_CLAUDE_CHECK_TTL_SEC = 300.0
+_claude_available_cache: Optional[Tuple[bool, float]] = None
+
+
+def resolve_claude_cli() -> Optional[str]:
+    """本机 Claude Code CLI：PATH 上的 ``claude``。无则 None。"""
+    return shutil.which("claude")
+
+
+def invalidate_claude_cli_availability_cache() -> None:
+    """安装 Claude CLI 后如需立即生效可调用（一般 TTL 内会自动刷新）。"""
+    global _claude_available_cache
+    _claude_available_cache = None
+
+
+def claude_cli_available(force_refresh: bool = False) -> bool:
+    """True if ``claude`` 在 PATH 上且 ``claude --version`` 成功。"""
+    global _claude_available_cache
+    now = time.monotonic()
+    if not force_refresh and _claude_available_cache is not None:
+        ok, t0 = _claude_available_cache
+        if now - t0 < _CLAUDE_CHECK_TTL_SEC:
+            return ok
+    exe = resolve_claude_cli()
+    if not exe:
+        _claude_available_cache = (False, now)
+        return False
+    try:
+        kw = {
+            "capture_output": True,
+            "timeout": 10,
+            "text": True,
+        }
+        kw.update(windows_subprocess_kwargs())
+        r = subprocess.run([exe, "--version"], **kw)
+        ok = r.returncode == 0
+        _claude_available_cache = (ok, now)
+        return ok
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        _claude_available_cache = (False, now)
+        return False
+
+
+def claude_cli_path() -> Optional[str]:
+    """PATH 上的 ``claude`` 可执行文件路径；无则 None。"""
+    return resolve_claude_cli()
+
+
+def _trunc_cli(s: str, max_len: int) -> str:
+    t = (s or "").strip()
+    if len(t) <= max_len:
+        return t
+    if max_len <= 1:
+        return "…"
+    return t[: max_len - 1] + "…"
+
+
+def _compact_claude_tool_line(tool_name: str, d: Dict[str, Any]) -> Optional[str]:
+    """Claude 内置工具 ``tool_use.input`` 的一行摘要（与桌面 ToolBlock 折叠预览同风格）。"""
+    n = (tool_name or "").strip()
+    if n == "Bash":
+        cmd = str(d.get("command") or "").strip()
+        if not cmd:
+            return None
+        return _trunc_cli(f"$ {cmd}", 120)
+    if n == "Read":
+        path = str(d.get("file_path") or d.get("path") or "").strip()
+        if not path:
+            return None
+        off, lim = d.get("offset"), d.get("limit")
+        if off is not None or lim is not None:
+            return _trunc_cli(f"读取 {path} (offset={off}, limit={lim})", 120)
+        return f"读取 {_trunc_cli(path, 88)}"
+    if n in ("Edit", "MultiEdit"):
+        path = str(d.get("file_path") or d.get("path") or "").strip()
+        return f"编辑 {_trunc_cli(path, 88)}" if path else None
+    if n == "Write":
+        path = str(d.get("file_path") or d.get("path") or "").strip()
+        content = d.get("content")
+        nch = len(content) if isinstance(content, str) else 0
+        if path:
+            return f"写入 {_trunc_cli(path, 56)}（{nch} 字符）"
+        return None
+    if n == "NotebookEdit":
+        path = str(d.get("notebook_path") or d.get("file_path") or "").strip()
+        return f"编辑笔记本 {_trunc_cli(path, 80)}" if path else None
+    if n == "Grep":
+        pat = str(d.get("pattern") or "").strip()
+        path = str(d.get("path") or "").strip()
+        if pat and path:
+            return _trunc_cli(f"grep {pat!r} · {path}", 120)
+        if pat:
+            return _trunc_cli(f"grep {pat!r}", 120)
+        return None
+    if n == "Glob":
+        gp = str(d.get("pattern") or "").strip()
+        path = str(d.get("path") or "").strip()
+        if gp and path:
+            return _trunc_cli(f"glob {gp} · {path}", 120)
+        if gp:
+            return _trunc_cli(f"glob {gp}", 120)
+        return None
+    if n == "TodoWrite":
+        todos = d.get("todos")
+        n_t = len(todos) if isinstance(todos, list) else 0
+        return f"更新待办 · {n_t} 项"
+    if n in ("WebFetch",):
+        u = str(d.get("url") or "").strip()
+        return f"抓取 {_trunc_cli(u, 80)}" if u else None
+    if n in ("WebSearch",):
+        q = str(d.get("query") or "").strip()
+        return _trunc_cli(f"搜索 {q}", 120) if q else None
+    if n == "Task":
+        desc = str(d.get("description") or "").strip()
+        sub = str(d.get("subagent_type") or "").strip()
+        if desc and sub:
+            return _trunc_cli(f"子任务[{sub}] {desc}", 112)
+        if desc:
+            return _trunc_cli(f"子任务 {desc}", 112)
+        return None
+    if n == "Skill":
+        sk = str(d.get("skill") or d.get("command") or "").strip()
+        return f"技能 {_trunc_cli(sk, 80)}" if sk else None
+    return None
+
+
+def format_claude_tool_use_step(name: str, inp: Dict[str, Any]) -> str:
+    """Format a tool_use block for streaming: 单行摘要。"""
+    name = (name or "").strip() or "tool"
+    summary = _compact_claude_tool_line(name, inp if isinstance(inp, dict) else {})
+    if summary:
+        return f"\n调用工具: {name} — {summary}\n"
+    if isinstance(inp, dict) and inp:
+        args_str = json.dumps(inp, ensure_ascii=True)[:120].strip()
+        if len(args_str) > 80:
+            args_str = args_str[:77] + "..."
+        return f"\n调用工具: {name}（{args_str}）\n"
+    return f"\n调用工具: {name}\n"
+
+
+def claude_stream_line_to_chunk(obj: Dict[str, Any], stream_shared: Dict[str, Any]) -> Optional[str]:
+    """
+    将单行 stream-json 对象转为与 ``run_claude_agent`` 流式输出一致的片段。
+
+    - ``assistant`` 的 text 块逐块发出（每轮完整，无需去重）；tool_use 块发单行摘要。
+    - thinking / tool_result / system / result 等不进流式正文（与 Cursor 一致，只发 assistant 叙述 + 工具摘要）。
+    """
+    t = obj.get("type")
+    if t == "assistant":
+        msg = obj.get("message")
+        if not isinstance(msg, dict):
+            return None
+        content = msg.get("content")
+        if not isinstance(content, list):
+            return None
+        parts: List[str] = []
+        for b in content:
+            if not isinstance(b, dict):
+                continue
+            bt = b.get("type")
+            if bt == "text":
+                txt = b.get("text")
+                if isinstance(txt, str) and txt:
+                    parts.append(txt)
+            elif bt == "tool_use":
+                parts.append(format_claude_tool_use_step(str(b.get("name") or ""), b.get("input") or {}))
+        joined = "".join(parts)
+        return joined or None
+    return None
+
+
+def extract_claude_session_id(raw_stdout: str) -> Optional[str]:
+    """Extract session_id from Claude stream-json stdout (init / result / any line carrying it)。"""
+    session_id: Optional[str] = None
+    for line in raw_stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            sid = obj.get("session_id")
+            if isinstance(sid, str) and sid:
+                session_id = sid
+        except (json.JSONDecodeError, TypeError):
+            continue
+    return session_id
+
+
+def persist_claude_session(cwd_path: Path, cwd_input: str, session_id: str, prompt: str) -> None:
+    """Append one session record to .flops/claude_sessions.jsonl for list_claude_agent_sessions."""
+    dir_path = cwd_path / ".flops"
+    dir_path.mkdir(parents=True, exist_ok=True)
+    path = dir_path / "claude_sessions.jsonl"
+    preview = (prompt or "").strip()[:200]
+    if len((prompt or "").strip()) > 200:
+        preview += "..."
+    record = {
+        "session_id": session_id,
+        "prompt_preview": preview,
+        "cwd": cwd_input or ".",
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=True) + "\n")
+
+
+def _claude_tool_result_text(content: Any) -> str:
+    """tool_result.content 可能是 str，或 [{type:text,text}, {type:image,...}] 列表；取文本拼接。"""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for b in content:
+            if isinstance(b, dict):
+                if b.get("type") == "text" and isinstance(b.get("text"), str):
+                    parts.append(b["text"])
+                elif b.get("type") == "image":
+                    parts.append("[image]")
+            elif isinstance(b, str):
+                parts.append(b)
+        return "".join(parts)
+    if content is None:
+        return ""
+    return str(content)
+
+
+def claude_agent_blocks_init() -> Dict[str, Any]:
+    """增量构建子 agent block 数组的状态：blocks 列表 + tool_use_id→工具块索引。"""
+    return {"blocks": [], "tool_index": {}}
+
+
+def claude_feed_agent_blocks(obj: Dict[str, Any], state: Dict[str, Any]) -> bool:
+    """喂一条 stream-json 对象，原地更新 state['blocks']；有变化返回 True。
+
+    产出与主 agent 同构的 block：
+    - 文本块 {type:'text', content}
+    - 思考块 {type:'thinking', content}
+    - 工具块 {type:'tool', tool_name, arguments:<json字符串>, result:{stdout,success}|None, status}
+    工具输出按 tool_use_id 配对回填到对应工具块。
+    """
+    t = obj.get("type")
+    changed = False
+    if t == "assistant":
+        msg = obj.get("message")
+        if not isinstance(msg, dict):
+            return False
+        content = msg.get("content")
+        if not isinstance(content, list):
+            return False
+        for b in content:
+            if not isinstance(b, dict):
+                continue
+            bt = b.get("type")
+            if bt == "text":
+                txt = b.get("text")
+                if isinstance(txt, str) and txt:
+                    state["blocks"].append({"type": "text", "content": txt})
+                    changed = True
+            elif bt == "thinking":
+                th = b.get("thinking") or b.get("text")
+                if isinstance(th, str) and th:
+                    state["blocks"].append({"type": "thinking", "content": th})
+                    changed = True
+            elif bt == "tool_use":
+                tid = b.get("id")
+                blk = {
+                    "type": "tool",
+                    "tool_name": str(b.get("name") or "tool"),
+                    "arguments": json.dumps(b.get("input") or {}, ensure_ascii=False),
+                    "result": None,
+                    "status": "running",
+                }
+                state["blocks"].append(blk)
+                if isinstance(tid, str) and tid:
+                    state["tool_index"][tid] = blk
+                changed = True
+    elif t == "user":
+        msg = obj.get("message")
+        if not isinstance(msg, dict):
+            return False
+        content = msg.get("content")
+        if isinstance(content, list):
+            for b in content:
+                if isinstance(b, dict) and b.get("type") == "tool_result":
+                    tid = b.get("tool_use_id")
+                    blk = state["tool_index"].get(tid) if isinstance(tid, str) else None
+                    if blk is not None:
+                        s = _claude_tool_result_text(b.get("content"))
+                        is_err = bool(b.get("is_error"))
+                        blk["result"] = {"stdout": s, "success": not is_err}
+                        blk["status"] = "completed"
+                        changed = True
+    return changed
+
+
+def claude_finalize_agent_blocks(state: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """收尾：仍 running 且无 result 的工具块标记 completed（best-effort）。返回 blocks 列表。"""
+    for blk in state["blocks"]:
+        if blk.get("type") == "tool" and blk.get("status") == "running" and blk.get("result") is None:
+            blk["status"] = "completed"
+    return state["blocks"]
+
+
+def claude_stream_json_to_agent_blocks(raw_stdout: str) -> List[Dict[str, Any]]:
+    """从完整 stream-json stdout 构建子 agent block 数组（定稿用，供 result.agent_blocks）。"""
+    state = claude_agent_blocks_init()
+    for line in raw_stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        claude_feed_agent_blocks(obj, state)
+    return claude_finalize_agent_blocks(state)
+
+
+# ── 原生会话存储（~/.claude/projects/<编码cwd>/<session-id>.jsonl）实时读取 ──────────
+# Claude Code 把每个会话的完整 transcript 落在本机磁盘，是「看会话/查会话」的权威源。
+# transcript 行与 live stream-json 同构（type:user/assistant + message），复用上面的 parser。
+
+def claude_projects_root() -> Path:
+    """~/.claude/projects 根目录。"""
+    return Path.home() / ".claude" / "projects"
+
+
+def claude_encode_cwd(abs_cwd: str) -> str:
+    """把绝对 cwd 编码成 ~/.claude/projects 下的目录名（claude 规则：'/' 与 '.' → '-'）。"""
+    s = str(abs_cwd or "").rstrip("/")
+    return re.sub(r"[/.]", "-", s)
+
+
+def claude_project_dir_for_cwd(abs_cwd: str) -> Path:
+    """该 cwd 对应的 claude 项目会话目录。"""
+    return claude_projects_root() / claude_encode_cwd(abs_cwd)
+
+
+def _claude_iter_session_files(abs_cwd: Optional[str]) -> List[Path]:
+    """列出会话 transcript 文件：给定 cwd 取该项目目录；否则扫所有项目目录。"""
+    root = claude_projects_root()
+    if not root.is_dir():
+        return []
+    if abs_cwd:
+        d = claude_project_dir_for_cwd(abs_cwd)
+        return sorted(d.glob("*.jsonl")) if d.is_dir() else []
+    files: List[Path] = []
+    for d in root.iterdir():
+        if d.is_dir():
+            files.extend(d.glob("*.jsonl"))
+    return files
+
+
+def _claude_first_message_text(blocks_or_content: Any) -> str:
+    """从 message.content 取第一段文本（user 的首条 prompt 用）。"""
+    if isinstance(blocks_or_content, str):
+        return blocks_or_content.strip()
+    if isinstance(blocks_or_content, list):
+        for b in blocks_or_content:
+            if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str):
+                t = b["text"].strip()
+                if t:
+                    return t
+    return ""
+
+
+def claude_session_file_summary(path: Path) -> Optional[Dict[str, Any]]:
+    """读单个 transcript 文件，汇总会话元信息（不展开全部消息）。"""
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    session_id = path.stem
+    cwd = ""
+    title = ""
+    first_prompt = ""
+    last_text = ""
+    msg_count = 0
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            o = json.loads(line)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        t = o.get("type")
+        if not cwd and isinstance(o.get("cwd"), str):
+            cwd = o["cwd"]
+        if t == "ai-title" and isinstance(o.get("aiTitle"), str):
+            title = o["aiTitle"]
+        elif t in ("user", "assistant"):
+            msg_count += 1
+            msg = o.get("message")
+            if isinstance(msg, dict):
+                txt = _claude_first_message_text(msg.get("content"))
+                if txt:
+                    if t == "user" and not first_prompt:
+                        first_prompt = txt
+                    last_text = txt
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    return {
+        "session_id": session_id,
+        "cwd": cwd,
+        "title": title,
+        "prompt_preview": first_prompt[:200],
+        "last_message_preview": last_text[:200],
+        "message_count": msg_count,
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(mtime)),
+        "_mtime": mtime,
+        "_raw": raw,
+    }
+
+
+def claude_list_native_sessions(
+    abs_cwd: Optional[str],
+    *,
+    keyword: str = "",
+    updated_after: float = 0.0,
+    updated_before: float = 0.0,
+    running_ids: Optional[set] = None,
+    limit: int = 20,
+) -> List[Dict[str, Any]]:
+    """实时列出 claude 原生会话（按 mtime 倒序），支持 cwd/keyword/时间/running 过滤。"""
+    running_ids = running_ids or set()
+    kw = (keyword or "").strip().lower()
+    out: List[Dict[str, Any]] = []
+    for f in _claude_iter_session_files(abs_cwd):
+        s = claude_session_file_summary(f)
+        if not s:
+            continue
+        if updated_after and s["_mtime"] < updated_after:
+            continue
+        if updated_before and s["_mtime"] > updated_before:
+            continue
+        if kw and kw not in (s.get("_raw") or "").lower():
+            continue
+        s["running"] = s["session_id"] in running_ids
+        s.pop("_raw", None)
+        out.append(s)
+    out.sort(key=lambda x: x.get("_mtime") or 0.0, reverse=True)
+    for s in out:
+        s.pop("_mtime", None)
+    return out[: max(1, min(int(limit or 20), 100))]
+
+
+def claude_read_native_session(abs_cwd: Optional[str], session_id: str) -> Optional[Dict[str, Any]]:
+    """读取某 session 的完整 transcript → agent_blocks（复用同款 parser）。"""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return None
+    candidates: List[Path] = []
+    if abs_cwd:
+        p = claude_project_dir_for_cwd(abs_cwd) / f"{sid}.jsonl"
+        if p.is_file():
+            candidates.append(p)
+    if not candidates:
+        for f in _claude_iter_session_files(None):
+            if f.stem == sid:
+                candidates.append(f)
+                break
+    if not candidates:
+        return None
+    summary = claude_session_file_summary(candidates[0])
+    if not summary:
+        return None
+    raw = summary.pop("_raw", "")
+    summary.pop("_mtime", None)
+    summary["agent_blocks"] = claude_stream_json_to_agent_blocks(raw)
+    return summary
+
+
+def extract_claude_stream_json_text(raw_stdout: str) -> str:
+    """从 stream-json 取与流式一致的完整正文（供最终 tool_result）。
+
+    与 ``run_claude_agent`` 流式相同：拼接 assistant 的 text 块 + tool_use 摘要行。
+    若无可解析的 assistant 行，再退回最后一条 ``result`` 字符串。
+    """
+    chunks: List[str] = []
+    last_result: Optional[str] = None
+    for line in raw_stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if obj.get("type") == "result":
+            r = obj.get("result")
+            if isinstance(r, str) and r.strip():
+                last_result = r
+            continue
+        c = claude_stream_line_to_chunk(obj, {})
+        if c:
+            chunks.append(c)
+    joined = "".join(chunks)
+    if joined.strip():
+        return joined
+    return last_result or ""
