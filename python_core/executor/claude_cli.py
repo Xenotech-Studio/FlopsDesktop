@@ -502,6 +502,57 @@ def claude_find_session_cwd(session_id: str) -> Optional[str]:
     return None
 
 
+def _bounded_levenshtein(a: str, b: str, maxd: int = 2) -> int:
+    """有界编辑距离：超过 maxd 提前返回 maxd+1（用于近似 session_id 匹配）。"""
+    if abs(len(a) - len(b)) > maxd:
+        return maxd + 1
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        best = i
+        for j, cb in enumerate(b, 1):
+            cost = 0 if ca == cb else 1
+            v = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+            cur.append(v)
+            if v < best:
+                best = v
+        if best > maxd:
+            return maxd + 1
+        prev = cur
+    return prev[-1]
+
+
+def claude_suggest_session_ids(session_id: str, limit: int = 3, maxd: int = 2) -> List[str]:
+    """在所有项目目录里找与给定 id 编辑距离 ≤maxd 的现有 session_id（救"记错一两个字符"）。"""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return []
+    root = claude_projects_root()
+    if not root.is_dir():
+        return []
+    cands: List[tuple] = []
+    for d in root.iterdir():
+        if not d.is_dir():
+            continue
+        for f in d.glob("*.jsonl"):
+            other = f.stem
+            if other == sid:
+                return [other]
+            dist = _bounded_levenshtein(sid, other, maxd)
+            if dist <= maxd:
+                cands.append((dist, other))
+    cands.sort(key=lambda x: x[0])
+    out: List[str] = []
+    seen = set()
+    for _d, o in cands:
+        if o not in seen:
+            seen.add(o)
+            out.append(o)
+        if len(out) >= limit:
+            break
+    return out
+
+
 def claude_stdout_indicates_session_not_found(raw_stdout: str) -> bool:
     """claude resume 未命中 session 的特征串。"""
     return "No conversation found with session ID" in (raw_stdout or "")

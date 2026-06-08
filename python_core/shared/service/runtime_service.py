@@ -3994,11 +3994,22 @@ class RuntimeService:
                     f"已自动改到该 cwd 重试仍失败——可能 claude 版本/索引问题，建议用 subagent_start 新开。"
                 )
             else:
-                result["error"] = (
+                suggestions = claude_cli.claude_suggest_session_ids(resume_session_id)
+                base = (
                     f"claude 未找到该 session（{resume_session_id}）：本执行端 ~/.claude 下不存在该会话文件，"
-                    f"session_id 可能有误/已过期/属于其它执行端。请先用 subagent_find_sessions 核对正确的 session_id，"
-                    f"或用 subagent_start 新开。注意：这是会话查找失败，**不是连接断开**。"
+                    f"session_id 可能记错/已过期/属于其它执行端。注意：这是会话查找失败，**不是连接断开**。"
                 )
+                if suggestions:
+                    result["suggested_session_ids"] = suggestions
+                    result["error"] = (
+                        base
+                        + f" 近似匹配（很可能你记错了一两个字符）：{suggestions}。"
+                        f"请用最接近的那个**重试 subagent_continue 以复用上下文**，不要直接改用 subagent_start 丢掉已有上下文。"
+                    )
+                else:
+                    result["error"] = (
+                        base + " 请先用 subagent_find_sessions 核对正确的 session_id，再 subagent_continue 续接（复用上下文）。"
+                    )
         return result
 
     def _mark_agent_session_running(self, agent_type: str, session_id: Optional[str]) -> None:

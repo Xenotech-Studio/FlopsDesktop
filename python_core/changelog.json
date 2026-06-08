@@ -5,7 +5,7 @@
     "changes": [
       "统一 subagent 工具支撑：执行端读取 claude 原生会话（~/.claude/projects），按关键词/时间/运行中实时查找会话、查看会话内容（transcript→结构化，支持大纲/区间/grep）",
       "Cursor/Claude 子 agent 的内部工具调用结构化下发 agent_blocks（含入参与输出），前端按主 agent 同款工具卡渲染与存储",
-      "subagent 健壮性：root 执行端注入 IS_SANDBOX=1 让 claude 全权自动可用；cwd 宽松解析（支持任意绝对路径、不拦 workspace 外）；continue 按 session 自动定位原始 cwd；resume 未命中返回结构化原因"
+      "subagent 健壮性：root 执行端注入 IS_SANDBOX=1 让 claude 全权自动可用；cwd 宽松解析（支持任意绝对路径、不拦 workspace 外）；continue 按 session 自动定位原始 cwd；resume 未命中返回结构化原因 + 近似 session_id 建议（救记错一两字符）"
     ]
   },
   {
