@@ -47,7 +47,39 @@ for (const absPath of [coreVersionTxt, coreChangelogJson]) {
   }
 }
 
-const py = process.platform === "win32" ? "python" : "python3";
+// Windows 上 PATH 通常是 `python`,Linux/macOS 通常是 `python3`。两个都试,哪个
+// 能 `--version` 通就用哪个,避免环境差异（比如 Win Store python 没装 alias）。
+function detectPython() {
+  const order = process.platform === "win32" ? ["python", "python3"] : ["python3", "python"];
+  for (const cmd of order) {
+    const r = spawnSync(cmd, ["--version"], { stdio: "pipe" });
+    if (!r.error && r.status === 0) return cmd;
+  }
+  return null;
+}
+const py = detectPython();
+if (!py) {
+  console.error("Could not find python or python3 on PATH.");
+  process.exit(1);
+}
+
+// build 前自动装 python_core/requirements.txt（pip 自身幂等,装过的不动）。
+// 失败不阻塞:可能缺 C 编译器装 cryptography 之类,让用户自己处理;真缺包会在
+// PyInstaller hidden-import 阶段或运行时再次暴露。
+const requirements = path.join(rootDir, "python_core", "requirements.txt");
+if (fs.existsSync(requirements)) {
+  console.log(`pip install -r ${requirements} ...`);
+  const pipResult = spawnSync(py, ["-m", "pip", "install", "-r", requirements], {
+    stdio: "inherit",
+    cwd: rootDir,
+  });
+  if (pipResult.error) {
+    console.warn(`[warn] pip install 启动失败: ${pipResult.error.message} — 继续构建`);
+  } else if (pipResult.status !== 0) {
+    console.warn(`[warn] pip install 退出码 ${pipResult.status} — 继续构建`);
+  }
+}
+
 run(py, [
   "-m",
   "PyInstaller",
@@ -79,6 +111,11 @@ run(py, [
   "--hidden-import=argon2",
   "--hidden-import=argon2.low_level",
   "--hidden-import=_argon2_cffi_bindings",
+  // srptools (client/srp_client.py: from srptools import SRPClientSession ...) 是纯 Python
+  // 包,理论上 AST 能追到,但有用户在 Windows bundled core 上跑 flops login 仍报
+  // ModuleNotFoundError: srptools。怀疑 PyInstaller 在某些 Python 环境下漏扫顶层 from import,
+  // 显式声明保险。
+  "--hidden-import=srptools",
   runtimeSource,
 ]);
 
