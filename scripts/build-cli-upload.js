@@ -58,11 +58,12 @@ function platformArchToVariant(platformKey, archKey) {
   if (p === "linux" && a === "arm64") return "linux-arm64";
   if (p === "darwin" && a === "x64") return "darwin-x64";
   if (p === "darwin" && a === "arm64") return "darwin-arm64";
+  if ((p === "win32" || p === "windows") && a === "x64") return "windows-x64";
   return null;
 }
 
 function parseVariantFromTarballName(filename) {
-  const m = String(filename).match(/^flops-headless-([^/]+)\.tar\.gz$/i);
+  const m = String(filename).match(/^flops-headless-([^/]+)\.(tar\.gz|tgz|zip)$/i);
   if (!m) return null;
   const rest = m[1].toLowerCase();
   const parts = rest.split("-");
@@ -82,24 +83,26 @@ if (argPath) {
   tarballPath = path.isAbsolute(argPath) ? argPath : path.join(process.cwd(), argPath);
   variant = parseVariantFromTarballName(path.basename(tarballPath));
   if (!variant) {
-    console.error("无法从文件名推断 variant，请使用 flops-headless-{os}-{arch}.tar.gz 命名。");
+    console.error("无法从文件名推断 variant，请使用 flops-headless-{os}-{arch}.{tar.gz|zip} 命名。");
     process.exit(1);
   }
 } else {
-  if (process.platform === "win32") {
-    console.error("Windows 上 headless 脚本不生成 tar.gz。请在 Linux/macOS 构建，或传入 .tar.gz 路径。");
-    process.exit(1);
-  }
   console.log("Running build-headless.js …");
   run(process.execPath, [path.join(rootDir, "scripts", "build-headless.js")], { cwd: rootDir });
   const releaseDir = path.join(rootDir, "release");
-  const platformKey = process.platform === "darwin" ? "darwin" : "linux";
+  const platformKey =
+    process.platform === "darwin"
+      ? "darwin"
+      : process.platform === "win32"
+        ? "win32"
+        : "linux";
   const archKey = process.arch === "arm64" ? "arm64" : "x64";
   variant = platformArchToVariant(platformKey, archKey);
-  const name = `flops-headless-${platformKey}-${archKey}.tar.gz`;
+  const ext = process.platform === "win32" ? "zip" : "tar.gz";
+  const name = `flops-headless-${platformKey}-${archKey}.${ext}`;
   tarballPath = path.join(releaseDir, name);
   if (!fs.existsSync(tarballPath)) {
-    console.error("Expected tarball not found:", tarballPath);
+    console.error("Expected package not found:", tarballPath);
     process.exit(1);
   }
 }
@@ -112,7 +115,8 @@ if (!baseUrl || !token) {
 function uploadOne() {
   const filename = path.basename(tarballPath);
   const fileBuf = fs.readFileSync(tarballPath);
-  const fileBlob = new Blob([fileBuf], { type: "application/gzip" });
+  const mime = filename.toLowerCase().endsWith(".zip") ? "application/zip" : "application/gzip";
+  const fileBlob = new Blob([fileBuf], { type: mime });
   const form = new FormData();
   form.append("file", fileBlob, filename);
   form.append("version", cliVersion);

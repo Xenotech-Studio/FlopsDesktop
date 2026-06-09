@@ -114,8 +114,20 @@ writeFile(
 );
 
 fs.mkdirSync(releaseDir, { recursive: true });
+
 if (process.platform === "win32") {
-  console.log(`headless bundle prepared: ${stagedDir}`);
+  // 用系统自带 PowerShell Compress-Archive，避免引第三方 archiver 依赖。
+  // -Path 指向 stagedDir 时,zip 内根级是 packageDirName/...,与 Linux/macOS 下
+  // tar -C <parent> <dirname> 的产物结构一致,服务端按目录名 strip-prefix 的行为不变。
+  const archiveName = `${packageDirName}.zip`;
+  const archivePath = path.join(releaseDir, archiveName);
+  fs.rmSync(archivePath, { force: true });
+  const psQuote = (s) => "'" + String(s).replace(/'/g, "''") + "'";
+  const psCmd =
+    "$ErrorActionPreference='Stop'; " +
+    `Compress-Archive -Path ${psQuote(stagedDir)} -DestinationPath ${psQuote(archivePath)} -Force`;
+  run("powershell", ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", psCmd]);
+  console.log(`headless archive generated: ${archivePath}`);
   process.exit(0);
 }
 
