@@ -70,11 +70,15 @@ run(py, [
   // SRP 登录链路（client/srp_client.py: from argon2.low_level import ...）。
   // argon2-cffi 22.x 起把 C bindings 拆到独立 _argon2_cffi_bindings 包,
   // 通过 cffi 运行时动态加载扩展,PyInstaller AST 追不到 → bundled core 在
-  // /core/auth/login 触发 srp_login 时 ModuleNotFoundError: argon2。两条都要:
-  // - argon2: 主包 + argon2.low_level 等子模块
-  // - _argon2_cffi_bindings: native cffi 扩展 (.pyd) + 元数据
-  "--collect-all=argon2",
-  "--collect-all=_argon2_cffi_bindings",
+  // /core/auth/login 触发 srp_login 时 ModuleNotFoundError: argon2。
+  // 用 --hidden-import 而非 --collect-all:_argon2_cffi_bindings 是单个 C 扩展
+  // 模块而非含 __init__.py 的包,在 Windows 上 collect-all 会报 "not a package"
+  // warning。PyInstaller 的 --hidden-import 一个 flag 只收一个模块名,逗号分隔
+  // 会被当成单个奇怪模块名 → 重复三次列全。argon2 / argon2.low_level 顶层
+  // import 实际能被 AST 追到,这里属防御性冗余。
+  "--hidden-import=argon2",
+  "--hidden-import=argon2.low_level",
+  "--hidden-import=_argon2_cffi_bindings",
   runtimeSource,
 ]);
 
