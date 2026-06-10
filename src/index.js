@@ -350,13 +350,29 @@ function App() {
     return [{ label: fallbackModelName, value: fallbackModelName }];
   }, [availableModels, fallbackModelName]);
 
+  /**
+   * 顶栏 picker 实际显示/高亮的模型（与 FlopsWeb effectiveSelectedModel 一致）：
+   * 有活跃对话且其对话级 model 仍在可切换列表内 → 用对话 model；否则用用户默认 selectedModel（草稿/欢迎页同此）。
+   */
+  const effectiveSelectedModel = useMemo(() => {
+    const cid = String(conversationId || "").trim();
+    if (cid) {
+      const conv = conversationList.find((c) => c.id === cid);
+      const convModel = typeof conv?.model === "string" ? conv.model.trim() : "";
+      if (convModel && effectiveModelOptions.some((o) => o.value === convModel)) {
+        return convModel;
+      }
+    }
+    return selectedModel;
+  }, [conversationId, conversationList, selectedModel, effectiveModelOptions]);
+
   const selectedModelLabel = useMemo(() => {
-    const matched = effectiveModelOptions.find((item) => item.value === selectedModel);
+    const matched = effectiveModelOptions.find((item) => item.value === effectiveSelectedModel);
     if (matched) {
       return matched.label;
     }
-    return selectedModel || fallbackModelName;
-  }, [effectiveModelOptions, selectedModel, fallbackModelName]);
+    return effectiveSelectedModel || fallbackModelName;
+  }, [effectiveModelOptions, effectiveSelectedModel, fallbackModelName]);
 
   const runtimeUp = useMemo(() => {
     if (!runtimeInfo) {
@@ -1615,17 +1631,11 @@ function App() {
     }
     setAgentMenuOpen(false);
     setModelMenuOpen(false);
-    if (model === selectedModel) {
+    if (model === effectiveSelectedModel) {
       return;
     }
 
-    const previous = selectedModel;
-    setSelectedModel(model);
-    try {
-      if (!coreApi || typeof coreApi.setModel !== "function") {
-        return;
-      }
-      const res = await coreApi.setModel({ model });
+    const applyAvailableModels = (res) => {
       if (res?.available_models && typeof res.available_models === "object" && !Array.isArray(res.available_models)) {
         const normalizedMap = Object.fromEntries(
           Object.entries(res.available_models)
@@ -1635,6 +1645,34 @@ function App() {
         );
         setAvailableModels(normalizedMap);
       }
+    };
+
+    const cid = String(conversationId || "").trim();
+    if (cid) {
+      // 对话级：改当前对话的 model（带 conversation_id），用户默认不动（与 FlopsWeb 一致）
+      const prevConv = conversationList.find((c) => c.id === cid);
+      const prevModel = typeof prevConv?.model === "string" ? prevConv.model : "";
+      setConversationList((prev) => prev.map((c) => (c.id === cid ? { ...c, model } : c)));
+      try {
+        if (!coreApi || typeof coreApi.setModel !== "function") return;
+        const res = await coreApi.setModel({ model, conversation_id: cid });
+        applyAvailableModels(res);
+      } catch (e) {
+        setConversationList((prev) => prev.map((c) => (c.id === cid ? { ...c, model: prevModel } : c)));
+        setError(e.message || String(e));
+      }
+      return;
+    }
+
+    // 无活跃对话（草稿/欢迎页）：改用户默认（老语义）
+    const previous = selectedModel;
+    setSelectedModel(model);
+    try {
+      if (!coreApi || typeof coreApi.setModel !== "function") {
+        return;
+      }
+      const res = await coreApi.setModel({ model });
+      applyAvailableModels(res);
       if (typeof res?.selected_model === "string" && res.selected_model.trim()) {
         setSelectedModel(res.selected_model.trim());
       }
@@ -1745,7 +1783,7 @@ function App() {
               modelMenuRef={modelMenuRef}
               modelMenuOpen={modelMenuOpen}
               setModelMenuOpen={setModelMenuOpen}
-              selectedModel={selectedModel}
+              selectedModel={effectiveSelectedModel}
               selectedModelLabel={selectedModelLabel}
               effectiveModelOptions={effectiveModelOptions}
               modelPriceReference={modelPriceReference}

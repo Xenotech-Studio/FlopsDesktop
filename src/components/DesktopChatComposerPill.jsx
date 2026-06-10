@@ -22,6 +22,7 @@ export default function DesktopChatComposerPill({
   flowdocTxBase,
   getConversationId,
   onPickFlowDocRef,
+  onPasteText,
   placeholder = "Type a message",
   showStopButton = true,
   className,
@@ -75,6 +76,7 @@ export default function DesktopChatComposerPill({
             placeholder={placeholder}
             onChange={onComposerChange}
             onSend={handleComposerSend}
+            onPasteText={onPasteText}
           />
         </div>
         <button

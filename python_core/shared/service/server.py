@@ -257,6 +257,15 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                     else:
                         _json_response(self, 400, {"ok": False, "error": "conversation id required"})
                     return
+                if path.startswith("/core/chat/conversations/") and path.endswith("/title"):
+                    conv_id = path[: -len("/title")].rsplit("/", 1)[-1]
+                    if conv_id:
+                        merged = dict(payload) if isinstance(payload, dict) else {}
+                        merged["conversation_id"] = conv_id
+                        _json_response(self, 200, service.set_conversation_title(merged))
+                    else:
+                        _json_response(self, 400, {"ok": False, "error": "conversation id required"})
+                    return
                 if path == "/core/chat/stream":
                     _session, conversation_id, event_iter = service.prepare_chat_stream(payload)
                     # SSE 长流：用 Connection: close 而不是 keep-alive。 do_POST return 后让

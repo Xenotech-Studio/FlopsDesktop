@@ -68,6 +68,8 @@ contextBridge.exposeInMainWorld("flopsCore", {
   getConversationMessagesBefore: (payload) => ipcRenderer.invoke("core:chat:getConversationMessagesBefore", payload),
   patchCowriterLayout: (payload) => ipcRenderer.invoke("core:chat:patchCowriterLayout", payload),
   deleteConversation: (conversationId) => ipcRenderer.invoke("core:chat:deleteConversation", conversationId),
+  /** 用户手动改对话标题（后端置 title_user_set，自动起名 agent 不再覆盖） */
+  setConversationTitle: (payload) => ipcRenderer.invoke("core:chat:setConversationTitle", payload),
   /** P2 待发队列：agent 在跑时用户发消息排队 / 立刻穿插（经 Core 代理远端 Flops，加密 wire 由 Core 现场算） */
   enqueueSendQueue: (payload) => ipcRenderer.invoke("core:chat:enqueueSendQueue", payload),
   getSendQueue: (conversationId) => ipcRenderer.invoke("core:chat:getSendQueue", conversationId),

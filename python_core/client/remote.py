@@ -263,6 +263,18 @@ class ClientRemote:
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
+    def set_conversation_title(
+        self, *, base_url: str, access_token: str, device_id: str, conversation_id: str, title: str
+    ) -> Dict[str, Any]:
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path=f"/api/conversations/{conversation_id}/title",
+            token=access_token,
+            payload={"title": title},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
     def enqueue_send_queue(
         self,
         *,
@@ -413,14 +425,25 @@ class ClientRemote:
         )
 
     def set_model_config(
-        self, *, base_url: str, access_token: str, device_id: str, model: str
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        device_id: str,
+        model: str,
+        conversation_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        # 带 conversation_id → 设该对话级模型；不带 → 设用户默认（与 Web /api/models/select 同契约）
+        payload: Dict[str, Any] = {"model": model}
+        cid = (conversation_id or "").strip()
+        if cid:
+            payload["conversation_id"] = cid
         return request_json(
             method="POST",
             base_url=base_url,
             path="/api/models/select",
             token=access_token,
-            payload={"model": model},
+            payload=payload,
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 

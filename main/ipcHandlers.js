@@ -323,6 +323,15 @@ function registerIpcHandlers(opts) {
   });
   ipcMain.handle("core:chat:deleteConversation", async (_event, conversationId) =>
     requestRuntimeWithAutoStart(`/core/chat/conversations/${encodeURIComponent(conversationId)}`, { method: "DELETE" }));
+  ipcMain.handle("core:chat:setConversationTitle", async (_event, payload) => {
+    const cid = String(payload?.conversation_id || payload?.conversationId || "").trim();
+    if (!cid) throw new Error("conversation_id is required");
+    const title = String(payload?.title || "").trim();
+    return requestRuntimeWithAutoStart(
+      `/core/chat/conversations/${encodeURIComponent(cid)}/title`,
+      { method: "POST", body: JSON.stringify({ title }) },
+    );
+  });
   // P2 待发队列：渲染端传明文 message，加密对话的 k_conv_wire 由 Core 现场算（明文不出本机）
   ipcMain.handle("core:chat:enqueueSendQueue", async (_event, payload) => {
     const cid = String(payload?.conversation_id || payload?.conversationId || "").trim();

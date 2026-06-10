@@ -360,7 +360,7 @@ function isEventDuringImeComposition(reactKeyboardEvent, imeComposingRef) {
 }
 
 const MiniSlateComposer = forwardRef(function MiniSlateComposer(
-  { disabled = false, placeholder = "", onChange, onSend, onKeyDown: onKeyDownProp },
+  { disabled = false, placeholder = "", onChange, onSend, onKeyDown: onKeyDownProp, onPasteText },
   ref,
 ) {
   const editor = useMemo(() => withInlinesAndVoids(withReact(withHistory(createEditor()))), []);
@@ -442,6 +442,23 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
     reportChange();
   }, [reportChange]);
 
+  const handlePaste = useCallback(
+    (e) => {
+      if (typeof onPasteText !== "function") return;
+      // 只看纯文本：剪贴板里若有图片/文件，交给 chat-body-main 的 onPaste 处理附件流程；
+      // 也避免把图文混合的 HTML paste 误吞为 URL。
+      const cd = e.clipboardData;
+      if (!cd) return;
+      const files = cd.files;
+      if (files && files.length > 0) return;
+      const text = cd.getData?.("text/plain") || "";
+      if (!text) return;
+      const consumed = onPasteText(text, e);
+      if (consumed) e.preventDefault();
+    },
+    [onPasteText],
+  );
+
   const handleKeyDown = useCallback(
     (e) => {
       if (typeof onKeyDownProp === "function") {
@@ -480,6 +497,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
             imeComposingRef.current = false;
           }}
           onKeyDown={handleKeyDown}
+          onPaste={handlePaste}
           spellCheck={false}
           autoCorrect="off"
           suppressContentEditableWarning

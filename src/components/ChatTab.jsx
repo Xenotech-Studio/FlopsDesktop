@@ -1,6 +1,8 @@
 import React, { useCallback, useState } from "react";
 import { formatAgentDisplayLabel } from "../utils/agentDisplay.js";
 import ChatConversationPanel from "./ChatConversationPanel.jsx";
+import ConversationHeaderMenu from "./ConversationHeaderMenu.jsx";
+import ConversationDiagModal from "./ConversationDiagModal.jsx";
 
 export default function ChatTab({
   session,
@@ -58,6 +60,20 @@ export default function ChatTab({
   onWelcomeConversationCreated,
 }) {
   const [conversationInfoModalId, setConversationInfoModalId] = useState("");
+  /** ⋯ 菜单的"复制诊断资料"二级弹框 */
+  const [diagModalOpen, setDiagModalOpen] = useState(false);
+
+  /** 当前激活的对话对象（驱动 header ⋯ 菜单 + 诊断弹框）。 */
+  const activeConversation =
+    conversationList.find((c) => c.id === conversationId) || null;
+
+  const hasKUser = (() => {
+    try {
+      return Boolean(window.localStorage?.getItem("flowuser_kUser"));
+    } catch {
+      return false;
+    }
+  })();
 
   /** 当前激活会话处于 CoWriter 分栏时加在 .chat-tab-layout 上，用于顶栏左内边距变量 */
   const [activePanelCowriterLayout, setActivePanelCowriterLayout] = useState(false);
@@ -181,6 +197,30 @@ export default function ChatTab({
               type="button"
               role="menuitem"
               className="conversation-tab-context-menu-item"
+              onClick={async () => {
+                const id = tabContextMenu.id;
+                setTabContextMenu(null);
+                const cur = String(conversationList.find((c) => c.id === id)?.title || "").trim();
+                const input = window.prompt("重命名对话", cur);
+                if (input == null) return;
+                const title = String(input).trim();
+                if (!title || title === cur) return;
+                // 乐观更新；后端置 title_user_set，自动起名 agent 不再覆盖（与 Web 一致）
+                updateConversationMeta?.(id, { title });
+                try {
+                  await coreApi?.setConversationTitle?.({ conversation_id: id, title });
+                } catch (e) {
+                  updateConversationMeta?.(id, { title: cur });
+                  if (typeof onPanelError === "function") onPanelError(e?.message || String(e));
+                }
+              }}
+            >
+              重命名
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="conversation-tab-context-menu-item"
               onClick={() => {
                 closeConversationTab(tabContextMenu.id);
                 setTabContextMenu(null);
@@ -240,6 +280,14 @@ export default function ChatTab({
               <path d="M3 18h.01" />
             </svg>
           </button>
+          {activeConversation ? (
+            <ConversationHeaderMenu
+              conversation={activeConversation}
+              hasKUser={hasKUser}
+              onOpenInfo={() => setConversationInfoModalId(activeConversation.id)}
+              onOpenDiag={() => setDiagModalOpen(true)}
+            />
+          ) : null}
         </div>
       </div>
       ) : null}
@@ -515,6 +563,12 @@ export default function ChatTab({
           ) : null}
         </div>
       ) : null}
+      <ConversationDiagModal
+        open={diagModalOpen}
+        onClose={() => setDiagModalOpen(false)}
+        conversation={activeConversation}
+        userId={session?.user_id || ""}
+      />
     </div>
   );
 }

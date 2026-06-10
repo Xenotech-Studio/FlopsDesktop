@@ -82,6 +82,44 @@ const COWRITER_EXTERNAL_TREE_OFFSET_MAX_DIFF_PX = 100;
 const CHAT_MESSAGES_INITIAL_LIMIT = 400;
 const CHAT_MESSAGES_LOAD_OLDER = 200;
 
+/** FlowDoc 网页访问域（与 FlopsWeb VITE_FLOWDOC_WEB_ORIGIN 默认值一致），用于粘贴链接转引用 */
+const FLOWDOC_WEB_ORIGIN = "https://doc.xenotech.studio";
+
+/**
+ * 解析 FlowDoc 访问链接为 docId（与 FlopsWeb Chat.jsx parseFlowDocUrl 一致）。
+ * 支持 `<origin>/<docId12>`、`<origin>/r_<root12>`、`<origin>/r_<root12>/<itemId12>`。
+ */
+function parseFlowDocUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+  let u;
+  try {
+    u = new URL(s);
+  } catch {
+    return null;
+  }
+  if (`${u.protocol}//${u.host}`.toLowerCase() !== FLOWDOC_WEB_ORIGIN.toLowerCase()) return null;
+  if (u.search || u.hash) return null;
+  const parts = u.pathname.replace(/^\/+/, "").replace(/\/+$/, "").split("/");
+  if (parts.length === 0) return null;
+  const HEX12 = /^[0-9a-f]{12}$/i;
+  if (parts.length === 1) {
+    const p = parts[0];
+    if (HEX12.test(p)) return p.toLowerCase();
+    if (p.startsWith("r_") && HEX12.test(p.slice(2))) return p.slice(2).toLowerCase();
+    return null;
+  }
+  if (
+    parts.length === 2 &&
+    parts[0].startsWith("r_") &&
+    HEX12.test(parts[0].slice(2)) &&
+    HEX12.test(parts[1])
+  ) {
+    return parts[1].toLowerCase();
+  }
+  return null;
+}
+
 function applyMessageWindowFromApiPayload(setter, conv) {
   const mw = conv && conv.messages_window;
   if (mw && typeof mw.total === "number") {
@@ -376,12 +414,85 @@ function ChatConversationPanel({
     pendingAttachments,
     attachmentInputRef,
     handleAttachmentSelected,
+    handleAttachmentFiles,
     handleRemoveAttachment,
     clearPendingAttachments,
   } = useChatImageAttachments({
     getServerBaseUrl,
     getUploadHeaders: getAuthHeaders,
   });
+
+  /* 粘贴 / 拖拽图片·文件作为附件（与 FlopsWeb Chat.jsx 一致）。 */
+  const fileDragDepthRef = useRef(0);
+  const [isFileDragging, setIsFileDragging] = useState(false);
+  const dragHasFiles = (e) => {
+    const dt = e.dataTransfer;
+    if (!dt) return false;
+    if (dt.items && dt.items.length) {
+      return Array.from(dt.items).some((it) => it.kind === "file");
+    }
+    return dt.types && Array.from(dt.types).includes("Files");
+  };
+  const onChatPageDragEnter = useCallback((e) => {
+    if (!dragHasFiles(e)) return;
+    e.preventDefault();
+    fileDragDepthRef.current += 1;
+    setIsFileDragging(true);
+  }, []);
+  const onChatPageDragOver = useCallback((e) => {
+    if (!dragHasFiles(e)) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+  }, []);
+  const onChatPageDragLeave = useCallback((e) => {
+    if (!dragHasFiles(e)) return;
+    fileDragDepthRef.current = Math.max(0, fileDragDepthRef.current - 1);
+    if (fileDragDepthRef.current === 0) setIsFileDragging(false);
+  }, []);
+  const onChatPageDrop = useCallback(
+    (e) => {
+      if (!dragHasFiles(e)) return;
+      e.preventDefault();
+      fileDragDepthRef.current = 0;
+      setIsFileDragging(false);
+      if (conversationDeleted) return;
+      const dropped = e.dataTransfer?.files;
+      if (dropped && dropped.length > 0) handleAttachmentFiles(dropped);
+    },
+    [conversationDeleted, handleAttachmentFiles],
+  );
+  /*
+   * 粘贴：剪贴板只有 Files（截图 / Copy Image）时阻止默认，防止 Slate 塞空 fragment；
+   * 混合（图片 + 文本/HTML）则放行让 Slate 处理文字。
+   */
+  const onChatPagePaste = useCallback(
+    (e) => {
+      if (conversationDeleted) return;
+      const cd = e.clipboardData;
+      if (!cd) return;
+      const files = cd.files;
+      if (!files || files.length === 0) return;
+      const hasText = (cd.getData?.("text/plain") || "").length > 0;
+      const hasHtml = (cd.getData?.("text/html") || "").length > 0;
+      if (!hasText && !hasHtml) e.preventDefault();
+      handleAttachmentFiles(files);
+    },
+    [conversationDeleted, handleAttachmentFiles],
+  );
+  /* 离开窗口 / 拖拽中断时清掉 overlay，避免 dragleave 计数残留卡住遮罩 */
+  useEffect(() => {
+    if (!isFileDragging) return undefined;
+    const reset = () => {
+      fileDragDepthRef.current = 0;
+      setIsFileDragging(false);
+    };
+    window.addEventListener("blur", reset);
+    window.addEventListener("dragend", reset);
+    return () => {
+      window.removeEventListener("blur", reset);
+      window.removeEventListener("dragend", reset);
+    };
+  }, [isFileDragging]);
 
   const [chatLayoutMode, setChatLayoutMode] = useState("default");
   const [cowriterOpenDocIds, setCowriterOpenDocIds] = useState([]);
@@ -1155,6 +1266,8 @@ function ChatConversationPanel({
           bound_agent_id: conv.bound_agent_id || "",
           agent_profile: conv.agent_profile || {},
           memory_impressions: Array.isArray(conv.memory_impressions) ? conv.memory_impressions : [],
+          // 对话级模型（后端 meta 字段，供顶栏 picker 显示当前对话所选模型；缺失则上层回退用户默认）
+          model: typeof conv.model === "string" ? conv.model : "",
         });
         const raw = conv.messages && Array.isArray(conv.messages) ? conv.messages : [];
         setRawServerMessages(raw);
@@ -1407,19 +1520,92 @@ function ChatConversationPanel({
     [insertRefIntoComposer],
   );
 
+  /**
+   * 粘贴 FlowDoc 访问链接 → 转引用 pill + 顺手开 cowriter（与 FlopsWeb onComposerPasteText 一致）。
+   * 返回 true 表示已消费（composer 阻止默认粘贴）。
+   */
+  const onComposerPasteText = useCallback(
+    (text) => {
+      const docId = parseFlowDocUrl(text);
+      if (!docId) return false;
+      // cowriter 立开走同步路径，不等 title 拉回，匹配 picker 体验
+      onActivateCowriterFromDoc(docId);
+      (async () => {
+        let label = "";
+        try {
+          const tm = new DocTreeManager({
+            getAuthHeaders,
+            getConversationId: () => String(panelId || "").trim(),
+            baseUrl: cowriterFlowdocTxBase,
+          });
+          const item = await tm.getItem(docId);
+          label = String(item?.name || "").trim();
+        } catch {
+          /* 离线 / 无权限：用 docId 兜底，仍能插入 pill */
+        }
+        handlePickFlowDocRef({ docId, title: label });
+      })();
+      return true;
+    },
+    [onActivateCowriterFromDoc, getAuthHeaders, panelId, cowriterFlowdocTxBase, handlePickFlowDocRef],
+  );
+
+  /**
+   * ask_user_question 点选：共享卡片派发 flopsAskUserAnswer(detail.answers) → POST /ask/answer。
+   * 与 FlopsWeb Chat.jsx 一致：写后端解阻塞当前正阻塞等待的本轮 run，答案作为该工具返回值回到主 agent，
+   * 同一轮续跑（不结束本轮）。desktop renderer 直连 server（与附件上传 /api/file_to_url 同模式）。
+   */
+  useEffect(() => {
+    const onAnswer = async (e) => {
+      const answers = e?.detail?.answers;
+      if (!Array.isArray(answers) || !answers.length) return;
+      const cid = String(panelId || "").trim();
+      if (!cid) return;
+      try {
+        const base = String(getServerBaseUrl() || "").replace(/\/$/, "");
+        const res = await fetch(
+          `${base}/api/conversations/${encodeURIComponent(cid)}/ask/answer`,
+          {
+            method: "POST",
+            headers: { ...getAuthHeaders(), "Content-Type": "application/json" },
+            body: JSON.stringify({ answers }),
+          },
+        );
+        if (!res.ok) {
+          let detail = res.statusText;
+          try {
+            const j = await res.json();
+            if (j?.detail) detail = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail);
+          } catch (_) {
+            /* ignore */
+          }
+          console.error("[ask/answer]", detail || `HTTP ${res.status}`);
+        }
+      } catch (err) {
+        console.error("[ask/answer]", err);
+      }
+    };
+    window.addEventListener("flopsAskUserAnswer", onAnswer);
+    return () => window.removeEventListener("flopsAskUserAnswer", onAnswer);
+  }, [panelId, getAuthHeaders, getServerBaseUrl]);
+
   const handlePickSelectionAsChatRef = useCallback(
     (payload) => {
-      const { docId, title, selectionMd, lineStart, lineEnd } = payload || {};
+      const { docId, title, selectionMd, lineStart, lineEnd, hostDocId, hostTitle } = payload || {};
       const id = typeof docId === "string" ? docId.trim() : "";
       const md = typeof selectionMd === "string" ? selectionMd : "";
       if (!id || !md.trim()) return;
       const titleStr = String(title || id);
       const titleShort = truncateMentionTitle(titleStr);
       const lineSuffix = formatMentionLineRange(lineStart, lineEnd);
+      const hostId = typeof hostDocId === "string" ? hostDocId.trim() : "";
+      const hostTitleStr = typeof hostTitle === "string" ? hostTitle.trim() : "";
       const mention = lineSuffix ? `@${titleShort} ${lineSuffix}` : `@${titleShort}·摘录`;
       const head = md.slice(0, 24).replace(/\s+/g, " ");
       const lineKey = lineSuffix ? lineSuffix.slice(1, -1) : "noLine";
-      const key = `flowdoc_selection:${id}:${lineKey}:${md.length}:${head}`;
+      // 加 host 段以避免同一 subdoc 被嵌进不同 paper 时键碰撞（与 FlopsWeb 一致）
+      const hostKey = hostId ? `@${hostId}` : "";
+      const key = `flowdoc_selection:${id}${hostKey}:${lineKey}:${md.length}:${head}`;
       const refPayload = {
         key,
         kind: "flowdoc_selection",
@@ -1431,6 +1617,8 @@ function ChatConversationPanel({
           doc_id: id,
           ...(Number.isInteger(lineStart) && lineStart > 0 ? { line_start: lineStart } : {}),
           ...(Number.isInteger(lineEnd) && lineEnd > 0 ? { line_end: lineEnd } : {}),
+          ...(hostId ? { host_doc_id: hostId } : {}),
+          ...(hostId && hostTitleStr ? { host_title: hostTitleStr } : {}),
         },
         mention_text: mention,
       };
@@ -1633,6 +1821,7 @@ function ChatConversationPanel({
             onConversationMetaUpdate?.(panelId, {
               title: conv?.title || "新对话",
               updated_at: conv?.updated_at || "",
+              model: typeof conv?.model === "string" ? conv.model : "",
             });
             const activeRid = conv?.active_chat_v2_run_id;
             setV2ResumeRunId(activeRid && String(activeRid).trim() ? String(activeRid).trim() : null);
@@ -2626,6 +2815,7 @@ function ChatConversationPanel({
               flowdocTxBase={cowriterFlowdocTxBase}
               getConversationId={getConversationIdForFlowdocPick}
               onPickFlowDocRef={handlePickFlowDocRef}
+              onPasteText={onComposerPasteText}
               placeholder={
                 composerSnapshot.skillSlug ? "追加内容（可选）…" : "输入你的第一句话..."
               }
@@ -2769,6 +2959,9 @@ function ChatConversationPanel({
             localDraftMarkdownByDocId={cowriterDraftMarkdownByDocId}
             hideInlineTreeUI={cowriterWideTreeActive}
             onPickSelectionAsChatRef={handlePickSelectionAsChatRef}
+            onPickDocAsChatRef={(docId, opts) =>
+              handlePickFlowDocRef({ docId, title: opts?.label || "" })
+            }
           />
           <div
             className="cowriter-doc-pane-resize-handle"
@@ -2783,14 +2976,27 @@ function ChatConversationPanel({
       <div
         className={`chat-body-main${
           showCowriterChatColumnResizeHandle ? " chat-body-main--cowriter-chat-handle" : ""
-        }`}
+        }${isFileDragging ? " chat-body-main--file-dragging" : ""}`}
         ref={chatBodyMainRef}
         style={
           cowriterVisible
             ? { "--chat-content-max-width": `${effectiveCowriterChatContentMaxPx}px` }
             : undefined
         }
+        onDragEnter={onChatPageDragEnter}
+        onDragOver={onChatPageDragOver}
+        onDragLeave={onChatPageDragLeave}
+        onDrop={onChatPageDrop}
+        onPaste={onChatPagePaste}
       >
+        {isFileDragging ? (
+          <div className="chat-file-drop-overlay" aria-hidden="true">
+            <div className="chat-file-drop-overlay__card">
+              <div className="chat-file-drop-overlay__title">拖放文件到此处</div>
+              <div className="chat-file-drop-overlay__hint">作为附件添加到对话</div>
+            </div>
+          </div>
+        ) : null}
       <div className="chat-body-main__stack">
       <div
         className={`chat-area${conversationDeleted ? " chat-area--conversation-deleted" : ""}`}
@@ -2919,6 +3125,7 @@ function ChatConversationPanel({
                   flowdocTxBase={cowriterFlowdocTxBase}
                   getConversationId={getConversationIdForFlowdocPick}
                   onPickFlowDocRef={handlePickFlowDocRef}
+                  onPasteText={onComposerPasteText}
                   placeholder={
                     composerSnapshot.skillSlug ? "追加内容（可选）…" : "Type a message"
                   }
