@@ -5,10 +5,13 @@ body,
   height: 100%;
   margin: 0;
   padding: 0;
-  /* 锁死文档层滚动：默认滚动元素是 documentElement(html)，此前只有 body 有 overflow:hidden，
-     html/#root 仍可滚。整篇对话加载完后内容一旦溢出，scrollIntoView/autofocus/滚到底会去滚 html
-     本身，把整页顶上去(顶裁底露白)。消息滚动归内层 .chat-area-scroll，这里清零文档滚动。 */
+  /* 锁死文档层滚动。注意：overflow:hidden 只去掉滚动条，元素仍是「滚动容器」，
+     scrollIntoView/focus/scrollTop 仍能把它程序化滚动 —— 一旦 body/#root 内容比视口高哪怕几像素，
+     自动滚到底/聚焦输入就会把整页顶上去(实测 body.scrollTop=18 → 整页上移 18px)。
+     用 overflow:clip 让 html/body/#root 根本不构成滚动容器，程序化滚动会自动落到内层
+     .chat-area-scroll，整页不再被顶。hidden 作老引擎兜底。 */
   overflow: hidden;
+  overflow: clip;
 }
 
 *,
@@ -36,7 +39,10 @@ body,
 body {
   background: #ffffff;
   color: #111111;
+  /* 与上方 html,body,#root 一致：clip 而非 hidden，否则这条会覆盖回 hidden 让 body 仍可被程序化滚动
+     (scrollIntoView/focus 把整页顶上去)。hidden 作老引擎兜底。 */
   overflow: hidden;
+  overflow: clip;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB",
     "Microsoft YaHei", sans-serif;
 }
