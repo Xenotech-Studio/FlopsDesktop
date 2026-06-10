@@ -5,6 +5,10 @@ body,
   height: 100%;
   margin: 0;
   padding: 0;
+  /* 锁死文档层滚动：默认滚动元素是 documentElement(html)，此前只有 body 有 overflow:hidden，
+     html/#root 仍可滚。整篇对话加载完后内容一旦溢出，scrollIntoView/autofocus/滚到底会去滚 html
+     本身，把整页顶上去(顶裁底露白)。消息滚动归内层 .chat-area-scroll，这里清零文档滚动。 */
+  overflow: hidden;
 }
 
 *,

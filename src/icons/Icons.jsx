@@ -4,6 +4,7 @@
  */
 import React from 'react'
 import {
+  Heading as LucideHeading,
   Heading1 as LucideHeading1,
   Heading2 as LucideHeading2,
   Heading3 as LucideHeading3,
@@ -14,6 +15,8 @@ import {
   Code as LucideCode,
   Quote as LucideQuote,
   Image as LucideImage,
+  Table as LucideTable,
+  Crop as LucideCrop,
   ListOrdered as LucideListOrdered,
   List as LucideList,
   GripVertical as LucideGripVertical,
@@ -26,6 +29,7 @@ const withProps = (Icon, defaultSize = 14) =>
   ({ size = defaultSize, className, ...rest }) =>
     <Icon size={size} className={className} {...rest} />
 
+export const Heading = withProps(LucideHeading)
 export const Heading1 = withProps(LucideHeading1)
 export const Heading2 = withProps(LucideHeading2)
 export const Heading3 = withProps(LucideHeading3)
@@ -36,6 +40,8 @@ export const Type = withProps(LucideType)
 export const Code = withProps(LucideCode)
 export const Quote = withProps(LucideQuote)
 export const Image = withProps(LucideImage)
+export const Table = withProps(LucideTable)
+export const Crop = withProps(LucideCrop)
 export const ListOrdered = withProps(LucideListOrdered)
 export const List = withProps(LucideList)
 export const GripVertical = withProps(LucideGripVertical)
