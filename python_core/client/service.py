@@ -345,6 +345,8 @@ class ClientService:
         if decision not in ["approve", "reject"]:
             raise RuntimeErrorResponse(400, "decision must be approve or reject")
 
+        # 挂起/恢复：加密对话续起需在确认时重发 k_conv_wire；本机缓存里取出 K_conv（非加密返回 None）。
+        from .srp_client import get_cached_kconv
         return self.remote.submit_sensitive_review_decision(
             base_url=session.server_base_url,
             access_token=session.access_token,
@@ -352,4 +354,5 @@ class ClientService:
             device_id=session.device_id,
             review_id=review_id,
             decision=decision,
+            k_conv_bytes=get_cached_kconv(conversation_id),
         )

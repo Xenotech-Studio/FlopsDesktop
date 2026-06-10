@@ -618,13 +618,20 @@ class ClientRemote:
         device_id: str,
         review_id: str,
         decision: str,
+        k_conv_bytes: Optional[bytes] = None,
     ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"review_id": review_id, "decision": decision, "device_id": device_id}
+        # 挂起/恢复：加密对话续起需 k_conv_wire——本机用 transport.pub 现场包 K_conv，明文/钥不出本机。
+        if k_conv_bytes is not None:
+            from .srp_client import fetch_transport_pubkey, wrap_kconv_for_wire
+            pem = fetch_transport_pubkey(base_url, device_id)
+            body["k_conv_wire"] = wrap_kconv_for_wire(k_conv_bytes, pem)
         return request_json(
             method="POST",
             base_url=base_url,
             path=f"/api/conversations/{conversation_id}/safety/decision",
             token=access_token,
-            payload={"review_id": review_id, "decision": decision, "device_id": device_id},
+            payload=body,
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
