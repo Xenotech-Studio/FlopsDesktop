@@ -7,6 +7,8 @@ import {
   RegenerateConfirmModal,
   FlowDocItemMetaProvider,
   ChatScrollRootContext,
+  getCachedKConv,
+  wrapKConvForWire,
 } from "../flops-chat-ui";
 import ChatConversationMessages from "./ChatConversationMessages.jsx";
 import ComposerContextRing from "./ComposerContextRing.jsx";
@@ -1563,12 +1565,25 @@ function ChatConversationPanel({
       if (!cid) return;
       try {
         const base = String(getServerBaseUrl() || "").replace(/\/$/, "");
+        // 挂起/恢复：加密对话重发 k_conv_wire，供服务端续起 run 解密续跑（零知识）。
+        // renderer 有 K_conv 缓存(解密入站时填充)，transport.pub 直接 GET（公开端点，无需鉴权）。
+        const askBody = { answers };
+        const kc = getCachedKConv(cid);
+        if (kc) {
+          try {
+            const pubRes = await fetch(`${base}/api/transport/pubkey`);
+            const pubData = await pubRes.json();
+            if (pubData?.pubkey_pem) askBody.k_conv_wire = wrapKConvForWire(kc, pubData.pubkey_pem);
+          } catch (we) {
+            console.warn("[ask/answer] wrap K_conv failed:", we?.message || we);
+          }
+        }
         const res = await fetch(
           `${base}/api/conversations/${encodeURIComponent(cid)}/ask/answer`,
           {
             method: "POST",
             headers: { ...getAuthHeaders(), "Content-Type": "application/json" },
-            body: JSON.stringify({ answers }),
+            body: JSON.stringify(askBody),
           },
         );
         if (!res.ok) {
