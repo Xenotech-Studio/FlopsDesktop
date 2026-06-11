@@ -47,8 +47,9 @@ from ...executor import cursor_cli
 from ...executor import claude_cli
 from ...executor import run_summary
 from ...executor.remote import ExecutorRemote
-from ...executor.shell_runner import run_via_user_shell
+from ...executor.shell_runner import run_via_user_shell, wsl_executable
 from ...executor.bg_task_registry import get_registry as get_bg_task_registry
+from ..subprocess_stream import windows_subprocess_kwargs
 from ..skill_invoke_prepare import (
     build_flops_skill_invoke_visibility_preamble,
     normalize_skill_tool_package_paths,
@@ -654,6 +655,37 @@ def _detect_conda_available() -> bool:
     return False
 
 
+def _detect_wsl_available() -> bool:
+    """Windows only。True 表示本机能定位到 wsl.exe 且至少装了一个真实发行版（排除 docker-desktop*）。
+
+    与 _detect_conda_available 一致：每次构建能力列表时重新探测、不缓存，用户装好 WSL 后下一轮上报即生效。
+    `wsl -l -q` 只列发行版、不会启动 VM，开销极小，也不会触发 ~3s 冷启动。
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        wsl = wsl_executable()
+        if not os.path.isfile(wsl):
+            return False
+        out = subprocess.run(  # noqa: S603
+            [wsl, "-l", "-q"],
+            capture_output=True,
+            timeout=5,
+            **windows_subprocess_kwargs(),
+        )
+        raw = out.stdout or b""
+        # wsl.exe 输出惯用 UTF-16LE；失败再退 UTF-8
+        try:
+            text = raw.decode("utf-16-le")
+        except Exception:
+            text = raw.decode("utf-8", errors="replace")
+        names = [ln.strip().strip("\x00") for ln in text.splitlines()]
+        real = [n for n in names if n and not n.lower().startswith("docker-desktop")]
+        return len(real) > 0
+    except Exception:
+        return False
+
+
 def _validate_local_exec_env_profile(payload: Dict[str, Any]) -> Optional[str]:
     """返回错误描述；无错误返回 None。校验 conda_env/conda_prefix/venv 三字段互斥 + 值合法。"""
     selected: List[Tuple[str, str]] = []
@@ -685,39 +717,44 @@ def _validate_local_exec_env_profile(payload: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def _apply_local_exec_env_profile_wrap(command: str, payload: Dict[str, Any]) -> str:
+def _apply_local_exec_env_profile_wrap(command: str, payload: Dict[str, Any], use_wsl: bool = False) -> str:
     """按 payload 中声明的环境把 command 包装一层。调用方应先通过 `_validate_local_exec_env_profile`。
 
-    - conda_env → 非 Windows：`conda run -n ... --no-capture-output bash -c '…LD_LIBRARY_PATH…; <cmd>'`；
-      Windows：仍为 `conda run -n ... --no-capture-output <cmd>`
+    - conda_env → bash 语义（Unix 或 use_wsl）：`conda run -n ... --no-capture-output bash -c '…LD_LIBRARY_PATH…; <cmd>'`；
+      原生 Windows：`conda run -n ... --no-capture-output <cmd>`（PowerShell 承载）
     - conda_prefix → 同上，`-p` 模式
-    - venv（Windows）→ `& "<venv>\\Scripts\\Activate.ps1"; if ($?) { <cmd> }`
-    - venv（Unix）   → `. '<venv>/bin/activate' && <cmd>`
+    - venv（原生 Windows）→ `& "<venv>\\Scripts\\Activate.ps1"; if ($?) { <cmd> }`
+    - venv（Unix 或 use_wsl）→ `. '<venv>/bin/activate' && <cmd>`
     - 三字段都未提供 → 原样返回
     - **兜底**：若本机未检测到 conda 但 payload 里带了 conda_env/conda_prefix，
       说明上游（老版 Flops 服务端或未根据 cap 裁剪 schema 的客户端）发来了本机跑不动的参数。
       此时静默退回到原命令，按「当前默认环境」运行；这与能力协商层约定一致 —— schema 侧没有 `conda` cap
       时就不应该把这两个参数暴露给 agent，执行端这里做的是最后一道防御。
+
+    use_wsl：命令将在 WSL2 内由 bash 执行，因此一律走 bash 包装分支（而非 PowerShell）。
+    且**跳过宿主 conda 探测**：宿主 conda ≠ distro 内 conda，conda 解析交给 WSL 内的 login shell / `conda run`。
     """
     conda_env = str(payload.get("conda_env") or "").strip()
     conda_prefix = str(payload.get("conda_prefix") or "").strip()
     venv = str(payload.get("venv") or "").strip()
-    if conda_env or conda_prefix:
+    # use_wsl 时命令在 distro 内跑，用 bash 语法；原生 Windows 用 PowerShell 语法
+    bash_like = (sys.platform != "win32") or use_wsl
+    if (conda_env or conda_prefix) and not use_wsl:
         if not _detect_conda_available():
             return command
     if conda_env:
-        if sys.platform == "win32":
+        if not bash_like:
             return f'conda run -n "{conda_env}" --no-capture-output {command}'
         inner = _LOCAL_EXEC_CONDA_RUN_LD_SH_PREFIX + (command or "").strip()
         return f'conda run -n "{conda_env}" --no-capture-output bash -c {shlex.quote(inner)}'
     if conda_prefix:
-        if sys.platform == "win32":
+        if not bash_like:
             return f'conda run -p {shlex.quote(conda_prefix)} --no-capture-output {command}'
         inner = _LOCAL_EXEC_CONDA_RUN_LD_SH_PREFIX + (command or "").strip()
         return f"conda run -p {shlex.quote(conda_prefix)} --no-capture-output bash -c {shlex.quote(inner)}"
     if venv:
         trimmed = venv.rstrip("/\\")
-        if sys.platform == "win32":
+        if not bash_like:
             activate = trimmed + "\\Scripts\\Activate.ps1"
             return f'& "{activate}"; if ($?) {{ {command} }}'
         activate = trimmed + "/bin/activate"
@@ -941,6 +978,9 @@ class RuntimeService:
         self._running_agent_sessions: Dict[str, Set[str]] = {}
         # 服务端经 WS 下发 cancel_tool(task_id) 时标记，执行循环内 terminate 子进程（与全量 cancel_chat 的 _cancel_all_event 并存）
         self._cancelled_tool_task_ids: Set[str] = set()
+        # WSL2 保活：避免 distro 因空闲被 vmIdleTimeout 下电，导致零散命令反复吃 ~3s 冷启动。
+        self._wsl_keepalive_thread: Optional[threading.Thread] = None
+        self._wsl_keepalive_stop = threading.Event()
 
     def cancel_executor_tool_task(self, task_id: str) -> None:
         """由执行端 WebSocket 收到 cancel_tool 时调用：终止该 task 对应子进程。"""
@@ -1789,6 +1829,8 @@ class RuntimeService:
             capabilities.append("executor.claude.agent")
         if _detect_conda_available():
             capabilities.append("executor.command.conda")
+        if _detect_wsl_available():
+            capabilities.append("executor.command.wsl")
         # 给 CLI 自动 restart core 用:本机正在跑的 executor 后台任务数。
         # CLI 检测到 cli 自带 expected_core_version != 当前 core_version 时,只在这个
         # 数为 0 才自动 restart;否则警告等用户先停任务,避免误杀长跑进程。
@@ -2116,6 +2158,10 @@ class RuntimeService:
         cwd_input = str(payload.get("cwd") or "").strip()
         timeout_seconds = _executor_timeout_seconds(payload.get("timeout_seconds"))
 
+        # use_wsl：仅 Windows 生效（Unix 本就原生）。新版 Flops 服务端经 `executor.command.wsl`
+        # 能力协商后才会透传此字段；老版/无 WSL 的机器永远收不到或本地置 False。
+        use_wsl = bool(payload.get("use_wsl") or payload.get("wsl")) and sys.platform == "win32"
+
         # env profile（conda_env / conda_prefix / venv）：仅在新版 Flops 服务端经过能力协商后才会透传；
         # 旧版服务端永远不会发来这些字段。校验失败直接结构化返回，便于聊天 UI 显示。
         env_profile_err = _validate_local_exec_env_profile(payload)
@@ -2128,7 +2174,7 @@ class RuntimeService:
                 "command": command,
                 "cwd": cwd_input.strip() or str(self._workspace_root()),
             }
-        command = _apply_local_exec_env_profile_wrap(command, payload)
+        command = _apply_local_exec_env_profile_wrap(command, payload, use_wsl=use_wsl)
 
         # ── 后台模式：脱离父子关系跑，立刻返回，避免聊天卡死 ─────────────────
         if bool(payload.get("background")):
@@ -2148,6 +2194,7 @@ class RuntimeService:
                     command=command,
                     cwd=str(cwd_path_bg),
                     env=dict(os.environ),
+                    use_wsl=use_wsl,
                     conversation_id=conversation_id_bg,
                     user_id=user_id_bg,
                     device_id=device_info_bg.get("device_id", ""),
@@ -2177,7 +2224,8 @@ class RuntimeService:
                 "executor_via_user_shell": False,
             }
 
-        if _windows_command_line_invokes_cmd_exe(command):
+        # cmd.exe 拦截是 PowerShell 承载路径专用守卫；WSL 路径由 bash 执行，不适用，跳过。
+        if not use_wsl and _windows_command_line_invokes_cmd_exe(command):
             return {
                 "ok": False,
                 "success": False,
@@ -2242,6 +2290,7 @@ class RuntimeService:
                 env=dict(os.environ),
                 stream_sender=stream_for_shell,
                 stop_event=stop_reader,
+                use_wsl=use_wsl,
             )
             with self._active_process_lock:
                 if task_id:
@@ -4511,6 +4560,8 @@ class RuntimeService:
             caps.append("executor.claude.agent")
         if _detect_conda_available():
             caps.append("executor.command.conda")
+        if _detect_wsl_available():
+            caps.append("executor.command.wsl")
         return caps
 
     def _list_workspace_skills_for_redis(self) -> List[Dict[str, Any]]:
@@ -4688,9 +4739,50 @@ class RuntimeService:
             "deprecation": "This migrate API is temporary; may be removed in a future core version.",
         }
 
+    def _start_wsl_keepalive(self) -> None:
+        """WSL2 默认空闲后会下电整个 VM（vmIdleTimeout，默认约 60s），零散命令会反复吃 ~3s 冷启动。
+
+        本机装了 WSL 才起一个低频常驻线程，每 50s `wsl -- true` 把默认 distro 焊住（< 60s 窗口）。
+        把冷启动从「每条零散命令一次」降到「executor 生命周期至多一次」。daemon 线程，随进程退出。
+        """
+        if sys.platform != "win32":
+            return
+        if self._wsl_keepalive_thread and self._wsl_keepalive_thread.is_alive():
+            return
+        if not _detect_wsl_available():
+            return
+        wsl = wsl_executable()
+
+        def _ka_loop() -> None:
+            while not self._wsl_keepalive_stop.is_set():
+                try:
+                    subprocess.run(  # noqa: S603
+                        [wsl, "--", "true"],
+                        timeout=30,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        **windows_subprocess_kwargs(),
+                    )
+                except Exception:
+                    pass
+                self._wsl_keepalive_stop.wait(50)
+
+        self._wsl_keepalive_stop.clear()
+        self._wsl_keepalive_thread = threading.Thread(
+            target=_ka_loop, name="wsl-keepalive", daemon=True
+        )
+        self._wsl_keepalive_thread.start()
+
     def start_executor_presence_loop(self) -> None:
         if self._executor_thread and self._executor_thread.is_alive():
             return
+
+        # 装了 WSL 就起保活线程，让默认 distro 不因空闲下电（与 executor 在线同生命周期）
+        try:
+            self._start_wsl_keepalive()
+        except Exception:
+            pass
 
         def _loop() -> None:
             import sys
@@ -4782,6 +4874,7 @@ class RuntimeService:
 
     def stop_executor_presence_loop(self) -> None:
         self._stop_event.set()
+        self._wsl_keepalive_stop.set()  # 停 WSL 保活线程
         # 关停时一并杀掉自己起的后台任务，避免泄露孤儿进程；atexit 也兜底但前置做更稳妥。
         try:
             get_bg_task_registry().shutdown(grace_seconds=2.0)

@@ -2,11 +2,15 @@
 
 - Unix/macOS: PTY + ``SHELL -il <script>``，子进程继承 ``env``（通常为 Core 的完整环境）。
 - Windows: 优先 ``pwsh -Login -File``（加载登录配置），否则 ``powershell -File``；无 PTY，沿用既有无窗口启动参数。
+- Windows + ``use_wsl``: 透明送进 WSL2（默认发行版）执行。写无 BOM/LF 的 ``.sh`` 临时文件 →
+  ``wsl.exe --cd <cwd> -- bash -lc 'source <script>'``。命令体只存在于文件里、由 bash 从文件读取，
+  全程不经 PowerShell / wsl 命令行重组，零转义面；管道解码锁死 UTF-8（WSL 输出恒 UTF-8，不随 locale=GBK 变化）。
 """
 
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import signal
 import sys
@@ -35,6 +39,22 @@ def default_user_shell() -> str:
         if os.path.isfile(candidate):
             return candidate
     return "/bin/sh"
+
+
+def wsl_executable() -> str:
+    """Windows 上 wsl.exe 的绝对路径；PATH 找不到则回退 System32 标准位置。"""
+    return shutil.which("wsl.exe") or r"C:\Windows\System32\wsl.exe"
+
+
+def _win_path_to_wsl(path: str) -> str:
+    """``C:\\Users\\x\\Temp\\a.sh`` → ``/mnt/c/Users/x/Temp/a.sh``（仅盘符路径）。
+
+    非盘符路径（UNC 等）原样返回；临时脚本恒落在盘符下的 %TEMP%，覆盖到位。
+    """
+    p = (path or "").replace("\\", "/")
+    if len(p) >= 2 and p[1] == ":" and p[0].isalpha():
+        return f"/mnt/{p[0].lower()}{p[2:]}"
+    return p
 
 
 def _merge_stdout_stderr_for_pty(text: str, stream_sender: Optional[Callable[[str], None]]) -> None:
@@ -146,6 +166,7 @@ def run_via_user_shell(
     stream_sender: Optional[Callable[[str], None]] = None,
     stop_event: Optional[threading.Event] = None,
     pipe_encoding: Optional[str] = None,
+    use_wsl: bool = False,
 ) -> Tuple[Union[subprocess.Popen, _PtyJob], threading.Thread, Dict[str, str]]:
     """启动命令；返回 (proc_or_pty_job, reader_thread, result_holder)。
 
@@ -154,12 +175,20 @@ def run_via_user_shell(
     pipe_encoding：仅 Windows 管道解码用（见 subprocess_stream.read_subprocess_stdout_stderr_realtime）。
     中文 Windows 默认 locale 常为 GBK，若子进程输出 UTF-8（如 Cursor stream-json），应传 ``\"utf-8\"``。
     Unix PTY 读端在 _read_pty_master 中固定 UTF-8，此参数无效。
+
+    use_wsl：仅 Windows 生效。True 时把命令透明送进 WSL2（默认发行版）执行（见 _start_wsl_shell），
+    其管道解码恒为 UTF-8，pipe_encoding 在此路径忽略。
     """
     result_holder: Dict[str, str] = {}
     child_env = merge_noninteractive_exec_env(dict(env) if env is not None else os.environ)
     log_exec_run_start(command, cwd, "win32" if sys.platform == "win32" else "unix")
 
     if sys.platform == "win32":
+        if use_wsl:
+            proc, reader_thread = _start_wsl_shell(
+                command, cwd, child_env, stream_sender, stop_event, result_holder
+            )
+            return proc, reader_thread, result_holder
         proc, reader_thread = _start_windows_powershell(
             command, cwd, child_env, stream_sender, stop_event, result_holder, pipe_encoding
         )
@@ -218,6 +247,86 @@ def _start_windows_powershell(
                     text=False,
                     stderr_prefix="",
                     pipe_encoding=pipe_encoding,
+                )
+                result_holder["stdout"] = out or ""
+                result_holder["stderr"] = err or ""
+            finally:
+                p = script_path_holder.get("path")
+                if p:
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
+                    script_path_holder["path"] = ""
+
+        return proc, threading.Thread(target=_run_reader, daemon=True)
+    except Exception:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+
+
+def _start_wsl_shell(
+    command: str,
+    cwd: str,
+    env: Dict[str, str],
+    stream_sender: Optional[Callable[[str], None]],
+    stop_event: Optional[threading.Event],
+    result_holder: Dict[str, str],
+    distro: Optional[str] = None,
+) -> Tuple[subprocess.Popen, threading.Thread]:
+    """Windows 上把命令透明送进 WSL2 执行（Plan C）。
+
+    写无 BOM / LF 的 ``.sh`` 临时文件 → ``Popen([wsl.exe, --cd, <cwd>, --, bash, -lc, source <script>])``。
+    - 命令体只存在于文件里、由 bash 从文件读取：不过 PowerShell、不过 wsl 命令行重组、不过 ``-c`` 的 argv 拆分，
+      转义面 = 0。送进 ``bash -lc`` 的只有固定的 ``source '<temp-path>'`` 包装串。
+    - ``--cd`` 接受 Windows 路径并自动转 ``/mnt/...``；``bash -lc``（login、非交互）：stock Ubuntu 的
+      ``~/.profile`` 会 source ``~/.bashrc``，拿到用户 PATH/conda/nvm，且无 ``-i`` 在无 TTY 下的 job-control 噪音。
+    - 管道解码锁死 UTF-8：WSL stdout 恒 UTF-8，不随 Windows locale（中文机为 GBK）变化。
+    - 无 PTY，沿用 _start_windows_powershell 的无窗口二进制管道 + bufsize=0 流式读法。
+    """
+    wsl = wsl_executable()
+    fd, path = tempfile.mkstemp(suffix=".sh", prefix="flops-exec-")
+    try:
+        os.close(fd)
+        # 无 BOM（utf-8 而非 utf-8-sig）、LF：BOM 会污染首行，CRLF 在 bash 里残留 \r
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write("set +e\n")
+            f.write(command)
+            if not command.endswith("\n"):
+                f.write("\n")
+
+        script_wsl = _win_path_to_wsl(path)
+        argv = [wsl]
+        if distro:
+            argv += ["-d", distro]
+        argv += ["--cd", cwd, "--", "bash", "-lc", f"source {shlex.quote(script_wsl)}"]
+
+        proc = subprocess.Popen(  # noqa: S603  argv 直拉 wsl.exe，绝不经 PowerShell
+            argv,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=False,
+            bufsize=0,
+            env=env,
+            **windows_subprocess_kwargs(),
+        )
+
+        script_path_holder = {"path": path}
+
+        def _run_reader() -> None:
+            try:
+                out, err = read_subprocess_stdout_stderr_realtime(
+                    proc,
+                    stream_sender=stream_sender,
+                    stop_event=stop_event,
+                    text=False,
+                    stderr_prefix="",
+                    pipe_encoding="utf-8",  # WSL 输出恒 UTF-8
                 )
                 result_holder["stdout"] = out or ""
                 result_holder["stderr"] = err or ""

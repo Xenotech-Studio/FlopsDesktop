@@ -233,6 +233,7 @@ class BgTaskRegistry:
         command: str,
         cwd: str,
         env: Optional[Dict[str, str]] = None,
+        use_wsl: bool = False,
         conversation_id: str = "",
         user_id: str = "",
         device_id: str = "",
@@ -252,7 +253,22 @@ class BgTaskRegistry:
         ldir = log_dir or default_task_log_dir()
         log_path = ldir / f"{tid}.log"
 
-        if _IS_WINDOWS:
+        if _IS_WINDOWS and use_wsl:
+            # 后台 WSL：命令作为单个 argv 元素传给 `bash -lc`，不经 PowerShell、不做字符串拼接 → 零转义面。
+            # 输出落 log 文件（非流式），无需 .sh 临时文件；--cd 接受 Windows 路径自动转 /mnt/...。
+            from .shell_runner import wsl_executable
+
+            shell_argv = [wsl_executable(), "--cd", cwd or ".", "--", "bash", "-lc", command]
+            creationflags = 0
+            try:
+                creationflags = (
+                    getattr(subprocess, "DETACHED_PROCESS", 0)
+                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                )
+            except Exception:
+                pass
+            popen_kwargs = {"creationflags": creationflags}
+        elif _IS_WINDOWS:
             shell_argv = ["powershell", "-NoProfile", "-NonInteractive", "-Command", command]
             creationflags = 0
             try:
