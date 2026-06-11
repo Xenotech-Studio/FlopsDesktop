@@ -811,6 +811,7 @@ function CowriterConnectedDocSession({
           ydoc={paperSubdocYjsData.ydoc}
           provider={paperSubdocYjsData.provider}
           docId={paperSubdocEffectiveId}
+          treeManager={treeManager}
           initialDocTitle={subdocTitleHint || undefined}
           focusAnchorRequest={paperEmbedRichFocusRequest}
           onFocusAnchorHandled={onFocusAnchorHandled}
@@ -1026,6 +1027,23 @@ function CowriterSingleDocSession(props) {
         localDraftMarkdown={props.localDraftMarkdown}
         chromeTextPreset={props.chromeTextPreset}
       />
+    );
+  }
+  /*
+   * 连接型文档必须有绝对的 server base：desktop 没有同源后端，serverBaseUrl 为空时
+   * flowdocTxBase/WS/httpRoot 会回退到相对地址、打到 webpack dev server(:4000) → 401。
+   * session 经 coreApi.session() 异步就绪，启动初帧(尤其恢复已打开文档时) serverBaseUrl 还是空，
+   * 此时不能挂载会立即发起远端调用(getItem / WS 连接 / init PATCH isEmpty)的编辑器子树。
+   * 这是该子树的硬前置条件，不是兜底压制 —— 没有 base 就不该运行。base 到位后正常挂载。
+   */
+  if (!String(props.serverBaseUrl || '').trim()) {
+    return (
+      <div
+        className="cowriter-doc-pane-base-pending"
+        style={{ padding: '40px', textAlign: 'center', color: 'rgba(55, 53, 47, 0.6)' }}
+      >
+        <p>加载中…</p>
+      </div>
     );
   }
   return <CowriterConnectedDocSession {...props} />;
