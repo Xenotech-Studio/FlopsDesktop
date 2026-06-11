@@ -1917,7 +1917,10 @@ function ChatConversationPanel({
         );
         if (cancelled) return;
         await session.applyStopDocSnapshot();
-        const hydrated = await hydrateFromServerConversation();
+        // 挂起结束：保留本地 awaiting 卡，不 hydrate 替换（server 消息无 review_id/awaiting 态）。
+        const hydrated = session.getSuspendedAwaitingUser?.()
+          ? false
+          : await hydrateFromServerConversation();
         if (
           !hydrated &&
           (session.getStreamDone() || session.getFinalText().trim())
@@ -1947,7 +1950,10 @@ function ChatConversationPanel({
             currentStreamAbortRef.current = null;
           }
           try {
-            await hydrateFromServerConversation();
+            // 挂起结束不 hydrate（否则冲掉本地 awaiting 卡）。
+            if (!session.getSuspendedAwaitingUser?.()) {
+              await hydrateFromServerConversation();
+            }
           } catch (_e) {
             /* ignore */
           }
@@ -2145,7 +2151,10 @@ function ChatConversationPanel({
       );
 
       await session.applyStopDocSnapshot();
-      const hydratedSend = await hydrateFromServerConversation();
+      // 挂起结束：保留本地 awaiting 卡，不 hydrate 替换（server 消息无 review_id/awaiting 态）。
+      const hydratedSend = session.getSuspendedAwaitingUser?.()
+        ? false
+        : await hydrateFromServerConversation();
       if (!hydratedSend && (session.getStreamDone() || session.getFinalText().trim())) {
         setMessages((prev) => [
           ...prev,

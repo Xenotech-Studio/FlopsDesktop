@@ -34,6 +34,7 @@ export function createAssistantChatStreamSession({
 }) {
   let finalText = "";
   let streamDone = false;
+  let suspendedAwaitingUser = false;
   let localAssistantBlocks = [];
   let saveDocDebounceTimer = null;
   let stopDocSavePromise = null;
@@ -440,6 +441,11 @@ export function createAssistantChatStreamSession({
     if (eventPayload.type === "cowriter_layout") {
       onCowriterLayout?.(eventPayload);
     }
+    if (eventPayload.type === "suspended_awaiting_user") {
+      // 本轮挂起等用户确认/回答：算流结束(done:true)，但标记挂起，让 panel 跳过 hydrate 替换，
+      // 保留 awaiting 卡（review_id/awaiting 态在本地 blocks 里，server 消息里没有）。
+      suspendedAwaitingUser = true;
+    }
     if (eventPayload.done === true) {
       streamDone = true;
     }
@@ -465,6 +471,7 @@ export function createAssistantChatStreamSession({
         .join("");
     },
     getStreamDone: () => streamDone,
+    getSuspendedAwaitingUser: () => suspendedAwaitingUser,
     getFinalText: () => finalText,
     getLocalAssistantBlocks: () => localAssistantBlocks,
   };
