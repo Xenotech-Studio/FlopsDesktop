@@ -3,6 +3,7 @@ import { formatAgentDisplayLabel } from "../utils/agentDisplay.js";
 import ChatConversationPanel from "./ChatConversationPanel.jsx";
 import ConversationHeaderMenu from "./ConversationHeaderMenu.jsx";
 import ConversationDiagModal from "./ConversationDiagModal.jsx";
+import { BranchConfirmModal } from "../flops-chat-ui/index.js";
 
 export default function ChatTab({
   session,
@@ -62,10 +63,40 @@ export default function ChatTab({
   const [conversationInfoModalId, setConversationInfoModalId] = useState("");
   /** ⋯ 菜单的"复制诊断资料"二级弹框 */
   const [diagModalOpen, setDiagModalOpen] = useState(false);
+  /** 续聊（fork 对话）二次确认弹窗：避免在 ⋯ 菜单误点。确认后才真正 fork。 */
+  const [branchConfirmOpen, setBranchConfirmOpen] = useState(false);
+  const [branchForking, setBranchForking] = useState(false);
 
-  /** 当前激活的对话对象（驱动 header ⋯ 菜单 + 诊断弹框）。 */
+  /** 当前激活的对话对象（驱动 header ⋯ 菜单 + 诊断弹框 + 续聊）。 */
   const activeConversation =
     conversationList.find((c) => c.id === conversationId) || null;
+
+  const handleContinueConversation = useCallback(async () => {
+    if (!activeConversation || branchForking) return;
+    if (!coreApi || typeof coreApi.continueConversation !== "function") {
+      if (typeof onPanelError === "function") onPanelError("当前版本不支持续聊");
+      return;
+    }
+    setBranchForking(true);
+    try {
+      const res = await coreApi.continueConversation({
+        conversation_id: activeConversation.id,
+        src_title: String(activeConversation.title || "").trim(),
+      });
+      const newConv = res?.conversation;
+      const newId = String(newConv?.id || "").trim();
+      if (newId) {
+        setBranchConfirmOpen(false);
+        openOrSelectConversation(newId, { title: newConv.title, updated_at: newConv.updated_at });
+      } else {
+        if (typeof onPanelError === "function") onPanelError("续聊失败：未返回新对话");
+      }
+    } catch (e) {
+      if (typeof onPanelError === "function") onPanelError(`续聊失败：${e?.message || e}`);
+    } finally {
+      setBranchForking(false);
+    }
+  }, [activeConversation, branchForking, coreApi, onPanelError, openOrSelectConversation]);
 
   const hasKUser = (() => {
     try {
@@ -286,6 +317,7 @@ export default function ChatTab({
               hasKUser={hasKUser}
               onOpenInfo={() => setConversationInfoModalId(activeConversation.id)}
               onOpenDiag={() => setDiagModalOpen(true)}
+              onContinue={() => setBranchConfirmOpen(true)}
             />
           ) : null}
         </div>
@@ -568,6 +600,19 @@ export default function ChatTab({
         onClose={() => setDiagModalOpen(false)}
         conversation={activeConversation}
         userId={session?.user_id || ""}
+      />
+      <BranchConfirmModal
+        open={branchConfirmOpen}
+        title={activeConversation?.title || ""}
+        messageCount={
+          typeof activeConversation?.message_count === "number"
+            ? activeConversation.message_count
+            : null
+        }
+        onCancel={() => {
+          if (!branchForking) setBranchConfirmOpen(false);
+        }}
+        onConfirm={handleContinueConversation}
       />
     </div>
   );

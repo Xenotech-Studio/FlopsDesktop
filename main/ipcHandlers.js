@@ -387,6 +387,12 @@ function registerIpcHandlers(opts) {
       body: JSON.stringify(payload || {}),
     }),
   );
+  ipcMain.handle("core:chat:continueConversation", async (_event, payload) =>
+    requestRuntimeWithAutoStart("/core/chat/continue", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+  );
 
   ipcMain.handle("core:chat:send", async (_event, payload) =>
     requestRuntimeWithAutoStart("/core/chat/send", {
@@ -402,6 +408,12 @@ function registerIpcHandlers(opts) {
   );
   ipcMain.handle("core:chat:safetyDecision", async (_event, payload) =>
     requestRuntimeWithAutoStart("/core/chat/safety/decision", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+  );
+  ipcMain.handle("core:chat:askAnswer", async (_event, payload) =>
+    requestRuntimeWithAutoStart("/core/chat/ask/answer", {
       method: "POST",
       body: JSON.stringify(payload || {}),
     }),

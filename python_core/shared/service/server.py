@@ -371,6 +371,9 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                 if path == "/core/chat/start":
                     _json_response(self, 200, service.start_conversation(payload))
                     return
+                if path == "/core/chat/continue":
+                    _json_response(self, 200, service.continue_conversation(payload))
+                    return
                 if path == "/core/chat/send":
                     _json_response(self, 200, service.send_chat(payload))
                     return
@@ -379,6 +382,9 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                     return
                 if path == "/core/chat/safety/decision":
                     _json_response(self, 200, service.submit_sensitive_review_decision(payload))
+                    return
+                if path == "/core/chat/ask/answer":
+                    _json_response(self, 200, service.submit_ask_answer(payload))
                     return
                 if path == "/core/models/select":
                     _json_response(self, 200, service.set_model_config(payload))

@@ -78,9 +78,13 @@ contextBridge.exposeInMainWorld("flopsCore", {
   /** FlowDoc 工具卡片：经 Core 向远端 Flops 查询文档显示名 */
   flowdocTreeItem: (payload) => ipcRenderer.invoke("core:flowdoc:treeItem", payload),
   startConversation: (payload) => ipcRenderer.invoke("core:chat:startConversation", payload),
+  /** 从已存在对话整段 fork 出新对话（续聊）；加密 K_parent/K_child 全在 core 处理 */
+  continueConversation: (payload) => ipcRenderer.invoke("core:chat:continueConversation", payload),
   sendMessage: (payload) => ipcRenderer.invoke("core:chat:send", payload),
   cancelMessage: (payload) => ipcRenderer.invoke("core:chat:cancel", payload),
   submitSafetyDecision: (payload) => ipcRenderer.invoke("core:chat:safetyDecision", payload),
+  /** ask_user_question 答案回传（加密对话续起所需 k_conv_wire 由 core 现场附） */
+  submitAskAnswer: (payload) => ipcRenderer.invoke("core:chat:askAnswer", payload),
   getModelConfig: () => ipcRenderer.invoke("core:model:getConfig"),
   setModel: (payload) => ipcRenderer.invoke("core:model:set", payload),
   setModelAllowlist: (payload) => ipcRenderer.invoke("core:model:setAllowlist", payload),

@@ -1303,6 +1303,95 @@ class RuntimeService:
                     pass
         return {"ok": True, "conversation": created}
 
+    def continue_conversation(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """从已存在对话整段 fork 出新对话（续聊）。加密路径全在本机做密钥派生/包装（明文与密钥不出本机）：
+        K_parent（缓存或从源 conv 的 k_conv_blob 派生）+ 现场生成 K_child；server 解 wire 后把消息密文
+        从 K_parent 重加密到 K_child 落库。明文路径仅发 new_title。与 FlopsWeb handleContinueConversation 同契约。"""
+        session = self._load_session_or_raise()
+        payload = payload or {}
+        src_id = str(payload.get("conversation_id") or "").strip()
+        if not src_id:
+            raise RuntimeErrorResponse(400, "conversation_id is required")
+        src_title = (str(payload.get("src_title") or "").strip()) or "新对话"
+        new_title = f"{src_title}（续）"
+
+        # 取源对话以判定是否加密 + 拿 k_conv_blob（K_parent 兜底派生用）
+        src_conv = self.client_remote.get_conversation(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            conversation_id=src_id,
+            messages_limit=1,
+        )
+        encrypted = bool(isinstance(src_conv, dict) and src_conv.get("encrypted"))
+
+        body: Dict[str, Any] = {}
+        k_child_bytes: Optional[bytes] = None
+        if encrypted:
+            if not session.k_user_base64:
+                raise RuntimeErrorResponse(400, "本机无 K_user（未登录或未 materialize），无法续聊加密对话")
+            try:
+                import base64 as _b64, json as _json, secrets as _secrets
+                from ...client.srp_client import (
+                    _aes_gcm_encrypt,
+                    derive_kconv_from_blob,
+                    get_cached_kconv,
+                    set_cached_kconv,
+                    fetch_transport_pubkey,
+                    wrap_kconv_for_wire,
+                )
+                k_user_bytes = _b64.b64decode(session.k_user_base64)
+                # K_parent：缓存优先，否则从源 conv 的 k_conv_blob 派生
+                k_parent = get_cached_kconv(src_id)
+                if not k_parent:
+                    blob = src_conv.get("k_conv_blob") if isinstance(src_conv, dict) else None
+                    if not blob:
+                        raise RuntimeErrorResponse(400, "加密对话续聊失败：本机缺 K_conv 且源对话无 k_conv_blob")
+                    k_parent = derive_kconv_from_blob(blob, k_user_bytes)
+                    set_cached_kconv(src_id, k_parent)
+                # 现场生成 K_child + 其 blob
+                k_child_bytes = _secrets.token_bytes(32)
+                k_child_blob = _b64.b64encode(_aes_gcm_encrypt(k_child_bytes, k_user_bytes)).decode("ascii")
+                pem = fetch_transport_pubkey(session.server_base_url, session.device_id)
+                body["k_parent_wire"] = wrap_kconv_for_wire(k_parent, pem)
+                body["k_child_wire"] = wrap_kconv_for_wire(k_child_bytes, pem)
+                body["k_child_blob"] = k_child_blob
+                # wrapParentKConv = b64(AES-GCM(K_parent, K_child))；title = b64(AES-GCM(utf8(json.dumps(title)), K_child))
+                body["wrapped_parent_kconv"] = _b64.b64encode(_aes_gcm_encrypt(k_parent, k_child_bytes)).decode("ascii")
+                body["new_title_ciphertext"] = _b64.b64encode(
+                    _aes_gcm_encrypt(_json.dumps(new_title).encode("utf-8"), k_child_bytes)
+                ).decode("ascii")
+                try:
+                    body["source_title_ciphertext"] = _b64.b64encode(
+                        _aes_gcm_encrypt(_json.dumps(src_title).encode("utf-8"), k_child_bytes)
+                    ).decode("ascii")
+                except Exception:
+                    pass  # 缺这个字段 UI 退化为占位，不影响 fork
+            except RuntimeErrorResponse:
+                raise
+            except Exception as e:
+                raise RuntimeErrorResponse(500, f"加密对话续聊密钥处理失败: {e}")
+        else:
+            body["new_title"] = new_title
+
+        created = self.client_remote.continue_conversation(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            conversation_id=src_id,
+            body=body,
+        )
+        # 加密 child：K_child 立刻缓存，跳转后无需重派
+        if encrypted and k_child_bytes is not None and isinstance(created, dict):
+            new_id = str(created.get("id") or "").strip()
+            if new_id:
+                try:
+                    from ...client.srp_client import set_cached_kconv
+                    set_cached_kconv(new_id, k_child_bytes)
+                except Exception:
+                    pass
+        return {"ok": True, "conversation": created}
+
     def list_conversations(self) -> Dict[str, Any]:
         session = self._load_session_or_raise()
         conversations = self.client_remote.get_conversations(
@@ -2079,6 +2168,32 @@ class RuntimeService:
             device_id=session.device_id,
             review_id=review_id,
             decision=decision,
+        )
+
+    def submit_ask_answer(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """ask_user_question 答案回传：写后端解阻塞当前挂起等待的本轮 run。加密对话续起需 k_conv_wire——
+        本机取该对话缓存的 K_conv，由 remote 用 transport.pub 现场包成 wire（与 safety/decision 同款）；
+        明文对话取不到 K_conv 则不带 wire，行为不变。"""
+        session = self._load_session_or_raise()
+        conversation_id = str(payload.get("conversation_id") or "").strip()
+        if not conversation_id:
+            raise RuntimeErrorResponse(400, "conversation_id is required")
+        answers = payload.get("answers")
+        if not isinstance(answers, list) or not answers:
+            raise RuntimeErrorResponse(400, "answers must be a non-empty list")
+        k_conv_bytes = None
+        try:
+            from ...client.srp_client import get_cached_kconv
+            k_conv_bytes = get_cached_kconv(conversation_id)
+        except Exception:
+            k_conv_bytes = None
+        return self.client_remote.submit_ask_answer(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            conversation_id=conversation_id,
+            device_id=session.device_id,
+            answers=answers,
+            k_conv_bytes=k_conv_bytes,
         )
 
     def get_executor_config(self) -> Dict[str, Any]:

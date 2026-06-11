@@ -172,6 +172,20 @@ class ClientRemote:
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
+    def continue_conversation(
+        self, *, base_url: str, access_token: str, device_id: str, conversation_id: str, body: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        # 从已存在对话整段 fork 出新对话（续聊）。加密对话 body 带 k_parent_wire/k_child_wire/
+        # k_child_blob/wrapped_parent_kconv/new_title_ciphertext(+source_title_ciphertext)；明文带 new_title。
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path=f"/api/conversations/{conversation_id}/continue",
+            token=access_token,
+            payload=dict(body or {}),
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
     def get_agent_ids(self, *, base_url: str, access_token: str, device_id: str) -> List[str]:
         r = request_json(
             method="GET",
@@ -653,6 +667,32 @@ class ClientRemote:
             method="POST",
             base_url=base_url,
             path=f"/api/conversations/{conversation_id}/safety/decision",
+            token=access_token,
+            payload=body,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def submit_ask_answer(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        conversation_id: str,
+        device_id: str,
+        answers: Any,
+        k_conv_bytes: Optional[bytes] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"answers": answers}
+        # 挂起/恢复：加密对话续起需 k_conv_wire——本机用 transport.pub 现场包 K_conv，明文/钥不出本机。
+        # 与 safety/decision 同款；明文对话无 K_conv 缓存则不带 wire。
+        if k_conv_bytes is not None:
+            from .srp_client import fetch_transport_pubkey, wrap_kconv_for_wire
+            pem = fetch_transport_pubkey(base_url, device_id)
+            body["k_conv_wire"] = wrap_kconv_for_wire(k_conv_bytes, pem)
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path=f"/api/conversations/{conversation_id}/ask/answer",
             token=access_token,
             payload=body,
             extra_headers={"X-Flops-Device-Id": device_id},
