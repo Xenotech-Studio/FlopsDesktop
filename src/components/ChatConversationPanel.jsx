@@ -2,7 +2,6 @@ import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, 
 import {
   mergeDocumentBlocks,
   UsageHoverTooltip,
-  USAGE_HINT_INLINE_ELLIPSIS_CLASS,
   resolveContextCompressDividerPlacement,
   RegenerateConfirmModal,
   FlowDocItemMetaProvider,
@@ -11,6 +10,7 @@ import {
 } from "../flops-chat-ui";
 import ChatConversationMessages from "./ChatConversationMessages.jsx";
 import ComposerContextRing from "./ComposerContextRing.jsx";
+import ComposerExecutorPill from "./ComposerExecutorPill.jsx";
 import AgentPicker from "./AgentPicker.jsx";
 import ModelPicker from "./ModelPicker.jsx";
 import ThinkingStrengthPicker from "./ThinkingStrengthPicker.jsx";
@@ -22,7 +22,6 @@ import {
 } from "../utils/messageTransform.js";
 import {
   formatUsageHoverDetail,
-  formatConversationUsageHeaderLine,
   formatContextComposerHoverDetail,
   getComposerContextRingPercent,
   getConversationContextCompressMessagePercent,
@@ -268,6 +267,12 @@ function ChatConversationPanel({
     }
     return m.size > 0 ? m : null;
   }, [conversationAttachments]);
+  /** 本对话涉及的执行端设备（server 返回的 conversation.mentioned_devices）：供 composer 执行端图标多设备显示 */
+  const [conversationMentionedDevices, setConversationMentionedDevices] = useState([]);
+  const conversationDeviceIds = useMemo(() => {
+    const list = Array.isArray(conversationMentionedDevices) ? conversationMentionedDevices : [];
+    return list.map((r) => String(r?.device_id || "").trim()).filter(Boolean);
+  }, [conversationMentionedDevices]);
   const [activeContextSummaryId, setActiveContextSummaryId] = useState(null);
   const [contextSummaries, setContextSummaries] = useState([]);
   const [contextProjectionL1, setContextProjectionL1] = useState(null);
@@ -308,6 +313,9 @@ function ChatConversationPanel({
   loadingRef.current = loading;
   const bootLoadingRef = useRef(bootLoading);
   bootLoadingRef.current = bootLoading;
+  /** 本次 boot 重跑是否由 inbox 实时触发：是则不截断已持久化消息（run2 是全新一轮，内容靠订阅回放追加，
+   *  此刻 task_event 可能还没落库，按 last user 截会误删已完成的 run1）。开机/刷新续同一轮仍需截断。 */
+  const inboxReloadRef = useRef(false);
   const [messageWindowMeta, setMessageWindowMeta] = useState(null);
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   /** 当前选中的思考强度（与 web Chat.jsx 一致）：null 视作默认（server 自动决策）。
@@ -1279,6 +1287,7 @@ function ChatConversationPanel({
         if (!conv) return false;
         applyMessageWindowFromApiPayload(setMessageWindowMeta, conv);
         setConversationAttachments(Array.isArray(conv.attachments) ? conv.attachments : []);
+        setConversationMentionedDevices(Array.isArray(conv.mentioned_devices) ? conv.mentioned_devices : []);
         const arid = conv?.active_chat_v2_run_id;
         serverActiveChatV2RunIdRef.current =
           typeof arid === "string" && arid.trim() ? arid.trim() : null;
@@ -1755,6 +1764,9 @@ function ChatConversationPanel({
 
   useEffect(() => {
     let cancelled = false;
+    // 顶部消费 inbox 重载标记(无论后续是否 early-return 都清掉,避免残留影响下次普通重载的截断)
+    const isInboxReload = inboxReloadRef.current;
+    inboxReloadRef.current = false;
     if (loadedRef.current) return () => {};
     if (!panelId || !coreApi || typeof coreApi.getConversation !== "function") return () => {};
     /* B1: 刚由本面板 send 创建的会话，messages 已带乐观 user + 进行中流式；server GET 会拿不到 user 还在 dedup 的瞬态，直接跳过 */
@@ -1786,6 +1798,7 @@ function ChatConversationPanel({
             const conv = res?.conversation;
             applyMessageWindowFromApiPayload(setMessageWindowMeta, conv);
             setConversationAttachments(Array.isArray(conv?.attachments) ? conv.attachments : []);
+            setConversationMentionedDevices(Array.isArray(conv?.mentioned_devices) ? conv.mentioned_devices : []);
             const aridBoot = conv?.active_chat_v2_run_id;
             serverActiveChatV2RunIdRef.current =
               typeof aridBoot === "string" && aridBoot.trim() ? aridBoot.trim() : null;
@@ -1805,7 +1818,11 @@ function ChatConversationPanel({
                 : null,
             );
             let localMessages = rawMessagesToLocal(rawMessages);
+            // inbox 实时重载:run 是全新一轮,内容靠订阅回放追加,持久化里没有它的部分,
+            // 且此刻 task_event 可能未落库 → 不截断,否则会按 last user 误删已完成的 run1。
+            // 开机打开/刷新续接同一轮(非 inbox)才截断,去掉旧的局部 assistant 让回放重建。
             if (
+              !isInboxReload &&
               typeof conv?.active_chat_v2_run_id === "string" &&
               conv.active_chat_v2_run_id.trim()
             ) {
@@ -1884,6 +1901,7 @@ function ChatConversationPanel({
       if (loadingRef.current || bootLoadingRef.current) return; // 本端正在流/加载 → 不打扰
       if (serverActiveChatV2RunIdRef.current) return; // 已知有 active run → resume effect 已接手
       if (v2ResumeInFlightRef.current) return;
+      inboxReloadRef.current = true; // 标记本次 boot 重跑为 inbox 触发 → 不截断 run1/task_event
       loadedRef.current = false;
       setInboxReloadNonce((n) => n + 1);
     };
@@ -3212,6 +3230,9 @@ function ChatConversationPanel({
                     <span className="composer-model-usage-row__spacer" aria-hidden />
                   )}
                   <div className="chat-composer-trailing-widgets">
+                    {panelId && conversationDeviceIds.length > 0 ? (
+                      <ComposerExecutorPill deviceIds={conversationDeviceIds} coreApi={coreApi} />
+                    ) : null}
                     {composerContextMeter ? (
                       <UsageHoverTooltip
                         content={composerContextMeter.hoverDetail}
@@ -3234,25 +3255,40 @@ function ChatConversationPanel({
                       </UsageHoverTooltip>
                     ) : null}
                     {showTokenUsageInChat && usageStats && panelId && !bootLoading ? (
-                      <div className="desktop-chat-usage-composer-footer">
-                        <UsageHoverTooltip
-                          className={USAGE_HINT_INLINE_ELLIPSIS_CLASS}
-                          content={formatUsageHoverDetail(usageStats, {
-                            currencyMode: usageCurrencyDisplay,
-                            modelPriceReference,
-                            selectedModelId: selectedModel,
-                            scope: "conversation",
-                          })}
-                          placement="above"
-                          align="end"
+                      <UsageHoverTooltip
+                        className="chat-composer-usage-icon-tooltip"
+                        content={formatUsageHoverDetail(usageStats, {
+                          currencyMode: usageCurrencyDisplay,
+                          modelPriceReference,
+                          selectedModelId: selectedModel,
+                          scope: "conversation",
+                        })}
+                        placement="above"
+                        align="end"
+                      >
+                        {/* 用量改为图标显示（参考移动端 stats-chart）；hover 出详情，与上下文环并排 */}
+                        <span
+                          className="chat-composer-usage-icon"
+                          role="img"
+                          aria-label="本对话用量"
                         >
-                          <span className="desktop-chat-usage-composer-footer-text">
-                            {formatConversationUsageHeaderLine(usageStats, {
-                              currencyMode: usageCurrencyDisplay,
-                            })}
-                          </span>
-                        </UsageHoverTooltip>
-                      </div>
+                          <svg
+                            width="14"
+                            height="14"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            aria-hidden="true"
+                          >
+                            <line x1="18" y1="20" x2="18" y2="10" />
+                            <line x1="12" y1="20" x2="12" y2="4" />
+                            <line x1="6" y1="20" x2="6" y2="14" />
+                          </svg>
+                        </span>
+                      </UsageHoverTooltip>
                     ) : null}
                   </div>
                 </div>

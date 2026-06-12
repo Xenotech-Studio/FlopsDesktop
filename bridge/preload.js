@@ -93,6 +93,8 @@ contextBridge.exposeInMainWorld("flopsCore", {
   getLayoutPreferences: () => ipcRenderer.invoke("core:user:layoutPreferencesGet"),
   setLayoutPreferences: (payload) => ipcRenderer.invoke("core:user:layoutPreferencesSet", payload),
   getExecutorConfig: () => ipcRenderer.invoke("core:executor:getConfig"),
+  /** 本地执行端后台任务列表（composer 执行端图标 hover 面板用） */
+  getExecutorBgTasks: (opts) => ipcRenderer.invoke("core:executor:bgTasks", opts),
   getExecutorSkillsShow: () => ipcRenderer.invoke("core:executor:skillsShow"),
   skillRegistryHot: (query) => ipcRenderer.invoke("core:skillRegistry:hot", query),
   skillRegistrySearch: (query) => ipcRenderer.invoke("core:skillRegistry:search", query),

@@ -134,6 +134,16 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                 if path == "/core/executor/config":
                     _json_response(self, 200, service.get_executor_config())
                     return
+                if path == "/core/executor/bg_tasks":
+                    qs = urllib.parse.parse_qs(parsed_url.query or "")
+                    running_only = (qs.get("running_only") or ["false"])[0].lower() in ("1", "true", "yes")
+                    device_id = (qs.get("device_id") or [""])[0]
+                    _json_response(
+                        self,
+                        200,
+                        service.get_device_bg_tasks({"device_id": device_id, "running_only": running_only}),
+                    )
+                    return
                 if path == "/core/executor/skills/show":
                     _json_response(self, 200, service.get_executor_workspace_skills_show())
                     return

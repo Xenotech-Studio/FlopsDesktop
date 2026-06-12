@@ -505,6 +505,14 @@ function registerIpcHandlers(opts) {
   );
 
   ipcMain.handle("core:executor:getConfig", async () => requestRuntimeWithAutoStart("/core/executor/config"));
+  ipcMain.handle("core:executor:bgTasks", async (_event, opts) => {
+    const params = new URLSearchParams();
+    const did = String((opts && opts.device_id) || "").trim();
+    if (did) params.set("device_id", did);
+    if (opts && opts.running_only) params.set("running_only", "true");
+    const qs = params.toString();
+    return requestRuntimeWithAutoStart(`/core/executor/bg_tasks${qs ? `?${qs}` : ""}`);
+  });
   ipcMain.handle("core:executor:skillsShow", async () =>
     requestRuntimeWithAutoStart("/core/executor/skills/show"),
   );

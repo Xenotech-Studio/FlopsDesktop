@@ -1792,10 +1792,6 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   flex-shrink: 0;
 }
 
-.chat-composer-chrome .chat-composer-trailing-widgets > .desktop-chat-usage-composer-footer {
-  margin-left: 0;
-}
-
 .chat-composer-wrap .usage-hover-tooltip-trigger.chat-composer-context-ring-tooltip {
   display: inline-flex;
   align-items: center;
@@ -1814,6 +1810,25 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   .usage-hover-tooltip-trigger.chat-composer-context-ring-tooltip.usage-hover-tooltip-trigger--clickable:focus-visible {
   outline: 2px solid #3b82f6;
   outline-offset: 2px;
+}
+
+/* 用量图标（参考移动端 stats-chart）：与上下文环并排，hover 出用量详情 tooltip */
+.chat-composer-wrap .usage-hover-tooltip-trigger.chat-composer-usage-icon-tooltip {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  line-height: 0;
+  flex-shrink: 0;
+}
+.chat-composer-usage-icon {
+  display: inline-flex;
+  align-items: center;
+  color: #9ca3af;
+  cursor: default;
+  transition: color 120ms ease;
+}
+.chat-composer-usage-icon:hover {
+  color: #525252;
 }
 
 .chat-composer-context-ring-pack {
@@ -1942,22 +1957,6 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   flex: 1;
   min-width: 0;
   min-height: 1px;
-}
-
-.desktop-chat-usage-composer-footer {
-  display: flex;
-  justify-content: flex-end;
-  flex-shrink: 0;
-  max-width: min(52%, 360px);
-  padding: 0;
-  box-sizing: border-box;
-}
-
-.desktop-chat-usage-composer-footer-text {
-  font-size: 12px;
-  color: #737373;
-  cursor: default;
-  text-align: right;
 }
 
 .form-grid {
@@ -4387,7 +4386,9 @@ button.executor-core-id-btn:hover .executor-core-id--full {
   align-self: center;
   margin-top: -2px;
   margin-bottom: -4px;
-  padding-left: 20px;
+  /* 左右边距对称增大：右簇(用量图标/上下文环)不再贴右缘，与左侧 picker 簇离边距离一致 */
+  padding-left: 24px;
+  padding-right: 24px;
   box-sizing: border-box;
 }
 

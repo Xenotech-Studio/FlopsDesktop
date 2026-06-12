@@ -2200,6 +2200,22 @@ class RuntimeService:
         config = self.config_store.load()
         return {"ok": True, "config": config}
 
+    def get_device_bg_tasks(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """某台执行端设备的后台任务（server 中转）。供 composer 执行端图标 hover 面板用，
+        可查本对话涉及的任意设备（含本机），与 FlopsWeb 多设备一致。"""
+        session = self._load_session_or_raise()
+        target = str((payload or {}).get("device_id") or "").strip()
+        if not target:
+            raise RuntimeErrorResponse(400, "device_id is required")
+        running_only = bool((payload or {}).get("running_only"))
+        return self.client_remote.get_device_bg_tasks(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            target_device_id=target,
+            running_only=running_only,
+        )
+
     def set_executor_config(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         current = self.config_store.load()
         next_config: Dict[str, Any] = dict(current)

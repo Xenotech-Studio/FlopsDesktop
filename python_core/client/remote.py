@@ -735,6 +735,20 @@ class ClientRemote:
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
+    def get_device_bg_tasks(
+        self, *, base_url: str, access_token: str, device_id: str, target_device_id: str, running_only: bool = False
+    ) -> Dict[str, Any]:
+        """某台执行端设备的后台任务（server 中转到该设备）。与 FlopsWeb
+        /api/local_executor/{deviceId}/bg_tasks 同源；可查本对话涉及的任意设备(含本机)。"""
+        return request_json(
+            method="GET",
+            base_url=base_url,
+            path=f"/api/local_executor/{target_device_id}/bg_tasks",
+            token=access_token,
+            query={"running_only": "true"} if running_only else None,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
     def get_usage_summary(self, *, base_url: str, access_token: str, device_id: str, days: int) -> Dict[str, Any]:
         return request_json(
             method="GET",
