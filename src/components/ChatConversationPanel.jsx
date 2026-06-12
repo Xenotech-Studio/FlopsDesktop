@@ -7,8 +7,6 @@ import {
   RegenerateConfirmModal,
   FlowDocItemMetaProvider,
   ChatScrollRootContext,
-  getCachedKConv,
-  wrapKConvForWire,
   ConversationAttachmentsContext,
 } from "../flops-chat-ui";
 import ChatConversationMessages from "./ChatConversationMessages.jsx";
@@ -1570,9 +1568,12 @@ function ChatConversationPanel({
   );
 
   /**
-   * ask_user_question 点选：共享卡片派发 flopsAskUserAnswer(detail.answers) → POST /ask/answer。
-   * 与 FlopsWeb Chat.jsx 一致：写后端解阻塞当前正阻塞等待的本轮 run，答案作为该工具返回值回到主 agent，
-   * 同一轮续跑（不结束本轮）。desktop renderer 直连 server（与附件上传 /api/file_to_url 同模式）。
+   * ask_user_question 点选：共享卡片(UI 层)只派发抽象意图 flopsAskUserAnswer(detail.answers)，
+   * 不关心传输；协议层各端各管各的——
+   *   - desktop：走 coreApi（renderer→core→server），由 core 取本机缓存的 K_conv 现场附 k_conv_wire
+   *     （与 submitSafetyDecision 同款）。desktop 的 K_conv 在 core 手里，renderer 不直连 flops server。
+   *   - web：在 Chat.jsx 里 renderer 直连 server（同源后端 + renderer 端 K_conv 缓存），不经过本路径。
+   * 写后端解阻塞当前挂起等待的本轮 run，答案作为该工具返回值回到主 agent，同一轮续跑（不结束本轮）。
    */
   useEffect(() => {
     const onAnswer = async (e) => {
@@ -1580,46 +1581,19 @@ function ChatConversationPanel({
       if (!Array.isArray(answers) || !answers.length) return;
       const cid = String(panelId || "").trim();
       if (!cid) return;
+      if (!coreApi || typeof coreApi.submitAskAnswer !== "function") {
+        console.error("[ask/answer] coreApi.submitAskAnswer 不可用");
+        return;
+      }
       try {
-        const base = String(getServerBaseUrl() || "").replace(/\/$/, "");
-        // 挂起/恢复：加密对话重发 k_conv_wire，供服务端续起 run 解密续跑（零知识）。
-        // renderer 有 K_conv 缓存(解密入站时填充)，transport.pub 直接 GET（公开端点，无需鉴权）。
-        const askBody = { answers };
-        const kc = getCachedKConv(cid);
-        if (kc) {
-          try {
-            const pubRes = await fetch(`${base}/api/transport/pubkey`);
-            const pubData = await pubRes.json();
-            if (pubData?.pubkey_pem) askBody.k_conv_wire = wrapKConvForWire(kc, pubData.pubkey_pem);
-          } catch (we) {
-            console.warn("[ask/answer] wrap K_conv failed:", we?.message || we);
-          }
-        }
-        const res = await fetch(
-          `${base}/api/conversations/${encodeURIComponent(cid)}/ask/answer`,
-          {
-            method: "POST",
-            headers: { ...getAuthHeaders(), "Content-Type": "application/json" },
-            body: JSON.stringify(askBody),
-          },
-        );
-        if (!res.ok) {
-          let detail = res.statusText;
-          try {
-            const j = await res.json();
-            if (j?.detail) detail = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail);
-          } catch (_) {
-            /* ignore */
-          }
-          console.error("[ask/answer]", detail || `HTTP ${res.status}`);
-        }
+        await coreApi.submitAskAnswer({ conversation_id: cid, answers });
       } catch (err) {
-        console.error("[ask/answer]", err);
+        console.error("[ask/answer]", err?.message || String(err));
       }
     };
     window.addEventListener("flopsAskUserAnswer", onAnswer);
     return () => window.removeEventListener("flopsAskUserAnswer", onAnswer);
-  }, [panelId, getAuthHeaders, getServerBaseUrl]);
+  }, [panelId, coreApi]);
 
   const handlePickSelectionAsChatRef = useCallback(
     (payload) => {
