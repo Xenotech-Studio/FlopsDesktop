@@ -591,6 +591,43 @@ class ClientRemote:
         except urllib.error.URLError as exc:
             raise RuntimeErrorResponse(502, f"Cannot connect to remote server: {exc}") from exc
 
+    def iter_inbox_events(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        device_id: str,
+        timeout: int = 900,
+    ) -> Generator[Dict[str, Any], None, None]:
+        """常驻 inbox SSE：GET /api/conversations/inbox/stream，推送 inbox_snapshot(running/unread) +
+        conversation_run / conversation_unread / sidebar_refresh（与 FlopsWeb 侧栏 inbox 同源）。
+        只是会话级元数据（哪些会话在跑 / 未读 / 结构变化），不含消息明文，无需 K_conv 解密。"""
+        url = base_url.rstrip("/") + "/api/conversations/inbox/stream"
+        req = urllib.request.Request(
+            url=url,
+            headers={
+                "Accept": "text/event-stream",
+                "Authorization": f"Bearer {access_token}",
+                "X-Flops-Device-Id": device_id,
+            },
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                for raw in response:
+                    line = raw.decode("utf-8", errors="ignore").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    parsed = parse_json_line(line[5:].strip())
+                    if parsed is None:
+                        continue
+                    yield parsed
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8") if exc.fp else ""
+            raise RuntimeErrorResponse(exc.code, detail or "inbox stream failed") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeErrorResponse(502, f"Cannot connect to remote server: {exc}") from exc
+
     def send_chat(
         self,
         *,

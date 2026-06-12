@@ -296,11 +296,18 @@ function ChatConversationPanel({
   const [submittingSafetyReviewId, setSubmittingSafetyReviewId] = useState("");
   const [bootLoading, setBootLoading] = useState(false);
   const [conversationDeleted, setConversationDeleted] = useState(false);
+  /** inbox 实时触发重载：别端发消息/后台任务在本会话起 run 时 bump，让 boot 加载 effect 重跑(重拉新消息+订阅) */
+  const [inboxReloadNonce, setInboxReloadNonce] = useState(0);
   /** 服务端仍有进行中的 chat_v2 run 时，由 getConversation 填入，用于 subscribe_only 恢复 */
   const [v2ResumeRunId, setV2ResumeRunId] = useState(null);
   /** 同时仅允许一条用户消息处于编辑态：afterUserIndex，null 表示无 */
   const [editingUserAfterIndex, setEditingUserAfterIndex] = useState(null);
   const v2ResumeInFlightRef = useRef(false);
+  /** loading/bootLoading 的 ref 镜像：供 inbox 异步回调读最新值，避免 stale closure */
+  const loadingRef = useRef(loading);
+  loadingRef.current = loading;
+  const bootLoadingRef = useRef(bootLoading);
+  bootLoadingRef.current = bootLoading;
   const [messageWindowMeta, setMessageWindowMeta] = useState(null);
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   /** 当前选中的思考强度（与 web Chat.jsx 一致）：null 视作默认（server 自动决策）。
@@ -1862,7 +1869,27 @@ function ChatConversationPanel({
     return () => {
       cancelled = true;
     };
-  }, [panelId, coreApi, onConversationMetaUpdate, onError, applyCowriterLayoutFromServerPayload]);
+  }, [panelId, coreApi, onConversationMetaUpdate, onError, applyCowriterLayoutFromServerPayload, inboxReloadNonce]);
+
+  /**
+   * inbox 实时:别端发消息 / 后台任务在本会话起了 run（index.js 的常驻 inbox 流派发 flopsInboxConversationRun）。
+   * 若是当前打开的这个会话、本端没在流式/加载、且尚不知有 active run → 重置 loadedRef + bump nonce，
+   * 让上面的 boot 加载 effect 重跑：重拉别端新消息 + active_chat_v2_run_id，再由 v2ResumeRunId 订阅实时回放。
+   * 复用已测试的 boot 路径,避免手搓部分重取导致消息/截断错位。
+   */
+  useEffect(() => {
+    const onInboxRun = (e) => {
+      const cid = String(e?.detail?.conversationId || "").trim();
+      if (!e?.detail?.running || !cid || cid !== panelId) return;
+      if (loadingRef.current || bootLoadingRef.current) return; // 本端正在流/加载 → 不打扰
+      if (serverActiveChatV2RunIdRef.current) return; // 已知有 active run → resume effect 已接手
+      if (v2ResumeInFlightRef.current) return;
+      loadedRef.current = false;
+      setInboxReloadNonce((n) => n + 1);
+    };
+    window.addEventListener("flopsInboxConversationRun", onInboxRun);
+    return () => window.removeEventListener("flopsInboxConversationRun", onInboxRun);
+  }, [panelId]);
 
   useEffect(() => {
     if (!v2ResumeRunId || !panelId || !coreApi?.runtimeBaseUrl || conversationDeleted || bootLoading) return;

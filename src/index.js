@@ -14,6 +14,7 @@ import WelcomeDialog from "./components/WelcomeDialog.jsx";
 import EncryptionReloginOverlay from "./components/EncryptionReloginOverlay.jsx";
 import SettingsTab from "./components/SettingsTab.jsx";
 import ChatTab from "./components/ChatTab.jsx";
+import { runInboxStreamLoop } from "./lib/streamInbox.js";
 import "./app.css";
 import "./flops-chat-ui/chat-ui.css";
 import "./cowriter-desktop.css";
@@ -715,6 +716,47 @@ function App() {
       /* ignore */
     }
   }, [conversationId]);
+
+  /**
+   * 常驻 inbox 实时流(经本地 core,与 FlopsWeb 侧栏 inbox 同源):
+   * 别端发消息 / 后台任务在某会话起 run / 未读 / 结构变化时实时感知。
+   * - conversation_run(running) → 派发 flopsInboxConversationRun,让打开着该会话的面板重拉+订阅实时回放;
+   * - sidebar_refresh / conversation_unread → 刷新历史列表(派发 conversation-updated)。
+   * desktop 范式:renderer 不直连 flops server,统一走 core(coreApi.runtimeBaseUrl)。
+   */
+  useEffect(() => {
+    if (!session || !coreApi || !coreApi.runtimeBaseUrl) return undefined;
+    const onInbox = (ev) => {
+      if (!ev || typeof ev !== "object") return;
+      if (ev.type === "conversation_run" && ev.conversation_id != null) {
+        const id = String(ev.conversation_id).trim();
+        if (!id) return;
+        try {
+          window.dispatchEvent(
+            new CustomEvent("flopsInboxConversationRun", {
+              detail: { conversationId: id, running: !!ev.running },
+            }),
+          );
+        } catch {
+          /* ignore */
+        }
+      } else if (ev.type === "conversation_unread" || ev.type === "sidebar_refresh") {
+        try {
+          window.dispatchEvent(new Event("conversation-updated"));
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+    const stop = runInboxStreamLoop(coreApi.runtimeBaseUrl, onInbox);
+    return () => {
+      try {
+        stop();
+      } catch {
+        /* ignore */
+      }
+    };
+  }, [session, coreApi]);
 
   function selectConversation(id) {
     if (!id) return;

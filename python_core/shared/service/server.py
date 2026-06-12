@@ -341,6 +341,48 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                             pass
 
                     return
+                if path == "/core/chat/inbox/stream":
+                    # 常驻 inbox SSE：代理 flops /api/conversations/inbox/stream，UI 实时感知
+                    # 别端发消息 / 后台任务起 run / 未读 / 结构变化。无 body；SSE 范式同 /core/chat/stream。
+                    inbox_iter = service.prepare_inbox_stream()
+                    self.close_connection = True
+                    self.send_response(200)
+                    _set_cors_headers(self)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    try:
+                        for event in inbox_iter:
+                            try:
+                                self.wfile.write(
+                                    f"data: {json.dumps(event, ensure_ascii=True)}\n\n".encode("utf-8")
+                                )
+                                self.wfile.flush()
+                            except (BrokenPipeError, ConnectionResetError):
+                                return
+                    except RuntimeErrorResponse as exc:
+                        try:
+                            self.wfile.write(
+                                f"data: {json.dumps({'error': str(exc.detail), 'done': True}, ensure_ascii=True)}\n\n".encode("utf-8")
+                            )
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError):
+                            return
+                    except Exception as exc:  # pragma: no cover
+                        try:
+                            self.wfile.write(
+                                f"data: {json.dumps({'error': str(exc), 'done': True}, ensure_ascii=True)}\n\n".encode("utf-8")
+                            )
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError):
+                            return
+                    finally:
+                        try:
+                            inbox_iter.close()
+                        except Exception:
+                            pass
+                    return
                 if path == "/core/auth/login":
                     _json_response(self, 200, service.login(payload))
                     return

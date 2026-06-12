@@ -4442,6 +4442,16 @@ class RuntimeService:
             # 失败退化为不发 k_agent_wire（server 会 400，但比崩进程好定位）
             return None
 
+    def prepare_inbox_stream(self) -> Generator[Dict[str, Any], None, None]:
+        """常驻 inbox SSE：代理 flops /api/conversations/inbox/stream，供 UI 实时感知
+        别端发消息 / 后台任务起 run / 未读 / 结构变化（与 FlopsWeb 侧栏 inbox 同源）。"""
+        session = self._load_session_or_raise()
+        return self.client_remote.iter_inbox_events(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+        )
+
     def prepare_chat_stream(
         self, payload: Dict[str, Any]
     ) -> Tuple[Session, str, Generator[Dict[str, Any], None, None]]:
