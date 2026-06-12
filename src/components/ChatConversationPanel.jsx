@@ -1957,15 +1957,14 @@ function ChatConversationPanel({
         onCowriterLayout: (ev) => applyCowriterLayoutFromServerPayload(ev),
       });
       try {
-        await withTimeout(
-          streamChatV2SubscribeLoop(
-            coreApi.runtimeBaseUrl,
-            { conversation_id: panelId, run_id: v2ResumeRunId },
-            session.onEvent,
-            ac.signal,
-          ),
-          900000,
-          "响应超时：恢复流已结束，请重试。",
+        // 恢复流(subscribe_only)是被动订阅一个可能早已结束/孤立的 run，没有「请求—响应」语义。
+        // 不加人为超时：到点抛错只会给用户弹一个无法消除的红气泡(web 端从不显示此类)。
+        // 流自然结束 / 重连耗尽时由 streamChatV2SubscribeLoop 内部正常返回或抛出，统一在 catch 静默兜底。
+        await streamChatV2SubscribeLoop(
+          coreApi.runtimeBaseUrl,
+          { conversation_id: panelId, run_id: v2ResumeRunId },
+          session.onEvent,
+          ac.signal,
         );
         if (cancelled) return;
         await session.applyStopDocSnapshot();
@@ -1987,8 +1986,10 @@ function ChatConversationPanel({
           ]);
         }
       } catch (e) {
+        // 恢复流失败(超时/重连耗尽/run 已结束)不是用户需要看到的事件，对齐 web：仅记日志，
+        // 不弹错误气泡；finally 会从 server 重新 hydrate canonical 会话，UI 自然回到静态正确态。
         if (!cancelled && e?.name !== "AbortError") {
-          onError?.(e.message || String(e));
+          console.error("恢复 chat_v2 流结束/失败（已静默兜底）:", e);
         }
       } finally {
         v2ResumeInFlightRef.current = false;
