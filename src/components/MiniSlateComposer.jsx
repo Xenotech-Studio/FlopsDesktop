@@ -238,6 +238,36 @@ function removeRefByKey(editor, key) {
   }
 }
 
+function replaceDictationRange(editor, anchor, text, pending) {
+  const start = anchor.startRef.current;
+  const end = anchor.endRef.current;
+  if (!start || !end) return;
+  Editor.withoutNormalizing(editor, () => {
+    const range = { anchor: start, focus: end };
+    Transforms.select(editor, range);
+    if (Range.isExpanded(range)) Transforms.delete(editor);
+    if (text) {
+      Transforms.insertNodes(editor, pending ? { text, asrPending: true } : { text });
+    }
+    anchor.endRef.unref();
+    const sel = editor.selection;
+    const newEnd = sel ? Range.end(sel) : anchor.startRef.current;
+    anchor.endRef = Editor.pointRef(editor, newEnd, { affinity: "forward" });
+  });
+}
+
+function releaseDictationAnchor(anchorRef) {
+  const a = anchorRef.current;
+  if (!a) return;
+  try {
+    a.startRef.unref();
+    a.endRef.unref();
+  } catch {
+    /* 已释放 */
+  }
+  anchorRef.current = null;
+}
+
 function replaceEditorChildren(editor, paragraphNodes) {
   const frag =
     Array.isArray(paragraphNodes) && paragraphNodes.length > 0
@@ -345,7 +375,14 @@ function renderElement(props) {
   }
 }
 
-function renderLeaf({ attributes, children }) {
+function renderLeaf({ attributes, children, leaf }) {
+  if (leaf.asrPending) {
+    return (
+      <span {...attributes} style={{ opacity: 0.5 }}>
+        {children}
+      </span>
+    );
+  }
   return <span {...attributes}>{children}</span>;
 }
 
@@ -367,6 +404,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
   const editableContainerRef = useRef(null);
   const imeComposingRef = useRef(false);
   const [initialValue] = useState(() => EMPTY_VALUE);
+  const dictationAnchorRef = useRef(null);
 
   const reportChange = useCallback(() => {
     if (typeof onChange !== "function") return;
@@ -422,6 +460,36 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       },
       clearSkillPill: () => {
         clearSkillPill(editor);
+        reportChange();
+      },
+      dictationBegin: () => {
+        try { ReactEditor.focus(editor); } catch { /* ignore */ }
+        if (!editor.selection) {
+          Transforms.select(editor, Editor.end(editor, []));
+        } else if (Range.isExpanded(editor.selection)) {
+          Transforms.collapse(editor, { edge: "end" });
+        }
+        releaseDictationAnchor(dictationAnchorRef);
+        const pt = Range.start(editor.selection);
+        dictationAnchorRef.current = {
+          startRef: Editor.pointRef(editor, pt, { affinity: "backward" }),
+          endRef: Editor.pointRef(editor, pt, { affinity: "forward" }),
+        };
+      },
+      dictationUpdate: (text) => {
+        if (!dictationAnchorRef.current) return;
+        replaceDictationRange(editor, dictationAnchorRef.current, String(text || ""), true);
+      },
+      dictationCommit: (text) => {
+        if (!dictationAnchorRef.current) return;
+        replaceDictationRange(editor, dictationAnchorRef.current, String(text || ""), false);
+        releaseDictationAnchor(dictationAnchorRef);
+        reportChange();
+      },
+      dictationCancel: () => {
+        if (!dictationAnchorRef.current) return;
+        replaceDictationRange(editor, dictationAnchorRef.current, "", false);
+        releaseDictationAnchor(dictationAnchorRef);
         reportChange();
       },
       hydrateWithUserMessageContent: (content, flopsRefs) => {

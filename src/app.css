@@ -4640,6 +4640,56 @@ button.executor-core-id-btn:hover .executor-core-id--full {
   box-shadow: none;
 }
 
+/* 发送键多态：麦克风 / 听写中 */
+.composer-pill > .send-button .mic-icon {
+  width: 17px;
+  height: 17px;
+  display: block;
+}
+
+.composer-pill > .send-button.is-dictation {
+  border-color: #dc2626;
+  background: #dc2626;
+  color: #ffffff;
+  animation: mic-recording-pulse 1.6s ease-in-out infinite;
+}
+
+.composer-pill > .send-button.is-dictation:hover:not(:disabled) {
+  border-color: #b91c1c;
+  background: #b91c1c;
+}
+
+.composer-pill > .send-button.is-finalizing {
+  animation: mic-recording-pulse 0.8s ease-in-out infinite;
+  opacity: 0.75;
+}
+
+@keyframes mic-recording-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, #dc2626 32%, transparent); }
+  50%       { box-shadow: 0 0 0 5px color-mix(in srgb, #dc2626 0%, transparent); }
+}
+
+/* 听写错误气泡 */
+.composer-pill {
+  position: relative;
+}
+
+.composer-dictation-error {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  right: 12px;
+  max-width: 320px;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: #b91c1c;
+  background: var(--color-bg-card, #fff);
+  border: 1px solid color-mix(in srgb, #dc2626 35%, transparent);
+  border-radius: 10px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12), 0 2px 8px rgba(0, 0, 0, 0.06);
+  z-index: 220;
+}
+
 .composer-pill--stacked {
   grid-template-rows: auto auto;
   row-gap: 0px;
