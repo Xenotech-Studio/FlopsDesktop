@@ -133,6 +133,9 @@ function App() {
    */
   const [welcomeAdoptedCid, setWelcomeAdoptedCid] = useState("");
   const [welcomeSlotInstance, setWelcomeSlotInstance] = useState(0);
+  /** 启动恢复中：session 就绪到读完持久化已打开对话之间为 true，期间不渲染欢迎槽位，
+   *  避免「先闪一下欢迎页(起头入场动画)再切到已恢复聊天」。恢复完置 false。 */
+  const [bootRestoring, setBootRestoring] = useState(true);
   /** 各已挂载 Panel 是否正在流式回答（tab 右侧 loading，关闭 tab 时随列表修剪） */
   const [panelStreamingById, setPanelStreamingById] = useState({});
   /** 历史对话下拉的完整列表（打开下拉时从服务端拉取） */
@@ -644,6 +647,74 @@ function App() {
       })
       .catch(() => {});
   }, [conversationList.length, coreApi]);
+
+  /**
+   * 启动恢复：session 就绪后，若上次有已打开对话则直接恢复成「多 tab」状态并选中上次活跃的那个，
+   * 而不是每次都回欢迎页。欢迎页 + 启动动画只在显式操作下出现（如 onQuickOpenNewChat →
+   * resetToWelcomeChatLayout：清空列表 + 清持久化 + 换 key 播动画）。无持久化对话时维持欢迎页。
+   */
+  useEffect(() => {
+    if (!session) return; // 未登录：登录页，欢迎槽位无意义，保持 bootRestoring 待登录后再判
+    if (hasMergedPersistedOpenRef.current) {
+      setBootRestoring(false);
+      return;
+    }
+    if (!coreApi || typeof coreApi.getOpenConversations !== "function") {
+      setBootRestoring(false);
+      return;
+    }
+    let cancelled = false;
+    coreApi
+      .getOpenConversations()
+      .then((stored) => {
+        if (cancelled) return;
+        if (Array.isArray(stored) && stored.length > 0) {
+          hasMergedPersistedOpenRef.current = true;
+          setConversationList((prev) => {
+            const ids = new Set(prev.map((c) => c.id));
+            const merged = [...prev];
+            for (const p of stored) {
+              if (p && p.id && !ids.has(p.id)) merged.push(p);
+            }
+            return merged;
+          });
+          // 选中上次活跃对话（localStorage）；不在恢复列表里则退回第一个。直接显示聊天而非欢迎页。
+          setConversationId((cur) => {
+            if (cur) return cur; // 已有选中（如刚登录流程已设）则不覆盖
+            let active = "";
+            try {
+              active = window.localStorage?.getItem("flopsActiveConversation") || "";
+            } catch {
+              active = "";
+            }
+            if (active && stored.some((p) => p && p.id === active)) return active;
+            return (stored[0] && stored[0].id) || "";
+          });
+        }
+        // 无持久化 → 不恢复，bootRestoring 解除后由欢迎槽位接管（空态欢迎页）
+        setBootRestoring(false);
+      })
+      .catch(() => {
+        if (!cancelled) setBootRestoring(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [session, coreApi]);
+
+  /**
+   * 持久化当前活跃对话 id（供下次启动恢复选中态）。仅在非空时写入——不在 conversationId 为 ""
+   * 时删除：启动初帧与登录流程都会短暂置空，若此时清掉会把上次的活跃 id 抹掉、导致恢复读不到。
+   * 强制进欢迎页的操作已清空持久化的已打开列表，恢复时读不到列表即回欢迎，残留的活跃 id 无害。
+   */
+  useEffect(() => {
+    if (!conversationId) return;
+    try {
+      window.localStorage?.setItem("flopsActiveConversation", conversationId);
+    } catch {
+      /* ignore */
+    }
+  }, [conversationId]);
 
   function selectConversation(id) {
     if (!id) return;
@@ -1810,6 +1881,7 @@ function App() {
               handleCycleDraftAgent={handleCycleDraftAgent}
               welcomeAdoptedCid={welcomeAdoptedCid}
               welcomeSlotInstance={welcomeSlotInstance}
+              bootRestoring={bootRestoring}
               onWelcomeConversationCreated={handleWelcomeConversationCreated}
             />
           ) : null}

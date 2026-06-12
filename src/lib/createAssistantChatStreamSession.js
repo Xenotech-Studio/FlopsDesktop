@@ -8,6 +8,24 @@ import { mergeToolBlockResultForSafetyEvent } from "./mergeToolBlockResultForSaf
 import { dispatchCowriterAnchorSubdocsRefreshForToolResult } from "../utils/cowriterSubdocActivation.js";
 
 /**
+ * 安全复核事件构造 block.arguments：卡片的 parseExecCommandArgs 期望 arguments 是 JSON（`{command,…}`）。
+ * 后端「敏感操作审核三档化」后复核事件改发纯命令字符串 eventPayload.command，若直接当 arguments 会
+ * 让 JSON.parse 失败 → 卡片显示「(无命令)」。故：优先用已流入的工具调用 JSON 参数（最完整：command/cwd/use_wsl…），
+ * 其次事件自带的结构化参数对象，最后把纯命令字符串包成对象供卡片解析。
+ */
+function reviewArgumentsForSafetyEvent(existingBlock, eventPayload) {
+  const prev = existingBlock ? existingBlock.arguments : undefined;
+  if (prev && (typeof prev !== "string" || prev.trim())) return prev;
+  const epArgs = eventPayload.arguments;
+  if (epArgs && typeof epArgs === "object") return epArgs;
+  if (eventPayload.command) {
+    return { command: String(eventPayload.command), cwd: eventPayload.cwd || "" };
+  }
+  if (typeof epArgs === "string" && epArgs.trim()) return epArgs;
+  return prev != null ? prev : "";
+}
+
+/**
  * 与 FlopsWeb chat_v2 SSE 对齐的助手流：解析事件并维护 localAssistantBlocks / finalText。
  * 供发送、重新回答、subscribe_only 恢复共用。
  */
@@ -355,7 +373,7 @@ export function createAssistantChatStreamSession({
         localAssistantBlocks[attachedIdx] = {
           ...item,
           status: "awaiting_confirmation",
-          arguments: eventPayload.command || eventPayload.arguments || item.arguments,
+          arguments: reviewArgumentsForSafetyEvent(item, eventPayload),
           review_id: eventPayload.review_id || "",
           conversation_id: eventPayload.conversation_id || panelId || "",
           review: eventPayload.review || {},
@@ -371,7 +389,7 @@ export function createAssistantChatStreamSession({
           type: "tool",
           tool_name: toolName,
           status: "awaiting_confirmation",
-          arguments: eventPayload.command || eventPayload.arguments || "",
+          arguments: reviewArgumentsForSafetyEvent(null, eventPayload),
           review_id: eventPayload.review_id || "",
           conversation_id: eventPayload.conversation_id || panelId || "",
           review: eventPayload.review || {},

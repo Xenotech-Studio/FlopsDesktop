@@ -9,6 +9,7 @@ import {
   ChatScrollRootContext,
   getCachedKConv,
   wrapKConvForWire,
+  ConversationAttachmentsContext,
 } from "../flops-chat-ui";
 import ChatConversationMessages from "./ChatConversationMessages.jsx";
 import ComposerContextRing from "./ComposerContextRing.jsx";
@@ -254,6 +255,21 @@ function ChatConversationPanel({
   const [regenConfirmRequest, setRegenConfirmRequest] = useState(null);
   const [usageStats, setUsageStats] = useState(null);
   const [usageRuns, setUsageRuns] = useState([]);
+  /** 本对话附件清单（server 返回的 conversation.attachments）：供 MarkdownContent 把 agent
+   *  markdown 里命中的附件链接渲染成附件卡（与 FlopsWeb conversationAttachmentsMap 一致）。 */
+  const [conversationAttachments, setConversationAttachments] = useState([]);
+  const conversationAttachmentsMap = useMemo(() => {
+    const list = Array.isArray(conversationAttachments) ? conversationAttachments : [];
+    if (list.length === 0) return null;
+    const m = new Map();
+    for (const att of list) {
+      if (!att || typeof att !== "object") continue;
+      const url = String(att.url || "").trim();
+      if (!url) continue;
+      if (!m.has(url)) m.set(url, att);
+    }
+    return m.size > 0 ? m : null;
+  }, [conversationAttachments]);
   const [activeContextSummaryId, setActiveContextSummaryId] = useState(null);
   const [contextSummaries, setContextSummaries] = useState([]);
   const [contextProjectionL1, setContextProjectionL1] = useState(null);
@@ -1257,6 +1273,7 @@ function ChatConversationPanel({
         const conv = res?.conversation;
         if (!conv) return false;
         applyMessageWindowFromApiPayload(setMessageWindowMeta, conv);
+        setConversationAttachments(Array.isArray(conv.attachments) ? conv.attachments : []);
         const arid = conv?.active_chat_v2_run_id;
         serverActiveChatV2RunIdRef.current =
           typeof arid === "string" && arid.trim() ? arid.trim() : null;
@@ -1787,6 +1804,7 @@ function ChatConversationPanel({
             }
             const conv = res?.conversation;
             applyMessageWindowFromApiPayload(setMessageWindowMeta, conv);
+            setConversationAttachments(Array.isArray(conv?.attachments) ? conv.attachments : []);
             const aridBoot = conv?.active_chat_v2_run_id;
             serverActiveChatV2RunIdRef.current =
               typeof aridBoot === "string" && aridBoot.trim() ? aridBoot.trim() : null;
@@ -3025,6 +3043,7 @@ function ChatConversationPanel({
       <div
         className={`chat-area${conversationDeleted ? " chat-area--conversation-deleted" : ""}`}
       >
+        <ConversationAttachmentsContext.Provider value={conversationAttachmentsMap}>
         <ChatScrollRootContext.Provider value={chatAreaRef}>
         <div
           ref={chatAreaRef}
@@ -3089,6 +3108,7 @@ function ChatConversationPanel({
           </div>
         </div>
         </ChatScrollRootContext.Provider>
+        </ConversationAttachmentsContext.Provider>
       </div>
 
       {!conversationDeleted ? (

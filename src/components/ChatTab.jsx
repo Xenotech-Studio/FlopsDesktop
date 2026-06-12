@@ -58,6 +58,7 @@ export default function ChatTab({
    */
   welcomeAdoptedCid = "",
   welcomeSlotInstance = 0,
+  bootRestoring = false,
   onWelcomeConversationCreated,
 }) {
   const [conversationInfoModalId, setConversationInfoModalId] = useState("");
@@ -137,8 +138,10 @@ export default function ChatTab({
      （否则欢迎面板的草稿、各 panel 的本地 UI state 会在 overlay 开关之间被丢弃）。 */
   const overlayActive = Boolean(historyDropdownOpen || conversationInfoSummary);
 
-  /* B1：欢迎槽位渲染条件：要么欢迎面板已适配 cid（panelId 是 cid），要么 conversationList 为空（panelId 仍为 ""） */
-  const showWelcomeSlot = Boolean(welcomeAdoptedCid) || conversationList.length === 0;
+  /* B1：欢迎槽位渲染条件：要么欢迎面板已适配 cid（panelId 是 cid），要么 conversationList 为空（panelId 仍为 ""）。
+     bootRestoring 期间（启动恢复已打开对话中）先不渲染欢迎槽位，避免闪现欢迎页 + 起头入场动画。 */
+  const showWelcomeSlot =
+    !bootRestoring && (Boolean(welcomeAdoptedCid) || conversationList.length === 0);
   /* 欢迎槽位接管 welcomeAdoptedCid 这条 tab，map 时跳过它 */
   const visibleConvList = welcomeAdoptedCid
     ? conversationList.filter((c) => c.id !== welcomeAdoptedCid)
