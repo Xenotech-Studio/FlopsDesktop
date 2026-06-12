@@ -3936,6 +3936,18 @@ class RuntimeService:
                         if isinstance(sid, str) and sid:
                             stream_shared["session_id"] = sid
                             self._mark_agent_session_running("claude", sid)
+                    # system/init 第一行就带 model：立即经 meta 旁路推给前端，徽章开跑即点亮（不等收尾）
+                    if not stream_shared.get("model_sent") and meta_sender:
+                        _m = obj.get("model") if obj.get("type") == "system" else None
+                        if not _m:
+                            _msg_m = obj.get("message")
+                            _m = _msg_m.get("model") if isinstance(_msg_m, dict) else None
+                        if isinstance(_m, str) and _m:
+                            stream_shared["model_sent"] = True
+                            try:
+                                meta_sender({"model": _m})
+                            except Exception:
+                                pass
                     if claude_cli.claude_feed_agent_blocks(obj, blocks_state):
                         _claude_send_blocks_snapshot()
                     # 子 agent 调 AskUserQuestion：headless 下会被当场取消、claude 随后还会继续"看起来被取消了…"。
@@ -4090,6 +4102,10 @@ class RuntimeService:
             result["agent_blocks"] = agent_blocks
         if session_id:
             result["session_id"] = session_id
+        # 本次会话实际用的模型（system/init 或 assistant message.model），卡片头部显示
+        _used_model = claude_cli.extract_claude_model(raw_stdout)
+        if _used_model:
+            result["model"] = _used_model
         # 续接未命中 session：给出结构化、准确的失败原因，避免上层瞎猜"连接断了"
         if exit_code != 0 and not ask_uq_interrupted and resume_session_id and claude_cli.claude_stdout_indicates_session_not_found(raw_stdout):
             located = claude_cli.claude_find_session_cwd(resume_session_id)

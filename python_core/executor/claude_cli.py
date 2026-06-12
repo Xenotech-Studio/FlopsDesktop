@@ -210,6 +210,31 @@ def extract_claude_session_id(raw_stdout: str) -> Optional[str]:
     return session_id
 
 
+def extract_claude_model(raw_stdout: str) -> Optional[str]:
+    """Extract 使用的模型 id from stream-json stdout：优先 system/init 的 model，回退 assistant message.model。"""
+    model: Optional[str] = None
+    for line in raw_stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if obj.get("type") == "system":
+            m = obj.get("model")
+            if isinstance(m, str) and m:
+                return m
+        msg = obj.get("message")
+        if isinstance(msg, dict):
+            m = msg.get("model")
+            if isinstance(m, str) and m and not model:
+                model = m
+    return model
+
+
 def persist_claude_session(cwd_path: Path, cwd_input: str, session_id: str, prompt: str) -> None:
     """Append one session record to .flops/claude_sessions.jsonl for list_claude_agent_sessions."""
     dir_path = cwd_path / ".flops"
