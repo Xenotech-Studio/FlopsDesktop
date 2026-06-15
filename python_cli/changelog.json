@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.9",
+    "date": "2026-06-16",
+    "changes": [
+      "修正 0.1.8 windows-x64 构建缓存导致 DETACHED_PROCESS fix 未生效"
+    ]
+  },
+  {
     "version": "0.1.8",
     "date": "2026-06-15",
     "changes": [
