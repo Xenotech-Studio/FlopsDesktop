@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.9",
+    "date": "2026-06-15",
+    "changes": [
+      "Windows：关闭 PowerShell 窗口后 core 不再被杀，后台持续运行（DETACHED_PROCESS + CREATE_NEW_PROCESS_GROUP）"
+    ]
+  },
+  {
     "version": "0.1.7",
     "date": "2026-06-08",
     "changes": [
