@@ -419,6 +419,8 @@ function ChatConversationPanel({
   const olderScrollRestoreRef = useRef(null);
   /** 上滚加载更早消息 prepend 那一次：抑制随后的自动滚底 effect，保住锚点恢复位置 */
   const suppressAutoScrollOnceRef = useRef(false);
+  /** 同步加载闸：防并发/重复触发上滚分页（loadingOlderMessages 状态异步来不及挡） */
+  const loadingOlderRef = useRef(false);
   const fileCardScrollRefs = useRef({});
   const loadedRef = useRef(false);
   const chatAreaRef = useRef(null);
@@ -1428,7 +1430,9 @@ function ChatConversationPanel({
 
   const loadOlderMessages = useCallback(async () => {
     if (!panelId || !coreApi?.getConversationMessagesBefore) return;
-    if (loadingOlderMessages) return;
+    // 同步 ref 闸：React 的 loadingOlderMessages 状态异步，上滚时多个 scroll 事件会在状态翻 true 前
+    // 都穿过守卫 → 并发重复加载同一批（闭包里 vs/rawServerMessages 还是旧值）。用 ref 同步挡住。
+    if (loadingOlderRef.current) return;
     if (!messageWindowMeta?.hasOlder) return;
     const vs = messageWindowMeta.viewStart;
     if (vs == null || vs <= 0) return;
@@ -1439,6 +1443,7 @@ function ChatConversationPanel({
     const prev =
       scrollEl && scrollEl.scrollTop < 160 ? { h: scrollEl.scrollHeight, t: scrollEl.scrollTop } : null;
 
+    loadingOlderRef.current = true;
     setLoadingOlderMessages(true);
     try {
       const data = await coreApi.getConversationMessagesBefore({
@@ -1470,9 +1475,10 @@ function ChatConversationPanel({
     } catch {
       /* 上滚分页失败保持当前视窗 */
     } finally {
+      loadingOlderRef.current = false;
       setLoadingOlderMessages(false);
     }
-  }, [panelId, coreApi, loadingOlderMessages, messageWindowMeta, rawServerMessages]);
+  }, [panelId, coreApi, messageWindowMeta, rawServerMessages]);
 
   useLayoutEffect(() => {
     const r = olderScrollRestoreRef.current;
@@ -1489,7 +1495,7 @@ function ChatConversationPanel({
     if (!el || !panelId) return;
     const onScroll = () => {
       if (el.scrollTop > 160) return;
-      if (loadingOlderMessages) return;
+      if (loadingOlderRef.current) return;
       if (!messageWindowMeta?.hasOlder) return;
       void loadOlderMessages();
     };
