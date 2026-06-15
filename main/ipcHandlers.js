@@ -542,6 +542,25 @@ function registerIpcHandlers(opts) {
   ipcMain.handle("core:localExecutor:devices", async () =>
     requestRuntimeWithAutoStart("/core/local_executor/devices"),
   );
+  ipcMain.handle("core:localExecutor:bgTasks", async (_event, payload) => {
+    const deviceId = String(payload?.deviceId || "").trim();
+    if (!deviceId) return { ok: false, error: "deviceId is required" };
+    const runningOnly = payload?.runningOnly === false ? "false" : "true";
+    return requestRuntimeWithAutoStart(
+      `/core/local_executor/${encodeURIComponent(deviceId)}/bg_tasks?running_only=${runningOnly}`,
+    );
+  });
+  ipcMain.handle("core:localExecutor:bgTaskDetail", async (_event, payload) => {
+    const deviceId = String(payload?.deviceId || "").trim();
+    const taskId = String(payload?.taskId || "").trim();
+    if (!deviceId || !taskId) return { ok: false, error: "deviceId and taskId are required" };
+    const tailBytes = Number.isFinite(Number(payload?.tailBytes))
+      ? Math.floor(Number(payload.tailBytes))
+      : 16384;
+    return requestRuntimeWithAutoStart(
+      `/core/local_executor/${encodeURIComponent(deviceId)}/bg_tasks/${encodeURIComponent(taskId)}?tail_bytes=${tailBytes}`,
+    );
+  });
   ipcMain.handle("core:skillRegistry:install", async (_event, payload) =>
     requestRuntimeWithAutoStart("/core/skill-registry/install-to-executor", {
       method: "POST",

@@ -8,6 +8,10 @@ export const EXECUTOR_CAPABILITY_LABELS = {
   "executor.files.list": "列出文件",
   "executor.files.read": "读取文件",
   "executor.project.run_summary": "项目运行摘要",
+  "executor.task.list": "后台任务列表",
+  "executor.task.stop": "停止后台任务",
+  "executor.task.wait": "等待后台任务",
+  "executor.task.detail": "后台任务详情",
   "executor.cursor.agent": "Cursor Agent",
 };
 

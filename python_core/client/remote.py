@@ -894,6 +894,37 @@ class ClientRemote:
             token=access_token,
         )
 
+    def local_executor_bg_tasks(
+        self, *, base_url: str, access_token: str, device_id: str, running_only: bool = True
+    ) -> Any:
+        return request_json(
+            method="GET",
+            base_url=base_url,
+            path=f"/api/local_executor/{urllib.parse.quote(device_id, safe='')}/bg_tasks",
+            token=access_token,
+            query={"running_only": "true" if running_only else "false"},
+        )
+
+    def local_executor_bg_task_detail(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        device_id: str,
+        task_id: str,
+        tail_bytes: int = 16384,
+    ) -> Any:
+        return request_json(
+            method="GET",
+            base_url=base_url,
+            path=(
+                f"/api/local_executor/{urllib.parse.quote(device_id, safe='')}"
+                f"/bg_tasks/{urllib.parse.quote(task_id, safe='')}"
+            ),
+            token=access_token,
+            query={"tail_bytes": str(int(tail_bytes))},
+        )
+
     def skill_registry_install_to_executor(
         self, *, base_url: str, access_token: str, payload: Dict[str, Any]
     ) -> Any:

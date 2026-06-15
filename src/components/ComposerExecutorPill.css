@@ -9,14 +9,14 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: #9ca3af;
+  color: var(--color-text-muted, #6b7280);
   cursor: default;
-  line-height: 0;
-  transition: color 120ms ease;
+  font-size: 13px;
+  line-height: 1;
 }
 
 .composer-executor-pill:hover {
-  color: #525252;
+  color: var(--color-text-strong, #111827);
 }
 
 .composer-executor-pill-count {
@@ -43,13 +43,21 @@
   50% { opacity: 0.45; }
 }
 
-/* hover 卡片：覆盖 UsageHoverTooltip 默认紧凑样式 */
+/* hover 卡片 */
 .executor-pill-tooltip-panel {
+  /* 覆盖 UsageHoverTooltip 默认的紧凑文字样式 */
   max-width: none;
   padding: 0;
   background: transparent;
   border: 0;
   box-shadow: none;
+}
+
+/* 双类提高优先级，覆盖 .usage-hover-tooltip-panel 默认 z-index:3000；
+   消息区里 trigger 卡（黑底气泡）所在层会盖住 3000，这里提到工具卡之下、
+   全局右键菜单(100050)/压缩弹窗(60000)之下，但高于聊天内容。 */
+.usage-hover-tooltip-panel.executor-pill-tooltip-panel {
+  z-index: 10055;
 }
 
 .executor-pill-panel {
@@ -77,12 +85,15 @@
   border-radius: 50%;
   flex: 0 0 auto;
 }
+
 .executor-pill-online-dot.is-online {
   background: #10b981;
 }
+
 .executor-pill-online-dot.is-offline {
   background: #9ca3af;
 }
+
 .executor-pill-online-dot.is-unknown {
   background: #d1d5db;
 }
@@ -94,6 +105,7 @@
   gap: 4px;
   margin: -2px -2px 8px;
 }
+
 .executor-pill-tab {
   display: inline-flex;
   align-items: center;
@@ -108,14 +120,17 @@
   font-family: inherit;
   max-width: 160px;
 }
+
 .executor-pill-tab:hover:not(.is-active) {
   background: var(--color-bg-muted, #f3f4f6);
   color: var(--color-text-strong, #111827);
 }
+
 .executor-pill-tab.is-active {
   background: var(--color-bg-muted, #f3f4f6);
   color: var(--color-text-strong, #111827);
 }
+
 .executor-pill-tab-name {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -180,6 +195,18 @@
   background: var(--color-bg-muted, #f9fafb);
 }
 
+.executor-pill-task-item--clickable {
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.executor-pill-task-item--clickable:hover,
+.executor-pill-task-item--clickable:focus-visible {
+  border-color: var(--color-text-muted, #9ca3af);
+  background: var(--color-bg, #fff);
+  outline: none;
+}
+
 .executor-pill-task-desc {
   font-size: 12px;
   color: var(--color-text-strong, #111827);
@@ -210,22 +237,25 @@
   font-size: 11px;
   font-weight: 500;
 }
+
 .executor-pill-task-status--running {
   color: #059669;
 }
+
 .executor-pill-task-status--done {
   color: var(--color-text-muted, #6b7280);
 }
+
 .executor-pill-task-status--failed {
   color: #b91c1c;
 }
 
-.executor-pill-dot-running {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #10b981;
-  display: inline-block;
+.executor-pill-spin {
+  animation: composer-executor-spin 0.9s linear infinite;
+}
+
+@keyframes composer-executor-spin {
+  to { transform: rotate(360deg); }
 }
 
 .executor-pill-tasks-empty {
@@ -233,4 +263,11 @@
   color: var(--color-text-muted, #6b7280);
   padding: 8px 0;
   text-align: center;
+}
+
+.executor-pill-footer {
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--color-text-subtle, #9ca3af);
+  text-align: right;
 }

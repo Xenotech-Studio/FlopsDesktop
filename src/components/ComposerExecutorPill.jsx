@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Monitor, Loader2, CheckCircle2, AlertCircle } from "lucide-react";
 import { UsageHoverTooltip } from "../flops-chat-ui";
+import ExecutorTaskDetailModal from "./ExecutorTaskDetailModal.jsx";
 import "./ComposerExecutorPill.css";
 
 const REFRESH_INTERVAL_MS = 4000;
@@ -14,42 +16,70 @@ function formatRuntime(seconds) {
   return `${h}h${m}m`;
 }
 
-/** 优先用执行端给的 runtime_seconds，否则用 started_at_ts 客户端实时算。 */
+/** 优先用执行端给的 runtime_seconds（任务结束时算的），否则用 started_at_ts 客户端实时算。 */
 function computeRuntimeSeconds(task) {
   const rt = Number(task?.runtime_seconds);
   if (Number.isFinite(rt) && rt > 0) return rt;
   const started = Number(task?.started_at_ts);
-  if (Number.isFinite(started) && started > 0) return Math.max(0, Date.now() / 1000 - started);
+  if (Number.isFinite(started) && started > 0) {
+    return Math.max(0, Date.now() / 1000 - started);
+  }
   return NaN;
 }
 
-function TaskStatusBadge({ task }) {
-  const s = String(task?.status || "").toLowerCase();
-  if (s === "running") {
+function formatRel(iso) {
+  if (!iso) return "";
+  try {
+    const t = new Date(iso).getTime();
+    if (!Number.isFinite(t)) return "";
+    const diff = Math.max(0, (Date.now() - t) / 1000);
+    if (diff < 60) return `${Math.floor(diff)}s 前`;
+    if (diff < 3600) return `${Math.floor(diff / 60)}m 前`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}h 前`;
+    return new Date(iso).toLocaleString("zh-CN");
+  } catch {
+    return "";
+  }
+}
+
+function taskStatusBadge(t) {
+  const s = String(t?.status || "").toLowerCase();
+  if (s === "running")
     return (
       <span className="executor-pill-task-status executor-pill-task-status--running">
-        <span className="executor-pill-dot-running" aria-hidden="true" /> 运行中
+        <Loader2 size={12} className="executor-pill-spin" aria-hidden="true" /> 运行中
+      </span>
+    );
+  if (s === "exited") {
+    const code = Number(t?.exit_code);
+    if (Number.isFinite(code) && code !== 0) {
+      return (
+        <span className="executor-pill-task-status executor-pill-task-status--failed">
+          <AlertCircle size={12} aria-hidden="true" /> 退出 {code}
+        </span>
+      );
+    }
+    return (
+      <span className="executor-pill-task-status executor-pill-task-status--done">
+        <CheckCircle2 size={12} aria-hidden="true" /> 已完成
       </span>
     );
   }
-  if (s === "exited") {
-    const code = Number(task?.exit_code);
-    if (Number.isFinite(code) && code !== 0) {
-      return (
-        <span className="executor-pill-task-status executor-pill-task-status--failed">退出 {code}</span>
-      );
-    }
-    return <span className="executor-pill-task-status executor-pill-task-status--done">已完成</span>;
-  }
-  if (s === "killed") {
-    return <span className="executor-pill-task-status executor-pill-task-status--failed">已终止</span>;
-  }
+  if (s === "killed")
+    return (
+      <span className="executor-pill-task-status executor-pill-task-status--failed">
+        <AlertCircle size={12} aria-hidden="true" /> 已终止
+      </span>
+    );
   return <span className="executor-pill-task-status">{s || "—"}</span>;
 }
 
-function DevicePanelContent({ data, error, loading, deviceIdFallback }) {
-  const tasks = Array.isArray(data?.tasks) ? data.tasks : [];
-  const runningCount = tasks.filter((t) => String(t?.status || "").toLowerCase() === "running").length;
+function DevicePanelContent({ data, error, loading, deviceIdFallback, onOpenTask }) {
+  const runningCount = useMemo(() => {
+    const tasks = Array.isArray(data?.tasks) ? data.tasks : [];
+    return tasks.filter((t) => String(t?.status || "").toLowerCase() === "running").length;
+  }, [data]);
+
   return (
     <>
       <div className="executor-pill-panel-header">
@@ -64,25 +94,42 @@ function DevicePanelContent({ data, error, loading, deviceIdFallback }) {
           {data == null ? (loading ? "加载中…" : "—") : data.online ? "在线" : "离线"}
         </span>
       </div>
-      {error ? <div className="executor-pill-error">读取失败：{error}</div> : null}
+      {error ? (
+        <div className="executor-pill-error">读取失败：{error}</div>
+      ) : data?.ok === false ? (
+        <div className="executor-pill-error">读取失败：{data.error || "未知错误"}</div>
+      ) : null}
       <div className="executor-pill-tasks-header">
         <span>正在跑的后台任务</span>
         <span className="executor-pill-tasks-count">{runningCount}</span>
       </div>
-      {tasks.length > 0 ? (
+      {Array.isArray(data?.tasks) && data.tasks.length > 0 ? (
         <ul className="executor-pill-task-list">
-          {tasks.map((t) => {
+          {data.tasks.map((t) => {
             const desc = String(t?.description || t?.command || "").trim() || "(无描述)";
             const tid = String(t?.task_id || "").slice(0, 8);
             const rt = formatRuntime(computeRuntimeSeconds(t));
+            const started = formatRel(t?.started_at);
             return (
-              <li key={t?.task_id || desc} className="executor-pill-task-item">
-                <div className="executor-pill-task-desc" title={String(t?.command || desc)}>
-                  {desc}
-                </div>
+              <li
+                key={t?.task_id || desc}
+                className="executor-pill-task-item executor-pill-task-item--clickable"
+                role="button"
+                tabIndex={0}
+                title="点击查看任务详情与最近输出"
+                onClick={() => onOpenTask?.(t)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onOpenTask?.(t);
+                  }
+                }}
+              >
+                <div className="executor-pill-task-desc">{desc}</div>
                 <div className="executor-pill-task-meta">
-                  <TaskStatusBadge task={t} />
+                  {taskStatusBadge(t)}
                   {rt ? <span>已跑 {rt}</span> : null}
+                  {started && !rt ? <span>启动 {started}</span> : null}
                   {tid ? <span className="executor-pill-task-id">{tid}</span> : null}
                 </div>
               </li>
@@ -94,14 +141,19 @@ function DevicePanelContent({ data, error, loading, deviceIdFallback }) {
           {data?.online === false ? "执行端离线" : loading ? "加载中…" : "暂无运行中的后台任务"}
         </div>
       )}
+      {data?.fetched_at ? (
+        <div className="executor-pill-footer">
+          自动刷新中 · 最近更新 {formatRel(data.fetched_at)}
+        </div>
+      ) : null}
     </>
   );
 }
 
 /**
- * 输入框底部右侧「本对话涉及的执行端」图标 + hover 卡片。多设备时卡片头部加 tab 切换，
- * 每个 tab 拉自己那台 device 的后台任务。与 FlopsWeb ComposerExecutorPill 一致；
- * desktop 范式：数据走 coreApi（renderer→core→server 中转到目标设备），不直连 server。
+ * 输入框底部右侧"本对话用过的执行端"小图标 + hover 卡片（Desktop 版）。
+ * 与 FlopsWeb 同款交互；数据走 coreApi（renderer→core→server 代理），不直连 flops server。
+ * 点击任务项弹出任务详情（指令/目录/最近输出，running 时轮询刷新）。
  */
 export default function ComposerExecutorPill({ deviceIds, coreApi }) {
   const ids = useMemo(
@@ -111,18 +163,22 @@ export default function ComposerExecutorPill({ deviceIds, coreApi }) {
   const [hovering, setHovering] = useState(false);
   const [activeIdx, setActiveIdx] = useState(0);
   const [stateByDev, setStateByDev] = useState({}); // device_id → { data, error, loading }
-  const timerRef = useRef(null);
+  const [detailTask, setDetailTask] = useState(null); // { deviceId, deviceName, task }
+  const refreshTimerRef = useRef(null);
+  const aliveRef = useRef(true);
 
   const activeDevice = ids[Math.min(activeIdx, Math.max(0, ids.length - 1))] || "";
 
   const fetchOnce = useCallback(
     async (devId) => {
-      if (!devId || !coreApi || typeof coreApi.getExecutorBgTasks !== "function") return;
+      if (!devId || !coreApi || typeof coreApi.localExecutorBgTasks !== "function") return;
       setStateByDev((m) => ({ ...m, [devId]: { ...(m[devId] || {}), loading: true } }));
       try {
-        const json = await coreApi.getExecutorBgTasks({ device_id: devId });
+        const json = await coreApi.localExecutorBgTasks({ deviceId: devId, runningOnly: true });
+        if (!aliveRef.current) return;
         setStateByDev((m) => ({ ...m, [devId]: { data: json, error: null, loading: false } }));
       } catch (e) {
+        if (!aliveRef.current) return;
         setStateByDev((m) => ({
           ...m,
           [devId]: { ...(m[devId] || {}), error: String(e?.message || e || "fetch failed"), loading: false },
@@ -132,40 +188,59 @@ export default function ComposerExecutorPill({ deviceIds, coreApi }) {
     [coreApi],
   );
 
-  // 挂载拉一次当前 tab(初始脉冲点)；hover 期间 4s 轮询当前 tab；切 tab 即时拉。
-  useEffect(() => {
-    if (activeDevice) fetchOnce(activeDevice);
-  }, [activeDevice, fetchOnce]);
-
+  // hover 打开 → 拉当前 tab 那台 device；切 tab 时即时拉一次；4s 轮询当前 tab。
   useEffect(() => {
     if (!hovering || !activeDevice) {
-      if (timerRef.current) {
-        window.clearInterval(timerRef.current);
-        timerRef.current = null;
+      if (refreshTimerRef.current) {
+        window.clearInterval(refreshTimerRef.current);
+        refreshTimerRef.current = null;
       }
       return undefined;
     }
     fetchOnce(activeDevice);
-    timerRef.current = window.setInterval(() => fetchOnce(activeDevice), REFRESH_INTERVAL_MS);
+    refreshTimerRef.current = window.setInterval(() => fetchOnce(activeDevice), REFRESH_INTERVAL_MS);
     return () => {
-      if (timerRef.current) {
-        window.clearInterval(timerRef.current);
-        timerRef.current = null;
+      if (refreshTimerRef.current) {
+        window.clearInterval(refreshTimerRef.current);
+        refreshTimerRef.current = null;
       }
     };
   }, [hovering, activeDevice, fetchOnce]);
 
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
+  const fetchTaskDetail = useCallback(
+    async (devId, taskId) => {
+      if (!coreApi || typeof coreApi.localExecutorBgTaskDetail !== "function") {
+        throw new Error("coreApi unavailable");
+      }
+      return coreApi.localExecutorBgTaskDetail({ deviceId: devId, taskId, tailBytes: 16384 });
+    },
+    [coreApi],
+  );
+
   if (ids.length === 0) return null;
 
+  // 触发器顶上的脉冲点：任一设备有 running 任务就亮（数据未加载时无）。
   const anyRunning = Object.values(stateByDev).some((s) => {
     const tasks = Array.isArray(s?.data?.tasks) ? s.data.tasks : [];
     return tasks.some((t) => String(t?.status || "").toLowerCase() === "running");
   });
 
   const activeState = stateByDev[activeDevice] || {};
+  const activeData = activeState.data || null;
 
   const panel = (
-    <div className="executor-pill-panel">
+    <div
+      className="executor-pill-panel"
+      onMouseEnter={() => setHovering(true)}
+      onMouseLeave={() => setHovering(false)}
+    >
       {ids.length > 1 ? (
         <div className="executor-pill-tabs" role="tablist">
           {ids.map((did, i) => {
@@ -195,10 +270,17 @@ export default function ComposerExecutorPill({ deviceIds, coreApi }) {
         </div>
       ) : null}
       <DevicePanelContent
-        data={activeState.data || null}
+        data={activeData}
         error={activeState.error}
         loading={!!activeState.loading}
         deviceIdFallback={activeDevice}
+        onOpenTask={(t) =>
+          setDetailTask({
+            deviceId: activeDevice,
+            deviceName: activeData?.device_name || activeDevice,
+            task: t,
+          })
+        }
       />
     </div>
   );
@@ -214,32 +296,32 @@ export default function ComposerExecutorPill({ deviceIds, coreApi }) {
         placement="above"
         align="end"
         panelClassName="executor-pill-tooltip-panel"
+        showDelayMs={120}
       >
         <span
           className="composer-executor-pill"
           title={ids.length === 1 ? "本对话使用过的执行端" : `本对话用过 ${ids.length} 台执行端`}
         >
-          <svg
-            width="14"
-            height="14"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden="true"
-          >
-            <rect x="2" y="3" width="20" height="14" rx="2" />
-            <line x1="8" y1="21" x2="16" y2="21" />
-            <line x1="12" y1="17" x2="12" y2="21" />
-          </svg>
-          {ids.length > 1 ? <span className="composer-executor-pill-count">{ids.length}</span> : null}
+          <Monitor size={14} aria-hidden="true" />
+          {ids.length > 1 ? (
+            <span className="composer-executor-pill-count">{ids.length}</span>
+          ) : null}
           {anyRunning ? (
-            <span className="composer-executor-pill-running-dot" aria-label="有后台任务运行中" />
+            <span
+              className="composer-executor-pill-running-dot"
+              aria-label="有任务运行中"
+            />
           ) : null}
         </span>
       </UsageHoverTooltip>
+      <ExecutorTaskDetailModal
+        open={!!detailTask}
+        deviceId={detailTask?.deviceId || ""}
+        deviceName={detailTask?.deviceName || ""}
+        task={detailTask?.task || null}
+        fetchDetail={fetchTaskDetail}
+        onClose={() => setDetailTask(null)}
+      />
     </span>
   );
 }

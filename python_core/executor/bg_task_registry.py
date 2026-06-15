@@ -34,6 +34,7 @@ _IS_WINDOWS = sys.platform.startswith("win")
 _DEFAULT_TASK_RETENTION_SECONDS = 24 * 3600
 _DEFAULT_GC_INTERVAL_SECONDS = 600  # 10 min
 _DEFAULT_LOG_TAIL_BYTES = 2048
+_DETAIL_TAIL_LINES = 3  # 任务详情弹窗只展示末 N 行（执行端就截断，省 wire 流量）
 _WAIT_TIMEOUT_CAP_SECONDS = 180.0
 _SHUTDOWN_GRACE_SECONDS_DEFAULT = 2.0
 
@@ -54,6 +55,31 @@ def default_task_log_dir() -> Path:
 
 def _now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
+
+
+def _collapse_carriage_returns(text: str) -> str:
+    r"""折叠终端式 \r 原地覆盖语义，只保留每行最终态。
+
+    tqdm / 进度条靠 \r 回到行首覆盖同一行（而非 \n 换行），日志里因此堆叠了大量
+    中间帧。浏览器 <pre> 不认 \r 覆盖，会把每帧都显示出来。这里按终端规则收敛：
+    \n 换行；行内每个 \r 段从行首覆盖，较短的段保留被覆盖行的尾部。普通逐行日志
+    （无 \r）原样返回，零影响。
+    """
+    if "\r" not in text:
+        return text
+    out_lines = []
+    for line in text.split("\n"):
+        if "\r" not in line:
+            out_lines.append(line)
+            continue
+        cur = ""
+        for seg in line.split("\r"):
+            if len(seg) >= len(cur):
+                cur = seg
+            else:
+                cur = seg + cur[len(seg):]
+        out_lines.append(cur)
+    return "\n".join(out_lines)
 
 
 def _read_log_tail(log_path: str, max_bytes: int = _DEFAULT_LOG_TAIL_BYTES) -> Dict[str, Any]:
@@ -78,7 +104,7 @@ def _read_log_tail(log_path: str, max_bytes: int = _DEFAULT_LOG_TAIL_BYTES) -> D
         nl = data.find(b"\n")
         if 0 <= nl < len(data) - 1:
             data = data[nl + 1:]
-    text = data.decode("utf-8", errors="replace")
+    text = _collapse_carriage_returns(data.decode("utf-8", errors="replace"))
     return {"text": text, "size": size, "truncated": truncated}
 
 
@@ -410,6 +436,34 @@ class BgTaskRegistry:
             if r is None:
                 return None
             return {k: v for k, v in r.items() if not k.startswith("_")}
+
+    def get_task_detail(self, task_id: str, *, tail_bytes: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        """单任务快照 + 实时日志尾部（前端任务详情弹窗用）。running 任务也现场读文件尾。"""
+        snap = self.get_task(task_id)
+        if snap is None:
+            return None
+        try:
+            nb = int(tail_bytes) if tail_bytes is not None else self._log_tail_bytes
+        except (TypeError, ValueError):
+            nb = self._log_tail_bytes
+        nb = max(256, min(nb, 65536))
+        log_path = snap.get("log_path") or ""
+        tail = _read_log_tail(log_path, nb) if log_path else {
+            "text": "",
+            "size": 0,
+            "truncated": False,
+        }
+        # 弹窗只展示末 3 行：在执行端就截断，wire 上不传整段尾部省流量。
+        # 前面还有内容时首行用 … 标记（前端共显示最多 4 行）。
+        full_text = tail.get("text") or ""
+        lines = full_text.rstrip("\n").split("\n") if full_text else []
+        more_lines = len(lines) > _DETAIL_TAIL_LINES
+        kept = lines[-_DETAIL_TAIL_LINES:]
+        snap["log_tail"] = "\n".join(["…", *kept]) if more_lines else "\n".join(kept)
+        # truncated：字节窗口截断 或 行数截断，任一即真（前端"仅显示尾部"提示）
+        snap["log_tail_truncated"] = bool(tail.get("truncated")) or more_lines
+        snap["log_size_bytes"] = int(tail.get("size") or 0)
+        return snap
 
     # ── 等待（同步阻塞，模型显式选择，server 侧有 timeout 兜底）─────────────
     def wait_task(self, task_id: str, timeout_seconds: float = 30.0) -> Dict[str, Any]:
