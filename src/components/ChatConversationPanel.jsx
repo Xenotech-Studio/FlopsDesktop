@@ -417,6 +417,8 @@ function ChatConversationPanel({
   const chatBottomRef = useRef(null);
   const virtualMessageListRef = useRef(null);
   const olderScrollRestoreRef = useRef(null);
+  /** 上滚加载更早消息 prepend 那一次：抑制随后的自动滚底 effect，保住锚点恢复位置 */
+  const suppressAutoScrollOnceRef = useRef(false);
   const fileCardScrollRefs = useRef({});
   const loadedRef = useRef(false);
   const chatAreaRef = useRef(null);
@@ -1454,6 +1456,8 @@ function ChatConversationPanel({
       if (serverActiveChatV2RunIdRef.current) {
         lm = truncateMessagesAfterLastUser(lm);
       }
+      // prepend 不是「新内容到底部」，抑制本次 messages 变化触发的自动滚底，由下方锚点恢复定位
+      suppressAutoScrollOnceRef.current = true;
       setMessages(lm);
       setMessageWindowMeta({
         total: w.total,
@@ -1753,6 +1757,11 @@ function ChatConversationPanel({
 
   useLayoutEffect(() => {
     if (!isActive) return;
+    // 上滚加载更早消息的 prepend：不滚底，位置交给 olderScrollRestoreRef 的锚点恢复
+    if (suppressAutoScrollOnceRef.current) {
+      suppressAutoScrollOnceRef.current = false;
+      return;
+    }
     const root = chatAreaRef.current;
     if (!root) return;
     const streamingFromResumeUi = Boolean(v2ResumeRunId && loading);
