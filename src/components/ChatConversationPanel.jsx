@@ -1469,14 +1469,19 @@ function ChatConversationPanel({
         viewStart: w.returned_start,
         hasOlder: !!w.has_older,
       });
-      if (prev && scrollEl) {
-        olderScrollRestoreRef.current = { el: scrollEl, prevH: prev.h, prevT: prev.t };
+      // anchor-to-bottom：prepend 只改顶部，下方内容（稳定 key、测量不变）不动，「滚动位置到内容底部
+      // 的距离」是不变量。加载后每帧让 scrollTop 维持这个距离 → 可见区钉在原位、内容向上延伸。
+      const anchorBottom = prev && scrollEl ? prev.h - prev.t : null;
+      if (anchorBottom != null) {
+        olderScrollRestoreRef.current = { el: scrollEl, anchorBottom };
       }
     } catch {
       /* 上滚分页失败保持当前视窗 */
     } finally {
-      loadingOlderRef.current = false;
       setLoadingOlderMessages(false);
+      // 有锚点恢复待办时，加载闸由恢复 effect settle 后释放（防恢复过渡期被 onScroll 连环触发）；
+      // 否则这里立即释放。
+      if (!olderScrollRestoreRef.current) loadingOlderRef.current = false;
     }
   }, [panelId, coreApi, messageWindowMeta, rawServerMessages]);
 
@@ -1484,10 +1489,29 @@ function ChatConversationPanel({
     const r = olderScrollRestoreRef.current;
     if (!r) return;
     olderScrollRestoreRef.current = null;
-    const { el, prevH, prevT } = r;
-    if (!el) return;
-    const delta = el.scrollHeight - prevH;
-    el.scrollTop = prevT + delta;
+    const { el, anchorBottom } = r;
+    if (!el) {
+      loadingOlderRef.current = false;
+      return;
+    }
+    // 每帧维持「距底距离」不变 → 可见区钉在原位、内容向上延伸；高度稳定后释放加载闸（全程闸 true 挡
+    // onScroll 防连环触发）。详见 loadOlderMessages 的 anchorBottom 注释。
+    let tries = 0;
+    let lastH = -1;
+    const tick = () => {
+      const h = el.scrollHeight;
+      el.scrollTop = h - anchorBottom;
+      if ((h === lastH && tries > 0) || tries >= 40) {
+        requestAnimationFrame(() => {
+          loadingOlderRef.current = false;
+        });
+        return;
+      }
+      lastH = h;
+      tries += 1;
+      requestAnimationFrame(tick);
+    };
+    tick();
   }, [messages.length]);
 
   useEffect(() => {

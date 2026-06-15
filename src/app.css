@@ -3180,6 +3180,12 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   overflow-y: scroll;
   overflow-x: hidden;
   display: block;
+  /* 与 FlopsWeb 一致：关掉浏览器原生 scroll anchoring（它会在虚拟列表内容增高/测量时自己微调
+     scrollTop，和虚拟器的绝对定位打架 → 滚动时行高抖动）；contain 隔离重排；scroll-behavior 防平滑插入。 */
+  overflow-anchor: none;
+  scroll-behavior: auto;
+  contain: layout style paint;
+  will-change: scroll-position;
   /* 内容与滚动条之间的空隙（WebKit 下滑块在槽内，padding 在条与正文之间） */
   padding-right: 7px;
   /* auto 比 thin 更易点按；WebKit 宽度见上 ::-webkit-scrollbar */
