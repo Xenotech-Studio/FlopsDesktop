@@ -1,4 +1,4 @@
-const { contextBridge, ipcRenderer } = require("electron");
+const { contextBridge, ipcRenderer, webUtils } = require("electron");
 const RUNTIME_BASE_URL = process.env.FLOPS_RUNTIME_URL || "http://127.0.0.1:18300";
 
 let replayWelcomeEntrancePending = false;
@@ -33,6 +33,15 @@ ipcRenderer.on("app:main-navigate", (_e, data) => {
 contextBridge.exposeInMainWorld("flopsCore", {
   runtimeBaseUrl: RUNTIME_BASE_URL,
   platform: process.platform,
+  // 拖入/选择的 File 取本地绝对路径（Electron 30+ 已移除 File.path，须经 webUtils）。
+  // 用于「拖文件→左区作为本地地址引用」：不上传内容，仅把路径作为引用交给 agent。
+  getDroppedFilePath: (file) => {
+    try {
+      return webUtils.getPathForFile(file) || "";
+    } catch {
+      return "";
+    }
+  },
   login: (payload) => ipcRenderer.invoke("core:auth:login", payload),
   logout: () => ipcRenderer.invoke("core:auth:logout"),
   session: () => ipcRenderer.invoke("core:auth:session"),

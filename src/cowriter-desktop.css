@@ -66,8 +66,8 @@
   z-index: 0;
 }
 
-/* 拖拽文件到聊天区时的半透明遮罩（与 FlopsWeb Chat.css 一致）。
-   内部 pointer-events:none 让 drop 事件穿透回 .chat-body-main 的 onDrop。 */
+/* 拖拽文件到聊天区时的半透明遮罩，分左右两区：左=本地地址引用，右=附件。
+   pointer-events:none 让 drop 事件穿透回 .chat-body-main 的 onDrop（由指针 X 判定落区）。 */
 .chat-file-drop-overlay {
   position: absolute;
   inset: 0;
@@ -77,17 +77,24 @@
   backdrop-filter: blur(4px);
   -webkit-backdrop-filter: blur(4px);
   display: flex;
-  align-items: center;
-  justify-content: center;
+  align-items: stretch;
+  gap: 16px;
+  padding: 28px;
   animation: chat-file-drop-overlay-fade-in 90ms ease-out;
 }
-.chat-file-drop-overlay::before {
-  content: "";
-  position: absolute;
-  inset: 28px;
-  border: 2px dashed var(--color-text-body, #262626);
+.chat-file-drop-overlay__zone {
+  flex: 1 1 50%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed var(--color-border, #d4d4d4);
   border-radius: 10px;
-  pointer-events: none;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+.chat-file-drop-overlay__zone.is-active {
+  border-color: var(--color-text-body, #262626);
+  background: color-mix(in srgb, var(--color-text-body, #262626) 7%, transparent);
 }
 @keyframes chat-file-drop-overlay-fade-in {
   from { opacity: 0; }

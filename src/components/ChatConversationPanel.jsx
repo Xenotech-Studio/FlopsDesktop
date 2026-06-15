@@ -456,6 +456,14 @@ function ChatConversationPanel({
   /* 粘贴 / 拖拽图片·文件作为附件（与 FlopsWeb Chat.jsx 一致）。 */
   const fileDragDepthRef = useRef(0);
   const [isFileDragging, setIsFileDragging] = useState(false);
+  /** 拖拽悬停的目标区：'ref'=左(本地地址引用) / 'attach'=右(附件)；null=未定 */
+  const [dropZone, setDropZone] = useState(null);
+  /** 按指针 X 落在 onDrop 元素的左半还是右半判定目标区 */
+  const dropZoneFromEvent = (e) => {
+    const rect = e.currentTarget?.getBoundingClientRect?.();
+    if (!rect || !rect.width) return "attach";
+    return e.clientX < rect.left + rect.width / 2 ? "ref" : "attach";
+  };
   const dragHasFiles = (e) => {
     const dt = e.dataTransfer;
     if (!dt) return false;
@@ -474,23 +482,62 @@ function ChatConversationPanel({
     if (!dragHasFiles(e)) return;
     e.preventDefault();
     if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    setDropZone(dropZoneFromEvent(e));
   }, []);
   const onChatPageDragLeave = useCallback((e) => {
     if (!dragHasFiles(e)) return;
     fileDragDepthRef.current = Math.max(0, fileDragDepthRef.current - 1);
-    if (fileDragDepthRef.current === 0) setIsFileDragging(false);
+    if (fileDragDepthRef.current === 0) {
+      setIsFileDragging(false);
+      setDropZone(null);
+    }
   }, []);
+  /**
+   * 左区「本地地址引用」：取每个文件的本地绝对路径，作为 local_path 引用插入 composer，
+   * 不上传内容；agent 收到路径后按需用 local_read_file 读取。拿不到路径(非 Electron)兜底转附件。
+   */
+  const insertLocalPathRefsFromFiles = useCallback(
+    (fileList) => {
+      const files = Array.from(fileList || []);
+      let inserted = 0;
+      for (const f of files) {
+        let p = "";
+        try {
+          p = coreApi?.getDroppedFilePath?.(f) || "";
+        } catch {
+          p = "";
+        }
+        if (!p) continue;
+        const name = p.split(/[\\/]/).pop() || f.name || "文件";
+        insertRefIntoComposer({
+          key: `local_path:${p}`,
+          kind: "local_path",
+          title: name,
+          mention_text: `@${name}`,
+          content_md: `本地文件引用（未上传内容）：${p}\n如需查看内容，请用 local_read_file 按该绝对路径读取。`,
+          source: { path: p, kind: "local_path", filename: name },
+        });
+        inserted += 1;
+      }
+      if (inserted === 0 && files.length > 0) handleAttachmentFiles(fileList);
+    },
+    [coreApi, insertRefIntoComposer, handleAttachmentFiles],
+  );
   const onChatPageDrop = useCallback(
     (e) => {
       if (!dragHasFiles(e)) return;
       e.preventDefault();
       fileDragDepthRef.current = 0;
       setIsFileDragging(false);
+      const zone = dropZoneFromEvent(e);
+      setDropZone(null);
       if (conversationDeleted) return;
       const dropped = e.dataTransfer?.files;
-      if (dropped && dropped.length > 0) handleAttachmentFiles(dropped);
+      if (!dropped || dropped.length === 0) return;
+      if (zone === "ref") insertLocalPathRefsFromFiles(dropped);
+      else handleAttachmentFiles(dropped);
     },
-    [conversationDeleted, handleAttachmentFiles],
+    [conversationDeleted, handleAttachmentFiles, insertLocalPathRefsFromFiles],
   );
   /*
    * 粘贴：剪贴板只有 Files（截图 / Copy Image）时阻止默认，防止 Slate 塞空 fragment；
@@ -516,6 +563,7 @@ function ChatConversationPanel({
     const reset = () => {
       fileDragDepthRef.current = 0;
       setIsFileDragging(false);
+      setDropZone(null);
     };
     window.addEventListener("blur", reset);
     window.addEventListener("dragend", reset);
@@ -3053,9 +3101,25 @@ function ChatConversationPanel({
       >
         {isFileDragging ? (
           <div className="chat-file-drop-overlay" aria-hidden="true">
-            <div className="chat-file-drop-overlay__card">
-              <div className="chat-file-drop-overlay__title">拖放文件到此处</div>
-              <div className="chat-file-drop-overlay__hint">作为附件添加到对话</div>
+            <div
+              className={`chat-file-drop-overlay__zone chat-file-drop-overlay__zone--ref${
+                dropZone === "ref" ? " is-active" : ""
+              }`}
+            >
+              <div className="chat-file-drop-overlay__card">
+                <div className="chat-file-drop-overlay__title">作为本地地址引用</div>
+                <div className="chat-file-drop-overlay__hint">引用文件本地路径，agent 按需读取（不上传内容）</div>
+              </div>
+            </div>
+            <div
+              className={`chat-file-drop-overlay__zone chat-file-drop-overlay__zone--attach${
+                dropZone === "attach" ? " is-active" : ""
+              }`}
+            >
+              <div className="chat-file-drop-overlay__card">
+                <div className="chat-file-drop-overlay__title">作为附件添加</div>
+                <div className="chat-file-drop-overlay__hint">上传文件内容到对话</div>
+              </div>
             </div>
           </div>
         ) : null}
