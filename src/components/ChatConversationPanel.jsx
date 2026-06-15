@@ -3192,6 +3192,11 @@ function ChatConversationPanel({
               onRequestCloseTab={onRequestCloseTab}
               bootLoading={bootLoading}
               messages={messages}
+              messageKeyOffset={
+                messageWindowMeta && Number.isFinite(messageWindowMeta.viewStart)
+                  ? messageWindowMeta.viewStart
+                  : 0
+              }
               loading={loading}
               streamingText={streamingText}
               streamBlocksForUi={streamBlocksForUi}
