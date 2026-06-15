@@ -255,6 +255,8 @@ function ChatConversationPanel({
   /** 本对话附件清单（server 返回的 conversation.attachments）：供 MarkdownContent 把 agent
    *  markdown 里命中的附件链接渲染成附件卡（与 FlopsWeb conversationAttachmentsMap 一致）。 */
   const [conversationAttachments, setConversationAttachments] = useState([]);
+  /** 本对话用过的执行端（server 返回的 conversation.mentioned_devices），composer 右下角 pill 用 */
+  const [mentionedDevices, setMentionedDevices] = useState([]);
   const conversationAttachmentsMap = useMemo(() => {
     const list = Array.isArray(conversationAttachments) ? conversationAttachments : [];
     if (list.length === 0) return null;
@@ -2922,6 +2924,8 @@ function ChatConversationPanel({
               attachmentInputRef={attachmentInputRef}
               onAttachmentSelected={handleAttachmentSelected}
               getAuthHeaders={getAuthHeaders}
+              token={session?.access_token || ""}
+              serverBaseUrl={session?.server_base_url || ""}
               flowdocTxBase={cowriterFlowdocTxBase}
               getConversationId={getConversationIdForFlowdocPick}
               onPickFlowDocRef={handlePickFlowDocRef}
@@ -3250,6 +3254,10 @@ function ChatConversationPanel({
                   attachmentInputRef={attachmentInputRef}
                   onAttachmentSelected={handleAttachmentSelected}
                   getAuthHeaders={getAuthHeaders}
+                  token={session?.access_token || ""}
+                  serverBaseUrl={session?.server_base_url || ""}
+                  pendingAttachments={pendingAttachments}
+                  conversationId={panelId}
                   flowdocTxBase={cowriterFlowdocTxBase}
                   getConversationId={getConversationIdForFlowdocPick}
                   onPickFlowDocRef={handlePickFlowDocRef}
