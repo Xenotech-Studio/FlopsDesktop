@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Bug, GitBranch, Info, Lock } from "lucide-react";
+import { Bug, GitBranch, Info, Lock, RefreshCw } from "lucide-react";
 import "./ConversationHeaderMenu.css";
 
 const ITEM_ICON_PX = 15;
@@ -9,6 +9,7 @@ const ITEM_ICON_PX = 15;
  *
  * Items（按需可见）：
  *  - 对话信息（always）→ 调 onOpenInfo
+ *  - 刷新对话（仅传入 onRefresh 时）→ 调 onRefresh（强制重挂载面板，从服务端重新 boot，用于卡死自救）
  *  - 在新对话续聊（仅传入 onContinue 时）→ 调 onContinue
  *  - 复制诊断资料发给开发者（always）→ 调 onOpenDiag
  *  - 升级为端到端加密（仅明文对话且本机有 K_user）→ 调 onUpgrade
@@ -28,6 +29,7 @@ export default function ConversationHeaderMenu({
   onOpenDiag,
   onUpgrade,
   onContinue,
+  onRefresh,
 }) {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef(null);
@@ -96,6 +98,17 @@ export default function ConversationHeaderMenu({
             <Info size={ITEM_ICON_PX} strokeWidth={2} aria-hidden className="conv-header-menu-item-icon" />
             <span>对话信息</span>
           </button>
+          {onRefresh ? (
+            <button
+              type="button"
+              role="menuitem"
+              className="conv-header-menu-item"
+              onClick={handleItem(onRefresh)}
+            >
+              <RefreshCw size={ITEM_ICON_PX} strokeWidth={2} aria-hidden className="conv-header-menu-item-icon" />
+              <span>刷新对话</span>
+            </button>
+          ) : null}
           {onContinue ? (
             <button
               type="button"

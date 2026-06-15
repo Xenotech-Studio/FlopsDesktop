@@ -1,0 +1,117 @@
+/* 重命名对话 modal。与 BranchConfirmModal 同款全屏暗背景 + 居中卡片，自己一套类名。
+ * 颜色走 --color-* host theme vars，缺省退到合理硬编码。 */
+
+.rename-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: color-mix(in srgb, #000 50%, transparent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+  padding: 24px;
+  animation: rename-modal-fade-in 120ms ease-out;
+}
+
+@keyframes rename-modal-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.rename-modal-card {
+  background: var(--color-bg, #fff);
+  color: var(--color-text, #111);
+  border-radius: 12px;
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--color-border, #d6d3d1) 60%, transparent),
+    0 16px 56px color-mix(in srgb, #000 28%, transparent);
+  width: min(440px, 100%);
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  animation: rename-modal-card-in 140ms ease-out;
+}
+
+@keyframes rename-modal-card-in {
+  from { opacity: 0; transform: translateY(6px) scale(0.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.rename-modal-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--color-text, #111);
+}
+
+.rename-modal-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 0;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-border, #d6d3d1) 80%, transparent);
+  background: var(--color-bg, #fff);
+  color: var(--color-text, #111);
+  font-size: 14px;
+  line-height: 1.4;
+  font-family: inherit;
+  outline: none;
+  transition: box-shadow 120ms ease;
+}
+
+.rename-modal-input:focus {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, #d97757 70%, transparent);
+}
+
+.rename-modal-input::placeholder {
+  color: var(--color-text-muted, #999);
+}
+
+.rename-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.rename-modal-btn {
+  border: 0;
+  padding: 8px 18px;
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, box-shadow 120ms ease;
+  line-height: 1;
+}
+
+.rename-modal-btn--cancel {
+  background: transparent;
+  color: var(--color-text, #111);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-border, #d6d3d1) 80%, transparent);
+}
+
+.rename-modal-btn--cancel:hover {
+  background: color-mix(in srgb, var(--color-text, #111) 6%, transparent);
+}
+
+.rename-modal-btn--proceed {
+  background: #d97757;
+  color: #fff;
+}
+
+.rename-modal-btn--proceed:hover {
+  background: #c8633f;
+}
+
+.rename-modal-btn--proceed:disabled {
+  background: color-mix(in srgb, #d97757 45%, var(--color-bg, #fff));
+  cursor: not-allowed;
+}
+
+.rename-modal-btn:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--color-text, #111) 40%, transparent);
+  outline-offset: 2px;
+}

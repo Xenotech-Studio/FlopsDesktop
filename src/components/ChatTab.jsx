@@ -4,6 +4,7 @@ import ChatConversationPanel from "./ChatConversationPanel.jsx";
 import ConversationHeaderMenu from "./ConversationHeaderMenu.jsx";
 import ConversationDiagModal from "./ConversationDiagModal.jsx";
 import { BranchConfirmModal } from "../flops-chat-ui/index.js";
+import RenameConversationModal from "./RenameConversationModal.jsx";
 
 export default function ChatTab({
   session,
@@ -66,6 +67,15 @@ export default function ChatTab({
   const [diagModalOpen, setDiagModalOpen] = useState(false);
   /** 续聊（fork 对话）二次确认弹窗：避免在 ⋯ 菜单误点。确认后才真正 fork。 */
   const [branchConfirmOpen, setBranchConfirmOpen] = useState(false);
+  /** 重命名对话 modal（取代 Electron 不支持的 window.prompt）：{ id, title } 或 null */
+  const [renameTarget, setRenameTarget] = useState(null);
+  /** per-会话刷新计数：递增后拼进面板 key，强制重挂载（从服务端重新 boot，卡死自救） */
+  const [refreshNonce, setRefreshNonce] = useState({});
+  const handleRefreshConversation = useCallback(() => {
+    const id = conversationId;
+    if (!id) return;
+    setRefreshNonce((m) => ({ ...m, [id]: (m[id] || 0) + 1 }));
+  }, [conversationId]);
   const [branchForking, setBranchForking] = useState(false);
 
   /** 当前激活的对话对象（驱动 header ⋯ 菜单 + 诊断弹框 + 续聊）。 */
@@ -231,22 +241,11 @@ export default function ChatTab({
               type="button"
               role="menuitem"
               className="conversation-tab-context-menu-item"
-              onClick={async () => {
+              onClick={() => {
                 const id = tabContextMenu.id;
                 setTabContextMenu(null);
                 const cur = String(conversationList.find((c) => c.id === id)?.title || "").trim();
-                const input = window.prompt("重命名对话", cur);
-                if (input == null) return;
-                const title = String(input).trim();
-                if (!title || title === cur) return;
-                // 乐观更新；后端置 title_user_set，自动起名 agent 不再覆盖（与 Web 一致）
-                updateConversationMeta?.(id, { title });
-                try {
-                  await coreApi?.setConversationTitle?.({ conversation_id: id, title });
-                } catch (e) {
-                  updateConversationMeta?.(id, { title: cur });
-                  if (typeof onPanelError === "function") onPanelError(e?.message || String(e));
-                }
+                setRenameTarget({ id, title: cur });
               }}
             >
               重命名
@@ -321,6 +320,7 @@ export default function ChatTab({
               onOpenInfo={() => setConversationInfoModalId(activeConversation.id)}
               onOpenDiag={() => setDiagModalOpen(true)}
               onContinue={() => setBranchConfirmOpen(true)}
+              onRefresh={handleRefreshConversation}
             />
           ) : null}
         </div>
@@ -340,6 +340,7 @@ export default function ChatTab({
             aria-hidden={!welcomeSlotIsActive}
           >
             <ChatConversationPanel
+              key={`welcome-panel:${refreshNonce[welcomeAdoptedCid] || 0}`}
               panelId={welcomeAdoptedCid || ""}
               isActive={welcomeSlotIsActive}
               session={session}
@@ -400,6 +401,7 @@ export default function ChatTab({
               aria-hidden={!isActive}
             >
               <ChatConversationPanel
+                key={`panel:${refreshNonce[c.id] || 0}`}
                 panelId={c.id}
                 isActive={isActive}
                 session={session}
@@ -616,6 +618,25 @@ export default function ChatTab({
           if (!branchForking) setBranchConfirmOpen(false);
         }}
         onConfirm={handleContinueConversation}
+      />
+      <RenameConversationModal
+        open={!!renameTarget}
+        initialValue={renameTarget?.title || ""}
+        onCancel={() => setRenameTarget(null)}
+        onConfirm={async (title) => {
+          const id = renameTarget?.id;
+          const cur = String(renameTarget?.title || "").trim();
+          setRenameTarget(null);
+          if (!id) return;
+          // 乐观更新；后端置 title_user_set，自动起名 agent 不再覆盖（与 Web 一致）
+          updateConversationMeta?.(id, { title });
+          try {
+            await coreApi?.setConversationTitle?.({ conversation_id: id, title });
+          } catch (e) {
+            updateConversationMeta?.(id, { title: cur });
+            if (typeof onPanelError === "function") onPanelError(e?.message || String(e));
+          }
+        }}
       />
     </div>
   );
