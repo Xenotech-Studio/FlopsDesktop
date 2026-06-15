@@ -411,6 +411,27 @@ class BgTaskRegistry:
                 return None
             return {k: v for k, v in r.items() if not k.startswith("_")}
 
+    def get_task_detail(self, task_id: str, *, tail_bytes: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        """单任务快照 + 实时日志尾部（前端任务详情弹窗用）。running 任务也现场读文件尾。"""
+        snap = self.get_task(task_id)
+        if snap is None:
+            return None
+        try:
+            nb = int(tail_bytes) if tail_bytes is not None else self._log_tail_bytes
+        except (TypeError, ValueError):
+            nb = self._log_tail_bytes
+        nb = max(256, min(nb, 65536))
+        log_path = snap.get("log_path") or ""
+        tail = _read_log_tail(log_path, nb) if log_path else {
+            "text": "",
+            "size": 0,
+            "truncated": False,
+        }
+        snap["log_tail"] = tail.get("text") or ""
+        snap["log_tail_truncated"] = bool(tail.get("truncated"))
+        snap["log_size_bytes"] = int(tail.get("size") or 0)
+        return snap
+
     # ── 等待（同步阻塞，模型显式选择，server 侧有 timeout 兜底）─────────────
     def wait_task(self, task_id: str, timeout_seconds: float = 30.0) -> Dict[str, Any]:
         """等指定任务退出，最多 timeout_seconds 秒。已经退出的立即返回。

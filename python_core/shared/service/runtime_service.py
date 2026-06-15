@@ -4632,6 +4632,19 @@ class RuntimeService:
             except (TypeError, ValueError):
                 t = 30.0
             return get_bg_task_registry().wait_task(tid.strip(), timeout_seconds=max(0.1, t))
+        if tool_name == "local_task_detail":
+            tid = (arguments or {}).get("task_id") if isinstance(arguments, dict) else None
+            if not isinstance(tid, str) or not tid.strip():
+                return {"ok": False, "error": "task_id is required"}
+            tb_raw = (arguments or {}).get("tail_bytes") if isinstance(arguments, dict) else None
+            try:
+                tb = int(tb_raw) if tb_raw is not None else None
+            except (TypeError, ValueError):
+                tb = None
+            detail = get_bg_task_registry().get_task_detail(tid.strip(), tail_bytes=tb)
+            if detail is None:
+                return {"ok": False, "error": f"task not found: {tid.strip()}"}
+            return {"ok": True, "task": detail}
         if tool_name == "local_delete":
             tid = (task or {}).get("task_id") if isinstance(task, dict) else None
             return self.delete_workspace_path(
@@ -4732,6 +4745,7 @@ class RuntimeService:
             "executor.task.list",
             "executor.task.stop",
             "executor.task.wait",
+            "executor.task.detail",
         ]
         if cursor_cli.cursor_cli_available():
             caps.append("executor.cursor.agent")
@@ -4809,6 +4823,27 @@ class RuntimeService:
         return self.client_remote.local_executor_devices(
             base_url=session.server_base_url,
             access_token=session.access_token,
+        )
+
+    def proxy_local_executor_bg_tasks(self, device_id: str, running_only: bool = True) -> Any:
+        session = self._load_session_or_raise()
+        return self.client_remote.local_executor_bg_tasks(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=device_id,
+            running_only=running_only,
+        )
+
+    def proxy_local_executor_bg_task_detail(
+        self, device_id: str, task_id: str, tail_bytes: int = 16384
+    ) -> Any:
+        session = self._load_session_or_raise()
+        return self.client_remote.local_executor_bg_task_detail(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=device_id,
+            task_id=task_id,
+            tail_bytes=tail_bytes,
         )
 
     def proxy_skill_registry_install(self, payload: Dict[str, Any]) -> Any:

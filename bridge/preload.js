@@ -109,6 +109,9 @@ contextBridge.exposeInMainWorld("flopsCore", {
   skillRegistrySearch: (query) => ipcRenderer.invoke("core:skillRegistry:search", query),
   skillRegistryDetail: (query) => ipcRenderer.invoke("core:skillRegistry:detail", query),
   localExecutorDevices: () => ipcRenderer.invoke("core:localExecutor:devices"),
+  localExecutorBgTasks: (payload) => ipcRenderer.invoke("core:localExecutor:bgTasks", payload),
+  localExecutorBgTaskDetail: (payload) =>
+    ipcRenderer.invoke("core:localExecutor:bgTaskDetail", payload),
   skillRegistryInstall: (payload) => ipcRenderer.invoke("core:skillRegistry:install", payload),
   skillRegistryUninstall: (payload) => ipcRenderer.invoke("core:skillRegistry:uninstall", payload),
   getAgentIds: () => ipcRenderer.invoke("core:agentf:agentIds"),

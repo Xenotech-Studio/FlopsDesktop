@@ -193,6 +193,39 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                 if path == "/core/local_executor/devices":
                     _json_response(self, 200, service.proxy_local_executor_devices())
                     return
+                if path.startswith("/core/local_executor/") and "/bg_tasks" in path:
+                    # /core/local_executor/{device_id}/bg_tasks[/{task_id}]
+                    rest = path.split("/core/local_executor/", 1)[-1]
+                    parts = [p for p in rest.split("/") if p]
+                    qs = urllib.parse.parse_qs(parsed_url.query or "")
+                    if len(parts) == 2 and parts[1] == "bg_tasks":
+                        device_id = urllib.parse.unquote(parts[0]).strip()
+                        if not device_id:
+                            _json_response(self, 400, {"ok": False, "error": "device_id is required"})
+                            return
+                        running_only = (qs.get("running_only") or ["true"])[0].lower() != "false"
+                        _json_response(
+                            self, 200, service.proxy_local_executor_bg_tasks(device_id, running_only)
+                        )
+                        return
+                    if len(parts) == 3 and parts[1] == "bg_tasks":
+                        device_id = urllib.parse.unquote(parts[0]).strip()
+                        task_id = urllib.parse.unquote(parts[2]).strip()
+                        if not device_id or not task_id:
+                            _json_response(self, 400, {"ok": False, "error": "device_id and task_id are required"})
+                            return
+                        try:
+                            tail_bytes = int((qs.get("tail_bytes") or ["16384"])[0])
+                        except ValueError:
+                            tail_bytes = 16384
+                        _json_response(
+                            self,
+                            200,
+                            service.proxy_local_executor_bg_task_detail(device_id, task_id, tail_bytes),
+                        )
+                        return
+                    _json_response(self, 404, {"ok": False, "error": "Not found"})
+                    return
                 if path == "/core/system/macos-filesystem-privacy-probe":
                     _json_response(self, 200, service.warm_macos_filesystem_privacy_probe())
                     return
