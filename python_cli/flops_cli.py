@@ -321,15 +321,19 @@ def _spawn_runtime_subprocess() -> None:
             python_cmd = sys.executable or ("python" if sys.platform.startswith("win") else "python3")
             launch_cmd = [python_cmd, str(RUNTIME_SCRIPT)]
 
-    subprocess.Popen(  # noqa: S603
-        launch_cmd,
-        cwd=str(ROOT_DIR),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        stdin=subprocess.DEVNULL,
-        start_new_session=True,
-        env=_env_for_core_spawn(),
-    )
+    kwargs: dict = {
+        "cwd": str(ROOT_DIR),
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "stdin": subprocess.DEVNULL,
+        "env": _env_for_core_spawn(),
+    }
+    if sys.platform.startswith("win"):
+        kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+
+    subprocess.Popen(launch_cmd, **kwargs)  # noqa: S603
 
 
 def ensure_runtime() -> None:

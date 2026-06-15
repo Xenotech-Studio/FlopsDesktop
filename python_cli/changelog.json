@@ -1,5 +1,18 @@
 [
   {
+    "version": "0.1.8",
+    "date": "2026-06-15",
+    "changes": [
+      "Windows WSL2 透明执行：use_wsl=true 命令直送 WSL bash，工具卡 🖥️WSL 标识",
+      "执行端 pill 可点开查看后台任务详情（备注/指令/实时输出）",
+      "实时语音听写：发送键空闲化身麦克风，录音脉冲红圈，定稿落入输入框",
+      "Composer 底部重设计 + 多设备执行端 pill",
+      "拖文件分左右两区：左作为本地地址引用，右作为附件",
+      "桌面端追平 Web：AskUserQuestion 加密回传、fork 续聊、附件链接识别",
+      "Windows：关 PowerShell 窗口后 core 不杀（DETACHED_PROCESS + CREATE_NEW_PROCESS_GROUP）"
+    ]
+  },
+  {
     "version": "0.1.7",
     "date": "2026-06-08",
     "changes": [
