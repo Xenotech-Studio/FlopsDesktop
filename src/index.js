@@ -23,7 +23,7 @@ import changelogData from "./changelog.json";
 import { formatAgentDisplayLabel } from "./utils/agentDisplay.js";
 import { setFlowdocRemoteBase } from "./apis/file_to_url.js";
 import loginErrorMessage from "./utils/loginErrorMessage.js";
-import { installClientCompat } from "./lib/clientCompat.js";
+import { installClientCompat, setDesktopApiContext } from "./lib/clientCompat.js";
 
 // 客户端最低支持版本网关：所有 fetch 自带 X-Client-Platform=desktop / Version，命中 426 弹强制升级遮罩
 installClientCompat();
@@ -229,6 +229,17 @@ function App() {
   useEffect(() => {
     setFlowdocRemoteBase(session?.server_base_url || "");
   }, [session?.server_base_url]);
+
+  // editor-core previewApi 走相对 /api/preview；desktop 把它重写到 server base 并补鉴权（#4 修 preview 401）
+  useEffect(() => {
+    const base = String(session?.server_base_url || "").trim().replace(/\/$/, "");
+    const tok = String(session?.access_token || "").trim();
+    const dev = String(session?.device_id || "").trim();
+    const headers = {};
+    if (tok) headers.Authorization = `Bearer ${tok}`;
+    if (dev) headers["X-Flops-Device-Id"] = dev;
+    setDesktopApiContext({ base, headers });
+  }, [session?.server_base_url, session?.access_token, session?.device_id]);
 
   /** macOS hiddenInset / Win frameless：顶栏布局类名 */
   useLayoutEffect(() => {

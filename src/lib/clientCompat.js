@@ -13,6 +13,17 @@ let _appVersion = '0.0.0';
 let _installed = false;
 let _alreadyDispatched = false;
 
+/**
+ * Desktop 专用：editor-core 的 previewApi 用相对 `/api/preview…`，在 dev(:4000 代理)能通，
+ * 但 prod 是 file:// origin，相对路径直接废，且从未注入鉴权 → 401。
+ * 这里只对 `/api/preview` 端点把它重写到 server base 并补 Authorization（不动共享子模块）。
+ * 由 index.js 在 session 变化时通过 setDesktopApiContext 注入最新 base/token。
+ */
+let _desktopApiCtx = null;
+export function setDesktopApiContext(ctx) {
+  _desktopApiCtx = ctx && typeof ctx === 'object' ? ctx : null;
+}
+
 async function _bootstrapVersion() {
   try {
     if (typeof window === 'undefined' || !window.flopsCore || typeof window.flopsCore.getAppVersion !== 'function') {
@@ -58,6 +69,14 @@ export async function installClientCompat() {
   await _bootstrapVersion();
   const native = window.fetch.bind(window);
   window.fetch = async function patchedFetch(input, init) {
+    // 仅重写 editor-core 的相对 /api/preview 端点 → server base + 注入鉴权
+    if (typeof input === 'string' && input.startsWith('/api/preview') && _desktopApiCtx) {
+      const { base, headers } = _desktopApiCtx;
+      if (base) input = base + input;
+      if (headers && typeof headers === 'object') {
+        init = { ...(init || {}), headers: { ...headers, ...((init || {}).headers || {}) } };
+      }
+    }
     const res = await native(input, appendVersionHeaders(init));
     if (res && res.status === 426 && !_alreadyDispatched) {
       _alreadyDispatched = true;
