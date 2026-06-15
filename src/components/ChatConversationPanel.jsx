@@ -78,8 +78,12 @@ const COWRITER_EXTERNAL_TREE_WIDTH_STORAGE_KEY = "flopsCowriterExternalTreeWidth
 const COWRITER_EXTERNAL_TREE_DEFAULT_WIDTH_PX = 240;
 const COWRITER_EXTERNAL_TREE_OFFSET_MAX_DIFF_PX = 100;
 
-/** 与 FlopsWeb Chat.jsx 一致：首屏消息窗口与上滚分页 */
-const CHAT_MESSAGES_INITIAL_LIMIT = 400;
+/**
+ * 首屏消息窗口与上滚分页。首屏只拉尾部一小段（够铺满一屏 + 一点余量），
+ * 其余上滚按需加载——400 条会让 fetch+解密+解析明显变慢（web 同样 400 也不快），
+ * desktop 这里收窄到 60，首屏更快；不够再上滚拉 CHAT_MESSAGES_LOAD_OLDER 批。
+ */
+const CHAT_MESSAGES_INITIAL_LIMIT = 60;
 const CHAT_MESSAGES_LOAD_OLDER = 200;
 
 /** FlowDoc 网页访问域（与 FlopsWeb VITE_FLOWDOC_WEB_ORIGIN 默认值一致），用于粘贴链接转引用 */
@@ -938,6 +942,22 @@ function ChatConversationPanel({
       const rawIds = Array.isArray(layout.doc_ids) ? layout.doc_ids : [];
       const activeRaw = String(layout.active_doc_id || "").trim();
       const cid = String(panelIdRef.current || "").trim();
+
+      // 先用 raw doc_ids 同步铺出文档区骨架：拿到会话 meta 就知道左边要显示 cowriter、几个文档，
+      // 立刻把文档区（宽度/tab 数）渲染出来，内容再加载，避免「聊天先居中、文档区后弹」的布局跳动。
+      // 下面 resolve 仅在含内嵌 subdoc 时精修锚点/active，常见情况 raw ids 即锚点、结果一致。
+      if (hydrate) {
+        const provIds = [...new Set(rawIds.map((x) => String(x || "").trim()).filter(Boolean))];
+        if (provIds.length) {
+          const provActive = activeRaw && provIds.includes(activeRaw) ? activeRaw : provIds[0];
+          setChatLayoutMode("cowriter");
+          setCowriterOpenDocIds((prev) =>
+            prev.length === provIds.length && prev.every((v, i) => v === provIds[i]) ? prev : provIds,
+          );
+          setCowriterActiveDocId((prev) => prev || provActive);
+        }
+      }
+
       const resolved = await resolveCowriterLayoutFromServerIds(rawIds, activeRaw, {
         getAuthHeaders: () => getAuthHeadersRef.current(),
         conversationId: cid,
@@ -1819,6 +1839,10 @@ function ChatConversationPanel({
     inboxReloadRef.current = false;
     if (loadedRef.current) return () => {};
     if (!panelId || !coreApi || typeof coreApi.getConversation !== "function") return () => {};
+    // #3 后台 tab 懒 boot：未激活且从未 boot 过的面板，推迟到首次被切到（isActive 变 true）。
+    // 面板仍保持挂载，但不在开 app / 多 tab 恢复时一起拉 conversation + 挂文档，避免几十个请求齐发。
+    // 切到该 tab 时 isActive 翻 true → 本 effect 依赖变化重跑 → 此时 boot。
+    if (!isActive) return () => {};
     /* B1: 刚由本面板 send 创建的会话，messages 已带乐观 user + 进行中流式；server GET 会拿不到 user 还在 dedup 的瞬态，直接跳过 */
     if (assignedCidRef.current && assignedCidRef.current === panelId) {
       loadedRef.current = true;
@@ -1879,6 +1903,10 @@ function ChatConversationPanel({
               localMessages = truncateMessagesAfterLastUser(localMessages);
             }
             setMessages(localMessages);
+            // 消息已就绪即可显示，不再等 CoWriter 布局水合（那是又一次远程往返，~1s）。
+            // 提前清 bootLoading：聊天先出来，文档面板由下方 hydrate 完成后再渐进挂上。
+            // 不提前标 loadedRef.current（仍在 finally 里设），避免 hydrate 期间被 inbox 重载打断后状态不一致。
+            setBootLoading(false);
             if (conv?.cowriter_layout != null && typeof conv.cowriter_layout === "object") {
               const sq = Math.floor(Number(conv.cowriter_layout_seq ?? 0));
               cowriterLayoutSeqRef.current = Number.isFinite(sq) ? sq : 0;
@@ -1936,7 +1964,7 @@ function ChatConversationPanel({
     return () => {
       cancelled = true;
     };
-  }, [panelId, coreApi, onConversationMetaUpdate, onError, applyCowriterLayoutFromServerPayload, inboxReloadNonce]);
+  }, [panelId, coreApi, isActive, onConversationMetaUpdate, onError, applyCowriterLayoutFromServerPayload, inboxReloadNonce]);
 
   /**
    * inbox 实时:别端发消息 / 后台任务在本会话起了 run（index.js 的常驻 inbox 流派发 flopsInboxConversationRun）。
