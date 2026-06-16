@@ -1,7 +1,6 @@
-import { Fragment, useMemo, useRef, forwardRef, useImperativeHandle } from 'react';
+import { Fragment, useMemo, forwardRef, useImperativeHandle } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { defaultRangeExtractor } from '@tanstack/virtual-core';
-import { Virtuoso } from 'react-virtuoso';
 import { MarkdownContent, ContextCompressDivider, UserMessageBubbleRow } from '../flops-chat-ui';
 import { formatUsageHoverDetail, formatUsageTiny } from '../utils/formatUsage.js';
 import TaskEventCard from './TaskEventCard.jsx';
@@ -93,14 +92,9 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   renderErrorRow,
   /** 桌面：用户消息重新生成按钮额外禁用条件 */
   userMessageRegenDisabled,
-  /** 实验：用 react-virtuoso 取代 TanStack 虚拟器（上滚 prepend 由 firstItemIndex 帧级维持，不抖） */
-  useVirtuoso = false,
-  /** virtuoso 全局稳定下标基准：parent 在 prepend 时按新增行数递减，维持滚动位置 */
-  firstItemIndex = 100000,
   },
   ref,
 ) {
-  const virtuosoRef = useRef(null);
   // 只数非 isMeta 的 user：跟 server 的 after_user_index 解释口径对齐
   // （server 算 after_user_index 时跳 isMeta；前端要是把 @引用 / 附件等 isMeta
   //  也算进去，发出去的 K 会偏移，可能丢中间消息）。
@@ -174,20 +168,6 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
     return -1;
   }, [virtualRows, mergeStreamIntoLastAssistant, streaming, lastAssistantMessageIndex]);
 
-  // 稳定全局 key：viewStart + 该消息的起始 raw 下标 _key = 不随 prepend/append 漂移的绝对位置，
-  // 已存在行 key 不变 → 虚拟器保留实测高度 → 滚动锚点保住（取经 FlopsMobile）。
-  // 流式/乐观插入的消息无 _key（在末尾、不受 prepend 影响），退回本地下标且加前缀避免与 raw key 撞。
-  const computeRowKey = (r) => {
-    if (!r) return 'row-x';
-    if (r.k === 'user' || r.k === 'asst' || r.k === 'task-event') {
-      const m = messages[r.i];
-      const kk = m && typeof m._key === 'number' ? messageKeyOffset + m._key : `l${r.i}`;
-      return `${r.k}-${kk}`;
-    }
-    if (r.k === 'no-reply') return `no-reply-${r.noReplyJ}`;
-    return r.k;
-  };
-
   const virtualizer = useVirtualizer({
     count: virtualRows.length,
     getScrollElement: () => (chatMessagesScrollRef ? chatMessagesScrollRef.current : null),
@@ -201,7 +181,22 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
       if (base.includes(pinnedAsstRowIndex)) return base;
       return [...base, pinnedAsstRowIndex].sort((a, b) => a - b);
     },
-    getItemKey: (index) => computeRowKey(virtualRows[index]),
+    getItemKey: (index) => {
+      const r = virtualRows[index];
+      if (!r) return `row-${String(index)}`;
+      if (r.k === 'user' || r.k === 'asst' || r.k === 'task-event') {
+        // 稳定全局 key：viewStart + 该消息的起始 raw 下标 _key = 不随 prepend/append 漂移的绝对位置，
+        // 已存在行 key 不变 → 虚拟器保留实测高度 → 滚动锚点保住（取经 FlopsMobile）。
+        // 流式/乐观插入的消息无 _key（在末尾、不受 prepend 影响），退回本地下标且加前缀避免与 raw key 撞。
+        const m = messages[r.i];
+        const kk = m && typeof m._key === 'number' ? messageKeyOffset + m._key : `l${r.i}`;
+        return `${r.k}-${kk}`;
+      }
+      if (r.k === 'no-reply') {
+        return `no-reply-${r.noReplyJ}`;
+      }
+      return r.k;
+    },
   });
 
   useImperativeHandle(
@@ -211,15 +206,6 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
         const n = virtualRows.length;
         if (n === 0) return;
         const lastIdx = n - 1;
-        if (useVirtuoso) {
-          const run = () => virtuosoRef.current?.scrollToIndex({ index: lastIdx, align: 'end' });
-          run();
-          requestAnimationFrame(() => {
-            run();
-            requestAnimationFrame(run);
-          });
-          return;
-        }
         const run = () => {
           virtualizer.scrollToIndex(lastIdx, { align: 'end', behavior: 'auto' });
         };
@@ -242,11 +228,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
           }
           return;
         }
-        if (useVirtuoso) {
-          virtuosoRef.current?.scrollToIndex({ index: rowIdx, align: 'center' });
-        } else {
-          virtualizer.scrollToIndex(rowIdx, { align: 'center', behavior: 'auto' });
-        }
+        virtualizer.scrollToIndex(rowIdx, { align: 'center', behavior: 'auto' });
         requestAnimationFrame(() => {
           requestAnimationFrame(() => {
             if (typeof onRowVisible === 'function') {
@@ -256,7 +238,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
         });
       },
     }),
-    [virtualizer, virtualRows, useVirtuoso],
+    [virtualizer, virtualRows],
   );
 
   function renderUserAtIdx(idx) {
@@ -663,25 +645,6 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
 
   if (virtualRows.length === 0) {
     return null;
-  }
-
-  if (useVirtuoso) {
-    // react-virtuoso：动态行高 + firstItemIndex 维持上滚位置全部库内处理（不再手搓 scroll 锚定）。
-    // 复用 .chat-area-scroll 作为滚动父（customScrollParent），保留现有滚动条样式与外层布局。
-    return (
-      <Virtuoso
-        ref={virtuosoRef}
-        customScrollParent={chatMessagesScrollRef?.current || undefined}
-        data={virtualRows}
-        firstItemIndex={firstItemIndex}
-        initialTopMostItemIndex={Math.max(0, virtualRows.length - 1)}
-        followOutput={(atBottom) => (atBottom ? 'auto' : false)}
-        computeItemKey={(_index, row) => computeRowKey(row)}
-        itemContent={(_index, row) => (
-          <div className="chat-virtual-row chat-virtual-row--gapped">{renderVRow(row)}</div>
-        )}
-      />
-    );
   }
 
   return (

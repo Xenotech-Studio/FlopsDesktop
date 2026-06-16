@@ -85,9 +85,6 @@ const COWRITER_EXTERNAL_TREE_OFFSET_MAX_DIFF_PX = 100;
  */
 const CHAT_MESSAGES_INITIAL_LIMIT = 60;
 const CHAT_MESSAGES_LOAD_OLDER = 200;
-/** 实验开关：消息列表用 react-virtuoso（上滚 prepend 位置由 firstItemIndex 帧级维持，不抖） */
-const USE_VIRTUOSO = true;
-const VIRTUOSO_FIRST_ITEM_INDEX_BASE = 1_000_000;
 
 /** FlowDoc 网页访问域（与 FlopsWeb VITE_FLOWDOC_WEB_ORIGIN 默认值一致），用于粘贴链接转引用 */
 const FLOWDOC_WEB_ORIGIN = "https://doc.xenotech.studio";
@@ -424,8 +421,6 @@ function ChatConversationPanel({
   const suppressAutoScrollOnceRef = useRef(false);
   /** 同步加载闸：防并发/重复触发上滚分页（loadingOlderMessages 状态异步来不及挡） */
   const loadingOlderRef = useRef(false);
-  /** virtuoso 全局稳定下标基准：上滚 prepend 时按新增行数递减，virtuoso 据此帧级维持滚动位置 */
-  const [virtuosoFirstItemIndex, setVirtuosoFirstItemIndex] = useState(VIRTUOSO_FIRST_ITEM_INDEX_BASE);
   const fileCardScrollRefs = useRef({});
   const loadedRef = useRef(false);
   const chatAreaRef = useRef(null);
@@ -1461,13 +1456,12 @@ function ChatConversationPanel({
       if (!w || typeof w.total !== "number") return;
 
       const combined = [...older, ...curRaw];
-      const prevLocalLen = rawMessagesToLocal(curRaw).length;
       setRawServerMessages(combined);
       let lm = rawMessagesToLocal(combined);
       if (serverActiveChatV2RunIdRef.current) {
         lm = truncateMessagesAfterLastUser(lm);
       }
-      // prepend 不是「新内容到底部」，抑制本次 messages 变化触发的自动滚底
+      // prepend 不是「新内容到底部」，抑制本次 messages 变化触发的自动滚底，由下方锚点恢复定位
       suppressAutoScrollOnceRef.current = true;
       setMessages(lm);
       setMessageWindowMeta({
@@ -1475,16 +1469,11 @@ function ChatConversationPanel({
         viewStart: w.returned_start,
         hasOlder: !!w.has_older,
       });
-      if (USE_VIRTUOSO) {
-        // virtuoso：firstItemIndex 减去前插行数，库内部帧级维持滚动位置（不手动锚定）
-        const prependedRows = Math.max(0, lm.length - prevLocalLen);
-        setVirtuosoFirstItemIndex((v) => v - prependedRows);
-      } else {
-        // anchor-to-bottom：维持「滚动位置到内容底部的距离」不变（下方内容稳定 → 不变量）
-        const anchorBottom = prev && scrollEl ? prev.h - prev.t : null;
-        if (anchorBottom != null) {
-          olderScrollRestoreRef.current = { el: scrollEl, anchorBottom };
-        }
+      // anchor-to-bottom：prepend 只改顶部，下方内容（稳定 key、测量不变）不动，「滚动位置到内容底部
+      // 的距离」是不变量。加载后每帧让 scrollTop 维持这个距离 → 可见区钉在原位、内容向上延伸。
+      const anchorBottom = prev && scrollEl ? prev.h - prev.t : null;
+      if (anchorBottom != null) {
+        olderScrollRestoreRef.current = { el: scrollEl, anchorBottom };
       }
     } catch {
       /* 上滚分页失败保持当前视窗 */
@@ -1537,11 +1526,6 @@ function ChatConversationPanel({
     el.addEventListener("scroll", onScroll, { passive: true });
     return () => el.removeEventListener("scroll", onScroll);
   }, [panelId, loadingOlderMessages, messageWindowMeta, loadOlderMessages]);
-
-  // virtuoso：切会话/重载时把 firstItemIndex 复位到基准（避免跨会话累积递减导致坐标错乱）
-  useEffect(() => {
-    setVirtuosoFirstItemIndex(VIRTUOSO_FIRST_ITEM_INDEX_BASE);
-  }, [panelId]);
 
   const usageByAssistantIdx = useMemo(() => {
     const m = {};
@@ -3243,8 +3227,6 @@ function ChatConversationPanel({
                   ? messageWindowMeta.viewStart
                   : 0
               }
-              useVirtuoso={USE_VIRTUOSO}
-              virtuosoFirstItemIndex={virtuosoFirstItemIndex}
               loading={loading}
               streamingText={streamingText}
               streamBlocksForUi={streamBlocksForUi}

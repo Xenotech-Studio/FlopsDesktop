@@ -25,8 +25,6 @@ function arePropsEqual(prev, next) {
     prev.bootLoading === next.bootLoading &&
     prev.messages === next.messages &&
     prev.messageKeyOffset === next.messageKeyOffset &&
-    prev.useVirtuoso === next.useVirtuoso &&
-    prev.virtuosoFirstItemIndex === next.virtuosoFirstItemIndex &&
     prev.loading === next.loading &&
     prev.streamingText === next.streamingText &&
     prev.streamBlocksForUi === next.streamBlocksForUi &&
@@ -69,8 +67,6 @@ function ChatConversationMessagesInner({
   bootLoading,
   messages,
   messageKeyOffset,
-  useVirtuoso,
-  virtuosoFirstItemIndex,
   loading,
   streamingText,
   streamBlocksForUi,
@@ -327,8 +323,6 @@ function ChatConversationMessagesInner({
           chatMessagesScrollRef={chatMessagesScrollRef}
           messages={messages}
           messageKeyOffset={messageKeyOffset}
-          useVirtuoso={useVirtuoso}
-          firstItemIndex={virtuosoFirstItemIndex}
           conversation={conversation}
           conversationId={panelId}
           conversationFetchLoading={false}
