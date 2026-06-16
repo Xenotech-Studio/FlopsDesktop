@@ -168,11 +168,44 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
     return -1;
   }, [virtualRows, mergeStreamIntoLastAssistant, streaming, lastAssistantMessageIndex]);
 
+  // 按行类型/内容粗估高度：固定 140 对矮的 user/task 行高估、对长 assistant 行低估，行进视口时
+  // 实测纠偏幅度大 → 抖动。按内容估让初始占位接近真实高度，纠偏幅度小、几乎不抖（实测后仍会缓存精确值）。
+  const estimateRowSize = (index) => {
+    const r = virtualRows[index];
+    if (!r) return 140;
+    if (r.k === 'cc-before' || r.k === 'cc-after') return 44;
+    if (r.k === 'no-reply') return 96;
+    const m = r.i != null ? messages[r.i] : null;
+    if (r.k === 'user' || r.k === 'task-event') {
+      const len = typeof m?.content === 'string' ? m.content.length : 0;
+      // 基数含时间戳行(~20px) + 工具栏(~24px) + 气泡内边距，避免低估导致进视口纠偏
+      return Math.min(400, Math.max(92, Math.ceil(len / 48) * 22 + 92));
+    }
+    if (r.k === 'asst') {
+      let len = 0;
+      if (typeof m?.content === 'string') len += m.content.length;
+      if (Array.isArray(m?.blocks)) {
+        for (const b of m.blocks) {
+          if (typeof b?.content === 'string') len += b.content.length;
+          else len += 200; // 工具卡/文档块等非文本块给个保底高度
+        }
+      }
+      return Math.min(2400, Math.max(120, Math.ceil(len / 48) * 22 + 80));
+    }
+    return 140;
+  };
+
   const virtualizer = useVirtualizer({
     count: virtualRows.length,
     getScrollElement: () => (chatMessagesScrollRef ? chatMessagesScrollRef.current : null),
-    estimateSize: () => 140,
-    overscan: 6,
+    estimateSize: estimateRowSize,
+    // 测量四舍五入成整数：getBoundingClientRect().height 带小数，滚动时亚像素来回跳 → 虚拟器持续
+    // 重算位置 → 排版抽搐。取整后高度稳定，消除这类亚像素抖动。
+    measureElement: (element) =>
+      element ? Math.round(element.getBoundingClientRect().height) : 0,
+    // overscan 适中：太大→上滚加载时上方被测量的行多、bottom-anchor 每帧重设的过渡更明显；太小→快速
+    // 滚动即时解析 markdown 来不及。8 兼顾。
+    overscan: 8,
     /** 与 .chat-messages-inner 底缝、底部锚点协调 */
     scrollPaddingEnd: 8,
     rangeExtractor: (range) => {

@@ -1494,8 +1494,8 @@ function ChatConversationPanel({
       loadingOlderRef.current = false;
       return;
     }
-    // 每帧维持「距底距离」不变 → 可见区钉在原位、内容向上延伸；高度稳定后释放加载闸（全程闸 true 挡
-    // onScroll 防连环触发）。详见 loadOlderMessages 的 anchorBottom 注释。
+    // 每帧维持「距内容底部距离」不变（下方内容稳定 → 距底是不变量），随上方行被测量、scrollHeight 增长
+    // 跟着重设，最终落到正确位置；高度稳定后释放加载闸（全程闸 true 挡 onScroll 防连环触发）。
     let tries = 0;
     let lastH = -1;
     const tick = () => {
@@ -1822,28 +1822,9 @@ function ChatConversationPanel({
     });
   }, [currentAssistantBlocks]);
 
-  useEffect(() => {
-    if (!isActive) return;
-    const root = chatAreaRef.current;
-    if (!root) return;
-    const els = root.querySelectorAll(".tool-card-expand-row[data-card-key]");
-    if (els.length === 0) return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        setStickyExpandVisibleByKey((prev) => {
-          const next = { ...prev };
-          entries.forEach((entry) => {
-            const k = entry.target.dataset.cardKey;
-            if (k != null) next[k] = !entry.isIntersecting;
-          });
-          return next;
-        });
-      },
-      { root: null, rootMargin: "0px", threshold: 0 },
-    );
-    els.forEach((el) => observer.observe(el));
-    return () => observer.disconnect();
-  }, [isActive, messages, currentAssistantBlocks, toolCardViewMode]);
+  // 浮动 sticky 展开条已停用（见 ToolCardFrame）：原先这里用 IntersectionObserver 监视每个展开条是否
+  // 出视口、随滚动 setState 控制浮条显隐——但浮条占高度，显隐即让卡片高度跳 → 抖动 + 反馈循环；且这个
+  // setState 本身每次滚动都触发重渲染。一并停用，滚动时不再因此抖/churn。
 
   useEffect(() => {
     /* B1：欢迎面板 panelId="" → cid 的"自我接管"不算切换会话，不要清掉用户在 streaming 中
