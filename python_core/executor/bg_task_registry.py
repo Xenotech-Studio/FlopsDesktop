@@ -24,7 +24,7 @@ import sys
 import threading
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -54,7 +54,9 @@ def default_task_log_dir() -> Path:
 
 
 def _now_iso() -> str:
-    return datetime.now().isoformat(timespec="seconds")
+    # tz-aware UTC（带 +00:00），让前端 new Date() 能正确换算到浏览器本地时区。
+    # 早先用 datetime.now()（裸本地时间无 offset），服务器跑 Core 时会被前端当本地时间，差一个时区。
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def _collapse_carriage_returns(text: str) -> str:
