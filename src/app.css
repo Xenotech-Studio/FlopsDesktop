@@ -3202,10 +3202,20 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
 
 /* 停用虚拟化：开启浏览器原生 scroll anchoring（auto），由它自动维持位置——上滚 prepend 后图片撑高、
    工具结果折叠等异步高度变化都在视口上方，浏览器会自动补偿、视口纹丝不动。唯一盲区是 scrollTop≈0
-   时 anchoring 被禁用，那种情况在 JS 里手动补差额（见 loadOlderMessages）。contain:layout 会隔离布局，取消。 */
+   时 anchoring 被禁用，那种情况在 JS 里手动补差额（见 loadOlderMessages）。
+   contain 必须取消：基类的 contain:paint 会把绘制裁剪到滚动容器内、并建层叠上下文，导致子树里
+   渲染的确认弹窗遮罩盖不住上方 tab（透出来）；非虚拟化下浮层需逃出滚动容器，故关掉 contain。 */
 .chat-area-scroll--nonvirtual {
   overflow-anchor: auto;
   contain: none;
+}
+
+/* 实验：非虚拟化下让浏览器跳过屏外行的渲染/布局/绘制（不卸载 DOM，锚点钉位/查询仍有效）。
+   contain-intrinsic-size 用 auto + 兜底高度：浏览器记住每行首次实测高度，回滚不抖；从没渲染过的
+   屏外行才用兜底估高（首次滚过可能轻微抖动，之后记住）。由 USE_ROW_CV 开关挂上 --rowcv。 */
+.chat-area-scroll--rowcv .chat-virtual-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 360px;
 }
 
 /* 实际消息网格：限宽居中；父级 .chat-area-scroll 保持全宽以贴合窗口右缘滚动条 */

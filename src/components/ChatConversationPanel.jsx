@@ -90,6 +90,11 @@ const CHAT_MESSAGES_LOAD_OLDER = 200;
  *  不再手动 bottom-anchor。代价：超长对话全挂 DOM。关掉即回 TanStack 虚拟化。 */
 const USE_NON_VIRTUAL = true;
 
+/** 实验开关：给非虚拟化的每行加 content-visibility:auto，让浏览器跳过屏外行的渲染/布局/绘制
+ *  （接近虚拟化的收益但不卸载 DOM，锚点钉位/滚动稳定都保留）。代价：首次滚过「从没渲染过的屏外行」
+ *  时用 intrinsic-size 估高、可能有一次轻微抖动（之后 auto 记住实测高度不再抖）。关掉即全量渲染。 */
+const USE_ROW_CV = true;
+
 /** FlowDoc 网页访问域（与 FlopsWeb VITE_FLOWDOC_WEB_ORIGIN 默认值一致），用于粘贴链接转引用 */
 const FLOWDOC_WEB_ORIGIN = "https://doc.xenotech.studio";
 
@@ -423,6 +428,8 @@ function ChatConversationPanel({
   const olderScrollRestoreRef = useRef(null);
   /** 上滚加载更早消息 prepend 那一次：抑制随后的自动滚底 effect，保住锚点恢复位置 */
   const suppressAutoScrollOnceRef = useRef(false);
+  /** 用户主动发消息那一次：无条件贴底（不走「距底<100」的流式跟随判断，否则新气泡撑高后就判为「不在底部」而不滚） */
+  const forceSnapOnceRef = useRef(false);
   /** 同步加载闸：防并发/重复触发上滚分页（loadingOlderMessages 状态异步来不及挡） */
   const loadingOlderRef = useRef(false);
   const fileCardScrollRefs = useRef({});
@@ -1869,6 +1876,12 @@ function ChatConversationPanel({
     }
     const root = chatAreaRef.current;
     if (!root) return;
+    // 用户刚发消息：无条件贴底（早于 loading 判断，否则被流式跟随的 near-bottom 拦掉）
+    if (forceSnapOnceRef.current) {
+      forceSnapOnceRef.current = false;
+      snapChatThreadToEndDesktop(chatAreaRef, virtualMessageListRef);
+      return;
+    }
     const streamingFromResumeUi = Boolean(v2ResumeRunId && loading);
     if (bootLoading || !loading || streamingFromResumeUi) {
       snapChatThreadToEndDesktop(chatAreaRef, virtualMessageListRef);
@@ -2298,6 +2311,9 @@ function ChatConversationPanel({
     setStreamStatus("thinking");
     const optimisticMeta = { timestamp: new Date().toISOString() };
     if (refsSnapshot.length > 0) optimisticMeta.flops_refs = refsSnapshot;
+    // 发送是用户主动行为：本次消息变化无条件贴底（loading 此刻已 true，否则会落到「距底<100」的流式
+    // 跟随判断，而新用户气泡刚撑高 scrollHeight → 判为不在底部 → 不滚）
+    forceSnapOnceRef.current = true;
     setMessages((prev) => [...prev, { role: "user", content: userMessage, metadata: optimisticMeta }]);
 
     try {
@@ -3258,7 +3274,7 @@ function ChatConversationPanel({
         <ChatScrollRootContext.Provider value={chatAreaRef}>
         <div
           ref={chatAreaRef}
-          className={`chat-area-scroll${conversationDeleted ? " chat-area-scroll--conversation-deleted" : ""}${USE_NON_VIRTUAL ? " chat-area-scroll--nonvirtual" : ""}`}
+          className={`chat-area-scroll${conversationDeleted ? " chat-area-scroll--conversation-deleted" : ""}${USE_NON_VIRTUAL ? " chat-area-scroll--nonvirtual" : ""}${USE_NON_VIRTUAL && USE_ROW_CV ? " chat-area-scroll--rowcv" : ""}`}
         >
           <div className="chat-area-scroll-inner">
             {messageWindowMeta?.hasOlder ? (
