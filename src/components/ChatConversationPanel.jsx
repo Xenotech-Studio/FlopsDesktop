@@ -1,4 +1,5 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import {
   mergeDocumentBlocks,
   UsageHoverTooltip,
@@ -85,6 +86,9 @@ const COWRITER_EXTERNAL_TREE_OFFSET_MAX_DIFF_PX = 100;
  */
 const CHAT_MESSAGES_INITIAL_LIMIT = 60;
 const CHAT_MESSAGES_LOAD_OLDER = 200;
+/** 实验开关：停用聊天列表虚拟化——所有消息按文档流渲染，位置由浏览器原生 overflow-anchor 维持，
+ *  不再手动 bottom-anchor。代价：超长对话全挂 DOM。关掉即回 TanStack 虚拟化。 */
+const USE_NON_VIRTUAL = true;
 
 /** FlowDoc 网页访问域（与 FlopsWeb VITE_FLOWDOC_WEB_ORIGIN 默认值一致），用于粘贴链接转引用 */
 const FLOWDOC_WEB_ORIGIN = "https://doc.xenotech.studio";
@@ -1445,6 +1449,8 @@ function ChatConversationPanel({
 
     loadingOlderRef.current = true;
     setLoadingOlderMessages(true);
+    // 非虚拟化下加载闸由「异步撑高补偿」结束时释放（见下方 settle）；置位后 finally 不立即释放
+    let gateHeldBySettle = false;
     try {
       const data = await coreApi.getConversationMessagesBefore({
         conversationId: panelId,
@@ -1456,32 +1462,101 @@ function ChatConversationPanel({
       if (!w || typeof w.total !== "number") return;
 
       const combined = [...older, ...curRaw];
-      setRawServerMessages(combined);
       let lm = rawMessagesToLocal(combined);
       if (serverActiveChatV2RunIdRef.current) {
         lm = truncateMessagesAfterLastUser(lm);
       }
-      // prepend 不是「新内容到底部」，抑制本次 messages 变化触发的自动滚底，由下方锚点恢复定位
+      // prepend 不是「新内容到底部」，抑制本次 messages 变化触发的自动滚底
       suppressAutoScrollOnceRef.current = true;
-      setMessages(lm);
-      setMessageWindowMeta({
-        total: w.total,
-        viewStart: w.returned_start,
-        hasOlder: !!w.has_older,
-      });
-      // anchor-to-bottom：prepend 只改顶部，下方内容（稳定 key、测量不变）不动，「滚动位置到内容底部
-      // 的距离」是不变量。加载后每帧让 scrollTop 维持这个距离 → 可见区钉在原位、内容向上延伸。
-      const anchorBottom = prev && scrollEl ? prev.h - prev.t : null;
-      if (anchorBottom != null) {
-        olderScrollRestoreRef.current = { el: scrollEl, anchorBottom };
+      const wmeta = { total: w.total, viewStart: w.returned_start, hasOlder: !!w.has_older };
+
+      if (USE_NON_VIRTUAL && scrollEl) {
+        // 锚定一个具体 DOM 节点（视口顶部那条既有消息），而不是用 scrollHeight 差值补偿。
+        // 预置的旧消息全部插入到锚点之上；那块区域之后无论被异步撑高(图片加载)还是暴缩(工具卡 /
+        // 思考块「先展开后折叠」)，只要每帧把锚点节点钉回它原来的视口位置，锚点下方的所有内容就纹丝
+        // 不动。scrollHeight 差值法对此无能为力：差值按「collapse 前的瞬时高」算，折叠发生后就偏了，
+        // 这正是「某些有大段工具结果的对话向下跳、另一些不跳」的根因。
+        // data-row-key = messageKeyOffset(viewStart)+_key，prepend 后 viewStart 降、_key 升、绝对值
+        // 不变，故同一条既有消息在 prepend 前后 key 一致，可据此重新定位锚点节点。
+        const rowKey = (r) => r.getAttribute("data-row-key");
+        const findRow = (key) => {
+          const rows = scrollEl.querySelectorAll(".chat-virtual-row[data-row-key]");
+          for (const r of rows) if (rowKey(r) === key) return r;
+          return null;
+        };
+        // 选锚点：视口顶部第一条「消息行」(top>=0)。必须跳过 cc-before / no-reply 等分隔行——它们
+        // 的 key 不带绝对编号、prepend 后位置会重算 → 对不上 → 钉不住。只有 user-/asst-/task-event-
+        // 这类带绝对 key(messageKeyOffset+_key)的消息行在 prepend 前后 key 不变，才能重新定位。
+        const isMsgKey = (k) => /^(user|asst|task-event)-/.test(k || "");
+        let anchorKey = null;
+        let targetGap = 0;
+        {
+          const top0 = scrollEl.getBoundingClientRect().top;
+          const rows = scrollEl.querySelectorAll(".chat-virtual-row[data-row-key]");
+          const msgRows = [];
+          for (const r of rows) {
+            const k = rowKey(r);
+            if (isMsgKey(k)) msgRows.push({ k, top: r.getBoundingClientRect().top - top0 });
+          }
+          // 跳过第一条消息气泡：它跨 older|curRaw 边界，prepend 后可能吸收 older 尾部消息，其
+          // groupStartRawIndex(_key) 会指向 older → key 变化 → 钉不住。第二条往后的气泡起点不受
+          // 合并影响，key 在 prepend 前后恒定，是可靠锚点。
+          const cands = msgRows.length > 1 ? msgRows.slice(1) : msgRows;
+          const chosen = cands.find((c) => c.top >= 0) || cands[0] || null;
+          if (chosen) {
+            anchorKey = chosen.k;
+            targetGap = chosen.top;
+          }
+        }
+        // settle 期间关掉 overflow-anchor：我们手动钉锚点，避免浏览器再插一脚造成双重补偿
+        scrollEl.style.overflowAnchor = "none";
+        const pin = () => {
+          const node = anchorKey ? findRow(anchorKey) : null;
+          if (!node) return;
+          const cur = node.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top;
+          const diff = cur - targetGap;
+          if (Math.abs(diff) > 0.5) scrollEl.scrollTop += diff;
+        };
+        flushSync(() => {
+          setRawServerMessages(combined);
+          setMessages(lm);
+          setMessageWindowMeta(wmeta);
+        });
+        pin(); // 同步先钉一次（覆盖 flushSync 后的瞬时高度）
+        // 锚点之上的异步高度变化(图片撑高、块折叠)会持续若干帧，每帧重钉，直到连续 3 帧稳定。
+        gateHeldBySettle = true;
+        let n = 0;
+        let stable = 0;
+        const rel = () => {
+          const before = scrollEl.scrollTop;
+          pin();
+          if (Math.abs(scrollEl.scrollTop - before) < 0.5) stable += 1;
+          else stable = 0;
+          if (stable >= 3 || n >= 40) {
+            scrollEl.style.overflowAnchor = "auto";
+            loadingOlderRef.current = false;
+            return;
+          }
+          n += 1;
+          requestAnimationFrame(rel);
+        };
+        requestAnimationFrame(rel);
+      } else {
+        setRawServerMessages(combined);
+        setMessages(lm);
+        setMessageWindowMeta(wmeta);
+        // 虚拟化：行陆续测量、scrollHeight 增长，交恢复 effect 每帧维持「距底距离」
+        const anchorBottom = prev && scrollEl ? prev.h - prev.t : null;
+        if (anchorBottom != null) {
+          olderScrollRestoreRef.current = { el: scrollEl, anchorBottom };
+        }
       }
     } catch {
       /* 上滚分页失败保持当前视窗 */
     } finally {
       setLoadingOlderMessages(false);
-      // 有锚点恢复待办时，加载闸由恢复 effect settle 后释放（防恢复过渡期被 onScroll 连环触发）；
-      // 否则这里立即释放。
-      if (!olderScrollRestoreRef.current) loadingOlderRef.current = false;
+      // 虚拟化的锚点恢复 effect、或非虚拟化的异步撑高 settle，各自结束时释放加载闸；否则这里立即释放。
+      if (!olderScrollRestoreRef.current && !gateHeldBySettle) loadingOlderRef.current = false;
     }
   }, [panelId, coreApi, messageWindowMeta, rawServerMessages]);
 
@@ -1489,13 +1564,13 @@ function ChatConversationPanel({
     const r = olderScrollRestoreRef.current;
     if (!r) return;
     olderScrollRestoreRef.current = null;
+    // 仅虚拟化走这里（非虚拟化已在 loadOlderMessages 内用 flushSync 同步恢复，不设 olderScrollRestoreRef）。
     const { el, anchorBottom } = r;
     if (!el) {
       loadingOlderRef.current = false;
       return;
     }
-    // 每帧维持「距内容底部距离」不变（下方内容稳定 → 距底是不变量），随上方行被测量、scrollHeight 增长
-    // 跟着重设，最终落到正确位置；高度稳定后释放加载闸（全程闸 true 挡 onScroll 防连环触发）。
+    // 虚拟化：行陆续被测量、scrollHeight 增长，每帧维持「距底距离」直到稳定（落点对、但有过渡）。
     let tries = 0;
     let lastH = -1;
     const tick = () => {
@@ -3183,7 +3258,7 @@ function ChatConversationPanel({
         <ChatScrollRootContext.Provider value={chatAreaRef}>
         <div
           ref={chatAreaRef}
-          className={`chat-area-scroll${conversationDeleted ? " chat-area-scroll--conversation-deleted" : ""}`}
+          className={`chat-area-scroll${conversationDeleted ? " chat-area-scroll--conversation-deleted" : ""}${USE_NON_VIRTUAL ? " chat-area-scroll--nonvirtual" : ""}`}
         >
           <div className="chat-area-scroll-inner">
             {messageWindowMeta?.hasOlder ? (
@@ -3208,6 +3283,7 @@ function ChatConversationPanel({
                   ? messageWindowMeta.viewStart
                   : 0
               }
+              nonVirtual={USE_NON_VIRTUAL}
               loading={loading}
               streamingText={streamingText}
               streamBlocksForUi={streamBlocksForUi}

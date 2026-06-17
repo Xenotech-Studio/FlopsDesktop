@@ -3200,6 +3200,14 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   scrollbar-color: rgba(0, 0, 0, 0.22) transparent;
 }
 
+/* 停用虚拟化：开启浏览器原生 scroll anchoring（auto），由它自动维持位置——上滚 prepend 后图片撑高、
+   工具结果折叠等异步高度变化都在视口上方，浏览器会自动补偿、视口纹丝不动。唯一盲区是 scrollTop≈0
+   时 anchoring 被禁用，那种情况在 JS 里手动补差额（见 loadOlderMessages）。contain:layout 会隔离布局，取消。 */
+.chat-area-scroll--nonvirtual {
+  overflow-anchor: auto;
+  contain: none;
+}
+
 /* 实际消息网格：限宽居中；父级 .chat-area-scroll 保持全宽以贴合窗口右缘滚动条 */
 .chat-area-scroll-inner {
   max-width: var(--chat-content-max-width);

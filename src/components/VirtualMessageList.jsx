@@ -92,6 +92,9 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   renderErrorRow,
   /** 桌面：用户消息重新生成按钮额外禁用条件 */
   userMessageRegenDisabled,
+  /** 实验：停用虚拟化——所有行直接按文档流渲染（无估算/测量/绝对定位），让浏览器原生 scroll
+   *  anchoring(overflow-anchor) 接管，普通滚动与上滚加载位置都由浏览器自动维持，无抖、无过渡。 */
+  nonVirtual = false,
   },
   ref,
 ) {
@@ -195,6 +198,19 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
     return 140;
   };
 
+  // 稳定全局 key：viewStart + 该消息的起始 raw 下标 _key = 不随 prepend/append 漂移的绝对位置。
+  // 流式/乐观插入的消息无 _key（在末尾、不受 prepend 影响），退回本地下标且加前缀避免与 raw key 撞。
+  const computeRowKey = (r) => {
+    if (!r) return 'row-x';
+    if (r.k === 'user' || r.k === 'asst' || r.k === 'task-event') {
+      const m = messages[r.i];
+      const kk = m && typeof m._key === 'number' ? messageKeyOffset + m._key : `l${r.i}`;
+      return `${r.k}-${kk}`;
+    }
+    if (r.k === 'no-reply') return `no-reply-${r.noReplyJ}`;
+    return r.k;
+  };
+
   const virtualizer = useVirtualizer({
     count: virtualRows.length,
     getScrollElement: () => (chatMessagesScrollRef ? chatMessagesScrollRef.current : null),
@@ -214,22 +230,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
       if (base.includes(pinnedAsstRowIndex)) return base;
       return [...base, pinnedAsstRowIndex].sort((a, b) => a - b);
     },
-    getItemKey: (index) => {
-      const r = virtualRows[index];
-      if (!r) return `row-${String(index)}`;
-      if (r.k === 'user' || r.k === 'asst' || r.k === 'task-event') {
-        // 稳定全局 key：viewStart + 该消息的起始 raw 下标 _key = 不随 prepend/append 漂移的绝对位置，
-        // 已存在行 key 不变 → 虚拟器保留实测高度 → 滚动锚点保住（取经 FlopsMobile）。
-        // 流式/乐观插入的消息无 _key（在末尾、不受 prepend 影响），退回本地下标且加前缀避免与 raw key 撞。
-        const m = messages[r.i];
-        const kk = m && typeof m._key === 'number' ? messageKeyOffset + m._key : `l${r.i}`;
-        return `${r.k}-${kk}`;
-      }
-      if (r.k === 'no-reply') {
-        return `no-reply-${r.noReplyJ}`;
-      }
-      return r.k;
-    },
+    getItemKey: (index) => computeRowKey(virtualRows[index]),
   });
 
   useImperativeHandle(
@@ -238,6 +239,19 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
       scrollToEnd: () => {
         const n = virtualRows.length;
         if (n === 0) return;
+        if (nonVirtual) {
+          const el = chatMessagesScrollRef ? chatMessagesScrollRef.current : null;
+          if (!el) return;
+          const run = () => {
+            el.scrollTop = el.scrollHeight;
+          };
+          run();
+          requestAnimationFrame(() => {
+            run();
+            requestAnimationFrame(run);
+          });
+          return;
+        }
         const lastIdx = n - 1;
         const run = () => {
           virtualizer.scrollToIndex(lastIdx, { align: 'end', behavior: 'auto' });
@@ -261,6 +275,18 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
           }
           return;
         }
+        if (nonVirtual) {
+          // 非虚拟化：所有行已挂载，直接用 querySelector 把摘要分界行滚到中间
+          const el = chatMessagesScrollRef ? chatMessagesScrollRef.current : null;
+          const rowEl = el?.querySelectorAll?.('.chat-virtual-row')?.[rowIdx];
+          rowEl?.scrollIntoView?.({ block: 'center', behavior: 'auto' });
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+              if (typeof onRowVisible === 'function') onRowVisible();
+            });
+          });
+          return;
+        }
         virtualizer.scrollToIndex(rowIdx, { align: 'center', behavior: 'auto' });
         requestAnimationFrame(() => {
           requestAnimationFrame(() => {
@@ -271,7 +297,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
         });
       },
     }),
-    [virtualizer, virtualRows],
+    [virtualizer, virtualRows, nonVirtual, chatMessagesScrollRef],
   );
 
   function renderUserAtIdx(idx) {
@@ -678,6 +704,25 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
 
   if (virtualRows.length === 0) {
     return null;
+  }
+
+  if (nonVirtual) {
+    // 停用虚拟化：所有行按文档流渲染（无绝对定位/transform），让浏览器 overflow-anchor 原生维持位置
+    return (
+      <div className="chat-virtual-outer" style={{ position: 'relative', width: '100%' }}>
+        {virtualRows.map((row, index) => (
+          <div
+            key={computeRowKey(row)}
+            data-row-key={computeRowKey(row)}
+            className={
+              index < virtualRows.length - 1 ? 'chat-virtual-row chat-virtual-row--gapped' : 'chat-virtual-row'
+            }
+          >
+            {renderVRow(row)}
+          </div>
+        ))}
+      </div>
+    );
   }
 
   return (
