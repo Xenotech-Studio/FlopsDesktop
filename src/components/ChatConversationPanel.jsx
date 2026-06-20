@@ -141,6 +141,9 @@ function applyMessageWindowFromApiPayload(setter, conv) {
       total: mw.total,
       viewStart: mw.returned_start,
       hasOlder: !!mw.has_older,
+      // 窗口前缀（开头到 viewStart）里的非-meta user 数：发 after_user_index 时补上，把窗口相对
+      // 序号还原成服务器要的全量绝对序号（否则窗口没含开头时会回退到更早的轮次）。
+      userCountBefore: typeof mw.user_count_before === "number" ? mw.user_count_before : 0,
     });
   } else {
     setter(null);
@@ -1482,7 +1485,12 @@ function ChatConversationPanel({
       }
       // prepend 不是「新内容到底部」，抑制本次 messages 变化触发的自动滚底
       suppressAutoScrollOnceRef.current = true;
-      const wmeta = { total: w.total, viewStart: w.returned_start, hasOlder: !!w.has_older };
+      const wmeta = {
+        total: w.total,
+        viewStart: w.returned_start,
+        hasOlder: !!w.has_older,
+        userCountBefore: typeof w.user_count_before === "number" ? w.user_count_before : 0,
+      };
 
       if (USE_NON_VIRTUAL && scrollEl) {
         // 锚定一个具体 DOM 节点（视口顶部那条既有消息），而不是用 scrollHeight 差值补偿。
@@ -2548,7 +2556,9 @@ function ChatConversationPanel({
               regenerate: true,
               ...(reprocessTaskId
                 ? { regenerate_after_task_id: reprocessTaskId }
-                : { after_user_index: afterUserIndex }),
+                : // server 的 after_user_index 按 conv 全量数非-meta user；本地 afterUserIndex 是窗口内数的，
+                  // 补回窗口前缀的 user 数还原成绝对序号（取经 FlopsWeb），否则窗口没含开头时会回退过早。
+                  { after_user_index: afterUserIndex + (messageWindowMeta?.userCountBefore || 0) }),
               ...(editedMessage !== undefined ? { message: editedMessage } : {}),
               ...(Array.isArray(editedFlopsRefs) && editedFlopsRefs.length > 0
                 ? { flops_refs: editedFlopsRefs }
