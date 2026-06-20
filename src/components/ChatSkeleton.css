@@ -1,0 +1,134 @@
+/* 聊天骨架屏：柔和圆角块 + 流动 shimmer，贴合气泡布局（assistant 左 / user 右）。
+   颜色用半透明中性灰，自动适配明暗；shimmer 高光带在两种主题下都比底色更亮。 */
+.chat-skeleton {
+  --sk-base: rgba(15, 23, 42, 0.07);
+  --sk-hi: rgba(15, 23, 42, 0.13);
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  padding: 16px 0 8px;
+}
+
+html[data-theme="dark"] .chat-skeleton {
+  --sk-base: rgba(255, 255, 255, 0.06);
+  --sk-hi: rgba(255, 255, 255, 0.13);
+}
+
+.chat-skeleton-row {
+  display: flex;
+}
+.chat-skeleton-row--assistant {
+  justify-content: flex-start;
+}
+.chat-skeleton-row--user {
+  justify-content: flex-end;
+}
+
+.chat-skeleton-bubble {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  /* assistant：占满正文宽，贴合真实 agent 消息（整段全宽换行），不要像用户消息那么窄 */
+  max-width: 100%;
+  min-width: 120px;
+}
+.chat-skeleton-row--user .chat-skeleton-bubble {
+  max-width: 60%;
+  align-items: flex-end;
+}
+
+.chat-skeleton-pill {
+  width: 60px;
+  height: 11px;
+  border-radius: 6px;
+  margin-bottom: 2px;
+  opacity: 0.85;
+}
+.chat-skeleton-line {
+  height: 13px;
+  border-radius: 7px;
+  min-width: 28px;
+}
+
+/* 文档骨架（CoWriter 文档区占位）：标题 + 副标题 + 段落/小标题 */
+.chat-skeleton--doc {
+  gap: 0;
+  padding: 30px 26px 0;
+}
+.chat-skeleton-doc-title {
+  width: 56%;
+  height: 26px;
+  border-radius: 8px;
+  margin-bottom: 14px;
+}
+.chat-skeleton-doc-meta {
+  width: 30%;
+  height: 12px;
+  border-radius: 6px;
+  margin-bottom: 30px;
+  opacity: 0.7;
+}
+.chat-skeleton-doc-head {
+  height: 18px;
+  border-radius: 7px;
+  margin: 26px 0 14px;
+}
+.chat-skeleton-doc-para {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+/* 文档目录侧栏骨架：一列缩进条目 */
+.chat-skeleton--tree {
+  gap: 14px;
+  padding: 20px 14px 0;
+}
+.chat-skeleton-tree-item {
+  height: 12px;
+}
+
+/* shimmer：底色 + 一条更亮的高光带横向扫过 */
+.chat-skeleton-pill,
+.chat-skeleton-line,
+.chat-skeleton-doc-title,
+.chat-skeleton-doc-meta,
+.chat-skeleton-doc-head {
+  background-image: linear-gradient(
+    100deg,
+    var(--sk-base) 28%,
+    var(--sk-hi) 48%,
+    var(--sk-base) 68%
+  );
+  background-size: 220% 100%;
+  background-color: var(--sk-base);
+  animation: chat-skeleton-shimmer 1.5s ease-in-out infinite;
+}
+
+/* 每行错开起始相位，整片骨架像有一道光顺着流下来 */
+.chat-skeleton-row:nth-child(2n) .chat-skeleton-line {
+  animation-delay: 0.18s;
+}
+.chat-skeleton-row:nth-child(3n) .chat-skeleton-line {
+  animation-delay: 0.34s;
+}
+
+@keyframes chat-skeleton-shimmer {
+  0% {
+    background-position: 180% 0;
+  }
+  100% {
+    background-position: -80% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-skeleton-pill,
+  .chat-skeleton-line,
+  .chat-skeleton-doc-title,
+  .chat-skeleton-doc-meta,
+  .chat-skeleton-doc-head {
+    animation: none;
+    background-image: none;
+  }
+}

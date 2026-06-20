@@ -13,6 +13,7 @@ import TaskEventCard from "./TaskEventCard.jsx";
 import { formatUsageTiny, formatUsageHoverDetail } from "../utils/formatUsage.js";
 import { isToolPackageNav } from "../utils/chatToolPackageNav.js";
 import VirtualMessageList from "./VirtualMessageList.jsx";
+import ChatSkeleton from "./ChatSkeleton.jsx";
 
 function arePropsEqual(prev, next) {
   return (
@@ -312,7 +313,7 @@ function ChatConversationMessagesInner({
           </button>
         </div>
       ) : null}
-      {!conversationDeleted && bootLoading ? <div className="empty">加载中…</div> : null}
+      {!conversationDeleted && bootLoading ? <ChatSkeleton /> : null}
       {!conversationDeleted && !bootLoading && messages.length === 0 ? (
         <div className="empty">No messages yet. Start with a greeting.</div>
       ) : null}

@@ -10,6 +10,7 @@ import {
   ConversationAttachmentsContext,
 } from "../flops-chat-ui";
 import ChatConversationMessages from "./ChatConversationMessages.jsx";
+import ChatSkeleton from "./ChatSkeleton.jsx";
 import ComposerContextRing from "./ComposerContextRing.jsx";
 import ComposerExecutorPill from "./ComposerExecutorPill.jsx";
 import AgentPicker from "./AgentPicker.jsx";
@@ -204,6 +205,9 @@ function scrollChatToContextCompressCentered(scrollRootRef) {
 function ChatConversationPanel({
   panelId,
   isActive,
+  /** 列表项里带来的 cowriter_layout（GET /api/conversations 已返回）：boot 期间就知道要不要铺文档骨架，
+   *  不必等 getConversation 那次（meta+消息绑定、逐条解密慢）才知道。 */
+  initialCowriterLayout,
   /** 登录会话：CoWriter 直连远端 FlowDoc 所需 */
   session,
   coreApi,
@@ -2807,14 +2811,33 @@ function ChatConversationPanel({
     String(session?.access_token || "").trim().length > 0 &&
     String(session?.server_base_url || "").trim().length > 0;
 
+  // 列表 meta 里的 cowriter_layout（GET /api/conversations 已返回 layout_mode/doc_ids）：mount 即知道
+  // 这个对话是不是 cowriter、几个文档——无需等 getConversation（meta 和消息绑定、逐条解密慢）。据此在
+  // 首屏就摆出「文档骨架 + 消息骨架」的分栏，而不是只居中一个消息骨架，直到真实文档区水合替换。
+  const bootCowriterHint = useMemo(() => {
+    const l = initialCowriterLayout;
+    return !!(
+      l &&
+      typeof l === "object" &&
+      String(l.layout_mode || "") !== "default" &&
+      Array.isArray(l.doc_ids) &&
+      l.doc_ids.length > 0
+    );
+  }, [initialCowriterLayout]);
+  const bootDocSkeletonVisible =
+    bootLoading && bootCowriterHint && !conversationDeleted && !cowriterVisible;
+  // boot 文档骨架与真实 cowriter 共用同一套布局数学（文档区宽/正文宽/wide-tree 判定/外置目录 padding），
+  // 这样骨架阶段就按实时测量算出真实分栏尺寸（含侧栏），水合成真实文档区时尺寸不跳。
+  const cowriterLayoutActive = cowriterVisible || bootDocSkeletonVisible;
+
   const cowriterPaneEffectiveWidthPx = useMemo(() => {
-    if (!cowriterVisible) return cowriterPaneWidth;
+    if (!cowriterLayoutActive) return cowriterPaneWidth;
     const row = chatBodyRowWidthPx;
     return effectiveCowriterPaneWidthPx(cowriterPaneWidth, row, cowriterChromeTextPreset);
-  }, [cowriterVisible, cowriterPaneWidth, chatBodyRowWidthPx, cowriterChromeTextPreset]);
+  }, [cowriterLayoutActive, cowriterPaneWidth, chatBodyRowWidthPx, cowriterChromeTextPreset]);
 
   const effectiveCowriterChatContentMaxPx = useMemo(() => {
-    if (!cowriterVisible) {
+    if (!cowriterLayoutActive) {
       return clampCowriterChatContentMaxWidthPx(
         cowriterChatContentUserPx,
         0,
@@ -2826,7 +2849,7 @@ function ChatConversationPanel({
       chatBodyMainWidthPx,
       COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
     );
-  }, [cowriterVisible, cowriterChatContentUserPx, chatBodyMainWidthPx]);
+  }, [cowriterLayoutActive, cowriterChatContentUserPx, chatBodyMainWidthPx]);
 
   /** 与 FlopsWeb Chat.jsx 一致：窄窗下正文已占满列宽时隐藏右侧拖拽条，避免 handle 的 left+gap 溢出触发横向滚动；拖拽中仍显示 */
   const cowriterChatColumnResizeHandleEligible = useMemo(() => {
@@ -2861,7 +2884,7 @@ function ChatConversationPanel({
    * CHAT_MAIN_MAX_W = cowriterChatMainLayoutOuterPx（正文 max-width + 左右 inline pad）。
    */
   const cowriterWideTreeActive = useMemo(() => {
-    if (!cowriterVisible) return false;
+    if (!cowriterLayoutActive) return false;
     const CHAT_MAIN_MAX_W = cowriterChatMainLayoutOuterPx;
     const DOC_SHELL_MARGIN_H = 40;
     const TREE_OCCUPY_W = cowriterExternalTreeWidth + 12;
@@ -2869,10 +2892,10 @@ function ChatConversationPanel({
     const totalNeeded =
       TREE_OCCUPY_W + cowriterPaneEffectiveWidthPx + DOC_SHELL_MARGIN_H + CHAT_MAIN_MAX_W + SAFE_PADDING;
     return chatBodyRowWidthPx >= totalNeeded;
-  }, [cowriterVisible, cowriterPaneEffectiveWidthPx, chatBodyRowWidthPx, cowriterExternalTreeWidth, cowriterChatMainLayoutOuterPx]);
+  }, [cowriterLayoutActive, cowriterPaneEffectiveWidthPx, chatBodyRowWidthPx, cowriterExternalTreeWidth, cowriterChatMainLayoutOuterPx]);
 
   const cowriterGroupPaddingLeft = useMemo(() => {
-    if (!cowriterVisible) return 0;
+    if (!cowriterLayoutActive) return 0;
     const CHAT_MAIN_MAX_W = cowriterChatMainLayoutOuterPx;
     const DOC_SHELL_MARGIN_H = 40;
     const TREE_OCCUPY_W = cowriterWideTreeActive ? cowriterExternalTreeWidth + 12 : 0;
@@ -2889,7 +2912,7 @@ function ChatConversationPanel({
     } else {
       return (freeSpace - maxDiff) / 2;
     }
-  }, [cowriterVisible, cowriterWideTreeActive, cowriterExternalTreeWidth, cowriterPaneEffectiveWidthPx, chatBodyRowWidthPx, cowriterChatMainLayoutOuterPx]);
+  }, [cowriterLayoutActive, cowriterWideTreeActive, cowriterExternalTreeWidth, cowriterPaneEffectiveWidthPx, chatBodyRowWidthPx, cowriterChatMainLayoutOuterPx]);
 
   useEffect(() => {
     if (!cowriterVisible) return;
@@ -3139,7 +3162,7 @@ function ChatConversationPanel({
     <FlowDocItemMetaProvider conversationId={panelId} fetchItemName={fetchFlowDocItemName}>
     <div
       ref={chatBodyRef}
-      className={`chat-body${cowriterVisible ? " chat-body--cowriter" : ""}${
+      className={`chat-body${cowriterLayoutActive ? " chat-body--cowriter" : ""}${
         cowriterWideTreeActive ? " chat-body--cowriter-wide-tree" : ""
       }`}
       style={{
@@ -3167,6 +3190,20 @@ function ChatConversationPanel({
             aria-orientation="vertical"
             aria-valuenow={cowriterExternalTreeWidth}
           />
+        </div>
+      ) : null}
+      {bootDocSkeletonVisible && cowriterWideTreeActive ? (
+        <div className="cowriter-external-tree-wrap" aria-label="外置文档目录">
+          <ChatSkeleton variant="tree" />
+        </div>
+      ) : null}
+      {bootDocSkeletonVisible ? (
+        <div
+          className="cowriter-doc-pane-shell"
+          data-cowriter-chrome-text-preset={cowriterChromeTextPreset}
+          style={{ width: `${cowriterPaneEffectiveWidthPx}px` }}
+        >
+          <ChatSkeleton variant="doc" />
         </div>
       ) : null}
       {cowriterVisible ? (
@@ -3232,8 +3269,9 @@ function ChatConversationPanel({
         }${isFileDragging ? " chat-body-main--file-dragging" : ""}`}
         ref={chatBodyMainRef}
         style={
-          cowriterVisible
-            ? { "--chat-content-max-width": `${effectiveCowriterChatContentMaxPx}px` }
+          cowriterLayoutActive
+            ? // boot 文档骨架与真实 cowriter 共用同一正文宽（cowriterLayoutActive 下按实时列宽算），水合不跳
+              { "--chat-content-max-width": `${effectiveCowriterChatContentMaxPx}px` }
             : undefined
         }
         onDragEnter={onChatPageDragEnter}
@@ -3277,14 +3315,7 @@ function ChatConversationPanel({
           className={`chat-area-scroll${conversationDeleted ? " chat-area-scroll--conversation-deleted" : ""}${USE_NON_VIRTUAL ? " chat-area-scroll--nonvirtual" : ""}${USE_NON_VIRTUAL && USE_ROW_CV ? " chat-area-scroll--rowcv" : ""}`}
         >
           <div className="chat-area-scroll-inner">
-            {messageWindowMeta?.hasOlder ? (
-              <div
-                className="chat-load-older-hint"
-                aria-live={loadingOlderMessages ? "polite" : "off"}
-              >
-                {loadingOlderMessages ? "加载更早消息…" : "上滚加载更早消息"}
-              </div>
-            ) : null}
+            {messageWindowMeta?.hasOlder ? <ChatSkeleton variant="older" /> : null}
             <ChatConversationMessages
               chatBottomRef={chatBottomRef}
               chatMessagesScrollRef={chatAreaRef}

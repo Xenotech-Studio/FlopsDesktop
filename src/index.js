@@ -126,6 +126,9 @@ function App() {
   const [showModelPriceInDropdown, setShowModelPriceInDropdown] = useState(true);
   /** 本次窗口内已打开的对话（tab 行）；会持久化，下次启动后首次出现新 tab 时合并到右侧 */
   const [conversationList, setConversationList] = useState([]);
+  /** id → cowriter_layout（来自 GET /api/conversations 列表，含 layout_mode/doc_ids）。
+   *  boot 时拉一次，让 ChatConversationPanel 在等首屏消息(meta+消息绑定、解密慢)时就知道要不要铺文档骨架。 */
+  const [cowriterLayoutById, setCowriterLayoutById] = useState({});
   /**
    * B1：欢迎面板是 ChatTab 始终挂载的 ChatConversationPanel 实例（panelId 由 "" 适配为新 cid）。
    * - 没适配 cid 时（=""）：欢迎面板还在原生 welcome chrome；conversationList 可为空也可为非空（用户开了别的 tab）
@@ -560,12 +563,43 @@ function App() {
       });
   }, [activeTab, session, coreApi]);
 
+  /** 把列表里的 cowriter_layout 合进 id→layout 映射（boot 骨架 + 历史下拉刷新共用） */
+  const mergeCowriterLayoutMap = useCallback((list) => {
+    if (!Array.isArray(list)) return;
+    setCowriterLayoutById((prev) => {
+      const next = { ...prev };
+      for (const c of list) {
+        if (c && c.id) next[c.id] = c.cowriter_layout && typeof c.cowriter_layout === "object" ? c.cowriter_layout : null;
+      }
+      return next;
+    });
+  }, []);
+
+  // boot：session 就绪后拉一次轻量列表(无消息解密)填 cowriterLayoutById，赶在首屏消息解密完成前
+  // 让面板知道要不要铺文档骨架。失败静默（拿不到就退回居中消息骨架）。
+  useEffect(() => {
+    if (!session || !coreApi || typeof coreApi.listConversations !== "function") return;
+    let cancelled = false;
+    coreApi
+      .listConversations()
+      .then((res) => {
+        if (cancelled) return;
+        const list = res?.conversations && Array.isArray(res.conversations) ? res.conversations : [];
+        mergeCowriterLayoutMap(list);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [session, coreApi, mergeCowriterLayoutMap]);
+
   /** 仅在下拉打开时拉取，用于「历史对话」下拉列表，不参与 tab 行 */
   async function loadHistoryList() {
     if (!coreApi || typeof coreApi.listConversations !== "function" || !session) return;
     try {
       const res = await coreApi.listConversations();
       const list = res?.conversations && Array.isArray(res.conversations) ? res.conversations : [];
+      mergeCowriterLayoutMap(list);
       setHistoryList(
         list.map((c) => ({
           id: c.id,
@@ -1894,6 +1928,7 @@ function App() {
               historyDropdownRef={historyDropdownRef}
               historyList={historyList}
               conversationList={conversationList}
+              cowriterLayoutById={cowriterLayoutById}
               conversationId={conversationId}
               persistedOpenConversations={persistedOpenConversations}
               selectConversation={selectConversation}
