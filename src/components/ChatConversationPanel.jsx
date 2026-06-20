@@ -823,7 +823,9 @@ function ChatConversationPanel({
     if (!el) return;
     const ro = new ResizeObserver((entries) => {
       const cr = entries[0]?.contentRect?.width;
-      if (typeof cr === "number" && Number.isFinite(cr)) {
+      // 忽略 0/非正读数：面板切到非激活态时会被报成 0，若写回会让 cowriterWideTreeActive 翻成 false、
+      // 目录侧栏消失，切回再测出宽度又出现 → 布局闪。保留上次有效宽度，激活时 useLayoutEffect 再校正。
+      if (typeof cr === "number" && Number.isFinite(cr) && cr > 0) {
         setChatBodyRowWidthPx(Math.round(cr));
       }
     });
@@ -843,7 +845,8 @@ function ChatConversationPanel({
     if (!el) return;
     const ro = new ResizeObserver((entries) => {
       const cr = entries[0]?.contentRect?.width;
-      if (typeof cr === "number" && Number.isFinite(cr)) {
+      // 同上：忽略非激活态的 0 读数，避免列宽归零引发 cowriter 布局闪烁
+      if (typeof cr === "number" && Number.isFinite(cr) && cr > 0) {
         setChatBodyMainWidthPx(Math.round(cr));
       }
     });
@@ -3181,6 +3184,7 @@ function ChatConversationPanel({
             activeDocId={cowriterActiveDocId}
             openDocIds={cowriterOpenDocIds}
             onOpenDocument={openDocFromExternalTree}
+            cacheKey={`${session?.user_id || "anon"}@${session?.server_base_url || ""}`}
           />
           <div
             className="cowriter-external-tree-resize-handle"

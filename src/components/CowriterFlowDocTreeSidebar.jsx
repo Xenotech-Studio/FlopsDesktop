@@ -236,6 +236,28 @@ function FlowDocTreeRows({
   );
 }
 
+/** 文档树本地缓存（stale-while-revalidate）：打开侧栏先显示上次的树，后台请求回来再覆盖。 */
+const TREE_CACHE_PREFIX = "flops-cowriter-doctree-v1:";
+function readCachedTree(cacheKey) {
+  if (!cacheKey) return null;
+  try {
+    const raw = localStorage.getItem(TREE_CACHE_PREFIX + cacheKey);
+    if (!raw) return null;
+    const o = JSON.parse(raw);
+    return o && Array.isArray(o.flat) ? o : null;
+  } catch {
+    return null;
+  }
+}
+function writeCachedTree(cacheKey, data) {
+  if (!cacheKey) return;
+  try {
+    localStorage.setItem(TREE_CACHE_PREFIX + cacheKey, JSON.stringify(data));
+  } catch {
+    /* 配额/隐私模式失败：忽略，缓存只是加速 */
+  }
+}
+
 /**
  * FlowDoc 文档树（与 DocTreeManager / tx API 一致）。drawer：侧滑；dialog：居中模态（如输入区选文）。
  * @param {'drawer'|'dialog'} [props.presentation]
@@ -252,36 +274,64 @@ export default function CowriterFlowDocTreeSidebar({
   presentation = "drawer",
   panelId,
   pickPanelTitle,
+  /** 缓存键（如 user@server）：传入即启用本地树缓存，打开先显示缓存、后台请求回来覆盖。 */
+  cacheKey = null,
 }) {
-  const [flat, setFlat] = useState([]);
-  const [rootId, setRootId] = useState(null);
+  const [flat, setFlat] = useState(() => readCachedTree(cacheKey)?.flat || []);
+  const [rootId, setRootId] = useState(() => readCachedTree(cacheKey)?.rootId ?? null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
-  const [expanded, setExpanded] = useState(() => new Set());
+  // 展开态也从缓存恢复：否则重挂载时树先全折叠、再逐级展开到当前文档，那个「重建」过程看起来像在加载
+  const [expanded, setExpanded] = useState(
+    () => new Set((readCachedTree(cacheKey)?.expanded || []).map(String)),
+  );
   const treeListRef = useRef(null);
+  // 供 load 判断「当前是否已有可显示的数据」而不进 deps（避免每次 flat 变都重建 load）
+  const flatRef = useRef(flat);
+  useEffect(() => {
+    flatRef.current = flat;
+  }, [flat]);
+
+  // 展开态变化时同步进缓存，下次挂载即以同样的展开层级瞬间显示（避免折叠→展开的重建感）
+  useEffect(() => {
+    if (!cacheKey) return;
+    writeCachedTree(cacheKey, { ...(readCachedTree(cacheKey) || {}), expanded: [...expanded] });
+  }, [expanded, cacheKey]);
 
   const load = useCallback(async () => {
     if (!treeManager) return;
-    setLoading(true);
+    // stale-while-revalidate：已有可显示数据（缓存/上次结果）时不进 loading 空态，仅后台刷新
+    const hasData = flatRef.current.length > 0;
+    if (!hasData) setLoading(true);
     setError(null);
     try {
       const root = await treeManager.getRootFolder();
       const tree = await treeManager.getTree();
-      setRootId(root?.id ?? null);
-      setFlat(Array.isArray(tree) ? tree : []);
+      const nextFlat = Array.isArray(tree) ? tree : [];
+      const nextRootId = root?.id ?? null;
+      setRootId(nextRootId);
+      setFlat(nextFlat);
       setExpanded((prev) => {
         const next = new Set([...prev].map((x) => String(x)));
         if (root?.id != null) next.add(String(root.id));
         return next;
       });
+      writeCachedTree(cacheKey, {
+        ...(readCachedTree(cacheKey) || {}),
+        rootId: nextRootId,
+        flat: nextFlat,
+      });
     } catch (e) {
-      setFlat([]);
-      setRootId(null);
-      setError(e?.message || "加载文档树失败");
+      // 请求失败时若已有缓存/旧数据，保留显示、吞掉错误；只有完全没东西可显示时才报错清空
+      if (!flatRef.current.length) {
+        setFlat([]);
+        setRootId(null);
+        setError(e?.message || "加载文档树失败");
+      }
     } finally {
       setLoading(false);
     }
-  }, [treeManager]);
+  }, [treeManager, cacheKey]);
 
   const normalizedOpenDocIds = useMemo(() => {
     if (!Array.isArray(openDocIds)) return [];
@@ -384,9 +434,8 @@ export default function CowriterFlowDocTreeSidebar({
           </button>
         </div>
         <div className="cowriter-flowdoc-tree-panel-body">
-          {loading ? <p className="cowriter-flowdoc-tree-hint">加载中…</p> : null}
-          {!loading && error ? <p className="cowriter-flowdoc-tree-error">{error}</p> : null}
-          {!loading && !error && rootId && flat.length ? (
+          {rootId && flat.length ? (
+            // 有数据（缓存或已加载）就显示，后台刷新时不闪空态
             <div className="cowriter-flowdoc-tree-list" ref={treeListRef}>
               <FlowDocTreeRows
                 tree={flat}
@@ -401,10 +450,13 @@ export default function CowriterFlowDocTreeSidebar({
                 onPickDocument={onPickDocument}
               />
             </div>
-          ) : null}
-          {!loading && !error && (!rootId || flat.length === 0) ? (
+          ) : loading ? (
+            <p className="cowriter-flowdoc-tree-hint">加载中…</p>
+          ) : error ? (
+            <p className="cowriter-flowdoc-tree-error">{error}</p>
+          ) : (
             <p className="cowriter-flowdoc-tree-hint">暂无文档</p>
-          ) : null}
+          )}
         </div>
       </div>
     </>
