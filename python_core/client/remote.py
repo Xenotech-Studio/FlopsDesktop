@@ -581,13 +581,23 @@ class ClientRemote:
                     yield parsed
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8") if exc.fp else ""
+            detail_obj = None
             try:
                 parsed = json.loads(detail)
                 if isinstance(parsed, dict):
-                    detail = str(parsed.get("detail", detail))
+                    inner = parsed.get("detail", detail)
+                    # 结构化 detail（dict，如 regenerate 二次确认安全闸）原样保留到 detail_obj，
+                    # 别 str() 拍平——否则前端拿不到 detail.error 触发不了确认弹窗。
+                    if isinstance(inner, dict):
+                        detail_obj = inner
+                        detail = str(inner.get("message") or inner.get("error") or detail)
+                    else:
+                        detail = str(inner)
             except json.JSONDecodeError:
                 pass
-            raise RuntimeErrorResponse(exc.code, detail or "chat request failed") from exc
+            raise RuntimeErrorResponse(
+                exc.code, detail or "chat request failed", detail_obj=detail_obj
+            ) from exc
         except urllib.error.URLError as exc:
             raise RuntimeErrorResponse(502, f"Cannot connect to remote server: {exc}") from exc
 

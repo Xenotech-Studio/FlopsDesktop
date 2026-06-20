@@ -355,6 +355,10 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                             "error": str(exc.detail),
                             "done": True,
                         }
+                        # 结构化 detail（如 regenerate 二次确认安全闸）透传给前端，
+                        # 让 UI 能识别 error_detail.error 弹确认框，而不是只渲染一串文本。
+                        if getattr(exc, "detail_obj", None) is not None:
+                            error_event["error_detail"] = exc.detail_obj
                         try:
                             self.wfile.write(
                                 f"data: {json.dumps(error_event, ensure_ascii=True)}\n\n".encode("utf-8")

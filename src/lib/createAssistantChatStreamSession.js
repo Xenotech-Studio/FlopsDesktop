@@ -196,7 +196,17 @@ export function createAssistantChatStreamSession({
       onConversationMetaUpdate?.(panelId, { title: eventPayload.title });
     }
     if (eventPayload.error) {
-      throw new Error(eventPayload.error);
+      // Core 把上游 chat_v2 的结构化错误（如 regenerate 二次确认安全闸）放进 error_detail。
+      // 挂到 err.detail 上，让上层 catch 能按 err.detail.error 弹确认框，而不是当成普通错误文本。
+      const errDetail =
+        eventPayload.error_detail && typeof eventPayload.error_detail === "object"
+          ? eventPayload.error_detail
+          : null;
+      const err = new Error(
+        (errDetail && (errDetail.message || errDetail.error)) || eventPayload.error,
+      );
+      if (errDetail) err.detail = errDetail;
+      throw err;
     }
     if (eventPayload.type === "thinking") {
       setStreamStatus("thinking");
