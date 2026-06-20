@@ -8,6 +8,8 @@
  * 安装时先尝试拉一次缓存到本模块；拉不到/Electron 缺失时退到 0.0.0（不强制）。
  */
 
+import { setPreviewApiAuthHeadersFn } from '../flowdoc-editor-core/previewApi.js';
+
 const PLATFORM = 'desktop';
 let _appVersion = '0.0.0';
 let _installed = false;
@@ -22,6 +24,17 @@ let _alreadyDispatched = false;
 let _desktopApiCtx = null;
 export function setDesktopApiContext(ctx) {
   _desktopApiCtx = ctx && typeof ctx === 'object' ? ctx : null;
+  // editor-core 的 hasPreviewApiSupport() 以 _authHeadersFn 是否注入判断"转码后端可用"，
+  // 据此显示/隐藏"立即生成 H.264 镜像"按钮。Desktop 走 fetch 拦截补 base，本不注入该 fn，
+  // 会让按钮被误藏 → 这里同步注入鉴权头（base 仍由 window.fetch 拦截补全）。
+  try {
+    const hasAuth = !!(_desktopApiCtx && _desktopApiCtx.headers && _desktopApiCtx.headers.Authorization);
+    setPreviewApiAuthHeadersFn(
+      hasAuth ? () => ({ ...(_desktopApiCtx.headers || {}) }) : null,
+    );
+  } catch {
+    /* noop */
+  }
 }
 
 async function _bootstrapVersion() {
