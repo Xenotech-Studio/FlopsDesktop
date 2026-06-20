@@ -7,6 +7,8 @@ import { BranchConfirmModal } from "../flops-chat-ui/index.js";
 import RenameConversationModal from "./RenameConversationModal.jsx";
 
 export default function ChatTab({
+  /** 非 chat tab 时隐藏而非卸载（保住已加载对话 panel 的 state，避免切回时全部重新加载） */
+  hidden = false,
   session,
   coreApi,
   historyDropdownOpen,
@@ -166,6 +168,7 @@ export default function ChatTab({
   return (
     <div
       className={`chat-tab-layout${activePanelCowriterLayout ? " chat-tab-layout--cowriter" : ""}${overlayActive ? " chat-tab-layout--overlay-active" : ""}`}
+      style={hidden ? { display: "none" } : undefined}
     >
       {conversationList.length > 0 ? (
       <div

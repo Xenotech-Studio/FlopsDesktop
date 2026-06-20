@@ -1919,8 +1919,9 @@ function App() {
             />
           ) : null}
 
-          {session && activeTab === "chat" ? (
+          {session ? (
             <ChatTab
+              hidden={activeTab !== "chat"}
               session={session}
               coreApi={coreApi}
               historyDropdownOpen={historyDropdownOpen}
