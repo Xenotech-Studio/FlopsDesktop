@@ -1561,6 +1561,7 @@ class RuntimeService:
             device_id=session.device_id,
             conversation_id=cid,
             title=title,
+            k_conv_bytes=self._resolve_kconv_for_conv(session, cid),
         )
         return {"ok": True, **(result if isinstance(result, dict) else {})}
 

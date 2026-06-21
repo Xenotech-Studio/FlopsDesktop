@@ -278,14 +278,22 @@ class ClientRemote:
         )
 
     def set_conversation_title(
-        self, *, base_url: str, access_token: str, device_id: str, conversation_id: str, title: str
+        self, *, base_url: str, access_token: str, device_id: str, conversation_id: str,
+        title: str, k_conv_bytes: Optional[bytes] = None,
     ) -> Dict[str, Any]:
+        """用户手动改对话标题。加密对话：用 transport.pub 包 K_conv 成 k_conv_wire 附 body，
+        server 用它解 K_conv 把新明文 title 重加密落盘（明文不出本机，同 enqueue_send_queue 范式）。"""
+        body: Dict[str, Any] = {"title": title}
+        if k_conv_bytes is not None:
+            from .srp_client import fetch_transport_pubkey, wrap_kconv_for_wire
+            pem = fetch_transport_pubkey(base_url, device_id)
+            body["k_conv_wire"] = wrap_kconv_for_wire(k_conv_bytes, pem)
         return request_json(
             method="POST",
             base_url=base_url,
             path=f"/api/conversations/{conversation_id}/title",
             token=access_token,
-            payload={"title": title},
+            payload=body,
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
