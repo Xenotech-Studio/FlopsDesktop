@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from "react";
+import React, { useCallback, useRef, useState } from "react";
 import { formatAgentDisplayLabel } from "../utils/agentDisplay.js";
 import ChatConversationPanel from "./ChatConversationPanel.jsx";
 import ConversationHeaderMenu from "./ConversationHeaderMenu.jsx";
@@ -21,6 +21,7 @@ export default function ChatTab({
   persistedOpenConversations,
   selectConversation,
   openOrSelectConversation,
+  reorderConversationTab,
   closeConversationTab,
   handleDeleteConversation,
   handleStartConversation,
@@ -80,6 +81,43 @@ export default function ChatTab({
     setRefreshNonce((m) => ({ ...m, [id]: (m[id] || 0) + 1 }));
   }, [conversationId]);
   const [branchForking, setBranchForking] = useState(false);
+
+  /** 顶部 tab 拖拽排序（原生 HTML5 DnD，与 SettingsTab Agent 排序同款）。 */
+  const tabDragIdRef = useRef(null);
+  const [tabDragId, setTabDragId] = useState(null); // 拖拽源 tab（置半透明）
+  const [tabDropTarget, setTabDropTarget] = useState(null); // { id, after } 插入指示
+  const handleTabDragStart = useCallback((e, id) => {
+    tabDragIdRef.current = id;
+    setTabDragId(id);
+    e.dataTransfer.setData("text/plain", id);
+    e.dataTransfer.effectAllowed = "move";
+  }, []);
+  const handleTabDragEnd = useCallback(() => {
+    tabDragIdRef.current = null;
+    setTabDragId(null);
+    setTabDropTarget(null);
+  }, []);
+  const handleTabDragOver = useCallback((e, id) => {
+    if (!tabDragIdRef.current) return; // 只接受 tab 间拖拽，忽略外部拖入（文件等）
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    const r = e.currentTarget.getBoundingClientRect();
+    const after = e.clientX > r.left + r.width / 2;
+    setTabDropTarget((prev) => (prev && prev.id === id && prev.after === after ? prev : { id, after }));
+  }, []);
+  const handleTabDrop = useCallback(
+    (e, id) => {
+      if (!tabDragIdRef.current && !e.dataTransfer.getData("text/plain")) return;
+      e.preventDefault();
+      const fromId = (tabDragIdRef.current || e.dataTransfer.getData("text/plain") || "").trim();
+      const placeAfter = tabDropTarget && tabDropTarget.id === id ? tabDropTarget.after : false;
+      tabDragIdRef.current = null;
+      setTabDragId(null);
+      setTabDropTarget(null);
+      if (fromId) reorderConversationTab?.(fromId, id, placeAfter);
+    },
+    [tabDropTarget, reorderConversationTab],
+  );
 
   /** 当前激活的对话对象（驱动 header ⋯ 菜单 + 诊断弹框 + 续聊）。 */
   const activeConversation =
@@ -185,12 +223,17 @@ export default function ChatTab({
               <button
                 key={c.id}
                 type="button"
-                className={`conversation-tab${conversationId === c.id ? " is-active" : ""}${tabStreaming ? " is-streaming" : ""}`}
+                className={`conversation-tab${conversationId === c.id ? " is-active" : ""}${tabStreaming ? " is-streaming" : ""}${tabDragId === c.id ? " is-dragging" : ""}${tabDropTarget && tabDropTarget.id === c.id ? (tabDropTarget.after ? " drag-over-after" : " drag-over-before") : ""}`}
                 onClick={() => selectConversation(c.id)}
                 onContextMenu={(e) => {
                   e.preventDefault();
                   setTabContextMenu({ id: c.id, x: e.clientX, y: e.clientY });
                 }}
+                draggable
+                onDragStart={(e) => handleTabDragStart(e, c.id)}
+                onDragEnd={handleTabDragEnd}
+                onDragOver={(e) => handleTabDragOver(e, c.id)}
+                onDrop={(e) => handleTabDrop(e, c.id)}
                 title={c.title}
               >
                 <span className="conversation-tab-label">{c.title}</span>

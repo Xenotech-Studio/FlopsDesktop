@@ -2243,7 +2243,8 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   align-items: center;
   cursor: pointer;
   max-width: 160px;
-  overflow: hidden;
+  /* 不再 overflow:hidden：否则拖拽插入指示线无法延伸到 tab 之间的缝隙居中显示。
+     省略号由 .conversation-tab-label 自己 overflow/ellipsis 负责；关闭渐变已自带右圆角。 */
   text-overflow: ellipsis;
   white-space: nowrap;
   outline: none;
@@ -2259,10 +2260,37 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   color: #e8e8e8;
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12), 0 1px 2px rgba(0, 0, 0, 0.08);
 }
+
+/* 拖拽排序：源 tab 半透明；放置目标用内侧竖线指示插入到其前/后（tab 有 overflow:hidden，
+   故指示线用内部 ::before/::after at left/right:0，不会被裁剪） */
+.conversation-tab.is-dragging {
+  opacity: 0.4;
+}
+.conversation-tab.drag-over-before::before,
+.conversation-tab.drag-over-after::after {
+  content: "";
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  width: 2px;
+  border-radius: 1px;
+  background: #1f2937;
+  z-index: 2;
+  pointer-events: none;
+}
+/* gap:4px → 线宽 2px 落在缝隙正中：左/右各 -3px 使线居中于 ±2px（A 的 after 与 B 的 before 同点） */
+.conversation-tab.drag-over-before::before {
+  left: -3px;
+}
+.conversation-tab.drag-over-after::after {
+  right: -3px;
+}
 .conversation-tab-label {
   display: block;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .conversation-tab.is-streaming .conversation-tab-label {
   padding-right: 20px;

@@ -846,6 +846,25 @@ function App() {
     setConversationList((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)));
   }, []);
 
+  /** 顶部 tab 拖拽排序：把 fromId 移到 toId 之前/之后。conversationList 顺序即 tab 顺序，
+   *  变化由既有 effect 自动 setOpenConversations 持久化、boot 时 getOpenConversations 恢复。 */
+  const reorderConversationTab = useCallback((fromId, toId, placeAfter) => {
+    if (!fromId || fromId === toId) return;
+    setConversationList((prev) => {
+      const from = prev.findIndex((c) => c.id === fromId);
+      if (from < 0 || !prev.some((c) => c.id === toId)) return prev;
+      const next = [...prev];
+      const [item] = next.splice(from, 1);
+      const toAfterRemoval = next.findIndex((c) => c.id === toId);
+      if (toAfterRemoval < 0) return prev;
+      const insertAt = placeAfter ? toAfterRemoval + 1 : toAfterRemoval;
+      next.splice(insertAt, 0, item);
+      // 顺序未变则返回原引用，避免无谓重渲染/持久化
+      if (next.every((c, i) => c.id === prev[i].id)) return prev;
+      return next;
+    });
+  }, []);
+
   const closeConversationTab = useCallback((id) => {
     if (!id) return;
     const prevList = conversationListRef.current;
@@ -1984,6 +2003,7 @@ function App() {
               persistedOpenConversations={persistedOpenConversations}
               selectConversation={selectConversation}
               openOrSelectConversation={openOrSelectConversation}
+              reorderConversationTab={reorderConversationTab}
               closeConversationTab={closeConversationTab}
               handleDeleteConversation={handleDeleteConversation}
               handleStartConversation={handleStartConversation}
