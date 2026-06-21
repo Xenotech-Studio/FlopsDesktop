@@ -203,6 +203,39 @@ class ClientService:
         )
         return {"ok": True, **result}
 
+    def set_provider_key(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        provider = str(payload.get("provider") or "").strip()
+        if not provider:
+            raise RuntimeErrorResponse(400, "provider is required")
+        api_key = payload.get("api_key")
+        if not isinstance(api_key, str):
+            raise RuntimeErrorResponse(400, "api_key must be a string")
+        result = self.remote.set_provider_key(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            provider=provider,
+            api_key=api_key,
+        )
+        return {"ok": True, **result}
+
+    def test_provider_key(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        provider = str(payload.get("provider") or "").strip()
+        if not provider:
+            raise RuntimeErrorResponse(400, "provider is required")
+        api_key = payload.get("api_key")
+        if not isinstance(api_key, str):
+            api_key = ""
+        return self.remote.test_provider_key(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            provider=provider,
+            api_key=api_key,
+        )
+
     def send_chat(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         session = self._load_session_or_raise()
         message = normalize_outbound_message(payload)

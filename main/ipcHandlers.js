@@ -437,6 +437,18 @@ function registerIpcHandlers(opts) {
       body: JSON.stringify(payload || {}),
     }),
   );
+  ipcMain.handle("core:model:setProviderKey", async (_event, payload) =>
+    requestRuntimeWithAutoStart("/core/models/provider_key", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+  );
+  ipcMain.handle("core:model:testProviderKey", async (_event, payload) =>
+    requestRuntimeWithAutoStart("/core/models/provider_key/test", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+  );
 
   ipcMain.handle("core:user:usageSummary", async (_event, payload) => {
     const days =

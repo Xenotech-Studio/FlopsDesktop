@@ -156,6 +156,9 @@ function App() {
   const [allowlistProviderKeys, setAllowlistProviderKeys] = useState(() => []);
   const [allowlistSaveError, setAllowlistSaveError] = useState("");
   const [allowlistProvidersExpanded, setAllowlistProvidersExpanded] = useState(() => ({}));
+  // BYOK：每供应商 API key 输入草稿 + 保存中状态
+  const [providerKeyDrafts, setProviderKeyDrafts] = useState(() => ({}));
+  const [providerKeySaving, setProviderKeySaving] = useState(() => ({}));
   const [activeSettingsSection, setActiveSettingsSection] = useState("general");
   const [settingsAgentsTargetAgentId, setSettingsAgentsTargetAgentId] = useState("");
   const [settingsAgentsFocusToken, setSettingsAgentsFocusToken] = useState(0);
@@ -553,6 +556,23 @@ function App() {
             ? res.allowlist_provider_catalog
             : [],
           model_price_reference: res?.model_price_reference || {},
+          model_capabilities:
+            res?.model_capabilities && typeof res.model_capabilities === "object"
+              ? res.model_capabilities
+              : {},
+          model_thinking_strengths:
+            res?.model_thinking_strengths && typeof res.model_thinking_strengths === "object"
+              ? res.model_thinking_strengths
+              : {},
+          // BYOK key 状态 + 订阅信息（缺了这俩，刷新后已配置的供应商就不显示了）
+          provider_key_status:
+            res?.provider_key_status && typeof res.provider_key_status === "object"
+              ? res.provider_key_status
+              : {},
+          official_subscription:
+            res?.official_subscription && typeof res.official_subscription === "object"
+              ? res.official_subscription
+              : {},
         });
         setAllowlistSelectedIds(ids);
       })
@@ -1730,6 +1750,36 @@ function App() {
     }
   }
 
+  // BYOK：保存 / 清除某供应商 API key（apiKey 为空串=清除）。经 core 代理 → POST /api/models/provider_key。
+  async function handleSaveProviderKey(providerKey, apiKey) {
+    setProviderKeySaving((prev) => ({ ...prev, [providerKey]: true }));
+    setAllowlistSaveError("");
+    if (!coreApi?.setProviderKey) {
+      setAllowlistSaveError("当前 Core 未支持自配 API Key，请更新 Core（POST /core/models/provider_key）。");
+      setProviderKeySaving((prev) => ({ ...prev, [providerKey]: false }));
+      return;
+    }
+    try {
+      const res = await coreApi.setProviderKey({ provider: providerKey, api_key: apiKey });
+      // key 变化影响整张可用性，整体刷新 config
+      setModelConfigForSettings(res);
+      if (Array.isArray(res?.allowlist_ids)) setAllowlistSelectedIds(res.allowlist_ids);
+      const prov = providerKeysFromConfigResponse(res);
+      if (prov) setAllowlistProviderKeys(prov);
+      setProviderKeyDrafts((prev) => ({ ...prev, [providerKey]: "" }));
+      refreshModelSwitcherFromAllowlistResponse(res);
+    } catch (e) {
+      const msg = e?.message || String(e);
+      setAllowlistSaveError(
+        msg.includes("Not found") || msg.includes("404")
+          ? "当前 Core 未支持自配 API Key，请更新 Core（POST /core/models/provider_key）。"
+          : msg,
+      );
+    } finally {
+      setProviderKeySaving((prev) => ({ ...prev, [providerKey]: false }));
+    }
+  }
+
   function handleOpenWelcomeDialog(version, fromDoubleClick) {
     setWelcomeDialogDisplayVersion(version);
     setWelcomeDialogFromDoubleClick(fromDoubleClick);
@@ -1992,6 +2042,12 @@ function App() {
               onAllowlistProviderToggle={(provider) =>
                 setAllowlistProvidersExpanded((prev) => ({ ...prev, [provider]: !prev[provider] }))
               }
+              providerKeyDrafts={providerKeyDrafts}
+              providerKeySaving={providerKeySaving}
+              onProviderKeyDraftChange={(provider, val) =>
+                setProviderKeyDrafts((prev) => ({ ...prev, [provider]: val }))
+              }
+              onSaveProviderKey={handleSaveProviderKey}
               startupSetting={startupSetting}
               onToggleStartup={handleToggleStartup}
               startupCtlLoading={startupCtlLoading}

@@ -1,5 +1,7 @@
 import React from "react";
 
+import { marketIdOf } from "../utils/models.js";
+
 export default function ModelPicker({
   menuRef,
   isOpen,
@@ -35,7 +37,7 @@ export default function ModelPicker({
         {isOpen ? (
           <div className="model-menu" role="listbox" aria-label="选择模型">
             {options.map((model) => {
-              const priceRef = modelPriceReference[model.value];
+              const priceRef = modelPriceReference[marketIdOf(model.value)];
               const priceLine =
                 showModelPriceInDropdown && priceRef !== undefined
                   ? priceRef === 0

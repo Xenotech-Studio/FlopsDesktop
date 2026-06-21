@@ -10,6 +10,7 @@ import {
   ConversationAttachmentsContext,
 } from "../flops-chat-ui";
 import ChatConversationMessages from "./ChatConversationMessages.jsx";
+import { marketIdOf } from "../utils/models.js";
 import ChatSkeleton from "./ChatSkeleton.jsx";
 import ComposerContextRing from "./ComposerContextRing.jsx";
 import ComposerExecutorPill from "./ComposerExecutorPill.jsx";
@@ -347,7 +348,7 @@ function ChatConversationPanel({
   /** 当前模型支持的思考强度档（来自 /models/config 的 model_thinking_strengths[selectedModel]） */
   const currentModelThinkingOptions = useMemo(() => {
     const m = modelThinkingStrengths || {};
-    const list = m[selectedModel];
+    const list = m[marketIdOf(selectedModel)];
     return Array.isArray(list) ? list : [];
   }, [modelThinkingStrengths, selectedModel]);
 

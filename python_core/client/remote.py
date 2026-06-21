@@ -485,6 +485,30 @@ class ClientRemote:
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
+    def set_provider_key(
+        self, *, base_url: str, access_token: str, device_id: str, provider: str, api_key: str
+    ) -> Dict[str, Any]:
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/models/provider_key",
+            token=access_token,
+            payload={"provider": provider, "api_key": api_key},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def test_provider_key(
+        self, *, base_url: str, access_token: str, device_id: str, provider: str, api_key: str
+    ) -> Dict[str, Any]:
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path="/api/models/provider_key/test",
+            token=access_token,
+            payload={"provider": provider, "api_key": api_key},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
     def iter_chat_events(
         self,
         *,
