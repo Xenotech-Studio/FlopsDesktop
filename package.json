@@ -97,12 +97,10 @@
             ],
             "defaultArch": "arm64",
             "category": "public.app-category.developer-tools",
-            "identity": "Developer ID Application: Liping Ren (TEAMIDXXXX)",
+            "identity": "CAB14B72C96070944B0DB28A01452A05B9F4D923",
             "hardenedRuntime": true,
             "entitlements": "secrets/entitlements.mac.plist",
-            "notarize": {
-                "teamId": "TEAMIDXXXX"
-            }
+            "notarize": true
         },
         "win": {
             "icon": "build/icon.ico",
