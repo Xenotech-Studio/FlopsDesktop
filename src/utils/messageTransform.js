@@ -166,6 +166,8 @@ export function coalesceAssistantTurn(messages) {
           blocks.push({
             type: "tool",
             tool_name: name,
+            // 挂起/恢复：刷新后据 pending_safety_review.tool_call_id 把对应卡重建成可点确认态，故需保留 id。
+            tool_call_id: tc && tc.id != null ? String(tc.id) : "",
             status: "completed",
             arguments: args,
             result,
@@ -519,6 +521,8 @@ function buildPreMergeBlocksWithRawStarts(group) {
           blocks.push({
             type: "tool",
             tool_name: name,
+            // 挂起/恢复：刷新后据 pending_safety_review.tool_call_id 把对应卡重建成可点确认态，故需保留 id。
+            tool_call_id: tc && tc.id != null ? String(tc.id) : "",
             status: "completed",
             arguments: args,
             result,

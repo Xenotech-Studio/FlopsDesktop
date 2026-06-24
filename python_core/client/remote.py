@@ -735,13 +735,21 @@ class ClientRemote:
         review_id: str,
         decision: str,
         k_conv_bytes: Optional[bytes] = None,
+        k_agent_bytes: Optional[bytes] = None,
     ) -> Dict[str, Any]:
         body: Dict[str, Any] = {"review_id": review_id, "decision": decision, "device_id": device_id}
-        # 挂起/恢复：加密对话续起需 k_conv_wire——本机用 transport.pub 现场包 K_conv，明文/钥不出本机。
-        if k_conv_bytes is not None:
-            from .srp_client import fetch_transport_pubkey, wrap_kconv_for_wire
+        # 挂起/恢复：加密对话续起需 k_conv_wire / k_agent_wire——本机用 transport.pub 现场包，明文/钥不出本机。
+        if k_conv_bytes is not None or k_agent_bytes is not None:
+            from .srp_client import (
+                fetch_transport_pubkey,
+                wrap_kconv_for_wire,
+                wrap_kagent_for_wire,
+            )
             pem = fetch_transport_pubkey(base_url, device_id)
-            body["k_conv_wire"] = wrap_kconv_for_wire(k_conv_bytes, pem)
+            if k_conv_bytes is not None:
+                body["k_conv_wire"] = wrap_kconv_for_wire(k_conv_bytes, pem)
+            if k_agent_bytes is not None:
+                body["k_agent_wire"] = wrap_kagent_for_wire(k_agent_bytes, pem)
         return request_json(
             method="POST",
             base_url=base_url,
@@ -760,14 +768,22 @@ class ClientRemote:
         device_id: str,
         answers: Any,
         k_conv_bytes: Optional[bytes] = None,
+        k_agent_bytes: Optional[bytes] = None,
     ) -> Dict[str, Any]:
         body: Dict[str, Any] = {"answers": answers}
-        # 挂起/恢复：加密对话续起需 k_conv_wire——本机用 transport.pub 现场包 K_conv，明文/钥不出本机。
-        # 与 safety/decision 同款；明文对话无 K_conv 缓存则不带 wire。
-        if k_conv_bytes is not None:
-            from .srp_client import fetch_transport_pubkey, wrap_kconv_for_wire
+        # 挂起/恢复：加密对话续起需 k_conv_wire / k_agent_wire——本机用 transport.pub 现场包，明文/钥不出本机。
+        # 与 safety/decision 同款；明文对话 / 非加密 agent 无缓存则不带对应 wire。
+        if k_conv_bytes is not None or k_agent_bytes is not None:
+            from .srp_client import (
+                fetch_transport_pubkey,
+                wrap_kconv_for_wire,
+                wrap_kagent_for_wire,
+            )
             pem = fetch_transport_pubkey(base_url, device_id)
-            body["k_conv_wire"] = wrap_kconv_for_wire(k_conv_bytes, pem)
+            if k_conv_bytes is not None:
+                body["k_conv_wire"] = wrap_kconv_for_wire(k_conv_bytes, pem)
+            if k_agent_bytes is not None:
+                body["k_agent_wire"] = wrap_kagent_for_wire(k_agent_bytes, pem)
         return request_json(
             method="POST",
             base_url=base_url,

@@ -204,6 +204,71 @@ function scrollChatToContextCompressCentered(scrollRootRef) {
 }
 
 /**
+ * 挂起/恢复（刷新/重启续恢复）：把 server GET 附带的 pending_safety_review / pending_ask_user_question
+ * 落到 hydrate 出的本地 messages 上，重建可交互的确认/提问卡。
+ *
+ * - pending_safety_review：按 tool_call_id 匹配 tool block，置 status=awaiting_confirmation + review_id +
+ *   review/command/cwd，让 ToolCardFrame 出 approve/reject 按钮（与 web Chat.jsx:2218-2244 同款）。
+ * - pending_ask_user_question：防御性兼容（当前 server 尚未下发此字段）。ask_user_question 卡仅按
+ *   block.result 判定是否已答，未答时本就会从持久化的 tool_call.arguments 自动渲染交互态；这里仅在 server
+ *   将来下发该标记、且历史里混入了 result 时把对应 block 的 result 清空，确保仍渲染为待答态。
+ */
+function applyPendingUserInteractionToLocal(local, conv, conversationId) {
+  if (!Array.isArray(local)) return local;
+  let out = local;
+  const psr = conv?.pending_safety_review;
+  if (psr?.review_id && psr?.tool_call_id) {
+    const tcid = String(psr.tool_call_id);
+    out = out.map((msg) => {
+      if (!Array.isArray(msg?.blocks)) return msg;
+      let changed = false;
+      const blocks = msg.blocks.map((b) => {
+        if (
+          b?.type === "tool" &&
+          String(b.tool_call_id || "") === tcid &&
+          b.status !== "awaiting_confirmation"
+        ) {
+          changed = true;
+          return {
+            ...b,
+            status: "awaiting_confirmation",
+            review_id: psr.review_id,
+            conversation_id: conversationId,
+            review: psr.review,
+            command: psr.command ?? b.command,
+            cwd: psr.cwd ?? b.cwd,
+          };
+        }
+        return b;
+      });
+      return changed ? { ...msg, blocks } : msg;
+    });
+  }
+  const paq = conv?.pending_ask_user_question;
+  if (paq?.tool_call_id) {
+    const tcid = String(paq.tool_call_id);
+    out = out.map((msg) => {
+      if (!Array.isArray(msg?.blocks)) return msg;
+      let changed = false;
+      const blocks = msg.blocks.map((b) => {
+        if (
+          b?.type === "tool" &&
+          b.tool_name === "ask_user_question" &&
+          String(b.tool_call_id || "") === tcid &&
+          b.result != null
+        ) {
+          changed = true;
+          return { ...b, result: null };
+        }
+        return b;
+      });
+      return changed ? { ...msg, blocks } : msg;
+    });
+  }
+  return out;
+}
+
+/**
  * 单个已打开会话：独立消息/流式状态；与 App 中空列表首条流式分离（由 hydrateMessages 注入）。
  */
 function ChatConversationPanel({
@@ -331,6 +396,8 @@ function ChatConversationPanel({
   /** 同时仅允许一条用户消息处于编辑态：afterUserIndex，null 表示无 */
   const [editingUserAfterIndex, setEditingUserAfterIndex] = useState(null);
   const v2ResumeInFlightRef = useRef(false);
+  /** 挂起恢复：确认/回答 POST 成功后轮询拉新 active run 的函数引用（晚于此处定义，先占位避免 TDZ/依赖环） */
+  const pollResumeRunRef = useRef(null);
   /** loading/bootLoading 的 ref 镜像：供 inbox 异步回调读最新值，避免 stale closure */
   const loadingRef = useRef(loading);
   loadingRef.current = loading;
@@ -1421,6 +1488,10 @@ function ChatConversationPanel({
         ) {
           local = truncateMessagesAfterLastUser(local);
         }
+        // 挂起/恢复（刷新/重启续恢复）：awaiting 态只活在 SSE 内存里、没落库，历史消息会把"待确认"的
+        // 敏感 tool_call 渲染成普通"成功"卡且丢确认按钮。server GET 附带 pending_safety_review，据此把
+        // 对应 tool block（按 tool_call_id 匹配）重建成可点确认卡（对齐 web Chat.jsx 的同款重建逻辑）。
+        local = applyPendingUserInteractionToLocal(local, conv, cid);
         setMessages(local);
         if (conv.cowriter_layout != null && typeof conv.cowriter_layout === "object") {
           const sq = Math.floor(Number(conv.cowriter_layout_seq ?? 0));
@@ -1805,6 +1876,8 @@ function ChatConversationPanel({
       }
       try {
         await coreApi.submitAskAnswer({ conversation_id: cid, answers });
+        // 挂起恢复：答完后服务端续起本轮的是新 run → 轮询拉回 active run 触发 subscribe 续跑（与 safety 同款）。
+        pollResumeRunRef.current?.(cid);
       } catch (err) {
         console.error("[ask/answer]", err?.message || String(err));
       }
@@ -2170,6 +2243,11 @@ function ChatConversationPanel({
         );
         if (cancelled) return;
         await session.applyStopDocSnapshot();
+        // 挂起结束：本轮 run 已停（done:true），清掉已结束 run 的镜像，否则 inbox 续起信号的
+        // `if (serverActiveChatV2RunIdRef.current) return` 守卫会以为还在跑而吞掉恢复。
+        if (session.getSuspendedAwaitingUser?.()) {
+          serverActiveChatV2RunIdRef.current = null;
+        }
         // 挂起结束：保留本地 awaiting 卡，不 hydrate 替换（server 消息无 review_id/awaiting 态）。
         const hydrated = session.getSuspendedAwaitingUser?.()
           ? false
@@ -2252,6 +2330,45 @@ function ChatConversationPanel({
     );
   }
 
+  // 挂起恢复：确认/回答 POST 成功后，续起是个新 run。主动轮询 getConversation 拿新的
+  // active_chat_v2_run_id（每 600ms，最多 25 次≈15s）→ setV2ResumeRunId 触发 resume effect
+  // subscribe_only 订阅回放（绕过 inbox 的时序/抑制门，对齐 web pollResumeRunAfterDecision）。
+  // 一旦本会话切走 / 已在恢复流 / 拉到新 run 即停。
+  const pollResumeRunAfterDecision = useCallback(
+    (cid) => {
+      const id = String(cid || "").trim();
+      if (!id || !coreApi || typeof coreApi.getConversation !== "function") return;
+      let tries = 0;
+      const timer = setInterval(async () => {
+        tries += 1;
+        if (
+          id !== String(panelId || "").trim() ||
+          v2ResumeInFlightRef.current ||
+          loadingRef.current ||
+          tries >= 25
+        ) {
+          clearInterval(timer);
+          return;
+        }
+        try {
+          const res = await coreApi.getConversation(id, { messagesLimit: 1 });
+          const conv = res?.conversation;
+          const arid = conv?.active_chat_v2_run_id;
+          const rid = typeof arid === "string" && arid.trim() ? arid.trim() : "";
+          if (rid) {
+            clearInterval(timer);
+            serverActiveChatV2RunIdRef.current = rid;
+            setV2ResumeRunId(rid);
+          }
+        } catch {
+          /* ignore，继续轮询 */
+        }
+      }, 600);
+    },
+    [panelId, coreApi],
+  );
+  pollResumeRunRef.current = pollResumeRunAfterDecision;
+
   async function handleSafetyDecision(payload) {
     const reviewId = String(payload?.review_id || "").trim();
     const decision = String(payload?.decision || "").trim();
@@ -2274,6 +2391,9 @@ function ChatConversationPanel({
       if (decision === "approve") {
         setStreamStatus("tool_running");
       }
+      // 挂起恢复：确认后服务端起的是新 run，本地不会自动接上 → 轮询拉回 active run 触发 subscribe 续跑。
+      // approve/reject 都续起本轮（reject 也要把"已拒绝"的工具结果喂回 agent 让其收尾）。
+      pollResumeRunRef.current?.(reviewConversationId);
     } catch (e) {
       patchToolBlocksByReviewId(reviewId, { status: "awaiting_confirmation" });
       onError?.(e.message || String(e));
@@ -2409,6 +2529,10 @@ function ChatConversationPanel({
       );
 
       await session.applyStopDocSnapshot();
+      // 挂起结束：本轮 run 已停，清掉已结束 run 的镜像，避免 inbox 续起守卫吞掉恢复（详见 resume effect 同款处理）。
+      if (session.getSuspendedAwaitingUser?.()) {
+        serverActiveChatV2RunIdRef.current = null;
+      }
       // 挂起结束：保留本地 awaiting 卡，不 hydrate 替换（server 消息无 review_id/awaiting 态）。
       const hydratedSend = session.getSuspendedAwaitingUser?.()
         ? false

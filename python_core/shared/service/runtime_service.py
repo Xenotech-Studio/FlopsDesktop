@@ -2195,6 +2195,14 @@ class RuntimeService:
         if decision not in ["approve", "reject"]:
             raise RuntimeErrorResponse(400, "decision must be approve or reject")
 
+        # 挂起/恢复：确认后续起是个新 run，加密对话需 k_conv_wire / 加密 agent 需 k_agent_wire，
+        # 否则 server 解不出本轮上下文。与 submit_ask_answer 同款（先前缺失，加密对话确认即断）。
+        k_conv_bytes = None
+        try:
+            from ...client.srp_client import get_cached_kconv
+            k_conv_bytes = get_cached_kconv(conversation_id)
+        except Exception:
+            k_conv_bytes = None
         return self.client_remote.submit_sensitive_review_decision(
             base_url=session.server_base_url,
             access_token=session.access_token,
@@ -2202,6 +2210,8 @@ class RuntimeService:
             device_id=session.device_id,
             review_id=review_id,
             decision=decision,
+            k_conv_bytes=k_conv_bytes,
+            k_agent_bytes=self._resolve_kagent_for_conv(session, conversation_id),
         )
 
     def submit_ask_answer(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -2228,6 +2238,7 @@ class RuntimeService:
             device_id=session.device_id,
             answers=answers,
             k_conv_bytes=k_conv_bytes,
+            k_agent_bytes=self._resolve_kagent_for_conv(session, conversation_id),
         )
 
     def get_executor_config(self) -> Dict[str, Any]:
