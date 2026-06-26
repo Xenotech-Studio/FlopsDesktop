@@ -40,6 +40,9 @@ export function createAssistantChatStreamSession({
   setReloadPending,
   allowConversationTitle = false,
   onUsageEvent,
+  /** SSE context_projection_l1：chat_stream 在真明文上算的上下文环真投影（E2E 会话唯一可信来源；
+   *  GET 只读路径无 K_conv 返回 {plaintext_available:false}）。上层缓存并覆盖。 */
+  onContextProjectionEvent,
   /** SSE history_revision：持久化消息被服务端修订，需与 GET 会话对齐（流式中勿清块） */
   onHistoryRevision,
   /** SSE cowriter_layout：服务端 FlowDoc 工具已更新会话 CoWriter 布局（不入消息表） */
@@ -487,6 +490,9 @@ export function createAssistantChatStreamSession({
     }
     if (eventPayload.type === "usage") {
       onUsageEvent?.(eventPayload);
+    }
+    if (eventPayload.type === "context_projection_l1" && eventPayload.context_projection_l1) {
+      onContextProjectionEvent?.(eventPayload);
     }
     if (eventPayload.type === "history_revision") {
       onHistoryRevision?.(eventPayload);

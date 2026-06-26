@@ -441,6 +441,41 @@ function ChatConversationPanel({
   const [activeContextSummaryId, setActiveContextSummaryId] = useState(null);
   const [contextSummaries, setContextSummaries] = useState([]);
   const [contextProjectionL1, setContextProjectionL1] = useState(null);
+  /**
+   * 上下文环真投影缓存（E2E 会话）：server/core 只读 GET 在密文/占位符上算不出真正文规模，
+   * 返回 {plaintext_available:false}；唯独 chat_stream（有 K_conv，在真明文上算）经 SSE 下发真值。
+   * 缓存它，hydrate 拿到「不可用」投影时回填，避免环退回「按条数」兜底。切会话(panelId)清空。
+   */
+  const lastGoodContextProjectionRef = useRef(null);
+  const projectionIsUsable = useCallback((p) => {
+    if (!p || typeof p !== "object" || p.plaintext_available === false) return false;
+    return (
+      Number.isFinite(Number(p.total_projection_tokens)) ||
+      Number.isFinite(Number(p.verbatim_tail_l1_chars))
+    );
+  }, []);
+  /** GET/hydrate 拿到的投影：可用则记下并采用，不可用则保留缓存的真投影（不清空环）。 */
+  const applyServerContextProjection = useCallback(
+    (p) => {
+      if (projectionIsUsable(p)) {
+        lastGoodContextProjectionRef.current = p;
+        setContextProjectionL1(p);
+      } else if (lastGoodContextProjectionRef.current) {
+        setContextProjectionL1(lastGoodContextProjectionRef.current);
+      } else {
+        setContextProjectionL1(null);
+      }
+    },
+    [projectionIsUsable],
+  );
+  /** SSE context_projection_l1：chat_stream 真投影 → 缓存并覆盖。 */
+  const mergeContextProjectionFromStreamEvent = useCallback((ev) => {
+    if (!ev || typeof ev !== "object") return;
+    const p = ev.context_projection_l1;
+    if (!p || typeof p !== "object") return;
+    lastGoodContextProjectionRef.current = p;
+    setContextProjectionL1(p);
+  }, []);
   const [composerSnapshot, setComposerSnapshot] = useState({
     text: "",
     skillSlug: null,
@@ -1607,11 +1642,7 @@ function ChatConversationPanel({
             : null,
         );
         setContextSummaries(Array.isArray(conv.context_summaries) ? conv.context_summaries : []);
-        setContextProjectionL1(
-          conv.context_projection_l1 && typeof conv.context_projection_l1 === "object"
-            ? conv.context_projection_l1
-            : null,
-        );
+        applyServerContextProjection(conv.context_projection_l1);
         let local = rawMessagesToLocal(raw);
         if (
           options.truncateForActiveV2 &&
@@ -2208,6 +2239,7 @@ function ChatConversationPanel({
     setActiveContextSummaryId(null);
     setContextSummaries([]);
     setContextProjectionL1(null);
+    lastGoodContextProjectionRef.current = null;
     setMessageWindowMeta(null);
     serverActiveChatV2RunIdRef.current = null;
   }, [panelId]);
@@ -2266,11 +2298,7 @@ function ChatConversationPanel({
                 : null,
             );
             setContextSummaries(Array.isArray(conv?.context_summaries) ? conv.context_summaries : []);
-            setContextProjectionL1(
-              conv?.context_projection_l1 && typeof conv.context_projection_l1 === "object"
-                ? conv.context_projection_l1
-                : null,
-            );
+            applyServerContextProjection(conv?.context_projection_l1);
             let localMessages = rawMessagesToLocal(rawMessages);
             // inbox 实时重载:run 是全新一轮,内容靠订阅回放追加,持久化里没有它的部分,
             // 且此刻 task_event 可能未落库 → 不截断,否则会按 last user 误删已完成的 run1。
@@ -2405,6 +2433,7 @@ function ChatConversationPanel({
     onError,
     onConversationMetaUpdate,
     mergeUsage: mergeUsageFromStreamEvent,
+    mergeContextProjection: mergeContextProjectionFromStreamEvent,
     hydrate: hydrateFromServerConversation,
     applyLayout: applyCowriterLayoutFromServerPayload,
   };
@@ -2455,6 +2484,7 @@ function ChatConversationPanel({
         setReloadPending,
         allowConversationTitle: false,
         onUsageEvent: (ev) => resumeStreamCbRef.current.mergeUsage(ev),
+        onContextProjectionEvent: (ev) => resumeStreamCbRef.current.mergeContextProjection(ev),
         onHistoryRevision: () => {
           void resumeStreamCbRef.current.hydrate({ truncateForActiveV2: true });
         },
@@ -2810,6 +2840,7 @@ function ChatConversationPanel({
         setReloadPending,
         allowConversationTitle: true,
         onUsageEvent: mergeUsageFromStreamEvent,
+        onContextProjectionEvent: mergeContextProjectionFromStreamEvent,
         onHistoryRevision: () => {
           void hydrateFromServerConversation({ truncateForActiveV2: true });
         },
@@ -2996,6 +3027,7 @@ function ChatConversationPanel({
         setReloadPending,
         allowConversationTitle: false,
         onUsageEvent: mergeUsageFromStreamEvent,
+        onContextProjectionEvent: mergeContextProjectionFromStreamEvent,
         onHistoryRevision: () => {
           void hydrateFromServerConversation({ truncateForActiveV2: true });
         },
@@ -3121,6 +3153,7 @@ function ChatConversationPanel({
         setReloadPending,
         allowConversationTitle: false,
         onUsageEvent: mergeUsageFromStreamEvent,
+        onContextProjectionEvent: mergeContextProjectionFromStreamEvent,
         onHistoryRevision: () => {
           void hydrateFromServerConversation({ truncateForActiveV2: true });
         },
