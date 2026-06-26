@@ -545,6 +545,7 @@ class ClientRemote:
         device_id: str,
         message: Any = "",
         regenerate: bool = False,
+        continue_agent: bool = False,
         after_user_index: Optional[int] = None,
         subscribe_only: bool = False,
         run_id: str = "",
@@ -576,10 +577,14 @@ class ClientRemote:
             if message not in (None, ""):
                 if not (isinstance(message, list) and len(message) == 0):
                     body["message"] = message
+        elif continue_agent:
+            # 服务端静默续写：无可见 user 消息，server 用历史接着跑。与 FlopsWeb 一致。
+            body["continue_agent"] = True
         else:
             body["message"] = message
         if (
             not subscribe_only
+            and not continue_agent
             and flops_refs is not None
             and isinstance(flops_refs, list)
             and len(flops_refs) > 0

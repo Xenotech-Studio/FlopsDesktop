@@ -4645,6 +4645,7 @@ class RuntimeService:
         conversation_id = scalar_str_from_payload(payload.get("conversation_id"))
         bound_agent_id = scalar_str_from_payload(payload.get("bound_agent_id"))
         regenerate = payload.get("regenerate") is True
+        continue_agent = payload.get("continue_agent") is True
         subscribe_only = payload.get("subscribe_only") is True
         run_id = str(payload.get("run_id") or "").strip()
         flops_refs = None
@@ -4676,10 +4677,17 @@ class RuntimeService:
             )
             return session, conversation_id, event_iter
 
-        if not regenerate and not outbound_message_is_nonempty(message) and not flops_refs:
+        if (
+            not regenerate
+            and not continue_agent
+            and not outbound_message_is_nonempty(message)
+            and not flops_refs
+        ):
             raise RuntimeErrorResponse(400, "message is required")
         if regenerate and not conversation_id:
             raise RuntimeErrorResponse(400, "conversation_id is required for regenerate")
+        if continue_agent and not conversation_id:
+            raise RuntimeErrorResponse(400, "conversation_id is required for continue_agent")
 
         if not conversation_id:
             bound_agent = scalar_str_from_payload(payload.get("bound_agent_id"))
@@ -4706,6 +4714,7 @@ class RuntimeService:
             message=message,
             device_id=session.device_id,
             regenerate=regenerate,
+            continue_agent=continue_agent,
             after_user_index=after_user_index,
             flops_refs=flops_refs,
             k_conv_bytes=self._resolve_kconv_for_conv(session, conversation_id),

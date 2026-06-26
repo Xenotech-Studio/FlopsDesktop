@@ -405,6 +405,10 @@ function ChatConversationPanel({
   welcomeHistoryDropdownOpen = false,
 }) {
   const [messages, setMessages] = useState([]);
+  /** 当前已渲染消息的同步快照：hydrate 在「撞上 save_merged_conversation 写空窗」时据此判定是否
+   *  本地已有内容、需保留（见 hydrateFromServerConversation 的空读守卫）。 */
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
   const [rawServerMessages, setRawServerMessages] = useState([]);
   /** 重新回复非最新 user 命中 server 409 安全闸时弹的自定义确认 modal；null = 关闭。
    *  shape: { detail, afterUserIndex, editedPayload } */
@@ -1568,6 +1572,15 @@ function ChatConversationPanel({
         if (res && res.notFound === true) return false;
         const conv = res?.conversation;
         if (!conv) return false;
+        const raw = conv.messages && Array.isArray(conv.messages) ? conv.messages : [];
+        // 防御：continue / 后台 run 正在 save_merged_conversation（message_order = delete+rpush 非原子）的
+        // 瞬间，GET 可能读到空 message_order → 空 messages。本地已有内容时判定撞上写空窗，整段跳过这次覆盖
+        // （含 window/usage/meta/messages），等下次 history_revision 或最终 hydrate 用 canonical 补齐。对齐 web
+        // refetchConversationCanonical 的空读守卫——少了它，continue 流式途中的 onHistoryRevision 会把本地
+        // 消息清空，最终只剩续写段（旧消息全部消失）。返回 false 让调用方按「未对齐 canonical」兜底追加。
+        if (raw.length === 0 && Array.isArray(messagesRef.current) && messagesRef.current.length > 0) {
+          return false;
+        }
         applyMessageWindowFromApiPayload(setMessageWindowMeta, conv);
         setConversationAttachments(Array.isArray(conv.attachments) ? conv.attachments : []);
         setConversationMentionedDevices(Array.isArray(conv.mentioned_devices) ? conv.mentioned_devices : []);
@@ -1585,7 +1598,6 @@ function ChatConversationPanel({
           // 对话级模型（后端 meta 字段，供顶栏 picker 显示当前对话所选模型；缺失则上层回退用户默认）
           model: typeof conv.model === "string" ? conv.model : "",
         });
-        const raw = conv.messages && Array.isArray(conv.messages) ? conv.messages : [];
         setRawServerMessages(raw);
         setUsageStats(conv.usage_stats ?? null);
         setUsageRuns(Array.isArray(conv.usage_runs) ? conv.usage_runs : []);
