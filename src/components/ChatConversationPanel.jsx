@@ -447,6 +447,8 @@ function ChatConversationPanel({
   const [loading, setLoading] = useState(false);
   const [streamingText, setStreamingText] = useState("");
   const [currentAssistantBlocks, setCurrentAssistantBlocks] = useState([]);
+  /** 继续生成：本轮流式接到最后一条 assistant 内（不另起底部气泡），与 web Chat.jsx 同款 */
+  const [streamingContinuesLastAssistant, setStreamingContinuesLastAssistant] = useState(false);
   /** P2 待发队列（agent 在跑时用户发的消息排这里，服务端存、多端可见）+ 立刻穿插乐观钉 */
   const [sendQueue, setSendQueue] = useState([]);
   const [liveInjections, setLiveInjections] = useState([]);
@@ -3065,6 +3067,112 @@ function ChatConversationPanel({
     }
   }
 
+  /** 继续生成：服务端静默续写，不增可见 user，流式并入最后一条 assistant，完成后拉 canonical 对齐。
+   *  对照 web Chat.jsx 的 sendMessage({ continueAgent: true })。 */
+  async function handleContinueAgent() {
+    if (!panelId || !coreApi?.runtimeBaseUrl || loading) return;
+    onError?.("");
+    setLoading(true);
+    setStreamingContinuesLastAssistant(true);
+    setStreamingText("");
+    setCurrentAssistantBlocks([]);
+    setStreamStatus("thinking");
+    forceSnapOnceRef.current = true;
+
+    try {
+      const abortController = new AbortController();
+      currentStreamAbortRef.current = abortController;
+      const session = createAssistantChatStreamSession({
+        panelId,
+        coreApi,
+        onConversationMetaUpdate,
+        setStreamStatus,
+        setCurrentAssistantBlocks,
+        onUserInjection: (content) =>
+          setLiveInjections((p) => p.filter((it) => it.text !== content)),
+        onSendQueueTrigger: ({ assistantBlocks, assistantText, content, metadata }) => {
+          // 定格当前 assistant 回合 + 加 user trigger 气泡 + 移除已消费待发条（done 再 re-fetch 纠正）
+          if ((assistantBlocks && assistantBlocks.length > 0) || (assistantText && assistantText.trim())) {
+            setMessages((prev) => [
+              ...prev,
+              { role: "assistant", content: assistantText, blocks: assistantBlocks },
+            ]);
+          }
+          const _tc = typeof content === "string" ? content : "";
+          setMessages((prev) => [
+            ...prev,
+            { role: "user", content: _tc, metadata: metadata || {}, arrival: "trigger" },
+          ]);
+          setSendQueue((q) => q.filter((it) => it.text !== _tc));
+        },
+        setStreamingText,
+        setReloadPending,
+        allowConversationTitle: false,
+        onUsageEvent: mergeUsageFromStreamEvent,
+        onHistoryRevision: () => {
+          void hydrateFromServerConversation({ truncateForActiveV2: true });
+        },
+        onCowriterLayout: (ev) => applyCowriterLayoutFromServerPayload(ev),
+      });
+      await withTimeout(
+        streamChatV2SubscribeLoop(
+          coreApi.runtimeBaseUrl,
+          {
+            conversation_id: panelId,
+            initialPayload: {
+              continue_agent: true,
+              ...(thinkingStrength ? { thinking_strength: thinkingStrength } : {}),
+            },
+          },
+          session.onEvent,
+          abortController.signal,
+        ),
+        900000,
+        "响应超时：已自动结束本轮请求，请重试。（含 Cursor 分析时建议留足 15 分钟）",
+      );
+
+      await session.applyStopDocSnapshot();
+      if (session.getSuspendedAwaitingUser?.()) {
+        serverActiveChatV2RunIdRef.current = null;
+      }
+      // 继续生成的流已并入最后一条 assistant；完成后统一拉 canonical 对齐（hydrate 成功则不本地追加，
+      // 避免双气泡；仅 hydrate 失败这一错误兜底路径才本地追加保住内容，与 send/regenerate 一致）。
+      const hydratedContinue = session.getSuspendedAwaitingUser?.()
+        ? false
+        : await hydrateFromServerConversation();
+      if (!hydratedContinue && (session.getStreamDone() || session.getFinalText().trim())) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            role: "assistant",
+            content: (session.getFinalText() && session.getFinalText().trim()) || "(empty response)",
+            blocks: mergeDocumentBlocks(session.getLocalAssistantBlocks()),
+          },
+        ]);
+      }
+      setStreamingText("");
+      setCurrentAssistantBlocks([]);
+      setStreamStatus("");
+    } catch (e) {
+      if (e?.name === "AbortError" && manualStopRef.current) {
+        /* stop handler */
+      } else {
+        const message = e?.name === "AbortError" ? "已手动停止本轮执行。" : e.message || String(e);
+        onError?.("");
+        setMessages((prev) => [...prev, { role: "error", content: message }]);
+        setStreamingText("");
+        setCurrentAssistantBlocks([]);
+        setStreamStatus("");
+      }
+    } finally {
+      currentStreamAbortRef.current = null;
+      manualStopRef.current = false;
+      setStreamingContinuesLastAssistant(false);
+      setSubmittingSafetyReviewId("");
+      setLoading(false);
+    }
+  }
+
   async function handleStopCurrentRun() {
     onError?.("");
     try {
@@ -3230,6 +3338,13 @@ function ChatConversationPanel({
     const tid = typeof taskId === "string" ? taskId.trim() : "";
     if (!tid) return;
     void handleRegenerateRef.current?.(null, undefined, { reprocessTaskId: tid });
+  }, []);
+
+  const handleContinueAgentRef = useRef(handleContinueAgent);
+  handleContinueAgentRef.current = handleContinueAgent;
+  /** 继续生成（接最后一条 assistant 续写）：稳定引用，供 VirtualMessageList 的尾部按钮调用 */
+  const requestContinueAgent = useCallback(() => {
+    void handleContinueAgentRef.current?.();
   }, []);
 
   const handleSafetyDecisionRef = useRef(handleSafetyDecision);
@@ -3807,6 +3922,8 @@ function ChatConversationPanel({
               setEditingUserAfterIndex={setEditingUserAfterIndex}
               requestRegenerate={requestRegenerate}
               requestReprocess={requestReprocess}
+              requestContinueAgent={requestContinueAgent}
+              streamingContinuesLastAssistant={streamingContinuesLastAssistant}
               requestSafetyDecision={requestSafetyDecision}
               onActivateCowriterFromDoc={onActivateCowriterFromDoc}
               userMessageRegenDisabled={userMessageRegenDisabled}

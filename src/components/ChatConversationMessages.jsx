@@ -49,6 +49,8 @@ function arePropsEqual(prev, next) {
     prev.setEditingUserAfterIndex === next.setEditingUserAfterIndex &&
     prev.requestRegenerate === next.requestRegenerate &&
     prev.requestReprocess === next.requestReprocess &&
+    prev.requestContinueAgent === next.requestContinueAgent &&
+    prev.streamingContinuesLastAssistant === next.streamingContinuesLastAssistant &&
     prev.requestSafetyDecision === next.requestSafetyDecision &&
     prev.onActivateCowriterFromDoc === next.onActivateCowriterFromDoc &&
     prev.userMessageRegenDisabled === next.userMessageRegenDisabled &&
@@ -92,6 +94,8 @@ function ChatConversationMessagesInner({
   setEditingUserAfterIndex,
   requestRegenerate,
   requestReprocess,
+  requestContinueAgent,
+  streamingContinuesLastAssistant = false,
   requestSafetyDecision,
   onActivateCowriterFromDoc,
   userMessageRegenDisabled,
@@ -126,6 +130,16 @@ function ChatConversationMessagesInner({
     }
     return -1;
   }, [messages]);
+
+  // 末条是 assistant 才允许"继续生成"（与 web ChatMessagesThread 同款；按钮 disable 交给 regenDisabled）
+  const canContinueAgentTail =
+    messages.length > 0 && messages[messages.length - 1]?.role === "assistant";
+  // 继续生成进行中：流式接到最后一条 assistant 内，不另起底部气泡（streaming 在 desktop 即 loading）
+  const mergeStreamIntoLastAssistant =
+    Boolean(streamingContinuesLastAssistant) &&
+    loading &&
+    messages.length > 0 &&
+    messages[messages.length - 1]?.role === "assistant";
 
   const conversation = useMemo(() => ({ messages: rawServerMessages }), [rawServerMessages]);
 
@@ -339,7 +353,7 @@ function ChatConversationMessagesInner({
           onActivateCowriterFromDoc={onActivateCowriterFromDoc}
           requestRegenerate={requestRegenerate}
           requestReprocess={requestReprocess}
-          requestContinueAgent={undefined}
+          requestContinueAgent={requestContinueAgent}
           loading={loading}
           streaming={loading}
           streamingFromResume={streamingFromResume}
@@ -352,8 +366,8 @@ function ChatConversationMessagesInner({
           setEditingUserAfterIndex={setEditingUserAfterIndex}
           onEditComposerBridgeReady={onEditComposerBridgeReady}
           onEditComposerBridgeClear={onEditComposerBridgeClear}
-          mergeStreamIntoLastAssistant={false}
-          canContinueAgentTail={false}
+          mergeStreamIntoLastAssistant={mergeStreamIntoLastAssistant}
+          canContinueAgentTail={canContinueAgentTail}
           renderBlock={renderBlock}
           renderErrorRow={renderErrorRow}
           userMessageRegenDisabled={userMessageRegenDisabled}
