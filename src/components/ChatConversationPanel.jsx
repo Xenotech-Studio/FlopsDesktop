@@ -282,7 +282,7 @@ function parseAskQuestionsFromBlock(block) {
   return Array.isArray(qs) ? qs : [];
 }
 
-const ASK_Q_KEY_SEP = " ";
+const ASK_Q_KEY_SEP = "\u0000";
 function askQuestionKeySet(items) {
   const set = new Set();
   for (const it of items || []) {
