@@ -3123,6 +3123,11 @@ function ChatConversationPanel({
               continue_agent: true,
               ...(thinkingStrength ? { thinking_strength: thinkingStrength } : {}),
             },
+            // 继续生成前服务端已剥除/删掉打断相关消息并写好 Redis；首包流之前拉一次 canonical 对齐，
+            // 把本地（仍带打断文案的旧 messages）替换成 server 真相，再叠流式 CCCC，避免流结束 hydrate
+            // 时本地与 canonical 错位导致旧消息被当作截断/越窗而消失。不带 truncateForActiveV2（=web
+            // skipActiveRunTruncate:true）：此刻 active run 的打断 partial 要保留显示，等 SSE replay 续填。
+            onConnected: () => hydrateFromServerConversation(),
           },
           session.onEvent,
           abortController.signal,

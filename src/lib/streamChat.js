@@ -19,7 +19,7 @@ const CHAT_V2_RECONNECT_DELAY_MS = 500;
  * payload 可为：发消息、regenerate、或 subscribe_only 恢复（与 FlopsWeb 一致）。
  * 旧 Core 仅暴露 `/v1/chat/stream` 时自动回退。
  */
-export async function streamChatMessage(runtimeBaseUrl, payload, onEvent, signal) {
+export async function streamChatMessage(runtimeBaseUrl, payload, onEvent, signal, onConnected) {
   if (!runtimeBaseUrl) {
     throw new Error("Core bridge is not available");
   }
@@ -60,6 +60,16 @@ export async function streamChatMessage(runtimeBaseUrl, payload, onEvent, signal
       err.detail = structured;
     }
     throw err;
+  }
+  /* 连接已建立（HTTP 200）但还没开始读流：此刻 server 已处理完本次请求的副作用并写好 Redis
+     （continue_agent 时即「剥除/删掉打断相关消息」），与 web Chat.jsx 首包流之前 refetch 同一时机。
+     上层据此拉一次 canonical 对齐本地 messages，避免本地仍带打断文案 / 截断态。await 以保证对齐先于 replay。 */
+  if (typeof onConnected === "function") {
+    try {
+      await onConnected();
+    } catch (_e) {
+      /* 对齐失败不阻断流式 */
+    }
   }
   if (!response.body) {
     throw new Error("Runtime stream response has no body");
@@ -147,6 +157,9 @@ export async function streamChatV2SubscribeLoop(runtimeBaseUrl, init, onEvent, s
   let conversation_id = String(init?.conversation_id || "").trim();
   let v2RunId = String(init?.run_id || "").trim();
   const initialPayload = init?.initialPayload || null;
+  /* 仅首发（reconnectAttempt===0）连接建立后回调一次；reconnect(subscribe_only) 不再触发，
+     对齐 web 的 `isContinueAgent && !isReconnect` 守卫，避免重连时重复 refetch 抖动。 */
+  const onConnected = typeof init?.onConnected === "function" ? init.onConnected : null;
   let replayFrom = 0;
   for (let reconnectAttempt = 0; ; reconnectAttempt += 1) {
     if (signal?.aborted) return;
@@ -209,6 +222,7 @@ export async function streamChatV2SubscribeLoop(runtimeBaseUrl, init, onEvent, s
           if (parsed.done === true || parsed.type === "suspended_awaiting_user") completed = true;
         },
         signal,
+        reconnectAttempt === 0 ? onConnected : null,
       );
     } catch (err) {
       if (err?.name === "AbortError" || signal?.aborted) return;
