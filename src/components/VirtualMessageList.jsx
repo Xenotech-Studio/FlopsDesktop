@@ -6,6 +6,25 @@ import { formatUsageHoverDetail, formatUsageTiny } from '../utils/formatUsage.js
 import TaskEventCard from './TaskEventCard.jsx';
 
 /**
+ * ask_user_question 卡的内容签名：仅取各问的 header+question 文本（不含选项 / 不依赖 result 状态 / 格式差异），
+ * 用于跨「持久化气泡（arguments 经 JSON.stringify 可能重排）」与「stream 回放块（server 原样 arguments）」匹配
+ * 同一个问题。非 ask 卡 / 解析不出 questions / 空 → 返回 null（视作无签名，不参与去重）。
+ */
+function askCardSignature(block) {
+  if (block?.type !== 'tool' || String(block?.tool_name || '') !== 'ask_user_question') return null;
+  let qs = null;
+  try {
+    const raw = block.arguments;
+    const obj = typeof raw === 'string' ? JSON.parse(raw || '{}') : raw || {};
+    if (Array.isArray(obj.questions)) qs = obj.questions;
+  } catch {
+    qs = null;
+  }
+  if (!Array.isArray(qs) || qs.length === 0) return null;
+  return JSON.stringify(qs.map((q) => [String(q?.header || ''), String(q?.question || '')]));
+}
+
+/**
  * 与 resolveContextCompressDividerPlacement 结果对应，在 virtualRows 里找到要滚到的那一行（含分界的行）。
  * @param {Array<{ k: string, i?: number, noReplyJ?: number }>} virtualRows
  * @param {object | null} placement
@@ -171,6 +190,64 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
     return -1;
   }, [virtualRows, mergeStreamIntoLastAssistant, streaming, lastAssistantMessageIndex]);
 
+  // B 续起流式续段：messages 尾部已是挂起那条 assistant（无 user 分隔）且正处于续起流式时，
+  // stream 占位行只是上一段的续跑，隐藏其 agent header「开始行」让它衔接（对齐 Web）。刷新恢复本轮
+  // 首段（尾部是 user）不命中，仍正常显示 header。
+  const streamIsResumeContinuation = (() => {
+    if (!streamingFromResume) return false;
+    for (let j = messages.length - 1; j >= 0; j -= 1) {
+      const r = messages[j]?.role;
+      if (r === 'tool') continue;
+      if (r === 'user' && messages[j]?.isMeta) continue;
+      return r === 'assistant';
+    }
+    return false;
+  })();
+
+  // 续起「问题卡重复两次」修复：挂起→点选项续起时，按 run 边界截断会保留属于挂起轮的「气泡 A」——
+  // 它在 messages 里已渲染那张 ask_user_question 卡（用户点的就是它）；而续起 run 的
+  // subscribe_only(replay_from=0) 会把同一张投机问题卡再回放进 stream 行（v2_step_rollback 撤回前有
+  // 可见窗口），于是两张卡同时渲染 = 闪现两次。
+  //
+  // 上一版修复按「messages 里有未答 ask 卡」做闸——失效了：用户点完答案后，POST /ask/answer 已把答案落库成
+  // ask tool_call 后面的 tool 结果消息；adoptResumeRun 这次 hydrate 时，coalesceAssistantTurn 据该结果把气泡 A
+  // 的 ask block 标成 result.status==='answered'（终态）→ 闸判 false → 不去重 → stream 投机卡照样画出来。
+  // 即「已答 ⇒ 闸不命中」正是双份的来源。
+  //
+  // 治本：按问题内容（header+question 文本）做身份匹配，与答没答无关——气泡 A 的卡和 stream 回放的卡来自
+  // 同一个 tool_call，问题文本必然一致。stream 工具块按 index 建、不带 tool_call_id，无法按 id 去重，但
+  // arguments 里带 questions，可据此算稳定签名跨「持久化(JSON.stringify 重排)」与「stream(原样 args)」匹配。
+  // 仅作用于续起流：续起后 agent 真正问的「新一问」签名不在 messages 里 → 不会被误伤（它本就会 park 后落库）。
+  const messagesAskSignatures = useMemo(() => {
+    const set = new Set();
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i];
+      if (m?.role !== 'assistant' || !Array.isArray(m.blocks)) continue;
+      for (const b of m.blocks) {
+        const sig = askCardSignature(b);
+        if (sig) set.add(sig);
+      }
+    }
+    return set;
+  }, [messages]);
+
+  const streamBlocksForRender = useMemo(() => {
+    if (!streamingFromResume || messagesAskSignatures.size === 0 || !Array.isArray(streamBlocks)) {
+      return streamBlocks;
+    }
+    const filtered = streamBlocks.filter((b) => {
+      if (b?.type !== 'tool' || String(b?.tool_name || '') !== 'ask_user_question') return true;
+      const sig = askCardSignature(b);
+      // 签名命中 messages 里某张 ask 卡 = 同一问的回放投机副本 → 滤掉。
+      // 回放早期 arguments 尚未补全（签名算不出）时也一并抑制：此刻卡内无可用内容，且续起流里这张几乎
+      // 必是气泡 A 的投机回放；补全后若是真·新一问，其签名不在 messages → 自然恢复显示。
+      if (sig == null) return false;
+      return !messagesAskSignatures.has(sig);
+    });
+    // 引用稳定：没滤掉任何块时原样返回，避免每帧新数组触发无谓重渲染。
+    return filtered.length === streamBlocks.length ? streamBlocks : filtered;
+  }, [streamBlocks, streamingFromResume, messagesAskSignatures]);
+
   // 按行类型/内容粗估高度：固定 140 对矮的 user/task 行高估、对长 assistant 行低估，行进视口时
   // 实测纠偏幅度大 → 抖动。按内容估让初始占位接近真实高度，纠偏幅度小、几乎不抖（实测后仍会缓存精确值）。
   const estimateRowSize = (index) => {
@@ -329,7 +406,42 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
     const msg = messages[idx];
     if (!msg || msg.role !== 'assistant') return null;
     const isLastAssistantInThread = idx === lastAssistantMessageIndex;
+    // 这条 assistant 含「交互点」工具卡（挂起等确认 / 提问卡）时，它不是「回复结束」那条——
+    // 不显示回复结束才该有的操作栏（复制 / 重新回复 / 继续 / 用量）。与 Web 口径一致。
+    const msgHasAwaitingTool =
+      Array.isArray(msg.blocks) &&
+      msg.blocks.some((b) => {
+        if (b?.type !== 'tool') return false;
+        // sensitive_review 挂起：tool 被标成 awaiting_confirmation
+        if (b?.status === 'awaiting_confirmation') return true;
+        // ask_user_question：含提问卡的这条 assistant 永远不是回复结束——
+        //   · 未答：正停下等用户选择，本轮没结束；
+        //   · 已答（result.status==='answered' 等终态）：答案会让本轮以「新 run」续跑，真正的回复结束在续段
+        //     那条 assistant 上，操作栏理应挂到续段、而非这张提问卡上。
+        // 故只要这条含 ask 卡就一律抑制，不再因「已答」放行（放行正是工具栏错挂到提问卡上/下方的根因）。
+        if (String(b?.tool_name || '') === 'ask_user_question') return true;
+        return false;
+      });
     const afterUserIndex = userCountBefore[idx] - 1;
+    // B 续起：续起是独立新 run，落库成与挂起那条「相邻的另一条」assistant message（中间无 standalone
+    // user / task_event 分隔；tool result 与 isMeta user 不算轮边界）。把这种「同一轮的多 message 续段」
+    // 识别出来，避免被渲染成两轮：
+    //   前邻是 assistant → 本条是续段，隐藏重复的 agent header（与挂起轮拼成无缝一轮）；
+    //   后邻是 assistant（或正处于续起流式中、续段还没落库）→ 本条非轮末，隐藏回复结束才有的操作栏。
+    const _adjAssistantRole = (dir) => {
+      let j = idx + dir;
+      while (j >= 0 && j < messages.length) {
+        const r = messages[j]?.role;
+        if (r === 'tool') { j += dir; continue; }
+        if (r === 'user' && messages[j]?.isMeta) { j += dir; continue; }
+        return r || null;
+      }
+      return null;
+    };
+    const isContinuationAssistant = _adjAssistantRole(-1) === 'assistant';
+    const hasFollowingAssistantSameTurn =
+      _adjAssistantRole(1) === 'assistant' ||
+      (isLastAssistantInThread && streaming && streamingFromResume);
     const regenDisabled = !conversationId || loading || streaming || conversationFetchLoading;
     const onRegenerateForThis = afterUserIndex >= 0 ? () => requestRegenerate(afterUserIndex) : undefined;
     const canRegenerate = afterUserIndex >= 0;
@@ -364,7 +476,9 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
     return (
       <div className="assistant-bubble-wrap">
         <div className="bubble assistant-bubble">
-          <span className="bubble-role">{assistantBubbleName}</span>
+          {!isContinuationAssistant ? (
+            <span className="bubble-role">{assistantBubbleName}</span>
+          ) : null}
           {msg.blocks && msg.blocks.length > 0 ? (
             <>
               <div className="tool-cards-wrap">
@@ -375,9 +489,9 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                       ? {
                           onRegenerate: onRegenerateForThis,
                           disabled: regenDisabled,
-                          showCopyButton: !hideStreamToolbar,
-                          showRegenerateButton: canRegenerate && !hideStreamToolbar,
-                          showContinueAgentButton: showContinueAgentHere && !hideStreamToolbar,
+                          showCopyButton: !hideStreamToolbar && !msgHasAwaitingTool && !hasFollowingAssistantSameTurn,
+                          showRegenerateButton: canRegenerate && !hideStreamToolbar && !msgHasAwaitingTool && !hasFollowingAssistantSameTurn,
+                          showContinueAgentButton: showContinueAgentHere && !hideStreamToolbar && !msgHasAwaitingTool && !hasFollowingAssistantSameTurn,
                           onContinueAgent:
                             showContinueAgentHere && typeof requestContinueAgent === 'function'
                               ? requestContinueAgent
@@ -389,14 +503,18 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                     block.type === 'text' &&
                     blockIdx === lastTextBlockIdx &&
                     isLastAssistantInThread &&
-                    !hideStreamToolbar
+                    !hideStreamToolbar &&
+                    !msgHasAwaitingTool &&
+                    !hasFollowingAssistantSameTurn
                       ? segmentTiny || undefined
                       : undefined;
                   const usageHoverForBlock =
                     block.type === 'text' &&
                     blockIdx === lastTextBlockIdx &&
                     isLastAssistantInThread &&
-                    !hideStreamToolbar
+                    !hideStreamToolbar &&
+                    !msgHasAwaitingTool &&
+                    !hasFollowingAssistantSameTurn
                       ? segmentUsageHoverBase || undefined
                       : undefined;
                   return (
@@ -434,6 +552,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
               canRegenerate &&
               onRegenerateForThis &&
               !pinContinueStream &&
+              !msgHasAwaitingTool &&
               !(showTokenUsageInChat && isLastAssistantInThread && segmentTiny) ? (
                 <div className="markdown-content-toolbar markdown-content-toolbar-end">
                   <button
@@ -492,7 +611,8 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
               isLastAssistantInThread &&
               segmentTiny &&
               lastTextBlockIdx < 0 &&
-              !pinContinueStream ? (
+              !pinContinueStream &&
+              !msgHasAwaitingTool ? (
                 <div className="assistant-text-block assistant-usage-toolbar-only">
                   <MarkdownContent
                     text=""
@@ -541,9 +661,9 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
           )}
           {pinContinueStream ? (
             <div className="assistant-continue-stream" aria-live="polite">
-              {streamBlocks.length > 0 ? (
+              {streamBlocksForRender.length > 0 ? (
                 <div className="tool-cards-wrap">
-                  {streamBlocks.map((block, blockIdx) =>
+                  {streamBlocksForRender.map((block, blockIdx) =>
                     renderBlock(
                       block,
                       blockIdx,
@@ -567,7 +687,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                         .filter((b) => b.type === 'text')
                         .map((b) => b.content)
                         .join('')
-                        .trim() || (streamingFromResume ? 'Resuming…' : 'Thinking…')
+                        .trim() || 'Thinking…'
                     }
                   />
                 </div>
@@ -659,12 +779,14 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
         return (
           <div className="assistant-bubble-wrap">
             <div className="bubble assistant-bubble">
-              <span className="bubble-role">
-                {assistantBubbleName} ({streamStatusLabel})
-              </span>
-              {streamBlocks.length > 0 ? (
+              {!streamIsResumeContinuation ? (
+                <span className="bubble-role">
+                  {assistantBubbleName} ({streamStatusLabel})
+                </span>
+              ) : null}
+              {streamBlocksForRender.length > 0 ? (
                 <div className="tool-cards-wrap">
-                  {streamBlocks.map((block, blockIdx) =>
+                  {streamBlocksForRender.map((block, blockIdx) =>
                     renderBlock(
                       block,
                       blockIdx,
@@ -688,7 +810,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                         .filter((b) => b.type === 'text')
                         .map((b) => b.content)
                         .join('')
-                        .trim() || (streamingFromResume ? 'Resuming…' : 'Thinking…')
+                        .trim() || 'Thinking…'
                     }
                   />
                 </div>

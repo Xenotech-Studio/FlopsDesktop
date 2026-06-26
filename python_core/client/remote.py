@@ -247,6 +247,25 @@ class ClientRemote:
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
+    def get_conversation_meta(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        device_id: str,
+        conversation_id: str,
+    ) -> Dict[str, Any]:
+        """只读 conv 顶层 meta（encrypted / k_conv_blob / agent_profile / bound_agent_id /
+        active_chat_v2_run_id 等），不含 messages。给 crypto-meta 预热与 resume 轮询用，
+        避免 get_conversation 全量拉取。"""
+        return request_json(
+            method="GET",
+            base_url=base_url,
+            path=f"/api/conversations/{conversation_id}/meta",
+            token=access_token,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
     def get_conversation_messages_before(
         self,
         *,
@@ -750,7 +769,7 @@ class ClientRemote:
                 body["k_conv_wire"] = wrap_kconv_for_wire(k_conv_bytes, pem)
             if k_agent_bytes is not None:
                 body["k_agent_wire"] = wrap_kagent_for_wire(k_agent_bytes, pem)
-        return request_json(
+        res = request_json(
             method="POST",
             base_url=base_url,
             path=f"/api/conversations/{conversation_id}/safety/decision",
@@ -758,6 +777,7 @@ class ClientRemote:
             payload=body,
             extra_headers={"X-Flops-Device-Id": device_id},
         )
+        return res
 
     def submit_ask_answer(
         self,
@@ -784,7 +804,7 @@ class ClientRemote:
                 body["k_conv_wire"] = wrap_kconv_for_wire(k_conv_bytes, pem)
             if k_agent_bytes is not None:
                 body["k_agent_wire"] = wrap_kagent_for_wire(k_agent_bytes, pem)
-        return request_json(
+        res = request_json(
             method="POST",
             base_url=base_url,
             path=f"/api/conversations/{conversation_id}/ask/answer",
@@ -792,6 +812,7 @@ class ClientRemote:
             payload=body,
             extra_headers={"X-Flops-Device-Id": device_id},
         )
+        return res
 
     def get_device_bg_tasks(
         self, *, base_url: str, access_token: str, device_id: str, target_device_id: str, running_only: bool = False

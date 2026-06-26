@@ -100,7 +100,12 @@ export function serverMessageToLocal(msg, inheritedMetadata) {
   }
   if (role === "assistant") {
     const text = typeof rawContent === "string" ? rawContent : "";
-    return { role: "assistant", content: text, blocks: [{ type: "text", content: text }] };
+    return {
+      role: "assistant",
+      content: text,
+      blocks: [{ type: "text", content: text }],
+      run_id: msg.run_id ?? null,
+    };
   }
   return null;
 }
@@ -122,10 +127,14 @@ export function coalesceAssistantTurn(messages) {
   if (!messages || messages.length === 0) return null;
   const blocks = [];
   let fullContent = "";
+  let groupRunId = null;
   let i = 0;
   while (i < messages.length) {
     const msg = messages[i];
     if (msg.role === "assistant") {
+      // run 边界标记：这条气泡归属哪个 run（取本组 assistant 的 run_id）。供前端恢复时按 run 粒度
+      // 决定 truncate（只砍 active run 的未完成输出，保留其它 run 的已落库内容，如挂起轮 A）。
+      if (msg.run_id != null) groupRunId = msg.run_id;
       // 推理 / 思考字段（多别名兼容，与 server reasoning_wire 对齐）：先于正文渲染为可折叠思考块
       const reasoningRaw =
         (typeof msg.reasoning_content === "string" && msg.reasoning_content) ||
@@ -195,11 +204,15 @@ export function coalesceAssistantTurn(messages) {
     role: "assistant",
     content: fullContent || "(empty)",
     blocks: mergedBlocks,
+    run_id: groupRunId,
   };
 }
 
-/** v2 流式进行中：去掉最后一条 user 之后的未完成回复，避免与 currentAssistantBlocks 重复展示 */
-export function truncateMessagesAfterLastUser(messages) {
+/**
+ * v2 流式进行中：去掉最后一条 user 之后、属于当前 active run 的未完成回复，避免与 currentAssistantBlocks
+ * 重复展示。传入 activeRunId 时按 run 边界精确截断（治本），否则退化为「最后 user 之后全砍」（向后兼容）。
+ */
+export function truncateMessagesAfterLastUser(messages, activeRunId) {
   if (!Array.isArray(messages)) return messages;
   let lastUserIdx = -1;
   for (let i = 0; i < messages.length; i++) {
@@ -207,7 +220,20 @@ export function truncateMessagesAfterLastUser(messages) {
     if (messages[i]?.role === "user" || messages[i]?.role === "task_event") lastUserIdx = i;
   }
   if (lastUserIdx < 0) return messages;
-  return messages.slice(0, lastUserIdx + 1);
+  const head = messages.slice(0, lastUserIdx + 1);
+  const tail = messages.slice(lastUserIdx + 1);
+  // run 边界（治本）：只砍「最后 user 之后、且属于当前 active run」的消息——它们是 active run 的未完成
+  // 输出，会被 SSE replay 从头重填。其它 run 的已落库内容（典型：挂起轮的 assistant A，run_id≠active）必须
+  // 保留——它不在 active run 的 replay buffer 里，砍了要等整轮结束 reload 才回来（这正是续起后刷新只剩续起
+  // 段、点确认/答完后本轮消息消失的根因）。activeRunId 缺失时退化为旧的「最后 user 之后全砍」一刀切。
+  if (!activeRunId) return head;
+  const keptTail = tail.filter((m) => {
+    const rid = m && m.run_id != null ? String(m.run_id) : null;
+    // 只砍明确属于 active run 的（其未完成输出会被 SSE replay 从头重填）；无 run_id 或属于其它 run 的
+    // 一律保留——宁可保留也不误砍（重复显示比内容丢失轻得多，治本后 active 的 partial 都会带 run_id）。
+    return rid !== String(activeRunId);
+  });
+  return [...head, ...keptTail];
 }
 
 /** 把服务端消息列表转为本地列表：过滤 system；把 metadata 挂到 user 上；将 assistant+tool*+assistant 合并成一条带 blocks 的 assistant */
@@ -268,6 +294,16 @@ export function rawMessagesToLocal(rawMessages) {
       continue;
     }
     if (msg.role === "assistant" || msg.role === "tool") {
+      // run 边界：不同 run 的 assistant 不并入同一气泡 —— 让恢复时的 truncate 能按 run 粒度精确保留挂起轮、
+      // 砍除续起轮的未完成输出（否则挂起轮 A 被并入续起轮 B 的气泡、整条按 B=active 一刀砍掉，正是历史消息
+      // 流式中消失的根因）。只在 run_id 真正变化时拆（仅挂起→续起这种跨 run 场景）；正常单 run 多 step 的
+      // assistant 共享同一 run_id 仍合并成一条，且 VirtualMessageList 把相邻 assistant 行连续堆叠渲染，视觉无割裂。
+      if (msg.role === "assistant" && assistantGroup.length > 0 && msg.run_id != null) {
+        const gr = assistantGroup.find((m) => m.role === "assistant" && m.run_id != null);
+        if (gr && String(gr.run_id) !== String(msg.run_id)) {
+          flushAssistantGroup();
+        }
+      }
       if (assistantGroup.length === 0) groupStartRawIndex = i;
       assistantGroup.push(msg);
       continue;

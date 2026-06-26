@@ -28,6 +28,8 @@ from urllib.parse import quote, unquote, urlencode, urlparse, urljoin
 from urllib.request import Request, urlopen
 from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Set, Tuple
 
+import sys; print("CORE_LOADED_RUNTIME_SERVICE", file=sys.stderr, flush=True)
+
 from ..core_version import read_core_version_string
 from ..config import (
     DEFAULT_REMOTE_BASE_URL,
@@ -981,6 +983,11 @@ class RuntimeService:
         # WSL2 保活：避免 distro 因空闲被 vmIdleTimeout 下电，导致零散命令反复吃 ~3s 冷启动。
         self._wsl_keepalive_thread: Optional[threading.Thread] = None
         self._wsl_keepalive_stop = threading.Event()
+        # 每对话一把锁：合并对同一份 conv-meta 的并发拉取。一次 subscribe 会背靠背 resolve
+        # K_conv + K_agent，多个重叠 subscribe（boot + inbox + StrictMode 重挂）又各发一组；
+        # 缺锁时它们都在缓存写好前各自发一次 get_conversation GET（trace 里 0.03s/0.41s 两连发）。
+        self._conv_crypto_locks_guard = threading.Lock()
+        self._conv_crypto_locks: Dict[str, threading.Lock] = {}
 
     def cancel_executor_tool_task(self, task_id: str) -> None:
         """由执行端 WebSocket 收到 cancel_tool 时调用：终止该 task 对应子进程。"""
@@ -1471,6 +1478,15 @@ class RuntimeService:
             conversation_id=conversation_id,
             messages_limit=messages_limit,
         )
+        # boot/首拉即把 K_conv / K_agent / crypto-meta 三缓存写齐：此后 resume/subscribe 路径的
+        # _resolve_kconv / _resolve_kagent 全部内存命中，不再为同一份 conv-meta 二次 GET。
+        # （过去本方法只就地派 K_conv 解密、从不写 meta/kagent 缓存 → 每次 subscribe 的 kagent
+        #  resolve 都落空再 GET，正是 trace 里重复拉取的结构性来源。）
+        if isinstance(conversation, dict):
+            try:
+                self._prime_conv_crypto_caches(session, conversation_id, conversation)
+            except Exception:
+                pass
         # 加密对话：本机派 K_conv 解 messages，让 renderer 拿到的是明文
         if isinstance(conversation, dict) and conversation.get("encrypted"):
             try:
@@ -1504,6 +1520,25 @@ class RuntimeService:
                             pass
             except Exception:
                 # 解密失败：messages 保留 sentinel，UI 起码不崩
+                pass
+        return {"ok": True, "conversation": conversation}
+
+    def get_conversation_meta(self, conversation_id: str) -> Dict[str, Any]:
+        """只读 conv 顶层 meta（不含 messages）。给 resume 轮询读 active_chat_v2_run_id 用：
+        每 600ms 一拍若走 get_conversation 全量拉取 + 逐条解密纯属浪费——meta 端点不带 messages。
+        顺手 prime 三缓存（meta 端点返回的 crypto 字段同样齐全），让后续 resolve 内存命中。
+        返回 {ok, conversation} 与 get_conversation 同形，渲染端 res?.conversation 读法不变。"""
+        session = self._load_session_or_raise()
+        conversation = self.client_remote.get_conversation_meta(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            conversation_id=conversation_id,
+        )
+        if isinstance(conversation, dict):
+            try:
+                self._prime_conv_crypto_caches(session, conversation_id, conversation)
+            except Exception:
                 pass
         return {"ok": True, "conversation": conversation}
 
@@ -2203,7 +2238,8 @@ class RuntimeService:
             k_conv_bytes = get_cached_kconv(conversation_id)
         except Exception:
             k_conv_bytes = None
-        return self.client_remote.submit_sensitive_review_decision(
+        k_agent_bytes = self._resolve_kagent_for_conv(session, conversation_id)
+        result = self.client_remote.submit_sensitive_review_decision(
             base_url=session.server_base_url,
             access_token=session.access_token,
             conversation_id=conversation_id,
@@ -2211,8 +2247,9 @@ class RuntimeService:
             review_id=review_id,
             decision=decision,
             k_conv_bytes=k_conv_bytes,
-            k_agent_bytes=self._resolve_kagent_for_conv(session, conversation_id),
+            k_agent_bytes=k_agent_bytes,
         )
+        return result
 
     def submit_ask_answer(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """ask_user_question 答案回传：写后端解阻塞当前挂起等待的本轮 run。加密对话续起需 k_conv_wire——
@@ -2231,15 +2268,46 @@ class RuntimeService:
             k_conv_bytes = get_cached_kconv(conversation_id)
         except Exception:
             k_conv_bytes = None
-        return self.client_remote.submit_ask_answer(
+        k_agent_bytes = self._resolve_kagent_for_conv(session, conversation_id)
+        result = self.client_remote.submit_ask_answer(
             base_url=session.server_base_url,
             access_token=session.access_token,
             conversation_id=conversation_id,
             device_id=session.device_id,
             answers=answers,
             k_conv_bytes=k_conv_bytes,
-            k_agent_bytes=self._resolve_kagent_for_conv(session, conversation_id),
+            k_agent_bytes=k_agent_bytes,
         )
+        # 续起落地提速（方案 C：轮询下放到 Core）。POST 解阻塞后，服务端在后台把本轮续起为「新 run」
+        # （conversation.active_chat_v2_run_id）。原先由 renderer 用 rAF/setTimeout 轮询 /meta 等它出现——
+        # 但该回调跑在被上一题 SSE 流式渲染压满的主线程上，实测被推迟 ~2.2s（run 其实 ~312ms 就就绪）。
+        # 这里把轮询挪进 Core 的 HTTP handler 线程（ThreadingHTTPServer，每请求独立线程，不受前端渲染影响），
+        # 命中后把 run_id 塞进响应；renderer 拿到即单次 adopt 订阅，彻底删掉前端轮询循环。
+        prev_run_id = str(payload.get("prev_run_id") or "").strip()
+        resume_run_id = ""
+        poll_deadline = time.perf_counter() + 12.0
+        while time.perf_counter() < poll_deadline:
+            arid = ""
+            try:
+                meta = self.client_remote.get_conversation_meta(
+                    base_url=session.server_base_url,
+                    access_token=session.access_token,
+                    device_id=session.device_id,
+                    conversation_id=conversation_id,
+                )
+                if isinstance(meta, dict):
+                    raw = meta.get("active_chat_v2_run_id")
+                    arid = raw.strip() if isinstance(raw, str) else ""
+            except Exception:
+                pass  # 网络抖动忽略，继续轮询
+            # 仅接受「新」run：非空且不等于答前已知的 active run（prev_run_id 由 renderer 带上）。
+            if arid and arid != prev_run_id:
+                resume_run_id = arid
+                break
+            time.sleep(0.08)
+        if isinstance(result, dict):
+            result["resume_run_id"] = resume_run_id
+        return result
 
     def get_executor_config(self) -> Dict[str, Any]:
         config = self.config_store.load()
@@ -4426,79 +4494,135 @@ class RuntimeService:
             "session_id": str(payload.get("session_id") or "").strip(),
         }
 
-    def _resolve_kconv_for_conv(self, session: Session, conversation_id: str) -> Optional[bytes]:
-        """加密对话：拿 conv meta 检查 encrypted；是则用 session.k_user_base64 派 K_conv 缓存。
-        非加密 / 缺 K_user / GET 失败 都返回 None（chat 走老明文路径）。"""
-        if not conversation_id:
-            return None
-        try:
-            from ...client.srp_client import (
-                get_cached_kconv, set_cached_kconv, derive_kconv_from_blob,
-            )
-            cached = get_cached_kconv(conversation_id)
-            if cached is not None:
-                return cached
-            # 拉 conv meta 看 encrypted
-            conv = self.client_remote.get_conversation(
-                base_url=session.server_base_url,
-                access_token=session.access_token,
-                conversation_id=conversation_id,
-                device_id=session.device_id,
-            )
-            if not isinstance(conv, dict) or not conv.get("encrypted"):
-                return None
+    def _conv_crypto_lock(self, conversation_id: str) -> threading.Lock:
+        """取该对话的拉取锁（首用即建）。同一对话的并发 _fetch 串行化 → 合并成一次 GET。"""
+        with self._conv_crypto_locks_guard:
+            lk = self._conv_crypto_locks.get(conversation_id)
+            if lk is None:
+                lk = threading.Lock()
+                self._conv_crypto_locks[conversation_id] = lk
+            return lk
+
+    def _prime_conv_crypto_caches(
+        self, session: Session, conversation_id: str, conv: Dict[str, Any]
+    ) -> None:
+        """用一份已取得的 conversation dict 一次性写齐 K_conv / K_agent / crypto-meta 三缓存。
+        boot 的 get_conversation 与 _fetch_and_cache_conv_crypto 共用：任何拿过完整 conv 的路径
+        都顺手把三缓存喂满，此后 resume/subscribe 的 resolve 全内存命中（稳态 0 次 conv-meta GET）。
+        crypto-meta 的存在即「本对话已拉过一次」的标记——是 _fetch 双检与各 resolver 负缓存的依据。"""
+        if not isinstance(conv, dict) or not conversation_id:
+            return
+        from ...client.srp_client import (
+            set_cached_kconv, derive_kconv_from_blob, get_cached_kconv,
+            set_cached_kagent, derive_kagent_from_blob, get_cached_kagent,
+            set_cached_conv_crypto_meta,
+        )
+        import base64 as _b64
+        k_user_bytes = _b64.b64decode(session.k_user_base64) if session.k_user_base64 else None
+
+        conv_encrypted = bool(conv.get("encrypted"))
+        if conv_encrypted and k_user_bytes is not None and get_cached_kconv(conversation_id) is None:
             k_conv_blob = conv.get("k_conv_blob")
-            if not k_conv_blob or not session.k_user_base64:
-                return None
-            import base64 as _b64
-            k_user_bytes = _b64.b64decode(session.k_user_base64)
-            kconv = derive_kconv_from_blob(k_conv_blob, k_user_bytes)
-            set_cached_kconv(conversation_id, kconv)
-            return kconv
-        except Exception:
-            # 任何失败都退化为明文路径（server 端会自动 sentinel；不爆栈）
-            return None
+            if k_conv_blob:
+                try:
+                    set_cached_kconv(conversation_id, derive_kconv_from_blob(k_conv_blob, k_user_bytes))
+                except Exception:
+                    pass
 
-    def _resolve_kagent_for_conv(self, session: Session, conversation_id: str) -> Optional[bytes]:
-        """加密 agent：从 conv meta 的 agent_profile 拿 k_agent_blob，用 K_user 派
-        K_agent 缓存（per agent_id，多 conv 共享）。chat_v2 给加密 agent 不带
-        k_agent_wire 时 server 会 400。
+        agent_profile = conv.get("agent_profile") or {}
+        agent_encrypted = bool(isinstance(agent_profile, dict) and agent_profile.get("encrypted"))
+        agent_id = str(
+            (agent_profile.get("agent_id") if isinstance(agent_profile, dict) else None)
+            or conv.get("bound_agent_id")
+            or ""
+        ).strip() or None
+        if (
+            agent_encrypted
+            and agent_id
+            and k_user_bytes is not None
+            and get_cached_kagent(agent_id) is None
+        ):
+            k_agent_blob = agent_profile.get("k_agent_blob") if isinstance(agent_profile, dict) else None
+            if k_agent_blob:
+                try:
+                    set_cached_kagent(agent_id, derive_kagent_from_blob(k_agent_blob, k_user_bytes))
+                except Exception:
+                    pass
 
-        非加密 agent / 缺 K_user / GET 失败 都返回 None。"""
-        if not conversation_id:
-            return None
-        try:
-            from ...client.srp_client import (
-                get_cached_kagent, set_cached_kagent, derive_kagent_from_blob,
-            )
-            # 拉 conv meta 看 agent_profile.encrypted + k_agent_blob
-            conv = self.client_remote.get_conversation(
+        set_cached_conv_crypto_meta(
+            conversation_id,
+            conv_encrypted=conv_encrypted,
+            agent_encrypted=agent_encrypted,
+            agent_id=agent_id,
+        )
+
+    def _fetch_and_cache_conv_crypto(self, session: Session, conversation_id: str) -> None:
+        """一次 get_conversation GET 同时填充 K_conv / K_agent / crypto-meta 三个进程缓存。
+
+        过去 _resolve_kconv_for_conv 与 _resolve_kagent_for_conv 各自独立 GET 同一份 conv
+        meta（resume/subscribe 路径会背靠背连发两次），且 kagent 路径无缓存短路、每次都 GET。
+        统一成单次拉取 + 写齐缓存，让后续 resolve 全部走内存命中（稳态 0 次 conv-meta GET）。
+        失败时不写 meta 缓存（下次仍会重试），不抛栈。
+
+        并发去重：拿对话锁后再双检 crypto-meta——等锁期间别的并发 resolver 可能已把三缓存写齐
+        （boot/inbox/StrictMode 重挂会让多个 subscribe 几乎同时进来），命中即直接跳过 GET。"""
+        from ...client.srp_client import get_cached_conv_crypto_meta
+        with self._conv_crypto_lock(conversation_id):
+            if get_cached_conv_crypto_meta(conversation_id) is not None:
+                return  # 别的并发拉取已写齐：合并成一次 GET
+            conv = self.client_remote.get_conversation_meta(
                 base_url=session.server_base_url,
                 access_token=session.access_token,
                 conversation_id=conversation_id,
                 device_id=session.device_id,
             )
             if not isinstance(conv, dict):
-                return None
-            agent_profile = conv.get("agent_profile") or {}
-            if not isinstance(agent_profile, dict) or not agent_profile.get("encrypted"):
-                return None
-            agent_id = str(
-                agent_profile.get("agent_id") or conv.get("bound_agent_id") or ""
-            ).strip()
-            if not agent_id:
-                return None
-            cached = get_cached_kagent(agent_id)
+                return
+            self._prime_conv_crypto_caches(session, conversation_id, conv)
+
+    def _resolve_kconv_for_conv(self, session: Session, conversation_id: str) -> Optional[bytes]:
+        """加密对话：返回缓存的 K_conv；非加密 / 缺 K_user / 失败 都返回 None（走明文路径）。
+        稳态下不触发任何 conv-meta GET——靠 crypto-meta 负缓存短路。"""
+        if not conversation_id:
+            return None
+        try:
+            from ...client.srp_client import get_cached_kconv, get_cached_conv_crypto_meta
+            cached = get_cached_kconv(conversation_id)
             if cached is not None:
                 return cached
-            k_agent_blob = agent_profile.get("k_agent_blob")
-            if not k_agent_blob or not session.k_user_base64:
+            meta = get_cached_conv_crypto_meta(conversation_id)
+            if meta is not None and not meta.get("conv_encrypted"):
+                return None  # 已知非加密：无需 GET
+            # 未知或已知加密但 K_conv 尚未派出 → 单次拉取填齐三缓存
+            self._fetch_and_cache_conv_crypto(session, conversation_id)
+            return get_cached_kconv(conversation_id)
+        except Exception:
+            # 任何失败都退化为明文路径（server 端会自动 sentinel；不爆栈）
+            return None
+
+    def _resolve_kagent_for_conv(self, session: Session, conversation_id: str) -> Optional[bytes]:
+        """加密 agent：返回缓存的 K_agent（per agent_id）；非加密 agent / 缺 K_user / 失败返回 None。
+        稳态下不触发任何 conv-meta GET——靠 crypto-meta 缓存里的 agent_id + agent_encrypted 短路。"""
+        if not conversation_id:
+            return None
+        try:
+            from ...client.srp_client import get_cached_kagent, get_cached_conv_crypto_meta
+            meta = get_cached_conv_crypto_meta(conversation_id)
+            if meta is not None:
+                if not meta.get("agent_encrypted"):
+                    return None  # 已知非加密 agent：无需 GET
+                aid = meta.get("agent_id")
+                if aid:
+                    cached = get_cached_kagent(aid)
+                    if cached is not None:
+                        return cached  # K_agent 已缓存：无需 GET
+            # 未知 meta，或加密 agent 但 K_agent 尚未派出 → 单次拉取填齐三缓存
+            self._fetch_and_cache_conv_crypto(session, conversation_id)
+            meta = get_cached_conv_crypto_meta(conversation_id)
+            if meta is None or not meta.get("agent_encrypted"):
                 return None
-            import base64 as _b64
-            k_user_bytes = _b64.b64decode(session.k_user_base64)
-            kagent = derive_kagent_from_blob(k_agent_blob, k_user_bytes)
-            set_cached_kagent(agent_id, kagent)
-            return kagent
+            aid = meta.get("agent_id")
+            return get_cached_kagent(aid) if aid else None
         except Exception:
             # 失败退化为不发 k_agent_wire（server 会 400，但比崩进程好定位）
             return None

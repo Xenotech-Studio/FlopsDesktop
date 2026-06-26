@@ -216,6 +216,37 @@ _ENCRYPTED_MSG_FIELDS = (
 
 # 进程级缓存（per Desktop core 进程）：conv_id -> K_conv 字节
 _kconv_cache: Dict[str, bytes] = {}
+
+# 进程级缓存：conv_id -> 该对话的加解密元信息（是否加密、bound agent 是否加密、agent_id）。
+# 仅由一次 get_conversation 响应填充；让 resume/续起路径在稳态下跳过重复的 conv-meta GET。
+# 结构：{"conv_encrypted": bool, "agent_encrypted": bool, "agent_id": Optional[str]}
+# 对话创建后 encrypted 标记不可变；agent 绑定在挂起 run 续起期间固定，故缓存安全。
+_conv_crypto_meta_cache: Dict[str, Dict[str, Any]] = {}
+
+
+def get_cached_conv_crypto_meta(conv_id: str) -> Optional[Dict[str, Any]]:
+    if not conv_id:
+        return None
+    return _conv_crypto_meta_cache.get(conv_id)
+
+
+def set_cached_conv_crypto_meta(
+    conv_id: str, *, conv_encrypted: bool, agent_encrypted: bool, agent_id: Optional[str]
+) -> None:
+    if not conv_id:
+        return
+    _conv_crypto_meta_cache[conv_id] = {
+        "conv_encrypted": bool(conv_encrypted),
+        "agent_encrypted": bool(agent_encrypted),
+        "agent_id": (str(agent_id).strip() or None) if agent_id else None,
+    }
+
+
+def clear_cached_conv_crypto_meta(conv_id: Optional[str] = None) -> None:
+    if conv_id:
+        _conv_crypto_meta_cache.pop(conv_id, None)
+    else:
+        _conv_crypto_meta_cache.clear()
 # transport.pub 启动后拉一次，forever 缓存（轮换罕见）
 _transport_pubkey_pem: Optional[str] = None
 
@@ -285,8 +316,10 @@ def get_cached_kconv(conv_id: str) -> Optional[bytes]:
 def clear_cached_kconv(conv_id: Optional[str] = None) -> None:
     if conv_id:
         _kconv_cache.pop(conv_id, None)
+        _conv_crypto_meta_cache.pop(conv_id, None)
     else:
         _kconv_cache.clear()
+        _conv_crypto_meta_cache.clear()
 
 
 # ============================================================

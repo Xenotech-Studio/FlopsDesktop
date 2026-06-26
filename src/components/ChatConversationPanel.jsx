@@ -268,6 +268,79 @@ function applyPendingUserInteractionToLocal(local, conv, conversationId) {
   return out;
 }
 
+/** 从 ask_user_question block 的 arguments 里解析出 questions 列表（与 AskUserQuestionCard.parseQuestions 同口径）。 */
+function parseAskQuestionsFromBlock(block) {
+  let qs = null;
+  try {
+    const raw = block && block.arguments;
+    const obj = typeof raw === "string" ? JSON.parse(raw || "{}") : raw || {};
+    if (Array.isArray(obj.questions)) qs = obj.questions;
+  } catch {
+    qs = null;
+  }
+  if (!qs && block && block.result && Array.isArray(block.result.questions)) qs = block.result.questions;
+  return Array.isArray(qs) ? qs : [];
+}
+
+const ASK_Q_KEY_SEP = " ";
+function askQuestionKeySet(items) {
+  const set = new Set();
+  for (const it of items || []) {
+    if (it && typeof it === "object") {
+      set.add(`${String(it.header || "")}${ASK_Q_KEY_SEP}${String(it.question || "")}`);
+    }
+  }
+  return set;
+}
+
+/**
+ * 续起「问题卡显示未选态」修复：去重后保留的是持久化「气泡 A」那张 ask 卡；它在 hydrate 后是新挂载的组件实例，
+ * 丢了用户点击时的本地选中态（sel/submitted），只能靠 block.result.answers 还原已选高亮。但服务端落库的 ask
+ * 结果常是 {status:"answered"} 而不带卡片要的结构化 answers 数组（web 端因点过的卡不卸载、靠本地态显示选中，
+ * 从不依赖 result.answers，故掩盖了这点）→ 桌面续起重挂载后就露馅、渲染成未选可点。
+ *
+ * 宿主在 onAnswer 里本就拿到了用户提交的 answers（[{header,question,answer}]）。这里把它就近覆盖回匹配的 ask
+ * block 的 result，凑齐卡片要的 {status:"answered", answers} → 卡片渲染已选态。匹配按问题文本(header+question)
+ * 集合：该卡问题需覆盖本次提交的所有问题，避免错挂到别的 ask 卡。block.result 已带可用 answers（server 已落对
+ * 结构）时不覆盖。仅打第一张命中的卡。 */
+function applyLocalAskAnswerOverlay(local, answers) {
+  if (!Array.isArray(local) || !Array.isArray(answers) || answers.length === 0) return local;
+  const wantKeys = askQuestionKeySet(answers);
+  if (wantKeys.size === 0) return local;
+  let patched = false;
+  return local.map((msg) => {
+    if (patched || !Array.isArray(msg?.blocks)) return msg;
+    let changed = false;
+    const blocks = msg.blocks.map((b) => {
+      if (patched) return b;
+      if (b?.type !== "tool" || String(b?.tool_name || "") !== "ask_user_question") return b;
+      // server 已落正确结构（带非空 answers 数组）的就不动。
+      if (
+        b.result &&
+        typeof b.result === "object" &&
+        b.result.status === "answered" &&
+        Array.isArray(b.result.answers) &&
+        b.result.answers.length > 0
+      ) {
+        return b;
+      }
+      const haveKeys = askQuestionKeySet(parseAskQuestionsFromBlock(b));
+      if (haveKeys.size === 0) return b;
+      for (const w of wantKeys) {
+        if (!haveKeys.has(w)) return b; // 该卡未覆盖本次提交的某问 → 不是这张
+      }
+      changed = true;
+      patched = true;
+      return {
+        ...b,
+        status: "completed",
+        result: { ...(b.result && typeof b.result === "object" ? b.result : {}), status: "answered", success: true, answers },
+      };
+    });
+    return changed ? { ...msg, blocks } : msg;
+  });
+}
+
 /**
  * 单个已打开会话：独立消息/流式状态；与 App 中空列表首条流式分离（由 hydrateMessages 注入）。
  */
@@ -396,13 +469,58 @@ function ChatConversationPanel({
   /** 同时仅允许一条用户消息处于编辑态：afterUserIndex，null 表示无 */
   const [editingUserAfterIndex, setEditingUserAfterIndex] = useState(null);
   const v2ResumeInFlightRef = useRef(false);
+  /**
+   * 已"自然结束"（done / replay 到底）的恢复 run id。SSE 订阅幂等闸：续起 run 多次落进 setV2ResumeRunId(rid)
+   * 时（旧版堆叠轮询、或任何把 v2ResumeRunId 重设回同值的路径），会与本 effect finally 的 setV2ResumeRunId(null)
+   * 抢跑成 rid→null→rid 抖动，对一个早已结束的 run 反复 subscribe_only（瞬时回放，日志里 5× sse-subscribe-start /
+   * sse-first-token 0.58ms）。记下已结束的 run 后，再次请求订阅同一 run 直接放行。仅"自然结束"才记；中止
+   * （切走 tab 触发 abort）不记，故切回 tab 仍能重订续看。
+   */
+  const resumeCompletedRunIdRef = useRef(null);
   /** 挂起恢复：确认/回答 POST 成功后轮询拉新 active run 的函数引用（晚于此处定义，先占位避免 TDZ/依赖环） */
   const pollResumeRunRef = useRef(null);
+  /**
+   * 挂起恢复：拿到新 run_id 后「抢占 poll + canonical hydrate + 触发 subscribe」的共享落地函数引用。
+   * 两条路径都调它：①inbox 实时推送（conversation_run 带新 run_id，零等待）②poll 轮询命中（兜底）。
+   * 谁先到谁落地，另一条凭其内部幂等闸 no-op —— 把原来「只能等 poll」的 2s 砍成「inbox 一到就续」。
+   */
+  const adoptResumeRunRef = useRef(null);
+  /**
+   * 挂起恢复轮询的单飞标志（整个轮询循环存活期间为 true，含 getConversation await 窗口）。
+   * 同 cid 多面板（欢迎槽 + 列表）共享全局监听器会各调一次轮询；置此 ref 让后到者直接放行，
+   * 全程只存活一个轮询循环，避免并发 setInterval/计时器撞名/重复 hydrate。
+   */
+  const pollResumeActiveRef = useRef(false);
+  /** 当前挂起的轮询 setTimeout 句柄（供面板重置/卸载时清理）。 */
+  const pollResumeTimerRef = useRef(null);
+  /**
+   * 挂起恢复进行中（本地确认/回答后正在轮询新 active run）。挂起时 serverActiveChatV2RunIdRef 已被清成
+   * null，此空窗里 inbox 上报续起 run 会让 inbox 守卫全部放行 → 触发整屏 boot 重载（骨架闪）抢在 SSE
+   * 续订前面。置位本标志让 inbox 在该窗口内退避，把续跑交给 poll→v2ResumeRunId 的 SSE 续订路径。
+   */
+  const decisionResumePendingRef = useRef(false);
+  /**
+   * 已经订阅并把某 run 续到「等用户」态（ask_user_question / sensitive_review 挂起）后，把该 run_id 停在这里。
+   * 续到等用户态时上面会把 serverActiveChatV2RunIdRef 清成 null（好让答完后的新 run 能被续起），但 server 仍把
+   * 这个挂起 run 当 active 持续往 inbox 报 running —— 此刻 inbox 守卫全部放行 → 整屏 boot 重载 → 又订阅同一 run
+   * → 又续到等用户态 → 又清 active → 又被 inbox 触发……陷入 boot→subscribe→再挂起→inbox 死循环（满屏重渲染 +
+   * 反复 sse-subscribe）。置位本 ref 让 inbox / boot 对「这个已 parked 的 run」退避，直到用户真正答复/确认（届时清空，
+   * 由 poll 拉新 run 续起）。
+   */
+  const resumedAwaitingRunIdRef = useRef(null);
+  /**
+   * 用户刚提交的 ask_user_question 答案（[{header,question,answer}]）。续起后保留的持久化 ask 卡是重挂载的新
+   * 实例、丢了本地选中态，而 server 落库的 ask 结果常不带卡片要的 answers 数组 → 渲染成未选可点。把这份答案就近
+   * 覆盖回 hydrate 出的匹配 ask block（见 applyLocalAskAnswerOverlay），还原已选高亮。切会话时清空。 */
+  const pendingAskAnswerOverlayRef = useRef(null);
   /** loading/bootLoading 的 ref 镜像：供 inbox 异步回调读最新值，避免 stale closure */
   const loadingRef = useRef(loading);
   loadingRef.current = loading;
   const bootLoadingRef = useRef(bootLoading);
   bootLoadingRef.current = bootLoading;
+  /** isActive 的 ref 镜像：供全局 window 监听器（onAnswer 等）判断本面板是否当前激活，避免 stale closure。 */
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
   /** 本次 boot 重跑是否由 inbox 实时触发：是则不截断已持久化消息（run2 是全新一轮，内容靠订阅回放追加，
    *  此刻 task_event 可能还没落库，按 last user 截会误删已完成的 run1）。开机/刷新续同一轮仍需截断。 */
   const inboxReloadRef = useRef(false);
@@ -1486,12 +1604,17 @@ function ChatConversationPanel({
           typeof conv.active_chat_v2_run_id === "string" &&
           conv.active_chat_v2_run_id.trim()
         ) {
-          local = truncateMessagesAfterLastUser(local);
+          // 按 run 边界截断：只砍 active(续起) run 的 partial 让 SSE replay 重填，保留挂起轮 A 的已落库内容。
+          local = truncateMessagesAfterLastUser(local, conv.active_chat_v2_run_id.trim());
         }
         // 挂起/恢复（刷新/重启续恢复）：awaiting 态只活在 SSE 内存里、没落库，历史消息会把"待确认"的
         // 敏感 tool_call 渲染成普通"成功"卡且丢确认按钮。server GET 附带 pending_safety_review，据此把
         // 对应 tool block（按 tool_call_id 匹配）重建成可点确认卡（对齐 web Chat.jsx 的同款重建逻辑）。
         local = applyPendingUserInteractionToLocal(local, conv, cid);
+        // 续起：把用户刚提交、但 server 落库结果里缺结构化 answers 的 ask 卡补成已选态（见 applyLocalAskAnswerOverlay）。
+        if (pendingAskAnswerOverlayRef.current) {
+          local = applyLocalAskAnswerOverlay(local, pendingAskAnswerOverlayRef.current);
+        }
         setMessages(local);
         if (conv.cowriter_layout != null && typeof conv.cowriter_layout === "object") {
           const sq = Math.floor(Number(conv.cowriter_layout_seq ?? 0));
@@ -1553,7 +1676,7 @@ function ChatConversationPanel({
       const combined = [...older, ...curRaw];
       let lm = rawMessagesToLocal(combined);
       if (serverActiveChatV2RunIdRef.current) {
-        lm = truncateMessagesAfterLastUser(lm);
+        lm = truncateMessagesAfterLastUser(lm, serverActiveChatV2RunIdRef.current);
       }
       // prepend 不是「新内容到底部」，抑制本次 messages 变化触发的自动滚底
       suppressAutoScrollOnceRef.current = true;
@@ -1870,15 +1993,50 @@ function ChatConversationPanel({
       if (!Array.isArray(answers) || !answers.length) return;
       const cid = String(panelId || "").trim();
       if (!cid) return;
+      // 多 tab：所有打开的会话面板共享这个全局监听器。卡片在 detail 里带了所属会话 id；
+      // 非本会话的事件直接放行，否则每个面板都会用各自 panelId 提交 → 命中「Not found」+ 计时器撞名。
+      const evCid = String(e?.detail?.conversationId || "").trim();
+      if (evCid && evCid !== cid) return;
+      // 同一会话可能同时挂载两个面板实例（欢迎槽 adopt 的 cid 与列表里同 cid 的 tab），二者都挂着这个全局
+      // 监听器、evCid 又都命中本 cid → 一次点击会被两个面板各处理一遍：双份 POST + 双份轮询（各自的单飞 ref
+      // 互不相干），正是日志里「同一次点击却跑出多轮 poll / 多次 sse-subscribe」的来源之一。只让当前激活的那个
+      // 面板处理；隐藏/inert 的副本（用户根本点不到它的卡）直接放行。
+      if (!isActiveRef.current) return;
       if (!coreApi || typeof coreApi.submitAskAnswer !== "function") {
         console.error("[ask/answer] coreApi.submitAskAnswer 不可用");
         return;
       }
+      // 记下本次提交的答案：续起后保留的是持久化 ask 卡（重挂载实例、丢了本地选中态），server 落库的 ask 结果
+      // 常不带卡片要的 answers 数组 → 渲染成未选。hydrate 时据此覆盖回 result 还原已选（见 applyLocalAskAnswerOverlay）。
+      // 同时就地乐观覆盖当前 messages，避免点击→hydrate 之间卡片先闪成未选态。
+      pendingAskAnswerOverlayRef.current = answers;
+      setMessages((prev) => applyLocalAskAnswerOverlay(prev, answers));
       try {
-        await coreApi.submitAskAnswer({ conversation_id: cid, answers });
-        // 挂起恢复：答完后服务端续起本轮的是新 run → 轮询拉回 active run 触发 subscribe 续跑（与 safety 同款）。
-        pollResumeRunRef.current?.(cid);
+        // 续起窗口内先开 inbox 退避：Core 轮询期间若续起 run 的 inbox 信号先到，走快路径 adopt
+        // （见下方 inbox-handler 的 decisionResumePendingRef 分支）抢在本次 IPC 返回前续订，且不触发整屏 boot。
+        decisionResumePendingRef.current = true;
+        // 方案 C：把"等新 run 出现"的轮询从 renderer 主线程（被上一题 SSE 流式渲染压满，实测回调被推迟 ~2.2s）
+        // 下放到 Core——submitAskAnswer 内部 POST 后在 Core 进程轮询 /meta，命中即把新 run_id 随响应带回
+        // （resume_run_id）。renderer 拿到单次 adopt 即订阅，无需前端 rAF/setTimeout 轮询。
+        // prev_run_id：把答前已知的 active run 带上，让 Core 只接受"新"run（避免命中残留旧值）。
+        const askRes = await coreApi.submitAskAnswer({
+          conversation_id: cid,
+          answers,
+          prev_run_id: serverActiveChatV2RunIdRef.current || "",
+        });
+        // 用户已答复：解除上一轮「parked 的挂起 run」退避（见 resumedAwaitingRunIdRef）。
+        resumedAwaitingRunIdRef.current = null;
+        const resumeRid = String(askRes?.resume_run_id || "").trim();
+        if (resumeRid) {
+          // 快路径：Core 已在后台轮到新 run，直接走共享落地路径订阅（与 inbox 推送同一函数，内部幂等）。
+          adoptResumeRunRef.current?.(resumeRid, "post");
+        } else {
+          // 兜底：老 Core 无 resume_run_id（或 Core 轮询超时未命中）→ 退回前端轮询（自带退避/收口）。
+          pollResumeRunRef.current?.(cid);
+        }
       } catch (err) {
+        // 失败别把 inbox 永久卡在退避态：清掉续起窗口标志。
+        decisionResumePendingRef.current = false;
         console.error("[ask/answer]", err?.message || String(err));
       }
     };
@@ -2019,6 +2177,17 @@ function ChatConversationPanel({
     setConversationDeleted(false);
     setV2ResumeRunId(null);
     v2ResumeInFlightRef.current = false;
+    // 切会话/重置：杀掉在跑的恢复轮询，否则旧 cid 的轮询会带着旧 panelId 继续打日志、且单飞标志卡死。
+    if (pollResumeTimerRef.current) {
+      clearTimeout(pollResumeTimerRef.current);
+      pollResumeTimerRef.current = null;
+    }
+    pollResumeActiveRef.current = false;
+    decisionResumePendingRef.current = false;
+    resumedAwaitingRunIdRef.current = null;
+    pendingAskAnswerOverlayRef.current = null;
+    // 换会话：上一会话已完成 run 的幂等记录失效（run id 跨会话不复用，但清掉避免悬挂引用）。
+    resumeCompletedRunIdRef.current = null;
     setRawServerMessages([]);
     setUsageStats(null);
     setUsageRuns([]);
@@ -2097,7 +2266,8 @@ function ChatConversationPanel({
               typeof conv?.active_chat_v2_run_id === "string" &&
               conv.active_chat_v2_run_id.trim()
             ) {
-              localMessages = truncateMessagesAfterLastUser(localMessages);
+              // 按 run 边界截断：只砍 active run 的 partial（SSE replay 重填），保留挂起轮 A 等其它 run 内容。
+              localMessages = truncateMessagesAfterLastUser(localMessages, conv.active_chat_v2_run_id.trim());
             }
             setMessages(localMessages);
             // 消息已就绪即可显示，不再等 CoWriter 布局水合（那是又一次远程往返，~1s）。
@@ -2130,7 +2300,12 @@ function ChatConversationPanel({
               model: typeof conv?.model === "string" ? conv.model : "",
             });
             const activeRid = conv?.active_chat_v2_run_id;
-            setV2ResumeRunId(activeRid && String(activeRid).trim() ? String(activeRid).trim() : null);
+            const activeRidStr = activeRid && String(activeRid).trim() ? String(activeRid).trim() : null;
+            // 兜底（与 inbox 退避双保险）：若 boot 重拉到的 active run 正是已 parked 在「等用户」态的那个 run，
+            // 不要再 setV2ResumeRunId 触发重订阅（否则又订阅→又挂起→inbox→死循环）。等用户答复时清空 parked 标志。
+            setV2ResumeRunId(
+              activeRidStr && activeRidStr === resumedAwaitingRunIdRef.current ? null : activeRidStr,
+            );
             v2ResumeInFlightRef.current = false;
             return;
           } catch (e) {
@@ -2173,9 +2348,30 @@ function ChatConversationPanel({
     const onInboxRun = (e) => {
       const cid = String(e?.detail?.conversationId || "").trim();
       if (!e?.detail?.running || !cid || cid !== panelId) return;
+      const evRunId = String(e?.detail?.runId || "").trim();
       if (loadingRef.current || bootLoadingRef.current) return; // 本端正在流/加载 → 不打扰
       if (serverActiveChatV2RunIdRef.current) return; // 已知有 active run → resume effect 已接手
       if (v2ResumeInFlightRef.current) return;
+      // 已订阅并续到「等用户」态、仍 parked 的挂起 run：server 还把它报成 running，但不能再整屏 boot 重载 + 重订阅它
+      //（否则 boot→subscribe→再挂起→inbox 死循环：满屏重渲染 + 反复 sse-subscribe）。事件带 run_id 时只对「同一个
+      // parked run」退避，别端真正新起的 run 仍照常续起；没带 run_id 则保守退避（loop 防护优先，新 run 会在用户答复/
+      // 刷新后补上）。
+      if (
+        resumedAwaitingRunIdRef.current &&
+        (!evRunId || evRunId === resumedAwaitingRunIdRef.current)
+      ) {
+        return;
+      }
+      if (decisionResumePendingRef.current) {
+        // 本地确认/回答续跑窗口：原来一律退避、干等 poll 每 ~600ms 拉一次 active_chat_v2_run_id（实测 ~2.2s）。
+        // 现在 inbox 已把新 run_id 直接推来 → 立刻走共享落地路径 adopt，抢在 poll 前面续订，省掉整段轮询空窗。
+        // 仅当带 run_id 才走快路径（adoptResumeRun 内部幂等闸会挡掉已结束/已 parked/已 active 的 run）；
+        // 不带 run_id 仍退避交给 poll 兜底（保守，避免误 adopt）。
+        if (evRunId) {
+          adoptResumeRunRef.current?.(evRunId, "inbox");
+        }
+        return; // 无论 adopt 与否，都不走下面的整屏 boot 重载
+      }
       inboxReloadRef.current = true; // 标记本次 boot 重跑为 inbox 触发 → 不截断 run1/task_event
       loadedRef.current = false;
       setInboxReloadNonce((n) => n + 1);
@@ -2184,8 +2380,27 @@ function ChatConversationPanel({
     return () => window.removeEventListener("flopsInboxConversationRun", onInboxRun);
   }, [panelId]);
 
+  // 恢复订阅 effect 的依赖收敛：下列回调中 hydrateFromServerConversation 依赖 rawServerMessages/
+  // messageWindowMeta，流式途中每次 history_revision→hydrate→setRawServerMessages 都会换新引用；若把它
+  //（及 onError/onConversationMetaUpdate 等 prop 回调）列进下方 effect 依赖，每次 hydrate 都会 teardown
+  // 当前 SSE 订阅再重订阅（subscribe_only 从头 replay → 整轮重渲染风暴 + sse-first-token 反复重置，正是日志里
+  // sse-subscribe-start 出现多次、首 token 一会儿 14s 一会儿 0.5ms 的来源）。用 ref 取最新值并把它们移出依赖，
+  // 让订阅只在 run/会话/传输 标识（v2ResumeRunId/panelId/coreApi/bootLoading/conversationDeleted）变化时重启。
+  const resumeStreamCbRef = useRef({});
+  resumeStreamCbRef.current = {
+    onError,
+    onConversationMetaUpdate,
+    mergeUsage: mergeUsageFromStreamEvent,
+    hydrate: hydrateFromServerConversation,
+    applyLayout: applyCowriterLayoutFromServerPayload,
+  };
+
   useEffect(() => {
     if (!v2ResumeRunId || !panelId || !coreApi?.runtimeBaseUrl || conversationDeleted || bootLoading) return;
+    // 幂等闸：该 run 已自然结束（done/replay 到底）就别再订阅——subscribe_only 对已结束 run 只会从头瞬时回放
+    // 一遍（日志里 sse-first-token≈0.5ms 的"重订阅"即此），既无新内容又触发整轮重渲染。只拦"已完成"的 run，
+    // 中止（切走 tab 触发 abort）不入此集，故切回 tab 仍能重订续看。
+    if (resumeCompletedRunIdRef.current === v2ResumeRunId) return;
     if (v2ResumeInFlightRef.current) return;
     v2ResumeInFlightRef.current = true;
 
@@ -2194,7 +2409,7 @@ function ChatConversationPanel({
     currentStreamAbortRef.current = ac;
 
     (async () => {
-      onError?.("");
+      resumeStreamCbRef.current.onError?.("");
       setLoading(true);
       setStreamingText("");
       setCurrentAssistantBlocks([]);
@@ -2202,7 +2417,7 @@ function ChatConversationPanel({
       const session = createAssistantChatStreamSession({
         panelId,
         coreApi,
-        onConversationMetaUpdate,
+        onConversationMetaUpdate: (...a) => resumeStreamCbRef.current.onConversationMetaUpdate?.(...a),
         setStreamStatus,
         setCurrentAssistantBlocks,
         onUserInjection: (content) =>
@@ -2225,11 +2440,11 @@ function ChatConversationPanel({
         setStreamingText,
         setReloadPending,
         allowConversationTitle: false,
-        onUsageEvent: mergeUsageFromStreamEvent,
+        onUsageEvent: (ev) => resumeStreamCbRef.current.mergeUsage(ev),
         onHistoryRevision: () => {
-          void hydrateFromServerConversation({ truncateForActiveV2: true });
+          void resumeStreamCbRef.current.hydrate({ truncateForActiveV2: true });
         },
-        onCowriterLayout: (ev) => applyCowriterLayoutFromServerPayload(ev),
+        onCowriterLayout: (ev) => resumeStreamCbRef.current.applyLayout(ev),
       });
       try {
         // 恢复流(subscribe_only)是被动订阅一个可能早已结束/孤立的 run，没有「请求—响应」语义。
@@ -2247,11 +2462,15 @@ function ChatConversationPanel({
         // `if (serverActiveChatV2RunIdRef.current) return` 守卫会以为还在跑而吞掉恢复。
         if (session.getSuspendedAwaitingUser?.()) {
           serverActiveChatV2RunIdRef.current = null;
+          // 把这个已订阅、已续到「等用户」态的 run parked 起来：server 仍会把它当 active 持续往 inbox 报 running，
+          // 而 active 镜像刚被清空 → 若不拦，inbox 守卫全放行 → boot 重载 → 又订阅同一 run → 又挂起 → 又清 active
+          // → 死循环（满屏重渲染 + 反复 sse-subscribe）。退避到用户真正答复/确认时再解除（onAnswer/safety 里清空）。
+          resumedAwaitingRunIdRef.current = v2ResumeRunId;
         }
         // 挂起结束：保留本地 awaiting 卡，不 hydrate 替换（server 消息无 review_id/awaiting 态）。
         const hydrated = session.getSuspendedAwaitingUser?.()
           ? false
-          : await hydrateFromServerConversation();
+          : await resumeStreamCbRef.current.hydrate();
         if (
           !hydrated &&
           (session.getStreamDone() || session.getFinalText().trim())
@@ -2274,6 +2493,8 @@ function ChatConversationPanel({
       } finally {
         v2ResumeInFlightRef.current = false;
         if (!cancelled) {
+          // 本 run 已自然跑完（非 abort，cancelled=false）→ 记为已完成，封死对它的再次订阅（幂等闸，见上方守卫）。
+          resumeCompletedRunIdRef.current = v2ResumeRunId;
           setStreamingText("");
           setCurrentAssistantBlocks([]);
           setStreamStatus("");
@@ -2285,7 +2506,7 @@ function ChatConversationPanel({
           try {
             // 挂起结束不 hydrate（否则冲掉本地 awaiting 卡）。
             if (!session.getSuspendedAwaitingUser?.()) {
-              await hydrateFromServerConversation();
+              await resumeStreamCbRef.current.hydrate();
             }
           } catch (_e) {
             /* ignore */
@@ -2299,18 +2520,9 @@ function ChatConversationPanel({
       ac.abort();
       v2ResumeInFlightRef.current = false;
     };
-  }, [
-    v2ResumeRunId,
-    panelId,
-    bootLoading,
-    conversationDeleted,
-    coreApi,
-    onConversationMetaUpdate,
-    onError,
-    mergeUsageFromStreamEvent,
-    hydrateFromServerConversation,
-    applyCowriterLayoutFromServerPayload,
-  ]);
+    // 仅 run/会话/传输 标识变化才重启订阅；onError/onConversationMetaUpdate/mergeUsage/hydrate/applyLayout
+    // 经 resumeStreamCbRef 取最新值，故意不入依赖（见上方 ref 注释）——否则流中 hydrate 换引用会反复重订阅。
+  }, [v2ResumeRunId, panelId, bootLoading, conversationDeleted, coreApi]);
 
   function patchToolBlocksByReviewId(reviewId, patch) {
     if (!reviewId) return;
@@ -2332,14 +2544,84 @@ function ChatConversationPanel({
 
   // 挂起恢复：确认/回答 POST 成功后，续起是个新 run。主动轮询 getConversation 拿新的
   // active_chat_v2_run_id（每 600ms，最多 25 次≈15s）→ setV2ResumeRunId 触发 resume effect
+  /**
+   * 挂起恢复的「续起落地」共享路径：拿到新 run_id（来自 inbox 实时推送或 poll 命中）后统一处理——
+   * 抢占在跑的 poll、置 active 镜像、canonical 重拉并按 run 边界 truncate、setV2ResumeRunId 触发订阅。
+   * 同步前缀（守卫→settle poll→置 active 镜像）跑完才 await hydrate：保证 inbox 与 poll 并发各调一次时，
+   * 后到的那次在 `serverActiveChatV2RunIdRef === runId` 守卫处直接 no-op，全程只续订一次。
+   */
+  const adoptResumeRun = useCallback(
+    async (rid, source) => {
+      const runId = String(rid || "").trim();
+      if (!runId) return;
+      // 幂等闸：正在订阅 / 已订过同一 run / 该 run 已自然结束 / 已是当前 active 镜像 → 不重复 adopt。
+      if (v2ResumeInFlightRef.current) return;
+      if (resumeCompletedRunIdRef.current === runId) return;
+      if (serverActiveChatV2RunIdRef.current === runId) return;
+      // 已 parked 在「等用户」态的那个 run 不能再 adopt（会触发 boot→subscribe→再挂起→inbox 死循环）。
+      if (resumedAwaitingRunIdRef.current && runId === resumedAwaitingRunIdRef.current) return;
+      // 抢占 poll：无论谁先到（inbox 推送 / poll 命中），settle 掉在跑的轮询，保证只续订一次。
+      pollResumeActiveRef.current = false;
+      if (pollResumeTimerRef.current) {
+        clearTimeout(pollResumeTimerRef.current);
+        pollResumeTimerRef.current = null;
+      }
+      // 先把 active run 镜像置上（同步、await 前）：此后 inbox 守卫 `if (serverActiveChatV2RunIdRef.current) return`
+      // 接管退避，且并发的另一次 adopt 在上面的守卫处即被挡掉。故可同步清 decisionResumePendingRef。
+      serverActiveChatV2RunIdRef.current = runId;
+      // 续起前用 canonical 重拉并按 run 边界 truncate（对齐 web refetchConversationCanonical）：挂起时本地追加的
+      // awaiting 快照带不到 run_id 跑不掉 truncate，而续起 run 的 SSE 会重放同一轮 → 不替换就问题卡/正文双份。
+      try {
+        await hydrateFromServerConversation({ truncateForActiveV2: true });
+      } catch {
+        /* ignore：hydrate 失败也继续续订，至多回到双份旧表现，不致更糟 */
+      }
+      decisionResumePendingRef.current = false;
+      setV2ResumeRunId(runId);
+    },
+    [hydrateFromServerConversation],
+  );
+  adoptResumeRunRef.current = adoptResumeRun;
+
   // subscribe_only 订阅回放（绕过 inbox 的时序/抑制门，对齐 web pollResumeRunAfterDecision）。
   // 一旦本会话切走 / 已在恢复流 / 拉到新 run 即停。
   const pollResumeRunAfterDecision = useCallback(
     (cid) => {
       const id = String(cid || "").trim();
       if (!id || !coreApi || typeof coreApi.getConversation !== "function") return;
+      // 单飞：已有一轮轮询在跑就直接放行。根因——旧实现每次调用都 setInterval(600ms) 一个独立循环，
+      // 且 setInterval 不等上一拍 await 结束就再排下一拍；UI 重渲染抖动时 getConversation 一慢，
+      // 几十个回调便堆叠在 in-flight，它们共享闭包 tries 与全局 console.time 标签，run 一出现就同时
+      // 落进 found 分支 → 满屏「poll attempt #25 / foundNewRun=…」、计时器撞名「does not exist」、
+      // 重复 hydrate + 重复 setV2ResumeRunId + decisionResumePendingRef 反复翻转。改为自调度循环：
+      // 每拍真正结束后才排下一拍（杜绝并发），用 pollResumeActiveRef 做单飞 + settled 做一次性收口。
+      if (pollResumeActiveRef.current) return;
+      pollResumeActiveRef.current = true;
+      // 轮询窗口内 inbox 退避（见 decisionResumePendingRef）：避免续起 run 的 inbox 信号触发整屏 boot 重载。
+      decisionResumePendingRef.current = true;
       let tries = 0;
-      const timer = setInterval(async () => {
+      let settled = false;
+      const settle = () => {
+        settled = true;
+        pollResumeActiveRef.current = false;
+        if (pollResumeTimerRef.current) {
+          clearTimeout(pollResumeTimerRef.current);
+          pollResumeTimerRef.current = null;
+        }
+      };
+      // 排下一拍：setTimeout(delay)。窗口被遮挡时 Chromium 会节流计时器（已由主窗 backgroundThrottling:false
+      // 关闭）。曾试 requestAnimationFrame 反而更糟：窗口被遮挡/最小化时 rAF 被完全暂停（setTimeout 仅被节流），
+      // 故回退到 setTimeout。
+      const scheduleNext = (delay) => {
+        if (settled) return;
+        pollResumeTimerRef.current = setTimeout(() => {
+          tick();
+        }, delay);
+      };
+      const tick = async () => {
+        // setTimeout 触发即把句柄清空（本拍已消费）；单飞由 pollResumeActiveRef 持有，跨 await 仍生效。
+        pollResumeTimerRef.current = null;
+        if (settled) return;
         tries += 1;
         if (
           id !== String(panelId || "").trim() ||
@@ -2347,27 +2629,55 @@ function ChatConversationPanel({
           loadingRef.current ||
           tries >= 25
         ) {
-          clearInterval(timer);
+          settle();
+          decisionResumePendingRef.current = false;
           return;
         }
+        let rid = "";
         try {
-          const res = await coreApi.getConversation(id, { messagesLimit: 1 });
+          // 每拍只为读 active_chat_v2_run_id：走 meta-only 端点（不带 messages、不逐条解密），
+          // 比 getConversation 全量拉取省一大截。老 preload 无此方法时回退到 messagesLimit:1。
+          const res =
+            typeof coreApi.getConversationMeta === "function"
+              ? await coreApi.getConversationMeta(id)
+              : await coreApi.getConversation(id, { messagesLimit: 1 });
           const conv = res?.conversation;
           const arid = conv?.active_chat_v2_run_id;
-          const rid = typeof arid === "string" && arid.trim() ? arid.trim() : "";
-          if (rid) {
-            clearInterval(timer);
-            serverActiveChatV2RunIdRef.current = rid;
-            setV2ResumeRunId(rid);
-          }
+          rid = typeof arid === "string" && arid.trim() ? arid.trim() : "";
         } catch {
           /* ignore，继续轮询 */
         }
-      }, 600);
+        // 收口兜底：本拍 await 期间若被切会话/卸载（panel-reset 清了 active 标志）则就此打住，
+        // 别再为旧 cid 落 found 分支 / 排下一拍。
+        if (settled || !pollResumeActiveRef.current) return;
+        if (rid) {
+          settle();
+          // 命中即走共享落地路径（与 inbox 推送同一函数，内部幂等）。inbox 多半已先一步 adopt 同一 run，
+          // 此处便在 adoptResumeRun 的 `serverActiveChatV2RunIdRef === runId` 守卫处 no-op，是兜底而非主路径。
+          await adoptResumeRunRef.current?.(rid, "poll");
+          return;
+        }
+        // 仅在本拍完全结束后才排下一拍：保证全程只有一个 in-flight getConversation。
+        if (!settled) scheduleNext(100);
+      };
+      // 首拍尽快发（POST 返回到新 run 出现常 <600ms）：旧的固定 600ms 首延迟纯属死等，
+      // 是 submit→续起 SSE 之间那段空窗的可控部分（HTTP 往返不可控，首延迟可省）。后续拍亦 100ms 节流。
+      scheduleNext(100);
     },
-    [panelId, coreApi],
+    [panelId, coreApi, hydrateFromServerConversation],
   );
   pollResumeRunRef.current = pollResumeRunAfterDecision;
+  // 卸载时清掉在跑的恢复轮询 setTimeout（panel-reset 只在 panelId 变化时跑，覆盖不到真正卸载）。
+  useEffect(
+    () => () => {
+      if (pollResumeTimerRef.current) {
+        clearTimeout(pollResumeTimerRef.current);
+        pollResumeTimerRef.current = null;
+      }
+      pollResumeActiveRef.current = false;
+    },
+    [],
+  );
 
   async function handleSafetyDecision(payload) {
     const reviewId = String(payload?.review_id || "").trim();
@@ -2391,6 +2701,8 @@ function ChatConversationPanel({
       if (decision === "approve") {
         setStreamStatus("tool_running");
       }
+      // 用户已确认：解除上一轮「parked 的挂起 run」退避（见 resumedAwaitingRunIdRef），续起交给下面的 poll。
+      resumedAwaitingRunIdRef.current = null;
       // 挂起恢复：确认后服务端起的是新 run，本地不会自动接上 → 轮询拉回 active run 触发 subscribe 续跑。
       // approve/reject 都续起本轮（reject 也要把"已拒绝"的工具结果喂回 agent 让其收尾）。
       pollResumeRunRef.current?.(reviewConversationId);
@@ -2531,6 +2843,10 @@ function ChatConversationPanel({
       await session.applyStopDocSnapshot();
       // 挂起结束：本轮 run 已停，清掉已结束 run 的镜像，避免 inbox 续起守卫吞掉恢复（详见 resume effect 同款处理）。
       if (session.getSuspendedAwaitingUser?.()) {
+        // 与 resume effect 同款：park 这个续到「等用户」态的 run（先于清空读取 id），避免 inbox/boot 重订阅它
+        // 造成 boot→subscribe→再挂起→inbox 死循环。用户答复/确认时在 onAnswer/safety 里清空。
+        resumedAwaitingRunIdRef.current =
+          session.getRunId?.() || serverActiveChatV2RunIdRef.current || null;
         serverActiveChatV2RunIdRef.current = null;
       }
       // 挂起结束：保留本地 awaiting 卡，不 hydrate 替换（server 消息无 review_id/awaiting 态）。
