@@ -301,6 +301,24 @@ function registerIpcHandlers(opts) {
       throw e;
     }
   });
+  ipcMain.handle("core:chat:getConversationMeta", async (_event, payload) => {
+    const id =
+      typeof payload === "string"
+        ? payload
+        : String(payload?.conversationId || payload?.conversation_id || "").trim();
+    if (!id) throw new Error("conversationId is required");
+    try {
+      return await requestRuntimeWithAutoStart(
+        `/core/chat/conversations/${encodeURIComponent(id)}/meta`,
+      );
+    } catch (e) {
+      const msg = String(e?.message || e || "").toLowerCase();
+      if (msg.includes("conversation not found") || msg.includes("not found")) {
+        return { notFound: true };
+      }
+      throw e;
+    }
+  });
   ipcMain.handle("core:chat:getConversationMessagesBefore", async (_event, payload) => {
     const cid = String(payload?.conversationId || payload?.conversation_id || "").trim();
     const before = payload?.before_index ?? payload?.beforeIndex;

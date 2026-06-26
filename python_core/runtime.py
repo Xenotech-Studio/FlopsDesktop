@@ -16,6 +16,7 @@ if __name__ == "__main__":
         sys.path.insert(0, str(_root))
     from python_core.shared.service.server import parse_args, run_server
     host_arg, port_arg = parse_args()
+    print("CORE_RUNTIME_ENTRY", file=sys.stderr, flush=True)
     run_server(host_arg, port_arg)
 else:
     from .shared.service.server import parse_args, run_server

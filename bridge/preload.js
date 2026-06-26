@@ -74,6 +74,8 @@ contextBridge.exposeInMainWorld("flopsCore", {
   listConversations: () => ipcRenderer.invoke("core:chat:listConversations"),
   getConversation: (conversationId, options) =>
     ipcRenderer.invoke("core:chat:getConversation", { conversationId, ...(options && typeof options === "object" ? options : {}) }),
+  getConversationMeta: (conversationId) =>
+    ipcRenderer.invoke("core:chat:getConversationMeta", { conversationId }),
   getConversationMessagesBefore: (payload) => ipcRenderer.invoke("core:chat:getConversationMessagesBefore", payload),
   patchCowriterLayout: (payload) => ipcRenderer.invoke("core:chat:patchCowriterLayout", payload),
   deleteConversation: (conversationId) => ipcRenderer.invoke("core:chat:deleteConversation", conversationId),

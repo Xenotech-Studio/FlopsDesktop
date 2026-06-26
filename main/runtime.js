@@ -1,4 +1,4 @@
-const { app } = require("electron");
+const { app, BrowserWindow } = require("electron");
 const { spawn, spawnSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
@@ -118,6 +118,8 @@ function buildCoreProcessEnv() {
   if (loginPath) {
     next.PATH = loginPath;
   }
+  // Core stderr 是 pipe/inherit；关掉 Python 缓冲，确保 print(..., file=sys.stderr) 即时可见。
+  next.PYTHONUNBUFFERED = "1";
   return next;
 }
 
@@ -183,9 +185,15 @@ async function startPythonRuntime(options = {}) {
     return { ok: false, mode: "runtime_binary_missing" };
   }
 
+  // dev（!app.isPackaged）下即使 background 也把 Core stderr inherit 到 yarn dev 终端，
+  // 否则 background 的 "ignore" 会把 [resume-core] 等 stderr 埋点全部丢进 /dev/null。
+  // inherit 直接复用父进程 fd，没有 pipe 缓冲、不需要读端，detached+unref 后子进程仍持有该 fd。
+  const devInheritStderr = !app.isPackaged && background;
   const spawned = spawn(launchTarget.command, launchTarget.args, {
     cwd: launchTarget.cwd,
-    stdio: background ? "ignore" : ["ignore", "pipe", "pipe"],
+    stdio: background
+      ? (devInheritStderr ? ["ignore", "ignore", "inherit"] : "ignore")
+      : ["ignore", "pipe", "pipe"],
     detached: process.platform !== "win32" || background,
     ...(process.platform === "win32" && { windowsHide: true }),
     env: buildCoreProcessEnv(),
@@ -205,6 +213,15 @@ async function startPythonRuntime(options = {}) {
     });
     runtimeProcess.stderr.on("data", (data) => {
       process.stderr.write(`[python-core] ${data}`);
+      const text = data.toString();
+      for (const line of text.split("\n")) {
+        if (!line) continue;
+        for (const win of BrowserWindow.getAllWindows()) {
+          win.webContents
+            .executeJavaScript(`console.log('[core]', ${JSON.stringify(line)});`)
+            .catch(() => {});
+        }
+      }
     });
 
     runtimeProcess.on("exit", (code) => {

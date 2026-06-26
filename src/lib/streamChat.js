@@ -114,7 +114,9 @@ export async function streamChatMessage(runtimeBaseUrl, payload, onEvent, signal
           }
           if (parsed) {
             onEvent(parsed);
-            if (parsed.done === true) {
+            // done 或本轮挂起等用户即收口：run 已 parked，不会再有新帧，主动 cancel reader 而非
+            // 干等服务端关连接（与 streamChatV2SubscribeLoop 的 completed 判定保持同口径）。
+            if (parsed.done === true || parsed.type === "suspended_awaiting_user") {
               shouldStop = true;
               break;
             }
@@ -199,7 +201,12 @@ export async function streamChatV2SubscribeLoop(runtimeBaseUrl, init, onEvent, s
             replayFrom += 1;
           }
           onEvent(parsed);
-          if (parsed.done === true) completed = true;
+          // 流终结判定：done:true，或本轮挂起等用户（suspended_awaiting_user）。后者 server 不一定
+          // 附带 done:true——run 已 parked 等用户输入，再不会有新输出，但 SSE 会被服务端关闭。若不在此
+          // 收口，loop 会把它当"断线"反复 reconnect（每次都 subscribe_only 重放同一挂起态 → 重跑
+          // prepare_chat_stream → 重 resolve K_conv/K_agent → 重 GET conv-meta），正是 resume trace 里
+          // submit 前那串重复拉取的根因。挂起即视作完成，让上层读 getSuspendedAwaitingUser() 去 park。
+          if (parsed.done === true || parsed.type === "suspended_awaiting_user") completed = true;
         },
         signal,
       );

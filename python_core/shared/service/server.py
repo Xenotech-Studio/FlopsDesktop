@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -101,6 +102,13 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                             200,
                             service.get_conversation_messages_before(conv_id, before_i, lim),
                         )
+                        return
+                    if tail.endswith("/meta"):
+                        conv_id = tail[: -len("/meta")].strip("/")
+                        if not conv_id:
+                            _json_response(self, 404, {"ok": False, "error": "Conversation id required"})
+                            return
+                        _json_response(self, 200, service.get_conversation_meta(conv_id))
                         return
                     conv_id = tail.strip("/")
                     if not conv_id:
@@ -473,6 +481,7 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                     _json_response(self, 200, service.submit_sensitive_review_decision(payload))
                     return
                 if path == "/core/chat/ask/answer":
+                    print("CORE_SERVER_DISPATCH_ASK_ANSWER", file=sys.stderr, flush=True)
                     _json_response(self, 200, service.submit_ask_answer(payload))
                     return
                 if path == "/core/models/select":

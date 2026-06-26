@@ -797,9 +797,13 @@ function App() {
         const id = String(ev.conversation_id).trim();
         if (!id) return;
         try {
+          // run_id 透传给面板：让挂起恢复能精确区分「已 parked 在等用户态的那个 run」与「别端真正新起的 run」，
+          // 只对前者退避（不重订阅），避免 boot→subscribe→再挂起→inbox 死循环。
+          const evRunId =
+            ev.run_id != null ? String(ev.run_id) : ev.runId != null ? String(ev.runId) : "";
           window.dispatchEvent(
             new CustomEvent("flopsInboxConversationRun", {
-              detail: { conversationId: id, running: !!ev.running },
+              detail: { conversationId: id, running: !!ev.running, runId: evRunId },
             }),
           );
         } catch {

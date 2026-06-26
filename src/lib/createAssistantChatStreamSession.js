@@ -53,9 +53,17 @@ export function createAssistantChatStreamSession({
   let finalText = "";
   let streamDone = false;
   let suspendedAwaitingUser = false;
+  /** 本流当前 run_id（从 server 事件里就近捕获）。供上层在「续到等用户态」时 park 这个 run，
+   *  避免 inbox/boot 把同一挂起 run 反复重订阅（boot→subscribe→再挂起→inbox 死循环）。 */
+  let runId = null;
   let localAssistantBlocks = [];
   let saveDocDebounceTimer = null;
   let stopDocSavePromise = null;
+  /** 本 step 起点（最近一次 step_complete 之后 blocks 长度）；v2_step_rollback 时回滚到此处。
+   *  挂起恢复（subscribe_only replay_from=0）会把挂起轮当前 step 的「投机 tool_calls」（如 ask_user_question 卡）
+   *  先回放进 localAssistantBlocks，server 随后发 v2_step_rollback 让 client 丢弃该 partial 再重跑本 step。
+   *  Desktop 早先只记日志没回滚 → 投机卡留在 stream 行里，与「按 run 截断后保留的挂起轮气泡 A」重复展示（问题卡出现两份）。 */
+  let stepStartBlocksIdx = 0;
 
   const syncBlocks = () => {
     setCurrentAssistantBlocks([...localAssistantBlocks]);
@@ -171,6 +179,11 @@ export function createAssistantChatStreamSession({
   };
 
   function onEvent(eventPayload) {
+    // run_id 就近捕获：v2_run 等事件携带本轮 run_id；记下供上层 park「续到等用户态」的挂起 run。
+    if (eventPayload && typeof eventPayload === "object") {
+      const rid = eventPayload.run_id != null ? String(eventPayload.run_id) : "";
+      if (rid) runId = rid;
+    }
     /* Phase 4 reload-pending：必须在所有早期 return（v2_run / error / etc）之前处理。
        reload reconnect 后 buffer replay 第一条往往是 v2_run，会被下面 early return 吞掉，
        如果 setReloadPending(false) 放后面就永远清不掉 banner。 */
@@ -221,6 +234,17 @@ export function createAssistantChatStreamSession({
     }
     if (eventPayload.type === "step_complete") {
       closeOpenThinking();
+      // 本 step 收尾：下一 step 从当前 blocks 末尾起算，供 v2_step_rollback 精确回滚正在重跑的那一 step。
+      stepStartBlocksIdx = localAssistantBlocks.length;
+    }
+    if (eventPayload.type === "v2_step_rollback") {
+      // server reload / 挂起恢复重跑当前 step 前发此事件——回滚本 step 已显示的 partial blocks
+      //（投机 tool_call 卡 / 进行中的文本），避免重跑重生成的内容与旧 partial 重复（恢复时还会与已落库的
+      // 挂起轮气泡 A 重复，正是「问题卡渲染两份」的根因）。回滚到本 step 起点即可，已 step_complete 的历史段不动。
+      if (stepStartBlocksIdx < localAssistantBlocks.length) {
+        localAssistantBlocks = localAssistantBlocks.slice(0, stepStartBlocksIdx);
+        syncBlocks();
+      }
     }
     if (eventPayload.type === "user_injection") {
       // P2 用户「立刻穿插」：内联进当前流式工作块，并回调上层撤掉乐观钉
@@ -256,6 +280,7 @@ export function createAssistantChatStreamSession({
       const assistantBlocks = mergeDocumentBlocks(localAssistantBlocks);
       const assistantText = finalText;
       localAssistantBlocks = [];
+      stepStartBlocksIdx = 0;
       syncBlocks();
       if (typeof onSendQueueTrigger === "function") {
         try {
@@ -500,6 +525,7 @@ export function createAssistantChatStreamSession({
     },
     getStreamDone: () => streamDone,
     getSuspendedAwaitingUser: () => suspendedAwaitingUser,
+    getRunId: () => runId,
     getFinalText: () => finalText,
     getLocalAssistantBlocks: () => localAssistantBlocks,
   };

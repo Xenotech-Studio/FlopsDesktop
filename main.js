@@ -932,8 +932,13 @@ function createWindow(options = {}) {
       preload: path.join(__dirname, "bridge", "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
-      /* Windows：避免后台节流影响首屏计时/CSS 动画合成 */
-      ...(win32DeferredShow ? { backgroundThrottling: false } : {}),
+      /**
+       * 关闭后台节流（所有平台）。Chromium 默认在窗口被遮挡/隐藏时把渲染进程的 setTimeout 限到 ~1s+、
+       * 并完全暂停 requestAnimationFrame。挂起恢复的轮询（pollResumeRunAfterDecision，setTimeout(tick,100)）
+       * 因此实测被拖到 ~2.3s 才发第二拍——不是 IPC 慢，是计时器晚触发。floatBall/quick 窗早已设此项，
+       * 主窗此前只在 win32 deferred-show 时设，macOS 主窗被遮挡即中招。统一关掉，让恢复轮询准时。
+       */
+      backgroundThrottling: false,
     },
   });
 
