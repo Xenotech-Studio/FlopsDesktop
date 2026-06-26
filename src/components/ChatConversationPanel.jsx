@@ -448,7 +448,9 @@ function ChatConversationPanel({
    */
   const lastGoodContextProjectionRef = useRef(null);
   const projectionIsUsable = useCallback((p) => {
-    if (!p || typeof p !== "object" || p.plaintext_available === false) return false;
+    if (!p || typeof p !== "object") return false;
+    // source='snapshot' 来自对话 meta 里的持久化快照（纯数字、无明文），即使 plaintext_available=false 也视为可用。
+    if (p.source !== "snapshot" && p.plaintext_available === false) return false;
     return (
       Number.isFinite(Number(p.total_projection_tokens)) ||
       Number.isFinite(Number(p.verbatim_tail_l1_chars))
