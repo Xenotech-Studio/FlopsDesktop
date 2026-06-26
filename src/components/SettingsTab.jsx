@@ -713,7 +713,7 @@ export default function SettingsTab({
 
   /** 侧栏图标与 FlopsWeb `SETTINGS_SECTIONS` 对齐：同类目用同一 lucide 图标 */
   const sections = [
-    { id: "general", label: "常规", Icon: SlidersHorizontal },
+    { id: "general", label: "偏好设置", Icon: SlidersHorizontal },
     { id: "models", label: "模型", Icon: Cpu },
     { id: "usage", label: "用量统计", Icon: ChartColumn },
     { id: "agents", label: "身份与记忆", Icon: BrainCog },
@@ -722,6 +722,11 @@ export default function SettingsTab({
     { id: "updates", label: "应用更新", Icon: Download },
     { id: "account", label: "账号", Icon: User },
   ];
+
+  const activeSectionLabel = useMemo(
+    () => sections.find((s) => s.id === activeSection)?.label ?? (activeSection === "executor" ? "Executor" : ""),
+    [activeSection],
+  );
 
   const hasAgentDraftChanges = useMemo(() => {
     if (!agentDraftBase) return false;
@@ -830,6 +835,9 @@ export default function SettingsTab({
         </div>
       </nav>
       <div className={`settings-main${activeSection === "agents" ? " settings-main--agents" : ""}`}>
+        {activeSectionLabel ? (
+          <h2 className="settings-main-section-heading">{activeSectionLabel}</h2>
+        ) : null}
         <div className="settings-sections">
           {activeSection === "models" ? (
             <section className="settings-section settings-section--models-allowlist">
@@ -1171,9 +1179,10 @@ export default function SettingsTab({
           ) : null}
 
           {activeSection === "general" ? (
-            <section className="settings-section">
-              <h4 className="settings-section-title">常规</h4>
-              <p className="settings-section-desc">选择浅色、深色，或与系统外观一致。</p>
+            <div className="settings-sections">
+              <section className="settings-card">
+              <h2 className="settings-card-title">外观</h2>
+              <p className="settings-card-desc">选择浅色、深色，或与系统外观一致。</p>
               <div className="settings-checkbox-row settings-usage-currency-row">
                 <label className="settings-checkbox-label">
                   <input
@@ -1203,6 +1212,70 @@ export default function SettingsTab({
                   <span>深色</span>
                 </label>
               </div>
+              </section>
+              <section className="settings-card">
+              <h2 className="settings-card-title">对话界面</h2>
+              <p className="settings-card-desc">
+                控制对话中是否显示每条回复的 token 用量（参考价），以及是否隐藏 3 秒以内的短思考。关闭用量显示后聊天区不再展示用量行，「用量统计」页仍可查看汇总（与 Web 端共用服务端偏好）。
+              </p>
+              <div className="settings-checkbox-row">
+                <label className="settings-checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={showTokenUsageInChat}
+                    onChange={(e) => onShowTokenUsageInChatChange(e.target.checked)}
+                  />
+                  <span>在对话中显示 token 用量</span>
+                </label>
+              </div>
+              <div className="settings-checkbox-row">
+                <label className="settings-checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={!!hideShortThinking}
+                    onChange={(e) => onHideShortThinkingChange?.(e.target.checked)}
+                  />
+                  <span>隐藏 3 秒以内的短思考</span>
+                </label>
+              </div>
+              </section>
+              <section className="settings-card">
+              <h2 className="settings-card-title">用量金额显示</h2>
+              <p className="settings-card-desc">
+                「参考价」以何种货币展示（人民币由美元按固定汇率换算，与 Web 一致）。
+              </p>
+              <div className="settings-checkbox-row settings-usage-currency-row">
+                <label className="settings-checkbox-label">
+                  <input
+                    type="radio"
+                    name="usage-currency-desktop"
+                    checked={usageCurrencyDisplay === USAGE_CURRENCY_USD}
+                    onChange={() => onUsageCurrencyDisplayChange(USAGE_CURRENCY_USD)}
+                  />
+                  <span>仅美元</span>
+                </label>
+                <label className="settings-checkbox-label">
+                  <input
+                    type="radio"
+                    name="usage-currency-desktop"
+                    checked={usageCurrencyDisplay === USAGE_CURRENCY_CNY}
+                    onChange={() => onUsageCurrencyDisplayChange(USAGE_CURRENCY_CNY)}
+                  />
+                  <span>仅人民币</span>
+                </label>
+                <label className="settings-checkbox-label">
+                  <input
+                    type="radio"
+                    name="usage-currency-desktop"
+                    checked={usageCurrencyDisplay === USAGE_CURRENCY_BOTH}
+                    onChange={() => onUsageCurrencyDisplayChange(USAGE_CURRENCY_BOTH)}
+                  />
+                  <span>美元 + 人民币</span>
+                </label>
+              </div>
+              </section>
+              <section className="settings-card">
+              <h2 className="settings-card-title">桌面与窗口</h2>
               <div className="startup-toggle-row">
                 <span className="startup-toggle-label">开机自动启动 Core Service</span>
                 <button
@@ -1386,7 +1459,8 @@ export default function SettingsTab({
                 </button>
                 <span className="conversation-meta startup-toggle-status">打开下载页</span>
               </div>
-            </section>
+              </section>
+            </div>
           ) : null}
 
           {activeSection === "deskPet" ? (
@@ -1749,66 +1823,10 @@ export default function SettingsTab({
 
           {activeSection === "usage" ? (
             <section className="settings-section">
-              <h4 className="settings-section-title">对话中的用量显示</h4>
+              <h4 className="settings-section-title">用量统计（参考）</h4>
               <p className="settings-section-desc">
-                与 Web 端共用服务端偏好：是否在每条助手回复旁显示本段 token 与参考价；关闭后聊天区不再展示用量行，本页仍可查看汇总。
+                与对话页的用量显示共用同一份服务端数据，可在此完整查看汇总。是否在对话中显示用量、以及金额货币，均在「偏好设置」中调整。
               </p>
-              <div className="settings-checkbox-row">
-                <label className="settings-checkbox-label">
-                  <input
-                    type="checkbox"
-                    checked={showTokenUsageInChat}
-                    onChange={(e) => onShowTokenUsageInChatChange(e.target.checked)}
-                  />
-                  <span>在对话中显示 token 用量</span>
-                </label>
-                <label className="settings-checkbox-label">
-                  <input
-                    type="checkbox"
-                    checked={!!hideShortThinking}
-                    onChange={(e) => onHideShortThinkingChange?.(e.target.checked)}
-                  />
-                  <span>隐藏 3 秒以内的短思考</span>
-                </label>
-              </div>
-              <h4 className="settings-section-title" style={{ marginTop: "1.25rem" }}>
-                用量金额显示
-              </h4>
-              <p className="settings-section-desc">
-                「参考价」以何种货币展示（人民币由美元按固定汇率换算，与 Web 一致）。
-              </p>
-              <div className="settings-checkbox-row settings-usage-currency-row">
-                <label className="settings-checkbox-label">
-                  <input
-                    type="radio"
-                    name="usage-currency-desktop"
-                    checked={usageCurrencyDisplay === USAGE_CURRENCY_USD}
-                    onChange={() => onUsageCurrencyDisplayChange(USAGE_CURRENCY_USD)}
-                  />
-                  <span>仅美元</span>
-                </label>
-                <label className="settings-checkbox-label">
-                  <input
-                    type="radio"
-                    name="usage-currency-desktop"
-                    checked={usageCurrencyDisplay === USAGE_CURRENCY_CNY}
-                    onChange={() => onUsageCurrencyDisplayChange(USAGE_CURRENCY_CNY)}
-                  />
-                  <span>仅人民币</span>
-                </label>
-                <label className="settings-checkbox-label">
-                  <input
-                    type="radio"
-                    name="usage-currency-desktop"
-                    checked={usageCurrencyDisplay === USAGE_CURRENCY_BOTH}
-                    onChange={() => onUsageCurrencyDisplayChange(USAGE_CURRENCY_BOTH)}
-                  />
-                  <span>美元 + 人民币</span>
-                </label>
-              </div>
-              <h4 className="settings-section-title" style={{ marginTop: "1.25rem" }}>
-                用量统计（参考）
-              </h4>
               <button
                 type="button"
                 className="settings-refresh-usage"

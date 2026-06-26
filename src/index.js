@@ -510,11 +510,11 @@ function App() {
     }
   }, [coreApi]);
 
+  // 每次进入设置页/偏好设置 tab 时重新拉取服务端偏好（以便跨端同步生效）
+  const [prefsJustSynced, setPrefsJustSynced] = useState(false);
   useEffect(() => {
-    if (!session || !coreApi || typeof coreApi.getLayoutPreferences !== "function") return;
-    coreApi
-      .getLayoutPreferences()
-      .then((res) => {
+    if (activeTab === "settings" && session && coreApi && typeof coreApi.getLayoutPreferences === "function") {
+      coreApi.getLayoutPreferences().then((res) => {
         const p = res?.preferences;
         if (!p || typeof p !== "object") return;
         if (typeof p.show_token_usage_in_chat === "boolean") {
@@ -526,9 +526,10 @@ function App() {
         if (p.usage_currency_display != null) {
           setUsageCurrencyDisplay(normalizeUsageCurrencyMode(p.usage_currency_display));
         }
-      })
-      .catch(() => {});
-  }, [session, coreApi]);
+        setPrefsJustSynced(true);
+      }).catch(() => {});
+    }
+  }, [activeTab, session, coreApi]);
 
   useEffect(() => {
     if (activeTab !== "settings" || activeSettingsSection !== "usage" || !session) return;

@@ -813,6 +813,37 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   line-height: 1.5;
 }
 
+/* ── 卡片容器（与 Web settings-card 对齐）── */
+.settings-card {
+  background: var(--bg-elevated, #fff);
+  border: 1px solid var(--color-border, #e5e7eb);
+  border-radius: var(--radius-lg, 12px);
+  padding: 20px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+}
+
+.settings-card-title {
+  margin: 0 0 8px;
+  font-size: 1.05rem;
+  font-weight: 600;
+}
+
+.settings-card-desc {
+  margin: 0 0 16px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--color-text-muted, #737373);
+}
+
+.settings-main-section-heading {
+  margin: 0 0 26px;
+  padding: 0;
+  font-size: clamp(1.375rem, 2.1vw, 1.75rem);
+  font-weight: 600;
+  line-height: 1.22;
+  letter-spacing: -0.02em;
+}
+
 /* 模型 allowlist：分区排版更紧凑 */
 .settings-section--models-allowlist .settings-section-title {
   margin-bottom: 4px;

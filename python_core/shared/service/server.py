@@ -52,13 +52,6 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                 if path == "/health":
                     _json_response(self, 200, {"ok": True})
                     return
-                if path.startswith("/core/user/") and path != "/core/user/update" and path != "/core/user/avatar":
-                    uid = urllib.parse.unquote(path[len("/core/user/"):]).strip("/")
-                    if not uid:
-                        _json_response(self, 404, {"ok": False, "error": "user_id required"})
-                        return
-                    _json_response(self, 200, service.get_user_info(uid))
-                    return
                 if path == "/core/auth/session":
                     _json_response(self, 200, service.session())
                     return
@@ -166,6 +159,13 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                     return
                 if path == "/core/user/layout-preferences":
                     _json_response(self, 200, service.get_layout_preferences())
+                    return
+                if path.startswith("/core/user/") and path != "/core/user/update" and path != "/core/user/avatar":
+                    uid = urllib.parse.unquote(path[len("/core/user/"):]).strip("/")
+                    if not uid:
+                        _json_response(self, 404, {"ok": False, "error": "user_id required"})
+                        return
+                    _json_response(self, 200, service.get_user_info(uid))
                     return
                 if path == "/core/agentf":
                     qs = urllib.parse.parse_qs(parsed_url.query or "")
