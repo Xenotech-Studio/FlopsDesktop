@@ -6,6 +6,12 @@ import {
 } from "../flops-chat-ui/utils/toolResultPatch.js";
 import { mergeToolBlockResultForSafetyEvent } from "./mergeToolBlockResultForSafetyEvent.js";
 import { dispatchCowriterAnchorSubdocsRefreshForToolResult } from "../utils/cowriterSubdocActivation.js";
+import {
+  markFirstThinking,
+  reportFirstAssistantText,
+  recordServerStepTimings,
+  recordServerStepTimingsFinal,
+} from "./regenerateTimer.js";
 
 /**
  * 安全复核事件构造 block.arguments：卡片的 parseExecCommandArgs 期望 arguments 是 JSON（`{command,…}`）。
@@ -224,10 +230,21 @@ export function createAssistantChatStreamSession({
       if (errDetail) err.detail = errDetail;
       throw err;
     }
+    if (eventPayload.type === "step_timings") {
+      // 服务端 setup 时间线（litellm 调用前发）——暂存，待首 token 并入同一条计时日志。纯诊断，不参与业务。
+      recordServerStepTimings(eventPayload.timings);
+      return;
+    }
+    if (eventPayload.type === "step_timings_final") {
+      // 服务端 LLM 首 token 时间线（首文字 token 发）——暂存，待首 token 并入同一条计时日志。
+      recordServerStepTimingsFinal(eventPayload.timings);
+      return;
+    }
     if (eventPayload.type === "thinking") {
       setStreamStatus("thinking");
     }
     if (eventPayload.type === "thinking_delta") {
+      markFirstThinking();
       setStreamStatus("thinking");
       appendThinkingChunk(typeof eventPayload.content === "string" ? eventPayload.content : "");
       return;
@@ -484,6 +501,7 @@ export function createAssistantChatStreamSession({
       }
     }
     if (typeof eventPayload.content === "string" && eventPayload.content.length > 0) {
+      reportFirstAssistantText();
       setStreamStatus("streaming_text");
       closeOpenThinking();
       appendTextChunk(eventPayload.content);

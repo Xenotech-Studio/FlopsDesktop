@@ -1,4 +1,5 @@
 import { fetchRuntimeCoreOrV1 } from "./runtimeCoreOrV1Fetch.js";
+import { markSseConnected, markFirstSseEvent } from "./regenerateTimer.js";
 
 export function withTimeout(promise, ms, message) {
   let timerId;
@@ -76,6 +77,7 @@ export async function streamChatMessage(runtimeBaseUrl, payload, onEvent, signal
   }
 
   const reader = response.body.getReader();
+  markSseConnected();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
 
@@ -123,6 +125,7 @@ export async function streamChatMessage(runtimeBaseUrl, payload, onEvent, signal
             parsed = null;
           }
           if (parsed) {
+            markFirstSseEvent();
             onEvent(parsed);
             // done 或本轮挂起等用户即收口：run 已 parked，不会再有新帧，主动 cancel reader 而非
             // 干等服务端关连接（与 streamChatV2SubscribeLoop 的 completed 判定保持同口径）。

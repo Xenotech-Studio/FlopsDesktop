@@ -31,6 +31,7 @@ import {
 } from "../utils/formatUsage.js";
 import { withTimeout, streamChatMessage, streamChatV2SubscribeLoop } from "../lib/streamChat.js";
 import { createAssistantChatStreamSession } from "../lib/createAssistantChatStreamSession.js";
+import { markRegenerateConfirm, markChatSend } from "../lib/regenerateTimer.js";
 import CowriterDocPane from "./CowriterDocPane.jsx";
 import CowriterFlowDocTreeSidebar from "./CowriterFlowDocTreeSidebar.jsx";
 import { DocTreeManager } from "../tree/DocTreeManager.js";
@@ -2794,6 +2795,8 @@ function ChatConversationPanel({
       return;
     }
 
+    // 计时起点：所有发送前校验已过、本次必然起流（排队/打断/空发送均已早返回）→ 普通消息口径开表。
+    markChatSend();
     const userMessage = buildChatOutboundMessage(textPart, readyItems);
     composerRef.current?.clear();
     refDataByKeyRef.current = new Map();
@@ -2951,6 +2954,11 @@ function ChatConversationPanel({
     // 内部 confirm-retry 路径豁免 loading bail：外层 catch 把 loading 清掉了但闭包里
     // loading 还是 true（state 异步未刷新），不豁免就被这行直接 return 掉。
     if (editedMessage === undefined && loading && !confirmNonLatestRegenerate) return;
+
+    // 计时起点：编辑后重发（edit & resend）语义上等同一次新发送 → chat 口径开表。所有 early-return guard
+    // 已过、本次必然起流。仅 edited 路径开表；纯回退 regenerate / 重新处理 不动（其口径由 confirm 弹窗的
+    // markRegenerateConfirm 决定，不可被这里覆盖成 chat）。
+    if (editedMessage !== undefined) markChatSend();
 
     if (editedMessage !== undefined && loading) {
       await handleStopCurrentRun();
@@ -4193,6 +4201,7 @@ function ChatConversationPanel({
         const payload = regenConfirmRequest;
         setRegenConfirmRequest(null);
         if (payload) {
+          markRegenerateConfirm();
           void handleRegenerateRef.current?.(
             payload.afterUserIndex,
             payload.editedPayload,
