@@ -545,6 +545,8 @@ class ClientRemote:
         device_id: str,
         message: Any = "",
         regenerate: bool = False,
+        regenerate_after_task_id: str = "",
+        confirm_non_latest_regenerate: bool = False,
         continue_agent: bool = False,
         after_user_index: Optional[int] = None,
         subscribe_only: bool = False,
@@ -552,6 +554,7 @@ class ClientRemote:
         replay_from: int = 0,
         timeout: int = 900,
         flops_refs: Optional[Any] = None,
+        thinking_strength: Any = None,
         k_conv_bytes: Optional[bytes] = None,
         k_agent_bytes: Optional[bytes] = None,
     ) -> Generator[Dict[str, Any], None, None]:
@@ -572,8 +575,15 @@ class ClientRemote:
             body["replay_from"] = max(0, int(replay_from))
         elif regenerate:
             body["regenerate"] = True
+            # task_event "重新处理"：按 task_id 锚定（regenerate_after_task_id），否则按 after_user_index。
+            # 与 FlopsWeb 发往 chat_v2 的 body 一致；二者 JS 端互斥（reprocess 走 task_id）。
+            if regenerate_after_task_id:
+                body["regenerate_after_task_id"] = regenerate_after_task_id
             if after_user_index is not None:
                 body["after_user_index"] = after_user_index
+            # server 防误删安全闸：target 非最新 user 时返回 409 要 client 确认；二次重试带此 flag 放行。
+            if confirm_non_latest_regenerate:
+                body["confirm_non_latest_regenerate"] = True
             if message not in (None, ""):
                 if not (isinstance(message, list) and len(message) == 0):
                     body["message"] = message
@@ -590,6 +600,10 @@ class ClientRemote:
             and len(flops_refs) > 0
         ):
             body["flops_refs"] = flops_refs
+        # thinking_strength 透传（发消息 / regenerate 均可），与 FlopsWeb chat_v2 body 对齐；
+        # subscribe_only 续流不带。JS 未传时为 None，body 不附——不改变默认行为。
+        if not subscribe_only and thinking_strength not in (None, ""):
+            body["thinking_strength"] = thinking_strength
         # 加密对话 / agent：拿 transport.pub 包 K_conv / K_agent 进 body
         if k_conv_bytes is not None or k_agent_bytes is not None:
             from .srp_client import (

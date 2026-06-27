@@ -4648,6 +4648,12 @@ class RuntimeService:
         continue_agent = payload.get("continue_agent") is True
         subscribe_only = payload.get("subscribe_only") is True
         run_id = str(payload.get("run_id") or "").strip()
+        # regenerate 二次确认安全闸 + task_event 重新处理锚 + thinking_strength：
+        # JS 端（ChatConversationPanel）在 initialPayload 里发了这些，Core 必须原样转发给
+        # 服务器 chat_v2，否则确认重试拿不到 confirm_non_latest_regenerate=true，闸放行不了。
+        confirm_non_latest_regenerate = payload.get("confirm_non_latest_regenerate") is True
+        regenerate_after_task_id = str(payload.get("regenerate_after_task_id") or "").strip()
+        thinking_strength = payload.get("thinking_strength")
         flops_refs = None
         if isinstance(payload, dict):
             _raw_refs = payload.get("flops_refs")
@@ -4714,9 +4720,12 @@ class RuntimeService:
             message=message,
             device_id=session.device_id,
             regenerate=regenerate,
+            regenerate_after_task_id=regenerate_after_task_id,
+            confirm_non_latest_regenerate=confirm_non_latest_regenerate,
             continue_agent=continue_agent,
             after_user_index=after_user_index,
             flops_refs=flops_refs,
+            thinking_strength=thinking_strength,
             k_conv_bytes=self._resolve_kconv_for_conv(session, conversation_id),
             k_agent_bytes=self._resolve_kagent_for_conv(session, conversation_id),
         )
