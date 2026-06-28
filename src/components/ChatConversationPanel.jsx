@@ -31,7 +31,7 @@ import {
 } from "../utils/formatUsage.js";
 import { withTimeout, streamChatMessage, streamChatV2SubscribeLoop } from "../lib/streamChat.js";
 import { createAssistantChatStreamSession } from "../lib/createAssistantChatStreamSession.js";
-import { markRegenerateConfirm, markChatSend } from "../lib/regenerateTimer.js";
+import { markRegenerateConfirm, markChatSend, reportEotUiReady, markEotStage, markEotGetConv } from "../lib/regenerateTimer.js";
 import CowriterDocPane from "./CowriterDocPane.jsx";
 import CowriterFlowDocTreeSidebar from "./CowriterFlowDocTreeSidebar.jsx";
 import { DocTreeManager } from "../tree/DocTreeManager.js";
@@ -597,6 +597,15 @@ function ChatConversationPanel({
 
   const currentStreamAbortRef = useRef(null);
   const manualStopRef = useRef(false);
+
+  /* [eot timer] 终点：loading 由 true→false 即本轮流彻底收尾——streamStatus 已置空、流式 UI 拆除、
+     末尾行操作按钮（重新回复/复制/编辑）渲染、composer 解禁。useEffect 在 React commit 后触发，
+     此刻 UI 已可操作，量「末 token → UI 就绪」延迟（起点在 createAssistantChatStreamSession 的 delta 处记）。 */
+  const prevLoadingForEotRef = useRef(false);
+  useEffect(() => {
+    if (prevLoadingForEotRef.current && !loading) reportEotUiReady();
+    prevLoadingForEotRef.current = loading;
+  }, [loading]);
   /** B1：unmount 时（关闭 tab / resetToWelcomeChatLayout 等）取消进行中的 stream，避免后台跑空。 */
   useEffect(() => {
     return () => {
@@ -1606,7 +1615,19 @@ function ChatConversationPanel({
       const cid = String(panelId || "").trim() || assignedCidRef.current || "";
       if (!cid || !coreApi || typeof coreApi.getConversation !== "function") return false;
       try {
+        // [getconv-perf] 临时埋点：把 644ms 后台 getConv 拆成两段——(a) await 往返(IPC→Core→远端 flops→Core 解密)
+        // 与 (b) await 之后的纯前端转换+setMessages。背景 hydrate 在 eotReported 之后跑，markEotStage 全 no-op，
+        // 故这里用独立的 performance.now 直接量，不依赖 EOT 窗口。诊断完即删，勿 commit。
+        const _perfNow = () =>
+          typeof performance !== "undefined" && typeof performance.now === "function"
+            ? performance.now()
+            : Date.now();
+        const _perfT0 = _perfNow();
+        // [eot timer] 子段：getConversation IPC→Core GET（窗口化 + 逐条 E2E 解密）往返起讫，量服务端取数耗时。
+        markEotStage("getConv-start");
         const res = await coreApi.getConversation(cid, { messagesLimit: CHAT_MESSAGES_INITIAL_LIMIT });
+        markEotStage("getConv-done");
+        const _perfFetch = _perfNow();
         if (res && res.notFound === true) return false;
         const conv = res?.conversation;
         if (!conv) return false;
@@ -1664,6 +1685,17 @@ function ChatConversationPanel({
           local = applyLocalAskAnswerOverlay(local, pendingAskAnswerOverlayRef.current);
         }
         setMessages(local);
+        // [eot timer] 子段：getConv 之后的纯前端转换（rawMessagesToLocal + overlay）+ setMessages 入队完成。
+        // 与上一段(getConv-done)之差 = 前端解析/转换成本；与终点 UI就绪之差含 cowriter hydrate + React commit。
+        markEotStage("hydrate-applied");
+        // [getconv-perf] 临时埋点：roundtrip = await 往返(IPC+Core+远端+解密)；transform = 前端 rawMessagesToLocal
+        // + overlay + setMessages 入队。两段相加 ≈ markEotGetConv 报的 644ms。诊断完即删，勿 commit。
+        // eslint-disable-next-line no-console
+        console.log(
+          `[getconv-perf] roundtrip=${(_perfFetch - _perfT0).toFixed(0)}ms ` +
+            `transform+setMessages=${(_perfNow() - _perfFetch).toFixed(0)}ms ` +
+            `msgs=${raw.length}`,
+        );
         if (conv.cowriter_layout != null && typeof conv.cowriter_layout === "object") {
           const sq = Math.floor(Number(conv.cowriter_layout_seq ?? 0));
           cowriterLayoutSeqRef.current = Number.isFinite(sq) ? sq : 0;
@@ -1690,6 +1722,31 @@ function ChatConversationPanel({
       }
     },
     [panelId, coreApi, onConversationMetaUpdate, applyCowriterLayoutFromServerPayload],
+  );
+
+  /**
+   * done 之后的「后台 canonical 对齐」：不 await、不堵输入（对齐 web——done 时先 setLoading(false) 开放输入、
+   * 无条件用本地流式 blocks 落最后一条消息，再由此后台 GET 用 canonical 覆盖/去重那一条）。
+   * 用 setTimeout(0) 让出一帧：先让 loading→false 的 useEffect 触发 reportEotUiReady（EOT 终点在开放输入时
+   * 即定，不含 GET），故 hydrate 内的 markEotStage("getConv-*") 此刻已 eotReported→no-op，GET 不再计入 EOT
+   * 总时长；GET 往返经 markEotGetConv 并入「末token→UI就绪」那条日志一并打印。空读守卫仍在
+   * hydrateFromServerConversation 内生效。
+   */
+  const hydrateInBackground = useCallback(
+    (options) => {
+      const nowMs = () =>
+        typeof performance !== "undefined" && typeof performance.now === "function"
+          ? performance.now()
+          : Date.now();
+      setTimeout(() => {
+        const startedAt = nowMs();
+        void Promise.resolve(hydrateFromServerConversation(options)).finally(() => {
+          // [eot timer] 后台 getConv 往返：交回计时器并入「末token→UI就绪」那条日志（不计入 EOT 总时长）。
+          markEotGetConv(nowMs() - startedAt);
+        });
+      }, 0);
+    },
+    [hydrateFromServerConversation],
   );
 
   const loadOlderMessages = useCallback(async () => {
@@ -2438,6 +2495,7 @@ function ChatConversationPanel({
     mergeUsage: mergeUsageFromStreamEvent,
     mergeContextProjection: mergeContextProjectionFromStreamEvent,
     hydrate: hydrateFromServerConversation,
+    hydrateBg: hydrateInBackground,
     applyLayout: applyCowriterLayoutFromServerPayload,
   };
 
@@ -2514,14 +2572,10 @@ function ChatConversationPanel({
           // → 死循环（满屏重渲染 + 反复 sse-subscribe）。退避到用户真正答复/确认时再解除（onAnswer/safety 里清空）。
           resumedAwaitingRunIdRef.current = v2ResumeRunId;
         }
-        // 挂起结束：保留本地 awaiting 卡，不 hydrate 替换（server 消息无 review_id/awaiting 态）。
-        const hydrated = session.getSuspendedAwaitingUser?.()
-          ? false
-          : await resumeStreamCbRef.current.hydrate();
-        if (
-          !hydrated &&
-          (session.getStreamDone() || session.getFinalText().trim())
-        ) {
+        // done：无条件用本地流式 blocks 落最后一条 assistant（对齐 web，不堵于 GET）；后台 hydrate 再用
+        // canonical 覆盖/去重。挂起态保留本地 awaiting 卡（server 消息无 review_id/awaiting），同样靠本地落条
+        // 保住，并在下方 finally 跳过后台 hydrate。
+        if (session.getStreamDone() || session.getFinalText().trim()) {
           setMessages((prev) => [
             ...prev,
             {
@@ -2546,17 +2600,15 @@ function ChatConversationPanel({
           setCurrentAssistantBlocks([]);
           setStreamStatus("");
           setV2ResumeRunId(null);
+          // [eot timer] 终点：翻 loading false 即开放输入、EOT 终点在此刻定，后台 GET 不再计入（详见 hydrateInBackground）。
+          markEotStage("pre-loading-false");
           setLoading(false);
           if (currentStreamAbortRef.current === ac) {
             currentStreamAbortRef.current = null;
           }
-          try {
-            // 挂起结束不 hydrate（否则冲掉本地 awaiting 卡）。
-            if (!session.getSuspendedAwaitingUser?.()) {
-              await resumeStreamCbRef.current.hydrate();
-            }
-          } catch (_e) {
-            /* ignore */
+          // 后台对齐 canonical（不 await、不堵输入）。挂起结束不 hydrate（否则冲掉本地 awaiting 卡）。
+          if (!session.getSuspendedAwaitingUser?.()) {
+            resumeStreamCbRef.current.hydrateBg();
           }
         }
       }
@@ -2892,18 +2944,19 @@ function ChatConversationPanel({
 
       await session.applyStopDocSnapshot();
       // 挂起结束：本轮 run 已停，清掉已结束 run 的镜像，避免 inbox 续起守卫吞掉恢复（详见 resume effect 同款处理）。
-      if (session.getSuspendedAwaitingUser?.()) {
+      const suspendedSend = Boolean(session.getSuspendedAwaitingUser?.());
+      if (suspendedSend) {
         // 与 resume effect 同款：park 这个续到「等用户」态的 run（先于清空读取 id），避免 inbox/boot 重订阅它
         // 造成 boot→subscribe→再挂起→inbox 死循环。用户答复/确认时在 onAnswer/safety 里清空。
         resumedAwaitingRunIdRef.current =
           session.getRunId?.() || serverActiveChatV2RunIdRef.current || null;
         serverActiveChatV2RunIdRef.current = null;
       }
-      // 挂起结束：保留本地 awaiting 卡，不 hydrate 替换（server 消息无 review_id/awaiting 态）。
-      const hydratedSend = session.getSuspendedAwaitingUser?.()
-        ? false
-        : await hydrateFromServerConversation();
-      if (!hydratedSend && (session.getStreamDone() || session.getFinalText().trim())) {
+      // done → 立刻开放输入（对齐 web setStreaming(false)）：EOT 终点在此刻定，后台 GET 不堵输入。
+      markEotStage("pre-loading-false");
+      setLoading(false);
+      // 无条件用本地流式 blocks 落最后一条 assistant（对齐 web）；后台 hydrate 回来再用 canonical 覆盖/去重。
+      if (session.getStreamDone() || session.getFinalText().trim()) {
         setMessages((prev) => [
           ...prev,
           {
@@ -2916,6 +2969,8 @@ function ChatConversationPanel({
       setStreamingText("");
       setCurrentAssistantBlocks([]);
       setStreamStatus("");
+      // 后台对齐 canonical（不 await、不堵输入）。挂起态保留本地 awaiting 卡，跳过 hydrate。
+      if (!suspendedSend) hydrateInBackground();
     } catch (e) {
       if (e?.name === "AbortError" && manualStopRef.current) {
         /* stop handler */
@@ -2931,6 +2986,8 @@ function ChatConversationPanel({
       currentStreamAbortRef.current = null;
       manualStopRef.current = false;
       setSubmittingSafetyReviewId("");
+      // [eot timer] 子段：进入 finally、即将翻 loading false。与终点 UI就绪之差 = React render/commit + 终点 useEffect。
+      markEotStage("pre-loading-false");
       setLoading(false);
     }
   }
@@ -3074,8 +3131,11 @@ function ChatConversationPanel({
       );
 
       await session.applyStopDocSnapshot();
-      const hydratedRegen = await hydrateFromServerConversation();
-      if (!hydratedRegen && (session.getStreamDone() || session.getFinalText().trim())) {
+      // done → 立刻开放输入（对齐 web setStreaming(false)）：EOT 终点在此刻定，后台 GET 不堵输入。
+      markEotStage("pre-loading-false");
+      setLoading(false);
+      // 无条件用本地流式 blocks 落最后一条 assistant（对齐 web）；后台 hydrate 回来再用 canonical 覆盖/去重。
+      if (session.getStreamDone() || session.getFinalText().trim()) {
         setMessages((prev) => [
           ...prev,
           {
@@ -3088,6 +3148,8 @@ function ChatConversationPanel({
       setStreamingText("");
       setCurrentAssistantBlocks([]);
       setStreamStatus("");
+      // 后台对齐 canonical（不 await、不堵输入）。
+      hydrateInBackground();
     } catch (e) {
       if (e?.name === "AbortError" && manualStopRef.current) {
         /* stop handler */
@@ -3117,6 +3179,8 @@ function ChatConversationPanel({
       currentStreamAbortRef.current = null;
       manualStopRef.current = false;
       setSubmittingSafetyReviewId("");
+      // [eot timer] 子段：进入 finally、即将翻 loading false。与终点 UI就绪之差 = React render/commit + 终点 useEffect。
+      markEotStage("pre-loading-false");
       setLoading(false);
     }
   }
@@ -3192,15 +3256,17 @@ function ChatConversationPanel({
       );
 
       await session.applyStopDocSnapshot();
-      if (session.getSuspendedAwaitingUser?.()) {
+      const suspendedContinue = Boolean(session.getSuspendedAwaitingUser?.());
+      if (suspendedContinue) {
         serverActiveChatV2RunIdRef.current = null;
       }
-      // 继续生成的流已并入最后一条 assistant；完成后统一拉 canonical 对齐（hydrate 成功则不本地追加，
-      // 避免双气泡；仅 hydrate 失败这一错误兜底路径才本地追加保住内容，与 send/regenerate 一致）。
-      const hydratedContinue = session.getSuspendedAwaitingUser?.()
-        ? false
-        : await hydrateFromServerConversation();
-      if (!hydratedContinue && (session.getStreamDone() || session.getFinalText().trim())) {
+      // done → 立刻开放输入（对齐 web setStreaming(false)）：EOT 终点在此刻定，后台 GET 不堵输入。
+      markEotStage("pre-loading-false");
+      setLoading(false);
+      // 继续生成的本地流式 blocks 仅含续写段（CCCC）；无条件落成「与挂起轮相邻」的 assistant 续条
+      //（渲染层 isContinuationAssistant 会拼成无缝一轮，不会双 header），后台 hydrate 再用 canonical 合并/覆盖。
+      // setLoading(false) 后 mergeStreamIntoLastAssistant 失效，必须本地落条保住续写内容到 GET 返回，避免续段闪失。
+      if (session.getStreamDone() || session.getFinalText().trim()) {
         setMessages((prev) => [
           ...prev,
           {
@@ -3213,6 +3279,8 @@ function ChatConversationPanel({
       setStreamingText("");
       setCurrentAssistantBlocks([]);
       setStreamStatus("");
+      // 后台对齐 canonical（不 await、不堵输入）。挂起态保留本地 awaiting 卡，跳过 hydrate。
+      if (!suspendedContinue) hydrateInBackground();
     } catch (e) {
       if (e?.name === "AbortError" && manualStopRef.current) {
         /* stop handler */
@@ -3229,6 +3297,8 @@ function ChatConversationPanel({
       manualStopRef.current = false;
       setStreamingContinuesLastAssistant(false);
       setSubmittingSafetyReviewId("");
+      // [eot timer] 子段：进入 finally、即将翻 loading false。与终点 UI就绪之差 = React render/commit + 终点 useEffect。
+      markEotStage("pre-loading-false");
       setLoading(false);
     }
   }

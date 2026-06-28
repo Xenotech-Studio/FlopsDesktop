@@ -1471,12 +1471,23 @@ class RuntimeService:
         self, conversation_id: str, messages_limit: Optional[int] = None
     ) -> Dict[str, Any]:
         session = self._load_session_or_raise()
+        # [getconv-perf] 临时埋点：拆 Core-side 往返为 (a) 远端 flops HTTP 往返 与 (b) 本机逐条解密，定位
+        # 644ms 大头是网络还是 Core 内部处理。配合 `touch /tmp/flops-http-timing` 可把 (a) 再拆 connect/
+        # send/ttfb/body 四段。诊断完即删，勿 commit。
+        _perf_http0 = time.perf_counter()
         conversation = self.client_remote.get_conversation(
             base_url=session.server_base_url,
             access_token=session.access_token,
             device_id=session.device_id,
             conversation_id=conversation_id,
             messages_limit=messages_limit,
+        )
+        _perf_http_ms = (time.perf_counter() - _perf_http0) * 1000.0
+        _perf_dec0 = time.perf_counter()
+        _perf_msgs = (
+            len(conversation.get("messages"))
+            if isinstance(conversation, dict) and isinstance(conversation.get("messages"), list)
+            else 0
         )
         # boot/首拉即把 K_conv / K_agent / crypto-meta 三缓存写齐：此后 resume/subscribe 路径的
         # _resolve_kconv / _resolve_kagent 全部内存命中，不再为同一份 conv-meta 二次 GET。
@@ -1521,6 +1532,24 @@ class RuntimeService:
             except Exception:
                 # 解密失败：messages 保留 sentinel，UI 起码不崩
                 pass
+        # [getconv-perf] 临时埋点：decrypt 段含 _prime_conv_crypto_caches + 逐条 decrypt_message_local + title。
+        # http=远端往返(含远端 GET handler 自报的 ~0.1s)，decrypt=Core 本机解密。诊断完即删，勿 commit。
+        _perf_dec_ms = (time.perf_counter() - _perf_dec0) * 1000.0
+        _perf_line = (
+            f"[getconv-perf] http={_perf_http_ms:.1f}ms "
+            f"decrypt+prime={_perf_dec_ms:.1f}ms msgs={_perf_msgs}"
+        )
+        # dev 模式下 Core stderr 不保证可靠 pipe 到 yarn dev 终端，故把这行落到固定 /tmp/getconv-perf.log。
+        # （原先用 _workspace_root() 指向用户配置的 workspace，不一定是 FlopsDesktop 目录，文件没出现就是这个原因。）
+        # 沿用 http.py 那套零依赖埋点风格：直接 append 文本、失败静默。诊断完即删，勿 commit。
+        try:
+            _perf_log = Path("/tmp/getconv-perf.log")
+            _perf_log.parent.mkdir(parents=True, exist_ok=True)
+            with open(_perf_log, "a", encoding="utf-8") as _perf_f:
+                _perf_f.write(f"{datetime.now(timezone.utc).isoformat()} {_perf_line}\n")
+        except Exception:
+            pass
+        print(_perf_line, file=sys.stderr, flush=True)
         return {"ok": True, "conversation": conversation}
 
     def get_conversation_meta(self, conversation_id: str) -> Dict[str, Any]:

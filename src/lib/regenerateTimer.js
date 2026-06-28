@@ -129,8 +129,11 @@ export function reportFirstAssistantText() {
   const srv = srvTimings || {};
   const fin = srvFinal || {};
   const parts = timelineNodes(marks, srv, fin);
-  // 首 token 总耗时 = text 节点（服务端 first_text_ms 优先，回退客户端 firstText）。
-  const total = fin.first_text_ms ?? marks.firstText;
+  // 首 token 总耗时 = 用户最先看到 AI 工作的首个 token：与下方 first-token 行同口径，
+  // 有思考则取首思考 token（first_thinking_ms / 客户端 firstThinking），无思考再回退首文字 token。
+  // 旧实现取 first_text_ms（首文字），思考阶段较长时首行会比 first-token 行大一截，对不上。
+  const total =
+    fin.first_thinking_ms ?? marks.firstThinking ?? fin.first_text_ms ?? marks.firstText;
 
   // eslint-disable-next-line no-console
   console.log(
@@ -142,4 +145,138 @@ export function reportFirstAssistantText() {
   label = null;
   srvTimings = null;
   srvFinal = null;
+}
+
+/* ============================================================================
+ * [eot timer] 末token → UI就绪（end-of-turn 计时，独立于上面的发送/regenerate 链）
+ *
+ * 起点：SSE 流收到「最后一个有实质内容的 token」的时刻——最后一个 content delta 或 reasoning delta。
+ *   无法预知哪个 delta 是最后一个，故每个实质 delta 都覆盖一次时间戳；流真正结束后该值即末 token 时刻。
+ * 终点：前端 UI 完全就绪可开新一轮——loading/streamStatus 翻 false、末尾行操作按钮（重新回复/复制/编辑）
+ *   已渲染、React commit 完成、composer 可聚焦。由 panel 在 loading true→false 后的 useEffect 调用。
+ *
+ * 与发送/regenerate 链各自独立：那条链量「发送 → 首 token」，这条量「末 token → UI 就绪」。
+ * 取高精度时钟（performance.now 优先），打印一行 `[eot timer] 末token → UI就绪: X.XXms`，附 SSE 结束子节点。
+ * ==========================================================================*/
+
+/** 末 token 到达时刻（绝对 nowMs）。每个实质 delta 覆盖一次，流结束后即最后一个实质 token 时刻。 */
+let eotLastToken = null;
+/** SSE 流结束（done / [DONE]）时刻（绝对 nowMs）；子节点，量「末 token → 流结束」的尾差。 */
+let eotSseEnd = null;
+/** 防重打印：终点 useEffect 在一次 loading 翻转里只应打一次。 */
+let eotReported = false;
+/** done→UI 就绪之间的子段打点：[{name, t}]（绝对 nowMs），reportEotUiReady 时连同总延迟拆段打印。
+ *  仅在「已到末 token 且 done 已发、尚未上报」的窗口内累计，过滤掉流式途中的 hydrate（history_revision）。 */
+let eotStages = [];
+/** 末两个实质 token 的间隔 ms（LLM 流尾停顿）；done 时由 markEotLastTokenGap 落。不计入 EOT 总时长。 */
+let eotLastTokenGap = null;
+/** 后台 getConv 往返 ms；hydrate 完成时由 markEotGetConv 落。不计入 EOT 总时长。 */
+let eotGetConvMs = null;
+/** reportEotUiReady 组好的待打印日志 {header, lines}。后台 getConv 晚于 UI 就绪到达，故不在 UI 就绪当刻
+ *  打印，挂起在此，等 getConv 回来（markEotGetConv）并入同一条日志，或兜底超时把它冲出。 */
+let eotPending = null;
+/** 兜底定时器：getConv 不来（挂起 / 错误路径 / 末轮无后台对齐）时也要把已组好的合并日志打出来。 */
+let eotFlushTimer = null;
+/** getConv 往返实测 ~3.8s，兜底取其上方给慢 getConv 留余量；超时仍冲出 base（不含 getConv 行）。 */
+const EOT_FLUSH_FALLBACK_MS = 8000;
+
+/** 起点：收到一个有实质内容的 token（content / reasoning delta）→ 覆盖记录其到达时刻。 */
+export function markEotLastToken() {
+  // 上一轮的合并日志若还没冲（getConv 没回来就开了新轮）先冲掉，避免丢日志 / 串轮。
+  if (eotPending) flushEotLog();
+  eotLastToken = nowMs();
+  eotSseEnd = null;
+  eotReported = false;
+  eotStages = [];
+  eotLastTokenGap = null;
+  eotGetConvMs = null;
+}
+
+/** 子节点：SSE 流结束（done 事件）时刻。仅在本轮已有末 token 记录时落点。 */
+export function markEotSseEnd() {
+  if (eotLastToken == null) return;
+  if (eotSseEnd == null) eotSseEnd = nowMs();
+}
+
+/**
+ * done 时落「末两个实质 token 间隔」（由 stream session 用 last-prev 算好传入）= LLM 流尾停顿。
+ * done 早于 loading→false 触发的 reportEotUiReady，故本值在那之前就位，合并打印时取用。
+ */
+export function markEotLastTokenGap(ms) {
+  if (typeof ms === "number" && isFinite(ms)) eotLastTokenGap = ms;
+}
+
+/**
+ * 后台 getConv 完成时落其往返耗时。getConv 晚于 UI 就绪到达，故由本函数把它并入 reportEotUiReady 已挂起
+ * 的那条日志并一并冲出（晚到触发 flush）；若 getConv 早到/无挂起则仅暂存，等 reportEotUiReady 兜底冲出。
+ */
+export function markEotGetConv(ms) {
+  if (typeof ms === "number" && isFinite(ms)) eotGetConvMs = ms;
+  if (eotPending) flushEotLog();
+}
+
+/**
+ * 子段打点：记 done→UI 就绪之间某步骤的到达时刻。仅在「末 token 已记 && done 已发(eotSseEnd) && 未上报」
+ * 窗口内生效——过滤掉首包前(continue onConnected)/流式途中(history_revision) 也会触发的同名 hydrate 调用，
+ * 只留下本轮 done 之后那一次。每个名字在本轮只记首次（防同名步骤被重复 hydrate 覆盖）。
+ */
+export function markEotStage(name) {
+  if (eotLastToken == null || eotSseEnd == null || eotReported) return;
+  if (eotStages.some((s) => s.name === name)) return;
+  eotStages.push({ name, t: nowMs() });
+}
+
+/**
+ * 把挂起的合并日志一次性打印并清状态：base（末token→UI就绪 时间线 + 尾token间隔）+ 后台 getConv（若有值）。
+ * 尾token间隔 / getConv 都「不计入总时长」、不带段增量；两者都没值时不会多出空行。
+ */
+function flushEotLog() {
+  if (eotFlushTimer != null) {
+    clearTimeout(eotFlushTimer);
+    eotFlushTimer = null;
+  }
+  if (!eotPending) return;
+  const lines = [...eotPending.lines];
+  if (typeof eotGetConvMs === "number" && isFinite(eotGetConvMs)) {
+    lines.push(`后台 getConv: ${Math.round(eotGetConvMs)}ms（不计入总时长）`);
+  }
+  // eslint-disable-next-line no-console
+  console.log(`${eotPending.header}\n  ${lines.join("\n  ")}`);
+  eotPending = null;
+  eotGetConvMs = null;
+  eotLastTokenGap = null;
+}
+
+/** 终点：UI 完全就绪 → 组好「末token→UI就绪」合并日志，挂起等后台 getConv 并入后再一并打印。 */
+export function reportEotUiReady() {
+  if (eotLastToken == null || eotReported) return;
+  eotReported = true;
+
+  const uiReady = nowMs() - eotLastToken;
+  // 节点序列：末token(0) → SSE结束 → 各 done 后子段(getConv/transform/finally…) → UI就绪(终点)。
+  // 每行「累计ms (+段增量ms)」，段增量相对上一已显示节点，定位黑洞落在哪一段。
+  const seq = [];
+  if (eotSseEnd != null) seq.push(["SSE结束", eotSseEnd - eotLastToken]);
+  for (const s of eotStages) seq.push([s.name, s.t - eotLastToken]);
+  seq.push(["UI就绪", uiReady]);
+  let prev = 0;
+  const lines = seq.map(([k, v]) => {
+    const cur = v;
+    const delta = cur - prev;
+    prev = cur;
+    return `${k}: ${cur.toFixed(2)}ms (${delta >= 0 ? "+" : ""}${delta.toFixed(2)}ms)`;
+  });
+  // 尾 token 间隔；不计入总时长，不带段增量。
+  if (typeof eotLastTokenGap === "number") {
+    lines.push(`尾token间隔: ${Math.round(eotLastTokenGap)}ms（不计入总时长）`);
+  }
+
+  // 后台 getConv 往返晚于此刻 → 不当刻打印，挂起等 markEotGetConv 并入；兜底超时也会冲出（含末轮无 getConv）。
+  eotPending = { header: `[eot timer] 末token → UI就绪: ${uiReady.toFixed(2)}ms`, lines };
+  if (eotFlushTimer != null) clearTimeout(eotFlushTimer);
+  eotFlushTimer = setTimeout(flushEotLog, EOT_FLUSH_FALLBACK_MS);
+
+  eotLastToken = null;
+  eotSseEnd = null;
+  eotStages = [];
 }

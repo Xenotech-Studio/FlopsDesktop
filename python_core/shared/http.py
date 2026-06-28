@@ -12,6 +12,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 from .config import RuntimeErrorResponse
@@ -85,13 +86,20 @@ def _request_json_timed(
             conn.close()
         except Exception:
             pass
-    print(
+    _timing_line = (
         f"[http-timing] {method} {parsed.path} "
         f"connect={(t_conn - t0) * 1000:.1f}ms send={(t_send - t_conn) * 1000:.1f}ms "
         f"ttfb={(t_ttfb - t_send) * 1000:.1f}ms body={(t_body - t_ttfb) * 1000:.1f}ms "
-        f"total={(t_body - t0) * 1000:.1f}ms status={status}",
-        file=sys.stderr,
+        f"total={(t_body - t0) * 1000:.1f}ms status={status}"
     )
+    print(_timing_line, file=sys.stderr)
+    # 双保险：stderr 在 dev 模式下不保证 pipe 到终端，同时把这行 append 到 /tmp/getconv-perf.log
+    # （与 runtime_service 的 [getconv-perf] 共用一文件），带 UTC 时间戳前缀。诊断完即删，勿 commit。
+    try:
+        with open("/tmp/getconv-perf.log", "a", encoding="utf-8") as _timing_f:
+            _timing_f.write(f"{datetime.now(timezone.utc).isoformat()} {_timing_line}\n")
+    except Exception:
+        pass
     raw = raw_bytes.decode("utf-8")
     if status >= 400:
         detail = raw

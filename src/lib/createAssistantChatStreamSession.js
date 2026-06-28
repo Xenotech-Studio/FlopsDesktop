@@ -11,7 +11,16 @@ import {
   reportFirstAssistantText,
   recordServerStepTimings,
   recordServerStepTimingsFinal,
+  markEotLastToken,
+  markEotSseEnd,
+  markEotLastTokenGap,
 } from "./regenerateTimer.js";
+
+/** EOT 尾 token 间隔用的高精度时钟（performance.now 优先），与 regenerateTimer 一致。 */
+const eotNowMs = () =>
+  typeof performance !== "undefined" && typeof performance.now === "function"
+    ? performance.now()
+    : Date.now();
 
 /**
  * 安全复核事件构造 block.arguments：卡片的 parseExecCommandArgs 期望 arguments 是 JSON（`{command,…}`）。
@@ -62,6 +71,14 @@ export function createAssistantChatStreamSession({
   let finalText = "";
   let streamDone = false;
   let suspendedAwaitingUser = false;
+  /** [eot timer] 尾 token 间隔：每个实质 token（content / reasoning delta）覆写「当前 token 时刻」，
+   *  并把上一轮的值滚进「上一个 token 时刻」。流结束(done)后 last-prev = 最后两个 token 间的尾部停顿。 */
+  let lastContentTokenMs = null;
+  let prevContentTokenMs = null;
+  const recordEotTokenTs = () => {
+    prevContentTokenMs = lastContentTokenMs;
+    lastContentTokenMs = eotNowMs();
+  };
   /** 本流当前 run_id（从 server 事件里就近捕获）。供上层在「续到等用户态」时 park 这个 run，
    *  避免 inbox/boot 把同一挂起 run 反复重订阅（boot→subscribe→再挂起→inbox 死循环）。 */
   let runId = null;
@@ -245,6 +262,9 @@ export function createAssistantChatStreamSession({
     }
     if (eventPayload.type === "thinking_delta") {
       markFirstThinking();
+      // [eot timer] 起点候选：reasoning delta 也算「有实质内容的 token」，覆盖记录末 token 时刻。
+      markEotLastToken();
+      recordEotTokenTs();
       setStreamStatus("thinking");
       appendThinkingChunk(typeof eventPayload.content === "string" ? eventPayload.content : "");
       return;
@@ -502,6 +522,9 @@ export function createAssistantChatStreamSession({
     }
     if (typeof eventPayload.content === "string" && eventPayload.content.length > 0) {
       reportFirstAssistantText();
+      // [eot timer] 起点候选：每个正文 content delta 覆盖记录末 token 时刻；流结束后即最后一个实质 token。
+      markEotLastToken();
+      recordEotTokenTs();
       setStreamStatus("streaming_text");
       closeOpenThinking();
       appendTextChunk(eventPayload.content);
@@ -525,6 +548,13 @@ export function createAssistantChatStreamSession({
     }
     if (eventPayload.done === true) {
       streamDone = true;
+      // [eot timer] 末两个实质 token 间隔（LLM 流尾停顿）：done 早于 loading→false 触发的 reportEotUiReady，
+      // 故在此就位，待合并打印。需两个时间戳都有（至少两个实质 token）才有间隔可言。
+      if (lastContentTokenMs != null && prevContentTokenMs != null) {
+        markEotLastTokenGap(lastContentTokenMs - prevContentTokenMs);
+      }
+      // [eot timer] 子节点：SSE 流结束（done 事件）→ 记尾差（末 token → 流结束）。终点在 panel 量 UI 就绪。
+      markEotSseEnd();
     }
   }
 
