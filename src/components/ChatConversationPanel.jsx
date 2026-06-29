@@ -31,7 +31,7 @@ import {
 } from "../utils/formatUsage.js";
 import { withTimeout, streamChatMessage, streamChatV2SubscribeLoop } from "../lib/streamChat.js";
 import { createAssistantChatStreamSession } from "../lib/createAssistantChatStreamSession.js";
-import { markRegenerateConfirm, markChatSend, reportEotUiReady, markEotStage, markEotGetConv } from "../lib/regenerateTimer.js";
+import { markRegenerateConfirm, markChatSend, reportEotUiReady, markEotStage, markEotGetConv, markStopClick, markStopStage, reportStopReady } from "../lib/regenerateTimer.js";
 import CowriterDocPane from "./CowriterDocPane.jsx";
 import CowriterFlowDocTreeSidebar from "./CowriterFlowDocTreeSidebar.jsx";
 import { DocTreeManager } from "../tree/DocTreeManager.js";
@@ -3304,6 +3304,8 @@ function ChatConversationPanel({
   }
 
   async function handleStopCurrentRun() {
+    // [stop timer] 起点：点击「停止生成」那一刻（onStop → 本函数入口，同步链路）。
+    markStopClick();
     onError?.("");
     try {
       manualStopRef.current = true;
@@ -3327,14 +3329,20 @@ function ChatConversationPanel({
             blocks: stoppedBlocks,
           },
         ]);
+        // [stop timer] 子节点：手动打断的残卷已写入 messages。
+        markStopStage("partial落盘");
       }
 
       if (currentStreamAbortRef.current) {
         currentStreamAbortRef.current.abort();
       }
+      // [stop timer] 子节点：本地 SSE abort 信号已发（subscribe loop 随后退出）。
+      markStopStage("abort信号");
       const cidForCancel = String(panelId || "").trim() || assignedCidRef.current || "";
       if (coreApi && typeof coreApi.cancelMessage === "function" && cidForCancel) {
         await coreApi.cancelMessage({ conversation_id: cidForCancel });
+        // [stop timer] 子节点：Core 代理 cancel 往返返回（常为本链耗时大头）。
+        markStopStage("Core cancel返回");
       }
     } catch (e) {
       onError?.(e.message || String(e));
@@ -3343,6 +3351,8 @@ function ChatConversationPanel({
       setStreamStatus("");
       setStreamingText("");
       setCurrentAssistantBlocks([]);
+      // [stop timer] 终点：状态 setter 全部派发、UI 恢复可操作 → 打印点击→UI就绪时间线。
+      reportStopReady();
     }
   }
 

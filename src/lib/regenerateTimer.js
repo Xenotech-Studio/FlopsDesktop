@@ -280,3 +280,54 @@ export function reportEotUiReady() {
   eotSseEnd = null;
   eotStages = [];
 }
+
+/* ============================================================================
+ * [stop timer] 点击停止 → UI就绪（打断回复 cancel 路径计时，独立于上面两条链）
+ *
+ * 起点：用户点 composer 的「停止生成」按钮那一刻（handleStopCurrentRun 入口）。
+ * 终点：cancel 路径走完、UI 恢复可操作——loading 翻 false、streamingText/blocks 清空、composer 解锁。
+ *   由 handleStopCurrentRun 的 finally 在所有状态 setter 派发后调用 reportStopReady。
+ * 子节点（点击后按顺序）：partial落盘（手动打断的残卷写入 messages）→ abort信号（AbortController.abort）
+ *   → Core cancel返回（coreApi.cancelMessage 往返，常为本链耗时大头）→ UI就绪（finally 状态复位）。
+ *
+ * 与发送/regenerate（首 token）、eot（末 token→UI）两条链各自独立，量「点击停止 → UI 就绪」。
+ * 取高精度时钟（performance.now 优先），同步组装一行 `[stop timer] 点击停止 → UI就绪: X.XXms` + 子节点。
+ * ==========================================================================*/
+
+/** 点击「停止生成」时刻（绝对 nowMs）；为 null 表示当前无进行中的停止计时。 */
+let stopT0 = null;
+/** 点击 → UI 就绪之间的子段打点：[{name, t}]（t 为相对点击的 ms）。同名只记首次。 */
+let stopStages = null;
+
+/** 计时起点：点击「停止生成」按钮（handleStopCurrentRun 入口），重置子节点。 */
+export function markStopClick() {
+  stopT0 = nowMs();
+  stopStages = [];
+}
+
+/** 子节点：点击 → UI 就绪之间某步骤的到达时刻（相对点击）。仅计时进行中生效，每个名字只记首次。 */
+export function markStopStage(name) {
+  if (stopT0 == null || stopStages == null) return;
+  if (stopStages.some((s) => s.name === name)) return;
+  stopStages.push({ name, t: nowMs() - stopT0 });
+}
+
+/** 终点：UI 完全就绪 → 把点击→UI就绪时间线拆段打印（每行「累计ms (+段增量ms)」），然后清空。 */
+export function reportStopReady() {
+  if (stopT0 == null) return;
+  const uiReady = nowMs() - stopT0;
+  const seq = stopStages.map((s) => [s.name, s.t]);
+  seq.push(["UI就绪", uiReady]);
+  let prev = 0;
+  const lines = seq.map(([k, v]) => {
+    const cur = v;
+    const delta = cur - prev;
+    prev = cur;
+    return `${k}: ${cur.toFixed(2)}ms (${delta >= 0 ? "+" : ""}${delta.toFixed(2)}ms)`;
+  });
+  // eslint-disable-next-line no-console
+  console.log(`[stop timer] 点击停止 → UI就绪: ${uiReady.toFixed(2)}ms\n  ${lines.join("\n  ")}`);
+
+  stopT0 = null;
+  stopStages = null;
+}
