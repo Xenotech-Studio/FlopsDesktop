@@ -553,6 +553,12 @@ function ChatConversationPanel({
    */
   const resumedAwaitingRunIdRef = useRef(null);
   /**
+   * 由 inbox 跨设备 follow 续起（adoptResumeRun source==="inbox"）的 run_id。subscribe replay 期间的
+   * onHistoryRevision 会再跑一次 hydrate；此场景对端刚发的 user 是本端唯一来源、不能按 run 边界 truncate
+   * （会连同 active-run partial 一起把它抹掉，表现为闪现即消失）。订阅 effect 读 `=== v2ResumeRunId` 判定本轮
+   * 续起是否 inbox 来源，据此让 onHistoryRevision 跳过 truncate。run 结束（finally）清空，不影响 boot/poll 续起。 */
+  const inboxResumeRunIdRef = useRef(null);
+  /**
    * 用户刚提交的 ask_user_question 答案（[{header,question,answer}]）。续起后保留的持久化 ask 卡是重挂载的新
    * 实例、丢了本地选中态，而 server 落库的 ask 结果常不带卡片要的 answers 数组 → 渲染成未选可点。把这份答案就近
    * 覆盖回 hydrate 出的匹配 ask block（见 applyLocalAskAnswerOverlay），还原已选高亮。切会话时清空。 */
@@ -2517,6 +2523,10 @@ function ChatConversationPanel({
     if (v2ResumeInFlightRef.current) return;
     v2ResumeInFlightRef.current = true;
 
+    // 本轮续起是否 inbox 跨设备 follow 来源（adoptResumeRun source==="inbox" 落的标志）：是则 replay 期间的
+    // onHistoryRevision 二次 hydrate 也跳过 truncate，保住对端刚发、本端无乐观副本兜底的那条 user 消息。
+    const isInboxResume = inboxResumeRunIdRef.current === v2ResumeRunId;
+
     let cancelled = false;
     const ac = new AbortController();
     currentStreamAbortRef.current = ac;
@@ -2556,7 +2566,8 @@ function ChatConversationPanel({
         onUsageEvent: (ev) => resumeStreamCbRef.current.mergeUsage(ev),
         onContextProjectionEvent: (ev) => resumeStreamCbRef.current.mergeContextProjection(ev),
         onHistoryRevision: () => {
-          void resumeStreamCbRef.current.hydrate({ truncateForActiveV2: true });
+          // inbox 续起：对端 user 是本端唯一来源，不能 truncate（见 isInboxResume / inboxResumeRunIdRef 注释）。
+          void resumeStreamCbRef.current.hydrate({ truncateForActiveV2: !isInboxResume });
         },
         onCowriterLayout: (ev) => resumeStreamCbRef.current.applyLayout(ev),
       });
@@ -2605,6 +2616,9 @@ function ChatConversationPanel({
         if (!cancelled) {
           // 本 run 已自然跑完（非 abort，cancelled=false）→ 记为已完成，封死对它的再次订阅（幂等闸，见上方守卫）。
           resumeCompletedRunIdRef.current = v2ResumeRunId;
+          // 本 run 的 inbox 续起标志用完即清（仅清本 run，避免误伤后续别 run）。abort 不清——切回 tab 重订阅时
+          // 仍需 isInboxResume 重新生效；本 run 已 done 不会再被订阅，故只在自然结束清。
+          if (inboxResumeRunIdRef.current === v2ResumeRunId) inboxResumeRunIdRef.current = null;
           setStreamingText("");
           setCurrentAssistantBlocks([]);
           setStreamStatus("");
@@ -2679,8 +2693,17 @@ function ChatConversationPanel({
       serverActiveChatV2RunIdRef.current = runId;
       // 续起前用 canonical 重拉并按 run 边界 truncate（对齐 web refetchConversationCanonical）：挂起时本地追加的
       // awaiting 快照带不到 run_id 跑不掉 truncate，而续起 run 的 SSE 会重放同一轮 → 不替换就问题卡/正文双份。
+      // 例外——inbox 跨设备 follow（source==="inbox"）：对端刚发的 user 消息是本端的唯一来源（不像 web/续起有本地
+      // 乐观副本兜底），此刻它常是该 run 在 SQLite 唯一落库内容、agent 输出尚未落库。按 run 边界 truncate 会砍掉
+      // active-run 的 partial 尾段，叠加写空窗 / 落库时序后可能把这条 user 一起抹掉，表现为闪现即消失、只剩 SSE
+      // replay 的 agent 输出。inbox 场景信任 hydrate 已按 messages_limit 裁好的尾窗、不再 truncate。
+      const isInbox = source === "inbox";
+      const truncateForActiveV2 = !isInbox;
+      // 透传给订阅 effect：本轮续起若是 inbox 来源，subscribe replay 期间的 onHistoryRevision 二次 hydrate 同样
+      // 跳过 truncate（否则刚保住的对端 user 又被砍）。非 inbox 续起置 null，避免上一轮 inbox 标志残留误判。
+      inboxResumeRunIdRef.current = isInbox ? runId : null;
       try {
-        await hydrateFromServerConversation({ truncateForActiveV2: true });
+        await hydrateFromServerConversation({ truncateForActiveV2 });
       } catch {
         /* ignore：hydrate 失败也继续续订，至多回到双份旧表现，不致更糟 */
       }

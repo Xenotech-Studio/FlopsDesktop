@@ -4,3 +4,6 @@
 [submodule "src/flops-chat-ui"]
 	path = src/flops-chat-ui
 	url = git@github.com:Xenotech-Studio/flops-chat-ui.git
+[submodule "src/flowtask-core"]
+	path = src/flowtask-core
+	url = git@github.com:Xenotech-Studio/flowtask-core.git
