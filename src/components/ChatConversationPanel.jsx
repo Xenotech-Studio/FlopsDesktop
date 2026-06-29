@@ -2474,6 +2474,15 @@ function ChatConversationPanel({
         }
         return; // 无论 adopt 与否，都不走下面的整屏 boot 重载
       }
+      // 跨设备 follow 常规路径（对齐 web handleInboxConversationRun → refetchConversationCanonical + restore）：
+      // 事件带 run_id → 直接走共享 adopt（hydrateFromServerConversation 增量拉尾窗 60 条补回对端刚发的用户消息 +
+      // 按 run 边界 truncate，再 setV2ResumeRunId 续订 SSE 回放）。adopt 不开 bootLoading → 无骨架闪现、消息表平滑
+      // 续接，不再整屏 boot 重载。adoptResumeRun 内部幂等闸已挡掉已结束/已 parked/已 active 的 run。
+      if (evRunId) {
+        adoptResumeRunRef.current?.(evRunId, "inbox");
+        return;
+      }
+      // 不带 run_id 才回落旧的整屏 boot 重载兜底：拿不到 run_id 无法直接续订，靠重跑 boot 从 GET 发现 active run。
       inboxReloadRef.current = true; // 标记本次 boot 重跑为 inbox 触发 → 不截断 run1/task_event
       loadedRef.current = false;
       setInboxReloadNonce((n) => n + 1);
