@@ -17,6 +17,9 @@ module.exports = {
     entry: path.resolve(__dirname, '../src/index.js'),
     resolve: {
         modules: [path.join(rootDir, 'node_modules'), 'node_modules'],
+        // flowtask-core 内部用无扩展名 import 引用 .jsx 文件（如 UserAvatarDisplay），
+        // 默认 extensions 不含 .jsx 会解析失败，补上。
+        extensions: ['.js', '.jsx', '.json', '.wasm'],
         alias: {
             '@': path.resolve(__dirname, '../src'),
         },

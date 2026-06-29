@@ -81,6 +81,11 @@ import { userMessageRegenDisabledConversationPanel } from "../utils/userMessageE
 const COWRITER_EXTERNAL_TREE_WIDTH_STORAGE_KEY = "flopsCowriterExternalTreeWidth";
 const COWRITER_EXTERNAL_TREE_DEFAULT_WIDTH_PX = 240;
 const COWRITER_EXTERNAL_TREE_OFFSET_MAX_DIFF_PX = 100;
+/**
+ * 抽屉(全部对话侧栏)开/合的 .conv-sidebar 宽度过渡时长(conversation-sidebar.css = 0.18s)+ 缓冲。
+ * 过渡窗口内冻结 .chat-body / .chat-body-main 的逐帧 RO setState，窗口结束后量一次最终宽度提交。
+ */
+const COWRITER_CONV_SIDEBAR_ANIM_MS = 260;
 
 /**
  * 首屏消息窗口与上滚分页。首屏只拉尾部一小段（够铺满一屏 + 一点余量），
@@ -404,6 +409,7 @@ function ChatConversationPanel({
   welcomeEntranceSkipToken = 0,
   /** 历史下拉打开时不播入场动画（与原 ChatTab effect 一致） */
   welcomeHistoryDropdownOpen = false,
+  convSidebarOpenWidthPx = 0,
 }) {
   const [messages, setMessages] = useState([]);
   /** 当前已渲染消息的同步快照：hydrate 在「撞上 save_merged_conversation 写空窗」时据此判定是否
@@ -891,6 +897,23 @@ function ChatConversationPanel({
   const cowriterPanePinnedRef = useRef(readCowriterDocPaneWidthFromStorage() != null);
   /** 供异步 IPC / resize 回调判断当前是否仍处于 CoWriter（避免闭包过期） */
   const cowriterLayoutSyncRef = useRef(false);
+  /** 稳定行宽（200ms 无变化才commit）：仅 cowriterWideTreeActive 用，避免侧边栏动画期间目录闪烁 */
+  const [cowriterStableRowWidthPx, setCowriterStableRowWidthPx] = useState(0);
+  const cowriterStableTimerRef = useRef(null);
+  /** 已计入当前 cowriterStableRowWidthPx 测量的抽屉宽（提交稳定宽时同步快照），用于抽屉无关全宽换算 */
+  const bakedConvSidebarWidthRef = useRef(0);
+  /** convSidebarOpenWidthPx 的最新值（供 ResizeObserver 200ms 定时器闭包读取，规避过期 prop） */
+  const convSidebarOpenWidthRef = useRef(0);
+  /**
+   * 抽屉开/合的 0.18s 宽度过渡进行中：true 时 .chat-body / .chat-body-main 的 RO 只刷新 ref，
+   * 不逐帧 setState（否则整块面板在 180ms 内重渲 ~11 次）。过渡结束后量一次最终宽度统一提交。
+   */
+  const convSidebarAnimatingRef = useRef(false);
+  const convSidebarAnimTimerRef = useRef(null);
+  /** 上一帧 convSidebarOpenWidthPx，用于检测「开/合切换」边沿（首挂载/无变化不进入动画窗口） */
+  const prevConvSidebarOpenWidthRef = useRef(convSidebarOpenWidthPx);
+  /** 上一帧 convSidebarOpenWidthPx（仅 cowriterLayoutRowWidthPx memo 用，关方向投影全宽防双跳） */
+  const prevConvSidebarRefForLayout = useRef(convSidebarOpenWidthPx);
 
   const [cowriterChatContentUserPx, setCowriterChatContentUserPx] = useState(() => {
     const s = readCowriterChatContentMaxWidthFromStorage();
@@ -983,6 +1006,37 @@ function ChatConversationPanel({
     chatBodyMainWidthRef.current = chatBodyMainWidthPx;
   }, [chatBodyMainWidthPx]);
 
+  // 抽屉(全部对话侧栏)开合时，把「测量行宽(即时) + 稳定行宽(200ms 防抖) + convSidebarOpenWidthPx 手动扣减」
+  // 三个口径收敛成两条统一派生值，消除三者在不同时刻各自更新导致的多级跳动 / 200ms 处的双减塌缩。
+  convSidebarOpenWidthRef.current = convSidebarOpenWidthPx;
+  /**
+   * 抽屉无关的「窗口内容行宽」：稳定测量行宽 + 该测量里已计入的抽屉占位(baked)。
+   * 抽屉开/合时本值恒定（base 与 baked 同增同减），仅随真实窗口缩放变化。
+   * 用于钳制「存储/显示的文档分栏宽度」，使开合抽屉不再重夹 cowriterPaneWidth（切断反馈级联）。
+   */
+  const cowriterFullRowWidthPx = useMemo(() => {
+    const base = cowriterStableRowWidthPx || chatBodyRowWidthPx;
+    if (base <= 0) return 0;
+    return base + bakedConvSidebarWidthRef.current;
+  }, [cowriterStableRowWidthPx, chatBodyRowWidthPx]);
+  /**
+   * 当前可用行宽（已扣抽屉）= 全宽 - 即时 convSidebarOpenWidthPx。
+   * 抽屉开合「即时一步」变化：full 恒定，仅减即时抽屉宽，无 200ms 滞后、无双减
+   * （baked 抵消了稳定测量里已计入的抽屉）。wide-tree / group padding 用它。
+   */
+  const cowriterLayoutRowWidthPx = useMemo(() => {
+    if (cowriterFullRowWidthPx <= 0) return 0;
+    return Math.max(0, cowriterFullRowWidthPx - convSidebarOpenWidthPx);
+  }, [cowriterFullRowWidthPx, convSidebarOpenWidthPx]);
+
+  // 首测后把稳定宽度同步一次，之后由 ResizeObserver 的 200ms 防抖接管
+  useEffect(() => {
+    if (chatBodyRowWidthPx > 0 && cowriterStableRowWidthPx === 0) {
+      bakedConvSidebarWidthRef.current = convSidebarOpenWidthRef.current;
+      setCowriterStableRowWidthPx(chatBodyRowWidthPx);
+    }
+  }, [chatBodyRowWidthPx, cowriterStableRowWidthPx]);
+
   useEffect(() => {
     cowriterChatContentUserPxRef.current = cowriterChatContentUserPx;
   }, [cowriterChatContentUserPx]);
@@ -1044,19 +1098,21 @@ function ChatConversationPanel({
     if (!isActive) return;
     if (!cowriterLayoutSyncRef.current) return;
     if (cowriterPaneResizingRef.current) return;
-    if (chatBodyRowWidthPx <= 0) return;
+    // 用抽屉无关全宽：存储的文档分栏宽度只随真实窗口缩放重夹，开合抽屉不再触发 setCowriterPaneWidth
+    // → 切断「重夹 pane → cowriterPaneEffectiveWidthPx 变 → chat-main relayout → 二次重算」的级联。
+    if (cowriterFullRowWidthPx <= 0) return;
     if (!cowriterPanePinnedRef.current) {
       setCowriterPaneWidth(
         clampCowriterPaneWidthPx(
           defaultCowriterPaneWidthPx(cowriterChromeTextPreset),
-          chatBodyRowWidthPx,
+          cowriterFullRowWidthPx,
           cowriterChromeTextPreset,
         ),
       );
     } else {
-      setCowriterPaneWidth((w) => clampCowriterPaneWidthPx(w, chatBodyRowWidthPx, cowriterChromeTextPreset));
+      setCowriterPaneWidth((w) => clampCowriterPaneWidthPx(w, cowriterFullRowWidthPx, cowriterChromeTextPreset));
     }
-  }, [chatBodyRowWidthPx, isActive, cowriterChromeTextPreset]);
+  }, [cowriterFullRowWidthPx, isActive, cowriterChromeTextPreset]);
 
   /** 测量 `.chat-body` 行宽 */
   useLayoutEffect(() => {
@@ -1074,11 +1130,24 @@ function ChatConversationPanel({
       // 忽略 0/非正读数：面板切到非激活态时会被报成 0，若写回会让 cowriterWideTreeActive 翻成 false、
       // 目录侧栏消失，切回再测出宽度又出现 → 布局闪。保留上次有效宽度，激活时 useLayoutEffect 再校正。
       if (typeof cr === "number" && Number.isFinite(cr) && cr > 0) {
-        setChatBodyRowWidthPx(Math.round(cr));
+        const w = Math.round(cr);
+        if (convSidebarAnimatingRef.current) {
+          // 抽屉过渡中：仅刷新 live ref，不逐帧 setState（窗口结束后统一量测提交）
+          chatBodyRowWidthRef.current = w;
+        } else {
+          setChatBodyRowWidthPx(w);
+        }
+        if (cowriterStableTimerRef.current) clearTimeout(cowriterStableTimerRef.current);
+        cowriterStableTimerRef.current = setTimeout(() => {
+          // 与稳定宽同刻快照当前抽屉宽：稳定测量(cr)已含抽屉 push，baked 记录之，
+          // 使 cowriterFullRowWidthPx(=cr+baked) 跨这次提交恒定 → 200ms 边界不跳、不双减。
+          bakedConvSidebarWidthRef.current = convSidebarOpenWidthRef.current;
+          setCowriterStableRowWidthPx(Math.round(cr));
+        }, 200);
       }
     });
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => { ro.disconnect(); if (cowriterStableTimerRef.current) clearTimeout(cowriterStableTimerRef.current); };
   }, [panelId, isActive]);
 
   useLayoutEffect(() => {
@@ -1095,12 +1164,52 @@ function ChatConversationPanel({
       const cr = entries[0]?.contentRect?.width;
       // 同上：忽略非激活态的 0 读数，避免列宽归零引发 cowriter 布局闪烁
       if (typeof cr === "number" && Number.isFinite(cr) && cr > 0) {
-        setChatBodyMainWidthPx(Math.round(cr));
+        const w = Math.round(cr);
+        if (convSidebarAnimatingRef.current) {
+          // 抽屉过渡中：仅刷新 live ref，不逐帧 setState（窗口结束后统一量测提交）
+          chatBodyMainWidthRef.current = w;
+        } else {
+          setChatBodyMainWidthPx(w);
+        }
       }
     });
     ro.observe(el);
     return () => ro.disconnect();
   }, [panelId, isActive]);
+
+  /**
+   * 抽屉(全部对话侧栏)开/合边沿 → 开启 0.18s 宽度过渡的「动画窗口」：期间两个 RO 不逐帧 setState
+   * （切断 chatBodyRowWidthPx / chatBodyMainWidthPx → cowriter 派生值的逐帧重渲），
+   * 过渡结束后量一次 .chat-body / .chat-body-main 的最终宽度，各提交一次，恢复正常追踪。
+   */
+  useEffect(() => {
+    const prev = prevConvSidebarOpenWidthRef.current;
+    prevConvSidebarOpenWidthRef.current = convSidebarOpenWidthPx;
+    if (prev === convSidebarOpenWidthPx) return; // 首挂载 / 无开合变化：不进入动画窗口
+    convSidebarAnimatingRef.current = true;
+    if (convSidebarAnimTimerRef.current) clearTimeout(convSidebarAnimTimerRef.current);
+    convSidebarAnimTimerRef.current = setTimeout(() => {
+      convSidebarAnimatingRef.current = false;
+      convSidebarAnimTimerRef.current = null;
+      // 过渡落定：直接量 DOM 最终宽度（比依赖最后一帧 RO 暂存更稳），仅提交有效值
+      const bodyEl = chatBodyRef.current;
+      if (bodyEl) {
+        const w = Math.round(bodyEl.getBoundingClientRect().width);
+        if (w > 0) setChatBodyRowWidthPx(w);
+      }
+      const mainEl = chatBodyMainRef.current;
+      if (mainEl) {
+        const w = Math.round(mainEl.getBoundingClientRect().width);
+        if (w > 0) setChatBodyMainWidthPx(w);
+      }
+    }, COWRITER_CONV_SIDEBAR_ANIM_MS);
+    return () => {
+      if (convSidebarAnimTimerRef.current) {
+        clearTimeout(convSidebarAnimTimerRef.current);
+        convSidebarAnimTimerRef.current = null;
+      }
+    };
+  }, [convSidebarOpenWidthPx]);
 
   useEffect(() => {
     if (!cowriterPaneResizing) return;
@@ -3573,9 +3682,9 @@ function ChatConversationPanel({
 
   const cowriterPaneEffectiveWidthPx = useMemo(() => {
     if (!cowriterLayoutActive) return cowriterPaneWidth;
-    const row = chatBodyRowWidthPx;
-    return effectiveCowriterPaneWidthPx(cowriterPaneWidth, row, cowriterChromeTextPreset);
-  }, [cowriterLayoutActive, cowriterPaneWidth, chatBodyRowWidthPx, cowriterChromeTextPreset]);
+    // 抽屉无关全宽：文档分栏的显示宽度与「存储宽度的钳制口径」一致，开合抽屉时不视觉跳动。
+    return effectiveCowriterPaneWidthPx(cowriterPaneWidth, cowriterFullRowWidthPx, cowriterChromeTextPreset);
+  }, [cowriterLayoutActive, cowriterPaneWidth, cowriterFullRowWidthPx, cowriterChromeTextPreset]);
 
   const effectiveCowriterChatContentMaxPx = useMemo(() => {
     if (!cowriterLayoutActive) {
@@ -3626,14 +3735,15 @@ function ChatConversationPanel({
    */
   const cowriterWideTreeActive = useMemo(() => {
     if (!cowriterLayoutActive) return false;
+    const rowW = cowriterFullRowWidthPx;
     const CHAT_MAIN_MAX_W = cowriterChatMainLayoutOuterPx;
     const DOC_SHELL_MARGIN_H = 40;
     const TREE_OCCUPY_W = cowriterExternalTreeWidth + 12;
     const SAFE_PADDING = 40;
     const totalNeeded =
       TREE_OCCUPY_W + cowriterPaneEffectiveWidthPx + DOC_SHELL_MARGIN_H + CHAT_MAIN_MAX_W + SAFE_PADDING;
-    return chatBodyRowWidthPx >= totalNeeded;
-  }, [cowriterLayoutActive, cowriterPaneEffectiveWidthPx, chatBodyRowWidthPx, cowriterExternalTreeWidth, cowriterChatMainLayoutOuterPx]);
+    return rowW >= totalNeeded;
+  }, [cowriterLayoutActive, cowriterPaneEffectiveWidthPx, cowriterFullRowWidthPx, cowriterExternalTreeWidth, cowriterChatMainLayoutOuterPx]);
 
   const cowriterGroupPaddingLeft = useMemo(() => {
     if (!cowriterLayoutActive) return 0;
@@ -3641,7 +3751,7 @@ function ChatConversationPanel({
     const DOC_SHELL_MARGIN_H = 40;
     const TREE_OCCUPY_W = cowriterWideTreeActive ? cowriterExternalTreeWidth + 12 : 0;
     const groupW = TREE_OCCUPY_W + cowriterPaneEffectiveWidthPx + DOC_SHELL_MARGIN_H + CHAT_MAIN_MAX_W;
-    const freeSpace = chatBodyRowWidthPx - groupW;
+    const freeSpace = cowriterLayoutRowWidthPx - groupW;
     if (freeSpace <= 0) return 0;
     const maxDiff = COWRITER_EXTERNAL_TREE_OFFSET_MAX_DIFF_PX;
     if (maxDiff === 0) {
@@ -3653,13 +3763,14 @@ function ChatConversationPanel({
     } else {
       return (freeSpace - maxDiff) / 2;
     }
-  }, [cowriterLayoutActive, cowriterWideTreeActive, cowriterExternalTreeWidth, cowriterPaneEffectiveWidthPx, chatBodyRowWidthPx, cowriterChatMainLayoutOuterPx]);
+  }, [cowriterLayoutActive, cowriterWideTreeActive, cowriterExternalTreeWidth, cowriterPaneEffectiveWidthPx, cowriterLayoutRowWidthPx, cowriterChatMainLayoutOuterPx]);
 
   useEffect(() => {
     if (!cowriterVisible) return;
-    if (chatBodyRowWidthPx <= 0) return;
-    setCowriterPaneWidth((w) => clampCowriterPaneWidthPx(w, chatBodyRowWidthPx, cowriterChromeTextPreset));
-  }, [cowriterChromeTextPreset, cowriterVisible, chatBodyRowWidthPx]);
+    if (cowriterFullRowWidthPx <= 0) return;
+    // 抽屉无关全宽：避免开合抽屉时随稳定宽变化重夹存储宽度（与 effect@chatBodyRowWidth 同口径）
+    setCowriterPaneWidth((w) => clampCowriterPaneWidthPx(w, cowriterFullRowWidthPx, cowriterChromeTextPreset));
+  }, [cowriterChromeTextPreset, cowriterVisible, cowriterFullRowWidthPx]);
 
   useLayoutEffect(() => {
     if (!onActivePanelCowriterChange || !isActive) return;

@@ -14,6 +14,7 @@ import WelcomeDialog from "./components/WelcomeDialog.jsx";
 import EncryptionReloginOverlay from "./components/EncryptionReloginOverlay.jsx";
 import SettingsTab from "./components/SettingsTab.jsx";
 import ChatTab from "./components/ChatTab.jsx";
+import ProjectsTab from "./components/ProjectsTab.jsx";
 import { runInboxStreamLoop } from "./lib/streamInbox.js";
 import "./app.css";
 import "./flops-chat-ui/chat-ui.css";
@@ -208,6 +209,17 @@ function App() {
     },
     [activeTab],
   );
+
+  /**
+   * 从 Projects tab 的「基本信息 → 关联对话」跳回 Chat 并打开该对话。
+   * 对话↔项目关联机制尚未落地，目前由 ProjectsTab 占位调用；接口先就位。
+   * openOrSelectConversation 为组件内函数声明（已 hoist），可安全在此引用。
+   */
+  const handleOpenConversationFromProject = useCallback((id, seed) => {
+    if (!id) return;
+    selectMainTab("chat");
+    openOrSelectConversation(id, seed);
+  }, [selectMainTab]);
 
   /** 展开更新说明的版本号，null 表示都折叠 */
   const [expandedChangelogVersion, setExpandedChangelogVersion] = useState(null);
@@ -1971,6 +1983,21 @@ function App() {
               </button>
               <button
                 type="button"
+                onClick={() => selectMainTab("projects")}
+                className={`tab-button${activeTab === "projects" ? " is-active" : ""}`}
+              >
+                Projects
+              </button>
+              <button
+                type="button"
+                disabled
+                title="即将推出"
+                className="tab-button is-disabled"
+              >
+                Docs
+              </button>
+              <button
+                type="button"
                 onClick={() => selectMainTab("settings")}
                 className={`tab-button${activeTab === "settings" ? " is-active" : ""}`}
               >
@@ -2047,6 +2074,14 @@ function App() {
               welcomeSlotInstance={welcomeSlotInstance}
               bootRestoring={bootRestoring}
               onWelcomeConversationCreated={handleWelcomeConversationCreated}
+            />
+          ) : null}
+
+          {session ? (
+            <ProjectsTab
+              hidden={activeTab !== "projects"}
+              session={session}
+              onOpenConversation={handleOpenConversationFromProject}
             />
           ) : null}
 

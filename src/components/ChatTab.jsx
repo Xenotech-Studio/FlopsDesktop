@@ -1,6 +1,7 @@
 import React, { useCallback, useRef, useState } from "react";
 import { formatAgentDisplayLabel } from "../utils/agentDisplay.js";
 import ChatConversationPanel from "./ChatConversationPanel.jsx";
+import ConversationSidebar from "./ConversationSidebar.jsx";
 import ConversationHeaderMenu from "./ConversationHeaderMenu.jsx";
 import ConversationDiagModal from "./ConversationDiagModal.jsx";
 import { BranchConfirmModal } from "../flops-chat-ui/index.js";
@@ -81,6 +82,16 @@ export default function ChatTab({
     setRefreshNonce((m) => ({ ...m, [id]: (m[id] || 0) + 1 }));
   }, [conversationId]);
   const [branchForking, setBranchForking] = useState(false);
+
+  /* 侧边栏回调用 useCallback 稳定引用：否则每次 ChatTab 重渲染（如流式 token）都会
+     生成新函数，使 memo 化的 ConversationSidebar 失效、连带其所有行重渲染。 */
+  const handleSidebarRename = useCallback((id) => {
+    const cur = String(conversationList.find((c) => c.id === id)?.title || '').trim();
+    setRenameTarget({ id, title: cur });
+  }, [conversationList]);
+  const handleSidebarClose = useCallback(() => {
+    setHistoryDropdownOpen(false);
+  }, [setHistoryDropdownOpen]);
 
   /** 顶部 tab 拖拽排序（原生 HTML5 DnD，与 SettingsTab Agent 排序同款）。 */
   const tabDragIdRef = useRef(null);
@@ -185,9 +196,10 @@ export default function ChatTab({
       ? conversationList.find((c) => c.id === conversationInfoModalId) || null
       : null;
 
-  /* B1：历史/对话信息以 overlay 形式叠在 chat-tab-layout 之上，避免卸载下面的 ChatConversationPanel
-     （否则欢迎面板的草稿、各 panel 的本地 UI state 会在 overlay 开关之间被丢弃）。 */
-  const overlayActive = Boolean(historyDropdownOpen || conversationInfoSummary);
+  /* 「全部对话」改为左侧抽屉侧边栏（见 ConversationSidebar），不再走 overlay。
+     overlay 现仅服务「对话信息」摘要面板：以 overlay 形式叠在 chat-tab-layout 之上，
+     避免卸载下面的 ChatConversationPanel（否则欢迎面板草稿、各 panel 本地 UI state 会丢）。 */
+  const overlayActive = Boolean(conversationInfoSummary);
 
   /* B1：欢迎槽位渲染条件：要么欢迎面板已适配 cid（panelId 是 cid），要么 conversationList 为空（panelId 仍为 ""）。
      bootRestoring 期间（启动恢复已打开对话中）先不渲染欢迎槽位，避免闪现欢迎页 + 起头入场动画。 */
@@ -208,13 +220,68 @@ export default function ChatTab({
       className={`chat-tab-layout${activePanelCowriterLayout ? " chat-tab-layout--cowriter" : ""}${overlayActive ? " chat-tab-layout--overlay-active" : ""}`}
       style={hidden ? { display: "none" } : undefined}
     >
+      <div className="chat-tab-body">
+      <ConversationSidebar
+        open={historyDropdownOpen}
+        rootRef={historyDropdownRef}
+        session={session}
+        historyList={historyList}
+        conversationList={conversationList}
+        conversationId={conversationId}
+        onOpenConversation={openOrSelectConversation}
+        onDeleteConversation={handleDeleteConversation}
+        onRenameConversation={handleSidebarRename}
+        onClose={handleSidebarClose}
+      />
+      <div className="chat-tab-main">
       {conversationList.length > 0 ? (
       <div
         className="conversation-bar"
-        ref={overlayActive ? null : historyDropdownRef}
         inert={overlayActive || undefined}
         aria-hidden={overlayActive || undefined}
       >
+        <div className="conversation-bar-actions conversation-bar-actions--left">
+          <button
+            type="button"
+            className={`conversation-icon-btn${historyDropdownOpen ? " is-active" : ""}`}
+            /* mousedown 阻断冒泡：规避 index.js document 监听「点 sidebar 外即收起」与本次 toggle 的竞态 */
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={() => setHistoryDropdownOpen((v) => !v)}
+            title="全部对话"
+            aria-label="全部对话"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M8 6h13" />
+              <path d="M8 12h13" />
+              <path d="M8 18h13" />
+              <path d="M3 6h.01" />
+              <path d="M3 12h.01" />
+              <path d="M3 18h.01" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className="conversation-icon-btn"
+            onClick={() => {
+              // 新对话始终加密；本机无 K_user 直接报错引导重登
+              const hasKUser = (() => {
+                try { return Boolean(window.localStorage?.getItem('flowuser_kUser')); } catch { return false; }
+              })();
+              if (!hasKUser) {
+                window.alert('本机暂未持有加密主密钥（K_user），请重新登录以解锁新建对话能力。');
+                return;
+              }
+              handleStartConversation({ encrypted: true });
+            }}
+            title="新建对话（端到端加密）"
+            aria-label="新建对话"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <line x1="12" y1="5" x2="12" y2="19" />
+              <line x1="5" y1="12" x2="19" y2="12" />
+            </svg>
+          </button>
+        </div>
         <div className="conversation-tabs-wrap">
           <div className="conversation-tabs">
             {conversationList.map((c) => {
@@ -322,44 +389,6 @@ export default function ChatTab({
           </div>
         ) : null}
         <div className="conversation-bar-actions">
-          <button
-            type="button"
-            className="conversation-icon-btn"
-            onClick={() => {
-              // 新对话始终加密；本机无 K_user 直接报错引导重登
-              const hasKUser = (() => {
-                try { return Boolean(window.localStorage?.getItem('flowuser_kUser')); } catch { return false; }
-              })();
-              if (!hasKUser) {
-                window.alert('本机暂未持有加密主密钥（K_user），请重新登录以解锁新建对话能力。');
-                return;
-              }
-              handleStartConversation({ encrypted: true });
-            }}
-            title="新建对话（端到端加密）"
-            aria-label="新建对话"
-          >
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <line x1="12" y1="5" x2="12" y2="19" />
-              <line x1="5" y1="12" x2="19" y2="12" />
-            </svg>
-          </button>
-          <button
-            type="button"
-            className="conversation-icon-btn"
-            onClick={() => setHistoryDropdownOpen(true)}
-            title="历史对话"
-            aria-label="历史对话"
-          >
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M8 6h13" />
-              <path d="M8 12h13" />
-              <path d="M8 18h13" />
-              <path d="M3 6h.01" />
-              <path d="M3 12h.01" />
-              <path d="M3 18h.01" />
-            </svg>
-          </button>
           {activeConversation ? (
             <ConversationHeaderMenu
               conversation={activeConversation}
@@ -427,6 +456,10 @@ export default function ChatTab({
               welcomeFocusTick={welcomeComposerFocusTick}
               welcomeEntranceSkipToken={welcomeEntranceSkipToken}
               welcomeHistoryDropdownOpen={historyDropdownOpen}
+              /* 仅激活面板（唯一可见者）需随侧边栏抢占 296px 重算 wide-tree；
+                 非激活面板恒传 0，使其 cowriterWideTreeActive useMemo 在侧边栏开合时不重算、
+                 不触发外置树列 mount/unmount——根治"一开侧边栏所有面板齐重算 layout"。 */
+              convSidebarOpenWidthPx={welcomeSlotIsActive && historyDropdownOpen ? 296 : 0}
               onConversationCreated={onWelcomeConversationCreated}
             />
           </div>
@@ -476,75 +509,18 @@ export default function ChatTab({
                 usageCurrencyDisplay={usageCurrencyDisplay}
                 modelThinkingStrengths={modelThinkingStrengths}
                 hideShortThinking={hideShortThinking}
+                /* 仅激活面板需随侧边栏宽度重算 wide-tree；非激活面板恒 0 → 侧边栏开合不连锁重算 */
+                convSidebarOpenWidthPx={isActive && historyDropdownOpen ? 296 : 0}
               />
             </div>
           );
         })}
       </div>
+      </div>
+      </div>
       {overlayActive ? (
         <div className="chat-tab-overlay">
-          {historyDropdownOpen ? (
-            <div className="conversation-history-view" ref={historyDropdownRef}>
-              <div className="conversation-history-view-inner">
-                <div className="conversation-history-head">
-                  <h2 className="conversation-history-panel-title">历史对话</h2>
-                </div>
-                {historyList.length === 0 ? (
-                  <div className="conversation-history-empty">暂无历史对话</div>
-                ) : (
-                  <div className="conversation-history-list">
-                    {historyList.map((c) => (
-                      <div
-                        key={c.id}
-                        className={`conversation-history-row${conversationId === c.id ? " is-active" : ""}${(conversationList.some((x) => x.id === c.id) || persistedOpenConversations.some((x) => x.id === c.id)) ? " is-open" : ""}`}
-                      >
-                        <button
-                          type="button"
-                          className="conversation-history-item"
-                          onClick={() =>
-                            openOrSelectConversation(c.id, { title: c.title, updated_at: c.updated_at })
-                          }
-                        >
-                          <span className="conversation-history-title">{c.title}</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="conversation-history-delete"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleDeleteConversation(c.id);
-                          }}
-                          title="删除对话（不可恢复）"
-                          aria-label="删除此对话"
-                        >
-                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                            <polyline points="3 6 5 6 21 6" />
-                            <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-                            <line x1="10" y1="11" x2="10" y2="17" />
-                            <line x1="14" y1="11" x2="14" y2="17" />
-                          </svg>
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-                <div className="conversation-history-footer">
-                  <button
-                    type="button"
-                    className="conversation-history-close"
-                    onClick={() => setHistoryDropdownOpen(false)}
-                    title="关闭"
-                    aria-label="关闭"
-                  >
-                    <svg className="conversation-history-close-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                      <line x1="18" y1="6" x2="6" y2="18" />
-                      <line x1="6" y1="6" x2="18" y2="18" />
-                    </svg>
-                  </button>
-                </div>
-              </div>
-            </div>
-          ) : conversationInfoSummary ? (
+          {conversationInfoSummary ? (
             <div className="conversation-history-view">
               <div className="conversation-history-view-inner">
                 <div className="conversation-history-head">

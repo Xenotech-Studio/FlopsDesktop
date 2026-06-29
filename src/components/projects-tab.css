@@ -1,0 +1,594 @@
+/* 「Projects」Tab —— 左侧项目列表 + 右侧项目工作区（Chat / 任务规划 / 基本信息 sub-tab）。
+   右侧工作区一比一对齐 FlopsWeb 的 FlowtaskProjectDetailPage：居中 sub-tab header +
+   --ft-header-height 留白避让的滚动 body。全程走 --color-* 设计 token（Desktop 在
+   theme-desktop.css 里把 --color-* 映射成 dark 主题感知值，浅色用 app.css :root 默认）。 */
+
+.projects-tab {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+}
+.projects-tab[hidden] {
+    display: none;
+}
+
+.projects-tab-layout {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: row;
+}
+
+/* ── 左侧项目列表 ── */
+.projects-tab-projects {
+    width: 248px;
+    flex: 0 0 248px;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    border-right: 1px solid var(--color-border);
+    background: var(--color-bg);
+    overflow: hidden;
+    transition: width 0.18s ease, flex-basis 0.18s ease;
+}
+.projects-tab-layout.is-list-collapsed .projects-tab-projects {
+    width: 0;
+    flex-basis: 0;
+    border-right: none;
+}
+
+.projects-tab-projects-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 12px 12px 8px;
+    flex: 0 0 auto;
+}
+.projects-tab-projects-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--color-text-strong);
+    white-space: nowrap;
+}
+.projects-tab-projects-title svg {
+    color: var(--color-text-muted);
+}
+
+.projects-tab-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--color-text-muted);
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease;
+}
+.projects-tab-icon-btn:hover:not(:disabled) {
+    background: var(--color-bg-muted);
+    color: var(--color-text);
+}
+.projects-tab-icon-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
+}
+.projects-tab-icon-btn .is-spinning {
+    animation: projects-tab-spin 0.9s linear infinite;
+}
+@keyframes projects-tab-spin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+.projects-tab-projects-error {
+    margin: 0 12px 8px;
+    padding: 8px 10px;
+    border-radius: 7px;
+    background: rgba(220, 80, 80, 0.12);
+    color: #f08a8a;
+    font-size: 12px;
+}
+
+.projects-tab-projects-list {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 4px 8px 12px;
+}
+.projects-tab-projects-list ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+.projects-tab-projects-empty {
+    margin: 12px;
+    color: var(--color-text-muted);
+    font-size: 13px;
+    line-height: 1.5;
+}
+
+.projects-tab-project-item {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--color-text);
+    font-size: 13px;
+    text-align: left;
+    cursor: pointer;
+    transition: background 0.12s ease, border-color 0.12s ease;
+}
+.projects-tab-project-item:hover {
+    background: var(--color-bg-muted);
+    border-color: var(--color-border-strong);
+}
+.projects-tab-project-item.is-active {
+    background: var(--color-bg-muted);
+    border-color: var(--color-border-strong);
+    color: var(--color-text-strong);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+.projects-tab-project-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
+}
+.projects-tab-project-badge {
+    flex: 0 0 auto;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--color-text-muted);
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: var(--color-bg-muted);
+    border: 1px solid var(--color-border);
+}
+
+/* ── 右侧工作区外壳 ── */
+.projects-tab-workspace {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--color-bg);
+}
+
+.projects-tab-workspace-empty {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    color: var(--color-text-muted);
+    font-size: 14px;
+}
+
+/* ── 项目详情：居中 header + 滚动 body（对齐 Web FlowtaskProjectDetailPage） ── */
+.projects-tab-detail {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--color-bg);
+    /* header(tab bar) 估算高度，仅作首帧 fallback：组件挂载后 ResizeObserver 用
+       header.offsetHeight 像素精确回填此变量，消除估算 δ。 */
+    --ft-header-height: calc(20px + 38px + 16px);
+}
+
+/* header 始终绝对悬挂在根容器顶部、内容居中；body 用 --ft-header-height 留白避让。
+   默认实色背景（Chat / 基本信息 等普通 panel 下不透画布）；graph 沉浸式改透明。 */
+.projects-tab-detail-header {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 5;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    padding: 20px 16px 16px;
+    background: var(--color-bg);
+}
+.projects-tab-detail--graph-immersive .projects-tab-detail-header {
+    background: transparent;
+}
+
+/* 折叠项目列表按钮：绝对定位在 header 左侧，使 sub-tab 始终居中 */
+.projects-tab-detail-collapse {
+    position: absolute;
+    left: 16px;
+    top: 50%;
+    transform: translateY(-50%);
+}
+
+.projects-tab-detail-tabs {
+    display: flex;
+    justify-content: center;
+    width: 100%;
+}
+.projects-tab-detail-tabs-inner {
+    display: flex;
+    align-items: stretch;
+    width: min(100%, 320px);
+    padding: 3px;
+    border-radius: 10px;
+    background: var(--color-bg-muted);
+    border: 1px solid var(--color-border);
+    gap: 2px;
+}
+.projects-tab-detail-tab {
+    flex: 1 1 0;
+    min-width: 0;
+    margin: 0;
+    padding: 7px 12px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    font-size: 13px;
+    font-weight: 500;
+    text-align: center;
+    color: var(--color-text-muted);
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
+}
+.projects-tab-detail-tab:hover {
+    color: var(--color-text);
+}
+.projects-tab-detail-tab.is-active {
+    background: var(--color-bg);
+    color: var(--color-text-strong);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+/* body：滚动容器，填满整个根容器（含 header 背后）；顶部仅留 header 高度避让。 */
+.projects-tab-detail-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    position: relative;
+    padding: var(--ft-header-height) 18px 28px;
+}
+/* graph 沉浸式：body 去内边距 + overflow visible，让 graph panel 满屏 full-bleed。 */
+.projects-tab-detail--graph-immersive .projects-tab-detail-body {
+    padding: 0;
+    overflow: visible;
+}
+
+.projects-tab-detail-panel {
+    min-height: 0;
+}
+.projects-tab-detail-panel[hidden] {
+    display: none;
+}
+
+/* 任务规划 panel：absolute 铺满整个根容器（含 header 背后），圆点网格满屏 full-bleed。 */
+.projects-tab-detail-panel--graph {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--color-bg);
+}
+
+/* 任务图 host：core 组件挂在 .ftc-root 子树，主题变量由 core/theme.css 提供 */
+.projects-tab-graph-root {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: row;
+    width: 100%;
+}
+.projects-tab-graph-canvas {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    transition: opacity 0.2s ease;
+}
+
+/* ── 通用：版心 section / 标题徽标 ── */
+.projects-tab-section {
+    max-width: 768px;
+    width: 100%;
+    margin: 0 auto;
+}
+.projects-tab-section--panel {
+    margin-bottom: 0;
+}
+.projects-tab-title-block {
+    min-width: 0;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 8px;
+}
+.projects-tab-badge {
+    flex-shrink: 0;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    letter-spacing: 0.02em;
+}
+.projects-tab-badge--muted {
+    background: var(--color-bg-muted);
+    color: var(--color-text-muted);
+    border: 1px solid var(--color-border);
+}
+
+/* ── 基本信息 sub-tab ── */
+.projects-tab-dl {
+    margin: 0;
+    display: grid;
+    grid-template-columns: 120px 1fr;
+    gap: 8px 16px;
+    font-size: 14px;
+}
+.projects-tab-dl dt {
+    margin: 0;
+    color: var(--color-text-muted);
+    font-weight: 500;
+}
+.projects-tab-dl dd {
+    margin: 0;
+    color: var(--color-text);
+    min-width: 0;
+    word-break: break-word;
+}
+.projects-tab-mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
+}
+.projects-tab-empty {
+    margin: 0;
+    font-size: 14px;
+    color: var(--color-text-muted);
+    line-height: 1.55;
+}
+
+/* ── Chat sub-tab：项目标题行 + 粘性工具栏 + 文件夹胶囊 + 对话列表 ── */
+.projects-tab-conv-inner {
+    max-width: 768px;
+    width: 100%;
+    margin-left: auto;
+    margin-right: auto;
+    box-sizing: border-box;
+    min-width: 0;
+}
+
+.projects-tab-conv-page-head {
+    /* 标题上方留白；随内容自然滚走（滚到 header 背后被实色遮住） */
+    padding-top: 4px;
+    margin-bottom: 14px;
+}
+.projects-tab-conv-title-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    min-width: 0;
+}
+.projects-tab-conv-page-icon {
+    flex-shrink: 0;
+    margin-top: 2px;
+    color: var(--color-text-muted);
+}
+.projects-tab-conv-page-title {
+    margin: 0;
+    font-size: 1.25rem;
+    font-weight: 600;
+    color: var(--color-text-strong);
+    line-height: 1.35;
+}
+
+/* 搜索/新建那一行 + 文件夹胶囊合成一块 sticky：滚到 header 底边时吸住。
+   top:0 —— body 的 padding-top 已收成 --ft-header-height（避让 header），content-box
+   上沿 = header 底边。flow-root 建 BFC 收子 margin，z-index 低于 header(5)。 */
+.projects-tab-conv-sticky {
+    position: sticky;
+    top: 0;
+    z-index: 3;
+    display: flow-root;
+    background: var(--color-bg);
+}
+
+.projects-tab-conv-toolbar {
+    display: flex;
+    align-items: stretch;
+    gap: 10px;
+    margin-bottom: 18px;
+    min-width: 0;
+}
+.projects-tab-conv-search {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 12px;
+    border: 1px solid var(--color-border);
+    border-radius: 10px;
+    background: var(--color-bg-muted);
+    box-sizing: border-box;
+}
+.projects-tab-conv-search:focus-within {
+    border-color: var(--color-border-strong);
+}
+.projects-tab-conv-search-icon {
+    flex-shrink: 0;
+    color: var(--color-text-muted);
+}
+.projects-tab-conv-search-input {
+    flex: 1;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: none;
+    background: transparent;
+    font: inherit;
+    font-size: 14px;
+    color: var(--color-text);
+    outline: none;
+    min-height: 0;
+}
+.projects-tab-conv-search-input::placeholder {
+    color: var(--color-text-muted);
+}
+
+.projects-tab-conv-toolbar-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 12px;
+    flex-shrink: 0;
+    border: 1px solid var(--color-border);
+    border-radius: 10px;
+    background: var(--color-bg);
+    font-size: 13px;
+    color: var(--color-text);
+    cursor: pointer;
+    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.projects-tab-conv-toolbar-btn:hover {
+    background: var(--color-bg-muted);
+    border-color: var(--color-border-strong);
+    color: var(--color-text-strong);
+}
+
+/* 子文件夹胶囊 Tab（仅本项目存在子文件夹时显示） */
+.projects-tab-folder-tabs {
+    margin-bottom: 10px;
+    min-width: 0;
+}
+.projects-tab-folder-tabs-inner {
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 6px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 6px 2px 8px;
+    margin: 0 -2px;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: auto;
+}
+.projects-tab-folder-tab {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: min(220px, 55vw);
+    padding: 6px 12px;
+    border: 1px solid var(--color-border);
+    border-radius: 999px;
+    background: var(--color-bg-muted);
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--color-text-muted);
+    cursor: pointer;
+    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
+}
+.projects-tab-folder-tab:hover {
+    color: var(--color-text);
+    border-color: var(--color-border-strong);
+}
+.projects-tab-folder-tab.is-active {
+    background: var(--color-bg);
+    color: var(--color-text-strong);
+    border-color: var(--color-border-strong);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+.projects-tab-folder-tab-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.projects-tab-folder-tab-count {
+    flex-shrink: 0;
+    font-size: 11px;
+    font-weight: 400;
+    font-variant-numeric: tabular-nums;
+    color: var(--color-text-muted);
+}
+.projects-tab-folder-panel {
+    min-width: 0;
+}
+.projects-tab-folder-empty {
+    margin: 0;
+    padding: 6px 12px;
+    font-size: 13px;
+    color: var(--color-text-muted);
+    border: 1px dashed var(--color-border);
+    border-radius: 8px;
+    background: var(--color-bg-muted);
+}
+
+/* 对话条目 */
+.projects-tab-conv-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+.projects-tab-conv-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    padding: 10px 12px;
+    border: 1px solid var(--color-border);
+    border-radius: 8px;
+    background: var(--color-bg);
+    cursor: pointer;
+    text-align: left;
+    font-size: 14px;
+    color: var(--color-text);
+    transition: background 0.12s ease, border-color 0.12s ease;
+}
+.projects-tab-conv-item:hover {
+    background: var(--color-bg-muted);
+    border-color: var(--color-border-strong);
+}
+.projects-tab-conv-icon {
+    flex-shrink: 0;
+    color: var(--color-text-muted);
+}
+.projects-tab-conv-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
+}
+.projects-tab-conv-time {
+    flex-shrink: 0;
+    font-size: 12px;
+    color: var(--color-text-muted);
+}

@@ -237,21 +237,42 @@ html.electron-macos-inset-titlebar .app-content.app-content--prelogin {
   background: #ffffff;
 }
 
+/* 顶栏下方的横向主体：左侧「全部对话」抽屉侧边栏 + 右侧多会话栈。 */
+.chat-tab-body {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: row;
+}
+
+/* 侧边栏右侧的整列内容：顶部对话 tab 行 + 下方多会话栈。
+   侧边栏展开时把这一整列（含 .conversation-bar）一起右推。 */
+.chat-tab-main {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 /* 多会话叠放：仅当前 tab 可见，其余 Panel 仍挂载 */
 .chat-panels-stack {
   position: relative;
   flex: 1;
   min-height: 0;
+  min-width: 0;
   display: flex;
   flex-direction: column;
+  /* 收紧与上方 .conversation-bar 之间的空隙：正文略上移 8px 藏到顶栏下（顶栏 z-index 更高） */
+  margin-top: -8px;
 }
 
 /* Chat 页主栈左右贴窗口缘（.app-content 已无水平 padding，无需负 margin 拉宽） */
-.chat-tab-layout > .chat-panels-stack {
+.chat-tab-main > .chat-panels-stack {
   margin-left: 0;
   margin-right: 0;
-  /* 收紧与上方 .conversation-bar 之间的空隙（flex gap 仍在，此项抵消一部分） */
-  margin-top: -8px;
   width: 100%;
   max-width: none;
 }
@@ -388,6 +409,13 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   color: #171717;
   background: #ffffff;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+/* Docs 占位：暂未实现，禁用态降透明度 */
+.tab-button:disabled,
+.tab-button.is-disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 
 .status-row {
@@ -2230,7 +2258,7 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 4px;
   box-sizing: border-box;
   padding-inline-start: var(--conversation-bar-pad-inline-start, calc(14px + 9px));
   padding-inline-end: var(--conversation-bar-pad-inline-end, calc(10px + 9px));
@@ -2252,7 +2280,6 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   align-items: center;
   overflow-x: auto;
   overflow-y: hidden;
-  padding-bottom: 2px;
   scrollbar-width: none;
   -webkit-overflow-scrolling: touch;
 }
@@ -2486,6 +2513,10 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   gap: 4px;
   flex-shrink: 0;
   position: relative;
+}
+
+.conversation-bar-actions--left {
+  margin-right: 0;
 }
 
 .conversation-icon-btn {

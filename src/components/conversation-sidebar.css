@@ -1,0 +1,352 @@
+/* Chat 页左侧「全部对话」抽屉侧边栏。
+   作为 .chat-tab-body（flex row）的首个子节点参与布局：关闭时宽度收成 0（不占位、不可交互），
+   打开时展开到 ~300px 并显示边框。全程 --color-* 设计 token，与 ProjectsTab 风格一致。 */
+
+/* 性能关键：不要动画 width。push 式布局里逐帧改 width 会让右侧 .chat-tab-main
+   每帧 relayout + 整块重绘聊天正文（0.18s 内 ~11 次整页重排），这是卡顿根因，
+   contain/will-change 都挡不住——它们隔离的是「内部变化往外漏」，而这里是「外部尺寸往内灌」。
+   改法：width 作为「空间预留」瞬时切换（每次开/关只 reflow 1 次），抽屉滑动交给
+   .conv-sidebar-inner 的 transform（GPU 合成层，动画期间 chat 区零 layout）。
+   开 / 关用 transition-delay 的差异错开 width 切换时机，纯 CSS、无需 JS 协调：
+     · 开：width 立即就位（delay 0）→ 让出空隙，inner 滑入填补；
+     · 关：inner 先滑出（0.18s），width 延迟 0.18s 再塌缩，避免内容提前回弹。 */
+.conv-sidebar {
+    flex: 0 0 0;
+    width: 0;
+    min-height: 0;
+    align-self: stretch;
+    overflow: hidden;
+    background: var(--color-bg);
+    /* 关：duration 0 → 宽度瞬时切换（不逐帧 relayout chat 区），delay 0.18s → 等 inner 滑出后再塌缩 */
+    transition: width 0s linear 0.18s, flex-basis 0s linear 0.18s;
+    contain: layout paint;
+}
+.conv-sidebar.is-open {
+    flex: 0 0 296px;
+    width: 296px;
+    /* 开：宽度立即就位（delay 0）让出空隙，inner 随即滑入填补 */
+    transition: width 0s linear 0s, flex-basis 0s linear 0s;
+}
+
+.conv-sidebar-inner {
+    width: 296px;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    /* 抽屉滑动只动 transform（GPU 合成层），动画期间 chat 区零 layout —— 见文件头注释 */
+    transform: translateX(-296px);
+    transition: transform 0.18s ease;
+    will-change: transform;
+}
+.conv-sidebar.is-open .conv-sidebar-inner {
+    transform: translateX(0);
+}
+
+/* 顶部搜索行：与右侧主区 .conversation-bar 同高（30px），但水平 padding 不跟随它——
+   conversation-bar 的 23px(=14+9 滚动条 gutter) 是右侧主区的口径，对独立成列的侧边栏没有意义。
+   左内边距取 .conv-sidebar-body 的 8px，使搜索胶囊左缘与下方列表项左缘对齐。 */
+.conv-sidebar-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 10px 0 20px;
+    box-sizing: border-box;
+    flex: 0 0 auto;
+}
+
+/* 顶部搜索：侧边栏的轻量过滤器。干净的白色圆头胶囊 —— 白底 + 细线描边 + 全圆角胶囊，
+   聚焦时不加光环/outline，仅描边略加重 + 图标提亮，保持克制（像 macOS 侧边栏搜索框）。
+   高度与右侧收起按钮（30px）对齐，border-radius 取半高得到圆头胶囊。 */
+.conv-sidebar-search {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 30px;
+    /* left 0 + head padding 8px = 胶囊视觉左缘 8px = body 内容左缘 */
+    margin-left: 0;
+    padding: 0 8px;
+    border: 1px solid var(--color-border);
+    border-radius: 999px;
+    background: var(--color-bg);
+    box-sizing: border-box;
+    transition: border-color 0.14s ease;
+}
+.conv-sidebar-search:hover {
+    border-color: var(--color-border-strong);
+}
+.conv-sidebar-search:focus-within {
+    border-color: var(--color-border-strong);
+}
+.conv-sidebar-search-icon {
+    flex-shrink: 0;
+    /* JSX 传的是 size=16，这里用 CSS 收到 15px（覆盖 SVG 的 width/height 属性），与列表/项目图标统一 */
+    width: 15px;
+    height: 15px;
+    color: var(--color-text-subtle);
+    transition: color 0.14s ease;
+}
+.conv-sidebar-search:focus-within .conv-sidebar-search-icon {
+    color: var(--color-text-muted);
+}
+.conv-sidebar-search-input {
+    flex: 1;
+    min-width: 0;
+    /* 覆盖全局 input{min-height:36px}，否则会把搜索块撑高、破坏对齐 */
+    min-height: 0;
+    margin: 0;
+    padding: 0;
+    border: none;
+    background: transparent;
+    font: inherit;
+    font-size: 13px;
+    color: var(--color-text);
+    outline: none;
+}
+.conv-sidebar-search-input::placeholder {
+    color: var(--color-text-subtle);
+}
+/* 去掉 type=search 的原生清除/装饰按钮，统一外观 */
+.conv-sidebar-search-input::-webkit-search-decoration,
+.conv-sidebar-search-input::-webkit-search-cancel-button,
+.conv-sidebar-search-input::-webkit-search-results-button,
+.conv-sidebar-search-input::-webkit-search-results-decoration {
+    -webkit-appearance: none;
+    appearance: none;
+}
+
+.conv-sidebar-close {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--color-text-muted);
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+}
+.conv-sidebar-close:hover {
+    background: var(--color-bg-muted);
+    color: var(--color-text);
+}
+
+.conv-sidebar-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 4px 8px 12px 12px;
+    scrollbar-width: auto;
+    /* Firefox / WebKit：thumb 颜色统一走 JS 控制的 CSS 变量 */
+    scrollbar-color: var(--sb-thumb-color, transparent) transparent;
+}
+.conv-sidebar-body::-webkit-scrollbar-thumb {
+    background-color: var(--sb-thumb-color, transparent);
+}
+
+.conv-sidebar-section + .conv-sidebar-section {
+    margin-top: 20px;
+}
+/* 第一个 section 上方留白（不匹配 + 选择器，需单独设） */
+.conv-sidebar-section:first-child {
+    padding-top: 8px;
+}
+.conv-sidebar-section-title {
+    /* 左 10px → 标题文字落在 18px 列，正对下方列表项图标 */
+    padding: 6px 8px 4px 10px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--color-text-muted);
+}
+
+.conv-sidebar-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.conv-sidebar-empty {
+    margin: 0;
+    padding: 6px 10px;
+    font-size: 12px;
+    color: var(--color-text-muted);
+    line-height: 1.5;
+}
+.conv-sidebar-empty--sub {
+    /* 与 .is-indented 子对话行图标列对齐（body8 + 33 = 41） */
+    padding-left: 33px;
+}
+
+/* 对话条目：外层 .conv-sidebar-item 负责打开/选中/hover 的灰阶视觉，
+   内层 .conv-sidebar-item-main 是可点击主体，右侧 actions 绝对定位、hover 才浮现。
+   灰阶逻辑（对齐旧版历史抽屉）：未打开=白底，已打开非当前=浅灰，已打开且当前=更深一点的灰，无任何装饰。 */
+.conv-sidebar-item {
+    position: relative;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    border-radius: 8px;
+    background: transparent;
+    transition: background 0.12s ease;
+}
+.conv-sidebar-item:hover {
+    background: var(--color-bg-muted);
+}
+/* 已打开非当前：浅灰背景 */
+.conv-sidebar-item.is-opened {
+    background: var(--color-bg-muted);
+}
+.conv-sidebar-item.is-opened:hover {
+    background: var(--color-border);
+}
+/* 已打开且当前选中：稍微更深一点的灰 */
+.conv-sidebar-item.is-active {
+    background: var(--color-border);
+}
+.conv-sidebar-item.is-active:hover {
+    background: var(--color-border-strong);
+}
+
+.conv-sidebar-item-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 10px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--color-text);
+    font-size: 13px;
+    text-align: left;
+    cursor: pointer;
+}
+.conv-sidebar-item.is-active .conv-sidebar-item-main {
+    color: var(--color-text-strong);
+    font-weight: 600;
+}
+.conv-sidebar-item.is-indented .conv-sidebar-item-main {
+    /* 子对话图标落在父项目 Folder 图标列：body8 + projpad10 + chevron15 + gap8 = 41 → 10+15+8 = 33 */
+    padding-left: 33px;
+}
+.conv-sidebar-item-icon {
+    flex-shrink: 0;
+    color: var(--color-text-muted);
+}
+.conv-sidebar-item-title {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* 搜索命中高亮 */
+.conv-sidebar-hl {
+    padding: 0 1px;
+    border-radius: 3px;
+    background: color-mix(in srgb, var(--color-accent, #2563eb) 24%, transparent);
+    color: inherit;
+}
+
+/* 右侧 hover 操作按钮（重命名 / 删除） */
+.conv-sidebar-item-actions {
+    position: absolute;
+    right: 5px;
+    top: 50%;
+    transform: translateY(-50%);
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding-left: 16px;
+    /* 用渐变把过长标题遮在按钮下，避免文字穿透 */
+    background: linear-gradient(to right, transparent, var(--color-bg-muted) 42%);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.12s ease;
+}
+.conv-sidebar-item:hover .conv-sidebar-item-actions,
+.conv-sidebar-item:focus-within .conv-sidebar-item-actions {
+    opacity: 1;
+    pointer-events: auto;
+}
+.conv-sidebar-item-action {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--color-text-muted);
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+}
+.conv-sidebar-item-action:hover {
+    background: var(--color-border);
+    color: var(--color-text-strong);
+}
+.conv-sidebar-item-action--danger:hover {
+    background: color-mix(in srgb, var(--color-danger, #b91c1c) 14%, transparent);
+    color: var(--color-danger, #b91c1c);
+}
+
+/* 项目行（可展开/折叠） */
+.conv-sidebar-project {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    /* gap 8 与对话行（图标→标题）统一：chevron→folder→name 各 8，name 落在子对话标题列(64) */
+    gap: 8px;
+    padding: 7px 10px;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--color-text);
+    font-size: 13px;
+    font-weight: 500;
+    text-align: left;
+    cursor: pointer;
+    transition: background 0.12s ease;
+}
+.conv-sidebar-project:hover {
+    background: var(--color-bg-muted);
+}
+/* 项目行之间的间距比对话行小 */
+.conv-sidebar-list:has(.conv-sidebar-project) {
+    gap: 2px;
+}
+.conv-sidebar-project-chevron {
+    flex-shrink: 0;
+    color: var(--color-text-muted);
+    transition: transform 0.16s ease;
+}
+.conv-sidebar-project.is-expanded .conv-sidebar-project-chevron {
+    transform: rotate(90deg);
+}
+.conv-sidebar-project-icon {
+    flex-shrink: 0;
+    color: var(--color-text-muted);
+}
+.conv-sidebar-project-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.conv-sidebar-project-children {
+    padding-top: 1px;
+}
