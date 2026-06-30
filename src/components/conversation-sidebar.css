@@ -308,29 +308,69 @@
     width: 100%;
     display: flex;
     align-items: center;
-    /* gap 8 与对话行（图标→标题）统一：chevron→folder→name 各 8，name 落在子对话标题列(64) */
+    /* gap 8 与对话行（图标→标题）统一：chevron-btn → folder → name 各 8，name 落在子对话标题列(64) */
     gap: 8px;
     padding: 7px 10px;
     border: 1px solid transparent;
-    border-radius: 8px;
     background: transparent;
     color: var(--color-text);
     font-size: 13px;
     font-weight: 500;
     text-align: left;
-    cursor: pointer;
-    transition: background 0.12s ease;
+    cursor: default;
 }
 .conv-sidebar-project:hover {
     background: var(--color-bg-muted);
 }
-/* 项目行之间的间距比对话行小 */
-.conv-sidebar-list:has(.conv-sidebar-project) {
-    gap: 2px;
+/* 当前选中（进入工作区）的项目行：高亮标记 */
+.conv-sidebar-project.is-current {
+    background: var(--color-bg-muted);
+    border-color: var(--color-border);
+}
+.conv-sidebar-project.is-current .conv-sidebar-project-name {
+    color: var(--color-text-strong);
+    font-weight: 600;
+}
+.conv-sidebar-project.is-current .conv-sidebar-project-icon {
+    color: var(--color-text-strong);
+}
+/* 项目行可点击主体（折叠箭头之外的「图标 + 名称」整块 → 进入项目工作区） */
+.conv-sidebar-project-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+.conv-sidebar-project-chevron-btn {
+    flex-shrink: 0;
+    width: 26px;
+    height: 26px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--color-text-muted);
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+    margin: -2px 0 -2px -4px;
+}
+.conv-sidebar-project-chevron-btn:hover {
+    background: var(--color-bg-muted);
+    color: var(--color-text);
 }
 .conv-sidebar-project-chevron {
     flex-shrink: 0;
-    color: var(--color-text-muted);
     transition: transform 0.16s ease;
 }
 .conv-sidebar-project.is-expanded .conv-sidebar-project-chevron {
@@ -339,6 +379,10 @@
 .conv-sidebar-project-icon {
     flex-shrink: 0;
     color: var(--color-text-muted);
+}
+/* 项目行之间的间距比对话行小 */
+.conv-sidebar-list:has(.conv-sidebar-project) {
+    gap: 2px;
 }
 .conv-sidebar-project-name {
     flex: 1;

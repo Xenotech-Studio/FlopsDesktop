@@ -131,6 +131,10 @@ function ConversationSidebar({
     onDeleteConversation,
     onRenameConversation,
     onClose,
+    /** 当前选中的项目 id（点项目行进入项目工作区时高亮该行）；null = 未选中 */
+    selectedProjectId = null,
+    /** 点击项目行（非箭头区域）→ 把整个 project 对象上拋给 ChatTab 进入项目工作区 */
+    onSelectProject,
 }) {
     const [query, setQuery] = useState('');
     const [projects, setProjects] = useState([]);
@@ -390,31 +394,44 @@ function ConversationSidebar({
                                             const pid = String(p.id);
                                             const expanded = expandedIds.has(pid);
                                             const entry = convByProject[pid];
+                                            const isCurrent = selectedProjectId != null && String(selectedProjectId) === pid;
                                             return (
                                                 <li key={pid}>
-                                                    <button
-                                                        type="button"
-                                                        className={`conv-sidebar-project${expanded ? ' is-expanded' : ''}`}
-                                                        onClick={() => toggleProject(pid)}
-                                                        aria-expanded={expanded}
+                                                    <div
+                                                        className={`conv-sidebar-project${expanded ? ' is-expanded' : ''}${isCurrent ? ' is-current' : ''}`}
                                                         title={p.name || '(未命名项目)'}
                                                     >
-                                                        <ChevronRight
-                                                            size={15}
-                                                            strokeWidth={2.2}
-                                                            aria-hidden
-                                                            className="conv-sidebar-project-chevron"
-                                                        />
-                                                        <Folder
-                                                            size={15}
-                                                            strokeWidth={2}
-                                                            aria-hidden
-                                                            className="conv-sidebar-project-icon"
-                                                        />
-                                                        <span className="conv-sidebar-project-name">
-                                                            {p.name || '(未命名项目)'}
-                                                        </span>
-                                                    </button>
+                                                        <button
+                                                            type="button"
+                                                            className="conv-sidebar-project-chevron-btn"
+                                                            onClick={() => toggleProject(pid)}
+                                                            aria-expanded={expanded}
+                                                            aria-label={expanded ? '折叠' : '展开'}
+                                                        >
+                                                            <ChevronRight
+                                                                size={15}
+                                                                strokeWidth={2.2}
+                                                                aria-hidden
+                                                                className="conv-sidebar-project-chevron"
+                                                            />
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            className="conv-sidebar-project-main"
+                                                            onClick={() => onSelectProject?.(p)}
+                                                            aria-current={isCurrent || undefined}
+                                                        >
+                                                            <Folder
+                                                                size={15}
+                                                                strokeWidth={2}
+                                                                aria-hidden
+                                                                className="conv-sidebar-project-icon"
+                                                            />
+                                                            <span className="conv-sidebar-project-name">
+                                                                {p.name || '(未命名项目)'}
+                                                            </span>
+                                                        </button>
+                                                    </div>
                                                     {expanded ? (
                                                         <div className="conv-sidebar-project-children">
                                                             {entry?.loading ? (

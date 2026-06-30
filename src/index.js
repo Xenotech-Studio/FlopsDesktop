@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { Folder } from "lucide-react";
 import {
   DEFAULT_SERVER_URL,
   LAST_LAUNCHED_VERSION_KEY,
@@ -14,7 +15,6 @@ import WelcomeDialog from "./components/WelcomeDialog.jsx";
 import EncryptionReloginOverlay from "./components/EncryptionReloginOverlay.jsx";
 import SettingsTab from "./components/SettingsTab.jsx";
 import ChatTab from "./components/ChatTab.jsx";
-import ProjectsTab from "./components/ProjectsTab.jsx";
 import { runInboxStreamLoop } from "./lib/streamInbox.js";
 import "./app.css";
 import "./flops-chat-ui/chat-ui.css";
@@ -47,6 +47,13 @@ const WIN_CAPTION_GLYPH = {
 function normalizeAppearanceMode(value) {
   return value === "light" || value === "dark" || value === "system" ? value : "system";
 }
+
+/** 项目工作区 sub-tab 定义（顺序即全局顶栏里的呈现顺序）。键须与 ProjectWorkspaceBody.activeTab 对齐。 */
+const PROJECT_SUBTABS = [
+  { key: "chat", label: "Chats" },
+  { key: "graph", label: "Tasks" },
+  { key: "info", label: "Info" },
+];
 
 /** 顺序与合法 key 以服务端 `allowlist_provider_catalog` 为准；legacy 人读标签仅对照 catalog 的 label */
 function normalizeAllowlistProviderKeys(arr, catalog) {
@@ -93,6 +100,14 @@ function providerKeysFromConfigResponse(res) {
 function App() {
   const coreApi = window.flopsCore;
   const [activeTab, setActiveTab] = useState("chat");
+  /**
+   * 当前选中的项目（来自 ChatTab 内 ConversationSidebar 的项目行点击）；null = 全局 Chat 视图。
+   * 提到 App 层是因为全局顶栏（Chat/Docs/设置 那一行）在选中项目时要替换成项目子 tab + 项目名胶囊，
+   * 需要知道当前项目与子 tab。ChatTab 通过 setter 回写、并据此渲染项目工作区 body。
+   */
+  const [selectedProject, setSelectedProject] = useState(null);
+  /** 项目工作区 sub-tab：'chat'(Chats) | 'graph'(Tasks) | 'info'(Info) */
+  const [projectSubTab, setProjectSubTab] = useState("chat");
   const [userId, setUserId] = useState("");
   const [password, setPassword] = useState("");
   const [session, setSession] = useState(null);
@@ -209,17 +224,6 @@ function App() {
     },
     [activeTab],
   );
-
-  /**
-   * 从 Projects tab 的「基本信息 → 关联对话」跳回 Chat 并打开该对话。
-   * 对话↔项目关联机制尚未落地，目前由 ProjectsTab 占位调用；接口先就位。
-   * openOrSelectConversation 为组件内函数声明（已 hoist），可安全在此引用。
-   */
-  const handleOpenConversationFromProject = useCallback((id, seed) => {
-    if (!id) return;
-    selectMainTab("chat");
-    openOrSelectConversation(id, seed);
-  }, [selectMainTab]);
 
   /** 展开更新说明的版本号，null 表示都折叠 */
   const [expandedChangelogVersion, setExpandedChangelogVersion] = useState(null);
@@ -1270,6 +1274,7 @@ function App() {
    * B1：流式由各 ChatConversationPanel 自管，panel unmount 时会 abort in-flight stream，无需在此层 cancel。
    */
   function resetToWelcomeChatLayout() {
+    setSelectedProject(null);
     setConversationList([]);
     setConversationId("");
     setWelcomeAdoptedCid("");
@@ -1324,6 +1329,7 @@ function App() {
       }
       await coreApi.logout();
       setSession(null);
+      setSelectedProject(null);
       // 登出清掉本机 K_user，避免下次登录前小锁误亮 / 加密对话被旧 key 错解
       try { window.localStorage?.removeItem("flowuser_kUser"); } catch {}
       setRuntimeControlError("");
@@ -1973,37 +1979,72 @@ function App() {
         {showMacCaptionDrag ? <div className="window-macos-drag-strip" aria-hidden="true" /> : null}
         <div className={`app-content${session ? "" : " app-content--prelogin"}`}>
           {session ? (
-            <div className="tabs">
-              <button
-                type="button"
-                onClick={() => selectMainTab("chat")}
-                className={`tab-button${activeTab === "chat" ? " is-active" : ""}`}
-              >
-                Chat
-              </button>
-              <button
-                type="button"
-                onClick={() => selectMainTab("projects")}
-                className={`tab-button${activeTab === "projects" ? " is-active" : ""}`}
-              >
-                Projects
-              </button>
-              <button
-                type="button"
-                disabled
-                title="即将推出"
-                className="tab-button is-disabled"
-              >
-                Docs
-              </button>
-              <button
-                type="button"
-                onClick={() => selectMainTab("settings")}
-                className={`tab-button${activeTab === "settings" ? " is-active" : ""}`}
-              >
-                设置
-              </button>
-            </div>
+            selectedProject && activeTab === "chat" ? (
+              // 选中项目时：全局顶栏替换为「项目名胶囊 + 关闭叉 | 项目子 tab」
+              <div className="tabs tabs--project">
+                <div
+                  className="project-nav-chip"
+                  title={selectedProject.name || "(未命名项目)"}
+                >
+                  <Folder size={14} strokeWidth={2} aria-hidden className="project-nav-chip-icon" />
+                  <span className="project-nav-chip-label">
+                    {selectedProject.name || "(未命名项目)"}
+                  </span>
+                  <button
+                    type="button"
+                    className="project-nav-chip-close"
+                    onClick={() => setSelectedProject(null)}
+                    title="退出项目，返回对话列表"
+                    aria-label="退出项目"
+                  >
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <line x1="18" y1="6" x2="6" y2="18" />
+                      <line x1="6" y1="6" x2="18" y2="18" />
+                    </svg>
+                  </button>
+                </div>
+                <span className="project-nav-divider" aria-hidden="true" />
+                <div className="project-nav-tabs" role="tablist" aria-label="项目视图">
+                  {PROJECT_SUBTABS.map((t) => (
+                    <button
+                      key={t.key}
+                      type="button"
+                      role="tab"
+                      aria-selected={projectSubTab === t.key}
+                      className={`tab-button${projectSubTab === t.key ? " is-active" : ""}`}
+                      onClick={() => setProjectSubTab(t.key)}
+                    >
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <div className="tabs">
+                <button
+                  type="button"
+                  onClick={() => selectMainTab("chat")}
+                  className={`tab-button${activeTab === "chat" ? " is-active" : ""}`}
+                >
+                  Chat
+                </button>
+                <button
+                  type="button"
+                  disabled
+                  title="即将推出"
+                  className="tab-button is-disabled"
+                >
+                  Docs
+                </button>
+                <button
+                  type="button"
+                  onClick={() => selectMainTab("settings")}
+                  className={`tab-button${activeTab === "settings" ? " is-active" : ""}`}
+                >
+                  设置
+                </button>
+              </div>
+            )
           ) : null}
 
           {session && error ? <p className="error-message">{error}</p> : null}
@@ -2074,14 +2115,10 @@ function App() {
               welcomeSlotInstance={welcomeSlotInstance}
               bootRestoring={bootRestoring}
               onWelcomeConversationCreated={handleWelcomeConversationCreated}
-            />
-          ) : null}
-
-          {session ? (
-            <ProjectsTab
-              hidden={activeTab !== "projects"}
-              session={session}
-              onOpenConversation={handleOpenConversationFromProject}
+              selectedProject={selectedProject}
+              setSelectedProject={setSelectedProject}
+              projectSubTab={projectSubTab}
+              setProjectSubTab={setProjectSubTab}
             />
           ) : null}
 

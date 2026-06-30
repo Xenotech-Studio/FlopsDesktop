@@ -1,32 +1,21 @@
 /**
- * 「Projects」Tab —— 左侧项目列表 + 右侧项目工作区（综合体）。
+ * 项目工作区（body 部分）—— 从旧 ProjectsTab 抽出的三态面板，供 ChatTab 在选中项目后复用。
  *
- * 右侧工作区一比一对齐 FlopsWeb 的 FlowtaskProjectDetailPage：顶部居中 sub-tab 栏，
- * 三个面板共享同一套版心 / --color-* 设计 token。
- *   - Chat：本项目下的对话列表（搜索 + 新建文件夹 + 文件夹胶囊 + 对话条目）；
- *           点击对话经 onOpenConversation 跳回主 Chat tab 打开。
- *   - 任务规划：沉浸式全屏任务图（flowtask-core 的 useTaskGraph + FlowChart + TaskInspectorSidebar）。
- *   - 基本信息：项目基础字段。
+ * 旧 ProjectsTab 把「居中 sub-tab header + 三面板」打包成一个 ProjectWorkspace；
+ * 新导航把 sub-tab（Chats / Tasks / Info）上移到 ChatTab 的 conversation-bar 里，这里只保留
+ * 受控的 body：由父级传入 activeTab（'chat' | 'graph' | 'info'）决定显示哪个面板。
  *
- * 数据全部走直连远端 Flops 网关（见 flowtaskCoreInit.js），不经 core IPC。
- * 项目列表自取（GET /api/flowtask/projects）；项目内对话取
- * GET /api/conversations?flowtask_project_id=xxx；文件夹取
- * GET /api/flowtask/projects/{pid}/folders。
- *
- * MVP 约束：WebSocket 实时协作未接，进出项目 / 操作后由 loadTasks / 重拉兜底。
+ * 三个面板（对话列表 / 任务规划图 / 基本信息）逻辑与原 ProjectsTab 一比一，
+ * 数据全部直连远端 Flops 网关（见 flowtaskCoreInit.js），不经 core IPC。
  */
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ReactFlowProvider } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import {
-    ChevronLeft,
     Folder,
-    FolderKanban,
     FolderPlus,
     MessageSquare,
-    Plus,
-    RefreshCw,
     Search,
 } from 'lucide-react';
 
@@ -40,7 +29,6 @@ import {
 import {
     taskApi,
     buildAuthHeaders,
-    setFlowtaskSession,
 } from '../flowtaskCoreInit.js';
 import ProjectFolderModal from './ProjectFolderModal.jsx';
 import './projects-tab.css';
@@ -251,7 +239,7 @@ function renderConversationListItem(c, onOpen) {
  * Chat sub-tab：本项目下的对话列表，UI 一比一对齐 Web 对话面板
  * （项目标题行 + 粘性工具栏[搜索/新建文件夹] + 文件夹胶囊 + 分组列表）。
  *
- * 对话点击经 onOpenConversation 跳回主 Chat tab 打开。
+ * 对话点击经 onOpenConversation 跳回主 Chat 视图打开。
  */
 function ProjectChatPanel({ project, projectId, session, onOpenConversation }) {
     const [conversations, setConversations] = useState([]);
@@ -519,91 +507,29 @@ function ProjectChatPanel({ project, projectId, session, onOpenConversation }) {
     );
 }
 
-/* ───────────────────────── 项目工作区（居中 header + 三面板） ───────────────────────── */
+/* ───────────────────────── 受控 body（三面板） ───────────────────────── */
 
 /**
- * 右侧项目工作区，一比一对齐 Web FlowtaskProjectDetailPage：
- * 顶部绝对悬挂的居中 sub-tab 栏 + 用 --ft-header-height 留白避让的滚动 body。
- * 由上层按 projectId key 整体重挂，故切项目时 activeTab 自然回到默认（Chat）。
+ * 项目工作区 body：受控的三态面板宿主。sub-tab 由父级（ChatTab 的 conversation-bar）控制，
+ * 通过 activeTab（'chat' | 'graph' | 'info'）切面板。无内部 header，故 --ft-header-height 收为 0。
+ *
+ * 任务规划（graph）panel：absolute 铺满根容器，圆点网格满屏 full-bleed。
+ * ReactFlow 在 display:none 容器里测不到尺寸，故仅在 graph 激活时挂图子树。
  */
-function ProjectWorkspace({ project, projectId, userId, session, listCollapsed, onToggleList, onOpenConversation }) {
-    /** 'chat' | 'graph' | 'info' */
-    const [activeTab, setActiveTab] = useState('chat');
-    const rootRef = useRef(null);
-    const headerRef = useRef(null);
-
-    // header 绝对悬挂，body 用 --ft-header-height 留白避让；用 ResizeObserver 实测 header
-    // 像素高度回填，消除估算 δ（对齐 Web FlowtaskProjectDetailPage）。
-    useLayoutEffect(() => {
-        const root = rootRef.current;
-        const header = headerRef.current;
-        if (!root || !header || typeof ResizeObserver === 'undefined') return undefined;
-        const apply = () => {
-            root.style.setProperty('--ft-header-height', `${header.offsetHeight}px`);
-        };
-        apply();
-        const ro = new ResizeObserver(apply);
-        ro.observe(header);
-        return () => ro.disconnect();
-    }, []);
-
+export default function ProjectWorkspaceBody({
+    project,
+    projectId,
+    userId,
+    session,
+    activeTab = 'chat',
+    onOpenConversation,
+}) {
     const immersive = activeTab === 'graph';
-
     return (
         <div
-            ref={rootRef}
-            className={`projects-tab-detail${immersive ? ' projects-tab-detail--graph-immersive' : ''}`}
+            className={`projects-tab-detail projects-tab-detail--embedded${immersive ? ' projects-tab-detail--graph-immersive' : ''}`}
         >
-            <header ref={headerRef} className="projects-tab-detail-header">
-                <button
-                    type="button"
-                    className="projects-tab-icon-btn projects-tab-detail-collapse"
-                    onClick={onToggleList}
-                    title={listCollapsed ? '展开项目列表' : '收起项目列表'}
-                >
-                    <ChevronLeft
-                        size={16}
-                        strokeWidth={2}
-                        aria-hidden
-                        style={{ transform: listCollapsed ? 'rotate(180deg)' : 'none' }}
-                    />
-                </button>
-                <nav className="projects-tab-detail-tabs" aria-label="项目视图">
-                    <div className="projects-tab-detail-tabs-inner" role="tablist">
-                        <button
-                            type="button"
-                            role="tab"
-                            aria-selected={activeTab === 'chat'}
-                            className={`projects-tab-detail-tab${activeTab === 'chat' ? ' is-active' : ''}`}
-                            onClick={() => setActiveTab('chat')}
-                        >
-                            Chat
-                        </button>
-                        <button
-                            type="button"
-                            role="tab"
-                            aria-selected={activeTab === 'graph'}
-                            className={`projects-tab-detail-tab${activeTab === 'graph' ? ' is-active' : ''}`}
-                            onClick={() => setActiveTab('graph')}
-                        >
-                            任务规划
-                        </button>
-                        <button
-                            type="button"
-                            role="tab"
-                            aria-selected={activeTab === 'info'}
-                            className={`projects-tab-detail-tab${activeTab === 'info' ? ' is-active' : ''}`}
-                            onClick={() => setActiveTab('info')}
-                        >
-                            基本信息
-                        </button>
-                    </div>
-                </nav>
-            </header>
-
             <div className="projects-tab-detail-body">
-                {/* 任务规划：absolute 铺满整个根容器（含 header 背后），圆点网格满屏 full-bleed。
-                    ReactFlow 在 display:none 容器里测不到尺寸，故仅在 graph 激活时挂图子树。 */}
                 <div
                     hidden={activeTab !== 'graph'}
                     className="projects-tab-detail-panel projects-tab-detail-panel--graph"
@@ -625,156 +551,6 @@ function ProjectWorkspace({ project, projectId, userId, session, listCollapsed, 
                         onOpenConversation={onOpenConversation}
                     />
                 </div>
-            </div>
-        </div>
-    );
-}
-
-/* ───────────────────────── Tab 外壳 ───────────────────────── */
-
-export default function ProjectsTab({ hidden, session, onOpenConversation }) {
-    const userId = session?.user_id ? String(session.user_id) : '';
-
-    const [projects, setProjects] = useState([]);
-    const [loading, setLoading] = useState(false);
-    const [error, setError] = useState(null);
-    const [selectedProjectId, setSelectedProjectId] = useState(null);
-    const [listCollapsed, setListCollapsed] = useState(false);
-
-    // session 变化时同步进 flowtaskCoreInit 模块单例，taskApi 闭包随之读到最新 token
-    useEffect(() => {
-        setFlowtaskSession(session || null);
-    }, [session]);
-
-    const loadProjects = useCallback(async () => {
-        const base = serverBaseOf(session);
-        if (!base) return;
-        setLoading(true);
-        setError(null);
-        try {
-            const res = await fetch(`${base}/api/flowtask/projects`, { headers: buildAuthHeaders() });
-            if (!res.ok) {
-                throw new Error(`HTTP ${res.status}`);
-            }
-            const data = await res.json();
-            const list = Array.isArray(data) ? data : (Array.isArray(data?.projects) ? data.projects : []);
-            setProjects(list);
-        } catch (e) {
-            setError(e?.message || String(e));
-            setProjects([]);
-        } finally {
-            setLoading(false);
-        }
-    }, [session?.server_base_url]);
-
-    // 进入 Tab（首次可见）或 session 就绪时拉一次项目列表
-    useEffect(() => {
-        if (hidden) return;
-        void loadProjects();
-    }, [hidden, loadProjects]);
-
-    // 选中项目若已不在列表里则清空选择
-    useEffect(() => {
-        if (selectedProjectId == null) return;
-        const ok = projects.some((p) => String(p.id) === String(selectedProjectId));
-        if (!ok) setSelectedProjectId(null);
-    }, [projects, selectedProjectId]);
-
-    const sortedProjects = useMemo(() => {
-        const list = [...projects];
-        list.sort((a, b) => {
-            // 非归档优先，其次按名称
-            const aa = a?.archived ? 1 : 0;
-            const ab = b?.archived ? 1 : 0;
-            if (aa !== ab) return aa - ab;
-            return String(a?.name || '').localeCompare(String(b?.name || ''), 'zh-Hans-CN');
-        });
-        return list;
-    }, [projects]);
-
-    const selectedProject = useMemo(
-        () => projects.find((p) => String(p.id) === String(selectedProjectId)) || null,
-        [projects, selectedProjectId],
-    );
-
-    return (
-        <div className="projects-tab" hidden={hidden}>
-            <div className={`projects-tab-layout${listCollapsed ? ' is-list-collapsed' : ''}`}>
-                <aside className="projects-tab-projects" aria-label="项目列表">
-                    <div className="projects-tab-projects-head">
-                        <div className="projects-tab-projects-title">
-                            <FolderKanban size={18} strokeWidth={2} aria-hidden />
-                            <span>Projects</span>
-                        </div>
-                        <button
-                            type="button"
-                            className="projects-tab-icon-btn"
-                            onClick={() => void loadProjects()}
-                            title="刷新项目列表"
-                            disabled={loading}
-                        >
-                            <RefreshCw size={15} strokeWidth={2} aria-hidden className={loading ? 'is-spinning' : ''} />
-                        </button>
-                    </div>
-
-                    {error ? (
-                        <div className="projects-tab-projects-error" role="alert">
-                            {error}
-                        </div>
-                    ) : null}
-
-                    <div className="projects-tab-projects-list">
-                        {sortedProjects.length === 0 && !loading ? (
-                            <p className="projects-tab-projects-empty">
-                                {error ? '加载失败，请重试。' : '暂无项目。'}
-                            </p>
-                        ) : (
-                            <ul>
-                                {sortedProjects.map((p) => {
-                                    const pid = String(p.id);
-                                    const active = pid === String(selectedProjectId);
-                                    return (
-                                        <li key={pid}>
-                                            <button
-                                                type="button"
-                                                className={`projects-tab-project-item${active ? ' is-active' : ''}`}
-                                                onClick={() => setSelectedProjectId(pid)}
-                                                title={p.name || '(未命名项目)'}
-                                            >
-                                                <span className="projects-tab-project-name">
-                                                    {p.name || '(未命名项目)'}
-                                                </span>
-                                                {p.archived ? (
-                                                    <span className="projects-tab-project-badge">归档</span>
-                                                ) : null}
-                                            </button>
-                                        </li>
-                                    );
-                                })}
-                            </ul>
-                        )}
-                    </div>
-                </aside>
-
-                <main className="projects-tab-workspace">
-                    {selectedProjectId && !hidden ? (
-                        <ProjectWorkspace
-                            key={selectedProjectId}
-                            project={selectedProject}
-                            projectId={String(selectedProjectId)}
-                            userId={userId}
-                            session={session}
-                            listCollapsed={listCollapsed}
-                            onToggleList={() => setListCollapsed((v) => !v)}
-                            onOpenConversation={onOpenConversation}
-                        />
-                    ) : (
-                        <div className="projects-tab-workspace-empty">
-                            <FolderKanban size={40} strokeWidth={1.5} aria-hidden />
-                            <p>从左侧选择一个项目以查看对话、任务规划与基本信息</p>
-                        </div>
-                    )}
-                </main>
             </div>
         </div>
     );

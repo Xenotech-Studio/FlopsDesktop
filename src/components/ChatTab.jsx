@@ -6,6 +6,7 @@ import ConversationHeaderMenu from "./ConversationHeaderMenu.jsx";
 import ConversationDiagModal from "./ConversationDiagModal.jsx";
 import { BranchConfirmModal } from "../flops-chat-ui/index.js";
 import RenameConversationModal from "./RenameConversationModal.jsx";
+import ProjectWorkspaceBody from "./ProjectWorkspace.jsx";
 
 export default function ChatTab({
   /** 非 chat tab 时隐藏而非卸载（保住已加载对话 panel 的 state，避免切回时全部重新加载） */
@@ -66,7 +67,37 @@ export default function ChatTab({
   welcomeSlotInstance = 0,
   bootRestoring = false,
   onWelcomeConversationCreated,
+  /**
+   * 项目选中态由 App(index.js) 持有：全局顶栏（Chat/Docs/设置 行）在选中项目时要替换成
+   * 项目子 tab + 项目名胶囊，故需提到 App 层。这里通过 setter 回写、并据 selectedProject 渲染工作区 body。
+   */
+  selectedProject = null,
+  setSelectedProject,
+  projectSubTab = "chat",
+  setProjectSubTab,
 }) {
+  const selectedProjectId = selectedProject ? String(selectedProject.id) : null;
+
+  /** 左侧项目行被点：进入该项目工作区（默认 Chats sub-tab），并收起侧边栏 */
+  const handleSelectProject = useCallback(
+    (project) => {
+      if (!project || project.id == null) return;
+      setSelectedProject?.(project);
+      setProjectSubTab?.("chat");
+      setHistoryDropdownOpen(false);
+    },
+    [setSelectedProject, setProjectSubTab, setHistoryDropdownOpen],
+  );
+
+  /** 从项目工作区点开某对话：退出项目视图 + 在主 Chat 打开该对话 */
+  const handleOpenConversationFromProject = useCallback(
+    (id, seed) => {
+      if (!id) return;
+      setSelectedProject?.(null);
+      openOrSelectConversation?.(id, seed);
+    },
+    [setSelectedProject, openOrSelectConversation],
+  );
   const [conversationInfoModalId, setConversationInfoModalId] = useState("");
   /** ⋯ 菜单的"复制诊断资料"二级弹框 */
   const [diagModalOpen, setDiagModalOpen] = useState(false);
@@ -232,9 +263,11 @@ export default function ChatTab({
         onDeleteConversation={handleDeleteConversation}
         onRenameConversation={handleSidebarRename}
         onClose={handleSidebarClose}
+        selectedProjectId={selectedProjectId}
+        onSelectProject={handleSelectProject}
       />
       <div className="chat-tab-main">
-      {conversationList.length > 0 ? (
+      {!selectedProject && conversationList.length > 0 ? (
       <div
         className="conversation-bar"
         inert={overlayActive || undefined}
@@ -405,8 +438,10 @@ export default function ChatTab({
 
       <div
         className="chat-panels-stack"
-        inert={overlayActive || undefined}
-        aria-hidden={overlayActive || undefined}
+        inert={overlayActive || selectedProject ? true : undefined}
+        aria-hidden={overlayActive || Boolean(selectedProject) || undefined}
+        /* 选中项目时不卸载对话面板（保住流式/草稿 state），仅隐藏让位给项目工作区 */
+        style={selectedProject ? { display: "none" } : undefined}
       >
         {showWelcomeSlot ? (
           <div
@@ -516,6 +551,19 @@ export default function ChatTab({
           );
         })}
       </div>
+      {selectedProject ? (
+        <div className="chat-project-workspace">
+          <ProjectWorkspaceBody
+            key={selectedProjectId}
+            project={selectedProject}
+            projectId={selectedProjectId}
+            userId={session?.user_id ? String(session.user_id) : ""}
+            session={session}
+            activeTab={projectSubTab}
+            onOpenConversation={handleOpenConversationFromProject}
+          />
+        </div>
+      ) : null}
       </div>
       </div>
       {overlayActive ? (

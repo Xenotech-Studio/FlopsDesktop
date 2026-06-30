@@ -199,6 +199,21 @@
     --ft-header-height: calc(20px + 38px + 16px);
 }
 
+/* 嵌入 ChatTab 的变体：sub-tab 已上移到全局顶栏，本体无内部 header，
+   故 --ft-header-height 收成小留白；body 顶部不再为悬挂 header 让位。
+   不画自身底色——露出 app-shell 背景，消除暗色下 --color-bg(=--dt-raised)
+   相对页面底 --dt-bg 的「淡淡浅色板」。graph panel 同理透明。 */
+.projects-tab-detail--embedded,
+.projects-tab-detail--embedded .projects-tab-detail-panel--graph {
+    --ft-header-height: 14px;
+    background: transparent;
+}
+/* sticky 工具条仍需实色遮挡其下滚动内容；暗色下改用页面底 --dt-bg（而非 raised），
+   与透明工作区露出的 app-shell 同色。浅色下 --color-bg=#fff=app-shell，无需覆盖。 */
+html[data-theme="dark"] .projects-tab-detail--embedded .projects-tab-conv-sticky {
+    background: var(--dt-bg);
+}
+
 /* header 始终绝对悬挂在根容器顶部、内容居中；body 用 --ft-header-height 留白避让。
    默认实色背景（Chat / 基本信息 等普通 panel 下不透画布）；graph 沉浸式改透明。 */
 .projects-tab-detail-header {
