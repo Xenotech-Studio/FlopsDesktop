@@ -405,6 +405,17 @@ html[data-theme="dark"] .chat-body--cowriter .chat-body-main::before {
   );
 }
 
+/* 普通对话顶部渐变：暗色下同样用 --dt-bg 替代 --color-bg(#1a1a1f) */  
+html[data-theme="dark"] .chat-body:not(.chat-body--cowriter) .chat-body-main::before {
+  background: linear-gradient(
+    to bottom,
+    var(--dt-bg) 0,
+    var(--dt-bg) 30%,
+    color-mix(in srgb, var(--dt-bg) 55%, transparent) 55%,
+    transparent 100%
+  );
+}
+
 html[data-theme="dark"] .composer-pill {
   background: var(--dt-raised);
   border-color: var(--dt-border);

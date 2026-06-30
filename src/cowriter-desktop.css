@@ -342,7 +342,24 @@
   );
 }
 
-/* Cowriter 文档区宽度由 ChatConversationPanel inline 控制；与 FlopsWeb Chat.css 对齐 */
+/* 普通对话模式顶部渐变遮罩：与 cowriter 同款，无文档分隔区，纯从实体色渐变到透明 */
+.chat-body:not(.chat-body--cowriter) .chat-body-main::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: var(--chat-main-scrollbar-gutter, 12px);
+  top: 0;
+  z-index: 1;
+  height: 50px;
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    var(--color-bg, #ffffff) 0,
+    var(--color-bg, #ffffff) 30%,
+    color-mix(in srgb, var(--color-bg, #ffffff) 55%, transparent) 55%,
+    transparent 100%
+  );
+}
 .chat-body--cowriter .cowriter-doc-pane-shell {
   position: relative;
   flex: 0 0 auto;
