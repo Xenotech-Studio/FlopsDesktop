@@ -4035,6 +4035,72 @@ function ChatConversationPanel({
   /** 卸载时把待写草稿落盘（也清掉 debounce 计时器）。 */
   useEffect(() => () => flushComposerDraft(), [flushComposerDraft]);
 
+  /**
+   * Cmd/Ctrl + ↑↓ 滚动消息区（无论焦点在哪，等价于手动滚消息列表）。
+   * 使用 window keydown 而非容器 onKeyDown，确保输入框聚焦时不丢事件。
+   */
+  useEffect(() => {
+    let lastDown = 0;
+    let raf = 0;
+    let direction = 0; // -1 up, 0 stop, 1 down
+    let fast = false; // shift 加速：true = 4× 速率
+
+    const scrollLoop = () => {
+      const el = chatAreaRef.current;
+      if (!el || direction === 0) return;
+      const px = fast ? 48 : 16; // 每帧像素；~60fps → 快 ≈2800px/s，慢 ≈960px/s
+      el.scrollBy({ top: direction * px, behavior: "auto" });
+      raf = requestAnimationFrame(scrollLoop);
+    };
+
+    const onKey = (e) => {
+      if (!(e.metaKey || e.ctrlKey)) return;
+      if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+      const el = chatAreaRef.current;
+      if (!el) return;
+      e.preventDefault();
+
+      // Cmd+↓ 双击（400ms 内）→ 一滚到底
+      if (e.key === "ArrowDown") {
+        const now = Date.now();
+        if (now - lastDown < 400) {
+          lastDown = 0;
+          direction = 0;
+          cancelAnimationFrame(raf);
+          el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+          return;
+        }
+        lastDown = now;
+      }
+
+      if (e.repeat) {
+        // 浏览器 key repeat 时可能 shift 已变，同步
+        fast = e.shiftKey;
+        return;
+      }
+
+      direction = e.key === "ArrowUp" ? -1 : 1;
+      fast = e.shiftKey;
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(scrollLoop);
+    };
+
+    const onKeyUp = (e) => {
+      if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+      direction = 0;
+      fast = false;
+      cancelAnimationFrame(raf);
+    };
+
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("keyup", onKeyUp);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keyup", onKeyUp);
+      cancelAnimationFrame(raf);
+    };
+  }, []);
+
   /* ===================== /B1 welcome chrome ===================== */
 
   if (showWelcomeChrome) {
