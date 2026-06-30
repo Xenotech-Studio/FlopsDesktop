@@ -3991,17 +3991,17 @@ function ChatConversationPanel({
   }, [isActive, showWelcomeChrome, bootLoading]);
 
   /**
-   * 草稿恢复：本面板 boot 加载完成且已激活后，经 coreApi IPC 取纯文本灌回 composer。
+   * 草稿恢复：本面板激活后即经 coreApi IPC 取纯文本灌回 composer。
    * 每个常驻面板只恢复一次（draftRestoredRef），之后切走/切回 composer 自持其内容。
-   * 不再要求观测到 bootLoading 的 true→false 跳变——面板若在 boot 完成之后才挂载
-   * （刷新场景常见），那条跳变永远观测不到，旧逻辑会导致恢复永不触发。只要 boot 已
-   * 完成（!bootLoading）即可恢复。读盘 settle 后才打开写盘开关（draftPersistEnabledRef），
-   * 在此之前挡掉挂载时的空 reportChange 删盘。
+   * 不等 bootLoading：composer 始终随 !conversationDeleted 挂载（bootLoading 只把它置
+   * readOnly），而 setPlainText 是命令式 replaceEditorChildren，readOnly 不挡。所以早在 boot
+   * 期间就发起读盘并灌入——IPC 往返与 boot 完全重叠，草稿不再"等 boot 翻 false 后才闪现"。
+   * 读盘 settle 后才打开写盘开关（draftPersistEnabledRef），在此之前挡掉挂载时的空 reportChange 删盘。
    * 读盘是异步 IPC：cancelled 守卫避免组件卸载后回灌；getText 检查保护期间用户已敲内容。
    */
   useEffect(() => {
     if (draftRestoredRef.current) return;
-    if (!panelId || !isActive || bootLoading) return;
+    if (!panelId || !isActive) return;
     if (!coreApi?.getComposerDraft) return;
     draftRestoredRef.current = true;
     let cancelled = false;
@@ -4023,7 +4023,7 @@ function ChatConversationPanel({
     return () => {
       cancelled = true;
     };
-  }, [panelId, isActive, bootLoading, coreApi]);
+  }, [panelId, isActive, coreApi]);
 
   /** 切走当前对话（isActive true→false）：立刻 flush 一次草稿。 */
   const wasActiveForDraftRef = useRef(isActive);
