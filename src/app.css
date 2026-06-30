@@ -285,6 +285,33 @@ html.electron-macos-inset-titlebar .app-content.app-content--prelogin {
   display: flex;
   flex-direction: column;
 }
+/* Docs 工作区占位（功能即将推出）：居中提示 */
+.chat-docs-workspace {
+  align-items: center;
+  justify-content: center;
+}
+.chat-docs-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  color: var(--color-text-muted);
+  text-align: center;
+}
+.chat-docs-placeholder-icon {
+  color: var(--color-text-muted);
+  opacity: 0.7;
+}
+.chat-docs-placeholder-title {
+  margin: 4px 0 0;
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--color-text-strong);
+}
+.chat-docs-placeholder-text {
+  margin: 0;
+  font-size: 13px;
+}
 .chat-panel-layer {
   position: absolute;
   inset: 0;
@@ -404,6 +431,9 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   border-radius: 999px;
   font-size: 13px;
   font-weight: 600;
+  /* 显式锁定行高：否则 line-height:normal 会让行盒高随字形变化（CJK「设置」比拉丁「Chats」高 ~2px），
+     导致项目子 tab 与主 tab 高度不一致。7+17+7=31px，与 .project-nav-chip 注释里的 31px 对齐。 */
+  line-height: 17px;
   padding: 7px 16px;
   cursor: pointer;
   width: 112px;
@@ -2293,17 +2323,21 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   gap: 6px;
   max-width: 220px;
   min-width: 0;
-  padding: 4px 6px 4px 12px;
+  /* 芯片高度 = 5+17+5+2(边框)=29px，与 .tab-button (7+17+7=31px) 接近，不撑高整条胶囊 */
+  padding: 5px 8px 5px 14px;
   border-radius: 999px;
   background: var(--color-bg);
   border: 1px solid var(--color-border);
   color: var(--color-text-strong);
   font-size: 13px;
   font-weight: 600;
+  line-height: 17px;
 }
 .project-nav-chip-icon {
   flex-shrink: 0;
   color: var(--color-text-muted);
+  display: flex;
+  align-items: center;
 }
 .project-nav-chip-label {
   min-width: 0;
@@ -2316,8 +2350,8 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
+  width: 18px;
+  height: 18px;
   margin: 0;
   padding: 0;
   border: none;
@@ -2331,6 +2365,93 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   background: var(--color-bg-muted);
   color: var(--color-text-strong);
 }
+/* 胶囊点击区：图标+项目名+下拉箭头，点开项目切换下拉。视觉并入 .project-nav-chip，自身无边框/背景 */
+.project-nav-chip-wrap {
+  position: relative;
+  z-index: 101;
+  display: inline-flex;
+  min-width: 0;
+}
+.project-nav-chip-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.project-nav-chip-caret {
+  flex-shrink: 0;
+  color: var(--color-text-muted);
+  transition: transform 0.15s ease;
+}
+.project-nav-chip-caret.is-open {
+  transform: rotate(180deg);
+}
+.project-nav-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 100;
+  min-width: 200px;
+  max-width: 280px;
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 4px;
+  background: var(--color-bg);
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+}
+.project-nav-menu-empty {
+  padding: 8px 10px;
+  font-size: 12px;
+  color: var(--color-text-muted);
+}
+.project-nav-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin: 0;
+  padding: 7px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-strong);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.3;
+  text-align: left;
+  cursor: pointer;
+}
+.project-nav-menu-item:hover {
+  background: var(--color-bg-muted);
+}
+.project-nav-menu-item.is-current {
+  background: var(--color-bg-muted);
+  font-weight: 600;
+}
+.project-nav-menu-check {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  color: var(--color-text-strong);
+}
+.project-nav-menu-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .project-nav-divider {
   flex-shrink: 0;
   width: 1px;
@@ -2343,8 +2464,8 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   gap: 6px;
 }
 .project-nav-tabs .tab-button {
-  width: auto;
   min-width: 64px;
+  padding: 7px 16px;
 }
 
 .conversation-tabs {

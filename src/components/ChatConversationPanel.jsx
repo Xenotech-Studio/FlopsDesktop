@@ -410,6 +410,7 @@ function ChatConversationPanel({
   /** 历史下拉打开时不播入场动画（与原 ChatTab effect 一致） */
   welcomeHistoryDropdownOpen = false,
   convSidebarOpenWidthPx = 0,
+  composerFocusTickle = 0,
 }) {
   const [messages, setMessages] = useState([]);
   /** 当前已渲染消息的同步快照：hydrate 在「撞上 save_merged_conversation 写空窗」时据此判定是否
@@ -3970,9 +3971,16 @@ function ChatConversationPanel({
    *  setTimeout(0) 兜一帧确保父层 chat-panel-layer 的 inert 已撤、focus 不被吞。 */
   const wasActiveRef = useRef(null);
   const prevBootLoadingRef = useRef(bootLoading);
+  const prevComposerFocusTickleRef = useRef(composerFocusTickle);
   useEffect(() => {
     const bootJustFinished = prevBootLoadingRef.current === true && bootLoading === false;
     prevBootLoadingRef.current = bootLoading;
+
+    // 退出 workspace 信号边：父层每次退出 workspace（project→null / docs→false）把 tickle +1。
+    // 本面板 isActive 仅随 conversationId 翻，workspace 是兄弟覆盖层、覆盖期间 isActive 恒不变，
+    // 故回到 chat 时没有 activationEdge 可借——tickle 是让这种"常驻 active 面板"补焦的唯一触发边。
+    const tickleEdge = composerFocusTickle !== prevComposerFocusTickleRef.current;
+    prevComposerFocusTickleRef.current = composerFocusTickle;
 
     if (showWelcomeChrome) return;
     if (!isActive) { wasActiveRef.current = false; return; }
@@ -3982,13 +3990,13 @@ function ChatConversationPanel({
     wasActiveRef.current = true;
 
     if (bootLoading) return; // composer 还 readOnly，等 bootLoading 翻 false 的那次重跑（bootJustFinished）再 focus
-    if (!activationEdge && !bootJustFinished) return;
+    if (!activationEdge && !bootJustFinished && !tickleEdge) return;
 
     const focusComposer = () => { composerRef.current?.focus?.(); };
     focusComposer();
     const t = window.setTimeout(focusComposer, 0);
     return () => window.clearTimeout(t);
-  }, [isActive, showWelcomeChrome, bootLoading]);
+  }, [isActive, showWelcomeChrome, bootLoading, composerFocusTickle]);
 
   /**
    * 草稿恢复：本面板激活后即经 coreApi IPC 取纯文本灌回 composer。

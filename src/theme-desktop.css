@@ -81,8 +81,11 @@ html[data-theme="dark"] .window-caption-btn-close:active {
   color: #ffffff;
 }
 
+/* 胶囊轨道须比页面底色(--dt-bg #121214)抬升一档，否则 track 与页面同色 → 胶囊框消失，
+   子 tab(Chats/Tasks/Info)失去纵向框感，看起来比浅色「矮」。浅色侧 track(#f3f4f6)本就比
+   白底页面深一档可见，这里用 --dt-raised 取得对称的可见对比。按钮盒高在明暗下本就一致(30px)。 */
 html[data-theme="dark"] .tabs {
-  background: var(--dt-bg);
+  background: var(--dt-raised);
   border-color: var(--dt-border);
 }
 

@@ -18,7 +18,7 @@
  */
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronRight, Folder, MessageSquare, Pencil, Search, Trash2, X } from 'lucide-react';
+import { ChevronRight, FileText, Folder, MessageSquare, Pencil, Search, Trash2, X } from 'lucide-react';
 import { buildAuthHeaders, setFlowtaskSession } from '../flowtaskCoreInit.js';
 import DeleteConversationModal from './DeleteConversationModal.jsx';
 import './conversation-sidebar.css';
@@ -136,6 +136,10 @@ function ConversationSidebar({
     selectedProjectId = null,
     /** 点击项目行（非箭头区域）→ 把整个 project 对象上拋给 ChatTab 进入项目工作区 */
     onSelectProject,
+    /** Docs 工作区是否打开（高亮侧栏 Docs 入口）；取代旧的顶栏 Docs 按钮 */
+    docsActive = false,
+    /** 点击 Docs 入口 → 进入 Docs 工作区 */
+    onSelectDocs,
 }) {
     const [query, setQuery] = useState('');
     const [projects, setProjects] = useState([]);
@@ -208,6 +212,23 @@ function ConversationSidebar({
         }, 40);
         return () => clearTimeout(t);
     }, [open, loadProjects]);
+
+    /** 侧边栏打开时数字键 1-9 选择第 N 个项目（对齐 Cmd+数字切换对话） */
+    useEffect(() => {
+        if (!open || projects.length === 0) return;
+        const onKey = (e) => {
+            if (e.metaKey || e.ctrlKey || e.altKey) return;
+            const n = parseInt(e.key, 10);
+            if (isNaN(n) || n < 1 || n > 9) return;
+            if (n > projects.length) return;
+            e.preventDefault();
+            const proj = projects[n - 1];
+            onSelectProject?.(proj);
+            onClose?.();
+        };
+        window.addEventListener("keydown", onKey);
+        return () => window.removeEventListener("keydown", onKey);
+    }, [open, projects, onSelectProject, onClose]);
 
     const loadProjectConversations = useCallback(
         async (pid) => {
@@ -330,7 +351,7 @@ function ConversationSidebar({
         if (searching) {
             return searchResults.map((c) => ({ key: `s:${c.id}`, kind: 'conv', conv: c }));
         }
-        const items = [];
+        const items = [{ key: 'docs', kind: 'docs' }];
         for (const p of sortedProjects) {
             const pid = String(p.id);
             items.push({ key: `p:${pid}`, kind: 'project', pid });
@@ -345,6 +366,7 @@ function ConversationSidebar({
         }
         return items;
     }, [searching, searchResults, sortedProjects, expandedIds, convByProject, visibleHistory]);
+    // 注意：navItems 默认态首项恒为 Docs 入口（kind:'docs'），故箭头键第 0 项即 Docs
 
     /** 当前高亮项的 key（-1 → null），下发给各行自判高亮 */
     const highlightKey = highlightIndex >= 0 ? (navItems[highlightIndex]?.key ?? null) : null;
@@ -381,13 +403,16 @@ function ConversationSidebar({
     const activateItem = useCallback(
         (item) => {
             if (!item) return;
-            if (item.kind === 'project') {
+            if (item.kind === 'docs') {
+                onSelectDocs?.();
+            }
+            else if (item.kind === 'project') {
                 const proj = projects.find((pp) => String(pp.id) === String(item.pid));
                 if (proj) onSelectProject(proj);
             }
             else openConv(item.conv);
         },
-        [onSelectProject, openConv, projects],
+        [onSelectDocs, onSelectProject, openConv, projects],
     );
 
     const focusSearch = useCallback(() => {
@@ -518,6 +543,33 @@ function ConversationSidebar({
                         )
                     ) : (
                         <>
+                            <div className="conv-sidebar-section conv-sidebar-section--docs">
+                                <ul className="conv-sidebar-list">
+                                    <li>
+                                        <div
+                                            className={`conv-sidebar-project conv-sidebar-docs${docsActive ? ' is-current' : ''}`}
+                                            title="Docs"
+                                            data-kb-highlight={highlightKey === 'docs' ? '' : undefined}
+                                        >
+                                            <button
+                                                type="button"
+                                                className="conv-sidebar-project-main"
+                                                onClick={() => onSelectDocs?.()}
+                                                aria-current={docsActive || undefined}
+                                            >
+                                                <FileText
+                                                    size={15}
+                                                    strokeWidth={2}
+                                                    aria-hidden
+                                                    className="conv-sidebar-project-icon"
+                                                />
+                                                <span className="conv-sidebar-project-name">Docs</span>
+                                            </button>
+                                        </div>
+                                    </li>
+                                </ul>
+                            </div>
+
                             <div className="conv-sidebar-section">
                                 <div className="conv-sidebar-section-title">项目</div>
                                 {projectsError ? (

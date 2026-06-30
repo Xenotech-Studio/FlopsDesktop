@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { FileText } from "lucide-react";
 import { formatAgentDisplayLabel } from "../utils/agentDisplay.js";
 import ChatConversationPanel from "./ChatConversationPanel.jsx";
 import ConversationSidebar from "./ConversationSidebar.jsx";
@@ -75,19 +76,37 @@ export default function ChatTab({
   setSelectedProject,
   projectSubTab = "chat",
   setProjectSubTab,
+  /** Docs 工作区开关，由 App 持有（与 selectedProject 互斥），见 index.js docsOpen 说明 */
+  docsOpen = false,
+  setDocsOpen,
+  composerFocusTickle,
+  /** index.js Esc+数字消费标记：数字被消费后 ChatTab Esc keyup 不再打开侧边栏 */
+  projectJumpEscConsumedRef,
+  /** 双击 Esc（500ms 内快速开→关侧边栏）时清除项目/Docs 工作区，切回全局 Chat */
+  onClearWorkspace,
 }) {
   const selectedProjectId = selectedProject ? String(selectedProject.id) : null;
+  /** 任一工作区（项目 / Docs）占据主区时，对话面板让位隐藏 */
+  const workspaceActive = Boolean(selectedProject) || docsOpen;
 
-  /** 左侧项目行被点：进入该项目工作区（默认 Chats sub-tab），并收起侧边栏 */
+  /** 左侧项目行被点：进入该项目工作区（默认 Chats sub-tab），并收起侧边栏；退出 Docs */
   const handleSelectProject = useCallback(
     (project) => {
       if (!project || project.id == null) return;
+      setDocsOpen?.(false);
       setSelectedProject?.(project);
       setProjectSubTab?.("chat");
       setHistoryDropdownOpen(false);
     },
-    [setSelectedProject, setProjectSubTab, setHistoryDropdownOpen],
+    [setDocsOpen, setSelectedProject, setProjectSubTab, setHistoryDropdownOpen],
   );
+
+  /** 左侧 Docs 入口被点：进入 Docs 工作区（与项目互斥），并收起侧边栏 */
+  const handleSelectDocs = useCallback(() => {
+    setSelectedProject?.(null);
+    setDocsOpen?.(true);
+    setHistoryDropdownOpen(false);
+  }, [setSelectedProject, setDocsOpen, setHistoryDropdownOpen]);
 
   /** 从项目工作区点开某对话：退出项目视图 + 在主 Chat 打开该对话 */
   const handleOpenConversationFromProject = useCallback(
@@ -174,27 +193,47 @@ export default function ChatTab({
     return () => window.removeEventListener('keydown', onKey);
   }, [handleRefreshConversation]);
 
-  /** Esc 切换侧边栏（对齐 CLI 行为）；有 modal 时跳过让 modal 自己收 Esc */
+  /** Esc 切换侧边栏（对齐 CLI 行为）；有 modal 时跳过让 modal 自己收 Esc。
+   *  Esc 改为 keyup 触发：按住不松配合数字键可直切项目（对齐 Cmd+数字切换对话的肌肉记忆）。
+   *  keydown 只标记 escHeldRef，不打开侧边栏。双击 Esc（500ms 内开→关）额外清除项目/Docs 工作区。 */
+  const escHeldRef = useRef(false);
+  const lastEscOpenTimeRef = useRef(0);
   useEffect(() => {
-    const onKey = (e) => {
+    const onDown = (e) => {
       if (e.key !== 'Escape') return;
-      // 有 modal 打开时不抢 Esc
       if (renameTarget || branchConfirmOpen || conversationInfoModalId || diagModalOpen) return;
-      // 侧边栏已打开 → Esc 收
+      // 侧边栏已打开 → Esc 立刻收（keydown，不等到 keyup）
       if (historyDropdownOpen) {
         e.preventDefault();
         e.stopPropagation();
-        sidebarRestorePendingRef.current = true; // 标记：这是 Esc 关，关闭后还焦点
+        sidebarRestorePendingRef.current = true;
         setHistoryDropdownOpen(false);
+        // 双击 Esc（500ms 内开→关）：清除项目/Docs 工作区回全局 Chat
+        if (Date.now() - lastEscOpenTimeRef.current < 500) {
+          onClearWorkspace?.();
+        }
         return;
       }
-      // 侧边栏关着 → Esc 打开：先存下当前焦点元素，侧边栏 focus 搜索框后好还回去
       e.preventDefault();
+      escHeldRef.current = true;
       sidebarPrevFocusRef.current = document.activeElement;
-      setHistoryDropdownOpen(true);
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    const onUp = (e) => {
+      if (e.key !== 'Escape') return;
+      if (escHeldRef.current) {
+        escHeldRef.current = false;
+        if (!projectJumpEscConsumedRef?.current) {
+          setHistoryDropdownOpen(true);
+          lastEscOpenTimeRef.current = Date.now();
+        }
+      }
+    };
+    window.addEventListener('keydown', onDown);
+    window.addEventListener('keyup', onUp);
+    return () => {
+      window.removeEventListener('keydown', onDown);
+      window.removeEventListener('keyup', onUp);
+    };
   }, [renameTarget, branchConfirmOpen, conversationInfoModalId, diagModalOpen, historyDropdownOpen, setHistoryDropdownOpen]);
 
   /** Esc 关闭侧边栏后，把焦点还给打开前聚焦的元素（对话输入框/文档编辑器等）。
@@ -351,9 +390,11 @@ export default function ChatTab({
         onClose={handleSidebarClose}
         selectedProjectId={selectedProjectId}
         onSelectProject={handleSelectProject}
+        docsActive={docsOpen}
+        onSelectDocs={handleSelectDocs}
       />
       <div className="chat-tab-main">
-      {!selectedProject && conversationList.length > 0 ? (
+      {!workspaceActive && conversationList.length > 0 ? (
       <div
         className="conversation-bar"
         inert={overlayActive || undefined}
@@ -524,10 +565,10 @@ export default function ChatTab({
 
       <div
         className="chat-panels-stack"
-        inert={overlayActive || selectedProject ? true : undefined}
-        aria-hidden={overlayActive || Boolean(selectedProject) || undefined}
-        /* 选中项目时不卸载对话面板（保住流式/草稿 state），仅隐藏让位给项目工作区 */
-        style={selectedProject ? { display: "none" } : undefined}
+        inert={overlayActive || workspaceActive ? true : undefined}
+        aria-hidden={overlayActive || workspaceActive || undefined}
+        /* 进入工作区（项目 / Docs）时不卸载对话面板（保住流式/草稿 state），仅隐藏让位 */
+        style={workspaceActive ? { display: "none" } : undefined}
       >
         {showWelcomeSlot ? (
           <div
@@ -581,6 +622,7 @@ export default function ChatTab({
                  非激活面板恒传 0，使其 cowriterWideTreeActive useMemo 在侧边栏开合时不重算、
                  不触发外置树列 mount/unmount——根治"一开侧边栏所有面板齐重算 layout"。 */
               convSidebarOpenWidthPx={welcomeSlotIsActive && historyDropdownOpen ? 296 : 0}
+              composerFocusTickle={composerFocusTickle}
               onConversationCreated={onWelcomeConversationCreated}
             />
           </div>
@@ -632,6 +674,7 @@ export default function ChatTab({
                 hideShortThinking={hideShortThinking}
                 /* 仅激活面板需随侧边栏宽度重算 wide-tree；非激活面板恒 0 → 侧边栏开合不连锁重算 */
                 convSidebarOpenWidthPx={isActive && historyDropdownOpen ? 296 : 0}
+                composerFocusTickle={composerFocusTickle}
               />
             </div>
           );
@@ -648,6 +691,14 @@ export default function ChatTab({
             activeTab={projectSubTab}
             onOpenConversation={handleOpenConversationFromProject}
           />
+        </div>
+      ) : docsOpen ? (
+        <div className="chat-project-workspace chat-docs-workspace">
+          <div className="chat-docs-placeholder">
+            <FileText size={40} strokeWidth={1.5} aria-hidden className="chat-docs-placeholder-icon" />
+            <h2 className="chat-docs-placeholder-title">Docs</h2>
+            <p className="chat-docs-placeholder-text">文档功能即将推出。</p>
+          </div>
         </div>
       ) : null}
       </div>

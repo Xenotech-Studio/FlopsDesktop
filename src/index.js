@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { Folder } from "lucide-react";
+import { createPortal } from "react-dom";
+import { Check, ChevronDown, FileText, Folder } from "lucide-react";
 import {
   DEFAULT_SERVER_URL,
   LAST_LAUNCHED_VERSION_KEY,
@@ -25,6 +26,7 @@ import { formatAgentDisplayLabel } from "./utils/agentDisplay.js";
 import { setFlowdocRemoteBase } from "./apis/file_to_url.js";
 import loginErrorMessage from "./utils/loginErrorMessage.js";
 import { installClientCompat, setDesktopApiContext } from "./lib/clientCompat.js";
+import { buildAuthHeaders } from "./flowtaskCoreInit.js";
 
 // 客户端最低支持版本网关：所有 fetch 自带 X-Client-Platform=desktop / Version，命中 426 弹强制升级遮罩
 installClientCompat();
@@ -52,7 +54,7 @@ function normalizeAppearanceMode(value) {
 const PROJECT_SUBTABS = [
   { key: "chat", label: "Chats" },
   { key: "graph", label: "Tasks" },
-  { key: "info", label: "Info" },
+  { key: "info", label: "项目信息" },
 ];
 
 /** 顺序与合法 key 以服务端 `allowlist_provider_catalog` 为准；legacy 人读标签仅对照 catalog 的 label */
@@ -106,8 +108,36 @@ function App() {
    * 需要知道当前项目与子 tab。ChatTab 通过 setter 回写、并据此渲染项目工作区 body。
    */
   const [selectedProject, setSelectedProject] = useState(null);
+  /** 项目名胶囊下拉：是否展开 + 拉到的项目列表（点开时按需 fetch /api/flowtask/projects） */
+  const [projectMenuOpen, setProjectMenuOpen] = useState(false);
+  const [projectMenuCoords, setProjectMenuCoords] = useState({ top: 0, left: 0 });
+  const [projectMenuList, setProjectMenuList] = useState([]);
   /** 项目工作区 sub-tab：'chat'(Chats) | 'graph'(Tasks) | 'info'(Info) */
   const [projectSubTab, setProjectSubTab] = useState("chat");
+  /**
+   * Docs 工作区是否打开（来自侧边栏 Docs 入口）。与 selectedProject 互斥：同一时刻只有一个工作区。
+   * 取代旧的顶栏 Docs 按钮——顶栏在此为真时替换成 Docs 名胶囊（与项目胶囊同构）。
+   */
+  const [docsOpen, setDocsOpen] = useState(false);
+  /** 对话 composer focus 信号：每次退出 workspace/切回 chat 时 +1，强制 active panel focus */
+  const [composerFocusTickle, setComposerFocusTickle] = useState(0);
+
+  /** 全局对话 composer 重新"可触达"时 +1，传下去给 ChatConversationPanel 强制 focus composer
+   *  （解决 F2→F1 / 双击 Esc 后不聚焦的 bug）。
+   *  composer 被挡住有两条独立路径，缺一不可：
+   *    1) 工作区覆盖：selectedProject 非空 / docsOpen → workspace 兄弟层盖在上面；
+   *    2) tab 隐藏：activeTab!=="chat" → 整个 ChatTab 被 hidden（display:none），composer 不在视口。
+   *  F2→F1 只翻 activeTab（settings↔chat），不动 selectedProject/docsOpen，故旧的"退工作区"信号
+   *  恒不触发——必须把 activeTab 也并进可触达判据。reachable false→true 即为补焦边。
+   *  init null：首帧只记录、不补焦，避免 mount 时空打一发。 */
+  const prevChatReachableRef = useRef(null);
+  useEffect(() => {
+    const reachable = activeTab === "chat" && !selectedProject && !docsOpen;
+    if (prevChatReachableRef.current === false && reachable) {
+      setComposerFocusTickle((n) => n + 1);
+    }
+    prevChatReachableRef.current = reachable;
+  }, [activeTab, selectedProject, docsOpen]);
   const [userId, setUserId] = useState("");
   const [password, setPassword] = useState("");
   const [session, setSession] = useState(null);
@@ -237,6 +267,7 @@ function App() {
   const [winCaptionMaximized, setWinCaptionMaximized] = useState(false);
   const modelMenuRef = useRef(null);
   const agentMenuRef = useRef(null);
+  const projectChipRef = useRef(null);
   const historyDropdownRef = useRef(null);
   const tabContextMenuRef = useRef(null);
   const hasMergedPersistedOpenRef = useRef(false);
@@ -443,6 +474,9 @@ function App() {
       if (agentMenuRef.current && !agentMenuRef.current.contains(event.target)) {
         setAgentMenuOpen(false);
       }
+      if (projectChipRef.current && !projectChipRef.current.contains(event.target)) {
+        setProjectMenuOpen(false);
+      }
       if (historyDropdownRef.current && !historyDropdownRef.current.contains(event.target)) {
         setHistoryDropdownOpen(false);
       }
@@ -455,6 +489,166 @@ function App() {
       document.removeEventListener("mousedown", handleDocumentPointerDown);
     };
   }, []);
+
+  /**
+   * 点击项目名胶囊 → 切换下拉。展开时按需拉一次项目列表（与 ConversationSidebar 同源 /api/flowtask/projects，
+   * 同样的归档置底 + 名称本地化排序），让用户能直接跳到其他项目。
+   */
+  const handleToggleProjectMenu = useCallback(() => {
+    setProjectMenuOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        if (projectChipRef.current) {
+          const r = projectChipRef.current.getBoundingClientRect();
+          setProjectMenuCoords({ top: r.bottom + 6, left: r.left });
+        }
+        const base = String(session?.server_base_url || "").trim().replace(/\/$/, "");
+        if (base) {
+          (async () => {
+            try {
+              const res = await fetch(`${base}/api/flowtask/projects`, { headers: buildAuthHeaders() });
+              if (!res.ok) throw new Error(`HTTP ${res.status}`);
+              const data = await res.json();
+              const list = Array.isArray(data) ? data : (Array.isArray(data?.projects) ? data.projects : []);
+              list.sort((a, b) => {
+                const aa = a?.archived ? 1 : 0;
+                const ab = b?.archived ? 1 : 0;
+                if (aa !== ab) return aa - ab;
+                return String(a?.name || "").localeCompare(String(b?.name || ""), "zh-Hans-CN");
+              });
+              setProjectMenuList(list);
+            } catch {
+              // 拉取失败保留上次列表（至少含当前项目），不打断切换交互
+            }
+          })();
+        }
+      }
+      return next;
+    });
+  }, [session?.server_base_url]);
+
+  const handlePickProject = useCallback((proj) => {
+    setSelectedProject(proj);
+    setProjectMenuOpen(false);
+  }, []);
+
+  /**
+   * Mount 后（session 就绪即拉一次）预加载项目列表，让 Esc+数字能直切项目而无需先点开胶囊下拉。
+   * 与 handleToggleProjectMenu 同源 /api/flowtask/projects（归档置底 + 名称本地化排序）。
+   */
+  useEffect(() => {
+    const base = String(session?.server_base_url || "").trim().replace(/\/$/, "");
+    if (!base) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(`${base}/api/flowtask/projects`, { headers: buildAuthHeaders() });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const list = Array.isArray(data) ? data : (Array.isArray(data?.projects) ? data.projects : []);
+        list.sort((a, b) => {
+          const aa = a?.archived ? 1 : 0;
+          const ab = b?.archived ? 1 : 0;
+          if (aa !== ab) return aa - ab;
+          return String(a?.name || "").localeCompare(String(b?.name || ""), "zh-Hans-CN");
+        });
+        if (!cancelled) setProjectMenuList(list);
+      } catch {
+        // 预加载失败静默：handleToggleProjectMenu 点开胶囊时还会再拉一次
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [session?.server_base_url]);
+
+  /**
+   * Esc + 数字 1-9 直切到第 N 个项目工作区（对齐 Cmd+数字切换已打开对话的肌肉记忆）。
+   * 按住 Esc 记 escHeldRef，配合数字键消费；松开 Esc 清标记。projectMenuList 已在上面 mount 预加载。
+   * 项目工作区仅在 activeTab==="chat" 时可见（见渲染处 selectedProject && activeTab==="chat"），故先切回 chat。
+   */
+  const projectJumpEscHeldRef = useRef(false);
+  /** 跨组件信号：ChatTab Esc keyup 检查此标记，若已被 index.js 数字消费则跳过开侧栏 */
+  const projectJumpEscConsumedRef = useRef(false);
+  useEffect(() => {
+    const onDown = (e) => {
+      if (e.key === "Escape") {
+        projectJumpEscHeldRef.current = true;
+        projectJumpEscConsumedRef.current = false;
+        return;
+      }
+      if (!projectJumpEscHeldRef.current) return;
+      // Esc + ` → 打开 Docs（用 code 避开输入法中英文差异）
+      if (e.code === "Backquote") {
+        e.preventDefault();
+        projectJumpEscHeldRef.current = false;
+        projectJumpEscConsumedRef.current = true;
+        setSelectedProject(null);
+        setDocsOpen(true);
+        return;
+      }
+      const n = parseInt(e.key, 10);
+      if (isNaN(n) || n < 1 || n > 9) return;
+      const proj = projectMenuList[n - 1];
+      if (!proj) return;
+      e.preventDefault();
+      // 不清 held——按住 Esc 可以继续按数字切换到别的项目，直到松开 Esc
+      projectJumpEscConsumedRef.current = true;
+      if (activeTab !== "chat") setActiveTab("chat");
+      setDocsOpen(false);
+      setSelectedProject(proj);
+      setProjectSubTab("chat");
+    };
+    const onUp = (e) => {
+      if (e.key === "Escape") {
+        projectJumpEscHeldRef.current = false;
+        // 注意：不要在这里 reset projectJumpEscConsumedRef。它和 ChatTab 的 Esc keyup
+        // 都挂在 window 上，触发顺序不保证；若 index.js 的 keyup 先跑会把标记清成 false，
+        // ChatTab keyup 读到 false 就误开侧边栏。consumed 已在每次 Esc keydown（上面）重置，
+        // 这里留给 ChatTab keyup 读完即可。
+      }
+    };
+    window.addEventListener("keydown", onDown);
+    window.addEventListener("keyup", onUp);
+    return () => {
+      window.removeEventListener("keydown", onDown);
+      window.removeEventListener("keyup", onUp);
+    };
+  }, [projectMenuList, activeTab]);
+
+  /** F1–F... → 当前上下文的第 N 个顶部 tab（不数的按 n 切）。
+   *  Global Chat 态：F1=Chat, F2=Settings
+   *  Project 态：F1=Chats, F2=Tasks, F3=Info
+   *  Docs 态 / Settings 页：不响应 */
+  useEffect(() => {
+    const onDown = (e) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const m = e.key.match(/^F(\d+)$/);
+      if (!m) return;
+      const n = parseInt(m[1], 10);
+      if (isNaN(n) || n < 1) return;
+      e.preventDefault();
+      // 项目工作区（chat 页 + 选中 project）：切项目子 tab
+      if (activeTab === "chat" && selectedProject) {
+        const idx = n - 1;
+        if (idx < PROJECT_SUBTABS.length) setProjectSubTab(PROJECT_SUBTABS[idx].key);
+        return;
+      }
+      // 全局 Chat 页（无项目且非 Docs）：切 Chat / Settings
+      if (activeTab === "chat" && !selectedProject && !docsOpen) {
+        if (n === 1) setActiveTab("chat");
+        else if (n === 2) setActiveTab("settings");
+        return;
+      }
+      // 设置页：F1 回到 Chat
+      if (activeTab === "settings") {
+        if (n === 1) setActiveTab("chat");
+        return;
+      }
+    };
+    window.addEventListener("keydown", onDown);
+    return () => window.removeEventListener("keydown", onDown);
+  }, [activeTab, selectedProject, docsOpen]);
 
   useEffect(() => {
     if (!session || !coreApi || typeof coreApi.getModelConfig !== "function") {
@@ -854,6 +1048,7 @@ function App() {
   function openOrSelectConversation(id, seed = null) {
     if (!id) return;
     setHistoryDropdownOpen(false);
+    setDocsOpen(false);
     setConversationId(id);
     setConversationList((prev) => {
       if (prev.some((c) => c.id === id)) return prev;
@@ -1294,6 +1489,7 @@ function App() {
    */
   function resetToWelcomeChatLayout() {
     setSelectedProject(null);
+    setDocsOpen(false);
     setConversationList([]);
     setConversationId("");
     setWelcomeAdoptedCid("");
@@ -2001,26 +2197,81 @@ function App() {
             selectedProject && activeTab === "chat" ? (
               // 选中项目时：全局顶栏替换为「项目名胶囊 + 关闭叉 | 项目子 tab」
               <div className="tabs tabs--project">
-                <div
-                  className="project-nav-chip"
-                  title={selectedProject.name || "(未命名项目)"}
-                >
-                  <Folder size={14} strokeWidth={2} aria-hidden className="project-nav-chip-icon" />
-                  <span className="project-nav-chip-label">
-                    {selectedProject.name || "(未命名项目)"}
-                  </span>
-                  <button
-                    type="button"
-                    className="project-nav-chip-close"
-                    onClick={() => setSelectedProject(null)}
-                    title="退出项目，返回对话列表"
-                    aria-label="退出项目"
-                  >
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                      <line x1="18" y1="6" x2="6" y2="18" />
-                      <line x1="6" y1="6" x2="18" y2="18" />
-                    </svg>
-                  </button>
+                <div className="project-nav-chip-wrap" ref={projectChipRef}>
+                  <div className="project-nav-chip">
+                    <button
+                      type="button"
+                      className="project-nav-chip-trigger"
+                      onClick={handleToggleProjectMenu}
+                      aria-haspopup="menu"
+                      aria-expanded={projectMenuOpen}
+                      title={selectedProject.name || "(未命名项目)"}
+                    >
+                      <Folder size={14} strokeWidth={2} aria-hidden className="project-nav-chip-icon" />
+                      <span className="project-nav-chip-label">
+                        {selectedProject.name || "(未命名项目)"}
+                      </span>
+                      <ChevronDown
+                        size={13}
+                        strokeWidth={2.5}
+                        aria-hidden
+                        className={`project-nav-chip-caret${projectMenuOpen ? " is-open" : ""}`}
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      className="project-nav-chip-close"
+                      onClick={() => setSelectedProject(null)}
+                      title="退出项目，返回对话列表"
+                      aria-label="退出项目"
+                    >
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <line x1="18" y1="6" x2="6" y2="18" />
+                        <line x1="6" y1="6" x2="18" y2="18" />
+                      </svg>
+                    </button>
+                  </div>
+                  {projectMenuOpen
+                    ? createPortal(
+                        <div
+                          className="project-nav-menu"
+                          role="menu"
+                          aria-label="切换项目"
+                          style={{
+                            position: "fixed",
+                            top: `${projectMenuCoords.top}px`,
+                            left: `${projectMenuCoords.left}px`,
+                          }}
+                        >
+                          {projectMenuList.length === 0 ? (
+                            <div className="project-nav-menu-empty">暂无其他项目</div>
+                          ) : (
+                            projectMenuList.map((p) => {
+                              const isCurrent = String(p.id) === String(selectedProject.id);
+                              return (
+                                <button
+                                  key={p.id}
+                                  type="button"
+                                  role="menuitemradio"
+                                  aria-checked={isCurrent}
+                                  className={`project-nav-menu-item${isCurrent ? " is-current" : ""}`}
+                                  onClick={() => handlePickProject(p)}
+                                  title={p.name || "(未命名项目)"}
+                                >
+                                  <span className="project-nav-menu-check" aria-hidden>
+                                    {isCurrent ? <Check size={14} strokeWidth={2.5} /> : null}
+                                  </span>
+                                  <span className="project-nav-menu-label">
+                                    {p.name || "(未命名项目)"}
+                                  </span>
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>,
+                        document.body,
+                      )
+                    : null}
                 </div>
                 <span className="project-nav-divider" aria-hidden="true" />
                 <div className="project-nav-tabs" role="tablist" aria-label="项目视图">
@@ -2038,6 +2289,26 @@ function App() {
                   ))}
                 </div>
               </div>
+            ) : docsOpen && activeTab === "chat" ? (
+              // Docs 工作区：全局顶栏替换为「Docs 名胶囊 + 关闭叉」（与项目胶囊同构，无子 tab）
+              <div className="tabs tabs--project">
+                <div className="project-nav-chip" title="Docs">
+                  <FileText size={14} strokeWidth={2} aria-hidden className="project-nav-chip-icon" />
+                  <span className="project-nav-chip-label">Docs</span>
+                  <button
+                    type="button"
+                    className="project-nav-chip-close"
+                    onClick={() => setDocsOpen(false)}
+                    title="退出 Docs，返回对话列表"
+                    aria-label="退出 Docs"
+                  >
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <line x1="18" y1="6" x2="6" y2="18" />
+                      <line x1="6" y1="6" x2="18" y2="18" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
             ) : (
               <div className="tabs">
                 <button
@@ -2046,14 +2317,6 @@ function App() {
                   className={`tab-button${activeTab === "chat" ? " is-active" : ""}`}
                 >
                   Chat
-                </button>
-                <button
-                  type="button"
-                  disabled
-                  title="即将推出"
-                  className="tab-button is-disabled"
-                >
-                  Docs
                 </button>
                 <button
                   type="button"
@@ -2138,6 +2401,11 @@ function App() {
               setSelectedProject={setSelectedProject}
               projectSubTab={projectSubTab}
               setProjectSubTab={setProjectSubTab}
+              docsOpen={docsOpen}
+              setDocsOpen={setDocsOpen}
+              composerFocusTickle={composerFocusTickle}
+              projectJumpEscConsumedRef={projectJumpEscConsumedRef}
+              onClearWorkspace={() => { setSelectedProject(null); setDocsOpen(false); }}
             />
           ) : null}
 

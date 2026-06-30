@@ -415,3 +415,9 @@
 .conv-sidebar-project-children {
     padding-top: 1px;
 }
+
+/* Docs 入口：复用项目行的 hover / is-current 视觉，但作为侧栏顶部的独立一级入口，
+   单独成 section、与下方「项目」分组只留小间距（覆盖 section 间默认 20px）。 */
+.conv-sidebar-section--docs + .conv-sidebar-section {
+    margin-top: 8px;
+}
