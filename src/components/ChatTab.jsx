@@ -163,6 +163,17 @@ export default function ChatTab({
     return () => window.removeEventListener("keydown", onKey);
   }, [conversationList, openOrSelectConversation]);
 
+  /** Cmd/Ctrl+R 拦截 Electron 页面刷新 → 改为刷新当前对话 */
+  useEffect(() => {
+    const onKey = (e) => {
+      if (!(e.metaKey || e.ctrlKey) || e.key !== 'r') return;
+      e.preventDefault();
+      handleRefreshConversation();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [handleRefreshConversation]);
+
   /** Esc 切换侧边栏（对齐 CLI 行为）；有 modal 时跳过让 modal 自己收 Esc */
   useEffect(() => {
     const onKey = (e) => {
