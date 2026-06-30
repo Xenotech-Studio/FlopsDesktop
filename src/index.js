@@ -188,6 +188,7 @@ function App() {
   const [bootRestoring, setBootRestoring] = useState(true);
   /** 各已挂载 Panel 是否正在流式回答（tab 右侧 loading，关闭 tab 时随列表修剪） */
   const [panelStreamingById, setPanelStreamingById] = useState({});
+  const [panelUnreadById, setPanelUnreadById] = useState({});
   /** 历史对话下拉的完整列表（打开下拉时从服务端拉取） */
   const [historyList, setHistoryList] = useState([]);
   /** 上次持久化的「已打开」对话（打开历史时从主进程读取，用于显示灰色 is-open） */
@@ -384,6 +385,15 @@ function App() {
         if (prev[id] === true) return prev;
         return { ...prev, [id]: true };
       }
+      if (!(id in prev)) return prev;
+      const { [id]: _removed, ...rest } = prev;
+      return rest;
+    });
+  }, []);
+
+  const clearPanelUnread = useCallback((id) => {
+    if (!id) return;
+    setPanelUnreadById((prev) => {
       if (!(id in prev)) return prev;
       const { [id]: _removed, ...rest } = prev;
       return rest;
@@ -1008,6 +1018,11 @@ function App() {
         setPanelStreamingById(
           Object.fromEntries(Object.entries(ev.running).filter(([, v]) => v === true)),
         );
+        if (ev.unread && typeof ev.unread === "object") {
+          setPanelUnreadById(
+            Object.fromEntries(Object.entries(ev.unread).filter(([, v]) => v === true)),
+          );
+        }
       } else if (ev.type === "conversation_run" && ev.conversation_id != null) {
         const id = String(ev.conversation_id).trim();
         if (!id) return;
@@ -1034,7 +1049,21 @@ function App() {
         } catch {
           /* ignore */
         }
-      } else if (ev.type === "conversation_unread" || ev.type === "sidebar_refresh") {
+      } else if (ev.type === "conversation_unread" && ev.conversation_id != null) {
+        const id = String(ev.conversation_id).trim();
+        if (id) {
+          setPanelUnreadById((prev) => {
+            if (ev.unread) {
+              if (prev[id] === true) return prev;
+              return { ...prev, [id]: true };
+            }
+            if (!(id in prev)) return prev;
+            const { [id]: _removed, ...rest } = prev;
+            return rest;
+          });
+        }
+        try { window.dispatchEvent(new Event("conversation-updated")); } catch { /* ignore */ }
+      } else if (ev.type === "sidebar_refresh") {
         try {
           window.dispatchEvent(new Event("conversation-updated"));
         } catch {
@@ -1056,6 +1085,7 @@ function App() {
     if (!id) return;
     setHistoryDropdownOpen(false);
     setConversationId(id);
+    clearPanelUnread(id);
   }
 
   /** 从历史或外部打开：保证在已打开列表中并选中（各 Panel 自行 getConversation） */
@@ -2390,6 +2420,8 @@ function App() {
               handleSelectModel={handleSelectModel}
               updateConversationMeta={updateConversationMeta}
               panelStreamingById={panelStreamingById}
+              panelUnreadById={panelUnreadById}
+              clearPanelUnread={clearPanelUnread}
               onPanelStreamingChange={onPanelStreamingChange}
               onPanelError={setError}
               showTokenUsageInChat={showTokenUsageInChat}

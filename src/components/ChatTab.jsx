@@ -43,6 +43,8 @@ export default function ChatTab({
   updateConversationMeta,
   onPanelError,
   panelStreamingById,
+  panelUnreadById,
+  clearPanelUnread,
   onPanelStreamingChange,
   showTokenUsageInChat,
   usageCurrencyDisplay,
@@ -446,11 +448,12 @@ export default function ChatTab({
           <div className="conversation-tabs">
             {conversationList.map((c) => {
               const tabStreaming = Boolean(panelStreamingById?.[c.id]);
+              const tabUnread = !tabStreaming && Boolean(panelUnreadById?.[c.id]);
               return (
               <button
                 key={c.id}
                 type="button"
-                className={`conversation-tab${conversationId === c.id ? " is-active" : ""}${tabStreaming ? " is-streaming" : ""}${tabDragId === c.id ? " is-dragging" : ""}${tabDropTarget && tabDropTarget.id === c.id ? (tabDropTarget.after ? " drag-over-after" : " drag-over-before") : ""}`}
+                className={`conversation-tab${conversationId === c.id ? " is-active" : ""}${tabStreaming ? " is-streaming" : ""}${tabUnread ? " is-unread" : ""}${tabDragId === c.id ? " is-dragging" : ""}${tabDropTarget && tabDropTarget.id === c.id ? (tabDropTarget.after ? " drag-over-after" : " drag-over-before") : ""}`}
                 onClick={() => selectConversation(c.id)}
                 onContextMenu={(e) => {
                   e.preventDefault();
@@ -468,6 +471,8 @@ export default function ChatTab({
                   <span className="conversation-tab-stream-slot" aria-hidden="true">
                     <span className="conversation-tab-stream-spinner" />
                   </span>
+                ) : tabUnread ? (
+                  <span className="conversation-tab-unread-dot" aria-label="有新回复" title="新回复" />
                 ) : null}
                 <span className="conversation-tab-close" aria-hidden="true">
                   <span

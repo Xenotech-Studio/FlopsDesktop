@@ -2586,6 +2586,16 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   border-color: rgba(232, 232, 232, 0.22);
   border-top-color: rgba(248, 248, 248, 0.85);
 }
+/* 未读绿点：与 Web 侧栏 inbox-unread-check 同语义 */
+.conversation-tab-unread-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #22c55e;
+  flex-shrink: 0;
+  margin-left: 2px;
+}
 /* 关闭区域容器：仅可交互区可点，渐变层不挡事件 */
 .conversation-tab-close {
   position: absolute;
