@@ -1542,7 +1542,22 @@ html[data-theme="dark"] .cowriter-doc-catalog-inline-btn:hover {
 }
 
 html[data-theme="dark"] .cowriter-flowdoc-tree-panel--open {
-  box-shadow: 4px 0 28px rgba(0, 0, 0, 0.45);
+  box-shadow: none;
+}
+
+/* 外部模式 .cowriter-external-tree-wrap 下的 panel 特异性 0-2-0，需升到 0-2-2 以上才能覆盖 */
+html[data-theme="dark"] .cowriter-external-tree-wrap .cowriter-flowdoc-tree-panel {
+  background: transparent;
+}
+
+/* 滑动面板模式：特异性 0-1-2 > 0-1-0，直接覆盖即可 */
+html[data-theme="dark"] .cowriter-flowdoc-tree-panel {
+  background: var(--dt-bg);
+}
+
+/* backdrpo 浅色用 --color-text 18% 混合接近白底，暗色下 --color-text=#e5e5e5 变浅灰条 */
+html[data-theme="dark"] .cowriter-flowdoc-tree-backdrop {
+  background: transparent;
 }
 
 .cowriter-flowdoc-tree-backdrop--fixed {

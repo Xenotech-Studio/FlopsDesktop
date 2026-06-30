@@ -1827,3 +1827,50 @@ html[data-theme="dark"] .conversation-info-summary-link {
 html[data-theme="dark"] .conversation-info-summary-link:hover {
   color: #a8d0ff;
 }
+
+/* 文档目录侧边栏（宽度足够时挂在 chat 左侧独立成列）：须与页面底色 --dt-bg(#121214) 一致。
+   基础规则(conversation-sidebar.css)用 --color-bg，但暗色下 --color-bg=--dt-raised(#1a1a1f 抬升面)
+   比页面底色亮一档 → 侧边栏整列出现可见色差。与 .conversation-bar / .tabs 同法改用 --dt-bg。
+   注：内部 .conv-sidebar-search 搜索胶囊仍用 --color-bg(抬升面) 作为 input 对比，刻意不改。 */
+html[data-theme="dark"] .conv-sidebar {
+  background: var(--dt-bg);
+}
+
+/* ───────────────────────────────────────────────────────────────────────
+   浮层/卡片背景补漏：以下基样式（app.css / 各组件 css）用「白/浅灰」硬值，或读
+   暗色下未定义的变量（--color-bg-card、--bg-elevated 在暗色 :root 没有定义 →
+   fallback #fff），导致暗色下显示为刺眼白板。这些都是抬升的浮层/卡片/toast，
+   统一覆盖为抬升面 --dt-raised（与 .model-menu / .*-context-menu 同色）；代码块
+   用页面底 --dt-bg（与 .markdown-content pre 一致）。只在暗色下覆盖，不动浅色原规则。 */
+
+/* 附件「+」菜单：app.css 已有暗色规则但只补了 box-shadow，背景仍是
+   var(--color-bg-card, #fff)（暗色无 --color-bg-card 定义）→ 白底浮层。
+   菜单项字色用 var(--color-text) 自适应，仅需补背景。 */
+html[data-theme="dark"] .composer-attach-menu {
+  background: var(--dt-raised);
+}
+
+/* 听写错误气泡：同样 var(--color-bg-card, #fff) → 白底；红字/红边在深色抬升面上仍清晰。 */
+html[data-theme="dark"] .composer-dictation-error {
+  background: var(--dt-raised);
+}
+
+/* 设置页通用卡片：var(--bg-elevated, #fff)（暗色无 --bg-elevated 定义）→ 白卡；
+   边框走 --color-border 已自适应，仅需补背景。 */
+html[data-theme="dark"] .settings-card {
+  background: var(--dt-raised);
+}
+
+/* RichEditor flowdoc toast（FlowDocToast.css）：硬编码 #fff 底 + #37352f(Notion 深) 正文，
+   暗色下白底深字双重不可读。底改抬升面、正文改亮字。 */
+html[data-theme="dark"] .flowdoc-toast-host {
+  background: var(--dt-raised);
+}
+html[data-theme="dark"] .flowdoc-toast-host__content {
+  color: var(--dt-text);
+}
+
+/* document-block-editor 代码块：硬编码 #f5f5f5 浅灰；与 .markdown-content pre 统一改页面底。 */
+html[data-theme="dark"] .document-block-editor pre {
+  background: var(--dt-bg);
+}
