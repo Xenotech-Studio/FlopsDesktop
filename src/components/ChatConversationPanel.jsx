@@ -4036,102 +4036,123 @@ function ChatConversationPanel({
   useEffect(() => () => flushComposerDraft(), [flushComposerDraft]);
 
   /**
-   * Cmd/Ctrl + ↑↓ 滚动消息区（无论焦点在哪，等价于手动滚消息列表）。
-   * 使用 window keydown 而非容器 onKeyDown，确保输入框聚焦时不丢事件。
+   * Cmd/Ctrl + ↑↓ 滚动消息区（无论焦点在哪）。
+   *
+   * 约束：macOS 在 Cmd 按住时会吞掉箭头的 keyup，但浏览器 key-repeat 正常触发。
+   * 因此 repeat 事件是"键仍被按住"的唯一证据，用它驱动并维持连贯滚动：
+   *   · 单击（无 repeat）        → smooth 跳一次（松箭头不会进入连滚）
+   *   · 按住（repeat 到达）      → rAF 时间基匀速连滚（任意刷新率/key-repeat 速度都稳）
+   *   · 松箭头（repeat 停）      → 自适应心跳超时后停（无需 keyup）
+   *   · 400ms 内两次单击 ↓        → 滚到底
+   *   · 松 Cmd / 失焦            → 立即停
    */
   useEffect(() => {
-    // ── 可调常量 ──
-    const DEAD_FRAMES = 4; // 前 N 帧不滚（~67ms @60fps），用于区分「单击」与「长按」
-    const DBL_TAP_MS = 400; // 两次 ↓ 间隔 < 此值 → 一滚到底
-    const JUMP_PX = 100; // 单击跳跃
-    const JUMP_PX_FAST = 400; // Shift+单击跳跃
-    const HOLD_PX = 18; // 长按每帧滚动量（~1080px/s）
-    const HOLD_PX_FAST = 54; // Shift+长按每帧（~3×）
+    if (!isActive) return undefined;
 
+    const DBL_TAP_MS = 350;        // 两次单击 ↓ 触发"到底"的窗口
+    const JUMP_PX = 100;           // 单击跳距
+    const JUMP_PX_FAST = 400;      // Shift 单击跳距
+    const HOLD_V = 1080;           // 连滚速度 px/秒（≈18px@60fps）
+    const HOLD_V_FAST = 3240;      // Shift 连滚速度 px/秒（≈54px@60fps）
+    const FIRST_GRACE_MS = 250;    // 收到首个 repeat 后、撑到第二个 repeat 的宽限
+    const DEADLINE_MIN = 120;      // 心跳超时下限（key-repeat 很快时）
+    const DEADLINE_MAX = 500;      // 心跳超时上限（key-repeat 很慢时，封顶让松手别太迟）
+
+    let activeKey = null;          // 当前方向键（决定滚动方向），null = 未滚
     let raf = 0;
-    let activeKey = null;
-    let frameCount = 0;
-    let lastDownTap = 0;
+    let lastRepeatTime = 0;        // 上一次 repeat 时间，0 = 尚未收到
+    let stopDeadline = 0;          // 超过此刻无新 repeat → 视为松手
+    let lastFrameT = 0;            // 上一帧 rAF 时间戳（时间基匀速用）
+    let acc = 0;                   // 亚像素累加，避免取整丢速
+    let lastDownTapTime = 0;       // 上一次单击 ↓ 的时间（双击检测）
     let shiftHeld = false;
 
-    /* rAF 循环：前 DEAD_FRAMES 帧为「死区」不滚，之后每帧滚动。keyup 时视 frameCount 决定单击/长按 */
-    const loop = () => {
-      const el = chatAreaRef.current;
-      if (!el || !activeKey) return;
-      frameCount++;
-      if (frameCount > DEAD_FRAMES) {
-        const dir = activeKey === "ArrowUp" ? -1 : 1;
-        const px = shiftHeld ? HOLD_PX_FAST : HOLD_PX;
-        el.scrollBy({ top: dir * px, behavior: "auto" });
-      }
-      raf = requestAnimationFrame(loop);
-    };
-
     const stop = () => {
-      activeKey = null;
       if (raf) { cancelAnimationFrame(raf); raf = 0; }
+      activeKey = null;
+      lastRepeatTime = 0;
+      lastFrameT = 0;
+      acc = 0;
     };
 
-    // ── 事件处理 ──
+    const frame = (t) => {
+      if (!activeKey) { raf = 0; return; }
+      if (Date.now() > stopDeadline) { stop(); return; }
+      const el = chatAreaRef.current;
+      if (!el) { raf = 0; return; }
+      const dt = lastFrameT ? Math.min(50, t - lastFrameT) : 16;
+      lastFrameT = t;
+      const v = shiftHeld ? HOLD_V_FAST : HOLD_V;
+      acc += (activeKey === 'ArrowUp' ? -1 : 1) * v * (dt / 1000);
+      const whole = Math.trunc(acc);
+      if (whole !== 0) { el.scrollBy({ top: whole, behavior: 'auto' }); acc -= whole; }
+      raf = requestAnimationFrame(frame);
+    };
 
     const onKeyDown = (e) => {
-      if (e.key === "Shift") { shiftHeld = true; return; }
-      if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+      if (e.key === 'Shift') { shiftHeld = true; return; }
+      if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
       if (!(e.metaKey || e.ctrlKey)) return;
       e.preventDefault();
       shiftHeld = e.shiftKey;
-      if (e.repeat) return; // 系统 auto-repeat 忽略
 
       const el = chatAreaRef.current;
       if (!el) return;
+      const now = Date.now();
 
-      // 双击 ↓ → 到底
-      if (e.key === "ArrowDown") {
-        const now = Date.now();
-        if (now - lastDownTap < DBL_TAP_MS) {
-          lastDownTap = 0;
-          stop();
-          el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-          return;
+      // ── 按住中的 repeat：键仍被按下的唯一证据 → 驱动/维持连滚 ──
+      if (e.repeat) {
+        const interval = lastRepeatTime ? now - lastRepeatTime : 0;
+        lastRepeatTime = now;
+        stopDeadline = now + (interval > 0
+          ? Math.min(DEADLINE_MAX, Math.max(DEADLINE_MIN, interval * 2.2))
+          : FIRST_GRACE_MS);
+        activeKey = e.key;                 // 支持按住中切换方向
+        if (!raf) {
+          lastDownTapTime = 0;             // 进入连滚 → 取消双击配对，避免误触
+          lastFrameT = 0;
+          raf = requestAnimationFrame(frame);
         }
-        lastDownTap = now;
+        return;
       }
 
-      // 启动 rAF，前 DEAD_FRAMES 帧不滚（死区）。keyup 时据此判断单击/长按
+      // ── 首次按下 (e.repeat === false) ──
+
+      // 双击 ↓ → 到底
+      if (e.key === 'ArrowDown' && lastDownTapTime && now - lastDownTapTime < DBL_TAP_MS) {
+        lastDownTapTime = 0;
+        stop();
+        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+        return;
+      }
+
       activeKey = e.key;
-      frameCount = 0;
-      if (raf) cancelAnimationFrame(raf);
-      raf = requestAnimationFrame(loop);
+      if (e.key === 'ArrowDown') lastDownTapTime = now;
+
+      // 单击跳（smooth）。若此后键仍按住，repeat 会自然接管为连滚。
+      const dist = (e.shiftKey ? JUMP_PX_FAST : JUMP_PX) * (e.key === 'ArrowUp' ? -1 : 1);
+      el.scrollBy({ top: dist, behavior: 'smooth' });
     };
 
     const onKeyUp = (e) => {
-      if (e.key === "Shift") { shiftHeld = false; return; }
-      if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
-      // 不判 modifier：用户可能先松 Cmd 再松箭头，只认 key 本身
-      if (e.key !== activeKey) return;
-      e.preventDefault();
-
-      // 仍在死区内 → 单击（未进入长按）→ 跳一次
-      if (frameCount <= DEAD_FRAMES) {
-        const el = chatAreaRef.current;
-        if (el) {
-          const dir = e.key === "ArrowUp" ? -1 : 1;
-          const dist = shiftHeld ? JUMP_PX_FAST : JUMP_PX;
-          el.scrollBy({ top: dir * dist, behavior: "smooth" });
-        }
-      }
-      // 无论单击/长按，松手即停
-      stop();
+      if (e.key === 'Shift') { shiftHeld = false; return; }
+      if (e.key === 'Meta' || e.key === 'Control') { stop(); return; }
+      // 非 macOS+Cmd 场景下箭头 keyup 会正常触发 → 立即停
+      if (e.key === 'ArrowUp' || e.key === 'ArrowDown') { stop(); return; }
+      if (!e.metaKey && !e.ctrlKey) stop();
     };
+    const onBlur = () => { stop(); };
 
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keyup', onKeyUp, true);
+    window.addEventListener('blur', onBlur);
     return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keyup', onKeyUp, true);
+      window.removeEventListener('blur', onBlur);
       stop();
     };
-  }, []);
+  }, [isActive]);
 
   /* ===================== /B1 welcome chrome ===================== */
 
