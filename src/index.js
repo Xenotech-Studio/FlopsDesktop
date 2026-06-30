@@ -1004,7 +1004,11 @@ function App() {
     if (!session || !coreApi || !coreApi.runtimeBaseUrl) return undefined;
     const onInbox = (ev) => {
       if (!ev || typeof ev !== "object") return;
-      if (ev.type === "conversation_run" && ev.conversation_id != null) {
+      if (ev.type === "inbox_snapshot" && ev.running && typeof ev.running === "object") {
+        setPanelStreamingById(
+          Object.fromEntries(Object.entries(ev.running).filter(([, v]) => v === true)),
+        );
+      } else if (ev.type === "conversation_run" && ev.conversation_id != null) {
         const id = String(ev.conversation_id).trim();
         if (!id) return;
         try {
@@ -1017,6 +1021,16 @@ function App() {
               detail: { conversationId: id, running: !!ev.running, runId: evRunId },
             }),
           );
+          // 同步顶部 tab 的 streaming 状态：与 Web 侧栏 inbox running 同源
+          setPanelStreamingById((prev) => {
+            if (ev.running) {
+              if (prev[id] === true) return prev;
+              return { ...prev, [id]: true };
+            }
+            if (!(id in prev)) return prev;
+            const { [id]: _removed, ...rest } = prev;
+            return rest;
+          });
         } catch {
           /* ignore */
         }

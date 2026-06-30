@@ -2380,11 +2380,10 @@ function ChatConversationPanel({
   );
 
   useEffect(() => {
-    if (!onStreamingChange) return;
-    onStreamingChange(panelId, loading);
-    return () => {
-      onStreamingChange(panelId, false);
-    };
+    if (!onStreamingChange || !loading) return;
+    onStreamingChange(panelId, true);
+    // 「停止」由 inbox SSE 推送 (与 Web 同源)，不由本地 panel 决定。
+    // 卸载 / loading→false 时不清除：防止关 tab 后服务器仍在跑时转圈消失。
   }, [panelId, loading, onStreamingChange]);
 
   useLayoutEffect(() => {
