@@ -148,6 +148,21 @@ export default function ChatTab({
     return () => window.removeEventListener('keydown', onKey);
   }, [conversationList, conversationId, openOrSelectConversation]);
 
+  /** Cmd/Ctrl + 数字 1-9 跳转到第 N 个已打开对话 */
+  useEffect(() => {
+    const onKey = (e) => {
+      if (!e.metaKey && !e.ctrlKey) return;
+      const n = parseInt(e.key, 10);
+      if (isNaN(n) || n < 1 || n > 9) return;
+      if (n > conversationList.length) return;
+      e.preventDefault();
+      const c = conversationList[n - 1];
+      openOrSelectConversation(c.id, c);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [conversationList, openOrSelectConversation]);
+
   /** Esc 切换侧边栏（对齐 CLI 行为）；有 modal 时跳过让 modal 自己收 Esc */
   useEffect(() => {
     const onKey = (e) => {
