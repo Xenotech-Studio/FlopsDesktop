@@ -1,4 +1,4 @@
-import React, { useCallback, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { formatAgentDisplayLabel } from "../utils/agentDisplay.js";
 import ChatConversationPanel from "./ChatConversationPanel.jsx";
 import ConversationSidebar from "./ConversationSidebar.jsx";
@@ -123,6 +123,49 @@ export default function ChatTab({
   const handleSidebarClose = useCallback(() => {
     setHistoryDropdownOpen(false);
   }, [setHistoryDropdownOpen]);
+
+  /* 纯 Esc 开关侧边栏的 round trip：侧边栏打开时会 focus() 自己的搜索框，抢走
+     对话输入框/文档编辑器的焦点。这里在 Esc 打开瞬间存下原焦点元素，并在 Esc 关闭
+     时标记需要恢复——只认 Esc 关这条路径，点项目行进 workspace 等其它关闭不触发，
+     避免和导航场景抢焦点。 */
+  const sidebarPrevFocusRef = useRef(null);
+  const sidebarRestorePendingRef = useRef(false);
+
+  /** Esc 切换侧边栏（对齐 CLI 行为）；有 modal 时跳过让 modal 自己收 Esc */
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key !== 'Escape') return;
+      // 有 modal 打开时不抢 Esc
+      if (renameTarget || branchConfirmOpen || conversationInfoModalId || diagModalOpen) return;
+      // 侧边栏已打开 → Esc 收
+      if (historyDropdownOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        sidebarRestorePendingRef.current = true; // 标记：这是 Esc 关，关闭后还焦点
+        setHistoryDropdownOpen(false);
+        return;
+      }
+      // 侧边栏关着 → Esc 打开：先存下当前焦点元素，侧边栏 focus 搜索框后好还回去
+      e.preventDefault();
+      sidebarPrevFocusRef.current = document.activeElement;
+      setHistoryDropdownOpen(true);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [renameTarget, branchConfirmOpen, conversationInfoModalId, diagModalOpen, historyDropdownOpen, setHistoryDropdownOpen]);
+
+  /** Esc 关闭侧边栏后，把焦点还给打开前聚焦的元素（对话输入框/文档编辑器等）。
+      useEffect 在 DOM commit 后跑，此时侧边栏搜索框已卸载，focus 不会被它再抢走。 */
+  useEffect(() => {
+    if (historyDropdownOpen) return;
+    if (!sidebarRestorePendingRef.current) return;
+    sidebarRestorePendingRef.current = false;
+    const el = sidebarPrevFocusRef.current;
+    sidebarPrevFocusRef.current = null;
+    if (el && typeof el.focus === 'function' && document.contains(el)) {
+      el.focus();
+    }
+  }, [historyDropdownOpen]);
 
   /** 顶部 tab 拖拽排序（原生 HTML5 DnD，与 SettingsTab Agent 排序同款）。 */
   const tabDragIdRef = useRef(null);
