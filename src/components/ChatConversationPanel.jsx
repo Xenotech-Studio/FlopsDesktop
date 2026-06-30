@@ -4040,64 +4040,96 @@ function ChatConversationPanel({
    * 使用 window keydown 而非容器 onKeyDown，确保输入框聚焦时不丢事件。
    */
   useEffect(() => {
-    let lastDown = 0;
-    let raf = 0;
-    let direction = 0; // -1 up, 0 stop, 1 down
-    let fast = false; // shift 加速：true = 4× 速率
+    // ── 可调常量 ──
+    const DEAD_FRAMES = 4; // 前 N 帧不滚（~67ms @60fps），用于区分「单击」与「长按」
+    const DBL_TAP_MS = 400; // 两次 ↓ 间隔 < 此值 → 一滚到底
+    const JUMP_PX = 100; // 单击跳跃
+    const JUMP_PX_FAST = 400; // Shift+单击跳跃
+    const HOLD_PX = 18; // 长按每帧滚动量（~1080px/s）
+    const HOLD_PX_FAST = 54; // Shift+长按每帧（~3×）
 
-    const scrollLoop = () => {
+    let raf = 0;
+    let activeKey = null;
+    let frameCount = 0;
+    let lastDownTap = 0;
+    let shiftHeld = false;
+
+    /* rAF 循环：前 DEAD_FRAMES 帧为「死区」不滚，之后每帧滚动。keyup 时视 frameCount 决定单击/长按 */
+    const loop = () => {
       const el = chatAreaRef.current;
-      if (!el || direction === 0) return;
-      const px = fast ? 48 : 16; // 每帧像素；~60fps → 快 ≈2800px/s，慢 ≈960px/s
-      el.scrollBy({ top: direction * px, behavior: "auto" });
-      raf = requestAnimationFrame(scrollLoop);
+      if (!el || !activeKey) return;
+      frameCount++;
+      if (frameCount > DEAD_FRAMES) {
+        const dir = activeKey === "ArrowUp" ? -1 : 1;
+        const px = shiftHeld ? HOLD_PX_FAST : HOLD_PX;
+        el.scrollBy({ top: dir * px, behavior: "auto" });
+      }
+      raf = requestAnimationFrame(loop);
     };
 
-    const onKey = (e) => {
-      if (!(e.metaKey || e.ctrlKey)) return;
+    const stop = () => {
+      activeKey = null;
+      if (raf) { cancelAnimationFrame(raf); raf = 0; }
+    };
+
+    // ── 事件处理 ──
+
+    const onKeyDown = (e) => {
+      if (e.key === "Shift") { shiftHeld = true; return; }
       if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+      if (!(e.metaKey || e.ctrlKey)) return;
+      e.preventDefault();
+      shiftHeld = e.shiftKey;
+      if (e.repeat) return; // 系统 auto-repeat 忽略
+
       const el = chatAreaRef.current;
       if (!el) return;
-      e.preventDefault();
 
-      // Cmd+↓ 双击（400ms 内）→ 一滚到底
+      // 双击 ↓ → 到底
       if (e.key === "ArrowDown") {
         const now = Date.now();
-        if (now - lastDown < 400) {
-          lastDown = 0;
-          direction = 0;
-          cancelAnimationFrame(raf);
+        if (now - lastDownTap < DBL_TAP_MS) {
+          lastDownTap = 0;
+          stop();
           el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
           return;
         }
-        lastDown = now;
+        lastDownTap = now;
       }
 
-      if (e.repeat) {
-        // 浏览器 key repeat 时可能 shift 已变，同步
-        fast = e.shiftKey;
-        return;
-      }
-
-      direction = e.key === "ArrowUp" ? -1 : 1;
-      fast = e.shiftKey;
-      cancelAnimationFrame(raf);
-      raf = requestAnimationFrame(scrollLoop);
+      // 启动 rAF，前 DEAD_FRAMES 帧不滚（死区）。keyup 时据此判断单击/长按
+      activeKey = e.key;
+      frameCount = 0;
+      if (raf) cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(loop);
     };
 
     const onKeyUp = (e) => {
+      if (e.key === "Shift") { shiftHeld = false; return; }
       if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
-      direction = 0;
-      fast = false;
-      cancelAnimationFrame(raf);
+      // 不判 modifier：用户可能先松 Cmd 再松箭头，只认 key 本身
+      if (e.key !== activeKey) return;
+      e.preventDefault();
+
+      // 仍在死区内 → 单击（未进入长按）→ 跳一次
+      if (frameCount <= DEAD_FRAMES) {
+        const el = chatAreaRef.current;
+        if (el) {
+          const dir = e.key === "ArrowUp" ? -1 : 1;
+          const dist = shiftHeld ? JUMP_PX_FAST : JUMP_PX;
+          el.scrollBy({ top: dir * dist, behavior: "smooth" });
+        }
+      }
+      // 无论单击/长按，松手即停
+      stop();
     };
 
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
     return () => {
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
-      cancelAnimationFrame(raf);
+      stop();
     };
   }, []);
 
