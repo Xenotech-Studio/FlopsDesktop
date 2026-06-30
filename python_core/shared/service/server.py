@@ -107,7 +107,8 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                     if not conv_id:
                         _json_response(self, 404, {"ok": False, "error": "Conversation id required"})
                         return
-                    ml_raw = urllib.parse.parse_qs(parsed_url.query or "").get("messages_limit")
+                    _qs = urllib.parse.parse_qs(parsed_url.query or "")
+                    ml_raw = _qs.get("messages_limit")
                     messages_limit = None
                     if ml_raw:
                         try:
@@ -116,8 +117,16 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                                 messages_limit = None
                         except (TypeError, ValueError):
                             messages_limit = None
+                    # mark_read 缺省 True（旧语义=打开会话清未读）；仅 ?mark_read=false 时不清未读，
+                    # 供 Desktop 后台/非前台聚焦加载（done 回调对齐 / 后台 tab boot）使用。
+                    _mr_raw = (_qs.get("mark_read") or [""])[0].strip().lower()
+                    mark_read = _mr_raw not in ("false", "0", "no")
                     _json_response(
-                        self, 200, service.get_conversation(conv_id, messages_limit=messages_limit)
+                        self,
+                        200,
+                        service.get_conversation(
+                            conv_id, messages_limit=messages_limit, mark_read=mark_read
+                        ),
                     )
                     return
                 if path == "/core/models/config":

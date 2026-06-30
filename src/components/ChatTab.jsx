@@ -448,7 +448,10 @@ export default function ChatTab({
           <div className="conversation-tabs">
             {conversationList.map((c) => {
               const tabStreaming = Boolean(panelStreamingById?.[c.id]);
-              const tabUnread = !tabStreaming && Boolean(panelUnreadById?.[c.id]);
+              // 正在查看的 tab 永不显示未读绿点（你看着的会话即已读）；服务端清未读由 index.js 的活动会话
+              // 守卫 effect / selectConversation 异步完成，这里先把视觉收口，避免清除往返期间的瞬时闪点。
+              const tabUnread =
+                !tabStreaming && c.id !== conversationId && Boolean(panelUnreadById?.[c.id]);
               return (
               <button
                 key={c.id}

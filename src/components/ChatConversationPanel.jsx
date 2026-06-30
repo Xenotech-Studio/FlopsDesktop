@@ -1793,7 +1793,13 @@ function ChatConversationPanel({
         const _perfT0 = _perfNow();
         // [eot timer] 子段：getConversation IPC→Core GET（窗口化 + 逐条 E2E 解密）往返起讫，量服务端取数耗时。
         markEotStage("getConv-start");
-        const res = await coreApi.getConversation(cid, { messagesLimit: CHAT_MESSAGES_INITIAL_LIMIT });
+        // hydrate 是后台 canonical 对齐，不是用户「打开会话」动作。markRead 透传：调用方（done 回调 /
+        // 后台对齐走 hydrateInBackground）传 false → 不清服务端 chat_v2_unread、不广播 unread=False，
+        // 避免把别端 run 结束刚点亮的未读绿点瞬间灭掉。流式途中的 hydrate 缺省（true）无害——彼时未读未置。
+        const res = await coreApi.getConversation(cid, {
+          messagesLimit: CHAT_MESSAGES_INITIAL_LIMIT,
+          ...(options.markRead === false ? { markRead: false } : {}),
+        });
         markEotStage("getConv-done");
         const _perfFetch = _perfNow();
         if (res && res.notFound === true) return false;
@@ -1908,7 +1914,12 @@ function ChatConversationPanel({
           : Date.now();
       setTimeout(() => {
         const startedAt = nowMs();
-        void Promise.resolve(hydrateFromServerConversation(options)).finally(() => {
+        // 后台对齐（run done 后两端都会跑：本端本地 send done / 观察端 follow done）一律 markRead:false——
+        // 这是 done 后纯内容对齐，绝不能清未读。否则任一端的 done 全量 GET 都会广播 unread=False 给全用户
+        // 所有 SSE 连接，把观察端刚点亮的绿点瞬间灭掉（「亮一下就灭」的直接来源）。
+        void Promise.resolve(
+          hydrateFromServerConversation({ ...(options || {}), markRead: false }),
+        ).finally(() => {
           // [eot timer] 后台 getConv 往返：交回计时器并入「末token→UI就绪」那条日志（不计入 EOT 总时长）。
           markEotGetConv(nowMs() - startedAt);
         });
@@ -2496,7 +2507,13 @@ function ChatConversationPanel({
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
           if (cancelled) return;
           try {
-            const res = await coreApi.getConversation(panelId, { messagesLimit: CHAT_MESSAGES_INITIAL_LIMIT });
+            // boot/挂载加载只取内容，不当作「打开会话」清未读（markRead:false）：跨设备 follow 下别端 run
+            // 结束时本面板可能正后台挂载着，boot 重拉若清未读会广播 unread=False 灭掉绿点。真正「打开会话」
+            // 清未读由 index.js selectConversation（用户点 tab）走默认 markRead=true 的轻量 GET 触发。
+            const res = await coreApi.getConversation(panelId, {
+              messagesLimit: CHAT_MESSAGES_INITIAL_LIMIT,
+              markRead: false,
+            });
             if (cancelled) return;
             if (res && res.notFound === true) {
               if (attempt + 1 < maxAttempts) {
@@ -2728,7 +2745,12 @@ function ChatConversationPanel({
         onContextProjectionEvent: (ev) => resumeStreamCbRef.current.mergeContextProjection(ev),
         onHistoryRevision: () => {
           // inbox 续起：对端 user 是本端唯一来源，不能 truncate（见 isInboxResume / inboxResumeRunIdRef 注释）。
-          void resumeStreamCbRef.current.hydrate({ truncateForActiveV2: !isInboxResume });
+          // 跨设备 follow（isInboxResume）replay 期间的 hydrate 是被动观察对端 run，绝不能清未读——本面板
+          // 可能正后台跟看，清未读会广播 unread=False 灭掉绿点。非 inbox 续起是本端前台动作，缺省即可。
+          void resumeStreamCbRef.current.hydrate({
+            truncateForActiveV2: !isInboxResume,
+            ...(isInboxResume ? { markRead: false } : {}),
+          });
         },
         onCowriterLayout: (ev) => resumeStreamCbRef.current.applyLayout(ev),
       });
@@ -2864,7 +2886,12 @@ function ChatConversationPanel({
       // 跳过 truncate（否则刚保住的对端 user 又被砍）。非 inbox 续起置 null，避免上一轮 inbox 标志残留误判。
       inboxResumeRunIdRef.current = isInbox ? runId : null;
       try {
-        await hydrateFromServerConversation({ truncateForActiveV2 });
+        // 跨设备 follow（source==="inbox"）adopt 时的 canonical 重拉是被动观察对端 run，markRead:false 不清
+        // 未读（本面板常在后台跟看，清了会广播 unread=False 灭绿点）。本端续起（poll）是前台动作，缺省即可。
+        await hydrateFromServerConversation({
+          truncateForActiveV2,
+          ...(isInbox ? { markRead: false } : {}),
+        });
       } catch {
         /* ignore：hydrate 失败也继续续订，至多回到双份旧表现，不致更糟 */
       }
@@ -2932,7 +2959,7 @@ function ChatConversationPanel({
           const res =
             typeof coreApi.getConversationMeta === "function"
               ? await coreApi.getConversationMeta(id)
-              : await coreApi.getConversation(id, { messagesLimit: 1 });
+              : await coreApi.getConversation(id, { messagesLimit: 1, markRead: false });
           const conv = res?.conversation;
           const arid = conv?.active_chat_v2_run_id;
           rid = typeof arid === "string" && arid.trim() ? arid.trim() : "";

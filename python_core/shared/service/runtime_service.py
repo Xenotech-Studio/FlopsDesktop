@@ -1468,7 +1468,7 @@ class RuntimeService:
         return {"ok": True, "agents": agents}
 
     def get_conversation(
-        self, conversation_id: str, messages_limit: Optional[int] = None
+        self, conversation_id: str, messages_limit: Optional[int] = None, mark_read: bool = True
     ) -> Dict[str, Any]:
         session = self._load_session_or_raise()
         # [getconv-perf] 临时埋点：拆 Core-side 往返为 (a) 远端 flops HTTP 往返 与 (b) 本机逐条解密，定位
@@ -1481,6 +1481,7 @@ class RuntimeService:
             device_id=session.device_id,
             conversation_id=conversation_id,
             messages_limit=messages_limit,
+            mark_read=mark_read,
         )
         _perf_http_ms = (time.perf_counter() - _perf_http0) * 1000.0
         _perf_dec0 = time.perf_counter()

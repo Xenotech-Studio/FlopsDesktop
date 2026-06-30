@@ -299,10 +299,17 @@ function registerIpcHandlers(opts) {
         : String(payload?.conversationId || payload?.conversation_id || "").trim();
     if (!id) throw new Error("conversationId is required");
     const ml = payload && typeof payload === "object" ? payload.messagesLimit ?? payload.messages_limit : null;
-    const qs =
-      ml != null && String(ml).trim() !== ""
-        ? `?messages_limit=${encodeURIComponent(String(ml).trim())}`
-        : "";
+    // markRead 缺省 true；仅显式 false 时带 mark_read=false（后台/非前台聚焦加载不清未读，避免误灭未读绿点）。
+    const markRead =
+      payload && typeof payload === "object" ? payload.markRead ?? payload.mark_read : undefined;
+    const params = [];
+    if (ml != null && String(ml).trim() !== "") {
+      params.push(`messages_limit=${encodeURIComponent(String(ml).trim())}`);
+    }
+    if (markRead === false) {
+      params.push("mark_read=false");
+    }
+    const qs = params.length ? `?${params.join("&")}` : "";
     try {
       return await requestRuntimeWithAutoStart(`/core/chat/conversations/${encodeURIComponent(id)}${qs}`);
     } catch (e) {

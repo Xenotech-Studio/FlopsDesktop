@@ -229,21 +229,25 @@ class ClientRemote:
         device_id: str,
         conversation_id: str,
         messages_limit: Optional[int] = None,
+        mark_read: bool = True,
     ) -> Dict[str, Any]:
-        query: Optional[Dict[str, str]] = None
+        query: Dict[str, str] = {}
         if messages_limit is not None:
             try:
                 ml = int(messages_limit)
                 if ml > 0:
-                    query = {"messages_limit": str(ml)}
+                    query["messages_limit"] = str(ml)
             except (TypeError, ValueError):
                 pass
+        # 仅在显式 False 时带参（后台/非前台聚焦加载不清未读）；默认 True 不带参，保持后端旧语义。
+        if not mark_read:
+            query["mark_read"] = "false"
         return request_json(
             method="GET",
             base_url=base_url,
             path=f"/api/conversations/{conversation_id}",
             token=access_token,
-            query=query,
+            query=query or None,
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 

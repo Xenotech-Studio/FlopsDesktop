@@ -1081,11 +1081,32 @@ function App() {
     };
   }, [session, coreApi]);
 
+  // 「当前打开的会话即已读」统一收口：只要某会话成为活动会话、或它在活动期间收到未读（本端刚跑完，
+  // 或别端跑完而我正打开着它），就地灭点并通知服务端清 chat_v2_unread + 广播 unread=False（对齐 Web 单
+  // 未读标志语义，别端 / 侧栏的同一绿点一起灭）。panel 的 boot/hydrate/follow 加载已全部 markRead:false
+  // 不再代清未读，故未读的清除统一靠这里（活动会话）+ selectConversation（点 tab 的即时本地灭点）。
+  // 观察端的后台 tab（id !== conversationId）不命中，绿点照常保留，修掉「亮一下就灭」。
+  useEffect(() => {
+    const id = String(conversationId || "").trim();
+    if (!id || !panelUnreadById[id]) return;
+    clearPanelUnread(id);
+    if (coreApi && typeof coreApi.getConversation === "function") {
+      void Promise.resolve(coreApi.getConversation(id, { messagesLimit: 1 })).catch(() => {});
+    }
+  }, [conversationId, panelUnreadById, coreApi, clearPanelUnread]);
+
   function selectConversation(id) {
     if (!id) return;
     setHistoryDropdownOpen(false);
     setConversationId(id);
+    // 本地立即灭点。
     clearPanelUnread(id);
+    // 真正「打开会话」才清服务端 chat_v2_unread（panel 的 boot/done 加载都改走 markRead:false 不再清，
+    // 否则后台对齐会把别端刚点亮的绿点误灭）。仅当该会话确有未读时发一次轻量 GET（默认 markRead=true →
+    // 服务端 pop chat_v2_unread + 广播 unread=False，灭掉本用户其它端的同一绿点）；无未读则不发，省往返。
+    if (panelUnreadById?.[id] && coreApi && typeof coreApi.getConversation === "function") {
+      void Promise.resolve(coreApi.getConversation(id, { messagesLimit: 1 })).catch(() => {});
+    }
   }
 
   /** 从历史或外部打开：保证在已打开列表中并选中（各 Panel 自行 getConversation） */
