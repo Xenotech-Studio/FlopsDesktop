@@ -1511,11 +1511,6 @@ html[data-theme="dark"] .cursor-agent-prompt-text {
   color: var(--dt-text);
 }
 
-html[data-theme="dark"] .cursor-agent-reply {
-  border-color: var(--dt-border);
-  background: var(--dt-muted);
-}
-
 html[data-theme="dark"] .cursor-agent-reply-label {
   color: var(--dt-text-dim);
 }

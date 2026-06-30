@@ -631,6 +631,58 @@ function ChatConversationPanel({
     };
   }, []);
   const composerRef = useRef(null);
+  /**
+   * composer 草稿持久化（经 coreApi IPC → 主进程 composer-drafts.json）：
+   *  - pendingDraftTextRef：最新纯文本，供 debounce/flush 写入
+   *  - draftWriteTimerRef：debounce(600ms) 写入计时器
+   *  - draftRestoredRef：本面板只在 boot 完成那次恢复一次，之后 composer 自持其内容
+   *  - draftPersistEnabledRef：恢复流程跑完前禁止落盘——MiniSlateComposer 挂载时会
+   *    reportChange("") 一次，若此时就 setComposerDraft(id,"") 会把磁盘上的草稿删掉
+   *    （刷新后草稿丢失的真因）。恢复读盘 settle 后才打开写盘开关。
+   */
+  const pendingDraftTextRef = useRef("");
+  const draftWriteTimerRef = useRef(null);
+  const draftRestoredRef = useRef(false);
+  const draftPersistEnabledRef = useRef(false);
+
+  /** composer 内容变化：更新快照 + 草稿持久化（纯文本 debounce 写、清空即时删）。 */
+  const handleComposerChange = useCallback(
+    (snap) => {
+      setComposerSnapshot(snap);
+      if (!panelId) return; // 欢迎态（无 cid）不落草稿
+      const text = typeof snap?.text === "string" ? snap.text : "";
+      pendingDraftTextRef.current = text;
+      // 恢复完成前不写盘：挡掉挂载时的 reportChange("") 把已存草稿删掉
+      if (!draftPersistEnabledRef.current) return;
+      if (draftWriteTimerRef.current) {
+        window.clearTimeout(draftWriteTimerRef.current);
+        draftWriteTimerRef.current = null;
+      }
+      if (text.length === 0) {
+        // 清空 / 发送后 clear()：立刻删，不留 600ms 残窗
+        coreApi?.setComposerDraft?.(panelId, "").catch(() => {});
+        return;
+      }
+      draftWriteTimerRef.current = window.setTimeout(() => {
+        draftWriteTimerRef.current = null;
+        coreApi?.setComposerDraft?.(panelId, pendingDraftTextRef.current).catch(() => {});
+      }, 600);
+    },
+    [panelId, coreApi],
+  );
+
+  /** 立刻把待写草稿落盘并清掉计时器（切对话 / 卸载时调）。 */
+  const flushComposerDraft = useCallback(() => {
+    if (draftWriteTimerRef.current) {
+      window.clearTimeout(draftWriteTimerRef.current);
+      draftWriteTimerRef.current = null;
+    }
+    if (!panelId) return;
+    if (!draftPersistEnabledRef.current) return;
+    console.log("[ChatPanel] flushing draft", { panelId, text: pendingDraftTextRef.current });
+    coreApi?.setComposerDraft?.(panelId, pendingDraftTextRef.current).catch(() => {});
+  }, [panelId, coreApi]);
+
   const refDataByKeyRef = useRef(new Map());
   const editComposerBridgeRef = useRef(null);
   const onEditComposerBridgeReady = useCallback((bridge) => {
@@ -3906,6 +3958,83 @@ function ChatConversationPanel({
     };
   }, [welcomeFocusTick, showWelcomeChrome, welcomeHistoryDropdownOpen]);
 
+  /** 切换对话（点击 tab / Cmd+←→）或新对话 mount 时自动 focus 输入框。
+   *  composer 真正可编辑的时刻 = bootLoading false（true 时 disabled→MiniSlate readOnly→
+   *  contentEditable=false，ReactEditor.focus 落不下光标且静默 no-op）。两条 focus 触发边：
+   *    1) 激活边 isActive false→true：切回来 / 已 boot 过的常驻面板（bootLoading 不翻动），靠 wasActiveRef。
+   *    2) 加载完成边 bootLoading true→false：新对话首次加载，composer 此刻才从 readOnly 变可编辑。
+   *  ⚠ bootLoading 初值是 false（:513），新对话 mount 的第一帧 bootLoading 仍是 false，
+   *  async load 才把它推 true→false。若只把 bootLoading 当布尔门，会在 mount 那帧就把 needFocus 消耗掉、
+   *  随后 setBootLoading(true) 让 composer 变 readOnly、焦点作废，而 true→false 时 wasActiveRef 已 true 不再补。
+   *  故加载完成边独立于 wasActiveRef，专补这种被初值 false 骗过去的场景。
+   *  setTimeout(0) 兜一帧确保父层 chat-panel-layer 的 inert 已撤、focus 不被吞。 */
+  const wasActiveRef = useRef(null);
+  const prevBootLoadingRef = useRef(bootLoading);
+  useEffect(() => {
+    const bootJustFinished = prevBootLoadingRef.current === true && bootLoading === false;
+    prevBootLoadingRef.current = bootLoading;
+
+    if (showWelcomeChrome) return;
+    if (!isActive) { wasActiveRef.current = false; return; }
+
+    // 激活边：mount 即 active 或 false→true（初始 null 视为上一轮非 active）
+    const activationEdge = wasActiveRef.current !== true;
+    wasActiveRef.current = true;
+
+    if (bootLoading) return; // composer 还 readOnly，等 bootLoading 翻 false 的那次重跑（bootJustFinished）再 focus
+    if (!activationEdge && !bootJustFinished) return;
+
+    const focusComposer = () => { composerRef.current?.focus?.(); };
+    focusComposer();
+    const t = window.setTimeout(focusComposer, 0);
+    return () => window.clearTimeout(t);
+  }, [isActive, showWelcomeChrome, bootLoading]);
+
+  /**
+   * 草稿恢复：本面板 boot 加载完成且已激活后，经 coreApi IPC 取纯文本灌回 composer。
+   * 每个常驻面板只恢复一次（draftRestoredRef），之后切走/切回 composer 自持其内容。
+   * 不再要求观测到 bootLoading 的 true→false 跳变——面板若在 boot 完成之后才挂载
+   * （刷新场景常见），那条跳变永远观测不到，旧逻辑会导致恢复永不触发。只要 boot 已
+   * 完成（!bootLoading）即可恢复。读盘 settle 后才打开写盘开关（draftPersistEnabledRef），
+   * 在此之前挡掉挂载时的空 reportChange 删盘。
+   * 读盘是异步 IPC：cancelled 守卫避免组件卸载后回灌；getText 检查保护期间用户已敲内容。
+   */
+  useEffect(() => {
+    if (draftRestoredRef.current) return;
+    if (!panelId || !isActive || bootLoading) return;
+    if (!coreApi?.getComposerDraft) return;
+    draftRestoredRef.current = true;
+    let cancelled = false;
+    coreApi
+      .getComposerDraft(panelId)
+      .then((draft) => {
+        if (cancelled || typeof draft !== "string" || !draft) return;
+        // 异步读盘期间用户已敲了内容则不覆盖
+        if ((composerRef.current?.getText?.() || "").trim().length > 0) return;
+        pendingDraftTextRef.current = draft;
+        composerRef.current?.setPlainText?.(draft);
+      })
+      .catch(() => {})
+      .finally(() => {
+        // 本次被打断（切走/卸载）则允许下次激活重试；否则打开写盘开关
+        if (cancelled) draftRestoredRef.current = false;
+        else draftPersistEnabledRef.current = true;
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [panelId, isActive, bootLoading, coreApi]);
+
+  /** 切走当前对话（isActive true→false）：立刻 flush 一次草稿。 */
+  const wasActiveForDraftRef = useRef(isActive);
+  useEffect(() => {
+    if (wasActiveForDraftRef.current && !isActive) flushComposerDraft();
+    wasActiveForDraftRef.current = isActive;
+  }, [isActive, flushComposerDraft]);
+
+  /** 卸载时把待写草稿落盘（也清掉 debounce 计时器）。 */
+  useEffect(() => () => flushComposerDraft(), [flushComposerDraft]);
+
   /* ===================== /B1 welcome chrome ===================== */
 
   if (showWelcomeChrome) {
@@ -3929,7 +4058,7 @@ function ChatConversationPanel({
             <DesktopChatComposerPill
               composerRef={composerRef}
               composerSnapshot={composerSnapshot}
-              onComposerChange={setComposerSnapshot}
+              onComposerChange={handleComposerChange}
               onSubmit={handleSendMessage}
               loading={loading}
               canSend={canSend}
@@ -4276,7 +4405,7 @@ function ChatConversationPanel({
                 <DesktopChatComposerPill
                   composerRef={composerRef}
                   composerSnapshot={composerSnapshot}
-                  onComposerChange={setComposerSnapshot}
+                  onComposerChange={handleComposerChange}
                   onSubmit={handleSendMessage}
                   onStop={handleStopCurrentRun}
                   loading={loading}

@@ -131,6 +131,23 @@ export default function ChatTab({
   const sidebarPrevFocusRef = useRef(null);
   const sidebarRestorePendingRef = useRef(false);
 
+  /** Cmd/Ctrl + ← → 切换已打开对话 */
+  useEffect(() => {
+    const onKey = (e) => {
+      if (!e.metaKey && !e.ctrlKey) return;
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      if (!conversationList.length) return;
+      const idx = conversationList.findIndex((c) => c.id === conversationId);
+      if (idx < 0) return;
+      const next = e.key === 'ArrowLeft' ? idx - 1 : idx + 1;
+      if (next < 0 || next >= conversationList.length) return;
+      e.preventDefault();
+      openOrSelectConversation(conversationList[next].id, conversationList[next]);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [conversationList, conversationId, openOrSelectConversation]);
+
   /** Esc 切换侧边栏（对齐 CLI 行为）；有 modal 时跳过让 modal 自己收 Esc */
   useEffect(() => {
     const onKey = (e) => {

@@ -149,6 +149,12 @@
 .conv-sidebar-body::-webkit-scrollbar-thumb {
     background-color: var(--sb-thumb-color, transparent);
 }
+/* 键盘导航时焦点落在 body 容器（tabIndex=-1）上：不显示浏览器默认 focus 环，
+   当前项的可见性完全由行上的 data-kb-highlight 灰底表达。 */
+.conv-sidebar-body:focus,
+.conv-sidebar-body:focus-visible {
+    outline: none;
+}
 
 .conv-sidebar-section + .conv-sidebar-section {
     margin-top: 20px;
@@ -215,6 +221,17 @@
     background: var(--color-border);
 }
 .conv-sidebar-item.is-active:hover {
+    background: var(--color-border-strong);
+}
+/* 键盘导航高亮：与 hover 同款灰底（非 outline），分别叠在三种打开态之上对齐其 hover 视觉。
+   平时鼠标交互不出 outline —— 该高亮仅由箭头键设的 data-kb-highlight 触发。 */
+.conv-sidebar-item[data-kb-highlight] {
+    background: var(--color-bg-muted);
+}
+.conv-sidebar-item.is-opened[data-kb-highlight] {
+    background: var(--color-border);
+}
+.conv-sidebar-item.is-active[data-kb-highlight] {
     background: var(--color-border-strong);
 }
 
@@ -320,6 +337,10 @@
     cursor: default;
 }
 .conv-sidebar-project:hover {
+    background: var(--color-bg-muted);
+}
+/* 键盘导航高亮：与 hover 同款灰底（非 outline），仅由箭头键设的 data-kb-highlight 触发 */
+.conv-sidebar-project[data-kb-highlight] {
     background: var(--color-bg-muted);
 }
 /* 当前选中（进入工作区）的项目行：高亮标记 */

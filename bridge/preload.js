@@ -71,6 +71,14 @@ contextBridge.exposeInMainWorld("flopsCore", {
   setAppIcon: (payload) => ipcRenderer.invoke("core:settings:setAppIcon", payload),
   getOpenConversations: () => ipcRenderer.invoke("core:openConversations:get"),
   setOpenConversations: (list) => ipcRenderer.invoke("core:openConversations:set", list),
+  getComposerDraft: (conversationId) => {
+    console.log("[preload] getComposerDraft called", { conversationId });
+    return ipcRenderer.invoke("core:composerDraft:get", conversationId);
+  },
+  setComposerDraft: (conversationId, text) => {
+    console.log("[preload] setComposerDraft called", { conversationId, len: typeof text === "string" ? text.length : -1 });
+    return ipcRenderer.invoke("core:composerDraft:set", { conversationId, text });
+  },
   listConversations: () => ipcRenderer.invoke("core:chat:listConversations"),
   getConversation: (conversationId, options) =>
     ipcRenderer.invoke("core:chat:getConversation", { conversationId, ...(options && typeof options === "object" ? options : {}) }),

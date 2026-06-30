@@ -64,7 +64,7 @@ function highlightTitle(title, query) {
 /** 单条对话行（在搜索结果 / 近期 / 项目展开列表之间复用）
  *  三态：active（当前打开）/ opened（已打开非当前，标题旁小圆点）/ 默认。
  *  右侧 hover 才出现的「重命名 / 删除」操作按钮。 */
-const ConvRow = memo(function ConvRow({ conv, active, opened, indented, query, onOpen, onRename, onDelete }) {
+const ConvRow = memo(function ConvRow({ conv, active, opened, indented, highlighted, query, onOpen, onRename, onDelete }) {
     const id = String(conv.id);
     const title = conv.title || '新对话';
     return (
@@ -72,6 +72,7 @@ const ConvRow = memo(function ConvRow({ conv, active, opened, indented, query, o
             className={`conv-sidebar-item${active ? ' is-active' : ''}${
                 opened && !active ? ' is-opened' : ''
             }${indented ? ' is-indented' : ''}`}
+            data-kb-highlight={highlighted ? '' : undefined}
         >
             <button
                 type="button"
@@ -148,7 +149,10 @@ function ConversationSidebar({
     const [displayCount, setDisplayCount] = useState(30);
     /** 待删除对话（null = 弹窗关闭），确认后调 onDeleteConversation 再清空 */
     const [deleteTarget, setDeleteTarget] = useState(null);
+    /** 键盘导航高亮索引（-1 = 无；鼠标交互一律不触发，仅靠箭头键驱动） */
+    const [highlightIndex, setHighlightIndex] = useState(-1);
     const hideTimerRef = useRef(null);
+    const keyNavTimerRef = useRef(null);
 
     const showScrollbarNow = useCallback(() => {
         if (hideTimerRef.current != null) { clearTimeout(hideTimerRef.current); hideTimerRef.current = null; }
@@ -317,6 +321,137 @@ function ConversationSidebar({
     );
     const activeId = conversationId == null ? null : String(conversationId);
 
+    /** 键盘导航的「可高亮项」扁平列表，顺序严格对齐渲染顺序：
+     *    搜索态 → 筛选结果对话；
+     *    默认态 → 每个项目行，其后紧跟（若已展开）该项目下对话，最后是「近期对话」可见切片。
+     *  每项一个带区段前缀的稳定 key（同一对话可同时出现在项目内/近期，前缀避免撞 key），
+     *  渲染时各行用 `highlightKey === 自身key` 自判高亮；Enter 据 kind 分派。 */
+    const navItems = useMemo(() => {
+        if (searching) {
+            return searchResults.map((c) => ({ key: `s:${c.id}`, kind: 'conv', conv: c }));
+        }
+        const items = [];
+        for (const p of sortedProjects) {
+            const pid = String(p.id);
+            items.push({ key: `p:${pid}`, kind: 'project', pid });
+            if (expandedIds.has(pid)) {
+                for (const c of (convByProject[pid]?.conversations || [])) {
+                    items.push({ key: `c:${pid}:${c.id}`, kind: 'conv', conv: c });
+                }
+            }
+        }
+        for (const c of visibleHistory) {
+            items.push({ key: `r:${c.id}`, kind: 'conv', conv: c });
+        }
+        return items;
+    }, [searching, searchResults, sortedProjects, expandedIds, convByProject, visibleHistory]);
+
+    /** 当前高亮项的 key（-1 → null），下发给各行自判高亮 */
+    const highlightKey = highlightIndex >= 0 ? (navItems[highlightIndex]?.key ?? null) : null;
+
+    // 列表内容变化（切换搜索词 / 开关侧边栏）→ 复位高亮，避免索引悬空
+    useEffect(() => {
+        setHighlightIndex(-1);
+    }, [query, open]);
+
+    // 列表缩短（折叠项目等）后把越界高亮夹回末项
+    useEffect(() => {
+        setHighlightIndex((i) => (i >= navItems.length ? navItems.length - 1 : i));
+    }, [navItems.length]);
+
+    // 高亮项滚入可视区（鼠标 hover 不会改 highlightIndex，故这里只为键盘移动服务）
+    useEffect(() => {
+        if (highlightIndex < 0) return;
+        bodyRef.current
+            ?.querySelector('[data-kb-highlight]')
+            ?.scrollIntoView({ block: 'nearest' });
+    }, [highlightIndex]);
+
+    const openConv = useCallback(
+        (conv) => {
+            onOpenConversation?.(String(conv.id), {
+                title: conv.title || '新对话',
+                updated_at: conv.updated_at || '',
+            });
+        },
+        [onOpenConversation],
+    );
+
+    /** 高亮项的「选中」动作：项目行 → 展开/折叠；对话行 → 打开 */
+    const activateItem = useCallback(
+        (item) => {
+            if (!item) return;
+            if (item.kind === 'project') {
+                const proj = projects.find((pp) => String(pp.id) === String(item.pid));
+                if (proj) onSelectProject(proj);
+            }
+            else openConv(item.conv);
+        },
+        [onSelectProject, openConv, projects],
+    );
+
+    const focusSearch = useCallback(() => {
+        const el = searchInputRef.current;
+        if (el) { el.focus(); el.select?.(); }
+    }, []);
+
+    /** 整个抽屉内的键盘导航：事件冒泡到 inner 统一处理，焦点在搜索框 / body 区域间切换。
+     *  ↓ 首次从搜索框进入列表第 0 项（搜索框失焦、焦点交给 body）后逐项下移；
+     *  ↑ 逐项上移，到顶回搜索框；Enter 选中当前高亮项；Esc 退出键盘导航回搜索框。 */
+    const handleKeyDown = useCallback(
+        (e) => {
+            if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Enter' && e.key !== 'Escape' && e.key !== 'Tab') return;
+            // 抑制后续鼠标移动 500ms——Mac 触控板在按键时可能产生微小光标移动触发 onMouseMove 清除高亮
+            if (keyNavTimerRef.current) clearTimeout(keyNavTimerRef.current);
+            keyNavTimerRef.current = setTimeout(() => { keyNavTimerRef.current = null; }, 500);
+            
+            if (e.key === 'ArrowDown') {
+                if (!navItems.length) return;
+                e.preventDefault();
+                if (highlightIndex < 0) {
+                    bodyRef.current?.focus();
+                    setHighlightIndex(0);
+                } else {
+                    setHighlightIndex(Math.min(highlightIndex + 1, navItems.length - 1));
+                }
+            } else if (e.key === 'ArrowUp') {
+                if (highlightIndex < 0) return;
+                e.preventDefault();
+                if (highlightIndex === 0) {
+                    setHighlightIndex(-1);
+                    focusSearch();
+                } else {
+                    setHighlightIndex(highlightIndex - 1);
+                }
+            } else if (e.key === 'Enter') {
+                if (highlightIndex >= 0 && highlightIndex < navItems.length) {
+                    e.preventDefault();
+                    activateItem(navItems[highlightIndex]);
+                }
+            } else if (e.key === 'Tab') {
+                if (highlightIndex >= 0 && highlightIndex < navItems.length && navItems[highlightIndex].kind === 'project') {
+                    e.preventDefault();
+                    toggleProject(navItems[highlightIndex].pid);
+                }
+            } else if (e.key === 'Escape') {
+                if (highlightIndex >= 0) {
+                    // 优先退出键盘导航（吞掉事件，不让全局 Esc 顺手收起侧栏）
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setHighlightIndex(-1);
+                    focusSearch();
+                }
+            }
+        },
+        [navItems, highlightIndex, activateItem, focusSearch, toggleProject],
+    );
+
+    // 鼠标一动交还控制权：清掉键盘高亮（键盘导航 500ms 窗口期内不响应，防止触控板幽灵移动）
+    const clearHighlight = useCallback(() => {
+        if (keyNavTimerRef.current) return;
+        setHighlightIndex((i) => (i === -1 ? i : -1));
+    }, []);
+
     return (
         <>
         <aside
@@ -325,7 +460,7 @@ function ConversationSidebar({
             aria-hidden={!open}
             inert={!open || undefined}
         >
-            <div className="conv-sidebar-inner">
+            <div className="conv-sidebar-inner" onKeyDown={handleKeyDown}>
                 <div className="conv-sidebar-head">
                     <label className="conv-sidebar-search">
                         <Search size={16} strokeWidth={2} aria-hidden className="conv-sidebar-search-icon" />
@@ -354,9 +489,11 @@ function ConversationSidebar({
                 <div
                     className="conv-sidebar-body"
                     ref={bodyRef}
+                    tabIndex={-1}
                     onScroll={handleBodyScroll}
                     onMouseEnter={handleBodyMouseEnter}
                     onMouseLeave={handleBodyMouseLeave}
+                    onMouseMove={clearHighlight}
                 >
                     {searching ? (
                         searchResults.length === 0 ? (
@@ -369,6 +506,7 @@ function ConversationSidebar({
                                             conv={c}
                                             active={activeId === String(c.id)}
                                             opened={openedIds.has(String(c.id))}
+                                            highlighted={highlightKey === `s:${c.id}`}
                                             query={query}
                                             onOpen={onOpenConversation}
                                             onRename={onRenameConversation}
@@ -400,6 +538,7 @@ function ConversationSidebar({
                                                     <div
                                                         className={`conv-sidebar-project${expanded ? ' is-expanded' : ''}${isCurrent ? ' is-current' : ''}`}
                                                         title={p.name || '(未命名项目)'}
+                                                        data-kb-highlight={highlightKey === `p:${pid}` ? '' : undefined}
                                                     >
                                                         <button
                                                             type="button"
@@ -451,6 +590,7 @@ function ConversationSidebar({
                                                                                 active={activeId === String(c.id)}
                                                                                 opened={openedIds.has(String(c.id))}
                                                                                 indented
+                                                                                highlighted={highlightKey === `c:${pid}:${c.id}`}
                                                                                 onOpen={onOpenConversation}
                                                                                 onRename={onRenameConversation}
                                                                                 onDelete={setDeleteTarget}
@@ -480,6 +620,7 @@ function ConversationSidebar({
                                                     conv={c}
                                                     active={activeId === String(c.id)}
                                                     opened={openedIds.has(String(c.id))}
+                                                    highlighted={highlightKey === `r:${c.id}`}
                                                     onOpen={onOpenConversation}
                                                     onRename={onRenameConversation}
                                                     onDelete={setDeleteTarget}

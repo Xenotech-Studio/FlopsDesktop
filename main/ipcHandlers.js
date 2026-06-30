@@ -203,6 +203,18 @@ function registerIpcHandlers(opts) {
     return settings.writeOpenConversations(list);
   });
 
+  ipcMain.handle("core:composerDraft:get", (_event, conversationId) => {
+    const draft = settings.readComposerDraft(conversationId);
+    console.log("[draft IPC] get called", { conversationId, len: typeof draft === "string" ? draft.length : -1 });
+    return draft;
+  });
+  ipcMain.handle("core:composerDraft:set", (_event, payload) => {
+    const cid = payload && typeof payload === "object" ? payload.conversationId : undefined;
+    const text = payload && typeof payload === "object" ? payload.text : undefined;
+    console.log("[draft IPC] set called", { conversationId: cid, len: typeof text === "string" ? text.length : -1 });
+    return settings.writeComposerDraft(cid, text);
+  });
+
   ipcMain.handle("app:openExternal", async (_event, url) => {
     const s = typeof url === "string" ? url.trim() : "";
     if (!s) return { ok: false, error: "url required" };

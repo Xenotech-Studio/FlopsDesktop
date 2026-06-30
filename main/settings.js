@@ -5,6 +5,7 @@ const { DEFAULT_PRIMARY, resolvePrimaryFromSettings } = require("./quickOpenGlob
 
 const SETTINGS_FILENAME = "settings.json";
 const OPEN_CONVERSATIONS_FILENAME = "open-conversations.json";
+const COMPOSER_DRAFTS_FILENAME = "composer-drafts.json";
 
 const APPEARANCE_MODES = ["system", "light", "dark"];
 
@@ -46,6 +47,46 @@ function getSettingsPath() {
 
 function getOpenConversationsPath() {
   return path.join(app.getPath("userData"), OPEN_CONVERSATIONS_FILENAME);
+}
+
+function getComposerDraftsPath() {
+  return path.join(app.getPath("userData"), COMPOSER_DRAFTS_FILENAME);
+}
+
+function readComposerDrafts() {
+  try {
+    const p = getComposerDraftsPath();
+    if (!fs.existsSync(p)) return {};
+    const raw = fs.readFileSync(p, "utf8");
+    const data = JSON.parse(raw);
+    return data && typeof data === "object" && !Array.isArray(data) ? data : {};
+  } catch (_e) {
+    return {};
+  }
+}
+
+function readComposerDraft(conversationId) {
+  const drafts = readComposerDrafts();
+  const key = String(conversationId);
+  return typeof drafts[key] === "string" ? drafts[key] : "";
+}
+
+function writeComposerDraft(conversationId, text) {
+  try {
+    const drafts = readComposerDrafts();
+    const key = String(conversationId);
+    const value = typeof text === "string" ? text.trim() : "";
+    if (value) {
+      drafts[key] = value;
+    } else {
+      delete drafts[key];
+    }
+    const p = getComposerDraftsPath();
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify(drafts, null, 2), "utf8");
+  } catch (_e) {
+    // ignore
+  }
 }
 
 function readOpenConversations() {
@@ -136,12 +177,17 @@ function writeWindowCloseSetting(value) {
 module.exports = {
   SETTINGS_FILENAME,
   OPEN_CONVERSATIONS_FILENAME,
+  COMPOSER_DRAFTS_FILENAME,
   APPEARANCE_MODES,
   normalizeAppearanceMode,
   getSettingsPath,
   getOpenConversationsPath,
   readOpenConversations,
   writeOpenConversations,
+  getComposerDraftsPath,
+  readComposerDrafts,
+  readComposerDraft,
+  writeComposerDraft,
   readWindowCloseSetting,
   writeWindowCloseSetting,
 };

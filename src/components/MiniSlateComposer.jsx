@@ -439,6 +439,17 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
         clearEditor(editor);
         reportChange();
       },
+      /** 纯文本灌入（草稿恢复用）：按 \n 拆段，不解析 skill / ref pill，保持纯文本结构。 */
+      setPlainText: (text) => {
+        const str = typeof text === "string" ? text : "";
+        const lines = str.length === 0 ? [""] : str.split("\n");
+        const paras = lines.map((line) => ({
+          type: "paragraph",
+          children: [{ text: line }],
+        }));
+        replaceEditorChildren(editor, paras);
+        reportChange();
+      },
       insertRefPill: (refData) => {
         try {
           if (!editor.selection) {
