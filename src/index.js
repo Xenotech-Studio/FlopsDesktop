@@ -1089,6 +1089,25 @@ function App() {
     return undefined;
   }, [appearanceMode]);
 
+  /* Cmd/Ctrl+F1 切换亮色/暗色。自动（system）时按系统实际主题取反；不会切到 system */
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "F1") {
+        e.preventDefault();
+        let next;
+        if (appearanceMode === "system") {
+          next = window.matchMedia("(prefers-color-scheme: dark)").matches ? "light" : "dark";
+        } else {
+          next = appearanceMode === "light" ? "dark" : "light";
+        }
+        handleAppearanceModeChange(next);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // appearanceMode 始终从 state 读最新值（闭包），handleAppearanceModeChange 引用稳定
+  }, [appearanceMode, handleAppearanceModeChange]);
+
   useEffect(() => {
     if (!coreApi || typeof coreApi.getAppVersion !== "function") return;
     coreApi.getAppVersion().then((v) => setAppVersion(String(v || ""))).catch(() => {});
