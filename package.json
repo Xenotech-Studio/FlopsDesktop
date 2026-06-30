@@ -1,130 +1,130 @@
 {
-    "name": "FlopsDesktop",
-    "version": "0.1.1",
-    "main": "main.js",
-    "license": "MIT",
-    "scripts": {
-        "postinstall": "node scripts/init-submodules.js && node scripts/write-bundled-manifest.js",
-        "start": "webpack serve --config config/webpack.config.js --mode development",
-        "electron": "electron .",
-        "dev": "concurrently \"yarn start\" \"wait-on http://localhost:4000 && electron .\"",
-        "cli": "node scripts/run-cli-dev.js",
-        "build": "node ./scripts/build-all.js",
-        "build:upload": "node ./scripts/build-and-upload.js",
-        "build:mac-x64": "node ./scripts/build-all.js desktop-mac-x64",
-        "build:upload:mac-x64": "node ./scripts/build-and-upload.js desktop-mac-x64",
-        "cli:build-upload": "node ./scripts/build-cli-upload.js",
-        "build:install": "node ./scripts/build-and-install.js",
-        "builded:install": "node ./scripts/install-silent.js",
-        "prebuild-deps": "powershell -ExecutionPolicy Bypass -File ./scripts/pre-download-builder-deps.ps1"
+  "name": "FlopsDesktop",
+  "version": "0.1.2",
+  "main": "main.js",
+  "license": "MIT",
+  "scripts": {
+    "postinstall": "node scripts/init-submodules.js && node scripts/write-bundled-manifest.js",
+    "start": "webpack serve --config config/webpack.config.js --mode development",
+    "electron": "electron .",
+    "dev": "concurrently \"yarn start\" \"wait-on http://localhost:4000 && electron .\"",
+    "cli": "node scripts/run-cli-dev.js",
+    "build": "node ./scripts/build-all.js",
+    "build:upload": "node ./scripts/build-and-upload.js",
+    "build:mac-x64": "node ./scripts/build-all.js desktop-mac-x64",
+    "build:upload:mac-x64": "node ./scripts/build-and-upload.js desktop-mac-x64",
+    "cli:build-upload": "node ./scripts/build-cli-upload.js",
+    "build:install": "node ./scripts/build-and-install.js",
+    "builded:install": "node ./scripts/install-silent.js",
+    "prebuild-deps": "powershell -ExecutionPolicy Bypass -File ./scripts/pre-download-builder-deps.ps1"
+  },
+  "dependencies": {
+    "@slate-yjs/core": "^1.0.2",
+    "@tanstack/react-virtual": "^3.10.0",
+    "@tanstack/virtual-core": "^3.14.0",
+    "@xyflow/react": "^12.4.3",
+    "concurrently": "^9.2.1",
+    "electron-updater": "^6.3.9",
+    "katex": "^0.17.0",
+    "lucide-react": "^0.562.0",
+    "node-forge": "^1.4.0",
+    "pdfjs-dist": "4.10.38",
+    "react": "^19.2.4",
+    "react-dom": "^19.2.4",
+    "react-markdown": "^10.1.0",
+    "rehype-katex": "^7.0.1",
+    "remark-gfm": "^4.0.1",
+    "remark-math": "^6.0.0",
+    "slate": "^0.115.0",
+    "slate-dom": "^0.118.1",
+    "slate-history": "^0.115.0",
+    "slate-react": "^0.115.0",
+    "slate-yjs": "^3.2.0",
+    "yjs": "^13.6.15"
+  },
+  "devDependencies": {
+    "@babel/core": "^7.29.0",
+    "@babel/preset-env": "^7.29.0",
+    "@babel/preset-react": "^7.28.5",
+    "babel-loader": "^10.0.0",
+    "css-loader": "^7.1.3",
+    "electron": "^40.4.1",
+    "electron-builder": "^26.0.12",
+    "form-data": "^4.0.0",
+    "html-webpack-plugin": "^5.6.6",
+    "style-loader": "^4.0.0",
+    "to-ico": "^1.1.5",
+    "wait-on": "^9.0.4",
+    "webpack": "^5.105.2",
+    "webpack-cli": "^6.0.1",
+    "webpack-dev-server": "^5.2.3"
+  },
+  "build": {
+    "appId": "studio.xenotech.flopsdesktop",
+    "productName": "FlopsDesktop",
+    "icon": "build/icon.png",
+    "publish": {
+      "provider": "generic",
+      "url": "http://flops.xenotech.studio/api/desktop-update"
     },
-    "dependencies": {
-        "@slate-yjs/core": "^1.0.2",
-        "@tanstack/react-virtual": "^3.10.0",
-        "@tanstack/virtual-core": "^3.14.0",
-        "@xyflow/react": "^12.4.3",
-        "concurrently": "^9.2.1",
-        "electron-updater": "^6.3.9",
-        "katex": "^0.17.0",
-        "lucide-react": "^0.562.0",
-        "node-forge": "^1.4.0",
-        "pdfjs-dist": "4.10.38",
-        "react": "^19.2.4",
-        "react-dom": "^19.2.4",
-        "react-markdown": "^10.1.0",
-        "rehype-katex": "^7.0.1",
-        "remark-gfm": "^4.0.1",
-        "remark-math": "^6.0.0",
-        "slate": "^0.115.0",
-        "slate-dom": "^0.118.1",
-        "slate-history": "^0.115.0",
-        "slate-react": "^0.115.0",
-        "slate-yjs": "^3.2.0",
-        "yjs": "^13.6.15"
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
     },
-    "devDependencies": {
-        "@babel/core": "^7.29.0",
-        "@babel/preset-env": "^7.29.0",
-        "@babel/preset-react": "^7.28.5",
-        "babel-loader": "^10.0.0",
-        "css-loader": "^7.1.3",
-        "electron": "^40.4.1",
-        "electron-builder": "^26.0.12",
-        "form-data": "^4.0.0",
-        "html-webpack-plugin": "^5.6.6",
-        "style-loader": "^4.0.0",
-        "to-ico": "^1.1.5",
-        "wait-on": "^9.0.4",
-        "webpack": "^5.105.2",
-        "webpack-cli": "^6.0.1",
-        "webpack-dev-server": "^5.2.3"
+    "files": [
+      "main.js",
+      "main/**/*",
+      "assets/**/*",
+      "bridge/**/*",
+      "dist/**/*",
+      "deskpet-packs/**/*",
+      "python_core/**/*",
+      "bundled-manifest.json",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "build/runtime",
+        "to": "runtime",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "defaultArch": "arm64",
+      "category": "public.app-category.developer-tools",
+      "identity": "CAB14B72C96070944B0DB28A01452A05B9F4D923",
+      "hardenedRuntime": true,
+      "entitlements": "secrets/entitlements.mac.plist",
+      "notarize": true
     },
-    "build": {
-        "appId": "studio.xenotech.flopsdesktop",
-        "productName": "FlopsDesktop",
-        "icon": "build/icon.png",
-        "publish": {
-            "provider": "generic",
-            "url": "http://flops.xenotech.studio/api/desktop-update"
-        },
-        "directories": {
-            "output": "release",
-            "buildResources": "build"
-        },
-        "files": [
-            "main.js",
-            "main/**/*",
-            "assets/**/*",
-            "bridge/**/*",
-            "dist/**/*",
-            "deskpet-packs/**/*",
-            "python_core/**/*",
-            "bundled-manifest.json",
-            "package.json"
-        ],
-        "extraResources": [
-            {
-                "from": "build/runtime",
-                "to": "runtime",
-                "filter": [
-                    "**/*"
-                ]
-            }
-        ],
-        "mac": {
-            "target": [
-                "dmg",
-                "zip"
-            ],
-            "defaultArch": "arm64",
-            "category": "public.app-category.developer-tools",
-            "identity": "CAB14B72C96070944B0DB28A01452A05B9F4D923",
-            "hardenedRuntime": true,
-            "entitlements": "secrets/entitlements.mac.plist",
-            "notarize": true
-        },
-        "win": {
-            "icon": "build/icon.ico",
-            "executableName": "FlopsDesktop",
-            "forceCodeSigning": false,
-            "signAndEditExecutable": true,
-            "target": [
-                {
-                    "target": "nsis",
-                    "arch": [
-                        "x64"
-                    ]
-                }
-            ]
-        },
-        "nsis": {
-            "installerIcon": "build/icon.ico",
-            "uninstallerIcon": "build/icon.ico",
-            "oneClick": false,
-            "allowToChangeInstallationDirectory": true,
-            "perMachine": true,
-            "allowElevation": true
+    "win": {
+      "icon": "build/icon.ico",
+      "executableName": "FlopsDesktop",
+      "forceCodeSigning": false,
+      "signAndEditExecutable": true,
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
         }
+      ]
     },
-    "packageManager": "yarn@1.22.22+sha512.a6b2f7906b721bba3d67d4aff083df04dad64c399707841b7acf00f6b133b7ac24255f2652fa22ae3534329dc6180534e98d17432037ff6fd140556e2bb3137e"
+    "nsis": {
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": true,
+      "allowElevation": true
+    }
+  },
+  "packageManager": "yarn@1.22.22+sha512.a6b2f7906b721bba3d67d4aff083df04dad64c399707841b7acf00f6b133b7ac24255f2652fa22ae3534329dc6180534e98d17432037ff6fd140556e2bb3137e"
 }
