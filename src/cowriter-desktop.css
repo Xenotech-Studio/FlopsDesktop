@@ -581,23 +581,6 @@ html[data-theme="dark"] .cowriter-doc-pane {
   --flowdoc-chrome-code-bg: color-mix(in srgb, var(--color-text-muted, #525252) 18%, transparent);
 }
 
-.cowriter-doc-pane .toolbar {
-  background: color-mix(in srgb, var(--color-bg, #ffffff) 94%, transparent);
-  box-shadow:
-    color-mix(in srgb, var(--color-text) 6%, transparent) 0 0 0 1px,
-    color-mix(in srgb, var(--color-text) 10%, transparent) 0 3px 8px,
-    color-mix(in srgb, var(--color-text) 16%, transparent) 0 9px 24px;
-}
-
-.cowriter-doc-pane .plus-menu,
-.cowriter-doc-pane .plus-menu-submenu {
-  background: var(--color-bg, #ffffff);
-  box-shadow:
-    color-mix(in srgb, var(--color-text) 5%, transparent) 0 0 0 1px,
-    color-mix(in srgb, var(--color-text) 8%, transparent) 0 3px 6px,
-    color-mix(in srgb, var(--color-text) 14%, transparent) 0 9px 24px;
-}
-
 /* 多文档 tab 悬浮顶栏：增大正文顶总留白；单文档仅目录钮时不匹配 */
 .cowriter-doc-pane:has(.cowriter-doc-tab-segment) {
   --cowriter-rich-editor-top-gap: 30px;
