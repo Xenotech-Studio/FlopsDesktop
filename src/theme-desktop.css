@@ -82,7 +82,7 @@ html[data-theme="dark"] .window-caption-btn-close:active {
 }
 
 html[data-theme="dark"] .tabs {
-  background: var(--dt-muted);
+  background: var(--dt-bg);
   border-color: var(--dt-border);
 }
 
@@ -202,6 +202,13 @@ html[data-theme="dark"] .chat-empty-stage::before {
 html[data-theme="dark"] .chat-empty-stage::after {
   background-image: linear-gradient(rgba(255, 255, 255, 0.035) 1px, transparent 1px),
     linear-gradient(90deg, rgba(255, 255, 255, 0.035) 1px, transparent 1px);
+}
+
+/* 顶部对话 tab 行底：须与下方 .chat-area / 页面底色 --dt-bg(#121214) 一致。
+   基础规则(app.css)用 --color-bg，但暗色下 --color-bg=--dt-raised(#1a1a1f 抬升面)
+   比页面底色亮一档 → 整行出现可见色带。tab chip 自身另有 dt-muted 配色，不受影响。 */
+html[data-theme="dark"] .conversation-bar {
+  background: var(--dt-bg);
 }
 
 html[data-theme="dark"] button.conversation-tab {
@@ -382,6 +389,20 @@ html[data-theme="dark"] .chat-composer-backdrop {
 
 html[data-theme="dark"] .chat-composer-backdrop::before {
   background: linear-gradient(to top, var(--dt-bg), transparent);
+}
+
+/* Cowriter 顶部渐变遮罩：遮罩浮在 .chat-area 之上，须与其实际底色 --dt-bg(#121214) 一致。
+   基础规则(cowriter-desktop.css)用 --color-bg，但暗色下 --color-bg=--dt-raised(#1a1a1f 抬升面)，
+   比 chat 区底色亮一档 → 顶部出现可见色带。这里与 .chat-composer-backdrop 同法改用 --dt-bg。 */
+html[data-theme="dark"] .chat-body--cowriter .chat-body-main::before {
+  background: linear-gradient(
+    to bottom,
+    var(--dt-bg) 0,
+    var(--dt-bg) var(--chat-cowriter-split-top-edge),
+    color-mix(in srgb, var(--dt-bg) 55%, transparent)
+      calc(var(--chat-cowriter-split-top-edge) + var(--chat-cowriter-messages-top-fade-span) * 0.55),
+    transparent calc(var(--chat-cowriter-split-top-edge) + var(--chat-cowriter-messages-top-fade-span))
+  );
 }
 
 html[data-theme="dark"] .composer-pill {
