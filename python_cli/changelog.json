@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.11",
+    "date": "2026-07-01",
+    "changes": [
+      "Linux 后台任务改用 login shell (bash -lc)，与前台对齐，修复 conda/ninja/PATH 不可用"
+    ]
+  },
+  {
     "version": "0.1.10",
     "date": "2026-06-17",
     "changes": [

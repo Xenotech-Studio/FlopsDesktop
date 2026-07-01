@@ -307,8 +307,20 @@ class BgTaskRegistry:
             except Exception:
                 pass
             popen_kwargs = {"creationflags": creationflags}
-        else:
+        elif sys.platform == "darwin":
+            # macOS：暂维持原状。default_user_shell() 通常是 zsh，而 `zsh -lc`（login 非交互）不 source
+            # ~/.zshrc（conda init zsh 的默认落点），改 login shell 未必拿得到 conda，反而可能引入
+            # job-control 噪音。待在真机单独验证后再决定 mac 的方案。
             shell_argv = ["/bin/sh", "-c", command]
+            popen_kwargs = {"start_new_session": True}
+        else:
+            # Linux：用 login shell 让后台任务与前台（$SHELL -il）一致地 source ~/.profile→~/.bashrc，
+            # 拿到 conda init / PATH / LD_LIBRARY_PATH 等。用 -lc（login，非交互）而非 -ilc：后台无 PTY，
+            # 交互式会把 job-control 噪音喷进 log。stock Ubuntu 的 ~/.profile 会 source ~/.bashrc，因此
+            # login shell 足以拿到用户环境（与 shell_runner WSL 分支同一假设）。
+            from .shell_runner import default_user_shell
+
+            shell_argv = [default_user_shell(), "-lc", command]
             popen_kwargs = {"start_new_session": True}
 
         log_fp = open(log_path, "ab", buffering=0)
