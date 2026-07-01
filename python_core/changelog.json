@@ -1,5 +1,15 @@
 [
   {
+    "version": "0.2.5",
+    "date": "2026-06-30",
+    "changes": [
+      "suspend/resume 端到端链路修复，continue_agent Core 穿透",
+      "inbox 后台 hydrate 不误清活跃 run 指针",
+      "composer 草稿 IPC 持久化",
+      "EOT hydrate 异步化解耦，确认参数代理补全"
+    ]
+  },
+  {
     "version": "0.2.4",
     "date": "2026-06-17",
     "changes": [
