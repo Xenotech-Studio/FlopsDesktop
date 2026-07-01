@@ -45,6 +45,7 @@ const serverBaseOf = (session) =>
 /* ───────────────────────── 沉浸式任务图 ───────────────────────── */
 
 function ProjectGraphPanel({ projectId, userId }) {
+    console.count('[pan] ProjectGraphPanel render'); // TEMP 埋点：平移诊断，验证完删
     /** WS 消息按 origin 滤自己（即便 MVP 未接 WS，也按 Web 同构保留 origin 身份） */
     const localOriginRef = useRef({
         userId: userId || null,
