@@ -501,9 +501,23 @@ function ChatConversationPanel({
   /** P2 待发队列（agent 在跑时用户发的消息排这里，服务端存、多端可见）+ 立刻穿插乐观钉 */
   const [sendQueue, setSendQueue] = useState([]);
   const [liveInjections, setLiveInjections] = useState([]);
+  /** 待发条「复制」反馈：暂存刚复制的条目 id，短暂显示 ✓ 后自动清（每条独立反馈）。 */
+  const [copiedQueueId, setCopiedQueueId] = useState("");
+  const copiedQueueTimerRef = useRef(null);
   /** sendQueue 最新镜像：injectQueueItem 同步取被点项文本（不能靠 setSendQueue updater 副作用，那是异步的） */
   const sendQueueRef = useRef([]);
   sendQueueRef.current = sendQueue;
+  /** P2 兜底续发：done 带 send_queue_pending>0（本 run 收尾窗口里又入队、未被服务端自动续发的）时置位，
+   *  loading 落定后的 effect 认领队首起新 run 消费。仅「非挂起的干净收尾」置位（挂起/取消/报错不置，队列保持）。 */
+  const pendingAutoFireQueueRef = useRef(false);
+  /** 兜底续发进行中守卫，避免多路径 / 多 effect 重入并发起多条 run。 */
+  const autoFiringQueueRef = useRef(false);
+  /** session done 回调：非挂起的干净收尾且待发余量>0 时置守卫。稳定引用，供 4 处 session 复用。 */
+  const markSendQueuePendingFromDone = useCallback((info) => {
+    if (info && !info.suspendedAwaitingUser && Number(info.send_queue_pending || 0) > 0) {
+      pendingAutoFireQueueRef.current = true;
+    }
+  }, []);
   const [streamStatus, setStreamStatus] = useState("");
   /** server SIGTERM 期间收到 v2_reload_pending：消息流末尾显示「服务器热更新中」banner，
    *  下一次 fetch 收到任意非 reload_pending 事件时清掉。 */
@@ -2427,6 +2441,9 @@ function ChatConversationPanel({
     v2ResumeRunId,
     streamingText,
     reloadPending,
+    // 穿插乐观钉（liveInjections）加入/移除也要触发一次贴底判断：inject 起的 forceSnap 才能在钉出现的
+    // 那次 render 立刻生效，而非等下一个流式 token
+    liveInjections,
   ]);
 
   useEffect(() => {
@@ -2725,6 +2742,9 @@ function ChatConversationPanel({
           setLiveInjections((p) => p.filter((it) => it.text !== content)),
         onSendQueueTrigger: ({ assistantBlocks, assistantText, content, metadata }) => {
           // 定格当前 assistant 回合 + 加 user trigger 气泡 + 移除已消费待发条（done 再 re-fetch 纠正）
+          // 队列续发等同一次新发送：无条件贴底，让新 user 气泡 + 续跑的流式跟随到底（对齐普通发送；
+          // 否则新气泡刚撑高 scrollHeight → 流式 near-bottom 跟随判为不在底部 → 不滚）
+          forceSnapOnceRef.current = true;
           if ((assistantBlocks && assistantBlocks.length > 0) || (assistantText && assistantText.trim())) {
             setMessages((prev) => [
               ...prev,
@@ -2738,6 +2758,7 @@ function ChatConversationPanel({
           ]);
           setSendQueue((q) => q.filter((it) => it.text !== _tc));
         },
+        onDone: markSendQueuePendingFromDone,
         setStreamingText,
         setReloadPending,
         allowConversationTitle: false,
@@ -3033,22 +3054,38 @@ function ChatConversationPanel({
     }
   }
 
-  async function handleSendMessage(event) {
-    event.preventDefault();
-    if (!canSend) return;
-    const editorText = composerRef.current?.getText() || "";
-    const editorRefKeys = composerRef.current?.getRefKeys() || [];
+  async function handleSendMessage(event, opts) {
+    event?.preventDefault?.();
+    // P2 兜底续发：opts.overrideText/overrideRefs 直发认领的待发队首（不读/不清 composer、不带附件、
+    // 不再入队），跳过 canSend / 附件门槛；普通发送 opts 为空，行为不变。
+    const override = opts && typeof opts === "object" ? opts : null;
+    const hasOverride =
+      override != null &&
+      (typeof override.overrideText === "string" || Array.isArray(override.overrideRefs));
+    // P2：agent 在跑时（canSend 因 loading 恒为 false）不能在此早退，否则下方 send_queue 入队分支
+    // 变成死代码——按钮虽切成「发送」，回车/点击却无声无息。streaming 且有 panelId 时放行到入队分支。
+    const streamingEnqueue = !hasOverride && loading && Boolean(String(panelId || "").trim());
+    if (!hasOverride && !canSend && !streamingEnqueue) return;
+    const editorText = hasOverride
+      ? override.overrideText || ""
+      : composerRef.current?.getText() || "";
+    const editorRefKeys = hasOverride ? [] : composerRef.current?.getRefKeys() || [];
     const textPart = editorText.trim();
-    const filesSnapshot = [...pendingAttachments];
+    const filesSnapshot = hasOverride ? [] : [...pendingAttachments];
     const readyItems = getReadyAttachmentsForSend(filesSnapshot);
     const hasReadyAttachments = readyItems.length > 0;
-    const refsSnapshot = editorRefKeys
-      .map((k) => refDataByKeyRef.current.get(k))
-      .filter((r) => r && typeof r === "object");
+    const refsSnapshot = hasOverride
+      ? Array.isArray(override.overrideRefs)
+        ? override.overrideRefs
+        : []
+      : editorRefKeys
+          .map((k) => refDataByKeyRef.current.get(k))
+          .filter((r) => r && typeof r === "object");
     const hasRefs = refsSnapshot.length > 0;
 
-    // P2：agent 在跑时发送 → 入待发队列（不打断当前 run）；空发送由按钮走停止，不会进这里
-    if (loading && String(panelId || "").trim()) {
+    // P2：agent 在跑时发送 → 入待发队列（不打断当前 run）；空发送由按钮走停止，不会进这里。
+    // override 认领续发时 loading 已落定、意在直发，即便竞态也不该回落入队，故仅非 override 走此分支。
+    if (streamingEnqueue) {
       if (textPart || hasRefs) void enqueueMessage();
       return;
     }
@@ -3070,9 +3107,12 @@ function ChatConversationPanel({
     // 计时起点：所有发送前校验已过、本次必然起流（排队/打断/空发送均已早返回）→ 普通消息口径开表。
     markChatSend();
     const userMessage = buildChatOutboundMessage(textPart, readyItems);
-    composerRef.current?.clear();
-    refDataByKeyRef.current = new Map();
-    clearPendingAttachments();
+    // override 续发不动 composer：避免清掉用户在本轮结束后新敲的输入
+    if (!hasOverride) {
+      composerRef.current?.clear();
+      refDataByKeyRef.current = new Map();
+      clearPendingAttachments();
+    }
     onError?.("");
     setLoading(true);
     setStreamingText("");
@@ -3100,6 +3140,9 @@ function ChatConversationPanel({
           setLiveInjections((p) => p.filter((it) => it.text !== content)),
         onSendQueueTrigger: ({ assistantBlocks, assistantText, content, metadata }) => {
           // 定格当前 assistant 回合 + 加 user trigger 气泡 + 移除已消费待发条（done 再 re-fetch 纠正）
+          // 队列续发等同一次新发送：无条件贴底，让新 user 气泡 + 续跑的流式跟随到底（对齐普通发送；
+          // 否则新气泡刚撑高 scrollHeight → 流式 near-bottom 跟随判为不在底部 → 不滚）
+          forceSnapOnceRef.current = true;
           if ((assistantBlocks && assistantBlocks.length > 0) || (assistantText && assistantText.trim())) {
             setMessages((prev) => [
               ...prev,
@@ -3113,6 +3156,7 @@ function ChatConversationPanel({
           ]);
           setSendQueue((q) => q.filter((it) => it.text !== _tc));
         },
+        onDone: markSendQueuePendingFromDone,
         setStreamingText,
         setReloadPending,
         allowConversationTitle: true,
@@ -3297,6 +3341,9 @@ function ChatConversationPanel({
           setLiveInjections((p) => p.filter((it) => it.text !== content)),
         onSendQueueTrigger: ({ assistantBlocks, assistantText, content, metadata }) => {
           // 定格当前 assistant 回合 + 加 user trigger 气泡 + 移除已消费待发条（done 再 re-fetch 纠正）
+          // 队列续发等同一次新发送：无条件贴底，让新 user 气泡 + 续跑的流式跟随到底（对齐普通发送；
+          // 否则新气泡刚撑高 scrollHeight → 流式 near-bottom 跟随判为不在底部 → 不滚）
+          forceSnapOnceRef.current = true;
           if ((assistantBlocks && assistantBlocks.length > 0) || (assistantText && assistantText.trim())) {
             setMessages((prev) => [
               ...prev,
@@ -3310,6 +3357,7 @@ function ChatConversationPanel({
           ]);
           setSendQueue((q) => q.filter((it) => it.text !== _tc));
         },
+        onDone: markSendQueuePendingFromDone,
         setStreamingText,
         setReloadPending,
         allowConversationTitle: false,
@@ -3430,6 +3478,9 @@ function ChatConversationPanel({
           setLiveInjections((p) => p.filter((it) => it.text !== content)),
         onSendQueueTrigger: ({ assistantBlocks, assistantText, content, metadata }) => {
           // 定格当前 assistant 回合 + 加 user trigger 气泡 + 移除已消费待发条（done 再 re-fetch 纠正）
+          // 队列续发等同一次新发送：无条件贴底，让新 user 气泡 + 续跑的流式跟随到底（对齐普通发送；
+          // 否则新气泡刚撑高 scrollHeight → 流式 near-bottom 跟随判为不在底部 → 不滚）
+          forceSnapOnceRef.current = true;
           if ((assistantBlocks && assistantBlocks.length > 0) || (assistantText && assistantText.trim())) {
             setMessages((prev) => [
               ...prev,
@@ -3443,6 +3494,7 @@ function ChatConversationPanel({
           ]);
           setSendQueue((q) => q.filter((it) => it.text !== _tc));
         },
+        onDone: markSendQueuePendingFromDone,
         setStreamingText,
         setReloadPending,
         allowConversationTitle: false,
@@ -3653,11 +3705,120 @@ function ChatConversationPanel({
       const found = sendQueueRef.current.find((it) => it.id === itemId);
       const injText = found ? found.text || "" : "";
       setSendQueue((q) => q.filter((it) => it.id !== itemId));
+      // 穿插会触发 AI 新回复：无条件贴底跟随（同 send_queue_trigger 续发的贴底修复）
+      forceSnapOnceRef.current = true;
       if (injText) setLiveInjections((p) => [...p, { id: itemId, text: injText }]);
       try {
         await coreApi.injectSendQueueItem({ conversationId: id, itemId });
       } catch {
         /* ignore */
+      }
+    },
+    [coreApi, panelId],
+  );
+  /** 复制某条待发消息文本到剪贴板，短暂显示 ✓ 反馈。 */
+  const copyQueueItem = useCallback(async (item) => {
+    const text = item?.text || "";
+    if (!text) return;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      }
+      setCopiedQueueId(item.id);
+      if (copiedQueueTimerRef.current) clearTimeout(copiedQueueTimerRef.current);
+      copiedQueueTimerRef.current = setTimeout(() => setCopiedQueueId(""), 1200);
+    } catch {
+      /* ignore：复制失败静默 */
+    }
+  }, []);
+  /** streaming 期间 Cmd/Ctrl+Enter：把 composer 内容 enqueue 入队后立刻 inject 穿插进当前 run，
+   *  而非普通 Enter 的「入队等续发」。乐观直接钉在流式末尾（不走待发队列 UI）。 */
+  const enqueueAndInject = useCallback(async () => {
+    const id = String(panelId || "").trim();
+    if (!id || !coreApi?.enqueueSendQueue || !coreApi?.injectSendQueueItem) return;
+    const editorText = (composerRef.current?.getText() || "").trim();
+    const editorRefKeys = composerRef.current?.getRefKeys() || [];
+    const refsSnapshot = editorRefKeys
+      .map((k) => refDataByKeyRef.current.get(k))
+      .filter((r) => r && typeof r === "object");
+    if (!editorText && refsSnapshot.length === 0) return;
+    const tempId = `tmp-${Date.now()}`;
+    // 穿插会触发 AI 新回复：无条件贴底跟随（同 send_queue_trigger 续发的贴底修复）
+    forceSnapOnceRef.current = true;
+    if (editorText) setLiveInjections((p) => [...p, { id: tempId, text: editorText }]);
+    composerRef.current?.clear?.();
+    refDataByKeyRef.current = new Map();
+    try {
+      const data = await coreApi.enqueueSendQueue({
+        conversation_id: id,
+        message: editorText,
+        ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
+      });
+      const newId = data?.id;
+      if (!newId) throw new Error("enqueue returned no id");
+      try {
+        await coreApi.injectSendQueueItem({ conversationId: id, itemId: newId });
+        // 对齐乐观钉 id → 真实 id（去重靠 text，此处仅保持一致）
+        setLiveInjections((p) => p.map((it) => (it.id === tempId ? { ...it, id: newId } : it)));
+      } catch {
+        // 穿插失败（如 run 恰好结束 → 409）：条目仍安全留在待发队列 → 撤乐观钉、落回待发队列 UI，
+        // 交由续发/兜底发出，不丢消息。
+        setLiveInjections((p) => p.filter((it) => it.id !== tempId));
+        setSendQueue((q) => [...q, { id: newId, text: editorText }]);
+      }
+    } catch (e) {
+      setLiveInjections((p) => p.filter((it) => it.id !== tempId));
+      onError?.(e?.message || String(e));
+    }
+  }, [coreApi, panelId, onError]);
+  /** composer 键盘处理：区分 streaming 期间的 Enter（入队等续发）与 Cmd/Ctrl+Enter（立刻穿插）。
+   *  仅拦截 streaming 期间的 Cmd/Ctrl+Enter；其余按键交回 composer 默认处理（普通 Enter 行为不变）。 */
+  const handleComposerKeyDown = useCallback(
+    (e) => {
+      if (
+        e.key === "Enter" &&
+        (e.metaKey || e.ctrlKey) &&
+        !e.shiftKey &&
+        loading &&
+        String(panelId || "").trim()
+      ) {
+        e.preventDefault(); // composer 见 defaultPrevented 即跳过普通 Enter → onSend 入队路径
+        void enqueueAndInject();
+      }
+    },
+    [loading, panelId, enqueueAndInject],
+  );
+  /** 兜底续发第一步：GET 队首 → DELETE 原子认领（仅 removed=true 的胜者继续，多端/多路径天然互斥）→
+   *  返回明文文本与 refs（Core 已本机解密 content/metadata）。认领失败/队列空返回 null。 */
+  const claimSendQueueHead = useCallback(
+    async (cid) => {
+      const id = String(cid || panelId || "").trim();
+      if (!id || !coreApi?.getSendQueue || !coreApi?.deleteSendQueueItem) return null;
+      try {
+        const data = await coreApi.getSendQueue(id);
+        if (String(panelId || "").trim() !== id) return null;
+        const items = Array.isArray(data?.items) ? data.items : [];
+        if (items.length === 0) return null;
+        const raw = items[0];
+        const headId = raw?.id;
+        if (!headId) return null;
+        const del = await coreApi.deleteSendQueueItem({ conversationId: id, itemId: headId });
+        if (!del?.removed) return null; // 被别端/别路径抢先认领
+        setSendQueue((q) => q.filter((it) => it.id !== headId));
+        const text = _extractQueueText(raw?.content);
+        const refs = Array.isArray(raw?.metadata?.flops_refs) ? raw.metadata.flops_refs : undefined;
+        return { id: headId, text, refs };
+      } catch {
+        return null;
       }
     },
     [coreApi, panelId],
@@ -3668,6 +3829,10 @@ function ChatConversationPanel({
     else setSendQueue([]);
     if (!loading) setLiveInjections([]); // 流结束清掉乐观穿插（持久化版已在 messages 里）
   }, [panelId, loading, fetchSendQueue]);
+  // 卸载时清掉「复制反馈」定时器，避免 setState-after-unmount
+  useEffect(() => () => {
+    if (copiedQueueTimerRef.current) clearTimeout(copiedQueueTimerRef.current);
+  }, []);
   // 持久化的穿插用户消息（user_injection block）到达 messages 后，移除对应的乐观钉，避免重复
   useEffect(() => {
     setLiveInjections((prev) => {
@@ -3687,6 +3852,44 @@ function ChatConversationPanel({
       return next.length === prev.length ? prev : next;
     });
   }, [messages]);
+
+  const handleSendMessageRef = useRef(handleSendMessage);
+  handleSendMessageRef.current = handleSendMessage;
+  // 兜底续发：非挂起的干净收尾 done 报 send_queue_pending>0（本 run 收尾窗口里又入队、未被服务端
+  // 自动续发的条目）时，待 loading 落定后认领队首、用 override 起一条新 run 发出；其余条目由新 run 的
+  // 回合边界 _try_continue_with_send_queue 依序续发。取消/挂起/报错路径不置位（队列保持）。
+  useEffect(() => {
+    if (loading) return; // 流式中不动作
+    if (!pendingAutoFireQueueRef.current) return; // done 中没置位则不动作
+    pendingAutoFireQueueRef.current = false;
+    const cid = String(panelId || "").trim();
+    if (!cid) return;
+    let alive = true;
+    (async () => {
+      if (autoFiringQueueRef.current) return; // 防重入并发
+      autoFiringQueueRef.current = true;
+      try {
+        const head = await claimSendQueueHead(cid); // 原子认领队首（GET → DELETE）
+        if (
+          alive &&
+          String(panelId || "").trim() === cid &&
+          head &&
+          (head.text || (Array.isArray(head.refs) && head.refs.length > 0))
+        ) {
+          // 用 override 起新 run 发出（不读 composer、不清用户新输入）
+          await handleSendMessageRef.current?.(undefined, {
+            overrideText: head.text || "",
+            overrideRefs: head.refs,
+          });
+        }
+      } finally {
+        autoFiringQueueRef.current = false;
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [loading, claimSendQueueHead, panelId]);
 
   const handleRegenerateRef = useRef(handleRegenerate);
   handleRegenerateRef.current = handleRegenerate;
@@ -4213,6 +4416,7 @@ function ChatConversationPanel({
               composerSnapshot={composerSnapshot}
               onComposerChange={handleComposerChange}
               onSubmit={handleSendMessage}
+              onComposerKeyDown={handleComposerKeyDown}
               loading={loading}
               canSend={canSend}
               disabled={loading}
@@ -4527,14 +4731,66 @@ function ChatConversationPanel({
                       >
                         <span className="send-queue-text">{it.text || "（空）"}</span>
                         <div className="send-queue-actions">
+                          <button
+                            type="button"
+                            className="send-queue-btn send-queue-btn--icon"
+                            onClick={() => copyQueueItem(it)}
+                            title={copiedQueueId === it.id ? "已复制" : "复制"}
+                            aria-label="复制待发消息"
+                          >
+                            {copiedQueueId === it.id ? (
+                              <svg
+                                width="15"
+                                height="15"
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="2"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                aria-hidden="true"
+                              >
+                                <polyline points="20 6 9 17 4 12" />
+                              </svg>
+                            ) : (
+                              <svg
+                                width="15"
+                                height="15"
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="2"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                aria-hidden="true"
+                              >
+                                <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                              </svg>
+                            )}
+                          </button>
                           {loading ? (
                             <button
                               type="button"
-                              className="send-queue-btn"
+                              className="send-queue-btn send-queue-btn--icon"
                               onClick={() => injectQueueItem(it.id)}
                               title="立刻穿插：注入当前回复，agent 马上看到"
+                              aria-label="立刻穿插到当前回复"
                             >
-                              穿插
+                              <svg
+                                width="15"
+                                height="15"
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="2"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                aria-hidden="true"
+                              >
+                                <path d="M6 11l6-6 6 6" />
+                                <path d="M6 19l6-6 6 6" />
+                              </svg>
                             </button>
                           ) : null}
                           <button
@@ -4560,6 +4816,7 @@ function ChatConversationPanel({
                   composerSnapshot={composerSnapshot}
                   onComposerChange={handleComposerChange}
                   onSubmit={handleSendMessage}
+                  onComposerKeyDown={handleComposerKeyDown}
                   onStop={handleStopCurrentRun}
                   loading={loading}
                   canSend={canSend}

@@ -6117,6 +6117,19 @@ html[data-theme="dark"] .composer-attach-menu {
 .send-queue-btn--del {
   color: var(--color-text-muted, #737373);
 }
+.send-queue-btn--icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px 4px;
+  color: var(--color-text-muted, #737373);
+}
+.send-queue-btn--icon:hover {
+  color: var(--color-text, #171717);
+}
+.send-queue-btn--icon svg {
+  display: block;
+}
 .task-event-actions {
   margin-top: 2px;
 }

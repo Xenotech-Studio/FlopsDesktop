@@ -67,6 +67,9 @@ export function createAssistantChatStreamSession({
   /** P2 SSE send_queue_trigger：流式中途消费待发队首作为 trigger 用户回合 → 上层定格当前 assistant
    *  回合 + 加 user 气泡 + 移除待发条；session 这里负责重置流式累积块。 */
   onSendQueueTrigger,
+  /** P2 兜底续发：done 事件携带 send_queue_pending（本 run 收尾窗口里入队、未被服务端自动续发的条目数）。
+   *  非挂起的干净收尾时回调上层，让它置位守卫、由 loading 落定后的 effect 认领队首起新 run。 */
+  onDone,
 }) {
   let finalText = "";
   let streamDone = false;
@@ -555,6 +558,17 @@ export function createAssistantChatStreamSession({
       }
       // [eot timer] 子节点：SSE 流结束（done 事件）→ 记尾差（末 token → 流结束）。终点在 panel 量 UI 就绪。
       markEotSseEnd();
+      // P2 兜底续发：把本 run 收尾时的待发余量透给上层（挂起态一并带出，由上层决定是否续发）。
+      if (typeof onDone === "function") {
+        try {
+          onDone({
+            send_queue_pending: Number(eventPayload.send_queue_pending || 0),
+            suspendedAwaitingUser,
+          });
+        } catch {
+          /* ignore */
+        }
+      }
     }
   }
 

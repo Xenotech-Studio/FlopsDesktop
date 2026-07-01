@@ -13,6 +13,7 @@ export default function DesktopChatComposerPill({
   composerSnapshot,
   onComposerChange,
   onSubmit,
+  onComposerKeyDown,
   onStop,
   loading = false,
   canSend,
@@ -159,6 +160,7 @@ export default function DesktopChatComposerPill({
             placeholder={placeholder}
             onChange={onComposerChange}
             onSend={handleComposerSend}
+            onKeyDown={onComposerKeyDown}
             onPasteText={onPasteText}
           />
         </div>
