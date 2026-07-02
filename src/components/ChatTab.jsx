@@ -97,7 +97,7 @@ export default function ChatTab({
       if (!project || project.id == null) return;
       setDocsOpen?.(false);
       setSelectedProject?.(project);
-      setProjectSubTab?.(localStorage.getItem("flops:project-subtab") || "chat");
+      setProjectSubTab?.("chat");
       setHistoryDropdownOpen(false);
     },
     [setDocsOpen, setSelectedProject, setProjectSubTab, setHistoryDropdownOpen],
@@ -571,14 +571,12 @@ export default function ChatTab({
       </div>
       ) : null}
 
-      {/* ==== TEST C（临时探测，验证完还原）：workspaceActive 时真正卸载 .chat-panels-stack，
-           验证 Desktop 特有的聊天客户端并发（每面板轮询/流式 reader/多面板订阅）是否平移卡顿主因。
-           原实现为 display:none 仅隐藏、不卸载（见上方 359 行注释，为保住草稿/流式 state）。 ==== */}
-      {!workspaceActive ? (
       <div
         className="chat-panels-stack"
-        inert={overlayActive ? true : undefined}
-        aria-hidden={overlayActive || undefined}
+        inert={overlayActive || workspaceActive ? true : undefined}
+        aria-hidden={overlayActive || workspaceActive || undefined}
+        /* 进入工作区（项目 / Docs）时不卸载对话面板（保住流式/草稿 state），仅隐藏让位 */
+        style={workspaceActive ? { display: "none" } : undefined}
       >
         {showWelcomeSlot ? (
           <div
@@ -690,7 +688,6 @@ export default function ChatTab({
           );
         })}
       </div>
-      ) : null}
       {selectedProject ? (
         <div className="chat-project-workspace">
           <ProjectWorkspaceBody
