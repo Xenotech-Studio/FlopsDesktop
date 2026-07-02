@@ -81,7 +81,16 @@ export default function ConversationDiagModal({ open, onClose, conversation, use
     }
   }, [open]);
 
-  const isEncrypted = Boolean(conversation?.encrypted);
+  const convId = String(conversation?.id || "").trim();
+  // 不依赖 conversation.encrypted：桌面端 inbox_snapshot → conversationList 链路只带
+  // {id,title,updated_at,...}，从不携带 encrypted（面板 hydrate 的 meta patch 也未回填），
+  // 导致加密对话恒被判为「未加密」、诊断资料永远不带 K_conv。改为直接看本地是否缓存了
+  // K_conv（加密对话只要在本机发/收过一次消息即缓存），encrypted 字段仅作补充信号。
+  const cachedKConv = useMemo(
+    () => (open && convId ? getCachedKConv(convId) : null),
+    [open, convId],
+  );
+  const isEncrypted = Boolean(conversation?.encrypted) || Boolean(cachedKConv);
   const boundAgentId = String(conversation?.bound_agent_id || "").trim();
   const isAgentEncrypted = Boolean(conversation?.agent_profile?.encrypted);
   const kAgent = useMemo(
@@ -95,12 +104,12 @@ export default function ConversationDiagModal({ open, onClose, conversation, use
 
   const handleCopy = useCallback(async () => {
     try {
-      const convId = String(conversation?.id || "").trim();
       if (!convId) throw new Error("对话 ID 未就绪");
-      let kConv = null;
-      if (isEncrypted) {
-        kConv = getCachedKConv(convId);
-        if (!kConv) throw new Error("K_conv 未缓存，请先在本对话里发送或拉一次消息");
+      // 有缓存就带上 K_conv（不再以 conversation.encrypted 为门槛）。仅当字段明确标记加密
+      // 却又取不到缓存钥匙时才报错引导（提醒先在本对话发/拉一次消息以缓存 K_conv）。
+      const kConv = cachedKConv || getCachedKConv(convId);
+      if (isEncrypted && !kConv) {
+        throw new Error("K_conv 未缓存，请先在本对话里发送或拉一次消息");
       }
       const blob = _buildDiagBlob({
         convId,
@@ -117,7 +126,7 @@ export default function ConversationDiagModal({ open, onClose, conversation, use
       setFlash(`复制失败：${e?.message || e}`);
       setTimeout(() => setFlash(""), 3500);
     }
-  }, [conversation?.id, isEncrypted, boundAgentId, includeAgent, kAgent, userId]);
+  }, [convId, cachedKConv, isEncrypted, boundAgentId, includeAgent, kAgent, userId]);
 
   if (!open) return null;
 
