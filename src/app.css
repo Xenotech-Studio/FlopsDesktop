@@ -5332,6 +5332,89 @@ button.executor-core-id-btn:hover .executor-core-id--full {
   cursor: not-allowed;
 }
 
+/* skill 斜杠菜单：贴 composer-pill 上方浮出（与 FlopsWeb Chat.css .slash-skill-menu 同源） */
+.slash-skill-menu {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  right: 0;
+  max-height: 280px;
+  overflow-y: auto;
+  background: var(--color-bg-card, #fff);
+  border: 1px solid var(--color-border, #e2e4e9);
+  border-radius: 14px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12), 0 2px 8px rgba(0, 0, 0, 0.06);
+  z-index: 200;
+  padding: 6px;
+  backdrop-filter: blur(8px);
+}
+
+.slash-skill-menu__loading,
+.slash-skill-menu__empty {
+  padding: 10px 12px;
+  font-size: 13px;
+  color: var(--color-text-muted, #71717a);
+}
+
+.slash-skill-menu__item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: none;
+  border-radius: 9px;
+  padding: 8px 12px;
+  cursor: pointer;
+  transition: background 0.1s;
+  color: var(--color-text, #18181b);
+}
+
+.slash-skill-menu__item:hover {
+  background: color-mix(in srgb, var(--color-text, #18181b) 5%, transparent);
+}
+
+.slash-skill-menu__item.is-active {
+  background: color-mix(in srgb, var(--color-text, #18181b) 9%, transparent);
+}
+
+.slash-skill-menu__slug {
+  font-size: 13.5px;
+  font-weight: 600;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  color: var(--color-text, #18181b);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.slash-skill-menu__item.is-active .slash-skill-menu__slug {
+  font-weight: 700;
+}
+
+.slash-skill-menu__badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  background: color-mix(in srgb, var(--color-text, #18181b) 8%, transparent);
+  color: var(--color-text-muted, #71717a);
+  border: 1px solid var(--color-border, #e2e4e9);
+  border-radius: 4px;
+  padding: 1px 5px;
+  flex-shrink: 0;
+}
+
+.slash-skill-menu__desc {
+  font-size: 12.5px;
+  color: var(--color-text-muted, #71717a);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
 /* 欢迎页专用：输入「药丸」层次；聚焦输入框时与 hover 同款阴影（无额外描边环） */
 .chat-empty-stage .composer-pill {
   border-color: #e5e7eb;

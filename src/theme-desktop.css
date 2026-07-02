@@ -1864,6 +1864,32 @@ html[data-theme="dark"] .composer-dictation-error {
   background: var(--dt-raised);
 }
 
+/* skill 斜杠菜单：暗色下抬升面 + 暗边，正文/描述走暗色文本变量（--color-bg-card 等暗色未定义，直接给值） */
+html[data-theme="dark"] .slash-skill-menu {
+  background: var(--dt-raised);
+  border-color: var(--dt-border);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.4);
+}
+
+html[data-theme="dark"] .slash-skill-menu__loading,
+html[data-theme="dark"] .slash-skill-menu__empty,
+html[data-theme="dark"] .slash-skill-menu__desc,
+html[data-theme="dark"] .slash-skill-menu__badge {
+  color: var(--dt-text-dim);
+}
+
+html[data-theme="dark"] .slash-skill-menu__badge {
+  border-color: var(--dt-border);
+}
+
+html[data-theme="dark"] .slash-skill-menu__item:hover {
+  background: var(--dt-muted);
+}
+
+html[data-theme="dark"] .slash-skill-menu__item.is-active {
+  background: var(--dt-hover);
+}
+
 /* 设置页通用卡片：var(--bg-elevated, #fff)（暗色无 --bg-elevated 定义）→ 白卡；
    边框走 --color-border 已自适应，仅需补背景。 */
 html[data-theme="dark"] .settings-card {
