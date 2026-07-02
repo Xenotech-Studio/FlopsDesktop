@@ -307,20 +307,10 @@ class BgTaskRegistry:
             except Exception:
                 pass
             popen_kwargs = {"creationflags": creationflags}
-        elif sys.platform == "darwin":
-            # macOS：暂维持原状。default_user_shell() 通常是 zsh，而 `zsh -lc`（login 非交互）不 source
-            # ~/.zshrc（conda init zsh 的默认落点），改 login shell 未必拿得到 conda，反而可能引入
-            # job-control 噪音。待在真机单独验证后再决定 mac 的方案。
-            shell_argv = ["/bin/sh", "-c", command]
-            popen_kwargs = {"start_new_session": True}
         else:
-            # Linux：用 login shell 让后台任务与前台（$SHELL -il）一致地 source ~/.profile→~/.bashrc，
-            # 拿到 conda init / PATH / LD_LIBRARY_PATH 等。用 -lc（login，非交互）而非 -ilc：后台无 PTY，
-            # 交互式会把 job-control 噪音喷进 log。stock Ubuntu 的 ~/.profile 会 source ~/.bashrc，因此
-            # login shell 足以拿到用户环境（与 shell_runner WSL 分支同一假设）。
-            from .shell_runner import default_user_shell
-
-            shell_argv = [default_user_shell(), "-lc", command]
+            # Unix 后台默认已改走 runtime_service 的 register()/run_via_user_shell（PTY + $SHELL -il，
+            # 环境与前台一致）。此 spawn() 分支仅在被直接调用时兜底，保持最简 /bin/sh。
+            shell_argv = ["/bin/sh", "-c", command]
             popen_kwargs = {"start_new_session": True}
 
         log_fp = open(log_path, "ab", buffering=0)
@@ -395,17 +385,107 @@ class BgTaskRegistry:
             "started_at": started_at,
         }
 
+    def register(
+        self,
+        *,
+        task_id: str,
+        proc: Any,
+        log_path: Any,
+        reader_thread: Optional[threading.Thread] = None,
+        log_fp: Optional[Any] = None,
+        command: str = "",
+        cwd: str = "",
+        description: str = "",
+        conversation_id: str = "",
+        user_id: str = "",
+        device_id: str = "",
+        k_conv_blob: str = "",
+        k_agent_blob: str = "",
+    ) -> Dict[str, Any]:
+        """Adopt 一个已经由调用方（runtime_service 走 run_via_user_shell）起好的进程/PTY job。
+
+        与 spawn() 的区别：spawn() 自己 Popen + 让 OS 把 child stdout 直接写日志文件；register() 接手一个
+        已在跑的 _PtyJob（$SHELL -il + PTY，与前台同一 launcher），输出由外部 reader 线程边读边写日志，
+        因此额外托管 reader_thread + log_fp，交给 _watch_proc 在退出时收尾。生命周期（watcher / task_finished /
+        stop 走进程组 / GC / atexit）与 spawn() 完全一致。
+        """
+        tid = (task_id or uuid.uuid4().hex).strip() or uuid.uuid4().hex
+        started_at = _now_iso()
+        started_at_ts = time.time()
+        finished_event = threading.Event()
+        record = {
+            "task_id": tid,
+            "pid": int(getattr(proc, "pid", 0) or 0),
+            "description": (description or "").strip(),
+            "command": command,
+            "cwd": cwd,
+            "log_path": str(log_path),
+            "started_at": started_at,
+            "started_at_ts": started_at_ts,
+            "status": "running",
+            "exit_code": None,
+            "ended_at": None,
+            "ended_at_ts": None,
+            "runtime_seconds": None,
+            "conversation_id": conversation_id,
+            "user_id": user_id,
+            "device_id": device_id,
+            "_k_conv_blob": (k_conv_blob or "").strip(),
+            "_k_agent_blob": (k_agent_blob or "").strip(),
+            "_proc": proc,
+            "_reader_thread": reader_thread,
+            "_log_fp": log_fp,
+            "_finished_event": finished_event,
+            "_finished_emitted": False,
+        }
+        with self._lock:
+            self._tasks[tid] = record
+
+        watcher = threading.Thread(
+            target=self._watch_proc,
+            args=(tid,),
+            name=f"bg-task-watch-{tid[:8]}",
+            daemon=True,
+        )
+        watcher.start()
+
+        return {
+            "task_id": tid,
+            "pid": record["pid"],
+            "log_path": str(log_path),
+            "description": record["description"],
+            "command": command,
+            "cwd": cwd,
+            "started_at": started_at,
+        }
+
     def _watch_proc(self, task_id: str) -> None:
         with self._lock:
             rec = self._tasks.get(task_id)
         if rec is None:
             return
-        proc: subprocess.Popen = rec["_proc"]
+        proc = rec["_proc"]
         try:
             exit_code = proc.wait()
         except Exception as e:
             exit_code = -1
             print(f"[bg_task_registry] wait failed for {task_id}: {e}", file=sys.stderr)
+
+        # adopt() 路径（PTY + run_via_user_shell）：主进程退出后，等 reader 线程把 PTY 里剩余输出
+        # 刷进日志文件，再关掉 log 句柄，保证随后 emit 读到的 log tail 完整。有孙进程占住 tty 时
+        # join 会超时——主进程已退，task_finished 照发，不无限等。spawn() 路径无这两个键，跳过。
+        rt = rec.get("_reader_thread")
+        if rt is not None:
+            try:
+                rt.join(timeout=5.0)
+            except Exception:
+                pass
+        lf = rec.get("_log_fp")
+        if lf is not None:
+            try:
+                lf.close()
+            except Exception:
+                pass
 
         ended_at = _now_iso()
         ended_at_ts = time.time()

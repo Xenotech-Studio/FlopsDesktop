@@ -50,7 +50,7 @@ from ...executor import claude_cli
 from ...executor import run_summary
 from ...executor.remote import ExecutorRemote
 from ...executor.shell_runner import run_via_user_shell, wsl_executable
-from ...executor.bg_task_registry import get_registry as get_bg_task_registry
+from ...executor.bg_task_registry import get_registry as get_bg_task_registry, default_task_log_dir
 from ..subprocess_stream import windows_subprocess_kwargs
 from ..skill_invoke_prepare import (
     build_flops_skill_invoke_visibility_preamble,
@@ -2478,19 +2478,63 @@ class RuntimeService:
             k_conv_blob_bg = str(payload.get("_k_conv_blob") or "").strip()
             k_agent_blob_bg = str(payload.get("_k_agent_blob") or "").strip()
             try:
-                spawn_info = get_bg_task_registry().spawn(
-                    command=command,
-                    cwd=str(cwd_path_bg),
-                    env=dict(os.environ),
-                    use_wsl=use_wsl,
-                    conversation_id=conversation_id_bg,
-                    user_id=user_id_bg,
-                    device_id=device_info_bg.get("device_id", ""),
-                    task_id=task_id,  # 复用服务端下发的 task_id 作为后台任务 id
-                    description=description_bg,
-                    k_conv_blob=k_conv_blob_bg,
-                    k_agent_blob=k_agent_blob_bg,
-                )
+                if sys.platform == "win32":
+                    # Windows：保留独立 spawn 路径。DETACHED_PROCESS + CREATE_NEW_PROCESS_GROUP 让 core
+                    # 不随 PowerShell 窗口关闭被杀（0.1.9 修复），且 Windows 前台本就是 Popen+管道（无 PTY），
+                    # 走 PTY 合并无收益反而丢 DETACHED 语义，故不并入。
+                    spawn_info = get_bg_task_registry().spawn(
+                        command=command,
+                        cwd=str(cwd_path_bg),
+                        env=dict(os.environ),
+                        use_wsl=use_wsl,
+                        conversation_id=conversation_id_bg,
+                        user_id=user_id_bg,
+                        device_id=device_info_bg.get("device_id", ""),
+                        task_id=task_id,  # 复用服务端下发的 task_id 作为后台任务 id
+                        description=description_bg,
+                        k_conv_blob=k_conv_blob_bg,
+                        k_agent_blob=k_agent_blob_bg,
+                    )
+                else:
+                    # Unix：与前台同一 launcher（run_via_user_shell → $SHELL -il + PTY），环境前后台完全一致
+                    # ——conda / PATH / ~/.bashrc 全在，根治后台 conda 不可用。唯一区别是“不 wait”：reader 线程
+                    # 边读 PTY 边写日志（retain_output=False 不在内存攒输出），把 job adopt 进 registry，由
+                    # watcher 负责收尾 + 发 task_finished。生命周期（stop 走进程组 / GC / atexit）不变。
+                    tid_bg = (task_id or uuid.uuid4().hex).strip() or uuid.uuid4().hex
+                    log_path_bg = default_task_log_dir() / f"{tid_bg}.log"
+                    log_fp_bg = open(log_path_bg, "ab", buffering=0)
+
+                    def _bg_log_sink(text: str, _fp=log_fp_bg) -> None:
+                        try:
+                            _fp.write(text.encode("utf-8", "replace"))
+                        except Exception:
+                            pass
+
+                    proc_bg, reader_bg, _ = run_via_user_shell(
+                        command,
+                        str(cwd_path_bg),
+                        env=dict(os.environ),
+                        stream_sender=_bg_log_sink,
+                        stop_event=None,
+                        retain_output=False,
+                        use_wsl=False,
+                    )
+                    reader_bg.start()
+                    spawn_info = get_bg_task_registry().register(
+                        task_id=tid_bg,
+                        proc=proc_bg,
+                        log_path=log_path_bg,
+                        reader_thread=reader_bg,
+                        log_fp=log_fp_bg,
+                        command=command,
+                        cwd=str(cwd_path_bg),
+                        description=description_bg,
+                        conversation_id=conversation_id_bg,
+                        user_id=user_id_bg,
+                        device_id=device_info_bg.get("device_id", ""),
+                        k_conv_blob=k_conv_blob_bg,
+                        k_agent_blob=k_agent_blob_bg,
+                    )
             except Exception as e:
                 return {
                     "ok": False,

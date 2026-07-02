@@ -74,7 +74,10 @@ def _read_pty_master(
     chunk_size: int = 4096,
     batch_interval_sec: float = 0.02,
     batch_max_chars: int = 2048,
+    accumulate: bool = True,
 ) -> str:
+    # accumulate=False：只把输出经 stream_sender 边读边外流（后台任务写日志文件），
+    # 不在内存里攒 parts —— 长跑任务（数小时、上百 MB 输出）不再撑爆 core 进程内存。
     parts: List[str] = []
     pending: List[str] = []
     pending_lock = threading.Lock()
@@ -102,7 +105,8 @@ def _read_pty_master(
                 break
             text = data.decode("utf-8", errors="replace")
             log_exec_stream("pty_os_read", text)
-            parts.append(text)
+            if accumulate:
+                parts.append(text)
             if stream_sender is not None:
                 with pending_lock:
                     pending.append(text)
@@ -126,24 +130,43 @@ class _PtyJob:
         self.stderr = None
         self._master_fd = master_fd
         self.returncode: Optional[int] = None
+        # poll()（cancel/stop 循环）与 wait()（后台 watcher）可能并发对同一 pid waitpid，
+        # 一把锁 + 缓存 returncode 保证只有一方真正 reap，另一方读缓存。锁只在非阻塞 WNOHANG 下持有。
+        self._reap_lock = threading.Lock()
+
+    def _reap(self) -> Optional[int]:
+        with self._reap_lock:
+            if self.returncode is not None:
+                return self.returncode
+            try:
+                pid, status = os.waitpid(self.pid, os.WNOHANG)
+            except ChildProcessError:
+                self.returncode = 0
+                return self.returncode
+            if pid == 0:
+                return None
+            if os.WIFEXITED(status):
+                self.returncode = os.WEXITSTATUS(status)
+            elif os.WIFSIGNALED(status):
+                self.returncode = 128 + os.WTERMSIG(status)
+            else:
+                self.returncode = 1
+            return self.returncode
 
     def poll(self) -> Optional[int]:  # noqa: D401
-        if self.returncode is not None:
-            return self.returncode
-        try:
-            pid, status = os.waitpid(self.pid, os.WNOHANG)
-        except ChildProcessError:
-            self.returncode = 0
-            return self.returncode
-        if pid == 0:
-            return None
-        if os.WIFEXITED(status):
-            self.returncode = os.WEXITSTATUS(status)
-        elif os.WIFSIGNALED(status):
-            self.returncode = 128 + os.WTERMSIG(status)
-        else:
-            self.returncode = 1
-        return self.returncode
+        return self._reap()
+
+    def wait(self, timeout: Optional[float] = None) -> Optional[int]:
+        """阻塞直到子进程退出并返回 exit code。用非阻塞 poll + sleep 轮询实现，
+        避免在锁内做阻塞 waitpid 而卡住并发的 poll()（stop/cancel 路径需要它非阻塞）。"""
+        deadline = None if timeout is None else (time.time() + timeout)
+        while True:
+            rc = self._reap()
+            if rc is not None:
+                return rc
+            if deadline is not None and time.time() >= deadline:
+                return None
+            time.sleep(0.05)
 
     def terminate(self) -> None:
         try:
@@ -167,6 +190,7 @@ def run_via_user_shell(
     stop_event: Optional[threading.Event] = None,
     pipe_encoding: Optional[str] = None,
     use_wsl: bool = False,
+    retain_output: bool = True,
 ) -> Tuple[Union[subprocess.Popen, _PtyJob], threading.Thread, Dict[str, str]]:
     """启动命令；返回 (proc_or_pty_job, reader_thread, result_holder)。
 
@@ -194,7 +218,9 @@ def run_via_user_shell(
         )
         return proc, reader_thread, result_holder
 
-    proc, reader_thread = _start_unix_pty_shell(command, cwd, child_env, stream_sender, stop_event, result_holder)
+    proc, reader_thread = _start_unix_pty_shell(
+        command, cwd, child_env, stream_sender, stop_event, result_holder, retain_output=retain_output
+    )
     return proc, reader_thread, result_holder
 
 
@@ -355,6 +381,7 @@ def _start_unix_pty_shell(
     stream_sender: Optional[Callable[[str], None]],
     stop_event: Optional[threading.Event],
     result_holder: Dict[str, str],
+    retain_output: bool = True,
 ) -> Tuple[_PtyJob, threading.Thread]:
     import pty  # Unix only
 
@@ -398,7 +425,9 @@ def _start_unix_pty_shell(
 
         def _run_reader() -> None:
             try:
-                combined = _read_pty_master(master_fd, stream_sender=stream_sender, stop_event=stop_event)
+                combined = _read_pty_master(
+                    master_fd, stream_sender=stream_sender, stop_event=stop_event, accumulate=retain_output
+                )
                 result_holder["stdout"] = combined
                 result_holder["stderr"] = ""
             finally:

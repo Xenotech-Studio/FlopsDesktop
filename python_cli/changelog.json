@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.13",
+    "date": "2026-07-02",
+    "changes": [
+      "后台任务统一使用前台 launcher（$SHELL -il + PTY），前后台环境一致"
+    ]
+  },
+  {
     "version": "0.1.12",
     "date": "2026-07-02",
     "changes": [
