@@ -256,6 +256,24 @@ function replaceDictationRange(editor, anchor, text, pending) {
   });
 }
 
+// 听写结束后彻底清除 asrPending：既剥掉整篇残留的灰色叶子标记（含手动输入时从相邻听写文字
+// 继承到的标记），也清掉待生效的 pending mark，避免随后手动输入继续变灰。
+function clearAsrPendingMarks(editor) {
+  const at = { anchor: Editor.start(editor, []), focus: Editor.end(editor, []) };
+  if (Range.isExpanded(at)) {
+    Editor.withoutNormalizing(editor, () => {
+      Transforms.unsetNodes(editor, "asrPending", {
+        at,
+        match: (n) => Text.isText(n) && n.asrPending === true,
+      });
+    });
+  }
+  const marks = Editor.marks(editor);
+  if (marks && marks.asrPending) {
+    Editor.removeMark(editor, "asrPending");
+  }
+}
+
 function releaseDictationAnchor(anchorRef) {
   const a = anchorRef.current;
   if (!a) return;
@@ -495,12 +513,14 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
         if (!dictationAnchorRef.current) return;
         replaceDictationRange(editor, dictationAnchorRef.current, String(text || ""), false);
         releaseDictationAnchor(dictationAnchorRef);
+        clearAsrPendingMarks(editor);
         reportChange();
       },
       dictationCancel: () => {
         if (!dictationAnchorRef.current) return;
         replaceDictationRange(editor, dictationAnchorRef.current, "", false);
         releaseDictationAnchor(dictationAnchorRef);
+        clearAsrPendingMarks(editor);
         reportChange();
       },
       hydrateWithUserMessageContent: (content, flopsRefs) => {

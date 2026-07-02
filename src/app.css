@@ -5099,12 +5099,12 @@ button.executor-core-id-btn:hover .executor-core-id--full {
   color: #525252;
 }
 
-/* 单行：[+][输入][发送]；多行：输入占满首行，次行 [+] 与 [发送] 分居两侧（视觉与 FlopsWeb 一致） */
+/* 单行：[+][输入][麦克风][发送]；多行：输入占满首行，次行 [+] 与 [麦克风][发送] 分居两侧（视觉与 FlopsWeb 一致） */
 .composer-pill {
   flex: 1;
   width: 100%;
   display: grid;
-  grid-template-columns: auto 1fr auto;
+  grid-template-columns: auto 1fr auto auto;
   grid-template-rows: auto;
   align-items: center;
   column-gap: 4px;
@@ -5143,8 +5143,17 @@ button.executor-core-id-btn:hover .executor-core-id--full {
   width: 100%;
 }
 
-.composer-pill > .send-button {
+.composer-pill > .composer-mic-wrap {
   grid-column: 3;
+  grid-row: 1;
+  position: relative;
+  align-self: center;
+  justify-self: end;
+  z-index: 210;
+}
+
+.composer-pill > .send-button {
+  grid-column: 4;
   grid-row: 1;
   flex-shrink: 0;
   box-shadow: 0 0 3px rgba(0, 0, 0, 0.14);
@@ -5164,28 +5173,134 @@ button.executor-core-id-btn:hover .executor-core-id--full {
   box-shadow: none;
 }
 
-/* 发送键多态：麦克风 / 听写中 */
-.composer-pill > .send-button .mic-icon {
-  width: 17px;
-  height: 17px;
+/* 独立麦克风按钮：无背景纯 icon（风格同左侧加号），听写中转红脉冲 */
+.composer-mic-button {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: #6b7280;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  outline: none;
+  appearance: none;
+  -webkit-appearance: none;
+  padding: 0;
+  flex-shrink: 0;
+  box-shadow: none;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.composer-mic-button:hover:not(:disabled) {
+  background: #f3f4f6;
+}
+
+.composer-mic-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.composer-mic-button .mic-icon {
+  width: 18px;
+  height: 18px;
   display: block;
 }
 
-.composer-pill > .send-button.is-dictation {
-  border-color: #dc2626;
-  background: #dc2626;
-  color: #ffffff;
+.composer-mic-button.is-dictation {
+  color: #dc2626;
   animation: mic-recording-pulse 1.6s ease-in-out infinite;
 }
 
-.composer-pill > .send-button.is-dictation:hover:not(:disabled) {
-  border-color: #b91c1c;
-  background: #b91c1c;
+.composer-mic-button.is-dictation:hover:not(:disabled) {
+  background: color-mix(in srgb, #dc2626 12%, transparent);
+  color: #b91c1c;
 }
 
-.composer-pill > .send-button.is-finalizing {
+.composer-mic-button.is-finalizing {
   animation: mic-recording-pulse 0.8s ease-in-out infinite;
   opacity: 0.75;
+}
+
+/* 长按麦克风弹出的设备选择菜单：向上展开、右对齐（按钮居右） */
+.composer-mic-wrap {
+  display: inline-flex;
+}
+
+.composer-mic-menu {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  right: 0;
+  min-width: 220px;
+  max-width: 320px;
+  padding: 6px;
+  background: var(--color-bg-card, #fff);
+  border: 1px solid var(--color-border, #e2e4e9);
+  border-radius: 12px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12), 0 2px 8px rgba(0, 0, 0, 0.06);
+  z-index: 260;
+  backdrop-filter: blur(8px);
+}
+
+html[data-theme="dark"] .composer-mic-menu {
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
+}
+
+.composer-mic-menu__header {
+  padding: 6px 10px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--color-text-muted, #737373);
+}
+
+.composer-mic-menu__item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-text, #111111);
+  font-size: 13.5px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.composer-mic-menu__item:hover {
+  background: color-mix(in srgb, var(--color-text, #111111) 8%, transparent);
+}
+
+.composer-mic-menu__item.is-selected {
+  font-weight: 600;
+}
+
+.composer-mic-menu__check {
+  flex: 0 0 14px;
+  width: 14px;
+  text-align: center;
+  color: var(--color-accent, #2563eb);
+  font-size: 12px;
+}
+
+.composer-mic-menu__label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-mic-menu__hint {
+  padding: 8px 10px;
+  font-size: 13px;
+  color: var(--color-text-muted, #737373);
 }
 
 @keyframes mic-recording-pulse {
@@ -5248,8 +5363,14 @@ button.executor-core-id-btn:hover .executor-core-id--full {
   justify-self: start;
 }
 
-.composer-pill--stacked > .send-button {
+.composer-pill--stacked > .composer-mic-wrap {
   grid-column: 3;
+  grid-row: 2;
+  justify-self: end;
+}
+
+.composer-pill--stacked > .send-button {
+  grid-column: 4;
   grid-row: 2;
   justify-self: end;
 }

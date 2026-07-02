@@ -15,6 +15,64 @@
 const TARGET_SAMPLE_RATE = 16000;
 const CHUNK_BYTES = 6400; // 200ms @ 16k/16bit/mono
 
+const MIC_DEVICE_STORAGE_KEY = 'flops.dictation.micDeviceId';
+
+/** 读取上次选择的麦克风 deviceId（空串=系统默认） */
+export function getPreferredMicDeviceId() {
+  try {
+    return window.localStorage.getItem(MIC_DEVICE_STORAGE_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+/** 持久化麦克风选择；传空串还原为系统默认 */
+export function setPreferredMicDeviceId(deviceId) {
+  try {
+    if (deviceId) window.localStorage.setItem(MIC_DEVICE_STORAGE_KEY, deviceId);
+    else window.localStorage.removeItem(MIC_DEVICE_STORAGE_KEY);
+  } catch {
+    /* 隐私模式等：忽略 */
+  }
+}
+
+/**
+ * 枚举系统音频输入设备。label 仅在已授予麦克风权限后才可见；
+ * requestPermission=true 时先做一次静默 getUserMedia 探针以解锁 label，随后立刻释放。
+ * 返回 [{ deviceId, label }]，deviceId="" 代表系统默认项由调用方自行补充。
+ */
+export async function enumerateMicDevices({ requestPermission = false } = {}) {
+  if (!navigator.mediaDevices?.enumerateDevices) return [];
+  let probe = null;
+  try {
+    if (requestPermission && navigator.mediaDevices.getUserMedia) {
+      const needProbe = (await navigator.mediaDevices.enumerateDevices()).some(
+        (d) => d.kind === 'audioinput' && !d.label,
+      );
+      if (needProbe) {
+        try {
+          probe = await navigator.mediaDevices.getUserMedia({ audio: true });
+        } catch {
+          /* 用户拒绝：仍返回无 label 的列表 */
+        }
+      }
+    }
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    return devices
+      .filter((d) => d.kind === 'audioinput')
+      .map((d, i) => ({
+        deviceId: d.deviceId,
+        label: d.label || `麦克风 ${i + 1}`,
+      }));
+  } catch {
+    return [];
+  } finally {
+    if (probe) {
+      try { probe.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
+    }
+  }
+}
+
 const WORKLET_SOURCE = `
 class FlopsAsrTap extends AudioWorkletProcessor {
   process(inputs) {
@@ -51,9 +109,10 @@ function floatTo16kInt16(float32, fromRate) {
 }
 
 export class VoiceDictationSession {
-  constructor({ token, serverBaseUrl, onResult, onDone, onError } = {}) {
+  constructor({ token, serverBaseUrl, deviceId, onResult, onDone, onError } = {}) {
     this.token = token || '';
     this.serverBaseUrl = serverBaseUrl || '';
+    this.deviceId = deviceId || '';
     this.onResult = onResult || (() => {});
     this.onDone = onDone || (() => {});
     this.onError = onError || (() => {});
@@ -78,14 +137,24 @@ export class VoiceDictationSession {
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new Error('当前浏览器不支持麦克风采集(需 HTTPS)');
       }
-      this._stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: 1,
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
+      const baseAudio = {
+        channelCount: 1,
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      };
+      try {
+        this._stream = await navigator.mediaDevices.getUserMedia({
+          audio: this.deviceId ? { ...baseAudio, deviceId: { exact: this.deviceId } } : baseAudio,
+        });
+      } catch (inner) {
+        // 选定设备已拔出/不可用（Overconstrained/NotFound）→ 退回系统默认设备
+        if (this.deviceId && (inner?.name === 'OverconstrainedError' || inner?.name === 'NotFoundError')) {
+          this._stream = await navigator.mediaDevices.getUserMedia({ audio: baseAudio });
+        } else {
+          throw inner;
+        }
+      }
     } catch (e) {
       this._teardown();
       this.state = 'closed';

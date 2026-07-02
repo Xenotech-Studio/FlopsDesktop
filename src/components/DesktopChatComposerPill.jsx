@@ -2,11 +2,19 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import ComposerAttachWithFlowdoc from "./ComposerAttachWithFlowdoc.jsx";
 import { useComposerStackedForSlate } from "../utils/useComposerStackedForSlate.js";
 import MiniSlateComposer from "./MiniSlateComposer.jsx";
-import { VoiceDictationSession } from "../utils/voiceDictation.js";
+import {
+  VoiceDictationSession,
+  enumerateMicDevices,
+  getPreferredMicDeviceId,
+  setPreferredMicDeviceId,
+} from "../utils/voiceDictation.js";
+
+const MIC_LONG_PRESS_MS = 450;
 
 /**
  * 桌面端 composer：与 FlopsWeb 对齐的 Slate 内联 ref/skill pill + 加号菜单 + 发送。
- * 发送键空闲时（没字、没附件、没跑动）化身麦克风按钮，点击启动实时语音听写。
+ * 发送键旁独立的麦克风按钮（无背景纯 icon，风格同左侧加号），点击启动/结束实时语音听写；
+ * 发送键本身只负责发送/停止，不再化身麦克风。
  */
 export default function DesktopChatComposerPill({
   composerRef,
@@ -229,6 +237,7 @@ export default function DesktopChatComposerPill({
     const session = new VoiceDictationSession({
       token,
       serverBaseUrl,
+      deviceId: selectedMicIdRef.current,
       onResult: (text) => {
         composerRef.current?.dictationUpdate(text);
       },
@@ -264,8 +273,114 @@ export default function DesktopChatComposerPill({
   }, [conversationId]);
 
   const dictationActive = dictationState !== "idle";
-  const composerMicMode =
-    !dictationActive && !loading && isEmpty && pendingAttachments.length === 0;
+
+  // -------------------- 麦克风设备选择（长按弹出，向上展开） --------------------
+  const [selectedMicId, setSelectedMicId] = useState(() => getPreferredMicDeviceId());
+  const selectedMicIdRef = useRef(selectedMicId);
+  selectedMicIdRef.current = selectedMicId;
+  const [micMenuOpen, setMicMenuOpen] = useState(false);
+  const [micDevices, setMicDevices] = useState([]);
+  const [micDevicesLoading, setMicDevicesLoading] = useState(false);
+  const micWrapRef = useRef(null);
+  const micLongPressTimerRef = useRef(null);
+  const micLongPressFiredRef = useRef(false);
+  const micPressedRef = useRef(false);
+
+  const openMicMenu = useCallback(async () => {
+    setMicMenuOpen(true);
+    setMicDevicesLoading(true);
+    try {
+      const devices = await enumerateMicDevices({ requestPermission: true });
+      setMicDevices(devices);
+    } finally {
+      setMicDevicesLoading(false);
+    }
+  }, []);
+
+  const clearMicLongPressTimer = useCallback(() => {
+    if (micLongPressTimerRef.current) {
+      clearTimeout(micLongPressTimerRef.current);
+      micLongPressTimerRef.current = null;
+    }
+  }, []);
+
+  // 松手/离开/取消：标记未按下并清计时器，同时释放指针捕获
+  const endMicPress = useCallback(
+    (e) => {
+      micPressedRef.current = false;
+      clearMicLongPressTimer();
+      try {
+        if (e?.pointerId != null) e.currentTarget?.releasePointerCapture?.(e.pointerId);
+      } catch {
+        /* ignore */
+      }
+    },
+    [clearMicLongPressTimer],
+  );
+
+  const onMicPointerDown = useCallback(
+    (e) => {
+      // 关键：只在“真正按下”时启动长按计时。hover / pointermove 的 e.buttons 为 0，直接忽略；
+      // 非主键（右键/中键）也忽略。捕获指针以保证之后一定能收到 pointerup。
+      if (e.buttons === 0) return; // 无按压位 = 悬停，绝不触发
+      if (e.button != null && e.button !== 0) return; // 非主键
+      if (disabled) return;
+      micPressedRef.current = true;
+      micLongPressFiredRef.current = false;
+      try {
+        e.currentTarget?.setPointerCapture?.(e.pointerId);
+      } catch {
+        /* ignore */
+      }
+      clearMicLongPressTimer();
+      micLongPressTimerRef.current = setTimeout(() => {
+        micLongPressTimerRef.current = null;
+        if (!micPressedRef.current) return; // 计时到点时已松开 → 不弹菜单
+        micLongPressFiredRef.current = true;
+        void openMicMenu();
+      }, MIC_LONG_PRESS_MS);
+    },
+    [disabled, clearMicLongPressTimer, openMicMenu],
+  );
+
+  const handleMicButtonClick = useCallback(() => {
+    if (micLongPressFiredRef.current) {
+      micLongPressFiredRef.current = false; // 这是长按，不当作点击
+      return;
+    }
+    void onMicClick();
+  }, [onMicClick]);
+
+  const handleSelectMic = useCallback(
+    (deviceId) => {
+      setSelectedMicId(deviceId);
+      setPreferredMicDeviceId(deviceId);
+      setMicMenuOpen(false);
+      requestAnimationFrame(() => composerRef.current?.focus());
+    },
+    [composerRef],
+  );
+
+  // 菜单打开时：Esc / 点击外部关闭
+  useEffect(() => {
+    if (!micMenuOpen) return undefined;
+    const onKey = (e) => {
+      if (e.key === "Escape") setMicMenuOpen(false);
+    };
+    const onDown = (e) => {
+      const el = micWrapRef.current;
+      if (!el || el.contains(e.target)) return;
+      setMicMenuOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    document.addEventListener("mousedown", onDown);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      document.removeEventListener("mousedown", onDown);
+    };
+  }, [micMenuOpen]);
+
+  useEffect(() => () => clearMicLongPressTimer(), [clearMicLongPressTimer]);
 
   return (
     <form ref={formRef} onSubmit={onSubmit} className={className || "chat-composer-inline-form"}>
@@ -334,45 +449,31 @@ export default function DesktopChatComposerPill({
             {dictationError}
           </div>
         ) : null}
-        <button
-          type={dictationActive || composerMicMode ? "button" : isStopMode ? "button" : "submit"}
-          onClick={
-            dictationActive || composerMicMode
-              ? onMicClick
-              : isStopMode
-                ? onStop
-                : undefined
-          }
-          disabled={
-            dictationActive
-              ? dictationState === "finalizing"
-              : composerMicMode
-                ? disabled
-                : isStopMode
-                  ? false
-                  : loading
-                    ? isEmpty
-                    : !canSend
-          }
-          className={`send-button${isStopMode && !dictationActive ? " is-stop" : ""}${
-            dictationActive ? " is-dictation" : ""
-          }${dictationState === "finalizing" ? " is-finalizing" : ""}`}
-          aria-label={
-            dictationActive
-              ? dictationState === "finalizing"
-                ? "正在定稿…"
-                : "结束语音输入"
-              : composerMicMode
-                ? "语音输入"
-                : isStopMode
-                  ? "Stop"
-                  : "Send"
-          }
-          title={
-            dictationActive ? "结束语音输入" : composerMicMode ? "语音输入" : undefined
-          }
-        >
-          {dictationActive || composerMicMode ? (
+        <div className="composer-mic-wrap" ref={micWrapRef}>
+          <button
+            type="button"
+            onClick={handleMicButtonClick}
+            onPointerDown={onMicPointerDown}
+            onPointerUp={endMicPress}
+            onPointerLeave={endMicPress}
+            onPointerCancel={endMicPress}
+            onContextMenu={(e) => e.preventDefault()}
+            disabled={disabled || dictationState === "finalizing"}
+            aria-pressed={dictationActive}
+            aria-haspopup="menu"
+            aria-expanded={micMenuOpen}
+            className={`composer-mic-button${dictationActive ? " is-dictation" : ""}${
+              dictationState === "finalizing" ? " is-finalizing" : ""
+            }`}
+            aria-label={
+              dictationActive
+                ? dictationState === "finalizing"
+                  ? "正在定稿…"
+                  : "结束语音输入"
+                : "语音输入（长按选择麦克风）"
+            }
+            title={dictationActive ? "结束语音输入" : "语音输入（长按选择麦克风）"}
+          >
             <svg viewBox="0 0 24 24" fill="none" className="mic-icon" aria-hidden="true">
               <rect x="9" y="3" width="6" height="11" rx="3" stroke="currentColor" strokeWidth="1.5" />
               <path
@@ -383,11 +484,62 @@ export default function DesktopChatComposerPill({
               />
               <path d="M12 18v3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
             </svg>
-          ) : isStopMode ? (
-            "■"
-          ) : (
-            "↑"
-          )}
+          </button>
+          {micMenuOpen ? (
+            <div className="composer-mic-menu" role="menu" aria-label="选择麦克风设备">
+              <div className="composer-mic-menu__header">麦克风设备</div>
+              <button
+                type="button"
+                role="menuitemradio"
+                aria-checked={!selectedMicId}
+                className={`composer-mic-menu__item${!selectedMicId ? " is-selected" : ""}`}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  handleSelectMic("");
+                }}
+              >
+                <span className="composer-mic-menu__check" aria-hidden="true">
+                  {!selectedMicId ? "✓" : ""}
+                </span>
+                <span className="composer-mic-menu__label">系统默认</span>
+              </button>
+              {micDevicesLoading && micDevices.length === 0 ? (
+                <div className="composer-mic-menu__hint">正在获取设备…</div>
+              ) : micDevices.length === 0 ? (
+                <div className="composer-mic-menu__hint">未找到可用麦克风</div>
+              ) : (
+                micDevices.map((d) => (
+                  <button
+                    key={d.deviceId || d.label}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={selectedMicId === d.deviceId}
+                    className={`composer-mic-menu__item${
+                      selectedMicId === d.deviceId ? " is-selected" : ""
+                    }`}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      handleSelectMic(d.deviceId);
+                    }}
+                  >
+                    <span className="composer-mic-menu__check" aria-hidden="true">
+                      {selectedMicId === d.deviceId ? "✓" : ""}
+                    </span>
+                    <span className="composer-mic-menu__label">{d.label}</span>
+                  </button>
+                ))
+              )}
+            </div>
+          ) : null}
+        </div>
+        <button
+          type={isStopMode ? "button" : "submit"}
+          onClick={isStopMode ? onStop : undefined}
+          disabled={isStopMode ? false : loading ? isEmpty : !canSend}
+          className={`send-button${isStopMode ? " is-stop" : ""}`}
+          aria-label={isStopMode ? "Stop" : "Send"}
+        >
+          {isStopMode ? "■" : "↑"}
         </button>
       </div>
     </form>
