@@ -9,7 +9,7 @@
  * 数据全部直连远端 Flops 网关（见 flowtaskCoreInit.js），不经 core IPC。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ReactFlowProvider } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import {
@@ -42,6 +42,194 @@ const requestUserInfo = (_id, cb) => {
 const serverBaseOf = (session) =>
     String(session?.server_base_url || '').trim().replace(/\/$/, '');
 
+/** Desktop MVP 无昵称系统：peek 恒为 null，展示回退到 userId。 */
+const peekUserInfo = () => null;
+
+/* ───────────────────────── 协作提示（他人正在编辑/移动） ───────────────────────── */
+// 逻辑一比一搬自独立站 FlowTask/src/App.jsx。
+
+function formatTaskIdsForPresence(tasks, taskIds) {
+    if (!taskIds?.length) return '节点';
+    if (taskIds.length === 1) {
+        const t = tasks.find((x) => String(x.id) === String(taskIds[0]));
+        return t?.title ? `「${t.title}」` : `任务 ${taskIds[0]}`;
+    }
+    const first = tasks.find((x) => String(x.id) === String(taskIds[0]));
+    const firstLabel = first?.title ? `「${first.title}」` : `任务 ${taskIds[0]}`;
+    return `${firstLabel} 等共 ${taskIds.length} 个节点`;
+}
+
+/**
+ * 协作条展示过滤：
+ * - 其他用户：同一 user_id 仅保留 updated_at 最大的一条（最后活跃）。
+ * - 当前用户：只展示「其它设备/浏览器」上的会话（device_id 与当前不同）；同设备多标签整设备隐藏，避免重复。
+ * - 无 device_id 的旧数据：退化为仅屏蔽当前标签 client_instance_id。
+ */
+function selectFlowCollabSessionsForViewer(
+    sessions,
+    viewerUserId,
+    localClientInstanceId,
+    localDeviceId
+) {
+    if (!Array.isArray(sessions) || sessions.length === 0) return [];
+    const localCid = localClientInstanceId || '';
+    const localDev = localDeviceId || '';
+
+    const mine = [];
+    const others = [];
+    for (const s of sessions) {
+        if (!s) continue;
+        if (!s.client_instance_id && !s.presence_key) continue;
+        const uid = s.user_id != null ? String(s.user_id) : '';
+        const sDevice = s.device_id != null ? String(s.device_id) : '';
+
+        const isViewer =
+            viewerUserId != null && uid !== '' && uid === String(viewerUserId);
+
+        if (isViewer) {
+            if (localDev && sDevice && sDevice === localDev) {
+                continue;
+            }
+            if (!sDevice && s.client_instance_id === localCid) {
+                continue;
+            }
+            mine.push(s);
+        } else {
+            others.push(s);
+        }
+    }
+
+    const rowId = (s) => String(s.presence_key || s.client_instance_id || '');
+    const bestByUser = new Map();
+    for (const s of others) {
+        const uid = s.user_id != null ? String(s.user_id) : '';
+        const key = uid || `__row_${rowId(s)}`;
+        const ts = Number(s.updated_at);
+        const t = Number.isFinite(ts) ? ts : 0;
+        const prev = bestByUser.get(key);
+        const pts = prev ? Number(prev.updated_at) || 0 : -1;
+        if (!prev || t > pts || (t === pts && rowId(s) > rowId(prev))) {
+            bestByUser.set(key, s);
+        }
+    }
+
+    return [...mine, ...bestByUser.values()];
+}
+
+function collabBarDisplayName(userId, { viewerUserId, viewerNickname, nickByUserId, peekNick }) {
+    const suid = userId != null ? String(userId) : '';
+    if (!suid) return '未知用户';
+    const vn = viewerNickname != null ? String(viewerNickname).trim() : '';
+    if (viewerUserId != null && suid === String(viewerUserId) && vn) {
+        return vn;
+    }
+    const fromApi = nickByUserId[suid] || peekNick;
+    if (fromApi && String(fromApi).trim()) {
+        return String(fromApi).trim();
+    }
+    if (/^u_[A-Za-z0-9_-]+$/.test(suid)) {
+        return '协作者';
+    }
+    return suid;
+}
+
+/** 底部中央：其他人正在改标题 / 拖节点时的协作提示 */
+function RemoteCollabPresenceBar({
+    sessions,
+    tasks,
+    requestUserInfo: reqUser,
+    viewerUserId,
+    viewerNickname,
+}) {
+    const [nickByUserId, setNickByUserId] = useState({});
+
+    const sessionsKey = useMemo(
+        () =>
+            sessions
+                .map(
+                    (s) =>
+                        `${s.presence_key || s.client_instance_id || ''}:${s.device_id || ''}:${s.user_id || ''}:${s.kind || ''}:${s.task_id || ''}:${(s.task_ids || []).join(',')}`
+                )
+                .join('|'),
+        [sessions]
+    );
+
+    useEffect(() => {
+        let cancelled = false;
+        for (const s of sessions) {
+            const uidRaw = s.user_id;
+            if (uidRaw == null || uidRaw === '') continue;
+            const uid = String(uidRaw);
+            const peeked = peekUserInfo(uid);
+            if (peeked?.nickname) {
+                setNickByUserId((prev) =>
+                    prev[uid] ? prev : { ...prev, [uid]: peeked.nickname }
+                );
+            }
+            reqUser(uid, (info) => {
+                if (cancelled) return;
+                const nn = info?.nickname != null ? String(info.nickname).trim() : '';
+                if (!nn) return;
+                setNickByUserId((prev) => (prev[uid] === nn ? prev : { ...prev, [uid]: nn }));
+            });
+        }
+        return () => {
+            cancelled = true;
+        };
+    }, [sessionsKey, sessions, reqUser]);
+
+    if (!sessions.length) return null;
+
+    return (
+        <div className="remote-title-editors-bar" role="status">
+            <div className="remote-title-editors-bar__inner">
+                {sessions.map((s, i) => {
+                    const uid = s.user_id != null ? String(s.user_id) : '';
+                    const nick = collabBarDisplayName(s.user_id, {
+                        viewerUserId,
+                        viewerNickname,
+                        nickByUserId,
+                        peekNick: peekUserInfo(uid)?.nickname,
+                    });
+                    const showSelfElsewhere =
+                        viewerUserId != null &&
+                        uid &&
+                        String(uid) === String(viewerUserId);
+                    const isDrag = s.kind === 'node_drag';
+                    let detail;
+                    if (isDrag) {
+                        detail = formatTaskIdsForPresence(tasks, s.task_ids);
+                    } else {
+                        const task = tasks.find((t) => String(t.id) === String(s.task_id));
+                        detail = task?.title
+                            ? `「${task.title}」`
+                            : s.task_id
+                              ? `任务 ${s.task_id}`
+                              : '任务';
+                    }
+                    return (
+                        <Fragment key={s.presence_key || s.client_instance_id || String(i)}>
+                            {i > 0 ? (
+                                <span className="remote-title-editors-bar__sep" aria-hidden>
+                                    ·
+                                </span>
+                            ) : null}
+                            <span className="remote-title-editors-bar__entry">
+                                <strong>{nick}</strong>
+                                {showSelfElsewhere ? (
+                                    <span className="remote-title-editors-bar__hint">（其他窗口或浏览器）</span>
+                                ) : null}
+                                {isDrag ? ' 正在移动 ' : ' 正在编辑 '}
+                                {detail}
+                            </span>
+                        </Fragment>
+                    );
+                })}
+            </div>
+        </div>
+    );
+}
+
 /* ───────────────────────── 沉浸式任务图 ───────────────────────── */
 
 function ProjectGraphPanel({ projectId, userId }) {
@@ -55,9 +243,64 @@ function ProjectGraphPanel({ projectId, userId }) {
     localOriginRef.current.userId = userId || null;
 
     const taskGraphRef = useRef(null);
+
+    /* ── 协作交互锁：拖拽/标题编辑期间（lock > 0）推迟远程 project_changed 触发的刷新，
+     *    解锁后若期间有过远程变更，合并为一次防抖后台重拉，避免打断本地交互。搬自独立站 App.jsx。 ── */
+    const flowChartInteractionLockRef = useRef(0);
+    const pendingRemoteRefreshWhileLockedRef = useRef(false);
+    const projectChangeReloadTimerRef = useRef(null);
+
+    const runDebouncedRemoteReloadRef = useRef(() => {});
+    runDebouncedRemoteReloadRef.current = () => {
+        if (projectChangeReloadTimerRef.current) {
+            window.clearTimeout(projectChangeReloadTimerRef.current);
+        }
+        projectChangeReloadTimerRef.current = window.setTimeout(() => {
+            projectChangeReloadTimerRef.current = null;
+            taskGraphRef.current?.loadTasks?.({ background: true });
+        }, 220);
+    };
+
+    const requestReloadAfterRemoteSignalRef = useRef(() => {});
+    requestReloadAfterRemoteSignalRef.current = () => {
+        if (flowChartInteractionLockRef.current > 0) {
+            pendingRemoteRefreshWhileLockedRef.current = true;
+            return;
+        }
+        runDebouncedRemoteReloadRef.current();
+    };
+
     const onRemoteProjectChanged = useCallback(() => {
-        taskGraphRef.current?.loadTasks?.({ background: true });
+        requestReloadAfterRemoteSignalRef.current();
     }, []);
+
+    const adjustFlowChartInteractionLockRef = useRef(() => {});
+    adjustFlowChartInteractionLockRef.current = (delta) => {
+        flowChartInteractionLockRef.current += delta;
+        if (flowChartInteractionLockRef.current < 0) {
+            flowChartInteractionLockRef.current = 0;
+        }
+        if (delta < 0 && flowChartInteractionLockRef.current === 0) {
+            const hadPending = pendingRemoteRefreshWhileLockedRef.current;
+            pendingRemoteRefreshWhileLockedRef.current = false;
+            if (hadPending) {
+                runDebouncedRemoteReloadRef.current();
+            }
+        }
+    };
+    const adjustFlowChartInteractionLock = useCallback((delta) => {
+        adjustFlowChartInteractionLockRef.current(delta);
+    }, []);
+
+    useEffect(
+        () => () => {
+            if (projectChangeReloadTimerRef.current) {
+                window.clearTimeout(projectChangeReloadTimerRef.current);
+                projectChangeReloadTimerRef.current = null;
+            }
+        },
+        []
+    );
 
     const taskGraph = useTaskGraph({
         projectId,
@@ -78,7 +321,44 @@ function ProjectGraphPanel({ projectId, userId }) {
         setSelectedTask,
         loading: tasksLoading,
         loadTasks,
+        remoteCollabSessions,
+        projectWsRef,
     } = taskGraph;
+
+    /** 标题编辑 / 节点拖拽经 WS 通知服务端，供他人显示协作提示。搬自独立站 App.jsx。 */
+    const broadcastCollabPresence = useCallback(
+        (partial) => {
+            const socket = projectWsRef.current;
+            if (!socket || socket.readyState !== WebSocket.OPEN) return;
+            const msg = { ...partial };
+            if (msg.type === 'title_edit' && msg.action === 'start' && msg.taskId != null) {
+                msg.task_id = String(msg.taskId);
+                delete msg.taskId;
+            }
+            if (msg.type === 'node_drag' && Array.isArray(msg.taskIds)) {
+                msg.task_ids = msg.taskIds.map(String).slice(0, 32);
+                delete msg.taskIds;
+            }
+            try {
+                socket.send(JSON.stringify(msg));
+            } catch (_) {
+                /* ignore */
+            }
+        },
+        [projectWsRef]
+    );
+
+    /** 展示前按当前 viewer 的设备/用户过滤远程会话（隐藏本设备、同用户去重） */
+    const visibleRemoteCollabSessions = useMemo(
+        () =>
+            selectFlowCollabSessionsForViewer(
+                remoteCollabSessions,
+                userId || null,
+                localOriginRef.current.clientInstanceId,
+                localOriginRef.current.deviceId
+            ),
+        [remoteCollabSessions, userId]
+    );
 
     const [sidebarWidth, setSidebarWidth] = useState(0);
     const [centerAfterLoad, setCenterAfterLoad] = useState(null);
@@ -132,13 +412,22 @@ function ProjectGraphPanel({ projectId, userId }) {
                         projectViewMode="flowchart"
                         projects={projects}
                         reloadProjectTasks={reloadProjectTasks}
-                        onFlowInteractionLockDelta={NOOP}
-                        broadcastCollabPresence={NOOP}
+                        onFlowInteractionLockDelta={adjustFlowChartInteractionLock}
+                        broadcastCollabPresence={broadcastCollabPresence}
                         applyInspectorTaskToStore={handleInspectorTaskChange}
                         onTitleChanging={NOOP}
                     />
                 </ReactFlowProvider>
             </div>
+            {visibleRemoteCollabSessions.length > 0 ? (
+                <RemoteCollabPresenceBar
+                    sessions={visibleRemoteCollabSessions}
+                    tasks={tasks}
+                    requestUserInfo={requestUserInfo}
+                    viewerUserId={userId || null}
+                    viewerNickname=""
+                />
+            ) : null}
             {selectedTask ? (
                 <TaskInspectorSidebar
                     task={selectedTask}

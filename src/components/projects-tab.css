@@ -607,3 +607,48 @@ html[data-theme="dark"] .projects-tab-detail--embedded .projects-tab-conv-sticky
     font-size: 12px;
     color: var(--color-text-muted);
 }
+
+/* 协作：他人正在编辑标题 / 移动节点时的底部中央提示（搬自独立站 App.css） */
+.remote-title-editors-bar {
+    position: fixed;
+    bottom: 28px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 1001;
+    max-width: min(92vw, 720px);
+    pointer-events: none;
+}
+
+.remote-title-editors-bar__inner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 4px 0;
+    padding: 8px 16px;
+    border-radius: 999px;
+    font-size: 13px;
+    line-height: 1.35;
+    color: var(--color-text-primary);
+    background: var(--color-surface);
+    border: 1px solid var(--color-border-tertiary);
+    box-shadow: 0 4px 16px var(--color-shadow);
+}
+
+.remote-title-editors-bar__sep {
+    margin: 0 8px;
+    color: var(--color-text-tertiary);
+    user-select: none;
+}
+
+.remote-title-editors-bar__entry strong {
+    font-weight: 600;
+    color: var(--color-primary);
+}
+
+.remote-title-editors-bar__hint {
+    font-weight: 400;
+    margin-left: 2px;
+    color: var(--color-text-secondary);
+    font-size: 12px;
+}
