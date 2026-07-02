@@ -607,7 +607,7 @@ function App() {
       if (activeTab !== "chat") setActiveTab("chat");
       setDocsOpen(false);
       setSelectedProject(proj);
-      setProjectSubTab("chat");
+      setProjectSubTab(localStorage.getItem("flops:project-subtab") || PROJECT_SUBTABS[0].key);
     };
     const onUp = (e) => {
       if (e.key === "Escape") {
@@ -641,7 +641,7 @@ function App() {
       // 项目工作区（chat 页 + 选中 project）：切项目子 tab
       if (activeTab === "chat" && selectedProject) {
         const idx = n - 1;
-        if (idx < PROJECT_SUBTABS.length) setProjectSubTab(PROJECT_SUBTABS[idx].key);
+        if (idx < PROJECT_SUBTABS.length) { const k = PROJECT_SUBTABS[idx].key; setProjectSubTab(k); localStorage.setItem("flops:project-subtab", k); }
         return;
       }
       // 全局 Chat 页（无项目且非 Docs）：切 Chat / Settings
@@ -2347,7 +2347,7 @@ function App() {
                       role="tab"
                       aria-selected={projectSubTab === t.key}
                       className={`tab-button${projectSubTab === t.key ? " is-active" : ""}`}
-                      onClick={() => setProjectSubTab(t.key)}
+                      onClick={() => { setProjectSubTab(t.key); localStorage.setItem("flops:project-subtab", t.key); }}
                     >
                       {t.label}
                     </button>
