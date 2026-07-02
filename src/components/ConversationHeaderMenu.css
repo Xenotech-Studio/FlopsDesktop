@@ -7,8 +7,10 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 32px;
-  height: 32px;
+  /* 与左侧 .conversation-icon-btn 同为 30×30，且 .conversation-bar 高 30px：
+     尺寸对齐后上下边缘与左侧按钮同处一条水平线（此前 32px 比 bar 高 2px，居中时上下各溢出 1px 显得错位） */
+  width: 30px;
+  height: 30px;
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md, 8px);
   background: var(--color-bg);
