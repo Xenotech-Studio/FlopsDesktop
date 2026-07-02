@@ -127,11 +127,18 @@ const addTask = async (taskBody) => {
 };
 
 const updateTask = async (taskBody) => {
+    // 后端 update_tasks 显式拒绝携带 project_id：从后端加载的存量 task 本身就带该字段，
+    // 拖动/编辑保存会把整个 task 对象发回 → 400。发送前统一剔除（新建 task 亦不受影响）。
+    let payload = taskBody;
+    if (taskBody && typeof taskBody === 'object') {
+        const { project_id: _omitProjectId, ...rest } = taskBody;
+        payload = rest;
+    }
     try {
         const res = await fetch(url('/update_tasks'), {
             method: 'POST',
             headers: getMutationHeaders(),
-            body: JSON.stringify(taskBody),
+            body: JSON.stringify(payload),
         });
         if (!res.ok) {
             console.error('[flowtaskCoreInit] update_tasks failed:', await res.text());
