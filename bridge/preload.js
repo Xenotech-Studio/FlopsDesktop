@@ -104,6 +104,9 @@ contextBridge.exposeInMainWorld("flopsCore", {
   submitSafetyDecision: (payload) => ipcRenderer.invoke("core:chat:safetyDecision", payload),
   /** ask_user_question 答案回传（加密对话续起所需 k_conv_wire 由 core 现场附） */
   submitAskAnswer: (payload) => ipcRenderer.invoke("core:chat:askAnswer", payload),
+  /** 「复制诊断资料」取某对话 K_conv 原始字节（base64）——桌面端 K_conv 只在 Core 缓存，
+   * renderer localStorage 里没有；返回 { ok, conversation_id, k_conv_b64 }，非加密时 k_conv_b64=null */
+  getConversationKConv: (payload) => ipcRenderer.invoke("core:chat:getConversationKConv", payload),
   getModelConfig: () => ipcRenderer.invoke("core:model:getConfig"),
   setModel: (payload) => ipcRenderer.invoke("core:model:set", payload),
   setModelAllowlist: (payload) => ipcRenderer.invoke("core:model:setAllowlist", payload),

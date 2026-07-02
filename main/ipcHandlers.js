@@ -455,6 +455,12 @@ function registerIpcHandlers(opts) {
       body: JSON.stringify(payload || {}),
     }),
   );
+  ipcMain.handle("core:chat:getConversationKConv", async (_event, payload) =>
+    requestRuntimeWithAutoStart("/core/chat/kconv", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+  );
   ipcMain.handle("core:model:getConfig", async () => requestRuntimeWithAutoStart("/core/models/config"));
   ipcMain.handle("core:model:set", async (_event, payload) =>
     requestRuntimeWithAutoStart("/core/models/select", {

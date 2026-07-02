@@ -493,6 +493,9 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                     print("CORE_SERVER_DISPATCH_ASK_ANSWER", file=sys.stderr, flush=True)
                     _json_response(self, 200, service.submit_ask_answer(payload))
                     return
+                if path == "/core/chat/kconv":
+                    _json_response(self, 200, service.get_conversation_kconv(payload))
+                    return
                 if path == "/core/models/select":
                     _json_response(self, 200, service.set_model_config(payload))
                     return

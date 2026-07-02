@@ -273,6 +273,17 @@ html[data-theme="dark"] .conversation-icon-btn.is-open {
   color: var(--dt-text);
 }
 
+html[data-theme="dark"] .conv-header-menu-trigger {
+  background: var(--dt-muted);
+  color: var(--dt-text-dim);
+}
+
+html[data-theme="dark"] .conv-header-menu-trigger:hover,
+html[data-theme="dark"] .conv-header-menu-trigger.is-open {
+  background: var(--dt-hover);
+  color: var(--dt-text);
+}
+
 html[data-theme="dark"] .conversation-tab-context-menu,
 html[data-theme="dark"] .tool-card-context-menu {
   background: var(--dt-raised);

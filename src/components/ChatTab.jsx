@@ -822,6 +822,7 @@ export default function ChatTab({
         onClose={() => setDiagModalOpen(false)}
         conversation={activeConversation}
         userId={session?.user_id || ""}
+        coreApi={coreApi}
       />
       <BranchConfirmModal
         open={branchConfirmOpen}

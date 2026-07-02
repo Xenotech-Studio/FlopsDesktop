@@ -2331,6 +2331,26 @@ class RuntimeService:
             result["resume_run_id"] = resume_run_id
         return result
 
+    def get_conversation_kconv(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """「复制诊断资料」导出用：返回某对话 K_conv 的原始字节（base64）。桌面端 K_conv 只在
+        Core 缓存，renderer 的 localStorage 里没有——此方法让 renderer 能取到用于生成诊断 blob。
+        走 _resolve_kconv_for_conv：命中缓存直接返回，未缓存但已知加密则单次拉 blob 现场派生
+        （所以无需先在本对话发/收一次消息）。非加密 / 缺 K_user / 取不到都返回 k_conv_b64=None，
+        前端据此走明文诊断路径。"""
+        session = self._load_session_or_raise()
+        conversation_id = str((payload or {}).get("conversation_id") or "").strip()
+        if not conversation_id:
+            raise RuntimeErrorResponse(400, "conversation_id is required")
+        k_conv_bytes = self._resolve_kconv_for_conv(session, conversation_id)
+        k_conv_b64 = (
+            base64.b64encode(k_conv_bytes).decode("ascii") if k_conv_bytes else None
+        )
+        return {
+            "ok": True,
+            "conversation_id": conversation_id,
+            "k_conv_b64": k_conv_b64,
+        }
+
     def get_executor_config(self) -> Dict[str, Any]:
         config = self.config_store.load()
         return {"ok": True, "config": config}
