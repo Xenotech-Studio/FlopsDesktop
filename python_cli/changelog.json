@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.12",
+    "date": "2026-07-02",
+    "changes": [
+      "移除 conda 环境自动注入的 LD_LIBRARY_PATH，交由 conda activate.d 接管"
+    ]
+  },
+  {
     "version": "0.1.11",
     "date": "2026-07-01",
     "changes": [

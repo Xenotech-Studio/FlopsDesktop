@@ -593,14 +593,6 @@ def _powershell_single_quoted_literal(s: str) -> str:
 # 旧版 Flops 服务端永远不会发来这些字段（服务端剥离），因此旧版与新版执行端的行为都稳定。
 _ENV_PROFILE_FIELDS: Tuple[str, ...] = ("conda_env", "conda_prefix", "venv")
 _ENV_PROFILE_CONDA_NAME_RE = re.compile(r"^[A-Za-z0-9._\-]+$")
-# 与 Flops server.py 对齐：纯 `conda run` 子环境有时缺 $CONDA_PREFIX/lib 等，导致未先 import torch 时
-# C++/CUDA 扩展找不到 libc10。非 Windows 在真正 command 前用 bash 注入 LD_LIBRARY_PATH。
-_LOCAL_EXEC_CONDA_RUN_LD_SH_PREFIX = (
-    'export LD_LIBRARY_PATH="${CONDA_PREFIX}/lib:${LD_LIBRARY_PATH:-}"; '
-    'for d in "${CONDA_PREFIX}"/lib/python*/site-packages/torch/lib; do '
-    '[ -d "$d" ] && export LD_LIBRARY_PATH="$d:${LD_LIBRARY_PATH}"; '
-    "done; "
-)
 # 路径字段不能带引号/反引号/美元符/换行，避免拼接进包装字符串时被 shell 解释或越界
 _ENV_PROFILE_PATH_FORBIDDEN_RE = re.compile(r'[`$"\n\r\x00]')
 
@@ -747,12 +739,12 @@ def _apply_local_exec_env_profile_wrap(command: str, payload: Dict[str, Any], us
     if conda_env:
         if not bash_like:
             return f'conda run -n "{conda_env}" --no-capture-output {command}'
-        inner = _LOCAL_EXEC_CONDA_RUN_LD_SH_PREFIX + (command or "").strip()
+        inner = (command or "").strip()
         return f'conda run -n "{conda_env}" --no-capture-output bash -c {shlex.quote(inner)}'
     if conda_prefix:
         if not bash_like:
             return f'conda run -p {shlex.quote(conda_prefix)} --no-capture-output {command}'
-        inner = _LOCAL_EXEC_CONDA_RUN_LD_SH_PREFIX + (command or "").strip()
+        inner = (command or "").strip()
         return f"conda run -p {shlex.quote(conda_prefix)} --no-capture-output bash -c {shlex.quote(inner)}"
     if venv:
         trimmed = venv.rstrip("/\\")
