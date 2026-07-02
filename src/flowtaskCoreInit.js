@@ -184,17 +184,31 @@ const moveTaskToProject = async (taskId, targetProjectId, globalPosition) => {
 };
 
 /**
- * MVP：WebSocket 实时协作未接。返回惰性 SocketLike 满足 useTaskGraph 的契约
- * （它会立刻挂 onopen/onmessage/onclose/onerror 并在 onclose 时重连）——
- * 这里永不触发任何回调，因此既不重连也不刷屏。进出项目 / 操作后由 loadTasks 重拉兜底。
+ * 项目实时协作 WebSocket：订阅 project_changed / collab_presence_updated / title_editors_updated。
+ * useTaskGraph 负责挂 onopen/onmessage/onclose 与断线重连，这里只建连接。
+ *
+ * 与直连 HTTP 同走 session.server_base_url（http→ws、https→wss），路径带网关的 /flowtask 前缀。
+ * 但渲染层的浏览器 WebSocket 无法设自定义 header，故鉴权随 query 传递
+ * （access_token / user_id / device_id / client_instance_id；Flops 网关 WS 端点支持 query token）。
  */
-const openProjectSocket = () => ({
-    onopen: null,
-    onmessage: null,
-    onclose: null,
-    onerror: null,
-    close() {},
-});
+const openProjectSocket = (projectId, extraParams = {}) => {
+    const wsBase = serverBase().replace(/^http/i, 'ws'); // http→ws, https→wss
+    const params = new URLSearchParams();
+    const uid = _session?.user_id != null ? String(_session.user_id) : '';
+    const tok = String(_session?.access_token || '').trim();
+    const dev = String(_session?.device_id || '').trim();
+    if (uid) params.set('user_id', uid);
+    if (dev) params.set('device_id', dev);
+    params.set('client_instance_id', getClientInstanceId());
+    if (tok) params.set('access_token', tok);
+    // useTaskGraph 传入的 extraParams（device_id / client_instance_id）覆盖上面的默认值
+    for (const [k, v] of Object.entries(extraParams || {})) {
+        if (v !== undefined && v !== null && v !== '') params.set(k, String(v));
+    }
+    const qs = params.toString();
+    const wsUrl = `${wsBase}/api/flowtask/ws/project/${encodeURIComponent(projectId)}${qs ? `?${qs}` : ''}`;
+    return new WebSocket(wsUrl);
+};
 
 const taskApi = {
     fetchTasks,
