@@ -497,6 +497,11 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                               ? requestContinueAgent
                               : undefined,
                           continueAgentDisabled: regenDisabled,
+                          // 语音回放：与复制按钮同口径挂在「回复结束」那条的末段文本工具栏上
+                          audioSegments:
+                            !hideStreamToolbar && !msgHasAwaitingTool && !hasFollowingAssistantSameTurn
+                              ? msg.metadata?.audio?.segments
+                              : undefined,
                         }
                       : null;
                   const usageHintForBlock =
@@ -651,6 +656,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                     isLastAssistantInThread && canContinueAgentTail ? requestContinueAgent : undefined
                   }
                   continueAgentDisabled={regenDisabled}
+                  audioSegments={!hideStreamToolbar ? msg.metadata?.audio?.segments : undefined}
                   usageHint={isLastAssistantInThread && !hideStreamToolbar ? segmentTiny || undefined : undefined}
                   usageHoverTitle={
                     isLastAssistantInThread && !hideStreamToolbar ? segmentUsageHoverBase || undefined : undefined
