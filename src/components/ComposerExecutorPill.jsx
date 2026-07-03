@@ -4,7 +4,9 @@ import { UsageHoverTooltip } from "../flops-chat-ui";
 import ExecutorTaskDetailModal from "./ExecutorTaskDetailModal.jsx";
 import "./ComposerExecutorPill.css";
 
-const REFRESH_INTERVAL_MS = 4000;
+// 兜底轮询：任务状态实时由 inbox 的 task_status 推送驱动（flopsInboxTaskStatus → 即时 fetchOnce），
+// 本轮询只在推送丢失 / runtime 秒数走动时慢速兜底，故拉长到 15s 降载。
+const REFRESH_INTERVAL_MS = 15000;
 
 function formatRuntime(seconds) {
   const s = Number(seconds);
@@ -155,7 +157,7 @@ function DevicePanelContent({ data, error, loading, deviceIdFallback, onOpenTask
  * 与 FlopsWeb 同款交互；数据走 coreApi（renderer→core→server 代理），不直连 flops server。
  * 点击任务项弹出任务详情（指令/目录/最近输出，running 时轮询刷新）。
  */
-export default function ComposerExecutorPill({ deviceIds, coreApi }) {
+export default function ComposerExecutorPill({ deviceIds, coreApi, active = false }) {
   const ids = useMemo(
     () => (Array.isArray(deviceIds) ? deviceIds.filter((x) => typeof x === "string" && x.trim()) : []),
     [deviceIds],
@@ -172,7 +174,11 @@ export default function ComposerExecutorPill({ deviceIds, coreApi }) {
   const fetchOnce = useCallback(
     async (devId) => {
       if (!devId || !coreApi || typeof coreApi.localExecutorBgTasks !== "function") return;
-      setStateByDev((m) => ({ ...m, [devId]: { ...(m[devId] || {}), loading: true } }));
+      // 只在首次（尚无数据）时显示"加载中"，避免后台持续轮询导致的每 4s 闪烁。
+      setStateByDev((m) => {
+        const prev = m[devId] || {};
+        return { ...m, [devId]: { ...prev, loading: prev.data ? false : true } };
+      });
       try {
         const json = await coreApi.localExecutorBgTasks({ deviceId: devId, runningOnly: true });
         if (!aliveRef.current) return;
@@ -188,24 +194,47 @@ export default function ComposerExecutorPill({ deviceIds, coreApi }) {
     [coreApi],
   );
 
-  // hover 打开 → 拉当前 tab 那台 device；切 tab 时即时拉一次；4s 轮询当前 tab。
+  // 概览轮询：对话激活（本面板是当前可见对话）时就持续被动刷新所有设备的
+  // runningOnly 概览，驱动触发器上的脉冲点与任务数——与 hover 无关。
+  // hover 只控制 tooltip 详情面板的展开（见下方 UsageHoverTooltip）。
+  // 后台（未激活）对话不轮询，避免每个常驻面板都发请求。
   useEffect(() => {
-    if (!hovering || !activeDevice) {
+    if (!active || ids.length === 0) {
       if (refreshTimerRef.current) {
         window.clearInterval(refreshTimerRef.current);
         refreshTimerRef.current = null;
       }
       return undefined;
     }
-    fetchOnce(activeDevice);
-    refreshTimerRef.current = window.setInterval(() => fetchOnce(activeDevice), REFRESH_INTERVAL_MS);
+    const tick = () => ids.forEach((did) => fetchOnce(did));
+    tick();
+    refreshTimerRef.current = window.setInterval(tick, REFRESH_INTERVAL_MS);
     return () => {
       if (refreshTimerRef.current) {
         window.clearInterval(refreshTimerRef.current);
         refreshTimerRef.current = null;
       }
     };
+  }, [active, ids, fetchOnce]);
+
+  // 切 tab / 打开面板时即时拉一次当前 tab，让切换手感不必等下一轮轮询。
+  useEffect(() => {
+    if (!hovering || !activeDevice) return;
+    fetchOnce(activeDevice);
   }, [hovering, activeDevice, fetchOnce]);
+
+  // inbox task_status 推送驱动：某后台任务在本对话用过的设备上启动/结束时立即刷新该设备概览，
+  // 不等下一轮兜底轮询。仅激活（可见）对话响应——隐藏面板切回时 active effect 会即时补拉一拍。
+  useEffect(() => {
+    const onTaskStatus = (e) => {
+      if (!active) return;
+      const dev = String(e?.detail?.deviceId || "").trim();
+      if (!dev || !ids.includes(dev)) return;
+      fetchOnce(dev);
+    };
+    window.addEventListener("flopsInboxTaskStatus", onTaskStatus);
+    return () => window.removeEventListener("flopsInboxTaskStatus", onTaskStatus);
+  }, [active, ids, fetchOnce]);
 
   useEffect(() => {
     aliveRef.current = true;

@@ -45,6 +45,7 @@ export default function ChatTab({
   onPanelError,
   panelStreamingById,
   panelUnreadById,
+  panelRunningTasksById,
   clearPanelUnread,
   onPanelStreamingChange,
   showTokenUsageInChat,
@@ -451,15 +452,23 @@ export default function ChatTab({
           <div className="conversation-tabs">
             {conversationList.map((c) => {
               const tabStreaming = Boolean(panelStreamingById?.[c.id]);
+              // 后台任务运行中：agent 未在流式回答（否则 spinner 已覆盖），但该会话仍有运行中的后台任务。
+              // 优先级 streaming spinner > 后台任务 ⏳ > 未读绿点 > 普通。
+              const tabHasTasks =
+                !tabStreaming &&
+                Object.keys(panelRunningTasksById?.[c.id] || {}).length > 0;
               // 正在查看的 tab 永不显示未读绿点（你看着的会话即已读）；服务端清未读由 index.js 的活动会话
               // 守卫 effect / selectConversation 异步完成，这里先把视觉收口，避免清除往返期间的瞬时闪点。
               const tabUnread =
-                !tabStreaming && c.id !== conversationId && Boolean(panelUnreadById?.[c.id]);
+                !tabStreaming &&
+                !tabHasTasks &&
+                c.id !== conversationId &&
+                Boolean(panelUnreadById?.[c.id]);
               return (
               <button
                 key={c.id}
                 type="button"
-                className={`conversation-tab${conversationId === c.id ? " is-active" : ""}${tabStreaming ? " is-streaming" : ""}${tabUnread ? " is-unread" : ""}${tabDragId === c.id ? " is-dragging" : ""}${tabDropTarget && tabDropTarget.id === c.id ? (tabDropTarget.after ? " drag-over-after" : " drag-over-before") : ""}`}
+                className={`conversation-tab${conversationId === c.id ? " is-active" : ""}${tabStreaming ? " is-streaming" : ""}${tabHasTasks ? " is-tasks-running" : ""}${tabUnread ? " is-unread" : ""}${tabDragId === c.id ? " is-dragging" : ""}${tabDropTarget && tabDropTarget.id === c.id ? (tabDropTarget.after ? " drag-over-after" : " drag-over-before") : ""}`}
                 onClick={() => selectConversation(c.id)}
                 onContextMenu={(e) => {
                   e.preventDefault();
@@ -476,6 +485,17 @@ export default function ChatTab({
                 {tabStreaming ? (
                   <span className="conversation-tab-stream-slot" aria-hidden="true">
                     <span className="conversation-tab-stream-spinner" />
+                  </span>
+                ) : tabHasTasks ? (
+                  <span
+                    className="conversation-tab-task-icon"
+                    aria-label="后台任务运行中"
+                    title="后台任务运行中"
+                  >
+                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <circle cx="12" cy="12" r="9" />
+                      <polyline points="12 7 12 12 15 14" />
+                    </svg>
                   </span>
                 ) : tabUnread ? (
                   <span className="conversation-tab-unread-dot" aria-label="有新回复" title="新回复" />

@@ -150,6 +150,9 @@ class BgTaskRegistry:
             self._async_event_sender = sender
         if sender is not None and prev is None:
             self._reemit_pending_finished()
+            # 同时把所有仍在 running 的任务的 task_started 重发一遍：服务端「运行中集合」是幂等 SADD，
+            # 服务端重启 / 首连丢事件后借此重建，tab ⏳ / pill 状态自愈。
+            self._reemit_running_started()
 
     def set_wire_provider(
         self, provider: Optional[Callable[[str, str], Dict[str, str]]]
@@ -202,6 +205,56 @@ class BgTaskRegistry:
         )
         for tid in candidates:
             self._emit_finished(tid)
+
+    def _emit_started(self, task_id: str) -> bool:
+        """构造 task_started payload 并尝试发送。用于会话级「运行中后台任务」状态（tab ⏳ / pill 脉冲）。
+        与 _emit_finished 不同：不落 _finished_emitted 标记，也不做单连接内去重——服务端 SADD 幂等，
+        重连重发安全。sender 未接（WS 未建）时静默失败，重连时 _reemit_running_started 兜底。"""
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            sender = self._async_event_sender
+        if rec is None or sender is None:
+            return False
+        payload = self._build_started_payload(task_id)
+        if payload is None:
+            return False
+        try:
+            sender(payload)
+        except Exception as e:
+            print(
+                f"[bg_task_registry] emit task_started failed for {task_id}: {e}",
+                file=sys.stderr,
+            )
+            return False
+        return True
+
+    def _reemit_running_started(self) -> None:
+        """重连后把所有 status == running 的任务的 task_started 重发一遍（服务端幂等重建运行集）。"""
+        with self._lock:
+            candidates = [
+                tid for tid, r in self._tasks.items() if r.get("status") == "running"
+            ]
+        for tid in candidates:
+            self._emit_started(tid)
+
+    def _build_started_payload(self, task_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            r = self._tasks.get(task_id)
+            if r is None:
+                return None
+            snap = {k: v for k, v in r.items() if not k.startswith("_")}
+        return {
+            "type": "task_started",
+            "task_id": task_id,
+            "status": "running",
+            "description": snap.get("description", ""),
+            "command": snap.get("command", ""),
+            "cwd": snap.get("cwd", ""),
+            "conversation_id": snap.get("conversation_id", ""),
+            "user_id": snap.get("user_id", ""),
+            "device_id": snap.get("device_id", ""),
+            "started_at": snap.get("started_at", ""),
+        }
 
     def _build_finished_payload(self, task_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
@@ -375,6 +428,10 @@ class BgTaskRegistry:
         )
         watcher.start()
 
+        # 启动即广播：让服务端把本任务加入会话运行集并推 task_status(running)。WS 未建时静默失败，
+        # 重连 _reemit_running_started 兜底。
+        self._emit_started(tid)
+
         return {
             "task_id": tid,
             "pid": int(proc.pid),
@@ -448,6 +505,9 @@ class BgTaskRegistry:
             daemon=True,
         )
         watcher.start()
+
+        # 启动即广播（同 spawn()）：服务端加入会话运行集并推 task_status(running)。
+        self._emit_started(tid)
 
         return {
             "task_id": tid,

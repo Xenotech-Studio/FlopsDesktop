@@ -2596,6 +2596,28 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   flex-shrink: 0;
   margin-left: 2px;
 }
+/* 后台任务运行中：agent 未在流式但会话仍有后台任务在跑。低调时钟图标（脉动透明度提示"还在动"）。 */
+.conversation-tab-task-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-left: 2px;
+  color: #f59e0b;
+  animation: conversation-tab-task-pulse 1.6s ease-in-out infinite;
+}
+.conversation-tab.is-active .conversation-tab-task-icon {
+  color: #fbbf24;
+}
+@keyframes conversation-tab-task-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
+}
 /* 关闭区域容器：仅可交互区可点，渐变层不挡事件 */
 .conversation-tab-close {
   position: absolute;

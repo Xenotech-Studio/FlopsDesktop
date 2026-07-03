@@ -207,6 +207,10 @@ function App() {
   /** 各已挂载 Panel 是否正在流式回答（tab 右侧 loading，关闭 tab 时随列表修剪） */
   const [panelStreamingById, setPanelStreamingById] = useState({});
   const [panelUnreadById, setPanelUnreadById] = useState({});
+  /** 各会话「运行中的后台任务」集合：{ [cid]: { [taskId]: true } }。数据源为 inbox 的 task_status
+   *  推送（启动 SADD / 结束 SREM），inbox_snapshot.tasks 种子（带具体 task_id）。tab ⏳ 用它判「agent
+   *  未跑但后台任务在跑」。带具体 id 而非布尔：部分任务结束后按 id 精确移除，不会残留 ⏳。 */
+  const [panelRunningTasksById, setPanelRunningTasksById] = useState({});
   /** 历史对话下拉的完整列表（打开下拉时从服务端拉取） */
   const [historyList, setHistoryList] = useState([]);
   /** 上次持久化的「已打开」对话（打开历史时从主进程读取，用于显示灰色 is-open） */
@@ -1063,6 +1067,53 @@ function App() {
           setPanelUnreadById(
             Object.fromEntries(Object.entries(ev.unread).filter(([, v]) => v === true)),
           );
+        }
+        // 后台任务运行集种子：ev.tasks = { cid: [taskId,...] }。转成 { cid: { taskId: true } }，
+        // 后续 task_status 事件按 id 精确增删。缺省 / 非对象则清空（快照即权威）。
+        if (ev.tasks && typeof ev.tasks === "object") {
+          const seeded = {};
+          for (const [cid, tids] of Object.entries(ev.tasks)) {
+            if (Array.isArray(tids) && tids.length > 0) {
+              seeded[cid] = Object.fromEntries(
+                tids.filter((t) => t != null).map((t) => [String(t), true]),
+              );
+            }
+          }
+          setPanelRunningTasksById(seeded);
+        } else {
+          setPanelRunningTasksById({});
+        }
+      } else if (ev.type === "task_status" && ev.conversation_id != null) {
+        // 后台任务级实时状态：running 加入会话运行集，exited/killed 移除。驱动 tab ⏳；
+        // 同时派发 DOM 事件让本对话的 ComposerExecutorPill 立即刷新（推送驱动，替代快轮询）。
+        const id = String(ev.conversation_id).trim();
+        const tid = String(ev.task_id || "").trim();
+        const status = String(ev.status || "").toLowerCase();
+        if (id && tid) {
+          setPanelRunningTasksById((prev) => {
+            const cur = { ...(prev[id] || {}) };
+            if (status === "running") cur[tid] = true;
+            else delete cur[tid];
+            const next = { ...prev };
+            if (Object.keys(cur).length > 0) next[id] = cur;
+            else delete next[id];
+            return next;
+          });
+        }
+        try {
+          window.dispatchEvent(
+            new CustomEvent("flopsInboxTaskStatus", {
+              detail: {
+                conversationId: id,
+                taskId: tid,
+                status,
+                deviceId: String(ev.device_id || "").trim(),
+                exitCode: ev.exit_code,
+              },
+            }),
+          );
+        } catch {
+          /* ignore */
         }
       } else if (ev.type === "conversation_run" && ev.conversation_id != null) {
         const id = String(ev.conversation_id).trim();
@@ -2496,6 +2547,7 @@ function App() {
               updateConversationMeta={updateConversationMeta}
               panelStreamingById={panelStreamingById}
               panelUnreadById={panelUnreadById}
+              panelRunningTasksById={panelRunningTasksById}
               clearPanelUnread={clearPanelUnread}
               onPanelStreamingChange={onPanelStreamingChange}
               onPanelError={setError}
