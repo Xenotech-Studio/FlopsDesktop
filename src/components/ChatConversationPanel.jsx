@@ -31,7 +31,7 @@ import {
 } from "../utils/formatUsage.js";
 import { withTimeout, streamChatMessage, streamChatV2SubscribeLoop } from "../lib/streamChat.js";
 import { createAssistantChatStreamSession } from "../lib/createAssistantChatStreamSession.js";
-import { VoiceAutoPlay } from "../utils/voiceAutoPlay.js";
+import { VoiceAudioSubscriber } from "../utils/voiceSynthesis.js";
 import { markRegenerateConfirm, markChatSend, reportEotUiReady, markEotStage, markEotGetConv, markStopClick, markStopStage, reportStopReady } from "../lib/regenerateTimer.js";
 import CowriterDocPane from "./CowriterDocPane.jsx";
 import CowriterFlowDocTreeSidebar from "./CowriterFlowDocTreeSidebar.jsx";
@@ -387,7 +387,7 @@ function ChatConversationPanel({
   modelThinkingStrengths = {},
   /** 用户偏好：闭合且 < 3s 的思考块不渲染（与 web 一致） */
   hideShortThinking = true,
-  /** TTS 试点：语音自动播放开关（关闭时永不建 TTS WS 连接）。见 utils/voiceAutoPlay.js */
+  /** 语音播放开关：开=连 /api/ws/audio 订阅后端合成语音，关=不连。见 utils/voiceSynthesis.js */
   ttsAutoplay = false,
   /**
    * B1：欢迎页模式
@@ -500,63 +500,33 @@ function ChatConversationPanel({
   const [streamingText, setStreamingText] = useState("");
   const [currentAssistantBlocks, setCurrentAssistantBlocks] = useState([]);
 
-  /* —— TTS 试点：LLM 流式回复自动转语音朗读（见 utils/voiceAutoPlay.js）——
-   * 只挂在 send / regen 两条「新回复」链路的 token 接收点（createAssistantChatStreamSession 的 onTextDelta）；
-   * 订阅/恢复回放（subscribe_only replay）不传 onTextDelta → 不朗读历史。
-   * 一次回复 = 一个 VoiceAutoPlay 实例：首个 token 懒启动，loading 落定 flush()，切面板/卸载/停止/关开关 dispose()。
-   * desktop 无同源后端，须把 session 的 access_token / server_base_url 透传给 TTS WS（同 voiceDictation）。
-   * 全程静默容错：TTS 任何失败都不得阻塞文字流式显示。 */
-  const voiceAutoPlayRef = useRef(null);
-  // 用 ref 读最新开关/凭据，避免 feedTtsToken 闭包读到旧值（同 web 的 ttsAutoplayEnabledRef 手法）。
-  const ttsConnRef = useRef({ enabled: false, token: "", serverBaseUrl: "" });
-  ttsConnRef.current = {
-    enabled: !!ttsAutoplay,
-    token: String(session?.access_token || "").trim(),
-    serverBaseUrl: String(session?.server_base_url || "").trim(),
-  };
-  const feedTtsToken = useCallback((text) => {
-    const { enabled, token, serverBaseUrl } = ttsConnRef.current;
-    if (!text || !enabled || !token) return; // 关闭/未登录：不喂 → 永不建 TTS WS 连接
-    try {
-      let ap = voiceAutoPlayRef.current;
-      if (!ap || !ap.isActive()) {
-        // 上一段已 flush（可能还在放剩余音频）→ 停掉再新建，避免与本段叠音
-        if (ap) ap.dispose();
-        ap = new VoiceAutoPlay({ token, serverBaseUrl });
-        voiceAutoPlayRef.current = ap;
+  /* —— 服务端驱动 TTS：纯订阅者（见 utils/voiceSynthesis.js + backend/tts_system/audio_broker.py）——
+   * 架构翻转：切句/合成都在后端做，本端只在开关开启时连 /api/ws/audio 收 PCM 播放。
+   * 开=连 WS（本面板对话的音频订阅者）；关/切面板/卸载=断 WS。desktop 无同源后端，须透传
+   * session 的 access_token / server_base_url 拼 WS URL（同 voiceDictation）。全程静默容错。 */
+  const audioSubRef = useRef(null);
+  const _ttsToken = String(session?.access_token || "").trim();
+  const _ttsServerBaseUrl = String(session?.server_base_url || "").trim();
+  // 连/断由 [ttsAutoplay, panelId, token, serverBaseUrl] 驱动：开启即订阅本对话音频，切面板带新 id 重连。
+  useEffect(() => {
+    if (audioSubRef.current) { audioSubRef.current.disconnect(); audioSubRef.current = null; }
+    if (ttsAutoplay && panelId && _ttsToken) {
+      try {
+        const sub = new VoiceAudioSubscriber({
+          token: _ttsToken,
+          conversationId: panelId,
+          serverBaseUrl: _ttsServerBaseUrl,
+        });
+        audioSubRef.current = sub;
+        sub.connect();
+      } catch (e) {
+        console.warn("[tts audio] connect failed:", e?.message || e);
       }
-      ap.feedToken(text);
-    } catch (e) {
-      console.warn("[tts autoplay] feed failed:", e?.message || e);
     }
-  }, []);
-  const finishTtsAutoPlay = useCallback(() => {
-    // flush 后不清空 ref：本段音频仍需播完；下一段开播时 feedTtsToken 会替换/停掉它。
-    try {
-      voiceAutoPlayRef.current?.flush();
-    } catch (e) {
-      console.warn("[tts autoplay] flush failed:", e?.message || e);
-    }
-  }, []);
-  const cancelTtsAutoPlay = useCallback(() => {
-    try {
-      voiceAutoPlayRef.current?.dispose();
-    } catch (e) {
-      console.warn("[tts autoplay] dispose failed:", e?.message || e);
-    }
-    voiceAutoPlayRef.current = null;
-  }, []);
-  // 流落定（loading 置回 false，正常完成/挂起/取消后都会）→ 冲刷尾句收尾。
-  // 用户主动「停止」走 handleStopCurrentRun 里的 cancel（先清 ref，这里便成 no-op）。
-  useEffect(() => {
-    if (!loading) finishTtsAutoPlay();
-  }, [loading, finishTtsAutoPlay]);
-  // 关闭开关：立刻停掉正在进行的朗读（对齐 web toggleTtsAutoplay 的关闭即停）。
-  useEffect(() => {
-    if (!ttsAutoplay) cancelTtsAutoPlay();
-  }, [ttsAutoplay, cancelTtsAutoPlay]);
-  // 切面板 / 组件卸载：停掉遗留朗读，避免旧会话音频串场或泄漏。
-  useEffect(() => () => cancelTtsAutoPlay(), [panelId, cancelTtsAutoPlay]);
+    return () => {
+      if (audioSubRef.current) { audioSubRef.current.disconnect(); audioSubRef.current = null; }
+    };
+  }, [ttsAutoplay, panelId, _ttsToken, _ttsServerBaseUrl]);
   /** 继续生成：本轮流式接到最后一条 assistant 内（不另起底部气泡），与 web Chat.jsx 同款 */
   const [streamingContinuesLastAssistant, setStreamingContinuesLastAssistant] = useState(false);
   /** P2 待发队列（agent 在跑时用户发的消息排这里，服务端存、多端可见）+ 立刻穿插乐观钉 */
@@ -3192,7 +3162,6 @@ function ChatConversationPanel({
       /* B1：panelId="" 时让 server 自己生成 cid；首发可附带 bound_agent_id（与原 index.js 顶层 handleSendMessage 行为一致） */
       const sendingFromWelcome = !String(panelId || "").trim();
       const session = createAssistantChatStreamSession({
-        onTextDelta: feedTtsToken, // TTS 试点：send 是「新回复」链路，喂给自动朗读
         panelId,
         coreApi,
         onConversationMetaUpdate,
@@ -3394,7 +3363,6 @@ function ChatConversationPanel({
       const abortController = new AbortController();
       currentStreamAbortRef.current = abortController;
       const session = createAssistantChatStreamSession({
-        onTextDelta: feedTtsToken, // TTS 试点：regen 是「新回复」链路，喂给自动朗读
         panelId,
         coreApi,
         onConversationMetaUpdate,
@@ -3532,7 +3500,6 @@ function ChatConversationPanel({
       const abortController = new AbortController();
       currentStreamAbortRef.current = abortController;
       const session = createAssistantChatStreamSession({
-        onTextDelta: feedTtsToken, // TTS 试点：继续生成也是「新回复」链路，喂给自动朗读
         panelId,
         coreApi,
         onConversationMetaUpdate,
@@ -3643,8 +3610,8 @@ function ChatConversationPanel({
     // [stop timer] 起点：点击「停止生成」那一刻（onStop → 本函数入口，同步链路）。
     markStopClick();
     onError?.("");
-    // TTS 试点：用户主动「停止」→ 立刻停朗读并拆连接（先清 ref，loading→false 的 flush effect 便成 no-op）。
-    cancelTtsAutoPlay();
+    // 服务端 TTS：用户主动「停止」→ 静音当前语音，保持订阅（后续 run 仍会播）。
+    audioSubRef.current?.stopPlayback();
     try {
       manualStopRef.current = true;
       const snapshotBlocks = currentAssistantBlocks;
