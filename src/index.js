@@ -99,6 +99,24 @@ function providerKeysFromConfigResponse(res) {
   return normalizeAllowlistProviderKeys(raw, cat);
 }
 
+/* TTS 语音自动播放开关：后端 layout-preferences（tts_autoplay，与 FlopsWeb 同键，跨端同步）为准，
+   localStorage 仅作启动前的即时缓存兜底。默认关闭。与 FlopsWeb DisplaySettingsContext 对齐。 */
+const TTS_AUTOPLAY_CACHE_KEY = "flops_tts_autoplay";
+function readCachedTtsAutoplay() {
+  try {
+    return window.localStorage?.getItem(TTS_AUTOPLAY_CACHE_KEY) === "on";
+  } catch {
+    return false;
+  }
+}
+function writeCachedTtsAutoplay(enabled) {
+  try {
+    window.localStorage?.setItem(TTS_AUTOPLAY_CACHE_KEY, enabled ? "on" : "off");
+  } catch {
+    /* localStorage 不可用：仅本次会话生效 */
+  }
+}
+
 function App() {
   const coreApi = window.flopsCore;
   const [activeTab, setActiveTab] = useState("chat");
@@ -213,6 +231,9 @@ function App() {
   const [usageCurrencyDisplay, setUsageCurrencyDisplay] = useState(() => normalizeUsageCurrencyMode());
   /** 用户偏好：闭合且 < 3s 的短思考整块不渲染（默认开启，与 web 一致） */
   const [hideShortThinking, setHideShortThinking] = useState(true);
+  /** TTS 语音自动播放开关：LLM 回复流式文本自动转语音朗读（见 utils/voiceAutoPlay.js）。
+   *  后端 layout-preferences.tts_autoplay 为准（跨端同步），localStorage 仅启动缓存。默认关闭。 */
+  const [ttsAutoplay, setTtsAutoplay] = useState(() => readCachedTtsAutoplay());
   /** /models/config.model_thinking_strengths：每个 model_id → 支持的思考强度档列表 */
   const [modelThinkingStrengths, setModelThinkingStrengths] = useState({});
   const [usageSummary, setUsageSummary] = useState(null);
@@ -746,10 +767,30 @@ function App() {
         if (p.usage_currency_display != null) {
           setUsageCurrencyDisplay(normalizeUsageCurrencyMode(p.usage_currency_display));
         }
+        if (typeof p.tts_autoplay === "boolean") {
+          setTtsAutoplay(p.tts_autoplay);
+          writeCachedTtsAutoplay(p.tts_autoplay);
+        }
         setPrefsJustSynced(true);
       }).catch(() => {});
     }
   }, [activeTab, session, coreApi]);
+
+  /* TTS 开关随登录态在启动时对齐后端（开关在对话 header，不必等进设置页）：会话就绪后拉一次
+     layout-preferences，仅同步 tts_autoplay，其余偏好仍由进设置页那次拉取负责。 */
+  useEffect(() => {
+    if (!session || !coreApi || typeof coreApi.getLayoutPreferences !== "function") return;
+    let cancelled = false;
+    coreApi.getLayoutPreferences().then((res) => {
+      if (cancelled) return;
+      const p = res?.preferences;
+      if (p && typeof p === "object" && typeof p.tts_autoplay === "boolean") {
+        setTtsAutoplay(p.tts_autoplay);
+        writeCachedTtsAutoplay(p.tts_autoplay);
+      }
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [session, coreApi]);
 
   useEffect(() => {
     if (activeTab !== "settings" || activeSettingsSection !== "usage" || !session) return;
@@ -1966,6 +2007,19 @@ function App() {
     }
   }
 
+  const handleToggleTtsAutoplay = useCallback(() => {
+    setTtsAutoplay((prev) => {
+      const next = !prev;
+      writeCachedTtsAutoplay(next); // 缓存兜底，后端为准（下次拉取会覆盖）
+      if (coreApi && typeof coreApi.setLayoutPreferences === "function") {
+        coreApi.setLayoutPreferences({ tts_autoplay: next }).catch(() => {
+          /* ignore：本地已更新，下次进入会从后端对齐 */
+        });
+      }
+      return next;
+    });
+  }, [coreApi]);
+
   async function handleAllowlistProviderKeyToggle(providerKey, currentlyChecked) {
     const prevProv = allowlistProviderKeys;
     const next = currentlyChecked
@@ -2449,6 +2503,8 @@ function App() {
               usageCurrencyDisplay={usageCurrencyDisplay}
               modelThinkingStrengths={modelThinkingStrengths}
               hideShortThinking={hideShortThinking}
+              ttsAutoplay={ttsAutoplay}
+              onToggleTtsAutoplay={handleToggleTtsAutoplay}
               onOpenAgentMemorySettings={handleOpenAgentMemorySettings}
               welcomeComposerFocusTick={welcomeComposerFocusTick}
               welcomeEntranceSkipToken={welcomeEntranceSkipToken}

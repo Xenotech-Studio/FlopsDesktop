@@ -284,6 +284,21 @@ html[data-theme="dark"] .conv-header-menu-trigger.is-open {
   color: var(--dt-text);
 }
 
+/* 语音开关按钮暗色：与三点触发器对齐（关闭态图标另转更暗以区分开/关） */
+html[data-theme="dark"] .voice-toggle-btn {
+  background: var(--dt-muted);
+  color: var(--dt-text-dim);
+}
+
+html[data-theme="dark"] .voice-toggle-btn:hover:not(:disabled) {
+  background: var(--dt-hover);
+  color: var(--dt-text);
+}
+
+html[data-theme="dark"] .voice-toggle-btn.is-off {
+  color: var(--dt-text-faint, var(--dt-text-dim));
+}
+
 html[data-theme="dark"] .conversation-tab-context-menu,
 html[data-theme="dark"] .tool-card-context-menu {
   background: var(--dt-raised);

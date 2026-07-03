@@ -70,6 +70,9 @@ export function createAssistantChatStreamSession({
   /** P2 兜底续发：done 事件携带 send_queue_pending（本 run 收尾窗口里入队、未被服务端自动续发的条目数）。
    *  非挂起的干净收尾时回调上层，让它置位守卫、由 loading 落定后的 effect 认领队首起新 run。 */
   onDone,
+  /** TTS 试点：每个助手正文 content delta 同步回调（供 voiceAutoPlay 边收边朗读）。只在 send/regen
+   *  等「新回复」链路传入；恢复/订阅回放不传 → 不朗读历史。喂的正是渲染进气泡的那段文本。 */
+  onTextDelta,
 }) {
   let finalText = "";
   let streamDone = false;
@@ -531,6 +534,13 @@ export function createAssistantChatStreamSession({
       setStreamStatus("streaming_text");
       closeOpenThinking();
       appendTextChunk(eventPayload.content);
+      if (typeof onTextDelta === "function") {
+        try {
+          onTextDelta(eventPayload.content); // TTS 试点：同步喂给自动朗读（静默容错，内部自兜异常）
+        } catch {
+          /* TTS 绝不冒泡影响文字流式显示 */
+        }
+      }
     }
     if (eventPayload.type === "usage") {
       onUsageEvent?.(eventPayload);

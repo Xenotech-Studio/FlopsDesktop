@@ -4,6 +4,7 @@ import { formatAgentDisplayLabel } from "../utils/agentDisplay.js";
 import ChatConversationPanel from "./ChatConversationPanel.jsx";
 import ConversationSidebar from "./ConversationSidebar.jsx";
 import ConversationHeaderMenu from "./ConversationHeaderMenu.jsx";
+import VoiceToggleButton from "./VoiceToggleButton.jsx";
 import ConversationDiagModal from "./ConversationDiagModal.jsx";
 import { BranchConfirmModal } from "../flops-chat-ui/index.js";
 import RenameConversationModal from "./RenameConversationModal.jsx";
@@ -50,6 +51,8 @@ export default function ChatTab({
   usageCurrencyDisplay,
   modelThinkingStrengths,
   hideShortThinking,
+  ttsAutoplay = false,
+  onToggleTtsAutoplay,
   onOpenAgentMemorySettings,
   welcomeComposerFocusTick = 0,
   welcomeEntranceSkipToken = 0,
@@ -558,6 +561,9 @@ export default function ChatTab({
         ) : null}
         <div className="conversation-bar-actions">
           {activeConversation ? (
+            <VoiceToggleButton enabled={ttsAutoplay} onToggle={onToggleTtsAutoplay} />
+          ) : null}
+          {activeConversation ? (
             <ConversationHeaderMenu
               conversation={activeConversation}
               hasKUser={hasKUser}
@@ -613,6 +619,7 @@ export default function ChatTab({
               usageCurrencyDisplay={usageCurrencyDisplay}
               modelThinkingStrengths={modelThinkingStrengths}
               hideShortThinking={hideShortThinking}
+              ttsAutoplay={ttsAutoplay}
               isWelcomeChrome
               welcomeUserId={session?.user_id || ""}
               welcomeAgentLabel={draftComposerAgentLabel}
@@ -680,6 +687,7 @@ export default function ChatTab({
                 usageCurrencyDisplay={usageCurrencyDisplay}
                 modelThinkingStrengths={modelThinkingStrengths}
                 hideShortThinking={hideShortThinking}
+                ttsAutoplay={ttsAutoplay}
                 /* 仅激活面板需随侧边栏宽度重算 wide-tree；非激活面板恒 0 → 侧边栏开合不连锁重算 */
                 convSidebarOpenWidthPx={isActive && historyDropdownOpen ? 296 : 0}
                 composerFocusTickle={composerFocusTickle}
