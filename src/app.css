@@ -2311,6 +2311,7 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
+  scroll-behavior: smooth;
   display: flex;
   align-items: center;
 }

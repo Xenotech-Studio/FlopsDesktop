@@ -269,7 +269,7 @@ export default function ChatTab({
       const delta =
         Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
       if (!delta) return;
-      el.scrollLeft += delta;
+      el.scrollBy({ left: delta, behavior: 'smooth' });
       e.preventDefault();
     };
     el.addEventListener("wheel", onWheel, { passive: false });
