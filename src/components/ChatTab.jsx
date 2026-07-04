@@ -470,7 +470,7 @@ export default function ChatTab({
             </svg>
           </button>
         </div>
-        <div className="conversation-tabs-wrap" ref={tabsWrapRef} onWheel={handleTabsWheel}>
+        <div className="conversation-tabs-wrap" ref={tabsWrapRef}>
           <div className="conversation-tabs">
             {conversationList.map((c) => {
               const tabStreaming = Boolean(panelStreamingById?.[c.id]);
