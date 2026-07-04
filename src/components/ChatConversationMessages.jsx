@@ -183,7 +183,8 @@ function ChatConversationMessagesInner({
               showContinueAgentButton={regenOpts?.showContinueAgentButton ?? false}
               onContinueAgent={regenOpts?.onContinueAgent}
               continueAgentDisabled={regenOpts?.continueAgentDisabled}
-              audioSegments={regenOpts?.audioSegments}
+              audio={regenOpts?.audio}
+              audioConversationId={panelId}
               usageHint={usageHint || undefined}
               usageHoverTitle={usageHoverTitle || undefined}
               compressHint={compressHint || undefined}

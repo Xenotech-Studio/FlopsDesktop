@@ -497,10 +497,11 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                               ? requestContinueAgent
                               : undefined,
                           continueAgentDisabled: regenDisabled,
-                          // 语音回放：与复制按钮同口径挂在「回复结束」那条的末段文本工具栏上
-                          audioSegments:
+                          // 语音回放：与复制按钮同口径挂在「回复结束」那条的末段文本工具栏上。
+                          // 传整个 audio 对象（含 encrypted 标记），加密对话由按钮内解密后再播。
+                          audio:
                             !hideStreamToolbar && !msgHasAwaitingTool && !hasFollowingAssistantSameTurn
-                              ? msg.metadata?.audio?.segments
+                              ? msg.metadata?.audio
                               : undefined,
                         }
                       : null;
@@ -656,7 +657,8 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                     isLastAssistantInThread && canContinueAgentTail ? requestContinueAgent : undefined
                   }
                   continueAgentDisabled={regenDisabled}
-                  audioSegments={!hideStreamToolbar ? msg.metadata?.audio?.segments : undefined}
+                  audio={!hideStreamToolbar ? msg.metadata?.audio : undefined}
+                  audioConversationId={conversationId}
                   usageHint={isLastAssistantInThread && !hideStreamToolbar ? segmentTiny || undefined : undefined}
                   usageHoverTitle={
                     isLastAssistantInThread && !hideStreamToolbar ? segmentUsageHoverBase || undefined : undefined
