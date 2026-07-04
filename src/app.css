@@ -2311,7 +2311,9 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
-  scroll-behavior: smooth;
+  /* auto（不用 smooth）：原生 wheel 监听里 scrollLeft += delta 时，smooth 会把每次写入
+     动画化 → 鼠标滚轮出现"延迟感"。保持 auto 让写入即时生效，手感跟原生滚动一致。 */
+  scroll-behavior: auto;
   display: flex;
   align-items: center;
 }
