@@ -255,6 +255,28 @@ export default function ChatTab({
     }
   }, [historyDropdownOpen]);
 
+  /** 顶部 tab 行：把竖直滚轮映射成横向滚动。
+      Chromium/Electron 不会把 deltaY 自动转成横向滚动——只会沿祖先链找竖直可滚元素，
+      导致横向-only 容器的鼠标滚轮失灵。这里手动 scrollLeft += delta。
+      必须用原生 non-passive 监听：React 的 onWheel 在 root 上按 passive 注册，
+      其中 preventDefault 无效（还会告警）；用原生监听才能吃掉事件不冒泡去滚外层。 */
+  const tabsWrapRef = useRef(null);
+  useEffect(() => {
+    const el = tabsWrapRef.current;
+    if (!el) return undefined;
+    const onWheel = (e) => {
+      if (el.scrollWidth <= el.clientWidth) return; // 无横向溢出，放行
+      const delta =
+        Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      if (!delta) return;
+      el.scrollLeft += delta;
+      e.preventDefault();
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+    // 依赖顶栏出现/消失的条件：wrap 条件渲染，bar 出现时才 attach；避免流式重渲染反复 re-attach
+  }, [workspaceActive, conversationList.length]);
+
   /** 顶部 tab 拖拽排序（原生 HTML5 DnD，与 SettingsTab Agent 排序同款）。 */
   const tabDragIdRef = useRef(null);
   const [tabDragId, setTabDragId] = useState(null); // 拖拽源 tab（置半透明）
@@ -448,7 +470,7 @@ export default function ChatTab({
             </svg>
           </button>
         </div>
-        <div className="conversation-tabs-wrap">
+        <div className="conversation-tabs-wrap" ref={tabsWrapRef} onWheel={handleTabsWheel}>
           <div className="conversation-tabs">
             {conversationList.map((c) => {
               const tabStreaming = Boolean(panelStreamingById?.[c.id]);
