@@ -516,6 +516,16 @@ function ChatConversationPanel({
           token: _ttsToken,
           conversationId: panelId,
           serverBaseUrl: _ttsServerBaseUrl,
+          // 音频落库完成推送：给该 run 的 assistant 消息即时注入 metadata.audio → 播放按钮立刻出现，
+          // 不用等下次刷新（persist 是异步的，晚于流结束的 done-refetch）。
+          onAudioSaved: (runId, audio) => {
+            if (!audio || !Array.isArray(audio.segments) || audio.segments.length === 0) return;
+            setMessages((prev) => prev.map((m) => (
+              m && m.role === "assistant" && String(m.run_id ?? "") === String(runId)
+                ? { ...m, metadata: { ...(m.metadata || {}), audio } }
+                : m
+            )));
+          },
         });
         audioSubRef.current = sub;
         sub.connect();
