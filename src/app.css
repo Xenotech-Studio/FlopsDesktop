@@ -2308,9 +2308,14 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
 .conversation-tabs-wrap {
   flex: 1;
   min-width: 0;
-  overflow: hidden;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
   display: flex;
   align-items: center;
+}
+.conversation-tabs-wrap::-webkit-scrollbar {
+  display: none;
 }
 
 /* ── 选中项目时的全局顶栏（取代 Chat/Docs/设置 那一行）：[项目名 ✕] | [Chats|Tasks|Info] ── */
@@ -2472,13 +2477,6 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   display: flex;
   gap: 4px;
   align-items: center;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
-  -webkit-overflow-scrolling: touch;
-}
-.conversation-tabs::-webkit-scrollbar {
-  display: none;
 }
 
 .conversation-tab {
