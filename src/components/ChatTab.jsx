@@ -10,6 +10,9 @@ import { BranchConfirmModal } from "../flops-chat-ui/index.js";
 import RenameConversationModal from "./RenameConversationModal.jsx";
 import ProjectWorkspaceBody from "./ProjectWorkspace.jsx";
 
+/** FlopsWeb 网页访问域，用于 tab 右键菜单「在浏览器打开」外链（对话页路由 /c/:conversationId）。 */
+const CHAT_WEB_ORIGIN = "https://flops.xenotech.studio";
+
 export default function ChatTab({
   /** 非 chat tab 时隐藏而非卸载（保住已加载对话 panel 的 state，避免切回时全部重新加载） */
   hidden = false,
@@ -563,6 +566,27 @@ export default function ChatTab({
               }}
             >
               查看对话信息
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="conversation-tab-context-menu-item"
+              onClick={() => {
+                const id = tabContextMenu.id;
+                setTabContextMenu(null);
+                if (!id) return;
+                // FlopsWeb 对话路由是 /c/:conversationId（App.jsx），id 走 URL 编码的路径段。
+                // 不带 encrypted / bound_agent_id 等 query——web 端从 API 返回的 conversation
+                // 对象自行判定加密，URL 上没有对应参数（与 ConversationList 打开对话的口径一致）。
+                const url = `${CHAT_WEB_ORIGIN}/c/${encodeURIComponent(id)}`;
+                if (coreApi && typeof coreApi.openExternal === "function") {
+                  void coreApi.openExternal(url);
+                } else {
+                  window.open(url, "_blank", "noopener,noreferrer");
+                }
+              }}
+            >
+              在浏览器打开
             </button>
             <button
               type="button"
