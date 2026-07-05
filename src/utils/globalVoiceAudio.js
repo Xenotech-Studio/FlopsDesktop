@@ -83,6 +83,11 @@ class GlobalVoiceAudio {
     this._stopActiveSources(); // 切聚焦：停掉正在放的（可能属于旧聚焦对话）
   }
 
+  /** 静音当前正在播放的音频，但保持 WS 订阅（后续 run 仍会播）。用户主动发新消息 / 点停止时调。 */
+  stopPlayback() {
+    this._stopActiveSources();
+  }
+
   /** panel 注册自己的 audio_saved 处理（按对话路由）；返回取消函数。 */
   registerAudioSaved(conversationId, cb) {
     const key = String(conversationId || '');

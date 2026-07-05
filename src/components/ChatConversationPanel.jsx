@@ -3126,7 +3126,7 @@ function ChatConversationPanel({
     // 计时起点：所有发送前校验已过、本次必然起流（排队/打断/空发送均已早返回）→ 普通消息口径开表。
     markChatSend();
     // 对照 web Chat.jsx：用户主动发新消息立刻停掉旧语音（continue-agent 走 handleContinueAgent，不经此路径）。
-    audioSubRef.current?.stopPlayback();
+    globalVoiceAudio.stopPlayback();
     const userMessage = buildChatOutboundMessage(textPart, readyItems);
     // override 续发不动 composer：避免清掉用户在本轮结束后新敲的输入
     if (!hasOverride) {
@@ -3601,7 +3601,7 @@ function ChatConversationPanel({
     markStopClick();
     onError?.("");
     // 服务端 TTS：用户主动「停止」→ 静音当前语音，保持订阅（后续 run 仍会播）。
-    audioSubRef.current?.stopPlayback();
+    globalVoiceAudio.stopPlayback();
     try {
       manualStopRef.current = true;
       const snapshotBlocks = currentAssistantBlocks;
