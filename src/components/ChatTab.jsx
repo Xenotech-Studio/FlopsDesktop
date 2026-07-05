@@ -5,6 +5,7 @@ import ChatConversationPanel from "./ChatConversationPanel.jsx";
 import ConversationSidebar from "./ConversationSidebar.jsx";
 import ConversationHeaderMenu from "./ConversationHeaderMenu.jsx";
 import VoiceToggleButton from "./VoiceToggleButton.jsx";
+import { globalVoiceAudio } from "../utils/globalVoiceAudio.js";
 import ConversationDiagModal from "./ConversationDiagModal.jsx";
 import { BranchConfirmModal } from "../flops-chat-ui/index.js";
 import RenameConversationModal from "./RenameConversationModal.jsx";
@@ -400,6 +401,27 @@ export default function ChatTab({
   const welcomeSlotIsActive = welcomeAdoptedCid
     ? welcomeAdoptedCid === conversationId
     : !String(conversationId || "").trim();
+
+  /* 全局 TTS 音频：整个 app 一条 /api/ws/audio/global（取代每 panel 各连一条）。
+     开关开且有 session → 连；上报 openTabIds 为兴趣集；只播聚焦对话（conversationId）。
+     后端优先级裁决：Mobile 在场时根本不推给 Desktop，这里连着也静默。 */
+  const openTabIdsKey = visibleConvList.map((c) => c.id).join(",");
+  useEffect(() => {
+    if (ttsAutoplay && session?.access_token) {
+      globalVoiceAudio.connect({
+        token: session.access_token,
+        serverBaseUrl: session.server_base_url,
+      });
+    } else {
+      globalVoiceAudio.disconnect();
+    }
+  }, [ttsAutoplay, session?.access_token, session?.server_base_url]);
+  useEffect(() => {
+    globalVoiceAudio.setInterest(openTabIdsKey ? openTabIdsKey.split(",") : []);
+  }, [openTabIdsKey]);
+  useEffect(() => {
+    globalVoiceAudio.setFocusedConversation(conversationId || "");
+  }, [conversationId]);
 
   // 始终用同一棵布局（chat-tab-layout）；conversationList 为空时仅渲染欢迎槽位（无 conversation bar）
   return (

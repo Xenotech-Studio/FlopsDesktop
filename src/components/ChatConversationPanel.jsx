@@ -31,7 +31,7 @@ import {
 } from "../utils/formatUsage.js";
 import { withTimeout, streamChatMessage, streamChatV2SubscribeLoop } from "../lib/streamChat.js";
 import { createAssistantChatStreamSession } from "../lib/createAssistantChatStreamSession.js";
-import { VoiceAudioSubscriber } from "../utils/voiceSynthesis.js";
+import { globalVoiceAudio } from "../utils/globalVoiceAudio.js";
 import { markRegenerateConfirm, markChatSend, reportEotUiReady, markEotStage, markEotGetConv, markStopClick, markStopStage, reportStopReady } from "../lib/regenerateTimer.js";
 import CowriterDocPane from "./CowriterDocPane.jsx";
 import CowriterFlowDocTreeSidebar from "./CowriterFlowDocTreeSidebar.jsx";
@@ -500,43 +500,21 @@ function ChatConversationPanel({
   const [streamingText, setStreamingText] = useState("");
   const [currentAssistantBlocks, setCurrentAssistantBlocks] = useState([]);
 
-  /* —— 服务端驱动 TTS：纯订阅者（见 utils/voiceSynthesis.js + backend/tts_system/audio_broker.py）——
-   * 架构翻转：切句/合成都在后端做，本端只在开关开启时连 /api/ws/audio 收 PCM 播放。
-   * 开=连 WS（本面板对话的音频订阅者）；关/切面板/卸载=断 WS。desktop 无同源后端，须透传
-   * session 的 access_token / server_base_url 拼 WS URL（同 voiceDictation）。全程静默容错。 */
-  const audioSubRef = useRef(null);
-  const _ttsToken = String(session?.access_token || "").trim();
-  const _ttsServerBaseUrl = String(session?.server_base_url || "").trim();
-  // 连/断由 [ttsAutoplay, panelId, token, serverBaseUrl] 驱动：开启即订阅本对话音频，切面板带新 id 重连。
+  /* —— 服务端驱动 TTS —— 架构：整个 app 一条 /api/ws/audio/global（由 ChatTab 统一连接 + 上报
+   * openTabIds + 只播聚焦对话），见 utils/globalVoiceAudio.js。本 panel 不再各自连 WS，只
+   * 注册自己的 audio_saved 处理（按对话路由）：音频落库完成 → 给本对话对应 run 的 assistant
+   * 消息即时注入 metadata.audio → 回放按钮立刻出现（不用等下次刷新，persist 晚于 done-refetch）。 */
   useEffect(() => {
-    if (audioSubRef.current) { audioSubRef.current.disconnect(); audioSubRef.current = null; }
-    if (ttsAutoplay && panelId && _ttsToken) {
-      try {
-        const sub = new VoiceAudioSubscriber({
-          token: _ttsToken,
-          conversationId: panelId,
-          serverBaseUrl: _ttsServerBaseUrl,
-          // 音频落库完成推送：给该 run 的 assistant 消息即时注入 metadata.audio → 播放按钮立刻出现，
-          // 不用等下次刷新（persist 是异步的，晚于流结束的 done-refetch）。
-          onAudioSaved: (runId, audio) => {
-            if (!audio || !Array.isArray(audio.segments) || audio.segments.length === 0) return;
-            setMessages((prev) => prev.map((m) => (
-              m && m.role === "assistant" && String(m.run_id ?? "") === String(runId)
-                ? { ...m, metadata: { ...(m.metadata || {}), audio } }
-                : m
-            )));
-          },
-        });
-        audioSubRef.current = sub;
-        sub.connect();
-      } catch (e) {
-        console.warn("[tts audio] connect failed:", e?.message || e);
-      }
-    }
-    return () => {
-      if (audioSubRef.current) { audioSubRef.current.disconnect(); audioSubRef.current = null; }
-    };
-  }, [ttsAutoplay, panelId, _ttsToken, _ttsServerBaseUrl]);
+    if (!panelId) return undefined;
+    return globalVoiceAudio.registerAudioSaved(panelId, (runId, audio) => {
+      if (!audio || !Array.isArray(audio.segments) || audio.segments.length === 0) return;
+      setMessages((prev) => prev.map((m) => (
+        m && m.role === "assistant" && String(m.run_id ?? "") === String(runId)
+          ? { ...m, metadata: { ...(m.metadata || {}), audio } }
+          : m
+      )));
+    });
+  }, [panelId]);
   /** 继续生成：本轮流式接到最后一条 assistant 内（不另起底部气泡），与 web Chat.jsx 同款 */
   const [streamingContinuesLastAssistant, setStreamingContinuesLastAssistant] = useState(false);
   /** P2 待发队列（agent 在跑时用户发的消息排这里，服务端存、多端可见）+ 立刻穿插乐观钉 */

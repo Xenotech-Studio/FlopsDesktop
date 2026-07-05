@@ -1,0 +1,231 @@
+/**
+ * Desktop 全局 TTS 音频订阅者（单例）。
+ *
+ * 取代原来「每个 ChatConversationPanel 各连一条 /api/ws/audio」的做法：整个 app 只连**一条**
+ * /api/ws/audio/global（不绑 conversation_id）+ 一个 AudioContext。后端按优先级裁决把该用户
+ * 「当前应出声的对话」的 PCM 推下来（Mobile 在场时后端根本不推给 Desktop）。
+ *
+ * 协议（见 backend/routers/tts.py 的 ws_audio_global）：
+ *   连上先收 {"type":"ready",...}；本端**必须**发 register 声明身份，可随开关 tab 发 interest：
+ *     ↑ {"type":"register","client":"desktop","conversation_ids":[...openTabIds]}
+ *     ↑ {"type":"interest","conversation_ids":[...openTabIds]}
+ *   下行 {"type":"speak_start","conversation_id","run_id","sample_rate"} → 二进制 PCM... →
+ *        {"type":"speak_end",...} / {"type":"audio_saved","conversation_id","run_id","audio"}
+ *   裸 PCM 无头，归属「最近 speak_start 的 conversation_id」（后端每用户 burst 串行，不交错）。
+ *
+ * 出声规则（decision ②）：后端按 openTabIds 投递（各 tab 的 audio_saved 都到、回放按钮即时亮），
+ * 但**只播放 conversation_id === 当前聚焦 panel** 的 PCM，其余丢弃。
+ *
+ * 与 voiceSynthesis.js 的 PCM 无缝排程逻辑一致；差别是多路复用 + 聚焦过滤 + register/interest 上行。
+ */
+
+class GlobalVoiceAudio {
+  constructor() {
+    this.state = 'idle'; // idle | connecting | open | closed
+    this.token = '';
+    this.serverBaseUrl = '';
+    this._ws = null;
+    this._audioCtx = null;
+    this._sampleRate = 24000;
+    this._byteCarry = new Uint8Array(0);
+    this._playhead = 0;
+    this._activeSources = new Set();
+
+    this._interest = [];        // openTabIds（上报后端要订阅的对话集）
+    this._focusedConv = '';     // 只播这个对话的 PCM
+    this._currentConv = null;   // 最近 speak_start 的对话（PCM 归属）
+    this._currentRunId = null;
+    this._audioSavedCbs = new Map(); // conversationId -> Set<cb(runId, audio)>
+  }
+
+  /** 幂等连接。须在用户手势内首次调用（AudioContext）。token/serverBaseUrl 变化会重连。 */
+  connect({ token, serverBaseUrl } = {}) {
+    const t = token || '';
+    const base = serverBaseUrl || '';
+    if (this.state !== 'idle' && this.state !== 'closed') {
+      if (t === this.token && base === this.serverBaseUrl) return; // 已连同一目标
+      this._teardown(); // 目标变了：重连
+    }
+    this.token = t;
+    this.serverBaseUrl = base;
+    this.state = 'connecting';
+    try {
+      this._audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (this._audioCtx.state === 'suspended') {
+        try { this._audioCtx.resume(); } catch { /* 首帧再试 */ }
+      }
+    } catch (e) {
+      console.warn('[globalVoiceAudio] AudioContext init failed:', e?.message || e);
+      this.state = 'closed';
+      return;
+    }
+    this._openWebSocket();
+  }
+
+  disconnect() {
+    if (this.state === 'closed' || this.state === 'idle') { this.state = 'idle'; return; }
+    this.state = 'closed';
+    this._teardown();
+    this.state = 'idle';
+  }
+
+  /** 更新兴趣集（openTabIds）。连着就即时上报；重连后 register 里也会带。 */
+  setInterest(conversationIds) {
+    this._interest = Array.isArray(conversationIds) ? conversationIds.map(String) : [];
+    this._send({ type: 'interest', conversation_ids: this._interest });
+  }
+
+  /** 设置当前聚焦对话：只有它的 PCM 会真正出声。切走即停当前音源。 */
+  setFocusedConversation(conversationId) {
+    const next = String(conversationId || '');
+    if (next === this._focusedConv) return;
+    this._focusedConv = next;
+    this._stopActiveSources(); // 切聚焦：停掉正在放的（可能属于旧聚焦对话）
+  }
+
+  /** panel 注册自己的 audio_saved 处理（按对话路由）；返回取消函数。 */
+  registerAudioSaved(conversationId, cb) {
+    const key = String(conversationId || '');
+    if (!key || typeof cb !== 'function') return () => {};
+    let set = this._audioSavedCbs.get(key);
+    if (!set) { set = new Set(); this._audioSavedCbs.set(key, set); }
+    set.add(cb);
+    return () => {
+      const s = this._audioSavedCbs.get(key);
+      if (s) { s.delete(cb); if (!s.size) this._audioSavedCbs.delete(key); }
+    };
+  }
+
+  // -------------------- internal --------------------
+
+  _send(obj) {
+    const ws = this._ws;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try { ws.send(JSON.stringify(obj)); } catch { /* ignore */ }
+    }
+  }
+
+  _openWebSocket() {
+    let url;
+    const path = '/api/ws/audio/global';
+    if (this.serverBaseUrl) {
+      try {
+        const u = new URL(this.serverBaseUrl);
+        const wsProto = u.protocol === 'https:' ? 'wss:' : 'ws:';
+        url = `${wsProto}//${u.host}${path}?access_token=${encodeURIComponent(this.token)}`;
+      } catch {
+        console.warn('[globalVoiceAudio] bad serverBaseUrl:', this.serverBaseUrl);
+        this.state = 'closed';
+        return;
+      }
+    } else {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      url = `${proto}//${window.location.host}${path}?access_token=${encodeURIComponent(this.token)}`;
+    }
+    let ws;
+    try { ws = new WebSocket(url); }
+    catch (e) { console.warn('[globalVoiceAudio] WS open failed:', e?.message || e); this.state = 'closed'; return; }
+    ws.binaryType = 'arraybuffer';
+    this._ws = ws;
+    ws.onopen = () => {
+      // 声明身份 + 首次兴趣集（register 自带 conversation_ids，避免与 interest 竞态）
+      this._send({ type: 'register', client: 'desktop', conversation_ids: this._interest });
+    };
+    ws.onmessage = (ev) => this._onWsMessage(ev);
+    ws.onerror = () => { /* 静默 */ };
+    ws.onclose = () => {
+      if (this.state !== 'closed') { this.state = 'closed'; this._teardown(); this.state = 'idle'; }
+    };
+  }
+
+  _onWsMessage(ev) {
+    if (typeof ev.data !== 'string') { this._enqueuePcm(ev.data); return; }
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch { return; }
+    if (msg.type === 'ready') {
+      if (this.state === 'connecting') this.state = 'open';
+      if (Number(msg.sample_rate) > 0) this._sampleRate = Number(msg.sample_rate);
+      return;
+    }
+    if (msg.type === 'speak_start') {
+      if (Number(msg.sample_rate) > 0) this._sampleRate = Number(msg.sample_rate);
+      // 换 run/对话：清掉旧排程（改口 / 切对话），避免叠音
+      if (this._currentRunId && msg.run_id && msg.run_id !== this._currentRunId) {
+        this._stopActiveSources();
+      }
+      this._currentConv = String(msg.conversation_id || '');
+      this._currentRunId = msg.run_id || null;
+      return;
+    }
+    if (msg.type === 'speak_end') return; // 让尾音自然播完
+    if (msg.type === 'audio_saved') {
+      const cid = String(msg.conversation_id || '');
+      const set = this._audioSavedCbs.get(cid);
+      if (set && msg.run_id) for (const cb of set) { try { cb(msg.run_id, msg.audio || null); } catch { /* ignore */ } }
+      return;
+    }
+  }
+
+  /** 收到一段 PCM：只有属于当前聚焦对话才排程播放，否则丢弃。 */
+  _enqueuePcm(arrayBuffer) {
+    if (this.state === 'closed' || !this._audioCtx) return;
+    // 聚焦过滤：非聚焦对话的音频不出声（后端仍投递以点亮 audio_saved，但这里静音）
+    if (!this._currentConv || this._currentConv !== this._focusedConv) {
+      this._byteCarry = new Uint8Array(0); // 丢弃残留，避免跨对话拼接
+      return;
+    }
+    const incoming = new Uint8Array(arrayBuffer);
+    const merged = new Uint8Array(this._byteCarry.length + incoming.length);
+    merged.set(this._byteCarry, 0);
+    merged.set(incoming, this._byteCarry.length);
+    const usable = merged.length - (merged.length % 2);
+    this._byteCarry = merged.slice(usable);
+    if (usable <= 0) return;
+
+    const int16 = new Int16Array(merged.buffer, 0, usable / 2);
+    const float32 = new Float32Array(int16.length);
+    for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 0x8000;
+
+    const ctx = this._audioCtx;
+    const buffer = ctx.createBuffer(1, float32.length, this._sampleRate);
+    buffer.getChannelData(0).set(float32);
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    src.connect(ctx.destination);
+    const now = ctx.currentTime;
+    if (this._playhead < now + 0.05) this._playhead = now + 0.05;
+    const startAt = this._playhead;
+    this._activeSources.add(src);
+    src.onended = () => { this._activeSources.delete(src); };
+    try { src.start(startAt); } catch { /* ctx 已关 */ }
+    this._playhead = startAt + buffer.duration;
+  }
+
+  _stopActiveSources() {
+    for (const src of this._activeSources) {
+      try { src.onended = null; src.stop(); } catch { /* ignore */ }
+    }
+    this._activeSources.clear();
+    this._byteCarry = new Uint8Array(0);
+    this._playhead = this._audioCtx ? this._audioCtx.currentTime : 0;
+  }
+
+  _teardown() {
+    this._stopActiveSources();
+    this._currentConv = null;
+    this._currentRunId = null;
+    const ctx = this._audioCtx;
+    this._audioCtx = null;
+    if (ctx && ctx.state !== 'closed') ctx.close().catch(() => {});
+    const ws = this._ws;
+    this._ws = null;
+    if (ws) {
+      ws.onopen = null; ws.onmessage = null; ws.onerror = null; ws.onclose = null;
+      try {
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) ws.close();
+      } catch { /* ignore */ }
+    }
+  }
+}
+
+export const globalVoiceAudio = new GlobalVoiceAudio();
