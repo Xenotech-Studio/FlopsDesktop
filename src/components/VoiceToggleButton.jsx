@@ -10,27 +10,42 @@ import "./VoiceToggleButton.css";
  * suppressed：开启但被更高优先级渠道（手机）压制——后端不推音频给 Desktop。此时按钮仍是"开"，
  * 但图标转琥珀色并换 tooltip，让用户知道"当前是手机在播报，Desktop 暂不发声"，而非以为坏了。
  *
+ * connState：音频 WS 的连接态（globalVoiceAudio.state）。开启时若正在连（connecting）按钮脉冲闪烁；
+ * 意外断开退避重连中（disconnected）按钮转红，提示"语音服务暂不可用"。仅开启态展示，关闭态无意义。
+ *
  * @param {object} props
  * @param {boolean} props.enabled — 当前是否开启
  * @param {boolean} [props.suppressed] — 开启但被手机压制（暂不出声）
+ * @param {'idle'|'connecting'|'open'|'disconnected'} [props.connState] — 音频 WS 连接态
  * @param {() => void} props.onToggle — 点击切换
  */
-export default function VoiceToggleButton({ enabled, suppressed = false, onToggle }) {
-  const isSuppressed = enabled && suppressed;
+export default function VoiceToggleButton({ enabled, suppressed = false, connState = 'idle', onToggle }) {
+  const isDisconnected = enabled && connState === "disconnected";
+  const isConnecting = enabled && connState === "connecting";
+  // 断连 / 连接中优先于压制：没连上就谈不上被压制。
+  const isSuppressed = enabled && suppressed && !isDisconnected && !isConnecting;
   const title = !enabled
     ? "语音播放：关（点击开启）"
-    : isSuppressed
-      ? "手机正在语音播报，Desktop 暂不发声（点击关闭）"
-      : "语音播放：开（点击关闭）";
+    : isDisconnected
+      ? "语音服务暂不可用，正在重连…（点击关闭）"
+      : isConnecting
+        ? "语音服务连接中…（点击关闭）"
+        : isSuppressed
+          ? "手机正在语音播报，Desktop 暂不发声（点击关闭）"
+          : "语音播放：开（点击关闭）";
   const ariaLabel = !enabled
     ? "语音播放已关闭，点击开启"
-    : isSuppressed
-      ? "语音播放已开启，但手机正在播报，Desktop 暂不发声，点击关闭"
-      : "语音播放已开启，点击关闭";
+    : isDisconnected
+      ? "语音播放已开启，但语音服务暂不可用，正在重连，点击关闭"
+      : isConnecting
+        ? "语音播放已开启，正在连接语音服务，点击关闭"
+        : isSuppressed
+          ? "语音播放已开启，但手机正在播报，Desktop 暂不发声，点击关闭"
+          : "语音播放已开启，点击关闭";
   return (
     <button
       type="button"
-      className={`voice-toggle-btn${enabled ? "" : " is-off"}${isSuppressed ? " is-suppressed" : ""}`}
+      className={`voice-toggle-btn${enabled ? "" : " is-off"}${isSuppressed ? " is-suppressed" : ""}${isConnecting ? " is-connecting" : ""}${isDisconnected ? " is-disconnected" : ""}`}
       onClick={onToggle}
       aria-pressed={enabled}
       aria-label={ariaLabel}

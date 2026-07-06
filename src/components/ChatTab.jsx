@@ -150,6 +150,13 @@ export default function ChatTab({
     return globalVoiceAudio.onStatusChange(({ suppressed }) => setVoiceSuppressed(suppressed));
   }, []);
 
+  /* 音频 WS 连接态：connecting=正在连（按钮脉冲）、disconnected=意外断开退避重连中（按钮转红）。
+     globalVoiceAudio 断线自动退避重连，这里订阅其 state 变化驱动按钮外观。 */
+  const [voiceConnState, setVoiceConnState] = useState("idle");
+  useEffect(() => {
+    return globalVoiceAudio.onStateChange(setVoiceConnState);
+  }, []);
+
   /* 侧边栏回调用 useCallback 稳定引用：否则每次 ChatTab 重渲染（如流式 token）都会
      生成新函数，使 memo 化的 ConversationSidebar 失效、连带其所有行重渲染。 */
   const handleSidebarRename = useCallback((id) => {
@@ -659,6 +666,7 @@ export default function ChatTab({
             <VoiceToggleButton
               enabled={ttsAutoplay}
               suppressed={ttsAutoplay && voiceSuppressed}
+              connState={ttsAutoplay ? voiceConnState : "idle"}
               onToggle={onToggleTtsAutoplay}
             />
           ) : null}

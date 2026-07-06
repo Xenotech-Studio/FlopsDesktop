@@ -310,6 +310,23 @@ html[data-theme="dark"] .voice-toggle-btn.is-suppressed:hover:not(:disabled) {
   background: rgba(180, 83, 9, 0.34);
 }
 
+/* 连接中暗色：脉冲同浅色（animation 复用），仅图标色调暗琥珀 */
+html[data-theme="dark"] .voice-toggle-btn.is-connecting {
+  color: #fbbf24;
+}
+
+/* 断连态暗色：红图标 + 暗红底 + 红内框 */
+html[data-theme="dark"] .voice-toggle-btn.is-disconnected {
+  color: #f87171;
+  background: rgba(220, 38, 38, 0.22);
+  box-shadow: inset 0 0 0 1px rgba(248, 113, 113, 0.5);
+}
+
+html[data-theme="dark"] .voice-toggle-btn.is-disconnected:hover:not(:disabled) {
+  color: #fca5a5;
+  background: rgba(220, 38, 38, 0.34);
+}
+
 html[data-theme="dark"] .conversation-tab-context-menu,
 html[data-theme="dark"] .tool-card-context-menu {
   background: var(--dt-raised);

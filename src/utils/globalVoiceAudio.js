@@ -19,9 +19,17 @@
  * 与 voiceSynthesis.js 的 PCM 无缝排程逻辑一致；差别是多路复用 + 聚焦过滤 + register/interest 上行。
  */
 
+// WS 断线后自动重连的退避梯度（毫秒）；超过末项后固定用末项，直到连上或主动关闭。
+const _RECONNECT_DELAYS = [1000, 2000, 5000];
+
 class GlobalVoiceAudio {
   constructor() {
-    this.state = 'idle'; // idle | connecting | open | closed
+    // idle=未开/主动关；connecting=正在连；open=已连；disconnected=意外断开、退避重连中。
+    this.state = 'idle';
+    this._stateCbs = new Set();   // Set<cb(state)>
+    this._wantConnected = false;  // 是否「应当保持连接」（connect 置真 / disconnect 置假）→ 决定要不要重连
+    this._reconnectTimer = null;
+    this._reconnectAttempt = 0;   // 退避梯度下标；连上（收到 ready）后归零
     this.token = '';
     this.serverBaseUrl = '';
     this._ws = null;
@@ -55,35 +63,80 @@ class GlobalVoiceAudio {
     this._statusCbs = new Set(); // Set<cb({suppressed, suppressedBy})>
   }
 
-  /** 幂等连接。须在用户手势内首次调用（AudioContext）。token/serverBaseUrl 变化会重连。 */
+  /** 幂等连接。须在用户手势内首次调用（AudioContext）。token/serverBaseUrl 变化会重连。
+   *  外部每次调用都重置重连退避（视作用户明确想连）。 */
   connect({ token, serverBaseUrl } = {}) {
     const t = token || '';
     const base = serverBaseUrl || '';
-    if (this.state !== 'idle' && this.state !== 'closed') {
-      if (t === this.token && base === this.serverBaseUrl) return; // 已连同一目标
-      this._teardown(); // 目标变了：重连
-    }
+    const targetChanged = t !== this.token || base !== this.serverBaseUrl;
     this.token = t;
     this.serverBaseUrl = base;
-    this.state = 'connecting';
-    try {
-      this._audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-      if (this._audioCtx.state === 'suspended') {
-        try { this._audioCtx.resume(); } catch { /* 首帧再试 */ }
+    this._wantConnected = true;
+    this._clearReconnectTimer();
+    this._reconnectAttempt = 0; // 外部 connect：重置退避
+    if (!targetChanged && (this.state === 'connecting' || this.state === 'open')) {
+      return; // 已连 / 正在连同一目标
+    }
+    if (targetChanged) this._teardownSocket(); // 目标变了：拆旧 socket（保留 audioCtx 复用）
+    this._beginConnect();
+  }
+
+  disconnect() {
+    this._wantConnected = false;
+    this._clearReconnectTimer();
+    this._reconnectAttempt = 0;
+    this._teardownSocket();
+    this._closeAudioCtx();
+    this._setState('idle');
+  }
+
+  /** 订阅连接状态变化（idle/connecting/open/disconnected）。立即回调一次当前态；返回取消函数。 */
+  onStateChange(cb) {
+    if (typeof cb !== 'function') return () => {};
+    this._stateCbs.add(cb);
+    try { cb(this.state); } catch { /* ignore */ }
+    return () => { this._stateCbs.delete(cb); };
+  }
+
+  _setState(next) {
+    if (next === this.state) return;
+    this.state = next;
+    for (const cb of this._stateCbs) { try { cb(next); } catch { /* ignore */ } }
+  }
+
+  /** 建 AudioContext（缺则建，重连复用旧的）+ 开 WS。失败纳入退避重连。 */
+  _beginConnect() {
+    this._setState('connecting');
+    if (!this._audioCtx) {
+      try {
+        this._audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      } catch (e) {
+        console.warn('[globalVoiceAudio] AudioContext init failed:', e?.message || e);
+        this._scheduleReconnect();
+        return;
       }
-    } catch (e) {
-      console.warn('[globalVoiceAudio] AudioContext init failed:', e?.message || e);
-      this.state = 'closed';
-      return;
+    }
+    if (this._audioCtx.state === 'suspended') {
+      try { this._audioCtx.resume(); } catch { /* 首帧再试 */ }
     }
     this._openWebSocket();
   }
 
-  disconnect() {
-    if (this.state === 'closed' || this.state === 'idle') { this.state = 'idle'; return; }
-    this.state = 'closed';
-    this._teardown();
-    this.state = 'idle';
+  _clearReconnectTimer() {
+    if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
+  }
+
+  /** 意外断开 → 置 disconnected（UI 显示断连）+ 按退避梯度定时重连。主动关闭（!_wantConnected）不重连。 */
+  _scheduleReconnect() {
+    if (!this._wantConnected) return;
+    this._clearReconnectTimer();
+    this._setState('disconnected');
+    const delay = _RECONNECT_DELAYS[Math.min(this._reconnectAttempt, _RECONNECT_DELAYS.length - 1)];
+    this._reconnectAttempt += 1;
+    this._reconnectTimer = setTimeout(() => {
+      this._reconnectTimer = null;
+      if (this._wantConnected) this._beginConnect();
+    }, delay);
   }
 
   /** 更新兴趣集（openTabIds）。连着就即时上报；重连后 register 里也会带。 */
@@ -218,7 +271,7 @@ class GlobalVoiceAudio {
         url = `${wsProto}//${u.host}${path}?access_token=${encodeURIComponent(this.token)}`;
       } catch {
         console.warn('[globalVoiceAudio] bad serverBaseUrl:', this.serverBaseUrl);
-        this.state = 'closed';
+        this._scheduleReconnect();
         return;
       }
     } else {
@@ -227,7 +280,7 @@ class GlobalVoiceAudio {
     }
     let ws;
     try { ws = new WebSocket(url); }
-    catch (e) { console.warn('[globalVoiceAudio] WS open failed:', e?.message || e); this.state = 'closed'; return; }
+    catch (e) { console.warn('[globalVoiceAudio] WS open failed:', e?.message || e); this._scheduleReconnect(); return; }
     ws.binaryType = 'arraybuffer';
     this._ws = ws;
     ws.onopen = () => {
@@ -235,9 +288,12 @@ class GlobalVoiceAudio {
       this._send({ type: 'register', client: 'desktop', conversation_ids: this._interest });
     };
     ws.onmessage = (ev) => this._onWsMessage(ev);
-    ws.onerror = () => { /* 静默 */ };
+    ws.onerror = () => { /* 静默：真正的收尾在 onclose */ };
     ws.onclose = () => {
-      if (this.state !== 'closed') { this.state = 'closed'; this._teardown(); this.state = 'idle'; }
+      this._ws = null;
+      if (!this._wantConnected) return; // 主动 disconnect：不重连
+      this._teardownSocket();           // 清播放/压制态（ws 已置空，幂等）
+      this._scheduleReconnect();        // 意外断开 → 退避重连
     };
   }
 
@@ -246,7 +302,8 @@ class GlobalVoiceAudio {
     let msg;
     try { msg = JSON.parse(ev.data); } catch { return; }
     if (msg.type === 'ready') {
-      if (this.state === 'connecting') this.state = 'open';
+      this._reconnectAttempt = 0; // 连上：重置退避
+      this._setState('open');
       if (Number(msg.sample_rate) > 0) this._sampleRate = Number(msg.sample_rate);
       return;
     }
@@ -287,7 +344,7 @@ class GlobalVoiceAudio {
 
   /** 收到一段 PCM：只有本 burst 在 speak_start 时被判定为出声（_audible）才排程播放，否则丢弃。 */
   _enqueuePcm(arrayBuffer) {
-    if (this.state === 'closed' || !this._audioCtx) return;
+    if (!this._audioCtx) return;
     // 出声过滤：非出声 burst（背景 tab 起的 / 被压制）的音频不排程（后端仍投递以点亮 audio_saved）。
     if (!this._audible) {
       this._byteCarry = new Uint8Array(0); // 丢弃残留，避免跨 burst 拼接
@@ -333,7 +390,8 @@ class GlobalVoiceAudio {
     this._playhead = this._audioCtx ? this._audioCtx.currentTime : 0;
   }
 
-  _teardown() {
+  /** 拆 socket + 清播放/压制态，但保留 audioCtx 供重连复用（意外断开 / 换目标都走这里）。 */
+  _teardownSocket() {
     this._stopActiveSources();
     this._audible = false;
     this._burstEnded = false;
@@ -342,9 +400,6 @@ class GlobalVoiceAudio {
     this._currentRunId = null;
     // 断连后压制状态未知：回落为"未压制"（重连后后端会重发 channel_status 校正）。
     this._setSuppressed(false, '');
-    const ctx = this._audioCtx;
-    this._audioCtx = null;
-    if (ctx && ctx.state !== 'closed') ctx.close().catch(() => {});
     const ws = this._ws;
     this._ws = null;
     if (ws) {
@@ -353,6 +408,13 @@ class GlobalVoiceAudio {
         if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) ws.close();
       } catch { /* ignore */ }
     }
+  }
+
+  /** 关 AudioContext（仅主动 disconnect 时；重连不关，复用）。 */
+  _closeAudioCtx() {
+    const ctx = this._audioCtx;
+    this._audioCtx = null;
+    if (ctx && ctx.state !== 'closed') ctx.close().catch(() => {});
   }
 }
 

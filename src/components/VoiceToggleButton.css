@@ -41,3 +41,31 @@
   color: #92400e;
   background: #fde68a;
 }
+
+/* 连接中：图标脉冲闪烁，提示正在连语音服务 */
+.voice-toggle-btn.is-connecting {
+  color: #b45309;
+  animation: voice-toggle-pulse 1s ease-in-out infinite;
+}
+
+@keyframes voice-toggle-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+/* 断连态（意外断开、退避重连中）：红字 + 淡红底 + 红内框，提示"语音服务暂不可用" */
+.voice-toggle-btn.is-disconnected {
+  color: #dc2626;
+  background: #fee2e2;
+  box-shadow: inset 0 0 0 1px #fca5a5;
+}
+
+.voice-toggle-btn.is-disconnected:hover:not(:disabled) {
+  color: #b91c1c;
+  background: #fecaca;
+}
