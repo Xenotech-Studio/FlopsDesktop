@@ -3247,6 +3247,7 @@ function ChatConversationPanel({
           {
             role: "assistant",
             content: (session.getFinalText() && session.getFinalText().trim()) || "(empty response)",
+            run_id: session.getRunId?.() || serverActiveChatV2RunIdRef.current || null,
             blocks: mergeDocumentBlocks(session.getLocalAssistantBlocks()),
           },
         ]);
@@ -3430,6 +3431,7 @@ function ChatConversationPanel({
           {
             role: "assistant",
             content: (session.getFinalText() && session.getFinalText().trim()) || "(empty response)",
+            run_id: session.getRunId?.() || serverActiveChatV2RunIdRef.current || null,
             blocks: mergeDocumentBlocks(session.getLocalAssistantBlocks()),
           },
         ]);
@@ -3565,6 +3567,7 @@ function ChatConversationPanel({
           {
             role: "assistant",
             content: (session.getFinalText() && session.getFinalText().trim()) || "(empty response)",
+            run_id: session.getRunId?.() || serverActiveChatV2RunIdRef.current || null,
             blocks: mergeDocumentBlocks(session.getLocalAssistantBlocks()),
           },
         ]);

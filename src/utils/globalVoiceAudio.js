@@ -173,11 +173,16 @@ class GlobalVoiceAudio {
       return;
     }
     // 发帧后立刻挡后续 PCM + 清 AudioContext 排程 backlog → 即时消音。
-    // 但 **不** 落 _playing（不调 _haltPlayback）——落态由后端 abort 触发的 speak_end
-    // 自然驱动。这段时间 _playing 保持 true，liveStreaming 不塌，按钮仍显示 ⏹，
-    // 给 audio_saved 留出到达窗口（segments 先被填上，speak_end 后落态 → 按钮平滑翻成 ▶）。
+    // 若 speak_end 已经到了（尾音播放中被打断）：后端不会再发新的 speak_end，
+    // 且 onended 已被 _stopActiveSources() 干掉 → 唯一落态路径没了，必须立刻落。
+    // 若 speak_end 还没到（流式中途打断）：落态等后端 abort 触发的 speak_end 自然驱动，
+    // 给 audio_saved 留出到达窗口（segments 先被填上，speak_end 后平滑翻 ▶）。
     this._audible = false;
     this._stopActiveSources();
+    if (this._burstEnded) {
+      this._haltPlayback();
+      return;
+    }
     if (this._stopFallbackTimer) clearTimeout(this._stopFallbackTimer);
     this._stopFallbackTimer = setTimeout(() => {
       this._stopFallbackTimer = null;
