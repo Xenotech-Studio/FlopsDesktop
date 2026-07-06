@@ -46,6 +46,7 @@ class GlobalVoiceAudio {
     this._playingConv = '';
     this._playingRun = null;
     this._playbackCbs = new Set(); // Set<cb({playing, conversationId, runId})>
+    this._stopFallbackTimer = null; // stop() 后等后端 speak_end 落态的兜底定时器
 
     // 压制状态：后端 channel_status 控制帧告知本端是否为获胜渠道。Mobile 在场时 Desktop 被压制
     // （连着但收不到音频），此时开关按钮该显示"被手机压制"。
@@ -104,9 +105,30 @@ class GlobalVoiceAudio {
     this._haltPlayback();
   }
 
-  /** 打断当前实时流式朗读（回放按钮点「停止」时调）：等同 stopPlayback，语义化命名。 */
+  /** 打断当前实时流式朗读（回放按钮点「停止」时调）。
+   *  纯服务端闭环：只发 stop_playback 控制帧触发后端 abort。
+   *  后端 abort 后补发 speak_end → 前端据此消音+落态（server-driven，不走本地消音）。
+   *  WS 不可用才本地兜底。 */
   stop() {
-    this._haltPlayback();
+    const convId = this._playingConv || String(this._currentConv || '');
+    const sent = this._send({ type: 'stop_playback', conversation_id: convId });
+    if (!sent) {
+      // WS 不可用：纯本地兜底
+      this._audible = false;
+      this._stopActiveSources();
+      this._haltPlayback();
+      return;
+    }
+    // 发帧后只挡后续 PCM（abort 前在途帧不再出声），不主动停音源——
+    // 消音和落态全由后端 abort 触发的 speak_end 驱动。
+    this._audible = false;
+    // 兜底：后端 speak_end 超时不回
+    if (this._stopFallbackTimer) clearTimeout(this._stopFallbackTimer);
+    this._stopFallbackTimer = setTimeout(() => {
+      this._stopFallbackTimer = null;
+      this._stopActiveSources();
+      this._haltPlayback();
+    }, 3000);
   }
 
   /** 停当前音源 + 降下 _audible（否则本 burst 后续 PCM 会重新出声）+ 落 _playing。 */
@@ -130,6 +152,11 @@ class GlobalVoiceAudio {
   }
 
   _setPlaying(playing) {
+    // 播放态落 false（无论后端 speak_end 还是本地兜底触发）→ 清掉 stop 的兜底定时器。
+    if (!playing && this._stopFallbackTimer) {
+      clearTimeout(this._stopFallbackTimer);
+      this._stopFallbackTimer = null;
+    }
     const conv = playing ? String(this._currentConv || '') : '';
     const run = playing ? this._currentRunId : null;
     if (playing === this._playing && conv === this._playingConv && run === this._playingRun) return;
@@ -176,8 +203,9 @@ class GlobalVoiceAudio {
   _send(obj) {
     const ws = this._ws;
     if (ws && ws.readyState === WebSocket.OPEN) {
-      try { ws.send(JSON.stringify(obj)); } catch { /* ignore */ }
+      try { ws.send(JSON.stringify(obj)); return true; } catch { /* ignore */ }
     }
+    return false;
   }
 
   _openWebSocket() {
@@ -230,11 +258,12 @@ class GlobalVoiceAudio {
       }
       this._currentConv = String(msg.conversation_id || '');
       this._currentRunId = msg.run_id || null;
-      // 出声判定锁存一次：只在 burst 开始时按当时聚焦对话决定要不要播。之后切 tab 不改。
+      // 出声判定锁存一次：只在 burst 开始时按当时聚焦对话决定 PCM 要不要排程出声。之后切 tab 不改。
       this._audible = Boolean(this._currentConv) && this._currentConv === this._focusedConv;
       this._burstEnded = false;
-      // 出声的 burst → 点亮该 run 的回放按钮；不出声（背景 tab / 被压制）则不亮。
-      this._setPlaying(this._audible);
+      // 「点亮回放按钮」与「是否出声」解耦：只要本端被选为出声渠道在朗读某 run，就点亮该 run 的
+      // 按钮（显示 ⏹/可打断），跟当前聚焦哪个 tab 无关——否则焦点没对上时按钮不显示播放态。
+      this._setPlaying(Boolean(this._currentConv) && Boolean(this._currentRunId));
       return;
     }
     if (msg.type === 'channel_status') {

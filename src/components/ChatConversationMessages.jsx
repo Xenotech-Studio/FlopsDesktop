@@ -185,6 +185,8 @@ function ChatConversationMessagesInner({
               continueAgentDisabled={regenOpts?.continueAgentDisabled}
               audio={regenOpts?.audio}
               audioConversationId={panelId}
+              audioLiveStreaming={regenOpts?.audioLiveStreaming ?? false}
+              onAudioStopLive={regenOpts?.onAudioStopLive}
               usageHint={usageHint || undefined}
               usageHoverTitle={usageHoverTitle || undefined}
               compressHint={compressHint || undefined}

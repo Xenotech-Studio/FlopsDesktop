@@ -517,6 +517,12 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                             !hideStreamToolbar && !msgHasAwaitingTool && !hasFollowingAssistantSameTurn
                               ? msg.metadata?.audio
                               : undefined,
+                          // 实时流式朗读本条 → 按钮显示 ⏹ / 点击打断（与上面 audio 同口径挂末段文本工具栏）。
+                          audioLiveStreaming:
+                            !hideStreamToolbar && !msgHasAwaitingTool && !hasFollowingAssistantSameTurn
+                              ? audioLiveStreaming
+                              : false,
+                          onAudioStopLive: handleStopLiveVoice,
                         }
                       : null;
                   const usageHintForBlock =
