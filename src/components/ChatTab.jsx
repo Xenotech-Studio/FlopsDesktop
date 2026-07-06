@@ -143,6 +143,13 @@ export default function ChatTab({
   }, [conversationId]);
   const [branchForking, setBranchForking] = useState(false);
 
+  /* 语音开关是否被手机压制：Desktop 连着 /api/ws/audio/global 但 Mobile 在场时后端不推音频，
+     globalVoiceAudio 收到 channel_status 控制帧后经此订阅通知 UI，按钮显示"被手机压制"。 */
+  const [voiceSuppressed, setVoiceSuppressed] = useState(false);
+  useEffect(() => {
+    return globalVoiceAudio.onStatusChange(({ suppressed }) => setVoiceSuppressed(suppressed));
+  }, []);
+
   /* 侧边栏回调用 useCallback 稳定引用：否则每次 ChatTab 重渲染（如流式 token）都会
      生成新函数，使 memo 化的 ConversationSidebar 失效、连带其所有行重渲染。 */
   const handleSidebarRename = useCallback((id) => {
@@ -649,7 +656,11 @@ export default function ChatTab({
         ) : null}
         <div className="conversation-bar-actions">
           {activeConversation ? (
-            <VoiceToggleButton enabled={ttsAutoplay} onToggle={onToggleTtsAutoplay} />
+            <VoiceToggleButton
+              enabled={ttsAutoplay}
+              suppressed={ttsAutoplay && voiceSuppressed}
+              onToggle={onToggleTtsAutoplay}
+            />
           ) : null}
           {activeConversation ? (
             <ConversationHeaderMenu

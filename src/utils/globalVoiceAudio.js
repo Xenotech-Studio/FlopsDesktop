@@ -36,6 +36,12 @@ class GlobalVoiceAudio {
     this._currentConv = null;   // 最近 speak_start 的对话（PCM 归属）
     this._currentRunId = null;
     this._audioSavedCbs = new Map(); // conversationId -> Set<cb(runId, audio)>
+
+    // 压制状态：后端 channel_status 控制帧告知本端是否为获胜渠道。Mobile 在场时 Desktop 被压制
+    // （连着但收不到音频），此时开关按钮该显示"被手机压制"。
+    this._suppressed = false;
+    this._suppressedBy = '';    // 'mobile_broadcast' | 'mobile_single' | ''
+    this._statusCbs = new Set(); // Set<cb({suppressed, suppressedBy})>
   }
 
   /** 幂等连接。须在用户手势内首次调用（AudioContext）。token/serverBaseUrl 变化会重连。 */
@@ -86,6 +92,24 @@ class GlobalVoiceAudio {
   /** 静音当前正在播放的音频，但保持 WS 订阅（后续 run 仍会播）。用户主动发新消息 / 点停止时调。 */
   stopPlayback() {
     this._stopActiveSources();
+  }
+
+  /** 订阅压制状态变化（后端 channel_status）。立即用当前状态回调一次；返回取消函数。 */
+  onStatusChange(cb) {
+    if (typeof cb !== 'function') return () => {};
+    this._statusCbs.add(cb);
+    try { cb({ suppressed: this._suppressed, suppressedBy: this._suppressedBy }); } catch { /* ignore */ }
+    return () => { this._statusCbs.delete(cb); };
+  }
+
+  _setSuppressed(suppressed, suppressedBy) {
+    const by = suppressed ? (suppressedBy || '') : '';
+    if (suppressed === this._suppressed && by === this._suppressedBy) return;
+    this._suppressed = suppressed;
+    this._suppressedBy = by;
+    for (const cb of this._statusCbs) {
+      try { cb({ suppressed: this._suppressed, suppressedBy: this._suppressedBy }); } catch { /* ignore */ }
+    }
   }
 
   /** panel 注册自己的 audio_saved 处理（按对话路由）；返回取消函数。 */
@@ -162,6 +186,11 @@ class GlobalVoiceAudio {
       this._currentRunId = msg.run_id || null;
       return;
     }
+    if (msg.type === 'channel_status') {
+      // 后端优先级裁决结果：active=false 表示本端被更高优先级渠道（手机）压制，暂不出声。
+      this._setSuppressed(msg.active === false, msg.suppressed_by);
+      return;
+    }
     if (msg.type === 'speak_end') return; // 让尾音自然播完
     if (msg.type === 'audio_saved') {
       const cid = String(msg.conversation_id || '');
@@ -219,6 +248,8 @@ class GlobalVoiceAudio {
     this._stopActiveSources();
     this._currentConv = null;
     this._currentRunId = null;
+    // 断连后压制状态未知：回落为"未压制"（重连后后端会重发 channel_status 校正）。
+    this._setSuppressed(false, '');
     const ctx = this._audioCtx;
     this._audioCtx = null;
     if (ctx && ctx.state !== 'closed') ctx.close().catch(() => {});

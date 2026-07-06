@@ -30,3 +30,14 @@
 .voice-toggle-btn.is-off {
   color: #a3a3a3;
 }
+
+/* 被手机压制态（开着但后端不推音频给 Desktop）：喇叭转琥珀色 + 淡琥珀底，提示"当前手机在播报" */
+.voice-toggle-btn.is-suppressed {
+  color: #b45309;
+  background: #fef3c7;
+}
+
+.voice-toggle-btn.is-suppressed:hover:not(:disabled) {
+  color: #92400e;
+  background: #fde68a;
+}

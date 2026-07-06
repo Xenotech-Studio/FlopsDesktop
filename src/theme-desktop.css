@@ -299,6 +299,17 @@ html[data-theme="dark"] .voice-toggle-btn.is-off {
   color: var(--dt-text-faint, var(--dt-text-dim));
 }
 
+/* 被手机压制态暗色：琥珀图标 + 暗琥珀底，暗色下仍醒目但不刺眼 */
+html[data-theme="dark"] .voice-toggle-btn.is-suppressed {
+  color: #fbbf24;
+  background: rgba(180, 83, 9, 0.22);
+}
+
+html[data-theme="dark"] .voice-toggle-btn.is-suppressed:hover:not(:disabled) {
+  color: #fcd34d;
+  background: rgba(180, 83, 9, 0.34);
+}
+
 html[data-theme="dark"] .conversation-tab-context-menu,
 html[data-theme="dark"] .tool-card-context-menu {
   background: var(--dt-raised);
