@@ -32,10 +32,20 @@ class GlobalVoiceAudio {
     this._activeSources = new Set();
 
     this._interest = [];        // openTabIds（上报后端要订阅的对话集）
-    this._focusedConv = '';     // 只播这个对话的 PCM
+    this._focusedConv = '';     // speak_start 时用它判定本 burst 是否出声（锁存进 _audible）
     this._currentConv = null;   // 最近 speak_start 的对话（PCM 归属）
     this._currentRunId = null;
+    // 出声锁存：在 speak_start 时判定一次「本 burst 是否属于当时聚焦的对话」，之后一路播到
+    // speak_end，中途切 tab（改 _focusedConv）不再影响——这样切走不打断已在播的语音。
+    this._audible = false;
+    this._burstEnded = false;   // 本 burst 已收到 speak_end（无更多 PCM），供尾音放完后落 _playing
     this._audioSavedCbs = new Map(); // conversationId -> Set<cb(runId, audio)>
+
+    // 播放态（供回放按钮联动）：实时流式朗读某 run 时，那条消息的 MessageAudioButton 显示为播放中。
+    this._playing = false;
+    this._playingConv = '';
+    this._playingRun = null;
+    this._playbackCbs = new Set(); // Set<cb({playing, conversationId, runId})>
 
     // 压制状态：后端 channel_status 控制帧告知本端是否为获胜渠道。Mobile 在场时 Desktop 被压制
     // （连着但收不到音频），此时开关按钮该显示"被手机压制"。
@@ -81,17 +91,53 @@ class GlobalVoiceAudio {
     this._send({ type: 'interest', conversation_ids: this._interest });
   }
 
-  /** 设置当前聚焦对话：只有它的 PCM 会真正出声。切走即停当前音源。 */
+  /** 设置当前聚焦对话。仅影响「下一个 speak_start 是否出声」的判定；不打断已在播的 burst
+   *  —— 切 tab 时旧对话的语音在后台自然播完（出声与否已在 speak_start 锁存进 _audible）。 */
   setFocusedConversation(conversationId) {
     const next = String(conversationId || '');
     if (next === this._focusedConv) return;
     this._focusedConv = next;
-    this._stopActiveSources(); // 切聚焦：停掉正在放的（可能属于旧聚焦对话）
   }
 
   /** 静音当前正在播放的音频，但保持 WS 订阅（后续 run 仍会播）。用户主动发新消息 / 点停止时调。 */
   stopPlayback() {
+    this._haltPlayback();
+  }
+
+  /** 打断当前实时流式朗读（回放按钮点「停止」时调）：等同 stopPlayback，语义化命名。 */
+  stop() {
+    this._haltPlayback();
+  }
+
+  /** 停当前音源 + 降下 _audible（否则本 burst 后续 PCM 会重新出声）+ 落 _playing。 */
+  _haltPlayback() {
+    this._audible = false;
+    this._burstEnded = true;
     this._stopActiveSources();
+    this._setPlaying(false);
+  }
+
+  /** 订阅播放态变化（实时流式朗读到某 conv/run）。立即用当前态回调一次；返回取消函数。 */
+  onPlaybackChange(cb) {
+    if (typeof cb !== 'function') return () => {};
+    this._playbackCbs.add(cb);
+    try { cb(this._playbackSnapshot()); } catch { /* ignore */ }
+    return () => { this._playbackCbs.delete(cb); };
+  }
+
+  _playbackSnapshot() {
+    return { playing: this._playing, conversationId: this._playingConv, runId: this._playingRun };
+  }
+
+  _setPlaying(playing) {
+    const conv = playing ? String(this._currentConv || '') : '';
+    const run = playing ? this._currentRunId : null;
+    if (playing === this._playing && conv === this._playingConv && run === this._playingRun) return;
+    this._playing = playing;
+    this._playingConv = conv;
+    this._playingRun = run;
+    const snap = this._playbackSnapshot();
+    for (const cb of this._playbackCbs) { try { cb(snap); } catch { /* ignore */ } }
   }
 
   /** 订阅压制状态变化（后端 channel_status）。立即用当前状态回调一次；返回取消函数。 */
@@ -184,6 +230,11 @@ class GlobalVoiceAudio {
       }
       this._currentConv = String(msg.conversation_id || '');
       this._currentRunId = msg.run_id || null;
+      // 出声判定锁存一次：只在 burst 开始时按当时聚焦对话决定要不要播。之后切 tab 不改。
+      this._audible = Boolean(this._currentConv) && this._currentConv === this._focusedConv;
+      this._burstEnded = false;
+      // 出声的 burst → 点亮该 run 的回放按钮；不出声（背景 tab / 被压制）则不亮。
+      this._setPlaying(this._audible);
       return;
     }
     if (msg.type === 'channel_status') {
@@ -191,7 +242,12 @@ class GlobalVoiceAudio {
       this._setSuppressed(msg.active === false, msg.suppressed_by);
       return;
     }
-    if (msg.type === 'speak_end') return; // 让尾音自然播完
+    if (msg.type === 'speak_end') {
+      // 让尾音自然播完：无更多 PCM，等最后一个音源 onended 落 _playing；已放空则立刻落。
+      this._burstEnded = true;
+      if (this._activeSources.size === 0) this._setPlaying(false);
+      return;
+    }
     if (msg.type === 'audio_saved') {
       const cid = String(msg.conversation_id || '');
       const set = this._audioSavedCbs.get(cid);
@@ -200,12 +256,12 @@ class GlobalVoiceAudio {
     }
   }
 
-  /** 收到一段 PCM：只有属于当前聚焦对话才排程播放，否则丢弃。 */
+  /** 收到一段 PCM：只有本 burst 在 speak_start 时被判定为出声（_audible）才排程播放，否则丢弃。 */
   _enqueuePcm(arrayBuffer) {
     if (this.state === 'closed' || !this._audioCtx) return;
-    // 聚焦过滤：非聚焦对话的音频不出声（后端仍投递以点亮 audio_saved，但这里静音）
-    if (!this._currentConv || this._currentConv !== this._focusedConv) {
-      this._byteCarry = new Uint8Array(0); // 丢弃残留，避免跨对话拼接
+    // 出声过滤：非出声 burst（背景 tab 起的 / 被压制）的音频不排程（后端仍投递以点亮 audio_saved）。
+    if (!this._audible) {
+      this._byteCarry = new Uint8Array(0); // 丢弃残留，避免跨 burst 拼接
       return;
     }
     const incoming = new Uint8Array(arrayBuffer);
@@ -230,7 +286,11 @@ class GlobalVoiceAudio {
     if (this._playhead < now + 0.05) this._playhead = now + 0.05;
     const startAt = this._playhead;
     this._activeSources.add(src);
-    src.onended = () => { this._activeSources.delete(src); };
+    src.onended = () => {
+      this._activeSources.delete(src);
+      // 尾音放完（speak_end 已到且音源全空）→ 落播放态，回放按钮从 ⏹ 变回 ▶。
+      if (this._burstEnded && this._activeSources.size === 0) this._setPlaying(false);
+    };
     try { src.start(startAt); } catch { /* ctx 已关 */ }
     this._playhead = startAt + buffer.duration;
   }
@@ -246,6 +306,9 @@ class GlobalVoiceAudio {
 
   _teardown() {
     this._stopActiveSources();
+    this._audible = false;
+    this._burstEnded = false;
+    this._setPlaying(false); // 断连：回放按钮回落 ▶
     this._currentConv = null;
     this._currentRunId = null;
     // 断连后压制状态未知：回落为"未压制"（重连后后端会重发 channel_status 校正）。

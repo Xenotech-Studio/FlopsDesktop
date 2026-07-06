@@ -1,8 +1,9 @@
-import { Fragment, useMemo, forwardRef, useImperativeHandle } from 'react';
+import { Fragment, useMemo, useState, useEffect, useCallback, forwardRef, useImperativeHandle } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { defaultRangeExtractor } from '@tanstack/virtual-core';
 import { MarkdownContent, ContextCompressDivider, UserMessageBubbleRow } from '../flops-chat-ui';
 import { formatUsageHoverDetail, formatUsageTiny } from '../utils/formatUsage.js';
+import { globalVoiceAudio } from '../utils/globalVoiceAudio.js';
 import TaskEventCard from './TaskEventCard.jsx';
 
 /**
@@ -117,6 +118,12 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   },
   ref,
 ) {
+  // 全局语音的实时播放态：正在流式朗读哪个 conv 的哪个 run。用于给对应 assistant 消息的
+  // 回放按钮点亮为「播放中」（见 globalVoiceAudio.onPlaybackChange）。
+  const [voicePlayback, setVoicePlayback] = useState({ playing: false, conversationId: '', runId: null });
+  useEffect(() => globalVoiceAudio.onPlaybackChange(setVoicePlayback), []);
+  const handleStopLiveVoice = useCallback(() => globalVoiceAudio.stop(), []);
+
   // 只数非 isMeta 的 user：跟 server 的 after_user_index 解释口径对齐
   // （server 算 after_user_index 时跳 isMeta；前端要是把 @引用 / 附件等 isMeta
   //  也算进去，发出去的 K 会偏移，可能丢中间消息）。
@@ -406,6 +413,13 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
     const msg = messages[idx];
     if (!msg || msg.role !== 'assistant') return null;
     const isLastAssistantInThread = idx === lastAssistantMessageIndex;
+    // 全局语音正在实时朗读本条消息（conv + run 双匹配）→ 回放按钮显示为播放中、点击可打断。
+    const audioLiveStreaming =
+      voicePlayback.playing &&
+      voicePlayback.runId != null &&
+      msg.run_id != null &&
+      String(voicePlayback.conversationId) === String(conversationId) &&
+      String(voicePlayback.runId) === String(msg.run_id);
     // 这条 assistant 含「交互点」工具卡（挂起等确认 / 提问卡）时，它不是「回复结束」那条——
     // 不显示回复结束才该有的操作栏（复制 / 重新回复 / 继续 / 用量）。与 Web 口径一致。
     const msgHasAwaitingTool =
@@ -659,6 +673,8 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                   continueAgentDisabled={regenDisabled}
                   audio={!hideStreamToolbar ? msg.metadata?.audio : undefined}
                   audioConversationId={conversationId}
+                  audioLiveStreaming={!hideStreamToolbar && audioLiveStreaming}
+                  onAudioStopLive={handleStopLiveVoice}
                   usageHint={isLastAssistantInThread && !hideStreamToolbar ? segmentTiny || undefined : undefined}
                   usageHoverTitle={
                     isLastAssistantInThread && !hideStreamToolbar ? segmentUsageHoverBase || undefined : undefined
