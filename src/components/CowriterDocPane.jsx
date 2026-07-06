@@ -237,6 +237,12 @@ function CowriterConnectedDocSession({
           setPaperMeta({ ...meta });
           setAnchorSubdocs(normalizeSubdocRefs(meta));
           setDocKind('paper');
+        } else if (t === 'flowbase') {
+          setRichDocTreeTitle(null);
+          setPaperMeta(null);
+          setPaperPdfUrl('');
+          setAnchorSubdocs([]);
+          setDocKind('flowbase');
         } else if (t === 'document') {
           const nm = item?.name;
           setRichDocTreeTitle(nm != null && String(nm).trim() ? String(nm).trim() : null);
@@ -917,6 +923,22 @@ function CowriterConnectedDocSession({
             flowdocSubdocMenuOpenId={subdocTabMenuOpenId}
             flowdocSetSubdocMenuId={setSubdocTabMenuOpenId}
           />
+        </div>
+      );
+    } else if (docKind === 'flowbase') {
+      const fbUrl = FLOWDOC_WEB_ORIGIN && id ? `${FLOWDOC_WEB_ORIGIN}/${id}` : '';
+      body = (
+        <div className="cowriter-doc-pane-body cowriter-doc-pane-body--rich cowriter-doc-session-body" style={{ display: 'flex', flexDirection: 'column' }}>
+          {fbUrl ? (
+            <iframe
+              src={fbUrl}
+              title="多维表格"
+              style={{ width: '100%', flex: 1, border: 'none' }}
+              sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+            />
+          ) : (
+            <div className="cowriter-doc-pane-placeholder"><p>无法加载多维表格</p></div>
+          )}
         </div>
       );
     } else if (docKind === 'rich') {
