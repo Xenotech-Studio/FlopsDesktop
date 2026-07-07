@@ -26,6 +26,7 @@ import { formatAgentDisplayLabel } from "./utils/agentDisplay.js";
 import { setFlowdocRemoteBase } from "./apis/file_to_url.js";
 import loginErrorMessage from "./utils/loginErrorMessage.js";
 import { installClientCompat, setDesktopApiContext } from "./lib/clientCompat.js";
+import { installDownloadInterceptor } from "./lib/installDownloadInterceptor.js";
 import { buildAuthHeaders } from "./flowtaskCoreInit.js";
 
 // 客户端最低支持版本网关：所有 fetch 自带 X-Client-Platform=desktop / Version，命中 426 弹强制升级遮罩
@@ -2741,5 +2742,7 @@ if (floatBallRoute === "ball") {
 } else if (floatBallRoute === "quick") {
   root.render(<FloatBallQuickChatOverlay />);
 } else {
+  // Desktop 安全网：把残余的 `<a download>` 下载改走主进程（原生保存 + 关窗不中断）。
+  installDownloadInterceptor();
   root.render(<App />);
 }

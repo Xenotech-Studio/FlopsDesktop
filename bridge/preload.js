@@ -153,6 +153,21 @@ contextBridge.exposeInMainWorld("flopsCore", {
   quitAndInstall: () => ipcRenderer.invoke("app:quitAndInstall"),
   getVersionHistory: () => ipcRenderer.invoke("app:getVersionHistory"),
   downloadVersion: (payload) => ipcRenderer.invoke("app:downloadVersion", payload),
+  /**
+   * 对话内文件下载：原生保存对话框 + 主进程流式下载，进度经 onProgress 广播。
+   * 下载不绑定窗口生命周期（主窗关了仍继续）。见 main/downloadManager.js。
+   */
+  fileDownload: {
+    start: (payload) => ipcRenderer.invoke("file-download:start", payload),
+    getState: (payload) => ipcRenderer.invoke("file-download:get-state", payload),
+    showInFolder: (payload) => ipcRenderer.invoke("file-download:show-in-folder", payload),
+    cancel: (payload) => ipcRenderer.invoke("file-download:cancel", payload),
+    onProgress: (cb) => {
+      const handler = (_e, data) => cb(data);
+      ipcRenderer.on("file-download:progress", handler);
+      return () => ipcRenderer.removeListener("file-download:progress", handler);
+    },
+  },
   onVersionDownloadProgress: (cb) => {
     const handler = (_e, data) => cb(data);
     ipcRenderer.on("app:version-download-progress", handler);

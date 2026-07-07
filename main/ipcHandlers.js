@@ -2,8 +2,9 @@ const fs = require("fs");
 const http = require("http");
 const https = require("https");
 const path = require("path");
-const { screen } = require("electron");
+const { screen, dialog, BrowserWindow } = require("electron");
 const quickOpenGlobal = require("./quickOpenGlobalShortcut");
+const { createDownloadManager } = require("./downloadManager");
 
 function registerIpcHandlers(opts) {
   const {
@@ -803,6 +804,22 @@ function registerIpcHandlers(opts) {
       doRequest(downloadUrl, 0);
     });
   });
+
+  /**
+   * 文件下载管理器（对话内文件卡片用）。下载在主进程跑、不绑定 BrowserWindow 生命周期，
+   * 进度经 file-download:progress 广播给所有窗口。详见 main/downloadManager.js。
+   */
+  const downloadManager = createDownloadManager({
+    app,
+    dialog,
+    shell,
+    getMainWindow,
+    BrowserWindow,
+  });
+  ipcMain.handle("file-download:start", (_event, payload) => downloadManager.start(payload || {}));
+  ipcMain.handle("file-download:get-state", (_event, payload) => downloadManager.getState(payload || {}));
+  ipcMain.handle("file-download:show-in-folder", (_event, payload) => downloadManager.showInFolder(payload || {}));
+  ipcMain.handle("file-download:cancel", (_event, payload) => downloadManager.cancel(payload || {}));
 }
 
 module.exports = { registerIpcHandlers };
