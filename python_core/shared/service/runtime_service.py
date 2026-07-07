@@ -965,12 +965,12 @@ class RuntimeService:
         self._executor_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._executor_thread: Optional[threading.Thread] = None
-        self._cancel_all_event = threading.Event()
         self._active_process_lock = threading.Lock()
         self._active_processes: Dict[str, Any] = {}
         # 正在运行的 subagent 会话：agent_type -> {session_id, ...}（供 find 的 running 过滤）
         self._running_agent_sessions: Dict[str, Set[str]] = {}
-        # 服务端经 WS 下发 cancel_tool(task_id) 时标记，执行循环内 terminate 子进程（与全量 cancel_chat 的 _cancel_all_event 并存）
+        # 取消唯一路径：服务端按 conversation 找出所有在跑的 task，逐个经 WS 下发 cancel_tool(task_id)，
+        # 执行端标记该 task 并在执行循环内 terminate 对应子进程（per-task 隔离，不影响同设备其他对话）。
         self._cancelled_tool_task_ids: Set[str] = set()
         # WSL2 保活：避免 distro 因空闲被 vmIdleTimeout 下电，导致零散命令反复吃 ~3s 冷启动。
         self._wsl_keepalive_thread: Optional[threading.Thread] = None
@@ -996,9 +996,7 @@ class RuntimeService:
                 pass
 
     def _f2u_tool_cancelled(self, task_id: Optional[str]) -> bool:
-        """对话停止（_cancel_all_event）或 WS cancel_tool 时视为取消。"""
-        if self._cancel_all_event.is_set():
-            return True
+        """服务端经 WS 下发 cancel_tool(task_id) 后视为取消（per-task 隔离）。"""
         tid = str(task_id or "").strip()
         return bool(tid) and tid in self._cancelled_tool_task_ids
 
@@ -1938,7 +1936,6 @@ class RuntimeService:
         return {"ok": True, **data}
 
     def send_chat(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        self._cancel_all_event.clear()
         session = self._load_session_or_raise()
         message = normalize_outbound_message(payload)
         conversation_id = scalar_str_from_payload(payload.get("conversation_id"))
@@ -1973,19 +1970,9 @@ class RuntimeService:
         if not conversation_id:
             raise RuntimeErrorResponse(400, "conversation_id is required")
 
-        # Stop local execution asap (all parallel run_tool tasks on this device).
-        self._cancel_all_event.set()
-        with self._active_process_lock:
-            procs = list(self._active_processes.values())
-        for proc in procs:
-            if proc and proc.poll() is None:
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
-        with self._active_process_lock:
-            self._cancelled_tool_task_ids.clear()
-
+        # 精确取消：不再本地全局大锤（会误杀同设备其他对话的并行 run_tool）。
+        # 转由服务端按 conversation 找出该对话所有在跑的 task，逐个经 WS 下发 cancel_tool(task_id)，
+        # 执行端在 cancel_executor_tool_task 里标记并 terminate 对应子进程（per-task 隔离）。
         try:
             cloud_result = self.client_remote.cancel_conversation(
                 base_url=session.server_base_url,
@@ -1996,8 +1983,8 @@ class RuntimeService:
         except RuntimeErrorResponse as exc:
             return {
                 "ok": True,
-                "message": "Local run stopped (cloud cancel endpoint unavailable)",
-                "local_stopped": True,
+                "message": "Cloud cancel endpoint unavailable; cancel may not have propagated",
+                "local_stopped": False,
                 "cloud_cancelled": False,
                 "cloud_error": f"{exc.status_code}: {exc.detail}",
             }
@@ -2459,7 +2446,6 @@ class RuntimeService:
         task_id: Optional[str] = None,
         meta_sender: Optional[Any] = None,
     ) -> Dict[str, Any]:
-        self._cancel_all_event.clear()
         command = str(payload.get("command") or "").strip()
         if not command:
             raise RuntimeErrorResponse(400, "command is required")
@@ -2656,13 +2642,6 @@ class RuntimeService:
 
             while True:
                 if task_id and task_id in self._cancelled_tool_task_ids:
-                    stop_reader.set()
-                    try:
-                        proc.terminate()
-                    except Exception:
-                        pass
-                    raise RuntimeErrorResponse(499, "Command cancelled by user")
-                if self._cancel_all_event.is_set():
                     stop_reader.set()
                     try:
                         proc.terminate()
@@ -4051,13 +4030,6 @@ class RuntimeService:
                     except Exception:
                         pass
                     raise RuntimeErrorResponse(499, "Cursor agent task cancelled by user")
-                if self._cancel_all_event.is_set():
-                    stop_reader.set()
-                    try:
-                        proc.terminate()
-                    except Exception:
-                        pass
-                    raise RuntimeErrorResponse(499, "Cursor agent task cancelled by user")
 
                 now = time.time()
                 if (now - stream_shared["last_chunk_time"]) >= stream_idle_timeout_seconds:
@@ -4331,13 +4303,6 @@ class RuntimeService:
 
             while True:
                 if task_id and task_id in self._cancelled_tool_task_ids:
-                    stop_reader.set()
-                    try:
-                        proc.terminate()
-                    except Exception:
-                        pass
-                    raise RuntimeErrorResponse(499, "Claude agent task cancelled by user")
-                if self._cancel_all_event.is_set():
                     stop_reader.set()
                     try:
                         proc.terminate()
@@ -4987,9 +4952,12 @@ class RuntimeService:
         session = self.store.load()
         if not session:
             raise RuntimeErrorResponse(401, "Not logged in")
-        # 与 send_chat / exec_workspace_command 对齐：每次工具调用前清除可能残留的全局取消标记，
-        # 避免历史取消导致后续 subagent 调用一启动就被判为 cancelled。
-        self._cancel_all_event.clear()
+        # 防御性清理：极端情况下若某个 task_id 复用了历史已被标记取消的 id，
+        # 一启动就 discard，避免新任务一进来就被判为 cancelled（正常路径由 finally 块清理）。
+        tid = str(task_id or "").strip()
+        if tid:
+            with self._active_process_lock:
+                self._cancelled_tool_task_ids.discard(tid)
         device = self._device_info()
         task = {
             "task_id": task_id,
