@@ -553,7 +553,7 @@ export default function ChatTab({
                     {tabStreaming ? (
                       <span className="conversation-tab-stream-spinner" aria-hidden="true" />
                     ) : tabHasTasks ? (
-                      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className="conversation-tab-task-icon">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className="conversation-tab-task-icon">
                         <circle cx="12" cy="12" r="9" />
                         <polyline points="12 7 12 12 15 14" />
                       </svg>
