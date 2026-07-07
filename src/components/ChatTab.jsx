@@ -543,23 +543,26 @@ export default function ChatTab({
                 title={c.title}
               >
                 <span className="conversation-tab-label">{c.title}</span>
-                {tabStreaming ? (
-                  <span className="conversation-tab-stream-slot" aria-hidden="true">
-                    <span className="conversation-tab-stream-spinner" />
-                  </span>
-                ) : tabHasTasks ? (
+                {tabStreaming || tabHasTasks || tabUnread ? (
+                  /* 三种状态（转圈 / 时钟 / 对勾）共用固定宽度状态槽，切换状态不改变布局宽度、消除抖动 */
                   <span
-                    className="conversation-tab-task-icon"
-                    aria-label="后台任务运行中"
-                    title="后台任务运行中"
+                    className="conversation-tab-status"
+                    aria-label={tabStreaming ? "回复生成中" : tabHasTasks ? "后台任务运行中" : "有新回复"}
+                    title={tabStreaming ? "回复生成中" : tabHasTasks ? "后台任务运行中" : "新回复"}
                   >
-                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                      <circle cx="12" cy="12" r="9" />
-                      <polyline points="12 7 12 12 15 14" />
-                    </svg>
+                    {tabStreaming ? (
+                      <span className="conversation-tab-stream-spinner" aria-hidden="true" />
+                    ) : tabHasTasks ? (
+                      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className="conversation-tab-task-icon">
+                        <circle cx="12" cy="12" r="9" />
+                        <polyline points="12 7 12 12 15 14" />
+                      </svg>
+                    ) : (
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className="conversation-tab-unread-check">
+                        <polyline points="20 6 9 17 4 12" />
+                      </svg>
+                    )}
                   </span>
-                ) : tabUnread ? (
-                  <span className="conversation-tab-unread-dot" aria-label="有新回复" title="新回复" />
                 ) : null}
                 <span className="conversation-tab-close" aria-hidden="true">
                   <span
