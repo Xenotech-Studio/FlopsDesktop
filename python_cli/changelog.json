@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.14",
+    "date": "2026-07-07",
+    "changes": [
+      "Executor 后台任务报告 task_started/task_finished 事件给服务端"
+    ]
+  },
+  {
     "version": "0.1.13",
     "date": "2026-07-02",
     "changes": [
