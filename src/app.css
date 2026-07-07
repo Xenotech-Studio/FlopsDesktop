@@ -2564,6 +2564,13 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   justify-content: flex-end;
   flex-shrink: 0;
 }
+/* 关键：status 内容盒仅 18-8=10px 宽，flex 默认 flex-shrink:1 会把大于 10px 的图标压缩回 ~10px
+   （SVG 保持比例，height 一并缩小）——这就是 width/height 从 11→30 都无变化、且没裁切的真因。
+   给图标 flex-shrink:0，其 width/height 才真正生效；justify-end 下超出部分向左溢出、右缘仍与 × 对齐。 */
+.conversation-tab-status > svg,
+.conversation-tab-status > .conversation-tab-stream-spinner {
+  flex-shrink: 0;
+}
 /* status 出流后由 label 预留右侧空位，避免长标题省略号文字滑到图标下方 */
 .conversation-tab.is-streaming .conversation-tab-label,
 .conversation-tab.is-tasks-running .conversation-tab-label,
