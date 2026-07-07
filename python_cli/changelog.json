@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.15",
+    "date": "2026-07-07",
+    "changes": [
+      "修复 subagent (Claude Code) 频繁误报 cancelled by user 的 bug"
+    ]
+  },
+  {
     "version": "0.1.14",
     "date": "2026-07-07",
     "changes": [
