@@ -284,6 +284,11 @@ html[data-theme="dark"] .conv-header-menu-trigger.is-open {
   color: var(--dt-text);
 }
 
+/* 后台任务时钟：暗色模式下默认深蓝太暗，统一浅蓝 */
+html[data-theme="dark"] .conversation-tab-task-icon {
+  color: #93c5fd;
+}
+
 /* 语音开关按钮暗色：与三点触发器对齐（关闭态图标另转更暗以区分开/关） */
 html[data-theme="dark"] .voice-toggle-btn {
   background: var(--dt-muted);

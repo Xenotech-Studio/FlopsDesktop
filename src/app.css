@@ -2605,10 +2605,10 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
 }
 /* 后台任务运行中：agent 未在流式但会话仍有后台任务在跑。低调时钟图标（脉动透明度提示"还在动"）。 */
 .conversation-tab-task-icon {
-  color: #1d4ed8;
+  color: #2563eb;
 }
 .conversation-tab.is-active .conversation-tab-task-icon {
-  color: #1d4ed8;
+  color: #60a5fa;
 }
 /* 关闭区域容器：仅可交互区可点，渐变层不挡事件 */
 .conversation-tab-close {
