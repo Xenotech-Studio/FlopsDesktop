@@ -2608,7 +2608,7 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   color: #2563eb;
 }
 .conversation-tab.is-active .conversation-tab-task-icon {
-  color: #60a5fa;
+  color: #93c5fd;
 }
 /* 关闭区域容器：仅可交互区可点，渐变层不挡事件 */
 .conversation-tab-close {
