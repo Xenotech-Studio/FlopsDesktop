@@ -2551,10 +2551,10 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 16px;
+  width: 14px;
   height: 14px;
   flex-shrink: 0;
-  margin-left: 2px;
+  margin-left: 4px;
 }
 @keyframes conversation-tab-spin {
   to {

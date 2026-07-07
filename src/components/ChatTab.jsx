@@ -558,7 +558,7 @@ export default function ChatTab({
                         <polyline points="12 7 12 12 15 14" />
                       </svg>
                     ) : (
-                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className="conversation-tab-unread-check">
+                      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className="conversation-tab-unread-check">
                         <polyline points="20 6 9 17 4 12" />
                       </svg>
                     )}
