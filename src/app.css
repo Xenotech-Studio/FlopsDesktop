@@ -2575,7 +2575,7 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
 .conversation-tab.is-streaming .conversation-tab-label,
 .conversation-tab.is-tasks-running .conversation-tab-label,
 .conversation-tab.is-unread .conversation-tab-label {
-  padding-right: 11px;
+  padding-right: 13px;
 }
 @keyframes conversation-tab-spin {
   to {

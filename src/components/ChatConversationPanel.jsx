@@ -44,6 +44,9 @@ import {
   effectiveCowriterPaneWidthPx,
   readCowriterDocPaneWidthFromStorage,
   persistCowriterDocPaneWidthPx,
+  readCowriterFlowbasePaneWidthFromStorage,
+  persistCowriterFlowbasePaneWidthPx,
+  defaultCowriterFlowbasePaneWidthPx,
   readCowriterChatContentMaxWidthFromStorage,
   persistCowriterChatContentMaxWidthPx,
   clampCowriterChatContentMaxWidthPx,
@@ -941,6 +944,8 @@ function ChatConversationPanel({
   const [chatLayoutMode, setChatLayoutMode] = useState("default");
   const [cowriterOpenDocIds, setCowriterOpenDocIds] = useState([]);
   const [cowriterActiveDocId, setCowriterActiveDocId] = useState(null);
+  /** 当前活跃 Cowriter 文档类型（document/paper/flowbase），决定 pane 宽度方案；flowbase 用更宽的 cap */
+  const [cowriterDocKind, setCowriterDocKind] = useState("");
   /** doc_create_from_md 流式阶段：本地草稿正文与 tab 标题 */
   const [cowriterDraftMarkdownByDocId, setCowriterDraftMarkdownByDocId] = useState({});
   const [cowriterDraftTabTitleByDocId, setCowriterDraftTabTitleByDocId] = useState({});
@@ -965,10 +970,22 @@ function ChatConversationPanel({
     }
     return clampCowriterPaneWidthPx(defaultCowriterPaneWidthPx(preset), undefined, preset);
   });
+  /** flowbase 文档区宽度：与普通文档宽度分离，默认铺到宽版上限，可独立拖拽/记忆 */
+  const [cowriterFlowbasePaneWidth, setCowriterFlowbasePaneWidth] = useState(() => {
+    const preset = readCowriterChromeTextPreset();
+    const stored = readCowriterFlowbasePaneWidthFromStorage();
+    if (stored != null) {
+      return clampCowriterPaneWidthPx(stored, undefined, preset, "flowbase");
+    }
+    return clampCowriterPaneWidthPx(defaultCowriterFlowbasePaneWidthPx(preset), undefined, preset, "flowbase");
+  });
+  const cowriterFlowbasePaneWidthRef = useRef(cowriterFlowbasePaneWidth);
   const [cowriterPaneResizing, setCowriterPaneResizing] = useState(false);
   const cowriterPaneResizingRef = useRef(false);
   const cowriterPaneResizeStartX = useRef(0);
   const cowriterPaneResizeStartWidth = useRef(0);
+  /** 本次拖拽的目标是否为 flowbase 宽度（拖拽开始时定格，避免拖拽中 docKind 变化影响） */
+  const cowriterResizeTargetIsFlowbaseRef = useRef(false);
   const cowriterPaneWidthRef = useRef(cowriterPaneWidth);
   /** `.chat-body` 行宽（文档壳 + 聊天列），用于文档有效宽度与拖拽钳制 */
   const chatBodyRef = useRef(null);
@@ -1083,6 +1100,10 @@ function ChatConversationPanel({
   useEffect(() => {
     cowriterPaneWidthRef.current = cowriterPaneWidth;
   }, [cowriterPaneWidth]);
+
+  useEffect(() => {
+    cowriterFlowbasePaneWidthRef.current = cowriterFlowbasePaneWidth;
+  }, [cowriterFlowbasePaneWidth]);
 
   useEffect(() => {
     chatBodyRowWidthRef.current = chatBodyRowWidthPx;
@@ -1303,17 +1324,24 @@ function ChatConversationPanel({
     const handleMouseMove = (e) => {
       const deltaX = e.clientX - cowriterPaneResizeStartX.current;
       const row = chatBodyRowWidthRef.current;
+      const fb = cowriterResizeTargetIsFlowbaseRef.current;
       const next = clampCowriterPaneWidthPx(
         cowriterPaneResizeStartWidth.current + deltaX,
         row > 0 ? row : undefined,
         cowriterChromeTextPreset,
+        fb ? "flowbase" : "",
       );
-      setCowriterPaneWidth(next);
+      if (fb) setCowriterFlowbasePaneWidth(next);
+      else setCowriterPaneWidth(next);
     };
 
     const handleMouseUp = () => {
       cowriterPanePinnedRef.current = true;
-      persistCowriterDocPaneWidthPx(cowriterPaneWidthRef.current);
+      if (cowriterResizeTargetIsFlowbaseRef.current) {
+        persistCowriterFlowbasePaneWidthPx(cowriterFlowbasePaneWidthRef.current);
+      } else {
+        persistCowriterDocPaneWidthPx(cowriterPaneWidthRef.current);
+      }
       setCowriterPaneResizing(false);
       document.body.style.userSelect = "";
       document.body.style.cursor = "";
@@ -1374,13 +1402,20 @@ function ChatConversationPanel({
     setCowriterChatContentResizing(true);
   }, []);
 
-  const onCowriterPaneResizeStart = useCallback((e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    cowriterPaneResizeStartX.current = e.clientX;
-    cowriterPaneResizeStartWidth.current = cowriterPaneWidthRef.current;
-    setCowriterPaneResizing(true);
-  }, []);
+  const onCowriterPaneResizeStart = useCallback(
+    (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const fb = cowriterDocKind === "flowbase";
+      cowriterResizeTargetIsFlowbaseRef.current = fb;
+      cowriterPaneResizeStartX.current = e.clientX;
+      cowriterPaneResizeStartWidth.current = fb
+        ? cowriterFlowbasePaneWidthRef.current
+        : cowriterPaneWidthRef.current;
+      setCowriterPaneResizing(true);
+    },
+    [cowriterDocKind],
+  );
 
   const applyCowriterLayoutFromServerPayload = useCallback((payload, opts = {}) => {
     const hydrate = Boolean(opts.hydrate);
@@ -3991,8 +4026,21 @@ function ChatConversationPanel({
   const cowriterPaneEffectiveWidthPx = useMemo(() => {
     if (!cowriterLayoutActive) return cowriterPaneWidth;
     // 抽屉无关全宽：文档分栏的显示宽度与「存储宽度的钳制口径」一致，开合抽屉时不视觉跳动。
-    return effectiveCowriterPaneWidthPx(cowriterPaneWidth, cowriterFullRowWidthPx, cowriterChromeTextPreset);
-  }, [cowriterLayoutActive, cowriterPaneWidth, cowriterFullRowWidthPx, cowriterChromeTextPreset]);
+    const isFlowbase = cowriterDocKind === "flowbase";
+    return effectiveCowriterPaneWidthPx(
+      isFlowbase ? cowriterFlowbasePaneWidth : cowriterPaneWidth,
+      cowriterFullRowWidthPx,
+      cowriterChromeTextPreset,
+      cowriterDocKind,
+    );
+  }, [
+    cowriterLayoutActive,
+    cowriterPaneWidth,
+    cowriterFlowbasePaneWidth,
+    cowriterFullRowWidthPx,
+    cowriterChromeTextPreset,
+    cowriterDocKind,
+  ]);
 
   const effectiveCowriterChatContentMaxPx = useMemo(() => {
     if (!cowriterLayoutActive) {
@@ -4036,6 +4084,29 @@ function ChatConversationPanel({
       baseUrl: cowriterFlowdocTxBase,
     });
   }, [cowriterVisible, getAuthHeaders, panelId, cowriterFlowdocTxBase]);
+
+  /** 跟踪当前活跃 Cowriter 文档类型（document/paper/flowbase），用于决定 pane 宽度方案（与 FlopsWeb 一致） */
+  useEffect(() => {
+    if (!cowriterActiveDocId || !cowriterExternalTreeManager) {
+      setCowriterDocKind("");
+      return undefined;
+    }
+    let cancelled = false;
+    // getItem 异步（回后端/缓存）；同步取 .type 恒 undefined → docKind 恒 ''，flowbase 宽度方案永不生效。
+    (async () => {
+      try {
+        const item = await cowriterExternalTreeManager.getItem(cowriterActiveDocId);
+        if (cancelled) return;
+        const t = String(item?.type || "");
+        setCowriterDocKind((prev) => (prev === t ? prev : t));
+      } catch {
+        if (!cancelled) setCowriterDocKind("");
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [cowriterActiveDocId, cowriterExternalTreeManager]);
 
   /**
    * 与 FlopsWeb Chat.jsx 一致：外置树阈值与偏置留白。
@@ -4577,6 +4648,7 @@ function ChatConversationPanel({
             cowriterPaneResizing ? " cowriter-doc-pane-shell--resizing" : ""
           }`}
           data-cowriter-chrome-text-preset={cowriterChromeTextPreset}
+          data-cowriter-doc-kind={cowriterDocKind}
           style={{ width: `${cowriterPaneEffectiveWidthPx}px` }}
         >
           <CowriterDocPane

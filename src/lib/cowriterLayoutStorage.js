@@ -33,6 +33,34 @@ export function persistCowriterDocPaneWidthPx(w) {
   }
 }
 
+/**
+ * flowbase 文档区分栏宽度独立持久化：与普通文档宽度分开，切换文档类型时各自记忆，
+ * 且 flowbase 默认铺到宽版上限（避免多维表格被文档的窄宽度压局促），同时仍可拖拽调整。
+ */
+export const COWRITER_FLOWBASE_PANE_WIDTH_STORAGE_KEY = "flopsCowriterFlowbasePaneWidthPx";
+
+export function readCowriterFlowbasePaneWidthFromStorage() {
+  try {
+    const raw = localStorage.getItem(COWRITER_FLOWBASE_PANE_WIDTH_STORAGE_KEY);
+    if (!raw) return null;
+    const n = parseInt(String(raw).trim(), 10);
+    if (!Number.isFinite(n) || n < 280 || n > 4000) return null;
+    return n;
+  } catch {
+    return null;
+  }
+}
+
+export function persistCowriterFlowbasePaneWidthPx(w) {
+  try {
+    const x = Math.round(Number(w));
+    if (!Number.isFinite(x)) return;
+    localStorage.setItem(COWRITER_FLOWBASE_PANE_WIDTH_STORAGE_KEY, String(x));
+  } catch {
+    /* ignore */
+  }
+}
+
 /** 与 FlopsWeb `cowriterPaneMetrics.js` 同 key */
 export const COWRITER_CHAT_CONTENT_MAX_WIDTH_STORAGE_KEY = "flopsCowriterChatContentMaxWidthPx";
 export const COWRITER_CHAT_CONTENT_MAX_DEFAULT_PX = 640;
@@ -165,12 +193,19 @@ export function defaultCowriterPaneWidthPx(chromeTextPreset = "default") {
   return Math.min(Math.round(w * frac), Math.round(maxCap * 0.9));
 }
 
+/** 宽版面（flowbase 多维表格、未来其他宽内容类型）的 pane 宽度上限（与 FlopsWeb 一致） */
+export const FLOWBASE_PANE_MAX_WIDTH_CAP_PX = 1400;
+
 /**
  * @param {string} [chromeTextPreset]
+ * @param {string} [docKind] 'document' | 'paper' | 'flowbase' | '' — 宽内容类型用更大的上限
  */
-export function maxCowriterPaneWidthPx(chromeTextPreset = "default") {
+export function maxCowriterPaneWidthPx(chromeTextPreset = "default", docKind = "") {
   const p = normalizeCowriterChromeTextPreset(chromeTextPreset);
-  const cap = COWRITER_PANE_MAX_WIDTH_CAP_PX[p] ?? COWRITER_PANE_MAX_WIDTH_CAP_PX.default;
+  const cap =
+    docKind === "flowbase"
+      ? FLOWBASE_PANE_MAX_WIDTH_CAP_PX
+      : (COWRITER_PANE_MAX_WIDTH_CAP_PX[p] ?? COWRITER_PANE_MAX_WIDTH_CAP_PX.default);
   if (typeof window === "undefined") return cap;
   return Math.min(cap, Math.floor(window.innerWidth * 0.72));
 }
@@ -178,13 +213,14 @@ export function maxCowriterPaneWidthPx(chromeTextPreset = "default") {
 /**
  * @param {number} rowInnerWidthPx `.chat-body` 行内容宽度
  * @param {string} [chromeTextPreset]
+ * @param {string} [docKind]
  */
-export function maxCowriterPaneWidthForRow(rowInnerWidthPx, chromeTextPreset = "default") {
+export function maxCowriterPaneWidthForRow(rowInnerWidthPx, chromeTextPreset = "default", docKind = "") {
   const row = Math.floor(Number(rowInnerWidthPx));
-  if (!Number.isFinite(row) || row <= 0) return maxCowriterPaneWidthPx(chromeTextPreset);
+  if (!Number.isFinite(row) || row <= 0) return maxCowriterPaneWidthPx(chromeTextPreset, docKind);
   const byChat = row - COWRITER_DOC_SHELL_MARGIN_H_PX - CHAT_COWRITER_MIN_WIDTH_PX;
   const maxByRow = Math.max(0, byChat);
-  return Math.min(maxCowriterPaneWidthPx(chromeTextPreset), maxByRow);
+  return Math.min(maxCowriterPaneWidthPx(chromeTextPreset, docKind), maxByRow);
 }
 
 /**
@@ -192,12 +228,24 @@ export function maxCowriterPaneWidthForRow(rowInnerWidthPx, chromeTextPreset = "
  * @param {number} userW
  * @param {number} rowInnerWidthPx
  * @param {string} [chromeTextPreset]
+ * @param {string} [docKind]
  */
-export function effectiveCowriterPaneWidthPx(userW, rowInnerWidthPx, chromeTextPreset = "default") {
-  const maxAllowed = maxCowriterPaneWidthForRow(rowInnerWidthPx, chromeTextPreset);
+export function effectiveCowriterPaneWidthPx(userW, rowInnerWidthPx, chromeTextPreset = "default", docKind = "") {
+  const maxAllowed = maxCowriterPaneWidthForRow(rowInnerWidthPx, chromeTextPreset, docKind);
+  // flowbase 与普通文档一样复用各自持久化的拖拽宽度（flowbase 走独立的宽 cap），
+  // 只用 min 钳到行宽兜底；不再钉死为 maxAllowed，从而让分隔条对 flowbase 也可拖拽。
   const u = Math.round(Number(userW));
   if (!Number.isFinite(u)) return maxAllowed;
   return Math.min(u, maxAllowed);
+}
+
+/**
+ * flowbase 文档区默认宽度：默认铺到本类型的宽版上限（受窗口/行宽兜底），可再拖窄。
+ * @param {string} [chromeTextPreset]
+ */
+export function defaultCowriterFlowbasePaneWidthPx(chromeTextPreset = "default") {
+  const p = normalizeCowriterChromeTextPreset(chromeTextPreset);
+  return maxCowriterPaneWidthPx(p, "flowbase");
 }
 
 /**
@@ -205,14 +253,15 @@ export function effectiveCowriterPaneWidthPx(userW, rowInnerWidthPx, chromeTextP
  * @param {number} w
  * @param {number} [rowInnerWidthPx] 若缺省或无效，仅按全局 min/max（与旧行为一致）
  * @param {string} [chromeTextPreset]
+ * @param {string} [docKind]
  */
-export function clampCowriterPaneWidthPx(w, rowInnerWidthPx, chromeTextPreset = "default") {
+export function clampCowriterPaneWidthPx(w, rowInnerWidthPx, chromeTextPreset = "default", docKind = "") {
   if (rowInnerWidthPx == null || !Number.isFinite(Number(rowInnerWidthPx)) || Number(rowInnerWidthPx) <= 0) {
     const min = 320;
-    const max = maxCowriterPaneWidthPx(chromeTextPreset);
+    const max = maxCowriterPaneWidthPx(chromeTextPreset, docKind);
     return Math.max(min, Math.min(max, Math.round(Number(w))));
   }
-  const maxAllowed = maxCowriterPaneWidthForRow(rowInnerWidthPx, chromeTextPreset);
+  const maxAllowed = maxCowriterPaneWidthForRow(rowInnerWidthPx, chromeTextPreset, docKind);
   const minAllowed = Math.min(320, maxAllowed);
   const x = Math.round(Number(w));
   if (!Number.isFinite(x)) return minAllowed;

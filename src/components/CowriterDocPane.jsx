@@ -8,7 +8,7 @@ import WebPageEditor from '../flowdoc-editor-core/WebPageEditor.jsx';
 import DocumentBlockEditor from '../flowdoc-editor-core/DocumentBlockEditor.jsx';
 import { FastapiWSProvider } from '../flowdoc-editor-core/SyncProvider.js';
 import { DocTreeManager } from '../tree/DocTreeManager.js';
-import { formatFlowDocCardHeaderTitle, useFlowDocItemTitle, FlowBaseView, setFlowBaseAuthProvider } from '../flops-chat-ui';
+import { formatFlowDocCardHeaderTitle, useFlowDocItemTitle, FlowBaseView, setFlowBaseAuthProvider, setFlowBaseApiBaseUrl } from '../flops-chat-ui';
 import CowriterFlowDocTreeSidebar from './CowriterFlowDocTreeSidebar.jsx';
 import FlowDocToast from './FlowDocToast.jsx';
 import { normalizeCowriterChromeTextPreset } from '../utils/cowriterEditorChromePreset.js';
@@ -930,8 +930,10 @@ function CowriterConnectedDocSession({
         </div>
       );
     } else if (docKind === 'flowbase') {
-      // 注入宿主鉴权，供 submodule 内 FlowBaseView 的模块级 apiFetch 使用
+      // 注入宿主鉴权 + API 绝对 base：Desktop 无同源后端，FlowBaseView 内 /api/flowbase 相对请求
+      // 会打到 webpack dev server(localhost) 而 ERR_CONNECTION_REFUSED；用 serverBaseUrl 指向 Flops 后端。
       setFlowBaseAuthProvider(getAuthHeaders);
+      setFlowBaseApiBaseUrl(serverBaseUrl);
       body = (
         <div className="cowriter-doc-pane-body cowriter-doc-pane-body--flowbase cowriter-doc-session-body">
           <FlowBaseView
