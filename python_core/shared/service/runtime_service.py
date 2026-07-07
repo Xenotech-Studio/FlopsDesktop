@@ -4987,6 +4987,9 @@ class RuntimeService:
         session = self.store.load()
         if not session:
             raise RuntimeErrorResponse(401, "Not logged in")
+        # 与 send_chat / exec_workspace_command 对齐：每次工具调用前清除可能残留的全局取消标记，
+        # 避免历史取消导致后续 subagent 调用一启动就被判为 cancelled。
+        self._cancel_all_event.clear()
         device = self._device_info()
         task = {
             "task_id": task_id,
