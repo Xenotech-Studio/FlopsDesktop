@@ -1,5 +1,6 @@
 import React from "react";
 import { SIDEBAR_MODES } from "./sidebarModes.js";
+import ModeSwitchIcon from "./ModeSwitchIcon.jsx";
 
 /**
  * 左侧工作区模式切换器：文档(Cowriter) | 项目(Coplanner) | 代码(Cocoder)。
@@ -23,7 +24,7 @@ export default function SidebarModeSwitcher({ mode, onSelectMode }) {
               if (!active && typeof onSelectMode === "function") onSelectMode(key);
             }}
           >
-            <Icon className="sidebar-mode-switcher__icon" size={13} strokeWidth={2} aria-hidden />
+            <ModeSwitchIcon Icon={Icon} className="sidebar-mode-switcher__icon" size={13} strokeWidth={2} />
             <span className="sidebar-mode-switcher__label">{label}</span>
           </button>
         );

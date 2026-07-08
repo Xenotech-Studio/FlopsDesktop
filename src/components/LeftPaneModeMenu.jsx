@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { SIDEBAR_MODES, SIDEBAR_MODE_MAP } from "./sidebarModes.js";
+import ModeSwitchIcon from "./ModeSwitchIcon.jsx";
 
 /**
  * 窄版模式切换：一个图标按钮（显示当前模式图标，或自定义 TriggerIcon），点击弹出下拉菜单切模式。
@@ -70,7 +71,8 @@ export default function LeftPaneModeMenu({
         aria-expanded={menuPos ? "true" : "false"}
         aria-label={ariaLabel}
       >
-        <Icon size={14} strokeWidth={2} aria-hidden />
+        {/* 主体图标带「循环箭头」角标暗示可切换；目录位复用（自定义 TriggerIcon）时不加角标 */}
+        <ModeSwitchIcon Icon={Icon} size={14} strokeWidth={2} badge={!TriggerIcon} />
       </button>
       {menuPos
         ? createPortal(

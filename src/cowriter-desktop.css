@@ -1515,6 +1515,35 @@ html[data-theme="dark"] .cowriter-doc-catalog-inline-btn:hover {
   outline-offset: 2px;
 }
 
+/* ── 模式切换图标：主体图标右下角挖圆缺口 + 小循环箭头角标（ModeSwitchIcon） ── */
+.mode-switch-icon {
+  position: relative;
+  display: inline-flex;
+  flex-shrink: 0;
+  line-height: 0;
+}
+
+.mode-switch-icon__main {
+  /* 右下角挖出半径 --msi-notch 的透明圆（缺口），其外保持不透明可见 */
+  -webkit-mask: radial-gradient(
+    circle at 100% 100%,
+    transparent var(--msi-notch),
+    #000 calc(var(--msi-notch) + 0.4px)
+  );
+  mask: radial-gradient(
+    circle at 100% 100%,
+    transparent var(--msi-notch),
+    #000 calc(var(--msi-notch) + 0.4px)
+  );
+}
+
+.mode-switch-icon__badge {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  color: var(--color-accent, #2563eb);
+}
+
 /* ── 双图标组合（模式下拉 + 目录）：并排两个图标共处一个灰底胶囊 ── */
 .cowriter-doc-catalog-in-track--combo {
   /* 由内容（两个 capsule 按钮 + 分隔线）决定宽度，覆盖单图标时的定宽 */
