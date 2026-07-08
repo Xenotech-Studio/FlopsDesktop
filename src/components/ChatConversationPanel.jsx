@@ -38,6 +38,7 @@ import CoplannerPane from "./CoplannerPane.jsx";
 import CocoderPane from "./CocoderPane.jsx";
 import SidebarModeSwitcher from "./SidebarModeSwitcher.jsx";
 import CowriterFlowDocTreeSidebar from "./CowriterFlowDocTreeSidebar.jsx";
+import LeftPaneSidebarPlaceholder from "./LeftPaneSidebarPlaceholder.jsx";
 import { DocTreeManager } from "../tree/DocTreeManager.js";
 import {
   readChatLayoutMap,
@@ -1416,7 +1417,11 @@ function ChatConversationPanel({
     (e) => {
       e.preventDefault();
       e.stopPropagation();
-      const fb = cowriterDocKind === "flowbase";
+      // 宽度方案与 leftPaneWidthKind 同口径（此处就地推导，避免引用渲染尾部才声明的常量）：
+      // 项目=宽版；文档=按 flowbase 文档类型；代码=窄版(fb=false)。
+      const fb =
+        chatLayoutMode === "coplanner" ||
+        (chatLayoutMode === "cowriter" && cowriterDocKind === "flowbase");
       cowriterResizeTargetIsFlowbaseRef.current = fb;
       cowriterPaneResizeStartX.current = e.clientX;
       cowriterPaneResizeStartWidth.current = fb
@@ -1424,7 +1429,7 @@ function ChatConversationPanel({
         : cowriterPaneWidthRef.current;
       setCowriterPaneResizing(true);
     },
-    [cowriterDocKind],
+    [chatLayoutMode, cowriterDocKind],
   );
 
   const applyCowriterLayoutFromServerPayload = useCallback((payload, opts = {}) => {
@@ -4051,6 +4056,22 @@ function ChatConversationPanel({
   // 三态互斥：任一 mode 命中即左侧分栏可见（几何数学对三者通用，仅内容组件不同）
   const leftPaneVisible = cowriterVisible || coplannerVisible || cocoderVisible;
 
+  // 左区宽度方案（只有宽/窄两档、共享存储）：项目=宽版(同 flowbase cap + cowriterFlowbasePaneWidth)，
+  // 代码=窄版(同普通文档 cap + cowriterPaneWidth)，文档=沿用当前文档类型 cowriterDocKind。
+  // 取代散落的 cowriterDocKind==="flowbase" 判定：flowbase/coplanner 共享宽版，document/cocoder 共享窄版。
+  const leftPaneWidthKind = coplannerVisible
+    ? "flowbase"
+    : cocoderVisible
+      ? ""
+      : cowriterDocKind;
+
+  // 侧栏 aria 标签（wide-tree 下头部渲染的是切换器而非标题文本，标题仅存活于 aria）
+  const leftPaneSidebarAriaLabel = coplannerVisible
+    ? "项目目录"
+    : cocoderVisible
+      ? "代码目录"
+      : "外置文档目录";
+
   // 列表 meta 里的 cowriter_layout（GET /api/conversations 已返回 layout_mode/doc_ids）：mount 即知道
   // 这个对话是不是 cowriter、几个文档——无需等 getConversation（meta 和消息绑定、逐条解密慢）。据此在
   // 首屏就摆出「文档骨架 + 消息骨架」的分栏，而不是只居中一个消息骨架，直到真实文档区水合替换。
@@ -4074,20 +4095,20 @@ function ChatConversationPanel({
   const cowriterPaneEffectiveWidthPx = useMemo(() => {
     if (!leftPaneLayoutActive) return cowriterPaneWidth;
     // 抽屉无关全宽：文档分栏的显示宽度与「存储宽度的钳制口径」一致，开合抽屉时不视觉跳动。
-    const isFlowbase = cowriterDocKind === "flowbase";
+    const isFlowbase = leftPaneWidthKind === "flowbase";
     return effectiveCowriterPaneWidthPx(
       isFlowbase ? cowriterFlowbasePaneWidth : cowriterPaneWidth,
       cowriterFullRowWidthPx,
       cowriterChromeTextPreset,
-      cowriterDocKind,
+      leftPaneWidthKind,
     );
   }, [
     leftPaneLayoutActive,
+    leftPaneWidthKind,
     cowriterPaneWidth,
     cowriterFlowbasePaneWidth,
     cowriterFullRowWidthPx,
     cowriterChromeTextPreset,
-    cowriterDocKind,
   ]);
 
   const effectiveCowriterChatContentMaxPx = useMemo(() => {
@@ -4161,9 +4182,9 @@ function ChatConversationPanel({
    * CHAT_MAIN_MAX_W = cowriterChatMainLayoutOuterPx（正文 max-width + 左右 inline pad）。
    */
   const cowriterWideTreeActive = useMemo(() => {
-    // 外置文档目录树是 Cowriter 专属（Coplanner/Cocoder 占位无树）：只对 cowriter 及其 boot 骨架生效，
-    // 否则占位 mode 会白白预留一列空树宽并套上 wide-tree 类。
-    if (!(cowriterVisible || bootDocSkeletonVisible)) return false;
+    // 三态泛化：cowriter 为文档树，coplanner/cocoder 为占位侧栏；宽度几何对三者通用，
+    // 只要任一左区可见（或 cowriter boot 骨架）且行宽足够，就铺开侧栏列。
+    if (!(leftPaneVisible || bootDocSkeletonVisible)) return false;
     const rowW = cowriterFullRowWidthPx;
     const CHAT_MAIN_MAX_W = cowriterChatMainLayoutOuterPx;
     const DOC_SHELL_MARGIN_H = 40;
@@ -4172,7 +4193,7 @@ function ChatConversationPanel({
     const totalNeeded =
       TREE_OCCUPY_W + cowriterPaneEffectiveWidthPx + DOC_SHELL_MARGIN_H + CHAT_MAIN_MAX_W + SAFE_PADDING;
     return rowW >= totalNeeded;
-  }, [cowriterVisible, bootDocSkeletonVisible, cowriterPaneEffectiveWidthPx, cowriterFullRowWidthPx, cowriterExternalTreeWidth, cowriterChatMainLayoutOuterPx]);
+  }, [leftPaneVisible, bootDocSkeletonVisible, cowriterPaneEffectiveWidthPx, cowriterFullRowWidthPx, cowriterExternalTreeWidth, cowriterChatMainLayoutOuterPx]);
 
   const cowriterGroupPaddingLeft = useMemo(() => {
     if (!leftPaneLayoutActive) return 0;
@@ -4658,20 +4679,29 @@ function ChatConversationPanel({
         "--cowriter-group-padding-left": `${cowriterGroupPaddingLeft}px`,
       }}
     >
-      {cowriterVisible && cowriterWideTreeActive && cowriterExternalTreeManager ? (
-        <div className="cowriter-external-tree-wrap" aria-label="外置文档目录">
-          <CowriterFlowDocTreeSidebar
-            open
-            onClose={() => {}}
-            treeManager={cowriterExternalTreeManager}
-            activeDocId={cowriterActiveDocId}
-            openDocIds={cowriterOpenDocIds}
-            onOpenDocument={openDocFromExternalTree}
-            cacheKey={`${session?.user_id || "anon"}@${session?.server_base_url || ""}`}
-            headerSlot={
-              <SidebarModeSwitcher mode={chatLayoutMode} onSelectMode={switchLeftPaneMode} />
-            }
-          />
+      {leftPaneVisible && cowriterWideTreeActive ? (
+        <div className="cowriter-external-tree-wrap" aria-label={leftPaneSidebarAriaLabel}>
+          {cowriterVisible && cowriterExternalTreeManager ? (
+            <CowriterFlowDocTreeSidebar
+              open
+              onClose={() => {}}
+              treeManager={cowriterExternalTreeManager}
+              activeDocId={cowriterActiveDocId}
+              openDocIds={cowriterOpenDocIds}
+              onOpenDocument={openDocFromExternalTree}
+              cacheKey={`${session?.user_id || "anon"}@${session?.server_base_url || ""}`}
+              headerSlot={
+                <SidebarModeSwitcher mode={chatLayoutMode} onSelectMode={switchLeftPaneMode} />
+              }
+            />
+          ) : (
+            <LeftPaneSidebarPlaceholder
+              mode={chatLayoutMode}
+              headerSlot={
+                <SidebarModeSwitcher mode={chatLayoutMode} onSelectMode={switchLeftPaneMode} />
+              }
+            />
+          )}
           <div
             className="cowriter-external-tree-resize-handle"
             onMouseDown={onCowriterExternalTreeResizeStart}
@@ -4772,6 +4802,7 @@ function ChatConversationPanel({
             onSelectLayoutMode={switchLeftPaneMode}
             onClosePane={exitLeftPaneLayout}
             projectId={coplannerProjectId}
+            hideModeSwitcher={cowriterWideTreeActive}
           />
           <div
             className="cowriter-doc-pane-resize-handle"
@@ -4796,6 +4827,7 @@ function ChatConversationPanel({
             layoutMode={chatLayoutMode}
             onSelectLayoutMode={switchLeftPaneMode}
             onClosePane={exitLeftPaneLayout}
+            hideModeSwitcher={cowriterWideTreeActive}
           />
           <div
             className="cowriter-doc-pane-resize-handle"

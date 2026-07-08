@@ -6,13 +6,16 @@ import SidebarModeSwitcher from "./SidebarModeSwitcher.jsx";
  * Coplanner 左侧工作区（FlowTask 项目画布）——本步先做占位，画布接入见后续。
  * 复用 Cowriter 的分屏外壳（.cowriter-doc-pane + floating bar），保证左右分屏几何一致。
  */
-export default function CoplannerPane({ layoutMode, onSelectLayoutMode, onClosePane, projectId = null }) {
+export default function CoplannerPane({ layoutMode, onSelectLayoutMode, onClosePane, projectId = null, hideModeSwitcher = false }) {
   return (
     <aside className="cowriter-doc-pane left-pane-placeholder left-pane-placeholder--coplanner" aria-label="项目工作区">
       <div className="cowriter-doc-floating-bar">
-        <div className="cowriter-doc-mode-switch-slot">
-          <SidebarModeSwitcher mode={layoutMode} onSelectMode={onSelectLayoutMode} />
-        </div>
+        {/* wide-tree 下切换器移到侧栏头部，避免两个切换器并存 */}
+        {hideModeSwitcher ? null : (
+          <div className="cowriter-doc-mode-switch-slot">
+            <SidebarModeSwitcher mode={layoutMode} onSelectMode={onSelectLayoutMode} />
+          </div>
+        )}
         <div className="cowriter-doc-tabs" aria-hidden="true" />
         <div className="cowriter-doc-close-slot">
           <button

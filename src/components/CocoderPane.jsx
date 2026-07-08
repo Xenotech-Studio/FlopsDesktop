@@ -6,13 +6,16 @@ import SidebarModeSwitcher from "./SidebarModeSwitcher.jsx";
  * Cocoder 左侧工作区（代码工作区）——尚未开发，本步为占位。
  * 复用 Cowriter 的分屏外壳（.cowriter-doc-pane + floating bar），保证左右分屏几何一致。
  */
-export default function CocoderPane({ layoutMode, onSelectLayoutMode, onClosePane }) {
+export default function CocoderPane({ layoutMode, onSelectLayoutMode, onClosePane, hideModeSwitcher = false }) {
   return (
     <aside className="cowriter-doc-pane left-pane-placeholder left-pane-placeholder--cocoder" aria-label="代码工作区">
       <div className="cowriter-doc-floating-bar">
-        <div className="cowriter-doc-mode-switch-slot">
-          <SidebarModeSwitcher mode={layoutMode} onSelectMode={onSelectLayoutMode} />
-        </div>
+        {/* wide-tree 下切换器移到侧栏头部，避免两个切换器并存 */}
+        {hideModeSwitcher ? null : (
+          <div className="cowriter-doc-mode-switch-slot">
+            <SidebarModeSwitcher mode={layoutMode} onSelectMode={onSelectLayoutMode} />
+          </div>
+        )}
         <div className="cowriter-doc-tabs" aria-hidden="true" />
         <div className="cowriter-doc-close-slot">
           <button
