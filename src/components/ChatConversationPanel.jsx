@@ -36,6 +36,7 @@ import { markRegenerateConfirm, markChatSend, reportEotUiReady, markEotStage, ma
 import CowriterDocPane from "./CowriterDocPane.jsx";
 import CoplannerPane from "./CoplannerPane.jsx";
 import CocoderPane from "./CocoderPane.jsx";
+import SidebarModeSwitcher from "./SidebarModeSwitcher.jsx";
 import CowriterFlowDocTreeSidebar from "./CowriterFlowDocTreeSidebar.jsx";
 import { DocTreeManager } from "../tree/DocTreeManager.js";
 import {
@@ -4667,6 +4668,9 @@ function ChatConversationPanel({
             openDocIds={cowriterOpenDocIds}
             onOpenDocument={openDocFromExternalTree}
             cacheKey={`${session?.user_id || "anon"}@${session?.server_base_url || ""}`}
+            headerSlot={
+              <SidebarModeSwitcher mode={chatLayoutMode} onSelectMode={switchLeftPaneMode} />
+            }
           />
           <div
             className="cowriter-external-tree-resize-handle"

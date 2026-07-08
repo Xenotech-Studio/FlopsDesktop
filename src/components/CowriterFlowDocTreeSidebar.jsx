@@ -277,6 +277,8 @@ export default function CowriterFlowDocTreeSidebar({
   pickPanelTitle,
   /** 缓存键（如 user@server）：传入即启用本地树缓存，打开先显示缓存、后台请求回来覆盖。 */
   cacheKey = null,
+  /** 头部标题槽（React node，可选）：传入时不渲染文本标题，改渲染此节点（如三态切换器）。 */
+  headerSlot = null,
 }) {
   const [flat, setFlat] = useState(() => readCachedTree(cacheKey)?.flat || []);
   const [rootId, setRootId] = useState(() => readCachedTree(cacheKey)?.rootId ?? null);
@@ -423,7 +425,11 @@ export default function CowriterFlowDocTreeSidebar({
         aria-hidden={!open}
       >
         <div className="cowriter-flowdoc-tree-panel-header">
-          <span className="cowriter-flowdoc-tree-panel-title">{headerTitle}</span>
+          {headerSlot ? (
+            <div className="cowriter-flowdoc-tree-panel-header-slot">{headerSlot}</div>
+          ) : (
+            <span className="cowriter-flowdoc-tree-panel-title">{headerTitle}</span>
+          )}
           <button
             type="button"
             className="cowriter-flowdoc-tree-panel-close"

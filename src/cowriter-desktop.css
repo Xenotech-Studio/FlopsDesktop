@@ -1618,6 +1618,13 @@ html[data-theme="dark"] .cowriter-flowdoc-tree-panel--dialog.cowriter-flowdoc-tr
   color: var(--color-text, #111111);
 }
 
+/* 头部标题槽（如 wide-tree 侧边栏用三态切换器取代"文档目录"标题） */
+.cowriter-flowdoc-tree-panel-header-slot {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
 .cowriter-flowdoc-tree-panel-close {
   display: inline-flex;
   align-items: center;
