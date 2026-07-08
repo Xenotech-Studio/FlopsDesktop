@@ -1515,6 +1515,112 @@ html[data-theme="dark"] .cowriter-doc-catalog-inline-btn:hover {
   outline-offset: 2px;
 }
 
+/* ── 双图标组合（模式下拉 + 目录）：并排两个图标共处一个灰底胶囊 ── */
+.cowriter-doc-catalog-in-track--combo {
+  /* 由内容（两个 capsule 按钮 + 分隔线）决定宽度，覆盖单图标时的定宽 */
+  flex: 0 0 auto;
+  width: auto;
+  min-width: 0;
+  max-width: none;
+  gap: 0;
+}
+
+/* 中缝细线：视觉上区隔两个按钮，但仍在同一灰底胶囊内 */
+.cowriter-doc-lead-divider {
+  flex: 0 0 1px;
+  width: 1px;
+  align-self: center;
+  height: calc(var(--cowriter-doc-tab-capsule-height) - 12px);
+  background: color-mix(in srgb, var(--color-text, #111111) 12%, transparent);
+}
+
+html[data-theme="dark"] .cowriter-doc-lead-divider {
+  background: color-mix(in srgb, #ffffff 16%, transparent);
+}
+
+/* 无文档 tab（单文档 / plan / code）：组合胶囊需自带灰底 + 全圆角，独立成条。
+   覆盖 1476 处「无 tab 时目录条透明」的规则——那是给单图标准备的，组合要保留胶囊感。 */
+.cowriter-doc-tabs-scroll:not(:has(.cowriter-doc-tab-segment)) .cowriter-doc-catalog-in-track--combo {
+  position: static;
+  z-index: auto;
+  background: var(--color-bg-muted, #f3f4f6);
+  border-radius: 999px;
+}
+
+html[data-theme="dark"]
+  .cowriter-doc-tabs-scroll:not(:has(.cowriter-doc-tab-segment))
+  .cowriter-doc-catalog-in-track--combo {
+  background: color-mix(in srgb, var(--color-bg) 72%, var(--color-border));
+}
+
+/* ── 窄版模式下拉菜单（LeftPaneModeMenu，portal 到 body） ── */
+.cowriter-doc-mode-menu {
+  position: fixed;
+  z-index: 25;
+  padding: 6px 0;
+  margin: 0;
+  box-sizing: border-box;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--color-border, #e5e5e5) 80%, transparent);
+  background: var(--color-bg, #ffffff);
+  color: var(--color-text, #111827);
+  box-shadow:
+    rgba(15, 15, 15, 0.08) 0px 0px 0px 1px,
+    rgba(15, 15, 15, 0.12) 0px 4px 16px;
+}
+
+.cowriter-doc-mode-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 8px 12px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 13px;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.cowriter-doc-mode-menu-item-icon {
+  flex-shrink: 0;
+  color: var(--color-text-muted);
+}
+
+.cowriter-doc-mode-menu-item:hover {
+  background: var(--color-bg-muted, #f3f4f6);
+}
+
+.cowriter-doc-mode-menu-item--active {
+  font-weight: 600;
+  background: color-mix(in srgb, var(--color-bg-muted, #f3f4f6) 70%, var(--color-border, #e5e5e5));
+}
+
+.cowriter-doc-mode-menu-item--active .cowriter-doc-mode-menu-item-icon {
+  color: var(--color-text);
+}
+
+html[data-theme="dark"] .cowriter-doc-mode-menu {
+  background: color-mix(in srgb, var(--color-bg) 96%, var(--color-border));
+  border-color: color-mix(in srgb, var(--color-border) 72%, transparent);
+  box-shadow:
+    rgba(0, 0, 0, 0.35) 0px 0px 0px 1px,
+    rgba(0, 0, 0, 0.45) 0px 8px 24px;
+}
+
+html[data-theme="dark"] .cowriter-doc-mode-menu-item:hover {
+  background: color-mix(in srgb, var(--color-bg) 88%, var(--color-border));
+}
+
+html[data-theme="dark"] .cowriter-doc-mode-menu-item--active {
+  background: color-mix(in srgb, var(--color-bg) 78%, var(--color-border));
+}
+
 .cowriter-flowdoc-tree-backdrop {
   position: absolute;
   inset: 0;

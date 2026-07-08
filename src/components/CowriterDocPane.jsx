@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Link2, ListTree, Quote, X } from 'lucide-react';
+import { Link2, Quote, X } from 'lucide-react';
 import * as Y from 'yjs';
 import RichEditor from '../flowdoc-editor-core/Editor.jsx';
 import PaperEditor from '../flowdoc-editor-core/PaperEditor.jsx';
@@ -10,6 +10,7 @@ import { FastapiWSProvider } from '../flowdoc-editor-core/SyncProvider.js';
 import { DocTreeManager } from '../tree/DocTreeManager.js';
 import { formatFlowDocCardHeaderTitle, useFlowDocItemTitle, FlowBaseView, setFlowBaseAuthProvider, setFlowBaseApiBaseUrl } from '../flops-chat-ui';
 import CowriterFlowDocTreeSidebar from './CowriterFlowDocTreeSidebar.jsx';
+import LeftPaneLeadControls from './LeftPaneLeadControls.jsx';
 import FlowDocToast from './FlowDocToast.jsx';
 import { normalizeCowriterChromeTextPreset } from '../utils/cowriterEditorChromePreset.js';
 import { isCowriterCreateDraftDocId } from '../utils/cowriterCreateDocDraft.js';
@@ -1490,19 +1491,14 @@ export default function CowriterDocPane({
   const docTabsTrack = (
     <div className="cowriter-doc-tabs-track" ref={tabsTrackRef}>
       {!hideInlineTreeUI ? (
-        <div className="cowriter-doc-catalog-in-track">
-          <button
-            type="button"
-            className="cowriter-doc-catalog-inline-btn"
-            onClick={() => setTreeSidebarOpen((v) => !v)}
-            title="文档目录"
-            aria-label="打开或关闭 FlowDoc 文档树"
-            aria-expanded={treeSidebarOpen}
-            aria-controls="cowriter-flowdoc-tree-panel"
-          >
-            <ListTree size={14} strokeWidth={2} aria-hidden />
-          </button>
-        </div>
+        <LeftPaneLeadControls
+          mode={layoutMode}
+          onSelectMode={onSelectLayoutMode}
+          catalogMode="tree"
+          onToggleTree={() => setTreeSidebarOpen((v) => !v)}
+          treeOpen={treeSidebarOpen}
+          treeAriaControls="cowriter-flowdoc-tree-panel"
+        />
       ) : null}
       {ids.length > 1
         ? ids.map((docId) => (

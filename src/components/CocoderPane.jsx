@@ -1,6 +1,6 @@
 import React from "react";
 import { X } from "lucide-react";
-import SidebarModeSwitcher from "./SidebarModeSwitcher.jsx";
+import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 
 /**
  * Cocoder 左侧工作区（代码工作区）——尚未开发，本步为占位。
@@ -10,13 +10,20 @@ export default function CocoderPane({ layoutMode, onSelectLayoutMode, onClosePan
   return (
     <aside className="cowriter-doc-pane left-pane-placeholder left-pane-placeholder--cocoder" aria-label="代码工作区">
       <div className="cowriter-doc-floating-bar">
-        {/* wide-tree 下切换器移到侧栏头部，避免两个切换器并存 */}
-        {hideModeSwitcher ? null : (
-          <div className="cowriter-doc-mode-switch-slot">
-            <SidebarModeSwitcher mode={layoutMode} onSelectMode={onSelectLayoutMode} />
-          </div>
-        )}
-        <div className="cowriter-doc-tabs" aria-hidden="true" />
+        <div className="cowriter-doc-tabs">
+          {/* wide-tree 下侧栏 header 已有切换器，这里隐藏双图标组合，避免并存 */}
+          {hideModeSwitcher ? null : (
+            <div className="cowriter-doc-tabs-scroll">
+              <div className="cowriter-doc-tabs-track">
+                <LeftPaneLeadControls
+                  mode={layoutMode}
+                  onSelectMode={onSelectLayoutMode}
+                  catalogMode="menu"
+                />
+              </div>
+            </div>
+          )}
+        </div>
         <div className="cowriter-doc-close-slot">
           <button
             type="button"
