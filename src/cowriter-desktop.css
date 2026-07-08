@@ -1841,13 +1841,19 @@ html[data-theme="dark"] .cowriter-flowdoc-tree-panel-close:hover {
    比文档 tab 的 30px 矮 6px）；改由 seg 用与 .cowriter-doc-tab-segment(-main) 相同的盒模型撑高，
    外层无内边距、align stretch，整体与文档 tab 胶囊等高（实测均 30px）。 */
 .sidebar-mode-switcher {
-  display: inline-flex;
+  display: flex;
   align-items: stretch;
   gap: 2px;
   padding: 0;
   border-radius: 999px;
   background: var(--color-bg-muted, #f3f4f6);
   box-sizing: border-box;
+  /* 与 .cowriter-doc-tabs-scroll 同构：填满可用宽度(width:100%) + 宽屏封顶(max-width) + 可收缩(min-width:0) */
+  width: 100%;
+  max-width: 320px;
+  min-width: 0;
+  /* 以自身 inline-size 作为查询容器：窄屏未选中项缩为纯图标（见下方 @container） */
+  container-type: inline-size;
 }
 
 html[data-theme="dark"] .sidebar-mode-switcher {
@@ -1860,6 +1866,11 @@ html[data-theme="dark"] .sidebar-mode-switcher {
   justify-content: center;
   gap: 4px;
   margin: 0;
+  /* 与 .cowriter-doc-tab-segment 同构：等分填充(flex:1 1 0) + 可收缩(min-width:0) + 单段封顶(max-width) */
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: 110px;
+  overflow: hidden;
   /* 与 .cowriter-doc-tab-segment-main 同垂直节奏(6/5) + .cowriter-doc-tab-segment 的 1px 边框 → 同为 30px 高 */
   padding: 6px 12px 5px;
   border: 1px solid transparent;
@@ -1869,7 +1880,6 @@ html[data-theme="dark"] .sidebar-mode-switcher {
   font-size: 12px;
   font-weight: 600;
   line-height: normal;
-  white-space: nowrap;
   cursor: pointer;
   transition:
     color 0.15s ease,
@@ -1908,6 +1918,21 @@ html[data-theme="dark"] .sidebar-mode-switcher__seg--active {
 
 .sidebar-mode-switcher__icon {
   flex-shrink: 0;
+}
+
+/* 文案：可收缩 + 溢出省略号（承接原 seg 上的 white-space:nowrap，配合 seg 的 min-width:0 生效） */
+.sidebar-mode-switcher__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 窄屏（切换器自身 < 200px）：未选中项仅留图标，选中项 flex:1 吸收余量、文案始终可读 */
+@container (max-width: 200px) {
+  .sidebar-mode-switcher__seg:not(.sidebar-mode-switcher__seg--active) .sidebar-mode-switcher__label {
+    display: none;
+  }
 }
 
 /* ====================== Coplanner / Cocoder 占位面板 ====================== */
