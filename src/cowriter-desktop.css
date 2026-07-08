@@ -1628,6 +1628,10 @@ html[data-theme="dark"] .cowriter-flowdoc-tree-panel--dialog.cowriter-flowdoc-tr
      则塌成 0 宽 → switcher width:100% 解析成 0 → 容器查询恒 <200px（全 icon）、
      选中项文字被裁没、灰底 0 宽不可见。给槽 flex:1 让 width:100% 对齐真实侧栏宽度。 */
   flex: 1;
+  /* 作为切换器的查询容器（container-type 从 switcher 上移到此）：槽 flex:1 恒等于可用侧栏宽度，
+     且槽<240px 时 switcher width:100% 恰等于槽宽，故 200px 阈值语义与原来一致；
+     容器在父级则 switcher 自身不被 contain，窄屏可 width:max-content 收缩、灰底贴合内容。 */
+  container-type: inline-size;
 }
 
 .cowriter-flowdoc-tree-panel-close {
@@ -1857,8 +1861,9 @@ html[data-theme="dark"] .cowriter-flowdoc-tree-panel-close:hover {
   width: 100%;
   max-width: 240px;
   min-width: 0;
-  /* 以自身 inline-size 作为查询容器：窄屏未选中项缩为纯图标（见下方 @container） */
-  container-type: inline-size;
+  /* 查询容器改挂到父级 .cowriter-flowdoc-tree-panel-header-slot（见其 container-type）：
+     本元素自身若是容器则 contain:inline-size 会锁死其 inline 尺寸，窄屏无法 width:max-content
+     收缩到刚好包住内容（灰底会溢出留白）；容器上移后本元素可自由 shrink-wrap。 */
 }
 
 html[data-theme="dark"] .sidebar-mode-switcher {
@@ -1933,8 +1938,12 @@ html[data-theme="dark"] .sidebar-mode-switcher__seg--active {
   white-space: nowrap;
 }
 
-/* 窄屏（切换器自身 < 200px）：未选中项仅留图标，选中项 flex:1 吸收余量、文案始终可读 */
+/* 窄屏（可用宽度 < 200px）：未选中项仅留图标，选中项固定 84px，整体收缩到刚好包住内容 */
 @container (max-width: 200px) {
+  /* 切换器收缩到内容宽（选中 84 + 两图标各 32 + 间隙 ≈152px），灰底贴合、不铺满整行 */
+  .sidebar-mode-switcher {
+    width: max-content;
+  }
   /* 未选中项：收缩为刚好包住 icon 的固定窄宽（32px，padding 收到 8px），不再参与等分 */
   .sidebar-mode-switcher__seg:not(.sidebar-mode-switcher__seg--active) {
     flex: 0 0 auto;
@@ -1945,9 +1954,10 @@ html[data-theme="dark"] .sidebar-mode-switcher__seg--active {
   .sidebar-mode-switcher__seg:not(.sidebar-mode-switcher__seg--active) .sidebar-mode-switcher__label {
     display: none;
   }
-  /* 选中项：吸收余量但不超过 84px（与宽屏三栏等分时每个 seg 同宽） */
+  /* 选中项：固定 84px（与宽屏三栏等分时每个 seg 同宽）。收缩容器下无余量可分，
+     故用固定宽而非 flex:1（否则会塌到文案自然宽 ~67px）。 */
   .sidebar-mode-switcher__seg--active {
-    flex: 1 1 0;
+    flex: 0 0 84px;
     max-width: 84px;
   }
 }
