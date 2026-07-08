@@ -10,7 +10,6 @@ import { FastapiWSProvider } from '../flowdoc-editor-core/SyncProvider.js';
 import { DocTreeManager } from '../tree/DocTreeManager.js';
 import { formatFlowDocCardHeaderTitle, useFlowDocItemTitle, FlowBaseView, setFlowBaseAuthProvider, setFlowBaseApiBaseUrl } from '../flops-chat-ui';
 import CowriterFlowDocTreeSidebar from './CowriterFlowDocTreeSidebar.jsx';
-import SidebarModeSwitcher from './SidebarModeSwitcher.jsx';
 import FlowDocToast from './FlowDocToast.jsx';
 import { normalizeCowriterChromeTextPreset } from '../utils/cowriterEditorChromePreset.js';
 import { isCowriterCreateDraftDocId } from '../utils/cowriterCreateDocDraft.js';
@@ -931,7 +930,7 @@ function CowriterConnectedDocSession({
         </div>
       );
     } else if (docKind === 'flowbase') {
-      // 注入宿主鉴权 + API 绝对 base：Desktop 无同源后端，FlowBaseView 内 /api/flowbase 相对请求
+      // 注入宿主鉴权 + API 绝对 base：Desktop 无同源后端，FlowBaseView 内 /api/base 相对请求
       // 会打到 webpack dev server(localhost) 而 ERR_CONNECTION_REFUSED；用 serverBaseUrl 指向 Flops 后端。
       setFlowBaseAuthProvider(getAuthHeaders);
       setFlowBaseApiBaseUrl(serverBaseUrl);
@@ -1551,11 +1550,6 @@ export default function CowriterDocPane({
         />
       ) : null}
       <div className="cowriter-doc-floating-bar">
-        {layoutMode && onSelectLayoutMode ? (
-          <div className="cowriter-doc-mode-switch-slot">
-            <SidebarModeSwitcher mode={layoutMode} onSelectMode={onSelectLayoutMode} />
-          </div>
-        ) : null}
         <div
           className={`cowriter-doc-paper-header-center${
             ids.length > 1 ? ' cowriter-doc-paper-header-center--with-tabs' : ''
