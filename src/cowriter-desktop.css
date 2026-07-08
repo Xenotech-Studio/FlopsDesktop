@@ -1830,12 +1830,14 @@ html[data-theme="dark"] .cowriter-flowdoc-tree-panel-close:hover {
 }
 
 /* 灰色轨道 + 选中项白色浮片（与 FlowTask ProjectViewToggle 同构） */
+/* 与右侧文档 tab 胶囊同构：不用固定 height + padding（那样内层 seg 被 2px padding 吃到 24px，
+   比文档 tab 的 30px 矮 6px）；改由 seg 用与 .cowriter-doc-tab-segment(-main) 相同的盒模型撑高，
+   外层无内边距、align stretch，整体与文档 tab 胶囊等高（实测均 30px）。 */
 .sidebar-mode-switcher {
   display: inline-flex;
-  align-items: center;
+  align-items: stretch;
   gap: 2px;
-  height: var(--cowriter-doc-tab-capsule-height);
-  padding: 2px;
+  padding: 0;
   border-radius: 999px;
   background: var(--color-bg-muted, #f3f4f6);
   box-sizing: border-box;
@@ -1848,22 +1850,25 @@ html[data-theme="dark"] .sidebar-mode-switcher {
 .sidebar-mode-switcher__seg {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 4px;
-  height: 100%;
   margin: 0;
-  padding: 0 10px;
-  border: none;
+  /* 与 .cowriter-doc-tab-segment-main 同垂直节奏(6/5) + .cowriter-doc-tab-segment 的 1px 边框 → 同为 30px 高 */
+  padding: 6px 12px 5px;
+  border: 1px solid transparent;
   border-radius: 999px;
   background: transparent;
   color: var(--color-text-muted);
   font-size: 12px;
-  line-height: 1;
+  font-weight: 600;
+  line-height: normal;
   white-space: nowrap;
   cursor: pointer;
   transition:
     color 0.15s ease,
     background 0.15s ease,
-    box-shadow 0.15s ease;
+    box-shadow 0.15s ease,
+    border-color 0.15s ease;
 }
 
 .sidebar-mode-switcher__seg:hover:not(.sidebar-mode-switcher__seg--active) {
@@ -1873,6 +1878,8 @@ html[data-theme="dark"] .sidebar-mode-switcher {
 .sidebar-mode-switcher__seg--active {
   color: var(--color-text);
   background: var(--color-bg, #ffffff);
+  /* 与 .cowriter-doc-tab-segment--active 同款细边框 */
+  border-color: color-mix(in srgb, var(--color-border, #e5e5e5) 72%, transparent);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
   cursor: default;
 }
