@@ -951,8 +951,15 @@ function ChatConversationPanel({
   const [chatLayoutMode, setChatLayoutMode] = useState("default");
   const [cowriterOpenDocIds, setCowriterOpenDocIds] = useState([]);
   const [cowriterActiveDocId, setCowriterActiveDocId] = useState(null);
-  /** Coplanner 打开的项目（本步占位，画布接入见后续）；与 cowriter 打开项完全隔离 */
+  /** Coplanner 打开的项目；与 cowriter 打开项完全隔离。为空时 CoplannerPane 展示项目选择器。 */
   const [coplannerProjectId, setCoplannerProjectId] = useState(null);
+  /** 会话绑定的 FlowTask 项目回填：读 getConversation 的 flowtask_project_id，进入 coplanner 时自动选中。
+   *  仅当 coplannerProjectId 仍为空才回填，避免覆盖用户经选择器的手动改选。 */
+  const captureConversationBoundProject = useCallback((conv) => {
+    const raw = conv?.flowtask_project_id;
+    const pid = raw != null && String(raw).trim() ? String(raw).trim() : null;
+    if (pid) setCoplannerProjectId((prev) => (prev == null ? pid : prev));
+  }, []);
   /** Cocoder 工作区状态（尚未开发，占位）；与其它 mode 打开项完全隔离 */
   const [cocoderState, setCocoderState] = useState(null);
   /** 当前活跃 Cowriter 文档类型（document/paper/flowbase），决定 pane 宽度方案；flowbase 用更宽的 cap */
@@ -1912,6 +1919,7 @@ function ChatConversationPanel({
         if (res && res.notFound === true) return false;
         const conv = res?.conversation;
         if (!conv) return false;
+        captureConversationBoundProject(conv);
         const raw = conv.messages && Array.isArray(conv.messages) ? conv.messages : [];
         // 防御：continue / 后台 run 正在 save_merged_conversation（message_order = delete+rpush 非原子）的
         // 瞬间，GET 可能读到空 message_order → 空 messages。本地已有内容时判定撞上写空窗，整段跳过这次覆盖
@@ -2636,6 +2644,7 @@ function ChatConversationPanel({
               return;
             }
             const conv = res?.conversation;
+            captureConversationBoundProject(conv);
             applyMessageWindowFromApiPayload(setMessageWindowMeta, conv);
             setConversationAttachments(Array.isArray(conv?.attachments) ? conv.attachments : []);
             setConversationMentionedDevices(Array.isArray(conv?.mentioned_devices) ? conv.mentioned_devices : []);
@@ -4802,6 +4811,8 @@ function ChatConversationPanel({
             onSelectLayoutMode={switchLeftPaneMode}
             onClosePane={exitLeftPaneLayout}
             projectId={coplannerProjectId}
+            userId={session?.user_id ? String(session.user_id) : ""}
+            onSelectProject={(pid) => setCoplannerProjectId(pid)}
             hideModeSwitcher={cowriterWideTreeActive}
           />
           <div

@@ -232,7 +232,7 @@ function RemoteCollabPresenceBar({
 
 /* ───────────────────────── 沉浸式任务图 ───────────────────────── */
 
-function ProjectGraphPanel({ projectId, userId }) {
+export function ProjectGraphPanel({ projectId, userId }) {
     /** WS 消息按 origin 滤自己（即便 MVP 未接 WS，也按 Web 同构保留 origin 身份） */
     const localOriginRef = useRef({
         userId: userId || null,

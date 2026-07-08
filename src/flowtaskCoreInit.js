@@ -293,4 +293,4 @@ configureFlowTaskCore({
     fetchUserProjects,
 });
 
-export { taskApi, getMutationHeaders, buildAuthHeaders };
+export { taskApi, getMutationHeaders, buildAuthHeaders, fetchUserProjects };
