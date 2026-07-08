@@ -960,6 +960,22 @@ function ChatConversationPanel({
     const pid = raw != null && String(raw).trim() ? String(raw).trim() : null;
     if (pid) setCoplannerProjectId((prev) => (prev == null ? pid : prev));
   }, []);
+  /** Coplanner 选/清项目：先翻本地 state（即时反馈），再落库 flowtask_project_id（刷新后 getConversation
+   *  能回填，见 captureConversationBoundProject）。传 null/空 = 解绑。落库失败仅告警，不回滚 UI。 */
+  const persistCoplannerProject = useCallback(
+    (pid) => {
+      const next = pid != null && String(pid).trim() ? String(pid).trim() : null;
+      setCoplannerProjectId(next);
+      const cid = String(panelId || "").trim();
+      if (!cid || typeof coreApi?.setConversationFlowtaskProject !== "function") return;
+      coreApi
+        .setConversationFlowtaskProject({ conversation_id: cid, flowtask_project_id: next })
+        .catch((e) => {
+          console.warn("[coplanner] persist flowtask_project_id failed", e);
+        });
+    },
+    [panelId, coreApi],
+  );
   /** Cocoder 工作区状态（尚未开发，占位）；与其它 mode 打开项完全隔离 */
   const [cocoderState, setCocoderState] = useState(null);
   /** 当前活跃 Cowriter 文档类型（document/paper/flowbase），决定 pane 宽度方案；flowbase 用更宽的 cap */
@@ -4812,7 +4828,7 @@ function ChatConversationPanel({
             onClosePane={exitLeftPaneLayout}
             projectId={coplannerProjectId}
             userId={session?.user_id ? String(session.user_id) : ""}
-            onSelectProject={(pid) => setCoplannerProjectId(pid)}
+            onSelectProject={(pid) => persistCoplannerProject(pid)}
             hideModeSwitcher={cowriterWideTreeActive}
           />
           <div

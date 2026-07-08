@@ -359,6 +359,16 @@ function registerIpcHandlers(opts) {
       { method: "POST", body: JSON.stringify(body || {}) },
     );
   });
+  ipcMain.handle("core:chat:setConversationFlowtaskProject", async (_event, payload) => {
+    const cid = String(payload?.conversation_id || payload?.conversationId || "").trim();
+    if (!cid) throw new Error("conversation_id is required");
+    const raw = payload?.flowtask_project_id;
+    const pid = raw == null ? null : String(raw).trim() || null;
+    return requestRuntimeWithAutoStart(
+      `/core/chat/conversations/${encodeURIComponent(cid)}/flowtask-project`,
+      { method: "POST", body: JSON.stringify({ flowtask_project_id: pid }) },
+    );
+  });
   ipcMain.handle("core:chat:deleteConversation", async (_event, conversationId) =>
     requestRuntimeWithAutoStart(`/core/chat/conversations/${encodeURIComponent(conversationId)}`, { method: "DELETE" }));
   ipcMain.handle("core:chat:setConversationTitle", async (_event, payload) => {

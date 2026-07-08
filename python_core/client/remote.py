@@ -403,6 +403,26 @@ class ClientRemote:
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
+    def set_conversation_flowtask_project(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        device_id: str,
+        conversation_id: str,
+        flowtask_project_id: Optional[str],
+    ) -> Dict[str, Any]:
+        """改绑 / 解绑此对话的 FlowTask 项目（Coplanner 项目选择器）。
+        flowtask_project_id 为 None / 空串即解绑。"""
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path=f"/api/conversations/{conversation_id}/flowtask_project",
+            token=access_token,
+            payload={"flowtask_project_id": flowtask_project_id},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
     def upload_flowdoc_snapshot(
         self,
         *,

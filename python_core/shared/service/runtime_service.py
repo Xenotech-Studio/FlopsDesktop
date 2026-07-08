@@ -1709,6 +1709,24 @@ class RuntimeService:
         )
         return result if isinstance(result, dict) else {"ok": True}
 
+    def set_conversation_flowtask_project(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Coplanner 项目选择器改绑 / 解绑：POST /api/conversations/{id}/flowtask_project。
+        renderer 传 flowtask_project_id（null / 空串 = 解绑）；后端只 patch 根 meta + 维护反向索引。"""
+        session = self._load_session_or_raise()
+        cid = str(payload.get("conversation_id") or "").strip()
+        if not cid:
+            raise RuntimeErrorResponse(400, "conversation_id is required")
+        raw = payload.get("flowtask_project_id")
+        pid = str(raw).strip() if raw is not None else ""
+        result = self.client_remote.set_conversation_flowtask_project(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            conversation_id=cid,
+            flowtask_project_id=pid or None,
+        )
+        return result if isinstance(result, dict) else {"ok": True}
+
     def get_model_config(self) -> Dict[str, Any]:
         session = self._load_session_or_raise()
         payload = self.client_remote.get_model_config(

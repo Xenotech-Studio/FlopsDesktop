@@ -317,6 +317,15 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                     else:
                         _json_response(self, 400, {"ok": False, "error": "conversation id required"})
                     return
+                if path.startswith("/core/chat/conversations/") and path.endswith("/flowtask-project"):
+                    conv_id = path[: -len("/flowtask-project")].rsplit("/", 1)[-1]
+                    if conv_id:
+                        merged = dict(payload) if isinstance(payload, dict) else {}
+                        merged["conversation_id"] = conv_id
+                        _json_response(self, 200, service.set_conversation_flowtask_project(merged))
+                    else:
+                        _json_response(self, 400, {"ok": False, "error": "conversation id required"})
+                    return
                 if path.startswith("/core/chat/conversations/") and path.endswith("/title"):
                     conv_id = path[: -len("/title")].rsplit("/", 1)[-1]
                     if conv_id:

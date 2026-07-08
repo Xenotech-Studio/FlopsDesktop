@@ -86,6 +86,7 @@ contextBridge.exposeInMainWorld("flopsCore", {
     ipcRenderer.invoke("core:chat:getConversationMeta", { conversationId }),
   getConversationMessagesBefore: (payload) => ipcRenderer.invoke("core:chat:getConversationMessagesBefore", payload),
   patchCowriterLayout: (payload) => ipcRenderer.invoke("core:chat:patchCowriterLayout", payload),
+  setConversationFlowtaskProject: (payload) => ipcRenderer.invoke("core:chat:setConversationFlowtaskProject", payload),
   deleteConversation: (conversationId) => ipcRenderer.invoke("core:chat:deleteConversation", conversationId),
   /** 用户手动改对话标题（后端置 title_user_set，自动起名 agent 不再覆盖） */
   setConversationTitle: (payload) => ipcRenderer.invoke("core:chat:setConversationTitle", payload),
