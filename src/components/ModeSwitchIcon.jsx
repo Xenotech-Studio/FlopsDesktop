@@ -13,7 +13,7 @@ export default function ModeSwitchIcon({ Icon, size = 14, strokeWidth = 2, badge
   }
   const badgeSize = size * 0.65;
   const notchPx = size * 0.6; // 缺口半径：够大让循环箭头完全避让主体图标
-  const shiftPx = size * 0.06; // 角标向右下角外推量（≈0.85px @ size14；再大会挂出图标外）
+  const shiftPx = size * 0.1; // 角标向右下角外推量（≈1.4px @ size14；用户确认更贴角的偏移）
   return (
     <span
       className={`mode-switch-icon${className ? ` ${className}` : ""}`}
