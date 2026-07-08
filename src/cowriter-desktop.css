@@ -1945,10 +1945,10 @@ html[data-theme="dark"] .sidebar-mode-switcher__seg--active {
   .sidebar-mode-switcher__seg:not(.sidebar-mode-switcher__seg--active) .sidebar-mode-switcher__label {
     display: none;
   }
-  /* 选中项：吃满未选中项让出的余量（解除 84px 等宽封顶） */
+  /* 选中项：吸收余量但不超过 84px（与宽屏三栏等分时每个 seg 同宽） */
   .sidebar-mode-switcher__seg--active {
     flex: 1 1 0;
-    max-width: none;
+    max-width: 84px;
   }
 }
 
