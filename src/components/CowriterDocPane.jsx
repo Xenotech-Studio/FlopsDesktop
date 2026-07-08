@@ -10,6 +10,7 @@ import { FastapiWSProvider } from '../flowdoc-editor-core/SyncProvider.js';
 import { DocTreeManager } from '../tree/DocTreeManager.js';
 import { formatFlowDocCardHeaderTitle, useFlowDocItemTitle, FlowBaseView, setFlowBaseAuthProvider, setFlowBaseApiBaseUrl } from '../flops-chat-ui';
 import CowriterFlowDocTreeSidebar from './CowriterFlowDocTreeSidebar.jsx';
+import SidebarModeSwitcher from './SidebarModeSwitcher.jsx';
 import FlowDocToast from './FlowDocToast.jsx';
 import { normalizeCowriterChromeTextPreset } from '../utils/cowriterEditorChromePreset.js';
 import { isCowriterCreateDraftDocId } from '../utils/cowriterCreateDocDraft.js';
@@ -1102,6 +1103,10 @@ export default function CowriterDocPane({
   onPickSelectionAsChatRef = null,
   /** 全文→聊天引用：可选回调；签名 (docId, { label }) => void。tab 右键菜单"引用全文到对话"启用条件 */
   onPickDocAsChatRef = null,
+  /** 左侧工作区当前模式（"cowriter"|"coplanner"|"cocoder"）；提供时 floating bar 渲染三态切换器 */
+  layoutMode = null,
+  /** 切换左侧工作区模式的回调；签名 (mode) => void */
+  onSelectLayoutMode = null,
 }) {
   const ids = useMemo(() => (Array.isArray(openDocIds) ? openDocIds : []), [openDocIds]);
   // #2 文档面板懒挂载：只挂载「当前活动 + 曾经被切到过」的文档 session，避免一次性
@@ -1546,6 +1551,11 @@ export default function CowriterDocPane({
         />
       ) : null}
       <div className="cowriter-doc-floating-bar">
+        {layoutMode && onSelectLayoutMode ? (
+          <div className="cowriter-doc-mode-switch-slot">
+            <SidebarModeSwitcher mode={layoutMode} onSelectMode={onSelectLayoutMode} />
+          </div>
+        ) : null}
         <div
           className={`cowriter-doc-paper-header-center${
             ids.length > 1 ? ' cowriter-doc-paper-header-center--with-tabs' : ''

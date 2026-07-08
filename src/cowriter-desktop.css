@@ -1818,3 +1818,115 @@ html[data-theme="dark"] .cowriter-flowdoc-tree-panel-close:hover {
   text-decoration: underline;
   text-underline-offset: 2px;
 }
+
+/* ====================== 左侧工作区三态切换器（文档｜项目｜代码） ====================== */
+
+/* floating bar 最左槽：不参与 tab 等分（flex:1 的 .cowriter-doc-tabs 在其右侧撑开） */
+.cowriter-doc-mode-switch-slot {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  margin-right: 8px;
+}
+
+/* 灰色轨道 + 选中项白色浮片（与 FlowTask ProjectViewToggle 同构） */
+.sidebar-mode-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: var(--cowriter-doc-tab-capsule-height);
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--color-bg-muted, #f3f4f6);
+  box-sizing: border-box;
+}
+
+html[data-theme="dark"] .sidebar-mode-switcher {
+  background: color-mix(in srgb, var(--color-bg) 72%, var(--color-border));
+}
+
+.sidebar-mode-switcher__seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 100%;
+  margin: 0;
+  padding: 0 10px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color 0.15s ease,
+    background 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.sidebar-mode-switcher__seg:hover:not(.sidebar-mode-switcher__seg--active) {
+  color: var(--color-text);
+}
+
+.sidebar-mode-switcher__seg--active {
+  color: var(--color-text);
+  background: var(--color-bg, #ffffff);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+  cursor: default;
+}
+
+html[data-theme="dark"] .sidebar-mode-switcher__seg--active {
+  background: color-mix(in srgb, var(--color-bg) 92%, #fff 8%);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+}
+
+.sidebar-mode-switcher__seg:focus-visible {
+  outline: 2px solid var(--color-accent, #2563eb);
+  outline-offset: 2px;
+}
+
+.sidebar-mode-switcher__icon {
+  flex-shrink: 0;
+}
+
+/* ====================== Coplanner / Cocoder 占位面板 ====================== */
+
+.left-pane-placeholder__body {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  box-sizing: border-box;
+}
+
+.left-pane-placeholder__card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  text-align: center;
+  color: var(--color-text-muted);
+}
+
+.left-pane-placeholder__title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.left-pane-placeholder__hint {
+  margin: 0;
+  font-size: 13px;
+  color: var(--color-text-muted);
+}
+
+.left-pane-placeholder__meta {
+  margin: 4px 0 0;
+  font-size: 11px;
+  opacity: 0.7;
+}
