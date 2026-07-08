@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { X, Folder } from "lucide-react";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import CoplannerProjectTreeSidebar from "./CoplannerProjectTreeSidebar.jsx";
@@ -8,24 +8,107 @@ import { fetchUserProjects } from "../flowtaskCoreInit.js";
 const COPLANNER_TREE_PANEL_ID = "coplanner-project-tree-panel";
 
 /**
- * Coplanner 左侧工作区（FlowTask 项目画布）。
- * - 已绑定项目：直接挂 ProjectGraphPanel（ReactFlow 画布 + 协作），满屏 full-bleed，
- *   floating bar 绝对定位覆盖顶部，与 Cowriter 分屏几何一致。ProjectGraphPanel 内部自带
- *   ReactFlowProvider，无需在此再包一层。
- * - 未绑定项目：展示项目选择器（同源 /api/flowtask/projects），选中后经 onSelectProject
- *   上抛，由父级写 coplannerProjectId。
+ * 拉取用户项目列表（与项目胶囊下拉 / 侧栏 / 选择器同源 /api/flowtask/projects）。
+ * CoplannerPane 用它解析顶部 tab 的项目名称，并把结果透传给选择器（避免重复请求）。
+ */
+function useUserProjects() {
+  const [projects, setProjects] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    (async () => {
+      try {
+        const list = await fetchUserProjects();
+        if (!cancelled) setProjects(Array.isArray(list) ? list : []);
+      } catch (e) {
+        if (!cancelled) setError(e?.message || String(e));
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  return { projects, loading, error };
+}
+
+/** 与 CowriterDocTabSegment 同款：灰色轨道 + 选中项白色浮片；多项目时可关单页。 */
+function CoplannerProjectTab({ pid, name, isActive, onSelect, onCloseTab, allowClose }) {
+  const label = name || pid || "—";
+  return (
+    <div
+      className={`cowriter-doc-tab-segment${isActive ? " cowriter-doc-tab-segment--active" : ""}`}
+      role="none"
+    >
+      <button
+        type="button"
+        className="cowriter-doc-tab-segment-main"
+        role="tab"
+        aria-selected={isActive}
+        id={`coplanner-tab-${pid}`}
+        onClick={() => onSelect(pid)}
+        title={label}
+      >
+        <span className="cowriter-doc-tab-segment-label">{label}</span>
+      </button>
+      {allowClose ? (
+        <button
+          type="button"
+          className="cowriter-doc-tab-segment-dismiss"
+          aria-label={`关闭项目 ${label}`}
+          title="关闭此项目"
+          onClick={(e) => {
+            e.stopPropagation();
+            onCloseTab(pid);
+          }}
+        >
+          <X className="cowriter-doc-tab-segment-dismiss-icon" size={10} strokeWidth={2} aria-hidden />
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * Coplanner 左侧工作区（FlowTask 项目画布）——支持多项目 tab（对标 CowriterDocPane 的文档 tab）。
+ * - 顶部 floating bar 渲染所有已打开项目的 tab（>1 时），点击切换 activeProjectId，X 关单项目。
+ * - 已选中项目：挂 ProjectGraphPanel（ReactFlow 画布 + 协作），满屏 full-bleed；切 tab 按 activeProjectId
+ *   remount（从服务端重载，避免隐藏画布的 ReactFlow 尺寸/多路协作连接问题）。
+ * - 未打开任何项目：展示项目选择器（同源 /api/flowtask/projects），选中后经 onSelectProject 上抛，
+ *   由父级加入 openProjectIds 并设为 active。
  * 复用 Cowriter 的分屏外壳（.cowriter-doc-pane + floating bar），保证左右分屏几何一致。
  */
 export default function CoplannerPane({
   layoutMode,
   onSelectLayoutMode,
   onClosePane,
-  projectId = null,
+  openProjectIds = [],
+  activeProjectId = null,
   userId = "",
   onSelectProject,
+  onCloseProject,
   hideModeSwitcher = false,
 }) {
-  const hasProject = projectId != null && String(projectId).trim() !== "";
+  const ids = useMemo(
+    () => (Array.isArray(openProjectIds) ? openProjectIds.map((x) => String(x)) : []),
+    [openProjectIds],
+  );
+  const activeId = activeProjectId != null ? String(activeProjectId) : null;
+  const hasActiveProject = activeId != null && ids.includes(activeId);
+
+  const { projects, loading, error } = useUserProjects();
+  const nameById = useMemo(() => {
+    const m = {};
+    for (const p of Array.isArray(projects) ? projects : []) {
+      if (p?.id != null) m[String(p.id)] = p.name || "(未命名)";
+    }
+    return m;
+  }, [projects]);
+
   // 窄屏（无 wide-tree 侧栏）下由目录图标开合的内联项目树叠层。wide-tree 时外置侧栏常驻，
   // 此处双图标组合整体隐藏，叠层也不渲染，避免两处项目树并存。
   const [treeOpen, setTreeOpen] = useState(false);
@@ -34,6 +117,7 @@ export default function CoplannerPane({
     // 切到 wide-tree（外置侧栏接管）时收起内联叠层，避免复现时残留展开态
     if (hideModeSwitcher && treeOpen) setTreeOpen(false);
   }, [hideModeSwitcher, treeOpen]);
+
   const handleTreeSelectProject = useCallback(
     (pid, proj) => {
       onSelectProject?.(pid, proj);
@@ -41,6 +125,21 @@ export default function CoplannerPane({
     },
     [onSelectProject],
   );
+
+  const handleSelectTab = useCallback(
+    (pid) => {
+      onSelectProject?.(String(pid), nameById[String(pid)] ? { id: pid, name: nameById[String(pid)] } : null);
+    },
+    [onSelectProject, nameById],
+  );
+
+  const handleCloseTab = useCallback(
+    (pid) => {
+      onCloseProject?.(String(pid));
+    },
+    [onCloseProject],
+  );
+
   return (
     <aside
       className={`cowriter-doc-pane left-pane-placeholder left-pane-placeholder--coplanner${
@@ -53,16 +152,16 @@ export default function CoplannerPane({
           open={treeOpen}
           onClose={() => setTreeOpen(false)}
           panelId={COPLANNER_TREE_PANEL_ID}
-          selectedProjectId={projectId}
+          selectedProjectId={activeId}
           onSelectProject={handleTreeSelectProject}
         />
       ) : null}
       <div className="cowriter-doc-floating-bar">
-        <div className="cowriter-doc-tabs">
-          {/* wide-tree 下侧栏 header 已有切换器，这里隐藏双图标组合，避免并存 */}
-          {hideModeSwitcher ? null : (
-            <div className="cowriter-doc-tabs-scroll">
-              <div className="cowriter-doc-tabs-track">
+        <div className="cowriter-doc-tabs" role="tablist" aria-label="已打开的项目">
+          <div className="cowriter-doc-tabs-scroll">
+            <div className="cowriter-doc-tabs-track">
+              {/* wide-tree 下侧栏 header 已有切换器，这里隐藏双图标组合，避免并存 */}
+              {showInlineTree ? (
                 <LeftPaneLeadControls
                   mode={layoutMode}
                   onSelectMode={onSelectLayoutMode}
@@ -71,9 +170,22 @@ export default function CoplannerPane({
                   treeOpen={treeOpen}
                   treeAriaControls={COPLANNER_TREE_PANEL_ID}
                 />
-              </div>
+              ) : null}
+              {ids.length > 1
+                ? ids.map((pid) => (
+                    <CoplannerProjectTab
+                      key={pid}
+                      pid={pid}
+                      name={nameById[pid]}
+                      isActive={pid === activeId}
+                      onSelect={handleSelectTab}
+                      onCloseTab={handleCloseTab}
+                      allowClose
+                    />
+                  ))
+                : null}
             </div>
-          )}
+          </div>
         </div>
         <div className="cowriter-doc-close-slot">
           <button
@@ -87,49 +199,33 @@ export default function CoplannerPane({
           </button>
         </div>
       </div>
-      {hasProject ? (
-        <ProjectGraphPanel projectId={String(projectId)} userId={userId} />
+      {hasActiveProject ? (
+        <ProjectGraphPanel key={activeId} projectId={activeId} userId={userId} />
       ) : (
-        <CoplannerProjectPicker onSelectProject={onSelectProject} />
+        <CoplannerProjectPicker
+          projects={projects}
+          loading={loading}
+          error={error}
+          onSelectProject={onSelectProject}
+        />
       )}
     </aside>
   );
 }
 
 /**
- * 项目选择器：此对话尚未绑定 FlowTask 项目时的兜底。列表与 index.js 项目胶囊下拉同源
- * （/api/flowtask/projects，归档置底 + 名称本地化排序）。选中后由父级设 coplannerProjectId。
+ * 项目选择器：此对话尚未打开任何 FlowTask 项目时的兜底。列表与 index.js 项目胶囊下拉同源
+ * （/api/flowtask/projects，归档置底 + 名称本地化排序）。选中后由父级加入 openProjectIds 并设为 active。
  */
-function CoplannerProjectPicker({ onSelectProject }) {
-  const [projects, setProjects] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
-    (async () => {
-      try {
-        const list = await fetchUserProjects();
-        if (cancelled) return;
-        const sorted = [...(Array.isArray(list) ? list : [])].sort((a, b) => {
-          const aa = a?.archived ? 1 : 0;
-          const ab = b?.archived ? 1 : 0;
-          if (aa !== ab) return aa - ab;
-          return String(a?.name || "").localeCompare(String(b?.name || ""), "zh-Hans-CN");
-        });
-        setProjects(sorted);
-      } catch (e) {
-        if (!cancelled) setError(e?.message || String(e));
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+function CoplannerProjectPicker({ projects, loading, error, onSelectProject }) {
+  const sorted = useMemo(() => {
+    return [...(Array.isArray(projects) ? projects : [])].sort((a, b) => {
+      const aa = a?.archived ? 1 : 0;
+      const ab = b?.archived ? 1 : 0;
+      if (aa !== ab) return aa - ab;
+      return String(a?.name || "").localeCompare(String(b?.name || ""), "zh-Hans-CN");
+    });
+  }, [projects]);
 
   const handlePick = useCallback(
     (proj) => {
@@ -143,20 +239,20 @@ function CoplannerProjectPicker({ onSelectProject }) {
     <div className="left-pane-placeholder__body">
       <div className="coplanner-picker">
         <h3 className="coplanner-picker__title">选择项目</h3>
-        <p className="coplanner-picker__hint">此对话尚未绑定项目，选择一个开始规划。</p>
+        <p className="coplanner-picker__hint">此对话尚未打开项目，选择一个开始规划。</p>
         {error ? (
           <p className="coplanner-picker__empty" role="alert">
             {error}
           </p>
-        ) : loading ? (
+        ) : loading && !sorted.length ? (
           <p className="coplanner-picker__empty" aria-live="polite">
             正在加载项目…
           </p>
-        ) : projects.length === 0 ? (
+        ) : sorted.length === 0 ? (
           <p className="coplanner-picker__empty">暂无项目。</p>
         ) : (
           <ul className="coplanner-picker__list">
-            {projects.map((p) => (
+            {sorted.map((p) => (
               <li key={String(p.id)}>
                 <button
                   type="button"
