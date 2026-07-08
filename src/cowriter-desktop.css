@@ -1880,13 +1880,18 @@ html[data-theme="dark"] .sidebar-mode-switcher {
   background: var(--color-bg, #ffffff);
   /* 与 .cowriter-doc-tab-segment--active 同款细边框 */
   border-color: color-mix(in srgb, var(--color-border, #e5e5e5) 72%, transparent);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+  /* 零偏移对称光晕，对齐 .cowriter-doc-tab-segment--active（原 0 1px 2px 的 1px 下偏移造成上轻下重） */
+  box-shadow:
+    0 0 10px color-mix(in srgb, var(--color-text, #111111) 6%, transparent),
+    0 0 32px color-mix(in srgb, var(--color-text, #111111) 5%, transparent);
   cursor: default;
 }
 
 html[data-theme="dark"] .sidebar-mode-switcher__seg--active {
   background: color-mix(in srgb, var(--color-bg) 92%, #fff 8%);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+  box-shadow:
+    0 0 20px rgba(0, 0, 0, 0.5),
+    0 0 1px rgba(0, 0, 0, 0.55);
 }
 
 .sidebar-mode-switcher__seg:focus-visible {
