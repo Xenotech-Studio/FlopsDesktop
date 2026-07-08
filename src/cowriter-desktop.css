@@ -1623,6 +1623,11 @@ html[data-theme="dark"] .cowriter-flowdoc-tree-panel--dialog.cowriter-flowdoc-tr
   display: flex;
   align-items: center;
   min-width: 0;
+  /* 必须 flex:1 撑满：内部 .sidebar-mode-switcher 有 container-type:inline-size
+     （= contain:inline-size），其固有 inline 尺寸不参与父级内容测量，若槽不 grow
+     则塌成 0 宽 → switcher width:100% 解析成 0 → 容器查询恒 <200px（全 icon）、
+     选中项文字被裁没、灰底 0 宽不可见。给槽 flex:1 让 width:100% 对齐真实侧栏宽度。 */
+  flex: 1;
 }
 
 .cowriter-flowdoc-tree-panel-close {
