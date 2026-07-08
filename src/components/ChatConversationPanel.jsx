@@ -38,6 +38,7 @@ import CoplannerPane from "./CoplannerPane.jsx";
 import CocoderPane from "./CocoderPane.jsx";
 import SidebarModeSwitcher from "./SidebarModeSwitcher.jsx";
 import CowriterFlowDocTreeSidebar from "./CowriterFlowDocTreeSidebar.jsx";
+import CoplannerProjectTreeSidebar from "./CoplannerProjectTreeSidebar.jsx";
 import LeftPaneSidebarPlaceholder from "./LeftPaneSidebarPlaceholder.jsx";
 import { DocTreeManager } from "../tree/DocTreeManager.js";
 import {
@@ -4742,6 +4743,14 @@ function ChatConversationPanel({
               openDocIds={cowriterOpenDocIds}
               onOpenDocument={openDocFromExternalTree}
               cacheKey={`${session?.user_id || "anon"}@${session?.server_base_url || ""}`}
+              headerSlot={
+                <SidebarModeSwitcher mode={chatLayoutMode} onSelectMode={switchLeftPaneMode} />
+              }
+            />
+          ) : coplannerVisible ? (
+            <CoplannerProjectTreeSidebar
+              selectedProjectId={coplannerProjectId}
+              onSelectProject={(pid) => persistCoplannerProject(pid)}
               headerSlot={
                 <SidebarModeSwitcher mode={chatLayoutMode} onSelectMode={switchLeftPaneMode} />
               }

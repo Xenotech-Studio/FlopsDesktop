@@ -2219,3 +2219,127 @@ html[data-theme="dark"] .sidebar-mode-switcher__seg--active {
   color: var(--color-text-muted);
   background: color-mix(in srgb, var(--color-text, #111111) 8%, transparent);
 }
+
+/* ============ Coplanner wide-tree 侧栏：项目列表（活跃 + 已归档折叠） ============ */
+.coplanner-tree-list {
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.coplanner-tree-group {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.coplanner-tree-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-height: 30px;
+  margin: 0;
+  padding: 6px 12px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-body, #262626);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  box-sizing: border-box;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.coplanner-tree-item:hover {
+  background: var(--color-bg-muted, #f3f4f6);
+  color: var(--color-text, #111111);
+}
+
+.coplanner-tree-item--active,
+.coplanner-tree-item--active:hover {
+  background: color-mix(in srgb, var(--color-text, #111111) 8%, transparent);
+  color: var(--color-text, #111111);
+  font-weight: 600;
+}
+
+html[data-theme="dark"] .coplanner-tree-item:hover {
+  background: color-mix(in srgb, var(--color-text, #ffffff) 8%, transparent);
+}
+
+html[data-theme="dark"] .coplanner-tree-item--active,
+html[data-theme="dark"] .coplanner-tree-item--active:hover {
+  background: color-mix(in srgb, var(--color-text, #ffffff) 14%, transparent);
+}
+
+.coplanner-tree-item-icon {
+  flex-shrink: 0;
+  color: var(--color-text-muted);
+}
+
+.coplanner-tree-item--active .coplanner-tree-item-icon {
+  color: var(--color-text, #111111);
+}
+
+.coplanner-tree-item-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 已归档折叠区 */
+.coplanner-tree-archived {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--color-border, #e5e5e5) 60%, transparent);
+}
+
+.coplanner-tree-archived-toggle {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  min-height: 28px;
+  margin: 0;
+  padding: 5px 12px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-muted);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.coplanner-tree-archived-toggle:hover {
+  background: var(--color-bg-muted, #f3f4f6);
+  color: var(--color-text, #111111);
+}
+
+html[data-theme="dark"] .coplanner-tree-archived-toggle:hover {
+  background: color-mix(in srgb, var(--color-text, #ffffff) 8%, transparent);
+}
+
+.coplanner-tree-archived-chevron {
+  flex-shrink: 0;
+  transition: transform 0.15s ease;
+}
+
+.coplanner-tree-archived-toggle--open .coplanner-tree-archived-chevron {
+  transform: rotate(90deg);
+}
+
+.coplanner-tree-archived-label {
+  flex: 1;
+  min-width: 0;
+}
+
+.coplanner-tree-archived-count {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--color-text-muted);
+}
