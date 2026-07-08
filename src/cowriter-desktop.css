@@ -592,6 +592,17 @@ html[data-theme="dark"] .cowriter-doc-pane {
   --cowriter-rich-editor-content-inset-top: 92px;
 }
 
+/*
+ * coplanner 项目 tab 与 cowriter 文档 tab 共用 .cowriter-doc-tab-segment：
+ * flex:1 1 0 等分 + width:fit-content 让胶囊贴内容宽。文档标题长，撑到 72px 地板之上；
+ * 项目名短，塌到 72px 地板显得比文档 tab 窄。用与文档 tab 同一策略（提高 min-width 地板）
+ * 抬高项目 tab 下限，使短项目名也有舒适宽度。
+ * 特指性 (0,2,0) 覆盖 .cowriter-doc-pane 上的 72px 定义。
+ */
+.cowriter-doc-pane.left-pane-placeholder--coplanner {
+  --cowriter-doc-tab-min-width: 112px;
+}
+
 /* 标签 + 关闭：悬浮在正文之上（不占文档流高度）；顶/左/右与关闭钮顶/右同一内边距 */
 .cowriter-doc-floating-bar {
   position: absolute;
