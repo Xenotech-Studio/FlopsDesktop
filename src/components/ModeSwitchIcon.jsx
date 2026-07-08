@@ -11,12 +11,18 @@ export default function ModeSwitchIcon({ Icon, size = 14, strokeWidth = 2, badge
   if (!badge) {
     return <Icon size={size} strokeWidth={strokeWidth} aria-hidden className={className} />;
   }
-  const badgeSize = size * 0.5;
-  const notchPx = size * 0.36; // 缺口半径（与角标略大，留一圈呼吸位）
+  const badgeSize = size * 0.65;
+  const notchPx = size * 0.6; // 缺口半径：够大让循环箭头完全避让主体图标
+  const shiftPx = size * 0.06; // 角标向右下角外推量（≈0.85px @ size14；再大会挂出图标外）
   return (
     <span
       className={`mode-switch-icon${className ? ` ${className}` : ""}`}
-      style={{ width: size, height: size, "--msi-notch": `${notchPx}px` }}
+      style={{
+        width: size,
+        height: size,
+        "--msi-notch": `${notchPx}px`,
+        "--msi-shift": `${shiftPx}px`,
+      }}
       aria-hidden
     >
       <Icon size={size} strokeWidth={strokeWidth} className="mode-switch-icon__main" aria-hidden />

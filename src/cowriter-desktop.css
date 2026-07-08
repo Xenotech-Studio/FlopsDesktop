@@ -1539,9 +1539,11 @@ html[data-theme="dark"] .cowriter-doc-catalog-inline-btn:hover {
 
 .mode-switch-icon__badge {
   position: absolute;
-  right: 0;
-  bottom: 0;
-  color: var(--color-accent, #2563eb);
+  /* 往右下角外推 --msi-shift（负偏移），让角标更贴角、离主体图形更远 */
+  right: calc(-1 * var(--msi-shift, 0px));
+  bottom: calc(-1 * var(--msi-shift, 0px));
+  /* 与主体图标同色（不再独立 accent） */
+  color: currentColor;
 }
 
 /* ── 双图标组合（模式下拉 + 目录）：并排两个图标共处一个灰底胶囊 ── */
