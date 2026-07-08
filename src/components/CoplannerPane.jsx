@@ -1,8 +1,11 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { X, Folder } from "lucide-react";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
+import CoplannerProjectTreeSidebar from "./CoplannerProjectTreeSidebar.jsx";
 import { ProjectGraphPanel } from "./ProjectWorkspace.jsx";
 import { fetchUserProjects } from "../flowtaskCoreInit.js";
+
+const COPLANNER_TREE_PANEL_ID = "coplanner-project-tree-panel";
 
 /**
  * Coplanner 左侧工作区（FlowTask 项目画布）。
@@ -23,8 +26,37 @@ export default function CoplannerPane({
   hideModeSwitcher = false,
 }) {
   const hasProject = projectId != null && String(projectId).trim() !== "";
+  // 窄屏（无 wide-tree 侧栏）下由目录图标开合的内联项目树叠层。wide-tree 时外置侧栏常驻，
+  // 此处双图标组合整体隐藏，叠层也不渲染，避免两处项目树并存。
+  const [treeOpen, setTreeOpen] = useState(false);
+  const showInlineTree = !hideModeSwitcher;
+  useEffect(() => {
+    // 切到 wide-tree（外置侧栏接管）时收起内联叠层，避免复现时残留展开态
+    if (hideModeSwitcher && treeOpen) setTreeOpen(false);
+  }, [hideModeSwitcher, treeOpen]);
+  const handleTreeSelectProject = useCallback(
+    (pid, proj) => {
+      onSelectProject?.(pid, proj);
+      setTreeOpen(false);
+    },
+    [onSelectProject],
+  );
   return (
-    <aside className="cowriter-doc-pane left-pane-placeholder left-pane-placeholder--coplanner" aria-label="项目工作区">
+    <aside
+      className={`cowriter-doc-pane left-pane-placeholder left-pane-placeholder--coplanner${
+        showInlineTree && treeOpen ? " cowriter-doc-pane--flowdoc-tree-open" : ""
+      }`}
+      aria-label="项目工作区"
+    >
+      {showInlineTree ? (
+        <CoplannerProjectTreeSidebar
+          open={treeOpen}
+          onClose={() => setTreeOpen(false)}
+          panelId={COPLANNER_TREE_PANEL_ID}
+          selectedProjectId={projectId}
+          onSelectProject={handleTreeSelectProject}
+        />
+      ) : null}
       <div className="cowriter-doc-floating-bar">
         <div className="cowriter-doc-tabs">
           {/* wide-tree 下侧栏 header 已有切换器，这里隐藏双图标组合，避免并存 */}
@@ -34,7 +66,10 @@ export default function CoplannerPane({
                 <LeftPaneLeadControls
                   mode={layoutMode}
                   onSelectMode={onSelectLayoutMode}
-                  catalogMode="menu"
+                  catalogMode="tree"
+                  onToggleTree={() => setTreeOpen((v) => !v)}
+                  treeOpen={treeOpen}
+                  treeAriaControls={COPLANNER_TREE_PANEL_ID}
                 />
               </div>
             </div>

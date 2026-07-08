@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronRight, Folder } from "lucide-react";
+import { ChevronRight, Folder, X } from "lucide-react";
 import { fetchUserProjects } from "../flowtaskCoreInit.js";
 
 /**
- * Coplanner wide-tree 侧栏：项目列表（对标 FlowTask 独立站 LeftSidebar 的活跃/归档两段）。
- * 复用 Cowriter 文档树侧栏的外壳类名（.cowriter-flowdoc-tree-panel*），继承 wide-tree 下的
- * 透明底 / 无边框 / 头部内边距等样式；正文用 .coplanner-tree-* 自有样式（点击项目 = 选中高亮）。
+ * Coplanner 项目列表侧栏（对标 FlowTask 独立站 LeftSidebar 的活跃/归档两段）。
+ * 复用 Cowriter 文档树侧栏的外壳类名（.cowriter-flowdoc-tree-panel*）。两种呈现：
+ *   - wide-tree（默认，overlay=false）：外置常驻侧栏，透明底 / 无边框 / 常开。
+ *   - 内联叠层（overlay=true，即传入 onClose）：窄屏下由目录图标开合的滑动面板，
+ *     自带 backdrop + 关闭按钮，随 open 平移进出（对标 CowriterFlowDocTreeSidebar）。
  *
  * 数据自取（与 index.js 项目胶囊、CoplannerPane 选择器同源 /api/flowtask/projects），
  * 避免把 projects 一路穿过 ChatConversationPanel；也接受 projects prop 覆盖（若父级已有）。
@@ -14,13 +16,20 @@ import { fetchUserProjects } from "../flowtaskCoreInit.js";
  * @param {string|null} props.selectedProjectId 当前选中项目 id
  * @param {(pid: string, proj: object) => void} props.onSelectProject 选中项目回调
  * @param {React.ReactNode} [props.headerSlot] 头部槽（wide-tree 下渲染模式切换器）
+ * @param {boolean} [props.open] 内联叠层是否展开（仅 overlay 模式生效）
+ * @param {() => void} [props.onClose] 关闭回调；传入即启用内联叠层模式（backdrop + 关闭按钮 + 滑动）
+ * @param {string} [props.panelId] 面板 id（供目录图标 aria-controls 指向）
  */
 export default function CoplannerProjectTreeSidebar({
   projects: projectsProp = null,
   selectedProjectId = null,
   onSelectProject,
   headerSlot = null,
+  open = true,
+  onClose = null,
+  panelId = null,
 }) {
+  const overlay = typeof onClose === "function";
   const controlled = Array.isArray(projectsProp);
   const [projects, setProjects] = useState(() => (controlled ? projectsProp : []));
   const [loading, setLoading] = useState(!controlled);
@@ -94,20 +103,47 @@ export default function CoplannerProjectTreeSidebar({
     );
   };
 
+  // overlay 模式随 open 开合；wide-tree 常驻恒 --open。
+  const panelOpen = overlay ? open : true;
+
   return (
-    <div
-      className="cowriter-flowdoc-tree-panel cowriter-flowdoc-tree-panel--open"
-      role="region"
-      aria-label="项目目录"
-    >
-      <div className="cowriter-flowdoc-tree-panel-header">
-        {headerSlot ? (
-          <div className="cowriter-flowdoc-tree-panel-header-slot">{headerSlot}</div>
-        ) : (
-          <span className="cowriter-flowdoc-tree-panel-title">项目目录</span>
-        )}
-      </div>
-      <div className="cowriter-flowdoc-tree-panel-body">
+    <>
+      {overlay ? (
+        <div
+          className={`cowriter-flowdoc-tree-backdrop${
+            panelOpen ? " cowriter-flowdoc-tree-backdrop--visible" : ""
+          }`}
+          aria-hidden={!panelOpen}
+          onClick={onClose}
+        />
+      ) : null}
+      <div
+        id={panelId || undefined}
+        className={`cowriter-flowdoc-tree-panel${panelOpen ? " cowriter-flowdoc-tree-panel--open" : ""}`}
+        role={overlay ? "dialog" : "region"}
+        aria-modal={overlay ? "false" : undefined}
+        aria-label="项目目录"
+        aria-hidden={overlay ? !panelOpen : undefined}
+      >
+        <div className="cowriter-flowdoc-tree-panel-header">
+          {headerSlot ? (
+            <div className="cowriter-flowdoc-tree-panel-header-slot">{headerSlot}</div>
+          ) : (
+            <span className="cowriter-flowdoc-tree-panel-title">项目目录</span>
+          )}
+          {overlay ? (
+            <button
+              type="button"
+              className="cowriter-flowdoc-tree-panel-close"
+              onClick={onClose}
+              aria-label="关闭项目目录"
+              title="关闭"
+            >
+              <X size={16} strokeWidth={2} aria-hidden />
+            </button>
+          ) : null}
+        </div>
+        <div className="cowriter-flowdoc-tree-panel-body">
         {error ? (
           <p className="cowriter-flowdoc-tree-error">{error}</p>
         ) : loading && !projects.length ? (
@@ -149,7 +185,8 @@ export default function CoplannerProjectTreeSidebar({
             ) : null}
           </div>
         )}
+        </div>
       </div>
-    </div>
+    </>
   );
 }
