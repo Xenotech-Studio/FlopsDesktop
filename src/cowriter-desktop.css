@@ -1855,7 +1855,7 @@ html[data-theme="dark"] .cowriter-flowdoc-tree-panel-close:hover {
   box-sizing: border-box;
   /* 与 .cowriter-doc-tabs-scroll 同构：填满可用宽度(width:100%) + 宽屏封顶(max-width) + 可收缩(min-width:0) */
   width: 100%;
-  max-width: 320px;
+  max-width: 240px;
   min-width: 0;
   /* 以自身 inline-size 作为查询容器：窄屏未选中项缩为纯图标（见下方 @container） */
   container-type: inline-size;
@@ -1874,7 +1874,7 @@ html[data-theme="dark"] .sidebar-mode-switcher {
   /* 与 .cowriter-doc-tab-segment 同构：等分填充(flex:1 1 0) + 可收缩(min-width:0) + 单段封顶(max-width) */
   flex: 1 1 0;
   min-width: 0;
-  max-width: 110px;
+  max-width: 84px;
   overflow: hidden;
   /* 与 .cowriter-doc-tab-segment-main 同垂直节奏(6/5) + .cowriter-doc-tab-segment 的 1px 边框 → 同为 30px 高 */
   padding: 6px 12px 5px;
