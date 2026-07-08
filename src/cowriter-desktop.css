@@ -1935,8 +1935,20 @@ html[data-theme="dark"] .sidebar-mode-switcher__seg--active {
 
 /* 窄屏（切换器自身 < 200px）：未选中项仅留图标，选中项 flex:1 吸收余量、文案始终可读 */
 @container (max-width: 200px) {
+  /* 未选中项：收缩为刚好包住 icon 的固定窄宽（32px，padding 收到 8px），不再参与等分 */
+  .sidebar-mode-switcher__seg:not(.sidebar-mode-switcher__seg--active) {
+    flex: 0 0 auto;
+    width: 32px;
+    padding-left: 8px;
+    padding-right: 8px;
+  }
   .sidebar-mode-switcher__seg:not(.sidebar-mode-switcher__seg--active) .sidebar-mode-switcher__label {
     display: none;
+  }
+  /* 选中项：吃满未选中项让出的余量（解除 84px 等宽封顶） */
+  .sidebar-mode-switcher__seg--active {
+    flex: 1 1 0;
+    max-width: none;
   }
 }
 
