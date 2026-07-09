@@ -221,10 +221,13 @@ html.electron-macos-inset-titlebar .app-content.app-content--prelogin {
   width: 100%;
   display: flex;
   flex-direction: column;
-  /* 与 .chat-area --chat-area-scrollbar-gutter 一致；左右取「单列 chat / CoWriter」两侧较大值，避免分栏开关时顶栏左右跳动 */
+  /* 顶栏左右内边距与 CoWriter 分栏取同一组值：切换「含/不含 CoWriter」的会话时 .conversation-bar 不左右跳动。
+     引用 cowriter-desktop.css :root 里的同名变量（两个 css 都全局加载），改一处两态同步。 */
   --conv-bar-scrollbar-gutter: 9px;
-  --conversation-bar-pad-inline-start: calc(14px + var(--conv-bar-scrollbar-gutter));
-  --conversation-bar-pad-inline-end: calc(10px + var(--conv-bar-scrollbar-gutter));
+  --conversation-bar-pad-inline-start: var(--cowriter-conversation-bar-inline-start, 16px);
+  --conversation-bar-pad-inline-end: calc(
+    var(--cowriter-conversation-bar-scroll-pad, 12px) + var(--conv-bar-scrollbar-gutter)
+  );
 }
 
 /* B1：历史 / 对话信息 overlay 叠在 chat-tab-layout 之上，覆盖整个 layout 区域 */
