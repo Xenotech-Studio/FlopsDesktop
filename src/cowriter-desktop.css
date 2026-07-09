@@ -849,7 +849,10 @@ html[data-theme="dark"] .cowriter-doc-pane {
   border-radius: 999px;
   border-style: solid;
   border-color: var(--color-bg-muted, #f3f4f6);
-  border-width: 1px 2px;
+  /* 左侧不描边：最左恒是 sticky 的目录胶囊（或滚动条自身圆角灰底）提供左端帽，
+     这条 2px 左描边（z-index:5）会盖在「切换」按钮 hover 灰底圆的左缘上，
+     视觉上像 hover 圆离胶囊左边缘有段距离。右/上/下仍描边收紧外沿。 */
+  border-width: 1px 2px 1px 0;
   pointer-events: none;
 }
 
