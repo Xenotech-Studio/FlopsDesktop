@@ -75,7 +75,8 @@ function CoplannerProjectTab({ pid, name, isActive, onSelect, onCloseTab, allowC
 
 /**
  * Coplanner 左侧工作区（FlowTask 项目画布）——支持多项目 tab（对标 CowriterDocPane 的文档 tab）。
- * - 顶部 floating bar 渲染所有已打开项目的 tab（>1 时），点击切换 activeProjectId，X 关单项目。
+ * - 顶部 floating bar 渲染所有已打开项目的 tab（≥1 时，单项目也显示，区别于文档 tab），
+ *   点击切换 activeProjectId，X 关单项目。
  * - 已选中项目：挂 ProjectGraphPanel（ReactFlow 画布 + 协作），满屏 full-bleed；切 tab 按 activeProjectId
  *   remount（从服务端重载，避免隐藏画布的 ReactFlow 尺寸/多路协作连接问题）。
  * - 未打开任何项目：展示项目选择器（同源 /api/flowtask/projects），选中后经 onSelectProject 上抛，
@@ -171,7 +172,7 @@ export default function CoplannerPane({
                   treeAriaControls={COPLANNER_TREE_PANEL_ID}
                 />
               ) : null}
-              {ids.length > 1
+              {ids.length >= 1
                 ? ids.map((pid) => (
                     <CoplannerProjectTab
                       key={pid}
