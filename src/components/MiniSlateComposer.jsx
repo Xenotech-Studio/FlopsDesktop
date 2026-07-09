@@ -404,6 +404,38 @@ function renderLeaf({ attributes, children, leaf }) {
   return <span {...attributes}>{children}</span>;
 }
 
+/**
+ * 安全 focus：绕开 slate-dom 的异步重试崩栈。
+ *
+ * slate-dom 的 `DOMEditor.focus` 里有一段：`editor.operations` 未清空时不当场 focus，而是
+ * `setTimeout(() => focus(editor, { retries: n-1 }), 10)` 排一次异步重试后 return。那次重试
+ * 逃出调用处的 try/catch——若届时 `editor.selection` 指向一个尚未 commit 的 DOM 叶子
+ * （典型：Command+R 重挂载面板 + 异步草稿 setPlainText 回灌的竞态：selection 已落在新文本
+ * 节点上，但 React 还没把该叶子渲进 DOM），重试内部 `toDOMRange → toDOMNode` 会抛未捕获的
+ * "Cannot resolve a DOM node from Slate node"。
+ *
+ * 对策：只在 `editor.operations` 已清空时才交给 ReactEditor.focus——此时 slate 走纯同步路径，
+ * 绝不会再排那条异步重试，任何 toDOMNode 失败都被本函数的 try/catch 当场吞掉；operations 未清空
+ * 则用 requestAnimationFrame 自行重试（带次数上限防死循环），把 focus 推迟到下一帧 React commit 后。
+ */
+function safeFocus(editor, attemptsLeft = 8) {
+  // editor 根节点解析不到 DOM = 未挂载（含组件卸载后 rAF 回调命中）：直接放弃。
+  try {
+    ReactEditor.toDOMNode(editor, editor);
+  } catch {
+    return;
+  }
+  if (editor.operations.length > 0 && attemptsLeft > 0) {
+    requestAnimationFrame(() => safeFocus(editor, attemptsLeft - 1));
+    return;
+  }
+  try {
+    ReactEditor.focus(editor);
+  } catch {
+    /* selection 尚未落到已挂载 DOM：本次放弃，后续 focus 触发边会补 */
+  }
+}
+
 /** 中文等 IME 组合输入中：勿把 Enter 当成发送 / 勿强插换行（候选栏回车选字依赖默认行为） */
 function isEventDuringImeComposition(reactKeyboardEvent, imeComposingRef) {
   const ne = reactKeyboardEvent.nativeEvent;
@@ -443,11 +475,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
     ref,
     () => ({
       focus: () => {
-        try {
-          ReactEditor.focus(editor);
-        } catch {
-          /* 编辑器未挂载 */
-        }
+        safeFocus(editor);
       },
       isEmpty: () => isEditorEmpty(editor),
       getText: () => extractTextFromValue(editor.children),
@@ -469,12 +497,8 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
         reportChange();
       },
       insertRefPill: (refData) => {
-        try {
-          if (!editor.selection) {
-            ReactEditor.focus(editor);
-          }
-        } catch {
-          /* ignore */
+        if (!editor.selection) {
+          safeFocus(editor);
         }
         insertRefPillAtSelection(editor, refData);
         reportChange();
@@ -492,7 +516,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
         reportChange();
       },
       dictationBegin: () => {
-        try { ReactEditor.focus(editor); } catch { /* ignore */ }
+        safeFocus(editor);
         if (!editor.selection) {
           Transforms.select(editor, Editor.end(editor, []));
         } else if (Range.isExpanded(editor.selection)) {
@@ -524,11 +548,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
         reportChange();
       },
       hydrateWithUserMessageContent: (content, flopsRefs) => {
-        try {
-          ReactEditor.focus(editor);
-        } catch {
-          /* ignore */
-        }
+        safeFocus(editor);
         const doc = buildSlateDocumentFromUserMessageContent(content, flopsRefs);
         replaceEditorChildren(editor, doc);
         reportChange();
