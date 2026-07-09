@@ -93,6 +93,7 @@ export default function CoplannerPane({
   onSelectProject,
   onCloseProject,
   hideModeSwitcher = false,
+  isActive = true,
 }) {
   const ids = useMemo(
     () => (Array.isArray(openProjectIds) ? openProjectIds.map((x) => String(x)) : []),
@@ -201,7 +202,12 @@ export default function CoplannerPane({
         </div>
       </div>
       {hasActiveProject ? (
-        <ProjectGraphPanel key={activeId} projectId={activeId} userId={userId} />
+        // 面板非激活（切走的对话）时整棵卸载 ReactFlow 子树：ReactFlow 画布在祖先 visibility:hidden
+        // 下仍会穿透背景残留，且会白留一条协作 WS/定时器；对齐 ProjectWorkspaceBody 的
+        // `activeTab === 'graph' ? <ProjectGraphPanel/> : null`。切回激活时按 activeId remount 从服务端重载。
+        isActive ? (
+          <ProjectGraphPanel key={activeId} projectId={activeId} userId={userId} />
+        ) : null
       ) : (
         <CoplannerProjectPicker
           projects={projects}

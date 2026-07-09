@@ -4922,7 +4922,7 @@ function ChatConversationPanel({
           style={{ width: `${cowriterPaneEffectiveWidthPx}px` }}
         >
           <CoplannerPane
-            key={panelId}
+            isActive={isActive}
             layoutMode={chatLayoutMode}
             onSelectLayoutMode={switchLeftPaneMode}
             onClosePane={exitLeftPaneLayout}
