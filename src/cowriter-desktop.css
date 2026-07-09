@@ -1495,9 +1495,14 @@ html[data-theme="dark"] .cowriter-doc-tabs-scroll--overflowing .cowriter-doc-cat
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  /* 组合胶囊里两个按钮并排：锁死正方（flex 不缩不伸 + 宽高双向地板 + aspect-ratio），
+     否则 flex 行只有 min-width 单向地板，hover 灰底圆会被压成窄椭圆 */
+  flex: 0 0 auto;
   width: var(--cowriter-doc-tab-capsule-height);
   height: var(--cowriter-doc-tab-capsule-height);
   min-width: var(--cowriter-doc-tab-capsule-height);
+  min-height: var(--cowriter-doc-tab-capsule-height);
+  aspect-ratio: 1;
   margin: 0;
   padding: 0;
   border: none;
