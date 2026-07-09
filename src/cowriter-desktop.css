@@ -1503,6 +1503,9 @@ html[data-theme="dark"] .cowriter-doc-tabs-scroll--overflowing .cowriter-doc-cat
   min-width: var(--cowriter-doc-tab-capsule-height);
   min-height: var(--cowriter-doc-tab-capsule-height);
   aspect-ratio: 1;
+  /* 自成层：让 hover 圆背景在按钮自己的合成层里绘制，不被 combo 的 sticky/圆角裁切影响 */
+  position: relative;
+  z-index: 1;
   margin: 0;
   padding: 0;
   border: none;
@@ -1570,6 +1573,11 @@ html[data-theme="dark"] .cowriter-doc-catalog-inline-btn:hover {
   min-width: 0;
   max-width: none;
   gap: 0;
+  /* 覆盖 .cowriter-doc-catalog-in-track 的 overflow:hidden：组合胶囊的圆角已由
+     border-radius 裁背景，无需再 clip 子元素；而 sticky + overflow:hidden + border-radius
+     在部分 GPU 合成路径下会把按钮 hover 圆背景沿胶囊端帽削成窄椭圆（左侧留缝）。
+     非溢出态本就无 ::before 渐变，溢出态 1437 处已置 visible，故此处全态安全。 */
+  overflow: visible;
 }
 
 /* 中缝细线：视觉上区隔两个按钮，但仍在同一灰底胶囊内 */
