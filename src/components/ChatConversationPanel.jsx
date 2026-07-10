@@ -1055,6 +1055,15 @@ function ChatConversationPanel({
     if (excludeMode !== "cocoder" && cocoderOpenProjectIdsRef.current.length > 0) return "cocoder";
     return "default";
   }, []);
+  /** 模式切换器只显示「当前有打开项」的 mode：关掉某 mode 的最后一项后它从切换器消失，
+   *  从未打开过的 mode（如占位的 cocoder）也不出现。空数组时切换器整块不渲染。 */
+  const activeLeftPaneModes = useMemo(() => {
+    const modes = [];
+    if (cowriterOpenDocIds.length > 0) modes.push("cowriter");
+    if (coplannerOpenProjectIds.length > 0) modes.push("coplanner");
+    if (cocoderOpenProjectIds.length > 0) modes.push("cocoder");
+    return modes;
+  }, [cowriterOpenDocIds.length, coplannerOpenProjectIds.length, cocoderOpenProjectIds.length]);
   /** 当前活跃 Cowriter 文档类型（document/paper/flowbase），决定 pane 宽度方案；flowbase 用更宽的 cap */
   const [cowriterDocKind, setCowriterDocKind] = useState("");
   /** doc_create_from_md 流式阶段：本地草稿正文与 tab 标题 */
@@ -5057,7 +5066,11 @@ function ChatConversationPanel({
               onOpenDocument={openDocFromExternalTree}
               cacheKey={`${session?.user_id || "anon"}@${session?.server_base_url || ""}`}
               headerSlot={
-                <SidebarModeSwitcher mode={chatLayoutMode} onSelectMode={switchLeftPaneMode} />
+                <SidebarModeSwitcher
+                  mode={chatLayoutMode}
+                  onSelectMode={switchLeftPaneMode}
+                  activeModes={activeLeftPaneModes}
+                />
               }
             />
           ) : coplannerVisible ? (
@@ -5065,14 +5078,22 @@ function ChatConversationPanel({
               selectedProjectId={coplannerActiveProjectId}
               onSelectProject={(pid) => openCoplannerProject(pid)}
               headerSlot={
-                <SidebarModeSwitcher mode={chatLayoutMode} onSelectMode={switchLeftPaneMode} />
+                <SidebarModeSwitcher
+                  mode={chatLayoutMode}
+                  onSelectMode={switchLeftPaneMode}
+                  activeModes={activeLeftPaneModes}
+                />
               }
             />
           ) : (
             <LeftPaneSidebarPlaceholder
               mode={chatLayoutMode}
               headerSlot={
-                <SidebarModeSwitcher mode={chatLayoutMode} onSelectMode={switchLeftPaneMode} />
+                <SidebarModeSwitcher
+                  mode={chatLayoutMode}
+                  onSelectMode={switchLeftPaneMode}
+                  activeModes={activeLeftPaneModes}
+                />
               }
             />
           )}
@@ -5135,6 +5156,7 @@ function ChatConversationPanel({
             onClosePane={closeCowriterActiveDoc}
             layoutMode={chatLayoutMode}
             onSelectLayoutMode={switchLeftPaneMode}
+            activeLayoutModes={activeLeftPaneModes}
             focusAnchorRequest={cowriterFocusAnchor}
             onFocusAnchorHandled={onCowriterFocusAnchorHandled}
             pendingSubdocTab={cowriterPendingSubdocTab}
@@ -5182,6 +5204,7 @@ function ChatConversationPanel({
             onSelectProject={(pid) => openCoplannerProject(pid)}
             onCloseProject={(pid) => closeCoplannerProject(pid)}
             hideModeSwitcher={cowriterWideTreeActive}
+            activeLayoutModes={activeLeftPaneModes}
           />
           <div
             className="cowriter-doc-pane-resize-handle"
@@ -5207,6 +5230,7 @@ function ChatConversationPanel({
             onSelectLayoutMode={switchLeftPaneMode}
             onClosePane={closeCocoderMode}
             hideModeSwitcher={cowriterWideTreeActive}
+            activeLayoutModes={activeLeftPaneModes}
           />
           <div
             className="cowriter-doc-pane-resize-handle"

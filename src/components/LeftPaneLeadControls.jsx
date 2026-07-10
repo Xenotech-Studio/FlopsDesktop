@@ -19,10 +19,13 @@ export default function LeftPaneLeadControls({
   onToggleTree = null,
   treeOpen = false,
   treeAriaControls = undefined,
+  /** string[]：只显示「当前有打开项」的 mode；空数组时整个 lead controls 不渲染 */
+  activeModes,
 }) {
+  if (Array.isArray(activeModes) && activeModes.length === 0) return null;
   return (
     <div className="cowriter-doc-catalog-in-track cowriter-doc-catalog-in-track--combo">
-      <LeftPaneModeMenu mode={mode} onSelectMode={onSelectMode} />
+      <LeftPaneModeMenu mode={mode} onSelectMode={onSelectMode} activeModes={activeModes} />
       <span className="cowriter-doc-lead-divider" aria-hidden />
       {catalogMode === "tree" ? (
         <button
@@ -40,6 +43,7 @@ export default function LeftPaneLeadControls({
         <LeftPaneModeMenu
           mode={mode}
           onSelectMode={onSelectMode}
+          activeModes={activeModes}
           TriggerIcon={ListTree}
           title="切换工作区模式"
           ariaLabel="切换工作区模式（目录位）"

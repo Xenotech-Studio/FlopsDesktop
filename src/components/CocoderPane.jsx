@@ -10,7 +10,14 @@ const COCODER_TREE_PANEL_ID = "cocoder-catalog-tree-panel";
  * 目录图标与 cowriter/coplanner 一致：开合内联叠层（此处占位无树，展示「即将推出」），
  * 而非第二个模式下拉。
  */
-export default function CocoderPane({ layoutMode, onSelectLayoutMode, onClosePane, hideModeSwitcher = false }) {
+export default function CocoderPane({
+  layoutMode,
+  onSelectLayoutMode,
+  onClosePane,
+  hideModeSwitcher = false,
+  /** string[]：只显示「当前有打开项」的 mode，透传给 LeftPaneLeadControls */
+  activeLayoutModes = undefined,
+}) {
   const [treeOpen, setTreeOpen] = useState(false);
   const showInlineTree = !hideModeSwitcher;
   const panelOpen = showInlineTree && treeOpen;
@@ -64,6 +71,7 @@ export default function CocoderPane({ layoutMode, onSelectLayoutMode, onClosePan
                 <LeftPaneLeadControls
                   mode={layoutMode}
                   onSelectMode={onSelectLayoutMode}
+                  activeModes={activeLayoutModes}
                   catalogMode="tree"
                   onToggleTree={() => setTreeOpen((v) => !v)}
                   treeOpen={treeOpen}

@@ -94,6 +94,8 @@ export default function CoplannerPane({
   onCloseProject,
   hideModeSwitcher = false,
   isActive = true,
+  /** string[]：只显示「当前有打开项」的 mode，透传给 LeftPaneLeadControls */
+  activeLayoutModes = undefined,
 }) {
   const ids = useMemo(
     () => (Array.isArray(openProjectIds) ? openProjectIds.map((x) => String(x)) : []),
@@ -167,6 +169,7 @@ export default function CoplannerPane({
                 <LeftPaneLeadControls
                   mode={layoutMode}
                   onSelectMode={onSelectLayoutMode}
+                  activeModes={activeLayoutModes}
                   catalogMode="tree"
                   onToggleTree={() => setTreeOpen((v) => !v)}
                   treeOpen={treeOpen}

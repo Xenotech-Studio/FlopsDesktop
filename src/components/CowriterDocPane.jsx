@@ -1107,6 +1107,8 @@ export default function CowriterDocPane({
   layoutMode = null,
   /** 切换左侧工作区模式的回调；签名 (mode) => void */
   onSelectLayoutMode = null,
+  /** string[]：只显示「当前有打开项」的 mode，透传给 LeftPaneLeadControls */
+  activeLayoutModes = undefined,
 }) {
   const ids = useMemo(() => (Array.isArray(openDocIds) ? openDocIds : []), [openDocIds]);
   // #2 文档面板懒挂载：只挂载「当前活动 + 曾经被切到过」的文档 session，避免一次性
@@ -1494,6 +1496,7 @@ export default function CowriterDocPane({
         <LeftPaneLeadControls
           mode={layoutMode}
           onSelectMode={onSelectLayoutMode}
+          activeModes={activeLayoutModes}
           catalogMode="tree"
           onToggleTree={() => setTreeSidebarOpen((v) => !v)}
           treeOpen={treeSidebarOpen}

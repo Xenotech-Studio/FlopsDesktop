@@ -16,7 +16,12 @@ export default function LeftPaneModeMenu({
   TriggerIcon = null,
   title = "切换工作区模式",
   ariaLabel = "切换工作区模式",
+  /** string[]：只渲染「当前有打开项」的 mode 菜单项；不传则显示全部三态 */
+  activeModes,
 }) {
+  const menuModes = Array.isArray(activeModes)
+    ? SIDEBAR_MODES.filter((m) => activeModes.includes(m.key))
+    : SIDEBAR_MODES;
   const [menuPos, setMenuPos] = useState(null);
   const triggerRef = useRef(null);
   const menuRef = useRef(null);
@@ -84,7 +89,7 @@ export default function LeftPaneModeMenu({
               style={{ left: menuPos.x, top: menuPos.y, width: MENU_WIDTH_PX }}
               onPointerDown={(ev) => ev.stopPropagation()}
             >
-              {SIDEBAR_MODES.map(({ key, label, Icon: ItemIcon }) => (
+              {menuModes.map(({ key, label, Icon: ItemIcon }) => (
                 <button
                   key={key}
                   type="button"
