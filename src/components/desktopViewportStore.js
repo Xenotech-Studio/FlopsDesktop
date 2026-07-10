@@ -17,19 +17,14 @@ export const desktopViewportStore = {
       return Promise.resolve(null);
     }
     return Promise.resolve(c.getViewportState(projectId))
-      .then((state) => {
-        const vp = state && typeof state === "object" ? state[kind] ?? null : null;
-        // TEMP DEBUG（视口保留排查，确认后移除）
-        console.log("[viewportStore.load]", { projectId, kind, vp });
-        return vp;
-      })
+      .then((state) =>
+        state && typeof state === "object" ? state[kind] ?? null : null,
+      )
       .catch(() => null);
   },
   save(projectId, viewport, kind = "canvas") {
     const c = core();
     if (!c || typeof c.setViewportState !== "function") return;
-    // TEMP DEBUG（视口保留排查，确认后移除）
-    console.log("[viewportStore.save]", { projectId, kind, viewport });
     try {
       c.setViewportState(projectId, kind, viewport);
     } catch (_e) {
