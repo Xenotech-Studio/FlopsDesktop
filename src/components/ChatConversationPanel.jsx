@@ -958,7 +958,9 @@ function ChatConversationPanel({
   const [coplannerActiveProjectId, setCoplannerActiveProjectId] = useState(null);
   /** 会话绑定的 FlowTask 项目回填：读 getConversation 的 flowtask_project_id，进入 coplanner 时自动选中。
    *  仅当尚未打开任何项目时才回填，避免覆盖用户手动打开/切换的多项目状态。
-   *  注：后端目前仅存单个 flowtask_project_id（= active），故回填只恢复该项为唯一打开项。 */
+   *  注：这是「单项目」回退恢复（服务端 flowtask_project_id 仅存 active）。刷新后完整的多项目打开列表
+   *  由 cowriter_layout（layout_mode=coplanner）的 hydrate 恢复，见 applyCowriterLayoutFromServerPayload
+   *  的 coplanner 分支；hydrate 会用完整列表覆盖此处回填的单项。 */
   const captureConversationBoundProject = useCallback((conv) => {
     const raw = conv?.flowtask_project_id;
     const pid = raw != null && String(raw).trim() ? String(raw).trim() : null;
@@ -966,9 +968,44 @@ function ChatConversationPanel({
     setCoplannerOpenProjectIds((prev) => (prev.length === 0 ? [pid] : prev));
     setCoplannerActiveProjectId((prev) => (prev == null ? pid : prev));
   }, []);
-  /** Coplanner 落库当前 active 项目：写 flowtask_project_id（刷新后 getConversation 能回填，见
-   *  captureConversationBoundProject）。传 null/空 = 解绑。落库失败仅告警，不回滚 UI。
-   *  后端暂只存 active，多项目打开列表为纯前端状态。 */
+  /** Coplanner/Cocoder 多项目落库：复用 cowriter_layout 端点（服务端存任意 JSON），写
+   *  layout_mode + project_ids + active_project_id。刷新后由 applyCowriterLayoutFromServerPayload 的
+   *  coplanner/cocoder 分支回填完整打开列表 + active（对标 cowriter 的 doc_ids/active_doc_id）。
+   *  空列表 = 退回 default（对标 removeCowriterDoc 关最后一个）。落库失败仅告警，不回滚 UI。 */
+  const persistLeftPaneMultiProject = useCallback(
+    (mode, projectIds, activeProjectId) => {
+      const cid = String(panelId || "").trim();
+      const api = typeof window !== "undefined" ? window.flopsCore : null;
+      if (!cid || !api || typeof api.patchCowriterLayout !== "function") return;
+      const ids = [
+        ...new Set(
+          (Array.isArray(projectIds) ? projectIds : [])
+            .map((x) => String(x || "").trim())
+            .filter(Boolean),
+        ),
+      ];
+      if (ids.length === 0) {
+        void api.patchCowriterLayout({ conversation_id: cid, layout_mode: "default" });
+        return;
+      }
+      const rawActive = String(activeProjectId || "").trim();
+      const active = rawActive && ids.includes(rawActive) ? rawActive : ids[0];
+      Promise.resolve(
+        api.patchCowriterLayout({
+          conversation_id: cid,
+          layout_mode: mode,
+          project_ids: ids,
+          active_project_id: active,
+        }),
+      ).catch((e) => {
+        console.warn("[left-pane] persist multi-project failed", e);
+      });
+    },
+    [panelId],
+  );
+  /** Coplanner 落库当前 active 项目：写 flowtask_project_id（服务端反向索引 + captureConversationBoundProject
+   *  的单项回退恢复用）。传 null/空 = 解绑。落库失败仅告警，不回滚 UI。多项目列表另由
+   *  persistLeftPaneMultiProject 走 cowriter_layout 落库。 */
   const persistActiveCoplannerProject = useCallback(
     (pid) => {
       const next = pid != null && String(pid).trim() ? String(pid).trim() : null;
@@ -982,16 +1019,21 @@ function ChatConversationPanel({
     },
     [panelId, coreApi],
   );
-  /** 打开/激活项目：已打开则直接激活，否则加入打开列表并激活；落库 active。 */
+  /** 打开/激活项目：已打开则直接激活，否则加入打开列表并激活；落库多项目列表 + active。
+   *  项目 tab 切换也走这里（onSelectProject），故打开/切换共用同一落库路径。 */
   const openCoplannerProject = useCallback(
     (pid) => {
       const next = pid != null && String(pid).trim() ? String(pid).trim() : null;
       if (!next) return;
-      setCoplannerOpenProjectIds((prev) => (prev.includes(next) ? prev : [...prev, next]));
+      setCoplannerOpenProjectIds((prev) => {
+        const list = prev.includes(next) ? prev : [...prev, next];
+        persistLeftPaneMultiProject("coplanner", list, next);
+        return list;
+      });
       setCoplannerActiveProjectId(next);
       persistActiveCoplannerProject(next);
     },
-    [persistActiveCoplannerProject],
+    [persistActiveCoplannerProject, persistLeftPaneMultiProject],
   );
   /** Cocoder 工作区状态（尚未开发，占位）；预留与 coplanner 同款的多项目结构。 */
   const [cocoderOpenProjectIds, setCocoderOpenProjectIds] = useState([]);
@@ -1493,6 +1535,32 @@ function ChatConversationPanel({
       return hydrateDone();
     }
 
+    // Coplanner/Cocoder：多项目布局（project_ids/active_project_id，对标 cowriter 的 doc_ids/active_doc_id）。
+    // 项目 tab 无内嵌 subdoc、无需远程 resolve，故同步铺出即可（不像 cowriter 要 await resolve 锚点）。
+    if (mode === "coplanner" || mode === "cocoder") {
+      cowriterLayoutApplyGenRef.current += 1;
+      if (Number.isFinite(seq)) cowriterLayoutSeqRef.current = seq;
+      const setOpen = mode === "coplanner" ? setCoplannerOpenProjectIds : setCocoderOpenProjectIds;
+      const setActive = mode === "coplanner" ? setCoplannerActiveProjectId : setCocoderActiveProjectId;
+      const rawIds = Array.isArray(layout.project_ids) ? layout.project_ids : [];
+      const provIds = [...new Set(rawIds.map((x) => String(x || "").trim()).filter(Boolean))];
+      if (provIds.length === 0) {
+        // 空列表 = 无打开项目：退回单列聊天（对标 default 分支）。
+        setChatLayoutMode("default");
+        setOpen([]);
+        setActive(null);
+        return hydrateDone();
+      }
+      const activeRaw = String(layout.active_project_id || "").trim();
+      const provActive = activeRaw && provIds.includes(activeRaw) ? activeRaw : provIds[0];
+      setChatLayoutMode(mode);
+      setOpen((prev) =>
+        prev.length === provIds.length && prev.every((v, i) => v === provIds[i]) ? prev : provIds,
+      );
+      setActive(provActive);
+      return hydrateDone();
+    }
+
     const myGen = ++cowriterLayoutApplyGenRef.current;
     const run = async () => {
       const rawIds = Array.isArray(layout.doc_ids) ? layout.doc_ids : [];
@@ -1929,15 +1997,18 @@ function ChatConversationPanel({
           return prev;
         }
         setCoplannerActiveProjectId((cur) => {
-          if (String(cur) !== target) return cur;
-          const na = next[0];
-          persistActiveCoplannerProject(na);
+          // 关的是 active → 切到第一个剩余项目；关非 active → active 不变。
+          const changed = String(cur) === target;
+          const na = changed ? next[0] : cur;
+          // 列表变了就落库多项目状态（含关非 active 的情形）；active 单独绑定仅在真切换时写。
+          persistLeftPaneMultiProject("coplanner", next, na);
+          if (changed) persistActiveCoplannerProject(na);
           return na;
         });
         return next;
       });
     },
-    [exitLeftPaneLayout, persistActiveCoplannerProject],
+    [exitLeftPaneLayout, persistActiveCoplannerProject, persistLeftPaneMultiProject],
   );
 
   /**
