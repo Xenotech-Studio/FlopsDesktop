@@ -1174,8 +1174,6 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
 .cowriter-doc-pane-body--paper .paper-subdoc-embed {
   padding-left: 54px;
   padding-right: 38px;
-  /* 背景跟随主题（子模块 PaperEditor.css 硬编码 #fff，暗色下不跟随） */
-  background: var(--color-bg, #fff);
 }
 
 /* 去掉 960px 居中限宽，让内嵌 document subdoc 像普通文档一样铺满 */
@@ -1183,38 +1181,6 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
   width: 100%;
   max-width: none;
   align-self: stretch;
-}
-
-/* Paper 顶栏 tab 胶囊（PDF/HTML 视图 + NOTE/EXP subdoc tab）暗色主题：
-   子模块 PaperEditor.css 硬编码亮色（#f1f1f0 / #fff / rgba(55,53,47,…)），暗色下不跟随；按主题令牌覆盖。
-   注意：header 布局下胶囊经 createPortal 渲染进 .flowdoc-paper-header-slot（在 .cowriter-doc-floating-bar 里），
-   并不在 .cowriter-doc-pane-body--paper 内；故作用域用同时包裹顶栏与正文的 Desktop 根 .cowriter-doc-pane，
-   两种 placement（header portal / bottom inline）都能命中，且 Web 无此类名不受影响。 */
-html[data-theme="dark"] .cowriter-doc-pane .paper-view-mode-pill {
-  background: var(--color-bg-muted, #2e2e2e);
-}
-
-html[data-theme="dark"] .cowriter-doc-pane .paper-view-mode-seg {
-  color: var(--color-text-muted, rgba(255, 255, 255, 0.6));
-}
-
-html[data-theme="dark"]
-  .cowriter-doc-pane
-  .paper-view-mode-seg:hover:not(.paper-view-mode-seg--active) {
-  color: var(--color-text, rgba(255, 255, 255, 0.88));
-}
-
-html[data-theme="dark"] .cowriter-doc-pane .paper-view-mode-seg--active {
-  background: var(--color-bg-alt, #3d3d3d);
-  color: var(--color-text-strong, rgba(255, 255, 255, 0.92));
-  box-shadow:
-    0 1px 2px rgba(0, 0, 0, 0.4),
-    0 2px 8px rgba(0, 0, 0, 0.3);
-}
-
-html[data-theme="dark"] .cowriter-doc-pane .paper-view-mode-seg:disabled,
-html[data-theme="dark"] .cowriter-doc-pane .paper-view-mode-seg:disabled:hover {
-  color: var(--color-text-subtle, rgba(255, 255, 255, 0.45));
 }
 
 /* 正文区顶/底：仅均匀渐变；Paper 底条在 PDF/HTML 视口内 */
