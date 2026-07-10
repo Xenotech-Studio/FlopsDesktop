@@ -2585,6 +2585,9 @@ function ChatConversationPanel({
     (payload) => {
       const id = String(payload?.docId || "").trim();
       if (!id) return;
+      // 与 FlopsWeb onPickDocument 一致：选文档全文引用时顺手切进 cowriter 打开该文档。
+      // 放在 bridge 分支前，避免走 bridge.insertRef 提前 return 时漏掉激活。
+      onActivateCowriterFromDoc(id);
       const name = String(payload?.title || "").trim() || id;
       const refPayload = {
         key: `flowdoc_full:${id}`,
@@ -2605,7 +2608,7 @@ function ChatConversationPanel({
       insertRefIntoComposer(refPayload);
       requestAnimationFrame(() => composerRef.current?.focus?.());
     },
-    [insertRefIntoComposer],
+    [insertRefIntoComposer, onActivateCowriterFromDoc],
   );
 
   /**
