@@ -6,6 +6,7 @@ const { DEFAULT_PRIMARY, resolvePrimaryFromSettings } = require("./quickOpenGlob
 const SETTINGS_FILENAME = "settings.json";
 const OPEN_CONVERSATIONS_FILENAME = "open-conversations.json";
 const COMPOSER_DRAFTS_FILENAME = "composer-drafts.json";
+const VIEWPORT_STATES_FILENAME = "viewport-states.json";
 
 const APPEARANCE_MODES = ["system", "light", "dark"];
 
@@ -84,6 +85,59 @@ function writeComposerDraft(conversationId, text) {
     const p = getComposerDraftsPath();
     fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.writeFileSync(p, JSON.stringify(drafts, null, 2), "utf8");
+  } catch (_e) {
+    // ignore
+  }
+}
+
+// 项目视口(pan/zoom)持久化——供 flowtask-core 的 ViewportStore 在 Desktop 端注入。
+// 结构：{ [projectId]: { canvas: {x,y,zoom}, mode: {x,y,zoom} } }
+// 'canvas' = 画布日常视口；'mode' = 模式切换快照。与 composer-drafts.json 同构。
+function getViewportStatesPath() {
+  return path.join(app.getPath("userData"), VIEWPORT_STATES_FILENAME);
+}
+
+function readViewportStates() {
+  try {
+    const p = getViewportStatesPath();
+    if (!fs.existsSync(p)) return {};
+    const raw = fs.readFileSync(p, "utf8");
+    const data = JSON.parse(raw);
+    return data && typeof data === "object" && !Array.isArray(data) ? data : {};
+  } catch (_e) {
+    return {};
+  }
+}
+
+function readViewportState(projectId) {
+  const states = readViewportStates();
+  const key = String(projectId);
+  const entry = states[key];
+  return entry && typeof entry === "object" && !Array.isArray(entry) ? entry : {};
+}
+
+function writeViewportState(projectId, kind, viewport) {
+  try {
+    if (projectId == null) return;
+    const k = kind === "mode" ? "mode" : "canvas";
+    const states = readViewportStates();
+    const key = String(projectId);
+    const prev = states[key];
+    const entry =
+      prev && typeof prev === "object" && !Array.isArray(prev) ? prev : {};
+    if (viewport && typeof viewport === "object") {
+      entry[k] = viewport;
+    } else {
+      delete entry[k];
+    }
+    if (Object.keys(entry).length > 0) {
+      states[key] = entry;
+    } else {
+      delete states[key];
+    }
+    const p = getViewportStatesPath();
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify(states, null, 2), "utf8");
   } catch (_e) {
     // ignore
   }
@@ -188,6 +242,11 @@ module.exports = {
   readComposerDrafts,
   readComposerDraft,
   writeComposerDraft,
+  VIEWPORT_STATES_FILENAME,
+  getViewportStatesPath,
+  readViewportStates,
+  readViewportState,
+  writeViewportState,
   readWindowCloseSetting,
   writeWindowCloseSetting,
 };

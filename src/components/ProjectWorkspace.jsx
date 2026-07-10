@@ -12,6 +12,8 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ReactFlowProvider } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
+import { ViewportStoreProvider } from '../flowtask-core/components/FlowChart/viewport/ViewportStore.js';
+import { desktopViewportStore } from './desktopViewportStore.js';
 import {
     Folder,
     FolderPlus,
@@ -397,27 +399,29 @@ export function ProjectGraphPanel({ projectId, userId }) {
                 className="projects-tab-graph-canvas"
                 style={{ opacity: tasksLoading ? 0.4 : 1 }}
             >
-                <ReactFlowProvider>
-                    <FlowChart
-                        projectId={projectId}
-                        tasks={tasks}
-                        setTasks={setTasks}
-                        sideBarWidth={sidebarWidth}
-                        userOptions={userOptions}
-                        requestUserInfo={requestUserInfo}
-                        onNodeSelect={handleNodeSelect}
-                        externalSelection={selectedTask ? selectedTask.id : null}
-                        centerAfterLoad={centerAfterLoad}
-                        setCenterAfterLoad={setCenterAfterLoad}
-                        projectViewMode="flowchart"
-                        projects={projects}
-                        reloadProjectTasks={reloadProjectTasks}
-                        onFlowInteractionLockDelta={adjustFlowChartInteractionLock}
-                        broadcastCollabPresence={broadcastCollabPresence}
-                        applyInspectorTaskToStore={handleInspectorTaskChange}
-                        onTitleChanging={NOOP}
-                    />
-                </ReactFlowProvider>
+                <ViewportStoreProvider value={desktopViewportStore}>
+                    <ReactFlowProvider>
+                        <FlowChart
+                            projectId={projectId}
+                            tasks={tasks}
+                            setTasks={setTasks}
+                            sideBarWidth={sidebarWidth}
+                            userOptions={userOptions}
+                            requestUserInfo={requestUserInfo}
+                            onNodeSelect={handleNodeSelect}
+                            externalSelection={selectedTask ? selectedTask.id : null}
+                            centerAfterLoad={centerAfterLoad}
+                            setCenterAfterLoad={setCenterAfterLoad}
+                            projectViewMode="flowchart"
+                            projects={projects}
+                            reloadProjectTasks={reloadProjectTasks}
+                            onFlowInteractionLockDelta={adjustFlowChartInteractionLock}
+                            broadcastCollabPresence={broadcastCollabPresence}
+                            applyInspectorTaskToStore={handleInspectorTaskChange}
+                            onTitleChanging={NOOP}
+                        />
+                    </ReactFlowProvider>
+                </ViewportStoreProvider>
             </div>
             {visibleRemoteCollabSessions.length > 0 ? (
                 <RemoteCollabPresenceBar

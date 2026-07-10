@@ -216,6 +216,17 @@ function registerIpcHandlers(opts) {
     return settings.writeComposerDraft(cid, text);
   });
 
+  // 项目视口(pan/zoom)持久化 —— flowtask-core ViewportStore 的 Desktop 落盘后端
+  ipcMain.handle("core:viewportState:get", (_event, projectId) => {
+    return settings.readViewportState(projectId);
+  });
+  ipcMain.handle("core:viewportState:set", (_event, payload) => {
+    const pid = payload && typeof payload === "object" ? payload.projectId : undefined;
+    const kind = payload && typeof payload === "object" ? payload.kind : undefined;
+    const vp = payload && typeof payload === "object" ? payload.vp : undefined;
+    return settings.writeViewportState(pid, kind, vp);
+  });
+
   ipcMain.handle("app:openExternal", async (_event, url) => {
     const s = typeof url === "string" ? url.trim() : "";
     if (!s) return { ok: false, error: "url required" };
