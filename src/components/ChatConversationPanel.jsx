@@ -2187,8 +2187,8 @@ function ChatConversationPanel({
 
   /**
    * 三态切换器回调：只翻当前可见 mode，各 mode 打开项互不清空、回切即恢复。
-   * 服务端仅认识 cowriter/default，故 coplanner/cocoder 为纯前端状态、不落库；
-   * 切回 cowriter 也不重复 patch（服务端的 cowriter 状态在离开期间原样保留）。
+   * 落库 active_mode（不带 project_ids/doc_ids → 服务端只改 active_mode、不碰各 mode 子桶内容），
+   * 否则 Cmd+R 刷新后 active_mode 仍是旧值、回到上一个 mode。
    */
   const switchLeftPaneMode = useCallback(
     (next) => {
@@ -2198,8 +2198,13 @@ function ChatConversationPanel({
       }
       if (next !== "cowriter" && next !== "coplanner" && next !== "cocoder") return;
       setChatLayoutMode((prev) => (prev === next ? prev : next));
+      const cid = String(panelId || "").trim();
+      const api = typeof window !== "undefined" ? window.flopsCore : null;
+      if (cid && api && typeof api.patchCowriterLayout === "function") {
+        void api.patchCowriterLayout({ conversation_id: cid, layout_mode: next });
+      }
     },
-    [exitLeftPaneLayout],
+    [exitLeftPaneLayout, panelId],
   );
 
   useEffect(() => {
