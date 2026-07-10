@@ -19,6 +19,7 @@ import { fetchUserProjects } from "../flowtaskCoreInit.js";
  * @param {boolean} [props.open] 内联叠层是否展开（仅 overlay 模式生效）
  * @param {() => void} [props.onClose] 关闭回调；传入即启用内联叠层模式（backdrop + 关闭按钮 + 滑动）
  * @param {string} [props.panelId] 面板 id（供目录图标 aria-controls 指向）
+ * @param {'drawer'|'dialog'} [props.presentation] overlay 呈现：drawer（默认，侧滑）/ dialog（居中模态，如输入区选项目）
  */
 export default function CoplannerProjectTreeSidebar({
   projects: projectsProp = null,
@@ -28,8 +29,10 @@ export default function CoplannerProjectTreeSidebar({
   open = true,
   onClose = null,
   panelId = null,
+  presentation = "drawer",
 }) {
   const overlay = typeof onClose === "function";
+  const isDialog = overlay && presentation === "dialog";
   const controlled = Array.isArray(projectsProp);
   const [projects, setProjects] = useState(() => (controlled ? projectsProp : []));
   const [loading, setLoading] = useState(!controlled);
@@ -105,6 +108,7 @@ export default function CoplannerProjectTreeSidebar({
 
   // overlay 模式随 open 开合；wide-tree 常驻恒 --open。
   const panelOpen = overlay ? open : true;
+  const headerTitle = onSelectProject ? "选择项目" : "项目目录";
 
   return (
     <>
@@ -112,24 +116,26 @@ export default function CoplannerProjectTreeSidebar({
         <div
           className={`cowriter-flowdoc-tree-backdrop${
             panelOpen ? " cowriter-flowdoc-tree-backdrop--visible" : ""
-          }`}
+          }${isDialog ? " cowriter-flowdoc-tree-backdrop--fixed" : ""}`}
           aria-hidden={!panelOpen}
           onClick={onClose}
         />
       ) : null}
       <div
         id={panelId || undefined}
-        className={`cowriter-flowdoc-tree-panel${panelOpen ? " cowriter-flowdoc-tree-panel--open" : ""}`}
+        className={`cowriter-flowdoc-tree-panel${panelOpen ? " cowriter-flowdoc-tree-panel--open" : ""}${
+          isDialog ? " cowriter-flowdoc-tree-panel--dialog" : ""
+        }`}
         role={overlay ? "dialog" : "region"}
-        aria-modal={overlay ? "false" : undefined}
-        aria-label="项目目录"
+        aria-modal={overlay ? (isDialog ? "true" : "false") : undefined}
+        aria-label={headerTitle}
         aria-hidden={overlay ? !panelOpen : undefined}
       >
         <div className="cowriter-flowdoc-tree-panel-header">
           {headerSlot ? (
             <div className="cowriter-flowdoc-tree-panel-header-slot">{headerSlot}</div>
           ) : (
-            <span className="cowriter-flowdoc-tree-panel-title">项目目录</span>
+            <span className="cowriter-flowdoc-tree-panel-title">{headerTitle}</span>
           )}
           {overlay ? (
             <button

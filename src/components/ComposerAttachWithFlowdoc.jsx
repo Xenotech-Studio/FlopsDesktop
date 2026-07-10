@@ -225,6 +225,7 @@ export default function ComposerAttachWithFlowdoc({
       {coplannerPickOpen ? (
         <CoplannerProjectTreeSidebar
           open
+          presentation="dialog"
           panelId={coplannerPanelId}
           onClose={() => setCoplannerPickOpen(false)}
           selectedProjectId={null}
