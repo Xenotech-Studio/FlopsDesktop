@@ -35,6 +35,8 @@ export default function DesktopChatComposerPill({
   flowdocTxBase,
   getConversationId,
   onPickFlowDocRef,
+  onOpenCoplanner,
+  onOpenCocoder,
   onPasteText,
   placeholder = "Type a message",
   showStopButton = true,
@@ -400,6 +402,8 @@ export default function DesktopChatComposerPill({
           flowdocTxBase={flowdocTxBase}
           getConversationId={getConversationId}
           onPickFlowDocRef={onPickFlowDocRef}
+          onOpenCoplanner={onOpenCoplanner}
+          onOpenCocoder={onOpenCocoder}
           composerRef={composerRef}
         />
         <div className="composer-input-wrap">

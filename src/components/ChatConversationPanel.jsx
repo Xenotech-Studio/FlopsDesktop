@@ -2612,6 +2612,26 @@ function ChatConversationPanel({
   );
 
   /**
+   * Composer 加号 → Coplanner 项目：切进 coplanner 工作区并打开所选项目（非文档引用，不插 pill）。
+   */
+  const handleOpenCoplannerFromComposer = useCallback(
+    (projectId) => {
+      const pid = String(projectId || "").trim();
+      if (!pid) return;
+      setChatLayoutMode("coplanner");
+      openCoplannerProject(pid);
+    },
+    [openCoplannerProject],
+  );
+
+  /**
+   * Composer 加号 → Cocoder：临时入口，点即进入 cocoder 模式（暂不选文件/工作区）。
+   */
+  const handleOpenCocoderFromComposer = useCallback(() => {
+    setChatLayoutMode("cocoder");
+  }, []);
+
+  /**
    * 粘贴 FlowDoc 访问链接 → 转引用 pill + 顺手开 cowriter（与 FlopsWeb onComposerPasteText 一致）。
    * 返回 true 表示已消费（composer 阻止默认粘贴）。
    */
@@ -4876,6 +4896,8 @@ function ChatConversationPanel({
               flowdocTxBase={cowriterFlowdocTxBase}
               getConversationId={getConversationIdForFlowdocPick}
               onPickFlowDocRef={handlePickFlowDocRef}
+              onOpenCoplanner={handleOpenCoplannerFromComposer}
+              onOpenCocoder={handleOpenCocoderFromComposer}
               onPasteText={onComposerPasteText}
               placeholder={
                 composerSnapshot.skillSlug ? "追加内容（可选）…" : "输入你的第一句话..."
@@ -5359,6 +5381,8 @@ function ChatConversationPanel({
                   flowdocTxBase={cowriterFlowdocTxBase}
                   getConversationId={getConversationIdForFlowdocPick}
                   onPickFlowDocRef={handlePickFlowDocRef}
+                  onOpenCoplanner={handleOpenCoplannerFromComposer}
+                  onOpenCocoder={handleOpenCocoderFromComposer}
                   onPasteText={onComposerPasteText}
                   placeholder={
                     composerSnapshot.skillSlug ? "追加内容（可选）…" : "Type a message"

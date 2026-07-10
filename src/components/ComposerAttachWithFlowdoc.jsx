@@ -1,12 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, useId } from "react";
 import CowriterFlowDocTreeSidebar from "./CowriterFlowDocTreeSidebar.jsx";
+import CoplannerProjectTreeSidebar from "./CoplannerProjectTreeSidebar.jsx";
 import { DocTreeManager } from "../tree/DocTreeManager.js";
 
 /**
- * 输入区加号：本地上传 / FlowDoc 文档（与 FlopsWeb Chat 一致）。
+ * 输入区加号：本地上传 / FlowDoc 文档 / Coplanner 项目 / Cocoder（与 FlopsWeb Chat 一致 + 桌面工作区入口）。
  *
  * 优先使用 onPickFlowDocRef({ docId, title }) 创建 flowdoc_full 指针引用（chip 形式）；
  * 若调用方未提供，则降级走旧路径：把 `[FlowDoc 文档] doc_id: ...` 文本插入 textarea。
+ *
+ * 工作区入口不插消息 pill，纯粹通过回调让父级切左栏模式：
+ *   - onOpenCoplanner(projectId)：弹项目选择器 → 选中后回调；未传则不显示菜单项。
+ *   - onOpenCocoder()：临时入口，点即回调（暂不选文件/工作区）；未传则不显示菜单项。
  */
 export default function ComposerAttachWithFlowdoc({
   disabled,
@@ -19,6 +24,8 @@ export default function ComposerAttachWithFlowdoc({
   flowdocTxBase,
   getConversationId,
   onPickFlowDocRef = null,
+  onOpenCoplanner = null,
+  onOpenCocoder = null,
 }) {
   const domSafeId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const panelId = `composer-flowdoc-pick-${domSafeId}`;
@@ -26,7 +33,9 @@ export default function ComposerAttachWithFlowdoc({
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [pickOpen, setPickOpen] = useState(false);
+  const [coplannerPickOpen, setCoplannerPickOpen] = useState(false);
   const wrapRef = useRef(null);
+  const coplannerPanelId = `composer-coplanner-pick-${domSafeId}`;
 
   const treeManager = useMemo(
     () =>
@@ -71,15 +80,16 @@ export default function ComposerAttachWithFlowdoc({
   );
 
   useEffect(() => {
-    if (!menuOpen && !pickOpen) return;
+    if (!menuOpen && !pickOpen && !coplannerPickOpen) return;
     const onKey = (e) => {
       if (e.key !== "Escape") return;
       if (pickOpen) setPickOpen(false);
+      else if (coplannerPickOpen) setCoplannerPickOpen(false);
       else setMenuOpen(false);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [menuOpen, pickOpen]);
+  }, [menuOpen, pickOpen, coplannerPickOpen]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -106,6 +116,25 @@ export default function ComposerAttachWithFlowdoc({
     setMenuOpen(false);
     setPickOpen(true);
   };
+
+  const onCoplanner = () => {
+    setMenuOpen(false);
+    setCoplannerPickOpen(true);
+  };
+
+  const onCocoder = () => {
+    setMenuOpen(false);
+    if (typeof onOpenCocoder === "function") onOpenCocoder();
+  };
+
+  const handlePickedProject = useCallback(
+    (projectId) => {
+      const pid = String(projectId || "").trim();
+      setCoplannerPickOpen(false);
+      if (pid && typeof onOpenCoplanner === "function") onOpenCoplanner(pid);
+    },
+    [onOpenCoplanner],
+  );
 
   return (
     <>
@@ -149,6 +178,32 @@ export default function ComposerAttachWithFlowdoc({
             >
               FlowDoc 文档…
             </button>
+            {typeof onOpenCoplanner === "function" ? (
+              <button
+                type="button"
+                role="menuitem"
+                className="composer-attach-menu__item"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  onCoplanner();
+                }}
+              >
+                Coplanner 项目…
+              </button>
+            ) : null}
+            {typeof onOpenCocoder === "function" ? (
+              <button
+                type="button"
+                role="menuitem"
+                className="composer-attach-menu__item"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  onCocoder();
+                }}
+              >
+                Cocoder
+              </button>
+            ) : null}
           </div>
         ) : null}
       </div>
@@ -165,6 +220,15 @@ export default function ComposerAttachWithFlowdoc({
             setPickOpen(false);
             handlePickedDoc(id, detail?.label);
           }}
+        />
+      ) : null}
+      {coplannerPickOpen ? (
+        <CoplannerProjectTreeSidebar
+          open
+          panelId={coplannerPanelId}
+          onClose={() => setCoplannerPickOpen(false)}
+          selectedProjectId={null}
+          onSelectProject={(pid) => handlePickedProject(pid)}
         />
       ) : null}
     </>
