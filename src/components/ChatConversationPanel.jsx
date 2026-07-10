@@ -2104,7 +2104,9 @@ function ChatConversationPanel({
     const cid = String(panelId || "").trim();
     const api = typeof window !== "undefined" ? window.flopsCore : null;
     setChatLayoutMode(pickFallbackLayoutMode("coplanner"));
-    setCoplannerOpenProjectIds([]);
+    // 注意：不在此处 setCoplannerOpenProjectIds([])。调用方（closeCoplannerProject 的
+    // updater 返回空数组 / closeCoplannerActiveProject 仅在列表已空时调用）负责清空，
+    // 避免在 setCoplannerOpenProjectIds 的 updater 内再触发一次 set 造成批处理竞争。
     setCoplannerActiveProjectId(null);
     if (cid && api && typeof api.patchCowriterLayout === "function") {
       void api.patchCowriterLayout({ conversation_id: cid, layout_mode: "default" });
@@ -2138,7 +2140,7 @@ function ChatConversationPanel({
         const next = prev.filter((x) => String(x) !== target);
         if (next.length === 0) {
           exitCoplannerMode();
-          return prev;
+          return next;
         }
         setCoplannerActiveProjectId((cur) => {
           // 关的是 active → 切到第一个剩余项目；关非 active → active 不变。
