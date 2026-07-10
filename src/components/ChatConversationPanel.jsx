@@ -1038,6 +1038,23 @@ function ChatConversationPanel({
   /** Cocoder 工作区状态（尚未开发，占位）；预留与 coplanner 同款的多项目结构。 */
   const [cocoderOpenProjectIds, setCocoderOpenProjectIds] = useState([]);
   const [cocoderActiveProjectId, setCocoderActiveProjectId] = useState(null);
+  /** 三个 mode 「打开项数量」的实时快照 ref：退出某 mode 时，pickFallbackLayoutMode 靠这些读到
+   *  其它 mode 是否还有活着的打开项（setState 异步，闭包直读 state 会拿到过期值）。 */
+  const cowriterOpenDocIdsRef = useRef(cowriterOpenDocIds);
+  const coplannerOpenProjectIdsRef = useRef(coplannerOpenProjectIds);
+  const cocoderOpenProjectIdsRef = useRef(cocoderOpenProjectIds);
+  cowriterOpenDocIdsRef.current = cowriterOpenDocIds;
+  coplannerOpenProjectIdsRef.current = coplannerOpenProjectIds;
+  cocoderOpenProjectIdsRef.current = cocoderOpenProjectIds;
+  /** 关掉某 mode 后挑一个「兜底可见」的左区 mode：按 sidebar switcher 的优先级
+   *  cowriter > coplanner > cocoder 依次看哪个还有打开项，全空才回 default。
+   *  excludeMode = 正在退出的 mode（其打开项即将清空/已空，直接跳过不参与竞选）。 */
+  const pickFallbackLayoutMode = useCallback((excludeMode) => {
+    if (excludeMode !== "cowriter" && cowriterOpenDocIdsRef.current.length > 0) return "cowriter";
+    if (excludeMode !== "coplanner" && coplannerOpenProjectIdsRef.current.length > 0) return "coplanner";
+    if (excludeMode !== "cocoder" && cocoderOpenProjectIdsRef.current.length > 0) return "cocoder";
+    return "default";
+  }, []);
   /** 当前活跃 Cowriter 文档类型（document/paper/flowbase），决定 pane 宽度方案；flowbase 用更宽的 cap */
   const [cowriterDocKind, setCowriterDocKind] = useState("");
   /** doc_create_from_md 流式阶段：本地草稿正文与 tab 标题 */
@@ -1912,7 +1929,7 @@ function ChatConversationPanel({
     setCowriterOpenDocIds((prev) => {
       const next = prev.filter((x) => x !== id);
       if (next.length === 0) {
-        setChatLayoutMode("default");
+        setChatLayoutMode(pickFallbackLayoutMode("cowriter"));
         setCowriterActiveDocId(null);
         if (cid && api && typeof api.patchCowriterLayout === "function") {
           void api.patchCowriterLayout({ conversation_id: cid, layout_mode: "default" });
@@ -1941,7 +1958,7 @@ function ChatConversationPanel({
       }
       return next;
     });
-  }, [panelId]);
+  }, [panelId, pickFallbackLayoutMode]);
 
   /** Cowriter pane 右上角 X：只关当前 active 文档（复用 removeCowriterDoc 的出队 + persist 逻辑）。
    *  还有其它文档 → 切到列表首个；关的是最后一个 → removeCowriterDoc 内部退出 cowriter 模式并落库
@@ -2077,26 +2094,26 @@ function ChatConversationPanel({
   const exitCoplannerMode = useCallback(() => {
     const cid = String(panelId || "").trim();
     const api = typeof window !== "undefined" ? window.flopsCore : null;
-    setChatLayoutMode("default");
+    setChatLayoutMode(pickFallbackLayoutMode("coplanner"));
     setCoplannerOpenProjectIds([]);
     setCoplannerActiveProjectId(null);
     if (cid && api && typeof api.patchCowriterLayout === "function") {
       void api.patchCowriterLayout({ conversation_id: cid, layout_mode: "default" });
     }
-  }, [panelId]);
+  }, [panelId, pickFallbackLayoutMode]);
 
   /** Cocoder pane 右上角 X：cocoder 仍是占位功能，无「关当前文件」细粒度逻辑，直接退出模式：
    *  清空 cocoder 前端状态 + 落库 layout_mode=default（仅清 cocoder slot）。 */
   const closeCocoderMode = useCallback(() => {
     const cid = String(panelId || "").trim();
     const api = typeof window !== "undefined" ? window.flopsCore : null;
-    setChatLayoutMode("default");
+    setChatLayoutMode(pickFallbackLayoutMode("cocoder"));
     setCocoderOpenProjectIds([]);
     setCocoderActiveProjectId(null);
     if (cid && api && typeof api.patchCowriterLayout === "function") {
       void api.patchCowriterLayout({ conversation_id: cid, layout_mode: "default" });
     }
-  }, [panelId]);
+  }, [panelId, pickFallbackLayoutMode]);
 
   /**
    * 关闭一个 coplanner 项目 tab（对标 removeCowriterDoc）：
