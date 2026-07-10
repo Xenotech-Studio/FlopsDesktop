@@ -1943,6 +1943,16 @@ function ChatConversationPanel({
     });
   }, [panelId]);
 
+  /** Cowriter pane 右上角 X：只关当前 active 文档（复用 removeCowriterDoc 的出队 + persist 逻辑）。
+   *  还有其它文档 → 切到列表首个；关的是最后一个 → removeCowriterDoc 内部退出 cowriter 模式并落库
+   *  layout_mode=default（仅清 cowriter slot，不动 coplanner/cocoder）。 */
+  const closeCowriterActiveDoc = useCallback(() => {
+    const active =
+      String(cowriterActiveDocId || "").trim() ||
+      (cowriterOpenDocIds[0] ? String(cowriterOpenDocIds[0]) : "");
+    if (active) removeCowriterDoc(active);
+  }, [cowriterActiveDocId, cowriterOpenDocIds, removeCowriterDoc]);
+
   /** tab 切换当前文档：本地立即切换，同时把 active_doc_id 落库（刷新后回填不丢）。 */
   const onSelectCowriterDocTab = useCallback(
     (docId) => {
@@ -2062,9 +2072,35 @@ function ChatConversationPanel({
     }
   }, [panelId]);
 
+  /** 仅退出 coplanner 模式：清空 coplanner 前端状态 + 把该 mode slot 落库为 default，
+   *  不动 cowriter/cocoder（per-mode 分桶天然隔离）。关最后一个项目 / coplanner pane X 兜底走这。 */
+  const exitCoplannerMode = useCallback(() => {
+    const cid = String(panelId || "").trim();
+    const api = typeof window !== "undefined" ? window.flopsCore : null;
+    setChatLayoutMode("default");
+    setCoplannerOpenProjectIds([]);
+    setCoplannerActiveProjectId(null);
+    if (cid && api && typeof api.patchCowriterLayout === "function") {
+      void api.patchCowriterLayout({ conversation_id: cid, layout_mode: "default" });
+    }
+  }, [panelId]);
+
+  /** Cocoder pane 右上角 X：cocoder 仍是占位功能，无「关当前文件」细粒度逻辑，直接退出模式：
+   *  清空 cocoder 前端状态 + 落库 layout_mode=default（仅清 cocoder slot）。 */
+  const closeCocoderMode = useCallback(() => {
+    const cid = String(panelId || "").trim();
+    const api = typeof window !== "undefined" ? window.flopsCore : null;
+    setChatLayoutMode("default");
+    setCocoderOpenProjectIds([]);
+    setCocoderActiveProjectId(null);
+    if (cid && api && typeof api.patchCowriterLayout === "function") {
+      void api.patchCowriterLayout({ conversation_id: cid, layout_mode: "default" });
+    }
+  }, [panelId]);
+
   /**
    * 关闭一个 coplanner 项目 tab（对标 removeCowriterDoc）：
-   * - 关最后一个 = 退出 coplanner，回到单列聊天（exitLeftPaneLayout）。
+   * - 关最后一个 = 退出 coplanner 模式（exitCoplannerMode，仅清 coplanner，不动其它 mode）。
    * - 关非 active = 仅从列表移除，active 不变。
    * - 关 active = 切到列表里第一个剩余项目，并落库为新的 active。
    */
@@ -2075,7 +2111,7 @@ function ChatConversationPanel({
       setCoplannerOpenProjectIds((prev) => {
         const next = prev.filter((x) => String(x) !== target);
         if (next.length === 0) {
-          exitLeftPaneLayout();
+          exitCoplannerMode();
           return prev;
         }
         setCoplannerActiveProjectId((cur) => {
@@ -2090,8 +2126,21 @@ function ChatConversationPanel({
         return next;
       });
     },
-    [exitLeftPaneLayout, persistActiveCoplannerProject, persistLeftPaneMultiProject],
+    [exitCoplannerMode, persistActiveCoplannerProject, persistLeftPaneMultiProject],
   );
+
+  /** Coplanner pane 右上角 X：只关当前 active 项目（复用 closeCoplannerProject 的出队 + persist）。
+   *  还有其它项目 → 切到首个剩余；关的是最后一个 → 退出 coplanner 模式。 */
+  const closeCoplannerActiveProject = useCallback(() => {
+    const active =
+      String(coplannerActiveProjectId || "").trim() ||
+      (coplannerOpenProjectIds[0] ? String(coplannerOpenProjectIds[0]) : "");
+    if (active) {
+      closeCoplannerProject(active);
+      return;
+    }
+    exitCoplannerMode();
+  }, [coplannerActiveProjectId, coplannerOpenProjectIds, closeCoplannerProject, exitCoplannerMode]);
 
   /**
    * 三态切换器回调：只翻当前可见 mode，各 mode 打开项互不清空、回切即恢复。
@@ -5066,7 +5115,7 @@ function ChatConversationPanel({
             onSelectDoc={onSelectCowriterDocTab}
             onOpenDoc={onActivateCowriterFromDoc}
             onCloseDoc={removeCowriterDoc}
-            onClosePane={exitLeftPaneLayout}
+            onClosePane={closeCowriterActiveDoc}
             layoutMode={chatLayoutMode}
             onSelectLayoutMode={switchLeftPaneMode}
             focusAnchorRequest={cowriterFocusAnchor}
@@ -5109,7 +5158,7 @@ function ChatConversationPanel({
             isActive={isActive}
             layoutMode={chatLayoutMode}
             onSelectLayoutMode={switchLeftPaneMode}
-            onClosePane={exitLeftPaneLayout}
+            onClosePane={closeCoplannerActiveProject}
             openProjectIds={coplannerOpenProjectIds}
             activeProjectId={coplannerActiveProjectId}
             userId={session?.user_id ? String(session.user_id) : ""}
@@ -5139,7 +5188,7 @@ function ChatConversationPanel({
           <CocoderPane
             layoutMode={chatLayoutMode}
             onSelectLayoutMode={switchLeftPaneMode}
-            onClosePane={exitLeftPaneLayout}
+            onClosePane={closeCocoderMode}
             hideModeSwitcher={cowriterWideTreeActive}
           />
           <div
