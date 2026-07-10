@@ -1548,6 +1548,18 @@ function ChatConversationPanel({
     const seq = Math.floor(Number(payload?.seq));
     if (!hydrate && (!Number.isFinite(seq) || seq <= cowriterLayoutSeqRef.current)) return hydrateDone();
     const layout = payload?.layout;
+    // [TMP] trace — 诊断 Cmd+R 后 cowriter_layout 恢复行为，用完即删勿 commit
+    // eslint-disable-next-line no-console
+    let _traceCaller = "-";
+    try {
+      _traceCaller = new Error().stack.split("\n")[2].trim();
+    } catch {
+      _traceCaller = "-";
+    }
+    // eslint-disable-next-line no-console
+    console.log(
+      `[cowriter-layout] ${hydrate ? "HYDRATE" : "SSE-delta"} seq=${seq} ref=${cowriterLayoutSeqRef.current} gated=${!hydrate && Number.isFinite(seq) && seq <= cowriterLayoutSeqRef.current} keys=${layout ? Object.keys(layout).join(",") : "-"} layout_mode=${String(layout?.layout_mode || "-")} active_mode=${String(layout?.active_mode || "-")} cw=${Array.isArray(layout?.cowriter?.doc_ids) ? layout.cowriter.doc_ids.length : 0} cp=${Array.isArray(layout?.coplanner?.project_ids) ? layout.coplanner.project_ids.length : 0} cc=${Array.isArray(layout?.cocoder?.project_ids) ? layout.cocoder.project_ids.length : 0} @ ${_traceCaller}`,
+    );
     if (!layout || typeof layout !== "object") return hydrateDone();
 
     // 分桶格式（无 layout_mode 字段）：per-mode 子桶 + active_mode，一次性恢复所有 mode 的打开项，
@@ -2114,7 +2126,7 @@ function ChatConversationPanel({
   }, [panelId, pickFallbackLayoutMode]);
 
   /** Cocoder pane 右上角 X：cocoder 仍是占位功能，无「关当前文件」细粒度逻辑，直接退出模式：
-   *  清空 cocoder 前端状态 + 落库 layout_mode=default（仅清 cocoder slot）。 */
+   *  清空 cocoder 前端状态 + 只清 cocoder 子桶（不动 cowriter/coplanner）。 */
   const closeCocoderMode = useCallback(() => {
     const cid = String(panelId || "").trim();
     const api = typeof window !== "undefined" ? window.flopsCore : null;
@@ -2122,7 +2134,10 @@ function ChatConversationPanel({
     setCocoderOpenProjectIds([]);
     setCocoderActiveProjectId(null);
     if (cid && api && typeof api.patchCowriterLayout === "function") {
-      void api.patchCowriterLayout({ conversation_id: cid, layout_mode: "default" });
+      // 明确指定 layout_mode=cocoder 且不带 project_ids → 服务端 pop 掉 cocoder 子桶。
+      // 不用 layout_mode=default：那样服务端是 pop「当前 active_mode」子桶，active 若已被别处切成
+      // cowriter/coplanner 会误清别的 mode 的保存态。
+      void api.patchCowriterLayout({ conversation_id: cid, layout_mode: "cocoder" });
     }
   }, [panelId, pickFallbackLayoutMode]);
 
@@ -2703,10 +2718,16 @@ function ChatConversationPanel({
 
   /**
    * Composer 加号 → Cocoder：临时入口，点即进入 cocoder 模式（暂不选文件/工作区）。
+   * cocoder 仍是占位功能、没有真实文件/工作区，但仍需一个占位打开项 "cocoder"：
+   *   - 让 activeLeftPaneModes 含 cocoder → 切换胶囊把当前档高亮（否则「文档/任务」两档都不选中）；
+   *   - 走 cowriter_layout 落库（active_mode=cocoder）→ Cmd+R 刷新后由 hydrate 的 cocoder 分桶恢复，左区不再消失。
    */
   const handleOpenCocoderFromComposer = useCallback(() => {
+    setCocoderOpenProjectIds(["cocoder"]);
+    setCocoderActiveProjectId("cocoder");
     setChatLayoutMode("cocoder");
-  }, []);
+    persistLeftPaneMultiProject("cocoder", ["cocoder"], "cocoder");
+  }, [persistLeftPaneMultiProject]);
 
   /**
    * 粘贴 FlowDoc 访问链接 → 转引用 pill + 顺手开 cowriter（与 FlopsWeb onComposerPasteText 一致）。
