@@ -1523,7 +1523,89 @@ function ChatConversationPanel({
     if (!hydrate && (!Number.isFinite(seq) || seq <= cowriterLayoutSeqRef.current)) return hydrateDone();
     const layout = payload?.layout;
     if (!layout || typeof layout !== "object") return hydrateDone();
-    const mode = String(layout.layout_mode || "").trim();
+
+    // 分桶格式（无 layout_mode 字段）：per-mode 子桶 + active_mode，一次性恢复所有 mode 的打开项，
+    // 当前可见 mode 由 active_mode 决定；其它 mode 的状态铺进各自 state，切过去即恢复。
+    // 旧单槽格式 / 工具驱动 SSE delta 仍带 layout_mode，继续走下面既有单模式分支（向后兼容读旧数据）。
+    const rawLayoutMode = typeof layout.layout_mode === "string" ? layout.layout_mode.trim() : "";
+    if (!rawLayoutMode) {
+      cowriterLayoutApplyGenRef.current += 1;
+      const myGen = cowriterLayoutApplyGenRef.current;
+      if (Number.isFinite(seq)) cowriterLayoutSeqRef.current = seq;
+      const norm = (arr) => [
+        ...new Set((Array.isArray(arr) ? arr : []).map((x) => String(x || "").trim()).filter(Boolean)),
+      ];
+      const pickActive = (raw, ids) => {
+        const a = String(raw || "").trim();
+        return a && ids.includes(a) ? a : ids[0] || null;
+      };
+      const activeMode = ["cowriter", "coplanner", "cocoder"].includes(String(layout.active_mode || ""))
+        ? String(layout.active_mode)
+        : "default";
+
+      // coplanner / cocoder 子桶：无内嵌 subdoc、无需远程 resolve，同步铺出。
+      const cpIds = norm(layout.coplanner?.project_ids);
+      setCoplannerOpenProjectIds(cpIds);
+      setCoplannerActiveProjectId(cpIds.length ? pickActive(layout.coplanner?.active_project_id, cpIds) : null);
+      const ccIds = norm(layout.cocoder?.project_ids);
+      setCocoderOpenProjectIds(ccIds);
+      setCocoderActiveProjectId(ccIds.length ? pickActive(layout.cocoder?.active_project_id, ccIds) : null);
+
+      // cowriter 子桶：先按 raw ids 铺骨架（供切换/首屏），仅当 cowriter 为可见 mode 才远程精修。
+      const cwIds = norm(layout.cowriter?.doc_ids);
+      const cwActive = pickActive(layout.cowriter?.active_doc_id, cwIds);
+      setCowriterOpenDocIds(cwIds);
+      setCowriterActiveDocId(cwActive);
+      if (!cwIds.length) {
+        setCowriterFocusAnchor(null);
+        setCowriterPendingSubdocTab(null);
+      }
+
+      // 可见 mode：active_mode 对应的桶若为空则退回单列聊天。
+      let effectiveMode = activeMode;
+      if (effectiveMode === "cowriter" && !cwIds.length) effectiveMode = "default";
+      if (effectiveMode === "coplanner" && !cpIds.length) effectiveMode = "default";
+      if (effectiveMode === "cocoder" && !ccIds.length) effectiveMode = "default";
+      setChatLayoutMode(effectiveMode);
+
+      if (effectiveMode === "cowriter" && cwIds.length) {
+        const run = async () => {
+          const cid = String(panelIdRef.current || "").trim();
+          const resolved = await resolveCowriterLayoutFromServerIds(cwIds, cwActive || "", {
+            getAuthHeaders: () => getAuthHeadersRef.current(),
+            conversationId: cid,
+            serverBaseUrl: getServerBaseUrlRef.current(),
+          });
+          if (!resolved || !resolved.openDocIds.length) return;
+          if (myGen !== cowriterLayoutApplyGenRef.current) return;
+          const { openDocIds, activeDocId, embeddedSubdocId, focusDocId } = resolved;
+          setCowriterOpenDocIds(openDocIds);
+          setCowriterActiveDocId(activeDocId);
+          if (embeddedSubdocId) {
+            setCowriterPendingSubdocTab({ anchorId: activeDocId, subdocId: embeddedSubdocId });
+            window.dispatchEvent(
+              new CustomEvent("flowdocAnchorSubdocsRefresh", { detail: { anchorDocId: activeDocId } }),
+            );
+          } else {
+            setCowriterPendingSubdocTab(null);
+          }
+          const fo = focusOptionsFromServerFocus(layout.cowriter?.focus);
+          const fd = String(focusDocId || activeDocId || "").trim();
+          if (fo && fd) {
+            cowriterFocusAnchorSeqRef.current += 1;
+            setCowriterFocusAnchor({ requestId: cowriterFocusAnchorSeqRef.current, docId: fd, ...fo });
+          } else {
+            setCowriterFocusAnchor(null);
+          }
+        };
+        if (hydrate) return run();
+        void run();
+        return undefined;
+      }
+      return hydrateDone();
+    }
+
+    const mode = rawLayoutMode;
     if (mode === "default") {
       cowriterLayoutApplyGenRef.current += 1;
       if (Number.isFinite(seq)) cowriterLayoutSeqRef.current = seq;
@@ -4264,12 +4346,18 @@ function ChatConversationPanel({
   // 首屏就摆出「文档骨架 + 消息骨架」的分栏，而不是只居中一个消息骨架，直到真实文档区水合替换。
   const bootCowriterHint = useMemo(() => {
     const l = initialCowriterLayout;
+    if (!l || typeof l !== "object") return false;
+    // 旧单槽格式：layout_mode!=default 且有文档
+    if (typeof l.layout_mode === "string" && l.layout_mode.trim() !== "") {
+      return l.layout_mode !== "default" && Array.isArray(l.doc_ids) && l.doc_ids.length > 0;
+    }
+    // 分桶格式：仅 active_mode=cowriter 且 cowriter 桶有文档才铺文档骨架
     return !!(
-      l &&
-      typeof l === "object" &&
-      String(l.layout_mode || "") !== "default" &&
-      Array.isArray(l.doc_ids) &&
-      l.doc_ids.length > 0
+      String(l.active_mode || "") === "cowriter" &&
+      l.cowriter &&
+      typeof l.cowriter === "object" &&
+      Array.isArray(l.cowriter.doc_ids) &&
+      l.cowriter.doc_ids.length > 0
     );
   }, [initialCowriterLayout]);
   const bootDocSkeletonVisible =
