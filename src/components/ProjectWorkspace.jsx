@@ -234,7 +234,7 @@ function RemoteCollabPresenceBar({
 
 /* ───────────────────────── 沉浸式任务图 ───────────────────────── */
 
-export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0 }) {
+export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0, unorganizedLeftOffset = 0 }) {
     /** WS 消息按 origin 滤自己（即便 MVP 未接 WS，也按 Web 同构保留 origin 身份） */
     const localOriginRef = useRef({
         userId: userId || null,
@@ -420,6 +420,7 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0 
                             applyInspectorTaskToStore={handleInspectorTaskChange}
                             onTitleChanging={NOOP}
                             unorganizedTopOffset={unorganizedTopOffset}
+                            unorganizedLeftOffset={unorganizedLeftOffset}
                         />
                     </ReactFlowProvider>
                 </ViewportStoreProvider>
