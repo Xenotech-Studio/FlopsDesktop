@@ -5215,6 +5215,7 @@ function ChatConversationPanel({
           }`}
           data-cowriter-chrome-text-preset={cowriterChromeTextPreset}
           data-left-pane-mode="coplanner"
+          data-cowriter-doc-kind="flowbase"
           style={{ width: `${cowriterPaneEffectiveWidthPx}px` }}
         >
           <CoplannerPane
