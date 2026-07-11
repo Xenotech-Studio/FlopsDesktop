@@ -1,5 +1,10 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { SIDEBAR_MODES } from "./sidebarModes.js";
+
+/** 单个 tab 文字模式渲染所需最小宽度（px，含 padding + gap）。 */
+const TAB_MIN_TEXT_WIDTH = 72;
+/** 承载查询上下文的父级槽——ResizeObserver 监控它的可用宽度。 */
+const HEADER_SLOT_SELECTOR = ".cowriter-flowdoc-tree-panel-header-slot";
 
 /**
  * 左侧工作区模式切换器：文档(Cowriter) | 项目(Coplanner) | 代码(Cocoder)。
@@ -14,9 +19,37 @@ export default function SidebarModeSwitcher({ mode, onSelectMode, activeModes })
   const modes = Array.isArray(activeModes)
     ? SIDEBAR_MODES.filter((m) => activeModes.includes(m.key))
     : SIDEBAR_MODES;
+  const tabCount = modes.length;
+
+  const rootRef = useRef(null);
+  const [iconsOnly, setIconsOnly] = useState(false);
+
+  // 窄屏图标化：按 tab 数量动态算所需宽度，监控父级槽的可用宽度与之比较。
+  // 1 个 tab 永不折叠（宽度再窄也保留文字）。
+  useEffect(() => {
+    if (tabCount <= 1) {
+      setIconsOnly(false);
+      return undefined;
+    }
+    const slot = rootRef.current?.closest(HEADER_SLOT_SELECTOR);
+    if (!slot || typeof ResizeObserver === "undefined") return undefined;
+
+    const required = tabCount * TAB_MIN_TEXT_WIDTH;
+    const update = () => setIconsOnly(slot.clientWidth < required);
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(slot);
+    return () => ro.disconnect();
+  }, [tabCount]);
+
   if (modes.length === 0) return null;
   return (
-    <div className="sidebar-mode-switcher" role="tablist" aria-label="左侧工作区模式">
+    <div
+      ref={rootRef}
+      className={`sidebar-mode-switcher${iconsOnly ? " sidebar-mode-switcher--icons" : ""}`}
+      role="tablist"
+      aria-label="左侧工作区模式"
+    >
       {modes.map(({ key, label, Icon }) => {
         const active = mode === key;
         return (

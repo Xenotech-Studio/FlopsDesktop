@@ -1804,14 +1804,12 @@ html[data-theme="dark"] .cowriter-flowdoc-tree-panel--dialog.cowriter-flowdoc-tr
   display: flex;
   align-items: center;
   min-width: 0;
-  /* 必须 flex:1 撑满：内部 .sidebar-mode-switcher 有 container-type:inline-size
-     （= contain:inline-size），其固有 inline 尺寸不参与父级内容测量，若槽不 grow
-     则塌成 0 宽 → switcher width:100% 解析成 0 → 容器查询恒 <200px（全 icon）、
-     选中项文字被裁没、灰底 0 宽不可见。给槽 flex:1 让 width:100% 对齐真实侧栏宽度。 */
+  /* 必须 flex:1 撑满：槽恒等于可用侧栏宽度，SidebarModeSwitcher 用 ResizeObserver 读本槽
+     clientWidth 判定是否图标化（< tabCount×72px 折叠），且内部 switcher 的 max-width:100%
+     据此解析出真实上限。若槽不 grow 则塌成 0 宽 → 恒判折叠、灰底 0 宽不可见。 */
   flex: 1;
-  /* 作为切换器的查询容器（container-type 从 switcher 上移到此）：槽 flex:1 恒等于可用侧栏宽度，
-     且槽<240px 时 switcher width:100% 恰等于槽宽，故 200px 阈值语义与原来一致；
-     容器在父级则 switcher 自身不被 contain，窄屏可 width:max-content 收缩、灰底贴合内容。 */
+  /* contain:inline-size：本槽 inline 尺寸只由 flex 决定、不被 max-content 的 switcher 反撑，
+     保持槽宽 = 真实侧栏可用宽（ResizeObserver 读数稳定）。 */
   container-type: inline-size;
 }
 
@@ -2038,9 +2036,9 @@ html[data-theme="dark"] .cowriter-flowdoc-tree-panel-close:hover {
   border-radius: 999px;
   background: var(--color-bg-muted, #f3f4f6);
   box-sizing: border-box;
-  /* 与 .cowriter-doc-tabs-scroll 同构：填满可用宽度(width:100%) + 宽屏封顶(max-width) + 可收缩(min-width:0) */
-  width: 100%;
-  max-width: 240px;
+  /* 始终 fit-content：只在需要的宽度撑开，1~3 tab 时紧贴内容；封顶到父级可用宽度(max-width:100%) */
+  width: max-content;
+  max-width: 100%;
   min-width: 0;
   /* 查询容器改挂到父级 .cowriter-flowdoc-tree-panel-header-slot（见其 container-type）：
      本元素自身若是容器则 contain:inline-size 会锁死其 inline 尺寸，窄屏无法 width:max-content
@@ -2119,30 +2117,24 @@ html[data-theme="dark"] .sidebar-mode-switcher__seg--active {
   white-space: nowrap;
 }
 
-/* 窄屏：未选中项仅留图标，选中项固定 84px，整体收缩到刚好包住内容。
-   阈值 204px = 实测三段等分时文案（文档/项目/代码）刚好不裁字的最小容器宽（每段 67px）；
-   ≤204 立即切图标，确保文案永不出现省略号（原 200px 会在 201~203px 先裁字再切）。 */
-@container (max-width: 204px) {
-  /* 切换器收缩到内容宽（选中 84 + 两图标各 32 + 间隙 ≈152px），灰底贴合、不铺满整行 */
-  .sidebar-mode-switcher {
-    width: max-content;
-  }
-  /* 未选中项：收缩为刚好包住 icon 的固定窄宽（32px，padding 收到 8px），不再参与等分 */
-  .sidebar-mode-switcher__seg:not(.sidebar-mode-switcher__seg--active) {
-    flex: 0 0 auto;
-    width: 32px;
-    padding-left: 8px;
-    padding-right: 8px;
-  }
-  .sidebar-mode-switcher__seg:not(.sidebar-mode-switcher__seg--active) .sidebar-mode-switcher__label {
-    display: none;
-  }
-  /* 选中项：固定 84px（与宽屏三栏等分时每个 seg 同宽）。收缩容器下无余量可分，
-     故用固定宽而非 flex:1（否则会塌到文案自然宽 ~67px）。 */
-  .sidebar-mode-switcher__seg--active {
-    flex: 0 0 84px;
-    max-width: 84px;
-  }
+/* 窄屏图标化：由 SidebarModeSwitcher 用 ResizeObserver 按 tab 数量动态判定并加 --icons。
+   触发条件 = 父级(.cowriter-flowdoc-tree-panel-header-slot)宽度 < tabCount × 72px
+   （72px = 单个 tab 文字模式最小宽，含 padding + gap）；1 个 tab 永不折叠。
+   未选中项仅留图标、选中项固定 84px——沿用原窄屏视觉，仅把触发从容器查询改为 JS 控制。 */
+.sidebar-mode-switcher--icons .sidebar-mode-switcher__seg:not(.sidebar-mode-switcher__seg--active) {
+  flex: 0 0 auto;
+  width: 32px;
+  padding-left: 8px;
+  padding-right: 8px;
+}
+.sidebar-mode-switcher--icons .sidebar-mode-switcher__seg:not(.sidebar-mode-switcher__seg--active) .sidebar-mode-switcher__label {
+  display: none;
+}
+/* 选中项：固定 84px（与宽屏三栏等分时每个 seg 同宽）。收缩容器下无余量可分，
+   故用固定宽而非 flex:1（否则会塌到文案自然宽 ~67px）。 */
+.sidebar-mode-switcher--icons .sidebar-mode-switcher__seg--active {
+  flex: 0 0 84px;
+  max-width: 84px;
 }
 
 /* ====================== Coplanner / Cocoder 占位面板 ====================== */
