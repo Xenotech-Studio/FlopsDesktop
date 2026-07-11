@@ -2201,7 +2201,8 @@ function ChatConversationPanel({
       const cid = String(panelId || "").trim();
       const api = typeof window !== "undefined" ? window.flopsCore : null;
       if (cid && api && typeof api.patchCowriterLayout === "function") {
-        void api.patchCowriterLayout({ conversation_id: cid, layout_mode: next });
+        // mode_only：只切 active_mode，不带 doc_ids/project_ids，避免服务端把目标 mode 子桶清空。
+        void api.patchCowriterLayout({ conversation_id: cid, layout_mode: next, mode_only: true });
       }
     },
     [exitLeftPaneLayout, panelId],
