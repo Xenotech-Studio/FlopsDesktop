@@ -1604,6 +1604,13 @@ function ChatConversationPanel({
       if (effectiveMode === "cowriter" && !cwIds.length) effectiveMode = "default";
       if (effectiveMode === "coplanner" && !cpIds.length) effectiveMode = "default";
       if (effectiveMode === "cocoder" && !ccIds.length) effectiveMode = "default";
+      // 兜底：active_mode=default（如关掉某桶时服务端死写的）但仍有其它桶存活 → 自动恢复一个可见 mode，
+      // 避免「关 cocoder 后 Cmd+R，还活着的 cowriter 也一起消失」。
+      if (effectiveMode === "default") {
+        if (cwIds.length) effectiveMode = "cowriter";
+        else if (cpIds.length) effectiveMode = "coplanner";
+        else if (ccIds.length) effectiveMode = "cocoder";
+      }
       setChatLayoutMode(effectiveMode);
 
       if (effectiveMode === "cowriter" && cwIds.length) {
