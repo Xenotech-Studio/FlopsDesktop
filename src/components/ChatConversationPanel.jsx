@@ -1548,18 +1548,6 @@ function ChatConversationPanel({
     const seq = Math.floor(Number(payload?.seq));
     if (!hydrate && (!Number.isFinite(seq) || seq <= cowriterLayoutSeqRef.current)) return hydrateDone();
     const layout = payload?.layout;
-    // [TMP] trace — 诊断 Cmd+R 后 cowriter_layout 恢复行为，用完即删勿 commit
-    // eslint-disable-next-line no-console
-    let _traceCaller = "-";
-    try {
-      _traceCaller = new Error().stack.split("\n")[2].trim();
-    } catch {
-      _traceCaller = "-";
-    }
-    // eslint-disable-next-line no-console
-    console.log(
-      `[cowriter-layout] ${hydrate ? "HYDRATE" : "SSE-delta"} seq=${seq} ref=${cowriterLayoutSeqRef.current} gated=${!hydrate && Number.isFinite(seq) && seq <= cowriterLayoutSeqRef.current} keys=${layout ? Object.keys(layout).join(",") : "-"} layout_mode=${String(layout?.layout_mode || "-")} active_mode=${String(layout?.active_mode || "-")} cw=${Array.isArray(layout?.cowriter?.doc_ids) ? layout.cowriter.doc_ids.length : 0} cp=${Array.isArray(layout?.coplanner?.project_ids) ? layout.coplanner.project_ids.length : 0} cc=${Array.isArray(layout?.cocoder?.project_ids) ? layout.cocoder.project_ids.length : 0} @ ${_traceCaller}`,
-    );
     if (!layout || typeof layout !== "object") return hydrateDone();
 
     // 分桶格式（无 layout_mode 字段）：per-mode 子桶 + active_mode，一次性恢复所有 mode 的打开项，
