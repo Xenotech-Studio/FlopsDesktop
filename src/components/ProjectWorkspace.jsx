@@ -364,6 +364,15 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
 
     const [sidebarWidth, setSidebarWidth] = useState(0);
     const [centerAfterLoad, setCenterAfterLoad] = useState(null);
+    /** 选中任务的视图模式：'sidebar'=右侧详情侧栏（工具栏极简）| 'toolbar'=完整浮动工具栏（无侧栏）。
+     *  默认 sidebar；选中「新」任务时重置回 sidebar（同一任务的重复 select 不重置，保留手动切换）。 */
+    const [taskViewMode, setTaskViewMode] = useState('sidebar');
+    const prevSelectedTaskIdRef = useRef(null);
+    useEffect(() => {
+        const id = selectedTask?.id ?? null;
+        if (id != null && id !== prevSelectedTaskIdRef.current) setTaskViewMode('sidebar');
+        prevSelectedTaskIdRef.current = id;
+    }, [selectedTask?.id]);
 
     const userOptions = useMemo(() => [], []);
     const projects = useMemo(() => [], []);
@@ -405,7 +414,9 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
                             projectId={projectId}
                             tasks={tasks}
                             setTasks={setTasks}
-                            sideBarWidth={sidebarWidth}
+                            sideBarWidth={taskViewMode === 'sidebar' ? sidebarWidth : 0}
+                            taskViewMode={taskViewMode}
+                            onTaskViewModeChange={setTaskViewMode}
                             userOptions={userOptions}
                             requestUserInfo={requestUserInfo}
                             onNodeSelect={handleNodeSelect}
@@ -435,7 +446,7 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
                     viewerNickname=""
                 />
             ) : null}
-            {selectedTask ? (
+            {selectedTask && taskViewMode === 'sidebar' ? (
                 <TaskInspectorSidebar
                     task={selectedTask}
                     onTaskChange={handleInspectorTaskChange}
