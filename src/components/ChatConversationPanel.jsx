@@ -89,7 +89,7 @@ import { userMessageRegenDisabledConversationPanel } from "../utils/userMessageE
 
 /** 与 FlopsWeb Chat.jsx 一致：外置目录宽度 localStorage、默认与偏置参数 */
 const COWRITER_EXTERNAL_TREE_WIDTH_STORAGE_KEY = "flopsCowriterExternalTreeWidth";
-const COWRITER_EXTERNAL_TREE_DEFAULT_WIDTH_PX = 240;
+const COWRITER_EXTERNAL_TREE_DEFAULT_WIDTH_PX = 180;
 const COWRITER_EXTERNAL_TREE_OFFSET_MAX_DIFF_PX = 100;
 /**
  * 抽屉(全部对话侧栏)开/合的 .conv-sidebar 宽度过渡时长(conversation-sidebar.css = 0.18s)+ 缓冲。

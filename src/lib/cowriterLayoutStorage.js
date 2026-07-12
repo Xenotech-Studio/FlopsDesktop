@@ -64,7 +64,7 @@ export function persistCowriterFlowbasePaneWidthPx(w) {
 
 /** 与 FlopsWeb `cowriterPaneMetrics.js` 同 key */
 export const COWRITER_CHAT_CONTENT_MAX_WIDTH_STORAGE_KEY = "flopsCowriterChatContentMaxWidthPx";
-export const COWRITER_CHAT_CONTENT_MAX_DEFAULT_PX = 640;
+export const COWRITER_CHAT_CONTENT_MAX_DEFAULT_PX = 450;
 export const COWRITER_CHAT_CONTENT_MIN_PX = 360;
 export const COWRITER_CHAT_CONTENT_HARD_MAX_PX = 1200;
 /** 须与 cowriter-desktop.css `.chat-body--cowriter` 下 `--chat-cowriter-inline-pad` 一致 */
@@ -179,17 +179,15 @@ export function normalizeCowriterLayoutFromSaved(saved) {
 export function defaultCowriterPaneWidthPx(chromeTextPreset = "default") {
   const p = normalizeCowriterChromeTextPreset(chromeTextPreset);
   if (typeof window === "undefined") {
-    if (p === "small") return 520;
-    if (p === "compact") return 560;
-    return 600;
+    if (p === "small") return 530;
+    if (p === "compact") return 530;
+    return 530;
   }
-  const w = window.innerWidth;
+  const cap = maxCowriterPaneWidthPx(p);
   if (p === "default") {
-    return Math.min(Math.round(w * 0.58), 720);
+    return Math.min(530, cap);
   }
-  const maxCap = maxCowriterPaneWidthPx(p);
-  const frac = p === "small" ? 0.52 : 0.55;
-  return Math.min(Math.round(w * frac), Math.round(maxCap * 0.9));
+  return Math.min(530, cap);
 }
 
 /** 宽版面（flowbase 多维表格、未来其他宽内容类型）的 pane 宽度上限（与 FlopsWeb 一致） */
@@ -238,12 +236,21 @@ export function effectiveCowriterPaneWidthPx(userW, rowInnerWidthPx, chromeTextP
 }
 
 /**
- * flowbase 文档区默认宽度：默认铺到本类型的宽版上限（受窗口/行宽兜底），可再拖窄。
+ * flowbase / coplanner 宽区默认宽度占窗口宽的比例。
+ * 之前默认铺到本类型上限（99999 → 有效值被行宽钳成 row-388，几乎占满整行，偏宽）；
+ * 改为按窗口宽度取一个更收敛的比例默认，整体收窄一档。仍可手动拖更宽（flowbase 拖拽 cap 不限）。
+ */
+export const FLOWBASE_PANE_DEFAULT_WIDTH_RATIO = 0.55;
+
+/**
+ * flowbase 文档区默认宽度：按窗口宽度的固定比例给一个收敛默认（受本类型上限兜底），可再拖宽/拖窄。
  * @param {string} [chromeTextPreset]
  */
 export function defaultCowriterFlowbasePaneWidthPx(chromeTextPreset = "default") {
   const p = normalizeCowriterChromeTextPreset(chromeTextPreset);
-  return maxCowriterPaneWidthPx(p, "flowbase");
+  const cap = maxCowriterPaneWidthPx(p, "flowbase");
+  if (typeof window === "undefined") return cap;
+  return Math.min(cap, window.innerWidth - 500);
 }
 
 /**
