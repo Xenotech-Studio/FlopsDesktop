@@ -26,9 +26,9 @@ import {
     TaskInspectorSidebar,
     TaskInspectorBottomPanel,
     useTaskGraph,
+    useTaskViewMode,
     getClientInstanceId,
     getDeviceInstanceId,
-    getPreferenceStore,
 } from '../flowtask-core';
 import {
     taskApi,
@@ -366,36 +366,15 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
 
     const [sidebarWidth, setSidebarWidth] = useState(0);
     const [centerAfterLoad, setCenterAfterLoad] = useState(null);
-    /** 选中任务的视图模式：'sidebar'=右侧详情侧栏（工具栏极简）| 'toolbar'=完整浮动工具栏（无侧栏）。
-     *  持久化到 PreferenceStore，读时默认 'sidebar'，刷新后保持。按 sidebarId 分键，令
-     *  coplanner 与项目 task tab 各存各的（否则两处共用一个键会互相覆盖）。 */
-    const taskViewModeKey = `view.taskViewMode.${sidebarId || 'default'}`;
-    const readTaskViewMode = () => {
-        const v = getPreferenceStore().get(taskViewModeKey, 'sidebar');
-        return v === 'toolbar' ? 'toolbar' : 'sidebar';
-    };
-    const [taskViewMode, setTaskViewModeState] = useState(readTaskViewMode);
-    /** 统一入口：切模式即落库（下传给 NodeToolbar 作 onTaskViewModeChange）。 */
-    const setTaskViewMode = useCallback((mode) => {
-        const next = mode === 'toolbar' ? 'toolbar' : 'sidebar';
-        setTaskViewModeState(next);
-        try { getPreferenceStore().set(taskViewModeKey, next); } catch { /* ignore */ }
-    }, [taskViewModeKey]);
-    /** bottom 布局的切换：只改内存态、不落库——底部模式不记忆偏好（切换键仍可用，
-     *  但选新任务时回默认 sidebar）。避免污染 sidebar 布局共享的持久化键。 */
-    const setTaskViewModeEphemeral = useCallback((mode) => {
-        setTaskViewModeState(mode === 'toolbar' ? 'toolbar' : 'sidebar');
-    }, []);
-    /** 选中「新」任务时回到偏好模式。sidebar 布局读持久化值（默认 'sidebar'，不硬编码以免覆盖
-     *  用户存过的 toolbar 偏好）；bottom 布局不记忆偏好，一律回默认 sidebar。同一任务重复 select 不动。 */
-    const prevSelectedTaskIdRef = useRef(null);
-    useEffect(() => {
-        const id = selectedTask?.id ?? null;
-        if (id != null && id !== prevSelectedTaskIdRef.current) {
-            setTaskViewModeState(layout === 'bottom' ? 'sidebar' : readTaskViewMode());
-        }
-        prevSelectedTaskIdRef.current = id;
-    }, [selectedTask?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+    /** 选中任务的视图模式（'sidebar'=右侧详情侧栏 + 极简工具栏 | 'toolbar'=完整浮动工具栏、无侧栏）
+     *  及其持久化逻辑已下沉到 flowtask-core（useTaskViewMode）。持久化经 getPreferenceStore()——
+     *  Desktop 注入的 localSettings 适配器，宿主无需再传 store。onTaskViewModeChange 已按 layout
+     *  选好（bottom 不落库、选新任务回默认 sidebar），直接下传 FlowChart。 */
+    const { taskViewMode, onTaskViewModeChange } = useTaskViewMode({
+        sidebarId,
+        layout,
+        selectedTaskId: selectedTask?.id ?? null,
+    });
 
     const userOptions = useMemo(() => [], []);
     const projects = useMemo(() => [], []);
@@ -443,7 +422,7 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
                             setTasks={setTasks}
                             sideBarWidth={isBottomLayout ? 0 : (taskViewMode === 'sidebar' ? sidebarWidth : 0)}
                             taskViewMode={taskViewMode}
-                            onTaskViewModeChange={isBottomLayout ? setTaskViewModeEphemeral : setTaskViewMode}
+                            onTaskViewModeChange={onTaskViewModeChange}
                             userOptions={userOptions}
                             requestUserInfo={requestUserInfo}
                             onNodeSelect={handleNodeSelect}
