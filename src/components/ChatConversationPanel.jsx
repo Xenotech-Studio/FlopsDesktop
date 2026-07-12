@@ -3248,11 +3248,13 @@ function ChatConversationPanel({
         onContextProjectionEvent: (ev) => resumeStreamCbRef.current.mergeContextProjection(ev),
         onHistoryRevision: () => {
           // inbox 续起：对端 user 是本端唯一来源，不能 truncate（见 isInboxResume / inboxResumeRunIdRef 注释）。
-          // 跨设备 follow（isInboxResume）replay 期间的 hydrate 是被动观察对端 run，绝不能清未读——本面板
-          // 可能正后台跟看，清未读会广播 unread=False 灭掉绿点。非 inbox 续起是本端前台动作，缺省即可。
+          // markRead 与 isInboxResume 解耦：subscribe/resume replay 是被动观察一个已存在的 run（含后台常驻
+          // tab poll 发现的同端 run），不是「用户打开会话」动作，一律 markRead:false，绝不清未读——否则重放
+          // 到的 history_revision（co 系列每个工具步都发）会在 run 结束 unread 置位后把绿点清掉。清未读只归
+          // 真正的用户打开入口（index.js selectConversation + 焦点会话 effect）。isInboxResume 只管 truncate。
           void resumeStreamCbRef.current.hydrate({
             truncateForActiveV2: !isInboxResume,
-            ...(isInboxResume ? { markRead: false } : {}),
+            markRead: false,
           });
         },
         onCowriterLayout: (ev) => resumeStreamCbRef.current.applyLayout(ev),
@@ -3389,11 +3391,12 @@ function ChatConversationPanel({
       // 跳过 truncate（否则刚保住的对端 user 又被砍）。非 inbox 续起置 null，避免上一轮 inbox 标志残留误判。
       inboxResumeRunIdRef.current = isInbox ? runId : null;
       try {
-        // 跨设备 follow（source==="inbox"）adopt 时的 canonical 重拉是被动观察对端 run，markRead:false 不清
-        // 未读（本面板常在后台跟看，清了会广播 unread=False 灭绿点）。本端续起（poll）是前台动作，缺省即可。
+        // adopt 的 canonical 重拉是被动观察一个已存在的 run（跨设备 follow 或同端 poll 发现的后台 run），
+        // 都不是「用户打开会话」动作，一律 markRead:false 不清未读——否则后台常驻 tab 续起 co 系列 run 时会把
+        // run 结束刚点亮的绿点清掉。清未读只归真正的用户打开入口。isInbox 只管 truncate（保住对端唯一来源的 user）。
         await hydrateFromServerConversation({
           truncateForActiveV2,
-          ...(isInbox ? { markRead: false } : {}),
+          markRead: false,
         });
       } catch {
         /* ignore：hydrate 失败也继续续订，至多回到双份旧表现，不致更糟 */
