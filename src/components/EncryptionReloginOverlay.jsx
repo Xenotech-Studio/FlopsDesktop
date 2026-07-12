@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
 
 /**
  * 加密体系升级提示：本机有 session 但没 K_user → 所有加密对话的 title / 消息
@@ -14,13 +15,12 @@ import React, { useEffect, useState } from "react";
  * 跟 FlopsMobile 的 EncryptionReloginOverlay 平行设计。
  */
 
-const DEFER_STORAGE_KEY = "flops_encryption_relogin_defer_until";
 const DEFER_WINDOW_MS = 24 * 60 * 60 * 1000;
 const K_USER_STORAGE_KEY = "flowuser_kUser";
 
 function readDeferUntil() {
   try {
-    const raw = window.localStorage?.getItem(DEFER_STORAGE_KEY);
+    const raw = lsGet(LS_KEYS.encryptionReloginDeferUntil, 0);
     const n = raw ? Number(raw) : 0;
     return Number.isFinite(n) && n > 0 ? n : 0;
   } catch {
@@ -56,7 +56,7 @@ export default function EncryptionReloginOverlay({ session, onLogout }) {
   const handleDefer24h = () => {
     const until = Date.now() + DEFER_WINDOW_MS;
     try {
-      window.localStorage?.setItem(DEFER_STORAGE_KEY, String(until));
+      lsSet(LS_KEYS.encryptionReloginDeferUntil, until);
     } catch {
       /* noop */
     }

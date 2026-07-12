@@ -281,3 +281,99 @@ contextBridge.exposeInMainWorld("flopsCore", {
   },
 });
 
+// ── window.localSettings：本地偏好统一门面 ─────────────────────────────
+// 同步语义（对齐 localStorage）：启动时 sendSync 一次性水合整份偏好到内存镜像，
+// get() 同步读镜像，set()/remove() 同步改镜像 + debounce 批量异步落盘，
+// 主进程写入后广播其它窗口令各自镜像同步。点分命名空间键（layout.* / view.* ...）。
+(() => {
+  let mirror = {};
+  try {
+    const snap = ipcRenderer.sendSync("localSettings:hydrate");
+    if (snap && typeof snap === "object" && !Array.isArray(snap)) mirror = snap;
+  } catch (_e) {
+    mirror = {};
+  }
+
+  // 待落盘的增量补丁（key -> value，value=null 表示删除），debounce 合并后一次性发送。
+  let pendingPatch = null;
+  let flushTimer = null;
+  const FLUSH_DELAY_MS = 150;
+  const flush = () => {
+    flushTimer = null;
+    if (!pendingPatch) return;
+    const patch = pendingPatch;
+    pendingPatch = null;
+    try {
+      ipcRenderer.send("localSettings:set", patch);
+    } catch (_e) {
+      // ignore：本次会话仍有内存镜像兜底
+    }
+  };
+  const schedule = (key, value) => {
+    if (!pendingPatch) pendingPatch = {};
+    pendingPatch[key] = value === undefined ? null : value;
+    if (flushTimer == null) flushTimer = setTimeout(flush, FLUSH_DELAY_MS);
+  };
+
+  // 主进程广播：其它窗口写入/清除后同步本窗口镜像。
+  ipcRenderer.on("localSettings:changed", (_e, patch) => {
+    if (!patch || typeof patch !== "object") return;
+    if (patch.__cleared) {
+      try {
+        const snap = ipcRenderer.sendSync("localSettings:hydrate");
+        mirror = snap && typeof snap === "object" && !Array.isArray(snap) ? snap : {};
+      } catch (_err) {
+        /* ignore */
+      }
+      return;
+    }
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === null || v === undefined) delete mirror[k];
+      else mirror[k] = v;
+    }
+  });
+
+  const isKey = (k) => typeof k === "string" && k.length > 0;
+
+  contextBridge.exposeInMainWorld("localSettings", {
+    /** 同步读；不存在返回 fallback（默认 undefined）。 */
+    get: (key, fallback = undefined) => {
+      if (!isKey(key)) return fallback;
+      const v = mirror[key];
+      return v === undefined ? fallback : v;
+    },
+    /** 同步写镜像 + 异步落盘。 */
+    set: (key, value) => {
+      if (!isKey(key)) return;
+      if (value === undefined || value === null) {
+        delete mirror[key];
+        schedule(key, null);
+      } else {
+        mirror[key] = value;
+        schedule(key, value);
+      }
+    },
+    /** 删除单键。 */
+    remove: (key) => {
+      if (!isKey(key)) return;
+      delete mirror[key];
+      schedule(key, null);
+    },
+    /** 全量快照（浅拷贝，避免外部改到镜像）。 */
+    getAll: () => ({ ...mirror }),
+    /** 按命名空间清除（清空本地偏好按钮），返回 Promise（清完调用方自行 reload）。 */
+    clearNamespace: (namespaces) => {
+      const nss = Array.isArray(namespaces) ? namespaces : [namespaces];
+      // 先本地镜像即时清（避免 reload 前的读残留），再落主进程。
+      for (const key of Object.keys(mirror)) {
+        if (nss.some((ns) => isKey(ns) && (key === ns || key.startsWith(ns + ".")))) {
+          delete mirror[key];
+        }
+      }
+      return ipcRenderer.invoke("localSettings:clear", nss);
+    },
+    /** 水合已在 preload 同步完成；提供 Promise 供极少数需 await 的场景。 */
+    whenReady: Promise.resolve(),
+  });
+})();
+

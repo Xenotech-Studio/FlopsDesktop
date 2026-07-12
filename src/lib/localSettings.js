@@ -1,0 +1,103 @@
+/**
+ * 渲染端本地偏好门面的薄封装。
+ *
+ * 生产（Electron）走 `window.localSettings`（preload 注入：同步内存镜像 + 异步落盘 local-settings.json）；
+ * 非 Electron / 测试环境无该对象时，退回 `window.localStorage`，键名照旧点分命名空间字符串，
+ * 保证独立运行/单测不炸。值透明存取：Electron 侧存原生 JSON，fallback 侧存字符串——
+ * 调用方本就自己 parseInt/Number/JSON.parse，双端都能吃。
+ *
+ * 仅供 FlopsDesktop 自有渲染代码使用；共享子模块（flowtask-core / flowdoc-editor-core /
+ * flops-chat-ui）不得直接引用（Web 无此对象），须走各自的 PreferenceStore 注入。
+ */
+
+const hasFacade = () => typeof window !== "undefined" && !!window.localSettings;
+
+export function lsGet(key, fallback = undefined) {
+  try {
+    if (hasFacade()) {
+      const v = window.localSettings.get(key, undefined);
+      return v === undefined ? fallback : v;
+    }
+    const raw = window?.localStorage?.getItem(key);
+    return raw === null || raw === undefined ? fallback : raw;
+  } catch (_e) {
+    return fallback;
+  }
+}
+
+export function lsSet(key, value) {
+  try {
+    if (value === undefined || value === null) return lsRemove(key);
+    if (hasFacade()) {
+      window.localSettings.set(key, value);
+      return;
+    }
+    window?.localStorage?.setItem(key, typeof value === "string" ? value : String(value));
+  } catch (_e) {
+    /* ignore */
+  }
+}
+
+export function lsRemove(key) {
+  try {
+    if (hasFacade()) {
+      window.localSettings.remove(key);
+      return;
+    }
+    window?.localStorage?.removeItem(key);
+  } catch (_e) {
+    /* ignore */
+  }
+}
+
+/** 存/取 JSON 对象：Electron 侧原生对象直存；fallback 侧 stringify。读时容错解析。 */
+export function lsGetJSON(key, fallback = null) {
+  const v = lsGet(key, undefined);
+  if (v === undefined) return fallback;
+  if (typeof v === "object") return v; // facade 原生对象
+  try {
+    return JSON.parse(v);
+  } catch (_e) {
+    return fallback;
+  }
+}
+
+export function lsSetJSON(key, obj) {
+  if (hasFacade()) {
+    lsSet(key, obj);
+  } else {
+    try {
+      window?.localStorage?.setItem(key, JSON.stringify(obj));
+    } catch (_e) {
+      /* ignore */
+    }
+  }
+}
+
+/**
+ * 本地偏好命名空间键。集中定义，避免散落魔法字符串。
+ * 迁移前的旧 localStorage 键 → 新点分命名空间键。
+ */
+export const LS_KEYS = {
+  // uiState.*
+  projectSubtab: "uiState.projectSubtab",
+  activeConversation: "uiState.activeConversation",
+  dictationMicDeviceId: "uiState.dictationMicDeviceId",
+  // app.*（应用级、非"布局"，清空偏好时保留）
+  lastLaunchedVersion: "app.lastLaunchedVersion",
+  ttsAutoplay: "app.ttsAutoplay",
+  encryptionReloginDeferUntil: "app.encryptionReloginDeferUntil",
+  // layout.*（布局/尺寸，清空偏好会重置）
+  cowriterDocPaneWidth: "layout.cowriter.docPaneWidth",
+  cowriterFlowbasePaneWidth: "layout.cowriter.flowbasePaneWidth",
+  cowriterChatContentMaxWidth: "layout.cowriter.chatContentMaxWidth",
+  cowriterExternalTreeWidth: "layout.cowriter.externalTreeWidth",
+  conversationLayoutMap: "layout.conversationLayoutMap",
+  // editor.*
+  cowriterChromeTextPreset: "editor.cowriterChromeTextPreset",
+  // cache.*（可重建缓存前缀）
+  doctreeCachePrefix: "cache.doctree.",
+};
+
+/** 清空本地偏好按钮清除的命名空间（保留 app.* / device.* / 加密密钥）。 */
+export const CLEARABLE_NAMESPACES = ["layout", "viewport", "uiState", "view", "editor", "cache"];

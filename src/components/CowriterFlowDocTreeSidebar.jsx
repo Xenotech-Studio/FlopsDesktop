@@ -5,6 +5,7 @@ import {
   FlowDocTreeFileWithChildren,
   FlowDocTreeFileWithChildrenOpened,
 } from "../icons/Icons.jsx";
+import { lsGetJSON, lsSetJSON, LS_KEYS } from "../lib/localSettings.js";
 
 function itemLabel(item) {
   if (!item || typeof item !== "object") return "";
@@ -238,13 +239,10 @@ function FlowDocTreeRows({
 }
 
 /** 文档树本地缓存（stale-while-revalidate）：打开侧栏先显示上次的树，后台请求回来再覆盖。 */
-const TREE_CACHE_PREFIX = "flops-cowriter-doctree-v1:";
 function readCachedTree(cacheKey) {
   if (!cacheKey) return null;
   try {
-    const raw = localStorage.getItem(TREE_CACHE_PREFIX + cacheKey);
-    if (!raw) return null;
-    const o = JSON.parse(raw);
+    const o = lsGetJSON(LS_KEYS.doctreeCachePrefix + cacheKey, null);
     return o && Array.isArray(o.flat) ? o : null;
   } catch {
     return null;
@@ -253,9 +251,9 @@ function readCachedTree(cacheKey) {
 function writeCachedTree(cacheKey, data) {
   if (!cacheKey) return;
   try {
-    localStorage.setItem(TREE_CACHE_PREFIX + cacheKey, JSON.stringify(data));
+    lsSetJSON(LS_KEYS.doctreeCachePrefix + cacheKey, data);
   } catch {
-    /* 配额/隐私模式失败：忽略，缓存只是加速 */
+    /* 失败忽略，缓存只是加速 */
   }
 }
 

@@ -75,6 +75,7 @@ import {
   readCowriterChromeTextPreset,
 } from "../utils/cowriterEditorChromePreset.js";
 import { focusOptionsFromServerFocus, serverFocusBodyFromOptions } from "../lib/cowriterServerLayout.js";
+import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
 import { setFlowdocRemoteBase } from "../apis/file_to_url.js";
 import PendingImageAttachmentsRow from "./PendingImageAttachmentsRow.jsx";
 import DesktopChatComposerPill from "./DesktopChatComposerPill.jsx";
@@ -1153,8 +1154,8 @@ function ChatConversationPanel({
 
   const [cowriterExternalTreeWidth, setCowriterExternalTreeWidth] = useState(() => {
     try {
-      const saved = localStorage.getItem(COWRITER_EXTERNAL_TREE_WIDTH_STORAGE_KEY);
-      if (saved) {
+      const saved = lsGet(LS_KEYS.cowriterExternalTreeWidth, null);
+      if (saved != null && saved !== "") {
         const n = parseInt(saved, 10);
         if (Number.isFinite(n) && n >= 120 && n <= 600) return n;
       }
@@ -1187,10 +1188,7 @@ function ChatConversationPanel({
     const handleMouseUp = () => {
       setCowriterExternalTreeResizing(false);
       try {
-        localStorage.setItem(
-          COWRITER_EXTERNAL_TREE_WIDTH_STORAGE_KEY,
-          String(cowriterExternalTreeWidthRef.current),
-        );
+        lsSet(LS_KEYS.cowriterExternalTreeWidth, cowriterExternalTreeWidthRef.current);
       } catch {
         /* ignore */
       }
@@ -1278,7 +1276,7 @@ function ChatConversationPanel({
 
   useEffect(() => {
     try {
-      window.localStorage.setItem(COWRITER_CHROME_TEXT_PRESET_STORAGE_KEY, cowriterChromeTextPreset);
+      lsSet(LS_KEYS.cowriterChromeTextPreset, cowriterChromeTextPreset);
     } catch {
       /* ignore */
     }

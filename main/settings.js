@@ -7,6 +7,7 @@ const SETTINGS_FILENAME = "settings.json";
 const OPEN_CONVERSATIONS_FILENAME = "open-conversations.json";
 const COMPOSER_DRAFTS_FILENAME = "composer-drafts.json";
 const VIEWPORT_STATES_FILENAME = "viewport-states.json";
+const LOCAL_SETTINGS_FILENAME = "local-settings.json";
 
 const APPEARANCE_MODES = ["system", "light", "dark"];
 
@@ -143,6 +144,82 @@ function writeViewportState(projectId, kind, viewport) {
   }
 }
 
+// ── 本地偏好统一门面（window.localSettings 的落盘后端） ──────────────────
+// 结构：单个扁平对象 { "layout.cowriter.docPaneWidth": 391, "view.paperMode": "pdf", ... }
+// 键用点分命名空间，便于按命名空间批量清除（clearLocalSettingsNamespaces）。
+// 只承载「纯本地视图偏好」；device.* / 加密密钥不走这里。
+function getLocalSettingsPath() {
+  return path.join(app.getPath("userData"), LOCAL_SETTINGS_FILENAME);
+}
+
+function readLocalSettings() {
+  try {
+    const p = getLocalSettingsPath();
+    if (!fs.existsSync(p)) return {};
+    const raw = fs.readFileSync(p, "utf8");
+    const data = JSON.parse(raw);
+    return data && typeof data === "object" && !Array.isArray(data) ? data : {};
+  } catch (_e) {
+    return {};
+  }
+}
+
+// patch: { [dotKey]: value } —— value === null 表示删除该键（对应 remove）。
+// 返回合并后的全量对象（供 broadcast / 调用方使用）。
+function writeLocalSettings(patch) {
+  const current = readLocalSettings();
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) return current;
+  for (const [key, value] of Object.entries(patch)) {
+    const k = typeof key === "string" ? key : "";
+    if (!k) continue;
+    if (value === null || value === undefined) {
+      delete current[k];
+    } else {
+      current[k] = value;
+    }
+  }
+  try {
+    const p = getLocalSettingsPath();
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify(current, null, 2), "utf8");
+  } catch (_e) {
+    // ignore
+  }
+  return current;
+}
+
+// 按命名空间前缀删除（清空本地偏好按钮）：命中 key === ns 或 key.startsWith(ns + '.')。
+// 返回清除后的全量对象。
+function clearLocalSettingsNamespaces(namespaces) {
+  const nss = Array.isArray(namespaces) ? namespaces.filter((s) => typeof s === "string" && s) : [];
+  const current = readLocalSettings();
+  if (nss.length === 0) return current;
+  for (const key of Object.keys(current)) {
+    if (nss.some((ns) => key === ns || key.startsWith(ns + "."))) {
+      delete current[key];
+    }
+  }
+  try {
+    const p = getLocalSettingsPath();
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify(current, null, 2), "utf8");
+  } catch (_e) {
+    // ignore
+  }
+  return current;
+}
+
+// viewport 单独落 viewport-states.json；清空本地偏好时若含 'viewport' 命名空间一并清空。
+function clearViewportStates() {
+  try {
+    const p = getViewportStatesPath();
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify({}, null, 2), "utf8");
+  } catch (_e) {
+    // ignore
+  }
+}
+
 function readOpenConversations() {
   try {
     const p = getOpenConversationsPath();
@@ -247,6 +324,12 @@ module.exports = {
   readViewportStates,
   readViewportState,
   writeViewportState,
+  clearViewportStates,
+  LOCAL_SETTINGS_FILENAME,
+  getLocalSettingsPath,
+  readLocalSettings,
+  writeLocalSettings,
+  clearLocalSettingsNamespaces,
   readWindowCloseSetting,
   writeWindowCloseSetting,
 };

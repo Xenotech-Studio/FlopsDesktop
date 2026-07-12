@@ -28,6 +28,7 @@ import loginErrorMessage from "./utils/loginErrorMessage.js";
 import { installClientCompat, setDesktopApiContext } from "./lib/clientCompat.js";
 import { installDownloadInterceptor } from "./lib/installDownloadInterceptor.js";
 import { buildAuthHeaders } from "./flowtaskCoreInit.js";
+import { lsGet, lsSet, LS_KEYS } from "./lib/localSettings.js";
 
 // 客户端最低支持版本网关：所有 fetch 自带 X-Client-Platform=desktop / Version，命中 426 弹强制升级遮罩
 installClientCompat();
@@ -102,19 +103,18 @@ function providerKeysFromConfigResponse(res) {
 
 /* TTS 语音自动播放开关：后端 layout-preferences（tts_autoplay，与 FlopsWeb 同键，跨端同步）为准，
    localStorage 仅作启动前的即时缓存兜底。默认关闭。与 FlopsWeb DisplaySettingsContext 对齐。 */
-const TTS_AUTOPLAY_CACHE_KEY = "flops_tts_autoplay";
 function readCachedTtsAutoplay() {
   try {
-    return window.localStorage?.getItem(TTS_AUTOPLAY_CACHE_KEY) === "on";
+    return lsGet(LS_KEYS.ttsAutoplay, "off") === "on";
   } catch {
     return false;
   }
 }
 function writeCachedTtsAutoplay(enabled) {
   try {
-    window.localStorage?.setItem(TTS_AUTOPLAY_CACHE_KEY, enabled ? "on" : "off");
+    lsSet(LS_KEYS.ttsAutoplay, enabled ? "on" : "off");
   } catch {
-    /* localStorage 不可用：仅本次会话生效 */
+    /* 本地偏好不可用：仅本次会话生效 */
   }
 }
 
@@ -633,7 +633,7 @@ function App() {
       if (activeTab !== "chat") setActiveTab("chat");
       setDocsOpen(false);
       setSelectedProject(proj);
-      setProjectSubTab(localStorage.getItem("flops:project-subtab") || PROJECT_SUBTABS[0].key);
+      setProjectSubTab(lsGet(LS_KEYS.projectSubtab, "") || PROJECT_SUBTABS[0].key);
     };
     const onUp = (e) => {
       if (e.key === "Escape") {
@@ -667,7 +667,7 @@ function App() {
       // 项目工作区（chat 页 + 选中 project）：切项目子 tab
       if (activeTab === "chat" && selectedProject) {
         const idx = n - 1;
-        if (idx < PROJECT_SUBTABS.length) { const k = PROJECT_SUBTABS[idx].key; setProjectSubTab(k); localStorage.setItem("flops:project-subtab", k); }
+        if (idx < PROJECT_SUBTABS.length) { const k = PROJECT_SUBTABS[idx].key; setProjectSubTab(k); lsSet(LS_KEYS.projectSubtab, k); }
         return;
       }
       // 全局 Chat 页（无项目且非 Docs）：切 Chat / Settings
@@ -1016,7 +1016,7 @@ function App() {
             if (cur) return cur; // 已有选中（如刚登录流程已设）则不覆盖
             let active = "";
             try {
-              active = window.localStorage?.getItem("flopsActiveConversation") || "";
+              active = lsGet(LS_KEYS.activeConversation, "") || "";
             } catch {
               active = "";
             }
@@ -1043,7 +1043,7 @@ function App() {
   useEffect(() => {
     if (!conversationId) return;
     try {
-      window.localStorage?.setItem("flopsActiveConversation", conversationId);
+      lsSet(LS_KEYS.activeConversation, conversationId);
     } catch {
       /* ignore */
     }
@@ -1479,7 +1479,7 @@ function App() {
   useEffect(() => {
     if (!appVersion) return;
     try {
-      const last = (typeof localStorage !== "undefined" && localStorage.getItem(LAST_LAUNCHED_VERSION_KEY)) || "";
+      const last = lsGet(LS_KEYS.lastLaunchedVersion, "") || "";
       if (last !== appVersion) {
         const cmp = last ? compareVersions(last, appVersion) : -1; // 无上次记录视为「首次」，按升级展示欢迎 + changelog
         setWelcomeDialogPrevVersion(last || "");
@@ -1488,9 +1488,7 @@ function App() {
         setWelcomeDialogFromDoubleClick(false);
         setWelcomeDialogOpen(true);
       }
-      if (typeof localStorage !== "undefined") {
-        localStorage.setItem(LAST_LAUNCHED_VERSION_KEY, appVersion);
-      }
+      lsSet(LS_KEYS.lastLaunchedVersion, appVersion);
     } catch (_e) {
       /* ignore */
     }
@@ -2453,7 +2451,7 @@ function App() {
                       role="tab"
                       aria-selected={projectSubTab === t.key}
                       className={`tab-button${projectSubTab === t.key ? " is-active" : ""}`}
-                      onClick={() => { setProjectSubTab(t.key); localStorage.setItem("flops:project-subtab", t.key); }}
+                      onClick={() => { setProjectSubTab(t.key); lsSet(LS_KEYS.projectSubtab, t.key); }}
                     >
                       {t.label}
                     </button>

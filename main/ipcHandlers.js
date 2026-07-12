@@ -227,6 +227,42 @@ function registerIpcHandlers(opts) {
     return settings.writeViewportState(pid, kind, vp);
   });
 
+  // ── 本地偏好统一门面（window.localSettings）落盘后端 ──────────────────
+  // 把某个 patch 广播给「除发起窗口外」的所有窗口，令各自内存镜像同步（等价 localStorage 的 storage 事件）。
+  const broadcastLocalSettings = (patch, senderWebContentsId) => {
+    try {
+      for (const win of BrowserWindow.getAllWindows()) {
+        const wc = win.webContents;
+        if (!wc || wc.isDestroyed()) continue;
+        if (senderWebContentsId != null && wc.id === senderWebContentsId) continue;
+        wc.send("localSettings:changed", patch);
+      }
+    } catch (_e) {
+      // ignore
+    }
+  };
+
+  // 启动水合：preload 通过 sendSync 同步取整份偏好，灌进渲染端内存镜像。必须是同步的。
+  ipcMain.on("localSettings:hydrate", (event) => {
+    event.returnValue = settings.readLocalSettings();
+  });
+  // 写入：fire-and-forget（渲染端已 debounce 批量）。payload = { [dotKey]: value }，value=null 表示删除。
+  ipcMain.on("localSettings:set", (event, patch) => {
+    if (!patch || typeof patch !== "object" || Array.isArray(patch)) return;
+    settings.writeLocalSettings(patch);
+    broadcastLocalSettings(patch, event.sender && event.sender.id);
+  });
+  // 清空某些命名空间（清空本地偏好按钮）：渲染端 await 结果后自行 reload。返回清除后的全量对象。
+  ipcMain.handle("localSettings:clear", (event, namespaces) => {
+    const nss = Array.isArray(namespaces) ? namespaces : [];
+    const next = settings.clearLocalSettingsNamespaces(nss);
+    // viewport 单独落 viewport-states.json，'viewport' 命名空间需一并清空。
+    if (nss.includes("viewport")) settings.clearViewportStates();
+    // 用 sentinel patch 通知其它窗口整体重读（简单起见让它们重新 hydrate 即可）。
+    broadcastLocalSettings({ __cleared: true }, event.sender && event.sender.id);
+    return next;
+  });
+
   ipcMain.handle("app:openExternal", async (_event, url) => {
     const s = typeof url === "string" ? url.trim() : "";
     if (!s) return { ok: false, error: "url required" };

@@ -37,6 +37,7 @@ import ExecuterTab from "./ExecuterTab.jsx";
 import EditProfileModal from "./userAuth/EditProfileModal.jsx";
 import ChangePasswordModal from "./userAuth/ChangePasswordModal.jsx";
 import AccountSecurityModal from "./userAuth/AccountSecurityModal.jsx";
+import { CLEARABLE_NAMESPACES } from "../lib/localSettings.js";
 
 /** 与 FlopsWeb `Settings.jsx` 对齐：显示名/称呼名长度上限 */
 const AGENT_NAME_MAX = 64;
@@ -181,6 +182,25 @@ export default function SettingsTab({
       window.open(url, "_blank", "noopener,noreferrer");
     } catch (_e) {}
   }, [coreApi]);
+
+  /** 清空本地偏好缓存：分栏宽度、视口、视图模式等本地布局偏好回默认。
+   *  仅清 layout/viewport/uiState/view/editor/cache 命名空间——账号、加密密钥、设备身份、
+   *  应用设置（外观/图标/快捷键/窗口行为）不受影响。清后 reload 让各组件重读默认。 */
+  const handleClearLocalPreferences = useCallback(async () => {
+    if (!window.confirm("清空本地偏好缓存？\n\n将把分栏宽度、画布视口、视图模式等本地布局偏好恢复为默认。\n不影响账号、密钥与应用设置。此操作不可撤销。")) {
+      return;
+    }
+    try {
+      if (window.localSettings?.clearNamespace) {
+        await window.localSettings.clearNamespace(CLEARABLE_NAMESPACES);
+      }
+    } catch (_e) {
+      /* ignore：即便失败也 reload，至少内存镜像已在 preload 侧就地清过 */
+    }
+    try {
+      window.location.reload();
+    } catch (_e) {}
+  }, []);
 
   // BYOK「添加订阅 / 配置」弹窗：step=''(关) | 'pick'(选供应商) | 'new'(新建填 key) | 'manage'(管理已配置)
   const [addProviderStep, setAddProviderStep] = useState("");
@@ -1458,6 +1478,20 @@ export default function SettingsTab({
                   安装 CLI
                 </button>
                 <span className="conversation-meta startup-toggle-status">打开下载页</span>
+              </div>
+              <div className="startup-toggle-row">
+                <span className="startup-toggle-label">本地偏好缓存</span>
+                <button
+                  type="button"
+                  className="app-update-check-btn"
+                  onClick={handleClearLocalPreferences}
+                  title="清空本地布局/视图偏好（分栏宽度、视口、视图模式等），恢复默认；不影响账号、密钥与应用设置"
+                >
+                  清空本地偏好缓存
+                </button>
+                <span className="conversation-meta startup-toggle-status">
+                  重置分栏宽度 / 视口 / 视图模式等
+                </span>
               </div>
               </section>
             </div>

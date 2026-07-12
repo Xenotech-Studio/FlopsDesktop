@@ -12,15 +12,15 @@
  *   s.cancel();        // 放弃:发 cancel 并立即拆除
  */
 
+import { lsGet, lsSet, lsRemove, LS_KEYS } from '../lib/localSettings.js';
+
 const TARGET_SAMPLE_RATE = 16000;
 const CHUNK_BYTES = 6400; // 200ms @ 16k/16bit/mono
-
-const MIC_DEVICE_STORAGE_KEY = 'flops.dictation.micDeviceId';
 
 /** 读取上次选择的麦克风 deviceId（空串=系统默认） */
 export function getPreferredMicDeviceId() {
   try {
-    return window.localStorage.getItem(MIC_DEVICE_STORAGE_KEY) || '';
+    return lsGet(LS_KEYS.dictationMicDeviceId, '') || '';
   } catch {
     return '';
   }
@@ -29,8 +29,8 @@ export function getPreferredMicDeviceId() {
 /** 持久化麦克风选择；传空串还原为系统默认 */
 export function setPreferredMicDeviceId(deviceId) {
   try {
-    if (deviceId) window.localStorage.setItem(MIC_DEVICE_STORAGE_KEY, deviceId);
-    else window.localStorage.removeItem(MIC_DEVICE_STORAGE_KEY);
+    if (deviceId) lsSet(LS_KEYS.dictationMicDeviceId, deviceId);
+    else lsRemove(LS_KEYS.dictationMicDeviceId);
   } catch {
     /* 隐私模式等：忽略 */
   }

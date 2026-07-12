@@ -4,6 +4,7 @@ import {
   COWRITER_PANE_MAX_WIDTH_CAP_PX,
   normalizeCowriterChromeTextPreset,
 } from "../utils/cowriterEditorChromePreset.js";
+import { lsGet, lsSet, lsGetJSON, lsSetJSON, LS_KEYS } from "./localSettings.js";
 
 /** 主进程 macOS 菜单「清除界面布局缓存」删除的键须与此一致，见 `main/uiLayoutCacheKeys.js` */
 export const CHAT_LAYOUT_STORAGE_KEY = "flops-desktop-conversation-layout-v1";
@@ -13,8 +14,8 @@ export const COWRITER_DOC_PANE_WIDTH_STORAGE_KEY = "flopsCowriterDocPaneWidth";
 
 export function readCowriterDocPaneWidthFromStorage() {
   try {
-    const raw = localStorage.getItem(COWRITER_DOC_PANE_WIDTH_STORAGE_KEY);
-    if (!raw) return null;
+    const raw = lsGet(LS_KEYS.cowriterDocPaneWidth, null);
+    if (raw == null || raw === "") return null;
     const n = parseInt(String(raw).trim(), 10);
     if (!Number.isFinite(n) || n < 280 || n > 4000) return null;
     return n;
@@ -27,7 +28,7 @@ export function persistCowriterDocPaneWidthPx(w) {
   try {
     const x = Math.round(Number(w));
     if (!Number.isFinite(x)) return;
-    localStorage.setItem(COWRITER_DOC_PANE_WIDTH_STORAGE_KEY, String(x));
+    lsSet(LS_KEYS.cowriterDocPaneWidth, x);
   } catch {
     /* ignore */
   }
@@ -41,8 +42,8 @@ export const COWRITER_FLOWBASE_PANE_WIDTH_STORAGE_KEY = "flopsCowriterFlowbasePa
 
 export function readCowriterFlowbasePaneWidthFromStorage() {
   try {
-    const raw = localStorage.getItem(COWRITER_FLOWBASE_PANE_WIDTH_STORAGE_KEY);
-    if (!raw) return null;
+    const raw = lsGet(LS_KEYS.cowriterFlowbasePaneWidth, null);
+    if (raw == null || raw === "") return null;
     const n = parseInt(String(raw).trim(), 10);
     if (!Number.isFinite(n) || n < 280 || n > 4000) return null;
     return n;
@@ -55,7 +56,7 @@ export function persistCowriterFlowbasePaneWidthPx(w) {
   try {
     const x = Math.round(Number(w));
     if (!Number.isFinite(x)) return;
-    localStorage.setItem(COWRITER_FLOWBASE_PANE_WIDTH_STORAGE_KEY, String(x));
+    lsSet(LS_KEYS.cowriterFlowbasePaneWidth, x);
   } catch {
     /* ignore */
   }
@@ -71,8 +72,8 @@ export const COWRITER_DESKTOP_CHAT_INLINE_PAD_PX = 10;
 
 export function readCowriterChatContentMaxWidthFromStorage() {
   try {
-    const raw = localStorage.getItem(COWRITER_CHAT_CONTENT_MAX_WIDTH_STORAGE_KEY);
-    if (!raw) return null;
+    const raw = lsGet(LS_KEYS.cowriterChatContentMaxWidth, null);
+    if (raw == null || raw === "") return null;
     const n = parseInt(String(raw).trim(), 10);
     if (!Number.isFinite(n)) return null;
     return n;
@@ -85,7 +86,7 @@ export function persistCowriterChatContentMaxWidthPx(w) {
   try {
     const x = Math.round(Number(w));
     if (!Number.isFinite(x)) return;
-    localStorage.setItem(COWRITER_CHAT_CONTENT_MAX_WIDTH_STORAGE_KEY, String(x));
+    lsSet(LS_KEYS.cowriterChatContentMaxWidth, x);
   } catch {
     /* ignore */
   }
@@ -136,9 +137,7 @@ export const COWRITER_DOC_SHELL_MARGIN_H_PX = 28;
 
 export function readChatLayoutMap() {
   try {
-    const raw = localStorage.getItem(CHAT_LAYOUT_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
+    const parsed = lsGetJSON(LS_KEYS.conversationLayoutMap, {});
     return parsed && typeof parsed === "object" ? parsed : {};
   } catch {
     return {};
@@ -151,7 +150,7 @@ export function persistChatLayoutEntry(conversationId, entry) {
   const map = readChatLayoutMap();
   map[cid] = entry;
   try {
-    localStorage.setItem(CHAT_LAYOUT_STORAGE_KEY, JSON.stringify(map));
+    lsSetJSON(LS_KEYS.conversationLayoutMap, map);
   } catch {
     /* ignore */
   }
