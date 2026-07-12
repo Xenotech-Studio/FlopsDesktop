@@ -315,7 +315,12 @@
 }
 .cowriter-external-tree-wrap .cowriter-flowdoc-tree-panel-header {
   border-bottom: none;
-  padding: 14px 12px 8px;
+  /* 右内边距清 0（精简 wide-tree 水平空间）；保留左 12 作标题/切换器左缩进 */
+  padding: 14px 0 8px 12px;
+}
+/* 目录行右内边距清 0：与树壳右缘的唯一 gap 由 .cowriter-external-tree-wrap margin-right 提供 */
+.cowriter-external-tree-wrap .cowriter-flowdoc-tree-row {
+  padding-right: 0;
 }
 .cowriter-external-tree-wrap .cowriter-flowdoc-tree-panel-close {
   display: none;
@@ -372,6 +377,12 @@
   /* 顶：--chat-cowriter-split-top-edge；左 --chat-doc-composer-inline；右 --chat-doc-cowriter-split-gap；底 --chat-doc-composer-bottom */
   margin: var(--chat-cowriter-split-top-edge) var(--chat-doc-cowriter-split-gap)
     var(--chat-doc-composer-bottom) var(--chat-doc-composer-inline);
+}
+
+/* wide-tree（有目录树）：左侧目录树的 margin-right 已作为唯一 gap，文档壳自身左边距清 0，
+   去掉冗余水平空间。非 wide-tree（无目录）不受影响，左距沿用上方 :not(...) 规则。 */
+.chat-body--cowriter-wide-tree .cowriter-doc-pane-shell {
+  margin-left: 0;
 }
 
 /* 与 cowriterEditorChromePreset.js / cowriterLayoutStorage 上限一致 */
