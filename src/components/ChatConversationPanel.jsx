@@ -4523,7 +4523,7 @@ function ChatConversationPanel({
 
   /** 与 FlopsWeb Chat.jsx 一致：窄窗下正文已占满列宽时隐藏右侧拖拽条，避免 handle 的 left+gap 溢出触发横向滚动；拖拽中仍显示 */
   const cowriterChatColumnResizeHandleEligible = useMemo(() => {
-    if (!cowriterVisible || chatBodyMainWidthPx <= 0) return false;
+    if (!leftPaneVisible || chatBodyMainWidthPx <= 0) return false;
     const cap = maxCowriterChatContentWidthForMainPx(
       chatBodyMainWidthPx,
       COWRITER_DESKTOP_CHAT_INLINE_PAD_PX,
@@ -4532,7 +4532,7 @@ function ChatConversationPanel({
   }, [cowriterVisible, chatBodyMainWidthPx, effectiveCowriterChatContentMaxPx]);
 
   const showCowriterChatColumnResizeHandle =
-    cowriterVisible &&
+    leftPaneVisible &&
     (cowriterChatContentResizing || cowriterChatColumnResizeHandleEligible);
 
   const cowriterChatMainLayoutOuterPx = useMemo(
