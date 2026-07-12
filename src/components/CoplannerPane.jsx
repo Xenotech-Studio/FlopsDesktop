@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { X, Folder } from "lucide-react";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import CoplannerProjectTreeSidebar from "./CoplannerProjectTreeSidebar.jsx";
@@ -144,6 +144,36 @@ export default function CoplannerPane({
     [onCloseProject],
   );
 
+  // 长宽比自适应：coplanner 画布区太"竖"（宽 < 0.8×高）时，任务详情从右侧栏改挂底部面板。
+  // 观察承载 ProjectGraphPanel 的 host（尺寸只随外层分栏变化，不随详情面板增删——无反馈回路），
+  // rAF 防抖 + 滞回带（0.8↘进 bottom / 0.92↗退回 sidebar）避免临界抖动。
+  const graphHostRef = useRef(null);
+  const [graphLayout, setGraphLayout] = useState("sidebar");
+  useEffect(() => {
+    const el = graphHostRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return undefined;
+    let raf = 0;
+    const evaluate = () => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      if (!w || !h) return;
+      setGraphLayout((prev) =>
+        prev === "bottom" ? (w > 0.92 * h ? "sidebar" : "bottom") : (w < 0.8 * h ? "bottom" : "sidebar"),
+      );
+    };
+    const onResize = () => {
+      if (raf) cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(evaluate);
+    };
+    const ro = new ResizeObserver(onResize);
+    ro.observe(el);
+    evaluate();
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      ro.disconnect();
+    };
+  }, [hasActiveProject, isActive]);
+
   return (
     <aside
       className={`cowriter-doc-pane left-pane-placeholder left-pane-placeholder--coplanner${
@@ -209,7 +239,9 @@ export default function CoplannerPane({
         // 下仍会穿透背景残留，且会白留一条协作 WS/定时器；对齐 ProjectWorkspaceBody 的
         // `activeTab === 'graph' ? <ProjectGraphPanel/> : null`。切回激活时按 activeId remount 从服务端重载。
         isActive ? (
-          <ProjectGraphPanel key={activeId} projectId={activeId} userId={userId} unorganizedTopOffset={44} unorganizedLeftOffset={16} sidebarId="coplanner-task-inspector" uiSize="small" sidebarDefaultWidth={325} />
+          <div className="coplanner-graph-host" ref={graphHostRef}>
+            <ProjectGraphPanel key={activeId} projectId={activeId} userId={userId} unorganizedTopOffset={44} unorganizedLeftOffset={16} sidebarId="coplanner-task-inspector" uiSize="small" sidebarDefaultWidth={325} layout={graphLayout} />
+          </div>
         ) : null
       ) : (
         <CoplannerProjectPicker

@@ -24,9 +24,11 @@ import {
 import {
     FlowChart,
     TaskInspectorSidebar,
+    TaskInspectorBottomPanel,
     useTaskGraph,
     getClientInstanceId,
     getDeviceInstanceId,
+    getPreferenceStore,
 } from '../flowtask-core';
 import {
     taskApi,
@@ -234,7 +236,7 @@ function RemoteCollabPresenceBar({
 
 /* ───────────────────────── 沉浸式任务图 ───────────────────────── */
 
-export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0, unorganizedLeftOffset = 0, sidebarId = "project-task-inspector", uiSize, sidebarDefaultWidth }) {
+export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0, unorganizedLeftOffset = 0, sidebarId = "project-task-inspector", uiSize, sidebarDefaultWidth, layout = 'sidebar' }) {
     /** WS 消息按 origin 滤自己（即便 MVP 未接 WS，也按 Web 同构保留 origin 身份） */
     const localOriginRef = useRef({
         userId: userId || null,
@@ -365,14 +367,28 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
     const [sidebarWidth, setSidebarWidth] = useState(0);
     const [centerAfterLoad, setCenterAfterLoad] = useState(null);
     /** 选中任务的视图模式：'sidebar'=右侧详情侧栏（工具栏极简）| 'toolbar'=完整浮动工具栏（无侧栏）。
-     *  默认 sidebar；选中「新」任务时重置回 sidebar（同一任务的重复 select 不重置，保留手动切换）。 */
-    const [taskViewMode, setTaskViewMode] = useState('sidebar');
+     *  持久化到 PreferenceStore，读时默认 'sidebar'，刷新后保持。按 sidebarId 分键，令
+     *  coplanner 与项目 task tab 各存各的（否则两处共用一个键会互相覆盖）。 */
+    const taskViewModeKey = `view.taskViewMode.${sidebarId || 'default'}`;
+    const readTaskViewMode = () => {
+        const v = getPreferenceStore().get(taskViewModeKey, 'sidebar');
+        return v === 'toolbar' ? 'toolbar' : 'sidebar';
+    };
+    const [taskViewMode, setTaskViewModeState] = useState(readTaskViewMode);
+    /** 统一入口：切模式即落库（下传给 NodeToolbar 作 onTaskViewModeChange）。 */
+    const setTaskViewMode = useCallback((mode) => {
+        const next = mode === 'toolbar' ? 'toolbar' : 'sidebar';
+        setTaskViewModeState(next);
+        try { getPreferenceStore().set(taskViewModeKey, next); } catch { /* ignore */ }
+    }, [taskViewModeKey]);
+    /** 选中「新」任务时回到已持久化的偏好模式（默认 'sidebar'）；不硬编码 sidebar，
+     *  否则会覆盖用户存过的 toolbar 偏好、令持久化在换任务后失效。同一任务重复 select 不动。 */
     const prevSelectedTaskIdRef = useRef(null);
     useEffect(() => {
         const id = selectedTask?.id ?? null;
-        if (id != null && id !== prevSelectedTaskIdRef.current) setTaskViewMode('sidebar');
+        if (id != null && id !== prevSelectedTaskIdRef.current) setTaskViewModeState(readTaskViewMode());
         prevSelectedTaskIdRef.current = id;
-    }, [selectedTask?.id]);
+    }, [selectedTask?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
     const userOptions = useMemo(() => [], []);
     const projects = useMemo(() => [], []);
@@ -402,8 +418,12 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
         loadTasks?.({ background: true });
     }, [loadTasks]);
 
+    // 底部面板布局：coplanner 区域长宽比不足时由宿主传 layout='bottom'。
+    // 此时任务详情改挂画布下方（TaskInspectorBottomPanel），画布不再让出右侧栏宽度，
+    // 且节点工具栏不提供「详情/工具栏」模式切换（onTaskViewModeChange 不下传）。
+    const isBottomLayout = layout === 'bottom';
     return (
-        <div className="ftc-root projects-tab-graph-root">
+        <div className={`ftc-root projects-tab-graph-root${isBottomLayout ? ' projects-tab-graph-root--bottom' : ''}`}>
             <div
                 className="projects-tab-graph-canvas"
                 style={{ opacity: tasksLoading ? 0.4 : 1 }}
@@ -414,9 +434,9 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
                             projectId={projectId}
                             tasks={tasks}
                             setTasks={setTasks}
-                            sideBarWidth={taskViewMode === 'sidebar' ? sidebarWidth : 0}
+                            sideBarWidth={isBottomLayout ? 0 : (taskViewMode === 'sidebar' ? sidebarWidth : 0)}
                             taskViewMode={taskViewMode}
-                            onTaskViewModeChange={setTaskViewMode}
+                            onTaskViewModeChange={isBottomLayout ? undefined : setTaskViewMode}
                             userOptions={userOptions}
                             requestUserInfo={requestUserInfo}
                             onNodeSelect={handleNodeSelect}
@@ -447,19 +467,34 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
                 />
             ) : null}
             {selectedTask && taskViewMode === 'sidebar' ? (
-                <TaskInspectorSidebar
-                    task={selectedTask}
-                    onTaskChange={handleInspectorTaskChange}
-                    onClose={() => setSelectedTask(null)}
-                    onWidthChange={setSidebarWidth}
-                    userOptions={userOptions}
-                    requestUserInfo={requestUserInfo}
-                    projects={projects}
-                    reloadProjectTasks={reloadProjectTasks}
-                    uiSize={uiSize}
-                    sidebarId={sidebarId}
-                    defaultWidth={sidebarDefaultWidth}
-                />
+                isBottomLayout ? (
+                    <div className="projects-tab-graph-bottom">
+                        <TaskInspectorBottomPanel
+                            task={selectedTask}
+                            onTaskChange={handleInspectorTaskChange}
+                            onClose={() => setSelectedTask(null)}
+                            userOptions={userOptions}
+                            requestUserInfo={requestUserInfo}
+                            projects={projects}
+                            reloadProjectTasks={reloadProjectTasks}
+                            uiSize={uiSize}
+                        />
+                    </div>
+                ) : (
+                    <TaskInspectorSidebar
+                        task={selectedTask}
+                        onTaskChange={handleInspectorTaskChange}
+                        onClose={() => setSelectedTask(null)}
+                        onWidthChange={setSidebarWidth}
+                        userOptions={userOptions}
+                        requestUserInfo={requestUserInfo}
+                        projects={projects}
+                        reloadProjectTasks={reloadProjectTasks}
+                        uiSize={uiSize}
+                        sidebarId={sidebarId}
+                        defaultWidth={sidebarDefaultWidth}
+                    />
+                )
             ) : null}
         </div>
     );

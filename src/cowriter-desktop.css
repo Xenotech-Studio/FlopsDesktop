@@ -616,6 +616,17 @@ html[data-theme="dark"] .cowriter-doc-pane {
   --cowriter-doc-tab-min-width: 112px;
 }
 
+/* ProjectGraphPanel 承载壳：填满 coplanner 正文区（floating bar 为 absolute 叠层，不占流）。
+   CoplannerPane 用 ResizeObserver 量它的长宽比切 sidebar/bottom 布局——尺寸只随外层分栏变，
+   不随底部详情面板增删，无反馈回路。 */
+.coplanner-graph-host {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 /* 标签 + 关闭：悬浮在正文之上（不占文档流高度）；顶/左/右与关闭钮顶/右同一内边距 */
 .cowriter-doc-floating-bar {
   position: absolute;
