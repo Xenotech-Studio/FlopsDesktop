@@ -421,6 +421,7 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
                             onTitleChanging={NOOP}
                             unorganizedTopOffset={unorganizedTopOffset}
                             unorganizedLeftOffset={unorganizedLeftOffset}
+                            uiSize="small"
                         />
                     </ReactFlowProvider>
                 </ViewportStoreProvider>
@@ -444,6 +445,7 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
                     requestUserInfo={requestUserInfo}
                     projects={projects}
                     reloadProjectTasks={reloadProjectTasks}
+                    uiSize="small"
                 />
             ) : null}
         </div>
