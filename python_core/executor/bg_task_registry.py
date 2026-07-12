@@ -153,6 +153,11 @@ class BgTaskRegistry:
             # 同时把所有仍在 running 的任务的 task_started 重发一遍：服务端「运行中集合」是幂等 SADD，
             # 服务端重启 / 首连丢事件后借此重建，tab ⏳ / pill 状态自愈。
             self._reemit_running_started()
+            # 最后补发一条「当前 running 全量快照」：服务端拿它跟本设备反向索引做差集，索引里有而
+            # 快照里没有的 = 已死（典型：本执行端断电重启，注册表清空 → 快照为空 → 服务端把该设备
+            # 名下所有僵尸任务熄灯）。必须在 _reemit_running_started 之后发，保证服务端先重建再差集。
+            # 即使无 running 任务也要发（空快照正是断电重启要传达的信号）。
+            self._emit_running_snapshot()
 
     def set_wire_provider(
         self, provider: Optional[Callable[[str, str], Dict[str, str]]]
@@ -236,6 +241,25 @@ class BgTaskRegistry:
             ]
         for tid in candidates:
             self._emit_started(tid)
+
+    def _emit_running_snapshot(self) -> None:
+        """重连后补发一条 task_snapshot：当前本设备所有 running 任务的 task_id 全量。
+        服务端据此跟设备反向索引做差集，剔除已死（快照里没有）的僵尸任务。空快照（断电重启后
+        注册表为空）正是要传达的信号——服务端应把该设备名下全部残留运行任务熄灯，故无条件发。"""
+        with self._lock:
+            running_ids = [
+                tid for tid, r in self._tasks.items() if r.get("status") == "running"
+            ]
+            sender = self._async_event_sender
+        if sender is None:
+            return
+        try:
+            sender({"type": "task_snapshot", "running_task_ids": running_ids})
+        except Exception as e:
+            print(
+                f"[bg_task_registry] emit task_snapshot failed: {e}",
+                file=sys.stderr,
+            )
 
     def _build_started_payload(self, task_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
