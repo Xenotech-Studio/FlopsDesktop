@@ -18,6 +18,7 @@ import {
     configureFlowTaskCore,
     getClientInstanceId,
 } from './flowtask-core';
+import { lsGet, lsSet, lsRemove } from './lib/localSettings.js';
 
 /** 由渲染层（TaskPlanningTab effect）在 session 变化时回填 */
 let _session = null;
@@ -281,6 +282,17 @@ const requestUserInfo = (_id, cb) => {
     if (typeof cb === 'function') cb(null);
 };
 
+// 本地偏好存储适配器：把 flowtask-core 的侧栏宽度/未整理区偏好收进统一门面
+// window.localSettings（落盘 local-settings.json），无门面时退回 localStorage。字符串语义。
+const desktopPreferenceStore = {
+    get: (key, fallback = null) => {
+        const v = lsGet(key, undefined);
+        return v === undefined ? fallback : v;
+    },
+    set: (key, value) => lsSet(key, value),
+    remove: (key) => lsRemove(key),
+};
+
 configureFlowTaskCore({
     taskApi,
     getAuthHeaders: buildAuthHeaders,
@@ -291,6 +303,7 @@ configureFlowTaskCore({
     requestUserInfo,
     fetchUserCandidates,
     fetchUserProjects,
+    preferenceStore: desktopPreferenceStore,
 });
 
 export { taskApi, getMutationHeaders, buildAuthHeaders, fetchUserProjects };
