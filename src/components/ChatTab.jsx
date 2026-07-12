@@ -954,6 +954,7 @@ export default function ChatTab({
           if (!branchForking) setBranchConfirmOpen(false);
         }}
         onConfirm={handleContinueConversation}
+        busy={branchForking}
       />
       <RenameConversationModal
         open={!!renameTarget}
