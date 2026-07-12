@@ -265,7 +265,9 @@
   top: var(--cowriter-resize-handle-inset-block, 24px);
   bottom: var(--cowriter-resize-handle-inset-block, 24px);
   height: auto;
-  right: -30px;
+  /* 精简 wide-tree 水平边距后，tree 与 doc-pane 之间只剩 tree-wrap 的 margin-right:12px 这一个缝。
+     8px 宽的 handle 居中落在这条缝里（右缘 +10px、左缘 +2px，两侧各留 2px），不再戳进文档区。 */
+  right: -10px;
   width: 8px;
   cursor: col-resize;
   z-index: 20;
