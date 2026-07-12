@@ -381,12 +381,19 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
         setTaskViewModeState(next);
         try { getPreferenceStore().set(taskViewModeKey, next); } catch { /* ignore */ }
     }, [taskViewModeKey]);
-    /** 选中「新」任务时回到已持久化的偏好模式（默认 'sidebar'）；不硬编码 sidebar，
-     *  否则会覆盖用户存过的 toolbar 偏好、令持久化在换任务后失效。同一任务重复 select 不动。 */
+    /** bottom 布局的切换：只改内存态、不落库——底部模式不记忆偏好（切换键仍可用，
+     *  但选新任务时回默认 sidebar）。避免污染 sidebar 布局共享的持久化键。 */
+    const setTaskViewModeEphemeral = useCallback((mode) => {
+        setTaskViewModeState(mode === 'toolbar' ? 'toolbar' : 'sidebar');
+    }, []);
+    /** 选中「新」任务时回到偏好模式。sidebar 布局读持久化值（默认 'sidebar'，不硬编码以免覆盖
+     *  用户存过的 toolbar 偏好）；bottom 布局不记忆偏好，一律回默认 sidebar。同一任务重复 select 不动。 */
     const prevSelectedTaskIdRef = useRef(null);
     useEffect(() => {
         const id = selectedTask?.id ?? null;
-        if (id != null && id !== prevSelectedTaskIdRef.current) setTaskViewModeState(readTaskViewMode());
+        if (id != null && id !== prevSelectedTaskIdRef.current) {
+            setTaskViewModeState(layout === 'bottom' ? 'sidebar' : readTaskViewMode());
+        }
         prevSelectedTaskIdRef.current = id;
     }, [selectedTask?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -419,8 +426,8 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
     }, [loadTasks]);
 
     // 底部面板布局：coplanner 区域长宽比不足时由宿主传 layout='bottom'。
-    // 此时任务详情改挂画布下方（TaskInspectorBottomPanel），画布不再让出右侧栏宽度，
-    // 且节点工具栏不提供「详情/工具栏」模式切换（onTaskViewModeChange 不下传）。
+    // 此时任务详情改挂画布下方（TaskInspectorBottomPanel），画布不再让出右侧栏宽度。
+    // 仍下传模式切换（用非持久化版）：切 toolbar 时隐藏底部面板、仅留完整浮动工具栏。
     const isBottomLayout = layout === 'bottom';
     return (
         <div className={`ftc-root projects-tab-graph-root${isBottomLayout ? ' projects-tab-graph-root--bottom' : ''}`}>
@@ -436,7 +443,7 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
                             setTasks={setTasks}
                             sideBarWidth={isBottomLayout ? 0 : (taskViewMode === 'sidebar' ? sidebarWidth : 0)}
                             taskViewMode={taskViewMode}
-                            onTaskViewModeChange={isBottomLayout ? undefined : setTaskViewMode}
+                            onTaskViewModeChange={isBottomLayout ? setTaskViewModeEphemeral : setTaskViewMode}
                             userOptions={userOptions}
                             requestUserInfo={requestUserInfo}
                             onNodeSelect={handleNodeSelect}

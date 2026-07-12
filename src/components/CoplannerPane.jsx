@@ -144,9 +144,9 @@ export default function CoplannerPane({
     [onCloseProject],
   );
 
-  // 长宽比自适应：coplanner 画布区太"竖"（宽 < 0.8×高）时，任务详情从右侧栏改挂底部面板。
+  // 长宽比自适应：coplanner 画布区宽高比 < 1.2:1 时，任务详情从右侧栏改挂底部面板。
   // 观察承载 ProjectGraphPanel 的 host（尺寸只随外层分栏变化，不随详情面板增删——无反馈回路），
-  // rAF 防抖 + 滞回带（0.8↘进 bottom / 0.92↗退回 sidebar）避免临界抖动。
+  // rAF 防抖 + 滞回带（1.2↘进 bottom / 1.32↗退回 sidebar）避免临界抖动。
   const graphHostRef = useRef(null);
   const [graphLayout, setGraphLayout] = useState("sidebar");
   useEffect(() => {
@@ -158,7 +158,7 @@ export default function CoplannerPane({
       const h = el.clientHeight;
       if (!w || !h) return;
       setGraphLayout((prev) =>
-        prev === "bottom" ? (w > 0.92 * h ? "sidebar" : "bottom") : (w < 0.8 * h ? "bottom" : "sidebar"),
+        prev === "bottom" ? (w > 1.05 * h ? "sidebar" : "bottom") : (w < 1.0 * h ? "bottom" : "sidebar"),
       );
     };
     const onResize = () => {
