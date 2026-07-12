@@ -234,7 +234,7 @@ function RemoteCollabPresenceBar({
 
 /* ───────────────────────── 沉浸式任务图 ───────────────────────── */
 
-export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0, unorganizedLeftOffset = 0, sidebarId = "project-task-inspector", uiSize }) {
+export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0, unorganizedLeftOffset = 0, sidebarId = "project-task-inspector", uiSize, sidebarDefaultWidth }) {
     /** WS 消息按 origin 滤自己（即便 MVP 未接 WS，也按 Web 同构保留 origin 身份） */
     const localOriginRef = useRef({
         userId: userId || null,
@@ -447,6 +447,7 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
                     reloadProjectTasks={reloadProjectTasks}
                     uiSize={uiSize}
                     sidebarId={sidebarId}
+                    defaultWidth={sidebarDefaultWidth}
                 />
             ) : null}
         </div>

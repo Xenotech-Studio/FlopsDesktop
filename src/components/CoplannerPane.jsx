@@ -209,7 +209,7 @@ export default function CoplannerPane({
         // 下仍会穿透背景残留，且会白留一条协作 WS/定时器；对齐 ProjectWorkspaceBody 的
         // `activeTab === 'graph' ? <ProjectGraphPanel/> : null`。切回激活时按 activeId remount 从服务端重载。
         isActive ? (
-          <ProjectGraphPanel key={activeId} projectId={activeId} userId={userId} unorganizedTopOffset={44} unorganizedLeftOffset={16} sidebarId="coplanner-task-inspector" uiSize="small" />
+          <ProjectGraphPanel key={activeId} projectId={activeId} userId={userId} unorganizedTopOffset={44} unorganizedLeftOffset={16} sidebarId="coplanner-task-inspector" uiSize="small" sidebarDefaultWidth={325} />
         ) : null
       ) : (
         <CoplannerProjectPicker
