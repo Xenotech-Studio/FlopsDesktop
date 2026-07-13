@@ -1086,6 +1086,27 @@ function ChatConversationPanel({
     },
     [persistActiveCoplannerProject, persistLeftPaneMultiProject],
   );
+  /** Coplanner 聚焦请求：点任务工具卡标题（create/update/delete）→ 进 coplanner 模式 +
+   *  打开对应项目（create 带 project_id；update/delete 无则聚焦当前活动项目）+ 下发聚焦请求。
+   *  requestId 单调自增，供 CoplannerPane→ProjectGraphPanel 去重（同一任务可重复点）。 */
+  const [coplannerFocusTask, setCoplannerFocusTask] = useState(null);
+  const coplannerFocusTaskSeqRef = useRef(0);
+  const onFocusCoplannerTask = useCallback(
+    (taskId, projectId) => {
+      const tid = taskId != null ? String(taskId).trim() : "";
+      if (!tid) return;
+      const pid = projectId != null ? String(projectId).trim() : "";
+      setChatLayoutMode("coplanner");
+      if (pid) openCoplannerProject(pid);
+      coplannerFocusTaskSeqRef.current += 1;
+      setCoplannerFocusTask({
+        requestId: coplannerFocusTaskSeqRef.current,
+        taskId: tid,
+        projectId: pid || null,
+      });
+    },
+    [openCoplannerProject],
+  );
   /** Cocoder 多根工作区状态。cocoderOpenProjectIds 复用 coplanner 同款桶（cowriter_layout）：
    *  含一个 "cocoder" 哨兵（保持 mode 可见/可回）+ 若干根 id（`${deviceId}:${absPath}`）。 */
   const [cocoderOpenProjectIds, setCocoderOpenProjectIds] = useState([]);
@@ -5494,6 +5515,7 @@ function ChatConversationPanel({
             onCloseProject={(pid) => closeCoplannerProject(pid)}
             hideModeSwitcher={cowriterWideTreeActive}
             activeLayoutModes={activeLeftPaneModes}
+            focusTaskRequest={coplannerFocusTask}
           />
           <div
             className="cowriter-doc-pane-resize-handle"
@@ -5647,6 +5669,7 @@ function ChatConversationPanel({
               streamingContinuesLastAssistant={streamingContinuesLastAssistant}
               requestSafetyDecision={requestSafetyDecision}
               onActivateCowriterFromDoc={onActivateCowriterFromDoc}
+              onFocusCoplannerTask={onFocusCoplannerTask}
               userMessageRegenDisabled={userMessageRegenDisabled}
               streamingFromResume={Boolean(v2ResumeRunId && loading)}
               currentAssistantBlocks={currentAssistantBlocks}

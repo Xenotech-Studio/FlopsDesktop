@@ -53,6 +53,7 @@ function arePropsEqual(prev, next) {
     prev.streamingContinuesLastAssistant === next.streamingContinuesLastAssistant &&
     prev.requestSafetyDecision === next.requestSafetyDecision &&
     prev.onActivateCowriterFromDoc === next.onActivateCowriterFromDoc &&
+    prev.onFocusCoplannerTask === next.onFocusCoplannerTask &&
     prev.userMessageRegenDisabled === next.userMessageRegenDisabled &&
     prev.streamingFromResume === next.streamingFromResume &&
     prev.currentAssistantBlocks === next.currentAssistantBlocks &&
@@ -98,6 +99,7 @@ function ChatConversationMessagesInner({
   streamingContinuesLastAssistant = false,
   requestSafetyDecision,
   onActivateCowriterFromDoc,
+  onFocusCoplannerTask,
   userMessageRegenDisabled,
   streamingFromResume = false,
   currentAssistantBlocks = [],
@@ -262,6 +264,7 @@ function ChatConversationMessagesInner({
             onSafetyDecision={requestSafetyDecision}
             submittingSafetyReviewId={submittingSafetyReviewId}
             onActivateCowriterFromDoc={cowriterFromDoc}
+            onFocusCoplannerTask={onFocusCoplannerTask}
           />
         );
       }
@@ -276,6 +279,7 @@ function ChatConversationMessagesInner({
       requestSafetyDecision,
       submittingSafetyReviewId,
       onActivateCowriterFromDoc,
+      onFocusCoplannerTask,
       hideShortThinking,
     ],
   );

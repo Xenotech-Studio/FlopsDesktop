@@ -236,7 +236,7 @@ function RemoteCollabPresenceBar({
 
 /* ───────────────────────── 沉浸式任务图 ───────────────────────── */
 
-export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0, unorganizedLeftOffset = 0, sidebarId = "project-task-inspector", uiSize, sidebarDefaultWidth, layout = 'sidebar' }) {
+export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0, unorganizedLeftOffset = 0, sidebarId = "project-task-inspector", uiSize, sidebarDefaultWidth, layout = 'sidebar', focusTaskRequest = null }) {
     /** WS 消息按 origin 滤自己（即便 MVP 未接 WS，也按 Web 同构保留 origin 身份） */
     const localOriginRef = useRef({
         userId: userId || null,
@@ -366,6 +366,21 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
 
     const [sidebarWidth, setSidebarWidth] = useState(0);
     const [centerAfterLoad, setCenterAfterLoad] = useState(null);
+
+    /* 聚焦请求（来自 chat 端任务工具卡点击）：命中本项目时经 centerAfterLoad 交给 FlowChart——
+     * 其内建 settleTimer 会等节点加载后 setCenter + 选中，未找到则继续重试、命中后自清。
+     * requestId 去重，避免同一请求重复触发（同任务重复点由 requestId 自增天然区分）。 */
+    const handledFocusReqIdRef = useRef(0);
+    useEffect(() => {
+        const req = focusTaskRequest;
+        if (!req || req.requestId == null || req.requestId === handledFocusReqIdRef.current) return;
+        // project_id 存在且不属于本项目则忽略（update/delete 无 project_id → 落到当前活动项目）
+        if (req.projectId != null && String(req.projectId) !== String(projectId)) return;
+        const tid = req.taskId != null ? String(req.taskId).trim() : '';
+        if (!tid) return;
+        handledFocusReqIdRef.current = req.requestId;
+        setCenterAfterLoad(tid);
+    }, [focusTaskRequest, projectId]);
     /** 选中任务的视图模式（'sidebar'=右侧详情侧栏 + 极简工具栏 | 'toolbar'=完整浮动工具栏、无侧栏）
      *  及其持久化逻辑已下沉到 flowtask-core（useTaskViewMode）。持久化经 getPreferenceStore()——
      *  Desktop 注入的 localSettings 适配器，宿主无需再传 store。onTaskViewModeChange 已按 layout
