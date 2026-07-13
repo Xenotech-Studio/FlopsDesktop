@@ -150,7 +150,8 @@ export default function CocoderAddRootModal({ session, devices = [], preferredDe
     // 创建始终用绝对路径：相对路径拼回工作区根还原，绝对路径直接用。
     const abs = pathIsAbs ? trimmedPath : pathJoin(workspaceRootAbs, trimmedPath);
     const clean = abs.replace(/[/\\]+$/, "") || abs;
-    onAdd(deviceId, clean);
+    // 第三参：该执行端的工作区根（local_* 相对路径起点）。供 breadcrumb 省略工作区前缀。空则调用方回退。
+    onAdd(deviceId, clean, workspaceRootAbs || "");
   };
 
   // portal 到 document.body：逃出会话面板的 stacking context / 任何 transform 祖先，

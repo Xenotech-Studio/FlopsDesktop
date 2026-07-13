@@ -8,6 +8,9 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  /* 让开顶部绝对定位的 floating bar（模式切换器 + 文件 tab 行）：bar-inset(14) + tab 胶囊(28) + 呼吸(6)。
+     breadcrumb header 紧贴 tab 行下方，间距收到 ~6px。缺这段会让 header 被 tab 行压住/重叠。 */
+  padding-top: calc(var(--cowriter-doc-bar-inset, 14px) + var(--cowriter-doc-tab-capsule-height, 28px) + 2px);
 }
 /* wide-tree 外置目录列里承载 Cocoder 树时占满高度 */
 .cowriter-external-tree-wrap .cocoder-tree { height: 100%; }
@@ -401,49 +404,101 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 12px;
+  /* 紧凑高度。左内边距固定 16px，使 breadcrumb 文字左缘对齐第一个文件 tab 的文字。 */
+  padding-top: 0;
+  padding-right: var(--cowriter-doc-bar-inset, 14px);
+  padding-bottom: 4px;
+  padding-left: 18px;
   border-bottom: 1px solid var(--color-border-light);
   flex-shrink: 0;
 }
-.cocoder-view-header svg { flex-shrink: 0; color: var(--color-text-secondary); }
-.cocoder-view-name { font-weight: 600; font-size: 13px; color: var(--color-text-primary); }
-.cocoder-view-path {
+.cocoder-view-header svg { flex-shrink: 0; }
+/* ── breadcrumb 路径（VS Code 风格）：目录段淡色、文件名加粗高亮；长路径横向滚动、末尾优先可见 ── */
+.cocoder-view-breadcrumb {
   flex: 1;
   min-width: 0;
-  font-size: 11px;
-  color: var(--color-text-tertiary);
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  white-space: nowrap;
+  scrollbar-width: none;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.cocoder-view-breadcrumb::-webkit-scrollbar { display: none; }
+.cocoder-view-crumb { flex-shrink: 0; color: var(--color-text-tertiary); opacity: 0.6; }
+/* 首段执行端：屏幕图标 + 设备名，比目录段稍显（次要色），图标与文字小间距 */
+.cocoder-view-crumb--device {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--color-text-secondary);
+  opacity: 0.65;
+  max-width: 160px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  direction: rtl;
-  text-align: left;
 }
-.cocoder-view-trunc {
+.cocoder-view-crumb--file { color: var(--color-text-primary); font-weight: 600; }
+.cocoder-view-crumb-sep { color: var(--color-text-tertiary); opacity: 0.55; }
+/* 刷新：小尺寸、低调，hover 才显底 */
+.cocoder-view-reload {
   flex-shrink: 0;
-  font-size: 10px;
-  color: var(--color-warning, #c2410c);
-  border: 1px solid currentColor;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: none;
   border-radius: 4px;
-  padding: 0 4px;
+  background: transparent;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
 }
-.cocoder-view-reload { border: none; background: transparent; color: var(--color-text-secondary); cursor: pointer; flex-shrink: 0; }
+.cocoder-view-reload:hover { background: var(--color-bg-muted, #f3f4f6); color: var(--color-text-primary); }
 .cocoder-view-body { flex: 1; min-height: 0; overflow: auto; }
 .cocoder-view-hint { padding: 16px; color: var(--color-text-tertiary); display: flex; align-items: center; gap: 8px; }
 .cocoder-view-hint--error { color: var(--color-warning, #c2410c); }
-.cocoder-view-pre {
-  margin: 0;
-  padding: 8px 0;
+
+/* ── 虚拟滚动内容区：撑满总高的相对容器，每行绝对定位（top = PAD_Y + 行号×行高）── */
+.cocoder-view-virt {
+  position: relative;
+  width: 100%;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 12.5px;
-  line-height: 1.5;
+  font-size: 12px;
 }
-.cocoder-view-line { display: flex; white-space: pre; }
+.cocoder-view-line {
+  position: absolute;
+  left: 0;
+  height: 20px; /* 必须与 JS 里 LINE_HEIGHT 一致 */
+  display: flex;
+  align-items: center;
+}
 .cocoder-view-lineno {
   flex-shrink: 0;
-  width: 44px;
+  width: 30px;
   padding-right: 12px;
   text-align: right;
   color: var(--color-text-tertiary);
+  opacity: 0.45;
   user-select: none;
+  font-variant-numeric: tabular-nums;
 }
-.cocoder-view-linetext { flex: 1; color: var(--color-text-primary); }
+.cocoder-view-linetext { white-space: pre; color: var(--color-text-primary); }
+
+/* ── 截断底部提示：醒目的警示条（暗色随 --color-warning 变量适配）── */
+.cocoder-view-truncated {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--color-warning, #c2410c);
+  background: color-mix(in srgb, var(--color-warning, #c2410c) 10%, transparent);
+  border-top: 1px solid color-mix(in srgb, var(--color-warning, #c2410c) 40%, transparent);
+}
+.cocoder-view-truncated svg { flex-shrink: 0; }

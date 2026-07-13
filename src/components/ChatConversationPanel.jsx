@@ -1117,6 +1117,9 @@ function ChatConversationPanel({
   const [cocoderActiveFileKey, setCocoderActiveFileKey] = useState(null);
   const [cocoderDevices, setCocoderDevices] = useState([]);
   const [cocoderAddOpen, setCocoderAddOpen] = useState(false);
+  /** 每个执行端的工作区根（local_* 相对路径起点）：deviceId → wsRoot。添加根时由弹窗带出登记；
+   *  供 breadcrumb 省略工作区前缀。刷新后为空，由 CocoderPane 惰性 list 补齐。 */
+  const [cocoderDeviceWorkspaceRoots, setCocoderDeviceWorkspaceRoots] = useState({});
   // 实时快照 ref：持久化 / 开关文件等回调里读当前 roots/active/files（setState 异步，闭包直读 state 会过期）。
   const cocoderActiveProjectIdRef = useRef(cocoderActiveProjectId);
   const cocoderOpenFileKeysRef = useRef(cocoderOpenFileKeys);
@@ -1185,9 +1188,11 @@ function ChatConversationPanel({
     return m;
   }, [cocoderDevices]);
   const addCocoderRoot = useCallback(
-    (deviceId, path) => {
+    (deviceId, path, workspaceRoot) => {
       const id = rootIdFor(deviceId, path);
       if (!deviceId || !path || !id.includes(":")) return;
+      const wr = String(workspaceRoot || "").trim();
+      if (wr) setCocoderDeviceWorkspaceRoots((m) => (m[deviceId] === wr ? m : { ...m, [deviceId]: wr }));
       setCocoderOpenProjectIds((prev) => {
         const list = prev.includes(id) ? prev : [...prev, id];
         persistCocoderLayout(list, id, cocoderOpenFileKeysRef.current, cocoderActiveFileKeyRef.current);
@@ -1198,6 +1203,13 @@ function ChatConversationPanel({
     },
     [persistCocoderLayout],
   );
+  /** CocoderPane 惰性 list 补齐某执行端工作区根后登记回中心 map（刷新/旧根无 wsRoot 时）。 */
+  const registerCocoderWorkspaceRoot = useCallback((deviceId, wsRoot) => {
+    const d = String(deviceId || "").trim();
+    const w = String(wsRoot || "").trim();
+    if (!d || !w) return;
+    setCocoderDeviceWorkspaceRoots((m) => (m[d] === w ? m : { ...m, [d]: w }));
+  }, []);
   // removeCocoderRoot 定义在 closeCocoderMode 之后（移除最后一个根需退出 cocoder，依赖后者）。
   /** 进入 cocoder 时拉一次在线执行端列表（供根节点徽标 + 添加弹窗选择）。 */
   useEffect(() => {
@@ -5545,6 +5557,8 @@ function ChatConversationPanel({
             session={session}
             roots={cocoderRoots}
             deviceLabels={cocoderDeviceLabels}
+            deviceWorkspaceRoots={cocoderDeviceWorkspaceRoots}
+            onResolveWorkspaceRoot={registerCocoderWorkspaceRoot}
             activeFile={cocoderActiveFile}
             openFiles={cocoderOpenFiles}
             activeFileKey={cocoderActiveFileKey}

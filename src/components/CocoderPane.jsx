@@ -1,8 +1,9 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { X } from "lucide-react";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import CocoderFileTree from "./CocoderFileTree.jsx";
 import CocoderFileView from "./CocoderFileView.jsx";
+import { cocoderListDir } from "../lib/cocoderFs.js";
 import "../cocoder-desktop.css";
 
 const COCODER_TREE_PANEL_ID = "cocoder-catalog-tree-panel";
@@ -53,6 +54,8 @@ export default function CocoderPane({
   session,
   roots = [],
   deviceLabels = {},
+  deviceWorkspaceRoots = {},
+  onResolveWorkspaceRoot = () => {},
   activeFile = null,
   openFiles = [],
   activeFileKey = null,
@@ -62,6 +65,7 @@ export default function CocoderPane({
   onRemoveRoot = () => {},
 }) {
   const [treeOpen, setTreeOpen] = useState(false);
+  const [fetchedWsRoots, setFetchedWsRoots] = useState({}); // deviceId → wsRoot（中心 map 缺失时惰性补齐）
   const showInlineTree = !hideModeSwitcher;
   const panelOpen = showInlineTree && treeOpen;
 
@@ -69,6 +73,28 @@ export default function CocoderPane({
     onOpenFile(f);
     setTreeOpen(false);
   };
+
+  // 当前文件所属执行端的「工作区根」（local_* 相对路径起点，如 /home/ubuntu）——非 cocoder 打开的目录。
+  // 供 breadcrumb 省略工作区前缀。优先中心 map，其次本地惰性缓存。
+  const activeDeviceId = activeFile?.deviceId || "";
+  const workspaceRoot = deviceWorkspaceRoots[activeDeviceId] || fetchedWsRoots[activeDeviceId] || "";
+
+  // 未知则惰性 list 空路径拿 baseAbs（= 该执行端工作区根），登记回中心 map + 本地缓存（刷新/旧根兜底）。
+  useEffect(() => {
+    if (!session || !activeDeviceId || workspaceRoot) return undefined;
+    let cancelled = false;
+    cocoderListDir({ session, deviceId: activeDeviceId, path: "" })
+      .then(({ baseAbs }) => {
+        const wr = String(baseAbs || "").trim();
+        if (cancelled || !wr) return;
+        setFetchedWsRoots((m) => (m[activeDeviceId] ? m : { ...m, [activeDeviceId]: wr }));
+        onResolveWorkspaceRoot(activeDeviceId, wr);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [session, activeDeviceId, workspaceRoot, onResolveWorkspaceRoot]);
 
   return (
     <aside
@@ -146,7 +172,12 @@ export default function CocoderPane({
       </div>
 
       <div className="left-pane-cocoder__body">
-        <CocoderFileView session={session} file={activeFile} />
+        <CocoderFileView
+          session={session}
+          file={activeFile}
+          deviceName={activeFile ? deviceLabels[activeFile.deviceId] || activeFile.deviceId : ""}
+          workspaceRoot={workspaceRoot}
+        />
       </div>
     </aside>
   );
