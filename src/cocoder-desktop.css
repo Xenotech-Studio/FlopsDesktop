@@ -405,7 +405,7 @@
   align-items: center;
   gap: 8px;
   /* 紧凑高度。左内边距固定 16px，使 breadcrumb 文字左缘对齐第一个文件 tab 的文字。 */
-  padding-top: 0;
+  padding-top: 6px;
   padding-right: var(--cowriter-doc-bar-inset, 14px);
   padding-bottom: 4px;
   padding-left: 18px;
@@ -459,6 +459,59 @@
 }
 .cocoder-view-reload:hover { background: var(--color-bg-muted, #f3f4f6); color: var(--color-text-primary); }
 .cocoder-view-body { flex: 1; min-height: 0; overflow: auto; }
+
+/* 滚动条：与 cowriter 文档区（.cowriter-rich-editor-wrap / .cowriter-doc-md-wrap）逐条一致——
+   轨道常透明、滑块仅在悬停/焦点在滚动区内才显示；scrollbar-color（标准）驱动细条外观，
+   ::-webkit-scrollbar 作旧内核回退。width/height 用同一变量 --chat-main-scrollbar-gutter（12px fallback）。 */
+.cocoder-view-body {
+  scrollbar-width: auto;
+  scrollbar-color: transparent transparent;
+}
+.cocoder-view-body:hover,
+.cocoder-view-body:focus-within {
+  scrollbar-color: rgba(0, 0, 0, 0.22) transparent;
+}
+.cocoder-view-body::-webkit-scrollbar {
+  width: var(--chat-main-scrollbar-gutter, 12px);
+  height: var(--chat-main-scrollbar-gutter, 12px);
+}
+.cocoder-view-body::-webkit-scrollbar-track {
+  background: transparent;
+  border: none;
+}
+.cocoder-view-body::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 6px;
+  transition: background-color 0.2s ease;
+}
+.cocoder-view-body:hover::-webkit-scrollbar-thumb,
+.cocoder-view-body:focus-within::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.22);
+}
+.cocoder-view-body:hover::-webkit-scrollbar-thumb:hover,
+.cocoder-view-body:focus-within::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 0, 0, 0.32);
+}
+html[data-theme="dark"] .cocoder-view-body {
+  scrollbar-color: transparent transparent;
+}
+html[data-theme="dark"] .cocoder-view-body:hover,
+html[data-theme="dark"] .cocoder-view-body:focus-within {
+  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+}
+html[data-theme="dark"] .cocoder-view-body::-webkit-scrollbar-thumb {
+  background: transparent;
+  transition: background-color 0.2s ease;
+}
+html[data-theme="dark"] .cocoder-view-body:hover::-webkit-scrollbar-thumb,
+html[data-theme="dark"] .cocoder-view-body:focus-within::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.22);
+}
+html[data-theme="dark"] .cocoder-view-body:hover::-webkit-scrollbar-thumb:hover,
+html[data-theme="dark"] .cocoder-view-body:focus-within::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.34);
+}
+
 .cocoder-view-hint { padding: 16px; color: var(--color-text-tertiary); display: flex; align-items: center; gap: 8px; }
 .cocoder-view-hint--error { color: var(--color-warning, #c2410c); }
 
@@ -475,10 +528,12 @@
   height: 20px; /* 必须与 JS 里 LINE_HEIGHT 一致 */
   display: flex;
   align-items: center;
+  font-size: 12px;
 }
 .cocoder-view-lineno {
   flex-shrink: 0;
-  width: 30px;
+  box-sizing: content-box;
+  min-width: 28px;
   padding-right: 12px;
   text-align: right;
   color: var(--color-text-tertiary);
@@ -486,7 +541,7 @@
   user-select: none;
   font-variant-numeric: tabular-nums;
 }
-.cocoder-view-linetext { white-space: pre; color: var(--color-text-primary); }
+.cocoder-view-linetext { white-space: pre; font-size: 12px; color: var(--color-text-primary); }
 
 /* ── 截断底部提示：醒目的警示条（暗色随 --color-warning 变量适配）── */
 .cocoder-view-truncated {
