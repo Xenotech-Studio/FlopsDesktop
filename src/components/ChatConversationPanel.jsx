@@ -360,6 +360,22 @@ function applyLocalAskAnswerOverlay(local, answers) {
   });
 }
 
+/** 会话已声明的默认执行端 device_id（与后端 _session_declared_device_id 同 fallback 链）。
+ *  供 Cocoder 添加文件夹弹窗自动选中执行端（优先级里的「本对话默认执行端」）。 */
+function readConvDefaultDeviceId(conv) {
+  for (const k of [
+    "session_default_device_id",
+    "session_default_executor_id",
+    "active_device_id",
+    "active_executor_id",
+    "bound_device_id",
+  ]) {
+    const v = String(conv?.[k] || "").trim();
+    if (v) return v;
+  }
+  return "";
+}
+
 /**
  * 单个已打开会话：独立消息/流式状态；与 App 中空列表首条流式分离（由 hydrateMessages 注入）。
  */
@@ -461,6 +477,37 @@ function ChatConversationPanel({
     const list = Array.isArray(conversationMentionedDevices) ? conversationMentionedDevices : [];
     return list.map((r) => String(r?.device_id || "").trim()).filter(Boolean);
   }, [conversationMentionedDevices]);
+  /** 本对话已声明的默认执行端（server 返回的 session_default_device_id 等，见 readConvDefaultDeviceId）。 */
+  const [conversationDefaultDeviceId, setConversationDefaultDeviceId] = useState("");
+  /** 最近一次工具调用指向的执行端：mentioned_devices 里 last_seen_at 最大者（ISO 串按字典序即时序）。 */
+  const recentMentionedDeviceId = useMemo(() => {
+    const list = Array.isArray(conversationMentionedDevices) ? conversationMentionedDevices : [];
+    let bestId = "";
+    let bestTs = "";
+    for (const it of list) {
+      const did = String(it?.device_id || "").trim();
+      if (!did) continue;
+      const ts = String(it?.last_seen_at || it?.first_seen_at || "");
+      if (!bestId || ts > bestTs) {
+        bestId = did;
+        bestTs = ts;
+      }
+    }
+    return bestId;
+  }, [conversationMentionedDevices]);
+  /** Cocoder 添加弹窗自动选中执行端的优先级数组：本机 device_id > 本对话默认执行端 > 最近工具调用执行端。
+   *  弹窗内部按此顺序匹配 online 列表首个命中；用户仍可手动改选。 */
+  const cocoderPreferredDeviceIds = useMemo(() => {
+    const out = [];
+    const add = (d) => {
+      const s = String(d || "").trim();
+      if (s && !out.includes(s)) out.push(s);
+    };
+    add(session?.device_id);
+    add(conversationDefaultDeviceId);
+    add(recentMentionedDeviceId);
+    return out;
+  }, [session?.device_id, conversationDefaultDeviceId, recentMentionedDeviceId]);
   const [activeContextSummaryId, setActiveContextSummaryId] = useState(null);
   const [contextSummaries, setContextSummaries] = useState([]);
   const [contextProjectionL1, setContextProjectionL1] = useState(null);
@@ -2483,6 +2530,7 @@ function ChatConversationPanel({
         applyMessageWindowFromApiPayload(setMessageWindowMeta, conv);
         setConversationAttachments(Array.isArray(conv.attachments) ? conv.attachments : []);
         setConversationMentionedDevices(Array.isArray(conv.mentioned_devices) ? conv.mentioned_devices : []);
+        setConversationDefaultDeviceId(readConvDefaultDeviceId(conv));
         const arid = conv?.active_chat_v2_run_id;
         serverActiveChatV2RunIdRef.current =
           typeof arid === "string" && arid.trim() ? arid.trim() : null;
@@ -3225,6 +3273,7 @@ function ChatConversationPanel({
             applyMessageWindowFromApiPayload(setMessageWindowMeta, conv);
             setConversationAttachments(Array.isArray(conv?.attachments) ? conv.attachments : []);
             setConversationMentionedDevices(Array.isArray(conv?.mentioned_devices) ? conv.mentioned_devices : []);
+            setConversationDefaultDeviceId(readConvDefaultDeviceId(conv));
             const aridBoot = conv?.active_chat_v2_run_id;
             serverActiveChatV2RunIdRef.current =
               typeof aridBoot === "string" && aridBoot.trim() ? aridBoot.trim() : null;
@@ -5496,6 +5545,7 @@ function ChatConversationPanel({
         <CocoderAddRootModal
           session={session}
           devices={cocoderDevices}
+          preferredDeviceIds={cocoderPreferredDeviceIds}
           onAdd={addCocoderRoot}
           onClose={() => {
             setCocoderAddOpen(false);

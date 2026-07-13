@@ -3,6 +3,17 @@ import { createPortal } from "react-dom";
 import { X, Folder, Loader2 } from "lucide-react";
 import { cocoderListDir, pathBasename, pathDirname, pathJoin } from "../lib/cocoderFs.js";
 
+/** 按优先级从 preferred（device_id 数组）里挑第一个「在线」命中；无命中回退首个在线设备、再回退首个设备。
+ *  优先级由调用方给定（本机 > 会话默认 > 最近工具调用）；离线的偏好设备跳过。 */
+function pickPreferredDevice(preferred, online, devices) {
+  const onlineIds = new Set((Array.isArray(online) ? online : []).map((d) => d.deviceId));
+  for (const d of Array.isArray(preferred) ? preferred : []) {
+    const id = String(d || "").trim();
+    if (id && onlineIds.has(id)) return id;
+  }
+  return online?.[0]?.deviceId || devices?.[0]?.deviceId || "";
+}
+
 /** 绝对路径判定：POSIX / \、家目录 ~、Windows 盘符（C:\ 或 C:/）。其余（含空串）视为相对工作区根。 */
 function isAbsPath(p) {
   return /^([/\\~]|[a-zA-Z]:[/\\])/.test(String(p || ""));
@@ -34,9 +45,10 @@ function relUnderRoot(absPath, root) {
  * 每次按键 debounce 300ms → local_list_files(dirname(input)) 取子目录、按 basename 前缀过滤 → 下拉候选。
  * 确认后 onAdd(deviceId, absPath)。
  */
-export default function CocoderAddRootModal({ session, devices = [], onAdd = () => {}, onClose = () => {} }) {
+export default function CocoderAddRootModal({ session, devices = [], preferredDeviceIds = [], onAdd = () => {}, onClose = () => {} }) {
   const online = useMemo(() => devices.filter((d) => d.online), [devices]);
-  const [deviceId, setDeviceId] = useState(() => (online[0]?.deviceId || devices[0]?.deviceId || ""));
+  // 打开时按优先级自动选中执行端（本机 > 会话默认 > 最近工具调用），匹配 online 首个命中。
+  const [deviceId, setDeviceId] = useState(() => pickPreferredDevice(preferredDeviceIds, online, devices));
   const [path, setPath] = useState("");
   const [candidates, setCandidates] = useState([]); // [{name, absPath}]
   const [loading, setLoading] = useState(false);
@@ -45,6 +57,13 @@ export default function CocoderAddRootModal({ session, devices = [], onAdd = () 
   const [workspaceRootAbs, setWorkspaceRootAbs] = useState("");
   const timerRef = useRef(null);
   const abortRef = useRef(null);
+
+  // 设备列表/偏好异步到达时补默认选中：仅当尚未选中（deviceId 为空）才填，用户手动改选后不覆盖。
+  useEffect(() => {
+    if (deviceId) return;
+    const pick = pickPreferredDevice(preferredDeviceIds, online, devices);
+    if (pick) setDeviceId(pick);
+  }, [deviceId, preferredDeviceIds, online, devices]);
 
   const trimmedPath = path.trim();
   const pathIsAbs = isAbsPath(trimmedPath);
