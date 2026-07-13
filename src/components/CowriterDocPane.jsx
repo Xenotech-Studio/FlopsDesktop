@@ -171,6 +171,8 @@ function CowriterConnectedDocSession({
   /** 转为普通文档后在 Cowriter 中打开该文档（与侧栏 onOpenDoc 一致） */
   onCowriterOpenDoc = null,
   chromeTextPreset,
+  /** 当前打开文档总数（用于 header 视图切换 tab 的 HTML top padding：单文档更矮、多文档更高） */
+  openDocCount = 1,
   paperViewModeTogglePlacement = 'bottom',
   paperHeaderSlotId = 'flowdoc-paper-header-slot',
   /** 登录用户系统的用户 id，与 WebSocket access_token 一致（不再使用临时 u_*） */
@@ -936,6 +938,7 @@ function CowriterConnectedDocSession({
             flowdocSubdocMenuOpenId={subdocTabMenuOpenId}
             flowdocSetSubdocMenuId={setSubdocTabMenuOpenId}
             imagePreviewTopOffset={PAPER_IMAGE_PREVIEW_TOP_OFFSET}
+            htmlTopPadding={hidden || paperViewModeTogglePlacement !== 'header' ? 0 : openDocCount > 1 ? 108 : 52}
           />
         </div>
       );
@@ -1616,6 +1619,7 @@ export default function CowriterDocPane({
             onConsumedPendingSubdocTab={onConsumePendingSubdocTab}
             onCowriterOpenDoc={onOpenDoc}
             chromeTextPreset={chromeTextPreset}
+            openDocCount={ids.length}
             paperViewModeTogglePlacement={paperViewModeTogglePlacement}
             paperHeaderSlotId={cowriterPaperHeaderSlotId}
             localDraftMarkdown={localDraftMarkdownByDocId[docId] ?? ''}
