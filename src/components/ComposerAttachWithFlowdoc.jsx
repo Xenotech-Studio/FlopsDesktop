@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, useId } from "react";
+import { FileText, ListTodo, Code2, Upload } from "lucide-react";
 import CowriterFlowDocTreeSidebar from "./CowriterFlowDocTreeSidebar.jsx";
 import CoplannerProjectTreeSidebar from "./CoplannerProjectTreeSidebar.jsx";
 import { DocTreeManager } from "../tree/DocTreeManager.js";
@@ -156,17 +157,7 @@ export default function ComposerAttachWithFlowdoc({
         </button>
         {menuOpen ? (
           <div id={menuDomId} className="composer-attach-menu" role="menu" aria-label="附件来源">
-            <button
-              type="button"
-              role="menuitem"
-              className="composer-attach-menu__item"
-              onMouseDown={(e) => {
-                e.preventDefault();
-                onLocal();
-              }}
-            >
-              本地上传…
-            </button>
+            {/* 工作区/文档类入口 */}
             <button
               type="button"
               role="menuitem"
@@ -176,7 +167,8 @@ export default function ComposerAttachWithFlowdoc({
                 onFlowDoc();
               }}
             >
-              FlowDoc 文档…
+              <FileText size={16} aria-hidden />
+              <span>FlowDoc 文档…</span>
             </button>
             {typeof onOpenCoplanner === "function" ? (
               <button
@@ -188,7 +180,8 @@ export default function ComposerAttachWithFlowdoc({
                   onCoplanner();
                 }}
               >
-                Coplanner 项目…
+                <ListTodo size={16} aria-hidden />
+                <span>任务规划</span>
               </button>
             ) : null}
             {typeof onOpenCocoder === "function" ? (
@@ -201,9 +194,25 @@ export default function ComposerAttachWithFlowdoc({
                   onCocoder();
                 }}
               >
-                Cocoder
+                <Code2 size={16} aria-hidden />
+                <span>代码工作区</span>
               </button>
             ) : null}
+
+            {/* 本地上传单独分组，置底 */}
+            <div className="composer-attach-menu__divider" role="separator" aria-hidden="true" />
+            <button
+              type="button"
+              role="menuitem"
+              className="composer-attach-menu__item"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                onLocal();
+              }}
+            >
+              <Upload size={16} aria-hidden />
+              <span>发送文件</span>
+            </button>
           </div>
         ) : null}
       </div>

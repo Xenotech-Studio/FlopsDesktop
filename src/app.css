@@ -5705,7 +5705,9 @@ textarea.composer-field:focus-visible {
 }
 
 .composer-attach-menu__item {
-  display: block;
+  display: flex;
+  align-items: center;
+  gap: 10px;
   width: 100%;
   text-align: left;
   padding: 10px 12px;
@@ -5718,8 +5720,20 @@ textarea.composer-field:focus-visible {
   cursor: pointer;
 }
 
+.composer-attach-menu__item svg {
+  flex-shrink: 0;
+  color: var(--color-text-secondary, #6b7280);
+}
+
 .composer-attach-menu__item:hover {
   background: color-mix(in srgb, var(--color-text, #111111) 8%, transparent);
+}
+
+/* 本地上传单独分组：分割线 + 上下间距，与工作区/文档类选项隔开 */
+.composer-attach-menu__divider {
+  height: 1px;
+  margin: 6px 8px;
+  background: var(--color-border, #e2e4e9);
 }
 
 html[data-theme="dark"] .composer-attach-menu {

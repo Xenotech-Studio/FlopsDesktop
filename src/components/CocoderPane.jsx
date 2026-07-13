@@ -1,29 +1,78 @@
 import React, { useState } from "react";
 import { X } from "lucide-react";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
+import CocoderFileTree from "./CocoderFileTree.jsx";
+import CocoderFileView from "./CocoderFileView.jsx";
+import "../cocoder-desktop.css";
 
 const COCODER_TREE_PANEL_ID = "cocoder-catalog-tree-panel";
 
+/** 已打开文件 tab（复用 cowriter/coplanner 同款 .cowriter-doc-tab-segment 视觉）：点切换、× 关闭。 */
+function CocoderFileTab({ file, isActive, onSelect, onClose }) {
+  return (
+    <div className={`cowriter-doc-tab-segment${isActive ? " cowriter-doc-tab-segment--active" : ""}`} role="none">
+      <button
+        type="button"
+        className="cowriter-doc-tab-segment-main"
+        role="tab"
+        aria-selected={isActive}
+        onClick={() => onSelect(file.key)}
+        title={file.path}
+      >
+        <span className="cowriter-doc-tab-segment-label">{file.name}</span>
+      </button>
+      <button
+        type="button"
+        className="cowriter-doc-tab-segment-dismiss"
+        aria-label={`关闭 ${file.name}`}
+        title="关闭"
+        onClick={(e) => {
+          e.stopPropagation();
+          onClose(file.key);
+        }}
+      >
+        <X className="cowriter-doc-tab-segment-dismiss-icon" size={10} strokeWidth={2} aria-hidden />
+      </button>
+    </div>
+  );
+}
+
 /**
- * Cocoder 左侧工作区（代码工作区）——尚未开发，本步为占位。
- * 复用 Cowriter 的分屏外壳（.cowriter-doc-pane + floating bar），保证左右分屏几何一致。
- * 目录图标与 cowriter/coplanner 一致：开合内联叠层（此处占位无树，展示「即将推出」），
- * 而非第二个模式下拉。
+ * Cocoder 左侧工作区（代码工作区）：多根文件树 + 中间只读文件查看器。
+ * 复用 Cowriter 的分屏外壳（.cowriter-doc-pane + floating bar）保证分屏几何一致。
+ * 非 wide-tree：目录树在内联叠层抽屉里；wide-tree：树移到外置目录列（由 ChatConversationPanel 渲染），
+ * 二者共享同一份 roots / activeFile（在 ChatConversationPanel 提升为状态）。
  */
 export default function CocoderPane({
   layoutMode,
   onSelectLayoutMode,
   onClosePane,
   hideModeSwitcher = false,
-  /** string[]：只显示「当前有打开项」的 mode，透传给 LeftPaneLeadControls */
   activeLayoutModes = undefined,
+  // ── Cocoder 数据 ──
+  session,
+  roots = [],
+  deviceLabels = {},
+  activeFile = null,
+  openFiles = [],
+  activeFileKey = null,
+  onOpenFile = () => {},
+  onSelectFile = () => {},
+  onCloseFile = () => {},
+  onRemoveRoot = () => {},
 }) {
   const [treeOpen, setTreeOpen] = useState(false);
   const showInlineTree = !hideModeSwitcher;
   const panelOpen = showInlineTree && treeOpen;
+
+  const openFileAndCloseDrawer = (f) => {
+    onOpenFile(f);
+    setTreeOpen(false);
+  };
+
   return (
     <aside
-      className={`cowriter-doc-pane left-pane-placeholder left-pane-placeholder--cocoder${
+      className={`cowriter-doc-pane left-pane-cocoder${
         panelOpen ? " cowriter-doc-pane--flowdoc-tree-open" : ""
       }`}
       aria-label="代码工作区"
@@ -31,9 +80,7 @@ export default function CocoderPane({
       {showInlineTree ? (
         <>
           <div
-            className={`cowriter-flowdoc-tree-backdrop${
-              treeOpen ? " cowriter-flowdoc-tree-backdrop--visible" : ""
-            }`}
+            className={`cowriter-flowdoc-tree-backdrop${treeOpen ? " cowriter-flowdoc-tree-backdrop--visible" : ""}`}
             aria-hidden={!treeOpen}
             onClick={() => setTreeOpen(false)}
           />
@@ -44,30 +91,25 @@ export default function CocoderPane({
             aria-label="代码目录"
             aria-hidden={!treeOpen}
           >
-            <div className="cowriter-flowdoc-tree-panel-header">
-              <span className="cowriter-flowdoc-tree-panel-title">代码目录</span>
-              <button
-                type="button"
-                className="cowriter-flowdoc-tree-panel-close"
-                onClick={() => setTreeOpen(false)}
-                aria-label="关闭代码目录"
-                title="关闭"
-              >
-                <X size={16} strokeWidth={2} aria-hidden />
-              </button>
-            </div>
-            <div className="cowriter-flowdoc-tree-panel-body">
-              <p className="cowriter-flowdoc-tree-hint">即将推出</p>
-            </div>
+            <CocoderFileTree
+              roots={roots}
+              session={session}
+              deviceLabels={deviceLabels}
+              activeFileKey={activeFile ? `${activeFile.deviceId} ${activeFile.path}` : ""}
+              onOpenFile={openFileAndCloseDrawer}
+              onRemoveRoot={onRemoveRoot}
+              headerSlot={<span className="cowriter-flowdoc-tree-panel-title">代码目录</span>}
+            />
           </div>
         </>
       ) : null}
+
       <div className="cowriter-doc-floating-bar">
-        <div className="cowriter-doc-tabs">
-          {/* wide-tree 下侧栏 header 已有切换器，这里隐藏双图标组合，避免并存 */}
-          {hideModeSwitcher ? null : (
-            <div className="cowriter-doc-tabs-scroll">
-              <div className="cowriter-doc-tabs-track">
+        <div className="cowriter-doc-tabs" role="tablist" aria-label="已打开的文件">
+          <div className="cowriter-doc-tabs-scroll">
+            <div className="cowriter-doc-tabs-track">
+              {/* wide-tree 下模式切换器移到外置目录头部，这里隐藏；文件 tab 两种模式都常驻 */}
+              {hideModeSwitcher ? null : (
                 <LeftPaneLeadControls
                   mode={layoutMode}
                   onSelectMode={onSelectLayoutMode}
@@ -77,9 +119,18 @@ export default function CocoderPane({
                   treeOpen={treeOpen}
                   treeAriaControls={COCODER_TREE_PANEL_ID}
                 />
-              </div>
+              )}
+              {openFiles.map((f) => (
+                <CocoderFileTab
+                  key={f.key}
+                  file={f}
+                  isActive={f.key === activeFileKey}
+                  onSelect={onSelectFile}
+                  onClose={onCloseFile}
+                />
+              ))}
             </div>
-          )}
+          </div>
         </div>
         <div className="cowriter-doc-close-slot">
           <button
@@ -93,11 +144,9 @@ export default function CocoderPane({
           </button>
         </div>
       </div>
-      <div className="left-pane-placeholder__body">
-        <div className="left-pane-placeholder__card">
-          <h3 className="left-pane-placeholder__title">代码工作区</h3>
-          <p className="left-pane-placeholder__hint">即将推出</p>
-        </div>
+
+      <div className="left-pane-cocoder__body">
+        <CocoderFileView session={session} file={activeFile} />
       </div>
     </aside>
   );

@@ -36,6 +36,9 @@ import { markRegenerateConfirm, markChatSend, reportEotUiReady, markEotStage, ma
 import CowriterDocPane from "./CowriterDocPane.jsx";
 import CoplannerPane from "./CoplannerPane.jsx";
 import CocoderPane from "./CocoderPane.jsx";
+import CocoderFileTree from "./CocoderFileTree.jsx";
+import CocoderAddRootModal from "./CocoderAddRootModal.jsx";
+import { rootFromId, rootIdFor, parseRootId, pathBasename, cocoderListDevices } from "../lib/cocoderFs.js";
 import SidebarModeSwitcher from "./SidebarModeSwitcher.jsx";
 import CowriterFlowDocTreeSidebar from "./CowriterFlowDocTreeSidebar.jsx";
 import CoplannerProjectTreeSidebar from "./CoplannerProjectTreeSidebar.jsx";
@@ -1036,9 +1039,108 @@ function ChatConversationPanel({
     },
     [persistActiveCoplannerProject, persistLeftPaneMultiProject],
   );
-  /** Cocoder 工作区状态（尚未开发，占位）；预留与 coplanner 同款的多项目结构。 */
+  /** Cocoder 多根工作区状态。cocoderOpenProjectIds 复用 coplanner 同款桶（cowriter_layout）：
+   *  含一个 "cocoder" 哨兵（保持 mode 可见/可回）+ 若干根 id（`${deviceId}:${absPath}`）。 */
   const [cocoderOpenProjectIds, setCocoderOpenProjectIds] = useState([]);
   const [cocoderActiveProjectId, setCocoderActiveProjectId] = useState(null);
+  /** 已打开文件列表（key = deviceId:absPath，与 root id 同构）+ 当前激活文件 key。并入 cocoder 桶持久化，
+   *  刷新/重开会话恢复文件 tab。cocoderActiveFile（{deviceId,path}）由 activeFileKey 派生，供查看器/树高亮。 */
+  const [cocoderOpenFileKeys, setCocoderOpenFileKeys] = useState([]);
+  const [cocoderActiveFileKey, setCocoderActiveFileKey] = useState(null);
+  const [cocoderDevices, setCocoderDevices] = useState([]);
+  const [cocoderAddOpen, setCocoderAddOpen] = useState(false);
+  // 实时快照 ref：持久化 / 开关文件等回调里读当前 roots/active/files（setState 异步，闭包直读 state 会过期）。
+  const cocoderActiveProjectIdRef = useRef(cocoderActiveProjectId);
+  const cocoderOpenFileKeysRef = useRef(cocoderOpenFileKeys);
+  const cocoderActiveFileKeyRef = useRef(cocoderActiveFileKey);
+  cocoderActiveProjectIdRef.current = cocoderActiveProjectId;
+  cocoderOpenFileKeysRef.current = cocoderOpenFileKeys;
+  cocoderActiveFileKeyRef.current = cocoderActiveFileKey;
+  /** Cocoder 落库：把 roots + active root + 已打开文件 + active 文件一起写进 cocoder 桶（服务端整桶重建，
+   *  故每次都要带全）。roots 空 = 退回 default（对标关最后一个 root）。 */
+  const persistCocoderLayout = useCallback(
+    (projectIds, activeProjectId, fileKeys, activeFileKey) => {
+      const cid = String(panelId || "").trim();
+      const api = typeof window !== "undefined" ? window.flopsCore : null;
+      if (!cid || !api || typeof api.patchCowriterLayout !== "function") return;
+      const ids = [
+        ...new Set((Array.isArray(projectIds) ? projectIds : []).map((x) => String(x || "").trim()).filter(Boolean)),
+      ];
+      if (ids.length === 0) {
+        void api.patchCowriterLayout({ conversation_id: cid, layout_mode: "default" });
+        return;
+      }
+      const rawActive = String(activeProjectId || "").trim();
+      const active = rawActive && ids.includes(rawActive) ? rawActive : ids[0];
+      const files = [
+        ...new Set((Array.isArray(fileKeys) ? fileKeys : []).map((x) => String(x || "").trim()).filter(Boolean)),
+      ];
+      const af = String(activeFileKey || "").trim();
+      const activeFile = af && files.includes(af) ? af : files[0] || null;
+      Promise.resolve(
+        api.patchCowriterLayout({
+          conversation_id: cid,
+          layout_mode: "cocoder",
+          project_ids: ids,
+          active_project_id: active,
+          open_files: files,
+          active_file: activeFile,
+        }),
+      ).catch((e) => console.warn("[cocoder] persist layout failed", e));
+    },
+    [panelId],
+  );
+  /** roots：从桶里非哨兵、含冒号的 id 派生（id → {id,deviceId,path,label}）。 */
+  const cocoderRoots = useMemo(
+    () => cocoderOpenProjectIds.filter((id) => id !== "cocoder" && String(id).includes(":")).map(rootFromId),
+    [cocoderOpenProjectIds],
+  );
+  /** 当前激活文件 { deviceId, path } | null：由 activeFileKey 派生（key 与 root id 同构，parseRootId 可拆）。 */
+  const cocoderActiveFile = useMemo(
+    () => (cocoderActiveFileKey ? parseRootId(cocoderActiveFileKey) : null),
+    [cocoderActiveFileKey],
+  );
+  /** 已打开文件 tab 数据（供 CocoderPane 渲染）：{ key, deviceId, path, name(basename) }。 */
+  const cocoderOpenFiles = useMemo(
+    () =>
+      cocoderOpenFileKeys
+        .filter((k) => String(k).includes(":"))
+        .map((k) => {
+          const { deviceId, path } = parseRootId(k);
+          return { key: k, deviceId, path, name: pathBasename(path) || path };
+        }),
+    [cocoderOpenFileKeys],
+  );
+  const cocoderDeviceLabels = useMemo(() => {
+    const m = {};
+    for (const d of cocoderDevices) m[d.deviceId] = d.name;
+    return m;
+  }, [cocoderDevices]);
+  const addCocoderRoot = useCallback(
+    (deviceId, path) => {
+      const id = rootIdFor(deviceId, path);
+      if (!deviceId || !path || !id.includes(":")) return;
+      setCocoderOpenProjectIds((prev) => {
+        const list = prev.includes(id) ? prev : [...prev, id];
+        persistCocoderLayout(list, id, cocoderOpenFileKeysRef.current, cocoderActiveFileKeyRef.current);
+        return list;
+      });
+      setCocoderActiveProjectId(id);
+      setCocoderAddOpen(false);
+    },
+    [persistCocoderLayout],
+  );
+  // removeCocoderRoot 定义在 closeCocoderMode 之后（移除最后一个根需退出 cocoder，依赖后者）。
+  /** 进入 cocoder 时拉一次在线执行端列表（供根节点徽标 + 添加弹窗选择）。 */
+  useEffect(() => {
+    if (chatLayoutMode !== "cocoder" || !session) return;
+    let cancelled = false;
+    cocoderListDevices({ session })
+      .then((list) => { if (!cancelled) setCocoderDevices(list); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [chatLayoutMode, session]);
+
   /** 三个 mode 「打开项数量」的实时快照 ref：退出某 mode 时，pickFallbackLayoutMode 靠这些读到
    *  其它 mode 是否还有活着的打开项（setState 异步，闭包直读 state 会拿到过期值）。 */
   const cowriterOpenDocIdsRef = useRef(cowriterOpenDocIds);
@@ -1574,6 +1676,10 @@ function ChatConversationPanel({
       const ccIds = norm(layout.cocoder?.project_ids);
       setCocoderOpenProjectIds(ccIds);
       setCocoderActiveProjectId(ccIds.length ? pickActive(layout.cocoder?.active_project_id, ccIds) : null);
+      // cocoder 已打开文件 tab 恢复（仅当仍有 root 时）。
+      const ccFiles = ccIds.length ? norm(layout.cocoder?.open_files) : [];
+      setCocoderOpenFileKeys(ccFiles);
+      setCocoderActiveFileKey(ccFiles.length ? pickActive(layout.cocoder?.active_file, ccFiles) : null);
 
       // cowriter 子桶：先按 raw ids 铺骨架（供切换/首屏），仅当 cowriter 为可见 mode 才远程精修。
       const cwIds = norm(layout.cowriter?.doc_ids);
@@ -1662,6 +1768,10 @@ function ChatConversationPanel({
         setChatLayoutMode("default");
         setOpen([]);
         setActive(null);
+        if (mode === "cocoder") {
+          setCocoderOpenFileKeys([]);
+          setCocoderActiveFileKey(null);
+        }
         return hydrateDone();
       }
       const activeRaw = String(layout.active_project_id || "").trim();
@@ -1671,6 +1781,14 @@ function ChatConversationPanel({
         prev.length === provIds.length && prev.every((v, i) => v === provIds[i]) ? prev : provIds,
       );
       setActive(provActive);
+      if (mode === "cocoder") {
+        // cocoder 单模式 delta 里也带文件列表（若有）。
+        const fRaw = Array.isArray(layout.open_files) ? layout.open_files : [];
+        const files = [...new Set(fRaw.map((x) => String(x || "").trim()).filter(Boolean))];
+        const afRaw = String(layout.active_file || "").trim();
+        setCocoderOpenFileKeys(files);
+        setCocoderActiveFileKey(files.length ? (afRaw && files.includes(afRaw) ? afRaw : files[0]) : null);
+      }
       return hydrateDone();
     }
 
@@ -2126,6 +2244,9 @@ function ChatConversationPanel({
     setChatLayoutMode(pickFallbackLayoutMode("cocoder"));
     setCocoderOpenProjectIds([]);
     setCocoderActiveProjectId(null);
+    setCocoderOpenFileKeys([]);
+    setCocoderActiveFileKey(null);
+    setCocoderAddOpen(false);
     if (cid && api && typeof api.patchCowriterLayout === "function") {
       // 明确指定 layout_mode=cocoder 且不带 project_ids → 服务端 pop 掉 cocoder 子桶。
       // 不用 layout_mode=default：那样服务端是 pop「当前 active_mode」子桶，active 若已被别处切成
@@ -2133,6 +2254,85 @@ function ChatConversationPanel({
       void api.patchCowriterLayout({ conversation_id: cid, layout_mode: "cocoder" });
     }
   }, [panelId, pickFallbackLayoutMode]);
+
+  /** 移除一个根目录：移除后若没有真根了（cocoder 不保留空状态）→ 退出 cocoder 模式；否则更新列表 + 落库。 */
+  const removeCocoderRoot = useCallback(
+    (id) => {
+      const remaining = cocoderOpenProjectIdsRef.current.filter(
+        (x) => x !== id && x !== "cocoder" && String(x).includes(":"),
+      );
+      if (remaining.length === 0) {
+        closeCocoderMode();
+        return;
+      }
+      // 该根下已打开的文件一并关闭（根移除后无从访问）。
+      const { deviceId: rmDev, path: rmPath } = parseRootId(id);
+      const underRemoved = (fileKey) => {
+        const { deviceId, path } = parseRootId(fileKey);
+        return deviceId === rmDev && String(path).startsWith(rmPath);
+      };
+      const prunedFiles = cocoderOpenFileKeysRef.current.filter((k) => !underRemoved(k));
+      const prevActive = cocoderActiveFileKeyRef.current;
+      const nextActiveFile = prevActive && prunedFiles.includes(prevActive) ? prevActive : prunedFiles[0] || null;
+      setCocoderOpenProjectIds((prev) => {
+        const list = prev.filter((x) => x !== id);
+        persistCocoderLayout(list, list[list.length - 1] || null, prunedFiles, nextActiveFile);
+        return list;
+      });
+      setCocoderOpenFileKeys(prunedFiles);
+      setCocoderActiveFileKey(nextActiveFile);
+    },
+    [closeCocoderMode, persistCocoderLayout],
+  );
+
+  /** 打开/激活一个文件（file key = deviceId:absPath）。已打开则仅激活，否则加入列表并激活。落库文件列表。 */
+  const openCocoderFile = useCallback(
+    ({ deviceId, path } = {}) => {
+      const dev = String(deviceId || "").trim();
+      const p = String(path || "").trim();
+      if (!dev || !p) return;
+      const key = rootIdFor(dev, p);
+      if (!key.includes(":")) return;
+      const prev = cocoderOpenFileKeysRef.current;
+      const list = prev.includes(key) ? prev : [...prev, key];
+      setCocoderOpenFileKeys(list);
+      setCocoderActiveFileKey(key);
+      persistCocoderLayout(cocoderOpenProjectIdsRef.current, cocoderActiveProjectIdRef.current, list, key);
+    },
+    [persistCocoderLayout],
+  );
+  /** 关闭一个文件 tab：从列表移除；关的是 active → 切相邻（优先后一个）。关到空不退出 cocoder（仅关最后一个 root 才退）。 */
+  const closeCocoderFile = useCallback(
+    (key) => {
+      const k = String(key || "").trim();
+      if (!k) return;
+      const prev = cocoderOpenFileKeysRef.current;
+      const idx = prev.indexOf(k);
+      if (idx < 0) return;
+      const list = prev.filter((x) => x !== k);
+      let nextActive = cocoderActiveFileKeyRef.current;
+      if (nextActive === k) nextActive = list[idx] || list[idx - 1] || list[0] || null;
+      setCocoderOpenFileKeys(list);
+      setCocoderActiveFileKey(nextActive);
+      persistCocoderLayout(cocoderOpenProjectIdsRef.current, cocoderActiveProjectIdRef.current, list, nextActive);
+    },
+    [persistCocoderLayout],
+  );
+  /** 点文件 tab 切换 active：仅改 active + 落库 active_file。 */
+  const selectCocoderFile = useCallback(
+    (key) => {
+      const k = String(key || "").trim();
+      if (!k || !cocoderOpenFileKeysRef.current.includes(k)) return;
+      setCocoderActiveFileKey(k);
+      persistCocoderLayout(
+        cocoderOpenProjectIdsRef.current,
+        cocoderActiveProjectIdRef.current,
+        cocoderOpenFileKeysRef.current,
+        k,
+      );
+    },
+    [persistCocoderLayout],
+  );
 
   /**
    * 关闭一个 coplanner 项目 tab（对标 removeCowriterDoc）：
@@ -2716,17 +2916,14 @@ function ChatConversationPanel({
   );
 
   /**
-   * Composer 加号 → Cocoder：临时入口，点即进入 cocoder 模式（暂不选文件/工作区）。
-   * cocoder 仍是占位功能、没有真实文件/工作区，但仍需一个占位打开项 "cocoder"：
-   *   - 让 activeLeftPaneModes 含 cocoder → 切换胶囊把当前档高亮（否则「文档/任务」两档都不选中）；
-   *   - 走 cowriter_layout 落库（active_mode=cocoder）→ Cmd+R 刷新后由 hydrate 的 cocoder 分桶恢复，左区不再消失。
+   * Composer 加号 → Cocoder：唯一入口。进入 cocoder 模式并**立即弹出「添加根目录」弹窗**——
+   * 不再塞空占位哨兵、不落库空 cocoder。用户在弹窗里选执行端+目录后才产生真实根（addCocoderRoot 落库）；
+   * 若取消且当前没有任何真根，则退出 cocoder（见弹窗 onClose）。已有根时再点 = 追加一个根。
    */
   const handleOpenCocoderFromComposer = useCallback(() => {
-    setCocoderOpenProjectIds(["cocoder"]);
-    setCocoderActiveProjectId("cocoder");
     setChatLayoutMode("cocoder");
-    persistLeftPaneMultiProject("cocoder", ["cocoder"], "cocoder");
-  }, [persistLeftPaneMultiProject]);
+    setCocoderAddOpen(true);
+  }, []);
 
   /**
    * 粘贴 FlowDoc 访问链接 → 转引用 pill + 顺手开 cowriter（与 FlopsWeb onComposerPasteText 一致）。
@@ -4442,8 +4639,9 @@ function ChatConversationPanel({
   // Coplanner/Cocoder 目前为占位：mode 命中即可见（不像 cowriter 需要打开文档才铺开）
   const coplannerVisible =
     chatLayoutMode === "coplanner" && !conversationDeleted && hasPaneSession;
+  // cocoder 不再空占位：必须有真实根目录才可见（进入时先弹添加弹窗，加了根才显示分栏）。
   const cocoderVisible =
-    chatLayoutMode === "cocoder" && !conversationDeleted && hasPaneSession;
+    chatLayoutMode === "cocoder" && !conversationDeleted && hasPaneSession && cocoderRoots.length > 0;
 
   // 三态互斥：任一 mode 命中即左侧分栏可见（几何数学对三者通用，仅内容组件不同）
   const leftPaneVisible = cowriterVisible || coplannerVisible || cocoderVisible;
@@ -5110,6 +5308,22 @@ function ChatConversationPanel({
                 />
               }
             />
+          ) : cocoderVisible ? (
+            <CocoderFileTree
+              roots={cocoderRoots}
+              session={session}
+              deviceLabels={cocoderDeviceLabels}
+              activeFileKey={cocoderActiveFile ? `${cocoderActiveFile.deviceId} ${cocoderActiveFile.path}` : ""}
+              onOpenFile={openCocoderFile}
+              onRemoveRoot={removeCocoderRoot}
+              headerSlot={
+                <SidebarModeSwitcher
+                  mode={chatLayoutMode}
+                  onSelectMode={switchLeftPaneMode}
+                  activeModes={activeLeftPaneModes}
+                />
+              }
+            />
           ) : (
             <LeftPaneSidebarPlaceholder
               mode={chatLayoutMode}
@@ -5257,6 +5471,16 @@ function ChatConversationPanel({
             onClosePane={closeCocoderMode}
             hideModeSwitcher={cowriterWideTreeActive}
             activeLayoutModes={activeLeftPaneModes}
+            session={session}
+            roots={cocoderRoots}
+            deviceLabels={cocoderDeviceLabels}
+            activeFile={cocoderActiveFile}
+            openFiles={cocoderOpenFiles}
+            activeFileKey={cocoderActiveFileKey}
+            onOpenFile={openCocoderFile}
+            onSelectFile={selectCocoderFile}
+            onCloseFile={closeCocoderFile}
+            onRemoveRoot={removeCocoderRoot}
           />
           <div
             className="cowriter-doc-pane-resize-handle"
@@ -5267,6 +5491,18 @@ function ChatConversationPanel({
             aria-valuenow={cowriterPaneEffectiveWidthPx}
           />
         </div>
+      ) : null}
+      {isActive && chatLayoutMode === "cocoder" && cocoderAddOpen ? (
+        <CocoderAddRootModal
+          session={session}
+          devices={cocoderDevices}
+          onAdd={addCocoderRoot}
+          onClose={() => {
+            setCocoderAddOpen(false);
+            // 取消且当前没有真实根 → 退出 cocoder（不留空 cocoder）。
+            if (cocoderRoots.length === 0) closeCocoderMode();
+          }}
+        />
       ) : null}
       <div
         className={`chat-body-main${

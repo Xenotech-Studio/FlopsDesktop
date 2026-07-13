@@ -1,0 +1,449 @@
+/* Cocoder 多根文件树 + 文件查看器样式。用 --color-* 变量跨主题（与 Web 对齐）。 */
+
+/* ── pane 布局：body 填满文档区、承载文件查看器 ── */
+.left-pane-cocoder { display: flex; flex-direction: column; min-height: 0; }
+.left-pane-cocoder__body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+/* wide-tree 外置目录列里承载 Cocoder 树时占满高度 */
+.cowriter-external-tree-wrap .cocoder-tree { height: 100%; }
+
+/* ── 文件树 ── */
+.cocoder-tree {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+  font-size: 13px;
+}
+/* Cocoder 侧栏 header 直接复用 cowriter 的 .cowriter-flowdoc-tree-panel-header(+-header-slot)
+   类（见 CocoderFileTree.jsx），样式/DOM/容器查询完全同构，故此处不再单独定义 .cocoder-tree-header。 */
+.cocoder-tree-add-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--color-border-secondary);
+  border-radius: 5px;
+  background: var(--color-surface);
+  color: var(--color-text-secondary);
+  cursor: pointer;
+}
+.cocoder-tree-add-btn:hover { background: var(--color-bg-tertiary); color: var(--color-text-primary); }
+
+.cocoder-tree-body { flex: 1; min-height: 0; overflow-y: auto; padding-bottom: 12px; }
+
+.cocoder-tree-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px;
+  padding-right: 6px;
+  cursor: pointer;
+  border-radius: 4px;
+  color: var(--color-text-primary);
+  box-sizing: border-box;
+}
+
+/* 覆盖 cowriter-flowdoc-tree-row 的 30px min-height + 8px padding-right，代码目录行更紧凑 */
+.cocoder-tree-row.cowriter-flowdoc-tree-row {
+  min-height: 26px;
+  padding-right: 6px;
+  gap: 3px;
+  font-size: 12px;
+  line-height: 1.25;
+}
+.cocoder-tree-row:hover { background: var(--color-bg-tertiary); }
+.cocoder-tree-row--active { background: var(--color-info-light); }
+.cocoder-tree-row svg { flex-shrink: 0; color: var(--color-text-secondary); }
+.cocoder-tree-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cocoder-tree-name--root { font-weight: 600; }
+.cocoder-tree-chevron { transition: transform 0.12s ease; }
+.cocoder-tree-chevron--open { transform: rotate(90deg); }
+
+/* position:relative → 作为「更多」菜单浮层的定位容器（整行=侧栏宽），令菜单可 max-width:100% 收进侧栏。 */
+.cocoder-tree-row--root { padding-right: 12px; position: relative; }
+/* wide-tree 外置目录列里，cowriter 的 `.cowriter-external-tree-wrap .cowriter-flowdoc-tree-row{padding-right:0}`
+   (特指性 0,2,0) 会盖过上面 `.cocoder-tree-row--root`(0,1,0) → 根行右侧的设备图标/三点菜单贴边。
+   根行复用了 cowriter 行 class，故此处用 (0,3,0) 选择器夺回右内边距（文件/子目录行仍随 cowriter 清 0）。 */
+.cowriter-external-tree-wrap .cocoder-tree-row.cocoder-tree-row--root {
+  padding-right: 12px;
+}
+.cocoder-tree-rootmain {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+/* 根行右侧操作区：执行端屏幕图标 + 更多菜单（替代原设备名文字徽标 + 常驻 × 按钮） */
+.cocoder-tree-root-actions {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 4px;
+}
+/* Monitor 执行端图标外壳：包住 UsageHoverTooltip 的 inline 触发区，在 flex 行里正常占位 */
+.cocoder-tree-root-action-wrap { flex-shrink: 0; display: inline-flex; }
+.cocoder-tree-root-action {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+}
+.cocoder-tree-root-action:hover { background: var(--color-bg-quaternary); color: var(--color-text-primary); }
+/* 不再作定位容器：菜单改锚到整行（.cocoder-tree-row--root），才能靠 max-width 收进侧栏。 */
+.cocoder-tree-root-menuwrap { display: inline-flex; }
+/* 更多菜单浮层：锚到整行右下（top 为行底），右对齐触发区、盖住相邻内容；
+   max-width:100% 使其永不超出侧栏（窄栏时收成整行宽），修复窄侧栏下向外戳出。 */
+.cocoder-tree-root-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  left: auto;
+  z-index: 41;
+  min-width: 184px;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 4px;
+  background: var(--color-surface, var(--color-bg, #ffffff));
+  border: 1px solid var(--color-border, #e5e5e5);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+}
+.cocoder-tree-root-menu-item {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  padding: 7px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-primary, var(--color-text, #111111));
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+/* hover：用 :root 级、跨主题的 --color-bg-muted（暗色 → --dt-muted），而非仅 .ftc-root 内有定义的
+   --color-bg-tertiary（本树不在 .ftc-root 下会退回浅色 fallback，暗色刺眼）。对齐项目 context-menu 做法。 */
+.cocoder-tree-root-menu-item:hover { background: var(--color-bg-muted, #f3f4f6); }
+
+/* 菜单内：隐藏通用忽略项开关行（复选框 + 齿轮）。所有色值走 :root 级跨主题变量 + fallback。 */
+.cocoder-tree-menu-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 6px 5px 10px;
+}
+.cocoder-tree-menu-toggle-label {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--color-text-primary, var(--color-text, #111111));
+  cursor: pointer;
+}
+.cocoder-tree-menu-toggle-label input { margin: 0; cursor: pointer; }
+.cocoder-tree-menu-gear {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-text-tertiary, var(--color-text-subtle, #737373));
+  cursor: pointer;
+}
+.cocoder-tree-menu-gear:hover { background: var(--color-bg-muted, #f3f4f6); color: var(--color-text-primary, var(--color-text, #111111)); }
+.cocoder-tree-menu-gear[aria-expanded="true"] { background: var(--color-bg-muted, #f3f4f6); color: var(--color-text-primary, var(--color-text, #111111)); }
+.cocoder-tree-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--color-border, #e5e5e5);
+}
+
+/* 忽略规则配置面板：textarea 一行一个规则 + 恢复默认 */
+/* 忽略规则弹窗：复用 .cocoder-add-* 外壳（见「添加文件夹弹窗」段），此处仅补 textarea 与
+   「恢复默认」按钮的定位。textarea 对齐 .cocoder-add-input（浅灰底、描边、focus 态）但多行等宽。 */
+.cocoder-ignore-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  min-height: 160px;
+  padding: 9px 11px;
+  border: 1px solid var(--color-border-strong, var(--color-border, #d4d4d4));
+  border-radius: 8px;
+  background: var(--color-bg-muted, #f9fafb);
+  color: var(--color-text-primary, var(--color-text, #111111));
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.55;
+  outline: none;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.cocoder-ignore-textarea:hover { border-color: var(--color-text-subtle, #b3b3b3); }
+.cocoder-ignore-textarea:focus {
+  border-color: var(--color-text-subtle, #737373);
+  background: var(--color-bg, #ffffff);
+}
+/* 「恢复默认」用次按钮样式（.cocoder-add-cancel）并靠左，取消/保存留在右侧 */
+.cocoder-ignore-reset { margin-right: auto; }
+
+.cocoder-tree-hint {
+  padding: 3px 8px;
+  font-size: 12px;
+  color: var(--color-text-tertiary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.cocoder-tree-hint--error { color: var(--color-warning, #c2410c); }
+.cocoder-tree-retry {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  display: inline-flex;
+}
+
+.cocoder-tree-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: var(--color-text-tertiary);
+}
+.cocoder-tree-empty-title { margin: 0; font-size: 13px; }
+.cocoder-tree-empty-add,
+.cocoder-tree-empty-add:hover {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border: 1px solid var(--color-border-secondary);
+  border-radius: 6px;
+  background: var(--color-surface);
+  color: var(--color-text-primary);
+  cursor: pointer;
+}
+.cocoder-tree-empty-add:hover { background: var(--color-bg-tertiary); }
+
+/* ── 添加文件夹弹窗 ──
+   对齐项目原生弹窗（参考 .allowlist-modal 与 FlowDoc dialog）的黑白风格：
+   12px 圆角、20px 内边距、0 16px 48px 大阴影、浅灰输入、实心黑主按钮。
+   本弹窗 portal 到 document.body、不在 .ftc-root 里 —— 故一律用 :root 上定义、跨主题的
+   Desktop 级变量（--color-bg / --color-text / --color-border 系，见 app.css:27 + theme-desktop.css），
+   而非 .ftc-root-only 的 --color-surface/--color-text-primary（在 body 处取不到）；每个 var() 仍带
+   浅色 fallback 兜底老引擎。 */
+.cocoder-add-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.4);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  box-sizing: border-box;
+  /* 高于 cowriter/coplanner 分栏 shell 与其挑选弹窗（10040/10050）、其它模态（10055/10060）
+     及工具卡右键菜单（100050）——本弹窗 portal 到 body，须做最顶层，否则被这些浮层盖住。 */
+  z-index: 100060;
+}
+.cocoder-add-modal {
+  width: 100%;
+  max-width: 440px;
+  box-sizing: border-box;
+  background: var(--color-bg, #ffffff);
+  border: 1px solid var(--color-border, #e5e5e5);
+  border-radius: 12px;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.24);
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+}
+.cocoder-add-header { display: flex; align-items: center; gap: 8px; margin-bottom: 2px; }
+.cocoder-add-title { flex: 1; font-size: 16px; font-weight: 600; color: var(--color-text-strong, var(--color-text, #171717)); }
+.cocoder-add-close {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-muted, #6b7280);
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+.cocoder-add-close:hover { background: var(--color-bg-muted, #f3f4f6); color: var(--color-text-strong, #171717); }
+.cocoder-add-label { display: block; margin: 12px 0 5px; font-size: 12px; color: var(--color-text-subtle, #6b7280); }
+.cocoder-add-select,
+.cocoder-add-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 9px 11px;
+  border: 1px solid var(--color-border-strong, #d4d4d4);
+  border-radius: 8px;
+  background: var(--color-bg-muted, #f9fafb);
+  color: var(--color-text, #111111);
+  font-size: 13px;
+  outline: none;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.cocoder-add-select:hover,
+.cocoder-add-input:hover { border-color: var(--color-text-subtle, #b3b3b3); }
+.cocoder-add-select:focus,
+.cocoder-add-input:focus {
+  border-color: var(--color-text-subtle, #737373);
+  background: var(--color-bg, #ffffff);
+}
+.cocoder-add-input { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+.cocoder-add-pathwrap { position: relative; display: flex; align-items: center; }
+.cocoder-add-pathwrap .cocoder-add-input { padding-right: 30px; }
+.cocoder-add-pathwrap .cocoder-add-spin { position: absolute; right: 10px; }
+.cocoder-add-spin { animation: cocoder-spin 0.9s linear infinite; color: var(--color-text-subtle, #9ca3af); }
+@keyframes cocoder-spin { to { transform: rotate(360deg); } }
+.cocoder-add-error { margin-top: 6px; font-size: 12px; color: var(--color-danger, #b91c1c); }
+.cocoder-add-candidates {
+  margin-top: 6px;
+  max-height: 210px;
+  overflow-y: auto;
+  border: 1px solid var(--color-border, #e5e5e5);
+  border-radius: 8px;
+  padding: 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.cocoder-add-candidate {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-body, #374151);
+  font-size: 13px;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 0.12s ease;
+}
+.cocoder-add-candidate:hover { background: var(--color-bg-muted, #f3f4f6); }
+.cocoder-add-candidate svg { flex-shrink: 0; color: var(--color-text-subtle, #6b7280); }
+.cocoder-add-candidate-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cocoder-add-actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 20px; }
+.cocoder-add-cancel,
+.cocoder-add-confirm {
+  padding: 8px 16px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+/* 次按钮：白底浅灰描边，hover 转浅灰 —— 与桌面端中性按钮一致 */
+.cocoder-add-cancel {
+  background: var(--color-bg, #ffffff);
+  border-color: var(--color-border-strong, #d4d4d4);
+  color: var(--color-text-body, #333333);
+}
+.cocoder-add-cancel:hover { background: var(--color-bg-muted, #f3f4f6); }
+/* 主按钮：实心黑（对齐 .allowlist-modal-primary 的桌面主操作风格）。
+   刻意用字面黑而非变量——项目无"实心深色 CTA"的主题令牌，且此黑白 CTA 即品牌色，
+   与 app.css 里 .allowlist-modal-primary(#171717→#000) 保持一致。 */
+.cocoder-add-confirm {
+  background: #171717;
+  border-color: #171717;
+  color: #ffffff;
+}
+.cocoder-add-confirm:hover:not(:disabled) { background: #000000; border-color: #000000; }
+.cocoder-add-confirm:disabled { opacity: 0.45; cursor: not-allowed; }
+
+/* ── 文件查看器 ── */
+.cocoder-view { display: flex; flex-direction: column; min-height: 0; height: 100%; }
+.cocoder-view--empty {
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: var(--color-text-tertiary);
+}
+.cocoder-view-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--color-border-light);
+  flex-shrink: 0;
+}
+.cocoder-view-header svg { flex-shrink: 0; color: var(--color-text-secondary); }
+.cocoder-view-name { font-weight: 600; font-size: 13px; color: var(--color-text-primary); }
+.cocoder-view-path {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--color-text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+}
+.cocoder-view-trunc {
+  flex-shrink: 0;
+  font-size: 10px;
+  color: var(--color-warning, #c2410c);
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  padding: 0 4px;
+}
+.cocoder-view-reload { border: none; background: transparent; color: var(--color-text-secondary); cursor: pointer; flex-shrink: 0; }
+.cocoder-view-body { flex: 1; min-height: 0; overflow: auto; }
+.cocoder-view-hint { padding: 16px; color: var(--color-text-tertiary); display: flex; align-items: center; gap: 8px; }
+.cocoder-view-hint--error { color: var(--color-warning, #c2410c); }
+.cocoder-view-pre {
+  margin: 0;
+  padding: 8px 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.cocoder-view-line { display: flex; white-space: pre; }
+.cocoder-view-lineno {
+  flex-shrink: 0;
+  width: 44px;
+  padding-right: 12px;
+  text-align: right;
+  color: var(--color-text-tertiary);
+  user-select: none;
+}
+.cocoder-view-linetext { flex: 1; color: var(--color-text-primary); }
