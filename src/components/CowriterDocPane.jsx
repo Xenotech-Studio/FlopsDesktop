@@ -20,6 +20,12 @@ import { normalizeSubdocRefs } from '../utils/subdocsMeta.js';
 /** FlowDoc 网页访问域（与 FlopsWeb VITE_FLOWDOC_WEB_ORIGIN 默认值一致），用于 tab 右键菜单外链 */
 const FLOWDOC_WEB_ORIGIN = 'https://doc.xenotech.studio';
 
+/**
+ * 论文图片全屏预览顶部避让偏移（px）：让开 macOS hiddenInset 标题栏可拖区（红绿灯）。
+ * 与 app.css 中 .window-macos-drag-strip 的 28px 高度对齐。Web 端不需要，保持默认 0。
+ */
+const PAPER_IMAGE_PREVIEW_TOP_OFFSET = 28;
+
 const PROMOTE_SUBDOC_CONFIRM_MSG =
   '将把此内嵌文档移入侧栏文档树，与当前宿主文档同级，并紧挨在宿主之后。该操作目前不可恢复（无法自动变回内嵌关系）。确定继续吗？';
 
@@ -851,6 +857,7 @@ function CowriterConnectedDocSession({
           getAuthHeaders={getAuthHeaders}
           serverBaseUrl={serverBaseUrl}
           viewModeTogglePlacement="bottom"
+          imagePreviewTopOffset={PAPER_IMAGE_PREVIEW_TOP_OFFSET}
         />
       );
     }
@@ -928,6 +935,7 @@ function CowriterConnectedDocSession({
             flowdocGuestRead={false}
             flowdocSubdocMenuOpenId={subdocTabMenuOpenId}
             flowdocSetSubdocMenuId={setSubdocTabMenuOpenId}
+            imagePreviewTopOffset={PAPER_IMAGE_PREVIEW_TOP_OFFSET}
           />
         </div>
       );
