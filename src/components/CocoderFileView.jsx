@@ -8,11 +8,11 @@ function splitPathSegments(p) {
 }
 
 /** 固定行高（px）：绝对定位每行 top = 行号 × 本值，必须与 CSS .cocoder-view-line 的 height 一致。 */
-const LINE_HEIGHT = 20;
+const LINE_HEIGHT = 18;
 /** 可视区上下各多渲染的缓冲行数，防快速滚动露白。 */
 const OVERSCAN = 5;
 /** 内容区上下留白（px），计入总高与每行 top 偏移。 */
-const PAD_Y = 8;
+const PAD_Y = 0;
 
 /**
  * Cocoder 中间内容区：读取并展示打开文件的内容（只读，等宽 + 行号）。

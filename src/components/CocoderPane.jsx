@@ -4,6 +4,7 @@ import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import CocoderFileTree from "./CocoderFileTree.jsx";
 import CocoderFileView from "./CocoderFileView.jsx";
 import { cocoderListDir } from "../lib/cocoderFs.js";
+import { CocoderFileIcon } from "../lib/cocoderFileIcon.js";
 import "../cocoder-desktop.css";
 
 const COCODER_TREE_PANEL_ID = "cocoder-catalog-tree-panel";
@@ -11,7 +12,7 @@ const COCODER_TREE_PANEL_ID = "cocoder-catalog-tree-panel";
 /** 已打开文件 tab（复用 cowriter/coplanner 同款 .cowriter-doc-tab-segment 视觉）：点切换、× 关闭。 */
 function CocoderFileTab({ file, isActive, onSelect, onClose }) {
   return (
-    <div className={`cowriter-doc-tab-segment${isActive ? " cowriter-doc-tab-segment--active" : ""}`} role="none">
+    <div className={`cowriter-doc-tab-segment cocoder-file-tab${isActive ? " cowriter-doc-tab-segment--active" : ""}`} role="none">
       <button
         type="button"
         className="cowriter-doc-tab-segment-main"
@@ -20,6 +21,7 @@ function CocoderFileTab({ file, isActive, onSelect, onClose }) {
         onClick={() => onSelect(file.key)}
         title={file.path}
       >
+        <CocoderFileIcon name={file.name} size={14} className="cocoder-file-tab-icon" />
         <span className="cowriter-doc-tab-segment-label">{file.name}</span>
       </button>
       <button

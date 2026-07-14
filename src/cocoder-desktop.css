@@ -64,7 +64,7 @@
 }
 .cocoder-tree-row:hover { background: var(--color-bg-tertiary); }
 .cocoder-tree-row--active { background: var(--color-info-light); }
-.cocoder-tree-row svg { flex-shrink: 0; color: var(--color-text-secondary); }
+.cocoder-tree-row svg { flex-shrink: 0; color: var(--color-text-secondary); opacity: 0.4; }
 .cocoder-tree-name {
   min-width: 0;
   overflow: hidden;
@@ -392,6 +392,27 @@
 .cocoder-add-confirm:hover:not(:disabled) { background: #000000; border-color: #000000; }
 .cocoder-add-confirm:disabled { opacity: 0.45; cursor: not-allowed; }
 
+/* ── 文件 tab 图标：主按钮改 flex 行，图标 + 文件名（图标不缩、文件名省略）。仅作用于 cocoder 文件 tab ── */
+.cocoder-file-tab .cowriter-doc-tab-segment-main {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 5px;
+  padding-left: 8px;
+  line-height: 1;
+  /* 非激活 tab 降到 500，激活 tab 保留 600 作唯一强调点（层级：非激活轻＜树/正文＜激活重）。
+     作用域仅 .cocoder-file-tab，不影响 cowriter/coplanner 的 tab。 */
+  font-weight: 500;
+}
+/* 激活 tab 恢复 600——上面的 .cocoder-file-tab .main(0,2,0) 会盖过 cowriter 基类的 600，故显式夺回 */
+.cocoder-file-tab.cowriter-doc-tab-segment--active .cowriter-doc-tab-segment-main {
+  font-weight: 600;
+}
+.cocoder-file-tab .cowriter-doc-tab-segment-label { min-width: 0; margin-top: -0.5px; }
+.cocoder-file-tab-icon { flex-shrink: 0; opacity: 0.55; margin-top: -0.5px; }
+/* seti 单色文件字形（内联 <svg>，fill:currentColor）：文件树行 + 文件 tab 共用，不缩、跟随文字色 */
+.cocoder-file-icon { flex-shrink: 0; display: block; }
+
 /* ── 文件查看器 ── */
 .cocoder-view { display: flex; flex-direction: column; min-height: 0; height: 100%; }
 .cocoder-view--empty {
@@ -418,6 +439,7 @@
   flex: 1;
   min-width: 0;
   display: flex;
+  font-size: 11.5px;
   align-items: center;
   gap: 2px;
   overflow-x: auto;
@@ -428,14 +450,14 @@
   line-height: 1.4;
 }
 .cocoder-view-breadcrumb::-webkit-scrollbar { display: none; }
-.cocoder-view-crumb { flex-shrink: 0; color: var(--color-text-tertiary); opacity: 0.6; }
+.cocoder-view-crumb { flex-shrink: 0; color: var(--color-text-tertiary); opacity: 0.45; }
 /* 首段执行端：屏幕图标 + 设备名，比目录段稍显（次要色），图标与文字小间距 */
 .cocoder-view-crumb--device {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  color: var(--color-text-secondary);
-  opacity: 0.65;
+  color: var(--color-text-tertiary);
+  opacity: 0.45;
   max-width: 160px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -459,6 +481,8 @@
 }
 .cocoder-view-reload:hover { background: var(--color-bg-muted, #f3f4f6); color: var(--color-text-primary); }
 .cocoder-view-body { flex: 1; min-height: 0; overflow: auto; }
+
+.left-pane-cocoder .cowriter-doc-tab-segment-main { text-align: left; font-weight: 400; }
 
 /* 滚动条：与 cowriter 文档区（.cowriter-rich-editor-wrap / .cowriter-doc-md-wrap）逐条一致——
    轨道常透明、滑块仅在悬停/焦点在滚动区内才显示；scrollbar-color（标准）驱动细条外观，
@@ -521,14 +545,17 @@ html[data-theme="dark"] .cocoder-view-body:focus-within::-webkit-scrollbar-thumb
   width: 100%;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 12px;
+  /* 等宽笔画天生比 sans UI 更重；抗锯齿平滑瘦一档，让代码正文视觉重量与树/tab 齐平 */
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }
 .cocoder-view-line {
   position: absolute;
   left: 0;
-  height: 20px; /* 必须与 JS 里 LINE_HEIGHT 一致 */
+  height: 18px; /* 必须与 JS 里 LINE_HEIGHT 一致 */
   display: flex;
   align-items: center;
-  font-size: 12px;
+  font-size: 11.5px;
 }
 .cocoder-view-lineno {
   flex-shrink: 0;
@@ -541,7 +568,7 @@ html[data-theme="dark"] .cocoder-view-body:focus-within::-webkit-scrollbar-thumb
   user-select: none;
   font-variant-numeric: tabular-nums;
 }
-.cocoder-view-linetext { white-space: pre; font-size: 12px; color: var(--color-text-primary); }
+.cocoder-view-linetext { white-space: pre; font-size: 11.5px; color: var(--color-text-body, var(--color-text-primary)); }
 
 /* ── 截断底部提示：醒目的警示条（暗色随 --color-warning 变量适配）── */
 .cocoder-view-truncated {
