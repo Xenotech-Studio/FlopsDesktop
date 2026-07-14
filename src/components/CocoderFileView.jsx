@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { FileText, Loader2, RefreshCw, AlertTriangle, ChevronRight, Monitor, Circle, Check, X } from "lucide-react";
+import { FileText, Loader2, RefreshCw, AlertTriangle, ChevronRight, Monitor, Circle, Check, X, WrapText, AlignLeft } from "lucide-react";
 import { EditorState, Compartment } from "@codemirror/state";
 import {
   EditorView,
@@ -20,6 +20,7 @@ import { json as jsonLang } from "@codemirror/lang-json";
 import { html as htmlLang } from "@codemirror/lang-html";
 import { markdown as markdownLang } from "@codemirror/lang-markdown";
 import { cocoderReadFile, cocoderWriteFile, cocoderProbeFile, pathBasename } from "../lib/cocoderFs.js";
+import { UsageHoverTooltip } from "../flops-chat-ui";
 
 /** 把绝对路径拆成 breadcrumb 段（按 / 或 \ 切分、去空段）。末段为文件名。 */
 function splitPathSegments(p) {
@@ -105,9 +106,15 @@ const cmBaseTheme = EditorView.theme({
  * 大文件（> 512KB 或被后端截断）自动退回只读虚拟滚动视图，避免保存时截断毁文件。
  * @param {object} props { session, file:{ deviceId, path } | null, deviceName, workspaceRoot }
  */
-export default function CocoderFileView({ session, file, deviceName = "", workspaceRoot = "" }) {
+export default function CocoderFileView({ session, file, deviceName = "", workspaceRoot = "", executorSupportsStat = null }) {
   const [state, setState] = useState({ status: "idle" }); // idle|loading|ok|error
   const [dark, setDark] = useState(isDarkTheme);
+  const [wordWrap, setWordWrap] = useState(() => {
+    const v = window.localSettings?.get?.("cocoder.wordWrap", false);
+    return v === null || v === undefined ? false : !!v;
+  });
+  const wrapRef = useRef(wordWrap);
+  wrapRef.current = wordWrap;
   const [saveStatus, setSaveStatus] = useState("idle"); // idle|dirty|saving|saved|error
   const [extChanged, setExtChanged] = useState(false); // 外部已改动且本地有未保存改动
 
@@ -117,8 +124,10 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
   const hostRef = useRef(null);
   const langCompRef = useRef(null);
   const themeCompRef = useRef(null);
+  const wrapCompRef = useRef(null);
   if (!langCompRef.current) langCompRef.current = new Compartment();
   if (!themeCompRef.current) themeCompRef.current = new Compartment();
+  if (!wrapCompRef.current) wrapCompRef.current = new Compartment();
   const applyingRemoteRef = useRef(false); // 程序化换文时置真：updateListener 借此忽略「非用户」变更
   const saveTimerRef = useRef(0);
   const savedFadeRef = useRef(0);
@@ -270,6 +279,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
         syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
         langCompRef.current.of(languageExtFor(fileName) || []),
         themeCompRef.current.of(dark ? oneDark : []),
+        wrapCompRef.current.of(wrapRef.current ? [EditorView.lineWrapping] : []),
         keymap.of([
           { key: "Mod-s", preventDefault: true, run: () => (handlersRef.current.saveNow?.(), true) },
           indentWithTab,
@@ -325,6 +335,9 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
   useEffect(() => {
     if (viewRef.current) viewRef.current.dispatch({ effects: themeCompRef.current.reconfigure(dark ? oneDark : []) });
   }, [dark]);
+  useEffect(() => {
+    if (viewRef.current) viewRef.current.dispatch({ effects: wrapCompRef.current.reconfigure(wordWrap ? [EditorView.lineWrapping] : []) });
+  }, [wordWrap]);
 
   // 卸载：销毁视图 + 清定时器。
   useEffect(
@@ -503,10 +516,37 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
           );
         })()}
 
-        <SaveIndicator status={saveStatus} readonly={mode === "readonly"} onRetry={doSave} />
-        <button type="button" className="cocoder-view-reload" title="重新读取" aria-label="重新读取" onClick={load}>
-          <RefreshCw size={13} aria-hidden />
-        </button>
+        <span className="cocoder-view-toolbar">
+          <UsageHoverTooltip
+            content={wordWrap ? "自动换行中，点击关闭" : "已关闭自动换行，点击开启"}
+            placement="above"
+            align="end"
+            showDelayMs={120}
+          >
+            <button type="button" className="cocoder-view-reload" aria-label="切换自动换行" onClick={() => setWordWrap((w) => { const n = !w; try { window.localSettings?.set?.("cocoder.wordWrap", n); } catch {} return n; })}>
+              {wordWrap ? <WrapText size={13} aria-hidden /> : <AlignLeft size={13} aria-hidden />}
+            </button>
+          </UsageHoverTooltip>
+
+          <SaveIndicator status={saveStatus} readonly={mode === "readonly"} onRetry={doSave} />
+          {/* 支持 stat（新版执行端，0.5s 自动同步）→ 按钮 invis 占位防抖动；不支持（4s 轮询）→ 显示+提示；探测中(null)→ 显示不带提示 */}
+          {executorSupportsStat === true ? null : executorSupportsStat === false ? (
+            <UsageHoverTooltip
+              content="每 4 秒自动检查更新，点击可立即手动刷新。升级执行端到最新版即可开启 0.5 秒自动文件同步。"
+              placement="above"
+              align="end"
+              showDelayMs={120}
+            >
+              <button type="button" className="cocoder-view-reload" aria-label="重新读取" onClick={load}>
+                <RefreshCw size={13} aria-hidden />
+              </button>
+            </UsageHoverTooltip>
+          ) : (
+            <button type="button" className="cocoder-view-reload" title="重新读取" aria-label="重新读取" onClick={load}>
+              <RefreshCw size={13} aria-hidden />
+            </button>
+          )}
+        </span>
       </div>
 
       {extChanged ? (

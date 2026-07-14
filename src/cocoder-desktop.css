@@ -476,10 +476,13 @@
   border: none;
   border-radius: 4px;
   background: transparent;
-  color: var(--color-text-tertiary);
+  color: var(--color-text-body);
+  opacity: 0.45;
   cursor: pointer;
 }
-.cocoder-view-reload:hover { background: var(--color-bg-muted, #f3f4f6); color: var(--color-text-primary); }
+.cocoder-view-reload:hover { background: var(--color-bg-muted, #f3f4f6); opacity: 0.7; color: var(--color-text-primary); }
+.cocoder-view-reload--invis { visibility: hidden; pointer-events: none; }
+.cocoder-view-toolbar { display: flex; align-items: center; gap: 2px; }
 .cocoder-view-body { flex: 1; min-height: 0; overflow: auto; }
 
 .left-pane-cocoder .cowriter-doc-tab-segment-main { text-align: left; font-weight: 400; }

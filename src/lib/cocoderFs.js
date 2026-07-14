@@ -230,7 +230,7 @@ function cheapHash(s) {
   return h >>> 0;
 }
 
-/** 在线执行端列表。返回 [{ deviceId, name, online }]（在线在前）。 */
+/** 在线执行端列表。返回 [{ deviceId, name, online, capabilities }]（在线在前）。 */
 export async function cocoderListDevices({ session, signal }) {
   const url = `${baseUrl(session)}/api/local_executor/devices`;
   const res = await fetch(url, { headers: authHeaders(session), signal });
@@ -247,6 +247,57 @@ export async function cocoderListDevices({ session, signal }) {
       deviceId: String(d?.device_id || "").trim(),
       name: String(d?.device_name || d?.name || d?.hostname || "").trim() || String(d?.device_id || ""),
       online: Boolean(d?.online),
+      // 注：capabilities 只上报能力大类（executor.files.read 等），不区分 core 版本；
+      // local_stat_file 复用 executor.files.read，旧 core 也声明它 → 判断 stat 支持得靠 cocoderProbeStat 实探。
+      capabilities: Array.isArray(d?.capabilities) ? d.capabilities : [],
     }))
     .filter((d) => d.deviceId);
+}
+
+// deviceId → boolean（是否支持 local_stat_file）。一次探明后缓存，避免每次开文件都重探。
+const statSupportCache = new Map();
+
+/**
+ * 探测某执行端是否支持 local_stat_file（= 是否新版 core）。对工作区根做一次 stat：
+ *   - 成功 / 「不是文件」「文件不存在」等工具级报错 → 工具存在 → 支持；
+ *   - 「Unknown local tool」「not testable」→ 工具未部署 → 不支持；
+ *   - 网络/离线/abort 等非工具级错误 → 判为支持但**不缓存**，下次再探。
+ * 返回 { ok:boolean, error?, cached? }。
+ */
+export async function cocoderProbeStat({ session, deviceId, signal }) {
+  const key = String(deviceId || "");
+  if (!key) return { ok: false };
+  if (statSupportCache.has(key)) return { ok: statSupportCache.get(key), cached: true };
+  try {
+    const resp = await callTool(session, "local_stat_file", { device_id: deviceId, path: "" }, { signal });
+    // callTool 只对非 200 抛异常；执行端返回 {"success":false,"error":"Unknown local tool:..."}
+    // 时仍是 HTTP 200 → 必须检查 resp.success，否则旧执行端会被误判为支持。
+    const errMsg = (resp && !resp.success && (resp.error || resp.detail)) ? String(resp.error || resp.detail) : "";
+    if (errMsg && /unknown local tool|not testable/i.test(errMsg)) {
+      statSupportCache.set(key, false);
+      return { ok: false, error: errMsg };
+    }
+    if (errMsg && /not a file|does not exist|is required|failed to stat/i.test(errMsg)) {
+      statSupportCache.set(key, true); // 工具跑到了校验分支 → 存在
+      return { ok: true, error: errMsg };
+    }
+    if (errMsg) {
+      // 其他工具级错误：暂不缓存，下次再探
+      return { ok: true, error: errMsg };
+    }
+    statSupportCache.set(key, true);
+    return { ok: true };
+  } catch (e) {
+    const msg = String(e?.message || e);
+    if (/unknown local tool|not testable/i.test(msg)) {
+      statSupportCache.set(key, false);
+      return { ok: false, error: msg };
+    }
+    if (/not a file|does not exist|is required|failed to stat/i.test(msg)) {
+      statSupportCache.set(key, true);
+      return { ok: true, error: msg };
+    }
+    // 离线/网络/abort：不确定，判支持但不缓存，留待下次重探。
+    return { ok: true, error: msg };
+  }
 }

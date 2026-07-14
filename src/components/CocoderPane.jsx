@@ -3,7 +3,7 @@ import { X } from "lucide-react";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import CocoderFileTree from "./CocoderFileTree.jsx";
 import CocoderFileView from "./CocoderFileView.jsx";
-import { cocoderListDir } from "../lib/cocoderFs.js";
+import { cocoderListDir, cocoderProbeStat } from "../lib/cocoderFs.js";
 import { CocoderFileIcon } from "../lib/cocoderFileIcon.js";
 import "../cocoder-desktop.css";
 
@@ -68,6 +68,7 @@ export default function CocoderPane({
 }) {
   const [treeOpen, setTreeOpen] = useState(false);
   const [fetchedWsRoots, setFetchedWsRoots] = useState({}); // deviceId → wsRoot（中心 map 缺失时惰性补齐）
+  const [statSupportedMap, setStatSupportedMap] = useState({}); // deviceId → boolean（是否支持 local_stat_file）
   const showInlineTree = !hideModeSwitcher;
   const panelOpen = showInlineTree && treeOpen;
 
@@ -80,6 +81,29 @@ export default function CocoderPane({
   // 供 breadcrumb 省略工作区前缀。优先中心 map，其次本地惰性缓存。
   const activeDeviceId = activeFile?.deviceId || "";
   const workspaceRoot = deviceWorkspaceRoots[activeDeviceId] || fetchedWsRoots[activeDeviceId] || "";
+  // 当前执行端是否支持 local_stat_file：已探明 → boolean；未探明 → null（探测中，UI 走老行为不闪）。
+  const executorSupportsStat =
+    activeDeviceId && Object.prototype.hasOwnProperty.call(statSupportedMap, activeDeviceId)
+      ? statSupportedMap[activeDeviceId]
+      : null;
+
+  // 首次遇到某执行端时探一次 stat 支持性（cocoderProbeStat 内部有模块级缓存，重复调也便宜）。
+  useEffect(() => {
+    if (!session || !activeDeviceId) return undefined;
+    if (Object.prototype.hasOwnProperty.call(statSupportedMap, activeDeviceId)) return undefined;
+    let cancelled = false;
+    cocoderProbeStat({ session, deviceId: activeDeviceId })
+      .then(({ ok }) => {
+        if (cancelled) return;
+        setStatSupportedMap((m) =>
+          Object.prototype.hasOwnProperty.call(m, activeDeviceId) ? m : { ...m, [activeDeviceId]: Boolean(ok) },
+        );
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [session, activeDeviceId, statSupportedMap]);
 
   // 未知则惰性 list 空路径拿 baseAbs（= 该执行端工作区根），登记回中心 map + 本地缓存（刷新/旧根兜底）。
   useEffect(() => {
@@ -179,6 +203,7 @@ export default function CocoderPane({
           file={activeFile}
           deviceName={activeFile ? deviceLabels[activeFile.deviceId] || activeFile.deviceId : ""}
           workspaceRoot={workspaceRoot}
+          executorSupportsStat={executorSupportsStat}
         />
       </div>
     </aside>
