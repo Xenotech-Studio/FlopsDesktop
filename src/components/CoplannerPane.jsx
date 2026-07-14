@@ -98,6 +98,8 @@ export default function CoplannerPane({
   activeLayoutModes = undefined,
   /** Coplanner 聚焦请求 {requestId,taskId,projectId}：点任务工具卡标题时下发，透传给 ProjectGraphPanel。 */
   focusTaskRequest = null,
+  /** 聚焦结果回调 onFocusResult(taskId, success)：透传给 ProjectGraphPanel→FlowChart，供来源卡飘 toast。 */
+  onFocusResult = null,
 }) {
   const ids = useMemo(
     () => (Array.isArray(openProjectIds) ? openProjectIds.map((x) => String(x)) : []),
@@ -242,7 +244,7 @@ export default function CoplannerPane({
         // `activeTab === 'graph' ? <ProjectGraphPanel/> : null`。切回激活时按 activeId remount 从服务端重载。
         isActive ? (
           <div className="coplanner-graph-host" ref={graphHostRef}>
-            <ProjectGraphPanel key={activeId} projectId={activeId} userId={userId} unorganizedTopOffset={44} unorganizedLeftOffset={16} sidebarId="coplanner-task-inspector" uiSize="small" sidebarDefaultWidth={325} layout={graphLayout} focusTaskRequest={focusTaskRequest} />
+            <ProjectGraphPanel key={activeId} projectId={activeId} userId={userId} unorganizedTopOffset={44} unorganizedLeftOffset={16} sidebarId="coplanner-task-inspector" uiSize="small" sidebarDefaultWidth={325} layout={graphLayout} focusTaskRequest={focusTaskRequest} onFocusResult={onFocusResult} />
           </div>
         ) : null
       ) : (

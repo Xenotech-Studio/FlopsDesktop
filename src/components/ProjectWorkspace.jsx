@@ -236,7 +236,7 @@ function RemoteCollabPresenceBar({
 
 /* ───────────────────────── 沉浸式任务图 ───────────────────────── */
 
-export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0, unorganizedLeftOffset = 0, sidebarId = "project-task-inspector", uiSize, sidebarDefaultWidth, layout = 'sidebar', focusTaskRequest = null }) {
+export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0, unorganizedLeftOffset = 0, sidebarId = "project-task-inspector", uiSize, sidebarDefaultWidth, layout = 'sidebar', focusTaskRequest = null, onFocusResult = null }) {
     /** WS 消息按 origin 滤自己（即便 MVP 未接 WS，也按 Web 同构保留 origin 身份） */
     const localOriginRef = useRef({
         userId: userId || null,
@@ -447,6 +447,7 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
                             externalSelection={selectedTask ? selectedTask.id : null}
                             centerAfterLoad={centerAfterLoad}
                             setCenterAfterLoad={setCenterAfterLoad}
+                            onFocusResult={onFocusResult}
                             projectViewMode="flowchart"
                             projects={projects}
                             reloadProjectTasks={reloadProjectTasks}

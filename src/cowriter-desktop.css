@@ -387,6 +387,41 @@
   margin-left: 0;
 }
 
+/* 聚焦失败提示 toast：任务卡点标题聚焦已删/被过滤任务时，coplanner 区底部居中飘出黑底白字圆角标签，
+   ~2s 后由 JS 卸载。绝对定位于 pane-shell（position:relative）底部；不拦截交互。 */
+.coplanner-focus-toast {
+  position: absolute;
+  left: 50%;
+  bottom: 20px;
+  transform: translateX(-50%);
+  z-index: 30;
+  max-width: calc(100% - 32px);
+  padding: 8px 14px;
+  border-radius: 10px;
+  background: rgba(20, 20, 24, 0.92);
+  color: #fff;
+  font-size: 13px;
+  line-height: 1.4;
+  font-weight: 400;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.3);
+  pointer-events: none;
+  animation: coplanner-focus-toast-in 0.18s ease-out both;
+}
+
+@keyframes coplanner-focus-toast-in {
+  from {
+    opacity: 0;
+    transform: translateX(-50%) translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+}
+
 /* 与 cowriterEditorChromePreset.js / cowriterLayoutStorage 上限一致 */
 .chat-body--cowriter .cowriter-doc-pane-shell[data-cowriter-chrome-text-preset="compact"] {
   max-width: min(74vw, 880px);

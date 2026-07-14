@@ -1091,10 +1091,38 @@ function ChatConversationPanel({
    *  requestId 单调自增，供 CoplannerPane→ProjectGraphPanel 去重（同一任务可重复点）。 */
   const [coplannerFocusTask, setCoplannerFocusTask] = useState(null);
   const coplannerFocusTaskSeqRef = useRef(0);
+  /** 聚焦结果 promise 登记表：taskId → { resolve, timer }。FlowChart 经 onFocusResult 回报命中/放弃，
+   *  据此 resolve onFocusCoplannerTask 返回的 promise。失败提示由本组件在 coplanner 区底部飘 toast，
+   *  卡片无需关心（仍 resolve 真实值，仅作 fire-and-forget 语义完整）。 */
+  const coplannerFocusResolversRef = useRef(new Map());
+  /** coplanner 区底部聚焦失败 toast（黑底白字，2s 自动消失） */
+  const [coplannerFocusToast, setCoplannerFocusToast] = useState(null); // string | null
+  const coplannerFocusToastTimerRef = useRef(null);
+  useEffect(
+    () => () => {
+      if (coplannerFocusToastTimerRef.current) clearTimeout(coplannerFocusToastTimerRef.current);
+    },
+    [],
+  );
+  const handleCoplannerFocusResult = useCallback((taskId, success) => {
+    const key = taskId != null ? String(taskId).trim() : "";
+    // 聚焦失败（任务已删/被过滤）：coplanner 区底部飘 toast 提示，2s 自动消失。
+    if (!success) {
+      const shortId = key.length > 8 ? key.slice(0, 8) : key;
+      setCoplannerFocusToast(`任务 ${shortId} 不存在或已被删除，无法聚焦`);
+      if (coplannerFocusToastTimerRef.current) clearTimeout(coplannerFocusToastTimerRef.current);
+      coplannerFocusToastTimerRef.current = setTimeout(() => setCoplannerFocusToast(null), 2000);
+    }
+    const entry = coplannerFocusResolversRef.current.get(key);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    coplannerFocusResolversRef.current.delete(key);
+    entry.resolve(!!success);
+  }, []);
   const onFocusCoplannerTask = useCallback(
     (taskId, projectId) => {
       const tid = taskId != null ? String(taskId).trim() : "";
-      if (!tid) return;
+      if (!tid) return Promise.resolve(true); // 无 id 不算失败，别误弹 toast
       const pid = projectId != null ? String(projectId).trim() : "";
       setChatLayoutMode("coplanner");
       if (pid) openCoplannerProject(pid);
@@ -1103,6 +1131,18 @@ function ChatConversationPanel({
         requestId: coplannerFocusTaskSeqRef.current,
         taskId: tid,
         projectId: pid || null,
+      });
+      // 返回 promise：命中→true、放弃→false。同 tid 若有旧登记先按“未知”了结（true，不误弹）。
+      return new Promise((resolve) => {
+        const map = coplannerFocusResolversRef.current;
+        const prev = map.get(tid);
+        if (prev) { clearTimeout(prev.timer); prev.resolve(true); }
+        // 超时兜底：FlowChart 一直没回报（如中途切走）→ 按“未知”了结，不弹 toast，避免误报。
+        const timer = setTimeout(() => {
+          if (map.get(tid)?.resolve === resolve) map.delete(tid);
+          resolve(true);
+        }, 12000);
+        map.set(tid, { resolve, timer });
       });
     },
     [openCoplannerProject],
@@ -5537,7 +5577,13 @@ function ChatConversationPanel({
             hideModeSwitcher={cowriterWideTreeActive}
             activeLayoutModes={activeLeftPaneModes}
             focusTaskRequest={coplannerFocusTask}
+            onFocusResult={handleCoplannerFocusResult}
           />
+          {coplannerFocusToast ? (
+            <div className="coplanner-focus-toast" role="status">
+              {coplannerFocusToast}
+            </div>
+          ) : null}
           <div
             className="cowriter-doc-pane-resize-handle"
             onMouseDown={onCowriterPaneResizeStart}
