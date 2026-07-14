@@ -131,7 +131,7 @@ export async function cocoderListDir({ session, deviceId, path, signal }) {
   return { baseAbs, entries };
 }
 
-/** 读文件文本。返回 { content, truncated }。 */
+/** 读文件文本。返回 { content, truncated, totalBytes, totalLines }。 */
 export async function cocoderReadFile({ session, deviceId, path, offset, limit, signal }) {
   const args = { device_id: deviceId, path };
   if (Number.isFinite(offset)) args.offset = offset;
@@ -144,7 +144,90 @@ export async function cocoderReadFile({ session, deviceId, path, offset, limit, 
       : typeof data.text === "string"
         ? data.text
         : "";
-  return { content, truncated: Boolean(data.truncated) };
+  return {
+    content,
+    truncated: Boolean(data.truncated),
+    totalBytes: Number.isFinite(data.total_bytes) ? data.total_bytes : null,
+    totalLines: Number.isFinite(data.total_lines) ? data.total_lines : null,
+  };
+}
+
+/**
+ * 写文件文本。走 local_write_file 直连通道（整文件覆盖写）。返回 { ok }。
+ * @param {object} p { session, deviceId, path, content, signal }
+ */
+export async function cocoderWriteFile({ session, deviceId, path, content, signal }) {
+  const data = await callTool(
+    session,
+    "local_write_file",
+    { device_id: deviceId, path, content: String(content ?? "") },
+    { signal },
+  );
+  if (data && (data.success === false || data.ok === false)) {
+    throw new Error(data.error || "write failed");
+  }
+  return { ok: true };
+}
+
+// local_stat_file 一旦被判定为「未部署」，后续直接走 read fallback，不再每次都白试一遍 stat。
+let statToolUnavailable = false;
+
+/**
+ * 廉价探测文件是否被外部改动：优先走 local_stat_file（只 stat + 前 512 字节 crc32，不传内容），
+ * 工具未注册时 fallback 到 local_read_file 读头部若干行。签名与返回形状不变：
+ * 返回 { totalBytes, totalLines, headHash }（stat 分支把 mtime 折进 headHash，line 数不可得置 null）。
+ * @param {object} p { session, deviceId, path, headLines, signal }
+ */
+export async function cocoderProbeFile({ session, deviceId, path, headLines = 48, signal }) {
+  if (!statToolUnavailable) {
+    try {
+      const data = await callTool(session, "local_stat_file", { device_id: deviceId, path }, { signal });
+      if (data && data.success === false) throw new Error(data.error || "stat failed");
+      return {
+        totalBytes: Number.isFinite(data.size_bytes) ? data.size_bytes : null,
+        totalLines: null,
+        // head_hash 叠 mtime：内容头变 / 文件被重写（mtime 跳）都会让 headHash 变，覆盖面比纯 size 更广。
+        headHash: `${data.head_hash ?? ""}:${data.mtime ?? ""}`,
+      };
+    } catch (e) {
+      const msg = String(e?.message || e);
+      if (/not testable|unknown local tool|local_stat_file|not found/i.test(msg)) {
+        statToolUnavailable = true; // 工具未部署：切到 read fallback，之后不再试 stat
+      } else {
+        throw e; // 真实错误（文件不存在 / 执行端离线 / abort）照常抛，交调用方兜底
+      }
+    }
+  }
+  // fallback：老的 read-based probe（offset/limit 是行语义；total_bytes 反映真实全长）。
+  const data = await callTool(
+    session,
+    "local_read_file",
+    { device_id: deviceId, path, offset: 1, limit: headLines },
+    { signal },
+  );
+  if (data && data.success === false) throw new Error(data.error || "probe failed");
+  const head =
+    typeof data.content === "string"
+      ? data.content
+      : typeof data.text === "string"
+        ? data.text
+        : "";
+  return {
+    totalBytes: Number.isFinite(data.total_bytes) ? data.total_bytes : null,
+    totalLines: Number.isFinite(data.total_lines) ? data.total_lines : null,
+    headHash: cheapHash(head),
+  };
+}
+
+/** 轻量 32-bit 字符串哈希（FNV-1a 变体）；仅用于「内容是否变了」的启发式比对，非加密。 */
+function cheapHash(s) {
+  let h = 0x811c9dc5;
+  const str = String(s || "");
+  for (let i = 0; i < str.length; i += 1) {
+    h ^= str.charCodeAt(i);
+    h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;
+  }
+  return h >>> 0;
 }
 
 /** 在线执行端列表。返回 [{ deviceId, name, online }]（在线在前）。 */

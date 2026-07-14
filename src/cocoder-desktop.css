@@ -584,3 +584,95 @@ html[data-theme="dark"] .cocoder-view-body:focus-within::-webkit-scrollbar-thumb
   border-top: 1px solid color-mix(in srgb, var(--color-warning, #c2410c) 40%, transparent);
 }
 .cocoder-view-truncated svg { flex-shrink: 0; }
+
+/* ── CodeMirror 编辑器宿主：撑满 body，由 CodeMirror 自身 .cm-scroller 滚动 ── */
+.cocoder-view-body--editor { overflow: hidden; }
+.cocoder-cm-host { height: 100%; min-height: 0; }
+.cocoder-cm-host .cm-editor { height: 100%; }
+.cocoder-cm-host .cm-scroller { outline: none; }
+/* 滚动条：与 .cocoder-view-body 一致——轨道常透明、滑块仅在悬停/焦点在滚动区内才显示 */
+.cocoder-cm-host .cm-scroller {
+  scrollbar-width: auto;
+  scrollbar-color: transparent transparent;
+}
+.cocoder-cm-host:hover .cm-scroller,
+.cocoder-cm-host .cm-scroller:focus-within {
+  scrollbar-color: rgba(0, 0, 0, 0.22) transparent;
+}
+.cocoder-cm-host .cm-scroller::-webkit-scrollbar {
+  width: var(--chat-main-scrollbar-gutter, 12px);
+  height: var(--chat-main-scrollbar-gutter, 12px);
+}
+.cocoder-cm-host .cm-scroller::-webkit-scrollbar-track { background: transparent; border: none; }
+.cocoder-cm-host .cm-scroller::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 6px;
+  transition: background-color 0.2s ease;
+}
+.cocoder-cm-host:hover .cm-scroller::-webkit-scrollbar-thumb { background: rgba(0, 0, 0, 0.22); }
+.cocoder-cm-host .cm-scroller::-webkit-scrollbar-thumb:hover { background: rgba(0, 0, 0, 0.32); }
+html[data-theme="dark"] .cocoder-cm-host:hover .cm-scroller { scrollbar-color: rgba(255, 255, 255, 0.22) transparent; }
+html[data-theme="dark"] .cocoder-cm-host:hover .cm-scroller::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.22); }
+html[data-theme="dark"] .cocoder-cm-host .cm-scroller::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.34); }
+
+/* ── 保存状态指示器（breadcrumb 右侧，低调）── */
+.cocoder-save-indi {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  line-height: 1;
+  padding: 2px 6px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-text-tertiary);
+  white-space: nowrap;
+  user-select: none;
+}
+.cocoder-save-indi svg { flex-shrink: 0; }
+.cocoder-save-indi--dirty { color: var(--color-text-secondary, var(--color-text-tertiary)); }
+.cocoder-save-indi--saving { color: var(--color-text-tertiary); }
+.cocoder-save-indi--saved { color: var(--color-success, #16a34a); }
+.cocoder-save-indi--ro { color: var(--color-text-tertiary); opacity: 0.7; }
+button.cocoder-save-indi--error {
+  color: var(--color-warning, #c2410c);
+  cursor: pointer;
+}
+button.cocoder-save-indi--error:hover { background: color-mix(in srgb, var(--color-warning, #c2410c) 12%, transparent); }
+
+/* ── 外部改动横幅：本地有未保存改动且文件被外部改动时提示 ── */
+.cocoder-view-extbanner {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  font-size: 12px;
+  color: var(--color-warning, #c2410c);
+  background: color-mix(in srgb, var(--color-warning, #c2410c) 10%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--color-warning, #c2410c) 30%, transparent);
+}
+.cocoder-view-extbanner svg { flex-shrink: 0; }
+.cocoder-view-extbanner span { flex: 1; min-width: 0; }
+.cocoder-view-extbanner button {
+  flex-shrink: 0;
+  border: 1px solid color-mix(in srgb, var(--color-warning, #c2410c) 40%, transparent);
+  background: transparent;
+  color: var(--color-warning, #c2410c);
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.cocoder-view-extbanner button:hover { background: color-mix(in srgb, var(--color-warning, #c2410c) 15%, transparent); }
+
+/* ── CodeMirror 选中颜色：选中灰色、失焦略淡 ── */
+.cocoder-cm-host .cm-editor .cm-selectionBackground,
+.cocoder-cm-host .cm-editor.cm-focused .cm-selectionBackground {
+  background: rgba(128, 128, 128, 0.28) !important;
+}
+.cocoder-cm-host .cm-editor:not(.cm-focused) .cm-selectionBackground {
+  background: rgba(128, 128, 128, 0.14) !important;
+}

@@ -18,6 +18,7 @@ import socket
 import threading
 import time
 import zipfile
+import zlib
 import ssl
 import http.client
 from http.client import HTTPConnection, HTTPSConnection
@@ -3049,6 +3050,34 @@ class RuntimeService:
             "diff_truncated": diff_truncated,
         }
 
+    def stat_workspace_file(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """极轻的文件变更探测：只 stat + 读前 512 字节算 hash，不回传内容。
+        供前端（如 Cocoder 编辑器）高频轮询「文件是否被外部改动」，比整读 local_read_file 省得多。
+        返回 { ok, path, mtime, size_bytes, head_hash }。"""
+        path_input = str(payload.get("path") or payload.get("file_path") or "").strip()
+        if not path_input:
+            raise RuntimeErrorResponse(400, "path or file_path is required")
+        target_path = self._resolve_workspace_path(path_input)
+        if not target_path.exists():
+            raise RuntimeErrorResponse(404, "File does not exist")
+        if not target_path.is_file():
+            raise RuntimeErrorResponse(400, "Path is not a file")
+        try:
+            st = target_path.stat()
+            with open(target_path, "rb") as fh:
+                head = fh.read(512)
+        except Exception as exc:
+            raise RuntimeErrorResponse(500, f"Failed to stat file: {exc}") from exc
+        # crc32：确定性、跨进程稳定（不受 PYTHONHASHSEED 影响），足够做「变没变」的启发式比对。
+        head_hash = zlib.crc32(head) & 0xFFFFFFFF
+        return {
+            "ok": True,
+            "path": str(target_path),
+            "mtime": st.st_mtime,
+            "size_bytes": st.st_size,
+            "head_hash": head_hash,
+        }
+
     def read_workspace_text(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         path_input = str(payload.get("path") or payload.get("file_path") or "").strip()
         if not path_input:
@@ -4916,6 +4945,8 @@ class RuntimeService:
             return self.list_workspace_files(arguments)
         if tool_name == "local_read_file":
             return self.read_workspace_text(arguments)
+        if tool_name == "local_stat_file":
+            return self.stat_workspace_file(arguments)
         if tool_name == "local_write_file":
             return self.write_workspace_text(arguments)
         if tool_name == "local_edit_file":

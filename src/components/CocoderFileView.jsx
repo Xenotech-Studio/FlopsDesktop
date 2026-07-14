@@ -1,28 +1,158 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { FileText, Loader2, RefreshCw, AlertTriangle, ChevronRight, Monitor } from "lucide-react";
-import { cocoderReadFile, pathBasename } from "../lib/cocoderFs.js";
+import { FileText, Loader2, RefreshCw, AlertTriangle, ChevronRight, Monitor, Circle, Check, X } from "lucide-react";
+import { EditorState, Compartment } from "@codemirror/state";
+import {
+  EditorView,
+  keymap,
+  lineNumbers,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  highlightSpecialChars,
+  drawSelection,
+} from "@codemirror/view";
+import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
+import { syntaxHighlighting, defaultHighlightStyle, bracketMatching, indentOnInput } from "@codemirror/language";
+import { oneDark } from "@codemirror/theme-one-dark";
+import { javascript } from "@codemirror/lang-javascript";
+import { python } from "@codemirror/lang-python";
+import { css as cssLang } from "@codemirror/lang-css";
+import { json as jsonLang } from "@codemirror/lang-json";
+import { html as htmlLang } from "@codemirror/lang-html";
+import { markdown as markdownLang } from "@codemirror/lang-markdown";
+import { cocoderReadFile, cocoderWriteFile, cocoderProbeFile, pathBasename } from "../lib/cocoderFs.js";
 
 /** 把绝对路径拆成 breadcrumb 段（按 / 或 \ 切分、去空段）。末段为文件名。 */
 function splitPathSegments(p) {
   return String(p || "").split(/[/\\]+/).filter(Boolean);
 }
 
-/** 固定行高（px）：绝对定位每行 top = 行号 × 本值，必须与 CSS .cocoder-view-line 的 height 一致。 */
+/** 固定行高（px）：只读虚拟滚动每行 top = 行号 × 本值，必须与 CSS .cocoder-view-line 的 height 一致。 */
 const LINE_HEIGHT = 18;
-/** 可视区上下各多渲染的缓冲行数，防快速滚动露白。 */
 const OVERSCAN = 5;
-/** 内容区上下留白（px），计入总高与每行 top 偏移。 */
 const PAD_Y = 0;
 
+/** 超过此字节数（或被后端截断）的文件走只读虚拟滚动 fallback，不进 CodeMirror（保存会截断毁文件）。 */
+const EDITOR_MAX_BYTES = 512 * 1024;
+/** 编辑后防抖自动保存延时（ms）。 */
+const AUTOSAVE_DEBOUNCE_MS = 1000;
+/** 外部改动轮询间隔（ms）。stat 探测极轻（只 stat + 512B crc32），可高频。 */
+const POLL_INTERVAL_MS = 500;
+
+/** 按扩展名挑 CodeMirror 语言扩展；无匹配返回 null（纯文本）。 */
+function languageExtFor(name) {
+  const ext = (String(name || "").split(".").pop() || "").toLowerCase();
+  switch (ext) {
+    case "js":
+    case "jsx":
+    case "mjs":
+    case "cjs":
+      return javascript({ jsx: true });
+    case "ts":
+      return javascript({ typescript: true });
+    case "tsx":
+      return javascript({ jsx: true, typescript: true });
+    case "py":
+    case "pyw":
+      return python();
+    case "css":
+    case "scss":
+    case "less":
+      return cssLang();
+    case "json":
+    case "jsonc":
+    case "json5":
+      return jsonLang();
+    case "html":
+    case "htm":
+    case "xml":
+    case "vue":
+    case "svelte":
+      return htmlLang();
+    case "md":
+    case "markdown":
+    case "mdx":
+      return markdownLang();
+    default:
+      return null;
+  }
+}
+
+function isDarkTheme() {
+  try {
+    return document.documentElement.getAttribute("data-theme") === "dark";
+  } catch {
+    return false;
+  }
+}
+
+/** CodeMirror 基础主题：字号/等宽字体/透明背景，与树/tab 视觉齐平；具体滚动条样式走 cocoder-desktop.css。 */
+const cmBaseTheme = EditorView.theme({
+  "&": { height: "100%", fontSize: "11.5px", backgroundColor: "transparent", color: "var(--color-text-body, var(--color-text-primary))" },
+  ".cm-scroller": {
+    fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+    lineHeight: "1.5",
+  },
+  ".cm-content": { padding: "6px 0" },
+  ".cm-gutters": { backgroundColor: "transparent", border: "none", color: "var(--color-text-tertiary)" },
+  ".cm-lineNumbers .cm-gutterElement": { padding: "0 12px 0 8px", opacity: "0.55" },
+  "&.cm-focused": { outline: "none" },
+  ".cm-activeLine": { backgroundColor: "transparent" },
+  ".cm-activeLineGutter": { backgroundColor: "transparent" },
+});
+
 /**
- * Cocoder 中间内容区：读取并展示打开文件的内容（只读，等宽 + 行号）。
- * 大文件用手写虚拟滚动：固定行高、按 scrollTop 只渲染可视行 + buffer、绝对定位。不引外部依赖。
- * 编辑器（Monaco/CodeMirror）到位前先用这个只读查看器占位。
- * @param {object} props { session, file:{ deviceId, path } | null }
+ * Cocoder 中间内容区：CodeMirror 6 编辑器（可编辑 + 防抖自动保存 + 外部改动轮询刷新）。
+ * 大文件（> 512KB 或被后端截断）自动退回只读虚拟滚动视图，避免保存时截断毁文件。
+ * @param {object} props { session, file:{ deviceId, path } | null, deviceName, workspaceRoot }
  */
 export default function CocoderFileView({ session, file, deviceName = "", workspaceRoot = "" }) {
   const [state, setState] = useState({ status: "idle" }); // idle|loading|ok|error
+  const [dark, setDark] = useState(isDarkTheme);
+  const [saveStatus, setSaveStatus] = useState("idle"); // idle|dirty|saving|saved|error
+  const [extChanged, setExtChanged] = useState(false); // 外部已改动且本地有未保存改动
+
+  // ── 命令式 CodeMirror 句柄 & 状态镜像（供闭包/回调读最新值，避开 stale closure）──
   const reqRef = useRef(0);
+  const viewRef = useRef(null);
+  const hostRef = useRef(null);
+  const langCompRef = useRef(null);
+  const themeCompRef = useRef(null);
+  if (!langCompRef.current) langCompRef.current = new Compartment();
+  if (!themeCompRef.current) themeCompRef.current = new Compartment();
+  const applyingRemoteRef = useRef(false); // 程序化换文时置真：updateListener 借此忽略「非用户」变更
+  const saveTimerRef = useRef(0);
+  const savedFadeRef = useRef(0);
+  const dirtyRef = useRef(false);
+  const saveStatusRef = useRef("idle");
+  const baselineRef = useRef(null); // { totalBytes, totalLines, headHash } 外部改动比对基线
+  const baselinePendingRef = useRef(false);
+  const handlersRef = useRef({});
+  const sessionRef = useRef(session);
+  const fileRef = useRef(file);
+  sessionRef.current = session;
+  fileRef.current = file;
+
+  const setDirty = (v) => {
+    dirtyRef.current = v;
+  };
+  const setSave = (v) => {
+    saveStatusRef.current = v;
+    setSaveStatus(v);
+  };
+
+  const fileName = file ? pathBasename(file.path) : "";
+
+  // 只读 fallback 判定：截断 / 超阈值 → readonly。status 未 ok 时默认 editor（host 保持挂载不销毁）。
+  const mode = useMemo(() => {
+    if (state.status !== "ok") return "editor";
+    const big =
+      state.truncated ||
+      (Number.isFinite(state.totalBytes) && state.totalBytes > EDITOR_MAX_BYTES) ||
+      (typeof state.content === "string" && state.content.length > EDITOR_MAX_BYTES);
+    return big ? "readonly" : "editor";
+  }, [state]);
+
+  /* ───────────────────────── 读取 ───────────────────────── */
 
   const load = () => {
     if (!file) {
@@ -30,11 +160,18 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
       return;
     }
     const seq = ++reqRef.current;
+    setDirty(false);
+    setSave("idle");
+    setExtChanged(false);
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = 0;
+    }
     setState({ status: "loading" });
     cocoderReadFile({ session, deviceId: file.deviceId, path: file.path })
-      .then(({ content, truncated }) => {
+      .then(({ content, truncated, totalBytes, totalLines }) => {
         if (reqRef.current !== seq) return;
-        setState({ status: "ok", content, truncated });
+        setState({ status: "ok", content, truncated, totalBytes, totalLines });
       })
       .catch((e) => {
         if (reqRef.current !== seq) return;
@@ -42,27 +179,238 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
       });
   };
 
-  useEffect(load, [session, file?.deviceId, file?.path]); // eslint-disable-line react-hooks/exhaustive-deps
+  // 切换文件：重读。cleanup 里 flush 上一个文件的未保存改动（防抖未落地时不丢）。
+  useEffect(() => {
+    load();
+    return () => {
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = 0;
+      }
+      // 此 cleanup 闭包捕获的是「上一个」file —— 若离开时仍脏，尽力补一次写。
+      if (dirtyRef.current && file && viewRef.current) {
+        const txt = viewRef.current.state.doc.toString();
+        cocoderWriteFile({ session: sessionRef.current, deviceId: file.deviceId, path: file.path, content: txt }).catch(() => {});
+      }
+    };
+  }, [session, file?.deviceId, file?.path]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const lines = useMemo(
-    () => (state.status === "ok" ? state.content.split("\n") : []),
-    [state],
+  /* ───────────────────────── 保存 ───────────────────────── */
+
+  const refreshBaseline = () => {
+    const f = fileRef.current;
+    if (!f) return;
+    baselinePendingRef.current = true;
+    cocoderProbeFile({ session: sessionRef.current, deviceId: f.deviceId, path: f.path })
+      .then((p) => {
+        baselineRef.current = p;
+      })
+      .catch(() => {})
+      .finally(() => {
+        baselinePendingRef.current = false;
+      });
+  };
+
+  const doSave = () => {
+    const view = viewRef.current;
+    const f = fileRef.current;
+    if (!view || !f) return;
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = 0;
+    }
+    if (!dirtyRef.current) return; // 无改动不写
+    const content = view.state.doc.toString();
+    setSave("saving");
+    cocoderWriteFile({ session: sessionRef.current, deviceId: f.deviceId, path: f.path, content })
+      .then(() => {
+        setDirty(false);
+        setSave("saved");
+        setExtChanged(false);
+        refreshBaseline(); // 用自己写后的新基线，避免下一轮轮询把自己的写当成外部改动
+        if (savedFadeRef.current) clearTimeout(savedFadeRef.current);
+        savedFadeRef.current = setTimeout(() => {
+          if (saveStatusRef.current === "saved") setSave("idle");
+        }, 2000);
+      })
+      .catch(() => {
+        setSave("error");
+      });
+  };
+
+  const scheduleSave = () => {
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = setTimeout(doSave, AUTOSAVE_DEBOUNCE_MS);
+  };
+
+  // 每帧更新 handlers，让 CodeMirror 里注册的 updateListener / Ctrl+S 键位始终调到最新闭包。
+  handlersRef.current.onDocChanged = () => {
+    if (applyingRemoteRef.current) return;
+    setDirty(true);
+    setSave("dirty");
+    setExtChanged(false);
+    scheduleSave();
+  };
+  handlersRef.current.saveNow = doSave;
+
+  /* ───────────────────────── CodeMirror 生命周期 ───────────────────────── */
+
+  const buildState = (content) =>
+    EditorState.create({
+      doc: content,
+      extensions: [
+        lineNumbers(),
+        highlightActiveLineGutter(),
+        highlightSpecialChars(),
+        history(),
+        drawSelection(),
+        indentOnInput(),
+        bracketMatching(),
+        highlightActiveLine(),
+        syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
+        langCompRef.current.of(languageExtFor(fileName) || []),
+        themeCompRef.current.of(dark ? oneDark : []),
+        keymap.of([
+          { key: "Mod-s", preventDefault: true, run: () => (handlersRef.current.saveNow?.(), true) },
+          indentWithTab,
+          ...defaultKeymap,
+          ...historyKeymap,
+        ]),
+        EditorView.updateListener.of((u) => {
+          if (u.docChanged) handlersRef.current.onDocChanged?.();
+        }),
+        cmBaseTheme,
+      ],
+    });
+
+  const applyRemoteDoc = (view, content) => {
+    applyingRemoteRef.current = true;
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: content },
+      selection: { anchor: 0 },
+      scrollIntoView: false,
+      effects: langCompRef.current.reconfigure(languageExtFor(fileName) || []),
+    });
+    applyingRemoteRef.current = false;
+  };
+
+  // 内容就位 → 建/更 CodeMirror。editor 模式：首次建视图、后续 dispatch 换文（不销毁重建）。readonly：销毁视图。
+  useEffect(() => {
+    if (state.status !== "ok") return; // loading/idle/error：保留既有视图，切文件不闪
+    if (mode === "readonly") {
+      if (viewRef.current) {
+        viewRef.current.destroy();
+        viewRef.current = null;
+      }
+      return;
+    }
+    const host = hostRef.current;
+    if (!host) return;
+    if (!viewRef.current) {
+      viewRef.current = new EditorView({ parent: host, state: buildState(state.content) });
+    } else if (viewRef.current.state.doc.toString() !== state.content) {
+      applyRemoteDoc(viewRef.current, state.content);
+    }
+    refreshBaseline();
+  }, [state, mode]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 主题切换：仅 reconfigure theme compartment，不重建。
+  useEffect(() => {
+    const el = document.documentElement;
+    if (typeof MutationObserver === "undefined") return undefined;
+    const obs = new MutationObserver(() => setDark(isDarkTheme()));
+    obs.observe(el, { attributes: true, attributeFilter: ["data-theme"] });
+    return () => obs.disconnect();
+  }, []);
+  useEffect(() => {
+    if (viewRef.current) viewRef.current.dispatch({ effects: themeCompRef.current.reconfigure(dark ? oneDark : []) });
+  }, [dark]);
+
+  // 卸载：销毁视图 + 清定时器。
+  useEffect(
+    () => () => {
+      if (viewRef.current) {
+        viewRef.current.destroy();
+        viewRef.current = null;
+      }
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      if (savedFadeRef.current) clearTimeout(savedFadeRef.current);
+    },
+    [],
   );
 
-  // ── 虚拟滚动状态 ──
+  /* ───────────────────────── 外部改动轮询 ───────────────────────── */
+
+  useEffect(() => {
+    if (mode !== "editor" || state.status !== "ok" || !file) return undefined;
+    let timer = 0;
+    const gated = () =>
+      document.visibilityState === "visible" &&
+      document.hasFocus() &&
+      !dirtyRef.current &&
+      !baselinePendingRef.current &&
+      saveStatusRef.current !== "saving";
+    const tick = () => {
+      if (!gated() || !baselineRef.current) return;
+      const f = fileRef.current;
+      if (!f) return;
+      cocoderProbeFile({ session: sessionRef.current, deviceId: f.deviceId, path: f.path })
+        .then((p) => {
+          const b = baselineRef.current;
+          if (!b) return;
+          const changed = p.totalBytes !== b.totalBytes || p.totalLines !== b.totalLines || p.headHash !== b.headHash;
+          if (!changed) return;
+          if (dirtyRef.current) {
+            setExtChanged(true); // 本地有未保存改动：只提示，不覆盖
+          } else {
+            load(); // 非脏态：直接刷新到最新（load 成功后会重置基线）
+          }
+        })
+        .catch(() => {});
+    };
+    const start = () => {
+      if (!timer) timer = setInterval(tick, POLL_INTERVAL_MS);
+    };
+    const stop = () => {
+      if (timer) {
+        clearInterval(timer);
+        timer = 0;
+      }
+    };
+    const onFocusVis = () => {
+      if (document.visibilityState === "visible" && document.hasFocus()) start();
+      else stop();
+    };
+    onFocusVis();
+    window.addEventListener("focus", onFocusVis);
+    window.addEventListener("blur", onFocusVis);
+    document.addEventListener("visibilitychange", onFocusVis);
+    return () => {
+      stop();
+      window.removeEventListener("focus", onFocusVis);
+      window.removeEventListener("blur", onFocusVis);
+      document.removeEventListener("visibilitychange", onFocusVis);
+    };
+  }, [mode, state.status, file?.deviceId, file?.path]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /* ───────────────────────── 只读虚拟滚动（fallback）───────────────────────── */
+
   const scrollRef = useRef(null);
   const rafRef = useRef(0);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportH, setViewportH] = useState(0);
   const breadcrumbRef = useRef(null);
 
-  // 切换文件：breadcrumb 横向滚到末尾，保证最相关的文件名/末级目录始终可见（长路径可向左滚看根）。
+  const lines = useMemo(
+    () => (state.status === "ok" && mode === "readonly" ? state.content.split("\n") : []),
+    [state, mode],
+  );
+
   useEffect(() => {
     const el = breadcrumbRef.current;
     if (el) el.scrollLeft = el.scrollWidth;
   }, [file?.deviceId, file?.path]);
 
-  // 可视高度：挂载/尺寸变化时测量滚动容器 clientHeight。useLayoutEffect 先量后绘，避免首帧只渲几行的闪。
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return undefined;
@@ -71,9 +419,8 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
     if (ro) ro.observe(el);
     return () => ro && ro.disconnect();
-  }, [state.status]);
+  }, [state.status, mode]);
 
-  // 切换文件：滚回顶部。
   useEffect(() => {
     setScrollTop(0);
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
@@ -82,7 +429,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
   useEffect(() => () => rafRef.current && cancelAnimationFrame(rafRef.current), []);
 
   const onScroll = () => {
-    if (rafRef.current) return; // rAF 节流：一帧最多一次 setState
+    if (rafRef.current) return;
     rafRef.current = requestAnimationFrame(() => {
       rafRef.current = 0;
       if (scrollRef.current) setScrollTop(scrollRef.current.scrollTop);
@@ -96,7 +443,6 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
   const visible = [];
   for (let i = startIndex; i < endIndex; i += 1) visible.push(i);
 
-  // 截断提示：从已收到的 content 现算显示了多少行 / 约多少 KB（读取端只给 content+truncated，无 size）。
   const truncInfo = useMemo(() => {
     if (state.status !== "ok" || !state.truncated) return null;
     let bytes = 0;
@@ -105,8 +451,10 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
     } catch {
       bytes = (state.content || "").length;
     }
-    return { lineCount: lines.length, kb: Math.max(1, Math.round(bytes / 1024)) };
-  }, [state, lines.length]);
+    return { lineCount: (state.content || "").split("\n").length, kb: Math.max(1, Math.round(bytes / 1024)) };
+  }, [state]);
+
+  /* ───────────────────────── 渲染 ───────────────────────── */
 
   if (!file) {
     return (
@@ -117,11 +465,12 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
     );
   }
 
+  const showEditorHost = state.status !== "idle" && state.status !== "error" && mode !== "readonly";
+
   return (
     <div className="cocoder-view">
       <div className="cocoder-view-header">
         {(() => {
-          // 文件在工作区根下 → 切掉根前缀，只显示相对路径段（设备 crumb 始终在最前，不受影响）。
           const fullPath = String(file.path || "");
           const wr = String(workspaceRoot || "").replace(/[/\\]+$/, "");
           const relPath =
@@ -154,13 +503,34 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
           );
         })()}
 
+        <SaveIndicator status={saveStatus} readonly={mode === "readonly"} onRetry={doSave} />
+        <button type="button" className="cocoder-view-reload" title="重新读取" aria-label="重新读取" onClick={load}>
+          <RefreshCw size={13} aria-hidden />
+        </button>
       </div>
-      <div className="cocoder-view-body" ref={scrollRef} onScroll={state.status === "ok" ? onScroll : undefined}>
+
+      {extChanged ? (
+        <div className="cocoder-view-extbanner" role="status">
+          <AlertTriangle size={13} aria-hidden />
+          <span>文件已被外部修改，保存将覆盖外部改动。</span>
+          <button type="button" onClick={load}>放弃本地改动并刷新</button>
+        </div>
+      ) : null}
+
+      <div
+        className={`cocoder-view-body${mode === "readonly" ? "" : " cocoder-view-body--editor"}`}
+        ref={scrollRef}
+        onScroll={state.status === "ok" && mode === "readonly" ? onScroll : undefined}
+      >
         {state.status === "loading" ? (
           <div className="cocoder-view-hint"><Loader2 size={16} className="cocoder-add-spin" aria-hidden /> 读取中…</div>
         ) : state.status === "error" ? (
           <div className="cocoder-view-hint cocoder-view-hint--error">读取失败：{state.error}</div>
-        ) : state.status === "ok" ? (
+        ) : null}
+
+        {showEditorHost ? <div className="cocoder-cm-host" ref={hostRef} /> : null}
+
+        {state.status === "ok" && mode === "readonly" ? (
           <div className="cocoder-view-virt" style={{ height: totalHeight }}>
             {visible.map((i) => (
               <div className="cocoder-view-line" style={{ top: PAD_Y + i * LINE_HEIGHT }} key={i}>
@@ -171,12 +541,47 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
           </div>
         ) : null}
       </div>
+
       {truncInfo ? (
         <div className="cocoder-view-truncated" role="status">
           <AlertTriangle size={14} aria-hidden />
-          <span>文件过大，仅显示前 {truncInfo.lineCount.toLocaleString()} 行（约 {truncInfo.kb.toLocaleString()} KB）</span>
+          <span>文件过大，只读预览前 {truncInfo.lineCount.toLocaleString()} 行（约 {truncInfo.kb.toLocaleString()} KB）</span>
         </div>
       ) : null}
     </div>
   );
+}
+
+/** 保存状态指示器：无改动不显示 / ● 已修改 / ⟳ 保存中 / ✓ 已保存 / ✗ 保存失败（可点重试）。 */
+function SaveIndicator({ status, readonly, onRetry }) {
+  if (readonly) return <span className="cocoder-save-indi cocoder-save-indi--ro" title="文件过大，只读预览">只读</span>;
+  if (status === "dirty") {
+    return (
+      <span className="cocoder-save-indi cocoder-save-indi--dirty" title="有未保存改动">
+        <Circle size={8} fill="currentColor" strokeWidth={0} aria-hidden /> 已修改
+      </span>
+    );
+  }
+  if (status === "saving") {
+    return (
+      <span className="cocoder-save-indi cocoder-save-indi--saving" title="保存中">
+        <Loader2 size={12} className="cocoder-add-spin" aria-hidden /> 保存中
+      </span>
+    );
+  }
+  if (status === "saved") {
+    return (
+      <span className="cocoder-save-indi cocoder-save-indi--saved" title="已保存">
+        <Check size={12} aria-hidden /> 已保存
+      </span>
+    );
+  }
+  if (status === "error") {
+    return (
+      <button type="button" className="cocoder-save-indi cocoder-save-indi--error" title="保存失败，点击重试" onClick={onRetry}>
+        <X size={12} aria-hidden /> 保存失败
+      </button>
+    );
+  }
+  return null;
 }

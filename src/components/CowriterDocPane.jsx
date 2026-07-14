@@ -181,6 +181,8 @@ function CowriterConnectedDocSession({
   coreApi = null,
   /** 选区→聊天引用：可选回调；提供时 RichEditor 选区悬浮工具栏新增"引用到聊天" */
   onPickSelectionAsChatRef = null,
+  /** Paper 双语阅读模式切换时上抛（用于宿主放宽文档区宽度）；签名 (wide: boolean) => void */
+  onDocWideChange = null,
 }) {
   const id = typeof docId === 'string' ? docId.trim() : '';
 
@@ -860,6 +862,7 @@ function CowriterConnectedDocSession({
           serverBaseUrl={serverBaseUrl}
           viewModeTogglePlacement="bottom"
           imagePreviewTopOffset={PAPER_IMAGE_PREVIEW_TOP_OFFSET}
+          onBilingualModeChange={(wide) => onDocWideChange?.(wide)}
         />
       );
     }
@@ -892,6 +895,7 @@ function CowriterConnectedDocSession({
     paperEmbedRichFocusRequest,
     onFocusAnchorHandled,
     coreApi,
+    onDocWideChange,
   ]);
 
   if (!id) return null;
@@ -939,6 +943,7 @@ function CowriterConnectedDocSession({
             flowdocSetSubdocMenuId={setSubdocTabMenuOpenId}
             imagePreviewTopOffset={PAPER_IMAGE_PREVIEW_TOP_OFFSET}
             htmlTopPadding={hidden || paperViewModeTogglePlacement !== 'header' ? 0 : openDocCount > 1 ? 108 : 52}
+            onBilingualModeChange={(wide) => onDocWideChange?.(wide)}
           />
         </div>
       );
@@ -1121,6 +1126,8 @@ export default function CowriterDocPane({
   onSelectLayoutMode = null,
   /** string[]：只显示「当前有打开项」的 mode，透传给 LeftPaneLeadControls */
   activeLayoutModes = undefined,
+  /** Paper 双语阅读模式切换时上抛（用于宿主放宽文档区宽度）；签名 (wide: boolean) => void */
+  onDocWideChange = null,
 }) {
   const ids = useMemo(() => (Array.isArray(openDocIds) ? openDocIds : []), [openDocIds]);
   // #2 文档面板懒挂载：只挂载「当前活动 + 曾经被切到过」的文档 session，避免一次性
@@ -1626,6 +1633,7 @@ export default function CowriterDocPane({
             collabUser={collabUser}
             coreApi={coreApi}
             onPickSelectionAsChatRef={onPickSelectionAsChatRef}
+            onDocWideChange={onDocWideChange}
           />
           );
         })}
