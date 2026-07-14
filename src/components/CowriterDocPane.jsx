@@ -1590,6 +1590,17 @@ export default function CowriterDocPane({
           )}
         </div>
 
+        <div className="cowriter-doc-close-slot">
+          <button
+            type="button"
+            className="cowriter-doc-pane-close"
+            onClick={onClosePane}
+            title="收起文档面板（恢复单列聊天）"
+            aria-label="收起文档面板"
+          >
+            <X size={16} strokeWidth={2} aria-hidden />
+          </button>
+        </div>
       </div>
       <div className="cowriter-doc-pane-stack" onContextMenu={handleDocStackContextMenu}>
         {ids.map((docId) => {

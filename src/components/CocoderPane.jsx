@@ -49,7 +49,6 @@ function CocoderFileTab({ file, isActive, onSelect, onClose }) {
 export default function CocoderPane({
   layoutMode,
   onSelectLayoutMode,
-  onClosePane,
   hideModeSwitcher = false,
   activeLayoutModes = undefined,
   // ── Cocoder 数据 ──
@@ -183,17 +182,6 @@ export default function CocoderPane({
               ))}
             </div>
           </div>
-        </div>
-        <div className="cowriter-doc-close-slot">
-          <button
-            type="button"
-            className="cowriter-doc-pane-close"
-            onClick={onClosePane}
-            title="收起整个工作区（恢复单列聊天）"
-            aria-label="收起工作区"
-          >
-            <X size={16} strokeWidth={2} aria-hidden />
-          </button>
         </div>
       </div>
 
