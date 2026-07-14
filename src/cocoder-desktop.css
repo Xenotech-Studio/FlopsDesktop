@@ -618,6 +618,15 @@ html[data-theme="dark"] .cocoder-cm-host:hover .cm-scroller { scrollbar-color: r
 html[data-theme="dark"] .cocoder-cm-host:hover .cm-scroller::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.22); }
 html[data-theme="dark"] .cocoder-cm-host .cm-scroller::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.34); }
 
+/* ── 行号栏：固定 Flops 中性色，不跟随语法主题 ── */
+.cocoder-cm-host .cm-gutters {
+  background-color: var(--color-bg-canvas, transparent) !important;
+  color: var(--color-text-body) !important;
+  opacity: 0.4;
+  border: none !important;
+}
+.cocoder-cm-host .cm-activeLineGutter { background-color: var(--color-bg-muted, transparent) !important; }
+
 /* ── 保存状态指示器（breadcrumb 右侧，低调）── */
 .cocoder-save-indi {
   flex-shrink: 0;

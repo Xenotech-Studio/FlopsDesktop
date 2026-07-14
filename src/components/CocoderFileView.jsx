@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { FileText, Loader2, RefreshCw, AlertTriangle, ChevronRight, Monitor, Circle, Check, X, WrapText, AlignLeft } from "lucide-react";
+import { FileText, Loader2, RefreshCw, AlertTriangle, ChevronRight, Monitor, Circle, Check, X, WrapText, AlignLeft, Palette } from "lucide-react";
 import { EditorState, Compartment } from "@codemirror/state";
 import {
   EditorView,
@@ -11,8 +11,7 @@ import {
   drawSelection,
 } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
-import { syntaxHighlighting, defaultHighlightStyle, bracketMatching, indentOnInput } from "@codemirror/language";
-import { oneDark } from "@codemirror/theme-one-dark";
+import { bracketMatching, indentOnInput } from "@codemirror/language";
 import { javascript } from "@codemirror/lang-javascript";
 import { python } from "@codemirror/lang-python";
 import { css as cssLang } from "@codemirror/lang-css";
@@ -20,6 +19,7 @@ import { json as jsonLang } from "@codemirror/lang-json";
 import { html as htmlLang } from "@codemirror/lang-html";
 import { markdown as markdownLang } from "@codemirror/lang-markdown";
 import { cocoderReadFile, cocoderWriteFile, cocoderProbeFile, pathBasename } from "../lib/cocoderFs.js";
+import { pickCocoderTheme } from "../lib/cocoderThemes.js";
 import { UsageHoverTooltip } from "../flops-chat-ui";
 
 /** 把绝对路径拆成 breadcrumb 段（按 / 或 \ 切分、去空段）。末段为文件名。 */
@@ -86,19 +86,17 @@ function isDarkTheme() {
   }
 }
 
-/** CodeMirror 基础主题：字号/等宽字体/透明背景，与树/tab 视觉齐平；具体滚动条样式走 cocoder-desktop.css。 */
+/** CodeMirror 基础布局主题：只管字号/等宽字体/内边距，颜色（底色/前景/行号/选区）交由四套配色主题控制。 */
 const cmBaseTheme = EditorView.theme({
-  "&": { height: "100%", fontSize: "11.5px", backgroundColor: "transparent", color: "var(--color-text-body, var(--color-text-primary))" },
+  "&": { height: "100%", fontSize: "11.5px" },
   ".cm-scroller": {
     fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
     lineHeight: "1.5",
   },
   ".cm-content": { padding: "6px 0" },
-  ".cm-gutters": { backgroundColor: "transparent", border: "none", color: "var(--color-text-tertiary)" },
+  ".cm-gutters": { border: "none" },
   ".cm-lineNumbers .cm-gutterElement": { padding: "0 12px 0 8px", opacity: "0.55" },
   "&.cm-focused": { outline: "none" },
-  ".cm-activeLine": { backgroundColor: "transparent" },
-  ".cm-activeLineGutter": { backgroundColor: "transparent" },
 });
 
 /**
@@ -115,6 +113,13 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
   });
   const wrapRef = useRef(wordWrap);
   wrapRef.current = wordWrap;
+  // 配色档："modern"（VS Code 彩色）| "gray"（纯灰阶）。× dark → 四套主题之一。
+  const [themeMode, setThemeMode] = useState(() => {
+    const v = window.localSettings?.get?.("cocoder.themeMode", "modern");
+    return v === "gray" ? "gray" : "modern";
+  });
+  const themeModeRef = useRef(themeMode);
+  themeModeRef.current = themeMode;
   const [saveStatus, setSaveStatus] = useState("idle"); // idle|dirty|saving|saved|error
   const [extChanged, setExtChanged] = useState(false); // 外部已改动且本地有未保存改动
 
@@ -276,9 +281,8 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
         indentOnInput(),
         bracketMatching(),
         highlightActiveLine(),
-        syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
         langCompRef.current.of(languageExtFor(fileName) || []),
-        themeCompRef.current.of(dark ? oneDark : []),
+        themeCompRef.current.of(pickCocoderTheme(themeModeRef.current, dark)),
         wrapCompRef.current.of(wrapRef.current ? [EditorView.lineWrapping] : []),
         keymap.of([
           { key: "Mod-s", preventDefault: true, run: () => (handlersRef.current.saveNow?.(), true) },
@@ -333,8 +337,8 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
     return () => obs.disconnect();
   }, []);
   useEffect(() => {
-    if (viewRef.current) viewRef.current.dispatch({ effects: themeCompRef.current.reconfigure(dark ? oneDark : []) });
-  }, [dark]);
+    if (viewRef.current) viewRef.current.dispatch({ effects: themeCompRef.current.reconfigure(pickCocoderTheme(themeMode, dark)) });
+  }, [dark, themeMode]);
   useEffect(() => {
     if (viewRef.current) viewRef.current.dispatch({ effects: wrapCompRef.current.reconfigure(wordWrap ? [EditorView.lineWrapping] : []) });
   }, [wordWrap]);
@@ -517,6 +521,17 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
         })()}
 
         <span className="cocoder-view-toolbar">
+          <UsageHoverTooltip
+            content={themeMode === "gray" ? "纯灰阶配色，点击切换到 VS Code 彩色" : "VS Code 彩色配色，点击切换到纯灰阶"}
+            placement="above"
+            align="end"
+            showDelayMs={120}
+          >
+            <button type="button" className="cocoder-view-reload" aria-label="切换配色" onClick={() => setThemeMode((m) => { const n = m === "modern" ? "gray" : "modern"; try { window.localSettings?.set?.("cocoder.themeMode", n); } catch {} return n; })}>
+              <Palette size={13} aria-hidden />
+            </button>
+          </UsageHoverTooltip>
+
           <UsageHoverTooltip
             content={wordWrap ? "自动换行中，点击关闭" : "已关闭自动换行，点击开启"}
             placement="above"
