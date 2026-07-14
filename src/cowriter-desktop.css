@@ -401,6 +401,11 @@
   max-width: none;
 }
 
+/* 论文双语阅读：左右两栏需更宽，解除文字排版宽上限（实际宽度由内联 style + 双语 cap 决定） */
+.chat-body--cowriter .cowriter-doc-pane-shell[data-cowriter-doc-wide="1"] {
+  max-width: none;
+}
+
 .chat-body--cowriter .cowriter-doc-pane-shell > .cowriter-doc-pane {
   flex: 1;
   min-width: 0;

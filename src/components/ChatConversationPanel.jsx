@@ -1249,6 +1249,8 @@ function ChatConversationPanel({
   }, [cowriterOpenDocIds.length, coplannerOpenProjectIds.length, cocoderOpenProjectIds.length]);
   /** 当前活跃 Cowriter 文档类型（document/paper/flowbase），决定 pane 宽度方案；flowbase 用更宽的 cap */
   const [cowriterDocKind, setCowriterDocKind] = useState("");
+  /** 论文双语阅读态：左右两栏并排，需放宽文档区宽度（由 CowriterDocPane 上抛） */
+  const [cowriterDocWide, setCowriterDocWide] = useState(false);
   /** doc_create_from_md 流式阶段：本地草稿正文与 tab 标题 */
   const [cowriterDraftMarkdownByDocId, setCowriterDraftMarkdownByDocId] = useState({});
   const [cowriterDraftTabTitleByDocId, setCowriterDraftTabTitleByDocId] = useState({});
@@ -4770,6 +4772,9 @@ function ChatConversationPanel({
   // 三态泛化：任一左侧工作区可见（或 boot 骨架）都激活同一套分栏几何。
   const leftPaneLayoutActive = leftPaneVisible || bootDocSkeletonVisible;
 
+  // 双语阅读放宽：仅在真实 cowriter 的 paper 文档区生效（切到非 paper 时即便标记残留也不放宽）
+  const cowriterPaneWideActive = cowriterVisible && cowriterDocWide && cowriterDocKind === "paper";
+
   const cowriterPaneEffectiveWidthPx = useMemo(() => {
     if (!leftPaneLayoutActive) return cowriterPaneWidth;
     // 抽屉无关全宽：文档分栏的显示宽度与「存储宽度的钳制口径」一致，开合抽屉时不视觉跳动。
@@ -4779,6 +4784,7 @@ function ChatConversationPanel({
       cowriterFullRowWidthPx,
       cowriterChromeTextPreset,
       leftPaneWidthKind,
+      cowriterPaneWideActive,
     );
   }, [
     leftPaneLayoutActive,
@@ -4787,6 +4793,7 @@ function ChatConversationPanel({
     cowriterFlowbasePaneWidth,
     cowriterFullRowWidthPx,
     cowriterChromeTextPreset,
+    cowriterPaneWideActive,
   ]);
 
   const effectiveCowriterChatContentMaxPx = useMemo(() => {
@@ -5449,6 +5456,7 @@ function ChatConversationPanel({
           }`}
           data-cowriter-chrome-text-preset={cowriterChromeTextPreset}
           data-cowriter-doc-kind={cowriterDocKind}
+          data-cowriter-doc-wide={cowriterPaneWideActive ? "1" : undefined}
           style={{ width: `${cowriterPaneEffectiveWidthPx}px` }}
         >
           <CowriterDocPane
@@ -5492,6 +5500,7 @@ function ChatConversationPanel({
             onPickDocAsChatRef={(docId, opts) =>
               handlePickFlowDocRef({ docId, title: opts?.label || "" })
             }
+            onDocWideChange={setCowriterDocWide}
           />
           <div
             className="cowriter-doc-pane-resize-handle"

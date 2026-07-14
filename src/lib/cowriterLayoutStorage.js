@@ -193,12 +193,21 @@ export function defaultCowriterPaneWidthPx(chromeTextPreset = "default") {
 /** 宽版面（flowbase 多维表格、未来其他宽内容类型）的 pane 宽度上限（与 FlopsWeb 一致） */
 export const FLOWBASE_PANE_MAX_WIDTH_CAP_PX = 1400;
 
+/** 论文双语阅读（左右两栏并排）的 pane 宽度上限：两栏比单栏需要更宽，故独立放大 */
+export const BILINGUAL_PANE_MAX_WIDTH_CAP_PX = 1600;
+
 /**
  * @param {string} [chromeTextPreset]
  * @param {string} [docKind] 'document' | 'paper' | 'flowbase' | '' — 宽内容类型用更大的上限
+ * @param {boolean} [wide] 论文双语阅读：忽略文字排版宽上限，改走双语宽 cap
  */
-export function maxCowriterPaneWidthPx(chromeTextPreset = "default", docKind = "") {
+export function maxCowriterPaneWidthPx(chromeTextPreset = "default", docKind = "", wide = false) {
   const p = normalizeCowriterChromeTextPreset(chromeTextPreset);
+  // 双语阅读：两栏并排，走独立的更宽上限（仍受窗口宽度 72% 兜底）
+  if (wide) {
+    if (typeof window === "undefined") return BILINGUAL_PANE_MAX_WIDTH_CAP_PX;
+    return Math.min(BILINGUAL_PANE_MAX_WIDTH_CAP_PX, Math.floor(window.innerWidth * 0.72));
+  }
   // flowbase 类型不限宽度，填满可用空间
   if (docKind === "flowbase") return 99999;
   const cap = COWRITER_PANE_MAX_WIDTH_CAP_PX[p] ?? COWRITER_PANE_MAX_WIDTH_CAP_PX.default;
@@ -211,12 +220,12 @@ export function maxCowriterPaneWidthPx(chromeTextPreset = "default", docKind = "
  * @param {string} [chromeTextPreset]
  * @param {string} [docKind]
  */
-export function maxCowriterPaneWidthForRow(rowInnerWidthPx, chromeTextPreset = "default", docKind = "") {
+export function maxCowriterPaneWidthForRow(rowInnerWidthPx, chromeTextPreset = "default", docKind = "", wide = false) {
   const row = Math.floor(Number(rowInnerWidthPx));
-  if (!Number.isFinite(row) || row <= 0) return maxCowriterPaneWidthPx(chromeTextPreset, docKind);
+  if (!Number.isFinite(row) || row <= 0) return maxCowriterPaneWidthPx(chromeTextPreset, docKind, wide);
   const byChat = row - COWRITER_DOC_SHELL_MARGIN_H_PX - CHAT_COWRITER_MIN_WIDTH_PX;
   const maxByRow = Math.max(0, byChat);
-  return Math.min(maxCowriterPaneWidthPx(chromeTextPreset, docKind), maxByRow);
+  return Math.min(maxCowriterPaneWidthPx(chromeTextPreset, docKind, wide), maxByRow);
 }
 
 /**
@@ -225,9 +234,13 @@ export function maxCowriterPaneWidthForRow(rowInnerWidthPx, chromeTextPreset = "
  * @param {number} rowInnerWidthPx
  * @param {string} [chromeTextPreset]
  * @param {string} [docKind]
+ * @param {boolean} [wide] 论文双语阅读：强制铺到双语上限，忽略为单栏保存的窄宽度
  */
-export function effectiveCowriterPaneWidthPx(userW, rowInnerWidthPx, chromeTextPreset = "default", docKind = "") {
-  const maxAllowed = maxCowriterPaneWidthForRow(rowInnerWidthPx, chromeTextPreset, docKind);
+export function effectiveCowriterPaneWidthPx(userW, rowInnerWidthPx, chromeTextPreset = "default", docKind = "", wide = false) {
+  const maxAllowed = maxCowriterPaneWidthForRow(rowInnerWidthPx, chromeTextPreset, docKind, wide);
+  // 双语阅读是临时的展示态：直接铺到（行宽兜底后的）双语上限，忽略用户为单栏保存的窄宽度；
+  // 关闭双语后自动回落到用户保存宽度。
+  if (wide) return maxAllowed;
   // flowbase 与普通文档一样复用各自持久化的拖拽宽度（flowbase 走独立的宽 cap），
   // 只用 min 钳到行宽兜底；不再钉死为 maxAllowed，从而让分隔条对 flowbase 也可拖拽。
   const u = Math.round(Number(userW));
