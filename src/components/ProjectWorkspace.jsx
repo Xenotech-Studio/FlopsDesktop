@@ -423,6 +423,9 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
     // 此时任务详情改挂画布下方（TaskInspectorBottomPanel），画布不再让出右侧栏宽度。
     // 仍下传模式切换（用非持久化版）：切 toolbar 时隐藏底部面板、仅留完整浮动工具栏。
     const isBottomLayout = layout === 'bottom';
+    // 详情面板（右侧栏 / 底部）当前是否已渲染——与下方渲染条件（selectedTask && taskViewMode==='sidebar'）同口径。
+    // 用于聚焦补偿：已开则本次跳转不会再收缩画布，补偿归零，避免二次跳过头。
+    const focusPanelOpen = selectedTask != null && taskViewMode === 'sidebar';
     return (
         <div className={`ftc-root projects-tab-graph-root${isBottomLayout ? ' projects-tab-graph-root--bottom' : ''}`}>
             <div
@@ -454,6 +457,14 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
                             unorganizedTopOffset={unorganizedTopOffset}
                             unorganizedLeftOffset={unorganizedLeftOffset}
                             uiSize={uiSize}
+                            // 聚焦任务（chat 任务卡跳转）时的目标缩放：coplanner small 模式画布窄，用更小的
+                            // 缩放 1.2 避免节点顶满视口；标准（项目页大画布）沿用 2。
+                            focusZoom={uiSize === 'small' ? 1.2 : 2}
+                            // 聚焦补偿：只在「本次跳转会新开面板、画布随后收缩」时给真实尺寸；面板已开（focusPanelOpen）
+                            // 时画布已是收缩态、本次不再变化 → 传 0，否则会二次补偿把节点推过头（二次跳 bug）。
+                            // 右侧栏 = 面板将开启的宽度（用当前/上次宽度，退默认）；底部面板估算 220px（min-height）。
+                            focusSideBarWidth={(!focusPanelOpen && !isBottomLayout) ? (sidebarWidth || sidebarDefaultWidth || 0) : 0}
+                            focusBottomPanelHeight={(!focusPanelOpen && isBottomLayout) ? 220 : 0}
                         />
                     </ReactFlowProvider>
                 </ViewportStoreProvider>
