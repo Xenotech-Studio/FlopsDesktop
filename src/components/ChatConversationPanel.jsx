@@ -826,6 +826,26 @@ function ChatConversationPanel({
       content_md: cm,
     });
   }, []);
+  /** Cocoder 代码区 Cmd+L：选中片段 → local_file_lines 引用（excerpt，直接嵌内容）插入 composer。 */
+  const insertCocoderSelectionRef = useCallback(
+    ({ text, lineStart, lineEnd, path, name, deviceId } = {}) => {
+      const p = String(path || "").trim();
+      const t = typeof text === "string" ? text : "";
+      if (!p || !t) return;
+      const dev = String(deviceId || "").trim();
+      const fname = String(name || p.split(/[\\/]/).pop() || "文件");
+      insertRefIntoComposer({
+        key: `local_file_lines:${dev}:${p}:${lineStart}-${lineEnd}`,
+        kind: "local_file_lines",
+        title: `${fname}:${lineStart}-${lineEnd}`,
+        mention_text: `@${fname}:${lineStart}-${lineEnd}`,
+        content_md: t, // 非空 → excerpt 模式，直接嵌片段
+        char_count: t.length,
+        source: { path: p, device_id: dev || undefined, line_start: lineStart, line_end: lineEnd },
+      });
+    },
+    [insertRefIntoComposer],
+  );
   const chatBottomRef = useRef(null);
   const virtualMessageListRef = useRef(null);
   const olderScrollRestoreRef = useRef(null);
@@ -917,12 +937,14 @@ function ChatConversationPanel({
     }
   }, []);
   /**
-   * 左区「本地地址引用」：取每个文件的本地绝对路径，作为 local_path 引用插入 composer，
-   * 不上传内容；agent 收到路径后按需用 local_read_file 读取。拿不到路径(非 Electron)兜底转附件。
+   * 左区「本地地址引用」：取每个文件的本地绝对路径，按后端正版 `local_file_full` 契约插入 composer
+   * （pointer 模式：content_md 为空，后端投影成 `local_read_file(path=..., device_id=...)` 提示，agent 按需读）。
+   * device_id = 本机执行端（拖入的是本桌面上的文件，故用 session.device_id）。拿不到路径(非 Electron)兜底转附件。
    */
   const insertLocalPathRefsFromFiles = useCallback(
     (fileList) => {
       const files = Array.from(fileList || []);
+      const deviceId = String(session?.device_id || "").trim();
       let inserted = 0;
       for (const f of files) {
         let p = "";
@@ -934,18 +956,19 @@ function ChatConversationPanel({
         if (!p) continue;
         const name = p.split(/[\\/]/).pop() || f.name || "文件";
         insertRefIntoComposer({
-          key: `local_path:${p}`,
-          kind: "local_path",
+          key: `local_file_full:${deviceId}:${p}`,
+          kind: "local_file_full",
           title: name,
           mention_text: `@${name}`,
-          content_md: `本地文件引用（未上传内容）：${p}\n如需查看内容，请用 local_read_file 按该绝对路径读取。`,
-          source: { path: p, kind: "local_path", filename: name },
+          content_md: "", // 空 → pointer 模式，不炸上下文；agent 按 hint 自取
+          char_count: 0,
+          source: { path: p, device_id: deviceId || undefined },
         });
         inserted += 1;
       }
       if (inserted === 0 && files.length > 0) handleAttachmentFiles(fileList);
     },
-    [coreApi, insertRefIntoComposer, handleAttachmentFiles],
+    [coreApi, insertRefIntoComposer, handleAttachmentFiles, session?.device_id],
   );
   const onChatPageDrop = useCallback(
     (e) => {
@@ -5621,6 +5644,7 @@ function ChatConversationPanel({
             onSelectFile={selectCocoderFile}
             onCloseFile={closeCocoderFile}
             onRemoveRoot={removeCocoderRoot}
+            onInsertSelectionRef={insertCocoderSelectionRef}
           />
           <div
             className="cowriter-doc-pane-resize-handle"

@@ -64,6 +64,7 @@ export default function CocoderPane({
   onSelectFile = () => {},
   onCloseFile = () => {},
   onRemoveRoot = () => {},
+  onInsertSelectionRef = () => {},
 }) {
   const [treeOpen, setTreeOpen] = useState(false);
   const [fetchedWsRoots, setFetchedWsRoots] = useState({}); // deviceId → wsRoot（中心 map 缺失时惰性补齐）
@@ -192,6 +193,7 @@ export default function CocoderPane({
           deviceName={activeFile ? deviceLabels[activeFile.deviceId] || activeFile.deviceId : ""}
           workspaceRoot={workspaceRoot}
           executorSupportsStat={executorSupportsStat}
+          onInsertSelectionRef={onInsertSelectionRef}
         />
       </div>
     </aside>

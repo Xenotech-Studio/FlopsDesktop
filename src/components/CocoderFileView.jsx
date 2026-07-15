@@ -104,7 +104,7 @@ const cmBaseTheme = EditorView.theme({
  * 大文件（> 512KB 或被后端截断）自动退回只读虚拟滚动视图，避免保存时截断毁文件。
  * @param {object} props { session, file:{ deviceId, path } | null, deviceName, workspaceRoot }
  */
-export default function CocoderFileView({ session, file, deviceName = "", workspaceRoot = "", executorSupportsStat = null }) {
+export default function CocoderFileView({ session, file, deviceName = "", workspaceRoot = "", executorSupportsStat = null, onInsertSelectionRef }) {
   const [state, setState] = useState({ status: "idle" }); // idle|loading|ok|error
   const [dark, setDark] = useState(isDarkTheme);
   const [wordWrap, setWordWrap] = useState(() => {
@@ -266,6 +266,26 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
     scheduleSave();
   };
   handlersRef.current.saveNow = doSave;
+  // Cmd+L / Ctrl+L：把当前选中代码作为 local_file_lines 引用（excerpt）抛给上层插入 composer。无选中不触发。
+  handlersRef.current.insertSelectionRef = () => {
+    const view = viewRef.current;
+    const f = fileRef.current;
+    if (!view || !f || typeof onInsertSelectionRef !== "function") return;
+    const sel = view.state.selection.main;
+    if (sel.empty) return;
+    const text = view.state.sliceDoc(sel.from, sel.to);
+    if (!text) return;
+    const lineStart = view.state.doc.lineAt(sel.from).number;
+    const lineEnd = view.state.doc.lineAt(sel.to).number;
+    onInsertSelectionRef({
+      text,
+      lineStart,
+      lineEnd,
+      path: f.path,
+      name: pathBasename(f.path) || f.path,
+      deviceId: f.deviceId,
+    });
+  };
 
   /* ───────────────────────── CodeMirror 生命周期 ───────────────────────── */
 
@@ -286,6 +306,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
         wrapCompRef.current.of(wrapRef.current ? [EditorView.lineWrapping] : []),
         keymap.of([
           { key: "Mod-s", preventDefault: true, run: () => (handlersRef.current.saveNow?.(), true) },
+          { key: "Mod-l", preventDefault: true, run: () => (handlersRef.current.insertSelectionRef?.(), true) },
           indentWithTab,
           ...defaultKeymap,
           ...historyKeymap,
