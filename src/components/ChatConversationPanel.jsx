@@ -1181,6 +1181,8 @@ function ChatConversationPanel({
   const [cocoderActiveFileKey, setCocoderActiveFileKey] = useState(null);
   const [cocoderDevices, setCocoderDevices] = useState([]);
   const [cocoderAddOpen, setCocoderAddOpen] = useState(false);
+  /** Cocoder 保护模式（Safe Mode）：默认关。开启后停自动保存（手动 Cmd+S 仍可存）。随工作区持久化到 cocoder 桶。 */
+  const [cocoderSafeMode, setCocoderSafeMode] = useState(false);
   /** 每个执行端的工作区根（local_* 相对路径起点）：deviceId → wsRoot。添加根时由弹窗带出登记；
    *  供 breadcrumb 省略工作区前缀。刷新后为空，由 CocoderPane 惰性 list 补齐。 */
   const [cocoderDeviceWorkspaceRoots, setCocoderDeviceWorkspaceRoots] = useState({});
@@ -1188,9 +1190,11 @@ function ChatConversationPanel({
   const cocoderActiveProjectIdRef = useRef(cocoderActiveProjectId);
   const cocoderOpenFileKeysRef = useRef(cocoderOpenFileKeys);
   const cocoderActiveFileKeyRef = useRef(cocoderActiveFileKey);
+  const cocoderSafeModeRef = useRef(cocoderSafeMode);
   cocoderActiveProjectIdRef.current = cocoderActiveProjectId;
   cocoderOpenFileKeysRef.current = cocoderOpenFileKeys;
   cocoderActiveFileKeyRef.current = cocoderActiveFileKey;
+  cocoderSafeModeRef.current = cocoderSafeMode;
   /** Cocoder 落库：把 roots + active root + 已打开文件 + active 文件一起写进 cocoder 桶（服务端整桶重建，
    *  故每次都要带全）。roots 空 = 退回 default（对标关最后一个 root）。 */
   const persistCocoderLayout = useCallback(
@@ -1220,11 +1224,24 @@ function ChatConversationPanel({
           active_project_id: active,
           open_files: files,
           active_file: activeFile,
+          safe_mode: cocoderSafeModeRef.current,
         }),
       ).catch((e) => console.warn("[cocoder] persist layout failed", e));
     },
     [panelId],
   );
+  /** 切换 Cocoder 保护模式：翻转 + 立刻同步 ref（供 persist 读新值）+ 落库到 cocoder 桶。 */
+  const toggleCocoderSafeMode = useCallback(() => {
+    const next = !cocoderSafeModeRef.current;
+    cocoderSafeModeRef.current = next;
+    setCocoderSafeMode(next);
+    persistCocoderLayout(
+      cocoderOpenProjectIdsRef.current,
+      cocoderActiveProjectIdRef.current,
+      cocoderOpenFileKeysRef.current,
+      cocoderActiveFileKeyRef.current,
+    );
+  }, [persistCocoderLayout]);
   /** roots：从桶里非哨兵、含冒号的 id 派生（id → {id,deviceId,path,label}）。 */
   const cocoderRoots = useMemo(
     () => cocoderOpenProjectIds.filter((id) => id !== "cocoder" && String(id).includes(":")).map(rootFromId),
@@ -1826,6 +1843,8 @@ function ChatConversationPanel({
       const ccFiles = ccIds.length ? norm(layout.cocoder?.open_files) : [];
       setCocoderOpenFileKeys(ccFiles);
       setCocoderActiveFileKey(ccFiles.length ? pickActive(layout.cocoder?.active_file, ccFiles) : null);
+      // cocoder 保护模式恢复（缺省 false）。
+      setCocoderSafeMode(layout.cocoder?.safe_mode === true);
 
       // cowriter 子桶：先按 raw ids 铺骨架（供切换/首屏），仅当 cowriter 为可见 mode 才远程精修。
       const cwIds = norm(layout.cowriter?.doc_ids);
@@ -5469,6 +5488,8 @@ function ChatConversationPanel({
               activeFileKey={cocoderActiveFile ? `${cocoderActiveFile.deviceId} ${cocoderActiveFile.path}` : ""}
               onOpenFile={openCocoderFile}
               onRemoveRoot={removeCocoderRoot}
+              safeMode={cocoderSafeMode}
+              onToggleSafeMode={toggleCocoderSafeMode}
               headerSlot={
                 <SidebarModeSwitcher
                   mode={chatLayoutMode}
@@ -5646,6 +5667,8 @@ function ChatConversationPanel({
             onCloseFile={closeCocoderFile}
             onRemoveRoot={removeCocoderRoot}
             onInsertSelectionRef={insertCocoderSelectionRef}
+            safeMode={cocoderSafeMode}
+            onToggleSafeMode={toggleCocoderSafeMode}
           />
           <div
             className="cowriter-doc-pane-resize-handle"

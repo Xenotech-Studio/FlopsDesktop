@@ -65,6 +65,8 @@ export default function CocoderPane({
   onCloseFile = () => {},
   onRemoveRoot = () => {},
   onInsertSelectionRef = () => {},
+  safeMode = false,
+  onToggleSafeMode = () => {},
 }) {
   const [treeOpen, setTreeOpen] = useState(false);
   const [fetchedWsRoots, setFetchedWsRoots] = useState({}); // deviceId → wsRoot（中心 map 缺失时惰性补齐）
@@ -151,6 +153,8 @@ export default function CocoderPane({
               onOpenFile={openFileAndCloseDrawer}
               onRemoveRoot={onRemoveRoot}
               headerSlot={<span className="cowriter-flowdoc-tree-panel-title">代码目录</span>}
+              safeMode={safeMode}
+              onToggleSafeMode={onToggleSafeMode}
             />
           </div>
         </>
@@ -194,6 +198,8 @@ export default function CocoderPane({
           workspaceRoot={workspaceRoot}
           executorSupportsStat={executorSupportsStat}
           onInsertSelectionRef={onInsertSelectionRef}
+          safeMode={safeMode}
+          onToggleSafeMode={onToggleSafeMode}
         />
       </div>
     </aside>

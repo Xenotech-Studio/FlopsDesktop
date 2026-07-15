@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { FileText, Loader2, RefreshCw, AlertTriangle, ChevronRight, Monitor, Circle, Check, X, WrapText, AlignLeft, Palette } from "lucide-react";
+import { FileText, Loader2, RefreshCw, AlertTriangle, ChevronRight, Monitor, Circle, Check, X, WrapText, AlignLeft, Palette, Shield, ShieldCheck } from "lucide-react";
 import { EditorState, Compartment } from "@codemirror/state";
 import {
   EditorView,
@@ -104,7 +104,7 @@ const cmBaseTheme = EditorView.theme({
  * 大文件（> 512KB 或被后端截断）自动退回只读虚拟滚动视图，避免保存时截断毁文件。
  * @param {object} props { session, file:{ deviceId, path } | null, deviceName, workspaceRoot }
  */
-export default function CocoderFileView({ session, file, deviceName = "", workspaceRoot = "", executorSupportsStat = null, onInsertSelectionRef }) {
+export default function CocoderFileView({ session, file, deviceName = "", workspaceRoot = "", executorSupportsStat = null, onInsertSelectionRef, safeMode = false, onToggleSafeMode }) {
   const [state, setState] = useState({ status: "idle" }); // idle|loading|ok|error
   const [dark, setDark] = useState(isDarkTheme);
   const [wordWrap, setWordWrap] = useState(() => {
@@ -113,6 +113,9 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
   });
   const wrapRef = useRef(wordWrap);
   wrapRef.current = wordWrap;
+  // 保护模式镜像 ref：CodeMirror 回调（onDocChanged）里读最新值决定是否跳过自动保存。
+  const safeModeRef = useRef(safeMode);
+  safeModeRef.current = safeMode;
   // 配色档："modern"（VS Code 彩色）| "gray"（纯灰阶）。× dark → 四套主题之一。
   const [themeMode, setThemeMode] = useState(() => {
     const v = window.localSettings?.get?.("cocoder.themeMode", "modern");
@@ -202,7 +205,8 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
         saveTimerRef.current = 0;
       }
       // 此 cleanup 闭包捕获的是「上一个」file —— 若离开时仍脏，尽力补一次写。
-      if (dirtyRef.current && file && viewRef.current) {
+      // 保护模式下这算「自动保存」，同样跳过：切走时不落盘，未存改动丢弃（脏态指示器已提示）。
+      if (!safeModeRef.current && dirtyRef.current && file && viewRef.current) {
         const txt = viewRef.current.state.doc.toString();
         cocoderWriteFile({ session: sessionRef.current, deviceId: file.deviceId, path: file.path, content: txt }).catch(() => {});
       }
@@ -263,7 +267,8 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
     setDirty(true);
     setSave("dirty");
     setExtChanged(false);
-    scheduleSave();
+    // 保护模式：只标脏（供指示器 + 冲突横幅），不排自动保存；用户按 Cmd+S 手动 doSave。
+    if (!safeModeRef.current) scheduleSave();
   };
   handlersRef.current.saveNow = doSave;
   // Cmd+L / Ctrl+L：把当前选中代码作为 local_file_lines 引用（excerpt）抛给上层插入 composer。无选中不触发。
@@ -563,6 +568,27 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
               {wordWrap ? <WrapText size={13} aria-hidden /> : <AlignLeft size={13} aria-hidden />}
             </button>
           </UsageHoverTooltip>
+
+          {typeof onToggleSafeMode === "function" && safeMode ? (
+            <UsageHoverTooltip
+              content={safeMode
+                ? "保护模式已开启 · 自动保存已关闭 · 按 Cmd/Ctrl+S 手动保存 · 点击关闭"
+                : "保护模式已关闭 · 编辑后自动保存 · 点击开启（防止误改远端文件）"}
+              placement="above"
+              align="end"
+              showDelayMs={120}
+            >
+              <button
+                type="button"
+                className={`cocoder-view-reload${safeMode ? " cocoder-view-reload--active" : ""}`}
+                aria-label="切换保护模式"
+                aria-pressed={safeMode}
+                onClick={onToggleSafeMode}
+              >
+                {safeMode ? <ShieldCheck size={13} aria-hidden /> : <Shield size={13} aria-hidden />}
+              </button>
+            </UsageHoverTooltip>
+          ) : null}
 
           <SaveIndicator status={saveStatus} readonly={mode === "readonly"} onRetry={doSave} />
           {/* 支持 stat（新版执行端，0.5s 自动同步）→ 按钮 invis 占位防抖动；不支持（4s 轮询）→ 显示+提示；探测中(null)→ 显示不带提示 */}

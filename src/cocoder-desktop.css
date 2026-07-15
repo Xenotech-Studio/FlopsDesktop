@@ -114,6 +114,9 @@
   cursor: pointer;
 }
 .cocoder-tree-root-action:hover { background: var(--color-bg-quaternary); color: var(--color-text-primary); }
+/* 保护模式指示盾牌：强调色、纯显示（无按钮 hover），与工具栏 active 盾牌视觉一致 */
+.cocoder-tree-root-safe { color: var(--color-text-tertiary); cursor: default; }
+.cocoder-tree-root-safe:hover { color: var(--color-text-tertiary); background: transparent; }
 /* 不再作定位容器：菜单改锚到整行（.cocoder-tree-row--root），才能靠 max-width 收进侧栏。 */
 .cocoder-tree-root-menuwrap { display: inline-flex; }
 /* 更多菜单浮层：锚到整行右下（top 为行底），右对齐触发区、盖住相邻内容；
@@ -149,6 +152,7 @@
 /* hover：用 :root 级、跨主题的 --color-bg-muted（暗色 → --dt-muted），而非仅 .ftc-root 内有定义的
    --color-bg-tertiary（本树不在 .ftc-root 下会退回浅色 fallback，暗色刺眼）。对齐项目 context-menu 做法。 */
 .cocoder-tree-root-menu-item:hover { background: var(--color-bg-muted, #f3f4f6); }
+.cocoder-tree-menu-item-icon { display: inline-flex; align-items: center; margin-right: 6px; flex-shrink: 0; }
 
 /* 菜单内：隐藏通用忽略项开关行（复选框 + 齿轮）。所有色值走 :root 级跨主题变量 + fallback。 */
 .cocoder-tree-menu-toggle {
@@ -482,6 +486,9 @@
 }
 .cocoder-view-reload:hover { background: var(--color-bg-muted, #f3f4f6); opacity: 0.7; color: var(--color-text-primary); }
 .cocoder-view-reload--invis { visibility: hidden; pointer-events: none; }
+/* 保护模式开启：工具栏盾牌高亮（强调色、不透明），一眼可辨当前处于保护态 */
+.cocoder-view-reload--active { opacity: 1; color: var(--color-text-body); }
+.cocoder-view-reload--active:hover { opacity: 1; color: var(--color-text-body); background: color-mix(in srgb, var(--color-text-body) 8%, transparent); }
 .cocoder-view-toolbar { display: flex; align-items: center; gap: 2px; }
 .cocoder-view-body { flex: 1; min-height: 0; overflow: auto; }
 
