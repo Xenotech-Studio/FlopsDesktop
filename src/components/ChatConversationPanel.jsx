@@ -843,6 +843,7 @@ function ChatConversationPanel({
         char_count: t.length,
         source: { path: p, device_id: dev || undefined, line_start: lineStart, line_end: lineEnd },
       });
+      requestAnimationFrame(() => composerRef.current?.focus?.());
     },
     [insertRefIntoComposer],
   );
