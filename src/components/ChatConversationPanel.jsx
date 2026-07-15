@@ -1790,10 +1790,11 @@ function ChatConversationPanel({
       e.preventDefault();
       e.stopPropagation();
       // 宽度方案与 leftPaneWidthKind 同口径（此处就地推导，避免引用渲染尾部才声明的常量）：
-      // 项目=宽版；文档=按 flowbase 文档类型；代码=窄版(fb=false)。
+      // 项目=宽版；文档=按 flowbase 文档类型；论文双语阅读(paper wide)=宽版(同 flowbase)；代码=窄版(fb=false)。
       const fb =
         chatLayoutMode === "coplanner" ||
-        (chatLayoutMode === "cowriter" && cowriterDocKind === "flowbase");
+        (chatLayoutMode === "cowriter" &&
+          (cowriterDocKind === "flowbase" || (cowriterDocWide && cowriterDocKind === "paper")));
       cowriterResizeTargetIsFlowbaseRef.current = fb;
       cowriterPaneResizeStartX.current = e.clientX;
       cowriterPaneResizeStartWidth.current = fb
@@ -1801,7 +1802,7 @@ function ChatConversationPanel({
         : cowriterPaneWidthRef.current;
       setCowriterPaneResizing(true);
     },
-    [chatLayoutMode, cowriterDocKind],
+    [chatLayoutMode, cowriterDocKind, cowriterDocWide],
   );
 
   const applyCowriterLayoutFromServerPayload = useCallback((payload, opts = {}) => {
@@ -4813,14 +4814,20 @@ function ChatConversationPanel({
   // 三态互斥：任一 mode 命中即左侧分栏可见（几何数学对三者通用，仅内容组件不同）
   const leftPaneVisible = cowriterVisible || coplannerVisible || cocoderVisible;
 
+  // 双语阅读放宽：仅在真实 cowriter 的 paper 文档区生效（切到非 paper 时即便标记残留也不放宽）
+  const cowriterPaneWideActive = cowriterVisible && cowriterDocWide && cowriterDocKind === "paper";
+
   // 左区宽度方案（只有宽/窄两档、共享存储）：项目=宽版(同 flowbase cap + cowriterFlowbasePaneWidth)，
   // 代码=窄版(同普通文档 cap + cowriterPaneWidth)，文档=沿用当前文档类型 cowriterDocKind。
   // 取代散落的 cowriterDocKind==="flowbase" 判定：flowbase/coplanner 共享宽版，document/cocoder 共享窄版。
-  const leftPaneWidthKind = coplannerVisible
-    ? "flowbase"
-    : cocoderVisible
-      ? ""
-      : cowriterDocKind;
+  // 论文双语阅读(paper wide)并入宽版：与 flowbase/coplanner 共用同一套独立持久化宽度 + 可拖拽 + 宽度上限，
+  // 从而与它们完全一致（不再走已删除的双语专属 cap / 强制铺满路径）。
+  const leftPaneWidthKind =
+    coplannerVisible || cowriterPaneWideActive
+      ? "flowbase"
+      : cocoderVisible
+        ? ""
+        : cowriterDocKind;
 
   // 侧栏 aria 标签（wide-tree 下头部渲染的是切换器而非标题文本，标题仅存活于 aria）
   const leftPaneSidebarAriaLabel = coplannerVisible
@@ -4855,19 +4862,17 @@ function ChatConversationPanel({
   // 三态泛化：任一左侧工作区可见（或 boot 骨架）都激活同一套分栏几何。
   const leftPaneLayoutActive = leftPaneVisible || bootDocSkeletonVisible;
 
-  // 双语阅读放宽：仅在真实 cowriter 的 paper 文档区生效（切到非 paper 时即便标记残留也不放宽）
-  const cowriterPaneWideActive = cowriterVisible && cowriterDocWide && cowriterDocKind === "paper";
-
   const cowriterPaneEffectiveWidthPx = useMemo(() => {
     if (!leftPaneLayoutActive) return cowriterPaneWidth;
     // 抽屉无关全宽：文档分栏的显示宽度与「存储宽度的钳制口径」一致，开合抽屉时不视觉跳动。
+    // 双语阅读(paper wide)已在 leftPaneWidthKind 折算为 "flowbase"，故与 flowbase/coplanner 共用
+    // 同一条「独立持久化宽度 + min(userW, 行宽兜底) 可拖拽」路径，宽度上限亦随之对齐。
     const isFlowbase = leftPaneWidthKind === "flowbase";
     return effectiveCowriterPaneWidthPx(
       isFlowbase ? cowriterFlowbasePaneWidth : cowriterPaneWidth,
       cowriterFullRowWidthPx,
       cowriterChromeTextPreset,
       leftPaneWidthKind,
-      cowriterPaneWideActive,
     );
   }, [
     leftPaneLayoutActive,
@@ -4876,7 +4881,6 @@ function ChatConversationPanel({
     cowriterFlowbasePaneWidth,
     cowriterFullRowWidthPx,
     cowriterChromeTextPreset,
-    cowriterPaneWideActive,
   ]);
 
   const effectiveCowriterChatContentMaxPx = useMemo(() => {
