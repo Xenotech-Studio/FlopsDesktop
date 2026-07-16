@@ -241,6 +241,9 @@ function App() {
   const [ttsAutoplay, setTtsAutoplay] = useState(() => readCachedTtsAutoplay());
   /** /models/config.model_thinking_strengths：每个 model_id → 支持的思考强度档列表 */
   const [modelThinkingStrengths, setModelThinkingStrengths] = useState({});
+  /** /models/config.model_capabilities：每个 market_id → 实测能力画像（含 image_understanding / text_reading），
+   *  聊天区据此判定当前模型是否能看图（决定图片附件渲染缩略图还是「图片已隐藏」占位卡片）。 */
+  const [modelCapabilities, setModelCapabilities] = useState({});
   const [usageSummary, setUsageSummary] = useState(null);
   const [usageSummaryError, setUsageSummaryError] = useState(null);
   const [usageSummaryLoading, setUsageSummaryLoading] = useState(false);
@@ -713,6 +716,11 @@ function App() {
         setModelThinkingStrengths(
           res?.model_thinking_strengths && typeof res.model_thinking_strengths === "object" && !Array.isArray(res.model_thinking_strengths)
             ? res.model_thinking_strengths
+            : {},
+        );
+        setModelCapabilities(
+          res?.model_capabilities && typeof res.model_capabilities === "object" && !Array.isArray(res.model_capabilities)
+            ? res.model_capabilities
             : {},
         );
         setSelectedModel(
@@ -2553,6 +2561,7 @@ function App() {
               showTokenUsageInChat={showTokenUsageInChat}
               usageCurrencyDisplay={usageCurrencyDisplay}
               modelThinkingStrengths={modelThinkingStrengths}
+              modelCapabilities={modelCapabilities}
               hideShortThinking={hideShortThinking}
               ttsAutoplay={ttsAutoplay}
               onToggleTtsAutoplay={handleToggleTtsAutoplay}

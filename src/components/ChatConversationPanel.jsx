@@ -9,9 +9,10 @@ import {
   ChatScrollRootContext,
   ConversationAttachmentsContext,
   CocoderRefContext,
+  ModelVisionContext,
 } from "../flops-chat-ui";
 import ChatConversationMessages from "./ChatConversationMessages.jsx";
-import { marketIdOf } from "../utils/models.js";
+import { marketIdOf, modelSupportsVision } from "../utils/models.js";
 import ChatSkeleton from "./ChatSkeleton.jsx";
 import ComposerContextRing from "./ComposerContextRing.jsx";
 import ComposerExecutorPill from "./ComposerExecutorPill.jsx";
@@ -414,6 +415,9 @@ function ChatConversationPanel({
   usageCurrencyDisplay = "both",
   /** 每个 model_id 对应的可下发思考强度档（来自 /api/models/config 的 model_thinking_strengths） */
   modelThinkingStrengths = {},
+  /** 每个 market_id 对应的实测能力画像（来自 /api/models/config 的 model_capabilities）；
+   *  用于判定当前模型是否能看图，决定图片附件渲染缩略图还是「图片已隐藏」占位卡片 */
+  modelCapabilities = {},
   /** 用户偏好：闭合且 < 3s 的思考块不渲染（与 web 一致） */
   hideShortThinking = true,
   /** 语音播放开关：开=连 /api/ws/audio 订阅后端合成语音，关=不连。见 utils/voiceSynthesis.js */
@@ -686,6 +690,14 @@ function ChatConversationPanel({
     const list = m[marketIdOf(selectedModel)];
     return Array.isArray(list) ? list : [];
   }, [modelThinkingStrengths, selectedModel]);
+
+  /** 当前模型是否能看图：与后端 _strip_image_url_parts_for_nonvision_model 同口径判定。
+   *  能力表尚未加载（空）时按支持处理，避免首屏把历史图片闪成占位。 */
+  const visionSupported = useMemo(() => {
+    const caps = modelCapabilities || {};
+    if (typeof caps !== "object" || Object.keys(caps).length === 0) return true;
+    return modelSupportsVision(caps, selectedModel);
+  }, [modelCapabilities, selectedModel]);
 
   /** 切模型时复位 thinkingStrength：优先 adaptive > medium > high > low > enabled；都没有则置空（server 默认）。
    *  与 web Chat.jsx 行为一致。 */
@@ -5773,6 +5785,7 @@ function ChatConversationPanel({
         >
           <div className="chat-area-scroll-inner">
             {messageWindowMeta?.hasOlder ? <ChatSkeleton variant="older" /> : null}
+            <ModelVisionContext.Provider value={visionSupported}>
             <ChatConversationMessages
               chatBottomRef={chatBottomRef}
               chatMessagesScrollRef={chatAreaRef}
@@ -5821,6 +5834,7 @@ function ChatConversationPanel({
               onEditComposerBridgeReady={onEditComposerBridgeReady}
               onEditComposerBridgeClear={onEditComposerBridgeClear}
             />
+            </ModelVisionContext.Provider>
             {reloadPending ? (
               <div className="chat-reload-pending-banner" aria-live="polite">
                 <span className="chat-reload-pending-banner__dot" />
