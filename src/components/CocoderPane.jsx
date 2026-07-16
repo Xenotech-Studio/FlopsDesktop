@@ -67,6 +67,7 @@ export default function CocoderPane({
   onInsertSelectionRef = () => {},
   safeMode = false,
   onToggleSafeMode = () => {},
+  revealTarget = null,
 }) {
   const [treeOpen, setTreeOpen] = useState(false);
   const [fetchedWsRoots, setFetchedWsRoots] = useState({}); // deviceId → wsRoot（中心 map 缺失时惰性补齐）
@@ -200,6 +201,7 @@ export default function CocoderPane({
           onInsertSelectionRef={onInsertSelectionRef}
           safeMode={safeMode}
           onToggleSafeMode={onToggleSafeMode}
+          revealTarget={revealTarget}
         />
       </div>
     </aside>

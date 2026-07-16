@@ -8,6 +8,7 @@ import {
   FlowDocItemMetaProvider,
   ChatScrollRootContext,
   ConversationAttachmentsContext,
+  CocoderRefContext,
 } from "../flops-chat-ui";
 import ChatConversationMessages from "./ChatConversationMessages.jsx";
 import { marketIdOf } from "../utils/models.js";
@@ -1183,6 +1184,9 @@ function ChatConversationPanel({
   const [cocoderAddOpen, setCocoderAddOpen] = useState(false);
   /** Cocoder 保护模式（Safe Mode）：默认关。开启后停自动保存（手动 Cmd+S 仍可存）。随工作区持久化到 cocoder 桶。 */
   const [cocoderSafeMode, setCocoderSafeMode] = useState(false);
+  /** 点击 agent 回复里的代码引用 → 打开 Cocoder 文件后要 reveal+高亮的目标（{nonce,fileKey,lineStart,lineEnd}|null）。 */
+  const [cocoderRevealTarget, setCocoderRevealTarget] = useState(null);
+  const cocoderRevealNonceRef = useRef(0);
   /** 每个执行端的工作区根（local_* 相对路径起点）：deviceId → wsRoot。添加根时由弹窗带出登记；
    *  供 breadcrumb 省略工作区前缀。刷新后为空，由 CocoderPane 惰性 list 补齐。 */
   const [cocoderDeviceWorkspaceRoots, setCocoderDeviceWorkspaceRoots] = useState({});
@@ -2565,6 +2569,23 @@ function ChatConversationPanel({
       }
     },
     [exitLeftPaneLayout, panelId],
+  );
+
+  /** 点击 agent 回复里的代码引用 pill：切到 cocoder、打开该文件、投递一次 reveal（nonce 自增确保重复点也触发）。 */
+  const openCocoderRef = useCallback(
+    ({ deviceId, path, lineStart, lineEnd } = {}) => {
+      const dev = String(deviceId || "").trim();
+      const p = String(path || "").trim();
+      if (!dev || !p) return;
+      switchLeftPaneMode("cocoder");
+      openCocoderFile({ deviceId: dev, path: p });
+      const ls = Number(lineStart) || 1;
+      const le = Number(lineEnd) || ls;
+      cocoderRevealNonceRef.current += 1;
+      // fileKey 与 CocoderFileView 内 loadedFileKeyRef 同构（deviceId:path），供 reveal 判内容是否已就位、防串台。
+      setCocoderRevealTarget({ nonce: cocoderRevealNonceRef.current, fileKey: rootIdFor(dev, p), lineStart: ls, lineEnd: le });
+    },
+    [switchLeftPaneMode, openCocoderFile],
   );
 
   useEffect(() => {
@@ -5673,6 +5694,7 @@ function ChatConversationPanel({
             onInsertSelectionRef={insertCocoderSelectionRef}
             safeMode={cocoderSafeMode}
             onToggleSafeMode={toggleCocoderSafeMode}
+            revealTarget={cocoderRevealTarget}
           />
           <div
             className="cowriter-doc-pane-resize-handle"
@@ -5743,6 +5765,7 @@ function ChatConversationPanel({
         className={`chat-area${conversationDeleted ? " chat-area--conversation-deleted" : ""}`}
       >
         <ConversationAttachmentsContext.Provider value={conversationAttachmentsMap}>
+        <CocoderRefContext.Provider value={openCocoderRef}>
         <ChatScrollRootContext.Provider value={chatAreaRef}>
         <div
           ref={chatAreaRef}
@@ -5809,6 +5832,7 @@ function ChatConversationPanel({
           </div>
         </div>
         </ChatScrollRootContext.Provider>
+        </CocoderRefContext.Provider>
         </ConversationAttachmentsContext.Provider>
       </div>
 

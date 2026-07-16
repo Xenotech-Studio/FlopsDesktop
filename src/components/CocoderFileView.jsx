@@ -1,8 +1,9 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { FileText, Loader2, RefreshCw, AlertTriangle, ChevronRight, Monitor, Circle, Check, X, WrapText, AlignLeft, Palette, Shield, ShieldCheck } from "lucide-react";
-import { EditorState, Compartment } from "@codemirror/state";
+import { EditorState, Compartment, StateField, StateEffect } from "@codemirror/state";
 import {
   EditorView,
+  Decoration,
   keymap,
   lineNumbers,
   highlightActiveLine,
@@ -86,6 +87,31 @@ function isDarkTheme() {
   }
 }
 
+/** 行高亮脉冲：setReveal 塞入 [fromLine,toLine] 整行 decoration，clearReveal 清空。CSS 里 .cocoder-reveal-line 做淡出动画。 */
+const setRevealEffect = StateEffect.define();
+const clearRevealEffect = StateEffect.define();
+const revealField = StateField.define({
+  create: () => Decoration.none,
+  update(deco, tr) {
+    deco = deco.map(tr.changes);
+    for (const e of tr.effects) {
+      if (e.is(setRevealEffect)) {
+        const { fromLine, toLine } = e.value;
+        const ranges = [];
+        const total = tr.state.doc.lines;
+        for (let ln = Math.max(1, fromLine); ln <= Math.min(total, toLine); ln += 1) {
+          ranges.push(Decoration.line({ class: "cocoder-reveal-line" }).range(tr.state.doc.line(ln).from));
+        }
+        deco = Decoration.set(ranges, true);
+      } else if (e.is(clearRevealEffect)) {
+        deco = Decoration.none;
+      }
+    }
+    return deco;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
+
 /** CodeMirror 基础布局主题：只管字号/等宽字体/内边距，颜色（底色/前景/行号/选区）交由四套配色主题控制。 */
 const cmBaseTheme = EditorView.theme({
   "&": { height: "100%", fontSize: "11.5px" },
@@ -97,6 +123,8 @@ const cmBaseTheme = EditorView.theme({
   ".cm-gutters": { border: "none" },
   ".cm-lineNumbers .cm-gutterElement": { padding: "0 12px 0 8px", opacity: "0.55" },
   "&.cm-focused": { outline: "none" },
+  // 选区态（.cm-content 挂了 cm-hide-active-line）隐藏行高亮底色；特指性 0,3,0 > 主题的 .cm-activeLine。
+  ".cm-content.cm-hide-active-line .cm-activeLine": { backgroundColor: "transparent" },
 });
 
 /**
@@ -104,7 +132,7 @@ const cmBaseTheme = EditorView.theme({
  * 大文件（> 512KB 或被后端截断）自动退回只读虚拟滚动视图，避免保存时截断毁文件。
  * @param {object} props { session, file:{ deviceId, path } | null, deviceName, workspaceRoot }
  */
-export default function CocoderFileView({ session, file, deviceName = "", workspaceRoot = "", executorSupportsStat = null, onInsertSelectionRef, safeMode = false, onToggleSafeMode }) {
+export default function CocoderFileView({ session, file, deviceName = "", workspaceRoot = "", executorSupportsStat = null, onInsertSelectionRef, safeMode = false, onToggleSafeMode, revealTarget = null }) {
   const [state, setState] = useState({ status: "idle" }); // idle|loading|ok|error
   const [dark, setDark] = useState(isDarkTheme);
   const [wordWrap, setWordWrap] = useState(() => {
@@ -143,6 +171,9 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
   const saveStatusRef = useRef("idle");
   const baselineRef = useRef(null); // { totalBytes, totalLines, headHash } 外部改动比对基线
   const baselinePendingRef = useRef(false);
+  const revealTimerRef = useRef(0); // 高亮淡出定时器
+  const pendingRevealRef = useRef(null); // 待执行 reveal 目标（{nonce,fileKey,lineStart,lineEnd}）
+  const loadedFileKeyRef = useRef(""); // 当前 CM 视图里装的文件（deviceId:path）；runReveal 判内容是否已就位、防串台
   const handlersRef = useRef({});
   const sessionRef = useRef(session);
   const fileRef = useRef(file);
@@ -306,6 +337,11 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
         indentOnInput(),
         bracketMatching(),
         highlightActiveLine(),
+        // 有选区时给 .cm-content 挂 class；配 cmBaseTheme 里的规则把 .cm-activeLine 底色置透明——
+        // 即「仅光标（空选区）态显示行高亮，选区态隐藏视觉」，highlightActiveLine 的内部 tracking 不动。
+        EditorView.contentAttributes.compute(["selection"], (st) =>
+          st.selection.main.empty ? {} : { class: "cm-hide-active-line" },
+        ),
         langCompRef.current.of(languageExtFor(fileName) || []),
         themeCompRef.current.of(pickCocoderTheme(themeModeRef.current, dark)),
         wrapCompRef.current.of(wrapRef.current ? [EditorView.lineWrapping] : []),
@@ -319,6 +355,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
         EditorView.updateListener.of((u) => {
           if (u.docChanged) handlersRef.current.onDocChanged?.();
         }),
+        revealField,
         cmBaseTheme,
       ],
     });
@@ -334,6 +371,29 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
     applyingRemoteRef.current = false;
   };
 
+  // 执行一次 reveal：滚到目标行居中 + 整行高亮脉冲（1.2s 后清）。仅当视图里装的正是目标文件时才跑（防串台）。
+  const runReveal = () => {
+    const rt = pendingRevealRef.current;
+    const view = viewRef.current;
+    if (!rt || !view) return;
+    if (rt.fileKey && loadedFileKeyRef.current !== rt.fileKey) return; // 内容尚未是目标文件（还在加载）
+    const doc = view.state.doc;
+    const ls = Math.max(1, Math.min(Number(rt.lineStart) || 1, doc.lines));
+    const le = Math.max(ls, Math.min(Number(rt.lineEnd) || ls, doc.lines));
+    const from = doc.line(ls).from;
+    const to = doc.line(le).to;
+    view.dispatch({
+      // 选中目标行段（anchor 在段首、head 在段尾）：高亮脉冲的同时那段代码也被 CM6 选中。
+      selection: { anchor: from, head: to },
+      effects: [EditorView.scrollIntoView(from, { y: "center" }), setRevealEffect.of({ fromLine: ls, toLine: le })],
+    });
+    pendingRevealRef.current = null;
+    if (revealTimerRef.current) clearTimeout(revealTimerRef.current);
+    revealTimerRef.current = setTimeout(() => {
+      if (viewRef.current) viewRef.current.dispatch({ effects: clearRevealEffect.of(null) });
+    }, 1200);
+  };
+
   // 内容就位 → 建/更 CodeMirror。editor 模式：首次建视图、后续 dispatch 换文（不销毁重建）。readonly：销毁视图。
   useEffect(() => {
     if (state.status !== "ok") return; // loading/idle/error：保留既有视图，切文件不闪
@@ -342,6 +402,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
         viewRef.current.destroy();
         viewRef.current = null;
       }
+      loadedFileKeyRef.current = "";
       return;
     }
     const host = hostRef.current;
@@ -351,8 +412,17 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
     } else if (viewRef.current.state.doc.toString() !== state.content) {
       applyRemoteDoc(viewRef.current, state.content);
     }
+    loadedFileKeyRef.current = file ? `${file.deviceId}:${file.path}` : "";
     refreshBaseline();
+    runReveal(); // 文件刚加载完 → 若有待执行的 reveal（点引用打开新文件的情形），此刻兑现
   }, [state, mode]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 收到新的 reveal 目标（nonce 变）：暂存并尝试立即执行（目标文件已经打开且加载好的情形）。
+  useEffect(() => {
+    if (!revealTarget) return;
+    pendingRevealRef.current = revealTarget;
+    runReveal();
+  }, [revealTarget?.nonce]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 主题切换：仅 reconfigure theme compartment，不重建。
   useEffect(() => {
@@ -378,6 +448,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
       }
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
       if (savedFadeRef.current) clearTimeout(savedFadeRef.current);
+      if (revealTimerRef.current) clearTimeout(revealTimerRef.current);
     },
     [],
   );
