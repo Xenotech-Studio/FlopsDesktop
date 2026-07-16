@@ -992,6 +992,8 @@ function ChatConversationPanel({
   const [isFileDragging, setIsFileDragging] = useState(false);
   /** 拖拽悬停的目标区：'ref'=左(本地地址引用) / 'attach'=右(附件)；null=未定 */
   const [dropZone, setDropZone] = useState(null);
+  /** 悬停右区(附件)但拖的是文件夹：附件区禁投放（dropEffect=none + overlay 灰掉/not-allowed）。 */
+  const [dropZoneForbidden, setDropZoneForbidden] = useState(false);
   /** 拖文件夹到右区(附件)时的「不支持」提示 toast（右区只接受文件，文件夹须走左区引用）。 */
   const [dropFolderHint, setDropFolderHint] = useState(false);
   const dropFolderHintTimerRef = useRef(null);
@@ -1023,6 +1025,26 @@ function ChatConversationPanel({
     const files = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
     return files.map((file) => ({ file, isDir: false }));
   };
+  /**
+   * dragover 期间「拖的是否含文件夹」判定。注意：dragover 时 Chromium 的拖拽数据仓处于「保护模式」，
+   * getAsFile()/webkitGetAsEntry() 通常返回 null（仅 drop 时才可读），故此处：
+   *   1) 优先 webkitGetAsEntry()——拿得到 entry 就精确判目录（若本 Electron 在 dragover 已放开则零误判）；
+   *   2) entry 为 null 时退回启发式 `type === ""`——目录恒为空 MIME。局限：无扩展名文件（Makefile/LICENSE 等）
+   *      也报空 MIME，会被误判为「疑似目录」而在悬停时禁投放；真正 drop 时 buildDropEntries 仍精确放行/拦截。
+   */
+  const dragHasFolder = (e) => {
+    const items = e.dataTransfer?.items ? Array.from(e.dataTransfer.items).filter((it) => it.kind === "file") : [];
+    if (!items.length) return false;
+    return items.some((it) => {
+      try {
+        const entry = it.webkitGetAsEntry?.();
+        if (entry) return !!entry.isDirectory; // 精确路径
+      } catch {
+        /* ignore，落到启发式 */
+      }
+      return it.type === ""; // 保护模式退化：空 MIME=疑似目录
+    });
+  };
   /** 按指针 X 落在 onDrop 元素的左半还是右半判定目标区 */
   const dropZoneFromEvent = (e) => {
     const rect = e.currentTarget?.getBoundingClientRect?.();
@@ -1046,8 +1068,12 @@ function ChatConversationPanel({
   const onChatPageDragOver = useCallback((e) => {
     if (!dragHasFiles(e)) return;
     e.preventDefault();
-    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
-    setDropZone(dropZoneFromEvent(e));
+    const zone = dropZoneFromEvent(e);
+    // 右区(附件)不收文件夹：悬停即给禁投放反馈——dropEffect=none（OS 显示禁止光标、松手不触发 drop）。
+    const forbidden = zone === "attach" && dragHasFolder(e);
+    if (e.dataTransfer) e.dataTransfer.dropEffect = forbidden ? "none" : "copy";
+    setDropZone(zone);
+    setDropZoneForbidden(forbidden);
   }, []);
   const onChatPageDragLeave = useCallback((e) => {
     if (!dragHasFiles(e)) return;
@@ -1055,6 +1081,7 @@ function ChatConversationPanel({
     if (fileDragDepthRef.current === 0) {
       setIsFileDragging(false);
       setDropZone(null);
+      setDropZoneForbidden(false);
     }
   }, []);
   /**
@@ -1116,6 +1143,7 @@ function ChatConversationPanel({
       setIsFileDragging(false);
       const zone = dropZoneFromEvent(e);
       setDropZone(null);
+      setDropZoneForbidden(false);
       if (conversationDeleted) return;
       const entries = buildDropEntries(e);
       if (entries.length === 0) return;
@@ -1155,6 +1183,7 @@ function ChatConversationPanel({
       fileDragDepthRef.current = 0;
       setIsFileDragging(false);
       setDropZone(null);
+      setDropZoneForbidden(false);
     };
     window.addEventListener("blur", reset);
     window.addEventListener("dragend", reset);
@@ -5895,12 +5924,16 @@ function ChatConversationPanel({
             </div>
             <div
               className={`chat-file-drop-overlay__zone chat-file-drop-overlay__zone--attach${
-                dropZone === "attach" ? " is-active" : ""
+                dropZone === "attach" ? (dropZoneForbidden ? " is-forbidden" : " is-active") : ""
               }`}
             >
               <div className="chat-file-drop-overlay__card">
-                <div className="chat-file-drop-overlay__title">作为附件添加</div>
-                <div className="chat-file-drop-overlay__hint">上传文件内容到对话（仅文件，不含文件夹）</div>
+                <div className="chat-file-drop-overlay__title">
+                  {dropZoneForbidden ? "文件夹不能作为附件" : "作为附件添加"}
+                </div>
+                <div className="chat-file-drop-overlay__hint">
+                  {dropZoneForbidden ? "请拖到左侧「作为本地地址引用」" : "上传文件内容到对话（仅文件，不含文件夹）"}
+                </div>
               </div>
             </div>
           </div>

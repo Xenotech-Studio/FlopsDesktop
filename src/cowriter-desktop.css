@@ -116,6 +116,14 @@
   border-color: var(--color-text-body, #262626);
   background: color-mix(in srgb, var(--color-text-body, #262626) 7%, transparent);
 }
+/* 右区拖入文件夹：禁投放态——灰掉 + not-allowed 光标（OS 层禁止光标由 dropEffect=none 驱动，此处补渲染反馈）。 */
+.chat-file-drop-overlay__zone.is-forbidden {
+  border-color: var(--color-border, #d4d4d4);
+  border-style: solid;
+  background: color-mix(in srgb, var(--color-text-muted, #737373) 8%, transparent);
+  opacity: 0.5;
+  cursor: not-allowed;
+}
 @keyframes chat-file-drop-overlay-fade-in {
   from { opacity: 0; }
   to { opacity: 1; }
