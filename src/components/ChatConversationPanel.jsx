@@ -920,6 +920,61 @@ function ChatConversationPanel({
   const getServerBaseUrlRef = useRef(getServerBaseUrl);
   getServerBaseUrlRef.current = getServerBaseUrl;
 
+  /** Coplanner 任务节点「引用给 AI」：
+   *  mode='task'    → flowtask_task 引用（pointer 模式，content_md 空；后端投影成"用 show_task_tree_in_project
+   *                   定位该任务"提示，agent 按需自取实时状态）。
+   *  mode='subtree' → flowtask_subtree 引用（excerpt 模式；插入时先拉「该任务 + 全部后代」文本子树内嵌 content_md，
+   *                   让 agent 发送时即拿到完整前置依赖链，无需逐个 fetch）。 */
+  const insertFlowtaskTaskRef = useCallback(
+    async ({ taskId, projectId, title, mode = "task" } = {}) => {
+      const tid = String(taskId || "").trim();
+      const pid = String(projectId || "").trim();
+      if (!tid || !pid) return;
+      const name = String(title || "").trim() || "任务";
+      if (mode === "subtree") {
+        let treeText = "";
+        let count = 0;
+        try {
+          const base = getServerBaseUrl();
+          const res = await fetch(
+            `${base}/api/flowtask/task_subtree?project_id=${encodeURIComponent(pid)}&task_id=${encodeURIComponent(tid)}`,
+            { headers: getAuthHeaders() },
+          );
+          if (res.ok) {
+            const data = await res.json();
+            treeText = typeof data?.tree === "string" ? data.tree : "";
+            count = typeof data?.task_count === "number" ? data.task_count : 0;
+          } else {
+            console.warn("[coplanner] task_subtree fetch failed", res.status);
+          }
+        } catch (e) {
+          console.warn("[coplanner] task_subtree fetch error", e);
+        }
+        insertRefIntoComposer({
+          key: `flowtask_subtree:${pid}:${tid}`,
+          kind: "flowtask_subtree",
+          title: `${name} +子树`,
+          mention_text: `@${truncateMentionTitle(name)} +子树`,
+          content_md: treeText, // 非空 → excerpt 模式，直接内嵌子树文本
+          char_count: treeText.length,
+          source: { task_id: tid, project_id: pid, task_count: count },
+        });
+      } else {
+        insertRefIntoComposer({
+          key: `flowtask_task:${pid}:${tid}`,
+          kind: "flowtask_task",
+          title: name,
+          mention_text: `@${truncateMentionTitle(name)}`,
+          content_md: "", // 空 → pointer 模式，agent 按 hint 用工具自取实时任务状态
+          char_count: 0,
+          source: { task_id: tid, project_id: pid },
+        });
+      }
+      requestAnimationFrame(() => composerRef.current?.focus?.());
+    },
+    [insertRefIntoComposer, getAuthHeaders, getServerBaseUrl],
+  );
+
   const {
     pendingAttachments,
     attachmentInputRef,
@@ -5736,6 +5791,7 @@ function ChatConversationPanel({
             activeLayoutModes={activeLeftPaneModes}
             focusTaskRequest={coplannerFocusTask}
             onFocusResult={handleCoplannerFocusResult}
+            onInsertTaskRef={insertFlowtaskTaskRef}
           />
           {coplannerFocusToast ? (
             <div className="coplanner-focus-toast" role="status">

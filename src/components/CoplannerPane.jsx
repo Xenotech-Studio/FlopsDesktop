@@ -100,6 +100,8 @@ export default function CoplannerPane({
   focusTaskRequest = null,
   /** 聚焦结果回调 onFocusResult(taskId, success)：透传给 ProjectGraphPanel→FlowChart，供来源卡飘 toast。 */
   onFocusResult = null,
+  /** 任务「引用给 AI」回调 onInsertTaskRef({taskId,projectId,title,mode})：透传给 ProjectGraphPanel 悬浮控件。 */
+  onInsertTaskRef = null,
 }) {
   const ids = useMemo(
     () => (Array.isArray(openProjectIds) ? openProjectIds.map((x) => String(x)) : []),
@@ -244,7 +246,7 @@ export default function CoplannerPane({
         // `activeTab === 'graph' ? <ProjectGraphPanel/> : null`。切回激活时按 activeId remount 从服务端重载。
         isActive ? (
           <div className="coplanner-graph-host" ref={graphHostRef}>
-            <ProjectGraphPanel key={activeId} projectId={activeId} userId={userId} unorganizedTopOffset={44} unorganizedLeftOffset={16} sidebarId="coplanner-task-inspector" uiSize="small" sidebarDefaultWidth={325} layout={graphLayout} focusTaskRequest={focusTaskRequest} onFocusResult={onFocusResult} />
+            <ProjectGraphPanel key={activeId} projectId={activeId} userId={userId} unorganizedTopOffset={44} unorganizedLeftOffset={16} sidebarId="coplanner-task-inspector" uiSize="small" sidebarDefaultWidth={325} layout={graphLayout} focusTaskRequest={focusTaskRequest} onFocusResult={onFocusResult} onInsertTaskRef={onInsertTaskRef} />
           </div>
         ) : null
       ) : (
