@@ -114,6 +114,28 @@
   cursor: pointer;
 }
 .cocoder-tree-root-action:hover { background: var(--color-bg-quaternary); color: var(--color-text-primary); }
+/* 目录行「引用给 AI」按钮：右对齐、hover/键盘聚焦整行时才显形（VS Code 式），点击 stopPropagation 不触发展开。 */
+.cocoder-tree-row-action {
+  flex-shrink: 0;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+.cocoder-tree-row:hover .cocoder-tree-row-action,
+.cocoder-tree-row:focus-within .cocoder-tree-row-action { opacity: 1; }
+.cocoder-tree-row-action:hover { background: var(--color-bg-quaternary); color: var(--color-text-primary); }
+/* 覆盖 `.cocoder-tree-row svg { opacity: 0.4 }` 的图标压暗，让引用按钮图标随按钮自身显隐。 */
+.cocoder-tree-row-action svg { opacity: 1; color: currentColor; }
 /* 保护模式指示盾牌：强调色、纯显示（无按钮 hover），与工具栏 active 盾牌视觉一致 */
 .cocoder-tree-root-safe { color: var(--color-text-tertiary); cursor: default; }
 .cocoder-tree-root-safe:hover { color: var(--color-text-tertiary); background: transparent; }

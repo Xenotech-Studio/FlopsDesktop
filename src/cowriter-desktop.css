@@ -82,6 +82,26 @@
   padding: 28px;
   animation: chat-file-drop-overlay-fade-in 90ms ease-out;
 }
+
+/* 拖文件夹到右区(附件)时的「不支持」提示 toast：chat-body-main 底部居中黑底白字，~2.6s 后由 JS 卸载。 */
+.chat-drop-folder-toast {
+  position: absolute;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  z-index: 70;
+  max-width: calc(100% - 48px);
+  padding: 8px 14px;
+  border-radius: 10px;
+  background: rgba(20, 20, 24, 0.92);
+  color: #fff;
+  font-size: 13px;
+  line-height: 1.4;
+  text-align: center;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.3);
+  pointer-events: none;
+  animation: coplanner-focus-toast-in 0.18s ease-out both;
+}
 .chat-file-drop-overlay__zone {
   flex: 1 1 50%;
   min-width: 0;

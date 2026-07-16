@@ -860,6 +860,27 @@ function ChatConversationPanel({
     },
     [insertRefIntoComposer],
   );
+  /** Cocoder 文件树：目录节点「引用给 AI」→ local_dir 引用（pointer 模式，content_md 空；
+   *  后端投影成列目录/按需读提示，agent 自取）。mention 尾部加「/」明示是目录。 */
+  const insertCocoderDirRef = useCallback(
+    ({ path, name, deviceId } = {}) => {
+      const p = String(path || "").trim();
+      if (!p) return;
+      const dev = String(deviceId || "").trim();
+      const fname = String(name || p.split(/[\\/]/).pop() || "文件夹");
+      insertRefIntoComposer({
+        key: `local_dir:${dev}:${p}`,
+        kind: "local_dir",
+        title: fname,
+        mention_text: `@${fname}/`,
+        content_md: "", // 空 → pointer 模式，不炸上下文；agent 按 hint 列目录/取文件
+        char_count: 0,
+        source: { path: p, device_id: dev || undefined },
+      });
+      requestAnimationFrame(() => composerRef.current?.focus?.());
+    },
+    [insertRefIntoComposer],
+  );
   const chatBottomRef = useRef(null);
   const virtualMessageListRef = useRef(null);
   const olderScrollRestoreRef = useRef(null);
@@ -916,6 +937,37 @@ function ChatConversationPanel({
   const [isFileDragging, setIsFileDragging] = useState(false);
   /** 拖拽悬停的目标区：'ref'=左(本地地址引用) / 'attach'=右(附件)；null=未定 */
   const [dropZone, setDropZone] = useState(null);
+  /** 拖文件夹到右区(附件)时的「不支持」提示 toast（右区只接受文件，文件夹须走左区引用）。 */
+  const [dropFolderHint, setDropFolderHint] = useState(false);
+  const dropFolderHintTimerRef = useRef(null);
+  const showDropFolderHint = useCallback(() => {
+    setDropFolderHint(true);
+    if (dropFolderHintTimerRef.current) clearTimeout(dropFolderHintTimerRef.current);
+    dropFolderHintTimerRef.current = setTimeout(() => setDropFolderHint(false), 2600);
+  }, []);
+  /**
+   * onDrop 时把拖入项归一成 [{ file, isDir }]：优先经 dataTransfer.items 的 webkitGetAsEntry()
+   * 同步判定目录（须在事件内同步取，异步后 items 失效）；无 items 时退回 files 列表（全按文件）。
+   */
+  const buildDropEntries = (e) => {
+    const items = e.dataTransfer?.items ? Array.from(e.dataTransfer.items).filter((it) => it.kind === "file") : [];
+    if (items.length) {
+      return items
+        .map((it) => {
+          let isDir = false;
+          try {
+            const entry = it.webkitGetAsEntry?.();
+            isDir = !!(entry && entry.isDirectory);
+          } catch {
+            isDir = false;
+          }
+          return { file: it.getAsFile?.() || null, isDir };
+        })
+        .filter((x) => x.file);
+    }
+    const files = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+    return files.map((file) => ({ file, isDir: false }));
+  };
   /** 按指针 X 落在 onDrop 元素的左半还是右半判定目标区 */
   const dropZoneFromEvent = (e) => {
     const rect = e.currentTarget?.getBoundingClientRect?.();
@@ -951,36 +1003,53 @@ function ChatConversationPanel({
     }
   }, []);
   /**
-   * 左区「本地地址引用」：取每个文件的本地绝对路径，按后端正版 `local_file_full` 契约插入 composer
-   * （pointer 模式：content_md 为空，后端投影成 `local_read_file(path=..., device_id=...)` 提示，agent 按需读）。
-   * device_id = 本机执行端（拖入的是本桌面上的文件，故用 session.device_id）。拿不到路径(非 Electron)兜底转附件。
+   * 左区「本地地址引用」：取每个拖入项的本地绝对路径，按后端正版契约插入 composer（pointer 模式：
+   * content_md 空，后端投影成 `local_read_file`/`local_list_dir` 提示，agent 按需读）。目录 → `local_dir`，
+   * 文件 → `local_file_full`。device_id = 本机执行端（拖入的是本桌面上的项，故用 session.device_id）。
+   * 拿不到路径(非 Electron) 的文件兜底转附件；目录无法转附件，静默跳过。
    */
-  const insertLocalPathRefsFromFiles = useCallback(
-    (fileList) => {
-      const files = Array.from(fileList || []);
+  const insertLocalPathRefsFromEntries = useCallback(
+    (entries) => {
+      const list = Array.isArray(entries) ? entries : [];
       const deviceId = String(session?.device_id || "").trim();
       let inserted = 0;
-      for (const f of files) {
+      const fallbackFiles = [];
+      for (const { file, isDir } of list) {
         let p = "";
         try {
-          p = coreApi?.getDroppedFilePath?.(f) || "";
+          p = coreApi?.getDroppedFilePath?.(file) || "";
         } catch {
           p = "";
         }
-        if (!p) continue;
-        const name = p.split(/[\\/]/).pop() || f.name || "文件";
-        insertRefIntoComposer({
-          key: `local_file_full:${deviceId}:${p}`,
-          kind: "local_file_full",
-          title: name,
-          mention_text: `@${name}`,
-          content_md: "", // 空 → pointer 模式，不炸上下文；agent 按 hint 自取
-          char_count: 0,
-          source: { path: p, device_id: deviceId || undefined },
-        });
+        if (!p) {
+          if (!isDir && file) fallbackFiles.push(file);
+          continue;
+        }
+        const name = p.split(/[\\/]/).pop() || file?.name || (isDir ? "文件夹" : "文件");
+        insertRefIntoComposer(
+          isDir
+            ? {
+                key: `local_dir:${deviceId}:${p}`,
+                kind: "local_dir",
+                title: name,
+                mention_text: `@${name}/`,
+                content_md: "",
+                char_count: 0,
+                source: { path: p, device_id: deviceId || undefined },
+              }
+            : {
+                key: `local_file_full:${deviceId}:${p}`,
+                kind: "local_file_full",
+                title: name,
+                mention_text: `@${name}`,
+                content_md: "", // 空 → pointer 模式，不炸上下文；agent 按 hint 自取
+                char_count: 0,
+                source: { path: p, device_id: deviceId || undefined },
+              },
+        );
         inserted += 1;
       }
-      if (inserted === 0 && files.length > 0) handleAttachmentFiles(fileList);
+      if (inserted === 0 && fallbackFiles.length > 0) handleAttachmentFiles(fallbackFiles);
     },
     [coreApi, insertRefIntoComposer, handleAttachmentFiles, session?.device_id],
   );
@@ -993,12 +1062,18 @@ function ChatConversationPanel({
       const zone = dropZoneFromEvent(e);
       setDropZone(null);
       if (conversationDeleted) return;
-      const dropped = e.dataTransfer?.files;
-      if (!dropped || dropped.length === 0) return;
-      if (zone === "ref") insertLocalPathRefsFromFiles(dropped);
-      else handleAttachmentFiles(dropped);
+      const entries = buildDropEntries(e);
+      if (entries.length === 0) return;
+      if (zone === "ref") {
+        insertLocalPathRefsFromEntries(entries);
+      } else {
+        // 右区=附件：只接受文件，文件夹无法作为附件上传 → 过滤掉并飘提示引导用户改拖左区。
+        const files = entries.filter((x) => !x.isDir).map((x) => x.file);
+        if (entries.some((x) => x.isDir)) showDropFolderHint();
+        if (files.length > 0) handleAttachmentFiles(files);
+      }
     },
-    [conversationDeleted, handleAttachmentFiles, insertLocalPathRefsFromFiles],
+    [conversationDeleted, handleAttachmentFiles, insertLocalPathRefsFromEntries, showDropFolderHint],
   );
   /*
    * 粘贴：剪贴板只有 Files（截图 / Copy Image）时阻止默认，防止 Slate 塞空 fragment；
@@ -5524,6 +5599,7 @@ function ChatConversationPanel({
               deviceLabels={cocoderDeviceLabels}
               activeFileKey={cocoderActiveFile ? `${cocoderActiveFile.deviceId} ${cocoderActiveFile.path}` : ""}
               onOpenFile={openCocoderFile}
+              onInsertDirRef={insertCocoderDirRef}
               onRemoveRoot={removeCocoderRoot}
               safeMode={cocoderSafeMode}
               onToggleSafeMode={toggleCocoderSafeMode}
@@ -5704,6 +5780,7 @@ function ChatConversationPanel({
             onCloseFile={closeCocoderFile}
             onRemoveRoot={removeCocoderRoot}
             onInsertSelectionRef={insertCocoderSelectionRef}
+            onInsertDirRef={insertCocoderDirRef}
             safeMode={cocoderSafeMode}
             onToggleSafeMode={toggleCocoderSafeMode}
             revealTarget={cocoderRevealTarget}
@@ -5767,9 +5844,14 @@ function ChatConversationPanel({
             >
               <div className="chat-file-drop-overlay__card">
                 <div className="chat-file-drop-overlay__title">作为附件添加</div>
-                <div className="chat-file-drop-overlay__hint">上传文件内容到对话</div>
+                <div className="chat-file-drop-overlay__hint">上传文件内容到对话（仅文件，不含文件夹）</div>
               </div>
             </div>
+          </div>
+        ) : null}
+        {dropFolderHint ? (
+          <div className="chat-drop-folder-toast" role="status">
+            文件夹不能作为附件上传，请拖到左侧「作为本地地址引用」
           </div>
         ) : null}
       <div className="chat-body-main__stack">

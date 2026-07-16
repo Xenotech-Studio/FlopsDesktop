@@ -65,6 +65,7 @@ export default function CocoderPane({
   onCloseFile = () => {},
   onRemoveRoot = () => {},
   onInsertSelectionRef = () => {},
+  onInsertDirRef = null,
   safeMode = false,
   onToggleSafeMode = () => {},
   revealTarget = null,
@@ -152,6 +153,7 @@ export default function CocoderPane({
               deviceLabels={deviceLabels}
               activeFileKey={activeFile ? `${activeFile.deviceId} ${activeFile.path}` : ""}
               onOpenFile={openFileAndCloseDrawer}
+              onInsertDirRef={onInsertDirRef}
               onRemoveRoot={onRemoveRoot}
               headerSlot={<span className="cowriter-flowdoc-tree-panel-title">代码目录</span>}
               safeMode={safeMode}
