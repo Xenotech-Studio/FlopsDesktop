@@ -549,7 +549,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
         <span className="cocoder-view-toolbar">
           <UsageHoverTooltip
             content={themeMode === "gray" ? "纯灰阶配色，点击切换到 VS Code 彩色" : "VS Code 彩色配色，点击切换到纯灰阶"}
-            placement="above"
+            placement="below"
             align="end"
             showDelayMs={120}
           >
@@ -560,7 +560,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
 
           <UsageHoverTooltip
             content={wordWrap ? "自动换行中，点击关闭" : "已关闭自动换行，点击开启"}
-            placement="above"
+            placement="below"
             align="end"
             showDelayMs={120}
           >
@@ -569,24 +569,16 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
             </button>
           </UsageHoverTooltip>
 
-          {typeof onToggleSafeMode === "function" && safeMode ? (
+          {safeMode ? (
             <UsageHoverTooltip
-              content={safeMode
-                ? "保护模式已开启 · 自动保存已关闭 · 按 Cmd/Ctrl+S 手动保存 · 点击关闭"
-                : "保护模式已关闭 · 编辑后自动保存 · 点击开启（防止误改远端文件）"}
-              placement="above"
+              content="保护模式已开启 · 自动保存已关闭 · 按 Cmd/Ctrl+S 手动保存"
+              placement="below"
               align="end"
               showDelayMs={120}
             >
-              <button
-                type="button"
-                className={`cocoder-view-reload${safeMode ? " cocoder-view-reload--active" : ""}`}
-                aria-label="切换保护模式"
-                aria-pressed={safeMode}
-                onClick={onToggleSafeMode}
-              >
-                {safeMode ? <ShieldCheck size={13} aria-hidden /> : <Shield size={13} aria-hidden />}
-              </button>
+              <span className="cocoder-view-reload cocoder-view-reload--active" aria-label="保护模式已开启">
+                <ShieldCheck size={13} aria-hidden />
+              </span>
             </UsageHoverTooltip>
           ) : null}
 
@@ -595,7 +587,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
           {executorSupportsStat === true ? null : executorSupportsStat === false ? (
             <UsageHoverTooltip
               content="每 4 秒自动检查更新，点击可立即手动刷新。升级执行端到最新版即可开启 0.5 秒自动文件同步。"
-              placement="above"
+              placement="below"
               align="end"
               showDelayMs={120}
             >
