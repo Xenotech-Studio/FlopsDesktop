@@ -6,8 +6,10 @@ import "./ThinkingBlock.css";
 // 「短思考」阈值：闭合后耗时低于该值且用户开启了隐藏选项，则整块不渲染。
 // 经验值——3 秒以内的思考通常对回答理解没什么增益，主要是干扰阅读。
 const SHORT_THINKING_HIDE_SEC = 3;
+// 文本长度例外：≥200 字的思考无论跑多快都保留，因为内容足够有价值
+const SHORT_THINKING_MIN_CHARS = 200;
 
-export default function ThinkingBlock({ block, hideShortThinking = true }) {
+export default function ThinkingBlock({ block, hideShortThinking = false }) {
   const content = typeof block?.content === "string" ? block.content : "";
   const closed = !!block?.closed;
   // 流式时默认展开（但 body 限高滚动）；结束后默认折叠为一行小字
@@ -51,8 +53,11 @@ export default function ThinkingBlock({ block, hideShortThinking = true }) {
   }
   // 隐藏短思考：用户偏好开启时，闭合且耗时 < 阈值的整块不显示。流式（!closed）始终保留，
   // 让用户在等模型时仍能看到「Thinking...」进度，等真正闭合后再决定是否藏起来。
+  // 例外：≥200 字的思考内容足够有价值，无论耗时多短都保留。
   if (closed && hideShortThinking && typeof seconds === "number" && seconds < SHORT_THINKING_HIDE_SEC) {
-    return null;
+    if (!(typeof content === "string" && content.length >= SHORT_THINKING_MIN_CHARS)) {
+      return null;
+    }
   }
 
   const formatSeconds = (s) => {

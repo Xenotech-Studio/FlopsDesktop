@@ -83,7 +83,7 @@ function ChatConversationMessagesInner({
   contextCompressPlacement,
   showTokenUsageInChat,
   usageCurrencyDisplay,
-  hideShortThinking = true,
+  hideShortThinking = false,
   modelPriceReference,
   selectedModel,
   toolCardViewMode,

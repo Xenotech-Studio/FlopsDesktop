@@ -235,7 +235,7 @@ function App() {
   const [showTokenUsageInChat, setShowTokenUsageInChat] = useState(true);
   const [usageCurrencyDisplay, setUsageCurrencyDisplay] = useState(() => normalizeUsageCurrencyMode());
   /** 用户偏好：闭合且 < 3s 的短思考整块不渲染（默认开启，与 web 一致） */
-  const [hideShortThinking, setHideShortThinking] = useState(true);
+  const [hideShortThinking, setHideShortThinking] = useState(false);
   /** TTS 语音自动播放开关：LLM 回复流式文本自动转语音朗读（见 utils/voiceAutoPlay.js）。
    *  后端 layout-preferences.tts_autoplay 为准（跨端同步），localStorage 仅启动缓存。默认关闭。 */
   const [ttsAutoplay, setTtsAutoplay] = useState(() => readCachedTtsAutoplay());

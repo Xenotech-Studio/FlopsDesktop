@@ -419,7 +419,7 @@ function ChatConversationPanel({
    *  用于判定当前模型是否能看图，决定图片附件渲染缩略图还是「图片已隐藏」占位卡片 */
   modelCapabilities = {},
   /** 用户偏好：闭合且 < 3s 的思考块不渲染（与 web 一致） */
-  hideShortThinking = true,
+  hideShortThinking = false,
   /** 语音播放开关：开=连 /api/ws/audio 订阅后端合成语音，关=不连。见 utils/voiceSynthesis.js */
   ttsAutoplay = false,
   /**
