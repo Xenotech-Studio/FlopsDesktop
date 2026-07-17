@@ -5,6 +5,7 @@ import { MarkdownContent, ContextCompressDivider, UserMessageBubbleRow } from '.
 import { formatUsageHoverDetail, formatUsageTiny } from '../utils/formatUsage.js';
 import { globalVoiceAudio } from '../utils/globalVoiceAudio.js';
 import TaskEventCard from './TaskEventCard.jsx';
+import AssistantMarkdownWithRefs from './AssistantMarkdownWithRefs.jsx';
 
 /**
  * ask_user_question 卡的内容签名：仅取各问的 header+question 文本（不含选项 / 不依赖 result 状态 / 格式差异），
@@ -663,7 +664,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                 />
               ) : null}
               <div className="assistant-text-block">
-                <MarkdownContent
+                <AssistantMarkdownWithRefs
                   deferredMarkdown={pinContinueStream ? false : undefined}
                   text={msg.content || ''}
                   showCopyButton={!hideStreamToolbar}

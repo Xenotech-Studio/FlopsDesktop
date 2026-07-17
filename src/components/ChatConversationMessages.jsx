@@ -1,7 +1,6 @@
 import React, { Fragment, memo, useCallback, useMemo } from "react";
 import {
   mergeDocumentBlocks,
-  MarkdownContent,
   ToolBlockRenderer,
   ToolPackageNavLineContent,
   ContextCompressDivider,
@@ -14,6 +13,7 @@ import { formatUsageTiny, formatUsageHoverDetail } from "../utils/formatUsage.js
 import { isToolPackageNav } from "../utils/chatToolPackageNav.js";
 import VirtualMessageList from "./VirtualMessageList.jsx";
 import ChatSkeleton from "./ChatSkeleton.jsx";
+import AssistantMarkdownWithRefs from "./AssistantMarkdownWithRefs.jsx";
 
 function arePropsEqual(prev, next) {
   return (
@@ -176,7 +176,7 @@ function ChatConversationMessagesInner({
               : undefined;
         return (
           <div key={`${keyPrefix}-text-${blockIdx}`} className="assistant-text-block">
-            <MarkdownContent
+            <AssistantMarkdownWithRefs
               text={block.content}
               showCopyButton={regenOpts?.showCopyButton ?? false}
               showRegenerateButton={regenOpts?.showRegenerateButton ?? false}
