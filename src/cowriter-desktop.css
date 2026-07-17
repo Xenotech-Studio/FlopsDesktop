@@ -1965,6 +1965,7 @@ html[data-theme="dark"] .cowriter-flowdoc-tree-panel-close:hover {
 }
 
 .cowriter-flowdoc-tree-row {
+  position: relative;
   display: flex;
   flex-direction: row;
   align-items: center;
@@ -2104,6 +2105,165 @@ html[data-theme="dark"] .cowriter-flowdoc-tree-panel-close:hover {
   color: var(--color-text, #111111);
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+
+/* ---- 拖拽 / 右键菜单 / 内联重命名 ---- */
+
+/* 被拖起的行淡出 */
+.cowriter-flowdoc-tree-row--dragging {
+  opacity: 0.45;
+}
+
+/* 拖放指示只覆盖「节点内容区」：从缩进量(--fdt-indent，含 chevron 起点)到右侧 padding，
+   不再随整行宽度贯穿到面板/窗口左缘。用绝对定位伪元素而非 row 自身的 border/box-shadow。 */
+
+/* 拖入容器内：内容区高亮框（中性灰边框 + 浅灰背景，pointer-events:none，文字仍清晰可读） */
+.cowriter-flowdoc-tree-row--drop-inside::after {
+  content: "";
+  position: absolute;
+  left: var(--fdt-indent, 10px);
+  right: 8px;
+  top: 2px;
+  bottom: 2px;
+  background: rgba(128, 128, 128, 0.1);
+  box-shadow: inset 0 0 0 1px var(--color-text-muted, #888888);
+  border-radius: 4px;
+  pointer-events: none;
+}
+
+/* 前/后插入：内容区顶/底一条中性灰线 */
+.cowriter-flowdoc-tree-row--drop-before::after,
+.cowriter-flowdoc-tree-row--drop-after::after {
+  content: "";
+  position: absolute;
+  left: var(--fdt-indent, 10px);
+  right: 8px;
+  height: 2px;
+  background: var(--color-text-muted, #888888);
+  border-radius: 1px;
+  pointer-events: none;
+}
+
+.cowriter-flowdoc-tree-row--drop-before::after {
+  top: 0;
+}
+
+.cowriter-flowdoc-tree-row--drop-after::after {
+  bottom: 0;
+}
+
+/* 暗色模式：用更亮的灰，保证在深色背景上可见 */
+html[data-theme="dark"] .cowriter-flowdoc-tree-row--drop-inside::after {
+  background: rgba(170, 170, 170, 0.12);
+  box-shadow: inset 0 0 0 1px #aaaaaa;
+}
+
+html[data-theme="dark"] .cowriter-flowdoc-tree-row--drop-before::after,
+html[data-theme="dark"] .cowriter-flowdoc-tree-row--drop-after::after {
+  background: #aaaaaa;
+}
+
+/* 内联重命名输入框 */
+.cowriter-flowdoc-tree-edit-input {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 1px 4px;
+  border: 1px solid var(--color-accent, #2563eb);
+  border-radius: 4px;
+  background: var(--color-bg, #ffffff);
+  color: var(--color-text, #111111);
+  font: inherit;
+  font-size: inherit;
+  line-height: 1.35;
+  outline: none;
+}
+
+/* 右键上下文菜单（portal 到 body，视口定位） */
+.cowriter-flowdoc-tree-context-menu {
+  position: fixed;
+  z-index: 4000;
+  min-width: 148px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  background: var(--color-bg, #ffffff);
+  border: 1px solid var(--color-border, #e5e5e5);
+  border-radius: 8px;
+  box-shadow: 0 6px 24px color-mix(in srgb, var(--color-text, #111111) 16%, transparent);
+  font-size: 12px;
+}
+
+html[data-theme="dark"] .cowriter-flowdoc-tree-context-menu {
+  background: var(--color-bg, #1f1f1f);
+  border-color: var(--color-border, #3a3a3a);
+}
+
+.cowriter-flowdoc-tree-context-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  margin: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--color-text-body, #262626);
+  font: inherit;
+  font-size: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.cowriter-flowdoc-tree-context-menu-item:hover {
+  background: var(--color-bg-muted, #f3f4f6);
+  color: var(--color-text, #111111);
+}
+
+.cowriter-flowdoc-tree-context-menu-item svg {
+  flex-shrink: 0;
+  color: var(--color-text-muted);
+}
+
+.cowriter-flowdoc-tree-context-menu-item:hover svg {
+  color: inherit;
+}
+
+.cowriter-flowdoc-tree-context-menu-item--danger {
+  color: var(--color-danger, #dc2626);
+}
+
+.cowriter-flowdoc-tree-context-menu-item--danger:hover {
+  background: color-mix(in srgb, var(--color-danger, #dc2626) 12%, transparent);
+  color: var(--color-danger, #dc2626);
+}
+
+.cowriter-flowdoc-tree-context-menu-item--danger svg {
+  color: var(--color-danger, #dc2626);
+}
+
+.cowriter-flowdoc-tree-context-menu-sep {
+  height: 1px;
+  margin: 3px 4px;
+  background: var(--color-border, #e5e5e5);
+}
+
+/* 操作失败提示条 */
+.cowriter-flowdoc-tree-flash {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 12px;
+  z-index: 30;
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: var(--color-danger, #dc2626);
+  color: #ffffff;
+  font-size: 12px;
+  line-height: 1.35;
+  box-shadow: 0 4px 16px color-mix(in srgb, var(--color-text, #111111) 20%, transparent);
 }
 
 /* ====================== 左侧工作区三态切换器（文档｜项目｜代码） ====================== */
