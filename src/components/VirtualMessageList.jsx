@@ -461,11 +461,18 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
     const onRegenerateForThis = afterUserIndex >= 0 ? () => requestRegenerate(afterUserIndex) : undefined;
     const canRegenerate = afterUserIndex >= 0;
     let lastTextBlockIdx = -1;
+    // 最后一个「实体内容块」（工具卡 / 文档块 / 穿插等，thinking 属折叠辅助不计入）。用于判断正文是否
+    // 以「文本之后的非文本块」收尾——若是，操作栏内嵌进靠前那个文本块会错排到末尾工具卡之前，须改到
+    // tool-cards-wrap 之后单独渲染。
+    let lastContentBlockIdx = -1;
     if (msg.blocks && msg.blocks.length > 0) {
       msg.blocks.forEach((b, i) => {
         if (b.type === 'text') lastTextBlockIdx = i;
+        if (b?.type && b.type !== 'thinking') lastContentBlockIdx = i;
       });
     }
+    // 末段文本即正文末尾（其后无工具卡等）→ 操作栏内嵌到该文本块；否则拆到末尾单独承载。
+    const toolbarInLastText = lastTextBlockIdx >= 0 && lastTextBlockIdx === lastContentBlockIdx;
     const segmentTiny =
       showTokenUsageInChat && usageByAssistantIdx[idx]
         ? formatUsageTiny(usageByAssistantIdx[idx], { currencyMode: usageCurrencyDisplay })
@@ -500,7 +507,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                 {msg.blocks.map((block, blockIdx) => {
                   const showContinueAgentHere = isLastAssistantInThread && canContinueAgentTail;
                   const regenOpts =
-                    block.type === 'text' && blockIdx === lastTextBlockIdx
+                    block.type === 'text' && blockIdx === lastTextBlockIdx && toolbarInLastText
                       ? {
                           onRegenerate: onRegenerateForThis,
                           disabled: regenDisabled,
@@ -529,6 +536,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                   const usageHintForBlock =
                     block.type === 'text' &&
                     blockIdx === lastTextBlockIdx &&
+                    toolbarInLastText &&
                     isLastAssistantInThread &&
                     !hideStreamToolbar &&
                     !msgHasAwaitingTool &&
@@ -538,6 +546,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                   const usageHoverForBlock =
                     block.type === 'text' &&
                     blockIdx === lastTextBlockIdx &&
+                    toolbarInLastText &&
                     isLastAssistantInThread &&
                     !hideStreamToolbar &&
                     !msgHasAwaitingTool &&
@@ -575,11 +584,12 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                   />
                 ) : null}
               </div>
-              {lastTextBlockIdx < 0 &&
+              {!toolbarInLastText &&
               canRegenerate &&
               onRegenerateForThis &&
               !pinContinueStream &&
               !msgHasAwaitingTool &&
+              !hasFollowingAssistantSameTurn &&
               !(showTokenUsageInChat && isLastAssistantInThread && segmentTiny) ? (
                 <div className="markdown-content-toolbar markdown-content-toolbar-end">
                   <button
@@ -637,7 +647,8 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
               {showTokenUsageInChat &&
               isLastAssistantInThread &&
               segmentTiny &&
-              lastTextBlockIdx < 0 &&
+              !toolbarInLastText &&
+              !hasFollowingAssistantSameTurn &&
               !pinContinueStream &&
               !msgHasAwaitingTool ? (
                 <div className="assistant-text-block assistant-usage-toolbar-only">

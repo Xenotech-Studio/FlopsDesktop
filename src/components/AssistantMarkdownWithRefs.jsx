@@ -84,11 +84,17 @@ export default function AssistantMarkdownWithRefs({ text, ...rest }) {
     return <MarkdownContent text={src} {...rest} />;
   }
 
-  // 工具栏（复制/重答/继续/用量/音频）只挂最后一段有内容的 markdown，避免多段各出一份工具栏。
-  let carrierIdx = -1;
+  // 找最后一个「会产出节点」的段：ref 段恒产 pill/card 节点；md 段仅在 trim 非空时产节点。
+  let lastNodeIdx = -1;
   segments.forEach((seg, i) => {
-    if (seg.type === "md" && seg.text.trim()) carrierIdx = i;
+    if (seg.type === "ref" || seg.text.trim()) lastNodeIdx = i;
   });
+  // 工具栏（复制/重答/继续/用量/音频）只挂「最后一个产出节点且为 md」的段，保证它排在正文末尾、
+  // 且避免多段各出一份工具栏。若正文以 <flops_ref> 收尾（最后节点是 pill/card），不能挂在任何靠前的
+  // md 段上——否则工具栏会错排到 pill/card 之前；此时 carrierIdx 置 -1，改由下方分支在所有节点之后
+  // 补一个空 MarkdownContent 承载工具栏。
+  const carrierIdx =
+    lastNodeIdx >= 0 && segments[lastNodeIdx].type === "md" ? lastNodeIdx : -1;
   const { deferredMarkdown } = rest;
 
   const nodes = [];
@@ -113,9 +119,14 @@ export default function AssistantMarkdownWithRefs({ text, ...rest }) {
       />,
     );
   });
-  // 正文以 <flops_ref> 结尾（无尾随 markdown）时，补一个空 MarkdownContent 承载工具栏。
+  // 正文以 <flops_ref> 结尾（无尾随 markdown）时，补一个空 MarkdownContent 承载工具栏，排在 pill/card
+  // 之后。它自身 text 为空，故用 copyTextOverride 把「复制」指向完整正文（各 md 段拼接），避免复制到空串。
   if (carrierIdx === -1) {
-    nodes.push(<MarkdownContent key="md-toolbar" text="" {...rest} />);
+    const copyTextOverride = segments
+      .filter((s) => s.type === "md")
+      .map((s) => s.text)
+      .join("");
+    nodes.push(<MarkdownContent key="md-toolbar" text="" copyTextOverride={copyTextOverride} {...rest} />);
   }
 
   return <div className="assistant-md-with-refs">{nodes}</div>;
