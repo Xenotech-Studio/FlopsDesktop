@@ -871,7 +871,7 @@ function CowriterConnectedDocSession({
           serverBaseUrl={serverBaseUrl}
           viewModeTogglePlacement="bottom"
           imagePreviewTopOffset={PAPER_IMAGE_PREVIEW_TOP_OFFSET}
-          onBilingualModeChange={(wide) => onDocWideChange?.(wide)}
+          onBilingualModeChange={(wide) => onDocWideChange?.(id, wide)}
         />
       );
     }
@@ -952,7 +952,7 @@ function CowriterConnectedDocSession({
             flowdocSetSubdocMenuId={setSubdocTabMenuOpenId}
             imagePreviewTopOffset={PAPER_IMAGE_PREVIEW_TOP_OFFSET}
             htmlTopPadding={hidden || paperViewModeTogglePlacement !== 'header' ? 0 : openDocCount > 1 ? 108 : 52}
-            onBilingualModeChange={(wide) => onDocWideChange?.(wide)}
+            onBilingualModeChange={(wide) => onDocWideChange?.(id, wide)}
           />
         </div>
       );
@@ -980,7 +980,7 @@ function CowriterConnectedDocSession({
             </div>
           ) : (
             <div className="cowriter-rich-editor-wrap">
-              <TranscriptionEditor ydoc={ydoc} provider={provider} docId={id} treeManager={treeManager} />
+              <TranscriptionEditor ydoc={ydoc} provider={provider} docId={id} treeManager={treeManager} chromeTextPreset={chromeTextPreset} />
             </div>
           )}
         </div>
@@ -1169,6 +1169,36 @@ export default function CowriterDocPane({
       return next;
     });
   }, [activeDocId]);
+
+  /**
+   * Paper 双语加宽：按 docId 记录各面板上报的加宽态，只把「当前活动文档」的值上抛宿主。
+   * 宿主 cowriterDocWide 是单一 bool、last-writer-wins：双语论文 A 置 true 后切到普通论文 B 时，A 的面板
+   * 仍挂载（docId 不变、渲染期复位不触发）、不会撤回，B 又因去重不发 false → 旧 true 卡住、宽度收不回。
+   * 按 doc 存值 + 按活动文档派生，天然无竞态：隐藏面板的陈旧值不影响当前活动文档的派生结果。
+   */
+  const [wideByDoc, setWideByDoc] = useState({});
+  const handleDocWide = useCallback((docId, wide) => {
+    const key = String(docId || '').trim();
+    if (!key) return;
+    setWideByDoc((prev) => (prev[key] === wide ? prev : { ...prev, [key]: wide }));
+  }, []);
+  /** 关闭的文档剪枝，避免陈旧值在重开时误判（重开是全新实例、初始非双语） */
+  useEffect(() => {
+    setWideByDoc((prev) => {
+      const open = new Set(ids.map((d) => String(d).trim()));
+      let changed = false;
+      const next = {};
+      for (const k of Object.keys(prev)) {
+        if (open.has(k)) next[k] = prev[k];
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [ids]);
+  const activeDocWide = !!wideByDoc[String(activeDocId || '').trim()];
+  useEffect(() => {
+    onDocWideChange?.(activeDocWide);
+  }, [activeDocWide, onDocWideChange]);
   const cowriterPaperHeaderSlotId = useMemo(
     () => `cowriter-paper-header-${String(conversationId || '').replace(/[^a-zA-Z0-9_-]/g, '_')}`,
     [conversationId],
@@ -1669,7 +1699,7 @@ export default function CowriterDocPane({
             collabUser={collabUser}
             coreApi={coreApi}
             onPickSelectionAsChatRef={onPickSelectionAsChatRef}
-            onDocWideChange={onDocWideChange}
+            onDocWideChange={handleDocWide}
           />
           );
         })}
