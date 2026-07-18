@@ -764,10 +764,10 @@ function App() {
     }
   }, [coreApi]);
 
-  // 每次进入设置页/偏好设置 tab 时重新拉取服务端偏好（以便跨端同步生效）
+  // 会话就绪后拉取一次服务端偏好；之后每次进入设置页也重新拉（跨端同步）
   const [prefsJustSynced, setPrefsJustSynced] = useState(false);
   useEffect(() => {
-    if (activeTab === "settings" && session && coreApi && typeof coreApi.getLayoutPreferences === "function") {
+    if (session && coreApi && typeof coreApi.getLayoutPreferences === "function") {
       coreApi.getLayoutPreferences().then((res) => {
         const p = res?.preferences;
         if (!p || typeof p !== "object") return;
@@ -787,22 +787,6 @@ function App() {
         setPrefsJustSynced(true);
       }).catch(() => {});
     }
-  }, [activeTab, session, coreApi]);
-
-  /* TTS 开关随登录态在启动时对齐后端（开关在对话 header，不必等进设置页）：会话就绪后拉一次
-     layout-preferences，仅同步 tts_autoplay，其余偏好仍由进设置页那次拉取负责。 */
-  useEffect(() => {
-    if (!session || !coreApi || typeof coreApi.getLayoutPreferences !== "function") return;
-    let cancelled = false;
-    coreApi.getLayoutPreferences().then((res) => {
-      if (cancelled) return;
-      const p = res?.preferences;
-      if (p && typeof p === "object" && typeof p.tts_autoplay === "boolean") {
-        setTtsAutoplay(p.tts_autoplay);
-        writeCachedTtsAutoplay(p.tts_autoplay);
-      }
-    }).catch(() => {});
-    return () => { cancelled = true; };
   }, [session, coreApi]);
 
   useEffect(() => {
