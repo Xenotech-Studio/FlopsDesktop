@@ -507,8 +507,8 @@ export default function CowriterFlowDocTreeSidebar({
       e.preventDefault();
       e.dataTransfer.dropEffect = "move";
       const target = flat.find((n) => idEq(n.id, sid));
-      // 仅文件夹 / 已有子节点的容器允许「拖入其内」；叶子文档只做前后插入
-      const canInside = !!target && (target.type === "folder" || treeNodeHasChildren(flat, target.id));
+      // FlowDoc 的文档节点可以挂子文档，任何节点都可以拖入其内
+      const canInside = !!target;
       const rect = e.currentTarget.getBoundingClientRect();
       const y = e.clientY - rect.top;
       const h = rect.height || 30;
