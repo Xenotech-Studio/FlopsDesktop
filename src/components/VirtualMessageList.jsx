@@ -569,14 +569,6 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                           rawMessages={conversation?.messages}
                         />
                       ) : null}
-                      <div
-                        style={{ display: 'contents' }}
-                        onContextMenu={
-                          onShowMessageDetails && block.llm_index != null
-                            ? (e) => openMenuAt(e, { ...msg, _llmIndex: block.llm_index })
-                            : undefined
-                        }
-                      >
                       {renderBlock(
                         block,
                         blockIdx,
@@ -589,8 +581,10 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                         null,
                         onActivateCowriterFromDoc,
                         pinContinueStream && block.type === 'text' ? false : undefined,
+                        onShowMessageDetails && block.llm_index != null
+                          ? (e) => openMenuAt(e, { ...msg, _llmIndex: block.llm_index })
+                          : undefined,
                       )}
-                      </div>
                     </Fragment>
                   );
                 })}

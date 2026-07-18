@@ -9,7 +9,7 @@ const SHORT_THINKING_HIDE_SEC = 3;
 // 文本长度例外：≥200 字的思考无论跑多快都保留，因为内容足够有价值
 const SHORT_THINKING_MIN_CHARS = 200;
 
-export default function ThinkingBlock({ block, hideShortThinking = false }) {
+export default function ThinkingBlock({ block, hideShortThinking = false, onContextMenu }) {
   const content = typeof block?.content === "string" ? block.content : "";
   const closed = !!block?.closed;
   // 流式时默认展开（但 body 限高滚动）；结束后默认折叠为一行小字
@@ -74,7 +74,11 @@ export default function ThinkingBlock({ block, hideShortThinking = false }) {
       : "Thinking";
 
   return (
-    <div className={`thinking-block ${open ? "open" : "closed"} ${closed ? "done" : "live"}`}>
+    <div
+      className={`thinking-block ${open ? "open" : "closed"} ${closed ? "done" : "live"}`}
+      onContextMenu={onContextMenu}
+      data-llm-index={block?.llm_index != null ? block.llm_index : undefined}
+    >
       <button
         type="button"
         className="thinking-block-toggle"

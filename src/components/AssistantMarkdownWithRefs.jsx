@@ -74,7 +74,7 @@ function refPropsFromAttrs(attrs) {
   return { deviceId, path, lineStart, lineEnd, fallbackLabel };
 }
 
-export default function AssistantMarkdownWithRefs({ text, ...rest }) {
+export default function AssistantMarkdownWithRefs({ text, onContextMenu, ...rest }) {
   const src = typeof text === "string" ? text : String(text ?? "");
   const segments = useMemo(() => splitFlopsRefBlocks(src), [src]);
   const hasRef = segments.some((s) => s.type === "ref");
@@ -129,5 +129,5 @@ export default function AssistantMarkdownWithRefs({ text, ...rest }) {
     nodes.push(<MarkdownContent key="md-toolbar" text="" copyTextOverride={copyTextOverride} {...rest} />);
   }
 
-  return <div className="assistant-md-with-refs">{nodes}</div>;
+  return <div className="assistant-md-with-refs" onContextMenu={onContextMenu}>{nodes}</div>;
 }

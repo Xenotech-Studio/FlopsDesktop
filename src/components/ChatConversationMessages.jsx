@@ -168,6 +168,7 @@ function ChatConversationMessagesInner({
       compressAriaLabel = null,
       cowriterFromDoc = undefined,
       deferredMarkdownOverride,
+      onBlockContextMenu,
     ) => {
       if (block.type === "text") {
         const deferredMd =
@@ -177,9 +178,10 @@ function ChatConversationMessagesInner({
               ? false
               : undefined;
         return (
-          <div key={`${keyPrefix}-text-${blockIdx}`} className="assistant-text-block">
+          <div key={`${keyPrefix}-text-${blockIdx}`} className="assistant-text-block" onContextMenu={onBlockContextMenu} data-llm-index={block.llm_index != null ? block.llm_index : undefined}>
             <AssistantMarkdownWithRefs
               text={block.content}
+              onContextMenu={onBlockContextMenu}
               showCopyButton={regenOpts?.showCopyButton ?? false}
               showRegenerateButton={regenOpts?.showRegenerateButton ?? false}
               onRegenerate={regenOpts?.onRegenerate}
@@ -211,6 +213,7 @@ function ChatConversationMessagesInner({
             key={`${keyPrefix}-thinking-${blockIdx}`}
             block={block}
             hideShortThinking={hideShortThinking}
+            onContextMenu={onBlockContextMenu}
           />
         );
       }
