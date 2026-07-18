@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from "react";
-import { X } from "lucide-react";
+import React, { useEffect, useLayoutEffect, useRef, useState, useCallback } from "react";
+import { createPortal } from "react-dom";
+import { X, XCircle, ChevronRight, ChevronLeft, Copy, FolderOpen, Crosshair, Check } from "lucide-react";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import CocoderFileTree from "./CocoderFileTree.jsx";
 import CocoderFileView from "./CocoderFileView.jsx";
@@ -10,9 +11,24 @@ import "../cocoder-desktop.css";
 const COCODER_TREE_PANEL_ID = "cocoder-catalog-tree-panel";
 
 /** 已打开文件 tab（复用 cowriter/coplanner 同款 .cowriter-doc-tab-segment 视觉）：点切换、× 关闭。 */
-function CocoderFileTab({ file, isActive, onSelect, onClose }) {
+function CocoderFileTab({ file, isActive, onSelect, onClose, onContextMenu }) {
+  const handleContextMenu = useCallback(
+    (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = e.currentTarget.getBoundingClientRect();
+      onContextMenu({ file, anchorRect: rect });
+    },
+    [onContextMenu, file],
+  );
+
   return (
-    <div className={`cowriter-doc-tab-segment cocoder-file-tab${isActive ? " cowriter-doc-tab-segment--active" : ""}`} role="none">
+    <div
+      className={`cowriter-doc-tab-segment cocoder-file-tab${isActive ? " cowriter-doc-tab-segment--active" : ""}`}
+      role="none"
+      onContextMenu={handleContextMenu}
+      {...(onContextMenu ? { "data-cocoder-tab": file.key } : {})}
+    >
       <button
         type="button"
         className="cowriter-doc-tab-segment-main"
@@ -69,6 +85,14 @@ export default function CocoderPane({
   safeMode = false,
   onToggleSafeMode = () => {},
   revealTarget = null,
+  // 「在文件树中定位」：state 提升到宿主（宽树模式下真正生效的是外置目录列、不在本组件内），
+  // 本组件仅从 tab 右键上报请求 + 在 inline 抽屉模式下展开抽屉并把 target 透传给内嵌树。
+  treeRevealTarget = null,
+  onRequestRevealInTree = () => {},
+  onTreeRevealed = () => {},
+  // 对话级偏好：打开文件时是否自动在文件树中定位（选中+滚动）。默认 true=当前行为；关闭后打开文件不再自动同步树高亮。
+  autoSelectInTree = true,
+  onToggleAutoSelectInTree = () => {},
 }) {
   const [treeOpen, setTreeOpen] = useState(false);
   const [fetchedWsRoots, setFetchedWsRoots] = useState({}); // deviceId → wsRoot（中心 map 缺失时惰性补齐）
@@ -76,9 +100,125 @@ export default function CocoderPane({
   const showInlineTree = !hideModeSwitcher;
   const panelOpen = showInlineTree && treeOpen;
 
+  // ── tab 右键菜单 ──
+  const [tabCtxMenu, setTabCtxMenu] = useState(null); // { fileKey, placement: { top, right } }
+  const tabCtxMenuRef = useRef(null);
+
+  // 右键 → 计算下拉位置（tab 底部左对齐）
+  const openTabCtxMenu = useCallback(({ file, anchorRect }) => {
+    setTabCtxMenu({
+      file,
+      fileKey: file.key,
+      placement: {
+        top: anchorRect.bottom + 2,
+        left: anchorRect.left,
+      },
+    });
+  }, []);
+
+  // 下拉位置跟踪（窗口 resize / scroll 时同步）
+  useLayoutEffect(() => {
+    if (!tabCtxMenu) return;
+    const sync = () => {
+      const el = document.querySelector(`[data-cocoder-tab="${tabCtxMenu.fileKey}"]`);
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      setTabCtxMenu((prev) => (prev ? { ...prev, placement: { top: r.bottom + 2, left: r.left } } : null));
+    };
+    sync();
+    window.addEventListener("resize", sync);
+    window.addEventListener("scroll", sync, true);
+    return () => {
+      window.removeEventListener("resize", sync);
+      window.removeEventListener("scroll", sync, true);
+    };
+  }, [tabCtxMenu?.fileKey]);
+
+  // 点击外部 / Esc 关闭下拉
+  useEffect(() => {
+    if (!tabCtxMenu) return;
+    const close = () => setTabCtxMenu(null);
+    const onPointerDown = (e) => {
+      if (tabCtxMenuRef.current?.contains(e.target)) return;
+      close();
+    };
+    const onKey = (e) => { if (e.key === "Escape") close(); };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [tabCtxMenu]);
+
+  const closeTabCtxMenu = () => setTabCtxMenu(null);
+
+  // ── tab 右键菜单操作 ──
+  const handleTabClose = useCallback(() => {
+    if (!tabCtxMenu) return;
+    onCloseFile(tabCtxMenu.fileKey);
+    closeTabCtxMenu();
+  }, [tabCtxMenu, onCloseFile]);
+
+  const handleTabCloseOthers = useCallback(() => {
+    if (!tabCtxMenu) return;
+    const keep = tabCtxMenu.fileKey;
+    openFiles.forEach((f) => { if (f.key !== keep) onCloseFile(f.key); });
+    closeTabCtxMenu();
+  }, [tabCtxMenu, openFiles, onCloseFile]);
+
+  const handleTabCloseRight = useCallback(() => {
+    if (!tabCtxMenu) return;
+    const idx = openFiles.findIndex((f) => f.key === tabCtxMenu.fileKey);
+    if (idx === -1) return;
+    openFiles.slice(idx + 1).forEach((f) => onCloseFile(f.key));
+    closeTabCtxMenu();
+  }, [tabCtxMenu, openFiles, onCloseFile]);
+
+  const handleTabCloseLeft = useCallback(() => {
+    if (!tabCtxMenu) return;
+    const idx = openFiles.findIndex((f) => f.key === tabCtxMenu.fileKey);
+    if (idx === -1) return;
+    openFiles.slice(0, idx).forEach((f) => onCloseFile(f.key));
+    closeTabCtxMenu();
+  }, [tabCtxMenu, openFiles, onCloseFile]);
+
+  const handleTabCloseAll = useCallback(() => {
+    openFiles.forEach((f) => onCloseFile(f.key));
+    closeTabCtxMenu();
+  }, [openFiles, onCloseFile]);
+
+  const handleTabCopyPath = useCallback(async () => {
+    if (!tabCtxMenu) return;
+    try { await navigator.clipboard.writeText(tabCtxMenu.file.path || ""); } catch { /* noop */ }
+    closeTabCtxMenu();
+  }, [tabCtxMenu]);
+
+  const handleTabRevealInTree = useCallback(() => {
+    if (!tabCtxMenu) return;
+    const f = tabCtxMenu.file;
+    // 上报请求给宿主（它带 nonce 递增，驱动当前生效的目录树逐层展开+高亮）。
+    onRequestRevealInTree({ deviceId: f.deviceId, path: f.path });
+    closeTabCtxMenu();
+  }, [tabCtxMenu, onRequestRevealInTree]);
+
+  const handleTabToggleAutoSelect = useCallback(() => {
+    onToggleAutoSelectInTree();
+    closeTabCtxMenu();
+  }, [onToggleAutoSelectInTree]);
+
+  // 收到定位请求时（inline 抽屉模式）自动展开左侧目录抽屉，让内嵌 CocoderFileTree 能滚动/高亮到目标。
+  // 宽树模式（!showInlineTree）下目录列常驻、由宿主直接渲染外置树，本组件不处理。
+  const treeRevealNonce = treeRevealTarget?.nonce;
+  useEffect(() => {
+    if (treeRevealNonce == null) return;
+    if (showInlineTree) setTreeOpen(true);
+  }, [treeRevealNonce, showInlineTree]);
+
   const openFileAndCloseDrawer = (f) => {
     onOpenFile(f);
-    setTreeOpen(false);
+    // 不关树——关树会导致 onClick 里 setSelectedKey 的高亮效果在同一个
+    // render cycle 内被隐藏，用户看不到已选中状态，造成"要点两次才蓝"的错觉。
   };
 
   // 当前文件所属执行端的「工作区根」（local_* 相对路径起点，如 /home/ubuntu）——非 cocoder 打开的目录。
@@ -151,13 +291,16 @@ export default function CocoderPane({
               roots={roots}
               session={session}
               deviceLabels={deviceLabels}
-              activeFileKey={activeFile ? `${activeFile.deviceId} ${activeFile.path}` : ""}
+              activeFile={activeFile}
               onOpenFile={openFileAndCloseDrawer}
               onInsertDirRef={onInsertDirRef}
               onRemoveRoot={onRemoveRoot}
               headerSlot={<span className="cowriter-flowdoc-tree-panel-title">代码目录</span>}
               safeMode={safeMode}
               onToggleSafeMode={onToggleSafeMode}
+              revealTarget={treeRevealTarget}
+              onRevealed={onTreeRevealed}
+              autoSelectInTree={autoSelectInTree}
             />
           </div>
         </>
@@ -186,6 +329,7 @@ export default function CocoderPane({
                   isActive={f.key === activeFileKey}
                   onSelect={onSelectFile}
                   onClose={onCloseFile}
+                  onContextMenu={openTabCtxMenu}
                 />
               ))}
             </div>
@@ -206,6 +350,64 @@ export default function CocoderPane({
           revealTarget={revealTarget}
         />
       </div>
+
+      {/* tab 右键菜单：portal 到 body，对齐 tab 位置（非跟随鼠标） */}
+      {tabCtxMenu
+        ? createPortal(
+            <div
+              ref={tabCtxMenuRef}
+              className="webpage-header-subtab-dropdown cocoder-tab-ctx-dropdown"
+              style={{
+                position: "fixed",
+                top: tabCtxMenu.placement.top,
+                left: tabCtxMenu.placement.left,
+              }}
+              role="menu"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={handleTabClose}>
+                <X size={12} className="cocoder-tab-ctx-dropdown__icon" /> 关闭
+              </button>
+              <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={handleTabCloseOthers}>
+                <XCircle size={12} className="cocoder-tab-ctx-dropdown__icon" /> 关闭其他
+              </button>
+              <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={handleTabCloseRight}>
+                <ChevronRight size={12} className="cocoder-tab-ctx-dropdown__icon" /> 关闭右边
+              </button>
+              <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={handleTabCloseLeft}>
+                <ChevronLeft size={12} className="cocoder-tab-ctx-dropdown__icon" /> 关闭左边
+              </button>
+              <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={handleTabCloseAll}>
+                <XCircle size={12} className="cocoder-tab-ctx-dropdown__icon" /> 全部关闭
+              </button>
+              <div className="cocoder-tab-ctx-dropdown__sep" role="separator" />
+              <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={handleTabCopyPath}>
+                <Copy size={12} className="cocoder-tab-ctx-dropdown__icon" /> 复制路径
+              </button>
+              <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={handleTabRevealInTree}>
+                <FolderOpen size={12} className="cocoder-tab-ctx-dropdown__icon" /> 在文件树中定位
+              </button>
+              <div className="cocoder-tab-ctx-dropdown__sep" role="separator" />
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={autoSelectInTree}
+                className="webpage-header-subtab-dropdown__item"
+                onClick={handleTabToggleAutoSelect}
+                style={{ display: "flex", alignItems: "center" }}
+              >
+                <Crosshair size={12} className="cocoder-tab-ctx-dropdown__icon" />
+                <span style={{ flex: 1 }}>自动在文件树中定位</span>
+                {autoSelectInTree ? (
+                  <Check size={12} style={{ marginLeft: 8, opacity: 0.7 }} />
+                ) : (
+                  <span style={{ marginLeft: 8, fontSize: 10, opacity: 0.4, fontWeight: 500 }}>OFF</span>
+                )}
+              </button>
+            </div>,
+            document.body,
+          )
+        : null}
     </aside>
   );
 }

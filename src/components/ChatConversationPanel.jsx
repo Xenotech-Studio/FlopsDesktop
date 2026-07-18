@@ -1357,6 +1357,8 @@ function ChatConversationPanel({
    *  刷新/重开会话恢复文件 tab。cocoderActiveFile（{deviceId,path}）由 activeFileKey 派生，供查看器/树高亮。 */
   const [cocoderOpenFileKeys, setCocoderOpenFileKeys] = useState([]);
   const [cocoderActiveFileKey, setCocoderActiveFileKey] = useState(null);
+  /** 对话级偏好：打开文件时是否自动在文件树中定位（选中+滚动）。默认 true=当前行为。跟 openFiles/activeFileKey 同级、随会话生命周期。 */
+  const [cocoderAutoSelectInTree, setCocoderAutoSelectInTree] = useState(true);
   const [cocoderDevices, setCocoderDevices] = useState([]);
   const [cocoderAddOpen, setCocoderAddOpen] = useState(false);
   /** Cocoder 保护模式（Safe Mode）：默认关。开启后停自动保存（手动 Cmd+S 仍可存）。随工作区持久化到 cocoder 桶。 */
@@ -1364,6 +1366,10 @@ function ChatConversationPanel({
   /** 点击 agent 回复里的代码引用 → 打开 Cocoder 文件后要 reveal+高亮的目标（{nonce,fileKey,lineStart,lineEnd}|null）。 */
   const [cocoderRevealTarget, setCocoderRevealTarget] = useState(null);
   const cocoderRevealNonceRef = useRef(0);
+  /** tab 右键「在文件树中定位」目标（{deviceId,path,nonce}|null）：inline 抽屉树与宽树外置列共用一份，
+   *  nonce 递增确保同一文件重复定位也触发。state 提升到此，因两种布局下生效的树分属不同组件。 */
+  const [cocoderTreeReveal, setCocoderTreeReveal] = useState(null);
+  const cocoderTreeRevealNonceRef = useRef(0);
   /** 每个执行端的工作区根（local_* 相对路径起点）：deviceId → wsRoot。添加根时由弹窗带出登记；
    *  供 breadcrumb 省略工作区前缀。刷新后为空，由 CocoderPane 惰性 list 补齐。 */
   const [cocoderDeviceWorkspaceRoots, setCocoderDeviceWorkspaceRoots] = useState({});
@@ -2764,6 +2770,18 @@ function ChatConversationPanel({
     },
     [switchLeftPaneMode, openCocoderFile],
   );
+
+  /** tab 右键「在文件树中定位」：递增 nonce 投递目标 {deviceId,path}，驱动当前生效的目录树逐层展开+高亮。 */
+  const revealCocoderFileInTree = useCallback(({ deviceId, path } = {}) => {
+    const dev = String(deviceId || "").trim();
+    const p = String(path || "").trim();
+    if (!dev || !p) return;
+    cocoderTreeRevealNonceRef.current += 1;
+    setCocoderTreeReveal({ deviceId: dev, path: p, nonce: cocoderTreeRevealNonceRef.current });
+  }, []);
+  const clearCocoderTreeReveal = useCallback(() => setCocoderTreeReveal(null), []);
+  /** tab 右键菜单开关：切换「自动在文件树中定位」对话级偏好。 */
+  const toggleCocoderAutoSelectInTree = useCallback(() => setCocoderAutoSelectInTree((v) => !v), []);
 
   useEffect(() => {
     setFlowdocRemoteBase(session?.server_base_url || "");
@@ -5687,7 +5705,10 @@ function ChatConversationPanel({
               roots={cocoderRoots}
               session={session}
               deviceLabels={cocoderDeviceLabels}
-              activeFileKey={cocoderActiveFile ? `${cocoderActiveFile.deviceId} ${cocoderActiveFile.path}` : ""}
+              activeFile={cocoderActiveFile}
+              autoSelectInTree={cocoderAutoSelectInTree}
+              revealTarget={cocoderTreeReveal}
+              onRevealed={clearCocoderTreeReveal}
               onOpenFile={openCocoderFile}
               onInsertDirRef={insertCocoderDirRef}
               onRemoveRoot={removeCocoderRoot}
@@ -5875,6 +5896,11 @@ function ChatConversationPanel({
             safeMode={cocoderSafeMode}
             onToggleSafeMode={toggleCocoderSafeMode}
             revealTarget={cocoderRevealTarget}
+            treeRevealTarget={cocoderTreeReveal}
+            onRequestRevealInTree={revealCocoderFileInTree}
+            onTreeRevealed={clearCocoderTreeReveal}
+            autoSelectInTree={cocoderAutoSelectInTree}
+            onToggleAutoSelectInTree={toggleCocoderAutoSelectInTree}
           />
           <div
             className="cowriter-doc-pane-resize-handle"
