@@ -764,7 +764,16 @@ function App() {
     }
   }, [coreApi]);
 
-  // 会话就绪后拉取一次服务端偏好；之后每次进入设置页也重新拉（跨端同步）
+  // ── 启动时同步服务端用户偏好 ──────────────────────────────────────────
+  // 这里必须在 session 就绪后立即执行，不能等用户点开设置页。
+  // 用户可能永远不进入设置页，但 thinking 显示、token 用量、货币单位、TTS
+  // 这些偏好会影响所有页面的行为。漏拉 = 用错误默认值渲染 = bug。
+  //
+  // 历史教训：曾有一个 useEffect 只同步了 tts_autoplay，导致
+  // hide_short_thinking 长期停留在 useState 默认值，用户看不到 thinking。
+  //
+  // 之后每次进入设置页也会重新拉取（跨端同步场景），但这个启动拉取是
+  // 保底——确保 app 一打开就用正确的偏好渲染。
   const [prefsJustSynced, setPrefsJustSynced] = useState(false);
   useEffect(() => {
     if (session && coreApi && typeof coreApi.getLayoutPreferences === "function") {
