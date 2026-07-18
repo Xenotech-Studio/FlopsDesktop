@@ -58,7 +58,8 @@ function arePropsEqual(prev, next) {
     prev.streamingFromResume === next.streamingFromResume &&
     prev.currentAssistantBlocks === next.currentAssistantBlocks &&
     prev.onEditComposerBridgeReady === next.onEditComposerBridgeReady &&
-    prev.onEditComposerBridgeClear === next.onEditComposerBridgeClear
+    prev.onEditComposerBridgeClear === next.onEditComposerBridgeClear &&
+    prev.onShowMessageDetails === next.onShowMessageDetails
   );
 }
 
@@ -105,6 +106,7 @@ function ChatConversationMessagesInner({
   currentAssistantBlocks = [],
   onEditComposerBridgeReady,
   onEditComposerBridgeClear,
+  onShowMessageDetails,
 }) {
   const streamBlocksEffective = useMemo(() => {
     if (streamBlocksForUi.length > 0) return streamBlocksForUi;
@@ -379,6 +381,7 @@ function ChatConversationMessagesInner({
           renderBlock={renderBlock}
           renderErrorRow={renderErrorRow}
           userMessageRegenDisabled={userMessageRegenDisabled}
+          onShowMessageDetails={onShowMessageDetails}
         />
       ) : null}
       <div ref={chatBottomRef} aria-hidden="true" style={{ height: 0 }} />

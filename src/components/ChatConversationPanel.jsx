@@ -40,6 +40,7 @@ import CoplannerPane from "./CoplannerPane.jsx";
 import CocoderPane from "./CocoderPane.jsx";
 import CocoderFileTree from "./CocoderFileTree.jsx";
 import CocoderAddRootModal from "./CocoderAddRootModal.jsx";
+import MessageDetailsModal from "./MessageDetailsModal.jsx";
 import { rootFromId, rootIdFor, parseRootId, pathBasename, cocoderListDevices } from "../lib/cocoderFs.js";
 import SidebarModeSwitcher from "./SidebarModeSwitcher.jsx";
 import CowriterFlowDocTreeSidebar from "./CowriterFlowDocTreeSidebar.jsx";
@@ -457,6 +458,11 @@ function ChatConversationPanel({
   /** 重新回复非最新 user 命中 server 409 安全闸时弹的自定义确认 modal；null = 关闭。
    *  shape: { detail, afterUserIndex, editedPayload } */
   const [regenConfirmRequest, setRegenConfirmRequest] = useState(null);
+  // 消息详情弹窗：null 关闭；右键「显示消息详情」时置为该本地消息对象（含 llmCalls）
+  const [messageDetailsTarget, setMessageDetailsTarget] = useState(null);
+  const handleShowMessageDetails = useCallback((msg) => {
+    if (msg) setMessageDetailsTarget(msg);
+  }, []);
   const [usageStats, setUsageStats] = useState(null);
   const [usageRuns, setUsageRuns] = useState([]);
   /** 本对话附件清单（server 返回的 conversation.attachments）：供 MarkdownContent 把 agent
@@ -6004,6 +6010,7 @@ function ChatConversationPanel({
               liveInjections={liveInjections}
               onEditComposerBridgeReady={onEditComposerBridgeReady}
               onEditComposerBridgeClear={onEditComposerBridgeClear}
+              onShowMessageDetails={handleShowMessageDetails}
             />
             </ModelVisionContext.Provider>
             {reloadPending ? (
@@ -6278,6 +6285,11 @@ function ChatConversationPanel({
           );
         }
       }}
+    />
+    <MessageDetailsModal
+      open={Boolean(messageDetailsTarget)}
+      onClose={() => setMessageDetailsTarget(null)}
+      message={messageDetailsTarget}
     />
     </FlowDocItemMetaProvider>
   );

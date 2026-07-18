@@ -6,6 +6,7 @@ import { formatUsageHoverDetail, formatUsageTiny } from '../utils/formatUsage.js
 import { globalVoiceAudio } from '../utils/globalVoiceAudio.js';
 import TaskEventCard from './TaskEventCard.jsx';
 import AssistantMarkdownWithRefs from './AssistantMarkdownWithRefs.jsx';
+import { useMessageDetailsMenu } from './useMessageDetailsMenu.jsx';
 
 /**
  * ask_user_question 卡的内容签名：仅取各问的 header+question 文本（不含选项 / 不依赖 result 状态 / 格式差异），
@@ -116,9 +117,12 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   /** 实验：停用虚拟化——所有行直接按文档流渲染（无估算/测量/绝对定位），让浏览器原生 scroll
    *  anchoring(overflow-anchor) 接管，普通滚动与上滚加载位置都由浏览器自动维持，无抖、无过渡。 */
   nonVirtual = false,
+  onShowMessageDetails,
   },
   ref,
 ) {
+  // 文本消息右键「显示消息详情」菜单（组件顶层单实例，避免在 map/条件里调 hook）
+  const { openMenuAt, menuPortal } = useMessageDetailsMenu(onShowMessageDetails);
   // 全局语音的实时播放态：正在流式朗读哪个 conv 的哪个 run。用于给对应 assistant 消息的
   // 回放按钮点亮为「播放中」（见 globalVoiceAudio.onPlaybackChange）。
   const [voicePlayback, setVoicePlayback] = useState({ playing: false, conversationId: '', runId: null });
@@ -393,6 +397,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
       <UserMessageBubbleRow
         content={msg.content}
         metadata={msg.metadata}
+        onContextMenu={onShowMessageDetails ? (e) => openMenuAt(e, msg) : undefined}
         afterUserIndex={afterUserIndex}
         requestRegenerate={requestRegenerate}
         regenDisabled={
@@ -496,7 +501,10 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
     const hideStreamToolbar = pinContinueStream;
 
     return (
-      <div className="assistant-bubble-wrap">
+      <div
+        className="assistant-bubble-wrap"
+        onContextMenu={onShowMessageDetails ? (e) => openMenuAt(e, msg) : undefined}
+      >
         <div className="bubble assistant-bubble">
           {!isContinuationAssistant ? (
             <span className="bubble-role">{assistantBubbleName}</span>
@@ -885,6 +893,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
             {renderVRow(row)}
           </div>
         ))}
+        {menuPortal}
       </div>
     );
   }
@@ -918,6 +927,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
           </div>
         );
       })}
+      {menuPortal}
     </div>
   );
 });
