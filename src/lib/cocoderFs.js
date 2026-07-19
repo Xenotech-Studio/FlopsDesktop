@@ -152,6 +152,61 @@ export async function cocoderReadFile({ session, deviceId, path, offset, limit, 
   };
 }
 
+/* ───────────────────────── 移动文件（拖拽） ───────────────────────── */
+
+/** 从路径形态推断是否 Windows：有盘符（C:\）、UNC（\\host）、或含 \ 且不含 / → Windows。 */
+function looksLikeWindowsPath(p) {
+  const s = String(p || "");
+  if (/^[a-zA-Z]:[\\/]/.test(s)) return true; // 盘符：C:\ 或 C:/
+  if (/^\\\\/.test(s)) return true; // UNC：\\host\share
+  if (s.includes("\\") && !s.includes("/")) return true; // 纯反斜杠分隔
+  return false;
+}
+
+/** PowerShell 双引号内 quoting：转义 ` $ "（反引号是 PS 转义符）。 */
+function psQuote(s) {
+  return `"${String(s).replace(/[`$"]/g, "`$&")}"`;
+}
+
+/** POSIX sh 双引号内 quoting：转义 \ ` $ "。 */
+function shQuote(s) {
+  return `"${String(s).replace(/[\\`$"]/g, "\\$&")}"`;
+}
+
+/**
+ * 移动/重命名文件：在执行端上跑一条 shell 命令（Windows Move-Item / Unix mv）。
+ * OS 从源/目标路径形态推断（looksLikeWindowsPath）；各自做 shell quoting。
+ * @param {object} session
+ * @param {string} deviceId
+ * @param {string} oldPath 源绝对路径
+ * @param {string} newPath 目标绝对路径
+ * @returns {Promise<{ ok:boolean, error?:string }>}
+ */
+export async function cocoderMoveFile(session, deviceId, oldPath, newPath) {
+  const src = String(oldPath || "");
+  const dst = String(newPath || "");
+  if (!src || !dst) return { ok: false, error: "缺少源或目标路径" };
+  const win = looksLikeWindowsPath(src) || looksLikeWindowsPath(dst);
+  // Windows 用 -Destination（不是第二个 -LiteralPath）；-LiteralPath 保证路径中的 [] 等不被当通配。
+  const command = win
+    ? `Move-Item -LiteralPath ${psQuote(src)} -Destination ${psQuote(dst)}`
+    : `mv ${shQuote(src)} ${shQuote(dst)}`;
+  try {
+    const data = await callTool(session, "local_exec_command", { device_id: deviceId, command });
+    if (data && (data.success === false || data.ok === false)) {
+      return { ok: false, error: String(data.error || data.stderr || "move failed") };
+    }
+    // 命令跑起来但非零退出（工具回传 exit_code/returncode）：也算失败，把 stderr 抛给横幅。
+    const code = data && (data.exit_code ?? data.returncode ?? data.exitCode ?? data.code);
+    if (Number.isFinite(code) && code !== 0) {
+      return { ok: false, error: String(data.stderr || data.error || `exit ${code}`).trim() || `exit ${code}` };
+    }
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+}
+
 /**
  * 写文件文本。走 local_write_file 直连通道（整文件覆盖写）。返回 { ok }。
  * @param {object} p { session, deviceId, path, content, signal }

@@ -75,6 +75,18 @@ html[data-theme="dark"] .cocoder-tree-row:hover { background: var(--color-bg-ter
 .cocoder-tree-row--active:hover { background: var(--color-bg-tertiary, #e8e8e8); }
 html[data-theme="dark"] .cocoder-tree-row--active,
 html[data-theme="dark"] .cocoder-tree-row--active:hover { background: var(--color-bg-tertiary, rgba(255, 255, 255, 0.08)); }
+/* 拖拽 drop 目标高亮：细腻方案——浅 info 背景 + 1px inset 细环（不用左侧粗条、不位移）。
+   经 classList 直接切换（不走 React 重渲染）。特指性 (0,2,0) + 源码后置，压过 hover/active 底。 */
+.cocoder-tree-row--drag-over,
+.cocoder-tree-row--drag-over:hover {
+  background: var(--color-bg-tertiary, #e8e8e8);
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.15);
+}
+html[data-theme="dark"] .cocoder-tree-row--drag-over,
+html[data-theme="dark"] .cocoder-tree-row--drag-over:hover {
+  background: rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.15);
+}
 .cocoder-tree-row svg { flex-shrink: 0; color: var(--color-text-secondary); opacity: 0.4; }
 .cocoder-tree-name {
   min-width: 0;
@@ -271,6 +283,23 @@ html[data-theme="dark"] .cocoder-tree-row--active:hover { background: var(--colo
   gap: 6px;
 }
 .cocoder-tree-hint--error { color: var(--color-warning, #c2410c); }
+
+/* 拖拽移动失败横幅：红色提示条，4 秒后由组件自动清除。 */
+.cocoder-tree-drop-error {
+  margin: 4px 8px;
+  padding: 6px 10px;
+  font-size: 12px;
+  line-height: 1.35;
+  border-radius: 4px;
+  color: var(--color-error, #b91c1c);
+  background: var(--color-error-light, rgba(185, 28, 28, 0.08));
+  border: 1px solid var(--color-error, rgba(185, 28, 28, 0.3));
+}
+html[data-theme="dark"] .cocoder-tree-drop-error {
+  color: var(--color-error, #f87171);
+  background: var(--color-error-light, rgba(248, 113, 113, 0.12));
+  border-color: var(--color-error, rgba(248, 113, 113, 0.4));
+}
 .cocoder-tree-retry {
   border: none;
   background: transparent;
