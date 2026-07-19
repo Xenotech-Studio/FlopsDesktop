@@ -157,9 +157,9 @@
 
 .message-details-kv {
   margin: 0;
-  display: grid;
-  grid-template-columns: auto 1fr;
-  gap: 4px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
   font-size: 12px;
 }
 
@@ -167,6 +167,10 @@
   margin: 0;
   color: rgba(55, 53, 47, 0.55);
   font-weight: 500;
+  white-space: nowrap;
+  width: 80px;
+  flex-shrink: 0;
+  text-align: left;
 }
 
 .message-details-kv dd {
@@ -174,6 +178,17 @@
   color: #37352f;
   text-align: right;
   font-variant-numeric: tabular-nums;
+  word-break: break-all;
+  overflow-wrap: anywhere;
+  flex: 1;
+  min-width: 0;
+}
+
+.message-details-kv > div {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  justify-content: space-between;
 }
 
 .message-details-kv--nested {

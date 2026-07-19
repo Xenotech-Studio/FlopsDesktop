@@ -57,78 +57,64 @@ function CallCard({ call, index, total }) {
         {call.model ? <span className="message-details-model">{call.model}</span> : null}
       </div>
       <dl className="message-details-kv">
-        <dt>输入 tokens</dt>
-        <dd>{fmtInt(call.prompt_tokens)}</dd>
-        <dt>输出 tokens</dt>
-        <dd>{fmtInt(call.completion_tokens)}</dd>
-        <dt>合计 tokens</dt>
-        <dd>{fmtInt(call.total_tokens)}</dd>
-        <dt>缓存命中 tokens</dt>
-        <dd>{fmtInt(call.cached_tokens)}</dd>
-        <dt>cache 命中率</dt>
-        <dd>{cacheHitPct(call)}</dd>
+        <div><dt>输入 tokens</dt><dd>{fmtInt(call.prompt_tokens)}</dd></div>
+        <div><dt>输出 tokens</dt><dd>{fmtInt(call.completion_tokens)}</dd></div>
+        <div><dt>合计 tokens</dt><dd>{fmtInt(call.total_tokens)}</dd></div>
+        <div><dt>缓存命中 tokens</dt><dd>{fmtInt(call.cached_tokens)}</dd></div>
+        <div><dt>cache 命中率</dt><dd>{cacheHitPct(call)}</dd></div>
         {Number(call.cache_creation_input_tokens) > 0 ? (
-          <>
-            <dt>缓存写入 tokens</dt>
-            <dd>{fmtInt(call.cache_creation_input_tokens)}</dd>
-          </>
+          <div><dt>缓存写入 tokens</dt><dd>{fmtInt(call.cache_creation_input_tokens)}</dd></div>
         ) : null}
         {call.finish_reason ? (
-          <>
-            <dt>结束原因</dt>
-            <dd className="message-details-mono">{call.finish_reason}</dd>
-          </>
+          <div><dt>结束原因</dt><dd className="message-details-mono">{call.finish_reason}</dd></div>
         ) : null}
         {typeof call.duration_ms === 'number' ? (
-          <>
-            <dt>本次耗时</dt>
-            <dd>{(call.duration_ms / 1000).toFixed(2)} s</dd>
-          </>
+          <div><dt>本次耗时</dt><dd>{(call.duration_ms / 1000).toFixed(2)} s</dd></div>
         ) : null}
         {hasRequestParams ? (
-          <>
+          <div>
             <dt>请求参数</dt>
             <dd>
               <dl className="message-details-kv message-details-kv--nested">
                 {call.api_base ? (
-                  <>
-                    <dt>api_base</dt>
-                    <dd className="message-details-mono">{call.api_base}</dd>
-                  </>
+                  <div><dt>api_base</dt><dd className="message-details-mono">{call.api_base}</dd></div>
                 ) : null}
                 {call.temperature != null ? (
-                  <>
-                    <dt>temperature</dt>
-                    <dd className="message-details-mono">{call.temperature}</dd>
-                  </>
+                  <div><dt>temperature</dt><dd className="message-details-mono">{call.temperature}</dd></div>
                 ) : null}
                 {call.max_tokens != null ? (
-                  <>
-                    <dt>max_tokens</dt>
-                    <dd className="message-details-mono">{call.max_tokens}</dd>
-                  </>
+                  <div><dt>max_tokens</dt><dd className="message-details-mono">{call.max_tokens}</dd></div>
                 ) : null}
                 {call.thinking ? (
-                  <>
+                  <div>
                     <dt>thinking</dt>
-                    <dd className="message-details-mono">{JSON.stringify(call.thinking)}</dd>
-                  </>
+                    <dd>
+                      {typeof call.thinking === 'object' && call.thinking !== null ? (
+                        <dl className="message-details-kv message-details-kv--nested">
+                          {Object.entries(call.thinking).map(([k, v]) => (
+                            <div key={k}>
+                              <dt>{k}</dt>
+                              <dd className="message-details-mono">
+                                {typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v)}
+                              </dd>
+                            </div>
+                          ))}
+                        </dl>
+                      ) : (
+                        <span className="message-details-mono">{JSON.stringify(call.thinking)}</span>
+                      )}
+                    </dd>
+                  </div>
                 ) : null}
                 {call.tools_count != null ? (
-                  <>
-                    <dt>tools</dt>
-                    <dd>{call.tools_count} 个</dd>
-                  </>
+                  <div><dt>tools</dt><dd>{call.tools_count} 个</dd></div>
                 ) : null}
                 {call.extra_headers != null ? (
-                  <>
-                    <dt>extra_headers</dt>
-                    <dd>{call.extra_headers ? '有' : '无'}</dd>
-                  </>
+                  <div><dt>extra_headers</dt><dd>{call.extra_headers ? '有' : '无'}</dd></div>
                 ) : null}
               </dl>
             </dd>
-          </>
+          </div>
         ) : null}
       </dl>
     </div>
