@@ -71,6 +71,9 @@ function CallCard({ call, index, total }) {
         {typeof call.duration_ms === 'number' ? (
           <div><dt>本次耗时</dt><dd>{(call.duration_ms / 1000).toFixed(2)} s</dd></div>
         ) : null}
+        {typeof call.time_to_first_token_ms === 'number' ? (
+          <div><dt>首 token 延迟</dt><dd>{call.time_to_first_token_ms} ms</dd></div>
+        ) : null}
         {hasRequestParams ? (
           <div>
             <dt>请求参数</dt>
@@ -191,6 +194,20 @@ export default function MessageDetailsModal({ open, onClose, message }) {
           <section className="message-details-section">
             <h3 className="message-details-section-title">消息文本</h3>
             <pre className="message-details-text">{text || '（无文本内容）'}</pre>
+          </section>
+
+          <section className="message-details-section">
+            <h3 className="message-details-section-title">
+              思考内容
+              {message.reasoning_seconds != null && (
+                <span className="message-details-think-time">（{message.reasoning_seconds.toFixed(1)}s）</span>
+              )}
+            </h3>
+            {message.reasoning_content ? (
+              <pre className="message-details-text">{message.reasoning_content}</pre>
+            ) : (
+              <p className="message-details-empty">无</p>
+            )}
           </section>
 
           {calls.length > 0 ? (

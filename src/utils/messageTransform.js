@@ -134,6 +134,8 @@ export function coalesceAssistantTurn(messages) {
   let groupRunId = null;
   let groupAudio = null; // 服务端 TTS 落库的音频（metadata.audio），挂在本 run 某条 assistant 上
   const llmCalls = []; // 本气泡内每条 assistant 消息（= 一次 LLM 调用）的 metadata.llm，供消息详情弹窗
+  let reasoningRaw = ""; // 聚合本气泡内所有 reasoning_content，供消息详情弹窗
+  let reasoningSeconds = null; // 聚合本气泡内所有 reasoning_seconds，供消息详情弹窗
   let i = 0;
   while (i < messages.length) {
     const msg = messages[i];
@@ -146,21 +148,20 @@ export function coalesceAssistantTurn(messages) {
         llmCalls.push(msg.metadata.llm);
       }
       // 推理 / 思考字段（多别名兼容，与 server reasoning_wire 对齐）：先于正文渲染为可折叠思考块
-      const reasoningRaw =
+      const rawReasoning =
         (typeof msg.reasoning_content === "string" && msg.reasoning_content) ||
         (typeof msg.thinking === "string" && msg.thinking) ||
         (typeof msg.reasoning === "string" && msg.reasoning) ||
         "";
-      if (reasoningRaw && reasoningRaw.trim()) {
-        // server 把"思考耗时"写到 ass 消息的 reasoning_seconds（首个 reasoning chunk → 首个
-        // content chunk / 流结束），反序列化时塞到 block.seconds，ThinkingBlock 摘要里显示。
-        // 没有这个字段时（老消息 / 非主对话）就显示"思考完成"不带秒数。
+      if (rawReasoning && rawReasoning.trim()) {
+        reasoningRaw = rawReasoning;
         const rsRaw =
           typeof msg.reasoning_seconds === "number"
             ? msg.reasoning_seconds
             : Number(msg.reasoning_seconds);
         const seconds = Number.isFinite(rsRaw) && rsRaw > 0 ? rsRaw : null;
-        const block = { type: "thinking", content: reasoningRaw, closed: true, llm_index: llmCalls.length - 1 };
+        if (seconds != null) reasoningSeconds = seconds;
+        const block = { type: "thinking", content: rawReasoning, closed: true, llm_index: llmCalls.length - 1 };
         if (seconds != null) block.seconds = seconds;
         blocks.push(block);
       }
@@ -216,6 +217,8 @@ export function coalesceAssistantTurn(messages) {
     content: fullContent || "(empty)",
     blocks: mergedBlocks,
     run_id: groupRunId,
+    reasoning_content: reasoningRaw || null,
+    reasoning_seconds: reasoningSeconds,
     ...(llmCalls.length ? { llmCalls } : null),
     ...(groupAudio ? { metadata: { audio: groupAudio } } : null),
   };
