@@ -46,7 +46,7 @@ function aggregate(calls) {
   return sum;
 }
 
-function CallCard({ call, index, total }) {
+function CallCard({ call, index, total, reasoningSeconds }) {
   const hasRequestParams = call.api_base || call.temperature != null || call.max_tokens != null || call.thinking || call.tools_count != null || call.extra_headers != null;
   return (
     <div className="message-details-call">
@@ -68,11 +68,18 @@ function CallCard({ call, index, total }) {
         {call.finish_reason ? (
           <div><dt>结束原因</dt><dd className="message-details-mono">{call.finish_reason}</dd></div>
         ) : null}
-        {typeof call.duration_ms === 'number' ? (
-          <div><dt>本次耗时</dt><dd>{(call.duration_ms / 1000).toFixed(2)} s</dd></div>
-        ) : null}
         {typeof call.time_to_first_token_ms === 'number' ? (
           <div><dt>首 token 延迟</dt><dd>{call.time_to_first_token_ms} ms</dd></div>
+        ) : null}
+        {(() => {
+          const thinkMs = typeof call.thinking_time_ms === 'number' ? call.thinking_time_ms
+            : (reasoningSeconds != null ? Math.round(reasoningSeconds * 1000) : null);
+          return thinkMs != null ? (
+            <div><dt>思考耗时</dt><dd>{thinkMs} ms</dd></div>
+          ) : null;
+        })()}
+        {typeof call.text_generation_ms === 'number' ? (
+          <div><dt>正文耗时</dt><dd>{call.text_generation_ms} ms</dd></div>
         ) : null}
         {hasRequestParams ? (
           <div>
@@ -233,7 +240,7 @@ export default function MessageDetailsModal({ open, onClose, message }) {
                 </div>
               ) : null}
               {calls.map((call, i) => (
-                <CallCard key={i} call={call} index={i} total={calls.length} />
+                <CallCard key={i} call={call} index={i} total={calls.length} reasoningSeconds={message.reasoning_seconds} />
               ))}
             </section>
           ) : (
