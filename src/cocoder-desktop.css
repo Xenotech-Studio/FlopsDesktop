@@ -22,6 +22,11 @@
   min-height: 0;
   height: 100%;
   font-size: 13px;
+  /* 整棵树 UI chrome（行、加载/空目录/失败提示、空态、报错横幅、header）禁文本选中。
+     none 会穿透到 user-select:auto 的后代，行/图标/文件名无需逐个再写。
+     portal 到 body 的右键菜单不在此子树内，见 .cocoder-tree-root-menu 单独补。 */
+  user-select: none;
+  -webkit-user-select: none;
 }
 /* Cocoder 侧栏 header 直接复用 cowriter 的 .cowriter-flowdoc-tree-panel-header(+-header-slot)
    类（见 CocoderFileTree.jsx），样式/DOM/容器查询完全同构，故此处不再单独定义 .cocoder-tree-header。 */
@@ -99,12 +104,12 @@ html[data-theme="dark"] .cocoder-tree-row--drag-over:hover {
 .cocoder-tree-chevron--open { transform: rotate(90deg); }
 
 /* position:relative → 作为「更多」菜单浮层的定位容器（整行=侧栏宽），令菜单可 max-width:100% 收进侧栏。 */
-.cocoder-tree-row--root { padding-right: 12px; position: relative; }
+.cocoder-tree-row--root { padding-right: 3px; position: relative; }
 /* wide-tree 外置目录列里，cowriter 的 `.cowriter-external-tree-wrap .cowriter-flowdoc-tree-row{padding-right:0}`
    (特指性 0,2,0) 会盖过上面 `.cocoder-tree-row--root`(0,1,0) → 根行右侧的设备图标/三点菜单贴边。
    根行复用了 cowriter 行 class，故此处用 (0,3,0) 选择器夺回右内边距（文件/子目录行仍随 cowriter 清 0）。 */
 .cowriter-external-tree-wrap .cocoder-tree-row.cocoder-tree-row--root {
-  padding-right: 12px;
+  padding-right: 3px;
 }
 .cocoder-tree-rootmain {
   flex: 1;
@@ -112,6 +117,7 @@ html[data-theme="dark"] .cocoder-tree-row--drag-over:hover {
   display: flex;
   align-items: center;
   gap: 4px;
+  border-radius: 4px;
 }
 /* 根行右侧操作区：执行端屏幕图标 + 更多菜单（替代原设备名文字徽标 + 常驻 × 按钮） */
 .cocoder-tree-root-actions {
@@ -120,6 +126,8 @@ html[data-theme="dark"] .cocoder-tree-row--drag-over:hover {
   align-items: center;
   gap: 4px;
   margin-left: 4px;
+  position: relative;
+  z-index: 1;
 }
 /* Monitor 执行端图标外壳：包住 UsageHoverTooltip 的 inline 触发区，在 flex 行里正常占位 */
 .cocoder-tree-root-action-wrap { flex-shrink: 0; display: inline-flex; }
@@ -135,8 +143,13 @@ html[data-theme="dark"] .cocoder-tree-row--drag-over:hover {
   background: transparent;
   color: var(--color-text-tertiary);
   cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
 }
-.cocoder-tree-root-action:hover { background: var(--color-bg-quaternary); color: var(--color-text-primary); }
+.cocoder-tree-root-action:hover { background: rgba(0, 0, 0, 0.08); color: var(--color-text-primary); }
+html[data-theme="dark"] .cocoder-tree-root-action:hover { background: rgba(255, 255, 255, 0.14); }
+/* 不可点击的指示性按钮（保护模式盾牌、执行端 Monitor）：hover 不变背景 */
+.cocoder-tree-root-action.cocoder-tree-root-safe:hover,
+html[data-theme="dark"] .cocoder-tree-root-action.cocoder-tree-root-safe:hover { background: transparent; }
 /* 目录行「引用给 AI」按钮：右对齐、hover/键盘聚焦整行时才显形（VS Code 式），点击 stopPropagation 不触发展开。 */
 .cocoder-tree-row-action {
   flex-shrink: 0;
@@ -180,6 +193,9 @@ html[data-theme="dark"] .cocoder-tree-row--drag-over:hover {
   border: 1px solid var(--color-border, #e5e5e5);
   border-radius: 8px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+  /* 目录右键菜单 portal 在 body 上、不在 .cocoder-tree 内，须自带禁选（根行三点菜单同类冗余无害）。 */
+  user-select: none;
+  -webkit-user-select: none;
 }
 /* 目录右键上下文菜单：复用 .cocoder-tree-root-menu 视觉，但 fixed 定位到光标（左上锚），
    覆盖基类的 absolute / top:calc(100%) / right:0。z-index 抬到弹窗层之上。 */
@@ -604,53 +620,72 @@ html[data-theme="dark"] .cocoder-tree-drop-error {
 
 /* 滚动条：与 cowriter 文档区（.cowriter-rich-editor-wrap / .cowriter-doc-md-wrap）逐条一致——
    轨道常透明、滑块仅在悬停/焦点在滚动区内才显示；scrollbar-color（标准）驱动细条外观，
-   ::-webkit-scrollbar 作旧内核回退。width/height 用同一变量 --chat-main-scrollbar-gutter（12px fallback）。 */
-.cocoder-view-body {
+   ::-webkit-scrollbar 作旧内核回退。width/height 用同一变量 --chat-main-scrollbar-gutter（12px fallback）。
+   .cocoder-tree-body（文件树侧边栏）复用同一套规则。 */
+.cocoder-view-body,
+.cocoder-tree-body {
   scrollbar-width: auto;
   scrollbar-color: transparent transparent;
 }
 .cocoder-view-body:hover,
-.cocoder-view-body:focus-within {
+.cocoder-view-body:focus-within,
+.cocoder-tree-body:hover,
+.cocoder-tree-body:focus-within {
   scrollbar-color: rgba(0, 0, 0, 0.22) transparent;
 }
-.cocoder-view-body::-webkit-scrollbar {
+.cocoder-view-body::-webkit-scrollbar,
+.cocoder-tree-body::-webkit-scrollbar {
   width: var(--chat-main-scrollbar-gutter, 12px);
   height: var(--chat-main-scrollbar-gutter, 12px);
 }
-.cocoder-view-body::-webkit-scrollbar-track {
+.cocoder-view-body::-webkit-scrollbar-track,
+.cocoder-tree-body::-webkit-scrollbar-track {
   background: transparent;
   border: none;
 }
-.cocoder-view-body::-webkit-scrollbar-thumb {
+.cocoder-view-body::-webkit-scrollbar-thumb,
+.cocoder-tree-body::-webkit-scrollbar-thumb {
   background: transparent;
   border-radius: 6px;
   transition: background-color 0.2s ease;
 }
 .cocoder-view-body:hover::-webkit-scrollbar-thumb,
-.cocoder-view-body:focus-within::-webkit-scrollbar-thumb {
+.cocoder-view-body:focus-within::-webkit-scrollbar-thumb,
+.cocoder-tree-body:hover::-webkit-scrollbar-thumb,
+.cocoder-tree-body:focus-within::-webkit-scrollbar-thumb {
   background: rgba(0, 0, 0, 0.22);
 }
 .cocoder-view-body:hover::-webkit-scrollbar-thumb:hover,
-.cocoder-view-body:focus-within::-webkit-scrollbar-thumb:hover {
+.cocoder-view-body:focus-within::-webkit-scrollbar-thumb:hover,
+.cocoder-tree-body:hover::-webkit-scrollbar-thumb:hover,
+.cocoder-tree-body:focus-within::-webkit-scrollbar-thumb:hover {
   background: rgba(0, 0, 0, 0.32);
 }
-html[data-theme="dark"] .cocoder-view-body {
+html[data-theme="dark"] .cocoder-view-body,
+html[data-theme="dark"] .cocoder-tree-body {
   scrollbar-color: transparent transparent;
 }
 html[data-theme="dark"] .cocoder-view-body:hover,
-html[data-theme="dark"] .cocoder-view-body:focus-within {
+html[data-theme="dark"] .cocoder-view-body:focus-within,
+html[data-theme="dark"] .cocoder-tree-body:hover,
+html[data-theme="dark"] .cocoder-tree-body:focus-within {
   scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
 }
-html[data-theme="dark"] .cocoder-view-body::-webkit-scrollbar-thumb {
+html[data-theme="dark"] .cocoder-view-body::-webkit-scrollbar-thumb,
+html[data-theme="dark"] .cocoder-tree-body::-webkit-scrollbar-thumb {
   background: transparent;
   transition: background-color 0.2s ease;
 }
 html[data-theme="dark"] .cocoder-view-body:hover::-webkit-scrollbar-thumb,
-html[data-theme="dark"] .cocoder-view-body:focus-within::-webkit-scrollbar-thumb {
+html[data-theme="dark"] .cocoder-view-body:focus-within::-webkit-scrollbar-thumb,
+html[data-theme="dark"] .cocoder-tree-body:hover::-webkit-scrollbar-thumb,
+html[data-theme="dark"] .cocoder-tree-body:focus-within::-webkit-scrollbar-thumb {
   background: rgba(255, 255, 255, 0.22);
 }
 html[data-theme="dark"] .cocoder-view-body:hover::-webkit-scrollbar-thumb:hover,
-html[data-theme="dark"] .cocoder-view-body:focus-within::-webkit-scrollbar-thumb:hover {
+html[data-theme="dark"] .cocoder-view-body:focus-within::-webkit-scrollbar-thumb:hover,
+html[data-theme="dark"] .cocoder-tree-body:hover::-webkit-scrollbar-thumb:hover,
+html[data-theme="dark"] .cocoder-tree-body:focus-within::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.34);
 }
 
