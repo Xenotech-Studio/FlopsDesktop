@@ -180,7 +180,7 @@ function FlowDocTreeRows({
               }${showOpenDotMarker ? " cowriter-flowdoc-tree-row--open-path" : ""}${
                 dragging ? " cowriter-flowdoc-tree-row--dragging" : ""
               }${dropPos ? ` cowriter-flowdoc-tree-row--drop-${dropPos}` : ""}`}
-              style={{ "--fdt-indent": `${10 + depth * 14}px`, paddingLeft: "var(--fdt-indent)" }}
+              style={{ "--fdt-indent": `${depth * 14}px`, paddingLeft: "var(--fdt-indent)" }}
               draggable={editable && !isEditingRow}
               onDragStart={editable && !isEditingRow ? (e) => rowApi.onRowDragStart(e, node.id) : undefined}
               onDragOver={editable ? (e) => rowApi.onRowDragOver(e, node.id) : undefined}

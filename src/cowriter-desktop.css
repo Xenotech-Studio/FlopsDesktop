@@ -346,7 +346,7 @@
 .cowriter-external-tree-wrap .cowriter-flowdoc-tree-panel-header {
   border-bottom: none;
   /* 右内边距清 0（精简 wide-tree 水平空间）；保留左 12 作标题/切换器左缩进 */
-  padding: 14px 0 8px 12px;
+  padding: 14px 0 8px 0;
 }
 /* 目录行右内边距清 0：与树壳右缘的唯一 gap 由 .cowriter-external-tree-wrap margin-right 提供 */
 .cowriter-external-tree-wrap .cowriter-flowdoc-tree-row {
@@ -1881,7 +1881,7 @@ html[data-theme="dark"] .cowriter-flowdoc-tree-panel--dialog.cowriter-flowdoc-tr
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 14px 12px 10px;
+  padding: 14px 12px 10px 0;
   border-bottom: 1px solid color-mix(in srgb, var(--color-border, #e5e5e5) 65%, transparent);
 }
 
@@ -2121,7 +2121,7 @@ html[data-theme="dark"] .cowriter-flowdoc-tree-panel-close:hover {
 .cowriter-flowdoc-tree-row--drop-inside::after {
   content: "";
   position: absolute;
-  left: var(--fdt-indent, 10px);
+  left: var(--fdt-indent, 0px);
   right: 8px;
   top: 2px;
   bottom: 2px;
@@ -2136,7 +2136,7 @@ html[data-theme="dark"] .cowriter-flowdoc-tree-panel-close:hover {
 .cowriter-flowdoc-tree-row--drop-after::after {
   content: "";
   position: absolute;
-  left: var(--fdt-indent, 10px);
+  left: var(--fdt-indent, 0px);
   right: 8px;
   height: 2px;
   background: var(--color-text-muted, #888888);
