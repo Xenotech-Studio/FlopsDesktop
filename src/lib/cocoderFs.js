@@ -1,18 +1,16 @@
 /**
- * Cocoder 文件系统客户端：走「直连工具通道」 POST /api/tools/test（绕过 LLM agent 回合，
- * ≈ 网络 RTT + 磁盘），在指定执行端（device_id）上按需 list/read 文件。
+ * Cocoder 文件系统客户端：走 Cocoder 专用 API（POST /api/cocoder/*，绕过 LLM agent 回合，
+ * ≈ 网络 RTT + 磁盘），在指定执行端（device_id）上按需 list/read/write/stat/exec。
  *
  * 后端契约（server.py）：
- *   POST {server_base_url}/api/tools/test
- *   body: { domain_path, tool_name, arguments: { device_id, ... } }
+ *   POST {server_base_url}/api/cocoder/{list_dirs|read_file|write_file|stat_file|exec_command}
+ *   body: { device_id, ... }（各端点字段见调用处）
  *   header: Authorization: Bearer <access_token>
- *   返回：工具结果 dict（成功即 tool 原样输出；失败为 { success:false, error }）
- *   local_list_files → { ok, base_path, entries:[{ path(相对 base_path), type:"dir"|"file", depth }] }
- *   local_read_file  → { content, truncated?, ... }
+ *   返回：{ ok:true, ...工具结果字段 } | { ok:false, error }（auth/执行端离线等前置失败为非 2xx + detail）
+ *   list_dirs → { ok, results: { [path]: { ok, base_path, entries:[{ path(相对 base_path), type, depth }] } | { ok:false, error } } }
+ *   read_file → { ok, content, truncated?, total_bytes?, total_lines? }
  *   GET {server_base_url}/api/local_executor/devices → { devices:[{ device_id, device_name, online }] }
  */
-
-const LOCAL_BASIC_DOMAIN = "/tools/on_executor/basic";
 
 function baseUrl(session) {
   return String(session?.server_base_url || "").trim().replace(/\/$/, "");
@@ -25,17 +23,13 @@ function authHeaders(session) {
   return h;
 }
 
-/** 调一个可测试工具（local_*）。返回工具结果 dict；抛错交调用方兜底。 */
-async function callTool(session, toolName, args, { signal } = {}) {
-  const url = `${baseUrl(session)}/api/tools/test`;
+/** 调一个 Cocoder 专用 API（POST /api/cocoder/{endpoint}）。返回响应 dict；非 2xx 抛错交调用方兜底。 */
+async function callCocoderApi(session, endpoint, body, { signal } = {}) {
+  const url = `${baseUrl(session)}/api/cocoder/${endpoint}`;
   const res = await fetch(url, {
     method: "POST",
     headers: authHeaders(session),
-    body: JSON.stringify({
-      domain_path: LOCAL_BASIC_DOMAIN,
-      tool_name: toolName,
-      arguments: args || {},
-    }),
+    body: JSON.stringify(body || {}),
     signal,
   });
   let data = null;
@@ -130,23 +124,18 @@ function normalizeListing(data, path) {
  * @param {object} p { session, deviceId, path, signal }
  */
 export async function cocoderListDir({ session, deviceId, path, signal }) {
-  const data = await callTool(
-    session,
-    "local_list_files",
-    // max_depth:0 → 只要直接子项。后端 os.walk 在 max_depth 边界上会顺带吐出「下一层」
-    // （rel 形如 "A/x"、"B/x"），basename 撞名会造成候选重复、且 absPath 会被错拼掉中间段。
-    { device_id: deviceId, path, max_depth: 0 },
-    { signal },
-  );
-  if (data && data.success === false) throw new Error(data.error || "list failed");
-  return normalizeListing(data, path);
+  // 单目录即批量端点的单元素特例（服务端对每个 path 跑 local_list_files(max_depth:0)，只要直接子项）。
+  const data = await callCocoderApi(session, "list_dirs", { device_id: deviceId, paths: [path] }, { signal });
+  const r = data && data.results ? data.results[path] : null;
+  if (!r || r.ok === false) throw new Error((r && r.error) || "list failed");
+  return normalizeListing(r, path);
 }
 
 /**
  * 批量列目录：一次 POST /api/cocoder/list_dirs 把多个目录列举全发出去（服务端并发跑 local_list_files），
- * 供文件树嵌套展开/会话恢复时一把加载，避开逐目录发 /api/tools/test 的并发竞态。
+ * 供文件树嵌套展开/会话恢复时一把加载，避开逐目录发请求的并发竞态。
  * 返回 { [path]: { ok:true, baseAbs, entries } | { ok:false, error } }（entries 已规范化，与 cocoderListDir 同形）。
- * 批量请求整体失败（网络/HTTP 错）时降级为逐个 cocoderListDir 并发兜底。
+ * 批量请求整体失败（网络/HTTP 错）时所有 path 标记失败（单目录与批量走同一端点，逐个重试无增益）。
  * @param {object} session
  * @param {string} deviceId
  * @param {string[]} paths
@@ -156,39 +145,17 @@ export async function cocoderListDirsBatch(session, deviceId, paths, { signal } 
   const list = Array.isArray(paths) ? paths.filter((p) => typeof p === "string" && p) : [];
   if (!list.length) return {};
 
-  const fallbackOne = async (path) => {
-    try {
-      const { entries } = await cocoderListDir({ session, deviceId, path, signal });
-      return { ok: true, entries };
-    } catch (e) {
-      return { ok: false, error: String(e?.message || e) };
-    }
-  };
-  const fallbackAll = async () => {
-    const settled = await Promise.all(list.map((p) => fallbackOne(p).then((r) => [p, r])));
-    return Object.fromEntries(settled);
-  };
+  const failAll = (error) => Object.fromEntries(list.map((p) => [p, { ok: false, error: String(error) }]));
 
   let data = null;
   try {
-    const res = await fetch(`${baseUrl(session)}/api/cocoder/list_dirs`, {
-      method: "POST",
-      headers: authHeaders(session),
-      body: JSON.stringify({ device_id: deviceId, paths: list }),
-      signal,
-    });
-    try {
-      data = await res.json();
-    } catch {
-      data = null;
-    }
-    // 端点缺失（旧 server 未部署批量 API）或任何非 2xx → 逐个兜底。
-    if (!res.ok || !data || data.ok === false || typeof data.results !== "object") {
-      return fallbackAll();
-    }
+    data = await callCocoderApi(session, "list_dirs", { device_id: deviceId, paths: list }, { signal });
   } catch (e) {
     if (e?.name === "AbortError") throw e;
-    return fallbackAll();
+    return failAll(e?.message || e);
+  }
+  if (!data || data.ok === false || typeof data.results !== "object") {
+    return failAll((data && data.error) || "list failed");
   }
 
   const out = {};
@@ -206,11 +173,11 @@ export async function cocoderListDirsBatch(session, deviceId, paths, { signal } 
 
 /** 读文件文本。返回 { content, truncated, totalBytes, totalLines }。 */
 export async function cocoderReadFile({ session, deviceId, path, offset, limit, signal }) {
-  const args = { device_id: deviceId, path };
-  if (Number.isFinite(offset)) args.offset = offset;
-  if (Number.isFinite(limit)) args.limit = limit;
-  const data = await callTool(session, "local_read_file", args, { signal });
-  if (data && data.success === false) throw new Error(data.error || "read failed");
+  const body = { device_id: deviceId, path };
+  if (Number.isFinite(offset)) body.offset = offset;
+  if (Number.isFinite(limit)) body.limit = limit;
+  const data = await callCocoderApi(session, "read_file", body, { signal });
+  if (data && data.ok === false) throw new Error(data.error || "read failed");
   const content =
     typeof data.content === "string"
       ? data.content
@@ -265,8 +232,8 @@ export async function cocoderMoveFile(session, deviceId, oldPath, newPath) {
     ? `Move-Item -LiteralPath ${psQuote(src)} -Destination ${psQuote(dst)}`
     : `mv ${shQuote(src)} ${shQuote(dst)}`;
   try {
-    const data = await callTool(session, "local_exec_command", { device_id: deviceId, command });
-    if (data && (data.success === false || data.ok === false)) {
+    const data = await callCocoderApi(session, "exec_command", { device_id: deviceId, command });
+    if (data && data.ok === false) {
       return { ok: false, error: String(data.error || data.stderr || "move failed") };
     }
     // 命令跑起来但非零退出（工具回传 exit_code/returncode）：也算失败，把 stderr 抛给横幅。
@@ -281,17 +248,17 @@ export async function cocoderMoveFile(session, deviceId, oldPath, newPath) {
 }
 
 /**
- * 写文件文本。走 local_write_file 直连通道（整文件覆盖写）。返回 { ok }。
+ * 写文件文本。走 POST /api/cocoder/write_file（整文件覆盖写）。返回 { ok }。
  * @param {object} p { session, deviceId, path, content, signal }
  */
 export async function cocoderWriteFile({ session, deviceId, path, content, signal }) {
-  const data = await callTool(
+  const data = await callCocoderApi(
     session,
-    "local_write_file",
+    "write_file",
     { device_id: deviceId, path, content: String(content ?? "") },
     { signal },
   );
-  if (data && (data.success === false || data.ok === false)) {
+  if (data && data.ok === false) {
     throw new Error(data.error || "write failed");
   }
   return { ok: true };
@@ -309,8 +276,8 @@ let statToolUnavailable = false;
 export async function cocoderProbeFile({ session, deviceId, path, headLines = 48, signal }) {
   if (!statToolUnavailable) {
     try {
-      const data = await callTool(session, "local_stat_file", { device_id: deviceId, path }, { signal });
-      if (data && data.success === false) throw new Error(data.error || "stat failed");
+      const data = await callCocoderApi(session, "stat_file", { device_id: deviceId, path }, { signal });
+      if (data && data.ok === false) throw new Error(data.error || "stat failed");
       return {
         totalBytes: Number.isFinite(data.size_bytes) ? data.size_bytes : null,
         totalLines: null,
@@ -327,13 +294,13 @@ export async function cocoderProbeFile({ session, deviceId, path, headLines = 48
     }
   }
   // fallback：老的 read-based probe（offset/limit 是行语义；total_bytes 反映真实全长）。
-  const data = await callTool(
+  const data = await callCocoderApi(
     session,
-    "local_read_file",
+    "read_file",
     { device_id: deviceId, path, offset: 1, limit: headLines },
     { signal },
   );
-  if (data && data.success === false) throw new Error(data.error || "probe failed");
+  if (data && data.ok === false) throw new Error(data.error || "probe failed");
   const head =
     typeof data.content === "string"
       ? data.content
@@ -397,10 +364,10 @@ export async function cocoderProbeStat({ session, deviceId, signal }) {
   if (!key) return { ok: false };
   if (statSupportCache.has(key)) return { ok: statSupportCache.get(key), cached: true };
   try {
-    const resp = await callTool(session, "local_stat_file", { device_id: deviceId, path: "" }, { signal });
-    // callTool 只对非 200 抛异常；执行端返回 {"success":false,"error":"Unknown local tool:..."}
-    // 时仍是 HTTP 200 → 必须检查 resp.success，否则旧执行端会被误判为支持。
-    const errMsg = (resp && !resp.success && (resp.error || resp.detail)) ? String(resp.error || resp.detail) : "";
+    const resp = await callCocoderApi(session, "stat_file", { device_id: deviceId, path: "" }, { signal });
+    // 工具级失败（含执行端 "Unknown local tool:..."）服务端以 HTTP 200 + { ok:false, error } 返回
+    // → 必须检查 resp.ok，否则旧执行端会被误判为支持。
+    const errMsg = (resp && resp.ok === false && (resp.error || resp.detail)) ? String(resp.error || resp.detail) : "";
     if (errMsg && /unknown local tool|not testable/i.test(errMsg)) {
       statSupportCache.set(key, false);
       return { ok: false, error: errMsg };
