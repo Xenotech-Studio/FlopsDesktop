@@ -5946,6 +5946,7 @@ function ChatConversationPanel({
             onToggleAutoSelectInTree={toggleCocoderAutoSelectInTree}
             expandedKeys={cocoderExpandedKeys}
             onExpandedChange={handleCocoderExpandedChange}
+            paneActive={isActive}
           />
           <div
             className="cowriter-doc-pane-resize-handle"

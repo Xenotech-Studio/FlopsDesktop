@@ -39,6 +39,9 @@ const EDITOR_MAX_BYTES = 512 * 1024;
 const AUTOSAVE_DEBOUNCE_MS = 1000;
 /** 外部改动轮询间隔（ms）。stat 探测极轻（只 stat + 512B crc32），可高频。 */
 const POLL_INTERVAL_MS = 500;
+/** 执行端不支持 local_stat_file 时的轮询间隔（ms）：此时每次探测是一个 read_file（头 48 行），
+ *  必须降频——与刷新按钮 tooltip 的「每 4 秒自动检查更新」承诺一致。 */
+const POLL_INTERVAL_FALLBACK_MS = 4000;
 
 /** 按扩展名挑 CodeMirror 语言扩展；无匹配返回 null（纯文本）。 */
 function languageExtFor(name) {
@@ -130,9 +133,10 @@ const cmBaseTheme = EditorView.theme({
 /**
  * Cocoder 中间内容区：CodeMirror 6 编辑器（可编辑 + 防抖自动保存 + 外部改动轮询刷新）。
  * 大文件（> 512KB 或被后端截断）自动退回只读虚拟滚动视图，避免保存时截断毁文件。
- * @param {object} props { session, file:{ deviceId, path } | null, deviceName, workspaceRoot }
+ * @param {object} props { session, file:{ deviceId, path } | null, deviceName, workspaceRoot, active }
+ *   active：所属对话面板是否激活（ChatPanel 常驻架构下隐藏面板仍挂载）。false 时停外部改动轮询。
  */
-export default function CocoderFileView({ session, file, deviceName = "", workspaceRoot = "", executorSupportsStat = null, onInsertSelectionRef, safeMode = false, onToggleSafeMode, revealTarget = null }) {
+export default function CocoderFileView({ session, file, deviceName = "", workspaceRoot = "", executorSupportsStat = null, onInsertSelectionRef, safeMode = false, onToggleSafeMode, revealTarget = null, active = true }) {
   const [state, setState] = useState({ status: "idle" }); // idle|loading|ok|error
   const [dark, setDark] = useState(isDarkTheme);
   const [wordWrap, setWordWrap] = useState(() => {
@@ -242,7 +246,10 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
         cocoderWriteFile({ session: sessionRef.current, deviceId: file.deviceId, path: file.path, content: txt }).catch(() => {});
       }
     };
-  }, [session, file?.deviceId, file?.path]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [file?.deviceId, file?.path]); // eslint-disable-line react-hooks/exhaustive-deps
+  // session 不进 deps：重读只应由「文件身份变化」驱动，session 上游身份变化不应触发重读
+  // （请求时从闭包/sessionRef 取即可）。注意：曾怀疑 read_file 洪泛源于 session 引用抖动，
+  // 实际根因在轮询链路（cocoderProbeFile 误判 stat 不可用退化为 read_file + 隐藏面板也在轮询）。
 
   /* ───────────────────────── 保存 ───────────────────────── */
 
@@ -456,7 +463,11 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
   /* ───────────────────────── 外部改动轮询 ───────────────────────── */
 
   useEffect(() => {
-    if (mode !== "editor" || state.status !== "ok" || !file) return undefined;
+    // 隐藏面板（对话常驻但未激活）不轮询：唯一 gating 是 document focus 的话，
+    // N 个开着 cocoder 的后台面板会各自按间隔发探测请求。
+    if (mode !== "editor" || state.status !== "ok" || !file || !active) return undefined;
+    // 探测走 stat（极轻）→ 0.5s；执行端不支持 stat、探测退化为 read_file → 4s。
+    const pollMs = executorSupportsStat === false ? POLL_INTERVAL_FALLBACK_MS : POLL_INTERVAL_MS;
     let timer = 0;
     const gated = () =>
       document.visibilityState === "visible" &&
@@ -483,7 +494,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
         .catch(() => {});
     };
     const start = () => {
-      if (!timer) timer = setInterval(tick, POLL_INTERVAL_MS);
+      if (!timer) timer = setInterval(tick, pollMs);
     };
     const stop = () => {
       if (timer) {
@@ -505,7 +516,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
       window.removeEventListener("blur", onFocusVis);
       document.removeEventListener("visibilitychange", onFocusVis);
     };
-  }, [mode, state.status, file?.deviceId, file?.path]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [mode, state.status, file?.deviceId, file?.path, active, executorSupportsStat]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /* ───────────────────────── 只读虚拟滚动（fallback）───────────────────────── */
 

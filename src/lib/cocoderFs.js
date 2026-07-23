@@ -264,8 +264,9 @@ export async function cocoderWriteFile({ session, deviceId, path, content, signa
   return { ok: true };
 }
 
-// local_stat_file 一旦被判定为「未部署」，后续直接走 read fallback，不再每次都白试一遍 stat。
-let statToolUnavailable = false;
+// local_stat_file 一旦被判定为「未部署」，该执行端后续直接走 read fallback，不再每次都白试一遍 stat。
+// 按 device 记（而非全局布尔）：一台旧执行端不能把其它执行端也拖进 read_file fallback。
+const statToolUnavailableDevices = new Set();
 
 /**
  * 廉价探测文件是否被外部改动：优先走 local_stat_file（只 stat + 前 512 字节 crc32，不传内容），
@@ -274,7 +275,8 @@ let statToolUnavailable = false;
  * @param {object} p { session, deviceId, path, headLines, signal }
  */
 export async function cocoderProbeFile({ session, deviceId, path, headLines = 48, signal }) {
-  if (!statToolUnavailable) {
+  const devKey = String(deviceId || "");
+  if (!statToolUnavailableDevices.has(devKey)) {
     try {
       const data = await callCocoderApi(session, "stat_file", { device_id: deviceId, path }, { signal });
       if (data && data.ok === false) throw new Error(data.error || "stat failed");
@@ -286,8 +288,11 @@ export async function cocoderProbeFile({ session, deviceId, path, headLines = 48
       };
     } catch (e) {
       const msg = String(e?.message || e);
-      if (/not testable|unknown local tool|local_stat_file|not found/i.test(msg)) {
-        statToolUnavailable = true; // 工具未部署：切到 read fallback，之后不再试 stat
+      // 判定口径对齐 cocoderProbeStat：仅「工具未部署」类错误才切 fallback。
+      // 不得含宽泛的 "not found"——设备瞬时离线（device not found）/ 文件被删（file not found）/
+      // 路由 404（Not Found）都会命中它，曾把 stat 永久误禁、让轮询整体退化成 read_file 洪泛。
+      if (/not testable|unknown local tool|local_stat_file/i.test(msg)) {
+        statToolUnavailableDevices.add(devKey); // 工具未部署：该执行端切到 read fallback，之后不再试 stat
       } else {
         throw e; // 真实错误（文件不存在 / 执行端离线 / abort）照常抛，交调用方兜底
       }

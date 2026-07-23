@@ -96,6 +96,8 @@ export default function CocoderPane({
   // 目录展开状态（受控恢复 + 变化回传持久化）：透传给内嵌 CocoderFileTree。
   expandedKeys = null,
   onExpandedChange = null,
+  // 所属对话面板是否激活（ChatPanel 常驻、切换只翻 isActive）：透传给查看器停/起外部改动轮询。
+  paneActive = true,
 }) {
   const [treeOpen, setTreeOpen] = useState(false);
   const [fetchedWsRoots, setFetchedWsRoots] = useState({}); // deviceId → wsRoot（中心 map 缺失时惰性补齐）
@@ -353,6 +355,7 @@ export default function CocoderPane({
           safeMode={safeMode}
           onToggleSafeMode={onToggleSafeMode}
           revealTarget={revealTarget}
+          active={paneActive}
         />
       </div>
 
