@@ -93,6 +93,9 @@ export default function CocoderPane({
   // 对话级偏好：打开文件时是否自动在文件树中定位（选中+滚动）。默认 true=当前行为；关闭后打开文件不再自动同步树高亮。
   autoSelectInTree = true,
   onToggleAutoSelectInTree = () => {},
+  // 目录展开状态（受控恢复 + 变化回传持久化）：透传给内嵌 CocoderFileTree。
+  expandedKeys = null,
+  onExpandedChange = null,
 }) {
   const [treeOpen, setTreeOpen] = useState(false);
   const [fetchedWsRoots, setFetchedWsRoots] = useState({}); // deviceId → wsRoot（中心 map 缺失时惰性补齐）
@@ -301,6 +304,8 @@ export default function CocoderPane({
               revealTarget={treeRevealTarget}
               onRevealed={onTreeRevealed}
               autoSelectInTree={autoSelectInTree}
+              expandedKeys={expandedKeys}
+              onExpandedChange={onExpandedChange}
             />
           </div>
         </>

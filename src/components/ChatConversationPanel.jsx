@@ -1359,6 +1359,8 @@ function ChatConversationPanel({
   const [cocoderActiveFileKey, setCocoderActiveFileKey] = useState(null);
   /** 对话级偏好：打开文件时是否自动在文件树中定位（选中+滚动）。默认 true=当前行为。跟 openFiles/activeFileKey 同级、随会话生命周期。 */
   const [cocoderAutoSelectInTree, setCocoderAutoSelectInTree] = useState(true);
+  /** 目录树展开集合（nodeKey 字符串列表，格式 deviceId\0absPath）：跟 openFiles/activeFile 同级随会话持久化。 */
+  const [cocoderExpandedKeys, setCocoderExpandedKeys] = useState([]);
   const [cocoderDevices, setCocoderDevices] = useState([]);
   const [cocoderAddOpen, setCocoderAddOpen] = useState(false);
   /** Cocoder 保护模式（Safe Mode）：默认关。开启后停自动保存（手动 Cmd+S 仍可存）。随工作区持久化到 cocoder 桶。 */
@@ -1378,10 +1380,12 @@ function ChatConversationPanel({
   const cocoderOpenFileKeysRef = useRef(cocoderOpenFileKeys);
   const cocoderActiveFileKeyRef = useRef(cocoderActiveFileKey);
   const cocoderSafeModeRef = useRef(cocoderSafeMode);
+  const cocoderExpandedKeysRef = useRef(cocoderExpandedKeys);
   cocoderActiveProjectIdRef.current = cocoderActiveProjectId;
   cocoderOpenFileKeysRef.current = cocoderOpenFileKeys;
   cocoderActiveFileKeyRef.current = cocoderActiveFileKey;
   cocoderSafeModeRef.current = cocoderSafeMode;
+  cocoderExpandedKeysRef.current = cocoderExpandedKeys;
   /** Cocoder 落库：把 roots + active root + 已打开文件 + active 文件一起写进 cocoder 桶（服务端整桶重建，
    *  故每次都要带全）。roots 空 = 退回 default（对标关最后一个 root）。 */
   const persistCocoderLayout = useCallback(
@@ -1412,6 +1416,7 @@ function ChatConversationPanel({
           open_files: files,
           active_file: activeFile,
           safe_mode: cocoderSafeModeRef.current,
+          expanded_keys: [...cocoderExpandedKeysRef.current],
         }),
       ).catch((e) => console.warn("[cocoder] persist layout failed", e));
     },
@@ -1422,6 +1427,21 @@ function ChatConversationPanel({
     const next = !cocoderSafeModeRef.current;
     cocoderSafeModeRef.current = next;
     setCocoderSafeMode(next);
+    persistCocoderLayout(
+      cocoderOpenProjectIdsRef.current,
+      cocoderActiveProjectIdRef.current,
+      cocoderOpenFileKeysRef.current,
+      cocoderActiveFileKeyRef.current,
+    );
+  }, [persistCocoderLayout]);
+  /** 目录树展开集合变化（来自 CocoderFileTree 的 toggle/expand/自动展开/拖拽落点）：内容有变才更新 ref+state 并落库。
+   *  受控回灌（persist→hydrate→prop→树内 sync）会再触发一次同值回调，靠内容比对短路，避免落库/setState 抖动。 */
+  const handleCocoderExpandedChange = useCallback((keys) => {
+    const list = Array.from(new Set((Array.isArray(keys) ? keys : []).filter((k) => typeof k === "string" && k)));
+    const prevSet = new Set(cocoderExpandedKeysRef.current);
+    if (prevSet.size === list.length && list.every((k) => prevSet.has(k))) return; // 无变化：短路
+    cocoderExpandedKeysRef.current = list;
+    setCocoderExpandedKeys(list);
     persistCocoderLayout(
       cocoderOpenProjectIdsRef.current,
       cocoderActiveProjectIdRef.current,
@@ -2033,6 +2053,10 @@ function ChatConversationPanel({
       setCocoderActiveFileKey(ccFiles.length ? pickActive(layout.cocoder?.active_file, ccFiles) : null);
       // cocoder 保护模式恢复（缺省 false）。
       setCocoderSafeMode(layout.cocoder?.safe_mode === true);
+      // cocoder 目录树展开集合恢复（仅当仍有 root 时）。同步写 ref，供紧随其后的 persist 读到新值而非旧空集。
+      const ccExpanded = ccIds.length ? norm(layout.cocoder?.expanded_keys) : [];
+      setCocoderExpandedKeys(ccExpanded);
+      cocoderExpandedKeysRef.current = ccExpanded;
 
       // cowriter 子桶：先按 raw ids 铺骨架（供切换/首屏），仅当 cowriter 为可见 mode 才远程精修。
       const cwIds = norm(layout.cowriter?.doc_ids);
@@ -2124,6 +2148,8 @@ function ChatConversationPanel({
         if (mode === "cocoder") {
           setCocoderOpenFileKeys([]);
           setCocoderActiveFileKey(null);
+          setCocoderExpandedKeys([]);
+          cocoderExpandedKeysRef.current = [];
         }
         return hydrateDone();
       }
@@ -2141,6 +2167,11 @@ function ChatConversationPanel({
         const afRaw = String(layout.active_file || "").trim();
         setCocoderOpenFileKeys(files);
         setCocoderActiveFileKey(files.length ? (afRaw && files.includes(afRaw) ? afRaw : files[0]) : null);
+        // 展开集合恢复（单模式 delta 里也可带）。同步写 ref，供后续 persist 读到新值。
+        const eRaw = Array.isArray(layout.expanded_keys) ? layout.expanded_keys : [];
+        const eKeys = [...new Set(eRaw.map((x) => String(x || "")).filter(Boolean))];
+        setCocoderExpandedKeys(eKeys);
+        cocoderExpandedKeysRef.current = eKeys;
       }
       return hydrateDone();
     }
@@ -2599,6 +2630,8 @@ function ChatConversationPanel({
     setCocoderActiveProjectId(null);
     setCocoderOpenFileKeys([]);
     setCocoderActiveFileKey(null);
+    setCocoderExpandedKeys([]);
+    cocoderExpandedKeysRef.current = [];
     setCocoderAddOpen(false);
     if (cid && api && typeof api.patchCowriterLayout === "function") {
       // 明确指定 layout_mode=cocoder 且不带 project_ids → 服务端 pop 掉 cocoder 子桶。
@@ -2627,6 +2660,14 @@ function ChatConversationPanel({
       const prunedFiles = cocoderOpenFileKeysRef.current.filter((k) => !underRemoved(k));
       const prevActive = cocoderActiveFileKeyRef.current;
       const nextActiveFile = prevActive && prunedFiles.includes(prevActive) ? prevActive : prunedFiles[0] || null;
+      // 该根下的展开 nodeKey（deviceId\0absPath）一并剔除，避免落库残留指向已关闭根的死键。
+      const prunedExpanded = cocoderExpandedKeysRef.current.filter((k) => {
+        const nb = k.indexOf("\u0000"); // nodeKey 分隔符：null byte（deviceId\0absPath）
+        if (nb < 0) return true;
+        return !(k.slice(0, nb) === rmDev && String(k.slice(nb + 1)).startsWith(rmPath));
+      });
+      cocoderExpandedKeysRef.current = prunedExpanded;
+      setCocoderExpandedKeys(prunedExpanded);
       setCocoderOpenProjectIds((prev) => {
         const list = prev.filter((x) => x !== id);
         persistCocoderLayout(list, list[list.length - 1] || null, prunedFiles, nextActiveFile);
@@ -5707,6 +5748,8 @@ function ChatConversationPanel({
               deviceLabels={cocoderDeviceLabels}
               activeFile={cocoderActiveFile}
               autoSelectInTree={cocoderAutoSelectInTree}
+              expandedKeys={cocoderExpandedKeys}
+              onExpandedChange={handleCocoderExpandedChange}
               revealTarget={cocoderTreeReveal}
               onRevealed={clearCocoderTreeReveal}
               onOpenFile={openCocoderFile}
@@ -5901,6 +5944,8 @@ function ChatConversationPanel({
             onTreeRevealed={clearCocoderTreeReveal}
             autoSelectInTree={cocoderAutoSelectInTree}
             onToggleAutoSelectInTree={toggleCocoderAutoSelectInTree}
+            expandedKeys={cocoderExpandedKeys}
+            onExpandedChange={handleCocoderExpandedChange}
           />
           <div
             className="cowriter-doc-pane-resize-handle"

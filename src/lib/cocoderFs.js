@@ -96,21 +96,15 @@ export function rootFromId(id) {
 /* ───────────────────────── 通道调用 ───────────────────────── */
 
 /**
- * 列目录（单层）。返回 { baseAbs, entries:[{ name, type:"dir"|"file", absPath }] }（dir 在前、按名排序）。
- * @param {object} p { session, deviceId, path, signal }
+ * 把 local_list_files 的原始返回（base_path + entries[{path,type,depth}]）规范化为
+ * { baseAbs, entries:[{ name, type:"dir"|"file", absPath }] }（dir 在前、按名排序）。
+ * 单目录 cocoderListDir 与批量 cocoderListDirsBatch 共用，保证两条路径缓存形状一致。
+ * @param {object} data 工具原始结果 dict
+ * @param {string} path 请求路径（base_path 缺失时兜底）
  */
-export async function cocoderListDir({ session, deviceId, path, signal }) {
-  const data = await callTool(
-    session,
-    "local_list_files",
-    // max_depth:0 → 只要直接子项。后端 os.walk 在 max_depth 边界上会顺带吐出「下一层」
-    // （rel 形如 "A/x"、"B/x"），basename 撞名会造成候选重复、且 absPath 会被错拼掉中间段。
-    { device_id: deviceId, path, max_depth: 0 },
-    { signal },
-  );
-  if (data && data.success === false) throw new Error(data.error || "list failed");
-  const baseAbs = String(data.base_path || path || "");
-  const raw = Array.isArray(data.entries) ? data.entries : [];
+function normalizeListing(data, path) {
+  const baseAbs = String((data && data.base_path) || path || "");
+  const raw = data && Array.isArray(data.entries) ? data.entries : [];
   const seen = new Set();
   const entries = raw
     .map((e) => {
@@ -129,6 +123,85 @@ export async function cocoderListDir({ session, deviceId, path, signal }) {
       return a.name.localeCompare(b.name);
     });
   return { baseAbs, entries };
+}
+
+/**
+ * 列目录（单层）。返回 { baseAbs, entries:[{ name, type:"dir"|"file", absPath }] }（dir 在前、按名排序）。
+ * @param {object} p { session, deviceId, path, signal }
+ */
+export async function cocoderListDir({ session, deviceId, path, signal }) {
+  const data = await callTool(
+    session,
+    "local_list_files",
+    // max_depth:0 → 只要直接子项。后端 os.walk 在 max_depth 边界上会顺带吐出「下一层」
+    // （rel 形如 "A/x"、"B/x"），basename 撞名会造成候选重复、且 absPath 会被错拼掉中间段。
+    { device_id: deviceId, path, max_depth: 0 },
+    { signal },
+  );
+  if (data && data.success === false) throw new Error(data.error || "list failed");
+  return normalizeListing(data, path);
+}
+
+/**
+ * 批量列目录：一次 POST /api/cocoder/list_dirs 把多个目录列举全发出去（服务端并发跑 local_list_files），
+ * 供文件树嵌套展开/会话恢复时一把加载，避开逐目录发 /api/tools/test 的并发竞态。
+ * 返回 { [path]: { ok:true, baseAbs, entries } | { ok:false, error } }（entries 已规范化，与 cocoderListDir 同形）。
+ * 批量请求整体失败（网络/HTTP 错）时降级为逐个 cocoderListDir 并发兜底。
+ * @param {object} session
+ * @param {string} deviceId
+ * @param {string[]} paths
+ * @param {object} [opts] { signal }
+ */
+export async function cocoderListDirsBatch(session, deviceId, paths, { signal } = {}) {
+  const list = Array.isArray(paths) ? paths.filter((p) => typeof p === "string" && p) : [];
+  if (!list.length) return {};
+
+  const fallbackOne = async (path) => {
+    try {
+      const { entries } = await cocoderListDir({ session, deviceId, path, signal });
+      return { ok: true, entries };
+    } catch (e) {
+      return { ok: false, error: String(e?.message || e) };
+    }
+  };
+  const fallbackAll = async () => {
+    const settled = await Promise.all(list.map((p) => fallbackOne(p).then((r) => [p, r])));
+    return Object.fromEntries(settled);
+  };
+
+  let data = null;
+  try {
+    const res = await fetch(`${baseUrl(session)}/api/cocoder/list_dirs`, {
+      method: "POST",
+      headers: authHeaders(session),
+      body: JSON.stringify({ device_id: deviceId, paths: list }),
+      signal,
+    });
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
+    // 端点缺失（旧 server 未部署批量 API）或任何非 2xx → 逐个兜底。
+    if (!res.ok || !data || data.ok === false || typeof data.results !== "object") {
+      return fallbackAll();
+    }
+  } catch (e) {
+    if (e?.name === "AbortError") throw e;
+    return fallbackAll();
+  }
+
+  const out = {};
+  for (const path of list) {
+    const r = data.results[path];
+    if (r && r.ok) {
+      const { baseAbs, entries } = normalizeListing(r, path);
+      out[path] = { ok: true, baseAbs, entries };
+    } else {
+      out[path] = { ok: false, error: String((r && r.error) || "list failed") };
+    }
+  }
+  return out;
 }
 
 /** 读文件文本。返回 { content, truncated, totalBytes, totalLines }。 */
