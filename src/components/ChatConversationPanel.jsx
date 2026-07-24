@@ -1357,6 +1357,9 @@ function ChatConversationPanel({
    *  刷新/重开会话恢复文件 tab。cocoderActiveFile（{deviceId,path}）由 activeFileKey 派生，供查看器/树高亮。 */
   const [cocoderOpenFileKeys, setCocoderOpenFileKeys] = useState([]);
   const [cocoderActiveFileKey, setCocoderActiveFileKey] = useState(null);
+  /** 预览 tab（VS Code 风格）：树中单击以临时方式打开的 tab 的 key（null=无），标签斜体。同一时刻至多一个，
+   *  再单击别的文件原位替换；双击 tab 标题 / 编辑内容 / 双击树节点（不带 preview 再开）→ 转常驻（置 null）。 */
+  const [cocoderPreviewFileKey, setCocoderPreviewFileKey] = useState(null);
   /** 对话级偏好：打开文件时是否自动在文件树中定位（选中+滚动）。默认 true=当前行为。跟 openFiles/activeFileKey 同级、随会话生命周期。 */
   const [cocoderAutoSelectInTree, setCocoderAutoSelectInTree] = useState(true);
   /** 目录树展开集合（nodeKey 字符串列表，格式 deviceId\0absPath）：跟 openFiles/activeFile 同级随会话持久化。 */
@@ -1379,11 +1382,13 @@ function ChatConversationPanel({
   const cocoderActiveProjectIdRef = useRef(cocoderActiveProjectId);
   const cocoderOpenFileKeysRef = useRef(cocoderOpenFileKeys);
   const cocoderActiveFileKeyRef = useRef(cocoderActiveFileKey);
+  const cocoderPreviewFileKeyRef = useRef(cocoderPreviewFileKey);
   const cocoderSafeModeRef = useRef(cocoderSafeMode);
   const cocoderExpandedKeysRef = useRef(cocoderExpandedKeys);
   cocoderActiveProjectIdRef.current = cocoderActiveProjectId;
   cocoderOpenFileKeysRef.current = cocoderOpenFileKeys;
   cocoderActiveFileKeyRef.current = cocoderActiveFileKey;
+  cocoderPreviewFileKeyRef.current = cocoderPreviewFileKey;
   cocoderSafeModeRef.current = cocoderSafeMode;
   cocoderExpandedKeysRef.current = cocoderExpandedKeys;
   /** Cocoder 落库：把 roots + active root + 已打开文件 + active 文件一起写进 cocoder 桶（服务端整桶重建，
@@ -1407,6 +1412,7 @@ function ChatConversationPanel({
       ];
       const af = String(activeFileKey || "").trim();
       const activeFile = af && files.includes(af) ? af : files[0] || null;
+      const pv = String(cocoderPreviewFileKeyRef.current || "").trim();
       Promise.resolve(
         api.patchCowriterLayout({
           conversation_id: cid,
@@ -1415,6 +1421,7 @@ function ChatConversationPanel({
           active_project_id: active,
           open_files: files,
           active_file: activeFile,
+          preview_file: pv && files.includes(pv) ? pv : null,
           safe_mode: cocoderSafeModeRef.current,
           expanded_keys: [...cocoderExpandedKeysRef.current],
         }),
@@ -2051,6 +2058,11 @@ function ChatConversationPanel({
       const ccFiles = ccIds.length ? norm(layout.cocoder?.open_files) : [];
       setCocoderOpenFileKeys(ccFiles);
       setCocoderActiveFileKey(ccFiles.length ? pickActive(layout.cocoder?.active_file, ccFiles) : null);
+      // 预览 tab 恢复（须仍在 open_files 里，否则视为无预览）。同步写 ref，供紧随其后的 persist 读新值。
+      const ccPreviewRaw = String(layout.cocoder?.preview_file || "").trim();
+      const ccPreview = ccPreviewRaw && ccFiles.includes(ccPreviewRaw) ? ccPreviewRaw : null;
+      setCocoderPreviewFileKey(ccPreview);
+      cocoderPreviewFileKeyRef.current = ccPreview;
       // cocoder 保护模式恢复（缺省 false）。
       setCocoderSafeMode(layout.cocoder?.safe_mode === true);
       // cocoder 目录树展开集合恢复（仅当仍有 root 时）。同步写 ref，供紧随其后的 persist 读到新值而非旧空集。
@@ -2148,6 +2160,8 @@ function ChatConversationPanel({
         if (mode === "cocoder") {
           setCocoderOpenFileKeys([]);
           setCocoderActiveFileKey(null);
+          setCocoderPreviewFileKey(null);
+          cocoderPreviewFileKeyRef.current = null;
           setCocoderExpandedKeys([]);
           cocoderExpandedKeysRef.current = [];
         }
@@ -2167,6 +2181,11 @@ function ChatConversationPanel({
         const afRaw = String(layout.active_file || "").trim();
         setCocoderOpenFileKeys(files);
         setCocoderActiveFileKey(files.length ? (afRaw && files.includes(afRaw) ? afRaw : files[0]) : null);
+        // 预览 tab（须仍在 open_files 里）。同步写 ref，供后续 persist 读到新值。
+        const pvRaw = String(layout.preview_file || "").trim();
+        const pv = pvRaw && files.includes(pvRaw) ? pvRaw : null;
+        setCocoderPreviewFileKey(pv);
+        cocoderPreviewFileKeyRef.current = pv;
         // 展开集合恢复（单模式 delta 里也可带）。同步写 ref，供后续 persist 读到新值。
         const eRaw = Array.isArray(layout.expanded_keys) ? layout.expanded_keys : [];
         const eKeys = [...new Set(eRaw.map((x) => String(x || "")).filter(Boolean))];
@@ -2630,6 +2649,8 @@ function ChatConversationPanel({
     setCocoderActiveProjectId(null);
     setCocoderOpenFileKeys([]);
     setCocoderActiveFileKey(null);
+    setCocoderPreviewFileKey(null);
+    cocoderPreviewFileKeyRef.current = null;
     setCocoderExpandedKeys([]);
     cocoderExpandedKeysRef.current = [];
     setCocoderAddOpen(false);
@@ -2660,6 +2681,12 @@ function ChatConversationPanel({
       const prunedFiles = cocoderOpenFileKeysRef.current.filter((k) => !underRemoved(k));
       const prevActive = cocoderActiveFileKeyRef.current;
       const nextActiveFile = prevActive && prunedFiles.includes(prevActive) ? prevActive : prunedFiles[0] || null;
+      // 预览 tab 随根一起被剔除时清掉，避免残留指向已关闭文件的死 key。
+      const prevPreview = cocoderPreviewFileKeyRef.current;
+      if (prevPreview && !prunedFiles.includes(prevPreview)) {
+        cocoderPreviewFileKeyRef.current = null;
+        setCocoderPreviewFileKey(null);
+      }
       // 该根下的展开 nodeKey（deviceId\0absPath）一并剔除，避免落库残留指向已关闭根的死键。
       const prunedExpanded = cocoderExpandedKeysRef.current.filter((k) => {
         const nb = k.indexOf("\u0000"); // nodeKey 分隔符：null byte（deviceId\0absPath）
@@ -2679,19 +2706,50 @@ function ChatConversationPanel({
     [closeCocoderMode, persistCocoderLayout],
   );
 
-  /** 打开/激活一个文件（file key = deviceId:absPath）。已打开则仅激活，否则加入列表并激活。落库文件列表。 */
+  /** 打开/激活一个文件（file key = deviceId:absPath）。已打开则仅激活，否则加入列表并激活。落库文件列表。
+   *  opts.preview（树中单击）：以预览方式打开——已有预览 tab 则原位替换（不新增）；该 tab 标签斜体。
+   *  不带 preview（双击 / 代码引用 pill 等）打开当前预览文件 → 转常驻。已常驻的文件单击只激活、不降级为预览。 */
   const openCocoderFile = useCallback(
-    ({ deviceId, path } = {}) => {
+    ({ deviceId, path } = {}, { preview = false } = {}) => {
       const dev = String(deviceId || "").trim();
       const p = String(path || "").trim();
       if (!dev || !p) return;
       const key = rootIdFor(dev, p);
       if (!key.includes(":")) return;
       const prev = cocoderOpenFileKeysRef.current;
-      const list = prev.includes(key) ? prev : [...prev, key];
+      const prevPreview = cocoderPreviewFileKeyRef.current;
+      let list = prev;
+      let nextPreview = prevPreview;
+      if (prev.includes(key)) {
+        if (!preview && key === prevPreview) nextPreview = null; // 非预览方式再开当前预览 → 转常驻
+      } else if (preview && prevPreview && prev.includes(prevPreview)) {
+        list = prev.map((x) => (x === prevPreview ? key : x)); // 替换现有预览 tab（保持位置）
+        nextPreview = key;
+      } else {
+        list = [...prev, key];
+        if (preview) nextPreview = key;
+      }
+      cocoderPreviewFileKeyRef.current = nextPreview;
+      setCocoderPreviewFileKey(nextPreview);
       setCocoderOpenFileKeys(list);
       setCocoderActiveFileKey(key);
       persistCocoderLayout(cocoderOpenProjectIdsRef.current, cocoderActiveProjectIdRef.current, list, key);
+    },
+    [persistCocoderLayout],
+  );
+  /** 预览 tab 转常驻（斜体消失）：双击 tab 标题 / 编辑器内容被编辑时调用。仅当 key 正是当前预览时生效。 */
+  const promoteCocoderPreview = useCallback(
+    (key) => {
+      const k = String(key || "").trim();
+      if (!k || cocoderPreviewFileKeyRef.current !== k) return;
+      cocoderPreviewFileKeyRef.current = null;
+      setCocoderPreviewFileKey(null);
+      persistCocoderLayout(
+        cocoderOpenProjectIdsRef.current,
+        cocoderActiveProjectIdRef.current,
+        cocoderOpenFileKeysRef.current,
+        cocoderActiveFileKeyRef.current,
+      );
     },
     [persistCocoderLayout],
   );
@@ -2706,6 +2764,40 @@ function ChatConversationPanel({
       const list = prev.filter((x) => x !== k);
       let nextActive = cocoderActiveFileKeyRef.current;
       if (nextActive === k) nextActive = list[idx] || list[idx - 1] || list[0] || null;
+      if (cocoderPreviewFileKeyRef.current === k) {
+        cocoderPreviewFileKeyRef.current = null;
+        setCocoderPreviewFileKey(null);
+      }
+      setCocoderOpenFileKeys(list);
+      setCocoderActiveFileKey(nextActive);
+      persistCocoderLayout(cocoderOpenProjectIdsRef.current, cocoderActiveProjectIdRef.current, list, nextActive);
+    },
+    [persistCocoderLayout],
+  );
+  /** 批量关闭文件 tab（右键菜单：关闭其他/右侧/左侧/全部）。必须一次 setState 移除全部 key：
+   *  逐个调 closeCocoderFile 时同一事件里 ref 尚未随渲染刷新，各调用基于同一份旧列表互相覆盖，只剩最后一次生效。 */
+  const closeCocoderFiles = useCallback(
+    (keys) => {
+      const drop = new Set(
+        (Array.isArray(keys) ? keys : []).map((k) => String(k || "").trim()).filter(Boolean),
+      );
+      if (drop.size === 0) return;
+      const prev = cocoderOpenFileKeysRef.current;
+      const list = prev.filter((x) => !drop.has(x));
+      if (list.length === prev.length) return;
+      let nextActive = cocoderActiveFileKeyRef.current;
+      if (nextActive && !list.includes(nextActive)) {
+        // 对齐单个关闭的语义：从原 active 位置向后找第一个存活项，否则向前找。
+        const idx = prev.indexOf(nextActive);
+        nextActive =
+          prev.slice(idx + 1).find((x) => !drop.has(x)) ||
+          prev.slice(0, Math.max(idx, 0)).reverse().find((x) => !drop.has(x)) ||
+          null;
+      }
+      if (drop.has(cocoderPreviewFileKeyRef.current)) {
+        cocoderPreviewFileKeyRef.current = null;
+        setCocoderPreviewFileKey(null);
+      }
       setCocoderOpenFileKeys(list);
       setCocoderActiveFileKey(nextActive);
       persistCocoderLayout(cocoderOpenProjectIdsRef.current, cocoderActiveProjectIdRef.current, list, nextActive);
@@ -5930,9 +6022,12 @@ function ChatConversationPanel({
             activeFile={cocoderActiveFile}
             openFiles={cocoderOpenFiles}
             activeFileKey={cocoderActiveFileKey}
+            previewFileKey={cocoderPreviewFileKey}
+            onPromoteFile={promoteCocoderPreview}
             onOpenFile={openCocoderFile}
             onSelectFile={selectCocoderFile}
             onCloseFile={closeCocoderFile}
+            onCloseFiles={closeCocoderFiles}
             onRemoveRoot={removeCocoderRoot}
             onInsertSelectionRef={insertCocoderSelectionRef}
             onInsertDirRef={insertCocoderDirRef}

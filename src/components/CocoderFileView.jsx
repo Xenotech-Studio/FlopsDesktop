@@ -136,7 +136,7 @@ const cmBaseTheme = EditorView.theme({
  * @param {object} props { session, file:{ deviceId, path } | null, deviceName, workspaceRoot, active }
  *   active：所属对话面板是否激活（ChatPanel 常驻架构下隐藏面板仍挂载）。false 时停外部改动轮询。
  */
-export default function CocoderFileView({ session, file, deviceName = "", workspaceRoot = "", executorSupportsStat = null, onInsertSelectionRef, safeMode = false, onToggleSafeMode, revealTarget = null, active = true }) {
+export default function CocoderFileView({ session, file, deviceName = "", workspaceRoot = "", executorSupportsStat = null, onInsertSelectionRef, onUserEdit = null, safeMode = false, onToggleSafeMode, revealTarget = null, active = true }) {
   const [state, setState] = useState({ status: "idle" }); // idle|loading|ok|error
   const [dark, setDark] = useState(isDarkTheme);
   const [wordWrap, setWordWrap] = useState(() => {
@@ -305,6 +305,8 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
     setDirty(true);
     setSave("dirty");
     setExtChanged(false);
+    // 用户真实编辑（applyingRemote 已滤掉程序化换文）上报：预览 tab 被编辑 → 转常驻。
+    if (typeof onUserEdit === "function") onUserEdit();
     // 保护模式：只标脏（供指示器 + 冲突横幅），不排自动保存；用户按 Cmd+S 手动 doSave。
     if (!safeModeRef.current) scheduleSave();
   };

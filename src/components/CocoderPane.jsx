@@ -10,8 +10,9 @@ import "../cocoder-desktop.css";
 
 const COCODER_TREE_PANEL_ID = "cocoder-catalog-tree-panel";
 
-/** 已打开文件 tab（复用 cowriter/coplanner 同款 .cowriter-doc-tab-segment 视觉）：点切换、× 关闭。 */
-function CocoderFileTab({ file, isActive, onSelect, onClose, onContextMenu }) {
+/** 已打开文件 tab（复用 cowriter/coplanner 同款 .cowriter-doc-tab-segment 视觉）：点切换、× 关闭。
+ *  isPreview（VS Code 风格预览 tab）：标签斜体；双击标题转常驻（onPromote）。 */
+function CocoderFileTab({ file, isActive, isPreview, onSelect, onPromote, onClose, onContextMenu }) {
   const handleContextMenu = useCallback(
     (e) => {
       e.preventDefault();
@@ -35,10 +36,16 @@ function CocoderFileTab({ file, isActive, onSelect, onClose, onContextMenu }) {
         role="tab"
         aria-selected={isActive}
         onClick={() => onSelect(file.key)}
+        onDoubleClick={isPreview ? () => onPromote(file.key) : undefined}
         title={file.path}
       >
         <CocoderFileIcon name={file.name} size={14} className="cocoder-file-tab-icon" />
-        <span className="cowriter-doc-tab-segment-label">{file.name}</span>
+        <span
+          className="cowriter-doc-tab-segment-label"
+          style={isPreview ? { fontStyle: "italic" } : undefined}
+        >
+          {file.name}
+        </span>
       </button>
       <button
         type="button"
@@ -76,9 +83,12 @@ export default function CocoderPane({
   activeFile = null,
   openFiles = [],
   activeFileKey = null,
+  previewFileKey = null,
+  onPromoteFile = () => {},
   onOpenFile = () => {},
   onSelectFile = () => {},
   onCloseFile = () => {},
+  onCloseFiles = () => {},
   onRemoveRoot = () => {},
   onInsertSelectionRef = () => {},
   onInsertDirRef = null,
@@ -168,30 +178,30 @@ export default function CocoderPane({
   const handleTabCloseOthers = useCallback(() => {
     if (!tabCtxMenu) return;
     const keep = tabCtxMenu.fileKey;
-    openFiles.forEach((f) => { if (f.key !== keep) onCloseFile(f.key); });
+    onCloseFiles(openFiles.filter((f) => f.key !== keep).map((f) => f.key));
     closeTabCtxMenu();
-  }, [tabCtxMenu, openFiles, onCloseFile]);
+  }, [tabCtxMenu, openFiles, onCloseFiles]);
 
   const handleTabCloseRight = useCallback(() => {
     if (!tabCtxMenu) return;
     const idx = openFiles.findIndex((f) => f.key === tabCtxMenu.fileKey);
     if (idx === -1) return;
-    openFiles.slice(idx + 1).forEach((f) => onCloseFile(f.key));
+    onCloseFiles(openFiles.slice(idx + 1).map((f) => f.key));
     closeTabCtxMenu();
-  }, [tabCtxMenu, openFiles, onCloseFile]);
+  }, [tabCtxMenu, openFiles, onCloseFiles]);
 
   const handleTabCloseLeft = useCallback(() => {
     if (!tabCtxMenu) return;
     const idx = openFiles.findIndex((f) => f.key === tabCtxMenu.fileKey);
     if (idx === -1) return;
-    openFiles.slice(0, idx).forEach((f) => onCloseFile(f.key));
+    onCloseFiles(openFiles.slice(0, idx).map((f) => f.key));
     closeTabCtxMenu();
-  }, [tabCtxMenu, openFiles, onCloseFile]);
+  }, [tabCtxMenu, openFiles, onCloseFiles]);
 
   const handleTabCloseAll = useCallback(() => {
-    openFiles.forEach((f) => onCloseFile(f.key));
+    onCloseFiles(openFiles.map((f) => f.key));
     closeTabCtxMenu();
-  }, [openFiles, onCloseFile]);
+  }, [openFiles, onCloseFiles]);
 
   const handleTabCopyPath = useCallback(async () => {
     if (!tabCtxMenu) return;
@@ -220,11 +230,16 @@ export default function CocoderPane({
     if (showInlineTree) setTreeOpen(true);
   }, [treeRevealNonce, showInlineTree]);
 
-  const openFileAndCloseDrawer = (f) => {
-    onOpenFile(f);
+  const openFileAndCloseDrawer = (f, opts) => {
+    onOpenFile(f, opts); // opts 透传（树单击带 { preview: true }，双击不带）
     // 不关树——关树会导致 onClick 里 setSelectedKey 的高亮效果在同一个
     // render cycle 内被隐藏，用户看不到已选中状态，造成"要点两次才蓝"的错觉。
   };
+
+  // 编辑器内容被用户编辑：当前文件若是预览 tab → 转常驻（VS Code 语义：编辑即固定）。
+  const handleEditorUserEdit = useCallback(() => {
+    if (activeFileKey && activeFileKey === previewFileKey) onPromoteFile(activeFileKey);
+  }, [activeFileKey, previewFileKey, onPromoteFile]);
 
   // 当前文件所属执行端的「工作区根」（local_* 相对路径起点，如 /home/ubuntu）——非 cocoder 打开的目录。
   // 供 breadcrumb 省略工作区前缀。优先中心 map，其次本地惰性缓存。
@@ -334,7 +349,9 @@ export default function CocoderPane({
                   key={f.key}
                   file={f}
                   isActive={f.key === activeFileKey}
+                  isPreview={f.key === previewFileKey}
                   onSelect={onSelectFile}
+                  onPromote={onPromoteFile}
                   onClose={onCloseFile}
                   onContextMenu={openTabCtxMenu}
                 />
@@ -352,6 +369,7 @@ export default function CocoderPane({
           workspaceRoot={workspaceRoot}
           executorSupportsStat={executorSupportsStat}
           onInsertSelectionRef={onInsertSelectionRef}
+          onUserEdit={handleEditorUserEdit}
           safeMode={safeMode}
           onToggleSafeMode={onToggleSafeMode}
           revealTarget={revealTarget}
