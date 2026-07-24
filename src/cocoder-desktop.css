@@ -491,13 +491,13 @@ html[data-theme="dark"] .cocoder-tree-drop-error {
   gap: 5px;
   padding-left: 8px;
   line-height: 1;
-  /* 非激活 tab 降到 500，激活 tab 保留 600 作唯一强调点（层级：非激活轻＜树/正文＜激活重）。
-     作用域仅 .cocoder-file-tab，不影响 cowriter/coplanner 的 tab。 */
-  font-weight: 500;
+  /* 字重统一走 cowriter 基类 600：tabs-scroll 是 fit-content、tab 是 flex:1 1 0，
+     激活/非激活字重不同会让内容宽随切换变化、整排 tab 抖动。激活态改用颜色区分。 */
 }
-/* 激活 tab 恢复 600——上面的 .cocoder-file-tab .main(0,2,0) 会盖过 cowriter 基类的 600，故显式夺回 */
-.cocoder-file-tab.cowriter-doc-tab-segment--active .cowriter-doc-tab-segment-main {
-  font-weight: 600;
+/* 非激活 tab 压暗一档（subtle < 基类 muted），补回原字重差承担的层级区分；
+   hover 恢复由基类更高优先级规则接管。 */
+.cocoder-file-tab:not(.cowriter-doc-tab-segment--active) .cowriter-doc-tab-segment-main {
+  color: var(--color-text-subtle, #737373);
 }
 .cocoder-file-tab .cowriter-doc-tab-segment-label { min-width: 0; margin-top: -0.5px; }
 .cocoder-file-tab-icon { flex-shrink: 0; opacity: 0.55; margin-top: -0.5px; }
@@ -616,7 +616,7 @@ html[data-theme="dark"] .cocoder-tree-drop-error {
 .cocoder-reveal-line { animation: cocoderRevealPulse 1.2s ease-out; }
 .cocoder-view-body { flex: 1; min-height: 0; overflow: auto; }
 
-.left-pane-cocoder .cowriter-doc-tab-segment-main { text-align: left; font-weight: 400; }
+.left-pane-cocoder .cowriter-doc-tab-segment-main { text-align: left; }
 
 /* 滚动条：与 cowriter 文档区（.cowriter-rich-editor-wrap / .cowriter-doc-md-wrap）逐条一致——
    轨道常透明、滑块仅在悬停/焦点在滚动区内才显示；scrollbar-color（标准）驱动细条外观，

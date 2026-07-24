@@ -286,6 +286,106 @@ export default function CocoderPane({
     };
   }, [session, activeDeviceId, workspaceRoot, onResolveWorkspaceRoot]);
 
+  // ── 文件 tab 行横向溢出滚动（对齐 CowriterDocPane 同款机制）：量 scrollWidth>clientWidth
+  //    切 --overflowing（启用 overflow-x:auto + clip-path，描边叠层移到不滚动的 shell 上），
+  //    竖向滚轮转横向滚动；激活 tab 变化时滚入视野（越过 sticky 的模式切换胶囊）。
+  const tabsScrollRef = useRef(null);
+  const tabsTrackRef = useRef(null);
+  const [tabsScrollOverflowing, setTabsScrollOverflowing] = useState(false);
+  const openFilesKey = openFiles.map((f) => f.key).join("\0");
+
+  const syncTabsScrollOverflow = useCallback(() => {
+    const el = tabsScrollRef.current;
+    if (!el) return;
+    const next = el.scrollWidth > el.clientWidth + 1;
+    setTabsScrollOverflowing((prev) => (prev === next ? prev : next));
+  }, []);
+
+  useLayoutEffect(() => {
+    const scrollEl = tabsScrollRef.current;
+    const trackEl = tabsTrackRef.current;
+    if (!scrollEl) return undefined;
+    let raf = 0;
+    const scheduleSync = () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(syncTabsScrollOverflow);
+    };
+    scheduleSync();
+    const ro = new ResizeObserver(scheduleSync);
+    ro.observe(scrollEl);
+    if (trackEl) ro.observe(trackEl);
+    let mo;
+    if (trackEl && typeof MutationObserver !== "undefined") {
+      mo = new MutationObserver(scheduleSync);
+      mo.observe(trackEl, { subtree: true, childList: true, characterData: true });
+    }
+    return () => {
+      cancelAnimationFrame(raf);
+      ro.disconnect();
+      mo?.disconnect();
+    };
+  }, [openFilesKey, activeFileKey, syncTabsScrollOverflow, tabsScrollOverflowing]);
+
+  useEffect(() => {
+    if (openFiles.length <= 1) return undefined;
+    const el = tabsScrollRef.current;
+    if (!el) return undefined;
+    const onWheel = (e) => {
+      if (el.scrollWidth <= el.clientWidth + 1) return;
+      if (Math.abs(e.deltaY) < Math.abs(e.deltaX)) return;
+      el.scrollLeft += e.deltaY;
+      e.preventDefault();
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [openFiles.length, tabsScrollOverflowing]);
+
+  useLayoutEffect(() => {
+    if (!tabsScrollOverflowing) return;
+    const scrollEl = tabsScrollRef.current;
+    const seg = scrollEl?.querySelector(".cowriter-doc-tab-segment--active");
+    if (!scrollEl || !seg) return;
+    // sticky 模式切换胶囊常驻左缘会盖住滚到其下方的 tab，左界要多让出它的宽度
+    const stickyLead = scrollEl.querySelector(".cowriter-doc-catalog-in-track");
+    const leadW = stickyLead ? stickyLead.offsetWidth : 0;
+    const segLeft = seg.offsetLeft;
+    const segRight = segLeft + seg.offsetWidth;
+    if (segLeft - leadW < scrollEl.scrollLeft) {
+      scrollEl.scrollLeft = Math.max(0, segLeft - leadW);
+    } else if (segRight > scrollEl.scrollLeft + scrollEl.clientWidth) {
+      scrollEl.scrollLeft = segRight - scrollEl.clientWidth;
+    }
+  }, [activeFileKey, tabsScrollOverflowing, openFilesKey]);
+
+  const fileTabsTrack = (
+    <div className="cowriter-doc-tabs-track" ref={tabsTrackRef}>
+      {/* wide-tree 下模式切换器移到外置目录头部，这里隐藏；文件 tab 两种模式都常驻 */}
+      {hideModeSwitcher ? null : (
+        <LeftPaneLeadControls
+          mode={layoutMode}
+          onSelectMode={onSelectLayoutMode}
+          activeModes={activeLayoutModes}
+          catalogMode="tree"
+          onToggleTree={() => setTreeOpen((v) => !v)}
+          treeOpen={treeOpen}
+          treeAriaControls={COCODER_TREE_PANEL_ID}
+        />
+      )}
+      {openFiles.map((f) => (
+        <CocoderFileTab
+          key={f.key}
+          file={f}
+          isActive={f.key === activeFileKey}
+          isPreview={f.key === previewFileKey}
+          onSelect={onSelectFile}
+          onPromote={onPromoteFile}
+          onClose={onCloseFile}
+          onContextMenu={openTabCtxMenu}
+        />
+      ))}
+    </div>
+  );
+
   return (
     <aside
       className={`cowriter-doc-pane left-pane-cocoder${
@@ -330,34 +430,20 @@ export default function CocoderPane({
 
       <div className="cowriter-doc-floating-bar">
         <div className="cowriter-doc-tabs" role="tablist" aria-label="已打开的文件">
-          <div className="cowriter-doc-tabs-scroll">
-            <div className="cowriter-doc-tabs-track">
-              {/* wide-tree 下模式切换器移到外置目录头部，这里隐藏；文件 tab 两种模式都常驻 */}
-              {hideModeSwitcher ? null : (
-                <LeftPaneLeadControls
-                  mode={layoutMode}
-                  onSelectMode={onSelectLayoutMode}
-                  activeModes={activeLayoutModes}
-                  catalogMode="tree"
-                  onToggleTree={() => setTreeOpen((v) => !v)}
-                  treeOpen={treeOpen}
-                  treeAriaControls={COCODER_TREE_PANEL_ID}
-                />
-              )}
-              {openFiles.map((f) => (
-                <CocoderFileTab
-                  key={f.key}
-                  file={f}
-                  isActive={f.key === activeFileKey}
-                  isPreview={f.key === previewFileKey}
-                  onSelect={onSelectFile}
-                  onPromote={onPromoteFile}
-                  onClose={onCloseFile}
-                  onContextMenu={openTabCtxMenu}
-                />
-              ))}
+          {tabsScrollOverflowing ? (
+            <div className="cowriter-doc-tabs-scroll-shell">
+              <div
+                className="cowriter-doc-tabs-scroll cowriter-doc-tabs-scroll--overflowing"
+                ref={tabsScrollRef}
+              >
+                {fileTabsTrack}
+              </div>
             </div>
-          </div>
+          ) : (
+            <div className="cowriter-doc-tabs-scroll" ref={tabsScrollRef}>
+              {fileTabsTrack}
+            </div>
+          )}
         </div>
       </div>
 
