@@ -5,26 +5,26 @@
 
 html[data-theme="dark"] {
   color-scheme: dark;
-  /* 页面底 */
-  --dt-bg: #121214;
+  /* 页面底。全梯度为完全中性灰（R=G=B），锚点 --dt-raised 对齐 modernDark #1e1e1e */
+  --dt-bg: #161616;
   /* 卡片、输入条、列表行（与底色差小，避免「浅灰板」） */
-  --dt-raised: #1a1a1f;
-  --dt-muted: #222228;
-  --dt-hover: #2c2c34;
-  --dt-strong: #36363f;
-  --dt-border: #3a3a44;
-  --dt-text: #ebebf0;
-  --dt-text-dim: #94949c;
+  --dt-raised: #1e1e1e;
+  --dt-muted: #262626;
+  --dt-hover: #303030;
+  --dt-strong: #3a3a3a;
+  --dt-border: #3e3e3e;
+  --dt-text: #ededed;
+  --dt-text-dim: #969696;
 
   /*
    * 对话区字色：比 Web 默认再压一档，长时间阅读不刺眼。
    * flops-chat-ui：.assistant-bubble 用 --chat-assistant-bubble-*；
    * UsageHoverTooltip：--color-bg / --color-text-* / --color-border。
    */
-  --color-text-body: #c4c4cc;
-  --color-text-strong: #dcdce3;
-  --color-text-muted: #8f8f9a;
-  --color-text-subtle: #65656f;
+  --color-text-body: #c6c6c6;
+  --color-text-strong: #dedede;
+  --color-text-muted: #919191;
+  --color-text-subtle: #686868;
   /*
    * 与 FlopsWeb index.css 暗色段对齐：ComposerRefChipRow / UserMessageContent 的 .ref-chip
    * 使用 --color-bg-muted、--color-border-strong、--color-text。若仅在 .skills-hub 内定义，
@@ -37,8 +37,8 @@ html[data-theme="dark"] {
   --chat-assistant-bubble-bg: transparent;
   --chat-assistant-bubble-fg: var(--color-text-body);
 
-  --chat-user-bubble-bg: #34343a;
-  --chat-user-bubble-fg: #c9c9d1;
+  --chat-user-bubble-bg: #383838;
+  --chat-user-bubble-fg: #cbcbcb;
 
   --color-bg: var(--dt-raised);
   --color-border: var(--dt-border);
@@ -81,7 +81,7 @@ html[data-theme="dark"] .window-caption-btn-close:active {
   color: #ffffff;
 }
 
-/* 胶囊轨道须比页面底色(--dt-bg #121214)抬升一档，否则 track 与页面同色 → 胶囊框消失，
+/* 胶囊轨道须比页面底色(--dt-bg #161616)抬升一档，否则 track 与页面同色 → 胶囊框消失，
    子 tab(Chats/Tasks/Info)失去纵向框感，看起来比浅色「矮」。浅色侧 track(#f3f4f6)本就比
    白底页面深一档可见，这里用 --dt-raised 取得对称的可见对比。按钮盒高在明暗下本就一致(30px)。 */
 html[data-theme="dark"] .tabs {
@@ -207,8 +207,8 @@ html[data-theme="dark"] .chat-empty-stage::after {
     linear-gradient(90deg, rgba(255, 255, 255, 0.035) 1px, transparent 1px);
 }
 
-/* 顶部对话 tab 行底：须与下方 .chat-area / 页面底色 --dt-bg(#121214) 一致。
-   基础规则(app.css)用 --color-bg，但暗色下 --color-bg=--dt-raised(#1a1a1f 抬升面)
+/* 顶部对话 tab 行底：须与下方 .chat-area / 页面底色 --dt-bg(#161616) 一致。
+   基础规则(app.css)用 --color-bg，但暗色下 --color-bg=--dt-raised(#1e1e1e 抬升面)
    比页面底色亮一档 → 整行出现可见色带。tab chip 自身另有 dt-muted 配色，不受影响。 */
 html[data-theme="dark"] .conversation-bar {
   background: var(--dt-bg);
@@ -236,13 +236,13 @@ html[data-theme="dark"] button.conversation-tab.is-active .conversation-tab-labe
 }
 
 html[data-theme="dark"] .conversation-tab-stream-spinner {
-  border-color: rgba(180, 180, 190, 0.25);
-  border-top-color: rgba(200, 200, 210, 0.65);
+  border-color: rgba(184, 184, 184, 0.25);
+  border-top-color: rgba(204, 204, 204, 0.65);
 }
 
 html[data-theme="dark"] button.conversation-tab.is-active .conversation-tab-stream-spinner {
-  border-color: rgba(201, 201, 209, 0.22);
-  border-top-color: rgba(220, 220, 228, 0.55);
+  border-color: rgba(203, 203, 203, 0.22);
+  border-top-color: rgba(222, 222, 222, 0.55);
 }
 
 html[data-theme="dark"] .conversation-tab-close-gradient {
@@ -403,7 +403,7 @@ html[data-theme="dark"] .conversation-history-list::-webkit-scrollbar-thumb {
 }
 
 html[data-theme="dark"] .conversation-history-list::-webkit-scrollbar-thumb:hover {
-  background: #484852;
+  background: #4c4c4c;
 }
 
 html[data-theme="dark"] .conversation-meta {
@@ -453,8 +453,8 @@ html[data-theme="dark"] .chat-composer-backdrop::before {
   background: linear-gradient(to top, var(--dt-bg), transparent);
 }
 
-/* Cowriter 顶部渐变遮罩：遮罩浮在 .chat-area 之上，须与其实际底色 --dt-bg(#121214) 一致。
-   基础规则(cowriter-desktop.css)用 --color-bg，但暗色下 --color-bg=--dt-raised(#1a1a1f 抬升面)，
+/* Cowriter 顶部渐变遮罩：遮罩浮在 .chat-area 之上，须与其实际底色 --dt-bg(#161616) 一致。
+   基础规则(cowriter-desktop.css)用 --color-bg，但暗色下 --color-bg=--dt-raised(#1e1e1e 抬升面)，
    比 chat 区底色亮一档 → 顶部出现可见色带。这里与 .chat-composer-backdrop 同法改用 --dt-bg。 */
 html[data-theme="dark"] .chat-body--cowriter .chat-body-main::before {
   background: linear-gradient(
@@ -467,7 +467,7 @@ html[data-theme="dark"] .chat-body--cowriter .chat-body-main::before {
   );
 }
 
-/* 普通对话顶部渐变：暗色下同样用 --dt-bg 替代 --color-bg(#1a1a1f) */  
+/* 普通对话顶部渐变：暗色下同样用 --dt-bg 替代 --color-bg(#1e1e1e) */  
 html[data-theme="dark"] .chat-body:not(.chat-body--cowriter) .chat-body-main::before {
   background: linear-gradient(
     to bottom,
@@ -519,8 +519,8 @@ html[data-theme="dark"] .send-button {
 }
 
 html[data-theme="dark"] .send-button:disabled {
-  border-color: #4a4a52;
-  background: #4a4a52;
+  border-color: #4e4e4e;
+  background: #4e4e4e;
 }
 
 html[data-theme="dark"] .chat-empty-stage .composer-pill,
@@ -554,7 +554,7 @@ html[data-theme="dark"] .composer-empty-history-btn:hover {
 
 html[data-theme="dark"] .composer-empty-history-btn:focus-visible {
   border-color: var(--dt-text-dim);
-  box-shadow: 0 0 0 2px rgba(120, 120, 130, 0.25);
+  box-shadow: 0 0 0 2px rgba(124, 124, 124, 0.25);
 }
 
 html[data-theme="dark"] .welcome-title {
@@ -896,7 +896,7 @@ html[data-theme="dark"] .settings-main::-webkit-scrollbar-thumb {
 }
 
 html[data-theme="dark"] .settings-main::-webkit-scrollbar-thumb:hover {
-  background: #484852;
+  background: #4c4c4c;
 }
 
 html[data-theme="dark"] .settings-section-title {
@@ -1024,11 +1024,11 @@ html[data-theme="dark"] .settings-checkbox-label {
 }
 
 html[data-theme="dark"] .settings-checkbox-label input {
-  accent-color: #c4c4cc;
+  accent-color: #c6c6c6;
 }
 
 html[data-theme="dark"] .settings-quick-open-option input {
-  accent-color: #c4c4cc;
+  accent-color: #c6c6c6;
 }
 
 html[data-theme="dark"] .startup-toggle-label {
@@ -1061,7 +1061,7 @@ html[data-theme="dark"] .app-icon-select {
 }
 
 html[data-theme="dark"] .settings-deskpet-size-range {
-  accent-color: #8e8e93;
+  accent-color: #909090;
 }
 
 html[data-theme="dark"] .settings-deskpet-size-thumb-label {
@@ -1108,7 +1108,7 @@ html[data-theme="dark"] .allowlist-checkbox-label {
 }
 
 html[data-theme="dark"] .allowlist-checkbox-row input {
-  accent-color: #c4c4cc;
+  accent-color: #c6c6c6;
 }
 
 html[data-theme="dark"] .allowlist-price-badge {
@@ -1668,7 +1668,7 @@ html[data-theme="dark"] .usage-hover-tooltip-panel {
 
 html[data-theme="dark"] button.markdown-compress-hint {
   color: var(--dt-text-dim);
-  text-decoration-color: rgba(148, 148, 156, 0.45);
+  text-decoration-color: rgba(150, 150, 150, 0.45);
 }
 
 html[data-theme="dark"] button.markdown-compress-hint:hover {
@@ -1786,7 +1786,7 @@ html[data-theme="dark"] .flops-read-pages-scroll::-webkit-scrollbar-thumb {
 }
 
 html[data-theme="dark"] .flops-read-pages-scroll::-webkit-scrollbar-thumb:hover {
-  background: #484852;
+  background: #4c4c4c;
 }
 
 html[data-theme="dark"] .document-block-status {
@@ -1896,8 +1896,8 @@ html[data-theme="dark"] .conversation-info-summary-link:hover {
   color: #a8d0ff;
 }
 
-/* 文档目录侧边栏（宽度足够时挂在 chat 左侧独立成列）：须与页面底色 --dt-bg(#121214) 一致。
-   基础规则(conversation-sidebar.css)用 --color-bg，但暗色下 --color-bg=--dt-raised(#1a1a1f 抬升面)
+/* 文档目录侧边栏（宽度足够时挂在 chat 左侧独立成列）：须与页面底色 --dt-bg(#161616) 一致。
+   基础规则(conversation-sidebar.css)用 --color-bg，但暗色下 --color-bg=--dt-raised(#1e1e1e 抬升面)
    比页面底色亮一档 → 侧边栏整列出现可见色差。与 .conversation-bar / .tabs 同法改用 --dt-bg。
    注：内部 .conv-sidebar-search 搜索胶囊仍用 --color-bg(抬升面) 作为 input 对比，刻意不改。 */
 html[data-theme="dark"] .conv-sidebar {

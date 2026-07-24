@@ -49,8 +49,11 @@ const modernDarkHighlightStyle = HighlightStyle.define([
   { tag: [t.attributeValue], color: "#CE9178" },
 ]);
 
+// 暗色底色不用 VS Code 原版 #1E1E1E，改跟随应用暗色卡片面 --color-bg（=--dt-raised #1a1a1f），
+// 否则编辑区与 .cowriter-doc-pane 底色出现可见色差。style-mod 会把 var() 原样写进生成的样式表，
+// 且暗色主题仅在 html[data-theme="dark"] 下挂载，变量必有定义；fallback 仅兜底。
 const modernDarkTheme = makeTheme({
-  bg: "#1E1E1E",
+  bg: "var(--color-bg, #1a1a1f)",
   fg: "#D4D4D4",
   caret: "#AEAFAD",
   selection: "#264F78",
@@ -92,8 +95,8 @@ export const modernLight = [syntaxHighlighting(modernLightHighlightStyle), moder
 
 /* ───────────────────────── 3. Gray Dark（纯灰阶暗色）───────────────────────── */
 
-// 纯灰阶暗色（bg #1a1a1a）：无加粗，6 级亮度区分。整体上抬一档、落在人眼最敏感的中灰区，
-// 即便最暗的标点也不掉进 #1a1a1a 上糊成一团的死区；L0 用偏灰白，避开刺眼纯白。
+// 纯灰阶暗色（bg 跟随应用 --color-bg，暗色 #1a1a1f）：无加粗，6 级亮度区分。整体上抬一档、
+// 落在人眼最敏感的中灰区，即便最暗的标点也不掉进近黑底上糊成一团的死区；L0 用偏灰白，避开刺眼纯白。
 const grayDarkHighlightStyle = HighlightStyle.define([
   // L0 最亮：主体代码——变量 / 属性 / 函数名（偏灰白，非纯白）
   { tag: [t.variableName, t.propertyName, t.definition(t.variableName), t.attributeName, t.function(t.variableName), t.function(t.propertyName)], color: "#e0e0e0" },
@@ -111,7 +114,7 @@ const grayDarkHighlightStyle = HighlightStyle.define([
 ]);
 
 const grayDarkTheme = makeTheme({
-  bg: "#1a1a1a",
+  bg: "var(--color-bg, #1a1a1f)",
   fg: "#cccccc",
   caret: "#cccccc",
   selection: "#333333",
