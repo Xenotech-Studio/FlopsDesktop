@@ -292,6 +292,9 @@ export default function CocoderPane({
   const tabsScrollRef = useRef(null);
   const tabsTrackRef = useRef(null);
   const [tabsScrollOverflowing, setTabsScrollOverflowing] = useState(false);
+  // 两端被完全滚出视野的 tab 数（VS Code 溢出指示）；leadW 是 sticky 目录胶囊宽，
+  // 左指示器要让过它（胶囊常驻左缘，滚到其下方的 tab 同样算隐藏）。
+  const [tabsHiddenCounts, setTabsHiddenCounts] = useState({ left: 0, right: 0, leadW: 0, canScrollLeft: false, canScrollRight: false });
   const openFilesKey = openFiles.map((f) => f.key).join("\0");
 
   const syncTabsScrollOverflow = useCallback(() => {
@@ -301,6 +304,31 @@ export default function CocoderPane({
     setTabsScrollOverflowing((prev) => (prev === next ? prev : next));
   }, []);
 
+  const syncTabsHiddenCounts = useCallback(() => {
+    const el = tabsScrollRef.current;
+    if (!el) return;
+    let left = 0;
+    let right = 0;
+    let leadW = 0;
+    if (el.scrollWidth > el.clientWidth + 1) {
+      const rect = el.getBoundingClientRect();
+      const stickyLead = el.querySelector(".cowriter-doc-catalog-in-track");
+      leadW = stickyLead ? stickyLead.offsetWidth : 0;
+      el.querySelectorAll(".cocoder-file-tab").forEach((tab) => {
+        const r = tab.getBoundingClientRect();
+        if (r.right <= rect.left + leadW + 1) left += 1;
+        else if (r.left >= rect.right - 1) right += 1;
+      });
+    }
+    const canScrollLeft = el.scrollWidth > el.clientWidth + 1 && el.scrollLeft > 1;
+    const canScrollRight = el.scrollWidth > el.clientWidth + 1 && el.scrollLeft < el.scrollWidth - el.clientWidth - 1;
+    setTabsHiddenCounts((prev) =>
+      prev.left === left && prev.right === right && prev.leadW === leadW && prev.canScrollLeft === canScrollLeft && prev.canScrollRight === canScrollRight
+        ? prev
+        : { left, right, leadW, canScrollLeft, canScrollRight }
+    );
+  }, []);
+
   useLayoutEffect(() => {
     const scrollEl = tabsScrollRef.current;
     const trackEl = tabsTrackRef.current;
@@ -308,7 +336,10 @@ export default function CocoderPane({
     let raf = 0;
     const scheduleSync = () => {
       cancelAnimationFrame(raf);
-      raf = requestAnimationFrame(syncTabsScrollOverflow);
+      raf = requestAnimationFrame(() => {
+        syncTabsScrollOverflow();
+        syncTabsHiddenCounts();
+      });
     };
     scheduleSync();
     const ro = new ResizeObserver(scheduleSync);
@@ -324,7 +355,24 @@ export default function CocoderPane({
       ro.disconnect();
       mo?.disconnect();
     };
-  }, [openFilesKey, activeFileKey, syncTabsScrollOverflow, tabsScrollOverflowing]);
+  }, [openFilesKey, activeFileKey, syncTabsScrollOverflow, syncTabsHiddenCounts, tabsScrollOverflowing]);
+
+  // 滚动时实时更新两端隐藏 tab 计数（rAF 合并；ResizeObserver/MutationObserver 路径已覆盖非滚动变化）
+  useEffect(() => {
+    if (!tabsScrollOverflowing) return undefined;
+    const el = tabsScrollRef.current;
+    if (!el) return undefined;
+    let raf = 0;
+    const onScroll = () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(syncTabsHiddenCounts);
+    };
+    el.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      cancelAnimationFrame(raf);
+      el.removeEventListener("scroll", onScroll);
+    };
+  }, [tabsScrollOverflowing, syncTabsHiddenCounts]);
 
   useEffect(() => {
     if (openFiles.length <= 1) return undefined;
@@ -431,12 +479,30 @@ export default function CocoderPane({
       <div className="cowriter-doc-floating-bar">
         <div className="cowriter-doc-tabs" role="tablist" aria-label="已打开的文件">
           {tabsScrollOverflowing ? (
-            <div className="cowriter-doc-tabs-scroll-shell">
+            <div
+              className={`cowriter-doc-tabs-scroll-shell${
+                tabsHiddenCounts.canScrollLeft ? " cocoder-tabs-shell--fade-left" : ""
+              }${tabsHiddenCounts.left === 0 && tabsHiddenCounts.canScrollLeft ? " cocoder-tabs-shell--fade-left--short" : ""}${
+                tabsHiddenCounts.canScrollRight ? " cocoder-tabs-shell--fade-right" : ""
+              }${tabsHiddenCounts.right === 0 && tabsHiddenCounts.canScrollRight ? " cocoder-tabs-shell--fade-right--short" : ""}`}
+            >
               <div
                 className="cowriter-doc-tabs-scroll cowriter-doc-tabs-scroll--overflowing"
                 ref={tabsScrollRef}
               >
                 {fileTabsTrack}
+              </div>
+              <div
+                className="cocoder-tab-overflow-fades"
+                style={{ "--cocoder-tabs-fade-lead": `${tabsHiddenCounts.leadW}px` }}
+                aria-hidden="true"
+              >
+                {tabsHiddenCounts.left > 0 ? (
+                  <span className="cocoder-tab-overflow-fades__label cocoder-tab-overflow-fades__label--left">{tabsHiddenCounts.left}+</span>
+                ) : null}
+                {tabsHiddenCounts.right > 0 ? (
+                  <span className="cocoder-tab-overflow-fades__label cocoder-tab-overflow-fades__label--right">{tabsHiddenCounts.right}+</span>
+                ) : null}
               </div>
             </div>
           ) : (

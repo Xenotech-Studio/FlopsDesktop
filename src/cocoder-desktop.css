@@ -483,6 +483,13 @@ html[data-theme="dark"] .cocoder-tree-drop-error {
 .cocoder-add-confirm:hover:not(:disabled) { background: #000000; border-color: #000000; }
 .cocoder-add-confirm:disabled { opacity: 0.45; cursor: not-allowed; }
 
+/* ── tab 排宽度固定：基类 tabs-scroll 是 width:fit-content，每个 tab flex:1 1 0 均分
+   容器宽。但激活/非激活 tab 的内容宽差异（overflow/字重/字体微差）会改变各 tab 的
+   max-content → fit-content 容器宽微变 → 所有 tab 一起重排。改为固定宽度：flex-basis
+   写死一个锚（不依赖内容），容器自然满宽。仅限 cocoder 作用域。 ── */
+.left-pane-cocoder .cowriter-doc-tab-segment { flex: 0 0 auto; width: 140px; }
+.left-pane-cocoder .cowriter-doc-tabs-scroll--overflowing .cowriter-doc-tab-segment { width: 140px; }
+
 /* ── 文件 tab 图标：主按钮改 flex 行，图标 + 文件名（图标不缩、文件名省略）。仅作用于 cocoder 文件 tab ── */
 .cocoder-file-tab .cowriter-doc-tab-segment-main {
   display: flex;
@@ -497,12 +504,85 @@ html[data-theme="dark"] .cocoder-tree-drop-error {
 /* 非激活 tab 压暗一档（subtle < 基类 muted），补回原字重差承担的层级区分；
    hover 恢复由基类更高优先级规则接管。 */
 .cocoder-file-tab:not(.cowriter-doc-tab-segment--active) .cowriter-doc-tab-segment-main {
-  color: var(--color-text-subtle, #737373);
+  color: #8c8c8c;
 }
 .cocoder-file-tab .cowriter-doc-tab-segment-label { min-width: 0; margin-top: -0.5px; }
 .cocoder-file-tab-icon { flex-shrink: 0; opacity: 0.55; margin-top: -0.5px; }
 /* seti 单色文件字形（内联 <svg>，fill:currentColor）：文件树行 + 文件 tab 共用，不缩、跟随文字色 */
 .cocoder-file-icon { flex-shrink: 0; display: block; }
+
+/* ── tab 行滚动溢出指示（Xcode/VS Code 风格渐变遮罩）：某端有被完全滚出视野的 tab 时，
+   该端盖一条「轨道灰底色不透明 → 透明」的线性渐变提示可继续滚动。挂在不滚动的
+   .cowriter-doc-tabs-scroll-shell 上：.cocoder-tab-overflow-fades 是 inset:0 的圆角裁切层
+   （999px 对齐轨道胶囊角，免去两端遮罩各自算圆角），::before/::after 为左/右遮罩；
+   显隐由 JS 往 shell 上写 --fade-left/right 类控制。左遮罩起点让过 sticky 目录胶囊
+   （宽度经 --cocoder-tabs-fade-lead 内联注入）。pointer-events:none，不挡 tab 交互。 ── */
+.left-pane-cocoder .cocoder-tab-overflow-fades {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 4; /* 盖住 tab 内容；低于 shell::after 描边叠层（5） */
+}
+.left-pane-cocoder .cocoder-tab-overflow-fades::before,
+.left-pane-cocoder .cocoder-tab-overflow-fades::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 48px;
+  opacity: 0;
+  transition: opacity 0.16s ease;
+}
+/* 前 60% 保持实色再开始衰减：N+ 标签（内推 10px）落在实色段内，背后不透出被遮的 tab 文字 */
+.left-pane-cocoder .cocoder-tab-overflow-fades::before {
+  left: var(--cocoder-tabs-fade-lead, 0px);
+  background: linear-gradient(to right, var(--color-bg-muted, #f3f4f6) 60%, transparent);
+}
+.left-pane-cocoder .cocoder-tab-overflow-fades::after {
+  right: 0;
+  background: linear-gradient(to left, var(--color-bg-muted, #f3f4f6) 60%, transparent);
+}
+.left-pane-cocoder .cocoder-tabs-shell--fade-left .cocoder-tab-overflow-fades::before { opacity: 1; }
+.left-pane-cocoder .cocoder-tabs-shell--fade-right .cocoder-tab-overflow-fades::after { opacity: 1; }
+/* 短遮罩：有滚动空间但无隐藏 tab 的一端——仅提示"还能滚"，宽度缩到 20px */
+.left-pane-cocoder .cocoder-tabs-shell--fade-left--short .cocoder-tab-overflow-fades::before { width: 20px; }
+.left-pane-cocoder .cocoder-tabs-shell--fade-right--short .cocoder-tab-overflow-fades::after { width: 20px; }
+/* 遮罩上的「N+」计数标签：居中叠加在渐变遮罩层上，不依赖 ::before/::after 遮罩的显隐
+   （标签由 JS 条件渲染，遮罩由 CSS 类控制，独立显隐可同时出现） */
+.left-pane-cocoder .cocoder-tab-overflow-fades__label {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 7;
+  color: var(--color-text-subtle, #8c8c8c);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 14px;
+  font-family: var(--font-mono, ui-monospace, SF Mono, Menlo, monospace);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45), 0 0 3px rgba(0, 0, 0, 0.3);
+}
+/* 两端各内推 10px，不贴轨道胶囊边缘；内推量小于遮罩实色段（48px * 60%），标签始终落在不透明区 */
+.left-pane-cocoder .cocoder-tab-overflow-fades__label--left  { left:  calc(var(--cocoder-tabs-fade-lead, 0px) + 10px); }
+.left-pane-cocoder .cocoder-tab-overflow-fades__label--right { right: 10px; }
+/* 暗色：渐变起点对齐暗色轨道底（同 cowriter-desktop.css 里 dark tabs-scroll 背景的 color-mix） */
+html[data-theme="dark"] .left-pane-cocoder .cocoder-tab-overflow-fades::before {
+  background: linear-gradient(
+    to right,
+    color-mix(in srgb, var(--color-bg) 72%, var(--color-border)) 60%,
+    transparent
+  );
+}
+html[data-theme="dark"] .left-pane-cocoder .cocoder-tab-overflow-fades::after {
+  background: linear-gradient(
+    to left,
+    color-mix(in srgb, var(--color-bg) 72%, var(--color-border)) 60%,
+    transparent
+  );
+}
 
 /* ── 文件查看器 ── */
 .cocoder-view { display: flex; flex-direction: column; min-height: 0; height: 100%; }
