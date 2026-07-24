@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Link2, Quote, X } from 'lucide-react';
+import { Check, Crosshair, FolderOpen, Link2, Quote, X, XCircle } from 'lucide-react';
 import * as Y from 'yjs';
 import RichEditor from '../flowdoc-editor-core/Editor.jsx';
 import TranscriptionEditor from '../flowdoc-editor-core/TranscriptionEditor.jsx';
@@ -20,6 +20,10 @@ import { normalizeSubdocRefs } from '../utils/subdocsMeta.js';
 
 /** FlowDoc 网页访问域（与 FlopsWeb VITE_FLOWDOC_WEB_ORIGIN 默认值一致），用于 tab 右键菜单外链 */
 const FLOWDOC_WEB_ORIGIN = 'https://doc.xenotech.studio';
+
+/** 拖拽重排 tab 用的自定义 dataTransfer 类型：页面级附件 drop 与 FlowDoc 文档树的行拖拽都不认它，
+ *  互不冲突（与 Cocoder 的 application/x-cocoder-tab 同思路、类型独立不混用）。 */
+const COWRITER_TAB_DRAG_MIME = 'application/x-cowriter-doc-tab';
 
 /**
  * 论文图片全屏预览顶部避让偏移（px）：让开 macOS hiddenInset 标题栏可拖区（红绿灯）。
@@ -77,8 +81,24 @@ function flowDocTreeClickKeepsSidebarOpen(e) {
   return mac ? e.metaKey : e.ctrlKey;
 }
 
-/** 与 FlowTask ProjectViewToggle 一致：灰色轨道 + 选中项白色浮片；多文档时可关单页 */
-function CowriterDocTabSegment({ docId, conversationId, isActive, onSelect, onCloseTab, allowClose, labelOverride, onContextMenu }) {
+/** 与 FlowTask ProjectViewToggle 一致：灰色轨道 + 选中项白色浮片；多文档时可关单页。
+ *  isPreview（VS Code 风格预览 tab）：标签斜体；双击标题转常驻（onPromote）。
+ *  isDragSource：本 tab 是拖拽重排的源，半透明提示「正在移动」（插入位指示线见 track 里的独立元素）。 */
+function CowriterDocTabSegment({
+  docId,
+  conversationId,
+  isActive,
+  onSelect,
+  onCloseTab,
+  allowClose,
+  labelOverride,
+  onContextMenu,
+  isPreview = false,
+  onPromote = null,
+  isDragSource = false,
+  onDragStart = null,
+  onDragEnd = null,
+}) {
   const resolvedName = useFlowDocItemTitle(docId, conversationId);
   const label = useMemo(() => {
     const o = typeof labelOverride === 'string' ? labelOverride.trim() : '';
@@ -97,10 +117,26 @@ function CowriterDocTabSegment({ docId, conversationId, isActive, onSelect, onCl
     [onContextMenu, docId, label],
   );
 
+  const draggable = typeof onDragStart === 'function';
+
   return (
     <div
-      className={`cowriter-doc-tab-segment${isActive ? ' cowriter-doc-tab-segment--active' : ''}`}
+      className={`cowriter-doc-tab-segment${isActive ? ' cowriter-doc-tab-segment--active' : ''}${
+        isPreview ? ' cowriter-doc-tab-segment--preview' : ''
+      }${isDragSource ? ' cowriter-doc-tab-segment--drag-source' : ''}`}
       role="none"
+      data-cowriter-doc-tab={docId}
+      draggable={draggable}
+      onDragStart={
+        draggable
+          ? (e) => {
+              e.dataTransfer.setData(COWRITER_TAB_DRAG_MIME, docId);
+              e.dataTransfer.effectAllowed = 'move';
+              onDragStart(docId);
+            }
+          : undefined
+      }
+      onDragEnd={draggable ? onDragEnd : undefined}
       onContextMenu={handleContextMenu}
     >
       <button
@@ -110,6 +146,7 @@ function CowriterDocTabSegment({ docId, conversationId, isActive, onSelect, onCl
         aria-selected={isActive}
         id={`cowriter-tab-${docId}`}
         onClick={() => onSelect(docId)}
+        onDoubleClick={isPreview && typeof onPromote === 'function' ? () => onPromote(docId) : undefined}
         title={label}
       >
         <span className="cowriter-doc-tab-segment-label">{label}</span>
@@ -1127,7 +1164,24 @@ export default function CowriterDocPane({
   token,
   onSelectDoc,
   onOpenDoc,
+  /** 内联树单击：以预览方式打开（VS Code 风格斜体临时 tab）；未提供时单击退化为 onOpenDoc */
+  onOpenDocAsPreview = null,
   onCloseDoc,
+  /** tab 右键「关闭其他」：批量关闭（一次 setState），保留传入 docId */
+  onCloseOtherDocs = null,
+  /** tab 拖拽重排：签名 (fromIndex, toIndex)，索引按 openDocIds 原数组计 */
+  onReorderDocs = null,
+  /** 当前预览 tab 的 docId（null=无）：标签斜体；双击标题/编辑内容经 onPromoteDoc 转常驻 */
+  previewDocId = null,
+  onPromoteDoc = null,
+  /** tab 右键「在文件树中定位」：上报宿主（宽树模式定位外置目录列，inline 模式定位抽屉树） */
+  onRequestRevealInTree = null,
+  /** 定位请求（{docId,nonce}|null）：inline 模式收到后自动展开抽屉，并透传给内嵌树 */
+  treeRevealTarget = null,
+  onTreeRevealed = null,
+  /** 对话级偏好：打开/切换文档时自动在文件树中定位；右键菜单开关 */
+  autoRevealInTree = true,
+  onToggleAutoRevealInTree = null,
   onClosePane,
   focusAnchorRequest,
   onFocusAnchorHandled,
@@ -1208,6 +1262,7 @@ export default function CowriterDocPane({
   const tabsScrollRef = useRef(null);
   const tabsTrackRef = useRef(null);
   const paneRef = useRef(null);
+  const docStackRef = useRef(null);
   const [treeSidebarOpen, setTreeSidebarOpen] = useState(false);
   const [tabsScrollOverflowing, setTabsScrollOverflowing] = useState(false);
   /** 文档区内向下滚 → tab 收矮；向上滚 → 还原。切会话/换文档时回正常状态。 */
@@ -1438,7 +1493,7 @@ export default function CowriterDocPane({
     const label = String(payload?.label || '').trim() || docId;
     const pad = 8;
     const menuW = 200;
-    const menuH = 132;
+    const menuH = 300;
     const vw = typeof window !== 'undefined' ? window.innerWidth : 800;
     const vh = typeof window !== 'undefined' ? window.innerHeight : 600;
     /** 菜单贴着 tab 左缘向右错开 18px、底缘下方 4px 开口；溢出视口时往里 clamp */
@@ -1495,11 +1550,15 @@ export default function CowriterDocPane({
   );
 
   const openDocFromTree = useCallback(
-    (docId, e) => {
+    (docId, e, opts) => {
       const doc = typeof docId === 'string' ? docId.trim() : '';
       if (!doc) return;
-      const keepTreeOpen = flowDocTreeClickKeepsSidebarOpen(e);
-      if (typeof onOpenDoc === 'function') {
+      const isPreview = !!(opts && opts.preview) && typeof onOpenDocAsPreview === 'function';
+      // 预览单击不关抽屉：连续单击浏览多个文档是预览模式的主用法（双击转常驻时照常关闭）
+      const keepTreeOpen = isPreview || flowDocTreeClickKeepsSidebarOpen(e);
+      if (isPreview) {
+        onOpenDocAsPreview(doc);
+      } else if (typeof onOpenDoc === 'function') {
         onOpenDoc(doc);
       } else if (ids.includes(doc)) {
         onSelectDoc?.(doc);
@@ -1508,8 +1567,39 @@ export default function CowriterDocPane({
       }
       if (!keepTreeOpen) setTreeSidebarOpen(false);
     },
-    [onOpenDoc, onSelectDoc, ids],
+    [onOpenDoc, onOpenDocAsPreview, onSelectDoc, ids],
   );
+
+  // 收到「在文件树中定位」请求（inline 抽屉模式）：自动展开抽屉，让内嵌树能滚动/高亮到目标。
+  // 宽树模式（hideInlineTreeUI）下目录列常驻、由宿主直接渲染外置树，本组件不处理。
+  const treeRevealNonce = treeRevealTarget?.nonce;
+  useEffect(() => {
+    if (treeRevealNonce == null) return;
+    if (!hideInlineTreeUI) setTreeSidebarOpen(true);
+  }, [treeRevealNonce, hideInlineTreeUI]);
+
+  /**
+   * 预览 tab 编辑检测：文档内容被用户编辑 → 转常驻（VS Code 语义：编辑即固定）。
+   * 用户输入只会发生在可见（active）的 session 层（hidden 层收不到输入事件），故 active===preview
+   * 时的 input/paste/cut 即认定为编辑。捕获阶段挂在文档 stack 容器上，不进编辑器内部
+   * （RichEditor 在 flowdoc-editor-core 子模块里，不为此加 onUserEdit 回调）；协同远端变更 /
+   * snapshot 应用是程序性 DOM 更新，不触发 input 事件，不会误 promote。
+   */
+  useEffect(() => {
+    const el = docStackRef.current;
+    const pv = String(previewDocId || '').trim();
+    const aid = String(activeDocId || '').trim();
+    if (!el || !pv || pv !== aid || typeof onPromoteDoc !== 'function') return undefined;
+    const onEdit = () => onPromoteDoc(pv);
+    el.addEventListener('input', onEdit, true);
+    el.addEventListener('paste', onEdit, true);
+    el.addEventListener('cut', onEdit, true);
+    return () => {
+      el.removeEventListener('input', onEdit, true);
+      el.removeEventListener('paste', onEdit, true);
+      el.removeEventListener('cut', onEdit, true);
+    };
+  }, [previewDocId, activeDocId, onPromoteDoc]);
 
   const openDocIdsKey = ids.join('\0');
 
@@ -1564,8 +1654,123 @@ export default function CowriterDocPane({
     return () => el.removeEventListener('wheel', onWheel);
   }, [ids.length, tabsScrollOverflowing]);
 
+  // ── tab 拖拽重排（对标 CocoderPane 同款方案；状态与 Cocoder tab / FlowDoc 树行拖拽完全隔离）──
+  // dragTabDocId 记录拖动源（dragover 期 dataTransfer 处于保护模式读不到 data，靠本地状态判「插回原位」）；
+  // dropIndicatorLeft 是插入指示线在 track 内容坐标系的 left（null=无指示线）。
+  const reorderEnabled = typeof onReorderDocs === 'function';
+  const [dragTabDocId, setDragTabDocId] = useState(null);
+  const [dropIndicatorLeft, setDropIndicatorLeft] = useState(null);
+
+  // 拖拽悬停在滚动容器边缘 40px 内时自动横向滚动，把滚出视口的 tab 带回来。
+  // setInterval 驱动（拖拽期间 rAF 与 dragover 节奏都不可靠）；滚动后不主动重算指示线，
+  // Chromium 拖拽中即使指针不动 dragover 也会持续触发，下一次事件自然刷新。
+  const tabAutoScrollRef = useRef({ timer: null, dir: 0 });
+  const stopTabAutoScroll = useCallback(() => {
+    const s = tabAutoScrollRef.current;
+    if (s.timer) clearInterval(s.timer);
+    s.timer = null;
+    s.dir = 0;
+  }, []);
+  const updateTabAutoScroll = useCallback(
+    (clientX) => {
+      const scrollEl = tabsScrollRef.current;
+      let dir = 0;
+      if (scrollEl && scrollEl.scrollWidth > scrollEl.clientWidth + 1) {
+        const rect = scrollEl.getBoundingClientRect();
+        if (clientX < rect.left + 40) dir = -1;
+        else if (clientX > rect.right - 40) dir = 1;
+      }
+      const s = tabAutoScrollRef.current;
+      if (dir === s.dir) return;
+      stopTabAutoScroll();
+      if (!dir) return;
+      s.dir = dir;
+      s.timer = setInterval(() => {
+        const el = tabsScrollRef.current;
+        if (el) el.scrollLeft += dir * 8;
+      }, 16);
+    },
+    [stopTabAutoScroll],
+  );
+  useEffect(() => stopTabAutoScroll, [stopTabAutoScroll]);
+
+  const handleTabDragStart = useCallback((docId) => setDragTabDocId(docId), []);
+  const clearTabDrag = useCallback(() => {
+    setDragTabDocId(null);
+    setDropIndicatorLeft(null);
+    stopTabAutoScroll();
+  }, [stopTabAutoScroll]);
+
+  // 指针 X → 插入位：落在首个「中点在指针右侧」的 tab 前面；所有中点都在左侧 = 插末尾。
+  // left 是 2px 指示线在 track 内容坐标系的位置（tab rect 与 track rect 同帧相减，滚动无关），
+  // 居中在缝隙上；首缝 clamp 进 0、末缝整条收进末 tab 右缘内，免被轨道胶囊圆角裁掉。
+  const tabDropTargetFromEvent = useCallback((e) => {
+    const track = tabsTrackRef.current;
+    if (!track) return null;
+    const tabs = Array.from(track.querySelectorAll('[data-cowriter-doc-tab]'));
+    if (!tabs.length) return null;
+    const trackLeft = track.getBoundingClientRect().left;
+    for (let i = 0; i < tabs.length; i += 1) {
+      const r = tabs[i].getBoundingClientRect();
+      if (e.clientX < r.left + r.width / 2) {
+        return { index: i, left: Math.max(0, r.left - trackLeft - 1) };
+      }
+    }
+    const last = tabs[tabs.length - 1].getBoundingClientRect();
+    return { index: tabs.length, left: last.right - trackLeft - 2 };
+  }, []);
+
+  // 仅认本组件 dragstart 发起的拖拽（dragTabDocId 已同步置好）；外部文件拖入 / 文档树的行拖拽
+  // 不带该状态，原样冒泡给页面级处理，互不干扰（也不会动 flowdoc 树的选中高亮）。
+  const onTabsDragOver = useCallback(
+    (e) => {
+      if (!dragTabDocId) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.dataTransfer.dropEffect = 'move';
+      const target = tabDropTargetFromEvent(e);
+      // 插回自己原位（自身左缝/右缝）：不画指示线，drop 侧同样忽略
+      const fromIdx = ids.indexOf(dragTabDocId);
+      const noop = !target || (fromIdx >= 0 && (target.index === fromIdx || target.index === fromIdx + 1));
+      setDropIndicatorLeft(noop ? null : target.left);
+      updateTabAutoScroll(e.clientX);
+    },
+    [dragTabDocId, tabDropTargetFromEvent, ids, updateTabAutoScroll],
+  );
+  // dragleave 在子元素间移动也会触发：relatedTarget 仍在 track 内就不清指示线
+  const onTabsDragLeave = useCallback(
+    (e) => {
+      const rt = e.relatedTarget;
+      if (rt && e.currentTarget.contains(rt)) return;
+      setDropIndicatorLeft(null);
+      stopTabAutoScroll();
+    },
+    [stopTabAutoScroll],
+  );
+  const onTabsDrop = useCallback(
+    (e) => {
+      const docId = e.dataTransfer.getData(COWRITER_TAB_DRAG_MIME) || dragTabDocId;
+      if (!docId) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const fromIdx = ids.indexOf(docId);
+      const toIdx = tabDropTargetFromEvent(e)?.index ?? null;
+      clearTabDrag();
+      if (fromIdx < 0 || toIdx === null) return;
+      if (toIdx === fromIdx || toIdx === fromIdx + 1) return;
+      onReorderDocs?.(fromIdx, toIdx);
+    },
+    [dragTabDocId, ids, tabDropTargetFromEvent, clearTabDrag, onReorderDocs],
+  );
+
   const docTabsTrack = (
-    <div className="cowriter-doc-tabs-track" ref={tabsTrackRef}>
+    <div
+      className={`cowriter-doc-tabs-track${reorderEnabled ? ' cowriter-doc-tabs-track--reorderable' : ''}`}
+      ref={tabsTrackRef}
+      onDragOver={reorderEnabled ? onTabsDragOver : undefined}
+      onDragLeave={reorderEnabled ? onTabsDragLeave : undefined}
+      onDrop={reorderEnabled ? onTabsDrop : undefined}
+    >
       {!hideInlineTreeUI ? (
         <LeftPaneLeadControls
           mode={layoutMode}
@@ -1589,9 +1794,19 @@ export default function CowriterDocPane({
               allowClose
               labelOverride={tabTitleOverrides[docId]}
               onContextMenu={handleTabContextMenu}
+              isPreview={docId === previewDocId}
+              onPromote={onPromoteDoc}
+              isDragSource={docId === dragTabDocId}
+              onDragStart={reorderEnabled ? handleTabDragStart : null}
+              onDragEnd={reorderEnabled ? clearTabDrag : null}
             />
           ))
         : null}
+      {/* 拖拽重排插入位指示线：独立元素挂 track（相对定位）里，绝对定位到目标缝隙上，
+          不借 tab 的 ::after 越界绘制（受 tab overflow:hidden 裁剪、Chromium 下不稳）。 */}
+      {dropIndicatorLeft !== null ? (
+        <div className="cowriter-doc-tab-drop-indicator" style={{ left: dropIndicatorLeft }} aria-hidden />
+      ) : null}
     </div>
   );
 
@@ -1620,6 +1835,9 @@ export default function CowriterDocPane({
           activeDocId={activeDocId}
           openDocIds={ids}
           onOpenDocument={openDocFromTree}
+          autoRevealActive={autoRevealInTree}
+          revealTarget={treeSidebarOpen ? treeRevealTarget : null}
+          onRevealed={onTreeRevealed}
         />
       ) : null}
       <div className="cowriter-doc-floating-bar">
@@ -1657,7 +1875,7 @@ export default function CowriterDocPane({
           </button>
         </div>
       </div>
-      <div className="cowriter-doc-pane-stack" onContextMenu={handleDocStackContextMenu}>
+      <div className="cowriter-doc-pane-stack" ref={docStackRef} onContextMenu={handleDocStackContextMenu}>
         {ids.map((docId) => {
           // 懒挂载：未被切到过的文档先占位不挂载（不拉 snapshot/不开 websocket）
           if (docId !== activeDocId && !activatedDocIds.has(docId)) {
@@ -1755,6 +1973,68 @@ export default function CowriterDocPane({
               aria-label="文档标签操作"
               onClick={(e) => e.stopPropagation()}
             >
+              <button
+                type="button"
+                role="menuitem"
+                className="webpage-header-subtab-dropdown__item"
+                onClick={() => {
+                  const did = tabCtxMenu.docId;
+                  setTabCtxMenu(null);
+                  if (did) onCloseDoc?.(did);
+                }}
+              >
+                <X className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
+                <span>关闭</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="webpage-header-subtab-dropdown__item"
+                disabled={typeof onCloseOtherDocs !== 'function' || ids.length <= 1}
+                onClick={() => {
+                  const did = tabCtxMenu.docId;
+                  setTabCtxMenu(null);
+                  if (did && typeof onCloseOtherDocs === 'function') onCloseOtherDocs(did);
+                }}
+              >
+                <XCircle className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
+                <span>关闭其他</span>
+              </button>
+              <div className="cowriter-doc-tab-context-menu__sep" role="separator" />
+              <button
+                type="button"
+                role="menuitem"
+                className="webpage-header-subtab-dropdown__item"
+                disabled={typeof onRequestRevealInTree !== 'function'}
+                onClick={() => {
+                  const did = tabCtxMenu.docId;
+                  setTabCtxMenu(null);
+                  if (did && typeof onRequestRevealInTree === 'function') onRequestRevealInTree(did);
+                }}
+              >
+                <FolderOpen className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
+                <span>在文件树中定位</span>
+              </button>
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={autoRevealInTree}
+                className="webpage-header-subtab-dropdown__item"
+                disabled={typeof onToggleAutoRevealInTree !== 'function'}
+                onClick={() => {
+                  setTabCtxMenu(null);
+                  onToggleAutoRevealInTree?.();
+                }}
+              >
+                <Crosshair className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
+                <span className="cowriter-doc-tab-context-menu__grow">自动在文件树中定位</span>
+                {autoRevealInTree ? (
+                  <Check className="cowriter-doc-tab-context-menu__check" size={12} strokeWidth={2} aria-hidden />
+                ) : (
+                  <span className="cowriter-doc-tab-context-menu__off">OFF</span>
+                )}
+              </button>
+              <div className="cowriter-doc-tab-context-menu__sep" role="separator" />
               <button
                 type="button"
                 role="menuitem"

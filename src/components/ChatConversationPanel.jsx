@@ -1205,6 +1205,16 @@ function ChatConversationPanel({
   const [chatLayoutMode, setChatLayoutMode] = useState("default");
   const [cowriterOpenDocIds, setCowriterOpenDocIds] = useState([]);
   const [cowriterActiveDocId, setCowriterActiveDocId] = useState(null);
+  /** Cowriter 预览 tab（VS Code 风格，对标 cocoderPreviewFileKey）：文档树单击临时打开的文档 id
+   *  （null=无），标签斜体；同一时刻至多一个，再单击别的文档原位替换；双击 tab 标题 / 编辑内容 /
+   *  非预览方式再开 → 转常驻。会话内状态不落库（doc_ids 照常持久化，刷新后该 tab 恢复为常驻）。 */
+  const [cowriterPreviewDocId, setCowriterPreviewDocId] = useState(null);
+  /** 对话级偏好：打开/切换 Cowriter 文档时是否自动在文档树中定位（展开路径+滚动）。默认 true=当前行为。 */
+  const [cowriterAutoRevealInTree, setCowriterAutoRevealInTree] = useState(true);
+  /** tab 右键「在文件树中定位」目标（{docId,nonce}|null）：inline 抽屉树与宽树外置目录列共用一份，
+   *  nonce 递增确保同一文档重复定位也触发（对标 cocoderTreeReveal）。 */
+  const [cowriterTreeReveal, setCowriterTreeReveal] = useState(null);
+  const cowriterTreeRevealNonceRef = useRef(0);
   /** Coplanner 打开的项目（多项目 tab，对标 cowriterOpenDocIds）；与 cowriter 打开项完全隔离。
    *  为空时 CoplannerPane 展示项目选择器。activeProjectId 为当前 tab 选中项。 */
   const [coplannerOpenProjectIds, setCoplannerOpenProjectIds] = useState([]);
@@ -1524,6 +1534,11 @@ function ChatConversationPanel({
   cowriterOpenDocIdsRef.current = cowriterOpenDocIds;
   coplannerOpenProjectIdsRef.current = coplannerOpenProjectIds;
   cocoderOpenProjectIdsRef.current = cocoderOpenProjectIds;
+  // Cowriter active/preview 快照 ref：重排/预览打开等回调里读当前值（setState 异步，闭包直读会过期）。
+  const cowriterActiveDocIdRef = useRef(cowriterActiveDocId);
+  const cowriterPreviewDocIdRef = useRef(cowriterPreviewDocId);
+  cowriterActiveDocIdRef.current = cowriterActiveDocId;
+  cowriterPreviewDocIdRef.current = cowriterPreviewDocId;
   /** 关掉某 mode 后挑一个「兜底可见」的左区 mode：按 sidebar switcher 的优先级
    *  cowriter > coplanner > cocoder 依次看哪个还有打开项，全空才回 default。
    *  excludeMode = 正在退出的 mode（其打开项即将清空/已空，直接跳过不参与竞选）。 */
@@ -2388,6 +2403,11 @@ function ChatConversationPanel({
           return next;
         });
         setCowriterActiveDocId(d);
+        // 非预览方式打开：目标若正是当前预览 tab → 转常驻（VS Code 语义，双击树节点/引用跳转等走此路径）
+        if (cowriterPreviewDocIdRef.current === d) {
+          cowriterPreviewDocIdRef.current = null;
+          setCowriterPreviewDocId(null);
+        }
         if (embeddedSubdocId) {
           setCowriterPendingSubdocTab({ anchorId: d, subdocId: embeddedSubdocId });
         } else {
@@ -2445,15 +2465,6 @@ function ChatConversationPanel({
   }, [session?.server_base_url]);
 
   const getConversationIdForFlowdocPick = useCallback(() => String(panelId || "").trim(), [panelId]);
-
-  const openDocFromExternalTree = useCallback(
-    (docId) => {
-      const doc = typeof docId === "string" ? docId.trim() : "";
-      if (!doc) return;
-      onActivateCowriterFromDoc(doc);
-    },
-    [onActivateCowriterFromDoc],
-  );
 
   const removeCowriterDoc = useCallback((docId) => {
     const id = String(docId || "").trim();
@@ -2530,6 +2541,156 @@ function ChatConversationPanel({
       });
     },
     [panelId],
+  );
+
+  /** tab 右键「关闭其他」：一次 setState 收剩 keepId（逐个 removeCowriterDoc 时 ref 未随渲染刷新，
+   *  各调用基于同一份旧列表互相覆盖，对标 closeCocoderFiles 的批量语义）。 */
+  const closeOtherCowriterDocs = useCallback(
+    (keepId) => {
+      const keep = String(keepId || "").trim();
+      const prev = cowriterOpenDocIdsRef.current;
+      if (!keep || !prev.includes(keep) || prev.length <= 1) return;
+      const cid = String(panelId || "").trim();
+      const api = typeof window !== "undefined" ? window.flopsCore : null;
+      setCowriterFocusAnchor((p) => (p && p.docId !== keep ? null : p));
+      setCowriterOpenDocIds([keep]);
+      setCowriterActiveDocId(keep);
+      if (cid && api && typeof api.patchCowriterLayout === "function") {
+        const serverIds = cowriterLayoutDocIdsForServer([keep]);
+        if (serverIds.length > 0) {
+          void api.patchCowriterLayout({
+            conversation_id: cid,
+            layout_mode: "cowriter",
+            doc_ids: serverIds,
+            active_doc_id: serverIds[0],
+          });
+        }
+      }
+    },
+    [panelId],
+  );
+
+  /** tab 拖拽重排：把 openDocIds[fromIndex] 移到插入位 toIndex（0..len，按原数组计）。
+   *  active/preview 引用的是 docId 而非索引，无需随位置调整；仅落库新顺序（对标 reorderCocoderFiles）。 */
+  const reorderCowriterDocs = useCallback(
+    (fromIndex, toIndex) => {
+      const prev = cowriterOpenDocIdsRef.current;
+      if (
+        !Number.isInteger(fromIndex) ||
+        !Number.isInteger(toIndex) ||
+        fromIndex < 0 ||
+        fromIndex >= prev.length ||
+        toIndex < 0 ||
+        toIndex > prev.length
+      )
+        return;
+      // 插到自己原位（自身左缝或右缝）= 顺序不变，直接忽略
+      if (toIndex === fromIndex || toIndex === fromIndex + 1) return;
+      const list = [...prev];
+      const [moved] = list.splice(fromIndex, 1);
+      list.splice(toIndex > fromIndex ? toIndex - 1 : toIndex, 0, moved);
+      setCowriterOpenDocIds(list);
+      const cid = String(panelId || "").trim();
+      const api = typeof window !== "undefined" ? window.flopsCore : null;
+      if (cid && api && typeof api.patchCowriterLayout === "function") {
+        const serverIds = cowriterLayoutDocIdsForServer(list);
+        if (serverIds.length > 0) {
+          const activeRaw = String(cowriterActiveDocIdRef.current || "").trim();
+          void api.patchCowriterLayout({
+            conversation_id: cid,
+            layout_mode: "cowriter",
+            doc_ids: serverIds,
+            active_doc_id: activeRaw && serverIds.includes(activeRaw) ? activeRaw : serverIds[0],
+          });
+        }
+      }
+    },
+    [panelId],
+  );
+
+  /** 文档树单击：以预览方式打开（斜体临时 tab，对标 openCocoderFile 的 preview 分支）。
+   *  已打开则仅激活（常驻不降级、预览维持）；已有预览 tab → 原位替换；否则追加并标记为预览。
+   *  列表/active 照常落库（preview 本身不落库）。树节点即锚点文档，无需 resolveCowriterActivationTarget。 */
+  const openCowriterDocAsPreview = useCallback(
+    (docId) => {
+      const d = String(docId || "").trim();
+      if (!d) return;
+      const prev = cowriterOpenDocIdsRef.current;
+      const prevPreview = cowriterPreviewDocIdRef.current;
+      let list = prev;
+      let nextPreview = prevPreview;
+      if (prev.includes(d)) {
+        // 已打开：单击只激活，不改预览态
+      } else if (prevPreview && prev.includes(prevPreview)) {
+        list = prev.map((x) => (x === prevPreview ? d : x)); // 替换现有预览 tab（保持位置）
+        nextPreview = d;
+      } else {
+        list = [...prev, d];
+        nextPreview = d;
+      }
+      cowriterPreviewDocIdRef.current = nextPreview;
+      setCowriterPreviewDocId(nextPreview);
+      setChatLayoutMode("cowriter");
+      setCowriterOpenDocIds(list);
+      setCowriterActiveDocId(d);
+      const cid = String(panelId || "").trim();
+      const api = typeof window !== "undefined" ? window.flopsCore : null;
+      if (cid && api && typeof api.patchCowriterLayout === "function") {
+        const serverIds = cowriterLayoutDocIdsForServer(list);
+        if (serverIds.length > 0) {
+          void api.patchCowriterLayout({
+            conversation_id: cid,
+            layout_mode: "cowriter",
+            doc_ids: serverIds,
+            active_doc_id: serverIds.includes(d) ? d : serverIds[0],
+          });
+        }
+      }
+    },
+    [panelId],
+  );
+
+  /** 预览 tab 转常驻（斜体消失）：双击 tab 标题 / 编辑文档内容 / 双击树节点。仅当 docId 正是当前预览时生效。 */
+  const promoteCowriterDoc = useCallback((docId) => {
+    const d = String(docId || "").trim();
+    if (!d || cowriterPreviewDocIdRef.current !== d) return;
+    cowriterPreviewDocIdRef.current = null;
+    setCowriterPreviewDocId(null);
+  }, []);
+
+  /** 预览 id 不在打开列表（关闭 tab / 布局恢复 / 退出模式）→ 清除，避免死引用残留斜体。 */
+  useEffect(() => {
+    if (cowriterPreviewDocId && !cowriterOpenDocIds.includes(cowriterPreviewDocId)) {
+      cowriterPreviewDocIdRef.current = null;
+      setCowriterPreviewDocId(null);
+    }
+  }, [cowriterOpenDocIds, cowriterPreviewDocId]);
+
+  /** tab 右键「在文件树中定位」：nonce 递增驱动 inline 抽屉树 / 宽树外置目录列展开+滚动+高亮到该文档。 */
+  const revealCowriterDocInTree = useCallback((docId) => {
+    const d = String(docId || "").trim();
+    if (!d) return;
+    cowriterTreeRevealNonceRef.current += 1;
+    setCowriterTreeReveal({ docId: d, nonce: cowriterTreeRevealNonceRef.current });
+  }, []);
+  const clearCowriterTreeReveal = useCallback(() => setCowriterTreeReveal(null), []);
+  const toggleCowriterAutoRevealInTree = useCallback(
+    () => setCowriterAutoRevealInTree((v) => !v),
+    [],
+  );
+
+  /** 宽树外置目录列点文档：单击（opts.preview）走预览，双击走常驻（含锚点 resolve）。 */
+  const openDocFromExternalTree = useCallback(
+    (docId, e, opts) => {
+      const doc = typeof docId === "string" ? docId.trim() : "";
+      if (!doc) return;
+      if (opts && opts.preview) {
+        openCowriterDocAsPreview(doc);
+        return;
+      }
+      onActivateCowriterFromDoc(doc);
+    },
+    [onActivateCowriterFromDoc, openCowriterDocAsPreview],
   );
 
   useEffect(() => {
@@ -2815,6 +2976,36 @@ function ChatConversationPanel({
         cocoderActiveProjectIdRef.current,
         cocoderOpenFileKeysRef.current,
         k,
+      );
+    },
+    [persistCocoderLayout],
+  );
+
+  /** tab 拖拽重排：把 openFiles[fromIndex] 移到插入位 toIndex（0..len，按原数组计）。
+   *  key 本身不变，active/preview 引用的是 key 而非索引，无需随位置调整；仅落库新顺序。 */
+  const reorderCocoderFiles = useCallback(
+    (fromIndex, toIndex) => {
+      const prev = cocoderOpenFileKeysRef.current;
+      if (
+        !Number.isInteger(fromIndex) ||
+        !Number.isInteger(toIndex) ||
+        fromIndex < 0 ||
+        fromIndex >= prev.length ||
+        toIndex < 0 ||
+        toIndex > prev.length
+      )
+        return;
+      // 插到自己原位（自身左缝或右缝）= 顺序不变，直接忽略
+      if (toIndex === fromIndex || toIndex === fromIndex + 1) return;
+      const list = [...prev];
+      const [moved] = list.splice(fromIndex, 1);
+      list.splice(toIndex > fromIndex ? toIndex - 1 : toIndex, 0, moved);
+      setCocoderOpenFileKeys(list);
+      persistCocoderLayout(
+        cocoderOpenProjectIdsRef.current,
+        cocoderActiveProjectIdRef.current,
+        list,
+        cocoderActiveFileKeyRef.current,
       );
     },
     [persistCocoderLayout],
@@ -5812,6 +6003,9 @@ function ChatConversationPanel({
               activeDocId={cowriterActiveDocId}
               openDocIds={cowriterOpenDocIds}
               onOpenDocument={openDocFromExternalTree}
+              autoRevealActive={cowriterAutoRevealInTree}
+              revealTarget={cowriterTreeReveal}
+              onRevealed={clearCowriterTreeReveal}
               cacheKey={`${session?.user_id || "anon"}@${session?.server_base_url || ""}`}
               headerSlot={
                 <SidebarModeSwitcher
@@ -5925,7 +6119,17 @@ function ChatConversationPanel({
             }
             onSelectDoc={onSelectCowriterDocTab}
             onOpenDoc={onActivateCowriterFromDoc}
+            onOpenDocAsPreview={openCowriterDocAsPreview}
             onCloseDoc={removeCowriterDoc}
+            onCloseOtherDocs={closeOtherCowriterDocs}
+            onReorderDocs={reorderCowriterDocs}
+            previewDocId={cowriterPreviewDocId}
+            onPromoteDoc={promoteCowriterDoc}
+            onRequestRevealInTree={revealCowriterDocInTree}
+            treeRevealTarget={cowriterTreeReveal}
+            onTreeRevealed={clearCowriterTreeReveal}
+            autoRevealInTree={cowriterAutoRevealInTree}
+            onToggleAutoRevealInTree={toggleCowriterAutoRevealInTree}
             onClosePane={closeCowriterActiveDoc}
             layoutMode={chatLayoutMode}
             onSelectLayoutMode={switchLeftPaneMode}
@@ -6028,6 +6232,7 @@ function ChatConversationPanel({
             onSelectFile={selectCocoderFile}
             onCloseFile={closeCocoderFile}
             onCloseFiles={closeCocoderFiles}
+            onReorderFiles={reorderCocoderFiles}
             onRemoveRoot={removeCocoderRoot}
             onInsertSelectionRef={insertCocoderSelectionRef}
             onInsertDirRef={insertCocoderDirRef}

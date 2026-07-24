@@ -10,9 +10,15 @@ import "../cocoder-desktop.css";
 
 const COCODER_TREE_PANEL_ID = "cocoder-catalog-tree-panel";
 
+/** 拖拽重排 tab 用的自定义 dataTransfer 类型：页面级附件 drop（ChatConversationPanel 的
+ *  onChatPageDrop 只认 kind==="file"）与文件树的文件拖拽都不认它，互不冲突。 */
+const COCODER_TAB_DRAG_MIME = "application/x-cocoder-tab";
+
 /** 已打开文件 tab（复用 cowriter/coplanner 同款 .cowriter-doc-tab-segment 视觉）：点切换、× 关闭。
- *  isPreview（VS Code 风格预览 tab）：标签斜体；双击标题转常驻（onPromote）。 */
-function CocoderFileTab({ file, isActive, isPreview, onSelect, onPromote, onClose, onContextMenu }) {
+ *  isPreview（VS Code 风格预览 tab）：标签斜体；双击标题转常驻（onPromote）。
+ *  isDragSource：本 tab 是拖拽重排的源，半透明提示"正在移动"。
+ *  插入位指示线不在 tab 上画（见 track 里的 .cocoder-drag-drop-indicator）。 */
+function CocoderFileTab({ file, isActive, isPreview, isDragSource, onSelect, onPromote, onClose, onContextMenu, onDragStart, onDragEnd }) {
   const handleContextMenu = useCallback(
     (e) => {
       e.preventDefault();
@@ -25,8 +31,17 @@ function CocoderFileTab({ file, isActive, isPreview, onSelect, onPromote, onClos
 
   return (
     <div
-      className={`cowriter-doc-tab-segment cocoder-file-tab${isActive ? " cowriter-doc-tab-segment--active" : ""}`}
+      className={`cowriter-doc-tab-segment cocoder-file-tab${isActive ? " cowriter-doc-tab-segment--active" : ""}${
+        isDragSource ? " cocoder-file-tab--dragging" : ""
+      }`}
       role="none"
+      draggable
+      onDragStart={(e) => {
+        e.dataTransfer.setData(COCODER_TAB_DRAG_MIME, file.key);
+        e.dataTransfer.effectAllowed = "move";
+        onDragStart(file.key);
+      }}
+      onDragEnd={onDragEnd}
       onContextMenu={handleContextMenu}
       {...(onContextMenu ? { "data-cocoder-tab": file.key } : {})}
     >
@@ -89,6 +104,7 @@ export default function CocoderPane({
   onSelectFile = () => {},
   onCloseFile = () => {},
   onCloseFiles = () => {},
+  onReorderFiles = () => {},
   onRemoveRoot = () => {},
   onInsertSelectionRef = () => {},
   onInsertDirRef = null,
@@ -405,8 +421,122 @@ export default function CocoderPane({
     }
   }, [activeFileKey, tabsScrollOverflowing, openFilesKey]);
 
+  // ── tab 拖拽重排：dragTabKey 记录拖动源 key（dragover 期 dataTransfer 处于保护模式读不到
+  //    data，靠本地状态判「插回原位」）；dropIndicatorLeft 是插入指示线在 track 内容坐标系
+  //    的 left（null=无指示线），由独立元素 .cocoder-drag-drop-indicator 渲染在缝隙上。
+  const [dragTabKey, setDragTabKey] = useState(null);
+  const [dropIndicatorLeft, setDropIndicatorLeft] = useState(null);
+
+  // 拖拽悬停在滚动容器边缘 40px 内时自动横向滚动，把滚出视口的 tab 带回来。
+  // setInterval 驱动（拖拽期间 rAF 与 dragover 节奏都不可靠）；滚动后不主动重算指示线，
+  // Chromium 拖拽中即使指针不动 dragover 也会持续触发，下一次事件自然刷新。
+  const tabAutoScrollRef = useRef({ timer: null, dir: 0 });
+  const stopTabAutoScroll = useCallback(() => {
+    const s = tabAutoScrollRef.current;
+    if (s.timer) clearInterval(s.timer);
+    s.timer = null;
+    s.dir = 0;
+  }, []);
+  const updateTabAutoScroll = useCallback(
+    (clientX) => {
+      const scrollEl = tabsScrollRef.current;
+      let dir = 0;
+      if (scrollEl && scrollEl.scrollWidth > scrollEl.clientWidth + 1) {
+        const rect = scrollEl.getBoundingClientRect();
+        if (clientX < rect.left + 40) dir = -1;
+        else if (clientX > rect.right - 40) dir = 1;
+      }
+      const s = tabAutoScrollRef.current;
+      if (dir === s.dir) return;
+      stopTabAutoScroll();
+      if (!dir) return;
+      s.dir = dir;
+      s.timer = setInterval(() => {
+        const el = tabsScrollRef.current;
+        if (el) el.scrollLeft += dir * 8;
+      }, 16);
+    },
+    [stopTabAutoScroll],
+  );
+  useEffect(() => stopTabAutoScroll, [stopTabAutoScroll]);
+
+  const handleTabDragStart = useCallback((key) => setDragTabKey(key), []);
+  const clearTabDrag = useCallback(() => {
+    setDragTabKey(null);
+    setDropIndicatorLeft(null);
+    stopTabAutoScroll();
+  }, [stopTabAutoScroll]);
+
+  // 指针 X → 插入位：落在首个「中点在指针右侧」的 tab 前面；所有中点都在左侧 = 插末尾。
+  // left 是 3px 指示线在 track 内容坐标系的位置（tab rect 与 track rect 同帧相减，滚动无关），
+  // 居中在缝隙上；首缝 clamp 进 0、末缝整条收进末 tab 右缘内，免被轨道胶囊圆角裁掉。
+  const tabDropTargetFromEvent = useCallback((e) => {
+    const track = tabsTrackRef.current;
+    if (!track) return null;
+    const tabs = Array.from(track.querySelectorAll(".cocoder-file-tab"));
+    if (!tabs.length) return null;
+    const trackLeft = track.getBoundingClientRect().left;
+    for (let i = 0; i < tabs.length; i += 1) {
+      const r = tabs[i].getBoundingClientRect();
+      if (e.clientX < r.left + r.width / 2) {
+        return { index: i, left: Math.max(0, r.left - trackLeft - 1.5) };
+      }
+    }
+    const last = tabs[tabs.length - 1].getBoundingClientRect();
+    return { index: tabs.length, left: last.right - trackLeft - 3 };
+  }, []);
+
+  // 仅认本组件 dragstart 发起的拖拽（dragTabKey 已同步置好）；外部文件拖入 / 文件树拖拽
+  // 不带该状态，原样冒泡给页面级附件 drop 处理，互不干扰。
+  const onTabsDragOver = useCallback(
+    (e) => {
+      if (!dragTabKey) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.dataTransfer.dropEffect = "move";
+      const target = tabDropTargetFromEvent(e);
+      // 插回自己原位（自身左缝/右缝）：不画指示线，drop 侧同样忽略
+      const fromIdx = openFiles.findIndex((f) => f.key === dragTabKey);
+      const noop = !target || (fromIdx >= 0 && (target.index === fromIdx || target.index === fromIdx + 1));
+      setDropIndicatorLeft(noop ? null : target.left);
+      updateTabAutoScroll(e.clientX);
+    },
+    [dragTabKey, tabDropTargetFromEvent, openFiles, updateTabAutoScroll],
+  );
+  // dragleave 在子元素间移动也会触发：relatedTarget 仍在 track 内就不清指示线
+  const onTabsDragLeave = useCallback(
+    (e) => {
+      const rt = e.relatedTarget;
+      if (rt && e.currentTarget.contains(rt)) return;
+      setDropIndicatorLeft(null);
+      stopTabAutoScroll();
+    },
+    [stopTabAutoScroll],
+  );
+  const onTabsDrop = useCallback(
+    (e) => {
+      const key = e.dataTransfer.getData(COCODER_TAB_DRAG_MIME) || dragTabKey;
+      if (!key) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const fromIdx = openFiles.findIndex((f) => f.key === key);
+      const toIdx = tabDropTargetFromEvent(e)?.index ?? null;
+      clearTabDrag();
+      if (fromIdx < 0 || toIdx === null) return;
+      if (toIdx === fromIdx || toIdx === fromIdx + 1) return;
+      onReorderFiles(fromIdx, toIdx);
+    },
+    [dragTabKey, openFiles, tabDropTargetFromEvent, clearTabDrag, onReorderFiles],
+  );
+
   const fileTabsTrack = (
-    <div className="cowriter-doc-tabs-track" ref={tabsTrackRef}>
+    <div
+      className="cowriter-doc-tabs-track"
+      ref={tabsTrackRef}
+      onDragOver={onTabsDragOver}
+      onDragLeave={onTabsDragLeave}
+      onDrop={onTabsDrop}
+    >
       {/* wide-tree 下模式切换器移到外置目录头部，这里隐藏；文件 tab 两种模式都常驻 */}
       {hideModeSwitcher ? null : (
         <LeftPaneLeadControls
@@ -419,18 +549,26 @@ export default function CocoderPane({
           treeAriaControls={COCODER_TREE_PANEL_ID}
         />
       )}
-      {openFiles.map((f) => (
+      {openFiles.map((f, i) => (
         <CocoderFileTab
           key={f.key}
           file={f}
           isActive={f.key === activeFileKey}
           isPreview={f.key === previewFileKey}
+          isDragSource={f.key === dragTabKey}
           onSelect={onSelectFile}
           onPromote={onPromoteFile}
           onClose={onCloseFile}
           onContextMenu={openTabCtxMenu}
+          onDragStart={handleTabDragStart}
+          onDragEnd={clearTabDrag}
         />
       ))}
+      {/* 拖拽重排插入位指示线：独立元素挂 track（相对定位）里，绝对定位到目标缝隙上，
+          不借 tab 的 ::after 越界绘制（受 tab overflow:hidden 裁剪、Chromium 下不稳）。 */}
+      {dropIndicatorLeft !== null ? (
+        <div className="cocoder-drag-drop-indicator" style={{ left: dropIndicatorLeft }} aria-hidden />
+      ) : null}
     </div>
   );
 

@@ -143,6 +143,7 @@ function FlowDocTreeRows({
   onOpenDocument,
   onPickDocument,
   rowApi,
+  revealHighlightId,
 }) {
   const children = useMemo(
     () => {
@@ -179,7 +180,12 @@ function FlowDocTreeRows({
                 isOpenTab ? " cowriter-flowdoc-tree-row--open-tab" : ""
               }${showOpenDotMarker ? " cowriter-flowdoc-tree-row--open-path" : ""}${
                 dragging ? " cowriter-flowdoc-tree-row--dragging" : ""
-              }${dropPos ? ` cowriter-flowdoc-tree-row--drop-${dropPos}` : ""}`}
+              }${dropPos ? ` cowriter-flowdoc-tree-row--drop-${dropPos}` : ""}${
+                revealHighlightId != null && idEq(revealHighlightId, node.id)
+                  ? " cowriter-flowdoc-tree-row--reveal-flash"
+                  : ""
+              }`}
+              data-fdt-id={String(node.id)}
               style={{ "--fdt-indent": `${depth * 14}px`, paddingLeft: "var(--fdt-indent)" }}
               draggable={editable && !isEditingRow}
               onDragStart={editable && !isEditingRow ? (e) => rowApi.onRowDragStart(e, node.id) : undefined}
@@ -236,7 +242,13 @@ function FlowDocTreeRows({
                         onPickDocument(String(node.id), { label });
                         return;
                       }
-                      if (onOpenDocument) onOpenDocument(node.id, e);
+                      // 单击：预览方式打开（VS Code 语义）；不支持预览的调用方忽略 opts 即为原行为
+                      if (onOpenDocument) onOpenDocument(node.id, e, { preview: true });
+                    }}
+                    onDoubleClick={(e) => {
+                      if (onPickDocument) return;
+                      // 双击：常驻方式打开（此前的单击已按预览打开，这里再开一次转常驻）
+                      if (onOpenDocument) onOpenDocument(node.id, e, { preview: false });
                     }}
                   >
                     {label}
@@ -268,6 +280,7 @@ function FlowDocTreeRows({
                 onOpenDocument={onOpenDocument}
                 onPickDocument={onPickDocument}
                 rowApi={rowApi}
+                revealHighlightId={revealHighlightId}
               />
             ) : null}
           </React.Fragment>
@@ -316,6 +329,11 @@ export default function CowriterFlowDocTreeSidebar({
   cacheKey = null,
   /** 头部标题槽（React node，可选）：传入时不渲染文本标题，改渲染此节点（如三态切换器）。 */
   headerSlot = null,
+  /** 对话级偏好：active 文档变化时是否自动展开路径+滚动定位（false 时树保持原位不跟随切 tab）。 */
+  autoRevealActive = true,
+  /** tab 右键「在文件树中定位」请求（{docId,nonce}|null）：展开路径+滚动+短暂高亮，处理后回调 onRevealed。 */
+  revealTarget = null,
+  onRevealed = null,
 }) {
   const [flat, setFlat] = useState(() => readCachedTree(cacheKey)?.flat || []);
   const [rootId, setRootId] = useState(() => readCachedTree(cacheKey)?.rootId ?? null);
@@ -395,8 +413,10 @@ export default function CowriterFlowDocTreeSidebar({
     return () => window.removeEventListener("flowdocDocTreeChanged", onTreeChanged);
   }, [open, load]);
 
-  /** 切换当前文档或树刷新时：展开通向该文档的路径（之后用户可手动折叠任意节点，含当前分支） */
+  /** 切换当前文档或树刷新时：展开通向该文档的路径（之后用户可手动折叠任意节点，含当前分支）。
+   *  受对话级偏好 autoRevealActive 门控：关闭后树不跟随切 tab 移动（右键菜单可手动定位）。 */
   useEffect(() => {
+    if (!autoRevealActive) return;
     if (!flat.length || rootId == null || activeDocId == null || activeDocId === "") return;
     const ancestorIds = ancestorFolderIdsToReveal(flat, rootId, activeDocId);
     setExpanded((prev) => {
@@ -405,13 +425,51 @@ export default function CowriterFlowDocTreeSidebar({
       for (const id of ancestorIds) next.add(String(id));
       return next;
     });
-  }, [flat, rootId, activeDocId]);
+  }, [flat, rootId, activeDocId, autoRevealActive]);
 
   useLayoutEffect(() => {
+    if (!autoRevealActive) return;
     if (!open || loading || !treeListRef.current || activeDocId == null || activeDocId === "") return;
     const row = treeListRef.current.querySelector(".cowriter-flowdoc-tree-row--active");
-    row?.scrollIntoView?.({ block: "nearest", behavior: "auto" });
-  }, [open, loading, flat, rootId, activeDocId, expanded]);
+    row?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+  }, [open, loading, flat, rootId, activeDocId, expanded, autoRevealActive]);
+
+  /** 「在文件树中定位」请求：展开目标路径 + 标记高亮行（滚动在下方 layout effect，等展开渲染后执行）。
+   *  树尚未加载时不消费请求（revealTarget 保留），flat 就绪后本 effect 重跑再定位。 */
+  const revealNonce = revealTarget?.nonce;
+  const [revealFlashId, setRevealFlashId] = useState(null);
+  useEffect(() => {
+    if (revealNonce == null) return;
+    const target = String(revealTarget?.docId || "").trim();
+    if (!target) {
+      onRevealed?.();
+      return;
+    }
+    if (!flat.length || rootId == null) return;
+    if (!flat.some((n) => idEq(n.id, target))) {
+      // 树里没有该节点（如本地草稿 tab）：直接消费请求，不定位
+      onRevealed?.();
+      return;
+    }
+    const ancestorIds = ancestorFolderIdsToReveal(flat, rootId, target);
+    setExpanded((prev) => {
+      const next = new Set([...prev].map((x) => String(x)));
+      next.add(String(rootId));
+      for (const id of ancestorIds) next.add(String(id));
+      return next;
+    });
+    setRevealFlashId(target);
+    onRevealed?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅按 nonce/树就绪触发；onRevealed 由宿主保证稳定
+  }, [revealNonce, flat, rootId]);
+
+  useLayoutEffect(() => {
+    if (revealFlashId == null || !treeListRef.current) return undefined;
+    const row = treeListRef.current.querySelector(`[data-fdt-id="${CSS.escape(String(revealFlashId))}"]`);
+    row?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    const t = window.setTimeout(() => setRevealFlashId(null), 1600);
+    return () => window.clearTimeout(t);
+  }, [revealFlashId, flat, expanded]);
 
   const toggle = useCallback((id) => {
     const sid = String(id);
@@ -793,6 +851,7 @@ export default function CowriterFlowDocTreeSidebar({
                 onOpenDocument={onOpenDocument}
                 onPickDocument={onPickDocument}
                 rowApi={rowApi}
+                revealHighlightId={revealFlashId}
               />
             </div>
           ) : loading ? (

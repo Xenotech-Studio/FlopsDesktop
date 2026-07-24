@@ -912,6 +912,46 @@ html[data-theme="dark"] .cowriter-doc-pane {
   display: block;
 }
 
+.cowriter-doc-tab-context-menu__sep {
+  height: 1px;
+  margin: 2px 10px;
+  background: var(--color-border, #e0e0e0);
+}
+
+/* 「自动在文件树中定位」开关行：文本占满、右缘挂 ✓ / OFF 徽章 */
+.cowriter-doc-tab-context-menu__grow {
+  flex: 1;
+  text-align: left;
+}
+
+.cowriter-doc-tab-context-menu__check {
+  margin-left: 8px;
+  flex-shrink: 0;
+  opacity: 0.7;
+}
+
+.cowriter-doc-tab-context-menu__off {
+  margin-left: 8px;
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 500;
+  opacity: 0.4;
+}
+
+/* 「在文件树中定位」目标行短暂高亮（定位滚动后 1.4s 渐隐） */
+.cowriter-flowdoc-tree-row--reveal-flash {
+  animation: cowriter-fdt-reveal-flash 1.4s ease-out;
+}
+
+@keyframes cowriter-fdt-reveal-flash {
+  0% {
+    background: color-mix(in srgb, var(--color-text, #111111) 14%, transparent);
+  }
+  100% {
+    background: transparent;
+  }
+}
+
 /* tab 列：灰色圆角在 scroll 视口上固定，横向滚动只带动内部透明轨道 */
 .cowriter-doc-tabs {
   min-width: 0;
@@ -1112,6 +1152,11 @@ html[data-theme="dark"] .cowriter-doc-tab-segment--active {
   white-space: nowrap;
 }
 
+/* 预览 tab（VS Code 风格，文档树单击临时打开）：标签斜体；双击标题/编辑内容转常驻后恢复正体 */
+.cowriter-doc-tab-segment--preview .cowriter-doc-tab-segment-label {
+  font-style: italic;
+}
+
 .cowriter-doc-tab-segment-dismiss {
   box-sizing: border-box;
   align-self: center;
@@ -1158,6 +1203,34 @@ html[data-theme="dark"] .cowriter-doc-tab-segment-dismiss:hover {
 
 html[data-theme="dark"] .cowriter-doc-tab-segment--active .cowriter-doc-tab-segment-dismiss:hover {
   background: color-mix(in srgb, var(--color-bg, #ffffff), #fff 10%);
+}
+
+/* ── tab 拖拽重排（与 Cocoder 同款视觉，class 独立不混用）：
+   源 tab 半透明提示「正在移动」；插入位指示线是挂在 track（相对定位）里的独立元素，
+   绝对定位到目标缝隙上。 ── */
+.cowriter-doc-tabs-track--reorderable {
+  position: relative;
+}
+
+.cowriter-doc-tab-segment--drag-source {
+  opacity: 0.4;
+}
+
+.cowriter-doc-tab-drop-indicator {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  width: 2px;
+  border-radius: 1px;
+  background: rgba(0, 0, 0, 0.18);
+  box-shadow: 0 0 4px rgba(0, 0, 0, 0.08);
+  pointer-events: none;
+  z-index: 4;
+}
+
+html[data-theme="dark"] .cowriter-doc-tab-drop-indicator {
+  background: rgba(255, 255, 255, 0.18);
+  box-shadow: 0 0 4px rgba(255, 255, 255, 0.08);
 }
 
 .cowriter-doc-pane-stack {
@@ -1933,18 +2006,70 @@ html[data-theme="dark"] .cowriter-flowdoc-tree-panel-close:hover {
   outline-offset: 2px;
 }
 
+/* 滚动条与 Cocoder 文件树同款（hover 显示）；滚动容器是 panel-body 而非内部 tree-list */
 .cowriter-flowdoc-tree-panel-body {
   flex: 1;
   min-height: 0;
   overflow: auto;
   padding: 8px 0 12px;
   -webkit-overflow-scrolling: touch;
-  scrollbar-width: none;
-  -ms-overflow-style: none;
+  scrollbar-width: auto;
+  scrollbar-color: transparent transparent;
+}
+
+.cowriter-flowdoc-tree-panel-body:hover,
+.cowriter-flowdoc-tree-panel-body:focus-within {
+  scrollbar-color: rgba(0, 0, 0, 0.22) transparent;
 }
 
 .cowriter-flowdoc-tree-panel-body::-webkit-scrollbar {
-  display: none;
+  width: var(--chat-main-scrollbar-gutter, 12px);
+  height: var(--chat-main-scrollbar-gutter, 12px);
+}
+
+.cowriter-flowdoc-tree-panel-body::-webkit-scrollbar-track {
+  background: transparent;
+  border: none;
+}
+
+.cowriter-flowdoc-tree-panel-body::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 6px;
+  transition: background-color 0.2s ease;
+}
+
+.cowriter-flowdoc-tree-panel-body:hover::-webkit-scrollbar-thumb,
+.cowriter-flowdoc-tree-panel-body:focus-within::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.22);
+}
+
+.cowriter-flowdoc-tree-panel-body:hover::-webkit-scrollbar-thumb:hover,
+.cowriter-flowdoc-tree-panel-body:focus-within::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 0, 0, 0.32);
+}
+
+html[data-theme="dark"] .cowriter-flowdoc-tree-panel-body {
+  scrollbar-color: transparent transparent;
+}
+
+html[data-theme="dark"] .cowriter-flowdoc-tree-panel-body:hover,
+html[data-theme="dark"] .cowriter-flowdoc-tree-panel-body:focus-within {
+  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+}
+
+html[data-theme="dark"] .cowriter-flowdoc-tree-panel-body::-webkit-scrollbar-thumb {
+  background: transparent;
+  transition: background-color 0.2s ease;
+}
+
+html[data-theme="dark"] .cowriter-flowdoc-tree-panel-body:hover::-webkit-scrollbar-thumb,
+html[data-theme="dark"] .cowriter-flowdoc-tree-panel-body:focus-within::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+html[data-theme="dark"] .cowriter-flowdoc-tree-panel-body:hover::-webkit-scrollbar-thumb:hover,
+html[data-theme="dark"] .cowriter-flowdoc-tree-panel-body:focus-within::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.34);
 }
 
 .cowriter-flowdoc-tree-hint,
