@@ -52,6 +52,7 @@ from ...executor import run_summary
 from ...executor.remote import ExecutorRemote
 from ...executor.shell_runner import run_via_user_shell, wsl_executable
 from ...executor.bg_task_registry import get_registry as get_bg_task_registry, default_task_log_dir
+from ...executor.terminal import get_terminal_manager
 from ..subprocess_stream import windows_subprocess_kwargs
 from ..skill_invoke_prepare import (
     build_flops_skill_invoke_visibility_preamble,
@@ -5040,6 +5041,8 @@ class RuntimeService:
             "executor.task.wait",
             "executor.task.detail",
         ]
+        if os.name == "posix":
+            caps.append("executor.terminal")
         if cursor_cli.cursor_cli_available():
             caps.append("executor.cursor.agent")
         if claude_cli.claude_cli_available():
@@ -5310,6 +5313,7 @@ class RuntimeService:
                 _no_session_log_ts = None
                 device = self._device_info()
                 capabilities = self._get_executor_capabilities_list()
+                get_terminal_manager().configure(default_cwd=device.get("workspace_root") or "")
 
                 # 加密对话后台任务：注册 blob→wire 转换器，task_finished 时把 K_user-包裹的
                 # k_conv_blob / k_agent_blob 现场解出再用 server transport.pub 包成 wire 回传，
@@ -5368,6 +5372,8 @@ class RuntimeService:
                         get_capabilities=self._get_executor_capabilities_list,
                         get_workspace_skills=self._list_workspace_skills_for_redis,
                         set_async_event_sender=get_bg_task_registry().set_async_event_sender,
+                        on_terminal_message=get_terminal_manager().handle_message,
+                        set_terminal_event_sender=get_terminal_manager().set_sender,
                     )
                 except Exception as e:
                     import sys
@@ -5385,6 +5391,10 @@ class RuntimeService:
         # 关停时一并杀掉自己起的后台任务，避免泄露孤儿进程；atexit 也兜底但前置做更稳妥。
         try:
             get_bg_task_registry().shutdown(grace_seconds=2.0)
+        except Exception:
+            pass
+        try:
+            get_terminal_manager().shutdown()
         except Exception:
             pass
 

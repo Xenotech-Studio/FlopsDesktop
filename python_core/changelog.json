@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.2.11",
+    "date": "2026-07-25",
+    "changes": [
+      "Cocoder 真交互式终端：执行端常驻 PTY 会话（term_* 消息族，scrollback 重放、断线 reattach、detach TTL 回收），声明 capability executor.terminal（POSIX）"
+    ]
+  },
+  {
     "version": "0.2.5",
     "date": "2026-06-30",
     "changes": [

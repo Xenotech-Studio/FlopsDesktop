@@ -960,3 +960,49 @@ button.cocoder-save-indi--error:hover { background: color-mix(in srgb, var(--col
   margin-right: 3px;
   opacity: 0.65;
 }
+
+/* ── Cocoder 真交互式终端（xterm.js ↔ 云端 WS ↔ 执行端 PTY）── */
+/* tab 行末的「新建终端」按钮：与 tab 胶囊同高居中，幽灵样式 */
+.cocoder-terminal-new-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 22px;
+  margin-left: 4px;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--color-text-subtle, #737373);
+  cursor: pointer;
+  align-self: center;
+}
+.cocoder-terminal-new-btn:hover {
+  background: color-mix(in srgb, var(--color-text, #111) 8%, transparent);
+  color: var(--color-text, #111111);
+}
+
+/* 终端宿主：占满查看器区；隐藏（非激活 tab）时保持挂载只切 display */
+.cocoder-terminal-host {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 6px 2px 6px 10px;
+  background: var(--color-bg, #ffffff);
+}
+.cocoder-terminal-host--hidden {
+  display: none;
+}
+.cocoder-terminal-screen {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.cocoder-terminal-screen .xterm {
+  height: 100%;
+}
+html[data-theme="dark"] .cocoder-terminal-host {
+  background: #161616;
+}

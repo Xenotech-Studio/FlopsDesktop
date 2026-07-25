@@ -1,9 +1,10 @@
 import React, { useEffect, useLayoutEffect, useRef, useState, useCallback } from "react";
 import { createPortal } from "react-dom";
-import { X, XCircle, ChevronRight, ChevronLeft, Copy, FolderOpen, Crosshair, Check } from "lucide-react";
+import { X, XCircle, ChevronRight, ChevronLeft, Copy, FolderOpen, Crosshair, Check, SquareTerminal } from "lucide-react";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import CocoderFileTree from "./CocoderFileTree.jsx";
 import CocoderFileView from "./CocoderFileView.jsx";
+import CocoderTerminal from "./CocoderTerminal.jsx";
 import { cocoderListDir, cocoderProbeStat } from "../lib/cocoderFs.js";
 import { CocoderFileIcon } from "../lib/cocoderFileIcon.js";
 import "../cocoder-desktop.css";
@@ -52,9 +53,13 @@ function CocoderFileTab({ file, isActive, isPreview, isDragSource, onSelect, onP
         aria-selected={isActive}
         onClick={() => onSelect(file.key)}
         onDoubleClick={isPreview ? () => onPromote(file.key) : undefined}
-        title={file.path}
+        title={file.isTerminal ? file.name : file.path}
       >
-        <CocoderFileIcon name={file.name} size={14} className="cocoder-file-tab-icon" />
+        {file.isTerminal ? (
+          <SquareTerminal size={14} className="cocoder-file-tab-icon" aria-hidden />
+        ) : (
+          <CocoderFileIcon name={file.name} size={14} className="cocoder-file-tab-icon" />
+        )}
         <span
           className="cowriter-doc-tab-segment-label"
           style={isPreview ? { fontStyle: "italic" } : undefined}
@@ -119,6 +124,8 @@ export default function CocoderPane({
   // 对话级偏好：打开文件时是否自动在文件树中定位（选中+滚动）。默认 true=当前行为；关闭后打开文件不再自动同步树高亮。
   autoSelectInTree = true,
   onToggleAutoSelectInTree = () => {},
+  // 新开一个交互式终端 tab（宿主决定目标执行端并生成 term key）。null=不显示入口。
+  onOpenTerminal = null,
   // 目录展开状态（受控恢复 + 变化回传持久化）：透传给内嵌 CocoderFileTree。
   expandedKeys = null,
   onExpandedChange = null,
@@ -256,6 +263,10 @@ export default function CocoderPane({
   const handleEditorUserEdit = useCallback(() => {
     if (activeFileKey && activeFileKey === previewFileKey) onPromoteFile(activeFileKey);
   }, [activeFileKey, previewFileKey, onPromoteFile]);
+
+  // 终端 tab（isTerminal 由宿主在 openFiles 里标好）：实例常驻挂载切显隐，见 body 渲染处。
+  const terminalFiles = openFiles.filter((f) => f.isTerminal);
+  const activeIsTerminal = Boolean(openFiles.find((f) => f.key === activeFileKey)?.isTerminal);
 
   // 当前文件所属执行端的「工作区根」（local_* 相对路径起点，如 /home/ubuntu）——非 cocoder 打开的目录。
   // 供 breadcrumb 省略工作区前缀。优先中心 map，其次本地惰性缓存。
@@ -564,6 +575,17 @@ export default function CocoderPane({
           onDragEnd={clearTabDrag}
         />
       ))}
+      {onOpenTerminal ? (
+        <button
+          type="button"
+          className="cocoder-terminal-new-btn"
+          title="新建终端（在执行端上打开交互式 shell）"
+          aria-label="新建终端"
+          onClick={onOpenTerminal}
+        >
+          <SquareTerminal size={14} aria-hidden />
+        </button>
+      ) : null}
       {/* 拖拽重排插入位指示线：独立元素挂 track（相对定位）里，绝对定位到目标缝隙上，
           不借 tab 的 ::after 越界绘制（受 tab overflow:hidden 裁剪、Chromium 下不稳）。 */}
       {dropIndicatorLeft !== null ? (
@@ -652,19 +674,33 @@ export default function CocoderPane({
       </div>
 
       <div className="left-pane-cocoder__body">
-        <CocoderFileView
-          session={session}
-          file={activeFile}
-          deviceName={activeFile ? deviceLabels[activeFile.deviceId] || activeFile.deviceId : ""}
-          workspaceRoot={workspaceRoot}
-          executorSupportsStat={executorSupportsStat}
-          onInsertSelectionRef={onInsertSelectionRef}
-          onUserEdit={handleEditorUserEdit}
-          safeMode={safeMode}
-          onToggleSafeMode={onToggleSafeMode}
-          revealTarget={revealTarget}
-          active={paneActive}
-        />
+        {/* 终端激活时文件查看器整体隐藏（display:contents 包装不参与布局，隐藏时切 none）；
+            终端实例常驻挂载（保住 xterm buffer 与 WS，切 tab 不重连），仅按激活切显隐。 */}
+        <div style={activeIsTerminal ? { display: "none" } : { display: "contents" }}>
+          <CocoderFileView
+            session={session}
+            file={activeFile}
+            deviceName={activeFile ? deviceLabels[activeFile.deviceId] || activeFile.deviceId : ""}
+            workspaceRoot={workspaceRoot}
+            executorSupportsStat={executorSupportsStat}
+            onInsertSelectionRef={onInsertSelectionRef}
+            onUserEdit={handleEditorUserEdit}
+            safeMode={safeMode}
+            onToggleSafeMode={onToggleSafeMode}
+            revealTarget={revealTarget}
+            active={paneActive && !activeIsTerminal}
+          />
+        </div>
+        {terminalFiles.map((t) => (
+          <CocoderTerminal
+            key={t.key}
+            session={session}
+            deviceId={t.deviceId}
+            termId={t.termId}
+            visible={paneActive && t.key === activeFileKey}
+            deviceName={deviceLabels[t.deviceId] || t.deviceId}
+          />
+        ))}
       </div>
 
       {/* tab 右键菜单：portal 到 body，对齐 tab 位置（非跟随鼠标） */}
@@ -696,30 +732,35 @@ export default function CocoderPane({
               <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={handleTabCloseAll}>
                 <XCircle size={12} className="cocoder-tab-ctx-dropdown__icon" /> 全部关闭
               </button>
-              <div className="cocoder-tab-ctx-dropdown__sep" role="separator" />
-              <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={handleTabCopyPath}>
-                <Copy size={12} className="cocoder-tab-ctx-dropdown__icon" /> 复制路径
-              </button>
-              <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={handleTabRevealInTree}>
-                <FolderOpen size={12} className="cocoder-tab-ctx-dropdown__icon" /> 在文件树中定位
-              </button>
-              <div className="cocoder-tab-ctx-dropdown__sep" role="separator" />
-              <button
-                type="button"
-                role="menuitemcheckbox"
-                aria-checked={autoSelectInTree}
-                className="webpage-header-subtab-dropdown__item"
-                onClick={handleTabToggleAutoSelect}
-                style={{ display: "flex", alignItems: "center" }}
-              >
-                <Crosshair size={12} className="cocoder-tab-ctx-dropdown__icon" />
-                <span style={{ flex: 1 }}>自动在文件树中定位</span>
-                {autoSelectInTree ? (
-                  <Check size={12} style={{ marginLeft: 8, opacity: 0.7 }} />
-                ) : (
-                  <span style={{ marginLeft: 8, fontSize: 10, opacity: 0.4, fontWeight: 500 }}>OFF</span>
-                )}
-              </button>
+              {/* 文件专属操作：终端 tab（无路径）不显示 */}
+              {tabCtxMenu.file?.isTerminal ? null : (
+                <>
+                  <div className="cocoder-tab-ctx-dropdown__sep" role="separator" />
+                  <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={handleTabCopyPath}>
+                    <Copy size={12} className="cocoder-tab-ctx-dropdown__icon" /> 复制路径
+                  </button>
+                  <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={handleTabRevealInTree}>
+                    <FolderOpen size={12} className="cocoder-tab-ctx-dropdown__icon" /> 在文件树中定位
+                  </button>
+                  <div className="cocoder-tab-ctx-dropdown__sep" role="separator" />
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={autoSelectInTree}
+                    className="webpage-header-subtab-dropdown__item"
+                    onClick={handleTabToggleAutoSelect}
+                    style={{ display: "flex", alignItems: "center" }}
+                  >
+                    <Crosshair size={12} className="cocoder-tab-ctx-dropdown__icon" />
+                    <span style={{ flex: 1 }}>自动在文件树中定位</span>
+                    {autoSelectInTree ? (
+                      <Check size={12} style={{ marginLeft: 8, opacity: 0.7 }} />
+                    ) : (
+                      <span style={{ marginLeft: 8, fontSize: 10, opacity: 0.4, fontWeight: 500 }}>OFF</span>
+                    )}
+                  </button>
+                </>
+              )}
             </div>,
             document.body,
           )

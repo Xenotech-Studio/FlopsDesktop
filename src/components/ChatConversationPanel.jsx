@@ -42,6 +42,13 @@ import CocoderFileTree from "./CocoderFileTree.jsx";
 import CocoderAddRootModal from "./CocoderAddRootModal.jsx";
 import MessageDetailsModal from "./MessageDetailsModal.jsx";
 import { rootFromId, rootIdFor, parseRootId, pathBasename, cocoderListDevices } from "../lib/cocoderFs.js";
+import {
+  isTerminalKey,
+  parseTerminalKey,
+  terminalKeyFor,
+  newTerminalId,
+  killTerminalClient,
+} from "../lib/cocoderTerminal.js";
 import SidebarModeSwitcher from "./SidebarModeSwitcher.jsx";
 import CowriterFlowDocTreeSidebar from "./CowriterFlowDocTreeSidebar.jsx";
 import CoplannerProjectTreeSidebar from "./CoplannerProjectTreeSidebar.jsx";
@@ -1471,22 +1478,36 @@ function ChatConversationPanel({
     () => cocoderOpenProjectIds.filter((id) => id !== "cocoder" && String(id).includes(":")).map(rootFromId),
     [cocoderOpenProjectIds],
   );
-  /** 当前激活文件 { deviceId, path } | null：由 activeFileKey 派生（key 与 root id 同构，parseRootId 可拆）。 */
+  /** 当前激活文件 { deviceId, path } | null：由 activeFileKey 派生（key 与 root id 同构，parseRootId 可拆）。
+   *  终端 tab（term: 前缀）不是文件：返回 null，查看器走空态、由 CocoderPane 切终端实例显示。 */
   const cocoderActiveFile = useMemo(
-    () => (cocoderActiveFileKey ? parseRootId(cocoderActiveFileKey) : null),
+    () =>
+      cocoderActiveFileKey && !isTerminalKey(cocoderActiveFileKey) ? parseRootId(cocoderActiveFileKey) : null,
     [cocoderActiveFileKey],
   );
-  /** 已打开文件 tab 数据（供 CocoderPane 渲染）：{ key, deviceId, path, name(basename) }。 */
-  const cocoderOpenFiles = useMemo(
-    () =>
-      cocoderOpenFileKeys
-        .filter((k) => String(k).includes(":"))
-        .map((k) => {
-          const { deviceId, path } = parseRootId(k);
-          return { key: k, deviceId, path, name: pathBasename(path) || path };
-        }),
-    [cocoderOpenFileKeys],
-  );
+  /** 已打开文件 tab 数据（供 CocoderPane 渲染）：{ key, deviceId, path, name(basename) }。
+   *  终端 tab 带 { isTerminal, termId }，名称按出现顺序编号（终端 / 终端 2 / …）。 */
+  const cocoderOpenFiles = useMemo(() => {
+    let termSeq = 0;
+    return cocoderOpenFileKeys
+      .filter((k) => String(k).includes(":"))
+      .map((k) => {
+        if (isTerminalKey(k)) {
+          const t = parseTerminalKey(k);
+          termSeq += 1;
+          return {
+            key: k,
+            deviceId: t?.deviceId || "",
+            termId: t?.termId || "",
+            path: "",
+            name: termSeq > 1 ? `终端 ${termSeq}` : "终端",
+            isTerminal: true,
+          };
+        }
+        const { deviceId, path } = parseRootId(k);
+        return { key: k, deviceId, path, name: pathBasename(path) || path };
+      });
+  }, [cocoderOpenFileKeys]);
   const cocoderDeviceLabels = useMemo(() => {
     const m = {};
     for (const d of cocoderDevices) m[d.deviceId] = d.name;
@@ -2914,7 +2935,8 @@ function ChatConversationPanel({
     },
     [persistCocoderLayout],
   );
-  /** 关闭一个文件 tab：从列表移除；关的是 active → 切相邻（优先后一个）。关到空不退出 cocoder（仅关最后一个 root 才退）。 */
+  /** 关闭一个文件 tab：从列表移除；关的是 active → 切相邻（优先后一个）。关到空不退出 cocoder（仅关最后一个 root 才退）。
+   *  终端 tab：关闭 = 明确销毁执行端 shell（先 term_kill 再摘 tab）；与切走/关窗只 detach 区分。 */
   const closeCocoderFile = useCallback(
     (key) => {
       const k = String(key || "").trim();
@@ -2922,6 +2944,7 @@ function ChatConversationPanel({
       const prev = cocoderOpenFileKeysRef.current;
       const idx = prev.indexOf(k);
       if (idx < 0) return;
+      if (isTerminalKey(k)) killTerminalClient(parseTerminalKey(k)?.termId);
       const list = prev.filter((x) => x !== k);
       let nextActive = cocoderActiveFileKeyRef.current;
       if (nextActive === k) nextActive = list[idx] || list[idx - 1] || list[0] || null;
@@ -2946,6 +2969,9 @@ function ChatConversationPanel({
       const prev = cocoderOpenFileKeysRef.current;
       const list = prev.filter((x) => !drop.has(x));
       if (list.length === prev.length) return;
+      for (const k of drop) {
+        if (isTerminalKey(k) && prev.includes(k)) killTerminalClient(parseTerminalKey(k)?.termId);
+      }
       let nextActive = cocoderActiveFileKeyRef.current;
       if (nextActive && !list.includes(nextActive)) {
         // 对齐单个关闭的语义：从原 active 位置向后找第一个存活项，否则向前找。
@@ -2980,6 +3006,30 @@ function ChatConversationPanel({
     },
     [persistCocoderLayout],
   );
+
+  /** 新开一个交互式终端 tab（真终端：执行端 PTY，经云端 WS 中继）。
+   *  目标执行端 = 当前 active tab 所属设备（文件或终端皆可），否则第一个 root 的设备。 */
+  const openCocoderTerminal = useCallback(() => {
+    const activeKey = String(cocoderActiveFileKeyRef.current || "").trim();
+    let dev = "";
+    if (activeKey) {
+      dev = isTerminalKey(activeKey)
+        ? parseTerminalKey(activeKey)?.deviceId || ""
+        : parseRootId(activeKey).deviceId;
+    }
+    if (!dev) {
+      const firstRoot = (cocoderOpenProjectIdsRef.current || []).find(
+        (id) => id !== "cocoder" && String(id).includes(":"),
+      );
+      if (firstRoot) dev = parseRootId(firstRoot).deviceId;
+    }
+    if (!dev) return;
+    const key = terminalKeyFor(dev, newTerminalId());
+    const list = [...cocoderOpenFileKeysRef.current, key];
+    setCocoderOpenFileKeys(list);
+    setCocoderActiveFileKey(key);
+    persistCocoderLayout(cocoderOpenProjectIdsRef.current, cocoderActiveProjectIdRef.current, list, key);
+  }, [persistCocoderLayout]);
 
   /** tab 拖拽重排：把 openFiles[fromIndex] 移到插入位 toIndex（0..len，按原数组计）。
    *  key 本身不变，active/preview 引用的是 key 而非索引，无需随位置调整；仅落库新顺序。 */
@@ -6244,6 +6294,7 @@ function ChatConversationPanel({
             onTreeRevealed={clearCocoderTreeReveal}
             autoSelectInTree={cocoderAutoSelectInTree}
             onToggleAutoSelectInTree={toggleCocoderAutoSelectInTree}
+            onOpenTerminal={openCocoderTerminal}
             expandedKeys={cocoderExpandedKeys}
             onExpandedChange={handleCocoderExpandedChange}
             paneActive={isActive}

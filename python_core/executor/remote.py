@@ -49,6 +49,8 @@ class ExecutorRemote:
         get_capabilities: Optional[Callable[[], List[str]]] = None,
         get_workspace_skills: Optional[Callable[[], List[Dict[str, Any]]]] = None,
         set_async_event_sender: Optional[Callable[[Optional[Callable[[Dict[str, Any]], None]]], None]] = None,
+        on_terminal_message: Optional[Callable[[Dict[str, Any]], None]] = None,
+        set_terminal_event_sender: Optional[Callable[[Optional[Callable[[Dict[str, Any]], None]]], None]] = None,
     ) -> None:
         """
         在调用线程中运行 WebSocket 循环：连接、auth、收 run_tool 时调用 on_run_tool(..., send_meta, conversation_id)，
@@ -133,6 +135,14 @@ class ExecutorRemote:
                         set_async_event_sender(_send_async_event)
                     except Exception as e:
                         print(f"[executor] set_async_event_sender failed: {e}", file=sys.stderr)
+
+                # 交互式终端（term_*）与 bg 任务共用同一条 ws + 同一把发送锁；断线时解绑，
+                # PTY 会话本身保留在 TerminalManager 里，重连后客户端 term_open 即 reattach。
+                if set_terminal_event_sender:
+                    try:
+                        set_terminal_event_sender(_send_async_event)
+                    except Exception as e:
+                        print(f"[executor] set_terminal_event_sender failed: {e}", file=sys.stderr)
 
                 # Phase 5.B：auth_ok 后第一件事——把 outbox 里所有未 ACK 的 result/failed 按 created_at 顺序重发。
                 # 覆盖"server reload 期间工具跑完了，但 result 当时发不出去"的场景。
@@ -300,6 +310,14 @@ class ExecutorRemote:
                         except Exception:
                             pass
                         continue
+                    mtype = data.get("type")
+                    if isinstance(mtype, str) and mtype.startswith("term_"):
+                        if on_terminal_message:
+                            try:
+                                on_terminal_message(data)
+                            except Exception as e:
+                                print(f"[executor] terminal message error ({mtype}): {e}", file=sys.stderr)
+                        continue
                     if data.get("type") != "run_tool":
                         continue
                     task_id = str(data.get("task_id") or "").strip()
@@ -332,6 +350,11 @@ class ExecutorRemote:
                 if set_async_event_sender:
                     try:
                         set_async_event_sender(None)
+                    except Exception:
+                        pass
+                if set_terminal_event_sender:
+                    try:
+                        set_terminal_event_sender(None)
                     except Exception:
                         pass
                 try:
