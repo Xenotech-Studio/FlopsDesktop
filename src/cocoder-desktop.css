@@ -581,19 +581,22 @@ html[data-theme="dark"] .cocoder-drag-drop-indicator {
   top: 50%;
   transform: translateY(-50%);
   z-index: 7;
-  color: var(--color-text-subtle, #8c8c8c);
+  color: var(--color-text-tertiary, #a3a3a3);
   font-size: 10px;
   font-weight: 600;
   line-height: 14px;
   font-family: var(--font-mono, ui-monospace, SF Mono, Menlo, monospace);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45), 0 0 3px rgba(0, 0, 0, 0.3);
+  text-shadow: 0 1px 2px rgba(255, 255, 255, 0.6), 0 0 3px rgba(255, 255, 255, 0.4);
 }
 /* 两端各内推 10px，不贴轨道胶囊边缘；内推量小于遮罩实色段（48px * 60%），标签始终落在不透明区 */
 .left-pane-cocoder .cocoder-tab-overflow-fades__label--left  { left:  calc(var(--cocoder-tabs-fade-lead, 0px) + 10px); }
 .left-pane-cocoder .cocoder-tab-overflow-fades__label--right { right: 10px; }
 /* 暗色：渐变起点对齐暗色轨道底（同 cowriter-desktop.css 里 dark tabs-scroll 背景的 color-mix） */
+html[data-theme="dark"] .left-pane-cocoder .cocoder-tab-overflow-fades__label {
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45), 0 0 3px rgba(0, 0, 0, 0.3);
+}
 html[data-theme="dark"] .left-pane-cocoder .cocoder-tab-overflow-fades::before {
   background: linear-gradient(
     to right,
