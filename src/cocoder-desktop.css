@@ -723,8 +723,8 @@ html[data-theme="dark"] .left-pane-cocoder .cocoder-tab-overflow-fades::after {
 
 .left-pane-cocoder .cowriter-doc-tab-segment-main { text-align: left; }
 
-/* 滚动条：与 cowriter 文档区（.cowriter-rich-editor-wrap / .cowriter-doc-md-wrap）逐条一致——
-   轨道常透明、滑块仅在悬停/焦点在滚动区内才显示；scrollbar-color（标准）驱动细条外观，
+/* 滚动条：轨道常透明、滑块仅在鼠标悬停在滚动区上时显示；不用 :focus-within——
+   点击后元素 focus 常驻会让滚动条一直不消失。scrollbar-color（标准）驱动细条外观，
    ::-webkit-scrollbar 作旧内核回退。width/height 用同一变量 --chat-main-scrollbar-gutter（12px fallback）。
    .cocoder-tree-body（文件树侧边栏）复用同一套规则。 */
 .cocoder-view-body,
@@ -733,9 +733,7 @@ html[data-theme="dark"] .left-pane-cocoder .cocoder-tab-overflow-fades::after {
   scrollbar-color: transparent transparent;
 }
 .cocoder-view-body:hover,
-.cocoder-view-body:focus-within,
-.cocoder-tree-body:hover,
-.cocoder-tree-body:focus-within {
+.cocoder-tree-body:hover {
   scrollbar-color: rgba(0, 0, 0, 0.22) transparent;
 }
 .cocoder-view-body::-webkit-scrollbar,
@@ -755,15 +753,11 @@ html[data-theme="dark"] .left-pane-cocoder .cocoder-tab-overflow-fades::after {
   transition: background-color 0.2s ease;
 }
 .cocoder-view-body:hover::-webkit-scrollbar-thumb,
-.cocoder-view-body:focus-within::-webkit-scrollbar-thumb,
-.cocoder-tree-body:hover::-webkit-scrollbar-thumb,
-.cocoder-tree-body:focus-within::-webkit-scrollbar-thumb {
+.cocoder-tree-body:hover::-webkit-scrollbar-thumb {
   background: rgba(0, 0, 0, 0.22);
 }
 .cocoder-view-body:hover::-webkit-scrollbar-thumb:hover,
-.cocoder-view-body:focus-within::-webkit-scrollbar-thumb:hover,
-.cocoder-tree-body:hover::-webkit-scrollbar-thumb:hover,
-.cocoder-tree-body:focus-within::-webkit-scrollbar-thumb:hover {
+.cocoder-tree-body:hover::-webkit-scrollbar-thumb:hover {
   background: rgba(0, 0, 0, 0.32);
 }
 html[data-theme="dark"] .cocoder-view-body,
@@ -771,9 +765,7 @@ html[data-theme="dark"] .cocoder-tree-body {
   scrollbar-color: transparent transparent;
 }
 html[data-theme="dark"] .cocoder-view-body:hover,
-html[data-theme="dark"] .cocoder-view-body:focus-within,
-html[data-theme="dark"] .cocoder-tree-body:hover,
-html[data-theme="dark"] .cocoder-tree-body:focus-within {
+html[data-theme="dark"] .cocoder-tree-body:hover {
   scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
 }
 html[data-theme="dark"] .cocoder-view-body::-webkit-scrollbar-thumb,
@@ -782,15 +774,11 @@ html[data-theme="dark"] .cocoder-tree-body::-webkit-scrollbar-thumb {
   transition: background-color 0.2s ease;
 }
 html[data-theme="dark"] .cocoder-view-body:hover::-webkit-scrollbar-thumb,
-html[data-theme="dark"] .cocoder-view-body:focus-within::-webkit-scrollbar-thumb,
-html[data-theme="dark"] .cocoder-tree-body:hover::-webkit-scrollbar-thumb,
-html[data-theme="dark"] .cocoder-tree-body:focus-within::-webkit-scrollbar-thumb {
+html[data-theme="dark"] .cocoder-tree-body:hover::-webkit-scrollbar-thumb {
   background: rgba(255, 255, 255, 0.22);
 }
 html[data-theme="dark"] .cocoder-view-body:hover::-webkit-scrollbar-thumb:hover,
-html[data-theme="dark"] .cocoder-view-body:focus-within::-webkit-scrollbar-thumb:hover,
-html[data-theme="dark"] .cocoder-tree-body:hover::-webkit-scrollbar-thumb:hover,
-html[data-theme="dark"] .cocoder-tree-body:focus-within::-webkit-scrollbar-thumb:hover {
+html[data-theme="dark"] .cocoder-tree-body:hover::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.34);
 }
 
