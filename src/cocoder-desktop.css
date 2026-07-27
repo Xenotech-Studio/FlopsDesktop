@@ -839,13 +839,13 @@ html[data-theme="dark"] .cocoder-tree-body:hover::-webkit-scrollbar-thumb:hover 
 .cocoder-cm-host { height: 100%; min-height: 0; }
 .cocoder-cm-host .cm-editor { height: 100%; }
 .cocoder-cm-host .cm-scroller { outline: none; }
-/* 滚动条：与 .cocoder-view-body 一致——轨道常透明、滑块仅在悬停/焦点在滚动区内才显示 */
+/* 滚动条：与 .cocoder-view-body 一致——轨道常透明、滑块仅悬停显示。不加 :focus-within——
+   点击后 .cm-content(contenteditable) 焦点常驻，鼠标离开滚动条也不会消失 */
 .cocoder-cm-host .cm-scroller {
   scrollbar-width: auto;
   scrollbar-color: transparent transparent;
 }
-.cocoder-cm-host:hover .cm-scroller,
-.cocoder-cm-host .cm-scroller:focus-within {
+.cocoder-cm-host:hover .cm-scroller {
   scrollbar-color: rgba(0, 0, 0, 0.22) transparent;
 }
 .cocoder-cm-host .cm-scroller::-webkit-scrollbar {
