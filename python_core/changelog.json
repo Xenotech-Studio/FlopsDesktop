@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.2.12",
+    "date": "2026-07-28",
+    "changes": [
+      "新增 local_search_files：执行端目录树全文检索引擎 tree_grep（纯 Python 零依赖：字面量/regex 行匹配、文本扩展名白名单、默认排除 .git/node_modules 等、200 条/单文件 1.5MB/总超时 10s 三重硬上限、truncated 标志），声明 capability executor.files.search；server 侧配套 /api/cocoder/search_files 中继供 Cocoder 全局搜索 UI"
+    ]
+  },
+  {
     "version": "0.2.11",
     "date": "2026-07-25",
     "changes": [

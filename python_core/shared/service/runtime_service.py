@@ -49,6 +49,7 @@ from ..exec_stream_sanitize import ExecStreamSanitizeState, strip_leading_pager_
 from ...executor import cursor_cli
 from ...executor import claude_cli
 from ...executor import run_summary
+from ...executor import tree_grep
 from ...executor.remote import ExecutorRemote
 from ...executor.shell_runner import run_via_user_shell, wsl_executable
 from ...executor.bg_task_registry import get_registry as get_bg_task_registry, default_task_log_dir
@@ -2026,6 +2027,7 @@ class RuntimeService:
             "executor.command.exec",
             "executor.command.env_profile",
             "executor.files.list",
+            "executor.files.search",
             "executor.files.read",
             "executor.files.write",
             "executor.files.delete",
@@ -2922,6 +2924,40 @@ class RuntimeService:
                 break
 
         return {"ok": True, "base_path": str(base_path), "entries": entries[:1200]}
+
+    def search_workspace_files(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """local_search_files：目录树全文检索，引擎与上限见 executor/tree_grep.py。"""
+        query = payload.get("query") or payload.get("pattern")
+        if not isinstance(query, str) or not query.strip():
+            raise RuntimeErrorResponse(400, "query is required")
+
+        path_input = str(payload.get("path") or payload.get("file_path") or "").strip()
+        base_path = self._resolve_workspace_path(path_input)
+        if not base_path.exists():
+            raise RuntimeErrorResponse(404, "Path does not exist")
+        if not base_path.is_dir():
+            raise RuntimeErrorResponse(400, "Path is not a directory")
+
+        def _coerce_bool(raw: Any) -> bool:
+            if isinstance(raw, bool):
+                return raw
+            if raw is None:
+                return False
+            return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+        try:
+            max_results = int(payload.get("max_results") or tree_grep.MAX_RESULTS_CAP)
+        except (TypeError, ValueError):
+            max_results = tree_grep.MAX_RESULTS_CAP
+
+        # 非法正则等工具级失败由 grep_tree 返回 {"ok": False, "error"}，原样透传
+        return tree_grep.grep_tree(
+            base_path,
+            query,
+            is_regex=_coerce_bool(payload.get("is_regex")),
+            case_sensitive=_coerce_bool(payload.get("case_sensitive")),
+            max_results=max_results,
+        )
 
     def write_workspace_text(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         path_input = str(payload.get("path") or payload.get("file_path") or "").strip()
@@ -4944,6 +4980,8 @@ class RuntimeService:
             return build_local_powershell_help_result()
         if tool_name == "local_list_files":
             return self.list_workspace_files(arguments)
+        if tool_name == "local_search_files":
+            return self.search_workspace_files(arguments)
         if tool_name == "local_read_file":
             return self.read_workspace_text(arguments)
         if tool_name == "local_stat_file":
@@ -5030,6 +5068,7 @@ class RuntimeService:
             "executor.command.env_profile",
             "executor.command.background",
             "executor.files.list",
+            "executor.files.search",
             "executor.files.read",
             "executor.files.write",
             "executor.files.delete",
