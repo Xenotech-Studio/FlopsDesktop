@@ -1,8 +1,9 @@
 /** Cocoder 真交互式终端的 tab key 编码 + 客户端句柄注册表。
  *
- * key 形如 `term:{deviceId}:{termId}`，与文件 key（`deviceId:absPath`）同住 cocoderOpenFileKeys，
- * 随 cocoder 桶持久化——重开会话时 tab 恢复，CocoderTerminal 重连即 reattach（执行端 PTY 常驻，
- * scrollback 重放）。凡按 parseRootId 解读 key 的路径都要先用 isTerminalKey 分流。
+ * key 形如 `term:{deviceId}:{termId}`，在内存里住底部终端面板专用的 cocoderTermKeys（与文件 tab
+ * 系统分开）；持久化时并入 cocoder 桶的 open_files（term: 前缀区分、服务端 schema 不变），hydrate
+ * 时用 isTerminalKey 拆回——重开会话时终端 tab 恢复，CocoderTerminal 重连即 reattach（执行端 PTY
+ * 常驻，scrollback 重放）。
  *
  * 注册表：termId → { kill }。关 tab（明确销毁 shell）时宿主先 killTerminalClient 再移除 key，
  * 与「切走/关窗只 detach、shell 保留」区分开。

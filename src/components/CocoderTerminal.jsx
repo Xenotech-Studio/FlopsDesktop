@@ -21,6 +21,12 @@ const LIGHT_THEME = {
   cursor: "#262626",
   cursorAccent: "#ffffff",
   selectionBackground: "rgba(0, 0, 0, 0.16)",
+  // xterm 6 滚动条颜色只认 theme 这三个字段：Viewport 用它们注入 .slider/.slider:hover/.slider.active
+  // 三条规则（宽度/圆角在 cocoder-desktop.css 压内联样式，不碰 background 免得盖掉变色）。
+  // 数值对齐 .cocoder-view-body 等面板滚动条：浅色 0.22/0.32、暗色 0.22/0.34，active 再进一档。
+  scrollbarSliderBackground: "rgba(0, 0, 0, 0.22)",
+  scrollbarSliderHoverBackground: "rgba(0, 0, 0, 0.32)",
+  scrollbarSliderActiveBackground: "rgba(0, 0, 0, 0.42)",
 };
 const DARK_THEME = {
   background: "#161616",
@@ -28,10 +34,24 @@ const DARK_THEME = {
   cursor: "#ededed",
   cursorAccent: "#161616",
   selectionBackground: "rgba(255, 255, 255, 0.22)",
+  scrollbarSliderBackground: "rgba(255, 255, 255, 0.22)",
+  scrollbarSliderHoverBackground: "rgba(255, 255, 255, 0.34)",
+  scrollbarSliderActiveBackground: "rgba(255, 255, 255, 0.44)",
 };
 
 function isDarkTheme() {
   return document.documentElement.getAttribute("data-theme") === "dark";
+}
+
+// 卡片背景是 var(--color-bg)（暗色下 = --dt-raised #1e1e1e，非纯 #161616），
+// xterm 背景必须取同一计算值，否则终端内部与 .cocoder-term-panel 卡片有色差。
+function resolveTheme(hostEl) {
+  const base = isDarkTheme() ? DARK_THEME : LIGHT_THEME;
+  const bg = getComputedStyle(hostEl || document.documentElement)
+    .getPropertyValue("--color-bg")
+    .trim();
+  if (!bg) return base;
+  return { ...base, background: bg, cursorAccent: bg };
 }
 
 function b64FromBytes(bytes) {
@@ -48,7 +68,7 @@ function bytesFromB64(b64) {
   return a;
 }
 
-export default function CocoderTerminal({ session, deviceId, termId, visible, deviceName = "" }) {
+export default function CocoderTerminal({ session, deviceId, termId, visible, deviceName = "", cwd = "" }) {
   const hostRef = useRef(null);
   const stRef = useRef(null); // 可变运行态：{ term, fit, ws, disposed, exited, retryMs, timer }
   const sessionRef = useRef(session);
@@ -73,7 +93,7 @@ export default function CocoderTerminal({ session, deviceId, termId, visible, de
       scrollback: 5000,
       fontSize: 12.5,
       fontFamily: 'Menlo, Monaco, "SF Mono", Consolas, "Courier New", monospace',
-      theme: isDarkTheme() ? DARK_THEME : LIGHT_THEME,
+      theme: resolveTheme(hostRef.current),
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
@@ -130,6 +150,8 @@ export default function CocoderTerminal({ session, deviceId, termId, visible, de
       params.set("term_id", termId);
       params.set("cols", String(term.cols));
       params.set("rows", String(term.rows));
+      // 初始 cwd：仅首次 spawn 生效（执行端 reattach 已有 PTY 时忽略），server 原样塞进 term_open
+      if (cwd) params.set("cwd", cwd);
       let ws;
       try {
         ws = new WebSocket(`${base}/api/ws/terminal?${params.toString()}`);
@@ -190,7 +212,7 @@ export default function CocoderTerminal({ session, deviceId, termId, visible, de
 
     // 主题热切换：data-theme 变更时换 xterm 配色
     const mo = new MutationObserver(() => {
-      term.options.theme = isDarkTheme() ? DARK_THEME : LIGHT_THEME;
+      term.options.theme = resolveTheme(hostRef.current);
     });
     mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
 

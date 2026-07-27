@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState, useCallback } from "react";
 import { createPortal } from "react-dom";
-import { X, XCircle, ChevronRight, ChevronLeft, Copy, FolderOpen, Crosshair, Check, SquareTerminal } from "lucide-react";
+import { X, XCircle, ChevronRight, ChevronLeft, Copy, FolderOpen, Crosshair, Check, SquareTerminal, Plus } from "lucide-react";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import CocoderFileTree from "./CocoderFileTree.jsx";
 import CocoderFileView from "./CocoderFileView.jsx";
@@ -53,13 +53,9 @@ function CocoderFileTab({ file, isActive, isPreview, isDragSource, onSelect, onP
         aria-selected={isActive}
         onClick={() => onSelect(file.key)}
         onDoubleClick={isPreview ? () => onPromote(file.key) : undefined}
-        title={file.isTerminal ? file.name : file.path}
+        title={file.path}
       >
-        {file.isTerminal ? (
-          <SquareTerminal size={14} className="cocoder-file-tab-icon" aria-hidden />
-        ) : (
-          <CocoderFileIcon name={file.name} size={14} className="cocoder-file-tab-icon" />
-        )}
+        <CocoderFileIcon name={file.name} size={14} className="cocoder-file-tab-icon" />
         <span
           className="cowriter-doc-tab-segment-label"
           style={isPreview ? { fontStyle: "italic" } : undefined}
@@ -124,8 +120,16 @@ export default function CocoderPane({
   // 对话级偏好：打开文件时是否自动在文件树中定位（选中+滚动）。默认 true=当前行为；关闭后打开文件不再自动同步树高亮。
   autoSelectInTree = true,
   onToggleAutoSelectInTree = () => {},
-  // 新开一个交互式终端 tab（宿主决定目标执行端并生成 term key）。null=不显示入口。
+  // 新开一个交互式终端（宿主决定目标执行端并生成 term key，落到底部终端面板）。null=不显示入口。
   onOpenTerminal = null,
+  // ── 底部终端面板（VS Code 风格，与文件 tab 系统分开）──
+  // terminals: [{ key, deviceId, termId, name }]；activeTermKey: 面板内激活 tab；空列表 = 面板整体不渲染。
+  terminals = [],
+  activeTermKey = null,
+  onSelectTerminal = () => {},
+  onCloseTerminal = () => {},
+  // termId → 初始 cwd（宿主维护的瞬态 map，仅新建终端首连时带给执行端 spawn）。
+  terminalCwds = {},
   // 目录展开状态（受控恢复 + 变化回传持久化）：透传给内嵌 CocoderFileTree。
   expandedKeys = null,
   onExpandedChange = null,
@@ -264,9 +268,43 @@ export default function CocoderPane({
     if (activeFileKey && activeFileKey === previewFileKey) onPromoteFile(activeFileKey);
   }, [activeFileKey, previewFileKey, onPromoteFile]);
 
-  // 终端 tab（isTerminal 由宿主在 openFiles 里标好）：实例常驻挂载切显隐，见 body 渲染处。
-  const terminalFiles = openFiles.filter((f) => f.isTerminal);
-  const activeIsTerminal = Boolean(openFiles.find((f) => f.key === activeFileKey)?.isTerminal);
+  // ── 底部终端面板高度（本组件局部状态，不持久化；ChatPanel 常驻，切对话回来高度仍在）──
+  // 拖拽分隔条调整：向上拖变高。上限在拖拽开始时按 body 实际高算（编辑区至少留 ~140px）。
+  const TERM_PANEL_MIN_H = 96;
+  const [termPanelHeight, setTermPanelHeight] = useState(240);
+  const [termPanelResizing, setTermPanelResizing] = useState(false);
+  const termPanelHeightRef = useRef(termPanelHeight);
+  termPanelHeightRef.current = termPanelHeight;
+  const termResizeStartRef = useRef({ y: 0, h: 0, maxH: 600 });
+  const paneBodyRef = useRef(null);
+
+  const onTermPanelResizeStart = useCallback((e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const bodyEl = paneBodyRef.current;
+    const maxH = bodyEl ? Math.max(TERM_PANEL_MIN_H, bodyEl.clientHeight - 140) : 600;
+    termResizeStartRef.current = { y: e.clientY, h: termPanelHeightRef.current, maxH };
+    setTermPanelResizing(true);
+  }, []);
+
+  useEffect(() => {
+    if (!termPanelResizing) return undefined;
+    const onMove = (e) => {
+      const { y, h, maxH } = termResizeStartRef.current;
+      setTermPanelHeight(Math.min(maxH, Math.max(TERM_PANEL_MIN_H, h + (y - e.clientY))));
+    };
+    const onUp = () => setTermPanelResizing(false);
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "row-resize";
+    return () => {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+    };
+  }, [termPanelResizing]);
 
   // 当前文件所属执行端的「工作区根」（local_* 相对路径起点，如 /home/ubuntu）——非 cocoder 打开的目录。
   // 供 breadcrumb 省略工作区前缀。优先中心 map，其次本地惰性缓存。
@@ -575,30 +613,35 @@ export default function CocoderPane({
           onDragEnd={clearTabDrag}
         />
       ))}
-      {onOpenTerminal ? (
-        <button
-          type="button"
-          className="cocoder-terminal-new-btn"
-          title="新建终端（在执行端上打开交互式 shell）"
-          aria-label="新建终端"
-          onClick={onOpenTerminal}
-        >
-          <SquareTerminal size={14} aria-hidden />
-        </button>
-      ) : null}
-      {/* 拖拽重排插入位指示线：独立元素挂 track（相对定位）里，绝对定位到目标缝隙上，
-          不借 tab 的 ::after 越界绘制（受 tab overflow:hidden 裁剪、Chromium 下不稳）。 */}
       {dropIndicatorLeft !== null ? (
         <div className="cocoder-drag-drop-indicator" style={{ left: dropIndicatorLeft }} aria-hidden />
       ) : null}
     </div>
   );
 
+  // 新建终端：虚线边框加号。多终端时是列表末尾的 item（随列表滚动），
+  // 单终端（列表隐藏）时浮在面板右下角（VS Code 终端面板风格）。
+  const newTerminalButton = (float) =>
+    onOpenTerminal ? (
+      <button
+        type="button"
+        className={`cocoder-term-new${float ? " cocoder-term-new--float" : ""}`}
+        title="新建终端"
+        aria-label="新建终端"
+        onClick={() => onOpenTerminal()}
+      >
+        <Plus size={13} aria-hidden />
+      </button>
+    ) : null;
+
   return (
+    // 终端是与 .cowriter-doc-pane 大卡片平级的第二张独立卡片：两者同为 pane-shell（flex column）
+    // 的子节点。放进 aside 会被整卡 overflow:hidden + 圆角吃掉接缝，成不了独立卡片。
+    <>
     <aside
       className={`cowriter-doc-pane left-pane-cocoder${
         panelOpen ? " cowriter-doc-pane--flowdoc-tree-open" : ""
-      }`}
+      }${terminals.length > 0 ? " left-pane-cocoder--with-term" : ""}`}
       aria-label="代码工作区"
     >
       {showInlineTree ? (
@@ -631,6 +674,7 @@ export default function CocoderPane({
               autoSelectInTree={autoSelectInTree}
               expandedKeys={expandedKeys}
               onExpandedChange={onExpandedChange}
+              onOpenTerminal={onOpenTerminal}
             />
           </div>
         </>
@@ -673,35 +717,103 @@ export default function CocoderPane({
         </div>
       </div>
 
-      <div className="left-pane-cocoder__body">
-        {/* 终端激活时文件查看器整体隐藏（display:contents 包装不参与布局，隐藏时切 none）；
-            终端实例常驻挂载（保住 xterm buffer 与 WS，切 tab 不重连），仅按激活切显隐。 */}
-        <div style={activeIsTerminal ? { display: "none" } : { display: "contents" }}>
-          <CocoderFileView
-            session={session}
-            file={activeFile}
-            deviceName={activeFile ? deviceLabels[activeFile.deviceId] || activeFile.deviceId : ""}
-            workspaceRoot={workspaceRoot}
-            executorSupportsStat={executorSupportsStat}
-            onInsertSelectionRef={onInsertSelectionRef}
-            onUserEdit={handleEditorUserEdit}
-            safeMode={safeMode}
-            onToggleSafeMode={onToggleSafeMode}
-            revealTarget={revealTarget}
-            active={paneActive && !activeIsTerminal}
-          />
-        </div>
-        {terminalFiles.map((t) => (
-          <CocoderTerminal
-            key={t.key}
-            session={session}
-            deviceId={t.deviceId}
-            termId={t.termId}
-            visible={paneActive && t.key === activeFileKey}
-            deviceName={deviceLabels[t.deviceId] || t.deviceId}
-          />
-        ))}
+      <div className="left-pane-cocoder__body" ref={paneBodyRef}>
+        <CocoderFileView
+          session={session}
+          file={activeFile}
+          deviceName={activeFile ? deviceLabels[activeFile.deviceId] || activeFile.deviceId : ""}
+          workspaceRoot={workspaceRoot}
+          executorSupportsStat={executorSupportsStat}
+          onInsertSelectionRef={onInsertSelectionRef}
+          onUserEdit={handleEditorUserEdit}
+          safeMode={safeMode}
+          onToggleSafeMode={onToggleSafeMode}
+          revealTarget={revealTarget}
+          active={paneActive}
+        />
       </div>
+
+    </aside>
+
+    {/* 底部终端面板：大卡片下方的第二张独立卡片，中间 6px 接缝（--with-term 收大卡片下圆角）。
+        空面板不渲染（不占空间）；终端实例常驻挂载（保住 xterm buffer 与 WS），仅按面板激活 tab 切显隐。 */}
+    {terminals.length > 0 ? (
+      <div
+        className={`cocoder-term-panel${termPanelResizing ? " cocoder-term-panel--resizing" : ""}`}
+        style={{ height: termPanelHeight }}
+      >
+        <div
+          className="cocoder-term-panel-resizer"
+          onMouseDown={onTermPanelResizeStart}
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="调整终端面板高度"
+          title="拖拽调整终端面板高度"
+        />
+        {/* 无头部：终端视口直接顶到面板上沿。切换在右侧竖向列表（VS Code 风格），
+            仅多个终端时显示；新建入口是列表末尾的虚线加号（随列表滚动） */}
+        <div className="cocoder-term-panel__main">
+          <div className="cocoder-term-panel__body">
+            {terminals.map((t) => (
+              <CocoderTerminal
+                key={t.key}
+                session={session}
+                deviceId={t.deviceId}
+                termId={t.termId}
+                cwd={terminalCwds[t.termId] || ""}
+                visible={paneActive && t.key === activeTermKey}
+                deviceName={deviceLabels[t.deviceId] || t.deviceId}
+              />
+            ))}
+          </div>
+          {terminals.length > 1 ? (
+            <div className="cocoder-term-panel__list">
+              <div
+                className="cocoder-term-panel__list-scroll"
+                role="tablist"
+                aria-orientation="vertical"
+                aria-label="终端"
+              >
+                {terminals.map((t) => (
+                  <div
+                    key={t.key}
+                    className={`cocoder-term-item${t.key === activeTermKey ? " cocoder-term-item--active" : ""}`}
+                    role="none"
+                  >
+                    <button
+                      type="button"
+                      className="cocoder-term-item__main"
+                      role="tab"
+                      aria-selected={t.key === activeTermKey}
+                      onClick={() => onSelectTerminal(t.key)}
+                      title={`${t.name} @ ${deviceLabels[t.deviceId] || t.deviceId}`}
+                    >
+                      <SquareTerminal size={13} aria-hidden />
+                      <span className="cocoder-term-item__label">{t.name}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="cocoder-term-item__close"
+                      aria-label={`关闭 ${t.name}`}
+                      title="关闭终端"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onCloseTerminal(t.key);
+                      }}
+                    >
+                      <X size={10} strokeWidth={2} aria-hidden />
+                    </button>
+                  </div>
+                ))}
+              </div>
+              {newTerminalButton(false)}
+            </div>
+          ) : (
+            newTerminalButton(true)
+          )}
+        </div>
+      </div>
+    ) : null}
 
       {/* tab 右键菜单：portal 到 body，对齐 tab 位置（非跟随鼠标） */}
       {tabCtxMenu
@@ -732,39 +844,34 @@ export default function CocoderPane({
               <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={handleTabCloseAll}>
                 <XCircle size={12} className="cocoder-tab-ctx-dropdown__icon" /> 全部关闭
               </button>
-              {/* 文件专属操作：终端 tab（无路径）不显示 */}
-              {tabCtxMenu.file?.isTerminal ? null : (
-                <>
-                  <div className="cocoder-tab-ctx-dropdown__sep" role="separator" />
-                  <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={handleTabCopyPath}>
-                    <Copy size={12} className="cocoder-tab-ctx-dropdown__icon" /> 复制路径
-                  </button>
-                  <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={handleTabRevealInTree}>
-                    <FolderOpen size={12} className="cocoder-tab-ctx-dropdown__icon" /> 在文件树中定位
-                  </button>
-                  <div className="cocoder-tab-ctx-dropdown__sep" role="separator" />
-                  <button
-                    type="button"
-                    role="menuitemcheckbox"
-                    aria-checked={autoSelectInTree}
-                    className="webpage-header-subtab-dropdown__item"
-                    onClick={handleTabToggleAutoSelect}
-                    style={{ display: "flex", alignItems: "center" }}
-                  >
-                    <Crosshair size={12} className="cocoder-tab-ctx-dropdown__icon" />
-                    <span style={{ flex: 1 }}>自动在文件树中定位</span>
-                    {autoSelectInTree ? (
-                      <Check size={12} style={{ marginLeft: 8, opacity: 0.7 }} />
-                    ) : (
-                      <span style={{ marginLeft: 8, fontSize: 10, opacity: 0.4, fontWeight: 500 }}>OFF</span>
-                    )}
-                  </button>
-                </>
-              )}
+              <div className="cocoder-tab-ctx-dropdown__sep" role="separator" />
+              <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={handleTabCopyPath}>
+                <Copy size={12} className="cocoder-tab-ctx-dropdown__icon" /> 复制路径
+              </button>
+              <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item" onClick={handleTabRevealInTree}>
+                <FolderOpen size={12} className="cocoder-tab-ctx-dropdown__icon" /> 在文件树中定位
+              </button>
+              <div className="cocoder-tab-ctx-dropdown__sep" role="separator" />
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={autoSelectInTree}
+                className="webpage-header-subtab-dropdown__item"
+                onClick={handleTabToggleAutoSelect}
+                style={{ display: "flex", alignItems: "center" }}
+              >
+                <Crosshair size={12} className="cocoder-tab-ctx-dropdown__icon" />
+                <span style={{ flex: 1 }}>自动在文件树中定位</span>
+                {autoSelectInTree ? (
+                  <Check size={12} style={{ marginLeft: 8, opacity: 0.7 }} />
+                ) : (
+                  <span style={{ marginLeft: 8, fontSize: 10, opacity: 0.4, fontWeight: 500 }}>OFF</span>
+                )}
+              </button>
             </div>,
             document.body,
           )
         : null}
-    </aside>
+    </>
   );
 }

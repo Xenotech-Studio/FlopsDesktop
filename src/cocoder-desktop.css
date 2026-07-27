@@ -184,7 +184,7 @@ html[data-theme="dark"] .cocoder-tree-root-action.cocoder-tree-root-safe:hover {
   top: calc(100% + 4px);
   right: 0;
   left: auto;
-  z-index: 41;
+  z-index: 100;
   min-width: 184px;
   max-width: 100%;
   box-sizing: border-box;
@@ -613,7 +613,7 @@ html[data-theme="dark"] .left-pane-cocoder .cocoder-tab-overflow-fades::after {
 }
 
 /* ── 文件查看器 ── */
-.cocoder-view { display: flex; flex-direction: column; min-height: 0; height: 100%; }
+.cocoder-view { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
 .cocoder-view--empty {
   align-items: center;
   justify-content: center;
@@ -962,35 +962,249 @@ button.cocoder-save-indi--error:hover { background: color-mix(in srgb, var(--col
 }
 
 /* ── Cocoder 真交互式终端（xterm.js ↔ 云端 WS ↔ 执行端 PTY）── */
-/* tab 行末的「新建终端」按钮：与 tab 胶囊同高居中，幽灵样式 */
-.cocoder-terminal-new-btn {
+/* 底部终端面板：与 .cowriter-doc-pane 大卡片平级的第二张独立卡片（同为 pane-shell flex 列子节点）。
+   有终端时大卡片下行圆角收小 + 底部 6px 接缝；无终端时大卡片独占满圆角。
+   双类选择器 (0,2,0)：压过 .cowriter-doc-pane 的 border-radius 简写与
+   .chat-body--cowriter-wide-tree 下的 --cowriter-doc-pane-radius-bl 覆写。 */
+.cowriter-doc-pane.left-pane-cocoder--with-term {
+  border-bottom-left-radius: 14px;
+  border-bottom-right-radius: 14px;
+  margin-bottom: 6px;
+}
+
+.cocoder-term-panel {
+  --cocoder-term-panel-radius: 14px;
+  position: relative;
   flex: 0 0 auto;
-  display: inline-flex;
+  display: flex;
+  flex-direction: column;
+  min-height: 64px; /* 至少保住一两行终端输出；min 胜过 max，窗口极矮时也不塌成 0 */
+  max-height: 75%;
+  background: var(--color-bg, #ffffff);
+  border-radius: var(--cocoder-term-panel-radius);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--color-border, #e5e5e5) 50%, transparent),
+    0 2px 10px color-mix(in srgb, var(--color-text, #111111) 5%, transparent),
+    0 10px 32px color-mix(in srgb, var(--color-text, #111111) 4%, transparent);
+}
+html[data-theme="dark"] .cocoder-term-panel {
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--color-border, #3a3a44) 40%, transparent),
+    0 4px 20px rgba(0, 0, 0, 0.42),
+    0 0 1px rgba(0, 0, 0, 0.6);
+}
+/* 分隔条：横跨两张卡片的交接线，hover/拖拽时显示提示线 */
+.cocoder-term-panel-resizer {
+  position: absolute;
+  top: -10px;
+  left: 0;
+  right: 0;
+  height: 20px;
+  cursor: row-resize;
+  z-index: 5;
+  touch-action: none;
+}
+.cocoder-term-panel-resizer::before {
+  content: "";
+  position: absolute;
+  top: 6px; /* 居中在 6px 卡片接缝处 */
+  left: 0;
+  right: 0;
+  height: 1.5px;
+  background: color-mix(in srgb, var(--color-text, #111) 30%, transparent);
+  opacity: 0;
+  transition: opacity 0.15s;
+  pointer-events: none;
+}
+.cocoder-term-panel-resizer:hover::before,
+.cocoder-term-panel--resizing .cocoder-term-panel-resizer::before {
+  opacity: 1;
+}
+/* 拖拽中：面板内部（xterm iframe/canvas）不吃指针事件，避免 mousemove 被吞 */
+.cocoder-term-panel--resizing .cocoder-term-panel__body {
+  pointer-events: none;
+}
+/* 主区（面板无头部，直接顶到上沿）：左终端视口 + 右竖向终端列表（VS Code 风格）。
+   四角圆角+裁剪放这层：terminal-host/列表的不透明底会盖圆角，
+   且不能放 .cocoder-term-panel（会裁掉上探 10px 的 resizer） */
+.cocoder-term-panel__main {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  align-items: stretch;
+  border-radius: var(--cocoder-term-panel-radius);
+  overflow: hidden;
+}
+/* 右侧列表：纵向滚动区（终端 tab + 末尾的虚线新建加号，一起滚动） */
+.cocoder-term-panel__list {
+  flex: 0 0 auto;
+  width: 148px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid color-mix(in srgb, var(--color-border, #e5e5e5) 55%, transparent);
+}
+.cocoder-term-panel__list-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px 6px 6px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+}
+/* 新建终端：虚线边框加号。列表内是末尾 item；单终端（列表隐藏）加 --float
+   浮在面板右下角（VS Code 风格）。float 的 absolute 定位基准是
+   .cocoder-term-panel（relative），贴角处在 __main 圆角裁剪内，inset 足够大不会被切 */
+.cocoder-term-new {
+  flex: 0 0 auto;
+  display: flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 22px;
-  margin-left: 4px;
-  padding: 0;
-  border: none;
+  margin: 6px 6px 6px 6px;
+  padding: 4px 0;
+  border: 1px dashed color-mix(in srgb, var(--color-text, #111) 22%, transparent);
   border-radius: 5px;
   background: transparent;
   color: var(--color-text-subtle, #737373);
   cursor: pointer;
-  align-self: center;
+  opacity: 0;
+  transition: border-color 0.15s, color 0.15s, background-color 0.15s, opacity 0.15s;
 }
-.cocoder-terminal-new-btn:hover {
+.cocoder-term-new:hover {
+  border-color: color-mix(in srgb, var(--color-text, #111) 38%, transparent);
+  color: var(--color-text, #111111);
+  background: color-mix(in srgb, var(--color-text, #111) 4%, transparent);
+}
+.cocoder-term-panel__list:hover .cocoder-term-new {
+  opacity: 1;
+}
+.cocoder-term-new--float {
+  position: absolute;
+  right: 10px;
+  bottom: 8px;
+  z-index: 6;
+  margin: 0;
+  width: 28px;
+  padding: 3px 0;
+  background: color-mix(in srgb, var(--color-bg, #ffffff) 82%, transparent);
+  backdrop-filter: blur(3px);
+  opacity: 0.55;
+  transition: border-color 0.15s, color 0.15s, opacity 0.15s;
+}
+.cocoder-term-new--float:hover {
+  opacity: 1;
+}
+.cocoder-term-item {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  border-radius: 5px;
+  color: var(--color-text-subtle, #737373);
+}
+.cocoder-term-item:hover {
+  background: color-mix(in srgb, var(--color-text, #111) 5%, transparent);
+}
+.cocoder-term-item--active {
   background: color-mix(in srgb, var(--color-text, #111) 8%, transparent);
   color: var(--color-text, #111111);
 }
+.cocoder-term-item__main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 2px 4px 7px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  line-height: 1.3;
+  cursor: pointer;
+  white-space: nowrap;
+  text-align: left;
+}
+.cocoder-term-item__main svg {
+  flex: 0 0 auto;
+}
+.cocoder-term-item__label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cocoder-term-item__close {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  margin: 0 4px 0 2px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  opacity: 0;
+  cursor: pointer;
+}
+.cocoder-term-item:hover .cocoder-term-item__close,
+.cocoder-term-item--active .cocoder-term-item__close {
+  opacity: 0.7;
+}
+.cocoder-term-item__close:hover {
+  opacity: 1;
+  background: color-mix(in srgb, var(--color-text, #111) 10%, transparent);
+}
+.cocoder-term-panel__body {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden; /* xterm.js 自己管理滚动，外层不另起滚动条 */
+}
+html[data-theme="dark"] .cocoder-term-panel {
+  background: #161616;
+}
+html[data-theme="dark"] .cocoder-term-panel__list {
+  border-left-color: color-mix(in srgb, #ffffff 10%, transparent);
+}
+html[data-theme="dark"] .cocoder-term-new {
+  border-color: color-mix(in srgb, #ffffff 20%, transparent);
+}
+html[data-theme="dark"] .cocoder-term-new:hover {
+  border-color: color-mix(in srgb, #ffffff 36%, transparent);
+  background: color-mix(in srgb, #ffffff 6%, transparent);
+}
+html[data-theme="dark"] .cocoder-term-new--float {
+  background: color-mix(in srgb, #161616 82%, transparent);
+}
+html[data-theme="dark"] .cocoder-term-item:hover {
+  background: color-mix(in srgb, #ffffff 7%, transparent);
+}
+html[data-theme="dark"] .cocoder-term-item--active {
+  background: color-mix(in srgb, #ffffff 11%, transparent);
+}
+html[data-theme="dark"] .cocoder-term-item__close:hover {
+  background: color-mix(in srgb, #ffffff 13%, transparent);
+}
+html[data-theme="dark"] .cocoder-term-panel-resizer::before {
+  background: color-mix(in srgb, #ffffff 35%, transparent);
+}
 
-/* 终端宿主：占满查看器区；隐藏（非激活 tab）时保持挂载只切 display */
+/* 终端宿主：占满面板 body；隐藏（非激活终端 tab）时保持挂载只切 display */
 .cocoder-terminal-host {
   flex: 1 1 auto;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  padding: 6px 2px 6px 10px;
+  /* 顶/底 8px：无头部后首行、末行字符都要退出 14px 圆角切掉区（6px 时角落字符会被裁）；右 2px 留给 xterm 滚动条 */
+  padding: 10px 2px 8px 12px;
   background: var(--color-bg, #ffffff);
 }
 .cocoder-terminal-host--hidden {
@@ -1004,5 +1218,29 @@ button.cocoder-save-indi--error:hover { background: color-mix(in srgb, var(--col
   height: 100%;
 }
 html[data-theme="dark"] .cocoder-terminal-host {
-  background: #161616;
+  background: var(--color-bg, #1e1e1e);
+}
+/* xterm 6 的 .xterm-viewport 是遗留空壳（真正滚动在 .xterm-scrollable-element overlay），
+   但 xterm.css 给它 overflow-y: scroll——原生滚动条会在底部余量条（终端高度非行高整数倍）
+   露出右下角一块灰色轨道，背景 inherit 只治黑条治不了它，必须整个收掉 overflow。 */
+.cocoder-terminal-host .xterm-viewport {
+  background: inherit;
+  overflow: hidden;
+}
+/* xterm 6 滚动条是 VS Code 式 DOM overlay（.scrollbar.vertical > .slider），非 viewport 原生滚动条。
+   颜色（含 :hover/.active）由 xterm Viewport 按 theme scrollbarSlider* 注入 <style> 驱动，这里
+   不碰 background 以免盖掉变色；只压内联几何：轨道透明，slider 10px 在 14px 内联宽轨道里居中
+   （left 2px），pill 圆角对齐面板其他滚动条。 */
+.cocoder-terminal-host .xterm .xterm-scrollable-element > .scrollbar.vertical {
+  background: transparent !important;
+}
+.cocoder-terminal-host .xterm .xterm-scrollable-element > .scrollbar.vertical > .slider {
+  width: 8px !important;
+  left: 5px !important;
+  border-radius: 5px;
+  transition: background-color 0.2s ease;
+}
+/* 横向滚动条 Viewport 里写死 Hidden（尺寸 0 + invisible），防御性兜底不让任何轨道露出 */
+.cocoder-terminal-host .xterm .xterm-scrollable-element > .scrollbar.horizontal {
+  display: none !important;
 }
