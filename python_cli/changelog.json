@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.19",
+    "date": "2026-07-27",
+    "changes": [
+      "Cocoder 交互式终端：PTY + WS 双向中继 + xterm.js，双卡片布局 + 竖向终端列表"
+    ]
+  },
+  {
     "version": "0.1.15",
     "date": "2026-07-07",
     "changes": [
