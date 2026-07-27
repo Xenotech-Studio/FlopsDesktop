@@ -35,6 +35,7 @@ import {
     taskApi,
     buildAuthHeaders,
 } from '../flowtaskCoreInit.js';
+import { decryptConvListTitles } from '../lib/convTitleDecrypt.js';
 import ProjectFolderModal from './ProjectFolderModal.jsx';
 import './projects-tab.css';
 
@@ -670,7 +671,8 @@ function ProjectChatPanel({ project, projectId, session, onOpenConversation }) {
                     fList = [];
                 }
             }
-            setConversations(Array.isArray(cJson) ? cJson : []);
+            // 直连网关的列表不经 Core 解密，加密对话 title 是哨兵 [encrypted title]，本地解一遍
+            setConversations(decryptConvListTitles(Array.isArray(cJson) ? cJson : []));
             setFolders(fList);
         } catch (e) {
             setError(e?.message || String(e));

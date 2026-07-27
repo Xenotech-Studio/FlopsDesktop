@@ -20,6 +20,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronRight, FileText, Folder, MessageSquare, Pencil, Search, Trash2, X } from 'lucide-react';
 import { buildAuthHeaders, setFlowtaskSession } from '../flowtaskCoreInit.js';
+import { decryptConvListTitles } from '../lib/convTitleDecrypt.js';
 import DeleteConversationModal from './DeleteConversationModal.jsx';
 import './conversation-sidebar.css';
 
@@ -243,7 +244,8 @@ function ConversationSidebar({
                     { headers: buildAuthHeaders() },
                 );
                 const data = res.ok ? await res.json() : [];
-                const list = Array.isArray(data) ? data : [];
+                // 直连网关的列表不经 Core 解密，加密对话 title 是哨兵 [encrypted title]，本地解一遍
+                const list = decryptConvListTitles(Array.isArray(data) ? data : []);
                 list.sort(
                     (a, b) => new Date(b.updated_at || 0).getTime() - new Date(a.updated_at || 0).getTime(),
                 );
