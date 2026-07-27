@@ -91,7 +91,7 @@ export default function CocoderTerminal({ session, deviceId, termId, visible, de
     const term = new Terminal({
       cursorBlink: true,
       scrollback: 5000,
-      fontSize: 12.5,
+      fontSize: 11.5,
       fontFamily: 'Menlo, Monaco, "SF Mono", Consolas, "Courier New", monospace',
       theme: resolveTheme(hostRef.current),
     });

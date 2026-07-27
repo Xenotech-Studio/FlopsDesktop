@@ -5,11 +5,19 @@
  * 时用 isTerminalKey 拆回——重开会话时终端 tab 恢复，CocoderTerminal 重连即 reattach（执行端 PTY
  * 常驻，scrollback 重放）。
  *
+ * 终端显示名（可重命名）也编码进落库 key：`term:{deviceId}:{termId}||{name}`（服务端 cocoder 桶
+ * 是字段白名单重建，新增 term_names 字段会被静默丢弃，故借 open_files 的字符串通道捎带）。
+ * 内存里 key 始终保持裸格式（不带 ||name）——改名不换 key，组件不 remount、active 引用不失效；
+ * 仅 persist 时经 terminalKeyWithName 编码、hydrate 时经 splitTerminalKeysAndNames 拆回名字表。
+ * termId 是纯 hex，"|" 不会出现在名字之前，首个 "||" 即名字分界（名字本身可含 "||"）。
+ *
  * 注册表：termId → { kill }。关 tab（明确销毁 shell）时宿主先 killTerminalClient 再移除 key，
  * 与「切走/关窗只 detach、shell 保留」区分开。
  */
 
 export const COCODER_TERM_KEY_PREFIX = "term:";
+
+export const COCODER_TERM_NAME_SEP = "||";
 
 export function isTerminalKey(key) {
   return String(key || "").startsWith(COCODER_TERM_KEY_PREFIX);
@@ -19,14 +27,48 @@ export function terminalKeyFor(deviceId, termId) {
   return `${COCODER_TERM_KEY_PREFIX}${deviceId}:${termId}`;
 }
 
-/** `term:{deviceId}:{termId}` → { deviceId, termId } | null */
+/** `term:{deviceId}:{termId}[||name]` → { deviceId, termId, name } | null（无名字时 name=""）。 */
 export function parseTerminalKey(key) {
   const s = String(key || "");
   if (!s.startsWith(COCODER_TERM_KEY_PREFIX)) return null;
   const rest = s.slice(COCODER_TERM_KEY_PREFIX.length);
   const i = rest.indexOf(":");
   if (i <= 0) return null;
-  return { deviceId: rest.slice(0, i), termId: rest.slice(i + 1) };
+  const tail = rest.slice(i + 1);
+  const j = tail.indexOf(COCODER_TERM_NAME_SEP);
+  if (j < 0) return { deviceId: rest.slice(0, i), termId: tail, name: "" };
+  return {
+    deviceId: rest.slice(0, i),
+    termId: tail.slice(0, j),
+    name: tail.slice(j + COCODER_TERM_NAME_SEP.length),
+  };
+}
+
+/** 裸 key + 名字 → 落库编码 key。名字为空 / 非法 key 时原样返回。 */
+export function terminalKeyWithName(key, name) {
+  const n = String(name || "").trim();
+  if (!n) return key;
+  const t = parseTerminalKey(key);
+  if (!t) return key;
+  return `${terminalKeyFor(t.deviceId, t.termId)}${COCODER_TERM_NAME_SEP}${n}`;
+}
+
+/** hydrate 侧：落库 key 列表 → { keys: 裸 key 去重列表, names: 裸 key → 名字 }。 */
+export function splitTerminalKeysAndNames(rawKeys) {
+  const keys = [];
+  const names = {};
+  const seen = new Set();
+  for (const raw of Array.isArray(rawKeys) ? rawKeys : []) {
+    const t = parseTerminalKey(raw);
+    if (!t) continue;
+    const bare = terminalKeyFor(t.deviceId, t.termId);
+    if (!seen.has(bare)) {
+      seen.add(bare);
+      keys.push(bare);
+    }
+    if (t.name) names[bare] = t.name;
+  }
+  return { keys, names };
 }
 
 export function newTerminalId() {

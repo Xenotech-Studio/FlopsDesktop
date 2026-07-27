@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState, useCallback } from "react";
 import { createPortal } from "react-dom";
 import { X, XCircle, ChevronRight, ChevronLeft, Copy, FolderOpen, Crosshair, Check, SquareTerminal, Plus } from "lucide-react";
+import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import CocoderFileTree from "./CocoderFileTree.jsx";
 import CocoderFileView from "./CocoderFileView.jsx";
@@ -128,6 +129,8 @@ export default function CocoderPane({
   activeTermKey = null,
   onSelectTerminal = () => {},
   onCloseTerminal = () => {},
+  // 双击列表项名称改名（宿主更新名字表并随 term key 持久化）。
+  onRenameTerminal = () => {},
   // termId → 初始 cwd（宿主维护的瞬态 map，仅新建终端首连时带给执行端 spawn）。
   terminalCwds = {},
   // 目录展开状态（受控恢复 + 变化回传持久化）：透传给内嵌 CocoderFileTree。
@@ -268,21 +271,84 @@ export default function CocoderPane({
     if (activeFileKey && activeFileKey === previewFileKey) onPromoteFile(activeFileKey);
   }, [activeFileKey, previewFileKey, onPromoteFile]);
 
-  // ── 底部终端面板高度（本组件局部状态，不持久化；ChatPanel 常驻，切对话回来高度仍在）──
+  // ── 底部终端面板高度：localSettings 持久化，拖拽松手时落盘 ──
   // 拖拽分隔条调整：向上拖变高。上限在拖拽开始时按 body 实际高算（编辑区至少留 ~140px）。
   const TERM_PANEL_MIN_H = 96;
-  const [termPanelHeight, setTermPanelHeight] = useState(240);
+  const [termPanelHeight, setTermPanelHeight] = useState(() => lsGet(LS_KEYS.cocoderTermPanelHeight, 240));
   const [termPanelResizing, setTermPanelResizing] = useState(false);
   const termPanelHeightRef = useRef(termPanelHeight);
   termPanelHeightRef.current = termPanelHeight;
   const termResizeStartRef = useRef({ y: 0, h: 0, maxH: 600 });
   const paneBodyRef = useRef(null);
 
+  // ── 终端列表项改名（双击名称 → label 原地 contenteditable；Enter/失焦提交、Esc 取消）──
+  // ref 镜像编辑态：Enter 提交后编辑元素卸载可能再触发一次 blur，Esc 取消后同理——
+  // 提交/取消都先清 ref，后续事件读到 null 即空转，避免闭包读旧值重复提交或取消后又提交。
+  const [termRenaming, setTermRenaming] = useState(null); // { key, value } | null
+  const termRenamingRef = useRef(null);
+  const startTermRename = useCallback((key, currentName) => {
+    const next = { key, value: String(currentName || "") };
+    termRenamingRef.current = next;
+    setTermRenaming(next);
+  }, []);
+  const updateTermRename = useCallback((value) => {
+    const prev = termRenamingRef.current;
+    if (!prev) return;
+    const next = { key: prev.key, value };
+    termRenamingRef.current = next;
+    setTermRenaming(next);
+  }, []);
+  // contenteditable 不受控：初始文案/聚焦/全选只在挂载时做一次，之后 React 不再碰其子树（否则光标被重置）
+  const termRenameCeRef = useCallback((el) => {
+    if (!el || el.dataset.renameInit) return;
+    el.dataset.renameInit = "1";
+    const st = termRenamingRef.current;
+    el.textContent = st ? st.value : "";
+    el.focus();
+    const sel = window.getSelection();
+    if (sel) {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+  }, []);
+  const onTermRenameInput = useCallback((e) => {
+    const el = e.currentTarget;
+    const text = el.textContent;
+    // 换行只可能来自粘贴（Enter 已拦），连同超长一起清理；写回后光标落尾部
+    const clean = text.replace(/[\r\n]+/g, "").slice(0, 64);
+    if (clean !== text) {
+      el.textContent = clean;
+      const sel = window.getSelection();
+      if (sel) {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        range.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    }
+    updateTermRename(clean);
+  }, [updateTermRename]);
+  const commitTermRename = useCallback(() => {
+    const st = termRenamingRef.current;
+    if (!st) return;
+    termRenamingRef.current = null;
+    setTermRenaming(null);
+    const v = String(st.value || "").trim();
+    if (v) onRenameTerminal(st.key, v);
+  }, [onRenameTerminal]);
+  const cancelTermRename = useCallback(() => {
+    termRenamingRef.current = null;
+    setTermRenaming(null);
+  }, []);
+
   const onTermPanelResizeStart = useCallback((e) => {
     e.preventDefault();
     e.stopPropagation();
     const bodyEl = paneBodyRef.current;
-    const maxH = bodyEl ? Math.max(TERM_PANEL_MIN_H, bodyEl.clientHeight - 140) : 600;
+    const maxH = bodyEl ? Math.max(TERM_PANEL_MIN_H, termPanelHeightRef.current + bodyEl.clientHeight - 140) : 600;
     termResizeStartRef.current = { y: e.clientY, h: termPanelHeightRef.current, maxH };
     setTermPanelResizing(true);
   }, []);
@@ -293,7 +359,13 @@ export default function CocoderPane({
       const { y, h, maxH } = termResizeStartRef.current;
       setTermPanelHeight(Math.min(maxH, Math.max(TERM_PANEL_MIN_H, h + (y - e.clientY))));
     };
-    const onUp = () => setTermPanelResizing(false);
+    const onUp = (e) => {
+      const { y, h, maxH } = termResizeStartRef.current;
+      const finalH = Math.min(maxH, Math.max(TERM_PANEL_MIN_H, h + (y - e.clientY)));
+      setTermPanelHeight(finalH);
+      setTermPanelResizing(false);
+      lsSet(LS_KEYS.cocoderTermPanelHeight, finalH);
+    };
     document.addEventListener("mousemove", onMove);
     document.addEventListener("mouseup", onUp);
     document.body.style.userSelect = "none";
@@ -619,20 +691,18 @@ export default function CocoderPane({
     </div>
   );
 
-  // 新建终端：虚线边框加号。多终端时是列表末尾的 item（随列表滚动），
-  // 单终端（列表隐藏）时浮在面板右下角（VS Code 终端面板风格）。
-  const newTerminalButton = (float) =>
-    onOpenTerminal ? (
-      <button
-        type="button"
-        className={`cocoder-term-new${float ? " cocoder-term-new--float" : ""}`}
-        title="新建终端"
-        aria-label="新建终端"
-        onClick={() => onOpenTerminal()}
-      >
-        <Plus size={13} aria-hidden />
-      </button>
-    ) : null;
+  // 新建终端：列表末尾的虚线边框加号（随列表滚动）
+  const newTerminalButton = onOpenTerminal ? (
+    <button
+      type="button"
+      className="cocoder-term-new"
+      title="新建终端"
+      aria-label="新建终端"
+      onClick={() => onOpenTerminal()}
+    >
+      <Plus size={13} aria-hidden />
+    </button>
+  ) : null;
 
   return (
     // 终端是与 .cowriter-doc-pane 大卡片平级的第二张独立卡片：两者同为 pane-shell（flex column）
@@ -750,8 +820,8 @@ export default function CocoderPane({
           aria-label="调整终端面板高度"
           title="拖拽调整终端面板高度"
         />
-        {/* 无头部：终端视口直接顶到面板上沿。切换在右侧竖向列表（VS Code 风格），
-            仅多个终端时显示；新建入口是列表末尾的虚线加号（随列表滚动） */}
+        {/* 无头部：终端视口直接顶到面板上沿。右侧竖向列表（VS Code 风格）始终显示，
+            承担终端名展示与切换；新建入口是列表末尾的虚线加号（随列表滚动） */}
         <div className="cocoder-term-panel__main">
           <div className="cocoder-term-panel__body">
             {terminals.map((t) => (
@@ -766,8 +836,7 @@ export default function CocoderPane({
               />
             ))}
           </div>
-          {terminals.length > 1 ? (
-            <div className="cocoder-term-panel__list">
+          <div className="cocoder-term-panel__list">
               <div
                 className="cocoder-term-panel__list-scroll"
                 role="tablist"
@@ -780,17 +849,46 @@ export default function CocoderPane({
                     className={`cocoder-term-item${t.key === activeTermKey ? " cocoder-term-item--active" : ""}`}
                     role="none"
                   >
-                    <button
-                      type="button"
-                      className="cocoder-term-item__main"
-                      role="tab"
-                      aria-selected={t.key === activeTermKey}
-                      onClick={() => onSelectTerminal(t.key)}
-                      title={`${t.name} @ ${deviceLabels[t.deviceId] || t.deviceId}`}
-                    >
-                      <SquareTerminal size={13} aria-hidden />
-                      <span className="cocoder-term-item__label">{t.name}</span>
-                    </button>
+                    {termRenaming && termRenaming.key === t.key ? (
+                      <div className="cocoder-term-item__main cocoder-term-item__main--editing">
+                        <SquareTerminal size={13} aria-hidden />
+                        {/* label 原地 contenteditable：与显示态同元素同行盒，像素级不变由构造保证
+                            （input 内部编辑器对 15.6px 分数基线的取整会把字形画低 1 设备像素，mirror 镜像法救不了） */}
+                        <span
+                          className="cocoder-term-item__label cocoder-term-item__label--editing"
+                          contentEditable="plaintext-only"
+                          suppressContentEditableWarning
+                          role="textbox"
+                          aria-label="重命名终端"
+                          ref={termRenameCeRef}
+                          onInput={onTermRenameInput}
+                          onKeyDown={(e) => {
+                            e.stopPropagation();
+                            if (e.nativeEvent.isComposing) return; // 中文输入法 Enter 确认候选≠提交改名
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              commitTermRename();
+                            } else if (e.key === "Escape") cancelTermRename();
+                          }}
+                          onBlur={commitTermRename}
+                        />
+                        <span className="cocoder-term-item__device">{deviceLabels[t.deviceId] || t.deviceId}</span>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="cocoder-term-item__main"
+                        role="tab"
+                        aria-selected={t.key === activeTermKey}
+                        onClick={() => onSelectTerminal(t.key)}
+                        onDoubleClick={() => startTermRename(t.key, t.name)}
+                        title={`${t.name} @ ${deviceLabels[t.deviceId] || t.deviceId}（双击重命名）`}
+                      >
+                        <SquareTerminal size={13} aria-hidden />
+                        <span className="cocoder-term-item__label">{t.name}</span>
+                        <span className="cocoder-term-item__device">{deviceLabels[t.deviceId] || t.deviceId}</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="cocoder-term-item__close"
@@ -806,11 +904,8 @@ export default function CocoderPane({
                   </div>
                 ))}
               </div>
-              {newTerminalButton(false)}
+              {newTerminalButton}
             </div>
-          ) : (
-            newTerminalButton(true)
-          )}
         </div>
       </div>
     ) : null}

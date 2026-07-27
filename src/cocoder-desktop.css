@@ -961,25 +961,29 @@ button.cocoder-save-indi--error:hover { background: color-mix(in srgb, var(--col
   opacity: 0.65;
 }
 
+/* 双卡片变量：挂在 shell（两张卡共有祖先），一改全改 */
+.cowriter-doc-pane-shell {
+  --cocoder-term-panel-radius: 16px;
+  --cocoder-term-panel-gap: 10px;
+}
+
 /* ── Cocoder 真交互式终端（xterm.js ↔ 云端 WS ↔ 执行端 PTY）── */
 /* 底部终端面板：与 .cowriter-doc-pane 大卡片平级的第二张独立卡片（同为 pane-shell flex 列子节点）。
    有终端时大卡片下行圆角收小 + 底部 6px 接缝；无终端时大卡片独占满圆角。
    双类选择器 (0,2,0)：压过 .cowriter-doc-pane 的 border-radius 简写与
    .chat-body--cowriter-wide-tree 下的 --cowriter-doc-pane-radius-bl 覆写。 */
 .cowriter-doc-pane.left-pane-cocoder--with-term {
-  border-bottom-left-radius: 14px;
-  border-bottom-right-radius: 14px;
-  margin-bottom: 6px;
+  border-bottom-left-radius: var(--cocoder-term-panel-radius);
+  border-bottom-right-radius: var(--cocoder-term-panel-radius);
+  margin-bottom: var(--cocoder-term-panel-gap);
 }
 
 .cocoder-term-panel {
-  --cocoder-term-panel-radius: 14px;
   position: relative;
   flex: 0 0 auto;
   display: flex;
   flex-direction: column;
   min-height: 64px; /* 至少保住一两行终端输出；min 胜过 max，窗口极矮时也不塌成 0 */
-  max-height: 75%;
   background: var(--color-bg, #ffffff);
   border-radius: var(--cocoder-term-panel-radius);
   box-shadow:
@@ -993,13 +997,13 @@ html[data-theme="dark"] .cocoder-term-panel {
     0 4px 20px rgba(0, 0, 0, 0.42),
     0 0 1px rgba(0, 0, 0, 0.6);
 }
-/* 分隔条：横跨两张卡片的交接线，hover/拖拽时显示提示线 */
+/* 分隔条：热区跨接缝上下各半（top = -gap、height = 2×gap），横线居中接缝 */
 .cocoder-term-panel-resizer {
   position: absolute;
-  top: -10px;
+  top: calc(-1 * var(--cocoder-term-panel-gap) - 1px);
   left: 0;
   right: 0;
-  height: 20px;
+  height: calc(2 * var(--cocoder-term-panel-gap));
   cursor: row-resize;
   z-index: 5;
   touch-action: none;
@@ -1007,11 +1011,11 @@ html[data-theme="dark"] .cocoder-term-panel {
 .cocoder-term-panel-resizer::before {
   content: "";
   position: absolute;
-  top: 6px; /* 居中在 6px 卡片接缝处 */
-  left: 0;
-  right: 0;
+  top: calc(var(--cocoder-term-panel-gap) / 2);
+  left: 10px; /* 避开卡片圆角弧，只覆盖直线段 */
+  right: 10px;
   height: 1.5px;
-  background: color-mix(in srgb, var(--color-text, #111) 30%, transparent);
+  background: var(--color-border, #e5e5e5);
   opacity: 0;
   transition: opacity 0.15s;
   pointer-events: none;
@@ -1050,14 +1054,30 @@ html[data-theme="dark"] .cocoder-term-panel {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 6px 8px 6px 6px;
+  padding: 8px 8px 8px 6px;
   overflow-y: auto;
   overflow-x: hidden;
   scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
 }
-/* 新建终端：虚线边框加号。列表内是末尾 item；单终端（列表隐藏）加 --float
-   浮在面板右下角（VS Code 风格）。float 的 absolute 定位基准是
-   .cocoder-term-panel（relative），贴角处在 __main 圆角裁剪内，inset 足够大不会被切 */
+/* hover 时浮现滚动条、点击后无 :focus-within 所以离开即消失 */
+.cocoder-term-panel__list-scroll:hover {
+  scrollbar-color: var(--color-text-tertiary, #a3a3a3) transparent;
+}
+.cocoder-term-panel__list-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+.cocoder-term-panel__list-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.cocoder-term-panel__list-scroll::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 3px;
+}
+.cocoder-term-panel__list-scroll:hover::-webkit-scrollbar-thumb {
+  background: var(--color-text-tertiary, #a3a3a3);
+}
+/* 新建终端：列表末尾的虚线边框加号，平时隐藏、hover 列表时浮现 */
 .cocoder-term-new {
   flex: 0 0 auto;
   display: flex;
@@ -1081,27 +1101,11 @@ html[data-theme="dark"] .cocoder-term-panel {
 .cocoder-term-panel__list:hover .cocoder-term-new {
   opacity: 1;
 }
-.cocoder-term-new--float {
-  position: absolute;
-  right: 10px;
-  bottom: 8px;
-  z-index: 6;
-  margin: 0;
-  width: 28px;
-  padding: 3px 0;
-  background: color-mix(in srgb, var(--color-bg, #ffffff) 82%, transparent);
-  backdrop-filter: blur(3px);
-  opacity: 0.55;
-  transition: border-color 0.15s, color 0.15s, opacity 0.15s;
-}
-.cocoder-term-new--float:hover {
-  opacity: 1;
-}
 .cocoder-term-item {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  border-radius: 5px;
+  border-radius: 6px;
   color: var(--color-text-subtle, #737373);
 }
 .cocoder-term-item:hover {
@@ -1116,11 +1120,13 @@ html[data-theme="dark"] .cocoder-term-panel {
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 2px;
   padding: 4px 2px 4px 7px;
   border: none;
   background: transparent;
   color: inherit;
+  /* button(UA 字体)与编辑态 div(继承字体)需同字体，否则 label↔input 切换文字宽度会变 */
+  font-family: inherit;
   font-size: 12px;
   line-height: 1.3;
   cursor: pointer;
@@ -1131,10 +1137,46 @@ html[data-theme="dark"] .cocoder-term-panel {
   flex: 0 0 auto;
 }
 .cocoder-term-item__label {
-  flex: 1 1 auto;
-  min-width: 0;
+  /* 不 grow：label 撑满会把 device 顶到行尾，device 需紧跟名称 */
+  flex: 0 1 auto;
+  /* 名称可重命名后不再恒短：改固定下限防长名把 device/close 挤出行，超出省略号 */
+  min-width: 40px;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cocoder-term-item__device {
+  /* 空间不够时 device 优先于 label 收缩（shrink 因子更大），可缩到 0 */
+  flex: 0 4 auto;
+  min-width: 0;
+  color: var(--color-text-tertiary, #a3a3a3);
+  font-size: 10px;
+  max-width: 80px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cocoder-term-item__main--editing {
+  cursor: default;
+}
+.cocoder-term-item__label--editing {
+  /* 原地编辑零抖动：label 自身转 contenteditable——同一元素同一行盒，两态像素逐位一致由构造保证。
+     （旧 mirror+叠加 input 法有不可修的 1 设备像素下移：input 内部编辑器对 15.6px 分数基线的取整
+     与普通 inline 文本不同；无头截屏逐像素比对确认 contenteditable 方案 diff 为 0。） */
+  white-space: pre; /* 保留输入中的连续/尾随空格 */
+  text-overflow: clip; /* 编辑中不出省略号；超出部分随光标滚动 */
+  min-height: 1lh; /* 内容删空时保住行盒，行高不塌 */
+  /* 尾部 2px 给光标防贴边被裁：padding 画进盒内、负 margin 抵消布局宽度，后面的 device 不动 */
+  padding-right: 2px;
+  margin-right: -2px;
+  border-radius: 2px;
+  /* 描边画在布局外（outline 不占尺寸），offset+线宽=2px 恰好落进 __main 的 gap/padding */
+  outline: 1px solid color-mix(in srgb, var(--color-text, #111) 32%, transparent);
+  outline-offset: 1px;
+  cursor: text;
+}
+.cocoder-term-item__label--editing:focus {
+  outline-color: color-mix(in srgb, var(--color-text, #111) 55%, transparent);
 }
 .cocoder-term-item__close {
   flex: 0 0 auto;
@@ -1181,9 +1223,6 @@ html[data-theme="dark"] .cocoder-term-new:hover {
   border-color: color-mix(in srgb, #ffffff 36%, transparent);
   background: color-mix(in srgb, #ffffff 6%, transparent);
 }
-html[data-theme="dark"] .cocoder-term-new--float {
-  background: color-mix(in srgb, #161616 82%, transparent);
-}
 html[data-theme="dark"] .cocoder-term-item:hover {
   background: color-mix(in srgb, #ffffff 7%, transparent);
 }
@@ -1193,8 +1232,11 @@ html[data-theme="dark"] .cocoder-term-item--active {
 html[data-theme="dark"] .cocoder-term-item__close:hover {
   background: color-mix(in srgb, #ffffff 13%, transparent);
 }
-html[data-theme="dark"] .cocoder-term-panel-resizer::before {
-  background: color-mix(in srgb, #ffffff 35%, transparent);
+html[data-theme="dark"] .cocoder-term-item__label--editing {
+  outline-color: color-mix(in srgb, #ffffff 28%, transparent);
+}
+html[data-theme="dark"] .cocoder-term-item__label--editing:focus {
+  outline-color: color-mix(in srgb, #ffffff 45%, transparent);
 }
 
 /* 终端宿主：占满面板 body；隐藏（非激活终端 tab）时保持挂载只切 display */

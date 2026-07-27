@@ -46,6 +46,8 @@ import {
   isTerminalKey,
   parseTerminalKey,
   terminalKeyFor,
+  terminalKeyWithName,
+  splitTerminalKeysAndNames,
   newTerminalId,
   killTerminalClient,
 } from "../lib/cocoderTerminal.js";
@@ -1378,6 +1380,9 @@ function ChatConversationPanel({
    *  持久化时并入 open_files（term: 前缀区分、服务端 schema 不变），hydrate 时拆回——重开会话终端 tab 恢复即 reattach。 */
   const [cocoderTermKeys, setCocoderTermKeys] = useState([]);
   const [cocoderActiveTermKey, setCocoderActiveTermKey] = useState(null);
+  /** 终端显示名：裸 term key → 名字（创建时自动编号「终端 N」，列表里双击可改）。持久化时编码进
+   *  落库 key（term:...||name，服务端桶白名单不认新字段，借 open_files 字符串通道），hydrate 拆回。 */
+  const [cocoderTermNames, setCocoderTermNames] = useState({});
   /** 预览 tab（VS Code 风格）：树中单击以临时方式打开的 tab 的 key（null=无），标签斜体。同一时刻至多一个，
    *  再单击别的文件原位替换；双击 tab 标题 / 编辑内容 / 双击树节点（不带 preview 再开）→ 转常驻（置 null）。 */
   const [cocoderPreviewFileKey, setCocoderPreviewFileKey] = useState(null);
@@ -1405,6 +1410,7 @@ function ChatConversationPanel({
   const cocoderActiveFileKeyRef = useRef(cocoderActiveFileKey);
   const cocoderTermKeysRef = useRef(cocoderTermKeys);
   const cocoderActiveTermKeyRef = useRef(cocoderActiveTermKey);
+  const cocoderTermNamesRef = useRef(cocoderTermNames);
   const cocoderPreviewFileKeyRef = useRef(cocoderPreviewFileKey);
   const cocoderSafeModeRef = useRef(cocoderSafeMode);
   const cocoderExpandedKeysRef = useRef(cocoderExpandedKeys);
@@ -1413,6 +1419,7 @@ function ChatConversationPanel({
   cocoderActiveFileKeyRef.current = cocoderActiveFileKey;
   cocoderTermKeysRef.current = cocoderTermKeys;
   cocoderActiveTermKeyRef.current = cocoderActiveTermKey;
+  cocoderTermNamesRef.current = cocoderTermNames;
   cocoderPreviewFileKeyRef.current = cocoderPreviewFileKey;
   cocoderSafeModeRef.current = cocoderSafeMode;
   cocoderExpandedKeysRef.current = cocoderExpandedKeys;
@@ -1446,7 +1453,11 @@ function ChatConversationPanel({
           active_project_id: active,
           // 终端面板的 term key 追加进 open_files 一起落库（term: 前缀区分、服务端 schema 不变），
           // hydrate 侧按前缀拆回文件 tab / 终端面板两份 state。active/preview 只在真文件里取。
-          open_files: [...files, ...cocoderTermKeysRef.current],
+          // 终端显示名编码进落库 key（term:...||name），内存 key 保持裸格式。
+          open_files: [
+            ...files,
+            ...cocoderTermKeysRef.current.map((k) => terminalKeyWithName(k, cocoderTermNamesRef.current[k])),
+          ],
           active_file: activeFile,
           preview_file: pv && files.includes(pv) ? pv : null,
           safe_mode: cocoderSafeModeRef.current,
@@ -1504,7 +1515,8 @@ function ChatConversationPanel({
         }),
     [cocoderOpenFileKeys],
   );
-  /** 终端面板 tab 数据（供 CocoderPane 底部面板渲染）：{ key, deviceId, termId, name }，名称按顺序编号（终端 / 终端 2 / …）。 */
+  /** 终端面板 tab 数据（供 CocoderPane 底部面板渲染）：{ key, deviceId, termId, name }。
+   *  名称优先取 cocoderTermNames（创建时分配 / 用户改名，随 key 持久化）；旧数据无名字时按位置编号兜底。 */
   const cocoderTerminals = useMemo(
     () =>
       cocoderTermKeys.map((k, i) => {
@@ -1513,10 +1525,10 @@ function ChatConversationPanel({
           key: k,
           deviceId: t?.deviceId || "",
           termId: t?.termId || "",
-          name: i > 0 ? `终端 ${i + 1}` : "终端",
+          name: cocoderTermNames[k] || (i > 0 ? `终端 ${i + 1}` : "终端"),
         };
       }),
-    [cocoderTermKeys],
+    [cocoderTermKeys, cocoderTermNames],
   );
   const cocoderDeviceLabels = useMemo(() => {
     const m = {};
@@ -2103,12 +2115,16 @@ function ChatConversationPanel({
       // cocoder 已打开文件 tab + 终端面板恢复（仅当仍有 root 时）：open_files 按 term: 前缀拆两份。
       const ccAll = ccIds.length ? norm(layout.cocoder?.open_files) : [];
       const ccFiles = ccAll.filter((k) => !isTerminalKey(k));
-      const ccTerms = ccAll.filter(isTerminalKey);
+      // 落库 term key 可能带 ||name 后缀：拆回裸 key 列表 + 名字表。
+      const ccSplit = splitTerminalKeysAndNames(ccAll.filter(isTerminalKey));
+      const ccTerms = ccSplit.keys;
       setCocoderOpenFileKeys(ccFiles);
       setCocoderActiveFileKey(ccFiles.length ? pickActive(layout.cocoder?.active_file, ccFiles) : null);
       // 终端面板：激活项不落库，恢复后默认第一个。同步写 ref，供紧随其后的 persist 读新值。
       setCocoderTermKeys(ccTerms);
       cocoderTermKeysRef.current = ccTerms;
+      setCocoderTermNames(ccSplit.names);
+      cocoderTermNamesRef.current = ccSplit.names;
       setCocoderActiveTermKey(ccTerms[0] || null);
       cocoderActiveTermKeyRef.current = ccTerms[0] || null;
       // 预览 tab 恢复（须仍在 open_files 里，否则视为无预览）。同步写 ref，供紧随其后的 persist 读新值。
@@ -2215,6 +2231,8 @@ function ChatConversationPanel({
           setCocoderActiveFileKey(null);
           setCocoderTermKeys([]);
           cocoderTermKeysRef.current = [];
+          setCocoderTermNames({});
+          cocoderTermNamesRef.current = {};
           setCocoderActiveTermKey(null);
           cocoderActiveTermKeyRef.current = null;
           setCocoderPreviewFileKey(null);
@@ -2236,12 +2254,16 @@ function ChatConversationPanel({
         const fRaw = Array.isArray(layout.open_files) ? layout.open_files : [];
         const all = [...new Set(fRaw.map((x) => String(x || "").trim()).filter(Boolean))];
         const files = all.filter((k) => !isTerminalKey(k));
-        const terms = all.filter(isTerminalKey);
+        // 落库 term key 可能带 ||name 后缀：拆回裸 key 列表 + 名字表。
+        const termSplit = splitTerminalKeysAndNames(all.filter(isTerminalKey));
+        const terms = termSplit.keys;
         const afRaw = String(layout.active_file || "").trim();
         setCocoderOpenFileKeys(files);
         setCocoderActiveFileKey(files.length ? (afRaw && files.includes(afRaw) ? afRaw : files[0]) : null);
         setCocoderTermKeys(terms);
         cocoderTermKeysRef.current = terms;
+        setCocoderTermNames(termSplit.names);
+        cocoderTermNamesRef.current = termSplit.names;
         setCocoderActiveTermKey(terms[0] || null);
         cocoderActiveTermKeyRef.current = terms[0] || null;
         // 预览 tab（须仍在 open_files 里）。同步写 ref，供后续 persist 读到新值。
@@ -2861,6 +2883,8 @@ function ChatConversationPanel({
     // 终端面板一并清空（不 kill：与关窗同语义，只 detach，shell 由执行端 TTL 兜底）。
     setCocoderTermKeys([]);
     cocoderTermKeysRef.current = [];
+    setCocoderTermNames({});
+    cocoderTermNamesRef.current = {};
     setCocoderActiveTermKey(null);
     cocoderActiveTermKeyRef.current = null;
     setCocoderPreviewFileKey(null);
@@ -3061,10 +3085,21 @@ function ChatConversationPanel({
     const initialCwd = String(cwd || "").trim();
     if (initialCwd) cocoderTermCwdRef.current[termId] = initialCwd;
     const key = terminalKeyFor(dev, termId);
+    // 自动命名「终端 N」：N = 现存终端有效名（含旧无名 tab 的位置兜底名）里最大编号 + 1。
+    // 不用纯 ref 计数：刷新后 ref 归零会撞名；从现存名推导天然接续且跳过用户自定义名。
+    let maxN = 0;
+    cocoderTermKeysRef.current.forEach((k2, i) => {
+      const nm = cocoderTermNamesRef.current[k2] || (i > 0 ? `终端 ${i + 1}` : "终端");
+      const m = /^终端(?:\s*(\d+))?$/.exec(nm);
+      if (m) maxN = Math.max(maxN, m[1] ? parseInt(m[1], 10) : 1);
+    });
+    const nextNames = { ...cocoderTermNamesRef.current, [key]: `终端 ${maxN + 1}` };
     const list = [...cocoderTermKeysRef.current, key];
-    // 同步写 ref：persistCocoderLayout 内部读 term keys ref，等渲染刷新会拿旧值。
+    // 同步写 ref：persistCocoderLayout 内部读 term keys/names ref，等渲染刷新会拿旧值。
     cocoderTermKeysRef.current = list;
     setCocoderTermKeys(list);
+    cocoderTermNamesRef.current = nextNames;
+    setCocoderTermNames(nextNames);
     cocoderActiveTermKeyRef.current = key;
     setCocoderActiveTermKey(key);
     persistCocoderLayout(
@@ -3083,6 +3118,26 @@ function ChatConversationPanel({
     setCocoderActiveTermKey(k);
   }, []);
 
+  /** 终端列表里双击名称改名：更新名字表 + 落库（名字编码进 term key 持久化）。空名 = 取消不生效。 */
+  const renameCocoderTerminal = useCallback(
+    (key, rawName) => {
+      const k = String(key || "").trim();
+      if (!k || !cocoderTermKeysRef.current.includes(k)) return;
+      const name = String(rawName || "").trim().slice(0, 64);
+      if (!name || cocoderTermNamesRef.current[k] === name) return;
+      const nextNames = { ...cocoderTermNamesRef.current, [k]: name };
+      cocoderTermNamesRef.current = nextNames;
+      setCocoderTermNames(nextNames);
+      persistCocoderLayout(
+        cocoderOpenProjectIdsRef.current,
+        cocoderActiveProjectIdRef.current,
+        cocoderOpenFileKeysRef.current,
+        cocoderActiveFileKeyRef.current,
+      );
+    },
+    [persistCocoderLayout],
+  );
+
   /** 关闭一个终端 tab = 明确销毁执行端 shell（先 term_kill 再摘 tab）；与切走/关窗只 detach 区分。
    *  关的是激活项 → 切相邻（优先后一个）。 */
   const closeCocoderTerminal = useCallback(
@@ -3095,6 +3150,11 @@ function ChatConversationPanel({
       const list = prev.filter((x) => x !== k);
       cocoderTermKeysRef.current = list;
       setCocoderTermKeys(list);
+      if (k in cocoderTermNamesRef.current) {
+        const { [k]: _dropped, ...restNames } = cocoderTermNamesRef.current;
+        cocoderTermNamesRef.current = restNames;
+        setCocoderTermNames(restNames);
+      }
       if (cocoderActiveTermKeyRef.current === k) {
         const na = list[idx] || list[idx - 1] || list[0] || null;
         cocoderActiveTermKeyRef.current = na;
@@ -6379,6 +6439,7 @@ function ChatConversationPanel({
             activeTermKey={cocoderActiveTermKey}
             onSelectTerminal={selectCocoderTerminal}
             onCloseTerminal={closeCocoderTerminal}
+            onRenameTerminal={renameCocoderTerminal}
             terminalCwds={cocoderTermCwdRef.current}
             expandedKeys={cocoderExpandedKeys}
             onExpandedChange={handleCocoderExpandedChange}

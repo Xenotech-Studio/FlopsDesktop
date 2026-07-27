@@ -92,6 +92,7 @@ export const LS_KEYS = {
   cowriterFlowbasePaneWidth: "layout.cowriter.flowbasePaneWidth",
   cowriterChatContentMaxWidth: "layout.cowriter.chatContentMaxWidth",
   cowriterExternalTreeWidth: "layout.cowriter.externalTreeWidth",
+  cocoderTermPanelHeight: "layout.cocoder.termPanelHeight",
   conversationLayoutMap: "layout.conversationLayoutMap",
   // editor.*
   cowriterChromeTextPreset: "editor.cowriterChromeTextPreset",
