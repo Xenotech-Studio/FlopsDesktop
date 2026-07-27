@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.20",
+    "date": "2026-07-28",
+    "changes": [
+      "Cocoder 全局搜索 tree_grep 引擎：新增 local_search_files（capability executor.files.search），目录树全文检索供全局搜索 UI 与 LLM 工具共用"
+    ]
+  },
+  {
     "version": "0.1.19",
     "date": "2026-07-27",
     "changes": [
