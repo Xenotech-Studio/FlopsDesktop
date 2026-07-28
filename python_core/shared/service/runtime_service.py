@@ -78,6 +78,30 @@ _search_cancel_lock = threading.Lock()
 _search_cancel_events: Dict[str, threading.Event] = {}
 _search_cancel_pending: Dict[str, None] = {}  # 插入序 dict 当有界 FIFO 用
 _SEARCH_CANCEL_PENDING_MAX = 64
+
+# local_search_files 的默认排除目录（按目录名精确剪枝，任意层级生效）。
+# tree_grep 引擎本身不带排除规则；调用方不传 exclude_dirs 时用这份默认。
+# 只收「几乎不可能是手写源码」的依赖/产物/缓存目录；bin、lib、deps 这类
+# 常放真实源码的名字刻意不收，宁可慢也不能漏检。
+DEFAULT_SEARCH_EXCLUDE_DIRS: Set[str] = {
+    # 版本控制
+    ".git", ".hg", ".svn",
+    # JS / 前端依赖与框架产物
+    "node_modules", "bower_components", ".next", ".nuxt", ".output",
+    ".svelte-kit", ".astro", ".docusaurus", ".angular", ".expo",
+    ".turbo", ".parcel-cache", ".yarn", ".npm", ".pnpm-store", ".nyc_output",
+    # Python 虚拟环境 / 缓存
+    "__pycache__", ".venv", "venv", "env", "site-packages",
+    ".tox", ".nox", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+    ".eggs", ".ipynb_checkpoints", "htmlcov",
+    # 通用构建产物（release/debug 兼 Rust target 子目录与 MSVC/CMake 输出）
+    "dist", "build", "out", "target", "release", "debug", "obj",
+    "_build", "zig-cache", "zig-out", "cmake-build-debug", "cmake-build-release",
+    # vendoring / 移动端 / JVM
+    "vendor", "Pods", "Carthage", "DerivedData", ".build", ".gradle", ".dart_tool",
+    # 其他缓存 / 基础设施
+    ".cache", "coverage", ".terraform", ".serverless", ".vercel", ".stack-work", "logs",
+}
 _SKILL_ZIP_MAX_BYTES = 50 * 1024 * 1024
 
 # local_read_file 命中这些扩展名时走视觉路径(上传 COS + 注入 isMeta user),不再当文本读。
@@ -2957,6 +2981,8 @@ class RuntimeService:
     ) -> Dict[str, Any]:
         """local_search_files：目录树全文检索，引擎与上限见 executor/tree_grep.py。
 
+        payload.exclude_dirs（可选 list[str]）：排除目录名列表；缺省用
+        DEFAULT_SEARCH_EXCLUDE_DIRS，显式传值（含空列表 = 全不排除）按传入的算。
         task_id 用于取消传播：注册 stop_event 到 _search_cancel_events，
         cancel_tool 到达时 cancel_search 置位，tree_grep 在检查点收束。
         """
@@ -2983,6 +3009,13 @@ class RuntimeService:
         except (TypeError, ValueError):
             max_results = tree_grep.MAX_RESULTS_CAP
 
+        # 排除目录：调用者显式传列表（含空列表）就按传入的算，缺省/非法类型用默认。
+        raw_exclude = payload.get("exclude_dirs")
+        if isinstance(raw_exclude, list):
+            exclude_dirs = {str(d).strip() for d in raw_exclude if str(d).strip()}
+        else:
+            exclude_dirs = DEFAULT_SEARCH_EXCLUDE_DIRS
+
         tid = str(task_id or "").strip()
         stop_event = threading.Event()
         if tid:
@@ -2999,6 +3032,7 @@ class RuntimeService:
                 is_regex=_coerce_bool(payload.get("is_regex")),
                 case_sensitive=_coerce_bool(payload.get("case_sensitive")),
                 max_results=max_results,
+                exclude_dirs=exclude_dirs,
                 stop_event=stop_event,
             )
         finally:

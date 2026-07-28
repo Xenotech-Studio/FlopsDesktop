@@ -1,9 +1,11 @@
 """目录树全文检索引擎（Cocoder 全局搜索 / local_search_files 共用）。
 
 纯 Python、零系统依赖：os.walk 递归 + 字面量 str.find / re 行匹配。
-两个消费方共用同一套排除规则与结果结构，各自只做序列化：
+两个消费方共用同一套结果结构，各自只做序列化：
   - runtime_service.search_workspace_files → local_search_files 工具（LLM agent）
   - server /api/cocoder/search_files → Cocoder 全局搜索 UI
+排除目录不在引擎里硬编码：exclude_dirs 由调用者传入（None = 不排除任何目录），
+默认列表见 runtime_service.DEFAULT_SEARCH_EXCLUDE_DIRS。
 
 设计约束（与产品确认过，改动前先想清楚）：
   - 三重硬上限：max_results（200）、单文件 1.5MB、总超时 10s；truncated 必须返回
@@ -20,7 +22,7 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Generator, List, Optional
+from typing import Any, Callable, Dict, Generator, List, Optional, Set
 
 MAX_RESULTS_CAP = 200
 DEFAULT_MAX_FILE_BYTES = 1_572_864  # 1.5MB
@@ -28,31 +30,6 @@ DEFAULT_TIMEOUT_SECONDS = 10.0
 MAX_LINE_MATCH_CHARS = 10_000  # 匹配前的单行截断
 MAX_LINE_OUTPUT_CHARS = 400  # 返回给消费方的单行展示截断
 MAX_MATCHES_PER_FILE = 100  # 单文件命中上限，防一个 lock 文件吃光全局预算
-
-# 硬编码默认排除目录（按目录名精确剪枝，任意层级生效）。
-# 只收「几乎不可能是手写源码」的依赖/产物/缓存目录；bin、lib、deps 这类
-# 常放真实源码的名字刻意不收，宁可慢也不能漏检。
-EXCLUDED_DIR_NAMES = frozenset(
-    {
-        # 版本控制
-        ".git", ".hg", ".svn",
-        # JS / 前端依赖与框架产物
-        "node_modules", "bower_components", ".next", ".nuxt", ".output",
-        ".svelte-kit", ".astro", ".docusaurus", ".angular", ".expo",
-        ".turbo", ".parcel-cache", ".yarn", ".npm", ".pnpm-store", ".nyc_output",
-        # Python 虚拟环境 / 缓存
-        "__pycache__", ".venv", "venv", "env", "site-packages",
-        ".tox", ".nox", ".mypy_cache", ".pytest_cache", ".ruff_cache",
-        ".eggs", ".ipynb_checkpoints", "htmlcov",
-        # 通用构建产物（release/debug 兼 Rust target 子目录与 MSVC/CMake 输出）
-        "dist", "build", "out", "target", "release", "debug", "obj",
-        "_build", "zig-cache", "zig-out", "cmake-build-debug", "cmake-build-release",
-        # vendoring / 移动端 / JVM
-        "vendor", "Pods", "Carthage", "DerivedData", ".build", ".gradle", ".dart_tool",
-        # 其他缓存 / 基础设施
-        ".cache", "coverage", ".terraform", ".serverless", ".vercel", ".stack-work",
-    }
-)
 
 # 文本扩展名白名单（小写、不含点）。不在名单且文件名也不认识的一律跳过。
 TEXT_FILE_EXTENSIONS = frozenset(
@@ -176,6 +153,7 @@ def iter_grep(
     case_sensitive: bool = False,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     max_matches_per_file: int = MAX_MATCHES_PER_FILE,
+    exclude_dirs: Optional[Set[str]] = None,
     deadline: Optional[float] = None,
     stats: Optional[GrepStats] = None,
     stop_event: Optional[threading.Event] = None,
@@ -183,6 +161,7 @@ def iter_grep(
     """逐文件 yield {"path", "matches":[{"line","col","text"}], "matches_truncated"?}。
 
     生成器只在有命中的文件上 yield；消费方收集够了直接停（close）即可。
+    exclude_dirs 按目录名精确剪枝（任意层级生效）；None = 不排除任何目录。
     deadline 为 time.monotonic() 绝对值；超时置 stats.stop_reason 后静默收束。
     stop_event 供外部（cancel_tool 传播）中途取消：置位后在下一检查点收束，
     stop_reason="cancelled"——僵尸搜索线程跑满 10s 抢 GIL 会拖垮后续搜索。
@@ -200,6 +179,7 @@ def iter_grep(
     else:
         prefilter_needle = query if case_sensitive else query.lower()
     stats = stats if stats is not None else GrepStats()
+    excluded = exclude_dirs if exclude_dirs is not None else frozenset()
 
     def _stopped() -> bool:
         if stop_event is not None and stop_event.is_set():
@@ -213,7 +193,7 @@ def iter_grep(
     for root, dirs, files in os.walk(base_path, topdown=True):
         if _stopped():
             return
-        dirs[:] = sorted(d for d in dirs if d not in EXCLUDED_DIR_NAMES)
+        dirs[:] = sorted(d for d in dirs if d not in excluded)
         files.sort()
         for name in files:
             if _stopped():
@@ -271,9 +251,12 @@ def grep_tree(
     max_results: int = MAX_RESULTS_CAP,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    exclude_dirs: Optional[Set[str]] = None,
     stop_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     """一次性收集版：跑到 max_results / 超时 / 取消 / 走完为止，返回统一结果结构。
+
+    exclude_dirs 透传 iter_grep（None = 不排除任何目录，调用者自带默认列表）。
 
     返回（两个消费方都直接用这一坨，别各自再造字段）：
       {"ok": True, "base_path", "query", "is_regex", "case_sensitive",
@@ -300,6 +283,7 @@ def grep_tree(
         is_regex=is_regex,
         case_sensitive=case_sensitive,
         max_file_bytes=max_file_bytes,
+        exclude_dirs=exclude_dirs,
         deadline=deadline,
         stats=stats,
         stop_event=stop_event,

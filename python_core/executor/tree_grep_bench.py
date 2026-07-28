@@ -17,13 +17,21 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from tree_grep import _regex_required_prefix, grep_tree  # noqa: E402
 
+# 引擎不再内置排除规则（exclude_dirs 由调用者传入，生产默认见
+# runtime_service.DEFAULT_SEARCH_EXCLUDE_DIRS——standalone 不便 import，这里放一份
+# 代表性子集）。bench 必须带排除跑，否则全仓库扫进 node_modules，基线失真。
+BENCH_EXCLUDE_DIRS = {
+    ".git", "node_modules", "__pycache__", ".venv", "venv",
+    "dist", "build", "out", "target", "release", "debug", ".cache", "logs",
+}
+
 
 def bench(label: str, base: Path, query: str, *, is_regex: bool = False, runs: int = 3) -> None:
     best = None
     result = None
     for _ in range(runs):
         t0 = time.perf_counter()
-        result = grep_tree(base, query, is_regex=is_regex)
+        result = grep_tree(base, query, is_regex=is_regex, exclude_dirs=BENCH_EXCLUDE_DIRS)
         dt = (time.perf_counter() - t0) * 1000
         best = dt if best is None else min(best, dt)
     assert result is not None

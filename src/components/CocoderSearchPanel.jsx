@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Search, X, Loader2, CaseSensitive, Regex, AlertTriangle, ChevronDown, ChevronRight, MonitorUp } from "lucide-react";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { cocoderSearchFiles, cocoderListDevices, cocoderListDirsBatch, pathDirname } from "../lib/cocoderFs.js";
+import { getRootSearchExcludeDirs } from "../lib/cocoderRootMeta.js";
 import { CocoderFileIcon } from "../lib/cocoderFileIcon.js";
 
 /**
@@ -259,6 +260,8 @@ export default function CocoderSearchPanel({
               isRegex,
               caseSensitive,
               maxResults: CONTENT_MAX_RESULTS,
+              // 每次搜索现读根级配置（非 effect dep）：编辑排除目录后下一次搜索即生效
+              excludeDirs: getRootSearchExcludeDirs(root.id),
               signal: ctrl.signal,
             });
             return { root, ok: true, ...r };

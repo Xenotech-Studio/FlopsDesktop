@@ -42,6 +42,7 @@ import CocoderFileTree from "./CocoderFileTree.jsx";
 import CocoderAddRootModal from "./CocoderAddRootModal.jsx";
 import MessageDetailsModal from "./MessageDetailsModal.jsx";
 import { rootFromId, rootIdFor, parseRootId, pathBasename, cocoderListDevices } from "../lib/cocoderFs.js";
+import { initRootSearchExcludeDirs } from "../lib/cocoderRootMeta.js";
 import {
   isTerminalKey,
   parseTerminalKey,
@@ -1539,6 +1540,8 @@ function ChatConversationPanel({
     (deviceId, path, workspaceRoot) => {
       const id = rootIdFor(deviceId, path);
       if (!deviceId || !path || !id.includes(":")) return;
+      // 根级搜索排除目录：新根落默认列表（同根重新添加时保留用户改过的配置，init 不覆盖）
+      initRootSearchExcludeDirs(id);
       const wr = String(workspaceRoot || "").trim();
       if (wr) setCocoderDeviceWorkspaceRoots((m) => (m[deviceId] === wr ? m : { ...m, [deviceId]: wr }));
       setCocoderOpenProjectIds((prev) => {
