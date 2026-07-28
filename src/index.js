@@ -893,6 +893,10 @@ function App() {
           id: c.id,
           title: c.title || "新对话",
           updated_at: c.updated_at,
+          // 侧栏「项目/文件夹」分组用：归属字段随列表透传（null = 未归属）。
+          // Core 列表已在 Python 侧解密 title，侧栏项目分组直接用这份数据，不再直连网关拉取。
+          flowtask_project_id: c.flowtask_project_id ?? null,
+          flowtask_folder_id: c.flowtask_folder_id ?? null,
         })),
       );
       /**

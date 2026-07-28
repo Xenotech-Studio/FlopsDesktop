@@ -6,12 +6,14 @@
  *   - 上方：搜对话的搜索框；
  *   - 下方内容区：
  *       · 有搜索词 → 跨全部对话的扁平筛选结果（来自 historyList）；
- *       · 无搜索词 → 「项目」分组（可展开/折叠，展开后懒加载该项目下对话）+「近期对话」。
+ *       · 无搜索词 → 「项目」分组（展开后按文件夹二级分组，对齐 Web buildSidebarRows）+「近期对话」。
  *
- * 数据直连远端 Flops 网关（与 ProjectsTab / flowtaskCoreInit 同构）：
- *   - 项目列表   GET /api/flowtask/projects
- *   - 项目内对话 GET /api/conversations?flowtask_project_id=xxx
- *   - 近期对话   由父级 historyList 透传（coreApi.listConversations 结果）
+ * 数据来源：
+ *   - 对话（项目内 + 近期）全部来自父级 historyList（coreApi.listConversations 经 Core IPC，
+ *     title 已在 Python 侧解密，且每条带 flowtask_project_id / flowtask_folder_id 归属字段），
+ *     项目分组/文件夹分组均为客户端切分，不再按项目直连网关拉列表；
+ *   - 项目列表   GET /api/flowtask/projects（直连网关，flowtask 层无 Core 路由）
+ *   - 文件夹名   GET /api/flowtask/projects/{pid}/folders（项目首次展开时懒加载，仅含名称等明文 meta）
  *
  * 关/开：父级用 historyDropdownOpen 控制；rootRef 透传到根节点，供 index.js 的
  * document mousedown 监听做「点外部收起」。顶栏按钮自带 onMouseDown stopPropagation 规避竞态。
@@ -20,12 +22,15 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronRight, FileText, Folder, MessageSquare, Pencil, Search, Trash2, X } from 'lucide-react';
 import { buildAuthHeaders, setFlowtaskSession } from '../flowtaskCoreInit.js';
-import { decryptConvListTitles } from '../lib/convTitleDecrypt.js';
+import { lsGetJSON, lsSetJSON, LS_KEYS } from '../lib/localSettings.js';
 import DeleteConversationModal from './DeleteConversationModal.jsx';
 import './conversation-sidebar.css';
 
 const serverBaseOf = (session) =>
     String(session?.server_base_url || '').trim().replace(/\/$/, '');
+
+/** flowtask 归属 id 归一化：非空 trim 字符串 → 值本身，其它 → null */
+const normAssignId = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
 
 const formatTime = (ts) => {
     if (!ts) return '';
@@ -65,21 +70,27 @@ function highlightTitle(title, query) {
 /** 单条对话行（在搜索结果 / 近期 / 项目展开列表之间复用）
  *  三态：active（当前打开）/ opened（已打开非当前，标题旁小圆点）/ 默认。
  *  右侧 hover 才出现的「重命名 / 删除」操作按钮。 */
-const ConvRow = memo(function ConvRow({ conv, active, opened, indented, highlighted, query, onOpen, onRename, onDelete }) {
+const ConvRow = memo(function ConvRow({ conv, active, opened, indented, indented2, highlighted, query, onOpen, onRename, onDelete, onDragStart, onDragEnd }) {
     const id = String(conv.id);
     const title = conv.title || '新对话';
     return (
         <div
             className={`conv-sidebar-item${active ? ' is-active' : ''}${
                 opened && !active ? ' is-opened' : ''
-            }${indented ? ' is-indented' : ''}`}
+            }${indented ? ' is-indented' : ''}${indented2 ? ' is-indented2' : ''}`}
             data-kb-highlight={highlighted ? '' : undefined}
+            draggable={onDragStart ? true : undefined}
+            onDragStart={onDragStart ? (e) => onDragStart(e, id) : undefined}
+            onDragEnd={onDragEnd || undefined}
         >
             <button
                 type="button"
                 className="conv-sidebar-item-main"
                 onClick={() => onOpen(id, { title, updated_at: conv.updated_at || '' })}
                 title={title}
+                /* button 原生吃掉 mousedown，不会替父 div 发起拖拽——自己也标 draggable，
+                   dragstart 冒泡到外层 div 的 onDragStart（无拖动位移时 click 照常触发） */
+                draggable={onDragStart ? true : undefined}
             >
                 <MessageSquare size={15} strokeWidth={2} aria-hidden className="conv-sidebar-item-icon" />
                 <span className="conv-sidebar-item-title">
@@ -148,12 +159,24 @@ function ConversationSidebar({
     const [projectsError, setProjectsError] = useState(null);
     /** 已展开的项目 id 集合 */
     const [expandedIds, setExpandedIds] = useState(() => new Set());
-    /** 懒加载缓存：{ [pid]: { loading, error, conversations } } */
-    const [convByProject, setConvByProject] = useState({});
+    /** 文件夹名懒加载缓存：{ [pid]: { loading, folders } }（项目首次展开时拉一次） */
+    const [foldersByProject, setFoldersByProject] = useState({});
+    /** 已展开的文件夹 id 集合（跨重启持久化，对齐 Web expandedFolderIds） */
+    const [expandedFolderIds, setExpandedFolderIds] = useState(() => {
+        const saved = lsGetJSON(LS_KEYS.convSidebarExpandedFolders, []);
+        return new Set(Array.isArray(saved) ? saved.map(String) : []);
+    });
     /** 「近期对话」无限滚动：默认只渲染前 30 条，滚到底再 +30 */
     const [displayCount, setDisplayCount] = useState(30);
     /** 待删除对话（null = 弹窗关闭），确认后调 onDeleteConversation 再清空 */
     const [deleteTarget, setDeleteTarget] = useState(null);
+    /** 拖拽中的对话 id（dragover 阶段 dataTransfer 读不到，ref 兜底，对齐 Web dragSourceConvIdRef） */
+    const dragConvIdRef = useRef(null);
+    /** 当前悬停的 drop target（仅视觉高亮）：`folder:{fid}` 或 'recent'（对齐 Web dropTarget key） */
+    const [dropTarget, setDropTarget] = useState(null);
+    /** 拖拽落夹后的乐观归属覆盖：{ [cid]: { pid, fid } }，叠在 historyList 上分组；
+     *  historyList 刷新后与服务端值一致的条目自动清掉（见 reconcile effect），失败即回滚。 */
+    const [placementOverrides, setPlacementOverrides] = useState({});
     /** 键盘导航高亮索引（-1 = 无；鼠标交互一律不触发，仅靠箭头键驱动） */
     const [highlightIndex, setHighlightIndex] = useState(-1);
     const hideTimerRef = useRef(null);
@@ -231,33 +254,24 @@ function ConversationSidebar({
         return () => window.removeEventListener("keydown", onKey);
     }, [open, projects, onSelectProject, onClose]);
 
-    const loadProjectConversations = useCallback(
+    const loadProjectFolders = useCallback(
         async (pid) => {
             if (!base || !pid) return;
-            setConvByProject((prev) => ({
+            setFoldersByProject((prev) => ({
                 ...prev,
-                [pid]: { ...(prev[pid] || {}), loading: true, error: null },
+                [pid]: { ...(prev[pid] || {}), loading: true },
             }));
             try {
                 const res = await fetch(
-                    `${base}/api/conversations?flowtask_project_id=${encodeURIComponent(pid)}`,
+                    `${base}/api/flowtask/projects/${encodeURIComponent(pid)}/folders`,
                     { headers: buildAuthHeaders() },
                 );
-                const data = res.ok ? await res.json() : [];
-                // 直连网关的列表不经 Core 解密，加密对话 title 是哨兵 [encrypted title]，本地解一遍
-                const list = decryptConvListTitles(Array.isArray(data) ? data : []);
-                list.sort(
-                    (a, b) => new Date(b.updated_at || 0).getTime() - new Date(a.updated_at || 0).getTime(),
-                );
-                setConvByProject((prev) => ({
-                    ...prev,
-                    [pid]: { loading: false, error: null, conversations: list },
-                }));
-            } catch (e) {
-                setConvByProject((prev) => ({
-                    ...prev,
-                    [pid]: { loading: false, error: e?.message || String(e), conversations: [] },
-                }));
+                const data = res.ok ? await res.json() : null;
+                const folders = Array.isArray(data?.folders) ? data.folders : [];
+                setFoldersByProject((prev) => ({ ...prev, [pid]: { loading: false, folders } }));
+            } catch {
+                // 拉不到文件夹名不致命：归入这些文件夹的对话兜底进「未分组」平铺，行不丢
+                setFoldersByProject((prev) => ({ ...prev, [pid]: { loading: false, folders: [] } }));
             }
         },
         [base],
@@ -271,14 +285,35 @@ function ConversationSidebar({
                     next.delete(pid);
                 } else {
                     next.add(pid);
-                    // 首次展开懒加载
-                    if (!convByProject[pid]) void loadProjectConversations(pid);
+                    // 首次展开懒加载文件夹名（对话本身来自 historyList，无需再拉）
+                    if (!foldersByProject[pid]) void loadProjectFolders(pid);
                 }
                 return next;
             });
         },
-        [convByProject, loadProjectConversations],
+        [foldersByProject, loadProjectFolders],
     );
+
+    const toggleFolder = useCallback((fid) => {
+        setExpandedFolderIds((prev) => {
+            const next = new Set(prev);
+            if (next.has(fid)) next.delete(fid);
+            else next.add(fid);
+            lsSetJSON(LS_KEYS.convSidebarExpandedFolders, [...next]);
+            return next;
+        });
+    }, []);
+
+    /** 拖拽落夹成功后自动展开目标文件夹（对齐 Web ensureFolderExpanded） */
+    const ensureFolderExpanded = useCallback((fid) => {
+        setExpandedFolderIds((prev) => {
+            if (prev.has(fid)) return prev;
+            const next = new Set(prev);
+            next.add(fid);
+            lsSetJSON(LS_KEYS.convSidebarExpandedFolders, [...next]);
+            return next;
+        });
+    }, []);
 
     const sortedProjects = useMemo(() => {
         const list = [...projects];
@@ -298,6 +333,188 @@ function ConversationSidebar({
         );
         return list;
     }, [historyList]);
+
+    /** sortedHistory 叠加拖拽乐观覆盖后的有效列表：分组一律以此为准，
+     *  服务端确认前 UI 就把对话画进目标文件夹。 */
+    const effectiveHistory = useMemo(() => {
+        if (Object.keys(placementOverrides).length === 0) return sortedHistory;
+        return sortedHistory.map((c) => {
+            const o = placementOverrides[String(c.id)];
+            return o ? { ...c, flowtask_project_id: o.pid, flowtask_folder_id: o.fid } : c;
+        });
+    }, [sortedHistory, placementOverrides]);
+
+    // historyList 刷新后清掉已被服务端确认的覆盖（值一致即达成）；conv 已消失的也清
+    useEffect(() => {
+        setPlacementOverrides((prev) => {
+            const cids = Object.keys(prev);
+            if (cids.length === 0) return prev;
+            const byId = new Map(historyList.map((c) => [String(c.id), c]));
+            let changed = false;
+            const next = { ...prev };
+            for (const cid of cids) {
+                const c = byId.get(cid);
+                if (!c) {
+                    delete next[cid];
+                    changed = true;
+                    continue;
+                }
+                if (
+                    normAssignId(c.flowtask_project_id) === next[cid].pid &&
+                    normAssignId(c.flowtask_folder_id) === next[cid].fid
+                ) {
+                    delete next[cid];
+                    changed = true;
+                }
+            }
+            return changed ? next : prev;
+        });
+    }, [historyList]);
+
+    /** 项目内对话 = historyList 客户端按 flowtask_project_id 分桶（对齐 Web buildSidebarRows），
+     *  沿用 sortedHistory 的时间倒序。Core IPC 列表 title 已解密，无需再走网关/解密。 */
+    const convsByProject = useMemo(() => {
+        const map = new Map();
+        for (const c of effectiveHistory) {
+            const pid = normAssignId(c?.flowtask_project_id);
+            if (!pid) continue;
+            if (!map.has(pid)) map.set(pid, []);
+            map.get(pid).push(c);
+        }
+        return map;
+    }, [effectiveHistory]);
+
+    /** pid → { folders: [{ folder, convs }], unfoldered: [conv] }：项目展开后的二级文件夹分组。
+     *  folder id 不在已拉到的文件夹表里（未拉/拉失败/文件夹已删）的对话兜底进 unfoldered，
+     *  保证文件夹名到位前后都不丢行（到位前平铺，到位后归位）。 */
+    const projectTree = useMemo(() => {
+        const out = new Map();
+        for (const p of projects) {
+            const pid = String(p.id);
+            const convs = convsByProject.get(pid) || [];
+            const folders = foldersByProject[pid]?.folders || [];
+            const knownFids = new Set(folders.map((f) => String(f.id)));
+            const byFolder = new Map();
+            const unfoldered = [];
+            for (const c of convs) {
+                const fid = normAssignId(c?.flowtask_folder_id);
+                if (fid && knownFids.has(fid)) {
+                    if (!byFolder.has(fid)) byFolder.set(fid, []);
+                    byFolder.get(fid).push(c);
+                } else {
+                    unfoldered.push(c);
+                }
+            }
+            out.set(pid, {
+                folders: folders.map((f) => ({ folder: f, convs: byFolder.get(String(f.id)) || [] })),
+                unfoldered,
+            });
+        }
+        return out;
+    }, [projects, convsByProject, foldersByProject]);
+
+    /** 原子设置对话「项目 + 文件夹」归属：POST /api/conversations/{cid}/placement（与 Web
+     *  reassignConversationPlacement 同一后端接口；显式 null = 移出归属）。
+     *  乐观覆盖先行，失败回滚。pid/fid 传 null 即拖回「近期对话」（未归属）。 */
+    const reassignConversationPlacement = useCallback(
+        async (cid, pid, fid) => {
+            if (!base || !cid) return;
+            const cur = effectiveHistory.find((c) => String(c.id) === cid);
+            if (!cur) return;
+            if (normAssignId(cur.flowtask_project_id) === pid && normAssignId(cur.flowtask_folder_id) === fid) return;
+            setPlacementOverrides((prev) => ({ ...prev, [cid]: { pid, fid } }));
+            try {
+                const res = await fetch(
+                    `${base}/api/conversations/${encodeURIComponent(cid)}/placement`,
+                    {
+                        method: 'POST',
+                        headers: { ...buildAuthHeaders(), 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ flowtask_project_id: pid, flowtask_folder_id: fid }),
+                    },
+                );
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                if (fid) ensureFolderExpanded(fid);
+            } catch (e) {
+                console.warn('[conv-sidebar] reassign conversation placement failed:', e?.message || e);
+                setPlacementOverrides((prev) => {
+                    const next = { ...prev };
+                    delete next[cid];
+                    return next;
+                });
+            }
+        },
+        [base, effectiveHistory, ensureFolderExpanded],
+    );
+
+    // ---- 会话拖拽进文件夹（对齐 Web：dataTransfer 自定义 mime + ref 兜底；folder 行是唯一 drop target）----
+    const handleConvDragStart = useCallback((e, cid) => {
+        dragConvIdRef.current = cid;
+        try {
+            e.dataTransfer.effectAllowed = 'move';
+            e.dataTransfer.setData('application/x-flops-conversation-id', cid);
+            e.dataTransfer.setData('text/plain', cid);
+        } catch { /* ignore */ }
+    }, []);
+
+    const handleConvDragEnd = useCallback(() => {
+        dragConvIdRef.current = null;
+        setDropTarget(null);
+    }, []);
+
+    /** drop 阶段读 dataTransfer（能读则优先），读不到用 ref 兜底；顺手清拖拽态 */
+    const takeDroppedConvId = useCallback((e) => {
+        let cid = null;
+        try { cid = e.dataTransfer?.getData('application/x-flops-conversation-id') || null; } catch { /* ignore */ }
+        cid = cid || dragConvIdRef.current;
+        dragConvIdRef.current = null;
+        setDropTarget(null);
+        return cid ? String(cid) : null;
+    }, []);
+
+    const handleFolderDragOver = useCallback((e, fid) => {
+        if (!dragConvIdRef.current) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        const key = `folder:${fid}`;
+        setDropTarget((prev) => (prev === key ? prev : key));
+    }, []);
+
+    const handleFolderDragLeave = useCallback((fid) => {
+        const key = `folder:${fid}`;
+        setDropTarget((prev) => (prev === key ? null : prev));
+    }, []);
+
+    const handleFolderDrop = useCallback(
+        (e, pid, fid) => {
+            if (!dragConvIdRef.current) return;
+            e.preventDefault();
+            const cid = takeDroppedConvId(e);
+            if (cid) void reassignConversationPlacement(cid, pid, fid);
+        },
+        [takeDroppedConvId, reassignConversationPlacement],
+    );
+
+    // 「近期对话」整个 section 作为 drop target：落下 = 移出项目/文件夹归属（placement 双 null）
+    const handleRecentDragOver = useCallback((e) => {
+        if (!dragConvIdRef.current) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        setDropTarget((prev) => (prev === 'recent' ? prev : 'recent'));
+    }, []);
+
+    const handleRecentDragLeave = useCallback(() => {
+        setDropTarget((prev) => (prev === 'recent' ? null : prev));
+    }, []);
+
+    const handleRecentDrop = useCallback(
+        (e) => {
+            if (!dragConvIdRef.current) return;
+            e.preventDefault();
+            const cid = takeDroppedConvId(e);
+            if (cid) void reassignConversationPlacement(cid, null, null);
+        },
+        [takeDroppedConvId, reassignConversationPlacement],
+    );
 
     const searchResults = useMemo(() => {
         const q = query.trim().toLowerCase();
@@ -346,7 +563,8 @@ function ConversationSidebar({
 
     /** 键盘导航的「可高亮项」扁平列表，顺序严格对齐渲染顺序：
      *    搜索态 → 筛选结果对话；
-     *    默认态 → 每个项目行，其后紧跟（若已展开）该项目下对话，最后是「近期对话」可见切片。
+     *    默认态 → 每个项目行，其后紧跟（若已展开）文件夹行 +（若文件夹已展开）夹内对话，
+     *    再是该项目「未分组」对话，最后是「近期对话」可见切片。
      *  每项一个带区段前缀的稳定 key（同一对话可同时出现在项目内/近期，前缀避免撞 key），
      *  渲染时各行用 `highlightKey === 自身key` 自判高亮；Enter 据 kind 分派。 */
     const navItems = useMemo(() => {
@@ -358,7 +576,17 @@ function ConversationSidebar({
             const pid = String(p.id);
             items.push({ key: `p:${pid}`, kind: 'project', pid });
             if (expandedIds.has(pid)) {
-                for (const c of (convByProject[pid]?.conversations || [])) {
+                const tree = projectTree.get(pid);
+                for (const { folder, convs } of (tree?.folders || [])) {
+                    const fid = String(folder.id);
+                    items.push({ key: `f:${pid}:${fid}`, kind: 'folder', pid, fid });
+                    if (expandedFolderIds.has(fid)) {
+                        for (const c of convs) {
+                            items.push({ key: `fc:${fid}:${c.id}`, kind: 'conv', conv: c });
+                        }
+                    }
+                }
+                for (const c of (tree?.unfoldered || [])) {
                     items.push({ key: `c:${pid}:${c.id}`, kind: 'conv', conv: c });
                 }
             }
@@ -367,7 +595,7 @@ function ConversationSidebar({
             items.push({ key: `r:${c.id}`, kind: 'conv', conv: c });
         }
         return items;
-    }, [searching, searchResults, sortedProjects, expandedIds, convByProject, visibleHistory]);
+    }, [searching, searchResults, sortedProjects, expandedIds, expandedFolderIds, projectTree, visibleHistory]);
     // 注意：navItems 默认态首项恒为 Docs 入口（kind:'docs'），故箭头键第 0 项即 Docs
 
     /** 当前高亮项的 key（-1 → null），下发给各行自判高亮 */
@@ -401,7 +629,7 @@ function ConversationSidebar({
         [onOpenConversation],
     );
 
-    /** 高亮项的「选中」动作：项目行 → 展开/折叠；对话行 → 打开 */
+    /** 高亮项的「选中」动作：项目行 → 进入工作区；文件夹行 → 展开/折叠；对话行 → 打开 */
     const activateItem = useCallback(
         (item) => {
             if (!item) return;
@@ -412,9 +640,12 @@ function ConversationSidebar({
                 const proj = projects.find((pp) => String(pp.id) === String(item.pid));
                 if (proj) onSelectProject(proj);
             }
+            else if (item.kind === 'folder') {
+                toggleFolder(item.fid);
+            }
             else openConv(item.conv);
         },
-        [onSelectDocs, onSelectProject, openConv, projects],
+        [onSelectDocs, onSelectProject, openConv, projects, toggleFolder],
     );
 
     const focusSearch = useCallback(() => {
@@ -456,9 +687,15 @@ function ConversationSidebar({
                     activateItem(navItems[highlightIndex]);
                 }
             } else if (e.key === 'Tab') {
-                if (highlightIndex >= 0 && highlightIndex < navItems.length && navItems[highlightIndex].kind === 'project') {
-                    e.preventDefault();
-                    toggleProject(navItems[highlightIndex].pid);
+                if (highlightIndex >= 0 && highlightIndex < navItems.length) {
+                    const it = navItems[highlightIndex];
+                    if (it.kind === 'project') {
+                        e.preventDefault();
+                        toggleProject(it.pid);
+                    } else if (it.kind === 'folder') {
+                        e.preventDefault();
+                        toggleFolder(it.fid);
+                    }
                 }
             } else if (e.key === 'Escape') {
                 if (highlightIndex >= 0) {
@@ -470,7 +707,7 @@ function ConversationSidebar({
                 }
             }
         },
-        [navItems, highlightIndex, activateItem, focusSearch, toggleProject],
+        [navItems, highlightIndex, activateItem, focusSearch, toggleProject, toggleFolder],
     );
 
     // 鼠标一动交还控制权：清掉键盘高亮（键盘导航 500ms 窗口期内不响应，防止触控板幽灵移动）
@@ -538,6 +775,8 @@ function ConversationSidebar({
                                             onOpen={onOpenConversation}
                                             onRename={onRenameConversation}
                                             onDelete={setDeleteTarget}
+                                            onDragStart={handleConvDragStart}
+                                            onDragEnd={handleConvDragEnd}
                                         />
                                     </li>
                                 ))}
@@ -585,7 +824,9 @@ function ConversationSidebar({
                                         {sortedProjects.map((p) => {
                                             const pid = String(p.id);
                                             const expanded = expandedIds.has(pid);
-                                            const entry = convByProject[pid];
+                                            const tree = projectTree.get(pid);
+                                            const folderGroups = tree?.folders || [];
+                                            const unfoldered = tree?.unfoldered || [];
                                             const isCurrent = selectedProjectId != null && String(selectedProjectId) === pid;
                                             return (
                                                 <li key={pid}>
@@ -627,17 +868,79 @@ function ConversationSidebar({
                                                     </div>
                                                     {expanded ? (
                                                         <div className="conv-sidebar-project-children">
-                                                            {entry?.loading ? (
-                                                                <p className="conv-sidebar-empty conv-sidebar-empty--sub">加载中…</p>
-                                                            ) : entry?.error ? (
-                                                                <p className="conv-sidebar-empty conv-sidebar-empty--sub" role="alert">
-                                                                    {entry.error}
-                                                                </p>
-                                                            ) : (entry?.conversations?.length || 0) === 0 ? (
+                                                            {folderGroups.length === 0 && unfoldered.length === 0 ? (
                                                                 <p className="conv-sidebar-empty conv-sidebar-empty--sub">暂无对话</p>
                                                             ) : (
                                                                 <ul className="conv-sidebar-list">
-                                                                    {entry.conversations.map((c) => (
+                                                                    {folderGroups.map(({ folder, convs }) => {
+                                                                        const fid = String(folder.id);
+                                                                        const fExpanded = expandedFolderIds.has(fid);
+                                                                        return (
+                                                                            <li key={`f-${fid}`}>
+                                                                                <div
+                                                                                    className={`conv-sidebar-project conv-sidebar-folder${fExpanded ? ' is-expanded' : ''}${dropTarget === `folder:${fid}` ? ' is-drop-target' : ''}`}
+                                                                                    title={folder.name || '(未命名)'}
+                                                                                    data-kb-highlight={highlightKey === `f:${pid}:${fid}` ? '' : undefined}
+                                                                                    onDragOver={(e) => handleFolderDragOver(e, fid)}
+                                                                                    onDragLeave={() => handleFolderDragLeave(fid)}
+                                                                                    onDrop={(e) => handleFolderDrop(e, pid, fid)}
+                                                                                >
+                                                                                    <button
+                                                                                        type="button"
+                                                                                        className="conv-sidebar-project-chevron-btn"
+                                                                                        onClick={() => toggleFolder(fid)}
+                                                                                        aria-expanded={fExpanded}
+                                                                                        aria-label={fExpanded ? '折叠' : '展开'}
+                                                                                    >
+                                                                                        <ChevronRight
+                                                                                            size={15}
+                                                                                            strokeWidth={2.2}
+                                                                                            aria-hidden
+                                                                                            className="conv-sidebar-project-chevron"
+                                                                                        />
+                                                                                    </button>
+                                                                                    <button
+                                                                                        type="button"
+                                                                                        className="conv-sidebar-project-main"
+                                                                                        onClick={() => toggleFolder(fid)}
+                                                                                        aria-expanded={fExpanded}
+                                                                                    >
+                                                                                        <Folder
+                                                                                            size={15}
+                                                                                            strokeWidth={2}
+                                                                                            aria-hidden
+                                                                                            className="conv-sidebar-project-icon"
+                                                                                        />
+                                                                                        <span className="conv-sidebar-project-name">
+                                                                                            {folder.name || '(未命名)'}
+                                                                                        </span>
+                                                                                        <span className="conv-sidebar-folder-count">{convs.length}</span>
+                                                                                    </button>
+                                                                                </div>
+                                                                                {fExpanded && convs.length > 0 ? (
+                                                                                    <ul className="conv-sidebar-list">
+                                                                                        {convs.map((c) => (
+                                                                                            <li key={c.id}>
+                                                                                                <ConvRow
+                                                                                                    conv={c}
+                                                                                                    active={activeId === String(c.id)}
+                                                                                                    opened={openedIds.has(String(c.id))}
+                                                                                                    indented2
+                                                                                                    highlighted={highlightKey === `fc:${fid}:${c.id}`}
+                                                                                                    onOpen={onOpenConversation}
+                                                                                                    onRename={onRenameConversation}
+                                                                                                    onDelete={setDeleteTarget}
+                                                                                                    onDragStart={handleConvDragStart}
+                                                                                                    onDragEnd={handleConvDragEnd}
+                                                                                                />
+                                                                                            </li>
+                                                                                        ))}
+                                                                                    </ul>
+                                                                                ) : null}
+                                                                            </li>
+                                                                        );
+                                                                    })}
+                                                                    {unfoldered.map((c) => (
                                                                         <li key={c.id}>
                                                                             <ConvRow
                                                                                 conv={c}
@@ -648,6 +951,8 @@ function ConversationSidebar({
                                                                                 onOpen={onOpenConversation}
                                                                                 onRename={onRenameConversation}
                                                                                 onDelete={setDeleteTarget}
+                                                                                onDragStart={handleConvDragStart}
+                                                                                onDragEnd={handleConvDragEnd}
                                                                             />
                                                                         </li>
                                                                     ))}
@@ -662,7 +967,12 @@ function ConversationSidebar({
                                 )}
                             </div>
 
-                            <div className="conv-sidebar-section">
+                            <div
+                                className={`conv-sidebar-section${dropTarget === 'recent' ? ' is-drop-target' : ''}`}
+                                onDragOver={handleRecentDragOver}
+                                onDragLeave={handleRecentDragLeave}
+                                onDrop={handleRecentDrop}
+                            >
                                 <div className="conv-sidebar-section-title">近期对话</div>
                                 {sortedHistory.length === 0 ? (
                                     <p className="conv-sidebar-empty">暂无历史对话</p>
@@ -678,6 +988,8 @@ function ConversationSidebar({
                                                     onOpen={onOpenConversation}
                                                     onRename={onRenameConversation}
                                                     onDelete={setDeleteTarget}
+                                                    onDragStart={handleConvDragStart}
+                                                    onDragEnd={handleConvDragEnd}
                                                 />
                                             </li>
                                         ))}

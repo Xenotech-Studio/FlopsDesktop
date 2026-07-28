@@ -416,6 +416,44 @@
     padding-top: 1px;
 }
 
+/* 文件夹行（项目展开后的二级分组）：复用项目行的结构/hover/chevron 旋转视觉，
+   整体缩进一级 —— chevron 列对齐一级子对话图标列（body8 + 33 = 41 → padding-left 33）。 */
+.conv-sidebar-folder {
+    padding-left: 33px;
+    font-weight: 400;
+}
+/* 文件夹内对话数（未归档口径 Desktop 无归档概念 = 全量），右侧弱化小字 */
+.conv-sidebar-folder-count {
+    flex-shrink: 0;
+    font-size: 11px;
+    color: var(--color-text-muted);
+}
+/* 文件夹内对话再缩一级：图标列 = folderpad33 + chevron15 + gap8 = 56 */
+.conv-sidebar-item.is-indented2 .conv-sidebar-item-main {
+    padding-left: 56px;
+}
+
+/* 拖拽会话悬停在文件夹行上：整行高亮 + inset 描边（对齐 Web sidebar-folder-row-wrap--drop-active） */
+.conv-sidebar-folder.is-drop-target {
+    background: var(--color-bg-muted);
+    box-shadow: inset 0 0 0 1.5px var(--color-border-strong);
+    border-radius: 8px;
+}
+/* 正在被拖动的会话行：略微淡化（对齐 Web conversation-item[draggable]:active） */
+.conv-sidebar-item[draggable='true']:active {
+    opacity: 0.72;
+}
+/* Chromium 兜底：主体 button 区域可整行发起拖拽（button 默认不可拖） */
+.conv-sidebar-item[draggable='true'] .conv-sidebar-item-main {
+    -webkit-user-drag: element;
+}
+/* 拖拽会话悬停在「近期对话」整区：高亮 = 落下即移出项目/文件夹归属 */
+.conv-sidebar-section.is-drop-target {
+    background: var(--color-bg-muted);
+    box-shadow: inset 0 0 0 1.5px var(--color-border-strong);
+    border-radius: 8px;
+}
+
 /* Docs 入口：复用项目行的 hover / is-current 视觉，但作为侧栏顶部的独立一级入口，
    单独成 section、与下方「项目」分组只留小间距（覆盖 section 间默认 20px）。 */
 .conv-sidebar-section--docs + .conv-sidebar-section {
