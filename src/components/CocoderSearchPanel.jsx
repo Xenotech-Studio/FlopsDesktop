@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Search, X, Loader2, CaseSensitive, Regex, AlertTriangle, ChevronDown, ChevronRight, MonitorUp } from "lucide-react";
+import { createPortal } from "react-dom";
+import { Search, X, Loader2, CaseSensitive, Regex, AlertTriangle, ChevronDown, ChevronRight, MonitorUp, Settings, Plus } from "lucide-react";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { cocoderSearchFiles, cocoderListDevices, cocoderListDirsBatch, pathDirname } from "../lib/cocoderFs.js";
-import { getRootSearchExcludeDirs } from "../lib/cocoderRootMeta.js";
+import { DEFAULT_SEARCH_EXCLUDE_PATTERNS, derivePatternType, getSessionSearchExcludePatterns, getSessionSearchExcludeRules, setSessionSearchExcludeRules, validatePattern } from "../lib/cocoderRootMeta.js";
 import { CocoderFileIcon } from "../lib/cocoderFileIcon.js";
 
 /**
@@ -14,6 +15,7 @@ import { CocoderFileIcon } from "../lib/cocoderFileIcon.js";
  *     忽略规则 + 硬上限截断），索引未就绪时先用文件树已加载目录的缓存做快速首屏过滤。旧执行端也可用。
  * 点结果 → onOpenFileAtLine（宿主 openCocoderRef：打开文件 + revealTarget 行高亮脉冲），preview 语义打开。
  * 双树渲染点（外置宽树 / CocoderPane 内嵌树）都渲染本组件——面板长在 CocoderFileTree 内部，两边天然共享。
+ * 头部设置钮编辑对话级「搜索排除目录」（cocoderRootMeta 按 sessionId 存，所有根共用）；保存即以新配置重搜当前 query。
  */
 
 const DEBOUNCE_MS = 300;
@@ -147,6 +149,8 @@ function splitMatch(text, col, query, { isRegex, caseSensitive }) {
 
 export default function CocoderSearchPanel({
   session,
+  // 所属 Cocoder 对话 id（宿主 ChatConversationPanel 的 panelId）：对话级搜索排除目录的存储 key。
+  sessionId = "",
   roots = [],
   deviceLabels = {},
   onClose = () => {},
@@ -182,6 +186,65 @@ export default function CocoderSearchPanel({
   // abort 经 server 向执行端传播 cancel_tool，掐掉僵尸 tree_grep 线程。
   const contentAbortRef = useRef(new Map());
   const rootsSig = roots.map((r) => r.id).join("\n");
+
+  // ── 搜索排除规则（对话级配置，存 cocoderRootMeta 按 sessionId，gitignore 子集语法，随 exclude_patterns 透传执行端 tree_grep）──
+  // 入口在头部设置钮（自文件树根三点菜单迁来）：所有根共用同一份配置，直接开弹窗。
+  // 取消/保存语义同通用忽略规则弹窗：开关/删除/新增全是草稿操作，保存才落库。
+  const [excludeOpen, setExcludeOpen] = useState(false);
+  const [excludeDraft, setExcludeDraft] = useState([]); // [{name, enabled}]，行序即展示序
+  const [excludeNewName, setExcludeNewName] = useState(""); // 底部加号行输入框
+  // 保存后 +1：内容搜索 effect 依赖它，立即以新配置重搜当前 query。
+  const [excludeNonce, setExcludeNonce] = useState(0);
+  const excludeListRef = useRef(null); // 新增规则后滚到底：追加行在列表溢出时不可见，无反馈
+  const openExcludeModal = useCallback(() => {
+    setExcludeDraft(getSessionSearchExcludeRules(sessionId));
+    setExcludeNewName("");
+    setExcludeOpen(true);
+  }, [sessionId]);
+  const closeExcludeModal = useCallback(() => {
+    setExcludeOpen(false);
+    inputRef.current?.focus(); // 焦点归还输入框（面板惯例：焦点恒在输入框）
+  }, []);
+  const saveExcludeModal = useCallback(() => {
+    // 点灭项一并落库（重开弹窗还在，只是不参与排除）；去空白/去重在 setter 内部
+    setSessionSearchExcludeRules(sessionId, excludeDraft);
+    setExcludeNonce((n) => n + 1);
+    setExcludeOpen(false);
+    inputRef.current?.focus();
+  }, [sessionId, excludeDraft]);
+  const toggleExcludeRule = useCallback((name) => {
+    setExcludeDraft((rules) => rules.map((r) => (r.name === name ? { ...r, enabled: !r.enabled } : r)));
+  }, []);
+  const removeExcludeRule = useCallback((name) => {
+    setExcludeDraft((rules) => rules.filter((r) => r.name !== name));
+  }, []);
+  const addExcludeRule = useCallback(() => {
+    const name = excludeNewName.trim();
+    if (!name) return;
+    // 重名不加重复行：点亮既有行（可能正点灭着）即等价于「加回来」
+    const exists = excludeDraft.some((r) => r.name === name);
+    setExcludeDraft(
+      exists
+        ? excludeDraft.map((r) => (r.name === name ? { ...r, enabled: true } : r))
+        : [...excludeDraft, { name, enabled: true }],
+    );
+    if (!exists) {
+      requestAnimationFrame(() => {
+        const el = excludeListRef.current;
+        if (el) el.scrollTop = el.scrollHeight;
+      });
+    }
+    setExcludeNewName(""); // 清空留焦，支持连续添加
+  }, [excludeNewName, excludeDraft]);
+  // 弹窗 Esc 兜底：点弹窗内非焦点区后焦点落 body，keydown 不经 portal 的 React 树，
+  // 弹窗容器的 onKeyDown 收不到——document 级监听补这条路（焦点在 textarea 时容器已
+  // stopPropagation 原生事件，此监听不会重复触发；即便触发 close 也幂等）。
+  useEffect(() => {
+    if (!excludeOpen) return undefined;
+    const onKey = (e) => { if (e.key === "Escape") closeExcludeModal(); };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [excludeOpen, closeExcludeModal]);
 
   // ── 能力探测（主动）：拉一次设备列表，capabilities 明确缺 executor.files.search 的根不发内容检索 ──
   const [deviceCaps, setDeviceCaps] = useState(null); // deviceId → capabilities[]；null=未知（照常尝试）
@@ -260,8 +323,8 @@ export default function CocoderSearchPanel({
               isRegex,
               caseSensitive,
               maxResults: CONTENT_MAX_RESULTS,
-              // 每次搜索现读根级配置（非 effect dep）：编辑排除目录后下一次搜索即生效
-              excludeDirs: getRootSearchExcludeDirs(root.id),
+              // 每次搜索现读对话级配置（所有根同一份）：保存后 excludeNonce 触发本 effect 重跑，立即生效
+              excludePatterns: getSessionSearchExcludePatterns(sessionId),
               signal: ctrl.signal,
             });
             return { root, ok: true, ...r };
@@ -308,7 +371,7 @@ export default function CocoderSearchPanel({
       contentAbortRef.current.clear();
     };
     // proactiveUpgradeRoots 以 id 串入依赖（数组引用每次都新）。
-  }, [mode, debouncedQuery, isRegex, caseSensitive, rootsSig, session, proactiveUpgradeRoots.map((r) => r.id).join("\n")]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [mode, debouncedQuery, isRegex, caseSensitive, rootsSig, session, sessionId, excludeNonce, proactiveUpgradeRoots.map((r) => r.id).join("\n")]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── 文件名索引：切到 filename tab 时按根构建（模块缓存 60s 内直接命中）──
   useEffect(() => {
@@ -449,6 +512,11 @@ export default function CocoderSearchPanel({
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
+        // 排除目录弹窗开着时 Esc 只关它（弹窗按键正常被容器截断，此为兜底），面板留着。
+        if (excludeOpen) {
+          closeExcludeModal();
+          return;
+        }
         onClose();
         return;
       }
@@ -469,7 +537,7 @@ export default function CocoderSearchPanel({
         }
       }
     },
-    [flatItems, selKey, onClose],
+    [flatItems, selKey, onClose, excludeOpen, closeExcludeModal],
   );
 
   const toggleGroup = useCallback((key) => {
@@ -542,6 +610,17 @@ export default function CocoderSearchPanel({
             文件名
           </button>
         </div>
+        <button
+          type="button"
+          className="cocoder-search-close cocoder-search-gear"
+          aria-label="搜索排除目录"
+          title="搜索排除目录"
+          aria-haspopup="dialog"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={openExcludeModal}
+        >
+          <Settings size={14} aria-hidden />
+        </button>
         <button
           type="button"
           className="cocoder-search-close"
@@ -742,6 +821,112 @@ export default function CocoderSearchPanel({
           })
         )}
       </div>
+
+      {/* 搜索排除目录弹窗：一行一条规则（开关点亮/点灭 + 目录名 + 删除），底部加号行添加。
+          目录名纯展示——改名走删除+新加；点灭的规则保存后仍在列表里，只是不参与排除。
+          portal 事件仍沿 React 树冒回面板 onKeyDown——容器级 stopPropagation 全截断：
+          Esc 只关本弹窗、加号行里 Enter/方向键不透传成结果导航。 */}
+      {excludeOpen
+        ? createPortal(
+            <div
+              className="cocoder-add-backdrop"
+              onClick={closeExcludeModal}
+              onKeyDown={(e) => {
+                e.stopPropagation();
+                if (e.key === "Escape" && !e.nativeEvent?.isComposing) closeExcludeModal();
+              }}
+            >
+              <div
+                className="cocoder-add-modal cocoder-ignore-modal"
+                onClick={(e) => e.stopPropagation()}
+                role="dialog"
+                aria-label="配置搜索排除规则"
+              >
+                <div className="cocoder-add-header">
+                  <span className="cocoder-add-title">搜索排除规则</span>
+                  <button type="button" className="cocoder-add-close" onClick={closeExcludeModal} aria-label="关闭">
+                    <X size={16} aria-hidden />
+                  </button>
+                </div>
+
+                <label className="cocoder-add-label">
+                  内容搜索时跳过点亮的规则；点灭 = 暂不排除。目录名任意层级剪枝；*.lock 匹配文件和目录；尾 / 只匹配目录；含 / 从文件夹根算路径。作用于本对话的所有文件夹
+                </label>
+                <div className="cocoder-ignore-list" ref={excludeListRef} role="list">
+                  {excludeDraft.map((r) => (
+                    <div key={r.name} className="cocoder-ignore-row" role="listitem">
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={r.enabled}
+                        className={`cocoder-ignore-toggle${r.enabled ? " is-on" : ""}`}
+                        onClick={() => toggleExcludeRule(r.name)}
+                        aria-label={`${r.enabled ? "停用" : "启用"}排除 ${r.name}`}
+                      >
+                        <span className="cocoder-ignore-toggle-thumb" />
+                      </button>
+                      <span className={`cocoder-ignore-name${r.enabled ? "" : " cocoder-ignore-name--off"}`} title={r.name}>
+                        {r.name}
+                      </span>
+                      <span className="cocoder-ignore-type" aria-hidden>{derivePatternType(r.name)}</span>
+                      <button
+                        type="button"
+                        className="cocoder-ignore-del"
+                        onClick={() => removeExcludeRule(r.name)}
+                        aria-label={`删除排除规则 ${r.name}`}
+                      >
+                        <X size={13} aria-hidden />
+                      </button>
+                    </div>
+                  ))}
+                  {excludeDraft.length === 0 ? <div className="cocoder-ignore-empty">暂无规则：不排除任何目录</div> : null}
+                </div>
+                <div className="cocoder-ignore-addrow">
+                  <button
+                    type="button"
+                    className="cocoder-ignore-addbtn"
+                    onClick={addExcludeRule}
+                    disabled={!excludeNewName.trim()}
+                    aria-label="添加排除规则"
+                  >
+                    <Plus size={14} aria-hidden />
+                  </button>
+                  <input
+                    className="cocoder-add-input cocoder-ignore-addinput"
+                    value={excludeNewName}
+                    placeholder="build/ | *.lock | /dist"
+                    spellCheck={false}
+                    autoFocus
+                    onChange={(e) => setExcludeNewName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.nativeEvent?.isComposing) addExcludeRule();
+                    }}
+                  />
+                </div>
+                {/* 不支持语法（**、! 取反）只警告不阻止添加：引擎侧编译时静默跳过该规则 */}
+                {validatePattern(excludeNewName) ? (
+                  <div className="cocoder-ignore-warn" role="alert">{validatePattern(excludeNewName)}</div>
+                ) : null}
+
+                <div className="cocoder-add-actions">
+                  <button
+                    type="button"
+                    className="cocoder-add-cancel cocoder-ignore-reset"
+                    onClick={() => {
+                      setExcludeDraft(DEFAULT_SEARCH_EXCLUDE_PATTERNS.map((name) => ({ name, enabled: true })));
+                      setExcludeNewName("");
+                    }}
+                  >
+                    恢复默认
+                  </button>
+                  <button type="button" className="cocoder-add-cancel" onClick={closeExcludeModal}>取消</button>
+                  <button type="button" className="cocoder-add-confirm" onClick={saveExcludeModal}>保存</button>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
     </div>
   );
 }

@@ -80,9 +80,11 @@ _search_cancel_pending: Dict[str, None] = {}  # 插入序 dict 当有界 FIFO �
 _SEARCH_CANCEL_PENDING_MAX = 64
 
 # local_search_files 的默认排除目录（按目录名精确剪枝，任意层级生效）。
-# tree_grep 引擎本身不带排除规则；调用方不传 exclude_dirs 时用这份默认。
+# tree_grep 引擎本身不带排除规则；调用方不传 exclude_dirs/exclude_patterns 时
+# 用 DEFAULT_SEARCH_EXCLUDE_DIRS + DEFAULT_SEARCH_EXCLUDE_PATTERNS 合并的默认。
 # 只收「几乎不可能是手写源码」的依赖/产物/缓存目录；bin、lib、deps 这类
 # 常放真实源码的名字刻意不收，宁可慢也不能漏检。
+# 内容改动须与前端 cocoderRootMeta.DEFAULT_SEARCH_EXCLUDE_PATTERNS 同步（两处）。
 DEFAULT_SEARCH_EXCLUDE_DIRS: Set[str] = {
     # 版本控制
     ".git", ".hg", ".svn",
@@ -102,6 +104,20 @@ DEFAULT_SEARCH_EXCLUDE_DIRS: Set[str] = {
     # 其他缓存 / 基础设施
     ".cache", "coverage", ".terraform", ".serverless", ".vercel", ".stack-work", "logs",
 }
+
+# 文件级默认排除（gitignore 子集语法，见 tree_grep.compile_exclude_rules）：
+# lockfile 与压缩产物几乎全是机器生成的超长行噪音。不排 *.log——logs/ 目录已排，
+# 文件级再排会误伤散落在源码目录里的手写日志样例。
+# 内容改动须与前端 cocoderRootMeta.DEFAULT_SEARCH_EXCLUDE_PATTERNS 同步（两处）。
+DEFAULT_SEARCH_EXCLUDE_PATTERNS: List[str] = [
+    "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "Cargo.lock", "poetry.lock",
+    "*.min.js", "*.min.css",
+]
+
+# 缺省规则编译一次复用（编译便宜但没必要每次搜索重来）。
+_DEFAULT_EXCLUDE_RULES = tree_grep.compile_exclude_rules(
+    sorted(DEFAULT_SEARCH_EXCLUDE_DIRS) + DEFAULT_SEARCH_EXCLUDE_PATTERNS
+)
 _SKILL_ZIP_MAX_BYTES = 50 * 1024 * 1024
 
 # local_read_file 命中这些扩展名时走视觉路径(上传 COS + 注入 isMeta user),不再当文本读。
@@ -2981,8 +2997,11 @@ class RuntimeService:
     ) -> Dict[str, Any]:
         """local_search_files：目录树全文检索，引擎与上限见 executor/tree_grep.py。
 
-        payload.exclude_dirs（可选 list[str]）：排除目录名列表；缺省用
-        DEFAULT_SEARCH_EXCLUDE_DIRS，显式传值（含空列表 = 全不排除）按传入的算。
+        payload.exclude_patterns（可选 list[str]）：gitignore 子集排除规则
+        （精确目录名 / 名称 glob / 尾 / 目录限定 / 含 / 根锚定路径，语法见
+        tree_grep.compile_exclude_rules）；缺省用 DEFAULT_SEARCH_EXCLUDE_DIRS +
+        DEFAULT_SEARCH_EXCLUDE_PATTERNS 合并，显式传值（含空列表 = 全不排除）按传入的算。
+        payload.exclude_dirs（legacy list[str]）：目录名精确剪枝；显式传了优先于 patterns。
         task_id 用于取消传播：注册 stop_event 到 _search_cancel_events，
         cancel_tool 到达时 cancel_search 置位，tree_grep 在检查点收束。
         """
@@ -3009,12 +3028,20 @@ class RuntimeService:
         except (TypeError, ValueError):
             max_results = tree_grep.MAX_RESULTS_CAP
 
-        # 排除目录：调用者显式传列表（含空列表）就按传入的算，缺省/非法类型用默认。
+        # 排除规则：调用者显式传列表（含空列表）就按传入的算，缺省/非法类型用默认。
+        # legacy exclude_dirs 显式传了优先于 exclude_patterns（旧调用方语义不变：纯目录名剪枝）。
         raw_exclude = payload.get("exclude_dirs")
+        raw_patterns = payload.get("exclude_patterns")
         if isinstance(raw_exclude, list):
-            exclude_dirs = {str(d).strip() for d in raw_exclude if str(d).strip()}
+            exclude_rules = tree_grep.ExcludeRules(
+                exact_dirs={str(d).strip() for d in raw_exclude if str(d).strip()}
+            )
+        elif isinstance(raw_patterns, list):
+            exclude_rules = tree_grep.compile_exclude_rules(
+                [str(p) for p in raw_patterns if str(p).strip()]
+            )
         else:
-            exclude_dirs = DEFAULT_SEARCH_EXCLUDE_DIRS
+            exclude_rules = _DEFAULT_EXCLUDE_RULES
 
         tid = str(task_id or "").strip()
         stop_event = threading.Event()
@@ -3032,7 +3059,7 @@ class RuntimeService:
                 is_regex=_coerce_bool(payload.get("is_regex")),
                 case_sensitive=_coerce_bool(payload.get("case_sensitive")),
                 max_results=max_results,
-                exclude_dirs=exclude_dirs,
+                exclude_rules=exclude_rules,
                 stop_event=stop_event,
             )
         finally:

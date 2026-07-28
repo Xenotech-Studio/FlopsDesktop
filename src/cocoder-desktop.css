@@ -266,9 +266,8 @@ html[data-theme="dark"] .cocoder-tree-root-action.cocoder-tree-root-safe:hover {
   background: var(--color-border, #e5e5e5);
 }
 
-/* 忽略规则配置面板：textarea 一行一个规则 + 恢复默认 */
-/* 忽略规则弹窗：复用 .cocoder-add-* 外壳（见「添加文件夹弹窗」段），此处仅补 textarea 与
-   「恢复默认」按钮的定位。textarea 对齐 .cocoder-add-input（浅灰底、描边、focus 态）但多行等宽。 */
+/* 通用忽略规则弹窗（CocoderFileTree 根三点菜单）：textarea 一行一个规则 + 恢复默认。
+   复用 .cocoder-add-* 外壳；textarea 对齐 .cocoder-add-input（浅灰底、描边、focus 态）但多行等宽。 */
 .cocoder-ignore-textarea {
   width: 100%;
   box-sizing: border-box;
@@ -290,8 +289,157 @@ html[data-theme="dark"] .cocoder-tree-root-action.cocoder-tree-root-safe:hover {
   border-color: var(--color-text-subtle, #737373);
   background: var(--color-bg, #ffffff);
 }
+
+/* 搜索排除目录弹窗（CocoderSearchPanel 头部设置钮）：同用 .cocoder-add-* 外壳。
+   一行一条规则：开关（.startup-toggle 的缩小版，含暗色同款覆盖）+ 等宽目录名 + hover 显现的删除钮；
+   列表下方加号行添加新规则。弹窗 portal 到 body，只用 :root 级 --color-* 变量（同外壳注释）。 */
+.cocoder-ignore-list {
+  max-height: 320px;
+  overflow-y: auto;
+  border: 1px solid var(--color-border, #e5e5e5);
+  border-radius: 8px;
+  padding: 3px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.cocoder-ignore-row {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 7px;
+  border-radius: 6px;
+}
+.cocoder-ignore-row:hover { background: var(--color-bg-muted, #f3f4f6); }
+.cocoder-ignore-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 13px;
+  color: var(--color-text, #111111);
+}
+.cocoder-ignore-name--off { color: var(--color-text-subtle, #9ca3af); }
+/* 规则类型徽标（dir/name/path，derivePatternType 推导）：小灰标签，纯展示 */
+.cocoder-ignore-type {
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  line-height: 14px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  color: var(--color-text-subtle, #9ca3af);
+  background: var(--color-bg-muted, #f3f4f6);
+}
+.cocoder-ignore-toggle {
+  flex-shrink: 0;
+  width: 30px;
+  height: 17px;
+  padding: 2px;
+  border: 1px solid var(--color-border-strong, #d4d4d4);
+  border-radius: 999px;
+  background: var(--color-border, #e5e5e5);
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.cocoder-ignore-toggle.is-on {
+  background: #171717; /* 对齐 .startup-toggle.is-on / .cocoder-add-confirm 的实心黑品牌色 */
+  border-color: #171717;
+}
+.cocoder-ignore-toggle-thumb {
+  width: 11px;
+  height: 11px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+  transform: translateX(0);
+  transition: transform 120ms ease;
+}
+.cocoder-ignore-toggle.is-on .cocoder-ignore-toggle-thumb { transform: translateX(13px); }
+.cocoder-ignore-del {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0; /* 图标按钮必须清 UA 默认 padding，否则 svg 被横向挤压 */
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--color-text-subtle, #9ca3af);
+  cursor: pointer;
+  opacity: 0; /* 静态不显，行 hover / 键盘聚焦才现身，保持列表干净 */
+  transition: color 0.12s ease, opacity 0.12s ease;
+}
+.cocoder-ignore-row:hover .cocoder-ignore-del,
+.cocoder-ignore-del:focus-visible { opacity: 1; }
+.cocoder-ignore-del:hover { color: var(--color-danger, #b91c1c); }
+.cocoder-ignore-empty {
+  padding: 10px;
+  font-size: 12px;
+  text-align: center;
+  color: var(--color-text-subtle, #9ca3af);
+}
+.cocoder-ignore-addrow {
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.cocoder-ignore-addbtn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--color-border-strong, #d4d4d4);
+  border-radius: 6px;
+  background: var(--color-bg, #ffffff);
+  color: var(--color-text-body, #374151);
+  cursor: pointer;
+  transition: background-color 0.15s ease, opacity 0.15s ease;
+}
+.cocoder-ignore-addbtn:hover:not(:disabled) { background: var(--color-bg-muted, #f3f4f6); }
+.cocoder-ignore-addbtn:disabled { opacity: 0.45; cursor: default; }
+/* 输入框复用 .cocoder-add-input 的描边/focus/等宽，仅收窄高度与加号钮对齐 */
+.cocoder-ignore-addinput { flex: 1; min-width: 0; padding: 6px 9px; }
+/* 不支持语法（**、!）的行内警告：只提示不拦截，缩进对齐输入框 */
+.cocoder-ignore-warn {
+  margin-top: 4px;
+  padding-left: 36px; /* 加号钮 28px + gap 8px */
+  font-size: 12px;
+  color: var(--color-danger, #b91c1c);
+}
 /* 「恢复默认」用次按钮样式（.cocoder-add-cancel）并靠左，取消/保存留在右侧 */
 .cocoder-ignore-reset { margin-right: auto; }
+/* 暗色：开关配色对齐 theme-desktop.css 的 .startup-toggle 暗色段（实心黑轨在暗底不可见） */
+html[data-theme="dark"] .cocoder-ignore-toggle {
+  background: var(--dt-muted);
+  border-color: var(--dt-border);
+}
+html[data-theme="dark"] .cocoder-ignore-toggle.is-on {
+  background: var(--dt-strong);
+  border-color: var(--dt-strong);
+}
+html[data-theme="dark"] .cocoder-ignore-toggle-thumb { background: var(--dt-text-dim); }
+html[data-theme="dark"] .cocoder-ignore-toggle.is-on .cocoder-ignore-toggle-thumb {
+  background: var(--dt-text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+}
+/* 暗色：弹窗 portal 在 .ftc-root 外，--color-* 取不到只剩浅色 fallback，须用 --dt-* 另写 */
+html[data-theme="dark"] .cocoder-ignore-type {
+  color: var(--dt-text-dim, #969696);
+  background: var(--dt-muted, rgba(255, 255, 255, 0.08));
+}
+html[data-theme="dark"] .cocoder-ignore-warn { color: #f87171; }
 
 .cocoder-tree-hint {
   padding: 3px 8px;
@@ -1575,6 +1723,10 @@ html[data-theme="dark"] .cocoder-search-tab--active {
 /* 暗色静息态：全局 --color-text-subtle(#686868) 为对话正文调校，控件/次要文字统一抬到 --dt-text-dim */
 html[data-theme="dark"] .cocoder-search-close { color: var(--dt-text-dim, #969696); }
 html[data-theme="dark"] .cocoder-search-close:hover { background: rgba(255, 255, 255, 0.12); color: var(--color-text, #eeeeee); }
+/* 设置钮（搜索排除目录）：复用 close 的 20×20 图标钮样式，由它承接推右的 auto margin；
+   紧随其后的 close 归零，避免两个 auto margin 均分剩余空间在中间撑出缝。 */
+.cocoder-search-gear { margin-left: auto; }
+.cocoder-search-gear + .cocoder-search-close { margin-left: 0; }
 
 .cocoder-search-inputrow {
   flex-shrink: 0;

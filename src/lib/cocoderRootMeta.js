@@ -1,22 +1,31 @@
 /**
- * Cocoder 工作区根级 meta（本地 localSettings，跨设备不同步、服务器不管）。
- * cocoder 桶（服务端）只存根 id 列表；根级配置放这里，key: rootId（deviceId:absPath）。
- * 目前唯一字段 searchExcludeDirs：全局内容搜索的排除目录名列表（string[]），
- * 每次搜索经 /api/cocoder/search_files 的 exclude_dirs 透传到执行端 tree_grep。
- * 根关闭后 meta 保留——同一根重新添加时沿用用户改过的配置。
+ * Cocoder 搜索排除规则（本地 localSettings，跨设备不同步、服务器不管）。
+ * 按对话存一份规则数组（key: sessionId=conversation id）：该对话下所有工作区根共用同一份，
+ * 每次搜索经 /api/cocoder/search_files 的 exclude_patterns 透传到执行端 tree_grep。
+ * 规则语法是 gitignore 子集（引擎实现见 tree_grep.compile_exclude_rules）：
+ *   纯目录名精确剪枝（node_modules）｜名称 glob 文件目录都吃（*.lock、test_*）
+ *   尾斜杠只匹配目录（build/、glob 加尾斜杠同理）｜含 / 锚定工作区根的路径（/dist、dist/assets）
+ *   不支持 ! 取反与 **（validatePattern 输入时提示，引擎静默不生效）。
+ *   （块注释里写不了「glob 加尾斜杠」的字面例子——* 后跟 / 会终止注释，别改回去）
+ * 存储项为 {name, enabled}——name 字段语义从「目录名」升级为「pattern」，结构不变；
+ * 点灭的规则保留在列表里（重开弹窗可再点亮），只是不参与排除；
+ * 旧数据是纯 string[]，读取时视作全部 enabled，写回即升级为对象格式。
+ * 未配置过的对话读到默认列表；对话删除后配置残留本地（条目极小，不做清理）。
  */
 
 import { lsGetJSON, lsSetJSON } from "./localSettings.js";
 
-const META_KEY = "cocoder.rootMeta"; // cocoder.* 命名空间：清空本地偏好时保留（对齐 cocoder.ignorePatterns）
+const META_KEY = "cocoder.sessionSearchExcludeDirs"; // cocoder.* 命名空间：清空本地偏好时保留（对齐 cocoder.ignorePatterns）
 
 /**
- * 搜索默认排除目录——与执行端 runtime_service.DEFAULT_SEARCH_EXCLUDE_DIRS 保持一致
- * （前端要展示/可编辑，所以必须有自己的一份；改动时两边同步）。
- * 只收「几乎不可能是手写源码」的依赖/产物/缓存目录；bin、lib、deps 这类
+ * 搜索默认排除规则——与执行端 runtime_service.DEFAULT_SEARCH_EXCLUDE_DIRS +
+ * DEFAULT_SEARCH_EXCLUDE_PATTERNS 保持严格一致
+ * （前端要展示/可编辑，所以必须有自己的一份；改动须两处同步：runtime_service + 这里）。
+ * 目录只收「几乎不可能是手写源码」的依赖/产物/缓存目录；bin、lib、deps 这类
  * 常放真实源码的名字刻意不收，宁可慢也不能漏检。
+ * 文件级只收 lockfile 与压缩产物；不排 *.log——logs/ 目录已排，文件级再排过头。
  */
-export const DEFAULT_SEARCH_EXCLUDE_DIRS = [
+export const DEFAULT_SEARCH_EXCLUDE_PATTERNS = [
   // 版本控制
   ".git", ".hg", ".svn",
   // JS / 前端依赖与框架产物
@@ -34,42 +43,69 @@ export const DEFAULT_SEARCH_EXCLUDE_DIRS = [
   "vendor", "Pods", "Carthage", "DerivedData", ".build", ".gradle", ".dart_tool",
   // 其他缓存 / 基础设施
   ".cache", "coverage", ".terraform", ".serverless", ".vercel", ".stack-work", "logs",
+  // 文件级：lockfile / 压缩产物
+  "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "Cargo.lock", "poetry.lock",
+  "*.min.js", "*.min.css",
 ];
+
+/**
+ * 从 pattern 推导类型徽标：'dir'（目录）| 'name'（名称 glob，文件目录都匹配）| 'path'（根锚定路径）。
+ * 纯字面无斜杠归 'dir'——兼容旧目录名规则的展示语义（引擎侧同名文件其实也会被排除）。
+ */
+export function derivePatternType(pattern) {
+  const p = String(pattern || "").trim();
+  if (p.endsWith("/")) return "dir";
+  if (p.includes("/")) return "path";
+  if (/[*?[]/.test(p)) return "name";
+  return "dir";
+}
+
+/** 校验 pattern：返回 null（合法）或警告字符串（不阻止添加，引擎会静默跳过不支持的规则）。 */
+export function validatePattern(pattern) {
+  const p = String(pattern || "").trim();
+  if (p.includes("**")) return "** 暂不支持，该规则不会生效";
+  if (p.includes("!")) return "! 取反暂不支持，该规则不会生效";
+  return null;
+}
 
 function readMetaMap() {
   const m = lsGetJSON(META_KEY, null);
   return m && typeof m === "object" && !Array.isArray(m) ? m : {};
 }
 
-function normalizeDirs(dirs) {
-  return Array.from(new Set((Array.isArray(dirs) ? dirs : []).map((d) => String(d || "").trim()).filter(Boolean)));
+/** 条目宽容归一：string（旧格式，视作 enabled）或 {name, enabled}；去空白、按 name 去重（保留首见状态）。 */
+function normalizeRules(rules) {
+  const seen = new Set();
+  const out = [];
+  for (const r of Array.isArray(rules) ? rules : []) {
+    const isObj = r && typeof r === "object";
+    const name = String((isObj ? r.name : r) || "").trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    out.push({ name, enabled: isObj ? r.enabled !== false : true });
+  }
+  return out;
 }
 
 /**
- * 某根的搜索排除目录。未配置过（旧根/异端添加）回退默认列表。
- * 返回新数组，调用方可随意持有；空数组是合法值（用户清空 = 全不排除）。
+ * 某对话的完整排除规则（含点灭项，弹窗展示用）。未配置过（新对话/异端首用）回退默认列表全开。
+ * 返回新数组（元素也是新对象），调用方可随意改；空数组是合法值（用户清空 = 全不排除）。
  */
-export function getRootSearchExcludeDirs(rootId) {
-  const meta = readMetaMap()[String(rootId || "")];
-  const dirs = meta && Array.isArray(meta.searchExcludeDirs) ? meta.searchExcludeDirs : null;
-  return dirs ? normalizeDirs(dirs) : [...DEFAULT_SEARCH_EXCLUDE_DIRS];
+export function getSessionSearchExcludeRules(sessionId) {
+  const raw = readMetaMap()[String(sessionId || "")];
+  return Array.isArray(raw) ? normalizeRules(raw) : DEFAULT_SEARCH_EXCLUDE_PATTERNS.map((name) => ({ name, enabled: true }));
 }
 
-/** 写某根的搜索排除目录（去重去空白）。 */
-export function setRootSearchExcludeDirs(rootId, dirs) {
-  const id = String(rootId || "").trim();
+/** 写某对话的排除规则（含点灭项）。sessionId 为空（欢迎态无 cid）时静默不落库。 */
+export function setSessionSearchExcludeRules(sessionId, rules) {
+  const id = String(sessionId || "").trim();
   if (!id) return;
   const map = readMetaMap();
-  map[id] = { ...(map[id] || {}), searchExcludeDirs: normalizeDirs(dirs) };
+  map[id] = normalizeRules(rules);
   lsSetJSON(META_KEY, map);
 }
 
-/** 新建根时初始化：已有配置（同根重新添加）不覆盖，否则落默认列表。 */
-export function initRootSearchExcludeDirs(rootId) {
-  const id = String(rootId || "").trim();
-  if (!id) return;
-  const map = readMetaMap();
-  if (map[id] && Array.isArray(map[id].searchExcludeDirs)) return;
-  map[id] = { ...(map[id] || {}), searchExcludeDirs: [...DEFAULT_SEARCH_EXCLUDE_DIRS] };
-  lsSetJSON(META_KEY, map);
+/** 某对话实际生效的排除 pattern（仅点亮项）——搜索链路的消费口，随 exclude_patterns 上行。 */
+export function getSessionSearchExcludePatterns(sessionId) {
+  return getSessionSearchExcludeRules(sessionId).filter((r) => r.enabled).map((r) => r.name);
 }

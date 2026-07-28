@@ -332,8 +332,9 @@ function cheapHash(s) {
 
 /**
  * 全局内容检索（Cocoder 全局搜索）：POST /api/cocoder/search_files → 执行端 tree_grep 引擎。
- * 服务端契约（server.py cocoder_search_files）：body { device_id, query, path?, is_regex?, case_sensitive?, max_results?, exclude_dirs? }；
- * exclude_dirs（string[]，按目录名任意层级剪枝）：不传→执行端默认排除列表；传数组（含空数组=全不排除）完全按传入的算。
+ * 服务端契约（server.py cocoder_search_files）：body { device_id, query, path?, is_regex?, case_sensitive?, max_results?, exclude_patterns? }；
+ * exclude_patterns（string[]，gitignore 子集：目录名/名称 glob/尾 / 目录限定/含 / 根锚定路径，
+ * 不支持 ! 与 **）：不传→执行端默认排除列表；传数组（含空数组=全不排除）完全按传入的算。
  * 返回 { ok, base_path, files:[{ path(相对 base_path、/ 分隔), matches:[{line,col,text}], matches_truncated? }],
  *        file_count, total_matches, truncated, truncate_reason, files_scanned, elapsed_ms } | { ok:false, error }。
  * 硬上限（产品确认）：max_results 200 / 单文件 1.5MB / 总超时 10s / 单行前截 10k。
@@ -341,15 +342,15 @@ function cheapHash(s) {
  * 调用方以此判「需升级执行端」；非法正则等工具级失败是 200 + ok:false → 这里转抛 Error。
  * 返回规范化：{ baseAbs, files:[{ relPath, absPath, matches:[{line,col,text}], matchesTruncated }],
  *              fileCount, totalMatches, truncated, truncateReason, elapsedMs }。
- * @param {object} p { session, deviceId, query, path, isRegex, caseSensitive, maxResults, excludeDirs, signal }
+ * @param {object} p { session, deviceId, query, path, isRegex, caseSensitive, maxResults, excludePatterns, signal }
  */
-export async function cocoderSearchFiles({ session, deviceId, query, path, isRegex, caseSensitive, maxResults, excludeDirs, signal }) {
+export async function cocoderSearchFiles({ session, deviceId, query, path, isRegex, caseSensitive, maxResults, excludePatterns, signal }) {
   const body = { device_id: deviceId, query: String(query ?? "") };
   if (path) body.path = String(path);
   if (typeof isRegex === "boolean") body.is_regex = isRegex;
   if (typeof caseSensitive === "boolean") body.case_sensitive = caseSensitive;
   if (Number.isFinite(maxResults)) body.max_results = maxResults;
-  if (Array.isArray(excludeDirs)) body.exclude_dirs = excludeDirs.map((d) => String(d || "").trim()).filter(Boolean);
+  if (Array.isArray(excludePatterns)) body.exclude_patterns = excludePatterns.map((p) => String(p || "").trim()).filter(Boolean);
   const data = await callCocoderApi(session, "search_files", body, { signal });
   if (data && data.ok === false) throw new Error(data.error || "search failed");
   const baseAbs = String(data.base_path || path || "");
