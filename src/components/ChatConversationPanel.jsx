@@ -1661,20 +1661,15 @@ function ChatConversationPanel({
   /** 稳定行宽（200ms 无变化才commit）：仅 cowriterWideTreeActive 用，避免侧边栏动画期间目录闪烁 */
   const [cowriterStableRowWidthPx, setCowriterStableRowWidthPx] = useState(0);
   const cowriterStableTimerRef = useRef(null);
-  /** 已计入当前 cowriterStableRowWidthPx 测量的抽屉宽（提交稳定宽时同步快照），用于抽屉无关全宽换算 */
-  const bakedConvSidebarWidthRef = useRef(0);
-  /** convSidebarOpenWidthPx 的最新值（供 ResizeObserver 200ms 定时器闭包读取，规避过期 prop） */
-  const convSidebarOpenWidthRef = useRef(0);
   /**
-   * 抽屉开/合的 0.18s 宽度过渡进行中：true 时 .chat-body / .chat-body-main 的 RO 只刷新 ref，
-   * 不逐帧 setState（否则整块面板在 180ms 内重渲 ~11 次）。过渡结束后量一次最终宽度统一提交。
+   * 抽屉开/合的动画窗口进行中：true 时 .chat-body / .chat-body-main 的 RO 只刷新 ref，
+   * 不逐帧 setState。push-overflow 后 .chat-body 宽已不随抽屉变化，此窗口只兜住二级布局
+   * 扰动（如 group padding 变化牵动 .chat-body-main）在 inner 0.18s 滑入期间的 RO 抖动。
    */
   const convSidebarAnimatingRef = useRef(false);
   const convSidebarAnimTimerRef = useRef(null);
   /** 上一帧 convSidebarOpenWidthPx，用于检测「开/合切换」边沿（首挂载/无变化不进入动画窗口） */
   const prevConvSidebarOpenWidthRef = useRef(convSidebarOpenWidthPx);
-  /** 上一帧 convSidebarOpenWidthPx（仅 cowriterLayoutRowWidthPx memo 用，关方向投影全宽防双跳） */
-  const prevConvSidebarRefForLayout = useRef(convSidebarOpenWidthPx);
 
   const [cowriterChatContentUserPx, setCowriterChatContentUserPx] = useState(() => {
     const s = readCowriterChatContentMaxWidthFromStorage();
@@ -1768,23 +1763,21 @@ function ChatConversationPanel({
     chatBodyMainWidthRef.current = chatBodyMainWidthPx;
   }, [chatBodyMainWidthPx]);
 
-  // 抽屉(全部对话侧栏)开合时，把「测量行宽(即时) + 稳定行宽(200ms 防抖) + convSidebarOpenWidthPx 手动扣减」
-  // 三个口径收敛成两条统一派生值，消除三者在不同时刻各自更新导致的多级跳动 / 200ms 处的双减塌缩。
-  convSidebarOpenWidthRef.current = convSidebarOpenWidthPx;
   /**
-   * 抽屉无关的「窗口内容行宽」：稳定测量行宽 + 该测量里已计入的抽屉占位(baked)。
-   * 抽屉开/合时本值恒定（base 与 baked 同增同减），仅随真实窗口缩放变化。
+   * 抽屉无关的「窗口内容行宽」：CSS 侧抽屉为 push-overflow（.chat-tab-main 定宽 100% 被整体
+   * 右推、超出窗口右缘部分裁掉，见 app.css / conversation-sidebar.css），.chat-body 测量宽
+   * 天然不随抽屉开合变化，直接取稳定测量即可，仅随真实窗口缩放变化。
    * 用于钳制「存储/显示的文档分栏宽度」，使开合抽屉不再重夹 cowriterPaneWidth（切断反馈级联）。
    */
   const cowriterFullRowWidthPx = useMemo(() => {
     const base = cowriterStableRowWidthPx || chatBodyRowWidthPx;
     if (base <= 0) return 0;
-    return base + bakedConvSidebarWidthRef.current;
+    return base;
   }, [cowriterStableRowWidthPx, chatBodyRowWidthPx]);
   /**
-   * 当前可用行宽（已扣抽屉）= 全宽 - 即时 convSidebarOpenWidthPx。
-   * 抽屉开合「即时一步」变化：full 恒定，仅减即时抽屉宽，无 200ms 滞后、无双减
-   * （baked 抵消了稳定测量里已计入的抽屉）。wide-tree / group padding 用它。
+   * 当前可见行宽（已扣抽屉）= 全宽 - 即时 convSidebarOpenWidthPx。
+   * CSS 侧抽屉开合不改 .chat-body 宽（push-overflow），本减法就是窗口内实际可见的行宽，
+   * 抽屉开合即时一步变化，无 200ms 滞后。group padding（可见区内居中）用它。
    */
   const cowriterLayoutRowWidthPx = useMemo(() => {
     if (cowriterFullRowWidthPx <= 0) return 0;
@@ -1794,7 +1787,6 @@ function ChatConversationPanel({
   // 首测后把稳定宽度同步一次，之后由 ResizeObserver 的 200ms 防抖接管
   useEffect(() => {
     if (chatBodyRowWidthPx > 0 && cowriterStableRowWidthPx === 0) {
-      bakedConvSidebarWidthRef.current = convSidebarOpenWidthRef.current;
       setCowriterStableRowWidthPx(chatBodyRowWidthPx);
     }
   }, [chatBodyRowWidthPx, cowriterStableRowWidthPx]);
@@ -1901,9 +1893,7 @@ function ChatConversationPanel({
         }
         if (cowriterStableTimerRef.current) clearTimeout(cowriterStableTimerRef.current);
         cowriterStableTimerRef.current = setTimeout(() => {
-          // 与稳定宽同刻快照当前抽屉宽：稳定测量(cr)已含抽屉 push，baked 记录之，
-          // 使 cowriterFullRowWidthPx(=cr+baked) 跨这次提交恒定 → 200ms 边界不跳、不双减。
-          bakedConvSidebarWidthRef.current = convSidebarOpenWidthRef.current;
+          // push-overflow 抽屉不改 .chat-body 宽，稳定测量(cr)即抽屉无关全宽，直接提交。
           setCowriterStableRowWidthPx(Math.round(cr));
         }, 200);
       }
@@ -1940,9 +1930,10 @@ function ChatConversationPanel({
   }, [panelId, isActive]);
 
   /**
-   * 抽屉(全部对话侧栏)开/合边沿 → 开启 0.18s 宽度过渡的「动画窗口」：期间两个 RO 不逐帧 setState
+   * 抽屉(全部对话侧栏)开/合边沿 → 开启「动画窗口」：期间两个 RO 不逐帧 setState
    * （切断 chatBodyRowWidthPx / chatBodyMainWidthPx → cowriter 派生值的逐帧重渲），
-   * 过渡结束后量一次 .chat-body / .chat-body-main 的最终宽度，各提交一次，恢复正常追踪。
+   * 结束后量一次 .chat-body / .chat-body-main 的最终宽度，各提交一次，恢复正常追踪。
+   * push-overflow 后 .chat-body 宽在开合时恒定，此窗口仅防二级布局扰动（见 ref 注释）。
    */
   useEffect(() => {
     const prev = prevConvSidebarOpenWidthRef.current;
@@ -3267,14 +3258,15 @@ function ChatConversationPanel({
     [exitLeftPaneLayout, panelId],
   );
 
-  /** 点击 agent 回复里的代码引用 pill：切到 cocoder、打开该文件、投递一次 reveal（nonce 自增确保重复点也触发）。 */
+  /** 点击 agent 回复里的代码引用 pill / 全局搜索结果：切到 cocoder、打开该文件、投递一次 reveal
+   *  （nonce 自增确保重复点也触发）。preview（搜索面板单击）：以预览 tab 语义打开，pill 调用不带=常驻。 */
   const openCocoderRef = useCallback(
-    ({ deviceId, path, lineStart, lineEnd } = {}) => {
+    ({ deviceId, path, lineStart, lineEnd, preview = false } = {}) => {
       const dev = String(deviceId || "").trim();
       const p = String(path || "").trim();
       if (!dev || !p) return;
       switchLeftPaneMode("cocoder");
-      openCocoderFile({ deviceId: dev, path: p });
+      openCocoderFile({ deviceId: dev, path: p }, { preview: !!preview });
       const ls = Number(lineStart) || 1;
       const le = Number(lineEnd) || ls;
       cocoderRevealNonceRef.current += 1;
@@ -6228,6 +6220,7 @@ function ChatConversationPanel({
               revealTarget={cocoderTreeReveal}
               onRevealed={clearCocoderTreeReveal}
               onOpenFile={openCocoderFile}
+              onOpenFileAtLine={openCocoderRef}
               onInsertDirRef={insertCocoderDirRef}
               onRemoveRoot={removeCocoderRoot}
               safeMode={cocoderSafeMode}
@@ -6419,6 +6412,7 @@ function ChatConversationPanel({
             previewFileKey={cocoderPreviewFileKey}
             onPromoteFile={promoteCocoderPreview}
             onOpenFile={openCocoderFile}
+            onOpenFileAtLine={openCocoderRef}
             onSelectFile={selectCocoderFile}
             onCloseFile={closeCocoderFile}
             onCloseFiles={closeCocoderFiles}

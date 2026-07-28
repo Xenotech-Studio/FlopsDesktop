@@ -240,7 +240,10 @@ html.electron-macos-inset-titlebar .app-content.app-content--prelogin {
   background: #ffffff;
 }
 
-/* 顶栏下方的横向主体：左侧「全部对话」抽屉侧边栏 + 右侧多会话栈。 */
+/* 顶栏下方的横向主体：左侧「全部对话」抽屉侧边栏 + 右侧多会话栈。
+   push-overflow 式抽屉：.chat-tab-main 定宽 100%（见下），侧边栏展开时整列被右推、
+   超出窗口右缘的部分在这里裁掉。用 clip 而非 hidden——clip 连程序化滚动也禁止，
+   避免焦点落到被裁区域时浏览器把容器偷偷滚回来。 */
 .chat-tab-body {
   flex: 1;
   min-height: 0;
@@ -248,12 +251,15 @@ html.electron-macos-inset-titlebar .app-content.app-content--prelogin {
   width: 100%;
   display: flex;
   flex-direction: row;
+  overflow-x: clip;
 }
 
 /* 侧边栏右侧的整列内容：顶部对话 tab 行 + 下方多会话栈。
-   侧边栏展开时把这一整列（含 .conversation-bar）一起右推。 */
+   flex-basis 恒为 100% 且不参与收缩：侧边栏展开时这一整列（含 .conversation-bar）被
+   整体右推 296px 而非变窄，右缘超出窗口的部分由 .chat-tab-body 的 overflow-x: clip 裁掉
+   —— push 只平移不改列宽，chat 区零 reflow（ResizeObserver 不触发）。 */
 .chat-tab-main {
-  flex: 1;
+  flex: 0 0 100%;
   min-height: 0;
   min-width: 0;
   display: flex;

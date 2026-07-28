@@ -1,15 +1,14 @@
 /* Chat 页左侧「全部对话」抽屉侧边栏。
-   作为 .chat-tab-body（flex row）的首个子节点参与布局：关闭时宽度收成 0（不占位、不可交互），
-   打开时展开到 ~300px 并显示边框。全程 --color-* 设计 token，与 ProjectsTab 风格一致。 */
+   作为 .chat-tab-body（flex row）的首个子节点参与布局（push-overflow 式）：关闭时宽度收成 0
+   （不占位、不可交互），打开时展开到 296px 把右侧整列（.chat-tab-main，含 .conversation-bar）
+   整体右推。右侧整列 flex-basis 恒为 100%（app.css）不变窄，被推出窗口右缘的部分由
+   .chat-tab-body 的 overflow-x: clip 裁掉 —— 开/关只平移不改列宽，chat 区零 reflow。
+   全程 --color-* 设计 token，与 ProjectsTab 风格一致。 */
 
-/* 性能关键：不要动画 width。push 式布局里逐帧改 width 会让右侧 .chat-tab-main
-   每帧 relayout + 整块重绘聊天正文（0.18s 内 ~11 次整页重排），这是卡顿根因，
-   contain/will-change 都挡不住——它们隔离的是「内部变化往外漏」，而这里是「外部尺寸往内灌」。
-   改法：width 作为「空间预留」瞬时切换（每次开/关只 reflow 1 次），抽屉滑动交给
-   .conv-sidebar-inner 的 transform（GPU 合成层，动画期间 chat 区零 layout）。
-   开 / 关用 transition-delay 的差异错开 width 切换时机，纯 CSS、无需 JS 协调：
-     · 开：width 立即就位（delay 0）→ 让出空隙，inner 滑入填补；
-     · 关：inner 先滑出（0.18s），width 延迟 0.18s 再塌缩，避免内容提前回弹。 */
+/* 性能/同步关键：width 不加任何 transition——开/关两个方向都瞬时切换（一次平移、无逐帧 layout），
+   面板里按抽屉宽派生的 JS 布局值（convSidebarOpenWidthPx）与位移永远同拍，无错拍双跳。
+   开侧滑入动画由 .conv-sidebar-inner 的 transform 完成（GPU 合成层）：占位先瞬时出现，
+   inner 随即滑入填补；关侧随占位瞬时消失，布局响应速度优先。 */
 .conv-sidebar {
     flex: 0 0 0;
     width: 0;
@@ -17,15 +16,11 @@
     align-self: stretch;
     overflow: hidden;
     background: var(--color-bg);
-    /* 关：duration 0 → 宽度瞬时切换（不逐帧 relayout chat 区），delay 0.18s → 等 inner 滑出后再塌缩 */
-    transition: width 0s linear 0.18s, flex-basis 0s linear 0.18s;
     contain: layout paint;
 }
 .conv-sidebar.is-open {
     flex: 0 0 296px;
     width: 296px;
-    /* 开：宽度立即就位（delay 0）让出空隙，inner 随即滑入填补 */
-    transition: width 0s linear 0s, flex-basis 0s linear 0s;
 }
 
 .conv-sidebar-inner {
