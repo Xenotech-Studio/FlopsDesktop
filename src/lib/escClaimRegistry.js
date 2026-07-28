@@ -23,7 +23,14 @@ export function acquireEscClaim() {
   return () => {
     if (released) return;
     released = true;
-    escClaimCount -= 1;
+    // 递减推迟一个宏任务：浮层多在自己的 document keydown 监听里自关（document 先于
+    // window 派发），真实按键事件的两个监听之间栈清空会触发微任务检查点，React 就地
+    // flush 卸载 + effect cleanup ⇒ 同一次 keydown 走到 ChatTab 的 window gate 时
+    // isEscClaimActive()/aria-modal 都已是假，侧边栏被同一下 Esc 误开。推迟到宏任务
+    // 后，本次派发全程认领仍可见；下一次独立按键（含按住 repeat）才看到已释放。
+    setTimeout(() => {
+      escClaimCount -= 1;
+    }, 0);
   };
 }
 
