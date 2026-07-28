@@ -330,6 +330,53 @@ function cheapHash(s) {
   return h >>> 0;
 }
 
+/**
+ * 全局内容检索（Cocoder 全局搜索）：POST /api/cocoder/search_files → 执行端 tree_grep 引擎。
+ * 服务端契约（server.py cocoder_search_files）：body { device_id, query, path?, is_regex?, case_sensitive?, max_results? }；
+ * 返回 { ok, base_path, files:[{ path(相对 base_path、/ 分隔), matches:[{line,col,text}], matches_truncated? }],
+ *        file_count, total_matches, truncated, truncate_reason, files_scanned, elapsed_ms } | { ok:false, error }。
+ * 硬上限（产品确认）：max_results 200 / 单文件 1.5MB / 总超时 10s / 单行前截 10k。
+ * 旧执行端（无 executor.files.search 能力）→ 服务端 400 "missing capabilities"（callCocoderApi 抛错），
+ * 调用方以此判「需升级执行端」；非法正则等工具级失败是 200 + ok:false → 这里转抛 Error。
+ * 返回规范化：{ baseAbs, files:[{ relPath, absPath, matches:[{line,col,text}], matchesTruncated }],
+ *              fileCount, totalMatches, truncated, truncateReason, elapsedMs }。
+ * @param {object} p { session, deviceId, query, path, isRegex, caseSensitive, maxResults, signal }
+ */
+export async function cocoderSearchFiles({ session, deviceId, query, path, isRegex, caseSensitive, maxResults, signal }) {
+  const body = { device_id: deviceId, query: String(query ?? "") };
+  if (path) body.path = String(path);
+  if (typeof isRegex === "boolean") body.is_regex = isRegex;
+  if (typeof caseSensitive === "boolean") body.case_sensitive = caseSensitive;
+  if (Number.isFinite(maxResults)) body.max_results = maxResults;
+  const data = await callCocoderApi(session, "search_files", body, { signal });
+  if (data && data.ok === false) throw new Error(data.error || "search failed");
+  const baseAbs = String(data.base_path || path || "");
+  const files = (Array.isArray(data.files) ? data.files : []).map((f) => {
+    const relPath = String(f?.path || "");
+    return {
+      relPath,
+      absPath: pathJoin(baseAbs, relPath),
+      matches: (Array.isArray(f?.matches) ? f.matches : []).map((m) => ({
+        line: Number(m?.line) || 1,
+        col: Number(m?.col) || 1,
+        text: typeof m?.text === "string" ? m.text : "",
+      })),
+      matchesTruncated: Boolean(f?.matches_truncated),
+    };
+  });
+  return {
+    baseAbs,
+    files,
+    fileCount: Number.isFinite(data.file_count) ? data.file_count : files.length,
+    totalMatches: Number.isFinite(data.total_matches)
+      ? data.total_matches
+      : files.reduce((n, f) => n + f.matches.length, 0),
+    truncated: Boolean(data.truncated),
+    truncateReason: data.truncate_reason ? String(data.truncate_reason) : null,
+    elapsedMs: Number.isFinite(data.elapsed_ms) ? data.elapsed_ms : null,
+  };
+}
+
 /** 在线执行端列表。返回 [{ deviceId, name, online, capabilities }]（在线在前）。 */
 export async function cocoderListDevices({ session, signal }) {
   const url = `${baseUrl(session)}/api/local_executor/devices`;

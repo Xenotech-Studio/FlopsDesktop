@@ -177,6 +177,9 @@ export default function CocoderSearchPanel({
   const [selKey, setSelKey] = useState("");
   const inputRef = useRef(null);
   const bodyRef = useRef(null);
+  // 内容检索单飞：根id → 在途搜索的 AbortController。新一轮先掐同根旧搜索，
+  // abort 经 server 向执行端传播 cancel_tool，掐掉僵尸 tree_grep 线程。
+  const contentAbortRef = useRef(new Map());
   const rootsSig = roots.map((r) => r.id).join("\n");
 
   // ── 能力探测（主动）：拉一次设备列表，capabilities 明确缺 executor.files.search 的根不发内容检索 ──
@@ -237,12 +240,16 @@ export default function CocoderSearchPanel({
       setContentRes({ status: "ok", groups: [], totalMatches: 0, fileCount: 0, capped: false, timedOut: false, errors: [], upgradeRoots: [...proactiveUpgradeRoots] });
       return undefined;
     }
-    const ctrl = new AbortController();
+    const abortMap = contentAbortRef.current;
     let alive = true;
     setContentRes((prev) => ({ ...prev, status: "loading" }));
     (async () => {
       const per = await Promise.all(
         targets.map(async (root) => {
+          // 单飞：同根旧搜索先 abort（effect cleanup 之外的兜底），再登记新 controller
+          abortMap.get(root.id)?.abort();
+          const ctrl = new AbortController();
+          abortMap.set(root.id, ctrl);
           try {
             const r = await cocoderSearchFiles({
               session,
@@ -258,6 +265,8 @@ export default function CocoderSearchPanel({
           } catch (e) {
             if (e?.name === "AbortError") return { root, aborted: true };
             return { root, ok: false, error: String(e?.message || e) };
+          } finally {
+            if (abortMap.get(root.id) === ctrl) abortMap.delete(root.id);
           }
         }),
       );
@@ -292,7 +301,8 @@ export default function CocoderSearchPanel({
     })();
     return () => {
       alive = false;
-      ctrl.abort();
+      for (const c of contentAbortRef.current.values()) c.abort();
+      contentAbortRef.current.clear();
     };
     // proactiveUpgradeRoots 以 id 串入依赖（数组引用每次都新）。
   }, [mode, debouncedQuery, isRegex, caseSensitive, rootsSig, session, proactiveUpgradeRoots.map((r) => r.id).join("\n")]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -573,7 +583,7 @@ export default function CocoderSearchPanel({
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => setCaseSensitive((v) => !v)}
             >
-              <CaseSensitive size={12} aria-hidden />
+              <CaseSensitive size={14} aria-hidden />
             </button>
             <button
               type="button"
@@ -584,7 +594,7 @@ export default function CocoderSearchPanel({
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => setIsRegex((v) => !v)}
             >
-              <Regex size={12} aria-hidden />
+              <Regex size={14} aria-hidden />
             </button>
           </>
         ) : null}
@@ -662,7 +672,7 @@ export default function CocoderSearchPanel({
                     {isCollapsed ? <ChevronRight size={12} aria-hidden /> : <ChevronDown size={12} aria-hidden />}
                     <CocoderFileIcon name={fileName} size={13} />
                     <span className="cocoder-search-groupname">{fileName}</span>
-                    <span className="cocoder-search-groupdir">{multiRoot ? `${g.root.label}${dir ? "/" : ""}${dir}` : dir}</span>
+                    <span className="cocoder-search-groupdir">{multiRoot ? g.absPath : dir}</span>
                     <span className="cocoder-search-groupcount">{g.matches.length}</span>
                   </div>
                   {!isCollapsed

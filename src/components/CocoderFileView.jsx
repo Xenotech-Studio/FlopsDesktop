@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { FileText, Loader2, RefreshCw, AlertTriangle, ChevronRight, Monitor, Circle, Check, X, WrapText, AlignLeft, Palette, Shield, ShieldCheck } from "lucide-react";
+import { FileText, Loader2, RefreshCw, AlertTriangle, ChevronRight, ChevronUp, ChevronDown, Monitor, Circle, Check, X, WrapText, AlignLeft, Palette, Shield, ShieldCheck, CaseSensitive, Regex, Replace, ReplaceAll } from "lucide-react";
 import { EditorState, Compartment, StateField, StateEffect } from "@codemirror/state";
 import {
   EditorView,
@@ -12,6 +12,21 @@ import {
   drawSelection,
 } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
+import {
+  search,
+  searchKeymap,
+  highlightSelectionMatches,
+  SearchQuery,
+  setSearchQuery,
+  getSearchQuery,
+  findNext,
+  findPrevious,
+  replaceNext,
+  replaceAll,
+  openSearchPanel,
+  closeSearchPanel,
+  searchPanelOpen,
+} from "@codemirror/search";
 import { bracketMatching, indentOnInput } from "@codemirror/language";
 import { javascript } from "@codemirror/lang-javascript";
 import { python } from "@codemirror/lang-python";
@@ -42,6 +57,8 @@ const POLL_INTERVAL_MS = 500;
 /** 执行端不支持 local_stat_file 时的轮询间隔（ms）：此时每次探测是一个 read_file（头 48 行），
  *  必须降频——与刷新按钮 tooltip 的「每 4 秒自动检查更新」承诺一致。 */
 const POLL_INTERVAL_FALLBACK_MS = 4000;
+/** 搜索匹配计数上限：达到后停止遍历显示 999+，防超大文件 + 单字符 query 全量数完卡顿。 */
+const MATCH_COUNT_CAP = 999;
 
 /** 按扩展名挑 CodeMirror 语言扩展；无匹配返回 null（纯文本）。 */
 function languageExtFor(name) {
@@ -115,6 +132,28 @@ const revealField = StateField.define({
   provide: (f) => EditorView.decorations.from(f),
 });
 
+/** CM6 内置 UI 中文文案：经 state.phrase 查表，键为源码里的英文原文。搜索面板已自绘（悬浮 widget），
+ *  本表仍服务 Mod-Alt-G 跳行 dialog 与搜索命中的 aria 播报（"current match"/"on line"）。 */
+const cmSearchPhrases = EditorState.phrases.of({
+  "Find": "查找",
+  "Replace": "替换",
+  "next": "下一个",
+  "previous": "上一个",
+  "all": "全部",
+  "match case": "区分大小写",
+  "by word": "全词匹配",
+  "regexp": "正则",
+  "replace": "替换",
+  "replace all": "全部替换",
+  "close": "关闭",
+  "current match": "当前匹配",
+  "on line": "于第",
+  "replaced $ matches": "已替换 $ 处匹配",
+  "replaced match on line $": "已替换第 $ 行的匹配",
+  "Go to line": "跳转到行",
+  "go": "跳转",
+});
+
 /** CodeMirror 基础布局主题：只管字号/等宽字体/内边距，颜色（底色/前景/行号/选区）交由四套配色主题控制。 */
 const cmBaseTheme = EditorView.theme({
   "&": { height: "100%", fontSize: "11.5px" },
@@ -157,6 +196,20 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
   themeModeRef.current = themeMode;
   const [saveStatus, setSaveStatus] = useState("idle"); // idle|dirty|saving|saved|error
   const [extChanged, setExtChanged] = useState(false); // 外部已改动且本地有未保存改动
+
+  // ── 悬浮查找/替换 widget（自绘，替代 @codemirror/search 内置面板；开合以 CM panel 态为准）──
+  const [findOpen, setFindOpen] = useState(false);
+  const [replaceOpen, setReplaceOpen] = useState(false);
+  const [findText, setFindText] = useState("");
+  const [replaceText, setReplaceText] = useState("");
+  const [caseSensitive, setCaseSensitive] = useState(false);
+  const [regexFlag, setRegexFlag] = useState(false);
+  const [matchInfo, setMatchInfo] = useState(null); // null | { current, total, overflow }
+  const findOpenRef = useRef(false);
+  findOpenRef.current = findOpen;
+  const findInputRef = useRef(null);
+  const pendingFindFocusRef = useRef(false); // widget 尚未渲染时收到聚焦请求 → 渲染后补
+  const recountRafRef = useRef(0);
 
   // ── 命令式 CodeMirror 句柄 & 状态镜像（供闭包/回调读最新值，避开 stale closure）──
   const reqRef = useRef(0);
@@ -332,6 +385,188 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
     });
   };
 
+  /* ───────────────────────── 文件内搜索（悬浮 widget）─────────────────────────
+   * @codemirror/search 的命中高亮（cm-searchMatch）只在其内部「panel 打开」态渲染，
+   * 因此不脱离 panel 状态机：createPanel 返回隐藏占位（见 buildState），mount/destroy 桥回
+   * React 开合 widget；query/导航/替换全走官方 API（setSearchQuery/findNext/replaceAll…）。 */
+
+  /** 用 React 态（可被 over 覆写）组一个 SearchQuery dispatch 进 CM。返回 query 供调用方判 valid。 */
+  const commitSearchQuery = (over = {}) => {
+    const view = viewRef.current;
+    if (!view) return null;
+    const q = new SearchQuery({
+      search: over.search !== undefined ? over.search : findText,
+      replace: over.replace !== undefined ? over.replace : replaceText,
+      caseSensitive: over.caseSensitive !== undefined ? over.caseSensitive : caseSensitive,
+      regexp: over.regexp !== undefined ? over.regexp : regexFlag,
+      literal: true, // 对齐 VS Code：非正则模式按字面匹配，不把 \n\t 当转义
+    });
+    view.dispatch({ effects: setSearchQuery.of(q) });
+    return q;
+  };
+
+  /** rAF 合并计数重算：一次操作常触发多个 CM update（setSearchQuery + findNext 两次 dispatch）。 */
+  const scheduleRecount = () => {
+    if (recountRafRef.current) return;
+    recountRafRef.current = requestAnimationFrame(() => {
+      recountRafRef.current = 0;
+      handlersRef.current.recountMatches?.();
+    });
+  };
+
+  // 遍历全文数命中 + 当前序号（≤ 选区起点的命中数）。上限 MATCH_COUNT_CAP 处截断显示 999+。
+  handlersRef.current.recountMatches = () => {
+    const view = viewRef.current;
+    if (!view) return;
+    const q = getSearchQuery(view.state);
+    if (!q.search) {
+      setMatchInfo(null);
+      return;
+    }
+    if (!q.valid) {
+      setMatchInfo({ current: 0, total: 0, overflow: false }); // 非法正则视同无结果
+      return;
+    }
+    const sel = view.state.selection.main;
+    let total = 0;
+    let current = 0;
+    let overflow = false;
+    const cursor = q.getCursor(view.state);
+    for (let m = cursor.next(); !m.done; m = cursor.next()) {
+      if (total >= MATCH_COUNT_CAP) {
+        overflow = true;
+        break;
+      }
+      total += 1;
+      if (m.value.from <= sel.from) current = total;
+    }
+    setMatchInfo({ current, total, overflow });
+  };
+
+  // CM updateListener 转发：widget 开着时，文档/选区/搜索词变化都会改变计数或当前序号。
+  handlersRef.current.onSearchUpdate = (u) => {
+    if (!findOpenRef.current) return;
+    const touched =
+      u.docChanged ||
+      u.selectionSet ||
+      u.transactions.some((tr) => tr.effects.some((e) => e.is(setSearchQuery)));
+    if (touched) scheduleRecount();
+  };
+
+  // 隐藏占位 panel mount/destroy → React 开合。开：从 CM 回读 query（openSearchPanel 已按
+  // 「选区优先、否则上次搜索词」种好），同步到受控输入框。
+  handlersRef.current.onSearchPanelOpened = () => {
+    const view = viewRef.current;
+    if (view) {
+      const q = getSearchQuery(view.state);
+      setFindText(q.search || "");
+      setCaseSensitive(!!q.caseSensitive);
+      setRegexFlag(!!q.regexp);
+      if (q.replace) setReplaceText(q.replace);
+    }
+    setFindOpen(true);
+    scheduleRecount();
+  };
+  handlersRef.current.onSearchPanelClosed = () => {
+    setFindOpen(false);
+    setReplaceOpen(false);
+    setMatchInfo(null);
+  };
+
+  const focusFindInput = () => {
+    const el = findInputRef.current;
+    if (el) {
+      el.focus();
+      el.select();
+    } else {
+      pendingFindFocusRef.current = true; // 本次 render 尚无 widget，交给下方 effect 补聚焦
+    }
+  };
+  useEffect(() => {
+    if (findOpen && pendingFindFocusRef.current) {
+      pendingFindFocusRef.current = false;
+      const el = findInputRef.current;
+      if (el) {
+        el.focus();
+        el.select();
+      }
+    }
+  }, [findOpen]);
+
+  // Mod-F（编辑器焦点内）：首开走 openSearchPanel（种词 + mount 桥回）；已开时它查不到
+  // [main-field] 会静默返回，自行补 VS Code 行为——有单行选区则用选区换词，然后聚焦全选输入框。
+  handlersRef.current.openFind = () => {
+    const view = viewRef.current;
+    if (!view) return;
+    const wasOpen = searchPanelOpen(view.state);
+    openSearchPanel(view);
+    if (wasOpen) {
+      const sel = view.state.selection.main;
+      if (!sel.empty && sel.to - sel.from <= 100) {
+        const text = view.state.sliceDoc(sel.from, sel.to);
+        if (text && !text.includes("\n")) {
+          setFindText(text);
+          commitSearchQuery({ search: text });
+        }
+      }
+    }
+    focusFindInput();
+  };
+
+  const closeFind = () => {
+    const view = viewRef.current;
+    if (view) {
+      closeSearchPanel(view); // → 占位 panel destroy → onSearchPanelClosed 收 React 态
+      view.focus(); // 焦点在 widget 输入框（panel dom 之外），closeSearchPanel 不会代还
+    } else {
+      setFindOpen(false);
+    }
+  };
+
+  const onFindInputChange = (e) => {
+    const v = e.target.value;
+    setFindText(v);
+    const q = commitSearchQuery({ search: v });
+    const view = viewRef.current;
+    if (view && q && q.valid) {
+      // VS Code 式即输即跳。先把选区收拢到起点：findNext 从选区尾开始，否则加长搜索词
+      // （con → conc）会跳过原位命中直奔下一处。
+      const sel = view.state.selection.main;
+      if (!sel.empty) view.dispatch({ selection: { anchor: sel.from } });
+      findNext(view);
+    }
+  };
+  const onFindInputKeyDown = (e) => {
+    const view = viewRef.current;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (view) (e.shiftKey ? findPrevious : findNext)(view);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeFind();
+    } else if ((e.metaKey || e.ctrlKey) && (e.key === "f" || e.key === "F")) {
+      e.preventDefault();
+      e.currentTarget.select();
+    }
+  };
+  const onReplaceInputChange = (e) => {
+    const v = e.target.value;
+    setReplaceText(v);
+    commitSearchQuery({ replace: v });
+  };
+  const onReplaceInputKeyDown = (e) => {
+    const view = viewRef.current;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (view) replaceNext(view);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeFind();
+    }
+  };
+
   /* ───────────────────────── CodeMirror 生命周期 ───────────────────────── */
 
   const buildState = (content) =>
@@ -354,15 +589,38 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
         langCompRef.current.of(languageExtFor(fileName) || []),
         themeCompRef.current.of(pickCocoderTheme(themeModeRef.current, dark)),
         wrapCompRef.current.of(wrapRef.current ? [EditorView.lineWrapping] : []),
+        // 文件内搜索（Cmd/Ctrl+F 查找 + 替换 + Cmd+D 选中下一个同词）：UI 为自绘悬浮 widget，
+        // panel 系统只挂一个隐藏占位当「搜索态」开关（命中高亮/Esc 关闭/findNext 兜底均以其为准），
+        // mount/destroy 桥回 React。.cm-panels-top 在 cocoder-desktop.css 里整体隐藏。
+        search({
+          top: true,
+          literal: true,
+          createPanel: () => {
+            const dom = document.createElement("div");
+            dom.style.display = "none";
+            return {
+              dom,
+              top: true,
+              mount: () => handlersRef.current.onSearchPanelOpened?.(),
+              destroy: () => handlersRef.current.onSearchPanelClosed?.(),
+            };
+          },
+        }),
+        highlightSelectionMatches(),
+        cmSearchPhrases,
         keymap.of([
           { key: "Mod-s", preventDefault: true, run: () => (handlersRef.current.saveNow?.(), true) },
           { key: "Mod-l", preventDefault: true, run: () => (handlersRef.current.insertSelectionRef?.(), true) },
+          // 先于 searchKeymap 接管 Mod-F：openSearchPanel 对无 [main-field] 的自绘 panel 只会开态不聚焦
+          { key: "Mod-f", preventDefault: true, run: () => (handlersRef.current.openFind?.(), true) },
           indentWithTab,
           ...defaultKeymap,
+          ...searchKeymap,
           ...historyKeymap,
         ]),
         EditorView.updateListener.of((u) => {
           if (u.docChanged) handlersRef.current.onDocChanged?.();
+          handlersRef.current.onSearchUpdate?.(u);
         }),
         revealField,
         cmBaseTheme,
@@ -458,6 +716,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
       if (savedFadeRef.current) clearTimeout(savedFadeRef.current);
       if (revealTimerRef.current) clearTimeout(revealTimerRef.current);
+      if (recountRafRef.current) cancelAnimationFrame(recountRafRef.current);
     },
     [],
   );
@@ -707,6 +966,144 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
         ) : null}
 
         {showEditorHost ? <div className="cocoder-cm-host" ref={hostRef} /> : null}
+
+        {showEditorHost && findOpen ? (
+          <div className="cocoder-find" role="search">
+            <button
+              type="button"
+              className="cocoder-find-expander"
+              title={replaceOpen ? "收起替换" : "展开替换"}
+              aria-label="切换替换"
+              aria-expanded={replaceOpen}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => setReplaceOpen((v) => !v)}
+            >
+              {replaceOpen ? <ChevronDown size={12} aria-hidden /> : <ChevronRight size={12} aria-hidden />}
+            </button>
+            <div className="cocoder-find-main">
+              <div className="cocoder-find-row">
+                <div className="cocoder-find-inputwrap">
+                  <input
+                    ref={findInputRef}
+                    className="cocoder-find-input"
+                    value={findText}
+                    placeholder="查找"
+                    spellCheck={false}
+                    onChange={onFindInputChange}
+                    onKeyDown={onFindInputKeyDown}
+                    aria-label="查找"
+                  />
+                  <button
+                    type="button"
+                    className={`cocoder-find-ibtn${caseSensitive ? " is-active" : ""}`}
+                    title="区分大小写"
+                    aria-label="区分大小写"
+                    aria-pressed={caseSensitive}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      const n = !caseSensitive;
+                      setCaseSensitive(n);
+                      commitSearchQuery({ caseSensitive: n });
+                    }}
+                  >
+                    <CaseSensitive size={16} aria-hidden />
+                  </button>
+                  <button
+                    type="button"
+                    className={`cocoder-find-ibtn${regexFlag ? " is-active" : ""}`}
+                    title="正则表达式"
+                    aria-label="正则表达式"
+                    aria-pressed={regexFlag}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      const n = !regexFlag;
+                      setRegexFlag(n);
+                      commitSearchQuery({ regexp: n });
+                    }}
+                  >
+                    <Regex size={16} aria-hidden />
+                  </button>
+                </div>
+                <span className={`cocoder-find-count${matchInfo && matchInfo.total === 0 ? " is-none" : ""}`} aria-live="polite">
+                  {matchInfo
+                    ? matchInfo.total === 0
+                      ? "无结果"
+                      : `${Math.min(Math.max(1, matchInfo.current), matchInfo.total)}/${matchInfo.total}${matchInfo.overflow ? "+" : ""}`
+                    : ""}
+                </span>
+                <button
+                  type="button"
+                  className="cocoder-find-btn"
+                  title="上一个匹配 (Shift+Enter)"
+                  aria-label="上一个匹配"
+                  disabled={!matchInfo || !matchInfo.total}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => viewRef.current && findPrevious(viewRef.current)}
+                >
+                  <ChevronUp size={14} aria-hidden />
+                </button>
+                <button
+                  type="button"
+                  className="cocoder-find-btn"
+                  title="下一个匹配 (Enter)"
+                  aria-label="下一个匹配"
+                  disabled={!matchInfo || !matchInfo.total}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => viewRef.current && findNext(viewRef.current)}
+                >
+                  <ChevronDown size={14} aria-hidden />
+                </button>
+                <button
+                  type="button"
+                  className="cocoder-find-btn"
+                  title="关闭 (Esc)"
+                  aria-label="关闭搜索"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={closeFind}
+                >
+                  <X size={14} aria-hidden />
+                </button>
+              </div>
+              {replaceOpen ? (
+                <div className="cocoder-find-row">
+                  <div className="cocoder-find-inputwrap">
+                    <input
+                      className="cocoder-find-input"
+                      value={replaceText}
+                      placeholder="替换"
+                      spellCheck={false}
+                      onChange={onReplaceInputChange}
+                      onKeyDown={onReplaceInputKeyDown}
+                      aria-label="替换"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    className="cocoder-find-btn"
+                    title="替换 (Enter)"
+                    aria-label="替换"
+                    disabled={!matchInfo || !matchInfo.total}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => viewRef.current && replaceNext(viewRef.current)}
+                  >
+                    <Replace size={14} aria-hidden />
+                  </button>
+                  <button
+                    type="button"
+                    className="cocoder-find-btn"
+                    title="全部替换"
+                    aria-label="全部替换"
+                    disabled={!matchInfo || !matchInfo.total}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => viewRef.current && replaceAll(viewRef.current)}
+                  >
+                    <ReplaceAll size={14} aria-hidden />
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
 
         {state.status === "ok" && mode === "readonly" ? (
           <div className="cocoder-view-virt" style={{ height: totalHeight }}>

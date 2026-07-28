@@ -22,6 +22,8 @@
   min-height: 0;
   height: 100%;
   font-size: 13px;
+  /* 全局搜索浮层（.cocoder-search-panel，absolute）的定位容器 */
+  position: relative;
   /* 整棵树 UI chrome（行、加载/空目录/失败提示、空态、报错横幅、header）禁文本选中。
      none 会穿透到 user-select:auto 的后代，行/图标/文件名无需逐个再写。
      portal 到 body 的右键菜单不在此子树内，见 .cocoder-tree-root-menu 单独补。 */
@@ -57,6 +59,7 @@
   border-radius: 4px;
   color: var(--color-text-primary);
   box-sizing: border-box;
+  outline: none; /* 树行靠背景色标识激活/悬停，不要浏览器默认焦点框 */
 }
 
 /* 覆盖 cowriter-flowdoc-tree-row 的 30px min-height + 8px padding-right，代码目录行更紧凑 */
@@ -834,8 +837,9 @@ html[data-theme="dark"] .cocoder-tree-body:hover::-webkit-scrollbar-thumb:hover 
 }
 .cocoder-view-truncated svg { flex-shrink: 0; }
 
-/* ── CodeMirror 编辑器宿主：撑满 body，由 CodeMirror 自身 .cm-scroller 滚动 ── */
-.cocoder-view-body--editor { overflow: hidden; }
+/* ── CodeMirror 编辑器宿主：撑满 body，由 CodeMirror 自身 .cm-scroller 滚动 ──
+   position: relative 兼作 .cocoder-find 悬浮搜索 widget 的定位锚点 */
+.cocoder-view-body--editor { overflow: hidden; position: relative; }
 .cocoder-cm-host { height: 100%; min-height: 0; }
 .cocoder-cm-host .cm-editor { height: 100%; }
 .cocoder-cm-host .cm-scroller { outline: none; }
@@ -925,6 +929,206 @@ button.cocoder-save-indi--error:hover { background: color-mix(in srgb, var(--col
   cursor: pointer;
 }
 .cocoder-view-extbanner button:hover { background: color-mix(in srgb, var(--color-warning, #c2410c) 15%, transparent); }
+
+/* ── CM panel 系统残留样式 ──
+   Cmd/Ctrl+F 搜索 UI 已自绘（下方 .cocoder-find 悬浮 widget），panel 系统里只剩：
+   顶部 = 搜索态的隐藏占位（整体藏掉，免得 CM baseTheme 的容器边框画出一条线）；
+   底部 = Mod-Alt-G 跳行 dialog（.cm-textfield/.cm-button 样式为它保留）。
+   CM 的 baseTheme 样式随视图创建动态注入 <head>（后置加载会赢同特指性并列），这里统一抬到
+   (0,3,0)（.cocoder-cm-host .cm-editor .xxx）压过注入的 .ͼx .xxx (0,2,0)，免用 !important。
+   色值全走 :root 级跨主题变量 + fallback，暗色用 html[data-theme] 覆盖（对齐本文件既有模式）。 */
+.cocoder-cm-host .cm-editor .cm-panels {
+  background: var(--color-bg, #ffffff);
+  color: var(--color-text, #111111);
+  border: none;
+  z-index: 3;
+}
+.cocoder-cm-host .cm-editor .cm-panels-top { display: none; }
+.cocoder-cm-host .cm-editor .cm-textfield {
+  border: 1px solid var(--color-border-strong, var(--color-border, #d4d4d4));
+  border-radius: 5px;
+  background: var(--color-bg-muted, #f9fafb);
+  color: var(--color-text, #111111);
+  font-size: 11.5px;
+  padding: 3px 7px;
+  outline: none;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.cocoder-cm-host .cm-editor .cm-textfield:focus {
+  border-color: var(--color-text-subtle, #737373);
+  background: var(--color-bg, #ffffff);
+}
+.cocoder-cm-host .cm-editor .cm-button {
+  background: var(--color-bg, #ffffff);
+  background-image: none; /* 盖掉 CM 默认的渐变底 */
+  border: 1px solid var(--color-border-strong, #d4d4d4);
+  border-radius: 5px;
+  color: var(--color-text-body, #333333);
+  font-size: 11px;
+  padding: 3px 8px;
+  cursor: pointer;
+}
+.cocoder-cm-host .cm-editor .cm-button:hover { background: var(--color-bg-muted, #f3f4f6); }
+/* 命中高亮：其余命中淡黄描边、当前命中加深；选中同词（highlightSelectionMatches）灰底 */
+.cocoder-cm-host .cm-editor .cm-searchMatch {
+  background-color: color-mix(in srgb, var(--color-warning, #f59e0b) 22%, transparent);
+  outline: 1px solid color-mix(in srgb, var(--color-warning, #f59e0b) 35%, transparent);
+}
+.cocoder-cm-host .cm-editor .cm-searchMatch.cm-searchMatch-selected {
+  background-color: color-mix(in srgb, var(--color-warning, #f59e0b) 45%, transparent);
+}
+.cocoder-cm-host .cm-editor .cm-selectionMatch { background-color: rgba(128, 128, 128, 0.18); }
+html[data-theme="dark"] .cocoder-cm-host .cm-editor .cm-panels {
+  background: var(--color-bg, #1e1e1e);
+  color: var(--color-text, #eeeeee);
+}
+html[data-theme="dark"] .cocoder-cm-host .cm-editor .cm-textfield {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.16);
+  color: var(--color-text, #eeeeee);
+}
+html[data-theme="dark"] .cocoder-cm-host .cm-editor .cm-textfield:focus {
+  border-color: rgba(255, 255, 255, 0.35);
+  background: rgba(255, 255, 255, 0.03);
+}
+html[data-theme="dark"] .cocoder-cm-host .cm-editor .cm-button {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.16);
+  color: var(--color-text, #eeeeee);
+}
+html[data-theme="dark"] .cocoder-cm-host .cm-editor .cm-button:hover { background: rgba(255, 255, 255, 0.14); }
+html[data-theme="dark"] .cocoder-cm-host .cm-editor .cm-selectionMatch { background-color: rgba(160, 160, 160, 0.22); }
+
+/* ── 悬浮查找/替换 widget（自绘，VS Code 风格：编辑区右上角、icon-first）──
+   由 CocoderFileView React 渲染，绝对定位在 .cocoder-view-body--editor 右上；
+   上贴顶、只圆下两角 + 投影，对齐 VS Code find widget 的形态。toggle 激活态用
+   --color-warning 琥珀色系——与 .cm-searchMatch 命中高亮同色，视觉上互为呼应。 */
+.cocoder-find {
+  position: absolute;
+  top: 0;
+  right: 14px; /* 让开 CM 纵向滚动条 */
+  z-index: 5;
+  display: flex;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 2px 6px 2px 2px; /* 纵向 2px：2 + 输入行 24 + 2 = 28，对齐 --cowriter-doc-tab-capsule-height；展开替换行 2+24+4+24+2 = 56 = 2×28 */
+  background: var(--color-bg, #ffffff);
+  border: 1px solid var(--color-border, #e5e5e5); /* 与搜索面板容器同 token */
+  border-top: none;
+  border-radius: 0 0 6px 6px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+  font-size: 12px; /* 控件层字号，对齐搜索面板输入行/代码 tab */
+}
+.cocoder-find-expander {
+  flex-shrink: 0;
+  align-self: stretch;
+  width: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-text-subtle, #737373);
+  cursor: pointer;
+  padding: 0;
+}
+.cocoder-find-expander:hover { background: rgba(0, 0, 0, 0.07); color: var(--color-text, #111111); }
+.cocoder-find-main { display: flex; flex-direction: column; gap: 4px; }
+.cocoder-find-row { display: flex; align-items: center; gap: 3px; }
+.cocoder-find-inputwrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  width: 200px;
+  min-height: 24px; /* 替换行无内嵌 toggle 撑高，兜底与查找行同高 */
+  padding: 1px 3px 1px 7px; /* 纵向 1px：内容高 20px(ibtn) + 2 + 边框 2 = 整行 24px */
+  border: 1px solid var(--color-border, #e5e5e5);
+  border-radius: 6px;
+  background: transparent;
+  transition: border-color 0.15s ease;
+}
+.cocoder-find-inputwrap:focus-within {
+  border-color: color-mix(in srgb, var(--color-border, #e5e5e5) 65%, var(--color-text, #111111));
+}
+.cocoder-find-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--color-text, #111111);
+  font-size: 12px; /* 控件层：与搜索面板输入框一致；11.5 只留给结果里的代码文本 */
+  font-family: inherit;
+  padding: 0;
+  height: 16px;
+  min-height: 0; /* app.css 全局 input{min-height:36px} 优先于 height，必须显式归零 */
+}
+.cocoder-find-input::placeholder { color: var(--color-text-tertiary, #a3a3a3); }
+.cocoder-find-ibtn,
+.cocoder-find-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-text-subtle, #737373);
+  cursor: pointer;
+  padding: 0;
+}
+/* 图标按钮 hover 统一 token：alpha 黑在白底/muted 输入底上都可见（--color-bg-muted 在 muted 底上会隐形） */
+.cocoder-find-btn:hover:not(:disabled),
+.cocoder-find-ibtn:hover { background: rgba(0, 0, 0, 0.07); color: var(--color-text, #111111); }
+.cocoder-find-ibtn.is-active {
+  background: color-mix(in srgb, var(--color-warning, #f59e0b) 22%, transparent);
+  color: var(--color-text, #111111);
+}
+.cocoder-find-btn:disabled { opacity: 0.35; cursor: default; }
+.cocoder-find-count {
+  flex-shrink: 0;
+  min-width: 46px;
+  text-align: center;
+  font-size: 10.5px; /* 微数字层：与结果区行号/计数徽章一致 */
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-tertiary, #a3a3a3);
+  white-space: nowrap;
+  user-select: none;
+}
+.cocoder-find-count.is-none { color: var(--color-warning, #c2410c); }
+html[data-theme="dark"] .cocoder-find {
+  background: var(--color-bg, #1e1e1e);
+  border-color: rgba(255, 255, 255, 0.12);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.45);
+}
+/* 暗色静息态：全局 --color-text-subtle(#686868) 是给对话正文压暗调的，控件图标上不够亮，改用 --dt-text-dim */
+html[data-theme="dark"] .cocoder-find-expander,
+html[data-theme="dark"] .cocoder-find-ibtn,
+html[data-theme="dark"] .cocoder-find-btn { color: var(--dt-text-dim, #969696); }
+/* --color-warning 全局未定义 → fallback #c2410c 深橙在暗底不可读，暗色换亮琥珀 */
+html[data-theme="dark"] .cocoder-find-count.is-none { color: #fbbf24; }
+html[data-theme="dark"] .cocoder-find-inputwrap {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+html[data-theme="dark"] .cocoder-find-inputwrap:focus-within {
+  border-color: rgba(255, 255, 255, 0.35);
+  background: rgba(255, 255, 255, 0.03);
+}
+html[data-theme="dark"] .cocoder-find-input { color: var(--color-text, #eeeeee); }
+html[data-theme="dark"] .cocoder-find-expander:hover,
+html[data-theme="dark"] .cocoder-find-ibtn:hover,
+html[data-theme="dark"] .cocoder-find-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--color-text, #eeeeee);
+}
+html[data-theme="dark"] .cocoder-find-ibtn.is-active {
+  background: color-mix(in srgb, var(--color-warning, #f59e0b) 30%, transparent);
+  color: var(--color-text, #eeeeee);
+}
 
 /* ── CodeMirror 选中颜色：选中灰色、失焦略淡 ── */
 .cocoder-cm-host .cm-editor .cm-selectionBackground,
@@ -1286,3 +1490,341 @@ html[data-theme="dark"] .cocoder-terminal-host {
 .cocoder-terminal-host .xterm .xterm-scrollable-element > .scrollbar.horizontal {
   display: none !important;
 }
+
+/* ── Cocoder 全局搜索浮层（树侧栏 Ctrl/Cmd+F，VS Code 搜索面板式）──
+   absolute 覆盖 .cocoder-tree（定位容器见其 position:relative），宽树外置列 / 内嵌抽屉两个
+   渲染点共用。树挂在 .ftc-root 之外：一律 :root 级变量 + fallback，暗色 html[data-theme] 覆盖。 */
+.cocoder-search-panel {
+  position: absolute;
+  top: 52px;
+  left: 0px;
+  right: 14px;
+  max-height: calc(100% - 16px);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  background: var(--color-bg, #ffffff);
+  border: 1px solid var(--color-border, #e5e5e5);
+  border-radius: 15px;
+  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.18);
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+html[data-theme="dark"] .cocoder-search-panel {
+  background: var(--color-bg, #1e1e1e);
+  border-color: rgba(255, 255, 255, 0.12);
+  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.5);
+}
+
+.cocoder-search-head {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 8px 0 10px;
+}
+.cocoder-search-tabs {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  height: 24px;
+  border-radius: 6px;
+  background: var(--color-bg-muted, #f3f4f6);
+}
+.cocoder-search-tab {
+  border: none;
+  background: transparent;
+  font-size: 11.5px; /* 对齐下方搜索结果行 */
+  line-height: 1.4;
+  padding: 0 10px; /* 高度由容器 28px - 2×2px padding 撑出，无需纵向 padding */
+  border-radius: 4px; /* 与外容器 6px - 2px padding 同心 */
+  color: var(--color-text-subtle, #737373);
+  cursor: pointer;
+}
+.cocoder-search-tab:not(.cocoder-search-tab--active):hover { color: var(--color-text, #111111); }
+.cocoder-search-tab--active {
+  background: var(--color-bg, #ffffff);
+  color: var(--color-text, #111111);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+html[data-theme="dark"] .cocoder-search-tabs { background: rgba(255, 255, 255, 0.08); }
+html[data-theme="dark"] .cocoder-search-tab { color: var(--dt-text-dim, #969696); }
+html[data-theme="dark"] .cocoder-search-tab:not(.cocoder-search-tab--active):hover { color: var(--color-text, #eeeeee); }
+html[data-theme="dark"] .cocoder-search-tab--active {
+  background: rgba(255, 255, 255, 0.14);
+  color: var(--color-text, #eeeeee);
+  box-shadow: none;
+}
+.cocoder-search-close {
+  margin-left: auto;
+  flex-shrink: 0;
+  width: 20px; /* 图标按钮统一 20×20 / r4（对齐 find widget btn 与输入行 opt） */
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-text-subtle, #737373);
+  cursor: pointer;
+  padding: 0; /* UA 默认 1px 6px 会把 flex 子项 svg 横向压扁（20-12=8px < 图标 14px） */
+}
+.cocoder-search-close:hover { background: rgba(0, 0, 0, 0.07); color: var(--color-text, #111111); }
+/* 暗色静息态：全局 --color-text-subtle(#686868) 为对话正文调校，控件/次要文字统一抬到 --dt-text-dim */
+html[data-theme="dark"] .cocoder-search-close { color: var(--dt-text-dim, #969696); }
+html[data-theme="dark"] .cocoder-search-close:hover { background: rgba(255, 255, 255, 0.12); color: var(--color-text, #eeeeee); }
+
+.cocoder-search-inputrow {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 8px 10px 0 11px;
+  min-height: 28px;
+  padding: 3px 3px 3px 9px;
+  border: 1px solid var(--color-border, #e5e5e5);
+  border-radius: 6px;
+  background: transparent;
+  transition: border-color 0.15s ease;
+}
+.cocoder-search-inputrow:focus-within {
+  border-color: color-mix(in srgb, var(--color-border, #e5e5e5) 65%, var(--color-text, #111111));
+}
+.cocoder-search-inputicon { flex-shrink: 0; color: var(--color-text-subtle, #737373); }
+.cocoder-search-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  font-size: 12px;
+  padding: 0;
+  height: 16px;
+  min-height: 0; /* app.css 全局 input{min-height:36px} 优先于 height，必须显式归零 */
+  color: var(--color-text, #111111);
+}
+.cocoder-search-input::placeholder { color: var(--color-text-tertiary, #a3a3a3); }
+.cocoder-search-opt {
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-text-subtle, #737373); /* fallback 与 find widget ibtn 一致 */
+  cursor: pointer;
+  padding: 0; /* UA 默认 1px 6px 会把 flex 子项 svg 横向压扁（20-12=8px < 图标 16px） */
+}
+.cocoder-search-opt:hover { background: rgba(0, 0, 0, 0.07); color: var(--color-text, #111111); }
+/* 激活态与 find widget toggle / <mark> 命中高亮同琥珀系 */
+.cocoder-search-opt--on,
+.cocoder-search-opt--on:hover {
+  background: color-mix(in srgb, var(--color-warning, #f59e0b) 22%, transparent);
+  color: var(--color-text, #111111);
+}
+html[data-theme="dark"] .cocoder-search-inputrow {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+html[data-theme="dark"] .cocoder-search-inputrow:focus-within {
+  background: rgba(255, 255, 255, 0.03);
+  border-color: rgba(255, 255, 255, 0.35);
+}
+html[data-theme="dark"] .cocoder-search-input { color: var(--color-text, #eeeeee); }
+html[data-theme="dark"] .cocoder-search-inputicon,
+html[data-theme="dark"] .cocoder-search-opt { color: var(--dt-text-dim, #969696); }
+html[data-theme="dark"] .cocoder-search-opt:hover { background: rgba(255, 255, 255, 0.12); color: var(--color-text, #eeeeee); }
+html[data-theme="dark"] .cocoder-search-opt--on,
+html[data-theme="dark"] .cocoder-search-opt--on:hover {
+  background: color-mix(in srgb, var(--color-warning, #f59e0b) 30%, transparent);
+  color: var(--color-text, #eeeeee);
+}
+
+.cocoder-search-meta {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 12px 0;
+  font-size: 11px; /* 注释层：状态句子要可读，数字计数类才用 10.5 微字号 */
+  color: var(--color-text-subtle, #737373);
+}
+.cocoder-search-note {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 6px 10px 0;
+  padding: 4px 8px;
+  font-size: 11px;
+  line-height: 1.4;
+  border-radius: 5px;
+  color: var(--color-text-subtle, #737373);
+  background: var(--color-bg-muted, #f3f4f6);
+}
+.cocoder-search-note svg { flex-shrink: 0; }
+.cocoder-search-note--warn {
+  color: var(--color-warning, #c2410c);
+  background: color-mix(in srgb, var(--color-warning, #c2410c) 10%, transparent);
+}
+html[data-theme="dark"] .cocoder-search-meta,
+html[data-theme="dark"] .cocoder-search-note {
+  color: var(--dt-text-dim, #969696);
+}
+html[data-theme="dark"] .cocoder-search-note { background: rgba(255, 255, 255, 0.07); }
+/* --color-warning 全局未定义 → fallback #c2410c 深橙在暗底不可读，暗色换亮琥珀 */
+html[data-theme="dark"] .cocoder-search-note--warn {
+  color: #fbbf24;
+  background: color-mix(in srgb, var(--color-warning, #f59e0b) 14%, transparent);
+}
+
+.cocoder-search-body {
+  flex: 1;
+  min-height: 60px;
+  overflow-y: auto;
+  margin-top: 4px;
+  padding: 6px 6px 8px;
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+.cocoder-search-body:hover { scrollbar-color: rgba(0, 0, 0, 0.22) transparent; }
+html[data-theme="dark"] .cocoder-search-body:hover { scrollbar-color: rgba(255, 255, 255, 0.22) transparent; }
+
+/* 按文件分组：组头（文件名 + 目录 + 计数）可点折叠 */
+.cocoder-search-group { margin-bottom: 2px; }
+.cocoder-search-grouphead {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 11.5px; /* 对齐代码内容字号 */
+  color: var(--color-text, #111111);
+}
+.cocoder-search-grouphead:hover { background: var(--color-bg-muted, #f3f4f6); }
+.cocoder-search-grouphead > svg { flex-shrink: 0; color: var(--color-text-subtle, #737373); }
+html[data-theme="dark"] .cocoder-search-grouphead { color: var(--color-text, #eeeeee); }
+html[data-theme="dark"] .cocoder-search-grouphead > svg { color: var(--dt-text-dim, #969696); }
+html[data-theme="dark"] .cocoder-search-grouphead:hover { background: rgba(255, 255, 255, 0.07); }
+.cocoder-search-groupname {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.cocoder-search-groupdir {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px; /* 注释层：路径注释从属于 11.5 文件名但保持可读 */
+  color: var(--color-text-tertiary, #a3a3a3);
+}
+.cocoder-search-groupcount {
+  flex-shrink: 0;
+  font-size: 10.5px; /* 微数字层：与行号/find 计数一致 */
+  line-height: 15px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: var(--color-bg-muted, #eef0f2);
+  color: var(--color-text-subtle, #737373);
+  font-variant-numeric: tabular-nums;
+}
+html[data-theme="dark"] .cocoder-search-groupcount { background: rgba(255, 255, 255, 0.1); }
+
+/* 匹配行：行号 + 单行代码（命中 <mark>），选中态与树 active 同灰 */
+.cocoder-search-match {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  padding: 2px 6px 2px 24px;
+  border-radius: 4px;
+  cursor: pointer;
+  line-height: 1.5;
+}
+.cocoder-search-match:hover { background: var(--color-bg-muted, #f3f4f6); }
+.cocoder-search-match--sel,
+.cocoder-search-match--sel:hover { background: var(--color-bg-tertiary, #e8e8e8); }
+html[data-theme="dark"] .cocoder-search-match:hover { background: rgba(255, 255, 255, 0.07); }
+html[data-theme="dark"] .cocoder-search-match--sel,
+html[data-theme="dark"] .cocoder-search-match--sel:hover { background: rgba(255, 255, 255, 0.1); }
+.cocoder-search-lineno {
+  flex-shrink: 0;
+  min-width: 26px;
+  text-align: right;
+  color: var(--color-text-tertiary, #a3a3a3);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+.cocoder-search-linetext {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px; /* 对齐代码内容字号 */
+  color: var(--color-text-body, #374151);
+}
+html[data-theme="dark"] .cocoder-search-linetext { color: var(--color-text, #dddddd); }
+.cocoder-search-linetext mark {
+  background: color-mix(in srgb, var(--color-warning, #f59e0b) 28%, transparent);
+  color: inherit;
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+/* 文件名结果行 */
+.cocoder-search-fileitem {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 11.5px; /* 文件名结果行与内容结果行同层级 */
+  color: var(--color-text, #111111);
+}
+.cocoder-search-fileitem:hover { background: var(--color-bg-muted, #f3f4f6); }
+.cocoder-search-fileitem > svg,
+.cocoder-search-fileitem .cocoder-file-icon { flex-shrink: 0; }
+html[data-theme="dark"] .cocoder-search-fileitem { color: var(--color-text, #eeeeee); }
+html[data-theme="dark"] .cocoder-search-fileitem:hover { background: rgba(255, 255, 255, 0.07); }
+
+/* 空态/提示/升级引导 */
+.cocoder-search-hint {
+  padding: 18px 6px;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--color-text-tertiary, #a3a3a3);
+}
+.cocoder-search-hint--error { color: var(--color-warning, #c2410c); }
+html[data-theme="dark"] .cocoder-search-hint--error { color: #fbbf24; }
+.cocoder-search-upgrade {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 22px 14px;
+  text-align: center;
+  color: var(--color-text-subtle, #737373);
+}
+.cocoder-search-upgrade > svg { color: var(--color-text-tertiary, #a3a3a3); }
+html[data-theme="dark"] .cocoder-search-upgrade { color: var(--dt-text-dim, #969696); }
+.cocoder-search-upgrade-title {
+  margin: 0;
+  font-size: 12px; /* 控件层顶格：不引入 12.5 第五档字号 */
+  font-weight: 600;
+  color: var(--color-text, #111111);
+}
+html[data-theme="dark"] .cocoder-search-upgrade-title { color: var(--color-text, #eeeeee); }
+.cocoder-search-upgrade-hint { margin: 0; font-size: 11.5px; line-height: 1.5; }

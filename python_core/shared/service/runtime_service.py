@@ -69,6 +69,15 @@ from ..chat_payload import (
 
 # 与 Flops server.py 本地工具超时策略一致：不在此使用 120/300 等短 fallback；缺省按一天，硬上限一天。
 _TOOL_TIMEOUT_CAP_SEC = 86400
+
+# 在途 local_search_files 的取消事件表（task_id → stop_event）。cancel_tool 到达时置位，
+# tree_grep 在检查点收束——否则被 abort 的僵尸搜索线程继续跑满 10s 抢 GIL，拖垮后续搜索。
+# cancel 先于搜索开跑到达时（任务还在线程池排队，恰是积压场景）暂存到 pending，
+# 开跑注册 stop_event 时消费。pending 有界：搜索刚结束才到的 cancel 永远不会被消费。
+_search_cancel_lock = threading.Lock()
+_search_cancel_events: Dict[str, threading.Event] = {}
+_search_cancel_pending: Dict[str, None] = {}  # 插入序 dict 当有界 FIFO 用
+_SEARCH_CANCEL_PENDING_MAX = 64
 _SKILL_ZIP_MAX_BYTES = 50 * 1024 * 1024
 
 # local_read_file 命中这些扩展名时走视觉路径(上传 COS + 注入 isMeta user),不再当文本读。
@@ -985,7 +994,7 @@ class RuntimeService:
         self._conv_crypto_locks: Dict[str, threading.Lock] = {}
 
     def cancel_executor_tool_task(self, task_id: str) -> None:
-        """由执行端 WebSocket 收到 cancel_tool 时调用：终止该 task 对应子进程。"""
+        """由执行端 WebSocket 收到 cancel_tool 时调用：终止该 task 对应子进程 / 搜索线程。"""
         tid = str(task_id or "").strip()
         if not tid:
             return
@@ -997,6 +1006,24 @@ class RuntimeService:
                 proc.terminate()
             except Exception:
                 pass
+        self.cancel_search(tid)
+
+    def cancel_search(self, task_id: str) -> None:
+        """置位在途 local_search_files 的 stop_event，tree_grep 在下一检查点收束。
+
+        搜索还没开跑（线程池排队）时记入 pending，开跑注册时消费。
+        """
+        tid = str(task_id or "").strip()
+        if not tid:
+            return
+        with _search_cancel_lock:
+            ev = _search_cancel_events.get(tid)
+            if ev is None:
+                _search_cancel_pending[tid] = None
+                while len(_search_cancel_pending) > _SEARCH_CANCEL_PENDING_MAX:
+                    _search_cancel_pending.pop(next(iter(_search_cancel_pending)))
+        if ev is not None:
+            ev.set()
 
     def _f2u_tool_cancelled(self, task_id: Optional[str]) -> bool:
         """服务端经 WS 下发 cancel_tool(task_id) 后视为取消（per-task 隔离）。"""
@@ -2925,8 +2952,14 @@ class RuntimeService:
 
         return {"ok": True, "base_path": str(base_path), "entries": entries[:1200]}
 
-    def search_workspace_files(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """local_search_files：目录树全文检索，引擎与上限见 executor/tree_grep.py。"""
+    def search_workspace_files(
+        self, payload: Dict[str, Any], task_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """local_search_files：目录树全文检索，引擎与上限见 executor/tree_grep.py。
+
+        task_id 用于取消传播：注册 stop_event 到 _search_cancel_events，
+        cancel_tool 到达时 cancel_search 置位，tree_grep 在检查点收束。
+        """
         query = payload.get("query") or payload.get("pattern")
         if not isinstance(query, str) or not query.strip():
             raise RuntimeErrorResponse(400, "query is required")
@@ -2950,14 +2983,29 @@ class RuntimeService:
         except (TypeError, ValueError):
             max_results = tree_grep.MAX_RESULTS_CAP
 
-        # 非法正则等工具级失败由 grep_tree 返回 {"ok": False, "error"}，原样透传
-        return tree_grep.grep_tree(
-            base_path,
-            query,
-            is_regex=_coerce_bool(payload.get("is_regex")),
-            case_sensitive=_coerce_bool(payload.get("case_sensitive")),
-            max_results=max_results,
-        )
+        tid = str(task_id or "").strip()
+        stop_event = threading.Event()
+        if tid:
+            with _search_cancel_lock:
+                # cancel 先于开跑到达（线程池排队期被取消）：消费 pending，立即收束
+                if _search_cancel_pending.pop(tid, "") is None:
+                    stop_event.set()
+                _search_cancel_events[tid] = stop_event
+        try:
+            # 非法正则等工具级失败由 grep_tree 返回 {"ok": False, "error"}，原样透传
+            return tree_grep.grep_tree(
+                base_path,
+                query,
+                is_regex=_coerce_bool(payload.get("is_regex")),
+                case_sensitive=_coerce_bool(payload.get("case_sensitive")),
+                max_results=max_results,
+                stop_event=stop_event,
+            )
+        finally:
+            if tid:
+                with _search_cancel_lock:
+                    _search_cancel_events.pop(tid, None)
+                self._discard_f2u_task_id(tid)  # cancel_executor_tool_task 无差别 add，防累积
 
     def write_workspace_text(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         path_input = str(payload.get("path") or payload.get("file_path") or "").strip()
@@ -4981,7 +5029,8 @@ class RuntimeService:
         if tool_name == "local_list_files":
             return self.list_workspace_files(arguments)
         if tool_name == "local_search_files":
-            return self.search_workspace_files(arguments)
+            tid = (task or {}).get("task_id") if isinstance(task, dict) else None
+            return self.search_workspace_files(arguments, task_id=tid)
         if tool_name == "local_read_file":
             return self.read_workspace_text(arguments)
         if tool_name == "local_stat_file":
