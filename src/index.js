@@ -298,6 +298,7 @@ function App() {
   const modelMenuRef = useRef(null);
   const agentMenuRef = useRef(null);
   const projectChipRef = useRef(null);
+  const projectMenuRef = useRef(null);
   const historyDropdownRef = useRef(null);
   const tabContextMenuRef = useRef(null);
   const hasMergedPersistedOpenRef = useRef(false);
@@ -513,7 +514,8 @@ function App() {
       if (agentMenuRef.current && !agentMenuRef.current.contains(event.target)) {
         setAgentMenuOpen(false);
       }
-      if (projectChipRef.current && !projectChipRef.current.contains(event.target)) {
+      if (projectChipRef.current && !projectChipRef.current.contains(event.target)
+        && !(projectMenuRef.current && projectMenuRef.current.contains(event.target))) {
         setProjectMenuOpen(false);
       }
       if (historyDropdownRef.current && !historyDropdownRef.current.contains(event.target)) {
@@ -2408,6 +2410,7 @@ function App() {
                   {projectMenuOpen
                     ? createPortal(
                         <div
+                          ref={projectMenuRef}
                           className="project-nav-menu"
                           role="menu"
                           aria-label="切换项目"
