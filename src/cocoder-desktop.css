@@ -1797,6 +1797,76 @@ html[data-theme="dark"] .cocoder-search-opt--on:hover {
   color: var(--color-text, #eeeeee);
 }
 
+/* ── files to include / exclude 过滤区（漏斗钮展开；折叠靠 max-height + visibility，
+      常驻挂载保输入 state 与过渡动画） ── */
+.cocoder-search-filtertoggle { position: relative; }
+/* 有过滤内容时的徽标点：折叠后提醒「过滤仍在生效」 */
+.cocoder-search-filtertoggle--dot::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--color-warning, #f59e0b);
+}
+.cocoder-search-filters {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0 10px 0 11px;
+  max-height: 0;
+  overflow: hidden;
+  opacity: 0;
+  visibility: hidden; /* 折叠态连同 tabIndex=-1 一起挡键盘/读屏焦点 */
+  transition: max-height 0.16s ease, opacity 0.16s ease, visibility 0s linear 0.16s;
+}
+.cocoder-search-filters--open {
+  max-height: 132px; /* 两行输入 + 可能的语法警告行；超估值只影响过渡曲线不影响布局 */
+  margin-top: 6px;
+  opacity: 1;
+  visibility: visible;
+  transition: max-height 0.16s ease, opacity 0.16s ease;
+}
+.cocoder-search-filterfield { display: flex; flex-direction: column; gap: 2px; }
+.cocoder-search-filterlabel {
+  font-size: 10.5px;
+  color: var(--color-text-subtle, #737373);
+}
+.cocoder-search-filterinput {
+  height: 22px;
+  min-height: 0; /* app.css 全局 input{min-height:36px} 优先于 height，必须显式归零 */
+  padding: 2px 8px;
+  border: 1px solid var(--color-border, #e5e5e5);
+  border-radius: 5px;
+  background: transparent;
+  outline: none;
+  font-size: 11.5px;
+  color: var(--color-text, #111111);
+  transition: border-color 0.15s ease;
+}
+.cocoder-search-filterinput:focus {
+  border-color: color-mix(in srgb, var(--color-border, #e5e5e5) 65%, var(--color-text, #111111));
+}
+.cocoder-search-filterinput::placeholder { color: var(--color-text-tertiary, #a3a3a3); }
+.cocoder-search-filterwarn {
+  font-size: 10.5px;
+  color: #b45309; /* --color-warning 从未定义恒走 fallback，正文字直接用可读的深琥珀 */
+}
+html[data-theme="dark"] .cocoder-search-filterlabel { color: var(--dt-text-dim, #969696); }
+html[data-theme="dark"] .cocoder-search-filterinput {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.16);
+  color: var(--color-text, #eeeeee);
+}
+html[data-theme="dark"] .cocoder-search-filterinput:focus {
+  background: rgba(255, 255, 255, 0.03);
+  border-color: rgba(255, 255, 255, 0.35);
+}
+html[data-theme="dark"] .cocoder-search-filterwarn { color: #f0b45c; }
+
 .cocoder-search-meta {
   flex-shrink: 0;
   display: flex;

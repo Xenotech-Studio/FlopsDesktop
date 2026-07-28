@@ -10,6 +10,10 @@ runtime_service.DEFAULT_SEARCH_EXCLUDE_DIRS / DEFAULT_SEARCH_EXCLUDE_PATTERNS。
 尾 / 只匹配目录（build/、test_*/）/ 含 / 锚定根的路径规则（/dist、dist/assets）。
 不支持 ! 取反与 **（编译时静默跳过，UI 负责输入时提示）。
 旧调用方仍可传 exclude_dirs（目录名精确剪枝），内部转成纯 exact_dirs 的 ExcludeRules。
+include_rules（files to include）与 exclude 同语法同编译产物，语义取严格对偶：
+文件命中 include ⇔ 同规则集作为 exclude 会把它排掉（见 _include_matches）；
+命中 = (include 为 None 或 匹配 include) 且 不匹配 exclude。include 只过滤文件不剪目录
+——目录不命中不代表子树里没有命中文件，walk 照走，靠 exclude 剪枝控成本。
 
 设计约束（与产品确认过，改动前先想清楚）：
   - 三重硬上限：max_results（200）、单文件 1.5MB、总超时 10s；truncated 必须返回
@@ -111,6 +115,35 @@ def _match_segments(rule_segs: List[_PathSegment], path_segs: List[str]) -> bool
         elif rs.match(ps) is None:  # fnmatch.translate 产物自带 \Z，match 即全段匹配
             return False
     return True
+
+
+def _include_matches(name: str, rel_segs: List[str], rules: ExcludeRules) -> bool:
+    """include 语义：文件是否被规则集打中（与同规则作 exclude 排掉该文件严格对偶）。
+
+    - exact_files / file_glob_re：文件名直接命中（src、*.js）
+    - exact_dirs / dir_glob_re：任一祖先目录名命中（src/、test_*/ ——任意层级，
+      与 exclude 侧 _dir_excluded 的任意层级剪枝对齐）
+    - path_rules：dir_only（dist/assets/）→ rel_segs 以规则段为前缀（文件在该路径之下）；
+      非 dir_only（/dist）→ 全路径全等（文件本体）或同样的前缀（目录本体——对齐
+      exclude 侧「非 dir_only 命中目录也剪」）
+    """
+    if name in rules.exact_files:
+        return True
+    if rules.file_glob_re is not None and rules.file_glob_re.match(name):
+        return True
+    if rules.exact_dirs or rules.dir_glob_re is not None:
+        for seg in rel_segs:
+            if seg in rules.exact_dirs:
+                return True
+            if rules.dir_glob_re is not None and rules.dir_glob_re.match(seg):
+                return True
+    for dir_only, rsegs in rules.path_rules:
+        if not dir_only and _match_segments(rsegs, rel_segs + [name]):
+            return True
+        n = len(rsegs)
+        if len(rel_segs) >= n and _match_segments(rsegs, rel_segs[:n]):
+            return True
+    return False
 
 
 def compile_exclude_rules(patterns: Optional[List[str]]) -> ExcludeRules:
@@ -248,6 +281,7 @@ def iter_grep(
     max_matches_per_file: int = MAX_MATCHES_PER_FILE,
     exclude_rules: Optional[ExcludeRules] = None,
     exclude_dirs: Optional[Set[str]] = None,
+    include_rules: Optional[ExcludeRules] = None,
     deadline: Optional[float] = None,
     stats: Optional[GrepStats] = None,
     stop_event: Optional[threading.Event] = None,
@@ -258,6 +292,10 @@ def iter_grep(
     exclude_rules（compile_exclude_rules 产物）为目录剪枝 + 文件排除规则；
     exclude_dirs 是 legacy 入参（目录名精确剪枝，exclude_rules 缺省时转成纯 exact_dirs），
     两者都 None = 不排除任何东西。
+    include_rules（同 compile_exclude_rules 产物）为 files to include 过滤：
+    非 None 时仅未被 exclude 排掉且 _include_matches 命中的文件参与搜索；
+    None = 不过滤。注意空 ExcludeRules 会匹配不到任何文件——调用者应把
+    空/全被跳过的 include 列表转成 None（见 runtime_service）。
     deadline 为 time.monotonic() 绝对值；超时置 stats.stop_reason 后静默收束。
     stop_event 供外部（cancel_tool 传播）中途取消：置位后在下一检查点收束，
     stop_reason="cancelled"——僵尸搜索线程跑满 10s 抢 GIL 会拖垮后续搜索。
@@ -280,7 +318,15 @@ def iter_grep(
     rules = exclude_rules
     # 非 dir_only 的路径规则才参与文件排除；剪目录时全部路径规则参与。
     file_path_rules = [segs for d_only, segs in rules.path_rules if not d_only]
-    need_rel = bool(rules.path_rules)
+    # include 的目录名/glob/路径类规则要看祖先段，同样需要 rel_segs。
+    need_rel = bool(rules.path_rules) or (
+        include_rules is not None
+        and bool(
+            include_rules.exact_dirs
+            or include_rules.dir_glob_re is not None
+            or include_rules.path_rules
+        )
+    )
 
     def _dir_excluded(name: str, parent_segs: List[str]) -> bool:
         if name in rules.exact_dirs:  # O(1) 快路径先查；无 glob/路径规则时后两支零回退
@@ -324,6 +370,8 @@ def iter_grep(
                 fsegs = rel_segs + [name]
                 if any(_match_segments(rsegs, fsegs) for rsegs in file_path_rules):
                     continue
+            if include_rules is not None and not _include_matches(name, rel_segs, include_rules):
+                continue
             if not is_searchable_text_file(name):
                 continue
             fpath = os.path.join(root, name)
@@ -379,12 +427,14 @@ def grep_tree(
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     exclude_rules: Optional[ExcludeRules] = None,
     exclude_dirs: Optional[Set[str]] = None,
+    include_rules: Optional[ExcludeRules] = None,
     stop_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     """一次性收集版：跑到 max_results / 超时 / 取消 / 走完为止，返回统一结果结构。
 
-    exclude_rules / legacy exclude_dirs 透传 iter_grep（都 None = 不排除任何东西，
-    调用者自带默认列表，见 runtime_service）。
+    exclude_rules / legacy exclude_dirs / include_rules 透传 iter_grep
+    （exclude 都 None = 不排除任何东西，调用者自带默认列表，见 runtime_service；
+    include None = 不过滤）。
 
     返回（两个消费方都直接用这一坨，别各自再造字段）：
       {"ok": True, "base_path", "query", "is_regex", "case_sensitive",
@@ -413,6 +463,7 @@ def grep_tree(
         max_file_bytes=max_file_bytes,
         exclude_rules=exclude_rules,
         exclude_dirs=exclude_dirs,
+        include_rules=include_rules,
         deadline=deadline,
         stats=stats,
         stop_event=stop_event,

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Search, X, Loader2, CaseSensitive, Regex, AlertTriangle, ChevronDown, ChevronRight, MonitorUp, Settings, Plus } from "lucide-react";
+import { Search, X, Loader2, CaseSensitive, Regex, AlertTriangle, ChevronDown, ChevronRight, Filter, MonitorUp, Settings, Plus } from "lucide-react";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { cocoderSearchFiles, cocoderListDevices, cocoderListDirsBatch, pathDirname } from "../lib/cocoderFs.js";
 import { DEFAULT_SEARCH_EXCLUDE_PATTERNS, derivePatternType, getSessionSearchExcludePatterns, getSessionSearchExcludeRules, setSessionSearchExcludeRules, validatePattern } from "../lib/cocoderRootMeta.js";
@@ -16,6 +16,8 @@ import { CocoderFileIcon } from "../lib/cocoderFileIcon.js";
  * 点结果 → onOpenFileAtLine（宿主 openCocoderRef：打开文件 + revealTarget 行高亮脉冲），preview 语义打开。
  * 双树渲染点（外置宽树 / CocoderPane 内嵌树）都渲染本组件——面板长在 CocoderFileTree 内部，两边天然共享。
  * 头部设置钮编辑对话级「搜索排除目录」（cocoderRootMeta 按 sessionId 存，所有根共用）；保存即以新配置重搜当前 query。
+ * 输入行漏斗钮展开 files to include / exclude（VS Code 风格，| 或 , 分隔多条，语法同排除规则）：
+ * 组件 state 不落库，仅本次面板会话生效；exclude 与齿轮默认排除合并，include 单独随 include_patterns 透传。
  */
 
 const DEBOUNCE_MS = 300;
@@ -33,6 +35,14 @@ const filenameIndexCache = new Map();
 
 /** 能力/部署类错误 → 「需升级执行端」而非普通报错。文案对齐 server 400 detail 与执行端工具级错误。 */
 const isUpgradeError = (msg) => /missing capabilities|unknown local tool/i.test(String(msg || ""));
+
+/** include/exclude 过滤输入 → 规则数组：| 或 , 分隔（gitignore 子集规则本体不含这俩字符，
+ *  | 对齐弹窗 placeholder 的写法，, 兼容 VS Code 习惯）。 */
+const parseFilterInput = (raw) =>
+  String(raw || "")
+    .split(/[|,]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
 
 /** ── 焦点归还不画蓝框 ──
  * 关面板归还焦点是程序化 focus，但 Chromium 若判定上一次输入来自键盘（Esc 关面板正是），
@@ -246,6 +256,32 @@ export default function CocoderSearchPanel({
     return () => document.removeEventListener("keydown", onKey);
   }, [excludeOpen, closeExcludeModal]);
 
+  // ── files to include / exclude（VS Code 风格，仅内容模式）：本次搜索的临时过滤，
+  //    组件 state 不落库；exclude 与齿轮弹窗的对话级默认排除**合并**生效，include 单独生效。
+  //    折叠后输入保留且继续生效（漏斗钮亮徽标点提示）。──
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [includeValue, setIncludeValue] = useState("");
+  const [excludeValue, setExcludeValue] = useState("");
+  // 与 query 同款 300ms 防抖：过滤框每个键入都重发搜索太凶。
+  const [debouncedInclude, setDebouncedInclude] = useState("");
+  const [debouncedExclude, setDebouncedExclude] = useState("");
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedInclude(includeValue);
+      setDebouncedExclude(excludeValue);
+    }, DEBOUNCE_MS);
+    return () => clearTimeout(t);
+  }, [includeValue, excludeValue]);
+  const hasFilterInput = Boolean(includeValue.trim() || excludeValue.trim());
+  // 不支持语法（**、! 取反）只警告不拦截：引擎编译时静默跳过该规则（对齐排除弹窗行为）。
+  const filterWarn = useMemo(() => {
+    for (const p of [...parseFilterInput(includeValue), ...parseFilterInput(excludeValue)]) {
+      const w = validatePattern(p);
+      if (w) return `${p}：${w}`;
+    }
+    return "";
+  }, [includeValue, excludeValue]);
+
   // ── 能力探测（主动）：拉一次设备列表，capabilities 明确缺 executor.files.search 的根不发内容检索 ──
   const [deviceCaps, setDeviceCaps] = useState(null); // deviceId → capabilities[]；null=未知（照常尝试）
   useEffect(() => {
@@ -323,8 +359,10 @@ export default function CocoderSearchPanel({
               isRegex,
               caseSensitive,
               maxResults: CONTENT_MAX_RESULTS,
-              // 每次搜索现读对话级配置（所有根同一份）：保存后 excludeNonce 触发本 effect 重跑，立即生效
-              excludePatterns: getSessionSearchExcludePatterns(sessionId),
+              includePatterns: parseFilterInput(debouncedInclude),
+              // 每次搜索现读对话级配置（所有根同一份）：保存后 excludeNonce 触发本 effect 重跑，立即生效。
+              // 面板 exclude 输入是临时叠加：合并（Set 去重）而非覆盖齿轮配置。
+              excludePatterns: [...new Set([...getSessionSearchExcludePatterns(sessionId), ...parseFilterInput(debouncedExclude)])],
               signal: ctrl.signal,
             });
             return { root, ok: true, ...r };
@@ -371,7 +409,7 @@ export default function CocoderSearchPanel({
       contentAbortRef.current.clear();
     };
     // proactiveUpgradeRoots 以 id 串入依赖（数组引用每次都新）。
-  }, [mode, debouncedQuery, isRegex, caseSensitive, rootsSig, session, sessionId, excludeNonce, proactiveUpgradeRoots.map((r) => r.id).join("\n")]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [mode, debouncedQuery, isRegex, caseSensitive, rootsSig, session, sessionId, excludeNonce, debouncedInclude, debouncedExclude, proactiveUpgradeRoots.map((r) => r.id).join("\n")]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── 文件名索引：切到 filename tab 时按根构建（模块缓存 60s 内直接命中）──
   useEffect(() => {
@@ -678,9 +716,63 @@ export default function CocoderSearchPanel({
             >
               <Regex size={14} aria-hidden />
             </button>
+            <button
+              type="button"
+              className={`cocoder-search-opt cocoder-search-filtertoggle${filtersOpen ? " cocoder-search-opt--on" : ""}${hasFilterInput ? " cocoder-search-filtertoggle--dot" : ""}`}
+              title="文件过滤（include / exclude）"
+              aria-label="文件过滤"
+              aria-expanded={filtersOpen}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                setFiltersOpen((v) => !v);
+                // 收起时若焦点在过滤框，会随 visibility:hidden 丢到 body（面板 Esc/导航全失效）——归还主输入框。
+                if (filtersOpen) inputRef.current?.focus();
+              }}
+            >
+              <Filter size={13} aria-hidden />
+            </button>
           </>
         ) : null}
       </div>
+
+      {/* files to include / exclude：常驻挂载靠 class 折叠（max-height 过渡），
+          折叠态 visibility:hidden 挡 Tab 焦点；输入不落库，折叠后仍生效（漏斗徽标点提示）。 */}
+      {mode === "content" ? (
+        <div className={`cocoder-search-filters${filtersOpen ? " cocoder-search-filters--open" : ""}`} aria-hidden={!filtersOpen}>
+          <label className="cocoder-search-filterfield">
+            <span className="cocoder-search-filterlabel">要包含的文件</span>
+            <input
+              className="cocoder-search-filterinput"
+              type="text"
+              value={includeValue}
+              placeholder="src/ | *.js"
+              spellCheck={false}
+              tabIndex={filtersOpen ? 0 : -1}
+              onChange={(e) => setIncludeValue(e.target.value)}
+              onKeyDown={(e) => {
+                // Enter/↑↓ 不透传成面板结果导航（Esc 仍冒泡：关面板）
+                if (e.key === "Enter" || e.key === "ArrowDown" || e.key === "ArrowUp") e.stopPropagation();
+              }}
+            />
+          </label>
+          <label className="cocoder-search-filterfield">
+            <span className="cocoder-search-filterlabel">要排除的文件（叠加在默认排除之上）</span>
+            <input
+              className="cocoder-search-filterinput"
+              type="text"
+              value={excludeValue}
+              placeholder="*.min.js | test/"
+              spellCheck={false}
+              tabIndex={filtersOpen ? 0 : -1}
+              onChange={(e) => setExcludeValue(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === "ArrowDown" || e.key === "ArrowUp") e.stopPropagation();
+              }}
+            />
+          </label>
+          {filterWarn ? <div className="cocoder-search-filterwarn" role="alert">{filterWarn}</div> : null}
+        </div>
+      ) : null}
 
       {metaText || contentLoading || indexBuilding ? (
         <div className="cocoder-search-meta" role="status">

@@ -3002,6 +3002,9 @@ class RuntimeService:
         tree_grep.compile_exclude_rules）；缺省用 DEFAULT_SEARCH_EXCLUDE_DIRS +
         DEFAULT_SEARCH_EXCLUDE_PATTERNS 合并，显式传值（含空列表 = 全不排除）按传入的算。
         payload.exclude_dirs（legacy list[str]）：目录名精确剪枝；显式传了优先于 patterns。
+        payload.include_patterns（可选 list[str]）：files to include，语法同
+        exclude_patterns，语义对偶（命中 include 的文件才参与搜索，见
+        tree_grep._include_matches）；缺省/空列表/全是不支持语法 = 不做 include 过滤。
         task_id 用于取消传播：注册 stop_event 到 _search_cancel_events，
         cancel_tool 到达时 cancel_search 置位，tree_grep 在检查点收束。
         """
@@ -3043,6 +3046,23 @@ class RuntimeService:
         else:
             exclude_rules = _DEFAULT_EXCLUDE_RULES
 
+        # include：空 ExcludeRules 会匹配不到任何文件，所以空列表/规则全被编译跳过
+        # （** / ! 等不支持语法）时必须退成 None（不过滤），否则静默零结果。
+        include_rules: Optional[tree_grep.ExcludeRules] = None
+        raw_include = payload.get("include_patterns")
+        if isinstance(raw_include, list):
+            cleaned_include = [str(p) for p in raw_include if str(p).strip()]
+            if cleaned_include:
+                compiled = tree_grep.compile_exclude_rules(cleaned_include)
+                if (
+                    compiled.exact_dirs
+                    or compiled.exact_files
+                    or compiled.dir_glob_re is not None
+                    or compiled.file_glob_re is not None
+                    or compiled.path_rules
+                ):
+                    include_rules = compiled
+
         tid = str(task_id or "").strip()
         stop_event = threading.Event()
         if tid:
@@ -3060,6 +3080,7 @@ class RuntimeService:
                 case_sensitive=_coerce_bool(payload.get("case_sensitive")),
                 max_results=max_results,
                 exclude_rules=exclude_rules,
+                include_rules=include_rules,
                 stop_event=stop_event,
             )
         finally:
