@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useEscClaim } from '../lib/escClaimRegistry.js';
 import { Check, Crosshair, FolderOpen, Link2, Quote, X, XCircle } from 'lucide-react';
 import * as Y from 'yjs';
 import RichEditor from '../flowdoc-editor-core/Editor.jsx';
@@ -518,6 +519,7 @@ function CowriterConnectedDocSession({
     };
   }, [subdocTabMenuOpenId]);
 
+  useEscClaim(!!subdocTabMenuOpenId);
   useEffect(() => {
     if (!subdocTabMenuOpenId) return;
     const close = () => setSubdocTabMenuOpenId(null);
@@ -1459,6 +1461,7 @@ export default function CowriterDocPane({
     };
   }, [tabsCollapsed, activeDocId, ids, tabsScrollOverflowing]);
 
+  useEscClaim(!!textPresetMenuPos);
   useEffect(() => {
     if (!textPresetMenuPos) return undefined;
     const onEsc = (ev) => {
@@ -1502,6 +1505,7 @@ export default function CowriterDocPane({
     setTabCtxMenu({ docId, label, x, y });
   }, []);
 
+  useEscClaim(!!tabCtxMenu);
   useEffect(() => {
     if (!tabCtxMenu) return undefined;
     const onEsc = (ev) => {

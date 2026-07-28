@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
+import { useEscClaim } from "../../lib/escClaimRegistry.js";
 import './EditProfileModal.css';
 
 /**
@@ -78,6 +79,7 @@ export default function EditProfileModal({ open, onClose, user, onSaved, title =
     onClose?.();
   }, [onClose]);
 
+  useEscClaim(open);
   useEffect(() => {
     if (!open) return;
     const onKey = (e) => {

@@ -12,6 +12,7 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
+import { useEscClaim } from '../lib/escClaimRegistry.js';
 import { getMutationHeaders } from '../flowtaskCoreInit.js';
 import './project-folder-modal.css';
 
@@ -42,6 +43,7 @@ export default function ProjectFolderModal({
         return () => clearTimeout(t);
     }, [open]);
 
+    useEscClaim(open);
     useEffect(() => {
         if (!open) return undefined;
         const onKey = (e) => {

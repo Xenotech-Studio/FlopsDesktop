@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Bug, GitBranch, Info, Lock, RefreshCw } from "lucide-react";
+import { useEscClaim } from "../lib/escClaimRegistry.js";
 import "./ConversationHeaderMenu.css";
 
 const ITEM_ICON_PX = 15;
@@ -37,6 +38,7 @@ export default function ConversationHeaderMenu({
 
   const close = useCallback(() => setOpen(false), []);
 
+  useEscClaim(open);
   useEffect(() => {
     if (!open) return undefined;
     function onDown(e) {

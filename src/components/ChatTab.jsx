@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { FileText } from "lucide-react";
+import { isEscClaimActive, hasVisibleAriaModal, useEscClaim } from "../lib/escClaimRegistry.js";
 import { formatAgentDisplayLabel } from "../utils/agentDisplay.js";
 import ChatConversationPanel from "./ChatConversationPanel.jsx";
 import ConversationSidebar from "./ConversationSidebar.jsx";
@@ -218,7 +219,12 @@ export default function ChatTab({
     return () => window.removeEventListener('keydown', onKey);
   }, [handleRefreshConversation]);
 
-  /** Esc 切换侧边栏（对齐 CLI 行为）；有 modal 时跳过让 modal 自己收 Esc。
+  /* 「对话信息」是 ChatTab 内嵌 overlay（无 aria-modal），在这里认领 Esc；
+     其余浮层各自认领（useEscClaim）或带 aria-modal 由 DOM 兜底覆盖。 */
+  useEscClaim(!!conversationInfoModalId);
+
+  /** Esc 切换侧边栏（对齐 CLI 行为）；有 Esc 认领（modal/菜单开着）时跳过让浮层自己收 Esc
+   *  （escClaimRegistry 计数 + 可见 aria-modal 的 DOM 兜底）。
    *  Esc 改为 keyup 触发：按住不松配合数字键可直切项目（对齐 Cmd+数字切换对话的肌肉记忆）。
    *  keydown 只标记 escHeldRef，不打开侧边栏。双击 Esc（500ms 内开→关）额外清除项目/Docs 工作区。 */
   const escHeldRef = useRef(false);
@@ -226,7 +232,7 @@ export default function ChatTab({
   useEffect(() => {
     const onDown = (e) => {
       if (e.key !== 'Escape') return;
-      if (renameTarget || branchConfirmOpen || conversationInfoModalId || diagModalOpen) return;
+      if (isEscClaimActive() || hasVisibleAriaModal()) return;
       // 侧边栏已打开 → Esc 立刻收（keydown，不等到 keyup）
       if (historyDropdownOpen) {
         e.preventDefault();
@@ -259,7 +265,7 @@ export default function ChatTab({
       window.removeEventListener('keydown', onDown);
       window.removeEventListener('keyup', onUp);
     };
-  }, [renameTarget, branchConfirmOpen, conversationInfoModalId, diagModalOpen, historyDropdownOpen, setHistoryDropdownOpen]);
+  }, [historyDropdownOpen, setHistoryDropdownOpen]);
 
   /** Esc 关闭侧边栏后，把焦点还给打开前聚焦的元素（对话输入框/文档编辑器等）。
       useEffect 在 DOM commit 后跑，此时侧边栏搜索框已卸载，focus 不会被它再抢走。 */

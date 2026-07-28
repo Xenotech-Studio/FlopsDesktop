@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { Check, ChevronRight, FilePlus, Folder, FolderPlus, Pencil, Trash2, X } from "lucide-react";
 import {
   FlowDocTreeFileText,
@@ -647,6 +648,7 @@ export default function CowriterFlowDocTreeSidebar({
     setCtxMenu({ x: e.clientX, y: e.clientY, nodeId: null });
   }, []);
 
+  useEscClaim(!!ctxMenu);
   useEffect(() => {
     if (!ctxMenu) return undefined;
     const close = () => setCtxMenu(null);

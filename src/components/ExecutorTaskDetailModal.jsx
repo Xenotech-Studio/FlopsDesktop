@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { Loader2, CheckCircle2, AlertCircle, Monitor } from "lucide-react";
 import "./ExecutorTaskDetailModal.css";
 
@@ -163,6 +164,7 @@ export default function ExecutorTaskDetailModal({
     el.scrollTop = el.scrollHeight;
   }, [logTail]);
 
+  useEscClaim(open);
   useEffect(() => {
     if (!open) return undefined;
     const onKey = (e) => {

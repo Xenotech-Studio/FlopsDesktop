@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useEscClaim } from '../lib/escClaimRegistry.js';
 
 /**
  * 文本消息（user / assistant）右键菜单：单项「显示消息详情」。
@@ -11,6 +12,7 @@ export function useMessageDetailsMenu(onShowDetails) {
   const [ctx, setCtx] = useState(null); // { x, y, msg }
   const menuRef = useRef(null);
 
+  useEscClaim(!!ctx);
   useEffect(() => {
     if (!ctx) return undefined;
     function onPointerDown(e) {

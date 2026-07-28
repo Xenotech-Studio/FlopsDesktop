@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
+import { useEscClaim } from "../../lib/escClaimRegistry.js";
 import './EditProfileModal.css';
 import './AccountSecurityModal.css';
 
@@ -78,6 +79,7 @@ export default function AccountSecurityModal({ open, onClose, userId, onRevokedC
     }
   }, [open, loadSessions]);
 
+  useEscClaim(open);
   useEffect(() => {
     if (!detailSession) return;
     const onKey = (e) => {

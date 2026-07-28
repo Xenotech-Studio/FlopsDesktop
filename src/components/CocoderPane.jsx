@@ -7,6 +7,7 @@ import CocoderFileTree from "./CocoderFileTree.jsx";
 import CocoderFileView from "./CocoderFileView.jsx";
 import CocoderTerminal from "./CocoderTerminal.jsx";
 import { cocoderListDir, cocoderProbeStat } from "../lib/cocoderFs.js";
+import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { CocoderFileIcon } from "../lib/cocoderFileIcon.js";
 import "../cocoder-desktop.css";
 
@@ -103,6 +104,9 @@ export default function CocoderPane({
   previewFileKey = null,
   onPromoteFile = () => {},
   onOpenFile = () => {},
+  // 搜索结果跳转（宿主 openCocoderRef：打开文件 + reveal 行高亮）。仅透传给内嵌树的搜索面板；
+  // 宽树模式下生效的是外置树，宿主直接接线（双树渲染点都要接，漏一处=该模式下功能静默消失）。
+  onOpenFileAtLine = null,
   onSelectFile = () => {},
   onCloseFile = () => {},
   onCloseFiles = () => {},
@@ -180,6 +184,7 @@ export default function CocoderPane({
   }, [tabCtxMenu?.fileKey]);
 
   // 点击外部 / Esc 关闭下拉
+  useEscClaim(!!tabCtxMenu);
   useEffect(() => {
     if (!tabCtxMenu) return;
     const close = () => setTabCtxMenu(null);
@@ -734,6 +739,7 @@ export default function CocoderPane({
               deviceLabels={deviceLabels}
               activeFile={activeFile}
               onOpenFile={openFileAndCloseDrawer}
+              onOpenFileAtLine={onOpenFileAtLine}
               onInsertDirRef={onInsertDirRef}
               onRemoveRoot={onRemoveRoot}
               headerSlot={<span className="cowriter-flowdoc-tree-panel-title">代码目录</span>}

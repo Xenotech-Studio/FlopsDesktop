@@ -1,5 +1,6 @@
 import React, { useEffect } from 'react'
 import { createPortal } from 'react-dom'
+import { useEscClaim } from '../lib/escClaimRegistry.js'
 import './ConfirmDialog.css'
 
 /**
@@ -23,6 +24,7 @@ export default function ConfirmDialog({
   onConfirm,
   onCancel
 }) {
+  useEscClaim(isOpen)
   useEffect(() => {
     const handleEscape = (event) => {
       if (event.key === 'Escape' && isOpen) {

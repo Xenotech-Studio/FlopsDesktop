@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEscClaim } from "../lib/escClaimRegistry.js";
 import ComposerAttachWithFlowdoc from "./ComposerAttachWithFlowdoc.jsx";
 import { useComposerStackedForSlate } from "../utils/useComposerStackedForSlate.js";
 import MiniSlateComposer from "./MiniSlateComposer.jsx";
@@ -57,6 +58,7 @@ export default function DesktopChatComposerPill({
   // 输入首行 `/xxx` 触发下拉，懒加载 /api/global-skills（native + 用户全局），键盘/鼠标选中后
   // 经 composer.insertSkillPillFromSlash 插入 skill-pill（发送时序列化为 `/slug\n`）。
   const [slashMenuOpen, setSlashMenuOpen] = useState(false);
+  useEscClaim(slashMenuOpen);
   const [slashQuery, setSlashQuery] = useState("");
   const [slashMenuActiveIdx, setSlashMenuActiveIdx] = useState(0);
   const [slashMenuSkills, setSlashMenuSkills] = useState([]);
@@ -281,6 +283,7 @@ export default function DesktopChatComposerPill({
   const selectedMicIdRef = useRef(selectedMicId);
   selectedMicIdRef.current = selectedMicId;
   const [micMenuOpen, setMicMenuOpen] = useState(false);
+  useEscClaim(micMenuOpen);
   const [micDevices, setMicDevices] = useState([]);
   const [micDevicesLoading, setMicDevicesLoading] = useState(false);
   const micWrapRef = useRef(null);

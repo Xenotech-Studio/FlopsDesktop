@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { SIDEBAR_MODES, SIDEBAR_MODE_MAP } from "./sidebarModes.js";
 import ModeSwitchIcon from "./ModeSwitchIcon.jsx";
 
@@ -43,6 +44,7 @@ export default function LeftPaneModeMenu({
     setMenuPos({ x, y: r.bottom + 6 });
   }, [menuPos]);
 
+  useEscClaim(!!menuPos);
   useEffect(() => {
     if (!menuPos) return undefined;
     const onEsc = (ev) => {

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEscClaim } from "../lib/escClaimRegistry.js";
 // 客户端消息加密原语 → chat-ui(K_conv/K_agent cache、AES primitive、derive helpers)。
 import {
   base64ToBytes,
@@ -79,6 +80,7 @@ async function _fetchKConvBytes(coreApi, convId) {
  * @param {object} [props.coreApi] — Core IPC 桥（window.flopsCore），用于取 K_conv
  */
 export default function ConversationDiagModal({ open, onClose, conversation, userId, coreApi }) {
+  useEscClaim(open);
   const [includeAgent, setIncludeAgent] = useState(false);
   const [flash, setFlash] = useState("");
   // K_conv 原始字节（经 Core IPC 取回）。null=尚未取到/非加密；打开时异步拉一次填 UI 判定。

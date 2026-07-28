@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, useId } from "react";
 import { FileText, ListTodo, Code2, Upload } from "lucide-react";
+import { useEscClaim } from "../lib/escClaimRegistry.js";
 import CowriterFlowDocTreeSidebar from "./CowriterFlowDocTreeSidebar.jsx";
 import CoplannerProjectTreeSidebar from "./CoplannerProjectTreeSidebar.jsx";
 import { DocTreeManager } from "../tree/DocTreeManager.js";
@@ -80,6 +81,7 @@ export default function ComposerAttachWithFlowdoc({
     [onPickFlowDocRef, setMessageInput, messageTextareaRef, composerRef],
   );
 
+  useEscClaim(menuOpen || pickOpen || coplannerPickOpen);
   useEffect(() => {
     if (!menuOpen && !pickOpen && !coplannerPickOpen) return;
     const onKey = (e) => {

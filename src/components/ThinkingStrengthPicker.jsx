@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useEscClaim } from "../lib/escClaimRegistry.js";
 
 /**
  * 思考强度选择器：复用 ModelPicker 的视觉模式（trigger + popup menu），
@@ -46,6 +47,7 @@ export default function ThinkingStrengthPicker({ options, value, onChange, extra
   const hasGranular =
     Array.isArray(options) && options.some((s) => GRANULAR_STRENGTHS.includes(s));
 
+  useEscClaim(isOpen);
   useEffect(() => {
     if (!isOpen) return undefined;
     const onDocMouseDown = (e) => {

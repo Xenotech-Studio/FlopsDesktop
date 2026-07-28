@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { useEscClaim } from "../lib/escClaimRegistry.js";
 import "./RenameConversationModal.css";
 
 /**
@@ -15,6 +16,8 @@ import "./RenameConversationModal.css";
 export default function RenameConversationModal({ open, initialValue, onCancel, onConfirm }) {
   const [value, setValue] = useState(initialValue || "");
   const inputRef = useRef(null);
+
+  useEscClaim(open);
 
   // 每次打开同步预填值，并聚焦全选，方便直接覆盖输入
   useEffect(() => {
