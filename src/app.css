@@ -5247,6 +5247,33 @@ button.executor-core-id-btn:hover .executor-core-id--full {
   opacity: 0.75;
 }
 
+/* 跨设备语音输入（手机麦克风）：连接状态全由 mic 图标表达（accepted 后邀请 chip 撤下）——
+   静态蓝 = 已连接空闲，脉冲蓝 = 手机按住中；两态下点击都是断开（onMicClick 的远程分支） */
+.composer-mic-button.is-remote-recording {
+  color: #1976d2;
+  background: color-mix(in srgb, #1976d2 12%, transparent);
+  animation: mic-remote-pulse 1.6s ease-in-out infinite;
+}
+
+.composer-mic-button.is-remote-recording:hover:not(:disabled) {
+  background: color-mix(in srgb, #1976d2 12%, transparent);
+  color: #1565c0;
+}
+
+.composer-mic-button.is-remote-idle {
+  color: #1976d2;
+}
+
+.composer-mic-button.is-remote-idle:hover:not(:disabled) {
+  background: color-mix(in srgb, #1976d2 12%, transparent);
+  color: #1565c0;
+}
+
+@keyframes mic-remote-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, #1976d2 32%, transparent); }
+  50%       { box-shadow: 0 0 0 5px color-mix(in srgb, #1976d2 0%, transparent); }
+}
+
 /* 长按麦克风弹出的设备选择菜单：向上展开、右对齐（按钮居右） */
 .composer-mic-wrap {
   display: inline-flex;
@@ -5345,7 +5372,8 @@ html[data-theme="dark"] .composer-mic-menu {
   cursor: default;
 }
 
-/* 手机语音输入状态 chip：pending（已发邀请可取消）/ active（输入中可断开），位置同听写错误气泡 */
+/* 手机语音输入邀请 chip：仅 inviting/pending（已发邀请可取消）显示，位置同听写错误气泡；
+   accepted 后撤下，连接状态由 mic 图标蓝色表达 */
 .composer-remote-mic-chip {
   position: absolute;
   bottom: calc(100% + 8px);
@@ -5363,10 +5391,6 @@ html[data-theme="dark"] .composer-mic-menu {
   border-radius: 999px;
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12), 0 2px 8px rgba(0, 0, 0, 0.06);
   z-index: 230;
-}
-
-.composer-remote-mic-chip.is-active {
-  border-color: color-mix(in srgb, #dc2626 35%, transparent);
 }
 
 .composer-remote-mic-chip__text {
