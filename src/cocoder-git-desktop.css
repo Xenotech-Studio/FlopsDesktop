@@ -1,9 +1,10 @@
 /**
  * CocoderGitView（git-util-ui-core 挂载壳）的 Desktop 侧样式：
  *  - .cocoder-git-scope：core 样式的作用域容器（scopedCss.js 把 panel.css/diff.css 的
- *    :root/body 都映射到它），并把 core 依赖的 --vscode-* 变量翻译成 Desktop 调色。
- *    浅色用全局 --color-*（app.css :root 那组）+ 字面 fallback；暗色 html[data-theme="dark"]
- *    用 --dt-* 覆盖（--color-* 在暗色下无重定义，直接引用会失效——见主题变量约定）。
+ *    :root/body 都映射到它）。core 已去 VS Code 化——只消费自有的 --gi-* 语义 token，且
+ *    --gi-* 默认就取 Flops 全局 --color-*（app.css :root 明色 + theme-desktop.css 暗色，两套
+ *    齐全），故 Desktop 侧【零映射】：无需再把宿主色翻译给 core，明暗自动跟随主题。仅保留一处
+ *    暗色微调（--gi-fg-dim），因 --color-text-subtle 暗色被压到 #686868、在 #1e1e1e 上过暗。
  *  - 外壳（头部条/横幅/浮层）自绘部分用 .cocoder-git-view* 类。
  */
 
@@ -164,7 +165,8 @@
   font-size: 12px;
 }
 
-/* ── core 样式作用域容器：占满剩余高度 + --vscode-* 变量翻译（浅色）── */
+/* ── core 样式作用域容器：占满剩余高度。
+   变量映射已全部下沉进 core（--gi-* 直接取 Flops --color-*），此处不再翻译任何宿主色。 ── */
 .cocoder-git-scope {
   flex: 1;
   min-height: 0;
@@ -172,34 +174,6 @@
   flex-direction: column;
   box-sizing: border-box; /* core 的 `*` 规则被限定为后代，容器自身补上 */
   overflow: hidden;
-
-  --vscode-font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
-  --vscode-font-size: 13px;
-  --vscode-editor-font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  --vscode-editor-background: var(--color-bg, #ffffff);
-  --vscode-editor-foreground: var(--color-text, #111111);
-  --vscode-foreground: var(--color-text-body, #262626);
-  --vscode-panel-border: var(--color-border, #e5e5e5);
-  --vscode-descriptionForeground: var(--color-text-subtle, #737373);
-  --vscode-errorForeground: #c62a2f;
-  --vscode-focusBorder: #4c8dff;
-  --vscode-list-activeSelectionBackground: #d7e6ff;
-  --vscode-list-activeSelectionForeground: var(--color-text, #111111);
-  --vscode-list-hoverBackground: var(--color-bg-muted, #f3f4f6);
-  --vscode-input-background: var(--color-bg, #ffffff);
-  --vscode-input-foreground: var(--color-text, #111111);
-  --vscode-input-border: var(--color-border-strong, #d4d4d4);
-  --vscode-button-background: #316dca;
-  --vscode-button-foreground: #ffffff;
-  --vscode-button-hoverBackground: #255ab2;
-  --vscode-menu-background: var(--color-bg, #ffffff);
-  --vscode-menu-foreground: var(--color-text, #111111);
-  --vscode-menu-border: var(--color-border-strong, #d4d4d4);
-  --vscode-menu-selectionBackground: #d7e6ff;
-  --vscode-menu-selectionForeground: var(--color-text, #111111);
-  --vscode-textBlockQuote-background: var(--color-bg-muted, #f3f4f6);
-  --vscode-diffEditor-insertedTextBackground: rgba(46, 160, 67, 0.18);
-  --vscode-diffEditor-removedTextBackground: rgba(248, 81, 73, 0.18);
 }
 
 /* ── 表单控件 focus（core 已删除蓝色 focus-visible outline，focus 视觉由宿主接管）──
@@ -285,31 +259,12 @@ html[data-theme="dark"] .cocoder-git-view__modal-cancel {
   color: var(--dt-text-dim, #969696);
 }
 
+/* 暗色唯一微调：core 的 --gi-fg-dim（次要文字/描述色）默认取全局 --color-text-subtle，
+   但该 token 暗色下被压到 #686868，在 git 视图 #1e1e1e 底上对比度约 2.4:1、近乎不可见
+   （见主题变量约定）。Desktop 控件惯例暗色改用 --dt-text-dim(#969696)，此处沿用；其余
+   全部 --gi-* 由 --color-* 明暗两套自动接管，无需再映射。 */
 html[data-theme="dark"] .cocoder-git-scope {
-  --vscode-editor-background: var(--dt-raised, #1e1e1e);
-  --vscode-editor-foreground: var(--dt-text, #ededed);
-  --vscode-foreground: var(--dt-text, #ededed);
-  --vscode-panel-border: var(--dt-border, #3e3e3e);
-  --vscode-descriptionForeground: var(--dt-text-dim, #969696);
-  --vscode-errorForeground: #ff9592;
-  --vscode-focusBorder: #4c8dff;
-  --vscode-list-activeSelectionBackground: #143058;
-  --vscode-list-activeSelectionForeground: var(--dt-text, #ededed);
-  --vscode-list-hoverBackground: var(--dt-hover, #303030);
-  --vscode-input-background: var(--dt-muted, #262626);
-  --vscode-input-foreground: var(--dt-text, #ededed);
-  --vscode-input-border: var(--dt-border, #3e3e3e);
-  --vscode-button-background: #316dca;
-  --vscode-button-foreground: #ffffff;
-  --vscode-button-hoverBackground: #3b7de0;
-  --vscode-menu-background: var(--dt-muted, #262626);
-  --vscode-menu-foreground: var(--dt-text, #ededed);
-  --vscode-menu-border: var(--dt-border, #3e3e3e);
-  --vscode-menu-selectionBackground: #143058;
-  --vscode-menu-selectionForeground: var(--dt-text, #ededed);
-  --vscode-textBlockQuote-background: var(--dt-muted, #262626);
-  --vscode-diffEditor-insertedTextBackground: rgba(46, 160, 67, 0.22);
-  --vscode-diffEditor-removedTextBackground: rgba(248, 81, 73, 0.22);
+  --gi-fg-dim: var(--dt-text-dim, #969696);
 }
 
 /* ── 暗色 focus：--color-* 在 dark 下无重定义、color-mix 会算错，改用与搜索框暗色态
