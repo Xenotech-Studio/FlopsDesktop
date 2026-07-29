@@ -1080,7 +1080,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
                   <button
                     type="button"
                     className="cocoder-find-btn"
-                    title="替换 (Enter)"
+                    data-tooltip="替换 (Enter)"
                     aria-label="替换"
                     disabled={!matchInfo || !matchInfo.total}
                     onMouseDown={(e) => e.preventDefault()}
@@ -1091,7 +1091,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
                   <button
                     type="button"
                     className="cocoder-find-btn"
-                    title="全部替换"
+                    data-tooltip="全部替换"
                     aria-label="全部替换"
                     disabled={!matchInfo || !matchInfo.total}
                     onMouseDown={(e) => e.preventDefault()}

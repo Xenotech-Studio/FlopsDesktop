@@ -733,7 +733,7 @@ export default function CocoderSearchPanel({
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => setCaseSensitive((v) => !v)}
             >
-              <CaseSensitive size={14} aria-hidden />
+              <CaseSensitive size={16} aria-hidden />
             </button>
             <button
               type="button"
@@ -744,7 +744,7 @@ export default function CocoderSearchPanel({
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => setIsRegex((v) => !v)}
             >
-              <Regex size={14} aria-hidden />
+              <Regex size={16} aria-hidden />
             </button>
             <button
               type="button"

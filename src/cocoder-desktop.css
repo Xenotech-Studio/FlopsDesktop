@@ -986,9 +986,13 @@ html[data-theme="dark"] .cocoder-tree-body:hover::-webkit-scrollbar-thumb:hover 
 .cocoder-view-truncated svg { flex-shrink: 0; }
 
 /* ── CodeMirror 编辑器宿主：撑满 body，由 CodeMirror 自身 .cm-scroller 滚动 ──
-   position: relative 兼作 .cocoder-find 悬浮搜索 widget 的定位锚点 */
-.cocoder-view-body--editor { overflow: hidden; position: relative; }
-.cocoder-cm-host { height: 100%; min-height: 0; }
+   position: relative 兼作 .cocoder-find 悬浮搜索 widget 的定位锚点。
+   overflow 必须显式 visible 压掉基类 .cocoder-view-body 的 auto：编辑器模式此容器
+   绝不能是 scroll container——一旦可滚（哪怕 overflow:hidden 也接受程序/聚焦滚动），
+   scrollTop 被顶起时 top:0 的 find widget 会随内容上移、被容器上缘裁掉，
+   视觉上就是「widget 钻进 breadcrumb header 底下」。裁剪职责全在 .cocoder-cm-host。 */
+.cocoder-view-body--editor { position: relative; overflow: visible; }
+.cocoder-cm-host { height: 100%; min-height: 0; overflow: hidden; }
 .cocoder-cm-host .cm-editor { height: 100%; }
 .cocoder-cm-host .cm-scroller { outline: none; }
 /* 滚动条：与 .cocoder-view-body 一致——轨道常透明、滑块仅悬停显示。不加 :focus-within——
@@ -1159,11 +1163,10 @@ html[data-theme="dark"] .cocoder-cm-host .cm-editor .cm-selectionMatch { backgro
   display: flex;
   align-items: flex-start;
   gap: 2px;
-  padding: 2px 6px 2px 2px; /* 纵向 2px：2 + 输入行 24 + 2 = 28，对齐 --cowriter-doc-tab-capsule-height；展开替换行 2+24+4+24+2 = 56 = 2×28 */
+  padding: 5px 6px 5px 4px;
   background: var(--color-bg, #ffffff);
-  border: 1px solid var(--color-border, #e5e5e5); /* 与搜索面板容器同 token */
-  border-top: none;
-  border-radius: 0 0 6px 6px;
+  border: 1px solid var(--color-border, #e5e5e5);
+  border-radius: 6px;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
   font-size: 12px; /* 控件层字号，对齐搜索面板输入行/代码 tab */
 }
@@ -1236,6 +1239,36 @@ html[data-theme="dark"] .cocoder-cm-host .cm-editor .cm-selectionMatch { backgro
   color: var(--color-text, #111111);
 }
 .cocoder-find-btn:disabled { opacity: 0.35; cursor: default; }
+
+/* 自定义 tooltip 代替原生 title */
+.cocoder-find-btn[data-tooltip] {
+  position: relative;
+}
+.cocoder-find-btn[data-tooltip]::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 3px 7px;
+  border-radius: 4px;
+  background: var(--color-text, #111111);
+  color: var(--color-bg, #ffffff);
+  font-size: 10.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+  z-index: 100;
+}
+.cocoder-find-btn[data-tooltip]:hover::after {
+  opacity: 0.9;
+}
+html[data-theme="dark"] .cocoder-find-btn[data-tooltip]::after {
+  background: var(--color-bg, #ffffff);
+  color: var(--color-text, #111111);
+}
 .cocoder-find-count {
   flex-shrink: 0;
   min-width: 46px;
