@@ -15,7 +15,6 @@ import '@xyflow/react/dist/style.css';
 import { ViewportStoreProvider } from '../flowtask-core/components/FlowChart/viewport/ViewportStore.js';
 import { desktopViewportStore } from './desktopViewportStore.js';
 import {
-    AtSign,
     Folder,
     FolderPlus,
     MessageSquare,
@@ -428,13 +427,6 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
     // 详情面板（右侧栏 / 底部）当前是否已渲染——与下方渲染条件（selectedTask && taskViewMode==='sidebar'）同口径。
     // 用于聚焦补偿：已开则本次跳转不会再收缩画布，补偿归零，避免二次跳过头。
     const focusPanelOpen = selectedTask != null && taskViewMode === 'sidebar';
-    // 「引用给 AI」悬浮胶囊按钮样式（仅 chat coplanner 传入 onInsertTaskRef 时渲染；独立站/无 composer 场景不传即不显）
-    const refPillBtnStyle = {
-        display: 'inline-flex', alignItems: 'center', gap: 4,
-        padding: '3px 9px', border: 'none', borderRadius: 999,
-        background: 'transparent', color: '#e8e8ea', fontSize: 12, lineHeight: 1.4,
-        cursor: 'pointer', whiteSpace: 'nowrap',
-    };
     return (
         <div className={`ftc-root projects-tab-graph-root${isBottomLayout ? ' projects-tab-graph-root--bottom' : ''}`}>
             <div
@@ -457,6 +449,7 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
                             centerAfterLoad={centerAfterLoad}
                             setCenterAfterLoad={setCenterAfterLoad}
                             onFocusResult={onFocusResult}
+                            onInsertTaskRef={onInsertTaskRef}
                             projectViewMode="flowchart"
                             projects={projects}
                             reloadProjectTasks={reloadProjectTasks}
@@ -478,36 +471,6 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
                         />
                     </ReactFlowProvider>
                 </ViewportStoreProvider>
-                {selectedTask && onInsertTaskRef ? (
-                    <div
-                        className="coplanner-task-ref-actions"
-                        style={{
-                            position: 'absolute', top: 10, left: '50%', transform: 'translateX(-50%)',
-                            zIndex: 20, display: 'flex', gap: 2, alignItems: 'center',
-                            padding: '3px 4px', borderRadius: 999,
-                            background: 'rgba(28,28,32,0.88)',
-                            boxShadow: '0 2px 10px rgba(0,0,0,0.3)',
-                        }}
-                    >
-                        <button
-                            type="button"
-                            title="把选中任务引用给 AI（指针：AI 按需读取该任务实时状态）"
-                            onClick={() => onInsertTaskRef({ taskId: selectedTask.id, projectId, title: selectedTask.title, mode: 'task' })}
-                            style={refPillBtnStyle}
-                        >
-                            <AtSign size={13} aria-hidden /> 引用任务
-                        </button>
-                        <span style={{ width: 1, height: 14, background: 'rgba(255,255,255,0.16)' }} aria-hidden />
-                        <button
-                            type="button"
-                            title="把选中任务及其整棵子树（该任务 + 全部后代/前置链）引用给 AI（发送时内嵌依赖链文本）"
-                            onClick={() => onInsertTaskRef({ taskId: selectedTask.id, projectId, title: selectedTask.title, mode: 'subtree' })}
-                            style={refPillBtnStyle}
-                        >
-                            <AtSign size={13} aria-hidden /> 引用任务及子树
-                        </button>
-                    </div>
-                ) : null}
             </div>
             {visibleRemoteCollabSessions.length > 0 ? (
                 <RemoteCollabPresenceBar
