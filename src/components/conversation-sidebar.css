@@ -428,8 +428,9 @@
     padding-left: 56px;
 }
 
-/* 拖拽会话悬停在文件夹行上：整行高亮 + inset 描边（对齐 Web sidebar-folder-row-wrap--drop-active） */
-.conv-sidebar-folder.is-drop-target {
+/* 拖拽会话悬停在项目行 / 文件夹行上：整行高亮 + inset 描边（对齐 Web sidebar-folder-row-wrap--drop-active）
+   文件夹行同时带 conv-sidebar-project 类，一条选择器覆盖两者 */
+.conv-sidebar-project.is-drop-target {
     background: var(--color-bg-muted);
     box-shadow: inset 0 0 0 1.5px var(--color-border-strong);
     border-radius: 8px;

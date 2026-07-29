@@ -494,6 +494,31 @@ function ConversationSidebar({
         [takeDroppedConvId, reassignConversationPlacement],
     );
 
+    // 项目行也是 drop target：落下 = 归入该项目、不进任何文件夹（fid 显式 null；
+    // 已在该项目且未入夹则 reassign 内部短路成 no-op，在夹内则移出到项目根）
+    const handleProjectDragOver = useCallback((e, pid) => {
+        if (!dragConvIdRef.current) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        const key = `project:${pid}`;
+        setDropTarget((prev) => (prev === key ? prev : key));
+    }, []);
+
+    const handleProjectDragLeave = useCallback((pid) => {
+        const key = `project:${pid}`;
+        setDropTarget((prev) => (prev === key ? null : prev));
+    }, []);
+
+    const handleProjectDrop = useCallback(
+        (e, pid) => {
+            if (!dragConvIdRef.current) return;
+            e.preventDefault();
+            const cid = takeDroppedConvId(e);
+            if (cid) void reassignConversationPlacement(cid, pid, null);
+        },
+        [takeDroppedConvId, reassignConversationPlacement],
+    );
+
     // 「近期对话」整个 section 作为 drop target：落下 = 移出项目/文件夹归属（placement 双 null）
     const handleRecentDragOver = useCallback((e) => {
         if (!dragConvIdRef.current) return;
@@ -831,9 +856,12 @@ function ConversationSidebar({
                                             return (
                                                 <li key={pid}>
                                                     <div
-                                                        className={`conv-sidebar-project${expanded ? ' is-expanded' : ''}${isCurrent ? ' is-current' : ''}`}
+                                                        className={`conv-sidebar-project${expanded ? ' is-expanded' : ''}${isCurrent ? ' is-current' : ''}${dropTarget === `project:${pid}` ? ' is-drop-target' : ''}`}
                                                         title={p.name || '(未命名项目)'}
                                                         data-kb-highlight={highlightKey === `p:${pid}` ? '' : undefined}
+                                                        onDragOver={(e) => handleProjectDragOver(e, pid)}
+                                                        onDragLeave={() => handleProjectDragLeave(pid)}
+                                                        onDrop={(e) => handleProjectDrop(e, pid)}
                                                     >
                                                         <button
                                                             type="button"
