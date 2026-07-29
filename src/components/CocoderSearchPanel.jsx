@@ -196,6 +196,23 @@ export default function CocoderSearchPanel({
   // abort 经 server 向执行端传播 cancel_tool，掐掉僵尸 tree_grep 线程。
   const contentAbortRef = useRef(new Map());
   const rootsSig = roots.map((r) => r.id).join("\n");
+  // 根目录搜索开关：Set<rootId>，只搜 toggled on 的根。roots 变动时新根基默认 on。
+  const [rootToggles, setRootToggles] = useState(() => new Set(roots.map((r) => r.id)));
+  useEffect(() => {
+    setRootToggles((prev) => {
+      const next = new Set(prev);
+      let changed = false;
+      for (const r of roots) {
+        if (!next.has(r.id)) { next.add(r.id); changed = true; }
+      }
+      // 已移除的根顺手清理
+      const ids = new Set(roots.map((r) => r.id));
+      for (const id of next) {
+        if (!ids.has(id)) { next.delete(id); changed = true; }
+      }
+      return changed ? next : prev;
+    });
+  }, [rootsSig]);
 
   // ── 搜索排除规则（对话级配置，存 cocoderRootMeta 按 sessionId，gitignore 子集语法，随 exclude_patterns 透传执行端 tree_grep）──
   // 入口在头部设置钮（自文件树根三点菜单迁来）：所有根共用同一份配置，直接开弹窗。
@@ -335,7 +352,8 @@ export default function CocoderSearchPanel({
       return undefined;
     }
     const proactiveIds = new Set(proactiveUpgradeRoots.map((r) => r.id));
-    const targets = roots.filter((r) => !proactiveIds.has(r.id));
+    const disabledIds = new Set(roots.filter((r) => !rootToggles.has(r.id)).map((r) => r.id));
+    const targets = roots.filter((r) => !proactiveIds.has(r.id) && !disabledIds.has(r.id));
     if (!targets.length) {
       setContentRes({ status: "ok", groups: [], totalMatches: 0, fileCount: 0, capped: false, timedOut: false, errors: [], upgradeRoots: [...proactiveUpgradeRoots] });
       return undefined;
@@ -771,6 +789,25 @@ export default function CocoderSearchPanel({
             />
           </label>
           {filterWarn ? <div className="cocoder-search-filterwarn" role="alert">{filterWarn}</div> : null}
+          {roots.length > 1 ? (
+            <div className="cocoder-search-roots">
+              {roots.map((r) => {
+                const on = rootToggles.has(r.id);
+                return (
+                  <button
+                    key={r.id}
+                    type="button"
+                    className={`cocoder-search-roottag${on ? "" : " cocoder-search-roottag--off"}`}
+                    title={r.absPath}
+                    tabIndex={filtersOpen ? 0 : -1}
+                    onClick={() => setRootToggles((prev) => { const next = new Set(prev); if (on) next.delete(r.id); else next.add(r.id); return next; })}
+                  >
+                    {r.label || r.path}
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
         </div>
       ) : null}
 

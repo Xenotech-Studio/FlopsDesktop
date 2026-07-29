@@ -1824,11 +1824,65 @@ html[data-theme="dark"] .cocoder-search-opt--on:hover {
   transition: max-height 0.16s ease, opacity 0.16s ease, visibility 0s linear 0.16s;
 }
 .cocoder-search-filters--open {
-  max-height: 132px; /* 两行输入 + 可能的语法警告行；超估值只影响过渡曲线不影响布局 */
+  max-height: 172px; /* 两行输入 + 警告行 + 根标签行 */
   margin-top: 6px;
   opacity: 1;
   visibility: visible;
   transition: max-height 0.16s ease, opacity 0.16s ease;
+}
+/* ── 根目录搜索开关标签（多根时显示：横向滚动一行 tag，点击 toggle on/off）── */
+.cocoder-search-roots {
+  display: flex;
+  gap: 4px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-bottom: 2px;
+  scrollbar-width: none; /* 标签行极窄，滚动条压行高 → 整体太厚；去掉 */
+}
+.cocoder-search-roots::-webkit-scrollbar { display: none; }
+.cocoder-search-roottag {
+  /* 选中态 = 实心反色 chip（filter-chip 惯例），未选态 = 幽灵描边；黑白灰内 on/off 对比最强。
+     border 常驻 1px 透明防 toggle 时尺寸跳动，background-clip 默认盖到 border 下所以实心态无缝。 */
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 9px;
+  border: 1px solid transparent;
+  border-radius: 11px; /* pill */
+  background: var(--color-text, #111111);
+  font-size: 11px;
+  color: #ffffff;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+  white-space: nowrap;
+}
+.cocoder-search-roottag:hover { background: color-mix(in srgb, var(--color-text, #111111) 84%, #ffffff); }
+.cocoder-search-roottag--off {
+  background: transparent;
+  border-color: var(--color-border, #e5e5e5);
+  color: var(--color-text-subtle, #737373);
+}
+.cocoder-search-roottag--off:hover {
+  background: transparent;
+  border-color: color-mix(in srgb, var(--color-border, #e5e5e5) 65%, var(--color-text, #111111));
+  color: var(--color-text, #111111);
+}
+/* 暗色：反色关系翻转——选中亮底深字 */
+html[data-theme="dark"] .cocoder-search-roottag {
+  background: var(--color-text, #eeeeee);
+  color: #111111;
+}
+html[data-theme="dark"] .cocoder-search-roottag:hover { background: #ffffff; }
+html[data-theme="dark"] .cocoder-search-roottag--off {
+  background: transparent;
+  border-color: rgba(255, 255, 255, 0.16);
+  color: var(--dt-text-dim, #969696);
+}
+html[data-theme="dark"] .cocoder-search-roottag--off:hover {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.35);
+  color: var(--color-text, #eeeeee);
 }
 .cocoder-search-filterfield { display: flex; flex-direction: column; gap: 3px; }
 .cocoder-search-filterlabel {
