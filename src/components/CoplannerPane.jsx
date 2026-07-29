@@ -100,7 +100,8 @@ export default function CoplannerPane({
   focusTaskRequest = null,
   /** 聚焦结果回调 onFocusResult(taskId, success)：透传给 ProjectGraphPanel→FlowChart，供来源卡飘 toast。 */
   onFocusResult = null,
-  /** 任务「引用给 AI」回调 onInsertTaskRef({taskId,projectId,title,mode})：透传给 ProjectGraphPanel 悬浮控件。 */
+  /** 任务引用回调 onInsertTaskRef({taskId,projectId,title,mode})：引用落到 composer（非直接给 AI）。
+   *  本组件据此拼出 flowtask-core 通用的 nodeContextMenuExtras 注入节点右键菜单（submodule 不认业务语义）。 */
   onInsertTaskRef = null,
 }) {
   const ids = useMemo(
@@ -109,6 +110,27 @@ export default function CoplannerPane({
   );
   const activeId = activeProjectId != null ? String(activeProjectId) : null;
   const hasActiveProject = activeId != null && ids.includes(activeId);
+
+  // 节点右键菜单额外项：宿主提供业务标签「引用到对话 / 引用任务及子树到对话」+ 回调，注入 flowtask-core
+  // 的通用 ContextMenu（submodule 不认业务语义，仅遍历渲染）。引用落 composer，非直接给 AI。
+  // projectId 用 activeId：画布即该项目、节点均属之，而 onClick(nodeId,nodeData) 签名不带 projectId。
+  const nodeContextMenuExtras = useMemo(() => {
+    if (typeof onInsertTaskRef !== "function" || !activeId) return [];
+    return [
+      {
+        key: "insert_task_ref",
+        label: "引用到对话",
+        onClick: (nodeId, nodeData) =>
+          onInsertTaskRef({ taskId: nodeId, projectId: activeId, title: nodeData?.title, mode: "task" }),
+      },
+      {
+        key: "insert_task_ref_subtree",
+        label: "引用任务及子树到对话",
+        onClick: (nodeId, nodeData) =>
+          onInsertTaskRef({ taskId: nodeId, projectId: activeId, title: nodeData?.title, mode: "subtree" }),
+      },
+    ];
+  }, [onInsertTaskRef, activeId]);
 
   const { projects, loading, error } = useUserProjects();
   const nameById = useMemo(() => {
@@ -246,7 +268,7 @@ export default function CoplannerPane({
         // `activeTab === 'graph' ? <ProjectGraphPanel/> : null`。切回激活时按 activeId remount 从服务端重载。
         isActive ? (
           <div className="coplanner-graph-host" ref={graphHostRef}>
-            <ProjectGraphPanel key={activeId} projectId={activeId} userId={userId} unorganizedTopOffset={44} unorganizedLeftOffset={16} sidebarId="coplanner-task-inspector" uiSize="small" sidebarDefaultWidth={325} layout={graphLayout} focusTaskRequest={focusTaskRequest} onFocusResult={onFocusResult} onInsertTaskRef={onInsertTaskRef} />
+            <ProjectGraphPanel key={activeId} projectId={activeId} userId={userId} unorganizedTopOffset={44} unorganizedLeftOffset={16} sidebarId="coplanner-task-inspector" uiSize="small" sidebarDefaultWidth={325} layout={graphLayout} focusTaskRequest={focusTaskRequest} onFocusResult={onFocusResult} nodeContextMenuExtras={nodeContextMenuExtras} />
           </div>
         ) : null
       ) : (
