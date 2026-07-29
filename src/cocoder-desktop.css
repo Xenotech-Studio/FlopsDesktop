@@ -106,6 +106,30 @@ html[data-theme="dark"] .cocoder-tree-row--drag-over:hover {
 .cocoder-tree-chevron { transition: transform 0.12s ease; }
 .cocoder-tree-chevron--open { transform: rotate(90deg); }
 
+/* VS Code 式缩进参考线：展开目录时一条细竖线自父目录 chevron 中心向下贯穿其整棵子树，
+   止于最后一个子项。仅在 hover 树身时淡入（类比滚动条按需显隐），移出淡出。
+   每个 .cocoder-tree-children 容器画一条线，列位由 JSX 按父目录深度算出的 --cocoder-guide-x 决定；
+   容器无 padding、各行用绝对 paddingLeft 缩进，故 left 即自 tree-body 左缘的绝对列位。
+   本树挂在 .ftc-root 之外，--color-* 多解析为空，参考线色直接给字面 rgba + 暗色覆盖。 */
+.cocoder-tree { --cocoder-indent-guide-color: rgba(0, 0, 0, 0.08); }
+html[data-theme="dark"] .cocoder-tree { --cocoder-indent-guide-color: rgba(255, 255, 255, 0.08); }
+.cocoder-tree-children { position: relative; }
+.cocoder-tree-children::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--cocoder-guide-x, 11px);
+  width: 1px;
+  background: var(--cocoder-indent-guide-color);
+  opacity: 0;
+  transition: opacity 0.15s ease;
+  pointer-events: none;
+  /* 抬到子行之上，hover/选中/拖拽底色不盖断这条线；仅 1px 落在缩进留白，不遮内容 */
+  z-index: 1;
+}
+.cocoder-tree-body:hover .cocoder-tree-children::before { opacity: 1; }
+
 /* position:relative → 作为「更多」菜单浮层的定位容器（整行=侧栏宽），令菜单可 max-width:100% 收进侧栏。 */
 .cocoder-tree-row--root { padding-right: 3px; position: relative; }
 /* wide-tree 外置目录列里，cowriter 的 `.cowriter-external-tree-wrap .cowriter-flowdoc-tree-row{padding-right:0}`

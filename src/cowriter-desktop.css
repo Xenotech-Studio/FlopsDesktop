@@ -2103,6 +2103,37 @@ html[data-theme="dark"] .cowriter-flowdoc-tree-panel-body:focus-within::-webkit-
   box-sizing: border-box;
 }
 
+/* VS Code 式缩进参考线（仅侧栏文档树、仅 hover 面板时淡入，类比滚动条按需显隐）。
+   本树是扁平行序列（无逐级容器），故每行自己在其「缩进留白」里补齐所有祖先层的竖线：
+   行 paddingLeft = --fdt-indent = depth*14，chevron 中心 = depth*14 + 22/2 = depth*14 + 11。
+   ::before 只覆盖 [0, --fdt-indent) 的缩进区（父级留白，不含本行 chevron/内容），
+   内部用 14px 周期的 repeating-gradient 在 11px 处画 1px 线 → 恰好落在各祖先层 chevron 中心
+   (11, 25, 39…)，连续多行叠成每级一条贯穿子树的竖线。depth=0 行 indent=0 → 无线。
+   挂点在 .ftc-root 之外，参考线色给字面 rgba + 暗色覆盖。 */
+.cowriter-flowdoc-tree-panel-body { --cowriter-indent-guide-color: rgba(0, 0, 0, 0.08); }
+html[data-theme="dark"] .cowriter-flowdoc-tree-panel-body { --cowriter-indent-guide-color: rgba(255, 255, 255, 0.08); }
+.cowriter-flowdoc-tree-panel-body .cowriter-flowdoc-tree-row::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: var(--fdt-indent, 0px);
+  background-image: repeating-linear-gradient(
+    to right,
+    transparent 0,
+    transparent 11px,
+    var(--cowriter-indent-guide-color) 11px,
+    var(--cowriter-indent-guide-color) 12px,
+    transparent 12px,
+    transparent 14px
+  );
+  opacity: 0;
+  transition: opacity 0.15s ease;
+  pointer-events: none;
+}
+.cowriter-flowdoc-tree-panel-body:hover .cowriter-flowdoc-tree-row::before { opacity: 1; }
+
 /* 文档/文件夹名称单元格 */
 .cowriter-flowdoc-tree-label-with-marker {
   flex: 1;

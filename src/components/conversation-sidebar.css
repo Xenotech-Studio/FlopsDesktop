@@ -10,6 +10,9 @@
     --conv-sidebar-row-gap: 0px;
     /* 图标 → 名称间距，project/folder/对话行共用 */
     --conv-sidebar-icon-gap: 8px;
+    /* VS Code 式缩进参考线：展开项目/文件夹时，一条细竖线自父行 chevron 中心
+       向下贯穿其展开的子项，止于最后一条（对齐 --vscode-tree-indentGuidesStroke，克制淡灰） */
+    --conv-sidebar-indent-guide: rgba(0, 0, 0, 0.08);
 }
 
 /* 性能/同步关键：width 不加任何 transition——开/关两个方向都瞬时切换（一次平移、无逐帧 layout），
@@ -424,7 +427,23 @@
     white-space: nowrap;
 }
 .conv-sidebar-project-children {
+    position: relative;
     padding-top: 1px;
+}
+/* 缩进参考线（一级：项目 → 对话/文件夹）。竖线落在项目 chevron 中心列：
+   projpad10 + chevmargin(-4) + chevbtn26/2 = 19px。容器仅在展开时渲染，故无需再判 is-expanded；
+   :has(> ul) 让「暂无对话」占位态不画线。z-index 抬到子行之上、pointer-events:none，
+   使 hover / 已打开 / 选中等行底色不会盖断这条线，且不拦截点击与拖拽。 */
+.conv-sidebar-project-children:has(> .conv-sidebar-list)::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 19px;
+    width: 1px;
+    background: var(--conv-sidebar-indent-guide);
+    z-index: 1;
+    pointer-events: none;
 }
 
 /* 文件夹行（项目展开后的二级分组）：复用项目行的结构/hover/chevron 旋转视觉，
@@ -442,6 +461,25 @@
 /* 文件夹内对话再缩一级：图标列 = folderpad33 + chevron15 + gap8 = 56 */
 .conv-sidebar-item.is-indented2 .conv-sidebar-item-main {
     padding-left: 56px;
+}
+
+/* 缩进参考线（二级：文件夹 → 对话）。文件夹的对话 <ul> 是文件夹行的相邻兄弟（同一 <li> 内），
+   仅在文件夹展开且有对话时渲染 —— 相邻兄弟选择器精确命中它，不误伤项目一级列表。
+   竖线落在文件夹 chevron 中心列：folderpad33 + chevmargin(-4) + chevbtn26/2 = 42px，
+   自文件夹行下方起、贯穿夹内对话至末条，与一级线（19px）平行错开一级缩进。 */
+.conv-sidebar-folder + .conv-sidebar-list {
+    position: relative;
+}
+.conv-sidebar-folder + .conv-sidebar-list::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 42px;
+    width: 1px;
+    background: var(--conv-sidebar-indent-guide);
+    z-index: 1;
+    pointer-events: none;
 }
 
 /* 拖拽会话悬停在项目行 / 文件夹行上：整行高亮 + inset 描边（对齐 Web sidebar-folder-row-wrap--drop-active）
