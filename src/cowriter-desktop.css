@@ -1395,6 +1395,7 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
   flex: 1;
   min-height: 0;
   overflow: auto;
+  scrollbar-gutter: stable;
   margin-top: var(--cowriter-rich-editor-top-gap, 12px);
   /* 顶距 = top-gap + padding-top = --cowriter-rich-editor-content-inset-top（单文档 64px；有 tab 见上） */
   padding: calc(
@@ -1491,6 +1492,7 @@ html[data-theme="dark"] .cowriter-doc-md-wrap:focus-within::-webkit-scrollbar-th
   position: absolute;
   inset: 0;
   overflow: auto;
+  scrollbar-gutter: stable;
   padding: 10px 12px 12px;
   background: var(--color-bg, #ffffff);
   font-size: 13px;
@@ -2011,6 +2013,7 @@ html[data-theme="dark"] .cowriter-flowdoc-tree-panel-close:hover {
   flex: 1;
   min-height: 0;
   overflow: auto;
+  scrollbar-gutter: stable;
   padding: 8px 0 12px;
   -webkit-overflow-scrolling: touch;
   scrollbar-width: auto;
@@ -2592,6 +2595,7 @@ html[data-theme="dark"] .sidebar-mode-switcher__seg--active {
   flex-direction: column;
   gap: 4px;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   min-height: 0;
 }
 .coplanner-picker__item {

@@ -47,7 +47,7 @@
 }
 .cocoder-tree-add-btn:hover { background: var(--color-bg-tertiary); color: var(--color-text-primary); }
 
-.cocoder-tree-body { flex: 1; min-height: 0; overflow-y: auto; padding-bottom: 12px; }
+.cocoder-tree-body { flex: 1; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; padding-bottom: 12px; }
 
 .cocoder-tree-row {
   display: flex;
@@ -873,7 +873,7 @@ html[data-theme="dark"] .left-pane-cocoder .cocoder-tab-overflow-fades::after {
   100% { background-color: transparent; }
 }
 .cocoder-reveal-line { animation: cocoderRevealPulse 1.2s ease-out; }
-.cocoder-view-body { flex: 1; min-height: 0; overflow: auto; }
+.cocoder-view-body { flex: 1; min-height: 0; overflow: auto; scrollbar-gutter: stable; }
 
 .left-pane-cocoder .cowriter-doc-tab-segment-main { text-align: left; }
 
