@@ -1816,7 +1816,11 @@ html[data-theme="dark"] .cocoder-search-opt--on:hover {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  margin: 0 10px 0 11px;
+  /* 留白拆成 margin+padding（水平 3+8=11 / 2+8=10，底部 10-10=0，视觉不变）：本容器
+     overflow:hidden 撑折叠动画，子级（根标签 pill 阴影）靠负 margin 借的呼吸空间必须
+     落在 padding 内才不被 clip；折叠态 10px padding 条靠 visibility:hidden 免击穿 */
+  margin: 0 2px -10px 3px;
+  padding: 0 8px 10px;
   max-height: 0;
   overflow: hidden;
   opacity: 0;
@@ -1824,65 +1828,96 @@ html[data-theme="dark"] .cocoder-search-opt--on:hover {
   transition: max-height 0.16s ease, opacity 0.16s ease, visibility 0s linear 0.16s;
 }
 .cocoder-search-filters--open {
-  max-height: 172px; /* 两行输入 + 警告行 + 根标签行 */
+  max-height: 182px; /* 两行输入 + 警告行 + 根标签行 + 自身 padding-bottom（border-box）*/
   margin-top: 6px;
   opacity: 1;
   visibility: visible;
   transition: max-height 0.16s ease, opacity 0.16s ease;
 }
-/* ── 根目录搜索开关标签（多根时显示：横向滚动一行 tag，点击 toggle on/off）── */
+/* ── 根目录搜索开关标签（多根时显示：横向滚动一行 tag，点击 toggle on/off）──
+   scroll container 两轴都 clip 到自身 padding box（overflow-y:visible 会被规范强制成
+   auto），pill 阴影的呼吸空间只能用容器自身 padding 给、再用负 margin 对齐回去；
+   负 margin 借到的区域在 .cocoder-search-filters 的 padding 内（见上），不会二次 clip */
 .cocoder-search-roots {
   display: flex;
-  gap: 4px;
+  gap: 6px;
   overflow-x: auto;
-  overflow-y: hidden;
-  padding-bottom: 2px;
-  scrollbar-width: none; /* 标签行极窄，滚动条压行高 → 整体太厚；去掉 */
+  padding: 6px 8px 14px;
+  margin: -6px -8px -10px;
+  scrollbar-width: none;
 }
 .cocoder-search-roots::-webkit-scrollbar { display: none; }
 .cocoder-search-roottag {
-  /* 选中态 = 实心反色 chip（filter-chip 惯例），未选态 = 幽灵描边；黑白灰内 on/off 对比最强。
-     border 常驻 1px 透明防 toggle 时尺寸跳动，background-clip 默认盖到 border 下所以实心态无缝。 */
   flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   height: 22px;
   padding: 0 9px;
-  border: 1px solid transparent;
-  border-radius: 11px; /* pill */
-  background: var(--color-text, #111111);
+  border: 1px solid var(--color-border, #e5e5e5);
+  border-radius: 11px;
+  background: var(--color-bg, #ffffff);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14), 0 2px 6px rgba(0, 0, 0, 0.1);
   font-size: 11px;
-  color: #ffffff;
+  line-height: 1;
+  color: var(--color-text, #111111);
   cursor: pointer;
-  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+  transition: box-shadow 0.15s ease, border-color 0.15s ease, color 0.15s ease, background 0.15s ease, z-index 0s linear 0.15s;
   white-space: nowrap;
+  position: relative;
+  z-index: 0;
 }
-.cocoder-search-roottag:hover { background: color-mix(in srgb, var(--color-text, #111111) 84%, #ffffff); }
+.cocoder-search-roottag:hover {
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18), 0 3px 8px rgba(0, 0, 0, 0.14);
+  border-color: color-mix(in srgb, var(--color-border, #e5e5e5) 65%, var(--color-text, #111111));
+  z-index: 1;
+  transition: box-shadow 0.15s ease, border-color 0.15s ease, color 0.15s ease, background 0.15s ease, z-index 0s linear 0s;
+}
 .cocoder-search-roottag--off {
-  background: transparent;
-  border-color: var(--color-border, #e5e5e5);
-  color: var(--color-text-subtle, #737373);
+  background: rgba(0, 0, 0, 0.05);
+  border-color: transparent;
+  color: #b0b0b0;
+  box-shadow: none;
 }
 .cocoder-search-roottag--off:hover {
-  background: transparent;
-  border-color: color-mix(in srgb, var(--color-border, #e5e5e5) 65%, var(--color-text, #111111));
-  color: var(--color-text, #111111);
+  background: rgba(0, 0, 0, 0.07);
+  border-color: transparent;
+  color: var(--color-text-subtle, #8c8c8c);
+  box-shadow: none;
 }
-/* 暗色：反色关系翻转——选中亮底深字 */
+/* 暗色 */
 html[data-theme="dark"] .cocoder-search-roottag {
-  background: var(--color-text, #eeeeee);
-  color: #111111;
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.28);
+  color: var(--color-text, #eeeeee);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45), 0 3px 8px rgba(0, 0, 0, 0.3);
 }
-html[data-theme="dark"] .cocoder-search-roottag:hover { background: #ffffff; }
+html[data-theme="dark"] .cocoder-search-roottag:hover {
+  background: rgba(255, 255, 255, 0.19);
+  border-color: rgba(255, 255, 255, 0.36);
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.5), 0 4px 10px rgba(0, 0, 0, 0.35);
+}
 html[data-theme="dark"] .cocoder-search-roottag--off {
-  background: transparent;
-  border-color: rgba(255, 255, 255, 0.16);
-  color: var(--dt-text-dim, #969696);
+  background: rgba(0, 0, 0, 0.28);
+  border-color: transparent;
+  color: #525252;
+  box-shadow: none;
 }
 html[data-theme="dark"] .cocoder-search-roottag--off:hover {
-  background: rgba(255, 255, 255, 0.04);
-  border-color: rgba(255, 255, 255, 0.35);
-  color: var(--color-text, #eeeeee);
+  background: rgba(0, 0, 0, 0.34);
+  border-color: transparent;
+  color: #6b6b6b;
+  box-shadow: none;
+}
+/* 重名根的执行端名后缀：比主文字淡一档；off 态整体已是淡色，跟随继承不再叠淡 */
+.cocoder-search-roottag__dev {
+  color: var(--color-text-subtle, #8c8c8c);
+}
+html[data-theme="dark"] .cocoder-search-roottag__dev {
+  color: var(--dt-text-dim, #969696);
+}
+.cocoder-search-roottag--off .cocoder-search-roottag__dev,
+html[data-theme="dark"] .cocoder-search-roottag--off .cocoder-search-roottag__dev {
+  color: inherit;
 }
 .cocoder-search-filterfield { display: flex; flex-direction: column; gap: 3px; }
 .cocoder-search-filterlabel {

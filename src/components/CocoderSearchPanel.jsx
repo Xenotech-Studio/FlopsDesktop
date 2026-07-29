@@ -158,6 +158,7 @@ function splitMatch(text, col, query, { isRegex, caseSensitive }) {
 }
 
 export default function CocoderSearchPanel({
+  isOpen = true,
   session,
   // 所属 Cocoder 对话 id（宿主 ChatConversationPanel 的 panelId）：对话级搜索排除目录的存储 key。
   sessionId = "",
@@ -171,8 +172,8 @@ export default function CocoderSearchPanel({
   // 索引 BFS 的目录/文件名排除（默认忽略项 + 用户规则，恒生效）。
   isExcludedName = () => false,
 }) {
-  // 面板仅在 searchOpen 时挂载（见 CocoderFileTree），整个生命周期认领 Esc
-  useEscClaim(true);
+  // 关闭时释放 Esc 声明，避免挡到其他组件
+  useEscClaim(isOpen);
   const [mode, setMode] = useState("content"); // content | filename
   // 输入框显示值与搜索 query 分离：受控 input 在 IME composition 期间若不 setState，
   // React 会把 DOM 值重置回旧 prop 打断输入法，所以显示值恒跟随；query 仅在非组合态提交。
@@ -198,6 +199,7 @@ export default function CocoderSearchPanel({
   const rootsSig = roots.map((r) => r.id).join("\n");
   // 根目录搜索开关：Set<rootId>，只搜 toggled on 的根。roots 变动时新根基默认 on。
   const [rootToggles, setRootToggles] = useState(() => new Set(roots.map((r) => r.id)));
+  const rootTogglesSig = [...rootToggles].sort().join(",");
   useEffect(() => {
     setRootToggles((prev) => {
       const next = new Set(prev);
@@ -334,8 +336,8 @@ export default function CocoderSearchPanel({
 
   // ── 打开即聚焦输入框 ──
   useEffect(() => {
-    inputRef.current?.focus();
-  }, [mode]);
+    if (isOpen) inputRef.current?.focus();
+  }, [mode, isOpen]);
 
   // ── 防抖（内容检索用；文件名过滤纯本地、即时）──
   useEffect(() => {
@@ -427,10 +429,11 @@ export default function CocoderSearchPanel({
       contentAbortRef.current.clear();
     };
     // proactiveUpgradeRoots 以 id 串入依赖（数组引用每次都新）。
-  }, [mode, debouncedQuery, isRegex, caseSensitive, rootsSig, session, sessionId, excludeNonce, debouncedInclude, debouncedExclude, proactiveUpgradeRoots.map((r) => r.id).join("\n")]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [mode, debouncedQuery, isRegex, caseSensitive, rootsSig, rootTogglesSig, session, sessionId, excludeNonce, debouncedInclude, debouncedExclude, proactiveUpgradeRoots.map((r) => r.id).join("\n")]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── 文件名索引：切到 filename tab 时按根构建（模块缓存 60s 内直接命中）──
   useEffect(() => {
+    if (!isOpen) return undefined;
     if (mode !== "filename") return undefined;
     const ctrl = new AbortController();
     let alive = true;
@@ -609,6 +612,13 @@ export default function CocoderSearchPanel({
 
   const multiRoot = roots.length > 1;
   const deviceName = (id) => deviceLabels[id] || id;
+  // 多根同名文件夹：pill 追加执行端名后缀区分（仅重名时显示，超长截断）
+  const rootLabelCounts = new Map();
+  for (const r of roots) {
+    const l = r.label || r.path;
+    rootLabelCounts.set(l, (rootLabelCounts.get(l) || 0) + 1);
+  }
+  const truncDeviceName = (s) => (s.length > 5 ? `${s.slice(0, 5)}…` : s);
   const q = query.trim();
 
   // 「需升级执行端」：主动探测 ∪ 检索报错反推，去重。
@@ -638,6 +648,8 @@ export default function CocoderSearchPanel({
   } else if (filenameResults && q) {
     metaText = `${filenameResults.total} 个文件`;
   }
+
+  if (!isOpen) return null;
 
   return (
     <div className="cocoder-search-panel" role="dialog" aria-label="全局搜索" onKeyDown={onPanelKeyDown}>
@@ -790,23 +802,31 @@ export default function CocoderSearchPanel({
           </label>
           {filterWarn ? <div className="cocoder-search-filterwarn" role="alert">{filterWarn}</div> : null}
           {roots.length > 1 ? (
-            <div className="cocoder-search-roots">
-              {roots.map((r) => {
-                const on = rootToggles.has(r.id);
-                return (
-                  <button
-                    key={r.id}
-                    type="button"
-                    className={`cocoder-search-roottag${on ? "" : " cocoder-search-roottag--off"}`}
-                    title={r.absPath}
-                    tabIndex={filtersOpen ? 0 : -1}
-                    onClick={() => setRootToggles((prev) => { const next = new Set(prev); if (on) next.delete(r.id); else next.add(r.id); return next; })}
-                  >
-                    {r.label || r.path}
-                  </button>
-                );
-              })}
-            </div>
+            <label className="cocoder-search-filterfield">
+              <span className="cocoder-search-filterlabel">搜索的文件夹</span>
+              <div className="cocoder-search-roots">
+                {roots.map((r) => {
+                  const on = rootToggles.has(r.id);
+                  const label = r.label || r.path;
+                  const dup = rootLabelCounts.get(label) > 1;
+                  return (
+                    <button
+                      key={r.id}
+                      type="button"
+                      className={`cocoder-search-roottag${on ? "" : " cocoder-search-roottag--off"}`}
+                      title={dup ? `${r.absPath} · ${deviceName(r.deviceId)}` : r.absPath}
+                      tabIndex={filtersOpen ? 0 : -1}
+                      onClick={() => setRootToggles((prev) => { if (on && prev.size <= 1) return prev; const next = new Set(prev); if (on) next.delete(r.id); else next.add(r.id); return next; })}
+                    >
+                      {label}
+                      {dup ? (
+                        <span className="cocoder-search-roottag__dev"> · {truncDeviceName(deviceName(r.deviceId))}</span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+                </div>
+            </label>
           ) : null}
         </div>
       ) : null}
