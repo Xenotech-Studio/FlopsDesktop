@@ -1,0 +1,880 @@
+/**
+ * GitProvider 的 Cocoder 实现：把 git-util-ui-core 需要的每个 git 操作映射到
+ * 执行端上的 git 命令（经 gitBatch 的「一次 exec 多命令 + 文件读回」通道）。
+ *
+ * 与 VSCodeGitUtil extension.ts 的对应关系：那边每个消息 handler 一组 runGit 调用，
+ * 这边同一组命令合并成一个 batch（一次执行端往返），解析逻辑在 gitParse.js 逐一移植。
+ * 数据形状与 core 契约（git-util-ui-core/README）严格对齐。
+ *
+ * 错误反馈：VS Code 版走 showErrorMessage；这里经 opts.notify 冒泡给 CocoderGitView
+ * 的横幅。动作失败也照样 resolve 刷新后的数据（core 的 runPanelAction 若拿不到
+ * resolve 会把 loading 永久挂起）。
+ *
+ * 仅支持 POSIX 执行端；Windows 执行端在 ensureRoot 即报错（批量脚本不写 PowerShell 版）。
+ */
+
+import { cocoderReadFile, pathBasename } from "../cocoderFs.js";
+import { emitHostEvent } from "../../git-util-ui-core/hostEvents.js";
+import { runGitBatch, isWindowsPath, shq } from "./gitBatch.js";
+import {
+  parseCommits,
+  parseShaSet,
+  parseBranches,
+  parseLines,
+  parseTags,
+  parseSubmodules,
+  parseRefsForGraph,
+  parseLocalChanges,
+  countStatusLines,
+  parseNameStatus,
+  parsePorcelainZPaths,
+  parseSubmoduleShaFromLsTree,
+  parseShaShortSubjectLog,
+} from "./gitParse.js";
+
+/* ── 账号级本地偏好（拉/推默认值、面板布局；对齐 VS Code 版的 globalState 语义）── */
+
+const PREF_LAYOUT = "cocoderGit.layoutState";
+const PREF_PULL = "cocoderGit.pullDefaults";
+const PREF_PUSH_FORCE = "cocoderGit.pushForce";
+const PREF_RESET_MODE = "cocoderGit.graphResetMode";
+
+const readPref = (key, fallback) => {
+  try {
+    const v = window.localSettings?.get(key, fallback);
+    return v === undefined || v === null ? fallback : v;
+  } catch {
+    return fallback;
+  }
+};
+const writePref = (key, value) => {
+  try {
+    window.localSettings?.set(key, value);
+  } catch {
+    /* ignore */
+  }
+};
+
+/* ── 命令模板 ── */
+
+// 字段分隔符用 %x1f（git 展开为 0x1F）：命令串全程可见字符，输出文件里才出现控制符。
+const LOG_FORMAT = "%H%x1f%P%x1f%h%x1f%an%x1f%ad%x1f%s";
+const LOG_DATE = "--date=format:%Y-%m-%dT%H:%M";
+const REFS_FMT_HEADS = "--format=%(objectname)|||%(refname:short)|||%(refname)";
+const REFS_FMT_TAGS = "--format=%(refname:short)|||%(*objectname)|||%(objectname)";
+const REFS_FMT_UPSTREAM = "--format=%(refname:short)|||%(upstream:short)";
+
+/** commits 两条命令：log 窗口 + comm 求「窗口内且在 HEAD 祖先链上」的 sha（onCurrentBranch）。
+ *  membership 在执行端全量算（rev-list HEAD 可能几十万行，只回传交集），避开 200KB 读取上限。 */
+function commitsCmds(root, { skip = 0, limit = 50 }, logIdx) {
+  const logCmd = {
+    args: [
+      "log",
+      "--all",
+      `-${limit}`,
+      ...(skip > 0 ? [`--skip=${skip}`] : []),
+      `--format=${LOG_FORMAT}`,
+      LOG_DATE,
+    ],
+  };
+  const commRaw = {
+    raw:
+      `git -C ${shq(root)} rev-list HEAD 2>/dev/null | sort >"$GUD/rl.tmp"; ` +
+      `cut -d "$(printf '\\037')" -f1 "$GUD/${logIdx}.out" | sort | comm -12 "$GUD/rl.tmp" -`,
+  };
+  return [logCmd, commRaw];
+}
+
+const PANEL_CMD_COUNT = 12;
+
+/** panelData 的 12 条命令（base 为它们在 batch 里的起始下标，供动作命令前置时偏移）。 */
+function panelCmds(root, base) {
+  return [
+    ...commitsCmds(root, {}, base), // base+0 log, base+1 comm
+    { args: ["branch"] }, // +2
+    { args: ["remote"] }, // +3
+    { args: ["for-each-ref", "refs/tags", "--format=%(refname:short)"] }, // +4
+    { args: ["submodule", "status"] }, // +5
+    { args: ["status", "--short", "-u"] }, // +6
+    { args: ["for-each-ref", "refs/heads", "refs/remotes", REFS_FMT_HEADS] }, // +7
+    { args: ["for-each-ref", "refs/tags", REFS_FMT_TAGS] }, // +8
+    { args: ["rev-parse", "HEAD"] }, // +9
+    { args: ["symbolic-ref", "HEAD", "-q"] }, // +10
+    { args: ["for-each-ref", "refs/heads", REFS_FMT_UPSTREAM] }, // +11
+  ];
+}
+
+/** localChangesData 的 7 条命令。 */
+function localCmds() {
+  return [
+    { args: ["status", "--porcelain", "-u"] }, // +0
+    { args: ["rev-parse", "-q", "HEAD"] }, // +1
+    { args: ["log", "-1", "--format=%s"] }, // +2
+    { args: ["log", "-1", "--format=%b"] }, // +3
+    { args: ["diff-tree", "--no-commit-id", "--name-status", "-r", "HEAD"] }, // +4
+    { args: ["rev-parse", "-q", "HEAD~1"] }, // +5
+    { args: ["diff", "--cached", "--name-status", "HEAD~1"] }, // +6
+  ];
+}
+
+/**
+ * 创建绑定到 (session, deviceId, rootPath) 的 GitProvider。
+ * @param {object} opts { session, deviceId, rootPath, notify?(message, level) }
+ */
+export function createCocoderGitProvider(opts) {
+  const ctx = {
+    session: opts.session,
+    deviceId: String(opts.deviceId || ""),
+    rootPath: String(opts.rootPath || ""),
+    notify: typeof opts.notify === "function" ? opts.notify : () => {},
+    // reset 模式选择弹窗（Electron 无 window.prompt，由 CocoderGitView 注入）：
+    // ({ ref, targetSha, defaultMode }) => Promise<'soft'|'mixed'|'hard'|null>
+    pickResetMode: typeof opts.pickResetMode === "function" ? opts.pickResetMode : null,
+    root: null, // rev-parse --show-toplevel 解析结果（缓存）
+    rootPromise: null,
+    submodulePaths: null, // Set<string>：最近一次 panel/submodule status 的子模块路径（discardFile 判定用）
+    lastRemotes: [], // createTag push 用（reference 语义：remotes[0] || 'origin'）
+    q: Promise.resolve(), // batch 串行队列：避免并发 exec 互相挤执行端
+  };
+
+  const notify = (msg, level = "error") => ctx.notify(String(msg || ""), level);
+
+  const enqueue = (fn) => {
+    const p = ctx.q.then(fn, fn);
+    ctx.q = p.then(
+      () => {},
+      () => {},
+    );
+    return p;
+  };
+
+  /** 跑一批命令（串行队列内）。cwd 默认 repo root。 */
+  const batch = (cmds, { repoPath } = {}) =>
+    enqueue(async () => {
+      const root = repoPath || (await ensureRoot());
+      return runGitBatch({ session: ctx.session, deviceId: ctx.deviceId, repoPath: root, cmds });
+    });
+
+  /** 单命令便捷（recursive pull 等 JS 驱动的多步流程用）。 */
+  const runOne = async (repoPath, args) => {
+    const [r] = await batch([{ args }], { repoPath });
+    return r;
+  };
+
+  async function ensureRoot() {
+    if (ctx.root) return ctx.root;
+    if (!ctx.rootPromise) {
+      ctx.rootPromise = (async () => {
+        if (isWindowsPath(ctx.rootPath)) {
+          throw new Error("Git Graph 暂不支持 Windows 执行端");
+        }
+        const [r] = await runGitBatch({
+          session: ctx.session,
+          deviceId: ctx.deviceId,
+          repoPath: ctx.rootPath,
+          cmds: [{ args: ["rev-parse", "--show-toplevel"], cwd: ctx.rootPath }],
+        });
+        const top = (r.out || "").trim().split(/\r?\n/)[0] || "";
+        if (r.code !== 0 || !top.startsWith("/")) {
+          throw new Error(`不是 Git 仓库：${ctx.rootPath}`);
+        }
+        ctx.root = top;
+        return top;
+      })();
+      ctx.rootPromise.catch((e) => {
+        ctx.rootPromise = null; // 失败可重试（如执行端临时离线）
+        notify(e?.message || e);
+      });
+    }
+    return ctx.rootPromise;
+  }
+
+  /* ── payload 组装 ── */
+
+  function pullDefaults() {
+    const v = readPref(PREF_PULL, null) || {};
+    return { pullRebase: v.rebase === true, pullStash: v.stash === true, pullTags: v.tags === true };
+  }
+
+  function buildPanelPayload(results, base, root) {
+    const r = (i) => results[base + i] || { out: "", code: -1 };
+    const branchData = parseBranches(r(2).out);
+    const submodules = parseSubmodules(r(5).out);
+    ctx.submodulePaths = new Set(submodules.map((s) => s.path));
+    const remotes = parseLines(r(3).out);
+    ctx.lastRemotes = remotes;
+    return {
+      type: "panelData",
+      commits: parseCommits(r(0).out, parseShaSet(r(1).out)),
+      currentBranch: branchData.currentBranch,
+      branches: branchData.branches,
+      remotes,
+      tags: parseTags(r(4).out),
+      submodules,
+      localChangesCount: countStatusLines(r(6).out),
+      refsForGraph: parseRefsForGraph({
+        headsRemotesOut: r(7).out,
+        tagsOut: r(8).out,
+        headOut: r(9).code === 0 ? r(9).out : "",
+        symRefOut: r(10).code === 0 ? r(10).out : "",
+        upstreamOut: r(11).out,
+      }),
+      repoName: pathBasename(root) || root,
+      repoTabLabel: root.length > 40 ? `${root.slice(0, 37)}...` : root,
+      version: "",
+      ...pullDefaults(),
+      pushForce: readPref(PREF_PUSH_FORCE, false) === true,
+      layoutState: readPref(PREF_LAYOUT, null) || {},
+    };
+  }
+
+  function buildLocalPayload(results, base) {
+    const r = (i) => results[base + i] || { out: "", code: -1 };
+    const { unstaged, staged } = parseLocalChanges(r(0).out);
+    const hasHead = r(1).code === 0 && r(1).out.trim() !== "";
+    const lastCommitInfo = hasHead
+      ? {
+          subject: r(2).code === 0 ? r(2).out.trim() : "",
+          description: r(3).code === 0 ? r(3).out.trim() : "",
+          files: parseNameStatus(r(4).out),
+        }
+      : undefined;
+    const hasParent = r(5).code === 0 && r(5).out.trim() !== "";
+    const stagedForAmend = hasParent ? parseNameStatus(r(6).out) : undefined;
+    return {
+      type: "localChangesData",
+      unstaged,
+      staged,
+      localChangesCount: countStatusLines(r(0).out),
+      lastCommitInfo,
+      stagedForAmend,
+    };
+  }
+
+  async function refreshPanel() {
+    const root = await ensureRoot();
+    const results = await batch(panelCmds(root, 0));
+    return buildPanelPayload(results, 0, root);
+  }
+
+  /** 动作 + panel 刷新合并为一个 batch；动作失败 → notify（照样返回刷新后的 panel）。 */
+  async function actionThenPanel(actionCmds, { failLabel } = {}) {
+    const root = await ensureRoot();
+    const results = await batch([...actionCmds, ...panelCmds(root, actionCmds.length)]);
+    for (let i = 0; i < actionCmds.length; i += 1) {
+      if (results[i].code !== 0) {
+        notify(`${failLabel || "git 命令"}失败：${(results[i].out || "").trim().slice(0, 300)}`);
+        break;
+      }
+    }
+    return buildPanelPayload(results, actionCmds.length, root);
+  }
+
+  /** 动作 + local changes 刷新合并为一个 batch（暂存区操作的统一出口）。 */
+  async function actionThenLocal(actionCmds, { failLabel, allowFailRetry } = {}) {
+    await ensureRoot();
+    const results = await batch([...actionCmds, ...localCmds()]);
+    const failed = actionCmds.length > 0 && results[0].code !== 0;
+    if (failed && allowFailRetry && allowFailRetry.test(results[0].out || "")) {
+      return null; // 交调用方走 fallback（amend 的 HEAD~1 → HEAD 降级）
+    }
+    if (failed) {
+      notify(`${failLabel || "git 命令"}失败：${(results[0].out || "").trim().slice(0, 300)}`);
+    }
+    return buildLocalPayload(results, actionCmds.length);
+  }
+
+  async function getSubmodulePathsCached() {
+    if (ctx.submodulePaths) return ctx.submodulePaths;
+    const r = await runOne(await ensureRoot(), ["submodule", "status"]);
+    ctx.submodulePaths = new Set(parseSubmodules(r.out).map((s) => s.path));
+    return ctx.submodulePaths;
+  }
+
+  /* ── recursive pull（移植 extension.ts；JS 驱动多次往返，用户触发的长操作可接受）── */
+
+  const joinPath = (a, b) => `${String(a).replace(/\/+$/, "")}/${String(b).replace(/^\/+/, "")}`;
+
+  async function fetchTagsAndPrune(repoPath, remote) {
+    const r = await runOne(repoPath, ["fetch", "--prune", "--prune-tags", remote]);
+    const out = (r.out || "").trim().slice(0, 300);
+    return { success: r.code === 0, message: out || (r.code === 0 ? "已同步并 prune（无变化）" : "tags 同步失败") };
+  }
+
+  async function loadSubmodulesAt(repoPath) {
+    const r = await runOne(repoPath, ["submodule", "status"]);
+    return parseSubmodules(r.out);
+  }
+
+  async function detectMainBranch(repoPath) {
+    const symRef = await runOne(repoPath, ["symbolic-ref", "refs/remotes/origin/HEAD"]);
+    if (symRef.code === 0) {
+      const m = symRef.out.trim().match(/^refs\/remotes\/origin\/(.+)$/);
+      if (m) return m[1];
+    }
+    const local = await runOne(repoPath, ["for-each-ref", "refs/heads", "--format=%(refname:short)"]);
+    if (local.code === 0) {
+      const list = parseLines(local.out);
+      if (list.includes("main")) return "main";
+      if (list.includes("master")) return "master";
+    }
+    return "main";
+  }
+
+  async function pullCurrentBranchInRepo(repoPath, level, rootPath) {
+    const relPath = repoPath === rootPath ? "（顶层）" : repoPath.slice(rootPath.length).replace(/^\//, "");
+    const symRef = await runOne(repoPath, ["symbolic-ref", "--short", "HEAD"]);
+    if (symRef.code !== 0) {
+      return { repoPath: relPath, level, branch: null, success: false, skipped: true, message: "detached HEAD，已跳过" };
+    }
+    const branch = symRef.out.trim();
+    const remoteResult = await runOne(repoPath, ["config", `branch.${branch}.remote`]);
+    const remote = remoteResult.code === 0 && remoteResult.out.trim() ? remoteResult.out.trim() : "origin";
+    const pullResult = await runOne(repoPath, ["pull", remote, branch]);
+    const msg = (pullResult.out || "").trim().slice(0, 300);
+    const item = {
+      repoPath: relPath,
+      level,
+      branch,
+      success: pullResult.code === 0,
+      skipped: false,
+      message: msg || (pullResult.code === 0 ? "Already up to date." : "Pull failed"),
+    };
+    if (pullResult.code === 0) {
+      const tagsRes = await fetchTagsAndPrune(repoPath, remote);
+      item.tagsSuccess = tagsRes.success;
+      item.tagsMessage = tagsRes.message;
+    }
+    return item;
+  }
+
+  async function getAllRepoPathsRecursive(repoPath, level = 0) {
+    const result = [{ path: repoPath, level }];
+    const subs = await loadSubmodulesAt(repoPath);
+    for (const sub of subs) {
+      const nested = await getAllRepoPathsRecursive(joinPath(repoPath, sub.path), level + 1);
+      result.push(...nested);
+    }
+    return result;
+  }
+
+  /** 「标准」递归 pull：顶层 pull 当前分支；每层子模块 stash 保命 → force checkout 主分支 →
+   *  reset --hard 到父仓库指针（force-align；ahead commit 靠 reflog 找回）。语义同参考实现。 */
+  async function pullRecursiveStandard(repoPath, expectedSha, level, rootPath, results) {
+    const relPath = repoPath === rootPath ? "（顶层）" : repoPath.slice(rootPath.length).replace(/^\//, "");
+    notify(`Recursive Pull：${relPath}…`, "info");
+
+    if (expectedSha === null) {
+      const symRef = await runOne(repoPath, ["symbolic-ref", "--short", "HEAD"]);
+      if (symRef.code !== 0) {
+        results.push({ repoPath: relPath, level, branch: null, success: false, skipped: true, message: "detached HEAD，跳过整棵子树" });
+        return;
+      }
+      const branch = symRef.out.trim();
+      const remoteResult = await runOne(repoPath, ["config", `branch.${branch}.remote`]);
+      const remote = remoteResult.code === 0 && remoteResult.out.trim() ? remoteResult.out.trim() : "origin";
+      const pullResult = await runOne(repoPath, ["pull", remote, branch]);
+      const msg = (pullResult.out || "").trim().slice(0, 300);
+      const item = {
+        repoPath: relPath,
+        level,
+        branch,
+        success: pullResult.code === 0,
+        skipped: false,
+        message: msg || (pullResult.code === 0 ? "Already up to date." : "Pull failed"),
+      };
+      results.push(item);
+      if (pullResult.code !== 0) return;
+      const tagsRes = await fetchTagsAndPrune(repoPath, remote);
+      item.tagsSuccess = tagsRes.success;
+      item.tagsMessage = tagsRes.message;
+    } else {
+      const mainBranch = await detectMainBranch(repoPath);
+      await runOne(repoPath, ["fetch"]);
+
+      const verify = await runOne(repoPath, ["cat-file", "-e", `${expectedSha}^{commit}`]);
+      if (verify.code !== 0) {
+        results.push({
+          repoPath: relPath,
+          level,
+          branch: mainBranch,
+          success: false,
+          skipped: false,
+          message: `父仓库指针 ${expectedSha.slice(0, 7)} 在仓库内找不到（fetch 后仍不可达），跳过整棵子树`,
+        });
+        return;
+      }
+
+      const aheadCheck = await runOne(repoPath, ["rev-list", "--count", `${expectedSha}..refs/heads/${mainBranch}`]);
+      const aheadCount = aheadCheck.code === 0 ? parseInt(aheadCheck.out.trim() || "0", 10) : 0;
+
+      const dirtyCheckZ = await runOne(repoPath, ["status", "--porcelain", "-z", "--untracked-files=no", "--ignore-submodules=all"]);
+      const dirtyPaths = dirtyCheckZ.code === 0 ? parsePorcelainZPaths(dirtyCheckZ.out) : [];
+
+      let stashShortSha = null;
+      if (dirtyPaths.length > 0) {
+        const stashMsg = `CocoderGitUtil Recursive Pull auto-stash @ ${new Date().toISOString()} (${relPath})`;
+        const stashRes = await runOne(repoPath, ["stash", "push", "-m", stashMsg, "--", ...dirtyPaths]);
+        if (stashRes.code !== 0) {
+          results.push({
+            repoPath: relPath,
+            level,
+            branch: mainBranch,
+            success: false,
+            skipped: true,
+            message: `工作区有 ${dirtyPaths.length} 处改动且 stash 失败（${(stashRes.out || "").trim().slice(0, 200)}），跳过避免丢失`,
+          });
+          return;
+        }
+        const stashRev = await runOne(repoPath, ["rev-parse", "stash@{0}"]);
+        stashShortSha = stashRev.code === 0 ? stashRev.out.trim().slice(0, 7) : null;
+      }
+
+      const checkoutResult = await runOne(repoPath, ["checkout", "-f", mainBranch]);
+      if (checkoutResult.code !== 0) {
+        results.push({
+          repoPath: relPath,
+          level,
+          branch: mainBranch,
+          success: false,
+          skipped: false,
+          message: `checkout ${mainBranch} 失败: ${(checkoutResult.out || "").trim().slice(0, 200)}`,
+        });
+        return;
+      }
+
+      const resetResult = await runOne(repoPath, ["reset", "--hard", expectedSha]);
+      const resetMsg = (resetResult.out || "").trim().slice(0, 300);
+      const forceParts = [];
+      if (dirtyPaths.length > 0) {
+        forceParts.push(`已 stash ${dirtyPaths.length} 处工作区改动${stashShortSha ? `（${stashShortSha}，stash@{0}）` : ""}`);
+      }
+      if (aheadCount > 0) forceParts.push(`丢弃 ${aheadCount} 条 ahead commit（reflog 可恢复）`);
+      const forced = forceParts.length > 0;
+      const item = {
+        repoPath: relPath,
+        level,
+        branch: mainBranch,
+        success: resetResult.code === 0,
+        skipped: false,
+        message:
+          resetResult.code === 0
+            ? `已${forced ? "强制 " : ""}reset ${mainBranch} → ${expectedSha.slice(0, 7)}${forced ? `（${forceParts.join("；")}）` : ""}${resetMsg ? `（${resetMsg.slice(0, 80)}）` : ""}`
+            : `reset --hard 失败: ${resetMsg.slice(0, 200)}`,
+      };
+      results.push(item);
+      if (resetResult.code !== 0) return;
+      const tagsRes = await fetchTagsAndPrune(repoPath, "origin");
+      item.tagsSuccess = tagsRes.success;
+      item.tagsMessage = tagsRes.message;
+    }
+
+    const subs = await loadSubmodulesAt(repoPath);
+    for (const sub of subs) {
+      const lsTree = await runOne(repoPath, ["ls-tree", "HEAD", "--", sub.path]);
+      if (lsTree.code !== 0 || !lsTree.out.trim()) continue;
+      const subSha = parseSubmoduleShaFromLsTree(lsTree.out);
+      if (!subSha) continue;
+      await pullRecursiveStandard(joinPath(repoPath, sub.path), subSha, level + 1, rootPath, results);
+    }
+  }
+
+  function summarizeRecursive(results, label) {
+    const ok = results.filter((r) => r.success).length;
+    const failed = results.filter((r) => !r.success && !r.skipped).length;
+    const skipped = results.filter((r) => r.skipped).length;
+    const summary = `${label} 完成：${ok} 成功${skipped ? `，${skipped} 跳过` : ""}${failed ? `，${failed} 失败` : ""}`;
+    // 明细进 console（VS Code 版是 OutputChannel；桌面端横幅只放摘要）
+    // eslint-disable-next-line no-console
+    console.log(`[CocoderGit] ${label} 明细`, results);
+    notify(summary, failed > 0 ? "error" : "info");
+  }
+
+  /* ── GitProvider 契约实现 ── */
+
+  return {
+    // ---- 只读 / 数据获取 ----
+    getPanelData: () => refreshPanel(),
+
+    getLocalChanges: async () => {
+      await ensureRoot();
+      const results = await batch(localCmds());
+      return buildLocalPayload(results, 0);
+    },
+
+    loadMoreCommits: async ({ skip, limit } = {}) => {
+      const root = await ensureRoot();
+      const s = Math.max(0, Number(skip) || 0);
+      const l = Math.max(1, Math.min(1000, Number(limit) || 200));
+      const results = await batch(commitsCmds(root, { skip: s, limit: l }, 0));
+      const commits = parseCommits(results[0].out, parseShaSet(results[1].out));
+      return { type: "moreCommits", skip: s, limit: l, commits, hasMore: commits.length === l };
+    },
+
+    getCommitFiles: async (sha) => {
+      const s = String(sha || "").trim();
+      const [r] = await batch([{ args: ["diff-tree", "--no-commit-id", "--name-only", "-r", s] }]);
+      const paths = r.code === 0 ? parseLines(r.out) : [];
+      return { type: "commitFiles", sha: s, paths };
+    },
+
+    getCommitFileDiff: async (sha, path) => {
+      const s = String(sha || "").trim();
+      const p = String(path || "").trim();
+      const [r] = await batch([{ args: ["show", "--format=", s, "--", p] }]);
+      const content = r.code === 0 ? (r.out || "").replace(/^\s+/, "") : `（无法读取）\n${r.out || ""}`;
+      return { type: "commitFileDiff", sha: s, path: p, content };
+    },
+
+    getFileDiff: async ({ path, staged, status, amend, fromLastCommitOnly } = {}) => {
+      const p = String(path || "").trim();
+      const root = await ensureRoot();
+      // 未跟踪文件无 index 版本，git diff 无输出：读工作区内容合成「新文件」diff（同参考实现）。
+      if (!staged && status === "??") {
+        let content;
+        try {
+          const r = await cocoderReadFile({ session: ctx.session, deviceId: ctx.deviceId, path: joinPath(root, p) });
+          const raw = r.content || "";
+          if (raw.includes("\0") || raw.includes("�")) {
+            content = "（二进制文件，无法以 diff 展示）";
+          } else {
+            const lines = raw.split(/\r?\n/);
+            content = ["--- /dev/null", `+++ b/${p}`, ...lines.map((l) => "+" + (l ? " " + l : ""))].join("\n");
+          }
+        } catch (e) {
+          content = `（无法读取文件）${e?.message || e}`;
+        }
+        return { type: "fileDiff", path: p, staged: false, content };
+      }
+      let args;
+      if (staged && amend) {
+        // amend 视图：上一 commit 独有的文件用 show HEAD；否则 HEAD~1→index 的合并 diff
+        args = fromLastCommitOnly ? ["show", "HEAD", "--", p] : ["diff", "--cached", "HEAD~1", "--", p];
+      } else if (staged) {
+        args = ["diff", "--cached", "--", p];
+      } else {
+        args = ["diff", "--", p];
+      }
+      const [r] = await batch([{ args }]);
+      const content = r.code !== 0 ? `（无法读取）\n${r.out || ""}` : r.out || "";
+      return { type: "fileDiff", path: p, staged: !!staged, content };
+    },
+
+    getSubmoduleDiff: async ({ path, staged } = {}) => {
+      const subPath = String(path || "").trim();
+      const root = await ensureRoot();
+      const subDir = joinPath(root, subPath);
+
+      const round1 = await batch([
+        { args: ["ls-tree", "HEAD", "--", subPath] },
+        { args: ["ls-files", "-s", "--", subPath] },
+        { args: ["rev-parse", "HEAD"], cwd: subDir },
+      ]);
+      let headInSuper = null;
+      let indexInSuper = null;
+      let submoduleHead = null;
+      const headSha = parseSubmoduleShaFromLsTree(round1[0].out);
+      if (headSha) headInSuper = { sha: headSha, shortSha: headSha.slice(0, 7) };
+      const indexLine = (round1[1].out || "").trim().split(/\r?\n/)[0] || "";
+      const im = indexLine.match(/^160000\s+([0-9a-f]+)\s+/i);
+      if (im) indexInSuper = { sha: im[1], shortSha: im[1].slice(0, 7) };
+      if (round1[2].code === 0 && round1[2].out.trim()) {
+        const sha = round1[2].out.trim();
+        submoduleHead = { sha, shortSha: sha.slice(0, 7) };
+      }
+
+      const pointers = [headInSuper, indexInSuper, submoduleHead];
+      const cmds = pointers.map((pt) => ({
+        args: ["log", "-1", "--oneline", pt ? pt.sha : "HEAD"],
+        cwd: subDir,
+      }));
+      const statusIdx = cmds.length;
+      cmds.push({ args: ["status", "--porcelain", "-u"], cwd: subDir });
+      const rawDiffIdx = cmds.length;
+      cmds.push({ args: staged ? ["diff", "--cached", "--", subPath] : ["diff", "--", subPath] });
+      let logsIdx = -1;
+      if (headInSuper?.sha && submoduleHead?.sha) {
+        logsIdx = cmds.length;
+        cmds.push(
+          { args: ["log", "--format=%H %h %s", `${headInSuper.sha}..${submoduleHead.sha}`], cwd: subDir },
+          { args: ["log", "--format=%H %h %s", `${submoduleHead.sha}..${headInSuper.sha}`], cwd: subDir },
+        );
+      }
+      const round2 = await batch(cmds);
+      pointers.forEach((pt, i) => {
+        if (pt && round2[i].code === 0 && round2[i].out.trim()) pt.describe = round2[i].out.trim();
+      });
+      const aheadRight = logsIdx >= 0 ? parseShaShortSubjectLog(round2[logsIdx].out) : [];
+      const aheadLeft = logsIdx >= 0 ? parseShaShortSubjectLog(round2[logsIdx + 1].out) : [];
+
+      const rows = [];
+      if (headInSuper && submoduleHead) {
+        if (headInSuper.sha === submoduleHead.sha) {
+          rows.push({ left: headInSuper, right: submoduleHead });
+        } else if (aheadRight.length > 0) {
+          for (const rr of aheadRight) rows.push({ left: null, right: rr });
+          rows.push({ left: headInSuper, right: headInSuper });
+        } else if (aheadLeft.length > 0) {
+          for (const rr of aheadLeft) rows.push({ left: rr, right: null });
+          rows.push({ left: submoduleHead, right: submoduleHead });
+        } else {
+          rows.push({ left: headInSuper, right: submoduleHead });
+        }
+      } else if (headInSuper || submoduleHead) {
+        rows.push({ left: headInSuper, right: submoduleHead });
+      }
+
+      const { unstaged, staged: stagedItems } = parseLocalChanges(round2[statusIdx].code === 0 ? round2[statusIdx].out : "");
+      const data = {
+        path: subPath,
+        rawDiff: round2[rawDiffIdx].out || "",
+        commitDiff: { headInSuper, indexInSuper, submoduleHead, rows },
+        staged: stagedItems,
+        unstaged,
+      };
+      return { type: "submoduleDiffData", path: subPath, data };
+    },
+
+    // ---- 暂存区操作（响应均为 localChangesData 形状）----
+    stageFile: (path) => actionThenLocal([{ args: ["add", "--", String(path || "").trim()] }], { failLabel: "git add" }),
+
+    stageFiles: (paths) =>
+      actionThenLocal([{ args: ["add", "--", ...(paths || []).map((p) => String(p).trim())] }], { failLabel: "git add" }),
+
+    stageAll: () => actionThenLocal([{ args: ["add", "-A"] }], { failLabel: "git add -A" }),
+
+    unstageFile: async ({ path, amend } = {}) => {
+      const p = String(path || "").trim();
+      const ref = amend ? "HEAD~1" : "HEAD";
+      const retry = amend ? /invalid ref|unknown revision|HEAD~1/i : null;
+      const payload = await actionThenLocal([{ args: ["reset", ref, "--", p] }], { failLabel: "git reset", allowFailRetry: retry });
+      if (payload) return payload;
+      return actionThenLocal([{ args: ["reset", "HEAD", "--", p] }], { failLabel: "git reset" });
+    },
+
+    unstageFiles: async ({ paths, amend } = {}) => {
+      const list = (paths || []).map((p) => String(p).trim());
+      const ref = amend ? "HEAD~1" : "HEAD";
+      const retry = amend ? /invalid ref|unknown revision|HEAD~1/i : null;
+      const payload = await actionThenLocal([{ args: ["reset", ref, "--", ...list] }], { failLabel: "git reset", allowFailRetry: retry });
+      if (payload) return payload;
+      return actionThenLocal([{ args: ["reset", "HEAD", "--", ...list] }], { failLabel: "git reset" });
+    },
+
+    unstageAll: async ({ amend } = {}) => {
+      const ref = amend ? "HEAD~1" : "HEAD";
+      const retry = amend ? /invalid ref|unknown revision|HEAD~1/i : null;
+      const payload = await actionThenLocal([{ args: ["reset", ref] }], { failLabel: "git reset", allowFailRetry: retry });
+      if (payload) return payload;
+      return actionThenLocal([{ args: ["reset", "HEAD"] }], { failLabel: "git reset" });
+    },
+
+    discardFile: async ({ path, status } = {}) => {
+      const p = String(path || "").trim();
+      const isUntracked = status === "??";
+      const subPaths = await getSubmodulePathsCached();
+      const args = isUntracked
+        ? ["clean", "-fd", "--", p]
+        : subPaths.has(p)
+          ? ["submodule", "update", "--", p]
+          : ["checkout", "--", p];
+      return actionThenLocal([{ args }], { failLabel: "Discard" });
+    },
+
+    // ---- commit：resolve {success} 之外同时补发事件（core 两条路径都能收尾）----
+    commit: async ({ subject, description, amend } = {}) => {
+      const subj = String(subject || "").trim();
+      if (!subj) {
+        notify("请填写 commit subject。", "info");
+        emitHostEvent("commitResult", { type: "commitResult", success: false });
+        return { success: false };
+      }
+      const args = ["commit", ...(amend ? ["--amend"] : []), "-m", subj];
+      if (String(description || "").trim()) args.push("-m", String(description).trim());
+      const [r] = await batch([{ args }]);
+      if (r.code !== 0) {
+        notify(`提交失败：${(r.out || "").trim().slice(0, 300)}`);
+        emitHostEvent("commitResult", { type: "commitResult", success: false });
+        return { success: false };
+      }
+      const root = await ensureRoot();
+      const results = await batch([...panelCmds(root, 0), ...localCmds()]);
+      emitHostEvent("panelData", buildPanelPayload(results, 0, root));
+      emitHostEvent("localChangesData", buildLocalPayload(results, PANEL_CMD_COUNT));
+      emitHostEvent("commitSuccess", { type: "commitSuccess" });
+      return { success: true };
+    },
+
+    // ---- 远程 / 分支 / 标签（响应均为 panelData 形状）----
+    runGit: async (argsStr) => {
+      const tokens = String(argsStr || "").trim().split(/\s+/).filter(Boolean);
+      if (!tokens.length) return refreshPanel();
+      const root = await ensureRoot();
+      // stash 等动作也会动 local changes：panel + local 一并刷新，local 走事件推送
+      const results = await batch([{ args: tokens }, ...panelCmds(root, 1), ...localCmds()]);
+      if (results[0].code !== 0) {
+        notify(`git ${tokens.join(" ")} 失败：${(results[0].out || "").trim().slice(0, 300)}`);
+      }
+      emitHostEvent("localChangesData", buildLocalPayload(results, 1 + PANEL_CMD_COUNT));
+      return buildPanelPayload(results, 1, root);
+    },
+
+    runPull: async ({ remote, branch, rebase, stash, tags } = {}) => {
+      const remoteName = String(remote || "").trim();
+      const branchName = String(branch || "").trim();
+      if (!remoteName || !branchName) {
+        notify("Pull 需要指定 remote 和 branch");
+        return refreshPanel();
+      }
+      if (stash) {
+        const r = await runOne(await ensureRoot(), ["stash", "push", "-u", "-m", "git-util pull stash"]);
+        if (r.code !== 0) {
+          notify(`Stash 失败：${(r.out || "").trim().slice(0, 200)}`);
+          return refreshPanel();
+        }
+      }
+      const pullArgs = rebase ? ["pull", "--rebase", remoteName, branchName] : ["pull", remoteName, branchName];
+      const pullResult = await runOne(await ensureRoot(), pullArgs);
+      if (pullResult.code !== 0) {
+        notify(`Pull 失败：${(pullResult.out || "").trim().slice(0, 300)}`);
+        if (stash) await runOne(await ensureRoot(), ["stash", "pop"]);
+        return refreshPanel();
+      }
+      if (stash) {
+        const pop = await runOne(await ensureRoot(), ["stash", "pop"]);
+        if (pop.code !== 0) notify(`Pull 成功，但 stash pop 失败：${(pop.out || "").trim().slice(0, 200)}`, "info");
+      }
+      if (tags) {
+        const tagsRes = await fetchTagsAndPrune(await ensureRoot(), remoteName);
+        if (!tagsRes.success) notify(`Pull 成功，但同步 tag 失败：${tagsRes.message.slice(0, 200)}`, "info");
+      }
+      writePref(PREF_PULL, { rebase: !!rebase, stash: !!stash, tags: !!tags });
+      return refreshPanel();
+    },
+
+    runPush: async ({ remote, force } = {}) => {
+      const remoteName = String(remote || "").trim();
+      if (!remoteName) {
+        notify("Push 需要选择 remote");
+        return refreshPanel();
+      }
+      const symRef = await runOne(await ensureRoot(), ["symbolic-ref", "--short", "HEAD"]);
+      const currentBranch = symRef.code === 0 ? symRef.out.trim() : "";
+      if (!currentBranch) {
+        notify("Push 需要当前在分支上（非 detached HEAD）");
+        return refreshPanel();
+      }
+      writePref(PREF_PUSH_FORCE, !!force);
+      return actionThenPanel([{ args: ["push", ...(force ? ["--force"] : []), remoteName, currentBranch] }], { failLabel: "Push" });
+    },
+
+    runRecursivePull: async () => {
+      const root = await ensureRoot();
+      const results = [];
+      await pullRecursiveStandard(root, null, 0, root, results);
+      summarizeRecursive(results, "Recursive Pull");
+      return refreshPanel();
+    },
+
+    runRecursivePullLatest: async () => {
+      const root = await ensureRoot();
+      const entries = await getAllRepoPathsRecursive(root);
+      const results = [];
+      for (const entry of entries) {
+        notify(`All Latest：${entry.path === root ? "（顶层）" : entry.path.slice(root.length).replace(/^\//, "")}…`, "info");
+        results.push(await pullCurrentBranchInRepo(entry.path, entry.level, root));
+      }
+      summarizeRecursive(results, "All Latest");
+      return refreshPanel();
+    },
+
+    checkoutBranch: async (branch) => {
+      const b = String(branch || "").trim();
+      if (!b) return refreshPanel();
+      return actionThenPanel([{ args: ["checkout", b] }], { failLabel: "git checkout" });
+    },
+
+    graphCheckout: async ({ sha, localRefs, remoteRefs } = {}) => {
+      const s = String(sha || "").trim();
+      if (!s) return refreshPanel();
+      const locals = localRefs || [];
+      const remotes = remoteRefs || [];
+      if (locals.length > 0) {
+        return actionThenPanel([{ args: ["checkout", locals[0]] }], { failLabel: "git checkout" });
+      }
+      if (remotes.length > 0) {
+        if (!window.confirm(`将根据远程分支 ${remotes[0]} 创建并检出本地分支（跟踪远程），是否继续？`)) {
+          return refreshPanel();
+        }
+        return actionThenPanel([{ args: ["checkout", "--track", remotes[0]] }], { failLabel: "git checkout --track" });
+      }
+      if (!window.confirm(`将进入 detached HEAD 状态（指向 ${s.slice(0, 7)}），是否继续？`)) {
+        return refreshPanel();
+      }
+      return actionThenPanel([{ args: ["checkout", s] }], { failLabel: "git checkout" });
+    },
+
+    graphReset: async ({ ref, targetSha } = {}) => {
+      const target = String(targetSha || "").trim();
+      if (!String(ref || "").trim() || !target) return refreshPanel();
+      const last = String(readPref(PREF_RESET_MODE, "mixed") || "mixed");
+      const mode = ctx.pickResetMode
+        ? await ctx.pickResetMode({ ref, targetSha: target, defaultMode: last })
+        : window.confirm(`Reset ${ref} → ${target.slice(0, 7)}（模式 ${last}）？`)
+          ? last
+          : null;
+      if (!mode || !["soft", "mixed", "hard"].includes(mode)) return refreshPanel();
+      writePref(PREF_RESET_MODE, mode);
+      return actionThenPanel([{ args: ["reset", `--${mode}`, target] }], { failLabel: "git reset" });
+    },
+
+    createTag: async ({ name, message, push, ref } = {}) => {
+      const tagName = String(name || "").trim();
+      if (!tagName) {
+        notify("请填写标签名称。", "info");
+        return refreshPanel();
+      }
+      const refPart = String(ref || "").trim();
+      const tagArgs = String(message || "").trim()
+        ? ["tag", "-a", "-m", String(message).trim(), tagName, ...(refPart ? [refPart] : [])]
+        : ["tag", tagName, ...(refPart ? [refPart] : [])];
+      const root = await ensureRoot();
+      const results = await batch([{ args: tagArgs }, ...panelCmds(root, 1)]);
+      const payload = buildPanelPayload(results, 1, root);
+      if (results[0].code !== 0) {
+        notify(`创建标签失败：${(results[0].out || "").trim().slice(0, 300)}`);
+        return payload;
+      }
+      if (push) {
+        const remoteName = ctx.lastRemotes.length ? ctx.lastRemotes[0] : "origin";
+        const pushRes = await runOne(root, ["push", remoteName, `refs/tags/${tagName}`]);
+        if (pushRes.code !== 0) notify(`推送标签失败：${(pushRes.out || "").trim().slice(0, 300)}`);
+      }
+      return payload;
+    },
+
+    deleteTag: async ({ name, deleteRemote } = {}) => {
+      const tagName = String(name || "").trim();
+      if (!tagName) {
+        notify("请指定要删除的标签。", "info");
+        return refreshPanel();
+      }
+      const root = await ensureRoot();
+      const results = await batch([{ args: ["tag", "-d", tagName] }, ...panelCmds(root, 1)]);
+      const payload = buildPanelPayload(results, 1, root);
+      if (results[0].code !== 0) {
+        notify(`删除本地标签失败：${(results[0].out || "").trim().slice(0, 300)}`);
+        return payload;
+      }
+      if (deleteRemote) {
+        const remoteName = ctx.lastRemotes.length ? ctx.lastRemotes[0] : "origin";
+        const pushRes = await runOne(root, ["push", remoteName, "--delete", `refs/tags/${tagName}`]);
+        if (pushRes.code !== 0) notify(`删除远程标签失败：${(pushRes.out || "").trim().slice(0, 300)}`);
+      }
+      return payload;
+    },
+
+    /** 非契约方法：CocoderGitView 拿解析后的 repo root（复制绝对路径 / 打开终端用）。 */
+    _getResolvedRoot: () => ctx.root || ctx.rootPath,
+  };
+}

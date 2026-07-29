@@ -49,7 +49,12 @@ module.exports = {
             },
             {
                 test: /\.css$/,
-                use: ['style-loader', 'css-loader'],
+                oneOf: [
+                    // `import cssText from './x.css?raw'`：拿原始文本不注入。git-util-ui-core 的
+                    // panel.css 带 body/:root/.app 等全局选择器，宿主要先做选择器限定再注入（scopedCss.js）。
+                    { resourceQuery: /raw/, type: 'asset/source' },
+                    { use: ['style-loader', 'css-loader'] },
+                ],
             },
             {
                 test: /\.(png|jpe?g|gif|webp|svg)$/i,

@@ -51,6 +51,7 @@ import {
   newTerminalId,
   killTerminalClient,
 } from "../lib/cocoderTerminal.js";
+import { isGitTabKey, gitTabKeyFor, parseGitTabKey } from "../lib/cocoderGitTab.js";
 import SidebarModeSwitcher from "./SidebarModeSwitcher.jsx";
 import CowriterFlowDocTreeSidebar from "./CowriterFlowDocTreeSidebar.jsx";
 import CoplannerProjectTreeSidebar from "./CoplannerProjectTreeSidebar.jsx";
@@ -1392,6 +1393,9 @@ function ChatConversationPanel({
   const [cocoderExpandedKeys, setCocoderExpandedKeys] = useState([]);
   const [cocoderDevices, setCocoderDevices] = useState([]);
   const [cocoderAddOpen, setCocoderAddOpen] = useState(false);
+  // Git Graph 不再是独立浮层 state：它现在是一条普通 tab（key = git:{deviceId}:{absPath}），
+  // 与文件 tab 同住 cocoderOpenFileKeys、一起落库进 open_files（hydrate 按 git: 前缀识别）。
+  // 「当前该显示哪个 git 视图」由 activeFileKey 是否 git key 派生（见 cocoderActiveGitTab）。
   /** Cocoder 保护模式（Safe Mode）：默认关。开启后停自动保存（手动 Cmd+S 仍可存）。随工作区持久化到 cocoder 桶。 */
   const [cocoderSafeMode, setCocoderSafeMode] = useState(false);
   /** 点击 agent 回复里的代码引用 → 打开 Cocoder 文件后要 reveal+高亮的目标（{nonce,fileKey,lineStart,lineEnd}|null）。 */
@@ -1499,19 +1503,30 @@ function ChatConversationPanel({
     () => cocoderOpenProjectIds.filter((id) => id !== "cocoder" && String(id).includes(":")).map(rootFromId),
     [cocoderOpenProjectIds],
   );
-  /** 当前激活文件 { deviceId, path } | null：由 activeFileKey 派生（key 与 root id 同构，parseRootId 可拆）。 */
+  /** 当前激活文件 { deviceId, path } | null：由 activeFileKey 派生（key 与 root id 同构，parseRootId 可拆）。
+   *  active tab 是 git 窗口时返回 null——文件查看器让位给 git 视图（叠层覆盖 body）。 */
   const cocoderActiveFile = useMemo(
-    () => (cocoderActiveFileKey ? parseRootId(cocoderActiveFileKey) : null),
+    () => (cocoderActiveFileKey && !isGitTabKey(cocoderActiveFileKey) ? parseRootId(cocoderActiveFileKey) : null),
     [cocoderActiveFileKey],
   );
-  /** 已打开文件 tab 数据（供 CocoderPane 渲染）：{ key, deviceId, path, name(basename) }。 */
+  /** 当前激活的 git tab { deviceId, path } | null：active tab 是 git key 时派生，驱动 CocoderPane 里的 git 视图。 */
+  const cocoderActiveGitTab = useMemo(
+    () => (cocoderActiveFileKey && isGitTabKey(cocoderActiveFileKey) ? parseGitTabKey(cocoderActiveFileKey) : null),
+    [cocoderActiveFileKey],
+  );
+  /** 已打开 tab 数据（供 CocoderPane 渲染）：文件 → { key, kind:"file", deviceId, path, name(basename) }；
+   *  git 窗口 → { key, kind:"git", deviceId, path, name(仓库目录名) }。 */
   const cocoderOpenFiles = useMemo(
     () =>
       cocoderOpenFileKeys
         .filter((k) => String(k).includes(":"))
         .map((k) => {
+          if (isGitTabKey(k)) {
+            const g = parseGitTabKey(k) || { deviceId: "", path: "" };
+            return { key: k, kind: "git", deviceId: g.deviceId, path: g.path, name: pathBasename(g.path) || g.path || "Git" };
+          }
           const { deviceId, path } = parseRootId(k);
-          return { key: k, deviceId, path, name: pathBasename(path) || path };
+          return { key: k, kind: "file", deviceId, path, name: pathBasename(path) || path };
         }),
     [cocoderOpenFileKeys],
   );
@@ -2053,11 +2068,13 @@ function ChatConversationPanel({
       e.preventDefault();
       e.stopPropagation();
       // 宽度方案与 leftPaneWidthKind 同口径（此处就地推导，避免引用渲染尾部才声明的常量）：
-      // 项目=宽版；文档=按 flowbase 文档类型；论文双语阅读(paper wide)=宽版(同 flowbase)；代码=窄版(fb=false)。
+      // 项目=宽版；文档=按 flowbase 文档类型；论文双语阅读(paper wide)=宽版(同 flowbase)；
+      // 代码文件 tab=窄版(fb=false)，代码 git tab=宽版(同 flowbase)。
       const fb =
         chatLayoutMode === "coplanner" ||
         (chatLayoutMode === "cowriter" &&
-          (cowriterDocKind === "flowbase" || (cowriterDocWide && cowriterDocKind === "paper")));
+          (cowriterDocKind === "flowbase" || (cowriterDocWide && cowriterDocKind === "paper"))) ||
+        (chatLayoutMode === "cocoder" && !!cocoderActiveGitTab);
       cowriterResizeTargetIsFlowbaseRef.current = fb;
       cowriterPaneResizeStartX.current = e.clientX;
       cowriterPaneResizeStartWidth.current = fb
@@ -2065,7 +2082,7 @@ function ChatConversationPanel({
         : cowriterPaneWidthRef.current;
       setCowriterPaneResizing(true);
     },
-    [chatLayoutMode, cowriterDocKind, cowriterDocWide],
+    [chatLayoutMode, cowriterDocKind, cowriterDocWide, cocoderActiveGitTab],
   );
 
   const applyCowriterLayoutFromServerPayload = useCallback((payload, opts = {}) => {
@@ -2883,6 +2900,7 @@ function ChatConversationPanel({
     setCocoderExpandedKeys([]);
     cocoderExpandedKeysRef.current = [];
     setCocoderAddOpen(false);
+    // git tab 与文件 tab 同住 cocoderOpenFileKeys，已随上面 setCocoderOpenFileKeys([]) 一并清空。
     if (cid && api && typeof api.patchCowriterLayout === "function") {
       // 明确指定 layout_mode=cocoder 且不带 project_ids → 服务端 pop 掉 cocoder 子桶。
       // 不用 layout_mode=default：那样服务端是 pop「当前 active_mode」子桶，active 若已被别处切成
@@ -2901,11 +2919,12 @@ function ChatConversationPanel({
         closeCocoderMode();
         return;
       }
-      // 该根下已打开的文件一并关闭（根移除后无从访问）。
+      // 该根下已打开的文件（含 git 窗口 tab）一并关闭（根移除后无从访问）。
       const { deviceId: rmDev, path: rmPath } = parseRootId(id);
       const underRemoved = (fileKey) => {
-        const { deviceId, path } = parseRootId(fileKey);
-        return deviceId === rmDev && String(path).startsWith(rmPath);
+        const parsed = isGitTabKey(fileKey) ? parseGitTabKey(fileKey) : parseRootId(fileKey);
+        if (!parsed) return false;
+        return parsed.deviceId === rmDev && String(parsed.path).startsWith(rmPath);
       };
       const prunedFiles = cocoderOpenFileKeysRef.current.filter((k) => !underRemoved(k));
       const prevActive = cocoderActiveFileKeyRef.current;
@@ -3063,7 +3082,8 @@ function ChatConversationPanel({
     }
     if (!dev) {
       const activeKey = String(cocoderActiveFileKeyRef.current || "").trim();
-      if (activeKey) dev = parseRootId(activeKey).deviceId;
+      // active tab 可能是 git 窗口：git key 也编码了真实 deviceId，走 parseGitTabKey 取回（勿用 parseRootId 会拿到 "git"）。
+      if (activeKey) dev = (isGitTabKey(activeKey) ? parseGitTabKey(activeKey)?.deviceId : parseRootId(activeKey).deviceId) || "";
     }
     if (!dev) {
       const firstRoot = (cocoderOpenProjectIdsRef.current || []).find(
@@ -3100,6 +3120,28 @@ function ChatConversationPanel({
       cocoderActiveFileKeyRef.current,
     );
   }, [persistCocoderLayout]);
+
+  /** 文件树根菜单「Git Graph」：以一条普通 tab 打开 git-util-ui-core 面板（git:{deviceId}:{absPath}）。
+   *  同一仓库已开则复用该 tab、切换到它（不新增）；否则追加到 tab 列表末尾并激活。落库 open_files。 */
+  const openCocoderGitGraph = useCallback(
+    (deviceId, path) => {
+      const dev = String(deviceId || "").trim();
+      const p = String(path || "").trim();
+      if (!dev || !p) return;
+      const key = gitTabKeyFor(dev, p);
+      const prev = cocoderOpenFileKeysRef.current;
+      const list = prev.includes(key) ? prev : [...prev, key];
+      setCocoderOpenFileKeys(list);
+      setCocoderActiveFileKey(key);
+      persistCocoderLayout(cocoderOpenProjectIdsRef.current, cocoderActiveProjectIdRef.current, list, key);
+    },
+    [persistCocoderLayout],
+  );
+  /** git 视图头部的关闭按钮：git 视图只为当前激活 tab 渲染，故关的就是当前激活的 git tab（走文件 tab 同款关闭）。 */
+  const closeCocoderGitGraph = useCallback(() => {
+    const k = String(cocoderActiveFileKeyRef.current || "").trim();
+    if (k && isGitTabKey(k)) closeCocoderFile(k);
+  }, [closeCocoderFile]);
 
   /** 点终端面板 tab 切换激活终端。激活项不落库（重开会话默认恢复第一个）。 */
   const selectCocoderTerminal = useCallback((key) => {
@@ -5543,11 +5585,15 @@ function ChatConversationPanel({
   // 取代散落的 cowriterDocKind==="flowbase" 判定：flowbase/coplanner 共享宽版，document/cocoder 共享窄版。
   // 论文双语阅读(paper wide)并入宽版：与 flowbase/coplanner 共用同一套独立持久化宽度 + 可拖拽 + 宽度上限，
   // 从而与它们完全一致（不再走已删除的双语专属 cap / 强制铺满路径）。
+  // cocoder：文件 tab=窄版；git tab（activeFileKey 是 git: key → cocoderActiveGitTab 真）并入宽版，
+  // 与 cowriter Base(flowbase) 文档同口径——git graph 需要更宽的横向空间。
   const leftPaneWidthKind =
     coplannerVisible || cowriterPaneWideActive
       ? "flowbase"
       : cocoderVisible
-        ? ""
+        ? cocoderActiveGitTab
+          ? "flowbase"
+          : ""
         : cowriterDocKind;
 
   // 侧栏 aria 标签（wide-tree 下头部渲染的是切换器而非标题文本，标题仅存活于 aria）
@@ -5581,7 +5627,7 @@ function ChatConversationPanel({
   // boot 文档骨架与真实 cowriter 共用同一套布局数学（文档区宽/正文宽/wide-tree 判定/外置目录 padding），
   // 这样骨架阶段就按实时测量算出真实分栏尺寸（含侧栏），水合成真实文档区时尺寸不跳。
   // 三态泛化：任一左侧工作区可见（或 boot 骨架）都激活同一套分栏几何。
-  const leftPaneLayoutActive = leftPaneVisible || bootDocSkeletonVisible;
+  const leftPaneLayoutActive = leftPaneVisible || bootDocSkeletonVisible || cocoderVisible;
 
   const cowriterPaneEffectiveWidthPx = useMemo(() => {
     if (!leftPaneLayoutActive) return cowriterPaneWidth;
@@ -6228,6 +6274,7 @@ function ChatConversationPanel({
               safeMode={cocoderSafeMode}
               onToggleSafeMode={toggleCocoderSafeMode}
               onOpenTerminal={openCocoderTerminal}
+              onOpenGitGraph={openCocoderGitGraph}
               headerSlot={
                 <SidebarModeSwitcher
                   mode={chatLayoutMode}
@@ -6395,6 +6442,9 @@ function ChatConversationPanel({
           }`}
           data-cowriter-chrome-text-preset={cowriterChromeTextPreset}
           data-left-pane-mode="cocoder"
+          // git tab 并入宽版：与 coplanner(flowbase) 同口径解除 max-width 上限（见 cowriter-desktop.css
+          // [data-cowriter-doc-kind="flowbase"] max-width:none）。文件 tab 走窄版，保留默认 preset 上限。
+          data-cowriter-doc-kind={leftPaneWidthKind === "flowbase" ? "flowbase" : undefined}
           style={{ width: `${cowriterPaneEffectiveWidthPx}px` }}
         >
           <CocoderPane
@@ -6432,6 +6482,9 @@ function ChatConversationPanel({
             autoSelectInTree={cocoderAutoSelectInTree}
             onToggleAutoSelectInTree={toggleCocoderAutoSelectInTree}
             onOpenTerminal={openCocoderTerminal}
+            onOpenGitGraph={openCocoderGitGraph}
+            gitView={isActive ? cocoderActiveGitTab : null}
+            onCloseGitView={closeCocoderGitGraph}
             terminals={cocoderTerminals}
             activeTermKey={cocoderActiveTermKey}
             onSelectTerminal={selectCocoderTerminal}

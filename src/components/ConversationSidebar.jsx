@@ -222,7 +222,14 @@ function ConversationSidebar({
         }
     }, [base]);
 
-    // 打开侧边栏时拉项目列表（关闭时清搜索词 + 复位无限滚动游标，下次打开是干净状态）
+    // 预载项目列表：base（session）就绪即拉一次，不必等侧栏打开——使侧栏一打开就有项目，项目行计数/分组零延迟。
+    // 侧栏常驻挂载（open 只控可见），故本 effect 在 ChatTab 挂载后即随 base 就绪触发。
+    // 打开时的 loadProjects 退化为后台刷新：已有数据时渲染处 `projectsLoading && length===0` 门控使其不显示加载态。
+    useEffect(() => {
+        if (base) void loadProjects();
+    }, [base, loadProjects]);
+
+    // 打开侧边栏时刷新项目列表（关闭时清搜索词 + 复位无限滚动游标，下次打开是干净状态）
     useEffect(() => {
         if (!open) {
             setQuery('');
@@ -852,6 +859,9 @@ function ConversationSidebar({
                                             const tree = projectTree.get(pid);
                                             const folderGroups = tree?.folders || [];
                                             const unfoldered = tree?.unfoldered || [];
+                                            // 项目对话总数（含文件夹内 + 未分组），对齐 Web row.count=projUnarchived.length；
+                                            // Desktop 无归档概念 = 全量。取自 convsByProject（不依赖展开/文件夹是否已加载）。
+                                            const projCount = convsByProject.get(pid)?.length || 0;
                                             const isCurrent = selectedProjectId != null && String(selectedProjectId) === pid;
                                             return (
                                                 <li key={pid}>
@@ -892,6 +902,7 @@ function ConversationSidebar({
                                                             <span className="conv-sidebar-project-name">
                                                                 {p.name || '(未命名项目)'}
                                                             </span>
+                                                            <span className="conv-sidebar-project-count">{projCount}</span>
                                                         </button>
                                                     </div>
                                                     {expanded ? (

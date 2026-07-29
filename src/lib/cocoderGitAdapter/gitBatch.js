@@ -1,0 +1,101 @@
+/**
+ * Cocoder Git 批量命令传输层：一次 exec_command 在执行端顺序跑 N 条 git 命令，
+ * 每条命令的输出各写一个临时文件，退出码经 exec stdout 以 `GUCODE:i:code` 行带回，
+ * 然后并行 read_file 把输出读回来。
+ *
+ * 为什么不用 exec 返回值带输出：执行端把 stdout/stderr 各截尾 12000 字符（[-12000:]），
+ * 且 Unix 侧经 `$SHELL -il` + PTY 跑（回显/rc 噪声/CRLF），返回值只适合带极短的结构化行；
+ * 文件通道不经 PTY，内容干净。read_file 整文件模式 ≤200KB 完整返回，超出走 head-tail
+ * 省略（truncated:true）——单条 git 命令输出超 200KB 的（超大 diff / 深分页 rev-list）
+ * 在尾部标注截断，不做分页（行区间模式同样只能触及头部 200KB，分页无意义）。
+ *
+ * 仅支持 POSIX 执行端（macOS/Linux；脚本对 bash/zsh 双兼容、shlex 可解析）。
+ * Windows 执行端由调用方（provider）用路径形态预判并直接报错。
+ */
+
+import { cocoderExecCommand, cocoderReadFile } from "../cocoderFs.js";
+
+/** git log 等结构化输出的字段分隔符：ASCII 0x1F（unit separator）。
+ *  不用 %x00：NUL 经 PTY/JSON/文本读取链路易被吞或替换，0x1F 全链路安全且不会出现在提交信息里。 */
+export const FIELD_SEP = "\x1f";
+
+/** POSIX 单引号 quoting：无任何展开（含 bash/zsh 交互态的 history `!` 展开），内嵌 ' → '\'' 。 */
+export function shq(s) {
+  return `'${String(s).replace(/'/g, `'\\''`)}'`;
+}
+
+let seq = 0;
+function newNonce() {
+  seq += 1;
+  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}${seq}`;
+}
+
+/**
+ * 跑一批 git 命令。cmds 每项：
+ *   { args: string[] }            → `git -C <cwd||repoPath> <args...>`（逐 token 单引号，绝对安全）
+ *   { args, cwd }                 → 覆盖该条命令的仓库目录（子模块场景）
+ *   { raw: string }               → 原样 shell 片段（仅限内部构造的可信片段；可引用 $GUD 临时目录）
+ * 每条命令统一被 `{ ...; } > "$GUD/i.out" 2>&1` 包裹，互不影响、逐条给退出码。
+ *
+ * @param {object} p { session, deviceId, repoPath, cmds, signal }
+ * @returns {Promise<Array<{ out: string, code: number, truncated: boolean }>>}
+ *   code：该条命令退出码；-1 = 未执行到（脚本前置失败）。truncated：输出超 200KB 被省略。
+ */
+export async function runGitBatch({ session, deviceId, repoPath, cmds, signal }) {
+  const list = Array.isArray(cmds) ? cmds : [];
+  if (!list.length) return [];
+  const nonce = newNonce();
+  const dir = `/tmp/.cocoder-git-${nonce}`;
+  const lines = [`GUD=${shq(dir)}`, `mkdir -p "$GUD" || exit 9`];
+  list.forEach((c, i) => {
+    const body = c.raw
+      ? String(c.raw)
+      : `git -C ${shq(c.cwd || repoPath)} ${(c.args || []).map(shq).join(" ")}`;
+    lines.push(`{ ${body} ; } >"$GUD/${i}.out" 2>&1`);
+    lines.push(`printf 'GUCODE:${i}:%s\\n' "$?"`);
+  });
+  const script = lines.join("\n");
+
+  const resp = await cocoderExecCommand({ session, deviceId, command: script, signal });
+  if (resp.ok === false) throw new Error(resp.error || "git exec failed");
+
+  // 退出码：从混着 PTY 噪声/回显的 stdout 里按行号提取（回显的脚本源码行是
+  // `printf 'GUCODE:0:%s\n' "$?"`，不会匹配到 ^GUCODE:\d+:\d+$）。
+  const codes = new Map();
+  for (const line of String(resp.stdout || "").split(/\r?\n/)) {
+    const m = /^GUCODE:(\d+):(\d+)\s*$/.exec(line.trim());
+    if (m) codes.set(Number(m[1]), Number(m[2]));
+  }
+  if (codes.size === 0) {
+    throw new Error("执行端未返回命令退出码（GUCODE 缺失）——执行端 shell 异常或临时目录不可写");
+  }
+
+  // 并行读回各输出文件；文件缺失（前置失败没执行到）按空输出兜底。
+  const results = await Promise.all(
+    list.map(async (_c, i) => {
+      const code = codes.has(i) ? codes.get(i) : -1;
+      try {
+        const r = await cocoderReadFile({ session, deviceId, path: `${dir}/${i}.out`, signal });
+        let out = r.content || "";
+        if (r.truncated) out += "\n\n（输出过大，中段已被执行端省略）";
+        return { out, code, truncated: Boolean(r.truncated) };
+      } catch {
+        return { out: "", code, truncated: false };
+      }
+    }),
+  );
+
+  // 清理临时目录：fire-and-forget（失败无害；目录名是本模块生成的固定前缀+nonce）。
+  cocoderExecCommand({ session, deviceId, command: `rm -rf ${shq(dir)}` }).catch(() => {});
+
+  return results;
+}
+
+/** 从路径形态推断 Windows 执行端（与 cocoderFs.looksLikeWindowsPath 同口径；批量脚本不支持 PowerShell）。 */
+export function isWindowsPath(p) {
+  const s = String(p || "");
+  if (/^[a-zA-Z]:[\\/]/.test(s)) return true;
+  if (/^\\\\/.test(s)) return true;
+  if (s.includes("\\") && !s.includes("/")) return true;
+  return false;
+}

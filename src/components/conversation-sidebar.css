@@ -505,6 +505,14 @@ html[data-theme="dark"] {
     font-size: 11px;
     color: var(--color-text-muted);
 }
+/* 项目行对话数（全量：文件夹内 + 未分组；对齐 Web sidebar-project-row-count）。
+   与文件夹计数同款弱化小字，落在项目名右侧；flex-shrink:0 保证长项目名下计数不被挤没。 */
+.conv-sidebar-project-count {
+    flex-shrink: 0;
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--color-text-muted);
+}
 /* 文件夹内对话再缩一级：图标列 = folderpad33 + chevron15 + gap8 = 56 */
 .conv-sidebar-item.is-indented2 .conv-sidebar-item-main {
     padding-left: 56px;

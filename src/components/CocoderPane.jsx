@@ -1,10 +1,11 @@
 import React, { useEffect, useLayoutEffect, useRef, useState, useCallback } from "react";
 import { createPortal } from "react-dom";
-import { X, XCircle, ChevronRight, ChevronLeft, Copy, FolderOpen, Crosshair, Check, SquareTerminal, Plus } from "lucide-react";
+import { X, XCircle, ChevronRight, ChevronLeft, Copy, FolderOpen, Crosshair, Check, SquareTerminal, Plus, GitBranch } from "lucide-react";
 import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import CocoderFileTree from "./CocoderFileTree.jsx";
 import CocoderFileView from "./CocoderFileView.jsx";
+import CocoderGitView from "./CocoderGitView.jsx";
 import CocoderTerminal from "./CocoderTerminal.jsx";
 import { cocoderListDir, cocoderProbeStat } from "../lib/cocoderFs.js";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
@@ -17,11 +18,13 @@ const COCODER_TREE_PANEL_ID = "cocoder-catalog-tree-panel";
  *  onChatPageDrop 只认 kind==="file"）与文件树的文件拖拽都不认它，互不冲突。 */
 const COCODER_TAB_DRAG_MIME = "application/x-cocoder-tab";
 
-/** 已打开文件 tab（复用 cowriter/coplanner 同款 .cowriter-doc-tab-segment 视觉）：点切换、× 关闭。
- *  isPreview（VS Code 风格预览 tab）：标签斜体；双击标题转常驻（onPromote）。
+/** 已打开 tab（复用 cowriter/coplanner 同款 .cowriter-doc-tab-segment 视觉）：点切换、× 关闭。
+ *  file.kind==="git"（Git Graph 窗口 tab）：图标换 GitBranch、title 为仓库路径、无预览态。
+ *  isPreview（VS Code 风格预览 tab，仅文件）：标签斜体；双击标题转常驻（onPromote）。
  *  isDragSource：本 tab 是拖拽重排的源，半透明提示"正在移动"。
  *  插入位指示线不在 tab 上画（见 track 里的 .cocoder-drag-drop-indicator）。 */
 function CocoderFileTab({ file, isActive, isPreview, isDragSource, onSelect, onPromote, onClose, onContextMenu, onDragStart, onDragEnd }) {
+  const isGit = file.kind === "git";
   const handleContextMenu = useCallback(
     (e) => {
       e.preventDefault();
@@ -55,9 +58,13 @@ function CocoderFileTab({ file, isActive, isPreview, isDragSource, onSelect, onP
         aria-selected={isActive}
         onClick={() => onSelect(file.key)}
         onDoubleClick={isPreview ? () => onPromote(file.key) : undefined}
-        title={file.path}
+        title={isGit ? `Git · ${file.path}` : file.path}
       >
-        <CocoderFileIcon name={file.name} size={14} className="cocoder-file-tab-icon" />
+        {isGit ? (
+          <GitBranch size={14} className="cocoder-file-tab-icon" aria-hidden />
+        ) : (
+          <CocoderFileIcon name={file.name} size={14} className="cocoder-file-tab-icon" />
+        )}
         <span
           className="cowriter-doc-tab-segment-label"
           style={isPreview ? { fontStyle: "italic" } : undefined}
@@ -129,6 +136,12 @@ export default function CocoderPane({
   onToggleAutoSelectInTree = () => {},
   // 新开一个交互式终端（宿主决定目标执行端并生成 term key，落到底部终端面板）。null=不显示入口。
   onOpenTerminal = null,
+  // Git Graph：树根菜单入口（透传给内嵌树；宽树模式下外置树由宿主直接接线——双树渲染点都要接）。
+  onOpenGitGraph = null,
+  // 当前激活的 git tab { deviceId, path } | null（宿主由 activeFileKey 是否 git key 派生 + isActive 门控，
+  // 保证 core 单例唯一：git 视图只为当前激活 tab 挂载，切走即卸载）。
+  gitView = null,
+  onCloseGitView = () => {},
   // ── 底部终端面板（VS Code 风格，与文件 tab 系统分开）──
   // terminals: [{ key, deviceId, termId, name }]；activeTermKey: 面板内激活 tab；空列表 = 面板整体不渲染。
   terminals = [],
@@ -754,6 +767,7 @@ export default function CocoderPane({
               expandedKeys={expandedKeys}
               onExpandedChange={onExpandedChange}
               onOpenTerminal={onOpenTerminal}
+              onOpenGitGraph={onOpenGitGraph}
             />
           </div>
         </>
@@ -811,6 +825,20 @@ export default function CocoderPane({
           active={paneActive}
         />
       </div>
+
+      {/* Git Graph 视图：作为「当前激活 tab」的内容盖住 body（叠层，起点在 tab 栏下方，见 css top 偏移），
+          tab 栏保持可见可切换。大卡片 position:relative + overflow:hidden，圆角天然裁剪。
+          key 绑 (deviceId,path)：切到另一个 git tab（不同仓库）时整体重挂、重置子模块导航栈。 */}
+      {gitView && gitView.deviceId && gitView.path ? (
+        <CocoderGitView
+          key={`${gitView.deviceId}:${gitView.path}`}
+          session={session}
+          deviceId={gitView.deviceId}
+          rootPath={gitView.path}
+          onOpenFileAtLine={onOpenFileAtLine}
+          onOpenTerminal={onOpenTerminal}
+        />
+      ) : null}
 
     </aside>
 

@@ -865,23 +865,13 @@ function App() {
     });
   }, []);
 
-  // boot：session 就绪后拉一次轻量列表(无消息解密)填 cowriterLayoutById，赶在首屏消息解密完成前
-  // 让面板知道要不要铺文档骨架。失败静默（拿不到就退回居中消息骨架）。
+  // boot：session 就绪后即预载「全部对话」列表（historyList）——让侧栏一打开就有数据、计数/列表零延迟，
+  // 不必等下拉打开。同一份 Core 列表顺带填 cowriterLayoutById（loadHistoryList 内已 mergeCowriterLayoutMap，
+  // 赶在首屏消息解密完成前让面板知道要不要铺文档骨架），故不再单独拉一次轻量列表。失败静默保留旧列表。
   useEffect(() => {
     if (!session || !coreApi || typeof coreApi.listConversations !== "function") return;
-    let cancelled = false;
-    coreApi
-      .listConversations()
-      .then((res) => {
-        if (cancelled) return;
-        const list = res?.conversations && Array.isArray(res.conversations) ? res.conversations : [];
-        mergeCowriterLayoutMap(list);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [session, coreApi, mergeCowriterLayoutMap]);
+    void loadHistoryList();
+  }, [session, coreApi]);
 
   /** 仅在下拉打开时拉取，用于「历史对话」下拉列表，不参与 tab 行 */
   async function loadHistoryList() {
@@ -918,7 +908,8 @@ function App() {
         }
       }
     } catch (_e) {
-      setHistoryList([]);
+      // 静默失败：保留已有 historyList（预载 / 后台刷新都不该因一次失败清空侧栏）；
+      // 首次加载失败时 historyList 本即为初始空值，无需显式清空。
     }
   }
 
@@ -950,6 +941,8 @@ function App() {
     }
   }
 
+  // 侧栏打开时的静默后台刷新：historyList 已在 session 就绪时预载，这里只在打开瞬间悄悄对齐最新数据
+  // （loadHistoryList 不清空、只在完成时替换，失败保留旧值），故打开不闪空态、不显示加载态。
   useEffect(() => {
     if (historyDropdownOpen && session) {
       loadHistoryList();
@@ -1139,6 +1132,8 @@ function App() {
                   inviteId: ev.invite_id != null ? String(ev.invite_id) : "",
                   // text 缺省保持 null（区分「done 没带 text」与「最终文本就是空串」）
                   text: typeof ev.text === "string" ? ev.text : null,
+                  // result 帧的段定稿标记：pill 据此 commit 灰字（缺省 false）
+                  final: ev.final === true,
                   message: String(ev.message || ev.error || ""),
                 },
               }),

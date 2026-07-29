@@ -1923,14 +1923,17 @@ html[data-theme="dark"] .composer-dictation-error {
   background: var(--dt-raised);
 }
 
-/* 手机语音输入 chip：同为 --color-bg-card fallback #fff 的浮层，暗色改抬升面 + 暗边 */
+/* 手机语音输入邀请 chip：同为 --color-bg-card fallback #fff 的浮层，暗色改抬升面 + 暗边 */
 html[data-theme="dark"] .composer-remote-mic-chip {
   background: var(--dt-raised);
   border-color: var(--dt-border);
 }
 
-html[data-theme="dark"] .composer-remote-mic-chip.is-active {
-  border-color: color-mix(in srgb, #dc2626 45%, transparent);
+/* 长按 mic 弹出的设备源选择菜单（本机/手机分组）：容器同为 var(--color-bg-card, #fff)
+   （暗色无 --color-bg-card 定义）→ 白底浮层。补背景为抬升面后，__header/__item 字色
+   走 --color-text(-muted) 已自适应，divider/badge 见下两条。app.css 已单独补了 box-shadow。 */
+html[data-theme="dark"] .composer-mic-menu {
+  background: var(--dt-raised);
 }
 
 html[data-theme="dark"] .composer-mic-menu__divider {

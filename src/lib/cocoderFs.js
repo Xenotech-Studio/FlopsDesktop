@@ -248,6 +248,27 @@ export async function cocoderMoveFile(session, deviceId, oldPath, newPath) {
 }
 
 /**
+ * 在执行端跑一条 shell 命令（通用出口；文件移动走 cocoderMoveFile 的专用封装）。
+ * 注意执行端约束（runtime_service.exec_workspace_command）：
+ *   - stdout/stderr 各只保留末尾 12000 字符——大输出别走返回值，重定向到文件再用 read_file 读回；
+ *   - Unix 侧经 `$SHELL -il` + PTY 执行（bash/zsh 都可能），返回的 stdout 混有终端噪声/回显/CRLF；
+ *   - 命令串必须能被 shlex.split 解析（引号要平衡）。
+ * 返回 { ok, stdout, stderr, exitCode, error }；transport/HTTP 错误照抛（AbortError 透传）。
+ * @param {object} p { session, deviceId, command, signal }
+ */
+export async function cocoderExecCommand({ session, deviceId, command, signal }) {
+  const data = await callCocoderApi(session, "exec_command", { device_id: deviceId, command: String(command || "") }, { signal });
+  const code = data && (data.exit_code ?? data.returncode ?? data.exitCode ?? data.code);
+  return {
+    ok: data?.ok !== false,
+    stdout: typeof data?.stdout === "string" ? data.stdout : "",
+    stderr: typeof data?.stderr === "string" ? data.stderr : "",
+    exitCode: Number.isFinite(code) ? Number(code) : null,
+    error: data?.ok === false ? String(data.error || "exec failed") : null,
+  };
+}
+
+/**
  * 写文件文本。走 POST /api/cocoder/write_file（整文件覆盖写）。返回 { ok }。
  * @param {object} p { session, deviceId, path, content, signal }
  */
