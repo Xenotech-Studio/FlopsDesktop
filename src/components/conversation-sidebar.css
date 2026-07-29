@@ -5,6 +5,13 @@
    .chat-tab-body 的 overflow-x: clip 裁掉 —— 开/关只平移不改列宽，chat 区零 reflow。
    全程 --color-* 设计 token，与 ProjectsTab 风格一致。 */
 
+:root {
+    /* 侧边栏行内元素间距（chevron → 图标），project/folder 行用 */
+    --conv-sidebar-row-gap: 0px;
+    /* 图标 → 名称间距，project/folder/对话行共用 */
+    --conv-sidebar-icon-gap: 8px;
+}
+
 /* 性能/同步关键：width 不加任何 transition——开/关两个方向都瞬时切换（一次平移、无逐帧 layout），
    面板里按抽屉宽派生的 JS 布局值（convSidebarOpenWidthPx）与位移永远同拍，无错拍双跳。
    开侧滑入动画由 .conv-sidebar-inner 的 transform 完成（GPU 合成层）：占位先瞬时出现，
@@ -59,7 +66,7 @@
     min-width: 0;
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: var(--conv-sidebar-icon-gap);
     height: 30px;
     /* left 0 + head padding 8px = 胶囊视觉左缘 8px = body 内容左缘 */
     margin-left: 0;
@@ -189,6 +196,14 @@
     padding-left: 33px;
 }
 
+/* 三类行（对话 / 项目 / 文件夹 / Docs）统一行高：行框一律 30px（border-box），
+   垂直居中交给 flex；行高不再由各行内容较高者（chevron 圆钮 26px、1px 边框）各自撑开 */
+.conv-sidebar-item,
+.conv-sidebar-project {
+    box-sizing: border-box;
+    height: 30px;
+}
+
 /* 对话条目：外层 .conv-sidebar-item 负责打开/选中/hover 的灰阶视觉，
    内层 .conv-sidebar-item-main 是可点击主体，右侧 actions 绝对定位、hover 才浮现。
    灰阶逻辑（对齐旧版历史抽屉）：未打开=白底，已打开非当前=浅灰，已打开且当前=更深一点的灰，无任何装饰。 */
@@ -233,10 +248,11 @@
 .conv-sidebar-item-main {
     flex: 1;
     min-width: 0;
+    height: 100%;
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 7px 10px;
+    gap: var(--conv-sidebar-icon-gap);
+    padding: 0 10px;
     border: none;
     border-radius: 8px;
     background: transparent;
@@ -320,9 +336,9 @@
     width: 100%;
     display: flex;
     align-items: center;
-    /* gap 8 与对话行（图标→标题）统一：chevron-btn → folder → name 各 8，name 落在子对话标题列(64) */
-    gap: 8px;
-    padding: 7px 10px;
+    /* 整行 gap：chevron → [图标+名称] 块的间距 */
+    gap: var(--conv-sidebar-row-gap);
+    padding: 0 10px;
     border: 1px solid transparent;
     background: transparent;
     color: var(--color-text);
@@ -356,7 +372,7 @@
     min-width: 0;
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: var(--conv-sidebar-icon-gap);
     margin: 0;
     padding: 0;
     border: none;
