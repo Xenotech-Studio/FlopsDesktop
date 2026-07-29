@@ -42,7 +42,6 @@ import CocoderFileTree from "./CocoderFileTree.jsx";
 import CocoderAddRootModal from "./CocoderAddRootModal.jsx";
 import MessageDetailsModal from "./MessageDetailsModal.jsx";
 import { rootFromId, rootIdFor, parseRootId, pathBasename, cocoderListDevices } from "../lib/cocoderFs.js";
-import { initRootSearchExcludeDirs } from "../lib/cocoderRootMeta.js";
 import {
   isTerminalKey,
   parseTerminalKey,
@@ -1540,8 +1539,6 @@ function ChatConversationPanel({
     (deviceId, path, workspaceRoot) => {
       const id = rootIdFor(deviceId, path);
       if (!deviceId || !path || !id.includes(":")) return;
-      // 根级搜索排除目录：新根落默认列表（同根重新添加时保留用户改过的配置，init 不覆盖）
-      initRootSearchExcludeDirs(id);
       const wr = String(workspaceRoot || "").trim();
       if (wr) setCocoderDeviceWorkspaceRoots((m) => (m[deviceId] === wr ? m : { ...m, [deviceId]: wr }));
       setCocoderOpenProjectIds((prev) => {
@@ -6091,6 +6088,7 @@ function ChatConversationPanel({
               getAuthHeaders={getAuthHeaders}
               token={session?.access_token || ""}
               serverBaseUrl={session?.server_base_url || ""}
+              desktopDeviceId={String(session?.device_id || "")}
               flowdocTxBase={cowriterFlowdocTxBase}
               getConversationId={getConversationIdForFlowdocPick}
               onPickFlowDocRef={handlePickFlowDocRef}
@@ -6215,6 +6213,7 @@ function ChatConversationPanel({
             <CocoderFileTree
               roots={cocoderRoots}
               session={session}
+              sessionId={panelId}
               deviceLabels={cocoderDeviceLabels}
               activeFile={cocoderActiveFile}
               autoSelectInTree={cocoderAutoSelectInTree}
@@ -6405,6 +6404,7 @@ function ChatConversationPanel({
             hideModeSwitcher={cowriterWideTreeActive}
             activeLayoutModes={activeLeftPaneModes}
             session={session}
+            sessionId={panelId}
             roots={cocoderRoots}
             deviceLabels={cocoderDeviceLabels}
             deviceWorkspaceRoots={cocoderDeviceWorkspaceRoots}
@@ -6704,6 +6704,7 @@ function ChatConversationPanel({
                   getAuthHeaders={getAuthHeaders}
                   token={session?.access_token || ""}
                   serverBaseUrl={session?.server_base_url || ""}
+                  desktopDeviceId={String(session?.device_id || "")}
                   pendingAttachments={pendingAttachments}
                   conversationId={panelId}
                   flowdocTxBase={cowriterFlowdocTxBase}

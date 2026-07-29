@@ -94,6 +94,8 @@ export default function CocoderPane({
   activeLayoutModes = undefined,
   // ── Cocoder 数据 ──
   session,
+  // 所属对话 id（宿主 panelId）：透传给内嵌树的搜索面板，对话级「搜索排除目录」的存储 key。
+  sessionId = "",
   roots = [],
   deviceLabels = {},
   deviceWorkspaceRoots = {},
@@ -736,6 +738,7 @@ export default function CocoderPane({
             <CocoderFileTree
               roots={roots}
               session={session}
+              sessionId={sessionId}
               deviceLabels={deviceLabels}
               activeFile={activeFile}
               onOpenFile={openFileAndCloseDrawer}

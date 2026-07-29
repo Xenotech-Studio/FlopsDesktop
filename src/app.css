@@ -5326,6 +5326,71 @@ html[data-theme="dark"] .composer-mic-menu {
   color: var(--color-text-muted, #737373);
 }
 
+/* 手机麦克风分组（跨设备语音输入）：本机设备与手机列表间的分隔线 + 在线态徽标 */
+.composer-mic-menu__divider {
+  height: 1px;
+  margin: 6px 4px;
+  background: var(--color-border, #e2e4e9);
+}
+
+.composer-mic-menu__badge {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--color-text-muted, #737373);
+}
+
+.composer-mic-menu__item--phone.is-offline,
+.composer-mic-menu__item--phone.is-offline .composer-mic-menu__badge {
+  color: var(--color-text-muted, #737373);
+  cursor: default;
+}
+
+/* 手机语音输入状态 chip：pending（已发邀请可取消）/ active（输入中可断开），位置同听写错误气泡 */
+.composer-remote-mic-chip {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  right: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 360px;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--color-text, #111111);
+  background: var(--color-bg-card, #fff);
+  border: 1px solid var(--color-border, #e2e4e9);
+  border-radius: 999px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12), 0 2px 8px rgba(0, 0, 0, 0.06);
+  z-index: 230;
+}
+
+.composer-remote-mic-chip.is-active {
+  border-color: color-mix(in srgb, #dc2626 35%, transparent);
+}
+
+.composer-remote-mic-chip__text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-remote-mic-chip__action {
+  flex: 0 0 auto;
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 12.5px;
+  font-family: inherit;
+  color: var(--color-accent, #2563eb);
+  cursor: pointer;
+}
+
+.composer-remote-mic-chip__action:hover {
+  text-decoration: underline;
+}
+
 @keyframes mic-recording-pulse {
   0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, #dc2626 32%, transparent); }
   50%       { box-shadow: 0 0 0 5px color-mix(in srgb, #dc2626 0%, transparent); }

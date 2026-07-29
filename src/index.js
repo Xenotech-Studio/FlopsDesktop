@@ -1123,6 +1123,30 @@ function App() {
         } catch {
           /* ignore */
         }
+      } else if (ev.type === "remote_dictation") {
+        // 跨设备语音输入（手机麦克风）：user 级广播，同账号可能多台 Desktop 都收到，
+        // 只处理目标是本机的事件（forward_device_id = 发邀请时上报的 desktop_device_id =
+        // session.device_id）。命中后派发 DOM 事件，由发起邀请的那个 composer pill 消费。
+        const target = String(ev.forward_device_id || "").trim();
+        const self = String(session?.device_id || "").trim();
+        if (target && self && target === self) {
+          try {
+            window.dispatchEvent(
+              new CustomEvent("flopsRemoteDictation", {
+                detail: {
+                  event: String(ev.event || ""),
+                  sessionId: ev.session_id != null ? String(ev.session_id) : "",
+                  inviteId: ev.invite_id != null ? String(ev.invite_id) : "",
+                  // text 缺省保持 null（区分「done 没带 text」与「最终文本就是空串」）
+                  text: typeof ev.text === "string" ? ev.text : null,
+                  message: String(ev.message || ev.error || ""),
+                },
+              }),
+            );
+          } catch {
+            /* ignore */
+          }
+        }
       } else if (ev.type === "conversation_run" && ev.conversation_id != null) {
         const id = String(ev.conversation_id).trim();
         if (!id) return;

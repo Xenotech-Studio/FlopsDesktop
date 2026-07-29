@@ -44,6 +44,7 @@ export default function DesktopChatComposerPill({
   className,
   pendingAttachments = [],
   conversationId,
+  desktopDeviceId = "",
 }) {
   const formRef = useRef(null);
   const textareaDisabledFinal = typeof textareaDisabled === "boolean" ? textareaDisabled : disabled;
@@ -231,6 +232,7 @@ export default function DesktopChatComposerPill({
   );
 
   const onMicClick = useCallback(async () => {
+    if (remoteMicRef.current) return; // 手机语音邀请/会话进行中：由 chip 上的取消/断开控制
     if (dictationState === "finalizing") return;
     if (dictationState === "recording" || dictationState === "starting") {
       stopDictationSession(true);
@@ -278,6 +280,238 @@ export default function DesktopChatComposerPill({
 
   const dictationActive = dictationState !== "idle";
 
+  // -------------------- 跨设备语音输入（手机麦克风） --------------------
+  // 长按菜单里的「手机麦克风」分组：选中手机 → POST invite → 手机接受后经 inbox SSE
+  // （index.js 过滤 forward_device_id 后派发 flopsRemoteDictation）驱动 dictation 灰字。
+  // 手机不是本机音频设备，刻意不写入 setPreferredMicDeviceId 持久化。
+  const [phoneMics, setPhoneMics] = useState([]);
+  const [phoneMicsLoading, setPhoneMicsLoading] = useState(false);
+  // null | { phase: 'inviting'|'pending'|'active', inviteId, sessionId, phoneName }
+  const [remoteMic, setRemoteMic] = useState(null);
+  const remoteMicRef = useRef(null);
+  remoteMicRef.current = remoteMic;
+  const remoteLastTextRef = useRef(""); // 最近一次 result 灰字，done/error 缺 text 时兜底
+  const remoteInviteTimerRef = useRef(null);
+
+  const clearRemoteInviteTimer = useCallback(() => {
+    if (remoteInviteTimerRef.current) {
+      clearTimeout(remoteInviteTimerRef.current);
+      remoteInviteTimerRef.current = null;
+    }
+  }, []);
+
+  const clearRemoteMic = useCallback(() => {
+    clearRemoteInviteTimer();
+    remoteLastTextRef.current = "";
+    remoteMicRef.current = null;
+    setRemoteMic(null);
+  }, [clearRemoteInviteTimer]);
+
+  const postRemoteMic = useCallback(
+    (path, body) => {
+      const base = String(serverBaseUrl || "").trim().replace(/\/$/, "");
+      return fetch(`${base}${path}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(typeof getAuthHeaders === "function" ? getAuthHeaders() : {}),
+        },
+        body: JSON.stringify(body || {}),
+      });
+    },
+    [serverBaseUrl, getAuthHeaders],
+  );
+
+  const loadPhoneMics = useCallback(async () => {
+    setPhoneMicsLoading(true);
+    try {
+      const base = String(serverBaseUrl || "").trim().replace(/\/$/, "");
+      const r = await fetch(`${base}/api/remote_mic/phones`, {
+        headers: typeof getAuthHeaders === "function" ? getAuthHeaders() : {},
+      });
+      if (!r.ok) {
+        setPhoneMics([]);
+        return;
+      }
+      const d = await r.json();
+      const list = Array.isArray(d) ? d : Array.isArray(d?.phones) ? d.phones : [];
+      setPhoneMics(list.filter((p) => p && p.token_hash));
+    } catch {
+      setPhoneMics([]);
+    } finally {
+      setPhoneMicsLoading(false);
+    }
+  }, [serverBaseUrl, getAuthHeaders]);
+
+  /** pending/inviting 态的取消：通知服务端作废邀请并回到本机 mic（可带提示文案，如超时） */
+  const cancelRemoteInvite = useCallback(
+    (reasonMsg) => {
+      const cur = remoteMicRef.current;
+      if (!cur) return;
+      if (cur.inviteId) {
+        void postRemoteMic(`/api/remote_mic/invite/${encodeURIComponent(cur.inviteId)}/cancel`).catch(
+          () => {},
+        );
+      }
+      clearRemoteMic();
+      if (reasonMsg) flashDictationError(reasonMsg);
+    },
+    [postRemoteMic, clearRemoteMic, flashDictationError],
+  );
+
+  /** active 态的「断开」：停掉手机侧会话，本地已有灰字就地转正 */
+  const stopRemoteDictation = useCallback(() => {
+    const cur = remoteMicRef.current;
+    if (!cur) return;
+    if (cur.sessionId) {
+      void postRemoteMic(`/api/remote_mic/session/${encodeURIComponent(cur.sessionId)}/stop`).catch(
+        () => {},
+      );
+    }
+    composerRef.current?.dictationCommit(remoteLastTextRef.current || "");
+    clearRemoteMic();
+    requestAnimationFrame(() => composerRef.current?.focus());
+  }, [postRemoteMic, clearRemoteMic, composerRef]);
+
+  const handleSelectPhoneMic = useCallback(
+    async (phone) => {
+      setMicMenuOpen(false);
+      if (remoteMicRef.current) return; // 已有邀请/会话进行中
+      const phoneName = String(phone?.device_name || "").trim() || "手机";
+      // ref 与 state 同步写：防连点二次进入（state 尚未 flush 时 ref 已占位）
+      const initState = { phase: "inviting", inviteId: "", sessionId: "", phoneName };
+      remoteMicRef.current = initState;
+      setRemoteMic(initState);
+      // desktop_name 用执行端配置里用户可改的设备名（与 Cocoder 设备列表同源），拿不到再兜底
+      let desktopName = "";
+      try {
+        const cfg = await window.flopsCore?.getExecutorConfig?.();
+        desktopName = String(cfg?.config?.device_name || "").trim();
+      } catch {
+        /* ignore */
+      }
+      let d = null;
+      try {
+        const r = await postRemoteMic("/api/remote_mic/invite", {
+          phone_token_hash: phone.token_hash,
+          desktop_name: desktopName || "Flops Desktop",
+          desktop_device_id: String(desktopDeviceId || ""),
+          conversation_id: String(conversationId || ""),
+        });
+        d = r.ok ? await r.json() : null;
+      } catch {
+        d = null;
+      }
+      const inviteId = d && d.invite_id != null ? String(d.invite_id) : "";
+      // 请求在途期间用户已点取消（或组件清理）→ 补发 cancel 作废这张已送达的邀请
+      if (!remoteMicRef.current) {
+        if (inviteId) {
+          void postRemoteMic(`/api/remote_mic/invite/${encodeURIComponent(inviteId)}/cancel`).catch(
+            () => {},
+          );
+        }
+        return;
+      }
+      if (!d || d.delivered !== true) {
+        clearRemoteMic();
+        flashDictationError(d?.reason ? `邀请未送达：${d.reason}` : "邀请未送达，请稍后重试");
+        return;
+      }
+      // 极快的手机可能在 HTTP 响应前就 begin 了（phase 已是 active）：只补 inviteId，不回退 phase
+      {
+        const cur = remoteMicRef.current;
+        const next =
+          cur.phase === "inviting"
+            ? { ...cur, phase: "pending", inviteId }
+            : cur.inviteId
+              ? cur
+              : { ...cur, inviteId };
+        remoteMicRef.current = next;
+        setRemoteMic(next);
+      }
+      clearRemoteInviteTimer();
+      remoteInviteTimerRef.current = setTimeout(() => {
+        remoteInviteTimerRef.current = null;
+        if (remoteMicRef.current?.phase === "pending") {
+          cancelRemoteInvite("手机长时间未响应，已取消邀请");
+        }
+      }, 60000);
+    },
+    [
+      postRemoteMic,
+      desktopDeviceId,
+      conversationId,
+      clearRemoteMic,
+      clearRemoteInviteTimer,
+      cancelRemoteInvite,
+      flashDictationError,
+    ],
+  );
+
+  // SSE remote_dictation（经 index.js 按 forward_device_id 过滤后派发）。多面板各挂一份监听，
+  // 靠「只有发起邀请的 pill 才有 remoteMic 态」互相隔离；active 后再按 session_id 精确匹配。
+  useEffect(() => {
+    const onRemoteDictation = (e) => {
+      const detail = e?.detail || {};
+      const cur = remoteMicRef.current;
+      if (!cur) return; // 本 pill 没有进行中的手机语音会话
+      const evName = String(detail.event || "");
+      if (evName === "begin") {
+        if (cur.phase === "active") return;
+        if (detail.inviteId && cur.inviteId && detail.inviteId !== cur.inviteId) return; // 别张邀请
+        clearRemoteInviteTimer();
+        remoteLastTextRef.current = "";
+        composerRef.current?.dictationBegin();
+        const next = { ...cur, phase: "active", sessionId: String(detail.sessionId || "") };
+        remoteMicRef.current = next;
+        setRemoteMic(next);
+        return;
+      }
+      if (cur.phase !== "active") return;
+      if (detail.sessionId && cur.sessionId && detail.sessionId !== cur.sessionId) return;
+      if (evName === "result") {
+        remoteLastTextRef.current = String(detail.text || "");
+        composerRef.current?.dictationUpdate(remoteLastTextRef.current);
+      } else if (evName === "done") {
+        const finalText =
+          typeof detail.text === "string" ? detail.text : remoteLastTextRef.current || "";
+        composerRef.current?.dictationCommit(finalText);
+        clearRemoteMic();
+        requestAnimationFrame(() => composerRef.current?.focus());
+      } else if (evName === "cancel") {
+        composerRef.current?.dictationCancel();
+        clearRemoteMic();
+      } else if (evName === "error") {
+        // 与本机 mic 出错同语义：已有灰字转正保留，不整段丢弃
+        composerRef.current?.dictationCommit(remoteLastTextRef.current || "");
+        clearRemoteMic();
+        flashDictationError(
+          detail.message ? `手机语音输入出错：${detail.message}` : "手机语音输入出错",
+        );
+      }
+    };
+    window.addEventListener("flopsRemoteDictation", onRemoteDictation);
+    return () => window.removeEventListener("flopsRemoteDictation", onRemoteDictation);
+  }, [composerRef, clearRemoteInviteTimer, clearRemoteMic, flashDictationError]);
+
+  // 切换对话 / 卸载：pending 作废邀请、active 停手机侧会话（fire-and-forget），本地态清空
+  useEffect(() => {
+    return () => {
+      const cur = remoteMicRef.current;
+      if (!cur) return;
+      if (cur.phase === "active" && cur.sessionId) {
+        void postRemoteMic(`/api/remote_mic/session/${encodeURIComponent(cur.sessionId)}/stop`).catch(
+          () => {},
+        );
+      } else if (cur.inviteId) {
+        void postRemoteMic(`/api/remote_mic/invite/${encodeURIComponent(cur.inviteId)}/cancel`).catch(
+          () => {},
+        );
+      }
+      clearRemoteMic();
+    };
+  }, [conversationId, postRemoteMic, clearRemoteMic]);
+
   // -------------------- 麦克风设备选择（长按弹出，向上展开） --------------------
   const [selectedMicId, setSelectedMicId] = useState(() => getPreferredMicDeviceId());
   const selectedMicIdRef = useRef(selectedMicId);
@@ -294,13 +528,19 @@ export default function DesktopChatComposerPill({
   const openMicMenu = useCallback(async () => {
     setMicMenuOpen(true);
     setMicDevicesLoading(true);
-    try {
-      const devices = await enumerateMicDevices({ requestPermission: true });
-      setMicDevices(devices);
-    } finally {
-      setMicDevicesLoading(false);
-    }
-  }, []);
+    // 本机设备枚举与手机列表并行加载，各自更新自己的 loading 态，互不拖慢
+    await Promise.allSettled([
+      (async () => {
+        try {
+          const devices = await enumerateMicDevices({ requestPermission: true });
+          setMicDevices(devices);
+        } finally {
+          setMicDevicesLoading(false);
+        }
+      })(),
+      loadPhoneMics(),
+    ]);
+  }, [loadPhoneMics]);
 
   const clearMicLongPressTimer = useCallback(() => {
     if (micLongPressTimerRef.current) {
@@ -456,6 +696,55 @@ export default function DesktopChatComposerPill({
             {dictationError}
           </div>
         ) : null}
+        {remoteMic ? (
+          <div
+            className={`composer-remote-mic-chip${remoteMic.phase === "active" ? " is-active" : ""}`}
+            role="status"
+          >
+            {remoteMic.phase === "active" ? (
+              <>
+                <span className="composer-remote-mic-chip__icon" aria-hidden="true">
+                  🎙
+                </span>
+                <span className="composer-remote-mic-chip__text">
+                  {remoteMic.phoneName} 语音输入中
+                </span>
+                <button
+                  type="button"
+                  className="composer-remote-mic-chip__action"
+                  onMouseDown={(e) => {
+                    /* mousedown 防 editor blur，与菜单项一致 */
+                    e.preventDefault();
+                    stopRemoteDictation();
+                  }}
+                >
+                  断开
+                </button>
+              </>
+            ) : (
+              <>
+                <span className="composer-remote-mic-chip__icon" aria-hidden="true">
+                  📱
+                </span>
+                <span className="composer-remote-mic-chip__text">
+                  {remoteMic.phase === "inviting"
+                    ? `正在邀请 ${remoteMic.phoneName}…`
+                    : `已发送邀请到 ${remoteMic.phoneName}…`}
+                </span>
+                <button
+                  type="button"
+                  className="composer-remote-mic-chip__action"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    cancelRemoteInvite();
+                  }}
+                >
+                  取消
+                </button>
+              </>
+            )}
+          </div>
+        ) : null}
         <div className="composer-mic-wrap" ref={micWrapRef}>
           <button
             type="button"
@@ -535,6 +824,40 @@ export default function DesktopChatComposerPill({
                     <span className="composer-mic-menu__label">{d.label}</span>
                   </button>
                 ))
+              )}
+              <div className="composer-mic-menu__divider" role="separator" />
+              <div className="composer-mic-menu__header">手机麦克风</div>
+              {phoneMicsLoading && phoneMics.length === 0 ? (
+                <div className="composer-mic-menu__hint">正在获取手机…</div>
+              ) : phoneMics.length === 0 ? (
+                <div className="composer-mic-menu__hint">没有可用的手机</div>
+              ) : (
+                phoneMics.map((p) => {
+                  const offline = p.availability === "offline";
+                  return (
+                    <button
+                      key={p.token_hash}
+                      type="button"
+                      role="menuitem"
+                      disabled={offline}
+                      className={`composer-mic-menu__item composer-mic-menu__item--phone${
+                        offline ? " is-offline" : ""
+                      }`}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        void handleSelectPhoneMic(p);
+                      }}
+                    >
+                      <span className="composer-mic-menu__check" aria-hidden="true" />
+                      <span className="composer-mic-menu__label">
+                        {String(p.device_name || "").trim() || "手机"}
+                      </span>
+                      <span className="composer-mic-menu__badge">
+                        {offline ? "离线" : p.availability === "wakeable" ? "可唤醒" : "在线"}
+                      </span>
+                    </button>
+                  );
+                })
               )}
             </div>
           ) : null}

@@ -1776,7 +1776,7 @@ html[data-theme="dark"] .cocoder-search-close:hover { background: rgba(255, 255,
 /* 激活态与 find widget toggle / <mark> 命中高亮同琥珀系 */
 .cocoder-search-opt--on,
 .cocoder-search-opt--on:hover {
-  background: color-mix(in srgb, var(--color-warning, #f59e0b) 22%, transparent);
+  background: rgba(0, 0, 0, 0.08);
   color: var(--color-text, #111111);
 }
 html[data-theme="dark"] .cocoder-search-inputrow {
@@ -1793,7 +1793,7 @@ html[data-theme="dark"] .cocoder-search-opt { color: var(--dt-text-dim, #969696)
 html[data-theme="dark"] .cocoder-search-opt:hover { background: rgba(255, 255, 255, 0.12); color: var(--color-text, #eeeeee); }
 html[data-theme="dark"] .cocoder-search-opt--on,
 html[data-theme="dark"] .cocoder-search-opt--on:hover {
-  background: color-mix(in srgb, var(--color-warning, #f59e0b) 30%, transparent);
+  background: rgba(255, 255, 255, 0.14);
   color: var(--color-text, #eeeeee);
 }
 
@@ -1815,7 +1815,7 @@ html[data-theme="dark"] .cocoder-search-opt--on:hover {
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
   margin: 0 10px 0 11px;
   max-height: 0;
   overflow: hidden;
@@ -1830,20 +1830,22 @@ html[data-theme="dark"] .cocoder-search-opt--on:hover {
   visibility: visible;
   transition: max-height 0.16s ease, opacity 0.16s ease;
 }
-.cocoder-search-filterfield { display: flex; flex-direction: column; gap: 2px; }
+.cocoder-search-filterfield { display: flex; flex-direction: column; gap: 3px; }
 .cocoder-search-filterlabel {
   font-size: 10.5px;
   color: var(--color-text-subtle, #737373);
 }
 .cocoder-search-filterinput {
-  height: 22px;
+  /* 无图标的独立输入框：24px 比 28px 搜索行低一档形成层级，12px 字上下各留 5px 呼吸；
+     9px 水平内距呼应搜索行的 padding-left */
+  height: 24px;
   min-height: 0; /* app.css 全局 input{min-height:36px} 优先于 height，必须显式归零 */
-  padding: 2px 8px;
+  padding: 0 9px;
   border: 1px solid var(--color-border, #e5e5e5);
-  border-radius: 5px;
+  border-radius: 6px;
   background: transparent;
   outline: none;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--color-text, #111111);
   transition: border-color 0.15s ease;
 }
@@ -1857,7 +1859,7 @@ html[data-theme="dark"] .cocoder-search-opt--on:hover {
 }
 html[data-theme="dark"] .cocoder-search-filterlabel { color: var(--dt-text-dim, #969696); }
 html[data-theme="dark"] .cocoder-search-filterinput {
-  background: rgba(255, 255, 255, 0.06);
+  background: transparent;
   border-color: rgba(255, 255, 255, 0.16);
   color: var(--color-text, #eeeeee);
 }

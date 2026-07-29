@@ -1923,6 +1923,24 @@ html[data-theme="dark"] .composer-dictation-error {
   background: var(--dt-raised);
 }
 
+/* 手机语音输入 chip：同为 --color-bg-card fallback #fff 的浮层，暗色改抬升面 + 暗边 */
+html[data-theme="dark"] .composer-remote-mic-chip {
+  background: var(--dt-raised);
+  border-color: var(--dt-border);
+}
+
+html[data-theme="dark"] .composer-remote-mic-chip.is-active {
+  border-color: color-mix(in srgb, #dc2626 45%, transparent);
+}
+
+html[data-theme="dark"] .composer-mic-menu__divider {
+  background: var(--dt-border);
+}
+
+html[data-theme="dark"] .composer-mic-menu__badge {
+  color: var(--dt-text-dim);
+}
+
 /* skill 斜杠菜单：暗色下抬升面 + 暗边，正文/描述走暗色文本变量（--color-bg-card 等暗色未定义，直接给值） */
 html[data-theme="dark"] .slash-skill-menu {
   background: var(--dt-raised);
