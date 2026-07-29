@@ -15,6 +15,14 @@
     --conv-sidebar-indent-guide: rgba(0, 0, 0, 0.08);
 }
 
+/* 暗色覆盖：主题属性挂在 <html>（即 :root）本身，故直接选中该元素、不能加后代组合符
+   —— `html[data-theme="dark"] :root` 会去找 dark 下的「后代 :root」，而 :root 只匹配 <html>、
+   永不作自己的后代 → 选择器命中为空，暗色不生效。对齐全库 `html[data-theme="dark"] .x` 写法。
+   特指性 (0,1,1) 亦高于上面的 :root (0,1,0)，同元素覆盖成立，变量再继承到用它的子节点。 */
+html[data-theme="dark"] {
+    --conv-sidebar-indent-guide: rgba(255, 255, 255, 0.08);
+}
+
 /* 性能/同步关键：width 不加任何 transition——开/关两个方向都瞬时切换（一次平移、无逐帧 layout），
    面板里按抽屉宽派生的 JS 布局值（convSidebarOpenWidthPx）与位移永远同拍，无错拍双跳。
    开侧滑入动画由 .conv-sidebar-inner 的 transform 完成（GPU 合成层）：占位先瞬时出现，
@@ -83,6 +91,10 @@
 .conv-sidebar-search:hover {
     border-color: var(--color-border-strong);
 }
+/* 聚焦：仅把描边加重一档（--color-border → --color-border-strong），不加 box-shadow 光环。
+   此前的 `box-shadow: 0 0 0 1.5px` 会在胶囊外描一圈灰环，被误认作「浏览器默认蓝色 outline」——
+   实为本容器的 focus-within 阴影（无头 Electron 复现证：input 自身 outline 计算值恒为 none、
+   唯一可见环即此阴影，色为 #d4d4d4）。去掉后聚焦态=稍重描边，克制如 macOS 侧栏搜索框。 */
 .conv-sidebar-search:focus-within {
     border-color: var(--color-border-strong);
 }
@@ -110,6 +122,16 @@
     font-size: 13px;
     color: var(--color-text);
     outline: none;
+    box-shadow: none;
+    -webkit-tap-highlight-color: transparent;
+}
+/* 输入框自身聚焦零视觉指示：outline + box-shadow 全 none，含键盘 :focus-visible 与程序化 :focus
+   （「Esc 打开侧栏→自动聚焦」路径会命中 Chromium 的 focus-visible 启发式）。作者 outline:none
+   恒压过 UA 聚焦框；聚焦提示完全交给外层胶囊的 focus-within 描边。 */
+.conv-sidebar-search-input:focus,
+.conv-sidebar-search-input:focus-visible {
+    outline: none;
+    box-shadow: none;
 }
 .conv-sidebar-search-input::placeholder {
     color: var(--color-text-subtle);
@@ -207,6 +229,16 @@
     height: 30px;
 }
 
+/* actions 遮罩收尾色注册为「可过渡的 <color>」自定义属性：未注册时自定义属性变更是瞬时的
+   （不参与 transition），会与行底 0.12s 的 background 过渡错拍——遮罩色已跳到目标、行底还在渐变途中，
+   于按钮后留一圈临时描边。注册后即可与 background 同步插值。inherits:true → 设在行上、由内部
+   .conv-sidebar-item-actions 的渐变继承消费；initial-value 仅兜底（每行都会显式赋值）。 */
+@property --conv-item-actions-fade {
+    syntax: '<color>';
+    inherits: true;
+    initial-value: transparent;
+}
+
 /* 对话条目：外层 .conv-sidebar-item 负责打开/选中/hover 的灰阶视觉，
    内层 .conv-sidebar-item-main 是可点击主体，右侧 actions 绝对定位、hover 才浮现。
    灰阶逻辑（对齐旧版历史抽屉）：未打开=白底，已打开非当前=浅灰，已打开且当前=更深一点的灰，无任何装饰。 */
@@ -217,7 +249,10 @@
     align-items: center;
     border-radius: 8px;
     background: transparent;
-    transition: background 0.12s ease;
+    /* actions 遮罩渐变的收尾色（缺省 = hover 底 bg-muted），与 background 同 0.12s ease 同步过渡：
+       二者由同一 :hover/.is-* 状态切换同时触发、同曲线同时长，故行底与遮罩色永远同拍、无临时描边。 */
+    --conv-item-actions-fade: var(--color-bg-muted);
+    transition: background 0.12s ease, --conv-item-actions-fade 0.12s ease;
 }
 .conv-sidebar-item:hover {
     background: var(--color-bg-muted);
@@ -301,11 +336,23 @@
     align-items: center;
     gap: 2px;
     padding-left: 16px;
-    /* 用渐变把过长标题遮在按钮下，避免文字穿透 */
-    background: linear-gradient(to right, transparent, var(--color-bg-muted) 42%);
+    /* 用渐变把过长标题遮在按钮下，避免文字穿透。收尾色 --conv-item-actions-fade 跟随所在行的当前底色
+       （行底均不透明，见下方各状态覆写），缺省取 hover 底 --color-bg-muted，使淡出收尾与行底严丝合缝。 */
+    background: linear-gradient(to right, transparent, var(--conv-item-actions-fade, var(--color-bg-muted)) 42%);
     opacity: 0;
     pointer-events: none;
     transition: opacity 0.12s ease;
+}
+/* 遮罩渐变收尾色 = 行当前底色（对照上方 is-opened/is-active 各 background）：
+   默认 / opened 非 hover = --color-bg-muted（走缺省）；opened:hover 与 active = --color-border；
+   active:hover = --color-border-strong。自定义属性设在行上、由内部 actions span 继承。
+   is-active(1 类) 与 is-active:hover(1 类+1 伪类) 特指性递增，hover 覆写自然压过静态态。 */
+.conv-sidebar-item.is-opened:hover,
+.conv-sidebar-item.is-active {
+    --conv-item-actions-fade: var(--color-border);
+}
+.conv-sidebar-item.is-active:hover {
+    --conv-item-actions-fade: var(--color-border-strong);
 }
 .conv-sidebar-item:hover .conv-sidebar-item-actions,
 .conv-sidebar-item:focus-within .conv-sidebar-item-actions {
