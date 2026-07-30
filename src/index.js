@@ -16,6 +16,8 @@ import WelcomeDialog from "./components/WelcomeDialog.jsx";
 import EncryptionReloginOverlay from "./components/EncryptionReloginOverlay.jsx";
 import SettingsTab from "./components/SettingsTab.jsx";
 import ChatTab from "./components/ChatTab.jsx";
+import { RemoteMicProvider } from "./lib/remoteMicStore.jsx";
+import BeaconReporter from "./lib/BeaconReporter.jsx";
 import { runInboxStreamLoop } from "./lib/streamInbox.js";
 import "./app.css";
 import "./flops-chat-ui/chat-ui.css";
@@ -1119,7 +1121,8 @@ function App() {
       } else if (ev.type === "remote_dictation") {
         // 跨设备语音输入（手机麦克风）：user 级广播，同账号可能多台 Desktop 都收到，
         // 只处理目标是本机的事件（forward_device_id = 发邀请时上报的 desktop_device_id =
-        // session.device_id）。命中后派发 DOM 事件，由发起邀请的那个 composer pill 消费。
+        // session.device_id）。命中后派发 DOM 事件，由全局 RemoteMic store 单例消费，
+        // 灰字路由到当前活跃对话窗的 composer（不再绑定发起邀请的那个对话）。
         const target = String(ev.forward_device_id || "").trim();
         const self = String(session?.device_id || "").trim();
         if (target && self && target === self) {
@@ -2343,6 +2346,8 @@ function App() {
   }
 
   return (
+    <RemoteMicProvider session={session}>
+    <BeaconReporter session={session} />
     <div className="app-page">
       <div className="app-shell">
         {showWindowsCaptionDrag ? (
@@ -2748,6 +2753,7 @@ function App() {
       />
       <EncryptionReloginOverlay session={session} onLogout={handleLogout} />
     </div>
+    </RemoteMicProvider>
   );
 }
 
