@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
-import { Check, ChevronRight, FilePlus, Folder, FolderPlus, Pencil, Trash2, X } from "lucide-react";
+import { Check, ChevronRight, FilePlus, Folder, FolderPlus, Pencil, Search, Trash2, X } from "lucide-react";
 import {
   FlowDocTreeFileText,
   FlowDocTreeFileWithChildren,
@@ -145,13 +145,15 @@ function FlowDocTreeRows({
   onPickDocument,
   rowApi,
   revealHighlightId,
+  visibleIds,
 }) {
   const children = useMemo(
     () => {
       const parentNode = tree.find((n) => String(n.id) === String(parentId));
-      return sortSiblings(tree.filter((n) => n.parentId == parentId), parentNode);
+      const all = sortSiblings(tree.filter((n) => n.parentId == parentId), parentNode);
+      return visibleIds ? all.filter((n) => visibleIds.has(String(n.id))) : all;
     },
-    [tree, parentId],
+    [tree, parentId, visibleIds],
   );
 
   const editable = !!rowApi?.enabled;
@@ -282,6 +284,7 @@ function FlowDocTreeRows({
                 onPickDocument={onPickDocument}
                 rowApi={rowApi}
                 revealHighlightId={revealHighlightId}
+                visibleIds={visibleIds}
               />
             ) : null}
           </React.Fragment>
@@ -344,6 +347,7 @@ export default function CowriterFlowDocTreeSidebar({
   const [expanded, setExpanded] = useState(
     () => new Set((readCachedTree(cacheKey)?.expanded || []).map(String)),
   );
+  const [query, setQuery] = useState("");
   const treeListRef = useRef(null);
   // 供 load 判断「当前是否已有可显示的数据」而不进 deps（避免每次 flat 变都重建 load）
   const flatRef = useRef(flat);
@@ -398,6 +402,46 @@ export default function CowriterFlowDocTreeSidebar({
   }, [openDocIds]);
 
   const openDocIdsFingerprint = useMemo(() => [...normalizedOpenDocIds].sort().join("\u001e"), [normalizedOpenDocIds]);
+
+  /** 搜索：实时按节点名称过滤树；命中后保留祖先路径并自动展开（仅 dialog 选择器模式渲染搜索框）。 */
+  const filterSets = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q || !flat.length) return null;
+    const byId = new Map();
+    for (const n of flat) if (n?.id != null) byId.set(String(n.id), n);
+    const matched = new Set();
+    for (const n of flat) {
+      const name = itemLabel(n).toLowerCase();
+      if (name && name.includes(q)) matched.add(String(n.id));
+    }
+    const visible = new Set(matched);
+    for (const mid of matched) {
+      let cur = byId.get(mid);
+      while (cur && cur.parentId != null) {
+        const pid = String(cur.parentId);
+        if (visible.has(pid)) break;
+        visible.add(pid);
+        cur = byId.get(pid);
+      }
+    }
+    if (rootId != null) visible.add(String(rootId));
+    return { matched, visible };
+  }, [query, flat, rootId]);
+
+  useEffect(() => {
+    if (!filterSets) return;
+    setExpanded((prev) => {
+      const next = new Set([...prev].map((x) => String(x)));
+      for (const id of filterSets.visible) next.add(id);
+      return next;
+    });
+  }, [filterSets]);
+
+  /** 关闭时复位搜索词，避免下次打开残留上次的过滤 */
+  useEffect(() => {
+    if (open) return;
+    setQuery("");
+  }, [open]);
 
   /** 侧边栏打开时：初次加载；已打开标签集合变化时重新拉树，否则 flat 可能不含新文档节点，路径 · 会不准 */
   useEffect(() => {
@@ -811,7 +855,7 @@ export default function CowriterFlowDocTreeSidebar({
       <div
         id={resolvedPanelId}
         className={`cowriter-flowdoc-tree-panel${open ? " cowriter-flowdoc-tree-panel--open" : ""}${
-          isDialog ? " cowriter-flowdoc-tree-panel--dialog" : ""
+          isDialog ? " cowriter-flowdoc-tree-panel--dialog cowriter-flowdoc-tree-panel--search" : ""
         }`}
         role="dialog"
         aria-modal={isDialog ? "true" : "false"}
@@ -838,24 +882,59 @@ export default function CowriterFlowDocTreeSidebar({
           className="cowriter-flowdoc-tree-panel-body"
           onContextMenu={editable ? openRootContextMenu : undefined}
         >
+          {isDialog ? (
+            <div className="cowriter-flowdoc-tree-search-sticky">
+              <div className="cowriter-flowdoc-tree-search">
+                <Search
+                  className="cowriter-flowdoc-tree-search-icon"
+                  size={14}
+                  strokeWidth={2}
+                  aria-hidden
+                />
+                <input
+                  type="text"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="搜索文档"
+                  aria-label="搜索文档"
+                />
+                {query ? (
+                  <button
+                    type="button"
+                    className="cowriter-flowdoc-tree-search-clear"
+                    onClick={() => setQuery("")}
+                    aria-label="清空搜索"
+                    title="清空"
+                  >
+                    <X size={12} strokeWidth={2} aria-hidden />
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
           {rootId && flat.length ? (
             // 有数据（缓存或已加载）就显示，后台刷新时不闪空态
-            <div className="cowriter-flowdoc-tree-list" ref={treeListRef}>
-              <FlowDocTreeRows
-                tree={flat}
-                parentId={rootId}
-                depth={0}
-                expanded={expanded}
-                toggle={toggle}
-                activeDocId={activeDocId}
-                openDocIdSet={openDocIdSet}
-                subtreeContainsOpenDoc={subtreeContainsOpenDoc}
-                onOpenDocument={onOpenDocument}
-                onPickDocument={onPickDocument}
-                rowApi={rowApi}
-                revealHighlightId={revealFlashId}
-              />
-            </div>
+            filterSets && filterSets.matched.size === 0 ? (
+              <p className="cowriter-flowdoc-tree-hint">无匹配文档</p>
+            ) : (
+              <div className="cowriter-flowdoc-tree-list" ref={treeListRef}>
+                <FlowDocTreeRows
+                  tree={flat}
+                  parentId={rootId}
+                  depth={0}
+                  expanded={expanded}
+                  toggle={toggle}
+                  activeDocId={activeDocId}
+                  openDocIdSet={openDocIdSet}
+                  subtreeContainsOpenDoc={subtreeContainsOpenDoc}
+                  onOpenDocument={onOpenDocument}
+                  onPickDocument={onPickDocument}
+                  rowApi={rowApi}
+                  revealHighlightId={revealFlashId}
+                  visibleIds={filterSets?.visible || null}
+                />
+              </div>
+            )
           ) : loading ? (
             <p className="cowriter-flowdoc-tree-hint">加载中…</p>
           ) : error ? (
