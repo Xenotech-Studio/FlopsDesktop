@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState, useCallback } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo } from "react";
 import { createPortal } from "react-dom";
 import { X, XCircle, ChevronRight, ChevronLeft, Copy, FolderOpen, Crosshair, Check, SquareTerminal, Plus, GitBranch } from "lucide-react";
 import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
@@ -7,7 +7,7 @@ import CocoderFileTree from "./CocoderFileTree.jsx";
 import CocoderFileView from "./CocoderFileView.jsx";
 import CocoderGitView from "./CocoderGitView.jsx";
 import CocoderTerminal from "./CocoderTerminal.jsx";
-import { cocoderListDir, cocoderProbeStat } from "../lib/cocoderFs.js";
+import { cocoderListDir, cocoderProbeStat, pathBasename } from "../lib/cocoderFs.js";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { CocoderFileIcon } from "../lib/cocoderFileIcon.js";
 import "../cocoder-desktop.css";
@@ -23,7 +23,7 @@ const COCODER_TAB_DRAG_MIME = "application/x-cocoder-tab";
  *  isPreview（VS Code 风格预览 tab，仅文件）：标签斜体；双击标题转常驻（onPromote）。
  *  isDragSource：本 tab 是拖拽重排的源，半透明提示"正在移动"。
  *  插入位指示线不在 tab 上画（见 track 里的 .cocoder-drag-drop-indicator）。 */
-function CocoderFileTab({ file, isActive, isPreview, isDragSource, onSelect, onPromote, onClose, onContextMenu, onDragStart, onDragEnd }) {
+function CocoderFileTab({ file, isActive, isPreview, isDragSource, disambiguation = null, onSelect, onPromote, onClose, onContextMenu, onDragStart, onDragEnd }) {
   const isGit = file.kind === "git";
   const handleContextMenu = useCallback(
     (e) => {
@@ -71,6 +71,12 @@ function CocoderFileTab({ file, isActive, isPreview, isDragSource, onSelect, onP
         >
           {file.name}
         </span>
+        {/* 同名 tab 歧义消除后缀（更淡）：宽度不够时先省略后缀、再省略文件名（见 CSS flex-shrink）。 */}
+        {disambiguation ? (
+          <span className="cocoder-file-tab-disambig" title={disambiguation}>
+            {disambiguation}
+          </span>
+        ) : null}
       </button>
       <button
         type="button"
@@ -486,6 +492,43 @@ export default function CocoderPane({
     );
   }, []);
 
+  /** 同名 tab 歧义消除后缀：openFiles 里 basename(name) 出现多次的 tab（文件/git 不分），
+   *  追加「设备名 / 根目录basename」。设备名取 deviceLabels[deviceId]，根目录取
+   *  deviceWorkspaceRoots[deviceId] 的 basename（缺则空串）。唯一名字不加。key → 后缀字符串。 */
+  const disambiguationByKey = useMemo(() => {
+    const nameCounts = new Map();
+    for (const f of openFiles) nameCounts.set(f.name, (nameCounts.get(f.name) || 0) + 1);
+    const out = {};
+    for (const f of openFiles) {
+      if ((nameCounts.get(f.name) || 0) <= 1) continue;
+      const device = deviceLabels[f.deviceId] || "";
+      const rootBase = pathBasename(deviceWorkspaceRoots[f.deviceId] || "") || "";
+      const suffix = [device, rootBase].filter(Boolean).join(" / ");
+      if (suffix) out[f.key] = suffix;
+    }
+    return out;
+  }, [openFiles, deviceLabels, deviceWorkspaceRoots]);
+  // 后缀集合的稳定序列化（按 openFiles 顺序拼各 tab 后缀）：deviceWorkspaceRoots/deviceLabels 惰性
+  // 解析后，同名 tab 的后缀会「不改 openFilesKey 地」出现/变长（见上方 workspaceRoot 解析 effect），
+  // 截断态随之翻转 —— 用它当依赖，让截断 sync 也在后缀内容变时重跑。
+  const disambigKey = openFiles.map((f) => disambiguationByKey[f.key] || "").join("\0");
+
+  // 文件名被 ellipsis 截断时，收窄 label↔disambig 的缝（5px→2px，见 cocoder-desktop.css）。
+  // 纯 CSS 测不出截断（label 自然宽随文件名浮动、@container 阈值不准），量 scrollWidth>clientWidth
+  // 后在 label 上打 data-label-truncated（data-* 属性 React 不接管、re-render 不清）。
+  // Cocoder tab 定宽 140px（cocoder-desktop.css:665 覆盖 flex:0 0 auto）——截断不随容器宽变，
+  // 只随「内容」变：文件名长度 + 后缀在/长短。下方 useLayoutEffect 的 scheduleSync 已覆盖 track
+  // 尺寸变 / tab 增删；但后缀内容变（同名 tab 的 device/root 惰性解析）不改 openFilesKey，仅靠
+  // MutationObserver 的 rAF 对个别 label 时序不稳 → 部分同名 tab 收不到缩缝，故另有一条
+  // disambigKey/previewFileKey 触发的 layout effect 显式补测（见下）。
+  const syncTabLabelTruncation = useCallback(() => {
+    const el = tabsScrollRef.current;
+    if (!el) return;
+    el.querySelectorAll(".cowriter-doc-tab-segment-label").forEach((label) => {
+      label.toggleAttribute("data-label-truncated", label.scrollWidth > label.clientWidth + 1);
+    });
+  }, []);
+
   useLayoutEffect(() => {
     const scrollEl = tabsScrollRef.current;
     const trackEl = tabsTrackRef.current;
@@ -496,6 +539,7 @@ export default function CocoderPane({
       raf = requestAnimationFrame(() => {
         syncTabsScrollOverflow();
         syncTabsHiddenCounts();
+        syncTabLabelTruncation();
       });
     };
     scheduleSync();
@@ -512,7 +556,15 @@ export default function CocoderPane({
       ro.disconnect();
       mo?.disconnect();
     };
-  }, [openFilesKey, activeFileKey, syncTabsScrollOverflow, syncTabsHiddenCounts, tabsScrollOverflowing]);
+  }, [openFilesKey, activeFileKey, syncTabsScrollOverflow, syncTabsHiddenCounts, syncTabLabelTruncation, tabsScrollOverflowing]);
+
+  // 同名后缀惰性解析 / preview 斜体⇄正体都改 label 内容宽，但都不改 openFilesKey，也都不是 track
+  // 尺寸变 / 子树结构或字符变（preview 走 inline font-style 属性，MO 未观测 attributes）——上面的
+  // observer 链会漏测。在 disambigKey / previewFileKey 变时显式重测截断（layout effect：DOM 已提交、
+  // 绘制前同步量，无闪烁；toggleAttribute 幂等，与 scheduleSync 的那次重复也无副作用）。
+  useLayoutEffect(() => {
+    syncTabLabelTruncation();
+  }, [disambigKey, previewFileKey, syncTabLabelTruncation]);
 
   // 滚动时实时更新两端隐藏 tab 计数（rAF 合并；ResizeObserver/MutationObserver 路径已覆盖非滚动变化）
   useEffect(() => {
@@ -697,6 +749,7 @@ export default function CocoderPane({
           isActive={f.key === activeFileKey}
           isPreview={f.key === previewFileKey}
           isDragSource={f.key === dragTabKey}
+          disambiguation={disambiguationByKey[f.key] || null}
           onSelect={onSelectFile}
           onPromote={onPromoteFile}
           onClose={onCloseFile}

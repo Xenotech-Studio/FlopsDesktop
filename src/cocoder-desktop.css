@@ -666,6 +666,13 @@ html[data-theme="dark"] .cocoder-tree-drop-error {
 .left-pane-cocoder .cowriter-doc-tabs-scroll--overflowing .cowriter-doc-tab-segment { width: 140px; }
 
 /* ── 文件 tab 图标：主按钮改 flex 行，图标 + 文件名（图标不缩、文件名省略）。仅作用于 cocoder 文件 tab ── */
+/* Cocoder tab 禁用 active 态 overflow:visible —— 基类用它释放 box-shadow 晕影，
+   但会导致外层突破 flex 分配宽度，间接撑宽 -main，overflow:hidden 裁剪边界漂移失效。
+   box-shadow 在窄胶囊 tab 里本就不明显，牺牲它换来内容不戳出。 */
+.cocoder-file-tab.cowriter-doc-tab-segment--active {
+  overflow: hidden;
+}
+
 .cocoder-file-tab .cowriter-doc-tab-segment-main {
   display: flex;
   align-items: center;
@@ -673,6 +680,8 @@ html[data-theme="dark"] .cocoder-tree-drop-error {
   gap: 5px;
   padding-left: 8px;
   line-height: 1;
+  overflow: hidden; /* 防止 disambig 后缀撑出 tab 边界 */
+  contain: paint;   /* 强裁剪边界：父链 overflow:visible 也穿透不了 */
   /* 字重统一走 cowriter 基类 600：tabs-scroll 是 fit-content、tab 是 flex:1 1 0，
      激活/非激活字重不同会让内容宽随切换变化、整排 tab 抖动。激活态改用颜色区分。 */
 }
@@ -681,8 +690,42 @@ html[data-theme="dark"] .cocoder-tree-drop-error {
 .cocoder-file-tab:not(.cowriter-doc-tab-segment--active) .cowriter-doc-tab-segment-main {
   color: #8c8c8c;
 }
-.cocoder-file-tab .cowriter-doc-tab-segment-label { min-width: 0; margin-top: -0.5px; }
+/* 文件名 label：min-width:0 解锁 flex 收缩；flex-shrink=2 是「后缀触地板后」的溢出承接方——
+   后缀撞 min-width 冻结后，flexbox 下一 pass 把剩余收缩量甩到文件名（唯一仍可缩的项）。
+   值取 2 而非更大：后缀 shrink=10000 仍绝对压过，收缩顺序（后缀先缩、文件名后缩）不变。
+   基类已给 overflow/ellipsis/nowrap；这里显式写 flex-shrink 防基类日后改动悄悄改比值。 */
+.cocoder-file-tab .cowriter-doc-tab-segment-label { flex-shrink: 2; min-width: 0; margin-top: -0.5px; }
 .cocoder-file-tab-icon { flex-shrink: 0; opacity: 0.55; margin-top: -0.5px; }
+
+/* 同名文件 tab 歧义消除后缀：文件名后追加更淡的「设备名 / 根目录名」。字号继承主文字；
+   flex-shrink 远大于文件名（label 默认 1）→ tab 宽度不够时后缀先收缩省略、文件名后收缩。 */
+.cocoder-file-tab-disambig {
+  /* flex-shrink=10000 远大于 label(=2)：flex 收缩量按 shrink×base-size 分摊，
+     后缀(≈30 字符)权重 10000×30 : 文件名(≈6 字符)权重 2×6 ≈ 25000:1 —— 溢出量几乎全落在
+     后缀，后缀先省略。
+     min-width:2ch 给后缀留 ~1 字符 + 省略号 的地板：撞地板后 flexbox 冻结后缀、下一 pass 把剩余
+     收缩量重分配给文件名（label shrink>0）。这样再窄的 tab 后缀也至少露一截、文件名优先占满余量。
+     （曾用 min-width:0，后缀会被 shrink:10000 压成 0×12 完全消失——歧义消除失效。）
+     必须同时给 white-space:nowrap + overflow:hidden —— 否则后缀默认 min-width:auto 会以 min-content
+     触底并换行，把溢出量全甩给文件名，导致「文件名缩没、后缀反而留一截」；显式 2ch 已覆盖 auto。
+     父级 .cowriter-doc-tab-segment-main 已带 min-width:0（基类），收缩才能传导到这层。
+     不要用 max-width 兜底：它既会在长文件名时把后缀锚在 30% 抢占文件名，又会在内容本可放下时
+     无谓省略后缀。 */
+  flex: 0 10000 auto;
+  min-width: 2ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text-subtle, #737373);
+  margin-top: -0.5px;
+}
+/* 文件名被 ellipsis 截断时，只收窄 label↔disambig 这一道缝：ellipsis「…」本身已提供视觉分隔，
+   再留 5px 显松。截断态由 JS 量出后在 label 打 data-label-truncated（见 CocoderPane
+   syncTabLabelTruncation）。用相邻兄弟负 margin 抵掉 3px 容器 gap（5-3=2px），不动 gap 本身——
+   gap 是容器级、直接改会连带压 icon↔label；负 margin 精准只压这一处。 */
+.cocoder-file-tab .cowriter-doc-tab-segment-label[data-label-truncated] + .cocoder-file-tab-disambig {
+  margin-left: -3px;
+}
 
 /* ── tab 拖拽重排反馈 ──
    源 tab 半透明提示"正在移动"（drag ghost 在 dragstart 时已截图，不受影响）。
