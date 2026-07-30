@@ -192,7 +192,11 @@ export function RemoteMicProvider({ session, children }) {
       let d = null;
       try {
         const r = await postRemoteMic("/api/remote_mic/invite", {
-          phone_token_hash: phone.token_hash,
+          // 新选择键：beacon device_id（Android 走这条；后端有 device_id 即优先新路径，
+          // 由目标设备 beacon 在线态选 SSE / APNs 通道）。同时带 phone_token_hash 兜旧 iOS
+          // token 记录（无 device_id 时后端回退老路径）。二者皆空后端会 400。
+          device_id: String(phone?.device_id || ""),
+          phone_token_hash: String(phone?.token_hash || ""),
           desktop_name: desktopName || "Flops Desktop",
           desktop_device_id: String(sessionRef.current?.device_id || ""),
           conversation_id: String(conversationId || ""),

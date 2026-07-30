@@ -326,7 +326,10 @@ export default function DesktopChatComposerPill({
       }
       const d = await r.json();
       const list = Array.isArray(d) ? d : Array.isArray(d?.phones) ? d.phones : [];
-      setPhoneMics(list.filter((p) => p && p.token_hash));
+      // 选择键已切到 beacon device_id。Android 无 APNs token → token_hash 恒为空，旧的
+      // 「按 token_hash 过滤」会把整台 Android 漏掉。改为 device_id 或 token_hash 有其一即保留
+      // （token_hash 兜无 device_id 的旧 iOS token 记录）。
+      setPhoneMics(list.filter((p) => p && (p.device_id || p.token_hash)));
     } catch {
       setPhoneMics([]);
     } finally {
@@ -665,7 +668,7 @@ export default function DesktopChatComposerPill({
                   const offline = p.availability === "offline";
                   return (
                     <button
-                      key={p.token_hash}
+                      key={p.device_id || p.token_hash}
                       type="button"
                       role="menuitem"
                       disabled={offline}
