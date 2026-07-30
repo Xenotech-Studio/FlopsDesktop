@@ -165,6 +165,82 @@
   font-size: 12px;
 }
 
+/* ── 致命错误面板（非 Git 仓库 / core 渲染异常）：占满 core 作用域、居中卡片。
+      渲染在 .cocoder-git-scope 内、替代 core <App>，不冒泡成 webpack 全屏 overlay，
+      宿主 tab 栏 / 关闭按钮（本组件之外）保持可用。 ── */
+.cocoder-git-view__error {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px;
+  text-align: center;
+  color: var(--color-text, #111111);
+}
+
+.cocoder-git-view__error-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1;
+  color: #c62a2f;
+  border: 2px solid #e5484d;
+  margin-bottom: 4px;
+}
+
+.cocoder-git-view__error-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.cocoder-git-view__error-msg {
+  font-size: 12px;
+  line-height: 1.5;
+  max-width: 420px;
+  color: var(--color-text-muted, #525252);
+}
+
+.cocoder-git-view__error-path {
+  max-width: 420px;
+  font-size: 11px;
+  font-family: var(--gi-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  color: var(--color-text-subtle, #737373);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl; /* 长路径省略头部、保尾部（与头部条 __path 同做法） */
+  text-align: center;
+}
+
+.cocoder-git-view__error-hint {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--color-text-subtle, #737373);
+}
+
+.cocoder-git-view__error-retry {
+  margin-top: 10px;
+  padding: 5px 16px;
+  border: 1px solid var(--color-border-strong, #d4d4d4);
+  border-radius: 6px;
+  background: var(--color-bg, #ffffff);
+  color: var(--color-text, #111111);
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.cocoder-git-view__error-retry:hover {
+  background: var(--color-bg-muted, #f3f4f6);
+}
+
 /* ── core 样式作用域容器：占满剩余高度。
    变量映射已全部下沉进 core（--gi-* 直接取 Flops --color-*），此处不再翻译任何宿主色。 ── */
 .cocoder-git-scope {
@@ -172,7 +248,7 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
-  box-sizing: border-box; /* core 的 `*` 规则被限定为后代，容器自身补上 */
+  box-sizing: border-box;
   overflow: hidden;
 }
 
@@ -259,6 +335,31 @@ html[data-theme="dark"] .cocoder-git-view__modal-cancel {
   color: var(--dt-text-dim, #969696);
 }
 
+html[data-theme="dark"] .cocoder-git-view__error {
+  color: var(--dt-text, #ededed);
+}
+
+html[data-theme="dark"] .cocoder-git-view__error-icon {
+  color: #ff9592;
+  border-color: #e5484d;
+}
+
+html[data-theme="dark"] .cocoder-git-view__error-msg,
+html[data-theme="dark"] .cocoder-git-view__error-path,
+html[data-theme="dark"] .cocoder-git-view__error-hint {
+  color: var(--dt-text-dim, #969696);
+}
+
+html[data-theme="dark"] .cocoder-git-view__error-retry {
+  background: var(--dt-muted, #262626);
+  color: var(--dt-text, #ededed);
+  border-color: var(--dt-border, #3e3e3e);
+}
+
+html[data-theme="dark"] .cocoder-git-view__error-retry:hover {
+  background: var(--dt-hover, #303030);
+}
+
 /* 暗色唯一微调：core 的 --gi-fg-dim（次要文字/描述色）默认取全局 --color-text-subtle，
    但该 token 暗色下被压到 #686868，在 git 视图 #1e1e1e 底上对比度约 2.4:1、近乎不可见
    （见主题变量约定）。Desktop 控件惯例暗色改用 --dt-text-dim(#969696)，此处沿用；其余
@@ -281,6 +382,13 @@ html[data-theme="dark"] .cocoder-git-scope button:focus-visible {
   box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.10);
 }
 
+/* 暗色按钮 hover（见上方 B-hover 根因）：base --color-bg-muted 暗色=--dt-muted(#262626)，
+   叠白提亮拉开对比；同样排除走 accent 的 .btn-commit / .active 选中态。 */
+html[data-theme="dark"] .cocoder-git-scope button.btn:not(.btn-commit):hover,
+html[data-theme="dark"] .cocoder-git-scope button.diff-view-btn:not(.active):hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
 /* ══════════════════════════════════════════════════════════════════════════
    非颜色样式修正（Desktop 宿主特定，不碰 --gi-*/--color- 颜色映射）
    ─────────────────────────────────────────────────────────────────────────
@@ -292,9 +400,11 @@ html[data-theme="dark"] .cocoder-git-scope button:focus-visible {
      A) 表单控件被宿主全局 `input { min-height: 36px }`（app.css）穿透——那条规则是为
         聊天区 36px 输入框设的，落进紧凑的 git 作用域后把过滤框 / 提交摘要框 / 复选框
         全部拔高、行距发虚（category 2「表单控件」、category 3「间距」）。
-     B) `.btn` 系按钮沿用 --input-bg/--input-border 且是默认左对齐的行内流，观感更像
-        输入框；再叠加 core `.btn-sm` 的 2px 内距，按钮矮到约 20px。这里只调几何 / 排版
-        （居中、字重、舒适高度、圆角），颜色一律不动，让它「像按钮」（category 1）。
+     B) `.btn` 系按钮被宿主 app.css **全局未作用域** `.btn`（登录/主界面大药丸按钮，
+        app.css:3372）穿透——它把 core 未声明的 width:112px / font-weight:600 兜底灌进
+        git 作用域内每个按钮，按钮被钉成固定 112px 宽 + 粗体，观感「不像按钮」。这里按
+        .diff-view-btn 基准把几何 / 排版（宽度自适应、居中、字重、字号、圆角）显式抢回，
+        颜色一律不动（category 1）。详见下方 B) 规则块。
 
    审计结论：category 4「字体」——作用域基准字体走 --gi-font-family(apple-system)、与
    Desktop body 一致；唯一用裸 `monospace` 的 .commit-item-* 是已弃用的死样式（面板走
@@ -317,49 +427,261 @@ html[data-theme="dark"] .cocoder-git-scope button:focus-visible {
   min-height: 0;
 }
 
-/* B) 按钮体系：从「输入框感」拉回「按钮感」。
-      通用层——内容居中 + 按钮字重 + 不换行（文字按钮与图标按钮都受益）。
-      只加 core 未设的属性，不动其 padding/border/圆角/配色。 */
+/* B) 按钮体系：全部对齐 .diff-view-btn 的基准 —— 11px / 2px 10px / radius:4px。
+       bg/border 沿用 core 的 --input-*（与 .diff-view-btn 同源，明暗自动跟随）。
+
+   ⚠ 真正的「按钮不像按钮 / 太大 / 撑满」根因（无头 Electron 实测确认）：宿主 app.css 有个
+      **全局未作用域**的 `.btn`（登录/主界面共用的大药丸按钮，app.css:3372）——
+         width:112px; font-weight:600; border-radius:10px; font-size:14px;
+         padding:8px 12px; display:inline-flex;
+      它的选择器就是裸 `.btn`(0,1,0)，命中 git 作用域内每一个 .btn。core 的
+      `.cocoder-git-scope .btn`(0,2,0) 只赢下它**同时声明**的属性（font-size/padding/border/
+      radius）；core **未声明**的 width / font-weight 由宿主 `.btn` 兜底生效——于是所有按钮被
+      钉死在 **width:112px 固定宽 + 600 粗体**（实测每个 .btn 的 offsetWidth 恒为 112，即使本
+      文件的覆盖已生效）。故 button.btn(0,2,1) 必须把这两项显式抢回：width 交回内容自适应
+      (auto)、font-weight 归 400；display 用 inline-flex 对齐 .diff-view-btn 基准（按内容收缩、
+      在行内工具条里不撑满）。 */
 .cocoder-git-scope button.btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 4px;
+  width: auto; /* 抢回宿主 app.css `.btn { width: 112px }` 的固定宽 → 按内容自适应 */
+  font-size: 11px;
+  font-weight: 400;
   line-height: 1.4;
   white-space: nowrap;
-  font-weight: 500;
+  padding: 2px 10px;
+  border: 1px solid var(--gi-input-border, #d4d4d4);
+  border-radius: 4px;
+  min-height: 24px; /* 统一最小点击区域 */
 }
 
-/* 次要按钮（插件设置 / 在 Terminal 打开 / 弹窗取消·确认…都是 .btn.btn-sm）：core 把
-   内距压到 2px 8px、按钮仅 ~20px 高——给舒适高度与内距、圆角贴齐 Desktop。
-   `.btn.btn-commit` 走下面单独规则，不受此影响（各自 (0,3,1)，互不覆盖）。 */
-.cocoder-git-scope button.btn.btn-sm {
-  min-height: 26px;
-  padding: 4px 12px;
-  border-radius: 6px;
+/* 图标字形按钮（↻ 刷新等，.btn.btn-icon）：字号 11px + 收紧行高，保持方形。 */
+.cocoder-git-scope button.btn.btn-icon {
+  font-size: 11px;
+  line-height: 1;
+  padding-left: 8px;
+  padding-right: 8px;
 }
 
-/* 主操作按钮 Commit：略高、加粗以分主次（背景仍是 core 的 accent，未改色）。 */
+/* 主操作按钮 Commit：比基准按钮明显大一圈，靠 padding 撑高度。 */
 .cocoder-git-scope button.btn.btn-commit {
-  min-height: 30px;
   padding: 6px 18px;
-  border-radius: 6px;
   font-weight: 600;
 }
 
-/* 复制 SHA 的小主按钮：内容居中、圆角与其余按钮统一（2px→4px）。 */
+/* commit form 收紧「浪费的高度」分两处，且【不能在本文件治 form 本体尺寸】：
+   本文件 `.cocoder-git-scope .local-changes-commit-form` 与 core scoped 规则同特异性 (0,2,0)，
+   core 注入更晚必胜——无头实测确认 min-height/padding/gap/description flex 的 desktop 覆盖【全部
+   静默失效】，历史上在这写的收紧规则一行都没生效（这才是「多次加覆盖都无效」的真相）。
+   → form 本体（min-height 100→68 / padding 12→8 / gap 8→6）与默认高（FORM_H 140→112）已改到
+     core：panel.css `.local-changes-commit-form` + LocalChangesView.jsx。见
+     [[cocoder-git-desktop-override-loses-ties]]。
+
+   唯一 Desktop 侧独有、且能治的问题：Amend 复选框被宿主全局 `app.css: input { min-height: 36px }`
+   （本为文本输入设计）撑成 36px 高 → actions 行被顶到 42px，而 Commit 按钮才 ~29px，正是用户说的
+   「按钮很矮这一行很高」。复选框不需要那 36px；限定 scope 内 checkbox/radio 归零，让 actions 行高
+   由按钮 padding 决定。本规则 (0,3,1) 稳压全局 (0,0,1)，且 core 未对复选框设 min-height，无竞争。 */
+.cocoder-git-scope .commit-form-checkbox-label input[type="checkbox"],
+.cocoder-git-scope .commit-form-checkbox-label input[type="radio"] {
+  min-height: 0;
+  margin-top: 0;
+}
+
+/* 复制 SHA：与主体系一致。 */
 .cocoder-git-scope button.btn-copy {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  font-size: 11px;
   border-radius: 4px;
 }
 
-/* Diff 的 Unified/Split 切换：core 里约 18px 高、略难点中——居中并给可点高度。
-   保留 core 的分段配色与 .active 态。 */
+/* Diff 的 Unified/Split 切换：core 已经是 11px / 2px 10px / 4px（基准），只补居中。 */
 .cocoder-git-scope button.diff-view-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 24px;
+}
+
+/* B-hover) 按钮 hover 补齐：core 的 .btn:hover / .diff-view-btn:hover 都取 --list-hover
+      (=--gi-hover=--color-bg-muted)，可这两类按钮的**基础**背景 --input-bg 同样解析到
+      --color-bg-muted（app.css:29 #f3f4f6 / 暗色 --dt-muted）——base 与 hover 撞成同一个
+      --color-bg-muted，悬停零色差，观感「hover 完全没触发」。
+
+   ⚠ 根因不是变量未定义：--list-hover 在 core panel.css:73 有定义且带 fallback，只是它本是
+      为「透明底的列表行」（.tree-item / .commit-item / .graph-row 底透明，叠 muted 有对比）
+      设计的悬停色；按钮误用它、而按钮自带 muted 填充底，于是与基础色撞值。按 Cocoder 惯例
+      给一个与 muted 基础明显有别的中性叠色（叠黑变深）修复对比。
+
+   仅作用于 muted-底按钮（.btn / .diff-view-btn 非 active）；.btn-commit / .btn-copy 走 accent
+      基础色（--btn-bg #316dca）、其 hover（--btn-hover #3b7de0）与基础有色差、本就生效——用
+      :not() 排除，否则灰叠色会把 accent 按钮 hover 抹成灰=回归。 */
+.cocoder-git-scope button.btn:not(.btn-commit):hover,
+.cocoder-git-scope button.diff-view-btn:not(.active):hover {
+  background: rgba(0, 0, 0, 0.07);
+}
+
+/* C) commit 文本域：对齐按钮字号 11px。 */
+.cocoder-git-scope textarea {
+  font-size: 11px;
+}
+
+/* C2) 顶栏仓库路径标签兜底（core 数据白名单丢字段 → Desktop 侧绕行渲染）：
+      core 的 usePanelData.applyPanelData（hooks/usePanelData.js:54-69）按字段白名单重建 panel，
+      未列入的 repoName / repoTabLabel 被静默丢弃 —— TopBar 的 .top-bar-tabs .tab
+      （App.jsx:110 渲染 {panel.repoTabLabel || panel.repoName || ''}）textContent 因此恒为空，
+/* 仓库路径标签是纯信息展示，不应走按钮 active 蓝色（core .tab.active 本色 --accent）。
+   与设备名同走 --color-text-body（暗 #e0e0e0 不刺眼，亮 #262626 可读）。
+   同时消灭父容器 top-bar-tabs 的 gap:2px，设备名和路径像一串连贯的字。 */
+.cocoder-git-scope .top-bar-tabs .tab.active {
+  color: var(--color-text-body, #e0e0e0);
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+}
+
+/* 设备标放置 button 内，保持 inline-flex 让图标与文字基线对齐。 */
+.cocoder-git-scope .top-bar-tabs .tab.active .cocoder-git-device {
+  vertical-align: middle;
+}
+.cocoder-git-scope .top-bar-tabs {
+  gap: 0;
+}
+
+/* C3) 设备标识：core 新增 beforeRepoTab prop，外壳层在 TopBar 仓库路径标签（.tab）之前
+      注入自定义节点。Cocoder Desktop 用它显示「设备图标 + 设备名」——标明当前 git 视图
+      挂在哪台执行端（多设备场景下辨识）。渲染在 .top-bar-tabs 内、.tab 之前，右侧 6px 间距
+      与仓库路径标签分隔。lucide Monitor icon 已显式 size:11，flex 下加 shrink:0 防被压扁。 */
+.cocoder-git-scope .cocoder-git-device {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-right: 0;
+  /* 连续的设备名 → 路径，不留肉眼间距（父容器 gap:2px 已有自然字间距）。 */
+  font-size: 12px;
+  /* 与仓库路径标签同走 --color-text-body（暗色 #e0e0e0 不刺眼，亮色 #262626 可读）。 */
+  color: var(--color-text-body, #e0e0e0);
+}
+
+.cocoder-git-scope .cocoder-git-device svg {
+  flex-shrink: 0;
+}
+
+/* D) Git Graph 选中行糊掉左侧节点 / 连线修复：
+      graph 的分支线与节点是单个 svg.git-graph-svg（在 .graph-inner 的 flex 流内、静态定位、
+      靠左占满 graphWidth 列）；每行 .graph-row 则是绝对定位、铺满整行宽（left:0;right:0），
+      仅靠 inline paddingLeft 把文字内容推到 graph 列右侧。svg 是静态流内元素、行是绝对定位
+      （z-index:auto），故行恒盖在 svg 之上——于是 .graph-row.selected 的不透明 --list-active
+      底色（乃至 hover 的 --list-hover）连带把左侧 graph 列的连线 / 节点一并糊掉。
+
+   修复：把 svg 提到行背景之上（position:relative + z-index:1），连线 / 节点常驻可见；
+      pointer-events:none 让点击穿透回下方整行——整行选中 / 双击 checkout / 右键菜单本就全绑在
+      .graph-row 上，svg / nodes / edges 无任何事件，穿透零副作用。svg 无背景填充、每行文字又
+      恒在「该行最右列 + LABEL_GAP」之后起排（gitGraphLayout paddingLeft），故提层只会盖住行底
+      色、绝不压到文字。 */
+.cocoder-git-scope svg.git-graph-svg {
+  position: relative;
+  z-index: 1;
+  pointer-events: none;
+}
+
+/* E) Git Graph 未选中行文字提亮：core 的 .graph-msg / .graph-col 基础色走 --muted
+      （暗 #969696 / 明 #737373），正文密度的 commit 列表里过暗、可读性差。改取 Cocoder
+      正文色 --color-text-body（明 #262626 / 暗 #c6c6c6，全局 :root / [data-theme="dark"]
+      两套齐全，单引用即跨主题跟随）。
+
+   ⚠ 特异性（修正历史误算）：core 的 .graph-msg 经 scopedCss 加前缀后【也是】
+      `.cocoder-git-scope .graph-msg` = (0,2,0)——与旧版本文件同特异性。而 core 在渲染时才注入、
+      晚于本文件（见文件头），同特异性下 core 胜 → 旧规则被 --muted 盖掉、提亮从未生效（无头
+      Electron 实测 computed=#969696）。故必须【升一级】：加 .cocoder-git-view 祖先到 (0,3,0)。
+      卡位仍精确：
+      · (0,3,0) > core 基础 (0,2,0) → 未选中行提亮生效；
+      · (0,3,0) == core .graph-row-head / .graph-row-remote-only 的 (0,3,0) → core 后注入胜 →
+        HEAD 行(#eee) / 仅远端行(#5a5a5a) 保持不变（正是目标）；
+      · 选中行走 core (0,4,0) 与本文件 I 节 (0,5,0)，均高于本规则，另行接管。
+      不可用 !important——否则会连 HEAD/远端那两条非 !important 规则一并盖掉。 */
+.cocoder-git-view .cocoder-git-scope .graph-msg,
+.cocoder-git-view .cocoder-git-scope .graph-col {
+  color: var(--color-text-body, #262626);
+}
+
+/* F) Graph HEAD 节点（当前 commit 圆点）：core 硬编码 fill:#fff——亮色主题下白点落在近白
+      背景上=不可见。改跟随文字色：暗色近白(#ededed)、亮色纯黑(#111)，两主题都清晰。
+   ⚠ core .graph-node-circle.graph-node-head 经 scopedCss = (0,3,0)、.head.selected = (0,4,0)，
+      与本规则同/更高特异性且后注入 → 旧的同特异性覆盖必输（无头 Electron 实测 fill 仍 #fff）。
+      改用 !important 无条件夺回 fill；选择器仅命中 HEAD 节点，remote/普通节点(--muted/#5a5a5a)
+      不受影响。描边留给 core（#e8e8e8 细环，两主题皆不碍事），只夺 fill 这一致命项。 */
+.cocoder-git-scope .graph-node-circle.graph-node-head,
+.cocoder-git-scope .graph-node-circle.graph-node-head:hover,
+.cocoder-git-scope .graph-node-circle.graph-node-head.selected {
+  fill: var(--color-text, #111) !important;
+}
+
+/* F2) HEAD 行（当前 checkout 那行）文字：core 硬编码 #eee（近白），是按 VS Code 暗底调的——
+      亮色主题下 #eee 落在近白面板 / 浅灰选中底上=几乎不可见（无头 Electron 实测 computed
+      rgb(238)，选中底仅 rgb(226)）。改跟随文字色（暗 #ededed≈原样、亮 #111 夺回可读性），
+      加粗(core font-weight:800)不动、仍醒目。
+   ⚠ 要同时压过 core 的 .graph-row-head .graph-msg (0,3,0) 与 .graph-row.selected.graph-row-head
+      .graph-msg (0,5,0) 两条（后者更高），故用 !important 无条件夺回；选择器只命中 HEAD 行。 */
+.cocoder-git-scope .graph-row-head .graph-msg,
+.cocoder-git-scope .graph-row-head .graph-col {
+  color: var(--color-text, #111) !important;
+}
+
+/* ══ G+H) 选中 / 激活态「去蓝走灰」总纲 ══
+   选中【底色】已在 core 根治：panel.css 的 --gi-selection-bg 默认值由「掺 16% accent」改为
+   「掺 12% 前景色的中性灰」color-mix(--gi-fg 12%, --gi-bg)，一处生效——graph 行 / main-view-tab /
+   文件树 / 提交列表 / diff 切换器的底色（全都走 --list-active=--gi-selection-bg）随之全部转灰，
+   Desktop 侧不再需要覆写 --gi-selection-bg（已删除）。
+   （根因记录：blue 底并非「override 打不过 core」——无头 Chromium faithful cascade 实测证实
+     `.cocoder-git-scope { --gi-selection-bg: … !important }` 覆写本就生效、能正确穿透
+     --list-active 到行底色；蓝色唯一来源是 core:28 的 accent-mix 默认值（宿主从未定义
+     --color-bg-selected，故 fallback 恒生效）。既然是 core 自有默认值，就在 core 改默认值
+     ——根治、不再打补丁。）
+   下面只剩【指示线 / 描边 / 强调文字】仍由 Desktop 转灰：core 对这些硬编码 var(--accent)（蓝），
+   无独立 token 可改（--accent 同时供按钮 / 链接 / HEAD ref，不能整体转灰），故逐条 !important 转中性灰。 */
+
+/* G) graph 选中行左指示条：core `inset 2px 0 0 var(--accent)`(蓝) → 中性灰。 */
+.cocoder-git-scope .graph-row.selected {
+  box-shadow: inset 2px 0 0 var(--color-text-subtle, #737373) !important;
+}
+
+/* G) main-view-tab.active 左边条：core `border-left-color: var(--accent)`(蓝) → 中性灰
+      （底色已由总纲随 --gi-selection-bg 转灰）。 */
+.cocoder-git-scope .main-view-tab.active {
+  border-left-color: var(--color-text-subtle, #737373) !important;
+}
+
+/* H1) diff Unified/Split 切换器 active（diff.css）：其【基础】态底已是 --input-bg(=muted)，
+      若 active 随总纲取半透明灰会与基础撞得太近；故 active 底改用不透明 --color-border-strong
+      拉开对比、边用中性灰作指示。 */
+.cocoder-git-scope .diff-view-btn.active {
+  background: var(--color-border-strong, #b0b0b0) !important;
+  border-color: var(--color-text-subtle, #737373) !important;
+}
+
+/* H4) Commit 详情 Info / Changes 标签 active 下划线：core --accent(蓝) → 中性灰。 */
+.cocoder-git-scope .detail-tab.active {
+  border-bottom-color: var(--color-text-subtle, #737373) !important;
+}
+
+/* H5) 选中行内 ref 标签 / 远端徽标的蓝描边 → 灰；:not() 放行 graph-ref-head 保留其 HEAD 语义蓝框。 */
+.cocoder-git-scope .graph-row.selected .graph-ref-label:not(.graph-ref-head),
+.cocoder-git-scope .graph-row.selected .graph-ref-remote-icon:not(.graph-ref-head-icon),
+.cocoder-git-scope .graph-row.selected .graph-ref-remote-card {
+  border-color: var(--color-border-strong, #b0b0b0);
+}
+
+/* I) Graph 选中行文字：直接用 Flops --color-text（明 #111 / 暗 #ededed，与 core 的
+      --list-active-fg 同源，但本规则显式接管、不依赖那条变量链）。:not(.graph-row-head)
+      排除 HEAD 行、保留其 #eee 硬编码。
+   ⚠ 本规则 = (0,5,0)（.cocoder-git-scope + .graph-row + .selected + :not() 内 .graph-row-head
+      + .graph-msg），高于 core 的 .graph-row.selected .graph-msg (0,4,0) → 稳赢、不受注入顺序
+      影响（无头 Electron 实测 computed=#ededed，确认本节【已生效】——用户所见「选中行不对」的
+      真因是底色仍蓝，见上方 G+H 总纲，非本节文字色）。 */
+.cocoder-git-scope .graph-row.selected:not(.graph-row-head) .graph-msg,
+.cocoder-git-scope .graph-row.selected:not(.graph-row-head) .graph-col {
+  color: var(--color-text, #ededed);
 }

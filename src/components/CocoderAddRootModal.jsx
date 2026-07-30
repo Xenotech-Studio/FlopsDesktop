@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom";
 import { X, Folder, Loader2 } from "lucide-react";
 import { cocoderListDir, pathBasename, pathDirname, pathJoin } from "../lib/cocoderFs.js";
+import { useEscClaim } from "../lib/escClaimRegistry.js";
 
 /** 按优先级从 preferred（device_id 数组）里挑第一个「在线」命中；无命中回退首个在线设备、再回退首个设备。
  *  优先级由调用方给定（本机 > 会话默认 > 最近工具调用）；离线的偏好设备跳过。 */
@@ -57,6 +58,20 @@ export default function CocoderAddRootModal({ session, devices = [], preferredDe
   const [workspaceRootAbs, setWorkspaceRootAbs] = useState("");
   const timerRef = useRef(null);
   const abortRef = useRef(null);
+
+  // 弹窗打开期间认领 Esc：ChatTab 的「Esc 开侧边栏」在有认领时让路（见 escClaimRegistry）。
+  // 本组件只在 cocoderAddOpen 为真时挂载，故恒认领；卸载时释放（延迟一个宏任务，见注册表）。
+  useEscClaim(true);
+  // Esc 关闭弹窗自身。onClose 走 ref 镜像，避免父级（ChatConversationPanel）频繁重渲染时反复增删监听。
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key === "Escape") onCloseRef.current?.();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   // 设备列表/偏好异步到达时补默认选中：仅当尚未选中（deviceId 为空）才填，用户手动改选后不覆盖。
   useEffect(() => {
@@ -160,7 +175,7 @@ export default function CocoderAddRootModal({ session, devices = [], preferredDe
   // 「常驻非激活面板」泄漏由渲染处 isActive 门控（见 ChatConversationPanel）。
   return createPortal(
     <div className="cocoder-add-backdrop" onClick={onClose}>
-      <div className="cocoder-add-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="添加文件夹">
+      <div className="cocoder-add-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="添加文件夹">
         <div className="cocoder-add-header">
           <span className="cocoder-add-title">添加文件夹到工作区</span>
           <button type="button" className="cocoder-add-close" onClick={onClose} aria-label="关闭"><X size={16} aria-hidden /></button>

@@ -828,15 +828,18 @@ export default function CocoderPane({
 
       {/* Git Graph 视图：作为「当前激活 tab」的内容盖住 body（叠层，起点在 tab 栏下方，见 css top 偏移），
           tab 栏保持可见可切换。大卡片 position:relative + overflow:hidden，圆角天然裁剪。
-          key 绑 (deviceId,path)：切到另一个 git tab（不同仓库）时整体重挂、重置子模块导航栈。 */}
+          key 绑 (deviceId,path)：切到另一个 git tab（不同仓库/子模块）时整体重挂。
+          双击子模块经 onOpenSubmoduleRepo→openCocoderGitGraph 另开一条 git tab（不在本 tab 内导航）。 */}
       {gitView && gitView.deviceId && gitView.path ? (
         <CocoderGitView
           key={`${gitView.deviceId}:${gitView.path}`}
           session={session}
           deviceId={gitView.deviceId}
+          deviceName={deviceLabels[gitView.deviceId] || gitView.deviceId}
           rootPath={gitView.path}
           onOpenFileAtLine={onOpenFileAtLine}
           onOpenTerminal={onOpenTerminal}
+          onOpenSubmoduleRepo={onOpenGitGraph}
         />
       ) : null}
 

@@ -39,6 +39,11 @@ const PREF_PULL = "cocoderGit.pullDefaults";
 const PREF_PUSH_FORCE = "cocoderGit.pushForce";
 const PREF_RESET_MODE = "cocoderGit.graphResetMode";
 
+/** 「不是 Git 仓库」判定：git 的 fatal 文案，中英文两种（执行端的 git 可能被本地化）。
+ *  英文："fatal: not a git repository (or any of the parent directories): .git"
+ *  中文："fatal: 不是一个 git 仓库（或者任何父目录）：.git" —— 宽松匹配「不是…git…仓库/版本库」。 */
+const NOT_A_REPO_RE = /not a git repository|不是(?:一个)?\s*git\s*(?:仓库|版本库)/i;
+
 const readPref = (key, fallback) => {
   try {
     const v = window.localSettings?.get(key, fallback);
@@ -132,12 +137,51 @@ export function createCocoderGitProvider(opts) {
     pickResetMode: typeof opts.pickResetMode === "function" ? opts.pickResetMode : null,
     root: null, // rev-parse --show-toplevel 解析结果（缓存）
     rootPromise: null,
+    fatal: null, // 「不是 Git 仓库」等致命错误的消息（一经判定即幂等，且已 onFatal 上报）
     submodulePaths: null, // Set<string>：最近一次 panel/submodule status 的子模块路径（discardFile 判定用）
     lastRemotes: [], // createTag push 用（reference 语义：remotes[0] || 'origin'）
     q: Promise.resolve(), // batch 串行队列：避免并发 exec 互相挤执行端
   };
 
   const notify = (msg, level = "error") => ctx.notify(String(msg || ""), level);
+
+  // 致命错误上报（当前唯一来源：目标目录不是 Git 仓库）。幂等——宿主据此渲染友好错误面板
+  // 并卸载 core <App>，此后不再有命令下发。onFatal 由 CocoderGitView 注入。
+  const onFatal = typeof opts.onFatal === "function" ? opts.onFatal : () => {};
+  const markFatal = (message) => {
+    if (ctx.fatal) return;
+    ctx.fatal = String(message || "不是 Git 仓库");
+    try {
+      onFatal(ctx.fatal);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  // 从一批命令输出里嗅探「不是 Git 仓库」：任一命令以非零码 + 该文案退出即判定。
+  // 覆盖「运行中 .git 被删/移动」的兜底（首次 rev-parse 的判定见 ensureRoot）。
+  const detectFatalFromResults = (results) => {
+    if (ctx.fatal || !Array.isArray(results)) return;
+    for (const r of results) {
+      if (r && r.code !== 0 && NOT_A_REPO_RE.test(r.out || "")) {
+        markFatal(`不是 Git 仓库：${ctx.rootPath}`);
+        return;
+      }
+    }
+  };
+
+  // 读操作统一出口：任何异常（含 ensureRoot 对非仓库/离线的 reject）都收敛成 resolve(null)，
+  // 绝不 reject。core 的读消费方（getLocalChanges/getCommitFiles/getFileDiff…）的 .then 均做了
+  // `msg && …` 空值兜底，但都【没有 .catch】——一旦 reject 就会冒泡成 webpack dev 全屏 error
+  // overlay（把宿主 tab 栏 / 关闭按钮一并盖掉、用户被困）。失败原因已由 ensureRoot 的横幅 /
+  // onFatal 面板呈现，这里静默返回 null 即可。
+  const safeRead = (fn) => async (...args) => {
+    try {
+      return await fn(...args);
+    } catch {
+      return null;
+    }
+  };
 
   const enqueue = (fn) => {
     const p = ctx.q.then(fn, fn);
@@ -152,7 +196,12 @@ export function createCocoderGitProvider(opts) {
   const batch = (cmds, { repoPath } = {}) =>
     enqueue(async () => {
       const root = repoPath || (await ensureRoot());
-      return runGitBatch({ session: ctx.session, deviceId: ctx.deviceId, repoPath: root, cmds });
+      const results = await runGitBatch({ session: ctx.session, deviceId: ctx.deviceId, repoPath: root, cmds });
+      // 仅当整批命令都跑在 root（无 repoPath 覆写、无逐条 cwd）时才嗅探致命错误。子模块 diff /
+      // 递归 pull 会对子目录发命令，未初始化的子模块同样报「不是 Git 仓库」，那是局部状态、不代表
+      // 用户打开的顶层目录非仓库——扫描全量结果会把整窗口误判为 fatal。
+      if (!repoPath && (cmds || []).every((c) => !c.cwd)) detectFatalFromResults(results);
+      return results;
     });
 
   /** 单命令便捷（recursive pull 等 JS 驱动的多步流程用）。 */
@@ -163,6 +212,7 @@ export function createCocoderGitProvider(opts) {
 
   async function ensureRoot() {
     if (ctx.root) return ctx.root;
+    if (ctx.fatal) throw new Error(ctx.fatal); // 已判定非仓库：直接失败，不再往执行端发命令
     if (!ctx.rootPromise) {
       ctx.rootPromise = (async () => {
         if (isWindowsPath(ctx.rootPath)) {
@@ -176,14 +226,22 @@ export function createCocoderGitProvider(opts) {
         });
         const top = (r.out || "").trim().split(/\r?\n/)[0] || "";
         if (r.code !== 0 || !top.startsWith("/")) {
-          throw new Error(`不是 Git 仓库：${ctx.rootPath}`);
+          // 区分「不是 Git 仓库」（致命：markFatal → 宿主渲染友好面板）与其它失败（执行端
+          // 离线/权限等，可重试：仅横幅提示、不 markFatal）。中英文两种 git 文案都判。
+          const out = (r.out || "").trim();
+          if (NOT_A_REPO_RE.test(out)) {
+            const msg = `不是 Git 仓库：${ctx.rootPath}`;
+            markFatal(msg);
+            throw new Error(msg);
+          }
+          throw new Error(out ? `无法解析仓库根目录：${out.slice(0, 200)}` : `无法解析仓库根目录：${ctx.rootPath}`);
         }
         ctx.root = top;
         return top;
       })();
       ctx.rootPromise.catch((e) => {
         ctx.rootPromise = null; // 失败可重试（如执行端临时离线）
-        notify(e?.message || e);
+        if (!ctx.fatal) notify(e?.message || e); // 致命错误由 onFatal 驱动持久面板，不再叠横幅
       });
     }
     return ctx.rootPromise;
@@ -492,7 +550,7 @@ export function createCocoderGitProvider(opts) {
 
   /* ── GitProvider 契约实现 ── */
 
-  return {
+  const api = {
     // ---- 只读 / 数据获取 ----
     getPanelData: () => refreshPanel(),
 
@@ -877,4 +935,20 @@ export function createCocoderGitProvider(opts) {
     /** 非契约方法：CocoderGitView 拿解析后的 repo root（复制绝对路径 / 打开终端用）。 */
     _getResolvedRoot: () => ctx.root || ctx.rootPath,
   };
+
+  // 读方法统一包 safeRead：把任何 reject（非仓库 / 执行端离线 / 意外抛错）收敛成 resolve(null)，
+  // 杜绝冒泡成 webpack 全屏 overlay（详见 safeRead 注释）。动作类方法不包——它们仅用户交互触发，
+  // 且致命错误后 core <App> 已被卸载、不可能再点到。
+  for (const name of [
+    "getPanelData",
+    "getLocalChanges",
+    "loadMoreCommits",
+    "getCommitFiles",
+    "getCommitFileDiff",
+    "getFileDiff",
+    "getSubmoduleDiff",
+  ]) {
+    api[name] = safeRead(api[name]);
+  }
+  return api;
 }
