@@ -95,6 +95,7 @@ import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
 import { setFlowdocRemoteBase } from "../apis/file_to_url.js";
 import PendingImageAttachmentsRow from "./PendingImageAttachmentsRow.jsx";
 import DesktopChatComposerPill from "./DesktopChatComposerPill.jsx";
+import { useRemoteMicRegistry } from "../lib/remoteMicStore.jsx";
 import { truncateMentionTitle, formatMentionLineRange } from "../utils/chatRefs.js";
 import {
   useChatImageAttachments,
@@ -753,6 +754,17 @@ function ChatConversationPanel({
     };
   }, []);
   const composerRef = useRef(null);
+
+  // 全局 remote mic 单例：本面板激活时把自己的 composerRef 注册为「当前活跃 composer」，
+  // 手机灰字/听写文本就打到它身上（连接由哪个对话发起无关，只看谁激活）。registry 的
+  // identity 恒稳，故本面板不会因手机按住阶段变化而重渲染。
+  const { setActiveComposer, clearActiveComposer } = useRemoteMicRegistry();
+  useEffect(() => {
+    if (!isActive) return undefined;
+    setActiveComposer(composerRef);
+    return () => clearActiveComposer(composerRef);
+  }, [isActive, setActiveComposer, clearActiveComposer]);
+
   /**
    * composer 草稿持久化（经 coreApi IPC → 主进程 composer-drafts.json）：
    *  - pendingDraftTextRef：最新纯文本，供 debounce/flush 写入
@@ -6134,7 +6146,6 @@ function ChatConversationPanel({
               getAuthHeaders={getAuthHeaders}
               token={session?.access_token || ""}
               serverBaseUrl={session?.server_base_url || ""}
-              desktopDeviceId={String(session?.device_id || "")}
               flowdocTxBase={cowriterFlowdocTxBase}
               getConversationId={getConversationIdForFlowdocPick}
               onPickFlowDocRef={handlePickFlowDocRef}
@@ -6757,7 +6768,6 @@ function ChatConversationPanel({
                   getAuthHeaders={getAuthHeaders}
                   token={session?.access_token || ""}
                   serverBaseUrl={session?.server_base_url || ""}
-                  desktopDeviceId={String(session?.device_id || "")}
                   pendingAttachments={pendingAttachments}
                   conversationId={panelId}
                   flowdocTxBase={cowriterFlowdocTxBase}

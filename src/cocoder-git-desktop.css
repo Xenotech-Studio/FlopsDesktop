@@ -280,3 +280,86 @@ html[data-theme="dark"] .cocoder-git-scope button:focus-visible {
   border-color: rgba(255, 255, 255, 0.35);
   box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.10);
 }
+
+/* ══════════════════════════════════════════════════════════════════════════
+   非颜色样式修正（Desktop 宿主特定，不碰 --gi-*/--color- 颜色映射）
+   ─────────────────────────────────────────────────────────────────────────
+   core 的 panel.css/diff.css 是按 VS Code webview 调校的：webview 会给内容注入一层
+   默认样式（控件字体继承、按钮基线内距、焦点环、滚动条…），core 抽出后只复刻了其中
+   一部分（见 panel.css「宿主注入的全局样式」段）。剩下两类在 Cocoder Desktop 里表现
+   失真，与颜色无关，在此按【类级覆盖】补齐（不改 core）：
+
+     A) 表单控件被宿主全局 `input { min-height: 36px }`（app.css）穿透——那条规则是为
+        聊天区 36px 输入框设的，落进紧凑的 git 作用域后把过滤框 / 提交摘要框 / 复选框
+        全部拔高、行距发虚（category 2「表单控件」、category 3「间距」）。
+     B) `.btn` 系按钮沿用 --input-bg/--input-border 且是默认左对齐的行内流，观感更像
+        输入框；再叠加 core `.btn-sm` 的 2px 内距，按钮矮到约 20px。这里只调几何 / 排版
+        （居中、字重、舒适高度、圆角），颜色一律不动，让它「像按钮」（category 1）。
+
+   审计结论：category 4「字体」——作用域基准字体走 --gi-font-family(apple-system)、与
+   Desktop body 一致；唯一用裸 `monospace` 的 .commit-item-* 是已弃用的死样式（面板走
+   graph 视图，SHA 已用 --gi-font-mono），不需处理。category 5「滚动条」——core 在
+   :root/body(→作用域) 设 scrollbar-width:thin 且该属性继承，子滚动容器自动继承，正常。
+   category 6「浮层 / tag / 菜单」——右键菜单、ref 标签、tag 胶囊等 core 自带完整样式、
+   不依赖 webview 注入。故非颜色问题集中在 A、B 两处。
+
+   ⚠ 特异性：core 的作用域样式经 ensureGitCoreStylesInjected() 在渲染时 appendChild
+   到 <head>，晚于本文件（style-loader 于 import 期插入）；同特异性下【后者胜=core 胜】。
+   所以凡与 core 同名（如 .btn / .btn-sm）的覆盖都用「元素限定」(button. / input.) 抬高
+   一级特异性，确保无论注入顺序都赢过 core。
+   ══════════════════════════════════════════════════════════════════════════ */
+
+/* A) 表单控件：抵消宿主 `input { min-height: 36px }` 穿透，交回 core 的 padding 决定
+      高度（紧凑面板本意）。文本框回落到 ~28–30px；复选框回原生尺寸、不再撑高整行。
+      `.cocoder-git-scope input` (0,1,1) > 全局 `input` (0,0,1)；core 未在 input 上设
+      min-height，无冲突。 */
+.cocoder-git-scope input {
+  min-height: 0;
+}
+
+/* B) 按钮体系：从「输入框感」拉回「按钮感」。
+      通用层——内容居中 + 按钮字重 + 不换行（文字按钮与图标按钮都受益）。
+      只加 core 未设的属性，不动其 padding/border/圆角/配色。 */
+.cocoder-git-scope button.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  line-height: 1.4;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+/* 次要按钮（插件设置 / 在 Terminal 打开 / 弹窗取消·确认…都是 .btn.btn-sm）：core 把
+   内距压到 2px 8px、按钮仅 ~20px 高——给舒适高度与内距、圆角贴齐 Desktop。
+   `.btn.btn-commit` 走下面单独规则，不受此影响（各自 (0,3,1)，互不覆盖）。 */
+.cocoder-git-scope button.btn.btn-sm {
+  min-height: 26px;
+  padding: 4px 12px;
+  border-radius: 6px;
+}
+
+/* 主操作按钮 Commit：略高、加粗以分主次（背景仍是 core 的 accent，未改色）。 */
+.cocoder-git-scope button.btn.btn-commit {
+  min-height: 30px;
+  padding: 6px 18px;
+  border-radius: 6px;
+  font-weight: 600;
+}
+
+/* 复制 SHA 的小主按钮：内容居中、圆角与其余按钮统一（2px→4px）。 */
+.cocoder-git-scope button.btn-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+}
+
+/* Diff 的 Unified/Split 切换：core 里约 18px 高、略难点中——居中并给可点高度。
+   保留 core 的分段配色与 .active 态。 */
+.cocoder-git-scope button.diff-view-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 24px;
+}
