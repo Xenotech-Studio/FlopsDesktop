@@ -704,8 +704,24 @@ html[data-theme="dark"] .cocoder-tree-drop-error {
 .cocoder-file-tab:not(.cowriter-doc-tab-segment--active) .cowriter-doc-tab-segment-main {
   color: #8c8c8c;
 }
-.cocoder-file-tab .cowriter-doc-tab-segment-label { min-width: 0; margin-top: -0.5px; }
+.cocoder-file-tab .cowriter-doc-tab-segment-label { flex-shrink: 2; min-width: 0; margin-top: -0.5px; }
 .cocoder-file-tab-icon { flex-shrink: 0; opacity: 0.55; margin-top: -0.5px; }
+
+/* 同名 tab 歧义消除后缀：flex-shrink=10000 远大于 label(=2)，空间不够时后缀先省略。
+   min-width:2ch 留 ~1 字符 + 省略号地板，撞底后 flex 冻结后缀、收缩转给文件名。 */
+.cocoder-file-tab-disambig {
+  flex: 0 10000 auto;
+  min-width: 2ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text-subtle, #737373);
+  margin-top: -0.5px;
+}
+/* 文件名被截断时，label↔后缀 gap 缩到 ~2px（gap 5px + 负 margin -3px）。 */
+.cocoder-file-tab .cowriter-doc-tab-segment-label[data-label-truncated] + .cocoder-file-tab-disambig {
+  margin-left: -3px;
+}
 
 /* ── tab 拖拽重排反馈 ──
    源 tab 半透明提示"正在移动"（drag ghost 在 dragstart 时已截图，不受影响）。
