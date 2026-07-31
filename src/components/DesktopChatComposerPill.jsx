@@ -1,17 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { useRemoteMic } from "../lib/remoteMicStore.jsx";
+import { useLocalDictation } from "../lib/localDictationStore.jsx";
 import ComposerAttachWithFlowdoc from "./ComposerAttachWithFlowdoc.jsx";
 import { useComposerStackedForSlate } from "../utils/useComposerStackedForSlate.js";
 import MiniSlateComposer from "./MiniSlateComposer.jsx";
+import SlideToLock, { STL_THUMB_SIZE, STL_TRACK_PAD, STL_LOCK_RATIO } from "./SlideToLock.jsx";
 import {
-  VoiceDictationSession,
   enumerateMicDevices,
   getPreferredMicDeviceId,
   setPreferredMicDeviceId,
 } from "../utils/voiceDictation.js";
 
-const MIC_LONG_PRESS_MS = 450;
+const MIC_LONG_PRESS_MS = 200;
+const MIC_SLIDE_DEADZONE = 6;
 
 /**
  * 桌面端 composer：与 FlopsWeb 对齐的 Slate 内联 ref/skill pill + 加号菜单 + 发送。
@@ -190,18 +192,6 @@ export default function DesktopChatComposerPill({
     [slashMenuOpen, slashMenuActiveIdx, handleSlashSelect, scrollSlashMenuItemIntoView, onComposerKeyDown],
   );
 
-  const handleComposerSend = useCallback(() => {
-    if (loading) {
-      if (isEmpty) return;
-      formRef.current?.requestSubmit();
-      return;
-    }
-    if (!canSend) return;
-    formRef.current?.requestSubmit();
-  }, [loading, canSend, isEmpty]);
-
-  const isStopMode = Boolean(loading && showStopButton && isEmpty);
-
   // -------------------- 跨设备语音输入（手机麦克风）：全局单例 --------------------
   // 连接态 / 邀请 / 断开 / SSE 事件机全在 store 里。本 pill 只读同一份 remoteMic 态
   // （所有对话窗共享 → 同一个蓝色 mic），并转发邀请/取消/断开交互。手机灰字由 store 打到
@@ -217,95 +207,69 @@ export default function DesktopChatComposerPill({
   const remoteMicActiveRef = useRef(false);
   remoteMicActiveRef.current = Boolean(remoteMic);
 
-  // -------------------- 语音听写 --------------------
-  const [dictationState, setDictationState] = useState("idle");
-  const [dictationError, setDictationError] = useState("");
-  const dictationSessionRef = useRef(null);
-  const dictationErrorTimerRef = useRef(null);
+  // -------------------- 本地语音听写（内置麦克风）：全局单例 --------------------
+  // 与 remoteMic 同构：会话实例 / dictationState / 错误全在 localDictationStore 里，Provider
+  // 生命周期 = app 生命周期。切对话时活跃 composer 由 ChatConversationPanel 经 setActiveComposer
+  // 换绑（与手机语音共用同一注册），session 不卸载 → mic 保持红、灰字续流到新窗。本 pill 只读
+  // 同一份 dictationState 并转发点击。
+  const {
+    dictationState,
+    dictationError,
+    locked: dictationLocked,
+    dictationSpeaking,
+    startLocalDictation,
+    stopLocalDictation,
+    lockDictation,
+    unlockDictation,
+    flushDictationForSend,
+  } = useLocalDictation();
+  const dictationActive = dictationState !== "idle";
 
-  const flashDictationError = useCallback((message) => {
-    setDictationError(message);
-    if (dictationErrorTimerRef.current) clearTimeout(dictationErrorTimerRef.current);
-    dictationErrorTimerRef.current = setTimeout(() => setDictationError(""), 4000);
-  }, []);
-
-  const stopDictationSession = useCallback(
-    (commit) => {
-      const session = dictationSessionRef.current;
-      if (!session) return;
-      if (commit) {
-        session.stop();
-        setDictationState("finalizing");
-      } else {
-        session.cancel();
-        dictationSessionRef.current = null;
-        composerRef.current?.dictationCancel();
-        setDictationState("idle");
+  const handleComposerSend = useCallback(() => {
+    if (dictationLocked) {
+      // 锁定（连续免手）：发送不结束听写。先让提交读走当前灰字，再重置当前 ASR 段——
+      // 提交会清空 composer，flush 丢弃当前段并清锚点，后续语音开新段续写到新对话/新草稿。
+      if (loading ? !isEmpty : canSend) {
+        formRef.current?.requestSubmit();
+        flushDictationForSend();
       }
-    },
-    [composerRef],
-  );
+      return;
+    }
+    // 发送即结束本地听写并定稿（对齐移动端）：录音中先 stop(commit) 把在途灰字转正，随后照常提交。
+    if (dictationState === "recording") stopLocalDictation(true);
+    if (loading) {
+      if (isEmpty) return;
+      formRef.current?.requestSubmit();
+      return;
+    }
+    if (!canSend) return;
+    formRef.current?.requestSubmit();
+  }, [
+    loading,
+    canSend,
+    isEmpty,
+    dictationState,
+    dictationLocked,
+    stopLocalDictation,
+    flushDictationForSend,
+  ]);
 
-  const onMicClick = useCallback(async () => {
+  const isStopMode = Boolean(loading && showStopButton && isEmpty);
+
+  // mic 按钮点击：手机语音进行中 → 委托 store 的远程分支（断开/取消邀请，与 chip 按钮等价）；
+  // 锁定（连续免手）中 → 单击即解锁并定稿；否则启停本地听写（store 内部据 dictationState 决定
+  // 启动 / 结束定稿）。锁定只能经长按弹出的滑动控件进入。
+  const onMicClick = useCallback(() => {
     if (remoteMicActiveRef.current) {
-      // 手机语音邀请/会话进行中：点 mic = 断开（已建连）/ 取消邀请（等待中），与 chip 按钮等价
       handleRemoteMicClick();
       return;
     }
-    if (dictationState === "finalizing") return;
-    if (dictationState === "recording" || dictationState === "starting") {
-      stopDictationSession(true);
+    if (dictationLocked) {
+      unlockDictation();
       return;
     }
-    setDictationState("starting");
-    composerRef.current?.dictationBegin();
-    const session = new VoiceDictationSession({
-      token,
-      serverBaseUrl,
-      deviceId: selectedMicIdRef.current,
-      onResult: (text) => {
-        composerRef.current?.dictationUpdate(text);
-      },
-      onDone: (finalText) => {
-        if (dictationSessionRef.current === session) dictationSessionRef.current = null;
-        composerRef.current?.dictationCommit(finalText || "");
-        setDictationState("idle");
-        requestAnimationFrame(() => composerRef.current?.focus());
-      },
-      onError: (message) => {
-        if (dictationSessionRef.current === session) dictationSessionRef.current = null;
-        composerRef.current?.dictationCommit(session.lastText || "");
-        setDictationState("idle");
-        flashDictationError(message);
-      },
-    });
-    dictationSessionRef.current = session;
-    await session.start();
-    if (dictationSessionRef.current === session && session.state === "recording") {
-      setDictationState("recording");
-    }
-  }, [
-    dictationState,
-    stopDictationSession,
-    composerRef,
-    token,
-    serverBaseUrl,
-    flashDictationError,
-    handleRemoteMicClick,
-  ]);
-
-  // 切换对话 / 卸载时放弃进行中的听写
-  useEffect(() => {
-    return () => {
-      if (dictationSessionRef.current) {
-        dictationSessionRef.current.cancel();
-        dictationSessionRef.current = null;
-      }
-      if (dictationErrorTimerRef.current) clearTimeout(dictationErrorTimerRef.current);
-    };
-  }, [conversationId]);
-
-  const dictationActive = dictationState !== "idle";
+    void startLocalDictation();
+  }, [handleRemoteMicClick, startLocalDictation, dictationLocked, unlockDictation]);
 
   // -------------------- 手机麦克风菜单（列表拉取，本地菜单态） --------------------
   // 长按菜单里的「手机麦克风」分组：拉可用手机列表；选中即委托全局 store 发起邀请（单例）。
@@ -348,9 +312,9 @@ export default function DesktopChatComposerPill({
   );
 
   // -------------------- 麦克风设备选择（长按弹出，向上展开） --------------------
+  // selectedMicId 仅供菜单勾选态显示；实际听写会话由 store 读 getPreferredMicDeviceId()
+  // （handleSelectMic 已 setPreferredMicDeviceId 持久化，两者同源）。
   const [selectedMicId, setSelectedMicId] = useState(() => getPreferredMicDeviceId());
-  const selectedMicIdRef = useRef(selectedMicId);
-  selectedMicIdRef.current = selectedMicId;
   const [micMenuOpen, setMicMenuOpen] = useState(false);
   useEscClaim(micMenuOpen);
   const [micDevices, setMicDevices] = useState([]);
@@ -384,7 +348,107 @@ export default function DesktopChatComposerPill({
     }
   }, []);
 
-  // 松手/离开/取消：标记未按下并清计时器，同时释放指针捕获
+  // -------------------- 长按滑动锁定（麦克风向左展开成轨道） --------------------
+  // 长按麦克风 → 轨道自按钮向左展开成 pointer-events:none 的纯展示 overlay；按钮在 pointerdown 时已
+  // 抓取指针捕获，故其后所有 pointermove/up 都落回按钮上（且 pointerleave 被抑制）——同一次按压无缝
+  // 转成拖动。pointermove 把「向左位移」换算成 thumbX 传给 SlideToLock；越过 LOCK_RATIO 即锁定，
+  // 松手未越过则弹回；从未真正拖动（原地长按）则打开设备菜单（兼容旧长按手势）。
+  const [slideActive, setSlideActive] = useState(false);
+  const [slideX, setSlideX] = useState(0);
+  const [sliding, setSliding] = useState(false);
+  const [slideLocked, setSlideLocked] = useState(false);
+  const [slideAtLock, setSlideAtLock] = useState(false);
+  const slideActiveRef = useRef(false);
+  const slideLockedRef = useRef(false);
+  const slideAtLockRef = useRef(false);
+  const slideMovedRef = useRef(false);
+  const slideStartXRef = useRef(0);
+  const slideMaxRef = useRef(0);
+  const slideTrackRef = useRef(null);
+  const micPointerXRef = useRef(0);
+  const dictationLockedRef = useRef(false);
+  dictationLockedRef.current = dictationLocked;
+
+  const setSlideActiveBoth = useCallback((v) => {
+    slideActiveRef.current = v;
+    setSlideActive(v);
+  }, []);
+
+  // 轨道实际可用行程（像素）：轨道内宽 − 滑块 − 两侧内边距
+  const computeSlideMax = useCallback(() => {
+    const track = slideTrackRef.current;
+    if (!track) return 0;
+    return Math.max(0, track.clientWidth - STL_THUMB_SIZE - STL_TRACK_PAD * 2);
+  }, []);
+
+  // 拖到末端：闪一下「已锁定」后真正锁定并收起轨道
+  const finishSlideLock = useCallback(() => {
+    if (slideLockedRef.current) return;
+    slideLockedRef.current = true;
+    setSlideLocked(true);
+    setSlideAtLock(false);
+    setSliding(false);
+    setSlideX(slideMaxRef.current || computeSlideMax());
+    setTimeout(() => {
+      lockDictation();
+      setSlideActiveBoth(false);
+    }, 220);
+  }, [computeSlideMax, lockDictation, setSlideActiveBoth]);
+
+  // 长按计时到点：展开轨道，进入拖动态（起点 = 当前指针 X，随后 pointermove 相对它算位移）
+  const beginSlide = useCallback(() => {
+    micLongPressFiredRef.current = true; // 抑制随后的 click，避免被当普通点击启停听写
+    slideLockedRef.current = false;
+    slideAtLockRef.current = false;
+    slideMovedRef.current = false;
+    slideStartXRef.current = micPointerXRef.current;
+    slideMaxRef.current = 0;
+    setSlideLocked(false);
+    setSlideAtLock(false);
+    setSlideX(0);
+    setSliding(true);
+    setSlideActiveBoth(true);
+    // 轨道渲染后测量最大行程（此帧 DOM 尚未布局，放到下一帧）
+    requestAnimationFrame(() => {
+      slideMaxRef.current = computeSlideMax();
+    });
+  }, [computeSlideMax, setSlideActiveBoth]);
+
+  // 长按 → 同时弹出输入源菜单 + 滑动锁定轨道
+  const handleMicLongPress = useCallback(() => {
+    if (dictationLockedRef.current || remoteMicActiveRef.current) {
+      micLongPressFiredRef.current = true;
+      void openMicMenu();
+      return;
+    }
+    void openMicMenu();
+    beginSlide();
+  }, [beginSlide, openMicMenu]);
+
+  // 拖动中的指针移动：换算 thumbX（向左为正）。始终记录最新指针 X 供 beginSlide 取起点。
+  const onMicPointerMove = useCallback(
+    (e) => {
+      micPointerXRef.current = e.clientX;
+      if (!slideActiveRef.current || slideLockedRef.current) return;
+      const max = slideMaxRef.current || computeSlideMax();
+      slideMaxRef.current = max;
+      let dx = slideStartXRef.current - e.clientX; // 向左移动 = 正
+      dx = Math.max(0, Math.min(max, dx));
+      if (dx > MIC_SLIDE_DEADZONE) {
+        if (!slideMovedRef.current) setMicMenuOpen(false); // 开始滑动即关菜单
+        slideMovedRef.current = true;
+      }
+      setSlideX(dx);
+      const atLock = max > 0 && dx >= max * STL_LOCK_RATIO;
+      if (atLock !== slideAtLockRef.current) {
+        slideAtLockRef.current = atLock;
+        setSlideAtLock(atLock);
+      }
+    },
+    [computeSlideMax],
+  );
+
+  // 松手/离开/取消：清计时器、释放捕获。若滑到了锁位置 → 执行锁定；否则弹回/开菜单。
   const endMicPress = useCallback(
     (e) => {
       micPressedRef.current = false;
@@ -394,8 +458,25 @@ export default function DesktopChatComposerPill({
       } catch {
         /* ignore */
       }
+      if (!slideActiveRef.current || slideLockedRef.current) return;
+      // 滑到了锁位置 → 真正锁定
+      if (slideAtLockRef.current) {
+        finishSlideLock();
+        return;
+      }
+      const moved = slideMovedRef.current;
+      setSliding(false); // 关掉拖动态 → CSS 过渡生效
+      setSlideX(0); // 弹簧回弹到起点
+      if (!moved) {
+        setSlideActiveBoth(false);
+      } else {
+        // 让回弹动画走完再卸载轨道
+        setTimeout(() => {
+          if (!slideLockedRef.current) setSlideActiveBoth(false);
+        }, 260);
+      }
     },
-    [clearMicLongPressTimer],
+    [clearMicLongPressTimer, openMicMenu, setSlideActiveBoth],
   );
 
   const onMicPointerDown = useCallback(
@@ -407,6 +488,7 @@ export default function DesktopChatComposerPill({
       if (disabled) return;
       micPressedRef.current = true;
       micLongPressFiredRef.current = false;
+      micPointerXRef.current = e.clientX;
       try {
         e.currentTarget?.setPointerCapture?.(e.pointerId);
       } catch {
@@ -415,17 +497,17 @@ export default function DesktopChatComposerPill({
       clearMicLongPressTimer();
       micLongPressTimerRef.current = setTimeout(() => {
         micLongPressTimerRef.current = null;
-        if (!micPressedRef.current) return; // 计时到点时已松开 → 不弹菜单
+        if (!micPressedRef.current) return;
         micLongPressFiredRef.current = true;
-        void openMicMenu();
+        handleMicLongPress();
       }, MIC_LONG_PRESS_MS);
     },
-    [disabled, clearMicLongPressTimer, openMicMenu],
+    [disabled, clearMicLongPressTimer, handleMicLongPress],
   );
 
   const handleMicButtonClick = useCallback(() => {
     if (micLongPressFiredRef.current) {
-      micLongPressFiredRef.current = false; // 这是长按，不当作点击
+      micLongPressFiredRef.current = false;
       return;
     }
     void onMicClick();
@@ -562,17 +644,22 @@ export default function DesktopChatComposerPill({
             type="button"
             onClick={handleMicButtonClick}
             onPointerDown={onMicPointerDown}
+            onPointerMove={onMicPointerMove}
             onPointerUp={endMicPress}
             onPointerLeave={endMicPress}
             onPointerCancel={endMicPress}
-            onContextMenu={(e) => e.preventDefault()}
+            onContextMenu={(e) => { e.preventDefault(); void openMicMenu(); }}
             disabled={disabled || dictationState === "finalizing"}
             aria-pressed={dictationActive}
             aria-haspopup="menu"
             aria-expanded={micMenuOpen}
-            className={`composer-mic-button${dictationActive ? " is-dictation" : ""}${
-              dictationState === "finalizing" ? " is-finalizing" : ""
-            }${
+            className={`composer-mic-button${slideActive ? " is-sliding" : ""}${
+              dictationLocked
+                ? ` is-locked${dictationSpeaking ? " is-locked-speaking" : ""}`
+                : dictationActive
+                  ? " is-dictation"
+                  : ""
+            }${dictationState === "finalizing" ? " is-finalizing" : ""}${
               remoteMic
                 ? remoteMic.phase === "recording"
                   ? " is-remote-recording"
@@ -586,35 +673,90 @@ export default function DesktopChatComposerPill({
                 ? remoteMic.phase === "inviting" || remoteMic.phase === "pending"
                   ? "取消手机邀请"
                   : `${remoteMic.phoneName} 已连接 · 点击断开`
-                : dictationActive
-                  ? dictationState === "finalizing"
-                    ? "正在定稿…"
-                    : "结束语音输入"
-                  : "语音输入（长按选择麦克风）"
+                : dictationLocked
+                  ? "连续语音输入已锁定 · 点击解锁"
+                  : dictationActive
+                    ? dictationState === "finalizing"
+                      ? "正在定稿…"
+                      : "结束语音输入"
+                    : "语音输入（长按锁定 / 选择麦克风）"
             }
             title={
               remoteMic
                 ? remoteMic.phase === "inviting" || remoteMic.phase === "pending"
                   ? "取消手机邀请"
                   : `${remoteMic.phoneName} 已连接 · 点击断开`
-                : dictationActive
-                  ? "结束语音输入"
-                  : "语音输入（长按选择麦克风）"
+                : dictationLocked
+                  ? "连续语音输入已锁定 · 点击解锁"
+                  : dictationActive
+                    ? "结束语音输入"
+                    : "语音输入（长按锁定 / 选择麦克风）"
             }
           >
-            <svg viewBox="0 0 24 24" fill="none" className="mic-icon" aria-hidden="true">
-              <rect x="9" y="3" width="6" height="11" rx="3" stroke="currentColor" strokeWidth="1.5" />
-              <path
-                d="M5.5 11.5a6.5 6.5 0 0 0 13 0"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-              />
-              <path d="M12 18v3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-            </svg>
+            {dictationLocked ? (
+              <svg viewBox="0 0 24 24" fill="none" className="mic-icon" aria-hidden="true">
+                <rect
+                  x="5"
+                  y="10.5"
+                  width="14"
+                  height="9.5"
+                  rx="2.2"
+                  stroke="currentColor"
+                  strokeWidth="1.6"
+                />
+                <path
+                  d="M8 10.5V8a4 4 0 0 1 8 0v2.5"
+                  stroke="currentColor"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                />
+              </svg>
+            ) : (
+              <svg viewBox="0 0 24 24" fill="none" className="mic-icon" aria-hidden="true">
+                <rect x="9" y="3" width="6" height="11" rx="3" stroke="currentColor" strokeWidth="1.5" />
+                <path
+                  d="M5.5 11.5a6.5 6.5 0 0 0 13 0"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                />
+                <path d="M12 18v3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+              </svg>
+            )}
           </button>
+          {slideActive ? (
+            <div className="composer-mic-slide" aria-hidden="true">
+              <SlideToLock
+                ref={slideTrackRef}
+                thumbX={slideX}
+                max={slideMaxRef.current}
+                dragging={sliding}
+                locked={slideLocked || slideAtLock}
+              />
+            </div>
+          ) : null}
           {micMenuOpen ? (
             <div className="composer-mic-menu" role="menu" aria-label="选择麦克风设备">
+              {/* 连续免手（锁定后麦克风常驻、发送不停、静音自动分段）经「长按麦克风 → 向左滑动」进入。
+                  这里的菜单只留设备选择；已锁定时顶部给一个解锁入口。 */}
+              {dictationLocked ? (
+                <>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="composer-mic-menu__unlock"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      setMicMenuOpen(false);
+                      unlockDictation();
+                    }}
+                  >
+                    <span className="composer-mic-menu__unlock-icon" aria-hidden="true">🔒</span>
+                    <span>连续语音已锁定 · 点此解锁</span>
+                  </button>
+                  <div className="composer-mic-menu__divider" role="separator" />
+                </>
+              ) : null}
               <div className="composer-mic-menu__header">麦克风设备</div>
               <button
                 type="button"

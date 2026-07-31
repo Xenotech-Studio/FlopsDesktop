@@ -17,6 +17,18 @@ import { lsGet, lsSet, lsRemove, LS_KEYS } from '../lib/localSettings.js';
 const TARGET_SAMPLE_RATE = 16000;
 const CHUNK_BYTES = 6400; // 200ms @ 16k/16bit/mono
 
+// -------------------- 连续听写（锁定模式）的 VAD 参数 --------------------
+// 连续（锁定）听写下麦克风常驻，ASR 连接按语音活动分段：静音 VAD_SILENCE_MS 收束当前段
+// （挂断 WS、提交文字），再次说话开新段。既省识别连接（火山有单连接时长/静音上限），
+// 也让每句话有干净的识别边界。VAD 只在 continuous 模式跑，不影响原「按一下说一段」路径。
+const VAD_SILENCE_MS = 1500; // 说话后静音多久收束当前 ASR 段
+const VAD_MIN_SPEECH_RMS = 0.008; // 说话判定绝对下限（防 AGC 把底噪抬过自适应阈值误判成说话）
+const VAD_SPEECH_MULT = 3.2; // 自适应说话阈值 = 底噪 RMS × 此倍数
+const VAD_PREROLL_CHUNKS = 2; // 开段前保留的 200ms 片数，补回 openLeg 之前的字头
+// 底噪种子：让初始阈值恰好落在 VAD_MIN_SPEECH_RMS，避免冷启动第一帧恰是说话时把底噪抬过头
+// 反而漏掉字头（随后底噪会在真实静音期自适应下探）。
+const VAD_NOISE_SEED = VAD_MIN_SPEECH_RMS / VAD_SPEECH_MULT;
+
 /** 读取上次选择的麦克风 deviceId（空串=系统默认） */
 export function getPreferredMicDeviceId() {
   try {
@@ -109,13 +121,31 @@ function floatTo16kInt16(float32, fromRate) {
 }
 
 export class VoiceDictationSession {
-  constructor({ token, serverBaseUrl, deviceId, onResult, onDone, onError } = {}) {
+  constructor({
+    token,
+    serverBaseUrl,
+    deviceId,
+    onResult,
+    onDone,
+    onError,
+    // 连续（锁定）听写：麦克风常驻，ASR 按 VAD 分段自动挂断/重连。
+    continuous = false,
+    vadSilenceMs = VAD_SILENCE_MS,
+    onSegmentStart, // continuous：检测到说话、开了新 ASR 段（store 据此开新灰字锚点）
+    onSegmentEnd, // continuous：静音收束一段、拿到最终文本（store 据此把灰字转正、续跑）
+    onVad, // continuous：VAD 说话/静音切换（仅供 UI 呼吸态，可选）
+  } = {}) {
     this.token = token || '';
     this.serverBaseUrl = serverBaseUrl || '';
     this.deviceId = deviceId || '';
     this.onResult = onResult || (() => {});
     this.onDone = onDone || (() => {});
     this.onError = onError || (() => {});
+    this.continuous = Boolean(continuous);
+    this._vadSilenceMs = Number(vadSilenceMs) > 0 ? Number(vadSilenceMs) : VAD_SILENCE_MS;
+    this.onSegmentStart = onSegmentStart || (() => {});
+    this.onSegmentEnd = onSegmentEnd || (() => {});
+    this.onVad = onVad || (() => {});
     this.state = 'idle'; // idle | starting | recording | finalizing | closed
     this.lastText = '';
 
@@ -128,6 +158,16 @@ export class VoiceDictationSession {
     this._pendingBeforeReady = []; // ready 之前攒的 PCM ArrayBuffer
     this._byteCarry = new Uint8Array(0); // 不足一个 chunk 的尾巴
     this._doneTimer = null;
+
+    // ---- continuous 专用 ----
+    this._micLive = false; // 麦克风管线在跑（跨段常驻）
+    this._leg = 'idle'; // 当前 ASR 段：idle（无连接）| active（在识别）| finalizing（已发 finish 等 done）
+    this._legDoneTimer = null; // 段收束兜底：等不到 done 就按已有文本收尾
+    this._finalizingSession = false; // stop() 触发的整会话收束中（done 时走 onDone 而非 onSegmentEnd）
+    this._speaking = false; // VAD 当前判定：说话中
+    this._silenceMs = 0; // 说话后累计静音时长
+    this._noiseFloor = 0; // 自适应底噪 RMS（0=未初始化）
+    this._preroll = []; // idle 期最近的 200ms 片，开段时冲刷补字头
   }
 
   async start() {
@@ -163,6 +203,23 @@ export class VoiceDictationSession {
       return;
     }
 
+    if (this.continuous) {
+      // 锁定模式:先只开麦克风管线并常驻。ASR 段由 VAD 在检测到说话时懒开
+      // （见 _vadFeed→_openLeg），静音期不占识别连接。
+      try {
+        await this._openAudioPipeline();
+      } catch (e) {
+        this._fail(`音频管线初始化失败:${e?.message || e}`);
+        return;
+      }
+      this._micLive = true;
+      this._noiseFloor = VAD_NOISE_SEED; // 冷启动阈值定在下限,首帧即使是说话也不漏
+      this._speaking = false;
+      this._silenceMs = 0;
+      if (this.state === 'starting') this.state = 'recording';
+      return;
+    }
+
     // WS 与音频管线并行建立;音频先攒,ready 后冲刷
     this._openWebSocket();
     try {
@@ -177,6 +234,37 @@ export class VoiceDictationSession {
   /** 说完了:停采集,把尾巴和 finish 发出去,等服务端回最终结果 */
   stop() {
     if (this.state !== 'recording' && this.state !== 'starting') return;
+
+    if (this.continuous) {
+      // 锁定模式收尾（解锁/退出）:停麦克风常驻,把进行中的一段定稿后整会话 done。
+      this.state = 'finalizing';
+      this._finalizingSession = true;
+      this._micLive = false;
+      this._stopCapture();
+      if (this._legDoneTimer) {
+        clearTimeout(this._legDoneTimer);
+        this._legDoneTimer = null;
+      }
+      if (this._leg === 'active' || this._leg === 'finalizing') {
+        // 有在识别的一段:发 finish 等它最后一帧,done 时因 _finalizingSession 走 onDone。
+        // 若已在 finalizing（解锁前刚好静音收束中），finish 早发过,别重发,只等 done。
+        if (this._leg === 'active') {
+          if (this._wsReady) {
+            this._flushCarry();
+            this._wsSendJson({ type: 'finish' });
+          } else if (this._ws) {
+            this._finishQueued = true;
+          }
+        }
+        this._leg = 'finalizing';
+        this._doneTimer = setTimeout(() => this._finishContinuous(), 8000);
+      } else {
+        // 静音空档解锁:没有待定稿的段,直接收会话
+        this._finishContinuous();
+      }
+      return;
+    }
+
     this.state = 'finalizing';
     this._stopCapture();
     if (this._wsReady) {
@@ -188,6 +276,29 @@ export class VoiceDictationSession {
     }
     // 兜底:8s 等不到 done 就按已有文本收尾
     this._doneTimer = setTimeout(() => this._finish(), 8000);
+  }
+
+  /**
+   * 锁定模式：用户已把当前灰字发出去（提交时读走），丢弃当前 ASR 段而不提交、不回调，
+   * 让后续语音开新段重新识别——否则同一段识别会把已发文字续识别进来造成重复。
+   */
+  resetSegment() {
+    if (!this.continuous || this.state === 'closed') return;
+    if (this._legDoneTimer) {
+      clearTimeout(this._legDoneTimer);
+      this._legDoneTimer = null;
+    }
+    if (this._leg !== 'idle') {
+      // 先发 cancel 让服务端丢弃这一段识别,再关连接(关连接本身也会让服务端放弃,cancel 是显式提示)
+      this._wsSendJson({ type: 'cancel' });
+      this._closeLegWs();
+      this._leg = 'idle';
+    }
+    this.lastText = '';
+    this._speaking = false; // 逼 VAD 重新做说话起点检测
+    this._silenceMs = 0;
+    this._preroll = []; // 丢掉旧字头,避免把已发音频重识别
+    this._byteCarry = new Uint8Array(0);
   }
 
   cancel() {
@@ -224,16 +335,32 @@ export class VoiceDictationSession {
     ws.binaryType = 'arraybuffer';
     this._ws = ws;
     ws.onmessage = (ev) => this._onWsMessage(ev);
-    ws.onerror = () => {
-      if (this.state === 'starting' || this.state === 'recording') {
-        this._fail('听写服务连接失败');
-      }
-    };
-    ws.onclose = (ev) => {
-      if (this.state === 'starting' || this.state === 'recording') {
-        this._fail(ev.code === 4401 ? '登录态失效,请重新登录' : '听写连接中断');
-      }
-    };
+    ws.onerror = () => this._onLegWsError();
+    ws.onclose = (ev) => this._onLegWsClose(ev);
+  }
+
+  // WS 掉线:非连续=整会话失败(原行为);连续=仅当前段失败,提交已识别文字后转 idle,
+  // 由 VAD 在下次说话时重开段。登录态失效(4401)两种模式都视作致命。
+  _onLegWsError() {
+    if (this.state === 'closed') return;
+    if (this.continuous) {
+      if (this._leg === 'active' || this._leg === 'finalizing') this._completeLeg();
+      return;
+    }
+    if (this.state === 'starting' || this.state === 'recording') this._fail('听写服务连接失败');
+  }
+
+  _onLegWsClose(ev) {
+    if (this.state === 'closed') return;
+    if (ev && ev.code === 4401) {
+      this._fail('登录态失效,请重新登录');
+      return;
+    }
+    if (this.continuous) {
+      if (this._leg === 'active' || this._leg === 'finalizing') this._completeLeg();
+      return;
+    }
+    if (this.state === 'starting' || this.state === 'recording') this._fail('听写连接中断');
   }
 
   _onWsMessage(ev) {
@@ -263,10 +390,21 @@ export class VoiceDictationSession {
       return;
     }
     if (msg.type === 'done') {
-      this._finish();
+      if (this._finalizingSession) {
+        this._finishContinuous();
+      } else if (this.continuous) {
+        this._completeLeg();
+      } else {
+        this._finish();
+      }
       return;
     }
     if (msg.type === 'error') {
+      if (this.continuous && !this._finalizingSession) {
+        // 连续模式下单段识别错误不炸整会话:收束该段,VAD 下次说话重开
+        if (this._leg === 'active' || this._leg === 'finalizing') this._completeLeg();
+        return;
+      }
       this._fail(`识别服务错误:${msg.message || msg.code || '未知'}`);
     }
   }
@@ -286,6 +424,8 @@ export class VoiceDictationSession {
 
     const onFloatChunk = (float32) => {
       if (this.state !== 'recording' && this.state !== 'starting') return;
+      // 连续模式:先跑 VAD（可能开/收束当前段），再把这一帧按段状态路由到 WS 或 preroll。
+      if (this.continuous) this._vadFeed(float32, ctx.sampleRate);
       this._pushPcm(floatTo16kInt16(float32, ctx.sampleRate));
     };
 
@@ -335,6 +475,12 @@ export class VoiceDictationSession {
   }
 
   _sendAudio(arrayBuffer) {
+    if (this.continuous && this._leg !== 'active') {
+      // 段未开（idle）或已发 finish（finalizing）:不入 WS,只滚动留最近几片补字头
+      this._preroll.push(arrayBuffer);
+      if (this._preroll.length > VAD_PREROLL_CHUNKS) this._preroll.shift();
+      return;
+    }
     if (this._wsReady && this._ws?.readyState === WebSocket.OPEN) {
       this._ws.send(arrayBuffer);
     } else {
@@ -346,6 +492,135 @@ export class VoiceDictationSession {
     try {
       if (this._ws?.readyState === WebSocket.OPEN) this._ws.send(JSON.stringify(obj));
     } catch { /* 关闭竞态,忽略 */ }
+  }
+
+  // -------------------- 连续（锁定）模式:VAD + ASR 分段 --------------------
+
+  /** 每帧算 RMS 驱动 VAD:自适应底噪阈值 + 说话后静音累计;据此开/收当前 ASR 段 */
+  _vadFeed(float32, sampleRate) {
+    const n = float32.length || 1;
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+      const v = float32[i];
+      sum += v * v;
+    }
+    const rms = Math.sqrt(sum / n);
+    const chunkMs = (n / (sampleRate || TARGET_SAMPLE_RATE)) * 1000;
+
+    // 自适应底噪:安静时快速贴近当前 RMS,有声时极慢上抬(跟持续背景又不被说话带偏)
+    if (this._noiseFloor <= 0) {
+      this._noiseFloor = VAD_NOISE_SEED;
+    } else if (rms < this._noiseFloor) {
+      this._noiseFloor = this._noiseFloor * 0.9 + rms * 0.1;
+    } else {
+      this._noiseFloor = this._noiseFloor * 0.995 + rms * 0.005;
+    }
+    const speechThreshold = Math.max(VAD_MIN_SPEECH_RMS, this._noiseFloor * VAD_SPEECH_MULT);
+
+    const wasSpeaking = this._speaking;
+    if (rms >= speechThreshold) {
+      this._speaking = true;
+      this._silenceMs = 0;
+    } else if (this._speaking) {
+      this._silenceMs += chunkMs;
+      if (this._silenceMs >= this._vadSilenceMs) this._speaking = false;
+    }
+    if (this._speaking !== wasSpeaking) {
+      try {
+        this.onVad(this._speaking);
+      } catch {
+        /* UI 回调抛错不影响管线 */
+      }
+    }
+
+    // 段驱动:说话且当前无段→开段;静音落定且段在识别→收束定稿
+    if (this._speaking && this._leg === 'idle') {
+      this._openLeg();
+    } else if (!this._speaking && this._leg === 'active') {
+      this._finalizeLeg();
+    }
+  }
+
+  /** 开一段新 ASR:建 WS、把 preroll 字头塞进待发,回调让 store 开新灰字锚点 */
+  _openLeg() {
+    if (this._leg !== 'idle') return;
+    this._leg = 'active';
+    this.lastText = '';
+    this._wsReady = false;
+    this._finishQueued = false;
+    // preroll(说话前最近几片)先入待发队列,ready 后随其它音频一起冲刷,补回字头
+    this._pendingBeforeReady = this._preroll.slice();
+    this._preroll = [];
+    this._openWebSocket();
+    try {
+      this.onSegmentStart();
+    } catch {
+      /* store 回调抛错不影响管线 */
+    }
+  }
+
+  /** 静音收束:发 finish、等最后一帧 result + done(见 _onWsMessage) */
+  _finalizeLeg() {
+    if (this._leg !== 'active') return;
+    // 先趁 _leg 还是 active 把尾巴冲进 WS（改 finalizing 后 _sendAudio 会改路由到 preroll），再发 finish
+    if (this._wsReady) {
+      this._flushCarry();
+      this._wsSendJson({ type: 'finish' });
+    } else if (this._ws) {
+      this._finishQueued = true;
+    }
+    this._leg = 'finalizing';
+    if (this._legDoneTimer) clearTimeout(this._legDoneTimer);
+    // 兜底:等不到 done 就按已识别文本收束这一段
+    this._legDoneTimer = setTimeout(() => this._completeLeg(), 6000);
+  }
+
+  /** 一段结束(收到 done / WS 掉线 / 兜底):关这段 WS、回调定稿、若还在说话立即重开 */
+  _completeLeg() {
+    if (this._leg === 'idle') return;
+    if (this._legDoneTimer) {
+      clearTimeout(this._legDoneTimer);
+      this._legDoneTimer = null;
+    }
+    const text = this.lastText;
+    this._closeLegWs();
+    this._leg = 'idle';
+    this.lastText = '';
+    try {
+      this.onSegmentEnd(text);
+    } catch {
+      /* store 回调抛错不影响管线 */
+    }
+    // 掉线场景可能仍在说话:立刻重开段续接(preroll 补字头)
+    if (this._speaking && this._micLive && this.state === 'recording') this._openLeg();
+  }
+
+  /** 只关当前段的 WS(不动麦克风),用于段切换/收束 */
+  _closeLegWs() {
+    const ws = this._ws;
+    this._ws = null;
+    this._wsReady = false;
+    this._pendingBeforeReady = [];
+    this._finishQueued = false;
+    if (ws) {
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      try {
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) ws.close();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  /** 整个连续会话收尾(解锁/致命):拆麦克风与 WS,回调 onDone */
+  _finishContinuous() {
+    if (this.state === 'closed') return;
+    const text = this.lastText;
+    this._teardown();
+    this.state = 'closed';
+    this.onDone(text);
   }
 
   _finish() {
@@ -377,6 +652,13 @@ export class VoiceDictationSession {
       clearTimeout(this._doneTimer);
       this._doneTimer = null;
     }
+    if (this._legDoneTimer) {
+      clearTimeout(this._legDoneTimer);
+      this._legDoneTimer = null;
+    }
+    this._micLive = false;
+    this._leg = 'idle';
+    this._preroll = [];
     this._stopCapture();
     const ws = this._ws;
     this._ws = null;

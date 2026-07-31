@@ -1,0 +1,137 @@
+/* iPhone 锁屏式「滑动锁定」轨道（见 SlideToLock.jsx）——受控版，无文字。
+   布局：[○ 圆形滑块] ‹‹‹ [🔒 目的地锁]，滑块停右端向左滑向锁。用 --color-* 跨主题；锁定色走琥珀金。
+   纯展示：整条轨道 pointer-events:none，交互全由外层麦克风按钮的指针捕获驱动。 */
+
+.slide-to-lock {
+  --stl-amber: #f59e0b;
+  --stl-amber-strong: #d97706;
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 38px;
+  padding: 3px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-text, #111111) 6%, transparent);
+  border: 1px solid var(--color-border, #e2e4e9);
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  box-sizing: border-box;
+}
+
+html[data-theme="dark"] .slide-to-lock {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+/* 滑块划过区域的琥珀轨迹：右锚（滑块起点），高度同滑块，宽度 = 滑块 + 位移；
+   起点(thumbX=0)时宽度恰等于滑块直径且完全被滑块盖住，故不会有橙色边露在滑块右侧。 */
+.slide-to-lock__fill {
+  position: absolute;
+  right: 3px;
+  top: 50%;
+  margin-top: -16px;
+  height: 32px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--stl-amber) 18%, transparent),
+    color-mix(in srgb, var(--stl-amber) 40%, transparent)
+  );
+  pointer-events: none;
+  z-index: 0;
+}
+
+.slide-to-lock:not(.is-dragging) .slide-to-lock__fill {
+  transition: width 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* 目的地锁：轨道左端，垂直居中；滑块滑到位后正好压在其上 */
+.slide-to-lock__target {
+  position: absolute;
+  left: 3px;
+  top: 50%;
+  margin-top: -16px;
+  width: 32px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--stl-amber-strong);
+  pointer-events: none;
+  z-index: 1;
+}
+
+html[data-theme="dark"] .slide-to-lock__target {
+  color: var(--stl-amber);
+}
+
+.slide-to-lock__target-icon {
+  width: 18px;
+  height: 18px;
+  display: block;
+}
+
+/* 中间的向左箭头：轨道正中，垂直居中，指向左端的锁 */
+.slide-to-lock__chevrons {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 2px;
+  color: color-mix(in srgb, var(--stl-amber) 70%, transparent);
+  pointer-events: none;
+  z-index: 1;
+  animation: stl-chevron-breathe 1.6s ease-in-out infinite;
+}
+
+@keyframes stl-chevron-breathe {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 1; }
+}
+
+.slide-to-lock__thumb {
+  position: absolute;
+  right: 3px;
+  top: 50%;
+  margin-top: -16px;
+  z-index: 2;
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--stl-amber-strong);
+  background: var(--color-bg-card, #ffffff);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18), 0 2px 8px rgba(0, 0, 0, 0.08);
+  pointer-events: none;
+}
+
+html[data-theme="dark"] .slide-to-lock__thumb {
+  background: #2a2a2e;
+  color: var(--stl-amber);
+}
+
+.slide-to-lock:not(.is-dragging) .slide-to-lock__thumb {
+  transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.slide-to-lock__thumb-icon {
+  width: 18px;
+  height: 18px;
+  display: block;
+}
+
+/* 锁定瞬间：滑块整体变琥珀实心闪一下 */
+.slide-to-lock.is-locked .slide-to-lock__thumb {
+  background: var(--stl-amber);
+  color: #fff;
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--stl-amber) 30%, transparent);
+}
+
+.slide-to-lock.is-locked .slide-to-lock__chevrons {
+  display: none;
+}

@@ -1,0 +1,335 @@
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { useRemoteMicRegistry } from "./remoteMicStore.jsx";
+import { VoiceDictationSession, getPreferredMicDeviceId } from "../utils/voiceDictation.js";
+
+/**
+ * 本地（内置电脑麦克风）语音听写的**全局单例**状态，与 remoteMicStore（手机麦克风）同构。
+ *
+ * 旧模型：每个 DesktopChatComposerPill 各持一份 VoiceDictationSession + dictationState，
+ * 切对话时 pill 卸载/重挂，cleanup 里 cancel 掉会话 → mic 熄灭、听写中断。用户要的是相反：
+ * 切对话时 mic 保持红、光标移到新对话的 composer、听写继续。
+ *
+ * 新模型（本 store）：
+ * - 会话实例 / dictationState（idle/starting/recording/finalizing）/ 错误提到这里，
+ *   Provider 生命周期 = app 生命周期，切对话不再卸载会话。
+ * - 活跃 composer 复用 remoteMicStore 的同一套注册（各 ChatConversationPanel 在 isActive 时
+ *   经 setActiveComposer 注册；本 store 经 useRemoteMicRegistry().getActiveComposer 读取）——
+ *   手机语音与本地听写共用一份「当前活跃 composer」，无需第二套 registry。
+ * - 灰字/听写文本一律打到当前活跃 composer 的 dictationBegin/Update/Commit/Cancel。切对话时
+ *   活跃 composer 句柄变化被侦测到（面板常驻 → 句柄按面板恒稳，仅切对话时变），旧窗在途灰字
+ *   丢弃、新窗开新锚点续接，session 不断。
+ */
+
+const noop = () => {};
+
+const DEFAULT_STATE = {
+  dictationState: "idle",
+  dictationError: "",
+  locked: false,
+  dictationSpeaking: false,
+  startLocalDictation: async () => {},
+  stopLocalDictation: noop,
+  cancelLocalDictation: noop,
+  lockDictation: noop,
+  unlockDictation: noop,
+  flushDictationForSend: noop,
+};
+
+// 锁定模式下会话意外失败（非主动解锁）时的自动重启上限：连续这么多次仍拉不起就放弃锁定，
+// 避免麦克风权限被永久拒绝等情形下无限重连。
+const RELOCK_MAX_ATTEMPTS = 3;
+const RELOCK_DELAY_MS = 500;
+
+const LocalDictationContext = createContext(DEFAULT_STATE);
+
+/** pill 用：读本地听写态 + 启停动作 */
+export function useLocalDictation() {
+  return useContext(LocalDictationContext);
+}
+
+export function LocalDictationProvider({ session, children }) {
+  // session 经 ref 读取：token/base 变化不触发下面 stable 回调重建。
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
+
+  // 复用 remoteMicStore 的活跃 composer 注册（panel 已在那儿注册；此处只读）。
+  const { getActiveComposer } = useRemoteMicRegistry();
+
+  const [dictationState, setDictationState] = useState("idle");
+  const dictationStateRef = useRef("idle");
+  const setDictation = useCallback((next) => {
+    dictationStateRef.current = next;
+    setDictationState(next);
+  }, []);
+
+  // 锁定（连续免手）态：mic 常驻、发送不停、VAD 自动分段（见 voiceDictation.js continuous）。
+  const [locked, setLocked] = useState(false);
+  const lockedRef = useRef(false);
+  const setLockedState = useCallback((v) => {
+    lockedRef.current = v;
+    setLocked(v);
+  }, []);
+  // VAD 说话/静音（锁定时供 mic 图标呼吸态），非锁定恒 false。
+  const [dictationSpeaking, setDictationSpeaking] = useState(false);
+  // 锁定会话意外失败后的自动重启计数/定时器。
+  const relockRef = useRef({ count: 0, timer: null });
+  // 打破 createSession ↔ startSession 互引用：重启走 ref 读最新 startSession。
+  const startSessionRef = useRef(null);
+
+  // 当前进行中的 VoiceDictationSession（null=空闲）。
+  const sessionInstanceRef = useRef(null);
+  // 最近一次 dictationBegin 打在哪个 composer 句柄上——用于侦测切对话时的换绑。
+  const boundComposerRef = useRef(null);
+
+  const [dictationError, setDictationError] = useState("");
+  const dictationErrorTimerRef = useRef(null);
+  const flashDictationError = useCallback((message) => {
+    setDictationError(message);
+    if (dictationErrorTimerRef.current) clearTimeout(dictationErrorTimerRef.current);
+    dictationErrorTimerRef.current = setTimeout(() => setDictationError(""), 4000);
+  }, []);
+
+  // 取当前活跃 composer；若它与上次 begin 的不同（切了对话），旧窗在途灰字丢弃、新窗开新
+  // 锚点续接，后续 result 灌到新窗。mic 不断、session 续跑。
+  const bindActiveComposer = useCallback(() => {
+    const composer = getActiveComposer();
+    if (!composer) return null;
+    if (boundComposerRef.current !== composer) {
+      const prev = boundComposerRef.current;
+      if (prev) {
+        try {
+          prev.dictationCancel();
+        } catch {
+          /* 旧窗已卸载/无锚点：忽略 */
+        }
+      }
+      composer.dictationBegin();
+      boundComposerRef.current = composer;
+    }
+    return composer;
+  }, [getActiveComposer]);
+
+  const clearRelockTimer = useCallback(() => {
+    if (relockRef.current.timer) {
+      clearTimeout(relockRef.current.timer);
+      relockRef.current.timer = null;
+    }
+  }, []);
+
+  const stopLocalDictation = useCallback(
+    (commit) => {
+      const s = sessionInstanceRef.current;
+      if (!s) return;
+      if (commit) {
+        // 说完了：停采集、发 finish，等最终 result+done 由 onDone 转正（state→finalizing→idle）。
+        // 连续会话下 stop() 会同时拆掉常驻麦克风并把进行中的一段定稿（= 解锁收尾）。
+        s.stop();
+        setDictation("finalizing");
+      } else {
+        // 放弃：丢弃在途灰字、立即拆除。
+        s.cancel();
+        sessionInstanceRef.current = null;
+        getActiveComposer()?.dictationCancel();
+        boundComposerRef.current = null;
+        setDictationSpeaking(false);
+        setDictation("idle");
+      }
+    },
+    [getActiveComposer, setDictation],
+  );
+
+  const cancelLocalDictation = useCallback(() => stopLocalDictation(false), [stopLocalDictation]);
+
+  // 建会话：continuous=false 为「按一下说一段」（原行为），=true 为锁定连续（mic 常驻、VAD 分段）。
+  // onResult/onSegment*/onDone/onError 全走当前活跃 composer 的灰字锚点，切对话由 bindActiveComposer 换绑。
+  const createSession = useCallback(
+    (continuous) => {
+      const s0 = sessionRef.current || {};
+      const session = new VoiceDictationSession({
+        token: String(s0.access_token || ""),
+        serverBaseUrl: String(s0.server_base_url || ""),
+        deviceId: getPreferredMicDeviceId(),
+        continuous,
+        onResult: (text) => {
+          // 每帧取当前活跃 composer：切了对话则换绑到新窗后再灌灰字。
+          bindActiveComposer()?.dictationUpdate(text);
+        },
+        // 连续：新一段开始（检测到说话）→ 在当前活跃 composer 开一个全新灰字锚点。
+        onSegmentStart: () => {
+          const composer = getActiveComposer();
+          if (composer) {
+            composer.dictationBegin();
+            boundComposerRef.current = composer;
+          }
+        },
+        // 连续：一段静音收束（拿到最终文本）→ 灰字转正、清锚点让下段重开；会话继续、mic 不断。
+        onSegmentEnd: (finalText) => {
+          bindActiveComposer()?.dictationCommit(finalText || "");
+          boundComposerRef.current = null;
+          setDictationSpeaking(false);
+          requestAnimationFrame(() => getActiveComposer()?.focus?.());
+        },
+        onVad: (speaking) => setDictationSpeaking(speaking),
+        onDone: (finalText) => {
+          if (sessionInstanceRef.current === session) sessionInstanceRef.current = null;
+          bindActiveComposer()?.dictationCommit(finalText || "");
+          boundComposerRef.current = null;
+          setDictationSpeaking(false);
+          setDictation("idle");
+          requestAnimationFrame(() => getActiveComposer()?.focus?.());
+        },
+        onError: (message) => {
+          if (sessionInstanceRef.current === session) sessionInstanceRef.current = null;
+          bindActiveComposer()?.dictationCommit(session.lastText || "");
+          boundComposerRef.current = null;
+          setDictationSpeaking(false);
+          setDictation("idle");
+          flashDictationError(message);
+          // 锁定中的非主动失败（网络抖动/识别错误）：保持锁定并自动重启，让 mic 续命。
+          // 连续失败到上限则放弃锁定，避免权限被拒等情形无限重连。
+          if (continuous && lockedRef.current) {
+            const r = relockRef.current;
+            r.count += 1;
+            if (r.count > RELOCK_MAX_ATTEMPTS) {
+              r.count = 0;
+              setLockedState(false);
+              return;
+            }
+            clearRelockTimer();
+            r.timer = setTimeout(() => {
+              r.timer = null;
+              if (lockedRef.current) void startSessionRef.current?.(true);
+            }, RELOCK_DELAY_MS);
+          }
+        },
+      });
+      return session;
+    },
+    [getActiveComposer, bindActiveComposer, flashDictationError, setDictation, setLockedState, clearRelockTimer],
+  );
+
+  // 拉起一路会话：先干净拆掉旧会话（不定稿，避免抢锚点），再按模式建新会话。
+  const startSession = useCallback(
+    async (continuous) => {
+      if (sessionInstanceRef.current) {
+        try {
+          sessionInstanceRef.current.cancel();
+        } catch {
+          /* ignore */
+        }
+        sessionInstanceRef.current = null;
+      }
+      setDictation("starting");
+      const composer = getActiveComposer();
+      if (continuous) {
+        // 连续：静音期无灰字，锚点等 onSegmentStart（检测到说话）再开。
+        boundComposerRef.current = null;
+      } else {
+        composer?.dictationBegin();
+        boundComposerRef.current = composer || null;
+      }
+      const session = createSession(continuous);
+      sessionInstanceRef.current = session;
+      await session.start();
+      if (sessionInstanceRef.current === session && session.state === "recording") {
+        setDictation("recording");
+        relockRef.current.count = 0; // 成功拉起：清零自动重启计数
+      }
+    },
+    [getActiveComposer, createSession, setDictation],
+  );
+  startSessionRef.current = startSession;
+
+  const startLocalDictation = useCallback(async () => {
+    if (dictationStateRef.current === "finalizing") return;
+    // 锁定态下 mic 由 unlockDictation 收，普通点击不在此启停（pill 会走 unlock 分支）。
+    if (lockedRef.current) return;
+    if (dictationStateRef.current === "recording" || dictationStateRef.current === "starting") {
+      // 再点一次 = 结束并定稿（与旧 pill 行为一致）。
+      stopLocalDictation(true);
+      return;
+    }
+    await startSession(false);
+  }, [stopLocalDictation, startSession]);
+
+  // 锁定：进入连续免手听写。取消任何在跑会话后以 continuous 拉起（长按滑动锁定触发）。
+  const lockDictation = useCallback(() => {
+    relockRef.current.count = 0;
+    clearRelockTimer();
+    setLockedState(true);
+    void startSession(true);
+  }, [setLockedState, clearRelockTimer, startSession]);
+
+  // 解锁：退出连续态并把进行中的一段定稿（stop→onDone→转正+idle）。
+  const unlockDictation = useCallback(() => {
+    setLockedState(false);
+    setDictationSpeaking(false);
+    clearRelockTimer();
+    const s = sessionInstanceRef.current;
+    if (s) {
+      s.stop();
+      setDictation("finalizing");
+    } else {
+      setDictation("idle");
+    }
+  }, [setLockedState, clearRelockTimer, setDictation]);
+
+  // 发送时调用（仅锁定态）：提交已把当前灰字读走，这里丢弃当前 ASR 段并清锚点，
+  // 让后续语音开新段重识别，避免同段把已发文字续识别造成重复。mic/会话不断。
+  const flushDictationForSend = useCallback(() => {
+    const s = sessionInstanceRef.current;
+    if (s && s.continuous) s.resetSegment();
+    boundComposerRef.current = null;
+    setDictationSpeaking(false);
+  }, []);
+
+  // Provider 卸载（≈ app 退出）时放弃进行中的听写。切对话不再卸载——这才是全局单例的意义。
+  useEffect(() => {
+    const relock = relockRef.current;
+    return () => {
+      if (sessionInstanceRef.current) {
+        sessionInstanceRef.current.cancel();
+        sessionInstanceRef.current = null;
+      }
+      if (dictationErrorTimerRef.current) clearTimeout(dictationErrorTimerRef.current);
+      if (relock.timer) clearTimeout(relock.timer);
+    };
+  }, []);
+
+  const value = useMemo(
+    () => ({
+      dictationState,
+      dictationError,
+      locked,
+      dictationSpeaking,
+      startLocalDictation,
+      stopLocalDictation,
+      cancelLocalDictation,
+      lockDictation,
+      unlockDictation,
+      flushDictationForSend,
+    }),
+    [
+      dictationState,
+      dictationError,
+      locked,
+      dictationSpeaking,
+      startLocalDictation,
+      stopLocalDictation,
+      cancelLocalDictation,
+      lockDictation,
+      unlockDictation,
+      flushDictationForSend,
+    ],
+  );
+
+  return <LocalDictationContext.Provider value={value}>{children}</LocalDictationContext.Provider>;
+}

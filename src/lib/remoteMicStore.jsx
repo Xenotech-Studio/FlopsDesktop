@@ -43,6 +43,7 @@ const DEFAULT_STATE = {
 const DEFAULT_REGISTRY = {
   setActiveComposer: noop,
   clearActiveComposer: noop,
+  getActiveComposer: () => null,
 };
 
 const RemoteMicStateContext = createContext(DEFAULT_STATE);
@@ -53,7 +54,8 @@ export function useRemoteMic() {
   return useContext(RemoteMicStateContext);
 }
 
-/** panel 用：注册当前活跃 composer（stable，订阅它不会因 remoteMic 变化而重渲染） */
+/** panel 用：注册当前活跃 composer（stable，订阅它不会因 remoteMic 变化而重渲染）。
+ *  getActiveComposer 供本地听写 store（localDictationStore）读同一份活跃 composer。 */
 export function useRemoteMicRegistry() {
   return useContext(RemoteMicRegistryContext);
 }
@@ -394,10 +396,10 @@ export function RemoteMicProvider({ session, children }) {
     ],
   );
 
-  // setter 都是 useCallback([]) → 此 memo 恒不重算，registry identity 永远稳定
+  // setter/getter 都是 useCallback([]) → 此 memo 恒不重算，registry identity 永远稳定
   const registryValue = useMemo(
-    () => ({ setActiveComposer, clearActiveComposer }),
-    [setActiveComposer, clearActiveComposer],
+    () => ({ setActiveComposer, clearActiveComposer, getActiveComposer }),
+    [setActiveComposer, clearActiveComposer, getActiveComposer],
   );
 
   return (
