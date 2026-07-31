@@ -16,6 +16,9 @@ import "./RenameConversationModal.css";
 export default function RenameConversationModal({ open, initialValue, onCancel, onConfirm }) {
   const [value, setValue] = useState(initialValue || "");
   const inputRef = useRef(null);
+  // IME 合成守卫：合成进行中为 true；合成结束时间戳用于吞掉「确认合成的那次 Enter」
+  const composingRef = useRef(false);
+  const compositionEndedAtRef = useRef(0);
 
   useEscClaim(open);
 
@@ -64,8 +67,40 @@ export default function RenameConversationModal({ open, initialValue, onCancel, 
           maxLength={200}
           placeholder="输入新的对话名称"
           onChange={(e) => setValue(e.target.value)}
+          onCompositionStart={() => {
+            composingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            composingRef.current = false;
+            // 记录合成结束时刻。紧随其后（同一次按键）到达的 Enter keydown 视为
+            // 「确认合成」而非「提交表单」，需吞掉。用时间戳而非布尔位，可自动过期，
+            // 避免合成被点击/空格等非 Enter 方式结束后误吞掉之后一次正常 Enter。
+            const now =
+              (typeof performance !== "undefined" && performance.now()) ||
+              Date.now();
+            compositionEndedAtRef.current = now;
+          }}
           onKeyDown={(e) => {
+            const native = e.nativeEvent || e;
+            // 合成进行中：isComposing 为 true，或 keyCode 229（IME 占位键）
+            if (
+              composingRef.current ||
+              e.isComposing ||
+              native.isComposing ||
+              native.keyCode === 229
+            ) {
+              return;
+            }
             if (e.key === "Enter") {
+              const now =
+                (typeof performance !== "undefined" && performance.now()) ||
+                Date.now();
+              // 合成刚结束（同一次 Enter 既确认了 IME 又冒到这里），吞掉这次提交
+              if (now - compositionEndedAtRef.current < 50) {
+                compositionEndedAtRef.current = 0;
+                e.preventDefault();
+                return;
+              }
               e.preventDefault();
               submit();
             } else if (e.key === "Escape") {

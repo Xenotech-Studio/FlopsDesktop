@@ -172,10 +172,12 @@ const cmBaseTheme = EditorView.theme({
 /**
  * Cocoder 中间内容区：CodeMirror 6 编辑器（可编辑 + 防抖自动保存 + 外部改动轮询刷新）。
  * 大文件（> 512KB 或被后端截断）自动退回只读虚拟滚动视图，避免保存时截断毁文件。
- * @param {object} props { session, file:{ deviceId, path } | null, deviceName, workspaceRoot, active }
- *   active：所属对话面板是否激活（ChatPanel 常驻架构下隐藏面板仍挂载）。false 时停外部改动轮询。
+ * @param {object} props { session, file:{ deviceId, path } | null, deviceName, workspaceRoot, active, hidden }
+ *   active：本文件 tab 是否为当前激活项（且所属面板激活）。false 时停外部改动轮询。
+ *   hidden：keep-alive tab 池里非激活实例常驻挂载但隐藏（display:none）——保住已读内容/滚动/光标/未存改动，
+ *   切回秒显不重读；见 CocoderPane 的 mountedFileKeys 池（对齐底部终端面板常驻）。
  */
-export default function CocoderFileView({ session, file, deviceName = "", workspaceRoot = "", executorSupportsStat = null, onInsertSelectionRef, onUserEdit = null, safeMode = false, onToggleSafeMode, revealTarget = null, active = true }) {
+export default function CocoderFileView({ session, file, deviceName = "", workspaceRoot = "", executorSupportsStat = null, onInsertSelectionRef, onUserEdit = null, safeMode = false, onToggleSafeMode, revealTarget = null, active = true, hidden = false }) {
   const [state, setState] = useState({ status: "idle" }); // idle|loading|ok|error
   const [dark, setDark] = useState(isDarkTheme);
   const [wordWrap, setWordWrap] = useState(() => {
@@ -706,6 +708,17 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
     if (viewRef.current) viewRef.current.dispatch({ effects: wrapCompRef.current.reconfigure(wordWrap ? [EditorView.lineWrapping] : []) });
   }, [wordWrap]);
 
+  // keep-alive 池里从隐藏切回可见：CodeMirror 在 display:none 期间量不到行高/视口，切回补一次
+  // requestMeasure 让它重排（否则出现空白/错位需滚动才刷新）。只读虚拟滚动的 viewportH 由 scrollRef
+  // 上的 ResizeObserver 在 display:none→block 时自动重量，无需在此另处理。
+  useEffect(() => {
+    if (hidden) return undefined;
+    const raf = requestAnimationFrame(() => {
+      viewRef.current?.requestMeasure?.();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [hidden]);
+
   // 卸载：销毁视图 + 清定时器。
   useEffect(
     () => () => {
@@ -854,7 +867,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
   const showEditorHost = state.status !== "idle" && state.status !== "error" && mode !== "readonly";
 
   return (
-    <div className="cocoder-view">
+    <div className={`cocoder-view${hidden ? " cocoder-view--hidden" : ""}`}>
       <div className="cocoder-view-header">
         {(() => {
           const fullPath = String(file.path || "");

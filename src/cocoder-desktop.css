@@ -828,6 +828,9 @@ html[data-theme="dark"] .left-pane-cocoder .cocoder-tab-overflow-fades::after {
 
 /* ── 文件查看器 ── */
 .cocoder-view { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+/* keep-alive tab 池：非激活文件实例常驻挂载但隐藏（保住内容/滚动/光标/未存改动，切回秒显不重读）。
+   display:none 使其退出 flex 布局，激活实例独占整块 body（不与之瓜分高度）。 */
+.cocoder-view--hidden { display: none; }
 .cocoder-view--empty {
   align-items: center;
   justify-content: center;

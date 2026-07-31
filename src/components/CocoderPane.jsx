@@ -292,11 +292,6 @@ export default function CocoderPane({
     // render cycle 内被隐藏，用户看不到已选中状态，造成"要点两次才蓝"的错觉。
   };
 
-  // 编辑器内容被用户编辑：当前文件若是预览 tab → 转常驻（VS Code 语义：编辑即固定）。
-  const handleEditorUserEdit = useCallback(() => {
-    if (activeFileKey && activeFileKey === previewFileKey) onPromoteFile(activeFileKey);
-  }, [activeFileKey, previewFileKey, onPromoteFile]);
-
   // ── 底部终端面板高度：localSettings 持久化，拖拽松手时落盘 ──
   // 拖拽分隔条调整：向上拖变高。上限在拖拽开始时按 body 实际高算（编辑区至少留 ~140px）。
   const TERM_PANEL_MIN_H = 96;
@@ -408,11 +403,13 @@ export default function CocoderPane({
   // 供 breadcrumb 省略工作区前缀。优先中心 map，其次本地惰性缓存。
   const activeDeviceId = activeFile?.deviceId || "";
   const workspaceRoot = deviceWorkspaceRoots[activeDeviceId] || fetchedWsRoots[activeDeviceId] || "";
-  // 当前执行端是否支持 local_stat_file：已探明 → boolean；未探明 → null（探测中，UI 走老行为不闪）。
-  const executorSupportsStat =
-    activeDeviceId && Object.prototype.hasOwnProperty.call(statSupportedMap, activeDeviceId)
-      ? statSupportedMap[activeDeviceId]
-      : null;
+  // 某执行端是否支持 local_stat_file：已探明 → boolean；未探明 → null（探测中，UI 走老行为不闪）。
+  // keep-alive 池里每个文件实例按自己的执行端取值（隐藏实例不轮询，激活时才需要）。
+  const statFor = useCallback(
+    (deviceId) =>
+      deviceId && Object.prototype.hasOwnProperty.call(statSupportedMap, deviceId) ? statSupportedMap[deviceId] : null,
+    [statSupportedMap],
+  );
 
   // 首次遇到某执行端时探一次 stat 支持性（cocoderProbeStat 内部有模块级缓存，重复调也便宜）。
   useEffect(() => {
@@ -459,6 +456,56 @@ export default function CocoderPane({
   // 左指示器要让过它（胶囊常驻左缘，滚到其下方的 tab 同样算隐藏）。
   const [tabsHiddenCounts, setTabsHiddenCounts] = useState({ left: 0, right: 0, leadW: 0, canScrollLeft: false, canScrollRight: false });
   const openFilesKey = openFiles.map((f) => f.key).join("\0");
+
+  // ── 文件 tab keep-alive 池 ──────────────────────────────────────────────
+  // 每条被激活过的文件 tab 保留一个常驻挂载的 CocoderFileView 实例（隐藏而非卸载），切回秒显、
+  // 不重新 read_file（对齐底部终端面板常驻 + FlowDoc 文档内存缓存）。懒挂载：只有首次激活才建实例，
+  // 避免恢复会话时 N 个文件 tab 同时读文件洪泛（见 cocoder-readfile-flood）。关 tab（离开 openFiles）
+  // → 实例卸载 → 其 cleanup 兜底 flush 未保存改动。git tab 不入池（core 单例，见下方 keep-warm）。
+  const [mountedFileKeys, setMountedFileKeys] = useState([]);
+  // 当前激活的是文件 tab 时的 key（activeFile 仅在激活项为文件时非空；git / 无 → null）。
+  const activeFileTabKey = activeFile ? activeFileKey : null;
+  useEffect(() => {
+    if (!activeFileTabKey) return;
+    setMountedFileKeys((prev) => (prev.includes(activeFileTabKey) ? prev : [...prev, activeFileTabKey]));
+  }, [activeFileTabKey]);
+  // 关闭的文件 tab（不在 openFiles）→ 从池移除，其 CocoderFileView 实例卸载。
+  useEffect(() => {
+    setMountedFileKeys((prev) => {
+      const open = new Set(openFiles.filter((f) => f.kind === "file").map((f) => f.key));
+      const next = prev.filter((k) => open.has(k));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [openFilesKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  // 实际渲染的文件实例（按 openFiles 顺序 = tab 顺序，仅 file kind 且已入池）。
+  const mountedFileTabs = useMemo(
+    () => openFiles.filter((f) => f.kind === "file" && mountedFileKeys.includes(f.key)),
+    [openFiles, mountedFileKeys],
+  );
+
+  // ── Git 视图 keep-warm ─────────────────────────────────────────────────
+  // git tab ↔ 文件 tab 互切时不卸载 core <GitApp>（重挂 = 全量重跑 git log/status）：留常驻隐藏、切回秒显。
+  // 硬约束：core 的 GitProvider/HostBridge 是模块级单例，同一时刻只能一个 <GitApp> 存活——故只保温
+  //「最近激活的那条 git tab」，切到另一条 git 仓库仍换 key 重挂（不可避免）。paneActive=false（对话切走）
+  // 时清空保温并整体不渲染，把单例让给另一个对话的 git 视图（对齐宿主原 isActive 门控，跨对话行为不变）。
+  const [warmGit, setWarmGit] = useState(null); // { deviceId, path } | null
+  useEffect(() => {
+    if (!paneActive) {
+      setWarmGit(null); // 对话切走：清空保温并卸载（把 core 单例让给另一个对话的 git 视图）
+    } else if (gitView && gitView.deviceId && gitView.path) {
+      setWarmGit(gitView); // 激活某 git tab（或切回一个 git 为激活项的对话）：记为保温对象
+    }
+    // 激活项是文件 tab（gitView 空）时不动 warmGit：保住上一条 git tab 常驻隐藏、切回秒显。
+  }, [paneActive, gitView?.deviceId, gitView?.path]);
+  // 保温的 git tab 被关闭（离开 openFiles）→ 卸载。
+  const openGitKeysStr = openFiles.filter((f) => f.kind === "git").map((f) => `${f.deviceId}\0${f.path}`).join("");
+  useEffect(() => {
+    setWarmGit((cur) =>
+      cur && openFiles.some((f) => f.kind === "git" && f.deviceId === cur.deviceId && f.path === cur.path) ? cur : null,
+    );
+  }, [openGitKeysStr]); // eslint-disable-line react-hooks/exhaustive-deps
+  // 保温实例是否正显示：仅当激活项正是这条保温 git tab（否则隐藏，让位给文件实例/空态）。
+  const gitVisible = !!(gitView && warmGit && gitView.deviceId === warmGit.deviceId && gitView.path === warmGit.path);
 
   const syncTabsScrollOverflow = useCallback(() => {
     const el = tabsScrollRef.current;
@@ -864,36 +911,59 @@ export default function CocoderPane({
       </div>
 
       <div className="left-pane-cocoder__body" ref={paneBodyRef}>
-        <CocoderFileView
-          session={session}
-          file={activeFile}
-          deviceName={activeFile ? deviceLabels[activeFile.deviceId] || activeFile.deviceId : ""}
-          workspaceRoot={workspaceRoot}
-          executorSupportsStat={executorSupportsStat}
-          onInsertSelectionRef={onInsertSelectionRef}
-          onUserEdit={handleEditorUserEdit}
-          safeMode={safeMode}
-          onToggleSafeMode={onToggleSafeMode}
-          revealTarget={revealTarget}
-          active={paneActive}
-        />
+        {/* keep-alive 池：每条被激活过的文件 tab 一个常驻实例，仅激活项可见（display:none 隐藏其余），
+            切回秒显不重读。空池（无文件 tab / 仅 git·终端 tab）时渲染单个空态占位。
+            revealTarget 只发给激活实例——它自带 fileKey 门控（runReveal 校验），避免隐藏实例误触发。 */}
+        {mountedFileTabs.length === 0 ? (
+          <CocoderFileView session={session} file={null} active={false} />
+        ) : (
+          mountedFileTabs.map((f) => {
+            const isActiveTab = f.key === activeFileKey;
+            return (
+              <CocoderFileView
+                key={f.key}
+                session={session}
+                file={f}
+                deviceName={deviceLabels[f.deviceId] || f.deviceId}
+                workspaceRoot={deviceWorkspaceRoots[f.deviceId] || fetchedWsRoots[f.deviceId] || ""}
+                executorSupportsStat={statFor(f.deviceId)}
+                onInsertSelectionRef={onInsertSelectionRef}
+                onUserEdit={() => {
+                  if (f.key === previewFileKey) onPromoteFile(f.key);
+                }}
+                safeMode={safeMode}
+                onToggleSafeMode={onToggleSafeMode}
+                revealTarget={isActiveTab ? revealTarget : null}
+                active={paneActive && isActiveTab}
+                hidden={!isActiveTab}
+              />
+            );
+          })
+        )}
       </div>
 
       {/* Git Graph 视图：作为「当前激活 tab」的内容盖住 body（叠层，起点在 tab 栏下方，见 css top 偏移），
           tab 栏保持可见可切换。大卡片 position:relative + overflow:hidden，圆角天然裁剪。
-          key 绑 (deviceId,path)：切到另一个 git tab（不同仓库/子模块）时整体重挂。
+          keep-warm：切到文件 tab 时不卸载而是隐藏（display:none 的 contents 包裹，不扰乱 .cocoder-git-view
+          的 absolute 定位）——切回秒显、不重跑 git log。
+          key 只绑保温 tab 的 deviceId（不含 path）：切到同设备的另一条 git tab（仓库/子模块）时保持同一
+          <CocoderGitView>/<GitApp> 实例，只让 rootPath prop 变化，由 CocoderGitView 内部就地热切仓库
+          （provider.setRepo + 缓存/事件重推），不卸载重挂、不重跑全量 git log；换设备才换 key 重挂。
+          core 单例约束仍满足（任一时刻仅一个 <GitApp>）。paneActive=false 时整体不渲染。
           双击子模块经 onOpenSubmoduleRepo→openCocoderGitGraph 另开一条 git tab（不在本 tab 内导航）。 */}
-      {gitView && gitView.deviceId && gitView.path ? (
-        <CocoderGitView
-          key={`${gitView.deviceId}:${gitView.path}`}
-          session={session}
-          deviceId={gitView.deviceId}
-          deviceName={deviceLabels[gitView.deviceId] || gitView.deviceId}
-          rootPath={gitView.path}
-          onOpenFileAtLine={onOpenFileAtLine}
-          onOpenTerminal={onOpenTerminal}
-          onOpenSubmoduleRepo={onOpenGitGraph}
-        />
+      {paneActive && warmGit && warmGit.deviceId && warmGit.path ? (
+        <div style={{ display: gitVisible ? "contents" : "none" }}>
+          <CocoderGitView
+            key={warmGit.deviceId}
+            session={session}
+            deviceId={warmGit.deviceId}
+            deviceName={deviceLabels[warmGit.deviceId] || warmGit.deviceId}
+            rootPath={warmGit.path}
+            onOpenFileAtLine={onOpenFileAtLine}
+            onOpenTerminal={onOpenTerminal}
+            onOpenSubmoduleRepo={onOpenGitGraph}
+          />
+        </div>
       ) : null}
 
     </aside>

@@ -62,7 +62,7 @@
 }
 
 .rename-modal-input:focus {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, #d97757 70%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-text, #111) 55%, transparent);
 }
 
 .rename-modal-input::placeholder {
@@ -98,16 +98,17 @@
 }
 
 .rename-modal-btn--proceed {
-  background: #d97757;
-  color: #fff;
+  background: var(--color-text, #111);
+  color: var(--color-bg, #fff);
 }
 
 .rename-modal-btn--proceed:hover {
-  background: #c8633f;
+  background: color-mix(in srgb, var(--color-text, #111) 80%, transparent);
 }
 
 .rename-modal-btn--proceed:disabled {
-  background: color-mix(in srgb, #d97757 45%, var(--color-bg, #fff));
+  background: color-mix(in srgb, var(--color-text, #111) 35%, var(--color-bg, #fff));
+  color: var(--color-text-muted, #999);
   cursor: not-allowed;
 }
 

@@ -122,8 +122,23 @@ function localCmds() {
   ];
 }
 
+/* ── 跨挂载 payload 缓存（按 deviceId + tab rootPath）──────────────────────────
+ * provider 每次产出 panelData / localChangesData 都顺手写入这里（mount 首刷、动作刷新、
+ * commit 收尾、切仓库刷新全覆盖）。Desktop 侧（CocoderGitView）在热切换仓库时先读缓存瞬时
+ * 铺满 core，再等真数据 revalidate——消除「空窗 / 上一个仓库数据残留」的可见闪烁。
+ * 键用「tab 的 rootPath」（可能是子目录，未必是 rev-parse 解析后的 toplevel），与 CocoderGitView
+ * 持有的 repoPath 对齐，避免查不中。 */
+const _payloadCache = new Map(); // `${deviceId}\0${rootPath}` -> { panel?, local? }
+
+/** Desktop 侧读缓存：命中返回 { panel?, local? }，未命中 null。 */
+export function readGitPayloadCache(deviceId, rootPath) {
+  return _payloadCache.get(`${String(deviceId || "")}\0${String(rootPath || "")}`) || null;
+}
+
 /**
  * 创建绑定到 (session, deviceId, rootPath) 的 GitProvider。
+ * rootPath 可经 setRepo 热切换（同一 provider 实例改指另一个仓库），供宿主在切 git tab 时
+ * 复用同一 <GitApp> 而不卸载重挂——见 CocoderGitView 的说明。
  * @param {object} opts { session, deviceId, rootPath, notify?(message, level) }
  */
 export function createCocoderGitProvider(opts) {
@@ -144,6 +159,17 @@ export function createCocoderGitProvider(opts) {
   };
 
   const notify = (msg, level = "error") => ctx.notify(String(msg || ""), level);
+
+  // 把刚产出的 payload 写入跨挂载缓存（键随 ctx.rootPath 走，setRepo 后自动落到新仓库槽）。
+  const cacheKey = () => `${ctx.deviceId}\0${ctx.rootPath}`;
+  const cachePanel = (payload) => {
+    const k = cacheKey();
+    _payloadCache.set(k, { ...(_payloadCache.get(k) || {}), panel: payload });
+  };
+  const cacheLocal = (payload) => {
+    const k = cacheKey();
+    _payloadCache.set(k, { ...(_payloadCache.get(k) || {}), local: payload });
+  };
 
   // 致命错误上报（当前唯一来源：目标目录不是 Git 仓库）。幂等——宿主据此渲染友好错误面板
   // 并卸载 core <App>，此后不再有命令下发。onFatal 由 CocoderGitView 注入。
@@ -261,7 +287,7 @@ export function createCocoderGitProvider(opts) {
     ctx.submodulePaths = new Set(submodules.map((s) => s.path));
     const remotes = parseLines(r(3).out);
     ctx.lastRemotes = remotes;
-    return {
+    const payload = {
       type: "panelData",
       commits: parseCommits(r(0).out, parseShaSet(r(1).out)),
       currentBranch: branchData.currentBranch,
@@ -284,6 +310,8 @@ export function createCocoderGitProvider(opts) {
       pushForce: readPref(PREF_PUSH_FORCE, false) === true,
       layoutState: readPref(PREF_LAYOUT, null) || {},
     };
+    cachePanel(payload);
+    return payload;
   }
 
   function buildLocalPayload(results, base) {
@@ -299,7 +327,7 @@ export function createCocoderGitProvider(opts) {
       : undefined;
     const hasParent = r(5).code === 0 && r(5).out.trim() !== "";
     const stagedForAmend = hasParent ? parseNameStatus(r(6).out) : undefined;
-    return {
+    const payload = {
       type: "localChangesData",
       unstaged,
       staged,
@@ -307,6 +335,8 @@ export function createCocoderGitProvider(opts) {
       lastCommitInfo,
       stagedForAmend,
     };
+    cacheLocal(payload);
+    return payload;
   }
 
   async function refreshPanel() {
@@ -934,6 +964,23 @@ export function createCocoderGitProvider(opts) {
 
     /** 非契约方法：CocoderGitView 拿解析后的 repo root（复制绝对路径 / 打开终端用）。 */
     _getResolvedRoot: () => ctx.root || ctx.rootPath,
+
+    /**
+     * 非契约方法：把本 provider 热切到另一个仓库（同一实例改指 newRootPath），清掉上一个仓库的
+     * 解析/致命/子模块/remote 缓存。provider 身份不变——core 经 useGit() 拿到的仍是同一对象，
+     * 之后的所有命令自动打到新仓库，无需重挂 <GitApp>。刷新数据由调用方（CocoderGitView）经
+     * emitHostEvent 主动推（core 自身只在 mount 拉一次）。
+     */
+    setRepo: (newRootPath) => {
+      const p = String(newRootPath || "");
+      if (p === ctx.rootPath) return;
+      ctx.rootPath = p;
+      ctx.root = null;
+      ctx.rootPromise = null;
+      ctx.fatal = null;
+      ctx.submodulePaths = null;
+      ctx.lastRemotes = [];
+    },
   };
 
   // 读方法统一包 safeRead：把任何 reject（非仓库 / 执行端离线 / 意外抛错）收敛成 resolve(null)，

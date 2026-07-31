@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Monitor } from "lucide-react";
 import { setGitProvider, setHostBridge } from "../git-util-ui-core/hostContext.js";
+import { emitHostEvent } from "../git-util-ui-core/hostEvents.js";
 import { App as GitApp } from "../git-util-ui-core/App.jsx";
-import { createCocoderGitProvider } from "../lib/cocoderGitAdapter/cocoderGitProvider.js";
+import { createCocoderGitProvider, readGitPayloadCache } from "../lib/cocoderGitAdapter/cocoderGitProvider.js";
 import { createCocoderGitHostBridge } from "../lib/cocoderGitAdapter/cocoderGitHostBridge.js";
 import { ensureGitCoreStylesInjected, GIT_SCOPE_CLASS } from "../lib/cocoderGitAdapter/scopedCss.js";
 import "../cocoder-git-desktop.css";
@@ -199,6 +200,10 @@ export default function CocoderGitView({
     [deviceId, onOpenSubmoduleRepo],
   );
 
+  // provider/bridge 身份对 repoPath「稳定」——repoPath 刻意不入依赖：切到同设备另一个仓库时
+  // 不重建 provider（重建=换单例=core useGit() 拿到旧引用直到重渲染），而是保留同一实例、经下方
+  // repo 热切效应调 provider.setRepo(repoPath) 改指新仓库。首次创建 / 换设备 / 重试时才重建，
+  // 那几种情况本组件的 key（deviceId+reloadNonce）也会变→整体重挂，天然对齐。
   const { provider, bridge } = useMemo(() => {
     const p = createCocoderGitProvider({ session, deviceId, rootPath: repoPath, notify, pickResetMode, onFatal });
     const b = createCocoderGitHostBridge({
@@ -210,7 +215,9 @@ export default function CocoderGitView({
     });
     return { provider: p, bridge: b };
     // reloadNonce 入依赖：重试时强制重建 provider（清掉旧 ctx.fatal，重跑 rev-parse）。
-  }, [session, deviceId, repoPath, notify, pickResetMode, onFatal, openFileFromGit, onOpenTerminal, openSubmoduleRepo, reloadNonce]);
+    // repoPath 用于创建时的初值但不入依赖（见上），故加 eslint-disable。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session, deviceId, notify, pickResetMode, onFatal, openFileFromGit, onOpenTerminal, openSubmoduleRepo, reloadNonce]);
 
   // 每次渲染重申单例：children（GitApp）在本组件 render 之后才渲染，注入先于消费；
   // 幂等赋值，也兜底「其它实例曾覆盖单例」的场景。
@@ -230,6 +237,51 @@ export default function CocoderGitView({
     applyLayoutStateToDom(scopeRef.current, bridge.getLayoutState?.());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [deviceId, repoPath]);
+
+  // ── Repo 热切换：同设备切到另一条 git tab 时，本组件与 <GitApp> 均不重挂（key 只含 deviceId），
+  // 而是就地把稳定 provider 改指新仓库并主动重推数据。core 自身只在 mount 拉一次（App.jsx
+  // useEffect([])），切仓库不触发它自刷——故这里驱动整个刷新：
+  //   1) 先用 provider 的跨挂载缓存瞬时铺满（命中=秒显该仓库上次数据；未命中=推最小空骨架 +
+  //      正确仓库名）——两者都避免「上一个仓库数据残留 / 全白空窗」的可见闪。
+  //   2) 再拉真数据 revalidate，完成即经事件覆盖（panelData 驱动图/侧栏；localChangesData 驱动
+  //      本地改动视图，仅当其挂载时有订阅者，未挂载则无害丢弃）。
+  // 首次挂载跳过：core 的 mount 效应已按初始 repoPath 拉过一遍，避免双拉。
+  const didSwitchMountRef = useRef(false);
+  useEffect(() => {
+    if (!didSwitchMountRef.current) {
+      didSwitchMountRef.current = true;
+      return undefined;
+    }
+    provider.setRepo(repoPath);
+
+    const cached = readGitPayloadCache(deviceId, repoPath);
+    if (cached?.panel) {
+      emitHostEvent("panelData", cached.panel);
+    } else {
+      const base = repoPath.replace(/\/+$/, "");
+      const name = base.slice(base.lastIndexOf("/") + 1) || base || repoPath;
+      emitHostEvent("panelData", {
+        type: "panelData",
+        commits: [], currentBranch: "", branches: [], remotes: [], tags: [], submodules: [],
+        localChangesCount: 0, refsForGraph: null,
+        repoName: name,
+        repoTabLabel: repoPath.length > 40 ? `${repoPath.slice(0, 37)}...` : repoPath,
+      });
+    }
+    if (cached?.local) emitHostEvent("localChangesData", cached.local);
+
+    let cancelled = false;
+    (async () => {
+      const panel = await provider.getPanelData();
+      if (!cancelled && panel) emitHostEvent("panelData", panel);
+      const local = await provider.getLocalChanges();
+      if (!cancelled && local) emitHostEvent("localChangesData", local);
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // provider 对 repoPath 稳定；换设备/重试才换 provider，那时 key 也变→整体重挂→ref 复位跳过。
+  }, [deviceId, repoPath, provider]);
 
   return (
     <div
@@ -259,7 +311,7 @@ export default function CocoderGitView({
               onRetry={retry}
             />
           ) : (
-            <GitApp key={`${deviceId}:${repoPath}:${reloadNonce}`} beforeRepoTab={beforeRepoTab} />
+            <GitApp key={`${deviceId}:${reloadNonce}`} beforeRepoTab={beforeRepoTab} />
           )}
         </GitViewErrorBoundary>
       </div>

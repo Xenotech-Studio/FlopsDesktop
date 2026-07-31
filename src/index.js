@@ -17,6 +17,7 @@ import EncryptionReloginOverlay from "./components/EncryptionReloginOverlay.jsx"
 import SettingsTab from "./components/SettingsTab.jsx";
 import ChatTab from "./components/ChatTab.jsx";
 import { RemoteMicProvider } from "./lib/remoteMicStore.jsx";
+import { LocalDictationProvider } from "./lib/localDictationStore.jsx";
 import BeaconReporter from "./lib/BeaconReporter.jsx";
 import { runInboxStreamLoop } from "./lib/streamInbox.js";
 import "./app.css";
@@ -2347,6 +2348,7 @@ function App() {
 
   return (
     <RemoteMicProvider session={session}>
+    <LocalDictationProvider session={session}>
     <BeaconReporter session={session} />
     <div className="app-page">
       <div className="app-shell">
@@ -2753,6 +2755,7 @@ function App() {
       />
       <EncryptionReloginOverlay session={session} onLogout={handleLogout} />
     </div>
+    </LocalDictationProvider>
     </RemoteMicProvider>
   );
 }
