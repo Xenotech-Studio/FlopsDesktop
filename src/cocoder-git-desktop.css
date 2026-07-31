@@ -548,6 +548,18 @@ html[data-theme="dark"] .cocoder-git-scope button.diff-view-btn:not(.active):hov
 }
 .cocoder-git-scope .top-bar-tabs {
   gap: 0;
+  /* C2b) 顶栏中段留白：core 的 .top-bar 是 justify-content:space-between 且【无 gap】，
+        .top-bar-tabs 又是 flex:1 —— 它吃满剩余空间，盒边直接抵住左侧 left-heading /
+        右侧 top-bar-right（零间距）。当两侧内容变宽、剩余空间 < max-width:50% 时，
+        居中的路径标签、以及横跨整盒的 loading 条（.top-bar-tabs-loading 绝对定位
+        left:0/right:0，铺满盒宽）都贴死在邻居上。
+     用左右 margin（而非 padding）留白：margin 在盒外，能把「整盒」——连带那条按
+        padding-box 铺到盒边、padding 根本 inset 不到的绝对定位 loading 条——一起从两侧
+        邻居推开 12px；padding 只会缩居中文字、loading 条仍贴边，达不到「路径+加载线成组
+        留白」的诉求。flex:1 仍在 (available − 24px) 内继续 grow 并居中，max-width:50% 不受影响。
+     12px 与 .top-bar 自身 padding:0 12px 同一间距刻度。 */
+  margin-left: 12px;
+  margin-right: 12px;
 }
 
 /* C3) 设备标识：core 新增 beforeRepoTab prop，外壳层在 TopBar 仓库路径标签（.tab）之前
@@ -684,4 +696,13 @@ html[data-theme="dark"] .cocoder-git-scope button.diff-view-btn:not(.active):hov
 .cocoder-git-scope .graph-row.selected:not(.graph-row-head) .graph-msg,
 .cocoder-git-scope .graph-row.selected:not(.graph-row-head) .graph-col {
   color: var(--color-text, #ededed);
+}
+
+/* J) diff hunk header：core 的 .local-changes-diff-visual .diff-hunk-header 带 border-left:3px solid
+   var(--accent)，蓝色粗条没必要。core 经 scopedCss 前缀后是
+   .cocoder-git-scope .local-changes-diff-visual .diff-hunk-header (0,3,0)；只写 .cocoder-git-scope
+   .diff-hunk-header 是 (0,2,0) 输。补齐 .local-changes-diff-visual 也只打平 (0,3,0)——scopedCss
+   appendChild 注入更晚，平局 core 仍赢（见 cocoder-git-desktop-override-loses-ties），故加 !important 一锤定音。 */
+.cocoder-git-scope .local-changes-diff-visual .diff-hunk-header {
+  border-left: none !important;
 }
