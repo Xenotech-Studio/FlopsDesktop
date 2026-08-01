@@ -2105,6 +2105,8 @@ class RuntimeService:
             capabilities.append("executor.cursor.agent")
         if claude_cli.claude_cli_available():
             capabilities.append("executor.claude.agent")
+        # terminal.py 在所有平台上都有（含 read_scrollback/list_sessions），总是可用的。
+        capabilities.append("executor.terminal")
         if _detect_conda_available():
             capabilities.append("executor.command.conda")
         if _detect_wsl_available():
