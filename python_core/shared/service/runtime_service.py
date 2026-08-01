@@ -1087,6 +1087,34 @@ class RuntimeService:
             self.store.save(session)
         return session
 
+    def _base_executor_capabilities(self) -> List[str]:
+        """runtime_info 和 _get_executor_capabilities_list 共享的基础能力。
+
+        两处各自追加快照特有的扩展（background / task.* / skills.invoke），
+        但平台检测（terminal / agent / conda / wsl）集中在一处，杜绝岔开。"""
+        caps: List[str] = [
+            "executor.command.exec",
+            "executor.command.env_profile",
+            "executor.files.list",
+            "executor.files.search",
+            "executor.files.read",
+            "executor.files.write",
+            "executor.files.delete",
+            "executor.project.run_summary",
+            "executor.skills.install",
+        ]
+        # terminal.py 在所有平台上都有（含 read_scrollback/list_sessions），总是可用的。
+        caps.append("executor.terminal")
+        if cursor_cli.cursor_cli_available():
+            caps.append("executor.cursor.agent")
+        if claude_cli.claude_cli_available():
+            caps.append("executor.claude.agent")
+        if _detect_conda_available():
+            caps.append("executor.command.conda")
+        if _detect_wsl_available():
+            caps.append("executor.command.wsl")
+        return caps
+
     def _device_info(self) -> Dict[str, str]:
         cfg = self.config_store.load()
         return {
@@ -2090,27 +2118,7 @@ class RuntimeService:
         with self._executor_lock:
             state = dict(self._executor_state)
         session = self.store.load()
-        capabilities = [
-            "executor.command.exec",
-            "executor.command.env_profile",
-            "executor.files.list",
-            "executor.files.search",
-            "executor.files.read",
-            "executor.files.write",
-            "executor.files.delete",
-            "executor.project.run_summary",
-            "executor.skills.install",
-        ]
-        if cursor_cli.cursor_cli_available():
-            capabilities.append("executor.cursor.agent")
-        if claude_cli.claude_cli_available():
-            capabilities.append("executor.claude.agent")
-        # terminal.py 在所有平台上都有（含 read_scrollback/list_sessions），总是可用的。
-        capabilities.append("executor.terminal")
-        if _detect_conda_available():
-            capabilities.append("executor.command.conda")
-        if _detect_wsl_available():
-            capabilities.append("executor.command.wsl")
+        capabilities = self._base_executor_capabilities()
         # 给 CLI 自动 restart core 用:本机正在跑的 executor 后台任务数。
         # CLI 检测到 cli 自带 expected_core_version != 当前 core_version 时,只在这个
         # 数为 0 才自动 restart;否则警告等用户先停任务,避免误杀长跑进程。
@@ -5216,34 +5224,18 @@ class RuntimeService:
         )
 
     def _get_executor_capabilities_list(self) -> List[str]:
-        """与 get_executor_config() / runtime_info 一致，用于 WS 建连与连接内 update_capabilities。"""
-        caps: List[str] = [
-            "executor.command.exec",
-            "executor.command.env_profile",
+        """与 get_executor_config() / runtime_info 一致，用于 WS 建连与连接内 update_capabilities。
+
+        在 _base_executor_capabilities 上追加 WS 路径独有的能力（后台/task/skills.invoke）。"""
+        caps = self._base_executor_capabilities()
+        caps.extend([
             "executor.command.background",
-            "executor.files.list",
-            "executor.files.search",
-            "executor.files.read",
-            "executor.files.write",
-            "executor.files.delete",
-            "executor.project.run_summary",
-            "executor.skills.install",
             "executor.skills.invoke",
             "executor.task.list",
             "executor.task.stop",
             "executor.task.wait",
             "executor.task.detail",
-        ]
-        if os.name == "posix":
-            caps.append("executor.terminal")
-        if cursor_cli.cursor_cli_available():
-            caps.append("executor.cursor.agent")
-        if claude_cli.claude_cli_available():
-            caps.append("executor.claude.agent")
-        if _detect_conda_available():
-            caps.append("executor.command.conda")
-        if _detect_wsl_available():
-            caps.append("executor.command.wsl")
+        ])
         return caps
 
     def _list_workspace_skills_for_redis(self) -> List[Dict[str, Any]]:
