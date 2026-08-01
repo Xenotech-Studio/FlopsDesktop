@@ -120,13 +120,8 @@ html[data-theme="dark"] .cocoder-tree-row--drag-over:hover {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-weight: 400;
-  opacity: 0.75;
-}
-.cocoder-tree-root-sep {
-  flex: 0 0 auto;
-  white-space: nowrap;
-  font-weight: 400;
-  opacity: 0.5;
+  color: var(--color-text-subtle, #737373);
+  margin-left: 5px;
 }
 .cocoder-tree-root-path {
   flex: 0 2 auto;
@@ -136,10 +131,10 @@ html[data-theme="dark"] .cocoder-tree-row--drag-over:hover {
   white-space: nowrap;
   font-weight: 600;
 }
-/* 暗色：行文字是浅色压在深底上，同样的 opacity 比浅色主题掉得更狠（浅色是深字压白底，
-   降透明只是变灰；暗色降透明是往背景里沉）。两段各上调一档，保持可读又仍低于根目录名。 */
-html[data-theme="dark"] .cocoder-tree-root-device { opacity: 0.85; }
-html[data-theme="dark"] .cocoder-tree-root-sep { opacity: 0.6; }
+/* 文件树行暗色下不用纯白，跟正文一致走 --color-text-secondary */
+html[data-theme="dark"] .cocoder-tree-row { color: var(--color-text-secondary); }
+/* 根目录名亮暗色都走 primary，不打折扣 */
+.cocoder-tree-name--root .cocoder-tree-root-path { color: var(--color-text-primary); }
 .cocoder-tree-chevron { transition: transform 0.12s ease; }
 .cocoder-tree-chevron--open { transform: rotate(90deg); }
 
