@@ -601,7 +601,7 @@ export default function CocoderPane({
     for (const f of openFiles) nameCounts.set(f.name, (nameCounts.get(f.name) || 0) + 1);
     const out = {};
     for (const f of openFiles) {
-      if ((nameCounts.get(f.name) || 0) <= 1) continue;
+      if (f.kind !== "git" && (nameCounts.get(f.name) || 0) <= 1) continue;
       const device = deviceLabels[f.deviceId] || "";
       const rootBase = pathBasename(deviceWorkspaceRoots[f.deviceId] || "") || "";
       const suffix = [device, rootBase].filter(Boolean).join(" / ");
