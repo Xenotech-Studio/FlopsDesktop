@@ -102,7 +102,44 @@ html[data-theme="dark"] .cocoder-tree-row--drag-over:hover {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.cocoder-tree-name--root { font-weight: 600; }
+/* 根行标签：「设备名 / 根目录名」两段。父级从 .cocoder-tree-name 继承 overflow:hidden 作裁剪兜底，
+   但自身改 flex 容器后 text-overflow 对它已无意义——省略号由两个子 span 各自负责。
+   截断优先级照抄顶部文件 tab（见 .cocoder-file-tab-disambig）：设备名 flex-shrink=10000
+   远大于根目录名(=2)，空间不够时设备名先省略；min-width:2ch 留 ~1 字符 + 省略号地板，
+   撞底后 flex 冻结设备名、收缩转给根目录名。flex-basis 必须显式 auto——`flex:0 10000` 简写
+   会把 basis 解成 0%，grow=0 下该 span 直接塌到 min-width 地板、与内容无关。 */
+.cocoder-tree-name--root {
+  display: flex;
+  align-items: center;
+  font-weight: 600;
+}
+.cocoder-tree-root-device {
+  flex: 0 10000 auto;
+  min-width: 2ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 400;
+  opacity: 0.75;
+}
+.cocoder-tree-root-sep {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  font-weight: 400;
+  opacity: 0.5;
+}
+.cocoder-tree-root-path {
+  flex: 0 2 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+/* 暗色：行文字是浅色压在深底上，同样的 opacity 比浅色主题掉得更狠（浅色是深字压白底，
+   降透明只是变灰；暗色降透明是往背景里沉）。两段各上调一档，保持可读又仍低于根目录名。 */
+html[data-theme="dark"] .cocoder-tree-root-device { opacity: 0.85; }
+html[data-theme="dark"] .cocoder-tree-root-sep { opacity: 0.6; }
 .cocoder-tree-chevron { transition: transform 0.12s ease; }
 .cocoder-tree-chevron--open { transform: rotate(90deg); }
 
