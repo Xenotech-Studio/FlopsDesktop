@@ -9,8 +9,9 @@
  * 省略（truncated:true）——单条 git 命令输出超 200KB 的（超大 diff / 深分页 rev-list）
  * 在尾部标注截断，不做分页（行区间模式同样只能触及头部 200KB，分页无意义）。
  *
- * 仅支持 POSIX 执行端（macOS/Linux；脚本对 bash/zsh 双兼容、shlex 可解析）。
- * Windows 执行端由调用方（provider）用路径形态预判并直接报错。
+ * 本文件是 POSIX 执行端（macOS/Linux；脚本对 bash/zsh 双兼容、shlex 可解析）的实现；
+ * Windows 执行端见同目录 gitBatchPs.js（同协议、同返回形状的 PowerShell 版），
+ * 由调用方（provider）按路径形态二选一。
  */
 
 import { cocoderExecCommand, cocoderReadFile } from "../cocoderFs.js";
@@ -34,7 +35,11 @@ function newNonce() {
  * 跑一批 git 命令。cmds 每项：
  *   { args: string[] }            → `git -C <cwd||repoPath> <args...>`（逐 token 单引号，绝对安全）
  *   { args, cwd }                 → 覆盖该条命令的仓库目录（子模块场景）
- *   { raw: string }               → 原样 shell 片段（仅限内部构造的可信片段；可引用 $GUD 临时目录）
+ *   { ancestry: { logIdx } }      → 取批内第 logIdx 条命令输出（log 窗口）的首字段 sha，与
+ *                                   `rev-list HEAD` 求交集，即「窗口内且在 HEAD 祖先链上」的 sha。
+ *                                   membership 在执行端全量算（rev-list HEAD 可能几十万行，只回传
+ *                                   交集），避开 200KB 读取上限。这条是唯一需要 shell 管道能力的命令，
+ *                                   故做成结构化命令而非裸 shell 片段——PowerShell 后端才有等价实现。
  * 每条命令统一被 `{ ...; } > "$GUD/i.out" 2>&1` 包裹，互不影响、逐条给退出码。
  *
  * @param {object} p { session, deviceId, repoPath, cmds, signal }
@@ -48,8 +53,9 @@ export async function runGitBatch({ session, deviceId, repoPath, cmds, signal })
   const dir = `/tmp/.cocoder-git-${nonce}`;
   const lines = [`GUD=${shq(dir)}`, `mkdir -p "$GUD" || exit 9`];
   list.forEach((c, i) => {
-    const body = c.raw
-      ? String(c.raw)
+    const body = c.ancestry
+      ? `git -C ${shq(repoPath)} rev-list HEAD 2>/dev/null | sort >"$GUD/rl.tmp"; ` +
+        `cut -d "$(printf '\\037')" -f1 "$GUD/${Number(c.ancestry.logIdx) || 0}.out" | sort | comm -12 "$GUD/rl.tmp" -`
       : `git -C ${shq(c.cwd || repoPath)} ${(c.args || []).map(shq).join(" ")}`;
     lines.push(`{ ${body} ; } >"$GUD/${i}.out" 2>&1`);
     lines.push(`printf 'GUCODE:${i}:%s\\n' "$?"`);
@@ -91,7 +97,8 @@ export async function runGitBatch({ session, deviceId, repoPath, cmds, signal })
   return results;
 }
 
-/** 从路径形态推断 Windows 执行端（与 cocoderFs.looksLikeWindowsPath 同口径；批量脚本不支持 PowerShell）。 */
+/** 从路径形态推断 Windows 执行端（与 cocoderFs.looksLikeWindowsPath 同口径）：
+ *  devices 接口不上报 OS，路径形态是这一层唯一的信号，provider 据此在两个批量后端之间选一个。 */
 export function isWindowsPath(p) {
   const s = String(p || "");
   if (/^[a-zA-Z]:[\\/]/.test(s)) return true;

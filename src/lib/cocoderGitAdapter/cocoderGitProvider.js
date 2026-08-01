@@ -10,12 +10,14 @@
  * 的横幅。动作失败也照样 resolve 刷新后的数据（core 的 runPanelAction 若拿不到
  * resolve 会把 loading 永久挂起）。
  *
- * 仅支持 POSIX 执行端；Windows 执行端在 ensureRoot 即报错（批量脚本不写 PowerShell 版）。
+ * 执行端 OS 无关：批量命令通道按路径形态选后端（POSIX sh → gitBatch.js，Windows → gitBatchPs.js），
+ * 两者协议与返回形状一致，本文件只组装 { args, cwd } / { ancestry } 这类与 shell 无关的命令。
  */
 
 import { cocoderReadFile, pathBasename } from "../cocoderFs.js";
 import { emitHostEvent } from "../../git-util-ui-core/hostEvents.js";
-import { runGitBatch, isWindowsPath, shq } from "./gitBatch.js";
+import { runGitBatch, isWindowsPath } from "./gitBatch.js";
+import { runGitBatchPs } from "./gitBatchPs.js";
 import {
   parseCommits,
   parseShaSet,
@@ -44,6 +46,12 @@ const PREF_RESET_MODE = "cocoderGit.graphResetMode";
  *  中文："fatal: 不是一个 git 仓库（或者任何父目录）：.git" —— 宽松匹配「不是…git…仓库/版本库」。 */
 const NOT_A_REPO_RE = /not a git repository|不是(?:一个)?\s*git\s*(?:仓库|版本库)/i;
 
+/** 绝对路径判定（POSIX /、Windows 盘符 C:/ 或 C:\、UNC \\host）：rev-parse --show-toplevel 的健全性检查。 */
+const isAbsolutePath = (p) => {
+  const s = String(p || "");
+  return s.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(s) || s.startsWith("\\\\");
+};
+
 const readPref = (key, fallback) => {
   try {
     const v = window.localSettings?.get(key, fallback);
@@ -69,8 +77,9 @@ const REFS_FMT_HEADS = "--format=%(objectname)|||%(refname:short)|||%(refname)";
 const REFS_FMT_TAGS = "--format=%(refname:short)|||%(*objectname)|||%(objectname)";
 const REFS_FMT_UPSTREAM = "--format=%(refname:short)|||%(upstream:short)";
 
-/** commits 两条命令：log 窗口 + comm 求「窗口内且在 HEAD 祖先链上」的 sha（onCurrentBranch）。
- *  membership 在执行端全量算（rev-list HEAD 可能几十万行，只回传交集），避开 200KB 读取上限。 */
+/** commits 两条命令：log 窗口 + 求「窗口内且在 HEAD 祖先链上」的 sha（onCurrentBranch）。
+ *  第二条交给传输层的 ancestry 命令（各后端自己实现交集算法，见 gitBatch.js 的命令说明）。
+ *  root 参数保留是为了与其它 *Cmds 保持同一签名——ancestry 恒跑在 repo root 上。 */
 function commitsCmds(root, { skip = 0, limit = 50 }, logIdx) {
   const logCmd = {
     args: [
@@ -82,12 +91,7 @@ function commitsCmds(root, { skip = 0, limit = 50 }, logIdx) {
       LOG_DATE,
     ],
   };
-  const commRaw = {
-    raw:
-      `git -C ${shq(root)} rev-list HEAD 2>/dev/null | sort >"$GUD/rl.tmp"; ` +
-      `cut -d "$(printf '\\037')" -f1 "$GUD/${logIdx}.out" | sort | comm -12 "$GUD/rl.tmp" -`,
-  };
-  return [logCmd, commRaw];
+  return [logCmd, { ancestry: { logIdx } }];
 }
 
 const PANEL_CMD_COUNT = 12;
@@ -186,6 +190,10 @@ export function createCocoderGitProvider(opts) {
 
   const notify = (msg, level = "error") => ctx.notify(String(msg || ""), level);
 
+  // 批量命令后端：Windows 执行端跑 PowerShell 脚本，其余跑 POSIX sh 脚本。执行端不上报 OS，
+  // 只能从 tab 路径形态推断（rootPath 来自 list_dirs 的 absPath，Windows 上是 C:\… 反斜杠形态）。
+  const runBatch = isWindowsPath(ctx.rootPath) ? runGitBatchPs : runGitBatch;
+
   // core 事件推送出口：一律带本实例频道，避免灌进池里其它仓库的面板（见 core hostEvents.js）。
   const emit = (name, payload) => emitHostEvent(name, payload, ctx.channel);
 
@@ -269,7 +277,7 @@ export function createCocoderGitProvider(opts) {
   const batch = (cmds, { repoPath } = {}) => {
     return enqueue(async () => {
       const root = repoPath || (await ensureRoot());
-      const results = await runGitBatch({ session: ctx.session, deviceId: ctx.deviceId, repoPath: root, cmds });
+      const results = await runBatch({ session: ctx.session, deviceId: ctx.deviceId, repoPath: root, cmds });
       // 仅当整批命令都跑在 root（无 repoPath 覆写、无逐条 cwd）时才嗅探致命错误。子模块 diff /
       // 递归 pull 会对子目录发命令，未初始化的子模块同样报「不是 Git 仓库」，那是局部状态、不代表
       // 用户打开的顶层目录非仓库——扫描全量结果会把整窗口误判为 fatal。
@@ -296,17 +304,15 @@ export function createCocoderGitProvider(opts) {
     if (!ctx.rootPromise) {
       const { deviceId, rootPath } = ctx;
       ctx.rootPromise = (async () => {
-        if (isWindowsPath(rootPath)) {
-          throw new Error("Git Graph 暂不支持 Windows 执行端");
-        }
-        const [r] = await runGitBatch({
+        const [r] = await runBatch({
           session: ctx.session,
           deviceId,
           repoPath: rootPath,
           cmds: [{ args: ["rev-parse", "--show-toplevel"], cwd: rootPath }],
         });
         const top = (r.out || "").trim().split(/\r?\n/)[0] || "";
-        if (r.code !== 0 || !top.startsWith("/")) {
+        // 绝对路径判定要认 Windows 形态：--show-toplevel 在 Windows 上给的是 `C:/Projects/x`（正斜杠）。
+        if (r.code !== 0 || !isAbsolutePath(top)) {
           // 区分「不是 Git 仓库」（致命：markFatal → 宿主渲染友好面板）与其它失败（执行端
           // 离线/权限等，可重试：仅横幅提示、不 markFatal）。中英文两种 git 文案都判。
           const out = (r.out || "").trim();
