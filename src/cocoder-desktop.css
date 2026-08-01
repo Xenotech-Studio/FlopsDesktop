@@ -115,7 +115,7 @@ html[data-theme="dark"] .cocoder-tree-row--drag-over:hover {
 }
 .cocoder-tree-root-device {
   flex: 0 10000 auto;
-  min-width: 2ch;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -130,7 +130,7 @@ html[data-theme="dark"] .cocoder-tree-row--drag-over:hover {
 }
 .cocoder-tree-root-path {
   flex: 0 2 auto;
-  min-width: 0;
+  min-width: 2ch;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
