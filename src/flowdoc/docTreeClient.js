@@ -2,7 +2,7 @@
  * 文档树客户端（与 FlowDoc /api/tree 契约一致）
  * Desktop Cowriter 直连远端 Flops：`{serverBase}/api/flowdoc/tx`
  */
-import { fetchFlowdocTxItemGetJson } from "./txItemSharedFetch.js";
+import { fetchFlowdocTxItemGetJson, invalidateFlowdocTxItemJson } from "./txItemSharedFetch.js";
 
 export function getSubtreeFromFlatTree(flatTree, rootId) {
   const byId = new Map(flatTree.map((item) => [item.id, item]));
@@ -136,18 +136,26 @@ export function createDocTreeClient({ getAuthHeaders, baseUrl = "/api/tree", get
       .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
   }
 
-  async function createItem(name, type, parentId = null) {
+  /**
+   * options.skipTreeAttach：建成内嵌文档（不挂侧栏树，服务端写父级 meta.subdocs + 自身
+   * meta.subdocOf）。Flops 的 /api/flowdoc/tx 代理原样转发请求体，故该字段可直达 FlowDoc。
+   */
+  async function createItem(name, type, parentId = null, options = {}) {
+    const payload = { name, type, parentId: parentId || null };
+    if (options && options.skipTreeAttach) payload.skipTreeAttach = true;
     const res = await fetch(
       `${baseUrl}/item${qs()}`,
       getFetchOptions({
         method: "POST",
-        body: JSON.stringify({ name, type, parentId: parentId || null }),
+        body: JSON.stringify(payload),
       }),
     );
     const data = await res.json();
     if (!txResponseOk(data)) throw new Error(data.error || data.message || "Failed to create item");
     const raw = extractItemPayload(data);
     if (!raw) throw new Error(data.error || "Failed to create item");
+    // 内嵌文档：服务端同时改写了父级 meta.subdocs，父级的缓存 JSON 已过期
+    if (payload.skipTreeAttach && payload.parentId) invalidateFlowdocTxItemJson(payload.parentId);
     return normalizeTreeItem(raw);
   }
 
@@ -163,6 +171,7 @@ export function createDocTreeClient({ getAuthHeaders, baseUrl = "/api/tree", get
     if (!txResponseOk(data)) throw new Error(data.error || data.message || "Failed to update item");
     const raw = extractItemPayload(data);
     if (!raw) throw new Error(data.error || "Failed to update item");
+    invalidateFlowdocTxItemJson(itemId);
     return normalizeTreeItem(raw);
   }
 
@@ -170,6 +179,7 @@ export function createDocTreeClient({ getAuthHeaders, baseUrl = "/api/tree", get
     const res = await fetch(`${baseUrl}/item/${itemId}${qs()}`, getFetchOptions({ method: "DELETE" }));
     const data = await res.json();
     if (!txResponseOk(data)) throw new Error(data.error || data.message || "Failed to delete item");
+    invalidateFlowdocTxItemJson(itemId);
     return true;
   }
 
@@ -183,6 +193,8 @@ export function createDocTreeClient({ getAuthHeaders, baseUrl = "/api/tree", get
     if (!txResponseOk(data)) throw new Error(data.error || data.message || "Failed to promote subdoc");
     const raw = extractItemPayload(data);
     if (!raw) throw new Error(data.error || data.message || "Failed to promote subdoc");
+    // 自身 meta.subdocOf 与原宿主 meta.subdocs 都变了；宿主 id 由调用方另行刷新
+    invalidateFlowdocTxItemJson(itemId);
     return normalizeTreeItem(raw);
   }
 
@@ -209,6 +221,7 @@ export function createDocTreeClient({ getAuthHeaders, baseUrl = "/api/tree", get
     getChildren,
     getRootDocs,
     createItem,
+    createSubdoc: (parentId, type, name) => createItem(name, type, parentId, { skipTreeAttach: true }),
     createDoc: (title, parentId) => createItem(title, "document", parentId),
     createFolder: (name, parentId) => createItem(name, "folder", parentId),
     createTranscription: (name, parentId) => createItem(name, "transcription", parentId),

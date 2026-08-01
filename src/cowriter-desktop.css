@@ -938,6 +938,259 @@ html[data-theme="dark"] .cowriter-doc-pane {
   opacity: 0.4;
 }
 
+/* 「新建内嵌文档」二级菜单：贴着触发项右缘展开。基类 .webpage-header-subtab-dropdown 是
+   position:fixed，这里靠 (0,2,0) 的双类选择器改回 absolute——同特异性下 core 样式后注入会赢。 */
+.cowriter-doc-tab-context-menu__submenu-wrap {
+  position: relative;
+}
+
+.webpage-header-subtab-dropdown.cowriter-doc-tab-context-menu__submenu {
+  position: absolute;
+  left: 100%;
+  top: -4px;
+  /* 触发项在菜单 4px 内边距内，left:100% 会落回主菜单边框里；补 8px 让子菜单落在边框外 3px */
+  margin-left: 8px;
+  z-index: 10051;
+}
+
+.cowriter-doc-tab-context-menu__submenu-chevron {
+  margin-left: 8px;
+  flex-shrink: 0;
+  opacity: 0.45;
+}
+
+/* ── 「配置网页…」弹窗（portal 到 body，视觉与 .cocoder-add-* 弹窗一致）── */
+.cowriter-webpage-config-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.4);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  box-sizing: border-box;
+  /* 高于 tab 右键菜单（10050）与分栏 shell 浮层 */
+  z-index: 100060;
+}
+
+.cowriter-webpage-config-modal {
+  width: 100%;
+  max-width: 460px;
+  box-sizing: border-box;
+  background: var(--color-bg, #ffffff);
+  border: 1px solid var(--color-border, #e5e5e5);
+  border-radius: 12px;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.24);
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+}
+
+.cowriter-webpage-config-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 2px;
+}
+
+.cowriter-webpage-config-title {
+  flex: 1;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--color-text-strong, var(--color-text, #171717));
+}
+
+.cowriter-webpage-config-close {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-muted, #6b7280);
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.cowriter-webpage-config-close:hover {
+  background: var(--color-bg-muted, #f3f4f6);
+  color: var(--color-text-strong, #171717);
+}
+
+.cowriter-webpage-config-label {
+  display: block;
+  margin: 14px 0 5px;
+  font-size: 12px;
+  color: var(--color-text-subtle, #6b7280);
+}
+
+.cowriter-webpage-config-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 9px 11px;
+  border: 1px solid var(--color-border-strong, #d4d4d4);
+  border-radius: 8px;
+  background: var(--color-bg-muted, #f9fafb);
+  color: var(--color-text, #111111);
+  font-size: 13px;
+  outline: none;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.cowriter-webpage-config-input:hover {
+  border-color: var(--color-text-subtle, #b3b3b3);
+}
+
+.cowriter-webpage-config-input:focus {
+  border-color: var(--color-text-subtle, #737373);
+  background: var(--color-bg, #ffffff);
+}
+
+.cowriter-webpage-config-modes {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cowriter-webpage-config-mode {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--color-text-body, #374151);
+  cursor: pointer;
+}
+
+/* 宿主 app.css 的全局 input{min-height:36px} 会把单选钮撑成一行高，这里定点归零 */
+.cowriter-webpage-config-mode input[type='radio'] {
+  min-height: 0;
+  margin: 0;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.cowriter-webpage-config-mode-label {
+  flex-shrink: 0;
+}
+
+.cowriter-webpage-config-mode-hint {
+  font-size: 11px;
+  color: var(--color-text-subtle, #9ca3af);
+}
+
+.cowriter-webpage-config-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+  margin-top: 20px;
+}
+
+.cowriter-webpage-config-cancel,
+.cowriter-webpage-config-confirm {
+  padding: 8px 16px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+
+.cowriter-webpage-config-cancel {
+  background: var(--color-bg, #ffffff);
+  border-color: var(--color-border-strong, #d4d4d4);
+  color: var(--color-text-body, #333333);
+}
+
+.cowriter-webpage-config-cancel:hover {
+  background: var(--color-bg-muted, #f3f4f6);
+}
+
+/* 主按钮：与 .cocoder-add-confirm / .allowlist-modal-primary 一致的实心黑 CTA */
+.cowriter-webpage-config-confirm {
+  background: #171717;
+  border-color: #171717;
+  color: #ffffff;
+}
+
+.cowriter-webpage-config-confirm:hover {
+  background: #000000;
+  border-color: #000000;
+}
+
+/* 顶层 webpage 文档：WebPageEditor 自己撑满，容器只负责给出高度 */
+.cowriter-doc-pane-body--webpage,
+.cowriter-doc-pane-body--subdoc {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* ── 内嵌文档胶囊行（富文本/听写/网页锚点；paper 走 PaperEditor 顶栏、flowbase 走 FlowBaseView 侧栏）── */
+.cowriter-doc-subdoc-strip {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 12px 2px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.cowriter-doc-subdoc-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.cowriter-doc-subdoc-entry {
+  flex-shrink: 0;
+}
+
+.cowriter-doc-subdoc-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 160px;
+  padding: 3px 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-muted, #525252);
+  font-size: 11px;
+  line-height: 1.5;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.cowriter-doc-subdoc-pill:hover {
+  background: var(--color-bg-muted, #f3f4f6);
+  color: var(--color-text-strong, #171717);
+}
+
+.cowriter-doc-subdoc-pill--active {
+  border-color: var(--color-border, #e5e5e5);
+  background: var(--color-bg, #ffffff);
+  color: var(--color-text-strong, #171717);
+  font-weight: 500;
+}
+
+.cowriter-doc-subdoc-pill__mark {
+  flex-shrink: 0;
+  opacity: 0.6;
+}
+
+.cowriter-doc-subdoc-pill__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* 「在文件树中定位」目标行短暂高亮（定位滚动后 1.4s 渐隐） */
 .cowriter-flowdoc-tree-row--reveal-flash {
   animation: cowriter-fdt-reveal-flash 1.4s ease-out;
@@ -1288,6 +1541,37 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
 }
 
 .cowriter-doc-pane-close:focus-visible {
+  outline: 2px solid var(--color-accent, #2563eb);
+  outline-offset: 2px;
+}
+
+.cowriter-doc-pane-kebab {
+  position: relative;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--cowriter-doc-tab-capsule-height);
+  height: var(--cowriter-doc-tab-capsule-height);
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  box-shadow: none;
+  color: var(--color-text-muted);
+  cursor: pointer;
+}
+
+.cowriter-doc-pane-kebab:hover {
+  background: color-mix(in srgb, #000 12%, transparent);
+  color: var(--color-text);
+}
+
+html[data-theme="dark"] .cowriter-doc-pane-kebab:hover {
+  background: color-mix(in srgb, #000 42%, transparent);
+}
+
+.cowriter-doc-pane-kebab:focus-visible {
   outline: 2px solid var(--color-accent, #2563eb);
   outline-offset: 2px;
 }

@@ -2,6 +2,7 @@
  * Cowriter / 富文本：经远端 Flops `/api/flowdoc/tx` 访问 FlowDoc 文档树 API。
  */
 import { createDocTreeClient } from "../flowdoc/docTreeClient.js";
+import { invalidateFlowdocTxItemJson } from "../flowdoc/txItemSharedFetch.js";
 
 export class DocTreeManager {
   /**
@@ -24,6 +25,14 @@ export class DocTreeManager {
     return this._client.getItem(itemId);
   }
 
+  /**
+   * 作废某 item 的 GET 结果缓存（getItem 有 8s 复用窗口）。
+   * 写操作走本类时已自动作废；旁路改动（如 promote 改的是**宿主**的 meta.subdocs）须调用方点名。
+   */
+  invalidateItemCache(itemId) {
+    invalidateFlowdocTxItemJson(itemId);
+  }
+
   async getTree() {
     return this._client.getTree();
   }
@@ -32,8 +41,13 @@ export class DocTreeManager {
     return this._client.getSubtreeFrom(rootId);
   }
 
-  async createItem(name, type, parentId = null) {
-    return this._client.createItem(name, type, parentId);
+  async createItem(name, type, parentId = null, options = {}) {
+    return this._client.createItem(name, type, parentId, options);
+  }
+
+  /** 内嵌文档：挂在父级 meta.subdocs、不进侧栏树；父不可本身是 subdoc（服务端校验） */
+  async createSubdoc(parentId, type, name) {
+    return this._client.createSubdoc(parentId, type, name);
   }
 
   async createDoc(title, parentId = null) {

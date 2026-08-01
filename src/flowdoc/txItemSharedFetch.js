@@ -16,6 +16,20 @@ function pruneRecentJson(now) {
 }
 
 /**
+ * 写操作后作废该 item 的 8s 结果缓存。
+ * 没有这一步，改完 meta（公开分享 / 网页配置 / 新建内嵌文档）后 8s 内的 getItem 仍会拿到旧 JSON，
+ * 把刚写对的状态又覆盖回去（表现为「开关拨了、菜单再打开又变回 OFF」）。
+ * key 形如 `${baseUrl}\0${itemId}\0${conversationQuery}`，故按 itemId 段清掉所有 base/会话变体。
+ */
+export function invalidateFlowdocTxItemJson(itemId) {
+  const iid = String(itemId ?? "").trim();
+  if (!iid) return;
+  for (const key of [...recentJsonByKey.keys()]) {
+    if (key.split("\0")[1] === iid) recentJsonByKey.delete(key);
+  }
+}
+
+/**
  * @param {{ baseUrl: string, itemId: string, conversationQuery: string, getAuthHeaders?: () => Record<string, string> }} opts
  * conversationQuery：'' 或 '?conversation_id=...'
  */

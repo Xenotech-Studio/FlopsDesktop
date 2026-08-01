@@ -1,0 +1,554 @@
+/**
+ * 飞书「同步管理」弹窗样式（从 FlowDoc 网页版移植）。
+ *
+ * 与网页版的差异：
+ *   1. 颜色改走 Desktop 的 --color-* token（浅/暗双主题都有定义），slate 原值退为 fallback；
+ *      语义色（状态胶囊 / 提示条）另有 html[data-theme="dark"] 覆盖，避免暗色下亮块刺眼。
+ *   2. z-index 抬到 100060（与 .cowriter-webpage-config-backdrop 同层，压过 tab 右键菜单 10050）。
+ *   3. 宿主 app.css 有全局 input{min-height:36px}，会把 radio/checkbox 撑成一行高 —— 定点归零。
+ *   4. 外链在 Electron 里走 shell.openExternal，故原 <a> 改成 <button>，这里补按钮外观复位。
+ */
+
+.feishu-sync-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.42);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  /* 高于 tab 右键菜单（10050）与分栏 shell 浮层，与配置网页弹窗同层 */
+  z-index: 100060;
+}
+
+.feishu-sync-modal {
+  width: 440px;
+  max-width: calc(100vw - 32px);
+  background: var(--color-bg, #ffffff);
+  border: 1px solid var(--color-border, transparent);
+  border-radius: 12px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.22);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.feishu-sync-modal__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--color-border, #eef2f7);
+}
+
+.feishu-sync-modal__title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--color-text-strong, #0f172a);
+}
+
+.feishu-sync-modal__close {
+  border: none;
+  background: transparent;
+  font-size: 22px;
+  line-height: 1;
+  color: var(--color-text-subtle, #94a3b8);
+  cursor: pointer;
+  padding: 0 4px;
+}
+.feishu-sync-modal__close:hover {
+  color: var(--color-text-strong, #475569);
+}
+
+.feishu-sync-modal__body {
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 60vh;
+  overflow-y: auto;
+}
+
+.feishu-sync-modal__loading {
+  color: var(--color-text-muted, #64748b);
+  padding: 12px 0;
+  text-align: center;
+}
+
+.feishu-sync-modal__hint {
+  margin: 0;
+  color: var(--color-text-body, #475569);
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+/* 外链：Electron 里由 shell.openExternal 打开，用 <button> 承载，需复位 UA 按钮外观 */
+.feishu-sync-row__link {
+  border: none;
+  background: none;
+  padding: 0;
+  font: inherit;
+  font-size: 13px;
+  color: #2563eb;
+  cursor: pointer;
+  text-decoration: none;
+}
+.feishu-sync-row__link:hover {
+  text-decoration: underline;
+}
+
+.feishu-sync-pill {
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.feishu-sync-pill--ok {
+  background: #dcfce7;
+  color: #16a34a;
+}
+.feishu-sync-pill--syncing {
+  background: #e0f2fe;
+  color: #0284c7;
+}
+.feishu-sync-pill--error {
+  background: #fee2e2;
+  color: #dc2626;
+}
+.feishu-sync-pill--never {
+  background: #f1f5f9;
+  color: #64748b;
+}
+
+.feishu-sync-auto {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  color: var(--color-text-body, #334155);
+  margin-top: 4px;
+  cursor: pointer;
+}
+
+.feishu-sync-msg {
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.feishu-sync-msg--ok {
+  background: #dcfce7;
+  color: #166534;
+}
+.feishu-sync-msg--err {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+
+.feishu-sync-modal__footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 20px;
+  border-top: 1px solid var(--color-border, #eef2f7);
+}
+.feishu-sync-modal__footer-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.feishu-sync-modal__footer-right {
+  display: flex;
+  gap: 10px;
+}
+
+.feishu-sync-btn {
+  border: none;
+  border-radius: 8px;
+  padding: 8px 16px;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.feishu-sync-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.feishu-sync-btn--ghost {
+  background: var(--color-bg-muted, #f1f5f9);
+  color: var(--color-text-body, #475569);
+}
+.feishu-sync-btn--ghost:hover:not(:disabled) {
+  background: var(--color-border, #e2e8f0);
+}
+.feishu-sync-btn--primary {
+  background: #2563eb;
+  color: #fff;
+}
+.feishu-sync-btn--primary:hover:not(:disabled) {
+  background: #1d4ed8;
+}
+.feishu-sync-btn--sm {
+  padding: 5px 12px;
+  font-size: 13px;
+}
+.feishu-sync-btn--danger {
+  background: #fef2f2;
+  color: #dc2626;
+}
+.feishu-sync-btn--danger:hover:not(:disabled) {
+  background: #fee2e2;
+}
+
+/* 目标行 */
+.feishu-sync-target {
+  border: 1px solid var(--color-border, #eef2f7);
+  border-radius: 10px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.feishu-sync-target__main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.feishu-sync-target__meta {
+  font-size: 12px;
+  color: var(--color-text-subtle, #94a3b8);
+}
+.feishu-sync-target__err {
+  color: #dc2626;
+}
+.feishu-sync-target__actions {
+  display: flex;
+  gap: 8px;
+}
+.feishu-sync-drift-tag {
+  font-size: 12px;
+  color: #92400e;
+  background: #fef3c7;
+  padding: 1px 8px;
+  border-radius: 999px;
+}
+
+/* 添加流程 */
+.feishu-sync-cred-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.feishu-sync-cred-row .feishu-sync-cred {
+  flex: 1;
+  min-width: 0;
+}
+.feishu-sync-cred-del {
+  color: var(--color-text-subtle, #94a3b8);
+  font-size: 12px;
+  padding: 4px 6px;
+}
+.feishu-sync-cred-del:hover:not(:disabled) {
+  color: #dc2626;
+  text-decoration: underline;
+}
+.feishu-sync-cred-del:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.feishu-sync-cred {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  color: var(--color-text-body, #334155);
+  padding: 6px 2px;
+  cursor: pointer;
+}
+.feishu-sync-linkbtn {
+  border: none;
+  background: none;
+  color: #2563eb;
+  cursor: pointer;
+  font-size: 13px;
+  padding: 6px 2px;
+  text-align: left;
+}
+.feishu-sync-linkbtn--inline {
+  padding: 0;
+  font-size: inherit;
+  text-decoration: underline;
+}
+.feishu-sync-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-items: flex-start;
+  color: var(--color-text-body, #475569);
+  font-size: 14px;
+}
+.feishu-sync-tabs {
+  display: flex;
+  gap: 8px;
+}
+.feishu-sync-tab {
+  flex: 1;
+  padding: 8px;
+  border: 1px solid var(--color-border-strong, #e2e8f0);
+  background: var(--color-bg, #fff);
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 14px;
+  color: var(--color-text-body, #475569);
+}
+.feishu-sync-tab--on {
+  border-color: #2563eb;
+  color: #2563eb;
+  background: #eff6ff;
+}
+.feishu-sync-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 9px 12px;
+  border: 1px solid var(--color-border-strong, #e2e8f0);
+  border-radius: 8px;
+  font-size: 14px;
+  background: var(--color-bg, #fff);
+  color: var(--color-text, #111111);
+}
+.feishu-sync-input::placeholder {
+  color: var(--color-text-subtle, #94a3b8);
+}
+
+/* 宿主 app.css 的全局 input{min-height:36px} 会把单选钮/复选框撑成一行高，这里定点归零 */
+.feishu-sync-modal input[type='radio'],
+.feishu-sync-modal input[type='checkbox'] {
+  min-height: 0;
+  margin: 0;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+/* 授权飞书账号：自定义应用配置指引 */
+.feishu-sync-guide {
+  border: 1px dashed var(--color-border-strong, #cbd5e1);
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: var(--color-bg-muted, #f8fafc);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.feishu-sync-guide__title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text-strong, #334155);
+}
+.feishu-sync-guide__steps {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 13px;
+  color: var(--color-text-body, #475569);
+  line-height: 1.5;
+}
+.feishu-sync-guide__steps code {
+  background: var(--color-border, #eef2f7);
+  color: var(--color-text-strong, #0f172a);
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 12px;
+}
+.feishu-sync-code {
+  display: inline-block;
+  margin-top: 3px;
+  word-break: break-all;
+  background: var(--color-border, #eef2f7);
+  color: var(--color-text-strong, #0f172a);
+  padding: 3px 7px;
+  border-radius: 5px;
+  font-size: 12px;
+  user-select: all;
+}
+.feishu-sync-guide__note {
+  font-size: 12px;
+  color: var(--color-text-subtle, #94a3b8);
+}
+
+/* 凭证行上标注用的是哪个飞书应用 */
+.feishu-sync-cred__app {
+  display: block;
+  font-size: 11px;
+  color: var(--color-text-subtle, #94a3b8);
+  margin-top: 1px;
+}
+
+/* 绑定已有：粘贴链接 + 验证 */
+.feishu-sync-verify {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.feishu-sync-verify .feishu-sync-input {
+  flex: 1;
+}
+.feishu-sync-verify .feishu-sync-btn {
+  white-space: nowrap;
+}
+.feishu-sync-verify-ok {
+  margin-top: 8px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+  color: #166534;
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.feishu-sync-verify-ok .feishu-sync-row__link {
+  margin-left: auto;
+}
+
+/* 知识库父文档：最近记录下拉 */
+.feishu-sync-wikiwrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+.feishu-sync-wikidrop {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 10;
+  background: var(--color-bg, #fff);
+  border: 1px solid var(--color-border, #e2e8f0);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+  max-height: 200px;
+  overflow-y: auto;
+  padding: 4px;
+}
+.feishu-sync-wikidrop__item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: none;
+  cursor: pointer;
+  padding: 7px 9px;
+  border-radius: 6px;
+}
+.feishu-sync-wikidrop__item:hover {
+  background: var(--color-bg-muted, #f1f5f9);
+}
+.feishu-sync-wikidrop__title {
+  font-size: 13px;
+  color: var(--color-text-strong, #0f172a);
+}
+.feishu-sync-wikidrop__url {
+  font-size: 11px;
+  color: var(--color-text-subtle, #94a3b8);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── 视频压缩确认弹窗（叠在同步管理弹窗之上）────────────────────────────────── */
+.feishu-sync-overlay--top {
+  z-index: 2147483000;
+}
+.feishu-sync-compress {
+  max-width: 460px;
+}
+.feishu-sync-compress__list {
+  margin: 8px 0 0;
+  padding: 8px 12px;
+  list-style: none;
+  background: var(--color-bg-muted, #f8fafc);
+  border: 1px solid var(--color-border, #eef2f7);
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--color-text-body, #334155);
+  max-height: 160px;
+  overflow-y: auto;
+}
+.feishu-sync-compress__list li {
+  padding: 3px 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ── 暗色：语义色块改用低饱和底 + 亮字，避免大块亮绿/亮红 ────────────────────── */
+html[data-theme='dark'] .feishu-sync-overlay {
+  background: rgba(0, 0, 0, 0.55);
+}
+html[data-theme='dark'] .feishu-sync-pill--ok {
+  background: rgba(22, 163, 74, 0.18);
+  color: #4ade80;
+}
+html[data-theme='dark'] .feishu-sync-pill--syncing {
+  background: rgba(2, 132, 199, 0.2);
+  color: #60a5fa;
+}
+html[data-theme='dark'] .feishu-sync-pill--error {
+  background: rgba(220, 38, 38, 0.2);
+  color: #f87171;
+}
+html[data-theme='dark'] .feishu-sync-pill--never {
+  background: var(--dt-muted, #262626);
+  color: var(--dt-text-dim, #969696);
+}
+html[data-theme='dark'] .feishu-sync-msg--ok {
+  background: rgba(22, 163, 74, 0.16);
+  color: #86efac;
+}
+html[data-theme='dark'] .feishu-sync-msg--err {
+  background: rgba(220, 38, 38, 0.16);
+  color: #fca5a5;
+}
+html[data-theme='dark'] .feishu-sync-btn--danger {
+  background: rgba(220, 38, 38, 0.16);
+  color: #f87171;
+}
+html[data-theme='dark'] .feishu-sync-btn--danger:hover:not(:disabled) {
+  background: rgba(220, 38, 38, 0.26);
+}
+html[data-theme='dark'] .feishu-sync-drift-tag {
+  background: rgba(217, 119, 6, 0.2);
+  color: #fbbf24;
+}
+html[data-theme='dark'] .feishu-sync-tab--on {
+  background: rgba(37, 99, 235, 0.18);
+  border-color: #3b82f6;
+  color: #93c5fd;
+}
+html[data-theme='dark'] .feishu-sync-verify-ok {
+  background: rgba(22, 163, 74, 0.14);
+  border-color: rgba(74, 222, 128, 0.35);
+  color: #86efac;
+}
+html[data-theme='dark'] .feishu-sync-row__link,
+html[data-theme='dark'] .feishu-sync-linkbtn {
+  color: #7aa5f5;
+}
+html[data-theme='dark'] .feishu-sync-cred-del {
+  color: var(--dt-text-dim, #969696);
+}
+html[data-theme='dark'] .feishu-sync-target__err,
+html[data-theme='dark'] .feishu-sync-cred-del:hover:not(:disabled) {
+  color: #f87171;
+}
+html[data-theme='dark'] .feishu-sync-input {
+  background: var(--dt-muted, #262626);
+}

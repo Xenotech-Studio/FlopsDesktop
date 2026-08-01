@@ -1,7 +1,22 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useEscClaim } from '../lib/escClaimRegistry.js';
-import { Check, Crosshair, FolderOpen, Link2, Quote, X, XCircle } from 'lucide-react';
+import {
+  Check,
+  ChevronRight,
+  Crosshair,
+  FolderOpen,
+  Globe,
+  Link2,
+  MoreHorizontal,
+  Plus,
+  Quote,
+  RefreshCw,
+  Settings,
+  X,
+  XCircle,
+} from 'lucide-react';
+import { SubdocMark } from '../flowdoc-editor-core/flowbase/Icons.jsx';
 import * as Y from 'yjs';
 import RichEditor from '../flowdoc-editor-core/Editor.jsx';
 import TranscriptionEditor from '../flowdoc-editor-core/TranscriptionEditor.jsx';
@@ -13,6 +28,8 @@ import { DocTreeManager } from '../tree/DocTreeManager.js';
 import { formatFlowDocCardHeaderTitle, useFlowDocItemTitle } from '../flops-chat-ui';
 import { FlowBaseView, setFlowBaseAuthProvider, setFlowBaseApiBaseUrl } from '../flowdoc-editor-core/flowbase';
 import CowriterFlowDocTreeSidebar from './CowriterFlowDocTreeSidebar.jsx';
+import FeishuSyncModal from './FeishuSyncModal.jsx';
+import { createFeishuSyncApi } from '../lib/flowdocFeishuApi.js';
 import LeftPaneLeadControls from './LeftPaneLeadControls.jsx';
 import FlowDocToast from './FlowDocToast.jsx';
 import { normalizeCowriterChromeTextPreset } from '../utils/cowriterEditorChromePreset.js';
@@ -34,6 +51,39 @@ const PAPER_IMAGE_PREVIEW_TOP_OFFSET = 28;
 
 const PROMOTE_SUBDOC_CONFIRM_MSG =
   '将把此内嵌文档移入侧栏文档树，与当前宿主文档同级，并紧挨在宿主之后。该操作目前不可恢复（无法自动变回内嵌关系）。确定继续吗？';
+
+/** 「新建内嵌文档」子菜单选项（与 FlowDoc SUBDOC_CREATE_OPTIONS 一致） */
+const SUBDOC_CREATE_OPTIONS = [
+  { type: 'document', name: '新文档', label: '富文本文档' },
+  { type: 'webpage', name: '新网页', label: '网页' },
+  { type: 'transcription', name: '新录音转写', label: '录音转写' },
+  { type: 'paper', name: '新 PDF 论文', label: 'PDF 论文' },
+];
+
+/** paper 锚点下新建内嵌文档的默认文件名（与 FlowDoc 一致：大写短名，便于在 PDF/HTML 旁展示） */
+const PAPER_SUBDOC_DEFAULT_NAMES = {
+  webpage: 'WEB',
+  transcription: 'REC',
+  paper: 'REF',
+};
+
+/**
+ * 可作内嵌文档锚点的类型（与 FlowDoc SUBDOC_ANCHOR_TYPES / 服务端 _subdoc_anchor_types 一致）。
+ * 三处渲染内嵌文档胶囊：paper 走 PaperEditor 顶栏、flowbase 走 FlowBaseView 侧栏，
+ * 其余（document/transcription/webpage）走本文件的 cowriter-doc-subdoc-strip。
+ */
+const SUBDOC_ANCHOR_TYPES = ['document', 'transcription', 'webpage', 'paper', 'flowbase'];
+
+/**
+ * 网页文档显示模式（与 FlowDoc 配置弹窗同三档，写同一份 meta.mode）。
+ * remote/snapshot 由 RemoteBrowserEditor 连 `${location.host}/api/webpage/*`——桌面端渲染进程没有
+ * 同源后端，这两档在 Cowriter 里连不上，但仍允许设置（网页端打开同一文档时生效），选项旁标注提示。
+ */
+const WEBPAGE_MODE_OPTIONS = [
+  { value: 'iframe', label: 'iframe 嵌入', hint: '快速，可能被目标站 CSP 拦截' },
+  { value: 'remote', label: '远程浏览器', hint: '仅网页端可用' },
+  { value: 'snapshot', label: '快照', hint: '仅网页端可用' },
+];
 
 /** Web：无远端 base 时用站内相对路径；与 Desktop 传入 session.server_base_url 时行为一致 */
 function flowdocTxBase(serverBaseUrl) {
@@ -252,7 +302,10 @@ function CowriterConnectedDocSession({
   const [nestedPaperMeta, setNestedPaperMeta] = useState(null);
   const [subdocWebPageUrl, setSubdocWebPageUrl] = useState('');
   const [subdocWebPageMode, setSubdocWebPageMode] = useState('iframe');
-  const [paperSubdocProvider, setPaperSubdocProvider] = useState(null);
+  /** 顶层 webpage 文档的 meta.url / meta.mode（tab 菜单「配置网页…」写入这两个字段） */
+  const [webPageUrl, setWebPageUrl] = useState('');
+  const [webPageMode, setWebPageMode] = useState('iframe');
+  const [subdocProvider, setSubdocProvider] = useState(null);
   const [subdocTabMenuOpenId, setSubdocTabMenuOpenId] = useState(null);
   const [subdocTabMenuPlacement, setSubdocTabMenuPlacement] = useState(null);
   const subdocTabMenuDropdownRef = useRef(null);
@@ -263,6 +316,11 @@ function CowriterConnectedDocSession({
 
   const httpRoot = flowdocHttpApiRoot(serverBaseUrl);
   const wsServerUrl = flowdocWsServerUrl(serverBaseUrl);
+
+  /** docKind → 是否可挂内嵌文档（'rich' 即树里的 type='document'；与 SUBDOC_ANCHOR_TYPES 对应） */
+  const isSubdocAnchorKind = ['paper', 'flowbase', 'rich', 'transcription', 'webpage'].includes(docKind);
+  /** 胶囊由本文件渲染的锚点：paper 交给 PaperEditor 顶栏、flowbase 交给 FlowBaseView 侧栏，其余在这儿 */
+  const ownsSubdocStrip = ['rich', 'transcription', 'webpage'].includes(docKind);
 
   useEffect(() => {
     if (!id || !authReady || !tokenOk) {
@@ -283,18 +341,22 @@ function CowriterConnectedDocSession({
         const item = await treeManager.getItem(id);
         if (cancelled) return;
         const t = item?.type;
+        // 所有锚点类型都可挂内嵌文档（不止 paper）：先统一取 meta.subdocs，再按类型分派主体渲染
+        const anchorRefs = SUBDOC_ANCHOR_TYPES.includes(t)
+          ? normalizeSubdocRefs(item?.meta && typeof item.meta === 'object' ? item.meta : {})
+          : [];
         if (t === 'paper') {
           setRichDocTreeTitle(null);
           const meta = item.meta && typeof item.meta === 'object' ? item.meta : {};
           setPaperPdfUrl(typeof meta.pdf_url === 'string' ? meta.pdf_url : '');
           setPaperMeta({ ...meta });
-          setAnchorSubdocs(normalizeSubdocRefs(meta));
+          setAnchorSubdocs(anchorRefs);
           setDocKind('paper');
         } else if (t === 'flowbase') {
           setRichDocTreeTitle(null);
           setPaperMeta(null);
           setPaperPdfUrl('');
-          setAnchorSubdocs([]);
+          setAnchorSubdocs(anchorRefs);
           const meta = item?.meta && typeof item.meta === 'object' ? item.meta : {};
           setFlowbaseBaseId(typeof meta.base_id === 'string' ? meta.base_id : '');
           setDocKind('flowbase');
@@ -303,15 +365,25 @@ function CowriterConnectedDocSession({
           setRichDocTreeTitle(nm != null && String(nm).trim() ? String(nm).trim() : null);
           setPaperMeta(null);
           setPaperPdfUrl('');
-          setAnchorSubdocs([]);
+          setAnchorSubdocs(anchorRefs);
           setDocKind('rich');
         } else if (t === 'transcription') {
           // 顶层 transcription：与富文本同走 Yjs（snapshot + WS provider），但挂 TranscriptionEditor。
           setRichDocTreeTitle(null);
           setPaperMeta(null);
           setPaperPdfUrl('');
-          setAnchorSubdocs([]);
+          setAnchorSubdocs(anchorRefs);
           setDocKind('transcription');
+        } else if (t === 'webpage') {
+          // 顶层 webpage：无 Yjs 正文，只按 meta.url / meta.mode 渲染（与内嵌 webpage subdoc 同一个编辑器）
+          setRichDocTreeTitle(null);
+          setPaperMeta(null);
+          setPaperPdfUrl('');
+          setAnchorSubdocs(anchorRefs);
+          const meta = item?.meta && typeof item.meta === 'object' ? item.meta : {};
+          setWebPageUrl(typeof meta.url === 'string' ? meta.url : '');
+          setWebPageMode(typeof meta.mode === 'string' && meta.mode ? meta.mode : 'iframe');
+          setDocKind('webpage');
         } else {
           setRichDocTreeTitle(null);
           setPaperMeta(null);
@@ -390,7 +462,7 @@ function CowriterConnectedDocSession({
   useEffect(() => {
     const onRefresh = async (ev) => {
       const aid = ev.detail?.anchorDocId != null ? String(ev.detail.anchorDocId).trim() : '';
-      if (!aid || aid !== id || docKind !== 'paper') return;
+      if (!aid || aid !== id || !isSubdocAnchorKind) return;
       try {
         const item = await treeManager.getItem(id);
         if (item?.meta && typeof item.meta === 'object') {
@@ -402,7 +474,19 @@ function CowriterConnectedDocSession({
     };
     window.addEventListener('flowdocAnchorSubdocsRefresh', onRefresh);
     return () => window.removeEventListener('flowdocAnchorSubdocsRefresh', onRefresh);
-  }, [id, docKind, treeManager]);
+  }, [id, isSubdocAnchorKind, treeManager]);
+
+  // tab 菜单「配置网页…」保存后就地生效：不重挂 session、也不重拉 item（写入方已带上新值）
+  useEffect(() => {
+    const onWebPageConfig = (ev) => {
+      const d = ev?.detail || {};
+      if (String(d.docId || '').trim() !== id) return;
+      setWebPageUrl(typeof d.url === 'string' ? d.url : '');
+      setWebPageMode(typeof d.mode === 'string' && d.mode ? d.mode : 'iframe');
+    };
+    window.addEventListener('cowriterWebPageConfigChanged', onWebPageConfig);
+    return () => window.removeEventListener('cowriterWebPageConfigChanged', onWebPageConfig);
+  }, [id]);
 
   const handleRenameSubdoc = useCallback(
     async (subdocId) => {
@@ -467,6 +551,8 @@ function CowriterConnectedDocSession({
       if (!promotedId || !id) return;
       try {
         await treeManager.promoteSubdocToTree(promotedId);
+        // promote 改的是宿主的 meta.subdocs，客户端只作废了 subdoc 自己的缓存；不点名宿主会读到旧列表（胶囊残留）
+        treeManager.invalidateItemCache(id);
         const parent = await treeManager.getItem(id);
         setAnchorSubdocs(normalizeSubdocRefs(parent.meta || {}));
         setSubdocNamesById((prev) => {
@@ -555,7 +641,7 @@ function CowriterConnectedDocSession({
     const sid = typeof pendingSubdocTabId === 'string' ? pendingSubdocTabId.trim() : '';
     if (!sid || typeof onConsumedPendingSubdocTab !== 'function') return;
     if (docKind === 'loading') return;
-    if (docKind !== 'paper') {
+    if (!isSubdocAnchorKind) {
       onConsumedPendingSubdocTab();
       return;
     }
@@ -565,7 +651,7 @@ function CowriterConnectedDocSession({
     }
     setSubdocActiveTab(sid);
     onConsumedPendingSubdocTab();
-  }, [pendingSubdocTabId, docKind, anchorSubdocs, onConsumedPendingSubdocTab]);
+  }, [pendingSubdocTabId, docKind, isSubdocAnchorKind, anchorSubdocs, onConsumedPendingSubdocTab]);
 
   // eslint-disable-next-line react-hooks/exhaustive-deps -- 按 docId 换新文档
   const ydoc = useMemo(() => new Y.Doc(), [id]);
@@ -646,38 +732,34 @@ function CowriterConnectedDocSession({
     });
   }, [provider, collabUser?.id, collabUser?.nickname]);
 
-  const paperSubdocEffectiveId = useMemo(() => {
-    if (docKind !== 'paper' || subdocActiveTab === 'main') return null;
+  // 任意锚点类型都可能有内嵌文档（anchorSubdocs 只在锚点类型下被填充；不在列表里的 id 由上方 effect 复位回 main）
+  const subdocEffectiveId = useMemo(() => {
+    if (subdocActiveTab === 'main') return null;
     return subdocActiveTab;
-  }, [docKind, subdocActiveTab]);
+  }, [subdocActiveTab]);
 
-  const paperSubdocEffectiveType = useMemo(() => {
-    if (docKind !== 'paper' || subdocActiveTab === 'main') return null;
+  const subdocEffectiveType = useMemo(() => {
+    if (subdocActiveTab === 'main') return null;
     return anchorSubdocs.find((s) => s.id === subdocActiveTab)?.type || null;
-  }, [docKind, subdocActiveTab, anchorSubdocs]);
+  }, [subdocActiveTab, anchorSubdocs]);
 
   const richFocusAnchorRequest =
     focusAnchorRequest && focusAnchorRequest.docId === id ? focusAnchorRequest : null;
-  const paperEmbedRichFocusRequest =
-    focusAnchorRequest && focusAnchorRequest.docId === paperSubdocEffectiveId ? focusAnchorRequest : null;
+  const subdocEmbedRichFocusRequest =
+    focusAnchorRequest && focusAnchorRequest.docId === subdocEffectiveId ? focusAnchorRequest : null;
 
   /** Cowriter 内仅对富文本 subdoc 建 Yjs（与主文档会话一致）；听写 subdoc 见下方占位 */
-  const paperSubdocYjsId = useMemo(() => {
-    if (!paperSubdocEffectiveId || paperSubdocEffectiveType !== 'document') {
+  const subdocYjsId = useMemo(() => {
+    if (!subdocEffectiveId || subdocEffectiveType !== 'document') {
       return null;
     }
-    return paperSubdocEffectiveId;
-  }, [paperSubdocEffectiveId, paperSubdocEffectiveType]);
+    return subdocEffectiveId;
+  }, [subdocEffectiveId, subdocEffectiveType]);
 
-  const paperSubdocYdoc = useMemo(() => new Y.Doc(), [paperSubdocYjsId || '']);
+  const subdocYdoc = useMemo(() => new Y.Doc(), [subdocYjsId || '']);
 
   useEffect(() => {
-    if (docKind !== 'paper' || subdocActiveTab === 'main') {
-      setNestedPaperPdfUrl('');
-      setNestedPaperMeta(null);
-      return undefined;
-    }
-    if (paperSubdocEffectiveType !== 'paper' || !paperSubdocEffectiveId) {
+    if (subdocEffectiveType !== 'paper' || !subdocEffectiveId) {
       setNestedPaperPdfUrl('');
       setNestedPaperMeta(null);
       return undefined;
@@ -685,7 +767,7 @@ function CowriterConnectedDocSession({
     let cancelled = false;
     (async () => {
       try {
-        const item = await treeManager.getItem(paperSubdocEffectiveId);
+        const item = await treeManager.getItem(subdocEffectiveId);
         if (cancelled || !item) return;
         const meta = item.meta || {};
         setNestedPaperPdfUrl(typeof meta.pdf_url === 'string' ? meta.pdf_url : '');
@@ -700,10 +782,10 @@ function CowriterConnectedDocSession({
     return () => {
       cancelled = true;
     };
-  }, [docKind, subdocActiveTab, paperSubdocEffectiveType, paperSubdocEffectiveId, treeManager]);
+  }, [subdocEffectiveType, subdocEffectiveId, treeManager]);
 
   useEffect(() => {
-    if (paperSubdocEffectiveType !== 'webpage' || !paperSubdocEffectiveId) {
+    if (subdocEffectiveType !== 'webpage' || !subdocEffectiveId) {
       setSubdocWebPageUrl('');
       setSubdocWebPageMode('iframe');
       return undefined;
@@ -711,7 +793,7 @@ function CowriterConnectedDocSession({
     let cancelled = false;
     (async () => {
       try {
-        const item = await treeManager.getItem(paperSubdocEffectiveId);
+        const item = await treeManager.getItem(subdocEffectiveId);
         if (cancelled || !item) return;
         const meta = item.meta || {};
         setSubdocWebPageUrl(meta.url || '');
@@ -726,33 +808,33 @@ function CowriterConnectedDocSession({
     return () => {
       cancelled = true;
     };
-  }, [paperSubdocEffectiveType, paperSubdocEffectiveId, treeManager]);
+  }, [subdocEffectiveType, subdocEffectiveId, treeManager]);
 
   useEffect(() => {
-    if (!paperSubdocYjsId || !authReady || !tokenOk || !httpRoot) return undefined;
+    if (!subdocYjsId || !authReady || !tokenOk || !httpRoot) return undefined;
     const ac = new AbortController();
     const cid = String(conversationId || '').trim();
     const q = cid ? `?conversation_id=${encodeURIComponent(cid)}` : '';
     (async () => {
       try {
-        const res = await fetch(`${httpRoot}/doc/${encodeURIComponent(paperSubdocYjsId)}/snapshot${q}`, {
+        const res = await fetch(`${httpRoot}/doc/${encodeURIComponent(subdocYjsId)}/snapshot${q}`, {
           headers: getAuthHeaders(),
           signal: ac.signal,
         });
         if (!res.ok) return;
         const buf = new Uint8Array(await res.arrayBuffer());
         if (buf.byteLength > 0) {
-          Y.applyUpdate(paperSubdocYdoc, buf);
+          Y.applyUpdate(subdocYdoc, buf);
         }
       } catch {
         /* ignore */
       }
     })();
     return () => ac.abort();
-  }, [paperSubdocYjsId, paperSubdocYdoc, conversationId, getAuthHeaders, authReady, tokenOk, httpRoot]);
+  }, [subdocYjsId, subdocYdoc, conversationId, getAuthHeaders, authReady, tokenOk, httpRoot]);
 
   useEffect(() => {
-    if (!paperSubdocYjsId || !authReady || !tokenOk || !wsServerUrl) {
+    if (!subdocYjsId || !authReady || !tokenOk || !wsServerUrl) {
       return undefined;
     }
 
@@ -761,8 +843,8 @@ function CowriterConnectedDocSession({
 
     const p = new FastapiWSProvider({
       serverUrl: wsServerUrl,
-      docId: paperSubdocYjsId,
-      ydoc: paperSubdocYdoc,
+      docId: subdocYjsId,
+      ydoc: subdocYdoc,
       debug: false,
       accessToken: token.trim(),
       snapshotSearch,
@@ -778,7 +860,7 @@ function CowriterConnectedDocSession({
 
     let cancelled = false;
     const t0 = window.setTimeout(() => {
-      if (!cancelled) setPaperSubdocProvider(p);
+      if (!cancelled) setSubdocProvider(p);
     }, 0);
 
     return () => {
@@ -789,32 +871,32 @@ function CowriterConnectedDocSession({
       } catch {
         /* ignore */
       }
-      window.setTimeout(() => setPaperSubdocProvider(null), 0);
+      window.setTimeout(() => setSubdocProvider(null), 0);
     };
-  }, [paperSubdocYjsId, paperSubdocYdoc, conversationId, getAuthHeaders, token, authReady, tokenOk, wsServerUrl, collabUser?.id, collabUser?.nickname]);
+  }, [subdocYjsId, subdocYdoc, conversationId, getAuthHeaders, token, authReady, tokenOk, wsServerUrl, collabUser?.id, collabUser?.nickname]);
 
   useEffect(() => {
-    if (!paperSubdocProvider || !collabUser?.id) return;
-    paperSubdocProvider.setUser({
+    if (!subdocProvider || !collabUser?.id) return;
+    subdocProvider.setUser({
       id: String(collabUser.id),
       nickname: typeof collabUser.nickname === 'string' ? collabUser.nickname : '',
     });
-  }, [paperSubdocProvider, collabUser?.id, collabUser?.nickname]);
+  }, [subdocProvider, collabUser?.id, collabUser?.nickname]);
 
-  const paperSubdocYjsData = useMemo(() => {
-    if (!paperSubdocYjsId || !paperSubdocProvider || paperSubdocEffectiveType !== 'document') {
+  const subdocYjsData = useMemo(() => {
+    if (!subdocYjsId || !subdocProvider || subdocEffectiveType !== 'document') {
       return null;
     }
-    return { ydoc: paperSubdocYdoc, provider: paperSubdocProvider };
+    return { ydoc: subdocYdoc, provider: subdocProvider };
   }, [
-    paperSubdocYjsId,
-    paperSubdocProvider,
-    paperSubdocEffectiveType,
-    paperSubdocYdoc,
+    subdocYjsId,
+    subdocProvider,
+    subdocEffectiveType,
+    subdocYdoc,
   ]);
 
-  const paperSubdocEmbed = useMemo(() => {
-    if (docKind !== 'paper' || subdocActiveTab === 'main') return null;
+  const subdocEmbed = useMemo(() => {
+    if (subdocActiveTab === 'main') return null;
     const loading = (
       <div
         style={{
@@ -826,8 +908,8 @@ function CowriterConnectedDocSession({
         <p>加载中…</p>
       </div>
     );
-    if (!paperSubdocEffectiveType) return loading;
-    if (paperSubdocEffectiveType === 'transcription') {
+    if (!subdocEffectiveType) return loading;
+    if (subdocEffectiveType === 'transcription') {
       const root = String(serverBaseUrl || '').trim().replace(/\/$/, '');
       const openInFlowdoc = root && id ? `${root}/${id}` : '';
       return (
@@ -859,14 +941,14 @@ function CowriterConnectedDocSession({
         </div>
       );
     }
-    if (paperSubdocEffectiveType === 'document') {
-      if (!paperSubdocYjsData) return loading;
+    if (subdocEffectiveType === 'document') {
+      if (!subdocYjsData) return loading;
       /*
        * 内嵌 doc 的选区引用：在转发给 Chat 之前注入宿主 paper 的 id 与标题（与 FlopsWeb 一致）。
        * 内嵌 doc 不在 Cowriter 侧栏树里，单凭 subdoc id 让 agent 回溯宿主 paper 查不到；
        * 带上 host_doc_id 后 agent 既能 read 选区原文走 subdoc id，又能从 host_doc_id 拉宿主上下文。
        */
-      const subdocTitleHint = subdocNamesById[paperSubdocEffectiveId] || '';
+      const subdocTitleHint = subdocNamesById[subdocEffectiveId] || '';
       const wrappedPickSelectionForEmbed =
         typeof onPickSelectionAsChatRef === 'function'
           ? (payload) =>
@@ -878,12 +960,12 @@ function CowriterConnectedDocSession({
           : null;
       return (
         <RichEditor
-          ydoc={paperSubdocYjsData.ydoc}
-          provider={paperSubdocYjsData.provider}
-          docId={paperSubdocEffectiveId}
+          ydoc={subdocYjsData.ydoc}
+          provider={subdocYjsData.provider}
+          docId={subdocEffectiveId}
           treeManager={treeManager}
           initialDocTitle={subdocTitleHint || undefined}
-          focusAnchorRequest={paperEmbedRichFocusRequest}
+          focusAnchorRequest={subdocEmbedRichFocusRequest}
           onFocusAnchorHandled={onFocusAnchorHandled}
           chromeTextPreset={chromeTextPreset}
           viewerUserId={collabUser?.id ? String(collabUser.id) : null}
@@ -891,15 +973,15 @@ function CowriterConnectedDocSession({
         />
       );
     }
-    if (paperSubdocEffectiveType === 'webpage') {
+    if (subdocEffectiveType === 'webpage') {
       return (
-        <WebPageEditor url={subdocWebPageUrl} mode={subdocWebPageMode} docId={paperSubdocEffectiveId} />
+        <WebPageEditor url={subdocWebPageUrl} mode={subdocWebPageMode} docId={subdocEffectiveId} />
       );
     }
-    if (paperSubdocEffectiveType === 'paper') {
+    if (subdocEffectiveType === 'paper') {
       return (
         <PaperEditor
-          docId={paperSubdocEffectiveId}
+          docId={subdocEffectiveId}
           pdfUrl={nestedPaperPdfUrl}
           paperMeta={nestedPaperMeta}
           onPdfUrlChange={setNestedPaperPdfUrl}
@@ -928,9 +1010,9 @@ function CowriterConnectedDocSession({
   }, [
     docKind,
     subdocActiveTab,
-    paperSubdocEffectiveType,
-    paperSubdocEffectiveId,
-    paperSubdocYjsData,
+    subdocEffectiveType,
+    subdocEffectiveId,
+    subdocYjsData,
     chromeTextPreset,
     collabUser?.id,
     subdocWebPageUrl,
@@ -940,7 +1022,7 @@ function CowriterConnectedDocSession({
     getAuthHeaders,
     serverBaseUrl,
     id,
-    paperEmbedRichFocusRequest,
+    subdocEmbedRichFocusRequest,
     onFocusAnchorHandled,
     coreApi,
     onDocWideChange,
@@ -965,7 +1047,7 @@ function CowriterConnectedDocSession({
     } else if (docKind === 'unsupported') {
       body = (
         <div className="cowriter-doc-pane-placeholder">
-          <p className="cowriter-doc-pane-empty">此文档类型暂不能在 Cowriter 中打开（当前支持富文本与 Paper）。</p>
+          <p className="cowriter-doc-pane-empty">此文档类型暂不能在 Cowriter 中打开。</p>
         </div>
       );
     } else if (docKind === 'paper') {
@@ -981,7 +1063,7 @@ function CowriterConnectedDocSession({
             serverBaseUrl={serverBaseUrl}
             viewModeTogglePlacement={hidden ? 'bottom' : paperViewModeTogglePlacement}
             paperHeaderSlotId={paperHeaderSlotId}
-            paperSubdocEmbed={paperSubdocEmbed}
+            paperSubdocEmbed={subdocEmbed}
             flowdocAnchorSubdocs={anchorSubdocs}
             flowdocSubdocNamesById={subdocNamesById}
             flowdocSubdocActiveTab={subdocActiveTab}
@@ -995,6 +1077,12 @@ function CowriterConnectedDocSession({
           />
         </div>
       );
+    } else if (docKind === 'webpage') {
+      body = (
+        <div className="cowriter-doc-pane-body cowriter-doc-pane-body--webpage cowriter-doc-session-body">
+          <WebPageEditor url={webPageUrl} mode={webPageMode} docId={id} />
+        </div>
+      );
     } else if (docKind === 'flowbase') {
       // 注入宿主鉴权 + API 绝对 base：Desktop 无同源后端，FlowBaseView 内 /api/base 相对请求
       // 会打到 webpack dev server(localhost) 而 ERR_CONNECTION_REFUSED；用 serverBaseUrl 指向 Flops 后端。
@@ -1005,6 +1093,11 @@ function CowriterConnectedDocSession({
           <FlowBaseView
             baseId={flowbaseBaseId}
             docId={id}
+            subdocs={anchorSubdocs}
+            subdocNames={subdocNamesById}
+            activeEntry={subdocActiveTab === 'main' ? null : subdocActiveTab}
+            onOpenSubdoc={(sid) => setSubdocActiveTab(sid || 'main')}
+            editorSlot={subdocEmbed}
           />
         </div>
       );
@@ -1051,7 +1144,68 @@ function CowriterConnectedDocSession({
         </div>
       );
     }
+    // paper 由 PaperEditor、flowbase 由 FlowBaseView 自己安排内嵌文档的位置；其余锚点在这里以 embed 顶替主体
+    if (ownsSubdocStrip && subdocActiveTab !== 'main' && subdocEmbed) {
+      body = (
+        <div className="cowriter-doc-pane-body cowriter-doc-pane-body--subdoc cowriter-doc-session-body">
+          {subdocEmbed}
+        </div>
+      );
+    }
   }
+
+  /** 富文本 / 听写 / 网页锚点的内嵌文档胶囊行（paper、flowbase 各有自己的宿主 UI，不走这里）。
+   *  交互对齐 PaperEditor 内嵌胶囊：点非激活胶囊=切换，点已激活胶囊=开合它的操作菜单（重命名/转普通/删除）。 */
+  const anchorMainLabel = (richDocTreeTitle || '').trim() || '主文档';
+  const subdocStrip =
+    !missingTokenMsg && ownsSubdocStrip && anchorSubdocs.length > 0 ? (
+      <div className="cowriter-doc-subdoc-strip" role="tablist" aria-label="内嵌文档">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subdocActiveTab === 'main'}
+          title={anchorMainLabel}
+          className={`cowriter-doc-subdoc-pill${
+            subdocActiveTab === 'main' ? ' cowriter-doc-subdoc-pill--active' : ''
+          }`}
+          onClick={() => {
+            setSubdocTabMenuOpenId(null);
+            setSubdocActiveTab('main');
+          }}
+        >
+          <span className="cowriter-doc-subdoc-pill__label">{anchorMainLabel}</span>
+        </button>
+        {anchorSubdocs.map((s) => {
+          const label = (subdocNamesById[s.id] || '').trim() || '无标题';
+          const active = subdocActiveTab === s.id;
+          return (
+            <div key={s.id} className="cowriter-doc-subdoc-entry" role="none" data-subdoc-tab-menu={s.id}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={active}
+                aria-haspopup="menu"
+                aria-expanded={subdocTabMenuOpenId === s.id}
+                title={active ? `${label}（再次点击展开操作）` : label}
+                data-subdoc-tab-more={s.id}
+                className={`cowriter-doc-subdoc-pill${active ? ' cowriter-doc-subdoc-pill--active' : ''}`}
+                onClick={() => {
+                  if (active) {
+                    setSubdocTabMenuOpenId((prev) => (prev === s.id ? null : s.id));
+                    return;
+                  }
+                  setSubdocTabMenuOpenId(null);
+                  setSubdocActiveTab(s.id);
+                }}
+              >
+                <SubdocMark size={12} className="cowriter-doc-subdoc-pill__mark" />
+                <span className="cowriter-doc-subdoc-pill__label">{label}</span>
+              </button>
+            </div>
+          );
+        })}
+      </div>
+    ) : null;
 
   return (
     <>
@@ -1068,7 +1222,10 @@ function CowriterConnectedDocSession({
             </div>
           </div>
         ) : (
-          body
+          <>
+            {subdocStrip}
+            {body}
+          </>
         )}
       </div>
       {subdocTabMenuOpenId && subdocTabMenuPlacement
@@ -1277,6 +1434,17 @@ export default function CowriterDocPane({
   /** 顶部 tab 右键菜单：null 或 {docId, label, x, y}（视口坐标，已 clamp） */
   const [tabCtxMenu, setTabCtxMenu] = useState(null);
   const tabCtxMenuRef = useRef(null);
+  const kebabBtnRef = useRef(null);
+  /** tab 菜单里与文档类型/meta 有关的项（配置网页 / 新建内嵌文档 / 公开分享）所需的 item 信息，按 docId 缓存 */
+  const [docMetaById, setDocMetaById] = useState({});
+  /** tab 菜单「新建内嵌文档」二级菜单展开态 */
+  const [ctxSubdocMenuOpen, setCtxSubdocMenuOpen] = useState(false);
+  /** 「配置网页…」弹窗：null 或 {docId, url, mode} */
+  const [webPageConfig, setWebPageConfig] = useState(null);
+  /** 「同步管理…」（飞书同步）弹窗：正在管理的 docId，'' = 关闭 */
+  const [feishuSyncDocId, setFeishuSyncDocId] = useState('');
+  /** 本组件新建内嵌文档后要切过去的 subdoc（结构/消费协议与宿主的 pendingSubdocTab 一致） */
+  const [localPendingSubdocTab, setLocalPendingSubdocTab] = useState(null);
 
   useEffect(() => {
     setTabsCollapsed(false);
@@ -1482,6 +1650,65 @@ export default function CowriterDocPane({
     };
   }, [textPresetMenuPos]);
 
+  const treeBase = flowdocTxBase(serverBaseUrl);
+  const paneTreeManager = useMemo(
+    () =>
+      new DocTreeManager({
+        getAuthHeaders,
+        getConversationId: () => String(conversationId || '').trim(),
+        baseUrl: treeBase,
+      }),
+    [getAuthHeaders, conversationId, treeBase],
+  );
+
+  /**
+   * 飞书同步 API：全部经 serverBaseUrl 上的 Flops 代理 /api/feishu/*（Desktop 无同源后端）。
+   * 与树/快照同一套鉴权（Flops token），FlowDoc 侧用户由代理透传的 Authorization 解析。
+   */
+  const feishuSyncApi = useMemo(
+    () => createFeishuSyncApi({ serverBaseUrl, getAuthHeaders }),
+    [serverBaseUrl, getAuthHeaders],
+  );
+
+  /** 外链统一走系统浏览器（Electron 里 target=_blank 会开出一个没有壳的窗口） */
+  const openExternalUrl = useCallback(
+    (url) => {
+      const u = String(url || '').trim();
+      if (!u) return;
+      if (coreApi && typeof coreApi.openExternal === 'function') void coreApi.openExternal(u);
+      else window.open(u, '_blank', 'noopener,noreferrer');
+    },
+    [coreApi],
+  );
+
+  /**
+   * tab 菜单里跟文档类型/meta 有关的三项（配置网页 / 新建内嵌文档 / 公开分享）需要 item 信息。
+   * 菜单是 portal 弹层、开合频繁，故按 docId 缓存：切活动文档时预取（走 kebab 打开时已就位），
+   * 右键非活动 tab 时按需补取；每次开菜单都再刷一次，取回网页端可能刚改过的 publicShare。
+   */
+  const loadDocMeta = useCallback(
+    async (docId) => {
+      const did = String(docId || '').trim();
+      if (!did) return null;
+      try {
+        const item = await paneTreeManager.getItem(did);
+        const meta = item?.meta && typeof item.meta === 'object' ? item.meta : {};
+        const info = {
+          type: typeof item?.type === 'string' ? item.type : '',
+          publicShare: !!meta.publicShare,
+          isSubdoc: !!meta.subdocOf,
+          url: typeof meta.url === 'string' ? meta.url : '',
+          mode: typeof meta.mode === 'string' && meta.mode ? meta.mode : 'iframe',
+        };
+        setDocMetaById((prev) => ({ ...prev, [did]: info }));
+        return info;
+      } catch {
+        return null;
+      }
+    },
+    [paneTreeManager],
+  );
+
   const handleDocStackContextMenu = useCallback((e) => {
     if (e.target.closest('.cowriter-doc-pane-footer')) return;
     e.preventDefault();
@@ -1489,21 +1716,59 @@ export default function CowriterDocPane({
     setTextPresetMenuPos({ x, y });
   }, []);
 
-  const handleTabContextMenu = useCallback((docId, payload) => {
-    if (!docId) return;
-    const rect = payload?.rect;
-    if (!rect) return;
-    const label = String(payload?.label || '').trim() || docId;
+  const docMetaByIdRef = useRef(docMetaById);
+  docMetaByIdRef.current = docMetaById;
+
+  /**
+   * 打开菜单前先把该文档的 meta 取到手再 setTabCtxMenu：菜单里「配置网页 / 新建内嵌文档 / 公开分享」
+   * 三项的显隐与勾选都读 meta，先渲染后异步补数据会让首帧少项、开关显示成 OFF（用户实测到的）。
+   * 已有缓存则立即开、后台刷新（活动文档常已预取，右键手感不掉）。
+   */
+  const openTabCtxMenu = useCallback(
+    async (docId, geometry) => {
+      const did = String(docId || '').trim();
+      if (!did) return;
+      if (!docMetaByIdRef.current[did]) await loadDocMeta(did);
+      else void loadDocMeta(did);
+      setTabCtxMenu({ docId: did, ...geometry });
+    },
+    [loadDocMeta],
+  );
+
+  const handleTabContextMenu = useCallback(
+    (docId, payload) => {
+      if (!docId) return;
+      const rect = payload?.rect;
+      if (!rect) return;
+      const label = String(payload?.label || '').trim() || docId;
+      const pad = 8;
+      const menuW = 200;
+      const menuH = 300;
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 800;
+      const vh = typeof window !== 'undefined' ? window.innerHeight : 600;
+      /** 菜单贴着 tab 左缘向右错开 18px、底缘下方 4px 开口；溢出视口时往里 clamp */
+      const x = Math.min(Math.max(pad, rect.left + 18), vw - menuW - pad);
+      const y = Math.min(Math.max(pad, rect.bottom + 4), vh - menuH - pad);
+      void openTabCtxMenu(docId, { label, x, y });
+    },
+    [openTabCtxMenu],
+  );
+
+  /** 右上角 … 按钮 → 弹出当前文档的上下文菜单 */
+  const handleKebabClick = useCallback(() => {
+    if (!activeDocId) return;
+    const btn = kebabBtnRef.current;
+    if (!btn) return;
+    const rect = btn.getBoundingClientRect();
     const pad = 8;
     const menuW = 200;
-    const menuH = 300;
+    const menuH = 280;
     const vw = typeof window !== 'undefined' ? window.innerWidth : 800;
     const vh = typeof window !== 'undefined' ? window.innerHeight : 600;
-    /** 菜单贴着 tab 左缘向右错开 18px、底缘下方 4px 开口；溢出视口时往里 clamp */
-    const x = Math.min(Math.max(pad, rect.left + 18), vw - menuW - pad);
+    const x = Math.min(Math.max(pad, rect.right - menuW), vw - menuW - pad);
     const y = Math.min(Math.max(pad, rect.bottom + 4), vh - menuH - pad);
-    setTabCtxMenu({ docId, label, x, y });
-  }, []);
+    void openTabCtxMenu(activeDocId, { label: '', x, y });
+  }, [activeDocId, openTabCtxMenu]);
 
   useEscClaim(!!tabCtxMenu);
   useEffect(() => {
@@ -1542,16 +1807,160 @@ export default function CowriterDocPane({
     setFlowdocToast((t) => ({ ...t, isOpen: false }));
   }, []);
 
-  const treeBase = flowdocTxBase(serverBaseUrl);
-  const paneTreeManager = useMemo(
-    () =>
-      new DocTreeManager({
-        getAuthHeaders,
-        getConversationId: () => String(conversationId || '').trim(),
-        baseUrl: treeBase,
-      }),
-    [getAuthHeaders, conversationId, treeBase],
+  useEffect(() => {
+    const did = String(activeDocId || '').trim();
+    if (!did || docMetaByIdRef.current[did]) return;
+    void loadDocMeta(did);
+  }, [activeDocId, loadDocMeta]);
+
+  const ctxMenuDocId = tabCtxMenu ? String(tabCtxMenu.docId || '').trim() : '';
+
+  useEffect(() => {
+    if (!tabCtxMenu) setCtxSubdocMenuOpen(false);
+  }, [tabCtxMenu]);
+
+  /** 关掉的文档剪枝，避免缓存无限长（重开时会重新拉取） */
+  useEffect(() => {
+    const open = new Set(ids.map((d) => String(d).trim()));
+    setDocMetaById((prev) => {
+      let changed = false;
+      const next = {};
+      for (const k of Object.keys(prev)) {
+        if (open.has(k)) next[k] = prev[k];
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+    // 同步管理弹窗跟着它管理的文档走：tab 被关掉就收起，避免停在一篇已不在的文档上
+    setFeishuSyncDocId((cur) => (cur && !open.has(cur) ? '' : cur));
+  }, [ids]);
+
+  /** 公开分享：写 item.meta.publicShare（与 FlowDoc 同一份 meta——开启后网页端持链接可免登录只读） */
+  const handleToggleDocPublicShare = useCallback(
+    async (docId, next) => {
+      const did = String(docId || '').trim();
+      if (!did) return;
+      try {
+        const item = await paneTreeManager.getItem(did);
+        const meta = {
+          ...(item?.meta && typeof item.meta === 'object' ? item.meta : {}),
+          publicShare: next,
+        };
+        await paneTreeManager.updateItem(did, { meta });
+        setDocMetaById((prev) => ({
+          ...prev,
+          [did]: { ...(prev[did] || {}), publicShare: next },
+        }));
+        setFlowdocToast({
+          isOpen: true,
+          message: next ? '已开启公开分享' : '已关闭公开分享',
+          type: 'success',
+        });
+      } catch (e) {
+        console.error('Failed to toggle public share:', e);
+        setFlowdocToast({ isOpen: true, message: '更新分享设置失败', type: 'error' });
+      }
+    },
+    [paneTreeManager],
   );
+
+  /**
+   * 新建内嵌文档：走 createSubdoc（skipTreeAttach，服务端写父级 meta.subdocs），随后
+   * 广播 flowdocAnchorSubdocsRefresh 让锚点 session 刷新胶囊，并借 pendingSubdocTab 通道切过去
+   * （该通道会等 meta.subdocs 刷新到位再切，避免切到尚未入列的 id 被复位回 main）。
+   */
+  const handleCreateSubdocFromMenu = useCallback(
+    async (anchorDocId, opt) => {
+      const aid = String(anchorDocId || '').trim();
+      if (!aid || !opt) return;
+      try {
+        const parent = await paneTreeManager.getItem(aid);
+        const subs = normalizeSubdocRefs(parent?.meta || {});
+        // paper 锚点沿用 FlowDoc 的大写短名（NOTE/EXP/DOC、WEB/REC/REF），与网页端建出来的一致
+        let createName = opt.name;
+        if (parent?.type === 'paper') {
+          if (opt.type === 'document') {
+            const n = subs.filter((x) => x.type === 'document').length;
+            createName = n === 0 ? 'NOTE' : n === 1 ? 'EXP' : 'DOC';
+          } else {
+            createName = PAPER_SUBDOC_DEFAULT_NAMES[opt.type] || opt.name;
+          }
+        }
+        const created = await paneTreeManager.createSubdoc(aid, opt.type, createName);
+        window.dispatchEvent(
+          new CustomEvent('flowdocAnchorSubdocsRefresh', { detail: { anchorDocId: aid } }),
+        );
+        if (created?.id) {
+          // 右键的是非活动 tab 时先切过去，否则该 session 可能还没挂载、切 subdoc 无处生效
+          if (aid !== String(activeDocId || '').trim()) onSelectDoc?.(aid);
+          setLocalPendingSubdocTab({ anchorId: aid, subdocId: created.id });
+        }
+      } catch (e) {
+        console.error('Failed to create subdoc:', e);
+        setFlowdocToast({ isOpen: true, message: '创建内嵌文档失败', type: 'error' });
+      }
+    },
+    [paneTreeManager, activeDocId, onSelectDoc],
+  );
+
+  const handleOpenWebPageConfig = useCallback(
+    async (docId) => {
+      const did = String(docId || '').trim();
+      if (!did) return;
+      const info = docMetaById[did] || (await loadDocMeta(did));
+      setWebPageConfig({ docId: did, url: info?.url || '', mode: info?.mode || 'iframe' });
+    },
+    [docMetaById, loadDocMeta],
+  );
+
+  const handleSaveWebPageConfig = useCallback(async () => {
+    const cfg = webPageConfig;
+    const did = String(cfg?.docId || '').trim();
+    if (!did) return;
+    const url = String(cfg.url || '').trim();
+    const mode = cfg.mode || 'iframe';
+    try {
+      const item = await paneTreeManager.getItem(did);
+      const meta = {
+        ...(item?.meta && typeof item.meta === 'object' ? item.meta : {}),
+        url,
+        mode,
+      };
+      await paneTreeManager.updateItem(did, { meta });
+      setDocMetaById((prev) => ({ ...prev, [did]: { ...(prev[did] || {}), url, mode } }));
+      window.dispatchEvent(
+        new CustomEvent('cowriterWebPageConfigChanged', { detail: { docId: did, url, mode } }),
+      );
+      setWebPageConfig(null);
+      setFlowdocToast({ isOpen: true, message: '已保存网页配置', type: 'success' });
+    } catch (e) {
+      console.error('Failed to save webpage config:', e);
+      setFlowdocToast({ isOpen: true, message: '保存网页配置失败', type: 'error' });
+    }
+  }, [webPageConfig, paneTreeManager]);
+
+  // 「配置网页…」弹窗打开期间认领 Esc（让路机制见 escClaimRegistry），并支持 Esc 关闭
+  useEscClaim(!!webPageConfig);
+  useEffect(() => {
+    if (!webPageConfig) return undefined;
+    const onKey = (ev) => {
+      if (ev.key === 'Escape') setWebPageConfig(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [webPageConfig]);
+
+  /** 本地 pending（菜单新建 subdoc）优先于宿主传入的；消费回调按来源分派 */
+  const localPendingSubdocTabRef = useRef(null);
+  localPendingSubdocTabRef.current = localPendingSubdocTab;
+  const effectivePendingSubdocTab = localPendingSubdocTab || pendingSubdocTab;
+  const handleConsumePendingSubdocTab = useCallback(() => {
+    if (localPendingSubdocTabRef.current) {
+      setLocalPendingSubdocTab(null);
+      return;
+    }
+    onConsumePendingSubdocTab?.();
+  }, [onConsumePendingSubdocTab]);
 
   const openDocFromTree = useCallback(
     (docId, e, opts) => {
@@ -1814,6 +2223,17 @@ export default function CowriterDocPane({
     </div>
   );
 
+  // tab 菜单里按文档类型/meta 显隐的三项（与 FlowDoc 顶栏「更多」菜单同款判定）；meta 未取回前先不渲染
+  const ctxDocInfo = ctxMenuDocId ? docMetaById[ctxMenuDocId] || null : null;
+  const ctxShowWebPageConfig = ctxDocInfo?.type === 'webpage';
+  const ctxShowSubdocCreate =
+    !!ctxDocInfo && SUBDOC_ANCHOR_TYPES.includes(ctxDocInfo.type) && !ctxDocInfo.isSubdoc;
+  const ctxShowPublicShare = ctxDocInfo?.type === 'document';
+  /** 飞书同步只支持富文本文档（与 FlowDoc 顶栏 showFeishuSyncInMore 同判定）；需要后端代理故要有 serverBaseUrl */
+  const ctxShowFeishuSync = ctxDocInfo?.type === 'document' && !!String(serverBaseUrl || '').trim();
+  const ctxShowDocGroup =
+    ctxShowWebPageConfig || ctxShowSubdocCreate || ctxShowPublicShare || ctxShowFeishuSync;
+
   return (
     <aside
       ref={paneRef}
@@ -1870,6 +2290,16 @@ export default function CowriterDocPane({
         <div className="cowriter-doc-close-slot">
           <button
             type="button"
+            ref={kebabBtnRef}
+            className="cowriter-doc-pane-kebab"
+            onClick={handleKebabClick}
+            title="文档操作"
+            aria-label="文档操作"
+          >
+            <MoreHorizontal size={16} strokeWidth={2} aria-hidden />
+          </button>
+          <button
+            type="button"
             className="cowriter-doc-pane-close"
             onClick={onClosePane}
             title="收起文档面板（恢复单列聊天）"
@@ -1906,12 +2336,12 @@ export default function CowriterDocPane({
             focusAnchorRequest={activeDocId === docId ? focusAnchorRequest : null}
             onFocusAnchorHandled={onFocusAnchorHandled}
             pendingSubdocTabId={
-              pendingSubdocTab &&
-              String(pendingSubdocTab.anchorId || '').trim() === String(docId).trim()
-                ? String(pendingSubdocTab.subdocId || '').trim()
+              effectivePendingSubdocTab &&
+              String(effectivePendingSubdocTab.anchorId || '').trim() === String(docId).trim()
+                ? String(effectivePendingSubdocTab.subdocId || '').trim()
                 : null
             }
-            onConsumedPendingSubdocTab={onConsumePendingSubdocTab}
+            onConsumedPendingSubdocTab={handleConsumePendingSubdocTab}
             onCowriterOpenDoc={onOpenDoc}
             chromeTextPreset={chromeTextPreset}
             openDocCount={ids.length}
@@ -2038,6 +2468,112 @@ export default function CowriterDocPane({
                   <span className="cowriter-doc-tab-context-menu__off">OFF</span>
                 )}
               </button>
+              {ctxShowDocGroup ? (
+                <div className="cowriter-doc-tab-context-menu__sep" role="separator" />
+              ) : null}
+              {ctxShowWebPageConfig ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="webpage-header-subtab-dropdown__item"
+                  onClick={() => {
+                    const did = tabCtxMenu.docId;
+                    setTabCtxMenu(null);
+                    void handleOpenWebPageConfig(did);
+                  }}
+                >
+                  <Settings className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
+                  <span>配置网页…</span>
+                </button>
+              ) : null}
+              {ctxShowSubdocCreate ? (
+                <div className="cowriter-doc-tab-context-menu__submenu-wrap">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    aria-haspopup="menu"
+                    aria-expanded={ctxSubdocMenuOpen}
+                    className="webpage-header-subtab-dropdown__item"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setCtxSubdocMenuOpen((v) => !v);
+                    }}
+                  >
+                    <Plus className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
+                    <span className="cowriter-doc-tab-context-menu__grow">新建内嵌文档</span>
+                    <ChevronRight
+                      className="cowriter-doc-tab-context-menu__submenu-chevron"
+                      size={14}
+                      strokeWidth={2}
+                      aria-hidden
+                    />
+                  </button>
+                  {ctxSubdocMenuOpen ? (
+                    <div
+                      className="webpage-header-subtab-dropdown cowriter-doc-tab-context-menu cowriter-doc-tab-context-menu__submenu"
+                      role="menu"
+                      aria-label="内嵌文档类型"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {SUBDOC_CREATE_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.type}
+                          type="button"
+                          role="menuitem"
+                          className="webpage-header-subtab-dropdown__item"
+                          onClick={() => {
+                            const did = tabCtxMenu.docId;
+                            setTabCtxMenu(null);
+                            void handleCreateSubdocFromMenu(did, opt);
+                          }}
+                        >
+                          <SubdocMark className="cowriter-doc-tab-context-menu__item-icon" size={14} />
+                          <span>{opt.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+              {ctxShowPublicShare ? (
+                <button
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={!!ctxDocInfo.publicShare}
+                  className="webpage-header-subtab-dropdown__item"
+                  title="开启后持有链接者可免登录只读本文档"
+                  onClick={() => {
+                    const did = tabCtxMenu.docId;
+                    const next = !ctxDocInfo.publicShare;
+                    setTabCtxMenu(null);
+                    void handleToggleDocPublicShare(did, next);
+                  }}
+                >
+                  <Globe className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
+                  <span className="cowriter-doc-tab-context-menu__grow">公开分享</span>
+                  {ctxDocInfo.publicShare ? (
+                    <Check className="cowriter-doc-tab-context-menu__check" size={12} strokeWidth={2} aria-hidden />
+                  ) : (
+                    <span className="cowriter-doc-tab-context-menu__off">OFF</span>
+                  )}
+                </button>
+              ) : null}
+              {ctxShowFeishuSync ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="webpage-header-subtab-dropdown__item"
+                  title="把本文档同步到飞书云文档（可绑多个目标）"
+                  onClick={() => {
+                    const did = tabCtxMenu.docId;
+                    setTabCtxMenu(null);
+                    if (did) setFeishuSyncDocId(did);
+                  }}
+                >
+                  <RefreshCw className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
+                  <span>同步管理…</span>
+                </button>
+              ) : null}
               <div className="cowriter-doc-tab-context-menu__sep" role="separator" />
               <button
                 type="button"
@@ -2048,12 +2584,7 @@ export default function CowriterDocPane({
                   const did = tabCtxMenu.docId;
                   setTabCtxMenu(null);
                   if (!did || !FLOWDOC_WEB_ORIGIN) return;
-                  const url = `${FLOWDOC_WEB_ORIGIN}/${did}`;
-                  if (coreApi && typeof coreApi.openExternal === 'function') {
-                    void coreApi.openExternal(url);
-                  } else {
-                    window.open(url, '_blank', 'noopener,noreferrer');
-                  }
+                  openExternalUrl(`${FLOWDOC_WEB_ORIGIN}/${did}`);
                 }}
               >
                 <svg
@@ -2115,6 +2646,100 @@ export default function CowriterDocPane({
                 <span>引用全文到对话</span>
               </button>
             </div>,
+            document.body,
+          )
+        : null}
+      {webPageConfig
+        ? createPortal(
+            <div
+              className="cowriter-webpage-config-backdrop"
+              onClick={() => setWebPageConfig(null)}
+              onContextMenu={(e) => e.stopPropagation()}
+            >
+              <div
+                className="cowriter-webpage-config-modal"
+                role="dialog"
+                aria-modal="true"
+                aria-label="配置网页"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="cowriter-webpage-config-header">
+                  <span className="cowriter-webpage-config-title">配置网页</span>
+                  <button
+                    type="button"
+                    className="cowriter-webpage-config-close"
+                    onClick={() => setWebPageConfig(null)}
+                    aria-label="关闭"
+                  >
+                    <X size={16} aria-hidden />
+                  </button>
+                </div>
+                <label className="cowriter-webpage-config-label" htmlFor="cowriter-webpage-config-url">
+                  URL
+                </label>
+                <input
+                  id="cowriter-webpage-config-url"
+                  className="cowriter-webpage-config-input"
+                  type="text"
+                  value={webPageConfig.url}
+                  placeholder="https://example.com"
+                  autoFocus
+                  onChange={(e) => setWebPageConfig((c) => (c ? { ...c, url: e.target.value } : c))}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      void handleSaveWebPageConfig();
+                    }
+                  }}
+                />
+                <span className="cowriter-webpage-config-label">显示模式</span>
+                <div className="cowriter-webpage-config-modes">
+                  {WEBPAGE_MODE_OPTIONS.map((m) => (
+                    <label key={m.value} className="cowriter-webpage-config-mode">
+                      <input
+                        type="radio"
+                        name="cowriter-webpage-mode"
+                        value={m.value}
+                        checked={webPageConfig.mode === m.value}
+                        onChange={() =>
+                          setWebPageConfig((c) => (c ? { ...c, mode: m.value } : c))
+                        }
+                      />
+                      <span className="cowriter-webpage-config-mode-label">{m.label}</span>
+                      <span className="cowriter-webpage-config-mode-hint">{m.hint}</span>
+                    </label>
+                  ))}
+                </div>
+                <div className="cowriter-webpage-config-actions">
+                  <button
+                    type="button"
+                    className="cowriter-webpage-config-cancel"
+                    onClick={() => setWebPageConfig(null)}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="cowriter-webpage-config-confirm"
+                    onClick={() => void handleSaveWebPageConfig()}
+                  >
+                    保存
+                  </button>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
+      {feishuSyncDocId
+        ? createPortal(
+            <FeishuSyncModal
+              isOpen
+              docId={feishuSyncDocId}
+              api={feishuSyncApi}
+              onOpenExternal={openExternalUrl}
+              onClose={() => setFeishuSyncDocId('')}
+            />,
             document.body,
           )
         : null}
