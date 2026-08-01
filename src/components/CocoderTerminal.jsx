@@ -104,7 +104,7 @@ export default function CocoderTerminal({
   const menuRef = useRef(null);
 
   const emitSelectionRef = useCallback(
-    (traceable) => {
+    () => {
       const st = stRef.current;
       const sel = st?.term?.getSelection?.() || "";
       const ref = buildShellSelectionRef({
@@ -114,7 +114,7 @@ export default function CocoderTerminal({
         termId,
         termName: termNameRef.current,
         cwd: cwdRef.current,
-        traceable,
+        traceable: true,
       });
       setSelMenu(null);
       if (ref) insertRefRef.current?.(ref);
@@ -403,19 +403,10 @@ export default function CocoderTerminal({
                 type="button"
                 role="menuitem"
                 className="cocoder-term-selmenu__item"
-                onClick={() => emitSelectionRef(false)}
-                title="只把这段文本给 AI；不授权它回读这个终端"
+                onClick={emitSelectionRef}
+                title="选中文本 + 允许 AI 用工具回读终端前后文"
               >
                 引用给 AI
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                className="cocoder-term-selmenu__item"
-                onClick={() => emitSelectionRef(true)}
-                title="除这段文本外，允许 AI 用工具回读这个终端里该片段的前后文"
-              >
-                引用并允许追溯上下文
               </button>
             </div>,
             document.body,
