@@ -11,7 +11,8 @@
  *   2. OAuth 不顶层跳转，而是把 authorize_url 交给系统浏览器（onOpenExternal），
  *      用户在浏览器里授权完回到应用点「我已完成授权」刷新账号列表。
  */
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 
 import { useEscClaim } from '../lib/escClaimRegistry.js';
 import {
@@ -19,6 +20,7 @@ import {
   addRecentWikiParent,
   scanCompressibleVideos,
   wikiNodeTokenFromUrl,
+  wikiParentsFromServer,
   wikiParentsFromTargets,
 } from '../lib/flowdocFeishuApi.js';
 import { lsGet, lsSet } from '../lib/localSettings.js';
@@ -75,6 +77,9 @@ export default function FeishuSyncModal({
   // 父文档（宿主 / 上级）自己用的 wiki 父节点，勾选「知识库子文档」后按 parentDocId 现拉
   const [parentWiki, setParentWiki] = useState([]);
   const [wikiDropOpen, setWikiDropOpen] = useState(false);
+  // 下拉走 portal + position:fixed，锚点几何现算（见 measureWikiDrop）
+  const wikiInputRef = useRef(null);
+  const [wikiDropPos, setWikiDropPos] = useState(null);
   // 绑定已有：粘贴链接 → 验证
   const [linkInput, setLinkInput] = useState('');
   const [verifiedDoc, setVerifiedDoc] = useState(null); // 验证通过：{document_id, title, url}
@@ -411,24 +416,48 @@ export default function FeishuSyncModal({
   }, []);
 
   /**
-   * 勾上「创建为知识库子文档」后，去父文档的同步目标里找它自己挂在哪个 wiki 节点下——
+   * 勾上「创建为知识库子文档」后，去问父文档同步到的飞书文档挂在知识库的哪儿——
    * 子文档十有八九要跟父文档放同一个知识库分支，省得用户再回飞书复制一遍链接。
-   * 只在勾选后才发这一次请求（弹窗打开时不预取）；失败/无父文档/父文档没配知识库都静默跳过，
+   * 服务端 /wiki-parents 拿 external_ref 反查飞书实时算，**存量目标（建目标时没留 wiki 列的）
+   * 一样能还原**，并给两种候选：建在父文档下(child) / 与父文档同级(sibling)。
+   * 老服务端没这个端点(404) → 回落到只认留档字段的老路（存量目标那时就仍然没有候选）。
+   * 只在勾选后才发请求（弹窗打开时不预取）；失败/无父文档/父文档不在知识库都静默跳过，
    * 下拉里照旧只剩本地最近用过的那几条。
    */
   useEffect(() => {
     const pid = String(parentDocId || '').trim();
+    console.log('[feishu-sync] parentWiki effect:', { isOpen, wikiSub, hasApi: !!api, pid, docId, creds: credentials.length });
     if (!isOpen || !wikiSub || !api || !pid || pid === docId || !credentials.length) {
       setParentWiki([]);
       return undefined;
     }
     let cancelled = false;
     (async () => {
+      let list = [];
       try {
-        const r = await api.listTargets(pid);
-        if (!cancelled) setParentWiki(wikiParentsFromTargets(r && r.targets));
-      } catch {
-        if (!cancelled) setParentWiki([]); // 父文档拉不到就当没有，不打扰用户
+        console.log('[feishu-sync] calling listWikiParents for', pid);
+        const r = await api.listWikiParents(pid);
+        console.log('[feishu-sync] listWikiParents result:', r);
+        list = wikiParentsFromServer(r && r.parents);
+        console.log('[feishu-sync] wikiParentsFromServer:', list);
+      } catch (e) {
+        console.log('[feishu-sync] listWikiParents failed:', e && e.status, e);
+        if (e && e.status === 404) {
+          try {
+            console.log('[feishu-sync] falling back to listTargets');
+            const r = await api.listTargets(pid);
+            console.log('[feishu-sync] listTargets result:', r);
+            list = wikiParentsFromTargets(r && r.targets);
+            console.log('[feishu-sync] wikiParentsFromTargets:', list);
+          } catch (e2) {
+            console.log('[feishu-sync] listTargets also failed:', e2);
+            list = [];
+          }
+        }
+      }
+      if (!cancelled) {
+        console.log('[feishu-sync] setParentWiki:', list);
+        setParentWiki(list);
       }
     })();
     return () => {
@@ -450,19 +479,68 @@ export default function FeishuSyncModal({
       const k = keyOf(it.url);
       if (!k || seen.has(k)) continue;
       seen.add(k);
-      out.push({ url: it.url, title: it.title, fromParent: false });
+      out.push({ url: it.url, title: it.title, fromParent: false, kind: '' });
     }
     for (const it of parentWiki) {
-      if (selCred && it.credential_id && it.credential_id !== selCred) continue;
+      if (selCred && it.credential_id && it.credential_id !== selCred) {
+        console.log('[feishu-sync] wikiOptions: skipping parent item (cred mismatch)', { itemCred: it.credential_id, selCred });
+        continue;
+      }
       const k = keyOf(it.url);
       if (!k || seen.has(k)) continue;
       seen.add(k);
-      out.push({ url: it.url, title: it.title, fromParent: true });
+      out.push({ url: it.url, title: it.title, fromParent: true, kind: it.kind || 'sibling' });
     }
+    console.log('[feishu-sync] wikiOptions built:', { total: out.length, recentWiki: recentWiki.length, parentWiki: parentWiki.length, selCred, options: out.map(o => ({ title: o.title, fromParent: o.fromParent, kind: o.kind })) });
     return out;
   }, [recentWiki, parentWiki, selCred]);
 
   const hasParentWikiOption = useMemo(() => wikiOptions.some((x) => x.fromParent), [wikiOptions]);
+
+  /**
+   * 下拉的定位：贴着输入框，但**渲染到 document.body**（portal）+ position:fixed。
+   *
+   * 为什么不能像常规那样 absolute 挂在输入框的 relative 容器里：弹窗正文
+   * `.feishu-sync-modal__body` 是 `max-height:60vh; overflow-y:auto` 的滚动容器，绝对定位的
+   * 子元素照样算进它的**可滚动溢出区**——实测（无头 Electron 量 open/closed 两态）弹窗自身高度
+   * 确实没变，但正文 scrollHeight 303→380、凭空多出竖滚动条使内容宽度 440→425 整体重排，
+   * 且下拉 152px 里有 77px 被正文下边缘裁掉。portal 出去就彻底不参与它的溢出计算。
+   *
+   * 位置每次开合/滚动/改窗口大小时现算：下方空间不足且上方更宽敞就翻到输入框上面，
+   * max-height 也按可用空间收，绝不越出视口。
+   */
+  const measureWikiDrop = useCallback(() => {
+    const el = wikiInputRef.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const GAP = 4; // 与输入框的间距，和原来的 calc(100% + 4px) 一致
+    const EDGE = 8; // 离视口边缘留白
+    const below = window.innerHeight - r.bottom - GAP - EDGE;
+    const above = r.top - GAP - EDGE;
+    const flipUp = below < 120 && above > below;
+    setWikiDropPos({
+      left: Math.round(r.left),
+      width: Math.round(r.width),
+      top: flipUp ? undefined : Math.round(r.bottom + GAP),
+      bottom: flipUp ? Math.round(window.innerHeight - r.top + GAP) : undefined,
+      maxHeight: Math.max(96, Math.min(200, Math.round(flipUp ? above : below))),
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!wikiDropOpen || !wikiOptions.length) {
+      setWikiDropPos(null);
+      return undefined;
+    }
+    measureWikiDrop();
+    // scroll 用捕获：真正在滚的是弹窗正文那个内部滚动容器，冒泡阶段收不到它的 scroll
+    window.addEventListener('scroll', measureWikiDrop, true);
+    window.addEventListener('resize', measureWikiDrop);
+    return () => {
+      window.removeEventListener('scroll', measureWikiDrop, true);
+      window.removeEventListener('resize', measureWikiDrop);
+    };
+  }, [wikiDropOpen, wikiOptions.length, measureWikiDrop]);
 
   const doVerifyWikiParent = useCallback(
     async (explicitUrl) => {
@@ -832,6 +910,7 @@ export default function FeishuSyncModal({
                         <div className="feishu-sync-verify">
                           <div className="feishu-sync-wikiwrap">
                             <input
+                              ref={wikiInputRef}
                               className="feishu-sync-input"
                               placeholder="粘贴作为父节点的知识库链接（/wiki/…）"
                               value={wikiLink}
@@ -849,34 +928,58 @@ export default function FeishuSyncModal({
                                 if (e.key === 'Escape') setWikiDropOpen(false);
                               }}
                             />
-                            {wikiDropOpen && wikiOptions.length > 0 && (
-                              <div className="feishu-sync-wikidrop">
-                                {wikiOptions.map((it) => (
-                                  <button
-                                    key={it.url}
-                                    type="button"
-                                    className="feishu-sync-wikidrop__item"
-                                    onMouseDown={(e) => {
-                                      e.preventDefault();
-                                      pickRecentWiki(it);
+                            {/* 下拉 portal 到 body：不参与弹窗正文滚动容器的溢出计算，
+                                开合不会凭空催生滚动条/重排，也不会被正文下边缘裁掉 */}
+                            {wikiDropOpen && wikiOptions.length > 0 && wikiDropPos
+                              ? createPortal(
+                                  <div
+                                    className="feishu-sync-wikidrop"
+                                    style={{
+                                      left: wikiDropPos.left,
+                                      width: wikiDropPos.width,
+                                      top: wikiDropPos.top,
+                                      bottom: wikiDropPos.bottom,
+                                      maxHeight: wikiDropPos.maxHeight,
                                     }}
-                                    title={
-                                      it.fromParent ? `父文档所在的知识库节点\n${it.url}` : it.url
-                                    }
                                   >
-                                    <span className="feishu-sync-wikidrop__row">
-                                      <span className="feishu-sync-wikidrop__title">
-                                        {it.title || '（无标题节点）'}
-                                      </span>
-                                      {it.fromParent ? (
-                                        <span className="feishu-sync-wikidrop__tag">父文档</span>
-                                      ) : null}
-                                    </span>
-                                    <span className="feishu-sync-wikidrop__url">{it.url}</span>
-                                  </button>
-                                ))}
-                              </div>
-                            )}
+                                    {wikiOptions.map((it) => (
+                                      <button
+                                        key={it.url}
+                                        type="button"
+                                        className="feishu-sync-wikidrop__item"
+                                        onMouseDown={(e) => {
+                                          // 阻止默认即不触发输入框 blur（下拉已不在其 DOM 子树内，
+                                          // 少了这一下点击会先 blur→150ms 后关闭，选不中）
+                                          e.preventDefault();
+                                          pickRecentWiki(it);
+                                        }}
+                                        title={
+                                          it.fromParent
+                                            ? `${
+                                                it.kind === 'child'
+                                                  ? '父文档本身的知识库节点（新文档建在父文档下）'
+                                                  : '父文档所在的知识库节点（新文档与父文档同级）'
+                                              }\n${it.url}`
+                                            : it.url
+                                        }
+                                      >
+                                        <span className="feishu-sync-wikidrop__row">
+                                          <span className="feishu-sync-wikidrop__title">
+                                            {it.title || '（无标题节点）'}
+                                          </span>
+                                          {it.fromParent ? (
+                                            <span className="feishu-sync-wikidrop__tag">
+                                              {it.kind === 'child' ? '父文档下' : '父文档同级'}
+                                            </span>
+                                          ) : null}
+                                        </span>
+                                        <span className="feishu-sync-wikidrop__url">{it.url}</span>
+                                      </button>
+                                    ))}
+                                  </div>,
+                                  document.body,
+                                )
+                              : null}
                           </div>
                           <button
                             className="feishu-sync-btn feishu-sync-btn--ghost"
@@ -894,7 +997,7 @@ export default function FeishuSyncModal({
                           <div className="feishu-sync-guide__note">
                             粘贴知识库页面链接作为父节点并「验证」，新文档会创建到该节点下（需账号具备知识库权限）。
                             {hasParentWikiOption
-                              ? '父文档已建在知识库里，点上方输入框可直接选用它的父节点。'
+                              ? '父文档已在知识库里，点上方输入框可直接选「父文档下」或「父文档同级」。'
                               : ''}
                           </div>
                         )}

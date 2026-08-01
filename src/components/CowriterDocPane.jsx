@@ -1710,6 +1710,7 @@ export default function CowriterDocPane({
         const item = await paneTreeManager.getItem(did);
         const meta = item?.meta && typeof item.meta === 'object' ? item.meta : {};
         const pid = String(meta.subdocOf || item?.parentId || '').trim();
+        console.log('[feishu-sync] CowriterDocPane resolved parentDocId:', { did, itemType: item?.type, subdocOf: meta.subdocOf, parentId: item?.parentId, pid });
         if (!cancelled) setFeishuSyncParentDocId(pid && pid !== did ? pid : '');
       } catch {
         if (!cancelled) setFeishuSyncParentDocId('');

@@ -418,16 +418,17 @@
 
 /* 知识库父文档：最近记录下拉 */
 .feishu-sync-wikiwrap {
-  position: relative;
   flex: 1;
   min-width: 0;
 }
+/* 浮层：portal 到 document.body + fixed 定位（top/left/width/max-height 由 JS 现算写成内联样式）。
+   不能用 absolute 挂在输入框容器里——弹窗正文 .feishu-sync-modal__body 是 overflow-y:auto 的
+   滚动容器，绝对定位子元素照样计入它的可滚动溢出区：开下拉会凭空多出竖滚动条（内容宽 440→425
+   全量重排），下拉本身还会被正文下边缘裁掉一半。
+   z-index 需高过遮罩(.feishu-sync-overlay = 100060)，否则挂在 body 上反而被遮住。 */
 .feishu-sync-wikidrop {
-  position: absolute;
-  top: calc(100% + 4px);
-  left: 0;
-  right: 0;
-  z-index: 10;
+  position: fixed;
+  z-index: 100070;
   background: var(--color-bg, #fff);
   border: 1px solid var(--color-border, #e2e8f0);
   border-radius: 8px;

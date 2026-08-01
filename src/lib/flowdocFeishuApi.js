@@ -80,13 +80,41 @@ export function wikiUrlFromNodeToken(nodeToken) {
 }
 
 /**
- * 从一篇文档的同步目标里挑出「建在知识库下」的那些，还原其 wiki 父节点。
- * 返回 [{url, title, node_token, space_id, credential_id}]，按 node_token 去重。
+ * 归一化 /sync/{docId}/wiki-parents 的候选：服务端按 external_ref 反查飞书知识库实时算出来，
+ * 不依赖建目标时有没有留档，所以**存量目标同样有效**（这是主路径）。
+ * 每条含 kind：'child'=父文档自己的节点（新文档建在父文档下）／'sibling'=父文档的上级节点
+ * （与父文档同级）。返回形状与 wikiParentsFromTargets 一致，多一个 kind。
+ */
+export function wikiParentsFromServer(parents) {
+  const seen = new Set();
+  const out = [];
+  for (const p of Array.isArray(parents) ? parents : []) {
+    if (!p || typeof p !== 'object') continue;
+    const nodeToken = String(p.node_token || '').trim();
+    const spaceId = String(p.space_id || '').trim();
+    if (!nodeToken || !spaceId || seen.has(nodeToken)) continue;
+    seen.add(nodeToken);
+    out.push({
+      url: String(p.url || '').trim() || wikiUrlFromNodeToken(nodeToken),
+      title: String(p.title || '').trim(),
+      node_token: nodeToken,
+      space_id: spaceId,
+      credential_id: String(p.credential_id || '').trim(),
+      kind: p.kind === 'child' ? 'child' : 'sibling',
+    });
+  }
+  return out;
+}
+
+/**
+ * 【回落路径】从一篇文档的同步目标里挑出「建在知识库下」的那些，还原其 wiki 父节点。
+ * 返回 [{url, title, node_token, space_id, credential_id, kind:'sibling'}]，按 node_token 去重。
  *
  * 字段由 flowdoc-server 的 `_public_target` 给：wiki_space_id / wiki_parent_node_token /
  * wiki_parent_url（建目标时落库，仅「在知识库节点下新建」那条路有值）。链接优先用服务端拼好的
  * wiki_parent_url，缺了才本地拼——两边同一格式，且都能被 /oauth/verify-wiki-parent 解回去。
- * 存量目标（补列之前建的）两列为 NULL，这里自然跳过。
+ * 存量目标（补列之前建的）两列为 NULL，这里跳过 —— 所以只在服务端还没上 /wiki-parents 端点
+ * （404）时才用它兜底，正常走 wikiParentsFromServer。
  */
 export function wikiParentsFromTargets(targets) {
   const seen = new Set();
@@ -104,6 +132,7 @@ export function wikiParentsFromTargets(targets) {
       node_token: nodeToken,
       space_id: spaceId,
       credential_id: String(t.credential_id || '').trim(),
+      kind: 'sibling',
     });
   }
   return out;
@@ -297,6 +326,10 @@ export function createFeishuSyncApi({ serverBaseUrl = '', getAuthHeaders = null 
 
     // ── 目标 ────────────────────────────────────────────────────────────────
     listTargets: (docId) => _get(`/sync/${encodeURIComponent(docId)}/targets`),
+    // 该文档的同步目标在飞书知识库里的位置（供「新建子文档」推荐父节点）。服务端按
+    // external_ref 反查飞书，存量目标没留档 wiki 列也能还原；老服务端没这个端点 → 404，
+    // 调用方回落到只认留档字段的 wikiParentsFromTargets。
+    listWikiParents: (docId) => _get(`/sync/${encodeURIComponent(docId)}/wiki-parents`),
     createTarget: (docId, payload) =>
       _send('POST', `/sync/${encodeURIComponent(docId)}/targets`, payload),
     deleteTarget: (targetId) => _send('DELETE', `/sync/targets/${encodeURIComponent(targetId)}`),
