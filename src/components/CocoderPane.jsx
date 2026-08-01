@@ -626,7 +626,7 @@ export default function CocoderPane({
     const el = tabsScrollRef.current;
     if (!el) return;
     el.querySelectorAll(".cowriter-doc-tab-segment-label").forEach((label) => {
-      label.toggleAttribute("data-label-truncated", label.scrollWidth > label.clientWidth + 1);
+      label.toggleAttribute("data-label-truncated", label.scrollWidth > label.clientWidth + 3);
     });
   }, []);
 
