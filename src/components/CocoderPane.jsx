@@ -9,6 +9,7 @@ import CocoderGitView from "./CocoderGitView.jsx";
 import CocoderTerminal from "./CocoderTerminal.jsx";
 import { cocoderListDir, cocoderProbeStat, pathBasename } from "../lib/cocoderFs.js";
 import { gitTabKeyFor } from "../lib/cocoderGitTab.js";
+import { buildShellSessionRef } from "../lib/cocoderTerminalRefs.js";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { CocoderFileIcon } from "../lib/cocoderFileIcon.js";
 import "../cocoder-desktop.css";
@@ -130,6 +131,9 @@ export default function CocoderPane({
   onRemoveRoot = () => {},
   onInsertSelectionRef = () => {},
   onInsertDirRef = null,
+  // 通用 flops_refs 引用出口（git 窗口右键「引用给 AI」、终端选区引用等直接给成型的 ref 对象）。
+  // 与 onInsertSelectionRef/onInsertDirRef 的区别：那两个是「给参数、宿主拼 ref」，这个是「已拼好」。
+  onInsertRef = null,
   safeMode = false,
   onToggleSafeMode = () => {},
   revealTarget = null,
@@ -224,6 +228,43 @@ export default function CocoderPane({
   }, [tabCtxMenu]);
 
   const closeTabCtxMenu = () => setTabCtxMenu(null);
+
+  // ── 终端列表项右键菜单 ──
+  // 单独一套 state（不复用 tabCtxMenu）：文件 tab 的菜单项（关闭其他/在文件树中定位…）对终端
+  // 一条都不适用，两者只是碰巧都叫「右键菜单」。位置跟随指针（列表项窄，贴项对齐反而更挤）。
+  const [termCtxMenu, setTermCtxMenu] = useState(null); // { term, x, y }
+  const termCtxMenuRef = useRef(null);
+  useEscClaim(!!termCtxMenu);
+  useEffect(() => {
+    if (!termCtxMenu) return undefined;
+    const close = () => setTermCtxMenu(null);
+    const onPointerDown = (e) => {
+      if (termCtxMenuRef.current?.contains(e.target)) return;
+      close();
+    };
+    const onKey = (e) => { if (e.key === "Escape") close(); };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [termCtxMenu]);
+
+  const handleTermReferenceToAi = useCallback(() => {
+    const t = termCtxMenu?.term;
+    setTermCtxMenu(null);
+    if (!t || !onInsertRef) return;
+    // pointer 模式（content_md 空）：整个终端的 scrollback 动辄几百 KB，不该整包塞进一轮上下文；
+    // 服务端投影成 local_terminal_read(mode="tail") 提示，模型要看再自己取。
+    const ref = buildShellSessionRef({
+      deviceId: t.deviceId,
+      termId: t.termId,
+      termName: t.name,
+      cwd: terminalCwds[t.termId] || "",
+    });
+    if (ref) onInsertRef(ref);
+  }, [termCtxMenu, onInsertRef, terminalCwds]);
 
   // ── tab 右键菜单操作 ──
   const handleTabClose = useCallback(() => {
@@ -1015,6 +1056,7 @@ export default function CocoderPane({
               onOpenFileAtLine={onOpenFileAtLine}
               onOpenTerminal={onOpenTerminal}
               onOpenSubmoduleRepo={onOpenGitGraph}
+              onInsertRef={onInsertRef}
             />
           </div>
         );
@@ -1050,6 +1092,8 @@ export default function CocoderPane({
                 cwd={terminalCwds[t.termId] || ""}
                 visible={paneActive && t.key === activeTermKey}
                 deviceName={deviceLabels[t.deviceId] || t.deviceId}
+                termName={t.name}
+                onInsertRef={onInsertRef}
               />
             ))}
           </div>
@@ -1065,6 +1109,14 @@ export default function CocoderPane({
                     key={t.key}
                     className={`cocoder-term-item${t.key === activeTermKey ? " cocoder-term-item--active" : ""}`}
                     role="none"
+                    onContextMenu={
+                      onInsertRef
+                        ? (e) => {
+                            e.preventDefault();
+                            setTermCtxMenu({ term: t, x: e.clientX, y: e.clientY });
+                          }
+                        : undefined
+                    }
                   >
                     {termRenaming && termRenaming.key === t.key ? (
                       <div className="cocoder-term-item__main cocoder-term-item__main--editing">
@@ -1126,6 +1178,30 @@ export default function CocoderPane({
         </div>
       </div>
     ) : null}
+
+      {/* 终端列表项右键菜单：portal 到 body，跟随指针 */}
+      {termCtxMenu
+        ? createPortal(
+            <div
+              ref={termCtxMenuRef}
+              className="webpage-header-subtab-dropdown cocoder-tab-ctx-dropdown"
+              style={{ position: "fixed", top: termCtxMenu.y, left: termCtxMenu.x }}
+              role="menu"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                className="webpage-header-subtab-dropdown__item"
+                onClick={handleTermReferenceToAi}
+                title="把这个终端指给 AI；它可以用工具回读这个终端的历史输出（只读）"
+              >
+                <SquareTerminal size={12} className="cocoder-tab-ctx-dropdown__icon" /> 把这个终端引用给 AI
+              </button>
+            </div>,
+            document.body,
+          )
+        : null}
 
       {/* tab 右键菜单：portal 到 body，对齐 tab 位置（非跟随鼠标） */}
       {tabCtxMenu

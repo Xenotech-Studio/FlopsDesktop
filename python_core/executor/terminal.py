@@ -15,12 +15,16 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 import struct
 import sys
 import threading
 import time
+from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional
+
+from .terminal_text import decode_scrollback, normalize_text
 
 _IS_POSIX = os.name == "posix"
 
@@ -30,6 +34,31 @@ _DETACHED_TTL_SECONDS = int(os.environ.get("FLOPS_TERM_DETACHED_TTL_SECONDS") or
 _READ_CHUNK = 8192
 _FLUSH_INTERVAL_SEC = 0.025
 _FLUSH_MAX_BYTES = 4096
+
+# ---- local_terminal_read（只读回看）的参数上限 ----
+_READ_TAIL_DEFAULT = 200
+_READ_TAIL_MAX = 2000
+_READ_CTX_DEFAULT = 40
+_READ_CTX_MAX = 500
+# 单次返回的总字符上限：一行可能几千字符（宽终端 + 长路径），行数限得住行、限不住字符。
+_READ_MAX_CHARS = 200 * 1024
+
+# 已退出会话的墓碑：留多少个、每个留多少尾部字节（见 TerminalManager._tombstones）
+_TOMBSTONE_MAX_SESSIONS = 4
+_TOMBSTONE_MAX_BYTES = 128 * 1024
+
+# 锚点最多允许跨多少行：客户端只给 sha256、不给行数，服务端得逐个长度试。选区再长也不至于
+# 上百行（那种量级用户会直接说「看那个终端」而不是选中一段），封个上界免得退化成 O(n²)。
+_ANCHOR_MAX_LINES = 64
+
+
+def _clamp(value: Optional[int], default: int, lo: int, hi: int) -> int:
+    """把可选整型参数收进 [lo, hi]；None / 非数字 → default。模型传什么都不该让执行端爆。"""
+    try:
+        v = int(value) if value is not None else default
+    except (TypeError, ValueError):
+        v = default
+    return max(lo, min(hi, v))
 
 
 def _default_shell_argv() -> List[str]:
@@ -47,13 +76,19 @@ def _default_shell_argv() -> List[str]:
 
 
 class _TerminalSession:
-    def __init__(self, term_id: str, pid: int, master_fd: int, cols: int, rows: int) -> None:
+    def __init__(self, term_id: str, pid: int, master_fd: int, cols: int, rows: int, cwd: str = "") -> None:
         self.term_id = term_id
         self.pid = pid
         self.master_fd = master_fd
         self.cols = cols
         self.rows = rows
+        # spawn 时的初始工作目录。shell 起来之后 cd 到哪儿这边不跟踪（要跟踪得解析提示符，不可靠），
+        # 只作为「这个终端大概在干什么」的线索回给模型。
+        self.cwd = cwd
         self.scrollback = bytearray()
+        # 环形缓冲是否已经丢过更早的字节。read_scrollback 要如实告诉模型「前面还有，但取不回来了」，
+        # 否则它会把缓冲区开头当成会话开头去推理。
+        self.evicted = False
         self.attached = True
         self.detached_at: Optional[float] = None
         self.exited = False
@@ -65,6 +100,7 @@ class _TerminalSession:
         overflow = len(self.scrollback) - _SCROLLBACK_MAX
         if overflow > 0:
             del self.scrollback[:overflow]
+            self.evicted = True
 
 
 class TerminalManager:
@@ -76,6 +112,10 @@ class TerminalManager:
         self._sender: Optional[Callable[[Dict[str, Any]], None]] = None
         self._default_cwd = ""
         self._sweeper_started = False
+        # 已退出会话的墓碑：term_id → {cwd, scrollback(尾部), evicted, exited_at}。
+        # 用户引用了某个终端片段、随后关了那个终端，模型再来读时不该只拿到一句「没了」——
+        # 留最后一段输出（构建失败的报错往往就在这儿）。按 FIFO 限量，不做长期保存。
+        self._tombstones: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
 
     def configure(self, *, default_cwd: str) -> None:
         self._default_cwd = (default_cwd or "").strip()
@@ -182,7 +222,7 @@ class TerminalManager:
             except Exception:
                 os._exit(127)
             os._exit(127)
-        sess = _TerminalSession(term_id, pid, master_fd, cols, rows)
+        sess = _TerminalSession(term_id, pid, master_fd, cols, rows, cwd=cwd)
         self._apply_winsize(sess, cols, rows)
         return sess
 
@@ -247,9 +287,22 @@ class TerminalManager:
             pass
         with sess.lock:
             sess.exited = True
+            tail = bytes(sess.scrollback[-_TOMBSTONE_MAX_BYTES:])
+            evicted = sess.evicted or len(sess.scrollback) > _TOMBSTONE_MAX_BYTES
+            cwd = sess.cwd
         with self._lock:
             if self._sessions.get(sess.term_id) is sess:
                 del self._sessions[sess.term_id]
+            self._tombstones.pop(sess.term_id, None)
+            self._tombstones[sess.term_id] = {
+                "cwd": cwd,
+                "scrollback": tail,
+                "evicted": evicted,
+                "exit_code": exit_code,
+                "exited_at": time.time(),
+            }
+            while len(self._tombstones) > _TOMBSTONE_MAX_SESSIONS:
+                self._tombstones.popitem(last=False)
         self._send({"type": "term_exit", "term_id": sess.term_id, "exit_code": exit_code})
 
     # ---- input / resize / detach / kill ----
@@ -334,6 +387,168 @@ class TerminalManager:
             os.close(sess.master_fd)
         except OSError:
             pass
+
+    # ---- 只读回看（local_terminal_read / local_terminal_list 的执行端实现）----
+    #
+    # 【安全约束】这一段**只读**：不碰 master_fd 的写端、不发 term_input，绝不向用户正在用的
+    # 交互 shell 注入任何字节。它做的全部事情是把已经滚过去的 scrollback 解码成文本。
+
+    def _snapshot(self, term_id: str):
+        """取某 term 的 (raw_bytes, alive, cwd, evicted, exit_code)；活会话优先，其次墓碑。
+
+        找不到 → (b"", False, "", False, None)。**不抛异常、不返回错误串**：会话没了是正常状态
+        （用户关了 tab / TTL 回收），调用方据 alive 如实转述即可。
+        """
+        with self._lock:
+            sess = self._sessions.get(term_id)
+            tomb = self._tombstones.get(term_id)
+        if sess is not None and not sess.exited:
+            with sess.lock:
+                return bytes(sess.scrollback), True, sess.cwd, sess.evicted, None
+        if tomb is not None:
+            return tomb["scrollback"], False, tomb["cwd"], bool(tomb["evicted"]), tomb.get("exit_code")
+        return b"", False, "", False, None
+
+    @staticmethod
+    def _clip_lines(lines: List[str]) -> tuple:
+        """按总字符上限裁剪（从**尾部**保留：越靠后的输出越有价值）。返回 (lines, truncated)。"""
+        total = 0
+        for i in range(len(lines) - 1, -1, -1):
+            total += len(lines[i]) + 1
+            if total > _READ_MAX_CHARS:
+                return lines[i + 1:], True
+        return lines, False
+
+    def read_scrollback(
+        self,
+        term_id: str,
+        mode: str = "tail",
+        *,
+        lines: Optional[int] = None,
+        anchor_sha256: str = "",
+        anchor_text: str = "",
+        nth_from_end: int = 1,
+        before: Optional[int] = None,
+        after: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """把某终端的 scrollback 解码成文本行返回。
+
+        - ``mode="tail"``：取末尾 ``lines`` 行（默认 200，上限 2000）。
+        - ``mode="around"``：用 ``anchor_sha256``（对**规范化后**文本求的 sha256）在缓冲区里
+          做内容寻址，命中后回它前 ``before`` 行、后 ``after`` 行。行号会随滚动漂移，内容寻址才稳。
+          未命中 → ``anchor_found=False`` 并**降级返回尾部**（不报错：那段可能已被环形缓冲挤掉）。
+
+        锚点匹配按「连续若干行完全相等」做（规范化后逐行 rstrip，故与客户端选区的口径一致）；
+        同一段文本重复出现时用 ``nth_from_end`` 选（1 = 最靠后那次）。
+        """
+        tid = str(term_id or "").strip()
+        raw, alive, cwd, evicted, exit_code = self._snapshot(tid)
+        all_lines = decode_scrollback(raw)
+        total = len(all_lines)
+        out: Dict[str, Any] = {
+            "ok": True,
+            "term_id": tid,
+            "alive": alive,
+            "cwd": cwd,
+            "total_lines": total,
+            "evicted": evicted,
+        }
+        if exit_code is not None:
+            out["exit_code"] = exit_code
+        if not tid:
+            out["ok"] = False
+            out["error"] = "term_id is required"
+            out["lines"] = []
+            out["truncated"] = False
+            return out
+
+        m = (mode or "tail").strip().lower()
+        if m == "around":
+            anchor = str(anchor_sha256 or "").strip().lower()
+            if not anchor and anchor_text:
+                anchor = hashlib.sha256(normalize_text(anchor_text).encode("utf-8")).hexdigest()
+            idx = self._find_anchor(all_lines, anchor, nth_from_end) if anchor else -1
+            out["anchor_found"] = idx >= 0
+            if idx >= 0:
+                b = _clamp(before, _READ_CTX_DEFAULT, 0, _READ_CTX_MAX)
+                a = _clamp(after, _READ_CTX_DEFAULT, 0, _READ_CTX_MAX)
+                start = max(0, idx - b)
+                end = min(total, idx + a + 1)
+                sel, truncated = self._clip_lines(all_lines[start:end])
+                out.update(
+                    anchor_line=idx + 1,
+                    line_start=end - len(sel) + 1 if sel else start + 1,
+                    line_end=end,
+                    lines=sel,
+                    truncated=truncated,
+                )
+                return out
+            # 未命中：降级给尾部，并显式说明降级了（免得模型以为自己看到的就是用户引用那段）
+            out["fallback"] = "anchor not found in current buffer; returning tail instead"
+            m = "tail"
+
+        n = _clamp(lines, _READ_TAIL_DEFAULT, 1, _READ_TAIL_MAX)
+        start = max(0, total - n)
+        sel, truncated = self._clip_lines(all_lines[start:])
+        out.update(
+            line_start=total - len(sel) + 1 if sel else 1,
+            line_end=total,
+            lines=sel,
+            truncated=truncated,
+        )
+        return out
+
+    @staticmethod
+    def _find_anchor(all_lines: List[str], anchor_sha: str, nth_from_end: int) -> int:
+        """在 all_lines 里找「连续 k 行拼起来的 sha256 == anchor_sha」的起始行下标，从后往前数第 n 个。
+
+        锚点是多少行事先不知道（客户端只给了 sha），所以对每个候选起点试各种长度。为了不退化成
+        O(n²)：长度上界取 ``_ANCHOR_MAX_LINES``（选区再长也不至于几百行，超了本来也不该当锚点用），
+        且从后往前扫、命中即返回——用户引用的几乎总是靠近尾部的内容。
+        每个起点用**增量 hash**（``h.copy()`` 定稿）而不是每次重新 join+hash 整段，
+        否则每个起点要重复哈希已经哈过的前缀，5000 行的缓冲区能跑出几百毫秒。
+        """
+        if not anchor_sha or not all_lines:
+            return -1
+        try:
+            want = max(1, int(nth_from_end or 1))
+        except (TypeError, ValueError):
+            want = 1
+        hits = 0
+        n = len(all_lines)
+        for start in range(n - 1, -1, -1):
+            max_len = min(_ANCHOR_MAX_LINES, n - start)
+            h = hashlib.sha256()
+            for k in range(max_len):
+                h.update((all_lines[start + k] if k == 0 else "\n" + all_lines[start + k]).encode("utf-8"))
+                if h.copy().hexdigest() == anchor_sha:
+                    hits += 1
+                    if hits >= want:
+                        return start
+                    break  # 同一起点不再试更长的组合，换下一个起点
+        return -1
+
+    def list_sessions(self) -> List[Dict[str, Any]]:
+        """当前存在的终端会话概览（不含已退出的墓碑）。只读，不影响任何会话。"""
+        with self._lock:
+            sessions = [s for s in self._sessions.values() if not s.exited]
+        out: List[Dict[str, Any]] = []
+        for s in sessions:
+            with s.lock:
+                raw = bytes(s.scrollback)
+                info = {
+                    "term_id": s.term_id,
+                    "alive": True,
+                    "attached": bool(s.attached),
+                    "cwd": s.cwd,
+                    "cols": s.cols,
+                    "rows": s.rows,
+                    "buffered_bytes": len(raw),
+                    "evicted": bool(s.evicted),
+                }
+            info["total_lines"] = len(decode_scrollback(raw))
+            out.append(info)
+        return out
 
     # ---- detach TTL sweeper ----
 

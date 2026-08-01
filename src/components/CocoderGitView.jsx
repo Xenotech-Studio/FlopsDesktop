@@ -125,6 +125,9 @@ export default function CocoderGitView({
   onOpenFileAtLine = null,
   onOpenTerminal = null,
   onOpenSubmoduleRepo = null,
+  // 「引用给 AI」出口：core 右键菜单 → bridge 现取 diff/stat 拼成一条 flops_refs 引用 → 这里上抛，
+  // 宿主插进 composer（ChatConversationPanel.insertRefIntoComposer）。不给 = core 菜单里不出现该项。
+  onInsertRef = null,
 }) {
   ensureGitCoreStylesInjected();
 
@@ -144,9 +147,15 @@ export default function CocoderGitView({
   const openFileAtLineRef = useRef(onOpenFileAtLine);
   const openTerminalRef = useRef(onOpenTerminal);
   const openSubmoduleRepoRef = useRef(onOpenSubmoduleRepo);
+  const insertRefRef = useRef(onInsertRef);
   openFileAtLineRef.current = onOpenFileAtLine;
   openTerminalRef.current = onOpenTerminal;
   openSubmoduleRepoRef.current = onOpenSubmoduleRepo;
+  insertRefRef.current = onInsertRef;
+  // 「本宿主到底提不提供引用能力」是个静态事实（宿主要么有 composer 要么没有），只在 bridge 创建时
+  // 判一次即可；进 deps 只为极端情况下（prop 从 null 变成函数）能重建。CocoderPane 传的是稳定
+  // useCallback，实际不会触发重建 → 不会白跑一趟 git log。
+  const canInsertRef = typeof onInsertRef === "function";
 
   // 外壳层可在仓库路径前注入自定义节点（设备图标+名称等），默认 null 无注入。
   const beforeRepoTab = useMemo(() => {
@@ -219,6 +228,10 @@ export default function CocoderGitView({
     const b = createCocoderGitHostBridge({
       deviceId,
       getRepoRoot: () => p._getResolvedRoot(),
+      getGitProvider: () => p,
+      // 只在宿主确实能收引用时挂——bridge 据此决定要不要暴露 referenceToAi，进而决定 core 菜单里
+      // 出不出「引用给 AI」（见 core hostContext.referenceToAiMenuItem）。
+      ...(canInsertRef ? { onInsertRef: (ref) => insertRefRef.current?.(ref) } : {}),
       // 打开文件：上报给宿主，宿主把文件 tab 激活，git 视图让位但保留在 tab 栏。
       onOpenFileAtLine: (payload) => openFileAtLineRef.current?.(payload),
       onOpenTerminal: (...args) => openTerminalRef.current?.(...args),
@@ -231,7 +244,7 @@ export default function CocoderGitView({
     });
     return { git: p, host: b, channel };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session, deviceId, repoPath, channel, notify, pickResetMode, onFatal, reloadNonce]);
+  }, [session, deviceId, repoPath, channel, notify, pickResetMode, onFatal, reloadNonce, canInsertRef]);
   const { git: provider, host: bridge } = gitUtilCtx;
 
   // 布局恢复提速：core 的 layoutState 走异步 panelData 下发（跟 git log 同批次），

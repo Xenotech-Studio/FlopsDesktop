@@ -1738,6 +1738,50 @@ html[data-theme="dark"] .cocoder-terminal-host {
   display: none !important;
 }
 
+/* 终端选区浮动菜单：portal 到 body（终端面板 overflow:hidden，内嵌会被裁），position:fixed 跟指针。
+   用 --color-* 而非 --dt-*：后者只在暗色下有定义，浅色会整组失效（见 app.css 的变量分工）。 */
+.cocoder-term-selmenu {
+  z-index: 3000;
+  display: flex;
+  flex-direction: column;
+  min-width: 168px;
+  padding: 4px;
+  border: 1px solid var(--color-border, #e5e5e5);
+  border-radius: 8px;
+  background: var(--color-bg, #ffffff);
+  box-shadow: 0 6px 22px rgba(0, 0, 0, 0.14);
+}
+.cocoder-term-selmenu__item {
+  display: block;
+  width: auto; /* 宿主 app.css 有裸 .btn{width:112px}，这里不是 .btn 但同样显式声明保平安 */
+  padding: 6px 10px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--color-text, #111111);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.4;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.cocoder-term-selmenu__item:hover {
+  background: color-mix(in srgb, var(--color-text, #111) 8%, transparent);
+}
+html[data-theme="dark"] .cocoder-term-selmenu {
+  border-color: color-mix(in srgb, #ffffff 12%, transparent);
+  background: #232323;
+  box-shadow: 0 6px 22px rgba(0, 0, 0, 0.5);
+}
+html[data-theme="dark"] .cocoder-term-selmenu__item {
+  color: var(--dt-text-dim, #d0d0d0);
+}
+html[data-theme="dark"] .cocoder-term-selmenu__item:hover {
+  background: color-mix(in srgb, #ffffff 9%, transparent);
+  color: #f2f2f2;
+}
+
 /* ── Cocoder 全局搜索浮层（树侧栏 Ctrl/Cmd+F，VS Code 搜索面板式）──
    absolute 覆盖 .cocoder-tree（定位容器见其 position:relative），宽树外置列 / 内嵌抽屉两个
    渲染点共用。树挂在 .ftc-root 之外：一律 :root 级变量 + fallback，暗色 html[data-theme] 覆盖。 */

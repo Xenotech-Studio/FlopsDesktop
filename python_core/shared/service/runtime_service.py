@@ -5108,6 +5108,27 @@ class RuntimeService:
         if tool_name == "local_powershell_help":
             _ = stream_sender, meta_sender, task, arguments
             return build_local_powershell_help_result()
+        if tool_name == "local_terminal_read":
+            # 只读回看用户自己开着的交互式终端（Cocoder 终端面板）。**永不写 PTY**：
+            # 这条路径碰不到 term_input，模型无法借它往用户的 shell 里塞命令。
+            a = arguments if isinstance(arguments, dict) else {}
+            tid = str(a.get("term_id") or "").strip()
+            if not tid:
+                return {"ok": False, "error": "term_id is required"}
+            return get_terminal_manager().read_scrollback(
+                tid,
+                str(a.get("mode") or "tail"),
+                lines=a.get("lines"),
+                anchor_sha256=str(a.get("anchor_sha256") or ""),
+                anchor_text=str(a.get("anchor_text") or ""),
+                nth_from_end=a.get("nth_from_end") or 1,
+                before=a.get("before"),
+                after=a.get("after"),
+            )
+        if tool_name == "local_terminal_list":
+            _ = arguments
+            terminals = get_terminal_manager().list_sessions()
+            return {"ok": True, "count": len(terminals), "terminals": terminals}
         if tool_name == "local_list_files":
             return self.list_workspace_files(arguments)
         if tool_name == "local_search_files":

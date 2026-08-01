@@ -1080,6 +1080,31 @@ export function createCocoderGitProvider(opts) {
     /** 非契约方法：CocoderGitView 拿解析后的 repo root（复制绝对路径 / 打开终端用）。 */
     _getResolvedRoot: () => ctx.root || ctx.rootPath,
 
+    /**
+     * 非契约方法：「引用给 AI」取一条提交的概览（完整 message + diffstat），一次 batch 两条命令。
+     *
+     * 不复用 getCommitFiles：那只有文件名，而 `--stat` 顺带给出每个文件的增删行数——同样一趟往返，
+     * 信息量更大，正是引用正文想要的密度。message 单独取是因为 commits 列表走 `log --format=%s`
+     * 只有 subject，没有 body。
+     * 失败不抛：返回的字段为空串，宿主照样能拼出一条（退化的）引用。
+     */
+    _getCommitOverview: async (sha) => {
+      const s = String(sha || "").trim();
+      if (!s) return { sha: s, message: "", stat: "" };
+      try {
+        const [msgRes, statRes] = await batch([
+          { args: ["show", "-s", "--format=%B", s] },
+          { args: ["show", "--stat", "--format=", s] },
+        ]);
+        return {
+          sha: s,
+          message: msgRes.code === 0 ? (msgRes.out || "").trim() : "",
+          stat: statRes.code === 0 ? (statRes.out || "").trim() : "",
+        };
+      } catch {
+        return { sha: s, message: "", stat: "" };
+      }
+    },
   };
 
   const READ_METHODS = [

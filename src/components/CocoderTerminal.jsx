@@ -1,8 +1,11 @@
-import React, { useEffect, useRef } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { registerTerminalClient, unregisterTerminalClient } from "../lib/cocoderTerminal.js";
+import { buildShellSelectionRef } from "../lib/cocoderTerminalRefs.js";
+import { useEscClaim } from "../lib/escClaimRegistry.js";
 
 /**
  * Cocoder 真交互式终端：xterm.js ↔ 云端 /api/ws/terminal 中继 ↔ 执行端 PTY。
@@ -68,13 +71,56 @@ function bytesFromB64(b64) {
   return a;
 }
 
-export default function CocoderTerminal({ session, deviceId, termId, visible, deviceName = "", cwd = "" }) {
+export default function CocoderTerminal({
+  session,
+  deviceId,
+  termId,
+  visible,
+  deviceName = "",
+  cwd = "",
+  // 终端显示名（引用标题用）与「引用给 AI」出口。onInsertRef 缺省 = 不显示选区浮动菜单。
+  termName = "",
+  onInsertRef = null,
+}) {
   const hostRef = useRef(null);
   const stRef = useRef(null); // 可变运行态：{ term, fit, ws, disposed, exited, retryMs, timer }
   const sessionRef = useRef(session);
   sessionRef.current = session;
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
+  // 引用相关的入参走 ref：它们进不了下面那个 [deviceId, termId] 的挂载 effect（进了就会重建终端、
+  // 断 WS、丢 xterm buffer），但 effect 内的监听器要读到最新值。
+  const insertRefRef = useRef(onInsertRef);
+  insertRefRef.current = onInsertRef;
+  const termNameRef = useRef(termName);
+  termNameRef.current = termName;
+  const cwdRef = useRef(cwd);
+  cwdRef.current = cwd;
+
+  /** 选中文本后的浮动小菜单锚点：{ x, y } | null。取松手时的指针坐标。 */
+  const [selMenu, setSelMenu] = useState(null);
+  /** 越界修正后的实际落点：{ left, top } | null（null = 还没量，先 hidden 渲染一帧去测尺寸）。 */
+  const [menuPos, setMenuPos] = useState(null);
+  const menuRef = useRef(null);
+
+  const emitSelectionRef = useCallback(
+    (traceable) => {
+      const st = stRef.current;
+      const sel = st?.term?.getSelection?.() || "";
+      const ref = buildShellSelectionRef({
+        selection: sel,
+        term: st?.term,
+        deviceId,
+        termId,
+        termName: termNameRef.current,
+        cwd: cwdRef.current,
+        traceable,
+      });
+      setSelMenu(null);
+      if (ref) insertRefRef.current?.(ref);
+    },
+    [deviceId, termId],
+  );
 
   useEffect(() => {
     const st = {
@@ -206,6 +252,29 @@ export default function CocoderTerminal({ session, deviceId, termId, visible, de
 
     connect();
 
+    // ── 选区 → 浮动「引用给 AI」小菜单 ──────────────────────────────────────
+    // 触发点用 mouseup 而不是 onSelectionChange：后者在拖选过程中连发几十次，菜单会跟着鼠标乱跳；
+    // 松手才是「我选好了」的语义。位置取松手时的指针坐标（xterm 的 getSelectionPosition 返回的是
+    // buffer 行列、换算成像素要摸 xterm 内部的 cell 尺寸，不值当）。
+    const onHostMouseUp = (e) => {
+      if (e.button !== 0) return;
+      if (!insertRefRef.current) return;
+      // 选区在 mouseup 时刻可能还没提交，推迟一帧再读
+      setTimeout(() => {
+        const text = term.hasSelection() ? term.getSelection() : "";
+        if (!text || !text.trim()) {
+          setSelMenu(null);
+          return;
+        }
+        setSelMenu({ x: e.clientX, y: e.clientY });
+      }, 0);
+    };
+    hostRef.current.addEventListener("mouseup", onHostMouseUp);
+    // 选区被清掉（点空白、Esc、程序清除）→ 菜单跟着消失，别留一个指向空选区的按钮
+    const selDisp = term.onSelectionChange(() => {
+      if (!term.hasSelection()) setSelMenu(null);
+    });
+
     // 容器尺寸变化 → fit（fit 内部 term.resize 触发 onResize 上送执行端 TIOCSWINSZ）
     const ro = new ResizeObserver(() => safeFit());
     ro.observe(hostRef.current);
@@ -225,10 +294,13 @@ export default function CocoderTerminal({ session, deviceId, termId, visible, de
     };
     registerTerminalClient(termId, handle);
 
+    const hostEl = hostRef.current;
     return () => {
       st.disposed = true;
       if (st.timer) clearTimeout(st.timer);
       unregisterTerminalClient(termId, handle);
+      hostEl?.removeEventListener("mouseup", onHostMouseUp);
+      selDisp.dispose();
       ro.disconnect();
       mo.disconnect();
       try {
@@ -239,6 +311,51 @@ export default function CocoderTerminal({ session, deviceId, termId, visible, de
       term.dispose();
     };
   }, [deviceId, termId]);
+
+  // 越界修正：终端面板本来就贴着窗口底部，向下展开几乎必然出界——不翻转的话菜单一半在屏幕外。
+  // useLayoutEffect 里量完再定位，量之前 visibility:hidden，用户看不到中间态。
+  useLayoutEffect(() => {
+    if (!selMenu) {
+      setMenuPos(null);
+      return;
+    }
+    const el = menuRef.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const pad = 8;
+    const left = Math.max(pad, Math.min(selMenu.x, window.innerWidth - r.width - pad));
+    const top =
+      selMenu.y + pad + r.height > window.innerHeight - pad
+        ? Math.max(pad, selMenu.y - pad - r.height) // 放不下就翻到锚点上方
+        : selMenu.y + pad;
+    setMenuPos({ left, top });
+  }, [selMenu]);
+
+  // 菜单开着时认领 Esc：ChatTab 的「Esc 开侧边栏」是 window keydown 上的 gate，比 document
+  // capture 更早派发，光靠下面的 stopPropagation 拦不住它（见 escClaimRegistry 注释）。
+  useEscClaim(!!selMenu);
+  // 关闭时机：Esc、滚动（菜单锚在视口坐标，一滚就飘）、切走本 tab。
+  // 点击外部不在这里处理——菜单在 mouseup 后才出现，而下一次点击本身会先触发 onSelectionChange
+  // 清掉选区、进而关掉菜单；再叠一层 document 监听反而会跟「点菜单项」抢事件。
+  useEffect(() => {
+    if (!selMenu) return undefined;
+    const onKey = (e) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setSelMenu(null);
+      }
+    };
+    const onScroll = () => setSelMenu(null);
+    document.addEventListener("keydown", onKey, true);
+    window.addEventListener("scroll", onScroll, true);
+    return () => {
+      document.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("scroll", onScroll, true);
+    };
+  }, [selMenu]);
+  useEffect(() => {
+    if (!visible) setSelMenu(null);
+  }, [visible]);
 
   // 切回本 tab：补 fit（隐藏期间跳过的）+ 聚焦
   useEffect(() => {
@@ -265,6 +382,45 @@ export default function CocoderTerminal({ session, deviceId, termId, visible, de
       title={deviceName ? `终端 @ ${deviceName}` : undefined}
     >
       <div className="cocoder-terminal-screen" ref={hostRef} />
+      {/* 选区浮动菜单：portal 到 body 用视口坐标定位——终端面板自身 overflow:hidden，
+          放在内部会被裁掉（尤其选中末行时菜单要往下探）。 */}
+      {selMenu && visible
+        ? createPortal(
+            <div
+              ref={menuRef}
+              className="cocoder-term-selmenu"
+              style={{
+                position: "fixed",
+                top: menuPos ? menuPos.top : selMenu.y + 8,
+                left: menuPos ? menuPos.left : selMenu.x,
+                visibility: menuPos ? "visible" : "hidden",
+              }}
+              role="menu"
+              // mousedown 上阻断：默认行为会让 xterm 失焦并清掉选区，等到 click 时选区已经没了
+              onMouseDown={(e) => e.preventDefault()}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                className="cocoder-term-selmenu__item"
+                onClick={() => emitSelectionRef(false)}
+                title="只把这段文本给 AI；不授权它回读这个终端"
+              >
+                引用给 AI
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="cocoder-term-selmenu__item"
+                onClick={() => emitSelectionRef(true)}
+                title="除这段文本外，允许 AI 用工具回读这个终端里该片段的前后文"
+              >
+                引用并允许追溯上下文
+              </button>
+            </div>,
+            document.body,
+          )
+        : null}
     </div>
   );
 }

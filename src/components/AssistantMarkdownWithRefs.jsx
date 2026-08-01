@@ -24,8 +24,21 @@ import CodeClipCard from "../flops-chat-ui/CodeClipCard.jsx";
  *  （card / 历史格式，属性=第 2 组、正文=第 3 组）。用交替而非「可选闭合段」以免自闭合标签把后面另一处
  *  paired 标签的 `</flops_ref>` 跨段吞进来。属性串内末尾若带 ` begin` bareword，属性解析时自然忽略。 */
 const FLOPS_REF_BLOCK_RE = /<flops_ref\b([^>]*?)\/>|<flops_ref\b([^>]*?)>([\s\S]*?)<\/flops_ref>/g;
-/** 从属性串解析 `name="value"` 对；`begin` 无 `="..."` 故被跳过。值不转义 → 假定不含 `"`（与 server 同口径）。 */
+/** 从属性串解析 `name="value"` 对；`begin` 无 `="..."` 故被跳过。 */
 const FLOPS_REF_ATTR_RE = /([a-zA-Z_][\w-]*)\s*=\s*"([^"]*)"/g;
+
+/** 属性值反转义（与 server `_flops_ref_attr_escape` 对偶）。
+ *  server 侧此前裸拼 f-string，标题里一个 `"` 就能把标签截断成非法 XML（commit subject
+ *  `fix: don't break "foo"` 就是现成的例子）；那边改成转义 & < > " 之后，这里必须配套还原，
+ *  否则 pill 文案上会露出 `&quot;`。& 最后还原，避免 `&amp;quot;` 被二次解成 `"`。 */
+function decodeAttrValue(v) {
+  if (typeof v !== "string" || v.indexOf("&") === -1) return v;
+  return v
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
 
 /** 把 assistant 正文切成有序段：{ type:'md', text } 与 { type:'ref', attrs, excerpt }。无块时返回单个 md 段。
  *  excerpt 仅成对块携带（card 用；inline / 历史块忽略）。 */
@@ -56,7 +69,7 @@ function parseAttrs(attrStr) {
   let a;
   FLOPS_REF_ATTR_RE.lastIndex = 0;
   while ((a = FLOPS_REF_ATTR_RE.exec(attrStr || "")) !== null) {
-    attrs[a[1]] = a[2];
+    attrs[a[1]] = decodeAttrValue(a[2]);
   }
   return attrs;
 }

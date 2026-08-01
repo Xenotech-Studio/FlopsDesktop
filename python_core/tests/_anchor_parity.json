@@ -1,0 +1,52 @@
+[
+  {
+    "input": "ERROR: undefined symbol `x`",
+    "normalized": "ERROR: undefined symbol `x`",
+    "sha256": "575d042792c7961d1a74ad154846abe4a658997e40d4f679519f123c3ee53886"
+  },
+  {
+    "input": "compiling bar.c\nERROR: undefined symbol `x`",
+    "normalized": "compiling bar.c\nERROR: undefined symbol `x`",
+    "sha256": "d4d1f5ac5cbb60f4f5d8a11c71ce971efebb960515abbd767fb7e8ef389459df"
+  },
+  {
+    "input": "  缩进的中文行 with mixed 内容",
+    "normalized": "  缩进的中文行 with mixed 内容",
+    "sha256": "798fbbd94866dac586327eaab615fa98232b4839b6e92c7452cbf261c4be2a25"
+  },
+  {
+    "input": "line with trailing spaces   ",
+    "normalized": "line with trailing spaces",
+    "sha256": "11fb969028a324cb12c7b3fb34385ef59afdc9b17f04247da06b73a9df05d9fb"
+  },
+  {
+    "input": "emoji 😀 and tab\tinside",
+    "normalized": "emoji 😀 and tab\tinside",
+    "sha256": "5f9cb33ea9fb262ee9c16c4c7f0d984d83eaa4827168337772b6250ee53d47f7"
+  },
+  {
+    "input": "crlf line\r\nsecond line\r\n",
+    "normalized": "crlf line\nsecond line",
+    "sha256": "d8c2ee0be42e256f693d551030129844e3f5a39da56355134299a654a56f7093"
+  },
+  {
+    "input": "\n\n leading and trailing blanks \n\n",
+    "normalized": " leading and trailing blanks",
+    "sha256": "cb99cceab4103c4ed55539df1c8965c3320be08fab89e5cd654201febc87591a"
+  },
+  {
+    "input": "mid\n\nblank kept",
+    "normalized": "mid\n\nblank kept",
+    "sha256": "d7b3b3c1f0ba32a10f4d68718a7e776704279f38e68b0b7dcf138131bf1ee9f4"
+  },
+  {
+    "input": "tabs\tand   spaces\t\t",
+    "normalized": "tabs\tand   spaces",
+    "sha256": "1a0c4ef7d1870e9fead8ce83ad8611281fb37fbf5f641b44f8478edfc584dc7a"
+  },
+  {
+    "input": "",
+    "normalized": "",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+]
