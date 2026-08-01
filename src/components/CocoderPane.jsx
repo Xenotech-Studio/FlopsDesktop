@@ -459,10 +459,14 @@ export default function CocoderPane({
   const openFilesKey = openFiles.map((f) => f.key).join("\0");
 
   // ── 文件 tab keep-alive 池 ──────────────────────────────────────────────
-  // 每条被激活过的文件 tab 保留一个常驻挂载的 CocoderFileView 实例（隐藏而非卸载），切回秒显、
-  // 不重新 read_file（对齐底部终端面板常驻 + FlowDoc 文档内存缓存）。懒挂载：只有首次激活才建实例，
-  // 避免恢复会话时 N 个文件 tab 同时读文件洪泛（见 cocoder-readfile-flood）。关 tab（离开 openFiles）
-  // → 实例卸载 → 其 cleanup 兜底 flush 未保存改动。git tab 不入池（core 单例，见下方 keep-warm）。
+  // 每条打开的文件 tab 保留一个常驻挂载的 CocoderFileView 实例（隐藏而非卸载），切回秒显、
+  // 不重新 read_file（对齐底部终端面板常驻 + FlowDoc 文档内存缓存）。关 tab（离开 openFiles）
+  // → 实例卸载 → 其 cleanup 兜底 flush 未保存改动。
+  // 【预取】原先是懒挂载（只有首次激活才建实例），于是后台 tab 要等切过去才开始读文件。现在改为
+  // 进对话即把本对话所有文件 tab 都挂上、各自 read_file 一次，切过去时内容已在（见下方 preload
+  // effect 的两拍与作用域说明）。当年怕的「恢复会话 N 个 tab 洪泛」是轮询链路的问题（探测误退化成
+  // read_file + 隐藏面板也轮询，见 cocoder-readfile-flood），已分别修掉：这里每条 tab 只多一次
+  // 首读，轮询仍由 active（激活 tab 且面板激活）门控，后台实例一次都不轮询。
   const [mountedFileKeys, setMountedFileKeys] = useState([]);
   // 当前激活的是文件 tab 时的 key（activeFile 仅在激活项为文件时非空；git / 无 → null）。
   const activeFileTabKey = activeFile ? activeFileKey : null;
@@ -470,6 +474,22 @@ export default function CocoderPane({
     if (!activeFileTabKey) return;
     setMountedFileKeys((prev) => (prev.includes(activeFileTabKey) ? prev : [...prev, activeFileTabKey]));
   }, [activeFileTabKey]);
+  // 预取其余文件 tab：只对「当前打开的对话」（paneActive）做——后台对话的 CocoderPane 同样常驻挂载
+  // （见 chatpanel-panels-persist-isactive），不加这道门会把没被打开的对话的文件也一起读了。
+  // 延后一个宏任务：让上面那条 effect 先提交、激活 tab 的实例先挂载并发出它的 read_file，
+  // 后台实例的请求排在它之后（前台优先），也不和首帧绘制抢时间。
+  useEffect(() => {
+    if (!paneActive) return undefined;
+    const t = setTimeout(() => {
+      setMountedFileKeys((prev) => {
+        const missing = openFiles
+          .filter((f) => f.kind === "file" && !prev.includes(f.key))
+          .map((f) => f.key);
+        return missing.length ? [...prev, ...missing] : prev;
+      });
+    }, 0);
+    return () => clearTimeout(t);
+  }, [paneActive, openFilesKey]); // eslint-disable-line react-hooks/exhaustive-deps
   // 关闭的文件 tab（不在 openFiles）→ 从池移除，其 CocoderFileView 实例卸载。
   useEffect(() => {
     setMountedFileKeys((prev) => {
@@ -485,10 +505,11 @@ export default function CocoderPane({
   );
 
   // ── Git 视图 keep-alive 池 ──────────────────────────────────────────────
-  // 每条被激活过的 git tab 一个常驻挂载的 <CocoderGitView>/<GitApp>，切 tab 只翻 display——于是
+  // 每条打开的 git tab 一个常驻挂载的 <CocoderGitView>/<GitApp>，切 tab 只翻 display——于是
   // 每个仓库各自保留 commit 草稿 / 选中文件 / 滚动位置 / Local Changes-All Commits 视图 / diff，
-  // 切回零延迟、不重跑 git log。与文件 tab 池同构，懒挂载（只有被激活过的才建实例，恢复会话时
-  // 不会 N 条 git tab 一起跑 git log）。
+  // 切回零延迟、不重跑 git log。与文件 tab 池同构，同样预取（不再是「激活过才建实例」）：
+  // 进对话时本对话所有 git tab 都建实例，core 的 mount 首刷（refreshPanel）与 visible 无关，
+  // 于是后台 tab 的 git log 也在这时候就跑完了，切过去直接是数据。
   // 这曾被 core 的三处全局态挡着（GitProvider/HostBridge 模块单例、hostEvents 全局广播、
   // document.querySelector('.sidebar')），core 1cab587 全部做了按实例隔离，见 CocoderGitView。
   // paneActive=false（对话切走）时清空整池：跨对话保活会随会话线性堆实例，而对话切换本就重，
@@ -521,6 +542,24 @@ export default function CocoderPane({
     }
   }
   const gitPool = gitPoolRef.current;
+  // 预取其余 git tab：与文件池同一套规矩——只对当前打开的对话（paneActive）做，且延后一个宏任务，
+  // 让渲染期已进池的「激活那条」先挂载、先发它那趟 git 命令，后台仓库排其后。
+  // 池是 ref（渲染期同步派生、本身不驱动渲染），effect 里补进去后要自己 bump 一次才会渲染出来。
+  const [, bumpGitPool] = useState(0);
+  useEffect(() => {
+    if (!paneActive) return undefined;
+    const t = setTimeout(() => {
+      const have = new Set(gitPoolRef.current.map((g) => g.key));
+      const missing = openFiles.filter((f) => f.kind === "git" && !have.has(f.key));
+      if (!missing.length) return;
+      gitPoolRef.current = [
+        ...gitPoolRef.current,
+        ...missing.map((f) => ({ key: f.key, deviceId: f.deviceId, path: f.path })),
+      ];
+      bumpGitPool((n) => n + 1);
+    }, 0);
+    return () => clearTimeout(t);
+  }, [paneActive, openFilesKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const syncTabsScrollOverflow = useCallback(() => {
     const el = tabsScrollRef.current;

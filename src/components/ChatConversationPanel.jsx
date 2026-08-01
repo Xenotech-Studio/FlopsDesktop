@@ -6392,6 +6392,7 @@ function ChatConversationPanel({
               handlePickFlowDocRef({ docId, title: opts?.label || "" })
             }
             onDocWideChange={setCowriterDocWide}
+            paneActive={isActive}
           />
           <div
             className="cowriter-doc-pane-resize-handle"
