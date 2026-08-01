@@ -58,7 +58,8 @@ async function copyText(value) {
  * 创建绑定到当前 git 视图的 HostBridge。
  * @param {object} opts
  *   getRepoRoot()            → 解析后的仓库根绝对路径（provider._getResolvedRoot）
- *   deviceId                 执行端 id
+ *   deviceId | getDeviceId() 执行端 id；给函数形式则每次调用时现取——bridge 身份对「切执行端」
+ *                            保持稳定，切 git tab 不重建 bridge、不重挂 <GitApp>
  *   onOpenFileAtLine({deviceId,path,lineStart,lineEnd,preview})   宿主 openCocoderRef
  *   onOpenTerminal(deviceId, cwd)                                 宿主 openCocoderTerminal
  *   onOpenRepo(absPath)      在本视图内切换到子模块仓库
@@ -66,6 +67,7 @@ async function copyText(value) {
 export function createCocoderGitHostBridge(opts) {
   const joinPath = (a, b) => `${String(a).replace(/\/+$/, "")}/${String(b).replace(/^\/+/, "")}`;
   const root = () => String(opts.getRepoRoot?.() || "");
+  const deviceId = () => (typeof opts.getDeviceId === "function" ? opts.getDeviceId() : opts.deviceId);
 
   // 布局持久化 debounce：拖拽 onUp 高频触发，合并落一次 localSettings（同 VS Code 版 150ms）
   const saveLayout = debounce((partial) => {
@@ -87,7 +89,7 @@ export function createCocoderGitHostBridge(opts) {
       if (!rel || typeof opts.onOpenFileAtLine !== "function") return;
       const ln = Math.max(1, Number(line) || 1);
       opts.onOpenFileAtLine({
-        deviceId: opts.deviceId,
+        deviceId: deviceId(),
         path: joinPath(root(), rel),
         lineStart: ln,
         lineEnd: ln,
@@ -101,7 +103,7 @@ export function createCocoderGitHostBridge(opts) {
     },
     openTerminal: () => {
       if (typeof opts.onOpenTerminal !== "function") return;
-      opts.onOpenTerminal(opts.deviceId, root());
+      opts.onOpenTerminal(deviceId(), root());
     },
     openExtensionSettings: () => {}, // Cocoder 宿主无对应设置页
     saveLayoutState: (partial) => saveLayout(partial),

@@ -8,6 +8,7 @@ import CocoderFileView from "./CocoderFileView.jsx";
 import CocoderGitView from "./CocoderGitView.jsx";
 import CocoderTerminal from "./CocoderTerminal.jsx";
 import { cocoderListDir, cocoderProbeStat, pathBasename } from "../lib/cocoderFs.js";
+import { gitTabKeyFor } from "../lib/cocoderGitTab.js";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { CocoderFileIcon } from "../lib/cocoderFileIcon.js";
 import "../cocoder-desktop.css";
@@ -483,29 +484,43 @@ export default function CocoderPane({
     [openFiles, mountedFileKeys],
   );
 
-  // ── Git 视图 keep-warm ─────────────────────────────────────────────────
-  // git tab ↔ 文件 tab 互切时不卸载 core <GitApp>（重挂 = 全量重跑 git log/status）：留常驻隐藏、切回秒显。
-  // 硬约束：core 的 GitProvider/HostBridge 是模块级单例，同一时刻只能一个 <GitApp> 存活——故只保温
-  //「最近激活的那条 git tab」，切到另一条 git 仓库仍换 key 重挂（不可避免）。paneActive=false（对话切走）
-  // 时清空保温并整体不渲染，把单例让给另一个对话的 git 视图（对齐宿主原 isActive 门控，跨对话行为不变）。
-  const [warmGit, setWarmGit] = useState(null); // { deviceId, path } | null
-  useEffect(() => {
-    if (!paneActive) {
-      setWarmGit(null); // 对话切走：清空保温并卸载（把 core 单例让给另一个对话的 git 视图）
-    } else if (gitView && gitView.deviceId && gitView.path) {
-      setWarmGit(gitView); // 激活某 git tab（或切回一个 git 为激活项的对话）：记为保温对象
+  // ── Git 视图 keep-alive 池 ──────────────────────────────────────────────
+  // 每条被激活过的 git tab 一个常驻挂载的 <CocoderGitView>/<GitApp>，切 tab 只翻 display——于是
+  // 每个仓库各自保留 commit 草稿 / 选中文件 / 滚动位置 / Local Changes-All Commits 视图 / diff，
+  // 切回零延迟、不重跑 git log。与文件 tab 池同构，懒挂载（只有被激活过的才建实例，恢复会话时
+  // 不会 N 条 git tab 一起跑 git log）。
+  // 这曾被 core 的三处全局态挡着（GitProvider/HostBridge 模块单例、hostEvents 全局广播、
+  // document.querySelector('.sidebar')），core 1cab587 全部做了按实例隔离，见 CocoderGitView。
+  // paneActive=false（对话切走）时清空整池：跨对话保活会随会话线性堆实例，而对话切换本就重，
+  // 少这一层保温不影响体感（与改动前的行为一致）。
+  //
+  // 【必须在渲染期同步派生，不能走 useEffect】：池里没有这条 tab 时（本对话首次开它）激活它，
+  // useEffect 版本要等提交后的副作用阶段才把实例加进池——中间那一帧 gitView 已是 git tab、池里
+  // 还没有它，git 叠层整个不渲染，body 露出文件视图的空态提示（「从左侧文件树点击一个文件查看
+  // 内容」），下一帧才被 git 内容盖住。逐帧录像看到的那次闪烁就是它。
+  // 改为 render 期直接算：gitView 一变，同一帧的输出里叠层就已经在了，零中间帧。
+  // 派生是幂等的（同样的 props 算出同样的值），StrictMode 双跑无副作用；池自身也不需要触发
+  // 重渲染——它只随 props（gitView/paneActive/openFiles）变化，而那些变化本来就带来一次渲染。
+  const gitPoolRef = useRef([]); // [{ key, deviceId, path }]，按首次激活序
+  // 当前激活项是不是一条 git tab（是则池中对应实例显示，其余隐藏，让位给文件实例/空态）。
+  const gitVisible = !!(gitView && gitView.deviceId && gitView.path);
+  const activeGitKey = gitVisible ? gitTabKeyFor(gitView.deviceId, gitView.path) : null;
+  if (!paneActive) {
+    if (gitPoolRef.current.length) gitPoolRef.current = [];
+  } else {
+    let pool = gitPoolRef.current;
+    // 关掉的 git tab（离开 openFiles）→ 出池、实例卸载
+    const openGitKeys = new Set(openFiles.filter((f) => f.kind === "git").map((f) => f.key));
+    if (pool.some((g) => !openGitKeys.has(g.key))) {
+      pool = pool.filter((g) => openGitKeys.has(g.key));
+      gitPoolRef.current = pool;
     }
-    // 激活项是文件 tab（gitView 空）时不动 warmGit：保住上一条 git tab 常驻隐藏、切回秒显。
-  }, [paneActive, gitView?.deviceId, gitView?.path]);
-  // 保温的 git tab 被关闭（离开 openFiles）→ 卸载。
-  const openGitKeysStr = openFiles.filter((f) => f.kind === "git").map((f) => `${f.deviceId}\0${f.path}`).join("");
-  useEffect(() => {
-    setWarmGit((cur) =>
-      cur && openFiles.some((f) => f.kind === "git" && f.deviceId === cur.deviceId && f.path === cur.path) ? cur : null,
-    );
-  }, [openGitKeysStr]); // eslint-disable-line react-hooks/exhaustive-deps
-  // 保温实例是否正显示：仅当激活项正是这条保温 git tab（否则隐藏，让位给文件实例/空态）。
-  const gitVisible = !!(gitView && warmGit && gitView.deviceId === warmGit.deviceId && gitView.path === warmGit.path);
+    // 首次激活某条 git tab → 入池
+    if (activeGitKey && !pool.some((g) => g.key === activeGitKey)) {
+      gitPoolRef.current = [...pool, { key: activeGitKey, deviceId: gitView.deviceId, path: gitView.path }];
+    }
+  }
+  const gitPool = gitPoolRef.current;
 
   const syncTabsScrollOverflow = useCallback(() => {
     const el = tabsScrollRef.current;
@@ -944,27 +959,27 @@ export default function CocoderPane({
 
       {/* Git Graph 视图：作为「当前激活 tab」的内容盖住 body（叠层，起点在 tab 栏下方，见 css top 偏移），
           tab 栏保持可见可切换。大卡片 position:relative + overflow:hidden，圆角天然裁剪。
-          keep-warm：切到文件 tab 时不卸载而是隐藏（display:none 的 contents 包裹，不扰乱 .cocoder-git-view
-          的 absolute 定位）——切回秒显、不重跑 git log。
-          key 只绑保温 tab 的 deviceId（不含 path）：切到同设备的另一条 git tab（仓库/子模块）时保持同一
-          <CocoderGitView>/<GitApp> 实例，只让 rootPath prop 变化，由 CocoderGitView 内部就地热切仓库
-          （provider.setRepo + 缓存/事件重推），不卸载重挂、不重跑全量 git log；换设备才换 key 重挂。
-          core 单例约束仍满足（任一时刻仅一个 <GitApp>）。paneActive=false 时整体不渲染。
+          keep-alive 池：每条被激活过的 git tab 一个常驻实例（见上方 git 池注释），激活的那个
+          display:contents、其余 display:none（contents 包裹不扰乱 .cocoder-git-view 的 absolute 定位）。
+          key 恒为 tab key：实例与 (deviceId, repoPath) 一一绑定、终生不换目标。
           双击子模块经 onOpenSubmoduleRepo→openCocoderGitGraph 另开一条 git tab（不在本 tab 内导航）。 */}
-      {paneActive && warmGit && warmGit.deviceId && warmGit.path ? (
-        <div style={{ display: gitVisible ? "contents" : "none" }}>
-          <CocoderGitView
-            key={warmGit.deviceId}
-            session={session}
-            deviceId={warmGit.deviceId}
-            deviceName={deviceLabels[warmGit.deviceId] || warmGit.deviceId}
-            rootPath={warmGit.path}
-            onOpenFileAtLine={onOpenFileAtLine}
-            onOpenTerminal={onOpenTerminal}
-            onOpenSubmoduleRepo={onOpenGitGraph}
-          />
-        </div>
-      ) : null}
+      {gitPool.map((g) => {
+        const isActiveGit = g.key === activeGitKey;
+        return (
+          <div key={g.key} style={{ display: isActiveGit ? "contents" : "none" }}>
+            <CocoderGitView
+              session={session}
+              deviceId={g.deviceId}
+              deviceName={deviceLabels[g.deviceId] || g.deviceId}
+              rootPath={g.path}
+              visible={isActiveGit}
+              onOpenFileAtLine={onOpenFileAtLine}
+              onOpenTerminal={onOpenTerminal}
+              onOpenSubmoduleRepo={onOpenGitGraph}
+            />
+          </div>
+        );
+      })}
 
     </aside>
 

@@ -124,8 +124,8 @@ function localCmds() {
 
 /* ── 跨挂载 payload 缓存（按 deviceId + tab rootPath）──────────────────────────
  * provider 每次产出 panelData / localChangesData 都顺手写入这里（mount 首刷、动作刷新、
- * commit 收尾、切仓库刷新全覆盖）。Desktop 侧（CocoderGitView）在热切换仓库时先读缓存瞬时
- * 铺满 core，再等真数据 revalidate——消除「空窗 / 上一个仓库数据残留」的可见闪烁。
+ * commit 收尾全覆盖）。git tab 池化后每条 tab 一个常驻实例、切 tab 不再重挂，但实例仍会在
+ * 「对话切走 → 切回来」时重建：那时先读缓存瞬时铺满 core，再等真数据 revalidate，消除空窗。
  * 键用「tab 的 rootPath」（可能是子目录，未必是 rev-parse 解析后的 toplevel），与 CocoderGitView
  * 持有的 repoPath 对齐，避免查不中。 */
 const _payloadCache = new Map(); // `${deviceId}\0${rootPath}` -> { panel?, local? }
@@ -135,17 +135,39 @@ export function readGitPayloadCache(deviceId, rootPath) {
   return _payloadCache.get(`${String(deviceId || "")}\0${String(rootPath || "")}`) || null;
 }
 
+/* ── 已解析 repo root 的跨挂载缓存 ─────────────────────────────────────────────
+ * 新建的 provider 要先跑一趟 `rev-parse --show-toplevel` 才能发出第一条真命令——那是一整次
+ * 执行端往返，垫在这个实例的所有数据（面板/本地改动、选中文件的 diff）之前。仓库的 toplevel
+ * 在一次会话里不会变，按 (deviceId, tab rootPath) 记住即可，键与 _payloadCache 同口径，
+ * 于是「对话切走再切回」重建的 provider 直接省掉这一趟。
+ * 目录中途不再是仓库的情况自愈：后续批次的输出会被 detectFatalFromResults 嗅出并 markFatal。 */
+const _rootCache = new Map(); // `${deviceId}\0${rootPath}` -> toplevel 绝对路径
+
+/* ── 文件 diff 缓存 ───────────────────────────────────────────────────────────
+ * core 每次应用 localChangesData 都会给「自动选中的那个文件」重拉一次 diff（见 core
+ * LocalChangesView.applyLocalChanges → fetchDiffFor），而 diff 内容此前完全不进缓存——于是实例
+ * 重建（对话切走再切回）时文件列表/变更数虽然被缓存瞬时铺满，右侧 diff 面板却要再等一趟
+ * git diff 往返才填上。这里把 diff 也纳入跨挂载缓存，重建后自动取用的那一发直接命中
+ *（见 ctx.instantDiff），与列表同帧显示；紧随其后的首刷会再推一次 localChangesData，
+ * core 据此重拉，那一发走真命令，内容随即被校正。
+ * 有上限：diff 可以很大，超大的不进缓存，条目数满了按插入序淘汰。 */
+const _diffCache = new Map(); // `${deviceId}\0${rootPath}\0${flags}\0${path}` -> content
+const DIFF_CACHE_MAX_ENTRIES = 120;
+const DIFF_CACHE_MAX_LEN = 256 * 1024;
+
 /**
- * 创建绑定到 (session, deviceId, rootPath) 的 GitProvider。
- * rootPath 可经 setRepo 热切换（同一 provider 实例改指另一个仓库），供宿主在切 git tab 时
- * 复用同一 <GitApp> 而不卸载重挂——见 CocoderGitView 的说明。
- * @param {object} opts { session, deviceId, rootPath, notify?(message, level) }
+ * 创建绑定到 (session, deviceId, rootPath) 的 GitProvider——一条 git tab 一个实例，目标终生不变
+ * （切 tab 只是另一个实例接管显示，见 CocoderPane 的 git tab 池）。
+ * @param {object} opts { session, deviceId, rootPath, channel, notify?(message, level) }
+ *   channel：本实例的 core 事件频道，provider 主动推 panelData/localChangesData 时带上，
+ *   避免广播灌进池里其它仓库的面板。
  */
 export function createCocoderGitProvider(opts) {
   const ctx = {
     session: opts.session,
     deviceId: String(opts.deviceId || ""),
     rootPath: String(opts.rootPath || ""),
+    channel: opts.channel || undefined,
     notify: typeof opts.notify === "function" ? opts.notify : () => {},
     // reset 模式选择弹窗（Electron 无 window.prompt，由 CocoderGitView 注入）：
     // ({ ref, targetSha, defaultMode }) => Promise<'soft'|'mixed'|'hard'|null>
@@ -156,19 +178,44 @@ export function createCocoderGitProvider(opts) {
     submodulePaths: null, // Set<string>：最近一次 panel/submodule status 的子模块路径（discardFile 判定用）
     lastRemotes: [], // createTag push 用（reference 语义：remotes[0] || 'origin'）
     q: Promise.resolve(), // batch 串行队列：避免并发 exec 互相挤执行端
+    // 「允许用缓存 diff 秒答一次」的一次性窗口：provider 刚建好时开（宿主 mount 后会推缓存的
+    // localChangesData，core 据此自动取一次 diff），被第一发 diff 请求消费掉，首刷落地时也强制
+    // 关闭。详见 _diffCache 说明。
+    instantDiff: true,
   };
 
   const notify = (msg, level = "error") => ctx.notify(String(msg || ""), level);
 
-  // 把刚产出的 payload 写入跨挂载缓存（键随 ctx.rootPath 走，setRepo 后自动落到新仓库槽）。
-  const cacheKey = () => `${ctx.deviceId}\0${ctx.rootPath}`;
+  // core 事件推送出口：一律带本实例频道，避免灌进池里其它仓库的面板（见 core hostEvents.js）。
+  const emit = (name, payload) => emitHostEvent(name, payload, ctx.channel);
+
+  // 跨挂载缓存的键。目标（deviceId + rootPath）在实例存活期内不变——一条 git tab 一个 provider，
+  // 不再有热切换，故这里是个常量。
+  const CACHE_KEY = `${ctx.deviceId}\0${ctx.rootPath}`;
   const cachePanel = (payload) => {
-    const k = cacheKey();
-    _payloadCache.set(k, { ...(_payloadCache.get(k) || {}), panel: payload });
+    _payloadCache.set(CACHE_KEY, { ...(_payloadCache.get(CACHE_KEY) || {}), panel: payload });
   };
   const cacheLocal = (payload) => {
-    const k = cacheKey();
-    _payloadCache.set(k, { ...(_payloadCache.get(k) || {}), local: payload });
+    _payloadCache.set(CACHE_KEY, { ...(_payloadCache.get(CACHE_KEY) || {}), local: payload });
+  };
+
+  // diff 缓存键：同一文件在 staged / amend / fromLastCommitOnly 三种取法下是三份不同的 diff，
+  // 全部编进 key，否则会拿另一种取法的内容秒答（比慢更糟）。
+  const diffKey = (path, { staged, amend, fromLastCommitOnly }) =>
+    `${CACHE_KEY}\0${staged ? "s" : "w"}${amend ? "a" : ""}${fromLastCommitOnly ? "1" : ""}\0${path}`;
+  const cacheDiff = (k, content) => {
+    if (typeof content !== "string" || content.length > DIFF_CACHE_MAX_LEN) return;
+    if (_diffCache.has(k)) _diffCache.delete(k); // 重新插到末尾，保持「按插入序淘汰」的语义
+    else if (_diffCache.size >= DIFF_CACHE_MAX_ENTRIES) _diffCache.delete(_diffCache.keys().next().value);
+    _diffCache.set(k, content);
+  };
+  // 关掉「缓存秒答」窗口并返回它此前是否开着。一次性：只有 mount 后 core 自动取用的那一发能命中，
+  // 之后用户在本仓库里点文件必须走真命令——那时缓存可能已被磁盘改动甩在后面，而单次点击没有
+  // 后续的整包刷新来校正，秒答一份旧 diff 就再也改不回来了。
+  const takeInstantDiff = () => {
+    const v = ctx.instantDiff;
+    ctx.instantDiff = false;
+    return v;
   };
 
   // 致命错误上报（当前唯一来源：目标目录不是 Git 仓库）。幂等——宿主据此渲染友好错误面板
@@ -219,8 +266,8 @@ export function createCocoderGitProvider(opts) {
   };
 
   /** 跑一批命令（串行队列内）。cwd 默认 repo root。 */
-  const batch = (cmds, { repoPath } = {}) =>
-    enqueue(async () => {
+  const batch = (cmds, { repoPath } = {}) => {
+    return enqueue(async () => {
       const root = repoPath || (await ensureRoot());
       const results = await runGitBatch({ session: ctx.session, deviceId: ctx.deviceId, repoPath: root, cmds });
       // 仅当整批命令都跑在 root（无 repoPath 覆写、无逐条 cwd）时才嗅探致命错误。子模块 diff /
@@ -229,6 +276,7 @@ export function createCocoderGitProvider(opts) {
       if (!repoPath && (cmds || []).every((c) => !c.cwd)) detectFatalFromResults(results);
       return results;
     });
+  };
 
   /** 单命令便捷（recursive pull 等 JS 驱动的多步流程用）。 */
   const runOne = async (repoPath, args) => {
@@ -239,16 +287,23 @@ export function createCocoderGitProvider(opts) {
   async function ensureRoot() {
     if (ctx.root) return ctx.root;
     if (ctx.fatal) throw new Error(ctx.fatal); // 已判定非仓库：直接失败，不再往执行端发命令
+    // 本会话解析过这个目标：直接复用，省掉垫在所有数据前面的那趟 rev-parse（见 _rootCache）
+    const known = _rootCache.get(CACHE_KEY);
+    if (known) {
+      ctx.root = known;
+      return known;
+    }
     if (!ctx.rootPromise) {
+      const { deviceId, rootPath } = ctx;
       ctx.rootPromise = (async () => {
-        if (isWindowsPath(ctx.rootPath)) {
+        if (isWindowsPath(rootPath)) {
           throw new Error("Git Graph 暂不支持 Windows 执行端");
         }
         const [r] = await runGitBatch({
           session: ctx.session,
-          deviceId: ctx.deviceId,
-          repoPath: ctx.rootPath,
-          cmds: [{ args: ["rev-parse", "--show-toplevel"], cwd: ctx.rootPath }],
+          deviceId,
+          repoPath: rootPath,
+          cmds: [{ args: ["rev-parse", "--show-toplevel"], cwd: rootPath }],
         });
         const top = (r.out || "").trim().split(/\r?\n/)[0] || "";
         if (r.code !== 0 || !top.startsWith("/")) {
@@ -256,13 +311,14 @@ export function createCocoderGitProvider(opts) {
           // 离线/权限等，可重试：仅横幅提示、不 markFatal）。中英文两种 git 文案都判。
           const out = (r.out || "").trim();
           if (NOT_A_REPO_RE.test(out)) {
-            const msg = `不是 Git 仓库：${ctx.rootPath}`;
+            const msg = `不是 Git 仓库：${rootPath}`;
             markFatal(msg);
             throw new Error(msg);
           }
-          throw new Error(out ? `无法解析仓库根目录：${out.slice(0, 200)}` : `无法解析仓库根目录：${ctx.rootPath}`);
+          throw new Error(out ? `无法解析仓库根目录：${out.slice(0, 200)}` : `无法解析仓库根目录：${rootPath}`);
         }
         ctx.root = top;
+        _rootCache.set(CACHE_KEY, top);
         return top;
       })();
       ctx.rootPromise.catch((e) => {
@@ -344,6 +400,45 @@ export function createCocoderGitProvider(opts) {
     const results = await batch(panelCmds(root, 0));
     return buildPanelPayload(results, 0, root);
   }
+
+  async function refreshLocal() {
+    await ensureRoot();
+    const results = await batch(localCmds());
+    // 真数据落地即关秒答窗：core 收到它会重拉选中文件的 diff，那一发必须走真命令。空仓库/无选中时
+    // 没有任何 diff 请求来消费窗口，不在这里关就会一直开着、留给用户的第一次点击（见 takeInstantDiff）。
+    ctx.instantDiff = false;
+    return buildLocalPayload(results, 0);
+  }
+
+  /** panelData + localChangesData 一次 batch 拉齐（19 条命令一趟往返）。 */
+  async function refreshAll() {
+    const root = await ensureRoot();
+    const results = await batch([...panelCmds(root, 0), ...localCmds()]);
+    ctx.instantDiff = false; // 理由同 refreshLocal
+    return { panel: buildPanelPayload(results, 0, root), local: buildLocalPayload(results, PANEL_CMD_COUNT) };
+  }
+
+  /* ── 首刷合批 ──────────────────────────────────────────────────────────────
+   * core 挂载时会各拉一次：LocalChangesView（子）的 mount 效应先跑 getLocalChanges，App（父）的
+   * 后跑 getPanelData。两发都进 ctx.q 串行队列 → 两趟执行端往返，冷启动等待白白翻倍。它们同处
+   * 一次 passive effect flush（中间无 await），故用一个微任务把这一 tick 内到齐的调用并成一批。
+   * 只覆盖首批飞行中的那一段（期间用户抢先点的刷新也并进来），落地即关——之后 getPanelData 各拉
+   * 各的，否则刷新 commit 图会顺带白拉 7 条 local changes 命令。 */
+  let firstLoad = null; // Promise<{panel,local}|null> | null
+  let firstLoadDone = false;
+  const joinFirstLoad = () => {
+    if (firstLoadDone) return null;
+    if (!firstLoad) {
+      firstLoad = Promise.resolve()
+        .then(refreshAll)
+        .catch(() => null);
+      firstLoad.then(() => {
+        firstLoadDone = true;
+        firstLoad = null;
+      });
+    }
+    return firstLoad;
+  };
 
   /** 动作 + panel 刷新合并为一个 batch；动作失败 → notify（照样返回刷新后的 panel）。 */
   async function actionThenPanel(actionCmds, { failLabel } = {}) {
@@ -582,12 +677,18 @@ export function createCocoderGitProvider(opts) {
 
   const api = {
     // ---- 只读 / 数据获取 ----
-    getPanelData: () => refreshPanel(),
+    getPanelData: async () => {
+      const combo = joinFirstLoad();
+      if (!combo) return refreshPanel();
+      const d = await combo;
+      return d ? d.panel : null;
+    },
 
     getLocalChanges: async () => {
-      await ensureRoot();
-      const results = await batch(localCmds());
-      return buildLocalPayload(results, 0);
+      const combo = joinFirstLoad();
+      if (!combo) return refreshLocal();
+      const d = await combo;
+      return d ? d.local : null;
     },
 
     loadMoreCommits: async ({ skip, limit } = {}) => {
@@ -616,6 +717,14 @@ export function createCocoderGitProvider(opts) {
 
     getFileDiff: async ({ path, staged, status, amend, fromLastCommitOnly } = {}) => {
       const p = String(path || "").trim();
+      // 实例重建后 core 自动取用的那一发：命中缓存就同步答，让 diff 与文件列表同帧出现，不再让
+      // 空 diff 面板挂在屏幕上等一趟往返。紧随其后的首刷会推 localChangesData，
+      // core 据此重拉一次——那一发窗口已关、走真命令，内容随即校正。
+      const dkey = diffKey(p, { staged, amend, fromLastCommitOnly });
+      if (takeInstantDiff()) {
+        const hit = _diffCache.get(dkey);
+        if (hit != null) return { type: "fileDiff", path: p, staged: !!staged, content: hit };
+      }
       const root = await ensureRoot();
       // 未跟踪文件无 index 版本，git diff 无输出：读工作区内容合成「新文件」diff（同参考实现）。
       if (!staged && status === "??") {
@@ -631,7 +740,9 @@ export function createCocoderGitProvider(opts) {
           }
         } catch (e) {
           content = `（无法读取文件）${e?.message || e}`;
+          return { type: "fileDiff", path: p, staged: false, content }; // 读失败不进缓存
         }
+        cacheDiff(dkey, content);
         return { type: "fileDiff", path: p, staged: false, content };
       }
       let args;
@@ -645,10 +756,14 @@ export function createCocoderGitProvider(opts) {
       }
       const [r] = await batch([{ args }]);
       const content = r.code !== 0 ? `（无法读取）\n${r.out || ""}` : r.out || "";
+      if (r.code === 0) cacheDiff(dkey, content); // 失败输出不进缓存：下次切回来该重试，不该秒答一句报错
       return { type: "fileDiff", path: p, staged: !!staged, content };
     },
 
     getSubmoduleDiff: async ({ path, staged } = {}) => {
+      // 子模块 diff 不进缓存（多趟命令合成、成本也不在这条路上），但同样消费掉秒答窗口：
+      // 切换后自动选中的若是子模块，窗口不能留给用户之后在本仓库里点的第一个普通文件。
+      takeInstantDiff();
       const subPath = String(path || "").trim();
       const root = await ensureRoot();
       const subDir = joinPath(root, subPath);
@@ -774,7 +889,7 @@ export function createCocoderGitProvider(opts) {
       const subj = String(subject || "").trim();
       if (!subj) {
         notify("请填写 commit subject。", "info");
-        emitHostEvent("commitResult", { type: "commitResult", success: false });
+        emit("commitResult", { type: "commitResult", success: false });
         return { success: false };
       }
       const args = ["commit", ...(amend ? ["--amend"] : []), "-m", subj];
@@ -782,14 +897,14 @@ export function createCocoderGitProvider(opts) {
       const [r] = await batch([{ args }]);
       if (r.code !== 0) {
         notify(`提交失败：${(r.out || "").trim().slice(0, 300)}`);
-        emitHostEvent("commitResult", { type: "commitResult", success: false });
+        emit("commitResult", { type: "commitResult", success: false });
         return { success: false };
       }
       const root = await ensureRoot();
       const results = await batch([...panelCmds(root, 0), ...localCmds()]);
-      emitHostEvent("panelData", buildPanelPayload(results, 0, root));
-      emitHostEvent("localChangesData", buildLocalPayload(results, PANEL_CMD_COUNT));
-      emitHostEvent("commitSuccess", { type: "commitSuccess" });
+      emit("panelData", buildPanelPayload(results, 0, root));
+      emit("localChangesData", buildLocalPayload(results, PANEL_CMD_COUNT));
+      emit("commitSuccess", { type: "commitSuccess" });
       return { success: true };
     },
 
@@ -803,7 +918,7 @@ export function createCocoderGitProvider(opts) {
       if (results[0].code !== 0) {
         notify(`git ${tokens.join(" ")} 失败：${(results[0].out || "").trim().slice(0, 300)}`);
       }
-      emitHostEvent("localChangesData", buildLocalPayload(results, 1 + PANEL_CMD_COUNT));
+      emit("localChangesData", buildLocalPayload(results, 1 + PANEL_CMD_COUNT));
       return buildPanelPayload(results, 1, root);
     },
 
@@ -965,28 +1080,9 @@ export function createCocoderGitProvider(opts) {
     /** 非契约方法：CocoderGitView 拿解析后的 repo root（复制绝对路径 / 打开终端用）。 */
     _getResolvedRoot: () => ctx.root || ctx.rootPath,
 
-    /**
-     * 非契约方法：把本 provider 热切到另一个仓库（同一实例改指 newRootPath），清掉上一个仓库的
-     * 解析/致命/子模块/remote 缓存。provider 身份不变——core 经 useGit() 拿到的仍是同一对象，
-     * 之后的所有命令自动打到新仓库，无需重挂 <GitApp>。刷新数据由调用方（CocoderGitView）经
-     * emitHostEvent 主动推（core 自身只在 mount 拉一次）。
-     */
-    setRepo: (newRootPath) => {
-      const p = String(newRootPath || "");
-      if (p === ctx.rootPath) return;
-      ctx.rootPath = p;
-      ctx.root = null;
-      ctx.rootPromise = null;
-      ctx.fatal = null;
-      ctx.submodulePaths = null;
-      ctx.lastRemotes = [];
-    },
   };
 
-  // 读方法统一包 safeRead：把任何 reject（非仓库 / 执行端离线 / 意外抛错）收敛成 resolve(null)，
-  // 杜绝冒泡成 webpack 全屏 overlay（详见 safeRead 注释）。动作类方法不包——它们仅用户交互触发，
-  // 且致命错误后 core <App> 已被卸载、不可能再点到。
-  for (const name of [
+  const READ_METHODS = [
     "getPanelData",
     "getLocalChanges",
     "loadMoreCommits",
@@ -994,7 +1090,12 @@ export function createCocoderGitProvider(opts) {
     "getCommitFileDiff",
     "getFileDiff",
     "getSubmoduleDiff",
-  ]) {
+  ];
+
+  // 读方法统一包 safeRead：把任何 reject（非仓库 / 执行端离线 / 意外抛错）收敛成 resolve(null)，
+  // 杜绝冒泡成 webpack 全屏 overlay（详见 safeRead 注释）。动作类方法不包——它们仅用户交互触发，
+  // 且致命错误后 core <App> 已被卸载、不可能再点到。
+  for (const name of READ_METHODS) {
     api[name] = safeRead(api[name]);
   }
   return api;

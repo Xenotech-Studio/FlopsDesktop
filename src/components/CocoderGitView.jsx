@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Monitor } from "lucide-react";
-import { setGitProvider, setHostBridge } from "../git-util-ui-core/hostContext.js";
 import { emitHostEvent } from "../git-util-ui-core/hostEvents.js";
 import { App as GitApp } from "../git-util-ui-core/App.jsx";
 import { createCocoderGitProvider, readGitPayloadCache } from "../lib/cocoderGitAdapter/cocoderGitProvider.js";
@@ -96,13 +95,22 @@ function applyLayoutStateToDom(root, ls) {
   }
 }
 
+// 实例频道序号：core 的 hostEvents 默认是全局广播，池里每条 git tab 各挂一份 <GitApp>，
+// 必须各自领一个频道，否则 A 仓库的 panelData 会灌进 B 仓库的面板。用自增序号而非
+// `deviceId:repoPath`——同一个仓库可能在两个对话里各开一条 tab，路径不足以区分实例。
+let _channelSeq = 0;
+
 /**
  * Cocoder 的 Git Graph 视图：挂载 git-util-ui-core 的 <App>，注入 Cocoder 适配器
  * （CocoderGitProvider / CocoderGitHostBridge），以浮层形式盖满 CocoderPane。
  *
- * 单例约束：core 的 setGitProvider/setHostBridge 与 hostEvents 都是模块级单例，
- * 同一时刻只能有一个 <GitApp> 实例存活。宿主（ChatConversationPanel）用 isActive
- * 门控挂载——面板切走即卸载，切回重挂全量刷新，保证单例始终绑定可见实例。
+ * 【一条 git tab 一个实例】本组件绑定的 (deviceId, rootPath) 终生不变，宿主（CocoderPane）
+ * 按 tab key 维护一个实例池，切 tab 只翻 display（见其 git 池注释）。于是每个仓库各自保留
+ * commit 草稿 / 选中文件 / 滚动位置 / Local Changes-All Commits 视图 / diff，切回零延迟。
+ * 支撑它的 core 侧隔离（1cab587）：
+ *   · gitUtilCtx 注入本实例专属的 provider/bridge/channel，不再走模块级单例；
+ *   · visible=false 时 core 停掉 document 级键盘监听，隐藏实例不会接住 Enter 去 stage 文件；
+ *   · core 用自己的 sidebarRef 而非 document.querySelector('.sidebar') 做布局。
  *
  * 子模块导航：core 的 openSubmodule 经 bridge 回到这里，向宿主请求「以子模块绝对路径另开
  * 一条 git tab」（onOpenSubmoduleRepo），镜像 VS Code 双击 submodule 开新 webview——而非在
@@ -113,6 +121,7 @@ export default function CocoderGitView({
   deviceId,
   deviceName = null,
   rootPath,
+  visible = true,
   onOpenFileAtLine = null,
   onOpenTerminal = null,
   onOpenSubmoduleRepo = null,
@@ -120,8 +129,24 @@ export default function CocoderGitView({
   ensureGitCoreStylesInjected();
 
   // 当前仓库目录 = 本 tab 的 rootPath。子模块不再在 tab 内导航，而是另开一条 git tab
-  // （见 openSubmoduleRepo），每条 git tab 一个 rootPath、由 CocoderPane 按 key 重挂本组件。
+  // （见 openSubmoduleRepo）。
   const repoPath = String(rootPath || "");
+
+  // 本实例的 core 事件频道，随实例生灭。
+  const channelRef = useRef(null);
+  if (!channelRef.current) {
+    _channelSeq += 1;
+    channelRef.current = `cocoder-git-${_channelSeq}`;
+  }
+  const channel = channelRef.current;
+
+  // 宿主回调走 ref：它们每次渲染换身份，直接入 provider/bridge 依赖会让整个 <GitApp> 重挂。
+  const openFileAtLineRef = useRef(onOpenFileAtLine);
+  const openTerminalRef = useRef(onOpenTerminal);
+  const openSubmoduleRepoRef = useRef(onOpenSubmoduleRepo);
+  openFileAtLineRef.current = onOpenFileAtLine;
+  openTerminalRef.current = onOpenTerminal;
+  openSubmoduleRepoRef.current = onOpenSubmoduleRepo;
 
   // 外壳层可在仓库路径前注入自定义节点（设备图标+名称等），默认 null 无注入。
   const beforeRepoTab = useMemo(() => {
@@ -134,9 +159,11 @@ export default function CocoderGitView({
     );
   }, [deviceName]);
 
-  // 致命错误（当前主要是「目标目录不是 Git 仓库」）：provider 经 onFatal 上报，这里换成
-  // 持久友好面板（替代 core <App>），而不是让 rejection 冒泡成全屏 overlay 把用户困住。
-  // reloadNonce：重试时递增 → 换 key 重建 provider（fresh ctx）+ 重挂 GitApp，重跑 rev-parse。
+  // 致命错误（当前主要是「目标目录不是 Git 仓库」）：provider 经 onFatal 上报，这里叠一层
+  // 持久友好面板（core <App> 只藏不卸），而不是让 rejection 冒泡成全屏 overlay 把用户困住。
+  // reloadNonce：重试时递增 → 重建 provider（fresh ctx，重跑 rev-parse）并给 <GitApp> 换 key
+  // 强制重挂——core 只在 mount 拉一次数据，不重挂就只能干看着旧面板。重试是罕见的显式操作，
+  // 全量重来正是想要的语义。
   const [fatalError, setFatalError] = useState(null); // string | null
   const [reloadNonce, setReloadNonce] = useState(0);
   const onFatal = useCallback((msg) => setFatalError(String(msg || "不是 Git 仓库")), []);
@@ -144,10 +171,6 @@ export default function CocoderGitView({
     setFatalError(null);
     setReloadNonce((n) => n + 1);
   }, []);
-  // 切换仓库（子模块导航）或手动重载时清掉上一处的致命错误
-  useEffect(() => {
-    setFatalError(null);
-  }, [deviceId, repoPath, reloadNonce]);
 
   // 通知横幅（provider 的错误/进度出口；error 停留久一些）
   const [banner, setBanner] = useState(null); // { text, level, nonce } | null
@@ -181,52 +204,40 @@ export default function CocoderGitView({
     [],
   );
 
-  // 打开文件：上报给宿主，宿主把文件 tab 激活，git 视图让位但保留在 tab 栏。
-  const openFileFromGit = useCallback(
-    (p) => {
-      if (typeof onOpenFileAtLine === "function") onOpenFileAtLine(p);
-    },
-    [onOpenFileAtLine],
-  );
-
-  // 双击子模块：向宿主请求以子模块绝对路径另开一条 git tab（key=git:{deviceId}:{absPath}），
-  // 由宿主 openCocoderGitGraph 去重/切换。bridge 已把 core 给的相对路径拼成绝对路径。
-  const openSubmoduleRepo = useCallback(
-    (absPath) => {
-      const p = String(absPath || "").trim();
-      if (!p || typeof onOpenSubmoduleRepo !== "function") return;
-      onOpenSubmoduleRepo(deviceId, p);
-    },
-    [deviceId, onOpenSubmoduleRepo],
-  );
-
-  // provider/bridge 身份对 repoPath「稳定」——repoPath 刻意不入依赖：切到同设备另一个仓库时
-  // 不重建 provider（重建=换单例=core useGit() 拿到旧引用直到重渲染），而是保留同一实例、经下方
-  // repo 热切效应调 provider.setRepo(repoPath) 改指新仓库。首次创建 / 换设备 / 重试时才重建，
-  // 那几种情况本组件的 key（deviceId+reloadNonce）也会变→整体重挂，天然对齐。
-  const { provider, bridge } = useMemo(() => {
-    const p = createCocoderGitProvider({ session, deviceId, rootPath: repoPath, notify, pickResetMode, onFatal });
+  // provider/bridge 绑定本 tab 的目标，只在换 session / 重试（reloadNonce）时重建——重建 =
+  // core 换 GitProvider 引用 = 全量重跑 git log。宿主回调走 ref 现读，不入依赖。
+  const gitUtilCtx = useMemo(() => {
+    const p = createCocoderGitProvider({
+      session,
+      deviceId,
+      rootPath: repoPath,
+      channel,
+      notify,
+      pickResetMode,
+      onFatal,
+    });
     const b = createCocoderGitHostBridge({
       deviceId,
       getRepoRoot: () => p._getResolvedRoot(),
-      onOpenFileAtLine: openFileFromGit,
-      onOpenTerminal,
-      onOpenRepo: openSubmoduleRepo,
+      // 打开文件：上报给宿主，宿主把文件 tab 激活，git 视图让位但保留在 tab 栏。
+      onOpenFileAtLine: (payload) => openFileAtLineRef.current?.(payload),
+      onOpenTerminal: (...args) => openTerminalRef.current?.(...args),
+      // 双击子模块：向宿主请求以子模块绝对路径另开一条 git tab（key=git:{deviceId}:{absPath}），
+      // 由宿主 openCocoderGitGraph 去重/切换。bridge 已把 core 给的相对路径拼成绝对路径。
+      onOpenRepo: (absPath) => {
+        const p2 = String(absPath || "").trim();
+        if (p2) openSubmoduleRepoRef.current?.(deviceId, p2);
+      },
     });
-    return { provider: p, bridge: b };
-    // reloadNonce 入依赖：重试时强制重建 provider（清掉旧 ctx.fatal，重跑 rev-parse）。
-    // repoPath 用于创建时的初值但不入依赖（见上），故加 eslint-disable。
+    return { git: p, host: b, channel };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session, deviceId, notify, pickResetMode, onFatal, openFileFromGit, onOpenTerminal, openSubmoduleRepo, reloadNonce]);
-
-  // 每次渲染重申单例：children（GitApp）在本组件 render 之后才渲染，注入先于消费；
-  // 幂等赋值，也兜底「其它实例曾覆盖单例」的场景。
-  setGitProvider(provider);
-  setHostBridge(bridge);
+  }, [session, deviceId, repoPath, channel, notify, pickResetMode, onFatal, reloadNonce]);
+  const { git: provider, host: bridge } = gitUtilCtx;
 
   // 布局恢复提速：core 的 layoutState 走异步 panelData 下发（跟 git log 同批次），
   // 要等整批 git 命令跑完才落 DOM——视觉上先闪默认布局、过一会儿才跳到上次布局。
-  // 这里在 mount（及子模块切换重挂 GitApp，key=deviceId:repoPath）时同步读本地 pref 抢先落 DOM。
+  // 这里在 mount 时同步读本地 pref 抢先落 DOM。仅 mount 一次：本实例活着期间 DOM 上的布局
+  // 一直在（重复落还会盖掉「刚拖完、saveLayoutState 的 150ms debounce 未落盘」的新尺寸）。
   //
   // 必须是 passive useEffect 而非 useLayoutEffect：core 的 useEffect([panel.layoutState])
   // 在 mount 会以初始 null 跑一遍、写入「默认」尺寸；passive 阶段子先父后，本效应作为 GitApp
@@ -236,52 +247,20 @@ export default function CocoderGitView({
   useEffect(() => {
     applyLayoutStateToDom(scopeRef.current, bridge.getLayoutState?.());
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deviceId, repoPath]);
+  }, []);
 
-  // ── Repo 热切换：同设备切到另一条 git tab 时，本组件与 <GitApp> 均不重挂（key 只含 deviceId），
-  // 而是就地把稳定 provider 改指新仓库并主动重推数据。core 自身只在 mount 拉一次（App.jsx
-  // useEffect([])），切仓库不触发它自刷——故这里驱动整个刷新：
-  //   1) 先用 provider 的跨挂载缓存瞬时铺满（命中=秒显该仓库上次数据；未命中=推最小空骨架 +
-  //      正确仓库名）——两者都避免「上一个仓库数据残留 / 全白空窗」的可见闪。
-  //   2) 再拉真数据 revalidate，完成即经事件覆盖（panelData 驱动图/侧栏；localChangesData 驱动
-  //      本地改动视图，仅当其挂载时有订阅者，未挂载则无害丢弃）。
-  // 首次挂载跳过：core 的 mount 效应已按初始 repoPath 拉过一遍，避免双拉。
-  const didSwitchMountRef = useRef(false);
+  // ── mount 铺缓存：实例重建（对话切走再切回、重试）时 core 从空面板起步，要白等一整趟 git log。
+  // 这里在 mount 的 passive 阶段把上次这个仓库的整包数据推给 core（正确仓库、只是稍旧），秒显；
+  // core 自己的 mount 首刷（App/LocalChangesView 各一发，provider 侧已合成一批）随后整包覆盖。
+  // 时机：passive 阶段子先父后，core 的订阅（useHostEvent）已在本效应之前挂好。
+  // 切 tab 不再走这里——那时实例只是从 display:none 翻回来，数据原样还在。
   useEffect(() => {
-    if (!didSwitchMountRef.current) {
-      didSwitchMountRef.current = true;
-      return undefined;
-    }
-    provider.setRepo(repoPath);
-
     const cached = readGitPayloadCache(deviceId, repoPath);
-    if (cached?.panel) {
-      emitHostEvent("panelData", cached.panel);
-    } else {
-      const base = repoPath.replace(/\/+$/, "");
-      const name = base.slice(base.lastIndexOf("/") + 1) || base || repoPath;
-      emitHostEvent("panelData", {
-        type: "panelData",
-        commits: [], currentBranch: "", branches: [], remotes: [], tags: [], submodules: [],
-        localChangesCount: 0, refsForGraph: null,
-        repoName: name,
-        repoTabLabel: repoPath.length > 40 ? `${repoPath.slice(0, 37)}...` : repoPath,
-      });
-    }
-    if (cached?.local) emitHostEvent("localChangesData", cached.local);
-
-    let cancelled = false;
-    (async () => {
-      const panel = await provider.getPanelData();
-      if (!cancelled && panel) emitHostEvent("panelData", panel);
-      const local = await provider.getLocalChanges();
-      if (!cancelled && local) emitHostEvent("localChangesData", local);
-    })();
-    return () => {
-      cancelled = true;
-    };
-    // provider 对 repoPath 稳定；换设备/重试才换 provider，那时 key 也变→整体重挂→ref 复位跳过。
-  }, [deviceId, repoPath, provider]);
+    if (!cached?.panel) return;
+    emitHostEvent("panelData", cached.panel, channel);
+    if (cached.local) emitHostEvent("localChangesData", cached.local, channel);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [provider]);
 
   return (
     <div
@@ -298,11 +277,17 @@ export default function CocoderGitView({
         </div>
       ) : null}
 
+      {/* 切 tab 无任何加载指示（对齐对话 tab）：进度条/骨架都已移除，刷新全程静默。 */}
       <div className={GIT_SCOPE_CLASS} ref={scopeRef}>
         <GitViewErrorBoundary
           resetKey={`${deviceId}:${repoPath}:${reloadNonce}`}
           renderFallback={(msg) => <GitFatalError title="Git 窗口出错" message={msg} onRetry={retry} />}
         >
+          {/* <GitApp> 不因 fatal 卸载——重挂 = core 重跑全量 git log + 丢掉已恢复的布局/滚动位置。
+              致命错误（目标不是 Git 仓库）时只把它 display:none 藏起来、叠上错误面板。 */}
+          <div style={{ display: fatalError ? "none" : "contents" }}>
+            <GitApp key={reloadNonce} beforeRepoTab={beforeRepoTab} visible={visible} gitUtilCtx={gitUtilCtx} />
+          </div>
           {fatalError ? (
             <GitFatalError
               title="不是 Git 仓库"
@@ -310,9 +295,7 @@ export default function CocoderGitView({
               path={repoPath}
               onRetry={retry}
             />
-          ) : (
-            <GitApp key={`${deviceId}:${reloadNonce}`} beforeRepoTab={beforeRepoTab} />
-          )}
+          ) : null}
         </GitViewErrorBoundary>
       </div>
 
