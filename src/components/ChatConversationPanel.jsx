@@ -1472,6 +1472,9 @@ function ChatConversationPanel({
       const af = String(activeFileKey || "").trim();
       const activeFile = af && files.includes(af) ? af : files[0] || null;
       const pv = String(cocoderPreviewFileKeyRef.current || "").trim();
+      // 终端面板激活项：落库裸 key（不带 ||name 后缀，hydrate 侧拆完名字后比对的也是裸 key）。
+      const at = String(cocoderActiveTermKeyRef.current || "").trim();
+      const activeTerm = at && cocoderTermKeysRef.current.includes(at) ? at : null;
       Promise.resolve(
         api.patchCowriterLayout({
           conversation_id: cid,
@@ -1486,6 +1489,7 @@ function ChatConversationPanel({
             ...cocoderTermKeysRef.current.map((k) => terminalKeyWithName(k, cocoderTermNamesRef.current[k])),
           ],
           active_file: activeFile,
+          active_term: activeTerm,
           preview_file: pv && files.includes(pv) ? pv : null,
           safe_mode: cocoderSafeModeRef.current,
           expanded_keys: [...cocoderExpandedKeysRef.current],
@@ -2151,13 +2155,16 @@ function ChatConversationPanel({
       const ccTerms = ccSplit.keys;
       setCocoderOpenFileKeys(ccFiles);
       setCocoderActiveFileKey(ccFiles.length ? pickActive(layout.cocoder?.active_file, ccFiles) : null);
-      // 终端面板：激活项不落库，恢复后默认第一个。同步写 ref，供紧随其后的 persist 读新值。
+      // 终端面板：激活项按 active_term 恢复（须仍在列表里，否则退回第一个）。同步写 ref，供紧随其后的 persist 读新值。
       setCocoderTermKeys(ccTerms);
       cocoderTermKeysRef.current = ccTerms;
       setCocoderTermNames(ccSplit.names);
       cocoderTermNamesRef.current = ccSplit.names;
-      setCocoderActiveTermKey(ccTerms[0] || null);
-      cocoderActiveTermKeyRef.current = ccTerms[0] || null;
+      const ccActiveTermRaw = String(layout.cocoder?.active_term || "").trim();
+      const ccActiveTerm =
+        (ccActiveTermRaw && ccTerms.includes(ccActiveTermRaw) ? ccActiveTermRaw : ccTerms[0]) || null;
+      setCocoderActiveTermKey(ccActiveTerm);
+      cocoderActiveTermKeyRef.current = ccActiveTerm;
       // 预览 tab 恢复（须仍在 open_files 里，否则视为无预览）。同步写 ref，供紧随其后的 persist 读新值。
       const ccPreviewRaw = String(layout.cocoder?.preview_file || "").trim();
       const ccPreview = ccPreviewRaw && ccFiles.includes(ccPreviewRaw) ? ccPreviewRaw : null;
@@ -2295,8 +2302,11 @@ function ChatConversationPanel({
         cocoderTermKeysRef.current = terms;
         setCocoderTermNames(termSplit.names);
         cocoderTermNamesRef.current = termSplit.names;
-        setCocoderActiveTermKey(terms[0] || null);
-        cocoderActiveTermKeyRef.current = terms[0] || null;
+        // 终端激活项（单模式 delta 里也可带）：须仍在列表里，否则退回第一个。
+        const atRaw = String(layout.active_term || "").trim();
+        const activeTerm = (atRaw && terms.includes(atRaw) ? atRaw : terms[0]) || null;
+        setCocoderActiveTermKey(activeTerm);
+        cocoderActiveTermKeyRef.current = activeTerm;
         // 预览 tab（须仍在 open_files 里）。同步写 ref，供后续 persist 读到新值。
         const pvRaw = String(layout.preview_file || "").trim();
         const pv = pvRaw && files.includes(pvRaw) ? pvRaw : null;
@@ -3166,13 +3176,23 @@ function ChatConversationPanel({
     if (k && isGitTabKey(k)) closeCocoderFile(k);
   }, [closeCocoderFile]);
 
-  /** 点终端面板 tab 切换激活终端。激活项不落库（重开会话默认恢复第一个）。 */
-  const selectCocoderTerminal = useCallback((key) => {
-    const k = String(key || "").trim();
-    if (!k || !cocoderTermKeysRef.current.includes(k)) return;
-    cocoderActiveTermKeyRef.current = k;
-    setCocoderActiveTermKey(k);
-  }, []);
+  /** 点终端面板 tab 切换激活终端：同步写 ref 并落库 active_term（重开会话恢复到同一个终端）。 */
+  const selectCocoderTerminal = useCallback(
+    (key) => {
+      const k = String(key || "").trim();
+      if (!k || !cocoderTermKeysRef.current.includes(k)) return;
+      if (cocoderActiveTermKeyRef.current === k) return; // 同值：不重复落库
+      cocoderActiveTermKeyRef.current = k;
+      setCocoderActiveTermKey(k);
+      persistCocoderLayout(
+        cocoderOpenProjectIdsRef.current,
+        cocoderActiveProjectIdRef.current,
+        cocoderOpenFileKeysRef.current,
+        cocoderActiveFileKeyRef.current,
+      );
+    },
+    [persistCocoderLayout],
+  );
 
   /** 终端列表里双击名称改名：更新名字表 + 落库（名字编码进 term key 持久化）。空名 = 取消不生效。 */
   const renameCocoderTerminal = useCallback(
