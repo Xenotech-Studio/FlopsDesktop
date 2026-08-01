@@ -1366,11 +1366,13 @@ export default function CowriterDocPane({
   activeLayoutModes = undefined,
   /** Paper 双语阅读模式切换时上抛（用于宿主放宽文档区宽度）；签名 (wide: boolean) => void */
   onDocWideChange = null,
+  /** 本对话是否是当前打开的那个（宿主 isActive）：只有它预取全部文档 tab，见下方 activatedDocIds */
+  paneActive = true,
 }) {
   const ids = useMemo(() => (Array.isArray(openDocIds) ? openDocIds : []), [openDocIds]);
-  // #2 文档面板懒挂载：只挂载「当前活动 + 曾经被切到过」的文档 session，避免一次性
-  // 把所有打开文档都挂起来（每个都拉 snapshot + 开 Yjs websocket）。切到某 tab 才挂载，
-  // 之后保持挂载（再切回即时，不重拉）。
+  // 文档 session 挂载池：挂载过就一直挂着（再切回即时、不重拉 snapshot、Yjs 连接不断）。
+  // 原先是懒挂载（只有活动 + 被切到过的才挂），于是后台 tab 要等切过去才拉数据；现在改为
+  // 进对话即把本对话所有打开的文档都挂上（各自拉 snapshot + 开 Yjs websocket），切过去时已就绪。
   const [activatedDocIds, setActivatedDocIds] = useState(() => new Set());
   useEffect(() => {
     const aid = String(activeDocId || '').trim();
@@ -1382,6 +1384,25 @@ export default function CowriterDocPane({
       return next;
     });
   }, [activeDocId]);
+  // 预取其余文档 tab（对齐 Cocoder 文件/git tab 池）：只对当前打开的对话做——后台对话的
+  // CowriterDocPane 同样常驻挂载，不加这道门会把没打开的对话的文档也连上。
+  // 延后一个宏任务：让上面那条 effect 先提交、活动文档先挂载先发请求，后台文档排其后。
+  useEffect(() => {
+    if (!paneActive || ids.length === 0) return undefined;
+    const t = setTimeout(() => {
+      setActivatedDocIds((prev) => {
+        let next = null;
+        for (const d of ids) {
+          const k = String(d || '').trim();
+          if (!k || prev.has(k)) continue;
+          next = next || new Set(prev);
+          next.add(k);
+        }
+        return next || prev;
+      });
+    }, 0);
+    return () => clearTimeout(t);
+  }, [paneActive, ids]);
 
   /**
    * Paper 双语加宽：按 docId 记录各面板上报的加宽态，只把「当前活动文档」的值上抛宿主。
@@ -1443,6 +1464,8 @@ export default function CowriterDocPane({
   const [webPageConfig, setWebPageConfig] = useState(null);
   /** 「同步管理…」（飞书同步）弹窗：正在管理的 docId，'' = 关闭 */
   const [feishuSyncDocId, setFeishuSyncDocId] = useState('');
+  /** 上者的父文档 id（内嵌文档=宿主，侧栏树文档=上级节点），供弹窗推荐父文档用的知识库节点 */
+  const [feishuSyncParentDocId, setFeishuSyncParentDocId] = useState('');
   /** 本组件新建内嵌文档后要切过去的 subdoc（结构/消费协议与宿主的 pendingSubdocTab 一致） */
   const [localPendingSubdocTab, setLocalPendingSubdocTab] = useState(null);
 
@@ -1669,6 +1692,33 @@ export default function CowriterDocPane({
     () => createFeishuSyncApi({ serverBaseUrl, getAuthHeaders }),
     [serverBaseUrl, getAuthHeaders],
   );
+
+  /**
+   * 同步弹窗开着时解析它的父文档 id：内嵌文档取宿主（meta.subdocOf），侧栏树里的文档取 parentId。
+   * 弹窗拿它去查父文档配的知识库父节点，好把新建的飞书文档放到同一分支下。
+   * parentId 常常是文件夹——文件夹不会有同步目标，弹窗那边查出来是空、静默跳过，不必在这里判类型。
+   */
+  useEffect(() => {
+    const did = String(feishuSyncDocId || '').trim();
+    if (!did) {
+      setFeishuSyncParentDocId('');
+      return undefined;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const item = await paneTreeManager.getItem(did);
+        const meta = item?.meta && typeof item.meta === 'object' ? item.meta : {};
+        const pid = String(meta.subdocOf || item?.parentId || '').trim();
+        if (!cancelled) setFeishuSyncParentDocId(pid && pid !== did ? pid : '');
+      } catch {
+        if (!cancelled) setFeishuSyncParentDocId('');
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [feishuSyncDocId, paneTreeManager]);
 
   /** 外链统一走系统浏览器（Electron 里 target=_blank 会开出一个没有壳的窗口） */
   const openExternalUrl = useCallback(
@@ -2311,7 +2361,8 @@ export default function CowriterDocPane({
       </div>
       <div className="cowriter-doc-pane-stack" ref={docStackRef} onContextMenu={handleDocStackContextMenu}>
         {ids.map((docId) => {
-          // 懒挂载：未被切到过的文档先占位不挂载（不拉 snapshot/不开 websocket）
+          // 还没进池的文档先占位不挂载（不拉 snapshot/不开 websocket）：预取只对当前打开的对话做，
+          // 后台对话的文档 tab 一直停在这条占位分支上，切到该对话才随预取 effect 补挂。
           if (docId !== activeDocId && !activatedDocIds.has(docId)) {
             return (
               <div
@@ -2736,6 +2787,7 @@ export default function CowriterDocPane({
             <FeishuSyncModal
               isOpen
               docId={feishuSyncDocId}
+              parentDocId={feishuSyncParentDocId || null}
               api={feishuSyncApi}
               onOpenExternal={openExternalUrl}
               onClose={() => setFeishuSyncDocId('')}

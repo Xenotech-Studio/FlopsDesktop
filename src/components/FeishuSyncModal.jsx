@@ -11,10 +11,17 @@
  *   2. OAuth 不顶层跳转，而是把 authorize_url 交给系统浏览器（onOpenExternal），
  *      用户在浏览器里授权完回到应用点「我已完成授权」刷新账号列表。
  */
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 
 import { useEscClaim } from '../lib/escClaimRegistry.js';
-import { getRecentWikiParents, addRecentWikiParent, scanCompressibleVideos } from '../lib/flowdocFeishuApi.js';
+import {
+  getRecentWikiParents,
+  addRecentWikiParent,
+  scanCompressibleVideos,
+  wikiNodeTokenFromUrl,
+  wikiParentsFromTargets,
+} from '../lib/flowdocFeishuApi.js';
+import { lsGet, lsSet } from '../lib/localSettings.js';
 import './FeishuSyncModal.css';
 
 const _COMPRESS_PREF_KEY = 'flowdoc.feishu.compressPref'; // '' 每次问 | 'always' | 'never'
@@ -32,7 +39,15 @@ function fmtTime(ts) {
 }
 const STATUS_LABEL = { ok: '已同步', syncing: '同步中', error: '失败', never: '未同步' };
 
-export default function FeishuSyncModal({ isOpen, onClose, docId, api, onOpenExternal, onChanged }) {
+export default function FeishuSyncModal({
+  isOpen,
+  onClose,
+  docId,
+  parentDocId = null,
+  api,
+  onOpenExternal,
+  onChanged,
+}) {
   const [loading, setLoading] = useState(false);
   const [targets, setTargets] = useState([]);
   const [credentials, setCredentials] = useState([]);
@@ -57,6 +72,8 @@ export default function FeishuSyncModal({ isOpen, onClose, docId, api, onOpenExt
   const [wikiLink, setWikiLink] = useState('');
   const [wikiParent, setWikiParent] = useState(null); // 验证通过：{space_id, node_token, title}
   const [recentWiki, setRecentWiki] = useState([]); // 最近用过的 wiki 父文档 [{url,title}]
+  // 父文档（宿主 / 上级）自己用的 wiki 父节点，勾选「知识库子文档」后按 parentDocId 现拉
+  const [parentWiki, setParentWiki] = useState([]);
   const [wikiDropOpen, setWikiDropOpen] = useState(false);
   // 绑定已有：粘贴链接 → 验证
   const [linkInput, setLinkInput] = useState('');
@@ -125,25 +142,14 @@ export default function FeishuSyncModal({ isOpen, onClose, docId, api, onOpenExt
   const resolveCompress = useCallback((md) => {
     const candidates = scanCompressibleVideos(md);
     if (!candidates.length) return Promise.resolve(false);
-    let pref = '';
-    try {
-      pref = localStorage.getItem(_COMPRESS_PREF_KEY) || '';
-    } catch {
-      /* ignore */
-    }
+    const pref = String(lsGet(_COMPRESS_PREF_KEY, '') || '');
     if (pref === 'always') return Promise.resolve(true);
     if (pref === 'never') return Promise.resolve(false);
     return new Promise((resolve) => setCompressPrompt({ candidates, resolve }));
   }, []);
 
   const answerCompress = useCallback((compress, remember) => {
-    if (remember) {
-      try {
-        localStorage.setItem(_COMPRESS_PREF_KEY, compress ? 'always' : 'never');
-      } catch {
-        /* ignore */
-      }
-    }
+    if (remember) lsSet(_COMPRESS_PREF_KEY, compress ? 'always' : 'never');
     setCompressPrompt((p) => {
       if (p) p.resolve(compress);
       return null;
@@ -403,6 +409,60 @@ export default function FeishuSyncModal({ isOpen, onClose, docId, api, onOpenExt
     setWikiParent(null);
     setWikiDropOpen(false);
   }, []);
+
+  /**
+   * 勾上「创建为知识库子文档」后，去父文档的同步目标里找它自己挂在哪个 wiki 节点下——
+   * 子文档十有八九要跟父文档放同一个知识库分支，省得用户再回飞书复制一遍链接。
+   * 只在勾选后才发这一次请求（弹窗打开时不预取）；失败/无父文档/父文档没配知识库都静默跳过，
+   * 下拉里照旧只剩本地最近用过的那几条。
+   */
+  useEffect(() => {
+    const pid = String(parentDocId || '').trim();
+    if (!isOpen || !wikiSub || !api || !pid || pid === docId || !credentials.length) {
+      setParentWiki([]);
+      return undefined;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const r = await api.listTargets(pid);
+        if (!cancelled) setParentWiki(wikiParentsFromTargets(r && r.targets));
+      } catch {
+        if (!cancelled) setParentWiki([]); // 父文档拉不到就当没有，不打扰用户
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, wikiSub, api, parentDocId, docId, credentials.length]);
+
+  /**
+   * 下拉候选 = 本地最近用过的 + 父文档的知识库父节点（后者带「父文档」标记）。
+   * 去重键取 wiki node_token 而非裸 url：同一节点的链接可能是 xxx.feishu.cn/wiki/T?from=…，
+   * 与这里按 token 拼出的 https://feishu.cn/wiki/T 字面不同但指向同一处。
+   * 父文档那侧还要按当前选中的凭证过滤——别的账号的知识库节点，用这个账号验证必然失败。
+   */
+  const wikiOptions = useMemo(() => {
+    const seen = new Set();
+    const keyOf = (u) => wikiNodeTokenFromUrl(u) || String(u || '').trim();
+    const out = [];
+    for (const it of recentWiki) {
+      const k = keyOf(it.url);
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      out.push({ url: it.url, title: it.title, fromParent: false });
+    }
+    for (const it of parentWiki) {
+      if (selCred && it.credential_id && it.credential_id !== selCred) continue;
+      const k = keyOf(it.url);
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      out.push({ url: it.url, title: it.title, fromParent: true });
+    }
+    return out;
+  }, [recentWiki, parentWiki, selCred]);
+
+  const hasParentWikiOption = useMemo(() => wikiOptions.some((x) => x.fromParent), [wikiOptions]);
 
   const doVerifyWikiParent = useCallback(
     async (explicitUrl) => {
@@ -781,7 +841,7 @@ export default function FeishuSyncModal({ isOpen, onClose, docId, api, onOpenExt
                                 setWikiDropOpen(false);
                               }}
                               onFocus={() => {
-                                if (recentWiki.length) setWikiDropOpen(true);
+                                if (wikiOptions.length) setWikiDropOpen(true);
                               }}
                               onBlur={() => setTimeout(() => setWikiDropOpen(false), 150)}
                               onKeyDown={(e) => {
@@ -789,9 +849,9 @@ export default function FeishuSyncModal({ isOpen, onClose, docId, api, onOpenExt
                                 if (e.key === 'Escape') setWikiDropOpen(false);
                               }}
                             />
-                            {wikiDropOpen && recentWiki.length > 0 && (
+                            {wikiDropOpen && wikiOptions.length > 0 && (
                               <div className="feishu-sync-wikidrop">
-                                {recentWiki.map((it) => (
+                                {wikiOptions.map((it) => (
                                   <button
                                     key={it.url}
                                     type="button"
@@ -800,10 +860,17 @@ export default function FeishuSyncModal({ isOpen, onClose, docId, api, onOpenExt
                                       e.preventDefault();
                                       pickRecentWiki(it);
                                     }}
-                                    title={it.url}
+                                    title={
+                                      it.fromParent ? `父文档所在的知识库节点\n${it.url}` : it.url
+                                    }
                                   >
-                                    <span className="feishu-sync-wikidrop__title">
-                                      {it.title || '（无标题节点）'}
+                                    <span className="feishu-sync-wikidrop__row">
+                                      <span className="feishu-sync-wikidrop__title">
+                                        {it.title || '（无标题节点）'}
+                                      </span>
+                                      {it.fromParent ? (
+                                        <span className="feishu-sync-wikidrop__tag">父文档</span>
+                                      ) : null}
                                     </span>
                                     <span className="feishu-sync-wikidrop__url">{it.url}</span>
                                   </button>
@@ -826,6 +893,9 @@ export default function FeishuSyncModal({ isOpen, onClose, docId, api, onOpenExt
                         ) : (
                           <div className="feishu-sync-guide__note">
                             粘贴知识库页面链接作为父节点并「验证」，新文档会创建到该节点下（需账号具备知识库权限）。
+                            {hasParentWikiOption
+                              ? '父文档已建在知识库里，点上方输入框可直接选用它的父节点。'
+                              : ''}
                           </div>
                         )}
                       </>

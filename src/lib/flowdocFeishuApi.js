@@ -14,6 +14,7 @@
 import * as Y from 'yjs';
 import { yTextToSlateElement } from '@slate-yjs/core';
 import { slateNodesToMarkdown } from '../flowdoc-editor-core/markdown.js';
+import { lsGetJSON, lsSetJSON } from './localSettings.js';
 
 const _PUSH_TIMEOUT_MS = 180000; // 推送最长等 3 分钟；超时则中止，让 UI 恢复
 // 压缩上传耗时更长（每个视频十几~几十秒），单独放宽超时到 10 分钟。
@@ -27,15 +28,16 @@ async function _json(resp) {
   }
 }
 
-// ── 最近用过的知识库父文档（本地 localStorage 缓存，仅便捷选择用）────────────────
+// ── 最近用过的知识库父文档（本地偏好缓存，仅便捷选择用）──────────────────────────
+// 走 localSettings（Electron 渲染端的本地偏好门面）而非 localStorage：网页版那份直接用
+// localStorage，Desktop 里读不到/写不进，最近列表会永远是空的。
 const _RECENT_WIKI_KEY = 'flowdoc.feishu.recentWikiParents';
 const _RECENT_WIKI_MAX = 10;
 
 /** 读最近验证通过的 wiki 父文档，返回 [{url, title}]（最新在前）；异常/无数据返回 []。 */
 export function getRecentWikiParents() {
   try {
-    const raw = localStorage.getItem(_RECENT_WIKI_KEY);
-    const arr = raw ? JSON.parse(raw) : [];
+    const arr = lsGetJSON(_RECENT_WIKI_KEY, []);
     return Array.isArray(arr)
       ? arr
           .filter((x) => x && typeof x.url === 'string' && x.url)
@@ -46,7 +48,7 @@ export function getRecentWikiParents() {
   }
 }
 
-/** 追加一条到最前，按 url 去重，保留最近 N 条，写回 localStorage。返回最新列表。 */
+/** 追加一条到最前，按 url 去重，保留最近 N 条，写回本地偏好。返回最新列表。 */
 export function addRecentWikiParent(url, title) {
   const u = String(url || '').trim();
   if (!u) return getRecentWikiParents();
@@ -54,11 +56,57 @@ export function addRecentWikiParent(url, title) {
     const list = getRecentWikiParents().filter((x) => x.url !== u);
     list.unshift({ url: u, title: title || '' });
     const trimmed = list.slice(0, _RECENT_WIKI_MAX);
-    localStorage.setItem(_RECENT_WIKI_KEY, JSON.stringify(trimmed));
+    lsSetJSON(_RECENT_WIKI_KEY, trimmed);
     return trimmed;
   } catch {
     return getRecentWikiParents();
   }
+}
+
+/**
+ * 从飞书 wiki 链接里抠 node_token（与 flowdoc-server `_WIKI_URL_RE` 同规则）。
+ * 用于把「用户粘贴的链接」与「按 node_token 拼出来的链接」归一到同一把去重键——
+ * 同一节点的链接域名/query 各异（xxx.feishu.cn/wiki/T?from=…），裸字符串比不出重复。
+ */
+export function wikiNodeTokenFromUrl(url) {
+  const m = /\/wiki\/([A-Za-z0-9]+)/.exec(String(url || ''));
+  return m ? m[1] : '';
+}
+
+/** 由 node_token 拼出可被 verify-wiki-parent 识别的 wiki 链接（同 sync.feishu_docx_url 的域名惯例）。 */
+export function wikiUrlFromNodeToken(nodeToken) {
+  const t = String(nodeToken || '').trim();
+  return t ? `https://feishu.cn/wiki/${t}` : '';
+}
+
+/**
+ * 从一篇文档的同步目标里挑出「建在知识库下」的那些，还原其 wiki 父节点。
+ * 返回 [{url, title, node_token, space_id, credential_id}]，按 node_token 去重。
+ *
+ * 字段由 flowdoc-server 的 `_public_target` 给：wiki_space_id / wiki_parent_node_token /
+ * wiki_parent_url（建目标时落库，仅「在知识库节点下新建」那条路有值）。链接优先用服务端拼好的
+ * wiki_parent_url，缺了才本地拼——两边同一格式，且都能被 /oauth/verify-wiki-parent 解回去。
+ * 存量目标（补列之前建的）两列为 NULL，这里自然跳过。
+ */
+export function wikiParentsFromTargets(targets) {
+  const seen = new Set();
+  const out = [];
+  for (const t of Array.isArray(targets) ? targets : []) {
+    if (!t || typeof t !== 'object') continue;
+    const nodeToken = String(t.wiki_parent_node_token || '').trim();
+    const spaceId = String(t.wiki_space_id || t.space_id || '').trim();
+    if (!nodeToken || !spaceId) continue;
+    if (seen.has(nodeToken)) continue;
+    seen.add(nodeToken);
+    out.push({
+      url: String(t.wiki_parent_url || '').trim() || wikiUrlFromNodeToken(nodeToken),
+      title: String(t.wiki_parent_title || '').trim(),
+      node_token: nodeToken,
+      space_id: spaceId,
+      credential_id: String(t.credential_id || '').trim(),
+    });
+  }
+  return out;
 }
 
 /**

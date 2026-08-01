@@ -451,9 +451,29 @@
 .feishu-sync-wikidrop__item:hover {
   background: var(--color-bg-muted, #f1f5f9);
 }
+.feishu-sync-wikidrop__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
 .feishu-sync-wikidrop__title {
   font-size: 13px;
   color: var(--color-text-strong, #0f172a);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 来源标记：这条候选是父文档正在用的知识库节点，不是本机最近用过的 */
+.feishu-sync-wikidrop__tag {
+  flex: none;
+  font-size: 10px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 4px;
+  color: var(--color-text-secondary, #64748b);
+  background: var(--color-bg-muted, #f1f5f9);
+  border: 1px solid var(--color-border, #e2e8f0);
 }
 .feishu-sync-wikidrop__url {
   font-size: 11px;
