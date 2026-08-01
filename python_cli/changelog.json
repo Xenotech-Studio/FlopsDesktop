@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.1.25",
+    "date": "2026-08-02",
+    "changes": [
+      "终端回看：local_terminal_read / local_terminal_list，支持按内容锚点或末尾取 scrollback",
+      "flops_refs 支持终端选区引用，可追溯上下文"
+    ]
+  },
+  {
     "version": "0.1.20",
     "date": "2026-07-28",
     "changes": [
