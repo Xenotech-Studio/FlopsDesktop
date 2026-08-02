@@ -8,3 +8,5 @@ cryptography>=43.0.0
 # 可选：local_read_file 命中图片扩展名时,用 Pillow 读尺寸 + 超阈值缩放后再上传 COS,
 # 让 agent 自己"看"本地图片。未装时退化为不缩放直接上传(过大可能被 COS/server 拒)。
 Pillow>=10.0.0
+# Windows 交互式终端（executor/terminal.py）直接用纯 ctypes 调 ConPTY（executor/conpty.py），
+# 零外部依赖——不再需要 pywinpty（其 winpty-rs 底层在部分环境会 panic 并打死执行端）。

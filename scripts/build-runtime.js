@@ -47,6 +47,9 @@ for (const absPath of [coreVersionTxt, coreChangelogJson]) {
   }
 }
 
+// Windows 交互式终端现在走纯 ctypes 的 executor/conpty.py（零外部依赖、无 C 扩展/DLL），
+// PyInstaller 的 AST 扫描当普通源码模块就能收全，不再需要为 pywinpty 做 --collect-all。
+
 // Windows 上 PATH 通常是 `python`,Linux/macOS 通常是 `python3`。两个都试,哪个
 // 能 `--version` 通就用哪个,避免环境差异（比如 Win Store python 没装 alias）。
 function detectPython() {

@@ -1,15 +1,22 @@
 """交互式终端会话（Cocoder 真终端）：PTY 常驻执行端，WS 断线不杀 shell。
 
-- ``term_open`` 幂等：无会话则 ``pty.fork`` 出用户 login shell；已有同 term_id 会话则视为
+- ``term_open`` 幂等：无会话则起一个用户 login shell 的 PTY；已有同 term_id 会话则视为
   reattach——回 ``term_ready(replay=True)`` 并重放 scrollback，shell 进程原样保留。
 - PTY 输出恒写入 scrollback 环形缓冲（尾部 ``_SCROLLBACK_MAX`` 字节）；有客户端 attach 时
   同步经 WS 推 ``term_output``（base64，避免 UTF-8 码点被 chunk 边界截断）。
 - shell 退出 → ``term_exit(exit_code)`` + 会话回收；detach 超过 TTL 由 sweeper 杀会话，
   防止客户端再也不回来时 shell 无限累积。
-- 仅 POSIX（Linux/macOS）。Windows 执行端收到 term_open 直接回 term_error。
+
+跨平台 PTY 后端：
+- POSIX（Linux/macOS）：``pty.fork`` + 原生 ``fcntl``/``termios``/``select``；shell 拿到控制终端
+  （job control / Ctrl+C 语义完整）。
+- Windows：``executor/conpty.py`` —— 纯 ctypes 直调 Win10 1809+ 的 ConPTY API
+  （``CreatePseudoConsole`` + ``CreateProcessW``/``STARTUPINFOEX``），零外部依赖。阻塞 ``read()``
+  在会话读线程里泵输出、``write()`` 送输入、``resize()`` 改窗口大小。
+  （原先用 pywinpty，但其底层 winpty-rs 在部分环境会 panic（HRESULT 0x800700BB）并整个打死执行端。）
 
 与一次性命令的 shell_runner 不同：这里不套 noninteractive env（终端里 pager/vim 应该能用），
-且 ``pty.fork`` 让 shell 拿到控制终端（job control / Ctrl+C 语义完整）。
+且真 PTY 让 shell 以为自己连着终端（颜色 / 交互 / 行编辑都正常）。
 """
 
 from __future__ import annotations
@@ -17,6 +24,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import shutil
 import struct
 import sys
 import threading
@@ -27,6 +35,7 @@ from typing import Any, Callable, Dict, List, Optional
 from .terminal_text import decode_scrollback, normalize_text
 
 _IS_POSIX = os.name == "posix"
+_IS_WINDOWS = os.name == "nt"
 
 _SCROLLBACK_MAX = 512 * 1024  # 每会话保留的输出尾部字节数
 _MAX_SESSIONS = 8
@@ -75,11 +84,39 @@ def _default_shell_argv() -> List[str]:
     return argv
 
 
+def _default_windows_shell_argv() -> List[str]:
+    """Windows 交互终端的默认 shell：优先 pwsh，其次 Windows PowerShell，最后回退 cmd。
+
+    与 shell_runner 的一次性执行不同，这里是真交互会话（用户自己在里面敲命令），
+    不加 -Login / -NonInteractive：pwsh/powershell 无参启动即进入常驻交互 REPL。
+    """
+    pwsh = shutil.which("pwsh")
+    if pwsh:
+        return [pwsh, "-NoLogo"]
+    ps = shutil.which("powershell")
+    if ps:
+        return [ps, "-NoLogo"]
+    return [os.environ.get("COMSPEC") or r"C:\Windows\System32\cmd.exe"]
+
+
 class _TerminalSession:
-    def __init__(self, term_id: str, pid: int, master_fd: int, cols: int, rows: int, cwd: str = "") -> None:
+    def __init__(
+        self,
+        term_id: str,
+        pid: int,
+        master_fd: int,
+        cols: int,
+        rows: int,
+        cwd: str = "",
+        conpty: Optional[Any] = None,
+    ) -> None:
         self.term_id = term_id
         self.pid = pid
+        # POSIX: PTY master fd（select/os.read/os.write 的对象）。Windows 恒为 -1。
         self.master_fd = master_fd
+        # Windows: conpty.ConPTY 句柄（read/write/resize/close）。POSIX 恒为 None。
+        # conpty is not None 即「这是 Windows 会话」，全程作后端判据，不再散落平台开关。
+        self.conpty = conpty
         self.cols = cols
         self.rows = rows
         # spawn 时的初始工作目录。shell 起来之后 cd 到哪儿这边不跟踪（要跟踪得解析提示符，不可靠），
@@ -159,8 +196,8 @@ class TerminalManager:
     # ---- open / attach ----
 
     def _handle_open(self, term_id: str, data: Dict[str, Any]) -> None:
-        if not _IS_POSIX:
-            self._send_error(term_id, "Interactive terminal requires a POSIX executor (Linux/macOS).")
+        if not (_IS_POSIX or _IS_WINDOWS):
+            self._send_error(term_id, "Interactive terminal is not supported on this platform.")
             return
         cols = max(2, min(500, int(data.get("cols") or 80)))
         rows = max(2, min(300, int(data.get("rows") or 24)))
@@ -205,6 +242,11 @@ class TerminalManager:
         self._apply_winsize(sess, cols, rows)
 
     def _spawn(self, term_id: str, cwd: str, cols: int, rows: int) -> _TerminalSession:
+        if _IS_WINDOWS:
+            return self._spawn_windows(term_id, cwd, cols, rows)
+        return self._spawn_posix(term_id, cwd, cols, rows)
+
+    def _spawn_posix(self, term_id: str, cwd: str, cols: int, rows: int) -> _TerminalSession:
         import pty  # POSIX only
 
         env = dict(os.environ)
@@ -226,9 +268,44 @@ class TerminalManager:
         self._apply_winsize(sess, cols, rows)
         return sess
 
+    def _spawn_windows(self, term_id: str, cwd: str, cols: int, rows: int) -> _TerminalSession:
+        from .conpty import ConPTY  # Windows-only；纯 ctypes 直调 ConPTY，零外部依赖
+
+        env = dict(os.environ)
+        env["TERM"] = "xterm-256color"
+        env["COLORTERM"] = "truecolor"
+        argv = _default_windows_shell_argv()
+        # ConPTY 起初大小 spawn 时即定；后续 term_resize 走 ResizePseudoConsole。
+        proc = ConPTY.spawn(argv, cwd=cwd, env=env, cols=cols, rows=rows)
+        return _TerminalSession(term_id, proc.pid, -1, cols, rows, cwd=cwd, conpty=proc)
+
     # ---- PTY 输出泵：恒写 scrollback；attach 时批量外送（25ms/4KB 合并降低 WS 消息数） ----
 
+    def _emit_chunk(self, sess: _TerminalSession, chunk: bytes) -> None:
+        """恒写 scrollback；仅当有客户端 attach 时经 WS 外送。两个后端的输出统一走这里。"""
+        if not chunk:
+            return
+        with sess.lock:
+            sess.append_scrollback(chunk)
+            if sess.attached:
+                self._send(
+                    {
+                        "type": "term_output",
+                        "term_id": sess.term_id,
+                        "data_b64": base64.b64encode(chunk).decode("ascii"),
+                    }
+                )
+
     def _reader_loop(self, sess: _TerminalSession) -> None:
+        try:
+            if sess.conpty is not None:
+                self._pump_windows(sess)
+            else:
+                self._pump_posix(sess)
+        finally:
+            self._reap(sess)
+
+    def _pump_posix(self, sess: _TerminalSession) -> None:
         import select
 
         buf = b""
@@ -238,16 +315,7 @@ class TerminalManager:
             if not buf:
                 return
             chunk, buf = buf, b""
-            with sess.lock:
-                sess.append_scrollback(chunk)
-                if sess.attached:
-                    self._send(
-                        {
-                            "type": "term_output",
-                            "term_id": sess.term_id,
-                            "data_b64": base64.b64encode(chunk).decode("ascii"),
-                        }
-                    )
+            self._emit_chunk(sess, chunk)
 
         try:
             while True:
@@ -269,22 +337,48 @@ class TerminalManager:
                     flush()
         finally:
             flush()
-            self._reap(sess)
+
+    def _pump_windows(self, sess: _TerminalSession) -> None:
+        # ConPTY.read() 阻塞直到有数据（空闲时读线程阻塞在 ReadFile 上、不空转），伪终端关闭
+        # （shell 退出 / close 拆管道）抛 EOFError。返回的就是字节流，直接进 scrollback，
+        # 与 POSIX 侧口径一致（无需解码再回编）。
+        proc = sess.conpty
+        while True:
+            try:
+                data = proc.read(_READ_CHUNK)
+            except EOFError:  # shell 退出 / pty 关闭
+                break
+            except OSError:
+                break
+            if data:
+                self._emit_chunk(sess, data)
 
     def _reap(self, sess: _TerminalSession) -> None:
         exit_code: Optional[int] = None
-        try:
-            _, status = os.waitpid(sess.pid, 0)
-            if os.WIFEXITED(status):
-                exit_code = os.WEXITSTATUS(status)
-            elif os.WIFSIGNALED(status):
-                exit_code = 128 + os.WTERMSIG(status)
-        except ChildProcessError:
-            exit_code = None
-        try:
-            os.close(sess.master_fd)
-        except OSError:
-            pass
+        if sess.conpty is not None:
+            proc = sess.conpty
+            try:
+                exit_code = proc.exitstatus
+            except Exception:
+                exit_code = None
+            # 拆伪终端 / 关管道 / 关进程句柄（若已被 _kill_session 关过则幂等 no-op）。
+            try:
+                proc.close(force=False)
+            except Exception:
+                pass
+        else:
+            try:
+                _, status = os.waitpid(sess.pid, 0)
+                if os.WIFEXITED(status):
+                    exit_code = os.WEXITSTATUS(status)
+                elif os.WIFSIGNALED(status):
+                    exit_code = 128 + os.WTERMSIG(status)
+            except ChildProcessError:
+                exit_code = None
+            try:
+                os.close(sess.master_fd)
+            except OSError:
+                pass
         with sess.lock:
             sess.exited = True
             tail = bytes(sess.scrollback[-_TOMBSTONE_MAX_BYTES:])
@@ -323,6 +417,13 @@ class TerminalManager:
             raw = base64.b64decode(str(data.get("data_b64") or ""))
         except Exception:
             return
+        if sess.conpty is not None:
+            # ConPTY.write() 收字节；xterm.js 送的就是 UTF-8 字节，原样写进子进程 stdin。
+            try:
+                sess.conpty.write(raw)
+            except (EOFError, OSError):
+                pass
+            return
         view = memoryview(raw)
         while view:
             try:
@@ -332,10 +433,16 @@ class TerminalManager:
             view = view[written:]
 
     def _apply_winsize(self, sess: _TerminalSession, cols: int, rows: int) -> None:
+        sess.cols, sess.rows = cols, rows
+        if sess.conpty is not None:
+            try:
+                sess.conpty.resize(cols, rows)
+            except Exception:
+                pass
+            return
         import fcntl
         import termios
 
-        sess.cols, sess.rows = cols, rows
         try:
             fcntl.ioctl(sess.master_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
         except OSError:
@@ -364,6 +471,15 @@ class TerminalManager:
         self._kill_session(sess)
 
     def _kill_session(self, sess: _TerminalSession) -> None:
+        if sess.conpty is not None:
+            # close(force=True) = TerminateProcess + ClosePseudoConsole + 关管道 → _pump_windows 的
+            # read() 收到 EOF 退出并走 _reap（读 exitstatus + term_exit）。close 幂等，_reap 再 close 无害。
+            try:
+                sess.conpty.close(force=True)
+            except Exception:
+                pass
+            return
+
         import signal
 
         try:
