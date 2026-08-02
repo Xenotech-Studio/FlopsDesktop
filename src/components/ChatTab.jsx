@@ -338,6 +338,43 @@ export default function ChatTab({
     },
     [tabDropTarget, reorderConversationTab],
   );
+  /* 拖到最右侧 tab 之外（tabs 右边的空白区）时无 tab 收事件 → 落位失败。这里在滚动容器
+     （.conversation-tabs-wrap，空白区归它；.conversation-tabs 是 shrink-wrap 的 flex item，
+     宽度只到内容边界收不到空白区的事件）上兜底：只在光标越过最后一个 tab 右边缘时接管，
+     悬停在具体 tab 上时各 tab 自己的 onDragOver 先触发、这里几何判定直接返回，互不干扰。 */
+  const readLastTab = useCallback((wrapEl) => {
+    const el = wrapEl?.querySelector(".conversation-tabs")?.lastElementChild || null;
+    const id = String(el?.dataset?.tabId || "").trim();
+    return id ? { el, id } : null;
+  }, []);
+  const handleTabsTailDragOver = useCallback(
+    (e) => {
+      if (!tabDragIdRef.current) return; // 只接受 tab 间拖拽，忽略外部拖入（文件等）
+      const last = readLastTab(e.currentTarget);
+      if (!last || e.clientX <= last.el.getBoundingClientRect().right) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      setTabDropTarget((prev) =>
+        prev && prev.id === last.id && prev.after ? prev : { id: last.id, after: true },
+      );
+    },
+    [readLastTab],
+  );
+  const handleTabsTailDrop = useCallback(
+    (e) => {
+      // 落在某个 tab 上时它的 onDrop 先跑并清掉 ref，冒泡到这里即被此守卫拦下
+      if (!tabDragIdRef.current) return;
+      const last = readLastTab(e.currentTarget);
+      if (!last || e.clientX <= last.el.getBoundingClientRect().right) return;
+      e.preventDefault();
+      const fromId = String(tabDragIdRef.current || "").trim();
+      tabDragIdRef.current = null;
+      setTabDragId(null);
+      setTabDropTarget(null);
+      if (fromId) reorderConversationTab?.(fromId, last.id, true);
+    },
+    [readLastTab, reorderConversationTab],
+  );
 
   /** 当前激活的对话对象（驱动 header ⋯ 菜单 + 诊断弹框 + 续聊）。 */
   const activeConversation =
@@ -516,7 +553,12 @@ export default function ChatTab({
             </svg>
           </button>
         </div>
-        <div className="conversation-tabs-wrap" ref={tabsWrapRef}>
+        <div
+          className="conversation-tabs-wrap"
+          ref={tabsWrapRef}
+          onDragOver={handleTabsTailDragOver}
+          onDrop={handleTabsTailDrop}
+        >
           <div className="conversation-tabs">
             {conversationList.map((c) => {
               const tabStreaming = Boolean(panelStreamingById?.[c.id]);
@@ -536,6 +578,7 @@ export default function ChatTab({
               <button
                 key={c.id}
                 type="button"
+                data-tab-id={c.id}
                 className={`conversation-tab${conversationId === c.id ? " is-active" : ""}${tabStreaming ? " is-streaming" : ""}${tabHasTasks ? " is-tasks-running" : ""}${tabUnread ? " is-unread" : ""}${tabDragId === c.id ? " is-dragging" : ""}${tabDropTarget && tabDropTarget.id === c.id ? (tabDropTarget.after ? " drag-over-after" : " drag-over-before") : ""}`}
                 onClick={() => selectConversation(c.id)}
                 onContextMenu={(e) => {

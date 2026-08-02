@@ -2536,7 +2536,7 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   bottom: 4px;
   width: 2px;
   border-radius: 1px;
-  background: #1f2937;
+  background: var(--color-text);
   z-index: 2;
   pointer-events: none;
 }
