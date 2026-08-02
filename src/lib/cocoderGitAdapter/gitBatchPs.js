@@ -8,13 +8,16 @@
  *（见 python_core/executor/shell_runner.py:_start_windows_powershell）。所以这里直接下发
  * 多行 PowerShell 脚本即可，自己再套一层 .ps1 只是白多一次往返。
  *
- * 三个 Windows 专属的坑，靠「Start-Process + 文件重定向」一次绕开：
+ * 三个 Windows 专属的坑，靠「[Diagnostics.Process] + BaseStream 原始字节对拷」一次绕开：
  *   1. PowerShell 5.1 的 `>` 重定向按 UTF-16LE 落盘（pwsh 7 才是 UTF-8），read_file 读回是乱码；
  *   2. `2>&1` 会把原生命令的 stderr 包成 ErrorRecord，Out-String 渲染时混进 CategoryInfo 噪声；
  *   3. PowerShell 解码原生命令输出用 [Console]::OutputEncoding（中文机常是 GBK），git 的 UTF-8
  *      提交信息会被解坏。
- * Start-Process 的 -RedirectStandardOutput/-RedirectStandardError 是子进程直写文件：全程零解码、
- * 字节原样落盘，读回来才由 read_file 按 UTF-8 解，与 POSIX 侧 `>"$GUD/i.out" 2>&1` 等价。
+ * 直接抽 StandardOutput/StandardError 的 BaseStream 拷进文件：全程零解码、字节原样落盘，读回来才
+ * 由 read_file 按 UTF-8 解，与 POSIX 侧 `>"$GUD/i.out" 2>&1` 等价。stderr 并发抽（CopyToAsync）
+ * 避免大 diff 填满 64KB 管道缓冲时与 stdout 互锁。
+ *（早先用 `Start-Process -Wait -RedirectStandardOutput`：每条命令 ~1s 固定 cmdlet 开销，一次面板
+ * 刷新 ~20 条命令即 ~20s；换 [Diagnostics.Process] 后 ~90ms/条，实测 XENO-PC ~11x。）
  *
  * 参数也不交给 PowerShell 的原生参数传递：5.1 会重写内嵌引号（`commit -m 'a "b" c'` 直接废掉），
  * 这里自己按 CommandLineToArgvW 规则拼整条命令行（git.exe 是标准 argv 解析），行为跨 5.1/7 一致。
@@ -77,31 +80,40 @@ const PRELUDE = [
   "$GuUtf8 = New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false",
   "$GuCode = 0",
   "function GuRun([string]$argLine, [string]$outPath) {",
-  "  $o = $outPath + '.o'",
-  "  $e = $outPath + '.e'",
   "  try {",
-  "    $proc = Start-Process -FilePath 'git' -ArgumentList $argLine -NoNewWindow -Wait -PassThru -RedirectStandardOutput $o -RedirectStandardError $e -ErrorAction Stop",
+  // Start-Process 换成 [Diagnostics.Process]：前者每条命令有 ~1s 固定开销（-Wait+重定向的 cmdlet
+  // 机制），一次面板刷新 ~20 条命令就是 ~20s；后者 ~90ms/条（实测 XENO-PC，~11x）。参数照旧走
+  // winCmdLine 自己拼的整条命令行（.Arguments 交 git.exe 的标准 argv 解析），不经 PowerShell 重写。
+  "    $psi = New-Object System.Diagnostics.ProcessStartInfo",
+  "    $psi.FileName = 'git'",
+  "    $psi.Arguments = $argLine",
+  "    $psi.UseShellExecute = $false",
+  "    $psi.CreateNoWindow = $true",
+  "    $psi.RedirectStandardOutput = $true",
+  "    $psi.RedirectStandardError = $true",
+  "    $proc = [System.Diagnostics.Process]::Start($psi)",
+  // stdout 后接 stderr 合成一个文件：与 POSIX 侧 `2>&1` 同口径（顺序按流分组，非严格交错）。
+  // 走 BaseStream 原始字节对拷、全程零解码：git 的 UTF-8 输出按字节落盘，读回来才由 read_file 按
+  // UTF-8 解，与旧的文件重定向路径字节等价（含非 UTF-8 文件名/二进制 diff 也原样保留）。
+  // stderr 必须并发抽（先 CopyToAsync 到内存）：若顺序 ReadToEnd/CopyTo，大 diff 把 stderr 的
+  // 64KB 管道缓冲填满时会与 stdout 互锁死等。
+  "    $fs = [System.IO.File]::Create($outPath)",
+  "    try {",
+  "      $errBuf = New-Object System.IO.MemoryStream",
+  "      $errTask = $proc.StandardError.BaseStream.CopyToAsync($errBuf)",
+  "      $proc.StandardOutput.BaseStream.CopyTo($fs)",
+  // $null = ：GetResult() 在异步真等待时会把 VoidTaskResult 漏进管道，污染 exec stdout（GUDIR/GUCODE 解析靠它）
+  "      $null = $errTask.GetAwaiter().GetResult()",
+  "      $errBuf.Position = 0",
+  "      $errBuf.CopyTo($fs)",
+  "    } finally { $fs.Dispose() }",
   "    $proc.WaitForExit()",
   "    $script:GuCode = if ($null -eq $proc.ExitCode) { 0 } else { [int]$proc.ExitCode }",
   "  } catch {",
   // git 不在 PATH / 工作目录不存在等：把异常文案当命令输出交上去（provider 的 notify 会显示它）
   "    [System.IO.File]::WriteAllText($outPath, [string]$_.Exception.Message, $GuUtf8)",
   "    $script:GuCode = 127",
-  "    return",
   "  }",
-  // stdout 后接 stderr 合成一个文件：与 POSIX 侧 `2>&1` 同口径（顺序按流分组，非严格交错）。
-  // 走 FileStream 对拷而不是 ReadAllBytes 相加：后者经 PowerShell 语句输出会把每个字节拆成
-  // 独立对象（几 MB 的 diff 直接炸内存），CopyTo 全程只走字节流。
-  "  $fs = [System.IO.File]::Create($outPath)",
-  "  try {",
-  "    foreach ($src in @($o, $e)) {",
-  "      if (Test-Path -LiteralPath $src) {",
-  "        $in = [System.IO.File]::OpenRead($src)",
-  "        try { $in.CopyTo($fs) } finally { $in.Dispose() }",
-  "      }",
-  "    }",
-  "  } finally { $fs.Dispose() }",
-  "  Remove-Item -LiteralPath $o, $e -Force -ErrorAction SilentlyContinue",
   "}",
 ];
 
