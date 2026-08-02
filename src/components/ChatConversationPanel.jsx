@@ -94,12 +94,14 @@ import { focusOptionsFromServerFocus, serverFocusBodyFromOptions } from "../lib/
 import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
 import { setFlowdocRemoteBase } from "../apis/file_to_url.js";
 import PendingImageAttachmentsRow from "./PendingImageAttachmentsRow.jsx";
+import SendQueueItemMeta from "./SendQueueItemMeta.jsx";
 import DesktopChatComposerPill from "./DesktopChatComposerPill.jsx";
 import { useRemoteMicRegistry } from "../lib/remoteMicStore.jsx";
-import { truncateMentionTitle, formatMentionLineRange } from "../utils/chatRefs.js";
+import { truncateMentionTitle, formatMentionLineRange, describeRefChip } from "../utils/chatRefs.js";
 import {
   useChatImageAttachments,
   getReadyAttachmentsForSend,
+  getQueueableImageAttachments,
   buildChatOutboundMessage,
 } from "../utils/chatImageAttachments.js";
 import { userMessageRegenDisabledConversationPanel } from "../utils/userMessageEditAvailability.js";
@@ -388,6 +390,82 @@ function readConvDefaultDeviceId(conv) {
     if (v) return v;
   }
   return "";
+}
+
+/* ---- P2 待发队列：条目 content 既可能是纯文本，也可能是多模态数组（text + image_url +
+ *      flops_attachment）。下面这组纯函数是「数组 content」在渲染/去重/复制各路径上的唯一口径。---- */
+
+/** content（string | OpenAI 式数组）→ 纯文本。数组只取 text 段拼接，用于列表展示与按文本去重。 */
+function extractQueueText(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .filter((p) => p && p.type === "text" && typeof p.text === "string")
+      .map((p) => p.text)
+      .join("");
+  }
+  return "";
+}
+
+/** content 原样透传给消息/穿插块（string 与数组都由下游渲染器识别），其余类型收敛成 ""。 */
+function normalizeQueueContent(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) return content;
+  return "";
+}
+
+/** 待发条 metadata 里的 flops_refs（Core 已本机解密 metadata），用于条目上的引用 chip。 */
+function extractQueueRefs(metadata) {
+  return Array.isArray(metadata?.flops_refs)
+    ? metadata.flops_refs.filter((r) => r && typeof r === "object")
+    : [];
+}
+
+/** 待发条 content 里的附件：image_url → 缩略图，flops_attachment → 📎 chip。
+ *  同 URL 的「文本通道孪生」（一张图既发 image_url 又发 flops_attachment）按 UserMessageContent
+ *  同款去重，避免一张图出两个位。 */
+function extractQueueAttachments(content) {
+  if (!Array.isArray(content)) return [];
+  const imageUrls = new Set();
+  for (const part of content) {
+    if (part && typeof part === "object" && part.type === "image_url") {
+      const iu = part.image_url;
+      const url = typeof iu === "string" ? iu : iu?.url;
+      if (typeof url === "string" && url.trim()) imageUrls.add(url.trim());
+    }
+  }
+  const out = [];
+  for (const part of content) {
+    if (!part || typeof part !== "object") continue;
+    if (part.type === "image_url") {
+      const iu = part.image_url;
+      const url = typeof iu === "string" ? iu : iu?.url;
+      if (typeof url === "string" && url.trim()) out.push({ kind: "image", url: url.trim(), name: "" });
+    } else if (part.type === "flops_attachment") {
+      const url = typeof part.url === "string" ? part.url.trim() : "";
+      const name = typeof part.filename === "string" && part.filename.trim() ? part.filename.trim() : "附件";
+      if (url && !imageUrls.has(url)) out.push({ kind: "file", url, name });
+    }
+  }
+  return out;
+}
+
+/** 待发条 → 剪贴板文本：正文 + 正文里没出现的引用 mention（用户删过 mention 时补上）+ 附件 URL，
+ *  让复制出去的内容和条目上展示的一致，不只剩纯文字。 */
+function queueItemClipboardText(item) {
+  const text = String(item?.text || "");
+  const lines = text ? [text] : [];
+  for (const ref of Array.isArray(item?.refs) ? item.refs : []) {
+    if (!ref || typeof ref !== "object") continue;
+    const { mentionText, label } = describeRefChip(ref);
+    const mention = mentionText || (label ? `@${label}` : "");
+    if (mention && !text.includes(mention)) lines.push(mention);
+  }
+  for (const att of Array.isArray(item?.attachments) ? item.attachments : []) {
+    if (!att?.url) continue;
+    lines.push(att.kind === "image" ? `[图片] ${att.url}` : `[附件] ${att.name || "附件"} ${att.url}`);
+  }
+  return lines.join("\n");
 }
 
 /**
@@ -1021,6 +1099,7 @@ function ChatConversationPanel({
     handleAttachmentFiles,
     handleRemoveAttachment,
     clearPendingAttachments,
+    removePendingAttachmentsByIds,
   } = useChatImageAttachments({
     getServerBaseUrl,
     getUploadHeaders: getAuthHeaders,
@@ -4391,8 +4470,11 @@ function ChatConversationPanel({
         onConversationMetaUpdate: (...a) => resumeStreamCbRef.current.onConversationMetaUpdate?.(...a),
         setStreamStatus,
         setCurrentAssistantBlocks,
-        onUserInjection: (content) =>
-          setLiveInjections((p) => p.filter((it) => it.text !== content)),
+        onUserInjection: (content) => {
+          // content 可能是多模态数组：按抽出的文本比对，别拿数组去和钉子的 text 比（永不相等 → 钉不掉）
+          const _uiText = extractQueueText(content);
+          setLiveInjections((p) => p.filter((it) => it.text !== _uiText));
+        },
         onSendQueueTrigger: ({ assistantBlocks, assistantText, content, metadata }) => {
           // 定格当前 assistant 回合 + 加 user trigger 气泡 + 移除已消费待发条（done 再 re-fetch 纠正）
           // 队列续发等同一次新发送：无条件贴底，让新 user 气泡 + 续跑的流式跟随到底（对齐普通发送；
@@ -4404,12 +4486,14 @@ function ChatConversationPanel({
               { role: "assistant", content: assistantText, blocks: assistantBlocks },
             ]);
           }
-          const _tc = typeof content === "string" ? content : "";
+          // content 原样进消息（数组含 image_url 段时用户气泡才出得来图）；去重比对用抽出的纯文本
+          const _tc = normalizeQueueContent(content);
+          const _tcText = extractQueueText(_tc);
           setMessages((prev) => [
             ...prev,
             { role: "user", content: _tc, metadata: metadata || {}, arrival: "trigger" },
           ]);
-          setSendQueue((q) => q.filter((it) => it.text !== _tc));
+          setSendQueue((q) => q.filter((it) => it.text !== _tcText));
         },
         onDone: markSendQueuePendingFromDone,
         setStreamingText,
@@ -4712,18 +4796,24 @@ function ChatConversationPanel({
 
   async function handleSendMessage(event, opts) {
     event?.preventDefault?.();
-    // P2 兜底续发：opts.overrideText/overrideRefs 直发认领的待发队首（不读/不清 composer、不带附件、
-    // 不再入队），跳过 canSend / 附件门槛；普通发送 opts 为空，行为不变。
+    // P2 兜底续发：opts.overrideContent/overrideText/overrideRefs 直发认领的待发队首（不读/不清
+    // composer、不再入队），跳过 canSend / 附件门槛；普通发送 opts 为空，行为不变。
+    // overrideContent 是队列里存的原始 content（可能是含 image_url 段的多模态数组）——有它就原样重发，
+    // 否则退回 overrideText 纯文本。
     const override = opts && typeof opts === "object" ? opts : null;
     const hasOverride =
       override != null &&
-      (typeof override.overrideText === "string" || Array.isArray(override.overrideRefs));
+      (typeof override.overrideText === "string" ||
+        Array.isArray(override.overrideRefs) ||
+        Array.isArray(override.overrideContent));
     // P2：agent 在跑时（canSend 因 loading 恒为 false）不能在此早退，否则下方 send_queue 入队分支
     // 变成死代码——按钮虽切成「发送」，回车/点击却无声无息。streaming 且有 panelId 时放行到入队分支。
     const streamingEnqueue = !hasOverride && loading && Boolean(String(panelId || "").trim());
     if (!hasOverride && !canSend && !streamingEnqueue) return;
+    const overrideContent = hasOverride ? normalizeQueueContent(override.overrideContent) : "";
+    const hasOverrideContentArray = Array.isArray(overrideContent) && overrideContent.length > 0;
     const editorText = hasOverride
-      ? override.overrideText || ""
+      ? (hasOverrideContentArray ? extractQueueText(overrideContent) : override.overrideText || "")
       : composerRef.current?.getText() || "";
     const editorRefKeys = hasOverride ? [] : composerRef.current?.getRefKeys() || [];
     const textPart = editorText.trim();
@@ -4742,7 +4832,19 @@ function ChatConversationPanel({
     // P2：agent 在跑时发送 → 入待发队列（不打断当前 run）；空发送由按钮走停止，不会进这里。
     // override 认领续发时 loading 已落定、意在直发，即便竞态也不该回落入队，故仅非 override 走此分支。
     if (streamingEnqueue) {
-      if (textPart || hasRefs) void enqueueMessage();
+      // 图片能随消息一起入队 → 与普通发送同款上传门槛：还在传/传失败时先拦住，
+      // 否则这张图会被留在待发行里、和它本该同行的文字分家。
+      const imageAtts = filesSnapshot.filter((a) => a.kind === "image");
+      if (imageAtts.some((a) => a.status === "uploading")) {
+        window.alert("附件仍在上传，请稍候再发送");
+        return;
+      }
+      if (imageAtts.some((a) => a.status === "error")) {
+        window.alert("有附件上传失败，请移除后再发送");
+        return;
+      }
+      const hasQueueableImages = getQueueableImageAttachments(filesSnapshot).length > 0;
+      if (textPart || hasRefs || hasQueueableImages) void enqueueMessage();
       return;
     }
 
@@ -4764,7 +4866,10 @@ function ChatConversationPanel({
     markChatSend();
     // 对照 web Chat.jsx：用户主动发新消息立刻停掉旧语音（continue-agent 走 handleContinueAgent，不经此路径）。
     globalVoiceAudio.stopPlayback();
-    const userMessage = buildChatOutboundMessage(textPart, readyItems);
+    // 认领续发：队列里存的 content 原样重发（含图片段），不经 buildChatOutboundMessage 重拼
+    const userMessage = hasOverrideContentArray
+      ? overrideContent
+      : buildChatOutboundMessage(textPart, readyItems);
     // override 续发不动 composer：避免清掉用户在本轮结束后新敲的输入
     if (!hasOverride) {
       composerRef.current?.clear();
@@ -4794,8 +4899,11 @@ function ChatConversationPanel({
         onConversationMetaUpdate,
         setStreamStatus,
         setCurrentAssistantBlocks,
-        onUserInjection: (content) =>
-          setLiveInjections((p) => p.filter((it) => it.text !== content)),
+        onUserInjection: (content) => {
+          // content 可能是多模态数组：按抽出的文本比对，别拿数组去和钉子的 text 比（永不相等 → 钉不掉）
+          const _uiText = extractQueueText(content);
+          setLiveInjections((p) => p.filter((it) => it.text !== _uiText));
+        },
         onSendQueueTrigger: ({ assistantBlocks, assistantText, content, metadata }) => {
           // 定格当前 assistant 回合 + 加 user trigger 气泡 + 移除已消费待发条（done 再 re-fetch 纠正）
           // 队列续发等同一次新发送：无条件贴底，让新 user 气泡 + 续跑的流式跟随到底（对齐普通发送；
@@ -4807,12 +4915,14 @@ function ChatConversationPanel({
               { role: "assistant", content: assistantText, blocks: assistantBlocks },
             ]);
           }
-          const _tc = typeof content === "string" ? content : "";
+          // content 原样进消息（数组含 image_url 段时用户气泡才出得来图）；去重比对用抽出的纯文本
+          const _tc = normalizeQueueContent(content);
+          const _tcText = extractQueueText(_tc);
           setMessages((prev) => [
             ...prev,
             { role: "user", content: _tc, metadata: metadata || {}, arrival: "trigger" },
           ]);
-          setSendQueue((q) => q.filter((it) => it.text !== _tc));
+          setSendQueue((q) => q.filter((it) => it.text !== _tcText));
         },
         onDone: markSendQueuePendingFromDone,
         setStreamingText,
@@ -4996,8 +5106,11 @@ function ChatConversationPanel({
         onConversationMetaUpdate,
         setStreamStatus,
         setCurrentAssistantBlocks,
-        onUserInjection: (content) =>
-          setLiveInjections((p) => p.filter((it) => it.text !== content)),
+        onUserInjection: (content) => {
+          // content 可能是多模态数组：按抽出的文本比对，别拿数组去和钉子的 text 比（永不相等 → 钉不掉）
+          const _uiText = extractQueueText(content);
+          setLiveInjections((p) => p.filter((it) => it.text !== _uiText));
+        },
         onSendQueueTrigger: ({ assistantBlocks, assistantText, content, metadata }) => {
           // 定格当前 assistant 回合 + 加 user trigger 气泡 + 移除已消费待发条（done 再 re-fetch 纠正）
           // 队列续发等同一次新发送：无条件贴底，让新 user 气泡 + 续跑的流式跟随到底（对齐普通发送；
@@ -5009,12 +5122,14 @@ function ChatConversationPanel({
               { role: "assistant", content: assistantText, blocks: assistantBlocks },
             ]);
           }
-          const _tc = typeof content === "string" ? content : "";
+          // content 原样进消息（数组含 image_url 段时用户气泡才出得来图）；去重比对用抽出的纯文本
+          const _tc = normalizeQueueContent(content);
+          const _tcText = extractQueueText(_tc);
           setMessages((prev) => [
             ...prev,
             { role: "user", content: _tc, metadata: metadata || {}, arrival: "trigger" },
           ]);
-          setSendQueue((q) => q.filter((it) => it.text !== _tc));
+          setSendQueue((q) => q.filter((it) => it.text !== _tcText));
         },
         onDone: markSendQueuePendingFromDone,
         setStreamingText,
@@ -5134,8 +5249,11 @@ function ChatConversationPanel({
         onConversationMetaUpdate,
         setStreamStatus,
         setCurrentAssistantBlocks,
-        onUserInjection: (content) =>
-          setLiveInjections((p) => p.filter((it) => it.text !== content)),
+        onUserInjection: (content) => {
+          // content 可能是多模态数组：按抽出的文本比对，别拿数组去和钉子的 text 比（永不相等 → 钉不掉）
+          const _uiText = extractQueueText(content);
+          setLiveInjections((p) => p.filter((it) => it.text !== _uiText));
+        },
         onSendQueueTrigger: ({ assistantBlocks, assistantText, content, metadata }) => {
           // 定格当前 assistant 回合 + 加 user trigger 气泡 + 移除已消费待发条（done 再 re-fetch 纠正）
           // 队列续发等同一次新发送：无条件贴底，让新 user 气泡 + 续跑的流式跟随到底（对齐普通发送；
@@ -5147,12 +5265,14 @@ function ChatConversationPanel({
               { role: "assistant", content: assistantText, blocks: assistantBlocks },
             ]);
           }
-          const _tc = typeof content === "string" ? content : "";
+          // content 原样进消息（数组含 image_url 段时用户气泡才出得来图）；去重比对用抽出的纯文本
+          const _tc = normalizeQueueContent(content);
+          const _tcText = extractQueueText(_tc);
           setMessages((prev) => [
             ...prev,
             { role: "user", content: _tc, metadata: metadata || {}, arrival: "trigger" },
           ]);
-          setSendQueue((q) => q.filter((it) => it.text !== _tc));
+          setSendQueue((q) => q.filter((it) => it.text !== _tcText));
         },
         onDone: markSendQueuePendingFromDone,
         setStreamingText,
@@ -5292,16 +5412,6 @@ function ChatConversationPanel({
   }
 
   // ---- P2 待发队列：agent 在跑时用户发消息走这里（不打断当前 run），加密 wire 由 Core 现场算 ----
-  const _extractQueueText = (content) => {
-    if (typeof content === "string") return content;
-    if (Array.isArray(content)) {
-      return content
-        .filter((p) => p && p.type === "text" && typeof p.text === "string")
-        .map((p) => p.text)
-        .join("");
-    }
-    return "";
-  };
   const fetchSendQueue = useCallback(
     async (cid) => {
       const id = String(cid || panelId || "").trim();
@@ -5310,14 +5420,24 @@ function ChatConversationPanel({
         const data = await coreApi.getSendQueue(id);
         if (String(panelId || "").trim() !== id) return;
         const items = Array.isArray(data?.items) ? data.items : [];
-        setSendQueue(items.map((m) => ({ id: m?.id, text: _extractQueueText(m?.content) })));
+        setSendQueue(
+          items.map((m) => ({
+            id: m?.id,
+            // content 原样留着：穿插乐观钉 / 兜底续发要按原样（含图片段）重发，不能只剩文本
+            content: normalizeQueueContent(m?.content),
+            text: extractQueueText(m?.content),
+            refs: extractQueueRefs(m?.metadata),
+            attachments: extractQueueAttachments(m?.content),
+          })),
+        );
       } catch {
         /* ignore */
       }
     },
     [coreApi, panelId],
   );
-  /** 入队一条（agent 跑时发送走这里）。乐观显示 + 失败回滚。Core 用缓存的 K_conv 加密落盘。 */
+  /** 入队一条（agent 跑时发送走这里）。乐观显示 + 失败回滚。Core 用缓存的 K_conv 加密落盘。
+   *  message 与普通发送同构：有图时是 text + image_url 的多模态数组，续发/穿插原样喂给模型。 */
   const enqueueMessage = useCallback(async () => {
     const id = String(panelId || "").trim();
     if (!id || !coreApi?.enqueueSendQueue) return;
@@ -5326,26 +5446,55 @@ function ChatConversationPanel({
     const refsSnapshot = editorRefKeys
       .map((k) => refDataByKeyRef.current.get(k))
       .filter((r) => r && typeof r === "object");
-    if (!editorText && refsSnapshot.length === 0) return;
+    const queueableRaw = getQueueableImageAttachments(pendingAttachments);
+    const queueableImages = getReadyAttachmentsForSend(queueableRaw);
+    if (!editorText && refsSnapshot.length === 0 && queueableImages.length === 0) return;
+    // 空正文 + 有图时 buildChatOutboundMessage 会补一句默认引导语 → 队列条目展示的正文取回它，
+    // 保持「条目上看到的」与「真正发出去的」一致。
+    const outbound = buildChatOutboundMessage(editorText, queueableImages);
+    const queuedText = extractQueueText(outbound);
+    const queuedAttachments = extractQueueAttachments(outbound);
     const tempId = `tmp-${Date.now()}`;
-    setSendQueue((q) => [...q, { id: tempId, text: editorText, pending: true }]);
+    setSendQueue((q) => [
+      ...q,
+      {
+        id: tempId,
+        content: outbound,
+        text: queuedText,
+        refs: refsSnapshot,
+        attachments: queuedAttachments,
+        pending: true,
+      },
+    ]);
     composerRef.current?.clear?.();
     refDataByKeyRef.current = new Map();
+    // 只清掉被带进队列的图片；非图片附件（服务端入队会丢）留在待发行里随下次真实发送走
+    removePendingAttachmentsByIds(queueableRaw.map((a) => a.id));
     try {
       const data = await coreApi.enqueueSendQueue({
         conversation_id: id,
-        message: editorText,
+        message: outbound,
         ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
       });
       const newId = data?.id;
       setSendQueue((q) =>
-        q.map((it) => (it.id === tempId ? { id: newId || tempId, text: editorText } : it)),
+        q.map((it) =>
+          it.id === tempId
+            ? {
+                id: newId || tempId,
+                content: outbound,
+                text: queuedText,
+                refs: refsSnapshot,
+                attachments: queuedAttachments,
+              }
+            : it,
+        ),
       );
     } catch (e) {
       setSendQueue((q) => q.filter((it) => it.id !== tempId));
       onError?.(e?.message || String(e));
     }
-  }, [coreApi, panelId, onError]);
+  }, [coreApi, panelId, onError, pendingAttachments, removePendingAttachmentsByIds]);
   const deleteQueueItem = useCallback(
     async (itemId) => {
       const id = String(panelId || "").trim();
@@ -5364,13 +5513,15 @@ function ChatConversationPanel({
     async (itemId) => {
       const id = String(panelId || "").trim();
       if (!id || !itemId || String(itemId).startsWith("tmp-") || !coreApi?.injectSendQueueItem) return;
-      // 同步从 ref 取文本（不能靠 setSendQueue updater 副作用，那是异步的，乐观钉会拿不到文本）
+      // 同步从 ref 取内容（不能靠 setSendQueue updater 副作用，那是异步的，乐观钉会拿不到内容）
       const found = sendQueueRef.current.find((it) => it.id === itemId);
-      const injText = found ? found.text || "" : "";
+      const injContent = normalizeQueueContent(found?.content ?? found?.text ?? "");
+      const injText = extractQueueText(injContent);
       setSendQueue((q) => q.filter((it) => it.id !== itemId));
       // 穿插会触发 AI 新回复：无条件贴底跟随（同 send_queue_trigger 续发的贴底修复）
       forceSnapOnceRef.current = true;
-      if (injText) setLiveInjections((p) => [...p, { id: itemId, text: injText }]);
+      // 钉子带上完整 content（含图片段）：块渲染器自己抽 text 显示，text 字段留给去重比对
+      if (injText) setLiveInjections((p) => [...p, { id: itemId, content: injContent, text: injText }]);
       try {
         await coreApi.injectSendQueueItem({ conversationId: id, itemId });
       } catch {
@@ -5379,9 +5530,9 @@ function ChatConversationPanel({
     },
     [coreApi, panelId],
   );
-  /** 复制某条待发消息文本到剪贴板，短暂显示 ✓ 反馈。 */
+  /** 复制某条待发消息（正文 + 引用 + 附件）到剪贴板，短暂显示 ✓ 反馈。 */
   const copyQueueItem = useCallback(async (item) => {
-    const text = item?.text || "";
+    const text = queueItemClipboardText(item);
     if (!text) return;
     try {
       if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
@@ -5413,17 +5564,25 @@ function ChatConversationPanel({
     const refsSnapshot = editorRefKeys
       .map((k) => refDataByKeyRef.current.get(k))
       .filter((r) => r && typeof r === "object");
-    if (!editorText && refsSnapshot.length === 0) return;
+    const queueableRaw = getQueueableImageAttachments(pendingAttachments);
+    const queueableImages = getReadyAttachmentsForSend(queueableRaw);
+    if (!editorText && refsSnapshot.length === 0 && queueableImages.length === 0) return;
+    const outbound = buildChatOutboundMessage(editorText, queueableImages);
+    const queuedText = extractQueueText(outbound);
+    const queuedAttachments = extractQueueAttachments(outbound);
     const tempId = `tmp-${Date.now()}`;
     // 穿插会触发 AI 新回复：无条件贴底跟随（同 send_queue_trigger 续发的贴底修复）
     forceSnapOnceRef.current = true;
-    if (editorText) setLiveInjections((p) => [...p, { id: tempId, text: editorText }]);
+    if (queuedText) {
+      setLiveInjections((p) => [...p, { id: tempId, content: outbound, text: queuedText }]);
+    }
     composerRef.current?.clear?.();
     refDataByKeyRef.current = new Map();
+    removePendingAttachmentsByIds(queueableRaw.map((a) => a.id));
     try {
       const data = await coreApi.enqueueSendQueue({
         conversation_id: id,
-        message: editorText,
+        message: outbound,
         ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
       });
       const newId = data?.id;
@@ -5436,13 +5595,22 @@ function ChatConversationPanel({
         // 穿插失败（如 run 恰好结束 → 409）：条目仍安全留在待发队列 → 撤乐观钉、落回待发队列 UI，
         // 交由续发/兜底发出，不丢消息。
         setLiveInjections((p) => p.filter((it) => it.id !== tempId));
-        setSendQueue((q) => [...q, { id: newId, text: editorText }]);
+        setSendQueue((q) => [
+          ...q,
+          {
+            id: newId,
+            content: outbound,
+            text: queuedText,
+            refs: refsSnapshot,
+            attachments: queuedAttachments,
+          },
+        ]);
       }
     } catch (e) {
       setLiveInjections((p) => p.filter((it) => it.id !== tempId));
       onError?.(e?.message || String(e));
     }
-  }, [coreApi, panelId, onError]);
+  }, [coreApi, panelId, onError, pendingAttachments, removePendingAttachmentsByIds]);
   /** composer 键盘处理：区分 streaming 期间的 Enter（入队等续发）与 Cmd/Ctrl+Enter（立刻穿插）。
    *  仅拦截 streaming 期间的 Cmd/Ctrl+Enter；其余按键交回 composer 默认处理（普通 Enter 行为不变）。 */
   const handleComposerKeyDown = useCallback(
@@ -5461,7 +5629,8 @@ function ChatConversationPanel({
     [loading, panelId, enqueueAndInject],
   );
   /** 兜底续发第一步：GET 队首 → DELETE 原子认领（仅 removed=true 的胜者继续，多端/多路径天然互斥）→
-   *  返回明文文本与 refs（Core 已本机解密 content/metadata）。认领失败/队列空返回 null。 */
+   *  返回明文 content（含图片段，原样重发）、文本与 refs（Core 已本机解密 content/metadata）。
+   *  认领失败/队列空返回 null。 */
   const claimSendQueueHead = useCallback(
     async (cid) => {
       const id = String(cid || panelId || "").trim();
@@ -5477,9 +5646,10 @@ function ChatConversationPanel({
         const del = await coreApi.deleteSendQueueItem({ conversationId: id, itemId: headId });
         if (!del?.removed) return null; // 被别端/别路径抢先认领
         setSendQueue((q) => q.filter((it) => it.id !== headId));
-        const text = _extractQueueText(raw?.content);
+        const content = normalizeQueueContent(raw?.content);
+        const text = extractQueueText(content);
         const refs = Array.isArray(raw?.metadata?.flops_refs) ? raw.metadata.flops_refs : undefined;
-        return { id: headId, text, refs };
+        return { id: headId, content, text, refs };
       } catch {
         return null;
       }
@@ -5505,7 +5675,8 @@ function ChatConversationPanel({
         if (m && m.role === "assistant" && Array.isArray(m.blocks)) {
           for (const b of m.blocks) {
             if (b && b.type === "user_injection") {
-              persisted.add(typeof b.content === "string" ? b.content : "");
+              // 持久化块的 content 也可能是多模态数组 → 同样按抽出的文本比对
+              persisted.add(extractQueueText(b.content));
             }
           }
         }
@@ -5537,10 +5708,13 @@ function ChatConversationPanel({
           alive &&
           String(panelId || "").trim() === cid &&
           head &&
-          (head.text || (Array.isArray(head.refs) && head.refs.length > 0))
+          (head.text ||
+            (Array.isArray(head.content) && head.content.length > 0) ||
+            (Array.isArray(head.refs) && head.refs.length > 0))
         ) {
           // 用 override 起新 run 发出（不读 composer、不清用户新输入）
           await handleSendMessageRef.current?.(undefined, {
+            overrideContent: head.content,
             overrideText: head.text || "",
             overrideRefs: head.refs,
           });
@@ -6704,7 +6878,13 @@ function ChatConversationPanel({
                         key={it.id}
                         className={`send-queue-item${it.pending ? " send-queue-item--pending" : ""}`}
                       >
-                        <span className="send-queue-text">{it.text || "（空）"}</span>
+                        <div className="send-queue-body">
+                          {/* 纯引用/纯附件的条目（正文为空）不占一行「（空）」，直接只出 chip 行 */}
+                          {it.text || ((it.refs?.length || 0) + (it.attachments?.length || 0) === 0) ? (
+                            <span className="send-queue-text">{it.text || "（空）"}</span>
+                          ) : null}
+                          <SendQueueItemMeta refs={it.refs} attachments={it.attachments} />
+                        </div>
                         <div className="send-queue-actions">
                           <button
                             type="button"

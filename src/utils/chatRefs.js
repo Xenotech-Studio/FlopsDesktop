@@ -31,3 +31,28 @@ export function formatMentionLineRange(lineStart, lineEnd) {
   if (a != null && b != null && a !== b) return `(${a}-${b})`;
   return `(${a ?? b})`;
 }
+
+/**
+ * 一条 flops_refs 记录 → chip 展示字段。历史气泡里的 inline pill（UserMessageContent）与
+ * 待发队列条目里的紧凑 chip 共用，保证两处图标/标签/副标口径一致。
+ *
+ * label 优先取 mention_text 去掉 @（已含截短标题 + 行号），fallback 到完整 title。
+ */
+export function describeRefChip(refData) {
+  const kind = String(refData?.kind || "");
+  const fullTitle = String(refData?.title || "(未命名)");
+  const mentionText = String(refData?.mention_text || "");
+  const label = (mentionText.replace(/^@/, "") || fullTitle).trim() || fullTitle;
+  const charCount = typeof refData?.char_count === "number" ? refData.char_count : 0;
+  const isPointer = !(typeof refData?.content_md === "string" && refData.content_md.length > 0);
+  const subtitle = isPointer ? "按需阅读" : `${charCount.toLocaleString()} 字`;
+  const icon =
+    kind === "local_dir"
+      ? "📂"
+      : kind.startsWith("local_file")
+        ? "📁"
+        : kind === "url_full"
+          ? "🔗"
+          : "📄";
+  return { kind, fullTitle, mentionText, label, subtitle, isPointer, icon };
+}
