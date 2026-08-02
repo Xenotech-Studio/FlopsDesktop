@@ -1,12 +1,18 @@
 [
   {
-    "version": "0.1.25",
+    "version": "0.1.26",
     "date": "2026-08-02",
     "changes": [
       "Windows 端 Cocoder 支持交互式终端（ConPTY via conhost --headless）",
-      "Windows Cocoder Git 面板加载速度大幅提升（~20s → ~2s，Start-Process 改 ProcessStartInfo）",
+      "Windows Cocoder Git 面板加载速度大幅提升（~20s → ~2s）",
       "Cocoder batch read_files：合并 N 次文件读取为单次 HTTP 请求",
-      "Executor 能力列表收敛为统一基类，修复 Windows/Mac 均正确上报所有能力",
+      "Executor 能力列表收敛为统一基类，Windows/Mac 均正确上报所有能力"
+    ]
+  },
+  {
+    "version": "0.1.25",
+    "date": "2026-08-02",
+    "changes": [
       "终端回看：local_terminal_read / local_terminal_list，支持按内容锚点或末尾取 scrollback",
       "flops_refs 支持终端选区引用，可追溯上下文"
     ]

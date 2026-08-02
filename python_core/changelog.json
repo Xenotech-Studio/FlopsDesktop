@@ -1,5 +1,43 @@
 [
   {
+    "version": "0.2.17",
+    "date": "2026-08-02",
+    "changes": [
+      "Windows 端交互式终端支持（ConPTY via conhost --headless）",
+      "Executor 能力列表收敛为统一基类，Windows/Mac 均正确上报所有能力",
+      "executor.terminal 能力全平台可用（此前仅 POSIX 声明）"
+    ]
+  },
+  {
+    "version": "0.2.16",
+    "date": "2026-08-02",
+    "changes": [
+      "flops_refs 新增 5 种引用类型 + 终端选区锚点引用",
+      "终端回看：local_terminal_read / local_terminal_list"
+    ]
+  },
+  {
+    "version": "0.2.15",
+    "date": "2026-08-02",
+    "changes": [
+      "搜索排除规则升级为 gitignore 子集语法，引擎与调用方共用统一配置"
+    ]
+  },
+  {
+    "version": "0.2.14",
+    "date": "2026-08-01",
+    "changes": [
+      "全局搜索排除目录从引擎硬编码改为调用者动态配置"
+    ]
+  },
+  {
+    "version": "0.2.13",
+    "date": "2026-08-01",
+    "changes": [
+      "Cocoder 全局搜索取消传播机制 + UI 打磨"
+    ]
+  },
+  {
     "version": "0.2.12",
     "date": "2026-07-28",
     "changes": [
