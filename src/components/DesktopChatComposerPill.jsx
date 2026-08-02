@@ -235,7 +235,8 @@ export default function DesktopChatComposerPill({
       }
       return;
     }
-    // 发送即结束本地听写：cancel 立即变灰，不等等待火山引擎最后一帧识别。已识别的灰字已留在 composer 里不变。
+    // 发送即结束本地听写：立即变灰，不等火山引擎最后一帧识别；已识别的灰字在此同步转正成正文，
+    // 下面 requestSubmit 读 composer 时才带得上（store 内是同步的 Slate 写入，无需等 React 刷新）。
     if (dictationState === "recording") stopLocalDictation(false);
     if (loading) {
       if (isEmpty) return;

@@ -124,6 +124,29 @@ export function LocalDictationProvider({ session, children }) {
     }
   }, []);
 
+  // 立即拆除会话（不等服务端最后一帧）。keepText=true：把在途灰字（session.lastText，即最近
+  // 一帧 onResult 的文本）就地转正留在 composer 里；false：丢弃灰字。
+  const teardownLocalDictation = useCallback(
+    (keepText) => {
+      const s = sessionInstanceRef.current;
+      if (!s) return;
+      // 先读再 cancel：cancel 会拆掉会话，lastText 之后不再更新。
+      const interim = keepText ? String(s.lastText || "") : "";
+      s.cancel();
+      sessionInstanceRef.current = null;
+      if (keepText) {
+        // 与 onDone 同构：切过对话则先换绑（旧窗灰字丢弃、新窗开锚点）再转正。
+        bindActiveComposer()?.dictationCommit(interim);
+      } else {
+        getActiveComposer()?.dictationCancel();
+      }
+      boundComposerRef.current = null;
+      setDictationSpeaking(false);
+      setDictation("idle");
+    },
+    [getActiveComposer, bindActiveComposer, setDictation],
+  );
+
   const stopLocalDictation = useCallback(
     (commit) => {
       const s = sessionInstanceRef.current;
@@ -134,19 +157,19 @@ export function LocalDictationProvider({ session, children }) {
         s.stop();
         setDictation("finalizing");
       } else {
-        // 放弃：丢弃在途灰字、立即拆除。
-        s.cancel();
-        sessionInstanceRef.current = null;
-        getActiveComposer()?.dictationCancel();
-        boundComposerRef.current = null;
-        setDictationSpeaking(false);
-        setDictation("idle");
+        // 发送路径：不等火山引擎最后一帧（mic 立即变灰），但已识别的灰字必须先转正成正文，
+        // 否则随后的 requestSubmit 读 composer 时语音内容已被 dictationCancel 抹掉。
+        teardownLocalDictation(true);
       }
     },
-    [getActiveComposer, setDictation],
+    [teardownLocalDictation, setDictation],
   );
 
-  const cancelLocalDictation = useCallback(() => stopLocalDictation(false), [stopLocalDictation]);
+  // 真·放弃：在途灰字一并丢弃（当前无调用方，保留给「取消听写」类入口）。
+  const cancelLocalDictation = useCallback(
+    () => teardownLocalDictation(false),
+    [teardownLocalDictation],
+  );
 
   // 建会话：continuous=false 为「按一下说一段」（原行为），=true 为锁定连续（mic 常驻、VAD 分段）。
   // onResult/onSegment*/onDone/onError 全走当前活跃 composer 的灰字锚点，切对话由 bindActiveComposer 换绑。
