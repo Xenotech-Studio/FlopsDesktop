@@ -243,7 +243,31 @@ class ConPTY:
 
         hpc = _HPCON()
         size = _COORD(max(1, int(cols)), max(1, int(rows)))
-        hr = _k32.CreatePseudoConsole(size, in_read, out_write, 0, ctypes.byref(hpc))
+
+        # 把父进程的 stdout/stderr 临时指向 NUL，防止内部 conhost 继承到 Electron 的管道句柄
+        # 从而导致 shell 输出泄露到父进程 stdout 而非伪终端管道。
+        # 这是 ConPTY 在无控制台 / 管道 stdio 进程中的已知兼容性问题。
+        nul_handle = _k32.CreateFileW(
+            "NUL",
+            0x40000000,  # GENERIC_WRITE
+            0x00000001 | 0x00000002,  # FILE_SHARE_READ | FILE_SHARE_WRITE
+            None,
+            3,  # OPEN_EXISTING
+            0,
+            None,
+        )
+        saved_stdout = _k32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        saved_stderr = _k32.GetStdHandle(-12)  # STD_ERROR_HANDLE
+        _k32.SetStdHandle(-11, nul_handle)
+        _k32.SetStdHandle(-12, nul_handle)
+
+        try:
+            hr = _k32.CreatePseudoConsole(size, in_read, out_write, 0, ctypes.byref(hpc))
+        finally:
+            _k32.SetStdHandle(-11, saved_stdout)
+            _k32.SetStdHandle(-12, saved_stderr)
+            _k32.CloseHandle(nul_handle)
+
         # ConPTY 已 dup 了 pty 侧句柄，父进程留着的这两个原始句柄可以（也应该）关掉。
         _k32.CloseHandle(in_read)
         _k32.CloseHandle(out_write)
