@@ -26,7 +26,7 @@
  * 路径含非 ASCII，而执行端管道解码不一定是 UTF-8，故 base64 成纯 ASCII 再回传。
  */
 
-import { cocoderExecCommand, cocoderReadFile } from "../cocoderFs.js";
+import { cocoderExecCommand, cocoderReadFilesBatch } from "../cocoderFs.js";
 
 /** PowerShell 单引号字面量：内部无任何展开（$ ` \ 全字面），内嵌 ' → ''。 */
 export function psq(s) {
@@ -189,19 +189,23 @@ export async function runGitBatchPs({ session, deviceId, repoPath, cmds, signal 
     throw new Error("执行端未返回命令退出码（GUCODE 缺失）——PowerShell 异常或临时目录不可写");
   }
 
-  const results = await Promise.all(
-    list.map(async (_c, i) => {
-      const code = codes.has(i) ? codes.get(i) : -1;
-      try {
-        const r = await cocoderReadFile({ session, deviceId, path: `${dir}\\${i}.out`, signal });
-        let out = r.content || "";
-        if (r.truncated) out += "\n\n（输出过大，中段已被执行端省略）";
-        return { out, code, truncated: Boolean(r.truncated) };
-      } catch {
-        return { out: "", code, truncated: false };
-      }
-    }),
-  );
+  // 一次批量读回各输出文件（服务端并发跑 local_read_file），把 N 次 read_file 往返折成 1 次。
+  // 文件缺失（前置失败没执行到）由服务端按单文件 error 降级为空输出，与旧逐文件兜底同口径。
+  let reads;
+  try {
+    reads = await cocoderReadFilesBatch(session, deviceId, list.map((_c, i) => `${dir}\\${i}.out`), undefined, {
+      signal,
+    });
+  } catch {
+    reads = list.map(() => ({ content: "", truncated: false }));
+  }
+  const results = list.map((_c, i) => {
+    const code = codes.has(i) ? codes.get(i) : -1;
+    const r = reads[i] || { content: "", truncated: false };
+    let out = r.content || "";
+    if (r.truncated) out += "\n\n（输出过大，中段已被执行端省略）";
+    return { out, code, truncated: Boolean(r.truncated) };
+  });
 
   // 清理临时目录：fire-and-forget（失败无害；目录名是本模块生成的固定前缀+nonce）。
   cocoderExecCommand({

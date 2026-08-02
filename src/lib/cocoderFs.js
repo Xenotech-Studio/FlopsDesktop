@@ -3,12 +3,13 @@
  * ≈ 网络 RTT + 磁盘），在指定执行端（device_id）上按需 list/read/write/stat/exec。
  *
  * 后端契约（server.py）：
- *   POST {server_base_url}/api/cocoder/{list_dirs|read_file|write_file|stat_file|exec_command}
+ *   POST {server_base_url}/api/cocoder/{list_dirs|read_file|read_files|write_file|stat_file|exec_command}
  *   body: { device_id, ... }（各端点字段见调用处）
  *   header: Authorization: Bearer <access_token>
  *   返回：{ ok:true, ...工具结果字段 } | { ok:false, error }（auth/执行端离线等前置失败为非 2xx + detail）
  *   list_dirs → { ok, results: { [path]: { ok, base_path, entries:[{ path(相对 base_path), type, depth }] } | { ok:false, error } } }
  *   read_file → { ok, content, truncated?, total_bytes?, total_lines? }
+ *   read_files → { ok, results:[{ path, content, truncated, error? }] }（顺序对齐入参 paths）
  *   GET {server_base_url}/api/local_executor/devices → { devices:[{ device_id, device_name, online }] }
  */
 
@@ -190,6 +191,38 @@ export async function cocoderReadFile({ session, deviceId, path, offset, limit, 
     totalBytes: Number.isFinite(data.total_bytes) ? data.total_bytes : null,
     totalLines: Number.isFinite(data.total_lines) ? data.total_lines : null,
   };
+}
+
+/**
+ * 批量读文件：一次 POST /api/cocoder/read_files 把多个文件读回来（服务端并发跑 local_read_file），
+ * 供 gitBatch/gitBatchPs 一批 git 命令执行完后一把读回全部输出文件，避开逐文件发 read_file 的 N 次往返。
+ * 返回按入参 paths 顺序对齐的数组 { content, truncated }[]；单文件失败该项降级为 { content:"", truncated:false }
+ * （与旧逐文件 try/catch 兜底同口径——缺失/读失败按空输出继续，不让一个坏文件拖垮整批）。
+ * 批量请求整体失败（网络/HTTP 错）时抛错，交调用方兜底。
+ * @param {object} session
+ * @param {string} deviceId
+ * @param {string[]} paths
+ * @param {number} [maxBytes] 整文件读取上限（默认服务端 200000）
+ * @param {object} [opts] { signal }
+ * @returns {Promise<Array<{ content: string, truncated: boolean }>>}
+ */
+export async function cocoderReadFilesBatch(session, deviceId, paths, maxBytes, { signal } = {}) {
+  const list = Array.isArray(paths) ? paths.map((p) => String(p || "")) : [];
+  if (!list.length) return [];
+
+  const body = { device_id: deviceId, paths: list };
+  if (Number.isFinite(maxBytes)) body.max_bytes = maxBytes;
+  const data = await callCocoderApi(session, "read_files", body, { signal });
+  if (!data || data.ok === false || !Array.isArray(data.results)) {
+    throw new Error((data && data.error) || "read failed");
+  }
+
+  // 按 index 对齐（服务端保序返回）：单文件带 error 的项降级为空输出，与旧逐文件兜底一致。
+  return list.map((_p, i) => {
+    const r = data.results[i];
+    if (!r || r.error) return { content: "", truncated: false };
+    return { content: typeof r.content === "string" ? r.content : "", truncated: Boolean(r.truncated) };
+  });
 }
 
 /* ───────────────────────── 移动文件（拖拽） ───────────────────────── */

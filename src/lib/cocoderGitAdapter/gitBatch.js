@@ -14,7 +14,7 @@
  * 由调用方（provider）按路径形态二选一。
  */
 
-import { cocoderExecCommand, cocoderReadFile } from "../cocoderFs.js";
+import { cocoderExecCommand, cocoderReadFilesBatch } from "../cocoderFs.js";
 
 /** git log 等结构化输出的字段分隔符：ASCII 0x1F（unit separator）。
  *  不用 %x00：NUL 经 PTY/JSON/文本读取链路易被吞或替换，0x1F 全链路安全且不会出现在提交信息里。 */
@@ -76,20 +76,23 @@ export async function runGitBatch({ session, deviceId, repoPath, cmds, signal })
     throw new Error("执行端未返回命令退出码（GUCODE 缺失）——执行端 shell 异常或临时目录不可写");
   }
 
-  // 并行读回各输出文件；文件缺失（前置失败没执行到）按空输出兜底。
-  const results = await Promise.all(
-    list.map(async (_c, i) => {
-      const code = codes.has(i) ? codes.get(i) : -1;
-      try {
-        const r = await cocoderReadFile({ session, deviceId, path: `${dir}/${i}.out`, signal });
-        let out = r.content || "";
-        if (r.truncated) out += "\n\n（输出过大，中段已被执行端省略）";
-        return { out, code, truncated: Boolean(r.truncated) };
-      } catch {
-        return { out: "", code, truncated: false };
-      }
-    }),
-  );
+  // 一次批量读回各输出文件（服务端并发跑 local_read_file），把 N 次 read_file 往返折成 1 次。
+  // 文件缺失（前置失败没执行到）由服务端按单文件 error 降级为空输出，与旧逐文件兜底同口径。
+  let reads;
+  try {
+    reads = await cocoderReadFilesBatch(session, deviceId, list.map((_c, i) => `${dir}/${i}.out`), undefined, {
+      signal,
+    });
+  } catch {
+    reads = list.map(() => ({ content: "", truncated: false }));
+  }
+  const results = list.map((_c, i) => {
+    const code = codes.has(i) ? codes.get(i) : -1;
+    const r = reads[i] || { content: "", truncated: false };
+    let out = r.content || "";
+    if (r.truncated) out += "\n\n（输出过大，中段已被执行端省略）";
+    return { out, code, truncated: Boolean(r.truncated) };
+  });
 
   // 清理临时目录：fire-and-forget（失败无害；目录名是本模块生成的固定前缀+nonce）。
   cocoderExecCommand({ session, deviceId, command: `rm -rf ${shq(dir)}` }).catch(() => {});
