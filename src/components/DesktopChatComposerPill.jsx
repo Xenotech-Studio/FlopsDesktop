@@ -837,8 +837,8 @@ export default function DesktopChatComposerPill({
           ) : null}
         </div>
         <button
-          type={isStopMode ? "button" : "submit"}
-          onClick={isStopMode ? onStop : undefined}
+          type="button"
+          onClick={isStopMode ? onStop : handleComposerSend}
           disabled={isStopMode ? false : loading ? isEmpty : !canSend}
           className={`send-button${isStopMode ? " is-stop" : ""}`}
           aria-label={isStopMode ? "Stop" : "Send"}
