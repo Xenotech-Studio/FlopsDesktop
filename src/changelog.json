@@ -1,6 +1,15 @@
 [
   {
     "version": "0.2.0",
+    "date": "2026-08-02",
+    "changes": [
+      "Windows 端 Cocoder 支持交互式终端",
+      "Windows Git 面板加载速度大幅提升（~20s → ~2s）",
+      "Cocoder 侧边栏样式优化：设备名 subtle 色、去斜杠换间距"
+    ]
+  },
+  {
+    "version": "0.2.0",
     "date": "2026-07-07",
     "changes": [
       "消息右键\"显示消息详情\"：查看该条用的模型、本次 token 消耗与 cache 命中率等调用明细",
