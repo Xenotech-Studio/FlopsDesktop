@@ -235,8 +235,8 @@ export default function DesktopChatComposerPill({
       }
       return;
     }
-    // 发送即结束本地听写并定稿（对齐移动端）：录音中先 stop(commit) 把在途灰字转正，随后照常提交。
-    if (dictationState === "recording") stopLocalDictation(true);
+    // 发送即结束本地听写：cancel 立即变灰，不等等待火山引擎最后一帧识别。已识别的灰字已留在 composer 里不变。
+    if (dictationState === "recording") stopLocalDictation(false);
     if (loading) {
       if (isEmpty) return;
       formRef.current?.requestSubmit();
