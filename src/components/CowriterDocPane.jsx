@@ -1273,6 +1273,7 @@ function CowriterConnectedDocSession({
               viewerUserId={collabUser?.id ? String(collabUser.id) : null}
               onPickSelectionAsChatRef={onPickSelectionAsChatRef}
               onReady={editorSkeleton.onEditorReady}
+              outline={{ enabled: true }}
             />
           </div>
           {editorSkeleton.mounted ? (

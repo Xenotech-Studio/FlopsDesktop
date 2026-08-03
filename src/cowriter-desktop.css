@@ -1714,6 +1714,13 @@ html[data-theme="dark"] .cowriter-doc-pane-kebab:hover {
       var(--cowriter-rich-editor-content-inset-top, 64px) - var(--cowriter-rich-editor-top-gap, 12px)
     )
     38px 48px 54px;
+  /* 浮动标题大纲（core FloatingOutline）：sticky 钉住点让开顶部渐变 + 标题基线 */
+  --flowdoc-outline-top: 96px;
+  /* 让大纲落进本容器 54px 左 padding 这条 gutter（.editor-wrapper 之外的宿主外壳区）：
+     负偏移 48px 进边距、留 6px；静息宽 48px 只占边距不压正文；hover 展开到 240px 向右盖住正文左缘。 */
+  --flowdoc-outline-offset: 48px;
+  --flowdoc-outline-rest-width: 48px;
+  --flowdoc-outline-width: 240px;
 }
 
 /* 文档区滚动条：轨道无背景，仅滑块（与 .chat-area-scroll 一致） */
