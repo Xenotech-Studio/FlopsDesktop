@@ -26,7 +26,7 @@
  * 路径含非 ASCII，而执行端管道解码不一定是 UTF-8，故 base64 成纯 ASCII 再回传。
  */
 
-import { cocoderExecCommand, cocoderReadFilesBatch } from "../cocoderFs.js";
+import { cocoderExecCommand, cocoderReadFilesBatch, timingLog, timingNow, cocoderTimingOn } from "../cocoderFs.js";
 
 /** PowerShell 单引号字面量：内部无任何展开（$ ` \ 全字面），内嵌 ' → ''。 */
 export function psq(s) {
@@ -115,6 +115,51 @@ const PRELUDE = [
   "    $script:GuCode = 127",
   "  }",
   "}",
+  // ── 并发版：无数据依赖的普通命令一次性全 Start（git.exe 本就是各自独立进程，串行只是
+  //    GuRun 逐条阻塞在 CopyTo/WaitForExit），再在 GuDrain 处一道 barrier 收口。相比串行
+  //    在多命令批上省下 sum→max 的墙钟（实测 XENO-PC 19 条批 ~3.1s→~1.9s）。用原生
+  //    [Diagnostics.Process] 并发，而非 Start-Job（每 job 起一个完整 PowerShell runspace，
+  //    开销吃光并发收益，实测与串行持平）。stdout/stderr 都走 CopyToAsync：多进程各自的
+  //    异步拷贝真并行，且 stdout 也不再阻塞，避免与后续 Start 互等。
+  "$GuJobs = New-Object System.Collections.ArrayList",
+  "function GuStart([int]$idx, [string]$argLine, [string]$outPath) {",
+  "  try {",
+  "    $psi = New-Object System.Diagnostics.ProcessStartInfo",
+  "    $psi.FileName = 'git'",
+  "    $psi.Arguments = $argLine",
+  "    $psi.UseShellExecute = $false",
+  "    $psi.CreateNoWindow = $true",
+  "    $psi.RedirectStandardOutput = $true",
+  "    $psi.RedirectStandardError = $true",
+  "    $proc = [System.Diagnostics.Process]::Start($psi)",
+  "    $fs = [System.IO.File]::Create($outPath)",
+  "    $errBuf = New-Object System.IO.MemoryStream",
+  "    $outTask = $proc.StandardOutput.BaseStream.CopyToAsync($fs)",
+  "    $errTask = $proc.StandardError.BaseStream.CopyToAsync($errBuf)",
+  "    $null = $GuJobs.Add([pscustomobject]@{ idx = $idx; proc = $proc; fs = $fs; errBuf = $errBuf; outTask = $outTask; errTask = $errTask; code = $null })",
+  "  } catch {",
+  "    [System.IO.File]::WriteAllText($outPath, [string]$_.Exception.Message, $GuUtf8)",
+  "    $null = $GuJobs.Add([pscustomobject]@{ idx = $idx; proc = $null; fs = $null; errBuf = $null; outTask = $null; errTask = $null; code = 127 })",
+  "  }",
+  "}",
+  // barrier：按启动序 drain 每个在飞进程（stdout 已异步落盘，这里只等两条 Task 完再把 stderr
+  // 续到文件尾），逐个发 GUCODE:idx:code。Dispose 保证文件已刷盘关闭，其后的依赖命令
+  //（ancestry/showFirstFile）才能安全读这些 .out。
+  "function GuDrain() {",
+  "  foreach ($j in $GuJobs) {",
+  "    if ($null -eq $j.proc) { Write-Output ('GUCODE:' + $j.idx + ':' + $j.code); continue }",
+  "    try {",
+  "      $null = $j.outTask.GetAwaiter().GetResult()",
+  "      $null = $j.errTask.GetAwaiter().GetResult()",
+  "      $j.errBuf.Position = 0",
+  "      $j.errBuf.CopyTo($j.fs)",
+  "    } finally { $j.fs.Dispose() }",
+  "    $j.proc.WaitForExit()",
+  "    $c = if ($null -eq $j.proc.ExitCode) { 0 } else { [int]$j.proc.ExitCode }",
+  "    Write-Output ('GUCODE:' + $j.idx + ':' + $c)",
+  "  }",
+  "  $GuJobs.Clear()",
+  "}",
 ];
 
 /** { ancestry: { logIdx } } 的 PowerShell 实现：见 gitBatch.js 同名命令的语义说明。 */
@@ -131,9 +176,29 @@ function ancestryLines(repoPath, logIdx, i) {
   ];
 }
 
+/** { showFirstFile: { sha, filesIdx } } 的 PowerShell 实现：读第 filesIdx 条命令输出（diff-tree 文件列表）
+ *  的首行文件名，对它跑 `git show --format= <sha> -- <file>`，输出写 <i>.out——把「取文件列表」与
+ *  「首个文件 diff」两趟 exec 折成一趟（Windows 每趟冷启 PowerShell ~2s）。文件名在执行端运行时才知道，
+ *  故整条命令行在 PS 里现拼：静态前缀由 JS 的 winCmdLine 备好，末尾按 CommandLineToArgvW 规则拼上文件名
+ *  （文件名内的 " 转义为 \"；diff-tree 输出用 / 分隔、无反斜杠，够用）。
+ *  空文件列表（合并提交等 diff-tree 无输出）→ 写空输出、码 0，与「无首文件可 diff」一致。 */
+function showFirstFileLines(repoPath, sha, filesIdx, i) {
+  const prefix = winCmdLine(["-C", String(repoPath), "show", "--format=", String(sha), "--"]);
+  return [
+    "$GuFirst = ''",
+    `if (Test-Path -LiteralPath "$GUD\\${filesIdx}.out") { foreach ($ln in [System.IO.File]::ReadLines("$GUD\\${filesIdx}.out")) { $t = $ln.Trim(); if ($t) { $GuFirst = $t; break } } }`,
+    "if ($GuFirst) {",
+    `  GuRun (${psq(prefix)} + ' "' + ($GuFirst -replace '"', '\\"') + '"') "$GUD\\${i}.out"`,
+    "} else {",
+    `  [System.IO.File]::WriteAllText("$GUD\\${i}.out", '', $GuUtf8)`,
+    "  $GuCode = 0",
+    "}",
+  ];
+}
+
 /**
  * 跑一批 git 命令（Windows 执行端）。cmds 每项与 gitBatch.runGitBatch 完全一致：
- *   { args, cwd? } / { ancestry: { logIdx } }。
+ *   { args, cwd? } / { ancestry: { logIdx } } / { showFirstFile: { sha, filesIdx } }。
  * @param {object} p { session, deviceId, repoPath, cmds, signal }
  * @returns {Promise<Array<{ out: string, code: number, truncated: boolean }>>}
  */
@@ -150,12 +215,24 @@ export async function runGitBatchPs({ session, deviceId, repoPath, cmds, signal 
     "$GuDirTag = 'GUDIR:' + [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($GUD))",
     "Write-Output $GuDirTag",
   ];
+  // 两相：普通命令（{args}，无数据依赖）全部并发 Start → GuDrain barrier；依赖命令
+  //（ancestry 读 logIdx.out、showFirstFile 读 filesIdx.out）在 barrier 之后串行跑——那时它们
+  // 依赖的普通命令 .out 已写盘关闭。依赖恒指向更早的普通命令（commitsCmds 的 ancestry→log、
+  // showFirstFile→diff-tree），不存在「依赖另一条依赖命令」，故两相划分对所有调用点安全；
+  // 且因普通命令一律先跑，即便依赖目标在列表里靠后也已就绪，比串行更稳。
+  list.forEach((c, i) => {
+    if (c.ancestry || c.showFirstFile) return;
+    const argv = ["-C", String(c.cwd || repoPath), ...(c.args || []).map(String)];
+    lines.push(`GuStart ${i} ${psq(winCmdLine(argv))} "$GUD\\${i}.out"`);
+  });
+  lines.push("GuDrain"); // barrier：等齐全部普通命令，逐条发 GUCODE
   list.forEach((c, i) => {
     if (c.ancestry) {
       lines.push(...ancestryLines(repoPath, Number(c.ancestry.logIdx) || 0, i));
+    } else if (c.showFirstFile) {
+      lines.push(...showFirstFileLines(repoPath, String(c.showFirstFile.sha || ""), Number(c.showFirstFile.filesIdx) || 0, i));
     } else {
-      const argv = ["-C", String(c.cwd || repoPath), ...(c.args || []).map(String)];
-      lines.push(`GuRun ${psq(winCmdLine(argv))} "$GUD\\${i}.out"`);
+      return; // 普通命令已在上面并发跑完
     }
     lines.push(`Write-Output ('GUCODE:${i}:' + $GuCode)`);
   });
@@ -163,7 +240,12 @@ export async function runGitBatchPs({ session, deviceId, repoPath, cmds, signal 
   lines.push("Write-Output $GuDirTag");
   const script = lines.join("\n");
 
+  const _tAll = cocoderTimingOn() ? timingNow() : 0;
+  const _tExec = _tAll;
   const resp = await cocoderExecCommand({ session, deviceId, command: script, signal });
+  timingLog(
+    `runGitBatchPs exec-phase=${(timingNow() - _tExec).toFixed(0)}ms nCmds=${list.length} scriptBytes=${script.length}`,
+  );
   if (resp.ok === false) throw new Error(resp.error || "git exec failed");
 
   let dir = "";
@@ -192,6 +274,7 @@ export async function runGitBatchPs({ session, deviceId, repoPath, cmds, signal 
   // 一次批量读回各输出文件（服务端并发跑 local_read_file），把 N 次 read_file 往返折成 1 次。
   // 文件缺失（前置失败没执行到）由服务端按单文件 error 降级为空输出，与旧逐文件兜底同口径。
   let reads;
+  const _tRead = cocoderTimingOn() ? timingNow() : 0;
   try {
     reads = await cocoderReadFilesBatch(session, deviceId, list.map((_c, i) => `${dir}\\${i}.out`), undefined, {
       signal,
@@ -199,6 +282,7 @@ export async function runGitBatchPs({ session, deviceId, repoPath, cmds, signal 
   } catch {
     reads = list.map(() => ({ content: "", truncated: false }));
   }
+  timingLog(`runGitBatchPs read-phase=${(timingNow() - _tRead).toFixed(0)}ms nFiles=${list.length} total=${(timingNow() - _tAll).toFixed(0)}ms`);
   const results = list.map((_c, i) => {
     const code = codes.has(i) ? codes.get(i) : -1;
     const r = reads[i] || { content: "", truncated: false };

@@ -14,7 +14,7 @@
  * 两者协议与返回形状一致，本文件只组装 { args, cwd } / { ancestry } 这类与 shell 无关的命令。
  */
 
-import { cocoderReadFile, pathBasename } from "../cocoderFs.js";
+import { cocoderReadFile, pathBasename, timingLog, timingNow, cocoderTimingOn } from "../cocoderFs.js";
 import { emitHostEvent } from "../../git-util-ui-core/hostEvents.js";
 import { runGitBatch, isWindowsPath } from "./gitBatch.js";
 import { runGitBatchPs } from "./gitBatchPs.js";
@@ -418,9 +418,17 @@ export function createCocoderGitProvider(opts) {
 
   /** panelData + localChangesData 一次 batch 拉齐（19 条命令一趟往返）。 */
   async function refreshAll() {
+    const _t0 = cocoderTimingOn() ? timingNow() : 0;
+    const _rootWasCached = Boolean(ctx.root || _rootCache.get(CACHE_KEY));
     const root = await ensureRoot();
+    const _tRoot = cocoderTimingOn() ? timingNow() : 0;
+    timingLog(`gitGraph.refreshAll ensureRoot=${(_tRoot - _t0).toFixed(0)}ms rootCached=${_rootWasCached}`);
     const results = await batch([...panelCmds(root, 0), ...localCmds()]);
     ctx.instantDiff = false; // 理由同 refreshLocal
+    timingLog(
+      `gitGraph.refreshAll TOTAL=${(timingNow() - _t0).toFixed(0)}ms (batch19=${(timingNow() - _tRoot).toFixed(0)}ms) — ` +
+        `exec_command 计数：rev-parse ${_rootWasCached ? 0 : 1} + 19cmd批 1 = ${_rootWasCached ? 1 : 2} 发（另 fire&forget 清理 ${_rootWasCached ? 1 : 2} 发）`,
+    );
     return { panel: buildPanelPayload(results, 0, root), local: buildLocalPayload(results, PANEL_CMD_COUNT) };
   }
 
@@ -708,9 +716,21 @@ export function createCocoderGitProvider(opts) {
 
     getCommitFiles: async (sha) => {
       const s = String(sha || "").trim();
-      const [r] = await batch([{ args: ["diff-tree", "--no-commit-id", "--name-only", "-r", s] }]);
+      // 同一趟 batch 里连着预取首个文件的 diff（showFirstFile 读 diff-tree 输出的首行文件名再 show）：
+      // 点开提交后宿主会自动选中首个文件并拉它的 diff，合批省掉第二趟 exec_command——Windows 上一趟 exec
+      // 冷启 PowerShell ~2s，两趟就是点开提交要等 ~4s 的主因。
+      const [r, rDiff] = await batch([
+        { args: ["diff-tree", "--no-commit-id", "--name-only", "-r", s] },
+        { showFirstFile: { sha: s, filesIdx: 0 } },
+      ]);
       const paths = r.code === 0 ? parseLines(r.out) : [];
-      return { type: "commitFiles", sha: s, paths };
+      // 预取的 diff 内容口径与 getCommitFileDiff 完全一致（成功时去掉前导空白）；仅在干净成功且有文件时给出，
+      // 否则置 null，宿主退回正常的 getCommitFileDiff 逐个拉。
+      let firstFileDiff = null;
+      if (paths.length && rDiff && rDiff.code === 0) {
+        firstFileDiff = { path: paths[0], content: (rDiff.out || "").replace(/^\s+/, "") };
+      }
+      return { type: "commitFiles", sha: s, paths, firstFileDiff };
     },
 
     getCommitFileDiff: async (sha, path) => {

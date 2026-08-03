@@ -40,6 +40,9 @@ function newNonce() {
  *                                   membership 在执行端全量算（rev-list HEAD 可能几十万行，只回传
  *                                   交集），避开 200KB 读取上限。这条是唯一需要 shell 管道能力的命令，
  *                                   故做成结构化命令而非裸 shell 片段——PowerShell 后端才有等价实现。
+ *   { showFirstFile: { sha, filesIdx } } → 取批内第 filesIdx 条命令输出（diff-tree 文件列表）的首行文件名，
+ *                                   对它跑 `git show --format= <sha> -- <file>`，输出写本条 i.out。用于把
+ *                                   getCommitFiles + 首文件 getCommitFileDiff 两趟 exec 合成一趟。
  * 每条命令统一被 `{ ...; } > "$GUD/i.out" 2>&1` 包裹，互不影响、逐条给退出码。
  *
  * @param {object} p { session, deviceId, repoPath, cmds, signal }
@@ -51,12 +54,42 @@ export async function runGitBatch({ session, deviceId, repoPath, cmds, signal })
   if (!list.length) return [];
   const nonce = newNonce();
   const dir = `/tmp/.cocoder-git-${nonce}`;
-  const lines = [`GUD=${shq(dir)}`, `mkdir -p "$GUD" || exit 9`];
+  // set +m：关监视器（job control）模式，抑制交互登录 shell（$SHELL -il）在后台任务启动/结束时
+  // 往流里打的 `[1] 12345` / `[1]+ Done` 通知——否则会混进 exec stdout（GUCODE 解析靠它，虽因
+  // 正则锚定不会误匹配，但保持干净）。zsh 下 set +m == unsetopt monitor，语义一致。
+  const lines = [`GUD=${shq(dir)}`, `mkdir -p "$GUD" || exit 9`, "set +m"];
+
+  // 普通命令体（无数据依赖）：与依赖命令（ancestry/showFirstFile）的 body 构造保持原样。
+  const plainBody = (c) => `git -C ${shq(c.cwd || repoPath)} ${(c.args || []).map(shq).join(" ")}`;
+
+  // 两相：普通命令全部 `&` 后台并发起（git 各自独立进程，串行只是逐条等），再逐个 `wait <pid>`
+  // 收退出码作 barrier；依赖命令（读别条 .out）在 barrier 之后串行跑，那时输入 .out 已写齐。
+  // 重定向 `>"$GUD/i.out" 2>&1` 与串行版逐字节一致，只是调度从顺序变并发，输出形状不变。
   list.forEach((c, i) => {
-    const body = c.ancestry
-      ? `git -C ${shq(repoPath)} rev-list HEAD 2>/dev/null | sort >"$GUD/rl.tmp"; ` +
-        `cut -d "$(printf '\\037')" -f1 "$GUD/${Number(c.ancestry.logIdx) || 0}.out" | sort | comm -12 "$GUD/rl.tmp" -`
-      : `git -C ${shq(c.cwd || repoPath)} ${(c.args || []).map(shq).join(" ")}`;
+    if (c.ancestry || c.showFirstFile) return;
+    lines.push(`{ ${plainBody(c)} ; } >"$GUD/${i}.out" 2>&1 &`);
+    lines.push(`GuP${i}=$!`); // 紧跟 & 抓 PID，供 barrier 处 wait 取该任务退出码
+  });
+  list.forEach((c, i) => {
+    if (c.ancestry || c.showFirstFile) return;
+    lines.push(`wait "$GuP${i}"; printf 'GUCODE:${i}:%s\\n' "$?"`); // barrier：wait <pid> 返回该任务退出码
+  });
+  list.forEach((c, i) => {
+    let body;
+    if (c.ancestry) {
+      body =
+        `git -C ${shq(repoPath)} rev-list HEAD 2>/dev/null | sort >"$GUD/rl.tmp"; ` +
+        `cut -d "$(printf '\\037')" -f1 "$GUD/${Number(c.ancestry.logIdx) || 0}.out" | sort | comm -12 "$GUD/rl.tmp" -`;
+    } else if (c.showFirstFile) {
+      // 读第 filesIdx 条命令输出（diff-tree 文件列表）首行，对它跑 show——与文件列表同一趟 batch，
+      // 省掉点开提交后第二趟 exec_command。空列表（合并提交等）→ if 不进、输出为空，与「无首文件」一致。
+      const fi = Number(c.showFirstFile.filesIdx) || 0;
+      body =
+        `f=$(sed -n '1p' "$GUD/${fi}.out"); ` +
+        `if [ -n "$f" ]; then git -C ${shq(repoPath)} show --format= ${shq(String(c.showFirstFile.sha || ""))} -- "$f"; fi`;
+    } else {
+      return; // 普通命令已在上面并发跑完
+    }
     lines.push(`{ ${body} ; } >"$GUD/${i}.out" 2>&1`);
     lines.push(`printf 'GUCODE:${i}:%s\\n' "$?"`);
   });
