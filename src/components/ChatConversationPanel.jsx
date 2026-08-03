@@ -8,6 +8,7 @@ import {
   FlowDocItemMetaProvider,
   ChatScrollRootContext,
   ConversationAttachmentsContext,
+  ConversationDefaultExecutorContext,
   CocoderRefContext,
   ModelVisionContext,
 } from "../flops-chat-ui";
@@ -595,6 +596,14 @@ function ChatConversationPanel({
     }
     return bestId;
   }, [conversationMentionedDevices]);
+  /** 工具卡执行端徽章的兜底 device_id：调用参数没点名机器时，服务端按 pick_active_device 选
+   *  「会话绑定 > 全场唯一在线」，这里用客户端已知的同序信息近似——会话默认执行端，没有则取本对话
+   *  最近一次工具调用落在的那台（没绑定时说明全场只有那一台，正是服务端会选的）。
+   *  仅用于工具返回前的显示；result.device_id 一到就以它为准（见 ExecutorBadgeIcon）。 */
+  const toolCardDefaultExecutorId = useMemo(
+    () => conversationDefaultDeviceId || recentMentionedDeviceId || "",
+    [conversationDefaultDeviceId, recentMentionedDeviceId],
+  );
   /** Cocoder 添加弹窗自动选中执行端的优先级数组：本机 device_id > 本对话默认执行端 > 最近工具调用执行端。
    *  弹窗内部按此顺序匹配 online 列表首个命中；用户仍可手动改选。 */
   const cocoderPreferredDeviceIds = useMemo(() => {
@@ -6791,6 +6800,7 @@ function ChatConversationPanel({
         className={`chat-area${conversationDeleted ? " chat-area--conversation-deleted" : ""}`}
       >
         <ConversationAttachmentsContext.Provider value={conversationAttachmentsMap}>
+        <ConversationDefaultExecutorContext.Provider value={toolCardDefaultExecutorId}>
         <CocoderRefContext.Provider value={openCocoderRef}>
         <ChatScrollRootContext.Provider value={chatAreaRef}>
         <div
@@ -6862,6 +6872,7 @@ function ChatConversationPanel({
         </div>
         </ChatScrollRootContext.Provider>
         </CocoderRefContext.Provider>
+        </ConversationDefaultExecutorContext.Provider>
         </ConversationAttachmentsContext.Provider>
       </div>
 
