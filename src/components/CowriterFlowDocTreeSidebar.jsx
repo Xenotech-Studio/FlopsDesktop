@@ -1,7 +1,18 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
-import { Check, ChevronRight, FilePlus, Folder, FolderPlus, Pencil, Search, Trash2, X } from "lucide-react";
+import {
+  Check,
+  ChevronRight,
+  FilePlus,
+  Folder,
+  FolderPlus,
+  MoreHorizontal,
+  Pencil,
+  Search,
+  Trash2,
+  X,
+} from "lucide-react";
 import {
   FlowDocTreeFileText,
   FlowDocTreeFileWithChildren,
@@ -132,6 +143,61 @@ function FlowDocTreeDocGlyph({ nodeType, hasKids, branchOpen }) {
   return <FlowDocTreeFileText size={14} />;
 }
 
+/**
+ * 内联重命名输入框（带 IME 合成守卫，与 RenameConversationModal 同款）。
+ * 中文/日文等输入法用 Enter 确认候选词时，那次 Enter 不能被当成「提交重命名」。
+ */
+function FlowDocTreeRenameInput({ value, onChange, onCommit, onCancel }) {
+  // 合成进行中为 true；合成结束时间戳用于吞掉「确认合成的那次 Enter」
+  const composingRef = useRef(false);
+  const compositionEndedAtRef = useRef(0);
+
+  return (
+    <input
+      className="cowriter-flowdoc-tree-edit-input"
+      value={value}
+      autoFocus
+      spellCheck={false}
+      onChange={(e) => onChange(e.target.value)}
+      onFocus={(e) => e.target.select()}
+      onClick={(e) => e.stopPropagation()}
+      onCompositionStart={() => {
+        composingRef.current = true;
+      }}
+      onCompositionEnd={() => {
+        composingRef.current = false;
+        // 记录合成结束时刻。紧随其后（同一次按键）到达的 Enter keydown 视为
+        // 「确认合成」而非「提交重命名」，需吞掉。用时间戳而非布尔位，可自动过期，
+        // 避免合成被点击/空格等非 Enter 方式结束后误吞掉之后一次正常 Enter。
+        compositionEndedAtRef.current =
+          (typeof performance !== "undefined" && performance.now()) || Date.now();
+      }}
+      onKeyDown={(e) => {
+        const native = e.nativeEvent || e;
+        // 合成进行中：isComposing 为 true，或 keyCode 229（IME 占位键）
+        if (composingRef.current || e.isComposing || native.isComposing || native.keyCode === 229) {
+          return;
+        }
+        if (e.key === "Enter") {
+          const now = (typeof performance !== "undefined" && performance.now()) || Date.now();
+          // 合成刚结束（同一次 Enter 既确认了 IME 又冒到这里），吞掉这次提交
+          if (now - compositionEndedAtRef.current < 50) {
+            compositionEndedAtRef.current = 0;
+            e.preventDefault();
+            return;
+          }
+          e.preventDefault();
+          onCommit();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          onCancel();
+        }
+      }}
+      onBlur={() => onCommit()}
+    />
+  );
+}
+
 function FlowDocTreeRows({
   tree,
   parentId,
@@ -215,24 +281,11 @@ function FlowDocTreeRows({
               </span>
               <div className="cowriter-flowdoc-tree-label-with-marker">
                 {isEditingRow ? (
-                  <input
-                    className="cowriter-flowdoc-tree-edit-input"
+                  <FlowDocTreeRenameInput
                     value={rowApi.editingValue}
-                    autoFocus
-                    spellCheck={false}
-                    onChange={(e) => rowApi.setEditingValue(e.target.value)}
-                    onFocus={(e) => e.target.select()}
-                    onClick={(e) => e.stopPropagation()}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        rowApi.commitRename();
-                      } else if (e.key === "Escape") {
-                        e.preventDefault();
-                        rowApi.cancelRename();
-                      }
-                    }}
-                    onBlur={() => rowApi.commitRename()}
+                    onChange={rowApi.setEditingValue}
+                    onCommit={rowApi.commitRename}
+                    onCancel={rowApi.cancelRename}
                   />
                 ) : isOpenableDoc ? (
                   <button
@@ -269,6 +322,24 @@ function FlowDocTreeRows({
                   </span>
                 ) : null}
               </div>
+              {editable && !isEditingRow ? (
+                <button
+                  type="button"
+                  className={`cowriter-flowdoc-tree-row-more${
+                    rowApi.ctxMenuNodeId != null && idEq(rowApi.ctxMenuNodeId, node.id)
+                      ? " cowriter-flowdoc-tree-row-more--menu-open"
+                      : ""
+                  }`}
+                  draggable={false}
+                  aria-label="更多操作"
+                  title="更多操作"
+                  aria-haspopup="menu"
+                  // 与右键同一入口：openRowContextMenu 自行由 currentTarget 上溯到行并按行几何定位
+                  onClick={(e) => rowApi.onRowContextMenu(e, node.id)}
+                >
+                  <MoreHorizontal size={14} strokeWidth={2} aria-hidden />
+                </button>
+              ) : null}
             </div>
             {hasKids && open ? (
               <FlowDocTreeRows
@@ -677,20 +748,56 @@ export default function CowriterFlowDocTreeSidebar({
   );
 
   // ---- 右键菜单 ----
-  const [ctxMenu, setCtxMenu] = useState(null); // { x, y, nodeId: string|null }
+  // 锚点而非最终坐标：{ x, y, flipY, align: 'right'|'left', nodeId }
+  //   行菜单 align='right' —— 菜单右缘对齐行右缘、顶边贴行下缘（不跟指针，右键与「…」按钮同一落点）
+  //   空白处菜单 align='left' —— 经典的「在指针处弹出」
+  // 实际 top/left 由下方 layout effect 依菜单实测尺寸夹回视口内。
+  const [ctxMenu, setCtxMenu] = useState(null);
+  const [ctxMenuPos, setCtxMenuPos] = useState(null); // { top, left } | null（未定位前不可见）
+  const ctxMenuRef = useRef(null);
 
   const openRowContextMenu = useCallback((e, nodeId) => {
     e.preventDefault();
     e.stopPropagation();
-    setCtxMenu({ x: e.clientX, y: e.clientY, nodeId: String(nodeId) });
+    // 右键：currentTarget 即行本身；「…」按钮：沿 DOM 上溯到所属行 → 两者锚点一致
+    const rowEl = e.currentTarget?.closest?.(".cowriter-flowdoc-tree-row") || e.currentTarget || null;
+    const r = rowEl?.getBoundingClientRect?.();
+    setCtxMenu(
+      r
+        ? { x: r.right, y: r.bottom, flipY: r.top, align: "right", nodeId: String(nodeId) }
+        : // 取不到行几何时退回指针处（理论上不会走到）
+          { x: e.clientX || 0, y: e.clientY || 0, flipY: e.clientY || 0, align: "left", nodeId: String(nodeId) },
+    );
   }, []);
 
   const openRootContextMenu = useCallback((e) => {
     // 命中某行的右键由行处理器（stopPropagation）拦下，这里只处理空白区域 → 顶层新建
     if (e.target && e.target.closest && e.target.closest(".cowriter-flowdoc-tree-row")) return;
     e.preventDefault();
-    setCtxMenu({ x: e.clientX, y: e.clientY, nodeId: null });
+    setCtxMenu({ x: e.clientX, y: e.clientY, flipY: e.clientY, align: "left", nodeId: null });
   }, []);
+
+  /** 菜单实测尺寸 → 夹回视口：水平按 align 对齐锚点 x，下方放不下时翻到行/指针上方。
+   *  定位前菜单以 (0,0) + visibility:hidden 渲染，避免贴视口右缘时 shrink-to-fit 量出错误宽度。 */
+  useLayoutEffect(() => {
+    if (!ctxMenu) {
+      setCtxMenuPos(null);
+      return;
+    }
+    const el = ctxMenuRef.current;
+    if (!el) return;
+    const { width, height } = el.getBoundingClientRect();
+    const margin = 8;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const left = Math.max(
+      margin,
+      Math.min(ctxMenu.align === "right" ? ctxMenu.x - width : ctxMenu.x, vw - width - margin),
+    );
+    let top = ctxMenu.y + 2;
+    if (top + height > vh - margin) top = Math.max(margin, ctxMenu.flipY - height - 2);
+    setCtxMenuPos({ top: Math.round(top), left: Math.round(left) });
+  }, [ctxMenu]);
 
   useEscClaim(!!ctxMenu);
   useEffect(() => {
@@ -702,10 +809,13 @@ export default function CowriterFlowDocTreeSidebar({
     window.addEventListener("mousedown", close);
     window.addEventListener("resize", close);
     window.addEventListener("keydown", onKey);
+    // 菜单锚在行上，滚动后就与该行脱节了 → 直接关闭（capture 以捕获树列表内部滚动）
+    window.addEventListener("scroll", close, true);
     return () => {
       window.removeEventListener("mousedown", close);
       window.removeEventListener("resize", close);
       window.removeEventListener("keydown", onKey);
+      window.removeEventListener("scroll", close, true);
     };
   }, [ctxMenu]);
 
@@ -802,6 +912,8 @@ export default function CowriterFlowDocTreeSidebar({
       onRowDragEnd: handleRowDragEnd,
       onRowDrop: handleRowDrop,
       onRowContextMenu: openRowContextMenu,
+      // 菜单打开期间该行的「…」保持可见（否则鼠标移到菜单上后按钮就隐藏了）
+      ctxMenuNodeId: ctxMenu?.nodeId ?? null,
       editingId,
       editingValue,
       setEditingValue,
@@ -817,6 +929,7 @@ export default function CowriterFlowDocTreeSidebar({
       handleRowDragEnd,
       handleRowDrop,
       openRowContextMenu,
+      ctxMenu,
       editingId,
       editingValue,
       commitRename,
@@ -948,8 +1061,13 @@ export default function CowriterFlowDocTreeSidebar({
       {editable && ctxMenu
         ? createPortal(
             <div
+              ref={ctxMenuRef}
               className="cowriter-flowdoc-tree-context-menu"
-              style={{ top: ctxMenu.y, left: ctxMenu.x }}
+              style={{
+                top: ctxMenuPos ? ctxMenuPos.top : 0,
+                left: ctxMenuPos ? ctxMenuPos.left : 0,
+                visibility: ctxMenuPos ? undefined : "hidden",
+              }}
               role="menu"
               onMouseDown={(e) => e.stopPropagation()}
               onContextMenu={(e) => e.preventDefault()}
