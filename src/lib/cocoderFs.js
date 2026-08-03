@@ -513,3 +513,28 @@ export async function cocoderProbeStat({ session, deviceId, signal }) {
     return { ok: true, error: msg };
   }
 }
+
+/* ───────────────────────── 计时辅助（Cocoder git 批量通道的性能日志） ─────────────────────────
+ * gitBatch/provider 会在冷启慢路径埋点计时（rev-parse / 19 条批 / read-phase 等）。默认关闭，
+ * 仅当本地开关 `cocoder.gitTiming` 打开时才走高精度时钟并打印，避免污染 console。 */
+
+/** 计时开关：本地设置 `cocoder.gitTiming` 为 true 时开启（默认关）。读失败一律当关。 */
+export function cocoderTimingOn() {
+  try {
+    return window.localSettings?.get?.("cocoder.gitTiming", false) === true;
+  } catch {
+    return false;
+  }
+}
+
+/** 高精度时钟（performance.now 优先），与 regenerateTimer 一致。计时关时调用方本就不该用其返回值。 */
+export function timingNow() {
+  return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+}
+
+/** 计时日志：仅在 cocoderTimingOn() 为真时打印一行 `[cocoder git timing] …`。 */
+export function timingLog(msg) {
+  if (!cocoderTimingOn()) return;
+  // eslint-disable-next-line no-console
+  console.log(`[cocoder git timing] ${String(msg || "")}`);
+}
