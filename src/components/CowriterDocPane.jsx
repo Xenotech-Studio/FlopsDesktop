@@ -20,6 +20,7 @@ import { SubdocMark } from '../flowdoc-editor-core/flowbase/Icons.jsx';
 import * as Y from 'yjs';
 import RichEditor from '../flowdoc-editor-core/Editor.jsx';
 import EditorSkeleton from '../flowdoc-editor-core/Editor/components/EditorSkeleton.jsx';
+import FloatingOutline from '../flowdoc-editor-core/Editor/components/FloatingOutline.jsx';
 import TranscriptionEditor from '../flowdoc-editor-core/TranscriptionEditor.jsx';
 import PaperEditor from '../flowdoc-editor-core/PaperEditor.jsx';
 import WebPageEditor from '../flowdoc-editor-core/WebPageEditor.jsx';
@@ -404,6 +405,9 @@ function CowriterConnectedDocSession({
   const [subdocTabMenuOpenId, setSubdocTabMenuOpenId] = useState(null);
   const [subdocTabMenuPlacement, setSubdocTabMenuPlacement] = useState(null);
   const subdocTabMenuDropdownRef = useRef(null);
+  /** 浮动标题大纲：滚动容器（.cowriter-rich-editor-wrap）+ 编辑内容（.editor-wrapper）的 ref，用于动态测 gutter */
+  const richScrollWrapRef = useRef(null);
+  const richContentRef = useRef(null);
 
   const authReady = typeof getAuthHeaders === 'function';
   const tokenOk = typeof token === 'string' && token.trim().length > 0;
@@ -1259,12 +1263,18 @@ function CowriterConnectedDocSession({
     } else if (docKind === 'rich') {
       body = (
         <div className="cowriter-doc-pane-body cowriter-doc-pane-body--rich cowriter-doc-session-body">
-          <div className="cowriter-rich-editor-wrap">
+          <div className="cowriter-rich-editor-wrap" ref={richScrollWrapRef}>
+            {/* 浮动标题大纲：挂在滚动容器层级（此 wrap），动态测量 gutter；见 FloatingOutline.jsx */}
+            <FloatingOutline
+              scrollContainerRef={richScrollWrapRef}
+              editorContentRef={richContentRef}
+            />
             <RichEditor
               ydoc={ydoc}
               provider={provider}
               docId={id}
               treeManager={treeManager}
+              contentRef={richContentRef}
               initialDocTitle={richDocTreeTitle != null ? richDocTreeTitle : undefined}
               focusAnchorRequest={richFocusAnchorRequest}
               onFocusAnchorHandled={onFocusAnchorHandled}
@@ -1273,7 +1283,6 @@ function CowriterConnectedDocSession({
               viewerUserId={collabUser?.id ? String(collabUser.id) : null}
               onPickSelectionAsChatRef={onPickSelectionAsChatRef}
               onReady={editorSkeleton.onEditorReady}
-              outline={{ enabled: true }}
             />
           </div>
           {editorSkeleton.mounted ? (
