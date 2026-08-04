@@ -1714,9 +1714,10 @@ html[data-theme="dark"] .cowriter-doc-pane-kebab:hover {
       var(--cowriter-rich-editor-content-inset-top, 64px) - var(--cowriter-rich-editor-top-gap, 12px)
     )
     38px 48px 54px;
-  /* 浮动标题大纲（core FloatingOutline，挂在本 wrap 内）：sticky 钉住点让开顶部渐变 + 标题基线。
-     gutter（本容器左 padding）现由组件动态测量，不再需要 offset / rest-width；仅保留钉住点与 hover 展开宽。 */
-  --flowdoc-outline-top: 96px;
+  /* 浮动标题大纲（core FloatingOutline，挂在本 wrap 内）：sticky 钉住点。取 0 让它先随内容滚动、
+     到达滚动视口顶部（top:0）再钉住——若取值 > 锚点自然位置（本 wrap padding-top ~42px）会开屏即钉、
+     没有滚动跟随段。gutter（本容器左 padding）由组件动态测量，不需 offset / rest-width；仅留 hover 展开宽。 */
+  --flowdoc-outline-top: 0;
   --flowdoc-outline-width: 240px;
 }
 
