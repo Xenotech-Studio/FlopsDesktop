@@ -3,6 +3,7 @@
     "version": "0.2.0",
     "date": "2026-08-02",
     "changes": [
+      "工具调用卡片执行端标识即时显示，不再等执行完毕",
       "Windows 端 Cocoder 支持交互式终端",
       "Windows Git 面板加载速度大幅提升（~20s → ~2s）",
       "Cocoder 侧边栏样式优化：设备名 subtle 色、去斜杠换间距"
