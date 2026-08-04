@@ -419,22 +419,23 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
         loadTasks?.({ background: true });
     }, [loadTasks]);
 
-    /** 空白画布右键「新建任务」：在右键落点（flowPosition 画布坐标）建一个 task。
-     *  逻辑一比一对齐独立站 App.handleAddNode 的建任务路径——先 taskApi.addTask 拿服务端 id，
+    /** 空白画布右键建节点：在右键落点（flowPosition 画布坐标）建一个指定 type 的节点。
+     *  逻辑一比一对齐独立站 App.handleAddNode 的建节点路径——先 taskApi.addTask 拿服务端 id，
      *  再把整条任务 append 进本地 tasks（diff-sync 只对已存在 id 发 update，纯本地新增不会持久化，
-     *  故必须显式 addTask），最后选中新任务打开详情。project 默认负责人这里拿不到（projects 为空），略。 */
-    const handleAddTask = useCallback(
-        async (flowPosition) => {
+     *  故必须显式 addTask），最后选中新节点打开详情。type 支持 task/milestone/chore_area/periodic_group
+     *  （getNewTask 按 type 给默认形态）。project 默认负责人这里拿不到（projects 为空），略。 */
+    const handleAddNode = useCallback(
+        async (type, flowPosition) => {
             const x = flowPosition?.x ?? 0;
             const y = flowPosition?.y ?? 0;
-            const newTaskBody = getNewTask(null, 'task', projectId, { x, y });
+            const newTaskBody = getNewTask(null, type, projectId, { x, y });
             if (userId) newTaskBody.creator = userId;
             const newTaskId = await taskApi.addTask(newTaskBody);
             if (!newTaskId) {
-                console.error('[ProjectGraphPanel] handleAddTask: addTask failed');
+                console.error('[ProjectGraphPanel] handleAddNode: addTask failed');
                 return;
             }
-            const newTask = getNewTask(newTaskId, 'task', projectId, { x, y });
+            const newTask = getNewTask(newTaskId, type, projectId, { x, y });
             if (userId) newTask.creator = userId;
             setTasks((prev) => [...prev, newTask]);
             setSelectedTask(newTask);
@@ -442,11 +443,17 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
         [projectId, userId, setTasks, setSelectedTask],
     );
 
-    /** 空白画布右键菜单额外项（通用 API，透传 FlowChart→ContextMenu）。独立站 FlowTask 空白菜单
-     *  只做建任务（无粘贴/撤销），这里同构只给「新建任务」。onClick 收 flowPosition 落点画布坐标。 */
+    /** 空白画布右键菜单额外项（通用 API，透传 FlowChart→ContextMenu）。与独立站 FlowTask 空白菜单
+     *  对齐——四种建节点（任务/里程碑/Chore 区/周期性任务组）；任务图无撤销/粘贴故不含这些项。
+     *  onClick 收 flowPosition 落点画布坐标。 */
     const paneContextMenuExtras = useMemo(
-        () => [{ key: 'add_task', label: '新建任务', onClick: (flowPosition) => handleAddTask(flowPosition) }],
-        [handleAddTask],
+        () => [
+            { key: 'add_task', label: '新建任务', onClick: (fp) => handleAddNode('task', fp) },
+            { key: 'add_milestone', label: '新建里程碑', onClick: (fp) => handleAddNode('milestone', fp) },
+            { key: 'add_chore_area', label: '新建 Chore 区', onClick: (fp) => handleAddNode('chore_area', fp) },
+            { key: 'add_periodic_group', label: '新建周期性任务组', onClick: (fp) => handleAddNode('periodic_group', fp) },
+        ],
+        [handleAddNode],
     );
 
     // 底部面板布局：coplanner 区域长宽比不足时由宿主传 layout='bottom'。
