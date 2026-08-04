@@ -393,6 +393,16 @@ function readConvDefaultDeviceId(conv) {
   return "";
 }
 
+/** 会话 payload 里没有名字表时统一复用这一份常量，避免每次 hydrate 都换新对象引用触发下游重算。 */
+const EMPTY_EXECUTOR_DEVICE_NAMES = Object.freeze({});
+
+/** 会话涉及的执行端 device_id → 设备名（server GET 会话时现算下发，见 _augment_conversation_executor_names）。
+ *  老服务端不带该字段 → 空表，徽章退回显示 device_id。 */
+function readConvExecutorDeviceNames(conv) {
+  const m = conv?.executor_device_names;
+  return m && typeof m === "object" && !Array.isArray(m) ? m : EMPTY_EXECUTOR_DEVICE_NAMES;
+}
+
 /* ---- P2 待发队列：条目 content 既可能是纯文本，也可能是多模态数组（text + image_url +
  *      flops_attachment）。下面这组纯函数是「数组 content」在渲染/去重/复制各路径上的唯一口径。---- */
 
@@ -580,6 +590,9 @@ function ChatConversationPanel({
   }, [conversationMentionedDevices]);
   /** 本对话已声明的默认执行端（server 返回的 session_default_device_id 等，见 readConvDefaultDeviceId）。 */
   const [conversationDefaultDeviceId, setConversationDefaultDeviceId] = useState("");
+  /** device_id → 人类可读设备名（server 返回的 conversation.executor_device_names，读路径现算，
+   *  覆盖 mentioned_devices 与会话默认/活跃/绑定执行端）：工具卡徽章在工具返回前只有 id，靠它出人名。 */
+  const [conversationExecutorDeviceNames, setConversationExecutorDeviceNames] = useState(EMPTY_EXECUTOR_DEVICE_NAMES);
   /** 最近一次工具调用指向的执行端：mentioned_devices 里 last_seen_at 最大者（ISO 串按字典序即时序）。 */
   const recentMentionedDeviceId = useMemo(() => {
     const list = Array.isArray(conversationMentionedDevices) ? conversationMentionedDevices : [];
@@ -603,6 +616,15 @@ function ChatConversationPanel({
   const toolCardDefaultExecutorId = useMemo(
     () => conversationDefaultDeviceId || recentMentionedDeviceId || "",
     [conversationDefaultDeviceId, recentMentionedDeviceId],
+  );
+  /** ConversationDefaultExecutorContext 的 value：必须 memo —— 每次渲染新建对象会让所有工具卡的
+   *  徽章跟着重渲。 */
+  const toolCardExecutorContextValue = useMemo(
+    () => ({
+      defaultExecutorId: toolCardDefaultExecutorId,
+      executorDeviceNames: conversationExecutorDeviceNames,
+    }),
+    [toolCardDefaultExecutorId, conversationExecutorDeviceNames],
   );
   /** Cocoder 添加弹窗自动选中执行端的优先级数组：本机 device_id > 本对话默认执行端 > 最近工具调用执行端。
    *  弹窗内部按此顺序匹配 online 列表首个命中；用户仍可手动改选。 */
@@ -3544,6 +3566,7 @@ function ChatConversationPanel({
         setConversationAttachments(Array.isArray(conv.attachments) ? conv.attachments : []);
         setConversationMentionedDevices(Array.isArray(conv.mentioned_devices) ? conv.mentioned_devices : []);
         setConversationDefaultDeviceId(readConvDefaultDeviceId(conv));
+        setConversationExecutorDeviceNames(readConvExecutorDeviceNames(conv));
         const arid = conv?.active_chat_v2_run_id;
         serverActiveChatV2RunIdRef.current =
           typeof arid === "string" && arid.trim() ? arid.trim() : null;
@@ -4287,6 +4310,7 @@ function ChatConversationPanel({
             setConversationAttachments(Array.isArray(conv?.attachments) ? conv.attachments : []);
             setConversationMentionedDevices(Array.isArray(conv?.mentioned_devices) ? conv.mentioned_devices : []);
             setConversationDefaultDeviceId(readConvDefaultDeviceId(conv));
+            setConversationExecutorDeviceNames(readConvExecutorDeviceNames(conv));
             const aridBoot = conv?.active_chat_v2_run_id;
             serverActiveChatV2RunIdRef.current =
               typeof aridBoot === "string" && aridBoot.trim() ? aridBoot.trim() : null;
@@ -6800,7 +6824,7 @@ function ChatConversationPanel({
         className={`chat-area${conversationDeleted ? " chat-area--conversation-deleted" : ""}`}
       >
         <ConversationAttachmentsContext.Provider value={conversationAttachmentsMap}>
-        <ConversationDefaultExecutorContext.Provider value={toolCardDefaultExecutorId}>
+        <ConversationDefaultExecutorContext.Provider value={toolCardExecutorContextValue}>
         <CocoderRefContext.Provider value={openCocoderRef}>
         <ChatScrollRootContext.Provider value={chatAreaRef}>
         <div
