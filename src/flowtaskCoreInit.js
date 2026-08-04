@@ -128,20 +128,13 @@ const addTask = async (taskBody) => {
 };
 
 const updateTask = async (taskBody) => {
-    // 后端 update_tasks 显式拒绝携带 project_id：从后端加载的存量 task 本身就带该字段，
-    // 拖动/编辑保存会把整个 task 对象发回 → 400。发送前统一剔除（新建 task 亦不受影响）。
-    // users 同样剔除：diff-sync 回传的 users 会触发后端"不能移除自己"的负责人改写校验，
-    // 负责人非当前用户的任务会整体 400；位置/relPos 更新与 users 无关。
-    let payload = taskBody;
-    if (taskBody && typeof taskBody === 'object') {
-        const { project_id: _omitProjectId, users: _omitUsers, ...rest } = taskBody;
-        payload = rest;
-    }
+    // 后端 update_tasks 现为纯代理（零鉴权、不锁 project_id/users/creator），
+    // 整条 task 对象原样透传给上游 FlowTaskServer 即可，无需剔字段。
     try {
         const res = await fetch(url('/update_tasks'), {
             method: 'POST',
             headers: getMutationHeaders(),
-            body: JSON.stringify(payload),
+            body: JSON.stringify(taskBody),
         });
         if (!res.ok) {
             console.error('[flowtaskCoreInit] update_tasks failed:', await res.text());
