@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { X, Folder } from "lucide-react";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import CoplannerProjectTreeSidebar from "./CoplannerProjectTreeSidebar.jsx";
-import { ProjectGraphPanel } from "./ProjectWorkspace.jsx";
+import { ProjectGraphPanel } from "./ProjectGraphPanel.jsx";
 import { fetchUserProjects } from "../flowtaskCoreInit.js";
 
 const COPLANNER_TREE_PANEL_ID = "coplanner-project-tree-panel";
