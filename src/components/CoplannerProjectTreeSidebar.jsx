@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight, Clock, Folder, ListTodo, X } from "lucide-react";
-import { fetchUserProjects, taskApi } from "../flowtaskCoreInit.js";
+import { fetchUserProjects, taskApi, requestUserInfo } from "../flowtaskCoreInit.js";
+import { ContextMenu, EditProjectModal, getCoreDeps } from "../flowtask-core";
 
 /** lastediteddatetime（ISO 字符串或时间戳）→ 中文相对时间（如「3 天前」）。无法解析返回空串。 */
 function formatRelativeTime(raw) {
@@ -128,6 +129,12 @@ export default function CoplannerProjectTreeSidebar({
   onClose = null,
   panelId = null,
   presentation = "drawer",
+  onCreateProject = null,
+  onOpenProject = null,
+  onEditProject = null,
+  onDeleteProject = null,
+  onArchiveProject = null,
+  onUnarchiveProject = null,
 }) {
   const overlay = typeof onClose === "function";
   const isDialog = overlay && presentation === "dialog";
@@ -137,6 +144,81 @@ export default function CoplannerProjectTreeSidebar({
   const [error, setError] = useState(null);
   const [showArchived, setShowArchived] = useState(false);
   const listRef = useRef(null);
+
+  // 项目右键菜单（对标 FlowTask 独立站 LeftSidebar）：项目项上 → 打开/编辑/归档/删除；
+  // 空白处 → 新建项目。非 dialog（选项目弹窗）即启用——编辑/归档/删除本组件自带默认实现
+  // （内嵌 EditProjectModal + 注入的 updateProject/deleteProject），宿主也可用同名 prop 覆盖。
+  const [ctxMenu, setCtxMenu] = useState({ visible: false, x: 0, y: 0, project: null });
+  const [editingProject, setEditingProject] = useState(null);
+  const [reloadKey, setReloadKey] = useState(0);
+  const refetch = useCallback(() => setReloadKey((k) => k + 1), []);
+  const menuEnabled = !isDialog;
+
+  const openItemMenu = useCallback(
+    (e, proj) => {
+      if (!menuEnabled) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setCtxMenu({ visible: true, x: e.clientX, y: e.clientY, project: proj || null });
+    },
+    [menuEnabled],
+  );
+
+  // 空白处右键仅在宿主提供「新建项目」回调时有意义（本组件不自带新建流程）。
+  const openPaneMenu = useCallback(
+    (e) => {
+      if (!menuEnabled || !onCreateProject) return;
+      e.preventDefault();
+      setCtxMenu({ visible: true, x: e.clientX, y: e.clientY, project: null });
+    },
+    [menuEnabled, onCreateProject],
+  );
+
+  const closeMenu = useCallback(() => setCtxMenu((s) => ({ ...s, visible: false })), []);
+
+  const handleMenuAction = useCallback(
+    async (action) => {
+      const proj = ctxMenu.project;
+      closeMenu();
+      if (action === "create") {
+        onCreateProject?.();
+        return;
+      }
+      if (!proj) return;
+      if (action === "open") {
+        if (onOpenProject) onOpenProject(proj);
+        else {
+          const pid = proj?.id != null ? String(proj.id) : "";
+          if (pid) onSelectProject?.(pid, proj);
+        }
+      } else if (action === "edit") {
+        if (onEditProject) onEditProject(proj);
+        else setEditingProject(proj);
+      } else if (action === "archive") {
+        if (onArchiveProject) onArchiveProject(proj);
+        else {
+          const ok = await getCoreDeps().updateProject({ id: proj.id, archived: true });
+          if (ok) refetch();
+        }
+      } else if (action === "unarchive") {
+        if (onUnarchiveProject) onUnarchiveProject(proj);
+        else {
+          const ok = await getCoreDeps().updateProject({ id: proj.id, archived: false });
+          if (ok) refetch();
+        }
+      } else if (action === "delete") {
+        if (onDeleteProject) onDeleteProject(proj);
+        else {
+          const name = proj.name || "(未命名)";
+          if (window.confirm(`确定删除项目"${name}"及其所有任务吗？此操作不可撤销。`)) {
+            const ok = await getCoreDeps().deleteProject(proj.id);
+            if (ok) refetch();
+          }
+        }
+      }
+    },
+    [ctxMenu.project, closeMenu, refetch, onSelectProject, onCreateProject, onOpenProject, onEditProject, onDeleteProject, onArchiveProject, onUnarchiveProject],
+  );
 
   useEffect(() => {
     if (controlled) {
@@ -160,7 +242,7 @@ export default function CoplannerProjectTreeSidebar({
     return () => {
       cancelled = true;
     };
-  }, [controlled, projectsProp]);
+  }, [controlled, projectsProp, reloadKey]);
 
   const { activeProjects, archivedProjects } = useMemo(() => {
     const byName = (a, b) =>
@@ -198,6 +280,7 @@ export default function CoplannerProjectTreeSidebar({
           type="button"
           className={`coplanner-tree-item${active ? " coplanner-tree-item--active" : ""}`}
           onClick={() => handlePick(p)}
+          onContextMenu={menuEnabled ? (e) => openItemMenu(e, p) : undefined}
           title={name}
           aria-current={active ? "true" : undefined}
         >
@@ -259,7 +342,11 @@ export default function CoplannerProjectTreeSidebar({
         ) : !activeProjects.length && !archivedProjects.length ? (
           <p className="cowriter-flowdoc-tree-hint">暂无项目</p>
         ) : (
-          <div className="coplanner-tree-list" ref={listRef}>
+          <div
+            className="coplanner-tree-list"
+            ref={listRef}
+            onContextMenu={menuEnabled && onCreateProject ? openPaneMenu : undefined}
+          >
             {activeProjects.length ? (
               <ul className="coplanner-tree-group">{activeProjects.map(renderItem)}</ul>
             ) : (
@@ -295,6 +382,31 @@ export default function CoplannerProjectTreeSidebar({
         )}
         </div>
       </div>
+      {ctxMenu.visible ? (
+        <div className="ftc-root">
+          <ContextMenu
+            pos={{ x: ctxMenu.x, y: ctxMenu.y }}
+            visible={ctxMenu.visible}
+            project={ctxMenu.project}
+            onAction={handleMenuAction}
+            onClose={closeMenu}
+          />
+        </div>
+      ) : null}
+      {editingProject ? (
+        <div className="ftc-root">
+          <EditProjectModal
+            visible
+            project={editingProject}
+            onClose={() => setEditingProject(null)}
+            onSuccess={() => {
+              setEditingProject(null);
+              refetch();
+            }}
+            requestUserInfo={requestUserInfo}
+          />
+        </div>
+      ) : null}
     </>
   );
 }
