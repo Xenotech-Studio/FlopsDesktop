@@ -269,12 +269,55 @@ const fetchUserProjects = async () => {
 };
 
 /**
- * 用户信息缓存。Desktop MVP 暂无用户昵称/头像系统接入 —— peek 返回 null、request 回调 null，
- * UserNameDisplay 等组件回退展示 userId。后续可接 core IPC 的用户档案查询。
+ * 用户信息缓存（昵称/头像）。直连远端 Flops 的 `GET /api/user/{id}`（非 /flowtask 前缀、非 E2E 加密）。
+ * 与 FlopsWeb 的 userInfoCache.js 同构：in-flight Promise 缓存去重 + 已解析结果同步缓存，
+ * 供 UserNameDisplay / 头像组件首帧同步 peek，避免 remount 先空再闪。
+ *
+ * 单例模块级缓存——本文件与 ProjectWorkspace.jsx 共用（后者从这里 import），两注入点同一份缓存。
  */
-const peekUserInfo = () => null;
-const requestUserInfo = (_id, cb) => {
-    if (typeof cb === 'function') cb(null);
+/** @type {Map<string, Promise<any>>} in-flight / 已发起的请求 */
+const _userInfoInflight = new Map();
+/** @type {Map<string, any>} 已成功拉取的用户信息，供同步 peek */
+const _userInfoResolved = new Map();
+
+const normUserId = (id) => (id != null ? String(id) : '');
+
+/** 同步读取已成功缓存的用户信息（无网络）；未拉取过则返回 null */
+const peekUserInfo = (id) => {
+    const k = normUserId(id);
+    if (!k) return null;
+    return _userInfoResolved.get(k) ?? null;
+};
+
+/** 异步拉取用户信息（并发去重），回调 { nickname, avatarUrl } 或 null */
+const requestUserInfo = (id, cb) => {
+    const done = typeof cb === 'function' ? cb : () => {};
+    const k = normUserId(id);
+    const base = serverBase();
+    if (!k || !base) {
+        done(null);
+        return;
+    }
+    let p = _userInfoInflight.get(k);
+    if (!p) {
+        p = fetch(`${base}/api/user/${encodeURIComponent(k)}`)
+            .then((r) => (r.ok ? r.json() : Promise.reject(r)))
+            .then((data) => {
+                const info = {
+                    nickname: data?.nickname ?? null,
+                    avatarUrl: data?.avatarUrl ?? null,
+                };
+                _userInfoResolved.set(k, info);
+                return info;
+            })
+            .catch((err) => {
+                console.warn('[flowtaskCoreInit] requestUserInfo failed:', err);
+                _userInfoInflight.delete(k); // 失败后删除，允许下次重试
+                throw err;
+            });
+        _userInfoInflight.set(k, p);
+    }
+    p.then((info) => done(info)).catch(() => done(null));
 };
 
 // 本地偏好存储适配器：把 flowtask-core 的侧栏宽度/未整理区偏好收进统一门面
@@ -301,4 +344,4 @@ configureFlowTaskCore({
     preferenceStore: desktopPreferenceStore,
 });
 
-export { taskApi, getMutationHeaders, buildAuthHeaders, fetchUserProjects };
+export { taskApi, getMutationHeaders, buildAuthHeaders, fetchUserProjects, peekUserInfo, requestUserInfo };

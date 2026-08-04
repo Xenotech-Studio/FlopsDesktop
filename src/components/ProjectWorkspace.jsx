@@ -33,22 +33,20 @@ import {
 import {
     taskApi,
     buildAuthHeaders,
+    peekUserInfo,
+    requestUserInfo,
 } from '../flowtaskCoreInit.js';
 import { decryptConvListTitles } from '../lib/convTitleDecrypt.js';
 import ProjectFolderModal from './ProjectFolderModal.jsx';
 import './projects-tab.css';
 
 const NOOP = () => {};
-/** Desktop MVP 无昵称系统：回调 null，UserNameDisplay 回退展示 userId */
-const requestUserInfo = (_id, cb) => {
-    if (typeof cb === 'function') cb(null);
-};
 
 const serverBaseOf = (session) =>
     String(session?.server_base_url || '').trim().replace(/\/$/, '');
 
-/** Desktop MVP 无昵称系统：peek 恒为 null，展示回退到 userId。 */
-const peekUserInfo = () => null;
+// 用户昵称/头像：peekUserInfo（同步缓存）+ requestUserInfo（直连 /api/user/{id}）
+// 从 flowtaskCoreInit 导入，与 core 注入点共用同一份缓存。
 
 /* ───────────────────────── 协作提示（他人正在编辑/移动） ───────────────────────── */
 // 逻辑一比一搬自独立站 FlowTask/src/App.jsx。
