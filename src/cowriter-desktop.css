@@ -613,7 +613,8 @@ html[data-theme="dark"] .cowriter-doc-text-preset-menu-item--active {
   border-radius: var(--cowriter-doc-pane-radius) var(--cowriter-doc-pane-radius) var(--cowriter-doc-pane-radius)
     var(--cowriter-doc-pane-radius-bl);
   background: var(--color-bg, #ffffff);
-  overflow: hidden;
+  /* overflow: clip 允许 sticky 跟随滚动（hidden 会阻止 sticky） */
+  overflow: clip;
   box-shadow:
     0 0 0 1px color-mix(in srgb, var(--color-border, #e5e5e5) 50%, transparent),
     0 2px 10px color-mix(in srgb, var(--color-text, #111111) 5%, transparent),
@@ -1499,7 +1500,7 @@ html[data-theme="dark"] .cowriter-doc-tab-drop-indicator {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  overflow: clip;
 }
 
 .cowriter-doc-session-layer[hidden] {
@@ -1642,7 +1643,7 @@ html[data-theme="dark"] .cowriter-doc-pane-kebab:hover {
   right: var(--chat-main-scrollbar-gutter, 12px);
   height: var(--chat-composer-backdrop-fade-height, 40px);
   pointer-events: none;
-  z-index: 2;
+  z-index: 1;
 }
 
 .cowriter-doc-pane-body--rich::before,
@@ -1706,6 +1707,14 @@ html[data-theme="dark"] .cowriter-doc-pane-kebab:hover {
 .cowriter-rich-editor-wrap {
   flex: 1;
   min-height: 0;
+  /* 覆盖 .cowriter-doc-pane-body--rich 的 flex 布局——sticky 需要块级上下文才能正确跟随滚动 */
+  display: block;
+  /* 覆盖 `.cowriter-doc-pane-body--rich > * { z-index:0 }`：那条把 wrap 变成层叠上下文，
+     会把内部浮动大纲（.flowdoc-outline-sticky z-index:12）与块级手柄（10/15）整体困在 wrap 的
+     z-index:0 里 —— 于是 body 级顶渐变遮罩（::before z-index:1）盖住整块 wrap，包括本应浮在其上的大纲。
+     大纲模块的层级阶梯（遮罩1 < 手柄10 < 大纲12 < 手柄hover15）要求遮罩/手柄/大纲同处一个层叠上下文
+     直接比较，故此处把 wrap 还原为 z-index:auto（overflow:auto 不建层叠上下文），让大纲 12 > 遮罩 1 生效。 */
+  z-index: auto;
   overflow: auto;
   scrollbar-gutter: stable;
   margin-top: var(--cowriter-rich-editor-top-gap, 12px);
@@ -1714,11 +1723,14 @@ html[data-theme="dark"] .cowriter-doc-pane-kebab:hover {
       var(--cowriter-rich-editor-content-inset-top, 64px) - var(--cowriter-rich-editor-top-gap, 12px)
     )
     38px 48px 54px;
-  /* 浮动标题大纲（core FloatingOutline，挂在本 wrap 内）：sticky 钉住点。取 0 让它先随内容滚动、
-     到达滚动视口顶部（top:0）再钉住——若取值 > 锚点自然位置（本 wrap padding-top ~42px）会开屏即钉、
-     没有滚动跟随段。gutter（本容器左 padding）由组件动态测量，不需 offset / rest-width；仅留 hover 展开宽。 */
-  --flowdoc-outline-top: 0;
+  /* 浮动标题大纲：sticky 钉住点取 0（视口顶），padding-top(52px) 给足跟随空间；tab 条遮挡由 JS 检测补 transform 处理。 */
+  --flowdoc-outline-top: 0px;
   --flowdoc-outline-width: 240px;
+}
+
+/* 多文档模式：tab 悬浮条高约 52px，大纲 pin 线让开 tab 条 */
+.cowriter-doc-pane:has(.cowriter-doc-tab-segment) .cowriter-rich-editor-wrap {
+  --flowdoc-outline-top: 20px;
 }
 
 /* 文档区滚动条：轨道无背景，仅滑块（与 .chat-area-scroll 一致） */
