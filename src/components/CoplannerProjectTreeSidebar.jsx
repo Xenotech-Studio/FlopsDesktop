@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { ChevronRight, Clock, Folder, ListTodo, X } from "lucide-react";
 import { fetchUserProjects, taskApi, requestUserInfo } from "../flowtaskCoreInit.js";
 import { ContextMenu, EditProjectModal, getCoreDeps } from "../flowtask-core";
+import { acquireEscClaim } from "../lib/escClaimRegistry.js";
 
 /** lastediteddatetime（ISO 字符串或时间戳）→ 中文相对时间（如「3 天前」）。无法解析返回空串。 */
 function formatRelativeTime(raw) {
@@ -404,6 +405,7 @@ export default function CoplannerProjectTreeSidebar({
               refetch();
             }}
             requestUserInfo={requestUserInfo}
+            onEscRegister={acquireEscClaim}
           />
         </div>
       ) : null}
