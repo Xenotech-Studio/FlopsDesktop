@@ -327,6 +327,27 @@ html[data-theme="dark"] .projects-tab-detail--embedded .projects-tab-conv-sticky
     transition: opacity 0.2s ease;
 }
 
+/* coplanner 画布顶/底渐变遮罩：对齐 cowriter 正文区淡出效果；
+   仅限 coplanner（.coplanner-graph-host 子树），独立 FlowTask 站与普通项目图不受影响 */
+.coplanner-graph-host .projects-tab-graph-canvas::before,
+.coplanner-graph-host .projects-tab-graph-canvas::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: var(--chat-composer-backdrop-fade-height, 40px);
+    pointer-events: none;
+    z-index: 4;
+}
+.coplanner-graph-host .projects-tab-graph-canvas::before {
+    top: 0;
+    background: linear-gradient(to bottom, var(--color-bg, #ffffff), transparent);
+}
+.coplanner-graph-host .projects-tab-graph-canvas::after {
+    bottom: 0;
+    background: linear-gradient(to top, var(--color-bg, #ffffff), transparent);
+}
+
 /* 底部面板布局（coplanner 长宽比不足）：画布在上、任务详情面板在下，改竖排 */
 .projects-tab-graph-root--bottom {
     flex-direction: column;
