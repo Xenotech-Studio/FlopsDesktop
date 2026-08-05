@@ -1725,6 +1725,7 @@ html[data-theme="dark"] .cowriter-doc-pane-kebab:hover {
     38px 48px 54px;
   /* 浮动标题大纲：sticky 钉住点取 0（视口顶），padding-top(52px) 给足跟随空间；tab 条遮挡由 JS 检测补 transform 处理。 */
   --flowdoc-outline-top: 0px;
+  --flowdoc-outline-rest-offset: 60px;
   --flowdoc-outline-width: 240px;
 }
 
