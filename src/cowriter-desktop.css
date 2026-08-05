@@ -1734,6 +1734,11 @@ html[data-theme="dark"] .cowriter-doc-pane-kebab:hover {
   --flowdoc-outline-top: 20px;
 }
 
+/* Desktop 浮动大纲字号固定 12px，与左侧目录一致 */
+.flowdoc-outline {
+  font-size: 12px;
+}
+
 /* 文档区滚动条：轨道无背景，仅滑块（与 .chat-area-scroll 一致） */
 .cowriter-rich-editor-wrap,
 .cowriter-doc-md-wrap {
