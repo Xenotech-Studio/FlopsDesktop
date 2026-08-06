@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { FileText, Loader2, RefreshCw, AlertTriangle, ChevronRight, ChevronUp, ChevronDown, Monitor, Circle, Check, X, WrapText, AlignLeft, Palette, Shield, ShieldCheck, CaseSensitive, Regex, Replace, ReplaceAll } from "lucide-react";
+import { FileText, Loader2, RefreshCw, AlertTriangle, ChevronRight, ChevronUp, ChevronDown, Monitor, Circle, Check, X, WrapText, AlignLeft, Palette, Shield, ShieldCheck, CaseSensitive, Regex, Replace, ReplaceAll, WifiOff } from "lucide-react";
 import { EditorState, Compartment, StateField, StateEffect } from "@codemirror/state";
 import {
   EditorView,
@@ -59,6 +59,10 @@ const POLL_INTERVAL_MS = 500;
 const POLL_INTERVAL_FALLBACK_MS = 4000;
 /** 搜索匹配计数上限：达到后停止遍历显示 999+，防超大文件 + 单字符 query 全量数完卡顿。 */
 const MATCH_COUNT_CAP = 999;
+
+/** 执行端离线时塞进 editable 分区的扩展：既禁编辑（editable=false 去光标/不可键入）又置只读
+ *  （readOnly=true 让 CM 命令/键位一并失效）。空数组 = 在线可编辑态。 */
+const OFFLINE_EDIT_LOCK = [EditorState.readOnly.of(true), EditorView.editable.of(false)];
 
 /** 按扩展名挑 CodeMirror 语言扩展；无匹配返回 null（纯文本）。 */
 function languageExtFor(name) {
@@ -177,7 +181,7 @@ const cmBaseTheme = EditorView.theme({
  *   hidden：keep-alive tab 池里非激活实例常驻挂载但隐藏（display:none）——保住已读内容/滚动/光标/未存改动，
  *   切回秒显不重读；见 CocoderPane 的 mountedFileKeys 池（对齐底部终端面板常驻）。
  */
-export default function CocoderFileView({ session, file, deviceName = "", workspaceRoot = "", executorSupportsStat = null, onInsertSelectionRef, onUserEdit = null, safeMode = false, onToggleSafeMode, revealTarget = null, active = true, hidden = false }) {
+export default function CocoderFileView({ session, file, deviceName = "", workspaceRoot = "", executorSupportsStat = null, onInsertSelectionRef, onUserEdit = null, safeMode = false, onToggleSafeMode, revealTarget = null, active = true, hidden = false, offline = false }) {
   const [state, setState] = useState({ status: "idle" }); // idle|loading|ok|error
   const [dark, setDark] = useState(isDarkTheme);
   const [wordWrap, setWordWrap] = useState(() => {
@@ -189,6 +193,9 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
   // 保护模式镜像 ref：CodeMirror 回调（onDocChanged）里读最新值决定是否跳过自动保存。
   const safeModeRef = useRef(safeMode);
   safeModeRef.current = safeMode;
+  // 执行端离线镜像 ref：保存/自动保存闭包里读最新值直接空转（离线期不写盘、不排保存）。
+  const offlineRef = useRef(offline);
+  offlineRef.current = offline;
   // 配色档："modern"（VS Code 彩色）| "gray"（纯灰阶）。× dark → 四套主题之一。
   const [themeMode, setThemeMode] = useState(() => {
     const v = window.localSettings?.get?.("cocoder.themeMode", "modern");
@@ -220,9 +227,11 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
   const langCompRef = useRef(null);
   const themeCompRef = useRef(null);
   const wrapCompRef = useRef(null);
+  const editableCompRef = useRef(null); // 执行端离线时锁编辑（readOnly + non-editable），恢复时解锁
   if (!langCompRef.current) langCompRef.current = new Compartment();
   if (!themeCompRef.current) themeCompRef.current = new Compartment();
   if (!wrapCompRef.current) wrapCompRef.current = new Compartment();
+  if (!editableCompRef.current) editableCompRef.current = new Compartment();
   const applyingRemoteRef = useRef(false); // 程序化换文时置真：updateListener 借此忽略「非用户」变更
   const saveTimerRef = useRef(0);
   const savedFadeRef = useRef(0);
@@ -326,6 +335,8 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
     const view = viewRef.current;
     const f = fileRef.current;
     if (!view || !f) return;
+    // 执行端离线：不写盘（写必失败/超时）。脏态保留在内存，恢复连接后由 offline effect 补 flush。
+    if (offlineRef.current) return;
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = 0;
@@ -350,6 +361,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
   };
 
   const scheduleSave = () => {
+    if (offlineRef.current) return; // 离线期不排自动保存（doSave 也会兜底空转）
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     saveTimerRef.current = setTimeout(doSave, AUTOSAVE_DEBOUNCE_MS);
   };
@@ -591,6 +603,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
         langCompRef.current.of(languageExtFor(fileName) || []),
         themeCompRef.current.of(pickCocoderTheme(themeModeRef.current, dark)),
         wrapCompRef.current.of(wrapRef.current ? [EditorView.lineWrapping] : []),
+        editableCompRef.current.of(offlineRef.current ? OFFLINE_EDIT_LOCK : []),
         // 文件内搜索（Cmd/Ctrl+F 查找 + 替换 + Cmd+D 选中下一个同词）：UI 为自绘悬浮 widget，
         // panel 系统只挂一个隐藏占位当「搜索态」开关（命中高亮/Esc 关闭/findNext 兜底均以其为准），
         // mount/destroy 桥回 React。.cm-panels-top 在 cocoder-desktop.css 里整体隐藏。
@@ -693,6 +706,24 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
     runReveal();
   }, [revealTarget?.nonce]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // 执行端离线态切换：
+  //  · 进离线 → 给 CM 装 OFFLINE_EDIT_LOCK（锁编辑 + 只读），内容留在内存不动；
+  //  · 回在线 → 解锁；有未落盘的脏改动就补一次保存（flush），否则重读一遍拉最新
+  //    （离线期文件可能被外部改过；读失败态的 tab 也借此自动恢复）。
+  const prevOfflineRef = useRef(offline);
+  useEffect(() => {
+    const was = prevOfflineRef.current;
+    prevOfflineRef.current = offline;
+    if (viewRef.current) {
+      viewRef.current.dispatch({ effects: editableCompRef.current.reconfigure(offline ? OFFLINE_EDIT_LOCK : []) });
+    }
+    if (was === offline) return; // 首挂：仅同步锁态，不触发保存/重读
+    if (!offline) {
+      if (dirtyRef.current) scheduleSave();
+      else load();
+    }
+  }, [offline]); // eslint-disable-line react-hooks/exhaustive-deps
+
   // 主题切换：仅 reconfigure theme compartment，不重建。
   useEffect(() => {
     const el = document.documentElement;
@@ -739,7 +770,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
   useEffect(() => {
     // 隐藏面板（对话常驻但未激活）不轮询：唯一 gating 是 document focus 的话，
     // N 个开着 cocoder 的后台面板会各自按间隔发探测请求。
-    if (mode !== "editor" || state.status !== "ok" || !file || !active) return undefined;
+    if (mode !== "editor" || state.status !== "ok" || !file || !active || offline) return undefined;
     // 探测走 stat（极轻）→ 0.5s；执行端不支持 stat、探测退化为 read_file → 4s。
     const pollMs = executorSupportsStat === false ? POLL_INTERVAL_FALLBACK_MS : POLL_INTERVAL_MS;
     let timer = 0;
@@ -790,7 +821,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
       window.removeEventListener("blur", onFocusVis);
       document.removeEventListener("visibilitychange", onFocusVis);
     };
-  }, [mode, state.status, file?.deviceId, file?.path, active, executorSupportsStat]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [mode, state.status, file?.deviceId, file?.path, active, executorSupportsStat, offline]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /* ───────────────────────── 只读虚拟滚动（fallback）───────────────────────── */
 
@@ -867,7 +898,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
   const showEditorHost = state.status !== "idle" && state.status !== "error" && mode !== "readonly";
 
   return (
-    <div className={`cocoder-view${hidden ? " cocoder-view--hidden" : ""}`}>
+    <div className={`cocoder-view${hidden ? " cocoder-view--hidden" : ""}${offline ? " cocoder-view--offline" : ""}`}>
       <div className="cocoder-view-header">
         {(() => {
           const fullPath = String(file.path || "");
@@ -938,7 +969,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
             </UsageHoverTooltip>
           ) : null}
 
-          <SaveIndicator status={saveStatus} readonly={mode === "readonly"} onRetry={doSave} />
+          <SaveIndicator status={saveStatus} readonly={mode === "readonly"} offline={offline} onRetry={doSave} />
           {/* 支持 stat（新版执行端，0.5s 自动同步）→ 按钮 invis 占位防抖动；不支持（4s 轮询）→ 显示+提示；探测中(null)→ 显示不带提示 */}
           {executorSupportsStat === true ? null : executorSupportsStat === false ? (
             <UsageHoverTooltip
@@ -959,7 +990,12 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
         </span>
       </div>
 
-      {extChanged ? (
+      {offline ? (
+        <div className="cocoder-view-offlinebanner" role="status">
+          <WifiOff size={13} aria-hidden />
+          <span>执行端已离线 · 暂为只读，恢复连接后自动同步。</span>
+        </div>
+      ) : extChanged ? (
         <div className="cocoder-view-extbanner" role="status">
           <AlertTriangle size={13} aria-hidden />
           <span>文件已被外部修改，保存将覆盖外部改动。</span>
@@ -972,7 +1008,11 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
         ref={scrollRef}
         onScroll={state.status === "ok" && mode === "readonly" ? onScroll : undefined}
       >
-        {state.status === "loading" ? (
+        {/* 离线且内容尚未就位（离线时打开 / 上次读失败）：出示柔和的离线占位，压掉刺眼的「读取失败」硬报错，
+            恢复连接后 offline effect 会自动重读补上。已有内容（status ok）则保留内容、仅整体置灰。 */}
+        {offline && state.status !== "ok" ? (
+          <div className="cocoder-view-hint cocoder-view-hint--offline"><WifiOff size={16} aria-hidden /> 执行端已离线，暂时无法读取</div>
+        ) : state.status === "loading" ? (
           <div className="cocoder-view-hint"><Loader2 size={16} className="cocoder-add-spin" aria-hidden /> 读取中…</div>
         ) : state.status === "error" ? (
           <div className="cocoder-view-hint cocoder-view-hint--error">读取失败：{state.error}</div>
@@ -1141,7 +1181,9 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
 }
 
 /** 保存状态指示器：无改动不显示 / ● 已修改 / ⟳ 保存中 / ✓ 已保存 / ✗ 保存失败（可点重试）。 */
-function SaveIndicator({ status, readonly, onRetry }) {
+function SaveIndicator({ status, readonly, offline, onRetry }) {
+  // 离线优先于其它态：编辑已锁、写盘暂停，指示器直说「离线」而非「只读/已修改」。
+  if (offline) return <span className="cocoder-save-indi cocoder-save-indi--offline" title="执行端离线，暂为只读"><WifiOff size={11} aria-hidden /> 离线</span>;
   if (readonly) return <span className="cocoder-save-indi cocoder-save-indi--ro" title="文件过大，只读预览">只读</span>;
   if (status === "dirty") {
     return (

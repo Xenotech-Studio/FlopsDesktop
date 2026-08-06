@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { createPortal } from "react-dom";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import { WifiOff } from "lucide-react";
 import "@xterm/xterm/css/xterm.css";
 import { registerTerminalClient, unregisterTerminalClient } from "../lib/cocoderTerminal.js";
 import { buildShellSelectionRef } from "../lib/cocoderTerminalRefs.js";
@@ -81,6 +82,9 @@ export default function CocoderTerminal({
   // 终端显示名（引用标题用）与「引用给 AI」出口。onInsertRef 缺省 = 不显示选区浮动菜单。
   termName = "",
   onInsertRef = null,
+  // 执行端离线：仅视觉降级（画面置灰 + 顶角「重连中」提示）。底层 WS 退避重连不停，
+  // 执行端回来即自动 reattach 重放 scrollback，无需卸载/重建终端。
+  offline = false,
 }) {
   const hostRef = useRef(null);
   const stRef = useRef(null); // 可变运行态：{ term, fit, ws, disposed, exited, retryMs, timer }
@@ -378,10 +382,16 @@ export default function CocoderTerminal({
 
   return (
     <div
-      className={`cocoder-terminal-host${visible ? "" : " cocoder-terminal-host--hidden"}`}
+      className={`cocoder-terminal-host${visible ? "" : " cocoder-terminal-host--hidden"}${offline ? " cocoder-terminal-host--offline" : ""}`}
       title={deviceName ? `终端 @ ${deviceName}` : undefined}
     >
       <div className="cocoder-terminal-screen" ref={hostRef} />
+      {offline ? (
+        <div className="cocoder-terminal-offline" role="status" aria-live="polite">
+          <WifiOff size={12} aria-hidden />
+          <span>执行端离线 · 重连中…</span>
+        </div>
+      ) : null}
       {/* 选区浮动菜单：portal 到 body 用视口坐标定位——终端面板自身 overflow:hidden，
           放在内部会被裁掉（尤其选中末行时菜单要往下探）。 */}
       {selMenu && visible

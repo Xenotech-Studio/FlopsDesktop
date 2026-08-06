@@ -1525,6 +1525,11 @@ function ChatConversationPanel({
   /** 目录树展开集合（nodeKey 字符串列表，格式 deviceId\0absPath）：跟 openFiles/activeFile 同级随会话持久化。 */
   const [cocoderExpandedKeys, setCocoderExpandedKeys] = useState([]);
   const [cocoderDevices, setCocoderDevices] = useState([]);
+  // 首拉是否已回：回来之前一律当在线，避免根/文件 tab 首帧闪一下「离线」置灰。
+  const [cocoderDevicesLoaded, setCocoderDevicesLoaded] = useState(false);
+  // 手动重试计数：根行离线徽标点一下即 +1，令下面的轮询 effect 重跑、立即重拉一次在线列表。
+  const [cocoderDeviceRefreshNonce, setCocoderDeviceRefreshNonce] = useState(0);
+  const refreshCocoderDevices = useCallback(() => setCocoderDeviceRefreshNonce((n) => n + 1), []);
   const [cocoderAddOpen, setCocoderAddOpen] = useState(false);
   // Git Graph 不再是独立浮层 state：它现在是一条普通 tab（key = git:{deviceId}:{absPath}），
   // 与文件 tab 同住 cocoderOpenFileKeys、一起落库进 open_files（hydrate 按 git: 前缀识别）。
@@ -1687,6 +1692,23 @@ function ChatConversationPanel({
     for (const d of cocoderDevices) m[d.deviceId] = d.name;
     return m;
   }, [cocoderDevices]);
+  /** 离线执行端集合（Set<deviceId>）：根 / 打开文件 / 终端引用到的执行端里，列表明确 online:false、
+   *  或首拉已回却查无此设备的，判离线。首拉未回（!loaded）一律当在线，避免首帧误置灰闪一下。 */
+  const cocoderOfflineDeviceIds = useMemo(() => {
+    const set = new Set();
+    if (!cocoderDevicesLoaded) return set;
+    const online = new Map();
+    for (const d of cocoderDevices) online.set(d.deviceId, d.online !== false);
+    const consider = (deviceId) => {
+      if (!deviceId) return;
+      if (online.has(deviceId)) { if (!online.get(deviceId)) set.add(deviceId); }
+      else set.add(deviceId); // 已加载列表里查无此设备 → 视为离线（执行端下线后从列表消失的情形）
+    };
+    for (const r of cocoderRoots) consider(r.deviceId);
+    for (const f of cocoderOpenFiles) consider(f.deviceId);
+    for (const t of cocoderTerminals) consider(t.deviceId);
+    return set;
+  }, [cocoderDevicesLoaded, cocoderDevices, cocoderRoots, cocoderOpenFiles, cocoderTerminals]);
   const addCocoderRoot = useCallback(
     (deviceId, path, workspaceRoot) => {
       const id = rootIdFor(deviceId, path);
@@ -1711,15 +1733,25 @@ function ChatConversationPanel({
     setCocoderDeviceWorkspaceRoots((m) => (m[d] === w ? m : { ...m, [d]: w }));
   }, []);
   // removeCocoderRoot 定义在 closeCocoderMode 之后（移除最后一个根需退出 cocoder，依赖后者）。
-  /** 进入 cocoder 时拉一次在线执行端列表（供根节点徽标 + 添加弹窗选择）。 */
+  /** cocoder 模式下轮询在线执行端列表（供根节点徽标 + 添加弹窗选择 + 离线降级）。
+   *  过去只在进 cocoder 时拉一次：执行端中途掉线/回来都察觉不到。改为每 6s 轮询 + 手动重试即时重拉，
+   *  online 标志变化即驱动根 / 文件 tab / 终端的置灰只读与自动恢复（单一数据源，见 cocoderOfflineDeviceIds）。 */
   useEffect(() => {
-    if (chatLayoutMode !== "cocoder" || !session) return;
+    if (chatLayoutMode !== "cocoder" || !session) return undefined;
     let cancelled = false;
-    cocoderListDevices({ session })
-      .then((list) => { if (!cancelled) setCocoderDevices(list); })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, [chatLayoutMode, session]);
+    const fetchOnce = () => {
+      cocoderListDevices({ session })
+        .then((list) => {
+          if (cancelled) return;
+          setCocoderDevices(list);
+          setCocoderDevicesLoaded(true);
+        })
+        .catch(() => {}); // 网络抖动不清空列表：留着上次 online 快照，别把整树误判离线
+    };
+    fetchOnce();
+    const timer = setInterval(fetchOnce, 6000);
+    return () => { cancelled = true; clearInterval(timer); };
+  }, [chatLayoutMode, session, cocoderDeviceRefreshNonce]);
 
   /** 三个 mode 「打开项数量」的实时快照 ref：退出某 mode 时，pickFallbackLayoutMode 靠这些读到
    *  其它 mode 是否还有活着的打开项（setState 异步，闭包直读 state 会拿到过期值）。 */
@@ -6510,6 +6542,8 @@ function ChatConversationPanel({
               session={session}
               sessionId={panelId}
               deviceLabels={cocoderDeviceLabels}
+              offlineDeviceIds={cocoderOfflineDeviceIds}
+              onRetryDevice={refreshCocoderDevices}
               activeFile={cocoderActiveFile}
               autoSelectInTree={cocoderAutoSelectInTree}
               expandedKeys={cocoderExpandedKeys}
@@ -6707,6 +6741,8 @@ function ChatConversationPanel({
             sessionId={panelId}
             roots={cocoderRoots}
             deviceLabels={cocoderDeviceLabels}
+            offlineDeviceIds={cocoderOfflineDeviceIds}
+            onRetryDevice={refreshCocoderDevices}
             deviceWorkspaceRoots={cocoderDeviceWorkspaceRoots}
             onResolveWorkspaceRoot={registerCocoderWorkspaceRoot}
             activeFile={cocoderActiveFile}

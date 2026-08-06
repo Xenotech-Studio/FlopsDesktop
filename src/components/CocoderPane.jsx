@@ -25,7 +25,7 @@ const COCODER_TAB_DRAG_MIME = "application/x-cocoder-tab";
  *  isPreview（VS Code 风格预览 tab，仅文件）：标签斜体；双击标题转常驻（onPromote）。
  *  isDragSource：本 tab 是拖拽重排的源，半透明提示"正在移动"。
  *  插入位指示线不在 tab 上画（见 track 里的 .cocoder-drag-drop-indicator）。 */
-function CocoderFileTab({ file, isActive, isPreview, isDragSource, disambiguation = null, onSelect, onPromote, onClose, onContextMenu, onDragStart, onDragEnd }) {
+function CocoderFileTab({ file, isActive, isPreview, isDragSource, isOffline = false, disambiguation = null, onSelect, onPromote, onClose, onContextMenu, onDragStart, onDragEnd }) {
   const isGit = file.kind === "git";
   const handleContextMenu = useCallback(
     (e) => {
@@ -41,7 +41,7 @@ function CocoderFileTab({ file, isActive, isPreview, isDragSource, disambiguatio
     <div
       className={`cowriter-doc-tab-segment cocoder-file-tab${isActive ? " cowriter-doc-tab-segment--active" : ""}${
         isDragSource ? " cocoder-file-tab--dragging" : ""
-      }`}
+      }${isOffline ? " cocoder-file-tab--offline" : ""}`}
       role="none"
       draggable
       onDragStart={(e) => {
@@ -113,6 +113,9 @@ export default function CocoderPane({
   sessionId = "",
   roots = [],
   deviceLabels = {},
+  // 执行端离线集合（Set<deviceId>｜null）+ 重试回调：驱动根 / 文件 tab / 终端的置灰只读与自动恢复。
+  offlineDeviceIds = null,
+  onRetryDevice = () => {},
   deviceWorkspaceRoots = {},
   onResolveWorkspaceRoot = () => {},
   activeFile = null,
@@ -174,6 +177,11 @@ export default function CocoderPane({
   const [statSupportedMap, setStatSupportedMap] = useState({}); // deviceId → boolean（是否支持 local_stat_file）
   const showInlineTree = !hideModeSwitcher;
   const panelOpen = showInlineTree && treeOpen;
+  // 某执行端是否离线（null 集合 = 全在线）。文件 tab / 终端 / 内嵌树据此置灰只读。
+  const isOffline = useCallback(
+    (deviceId) => !!offlineDeviceIds && !!deviceId && offlineDeviceIds.has(deviceId),
+    [offlineDeviceIds],
+  );
 
   // ── tab 右键菜单 ──
   const [tabCtxMenu, setTabCtxMenu] = useState(null); // { fileKey, placement: { top, right } }
@@ -891,6 +899,7 @@ export default function CocoderPane({
           isActive={f.key === activeFileKey}
           isPreview={f.key === previewFileKey}
           isDragSource={f.key === dragTabKey}
+          isOffline={isOffline(f.deviceId)}
           disambiguation={disambiguationByKey[f.key] || null}
           onSelect={onSelectFile}
           onPromote={onPromoteFile}
@@ -948,6 +957,8 @@ export default function CocoderPane({
               session={session}
               sessionId={sessionId}
               deviceLabels={deviceLabels}
+              offlineDeviceIds={offlineDeviceIds}
+              onRetryDevice={onRetryDevice}
               activeFile={activeFile}
               onOpenFile={openFileAndCloseDrawer}
               onOpenFileAtLine={onOpenFileAtLine}
@@ -1031,6 +1042,7 @@ export default function CocoderPane({
                 revealTarget={isActiveTab ? revealTarget : null}
                 active={paneActive && isActiveTab}
                 hidden={!isActiveTab}
+                offline={isOffline(f.deviceId)}
               />
             );
           })
@@ -1094,6 +1106,7 @@ export default function CocoderPane({
                 deviceName={deviceLabels[t.deviceId] || t.deviceId}
                 termName={t.name}
                 onInsertRef={onInsertRef}
+                offline={isOffline(t.deviceId)}
               />
             ))}
           </div>
@@ -1107,7 +1120,7 @@ export default function CocoderPane({
                 {terminals.map((t) => (
                   <div
                     key={t.key}
-                    className={`cocoder-term-item${t.key === activeTermKey ? " cocoder-term-item--active" : ""}`}
+                    className={`cocoder-term-item${t.key === activeTermKey ? " cocoder-term-item--active" : ""}${isOffline(t.deviceId) ? " cocoder-term-item--offline" : ""}`}
                     role="none"
                     onContextMenu={
                       onInsertRef

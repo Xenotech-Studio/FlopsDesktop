@@ -2316,3 +2316,100 @@ html[data-theme="dark"] .cocoder-search-upgrade { color: var(--dt-text-dim, #969
 }
 html[data-theme="dark"] .cocoder-search-upgrade-title { color: var(--color-text, #eeeeee); }
 .cocoder-search-upgrade-hint { margin: 0; font-size: 11.5px; line-height: 1.5; }
+
+/* ════════════════════════════════════════════════════════════════════════════
+   执行端离线降级（graceful degradation）：执行端掉线时，其根 / 文件 tab / 终端不再硬报错，
+   而是整体置灰只读、给一个重试/状态提示，内容保留在内存；执行端回来即自动解灰恢复。
+   置灰用「降不透明度 + 去饱和」传达「暂时不可用」，重试/状态点缀用 --color-warning（琥珀）轻提醒。
+   ════════════════════════════════════════════════════════════════════════════ */
+
+/* 根行：整行压暗去饱和；根名/设备名再淡一档。行内的重试徽标不跟着变淡（下面单独提亮）。 */
+.cocoder-tree-row--root.cocoder-tree-row--offline .cocoder-tree-rootmain {
+  opacity: 0.5;
+  filter: grayscale(0.6);
+}
+/* 离线徽标兼重试按钮：琥珀点缀，hover 加淡底，明确「可点重试」。 */
+.cocoder-tree-root-action.cocoder-tree-root-action--offline {
+  color: var(--color-warning, #c2410c);
+  opacity: 0.9;
+}
+.cocoder-tree-root-action.cocoder-tree-root-action--offline:hover {
+  background: color-mix(in srgb, var(--color-warning, #c2410c) 14%, transparent);
+  color: var(--color-warning, #c2410c);
+}
+html[data-theme="dark"] .cocoder-tree-root-action.cocoder-tree-root-action--offline:hover {
+  background: color-mix(in srgb, var(--color-warning, #f59e0b) 20%, transparent);
+}
+
+/* 文件 tab：离线时压暗去饱和（激活/非激活都降一档）。关闭按钮仍可点（关 tab 不需要执行端）。 */
+.cocoder-file-tab--offline .cowriter-doc-tab-segment-main {
+  opacity: 0.5;
+  filter: grayscale(0.6);
+}
+
+/* 底部终端列表项：离线时整项压暗。切换/关闭仍可点。 */
+.cocoder-term-item--offline .cocoder-term-item__main {
+  opacity: 0.5;
+  filter: grayscale(0.6);
+}
+
+/* ── 文件查看器离线态 ── */
+/* 已有内容（status ok）时保留内容、仅编辑区整体置灰去饱和，示意「只读不可编辑」。header/banner 不灰，保持可读。 */
+.cocoder-view--offline .cocoder-view-body {
+  opacity: 0.62;
+  filter: grayscale(0.5);
+}
+/* 离线横幅：琥珀低调条，与 .cocoder-view-extbanner 同构（无按钮，靠轮询自动恢复）。 */
+.cocoder-view-offlinebanner {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  font-size: 12px;
+  color: var(--color-warning, #c2410c);
+  background: color-mix(in srgb, var(--color-warning, #c2410c) 10%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--color-warning, #c2410c) 30%, transparent);
+}
+.cocoder-view-offlinebanner svg { flex-shrink: 0; }
+.cocoder-view-offlinebanner span { flex: 1; min-width: 0; }
+/* 离线读取占位（内容未就位时）：柔和灰提示，压掉刺眼的「读取失败」。 */
+.cocoder-view-hint--offline { color: var(--color-text-tertiary); }
+/* 保存指示器离线徽标：琥珀，与「只读」灰做区分。 */
+.cocoder-save-indi--offline {
+  gap: 4px;
+  color: var(--color-warning, #c2410c);
+  opacity: 0.85;
+}
+.cocoder-save-indi--offline svg { flex-shrink: 0; }
+
+/* ── 终端离线态 ── */
+/* 终端画面置灰去饱和（保住 xterm buffer 不动，仅视觉降级）；host 作为角标定位容器。 */
+.cocoder-terminal-host { position: relative; }
+.cocoder-terminal-host--offline .cocoder-terminal-screen {
+  opacity: 0.5;
+  filter: grayscale(0.6);
+}
+/* 右上角「离线 · 重连中」小角标：不拦截终端交互（pointer-events:none）。 */
+.cocoder-terminal-offline {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  font-size: 11.5px;
+  border-radius: 6px;
+  pointer-events: none;
+  color: var(--color-warning, #c2410c);
+  background: color-mix(in srgb, var(--color-warning, #c2410c) 12%, var(--color-bg, #fff));
+  border: 1px solid color-mix(in srgb, var(--color-warning, #c2410c) 30%, transparent);
+}
+.cocoder-terminal-offline svg { flex-shrink: 0; }
+html[data-theme="dark"] .cocoder-terminal-offline {
+  color: var(--color-warning, #f59e0b);
+  background: color-mix(in srgb, var(--color-warning, #f59e0b) 16%, var(--color-bg, #1e1e1e));
+  border-color: color-mix(in srgb, var(--color-warning, #f59e0b) 34%, transparent);
+}
