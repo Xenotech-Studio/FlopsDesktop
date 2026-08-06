@@ -478,6 +478,14 @@ html[data-theme="dark"] .chat-body:not(.chat-body--cowriter) .chat-body-main::be
   );
 }
 
+/* 浮动大纲表头按钮的 tooltip（core floatingOutline.css 自绘）：默认气泡是近黑 #18181b，
+   暗色下卡片底 --color-bg = --dt-raised(#1e1e1e)，两者只差 3 阶灰 → 气泡整个糊进卡片、只剩投影。
+   抬到 --dt-hover(#303030) 与卡片拉开层次，文字用 --dt-text。 */
+html[data-theme="dark"] .flowdoc-outline {
+  --flowdoc-tooltip-bg: var(--dt-hover);
+  --flowdoc-tooltip-fg: var(--dt-text);
+}
+
 html[data-theme="dark"] .composer-pill {
   background: var(--dt-raised);
   border-color: var(--dt-border);

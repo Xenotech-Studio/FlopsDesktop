@@ -1215,6 +1215,22 @@ html[data-theme="dark"] .cowriter-doc-pane {
   padding: 0;
 }
 
+/* 本元素只是布局撑条（flex:1 + margin-right:auto 把关闭/更多挤到右端），自身无外观：
+   必须对指针透明。否则它从 --cowriter-doc-bar-inset 起、跨顶栏整条宽度（胶囊右侧几百 px 全是空白）
+   都以 floating-bar 的 z-index:18 吃掉点击 —— 高于其下任何正文层，且因为完全透明，
+   表现为「点在可见元素上却没反应」。已知受害者：浮动大纲展开卡片钉住后压进顶栏的首行
+   （.flowdoc-outline-sticky z-index:12 < 18）。顶渐变遮罩本身是 pointer-events:none，与此无关。
+   真正可交互的只有灰底胶囊（溢出态多包一层 shell），单独收回 auto；
+   特异性 (0,2,0) 显式盖过 `.cowriter-doc-floating-bar > *` 的 (0,1,0)，不靠源码顺序。 */
+.cowriter-doc-floating-bar > .cowriter-doc-tabs {
+  pointer-events: none;
+}
+
+.cowriter-doc-tabs > .cowriter-doc-tabs-scroll-shell,
+.cowriter-doc-tabs > .cowriter-doc-tabs-scroll {
+  pointer-events: auto;
+}
+
 /* 外层不滚动：描边叠层挂在此，避免随 overflow 子树一起位移 */
 .cowriter-doc-tabs-scroll-shell {
   box-sizing: border-box;
@@ -1723,15 +1739,30 @@ html[data-theme="dark"] .cowriter-doc-pane-kebab:hover {
       var(--cowriter-rich-editor-content-inset-top, 64px) - var(--cowriter-rich-editor-top-gap, 12px)
     )
     38px 48px 54px;
-  /* 浮动标题大纲：sticky 钉住点取 0（视口顶），padding-top(52px) 给足跟随空间；tab 条遮挡由 JS 检测补 transform 处理。 */
-  --flowdoc-outline-top: 0px;
+  /* 浮动标题大纲的钉住线。实测口径（无头 Electron 量真 CSS）：钉住后卡片顶 = 本 wrap 的 padding-box 顶
+     + --flowdoc-outline-top（core 的 sticky top 公式已把 padding 抵消掉，见 floatingOutline.css）。
+
+     0px 是硬地板，不能取负 —— 卡片（.flowdoc-outline）是 absolute，包含块是滚动容器内部的
+     .flowdoc-outline-sticky，故被本 wrap 的 overflow:auto 按 padding-box 裁切；负值把卡片顶推到裁切边
+     以上，超出部分既不画也不可命中。实测 -30px：卡片顶 30px 被切掉（"目录" 标题整条消失），
+     余下的首个条目正好落进悬浮顶栏的目录胶囊（z-index:18 > 大纲 12）下被夺走 hover。
+     两者都发生在顶渐变遮罩那一带 —— 因为裁切边与遮罩起点同为 --cowriter-rich-editor-top-gap，
+     看着像"被遮罩挡住"，但遮罩本身 pointer-events:none 且 z-index:1 < 12，从不参与。
+     取 0：卡片顶与遮罩起点齐平、整块画在遮罩之上，零裁切、条目零遮挡。 */
+  --flowdoc-outline-top: -10px;
   --flowdoc-outline-rest-offset: 60px;
   --flowdoc-outline-width: 240px;
 }
 
-/* 多文档模式：tab 悬浮条高约 52px，大纲 pin 线让开 tab 条 */
+/* 多文档模式：tab 悬浮条更高（top-gap 30 / inset-top 92），pin 线下移让开 tab 条；同样不可取负（理由见上） */
 .cowriter-doc-pane:has(.cowriter-doc-tab-segment) .cowriter-rich-editor-wrap {
-  --flowdoc-outline-top: 20px;
+  --flowdoc-outline-top: 13px;
+}
+
+/* 右停靠：pin 线下移让开顶栏右端的 kebab/关闭按钮（z-index:18 > 大纲 12），
+   单多文档 close-slot 底仅差 1px，无需区分。 */
+.cowriter-rich-editor-wrap:has(.flowdoc-outline-sticky.is-right) {
+  --flowdoc-outline-top: 19px;
 }
 
 /* Desktop 浮动大纲字号固定 12px，与左侧目录一致 */
