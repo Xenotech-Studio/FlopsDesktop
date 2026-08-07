@@ -92,6 +92,10 @@ export default function CocoderTerminal({
   sessionRef.current = session;
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
+  // 离线态也走 ref：进不了下面 [deviceId, termId] 的挂载 effect，但 onmessage 里要读最新值
+  // 来抑制离线期间中继反复回的 term_error（否则 scrollback 被红字刷屏，见下）。
+  const offlineRef = useRef(offline);
+  offlineRef.current = offline;
   // 引用相关的入参走 ref：它们进不了下面那个 [deviceId, termId] 的挂载 effect（进了就会重建终端、
   // 断 WS、丢 xterm buffer），但 effect 内的监听器要读到最新值。
   const insertRefRef = useRef(onInsertRef);
@@ -229,7 +233,12 @@ export default function CocoderTerminal({
           const code = msg.exit_code;
           term.write(`\r\n\x1b[90m[进程已退出${code === null || code === undefined ? "" : `，exit code ${code}`}]\x1b[0m\r\n`);
         } else if (msg.type === "term_error") {
-          term.write(`\r\n\x1b[31m[终端] ${String(msg.error || "未知错误")}\x1b[0m\r\n`);
+          // 执行端离线时，中继每次重连都回一条 term_error（executor 未连接）。此时顶角已有
+          // 「执行端离线 · 重连中…」提示，再往 scrollback 写红字纯属刷屏——直接吞掉。
+          // 执行端回来后 PTY 若真出错仍会照常报（那时 offline=false）。
+          if (!offlineRef.current) {
+            term.write(`\r\n\x1b[31m[终端] ${String(msg.error || "未知错误")}\x1b[0m\r\n`);
+          }
         }
       };
       ws.onclose = () => {
