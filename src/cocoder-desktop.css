@@ -2326,8 +2326,8 @@ html[data-theme="dark"] .cocoder-search-upgrade-title { color: var(--color-text,
    置灰用「降不透明度 + 去饱和」传达「暂时不可用」，重试/状态点缀用 --color-warning（琥珀）轻提醒。
    ════════════════════════════════════════════════════════════════════════════ */
 
-/* 根行：整行压暗去饱和；根名/设备名再淡一档。行内的重试徽标不跟着变淡（下面单独提亮）。 */
-.cocoder-tree-row--root.cocoder-tree-row--offline .cocoder-tree-rootmain {
+/* 根行：只压暗文字/图标部分（文件夹名、设备名），操作按钮（搜索/三点/离线）保持不透明度。 */
+.cocoder-tree-row--root.cocoder-tree-row--offline .cocoder-tree-rootmain > *:not(.cocoder-tree-root-actions) {
   opacity: 0.5;
   filter: grayscale(0.6);
 }
