@@ -212,12 +212,15 @@ function snapChatThreadToEndDesktop(scrollRootRef, virtualMessageListRef) {
   });
 }
 
-function scrollThreadIfNearBottomDesktop(scrollRootRef, behavior) {
+/**
+ * 流式跟随贴底。滚不滚由调用方的「跟随意图」(autoFollowRef) 决定，这里不再做距底判定——
+ * 几何距离既挡不住「小步上滚被下一个 token 拽回来」，又会在大块内容一帧撑开时误判成
+ * 「用户已离开底部」而停止跟随。见 autoFollowRef 处注释。
+ */
+function scrollThreadToEndDesktop(scrollRootRef, behavior) {
   const list = scrollRootRef?.current;
   if (!list) return;
-  const threshold = 100;
-  const isNearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < threshold;
-  if (isNearBottom) list.scrollTo({ top: list.scrollHeight, behavior });
+  list.scrollTo({ top: list.scrollHeight, behavior });
 }
 
 function isConversationNotFoundError(e) {
@@ -1041,6 +1044,18 @@ function ChatConversationPanel({
   const fileCardScrollRefs = useRef({});
   const loadedRef = useRef(false);
   const chatAreaRef = useRef(null);
+  /**
+   * 「跟随贴底」意图：true = 新内容到底部就跟过去；用户一上滚就置 false，滚回底部再恢复 true。
+   *
+   * 为什么不能只靠「距底 < 100px」的几何判定（旧做法，形同虚设）：
+   *   流式每个 token 都会重跑贴底 effect。用户用触控板上滚是一小步一小步来的（每个 wheel 事件才几 px），
+   *   每退一步都还在 100px 阈内 → 判为「仍在底部」→ 立刻 smooth 拉回底部 → 下一步又被拉回，
+   *   永远攒不够 100px 逃出去，表现就是「怎么都滚不上去」。
+   *   反过来，一大块工具卡一帧撑开 800px 时几何判定又会误判成「用户已离开底部」而停止跟随。
+   * 所以判据必须是「用户意图」而不是「当前距底多少」：只有用户手势能翻转它，程序滚动不改它
+   * （否则跟随动画自己把 scrollTop 拉回底部，再被判回「在底部」，用户依然逃不掉）。
+   */
+  const autoFollowRef = useRef(true);
   /** 与 Web conversation.active_chat_v2_run_id 一致，供上滚 prepend 后是否 truncate 本地消息 */
   const serverActiveChatV2RunIdRef = useRef(null);
 
@@ -3987,6 +4002,8 @@ function ChatConversationPanel({
   );
 
   const scrollToContextCompressAnchor = useCallback(() => {
+    // 主动跳到摘要分界 = 离开底部去看别处：停掉流式跟随，否则下一个 token 就把人拉回底部
+    autoFollowRef.current = false;
     const doFine = () => {
       scrollChatToContextCompressCentered(chatAreaRef);
     };
@@ -4238,18 +4255,23 @@ function ChatConversationPanel({
     }
     const root = chatAreaRef.current;
     if (!root) return;
-    // 用户刚发消息：无条件贴底（早于 loading 判断，否则被流式跟随的 near-bottom 拦掉）
+    // 用户刚发消息/穿插/队列续发：无条件贴底，并重新开启跟随（发送本身就是「我要看新内容」）
     if (forceSnapOnceRef.current) {
       forceSnapOnceRef.current = false;
+      autoFollowRef.current = true;
       snapChatThreadToEndDesktop(chatAreaRef, virtualMessageListRef);
       return;
     }
+    // 用户已上滚离开底部：流式 token、落库 hydrate、挂起恢复一律不再把他拽回底部。
+    // 这道闸要在所有贴底分支之前——原先「!loading（每轮结束 hydrate）」与「挂起恢复流式」
+    // 两条都是无条件 snap，用户读旧消息时每轮结束/每个 token 都会被弹回底部。
+    if (!autoFollowRef.current) return;
     const streamingFromResumeUi = Boolean(v2ResumeRunId && loading);
     if (bootLoading || !loading || streamingFromResumeUi) {
       snapChatThreadToEndDesktop(chatAreaRef, virtualMessageListRef);
       return;
     }
-    scrollThreadIfNearBottomDesktop(chatAreaRef, "smooth");
+    scrollThreadToEndDesktop(chatAreaRef, "smooth");
   }, [
     isActive,
     messages,
@@ -4283,6 +4305,8 @@ function ChatConversationPanel({
     /* B1：欢迎面板 panelId="" → cid 的"自我接管"不算切换会话，不要清掉用户在 streaming 中
        继续拼的草稿；其它字段在欢迎态本就是空的，重置等价无操作。 */
     if (assignedCidRef.current && assignedCidRef.current === panelId) return;
+    // 换会话：跟随意图复位（上个会话里用户上滚过，不该让新会话一进来就停在半空不贴底）
+    autoFollowRef.current = true;
     composerRef.current?.clear();
     refDataByKeyRef.current = new Map();
     setComposerSnapshot({
@@ -6287,6 +6311,88 @@ function ChatConversationPanel({
   useEffect(() => () => flushComposerDraft(), [flushComposerDraft]);
 
   /**
+   * 「跟随贴底」意图的唯一翻转处（读者是上面那个贴底 useLayoutEffect 里的 autoFollowRef）。
+   *
+   * 判据是用户手势方向，不是当前距底多少：
+   *   · wheel / 触摸 / 上翻键 往上 → 立刻停跟随，并掐断在飞的 smooth 跟随动画
+   *     （不掐的话动画会继续把 scrollTop 拉回底部，用户这一下白滚）；
+   *   · scroll 事件里「向上且已明显离底」→ 停跟随。这条兜住拖滚动条——Blink 不把滚动条上的
+   *     鼠标事件派发给 DOM，wheel/pointer 都收不到，只能从滚动量反推。程序滚动只会往下走
+   *     （跟随贴底 / prepend 锚点恢复），所以「往上」必是用户；scrollHeight 变化的那一拍跳过，
+   *     那是内容增删引起的 scroll anchoring 补偿 / 触底夹取，不是用户意图。
+   *   · 回到底部 → 恢复跟随。但刚做过上滚手势的 REARM_GRACE_MS 内不恢复：触控板一小步才几 px，
+   *     不设这个宽限就会「退一步→仍判在底部→恢复跟随→下个 token 拉回去」，用户永远滚不上去。
+   */
+  useEffect(() => {
+    const el = chatAreaRef.current;
+    if (!el) return undefined;
+
+    const AT_BOTTOM_EPS = 8;       // 视作「就在底部」的距底像素
+    const AWAY_MIN = 8;            // 判「已离底」的最小距底像素
+    const UP_MIN = 4;              // 判「向上滚」的最小位移（滤掉亚像素抖动）
+    const REARM_GRACE_MS = 400;    // 上滚手势后多久内不恢复跟随
+
+    let lastTop = el.scrollTop;
+    let lastH = el.scrollHeight;
+    let lastUserUpAt = 0;
+    let touchY = 0;
+
+    /** 用户明确要往上看：停跟随 + 掐断在飞的跟随动画 */
+    const stopFollow = () => {
+      lastUserUpAt = Date.now();
+      if (!autoFollowRef.current) return;
+      autoFollowRef.current = false;
+      // 设成当前位置即可取消 Blink 的 programmatic smooth 动画；本次 wheel 的默认滚动随后照常生效
+      el.scrollTo({ top: el.scrollTop, behavior: "auto" });
+    };
+
+    const onWheel = (e) => {
+      if (e.deltaY < 0) stopFollow();
+    };
+    const onTouchStart = (e) => {
+      touchY = e.touches?.[0]?.clientY ?? 0;
+    };
+    const onTouchMove = (e) => {
+      const y = e.touches?.[0]?.clientY ?? 0;
+      if (y > touchY + 2) stopFollow(); // 手指下滑 = 内容上滚
+      touchY = y;
+    };
+    const onKeyDown = (e) => {
+      if (e.key === "ArrowUp" || e.key === "PageUp" || e.key === "Home") stopFollow();
+    };
+    const onScroll = () => {
+      const top = el.scrollTop;
+      const h = el.scrollHeight;
+      const prevTop = lastTop;
+      const prevH = lastH;
+      lastTop = top;
+      lastH = h;
+      const dist = h - top - el.clientHeight;
+      if (dist <= AT_BOTTOM_EPS) {
+        if (Date.now() - lastUserUpAt > REARM_GRACE_MS) autoFollowRef.current = true;
+        return;
+      }
+      if (h === prevH && top < prevTop - UP_MIN && dist > AWAY_MIN) {
+        autoFollowRef.current = false;
+      }
+    };
+
+    el.addEventListener("wheel", onWheel, { passive: true });
+    el.addEventListener("touchstart", onTouchStart, { passive: true });
+    el.addEventListener("touchmove", onTouchMove, { passive: true });
+    el.addEventListener("keydown", onKeyDown);
+    el.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      el.removeEventListener("wheel", onWheel);
+      el.removeEventListener("touchstart", onTouchStart);
+      el.removeEventListener("touchmove", onTouchMove);
+      el.removeEventListener("keydown", onKeyDown);
+      el.removeEventListener("scroll", onScroll);
+    };
+    // showWelcomeChrome 翻 false 那次才有 .chat-area-scroll 这个 DOM，须重跑挂上监听
+  }, [panelId, showWelcomeChrome]);
+
+  /**
    * Cmd/Ctrl + ↑↓ 滚动消息区（无论焦点在哪）。
    *
    * 约束：macOS 在 Cmd 按住时会吞掉箭头的 keyup，但浏览器 key-repeat 正常触发。
@@ -6350,6 +6456,9 @@ function ChatConversationPanel({
       const el = chatAreaRef.current;
       if (!el) return;
       const now = Date.now();
+      // 键盘上滚同样是「我要往上看」：停掉流式跟随。这里显式置位而不指望 scroll 事件那条兜底规则——
+      // 它走的是程序 scrollBy，流式期间 scrollHeight 每拍都在变，那条规则会被「高度变了就跳过」滤掉。
+      if (e.key === 'ArrowUp') autoFollowRef.current = false;
 
       // ── 按住中的 repeat：键仍被按下的唯一证据 → 驱动/维持连滚 ──
       if (e.repeat) {
@@ -6373,6 +6482,7 @@ function ChatConversationPanel({
       if (e.key === 'ArrowDown' && lastDownTapTime && now - lastDownTapTime < DBL_TAP_MS) {
         lastDownTapTime = 0;
         stop();
+        autoFollowRef.current = true; // 主动到底 = 重新跟随流式
         el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
         return;
       }
