@@ -1759,10 +1759,18 @@ html[data-theme="dark"] .cowriter-doc-pane-kebab:hover {
   --flowdoc-outline-top: 13px;
 }
 
-/* 右停靠：pin 线下移让开顶栏右端的 kebab/关闭按钮（z-index:18 > 大纲 12），
-   单多文档 close-slot 底仅差 1px，无需区分。 */
+/* 右停靠：pin 线下移让开顶栏右端的 kebab/关闭按钮（z-index:18 > 大纲 12）。
+   单文档基准 20px；多文档（有 tab）区域整体下移需额外抵消，见下一条。
+   默认位置：右停靠停在内容起点上方 7px（左停靠是下方 60px，见上方主规则）。 */
 .cowriter-rich-editor-wrap:has(.flowdoc-outline-sticky.is-right) {
-  --flowdoc-outline-top: 19px;
+  --flowdoc-outline-top: 20px;
+  --flowdoc-outline-rest-offset: -7px;
+}
+/* 右停靠 + 多文档：tab 悬浮条把内容区整体下移（inset-top 64→92 / top-gap 22→30，sticky 公式净 −20px），
+   若不补偿，驻留位会比单文档低 20px。calc 抵消 20px + 留 3px 避让 tab 条。 */
+.cowriter-doc-pane:has(.cowriter-doc-tab-segment)
+  .cowriter-rich-editor-wrap:has(.flowdoc-outline-sticky.is-right) {
+  --flowdoc-outline-top: calc(20px - 7px);
 }
 
 /* Desktop 浮动大纲字号固定 12px，与左侧目录一致 */
