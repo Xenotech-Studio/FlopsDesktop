@@ -1529,6 +1529,9 @@ html[data-theme="dark"] .cocoder-term-panel {
   min-height: 0;
   display: flex;
   flex-direction: column;
+  /* 与终端区同底：终端画面/宿主都是 var(--color-bg)（暗色 = #1e1e1e），
+     tab 列自身不设底会透出 .cocoder-term-panel 的 #161616，故显式对齐 var(--color-bg) */
+  background: var(--color-bg, #ffffff);
   border-left: 1px solid color-mix(in srgb, var(--color-border, #e5e5e5) 55%, transparent);
 }
 .cocoder-term-panel__list-scroll {
