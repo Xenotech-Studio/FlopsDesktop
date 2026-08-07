@@ -991,9 +991,10 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
       </div>
 
       {offline ? (
-        <div className="cocoder-view-offlinebanner" role="status">
-          <WifiOff size={13} aria-hidden />
-          <span>执行端已离线 · 暂为只读，恢复连接后自动同步。</span>
+        <div className="cocoder-view-offline" role="status" aria-live="polite">
+          <WifiOff size={28} aria-hidden />
+          <span>执行端离线</span>
+          <span style={{ fontSize: 11, opacity: 0.55 }}>恢复连接后将自动回到之前的编辑状态</span>
         </div>
       ) : extChanged ? (
         <div className="cocoder-view-extbanner" role="status">

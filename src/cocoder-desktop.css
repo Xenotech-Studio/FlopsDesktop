@@ -859,7 +859,7 @@ html[data-theme="dark"] .left-pane-cocoder .cocoder-tab-overflow-fades::after {
 }
 
 /* ── 文件查看器 ── */
-.cocoder-view { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+.cocoder-view { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; position: relative; }
 /* keep-alive tab 池：非激活文件实例常驻挂载但隐藏（保住内容/滚动/光标/未存改动，切回秒显不重读）。
    display:none 使其退出 flex 布局，激活实例独占整块 body（不与之瓜分高度）。 */
 .cocoder-view--hidden { display: none; }
@@ -2354,25 +2354,28 @@ html[data-theme="dark"] .cocoder-tree-root-action.cocoder-tree-root-action--offl
 }
 
 /* ── 文件查看器离线态 ── */
-/* 已有内容（status ok）时保留内容、仅编辑区整体置灰去饱和，示意「只读不可编辑」。header/banner 不灰，保持可读。 */
-.cocoder-view--offline .cocoder-view-body {
-  opacity: 0.62;
-  filter: grayscale(0.5);
-}
-/* 离线横幅：琥珀低调条，与 .cocoder-view-extbanner 同构（无按钮，靠轮询自动恢复）。 */
-.cocoder-view-offlinebanner {
-  flex-shrink: 0;
+/* 离线全屏遮罩：居中，完全盖住编辑器窗口（与终端离线遮罩「关门」感一致） */
+.cocoder-view--offline .cocoder-view-body { opacity: 0; pointer-events: none; }
+.cocoder-view-offline {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
   display: flex;
+  flex-direction: column;
   align-items: center;
+  justify-content: center;
   gap: 8px;
-  padding: 5px 12px;
-  font-size: 12px;
-  color: var(--color-warning, #c2410c);
-  background: color-mix(in srgb, var(--color-warning, #c2410c) 10%, transparent);
-  border-bottom: 1px solid color-mix(in srgb, var(--color-warning, #c2410c) 30%, transparent);
+  font-size: 13px;
+  pointer-events: none;
+  color: var(--color-text-subtle, #737373);
+  background: var(--color-bg, #fff);
+  border-radius: 4px;
 }
-.cocoder-view-offlinebanner svg { flex-shrink: 0; }
-.cocoder-view-offlinebanner span { flex: 1; min-width: 0; }
+.cocoder-view-offline svg { flex-shrink: 0; opacity: 0.45; }
+html[data-theme="dark"] .cocoder-view-offline {
+  color: var(--dt-text-dim, #969696);
+  background: var(--dt-bg, #1e1e1e);
+}
 /* 离线读取占位（内容未就位时）：柔和灰提示，压掉刺眼的「读取失败」。 */
 .cocoder-view-hint--offline { color: var(--color-text-tertiary); }
 /* 保存指示器离线徽标：琥珀，与「只读」灰做区分。 */
