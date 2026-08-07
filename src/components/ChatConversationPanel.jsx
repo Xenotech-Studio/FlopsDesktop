@@ -3336,6 +3336,18 @@ function ChatConversationPanel({
     [persistCocoderLayout],
   );
 
+  /** 执行端离线自动切终端：当前激活终端所属执行端刚离线（被全屏离线遮罩「关门」盖住）时，
+   *  若还有别的终端 tab 的执行端在线，自动切到第一个在线终端，避免停在盖死的终端上。
+   *  只在终端 tab 之间切（不碰文件 tab）；全部终端都离线则原地不动。由 cocoderOfflineDeviceIds 变化驱动。 */
+  useEffect(() => {
+    const activeKey = String(cocoderActiveTermKey || "").trim();
+    if (!activeKey) return;
+    const active = cocoderTerminals.find((t) => t.key === activeKey);
+    if (!active || !active.deviceId || !cocoderOfflineDeviceIds.has(active.deviceId)) return; // 无激活终端 / 仍在线
+    const live = cocoderTerminals.find((t) => t.deviceId && !cocoderOfflineDeviceIds.has(t.deviceId));
+    if (live) selectCocoderTerminal(live.key);
+  }, [cocoderOfflineDeviceIds, cocoderTerminals, cocoderActiveTermKey, selectCocoderTerminal]);
+
   /** 终端列表里双击名称改名：更新名字表 + 落库（名字编码进 term key 持久化）。空名 = 取消不生效。 */
   const renameCocoderTerminal = useCallback(
     (key, rawName) => {
