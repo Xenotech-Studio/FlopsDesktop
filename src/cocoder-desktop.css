@@ -2368,13 +2368,11 @@ html[data-theme="dark"] .cocoder-tree-root-action.cocoder-tree-root-action--offl
   font-size: 13px;
   pointer-events: none;
   color: var(--color-text-subtle, #737373);
-  background: var(--color-bg, #fff);
   border-radius: 4px;
 }
 .cocoder-view-offline svg { flex-shrink: 0; opacity: 0.45; }
 html[data-theme="dark"] .cocoder-view-offline {
   color: var(--dt-text-dim, #969696);
-  background: var(--dt-bg, #1e1e1e);
 }
 /* 离线读取占位（内容未就位时）：柔和灰提示，压掉刺眼的「读取失败」。 */
 .cocoder-view-hint--offline { color: var(--color-text-tertiary); }
@@ -2405,11 +2403,9 @@ html[data-theme="dark"] .cocoder-view-offline {
   font-size: 13px;
   pointer-events: none;
   color: var(--color-text-subtle, #737373);
-  background: var(--color-bg, #fff);
   border-radius: 4px;
 }
 .cocoder-terminal-offline svg { flex-shrink: 0; opacity: 0.45; }
 html[data-theme="dark"] .cocoder-terminal-offline {
   color: var(--dt-text-dim, #969696);
-  background: var(--dt-bg, #1e1e1e);
 }
