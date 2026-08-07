@@ -2373,7 +2373,7 @@ html[data-theme="dark"] .cocoder-tree-root-action.cocoder-tree-root-action--offl
   color: var(--color-text-subtle, #737373);
   border-radius: 4px;
 }
-.cocoder-view-offline svg { flex-shrink: 0; opacity: 0.45; }
+.cocoder-view-offline svg { flex-shrink: 0; }
 html[data-theme="dark"] .cocoder-view-offline {
   color: var(--dt-text-dim, #969696);
 }
@@ -2408,7 +2408,7 @@ html[data-theme="dark"] .cocoder-view-offline {
   color: var(--color-text-subtle, #737373);
   border-radius: 4px;
 }
-.cocoder-terminal-offline svg { flex-shrink: 0; opacity: 0.45; }
+.cocoder-terminal-offline svg { flex-shrink: 0; }
 html[data-theme="dark"] .cocoder-terminal-offline {
   color: var(--dt-text-dim, #969696);
 }
