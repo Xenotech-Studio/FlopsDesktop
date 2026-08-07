@@ -306,6 +306,20 @@ html[data-theme="dark"] .cocoder-tree-root-action.cocoder-tree-root-safe:hover {
 .cocoder-tree-root-menu-item:hover { background: var(--color-bg-muted, #f3f4f6); }
 .cocoder-tree-menu-item-icon { display: inline-flex; align-items: center; margin-right: 6px; flex-shrink: 0; }
 
+/* 执行端离线时需在线才可用的菜单项（打开终端 / Git Graph）置灰：not-allowed + 压暗 + 静音色，
+   且屏蔽 hover 高亮（否则看着像可点）。点击在 JSX 里 aria-disabled + onClick 提前 return 拦掉，
+   仍保留指针事件让外层 UsageHoverTooltip 能在悬停时弹「执行端离线」——原生 disabled 会吞掉 hover。 */
+.cocoder-tree-root-menu-item--disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+  color: var(--color-text-subtle, var(--color-text-muted, #9ca3af));
+}
+.cocoder-tree-root-menu-item--disabled:hover { background: transparent; }
+/* 离线 tooltip 包裹层撑满菜单宽：UsageHoverTooltip 触发 span 默认 display:inline 会把 width:100%
+   的菜单项收成内容宽（hover 区缩水、右侧留白）；置 block 让按钮保持整行宽。在线时 content 为空、
+   组件直接透传 children 不套 span，天然满宽，无需此类。 */
+.cocoder-tree-root-menu-item-tip { display: block; }
+
 /* 菜单内：隐藏通用忽略项开关行（复选框 + 齿轮）。所有色值走 :root 级跨主题变量 + fallback。 */
 .cocoder-tree-menu-toggle {
   display: flex;
