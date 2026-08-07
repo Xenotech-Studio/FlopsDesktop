@@ -397,8 +397,9 @@ export default function CocoderTerminal({
       <div className="cocoder-terminal-screen" ref={hostRef} />
       {offline ? (
         <div className="cocoder-terminal-offline" role="status" aria-live="polite">
-          <WifiOff size={12} aria-hidden />
-          <span>执行端离线 · 重连中…</span>
+          <WifiOff size={28} aria-hidden />
+          <span>执行端离线</span>
+          <span style={{ fontSize: 11, opacity: 0.55 }}>恢复连接后将自动回到之前的会话</span>
         </div>
       ) : null}
       {/* 选区浮动菜单：portal 到 body 用视口坐标定位——终端面板自身 overflow:hidden，
