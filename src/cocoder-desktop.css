@@ -2334,7 +2334,6 @@ html[data-theme="dark"] .cocoder-search-upgrade-title { color: var(--color-text,
 /* 离线徽标兼重试按钮：琥珀点缀，hover 加淡底，明确「可点重试」。 */
 .cocoder-tree-root-action.cocoder-tree-root-action--offline {
   color: var(--color-text-subtle, #737373);
-  opacity: 0.9;
 }
 .cocoder-tree-root-action.cocoder-tree-root-action--offline:hover {
   background: var(--color-bg-tertiary);
