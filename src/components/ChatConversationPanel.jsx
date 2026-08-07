@@ -3351,29 +3351,36 @@ function ChatConversationPanel({
     [persistCocoderLayout],
   );
 
-  /** 执行端离线自动切终端：当前激活终端所属执行端刚离线（被全屏离线遮罩「关门」盖住）时，
-   *  若还有别的终端 tab 的执行端在线，自动切到第一个在线终端，避免停在盖死的终端上。
-   *  只在终端 tab 之间切（不碰文件 tab）；全部终端都离线则原地不动。由 cocoderOfflineDeviceIds 变化驱动。 */
+  /** 首次恢复布局时的一次性离线纠正：Cocoder 布局从上次会话恢复（active file/term 取自
+   *  layout.cocoder.active_file / active_term）后，若那台执行端此时已离线，把激活项纠正到
+   *  第一个仍在线设备的 tab，避免停在刚恢复就盖死的 tab 上。
+   *  只发生这一次（cocoderDevicesLoaded 首次为 true 时）；之后用户手动切到离线 tab 不再自动切走，
+   *  离线 tab 由全屏遮罩呈现，用户可自行决定。 */
+  const cocoderInitialRestoreSwitchRef = useRef(false);
   useEffect(() => {
-    const activeKey = String(cocoderActiveTermKey || "").trim();
-    if (!activeKey) return;
-    const active = cocoderTerminals.find((t) => t.key === activeKey);
-    if (!active || !active.deviceId || !cocoderOfflineDeviceIds.has(active.deviceId)) return; // 无激活终端 / 仍在线
-    const live = cocoderTerminals.find((t) => t.deviceId && !cocoderOfflineDeviceIds.has(t.deviceId));
-    if (live) selectCocoderTerminal(live.key);
-  }, [cocoderOfflineDeviceIds, cocoderTerminals, cocoderActiveTermKey, selectCocoderTerminal]);
-
-  /** 执行端离线自动切文件 tab：当前激活文件/git tab 所属执行端刚离线（被离线遮罩「关门」盖住）时，
-   *  若还有别的文件 tab 的执行端在线，自动切到第一个在线文件 tab，避免停在盖死的 tab 上。
-   *  只在文件 tab 之间切（不碰终端）；全部文件 tab 都离线则原地不动。由 cocoderOfflineDeviceIds 变化驱动。 */
-  useEffect(() => {
-    const activeKey = String(cocoderActiveFileKey || "").trim();
-    if (!activeKey) return;
-    const active = cocoderOpenFiles.find((f) => f.key === activeKey);
-    if (!active || !active.deviceId || !cocoderOfflineDeviceIds.has(active.deviceId)) return; // 无激活文件 / 仍在线
-    const live = cocoderOpenFiles.find((f) => f.deviceId && !cocoderOfflineDeviceIds.has(f.deviceId));
-    if (live) selectCocoderFile(live.key);
-  }, [cocoderOfflineDeviceIds, cocoderOpenFiles, cocoderActiveFileKey, selectCocoderFile]);
+    if (cocoderInitialRestoreSwitchRef.current) return;
+    if (!cocoderDevicesLoaded) return; // 设备列表未就绪：等首拉完成再纠正（不误判）
+    cocoderInitialRestoreSwitchRef.current = true; // 无论有无可纠正项，只跑一次
+    // 文件 tab：恢复出的 active 若设备离线 → 切到第一个在线文件 tab
+    const activeFileKey = String(cocoderActiveFileKey || "").trim();
+    if (activeFileKey) {
+      const af = cocoderOpenFiles.find((f) => f.key === activeFileKey);
+      if (af && af.deviceId && cocoderOfflineDeviceIds.has(af.deviceId)) {
+        const liveFile = cocoderOpenFiles.find((f) => f.deviceId && !cocoderOfflineDeviceIds.has(f.deviceId));
+        if (liveFile) selectCocoderFile(liveFile.key);
+      }
+    }
+    // 终端：恢复出的 active 若设备离线 → 切到第一个在线终端
+    const activeTermKey = String(cocoderActiveTermKey || "").trim();
+    if (activeTermKey) {
+      const at = cocoderTerminals.find((t) => t.key === activeTermKey);
+      if (at && at.deviceId && cocoderOfflineDeviceIds.has(at.deviceId)) {
+        const liveTerm = cocoderTerminals.find((t) => t.deviceId && !cocoderOfflineDeviceIds.has(t.deviceId));
+        if (liveTerm) selectCocoderTerminal(liveTerm.key);
+      }
+    }
+  }, [cocoderDevicesLoaded, cocoderOfflineDeviceIds, cocoderOpenFiles, cocoderActiveFileKey,
+      cocoderTerminals, cocoderActiveTermKey, selectCocoderFile, selectCocoderTerminal]);
 
   /** 终端列表里双击名称改名：更新名字表 + 落库（名字编码进 term key 持久化）。空名 = 取消不生效。 */
   const renameCocoderTerminal = useCallback(
