@@ -88,6 +88,24 @@ export function rootFromId(id) {
   return { id: String(id), deviceId, path, label: pathBasename(path) || path || "(root)" };
 }
 
+/**
+ * 绝对路径 childAbs 是否落在根目录 rootAbs 之内（含等于根本身）。
+ * 归一化分隔符（\ → /）+ 去尾斜杠后按「路径分段」前缀比对（root + "/"），避免 /a/foo 命中 /a/foobar
+ * 这类假阳性。任一侧看着像 Windows 路径（盘符/UNC/纯反斜杠）时大小写不敏感。
+ * 仅比对路径字符串本身，不判 deviceId——调用方须先确认同一执行端再调。
+ */
+export function isPathWithinRoot(childAbs, rootAbs) {
+  const norm = (p) => String(p || "").replace(/\\/g, "/").replace(/\/+$/, "");
+  let child = norm(childAbs);
+  let root = norm(rootAbs);
+  if (!child || !root) return false;
+  if (looksLikeWindowsPath(childAbs) || looksLikeWindowsPath(rootAbs)) {
+    child = child.toLowerCase();
+    root = root.toLowerCase();
+  }
+  return child === root || child.startsWith(`${root}/`);
+}
+
 /* ───────────────────────── 通道调用 ───────────────────────── */
 
 /**

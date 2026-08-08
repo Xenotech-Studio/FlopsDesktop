@@ -48,7 +48,7 @@ import CocoderPane from "./CocoderPane.jsx";
 import CocoderFileTree from "./CocoderFileTree.jsx";
 import CocoderAddRootModal from "./CocoderAddRootModal.jsx";
 import MessageDetailsModal from "./MessageDetailsModal.jsx";
-import { rootFromId, rootIdFor, parseRootId, pathBasename, cocoderListDevices } from "../lib/cocoderFs.js";
+import { rootFromId, rootIdFor, parseRootId, pathBasename, isPathWithinRoot, cocoderListDevices } from "../lib/cocoderFs.js";
 import {
   isTerminalKey,
   parseTerminalKey,
@@ -1560,6 +1560,15 @@ function ChatConversationPanel({
   /** 点击 agent 回复里的代码引用 → 打开 Cocoder 文件后要 reveal+高亮的目标（{nonce,fileKey,lineStart,lineEnd}|null）。 */
   const [cocoderRevealTarget, setCocoderRevealTarget] = useState(null);
   const cocoderRevealNonceRef = useRef(0);
+  /** 代码引用跳转落到工作区外时的提示 toast（黑底白字，cocoder 区底部飘出，约 3s 自动消失）。 */
+  const [cocoderRefToast, setCocoderRefToast] = useState(null); // string | null
+  const cocoderRefToastTimerRef = useRef(null);
+  useEffect(
+    () => () => {
+      if (cocoderRefToastTimerRef.current) clearTimeout(cocoderRefToastTimerRef.current);
+    },
+    [],
+  );
   /** tab 右键「在文件树中定位」目标（{deviceId,path,nonce}|null）：inline 抽屉树与宽树外置列共用一份，
    *  nonce 递增确保同一文件重复定位也触发。state 提升到此，因两种布局下生效的树分属不同组件。 */
   const [cocoderTreeReveal, setCocoderTreeReveal] = useState(null);
@@ -1666,6 +1675,9 @@ function ChatConversationPanel({
     () => cocoderOpenProjectIds.filter((id) => id !== "cocoder" && String(id).includes(":")).map(rootFromId),
     [cocoderOpenProjectIds],
   );
+  // 实时快照：openCocoderRef 校验「引用路径是否在工作区内」时读当前根（不进 useCallback 依赖，闭包不过期）。
+  const cocoderRootsRef = useRef(cocoderRoots);
+  cocoderRootsRef.current = cocoderRoots;
   /** 当前激活文件 { deviceId, path } | null：由 activeFileKey 派生（key 与 root id 同构，parseRootId 可拆）。
    *  active tab 是 git 窗口时返回 null——文件查看器让位给 git 视图（叠层覆盖 body）。 */
   const cocoderActiveFile = useMemo(
@@ -3544,6 +3556,18 @@ function ChatConversationPanel({
       const dev = String(deviceId || "").trim();
       const p = String(path || "").trim();
       if (!dev || !p) return;
+      // 前置校验：引用路径必须落在当前工作区某个根内（同执行端）。否则直接 openCocoderFile 会走 persist——
+      // 工作区无根时 persist 以空 project_ids 落库 → 服务端把 cocoder 桶重建为 default，全部根/文件/终端 tab
+      // 尽失（FlowTask a61f5cd7 前置）。越界引用（agent 给出的路径不在已打开根内）一律拒开并飘 toast 提示。
+      const inWorkspace = cocoderRootsRef.current.some(
+        (r) => r.deviceId === dev && isPathWithinRoot(p, r.path),
+      );
+      if (!inWorkspace) {
+        setCocoderRefToast(`「${pathBasename(p) || p}」不在已打开的工作区内，请先在 Cocoder 中添加对应文件夹为根`);
+        if (cocoderRefToastTimerRef.current) clearTimeout(cocoderRefToastTimerRef.current);
+        cocoderRefToastTimerRef.current = setTimeout(() => setCocoderRefToast(null), 3200);
+        return;
+      }
       switchLeftPaneMode("cocoder");
       openCocoderFile({ deviceId: dev, path: p }, { preview: !!preview });
       const ls = Number(lineStart) || 1;
@@ -7062,6 +7086,11 @@ function ChatConversationPanel({
         {dropFolderHint ? (
           <div className="chat-drop-folder-toast" role="status">
             文件夹不能作为附件上传，请拖到左侧「作为本地地址引用」
+          </div>
+        ) : null}
+        {cocoderRefToast ? (
+          <div className="chat-drop-folder-toast" role="status">
+            {cocoderRefToast}
           </div>
         ) : null}
       <div className="chat-body-main__stack">
