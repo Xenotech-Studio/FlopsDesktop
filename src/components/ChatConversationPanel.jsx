@@ -5148,7 +5148,7 @@ function ChatConversationPanel({
           wrapOnEvent,
           abortController.signal,
         ),
-        900000,
+        Infinity,
         "响应超时：已自动结束本轮请求，请重试。（含 Cursor 分析时建议留足 15 分钟）",
       );
 
@@ -5346,7 +5346,7 @@ function ChatConversationPanel({
           session.onEvent,
           abortController.signal,
         ),
-        900000,
+        Infinity,
         "响应超时：已自动结束本轮请求，请重试。（含 Cursor 分析时建议留足 15 分钟）",
       );
 
@@ -5481,7 +5481,7 @@ function ChatConversationPanel({
           session.onEvent,
           abortController.signal,
         ),
-        900000,
+        Infinity,
         "响应超时：已自动结束本轮请求，请重试。（含 Cursor 分析时建议留足 15 分钟）",
       );
 

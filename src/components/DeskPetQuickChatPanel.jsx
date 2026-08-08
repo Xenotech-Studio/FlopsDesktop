@@ -231,7 +231,7 @@ export default function DeskPetQuickChatPanel({
           },
           ac.signal,
         ),
-        900000,
+        Infinity,
         "响应超时，请重试。",
       );
       const finalText = accumulated.trim() ? accumulated.trim() : "（无文字回复）";

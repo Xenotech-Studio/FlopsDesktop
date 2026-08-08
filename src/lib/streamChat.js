@@ -2,6 +2,7 @@ import { fetchRuntimeCoreOrV1 } from "./runtimeCoreOrV1Fetch.js";
 import { markSseConnected, markFirstSseEvent } from "./regenerateTimer.js";
 
 export function withTimeout(promise, ms, message) {
+  if (!isFinite(ms) || ms <= 0) return promise;
   let timerId;
   const timeoutPromise = new Promise((_, reject) => {
     timerId = setTimeout(() => reject(new Error(message)), ms);
