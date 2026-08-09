@@ -16,6 +16,7 @@ import WelcomeDialog from "./components/WelcomeDialog.jsx";
 import EncryptionReloginOverlay from "./components/EncryptionReloginOverlay.jsx";
 import SettingsTab from "./components/SettingsTab.jsx";
 import ChatTab from "./components/ChatTab.jsx";
+import BrowserPanel from "./components/BrowserPanel.jsx";
 import { RemoteMicProvider } from "./lib/remoteMicStore.jsx";
 import { LocalDictationProvider } from "./lib/localDictationStore.jsx";
 import BeaconReporter from "./lib/BeaconReporter.jsx";
@@ -2536,6 +2537,13 @@ function App() {
                 </button>
                 <button
                   type="button"
+                  onClick={() => selectMainTab("browser")}
+                  className={`tab-button${activeTab === "browser" ? " is-active" : ""}`}
+                >
+                  浏览器
+                </button>
+                <button
+                  type="button"
                   onClick={() => selectMainTab("settings")}
                   className={`tab-button${activeTab === "settings" ? " is-active" : ""}`}
                 >
@@ -2630,6 +2638,8 @@ function App() {
               onClearWorkspace={() => { setSelectedProject(null); setDocsOpen(false); }}
             />
           ) : null}
+
+          {session ? <BrowserPanel hidden={activeTab !== "browser"} /> : null}
 
           {session && activeTab === "settings" ? (
             <SettingsTab

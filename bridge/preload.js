@@ -42,6 +42,21 @@ contextBridge.exposeInMainWorld("flopsCore", {
       return "";
     }
   },
+  // 内建浏览器（browser use）：渲染层控制标签页/导航/锚点跟随；agent 侧走 python_core 反向通道。
+  browser: {
+    command: (command, args) => ipcRenderer.invoke("browser:command", { command, args }),
+    setBounds: (rect) => ipcRenderer.invoke("browser:command", { command: "view.setBounds", args: rect }),
+    setVisible: (visible) => ipcRenderer.invoke("browser:command", { command: "view.setVisible", args: { visible } }),
+    onState: (cb) => {
+      const listener = (_e, data) => {
+        try {
+          cb(data);
+        } catch (_err) {}
+      };
+      ipcRenderer.on("browser:state", listener);
+      return () => ipcRenderer.removeListener("browser:state", listener);
+    },
+  },
   login: (payload) => ipcRenderer.invoke("core:auth:login", payload),
   logout: () => ipcRenderer.invoke("core:auth:logout"),
   session: () => ipcRenderer.invoke("core:auth:session"),

@@ -61,6 +61,7 @@ from ..skill_invoke_prepare import (
     parse_skill_md_frontmatter,
 )
 from ..powershell_help_reference import build_local_powershell_help_result
+from .browser_bridge import browser_bridge_available, call_browser
 from ..chat_payload import (
     normalize_outbound_message,
     outbound_message_is_nonempty,
@@ -1113,6 +1114,10 @@ class RuntimeService:
             caps.append("executor.command.conda")
         if _detect_wsl_available():
             caps.append("executor.command.wsl")
+        # 内建浏览器（browser use）：仅当跑在带反向通道的 FlopsDesktop 外壳里才上报，
+        # 从而后端只对桌面执行端暴露 local_browser_* 工具包。
+        if browser_bridge_available():
+            caps.append("executor.browser")
         return caps
 
     def _device_info(self) -> Dict[str, str]:
@@ -5048,6 +5053,87 @@ class RuntimeService:
         name = str(raw_name).strip() if raw_name is not None else ""
         return {"success": True, "id": str(r.get("id") or did), "name": name or None}
 
+    def _run_local_browser_tool(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """内建浏览器工具（browser use）：转发到 Electron 主进程回环反向通道执行。
+
+        截图工具特殊：从主进程拿回 base64 PNG，落临时文件后复用 local_read_file 的
+        视觉上传路径（_read_image_for_agent_vision），让下一轮 LLM 直接看到画面。
+        """
+        a = arguments if isinstance(arguments, dict) else {}
+        if not browser_bridge_available():
+            return {"ok": False, "error": "内建浏览器不可用：请在 FlopsDesktop 应用内运行执行端。"}
+
+        if tool_name == "local_browser_screenshot":
+            res = call_browser("screenshot", {"id": a.get("tab_id")}, timeout=30.0)
+            if not res.get("ok"):
+                return res
+            b64 = res.get("base64") or ""
+            if not b64:
+                return {"ok": False, "error": "screenshot returned empty image"}
+            import tempfile
+
+            tmp_path = None
+            try:
+                data = base64.b64decode(b64)
+                fd, tmp_name = tempfile.mkstemp(suffix=".png", prefix="flops-browser-shot-")
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                tmp_path = Path(tmp_name)
+                vision = self._read_image_for_agent_vision(tmp_path)
+                if isinstance(vision, dict) and res.get("url"):
+                    vision["page_url"] = res.get("url")
+                return vision
+            except Exception as e:  # noqa: BLE001 - 统一回一个稳定 dict
+                return {"ok": False, "error": f"screenshot save/upload failed: {e}"}
+            finally:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+        if tool_name == "local_browser_navigate":
+            return call_browser(
+                "navigate",
+                {"url": a.get("url"), "action": a.get("action"), "new_tab": bool(a.get("new_tab"))},
+            )
+        if tool_name == "local_browser_read":
+            return call_browser(
+                "read",
+                {"max_chars": a.get("max_chars"), "max_elements": a.get("max_elements")},
+            )
+        if tool_name == "local_browser_click":
+            return call_browser("click", {"ref": a.get("ref")})
+        if tool_name == "local_browser_type":
+            return call_browser(
+                "type",
+                {
+                    "ref": a.get("ref"),
+                    "text": a.get("text"),
+                    "submit": bool(a.get("submit")),
+                    "clear": a.get("clear", True),
+                },
+            )
+        if tool_name == "local_browser_scroll":
+            return call_browser(
+                "scroll", {"direction": a.get("direction") or "down", "amount": a.get("amount")}
+            )
+        if tool_name == "local_browser_press_key":
+            return call_browser("press_key", {"key": a.get("key") or "Enter"})
+        if tool_name == "local_browser_tabs":
+            op = str(a.get("op") or "list").strip()
+            cmd = {
+                "list": "tab.list",
+                "new": "tab.new",
+                "select": "tab.activate",
+                "close": "tab.close",
+            }.get(op)
+            if not cmd:
+                return {"ok": False, "error": f"unknown tabs op: {op}"}
+            return call_browser(cmd, {"id": a.get("id"), "url": a.get("url")})
+
+        return {"ok": False, "error": f"unknown browser tool: {tool_name}"}
+
     def _run_local_tool_task(
         self,
         tool_name: str,
@@ -5056,6 +5142,8 @@ class RuntimeService:
         stream_sender: Optional[Any] = None,
         meta_sender: Optional[Any] = None,
     ) -> Dict[str, Any]:
+        if tool_name.startswith("local_browser_"):
+            return self._run_local_browser_tool(tool_name, arguments)
         if tool_name == "local_exec_command":
             tid = (task or {}).get("task_id") if isinstance(task, dict) else None
             # background 分支需要 conversation_id 以便服务端反查归属；通过 payload 私字段透传

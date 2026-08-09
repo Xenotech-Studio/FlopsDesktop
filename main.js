@@ -19,6 +19,7 @@ const settings = require("./main/settings");
 const launchAgent = require("./main/launchAgent");
 const runtime = require("./main/runtime");
 const { registerIpcHandlers } = require("./main/ipcHandlers");
+const browserView = require("./main/browserView");
 const { warmupMacosFilesystemPrivacyProbes } = require("./main/macosFilesystemPrivacyProbe");
 
 // GPU 加速: Electron 默认 blocklist 会关掉 M 芯片的硬件合成，强制软件渲染
@@ -1090,6 +1091,10 @@ function setupAutoUpdater() {
 
 app.whenReady().then(async () => {
   cleanupOldPathInstancesBestEffort();
+  // 内建浏览器反向通道：须在 spawn python_core 之前起好（await 确保 env 已写入），
+  // 端口/token 才能随 env 继承给 Core。
+  browserView.configure({ getMainWindow, app });
+  await browserView.startBridgeServer();
   const winCloseSetting = settings.readWindowCloseSetting();
   destroyWindowOnClose = winCloseSetting.destroyWindowOnClose;
 
@@ -1139,6 +1144,7 @@ app.whenReady().then(async () => {
       reregisterGlobalQuickOpenShortcut,
     });
     floatBall.registerIpcHandlers(ipcMain);
+    browserView.registerIpcHandlers(ipcMain);
     setupMainMenu();
     registerGlobalQuickOpenShortcut();
     floatBall.showIfEnabled();
@@ -1172,6 +1178,7 @@ app.whenReady().then(async () => {
     reregisterGlobalQuickOpenShortcut,
   });
   floatBall.registerIpcHandlers(ipcMain);
+  browserView.registerIpcHandlers(ipcMain);
   setupMainMenu();
   createWindow();
   floatBall.showIfEnabled();
@@ -1181,6 +1188,7 @@ app.whenReady().then(async () => {
 
 app.on("will-quit", () => {
   globalShortcut.unregisterAll();
+  browserView.destroyAll();
 });
 
 app.on("before-quit", (event) => {
