@@ -36,6 +36,8 @@ export default function BrowserPanel({ hidden, conversationId = "" }) {
   const sendBounds = useCallback(() => {
     if (!browser || !anchorRef.current) return;
     const r = anchorRef.current.getBoundingClientRect();
+    // 隐藏时 rect 为 0：不发 0 锚点（显隐由 setVisible 控制），避免清掉共享组（最大化）的有效 bounds。
+    if (!(r.width > 0 && r.height > 0)) return;
     browser.setBounds({ x: r.x, y: r.y, width: r.width, height: r.height }, groupKey);
   }, [browser, groupKey]);
 

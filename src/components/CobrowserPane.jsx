@@ -50,6 +50,9 @@ export default function CobrowserPane({
   const sendBounds = useCallback(() => {
     if (!browser || !anchorRef.current) return;
     const r = anchorRef.current.getBoundingClientRect();
+    // 离屏/收起时 rect 为 0：不发送 0 锚点（显隐由 setVisible 控制）。否则会把该组 bounds 清成 0，
+    // 在「最大化」共享同一组的场景下会把全屏视图也挤成 0 → 黑屏。
+    if (!(r.width > 0 && r.height > 0)) return;
     browser.setBounds({ x: r.x, y: r.y, width: r.width, height: r.height }, conversationId);
   }, [browser, conversationId]);
 

@@ -59,17 +59,14 @@ function getGroup(gkey) {
   const key = gkey || GLOBAL_GROUP;
   let g = groups.get(key);
   if (!g) {
-    g = { tabs: new Map(), activeTabId: null, controlHolder: "idle" };
+    // visible / bounds 是「每组」的显隐与锚点矩形（不能用模块全局单例）：全屏浏览器 tab（__global__ 组）
+    // 与某对话的 Cobrowser 左栏（conversationId 组）是不同组、各自的原生视图；一个组隐藏自己绝不能
+    // 波及另一个组，否则切换时会把对方视图也 setVisible(false) → 黑屏。
+    g = { tabs: new Map(), activeTabId: null, controlHolder: "idle", visible: false, bounds: null };
     groups.set(key, g);
   }
   return g;
 }
-
-// 渲染层锚点：面板可见时 view 用 currentBounds 显示；隐藏时保留真实尺寸、仅 setVisible(false)。
-// 同一时刻只有一个组的列在前台可见（visibleGroupKey）；后台组的标签存活但不绘制。
-let panelVisible = false;
-let currentBounds = { x: 0, y: 0, width: 0, height: 0 };
-let visibleGroupKey = null;
 
 const MUTATING_COMMANDS = new Set([
   "navigate",
@@ -119,20 +116,36 @@ function roundRect(r) {
  * 关键：活动 tab 始终保持“真实非零尺寸”（面板隐藏时也是），保证页面 layout 有效——否则
  * read 的元素测量 / click 坐标 / 截图在浏览器 tab 非前台时全部失效（agent 在聊天页驱动浏览器的主流程）。
  * “是否显示给用户看”改由 setVisible 控制，而不是把尺寸压成 0。
- * 多组：仅 visibleGroupKey 组的活动 tab 真正显示，其余组标签存活但 setVisible(false)。
+ * 多组：每个组各自的 visible / bounds（不再是模块全局单例）；一个组只影响自己的活动 tab 显隐与位置。
+ * 组无有效锚点（bounds 为空或 0 面积）时：该组的活动 tab 停在 DEFAULT_HIDDEN_BOUNDS 且不显示——
+ * 既保住页面 layout 供 agent 离屏操作，又不会以 1280×800 糊在窗口左上角遮住前台组。
  */
+function hasArea(b) {
+  return !!b && Number(b.width) > 0 && Number(b.height) > 0;
+}
 function applyBounds() {
-  const hasReal = currentBounds.width > 0 && currentBounds.height > 0;
-  const real = hasReal ? roundRect(currentBounds) : DEFAULT_HIDDEN_BOUNDS;
-  for (const [gkey, group] of groups) {
+  for (const [, group] of groups) {
+    const onscreen = hasArea(group.bounds);
+    const real = onscreen ? roundRect(group.bounds) : DEFAULT_HIDDEN_BOUNDS;
     for (const [id, tab] of group.tabs) {
       const isActive = id === group.activeTabId;
-      const show = isActive && panelVisible && gkey === visibleGroupKey;
+      const show = isActive && group.visible && onscreen;
       try {
         tab.view.setBounds(real);
         if (typeof tab.view.setVisible === "function") {
           tab.view.setVisible(show);
         }
+        // 由隐藏切到显示时补一帧 setBounds，规避 WebContentsView 重新显示偶发黑帧（内容未合成）。
+        if (show && tab._shown !== true) {
+          setTimeout(() => {
+            try {
+              if (hasArea(group.bounds) && id === group.activeTabId && group.visible) {
+                tab.view.setBounds(roundRect(group.bounds));
+              }
+            } catch (_e) {}
+          }, 0);
+        }
+        tab._shown = show;
       } catch (_e) {}
     }
   }
@@ -345,7 +358,6 @@ function destroyGroup(gkey) {
     closeTab(group, gkey, id);
   }
   groups.delete(gkey);
-  if (visibleGroupKey === gkey) visibleGroupKey = null;
   return true;
 }
 
@@ -665,21 +677,19 @@ async function waitForIdle(tab, timeoutMs) {
 async function runCommand(command, a, group, gkey, ctx) {
   const isAgent = ctx.origin === "agent";
   switch (command) {
-    // 渲染层专用：锚点跟随 / 显隐（始终作用于「发起测量的那个组」= 当前前台列）
+    // 渲染层专用：锚点跟随 / 显隐（每组各自的 bounds / visible，互不影响别的组）
     case "view.setBounds": {
-      currentBounds = {
+      group.bounds = {
         x: a.x || 0,
         y: a.y || 0,
         width: a.width || 0,
         height: a.height || 0,
       };
-      visibleGroupKey = gkey;
       applyBounds();
       return { ok: true };
     }
     case "view.setVisible": {
-      panelVisible = !!a.visible;
-      if (a.visible) visibleGroupKey = gkey;
+      group.visible = !!a.visible;
       applyBounds();
       return { ok: true };
     }
@@ -852,7 +862,7 @@ async function execCommand(command, args, ctx) {
   const mutating = MUTATING_COMMANDS.has(command);
   const label = COMMAND_LABELS[command] || command;
   const activeBefore = getActiveTab(group);
-  const isVisibleGroup = gkey === visibleGroupKey && panelVisible;
+  const isVisibleGroup = group.visible && hasArea(group.bounds);
 
   if (mutating) {
     group.controlHolder = "agent";
