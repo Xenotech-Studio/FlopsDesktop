@@ -63,7 +63,7 @@ export default function CobrowserPane({
           return;
         }
         // 本机非浏览器执行端、而有远端浏览器执行端在线 → 跨机
-        setCrossMachine({ deviceName: browserDevs[0].name || browserDevs[0].deviceId });
+        setCrossMachine({ deviceId: browserDevs[0].deviceId, deviceName: browserDevs[0].name || browserDevs[0].deviceId });
       } catch {
         if (alive) setCrossMachine(null);
       }
@@ -73,7 +73,43 @@ export default function CobrowserPane({
     };
   }, [session, localDeviceId]);
   const isCross = !!crossMachine;
+  const crossDeviceId = crossMachine?.deviceId || "";
   const anchorRef = useRef(null);
+  const canvasRef = useRef(null);
+  const relayBusyRef = useRef(false);
+  const lastFrameRef = useRef({ cssW: 0, cssH: 0, imgW: 0, imgH: 0 });
+
+  // 跨机中继 RPC：POST /api/cobrowser/exec，经 server 转发到远端 executor 的浏览器（非 LLM 路径）。
+  const relay = useCallback(
+    async (command, cmdArgs = {}) => {
+      const base = String(session?.server_base_url || "").replace(/\/+$/, "");
+      const tok = String(session?.access_token || "").trim();
+      if (!base || !crossDeviceId) return null;
+      try {
+        const res = await fetch(`${base}/api/cobrowser/exec`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...(tok ? { Authorization: `Bearer ${tok}` } : {}) },
+          body: JSON.stringify({ device_id: crossDeviceId, conversation_id: conversationId, command, args: cmdArgs }),
+        });
+        if (!res.ok) return null;
+        return await res.json();
+      } catch {
+        return null;
+      }
+    },
+    [session, crossDeviceId, conversationId],
+  );
+
+  // 统一命令出口：跨机走 relay，同机走本机 IPC。
+  const sendCmd = useCallback(
+    (command, cmdArgs = {}) => {
+      if (isCross) return relay(command, cmdArgs);
+      if (browser) return browser.command(command, cmdArgs, conversationId);
+      return null;
+    },
+    [isCross, relay, browser, conversationId],
+  );
+
   const [tabs, setTabs] = useState([]);
   const [activeId, setActiveId] = useState(null);
   const [address, setAddress] = useState("");
@@ -114,9 +150,9 @@ export default function CobrowserPane({
     } catch (_e) {}
   }, [browser, conversationId]);
 
-  // 订阅主进程状态广播（导航 / 标签 / 接管态），按本会话 groupKey 过滤。
+  // 订阅主进程状态广播（导航 / 标签 / 接管态），按本会话 groupKey 过滤。跨机时以 relay 帧为准，不订本机。
   useEffect(() => {
-    if (!browser) return undefined;
+    if (!browser || isCross) return undefined;
     const off = browser.onState((data) => {
       if (!data || data.groupKey !== myGroupKey) return;
       setTabs(data.tabs || []);
@@ -237,6 +273,90 @@ export default function CobrowserPane({
     return () => window.removeEventListener("flops:cobrowser-reclaim", onReclaim);
   }, [browser, myGroupKey, conversationId, paneActive, sendBounds, refreshState]);
 
+  // 跨机中继：轮询抓帧渲染到 canvas（~5fps，in-flight 守卫），并从帧结果同步标签条/接管态。
+  useEffect(() => {
+    if (!isCross || !paneActive || !crossDeviceId) return undefined;
+    let stopped = false;
+    let timer = null;
+    const tick = async () => {
+      if (stopped) return;
+      if (!relayBusyRef.current) {
+        relayBusyRef.current = true;
+        try {
+          const r = await relay("frame.grab", { quality: 50 });
+          if (r && r.ok) {
+            if (r.base64 && canvasRef.current) {
+              const canvas = canvasRef.current;
+              const img = new Image();
+              img.onload = () => {
+                try {
+                  const ctx = canvas.getContext("2d");
+                  if (canvas.width !== img.width) canvas.width = img.width;
+                  if (canvas.height !== img.height) canvas.height = img.height;
+                  ctx.drawImage(img, 0, 0);
+                  lastFrameRef.current = { cssW: r.cssW || img.width, cssH: r.cssH || img.height, imgW: img.width, imgH: img.height };
+                } catch (_e) {}
+              };
+              img.src = `data:image/jpeg;base64,${r.base64}`;
+            }
+            if (typeof r.controlHolder === "string") setControlHolder(r.controlHolder);
+            if (Array.isArray(r.tabs)) {
+              setTabs(r.tabs);
+              setActiveId(r.activeId || null);
+            }
+          }
+        } catch (_e) {} finally {
+          relayBusyRef.current = false;
+        }
+      }
+      timer = setTimeout(tick, 180);
+    };
+    tick();
+    return () => {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [isCross, paneActive, crossDeviceId, relay]);
+
+  // 跨机：把 canvas 上的鼠标/滚轮/键盘映射成远端窗口 CSS 像素坐标，经 relay 转 CDP input。
+  const canvasToPage = useCallback((e) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return { x: 0, y: 0 };
+    const rect = canvas.getBoundingClientRect();
+    const f = lastFrameRef.current;
+    const w = rect.width || 1;
+    const h = rect.height || 1;
+    const cssW = f.cssW || f.imgW || w;
+    const cssH = f.cssH || f.imgH || h;
+    return { x: Math.round(((e.clientX - rect.left) / w) * cssW), y: Math.round(((e.clientY - rect.top) / h) * cssH) };
+  }, []);
+  const onCanvasClick = useCallback(
+    (e) => {
+      const { x, y } = canvasToPage(e);
+      relay("input.click", { x, y, clickCount: e.detail || 1, button: e.button === 2 ? "right" : e.button === 1 ? "middle" : "left" });
+    },
+    [relay, canvasToPage],
+  );
+  const onCanvasWheel = useCallback(
+    (e) => {
+      const { x, y } = canvasToPage(e);
+      relay("input.scroll", { x, y, dx: e.deltaX, dy: e.deltaY });
+    },
+    [relay, canvasToPage],
+  );
+  const onCanvasKeyDown = useCallback(
+    (e) => {
+      e.preventDefault();
+      if (e.key && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        relay("input.type", { text: e.key });
+      } else {
+        relay("input.key", { type: "rawKeyDown", key: e.key, code: e.code, keyCode: e.keyCode });
+        relay("input.key", { type: "keyUp", key: e.key, code: e.code, keyCode: e.keyCode });
+      }
+    },
+    [relay],
+  );
+
   // 地址栏跟随当前 tab（非编辑态时）。
   useEffect(() => {
     if (!editingAddress) setAddress(activeTab ? activeTab.url || "" : "");
@@ -244,25 +364,25 @@ export default function CobrowserPane({
 
   const go = useCallback(
     (url) => {
-      if (!browser) return;
-      browser.command("navigate", { url, wait: false }, conversationId);
+      sendCmd("navigate", { url, wait: false });
       setEditingAddress(false);
     },
-    [browser, conversationId],
+    [sendCmd],
   );
 
   const navAction = useCallback(
     (action) => {
-      if (!browser) return;
-      browser.command("navigate", { action, wait: false }, conversationId);
+      sendCmd("navigate", { action, wait: false });
     },
-    [browser, conversationId],
+    [sendCmd],
   );
 
   const onTakeover = useCallback(() => {
+    if (isCross) return void relay("control.takeover", {});
     if (browser && typeof browser.takeover === "function") browser.takeover(conversationId);
-  }, [browser, conversationId]);
+  }, [isCross, relay, browser, conversationId]);
   const onResume = useCallback(() => {
+    if (isCross) return void relay("control.resume", {});
     if (browser && typeof browser.resume === "function") browser.resume(conversationId);
   }, [browser, conversationId]);
 
@@ -306,7 +426,7 @@ export default function CobrowserPane({
                 <div
                   key={t.id}
                   className={`browser-tab${t.id === activeId ? " is-active" : ""}`}
-                  onClick={() => browser.command("tab.activate", { id: t.id }, conversationId)}
+                  onClick={() => sendCmd("tab.activate", { id: t.id })}
                   title={t.url || t.title || ""}
                 >
                   <Globe size={13} className="browser-tab-icon" aria-hidden />
@@ -316,7 +436,7 @@ export default function CobrowserPane({
                     className="browser-tab-close"
                     onClick={(e) => {
                       e.stopPropagation();
-                      browser.command("tab.close", { id: t.id }, conversationId);
+                      sendCmd("tab.close", { id: t.id });
                     }}
                     aria-label="关闭标签页"
                   >
@@ -327,7 +447,7 @@ export default function CobrowserPane({
               <button
                 type="button"
                 className="browser-tab-new"
-                onClick={() => browser.command("tab.new", { url: HOME_URL }, conversationId)}
+                onClick={() => sendCmd("tab.new", { url: HOME_URL })}
                 title="新建标签页"
                 aria-label="新建标签页"
               >
@@ -424,19 +544,33 @@ export default function CobrowserPane({
         )}
       </div>
 
-      {/* 网页占位锚点：主进程 WebContentsView 覆盖在此矩形上 */}
+      {/* 视口：同机 = 原生 WebContentsView 覆盖锚点；跨机 = server 中继帧渲染到 canvas + 输入回传 */}
       <div className="cobrowser-viewport-wrap">
         {isCross ? (
-          // 跨机降级：浏览器资源在别的执行端上，本机 UI 只走 IPC，直连不到那台的浏览器。
-          // 灰化并说明，不静默显示无关的本机浏览器。完整跨机中继（screencast+input）为后续项。
-          <div className="cobrowser-cross-machine" role="status">
-            <MonitorOff size={30} strokeWidth={1.5} aria-hidden />
-            <div className="cobrowser-cross-title">浏览器运行在执行端「{crossMachine.deviceName}」</div>
-            <div className="cobrowser-cross-desc">
-              此界面与该执行端不在同一台设备，暂无法直连显示其浏览器画面。Agent 仍在那台设备上正常操作浏览器；
-              跨设备实时呈现（画面中继 + 远程操作）为后续能力。
+          <>
+            <div className="cobrowser-remote-badge" title={`浏览器运行在执行端 ${crossMachine.deviceName}（画面经中继）`}>
+              <MonitorOff size={12} strokeWidth={2} aria-hidden />
+              <span>远端 · {crossMachine.deviceName}</span>
             </div>
-          </div>
+            <canvas
+              ref={canvasRef}
+              className="cobrowser-remote-canvas"
+              tabIndex={0}
+              onMouseDown={onCanvasClick}
+              onContextMenu={(e) => e.preventDefault()}
+              onWheel={onCanvasWheel}
+              onKeyDown={onCanvasKeyDown}
+            />
+            {statusText ? (
+              <div
+                className={`cobrowser-status${controlHolder === "user" ? " cobrowser-status--user" : " cobrowser-status--agent"}`}
+                role="status"
+              >
+                <span className="cobrowser-status-dot" aria-hidden />
+                {statusText}
+              </div>
+            ) : null}
+          </>
         ) : (
           <>
             <div className="browser-viewport-anchor cobrowser-viewport-anchor" ref={anchorRef} />

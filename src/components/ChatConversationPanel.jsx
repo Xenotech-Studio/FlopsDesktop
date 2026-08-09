@@ -3210,12 +3210,14 @@ function ChatConversationPanel({
     };
   }, [panelId]);
 
-  /** 会话被删除：立即销毁其浏览器标签组（cobrowser 已随 conversationDeleted 从可见态摘除）。 */
+  /** 会话被删除：销毁其浏览器窗口组 + 清该对话独立分区的持久化存储（登录态）。
+   *  普通关闭/切走走 destroyGroup（保留分区登录态，切回可复用）；永久删除才清存储。 */
   useEffect(() => {
     if (!conversationDeleted) return;
     try {
       const b = typeof window !== "undefined" && window.flopsCore ? window.flopsCore.browser : null;
-      if (b && typeof b.destroyGroup === "function") b.destroyGroup(String(panelId || ""));
+      if (b && typeof b.clearConversationStorage === "function") b.clearConversationStorage(String(panelId || ""));
+      else if (b && typeof b.destroyGroup === "function") b.destroyGroup(String(panelId || ""));
     } catch (_e) {}
   }, [conversationDeleted, panelId]);
 

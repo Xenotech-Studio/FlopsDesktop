@@ -134,9 +134,31 @@ convs: Map<convId, {
 | 生命周期：孤儿组无人回收、无 agent 结束信号 | owner=对话；`releaseConversation`；idle-TTL GC 回收孤儿对话；显式 agent-end 信号列后续 |
 | 跨机 split-brain 静默 | UI 侧检测 executor id 不一致 → 灰化 + 提示；完整中继列后续 |
 
-## 十、遗留 / 后续项
+## 十、跨机中继（已实现：轮询-RPC 模型）
 
-1. 完整跨机中继（screencast + input 回传），把跨机 UI 变成真正的普通消费者。
-2. 后端下发"对话 agent run 结束"显式信号，替代/补足 idle-TTL 兜底。
-3. Agent 侧工具surface窗口注册表（共享/双向查）——需 `backend/tools/tool_defs.py` 加 schema + `runtime_service` handler。
-4. 每对话独立浏览器分区（独立登录态）——当前共享 `persist:flopsbrowser`。
+复用 cocoder 的"UI→server→executor 直连 RPC"通路（`POST /api/cocoder/*` 模式），不新增 WS 端点、不引流式反压：
+
+- **通路**：`CobrowserPane` → `POST /api/cobrowser/exec {device_id, conversation_id, command, args}` → server `_send_run_tool_and_wait_stream(local_browser_relay, ...)` → executor `_run_local_browser_relay`（白名单命令，origin=user）→ `call_browser` → 主进程 `execCommand` → 窗口组。
+- **下行帧**：`frame.grab` 用 CDP `Page.captureScreenshot(jpeg)` 抓当前活动窗口一帧（隐藏窗口也能离屏取），带 `cssW/cssH` 视口尺寸；UI ~5fps 轮询（in-flight 守卫）绘制到 `<canvas>`，并从帧结果同步标签条/接管态。
+- **上行输入**：canvas 鼠标/滚轮/键盘按 `cssW/cssH` 映射成窗口 CSS 像素 → `input.click/move/scroll/key/type` → CDP `Input.*`。origin=user → turn-taking 视作用户。
+- **鉴权**：复用 executor WS + token（`_cocoder_require_online_executor` 校验 `executor.browser`）；`conversation_id` 穿透命中窗口组。
+- **同机不变**：`isCross=false` 仍走原生 `WebContentsView` 层叠快路径，零传输。
+- **权衡/后续**：轮询帧率有往返上限（server 中转，非推流）；可后续升级为 `Page.startScreencast` 推流 + WS 长连提升帧率/降带宽；断线重连由轮询天然容错。
+
+## 十一、生命周期回收（已实现）
+
+- UI 显式：`ChatConversationPanel` 卸载 → `group.destroy`；对话删除 → `conversation.clearStorage`（释放 + 清该对话独立分区存储）。
+- **分档 idle-TTL GC**：纯 agent 孤儿组（从未有过 UI，`hadUI=false`）短 TTL（3min）快速回收；有过 UI 但已卸载的长 TTL（30min）兜底；`uiRefs>0` 或可见的永不回收。
+- **显式信号命令**：`conversation.reapIfOrphan`（relay 白名单内）供后端在"对话 agent run 结束"时下发即时回收孤儿组。**注**：为不触碰 chat_v2 内核 golden run 路径，暂未在服务器 run 生命周期内注入触发点；3min 短 TTL 已实现同等效果，服务器侧触发作为可选后续。
+
+## 十二、每对话独立浏览器分区（已实现）
+
+- 窗口按其 owner 对话落到 `persist:flopsbrowser:{convId}`；全局/全屏浏览器组沿用共享 `persist:flopsbrowser`。
+- **登录态隔离影响**：不同对话的 cookie/localStorage 互相隔离（对话 A 登录不带到 B），换来隐私/串号隔离；代价是同一站点在不同对话各自登录一次。共享窗口沿用 owner 分区（同一 `WebContentsView` 只有一个分区）。
+- **清理**：对话永久删除时 `session.fromPartition(...).clearStorageData()` 清盘；普通关闭/切走保留分区登录态供切回复用。
+
+## 十三、遗留 / 后续项
+
+1. 跨机中继升级为 CDP screencast 推流 + WS 长连（更高帧率/更低带宽），替代当前轮询-RPC。
+2. 服务器 run 生命周期内注入 `conversation.reapIfOrphan` 触发点（当前用 3min 短 TTL 达到同等回收，未触碰 golden run 路径）。
+3. 跨机检测消费对话显式绑定设备（`select_default_executor`），消除"本机也是浏览器执行端但绑到远端"的漏判。

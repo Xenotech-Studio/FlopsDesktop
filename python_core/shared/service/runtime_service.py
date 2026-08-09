@@ -5141,8 +5141,67 @@ class RuntimeService:
             if not cmd:
                 return {"ok": False, "error": f"unknown tabs op: {op}"}
             return call_browser(cmd, {"id": a.get("id"), "url": a.get("url")}, conversation_id=cid)
+        # 窗口资源注册表（双向查 + 多对话共享）
+        if tool_name == "local_browser_windows":
+            return call_browser("windows.forConversation", {}, conversation_id=cid)
+        if tool_name == "local_browser_window_conversations":
+            return call_browser("conversations.forWindow", {"windowId": a.get("window_id")}, conversation_id=cid)
+        if tool_name == "local_browser_share_window":
+            return call_browser(
+                "window.share",
+                {"windowId": a.get("window_id"), "conversationId": a.get("target_conversation_id"), "active": bool(a.get("active"))},
+                conversation_id=cid,
+            )
+        if tool_name == "local_browser_unshare_window":
+            return call_browser(
+                "window.unshare",
+                {"windowId": a.get("window_id"), "conversationId": a.get("target_conversation_id")},
+                conversation_id=cid,
+            )
 
         return {"ok": False, "error": f"unknown browser tool: {tool_name}"}
+
+    def _run_local_browser_relay(
+        self, arguments: Dict[str, Any], conversation_id: str = ""
+    ) -> Dict[str, Any]:
+        """跨机中继：远端 UI 经 server 直连本机浏览器（非 LLM 路径）。
+
+        arguments = { command: 'frame.grab'|'input.click'|'input.move'|'input.scroll'|'input.key'|'input.type'|
+                                'get_state'|'tab.list'|'tab.activate'|'navigate'|'control.takeover'|'control.resume',
+                      args: {...} }
+        全部标 origin='user'（远端人在操作），主进程 turn-taking 视作用户。帧以 base64 原样回传，不走视觉上传。
+        """
+        a = arguments if isinstance(arguments, dict) else {}
+        if not browser_bridge_available():
+            return {"ok": False, "error": "内建浏览器不可用：请在 FlopsDesktop 应用内运行执行端。"}
+        command = str(a.get("command") or "").strip()
+        if not command:
+            return {"ok": False, "error": "relay: command is required"}
+        # 白名单：只允许中继查询/显示/输入/接管类命令，不放任意命令。
+        allowed = {
+            "frame.grab",
+            "input.click",
+            "input.move",
+            "input.scroll",
+            "input.key",
+            "input.type",
+            "get_state",
+            "tab.list",
+            "tab.activate",
+            "tab.new",
+            "tab.close",
+            "navigate",
+            "control.takeover",
+            "control.resume",
+            "control.get",
+            "conversation.reapIfOrphan",
+        }
+        if command not in allowed:
+            return {"ok": False, "error": f"relay: command not allowed: {command}"}
+        payload = a.get("args") if isinstance(a.get("args"), dict) else {}
+        # frame.grab 单帧超时短一些，避免远端轮询被慢帧拖住。
+        timeout = 20.0 if command == "frame.grab" else 30.0
+        return call_browser(command, payload, timeout=timeout, conversation_id=str(conversation_id or ""), origin="user")
 
     def _run_local_tool_task(
         self,
@@ -5152,6 +5211,10 @@ class RuntimeService:
         stream_sender: Optional[Any] = None,
         meta_sender: Optional[Any] = None,
     ) -> Dict[str, Any]:
+        if tool_name == "local_browser_relay":
+            # 跨机中继：远端 UI（经 server）操作本机浏览器。command/args 由 server 透传；帧/输入不经 LLM。
+            _rcid = ((task or {}).get("conversation_id") if isinstance(task, dict) else "") or ""
+            return self._run_local_browser_relay(arguments, conversation_id=_rcid)
         if tool_name.startswith("local_browser_"):
             _bcid = ((task or {}).get("conversation_id") if isinstance(task, dict) else "") or ""
             return self._run_local_browser_tool(tool_name, arguments, conversation_id=_bcid)

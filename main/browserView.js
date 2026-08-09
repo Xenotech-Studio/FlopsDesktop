@@ -21,7 +21,7 @@
 
 const http = require("http");
 const crypto = require("crypto");
-const { WebContentsView } = require("electron");
+const { WebContentsView, session } = require("electron");
 
 // ── 模块状态 ────────────────────────────────────────────────────────────────
 let deps = { getMainWindow: () => null, app: null };
@@ -30,6 +30,15 @@ let bridgeInfo = null; // { url, token }
 
 const BROWSER_PARTITION = "persist:flopsbrowser";
 const HOME_URL = "about:blank";
+
+// 每对话独立浏览器分区（独立登录态）：窗口按其 owner 对话落到 persist:flopsbrowser:{convId}；
+// 全局/全屏浏览器组（__global__）沿用共享分区。影响：不同对话的登录态互相隔离（A 登录不带到 B），
+// 换来隐私/串号隔离，代价是同一站点在不同对话各自登录一次。共享窗口沿用 owner 分区（同一 WebContentsView）。
+function partitionForConv(gkey) {
+  if (!gkey || gkey === GLOBAL_GROUP) return BROWSER_PARTITION;
+  const safe = String(gkey).replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 80);
+  return `${BROWSER_PARTITION}:${safe}`;
+}
 // 面板对用户隐藏时窗口仍保持这个非零尺寸——0×0 视口会让页面 layout 塌缩，导致 read 元素测量 /
 // click 坐标 / 截图在窗口非前台时全部失效（agent 在聊天页离屏驱动浏览器的主流程）。
 const DEFAULT_HIDDEN_BOUNDS = { x: 0, y: 0, width: 1280, height: 800 };
@@ -60,9 +69,11 @@ let windowSeq = 0;
 // }
 const convs = new Map();
 
-// idle-TTL GC：回收“孤儿对话”（无 UI 消费者、且空闲超时）——多为 agent 在从未被 UI 打开的对话里
+// idle-TTL GC：回收”孤儿对话”（无 UI 消费者、且空闲超时）——多为 agent 在从未被 UI 打开的对话里
 // 用了浏览器却无人回收的组。有 UI 挂载（uiRefs>0）或当前可见的对话永不被回收。
+// 无 UI 的孤儿组用更短的 TTL（agent 会话结束后很快回收）；有过 UI 但已卸载的用长 TTL 兜底。
 const IDLE_TTL_MS = 30 * 60 * 1000;
+const ORPHAN_TTL_MS = 3 * 60 * 1000;
 let gcTimer = null;
 
 const MUTATING_COMMANDS = new Set([
@@ -150,6 +161,7 @@ function getConv(gkey) {
       controlHolder: "idle",
       lastActivity: nowMs(),
       uiRefs: 0,
+      hadUI: false,
     };
     convs.set(key, c);
   }
@@ -280,7 +292,8 @@ function createWindow({ ownerConvId, url, passive }) {
       nodeIntegration: false,
       sandbox: true,
       backgroundThrottling: false,
-      partition: BROWSER_PARTITION,
+      // 每对话独立分区（独立登录态）；owner 对话决定分区，共享窗口沿用 owner 分区。
+      partition: partitionForConv(ownerConvId),
     },
   });
 
@@ -482,7 +495,9 @@ function gcSweep() {
   for (const [gkey, conv] of Array.from(convs)) {
     if ((conv.uiRefs || 0) > 0) continue; // 有 UI 挂载：不回收
     if (conv.visible) continue; // 正在呈现：不回收
-    if (now - (conv.lastActivity || 0) <= IDLE_TTL_MS) continue;
+    // 从未有过 UI 的纯 agent 孤儿组用短 TTL；有过 UI 但已卸载的用长 TTL 兜底。
+    const ttl = conv.hadUI ? IDLE_TTL_MS : ORPHAN_TTL_MS;
+    if (now - (conv.lastActivity || 0) <= ttl) continue;
     releaseConversation(gkey);
   }
 }
@@ -806,11 +821,20 @@ async function runCommand(command, a, gkey, ctx) {
     // UI 消费者引用计数（GC 判据）
     case "conversation.attachUI": {
       conv.uiRefs = (conv.uiRefs || 0) + 1;
+      conv.hadUI = true;
       return { ok: true, uiRefs: conv.uiRefs };
     }
     case "conversation.detachUI": {
       conv.uiRefs = Math.max(0, (conv.uiRefs || 0) - 1);
       return { ok: true, uiRefs: conv.uiRefs };
+    }
+    // agent 会话结束显式信号：仅当该对话是孤儿（无 UI 消费者、当前不可见）时立即回收；否则保留。
+    case "conversation.reapIfOrphan": {
+      if ((conv.uiRefs || 0) <= 0 && !conv.visible) {
+        releaseConversation(gkey);
+        return { ok: true, reaped: true };
+      }
+      return { ok: true, reaped: false };
     }
 
     // 接管 / 交还
@@ -1012,6 +1036,109 @@ async function runCommand(command, a, gkey, ctx) {
       };
     }
 
+    // ── 跨机中继：帧抓取 + 远端输入（远端 UI 经 server 中继消费 executor 上的浏览器）──
+    // frame.grab：抓当前活动窗口一帧 JPEG（CDP，隐藏窗口也能离屏取帧），带 css 视口尺寸供远端映射坐标。
+    case "frame.grab": {
+      const win = ensureActiveWindow(gkey);
+      let size = { w: 0, h: 0 };
+      try {
+        size = await jsInWin(win, "({ w: window.innerWidth, h: window.innerHeight })");
+      } catch (_e) {}
+      let base64 = "";
+      if (ensureDebugger(win)) {
+        try {
+          const q = Math.max(20, Math.min(90, Number(a.quality) || 55));
+          const res = await cdp(win, "Page.captureScreenshot", { format: "jpeg", quality: q, captureBeyondViewport: false });
+          base64 = res && res.data ? res.data : "";
+        } catch (_e) {}
+      }
+      if (!base64) {
+        try {
+          const img = await win.view.webContents.capturePage();
+          base64 = img.toJPEG(60).toString("base64");
+        } catch (_e) {}
+      }
+      const wc = win.view.webContents;
+      return {
+        ok: true,
+        id: win.id,
+        base64,
+        mime: "image/jpeg",
+        cssW: size.w || 0,
+        cssH: size.h || 0,
+        url: wc.getURL(),
+        title: wc.getTitle(),
+        controlHolder: conv.controlHolder,
+        ...convWindowsPayload(conv),
+      };
+    }
+    // 远端输入：坐标为窗口 CSS 像素（远端已按 css 视口尺寸映射）。origin=user → turn-taking 视作用户。
+    case "input.click": {
+      const win = ensureActiveWindow(gkey);
+      if (!ensureDebugger(win)) return { ok: false, error: "debugger unavailable" };
+      const x = Number(a.x) || 0;
+      const y = Number(a.y) || 0;
+      const button = a.button === "right" ? "right" : a.button === "middle" ? "middle" : "left";
+      const clickCount = Number(a.clickCount) || 1;
+      try {
+        await cdp(win, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+        await cdp(win, "Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, clickCount });
+        await cdp(win, "Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, clickCount });
+        return { ok: true };
+      } catch (e) {
+        return { ok: false, error: String((e && e.message) || e) };
+      }
+    }
+    case "input.move": {
+      const win = ensureActiveWindow(gkey);
+      if (!ensureDebugger(win)) return { ok: false, error: "debugger unavailable" };
+      try {
+        await cdp(win, "Input.dispatchMouseEvent", { type: "mouseMoved", x: Number(a.x) || 0, y: Number(a.y) || 0 });
+        return { ok: true };
+      } catch (e) {
+        return { ok: false, error: String((e && e.message) || e) };
+      }
+    }
+    case "input.scroll": {
+      const win = ensureActiveWindow(gkey);
+      if (!ensureDebugger(win)) return { ok: false, error: "debugger unavailable" };
+      try {
+        await cdp(win, "Input.dispatchMouseEvent", {
+          type: "mouseWheel",
+          x: Number(a.x) || 0,
+          y: Number(a.y) || 0,
+          deltaX: Number(a.dx) || 0,
+          deltaY: Number(a.dy) || 0,
+        });
+        return { ok: true };
+      } catch (e) {
+        return { ok: false, error: String((e && e.message) || e) };
+      }
+    }
+    case "input.key": {
+      const win = ensureActiveWindow(gkey);
+      if (!ensureDebugger(win)) return { ok: false, error: "debugger unavailable" };
+      try {
+        const type = ["keyDown", "keyUp", "rawKeyDown", "char"].includes(a.type) ? a.type : "keyDown";
+        const params = { type, key: a.key, code: a.code, windowsVirtualKeyCode: Number(a.keyCode) || 0, modifiers: Number(a.modifiers) || 0 };
+        if (a.text != null) params.text = String(a.text);
+        await cdp(win, "Input.dispatchKeyEvent", params);
+        return { ok: true };
+      } catch (e) {
+        return { ok: false, error: String((e && e.message) || e) };
+      }
+    }
+    case "input.type": {
+      const win = ensureActiveWindow(gkey);
+      if (!ensureDebugger(win)) return { ok: false, error: "debugger unavailable" };
+      try {
+        await cdp(win, "Input.insertText", { text: String(a.text || "") });
+        return { ok: true };
+      } catch (e) {
+        return { ok: false, error: String((e && e.message) || e) };
+      }
+    }
+
     // 客观归属：注入本机 executor id
     case "env.identify": {
       if (a.executorId != null && String(a.executorId).trim()) {
@@ -1025,6 +1152,20 @@ async function runCommand(command, a, gkey, ctx) {
     case "group.destroy": {
       const ok = releaseConversation(gkey);
       return { ok };
+    }
+    // 对话被永久删除：释放窗口 + 清该对话独立分区的持久化存储（cookie/localStorage 落盘）。
+    case "conversation.clearStorage": {
+      releaseConversation(gkey);
+      const part = partitionForConv(gkey);
+      if (part !== BROWSER_PARTITION) {
+        try {
+          const ses = session.fromPartition(part);
+          if (ses && typeof ses.clearStorageData === "function") {
+            ses.clearStorageData().catch(() => {});
+          }
+        } catch (_e) {}
+      }
+      return { ok: true };
     }
     default:
       throw new Error(`unknown browser command: ${command}`);
@@ -1051,8 +1192,10 @@ async function execCommand(command, args, ctx) {
     command === "control.resume" ||
     command === "control.get" ||
     command === "group.destroy" ||
+    command === "conversation.clearStorage" ||
     command === "conversation.attachUI" ||
     command === "conversation.detachUI" ||
+    command === "conversation.reapIfOrphan" ||
     command === "windows.forConversation" ||
     command === "conversations.forWindow" ||
     command === "window.share" ||
@@ -1159,8 +1302,9 @@ function startBridgeServer() {
         return send(400, { ok: false, error: "invalid json" });
       }
       try {
+        // 反向通道默认 agent；跨机中继的远端用户输入由 core 标 origin=user，turn-taking 视作用户。
         const result = await execCommand(String(payload.command || ""), payload.args || {}, {
-          origin: "agent",
+          origin: payload.origin === "user" ? "user" : "agent",
           conversationId: payload.conversation_id,
         });
         send(200, { ok: true, result });

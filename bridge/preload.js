@@ -60,6 +60,9 @@ contextBridge.exposeInMainWorld("flopsCore", {
     /** 释放整个会话组（关窗口、清 map）——会话删除/退出时调用。 */
     destroyGroup: (conversationId) =>
       ipcRenderer.invoke("browser:command", { command: "group.destroy", args: {}, conversationId }),
+    /** 对话被永久删除：释放窗口 + 清该对话独立分区的持久化存储（登录态）。 */
+    clearConversationStorage: (conversationId) =>
+      ipcRenderer.invoke("browser:command", { command: "conversation.clearStorage", args: {}, conversationId }),
     /** UI 消费者引用计数：CobrowserPane/BrowserPanel 挂载 +1、卸载 -1；GC 据此不回收有 UI 的对话。 */
     attachUI: (conversationId) =>
       ipcRenderer.invoke("browser:command", { command: "conversation.attachUI", args: {}, conversationId }),

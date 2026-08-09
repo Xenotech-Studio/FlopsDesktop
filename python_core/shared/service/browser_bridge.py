@@ -36,14 +36,15 @@ def call_browser(
     args: Dict[str, Any] | None = None,
     timeout: float = 60.0,
     conversation_id: str = "",
+    origin: str = "agent",
 ) -> Dict[str, Any]:
     """向主进程发一条浏览器命令，返回结果 dict（含 ok 字段）。
 
     成功：返回主进程 execCommand 的 result（其内含 ok=True 及各字段）。
     失败：返回 {"ok": False, "error": ...}，绝不抛异常给上层工具分发。
 
-    conversation_id：Cobrowser 每会话独立标签组（Phase 3）；主进程据此把 agent 操作
-    落到该对话自己的浏览器标签组里（空 → 全局组）。
+    conversation_id：Cobrowser 每会话独立标签组（Phase 3）；主进程据此把操作落到该对话的窗口组。
+    origin：'agent'（默认，LLM 工具）| 'user'（跨机中继的远端用户输入）——供主进程 turn-taking 区分。
     """
     url = _bridge_url()
     token = _bridge_token()
@@ -51,7 +52,12 @@ def call_browser(
         return {"ok": False, "error": "browser bridge not available (not running inside FlopsDesktop shell)"}
 
     body = json.dumps(
-        {"command": command, "args": args or {}, "conversation_id": str(conversation_id or "")}
+        {
+            "command": command,
+            "args": args or {},
+            "conversation_id": str(conversation_id or ""),
+            "origin": "user" if str(origin) == "user" else "agent",
+        }
     ).encode("utf-8")
     req = urllib.request.Request(
         f"{url}/exec",
