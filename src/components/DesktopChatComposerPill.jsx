@@ -41,6 +41,7 @@ export default function DesktopChatComposerPill({
   onPickFlowDocRef,
   onOpenCoplanner,
   onOpenCocoder,
+  onOpenCobrowser,
   onPasteText,
   placeholder = "Type a message",
   showStopButton = true,
@@ -565,6 +566,7 @@ export default function DesktopChatComposerPill({
           onPickFlowDocRef={onPickFlowDocRef}
           onOpenCoplanner={onOpenCoplanner}
           onOpenCocoder={onOpenCocoder}
+          onOpenCobrowser={onOpenCobrowser}
           composerRef={composerRef}
         />
         <div className="composer-input-wrap">

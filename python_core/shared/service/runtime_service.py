@@ -5053,18 +5053,23 @@ class RuntimeService:
         name = str(raw_name).strip() if raw_name is not None else ""
         return {"success": True, "id": str(r.get("id") or did), "name": name or None}
 
-    def _run_local_browser_tool(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    def _run_local_browser_tool(
+        self, tool_name: str, arguments: Dict[str, Any], conversation_id: str = ""
+    ) -> Dict[str, Any]:
         """内建浏览器工具（browser use）：转发到 Electron 主进程回环反向通道执行。
 
         截图工具特殊：从主进程拿回 base64 PNG，落临时文件后复用 local_read_file 的
         视觉上传路径（_read_image_for_agent_vision），让下一轮 LLM 直接看到画面。
+
+        conversation_id：Cobrowser 每会话独立标签组（Phase 3）；一路透传给 call_browser。
         """
         a = arguments if isinstance(arguments, dict) else {}
+        cid = str(conversation_id or "")
         if not browser_bridge_available():
             return {"ok": False, "error": "内建浏览器不可用：请在 FlopsDesktop 应用内运行执行端。"}
 
         if tool_name == "local_browser_screenshot":
-            res = call_browser("screenshot", {"id": a.get("tab_id")}, timeout=30.0)
+            res = call_browser("screenshot", {"id": a.get("tab_id")}, timeout=30.0, conversation_id=cid)
             if not res.get("ok"):
                 return res
             b64 = res.get("base64") or ""
@@ -5096,14 +5101,16 @@ class RuntimeService:
             return call_browser(
                 "navigate",
                 {"url": a.get("url"), "action": a.get("action"), "new_tab": bool(a.get("new_tab"))},
+                conversation_id=cid,
             )
         if tool_name == "local_browser_read":
             return call_browser(
                 "read",
                 {"max_chars": a.get("max_chars"), "max_elements": a.get("max_elements")},
+                conversation_id=cid,
             )
         if tool_name == "local_browser_click":
-            return call_browser("click", {"ref": a.get("ref")})
+            return call_browser("click", {"ref": a.get("ref")}, conversation_id=cid)
         if tool_name == "local_browser_type":
             return call_browser(
                 "type",
@@ -5113,13 +5120,16 @@ class RuntimeService:
                     "submit": bool(a.get("submit")),
                     "clear": a.get("clear", True),
                 },
+                conversation_id=cid,
             )
         if tool_name == "local_browser_scroll":
             return call_browser(
-                "scroll", {"direction": a.get("direction") or "down", "amount": a.get("amount")}
+                "scroll",
+                {"direction": a.get("direction") or "down", "amount": a.get("amount")},
+                conversation_id=cid,
             )
         if tool_name == "local_browser_press_key":
-            return call_browser("press_key", {"key": a.get("key") or "Enter"})
+            return call_browser("press_key", {"key": a.get("key") or "Enter"}, conversation_id=cid)
         if tool_name == "local_browser_tabs":
             op = str(a.get("op") or "list").strip()
             cmd = {
@@ -5130,7 +5140,7 @@ class RuntimeService:
             }.get(op)
             if not cmd:
                 return {"ok": False, "error": f"unknown tabs op: {op}"}
-            return call_browser(cmd, {"id": a.get("id"), "url": a.get("url")})
+            return call_browser(cmd, {"id": a.get("id"), "url": a.get("url")}, conversation_id=cid)
 
         return {"ok": False, "error": f"unknown browser tool: {tool_name}"}
 
@@ -5143,7 +5153,8 @@ class RuntimeService:
         meta_sender: Optional[Any] = None,
     ) -> Dict[str, Any]:
         if tool_name.startswith("local_browser_"):
-            return self._run_local_browser_tool(tool_name, arguments)
+            _bcid = ((task or {}).get("conversation_id") if isinstance(task, dict) else "") or ""
+            return self._run_local_browser_tool(tool_name, arguments, conversation_id=_bcid)
         if tool_name == "local_exec_command":
             tid = (task or {}).get("task_id") if isinstance(task, dict) else None
             # background 分支需要 conversation_id 以便服务端反查归属；通过 payload 私字段透传

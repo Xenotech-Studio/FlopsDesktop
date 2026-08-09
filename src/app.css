@@ -6789,3 +6789,129 @@ html[data-theme="dark"] .composer-attach-menu {
   align-items: center;
   justify-content: center;
 }
+
+/* ── Cobrowser 左栏（内建浏览器嵌进对话区左侧列，复用 .cowriter-doc-pane 外壳）───────── */
+.left-pane-placeholder--cobrowser {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--color-bg, #fff);
+}
+.cobrowser-bar .cobrowser-tabs-track {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.cobrowser-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.cobrowser-addressbar {
+  gap: 6px;
+}
+/* 接管 / 交还按钮 */
+.cobrowser-control-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 14px;
+  border: 1px solid var(--color-border-strong, #d4d4d4);
+  background: var(--color-bg-muted, #f3f4f6);
+  color: var(--color-text-body, #262626);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.cobrowser-control-btn:hover {
+  background: var(--color-bg, #fff);
+}
+.cobrowser-control-btn--takeover {
+  border-color: #f59e0b;
+  color: #b45309;
+}
+.cobrowser-control-btn--resume {
+  border-color: #3b82f6;
+  color: #1d4ed8;
+}
+/* 网页视口占位（原生 WebContentsView 覆盖其上）+ 状态覆盖层 */
+.cobrowser-viewport-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+.cobrowser-viewport-anchor {
+  flex: 1;
+  min-height: 0;
+}
+/* 状态徽标：注意原生视图盖在 anchor 上，故徽标放在 anchor 上沿之外（顶部居中，pointer 不拦） */
+.cobrowser-status {
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  border-radius: 14px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #fff;
+  pointer-events: none;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+}
+.cobrowser-status--agent {
+  background: rgba(37, 99, 235, 0.94);
+}
+.cobrowser-status--user {
+  background: rgba(180, 83, 9, 0.94);
+}
+.cobrowser-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #fff;
+  animation: cobrowser-pulse 1.1s ease-in-out infinite;
+}
+@keyframes cobrowser-pulse {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
+/* Agent 操作日志 */
+.cobrowser-activity-log {
+  flex: 0 0 auto;
+  max-height: 96px;
+  overflow-y: auto;
+  padding: 4px 10px 6px;
+  border-top: 1px solid var(--color-border, #e5e5e5);
+  background: var(--color-bg-muted, #f9fafb);
+  font-size: 11px;
+}
+.cobrowser-activity-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0;
+  color: var(--color-text-muted, #525252);
+}
+.cobrowser-activity-item.is-start {
+  color: var(--color-text-strong, #171717);
+}
+.cobrowser-activity-label {
+  font-weight: 500;
+}
+.cobrowser-activity-ref {
+  color: #2563eb;
+}
+.cobrowser-activity-phase {
+  margin-left: auto;
+  opacity: 0.7;
+}

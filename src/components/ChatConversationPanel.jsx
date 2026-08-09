@@ -50,6 +50,7 @@ import { markRegenerateConfirm, markChatSend, reportEotUiReady, markEotStage, ma
 import CowriterDocPane from "./CowriterDocPane.jsx";
 import CoplannerPane from "./CoplannerPane.jsx";
 import CocoderPane from "./CocoderPane.jsx";
+import CobrowserPane from "./CobrowserPane.jsx";
 import CocoderFileTree from "./CocoderFileTree.jsx";
 import CocoderAddRootModal from "./CocoderAddRootModal.jsx";
 import MessageDetailsModal from "./MessageDetailsModal.jsx";
@@ -1391,6 +1392,9 @@ function ChatConversationPanel({
    *  为空时 CoplannerPane 展示项目选择器。activeProjectId 为当前 tab 选中项。 */
   const [coplannerOpenProjectIds, setCoplannerOpenProjectIds] = useState([]);
   const [coplannerActiveProjectId, setCoplannerActiveProjectId] = useState(null);
+  /** Cobrowser（内建浏览器左栏）：该对话是否已开过浏览器工作区（无“打开项”概念，用布尔即可）。
+   *  为 true 才进模式切换器/回退候选；标签隔离在主进程按 conversationId 分组（Phase 3）。 */
+  const [cobrowserOpen, setCobrowserOpen] = useState(false);
   /** 会话绑定的 FlowTask 项目回填：读 getConversation 的 flowtask_project_id，进入 coplanner 时自动选中。
    *  仅当尚未打开任何项目时才回填，避免覆盖用户手动打开/切换的多项目状态。
    *  注：这是「单项目」回退恢复（服务端 flowtask_project_id 仅存 active）。刷新后完整的多项目打开列表
@@ -1822,9 +1826,11 @@ function ChatConversationPanel({
   const cowriterOpenDocIdsRef = useRef(cowriterOpenDocIds);
   const coplannerOpenProjectIdsRef = useRef(coplannerOpenProjectIds);
   const cocoderOpenProjectIdsRef = useRef(cocoderOpenProjectIds);
+  const cobrowserOpenRef = useRef(cobrowserOpen);
   cowriterOpenDocIdsRef.current = cowriterOpenDocIds;
   coplannerOpenProjectIdsRef.current = coplannerOpenProjectIds;
   cocoderOpenProjectIdsRef.current = cocoderOpenProjectIds;
+  cobrowserOpenRef.current = cobrowserOpen;
   // Cowriter active/preview 快照 ref：重排/预览打开等回调里读当前值（setState 异步，闭包直读会过期）。
   const cowriterActiveDocIdRef = useRef(cowriterActiveDocId);
   const cowriterPreviewDocIdRef = useRef(cowriterPreviewDocId);
@@ -1837,6 +1843,7 @@ function ChatConversationPanel({
     if (excludeMode !== "cowriter" && cowriterOpenDocIdsRef.current.length > 0) return "cowriter";
     if (excludeMode !== "coplanner" && coplannerOpenProjectIdsRef.current.length > 0) return "coplanner";
     if (excludeMode !== "cocoder" && cocoderOpenProjectIdsRef.current.length > 0) return "cocoder";
+    if (excludeMode !== "cobrowser" && cobrowserOpenRef.current) return "cobrowser";
     return "default";
   }, []);
   /** 模式切换器只显示「当前有打开项」的 mode：关掉某 mode 的最后一项后它从切换器消失，
@@ -1846,8 +1853,9 @@ function ChatConversationPanel({
     if (cowriterOpenDocIds.length > 0) modes.push("cowriter");
     if (coplannerOpenProjectIds.length > 0) modes.push("coplanner");
     if (cocoderOpenProjectIds.length > 0) modes.push("cocoder");
+    if (cobrowserOpen) modes.push("cobrowser");
     return modes;
-  }, [cowriterOpenDocIds.length, coplannerOpenProjectIds.length, cocoderOpenProjectIds.length]);
+  }, [cowriterOpenDocIds.length, coplannerOpenProjectIds.length, cocoderOpenProjectIds.length, cobrowserOpen]);
   /** 当前活跃 Cowriter 文档类型（document/paper/flowbase），决定 pane 宽度方案；flowbase 用更宽的 cap */
   const [cowriterDocKind, setCowriterDocKind] = useState("");
   /** 论文双语阅读态：左右两栏并排，需放宽文档区宽度（由 CowriterDocPane 上抛） */
@@ -3094,6 +3102,7 @@ function ChatConversationPanel({
     setCoplannerActiveProjectId(null);
     setCocoderOpenProjectIds([]);
     setCocoderActiveProjectId(null);
+    setCobrowserOpen(false);
     setCowriterFocusAnchor(null);
     setCowriterDraftMarkdownByDocId({});
     setCowriterDraftTabTitleByDocId({});
@@ -3147,6 +3156,68 @@ function ChatConversationPanel({
       void api.patchCowriterLayout({ conversation_id: cid, layout_mode: "cocoder" });
     }
   }, [panelId, pickFallbackLayoutMode]);
+
+  /**
+   * Cobrowser（内建浏览器左栏）入口：进入 cobrowser 模式（标签由主进程按 conversationId 分组，
+   * 不需前端维护打开项）。落库 active_mode=cobrowser（mode_only：只切 active_mode，不碰其它 mode 子桶）。
+   */
+  const handleOpenCobrowserFromComposer = useCallback(() => {
+    const cid = String(panelId || "").trim();
+    const api = typeof window !== "undefined" ? window.flopsCore : null;
+    setCobrowserOpen(true);
+    setChatLayoutMode("cobrowser");
+    if (cid && api && typeof api.patchCowriterLayout === "function") {
+      void api.patchCowriterLayout({ conversation_id: cid, layout_mode: "cobrowser", mode_only: true });
+    }
+  }, [panelId]);
+
+  /** Cobrowser pane X：退出浏览器模式，回退到其它仍有打开项的 mode（或 default）。前端不销毁标签组，
+   *  切回即恢复；用户若要彻底释放标签用 destroyGroup（这里只清模式，保活登录态与页面）。 */
+  const closeCobrowserMode = useCallback(() => {
+    const cid = String(panelId || "").trim();
+    const api = typeof window !== "undefined" ? window.flopsCore : null;
+    setCobrowserOpen(false);
+    setChatLayoutMode(pickFallbackLayoutMode("cobrowser"));
+    if (cid && api && typeof api.patchCowriterLayout === "function") {
+      void api.patchCowriterLayout({ conversation_id: cid, layout_mode: "cobrowser" });
+    }
+  }, [panelId, pickFallbackLayoutMode]);
+
+  /** Cobrowser「最大化」：切到顶栏全屏浏览器 tab，并让它显示同一会话组（同一浏览器实例）。
+   *  经 window 事件跨到 index.js（两者不在同一子树），index.js 切 activeTab=browser + 传 conversationId。 */
+  const handleCobrowserMaximize = useCallback(
+    (cid) => {
+      try {
+        window.dispatchEvent(
+          new CustomEvent("flops:cobrowser-maximize", {
+            detail: { conversationId: String(cid || panelId || "") },
+          }),
+        );
+      } catch (_e) {}
+    },
+    [panelId],
+  );
+
+  /** Phase 3 资源释放：会话面板卸载（关闭/移出打开列表）时销毁本会话浏览器标签组，回收原生 WebContentsView。
+   *  destroyGroup 对没开过浏览器的会话是无害 no-op；仅在真正卸载时清（模式切换不卸载本组件，不误清）。 */
+  useEffect(() => {
+    const cid = String(panelId || "");
+    return () => {
+      try {
+        const b = typeof window !== "undefined" && window.flopsCore ? window.flopsCore.browser : null;
+        if (b && typeof b.destroyGroup === "function") b.destroyGroup(cid);
+      } catch (_e) {}
+    };
+  }, [panelId]);
+
+  /** 会话被删除：立即销毁其浏览器标签组（cobrowser 已随 conversationDeleted 从可见态摘除）。 */
+  useEffect(() => {
+    if (!conversationDeleted) return;
+    try {
+      const b = typeof window !== "undefined" && window.flopsCore ? window.flopsCore.browser : null;
+      if (b && typeof b.destroyGroup === "function") b.destroyGroup(String(panelId || ""));
+    } catch (_e) {}
+  }, [conversationDeleted, panelId]);
 
   /** 移除一个根目录：移除后若没有真根了（cocoder 不保留空状态）→ 退出 cocoder 模式；否则更新列表 + 落库。 */
   const removeCocoderRoot = useCallback(
@@ -3568,7 +3639,7 @@ function ChatConversationPanel({
         exitLeftPaneLayout();
         return;
       }
-      if (next !== "cowriter" && next !== "coplanner" && next !== "cocoder") return;
+      if (next !== "cowriter" && next !== "coplanner" && next !== "cocoder" && next !== "cobrowser") return;
       setChatLayoutMode((prev) => (prev === next ? prev : next));
       const cid = String(panelId || "").trim();
       const api = typeof window !== "undefined" ? window.flopsCore : null;
@@ -6043,9 +6114,12 @@ function ChatConversationPanel({
   // cocoder 不再空占位：必须有真实根目录才可见（进入时先弹添加弹窗，加了根才显示分栏）。
   const cocoderVisible =
     chatLayoutMode === "cocoder" && !conversationDeleted && hasPaneSession && cocoderRoots.length > 0;
+  // cobrowser：mode 命中即可见（标签由主进程分组，不需前端“打开项”前置）。
+  const cobrowserVisible =
+    chatLayoutMode === "cobrowser" && !conversationDeleted && hasPaneSession;
 
-  // 三态互斥：任一 mode 命中即左侧分栏可见（几何数学对三者通用，仅内容组件不同）
-  const leftPaneVisible = cowriterVisible || coplannerVisible || cocoderVisible;
+  // 多态互斥：任一 mode 命中即左侧分栏可见（几何数学对各态通用，仅内容组件不同）
+  const leftPaneVisible = cowriterVisible || coplannerVisible || cocoderVisible || cobrowserVisible;
 
   // 双语阅读放宽：仅在真实 cowriter 的 paper 文档区生效（切到非 paper 时即便标记残留也不放宽）
   const cowriterPaneWideActive = cowriterVisible && cowriterDocWide && cowriterDocKind === "paper";
@@ -6058,7 +6132,7 @@ function ChatConversationPanel({
   // cocoder：文件 tab=窄版；git tab（activeFileKey 是 git: key → cocoderActiveGitTab 真）并入宽版，
   // 与 cowriter Base(flowbase) 文档同口径——git graph 需要更宽的横向空间。
   const leftPaneWidthKind =
-    coplannerVisible || cowriterPaneWideActive
+    coplannerVisible || cobrowserVisible || cowriterPaneWideActive
       ? "flowbase"
       : cocoderVisible
         ? cocoderActiveGitTab
@@ -6193,6 +6267,8 @@ function ChatConversationPanel({
   const cowriterWideTreeActive = useMemo(() => {
     // 三态泛化：cowriter 为文档树，coplanner/cocoder 为占位侧栏；宽度几何对三者通用，
     // 只要任一左区可见（或 cowriter boot 骨架）且行宽足够，就铺开侧栏列。
+    // cobrowser 例外：浏览器不需要外置目录侧栏，且自带模式切换器，永不铺 wide-tree 列。
+    if (cobrowserVisible) return false;
     if (!(leftPaneVisible || bootDocSkeletonVisible)) return false;
     const rowW = cowriterFullRowWidthPx;
     const CHAT_MAIN_MAX_W = cowriterChatMainLayoutOuterPx;
@@ -6202,7 +6278,7 @@ function ChatConversationPanel({
     const totalNeeded =
       TREE_OCCUPY_W + cowriterPaneEffectiveWidthPx + DOC_SHELL_MARGIN_H + CHAT_MAIN_MAX_W + SAFE_PADDING;
     return rowW >= totalNeeded;
-  }, [leftPaneVisible, bootDocSkeletonVisible, cowriterPaneEffectiveWidthPx, cowriterFullRowWidthPx, cowriterExternalTreeWidth, cowriterChatMainLayoutOuterPx]);
+  }, [cobrowserVisible, leftPaneVisible, bootDocSkeletonVisible, cowriterPaneEffectiveWidthPx, cowriterFullRowWidthPx, cowriterExternalTreeWidth, cowriterChatMainLayoutOuterPx]);
 
   const cowriterGroupPaddingLeft = useMemo(() => {
     if (!leftPaneLayoutActive) return 0;
@@ -6695,6 +6771,7 @@ function ChatConversationPanel({
               onPickFlowDocRef={handlePickFlowDocRef}
               onOpenCoplanner={handleOpenCoplannerFromComposer}
               onOpenCocoder={handleOpenCocoderFromComposer}
+              onOpenCobrowser={handleOpenCobrowserFromComposer}
               onPasteText={onComposerPasteText}
               placeholder={
                 composerSnapshot.skillSlug ? "追加内容（可选）…" : "输入你的第一句话..."
@@ -7070,6 +7147,37 @@ function ChatConversationPanel({
           />
         </div>
       ) : null}
+      {cobrowserVisible ? (
+        <div
+          className={`cowriter-doc-pane-shell${
+            cowriterPaneResizing ? " cowriter-doc-pane-shell--resizing" : ""
+          }`}
+          data-cowriter-chrome-text-preset={cowriterChromeTextPreset}
+          data-left-pane-mode="cobrowser"
+          data-cowriter-doc-kind="flowbase"
+          style={{ width: `${cowriterPaneEffectiveWidthPx}px` }}
+        >
+          <CobrowserPane
+            conversationId={panelId}
+            layoutMode={chatLayoutMode}
+            onSelectLayoutMode={switchLeftPaneMode}
+            onClosePane={closeCobrowserMode}
+            onMaximize={handleCobrowserMaximize}
+            hideModeSwitcher={false}
+            activeLayoutModes={activeLeftPaneModes}
+            paneActive={isActive}
+            reflowSignal={cowriterPaneEffectiveWidthPx}
+          />
+          <div
+            className="cowriter-doc-pane-resize-handle"
+            onMouseDown={onCowriterPaneResizeStart}
+            title="拖拽调整浏览器区宽度"
+            role="separator"
+            aria-orientation="vertical"
+            aria-valuenow={cowriterPaneEffectiveWidthPx}
+          />
+        </div>
+      ) : null}
       {isActive && chatLayoutMode === "cocoder" && cocoderAddOpen ? (
         <CocoderAddRootModal
           session={session}
@@ -7340,6 +7448,7 @@ function ChatConversationPanel({
                   onPickFlowDocRef={handlePickFlowDocRef}
                   onOpenCoplanner={handleOpenCoplannerFromComposer}
                   onOpenCocoder={handleOpenCocoderFromComposer}
+                  onOpenCobrowser={handleOpenCobrowserFromComposer}
                   onPasteText={onComposerPasteText}
                   placeholder={
                     composerSnapshot.skillSlug ? "追加内容（可选）…" : "Type a message"

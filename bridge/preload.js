@@ -43,10 +43,23 @@ contextBridge.exposeInMainWorld("flopsCore", {
     }
   },
   // 内建浏览器（browser use）：渲染层控制标签页/导航/锚点跟随；agent 侧走 python_core 反向通道。
+  // conversationId：Cobrowser 每会话独立标签组（Phase 3）；顶栏全屏浏览器 tab 传空 → 全局组。
   browser: {
-    command: (command, args) => ipcRenderer.invoke("browser:command", { command, args }),
-    setBounds: (rect) => ipcRenderer.invoke("browser:command", { command: "view.setBounds", args: rect }),
-    setVisible: (visible) => ipcRenderer.invoke("browser:command", { command: "view.setVisible", args: { visible } }),
+    command: (command, args, conversationId) =>
+      ipcRenderer.invoke("browser:command", { command, args, conversationId }),
+    setBounds: (rect, conversationId) =>
+      ipcRenderer.invoke("browser:command", { command: "view.setBounds", args: rect, conversationId }),
+    setVisible: (visible, conversationId) =>
+      ipcRenderer.invoke("browser:command", { command: "view.setVisible", args: { visible }, conversationId }),
+    /** 用户「接管」：此后 agent 的 local_browser_* 调用返回 user has taken over，直到 resume。 */
+    takeover: (conversationId) =>
+      ipcRenderer.invoke("browser:command", { command: "control.takeover", args: {}, conversationId }),
+    /** 用户「交还」给 agent。 */
+    resume: (conversationId) =>
+      ipcRenderer.invoke("browser:command", { command: "control.resume", args: {}, conversationId }),
+    /** 释放整个会话组（关标签、清 map）——会话删除/退出时调用。 */
+    destroyGroup: (conversationId) =>
+      ipcRenderer.invoke("browser:command", { command: "group.destroy", args: {}, conversationId }),
     onState: (cb) => {
       const listener = (_e, data) => {
         try {
@@ -55,6 +68,16 @@ contextBridge.exposeInMainWorld("flopsCore", {
       };
       ipcRenderer.on("browser:state", listener);
       return () => ipcRenderer.removeListener("browser:state", listener);
+    },
+    /** agent 操作事件（协同可视化）：{ groupKey, command, label, ref, tabId, phase }。 */
+    onActivity: (cb) => {
+      const listener = (_e, data) => {
+        try {
+          cb(data);
+        } catch (_err) {}
+      };
+      ipcRenderer.on("browser:agent-activity", listener);
+      return () => ipcRenderer.removeListener("browser:agent-activity", listener);
     },
   },
   login: (payload) => ipcRenderer.invoke("core:auth:login", payload),

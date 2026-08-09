@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, useId } from "react";
-import { FileText, ListTodo, Code2, Upload } from "lucide-react";
+import { FileText, ListTodo, Code2, Upload, Globe } from "lucide-react";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import CowriterFlowDocTreeSidebar from "./CowriterFlowDocTreeSidebar.jsx";
 import CoplannerProjectTreeSidebar from "./CoplannerProjectTreeSidebar.jsx";
@@ -28,6 +28,7 @@ export default function ComposerAttachWithFlowdoc({
   onPickFlowDocRef = null,
   onOpenCoplanner = null,
   onOpenCocoder = null,
+  onOpenCobrowser = null,
 }) {
   const domSafeId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const panelId = `composer-flowdoc-pick-${domSafeId}`;
@@ -130,6 +131,11 @@ export default function ComposerAttachWithFlowdoc({
     if (typeof onOpenCocoder === "function") onOpenCocoder();
   };
 
+  const onCobrowser = () => {
+    setMenuOpen(false);
+    if (typeof onOpenCobrowser === "function") onOpenCobrowser();
+  };
+
   const handlePickedProject = useCallback(
     (projectId) => {
       const pid = String(projectId || "").trim();
@@ -198,6 +204,20 @@ export default function ComposerAttachWithFlowdoc({
               >
                 <Code2 size={16} aria-hidden />
                 <span>代码工作区</span>
+              </button>
+            ) : null}
+            {typeof onOpenCobrowser === "function" ? (
+              <button
+                type="button"
+                role="menuitem"
+                className="composer-attach-menu__item"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  onCobrowser();
+                }}
+              >
+                <Globe size={16} aria-hidden />
+                <span>浏览器</span>
               </button>
             ) : null}
 

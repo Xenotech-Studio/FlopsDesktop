@@ -17,9 +17,13 @@ const HOME_URL = "https://www.bing.com";
  * 本组件只负责“外壳 chrome”（地址栏/标签条）+ 用 ResizeObserver 把锚点矩形回报给主进程
  * 做 setBounds 跟随。hidden 时通知主进程 setVisible(false)，原生层随之隐藏但保活。
  */
-export default function BrowserPanel({ hidden }) {
+export default function BrowserPanel({ hidden, conversationId = "" }) {
   const api = typeof window !== "undefined" ? window.flopsCore : null;
   const browser = api && api.browser ? api.browser : null;
+  // 会话组（Phase 3）：全屏浏览器 tab 默认全局组（"__global__"，与主进程 groupKeyOf("") 归一一致）；
+  // 从左栏「最大化」进入时带 conversationId，从而与该对话的 cobrowser 左栏共用同一组标签（同一实例）。
+  // 该键既作命令参数（主进程 groupKeyOf 幂等），又用于过滤主进程按 groupKey 广播的状态/活动事件。
+  const groupKey = String(conversationId || "") || "__global__";
   const anchorRef = useRef(null);
   const [tabs, setTabs] = useState([]);
   const [activeId, setActiveId] = useState(null);
@@ -32,13 +36,13 @@ export default function BrowserPanel({ hidden }) {
   const sendBounds = useCallback(() => {
     if (!browser || !anchorRef.current) return;
     const r = anchorRef.current.getBoundingClientRect();
-    browser.setBounds({ x: r.x, y: r.y, width: r.width, height: r.height });
-  }, [browser]);
+    browser.setBounds({ x: r.x, y: r.y, width: r.width, height: r.height }, groupKey);
+  }, [browser, groupKey]);
 
   const refreshState = useCallback(async () => {
     if (!browser) return;
     try {
-      const res = await browser.command("get_state", {});
+      const res = await browser.command("get_state", {}, groupKey);
       if (res && res.ok && res.result) {
         const r = res.result;
         setTabs(r.tabs || []);
@@ -52,55 +56,61 @@ export default function BrowserPanel({ hidden }) {
         }
       }
     } catch (_e) {}
-  }, [browser]);
+  }, [browser, groupKey]);
 
-  // 订阅主进程状态广播（导航 / 标签变化）。
+  // 订阅主进程状态广播（导航 / 标签变化），按本组 groupKey 过滤。
   useEffect(() => {
     if (!browser) return undefined;
     const off = browser.onState((data) => {
-      if (!data) return;
+      if (!data || String(data.groupKey || "") !== groupKey) return;
       setTabs(data.tabs || []);
       setActiveId(data.activeId || null);
     });
     return off;
-  }, [browser]);
+  }, [browser, groupKey]);
 
   // 首次显示时确保至少有一个标签页。
   useEffect(() => {
     if (!browser || hidden) return;
     (async () => {
       try {
-        const res = await browser.command("tab.list", {});
+        const res = await browser.command("tab.list", {}, groupKey);
         const list = res && res.ok && res.result ? res.result.tabs || [] : [];
         if (list.length === 0) {
-          await browser.command("tab.new", { url: HOME_URL });
+          await browser.command("tab.new", { url: HOME_URL }, groupKey);
         }
       } catch (_e) {}
       refreshState();
     })();
-  }, [browser, hidden, refreshState]);
+  }, [browser, hidden, groupKey, refreshState]);
 
   // 显隐切换：通知主进程原生层显隐，并在显示时立即对齐锚点。
   useEffect(() => {
     if (!browser) return;
-    browser.setVisible(!hidden);
+    browser.setVisible(!hidden, groupKey);
     if (!hidden) {
       // 等布局稳定后测量。
       requestAnimationFrame(() => {
         sendBounds();
         refreshState();
       });
+    } else if (groupKey) {
+      // 从「最大化」某会话组返回时，全屏面板隐藏后要让该对话的 cobrowser 左栏重新抢回可见与锚点，
+      // 否则该组会停留在隐藏态（visibleGroupKey/panelVisible 是主进程单例，最后写者生效）。
+      try {
+        window.dispatchEvent(new CustomEvent("flops:cobrowser-reclaim", { detail: { groupKey } }));
+      } catch (_e) {}
     }
-  }, [browser, hidden, sendBounds, refreshState]);
+  }, [browser, hidden, groupKey, sendBounds, refreshState]);
 
-  // 卸载时隐藏原生层（如登出导致面板整体卸载）。
+  // 卸载/切组时隐藏原生层（如登出导致面板整体卸载，或最大化切到别的会话组）。
   useEffect(() => {
     return () => {
       try {
-        if (browser) browser.setVisible(false);
+        if (browser) browser.setVisible(false, groupKey);
       } catch (_e) {}
     };
-  }, [browser]);
+  }, [browser, groupKey]);
 
   // 锚点尺寸/位置变化 → 重新 setBounds。
   useEffect(() => {
@@ -127,18 +137,18 @@ export default function BrowserPanel({ hidden }) {
   const go = useCallback(
     (url) => {
       if (!browser) return;
-      browser.command("navigate", { url, wait: false });
+      browser.command("navigate", { url, wait: false }, groupKey);
       setEditingAddress(false);
     },
-    [browser],
+    [browser, groupKey],
   );
 
   const navAction = useCallback(
     (action) => {
       if (!browser) return;
-      browser.command("navigate", { action, wait: false });
+      browser.command("navigate", { action, wait: false }, groupKey);
     },
-    [browser],
+    [browser, groupKey],
   );
 
   if (!browser) {
@@ -159,7 +169,7 @@ export default function BrowserPanel({ hidden }) {
           <div
             key={t.id}
             className={`browser-tab${t.id === activeId ? " is-active" : ""}`}
-            onClick={() => browser.command("tab.activate", { id: t.id })}
+            onClick={() => browser.command("tab.activate", { id: t.id }, groupKey)}
             title={t.url || t.title || ""}
           >
             <Globe size={13} className="browser-tab-icon" aria-hidden />
@@ -169,7 +179,7 @@ export default function BrowserPanel({ hidden }) {
               className="browser-tab-close"
               onClick={(e) => {
                 e.stopPropagation();
-                browser.command("tab.close", { id: t.id });
+                browser.command("tab.close", { id: t.id }, groupKey);
               }}
               aria-label="关闭标签页"
             >
@@ -180,7 +190,7 @@ export default function BrowserPanel({ hidden }) {
         <button
           type="button"
           className="browser-tab-new"
-          onClick={() => browser.command("tab.new", { url: HOME_URL })}
+          onClick={() => browser.command("tab.new", { url: HOME_URL }, groupKey)}
           title="新建标签页"
           aria-label="新建标签页"
         >
