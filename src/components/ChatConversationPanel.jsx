@@ -10,6 +10,7 @@ import {
   ConversationAttachmentsContext,
   ConversationDefaultExecutorContext,
   CocoderRefContext,
+  CocoderWorkspaceContext,
   ModelVisionContext,
   // show_visual 图卡回注：事件名/上限/溯源前缀都取共享契约，与 Web 宿主逐字一致
   WIDGET_ECHO_EVENT,
@@ -3552,6 +3553,19 @@ function ChatConversationPanel({
     [exitLeftPaneLayout, panelId],
   );
 
+  /** 路径是否落在当前已打开的某个工作区根内（同执行端）——「这个引用现在能不能真的打开」的唯一判定。
+   *  两个消费方：openCocoderRef 的前置校验（越界拒开 + toast），以及经 CocoderWorkspaceContext 下发给
+   *  工具卡，让卡片在点击时于「跳 Cocoder」和「降级动作」之间选（ReadFileCard 跳不了就弹预览窗）。
+   *  读 ref 而非 state：不进依赖数组，闭包不会过期。 */
+  const isCocoderPathInWorkspace = useCallback((deviceId, path) => {
+    const dev = String(deviceId || "").trim();
+    const p = String(path || "").trim();
+    if (!dev || !p) return false;
+    return cocoderRootsRef.current.some(
+      (r) => r.deviceId === dev && isPathWithinRoot(p, r.path),
+    );
+  }, []);
+
   /** 点击 agent 回复里的代码引用 pill / 全局搜索结果：切到 cocoder、打开该文件、投递一次 reveal
    *  （nonce 自增确保重复点也触发）。preview（搜索面板单击）：以预览 tab 语义打开，pill 调用不带=常驻。 */
   const openCocoderRef = useCallback(
@@ -3562,10 +3576,7 @@ function ChatConversationPanel({
       // 前置校验：引用路径必须落在当前工作区某个根内（同执行端）。否则直接 openCocoderFile 会走 persist——
       // 工作区无根时 persist 以空 project_ids 落库 → 服务端把 cocoder 桶重建为 default，全部根/文件/终端 tab
       // 尽失（FlowTask a61f5cd7 前置）。越界引用（agent 给出的路径不在已打开根内）一律拒开并飘 toast 提示。
-      const inWorkspace = cocoderRootsRef.current.some(
-        (r) => r.deviceId === dev && isPathWithinRoot(p, r.path),
-      );
-      if (!inWorkspace) {
+      if (!isCocoderPathInWorkspace(dev, p)) {
         setCocoderRefToast(`「${pathBasename(p) || p}」不在已打开的工作区内，请先在 Cocoder 中添加对应文件夹为根`);
         if (cocoderRefToastTimerRef.current) clearTimeout(cocoderRefToastTimerRef.current);
         cocoderRefToastTimerRef.current = setTimeout(() => setCocoderRefToast(null), 3200);
@@ -3579,7 +3590,7 @@ function ChatConversationPanel({
       // fileKey 与 CocoderFileView 内 loadedFileKeyRef 同构（deviceId:path），供 reveal 判内容是否已就位、防串台。
       setCocoderRevealTarget({ nonce: cocoderRevealNonceRef.current, fileKey: rootIdFor(dev, p), lineStart: ls, lineEnd: le });
     },
-    [switchLeftPaneMode, openCocoderFile],
+    [switchLeftPaneMode, openCocoderFile, isCocoderPathInWorkspace],
   );
 
   /** tab 右键「在文件树中定位」：递增 nonce 投递目标 {deviceId,path}，驱动当前生效的目录树逐层展开+高亮。 */
@@ -6728,6 +6739,8 @@ function ChatConversationPanel({
     <FlowDocItemMetaProvider conversationId={panelId} fetchItemName={fetchFlowDocItemName}>
     {/* 提到最外层：composer（.chat-composer-wrap，在 .chat-area 之外）里的 ref pill 也要能跳 Cocoder */}
     <CocoderRefContext.Provider value={openCocoderRef}>
+    {/* 与 openCocoderRef 同一个工作区判定：让工具卡在点击前就知道跳不跳得动，跳不动改做降级动作 */}
+    <CocoderWorkspaceContext.Provider value={isCocoderPathInWorkspace}>
     <div
       ref={chatBodyRef}
       className={`chat-body${leftPaneLayoutActive ? " chat-body--cowriter" : ""}${
@@ -7446,6 +7459,7 @@ function ChatConversationPanel({
       onClose={() => setMessageDetailsTarget(null)}
       message={messageDetailsTarget}
     />
+    </CocoderWorkspaceContext.Provider>
     </CocoderRefContext.Provider>
     </FlowDocItemMetaProvider>
   );
