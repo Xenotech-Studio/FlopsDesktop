@@ -764,8 +764,10 @@ function runQuickOpenNewChatMainWindowFlow() {
   const createdNew = !mainWindow;
   if (!mainWindow) {
     createWindow({ fromQuickOpenWin32: process.platform === "win32" });
-  } else {
+  } else if (!mainWindow.isVisible()) {
     resizeMainWindowToWelcomeDefaultSize();
+    showMainWindow();
+  } else {
     showMainWindow();
   }
   if (mainWindow && !mainWindow.isDestroyed()) {
