@@ -7167,6 +7167,7 @@ function ChatConversationPanel({
             activeLayoutModes={activeLeftPaneModes}
             paneActive={isActive}
             reflowSignal={cowriterPaneEffectiveWidthPx}
+            session={session}
           />
           <div
             className="cowriter-doc-pane-resize-handle"

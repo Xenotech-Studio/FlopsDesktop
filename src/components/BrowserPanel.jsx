@@ -114,6 +114,19 @@ export default function BrowserPanel({ hidden, conversationId = "" }) {
     };
   }, [browser, groupKey]);
 
+  // UI 消费者引用计数（GC 判据）：该组有全屏浏览器 UI 挂载时不被回收。
+  useEffect(() => {
+    if (!browser || typeof browser.attachUI !== "function") return undefined;
+    try {
+      browser.attachUI(groupKey);
+    } catch (_e) {}
+    return () => {
+      try {
+        browser.detachUI(groupKey);
+      } catch (_e) {}
+    };
+  }, [browser, groupKey]);
+
   // 锚点尺寸/位置变化 → 重新 setBounds。
   useEffect(() => {
     if (!browser || !anchorRef.current) return undefined;

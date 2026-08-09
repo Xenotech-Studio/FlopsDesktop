@@ -1,0 +1,142 @@
+# Cobrowser（browser use）架构设计
+
+> 内建浏览器（browser use / Cobrowser）的架构定位、资源模型、协议通路与归属权设计。
+> 本文是权威设计说明；实现散落在 `main/browserView.js`（资源宿主）、`python_core/shared/service/browser_bridge.py`（执行端桥接客户端）、`bridge/preload.js`（渲染层 IPC）、`src/components/CobrowserPane.jsx` / `BrowserPanel.jsx`（消费者 UI）、以及后端 `backend/tools/tool_defs.py` + `server.py`（Agent 工具与路由）。
+
+## 一、架构定位：浏览器是 executor 上的一种本地资源
+
+Flops 的经典链路是：
+
+```
+前端 UI  ──►  服务器(Flops backend)  ──►  Executor(python_core)  ──►  本机资源
+```
+
+FlopsDesktop（Electron）**从来不是"纯前端"**：它同时是 **前端 UI** 和 **本地执行端管理器**（`python_core` 作为子进程随它启动）。因此，基于 Chrome/Chromium 的 browser use 遵循同一条链路——**执行端先打开浏览器，再与之交互**（就像 Chrome 之于 MCP）。由此得到三条定位推论：
+
+1. **浏览器是 executor 上的本地资源**，物理上绑定在某台执行设备，有对应的 **executor id**。没有前端外壳的纯 CLI/headless SDK 执行端**无法**暴露这个资源——它没有可渲染 `WebContentsView` 的 Electron 主进程。这一点由能力上报体现：只有当执行端跑在带浏览器反向通道的 FlopsDesktop 外壳里时才上报 `executor.browser`（见 `python_core/shared/service/runtime_service.py::_base_executor_capabilities`，条件 `browser_bridge_available()`）。
+
+2. **同机加速后门**：当"最终消费资源的前端"恰好就是"托管资源的那个软件"（同一台 FlopsDesktop）时，前端可以通过 `WebContentsView` **直连**浏览器：原生层叠、零帧传输、原生输入。这是一条性能特权通道，仅在同机时可用。
+
+3. **跨机标准通路**：当 UI 与 executor 不在同一台机器时，**没有**这条后门，必须回落到标准链路：`本机资源(浏览器) → executor → server → 前端 cobrowser 界面`。资源始终在 executor 机器上，UI 只是它的**消费者**。同机时 UI 是**特权消费者**（后门直连），跨机时 UI 是**普通消费者**（server 中继：CDP screencast 帧回传 + 点击/键盘转 CDP input）。
+
+### 资源 + 消费者模型
+
+```
+                       ┌──────────── EXECUTOR 机器（资源宿主）────────────┐
+                       │   Electron 主进程 browserView.js                 │
+   Agent(LLM,server) ──┼─► python_core ─(回环HTTP+token)─► WebContentsView │
+                       │                                     ▲   ▲        │
+   同机 UI ────────────┼──(IPC, 零传输, 原生层叠)────────────┘   │        │
+                       └─────────────────────────────────────────┼────────┘
+                                                                  │
+   跨机 UI ──(IPC 本机 → server WS → executor 中继：screencast/input)──┘  ← 标准通路（待实现）
+```
+
+- **资源（Resource）**：浏览器窗口，宿主在 executor 机器的主进程。
+- **消费者（Consumer）**：任何要看/操作它的实体——Agent（经回环 HTTP）、同机 UI（经 IPC 后门）、跨机 UI（经 server 中继）。
+- **同机后门**：`CobrowserPane`/`BrowserPanel` → `preload(browser:command)` → 本机主进程 `execCommand` → 同一批 `WebContentsView`。
+- **Agent 通路**：`local_browser_*` 工具 → server 路由到 `executor.browser` 设备 → WS `run_tool`（带 `conversation_id`）→ `python_core` → `browser_bridge.call_browser`（回环 HTTP + token）→ 主进程 `execCommand(origin=agent)` → 同一批 `WebContentsView`。
+
+## 二、原子对象：浏览器窗口（Browser Window）
+
+系统里真正被交互的**原子级对象是"浏览器窗口"**（一个 tab，或一个独立窗口），而不是抽象的"浏览器"、也不是"某张网页"。类比本地文件：可以打开文件、与文件交互；这里可以打开窗口、与窗口交互。
+
+- **主动打开**：`local_browser_navigate(new_tab=true)` / UI 新建标签。
+- **被动接收**：网站自身的跳转（同窗口换页）与 `window.open` / target=_blank（**新建窗口**）必须被**感知并纳入管理**——它们也是这台 executor 上真实存在的窗口资源。
+
+### 窗口的双重归属（完全对标 FlowDoc 文件）
+
+| 维度 | FlowDoc 文件 | 浏览器窗口 |
+|---|---|---|
+| **客观归属（不可变）** | 文件在哪个存储 | 窗口在哪台 executor（`executorId`）——资源提供方所在设备，与对话系统无关，不可迁移 |
+| **主观归属（多对多，可查）** | 第一归属 owner + 协作者引用 | 第一归属 `ownerConversationId`（打开它的对话）+ `sharedWith`（额外引用它的对话集合） |
+| **双向可查** | 对话→文件 / 文件→协作者 | 对话→它拥有/引用的窗口 / 窗口→现在被哪些对话交互（谁在它上面跑） |
+
+要点：
+
+1. **客观归属**：窗口物理属于某一台 executor，绑定 `executorId`。资源注册表本身就活在那台机器的主进程里，因此客观归属是**结构性**的（本机注册表只装本机的窗口），并在每条窗口记录上冗余标注 `executorId` 以便跨层表达。
+2. **主观归属**：一个窗口**必然由某个对话打开**（第一归属 = `ownerConversationId`），但可以被**多个对话共同引用**（`sharedWith`），如同 FlowDoc 文件被多人协作。
+3. **双向可查**：
+   - `对话 → 窗口`：`windows.forConversation(cid)` 返回该对话 owner + shared 的所有窗口。
+   - `窗口 → 对话`：`conversations.forWindow(wid)` 返回 `{owner, sharedWith[], interacting[]}`，其中 `interacting` = 当前把该窗口设为活动且列可见的对话（"谁在这个窗口上跑着"）。
+
+## 三、数据模型（主进程 `browserView.js`）
+
+```
+// 窗口资源注册表（客观资源，本 executor 机器）
+windows: Map<windowId, {
+  id,                       // 全局唯一窗口 ID（win-N），稳定，区别于历史的 tab-N
+  view, debuggerAttached,   // WebContentsView + 进程内 CDP 状态
+  executorId,               // 客观归属：本机 executor id（env.identify 注入）
+  ownerConversationId,      // 主观第一归属：打开它的对话
+  sharedWith: Set<convId>,  // 主观多对多：额外引用它的对话
+  url, title,
+  passive,                  // 被动窗口（站点 window.open/新窗口）vs 主动
+  createdAt, lastAgentAt,   // 生命周期
+}>
+
+// 对话视图态（消费者列，每对话一列）
+convs: Map<convId, {
+  windowIds: [],            // 该对话引用的窗口有序表（= 它的标签条；owner + shared）
+  activeWindowId,           // 该对话列当前前台窗口
+  visible, bounds,          // 该对话列的显隐 + 锚点矩形（per-conversation，互不影响）
+  controlHolder,            // idle|user|agent（turn-taking）
+  lastActivity,             // 生命周期（GC 判据）
+}>
+```
+
+- **一个窗口 = 一个 `WebContentsView`（一个原生对象，一个位置）**。同一窗口即便被多个对话引用，**同一时刻至多被一个对话"呈现"**（该对话列可见且把它设为 active）。`applyBounds` 对每个窗口求"呈现它的那个对话"，据其 `bounds`/`visible` 定位显隐；无对话呈现则停在 `DEFAULT_HIDDEN_BOUNDS` 且不可见（保住 layout 供 agent 离屏操作）。
+- **显隐/锚点是 per-conversation 的**（不是模块全局单例）——这是之前"全屏 tab 与左栏共用 view 黑屏"的根因修复：一个对话列隐藏自己绝不波及另一个对话列。
+
+## 四、两条协议通路的鉴权
+
+| 通路 | 谁→谁 | 传输 | 鉴权 | origin |
+|---|---|---|---|---|
+| Agent | python_core → 主进程 | 回环 HTTP `127.0.0.1:随机端口` | 32 hex 随机 token（`X-Flops-Browser-Token`），仅绑 loopback | `agent` |
+| 同机 UI | renderer → 主进程 | Electron IPC | 无 token（依赖 `contextIsolation`+`sandbox` 的进程内信任） | `user` |
+
+两条通路的信任模型不同但各自成立：IPC 是进程树内，HTTP 是同机跨进程需显式密钥（token 在 core 的环境变量里，同用户进程可读——因此其安全边界实质是"同机同用户"，与 IPC 拿到的默认信任等价）。命令入口据 origin 区分 **agent / user**，这是 turn-taking 唯一的身份判据。
+
+## 五、turn-taking / 输入护盾（主进程，per-conversation）
+
+- 每个对话列各自的 `controlHolder`（idle|user|agent）。
+- Agent 变更类命令期间置 `agent` 并广播 `browser:agent-activity`；用户"接管"后置 `user`，此后 agent 命令直接返回 `user has taken over` 不执行，直至"交还"。
+- `WebContentsView` 无 `setIgnoreMouseEvents`，故输入护盾用**页内覆盖层**实现（CDP 真实点击派发前后短暂开合）。
+- Agent 点击/输入对目标 ref 注入瞬态高亮 + `scrollIntoView`。
+
+## 六、生命周期
+
+- **创建**：任一消费者（agent 或 UI）首次命中即惰性建对话视图态；窗口由 `tab.new`/`navigate` 或被动 `window.open` 创建。
+- **owner 建模为对话**：窗口第一归属是打开它的对话。
+- **销毁**：
+  - UI 显式：`ChatConversationPanel` 卸载 / 对话删除 → `group.destroy`（`releaseConversation`）：解引用该对话的窗口，无任何对话再引用的窗口销毁其 `WebContentsView`。
+  - **idle-TTL GC**：主进程周期性清扫，回收"孤儿对话"——agent 创建但无 UI 呈现、且 `lastActivity` 超过 TTL 的对话（连带其独占窗口）。解决"agent 在从未被 UI 打开的对话里用了浏览器 → 组永不回收"的泄漏。
+  - 应用退出：`destroyAll`。
+- **agent 会话结束显式信号**：当前无（后端不下发"某对话 agent run 结束"到执行端）。由 idle-TTL GC 兜底回收；显式信号列为后续项。
+
+## 七、跨机（UI ≠ executor）：现状与降级
+
+- **现状缺陷**：`CobrowserPane` 只走**本机 IPC**，驱动的是**本机**主进程的窗口组。Agent 却在**路由到的 executor 机器**上操作窗口。二者是两台机器上的两个 `WebContentsView`。`browser:state`/`agent-activity` 广播只发本机渲染层（`getMainWindow()`）。因此跨机时：agent 能看到页面（截图经 core→WS→server→LLM），**人看不到**；接管/turn-taking 作用在本机组，对 agent 用的远端组**无效**。
+- **本期处理（检测 + 优雅降级）**：UI 侧比较"本机 executor id"与"该对话浏览器路由到的 executor id"；不一致时**灰化 cobrowser 列并提示**"浏览器运行在执行端 X，此界面不在同一台设备，暂无法直连显示"，**不做静默错误**（不再默默显示无关的本机空浏览器）。
+- **完整跨机中继（后续）**：远端主进程经 server WS 把窗口的 CDP `Page.startScreencast` 帧中继给远端 UI 渲染到 `<canvas>`，UI 的点击/键盘转成 CDP `Input.*` 回传。代价：失去原生层叠/GPU 合成与"就是你本人的浏览器"的登录直觉，仅在跨机路径启用；同机仍走后门。
+
+## 八、无能力优雅降级（已有，保留）
+
+执行端不具备 `executor.browser`（非桌面/无浏览器桥）时：Agent 侧工具在能力门（`chat_toolset.py` 可见性过滤 + `server.py` 执行期校验）不暴露/拒绝；UI 侧 `browser` API 不可用时 `CobrowserPane` 显示"当前环境不支持内建浏览器"。保持不变。
+
+## 九、现状差距 → 本次改造对照
+
+| 差距 | 改造 |
+|---|---|
+| 窗口是惰性 Map 条目，非资源实体（无全局 ID、无 owner 记录、无反查） | 窗口资源注册表：`windowId` + `ownerConversationId` + `sharedWith` + 双向索引 |
+| 被动窗口（站点 `window.open`/新窗口）无感知 | `setWindowOpenHandler` + `did-create-window` 纳入注册，标 `passive`，归属父窗 owner 对话 |
+| 多对话共享窗口缺失（一窗只属一组） | `window.share`/`window.unshare` + `windows.forConversation`/`conversations.forWindow` |
+| 生命周期：孤儿组无人回收、无 agent 结束信号 | owner=对话；`releaseConversation`；idle-TTL GC 回收孤儿对话；显式 agent-end 信号列后续 |
+| 跨机 split-brain 静默 | UI 侧检测 executor id 不一致 → 灰化 + 提示；完整中继列后续 |
+
+## 十、遗留 / 后续项
+
+1. 完整跨机中继（screencast + input 回传），把跨机 UI 变成真正的普通消费者。
+2. 后端下发"对话 agent run 结束"显式信号，替代/补足 idle-TTL 兜底。
+3. Agent 侧工具surface窗口注册表（共享/双向查）——需 `backend/tools/tool_defs.py` 加 schema + `runtime_service` handler。
+4. 每对话独立浏览器分区（独立登录态）——当前共享 `persist:flopsbrowser`。

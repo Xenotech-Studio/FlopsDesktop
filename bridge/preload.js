@@ -57,9 +57,28 @@ contextBridge.exposeInMainWorld("flopsCore", {
     /** 用户「交还」给 agent。 */
     resume: (conversationId) =>
       ipcRenderer.invoke("browser:command", { command: "control.resume", args: {}, conversationId }),
-    /** 释放整个会话组（关标签、清 map）——会话删除/退出时调用。 */
+    /** 释放整个会话组（关窗口、清 map）——会话删除/退出时调用。 */
     destroyGroup: (conversationId) =>
       ipcRenderer.invoke("browser:command", { command: "group.destroy", args: {}, conversationId }),
+    /** UI 消费者引用计数：CobrowserPane/BrowserPanel 挂载 +1、卸载 -1；GC 据此不回收有 UI 的对话。 */
+    attachUI: (conversationId) =>
+      ipcRenderer.invoke("browser:command", { command: "conversation.attachUI", args: {}, conversationId }),
+    detachUI: (conversationId) =>
+      ipcRenderer.invoke("browser:command", { command: "conversation.detachUI", args: {}, conversationId }),
+    /** 客观归属：注入本机 executor id，供窗口资源标注 executorId + 跨机检测。 */
+    identify: (executorId) =>
+      ipcRenderer.invoke("browser:command", { command: "env.identify", args: { executorId } }),
+    /** 双向查：对话→窗口。 */
+    windowsForConversation: (conversationId) =>
+      ipcRenderer.invoke("browser:command", { command: "windows.forConversation", args: {}, conversationId }),
+    /** 双向查：窗口→对话（owner / sharedWith / interacting）。 */
+    conversationsForWindow: (windowId) =>
+      ipcRenderer.invoke("browser:command", { command: "conversations.forWindow", args: { windowId } }),
+    /** 多对话共享窗口（FlowDoc 式）：把已存在窗口引用进目标对话。 */
+    shareWindow: (windowId, conversationId, active) =>
+      ipcRenderer.invoke("browser:command", { command: "window.share", args: { windowId, conversationId, active } }),
+    unshareWindow: (windowId, conversationId) =>
+      ipcRenderer.invoke("browser:command", { command: "window.unshare", args: { windowId, conversationId } }),
     onState: (cb) => {
       const listener = (_e, data) => {
         try {

@@ -1,31 +1,22 @@
 /**
- * 内建浏览器（browser use）—— 用 Electron 原生 WebContentsView 把主窗口当浏览器用。
+ * 内建浏览器（browser use / Cobrowser）—— 用 Electron 原生 WebContentsView 把主窗口当浏览器用。
  *
- * 三条能力汇聚在这里：
- *  1) 标签页管理：每个 tab 一个 WebContentsView，挂到 mainWindow.contentView 上，
- *     用渲染层传来的锚点矩形 setBounds 跟随布局；非激活/隐藏用 setVisible 控制（保留真实尺寸）。
- *  2) 浏览器操作：navigate / read / click / type / scroll / screenshot 等，
- *     主进程内直接对 tab 的 webContents 用 executeJavaScript + webContents.debugger
- *     (进程内 CDP，不暴露端口) + capturePage 实现。
- *  3) 反向通道：主进程起一个只绑 127.0.0.1 的回环 HTTP 服务（临时端口 + 随机 token），
- *     供 python_core executor 把 agent 的 local_browser_* 工具调用回打进来 execCommand。
+ * 架构定位见 docs/cobrowser-architecture.md：浏览器是 executor 上的一种本地资源，物理绑定在这台
+ * 执行设备；本主进程是资源宿主。消费者有三类——Agent（回环 HTTP+token）、同机 UI（IPC 后门，
+ * 原生层叠零传输）、跨机 UI（server 中继，待实现）。
  *
- * Cobrowser（协同浏览）：
- *  - 标签按「会话组」隔离（Phase 3）：groupKey = conversationId（空 → 全局组 __global__，供
- *    顶栏全屏浏览器 tab 使用）。每个对话的 cobrowser 左栏只看到自己组的标签，agent 的
- *    local_browser_* 调用带上 conversation_id，在其所属组内解析活动标签。
- *  - 命令带 origin（bridge 反向通道=agent；渲染层 IPC=user）+ conversationId。
- *  - 每个组各自的 controlHolder（idle|user|agent）做接管/暂停：agent 操作期间置 agent 并
- *    广播 browser:agent-activity（command/tabId/ref/label/phase）；用户「接管」后置 user，
- *    此后 agent 的调用直接返回 user has taken over，不执行，直到用户「交还」。
- *  - agent 操作期间给可见组的活动标签注入一层页内输入护盾（WebContentsView 无 setIgnoreMouseEvents，
- *    只能页内实现），CDP 真实点击派发前后短暂开合，尽量避免用户点击与 agent 操作碰撞。
- *  - agent 点击/输入时对目标 ref 元素注入瞬态高亮（outline/pulse），并 scrollIntoView 跟随。
+ * 原子对象 = 浏览器窗口（Browser Window，一个 tab / 独立窗口），完全对标 FlowDoc 文件的归属权：
+ *  - 客观归属（不可变）：窗口在哪台 executor（executorId）。本注册表只装本机窗口。
+ *  - 主观归属（多对多，可查）：ownerConversationId（打开它的对话）+ sharedWith（额外引用它的对话）。
+ *  - 双向可查：对话→窗口（windows.forConversation）/ 窗口→对话（conversations.forWindow）。
+ *  - 被动窗口：站点 window.open / target=_blank 新建的窗口也纳入注册（passive 标记）。
  *
- * 登录保活：所有 tab（所有组）共用 persist:flopsbrowser 分区（独立于 App 自身 session），
- * cookie / localStorage 落盘，用户登录过的网站重启后仍在登录态。分区目前不按会话拆分——
- * 若要每会话独立登录态，需给每组一个 persist:flopsbrowser:<gkey> 分区；当前保持共享，避免
- * 用户在一个对话里登录、换对话又要重登的割裂感（见 Phase 3 决策注释）。
+ * 数据模型：
+ *  - windows: Map<windowId, WindowRec>  资源注册表（客观资源）
+ *  - convs:   Map<convId,  ConvRec>     对话视图态（消费者列；显隐/锚点 per-conversation）
+ * 一个窗口 = 一个 WebContentsView（一个原生对象一个位置）：同一时刻至多被一个对话“呈现”。
+ *
+ * 登录保活：所有窗口共用 persist:flopsbrowser 分区（跨对话共享登录态）。
  */
 
 const http = require("http");
@@ -39,34 +30,40 @@ let bridgeInfo = null; // { url, token }
 
 const BROWSER_PARTITION = "persist:flopsbrowser";
 const HOME_URL = "about:blank";
-// 面板对用户隐藏时，活动 tab 仍保持这个非零尺寸——0×0 视口会让页面 layout 塌缩，
-// 导致 read 元素测量 / click 坐标 / 截图全部失效。
+// 面板对用户隐藏时窗口仍保持这个非零尺寸——0×0 视口会让页面 layout 塌缩，导致 read 元素测量 /
+// click 坐标 / 截图在窗口非前台时全部失效（agent 在聊天页离屏驱动浏览器的主流程）。
 const DEFAULT_HIDDEN_BOUNDS = { x: 0, y: 0, width: 1280, height: 800 };
 
-// ── 会话组（Phase 3：per-conversation 标签隔离）──────────────────────────────
-// groupKey -> { tabs: Map<tabId, tab>, activeTabId: string|null, controlHolder: 'idle'|'user'|'agent' }
 const GLOBAL_GROUP = "__global__";
-const groups = new Map();
-let tabSeq = 0;
+// 客观归属：本机 executor id（由渲染层 env.identify 注入；未知时为 null）。
+let selfExecutorId = null;
 
-/** tabId -> { id, view, debuggerAttached, group } —— 反查某 tab 属于哪个组（window.open 复用父组）。 */
-function groupKeyOf(conversationId) {
-  const s = String(conversationId == null ? "" : conversationId).trim();
-  return s || GLOBAL_GROUP;
-}
+// ── 窗口资源注册表（客观资源，本 executor 机器）──────────────────────────────
+// windowId -> {
+//   id, view, debuggerAttached,
+//   executorId,                 // 客观归属：本机 executor id
+//   ownerConversationId,        // 主观第一归属：打开它的对话
+//   sharedWith: Set<convId>,    // 主观多对多：额外引用它的对话
+//   url, title, passive, createdAt, lastAgentAt, _shown,
+// }
+const windows = new Map();
+let windowSeq = 0;
 
-function getGroup(gkey) {
-  const key = gkey || GLOBAL_GROUP;
-  let g = groups.get(key);
-  if (!g) {
-    // visible / bounds 是「每组」的显隐与锚点矩形（不能用模块全局单例）：全屏浏览器 tab（__global__ 组）
-    // 与某对话的 Cobrowser 左栏（conversationId 组）是不同组、各自的原生视图；一个组隐藏自己绝不能
-    // 波及另一个组，否则切换时会把对方视图也 setVisible(false) → 黑屏。
-    g = { tabs: new Map(), activeTabId: null, controlHolder: "idle", visible: false, bounds: null };
-    groups.set(key, g);
-  }
-  return g;
-}
+// ── 对话视图态（消费者列，每对话一列）─────────────────────────────────────────
+// convId -> {
+//   windowIds: [],            // 该对话引用的窗口有序表（= 标签条；owner + shared）
+//   activeWindowId,           // 该对话列当前前台窗口
+//   visible, bounds,          // 该对话列显隐 + 锚点矩形（per-conversation，互不影响）
+//   controlHolder,            // idle|user|agent
+//   lastActivity,             // 生命周期 GC 判据（ms）
+//   uiRefs,                   // 挂载中的 UI 消费者引用计数（>0 时 GC 不回收）
+// }
+const convs = new Map();
+
+// idle-TTL GC：回收“孤儿对话”（无 UI 消费者、且空闲超时）——多为 agent 在从未被 UI 打开的对话里
+// 用了浏览器却无人回收的组。有 UI 挂载（uiRefs>0）或当前可见的对话永不被回收。
+const IDLE_TTL_MS = 30 * 60 * 1000;
+let gcTimer = null;
 
 const MUTATING_COMMANDS = new Set([
   "navigate",
@@ -79,11 +76,31 @@ const MUTATING_COMMANDS = new Set([
   "tab.activate",
 ]);
 
+const COMMAND_LABELS = {
+  navigate: "导航",
+  read: "读取页面",
+  click: "点击",
+  type: "输入",
+  press_key: "按键",
+  scroll: "滚动",
+  screenshot: "截图",
+  "tab.new": "新建窗口",
+  "tab.close": "关闭窗口",
+  "tab.activate": "切换窗口",
+  "tab.list": "列出窗口",
+  wait: "等待",
+  get_state: "读取状态",
+};
+
 function configure(options) {
   deps = { ...deps, ...options };
 }
 
 // ── 工具函数 ─────────────────────────────────────────────────────────────────
+
+function nowMs() {
+  return Date.now();
+}
 
 function getMainWindow() {
   try {
@@ -112,87 +129,138 @@ function roundRect(r) {
   };
 }
 
-/**
- * 关键：活动 tab 始终保持“真实非零尺寸”（面板隐藏时也是），保证页面 layout 有效——否则
- * read 的元素测量 / click 坐标 / 截图在浏览器 tab 非前台时全部失效（agent 在聊天页驱动浏览器的主流程）。
- * “是否显示给用户看”改由 setVisible 控制，而不是把尺寸压成 0。
- * 多组：每个组各自的 visible / bounds（不再是模块全局单例）；一个组只影响自己的活动 tab 显隐与位置。
- * 组无有效锚点（bounds 为空或 0 面积）时：该组的活动 tab 停在 DEFAULT_HIDDEN_BOUNDS 且不显示——
- * 既保住页面 layout 供 agent 离屏操作，又不会以 1280×800 糊在窗口左上角遮住前台组。
- */
 function hasArea(b) {
   return !!b && Number(b.width) > 0 && Number(b.height) > 0;
 }
+
+function groupKeyOf(conversationId) {
+  const s = String(conversationId == null ? "" : conversationId).trim();
+  return s || GLOBAL_GROUP;
+}
+
+function getConv(gkey) {
+  const key = gkey || GLOBAL_GROUP;
+  let c = convs.get(key);
+  if (!c) {
+    c = {
+      windowIds: [],
+      activeWindowId: null,
+      visible: false,
+      bounds: null,
+      controlHolder: "idle",
+      lastActivity: nowMs(),
+      uiRefs: 0,
+    };
+    convs.set(key, c);
+  }
+  return c;
+}
+
+function touchConv(gkey) {
+  const c = convs.get(gkey);
+  if (c) c.lastActivity = nowMs();
+}
+
+function getWindow(wid) {
+  return windows.get(wid) || null;
+}
+
+/** 引用某窗口的对话（以 conv.windowIds 为权威成员关系）。 */
+function convsReferencingWindow(wid) {
+  const out = [];
+  for (const [cid, conv] of convs) {
+    if (conv.windowIds.includes(wid)) out.push(cid);
+  }
+  return out;
+}
+
+/** 当前“呈现”某窗口的对话：列可见 + 把它设为活动 + 有有效锚点。至多一个。 */
+function presentingConvForWindow(wid) {
+  for (const [, conv] of convs) {
+    if (conv.visible && conv.activeWindowId === wid && hasArea(conv.bounds)) return conv;
+  }
+  return null;
+}
+
+// ── 显隐 / 锚点 ──────────────────────────────────────────────────────────────
+/**
+ * 每个窗口按“呈现它的那个对话列”的 bounds/visible 定位；无对话呈现 → 停在 DEFAULT_HIDDEN_BOUNDS
+ * 且不可见（既保住页面 layout 供 agent 离屏操作，又不会以 1280×800 糊在窗口左上遮住前台）。
+ * 显隐/锚点是 per-conversation 的，一个对话列隐藏自己绝不波及别的对话列（黑屏根因修复）。
+ */
 function applyBounds() {
-  for (const [, group] of groups) {
-    const onscreen = hasArea(group.bounds);
-    const real = onscreen ? roundRect(group.bounds) : DEFAULT_HIDDEN_BOUNDS;
-    for (const [id, tab] of group.tabs) {
-      const isActive = id === group.activeTabId;
-      const show = isActive && group.visible && onscreen;
-      try {
-        tab.view.setBounds(real);
-        if (typeof tab.view.setVisible === "function") {
-          tab.view.setVisible(show);
-        }
-        // 由隐藏切到显示时补一帧 setBounds，规避 WebContentsView 重新显示偶发黑帧（内容未合成）。
-        if (show && tab._shown !== true) {
-          setTimeout(() => {
-            try {
-              if (hasArea(group.bounds) && id === group.activeTabId && group.visible) {
-                tab.view.setBounds(roundRect(group.bounds));
-              }
-            } catch (_e) {}
-          }, 0);
-        }
-        tab._shown = show;
-      } catch (_e) {}
-    }
+  for (const [wid, win] of windows) {
+    const conv = presentingConvForWindow(wid);
+    const onscreen = !!conv && hasArea(conv.bounds);
+    const real = onscreen ? roundRect(conv.bounds) : DEFAULT_HIDDEN_BOUNDS;
+    try {
+      win.view.setBounds(real);
+      if (typeof win.view.setVisible === "function") win.view.setVisible(onscreen);
+      // 由隐藏切到显示时补一帧 setBounds，规避 WebContentsView 重显偶发黑帧（内容未合成）。
+      if (onscreen && win._shown !== true) {
+        setTimeout(() => {
+          try {
+            const c = presentingConvForWindow(wid);
+            if (c && hasArea(c.bounds)) win.view.setBounds(roundRect(c.bounds));
+          } catch (_e) {}
+        }, 0);
+      }
+      win._shown = onscreen;
+    } catch (_e) {}
   }
 }
 
-function tabSummary(group, tab) {
-  const wc = tab.view.webContents;
+// ── 广播 ─────────────────────────────────────────────────────────────────────
+function windowSummary(win, conv) {
   let title = "";
   let url = "";
   let loading = false;
   try {
+    const wc = win.view.webContents;
     title = wc.getTitle() || "";
     url = wc.getURL() || "";
     loading = wc.isLoading();
   } catch (_e) {}
   return {
-    id: tab.id,
+    id: win.id,
     title,
     url,
     loading,
-    active: tab.id === group.activeTabId,
+    passive: !!win.passive,
+    active: conv ? conv.activeWindowId === win.id : false,
   };
 }
 
-function listTabsPayload(group) {
-  return {
-    tabs: Array.from(group.tabs.values()).map((t) => tabSummary(group, t)),
-    activeId: group.activeTabId,
-  };
+function convWindowsPayload(conv) {
+  const tabs = [];
+  for (const wid of conv.windowIds) {
+    const win = getWindow(wid);
+    if (win) tabs.push(windowSummary(win, conv));
+  }
+  return { tabs, activeId: conv.activeWindowId };
 }
 
-/** 向渲染层广播某组浏览器状态（tab 列表 / 导航态 / 接管态变化），驱动地址栏与标签条刷新。 */
-function broadcastState(gkey) {
+/** 向渲染层广播某对话列的状态（窗口列表 / 导航态 / 接管态）。 */
+function broadcastConvState(gkey) {
   const win = getMainWindow();
   if (!win) return;
-  const group = groups.get(gkey);
-  if (!group) return;
+  const conv = convs.get(gkey);
+  if (!conv) return;
   try {
     win.webContents.send("browser:state", {
       groupKey: gkey,
-      controlHolder: group.controlHolder,
-      ...listTabsPayload(group),
+      controlHolder: conv.controlHolder,
+      ...convWindowsPayload(conv),
     });
   } catch (_e) {}
 }
 
-/** 广播 agent 操作事件（协同可视化）：command/tabId/ref/label/phase(start|end)。 */
+/** 某窗口状态变化时，广播给所有引用它的对话列（导航/标题变化会影响它们的标签条）。 */
+function broadcastWindowConvs(wid) {
+  for (const cid of convsReferencingWindow(wid)) broadcastConvState(cid);
+}
+
+/** 广播 agent 操作事件（协同可视化）：command/label/ref/tabId/phase(start|end)。 */
 function broadcastActivity(gkey, payload) {
   const win = getMainWindow();
   if (!win) return;
@@ -201,51 +269,13 @@ function broadcastActivity(gkey, payload) {
   } catch (_e) {}
 }
 
-const COMMAND_LABELS = {
-  navigate: "导航",
-  read: "读取页面",
-  click: "点击",
-  type: "输入",
-  press_key: "按键",
-  scroll: "滚动",
-  screenshot: "截图",
-  "tab.new": "新建标签",
-  "tab.close": "关闭标签",
-  "tab.activate": "切换标签",
-  "tab.list": "列出标签",
-  wait: "等待",
-  get_state: "读取状态",
-};
-
-/** 清掉已销毁的 tab（如主窗口被销毁重建后，旧 WebContentsView 已随窗口析构）。 */
-function pruneDeadTabs(group) {
-  for (const [id, tab] of Array.from(group.tabs)) {
-    let dead = false;
-    try {
-      dead = !tab.view || !tab.view.webContents || tab.view.webContents.isDestroyed();
-    } catch (_e) {
-      dead = true;
-    }
-    if (dead) group.tabs.delete(id);
-  }
-  if (group.activeTabId && !group.tabs.has(group.activeTabId)) group.activeTabId = null;
-}
-
-function getActiveTab(group) {
-  pruneDeadTabs(group);
-  if (group.activeTabId && group.tabs.has(group.activeTabId)) return group.tabs.get(group.activeTabId);
-  return null;
-}
-
-// ── 标签页生命周期 ───────────────────────────────────────────────────────────
-
-function createTab(group, gkey, url) {
-  const win = getMainWindow();
-  if (!win) throw new Error("main window not available");
+// ── 窗口生命周期（资源注册表）─────────────────────────────────────────────────
+function createWindow({ ownerConvId, url, passive }) {
+  const mainWin = getMainWindow();
+  if (!mainWin) throw new Error("main window not available");
 
   const view = new WebContentsView({
     webPreferences: {
-      // 浏览的是真实外部站点：sandbox + 关闭 node，最小信任面。
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -254,38 +284,55 @@ function createTab(group, gkey, url) {
     },
   });
 
-  const id = `tab-${++tabSeq}`;
-  const tab = { id, view, debuggerAttached: false, group: gkey };
-  group.tabs.set(id, tab);
+  const id = `win-${++windowSeq}`;
+  const win = {
+    id,
+    view,
+    debuggerAttached: false,
+    executorId: selfExecutorId,
+    ownerConversationId: ownerConvId,
+    sharedWith: new Set(),
+    url: "",
+    title: "",
+    passive: !!passive,
+    createdAt: nowMs(),
+    lastAgentAt: 0,
+    _shown: false,
+  };
+  windows.set(id, win);
 
   const wc = view.webContents;
-
-  // 伪装 Chrome UA（去掉 Electron/FlopsDesktop 标记），提升登录/兼容性。
   try {
     wc.setUserAgent(buildChromeUserAgent());
   } catch (_e) {}
-
-  // CDP 若因崩溃/页面替换等被动 detach，清标志位，下次操作会重新 attach。
   try {
     wc.debugger.on("detach", () => {
-      tab.debuggerAttached = false;
+      win.debuggerAttached = false;
     });
   } catch (_e) {}
 
-  // target=_blank / window.open：不弹独立窗口，改为在同组管理器里开新 tab。
+  // 被动窗口：站点 window.open / target=_blank → 不弹独立 OS 窗口，纳入注册表作为“被动窗口”，
+  // 客观归属本机，主观第一归属沿用父窗的 owner 对话，并挂进该对话的窗口列 + 设为活动。
   try {
     wc.setWindowOpenHandler(({ url: openUrl }) => {
       try {
         if (openUrl && openUrl !== "about:blank") {
-          const child = createTab(group, gkey, openUrl);
-          setActiveTab(group, gkey, child.id);
+          const child = createWindow({ ownerConvId: win.ownerConversationId, url: openUrl, passive: true });
+          attachWindowToConv(win.ownerConversationId, child.id, { active: true });
+          broadcastConvState(groupKeyOf(win.ownerConversationId));
         }
       } catch (_e) {}
       return { action: "deny" };
     });
   } catch (_e) {}
 
-  const onNav = () => broadcastState(gkey);
+  const onNav = () => {
+    try {
+      win.url = wc.getURL() || "";
+      win.title = wc.getTitle() || "";
+    } catch (_e) {}
+    broadcastWindowConvs(id);
+  };
   wc.on("page-title-updated", onNav);
   wc.on("did-navigate", onNav);
   wc.on("did-navigate-in-page", onNav);
@@ -294,9 +341,9 @@ function createTab(group, gkey, url) {
   wc.on("did-finish-load", onNav);
 
   try {
-    win.contentView.addChildView(view);
+    mainWin.contentView.addChildView(view);
   } catch (e) {
-    group.tabs.delete(id);
+    windows.delete(id);
     throw e;
   }
 
@@ -304,102 +351,185 @@ function createTab(group, gkey, url) {
   try {
     wc.loadURL(normalizeUrl(target));
   } catch (_e) {}
-
-  applyBounds();
-  broadcastState(gkey);
-  return tab;
+  return win;
 }
 
-function setActiveTab(group, gkey, id) {
-  if (!group.tabs.has(id)) return false;
-  group.activeTabId = id;
+/** 把窗口挂进某对话（owner 或 share）；asShare=false 由调用语义决定（owner 打开 vs 引用）。 */
+function attachWindowToConv(cid, wid, { active = false } = {}) {
+  const gkey = groupKeyOf(cid);
+  const conv = getConv(gkey);
+  const win = getWindow(wid);
+  if (!win) return false;
+  if (!conv.windowIds.includes(wid)) conv.windowIds.push(wid);
+  if (win.ownerConversationId !== gkey) win.sharedWith.add(gkey);
+  if (active || !conv.activeWindowId) conv.activeWindowId = wid;
+  touchConv(gkey);
   applyBounds();
-  broadcastState(gkey);
   return true;
 }
 
-function closeTab(group, gkey, id) {
-  const tab = group.tabs.get(id);
-  if (!tab) return false;
-  detachDebugger(tab);
-  const win = getMainWindow();
+/** 把窗口从某对话解引用；无任何对话再引用 → 销毁其 WebContentsView。 */
+function detachWindowFromConv(cid, wid) {
+  const gkey = groupKeyOf(cid);
+  const conv = convs.get(gkey);
+  const win = getWindow(wid);
+  if (conv) {
+    conv.windowIds = conv.windowIds.filter((x) => x !== wid);
+    if (conv.activeWindowId === wid) {
+      conv.activeWindowId = conv.windowIds.length ? conv.windowIds[0] : null;
+    }
+    touchConv(gkey);
+  }
+  if (win) win.sharedWith.delete(gkey);
+  if (!convsReferencingWindow(wid).length) {
+    destroyWindow(wid);
+  } else {
+    applyBounds();
+  }
+  return true;
+}
+
+function destroyWindow(wid) {
+  const win = getWindow(wid);
+  if (!win) return false;
   try {
-    if (win) win.contentView.removeChildView(tab.view);
+    if (win.debuggerAttached) win.view.webContents.debugger.detach();
+  } catch (_e) {}
+  const mainWin = getMainWindow();
+  try {
+    if (mainWin) mainWin.contentView.removeChildView(win.view);
   } catch (_e) {}
   try {
-    tab.view.webContents.close();
+    win.view.webContents.close();
   } catch (_e) {}
-  group.tabs.delete(id);
-  if (group.activeTabId === id) {
-    const next = group.tabs.keys().next();
-    group.activeTabId = next.done ? null : next.value;
+  windows.delete(wid);
+  // 从所有引用它的对话里摘除，修活动，广播。
+  const affected = [];
+  for (const [cid, conv] of convs) {
+    if (conv.windowIds.includes(wid)) {
+      conv.windowIds = conv.windowIds.filter((x) => x !== wid);
+      if (conv.activeWindowId === wid) conv.activeWindowId = conv.windowIds.length ? conv.windowIds[0] : null;
+      affected.push(cid);
+    }
   }
   applyBounds();
-  broadcastState(gkey);
+  for (const cid of affected) broadcastConvState(cid);
   return true;
 }
 
-function ensureAtLeastOneTab(group, gkey) {
-  pruneDeadTabs(group);
-  if (group.tabs.size === 0) {
-    const tab = createTab(group, gkey, HOME_URL);
-    group.activeTabId = tab.id;
-  } else if (!group.activeTabId || !group.tabs.has(group.activeTabId)) {
-    group.activeTabId = group.tabs.keys().next().value;
+function pruneDeadWindows() {
+  for (const [wid, win] of Array.from(windows)) {
+    let dead = false;
+    try {
+      dead = !win.view || !win.view.webContents || win.view.webContents.isDestroyed();
+    } catch (_e) {
+      dead = true;
+    }
+    if (dead) {
+      windows.delete(wid);
+      for (const [, conv] of convs) {
+        if (conv.windowIds.includes(wid)) {
+          conv.windowIds = conv.windowIds.filter((x) => x !== wid);
+          if (conv.activeWindowId === wid) conv.activeWindowId = conv.windowIds.length ? conv.windowIds[0] : null;
+        }
+      }
+    }
   }
-  return getActiveTab(group);
 }
 
-/** 关闭并释放整个组（会话结束/切换时清理，见 Phase 3）。 */
-function destroyGroup(gkey) {
-  const group = groups.get(gkey);
-  if (!group) return false;
-  for (const id of Array.from(group.tabs.keys())) {
-    closeTab(group, gkey, id);
+/** 取（必要时创建）某对话的活动窗口；agent/UI 命令的操作对象。 */
+function ensureActiveWindow(cid) {
+  const gkey = groupKeyOf(cid);
+  const conv = getConv(gkey);
+  pruneDeadWindows();
+  if (!conv.windowIds.length) {
+    const win = createWindow({ ownerConvId: gkey, url: HOME_URL, passive: false });
+    attachWindowToConv(gkey, win.id, { active: true });
+    broadcastConvState(gkey);
+    return win;
   }
-  groups.delete(gkey);
+  if (!conv.activeWindowId || !conv.windowIds.includes(conv.activeWindowId)) {
+    conv.activeWindowId = conv.windowIds[0];
+  }
+  return getWindow(conv.activeWindowId);
+}
+
+function activeWindowOf(cid) {
+  const conv = convs.get(groupKeyOf(cid));
+  if (!conv || !conv.activeWindowId) return null;
+  return getWindow(conv.activeWindowId);
+}
+
+/** 释放整个对话视图态：解引用其所有窗口（无人再引用者销毁），删除 conv。 */
+function releaseConversation(cid) {
+  const gkey = groupKeyOf(cid);
+  const conv = convs.get(gkey);
+  if (!conv) return false;
+  for (const wid of [...conv.windowIds]) {
+    // 直接摘除本对话引用；无其它对话引用则销毁。
+    if (getWindow(wid)) getWindow(wid).sharedWith.delete(gkey);
+    conv.windowIds = conv.windowIds.filter((x) => x !== wid);
+    if (!convsReferencingWindow(wid).length) destroyWindow(wid);
+  }
+  convs.delete(gkey);
+  applyBounds();
   return true;
+}
+
+// idle-TTL GC：回收无 UI 消费者且空闲超时的孤儿对话。
+function gcSweep() {
+  const now = nowMs();
+  for (const [gkey, conv] of Array.from(convs)) {
+    if ((conv.uiRefs || 0) > 0) continue; // 有 UI 挂载：不回收
+    if (conv.visible) continue; // 正在呈现：不回收
+    if (now - (conv.lastActivity || 0) <= IDLE_TTL_MS) continue;
+    releaseConversation(gkey);
+  }
+}
+
+function startGcTimer() {
+  if (gcTimer) return;
+  gcTimer = setInterval(() => {
+    try {
+      gcSweep();
+    } catch (_e) {}
+  }, 5 * 60 * 1000);
+  if (gcTimer.unref) gcTimer.unref();
+}
+
+function stopGcTimer() {
+  if (gcTimer) {
+    clearInterval(gcTimer);
+    gcTimer = null;
+  }
 }
 
 function normalizeUrl(input) {
   const s = String(input || "").trim();
   if (!s) return HOME_URL;
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(s) || s.startsWith("about:")) return s;
-  // 看着像域名 → 补 https://；否则当作搜索词交给必应。
   if (/^[^\s/]+\.[^\s/]+/.test(s)) return `https://${s}`;
   return `https://www.bing.com/search?q=${encodeURIComponent(s)}`;
 }
 
 // ── webContents.debugger（进程内 CDP）──────────────────────────────────────────
-
-function ensureDebugger(tab) {
-  if (tab.debuggerAttached) return true;
+function ensureDebugger(win) {
+  if (win.debuggerAttached) return true;
   try {
-    tab.view.webContents.debugger.attach("1.3");
-    tab.debuggerAttached = true;
+    win.view.webContents.debugger.attach("1.3");
+    win.debuggerAttached = true;
     return true;
   } catch (_e) {
-    // 通常是该 wc 已被 DevTools 占用；降级到 JS 路径。
-    tab.debuggerAttached = false;
+    win.debuggerAttached = false;
     return false;
   }
 }
 
-function detachDebugger(tab) {
-  if (!tab.debuggerAttached) return;
-  try {
-    tab.view.webContents.debugger.detach();
-  } catch (_e) {}
-  tab.debuggerAttached = false;
-}
-
-async function cdp(tab, method, params) {
-  return tab.view.webContents.debugger.sendCommand(method, params || {});
+async function cdp(win, method, params) {
+  return win.view.webContents.debugger.sendCommand(method, params || {});
 }
 
 // ── 页面读取 / 操作（executeJavaScript 注入）─────────────────────────────────
-
-/** 给可交互元素打 data-flops-ref 序号并回收快照；click/type 后续按 ref 定位。 */
 const SNAPSHOT_JS = (maxChars, maxEls) => `(() => {
   const MAX_CHARS = ${maxChars};
   const MAX_ELS = ${maxEls};
@@ -443,11 +573,10 @@ const SNAPSHOT_JS = (maxChars, maxEls) => `(() => {
   };
 })()`;
 
-async function jsInTab(tab, script) {
-  return tab.view.webContents.executeJavaScript(script, true);
+async function jsInWin(win, script) {
+  return win.view.webContents.executeJavaScript(script, true);
 }
 
-/** ref 来自 agent，须校验为非负整数后才拼进页面内执行的 JS，避免注入/破坏选择器。 */
 function refSelectorLiteral(ref) {
   const n = Number(ref);
   if (!Number.isInteger(n) || n < 0) {
@@ -456,7 +585,7 @@ function refSelectorLiteral(ref) {
   return JSON.stringify(`[data-flops-ref="${n}"]`);
 }
 
-async function rectForRef(tab, ref) {
+async function rectForRef(win, ref) {
   const sel = refSelectorLiteral(ref);
   const js = `(() => {
     const el = document.querySelector(${sel});
@@ -465,19 +594,15 @@ async function rectForRef(tab, ref) {
     const r = el.getBoundingClientRect();
     return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, tag: el.tagName.toLowerCase() };
   })()`;
-  return jsInTab(tab, js);
+  return jsInWin(win, js);
 }
 
-/**
- * Phase 2：agent 点击/输入时对目标 ref 元素注入瞬态高亮（outline + pulse），并平滑 scrollIntoView。
- * 直接改 element.style（inline style 属性不受 page CSP script-src 影响；executeJavaScript 本身也不受
- * 页面 CSP 限制），~900ms 后还原原 cssText，绝不残留。失败静默（跨站/受限页面尽力而为）。
- */
-async function highlightRef(tab, ref) {
+/** agent 点击/输入时对目标 ref 注入瞬态高亮（outline+pulse）+ 平滑 scrollIntoView。 */
+async function highlightRef(win, ref) {
   try {
     const sel = refSelectorLiteral(ref);
-    await jsInTab(
-      tab,
+    await jsInWin(
+      win,
       `(() => {
         const el = document.querySelector(${sel});
         if (!el) return false;
@@ -497,16 +622,12 @@ async function highlightRef(tab, ref) {
   } catch (_e) {}
 }
 
-/**
- * Phase 1：agent 操作期间的页内输入护盾。WebContentsView 无 setIgnoreMouseEvents，只能在页内加一层
- * position:fixed 覆盖层拦截用户指针/键盘。CDP 真实点击派发前会短暂关闭护盾（见 clickRef），派发后恢复，
- * 从而 agent 的坐标点击不被自己护住、用户点击仍被拦。id 固定，重复调用幂等；关闭即移除。
- */
-async function setInputShield(tab, on) {
+/** agent 操作期间的页内输入护盾（WebContentsView 无 setIgnoreMouseEvents）。 */
+async function setInputShield(win, on) {
   try {
     if (on) {
-      await jsInTab(
-        tab,
+      await jsInWin(
+        win,
         `(() => {
           let s = document.getElementById('__flops_agent_shield__');
           if (!s) {
@@ -522,49 +643,46 @@ async function setInputShield(tab, on) {
         })()`,
       );
     } else {
-      await jsInTab(
-        tab,
+      await jsInWin(
+        win,
         `(() => { const s = document.getElementById('__flops_agent_shield__'); if (s) s.remove(); return true; })()`,
       );
     }
   } catch (_e) {}
 }
 
-/** clickRef/CDP 派发瞬间让护盾透过（pointer-events:none），派发完由 setInputShield 重新拦截。 */
-async function shieldPassThrough(tab) {
+async function shieldPassThrough(win) {
   try {
-    await jsInTab(
-      tab,
+    await jsInWin(
+      win,
       `(() => { const s = document.getElementById('__flops_agent_shield__'); if (s) s.style.pointerEvents = 'none'; return true; })()`,
     );
   } catch (_e) {}
 }
 
-async function clickRef(tab, ref) {
+async function clickRef(win, ref) {
   const sel = refSelectorLiteral(ref);
-  const rect = await rectForRef(tab, ref);
+  const rect = await rectForRef(win, ref);
   if (!rect) throw new Error(`element not found for ref=${ref}（先调用 read 获取最新 ref）`);
-  // 优先走 debugger 派发可信鼠标事件（isTrusted=true，兼容更多站点）。
-  if (ensureDebugger(tab)) {
+  if (ensureDebugger(win)) {
     try {
-      // 若护盾在场，坐标点击会命中护盾——派发前放行，派发后重新拦截。
-      await shieldPassThrough(tab);
-      await cdp(tab, "Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.x, y: rect.y });
-      await cdp(tab, "Input.dispatchMouseEvent", { type: "mousePressed", x: rect.x, y: rect.y, button: "left", clickCount: 1 });
-      await cdp(tab, "Input.dispatchMouseEvent", { type: "mouseReleased", x: rect.x, y: rect.y, button: "left", clickCount: 1 });
+      await shieldPassThrough(win);
+      await cdp(win, "Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.x, y: rect.y });
+      await cdp(win, "Input.dispatchMouseEvent", { type: "mousePressed", x: rect.x, y: rect.y, button: "left", clickCount: 1 });
+      await cdp(win, "Input.dispatchMouseEvent", { type: "mouseReleased", x: rect.x, y: rect.y, button: "left", clickCount: 1 });
       return { ok: true, ref, via: "cdp" };
     } catch (_e) {
       // 落到 JS click
     }
   }
-  await jsInTab(tab, `(() => { const el = document.querySelector(${sel}); if (el) el.click(); return !!el; })()`);
+  await jsInWin(win, `(() => { const el = document.querySelector(${sel}); if (el) el.click(); return !!el; })()`);
   return { ok: true, ref, via: "js" };
 }
 
-async function typeInto(tab, ref, text, clear, submit) {
+async function typeInto(win, ref, text, clear, submit) {
   if (ref != null && ref !== "") {
     const sel = refSelectorLiteral(ref);
-    const focused = await jsInTab(tab, `(() => {
+    const focused = await jsInWin(win, `(() => {
       const el = document.querySelector(${sel});
       if (!el) return false;
       el.focus();
@@ -575,22 +693,20 @@ async function typeInto(tab, ref, text, clear, submit) {
   }
   const str = String(text == null ? "" : text);
   let via = "js";
-  if (ensureDebugger(tab)) {
+  if (ensureDebugger(win)) {
     try {
       if (clear) {
-        // 选中现有内容后由 insertText 覆盖：先全选删除。
-        await cdp(tab, "Input.dispatchKeyEvent", { type: "keyDown", key: "Delete", code: "Delete", windowsVirtualKeyCode: 46 });
-        await cdp(tab, "Input.dispatchKeyEvent", { type: "keyUp", key: "Delete", code: "Delete", windowsVirtualKeyCode: 46 });
+        await cdp(win, "Input.dispatchKeyEvent", { type: "keyDown", key: "Delete", code: "Delete", windowsVirtualKeyCode: 46 });
+        await cdp(win, "Input.dispatchKeyEvent", { type: "keyUp", key: "Delete", code: "Delete", windowsVirtualKeyCode: 46 });
       }
-      if (str) await cdp(tab, "Input.insertText", { text: str });
+      if (str) await cdp(win, "Input.insertText", { text: str });
       via = "cdp";
     } catch (_e) {
       via = "js";
     }
   }
   if (via === "js") {
-    // 用原生 value setter 绕过 React 受控组件对 value 的劫持，再派发 input/change。
-    await jsInTab(tab, `(() => {
+    await jsInWin(win, `(() => {
       const el = document.activeElement;
       if (!el) return false;
       const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -607,10 +723,10 @@ async function typeInto(tab, ref, text, clear, submit) {
     })()`);
   }
   if (submit) {
-    if (via === "cdp" && tab.debuggerAttached) {
+    if (via === "cdp" && win.debuggerAttached) {
       try {
         for (const type of ["rawKeyDown", "char", "keyUp"]) {
-          await cdp(tab, "Input.dispatchKeyEvent", {
+          await cdp(win, "Input.dispatchKeyEvent", {
             type,
             key: "Enter",
             code: "Enter",
@@ -621,7 +737,7 @@ async function typeInto(tab, ref, text, clear, submit) {
         }
       } catch (_e) {}
     } else {
-      await jsInTab(tab, `(() => {
+      await jsInWin(win, `(() => {
         const el = document.activeElement;
         if (!el) return;
         const form = el.form || (el.closest && el.closest('form'));
@@ -633,27 +749,25 @@ async function typeInto(tab, ref, text, clear, submit) {
   return { ok: true, ref: ref ?? null, via };
 }
 
-async function scrollTab(tab, direction, amount) {
+async function scrollWin(win, direction, amount) {
   const dy = direction === "up" ? -(amount || 600) : direction === "down" ? (amount || 600) : 0;
   const dx = direction === "left" ? -(amount || 600) : direction === "right" ? (amount || 600) : 0;
   const special = direction === "top" ? "top" : direction === "bottom" ? "bottom" : "";
-  const info = await jsInTab(tab, `(() => {
+  const info = await jsInWin(win, `(() => {
     ${special === "top" ? "window.scrollTo(0,0);" : special === "bottom" ? "window.scrollTo(0, document.documentElement.scrollHeight);" : `window.scrollBy(${dx}, ${dy});`}
     return { y: Math.round(window.scrollY), maxY: Math.round(document.documentElement.scrollHeight - window.innerHeight) };
   })()`);
   return { ok: true, scroll: info };
 }
 
-async function capturePng(tab) {
-  // 优先走 CDP Page.captureScreenshot：面板对用户不可见（setVisible(false)）时也能离屏取帧；
-  // capturePage 在隐藏/未合成视图上常返回空白。失败再退回 capturePage。
-  if (ensureDebugger(tab)) {
+async function capturePng(win) {
+  if (ensureDebugger(win)) {
     try {
-      const res = await cdp(tab, "Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
+      const res = await cdp(win, "Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
       if (res && res.data) return res.data;
     } catch (_e) {}
   }
-  const image = await tab.view.webContents.capturePage();
+  const image = await win.view.webContents.capturePage();
   return image.toPNG().toString("base64");
 }
 
@@ -661,8 +775,8 @@ function waitMs(ms) {
   return new Promise((resolve) => setTimeout(resolve, Math.max(0, Math.min(30000, ms || 0))));
 }
 
-async function waitForIdle(tab, timeoutMs) {
-  const wc = tab.view.webContents;
+async function waitForIdle(win, timeoutMs) {
+  const wc = win.view.webContents;
   const deadline = Date.now() + Math.min(30000, timeoutMs || 10000);
   while (Date.now() < deadline) {
     if (!wc.isLoading()) return true;
@@ -672,64 +786,139 @@ async function waitForIdle(tab, timeoutMs) {
 }
 
 // ── 命令分发（渲染层 IPC + agent 反向通道共用）───────────────────────────────
-
-/** 单条命令的实际执行（已在 execCommand 里解析出组、做完接管/护盾/事件包裹）。 */
-async function runCommand(command, a, group, gkey, ctx) {
+async function runCommand(command, a, gkey, ctx) {
   const isAgent = ctx.origin === "agent";
+  const conv = getConv(gkey);
+  touchConv(gkey);
   switch (command) {
-    // 渲染层专用：锚点跟随 / 显隐（每组各自的 bounds / visible，互不影响别的组）
+    // 渲染层：锚点跟随 / 显隐（每对话列各自的 bounds/visible，互不影响别列）
     case "view.setBounds": {
-      group.bounds = {
-        x: a.x || 0,
-        y: a.y || 0,
-        width: a.width || 0,
-        height: a.height || 0,
-      };
+      conv.bounds = { x: a.x || 0, y: a.y || 0, width: a.width || 0, height: a.height || 0 };
       applyBounds();
       return { ok: true };
     }
     case "view.setVisible": {
-      group.visible = !!a.visible;
+      conv.visible = !!a.visible;
       applyBounds();
       return { ok: true };
     }
 
-    // 接管 / 交还（渲染层）
+    // UI 消费者引用计数（GC 判据）
+    case "conversation.attachUI": {
+      conv.uiRefs = (conv.uiRefs || 0) + 1;
+      return { ok: true, uiRefs: conv.uiRefs };
+    }
+    case "conversation.detachUI": {
+      conv.uiRefs = Math.max(0, (conv.uiRefs || 0) - 1);
+      return { ok: true, uiRefs: conv.uiRefs };
+    }
+
+    // 接管 / 交还
     case "control.takeover": {
-      group.controlHolder = "user";
-      broadcastState(gkey);
-      return { ok: true, controlHolder: group.controlHolder };
+      conv.controlHolder = "user";
+      broadcastConvState(gkey);
+      return { ok: true, controlHolder: conv.controlHolder };
     }
     case "control.resume": {
-      group.controlHolder = "idle";
-      broadcastState(gkey);
-      return { ok: true, controlHolder: group.controlHolder };
+      conv.controlHolder = "idle";
+      broadcastConvState(gkey);
+      return { ok: true, controlHolder: conv.controlHolder };
     }
     case "control.get":
-      return { ok: true, controlHolder: group.controlHolder };
+      return { ok: true, controlHolder: conv.controlHolder };
 
-    // 标签页
+    // 窗口（= 标签）
     case "tab.list":
-      return { ok: true, ...listTabsPayload(group) };
+      return { ok: true, ...convWindowsPayload(conv) };
     case "tab.new": {
-      const tab = createTab(group, gkey, a.url);
-      setActiveTab(group, gkey, tab.id);
-      return { ok: true, id: tab.id, ...listTabsPayload(group) };
+      const win = createWindow({ ownerConvId: gkey, url: a.url, passive: false });
+      attachWindowToConv(gkey, win.id, { active: true });
+      broadcastConvState(gkey);
+      return { ok: true, id: win.id, ...convWindowsPayload(conv) };
     }
     case "tab.close": {
-      const ok = closeTab(group, gkey, a.id);
-      return { ok, ...listTabsPayload(group) };
+      detachWindowFromConv(gkey, a.id);
+      broadcastConvState(gkey);
+      return { ok: true, ...convWindowsPayload(conv) };
     }
     case "tab.activate": {
-      const ok = setActiveTab(group, gkey, a.id);
-      return { ok, ...listTabsPayload(group) };
+      if (conv.windowIds.includes(a.id)) {
+        conv.activeWindowId = a.id;
+        applyBounds();
+        broadcastConvState(gkey);
+        return { ok: true, ...convWindowsPayload(conv) };
+      }
+      return { ok: false, error: `window not in conversation: ${a.id}`, ...convWindowsPayload(conv) };
     }
 
-    // 导航 / 读取 / 操作 —— 面向 agent
+    // ── 窗口资源注册表：双向查 + 多对话共享 ──
+    case "windows.forConversation": {
+      const items = conv.windowIds.map((wid) => {
+        const w = getWindow(wid);
+        return w
+          ? {
+              windowId: w.id,
+              executorId: w.executorId,
+              owner: w.ownerConversationId,
+              sharedWith: Array.from(w.sharedWith),
+              url: w.url,
+              title: w.title,
+              passive: !!w.passive,
+              active: conv.activeWindowId === w.id,
+            }
+          : null;
+      });
+      return { ok: true, windows: items.filter(Boolean) };
+    }
+    case "conversations.forWindow": {
+      const w = getWindow(a.windowId);
+      if (!w) return { ok: false, error: `no such window: ${a.windowId}` };
+      const referencing = convsReferencingWindow(w.id);
+      const interacting = referencing.filter((cid) => {
+        const c = convs.get(cid);
+        return c && c.activeWindowId === w.id && c.visible;
+      });
+      return {
+        ok: true,
+        windowId: w.id,
+        executorId: w.executorId,
+        owner: w.ownerConversationId,
+        sharedWith: Array.from(w.sharedWith),
+        referencing,
+        interacting,
+        url: w.url,
+        title: w.title,
+        passive: !!w.passive,
+      };
+    }
+    case "window.share": {
+      // 把已存在的窗口引用进目标对话（FlowDoc 式多对多）。target 默认 = 当前 ctx 对话。
+      const w = getWindow(a.windowId);
+      if (!w) return { ok: false, error: `no such window: ${a.windowId}` };
+      const target = groupKeyOf(a.conversationId != null ? a.conversationId : ctx.conversationId);
+      attachWindowToConv(target, w.id, { active: !!a.active });
+      broadcastConvState(target);
+      return { ok: true, windowId: w.id, conversationId: target };
+    }
+    case "window.unshare": {
+      const target = groupKeyOf(a.conversationId != null ? a.conversationId : ctx.conversationId);
+      detachWindowFromConv(target, a.windowId);
+      broadcastConvState(target);
+      return { ok: true, windowId: a.windowId, conversationId: target };
+    }
+
+    // 导航 / 读取 / 操作 —— 面向 agent（也用于 UI go/reload）
     case "navigate": {
-      const tab = a.new_tab ? createTab(group, gkey, a.url) : ensureAtLeastOneTab(group, gkey);
-      if (a.new_tab) setActiveTab(group, gkey, tab.id);
-      const wc = tab.view.webContents;
+      let win;
+      if (a.new_tab) {
+        win = createWindow({ ownerConvId: gkey, url: a.url, passive: false });
+        attachWindowToConv(gkey, win.id, { active: true });
+        broadcastConvState(gkey);
+      } else {
+        win = ensureActiveWindow(gkey);
+      }
+      if (isAgent) win.lastAgentAt = nowMs();
+      const wc = win.view.webContents;
       const action = String(a.action || "").trim();
       if (action === "back") {
         if (wc.navigationHistory && wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack();
@@ -742,38 +931,45 @@ async function runCommand(command, a, group, gkey, ctx) {
       } else if (action === "stop") {
         wc.stop();
       } else if (a.url && !a.new_tab) {
-        // new_tab 时 createTab 已加载过 a.url，避免二次导航。
         wc.loadURL(normalizeUrl(a.url));
       }
-      if (a.wait !== false) await waitForIdle(tab, a.timeout_ms);
-      return { ok: true, id: tab.id, url: wc.getURL(), title: wc.getTitle() };
+      if (a.wait !== false) await waitForIdle(win, a.timeout_ms);
+      return { ok: true, id: win.id, url: wc.getURL(), title: wc.getTitle() };
     }
     case "read": {
-      const tab = ensureAtLeastOneTab(group, gkey);
-      const snap = await jsInTab(tab, SNAPSHOT_JS(a.max_chars || 6000, a.max_elements || 120));
-      return { ok: true, id: tab.id, ...snap };
+      const win = ensureActiveWindow(gkey);
+      if (isAgent) win.lastAgentAt = nowMs();
+      const snap = await jsInWin(win, SNAPSHOT_JS(a.max_chars || 6000, a.max_elements || 120));
+      return { ok: true, id: win.id, ...snap };
     }
     case "click": {
-      const tab = ensureAtLeastOneTab(group, gkey);
-      if (isAgent) await highlightRef(tab, a.ref);
-      const res = await clickRef(tab, a.ref);
-      if (a.wait !== false) await waitForIdle(tab, a.timeout_ms || 3000);
+      const win = ensureActiveWindow(gkey);
+      if (isAgent) {
+        win.lastAgentAt = nowMs();
+        await highlightRef(win, a.ref);
+      }
+      const res = await clickRef(win, a.ref);
+      if (a.wait !== false) await waitForIdle(win, a.timeout_ms || 3000);
       return res;
     }
     case "type": {
-      const tab = ensureAtLeastOneTab(group, gkey);
-      if (isAgent) await highlightRef(tab, a.ref);
-      return typeInto(tab, a.ref, a.text, a.clear !== false, !!a.submit);
+      const win = ensureActiveWindow(gkey);
+      if (isAgent) {
+        win.lastAgentAt = nowMs();
+        await highlightRef(win, a.ref);
+      }
+      return typeInto(win, a.ref, a.text, a.clear !== false, !!a.submit);
     }
     case "press_key": {
-      const tab = ensureAtLeastOneTab(group, gkey);
-      if (ensureDebugger(tab)) {
+      const win = ensureActiveWindow(gkey);
+      if (isAgent) win.lastAgentAt = nowMs();
+      if (ensureDebugger(win)) {
         const key = String(a.key || "Enter");
         const map = { Enter: 13, Tab: 9, Escape: 27, Backspace: 8, ArrowDown: 40, ArrowUp: 38, ArrowLeft: 37, ArrowRight: 39 };
         const vk = map[key] || 0;
         for (const type of ["rawKeyDown", "keyUp"]) {
           try {
-            await cdp(tab, "Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk });
+            await cdp(win, "Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk });
           } catch (_e) {}
         }
         return { ok: true, key };
@@ -781,41 +977,53 @@ async function runCommand(command, a, group, gkey, ctx) {
       return { ok: false, error: "debugger unavailable for key events" };
     }
     case "scroll": {
-      const tab = ensureAtLeastOneTab(group, gkey);
-      return scrollTab(tab, String(a.direction || "down"), a.amount);
+      const win = ensureActiveWindow(gkey);
+      if (isAgent) win.lastAgentAt = nowMs();
+      return scrollWin(win, String(a.direction || "down"), a.amount);
     }
     case "screenshot": {
-      const tab = ensureAtLeastOneTab(group, gkey);
-      const base64 = await capturePng(tab);
-      return { ok: true, id: tab.id, base64, mime: "image/png", url: tab.view.webContents.getURL() };
+      const win = ensureActiveWindow(gkey);
+      if (isAgent) win.lastAgentAt = nowMs();
+      const base64 = await capturePng(win);
+      return { ok: true, id: win.id, base64, mime: "image/png", url: win.view.webContents.getURL() };
     }
     case "wait": {
-      const tab = getActiveTab(group);
-      if (a.until === "idle" && tab) await waitForIdle(tab, a.timeout_ms);
+      const win = activeWindowOf(gkey);
+      if (a.until === "idle" && win) await waitForIdle(win, a.timeout_ms);
       else await waitMs(a.ms || 500);
       return { ok: true };
     }
     case "get_state": {
-      const tab = getActiveTab(group);
-      if (!tab) return { ok: true, tab: null, controlHolder: group.controlHolder, ...listTabsPayload(group) };
-      const wc = tab.view.webContents;
+      const win = activeWindowOf(gkey);
+      if (!win) return { ok: true, tab: null, controlHolder: conv.controlHolder, ...convWindowsPayload(conv) };
+      const wc = win.view.webContents;
       return {
         ok: true,
-        controlHolder: group.controlHolder,
+        controlHolder: conv.controlHolder,
         tab: {
-          id: tab.id,
+          id: win.id,
           url: wc.getURL(),
           title: wc.getTitle(),
           loading: wc.isLoading(),
           canGoBack: wc.navigationHistory ? wc.navigationHistory.canGoBack() : wc.canGoBack(),
           canGoForward: wc.navigationHistory ? wc.navigationHistory.canGoForward() : wc.canGoForward(),
         },
-        ...listTabsPayload(group),
+        ...convWindowsPayload(conv),
       };
     }
-    // 会话结束/切换：释放整个组
+
+    // 客观归属：注入本机 executor id
+    case "env.identify": {
+      if (a.executorId != null && String(a.executorId).trim()) {
+        selfExecutorId = String(a.executorId).trim();
+        for (const [, w] of windows) if (!w.executorId) w.executorId = selfExecutorId;
+      }
+      return { ok: true, executorId: selfExecutorId };
+    }
+
+    // 会话结束/切换：释放整个对话视图态
     case "group.destroy": {
-      const ok = destroyGroup(gkey);
+      const ok = releaseConversation(gkey);
       return { ok };
     }
     default:
@@ -825,9 +1033,8 @@ async function runCommand(command, a, group, gkey, ctx) {
 
 /**
  * 命令入口。ctx = { origin: 'user'|'agent', conversationId }。
- *  - 解析会话组（Phase 3）。
- *  - agent 命令若该组已被用户接管（controlHolder==='user'）→ 直接返回 user has taken over，不执行。
- *  - agent 变更类命令：置 controlHolder='agent' + 广播 activity(start) + 可见组套输入护盾；
+ *  - agent 命令若该对话已被用户接管（controlHolder==='user'）→ 直接返回 user has taken over。
+ *  - agent 变更类命令：置 controlHolder='agent' + 广播 activity(start) + 可见列套输入护盾；
  *    结束后卸护盾 + controlHolder='idle' + 广播 activity(end)。
  */
 async function execCommand(command, args, ctx) {
@@ -835,38 +1042,44 @@ async function execCommand(command, args, ctx) {
   const c = ctx && typeof ctx === "object" ? ctx : {};
   const origin = c.origin === "agent" ? "agent" : "user";
   const gkey = groupKeyOf(c.conversationId);
-  const group = getGroup(gkey);
+  const cx = { origin, conversationId: gkey };
 
-  // 渲染层控制/显隐/接管命令：不受接管门禁影响。
-  const isControlOrView =
+  const isControlOrMeta =
     command === "view.setBounds" ||
     command === "view.setVisible" ||
     command === "control.takeover" ||
     command === "control.resume" ||
     command === "control.get" ||
-    command === "group.destroy";
+    command === "group.destroy" ||
+    command === "conversation.attachUI" ||
+    command === "conversation.detachUI" ||
+    command === "windows.forConversation" ||
+    command === "conversations.forWindow" ||
+    command === "window.share" ||
+    command === "window.unshare" ||
+    command === "env.identify";
 
-  if (origin === "agent" && !isControlOrView) {
-    // 用户接管中：拒绝一切 agent 浏览器操作，让工具层把这句回给模型。
-    if (group.controlHolder === "user") {
+  if (origin === "agent" && !isControlOrMeta) {
+    const conv = getConv(gkey);
+    if (conv.controlHolder === "user") {
       return { ok: false, error: "user has taken over", takenOver: true };
     }
   }
 
-  if (origin !== "agent" || isControlOrView) {
-    // 渲染层 / 控制命令：直接执行（不套 agent 护盾）。
-    return runCommand(command, a, group, gkey, c);
+  if (origin !== "agent" || isControlOrMeta) {
+    return runCommand(command, a, gkey, cx);
   }
 
   // 以下为 agent 操作命令。
+  const conv = getConv(gkey);
   const mutating = MUTATING_COMMANDS.has(command);
   const label = COMMAND_LABELS[command] || command;
-  const activeBefore = getActiveTab(group);
-  const isVisibleGroup = group.visible && hasArea(group.bounds);
+  const activeBefore = activeWindowOf(gkey);
+  const isVisibleGroup = conv.visible && hasArea(conv.bounds);
 
   if (mutating) {
-    group.controlHolder = "agent";
-    broadcastState(gkey);
+    conv.controlHolder = "agent";
+    broadcastConvState(gkey);
   }
   broadcastActivity(gkey, {
     command,
@@ -876,31 +1089,29 @@ async function execCommand(command, args, ctx) {
     phase: "start",
   });
 
-  // 护盾：仅在该组前台可见、且有活动 tab 时才有意义（后台组没有用户在看）。
-  let shieldTab = null;
+  let shieldWin = null;
   if (mutating && isVisibleGroup && activeBefore) {
-    shieldTab = activeBefore;
-    await setInputShield(shieldTab, true);
+    shieldWin = activeBefore;
+    await setInputShield(shieldWin, true);
   }
 
   let result;
   let errored = null;
   try {
-    result = await runCommand(command, a, group, gkey, c);
+    result = await runCommand(command, a, gkey, cx);
   } catch (e) {
     errored = e;
   } finally {
-    if (shieldTab) {
-      // 活动 tab 可能已因导航换页；对当前活动 tab 再兜底卸一次护盾。
-      await setInputShield(shieldTab, false);
-      const nowActive = getActiveTab(group);
-      if (nowActive && nowActive !== shieldTab) await setInputShield(nowActive, false);
+    if (shieldWin) {
+      await setInputShield(shieldWin, false);
+      const nowActive = activeWindowOf(gkey);
+      if (nowActive && nowActive !== shieldWin) await setInputShield(nowActive, false);
     }
     if (mutating) {
-      group.controlHolder = "idle";
-      broadcastState(gkey);
+      conv.controlHolder = "idle";
+      broadcastConvState(gkey);
     }
-    const activeAfter = getActiveTab(group);
+    const activeAfter = activeWindowOf(gkey);
     broadcastActivity(gkey, {
       command,
       label,
@@ -915,10 +1126,10 @@ async function execCommand(command, args, ctx) {
 }
 
 // ── 反向通道：回环 HTTP 服务（python_core → 主进程）────────────────────────────
-
 function startBridgeServer() {
   if (bridgeInfo) return Promise.resolve(bridgeInfo);
   const token = crypto.randomBytes(24).toString("hex");
+  startGcTimer();
 
   bridgeServer = http.createServer((req, res) => {
     const send = (code, obj) => {
@@ -948,7 +1159,6 @@ function startBridgeServer() {
         return send(400, { ok: false, error: "invalid json" });
       }
       try {
-        // 反向通道 = agent 来源；conversation_id 决定命中哪个会话标签组（Phase 3）。
         const result = await execCommand(String(payload.command || ""), payload.args || {}, {
           origin: "agent",
           conversationId: payload.conversation_id,
@@ -960,10 +1170,6 @@ function startBridgeServer() {
     });
   });
 
-  // 端口 0 → 由系统分配临时端口；只绑回环，不对外暴露。
-  // 返回 Promise 并在 listening 后才 resolve：调用方须 await，确保 python_core spawn 前
-  // FLOPS_BROWSER_BRIDGE_* 已写入 process.env（否则 Core 拿不到反向通道地址）。
-  // 关键：listen 出错时也必须 resolve（不能让 await 永久挂起，否则阻塞 Core 启动 / 整个 app）。
   return new Promise((resolve) => {
     let settled = false;
     const finish = (info) => {
@@ -992,22 +1198,20 @@ function stopBridgeServer() {
     if (bridgeServer) bridgeServer.close();
   } catch (_e) {}
   bridgeServer = null;
+  stopGcTimer();
 }
 
 function destroyAll() {
-  for (const gkey of Array.from(groups.keys())) {
-    destroyGroup(gkey);
-  }
+  for (const wid of Array.from(windows.keys())) destroyWindow(wid);
+  convs.clear();
   stopBridgeServer();
 }
 
 // ── 渲染层 IPC ───────────────────────────────────────────────────────────────
-
 function registerIpcHandlers(ipcMain) {
   ipcMain.handle("browser:command", async (_e, payload) => {
     const p = payload && typeof payload === "object" ? payload : {};
     try {
-      // 渲染层 = user 来源；conversationId 决定命中哪个会话标签组（Phase 3）。
       const result = await execCommand(String(p.command || ""), p.args || {}, {
         origin: "user",
         conversationId: p.conversationId,
@@ -1026,6 +1230,7 @@ module.exports = {
   registerIpcHandlers,
   execCommand,
   destroyAll,
-  destroyGroup,
+  // 兼容旧导出名：释放某对话的浏览器资源。
+  destroyGroup: (conversationId) => releaseConversation(groupKeyOf(conversationId)),
   getBridgeInfo: () => bridgeInfo,
 };

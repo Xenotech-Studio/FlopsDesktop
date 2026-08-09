@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, RotateCw, Plus, X, Globe, Maximize2, Hand, Play } from "lucide-react";
+import { ArrowLeft, ArrowRight, RotateCw, Plus, X, Globe, Maximize2, Hand, Play, MonitorOff } from "lucide-react";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
+import { cocoderListDevices } from "../lib/cocoderFs.js";
 
 const HOME_URL = "https://www.bing.com";
 const GLOBAL_GROUP = "__global__";
@@ -31,10 +32,47 @@ export default function CobrowserPane({
   paneActive = true,
   /** 分栏宽度/模式切换的重排信号（父级拖拽分隔条或切 mode 时自增），驱动锚点重新 setBounds 跟手 */
   reflowSignal = 0,
+  /** 会话（用于跨机检测：session.device_id = 本机 executor id；并拉取在线执行端能力） */
+  session = null,
 }) {
   const api = typeof window !== "undefined" ? window.flopsCore : null;
   const browser = api && api.browser ? api.browser : null;
   const myGroupKey = groupKeyOf(conversationId);
+  const localDeviceId = String(session?.device_id || "").trim();
+
+  // 跨机检测（UI≠executor）：浏览器是 executor 上的本地资源，UI 只走本机 IPC。若该对话的浏览器
+  // 会路由到别的执行端（本机不是浏览器执行端、而有远端浏览器执行端在线），本机 UI 直连的是无关的
+  // 本机浏览器 → 灰化并提示，不做静默错误。完整跨机中继（screencast+input 回传）为后续项。
+  const [crossMachine, setCrossMachine] = useState(null); // null=未知/同机；{deviceName}=跨机
+  useEffect(() => {
+    if (!session) return undefined;
+    let alive = true;
+    (async () => {
+      try {
+        const list = await cocoderListDevices({ session });
+        if (!alive) return;
+        const browserDevs = (list || []).filter(
+          (d) => d.online && Array.isArray(d.capabilities) && d.capabilities.includes("executor.browser"),
+        );
+        if (browserDevs.length === 0) {
+          setCrossMachine(null); // 无浏览器执行端：本机浏览器仍可供用户手动用，不算跨机
+          return;
+        }
+        if (localDeviceId && browserDevs.some((d) => d.deviceId === localDeviceId)) {
+          setCrossMachine(null); // 本机就是浏览器执行端：同机后门可用
+          return;
+        }
+        // 本机非浏览器执行端、而有远端浏览器执行端在线 → 跨机
+        setCrossMachine({ deviceName: browserDevs[0].name || browserDevs[0].deviceId });
+      } catch {
+        if (alive) setCrossMachine(null);
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [session, localDeviceId]);
+  const isCross = !!crossMachine;
   const anchorRef = useRef(null);
   const [tabs, setTabs] = useState([]);
   const [activeId, setActiveId] = useState(null);
@@ -106,9 +144,30 @@ export default function CobrowserPane({
     return off;
   }, [browser, myGroupKey]);
 
-  // 首次显示时确保至少有一个标签页。
+  // 客观归属：注入本机 executor id（供窗口标注 executorId）。
   useEffect(() => {
-    if (!browser) return;
+    if (!browser || typeof browser.identify !== "function" || !localDeviceId) return;
+    try {
+      browser.identify(localDeviceId);
+    } catch (_e) {}
+  }, [browser, localDeviceId]);
+
+  // UI 消费者引用计数：挂载 +1、卸载 -1，供主进程 GC 判定不回收有 UI 的对话。
+  useEffect(() => {
+    if (!browser || typeof browser.attachUI !== "function") return undefined;
+    try {
+      browser.attachUI(conversationId);
+    } catch (_e) {}
+    return () => {
+      try {
+        browser.detachUI(conversationId);
+      } catch (_e) {}
+    };
+  }, [browser, conversationId]);
+
+  // 首次显示时确保至少有一个标签页。跨机时不驱动本机浏览器（本机浏览器与 agent 用的远端无关）。
+  useEffect(() => {
+    if (!browser || isCross) return;
     (async () => {
       try {
         const res = await browser.command("tab.list", {}, conversationId);
@@ -120,13 +179,14 @@ export default function CobrowserPane({
       refreshState();
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [browser, conversationId]);
+  }, [browser, conversationId, isCross]);
 
-  // 显隐：pane 挂载即显示本会话组，卸载/切走时隐藏（不销毁组，切回即恢复）。
+  // 显隐：pane 挂载即显示本会话组，卸载/切走时隐藏（不销毁组，切回即恢复）。跨机时恒隐藏本机浏览器。
   useEffect(() => {
     if (!browser) return undefined;
-    browser.setVisible(!!paneActive, conversationId);
-    if (paneActive) {
+    const wantVisible = !!paneActive && !isCross;
+    browser.setVisible(wantVisible, conversationId);
+    if (wantVisible) {
       requestAnimationFrame(() => {
         sendBounds();
         refreshState();
@@ -137,7 +197,7 @@ export default function CobrowserPane({
         browser.setVisible(false, conversationId);
       } catch (_e) {}
     };
-  }, [browser, conversationId, paneActive, sendBounds, refreshState]);
+  }, [browser, conversationId, paneActive, isCross, sendBounds, refreshState]);
 
   // 锚点尺寸/位置变化（含分隔条拖拽引起的 shell 宽度变化）→ 重新 setBounds。
   useEffect(() => {
@@ -366,16 +426,31 @@ export default function CobrowserPane({
 
       {/* 网页占位锚点：主进程 WebContentsView 覆盖在此矩形上 */}
       <div className="cobrowser-viewport-wrap">
-        <div className="browser-viewport-anchor cobrowser-viewport-anchor" ref={anchorRef} />
-        {statusText ? (
-          <div
-            className={`cobrowser-status${controlHolder === "user" ? " cobrowser-status--user" : " cobrowser-status--agent"}`}
-            role="status"
-          >
-            <span className="cobrowser-status-dot" aria-hidden />
-            {statusText}
+        {isCross ? (
+          // 跨机降级：浏览器资源在别的执行端上，本机 UI 只走 IPC，直连不到那台的浏览器。
+          // 灰化并说明，不静默显示无关的本机浏览器。完整跨机中继（screencast+input）为后续项。
+          <div className="cobrowser-cross-machine" role="status">
+            <MonitorOff size={30} strokeWidth={1.5} aria-hidden />
+            <div className="cobrowser-cross-title">浏览器运行在执行端「{crossMachine.deviceName}」</div>
+            <div className="cobrowser-cross-desc">
+              此界面与该执行端不在同一台设备，暂无法直连显示其浏览器画面。Agent 仍在那台设备上正常操作浏览器；
+              跨设备实时呈现（画面中继 + 远程操作）为后续能力。
+            </div>
           </div>
-        ) : null}
+        ) : (
+          <>
+            <div className="browser-viewport-anchor cobrowser-viewport-anchor" ref={anchorRef} />
+            {statusText ? (
+              <div
+                className={`cobrowser-status${controlHolder === "user" ? " cobrowser-status--user" : " cobrowser-status--agent"}`}
+                role="status"
+              >
+                <span className="cobrowser-status-dot" aria-hidden />
+                {statusText}
+              </div>
+            ) : null}
+          </>
+        )}
       </div>
 
       {/* 操作日志（协同可视化）：最近若干条 agent 操作 */}
