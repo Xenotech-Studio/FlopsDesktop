@@ -983,6 +983,9 @@ function ChatConversationPanel({
       mention_text: mention,
       title: mention.replace(/^@/, ""),
       content_md: cm,
+      // kind + source 供 composer 解出 Cocoder 跳转字段（local_file* 引用的 pill 可点击跳转）
+      kind,
+      source: fullRecord.source,
     });
   }, []);
   /** Cocoder 代码区 Cmd+L：选中片段 → local_file_lines 引用（excerpt，直接嵌内容）插入 composer。 */
@@ -6723,6 +6726,8 @@ function ChatConversationPanel({
 
   return (
     <FlowDocItemMetaProvider conversationId={panelId} fetchItemName={fetchFlowDocItemName}>
+    {/* 提到最外层：composer（.chat-composer-wrap，在 .chat-area 之外）里的 ref pill 也要能跳 Cocoder */}
+    <CocoderRefContext.Provider value={openCocoderRef}>
     <div
       ref={chatBodyRef}
       className={`chat-body${leftPaneLayoutActive ? " chat-body--cowriter" : ""}${
@@ -7099,7 +7104,6 @@ function ChatConversationPanel({
       >
         <ConversationAttachmentsContext.Provider value={conversationAttachmentsMap}>
         <ConversationDefaultExecutorContext.Provider value={toolCardExecutorContextValue}>
-        <CocoderRefContext.Provider value={openCocoderRef}>
         <ChatScrollRootContext.Provider value={chatAreaRef}>
         <div
           ref={chatAreaRef}
@@ -7169,7 +7173,6 @@ function ChatConversationPanel({
           </div>
         </div>
         </ChatScrollRootContext.Provider>
-        </CocoderRefContext.Provider>
         </ConversationDefaultExecutorContext.Provider>
         </ConversationAttachmentsContext.Provider>
       </div>
@@ -7443,6 +7446,7 @@ function ChatConversationPanel({
       onClose={() => setMessageDetailsTarget(null)}
       message={messageDetailsTarget}
     />
+    </CocoderRefContext.Provider>
     </FlowDocItemMetaProvider>
   );
 }

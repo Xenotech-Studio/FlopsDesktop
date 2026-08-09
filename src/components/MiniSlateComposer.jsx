@@ -10,7 +10,11 @@ import {
 import { createEditor, Editor, Element, Node, Range, Text, Transforms } from "slate";
 import { Editable, ReactEditor, Slate, withReact } from "slate-react";
 import { withHistory } from "slate-history";
-import { buildSlateDocumentFromUserMessageContent } from "../flops-chat-ui/composerHydrateFromUserMessage.js";
+import {
+  buildSlateDocumentFromUserMessageContent,
+  refPillJumpFields,
+} from "../flops-chat-ui/composerHydrateFromUserMessage.js";
+import { useCocoderRefJump } from "../flops-chat-ui/useCocoderRefJump.js";
 
 /**
  * 聊天输入框：替代 <textarea> 的最小富文本编辑器，支持两种 inline-void pill：
@@ -158,6 +162,8 @@ function insertRefPillAtSelection(editor, refData) {
     mention,
     title: String(refData?.title || ""),
     isPointer: !(typeof refData?.content_md === "string" && refData.content_md.length > 0),
+    // 本地文件引用带上 Cocoder 跳转字段（RefPillElement 据此渲染可点击 pill），与已发送消息一致
+    ...refPillJumpFields(refData),
     children: [{ text: "" }],
   };
 
@@ -377,19 +383,51 @@ const RefPillElement = (props) => {
   const { attributes, children, element } = props;
   const isPointer = Boolean(element.isPointer);
   const label = String(element.title || element.mention || "").replace(/^@/, "") || "(引用)";
+  // 本地文件引用可点击跳到 Cocoder（同 UserMessageContent 的 RefPill）；无 Provider / 缺 deviceId
+  // 或 path 时 canJump=false，保持原来的纯展示 span。
+  const { canJump, onJump } = useCocoderRefJump({
+    deviceId: element.jumpDev,
+    path: element.jumpPath,
+    lineStart: element.jumpStart,
+    lineEnd: element.jumpEnd,
+  });
+  const hint = String(element.mention || label).replace(/^@/, "");
+  const className = `ref-chip ref-chip--inline${
+    isPointer ? " ref-chip--pointer" : " ref-chip--excerpt"
+  }${canJump ? " ref-chip--clickable" : ""}`;
+  const inner = (
+    <>
+      <span className="ref-chip__icon" aria-hidden="true">
+        📄
+      </span>
+      <span className="ref-chip__title">{label}</span>
+    </>
+  );
   return (
     <span {...attributes}>
-      <span
-        contentEditable={false}
-        className={`ref-chip ref-chip--inline${isPointer ? " ref-chip--pointer" : " ref-chip--excerpt"}`}
-        title={String(element.mention || label).replace(/^@/, "")}
-        style={{ userSelect: "none" }}
-      >
-        <span className="ref-chip__icon" aria-hidden="true">
-          📄
+      {canJump ? (
+        <button
+          type="button"
+          contentEditable={false}
+          className={className}
+          title={`${hint} · 点击在 Cocoder 中打开`}
+          // mousedown 默认行为会把 Slate 选区挪到这个 void 上并抢走编辑器焦点，拦掉只留 click
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={onJump}
+          style={{ userSelect: "none" }}
+        >
+          {inner}
+        </button>
+      ) : (
+        <span
+          contentEditable={false}
+          className={className}
+          title={hint}
+          style={{ userSelect: "none" }}
+        >
+          {inner}
         </span>
-        <span className="ref-chip__title">{label}</span>
-      </span>
+      )}
       {children}
     </span>
   );
