@@ -18,6 +18,10 @@ import {
   WIDGET_ECHO_MAX_TEXT,
   WIDGET_ECHO_QUEUE_SOFT_MAX,
   formatWidgetEcho,
+  // Coplanner 任务卡自动聚焦：对话级读/未读消费模型
+  latestTaskJump,
+  readCoplannerFocusWatermark,
+  writeCoplannerFocusWatermark,
 } from "../flops-chat-ui";
 import ChatConversationMessages from "./ChatConversationMessages.jsx";
 import { marketIdOf, modelSupportsVision } from "../utils/models.js";
@@ -1527,6 +1531,29 @@ function ChatConversationPanel({
     },
     [openCoplannerProject],
   );
+  // ── Coplanner 任务卡「完成即自动聚焦」——对话级读/未读消费模型 ──
+  const committedLatestTaskJump = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i];
+      if (m && Array.isArray(m.blocks)) {
+        const req = latestTaskJump(m.blocks);
+        if (req) return req;
+      }
+    }
+    return null;
+  }, [messages]);
+  const liveLatestTaskJump = useMemo(
+    () => latestTaskJump(currentAssistantBlocks),
+    [currentAssistantBlocks],
+  );
+  useEffect(() => {
+    if (!panelId) return;
+    const latest = liveLatestTaskJump || committedLatestTaskJump;
+    if (!latest || !latest.toolCallId) return;
+    if (latest.toolCallId === readCoplannerFocusWatermark(panelId)) return;
+    writeCoplannerFocusWatermark(panelId, latest.toolCallId);
+    onFocusCoplannerTask(latest.taskId, latest.projectId);
+  }, [panelId, liveLatestTaskJump, committedLatestTaskJump, onFocusCoplannerTask]);
   /** Cocoder 多根工作区状态。cocoderOpenProjectIds 复用 coplanner 同款桶（cowriter_layout）：
    *  含一个 "cocoder" 哨兵（保持 mode 可见/可回）+ 若干根 id（`${deviceId}:${absPath}`）。 */
   const [cocoderOpenProjectIds, setCocoderOpenProjectIds] = useState([]);
