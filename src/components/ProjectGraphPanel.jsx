@@ -33,6 +33,14 @@ import './projects-tab.css';
 
 const NOOP = () => {};
 
+/** chat 任务卡传的 taskId 可能是 8 位 hex 短 id 或完整 UUID，task.id 恒为完整 UUID；双向前缀匹配（≥8 位防误配）。 */
+function taskIdMatches(nodeId, tid) {
+    const a = String(nodeId ?? '');
+    const b = String(tid ?? '');
+    if (!a || !b) return false;
+    return a === b || (b.length >= 8 && a.startsWith(b)) || (a.length >= 8 && b.startsWith(a));
+}
+
 // 用户昵称/头像：peekUserInfo（同步缓存）+ requestUserInfo（直连 /api/user/{id}）
 // 从 flowtaskCoreInit 导入，与 core 注入点共用同一份缓存。
 
@@ -356,8 +364,15 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
 
     /* 聚焦请求（来自 chat 端任务工具卡点击）：命中本项目时经 centerAfterLoad 交给 FlowChart——
      * 其内建 settleTimer 会等节点加载后 setCenter + 选中，未找到则继续重试、命中后自清。
-     * requestId 去重，避免同一请求重复触发（同任务重复点由 requestId 自增天然区分）。 */
+     * requestId 去重，避免同一请求重复触发（同任务重复点由 requestId 自增天然区分）。
+     *
+     * create_task 坑：新建的节点此刻还不在已加载的 tasks 里（图靠 WS/重拉才看得到），直接 setCenterAfterLoad
+     * 会被 FlowChart 的"数据已加载但目标缺席"800ms 快速放弃逻辑当成"已删/被过滤"提前丢弃 → create 不聚焦。
+     * 故：目标已在图中 → 立即交 FlowChart（update/delete 路径不变）；不在 → 先后台重拉，转入 pendingFocus
+     * 等节点到位再交 FlowChart，绕开快速放弃。 */
     const handledFocusReqIdRef = useRef(0);
+    // { taskId, startTs, poll }：目标暂不在图中，等后台重拉把新节点带进来再聚焦
+    const [pendingFocus, setPendingFocus] = useState(null);
     useEffect(() => {
         const req = focusTaskRequest;
         if (!req || req.requestId == null || req.requestId === handledFocusReqIdRef.current) return;
@@ -366,8 +381,42 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
         const tid = req.taskId != null ? String(req.taskId).trim() : '';
         if (!tid) return;
         handledFocusReqIdRef.current = req.requestId;
-        setCenterAfterLoad(tid);
-    }, [focusTaskRequest, projectId]);
+        if (tasks.some((t) => taskIdMatches(t.id, tid))) {
+            setPendingFocus(null);
+            setCenterAfterLoad(tid);
+        } else {
+            // 多为刚 create 的新节点：主动后台重拉（不等 WS），转 pendingFocus 等节点出现
+            setPendingFocus({ taskId: tid, startTs: Date.now(), poll: 0 });
+            loadTasks?.({ background: true });
+        }
+    }, [focusTaskRequest, projectId, tasks, loadTasks]);
+
+    // pendingFocus 解析：目标节点在后续重拉中出现 → 交 FlowChart 聚焦；~10s 仍未出现 → 判失败回报宿主
+    // （飘 toast + resolve 卡片 promise）。WS 未兜住重拉时按 1.5s 轮询兜底，保证最终收敛。
+    useEffect(() => {
+        if (!pendingFocus) return;
+        const tid = pendingFocus.taskId;
+        if (tasks.some((t) => taskIdMatches(t.id, tid))) {
+            setPendingFocus(null);
+            setCenterAfterLoad(tid);
+            return;
+        }
+        if (Date.now() - pendingFocus.startTs >= 10000) {
+            setPendingFocus(null);
+            onFocusResult && onFocusResult(tid, false);
+            return;
+        }
+        const timer = setTimeout(() => {
+            loadTasks?.({ background: true });
+            setPendingFocus((p) => (p && p.taskId === tid ? { ...p, poll: p.poll + 1 } : p));
+        }, 1500);
+        return () => clearTimeout(timer);
+    }, [pendingFocus, tasks, loadTasks, onFocusResult]);
+
+    // 切项目时丢弃指向旧项目的 pendingFocus，避免其在新项目里找不到节点、10s 后误报失败
+    useEffect(() => {
+        setPendingFocus(null);
+    }, [projectId]);
     /** 选中任务的视图模式（'sidebar'=右侧详情侧栏 + 极简工具栏 | 'toolbar'=完整浮动工具栏、无侧栏）
      *  及其持久化逻辑已下沉到 flowtask-core（useTaskViewMode）。持久化经 getPreferenceStore()——
      *  Desktop 注入的 localSettings 适配器，宿主无需再传 store。onTaskViewModeChange 已按 layout
