@@ -126,6 +126,10 @@ export function LocalDictationProvider({ session, children }) {
 
   // 立即拆除会话（不等服务端最后一帧）。keepText=true：把在途灰字（session.lastText，即最近
   // 一帧 onResult 的文本）就地转正留在 composer 里；false：丢弃灰字。
+  //
+  // 注意：传给 dictationCommit/dictationCancel 的文本只是**兜底**。灰字锚点是活的 Slate 节点，
+  // 用户可以直接在上面改字；composer 侧会回读锚点实际内容，判定用户手改过就原地转正保留他的
+  // 版本，忽略这里这份（识别侧的、已过时的）lastText。见 MiniSlateComposer.isDictationEdited。
   const teardownLocalDictation = useCallback(
     (keepText) => {
       const s = sessionInstanceRef.current;

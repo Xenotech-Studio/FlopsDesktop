@@ -244,7 +244,8 @@ function removeRefByKey(editor, key) {
   }
 }
 
-function replaceDictationRange(editor, anchor, text, pending) {
+// 取灰字锚点当前覆盖的 [start, end]；锚点已失效（两端都取不到）时返回 null。
+function resolveDictationRange(editor, anchor) {
   let start = anchor.startRef.current;
   const end = anchor.endRef.current;
   // 自愈：空 composer 起听写时，首帧插入后 Slate 规范化会删掉前导空文本节点，
@@ -260,9 +261,38 @@ function replaceDictationRange(editor, anchor, text, pending) {
     start = { path: end.path, offset: 0 };
     anchor.startRef = Editor.pointRef(editor, start, { affinity: "backward" });
   }
-  if (!start || !end) return;
+  if (!start || !end) return null;
+  return { anchor: start, focus: end };
+}
+
+/**
+ * 灰字锚点是活的 Slate 节点，用户可以直接在上面改字。判定锚点内容是否已被用户手改过：
+ * 回读锚点当前文本，与最近一帧 ASR 写进去的文本（anchor.written）不同即为改过。
+ *
+ * 一旦判定为「用户已改」就粘住（anchor.userEdited），此后这段归用户所有：后续 ASR 帧不再
+ * 覆写它（见 dictationUpdate），转正/取消也不得抹掉用户的版本（见 dictationCommit /
+ * dictationCancel）。否则用户改完的字会被停止听写前后到达的最终帧、或被会话侧那份过时的
+ * lastText 覆盖掉。
+ */
+function isDictationEdited(editor, anchor) {
+  if (anchor.userEdited) return true;
+  const range = resolveDictationRange(editor, anchor);
+  if (!range) return false;
+  let current;
+  try {
+    current = Editor.string(editor, range);
+  } catch {
+    return false;
+  }
+  if (current === String(anchor.written || "")) return false;
+  anchor.userEdited = true;
+  return true;
+}
+
+function replaceDictationRange(editor, anchor, text, pending) {
+  const range = resolveDictationRange(editor, anchor);
+  if (!range) return;
   Editor.withoutNormalizing(editor, () => {
-    const range = { anchor: start, focus: end };
     Transforms.select(editor, range);
     if (Range.isExpanded(range)) Transforms.delete(editor);
     if (text) {
@@ -273,6 +303,8 @@ function replaceDictationRange(editor, anchor, text, pending) {
     const newEnd = sel ? Range.end(sel) : anchor.startRef.current;
     anchor.endRef = Editor.pointRef(editor, newEnd, { affinity: "forward" });
   });
+  // 记下本次写进锚点的文本：下次回读若与它不符，说明中间被用户手改过。
+  anchor.written = text;
 }
 
 // 听写结束后彻底清除 asrPending：既剥掉整篇残留的灰色叶子标记（含手动输入时从相邻听写文字
@@ -578,22 +610,36 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
         dictationAnchorRef.current = {
           startRef: Editor.pointRef(editor, pt, { affinity: "backward" }),
           endRef: Editor.pointRef(editor, pt, { affinity: "forward" }),
+          written: "",
+          userEdited: false,
         };
       },
       dictationUpdate: (text) => {
-        if (!dictationAnchorRef.current) return;
-        replaceDictationRange(editor, dictationAnchorRef.current, String(text || ""), true);
+        const anchor = dictationAnchorRef.current;
+        if (!anchor) return;
+        // 用户已经在这段灰字上手打过：这段归他，后续识别帧（含停止听写后到达的最终帧）不再覆写。
+        if (isDictationEdited(editor, anchor)) return;
+        replaceDictationRange(editor, anchor, String(text || ""), true);
       },
       dictationCommit: (text) => {
-        if (!dictationAnchorRef.current) return;
-        replaceDictationRange(editor, dictationAnchorRef.current, String(text || ""), false);
+        const anchor = dictationAnchorRef.current;
+        if (!anchor) return;
+        // 用户改过就原地转正（锚点里那段本身就是他改后的内容，只需剥掉灰色标记），
+        // 不能拿会话侧的 text 覆盖回去；没改过才按传入文本落定（最终帧常修正在途结果）。
+        if (!isDictationEdited(editor, anchor)) {
+          replaceDictationRange(editor, anchor, String(text || ""), false);
+        }
         releaseDictationAnchor(dictationAnchorRef);
         clearAsrPendingMarks(editor);
         reportChange();
       },
       dictationCancel: () => {
-        if (!dictationAnchorRef.current) return;
-        replaceDictationRange(editor, dictationAnchorRef.current, "", false);
+        const anchor = dictationAnchorRef.current;
+        if (!anchor) return;
+        // 丢弃在途灰字；但用户手改过的内容是他自己打的字，不跟着一起抹掉，原地转正保留。
+        if (!isDictationEdited(editor, anchor)) {
+          replaceDictationRange(editor, anchor, "", false);
+        }
         releaseDictationAnchor(dictationAnchorRef);
         clearAsrPendingMarks(editor);
         reportChange();
