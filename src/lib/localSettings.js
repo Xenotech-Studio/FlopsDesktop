@@ -81,6 +81,8 @@ export function lsSetJSON(key, obj) {
 export const LS_KEYS = {
   // uiState.*
   projectSubtab: "uiState.projectSubtab",
+  /** 项目工作区右侧对话卡是否展开（ProjectChatDock） */
+  projectChatDockOpen: "uiState.projectChatDockOpen",
   activeConversation: "uiState.activeConversation",
   dictationMicDeviceId: "uiState.dictationMicDeviceId",
   convSidebarExpandedFolders: "uiState.convSidebarExpandedFolders",
@@ -94,6 +96,7 @@ export const LS_KEYS = {
   cowriterChatContentMaxWidth: "layout.cowriter.chatContentMaxWidth",
   cowriterExternalTreeWidth: "layout.cowriter.externalTreeWidth",
   cocoderTermPanelHeight: "layout.cocoder.termPanelHeight",
+  projectChatDockWidth: "layout.projectChatDockWidth",
   conversationLayoutMap: "layout.conversationLayoutMap",
   // editor.*
   cowriterChromeTextPreset: "editor.cowriterChromeTextPreset",

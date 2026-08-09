@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { createPortal } from "react-dom";
-import { Check, ChevronDown, FileText, Folder } from "lucide-react";
+import { Check, ChevronDown, FileText, Folder, MessagesSquare } from "lucide-react";
 import {
   DEFAULT_SERVER_URL,
   LAST_LAUNCHED_VERSION_KEY,
@@ -139,6 +139,21 @@ function App() {
   const [projectMenuList, setProjectMenuList] = useState([]);
   /** 项目工作区 sub-tab：'chat'(Chats) | 'graph'(Tasks) | 'info'(Info) */
   const [projectSubTab, setProjectSubTab] = useState("chat");
+  /**
+   * 项目工作区右侧「对话卡」（ProjectChatDock）是否展开。提到 App 层是为了让顶栏（项目胶囊那一行）
+   * 直接放开关按钮——项目页本身没有 chrome 可挂（header 已收成 14px 留白）。
+   * 关闭时项目视图恢复整宽；开关本身跨项目/跨启动记忆。
+   */
+  const [projectChatOpen, setProjectChatOpen] = useState(
+    () => lsGet(LS_KEYS.projectChatDockOpen, "off") === "on",
+  );
+  const handleSetProjectChatOpen = useCallback((next) => {
+    setProjectChatOpen((cur) => {
+      const v = typeof next === "function" ? Boolean(next(cur)) : Boolean(next);
+      lsSet(LS_KEYS.projectChatDockOpen, v ? "on" : "off");
+      return v;
+    });
+  }, []);
   /**
    * Docs 工作区是否打开（来自侧边栏 Docs 入口）。与 selectedProject 互斥：同一时刻只有一个工作区。
    * 取代旧的顶栏 Docs 按钮——顶栏在此为真时替换成 Docs 名胶囊（与项目胶囊同构）。
@@ -2520,6 +2535,19 @@ function App() {
                     </button>
                   ))}
                 </div>
+                <span className="project-nav-divider" aria-hidden="true" />
+                {/* 项目页右侧对话卡开关：项目页本体没有 chrome 可挂按钮（header 已收成留白），
+                    故入口放在这条顶栏里。关闭时项目视图恢复整宽。 */}
+                <button
+                  type="button"
+                  className={`project-nav-chat-toggle${projectChatOpen ? " is-active" : ""}`}
+                  onClick={() => handleSetProjectChatOpen((v) => !v)}
+                  aria-pressed={projectChatOpen}
+                  title={projectChatOpen ? "收起右侧对话区" : "在右侧打开对话"}
+                  aria-label={projectChatOpen ? "收起右侧对话区" : "在右侧打开对话"}
+                >
+                  <MessagesSquare size={15} strokeWidth={2} aria-hidden />
+                </button>
               </div>
             ) : docsOpen && activeTab === "chat" ? (
               // Docs 工作区：全局顶栏替换为「Docs 名胶囊 + 关闭叉」（与项目胶囊同构，无子 tab）
@@ -2646,6 +2674,8 @@ function App() {
               setSelectedProject={setSelectedProject}
               projectSubTab={projectSubTab}
               setProjectSubTab={setProjectSubTab}
+              projectChatOpen={projectChatOpen}
+              setProjectChatOpen={handleSetProjectChatOpen}
               docsOpen={docsOpen}
               setDocsOpen={setDocsOpen}
               composerFocusTickle={composerFocusTickle}

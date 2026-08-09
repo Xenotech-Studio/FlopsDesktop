@@ -563,6 +563,23 @@ function ChatConversationPanel({
   welcomeHistoryDropdownOpen = false,
   convSidebarOpenWidthPx = 0,
   composerFocusTickle = 0,
+  /**
+   * 项目页右侧对话卡（ProjectChatDock）下发的任务引用请求：
+   * `{ requestId, taskId, projectId, title, mode }`，语义与 CoplannerPane 的 onInsertTaskRef 完全一致，
+   * 只是方向反过来——图在宿主侧、composer 在本面板里，故用「请求 + requestId 去重」跨组件传递。
+   * 消费后经 onTaskRefConsumed(requestId) 上报，让宿主清掉请求，避免换对话时把旧引用再插一遍。
+   */
+  taskRefRequest = null,
+  onTaskRefConsumed,
+  /** 禁用左侧工作区分栏（Cowriter/Coplanner/Cocoder）：项目页对话卡里本面板自己就是 companion，
+   *  再嵌一层分栏没有几何空间。仅影响本实例的渲染，不动会话已落库的 layout。 */
+  disableLeftPane = false,
+  /**
+   * 任务聚焦请求外包给宿主：`onHostFocusTask(taskId, projectId) → Promise<boolean>`。
+   * 传了就取代内建的「进 coplanner 模式 + 在本面板分栏里聚焦」——项目页对话卡场景下任务图本就在
+   * 宿主侧，点任务工具卡标题 / 任务卡完成自动聚焦都应该去动那张主图（与 Coplanner 完全镜像）。
+   */
+  onHostFocusTask,
 }) {
   const [messages, setMessages] = useState([]);
   /** 当前已渲染消息的同步快照：hydrate 在「撞上 save_merged_conversation 写空窗」时据此判定是否
@@ -1153,6 +1170,18 @@ function ChatConversationPanel({
     [insertRefIntoComposer, getAuthHeaders, getServerBaseUrl],
   );
 
+  /** 项目页对话卡的任务引用请求：requestId 单调自增去重，消费一次即回报宿主清除。
+   *  只有 ProjectChatDock 会下发该 prop，普通聊天 tab 恒为 null，不进此路径。 */
+  const handledTaskRefReqIdRef = useRef(0);
+  useEffect(() => {
+    const req = taskRefRequest;
+    if (!req || req.requestId == null) return;
+    if (req.requestId === handledTaskRefReqIdRef.current) return;
+    handledTaskRefReqIdRef.current = req.requestId;
+    void insertFlowtaskTaskRef(req);
+    onTaskRefConsumed?.(req.requestId);
+  }, [taskRefRequest, insertFlowtaskTaskRef, onTaskRefConsumed]);
+
   const {
     pendingAttachments,
     attachmentInputRef,
@@ -1512,6 +1541,11 @@ function ChatConversationPanel({
       const tid = taskId != null ? String(taskId).trim() : "";
       if (!tid) return Promise.resolve(true); // 无 id 不算失败，别误弹 toast
       const pid = projectId != null ? String(projectId).trim() : "";
+      // 项目页对话卡：任务图就在卡左边（宿主侧），聚焦请求整体转交宿主——不铺本面板的 coplanner 分栏
+      // （disableLeftPane 下它也铺不开），失败提示同样由宿主在图上飘。
+      if (typeof onHostFocusTask === "function") {
+        return Promise.resolve(onHostFocusTask(tid, pid || null)).catch(() => true);
+      }
       setChatLayoutMode("coplanner");
       if (pid) openCoplannerProject(pid);
       coplannerFocusTaskSeqRef.current += 1;
@@ -1533,7 +1567,7 @@ function ChatConversationPanel({
         map.set(tid, { resolve, timer });
       });
     },
-    [openCoplannerProject],
+    [openCoplannerProject, onHostFocusTask],
   );
   // ── Coplanner 任务卡「完成即自动聚焦」——对话级读/未读消费模型 ──
   const committedLatestTaskJump = useMemo(() => {
@@ -6099,8 +6133,11 @@ function ChatConversationPanel({
     [coreApi, panelId],
   );
 
-  // 左侧工作区共同的会话前置：desktop 无同源后端，pane 内容都需要 token + 绝对 server base
+  // 左侧工作区共同的会话前置：desktop 无同源后端，pane 内容都需要 token + 绝对 server base。
+  // disableLeftPane（项目页对话卡）下恒 false：卡本身已经是别人的 companion，再在卡里套一层
+  // Coplanner/Cowriter 分栏既没有几何空间，也会出现「项目图里再套一个同项目图」。
   const hasPaneSession =
+    !disableLeftPane &&
     String(session?.access_token || "").trim().length > 0 &&
     String(session?.server_base_url || "").trim().length > 0;
 
@@ -6169,7 +6206,7 @@ function ChatConversationPanel({
     );
   }, [initialCowriterLayout]);
   const bootDocSkeletonVisible =
-    bootLoading && bootCowriterHint && !conversationDeleted && !leftPaneVisible;
+    bootLoading && bootCowriterHint && !conversationDeleted && !leftPaneVisible && !disableLeftPane;
   // boot 文档骨架与真实 cowriter 共用同一套布局数学（文档区宽/正文宽/wide-tree 判定/外置目录 padding），
   // 这样骨架阶段就按实时测量算出真实分栏尺寸（含侧栏），水合成真实文档区时尺寸不跳。
   // 三态泛化：任一左侧工作区可见（或 boot 骨架）都激活同一套分栏几何。
@@ -7449,9 +7486,10 @@ function ChatConversationPanel({
                   flowdocTxBase={cowriterFlowdocTxBase}
                   getConversationId={getConversationIdForFlowdocPick}
                   onPickFlowDocRef={handlePickFlowDocRef}
-                  onOpenCoplanner={handleOpenCoplannerFromComposer}
-                  onOpenCocoder={handleOpenCocoderFromComposer}
-                  onOpenCobrowser={handleOpenCobrowserFromComposer}
+                  // disableLeftPane（项目页对话卡）下这些入口点了也铺不开分栏，传 null 让菜单项直接不出现
+                  onOpenCoplanner={disableLeftPane ? null : handleOpenCoplannerFromComposer}
+                  onOpenCocoder={disableLeftPane ? null : handleOpenCocoderFromComposer}
+                  onOpenCobrowser={disableLeftPane ? null : handleOpenCobrowserFromComposer}
                   onPasteText={onComposerPasteText}
                   placeholder={
                     composerSnapshot.skillSlug ? "追加内容（可选）…" : "Type a message"

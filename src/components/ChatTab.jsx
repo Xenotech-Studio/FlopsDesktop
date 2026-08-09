@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FileText } from "lucide-react";
 import { isEscClaimActive, hasVisibleAriaModal, useEscClaim } from "../lib/escClaimRegistry.js";
 import { formatAgentDisplayLabel } from "../utils/agentDisplay.js";
@@ -11,6 +11,7 @@ import ConversationDiagModal from "./ConversationDiagModal.jsx";
 import { BranchConfirmModal } from "../flops-chat-ui/index.js";
 import RenameConversationModal from "./RenameConversationModal.jsx";
 import ProjectWorkspaceBody from "./ProjectWorkspace.jsx";
+import ProjectChatDock from "./ProjectChatDock.jsx";
 
 /** FlopsWeb 网页访问域，用于 tab 右键菜单「在浏览器打开」外链（对话页路由 /c/:conversationId）。 */
 const CHAT_WEB_ORIGIN = "https://flops.xenotech.studio";
@@ -88,6 +89,9 @@ export default function ChatTab({
   setSelectedProject,
   projectSubTab = "chat",
   setProjectSubTab,
+  /** 项目工作区右侧「对话卡」开关（ProjectChatDock）；由 App 持有以便顶栏按钮直接切换 */
+  projectChatOpen = false,
+  setProjectChatOpen,
   /** Docs 工作区开关，由 App 持有（与 selectedProject 互斥），见 index.js docsOpen 说明 */
   docsOpen = false,
   setDocsOpen,
@@ -129,6 +133,127 @@ export default function ChatTab({
     },
     [setSelectedProject, openOrSelectConversation],
   );
+  /* ── 项目页右侧对话卡（ProjectChatDock）：Coplanner 关系的镜像 ──
+     Coplanner 是「对话为主 + 任务图 companion」，这里是「项目图为主 + 对话 companion」。
+     任务引用走同一份 flowtask-core 通用 nodeContextMenuExtras API，只是回调把请求交给卡内
+     当前激活的对话面板（requestId 单调自增去重，面板消费后回报清除）。 */
+  const [projectTaskRefRequest, setProjectTaskRefRequest] = useState(null);
+  const projectTaskRefSeqRef = useRef(0);
+  /** 卡内当前激活的对话 id：同一对话若也在主聊天 tab 行里打开着，让位给卡内实例，避免两个
+      实例同时 isActive（会互抢「当前 composer」注册，语音听写等会灌错输入框）。 */
+  const [projectDockActiveConvId, setProjectDockActiveConvId] = useState("");
+
+  const requestInsertProjectTaskRef = useCallback(
+    ({ taskId, projectId, title, mode }) => {
+      const tid = String(taskId || "").trim();
+      if (!tid) return;
+      setProjectChatOpen?.(true);
+      projectTaskRefSeqRef.current += 1;
+      setProjectTaskRefRequest({
+        requestId: projectTaskRefSeqRef.current,
+        taskId: tid,
+        projectId: String(projectId || "").trim(),
+        title: String(title || "").trim(),
+        mode: mode === "subtree" ? "subtree" : "task",
+      });
+    },
+    [setProjectChatOpen],
+  );
+
+  const handleProjectTaskRefConsumed = useCallback((requestId) => {
+    setProjectTaskRefRequest((cur) => (cur && cur.requestId === requestId ? null : cur));
+  }, []);
+
+  /* ── 卡内对话 → 主图聚焦（Coplanner「点任务工具卡标题跳转 / 任务卡完成自动聚焦」的镜像）──
+     协议与 CoplannerPane 那条一模一样：requestId 单调自增的 focusTaskRequest 下发给
+     ProjectGraphPanel，FlowChart 经 onFocusResult 回报命中/放弃，据此 resolve 卡片的 promise，
+     失败时在图上飘 2s toast。 */
+  const [projectGraphFocusRequest, setProjectGraphFocusRequest] = useState(null);
+  const projectGraphFocusSeqRef = useRef(0);
+  const projectGraphFocusResolversRef = useRef(new Map());
+  const [projectGraphFocusToast, setProjectGraphFocusToast] = useState(null);
+  const projectGraphFocusToastTimerRef = useRef(null);
+  useEffect(
+    () => () => {
+      if (projectGraphFocusToastTimerRef.current) clearTimeout(projectGraphFocusToastTimerRef.current);
+    },
+    [],
+  );
+
+  const handleProjectGraphFocusResult = useCallback((taskId, success) => {
+    const key = taskId != null ? String(taskId).trim() : "";
+    if (!success) {
+      const shortId = key.length > 8 ? key.slice(0, 8) : key;
+      setProjectGraphFocusToast(`任务 ${shortId} 不存在或已被删除，无法聚焦`);
+      if (projectGraphFocusToastTimerRef.current) clearTimeout(projectGraphFocusToastTimerRef.current);
+      projectGraphFocusToastTimerRef.current = setTimeout(() => setProjectGraphFocusToast(null), 2000);
+    }
+    const entry = projectGraphFocusResolversRef.current.get(key);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    projectGraphFocusResolversRef.current.delete(key);
+    entry.resolve(!!success);
+  }, []);
+
+  const requestProjectGraphFocus = useCallback(
+    (taskId, projectId) => {
+      const tid = taskId != null ? String(taskId).trim() : "";
+      if (!tid) return Promise.resolve(true);
+      // 任务图只在 Tasks sub-tab 挂载，先切过去（对标 Coplanner 的 setChatLayoutMode("coplanner")）
+      setProjectSubTab?.("graph");
+      projectGraphFocusSeqRef.current += 1;
+      setProjectGraphFocusRequest({
+        requestId: projectGraphFocusSeqRef.current,
+        taskId: tid,
+        projectId: projectId != null && String(projectId).trim() ? String(projectId).trim() : null,
+      });
+      return new Promise((resolve) => {
+        const map = projectGraphFocusResolversRef.current;
+        const prev = map.get(tid);
+        if (prev) {
+          clearTimeout(prev.timer);
+          prev.resolve(true);
+        }
+        // 超时兜底：图一直没回报（切走 sub-tab 等）→ 按「未知」了结，不误弹 toast
+        const timer = setTimeout(() => {
+          if (map.get(tid)?.resolve === resolve) map.delete(tid);
+          resolve(true);
+        }, 12000);
+        map.set(tid, { resolve, timer });
+      });
+    },
+    [setProjectSubTab],
+  );
+
+  /** 任务节点右键菜单额外项：与 CoplannerPane 里那两项一字不差（同一业务语义，反向宿主）。 */
+  const projectGraphNodeMenuExtras = useMemo(() => {
+    if (!selectedProjectId) return [];
+    return [
+      {
+        key: "insert_task_ref",
+        label: "引用到对话",
+        onClick: (nodeId, nodeData) =>
+          requestInsertProjectTaskRef({
+            taskId: nodeId,
+            projectId: selectedProjectId,
+            title: nodeData?.title,
+            mode: "task",
+          }),
+      },
+      {
+        key: "insert_task_ref_subtree",
+        label: "引用任务及子树到对话",
+        onClick: (nodeId, nodeData) =>
+          requestInsertProjectTaskRef({
+            taskId: nodeId,
+            projectId: selectedProjectId,
+            title: nodeData?.title,
+            mode: "subtree",
+          }),
+      },
+    ];
+  }, [selectedProjectId, requestInsertProjectTaskRef]);
+
   const [conversationInfoModalId, setConversationInfoModalId] = useState("");
   /** ⋯ 菜单的"复制诊断资料"二级弹框 */
   const [diagModalOpen, setDiagModalOpen] = useState(false);
@@ -804,7 +929,9 @@ export default function ChatTab({
           </div>
         ) : null}
         {visibleConvList.map((c) => {
-          const isActive = c.id === conversationId;
+          /* 同一对话若正被项目页对话卡渲染着，这里的实例让位（不认 active）：两个实例同时
+             active 会互抢「当前 composer」注册（远程/本地听写会灌到看不见的那个）。 */
+          const isActive = c.id === conversationId && c.id !== projectDockActiveConvId;
           const panelAgentLabel = (() => {
             const prof = c.agent_profile;
             const name = typeof prof?.display_name === "string" ? prof.display_name.trim() : "";
@@ -860,15 +987,65 @@ export default function ChatTab({
       </div>
       {selectedProject ? (
         <div className="chat-project-workspace">
-          <ProjectWorkspaceBody
-            key={selectedProjectId}
-            project={selectedProject}
-            projectId={selectedProjectId}
-            userId={session?.user_id ? String(session.user_id) : ""}
-            session={session}
-            activeTab={projectSubTab}
-            onOpenConversation={handleOpenConversationFromProject}
-          />
+          <div className="project-workspace-split">
+            <div className="project-workspace-split__main">
+              <ProjectWorkspaceBody
+                key={selectedProjectId}
+                project={selectedProject}
+                projectId={selectedProjectId}
+                userId={session?.user_id ? String(session.user_id) : ""}
+                session={session}
+                activeTab={projectSubTab}
+                onOpenConversation={handleOpenConversationFromProject}
+                nodeContextMenuExtras={projectGraphNodeMenuExtras}
+                focusTaskRequest={projectGraphFocusRequest}
+                onFocusResult={handleProjectGraphFocusResult}
+              />
+              {projectGraphFocusToast ? (
+                <div className="coplanner-focus-toast" role="status">
+                  {projectGraphFocusToast}
+                </div>
+              ) : null}
+            </div>
+            {projectChatOpen ? (
+              <ProjectChatDock
+                key={selectedProjectId}
+                projectId={selectedProjectId}
+                projectName={selectedProject.name || ""}
+                session={session}
+                coreApi={coreApi}
+                onClose={() => setProjectChatOpen?.(false)}
+                onError={onPanelError}
+                taskRefRequest={projectTaskRefRequest}
+                onTaskRefConsumed={handleProjectTaskRefConsumed}
+                onHostFocusTask={requestProjectGraphFocus}
+                onActiveConversationChange={setProjectDockActiveConvId}
+                onConversationMetaUpdate={updateConversationMeta}
+                onPanelStreamingChange={onPanelStreamingChange}
+                panelProps={{
+                  modelMenuRef,
+                  modelMenuOpen,
+                  setModelMenuOpen: handleModelMenuOpenChange,
+                  agentMenuRef,
+                  agentMenuOpen,
+                  setAgentMenuOpen: handleAgentMenuOpenChange,
+                  selectedModel,
+                  selectedModelLabel,
+                  effectiveModelOptions,
+                  modelPriceReference,
+                  showModelPriceInDropdown,
+                  handleSelectModel,
+                  showTokenUsageInChat,
+                  usageCurrencyDisplay,
+                  modelThinkingStrengths,
+                  modelCapabilities,
+                  hideShortThinking,
+                  ttsAutoplay,
+                  composerFocusTickle,
+                }}
+              />
+            ) : null}
+          </div>
         </div>
       ) : docsOpen ? (
         <div className="chat-project-workspace chat-docs-workspace">

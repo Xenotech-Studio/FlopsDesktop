@@ -1,0 +1,320 @@
+/*
+ * 项目工作区右侧「对话卡」（ProjectChatDock）—— Coplanner 分栏关系的镜像版。
+ *
+ * Coplanner：对话是主视图、任务图作为左侧 pane companion（.cowriter-doc-pane-shell）。
+ * 这里反过来：项目页（任务图）是主视图、对话作为右侧 pane companion。
+ * 卡片外观直接复用 .cowriter-doc-pane / .cowriter-doc-floating-bar / .cowriter-doc-tab-segment
+ * 那一整套（全局类，不依赖 .chat-body--cowriter 祖先），只有「分栏壳 + 尺寸/拖拽把手」这一层
+ * 是本文件自有——Coplanner 的壳几何绑在 composer 变量上，项目页没有 composer，故另写一份。
+ */
+
+/* 项目工作区横向分栏：左=项目本体（任务图/对话列表/信息），右=对话卡 */
+.project-workspace-split {
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: stretch;
+}
+
+/* 项目本体列：对话卡关闭时独占整宽（本元素消失即恢复满宽，无需额外规则） */
+.project-workspace-split__main {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+/* 分栏壳：定宽（内联 style 下发）+ 左缘拖拽把手。对标 .cowriter-doc-pane-shell。 */
+.project-chat-dock-shell {
+    position: relative;
+    flex: 0 0 auto;
+    align-self: stretch;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    margin: 10px 12px 14px 0;
+}
+
+.project-chat-dock-shell--resizing {
+    user-select: none;
+    cursor: col-resize;
+}
+
+.project-chat-dock-shell--resizing * {
+    pointer-events: none;
+}
+
+/* 把手挂在壳的左缘（Cowriter 是右缘，这里镜像） */
+.project-chat-dock-resize-handle {
+    position: absolute;
+    top: 24px;
+    bottom: 24px;
+    left: -10px;
+    width: 8px;
+    cursor: col-resize;
+    z-index: 20;
+    background: transparent;
+    touch-action: none;
+}
+
+.project-chat-dock-resize-handle::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    right: 0;
+    width: 1.5px;
+    height: 100%;
+    background: var(--color-border, #e5e5e5);
+    opacity: 0;
+    transition: opacity 0.15s;
+    pointer-events: none;
+}
+
+.project-chat-dock-resize-handle:hover::before,
+.project-chat-dock-resize-handle:active::before,
+.project-chat-dock-shell--resizing .project-chat-dock-resize-handle::before {
+    opacity: 1;
+}
+
+.project-chat-dock-shell--resizing .project-chat-dock-resize-handle {
+    pointer-events: auto;
+}
+
+/* 卡片本体：外观全部来自 .cowriter-doc-pane，这里只调 tab 宽度地板（对话标题比文档名更长）
+   与顶栏高度（供正文让位）。 */
+.project-chat-dock {
+    --cowriter-doc-tab-min-width: 112px;
+    /* floating bar 是 absolute 叠层：inset(14) + 胶囊(28) + 呼吸(10) */
+    --project-chat-dock-bar-height: 52px;
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+}
+
+/* 会话面板栈：与 ChatTab 的 .chat-panels-stack 同构（各 panel 常驻、仅 is-active 可见），
+   顶部为 floating bar 让出高度——.chat-panel-layer 是 inset:0 的绝对定位，父级 padding 无效，
+   故直接改写它的 top。 */
+.project-chat-dock__stack {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+}
+
+.project-chat-dock__stack > .chat-panel-layer {
+    top: var(--project-chat-dock-bar-height);
+}
+
+/* 对话选择器：盖在面板栈之上（不卸载已打开的面板），顶部同样为 floating bar 让位 */
+.project-chat-dock__picker {
+    position: absolute;
+    inset: var(--project-chat-dock-bar-height) 0 0 0;
+    z-index: 6;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    background: var(--color-bg, #ffffff);
+}
+
+.project-chat-dock__picker-head {
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 4px 16px 10px;
+}
+
+.project-chat-dock__picker-title {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--color-text-strong);
+}
+
+.project-chat-dock__picker-hint {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--color-text-muted);
+}
+
+.project-chat-dock__picker-hint--ref {
+    color: var(--color-text);
+    font-weight: 500;
+}
+
+.project-chat-dock__search {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 10px;
+    border: 1px solid var(--color-border);
+    border-radius: 8px;
+    background: var(--color-bg-muted);
+    color: var(--color-text-muted);
+}
+
+/* 全局无 button/flex reset：图标是 flex 子项，不显式禁收缩会被文字挤成窄条 */
+.project-chat-dock__search > svg,
+.project-chat-dock__new > svg {
+    flex-shrink: 0;
+}
+
+.project-chat-dock__search input {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: var(--color-text);
+    font-size: 13px;
+    outline: none;
+}
+
+.project-chat-dock__new {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    width: 100%;
+    height: 32px;
+    margin: 0;
+    padding: 0 10px;
+    border: 1px solid var(--color-border);
+    border-radius: 8px;
+    background: var(--color-bg);
+    color: var(--color-text-strong);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.project-chat-dock__new:hover:not(:disabled) {
+    background: var(--color-bg-muted);
+}
+
+.project-chat-dock__new:disabled {
+    opacity: 0.55;
+    cursor: default;
+}
+
+.project-chat-dock__list {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    margin: 0;
+    padding: 0 10px 14px;
+    list-style: none;
+}
+
+.project-chat-dock__item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    margin: 0;
+    padding: 8px 10px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--color-text);
+    font-size: 13px;
+    text-align: left;
+    cursor: pointer;
+    transition: background 0.12s ease;
+}
+
+.project-chat-dock__item:hover {
+    background: var(--color-bg-muted);
+}
+
+.project-chat-dock__item.is-open {
+    color: var(--color-text-strong);
+    font-weight: 500;
+}
+
+.project-chat-dock__item-icon {
+    flex-shrink: 0;
+    color: var(--color-text-muted);
+}
+
+.project-chat-dock__item-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.project-chat-dock__item-time {
+    flex-shrink: 0;
+    font-size: 11px;
+    color: var(--color-text-muted);
+}
+
+.project-chat-dock__empty {
+    margin: 0;
+    padding: 10px 16px;
+    font-size: 12px;
+    line-height: 1.6;
+    color: var(--color-text-muted);
+}
+
+/* tab 胶囊里多塞了一个流式转圈：原 .cowriter-doc-tab-segment-main 是块级（label 为 display:block），
+   直接并排会换行撑高胶囊，故在本卡内改成一行 flex，标题仍居中。 */
+.project-chat-dock .cowriter-doc-tab-segment-main {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+}
+
+.project-chat-dock .cowriter-doc-tab-segment-label {
+    min-width: 0;
+    text-align: center;
+}
+
+/* tab 上的流式转圈：与 .conversation-tab-stream-spinner 同款，缩小塞进胶囊 */
+.project-chat-dock__tab-spinner {
+    flex-shrink: 0;
+    width: 10px;
+    height: 10px;
+    margin-right: 2px;
+    border-radius: 50%;
+    border: 1.5px solid color-mix(in srgb, var(--color-text-muted, #525252) 35%, transparent);
+    border-top-color: var(--color-text, #111111);
+    animation: project-chat-dock-spin 0.7s linear infinite;
+}
+
+@keyframes project-chat-dock-spin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+/* 顶栏 lead 胶囊内的两个图标按钮沿用 cowriter 的 .cowriter-doc-catalog-inline-btn 外观，
+   这里只补一个「新建」态的禁用样式。 */
+.project-chat-dock .cowriter-doc-catalog-inline-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
+}
+
+/*
+ * composer 上方的下拉（模型 / 助手 / 思考强度共用 .model-menu）是 absolute 而非 portal，
+ * 主聊天里靠整页宽度容纳；在这张 overflow:clip 的卡里，max-content 宽的菜单会被卡缘裁掉。
+ * 用卡宽（内联 style 下发 --project-chat-dock-width）直接压上限——max-width 取的是绝对 px，
+ * 与包含块无关；菜单自身已有 overflow-x:auto，超长模型名照样横滚可读。
+ */
+.project-chat-dock .model-menu {
+    max-width: calc(var(--project-chat-dock-width, 440px) - 30px);
+}

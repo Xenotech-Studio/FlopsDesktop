@@ -395,6 +395,13 @@ export default function ProjectWorkspaceBody({
     session,
     activeTab = 'chat',
     onOpenConversation,
+    /** 任务节点右键菜单额外项（宿主注入业务语义，如「引用到对话」），透传给 ProjectGraphPanel。
+     *  与 CoplannerPane 的 nodeContextMenuExtras 同一份通用 API，只是这里图是主视图、对话是 companion。 */
+    nodeContextMenuExtras = [],
+    /** 任务聚焦请求 {requestId,taskId,projectId} + 结果回调：来源是右侧对话卡里的任务工具卡
+     *  （与 Coplanner 的 focusTaskRequest 同一套协议，只是方向反过来）。 */
+    focusTaskRequest = null,
+    onFocusResult = null,
 }) {
     const immersive = activeTab === 'graph';
     return (
@@ -407,7 +414,13 @@ export default function ProjectWorkspaceBody({
                     className="projects-tab-detail-panel projects-tab-detail-panel--graph"
                 >
                     {activeTab === 'graph' ? (
-                        <ProjectGraphPanel projectId={String(projectId || '')} userId={userId} />
+                        <ProjectGraphPanel
+                            projectId={String(projectId || '')}
+                            userId={userId}
+                            nodeContextMenuExtras={nodeContextMenuExtras}
+                            focusTaskRequest={focusTaskRequest}
+                            onFocusResult={onFocusResult}
+                        />
                     ) : null}
                 </div>
 
