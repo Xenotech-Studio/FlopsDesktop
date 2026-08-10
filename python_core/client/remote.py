@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -701,11 +702,16 @@ class ClientRemote:
         base_url: str,
         access_token: str,
         device_id: str,
-        timeout: int = 900,
+        timeout: int = 120,
     ) -> Generator[Dict[str, Any], None, None]:
         """常驻 inbox SSE：GET /api/conversations/inbox/stream，推送 inbox_snapshot(running/unread) +
         conversation_run / conversation_unread / sidebar_refresh（与 FlopsWeb 侧栏 inbox 同源）。
-        只是会话级元数据（哪些会话在跑 / 未读 / 结构变化），不含消息明文，无需 K_conv 解密。"""
+        只是会话级元数据（哪些会话在跑 / 未读 / 结构变化），不含消息明文，无需 K_conv 解密。
+
+        timeout 是 socket 读超时，兼作上游存活判据：服务端每 25s 必发一次 `: keepalive`，所以
+        静默 120s（连丢 4 拍）只可能是上游连接已经死了——机器休眠 / 网络切换后 TCP 被系统单方面
+        回收，这边 read() 却会一直挂着。超时抛错让本条流收线，UI 侧随即重连。原值 900s 意味着
+        睡醒后最长 15 分钟收不到任何 inbox 事件。"""
         url = base_url.rstrip("/") + "/api/conversations/inbox/stream"
         req = urllib.request.Request(
             url=url,
@@ -720,12 +726,22 @@ class ClientRemote:
             with urllib.request.urlopen(req, timeout=timeout) as response:
                 for raw in response:
                     line = raw.decode("utf-8", errors="ignore").strip()
+                    if line.startswith(":"):
+                        # SSE 注释帧（服务端每 25s 一发的 `: keepalive`）。业务上无意义，但必须原样
+                        # 转成一个事件穿到 UI：一来 renderer→Core 这段 loopback 只有真写过东西，才能
+                        # 在对端已关闭时拿到 BrokenPipe 收掉线程；二来 UI 侧才有「多久没动静 = 连接
+                        # 死了」的判据（见 src/lib/streamInbox.js 的看门狗）。
+                        yield {"type": "keepalive"}
+                        continue
                     if not line.startswith("data:"):
                         continue
                     parsed = parse_json_line(line[5:].strip())
                     if parsed is None:
                         continue
                     yield parsed
+        except socket.timeout as exc:
+            # 静默超时 = 上游已死（见 timeout 参数注释）。当作连接错误抛出，交给上层收流 + UI 重连。
+            raise RuntimeErrorResponse(502, "inbox stream idle timeout") from exc
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8") if exc.fp else ""
             raise RuntimeErrorResponse(exc.code, detail or "inbox stream failed") from exc

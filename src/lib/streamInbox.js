@@ -1,4 +1,5 @@
 import { fetchRuntimeCoreOrV1 } from "./runtimeCoreOrV1Fetch.js";
+import { subscribeAppForeground } from "./appForeground.js";
 
 /**
  * 常驻 inbox SSE：POST 本地 Core `/core/chat/inbox/stream`（无 body），由 Core 代理到服务器
@@ -52,9 +53,24 @@ async function streamInboxOnce(runtimeBaseUrl, onEvent, signal) {
 }
 
 const INBOX_RECONNECT_DELAY_MS = 2000;
+/** 卡死判定：服务端每 25s 发一次 keepalive（Core 转成 {type:"keepalive"} 帧），连丢两拍即判死 */
+const INBOX_STALL_MS = 70000;
+const INBOX_STALL_CHECK_MS = 15000;
 
 /**
  * 启动常驻 inbox 流循环：断线后固定 2s 重连，直到 stop()。返回 stop 函数。
+ *
+ * 除了「读到底 / 报错」这条常规重连路径，还有两条主动掐断的路径，都是为了对付**半开死连接**
+ * ——app 退到后台 / 机器休眠期间，Core→server 那段 TCP 被系统回收，而 renderer→Core 的 loopback
+ * 段仍然打开：read() 永远既不返回数据也不返回 EOF，循环卡在那里，UI 从此收不到任何 inbox 事件
+ * （表现为「退到后台再回来，对话不再加载新消息」）：
+ *
+ *  1. 回到前台 / 系统唤醒 → 无条件重建。重连本身很便宜，且服务端一连上就先补发 inbox_snapshot，
+ *     正好把离开期间变化的 running/unread 一次性对齐，比试图判断「到底断没断」更可靠。
+ *  2. keepalive 看门狗 → 连续 INBOX_STALL_MS 没听到任何动静就判死重连。仅在**确认见过**
+ *     keepalive 帧后才启用：旧版 Core 会把 SSE 注释帧吞掉，那种情况下「静默」是正常的，
+ *     不能据此判死（此时只剩路径 1 兜底，够用）。
+ *
  * @param {string} runtimeBaseUrl  本地 core runtime
  * @param {(event:object)=>void} onEvent  解析后的 inbox 事件
  * @returns {() => void} stop
@@ -62,27 +78,87 @@ const INBOX_RECONNECT_DELAY_MS = 2000;
 export function runInboxStreamLoop(runtimeBaseUrl, onEvent) {
   if (!runtimeBaseUrl) return () => {};
   let stopped = false;
-  const controller = new AbortController();
+  /** 当前这一条连接的 controller（每次重连换新）：stop 与主动掐断都作用于它 */
+  let attemptAbort = null;
+  /** 最近一次从流里读到任何东西（含 keepalive）的时刻；卡死判定的唯一依据 */
+  let lastFrameAt = Date.now();
+  /** 见过一次 keepalive 才敢把「静默」当成「死了」（见上方注释） */
+  let keepaliveSeen = false;
+  /** 正在等重连间隔时的提前唤醒钩子：前台回来立刻续，不干等满 2s */
+  let wakeSleep = null;
+
+  /** 掐断当前连接（若正在等重连则提前唤醒），让循环立刻走下一轮重建 */
+  const dropConnection = () => {
+    const ac = attemptAbort;
+    attemptAbort = null;
+    if (ac) {
+      try {
+        ac.abort();
+      } catch (_e) {
+        /* ignore */
+      }
+    }
+    if (wakeSleep) {
+      const wake = wakeSleep;
+      wakeSleep = null;
+      wake();
+    }
+  };
+
+  const unsubscribeForeground = subscribeAppForeground(() => {
+    if (stopped) return;
+    lastFrameAt = Date.now(); // 重建在即，别让看门狗紧接着再掐一次
+    dropConnection();
+  });
+
+  const stallTimer = setInterval(() => {
+    if (stopped || !keepaliveSeen) return;
+    if (Date.now() - lastFrameAt < INBOX_STALL_MS) return;
+    lastFrameAt = Date.now();
+    dropConnection();
+  }, INBOX_STALL_CHECK_MS);
 
   (async () => {
     while (!stopped) {
+      const ac = new AbortController();
+      attemptAbort = ac;
+      lastFrameAt = Date.now();
       try {
-        await streamInboxOnce(runtimeBaseUrl, onEvent, controller.signal);
-      } catch (err) {
-        if (stopped || err?.name === "AbortError") break;
-        // 静默：core 未起 / 网络抖动 → 等会儿重连
+        await streamInboxOnce(
+          runtimeBaseUrl,
+          (event) => {
+            lastFrameAt = Date.now();
+            // keepalive 只用于保活/探活，不是业务事件，不往上投递。
+            if (event && event.type === "keepalive") {
+              keepaliveSeen = true;
+              return;
+            }
+            onEvent(event);
+          },
+          ac.signal,
+        );
+      } catch (_err) {
+        // 静默：core 未起 / 网络抖动 / 主动掐断（AbortError）→ 一律等会儿重连
       }
+      if (attemptAbort === ac) attemptAbort = null;
       if (stopped) break;
-      await new Promise((r) => setTimeout(r, INBOX_RECONNECT_DELAY_MS));
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          wakeSleep = null;
+          resolve();
+        }, INBOX_RECONNECT_DELAY_MS);
+        wakeSleep = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
     }
   })();
 
   return () => {
     stopped = true;
-    try {
-      controller.abort();
-    } catch (_e) {
-      /* ignore */
-    }
+    clearInterval(stallTimer);
+    unsubscribeForeground();
+    dropConnection();
   };
 }

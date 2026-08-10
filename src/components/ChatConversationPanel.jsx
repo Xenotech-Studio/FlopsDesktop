@@ -44,6 +44,7 @@ import {
   getConversationContextCompressMessagePercent,
 } from "../utils/formatUsage.js";
 import { withTimeout, streamChatMessage, streamChatV2SubscribeLoop } from "../lib/streamChat.js";
+import { subscribeAppForeground, getForegroundEpoch } from "../lib/appForeground.js";
 import { createAssistantChatStreamSession } from "../lib/createAssistantChatStreamSession.js";
 import { globalVoiceAudio } from "../utils/globalVoiceAudio.js";
 import { markRegenerateConfirm, markChatSend, reportEotUiReady, markEotStage, markEotGetConv, markStopClick, markStopStage, reportStopReady } from "../lib/regenerateTimer.js";
@@ -783,6 +784,13 @@ function ChatConversationPanel({
    * （切走 tab 触发 abort）不记，故切回 tab 仍能重订续看。
    */
   const resumeCompletedRunIdRef = useRef(null);
+  /**
+   * 恢复流「断在」哪个 run 上（重连耗尽 / 网络断，而非跑完）。与上面的 completed 严格区分：断流时
+   * 服务端那个 run 多半还活着，若也记成 completed 就等于永久封死对它的再订阅——inbox 后来推来同一个
+   * run 会被幂等闸吞掉，面板从此再接不回去（用户视角＝「退到后台再回来，这个对话彻底不动了」）。
+   * 记在这里，交给回到前台的重对齐（resyncAfterForeground）拿服务端真相决定要不要续。
+   */
+  const resumeFailedRunIdRef = useRef(null);
   /** 挂起恢复：确认/回答 POST 成功后轮询拉新 active run 的函数引用（晚于此处定义，先占位避免 TDZ/依赖环） */
   const pollResumeRunRef = useRef(null);
   /**
@@ -837,6 +845,9 @@ function ChatConversationPanel({
    *  此刻 task_event 可能还没落库，按 last user 截会误删已完成的 run1）。开机/刷新续同一轮仍需截断。 */
   const inboxReloadRef = useRef(false);
   const [messageWindowMeta, setMessageWindowMeta] = useState(null);
+  /** 供回调里读最新窗口元信息（回前台重对齐用 total 做脏检查，不想为此把它列进依赖反复重建） */
+  const messageWindowMetaRef = useRef(messageWindowMeta);
+  messageWindowMetaRef.current = messageWindowMeta;
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   /** 当前选中的思考强度（与 web Chat.jsx 一致）：null 视作默认（server 自动决策）。
    *  切模型后由下面的 effect 自动复位到该模型「最贴近 auto」的默认档。 */
@@ -4565,8 +4576,9 @@ function ChatConversationPanel({
     decisionResumePendingRef.current = false;
     resumedAwaitingRunIdRef.current = null;
     pendingAskAnswerOverlayRef.current = null;
-    // 换会话：上一会话已完成 run 的幂等记录失效（run id 跨会话不复用，但清掉避免悬挂引用）。
+    // 换会话：上一会话已完成 / 断流 run 的记录失效（run id 跨会话不复用，但清掉避免悬挂引用）。
     resumeCompletedRunIdRef.current = null;
+    resumeFailedRunIdRef.current = null;
     setRawServerMessages([]);
     setUsageStats(null);
     setUsageRuns([]);
@@ -4805,6 +4817,8 @@ function ChatConversationPanel({
     const isInboxResume = inboxResumeRunIdRef.current === v2ResumeRunId;
 
     let cancelled = false;
+    /** 本轮是「断流」而非「跑完」（重连耗尽 / 网络断）：决定 finally 记 failed 还是 completed */
+    let streamFailed = false;
     const ac = new AbortController();
     currentStreamAbortRef.current = ac;
 
@@ -4902,13 +4916,20 @@ function ChatConversationPanel({
         // 恢复流失败(超时/重连耗尽/run 已结束)不是用户需要看到的事件，对齐 web：仅记日志，
         // 不弹错误气泡；finally 会从 server 重新 hydrate canonical 会话，UI 自然回到静态正确态。
         if (!cancelled && e?.name !== "AbortError") {
+          streamFailed = true;
           console.error("恢复 chat_v2 流结束/失败（已静默兜底）:", e);
         }
       } finally {
         v2ResumeInFlightRef.current = false;
         if (!cancelled) {
-          // 本 run 已自然跑完（非 abort，cancelled=false）→ 记为已完成，封死对它的再次订阅（幂等闸，见上方守卫）。
-          resumeCompletedRunIdRef.current = v2ResumeRunId;
+          if (streamFailed) {
+            // 断流 ≠ 跑完：服务端那个 run 多半还在跑，记成 completed 会永久封死再订阅（见
+            // resumeFailedRunIdRef 注释）。只记「断在这儿了」，等回前台重对齐拿服务端真相定夺。
+            resumeFailedRunIdRef.current = v2ResumeRunId;
+          } else {
+            // 本 run 已自然跑完（非 abort，cancelled=false）→ 记为已完成，封死对它的再次订阅（幂等闸，见上方守卫）。
+            resumeCompletedRunIdRef.current = v2ResumeRunId;
+          }
           // 本 run 的 inbox 续起标志用完即清（仅清本 run，避免误伤后续别 run）。abort 不清——切回 tab 重订阅时
           // 仍需 isInboxResume 重新生效；本 run 已 done 不会再被订阅，故只在自然结束清。
           if (inboxResumeRunIdRef.current === v2ResumeRunId) inboxResumeRunIdRef.current = null;
@@ -5012,6 +5033,92 @@ function ChatConversationPanel({
     [hydrateFromServerConversation],
   );
   adoptResumeRunRef.current = adoptResumeRun;
+
+  /**
+   * 回到前台 / 系统唤醒后的会话重对齐。
+   *
+   * 后台期间两条长连都可能死成「半开」：不报错、不 EOF，于是对话 SSE 卡着、inbox 也推不进来，
+   * 页面就停在离开时的那一刻——服务端跑完的回复看不到，别端发的新消息也进不来（用户视角＝
+   * 「必须退回首页再进来才恢复」，因为那条路才会重跑 boot 拉一次 canonical）。这里把那次 canonical
+   * 拉取变成回前台时自动发生的事。
+   *
+   * 顺序上先只取 meta（messagesLimit:1，便宜）问服务端要真相：本地那份 active run 镜像是离开前的
+   * 旧值，断连期间 run 可能已经跑完、也可能换了新的，不能拿它当判据。
+   *  - 服务端仍有活的 run → 清掉断连时留下的陈旧镜像/断流记录，走共享 adopt 路径重新 subscribe。
+   *  - 没有活的 run → 只补 canonical（后台期间落库的回复、别端发的消息）。
+   */
+  const resyncAfterForeground = useCallback(async () => {
+    if (!panelId || !coreApi || typeof coreApi.getConversation !== "function") return;
+    if (conversationDeleted) return;
+    // 首屏还没拉完 / 正在发或正在订阅 → 流是活的，别插一脚（boot 与 resume effect 自会收口）。
+    if (!loadedRef.current || bootLoadingRef.current) return;
+    if (loadingRef.current || v2ResumeInFlightRef.current) return;
+
+    let conv = null;
+    try {
+      const res = await coreApi.getConversation(panelId, { messagesLimit: 1, markRead: false });
+      if (res && res.notFound === true) return;
+      conv = res?.conversation || null;
+    } catch (_e) {
+      return; // 网络还没缓过来：下一次前台/唤醒信号再试，不打扰用户
+    }
+    if (!conv) return;
+    const arid = conv.active_chat_v2_run_id;
+    const runId = typeof arid === "string" && arid.trim() ? arid.trim() : "";
+
+    // 已 parked 在「等用户」态的 run：服务端照旧把它报成 running，但重订它只会再挂起一次（死循环），
+    // 与 inbox / boot 的同款退避保持一致。
+    if (runId && runId === resumedAwaitingRunIdRef.current) return;
+
+    if (runId) {
+      // 断连时留下的陈旧值会让 adopt 的幂等闸误判「已经在跟这个 run 了」而直接 no-op，先清掉。
+      // 注意只清 failed，不动 completed：真正跑完的 run 依旧不许重订（否则每次回前台都瞬时重放一遍）。
+      if (resumeFailedRunIdRef.current === runId) resumeFailedRunIdRef.current = null;
+      if (serverActiveChatV2RunIdRef.current === runId) serverActiveChatV2RunIdRef.current = null;
+      await adoptResumeRunRef.current?.(runId, "foreground");
+      return;
+    }
+
+    // 服务端没有活 run：镜像归零（否则 inbox 守卫会拿这个陈旧值继续吞掉后续续起信号）。
+    serverActiveChatV2RunIdRef.current = null;
+    resumeFailedRunIdRef.current = null;
+
+    // 脏检查：刚那次 meta GET 已经带回服务端消息总数，与本地窗口一致就说明离开期间什么都没发生，
+    // 不必再拉一次整窗（否则用户每次切回应用都要重解密 60 条 + 整表重渲染，白付代价）。
+    const serverTotal = conv?.messages_window?.total;
+    const localTotal = messageWindowMetaRef.current?.total;
+    if (
+      typeof serverTotal === "number" &&
+      typeof localTotal === "number" &&
+      serverTotal === localTotal
+    ) {
+      return;
+    }
+
+    try {
+      // 没有在跑的 run，就不该按 run 边界截断——直接用 canonical 覆盖即可。
+      await hydrateFromServerConversation({ truncateForActiveV2: false, markRead: false });
+    } catch (_e) {
+      /* 静默：下次前台信号再补 */
+    }
+  }, [panelId, coreApi, conversationDeleted, hydrateFromServerConversation]);
+
+  /**
+   * 订阅前台信号。只有激活面板实时跟进（避免几十个后台 tab 回前台时齐发请求）；后台 tab 靠
+   * foreground epoch 补账——切回来时若发现期间发生过前台事件，就地补一次对齐。
+   */
+  const syncedForegroundEpochRef = useRef(getForegroundEpoch());
+  useEffect(() => {
+    if (!isActive || !panelId) return undefined;
+    if (syncedForegroundEpochRef.current !== getForegroundEpoch()) {
+      syncedForegroundEpochRef.current = getForegroundEpoch();
+      void resyncAfterForeground();
+    }
+    return subscribeAppForeground(({ epoch }) => {
+      syncedForegroundEpochRef.current = epoch;
+      void resyncAfterForeground();
+    });
+  }, [isActive, panelId, resyncAfterForeground]);
 
   // subscribe_only 订阅回放（绕过 inbox 的时序/抑制门，对齐 web pollResumeRunAfterDecision）。
   // 一旦本会话切走 / 已在恢复流 / 拉到新 run 即停。

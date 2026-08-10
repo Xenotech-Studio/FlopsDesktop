@@ -301,6 +301,16 @@ contextBridge.exposeInMainWorld("flopsCore", {
     ipcRenderer.on("app:window-maximized-state", handler);
     return () => ipcRenderer.removeListener("app:window-maximized-state", handler);
   },
+  /**
+   * 系统休眠唤醒 / 锁屏解锁（主进程 powerMonitor 转发）。此刻各条长连可能已是半开死连接，
+   * renderer 据此重建（见 src/lib/appForeground.js）——合盖唤醒时窗口常没失焦过，
+   * focus/visibilitychange 都不会触发，只有这条信号靠得住。
+   */
+  onSystemResume: (cb) => {
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("app:system-resume", handler);
+    return () => ipcRenderer.removeListener("app:system-resume", handler);
+  },
   /** 主窗口打开后切换到指定主标签 / 设置子分区（由主进程发送） */
   onMainNavigate: (cb) => {
     const fn = (payload) => cb(payload);

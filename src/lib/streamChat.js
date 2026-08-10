@@ -17,6 +17,42 @@ const CHAT_V2_RECONNECT_MAX = 20;
 const CHAT_V2_RECONNECT_DELAY_MS = 500;
 
 /**
+ * 读空闲多久判定这条流已经死了。
+ *
+ * app 退到后台 / 机器休眠时，Core→server 的 TCP 被系统单方面回收，而 renderer→Core 的 loopback
+ * 段仍开着：reader.read() 从此既不返回数据也不抛错也不 EOF，整条流永远挂着——UI 停在「正在回复」
+ * 转圈，回到前台也不会自己好。没有任何 socket 事件能发现这种半开连接，只能靠「多久没动静」。
+ *
+ * 误判的代价很小：subscribe_only 重连是按 replay_from 游标续的（server reload 走的就是这条路），
+ * 顶多多一次往返，不丢帧、不重复。故取一个宽松但远小于 Core 那侧 900s socket 超时的值。
+ */
+const CHAT_V2_IDLE_TIMEOUT_MS = 180000;
+
+/** reader.read() 加读空闲超时；超时抛出 name="SseIdleTimeout" 的错误，由调用方转重连。 */
+async function readWithIdleTimeout(reader, idleMs) {
+  if (!isFinite(idleMs) || idleMs <= 0) return reader.read();
+  const readPromise = reader.read();
+  /* race 落到超时那侧时这个 read 仍挂着（随后多半被 cancel/abort 掉）；先挂一个空 catch，
+     免得它日后 reject 时因为「没人接」冒成 unhandledrejection。 */
+  readPromise.catch(() => {});
+  let timerId;
+  try {
+    return await Promise.race([
+      readPromise,
+      new Promise((_, reject) => {
+        timerId = setTimeout(() => {
+          const err = new Error("SSE 读空闲超时");
+          err.name = "SseIdleTimeout";
+          reject(err);
+        }, idleMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timerId);
+  }
+}
+
+/**
  * 流式请求本地 Core `POST /core/chat/stream`（SSE），由 Core 代理到服务器 `chat_v2`。
  * payload 可为：发消息、regenerate、或 subscribe_only 恢复（与 FlopsWeb 一致）。
  * 旧 Core 仅暴露 `/v1/chat/stream` 时自动回退。
@@ -85,11 +121,24 @@ export async function streamChatMessage(runtimeBaseUrl, payload, onEvent, signal
   while (true) {
     let readResult;
     try {
-      readResult = await reader.read();
+      readResult = await readWithIdleTimeout(reader, CHAT_V2_IDLE_TIMEOUT_MS);
     } catch (err) {
       /* server reload / 网络断开：reader.read() 抛错。AbortError 让上层处理；其他错误静默退出，
          由上层 streamChatV2SubscribeLoop 检测 completed=false 走 reconnect 分支。 */
       if (err?.name === "AbortError") throw err;
+      if (err?.name === "SseIdleTimeout") {
+        /* 半开死连接（后台/休眠期间上游 TCP 被回收，这边永远读不到东西也等不到 EOF）。
+           不 fabricate v2_reload_pending —— 那是 server 热更新的文案，这里并没有热更新。
+           静默收线交给上层按 replay_from 重订，用户至多看到一次几乎无感的续接。 */
+        // eslint-disable-next-line no-console
+        console.warn("[chat_v2 desktop] stream idle too long, treating as dead; will reconnect");
+        try {
+          reader.cancel();
+        } catch (_e) {
+          /* ignore */
+        }
+        break;
+      }
       // eslint-disable-next-line no-console
       console.warn("[chat_v2 desktop] reader interrupted, will reconnect:", err?.message || err);
       /* 兜底：server 在 SIGKILL 之前来不及把 v2_reload_pending chunk 送出时，client 收不到该事件。

@@ -9,6 +9,7 @@ const {
   shell,
   nativeTheme,
   globalShortcut,
+  powerMonitor,
 } = require("electron");
 const { spawnSync } = require("child_process");
 const fs = require("fs");
@@ -1089,6 +1090,26 @@ function setupAutoUpdater() {
   });
 }
 
+/**
+ * 系统休眠唤醒 / 锁屏解锁 → 广播给所有 renderer。
+ *
+ * 睡眠期间 TCP 被系统单方面回收，醒来后 renderer 手里的长连（inbox SSE、对话 SSE）常是「半开」
+ * 死连接：不报错、不 EOF、也再没数据。而合盖唤醒时窗口往往全程保持聚焦，renderer 侧的
+ * focus/visibilitychange 一个都不会触发——只有主进程知道刚才睡过。收方见 src/lib/appForeground.js。
+ */
+function setupSystemResumeBroadcast() {
+  const broadcast = (reason) => {
+    BrowserWindow.getAllWindows().forEach((win) => {
+      if (!win || win.isDestroyed()) return;
+      try {
+        win.webContents.send("app:system-resume", { reason });
+      } catch (_e) {}
+    });
+  };
+  powerMonitor.on("resume", () => broadcast("system-resume"));
+  powerMonitor.on("unlock-screen", () => broadcast("unlock-screen"));
+}
+
 app.whenReady().then(async () => {
   cleanupOldPathInstancesBestEffort();
   // 内建浏览器反向通道：须在 spawn python_core 之前起好（await 确保 env 已写入），
@@ -1180,6 +1201,7 @@ app.whenReady().then(async () => {
   floatBall.registerIpcHandlers(ipcMain);
   browserView.registerIpcHandlers(ipcMain);
   setupMainMenu();
+  setupSystemResumeBroadcast();
   createWindow();
   floatBall.showIfEnabled();
   setupAutoUpdater();
