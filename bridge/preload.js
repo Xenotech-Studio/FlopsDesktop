@@ -68,9 +68,14 @@ contextBridge.exposeInMainWorld("flopsCore", {
       ipcRenderer.invoke("browser:command", { command: "conversation.attachUI", args: {}, conversationId }),
     detachUI: (conversationId) =>
       ipcRenderer.invoke("browser:command", { command: "conversation.detachUI", args: {}, conversationId }),
-    /** 客观归属：注入本机 executor id，供窗口资源标注 executorId + 跨机检测。 */
-    identify: (executorId) =>
-      ipcRenderer.invoke("browser:command", { command: "env.identify", args: { executorId } }),
+    /** 客观归属：注入本机 executor id，供窗口资源标注 executorId + 跨机检测。
+     *  同时注入服务端同步凭据（主进程自身没有用户 token）：窗口注册表的元数据据此镜像到服务器，
+     *  实现跨设备可见与重启后恢复。凭据变化（登录/刷新 token）时重新调用即可。 */
+    identify: (executorId, serverBaseUrl, accessToken) =>
+      ipcRenderer.invoke("browser:command", {
+        command: "env.identify",
+        args: { executorId, serverBaseUrl, accessToken },
+      }),
     /** 双向查：对话→窗口。 */
     windowsForConversation: (conversationId) =>
       ipcRenderer.invoke("browser:command", { command: "windows.forConversation", args: {}, conversationId }),

@@ -281,6 +281,112 @@ function broadcastActivity(gkey, payload) {
   } catch (_e) {}
 }
 
+// ── 服务端同步（跨设备可见 + 重启可恢复）──────────────────────────────────────
+// 注册表本身是**本机主进程内存**，这里把它的元数据（窗口归属/URL/标题）镜像到服务器，解决两件事：
+//   1. 跨设备可见：另一台设备打开同一对话，能看到这个对话在别的执行端上开过哪些窗口；
+//   2. 重启可恢复：主进程退出后，窗口列表还在，UI 可据此**惰性**重建（点了才真开，见 §恢复）。
+// 同步的是元数据，**不含 cookie/登录态**——那些留在本机 persist:flopsbrowser:{convId} 分区里。
+//
+// 凭据来自渲染层的 env.identify（与 executorId 同一注入点）：主进程本身没有用户 token。
+let serverSync = { baseUrl: "", token: "" };
+const syncDirty = new Set(); // 待上报的 windowId
+const syncRemoved = new Set(); // 待删除的 windowId
+let syncTimer = null;
+
+const SYNC_DEBOUNCE_MS = 800; // 导航一次会连打 did-start/stop-loading/title-updated 等多枪，必须合并
+
+function syncEnabled() {
+  return !!(serverSync.baseUrl && serverSync.token && selfExecutorId);
+}
+
+/** 全局/全屏浏览器组（__global__）不属于任何对话，不进服务端对话索引。 */
+function syncableWindow(win) {
+  return !!win && win.ownerConversationId && win.ownerConversationId !== GLOBAL_GROUP;
+}
+
+/** 主进程窗口 → 上报记录。window_id 用 {executorId}:{win-N} 命名空间化：
+ *  本机序号是 per-process 的，两台机器都会产出 win-1，不加前缀会在服务端互相覆盖。 */
+function windowRecord(win) {
+  return {
+    window_id: `${selfExecutorId}:${win.id}`,
+    executor_id: selfExecutorId,
+    owner_conversation_id: win.ownerConversationId,
+    shared_with: Array.from(win.sharedWith || []),
+    url: win.url || "",
+    title: win.title || "",
+    passive: !!win.passive,
+    created_at: win.createdAt || 0,
+    updated_at: nowMs(),
+  };
+}
+
+function scheduleSync() {
+  if (!syncEnabled()) return;
+  if (syncTimer) return;
+  syncTimer = setTimeout(() => {
+    syncTimer = null;
+    void flushSync();
+  }, SYNC_DEBOUNCE_MS);
+}
+
+function markWindowDirty(wid) {
+  const win = getWindow(wid);
+  if (!syncableWindow(win)) return;
+  syncDirty.add(wid);
+  syncRemoved.delete(wid);
+  scheduleSync();
+}
+
+function markWindowRemoved(wid, ownerConvId) {
+  if (!ownerConvId || ownerConvId === GLOBAL_GROUP) return;
+  syncDirty.delete(wid);
+  syncRemoved.add(wid);
+  scheduleSync();
+}
+
+async function postSync(payload) {
+  if (!syncEnabled()) return null;
+  const base = String(serverSync.baseUrl).replace(/\/+$/, "");
+  try {
+    const res = await fetch(`${base}/api/cobrowser/windows/sync`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${serverSync.token}` },
+      body: JSON.stringify({ executor_id: selfExecutorId, ...payload }),
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch (_e) {
+    // 网络抖动/离线：本轮丢弃即可。下一次窗口变化会重新上报，启动期的全量对账也会兜底。
+    return null;
+  }
+}
+
+async function flushSync() {
+  if (!syncEnabled()) return;
+  const upsert = [];
+  for (const wid of syncDirty) {
+    const win = getWindow(wid);
+    if (syncableWindow(win)) upsert.push(windowRecord(win));
+  }
+  const removed = Array.from(syncRemoved).map((wid) => `${selfExecutorId}:${wid}`);
+  syncDirty.clear();
+  syncRemoved.clear();
+  if (!upsert.length && !removed.length) return;
+  await postSync({ upsert, removed });
+}
+
+/** 全量对账：把本机当前存活的窗口整体上报，服务端清掉本执行端名下多余的记录。只影响本执行端。
+ *
+ *  **刻意不在启动时调用**：新进程的 windows 是空的，启动即对账会把上一次会话留下的记录全删光——
+ *  而那些记录正是「重启可恢复」要读的东西。悬挂记录改由 30 天 TTL + 显式关闭 + 影子标签本身
+ *  （点开即重建，本就无害）兜底。此函数保留给显式修复场景。 */
+async function reconcileSync() {
+  if (!syncEnabled()) return;
+  const upsert = [];
+  for (const [, win] of windows) if (syncableWindow(win)) upsert.push(windowRecord(win));
+  await postSync({ upsert, full_reconcile: true });
+}
+
 // ── 窗口生命周期（资源注册表）─────────────────────────────────────────────────
 function createWindow({ ownerConvId, url, passive }) {
   const mainWin = getMainWindow();
@@ -345,6 +451,7 @@ function createWindow({ ownerConvId, url, passive }) {
       win.title = wc.getTitle() || "";
     } catch (_e) {}
     broadcastWindowConvs(id);
+    markWindowDirty(id); // 防抖合并后上报（一次导航会连打多个事件）
   };
   wc.on("page-title-updated", onNav);
   wc.on("did-navigate", onNav);
@@ -364,6 +471,7 @@ function createWindow({ ownerConvId, url, passive }) {
   try {
     wc.loadURL(normalizeUrl(target));
   } catch (_e) {}
+  markWindowDirty(id); // 先登记；url/title 由随后的 onNav 补齐
   return win;
 }
 
@@ -378,6 +486,7 @@ function attachWindowToConv(cid, wid, { active = false } = {}) {
   if (active || !conv.activeWindowId) conv.activeWindowId = wid;
   touchConv(gkey);
   applyBounds();
+  markWindowDirty(wid); // sharedWith 变了：服务端的对话索引要跟着长出这条引用
   return true;
 }
 
@@ -395,16 +504,26 @@ function detachWindowFromConv(cid, wid) {
   }
   if (win) win.sharedWith.delete(gkey);
   if (!convsReferencingWindow(wid).length) {
-    destroyWindow(wid);
+    // 显式关闭（tab.close / unshare 掉最后一个引用）→ 服务端记录一并删除，不留影子标签。
+    destroyWindow(wid, { forget: true });
   } else {
     applyBounds();
+    markWindowDirty(wid); // unshare：服务端要把这条引用从该对话索引里摘掉
   }
   return true;
 }
 
-function destroyWindow(wid) {
+/** 销毁窗口的 WebContentsView。
+ *
+ *  `forget` 决定**服务端记录**的去留，这是「重启可恢复」的关键分水岭：
+ *   - forget=true（用户显式关闭标签 / unshare 掉最后一个引用）→ 连服务端记录一起删；
+ *   - forget=false（应用退出、idle-GC 回收、面板卸载）→ 只回收本机原生资源，**服务端记录保留**。
+ *  默认 false：应用退出走的是 destroyAll → 若默认删记录，退出即清空，"重启可恢复"就是空话。 */
+function destroyWindow(wid, { forget = false } = {}) {
   const win = getWindow(wid);
   if (!win) return false;
+  // 先取 owner——下面 windows.delete 之后就查不到了。
+  if (forget) markWindowRemoved(wid, win.ownerConversationId);
   try {
     if (win.debuggerAttached) win.view.webContents.debugger.detach();
   } catch (_e) {}
@@ -1141,11 +1260,21 @@ async function runCommand(command, a, gkey, ctx) {
 
     // 客观归属：注入本机 executor id
     case "env.identify": {
+      const hadCreds = syncEnabled();
       if (a.executorId != null && String(a.executorId).trim()) {
         selfExecutorId = String(a.executorId).trim();
         for (const [, w] of windows) if (!w.executorId) w.executorId = selfExecutorId;
       }
-      return { ok: true, executorId: selfExecutorId };
+      // 服务端同步凭据随身份一起注入（主进程自身没有用户 token）。渲染层在登录/换 token 时重注入。
+      if (a.serverBaseUrl != null) serverSync.baseUrl = String(a.serverBaseUrl || "").trim();
+      if (a.accessToken != null) serverSync.token = String(a.accessToken || "").trim();
+      // 首次拿到完整凭据 → 把已存在的窗口补报一次（凭据到位前创建的窗口没能上报）。
+      // 注意这里**不能**做全量对账：见 reconcileSync 注释。
+      if (!hadCreds && syncEnabled()) {
+        for (const [wid, w] of windows) if (syncableWindow(w)) syncDirty.add(wid);
+        scheduleSync();
+      }
+      return { ok: true, executorId: selfExecutorId, sync: syncEnabled() };
     }
 
     // 会话结束/切换：释放整个对话视图态

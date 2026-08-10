@@ -157,8 +157,98 @@ convs: Map<convId, {
 - **登录态隔离影响**：不同对话的 cookie/localStorage 互相隔离（对话 A 登录不带到 B），换来隐私/串号隔离；代价是同一站点在不同对话各自登录一次。共享窗口沿用 owner 分区（同一 `WebContentsView` 只有一个分区）。
 - **清理**：对话永久删除时 `session.fromPartition(...).clearStorageData()` 清盘；普通关闭/切走保留分区登录态供切回复用。
 
-## 十三、遗留 / 后续项
+## 十三、跨机判定：以「对话绑定的执行端」为准（已实现）
+
+早期判据是「本机是不是 browser executor」，有一个致命漏判：**两台桌面端都上报 `executor.browser`
+时，双方都自认同机**，各自驱动各自本机的 `WebContentsView`，谁也看不到对方的窗口，且连降级提示
+都不出（agent 明明在另一台上操作）。
+
+现判据改为**该对话的浏览器会落到哪台执行端**，镜像后端 `local_*` 路由优先级
+（`backend/tools/executor_routing.py::_bound_executor_id_from_conversation` + `server.py` 的
+`active_device_id` 解析）：
+
+```
+显式绑定（session_default_device_id / session_default_executor_id / active_device_id …）
+  > 唯一在线执行端 > 唯一注册执行端 > 不明确
+```
+
+- 目标 == 本机 → 同机后门（原生 `WebContentsView`，零传输）。
+- 目标 != 本机且目标具备 `executor.browser` → **跨机中继**（第十节的轮询-RPC）。
+- 目标离线 → 徽标转警示色并停止轮询，不空转。
+- **不明确**（多台在线且本对话未绑定）→ 不猜：本机有浏览器能力就留在同机（用户仍可手动浏览），
+  否则才指向唯一的在线浏览器执行端。与 agent 侧「多台在线必须先 `select_default_executor`」一致。
+
+绑定值由前端从会话 meta 读取（`ChatConversationPanel.readConvDefaultDeviceId` → `CobrowserPane`
+的 `boundDeviceId` prop），服务端 GET 会话时已镜像下发，无需新增接口。
+
+## 十四、窗口状态的服务端持久化（已实现）
+
+注册表原先是各台主进程的纯内存，后果是跨设备互不可见、重启即失忆。现增加一层**元数据镜像**。
+
+### 存储（Redis，`backend/tools/cobrowser_store.py`）
+
+权威副本在 `win` 键，`conv`/`exec` 是纯索引（Set），避免同一记录在多个对话下重复落地：
+
+- `cobrowser:win:{uid}:{wid}` → JSON 窗口记录（权威）
+- `cobrowser:conv:{uid}:{cid}` → Set[window_id]（对话 → 窗口）
+- `cobrowser:exec:{uid}:{eid}` → Set[window_id]（执行端 → 窗口，供显式对账）
+
+`window_id` 由执行端命名空间化为 `{executorId}:{win-N}`——主进程内序号是 per-process 的，
+两台机器都会产出 `win-1`，不加前缀会在服务端互相覆盖。记录 30 天 TTL，每次写入刷新。
+
+> 注意：`redis_client_user` 是 `decode_responses=False`，`smembers` 返回 `set[bytes]`。
+> 存储层的 `_s()` 必须解码 bytes，否则 `str(b"win-1")` 得到 `"b'win-1'"`，索引全部对不上。
+
+### 通路
+
+- **上行**：主进程 `browserView.js` 的 serverSync —— 窗口创建/导航/share/unshare/显式关闭时打标，
+  **800ms 防抖合并**（一次导航会连打 `did-start/stop-loading`、`page-title-updated` 等多枪）后
+  `POST /api/cobrowser/windows/sync`。凭据（server base + token）随 `env.identify` 由渲染层注入——
+  主进程自身没有用户 token，与 `executorId` 同一注入点。
+- **下行**：`GET /api/cobrowser/windows?conversation_id=` （对话 → 窗口）、
+  `GET /api/cobrowser/windows/{window_id}`（窗口 → 对话，反查）。
+
+### 「看得到」≠「驱动得了」
+
+`WebContentsView` 物理上只能在它自己的 executor 机器上存在。因此 UI 把两类东西分开呈现：
+
+| 呈现 | 含义 | 可操作性 |
+|---|---|---|
+| 实时标签 | IPC/中继拿到的真活窗口 | 完全可驱动 |
+| 影子标签 · 未恢复（虚线 + ↻） | 服务端有记录、属于本对话绑定的执行端，但那台机器重启后没了 | 点击**惰性重建**（就地重开该 URL） |
+| 影子标签 · 远端（虚线 + ⃠） | 记录属于另一台执行端 | **只可见**，点击不动作，tooltip 说明须切换本对话默认执行端 |
+
+**惰性而非自动恢复**是刻意的：启动即自动重开 N 个页面会静默发起一堆网络请求、触发登录/弹窗/
+自动播放，不该是默认行为。
+
+### 生命周期：什么时候删记录
+
+这是本期最容易写错的一处，`destroyWindow(wid, {forget})` 显式区分：
+
+- `forget=true`（**显式关闭**：`tab.close`、`window.unshare` 掉最后一个引用）→ 连服务端记录一起删。
+- `forget=false`（**隐式回收**：应用退出 `destroyAll`、idle-TTL GC、面板卸载 `releaseConversation`）
+  → 只回收本机原生资源，**服务端记录保留**。默认即 false——应用退出走的正是 `destroyAll`，
+  若默认删记录，退出即清空，"重启可恢复"就是空话。
+- 对话永久删除 → `server.py::delete_conversation` 调 `clear_conversation`：只属于该对话的窗口整条
+  删除，被其它对话共享的只摘引用并把 owner 顺位移交。
+
+另注：`replace_executor_windows`（全量对账）**刻意不在启动时调用**——新进程 `windows` 是空的，
+启动即对账会把上一次会话的记录全删光，而那正是恢复要读的数据。悬挂记录由 TTL + 显式关闭 +
+影子标签本身（点开即重建，本就无害）兜底。
+
+### 与 per-conversation 分区的关系（别误解）
+
+同步的是**元数据**（归属/URL/标题），**不含 cookie/登录态**——后者在执行端本机磁盘的
+`persist:flopsbrowser:{convId}` 分区里。因此：
+
+- 同机重启恢复窗口 → 分区还在 → **登录态保留**；
+- 换一台设备看到同一条记录、在那台机器上打开 → 那是**另一份分区**，需要重新登录。
+
+跨设备"看到"的是"这个对话开过什么"，不是"把登录好的会话搬过去"。
+
+## 十五、遗留 / 后续项
 
 1. 跨机中继升级为 CDP screencast 推流 + WS 长连（更高帧率/更低带宽），替代当前轮询-RPC。
 2. 服务器 run 生命周期内注入 `conversation.reapIfOrphan` 触发点（当前用 3min 短 TTL 达到同等回收，未触碰 golden run 路径）。
-3. 跨机检测消费对话显式绑定设备（`select_default_executor`），消除"本机也是浏览器执行端但绑到远端"的漏判。
+3. 窗口列表下行目前是 15s 轮询（`CobrowserPane`），另一端开窗口最多 15s 后可见；可后续走既有推送通道即时化。
+4. 影子标签的惰性重建只还原 URL，不还原滚动位置/表单态/历史栈（`WebContentsView` 无法跨进程迁移）。

@@ -6938,6 +6938,24 @@ html[data-theme="dark"] .composer-attach-menu {
   pointer-events: none;
 }
 
+/* 目标执行端离线：中继无对端，徽标转警示色（画面停在最后一帧或空白） */
+.cobrowser-remote-badge.is-offline {
+  background: rgba(180, 83, 9, 0.9);
+}
+
+/* 影子标签：服务端有记录、当前没有活窗口。虚线边框 = 「不是活的」 */
+.browser-tab--ghost {
+  opacity: 0.62;
+  border-style: dashed;
+}
+.browser-tab--ghost:hover {
+  opacity: 0.85;
+}
+/* 在别的执行端上：只可见不可驱动，光标明示 */
+.browser-tab--ghost.browser-tab--remote {
+  cursor: not-allowed;
+}
+
 /* 跨机降级（旧）：浏览器资源在别的执行端，本机直连不到 → 灰化 + 说明（当前改用中继 canvas，保留样式兜底） */
 .cobrowser-cross-machine {
   flex: 1;
