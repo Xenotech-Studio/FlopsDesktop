@@ -3249,17 +3249,16 @@ function ChatConversationPanel({
     [panelId],
   );
 
-  /** Phase 3 资源释放：会话面板卸载（关闭/移出打开列表）时销毁本会话浏览器标签组，回收原生 WebContentsView。
-   *  destroyGroup 对没开过浏览器的会话是无害 no-op；仅在真正卸载时清（模式切换不卸载本组件，不误清）。 */
-  useEffect(() => {
-    const cid = String(panelId || "");
-    return () => {
-      try {
-        const b = typeof window !== "undefined" && window.flopsCore ? window.flopsCore.browser : null;
-        if (b && typeof b.destroyGroup === "function") b.destroyGroup(cid);
-      } catch (_e) {}
-    };
-  }, [panelId]);
+  /* 会话面板卸载时**不再销毁**本对话的浏览器窗口。
+   *
+   * 浏览器窗口是 executor 上的资源，归属**对话**（agent 的工作上下文），不归属这个面板。
+   * 面板只是消费者之一（另有 agent 的 local_browser_* 工具、其它设备的中继查看）。
+   * 旧实现在这里调 destroyGroup —— 人类关掉会话面板，就把 agent 正在用的窗口连页面带登录态
+   * 一起拆了，而 agent 完全不知情（下次调用会被静默补一个空白窗口）。
+   *
+   * 现在的回收路径只有三条：agent/用户显式关闭标签、对话被永久删除（下面那个 effect）、
+   * 主进程 idle-TTL 兜底（browserView.js 的 gcSweep，判据是最后一次真实使用）。
+   * UI 的挂载/卸载只影响引用计数，由 CobrowserPane 的 attachUI/detachUI 负责。 */
 
   /** 会话被删除：销毁其浏览器窗口组 + 清该对话独立分区的持久化存储（登录态）。
    *  普通关闭/切走走 destroyGroup（保留分区登录态，切回可复用）；永久删除才清存储。 */

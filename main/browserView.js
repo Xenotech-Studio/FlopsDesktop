@@ -55,8 +55,41 @@ let selfExecutorId = null;
 //   sharedWith: Set<convId>,    // 主观多对多：额外引用它的对话
 //   url, title, passive, createdAt, lastAgentAt, _shown,
 // }
+// ── tab-object 与 tab-session 两层 ─────────────────────────────────────────────
+// **object**：「在这台 executor 上用浏览器打开某个页面」这件事本身。身份稳定，落服务端，
+//   跨设备可见、跨进程重启存活。url/title 是它的**状态**（会随导航变），不是它的身份。
+// **session**：活着的 WebContentsView 实例。只存在于本进程内存，随进程退出/GC/关闭而消亡。
+//
+// 这个 Map 就是二者的连接点：key = object id（稳定），value = 当前 session。
+//   windows.has(objId) === true   → 该 object 当前有活 session（至多一个）
+//   windows.has(objId) === false  → object 仍存在（服务端有记录），只是没有活 session
+// 因此 **object → session 的引用不需要单独字段、也绝不落服务端**：它就是这个 Map 的成员关系，
+// 由持有资源的那个进程实时回答。落服务端只会立刻变陈旧（进程崩溃时没人去清）。
+// 进程重启 → Map 为空 → 所有 object 的 session 引用自然归零，无需任何清理动作。
 const windows = new Map();
-let windowSeq = 0;
+
+/** object id：一次分配、永不改变，与进程生命周期彻底脱钩。
+ *
+ *  旧实现是 `win-${++windowSeq}` 的**进程内自增**，重启即归零，直接把 session 的 ID 当成了
+ *  object 的 ID，造成两个静默损坏：
+ *   A. 重启后新窗口又叫 win-1，上报时 set 覆盖掉上个进程留下的同名记录 —— 两个无关页面被合并；
+ *   B. 恢复影子标签走 tab.new 拿到新序号 → 新记录，原记录既不删也不复用 —— 同一页面出现重复。 */
+function newWindowObjectId() {
+  return `win-${crypto.randomBytes(8).toString("hex")}`;
+}
+
+/** 判断是不是旧的进程内自增 ID（win-1、win-27…）。这类 ID 不可复用作 object 身份。 */
+function isLegacyWindowId(id) {
+  return /^win-\d+$/.test(String(id || ""));
+}
+
+/** 去掉服务端记录里的执行端前缀，取回本机 object id。UI 传下来的是 `{executorId}:{objId}`。 */
+function normalizeObjectId(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  const i = s.lastIndexOf(":");
+  return i >= 0 ? s.slice(i + 1) : s;
+}
 
 // ── 对话视图态（消费者列，每对话一列）─────────────────────────────────────────
 // convId -> {
@@ -72,8 +105,33 @@ const convs = new Map();
 // idle-TTL GC：回收”孤儿对话”（无 UI 消费者、且空闲超时）——多为 agent 在从未被 UI 打开的对话里
 // 用了浏览器却无人回收的组。有 UI 挂载（uiRefs>0）或当前可见的对话永不被回收。
 // 无 UI 的孤儿组用更短的 TTL（agent 会话结束后很快回收）；有过 UI 但已卸载的用长 TTL 兜底。
-const IDLE_TTL_MS = 30 * 60 * 1000;
-const ORPHAN_TTL_MS = 3 * 60 * 1000;
+// 浏览器窗口是 **executor 上的资源，归属「对话」**（agent 的工作上下文），不归属任何 UI。
+// 消费者（agent 工具 / 本机 UI / 远端中继）只 attach/detach，谁都不拥有它。
+// 生命周期只由三件事决定：
+//   ① 显式关闭（agent 的 local_browser_tabs op=close，或用户点标签 ×）
+//   ② 对话被删除（conversation.clearStorage）
+//   ③ 纯 idle 兜底 —— 就是下面这个 TTL
+//
+// ── idle TTL 的取值依据 ───────────────────────────────────────────────────────
+// 这是个工程判断，没有实测数据，所以把权衡写清楚，并留 env 可调。
+//
+// 被回收的代价（决定下限）：object 记录留在服务端，下次 agent 命中会按原 URL + 原 owner 分区
+//   重新绑定一个 session（见 ensureActiveWindow），**登录态因此保留**。真正丢的是 URL 之外的
+//   页内状态——滚动位置、表单已填内容、SPA 的客户端状态。所以「被回收」现在是**可恢复的降级**，
+//   不再是上一版那种「agent 静默换了个空白工作台」的硬故障，下限可以比过去激进。
+// 不回收的代价（决定上限）：每个窗口是一个 Chromium 渲染进程，几十到上百 MB，全压在用户自己
+//   （或另一台执行端）的机器上。
+// 因此取值只需覆盖「同一件事的自然间隔」：用户问一句、走开吃个饭回来接着问，是 1~2 小时量级；
+// 隔夜再回来本就该算新一轮，丢掉页内状态可以接受。**默认 2 小时**。
+//
+// 需要校准时不必改代码：设环境变量 FLOPS_COBROWSER_IDLE_TTL_MIN（分钟）。
+// 夹在 [5 分钟, 24 小时]：太小会让正常多轮对话频繁丢页内状态，太大等于没有兜底。
+const IDLE_TTL_MS = (() => {
+  const DEFAULT_MIN = 120;
+  const raw = Number(process.env.FLOPS_COBROWSER_IDLE_TTL_MIN);
+  const min = Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_MIN;
+  return Math.max(5, Math.min(24 * 60, min)) * 60 * 1000;
+})();
 let gcTimer = null;
 
 const MUTATING_COMMANDS = new Set([
@@ -160,8 +218,8 @@ function getConv(gkey) {
       bounds: null,
       controlHolder: "idle",
       lastActivity: nowMs(),
+      lastAgentAt: 0, // 最后一次 agent 工具调用；GC 的主判据（见 gcSweep）
       uiRefs: 0,
-      hadUI: false,
     };
     convs.set(key, c);
   }
@@ -304,8 +362,9 @@ function syncableWindow(win) {
   return !!win && win.ownerConversationId && win.ownerConversationId !== GLOBAL_GROUP;
 }
 
-/** 主进程窗口 → 上报记录。window_id 用 {executorId}:{win-N} 命名空间化：
- *  本机序号是 per-process 的，两台机器都会产出 win-1，不加前缀会在服务端互相覆盖。 */
+/** 主进程 session → tab-object 记录。上报的是 **object**（身份 + 归属 + url/title 状态），
+ *  不含任何 session 引用：session 是否活着由持有它的进程实时回答（见 windows Map 注释），
+ *  落库只会立刻陈旧。window_id 仍带 {executorId} 前缀，保持服务端按执行端索引的能力。 */
 function windowRecord(win) {
   return {
     window_id: `${selfExecutorId}:${win.id}`,
@@ -361,6 +420,54 @@ async function postSync(payload) {
   }
 }
 
+/** 下行通路（与 postSync 对称）：读该对话在**本执行端**上的 tab-object 记录。
+ *
+ *  只用于冷路径——「对话当前一个活 session 都没有，但服务端记录说它开过窗口」。带 3s 超时，
+ *  拿不到就退回新建，绝不让 agent 的工具调用挂在网络上。返回按最近更新排序。 */
+// 负缓存：只缓存「查不到记录」和「查询失败」两种结果。查到记录的情况不必缓存——那一定紧跟着
+// 一次恢复，之后对话就有活 session，根本走不回这条冷路径。没有它的话，一个从没开过浏览器的
+// 对话里 agent 每条命令都要白等一次网络往返（离线时是满 3 秒超时），非常显眼。
+const convRecordsMiss = new Map(); // convId -> 记录此次 miss 的时间戳
+const CONV_RECORDS_MISS_TTL_MS = 30 * 1000;
+
+async function fetchConvRecords(convId) {
+  if (!syncEnabled()) return [];
+  const missAt = convRecordsMiss.get(convId) || 0;
+  if (nowMs() - missAt < CONV_RECORDS_MISS_TTL_MS) return [];
+  const base = String(serverSync.baseUrl).replace(/\/+$/, "");
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 3000);
+  try {
+    const res = await fetch(`${base}/api/cobrowser/windows?conversation_id=${encodeURIComponent(convId)}`, {
+      headers: { Authorization: `Bearer ${serverSync.token}` },
+      signal: ac.signal,
+    });
+    if (!res.ok) {
+      convRecordsMiss.set(convId, nowMs());
+      return [];
+    }
+    const data = await res.json();
+    const list = Array.isArray(data && data.windows) ? data.windows : [];
+    const mine = list
+      .filter((w) => w && w.url && String(w.executor_id || "") === String(selfExecutorId || ""))
+      .sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0));
+    if (mine.length) convRecordsMiss.delete(convId);
+    else convRecordsMiss.set(convId, nowMs());
+    return mine;
+  } catch (_e) {
+    // 离线/超时也记 miss：否则每条 agent 命令都要白等满 3 秒。
+    convRecordsMiss.set(convId, nowMs());
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 本执行端新开/恢复出窗口时清掉该对话的 miss 标记：下次真需要恢复时不会被负缓存挡住。 */
+function invalidateConvRecordsMiss(convId) {
+  convRecordsMiss.delete(groupKeyOf(convId));
+}
+
 async function flushSync() {
   if (!syncEnabled()) return;
   const upsert = [];
@@ -388,7 +495,9 @@ async function reconcileSync() {
 }
 
 // ── 窗口生命周期（资源注册表）─────────────────────────────────────────────────
-function createWindow({ ownerConvId, url, passive }) {
+/** 建一个 session。`id` 用于**把新 session 绑回一个已存在的 object**（恢复影子标签）；
+ *  不传则新建 object。直接调用它不做 1:1 检查——请走 ensureSession。 */
+function createWindow({ ownerConvId, url, passive, id: presetId }) {
   const mainWin = getMainWindow();
   if (!mainWin) throw new Error("main window not available");
 
@@ -403,7 +512,7 @@ function createWindow({ ownerConvId, url, passive }) {
     },
   });
 
-  const id = `win-${++windowSeq}`;
+  const id = presetId || newWindowObjectId();
   const win = {
     id,
     view,
@@ -475,6 +584,32 @@ function createWindow({ ownerConvId, url, passive }) {
   return win;
 }
 
+/** **1:1 约束的唯一强制点**：一个 object 同一时刻至多一个活 session。
+ *
+ *  - 该 object 已有活 session → **复用**，绝不再开一个；
+ *  - 没有（进程重启过 / 被 GC / 被关过）→ 用**同一个 object id** 建新 session 回填。
+ *
+ *  这解决了「两个对话同时点同一个 object 的影子标签」：两边都落到同一个活 session 上，
+ *  第二个调用者只是把它 attach 进自己的对话列（多对话共享窗口的既有语义），而不是各开一个。
+ *  JS 主进程单线程，且 createWindow 里 id 分配与 windows.set 之间没有 await，
+ *  所以这里的 check-then-create 相对事件循环是原子的，不需要额外加锁。
+ *
+ *  传入 legacy id（旧的进程内自增 win-N）时不可复用作身份：分配新 object id，
+ *  换一个新的 object id 重开（旧记录的清理由一次性脚本负责，不在运行时做）。 */
+function ensureSession(rawObjectId, { ownerConvId, url, passive = false } = {}) {
+  pruneDeadWindows();
+  const objId = normalizeObjectId(rawObjectId);
+  if (objId && !isLegacyWindowId(objId)) {
+    const alive = getWindow(objId);
+    if (alive) return alive; // 复用
+    return createWindow({ ownerConvId, url, passive, id: objId }); // 重新绑定
+  }
+  // legacy id（早期的进程内自增 win-N）：不可复用作 object 身份，分配一个新的。
+  // 这里**不做任何服务端清理** —— legacy 记录由一次性脚本
+  // backend/scripts/purge_legacy_cobrowser.py 统一清掉，代码里不留常驻清理机制。
+  return createWindow({ ownerConvId, url, passive });
+}
+
 /** 把窗口挂进某对话（owner 或 share）；asShare=false 由调用语义决定（owner 打开 vs 引用）。 */
 function attachWindowToConv(cid, wid, { active = false } = {}) {
   const gkey = groupKeyOf(cid);
@@ -487,6 +622,8 @@ function attachWindowToConv(cid, wid, { active = false } = {}) {
   touchConv(gkey);
   applyBounds();
   markWindowDirty(wid); // sharedWith 变了：服务端的对话索引要跟着长出这条引用
+  // 这个对话从此有记录了：清掉负缓存，免得窗口稍后死掉时恢复被 30s 内的旧结论挡住。
+  invalidateConvRecordsMiss(gkey);
   return true;
 }
 
@@ -569,12 +706,35 @@ function pruneDeadWindows() {
   }
 }
 
-/** 取（必要时创建）某对话的活动窗口；agent/UI 命令的操作对象。 */
-function ensureActiveWindow(cid) {
+/** 取（必要时恢复/创建）某对话的活动窗口；agent/UI 命令的操作对象。
+ *
+ *  对话一个活 session 都没有时（进程重启过、被 idle-GC 回收过），**先按服务端 tab-object 记录
+ *  恢复**，恢复不到才新建。旧实现直接 createWindow(HOME_URL)：agent 上一轮开的页面、登录态、
+ *  滚动位置全没了，却拿到一个"看起来正常"的空白窗口 —— 静默换工作台，比报错难查得多。
+ *
+ *  只恢复**最近更新的那一条**：批量重开 N 页会静默发一堆请求、触发登录弹窗。其余记录仍是
+ *  影子标签，由 agent（tab.list 能看到）或用户按需恢复。 */
+async function ensureActiveWindow(cid) {
   const gkey = groupKeyOf(cid);
   const conv = getConv(gkey);
   pruneDeadWindows();
   if (!conv.windowIds.length) {
+    const recs = await fetchConvRecords(gkey);
+    // await 期间可能有并发命令已经恢复过了——重查一次，避免重复恢复。
+    if (conv.windowIds.length) {
+      return getWindow(conv.activeWindowId) || getWindow(conv.windowIds[0]) || null;
+    }
+    if (recs.length) {
+      const r = recs[0];
+      // 走 ensureSession：1:1 约束 + 用记录里的原 owner（决定 persist 分区，换了就丢登录态）。
+      const win = ensureSession(r.window_id, {
+        ownerConvId: groupKeyOf(r.owner_conversation_id || gkey),
+        url: r.url,
+      });
+      attachWindowToConv(gkey, win.id, { active: true });
+      broadcastConvState(gkey);
+      return win;
+    }
     const win = createWindow({ ownerConvId: gkey, url: HOME_URL, passive: false });
     attachWindowToConv(gkey, win.id, { active: true });
     broadcastConvState(gkey);
@@ -583,7 +743,15 @@ function ensureActiveWindow(cid) {
   if (!conv.activeWindowId || !conv.windowIds.includes(conv.activeWindowId)) {
     conv.activeWindowId = conv.windowIds[0];
   }
-  return getWindow(conv.activeWindowId);
+  // conv.windowIds 里可能留着「object 还在、session 已死」的条目（进程重启后由服务端记录恢复
+  // 挂回来的）。此时按同一个 object id 重新绑定一个 session，而不是另起炉灶——否则 agent 的
+  // 工作台会被静默换成一个全新的空窗口，而原 object 变成永远追不回的影子。
+  const active = getWindow(conv.activeWindowId);
+  if (active) return active;
+  const win = ensureSession(conv.activeWindowId, { ownerConvId: gkey, url: HOME_URL });
+  attachWindowToConv(gkey, win.id, { active: true });
+  broadcastConvState(gkey);
+  return win;
 }
 
 function activeWindowOf(cid) {
@@ -593,7 +761,13 @@ function activeWindowOf(cid) {
 }
 
 /** 释放整个对话视图态：解引用其所有窗口（无人再引用者销毁），删除 conv。 */
-function releaseConversation(cid) {
+/** **销毁**某对话的浏览器资源：解引用其全部窗口，无其它对话引用者销毁 session，删除对话视图态。
+ *
+ *  这是**破坏性**操作，只允许三个调用方：idle-TTL GC、对话被永久删除、应用退出。
+ *  **UI 的挂载/卸载绝不能调它** —— UI 只是消费者，用 conversation.detachUI 减引用计数即可。
+ *  （旧实现里会话面板卸载会走 group.destroy 到这里，等于人类关掉面板就把 agent 正在用的
+ *   窗口拆了。函数原名 releaseConversation 太温和，改名以免再被误当作「释放引用」。） */
+function destroyConversationResources(cid) {
   const gkey = groupKeyOf(cid);
   const conv = convs.get(gkey);
   if (!conv) return false;
@@ -612,12 +786,14 @@ function releaseConversation(cid) {
 function gcSweep() {
   const now = nowMs();
   for (const [gkey, conv] of Array.from(convs)) {
-    if ((conv.uiRefs || 0) > 0) continue; // 有 UI 挂载：不回收
-    if (conv.visible) continue; // 正在呈现：不回收
-    // 从未有过 UI 的纯 agent 孤儿组用短 TTL；有过 UI 但已卸载的用长 TTL 兜底。
-    const ttl = conv.hadUI ? IDLE_TTL_MS : ORPHAN_TTL_MS;
-    if (now - (conv.lastActivity || 0) <= ttl) continue;
-    releaseConversation(gkey);
+    // 有消费者正在用 → 不回收。注意这与「UI 拥有资源」不是一回事：
+    // 有 UI 在看**不延长**寿命判据之外的东西，没有 UI 也**绝不缩短**寿命（hadUI 分档已删除）。
+    if ((conv.uiRefs || 0) > 0) continue;
+    if (conv.visible) continue;
+    // 判据是最后一次**真实使用**——agent 工具调用或用户操作，与「有没有人看过」无关。
+    const lastUse = Math.max(conv.lastAgentAt || 0, conv.lastActivity || 0);
+    if (now - lastUse <= IDLE_TTL_MS) continue;
+    destroyConversationResources(gkey);
   }
 }
 
@@ -924,6 +1100,9 @@ async function runCommand(command, a, gkey, ctx) {
   const isAgent = ctx.origin === "agent";
   const conv = getConv(gkey);
   touchConv(gkey);
+  // agent 活动是 GC 的主判据（见 gcSweep）。旧实现只在窗口上记 lastAgentAt 却从不读，
+  // GC 反而去看 hadUI —— 真正该决定寿命的信号被记下来然后扔掉了。
+  if (isAgent) conv.lastAgentAt = nowMs();
   switch (command) {
     // 渲染层：锚点跟随 / 显隐（每对话列各自的 bounds/visible，互不影响别列）
     case "view.setBounds": {
@@ -937,20 +1116,25 @@ async function runCommand(command, a, gkey, ctx) {
       return { ok: true };
     }
 
-    // UI 消费者引用计数（GC 判据）
+    // UI 消费者引用计数：只表示「此刻有没有人在看」，用于 GC 不回收正在用的资源。
+    // 不再记录 hadUI —— 「有没有人看过」不该影响资源寿命。
     case "conversation.attachUI": {
       conv.uiRefs = (conv.uiRefs || 0) + 1;
-      conv.hadUI = true;
       return { ok: true, uiRefs: conv.uiRefs };
     }
     case "conversation.detachUI": {
       conv.uiRefs = Math.max(0, (conv.uiRefs || 0) - 1);
       return { ok: true, uiRefs: conv.uiRefs };
     }
-    // agent 会话结束显式信号：仅当该对话是孤儿（无 UI 消费者、当前不可见）时立即回收；否则保留。
+    // 「孤儿」的判据从「没有 UI 在看」改成「没有任何消费者在用，且已闲置超过兜底 TTL」。
+    //
+    // 资源归属**对话**，不归属某一次 run：一轮 run 结束不等于窗口该死——下一轮 agent 很可能
+    // 接着用同一个页面（登录态、滚动位置都在里面）。所以这个命令不再是「run 结束就回收」，
+    // 而降级为**提前触发一次 GC 判定**，判据与 gcSweep 完全一致，不会杀掉还热着的资源。
     case "conversation.reapIfOrphan": {
-      if ((conv.uiRefs || 0) <= 0 && !conv.visible) {
-        releaseConversation(gkey);
+      const idleFor = nowMs() - Math.max(conv.lastAgentAt || 0, conv.lastActivity || 0);
+      if ((conv.uiRefs || 0) <= 0 && !conv.visible && idleFor > IDLE_TTL_MS) {
+        destroyConversationResources(gkey);
         return { ok: true, reaped: true };
       }
       return { ok: true, reaped: false };
@@ -974,7 +1158,15 @@ async function runCommand(command, a, gkey, ctx) {
     case "tab.list":
       return { ok: true, ...convWindowsPayload(conv) };
     case "tab.new": {
-      const win = createWindow({ ownerConvId: gkey, url: a.url, passive: false });
+      // windowId：恢复一个已存在的 tab-object（影子标签）。经 ensureSession 保证 1:1——
+      // 该 object 若已有活 session（例如另一个对话刚恢复过它）就直接复用，不会重复开。
+      // ownerConversationId：沿用 object 的第一归属对话，它决定浏览器分区。用当前对话去建，
+      // 共享窗口被另一个对话恢复时会换到别的分区，静默丢掉登录态。
+      const restoreOwner = String(a.ownerConversationId || "").trim();
+      const win = ensureSession(a.windowId, {
+        ownerConvId: restoreOwner ? groupKeyOf(restoreOwner) : gkey,
+        url: a.url,
+      });
       attachWindowToConv(gkey, win.id, { active: true });
       broadcastConvState(gkey);
       return { ok: true, id: win.id, ...convWindowsPayload(conv) };
@@ -1058,7 +1250,7 @@ async function runCommand(command, a, gkey, ctx) {
         attachWindowToConv(gkey, win.id, { active: true });
         broadcastConvState(gkey);
       } else {
-        win = ensureActiveWindow(gkey);
+        win = await ensureActiveWindow(gkey);
       }
       if (isAgent) win.lastAgentAt = nowMs();
       const wc = win.view.webContents;
@@ -1080,13 +1272,13 @@ async function runCommand(command, a, gkey, ctx) {
       return { ok: true, id: win.id, url: wc.getURL(), title: wc.getTitle() };
     }
     case "read": {
-      const win = ensureActiveWindow(gkey);
+      const win = await ensureActiveWindow(gkey);
       if (isAgent) win.lastAgentAt = nowMs();
       const snap = await jsInWin(win, SNAPSHOT_JS(a.max_chars || 6000, a.max_elements || 120));
       return { ok: true, id: win.id, ...snap };
     }
     case "click": {
-      const win = ensureActiveWindow(gkey);
+      const win = await ensureActiveWindow(gkey);
       if (isAgent) {
         win.lastAgentAt = nowMs();
         await highlightRef(win, a.ref);
@@ -1096,7 +1288,7 @@ async function runCommand(command, a, gkey, ctx) {
       return res;
     }
     case "type": {
-      const win = ensureActiveWindow(gkey);
+      const win = await ensureActiveWindow(gkey);
       if (isAgent) {
         win.lastAgentAt = nowMs();
         await highlightRef(win, a.ref);
@@ -1104,7 +1296,7 @@ async function runCommand(command, a, gkey, ctx) {
       return typeInto(win, a.ref, a.text, a.clear !== false, !!a.submit);
     }
     case "press_key": {
-      const win = ensureActiveWindow(gkey);
+      const win = await ensureActiveWindow(gkey);
       if (isAgent) win.lastAgentAt = nowMs();
       if (ensureDebugger(win)) {
         const key = String(a.key || "Enter");
@@ -1120,12 +1312,12 @@ async function runCommand(command, a, gkey, ctx) {
       return { ok: false, error: "debugger unavailable for key events" };
     }
     case "scroll": {
-      const win = ensureActiveWindow(gkey);
+      const win = await ensureActiveWindow(gkey);
       if (isAgent) win.lastAgentAt = nowMs();
       return scrollWin(win, String(a.direction || "down"), a.amount);
     }
     case "screenshot": {
-      const win = ensureActiveWindow(gkey);
+      const win = await ensureActiveWindow(gkey);
       if (isAgent) win.lastAgentAt = nowMs();
       const base64 = await capturePng(win);
       return { ok: true, id: win.id, base64, mime: "image/png", url: win.view.webContents.getURL() };
@@ -1213,7 +1405,7 @@ async function runCommand(command, a, gkey, ctx) {
     }
     // 远端输入：坐标为窗口 CSS 像素（远端已按 css 视口尺寸映射）。origin=user → turn-taking 视作用户。
     case "input.click": {
-      const win = ensureActiveWindow(gkey);
+      const win = await ensureActiveWindow(gkey);
       if (!ensureDebugger(win)) return { ok: false, error: "debugger unavailable" };
       const x = Number(a.x) || 0;
       const y = Number(a.y) || 0;
@@ -1229,7 +1421,7 @@ async function runCommand(command, a, gkey, ctx) {
       }
     }
     case "input.move": {
-      const win = ensureActiveWindow(gkey);
+      const win = await ensureActiveWindow(gkey);
       if (!ensureDebugger(win)) return { ok: false, error: "debugger unavailable" };
       try {
         await cdp(win, "Input.dispatchMouseEvent", { type: "mouseMoved", x: Number(a.x) || 0, y: Number(a.y) || 0 });
@@ -1239,7 +1431,7 @@ async function runCommand(command, a, gkey, ctx) {
       }
     }
     case "input.scroll": {
-      const win = ensureActiveWindow(gkey);
+      const win = await ensureActiveWindow(gkey);
       if (!ensureDebugger(win)) return { ok: false, error: "debugger unavailable" };
       try {
         await cdp(win, "Input.dispatchMouseEvent", {
@@ -1255,7 +1447,7 @@ async function runCommand(command, a, gkey, ctx) {
       }
     }
     case "input.key": {
-      const win = ensureActiveWindow(gkey);
+      const win = await ensureActiveWindow(gkey);
       if (!ensureDebugger(win)) return { ok: false, error: "debugger unavailable" };
       try {
         const type = ["keyDown", "keyUp", "rawKeyDown", "char"].includes(a.type) ? a.type : "keyDown";
@@ -1268,7 +1460,7 @@ async function runCommand(command, a, gkey, ctx) {
       }
     }
     case "input.type": {
-      const win = ensureActiveWindow(gkey);
+      const win = await ensureActiveWindow(gkey);
       if (!ensureDebugger(win)) return { ok: false, error: "debugger unavailable" };
       try {
         await cdp(win, "Input.insertText", { text: String(a.text || "") });
@@ -1297,14 +1489,15 @@ async function runCommand(command, a, gkey, ctx) {
       return { ok: true, executorId: selfExecutorId, sync: syncEnabled() };
     }
 
-    // 会话结束/切换：释放整个对话视图态
+    // 显式释放整个对话的浏览器资源。**破坏性**，只应由「用户明确要求释放」触发；
+    // UI 的挂载/卸载不得调用它（那条路径已改为 conversation.detachUI）。
     case "group.destroy": {
-      const ok = releaseConversation(gkey);
+      const ok = destroyConversationResources(gkey);
       return { ok };
     }
     // 对话被永久删除：释放窗口 + 清该对话独立分区的持久化存储（cookie/localStorage 落盘）。
     case "conversation.clearStorage": {
-      releaseConversation(gkey);
+      destroyConversationResources(gkey);
       const part = partitionForConv(gkey);
       if (part !== BROWSER_PARTITION) {
         try {
@@ -1524,6 +1717,6 @@ module.exports = {
   execCommand,
   destroyAll,
   // 兼容旧导出名：释放某对话的浏览器资源。
-  destroyGroup: (conversationId) => releaseConversation(groupKeyOf(conversationId)),
+  destroyGroup: (conversationId) => destroyConversationResources(groupKeyOf(conversationId)),
   getBridgeInfo: () => bridgeInfo,
 };

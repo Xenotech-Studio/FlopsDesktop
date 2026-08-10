@@ -189,7 +189,8 @@ export default function CobrowserPane({
 
   const activeTab = tabs.find((t) => t.id === activeId) || null;
 
-  // 实时标签的全局 id：主进程内是 per-process 的 win-N，服务端记录统一带执行端前缀。
+  // 实时标签的全局 id：主进程给的是稳定的 tab-object id，服务端记录统一带执行端前缀。
+  // 「有活 session」= 该 object id 出现在实时标签里；否则它就是下面的影子标签。
   const liveGlobalIds = useMemo(
     () => new Set(tabs.map((t) => `${targetDeviceId}:${t.id}`)),
     [tabs, targetDeviceId],
@@ -243,6 +244,9 @@ export default function CobrowserPane({
           url: w.url || "",
           title: w.title || "",
           executorId: String(w.executor_id || ""),
+          // object 的第一归属对话：恢复时要用它决定浏览器分区（persist:flopsbrowser:{convId}）。
+          // 用当前对话去建会换分区 → 共享窗口被另一个对话恢复时静默丢登录态。
+          ownerConversationId: String(w.owner_conversation_id || ""),
         })),
     [serverWindows, liveGlobalIds, targetDeviceId],
   );
@@ -251,7 +255,9 @@ export default function CobrowserPane({
   const onGhostClick = useCallback(
     async (g) => {
       if (!g.url) return;
-      await sendCmd("tab.new", { url: g.url });
+      // 带上 object id：主进程据此把新 session **绑回同一个 tab-object**，而不是新建一个。
+      // 不带的话原记录会永远留作影子、旁边再多一个同 URL 的活标签（重复）。
+      await sendCmd("tab.new", { url: g.url, windowId: g.id, ownerConversationId: g.ownerConversationId });
       void fetchServerWindows();
     },
     [sendCmd, fetchServerWindows],
@@ -312,9 +318,8 @@ export default function CobrowserPane({
     return off;
   }, [browser, myGroupKey, isCross]);
 
-  // 切换查看目标（换设备）时立刻清空上一台机器的标签。两台机器的窗口都从 win-1 开始编号，
-  // 留着上一台的列表会让 liveGlobalIds 用新设备前缀去套旧 id，既把远端真窗口误判成「已存活」而
-  // 隐藏，又把本机窗口渲染成远端影子 —— 标签条瞬间变成一串张冠李戴的条目。
+  // 切换查看目标（换设备）时立刻清空上一台机器的标签：标签属于某台执行端上的 tab-object，
+  // 留着上一台的列表会让 liveGlobalIds 用新设备前缀去套旧 id，把两台机器的 object 张冠李戴。
   useEffect(() => {
     setTabs([]);
     setActiveId(null);
@@ -362,30 +367,17 @@ export default function CobrowserPane({
     };
   }, [browser, conversationId]);
 
-  // 首次显示时确保至少有一个标签页。跨机时不驱动本机浏览器（本机浏览器与 agent 用的远端无关）。
+  // 打开面板时**只读取状态，绝不创建资源**。
   //
-  // **必须等服务端窗口记录先到**（serverWindowsLoaded）：面板重挂载时主进程里的 WebContentsView 可能
-  // 已被 group.destroy 回收（服务端记录按设计保留），此时 tab.list 为空。若不等就直接开 HOME_URL，
-  // 用户原来那个页会被一个凭空冒出来的 Bing 顶掉，观感就是「刷新后状态没了」。
-  // 有记录时恢复**最近活跃的那一个**（只恢复一个：批量自动重开 N 页会静默发一堆请求、触发登录弹窗）；
-  // 其余留作虚线影子标签，点了才重开。
+  // UI 是消费者，不是所有者：「面板打开了而列表是空的」不构成开一个窗口的理由。旧实现在这里
+  // 无条件 tab.new(HOME_URL)，于是每次进浏览器分栏都会凭空多出一个 Bing——既污染了对话的
+  // 窗口列表（会同步到服务端、其它设备也看得见），也可能把 agent 的活动窗口挤到后面。
+  // 现在没有活标签就显示空态，由用户点影子标签恢复、或点「＋」显式新建。
   useEffect(() => {
-    if (!browser || isCross || !serverWindowsLoaded) return;
-    (async () => {
-      try {
-        const res = await browser.command("tab.list", {}, conversationId);
-        const list = res && res.ok && res.result ? res.result.tabs || [] : [];
-        if (list.length === 0) {
-          const mine = (serverWindows || [])
-            .filter((w) => w && w.url && String(w.executor_id || "") === String(localDeviceId || ""))
-            .sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0));
-          await browser.command("tab.new", { url: mine.length ? mine[0].url : HOME_URL }, conversationId);
-        }
-      } catch (_e) {}
-      refreshState();
-    })();
+    if (!browser || isCross) return;
+    refreshState();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [browser, conversationId, isCross, serverWindowsLoaded]);
+  }, [browser, conversationId, isCross]);
 
   // 显隐：pane 挂载即显示本会话组，卸载/切走时隐藏（不销毁组，切回即恢复）。跨机时恒隐藏本机浏览器。
   useEffect(() => {
@@ -821,6 +813,18 @@ export default function CobrowserPane({
         ) : (
           <>
             <div className="browser-viewport-anchor cobrowser-viewport-anchor" ref={anchorRef} />
+            {/* 本机没有活标签：显示空态而不是自动开一个页面（UI 不创建资源）。
+                影子标签＝服务端有记录但当前无活 session，点它就地恢复。 */}
+            {tabs.length === 0 ? (
+              <div className="cobrowser-remote-empty">
+                <Globe size={22} strokeWidth={1.5} aria-hidden />
+                <p>本机这个对话当前没有打开的浏览器窗口</p>
+                <p className="cobrowser-remote-empty-hint">
+                  {ghostTabs.length ? "点上方虚线标签可恢复之前打开过的页面；" : ""}
+                  也可以点「＋」新建一个。
+                </p>
+              </div>
+            ) : null}
             {statusText ? (
               <div
                 className={`cobrowser-status${controlHolder === "user" ? " cobrowser-status--user" : " cobrowser-status--agent"}`}
