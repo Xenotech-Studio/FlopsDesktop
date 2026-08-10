@@ -6,8 +6,8 @@ import { Code2, FileText, Workflow, Globe } from "lucide-react";
  * 保证图标 / 文案 / 顺序一致。
  */
 export const SIDEBAR_MODES = [
-  { key: "cowriter", label: "文档", Icon: FileText },
   { key: "coplanner", label: "项目", Icon: Workflow },
+  { key: "cowriter", label: "文档", Icon: FileText },
   { key: "cocoder", label: "代码", Icon: Code2 },
   { key: "cobrowser", label: "浏览", Icon: Globe },
 ];
