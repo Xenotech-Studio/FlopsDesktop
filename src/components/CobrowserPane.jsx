@@ -127,8 +127,6 @@ export default function CobrowserPane({
   const crossDeviceId = isCross ? targetDeviceId : "";
   const crossDeviceName = routing?.targetName || targetDeviceId;
   const crossOffline = isCross && !routing?.targetOnline;
-  /** 本机是否还持有该对话的窗口（用于「切回本机」入口：跨机查看时给一条回来的路）。 */
-  const localHasWindows = !!localDeviceId && (windowsByExecutor.get(localDeviceId)?.count || 0) > 0;
   const anchorRef = useRef(null);
   const canvasRef = useRef(null);
   const relayBusyRef = useRef(false);
@@ -182,30 +180,7 @@ export default function CobrowserPane({
     [tabs, targetDeviceId],
   );
 
-  /** 「影子标签」＝服务端有记录、但在**当前查看的执行端**上没有对应的活窗口。两种成因：
-   *   - restorable（remote=false）：就在当前查看的这台机器上，只是进程重启后没了 → 点击就地重开。
-   *   - remote（remote=true）：在另一台执行端上 → 点击**把这一列切到那台机器**（进入中继）。
-   *
-   *  remote 影子是「设备切换器」而不是死路：这是 isCross 自洽的关键。一列同一时刻只能显示一台
-   *  机器的浏览器（单数），而窗口可以同时存在于多台机器（复数）——不可显示的那些就以可点击的
-   *  影子标签呈现，点一下把视图切过去，于是「窗口在别的机器上」永远对应 isCross=true。
-   *
-   *  惰性而非自动恢复：启动即自动重开 N 个页面会静默发起一堆网络请求、触发登录/弹窗，不该是默认。 */
-  const ghostTabs = useMemo(
-    () =>
-      (serverWindows || [])
-        .filter((w) => w && w.window_id && !liveGlobalIds.has(w.window_id))
-        .map((w) => ({
-          id: w.window_id,
-          url: w.url || "",
-          title: w.title || "",
-          executorId: String(w.executor_id || ""),
-          remote: String(w.executor_id || "") !== String(targetDeviceId || ""),
-        })),
-    [serverWindows, liveGlobalIds, targetDeviceId],
-  );
-
-  /** device_id → 人类可读设备名（影子标签 tooltip 要说清「在哪台机器上」）。 */
+  /** device_id → 人类可读设备名。 */
   const deviceNameOf = useCallback(
     (eid) => {
       const d = (devices || []).find((x) => x.deviceId === eid);
@@ -214,14 +189,52 @@ export default function CobrowserPane({
     [devices],
   );
 
-  /** 点影子标签：远端的切视图过去；当前执行端上的就地重开。 */
+  /** 设备分组：这个对话在哪些执行端上有窗口（本机恒可选，用户随时能回自己的浏览器）。
+   *
+   *  ——为什么要分组：一个标签条不可能同时是「本机实时列表」和「远端列表」。此前把远端窗口
+   *  作为对等条目混进本机标签条，点击时既要切设备又要切标签，两个语义压在一次点击上，
+   *  结果就是内容区与选中态各说各话。现在拆成两层：**先选设备，再选该设备上的窗口**。
+   *  标签条永远只表示「当前所选设备上的窗口」，与内容区显示的机器严格一致。 */
+  const deviceGroups = useMemo(() => {
+    const counts = new Map();
+    for (const [eid, v] of windowsByExecutor) counts.set(eid, v.count);
+    if (localDeviceId && !counts.has(localDeviceId)) counts.set(localDeviceId, 0);
+    return Array.from(counts.entries())
+      .map(([eid, count]) => ({
+        deviceId: eid,
+        isLocal: eid === localDeviceId,
+        name: eid === localDeviceId ? "本机" : deviceNameOf(eid),
+        count,
+        current: eid === targetDeviceId,
+      }))
+      .sort((a, b) => (b.isLocal ? 1 : 0) - (a.isLocal ? 1 : 0) || a.name.localeCompare(b.name));
+  }, [windowsByExecutor, localDeviceId, targetDeviceId, deviceNameOf]);
+
+  /** 「影子标签」＝服务端有记录、但在**当前所选设备**上没有对应的活窗口（多为该机进程重启后
+   *  遗留）。只列当前设备的——别的设备的窗口归它自己的分组，不再混进来。
+   *  点击即就地重开（惰性恢复：启动就自动重开 N 个页面会静默发请求、触发登录弹窗，不该是默认）。 */
+  const ghostTabs = useMemo(
+    () =>
+      (serverWindows || [])
+        .filter(
+          (w) =>
+            w &&
+            w.window_id &&
+            String(w.executor_id || "") === String(targetDeviceId || "") &&
+            !liveGlobalIds.has(w.window_id),
+        )
+        .map((w) => ({
+          id: w.window_id,
+          url: w.url || "",
+          title: w.title || "",
+          executorId: String(w.executor_id || ""),
+        })),
+    [serverWindows, liveGlobalIds, targetDeviceId],
+  );
+
+  /** 点影子标签：在**当前所选设备**上重开该 URL（同机走 IPC，跨机走中继——sendCmd 已按 isCross 分流）。 */
   const onGhostClick = useCallback(
     async (g) => {
-      if (g.remote) {
-        // 切到持有该窗口的执行端——那台机器的窗口随即变成实时标签（同机原生 / 跨机中继）。
-        if (g.executorId) setViewTargetOverride(g.executorId);
-        return;
-      }
       if (!g.url) return;
       await sendCmd("tab.new", { url: g.url });
       void fetchServerWindows();
@@ -229,10 +242,14 @@ export default function CobrowserPane({
     [sendCmd, fetchServerWindows],
   );
 
-  /** 跨机查看时切回本机：本机有窗口就直接切；没有则清除手动覆盖，回到自动判定。 */
-  const backToLocal = useCallback(() => {
-    setViewTargetOverride(localHasWindows && localDeviceId ? localDeviceId : "");
-  }, [localHasWindows, localDeviceId]);
+  /** 切换所选设备。选本机时显式写本机 id（而不是清空覆盖），否则自动判定会因为
+   *  「本机没有该对话的窗口」立刻又把目标推回远端，点了等于没点。 */
+  const onSelectDevice = useCallback((eid) => {
+    setViewTargetOverride(String(eid || ""));
+  }, []);
+
+  /** 远端该对话当前没有任何活窗口：中继帧回报 empty，用于显示空态而不是一片空白画布。 */
+  const [remoteEmpty, setRemoteEmpty] = useState(false);
 
   const sendBounds = useCallback(() => {
     if (!browser || !anchorRef.current) return;
@@ -244,7 +261,8 @@ export default function CobrowserPane({
   }, [browser, conversationId]);
 
   const refreshState = useCallback(async () => {
-    if (!browser) return;
+    // 跨机时本机 IPC 的状态与这一列无关（它是本机浏览器的），读了就会污染远端标签条。
+    if (!browser || isCross) return;
     try {
       const res = await browser.command("get_state", {}, conversationId);
       if (res && res.ok && res.result) {
@@ -261,9 +279,13 @@ export default function CobrowserPane({
         }
       }
     } catch (_e) {}
-  }, [browser, conversationId]);
+  }, [browser, conversationId, isCross]);
 
   // 订阅主进程状态广播（导航 / 标签 / 接管态），按本会话 groupKey 过滤。跨机时以 relay 帧为准，不订本机。
+  //
+  // isCross **必须在依赖里**：早先只有 [browser, myGroupKey]，body 里的 isCross 判断因此形同虚设——
+  // 切到远端后这个订阅不会重建，仍在用本机广播覆盖 setTabs/setActiveId，把中继拿到的远端标签冲掉，
+  // 表现为「切到远端后选中项跳回本地标签」。
   useEffect(() => {
     if (!browser || isCross) return undefined;
     const off = browser.onState((data) => {
@@ -273,7 +295,17 @@ export default function CobrowserPane({
       if (typeof data.controlHolder === "string") setControlHolder(data.controlHolder);
     });
     return off;
-  }, [browser, myGroupKey]);
+  }, [browser, myGroupKey, isCross]);
+
+  // 切换查看目标（换设备）时立刻清空上一台机器的标签。两台机器的窗口都从 win-1 开始编号，
+  // 留着上一台的列表会让 liveGlobalIds 用新设备前缀去套旧 id，既把远端真窗口误判成「已存活」而
+  // 隐藏，又把本机窗口渲染成远端影子 —— 标签条瞬间变成一串张冠李戴的条目。
+  useEffect(() => {
+    setTabs([]);
+    setActiveId(null);
+    setRemoteEmpty(false);
+    setNavState({ canGoBack: false, canGoForward: false, loading: false });
+  }, [targetDeviceId]);
 
   // 订阅 agent 操作事件（协同可视化）：更新「Agent 正在操作」徽标 + 追加操作日志。
   useEffect(() => {
@@ -400,6 +432,15 @@ export default function CobrowserPane({
         try {
           const r = await relay("frame.grab", { quality: 50 });
           if (r && r.ok) {
+            // 远端该对话没有活窗口：主进程如实回报 empty（不再凭空造 about:blank 来截图）。
+            // 清掉画布，避免停留在上一台设备的残帧上。
+            setRemoteEmpty(!!r.empty);
+            if (r.empty && canvasRef.current) {
+              try {
+                const c = canvasRef.current;
+                c.getContext("2d").clearRect(0, 0, c.width, c.height);
+              } catch (_e) {}
+            }
             if (r.base64 && canvasRef.current) {
               const canvas = canvasRef.current;
               const img = new Image();
@@ -559,39 +600,19 @@ export default function CobrowserPane({
                   </button>
                 </div>
               ))}
-              {/* 影子标签：服务端有记录但在当前查看的执行端上没有活窗口。
-                  remote 点击切换查看目标（设备切换器）；非 remote 点击就地重建。 */}
+              {/* 影子标签：当前所选设备上、服务端有记录但已无活窗口的（多为该机重启后遗留）。
+                  点击即在**这台设备**上重开。别的设备的窗口在下面的设备分组里，不混进来。 */}
               {ghostTabs.map((g) => (
                 <div
                   key={g.id}
-                  className={`browser-tab browser-tab--ghost${g.remote ? " browser-tab--remote" : ""}`}
+                  className="browser-tab browser-tab--ghost"
                   onClick={() => onGhostClick(g)}
-                  title={
-                    g.remote
-                      ? `该窗口在「${deviceNameOf(g.executorId)}」上——点击切换到那台设备查看（画面经中继）\n${g.url || ""}`
-                      : `未恢复（执行端重启后遗留），点击重新打开\n${g.url || ""}`
-                  }
+                  title={`未恢复（${isCross ? deviceNameOf(targetDeviceId) : "本机"}重启后遗留），点击重新打开\n${g.url || ""}`}
                 >
-                  {g.remote ? (
-                    <MonitorOff size={13} className="browser-tab-icon" aria-hidden />
-                  ) : (
-                    <RotateCw size={13} className="browser-tab-icon" aria-hidden />
-                  )}
+                  <RotateCw size={13} className="browser-tab-icon" aria-hidden />
                   <span className="browser-tab-label">{g.title || g.url || "未命名窗口"}</span>
                 </div>
               ))}
-              {/* 跨机查看时的回程：本机没有窗口时也能切回来（否则无影子标签可点） */}
-              {isCross ? (
-                <button
-                  type="button"
-                  className="browser-tab browser-tab--backhome"
-                  onClick={backToLocal}
-                  title="切回本机浏览器"
-                >
-                  <Monitor size={13} className="browser-tab-icon" aria-hidden />
-                  <span className="browser-tab-label">本机</span>
-                </button>
-              ) : null}
               <button
                 type="button"
                 className="browser-tab-new"
@@ -603,6 +624,36 @@ export default function CobrowserPane({
               </button>
             </div>
           </div>
+          {/* 设备分组：这个对话的浏览器窗口分布在哪些执行端。先选设备、再选该设备上的窗口——
+              标签条永远只表示「当前所选设备的窗口」，与内容区显示的机器严格一致。
+              只有一台设备时不出现（绝大多数场景无感）。 */}
+          {deviceGroups.length > 1 ? (
+            <div className="cobrowser-device-row" role="tablist" aria-label="浏览器所在设备">
+              {deviceGroups.map((d) => (
+                <button
+                  key={d.deviceId}
+                  type="button"
+                  role="tab"
+                  aria-selected={d.current}
+                  className={`cobrowser-device-chip${d.current ? " is-current" : ""}`}
+                  onClick={() => onSelectDevice(d.deviceId)}
+                  title={
+                    d.isLocal
+                      ? `本机浏览器${d.count ? `（${d.count} 个窗口）` : "（当前无窗口）"}`
+                      : `${d.name} 上的浏览器${d.count ? `（${d.count} 个窗口）` : ""}——画面经服务器中继`
+                  }
+                >
+                  {d.isLocal ? (
+                    <Monitor size={12} strokeWidth={2} aria-hidden />
+                  ) : (
+                    <MonitorOff size={12} strokeWidth={2} aria-hidden />
+                  )}
+                  <span className="cobrowser-device-chip-name">{d.name}</span>
+                  {d.count ? <span className="cobrowser-device-chip-count">{d.count}</span> : null}
+                </button>
+              ))}
+            </div>
+          ) : null}
         </div>
         <div className="cowriter-doc-close-slot cobrowser-actions">
           {typeof onMaximize === "function" ? (
@@ -719,6 +770,20 @@ export default function CobrowserPane({
               onWheel={onCanvasWheel}
               onKeyDown={onCanvasKeyDown}
             />
+            {/* 远端该对话当前没有活窗口：如实说明，而不是干瞪一块空画布。
+                （旧行为更糟：抓帧会在远端凭空新建一个 about:blank 再截图。） */}
+            {remoteEmpty ? (
+              <div className="cobrowser-remote-empty">
+                <MonitorOff size={22} strokeWidth={1.5} aria-hidden />
+                <p>「{crossDeviceName}」上这个对话当前没有打开的浏览器窗口</p>
+                <p className="cobrowser-remote-empty-hint">
+                  {ghostTabs.length
+                    ? "点上方虚线标签可在该设备上重新打开；"
+                    : ""}
+                  也可以点「＋」在该设备上新建，或切回「本机」。
+                </p>
+              </div>
+            ) : null}
             {statusText ? (
               <div
                 className={`cobrowser-status${controlHolder === "user" ? " cobrowser-status--user" : " cobrowser-status--agent"}`}

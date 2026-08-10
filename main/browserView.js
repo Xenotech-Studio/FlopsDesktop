@@ -1158,7 +1158,27 @@ async function runCommand(command, a, gkey, ctx) {
     // ── 跨机中继：帧抓取 + 远端输入（远端 UI 经 server 中继消费 executor 上的浏览器）──
     // frame.grab：抓当前活动窗口一帧 JPEG（CDP，隐藏窗口也能离屏取帧），带 css 视口尺寸供远端映射坐标。
     case "frame.grab": {
-      const win = ensureActiveWindow(gkey);
+      // 被动看画面**不能凭空造窗口**。远端该对话可能一个活窗口都没有（进程重启后服务端记录还在，
+      // 但 WebContentsView 早没了）。旧实现走 ensureActiveWindow，无窗口时当场新建一个 about:blank
+      // 再截图 —— 于是用户「切到远端设备看看」变成「在远端凭空开了个空白页」。无窗口就如实回报。
+      pruneDeadWindows();
+      let win = activeWindowOf(gkey);
+      if (!win && conv.windowIds.length) win = getWindow(conv.windowIds[0]);
+      if (!win) {
+        return {
+          ok: true,
+          empty: true,
+          id: null,
+          base64: "",
+          mime: "image/jpeg",
+          cssW: 0,
+          cssH: 0,
+          url: "",
+          title: "",
+          controlHolder: conv.controlHolder,
+          ...convWindowsPayload(conv),
+        };
+      }
       let size = { w: 0, h: 0 };
       try {
         size = await jsInWin(win, "({ w: window.innerWidth, h: window.innerHeight })");

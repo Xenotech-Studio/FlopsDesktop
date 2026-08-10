@@ -54,9 +54,22 @@ export function deriveBrowserTarget({
     reason,
   });
 
-  // 0) 用户显式切换的查看目标
+  // 0) 用户显式切换的查看目标。**不在注册表里也要尊重**（本机 core 未注册、远端已注销等）：
+  //    静默忽略会让「点了本机没反应」——自动判定会因为「本机没有该对话的窗口」立刻把目标推回远端。
   const ov = String(viewTargetOverride || "").trim();
-  if (ov && byId.has(ov)) return mk(byId.get(ov), false, "user-switch");
+  if (ov) {
+    if (byId.has(ov)) return mk(byId.get(ov), false, "user-switch");
+    const isLocal = ov === localDeviceId;
+    return {
+      targetId: ov,
+      targetName: isLocal ? "" : ov,
+      targetOnline: false,
+      // 本机时 isCross 恒 false（targetId === localDeviceId），此值不影响判定。
+      targetHasBrowser: !isLocal,
+      ambiguous: false,
+      reason: "user-switch-unknown",
+    };
+  }
 
   // 1) 对话显式绑定
   const bound = String(boundDeviceId || "").trim();
