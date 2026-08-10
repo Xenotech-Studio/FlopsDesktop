@@ -2395,7 +2395,10 @@ function ChatConversationPanel({
         const a = String(raw || "").trim();
         return a && ids.includes(a) ? a : ids[0] || null;
       };
-      const activeMode = ["cowriter", "coplanner", "cocoder"].includes(String(layout.active_mode || ""))
+      // cobrowser 必须在列：它由 handleOpenCobrowserFromComposer 以 mode_only 落库 active_mode=cobrowser，
+      // 漏掉就会在 hydrate 时被判成 default —— 刷新后浏览器分栏整个不见了，用户得手动再开一次。
+      // 它没有「打开项」子桶（标签由主进程按 conversationId 分组），故下面的空桶守卫不适用于它。
+      const activeMode = ["cowriter", "coplanner", "cocoder", "cobrowser"].includes(String(layout.active_mode || ""))
         ? String(layout.active_mode)
         : "default";
 
@@ -2459,6 +2462,9 @@ function ChatConversationPanel({
         else if (ccIds.length) effectiveMode = "cocoder";
       }
       setChatLayoutMode(effectiveMode);
+      // 与 mode 同步：cobrowserOpen 决定模式切换器里是否列出「浏览」这一项。不恢复它的话，
+      // 刷新后即便分栏回来了，切换器上也看不到浏览模式（切走就再也切不回来）。
+      setCobrowserOpen(effectiveMode === "cobrowser");
 
       if (effectiveMode === "cowriter" && cwIds.length) {
         const run = async () => {

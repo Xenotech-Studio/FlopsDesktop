@@ -71,11 +71,23 @@ export default function CobrowserPane({
   // 这个对话在哪些执行端上开过哪些窗口。它同时是下面跨机判定的输入——「窗口在哪台机器」
   // 是客观事实，必须由它来决定「这一列显示哪台机器的浏览器」。
   const [serverWindows, setServerWindows] = useState([]);
+  /** 首轮拉取是否已有结论（成功或失败都算）。bootstrap 必须等它——否则会抢在记录到达前
+   *  凭空开一个 HOME_URL，把待恢复的页顶掉。换对话时重置。 */
+  const [serverWindowsLoaded, setServerWindowsLoaded] = useState(false);
+  useEffect(() => {
+    setServerWindows([]);
+    setServerWindowsLoaded(false);
+  }, [conversationId]);
+
   const fetchServerWindows = useCallback(async () => {
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
     const tok = String(session?.access_token || "").trim();
     const cid = String(conversationId || "").trim();
-    if (!base || !tok || !cid) return;
+    // 无凭据/无对话：拉不了，但也不能让 bootstrap 永远等下去。
+    if (!base || !tok || !cid) {
+      setServerWindowsLoaded(true);
+      return;
+    }
     try {
       const res = await fetch(`${base}/api/cobrowser/windows?conversation_id=${encodeURIComponent(cid)}`, {
         headers: { Authorization: `Bearer ${tok}` },
@@ -85,12 +97,15 @@ export default function CobrowserPane({
       setServerWindows(Array.isArray(data?.windows) ? data.windows : []);
     } catch {
       /* 离线/抖动：保留上一次结果，下一拍再刷 */
+    } finally {
+      setServerWindowsLoaded(true);
     }
   }, [session?.server_base_url, session?.access_token, conversationId]);
 
   useEffect(() => {
-    if (!paneActive) return undefined;
+    // 首轮无条件拉：bootstrap 在等 serverWindowsLoaded，面板挂载但非活跃时也不能把它饿死。
     void fetchServerWindows();
+    if (!paneActive) return undefined;
     // 另一端开窗口不会推送到这里，低频轮询即可（标签条不是高频信息）。
     const t = setInterval(() => void fetchServerWindows(), 15000);
     return () => clearInterval(t);
@@ -348,20 +363,29 @@ export default function CobrowserPane({
   }, [browser, conversationId]);
 
   // 首次显示时确保至少有一个标签页。跨机时不驱动本机浏览器（本机浏览器与 agent 用的远端无关）。
+  //
+  // **必须等服务端窗口记录先到**（serverWindowsLoaded）：面板重挂载时主进程里的 WebContentsView 可能
+  // 已被 group.destroy 回收（服务端记录按设计保留），此时 tab.list 为空。若不等就直接开 HOME_URL，
+  // 用户原来那个页会被一个凭空冒出来的 Bing 顶掉，观感就是「刷新后状态没了」。
+  // 有记录时恢复**最近活跃的那一个**（只恢复一个：批量自动重开 N 页会静默发一堆请求、触发登录弹窗）；
+  // 其余留作虚线影子标签，点了才重开。
   useEffect(() => {
-    if (!browser || isCross) return;
+    if (!browser || isCross || !serverWindowsLoaded) return;
     (async () => {
       try {
         const res = await browser.command("tab.list", {}, conversationId);
         const list = res && res.ok && res.result ? res.result.tabs || [] : [];
         if (list.length === 0) {
-          await browser.command("tab.new", { url: HOME_URL }, conversationId);
+          const mine = (serverWindows || [])
+            .filter((w) => w && w.url && String(w.executor_id || "") === String(localDeviceId || ""))
+            .sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0));
+          await browser.command("tab.new", { url: mine.length ? mine[0].url : HOME_URL }, conversationId);
         }
       } catch (_e) {}
       refreshState();
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [browser, conversationId, isCross]);
+  }, [browser, conversationId, isCross, serverWindowsLoaded]);
 
   // 显隐：pane 挂载即显示本会话组，卸载/切走时隐藏（不销毁组，切回即恢复）。跨机时恒隐藏本机浏览器。
   useEffect(() => {
