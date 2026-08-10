@@ -158,7 +158,10 @@ function ConversationSidebar({
     const [projectsLoading, setProjectsLoading] = useState(false);
     const [projectsError, setProjectsError] = useState(null);
     /** 已展开的项目 id 集合 */
-    const [expandedIds, setExpandedIds] = useState(() => new Set());
+    const [expandedIds, setExpandedIds] = useState(() => {
+        const saved = lsGetJSON(LS_KEYS.convSidebarExpandedProjects, []);
+        return new Set(Array.isArray(saved) ? saved.map(String) : []);
+    });
     /** 文件夹名懒加载缓存：{ [pid]: { loading, folders } }（项目首次展开时拉一次） */
     const [foldersByProject, setFoldersByProject] = useState({});
     /** 已展开的文件夹 id 集合（跨重启持久化，对齐 Web expandedFolderIds） */
@@ -295,6 +298,7 @@ function ConversationSidebar({
                     // 首次展开懒加载文件夹名（对话本身来自 historyList，无需再拉）
                     if (!foldersByProject[pid]) void loadProjectFolders(pid);
                 }
+                lsSetJSON(LS_KEYS.convSidebarExpandedProjects, [...next]);
                 return next;
             });
         },
