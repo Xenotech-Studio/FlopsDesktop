@@ -412,6 +412,7 @@ def _start_unix_pty_shell(
                 if slave_fd > 2:
                     os.close(slave_fd)
                 os.chdir(cwd)
+                signal.signal(signal.SIGPIPE, signal.SIG_DFL)
                 argv0 = os.path.basename(resolved)
                 os.execve(resolved, [argv0, "-il", script_path], env)
             except Exception:
