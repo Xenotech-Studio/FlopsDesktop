@@ -29,7 +29,7 @@ FlopsDesktop（Electron）**从来不是"纯前端"**：它同时是 **前端 UI
    同机 UI ────────────┼──(IPC, 零传输, 原生层叠)────────────┘   │        │
                        └─────────────────────────────────────────┼────────┘
                                                                   │
-   跨机 UI ──(IPC 本机 → server WS → executor 中继：screencast/input)──┘  ← 标准通路（待实现）
+   跨机 UI ──(HTTP → server → executor 中继：抓帧/输入回传)────────────┘  ← 标准通路（见第十节）
 ```
 
 - **资源（Resource）**：浏览器窗口，宿主在 executor 机器的主进程。
@@ -43,6 +43,24 @@ FlopsDesktop（Electron）**从来不是"纯前端"**：它同时是 **前端 UI
 
 - **主动打开**：`local_browser_navigate(new_tab=true)` / UI 新建标签。
 - **被动接收**：网站自身的跳转（同窗口换页）与 `window.open` / target=_blank（**新建窗口**）必须被**感知并纳入管理**——它们也是这台 executor 上真实存在的窗口资源。
+
+### object 与 session：同一个窗口的两个层次
+
+"窗口"这个词其实盖住了两样寿命完全不同的东西，必须拆开，否则跨设备可见与重启可恢复都无从谈起：
+
+| | **tab-object** | **tab-session** |
+|---|---|---|
+| 是什么 | "在这台 executor 上用浏览器打开某个页面"**这件事** | 活着的 `WebContentsView` 实例 |
+| 身份 | `objectId`，一次分配、永不改变（`win-<16 位十六进制>`） | 无独立身份，由它所属的 object 指代 |
+| 寿命 | 跨进程重启存活，落服务端 Redis | 进程退出 / GC 回收 / 显式关闭即消亡 |
+| 可见性 | 跨设备可见（任何端都能查到） | 只存在于宿主 executor 的主进程内存 |
+| url/title | 是它的**状态**（随导航改变），**不是**身份 | 实时值 |
+
+类比 inode 与 fd：inode 的身份既不是路径（可变的目录项）也不是内容（状态），而是一个分配一次就不变的合成 ID。同理，**用 `url` 做 object 的主键是错的**——导航即换身份、同 URL 多开会塌缩成一个。
+
+**一个 object 同一时刻至多持有 1 个活 session（0 或 1，绝不 1:N）。** 这条约束由 `ensureSession` 单点强制：object 已有活 session 就复用，没有才用**同一个 objectId** 建新 session 回填。两个对话同时恢复同一个 object 会落到同一个 session 上，不会各开一个。
+
+> **历史教训**：早期 objectId 用 `win-${++windowSeq}`（主进程内自增，重启归零），等于把 session 的 ID 当成了 object 的身份，造成两类**静默损坏**：重启后新窗口又叫 `win-1`，上报时覆盖掉上个进程的同名记录（两个无关页面被合并）；恢复影子标签时另分配 ID，原记录既不删也不复用（同一页面出现重复）。`isLegacyWindowId` 至今保留，作为"旧格式 ID 不可复用为 object 身份"的正确性防护。
 
 ### 窗口的双重归属（完全对标 FlowDoc 文件）
 
@@ -63,16 +81,16 @@ FlopsDesktop（Electron）**从来不是"纯前端"**：它同时是 **前端 UI
 ## 三、数据模型（主进程 `browserView.js`）
 
 ```
-// 窗口资源注册表（客观资源，本 executor 机器）
-windows: Map<windowId, {
-  id,                       // 全局唯一窗口 ID（win-N），稳定，区别于历史的 tab-N
-  view, debuggerAttached,   // WebContentsView + 进程内 CDP 状态
+// 窗口资源注册表：key = objectId（稳定身份），value = 当前 session
+windows: Map<objectId, {
+  id,                       // objectId：win-<16 位十六进制>，一次分配永不改变
+  view, debuggerAttached,   // 这就是 session：WebContentsView + 进程内 CDP 状态
   executorId,               // 客观归属：本机 executor id（env.identify 注入）
-  ownerConversationId,      // 主观第一归属：打开它的对话
+  ownerConversationId,      // 主观第一归属：打开它的对话（决定 persist 分区）
   sharedWith: Set<convId>,  // 主观多对多：额外引用它的对话
-  url, title,
+  url, title,               // object 的**状态**（随导航变），非身份
   passive,                  // 被动窗口（站点 window.open/新窗口）vs 主动
-  createdAt, lastAgentAt,   // 生命周期
+  createdAt, lastAgentAt,
 }>
 
 // 对话视图态（消费者列，每对话一列）
@@ -81,9 +99,13 @@ convs: Map<convId, {
   activeWindowId,           // 该对话列当前前台窗口
   visible, bounds,          // 该对话列的显隐 + 锚点矩形（per-conversation，互不影响）
   controlHolder,            // idle|user|agent（turn-taking）
-  lastActivity,             // 生命周期（GC 判据）
+  lastActivity,             // 最后一次任意来源的命令
+  lastAgentAt,              // 最后一次 **agent** 工具调用 —— GC 主判据
+  uiRefs,                   // 当前挂载中的 UI 消费者数（>0 表示有人正在看）
 }>
 ```
+
+- **`windows` Map 本身就是 object→session 的引用**：`has(objectId)` 为真即"该 object 当前有活 session"，天然只能是 0 或 1。因此**不需要单独的 `session_ref` 字段，更不该把它落服务端**——落了会立刻陈旧（进程崩溃时没人去清）。进程重启 → Map 为空 → 所有引用自然归零，**零清理动作**。存活性永远实时问持有资源的那个进程。
 
 - **一个窗口 = 一个 `WebContentsView`（一个原生对象，一个位置）**。同一窗口即便被多个对话引用，**同一时刻至多被一个对话"呈现"**（该对话列可见且把它设为 active）。`applyBounds` 对每个窗口求"呈现它的那个对话"，据其 `bounds`/`visible` 定位显隐；无对话呈现则停在 `DEFAULT_HIDDEN_BOUNDS` 且不可见（保住 layout 供 agent 离屏操作）。
 - **显隐/锚点是 per-conversation 的**（不是模块全局单例）——这是之前"全屏 tab 与左栏共用 view 黑屏"的根因修复：一个对话列隐藏自己绝不波及另一个对话列。
@@ -104,35 +126,63 @@ convs: Map<convId, {
 - `WebContentsView` 无 `setIgnoreMouseEvents`，故输入护盾用**页内覆盖层**实现（CDP 真实点击派发前后短暂开合）。
 - Agent 点击/输入对目标 ref 注入瞬态高亮 + `scrollIntoView`。
 
-## 六、生命周期
+## 六、生命周期归属：资源归对话，消费者只 attach/detach
 
-- **创建**：任一消费者（agent 或 UI）首次命中即惰性建对话视图态；窗口由 `tab.new`/`navigate` 或被动 `window.open` 创建。
-- **owner 建模为对话**：窗口第一归属是打开它的对话。
-- **销毁**：
-  - UI 显式：`ChatConversationPanel` 卸载 / 对话删除 → `group.destroy`（`releaseConversation`）：解引用该对话的窗口，无任何对话再引用的窗口销毁其 `WebContentsView`。
-  - **idle-TTL GC**：主进程周期性清扫，回收"孤儿对话"——agent 创建但无 UI 呈现、且 `lastActivity` 超过 TTL 的对话（连带其独占窗口）。解决"agent 在从未被 UI 打开的对话里用了浏览器 → 组永不回收"的泄漏。
-  - 应用退出：`destroyAll`。
-- **agent 会话结束显式信号**：当前无（后端不下发"某对话 agent run 结束"到执行端）。由 idle-TTL GC 兜底回收；显式信号列为后续项。
+这是本设计里最容易写反的一处，单独立规。
 
-## 七、跨机（UI ≠ executor）：现状与降级
+**窗口归属「对话」**（agent 的工作上下文），**不归属任何 UI**。三类消费者——agent 工具、本机 UI、跨机中继 UI——一律只 attach/detach，**谁都不拥有它**。
 
-- **现状缺陷**：`CobrowserPane` 只走**本机 IPC**，驱动的是**本机**主进程的窗口组。Agent 却在**路由到的 executor 机器**上操作窗口。二者是两台机器上的两个 `WebContentsView`。`browser:state`/`agent-activity` 广播只发本机渲染层（`getMainWindow()`）。因此跨机时：agent 能看到页面（截图经 core→WS→server→LLM），**人看不到**；接管/turn-taking 作用在本机组，对 agent 用的远端组**无效**。
-- **本期处理（检测 + 优雅降级）**：UI 侧比较"本机 executor id"与"该对话浏览器路由到的 executor id"；不一致时**灰化 cobrowser 列并提示**"浏览器运行在执行端 X，此界面不在同一台设备，暂无法直连显示"，**不做静默错误**（不再默默显示无关的本机空浏览器）。
-- **完整跨机中继（后续）**：远端主进程经 server WS 把窗口的 CDP `Page.startScreencast` 帧中继给远端 UI 渲染到 `<canvas>`，UI 的点击/键盘转成 CDP `Input.*` 回传。代价：失去原生层叠/GPU 合成与"就是你本人的浏览器"的登录直觉，仅在跨机路径启用；同机仍走后门。
+由此，回收只由三件事触发，别无其他：
+
+| # | 触发 | 落点 |
+|---|---|---|
+| ① | **显式关闭** | agent 的 `local_browser_tabs(op=close)` / 用户点标签 × → `tab.close` |
+| ② | **对话被永久删除** | `conversation.clearStorage`（连带清该对话的 persist 分区） |
+| ③ | **纯 idle 兜底** | 主进程 `gcSweep`，判据见第十一节 |
+
+推论，每一条都曾被写反过：
+
+- **UI 挂载/卸载绝不销毁资源**。会话面板卸载只减引用计数（`conversation.detachUI`），**不再** `group.destroy`。人类关掉对话面板不该把 agent 正在用的窗口连页面带登录态一起拆了。
+- **UI 也不创建资源**。"面板打开了而标签列表是空的"不构成开一个窗口的理由——`CobrowserPane` 打开时只读状态，无活标签则显示空态，由用户点影子标签恢复或点「＋」显式新建。
+- **"有没有人看过"不影响寿命**。GC 判据是最后一次**真实使用**，与 UI 是否存在过无关。
+- **run 结束 ≠ 窗口该死**。窗口归属对话而非某一次 run，下一轮 agent 很可能接着用同一个页面。服务端在 run 落幕时下发的 `conversation.reapIfOrphan` 只是**提前触发一次判定**，判据与 idle GC 完全一致（见第十一节）。
+
+`destroyConversationResources`（原名 `releaseConversation`，改名以免再被误当作"释放引用"）是唯一的破坏性入口，只允许上述三条路径与应用退出 `destroyAll` 调用。
+
+## 七、跨机（UI ≠ executor）：消费者分级
+
+同一个对话的浏览器只可能活在**某一台** executor 上，而看它的人可能坐在另一台机器前。两种消费者身份：
+
+- **特权消费者（同机）**：目标 executor 就是本机 → 走 IPC 后门直连 `WebContentsView`，原生层叠、零帧传输、原生输入。
+- **普通消费者（跨机）**：目标 executor 是另一台 → 走 server 中继（第十节的轮询-RPC）：抓帧回传渲染到 `<canvas>`，点击/键盘转 CDP `Input.*` 回传。代价是失去原生层叠/GPU 合成，以及"就是你本人的浏览器"那种登录直觉。
+
+判定"目标是哪台"见第十三节。两条降级：
+
+- **目标离线**：徽标转警示色并**停止轮询**（不空转打服务器），画面停在最后一帧。
+- **执行端无 `executor.browser` 能力**：见第八节。
+
+> 早期这里是个已修复的缺陷：`CobrowserPane` 只走本机 IPC，而 agent 在路由到的那台机器上操作窗口，二者是两台机器上的两个 `WebContentsView`——agent 看得到页面（截图经 core→server→LLM），**人看到的却是本机那个无关的空浏览器**，接管/turn-taking 也作用错了对象。
 
 ## 八、无能力优雅降级（已有，保留）
 
 执行端不具备 `executor.browser`（非桌面/无浏览器桥）时：Agent 侧工具在能力门（`chat_toolset.py` 可见性过滤 + `server.py` 执行期校验）不暴露/拒绝；UI 侧 `browser` API 不可用时 `CobrowserPane` 显示"当前环境不支持内建浏览器"。保持不变。
 
-## 九、现状差距 → 本次改造对照
+## 九、演进记录（历次修正 → 现状）
 
-| 差距 | 改造 |
+保留这张表是因为其中几条是**反直觉的、修反过一次的**设计，值得让后来者看到为什么是现在这样。
+
+| 曾经的问题 | 现在的做法 |
 |---|---|
-| 窗口是惰性 Map 条目，非资源实体（无全局 ID、无 owner 记录、无反查） | 窗口资源注册表：`windowId` + `ownerConversationId` + `sharedWith` + 双向索引 |
-| 被动窗口（站点 `window.open`/新窗口）无感知 | `setWindowOpenHandler` + `did-create-window` 纳入注册，标 `passive`，归属父窗 owner 对话 |
-| 多对话共享窗口缺失（一窗只属一组） | `window.share`/`window.unshare` + `windows.forConversation`/`conversations.forWindow` |
-| 生命周期：孤儿组无人回收、无 agent 结束信号 | owner=对话；`releaseConversation`；idle-TTL GC 回收孤儿对话；显式 agent-end 信号列后续 |
-| 跨机 split-brain 静默 | UI 侧检测 executor id 不一致 → 灰化 + 提示；完整中继列后续 |
+| 窗口是惰性 Map 条目，非资源实体（无全局 ID、无 owner 记录、无反查） | 资源注册表：稳定 `objectId` + `ownerConversationId` + `sharedWith` + 双向索引 |
+| 被动窗口（站点 `window.open`/新窗口）无感知 | `setWindowOpenHandler` 纳入注册，标 `passive`，归属父窗 owner 对话 |
+| 多对话共享窗口缺失（一窗只属一组） | `window.share`/`window.unshare` + 双向查 |
+| `objectId` 用进程内自增 `win-N`，重启归零 → 记录互相覆盖、恢复产生重复 | 一次分配、永不改变的 `win-<16 位十六进制>`（第二节） |
+| 一个 object 可能被开出多个活 session | `ensureSession` 单点强制 0/1（第二节） |
+| 生命周期绑 UI：面板卸载即销毁；"没被 UI 打开过"的对话 3 分钟就回收 | 资源归对话，消费者只 attach/detach；GC 判据换成最后一次真实使用（第六、十一节） |
+| agent 命中无窗口的对话 → 凭空造空白窗口，静默换掉工作台 | 先按服务端记录恢复原 URL + 原分区（第十四节） |
+| 跨机 split-brain 静默（两台桌面端互相看不见） | 按对话绑定/窗口物理位置判定目标 + 设备分组行（第十三节） |
+| 跨机时人看不到画面 | 轮询-RPC 中继（第十节） |
+| run 结束无信号，靠短 TTL 猜 | 落幕下发 `reapIfOrphan` 提前触发判定（第十一节） |
 
 ## 十、跨机中继（已实现：轮询-RPC 模型）
 
@@ -140,16 +190,43 @@ convs: Map<convId, {
 
 - **通路**：`CobrowserPane` → `POST /api/cobrowser/exec {device_id, conversation_id, command, args}` → server `_send_run_tool_and_wait_stream(local_browser_relay, ...)` → executor `_run_local_browser_relay`（白名单命令，origin=user）→ `call_browser` → 主进程 `execCommand` → 窗口组。
 - **下行帧**：`frame.grab` 用 CDP `Page.captureScreenshot(jpeg)` 抓当前活动窗口一帧（隐藏窗口也能离屏取），带 `cssW/cssH` 视口尺寸；UI ~5fps 轮询（in-flight 守卫）绘制到 `<canvas>`，并从帧结果同步标签条/接管态。
+  - **抓帧不得有副作用**：远端该对话可能一个活 session 都没有（进程重启后服务端记录还在，`WebContentsView` 早没了）。此时如实返回 `{ok:true, empty:true}`，UI 显示"该设备上这个对话当前没有打开的浏览器窗口"的空态。**绝不能**为了截图而当场新建窗口——旧实现走 `ensureActiveWindow`，于是用户"切到远端看看"变成"在远端凭空开了个 `about:blank`"。
 - **上行输入**：canvas 鼠标/滚轮/键盘按 `cssW/cssH` 映射成窗口 CSS 像素 → `input.click/move/scroll/key/type` → CDP `Input.*`。origin=user → turn-taking 视作用户。
 - **鉴权**：复用 executor WS + token（`_cocoder_require_online_executor` 校验 `executor.browser`）；`conversation_id` 穿透命中窗口组。
 - **同机不变**：`isCross=false` 仍走原生 `WebContentsView` 层叠快路径，零传输。
 - **权衡/后续**：轮询帧率有往返上限（server 中转，非推流）；可后续升级为 `Page.startScreencast` 推流 + WS 长连提升帧率/降带宽；断线重连由轮询天然容错。
 
-## 十一、生命周期回收（已实现）
+## 十一、idle-TTL 回收：判据与取值
 
-- UI 显式：`ChatConversationPanel` 卸载 → `group.destroy`；对话删除 → `conversation.clearStorage`（释放 + 清该对话独立分区存储）。
-- **分档 idle-TTL GC**：纯 agent 孤儿组（从未有过 UI，`hadUI=false`）短 TTL（3min）快速回收；有过 UI 但已卸载的长 TTL（30min）兜底；`uiRefs>0` 或可见的永不回收。
-- **显式信号命令**：`conversation.reapIfOrphan`（relay 白名单内）供后端在"对话 agent run 结束"时下发即时回收孤儿组。**注**：为不触碰 chat_v2 内核 golden run 路径，暂未在服务器 run 生命周期内注入触发点；3min 短 TTL 已实现同等效果，服务器侧触发作为可选后续。
+第六节定了"谁有权销毁"，这里定"闲置多久才收"。
+
+### 判据
+
+`gcSweep` 每 5 分钟扫一次，逐个对话看三条：
+
+```
+uiRefs > 0        → 跳过（有消费者正在看）
+visible           → 跳过（正在呈现）
+now - max(lastAgentAt, lastActivity) <= IDLE_TTL_MS → 跳过
+否则 destroyConversationResources(convId)
+```
+
+- 判据是**最后一次真实使用**——agent 工具调用或用户操作，取二者较新。`lastAgentAt` 在 `runCommand` 入口按 `origin === "agent"` 刷新。
+- "有消费者正在看就不收"**不等于**"UI 拥有资源"：它只表达"有人正在用"。区别在于**没有 UI 绝不缩短寿命**——早期按 `hadUI` 分两档（没被 UI 打开过的对话 3 分钟、有过的 30 分钟）已彻底删除，那等于让"有没有人类看过"决定 agent 资源的寿命。
+- `conversation.reapIfOrphan`（relay 白名单内、服务端 run 落幕时下发）用**同一套判据**，只是提前触发，不会杀掉还热着的资源。
+
+### TTL 取值：默认 2 小时
+
+`IDLE_TTL_MS` 默认 120 分钟，可用环境变量 `FLOPS_COBROWSER_IDLE_TTL_MIN` 覆盖，夹在 `[5min, 24h]`。这是工程判断而非实测值，权衡如下：
+
+- **被回收的代价（决定下限）**：object 记录留在服务端，下次 agent 命中会按原 URL + 原 owner 分区重新绑定一个 session（第十四节），**登录态因此保留**。真正丢的只是 URL 之外的页内状态——滚动位置、已填表单、SPA 客户端状态。所以"被回收"是**可恢复的降级**，不再是早期那种"agent 静默换了个空白工作台"的硬故障，下限可以比过去激进。
+- **不回收的代价（决定上限）**：每个 session 是一个 Chromium 渲染进程，几十到上百 MB，全压在用户自己或另一台执行端的机器上。
+
+取值只需覆盖"同一件事的自然间隔"：问一句、走开吃个饭回来接着问，是 1~2 小时量级；隔夜再回来本就该算新一轮，丢掉页内状态可以接受。
+
+### 服务端 run 落幕信号
+
+`server.py::_on_session_run_cleared`（run 落幕的产品语义层，**非** chat_v2 内核路径）向持有该对话窗口的执行端下发 `conversation.reapIfOrphan`。三层保护确保不影响落幕流程：后台 fire-and-forget，不 await 不抛错；**先查该对话有没有窗口记录，没有就直接返回**（绝大多数 run 走这条，完全不打扰执行端）；只发给记录里实际持有窗口的 executor，离线/超时静默忽略。
 
 ## 十二、每对话独立浏览器分区（已实现）
 
@@ -157,29 +234,40 @@ convs: Map<convId, {
 - **登录态隔离影响**：不同对话的 cookie/localStorage 互相隔离（对话 A 登录不带到 B），换来隐私/串号隔离；代价是同一站点在不同对话各自登录一次。共享窗口沿用 owner 分区（同一 `WebContentsView` 只有一个分区）。
 - **清理**：对话永久删除时 `session.fromPartition(...).clearStorageData()` 清盘；普通关闭/切走保留分区登录态供切回复用。
 
-## 十三、跨机判定：以「对话绑定的执行端」为准（已实现）
+## 十三、跨机判定：以「浏览器实际在哪台机器」为准（已实现）
 
 早期判据是「本机是不是 browser executor」，有一个致命漏判：**两台桌面端都上报 `executor.browser`
 时，双方都自认同机**，各自驱动各自本机的 `WebContentsView`，谁也看不到对方的窗口，且连降级提示
 都不出（agent 明明在另一台上操作）。
 
-现判据改为**该对话的浏览器会落到哪台执行端**，镜像后端 `local_*` 路由优先级
-（`backend/tools/executor_routing.py::_bound_executor_id_from_conversation` + `server.py` 的
-`active_device_id` 解析）：
+现判据改为**该对话的浏览器实际落在哪台执行端**。判定是纯函数 `src/lib/cobrowserRouting.js::deriveBrowserTarget`（抽出来是因为这段逻辑错过一次且肉眼难辨，必须能被单独验证），优先级从高到低：
 
 ```
-显式绑定（session_default_device_id / session_default_executor_id / active_device_id …）
-  > 唯一在线执行端 > 唯一注册执行端 > 不明确
+0. 用户手动切换的查看目标（点了设备分组行）           —— 视图层显式选择
+1. 对话显式绑定的执行端（session_default_device_id…）  —— 与 agent 侧 local_* 路由一致
+2. **窗口的物理位置**：本机有该对话的窗口 → 本机；否则 → 持有窗口的远端（多台取最近活跃）
+3. 无任何窗口记录 → 纯路由镜像：唯一在线 > 唯一注册 > 不明确降级
 ```
 
-- 目标 == 本机 → 同机后门（原生 `WebContentsView`，零传输）。
-- 目标 != 本机且目标具备 `executor.browser` → **跨机中继**（第十节的轮询-RPC）。
-- 目标离线 → 徽标转警示色并停止轮询，不空转。
-- **不明确**（多台在线且本对话未绑定）→ 不猜：本机有浏览器能力就留在同机（用户仍可手动浏览），
-  否则才指向唯一的在线浏览器执行端。与 agent 侧「多台在线必须先 `select_default_executor`」一致。
+**第 2 条是关键**。只按第 1、3 条判定会出现自相矛盾的状态：`isCross=false`（自认同机、显示本机原生浏览器），标签条里却混着另一台机器的窗口——"驱动哪台"（单数判定）与"窗口在哪台"（复数事实）用了两个不同的事实源。二者必须由同一个事实源决定。
 
-绑定值由前端从会话 meta 读取（`ChatConversationPanel.readConvDefaultDeviceId` → `CobrowserPane`
-的 `boundDeviceId` prop），服务端 GET 会话时已镜像下发，无需新增接口。
+- 目标 == 本机 → 同机后门；目标 != 本机 → 跨机中继。
+- **持有过该对话窗口 = 它确实是浏览器执行端**，即便此刻离线也据此判跨机；在线与否交给离线徽标表达，不能因为对端离线就退回"同机"这个错误结论。
+- **不明确**（多台在线、未绑定、且该对话还没有任何窗口）→ 不猜：本机有浏览器能力就留在本机（用户仍可手动浏览，开出来的窗口会立刻让第 2 条命中本机），否则才指向唯一的在线浏览器执行端。与 agent 侧"多台在线必须先 `select_default_executor`"一致。
+- **用户的显式选择即便设备不在注册表也要尊重**（本机 core 未注册、远端已注销等）；静默忽略会让"点了本机没反应"——自动判定会因为"本机没有该对话的窗口"立刻把目标推回远端。
+
+绑定值由前端从会话 meta 读取（`ChatConversationPanel.readConvDefaultDeviceId` → `CobrowserPane` 的 `boundDeviceId` prop），服务端 GET 会话时已镜像下发，无需新增接口。
+
+### 标签条是两层：先选设备，再选该设备上的窗口
+
+```
+[本机 6] [XENO-PC 2]        ← 设备分组行（仅当对话跨机器有窗口时出现）
+ 前馈GS │ Flops短信 │ …      ← 只列**当前所选设备**的窗口
+```
+
+一个标签条不可能同时是"本机实时列表"和"远端列表"。早期把远端窗口作为对等条目混进本机标签条，等于让一次点击同时承担"切设备"和"切标签"两个语义，内容区与选中态必然各说各话。拆成两层后，标签条永远只表示当前所选设备的窗口，与内容区显示的机器严格一致，**矛盾态从结构上不可构造**。
+
+> 实现注意：切换设备时必须立刻清空上一台的 `tabs`。两台机器的 objectId 各自独立，留着旧列表会让"实时/影子"判断张冠李戴。
 
 ## 十四、窗口状态的服务端持久化（已实现）
 
@@ -193,8 +281,11 @@ convs: Map<convId, {
 - `cobrowser:conv:{uid}:{cid}` → Set[window_id]（对话 → 窗口）
 - `cobrowser:exec:{uid}:{eid}` → Set[window_id]（执行端 → 窗口，供显式对账）
 
-`window_id` 由执行端命名空间化为 `{executorId}:{win-N}`——主进程内序号是 per-process 的，
-两台机器都会产出 `win-1`，不加前缀会在服务端互相覆盖。记录 30 天 TTL，每次写入刷新。
+`window_id` 由执行端命名空间化为 `{executorId}:{objectId}`。`objectId` 本身已是全局唯一的随机串，
+前缀保留是为了服务端按执行端索引与日志可读性。记录 30 天 TTL，每次写入刷新。
+
+**落服务端的是 object，不是 session**：归属 + url/title 这层元数据。session 实例不出宿主进程，
+它的存活性也不落库（第三节）。
 
 > 注意：`redis_client_user` 是 `decode_responses=False`，`smembers` 返回 `set[bytes]`。
 > 存储层的 `_s()` 必须解码 bytes，否则 `str(b"win-1")` 得到 `"b'win-1'"`，索引全部对不上。
@@ -206,29 +297,48 @@ convs: Map<convId, {
   `POST /api/cobrowser/windows/sync`。凭据（server base + token）随 `env.identify` 由渲染层注入——
   主进程自身没有用户 token，与 `executorId` 同一注入点。
 - **下行**：`GET /api/cobrowser/windows?conversation_id=` （对话 → 窗口）、
-  `GET /api/cobrowser/windows/{window_id}`（窗口 → 对话，反查）。
+  `GET /api/cobrowser/windows/{window_id}`（窗口 → 对话，反查）。主进程侧的读取通路是
+  `fetchConvRecords`（与 `postSync` 对称），**3s 超时**，拿不到就退回新建，绝不让 agent 的工具
+  调用挂在网络上；带 **30s 负缓存**（只缓存"查不到"与"查询失败"——查到记录必然紧跟一次恢复，
+  之后就走不回这条冷路径了。没有它的话，一个从没开过浏览器的对话里 agent 每条命令都要白等
+  一次往返，离线时是满 3 秒）。
 
-### 「看得到」≠「驱动得了」
+### 影子标签 = object 有记录、但当前无活 session
 
-`WebContentsView` 物理上只能在它自己的 executor 机器上存在。因此 UI 把两类东西分开呈现：
+`WebContentsView` 物理上只能在它自己的 executor 机器上存在。标签条里的每一项都是一个 object，
+按有没有活 session 分两种呈现：
 
-| 呈现 | 含义 | 可操作性 |
+| 呈现 | 含义 | 点击行为 |
 |---|---|---|
-| 实时标签 | IPC/中继拿到的真活窗口 | 完全可驱动 |
-| 影子标签 · 未恢复（虚线 + ↻） | 服务端有记录、属于本对话绑定的执行端，但那台机器重启后没了 | 点击**惰性重建**（就地重开该 URL） |
-| 影子标签 · 远端（虚线 + ⃠） | 记录属于另一台执行端 | **只可见**，点击不动作，tooltip 说明须切换本对话默认执行端 |
+| 实时标签（实线） | 当前所选设备上的活 session | 切换/操作，完全可驱动 |
+| 影子标签（虚线 + ↻） | 服务端有记录、该设备上却没有活 session（多为进程重启后遗留） | **就地恢复**：按记录的 URL + objectId 重新绑定一个 session（走 `ensureSession`，1:1 复用） |
+
+影子标签**只列当前所选设备的**——别的设备的窗口归它自己的分组（第十三节），不混进来。
 
 **惰性而非自动恢复**是刻意的：启动即自动重开 N 个页面会静默发起一堆网络请求、触发登录/弹窗/
 自动播放，不该是默认行为。
+
+### agent 命中无窗口的对话：按记录恢复，不凭空造
+
+`ensureActiveWindow` 在对话一个活 session 都没有时（进程重启过、被 idle-GC 回收过），**先查服务端
+记录恢复**：取最近更新的一条，按其 `url` + **原 `owner_conversation_id`** 走 `ensureSession` 重新
+绑定；查不到记录才新建 `HOME_URL`。
+
+- 用原 owner 而非当前对话，是因为它决定 persist 分区——换了就静默丢登录态。
+- 只恢复**一条**：批量重开 N 页同样会触发一堆请求与登录弹窗。其余留作影子标签，由 agent
+  （`tab.list` 能看到）或用户按需恢复。
+- 旧实现直接 `createWindow(HOME_URL)`：agent 上一轮开的页面、登录态、滚动位置全没了，却拿到
+  一个"看起来正常"的空白窗口——**静默换工作台**，比报错难查得多。
 
 ### 生命周期：什么时候删记录
 
 这是本期最容易写错的一处，`destroyWindow(wid, {forget})` 显式区分：
 
 - `forget=true`（**显式关闭**：`tab.close`、`window.unshare` 掉最后一个引用）→ 连服务端记录一起删。
-- `forget=false`（**隐式回收**：应用退出 `destroyAll`、idle-TTL GC、面板卸载 `releaseConversation`）
-  → 只回收本机原生资源，**服务端记录保留**。默认即 false——应用退出走的正是 `destroyAll`，
-  若默认删记录，退出即清空，"重启可恢复"就是空话。
+- `forget=false`（**隐式回收**：应用退出 `destroyAll`、idle-TTL GC）→ 只回收本机原生资源（session），
+  **object 记录保留**。默认即 false——应用退出走的正是 `destroyAll`，若默认删记录，退出即清空，
+  "重启可恢复"就是空话。
+  （注：面板卸载已**不再**销毁任何资源，见第六节，因此不在此列。）
 - 对话永久删除 → `server.py::delete_conversation` 调 `clear_conversation`：只属于该对话的窗口整条
   删除，被其它对话共享的只摘引用并把 owner 顺位移交。
 
@@ -246,9 +356,34 @@ convs: Map<convId, {
 
 跨设备"看到"的是"这个对话开过什么"，不是"把登录好的会话搬过去"。
 
-## 十五、遗留 / 后续项
+## 十五、legacy 记录清理：一次性脚本，不是常驻机制
+
+早期的 `win-N` 自增 ID 记录（第二节）已无法与任何活 session 对应，只会当僵尸影子挂在标签条上。
+
+**代码里没有任何常驻的 legacy 清理路径**——不在读路径惰性删、不在执行端上线时扫。这是刻意的：
+一次性的数据订正不该固化成永久代码，否则每次读都要为一个早晚归零的历史包袱付出判断成本。
+
+清理入口只有 `backend/scripts/purge_legacy_cobrowser.py`：
+
+```bash
+python3 backend/scripts/purge_legacy_cobrowser.py           # 预览（默认）
+python3 backend/scripts/purge_legacy_cobrowser.py --apply   # 执行
+```
+
+**默认 dry-run，必须显式 `--apply`**——全局删除脚本误跑的代价不对称。安全边界：只删 objectId 段
+匹配 `^win-\d+$` 的；用 `SCAN` 游标不用 `KEYS`（后者阻塞 Redis）；记录键 + `conv` 索引 + `exec`
+索引三处一并清；索引里的悬挂 legacy 引用（记录键已过期而索引还留着）也扫掉；不碰任何非
+`cobrowser:` 前缀的键。
+
+运行时仅保留 `isLegacyWindowId` 作为**正确性防护**（旧格式 ID 不可复用为 object 身份），它不做
+任何清理动作。
+
+## 十六、遗留 / 后续项
 
 1. 跨机中继升级为 CDP screencast 推流 + WS 长连（更高帧率/更低带宽），替代当前轮询-RPC。
-2. 服务器 run 生命周期内注入 `conversation.reapIfOrphan` 触发点（当前用 3min 短 TTL 达到同等回收，未触碰 golden run 路径）。
-3. 窗口列表下行目前是 15s 轮询（`CobrowserPane`），另一端开窗口最多 15s 后可见；可后续走既有推送通道即时化。
-4. 影子标签的惰性重建只还原 URL，不还原滚动位置/表单态/历史栈（`WebContentsView` 无法跨进程迁移）。
+2. 窗口列表下行目前是 15s 轮询（`CobrowserPane`），另一端开窗口最多 15s 后可见；可后续走既有推送通道即时化。
+3. 影子标签的恢复只还原 URL，不还原滚动位置/表单态/历史栈（`WebContentsView` 无法跨进程迁移）。
+4. `ensureActiveWindow` 只自动恢复最近一条；若 agent 上一轮开了多个页面协同工作，其余需它自己
+   `tab.list` 看到影子后按需恢复。
+5. `IDLE_TTL_MS` 的 2 小时是工程判断而非实测值（第十一节已列权衡）；有 env 旋钮，实际用下来
+   不合适直接调，不必改代码。
