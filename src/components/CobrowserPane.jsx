@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, RotateCw, Plus, X, Globe, Maximize2, Hand, Play, MonitorOff } from "lucide-react";
+import { ArrowLeft, ArrowRight, RotateCw, Plus, X, Globe, Maximize2, Hand, Play, Monitor, MonitorOff } from "lucide-react";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import { cocoderListDevices } from "../lib/cocoderFs.js";
+import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget } from "../lib/cobrowserRouting.js";
 
 const HOME_URL = "https://www.bing.com";
 const GLOBAL_GROUP = "__global__";
@@ -43,80 +44,91 @@ export default function CobrowserPane({
   const myGroupKey = groupKeyOf(conversationId);
   const localDeviceId = String(session?.device_id || "").trim();
 
-  // 跨机判定（UI≠executor）：浏览器是 executor 上的本地资源。判据是**该对话的浏览器会落到哪台
-  // 执行端**，而不是「本机有没有浏览器能力」——镜像后端 local_* 路由优先级
-  // （backend/tools/executor_routing.py::_bound_executor_id_from_conversation + server.py 的
-  // active_device_id 解析）：显式绑定（session_default_device_id…）> 唯一在线 > 唯一注册 > 不明确。
-  //
-  // 旧实现按「本机是不是 browser executor」判定：两台桌面端都上报 executor.browser 时双方都自认
-  // 同机，各自驱动各自本机的 WebContentsView，谁也看不到对方的窗口，且连提示都不出（架构文档
-  // §13 遗留项 #3 的「本机也是浏览器执行端但绑到远端」漏判）。
-  const [routing, setRouting] = useState(null);
+  // ── 在线执行端列表 ───────────────────────────────────────────────────────────
+  const [devices, setDevices] = useState([]);
   useEffect(() => {
     if (!session) return undefined;
     let alive = true;
-    (async () => {
-      let list = [];
+    const pull = async () => {
       try {
-        list = (await cocoderListDevices({ session })) || [];
+        const list = await cocoderListDevices({ session });
+        if (alive) setDevices(Array.isArray(list) ? list : []);
       } catch {
-        if (alive) setRouting(null);
-        return;
+        /* 抖动：保留上一次结果 */
       }
-      if (!alive) return;
-      const hasBrowser = (d) => Array.isArray(d?.capabilities) && d.capabilities.includes("executor.browser");
-      const online = list.filter((d) => d.online);
-      const bound = String(boundDeviceId || "").trim();
-
-      let target = bound ? list.find((d) => d.deviceId === bound) || null : null;
-      if (!target && online.length === 1) target = online[0];
-      if (!target && list.length === 1) target = list[0];
-
-      if (target) {
-        setRouting({
-          targetId: target.deviceId,
-          targetName: target.name || target.deviceId,
-          targetOnline: !!target.online,
-          targetHasBrowser: hasBrowser(target),
-          ambiguous: false,
-        });
-        return;
-      }
-
-      // 不明确（多台在线、本对话未绑定）：agent 侧此时也会要求先 select_default_executor，
-      // 不会静默选一台。UI 同样不猜：本机有浏览器能力就留在同机（用户仍可手动浏览）；
-      // 本机没有、而恰好只有一台远端浏览器执行端在线时才指向它。
-      const browserDevs = online.filter(hasBrowser);
-      const localIsBrowser = !!localDeviceId && browserDevs.some((d) => d.deviceId === localDeviceId);
-      if (localIsBrowser || browserDevs.length !== 1) {
-        setRouting({
-          targetId: localDeviceId,
-          targetName: "",
-          targetOnline: true,
-          targetHasBrowser: localIsBrowser,
-          ambiguous: true,
-        });
-        return;
-      }
-      setRouting({
-        targetId: browserDevs[0].deviceId,
-        targetName: browserDevs[0].name || browserDevs[0].deviceId,
-        targetOnline: true,
-        targetHasBrowser: true,
-        ambiguous: true,
-      });
-    })();
+    };
+    void pull();
+    // 在线态会变（对端上下线直接影响 isCross/离线徽标），与窗口列表同频刷新即可。
+    const t = setInterval(() => void pull(), 15000);
     return () => {
       alive = false;
+      clearInterval(t);
     };
-  }, [session, localDeviceId, boundDeviceId]);
+  }, [session]);
+
+  // ── 服务端窗口记录（跨设备可见 + 重启可恢复）────────────────────────────────
+  // 主进程注册表是本机内存，重启即失忆、跨设备互不可见。服务器上那份是**元数据**镜像：
+  // 这个对话在哪些执行端上开过哪些窗口。它同时是下面跨机判定的输入——「窗口在哪台机器」
+  // 是客观事实，必须由它来决定「这一列显示哪台机器的浏览器」。
+  const [serverWindows, setServerWindows] = useState([]);
+  const fetchServerWindows = useCallback(async () => {
+    const base = String(session?.server_base_url || "").replace(/\/+$/, "");
+    const tok = String(session?.access_token || "").trim();
+    const cid = String(conversationId || "").trim();
+    if (!base || !tok || !cid) return;
+    try {
+      const res = await fetch(`${base}/api/cobrowser/windows?conversation_id=${encodeURIComponent(cid)}`, {
+        headers: { Authorization: `Bearer ${tok}` },
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      setServerWindows(Array.isArray(data?.windows) ? data.windows : []);
+    } catch {
+      /* 离线/抖动：保留上一次结果，下一拍再刷 */
+    }
+  }, [session?.server_base_url, session?.access_token, conversationId]);
+
+  useEffect(() => {
+    if (!paneActive) return undefined;
+    void fetchServerWindows();
+    // 另一端开窗口不会推送到这里，低频轮询即可（标签条不是高频信息）。
+    const t = setInterval(() => void fetchServerWindows(), 15000);
+    return () => clearInterval(t);
+  }, [paneActive, fetchServerWindows]);
+
+  /** 用户手动切换的查看目标（点「影子·远端」标签切到那台机器看）。这是**视图选择**，
+   *  不改变 agent 的路由（agent 走服务端会话绑定）。换对话时清空。 */
+  const [viewTargetOverride, setViewTargetOverride] = useState("");
+  useEffect(() => setViewTargetOverride(""), [conversationId]);
+
+  /** 该对话的窗口按执行端分布：executorId → {count, lastAt}。这是「浏览器物理上在哪」的事实。 */
+  const windowsByExecutor = useMemo(() => groupWindowsByExecutor(serverWindows), [serverWindows]);
+
+  // 跨机判定（UI≠executor）：浏览器是 executor 上的本地资源，这一列同一时刻只能显示**一台**机器的。
+  //
+  // 判据优先级（越靠前越权威）：
+  //   0. 用户手动切换的查看目标（点了影子·远端标签）——视图层的显式选择。
+  //   1. 对话显式绑定的执行端（session_default_device_id…）——与 agent 侧 local_* 路由一致。
+  //   2. **该对话的窗口实际在哪台执行端**：本机有窗口 → 本机（原生快路径）；否则指向持有窗口的
+  //      远端执行端 → 走中继。
+  //   3. 无任何窗口记录时才回到纯路由镜像：唯一在线 > 唯一注册 > 不明确降级。
+  //
+  // 第 2 条是本次修复的核心。此前 ambiguous 分支只要「本机有浏览器能力」就把目标钉在本机，
+  // 完全不看窗口在哪，于是出现自相矛盾的状态：isCross=false（自认同机、显示本机原生浏览器），
+  // 标签条里却混进 XENO-PC 上的窗口并标成「影子·远端」。「驱动哪台」（单数判定）和
+  // 「窗口在哪台」（复数事实）两个维度脱节——两者必须由同一个事实源决定。
+  const routing = useMemo(
+    () => deriveBrowserTarget({ devices, windowsByExecutor, localDeviceId, boundDeviceId, viewTargetOverride }),
+    [devices, windowsByExecutor, localDeviceId, boundDeviceId, viewTargetOverride],
+  );
 
   const targetDeviceId = routing?.targetId || "";
-  // 跨机 = 目标执行端存在、不是本机、且它确实具备浏览器能力（否则中继无对端，退回本机手动浏览）。
-  const isCross = !!targetDeviceId && !!localDeviceId && targetDeviceId !== localDeviceId && !!routing?.targetHasBrowser;
+  const isCross = isCrossTarget(routing, localDeviceId);
   const crossDeviceId = isCross ? targetDeviceId : "";
   const crossDeviceName = routing?.targetName || targetDeviceId;
   const crossOffline = isCross && !routing?.targetOnline;
+  /** 本机是否还持有该对话的窗口（用于「切回本机」入口：跨机查看时给一条回来的路）。 */
+  const localHasWindows = !!localDeviceId && (windowsByExecutor.get(localDeviceId)?.count || 0) > 0;
   const anchorRef = useRef(null);
   const canvasRef = useRef(null);
   const relayBusyRef = useRef(false);
@@ -153,38 +165,6 @@ export default function CobrowserPane({
     [isCross, relay, browser, conversationId],
   );
 
-  // ── 服务端窗口记录（跨设备可见 + 重启可恢复）────────────────────────────────
-  // 主进程注册表是本机内存，重启即失忆、跨设备互不可见。服务器上那份是**元数据**镜像：
-  // 这个对话在哪些执行端上开过哪些窗口。它与实时标签条合并展示，但二者性质不同：
-  //   实时标签（IPC/中继拿到）  = 真活着的 WebContentsView，可驱动；
-  //   服务端记录里没有对应实时项 = 「未恢复」（本执行端重启后遗留）或「在别的设备上」。
-  // WebContentsView 物理上只能在其 executor 机器上重建，所以「看得到」不等于「驱动得了」。
-  const [serverWindows, setServerWindows] = useState([]);
-  const fetchServerWindows = useCallback(async () => {
-    const base = String(session?.server_base_url || "").replace(/\/+$/, "");
-    const tok = String(session?.access_token || "").trim();
-    const cid = String(conversationId || "").trim();
-    if (!base || !tok || !cid) return;
-    try {
-      const res = await fetch(`${base}/api/cobrowser/windows?conversation_id=${encodeURIComponent(cid)}`, {
-        headers: { Authorization: `Bearer ${tok}` },
-      });
-      if (!res.ok) return;
-      const data = await res.json();
-      setServerWindows(Array.isArray(data?.windows) ? data.windows : []);
-    } catch {
-      /* 离线/抖动：保留上一次结果，下一拍再刷 */
-    }
-  }, [session?.server_base_url, session?.access_token, conversationId]);
-
-  useEffect(() => {
-    if (!paneActive) return undefined;
-    void fetchServerWindows();
-    // 另一端开窗口不会推送到这里，低频轮询即可（标签条不是高频信息）。
-    const t = setInterval(() => void fetchServerWindows(), 15000);
-    return () => clearInterval(t);
-  }, [paneActive, fetchServerWindows]);
-
   const [tabs, setTabs] = useState([]);
   const [activeId, setActiveId] = useState(null);
   const [address, setAddress] = useState("");
@@ -202,9 +182,14 @@ export default function CobrowserPane({
     [tabs, targetDeviceId],
   );
 
-  /** 「影子标签」＝服务端有记录、但当前没有对应的活窗口。两种成因，处理方式不同：
-   *   - restorable：记录属于本对话绑定的执行端 → 那台机器重启后没了，点一下就地重开（惰性恢复）。
-   *   - remote：记录属于另一台执行端 → 只可见，不可驱动（WebContentsView 只能在它自己的机器上活着）。
+  /** 「影子标签」＝服务端有记录、但在**当前查看的执行端**上没有对应的活窗口。两种成因：
+   *   - restorable（remote=false）：就在当前查看的这台机器上，只是进程重启后没了 → 点击就地重开。
+   *   - remote（remote=true）：在另一台执行端上 → 点击**把这一列切到那台机器**（进入中继）。
+   *
+   *  remote 影子是「设备切换器」而不是死路：这是 isCross 自洽的关键。一列同一时刻只能显示一台
+   *  机器的浏览器（单数），而窗口可以同时存在于多台机器（复数）——不可显示的那些就以可点击的
+   *  影子标签呈现，点一下把视图切过去，于是「窗口在别的机器上」永远对应 isCross=true。
+   *
    *  惰性而非自动恢复：启动即自动重开 N 个页面会静默发起一堆网络请求、触发登录/弹窗，不该是默认。 */
   const ghostTabs = useMemo(
     () =>
@@ -214,22 +199,40 @@ export default function CobrowserPane({
           id: w.window_id,
           url: w.url || "",
           title: w.title || "",
-          executorId: w.executor_id || "",
+          executorId: String(w.executor_id || ""),
           remote: String(w.executor_id || "") !== String(targetDeviceId || ""),
         })),
     [serverWindows, liveGlobalIds, targetDeviceId],
   );
 
-  /** 点影子标签：本执行端的就地重开；别的设备上的只提示（切换本对话默认执行端才能操作）。 */
+  /** device_id → 人类可读设备名（影子标签 tooltip 要说清「在哪台机器上」）。 */
+  const deviceNameOf = useCallback(
+    (eid) => {
+      const d = (devices || []).find((x) => x.deviceId === eid);
+      return (d && (d.name || d.deviceId)) || eid || "未知设备";
+    },
+    [devices],
+  );
+
+  /** 点影子标签：远端的切视图过去；当前执行端上的就地重开。 */
   const onGhostClick = useCallback(
     async (g) => {
-      if (g.remote) return;
+      if (g.remote) {
+        // 切到持有该窗口的执行端——那台机器的窗口随即变成实时标签（同机原生 / 跨机中继）。
+        if (g.executorId) setViewTargetOverride(g.executorId);
+        return;
+      }
       if (!g.url) return;
       await sendCmd("tab.new", { url: g.url });
       void fetchServerWindows();
     },
     [sendCmd, fetchServerWindows],
   );
+
+  /** 跨机查看时切回本机：本机有窗口就直接切；没有则清除手动覆盖，回到自动判定。 */
+  const backToLocal = useCallback(() => {
+    setViewTargetOverride(localHasWindows && localDeviceId ? localDeviceId : "");
+  }, [localHasWindows, localDeviceId]);
 
   const sendBounds = useCallback(() => {
     if (!browser || !anchorRef.current) return;
@@ -556,7 +559,8 @@ export default function CobrowserPane({
                   </button>
                 </div>
               ))}
-              {/* 影子标签：服务端有记录但当前没有活窗口。restorable 点开即重建；remote 只可见。 */}
+              {/* 影子标签：服务端有记录但在当前查看的执行端上没有活窗口。
+                  remote 点击切换查看目标（设备切换器）；非 remote 点击就地重建。 */}
               {ghostTabs.map((g) => (
                 <div
                   key={g.id}
@@ -564,7 +568,7 @@ export default function CobrowserPane({
                   onClick={() => onGhostClick(g)}
                   title={
                     g.remote
-                      ? `该窗口在执行端 ${g.executorId} 上，本对话未绑定到它——只能看到，不能操作。\n${g.url || ""}`
+                      ? `该窗口在「${deviceNameOf(g.executorId)}」上——点击切换到那台设备查看（画面经中继）\n${g.url || ""}`
                       : `未恢复（执行端重启后遗留），点击重新打开\n${g.url || ""}`
                   }
                 >
@@ -576,6 +580,18 @@ export default function CobrowserPane({
                   <span className="browser-tab-label">{g.title || g.url || "未命名窗口"}</span>
                 </div>
               ))}
+              {/* 跨机查看时的回程：本机没有窗口时也能切回来（否则无影子标签可点） */}
+              {isCross ? (
+                <button
+                  type="button"
+                  className="browser-tab browser-tab--backhome"
+                  onClick={backToLocal}
+                  title="切回本机浏览器"
+                >
+                  <Monitor size={13} className="browser-tab-icon" aria-hidden />
+                  <span className="browser-tab-label">本机</span>
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="browser-tab-new"

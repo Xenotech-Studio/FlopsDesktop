@@ -6951,9 +6951,21 @@ html[data-theme="dark"] .composer-attach-menu {
 .browser-tab--ghost:hover {
   opacity: 0.85;
 }
-/* 在别的执行端上：只可见不可驱动，光标明示 */
+/* 在别的执行端上：点击把这一列切到那台机器查看（设备切换器，不是死路） */
 .browser-tab--ghost.browser-tab--remote {
-  cursor: not-allowed;
+  cursor: pointer;
+}
+
+/* 跨机查看时的「切回本机」入口：本机没有窗口时也得有一条回来的路 */
+.browser-tab--backhome {
+  cursor: pointer;
+  opacity: 0.8;
+  background: none;
+  font: inherit;
+  color: inherit;
+}
+.browser-tab--backhome:hover {
+  opacity: 1;
 }
 
 /* 跨机降级（旧）：浏览器资源在别的执行端，本机直连不到 → 灰化 + 说明（当前改用中继 canvas，保留样式兜底） */
