@@ -532,10 +532,18 @@ html[data-theme="dark"] .cocoder-git-scope button.diff-view-btn:not(.active):hov
       core 的 usePanelData.applyPanelData（hooks/usePanelData.js:54-69）按字段白名单重建 panel，
       未列入的 repoName / repoTabLabel 被静默丢弃 —— TopBar 的 .top-bar-tabs .tab
       （App.jsx:110 渲染 {panel.repoTabLabel || panel.repoName || ''}）textContent 因此恒为空，
+      改由 CocoderGitView 复算标签注入 --cocoder-git-repo-label + ::before content 绕行。 */
+
 /* 仓库路径标签是纯信息展示，不应走按钮 active 蓝色（core .tab.active 本色 --accent）。
    与设备名同走 --color-text-body（暗 #e0e0e0 不刺眼，亮 #262626 可读）。
-   同时消灭父容器 top-bar-tabs 的 gap:2px，设备名和路径像一串连贯的字。 */
-.cocoder-git-scope .top-bar-tabs .tab.active {
+   同时消灭父容器 top-bar-tabs 的 gap:2px，设备名和路径像一串连贯的字。
+
+   ⚠ 特异性：core 的 `.top-bar-tabs .tab.active` 经 scopedCss 加前缀后【也是】
+     `.cocoder-git-scope .top-bar-tabs .tab.active` = (0,3,0)，与本规则打平，而 core 在渲染时才
+     appendChild、注入更晚 → 平局 core 胜，本条曾**静默失效**（无头 Electron 截图实测：仓库路径
+     标签渲染为 accent 蓝 #4c8dff）。加 .cocoder-git-view 祖先升到 (0,4,0) 才真正生效。
+     见 cocoder-git-desktop-override-loses-ties。 */
+.cocoder-git-view .cocoder-git-scope .top-bar-tabs .tab.active {
   color: var(--color-text-body, #e0e0e0);
   white-space: nowrap;
   display: inline-flex;
