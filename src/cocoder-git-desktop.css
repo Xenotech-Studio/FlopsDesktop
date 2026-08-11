@@ -390,7 +390,7 @@ html[data-theme="dark"] .cocoder-git-scope button.diff-view-btn:not(.active):hov
 }
 
 /* ══════════════════════════════════════════════════════════════════════════
-   非颜色样式修正（Desktop 宿主特定，不碰 --gi-*/--color- 颜色映射）
+   非颜色样式修正（Desktop 宿主特定，不碰 --gi-* 与 --color-* 颜色映射）
    ─────────────────────────────────────────────────────────────────────────
    core 的 panel.css/diff.css 是按 VS Code webview 调校的：webview 会给内容注入一层
    默认样式（控件字体继承、按钮基线内距、焦点环、滚动条…），core 抽出后只复刻了其中
