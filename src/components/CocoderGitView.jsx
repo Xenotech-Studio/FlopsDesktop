@@ -5,6 +5,7 @@ import { App as GitApp } from "../git-util-ui-core/App.jsx";
 import { createCocoderGitProvider, readGitPayloadCache } from "../lib/cocoderGitAdapter/cocoderGitProvider.js";
 import { createCocoderGitHostBridge } from "../lib/cocoderGitAdapter/cocoderGitHostBridge.js";
 import { ensureGitCoreStylesInjected, GIT_SCOPE_CLASS } from "../lib/cocoderGitAdapter/scopedCss.js";
+import { registerGitView } from "../lib/cocoderGitAdapter/gitViewRegistry.js";
 import "../cocoder-git-desktop.css";
 
 /**
@@ -274,6 +275,59 @@ export default function CocoderGitView({
     if (cached.local) emitHostEvent("localChangesData", cached.local, channel);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [provider]);
+
+  // ── Agent git 写操作后自动刷新 ────────────────────────────────────────────
+  // 执行端识别到 Agent 跑了 commit/push/checkout… → 服务端 inbox 广播 → index.js 派发
+  // flopsGitWrite → 注册表按 (deviceId, repoPath) 找到本实例 → 这里重拉并推给 core。
+  //
+  // 用宿主主动推送而不是让 core 自己重拉：core 没有「外部触发刷新」的入口，但它本来就订阅
+  // 'panelData' / 'localChangesData'（宿主主动推送通道，见 hostEvents 契约），与 mount 铺缓存
+  // 走的是同一条路。
+  //
+  // 隐藏的 tab 也刷：切回来就是最新的，代价是一趟 git log；不刷的话切回去看到的是旧图，
+  // 而「切 tab 不重挂」正是池化的前提（见组件头注释）。
+  const refreshFromGitWrite = useCallback(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const panel = await provider.getPanelData();
+        if (!cancelled && panel) emitHostEvent("panelData", panel, channel);
+      } catch (_e) {
+        /* 仓库被删/权限变化等：保持面板现状，用户手动刷新时会看到真实报错 */
+      }
+      try {
+        const local = await provider.getLocalChanges();
+        if (!cancelled && local) emitHostEvent("localChangesData", local, channel);
+      } catch (_e) {
+        /* 同上 */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [provider, channel]);
+
+  useEffect(() => {
+    if (!deviceId || !repoPath) return undefined;
+    // 合并连发：一条命令里 `git add && git commit && git push` 只推一次，但 Agent 常常连着
+    // 跑好几条工具调用（commit 一条、push 一条），债合并成一次重拉。
+    let timer = null;
+    const unregister = registerGitView({
+      deviceId,
+      repoPath,
+      refresh: () => {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          timer = null;
+          refreshFromGitWrite();
+        }, 250);
+      },
+    });
+    return () => {
+      if (timer) clearTimeout(timer);
+      unregister();
+    };
+  }, [deviceId, repoPath, refreshFromGitWrite]);
 
   return (
     <div

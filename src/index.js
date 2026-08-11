@@ -21,6 +21,7 @@ import { RemoteMicProvider } from "./lib/remoteMicStore.jsx";
 import { LocalDictationProvider } from "./lib/localDictationStore.jsx";
 import BeaconReporter from "./lib/BeaconReporter.jsx";
 import { runInboxStreamLoop } from "./lib/streamInbox.js";
+import { notifyGitWrite } from "./lib/cocoderGitAdapter/gitViewRegistry.js";
 import "./app.css";
 import "./flops-chat-ui/chat-ui.css";
 import "./cowriter-desktop.css";
@@ -1173,6 +1174,27 @@ function App() {
                 },
               }),
             );
+          } catch {
+            /* ignore */
+          }
+        }
+      } else if (ev.type === "git_write") {
+        // Agent 在某执行端上跑了 git 写操作（commit/push/checkout…）：让正开着该仓库
+        // Git Graph 面板的实例自刷新。user 级广播——同账号多台 Desktop 都收得到，各自按
+        // (device_id, repo_path) 匹配；没开对应面板的端匹配不上，直接丢，零开销。
+        //
+        // 这里【不能】像 remote_dictation 那样按 forward_device_id 过滤到本机：事件里的
+        // device_id 是「git 跑在哪台执行端」，而面板可能开在另一台机器上看远端仓库——
+        // 该过滤的是「我有没有开这个 (执行端, 仓库) 的面板」，那是注册表的事。
+        const evDeviceId = String(ev.device_id || "").trim();
+        const evRepoPath = String(ev.repo_path || "").trim();
+        if (evDeviceId && evRepoPath) {
+          try {
+            notifyGitWrite({
+              deviceId: evDeviceId,
+              repoPath: evRepoPath,
+              reason: String(ev.verb || "git_write"),
+            });
           } catch {
             /* ignore */
           }
