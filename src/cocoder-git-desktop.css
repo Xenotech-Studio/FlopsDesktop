@@ -624,16 +624,10 @@ html[data-theme="dark"] .cocoder-git-scope button.diff-view-btn:not(.active):hov
       token，本条只剩反作用：!important 会把 HEAD 节点钉死成纯黑(#111)，正是「太黑重」的来源
       之一。核心色权交还 core 的 --gi-graph-node-head（亮色深灰 / 暗色亮点）。 */
 
-/* F2) HEAD 行（当前 checkout 那行）文字：core 硬编码 #eee（近白），是按 VS Code 暗底调的——
-      亮色主题下 #eee 落在近白面板 / 浅灰选中底上=几乎不可见（无头 Electron 实测 computed
-      rgb(238)，选中底仅 rgb(226)）。改跟随文字色（暗 #ededed≈原样、亮 #111 夺回可读性），
-      加粗(core font-weight:800)不动、仍醒目。
-   ⚠ 要同时压过 core 的 .graph-row-head .graph-msg (0,3,0) 与 .graph-row.selected.graph-row-head
-      .graph-msg (0,5,0) 两条（后者更高），故用 !important 无条件夺回；选择器只命中 HEAD 行。 */
-.cocoder-git-scope .graph-row-head .graph-msg,
-.cocoder-git-scope .graph-row-head .graph-col {
-  color: var(--color-text, #111) !important;
-}
+/* F2) 【已删】HEAD 行文字原来在这里被 `color: var(--color-text) !important` 夺回，用来救 core
+      硬编码的 #eee（亮色下近白不可见）。core 170a6cc 起该处已走 var(--gi-fg)——解析结果就是
+      --color-text，与本条逐字同值，纯属重复；且 !important 会挡住 core 后续对该处的任何调整。
+      字重也一并交还 core（800 → 600，见 7ba5ef0 之后一版：原来「粗黑」压过其余提交）。 */
 
 /* ══ G+H) 选中 / 激活态「去蓝走灰」总纲 ══
    选中【底色】已在 core 根治：panel.css 的 --gi-selection-bg 默认值由「掺 16% accent」改为
@@ -672,12 +666,10 @@ html[data-theme="dark"] .cocoder-git-scope button.diff-view-btn:not(.active):hov
   border-bottom-color: var(--color-text-subtle, #737373) !important;
 }
 
-/* H5) 选中行内 ref 标签 / 远端徽标的蓝描边 → 灰；:not() 放行 graph-ref-head 保留其 HEAD 语义蓝框。 */
-.cocoder-git-scope .graph-row.selected .graph-ref-label:not(.graph-ref-head),
-.cocoder-git-scope .graph-row.selected .graph-ref-remote-icon:not(.graph-ref-head-icon),
-.cocoder-git-scope .graph-row.selected .graph-ref-remote-card {
-  border-color: var(--color-border-strong, #b0b0b0);
-}
+/* H5) 【已删】选中行内 ref 标签 / 远端徽标的蓝描边原来在这里转灰，且用 :not() 放行
+      .graph-ref-head「保留其 HEAD 语义蓝框」。那个被特意放行的蓝框正是用户反馈的
+      「commit 卡片 border 是蓝色」——徽标底从近黑改浅灰后它格外扎眼。core 已把这两处
+      var(--accent) 换成中性的 --gi-chip-strong-border，两端一起转灰，本条无存在意义。 */
 
 /* I) Graph 选中行文字：直接用 Flops --color-text（明 #111 / 暗 #ededed，与 core 的
       --list-active-fg 同源，但本规则显式接管、不依赖那条变量链）。:not(.graph-row-head)
