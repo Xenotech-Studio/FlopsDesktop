@@ -6824,6 +6824,11 @@ html[data-theme="dark"] .composer-attach-menu {
   min-height: 0;
   overflow: hidden;
   background: var(--color-bg, #fff);
+  /* 顶栏（.cowriter-doc-floating-bar）是 position:absolute 的浮层，**不占文档流** —— 不给它
+     预留高度的话，标签条会直接压在紧随其后的地址栏上（两行重叠）。Cocoder 早就是这么留的
+     （cocoder-desktop.css:13 同款 calc），cobrowser 一直漏了。
+     +6px 而非 Cocoder 的 +2px：这里的标签用 padding 撑高（约 31px），比 28px 的胶囊变量高一点。 */
+  padding-top: calc(var(--cowriter-doc-bar-inset, 14px) + var(--cowriter-doc-tab-capsule-height, 28px) + 6px);
 }
 .cobrowser-bar .cobrowser-tabs-track {
   display: flex;
@@ -6951,44 +6956,32 @@ html[data-theme="dark"] .composer-attach-menu {
 .browser-tab--ghost:hover {
   opacity: 0.85;
 }
-/* 设备分组行：先选设备、再选该设备上的窗口（只在对话跨机器有窗口时出现） */
-.cobrowser-device-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 8px 6px;
-  flex-wrap: wrap;
-}
-.cobrowser-device-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 9px;
-  border-radius: 11px;
-  border: 1px solid rgba(120, 120, 130, 0.28);
-  background: transparent;
-  font: inherit;
-  font-size: 11px;
-  color: var(--text-secondary, #6b7280);
-  cursor: pointer;
-  opacity: 0.75;
-}
-.cobrowser-device-chip:hover {
-  opacity: 1;
-}
-.cobrowser-device-chip.is-current {
-  opacity: 1;
-  border-color: rgba(59, 130, 246, 0.55);
-  background: rgba(59, 130, 246, 0.1);
-  color: var(--text-primary, #111827);
-}
-.cobrowser-device-chip-count {
-  min-width: 15px;
-  padding: 0 4px;
+/* 远端设备上的窗口：与本机窗口同排混列，靠虚线 + 设备名徽标区分（不再分两行） */
+.browser-tab--remote .browser-tab-device {
+  flex: none;
+  margin-right: 4px;
+  padding: 0 5px;
   border-radius: 7px;
   background: rgba(120, 120, 130, 0.18);
   font-size: 10px;
-  text-align: center;
+  line-height: 16px;
+  opacity: 0.9;
+  white-space: nowrap;
+}
+.browser-tab--remote {
+  cursor: pointer;
+}
+
+/* 回程按钮：跨机查看时切回本机（与标签同排，不另起一行） */
+.browser-tab--backhome {
+  cursor: pointer;
+  opacity: 0.8;
+  background: none;
+  font: inherit;
+  color: inherit;
+}
+.browser-tab--backhome:hover {
+  opacity: 1;
 }
 
 /* 远端无活窗口的空态：盖在中继画布上说明情况 */

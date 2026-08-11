@@ -396,11 +396,23 @@ function markWindowDirty(wid) {
   scheduleSync();
 }
 
+/** 窗口被显式关闭 → 删服务端记录。**立即上报，不进 800ms 防抖。**
+ *
+ *  防抖是为了合并「一次导航连打 did-start/stop-loading/page-title-updated 等多枪」这类**高频更新**
+ *  （见 SYNC_DEBOUNCE_MS 注释）。而显式关闭是用户动作：低频、且是终态，没有可合并的后续。
+ *  拖那 800ms 只会让别的设备晚一拍才看到这个窗口消失——叠加对端 15s 的列表轮询，最坏要等
+ *  近 16 秒，观感就是「关掉了还挂在那儿」。
+ *
+ *  已排队的防抖定时器一并取消：flushSync 会把 dirty 与 removed 一起发走，留着只会多打一次空请求。 */
 function markWindowRemoved(wid, ownerConvId) {
   if (!ownerConvId || ownerConvId === GLOBAL_GROUP) return;
   syncDirty.delete(wid);
   syncRemoved.add(wid);
-  scheduleSync();
+  if (syncTimer) {
+    clearTimeout(syncTimer);
+    syncTimer = null;
+  }
+  void flushSync();
 }
 
 async function postSync(payload) {
