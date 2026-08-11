@@ -6,6 +6,7 @@ import {
 } from "../flops-chat-ui/utils/toolResultPatch.js";
 import { mergeToolBlockResultForSafetyEvent } from "./mergeToolBlockResultForSafetyEvent.js";
 import { dispatchCowriterAnchorSubdocsRefreshForToolResult } from "../utils/cowriterSubdocActivation.js";
+import { dispatchGitGraphRefreshForToolResult } from "../utils/gitWriteToolWatch.js";
 import {
   markFirstThinking,
   reportFirstAssistantText,
@@ -507,6 +508,9 @@ export function createAssistantChatStreamSession({
         upsertToolBlock(eventPayload.tool_name, { status: "completed", result: eventPayload.result });
       }
       dispatchCowriterAnchorSubdocsRefreshForToolResult(eventPayload.tool_name, eventPayload.result);
+      // Agent 跑了 git 写操作（commit/push/checkout…）→ 刷新开着的对应 Git Graph 面板；
+      // 没开对应仓库的面板时是纯 no-op。
+      dispatchGitGraphRefreshForToolResult(eventPayload.tool_name, eventPayload.result);
       if (eventPayload.tool_name === "stop_doc_recording") {
         const docId = eventPayload.result?.doc_id;
         const startIdx = localAssistantBlocks.findIndex((b) => b.type === "tool" && b.tool_name === "start_doc_recording");
