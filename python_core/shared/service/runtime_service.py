@@ -639,11 +639,6 @@ def _powershell_single_quoted_literal(s: str) -> str:
     return "'" + (s or "").replace("'", "''") + "'"
 
 
-# 服务端在「不属于任何真实对话」的工具调用上填的哨兵 conversation_id
-# （server.py 的 FLOPS_TOOL_TEST_INFLIGHT_CONVERSATION_ID：Cocoder 面板/文件树直调、
-#  /api/tools/test 工具测试页都用它）。判「是不是 Agent 发起」时必须把它当成「不是」。
-_NON_AGENT_CONVERSATION_IDS = frozenset({"tool-test-inflight"})
-
 # ── local_exec_command env profile（conda / venv）──────────────────────────
 # 与 Flops server.py 的 schema 一致：`conda_env` / `conda_prefix` / `venv` 三者互斥、可选。
 # 新客户端声明 capability `executor.command.env_profile` 后，Flops 服务端会把这三个字段
@@ -2793,9 +2788,6 @@ class RuntimeService:
                     self._cancelled_tool_task_ids.discard(task_id)
 
         elapsed_final = max(0, int(time.time() - start_time))
-        # git 写操作 → 通知服务端广播，让用户正开着的对应 Git Graph 面板自动刷新。
-        # 放在命令跑完之后：面板刷新要读到写入后的状态。失败全吞——这是纯锦上添花的实时信号。
-        self._notify_git_write_if_any(command, str(cwd_path), payload)
         return {
             "ok": True,
             "command": command,
@@ -2808,52 +2800,6 @@ class RuntimeService:
             "executor_timeout_seconds": int(timeout_seconds),
             "executor_elapsed_seconds": elapsed_final,
         }
-
-    def _notify_git_write_if_any(
-        self, command: str, cwd: str, payload: Dict[str, Any]
-    ) -> None:
-        """命令里含 git 写操作时，向服务端推 git_write（服务端再广播给本用户所有在线端）。
-
-        闸门：只有【Agent 发起】的调用才推——判据是 payload 带真实的 _conversation_id。
-        Cocoder 自己的 git 面板与文件树 mv 也走 local_exec_command（/api/cocoder/exec_command），
-        面板自己的写操作本来就会自刷，再收一条广播等于白跑一次全量 getPanelData。
-        ⚠ 那条路**不是**不带 conversation_id，而是带服务端的哨兵值 "tool-test-inflight"
-        （server.py: FLOPS_TOOL_TEST_INFLIGHT_CONVERSATION_ID，/api/tools/test 也用它），
-        所以必须显式排除哨兵，只判空会漏（实测就是这么漏的）。
-
-        全程 try/except 吞掉：这是可有可无的实时信号，绝不能影响命令本身的返回。
-        """
-        try:
-            conversation_id = str(payload.get("_conversation_id") or "").strip()
-            if not conversation_id or conversation_id in _NON_AGENT_CONVERSATION_IDS:
-                return
-            from ...executor.git_write_detect import detect_git_writes
-
-            hits = detect_git_writes(command, cwd)
-            if not hits:
-                return
-            device_info = self._device_info()
-            device_id = str((device_info or {}).get("device_id") or "").strip()
-            if not device_id:
-                return
-            registry = get_bg_task_registry()
-            for hit in hits:
-                registry.emit_async_event(
-                    {
-                        "type": "git_write",
-                        "device_id": device_id,
-                        "repo_path": hit.get("repo_path") or "",
-                        "verb": hit.get("verb") or "",
-                        "conversation_id": conversation_id,
-                    }
-                )
-        except Exception as e:
-            try:
-                import sys as _sys
-
-                print(f"[git_write] notify skipped: {e}", file=_sys.stderr)
-            except Exception:
-                pass
 
     def _preflight_delete_stats(
         self, target: Path, meta_sender: Optional[Any] = None
@@ -5249,7 +5195,6 @@ class RuntimeService:
             "control.resume",
             "control.get",
             "conversation.reapIfOrphan",
-            "conversation.activate",
         }
         if command not in allowed:
             return {"ok": False, "error": f"relay: command not allowed: {command}"}
@@ -5275,10 +5220,8 @@ class RuntimeService:
             return self._run_local_browser_tool(tool_name, arguments, conversation_id=_bcid)
         if tool_name == "local_exec_command":
             tid = (task or {}).get("task_id") if isinstance(task, dict) else None
-            # conversation_id 通过 payload 私字段透传：background 分支用它让服务端反查归属；
-            # 前台分支用它当「本次调用是 Agent 发起」的判据（git_write 广播的闸门，见
-            # _notify_git_write_if_any）——Cocoder 面板/文件树直调同一工具时不带此字段。
-            if isinstance(arguments, dict):
+            # background 分支需要 conversation_id 以便服务端反查归属；通过 payload 私字段透传
+            if isinstance(arguments, dict) and bool(arguments.get("background")):
                 arguments = dict(arguments)
                 arguments["_conversation_id"] = (
                     (task or {}).get("conversation_id") if isinstance(task, dict) else ""

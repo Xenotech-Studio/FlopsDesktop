@@ -159,30 +159,6 @@ class BgTaskRegistry:
             # 即使无 running 任务也要发（空快照正是断电重启要传达的信号）。
             self._emit_running_snapshot()
 
-    def emit_async_event(self, payload: Dict[str, Any]) -> bool:
-        """把任意异步事件借这条已建好的 WS 通道发给服务端；WS 未建时静默返回 False。
-
-        本注册表之所以顺带当这个出口：executor.remote 只在 auth_ok 后把 sender 注入到这里
-        （和 terminal manager），它是执行端唯一一个「跟着 WS 生灭、断线自动解绑」的现成句柄。
-        与 task_* 事件不同，这里【不做】失败重发——调用方（如 git_write 刷新通知）都是
-        「过期即无意义」的实时信号，断线期间丢掉正确于攒着稍后放炮。
-        """
-        if not isinstance(payload, dict):
-            return False
-        with self._lock:
-            sender = self._async_event_sender
-        if sender is None:
-            return False
-        try:
-            sender(payload)
-            return True
-        except Exception as e:
-            print(
-                f"[bg_task_registry] emit_async_event failed (type={payload.get('type')}): {e}",
-                file=sys.stderr,
-            )
-            return False
-
     def set_wire_provider(
         self, provider: Optional[Callable[[str, str], Dict[str, str]]]
     ) -> None:
