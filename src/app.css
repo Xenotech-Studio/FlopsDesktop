@@ -6948,40 +6948,18 @@ html[data-theme="dark"] .composer-attach-menu {
   background: rgba(180, 83, 9, 0.9);
 }
 
-/* 影子标签：服务端有记录、当前没有活窗口。虚线边框 = 「不是活的」 */
-.browser-tab--ghost {
+/* 未加载：标签页存在（服务端有记录），但当前驱动的执行端上还没有活着的窗口，点一下即加载。
+ *
+ * 标签条里的所有标签都是同一种东西、彼此平级，没有「本地标签 / 远端标签」两个物种之分，
+ * 因此不再有 --remote / -device / --backhome 那套把远端窗口画成二等公民的样式。
+ * 「跑在哪台机器上」由标签内的**图标**表达（地球仪＝本地快通路，显示器＝在另一台执行端上，
+ * 画面走中继）——那是一条与加载状态正交的信息，不占用这里的边框/透明度通道。 */
+.browser-tab--sleeping {
   opacity: 0.62;
   border-style: dashed;
 }
-.browser-tab--ghost:hover {
+.browser-tab--sleeping:hover {
   opacity: 0.85;
-}
-/* 远端设备上的窗口：与本机窗口同排混列，靠虚线 + 设备名徽标区分（不再分两行） */
-.browser-tab--remote .browser-tab-device {
-  flex: none;
-  margin-right: 4px;
-  padding: 0 5px;
-  border-radius: 7px;
-  background: rgba(120, 120, 130, 0.18);
-  font-size: 10px;
-  line-height: 16px;
-  opacity: 0.9;
-  white-space: nowrap;
-}
-.browser-tab--remote {
-  cursor: pointer;
-}
-
-/* 回程按钮：跨机查看时切回本机（与标签同排，不另起一行） */
-.browser-tab--backhome {
-  cursor: pointer;
-  opacity: 0.8;
-  background: none;
-  font: inherit;
-  color: inherit;
-}
-.browser-tab--backhome:hover {
-  opacity: 1;
 }
 
 /* 远端无活窗口的空态：盖在中继画布上说明情况 */

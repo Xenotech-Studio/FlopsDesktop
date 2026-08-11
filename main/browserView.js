@@ -39,9 +39,38 @@ function partitionForConv(gkey) {
   const safe = String(gkey).replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 80);
   return `${BROWSER_PARTITION}:${safe}`;
 }
-// 面板对用户隐藏时窗口仍保持这个非零尺寸——0×0 视口会让页面 layout 塌缩，导致 read 元素测量 /
-// click 坐标 / 截图在窗口非前台时全部失效（agent 在聊天页离屏驱动浏览器的主流程）。
-const DEFAULT_HIDDEN_BOUNDS = { x: 0, y: 0, width: 1280, height: 800 };
+// 隐藏 = **只挪走，不改尺寸**。
+//
+// 这里曾经是一个完整矩形 {0,0,1280,800}：隐藏时把 view 整个按这个矩形重设。于是"隐藏"顺手
+// 变成了"缩放到 1280×800"，页面被重新布局一次；再显示时又按锚点布局回去。用户看到的就是
+// 画面周期性抽搐一下、页内容重排一次又弹回来 —— 而触发隐藏/显示翻转的是渲染层每 15s 轮询
+// （devices / serverWindows 换新数组 → routing 换新对象 → 可见性 effect 依赖变化 → React
+// 先跑 cleanup 的 setVisible(false) 再跑 body 的 setVisible(true)）。两条 IPC 背靠背，中间
+// 偶尔插进一次 layout 就显形，所以是"偶尔抽一下"而不是每次都抖。
+//
+// 现在只改 x/y 把 view 移出可视区，宽高沿用它当前的值：隐藏不再是一次 resize，页面 layout
+// 不被打断，抽搐从根上消失。这对所有隐藏路径都成立，不只是那条轮询链。
+const HIDDEN_ORIGIN = { x: -10000, y: -10000 };
+// 从没上过屏的窗口没有尺寸可沿用（新建的 WebContentsView bounds 是 0×0）。0×0 视口会让页面
+// layout 塌缩，导致 read 元素测量 / click 坐标 / 截图在窗口非前台时全部失效（agent 在聊天页
+// 离屏驱动浏览器的主流程），所以给一个体面的初始视口。
+const DEFAULT_HIDDEN_SIZE = { width: 1280, height: 800 };
+
+/** 隐藏位的 bounds：移出屏幕，**保持窗口当前宽高**（没有则用默认视口）。 */
+function hiddenBoundsFor(win) {
+  let w = 0;
+  let h = 0;
+  try {
+    const b = win.view.getBounds();
+    w = Number(b && b.width) || 0;
+    h = Number(b && b.height) || 0;
+  } catch (_e) {}
+  if (!(w > 0 && h > 0)) {
+    w = DEFAULT_HIDDEN_SIZE.width;
+    h = DEFAULT_HIDDEN_SIZE.height;
+  }
+  return { x: HIDDEN_ORIGIN.x, y: HIDDEN_ORIGIN.y, width: Math.round(w), height: Math.round(h) };
+}
 
 const GLOBAL_GROUP = "__global__";
 // 客观归属：本机 executor id（由渲染层 env.identify 注入；未知时为 null）。
@@ -254,15 +283,16 @@ function presentingConvForWindow(wid) {
 
 // ── 显隐 / 锚点 ──────────────────────────────────────────────────────────────
 /**
- * 每个窗口按“呈现它的那个对话列”的 bounds/visible 定位；无对话呈现 → 停在 DEFAULT_HIDDEN_BOUNDS
- * 且不可见（既保住页面 layout 供 agent 离屏操作，又不会以 1280×800 糊在窗口左上遮住前台）。
+ * 每个窗口按“呈现它的那个对话列”的 bounds/visible 定位；无对话呈现 → 移出屏幕且不可见，
+ * **但保持原有宽高**（既保住页面 layout 供 agent 离屏操作，又不会因隐藏而重排页面）。
  * 显隐/锚点是 per-conversation 的，一个对话列隐藏自己绝不波及别的对话列（黑屏根因修复）。
  */
 function applyBounds() {
   for (const [wid, win] of windows) {
     const conv = presentingConvForWindow(wid);
     const onscreen = !!conv && hasArea(conv.bounds);
-    const real = onscreen ? roundRect(conv.bounds) : DEFAULT_HIDDEN_BOUNDS;
+    // 上屏用对话列的锚点矩形；下屏只换坐标、沿用当前尺寸 —— 隐藏不是一次 resize。
+    const real = onscreen ? roundRect(conv.bounds) : hiddenBoundsFor(win);
     try {
       win.view.setBounds(real);
       if (typeof win.view.setVisible === "function") win.view.setVisible(onscreen);
