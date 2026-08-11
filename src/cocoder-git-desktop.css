@@ -619,17 +619,10 @@ html[data-theme="dark"] .cocoder-git-scope button.diff-view-btn:not(.active):hov
   color: var(--color-text-body, #262626);
 }
 
-/* F) Graph HEAD 节点（当前 commit 圆点）：core 硬编码 fill:#fff——亮色主题下白点落在近白
-      背景上=不可见。改跟随文字色：暗色近白(#ededed)、亮色纯黑(#111)，两主题都清晰。
-   ⚠ core .graph-node-circle.graph-node-head 经 scopedCss = (0,3,0)、.head.selected = (0,4,0)，
-      与本规则同/更高特异性且后注入 → 旧的同特异性覆盖必输（无头 Electron 实测 fill 仍 #fff）。
-      改用 !important 无条件夺回 fill；选择器仅命中 HEAD 节点，remote/普通节点(--muted/#5a5a5a)
-      不受影响。描边留给 core（#e8e8e8 细环，两主题皆不碍事），只夺 fill 这一致命项。 */
-.cocoder-git-scope .graph-node-circle.graph-node-head,
-.cocoder-git-scope .graph-node-circle.graph-node-head:hover,
-.cocoder-git-scope .graph-node-circle.graph-node-head.selected {
-  fill: var(--color-text, #111) !important;
-}
+/* F) 【已删】Graph HEAD 节点原来在这里被 `fill: var(--color-text) !important` 夺回，用来救
+      core 硬编码的 fill:#fff（亮色下白点叠白底不可见）。core 170a6cc 起该点已走主题感知
+      token，本条只剩反作用：!important 会把 HEAD 节点钉死成纯黑(#111)，正是「太黑重」的来源
+      之一。核心色权交还 core 的 --gi-graph-node-head（亮色深灰 / 暗色亮点）。 */
 
 /* F2) HEAD 行（当前 checkout 那行）文字：core 硬编码 #eee（近白），是按 VS Code 暗底调的——
       亮色主题下 #eee 落在近白面板 / 浅灰选中底上=几乎不可见（无头 Electron 实测 computed
