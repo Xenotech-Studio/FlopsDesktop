@@ -7,6 +7,17 @@ import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget } from "../l
 const HOME_URL = "https://www.bing.com";
 const GLOBAL_GROUP = "__global__";
 
+/** 归一化命令返回值，取出「字段体」。
+ *
+ *  统一走中继后返回形如 `{ok:true, tabs, activeId, ...}`（服务端把 execCommand 结果平铺回来）；
+ *  而历史上的本机 IPC 通路返回 `{ok:true, result:{...}}` —— 两种形态曾散落在各调用点自行解包，
+ *  改通路时极易漏改一处、拿到 undefined 还不报错。这里收口：调用方一律 cmdPayload(res) 后再用。 */
+function cmdPayload(res) {
+  if (!res || typeof res !== "object") return null;
+  if (res.ok === false) return null;
+  return res.result && typeof res.result === "object" ? res.result : res;
+}
+
 function groupKeyOf(conversationId) {
   const s = String(conversationId == null ? "" : conversationId).trim();
   return s || GLOBAL_GROUP;
@@ -70,11 +81,17 @@ export default function CobrowserPane({
   const [serverWindows, setServerWindows] = useState([]);
   useEffect(() => setServerWindows([]), [conversationId]);
 
+  /** 最近一次**成功**拉取的发起时刻。allTabs 用它判定「本地有、服务端没有」的窗口是新开的
+   *  还是已经被别处删掉的：若某次拉取是在这个窗口出现之后发起的、结果里仍然没有它，那它就是没了。 */
+  const [serverFetchedAt, setServerFetchedAt] = useState(0);
+  useEffect(() => setServerFetchedAt(0), [conversationId]);
+
   const fetchServerWindows = useCallback(async () => {
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
     const tok = String(session?.access_token || "").trim();
     const cid = String(conversationId || "").trim();
     if (!base || !tok || !cid) return;
+    const startedAt = Date.now();
     try {
       const res = await fetch(`${base}/api/cobrowser/windows?conversation_id=${encodeURIComponent(cid)}`, {
         headers: { Authorization: `Bearer ${tok}` },
@@ -82,6 +99,7 @@ export default function CobrowserPane({
       if (!res.ok) return;
       const data = await res.json();
       setServerWindows(Array.isArray(data?.windows) ? data.windows : []);
+      setServerFetchedAt(startedAt);
     } catch {
       /* 离线/抖动：保留上一次结果，下一拍再刷 */
     }
@@ -124,17 +142,17 @@ export default function CobrowserPane({
   const relayBusyRef = useRef(false);
   const lastFrameRef = useRef({ cssW: 0, cssH: 0, imgW: 0, imgH: 0 });
 
-  // 跨机中继 RPC：POST /api/cobrowser/exec，经 server 转发到远端 executor 的浏览器（非 LLM 路径）。
-  const relay = useCallback(
-    async (command, cmdArgs = {}) => {
+  // 跨机中继 RPC：POST /api/cobrowser/exec，经 server 转发到**指定** executor 的浏览器（非 LLM 路径）。
+  const relayTo = useCallback(
+    async (deviceId, command, cmdArgs = {}) => {
       const base = String(session?.server_base_url || "").replace(/\/+$/, "");
       const tok = String(session?.access_token || "").trim();
-      if (!base || !crossDeviceId) return null;
+      if (!base || !deviceId) return null;
       try {
         const res = await fetch(`${base}/api/cobrowser/exec`, {
           method: "POST",
           headers: { "Content-Type": "application/json", ...(tok ? { Authorization: `Bearer ${tok}` } : {}) },
-          body: JSON.stringify({ device_id: crossDeviceId, conversation_id: conversationId, command, args: cmdArgs }),
+          body: JSON.stringify({ device_id: deviceId, conversation_id: conversationId, command, args: cmdArgs }),
         });
         if (!res.ok) return null;
         return await res.json();
@@ -142,28 +160,40 @@ export default function CobrowserPane({
         return null;
       }
     },
-    [session, crossDeviceId, conversationId],
+    [session, conversationId],
   );
 
-  // 统一命令出口：跨机走 relay，同机走本机 IPC。
+  /** 发给「当前查看的那台」。关闭别的设备上的窗口时要用 relayTo 指名道姓，不能用这个。 */
+  const relay = useCallback(
+    (command, cmdArgs = {}) => (crossDeviceId ? relayTo(crossDeviceId, command, cmdArgs) : Promise.resolve(null)),
+    [relayTo, crossDeviceId],
+  );
+
+  /** **唯一命令出口**：一律走「前端 → 服务器 → 执行端 → 浏览器资源」完整通路，本机远端一视同仁。
+   *
+   *  此前是 `isCross ? relay : browser.command` 双通路：同机抄近道走 Electron IPC，跨机才走中继。
+   *  两条路的语义、返回形态、失败模式都不同，导致同一个功能在本机能用、跨机不能用（或反过来）
+   *  的问题反复出现——跨机关闭窗口那个 bug 就是典型：本机分支真关了窗口，远端分支只删了条记录。
+   *
+   *  统一之后只有一套语义，一处修好处处生效。代价是**断网即不可操作**——这是明确接受的取舍：
+   *  Flops 整体本就依赖服务器，浏览器资源也确实长在某台执行端上，本机只是恰好是其中一台。
+   *
+   *  注意：setBounds / setVisible / identify / attachUI / onState / onActivity **不在此列**——
+   *  它们是本地视图管线（原生 view 的定位显隐、渲染层订阅），语义上没有「远端」可言，仍走 IPC。 */
   const sendCmd = useCallback(
     (command, cmdArgs = {}) => {
       // [TEMP 调试] 每条命令的最终落点。排查完请删。
       try {
         console.log("[cobrowser-debug] sendCmd ->", command, {
-          走哪条: isCross ? "跨机中继(relay)" : "本机 IPC",
-          目标设备: isCross ? crossDeviceId : localDeviceId + "(本机)",
-          targetDeviceId,
-          isCross,
+          通路: "服务器中继（统一）",
+          目标设备: targetDeviceId + (targetDeviceId === localDeviceId ? "(本机)" : "(远端)"),
           routingReason: routing?.reason,
           args: cmdArgs,
         });
       } catch (_e) {}
-      if (isCross) return relay(command, cmdArgs);
-      if (browser) return browser.command(command, cmdArgs, conversationId);
-      return null;
+      return relayTo(targetDeviceId, command, cmdArgs);
     },
-    [isCross, relay, browser, conversationId, crossDeviceId, localDeviceId, targetDeviceId, routing],
+    [relayTo, targetDeviceId, localDeviceId, routing],
   );
 
   const [tabs, setTabs] = useState([]);
@@ -221,6 +251,13 @@ export default function CobrowserPane({
    *  于是它不是消失、而是**降级成虚线影子**——看起来像"离线了"，要等下一拍 15s 轮询才真没。
    *  这里先本地隐藏，等服务端确认后再放手；万一删除失败，下一拍轮询会把它恢复显示，
    *  不会造成「以为删了其实还在」的假象。 */
+  /** 本机活窗口首次被看到的时刻（globalId → ts），用于判断「服务端没有它」是没来得及同步、
+   *  还是已被别处删除。仅作缓存，不参与渲染。 */
+  const firstSeenLiveRef = useRef(new Map());
+  useEffect(() => {
+    firstSeenLiveRef.current = new Map();
+  }, [conversationId]);
+
   const [justClosed, setJustClosed] = useState(() => new Set());
   useEffect(() => setJustClosed(new Set()), [conversationId]);
 
@@ -259,9 +296,28 @@ export default function CobrowserPane({
         createdAt: Number(w.created_at || 0),
       });
     }
+    // 第二趟：本机活着、但服务端记录里没有的窗口。
+    //
+    // 它有两种可能，必须区分：**刚开还没同步上去**（上报有 800ms 防抖 + 列表 15s 轮询），
+    // 还是**已经被别处删掉了**。此前不加区分一律显示，于是别人删掉的窗口在本机会一直挂着，
+    // 刷新不掉、只能重启（渲染层重载不动主进程内存）。
+    //
+    // 判据不用计时器，用「有没有被一轮拉取证伪」：若某次拉取**在这个窗口出现之后才发起**、
+    // 结果里仍然没有它，那就是真没了，不再兜底显示。自纠正周期 = 一个轮询间隔，
+    // 且随 serverWindows/serverFetchedAt 更新自然重算，不需要额外 tick。
+    const firstSeen = firstSeenLiveRef.current;
     for (const t of tabs) {
       const gid = `${targetDeviceId}:${t.id}`;
-      if (seen.has(gid)) continue;
+      if (seen.has(gid)) {
+        firstSeen.delete(gid); // 已同步上去，不必再跟踪
+        continue;
+      }
+      let since = firstSeen.get(gid);
+      if (since == null) {
+        since = Date.now();
+        firstSeen.set(gid, since);
+      }
+      if (serverFetchedAt && serverFetchedAt > since) continue; // 已被证伪：别处删了
       out.push({
         key: gid,
         globalId: gid,
@@ -277,7 +333,7 @@ export default function CobrowserPane({
     }
     out.sort((a, b) => a.createdAt - b.createdAt || a.globalId.localeCompare(b.globalId));
     return out.filter((t) => !justClosed.has(t.globalId));
-  }, [serverWindows, tabs, targetDeviceId, conversationId, justClosed]);
+  }, [serverWindows, tabs, targetDeviceId, conversationId, justClosed, serverFetchedAt]);
 
   /** 切设备后要落地激活的那个窗口。切设备是异步的（viewTargetOverride → routing → targetDeviceId），
    *  命令又必须按新的 isCross 分流，所以先挂起、等 targetDeviceId 真的变过去再发。 */
@@ -361,8 +417,28 @@ export default function CobrowserPane({
       const gid = t.globalId;
       setJustClosed((prev) => new Set(prev).add(gid));
       try {
-        if (t.isCurrentDevice && t.live) await sendCmd("tab.close", { id: t.localId });
-        else await onGhostDelete({ id: gid, executorId: t.executorId });
+        if (t.isCurrentDevice && t.live) {
+          await sendCmd("tab.close", { id: t.localId });
+        } else if (!t.isCurrentDevice && t.executorId) {
+          // **关别的设备上的窗口：必须让那台机器自己动手。**
+          //
+          // 浏览器窗口是物理上长在某台机器的 WebContentsView，本机主进程碰不到它。此前这里只
+          // POST 删了服务端记录，结果是：Mac 上看着没了，XENO-PC 上那个窗口还好端端活着，
+          // 刷新也不掉（渲染层重载不动主进程内存），只有整个重启 Electron 才消失。
+          //
+          // 中继一条 tab.close 过去，那边走 detachWindowFromConv → destroyWindow({forget:true})：
+          // removeChildView + webContents.close() 真正释放资源、windows.delete 清内存、
+          // broadcastConvState 立刻推给它自己的渲染层（对端连刷新都不用），
+          // 并且由**它自己**删服务端记录 —— 窗口对象已从 windows 里删除，markWindowDirty
+          // 之后再也捞不到它，记录不会被重新 upsert 回去（长不回来）。
+          await relayTo(t.executorId, "tab.close", { id: t.localId });
+          // 兜底：设备离线（中继失败）或那台机器上本就没有这个窗口时，上面不会删记录 ——
+          // destroyWindow 发现 getWindow 为 null 会直接 return false，不触发 markWindowRemoved。
+          await onGhostDelete({ id: gid, executorId: t.executorId });
+        } else {
+          // 本机的影子（有记录、无活 session）：只删记录即可。
+          await onGhostDelete({ id: gid, executorId: t.executorId });
+        }
       } catch (_e) {
         /* 网络/IPC 失败：下面的确认会把它放回列表 */
       }
@@ -466,12 +542,10 @@ export default function CobrowserPane({
   }, [browser, conversationId]);
 
   const refreshState = useCallback(async () => {
-    // 跨机时本机 IPC 的状态与这一列无关（它是本机浏览器的），读了就会污染远端标签条。
-    if (!browser || isCross) return;
+    // 与所有命令一样走统一通路：读的永远是「当前查看的那台设备」的状态，本机远端同一套代码。
     try {
-      const res = await browser.command("get_state", {}, conversationId);
-      if (res && res.ok && res.result) {
-        const r = res.result;
+      const r = cmdPayload(await sendCmd("get_state"));
+      if (r) {
         setTabs(r.tabs || []);
         setActiveId(r.activeId || null);
         if (typeof r.controlHolder === "string") setControlHolder(r.controlHolder);
@@ -484,7 +558,7 @@ export default function CobrowserPane({
         }
       }
     } catch (_e) {}
-  }, [browser, conversationId, isCross]);
+  }, [sendCmd]);
 
   // 订阅主进程状态广播（导航 / 标签 / 接管态），按本会话 groupKey 过滤。跨机时以 relay 帧为准，不订本机。
   //
@@ -524,8 +598,7 @@ export default function CobrowserPane({
     let cancelled = false;
     (async () => {
       await sendCmd("conversation.activate");
-      // 跨机的结果由 ~5fps 的 frame.grab 轮询反映；同机需要主动重读一次。
-      if (!cancelled && !isCross) refreshState();
+      if (!cancelled) refreshState();
     })();
     return () => {
       cancelled = true;
@@ -648,8 +721,8 @@ export default function CobrowserPane({
       if (!relayBusyRef.current) {
         relayBusyRef.current = true;
         try {
-          const r = await relay("frame.grab", { quality: 50 });
-          if (r && r.ok) {
+          const r = cmdPayload(await relay("frame.grab", { quality: 50 }));
+          if (r) {
             // 远端该对话没有活窗口：主进程如实回报 empty（不再凭空造 about:blank 来截图）。
             // 清掉画布，避免停留在上一台设备的残帧上。
             setRemoteEmpty(!!r.empty);
@@ -751,14 +824,8 @@ export default function CobrowserPane({
     [sendCmd],
   );
 
-  const onTakeover = useCallback(() => {
-    if (isCross) return void relay("control.takeover", {});
-    if (browser && typeof browser.takeover === "function") browser.takeover(conversationId);
-  }, [isCross, relay, browser, conversationId]);
-  const onResume = useCallback(() => {
-    if (isCross) return void relay("control.resume", {});
-    if (browser && typeof browser.resume === "function") browser.resume(conversationId);
-  }, [browser, conversationId]);
+  const onTakeover = useCallback(() => void sendCmd("control.takeover", {}), [sendCmd]);
+  const onResume = useCallback(() => void sendCmd("control.resume", {}), [sendCmd]);
 
   const lastActivity = activityLog[0] || null;
   const statusText = useMemo(() => {
@@ -877,7 +944,13 @@ export default function CobrowserPane({
                       预期落点: isCross ? `远端 ${crossDeviceName}` : "本机",
                     });
                   } catch (_e) {}
-                  sendCmd("tab.new", { url: HOME_URL });
+                  void (async () => {
+                    await sendCmd("tab.new", { url: HOME_URL });
+                    // 新窗口的上报有 800ms 防抖，等过了再重拉一次：否则它要等下一拍 15s 轮询
+                    // 才进 serverWindows，这期间只能靠「本地有、服务端没有」的兜底分支撑着。
+                    await new Promise((r) => setTimeout(r, 1200));
+                    await fetchServerWindows();
+                  })();
                 }}
                 // 新建跟随当前视图设备（sendCmd 按 isCross 分流）——这是对的：你正看着哪台机器的
                 // 画面，就该在哪台上开。但按钮本身必须说清落点，否则"我在 Mac 上点了个 +，结果

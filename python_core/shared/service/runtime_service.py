@@ -5195,6 +5195,9 @@ class RuntimeService:
             "control.resume",
             "control.get",
             "conversation.reapIfOrphan",
+            # UI 把视图切到某台设备时发一次，让该对话在那台机器上的 object 重新拥有活 session。
+            # 通路统一后**本机也走中继**，缺它会导致「切设备/打开面板不恢复窗口」在所有设备上失效。
+            "conversation.activate",
         }
         if command not in allowed:
             return {"ok": False, "error": f"relay: command not allowed: {command}"}
