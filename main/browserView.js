@@ -714,7 +714,7 @@ function pruneDeadWindows() {
  *
  *  只恢复**最近更新的那一条**：批量重开 N 页会静默发一堆请求、触发登录弹窗。其余记录仍是
  *  影子标签，由 agent（tab.list 能看到）或用户按需恢复。 */
-async function ensureActiveWindow(cid) {
+async function ensureActiveWindow(cid, { createIfMissing = true } = {}) {
   const gkey = groupKeyOf(cid);
   const conv = getConv(gkey);
   pruneDeadWindows();
@@ -735,6 +735,9 @@ async function ensureActiveWindow(cid) {
       broadcastConvState(gkey);
       return win;
     }
+    // 没有任何记录可恢复。createIfMissing=false 时保持空态（UI 的「为查看而激活」走这条：
+    // 有 object 就恢复，没有就老实空着——UI 不凭空创建资源）。
+    if (!createIfMissing) return null;
     const win = createWindow({ ownerConvId: gkey, url: HOME_URL, passive: false });
     attachWindowToConv(gkey, win.id, { active: true });
     broadcastConvState(gkey);
@@ -1125,6 +1128,20 @@ async function runCommand(command, a, gkey, ctx) {
     case "conversation.detachUI": {
       conv.uiRefs = Math.max(0, (conv.uiRefs || 0) - 1);
       return { ok: true, uiRefs: conv.uiRefs };
+    }
+    // 「为查看而激活」：UI 把视图切到这台设备时发一次，让 object 重新拥有活 session。
+    //
+    // 在此之前 UI 是纯被动展示：本机只 get_state、跨机只 frame.grab（后者刻意不造窗口），
+    // 于是「切到 XENO-PC 看看」只能看到一句空态文案，用户还得自己去点虚线标签。而 agent 那条
+    // 路早就会自动恢复（navigate/click → ensureActiveWindow → 按记录重新绑定 session）。
+    // 两条路径本该一致：**表达了查看意图，就该把 object 激活成活 session。**
+    //
+    // createIfMissing=false 是分寸所在：有 object 记录才恢复（那是既存资源，不是凭空创建），
+    // 一条记录都没有就保持空态、由用户点「＋」显式新建。恢复本身复用 ensureSession，
+    // 1:1 约束与原 owner 分区都保持不变。
+    case "conversation.activate": {
+      const win = await ensureActiveWindow(gkey, { createIfMissing: false });
+      return { ok: true, activated: !!win, id: win ? win.id : null, ...convWindowsPayload(conv) };
     }
     // 「孤儿」的判据从「没有 UI 在看」改成「没有任何消费者在用，且已闲置超过兜底 TTL」。
     //
@@ -1537,6 +1554,7 @@ async function execCommand(command, args, ctx) {
     command === "conversation.clearStorage" ||
     command === "conversation.attachUI" ||
     command === "conversation.detachUI" ||
+    command === "conversation.activate" ||
     command === "conversation.reapIfOrphan" ||
     command === "windows.forConversation" ||
     command === "conversations.forWindow" ||

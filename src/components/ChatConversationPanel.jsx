@@ -7319,7 +7319,6 @@ function ChatConversationPanel({
             paneActive={isActive}
             reflowSignal={cowriterPaneEffectiveWidthPx}
             session={session}
-            boundDeviceId={conversationDefaultDeviceId}
           />
           <div
             className="cowriter-doc-pane-resize-handle"
