@@ -71,23 +71,13 @@ export default function CobrowserPane({
   // 这个对话在哪些执行端上开过哪些窗口。它同时是下面跨机判定的输入——「窗口在哪台机器」
   // 是客观事实，必须由它来决定「这一列显示哪台机器的浏览器」。
   const [serverWindows, setServerWindows] = useState([]);
-  /** 首轮拉取是否已有结论（成功或失败都算）。bootstrap 必须等它——否则会抢在记录到达前
-   *  凭空开一个 HOME_URL，把待恢复的页顶掉。换对话时重置。 */
-  const [serverWindowsLoaded, setServerWindowsLoaded] = useState(false);
-  useEffect(() => {
-    setServerWindows([]);
-    setServerWindowsLoaded(false);
-  }, [conversationId]);
+  useEffect(() => setServerWindows([]), [conversationId]);
 
   const fetchServerWindows = useCallback(async () => {
     const base = String(session?.server_base_url || "").replace(/\/+$/, "");
     const tok = String(session?.access_token || "").trim();
     const cid = String(conversationId || "").trim();
-    // 无凭据/无对话：拉不了，但也不能让 bootstrap 永远等下去。
-    if (!base || !tok || !cid) {
-      setServerWindowsLoaded(true);
-      return;
-    }
+    if (!base || !tok || !cid) return;
     try {
       const res = await fetch(`${base}/api/cobrowser/windows?conversation_id=${encodeURIComponent(cid)}`, {
         headers: { Authorization: `Bearer ${tok}` },
@@ -97,13 +87,11 @@ export default function CobrowserPane({
       setServerWindows(Array.isArray(data?.windows) ? data.windows : []);
     } catch {
       /* 离线/抖动：保留上一次结果，下一拍再刷 */
-    } finally {
-      setServerWindowsLoaded(true);
     }
   }, [session?.server_base_url, session?.access_token, conversationId]);
 
   useEffect(() => {
-    // 首轮无条件拉：bootstrap 在等 serverWindowsLoaded，面板挂载但非活跃时也不能把它饿死。
+    // 首轮无条件拉（不等 paneActive）：影子标签是「之前开过什么」的唯一来源，面板一挂载就该有。
     void fetchServerWindows();
     if (!paneActive) return undefined;
     // 另一端开窗口不会推送到这里，低频轮询即可（标签条不是高频信息）。
@@ -318,14 +306,26 @@ export default function CobrowserPane({
     return off;
   }, [browser, myGroupKey, isCross]);
 
-  // 切换查看目标（换设备）时立刻清空上一台机器的标签：标签属于某台执行端上的 tab-object，
-  // 留着上一台的列表会让 liveGlobalIds 用新设备前缀去套旧 id，把两台机器的 object 张冠李戴。
+  // 查看目标（哪台执行端）变化时：先丢弃上一台的标签，**紧接着按新目标重新读一次**。
+  //
+  // 两件事必须在同一个 effect 里，否则就有时序坑：targetDeviceId 依赖 devices / serverWindows /
+  // session 这些异步到位的输入，首帧算出的值未必是最终值。若「清空」单独成一个 effect，
+  // 挂载时读到的活标签会被随后的一次目标变化清掉，而没有任何 effect 会再读第二次 ——
+  // 表现就是「Ctrl+R 刷新后 cobrowser 空了」，哪怕主进程里的窗口一直活着（渲染层重载不影响
+  // 主进程，窗口本就该还在）。
+  //
+  // 清空本身是必要的：标签属于某台执行端上的 tab-object，留着上一台的列表会让 liveGlobalIds
+  // 用新设备前缀去套旧 id，把两台机器的 object 张冠李戴。
   useEffect(() => {
     setTabs([]);
     setActiveId(null);
     setRemoteEmpty(false);
     setNavState({ canGoBack: false, canGoForward: false, loading: false });
-  }, [targetDeviceId]);
+    // 跨机时由中继轮询填充（它自己会拉 tabs）；同机则立刻从主进程重读。
+    if (!browser || isCross) return;
+    refreshState();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [targetDeviceId, browser, conversationId, isCross]);
 
   // 订阅 agent 操作事件（协同可视化）：更新「Agent 正在操作」徽标 + 追加操作日志。
   useEffect(() => {
@@ -367,17 +367,13 @@ export default function CobrowserPane({
     };
   }, [browser, conversationId]);
 
-  // 打开面板时**只读取状态，绝不创建资源**。
+  // 注：打开面板时**只读取状态，绝不创建资源** —— 读取由上面那个「目标变化即重读」的 effect
+  // 统一负责（挂载时它也会跑一次），这里不再单独读一遍，免得两处各读一次又互相覆盖。
   //
   // UI 是消费者，不是所有者：「面板打开了而列表是空的」不构成开一个窗口的理由。旧实现在这里
   // 无条件 tab.new(HOME_URL)，于是每次进浏览器分栏都会凭空多出一个 Bing——既污染了对话的
   // 窗口列表（会同步到服务端、其它设备也看得见），也可能把 agent 的活动窗口挤到后面。
-  // 现在没有活标签就显示空态，由用户点影子标签恢复、或点「＋」显式新建。
-  useEffect(() => {
-    if (!browser || isCross) return;
-    refreshState();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [browser, conversationId, isCross]);
+  // 没有活标签就显示空态 + 影子标签（服务端记录），由用户点影子恢复、或点「＋」显式新建。
 
   // 显隐：pane 挂载即显示本会话组，卸载/切走时隐藏（不销毁组，切回即恢复）。跨机时恒隐藏本机浏览器。
   useEffect(() => {
