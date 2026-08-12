@@ -3,6 +3,7 @@ const { spawn, spawnSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 const { requestRuntime, waitForRuntimeReady } = require("../bridge/runtimeClient");
+const browserView = require("./browserView");
 
 const RUNTIME_POLL_INTERVAL_MS = 2000;
 
@@ -162,7 +163,65 @@ async function isRuntimeReachable() {
   }
 }
 
+/**
+ * 把当前 Electron 的浏览器反向通道地址推给已在运行的 core。
+ *
+ * 为什么需要：bridge 是每次 Electron 启动新建的（临时端口 + 每次重随机的 token），而地址**只在
+ * spawn 那一刻**通过环境变量传给 core；core 又是 detached 起的、故意能活过 Electron（background
+ * 模式下 unref + runtimeOwnedByElectron=false）。于是"只关掉 Electron、core 留着"再打开，新
+ * Electron 会探到老 core 健康而不重启它（connected_existing），老 core 手里那份 env 却还指向
+ * 已经死掉的旧端口 —— 每条浏览器命令都以 browser bridge unreachable 收场。
+ *
+ * core 一直在固定端口 18300 上（bridge/runtimeClient.js），Electron 本来就在用它调 /health、
+ * /core/runtime/shutdown 等。这里就是在同一条既有通道上补一次通知。
+ *
+ * 失败一律不算错：旧版 core 没有这个端点会 404，那是预期内的（推不动就退回原来的行为）。
+ */
+async function pushBrowserBridgeToCore() {
+  let info = null;
+  try {
+    info = browserView.getBridgeInfo();
+  } catch (_error) {
+    info = null;
+  }
+  if (!info || !info.url || !info.token) {
+    return { ok: false, mode: "no_bridge" };
+  }
+  // core 此刻是健康的（调用方刚探过），但 requestRuntime 用的 fetch 没有超时；
+  // 加一道 abort，别让启动流程被一个卡住的 core 拖住。
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2500);
+  try {
+    const res = await requestRuntime("/core/browser-bridge/update", {
+      method: "POST",
+      body: JSON.stringify({ url: info.url, token: info.token }),
+      signal: controller.signal,
+    });
+    const healthy = !!(res && res.healthy);
+    console.log(`[browser-bridge] pushed to core: ${info.url} (healthy=${healthy})`);
+    return { ok: true, mode: healthy ? "healthy" : "pushed_unverified" };
+  } catch (error) {
+    // 旧版 core：/core/browser-bridge/update 与 /v1 回退都 404 → 抛错。静默降级，
+    // 行为与改动前完全一致（env 继承仍然有效，只是不覆盖"只重启 Electron"那一种情况）。
+    console.log(`[browser-bridge] push skipped: ${(error && error.message) || error}`);
+    return { ok: false, mode: "unsupported_or_unreachable" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function startPythonRuntime(options = {}) {
+  const state = await startPythonRuntimeInner(options);
+  // 无论 core 是我们刚起的还是捡来的，都推一次：自己起的那份 env 本就正确，推送是幂等的空操作
+  // 且顺带确认了通道健康；捡来的那份才是真正需要被纠正的。放在这里而不是各个 return 点，
+  // 是为了让以后新增的启动路径自动被覆盖。
+  if (state && state.ok) {
+    await pushBrowserBridgeToCore();
+  }
+  return state;
+}
+
+async function startPythonRuntimeInner(options = {}) {
   const { forceRestart = false, background = false } = options;
   if (forceRestart) {
     stopPythonRuntime();
@@ -243,6 +302,9 @@ async function startPythonRuntime(options = {}) {
 
 async function ensureServiceProcess() {
   if (await isRuntimeReachable()) {
+    // 这条早退分支绕过了 startPythonRuntime —— 而它恰恰是"老 core 还活着"最常走的一条，
+    // 也就是 bridge 地址最需要被纠正的那条。别漏。
+    await pushBrowserBridgeToCore();
     return { ok: true, mode: "already_running" };
   }
   const runtimeState = await startPythonRuntime({ forceRestart: false, background: true });
@@ -394,6 +456,7 @@ module.exports = {
   startCoreServiceFromUi,
   stopCoreServiceFromUi,
   restartCoreServiceFromUi,
+  pushBrowserBridgeToCore,
   requestRuntimeWithAutoStart,
   requestRuntimeStatusOnly,
   reportExecutorOfflineBestEffort,

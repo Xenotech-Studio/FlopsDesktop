@@ -61,7 +61,7 @@ from ..skill_invoke_prepare import (
     parse_skill_md_frontmatter,
 )
 from ..powershell_help_reference import build_local_powershell_help_result
-from .browser_bridge import browser_bridge_available, call_browser
+from .browser_bridge import bridge_health_ok, browser_bridge_available, call_browser, update_bridge
 from ..chat_payload import (
     normalize_outbound_message,
     outbound_message_is_nonempty,
@@ -1114,9 +1114,15 @@ class RuntimeService:
             caps.append("executor.command.conda")
         if _detect_wsl_available():
             caps.append("executor.command.wsl")
-        # 内建浏览器（browser use）：仅当跑在带反向通道的 FlopsDesktop 外壳里才上报，
-        # 从而后端只对桌面执行端暴露 local_browser_* 工具包。
-        if browser_bridge_available():
+        # 内建浏览器（browser use）：仅当反向通道**此刻真的通**才上报，从而后端只对桌面执行端
+        # 暴露 local_browser_* 工具包。
+        #
+        # 判据刻意不是 browser_bridge_available()（那只说明"env/覆盖里有地址"）：只重启 Electron
+        # 而不关 core 时，地址会陈旧但依然非空，能力照报 → 路由照选这台机器 → 每条命令都要走完
+        # 整条链才在最后一跳失败。改成 GET /health 真实探活后，这种情况会如实降级成"没有浏览器
+        # 能力"，UI 走"当前环境不支持内建浏览器"的分支，而不是次次撞墙。
+        # 探活带 8s 结果缓存 + 0.5s 超时，能力是随心跳反复上报的，不会因此变慢。
+        if bridge_health_ok():
             caps.append("executor.browser")
         return caps
 
@@ -1947,6 +1953,24 @@ class RuntimeService:
         if not isinstance(prefs, dict):
             prefs = {}
         return {"ok": True, "preferences": prefs}
+
+    def update_browser_bridge(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """接收 Electron 主进程推送的新浏览器反向通道地址（POST /core/browser-bridge/update）。
+
+        为什么需要：bridge 是每次 Electron 启动新建的（临时端口 + 随机 token），而地址只在
+        spawn 那一刻通过环境变量传给 core；core 又是 detached 起的、故意能活过 Electron。
+        「只重启 Electron、不关 core」于是会让 core 永远拿着死地址。新 Electron 启动时经
+        core 的固定端口（18300）推这一下，就把这个缺口补上了。
+
+        不做鉴权：core 的整个 HTTP API 都只绑 127.0.0.1 且无鉴权（同一台机器上的进程本就能
+        POST /core/runtime/shutdown）。这里不额外造一套只保护单个端点的机制。
+        """
+        data = payload if isinstance(payload, dict) else {}
+        result = update_bridge(str(data.get("url") or ""), str(data.get("token") or ""))
+        # 推完立刻真探一次（force 绕过缓存），让本次回执就能告诉主进程"通没通"，
+        # 而不是回一个"我记下了"然后能力上报还要等下一拍才知道对不对。
+        result["healthy"] = bridge_health_ok(force=True)
+        return result
 
     def set_layout_preferences(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         session = self._load_session_or_raise()

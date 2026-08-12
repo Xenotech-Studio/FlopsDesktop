@@ -549,6 +549,12 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
                     if request_shutdown is not None:
                         request_shutdown()
                     return
+                # Electron 主进程重启后推送新的浏览器反向通道地址。
+                # bridge 端口是临时的、token 每次重随机，而 core 能活过 Electron；不推这一下，
+                # 活着的 core 会一直拿着死地址撞墙（browser bridge unreachable）。
+                if path == "/core/browser-bridge/update":
+                    _json_response(self, 200, service.update_browser_bridge(payload))
+                    return
                 if path == "/core/user/layout-preferences":
                     _json_response(self, 200, service.set_layout_preferences(payload))
                     return
