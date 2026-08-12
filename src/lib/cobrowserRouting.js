@@ -105,25 +105,6 @@ export function deriveBrowserTarget({
   // 设备表尚未拉回时（首帧）先乐观认为本机可托管：桌面端几乎总是如此，且这样不会在加载完成后
   // 发生 target 翻转 —— 翻转会连带触发一次清空 + conversation.activate，白跑一趟。
   const localCanHost = localDeviceId ? (devicesKnown ? !!(localDev && hasBrowser(localDev)) : true) : false;
-  // [TEMP 调试] 定位「加号仍落在远端」：把本机优先判定的每个输入都摊开。排查完请删。
-  try {
-    console.log("[cobrowser-debug] deriveBrowserTarget", {
-      localDeviceId: localDeviceId || "(空!)",
-      viewTargetOverride: viewTargetOverride || "(无)",
-      devicesKnown,
-      devicesCount: (devices || []).length,
-      devices: (devices || []).map((d) => ({
-        id: d.deviceId,
-        name: d.name,
-        online: d.online,
-        hasBrowser: Array.isArray(d?.capabilities) && d.capabilities.includes("executor.browser"),
-      })),
-      localDevFound: !!localDev,
-      localDevHasBrowser: localDev ? hasBrowser(localDev) : null,
-      windowsByExecutor: Array.from(windowsByExecutor.entries()).map(([eid, v]) => ({ eid, count: v.count })),
-      "=> localCanHost": localCanHost,
-    });
-  } catch (_e) {}
   if (localCanHost) {
     return localDev
       ? mk(localDev, false, "local-preferred")

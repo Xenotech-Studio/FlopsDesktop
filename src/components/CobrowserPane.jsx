@@ -216,15 +216,6 @@ export default function CobrowserPane({
     async (deviceId, command, cmdArgs = {}) => {
       const target = String(deviceId || "").trim();
       const where = target ? target + (target === localDeviceId ? "(本机)" : "(远端)") : "(空!)";
-      // [TEMP 调试] 每条命令的最终落点与返回。排查完请删。
-      try {
-        console.log("[cobrowser-debug] cmd ->", command, {
-          通路: "服务器中继（统一）",
-          目标设备: where,
-          routingReason: routing?.reason,
-          args: cmdArgs,
-        });
-      } catch (_e) {}
       const res = await relayTo(target, command, cmdArgs);
       // 失败必须留痕。null＝请求本身没成（缺 base/deviceId、非 2xx、网络异常），
       // {ok:false}＝服务端或执行端明确拒绝（不在线、白名单、浏览器桥不可用……）。
@@ -241,7 +232,12 @@ export default function CobrowserPane({
       }
       return res;
     },
-    [relayTo, localDeviceId, routing],
+    // **刻意不依赖 routing**。它曾因为日志里读 routing?.reason 而被列进来，函数体早已不再引用它，
+    // 而 routing 是个 useMemo 对象，devices / serverWindows 每 15s 轮询各换一次新数组就让它换新
+    // 身份 → sendCmdTo → sendCmd → refreshState 连锁换新 → 可见性 effect（依赖 refreshState）被
+    // 重挂 → cleanup 的 setVisible(false) 与 body 的 setVisible(true) 背靠背各发一次。
+    // 那对 IPC 曾是「画面周期性抽搐」的触发源（现已由隐藏位只平移不缩放根治），留着也只是白跑。
+    [relayTo, localDeviceId],
   );
 
   /** **唯一命令出口**（发给当前查看的那台）。 */
@@ -974,25 +970,12 @@ export default function CobrowserPane({
                   // 落点与当前视图不同才切视图：不然新标签开在这台、画面还停在另一台，点了像没反应。
                   void (async () => {
                     const home = localCanHostBrowser ? localDeviceId : targetDeviceId;
-                    // [TEMP 调试] 加号落点。排查完请删。
-                    try {
-                      console.log("[cobrowser-debug] ＋点击", {
-                        localDeviceId: localDeviceId || "(空!)",
-                        localCanHostBrowser,
-                        targetDeviceId,
-                        routingReason: routing?.reason,
-                        落点: home + (home === localDeviceId ? "(本机)" : "(远端)"),
-                      });
-                    } catch (_e) {}
                     if (!home) {
                       setCmdError("找不到可用的浏览器执行端：这台机器没有以执行端身份在线，也没有其它可用设备。");
                       return;
                     }
                     if (home !== targetDeviceId) setViewTargetOverride(home);
                     const res = await sendCmdTo(home, "tab.new", { url: HOME_URL });
-                    try {
-                      console.log("[cobrowser-debug] ＋结果", res);
-                    } catch (_e) {}
                     if (!cmdPayload(res)) {
                       setCmdError(
                         home === localDeviceId
