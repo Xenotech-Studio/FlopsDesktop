@@ -2611,11 +2611,12 @@ class RuntimeService:
             # 存进任务记录，task_finished 时由 registry 的 wire_provider 算 k_conv_wire 回传。
             k_conv_blob_bg = str(payload.get("_k_conv_blob") or "").strip()
             k_agent_blob_bg = str(payload.get("_k_agent_blob") or "").strip()
+            via_user_shell_bg = False
             try:
-                if sys.platform == "win32":
-                    # Windows：保留独立 spawn 路径。DETACHED_PROCESS + CREATE_NEW_PROCESS_GROUP 让 core
-                    # 不随 PowerShell 窗口关闭被杀（0.1.9 修复），且 Windows 前台本就是 Popen+管道（无 PTY），
-                    # 走 PTY 合并无收益反而丢 DETACHED 语义，故不并入。
+                if sys.platform == "win32" and use_wsl:
+                    # Windows + WSL 后台：保留独立 detached spawn。命令在 WSL 内由 `bash -lc`（登录 shell）执行，
+                    # distro 内 conda / PATH 天然可用，本就不受宿主 PowerShell profile 影响；DETACHED_PROCESS +
+                    # CREATE_NEW_PROCESS_GROUP 让 core 不随承载窗口关闭被杀（0.1.9 修复）。故 WSL 路径不并入。
                     spawn_info = get_bg_task_registry().spawn(
                         command=command,
                         cwd=str(cwd_path_bg),
@@ -2630,10 +2631,13 @@ class RuntimeService:
                         k_agent_blob=k_agent_blob_bg,
                     )
                 else:
-                    # Unix：与前台同一 launcher（run_via_user_shell → $SHELL -il + PTY），环境前后台完全一致
-                    # ——conda / PATH / ~/.bashrc 全在，根治后台 conda 不可用。唯一区别是“不 wait”：reader 线程
-                    # 边读 PTY 边写日志（retain_output=False 不在内存攒输出），把 job adopt 进 registry，由
-                    # watcher 负责收尾 + 发 task_finished。生命周期（stop 走进程组 / GC / atexit）不变。
+                    # 统一 launcher（Windows 原生 PowerShell 与 Unix 同构）：与前台完全同一条 run_via_user_shell
+                    # ——Windows: `pwsh -Login -File`（加载 profile → conda/PATH 可用）+ CREATE_NO_WINDOW |
+                    #   CREATE_NEW_PROCESS_GROUP（不弹黑框 + 进程组独立，等价 setsid，保住 0.1.9 语义）；
+                    #   Unix: `$SHELL -il` + PTY + setsid。环境前后台完全一致，根治后台 conda 不可用。
+                    # 唯一区别是“不 wait”：reader 线程边读边写日志（retain_output=False 不在内存攒输出、
+                    # join_timeout=None 读到进程真正退出），把 proc adopt 进 registry，由 watcher 收尾 + 发
+                    # task_finished。生命周期（stop 走 taskkill /F /T（Win）/ 进程组（Unix）/ GC / atexit）不变。
                     tid_bg = (task_id or uuid.uuid4().hex).strip() or uuid.uuid4().hex
                     log_path_bg = default_task_log_dir() / f"{tid_bg}.log"
                     log_fp_bg = open(log_path_bg, "ab", buffering=0)
@@ -2652,8 +2656,10 @@ class RuntimeService:
                         stop_event=None,
                         retain_output=False,
                         use_wsl=False,
+                        background=True,
                     )
                     reader_bg.start()
+                    via_user_shell_bg = True
                     spawn_info = get_bg_task_registry().register(
                         task_id=tid_bg,
                         proc=proc_bg,
@@ -2687,7 +2693,7 @@ class RuntimeService:
                 "command": command,
                 "cwd": str(cwd_path_bg),
                 "started_at": spawn_info["started_at"],
-                "executor_via_user_shell": False,
+                "executor_via_user_shell": via_user_shell_bg,
             }
 
         # cmd.exe 拦截是 PowerShell 承载路径专用守卫；WSL 路径由 bash 执行，不适用，跳过。

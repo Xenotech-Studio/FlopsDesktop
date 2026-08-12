@@ -191,6 +191,7 @@ def run_via_user_shell(
     pipe_encoding: Optional[str] = None,
     use_wsl: bool = False,
     retain_output: bool = True,
+    background: bool = False,
 ) -> Tuple[Union[subprocess.Popen, _PtyJob], threading.Thread, Dict[str, str]]:
     """启动命令；返回 (proc_or_pty_job, reader_thread, result_holder)。
 
@@ -202,6 +203,10 @@ def run_via_user_shell(
 
     use_wsl：仅 Windows 生效。True 时把命令透明送进 WSL2（默认发行版）执行（见 _start_wsl_shell），
     其管道解码恒为 UTF-8，pipe_encoding 在此路径忽略。
+
+    background：后台任务（不 wait，adopt 进 bg_task_registry）。前后台共用本 launcher，仅此标志区分：
+    Windows 原生 PowerShell 路径据此叠加 CREATE_NEW_PROCESS_GROUP（等价 Unix setsid，进程组独立）；
+    Unix PTY 路径本就恒 setsid，此标志无额外作用。调用方后台侧应配 retain_output=False + 日志 sink。
     """
     result_holder: Dict[str, str] = {}
     child_env = merge_noninteractive_exec_env(dict(env) if env is not None else os.environ)
@@ -214,7 +219,8 @@ def run_via_user_shell(
             )
             return proc, reader_thread, result_holder
         proc, reader_thread = _start_windows_powershell(
-            command, cwd, child_env, stream_sender, stop_event, result_holder, pipe_encoding
+            command, cwd, child_env, stream_sender, stop_event, result_holder, pipe_encoding,
+            background=background, retain_output=retain_output,
         )
         return proc, reader_thread, result_holder
 
@@ -232,6 +238,8 @@ def _start_windows_powershell(
     stop_event: Optional[threading.Event],
     result_holder: Dict[str, str],
     pipe_encoding: Optional[str] = None,
+    background: bool = False,
+    retain_output: bool = True,
 ) -> Tuple[subprocess.Popen, threading.Thread]:
     fd, path = tempfile.mkstemp(suffix=".ps1", prefix="flops-exec-")
     try:
@@ -247,6 +255,15 @@ def _start_windows_powershell(
             ps = shutil.which("powershell") or r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
             argv = [ps, "-NoLogo", "-ExecutionPolicy", "Bypass", "-File", path]
 
+        # background=True（后台任务）：在 CREATE_NO_WINDOW 之上叠加 CREATE_NEW_PROCESS_GROUP。这是 Unix
+        # 后台 setsid() 的 Windows 等价——让子进程自成进程组，Ctrl+C / 控制台关闭事件不再串到 core，
+        # core 不随承载窗口关闭被带走（保住 0.1.9 修复的语义），同时**不加载 -NoProfile / 不用 DETACHED_PROCESS**：
+        # 前后台走同一条 pwsh -Login -File launcher，profile 照常加载（conda/PATH 可用），且保留隐藏 console。
+        win_kwargs = dict(windows_subprocess_kwargs())
+        if background:
+            cnpg = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            win_kwargs["creationflags"] = int(win_kwargs.get("creationflags", 0)) | cnpg
+
         # 管道 + text=True 时 Python 侧 TextIOWrapper 往往整块缓冲，表现为「进程结束才看到输出」；
         # 与 Unix PTY（子进程以为 TTY、curl/tqdm 会频繁 flush）行为对齐：二进制管道 + bufsize=0，由 reader 按块解码。
         proc = subprocess.Popen(  # noqa: S603
@@ -258,7 +275,7 @@ def _start_windows_powershell(
             text=False,
             bufsize=0,
             env=env,
-            **windows_subprocess_kwargs(),
+            **win_kwargs,
         )
 
         script_path_holder = {"path": path}
@@ -266,6 +283,8 @@ def _start_windows_powershell(
         def _run_reader() -> None:
             try:
                 # 与 Unix PTY 一致：stdout/stderr 合并进一路流式展示。curl 等进度在 stderr，加 [stderr] 会像「乱入」。
+                # 后台任务：retain_output=False（不在内存攒输出，只经 stream_sender 写日志文件）+
+                # join_timeout=None（读到子进程真正退出，不在 300s 处截断长跑任务尾部）。
                 out, err = read_subprocess_stdout_stderr_realtime(
                     proc,
                     stream_sender=stream_sender,
@@ -273,6 +292,8 @@ def _start_windows_powershell(
                     text=False,
                     stderr_prefix="",
                     pipe_encoding=pipe_encoding,
+                    retain_output=retain_output,
+                    join_timeout=(None if background else 300.0),
                 )
                 result_holder["stdout"] = out or ""
                 result_holder["stderr"] = err or ""

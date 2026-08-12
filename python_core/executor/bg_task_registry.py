@@ -374,6 +374,11 @@ class BgTaskRegistry:
                 pass
             popen_kwargs = {"creationflags": creationflags}
         elif _IS_WINDOWS:
+            # 【已废弃 / 勿走 exec 场景】原生 Windows（非 WSL）后台已改走 runtime_service 的
+            # register()/run_via_user_shell（pwsh -Login -File，加载 profile → conda/PATH 可用）。
+            # 本分支的 `-NoProfile` + DETACHED_PROCESS 会让 profile 不加载（conda run 秒退空跑），
+            # 且无 console —— 正是它导致的历史 bug。保留仅为 spawn() 被直接调用时的最简兜底，
+            # exec 路径不再抵达（use_wsl=True 才走 spawn，见上一分支）。切勿把 exec 后台改回这里。
             shell_argv = ["powershell", "-NoProfile", "-NonInteractive", "-Command", command]
             creationflags = 0
             try:
