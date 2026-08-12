@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { ChevronRight, Clock, Folder, ListTodo, X } from "lucide-react";
 import { fetchUserProjects, taskApi, requestUserInfo } from "../flowtaskCoreInit.js";
 import { ContextMenu, EditProjectModal, getCoreDeps } from "../flowtask-core";
@@ -296,7 +297,12 @@ export default function CoplannerProjectTreeSidebar({
   const panelOpen = overlay ? open : true;
   const headerTitle = onSelectProject ? "选择项目" : "项目目录";
 
-  return (
+  /* 见 CowriterFlowDocTreeSidebar 同名处理：dialog 形态由输入区加号唤起，渲染点在
+     .chat-composer-wrap（position:relative + z-index:1，自成层叠上下文）内，z-index 会被夹到宿主
+     第 1 层、被左栏 Cocoder/Cowriter 的浮层盖住 —— 故 portal 到 body。 */
+  const wrapDialogPortal = (node) => (isDialog ? createPortal(node, document.body) : node);
+
+  return wrapDialogPortal(
     <>
       {overlay ? (
         <div
@@ -409,6 +415,6 @@ export default function CoplannerProjectTreeSidebar({
           />
         </div>
       ) : null}
-    </>
+    </>,
   );
 }

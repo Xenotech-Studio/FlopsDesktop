@@ -956,7 +956,13 @@ export default function CowriterFlowDocTreeSidebar({
         ? "选择 FlowDoc 文档"
         : "文档目录";
 
-  return (
+  /* dialog（输入区加号 → 选文档）是视口级居中模态，但调用点在 .chat-composer-wrap 里——那层
+     position:relative + z-index:1 自成层叠上下文，会把内部 z-index:10050 整个夹到宿主的第 1 层，
+     于是被左栏任何 z-index≥2 的东西盖住（Cocoder git 视图 15 / 文档树抽屉 19-20 / 分栏把手 20…）。
+     故 dialog 形态 portal 到 body 逃出夹层；drawer 形态仍就地渲染（它本就该跟着分栏走）。 */
+  const wrapDialogPortal = (node) => (isDialog ? createPortal(node, document.body) : node);
+
+  return wrapDialogPortal(
     <>
       <div
         className={`cowriter-flowdoc-tree-backdrop${open ? " cowriter-flowdoc-tree-backdrop--visible" : ""}${
@@ -1129,6 +1135,6 @@ export default function CowriterFlowDocTreeSidebar({
             document.body,
           )
         : null}
-    </>
+    </>,
   );
 }
