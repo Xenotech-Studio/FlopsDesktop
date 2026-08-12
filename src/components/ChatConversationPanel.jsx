@@ -153,6 +153,28 @@ const FLOWDOC_WEB_ORIGIN = "https://doc.xenotech.studio";
  * 解析 FlowDoc 访问链接为 docId（与 FlopsWeb Chat.jsx parseFlowDocUrl 一致）。
  * 支持 `<origin>/<docId12>`、`<origin>/r_<root12>`、`<origin>/r_<root12>/<itemId12>`。
  */
+/**
+ * 左栏用**宽版**还是窄版宽度桶。
+ *
+ * 宽版（flowbase 桶：cowriterFlowbasePaneWidth + flowbase 的宽 cap）：项目、浏览器、
+ * Base(flowbase) 文档、论文双语阅读、代码的 git tab。其余走窄版（cowriterPaneWidth）。
+ *
+ * **必须只有这一个判据**。它曾经在两处各写一遍——渲染侧 leftPaneWidthKind 按它选桶**读**，
+ * 拖拽侧 fb 按它选桶**写**。加 cobrowser 时只更新了渲染那处，于是在浏览器分栏里拖拽一路在改
+ * 窄版的 cowriterPaneWidth，而画面读的是宽版的 cowriterFlowbasePaneWidth：改的和显示的是两个
+ * 不同的值，表现为分隔条怎么拖都不动。抽成一处就是为了让这种漏项在结构上不可能发生。
+ *
+ * 纯函数、模块级：拖拽起手的回调声明在组件靠前位置，引用不到渲染尾部才算出的常量。
+ */
+function isFlowbaseWidthKind({ chatLayoutMode, cowriterDocKind, cowriterDocWide, cocoderActiveGitTab }) {
+  if (chatLayoutMode === "coplanner" || chatLayoutMode === "cobrowser") return true;
+  if (chatLayoutMode === "cowriter") {
+    return cowriterDocKind === "flowbase" || (!!cowriterDocWide && cowriterDocKind === "paper");
+  }
+  if (chatLayoutMode === "cocoder") return !!cocoderActiveGitTab;
+  return false;
+}
+
 function parseFlowDocUrl(raw) {
   const s = String(raw || "").trim();
   if (!s) return null;
@@ -2353,14 +2375,8 @@ function ChatConversationPanel({
     (e) => {
       e.preventDefault();
       e.stopPropagation();
-      // 宽度方案与 leftPaneWidthKind 同口径（此处就地推导，避免引用渲染尾部才声明的常量）：
-      // 项目=宽版；文档=按 flowbase 文档类型；论文双语阅读(paper wide)=宽版(同 flowbase)；
-      // 代码文件 tab=窄版(fb=false)，代码 git tab=宽版(同 flowbase)。
-      const fb =
-        chatLayoutMode === "coplanner" ||
-        (chatLayoutMode === "cowriter" &&
-          (cowriterDocKind === "flowbase" || (cowriterDocWide && cowriterDocKind === "paper"))) ||
-        (chatLayoutMode === "cocoder" && !!cocoderActiveGitTab);
+      // 选桶判据与渲染侧共用同一个纯函数，不再各写一遍（见 isFlowbaseWidthKind）。
+      const fb = isFlowbaseWidthKind({ chatLayoutMode, cowriterDocKind, cowriterDocWide, cocoderActiveGitTab });
       cowriterResizeTargetIsFlowbaseRef.current = fb;
       cowriterPaneResizeStartX.current = e.clientX;
       cowriterPaneResizeStartWidth.current = fb
@@ -6282,14 +6298,16 @@ function ChatConversationPanel({
   // 从而与它们完全一致（不再走已删除的双语专属 cap / 强制铺满路径）。
   // cocoder：文件 tab=窄版；git tab（activeFileKey 是 git: key → cocoderActiveGitTab 真）并入宽版，
   // 与 cowriter Base(flowbase) 文档同口径——git graph 需要更宽的横向空间。
-  const leftPaneWidthKind =
-    coplannerVisible || cobrowserVisible || cowriterPaneWideActive
-      ? "flowbase"
-      : cocoderVisible
-        ? cocoderActiveGitTab
-          ? "flowbase"
-          : ""
-        : cowriterDocKind;
+  const leftPaneWidthKind = isFlowbaseWidthKind({
+    chatLayoutMode,
+    cowriterDocKind,
+    cowriterDocWide,
+    cocoderActiveGitTab,
+  })
+    ? "flowbase"
+    : cocoderVisible
+      ? ""
+      : cowriterDocKind;
 
   // 侧栏 aria 标签（wide-tree 下头部渲染的是切换器而非标题文本，标题仅存活于 aria）
   const leftPaneSidebarAriaLabel = coplannerVisible
