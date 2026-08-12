@@ -86,7 +86,7 @@ windows: Map<objectId, {
   id,                       // objectId：win-<16 位十六进制>，一次分配永不改变
   view, debuggerAttached,   // 这就是 session：WebContentsView + 进程内 CDP 状态
   executorId,               // 客观归属：本机 executor id（env.identify 注入）
-  ownerConversationId,      // 主观第一归属：打开它的对话（决定 persist 分区）
+  ownerConversationId,      // 主观第一归属：打开它的对话（决定记录归属，不决定分区）
   sharedWith: Set<convId>,  // 主观多对多：额外引用它的对话
   url, title,               // object 的**状态**（随导航变），非身份
   passive,                  // 被动窗口（站点 window.open/新窗口）vs 主动
@@ -137,7 +137,7 @@ convs: Map<convId, {
 | # | 触发 | 落点 |
 |---|---|---|
 | ① | **显式关闭** | agent 的 `local_browser_tabs(op=close)` / 用户点标签 × → `tab.close` |
-| ② | **对话被永久删除** | `conversation.clearStorage`（连带清该对话的 persist 分区） |
+| ② | **对话被永久删除** | `conversation.clearStorage`（只释放窗口资源；**不**清浏览器存储——那是全机共享的） |
 | ③ | **纯 idle 兜底** | 主进程 `gcSweep`，判据见第十一节 |
 
 推论，每一条都曾被写反过：
@@ -179,7 +179,7 @@ convs: Map<convId, {
 | `objectId` 用进程内自增 `win-N`，重启归零 → 记录互相覆盖、恢复产生重复 | 一次分配、永不改变的 `win-<16 位十六进制>`（第二节） |
 | 一个 object 可能被开出多个活 session | `ensureSession` 单点强制 0/1（第二节） |
 | 生命周期绑 UI：面板卸载即销毁；"没被 UI 打开过"的对话 3 分钟就回收 | 资源归对话，消费者只 attach/detach；GC 判据换成最后一次真实使用（第六、十一节） |
-| agent 命中无窗口的对话 → 凭空造空白窗口，静默换掉工作台 | 先按服务端记录恢复原 URL + 原分区（第十四节） |
+| agent 命中无窗口的对话 → 凭空造空白窗口，静默换掉工作台 | 先按服务端记录恢复原 URL + 原归属（第十四节） |
 | 跨机 split-brain 静默（两台桌面端互相看不见） | 按对话绑定/窗口物理位置判定目标 + 设备分组行（第十三节） |
 | 跨机时人看不到画面 | 轮询-RPC 中继（第十节） |
 | run 结束无信号，靠短 TTL 猜 | 落幕下发 `reapIfOrphan` 提前触发判定（第十一节） |
@@ -219,7 +219,7 @@ now - max(lastAgentAt, lastActivity) <= IDLE_TTL_MS → 跳过
 
 `IDLE_TTL_MS` 默认 120 分钟，可用环境变量 `FLOPS_COBROWSER_IDLE_TTL_MIN` 覆盖，夹在 `[5min, 24h]`。这是工程判断而非实测值，权衡如下：
 
-- **被回收的代价（决定下限）**：object 记录留在服务端，下次 agent 命中会按原 URL + 原 owner 分区重新绑定一个 session（第十四节），**登录态因此保留**。真正丢的只是 URL 之外的页内状态——滚动位置、已填表单、SPA 客户端状态。所以"被回收"是**可恢复的降级**，不再是早期那种"agent 静默换了个空白工作台"的硬故障，下限可以比过去激进。
+- **被回收的代价（决定下限）**：object 记录留在服务端，下次 agent 命中会按原 URL + 原 owner 重新绑定一个 session（第十四节），**登录态因此保留**。真正丢的只是 URL 之外的页内状态——滚动位置、已填表单、SPA 客户端状态。所以"被回收"是**可恢复的降级**，不再是早期那种"agent 静默换了个空白工作台"的硬故障，下限可以比过去激进。
 - **不回收的代价（决定上限）**：每个 session 是一个 Chromium 渲染进程，几十到上百 MB，全压在用户自己或另一台执行端的机器上。
 
 取值只需覆盖"同一件事的自然间隔"：问一句、走开吃个饭回来接着问，是 1~2 小时量级；隔夜再回来本就该算新一轮，丢掉页内状态可以接受。
@@ -228,11 +228,12 @@ now - max(lastAgentAt, lastActivity) <= IDLE_TTL_MS → 跳过
 
 `server.py::_on_session_run_cleared`（run 落幕的产品语义层，**非** chat_v2 内核路径）向持有该对话窗口的执行端下发 `conversation.reapIfOrphan`。三层保护确保不影响落幕流程：后台 fire-and-forget，不 await 不抛错；**先查该对话有没有窗口记录，没有就直接返回**（绝大多数 run 走这条，完全不打扰执行端）；只发给记录里实际持有窗口的 executor，离线/超时静默忽略。
 
-## 十二、每对话独立浏览器分区（已实现）
+## 十二、浏览器状态按执行端共享（已实现）
 
-- 窗口按其 owner 对话落到 `persist:flopsbrowser:{convId}`；全局/全屏浏览器组沿用共享 `persist:flopsbrowser`。
-- **登录态隔离影响**：不同对话的 cookie/localStorage 互相隔离（对话 A 登录不带到 B），换来隐私/串号隔离；代价是同一站点在不同对话各自登录一次。共享窗口沿用 owner 分区（同一 `WebContentsView` 只有一个分区）。
-- **清理**：对话永久删除时 `session.fromPartition(...).clearStorageData()` 清盘；普通关闭/切走保留分区登录态供切回复用。
+- **一台机器一个罐子**：本执行端所有窗口共用 `persist:flopsbrowser`，与对话无关。登录一次，这台机器上所有对话的浏览器窗口都认。
+- **为什么不按对话分**：曾经是 `persist:flopsbrowser:{convId}`，换来对话间的登录隔离。代价远大于收益——内建浏览器的定位是「我的浏览器」，人对它的预期是登录一次到处能用；分罐之后每开一个新对话就是一个全新的匿名浏览器，同一站点反复登录，用户感受是「重启后登录态全丢、像无痕浏览」（其实没丢，只是留在上一个对话的罐子里）。真需要多身份隔离，应当是显式的 profile 能力，而不是隐式跟着对话走。
+- **清理**：对话永久删除**不再**清浏览器存储（那会把整台机器的登录态一起清掉，越权）。清空浏览数据应该是设置里一个显式入口。
+- **迁移**：改动前产生的 `Partitions/flopsbrowser%3A{convId}/` 目录不再被使用，里面的旧登录态不会自动并入共享罐；可直接删除回收空间。
 
 ## 十三、跨机判定：以「浏览器实际在哪台机器」为准（已实现）
 
@@ -324,7 +325,7 @@ now - max(lastAgentAt, lastActivity) <= IDLE_TTL_MS → 跳过
 记录恢复**：取最近更新的一条，按其 `url` + **原 `owner_conversation_id`** 走 `ensureSession` 重新
 绑定；查不到记录才新建 `HOME_URL`。
 
-- 用原 owner 而非当前对话，是因为它决定 persist 分区——换了就静默丢登录态。
+- 用原 owner 而非当前对话，是因为归属是 object 的固有属性，不能被「这次恰好是谁恢复了它」改写。
 - 只恢复**一条**：批量重开 N 页同样会触发一堆请求与登录弹窗。其余留作影子标签，由 agent
   （`tab.list` 能看到）或用户按需恢复。
 - 旧实现直接 `createWindow(HOME_URL)`：agent 上一轮开的页面、登录态、滚动位置全没了，却拿到
@@ -346,13 +347,14 @@ now - max(lastAgentAt, lastActivity) <= IDLE_TTL_MS → 跳过
 启动即对账会把上一次会话的记录全删光，而那正是恢复要读的数据。悬挂记录由 TTL + 显式关闭 +
 影子标签本身（点开即重建，本就无害）兜底。
 
-### 与 per-conversation 分区的关系（别误解）
+### 与浏览器分区的关系（别误解）
 
 同步的是**元数据**（归属/URL/标题），**不含 cookie/登录态**——后者在执行端本机磁盘的
-`persist:flopsbrowser:{convId}` 分区里。因此：
+`persist:flopsbrowser` 分区里，不出这台机器。因此：
 
 - 同机重启恢复窗口 → 分区还在 → **登录态保留**；
-- 换一台设备看到同一条记录、在那台机器上打开 → 那是**另一份分区**，需要重新登录。
+- 同机换一个对话打开 → 同一个分区 → **登录态照样在**（这正是取消 per-conversation 分区要解决的）；
+- 换一台设备看到同一条记录、在那台机器上打开 → 那是**另一台机器的分区**，需要重新登录。
 
 跨设备"看到"的是"这个对话开过什么"，不是"把登录好的会话搬过去"。
 

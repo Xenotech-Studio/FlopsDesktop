@@ -16,12 +16,12 @@
  *  - convs:   Map<convId,  ConvRec>     对话视图态（消费者列；显隐/锚点 per-conversation）
  * 一个窗口 = 一个 WebContentsView（一个原生对象一个位置）：同一时刻至多被一个对话“呈现”。
  *
- * 登录保活：所有窗口共用 persist:flopsbrowser 分区（跨对话共享登录态）。
+ * 登录保活：本执行端所有窗口共用 persist:flopsbrowser 分区（一台机器一份登录态，跨对话共享）。
  */
 
 const http = require("http");
 const crypto = require("crypto");
-const { WebContentsView, session } = require("electron");
+const { WebContentsView } = require("electron");
 
 // ── 模块状态 ────────────────────────────────────────────────────────────────
 let deps = { getMainWindow: () => null, app: null };
@@ -31,14 +31,15 @@ let bridgeInfo = null; // { url, token }
 const BROWSER_PARTITION = "persist:flopsbrowser";
 const HOME_URL = "about:blank";
 
-// 每对话独立浏览器分区（独立登录态）：窗口按其 owner 对话落到 persist:flopsbrowser:{convId}；
-// 全局/全屏浏览器组（__global__）沿用共享分区。影响：不同对话的登录态互相隔离（A 登录不带到 B），
-// 换来隐私/串号隔离，代价是同一站点在不同对话各自登录一次。共享窗口沿用 owner 分区（同一 WebContentsView）。
-function partitionForConv(gkey) {
-  if (!gkey || gkey === GLOBAL_GROUP) return BROWSER_PARTITION;
-  const safe = String(gkey).replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 80);
-  return `${BROWSER_PARTITION}:${safe}`;
-}
+// 浏览器状态（cookie / localStorage / IndexedDB）**按执行端共享**：一台机器一个罐子，
+// 这台机器上所有对话的浏览器窗口共用 persist:flopsbrowser。
+//
+// 曾经按对话分罐（persist:flopsbrowser:{convId}），换来对话间的登录隔离。实际代价远大于收益：
+// 内建浏览器的定位是「我的浏览器」，人对它的预期就是登录一次到处能用；分罐之后每开一个新对话
+// 就是一个全新的匿名浏览器，同一个站点要反复登录，用户感受是「重启后登录态全丢、像无痕浏览」
+// （其实没丢，只是留在了上一个对话的罐子里 —— 磁盘上因此堆着一堆各存了一份 bing/msn/linkedin
+// 的 Partitions 目录）。真需要多身份隔离，那也该是用户显式选的能力（类似 Chrome profile），
+// 而不是隐式跟着对话走。
 // 隐藏 = **只挪走，不改尺寸**。
 //
 // 这里曾经是一个完整矩形 {0,0,1280,800}：隐藏时把 view 整个按这个矩形重设。于是"隐藏"顺手
@@ -144,7 +145,7 @@ const convs = new Map();
 // ── idle TTL 的取值依据 ───────────────────────────────────────────────────────
 // 这是个工程判断，没有实测数据，所以把权衡写清楚，并留 env 可调。
 //
-// 被回收的代价（决定下限）：object 记录留在服务端，下次 agent 命中会按原 URL + 原 owner 分区
+// 被回收的代价（决定下限）：object 记录留在服务端，下次 agent 命中会按原 URL + 原 owner
 //   重新绑定一个 session（见 ensureActiveWindow），**登录态因此保留**。真正丢的是 URL 之外的
 //   页内状态——滚动位置、表单已填内容、SPA 的客户端状态。所以「被回收」现在是**可恢复的降级**，
 //   不再是上一版那种「agent 静默换了个空白工作台」的硬故障，下限可以比过去激进。
@@ -373,7 +374,7 @@ function broadcastActivity(gkey, payload) {
 // 注册表本身是**本机主进程内存**，这里把它的元数据（窗口归属/URL/标题）镜像到服务器，解决两件事：
 //   1. 跨设备可见：另一台设备打开同一对话，能看到这个对话在别的执行端上开过哪些窗口；
 //   2. 重启可恢复：主进程退出后，窗口列表还在，UI 可据此**惰性**重建（点了才真开，见 §恢复）。
-// 同步的是元数据，**不含 cookie/登录态**——那些留在本机 persist:flopsbrowser:{convId} 分区里。
+// 同步的是元数据，**不含 cookie/登录态**——那些留在本机 persist:flopsbrowser 分区里，不出这台机器。
 //
 // 凭据来自渲染层的 env.identify（与 executorId 同一注入点）：主进程本身没有用户 token。
 let serverSync = { baseUrl: "", token: "" };
@@ -387,7 +388,11 @@ function syncEnabled() {
   return !!(serverSync.baseUrl && serverSync.token && selfExecutorId);
 }
 
-/** 全局/全屏浏览器组（__global__）不属于任何对话，不进服务端对话索引。 */
+/** 全局/全屏浏览器组（__global__）不属于任何对话，不进服务端对话索引。
+ *
+ *  注意判据是**归属**（有没有 owner 对话），与分区无关 —— 分区改成全机共享后这条依然成立：
+ *  服务端记录按对话索引（cobrowser:conv:{uid}:{cid}），UI 与 agent 也只按 conversation_id 查，
+ *  一条没有对话的记录进去就是永远查不到的孤儿数据。所以这里不跟着分区一起改。 */
 function syncableWindow(win) {
   return !!win && win.ownerConversationId && win.ownerConversationId !== GLOBAL_GROUP;
 }
@@ -549,8 +554,8 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
       nodeIntegration: false,
       sandbox: true,
       backgroundThrottling: false,
-      // 每对话独立分区（独立登录态）；owner 对话决定分区，共享窗口沿用 owner 分区。
-      partition: partitionForConv(ownerConvId),
+      // 全机共用一个持久化分区：登录一次，这台机器上所有对话的窗口都认。
+      partition: BROWSER_PARTITION,
     },
   });
 
@@ -768,7 +773,7 @@ async function ensureActiveWindow(cid, { createIfMissing = true } = {}) {
     }
     if (recs.length) {
       const r = recs[0];
-      // 走 ensureSession：1:1 约束 + 用记录里的原 owner（决定 persist 分区，换了就丢登录态）。
+      // 走 ensureSession：1:1 约束 + 用记录里的原 owner（归属不能被「谁恢复了它」改写）。
       const win = ensureSession(r.window_id, {
         ownerConvId: groupKeyOf(r.owner_conversation_id || gkey),
         url: r.url,
@@ -1180,7 +1185,7 @@ async function runCommand(command, a, gkey, ctx) {
     //
     // createIfMissing=false 是分寸所在：有 object 记录才恢复（那是既存资源，不是凭空创建），
     // 一条记录都没有就保持空态、由用户点「＋」显式新建。恢复本身复用 ensureSession，
-    // 1:1 约束与原 owner 分区都保持不变。
+    // 1:1 约束与原 owner 归属都保持不变。
     case "conversation.activate": {
       const win = await ensureActiveWindow(gkey, { createIfMissing: false });
       return { ok: true, activated: !!win, id: win ? win.id : null, ...convWindowsPayload(conv) };
@@ -1219,8 +1224,8 @@ async function runCommand(command, a, gkey, ctx) {
     case "tab.new": {
       // windowId：恢复一个已存在的 tab-object（影子标签）。经 ensureSession 保证 1:1——
       // 该 object 若已有活 session（例如另一个对话刚恢复过它）就直接复用，不会重复开。
-      // ownerConversationId：沿用 object 的第一归属对话，它决定浏览器分区。用当前对话去建，
-      // 共享窗口被另一个对话恢复时会换到别的分区，静默丢掉登录态。
+      // ownerConversationId：沿用 object 的第一归属对话。归属是 object 的固有属性，
+      // 不能被「这次恰好是谁恢复了它」改写，否则服务端记录里的 owner 会随手漂移。
       const restoreOwner = String(a.ownerConversationId || "").trim();
       const win = ensureSession(a.windowId, {
         ownerConvId: restoreOwner ? groupKeyOf(restoreOwner) : gkey,
@@ -1554,18 +1559,14 @@ async function runCommand(command, a, gkey, ctx) {
       const ok = destroyConversationResources(gkey);
       return { ok };
     }
-    // 对话被永久删除：释放窗口 + 清该对话独立分区的持久化存储（cookie/localStorage 落盘）。
+    // 对话被永久删除：释放该对话的窗口资源。
+    //
+    // **刻意不再清持久化存储**。分区改成全机共享之后，cookie/localStorage 不再属于某个对话，
+    // 而是这台机器的浏览器状态；删掉一个对话就把整台机器的登录态清空，是彻头彻尾的越权。
+    // 命令名保留（渲染层/协议兼容），语义收敛为「释放资源」，与 group.destroy 一致。
+    // 真要清空浏览器数据，应该是设置里一个显式的「清除浏览数据」入口，不该由删对话顺手触发。
     case "conversation.clearStorage": {
       destroyConversationResources(gkey);
-      const part = partitionForConv(gkey);
-      if (part !== BROWSER_PARTITION) {
-        try {
-          const ses = session.fromPartition(part);
-          if (ses && typeof ses.clearStorageData === "function") {
-            ses.clearStorageData().catch(() => {});
-          }
-        } catch (_e) {}
-      }
       return { ok: true };
     }
     default:
