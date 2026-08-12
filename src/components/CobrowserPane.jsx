@@ -1,10 +1,14 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, RotateCw, Plus, X, Globe, Maximize2, Hand, Play, Monitor, MonitorOff } from "lucide-react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, Maximize2, Hand, Play, Monitor, MonitorOff } from "lucide-react";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import { cocoderListDevices } from "../lib/cocoderFs.js";
+import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget } from "../lib/cobrowserRouting.js";
 
 const HOME_URL = "https://www.bing.com";
+/** 标签拖拽的自定义 MIME：只认本组件发起的拖拽，页面级的文件拖入不受影响。 */
+const TAB_DRAG_MIME = "application/x-flops-cobrowser-tab";
 const GLOBAL_GROUP = "__global__";
 
 /** 归一化命令返回值，取出「字段体」。
@@ -318,6 +322,153 @@ export default function CobrowserPane({
    *
    *  数据源是 serverWindows（全量，跨设备），再并上本机刚开、还没同步上去的活窗口
    *  （上报有 800ms 防抖，不并的话新开标签会闪一下才出现）。 */
+  // ── 标签顺序：拖拽重排 + 服务端持久化 ────────────────────────────────────────
+  //
+  // 顺序存在**服务端**（窗口记录的 sort_key），不是本地：标签条里混着多台执行端上的窗口，
+  // 顺序是这个对话的属性而非某台机器的属性。存本地的话，换台设备看就是另一个顺序，
+  // 重启也留不住 —— 而窗口记录本来就已经跨设备持久化了，顺序理应同处一地。
+  /** 拖拽后的乐观顺序（globalId 数组）。松手即生效，不等服务器往返；确认后清空回归服务端口径。 */
+  const [pendingOrder, setPendingOrder] = useState(null);
+  useEffect(() => setPendingOrder(null), [conversationId]);
+
+  const persistOrder = useCallback(
+    async (gids) => {
+      const base = String(session?.server_base_url || "").replace(/\/+$/, "");
+      const tok = String(session?.access_token || "").trim();
+      const cid = String(conversationId || "").trim();
+      setPendingOrder(gids);
+      if (!base || !tok || !cid) return;
+      try {
+        const res = await fetch(`${base}/api/cobrowser/windows/reorder`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
+          body: JSON.stringify({ conversation_id: cid, order: gids }),
+        });
+        if (!res.ok) setCmdError("标签顺序没能保存（服务器未接受），已恢复原顺序。");
+      } catch {
+        setCmdError("标签顺序没能保存（网络不通），已恢复原顺序。");
+      }
+      await fetchServerWindows();
+      // 放手回归服务端口径。保存成功时两者一致、无感；失败时顺序弹回去 ——
+      // 宁可让用户看见没排成，也不能留一个只有本机才有的假象。
+      setPendingOrder(null);
+    },
+    [session?.server_base_url, session?.access_token, conversationId, fetchServerWindows],
+  );
+
+  const tabsTrackRef = useRef(null);
+  /** allTabs 的镜像。拖拽回调声明在 allTabs 之前（它们要被 allTabs 之后的 JSX 用到，而 allTabs
+   *  又要用到 pendingOrder），直接把 allTabs 写进依赖数组会撞 TDZ —— 依赖数组在渲染期就求值。
+   *  用 ref 读取最新值，回调本身不必因列表变化而重建。 */
+  const allTabsRef = useRef([]);
+  const [dragTabId, setDragTabId] = useState(null);
+  const [dropLeft, setDropLeft] = useState(null);
+
+  /** 指针落在第几条缝里（0 = 最左，n = 最右），以及该画在哪个 x 上。 */
+  const dropTargetFromEvent = useCallback((e) => {
+    const track = tabsTrackRef.current;
+    if (!track) return null;
+    const els = Array.from(track.querySelectorAll(".browser-tab"));
+    if (!els.length) return null;
+    const trackLeft = track.getBoundingClientRect().left;
+    for (let i = 0; i < els.length; i += 1) {
+      const r = els[i].getBoundingClientRect();
+      if (e.clientX < r.left + r.width / 2) return { index: i, left: Math.max(0, r.left - trackLeft - 1.5) };
+    }
+    const last = els[els.length - 1].getBoundingClientRect();
+    return { index: els.length, left: last.right - trackLeft - 3 };
+  }, []);
+
+  const clearDrag = useCallback(() => {
+    setDragTabId(null);
+    setDropLeft(null);
+  }, []);
+
+  // 只认本组件 dragstart 发起的拖拽（dragTabId 已置好）；外部文件拖入原样冒泡给页面级处理。
+  const onTabsDragOver = useCallback(
+    (e) => {
+      if (!dragTabId) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const target = dropTargetFromEvent(e);
+      const fromIdx = allTabsRef.current.findIndex((t) => t.globalId === dragTabId);
+      // 插回原位（自身左缝/右缝）不画线，drop 侧同样忽略 —— 免得"拖了但没动"还闪一条指示线。
+      const noop = !target || (fromIdx >= 0 && (target.index === fromIdx || target.index === fromIdx + 1));
+      setDropLeft(noop ? null : target.left);
+    },
+    [dragTabId, dropTargetFromEvent],
+  );
+
+  const onTabsDragLeave = useCallback((e) => {
+    // dragleave 在子元素之间移动也会触发：relatedTarget 仍在 track 内就不清指示线。
+    const rt = e.relatedTarget;
+    if (rt && e.currentTarget.contains(rt)) return;
+    setDropLeft(null);
+  }, []);
+
+  const onTabsDrop = useCallback(
+    (e) => {
+      const gid = e.dataTransfer.getData(TAB_DRAG_MIME) || dragTabId;
+      if (!gid) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const list = allTabsRef.current;
+      const fromIdx = list.findIndex((t) => t.globalId === gid);
+      const toIdx = dropTargetFromEvent(e)?.index ?? null;
+      clearDrag();
+      if (fromIdx < 0 || toIdx === null) return;
+      if (toIdx === fromIdx || toIdx === fromIdx + 1) return;
+      const next = list.map((t) => t.globalId);
+      next.splice(fromIdx, 1);
+      // 移除源之后，落点在源右侧的话下标要左移一格。
+      next.splice(toIdx > fromIdx ? toIdx - 1 : toIdx, 0, gid);
+      void persistOrder(next);
+    },
+    [dragTabId, dropTargetFromEvent, clearDrag, persistOrder],
+  );
+
+  // ── 标签右键菜单 ────────────────────────────────────────────────────────────
+  const [tabMenu, setTabMenu] = useState(null); // { tab, placement: { top, left } }
+  const tabMenuRef = useRef(null);
+  useEscClaim(!!tabMenu);
+  useEffect(() => setTabMenu(null), [conversationId]);
+
+  // 位置跟随（窗口 resize / 滚动时同步到 tab 底部左对齐）
+  useLayoutEffect(() => {
+    if (!tabMenu) return undefined;
+    const sync = () => {
+      const el = document.querySelector(`[data-cobrowser-tab="${CSS.escape(tabMenu.tab.globalId)}"]`);
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      setTabMenu((prev) => (prev ? { ...prev, placement: { top: r.bottom + 2, left: r.left } } : null));
+    };
+    sync();
+    window.addEventListener("resize", sync);
+    window.addEventListener("scroll", sync, true);
+    return () => {
+      window.removeEventListener("resize", sync);
+      window.removeEventListener("scroll", sync, true);
+    };
+  }, [tabMenu?.tab?.globalId]);
+
+  useEffect(() => {
+    if (!tabMenu) return undefined;
+    const close = () => setTabMenu(null);
+    const onPointerDown = (ev) => {
+      if (tabMenuRef.current?.contains(ev.target)) return;
+      close();
+    };
+    const onKey = (ev) => {
+      if (ev.key === "Escape") close();
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [tabMenu]);
+
   const allTabs = useMemo(() => {
     const liveByGlobalId = new Map(tabs.map((t) => [`${targetDeviceId}:${t.id}`, t]));
     const seen = new Set();
@@ -339,6 +490,8 @@ export default function CobrowserPane({
         url: (live && live.url) || w.url || "",
         ownerConversationId: String(w.owner_conversation_id || ""),
         createdAt: Number(w.created_at || 0),
+        // 用户排定的次序（服务端 sort_key）。null = 没排过，按创建时间排在已排序的之后。
+        sortKey: Number.isFinite(Number(w.sort_key)) && w.sort_key !== null ? Number(w.sort_key) : null,
       });
     }
     // 第二趟：本机活着、但服务端记录里没有的窗口。
@@ -374,11 +527,38 @@ export default function CobrowserPane({
         url: t.url || "",
         ownerConversationId: String(conversationId || ""),
         createdAt: Number.MAX_SAFE_INTEGER, // 尚未同步的新窗口排在最后
+        sortKey: null,
       });
     }
-    out.sort((a, b) => a.createdAt - b.createdAt || a.globalId.localeCompare(b.globalId));
+    // 排序口径必须与服务端 cobrowser_store._order_key 完全一致，否则同一份数据在两边显示成
+    // 两种顺序。三层：排过序的在前（按 sort_key）→ 没排过的按创建时间 → window_id 兜底成全序。
+    // 兜底那层不是装饰：少了它，created_at 相同的记录顺序取决于 Redis Set 的返回次序，
+    // 每次刷新都可能不同 —— 这正是「排序似乎很不固定」的一半来源（另一半是 created_at 被
+    // 恢复操作重置，已在服务端改成不可变）。
+    //
+    // pendingOrder 是拖拽后的乐观顺序：本地立刻生效，不等服务器往返，松手即到位。
+    const pending = pendingOrder;
+    const rank = (t) => {
+      if (pending) {
+        const i = pending.indexOf(t.globalId);
+        if (i >= 0) return [0, i];
+      }
+      return t.sortKey == null ? [2, t.createdAt] : [1, t.sortKey];
+    };
+    out.sort((a, b) => {
+      const [ba, va] = rank(a);
+      const [bb, vb] = rank(b);
+      return ba - bb || va - vb || a.globalId.localeCompare(b.globalId);
+    });
     return out.filter((t) => !justClosed.has(t.globalId));
-  }, [serverWindows, tabs, targetDeviceId, conversationId, justClosed, serverFetchedAt]);
+  }, [serverWindows, tabs, targetDeviceId, conversationId, justClosed, serverFetchedAt, pendingOrder]);
+
+  // 镜像同步：拖拽回调经 allTabsRef 读当前列表（见上面的声明注释）。
+  allTabsRef.current = allTabs;
+
+  /** 右键命中的标签在**当前显示顺序**里的位置。「关闭左侧/右侧」只有相对这个顺序才有意义，
+   *  所以必须现算，不能记在菜单 state 里 —— 菜单开着的时候顺序仍可能被轮询刷新改变。 */
+  const tabMenuIndex = tabMenu ? allTabs.findIndex((x) => x.globalId === tabMenu.tab.globalId) : -1;
 
   /** 切设备后要落地激活的那个窗口。切设备是异步的（viewTargetOverride → routing → targetDeviceId），
    *  命令又必须按新的 isCross 分流，所以先挂起、等 targetDeviceId 真的变过去再发。 */
@@ -458,10 +638,8 @@ export default function CobrowserPane({
    *  虚线未加载态挂在那儿，直到下一拍 15s 轮询才消失，观感是「点了叉没反应，还变灰了」。
    *  确认后无论成败都放手：删成功了轮询结果里本就没有它；删失败了它会重新出现——
    *  宁可让用户看见「没删掉」，也不能假装删了。 */
-  const onTabClose = useCallback(
+  const closeOne = useCallback(
     async (t) => {
-      const gid = t.globalId;
-      setJustClosed((prev) => new Set(prev).add(gid));
       try {
         if (t.isCurrentDevice && t.live) {
           await sendCmd("tab.close", { id: t.localId });
@@ -486,20 +664,44 @@ export default function CobrowserPane({
           await onGhostDelete({ id: gid, executorId: t.executorId });
         }
       } catch (_e) {
-        /* 网络/IPC 失败：下面的确认会把它放回列表 */
+        /* 网络/IPC 失败：调用方的确认会把它放回列表 */
       }
+    },
+    [sendCmd, onGhostDelete],
+  );
+
+  /** 关闭一批标签（单个叉、以及右键菜单的关闭其他/左侧/右侧/全部，走的都是这里）。
+   *
+   *  批量必须是**一次**乐观隐藏 + **一次**确认，不能循环调单个版本：那样会发 N 轮
+   *  「等 600ms → 重拉列表」，关 5 个标签要 3 秒才收敛，中途列表还会一格一格地跳。
+   *  各条关闭动作彼此独立，并行发出即可。 */
+  const closeTabs = useCallback(
+    async (list) => {
+      const items = (list || []).filter(Boolean);
+      if (!items.length) return;
+      const gids = items.map((t) => t.globalId);
+      setJustClosed((prev) => {
+        const next = new Set(prev);
+        gids.forEach((g) => next.add(g));
+        return next;
+      });
+      await Promise.all(items.map((t) => closeOne(t)));
       // 主进程对「显式关闭」已改为立即上报（不进 800ms 防抖），这里仍留一点余量给往返。
       await new Promise((r) => setTimeout(r, 600));
       await fetchServerWindows();
       setJustClosed((prev) => {
-        if (!prev.has(gid)) return prev;
         const next = new Set(prev);
-        next.delete(gid);
-        return next;
+        let changed = false;
+        gids.forEach((g) => {
+          if (next.delete(g)) changed = true;
+        });
+        return changed ? next : prev;
       });
     },
-    [sendCmd, onGhostDelete, fetchServerWindows],
+    [closeOne, fetchServerWindows],
   );
+
+  const onTabClose = useCallback((t) => closeTabs([t]), [closeTabs]);
 
   // 切设备落地：targetDeviceId 已经是目标机器了，这时才发激活命令（sendCmd 此刻按新 isCross 分流）。
   // tab.new 带 windowId 走 ensureSession —— 活着就复用、死了就按原 objectId + 原 owner 分区恢复，
@@ -925,7 +1127,15 @@ export default function CobrowserPane({
       <div className="cowriter-doc-floating-bar cobrowser-bar">
         <div className="cowriter-doc-tabs" role="tablist" aria-label="浏览器标签页">
           <div className="cowriter-doc-tabs-scroll">
-            <div className="cowriter-doc-tabs-track cobrowser-tabs-track">
+            <div
+              className="cowriter-doc-tabs-track cobrowser-tabs-track"
+              ref={tabsTrackRef}
+              onDragOver={onTabsDragOver}
+              onDragLeave={onTabsDragLeave}
+              onDrop={onTabsDrop}
+            >
+              {/* 放置指示线：落点在两个标签之间的那条缝上。插回原位时不画（见 onTabsDragOver）。 */}
+              {dropLeft != null ? <div className="cobrowser-tab-drop-line" style={{ left: dropLeft }} aria-hidden /> : null}
               {!hideModeSwitcher ? (
                 <LeftPaneLeadControls
                   mode={layoutMode}
@@ -953,7 +1163,12 @@ export default function CobrowserPane({
                 const nearby = !!localDeviceId && t.executorId === localDeviceId;
                 // 活/死只有当前驱动的那台执行端回报得了；别处的标签无从判断，一律不画成未加载。
                 const sleeping = t.isCurrentDevice && !t.live;
-                const cls = ["browser-tab", selected ? "is-active" : "", sleeping ? "browser-tab--sleeping" : ""]
+                const cls = [
+                  "browser-tab",
+                  selected ? "is-active" : "",
+                  sleeping ? "browser-tab--sleeping" : "",
+                  dragTabId === t.globalId ? "browser-tab--dragging" : "",
+                ]
                   .filter(Boolean)
                   .join(" ");
                 const where = nearby ? "" : `运行在「${deviceNameOf(t.executorId)}」上（画面经中继）`;
@@ -962,7 +1177,21 @@ export default function CobrowserPane({
                   <div
                     key={t.key}
                     className={cls}
+                    data-cobrowser-tab={t.globalId}
+                    draggable
+                    onDragStart={(e) => {
+                      e.dataTransfer.setData(TAB_DRAG_MIME, t.globalId);
+                      e.dataTransfer.effectAllowed = "move";
+                      setDragTabId(t.globalId);
+                    }}
+                    onDragEnd={clearDrag}
                     onClick={() => onTabClick(t)}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const r = e.currentTarget.getBoundingClientRect();
+                      setTabMenu({ tab: t, placement: { top: r.bottom + 2, left: r.left } });
+                    }}
                     title={[state, where, t.url || t.title || ""].filter(Boolean).join("\n")}
                   >
                     {nearby ? (
@@ -1213,6 +1442,114 @@ export default function CobrowserPane({
           </>
         )}
       </div>
+
+      {/* 标签右键菜单：portal 到 body，对齐 tab 底部左沿（非跟随鼠标 —— 与 cocoder 文件 tab 一致）。
+          portal 是必须的：标签条所在的浮动栏有自己的层叠上下文与 overflow，就地渲染会被裁掉。 */}
+      {tabMenu
+        ? createPortal(
+            <div
+              ref={tabMenuRef}
+              className="webpage-header-subtab-dropdown cobrowser-tab-ctx-dropdown"
+              style={{ position: "fixed", top: tabMenu.placement.top, left: tabMenu.placement.left }}
+              role="menu"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                className="webpage-header-subtab-dropdown__item"
+                onClick={() => {
+                  const t = tabMenu.tab;
+                  setTabMenu(null);
+                  void closeTabs([t]);
+                }}
+              >
+                <X size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 关闭
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="webpage-header-subtab-dropdown__item"
+                disabled={allTabs.length <= 1}
+                onClick={() => {
+                  const t = tabMenu.tab;
+                  setTabMenu(null);
+                  void closeTabs(allTabs.filter((x) => x.globalId !== t.globalId));
+                }}
+              >
+                <XCircle size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 关闭其他标签页
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="webpage-header-subtab-dropdown__item"
+                disabled={tabMenuIndex < 0 || tabMenuIndex >= allTabs.length - 1}
+                onClick={() => {
+                  setTabMenu(null);
+                  void closeTabs(allTabs.slice(tabMenuIndex + 1));
+                }}
+              >
+                <ChevronRight size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 关闭右侧标签页
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="webpage-header-subtab-dropdown__item"
+                disabled={tabMenuIndex <= 0}
+                onClick={() => {
+                  setTabMenu(null);
+                  void closeTabs(allTabs.slice(0, Math.max(0, tabMenuIndex)));
+                }}
+              >
+                <ChevronLeft size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 关闭左侧标签页
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="webpage-header-subtab-dropdown__item"
+                onClick={() => {
+                  setTabMenu(null);
+                  void closeTabs(allTabs);
+                }}
+              >
+                <XCircle size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 全部关闭
+              </button>
+              <div className="cobrowser-tab-ctx-dropdown__sep" role="separator" />
+              <button
+                type="button"
+                role="menuitem"
+                className="webpage-header-subtab-dropdown__item"
+                disabled={!tabMenu.tab.url}
+                onClick={() => {
+                  const url = tabMenu.tab.url || "";
+                  setTabMenu(null);
+                  if (url) void navigator.clipboard?.writeText(url).catch(() => {});
+                }}
+              >
+                <Copy size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 复制链接
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="webpage-header-subtab-dropdown__item"
+                onClick={() => {
+                  setTabMenu(null);
+                  void (async () => {
+                    const home = localCanHostBrowser ? localDeviceId : targetDeviceId;
+                    if (!home) return;
+                    if (home !== targetDeviceId) setViewTargetOverride(home);
+                    await sendCmdTo(home, "tab.new", { url: HOME_URL });
+                    await new Promise((r) => setTimeout(r, 1200));
+                    await fetchServerWindows();
+                  })();
+                }}
+              >
+                <Plus size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 新建标签页
+              </button>
+            </div>,
+            document.body,
+          )
+        : null}
 
       {/* 操作日志（协同可视化）：最近若干条 agent 操作 */}
       {activityLog.length > 0 ? (

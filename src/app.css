@@ -6991,6 +6991,48 @@ html[data-theme="dark"] .composer-attach-menu {
   opacity: 0.75;
 }
 
+/* 拖拽重排：拖起来的那个半透明，落点画一条竖线。与 cocoder 文件 tab 同一套观感。 */
+.browser-tab--dragging {
+  opacity: 0.4;
+}
+/* 指示线相对 track 定位（left 由 JS 按落点算好） */
+.cobrowser-tabs-track {
+  position: relative;
+}
+.cobrowser-tab-drop-line {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  width: 2px;
+  border-radius: 1px;
+  background: rgba(0, 0, 0, 0.18);
+  box-shadow: 0 0 4px rgba(0, 0, 0, 0.08);
+  pointer-events: none;
+  z-index: 4;
+}
+html[data-theme="dark"] .cobrowser-tab-drop-line {
+  background: rgba(255, 255, 255, 0.18);
+  box-shadow: 0 0 4px rgba(255, 255, 255, 0.08);
+}
+
+/* 标签右键菜单：复用 .webpage-header-subtab-dropdown 的下拉外壳，这里只补图标与分隔线 */
+.cobrowser-tab-ctx-dropdown__sep {
+  height: 1px;
+  margin: 2px 10px;
+  background: var(--color-border, #e0e0e0);
+}
+.cobrowser-tab-ctx-dropdown__icon {
+  width: 12px;
+  height: 12px;
+  vertical-align: -2px;
+  margin-right: 3px;
+  opacity: 0.65;
+}
+.cobrowser-tab-ctx-dropdown .webpage-header-subtab-dropdown__item:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
 /* 连接中：中继首帧到达前盖住空画布。转圈是这里唯一的"还在进行中"信号，
    静态图标会让人以为已经卡死。 */
 .cobrowser-connecting-spin {
