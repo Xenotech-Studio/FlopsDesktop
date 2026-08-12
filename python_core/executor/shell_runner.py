@@ -205,7 +205,7 @@ def run_via_user_shell(
     其管道解码恒为 UTF-8，pipe_encoding 在此路径忽略。
 
     background：后台任务（不 wait，adopt 进 bg_task_registry）。前后台共用本 launcher，仅此标志区分：
-    Windows 原生 PowerShell 路径据此叠加 CREATE_NEW_PROCESS_GROUP（等价 Unix setsid，进程组独立）；
+    Windows 原生 PowerShell / WSL 路径据此叠加 CREATE_NEW_PROCESS_GROUP（等价 Unix setsid，进程组独立）；
     Unix PTY 路径本就恒 setsid，此标志无额外作用。调用方后台侧应配 retain_output=False + 日志 sink。
     """
     result_holder: Dict[str, str] = {}
@@ -215,7 +215,8 @@ def run_via_user_shell(
     if sys.platform == "win32":
         if use_wsl:
             proc, reader_thread = _start_wsl_shell(
-                command, cwd, child_env, stream_sender, stop_event, result_holder
+                command, cwd, child_env, stream_sender, stop_event, result_holder,
+                background=background, retain_output=retain_output,
             )
             return proc, reader_thread, result_holder
         proc, reader_thread = _start_windows_powershell(
@@ -323,16 +324,27 @@ def _start_wsl_shell(
     stop_event: Optional[threading.Event],
     result_holder: Dict[str, str],
     distro: Optional[str] = None,
+    background: bool = False,
+    retain_output: bool = True,
 ) -> Tuple[subprocess.Popen, threading.Thread]:
-    """Windows 上把命令透明送进 WSL2 执行（Plan C）。
+    """Windows 上把命令透明送进 WSL2 执行（Plan C）。与 Unix 的 ``$SHELL -il`` + ``pty.openpty()`` 对齐。
 
-    写无 BOM / LF 的 ``.sh`` 临时文件 → ``Popen([wsl.exe, --cd, <cwd>, --, bash, -lc, source <script>])``。
-    - 命令体只存在于文件里、由 bash 从文件读取：不过 PowerShell、不过 wsl 命令行重组、不过 ``-c`` 的 argv 拆分，
-      转义面 = 0。送进 ``bash -lc`` 的只有固定的 ``source '<temp-path>'`` 包装串。
-    - ``--cd`` 接受 Windows 路径并自动转 ``/mnt/...``；``bash -lc``（login、非交互）：stock Ubuntu 的
-      ``~/.profile`` 会 source ``~/.bashrc``，拿到用户 PATH/conda/nvm，且无 ``-i`` 在无 TTY 下的 job-control 噪音。
-    - 管道解码锁死 UTF-8：WSL stdout 恒 UTF-8，不随 Windows locale（中文机为 GBK）变化。
-    - 无 PTY，沿用 _start_windows_powershell 的无窗口二进制管道 + bufsize=0 流式读法。
+    写无 BOM / LF 的 ``.sh`` 临时文件（命令体只存在于文件里，转义面 = 0），外层：
+
+        wsl.exe --cd <cwd> -- bash -c '<bootstrap>'
+
+    其中 <bootstrap> 把用户命令交给 **交互登录 shell ``bash -lic``**（而非旧的非交互 ``bash -lc``）：
+    - ``-i`` 交互：``~/.bashrc`` 会**完整执行**，拿到 conda / nvm / 用户自定义 alias·function·export——
+      非交互 ``bash -lc`` 会被 stock Ubuntu ``~/.bashrc`` 顶部 ``case $- in *i*) ;; *) return`` 早退挡掉，
+      conda init 之类挂在 bashrc 尾部的 hook 全吃不到（历史上 ``use_wsl`` 下 conda 找不到、exit 127 的根因）。
+    - ``-i`` 无 tty 会吐 job-control 噪音，故在 Linux 侧 pty 里跑：用 util-linux 的 ``script``（几乎必装）。
+      其 ``-e``（把子命令退出码作为自身退出码）需 util-linux ≥ 2.35——**运行时内联探测** ``script -qec true``，
+      不支持 / 无 ``script`` 时降级为**裸 ``bash -lic``**（功能一致，仅剩 job-control 噪音，退出码照常由 bash 透传）。
+    - ``--cd`` 接受 Windows 路径并自动转 ``/mnt/...``；管道解码锁死 UTF-8（WSL stdout 恒 UTF-8，不随 GBK 变化）。
+    - 无窗口二进制管道 + bufsize=0 流式读（reader 读 PIPE）；executor 全程持有本 proc（不 DETACHED）。
+
+    background：后台任务。叠加 ``CREATE_NEW_PROCESS_GROUP``（Ctrl+C / 控制台关闭不串到 core，等价 Unix setsid），
+    reader 走 ``retain_output=False`` + ``join_timeout=None``（不攒内存、读到 wsl.exe 真正退出）。前后台只此区别。
     """
     wsl = wsl_executable()
     fd, path = tempfile.mkstemp(suffix=".sh", prefix="flops-exec-")
@@ -346,10 +358,25 @@ def _start_wsl_shell(
                 f.write("\n")
 
         script_wsl = _win_path_to_wsl(path)
+        # 交互登录 shell 跑用户脚本；有 script 且支持 -e 就套一层 Linux 侧 pty（消 job-control 噪音、
+        # 透传子命令退出码），否则裸 bash -lic 兜底。每层用 shlex.quote 逐级转义，杜绝嵌套引号手搓出错。
+        inner = f"bash -lic {shlex.quote(f'source {shlex.quote(script_wsl)}')}"
+        boot = (
+            f"if script -qec true /dev/null >/dev/null 2>&1; then "
+            f"exec script -qec {shlex.quote(inner)} /dev/null; "
+            f"else exec {inner}; fi"
+        )
         argv = [wsl]
         if distro:
             argv += ["-d", distro]
-        argv += ["--cd", cwd, "--", "bash", "-lc", f"source {shlex.quote(script_wsl)}"]
+        argv += ["--cd", cwd, "--", "bash", "-c", boot]
+
+        # 后台叠加 CREATE_NEW_PROCESS_GROUP（等价 Unix setsid；CREATE_NO_WINDOW 已由 windows_subprocess_kwargs
+        # 提供，隐藏 console 且不共享 core 的 console → 不需 DETACHED_PROCESS）。
+        win_kwargs = dict(windows_subprocess_kwargs())
+        if background:
+            cnpg = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            win_kwargs["creationflags"] = int(win_kwargs.get("creationflags", 0)) | cnpg
 
         proc = subprocess.Popen(  # noqa: S603  argv 直拉 wsl.exe，绝不经 PowerShell
             argv,
@@ -360,7 +387,7 @@ def _start_wsl_shell(
             text=False,
             bufsize=0,
             env=env,
-            **windows_subprocess_kwargs(),
+            **win_kwargs,
         )
 
         script_path_holder = {"path": path}
@@ -374,6 +401,8 @@ def _start_wsl_shell(
                     text=False,
                     stderr_prefix="",
                     pipe_encoding="utf-8",  # WSL 输出恒 UTF-8
+                    retain_output=retain_output,
+                    join_timeout=(None if background else 300.0),
                 )
                 result_holder["stdout"] = out or ""
                 result_holder["stderr"] = err or ""

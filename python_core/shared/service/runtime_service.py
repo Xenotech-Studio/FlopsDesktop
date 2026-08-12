@@ -2613,68 +2613,54 @@ class RuntimeService:
             k_agent_blob_bg = str(payload.get("_k_agent_blob") or "").strip()
             via_user_shell_bg = False
             try:
-                if sys.platform == "win32" and use_wsl:
-                    # Windows + WSL 后台：保留独立 detached spawn。命令在 WSL 内由 `bash -lc`（登录 shell）执行，
-                    # distro 内 conda / PATH 天然可用，本就不受宿主 PowerShell profile 影响；DETACHED_PROCESS +
-                    # CREATE_NEW_PROCESS_GROUP 让 core 不随承载窗口关闭被杀（0.1.9 修复）。故 WSL 路径不并入。
-                    spawn_info = get_bg_task_registry().spawn(
-                        command=command,
-                        cwd=str(cwd_path_bg),
-                        env=dict(os.environ),
-                        use_wsl=use_wsl,
-                        conversation_id=conversation_id_bg,
-                        user_id=user_id_bg,
-                        device_id=device_info_bg.get("device_id", ""),
-                        task_id=task_id,  # 复用服务端下发的 task_id 作为后台任务 id
-                        description=description_bg,
-                        k_conv_blob=k_conv_blob_bg,
-                        k_agent_blob=k_agent_blob_bg,
-                    )
-                else:
-                    # 统一 launcher（Windows 原生 PowerShell 与 Unix 同构）：与前台完全同一条 run_via_user_shell
-                    # ——Windows: `pwsh -Login -File`（加载 profile → conda/PATH 可用）+ CREATE_NO_WINDOW |
-                    #   CREATE_NEW_PROCESS_GROUP（不弹黑框 + 进程组独立，等价 setsid，保住 0.1.9 语义）；
-                    #   Unix: `$SHELL -il` + PTY + setsid。环境前后台完全一致，根治后台 conda 不可用。
-                    # 唯一区别是“不 wait”：reader 线程边读边写日志（retain_output=False 不在内存攒输出、
-                    # join_timeout=None 读到进程真正退出），把 proc adopt 进 registry，由 watcher 收尾 + 发
-                    # task_finished。生命周期（stop 走 taskkill /F /T（Win）/ 进程组（Unix）/ GC / atexit）不变。
-                    tid_bg = (task_id or uuid.uuid4().hex).strip() or uuid.uuid4().hex
-                    log_path_bg = default_task_log_dir() / f"{tid_bg}.log"
-                    log_fp_bg = open(log_path_bg, "ab", buffering=0)
+                # 统一 launcher（Windows 原生 PowerShell / WSL / Unix 三平台同构）：与前台完全同一条
+                # run_via_user_shell，只靠“不 wait”区分前后台。
+                #   - Windows 原生: `pwsh -Login -File`（加载 profile → conda/PATH 可用）
+                #   - WSL: `bash -lic` 跑在 Linux 侧 pty（script）里（~/.bashrc 完整加载 → conda/nvm/alias 可用）
+                #   - Unix: `$SHELL -il` + PTY
+                # 三者均叠加 CREATE_NO_WINDOW|CREATE_NEW_PROCESS_GROUP（Win）/ setsid（Unix）做进程组隔离，
+                # 保住 0.1.9「core 不随窗口/信号被杀」语义，且 executor 全程持有 proc（不 DETACHED）。
+                # 原 Windows+WSL 的独立 detached spawn 已退役（裸文件句柄丢 wsl.exe 输出、bash -lc 吃不到 hook）。
+                # 唯一区别是“不 wait”：reader 线程边读边写日志（retain_output=False 不在内存攒输出、
+                # join_timeout=None 读到进程真正退出），把 proc adopt 进 registry，由 watcher 收尾 + 发
+                # task_finished。生命周期（stop 走 taskkill /F /T（Win）/ 进程组（Unix）/ GC / atexit）不变。
+                tid_bg = (task_id or uuid.uuid4().hex).strip() or uuid.uuid4().hex
+                log_path_bg = default_task_log_dir() / f"{tid_bg}.log"
+                log_fp_bg = open(log_path_bg, "ab", buffering=0)
 
-                    def _bg_log_sink(text: str, _fp=log_fp_bg) -> None:
-                        try:
-                            _fp.write(text.encode("utf-8", "replace"))
-                        except Exception:
-                            pass
+                def _bg_log_sink(text: str, _fp=log_fp_bg) -> None:
+                    try:
+                        _fp.write(text.encode("utf-8", "replace"))
+                    except Exception:
+                        pass
 
-                    proc_bg, reader_bg, _ = run_via_user_shell(
-                        command,
-                        str(cwd_path_bg),
-                        env=dict(os.environ),
-                        stream_sender=_bg_log_sink,
-                        stop_event=None,
-                        retain_output=False,
-                        use_wsl=False,
-                        background=True,
-                    )
-                    reader_bg.start()
-                    via_user_shell_bg = True
-                    spawn_info = get_bg_task_registry().register(
-                        task_id=tid_bg,
-                        proc=proc_bg,
-                        log_path=log_path_bg,
-                        reader_thread=reader_bg,
-                        log_fp=log_fp_bg,
-                        command=command,
-                        cwd=str(cwd_path_bg),
-                        description=description_bg,
-                        conversation_id=conversation_id_bg,
-                        user_id=user_id_bg,
-                        device_id=device_info_bg.get("device_id", ""),
-                        k_conv_blob=k_conv_blob_bg,
-                        k_agent_blob=k_agent_blob_bg,
-                    )
+                proc_bg, reader_bg, _ = run_via_user_shell(
+                    command,
+                    str(cwd_path_bg),
+                    env=dict(os.environ),
+                    stream_sender=_bg_log_sink,
+                    stop_event=None,
+                    retain_output=False,
+                    use_wsl=use_wsl,
+                    background=True,
+                )
+                reader_bg.start()
+                via_user_shell_bg = True
+                spawn_info = get_bg_task_registry().register(
+                    task_id=tid_bg,
+                    proc=proc_bg,
+                    log_path=log_path_bg,
+                    reader_thread=reader_bg,
+                    log_fp=log_fp_bg,
+                    command=command,
+                    cwd=str(cwd_path_bg),
+                    description=description_bg,
+                    conversation_id=conversation_id_bg,
+                    user_id=user_id_bg,
+                    device_id=device_info_bg.get("device_id", ""),
+                    k_conv_blob=k_conv_blob_bg,
+                    k_agent_blob=k_agent_blob_bg,
+                )
             except Exception as e:
                 return {
                     "ok": False,

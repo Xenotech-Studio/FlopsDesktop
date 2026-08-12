@@ -359,8 +359,11 @@ class BgTaskRegistry:
         log_path = ldir / f"{tid}.log"
 
         if _IS_WINDOWS and use_wsl:
-            # 后台 WSL：命令作为单个 argv 元素传给 `bash -lc`，不经 PowerShell、不做字符串拼接 → 零转义面。
-            # 输出落 log 文件（非流式），无需 .sh 临时文件；--cd 接受 Windows 路径自动转 /mnt/...。
+            # 【已废弃 / 勿走 exec 场景】WSL 后台已改走 runtime_service 的 register()/run_via_user_shell
+            # （bash -lic + Linux 侧 script pty，~/.bashrc 完整加载 → conda/nvm/alias 可用，reader 读 PIPE）。
+            # 本分支 `stdout=log_fp` 的裸文件句柄会被 wsl.exe 的输出中继丢弃（0 字节日志）、且 `bash -lc`
+            # 非交互吃不到 ~/.bashrc hook —— 正是它导致的历史 bug。保留仅为 spawn() 被直接调用时的兜底，
+            # exec 路径不再抵达。切勿把 exec 后台改回这里。
             from .shell_runner import wsl_executable
 
             shell_argv = [wsl_executable(), "--cd", cwd or ".", "--", "bash", "-lc", command]
