@@ -60,6 +60,8 @@ def read_subprocess_stdout_stderr_realtime(
     chunk_size: int = 4096,
     batch_interval_sec: float = 0.02,
     batch_max_chars: int = 2048,
+    retain_output: bool = True,
+    join_timeout: Optional[float] = 300.0,
 ) -> Tuple[str, str]:
     """从 proc 实时读取 stdout/stderr（按块，支持 \\r/tqdm 等刷新式输出）。
 
@@ -67,6 +69,11 @@ def read_subprocess_stdout_stderr_realtime(
     stderr 在流式输出时带 stderr_prefix 前缀；stream_stdout_only=True 时仅对 stdout 调用 stream_sender。
     若 stop_event 被 set，则在下一次 read 前结束读取并返回已收集内容。
     本函数会阻塞直到两路管道 EOF，调用方若需在主线程做 cancel/timeout/poll 循环，应在单独线程中调用本函数。
+
+    retain_output=False：只把输出经 stream_sender 外流（后台任务写日志文件），不在内存里攒
+    stdout/stderr —— 长跑任务（数小时、上百 MB 输出）不再撑爆 core 进程内存；此时返回 ("","")。
+    join_timeout：读线程 join 上限秒数；None = 阻塞到管道 EOF（进程退出）。前台留 300s 兜底，
+    后台传 None 让 reader 一直读到子进程结束（否则长过 300s 的后台任务尾部输出会丢）。
 
     **Windows**：子进程 stdout 接管道时，text=True 会在 Python 侧做块缓冲，常见表现是「进程结束后才看到输出」。
     应对方式：Popen(..., text=False, bufsize=0) + 本函数 text=False，按块用 pipe_encoding 解码（增量解码器处理拆码点）。
@@ -130,18 +137,20 @@ def read_subprocess_stdout_stderr_realtime(
                     if not text:
                         tail = stdout_decoder.decode(b"", final=True)
                         if tail:
-                            stdout_parts.append(tail)
+                            if retain_output:
+                                stdout_parts.append(tail)
                             if stream_sender is not None:
                                 with stream_lock:
                                     stream_pending.append((False, tail))
                                 _maybe_flush()
                     break
                 if text:
-                    stdout_parts.append(data)
+                    if retain_output:
+                        stdout_parts.append(data)
                     chunk_s = data
                 else:
                     chunk_s = stdout_decoder.decode(bytes(data))
-                    if chunk_s:
+                    if chunk_s and retain_output:
                         stdout_parts.append(chunk_s)
                 if stream_sender is not None and chunk_s:
                     with stream_lock:
@@ -165,18 +174,20 @@ def read_subprocess_stdout_stderr_realtime(
                     if not text:
                         tail = stderr_decoder.decode(b"", final=True)
                         if tail:
-                            stderr_parts.append(tail)
+                            if retain_output:
+                                stderr_parts.append(tail)
                             if stream_sender is not None and not stream_stdout_only:
                                 with stream_lock:
                                     stream_pending.append((True, tail))
                                 _maybe_flush()
                     break
                 if text:
-                    stderr_parts.append(data)
+                    if retain_output:
+                        stderr_parts.append(data)
                     chunk_s = data
                 else:
                     chunk_s = stderr_decoder.decode(bytes(data))
-                    if chunk_s:
+                    if chunk_s and retain_output:
                         stderr_parts.append(chunk_s)
                 if stream_sender is not None and not stream_stdout_only and chunk_s:
                     with stream_lock:
@@ -191,8 +202,8 @@ def read_subprocess_stdout_stderr_realtime(
     t_stderr = threading.Thread(target=read_stderr, daemon=True)
     t_stdout.start()
     t_stderr.start()
-    t_stdout.join(timeout=300)
-    t_stderr.join(timeout=300)
+    t_stdout.join(timeout=join_timeout)
+    t_stderr.join(timeout=join_timeout)
     _flush_stream()
 
     return ("".join(stdout_parts), "".join(stderr_parts))
