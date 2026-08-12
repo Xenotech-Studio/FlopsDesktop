@@ -6956,7 +6956,12 @@ html[data-theme="dark"] .composer-attach-menu {
  * 画面走中继）——那是一条与加载状态正交的信息，不占用这里的边框/透明度通道。 */
 .browser-tab--sleeping {
   opacity: 0.62;
-  border-style: dashed;
+  /* 只虚化上/左/右三条边。**不能用 `border-style: dashed` 简写**：基样式是
+     `border-bottom: none`，它把底边 style 设成 none、宽度留在初始值 medium(≈3px)；简写把底边
+     style 改回 dashed 之后那 3px 宽度就复活了，凭空长出一条比其它三边粗得多的底部虚线。 */
+  border-top-style: dashed;
+  border-left-style: dashed;
+  border-right-style: dashed;
 }
 .browser-tab--sleeping:hover {
   opacity: 0.85;
@@ -6984,6 +6989,17 @@ html[data-theme="dark"] .composer-attach-menu {
 .cobrowser-remote-empty-hint {
   font-size: 12px;
   opacity: 0.75;
+}
+
+/* 连接中：中继首帧到达前盖住空画布。转圈是这里唯一的"还在进行中"信号，
+   静态图标会让人以为已经卡死。 */
+.cobrowser-connecting-spin {
+  animation: cobrowser-connecting-spin 0.9s linear infinite;
+}
+@keyframes cobrowser-connecting-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 /* 跨机降级（旧）：浏览器资源在别的执行端，本机直连不到 → 灰化 + 说明（当前改用中继 canvas，保留样式兜底） */
