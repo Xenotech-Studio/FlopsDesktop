@@ -551,6 +551,27 @@ export default function CobrowserPane({
   /** 远端该对话当前没有任何活窗口：中继帧回报 empty，用于显示空态而不是一片空白画布。 */
   const [remoteEmpty, setRemoteEmpty] = useState(false);
 
+  /** 跨机画面是否已经建立（收到过任意一次成功的中继回包）。
+   *
+   *  点一个别的设备上的标签，到第一帧画出来之间要跑完：切视图 → conversation.activate（远端
+   *  按记录 ensureSession，可能要重新加载页面）→ tab.activate → frame.grab 抓帧回传，每一步
+   *  都是一次「前端 → 服务器 → 执行端」往返。此前这段时间画布就是一块黑的，既没有"正在连接"
+   *  也没有"连不上"，用户无从判断该等还是该放弃。这个状态就是用来把那段空白说清楚的。 */
+  const [relayConnected, setRelayConnected] = useState(false);
+  /** 等太久了。用于把文案从"正常等待"换成"比平时慢"，而不是让用户对着同一句话干等。 */
+  const [relaySlow, setRelaySlow] = useState(false);
+  /** 最近一次抓帧失败的原因。有它就能回答"到底是还在连，还是根本连不上" ——
+   *  比如远端 core 还活着但 Electron 关了，会一路返回 browser bridge unreachable。 */
+  const [relayError, setRelayError] = useState("");
+  useEffect(() => {
+    setRelayConnected(false);
+    setRelaySlow(false);
+    setRelayError("");
+    if (!isCross || !crossDeviceId || crossOffline) return undefined;
+    const t = setTimeout(() => setRelaySlow(true), 8000);
+    return () => clearTimeout(t);
+  }, [isCross, crossDeviceId, crossOffline]);
+
   /** 空态提示语。
    *
    *  措辞的要害：空画布只说明**当前驱动的这台执行端**上没有活窗口，而这个对话完全可能还有别的
@@ -761,8 +782,16 @@ export default function CobrowserPane({
       if (!relayBusyRef.current) {
         relayBusyRef.current = true;
         try {
-          const r = cmdPayload(await relay("frame.grab", { quality: 50 }));
+          const raw = await relay("frame.grab", { quality: 50 });
+          const r = cmdPayload(raw);
+          // 失败原因要留住。轮询是 5fps，但相同字符串的 setState 会被 React 自行短路，不会重渲。
+          if (!r) setRelayError(raw && raw.error ? String(raw.error) : "");
           if (r) {
+            // 拿到任意一次成功回包 = 「前端 → 服务器 → 执行端 → 浏览器」整条链是通的，
+            // 据此收起"正在连接"。不必等到有像素：远端没有活窗口时回的是 empty，
+            // 那也是一个明确结论，该显示空态而不是继续转圈。
+            setRelayConnected(true);
+            setRelayError("");
             // 远端该对话没有活窗口：主进程如实回报 empty（不再凭空造 about:blank 来截图）。
             // 清掉画布，避免停留在上一台设备的残帧上。
             setRemoteEmpty(!!r.empty);
@@ -1096,10 +1125,16 @@ export default function CobrowserPane({
                   : `浏览器运行在执行端 ${crossDeviceName}（画面经中继）`
               }
             >
-              <MonitorOff size={12} strokeWidth={2} aria-hidden />
+              {/* 图标必须跟着状态走。此前恒为 MonitorOff（带斜杠的"显示器关闭"），于是连上之后
+                  角标还在说"没连上"，与画面本身自相矛盾。现在只有真的离线才用 MonitorOff。 */}
+              {crossOffline ? (
+                <MonitorOff size={12} strokeWidth={2} aria-hidden />
+              ) : (
+                <Monitor size={12} strokeWidth={2} aria-hidden />
+              )}
               <span>
                 远端 · {crossDeviceName}
-                {crossOffline ? "（离线）" : ""}
+                {crossOffline ? "（离线）" : relayConnected ? "" : "（连接中）"}
               </span>
             </div>
             <canvas
@@ -1114,7 +1149,30 @@ export default function CobrowserPane({
             {/* 没有活窗口：如实说明，而不是干瞪一块空画布。
                 （旧行为更糟：抓帧会凭空新建一个 about:blank 再截图。）
                 文案不提机器名 —— 对用户而言"没有标签页"就是没有标签页，在哪台机器上没有区别。 */}
-            {remoteEmpty ? (
+            {/* 画布上的三种覆盖态，**互斥且按确定性排序**：离线（确知连不上）> 连接中（还不知道）
+                > 没有标签页（确知连上了且远端为空）。此前只有最后一种，于是前两种情况下用户面对的
+                是一块纯黑画布 —— 分不清"正在建立连接"还是"永远连不上"。 */}
+            {crossOffline ? (
+              <div className="cobrowser-remote-empty">
+                <MonitorOff size={22} strokeWidth={1.5} aria-hidden />
+                <p>「{crossDeviceName}」当前离线</p>
+                <p className="cobrowser-remote-empty-hint">
+                  这个标签页在那台机器上，画面无法中继过来。等它重新上线即可查看；或点「＋」在本机新建一个。
+                </p>
+              </div>
+            ) : !relayConnected ? (
+              <div className="cobrowser-remote-empty">
+                <RotateCw size={22} strokeWidth={1.5} className="cobrowser-connecting-spin" aria-hidden />
+                <p>正在连接「{crossDeviceName}」的浏览器…</p>
+                <p className="cobrowser-remote-empty-hint">
+                  {relayError
+                    ? `那台机器暂时给不出画面：${relayError}。仍在持续重试；也可以点上方其它标签，或点「＋」在本机新建一个。`
+                    : relaySlow
+                      ? "比平时慢了。那台机器可能正在按记录重新加载这个标签页，或者网络较差 —— 仍在持续重试，可以继续等，也可以点上方其它标签或「＋」在本机新建。"
+                      : "画面经服务器中继，首帧通常一两秒。"}
+                </p>
+              </div>
+            ) : remoteEmpty ? (
               <div className="cobrowser-remote-empty">
                 <Globe size={22} strokeWidth={1.5} aria-hidden />
                 <p>这个对话还没有打开的标签页</p>
