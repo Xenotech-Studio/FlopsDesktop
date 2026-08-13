@@ -179,6 +179,7 @@ const MUTATING_COMMANDS = new Set([
 const COMMAND_LABELS = {
   navigate: "导航",
   read: "读取页面",
+  query: "查询元素",
   click: "点击",
   hover: "悬停",
   type: "输入",
@@ -908,35 +909,113 @@ async function cdp(win, method, params) {
 }
 
 // ── 页面读取 / 操作（executeJavaScript 注入）─────────────────────────────────
+/** tier1：**语义**可交互元素。标签/role/tabindex 这类由页面明确声明的交互意图。
+ *
+ *  注意 [onclick] 这一项在现代站点上**恒定匹配 0 个**：它只匹配内联 HTML 属性 onclick="…"，
+ *  而 React/Vue/Svelte 全都走 addEventListener 或事件委托。保留它只为兜住老式页面，
+ *  别把它当成「我们已经覆盖了自定义点击元素」——那正是 tier2 存在的原因。 */
+const TIER1_SEL = [
+  "a", "button", "input", "textarea", "select", "summary", "label[for]",
+  "[role=button]", "[role=link]", "[role=tab]", "[role=menuitem]",
+  "[role=menuitemcheckbox]", "[role=menuitemradio]", "[role=option]", "[role=treeitem]",
+  "[role=checkbox]", "[role=radio]", "[role=switch]", "[role=combobox]",
+  "[role=gridcell]", "[role=row]",
+  '[contenteditable=""]', "[contenteditable=true]",
+  "[onclick]", '[tabindex]:not([tabindex="-1"])', "[aria-haspopup]", '[draggable="true"]',
+].join(",");
+
 const SNAPSHOT_JS = (maxChars, maxEls) => `(() => {
   const MAX_CHARS = ${maxChars};
   const MAX_ELS = ${maxEls};
+  // tier2 扫描的节点上限：getComputedStyle 每个节点都要付一次样式解析，几千个已经够覆盖
+  // 首屏结构；超了如实回报 scan_truncated，而不是悄悄少给几个 ref。
+  const MAX_SCAN = 4000;
+  const T1 = ${JSON.stringify(TIER1_SEL)};
+
+  // **先清掉上一轮留下的 ref**。ref 每次快照从 1 重新编号，而属性此前从不清理：上一轮打过 ref
+  // 的元素若这轮没入选，属性就留在 DOM 上；rectForRef 用 querySelector('[data-flops-ref="N"]')
+  // 取**文档序第一个**匹配，很可能命中那个残留节点 —— 表现为「click 成功但点到了别的东西」，
+  // 且只在页面结构变化后偶发，极难复现。清空是唯一能从根上杜绝它的做法。
+  try { document.querySelectorAll('[data-flops-ref]').forEach((e) => e.removeAttribute('data-flops-ref')); } catch (e) {}
+
+  const rectOf = (el) => { try { return el.getBoundingClientRect(); } catch (e) { return null; } };
   const isVisible = (el) => {
-    const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) return false;
-    const s = window.getComputedStyle(el);
-    if (s.visibility === 'hidden' || s.display === 'none' || Number(s.opacity) === 0) return false;
+    const r = rectOf(el);
+    if (!r || r.width <= 0 || r.height <= 0) return false;
+    let st; try { st = window.getComputedStyle(el); } catch (e) { return false; }
+    if (st.visibility === 'hidden' || st.display === 'none' || Number(st.opacity) === 0) return false;
     return true;
   };
-  const sel = 'a,button,input,textarea,select,[role=button],[role=link],[role=tab],[role=menuitem],[contenteditable=""],[contenteditable=true],[onclick]';
-  const nodes = Array.from(document.querySelectorAll(sel));
-  const elements = [];
-  let ref = 0;
-  for (const el of nodes) {
-    if (elements.length >= MAX_ELS) break;
+  const isPointer = (el) => {
+    try { return window.getComputedStyle(el).cursor === 'pointer'; } catch (e) { return false; }
+  };
+  const labelOf = (el) => {
+    let t = '';
+    try { t = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || el.value || el.innerText || el.textContent || ''; } catch (e) {}
+    t = String(t).replace(/\\s+/g, ' ').trim();
+    return t.length > 120 ? t.slice(0, 120) + '…' : t;
+  };
+
+  // ── 阶段一：只读收集。不碰 DOM —— setAttribute 会让样式/布局失效，与
+  //    getBoundingClientRect/getComputedStyle 交替就是经典读写抖动，扫几千节点会很慢。
+  const cands = [];
+  const t1set = new Set();
+  for (const el of document.querySelectorAll(T1)) {
     if (!isVisible(el)) continue;
-    ref += 1;
-    el.setAttribute('data-flops-ref', String(ref));
-    const tag = el.tagName.toLowerCase();
-    const type = el.getAttribute('type') || '';
-    let label = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || el.value || el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
-    if (label.length > 120) label = label.slice(0, 120) + '…';
-    const item = { ref, tag };
-    if (type) item.type = type;
-    if (label) item.label = label;
-    if (tag === 'input' || tag === 'textarea') item.value = (el.value || '').slice(0, 200);
-    elements.push(item);
+    t1set.add(el);
+    cands.push({ el, via: 'semantic', label: labelOf(el) });
   }
+
+  // tier2：cursor:pointer 启发式。开发者给某块加 pointer 手型，就是在明说「这里能点」——
+  // 这是唯一不依赖框架实现细节、又几乎必然存在的信号（查事件监听器反而不行：React 把 listener
+  // 绑在根容器上，对列表项本身查出来是空的）。
+  const vw = window.innerWidth || 1;
+  const vh = window.innerHeight || 1;
+  let scanned = 0;
+  let scanTruncated = false;
+  for (const el of document.querySelectorAll('*')) {
+    if (scanned++ >= MAX_SCAN) { scanTruncated = true; break; }
+    if (t1set.has(el)) continue;
+    // tier1 元素内部的装饰节点（按钮里的 svg/span）不重复发号
+    try { if (el.closest(T1)) continue; } catch (e) {}
+    if (!isPointer(el)) continue;
+    // **pointer 边界**：cursor 会被后代继承，一行里整条链都是 pointer。只取最外层那个
+    // （父不是 pointer），否则一行就能炸出十几个 ref。
+    const par = el.parentElement;
+    if (par && isPointer(par)) continue;
+    if (!isVisible(el)) continue;
+    const r = rectOf(el);
+    if (r && r.width * r.height > vw * vh * 0.8) continue; // 整页容器/遮罩，不是「一个可点的东西」
+    const lb = labelOf(el);
+    if (!lb) continue; // 既无文本又无 aria-label 的空 div
+    cands.push({ el, via: 'pointer', label: lb });
+  }
+
+  // 文档序排列：tier1/tier2 分开收集会打乱顺序，而 agent 是按视觉/阅读顺序理解列表的。
+  try {
+    cands.sort((x, y) =>
+      x.el.compareDocumentPosition(y.el) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
+  } catch (e) {}
+
+  const total = cands.length;
+  const take = cands.slice(0, MAX_ELS);
+
+  // ── 阶段二：统一写 ref（与阶段一的读分开）
+  const elements = take.map((c, idx) => {
+    const ref = idx + 1;
+    try { c.el.setAttribute('data-flops-ref', String(ref)); } catch (e) {}
+    const tag = c.el.tagName.toLowerCase();
+    const item = { ref, tag, via: c.via };
+    let type = '';
+    try { type = c.el.getAttribute('type') || ''; } catch (e) {}
+    if (type) item.type = type;
+    if (c.label) item.label = c.label;
+    if (tag === 'input' || tag === 'textarea') {
+      try { item.value = String(c.el.value || '').slice(0, 200); } catch (e) {}
+    }
+    return item;
+  });
+
   let text = (document.body ? document.body.innerText : '') || '';
   text = text.replace(/\\n{3,}/g, '\\n\\n');
   let truncated = false;
@@ -947,8 +1026,94 @@ const SNAPSHOT_JS = (maxChars, maxEls) => `(() => {
     text,
     text_truncated: truncated,
     elements,
+    // 超过 MAX_ELS 时如实告知还有多少 —— 此前是静默截断，agent 无从知道自己只看到了一部分。
+    elements_total: total,
+    elements_truncated: total > elements.length,
+    scan_truncated: scanTruncated,
     scroll: { y: Math.round(window.scrollY), maxY: Math.round(document.documentElement.scrollHeight - window.innerHeight) },
   };
+})()`;
+
+/**
+ * 按 selector / 文本查任意元素，并**当场分配 ref**。
+ *
+ *  存在的理由：在此之前 ref 只由 read 的「可交互判定」发放，于是那套判定漏掉的元素
+ *  （div + React onClick 的列表项是重灾区——[onclick] 只匹配内联 HTML 属性，对合成事件恒为空）
+ *  不是「清单里看不到」而是**在整个工具体系里不存在**：无法寻址、无法 hover、无法 click。
+ *  摘要器同时当了守门人，是设计缺陷。这里把「寻址」从「可交互判定」里解耦出来：判定规则再怎么
+ *  漏，agent 都有一条确定的出路够到任何元素。
+ *
+ *  刻意**不做成 evaluate(js)**：那是信任边界上大得多的一跳。这是固定形状的查询，能力上界清晰。
+ *
+ *  不按可见性过滤，而是**如实回报 visible**：「按钮存在但 opacity:0」正是 agent 需要知道的事实
+ *  （说明要先 hover），过滤掉反而把线索抹了。
+ */
+const QUERY_JS = ({ selector, text, limit }) => `(() => {
+  const LIMIT = ${Number(limit) || 50};
+  const SEL = ${JSON.stringify(String(selector || ""))};
+  const TXT = ${JSON.stringify(String(text || ""))};
+  try { document.querySelectorAll('[data-flops-ref]').forEach((e) => e.removeAttribute('data-flops-ref')); } catch (e) {}
+  const rectOf = (el) => { try { return el.getBoundingClientRect(); } catch (e) { return null; } };
+  const isVisible = (el) => {
+    const r = rectOf(el);
+    if (!r || r.width <= 0 || r.height <= 0) return false;
+    let st; try { st = window.getComputedStyle(el); } catch (e) { return false; }
+    if (st.visibility === 'hidden' || st.display === 'none' || Number(st.opacity) === 0) return false;
+    return true;
+  };
+  const labelOf = (el) => {
+    let t = '';
+    try { t = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.value || el.innerText || el.textContent || ''; } catch (e) {}
+    t = String(t).replace(/\\s+/g, ' ').trim();
+    return t.length > 120 ? t.slice(0, 120) + '…' : t;
+  };
+  let nodes = [];
+  if (SEL) {
+    try { nodes = Array.from(document.querySelectorAll(SEL)); }
+    catch (e) { return { error: 'invalid selector: ' + ((e && e.message) || String(e)) }; }
+  } else if (TXT) {
+    const needle = TXT.toLowerCase();
+    nodes = Array.from(document.querySelectorAll('body *')).filter((el) => {
+      let t = '';
+      try { t = (el.textContent || '').toLowerCase(); } catch (e) { return false; }
+      if (t.indexOf(needle) < 0) return false;
+      // 只取**最内层**命中：任一子元素也含这段文本就跳过自己，否则从 body 到目标的整条祖先链
+      // 都会命中，返回一堆无用的外层容器。
+      for (const ch of el.children) {
+        let ct = '';
+        try { ct = (ch.textContent || '').toLowerCase(); } catch (e) {}
+        if (ct.indexOf(needle) >= 0) return false;
+      }
+      return true;
+    });
+  } else {
+    return { error: 'query 需要 selector 或 text 之一' };
+  }
+  const total = nodes.length;
+  const take = nodes.slice(0, LIMIT);
+  // 两阶段：先只读测量，再统一写 ref。setAttribute 会让样式/布局失效，与
+  // getBoundingClientRect/getComputedStyle 交替进行就是经典的读写抖动。
+  const measured = take.map((el) => {
+    const r = rectOf(el) || { left: 0, top: 0, width: 0, height: 0 };
+    let cls = '';
+    try {
+      const c = el.className;
+      cls = String(c && c.baseVal !== undefined ? c.baseVal : (c || ''));
+    } catch (e) {}
+    return {
+      tag: el.tagName.toLowerCase(),
+      class: cls.slice(0, 160),
+      label: labelOf(el),
+      rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
+      visible: isVisible(el),
+    };
+  });
+  const elements = measured.map((m, i) => {
+    const ref = i + 1;
+    try { take[i].setAttribute('data-flops-ref', String(ref)); } catch (e) {}
+    return { ref, ...m };
+  });
+  return { matched: total, returned: elements.length, truncated: total > elements.length, elements };
 })()`;
 
 async function jsInWin(win, script) {
@@ -1421,6 +1586,16 @@ async function runCommand(command, a, gkey, ctx) {
       if (isAgent) win.lastAgentAt = nowMs();
       const snap = await jsInWin(win, SNAPSHOT_JS(a.max_chars || 6000, a.max_elements || 120));
       return { ok: true, id: win.id, ...snap };
+    }
+    case "query": {
+      const win = await ensureActiveWindow(gkey);
+      if (isAgent) win.lastAgentAt = nowMs();
+      const res = await jsInWin(
+        win,
+        QUERY_JS({ selector: a.selector, text: a.text, limit: Math.min(Number(a.limit) || 50, 200) }),
+      );
+      if (res && res.error) return { ok: false, error: res.error };
+      return { ok: true, id: win.id, ...res };
     }
     case "click": {
       const win = await ensureActiveWindow(gkey);

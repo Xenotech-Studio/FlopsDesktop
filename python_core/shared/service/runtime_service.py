@@ -5127,6 +5127,13 @@ class RuntimeService:
             )
         if tool_name == "local_browser_click":
             return call_browser("click", {"ref": a.get("ref")}, conversation_id=cid)
+        if tool_name == "local_browser_query":
+            # 按 selector / 文本查任意元素并当场分配 ref —— 把「寻址」从 read 的可交互判定里解耦。
+            return call_browser(
+                "query",
+                {"selector": a.get("selector"), "text": a.get("text"), "limit": a.get("limit")},
+                conversation_id=cid,
+            )
         if tool_name == "local_browser_hover":
             # 只把鼠标移上去、不按下：用于触发「hover 才显形」的行内按钮 / 下拉菜单 / tooltip。
             return call_browser("hover", {"ref": a.get("ref")}, conversation_id=cid)
