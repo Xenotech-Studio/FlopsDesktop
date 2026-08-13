@@ -167,6 +167,7 @@ let gcTimer = null;
 const MUTATING_COMMANDS = new Set([
   "navigate",
   "click",
+  "hover",
   "type",
   "press_key",
   "scroll",
@@ -179,6 +180,7 @@ const COMMAND_LABELS = {
   navigate: "导航",
   read: "读取页面",
   click: "点击",
+  hover: "悬停",
   type: "输入",
   press_key: "按键",
   scroll: "滚动",
@@ -1055,6 +1057,69 @@ async function clickRef(win, ref) {
   return { ok: true, ref, via: "js" };
 }
 
+/** 等页面走完一帧再返回。
+ *
+ *  双 rAF：第一个回调在**本帧绘制前**触发，第二个落到下一帧——中间隔了一次完整的
+ *  样式计算 + 布局 + 提交。hover 触发的 UI 往往不是同步出现的（CSS transition、
+ *  React 的 onMouseEnter → setState → 重渲染都要至少一帧），不等这一下就返回，
+ *  agent 紧接着的 read 会读到「悬停前」的 DOM，白跑一趟还以为元素不存在。 */
+async function waitForPaintFrame(win) {
+  try {
+    await jsInWin(win, `new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))`);
+  } catch (_e) {}
+}
+
+/** 把鼠标移到 ref 元素中心并停在那儿（只移动、不按下），用于触发 hover 才显形的 UI。
+ *
+ *  两条硬约束，缺一条这个工具就是坏的：
+ *
+ *  1. **必须先 shieldPassThrough**。agent 操作期间页面上盖着一层全屏护盾
+ *     （__flops_agent_shield__，用来挡住用户误触）。CDP 派发的 mouseMoved 走的是真实命中测试，
+ *     护盾会把它整个吃掉，hover 落在护盾上而不是目标元素上 —— 表现为「命令成功但什么都没发生」。
+ *  2. **必须等一帧再返回**（见 waitForPaintFrame）。
+ *
+ *  刻意**不**用「改样式强行显形」那套（给目标加 :hover 类、把子菜单 display 改成 block）：
+ *  那只是让元素在 DOM 里可见，站点自己的 mouseenter 处理器没跑过，后续 click 常常无效；
+ *  而且改了页面样式就得负责恢复，一旦中途抛错就把用户的页面弄花了。派发真事件没有这些问题。 */
+async function hoverRef(win, ref) {
+  const sel = refSelectorLiteral(ref);
+  const rect = await rectForRef(win, ref); // 内含 scrollIntoView，元素在视口外也能命中
+  if (!rect) throw new Error(`element not found for ref=${ref}（先调用 read 获取最新 ref）`);
+  if (ensureDebugger(win)) {
+    try {
+      await shieldPassThrough(win);
+      // 只移动，不 press —— 按下去就变成 click 了，那是另一个工具的事。
+      await cdp(win, "Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.x, y: rect.y });
+      await waitForPaintFrame(win);
+      return { ok: true, ref, x: rect.x, y: rect.y, via: "cdp" };
+    } catch (_e) {
+      // 落到 JS 派发
+    }
+  }
+  // 降级：debugger 挂不上时在页内派发合成事件。bubbles:true 是关键——React 的
+  // onMouseEnter/onMouseOver 是委托到根节点上实现的，不冒泡就收不到。
+  await jsInWin(
+    win,
+    `(() => {
+      const el = document.querySelector(${sel});
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      const opts = {
+        bubbles: true, cancelable: true, view: window,
+        clientX: r.left + r.width / 2, clientY: r.top + r.height / 2,
+      };
+      const PE = window.PointerEvent || window.MouseEvent;
+      try { el.dispatchEvent(new PE('pointerover', opts)); } catch (e) {}
+      el.dispatchEvent(new MouseEvent('mouseover', opts));
+      el.dispatchEvent(new MouseEvent('mouseenter', opts));
+      el.dispatchEvent(new MouseEvent('mousemove', opts));
+      return true;
+    })()`,
+  );
+  await waitForPaintFrame(win);
+  return { ok: true, ref, x: rect.x, y: rect.y, via: "js" };
+}
+
 async function typeInto(win, ref, text, clear, submit) {
   if (ref != null && ref !== "") {
     const sel = refSelectorLiteral(ref);
@@ -1366,6 +1431,22 @@ async function runCommand(command, a, gkey, ctx) {
       const res = await clickRef(win, a.ref);
       if (a.wait !== false) await waitForIdle(win, a.timeout_ms || 3000);
       return res;
+    }
+    case "hover": {
+      // 不 waitForIdle：hover 通常不触发导航/网络，等 idle 只会白白多花几百毫秒；
+      // 真正需要的那一帧已经在 hoverRef 里等过了。
+      const win = await ensureActiveWindow(gkey);
+      if (isAgent) {
+        win.lastAgentAt = nowMs();
+        await highlightRef(win, a.ref);
+      }
+      const res = await hoverRef(win, a.ref);
+      // **顺带回一份刷新后的快照**。hover 的全部意义就是让原本不存在的元素冒出来，
+      // 只回「悬停成功」等于把最关键的产物扣下了 —— agent 还得再调一次 read，而这中间
+      // 鼠标可能已经不在那儿了（下一条命令的 mouseMoved 会把 hover 状态带走），
+      // 新按钮转瞬即逝。趁鼠标还停在原处把清单取回来，ref 也才对得上。
+      const snap = await jsInWin(win, SNAPSHOT_JS(a.max_chars || 6000, a.max_elements || 120));
+      return { ...res, id: win.id, ...snap };
     }
     case "type": {
       const win = await ensureActiveWindow(gkey);
