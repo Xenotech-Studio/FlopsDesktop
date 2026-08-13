@@ -254,12 +254,26 @@ export default function CobrowserPane({
   const [activeId, setActiveId] = useState(null);
   const [address, setAddress] = useState("");
   const [editingAddress, setEditingAddress] = useState(false);
-  const [navState, setNavState] = useState({ canGoBack: false, canGoForward: false, loading: false });
   const [controlHolder, setControlHolder] = useState("idle");
   const [activityLog, setActivityLog] = useState([]);
   const [agentBusy, setAgentBusy] = useState(false);
 
   const activeTab = tabs.find((t) => t.id === activeId) || null;
+
+  /** 导航态直接从当前活动标签派生，**不另存一份 state**。
+   *
+   *  tabs 本机由主进程的 browser:state 广播实时推（导航事件一触发就推），跨机由 frame.grab
+   *  每拍回包更新 —— 导航态挂在它上面就自动跟着走，不需要任何额外的轮询或刷新调用。
+   *
+   *  此前是一份独立的 navState，只有 refreshState()（get_state）写它；而 refreshState 只在
+   *  挂载 / 切执行端 / 从全屏回收时被调，页面内导航一次都不会触发。于是它永远停在新窗口刚建好
+   *  那一刻的 canGoBack=false，前进后退按钮就此永久置灰。单一事实源杜绝这种「tabs 更新了、
+   *  navState 没跟上」的偏差。 */
+  const navState = {
+    canGoBack: !!activeTab?.canGoBack,
+    canGoForward: !!activeTab?.canGoForward,
+    loading: !!activeTab?.loading,
+  };
 
   // 实时标签的全局 id：主进程给的是稳定的 tab-object id，服务端记录统一带执行端前缀。
   // 「有活 session」= 该 object id 出现在实时标签里；否则它就是下面的影子标签。
@@ -812,13 +826,7 @@ export default function CobrowserPane({
         setTabs(r.tabs || []);
         setActiveId(r.activeId || null);
         if (typeof r.controlHolder === "string") setControlHolder(r.controlHolder);
-        if (r.tab) {
-          setNavState({
-            canGoBack: !!r.tab.canGoBack,
-            canGoForward: !!r.tab.canGoForward,
-            loading: !!r.tab.loading,
-          });
-        }
+        // 导航态不在这里写：它由 activeTab 派生（见上面的声明），r.tabs 一落地就跟着更新了。
       }
     } catch (_e) {}
   }, [sendCmd]);
@@ -853,7 +861,7 @@ export default function CobrowserPane({
     setTabs([]);
     setActiveId(null);
     setRemoteEmpty(false);
-    setNavState({ canGoBack: false, canGoForward: false, loading: false });
+    // 导航态无需单独重置：它派生自 activeTab，上面清空 tabs 后自然归零。
     // 切到这台设备 = 表达了「我要看它」的意图 → 让该对话在这台机器上的 object 重新拥有活
     // session（conversation.activate：有记录才恢复，没有则保持空态，不凭空建）。
     // 不发这个信号的话，UI 就只是被动展示：跨机轮询只有 frame.grab（刻意不造窗口），

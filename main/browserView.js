@@ -312,21 +312,37 @@ function applyBounds() {
 }
 
 // ── 广播 ─────────────────────────────────────────────────────────────────────
+/** 单个窗口对渲染层的投影。
+ *
+ *  **canGoBack / canGoForward 必须在这里**，不能只放进 get_state 的返回值：
+ *  这个函数经 convWindowsPayload 同时供给两条路 —— 本机的 browser:state 广播
+ *  （导航事件一触发就推）与跨机中继的命令回包（get_state / frame.grab / tab.*）。
+ *  补在这里，本机和远端的前进/后退按钮一次性都拿到实时状态。
+ *
+ *  此前只有 get_state 带这两个字段，而 get_state 只在挂载/切执行端时被调一次，
+ *  页面内导航根本不会触发它 —— 于是按钮永远停在「新窗口没有历史」那一刻的 false。 */
 function windowSummary(win, conv) {
   let title = "";
   let url = "";
   let loading = false;
+  let canGoBack = false;
+  let canGoForward = false;
   try {
     const wc = win.view.webContents;
     title = wc.getTitle() || "";
     url = wc.getURL() || "";
     loading = wc.isLoading();
+    // navigationHistory 是新 API，旧 Electron 上取 wc 自身的同名方法（与 get_state 同款兜底）。
+    canGoBack = wc.navigationHistory ? wc.navigationHistory.canGoBack() : wc.canGoBack();
+    canGoForward = wc.navigationHistory ? wc.navigationHistory.canGoForward() : wc.canGoForward();
   } catch (_e) {}
   return {
     id: win.id,
     title,
     url,
     loading,
+    canGoBack,
+    canGoForward,
     passive: !!win.passive,
     active: conv ? conv.activeWindowId === win.id : false,
   };
