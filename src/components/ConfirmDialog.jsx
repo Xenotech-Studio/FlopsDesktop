@@ -1,6 +1,7 @@
 import React, { useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { useEscClaim } from '../lib/escClaimRegistry.js'
+import { backdropDismiss } from '../utils/backdropDismiss.js'
 import './ConfirmDialog.css'
 
 /**
@@ -46,12 +47,6 @@ export default function ConfirmDialog({
 
   if (!isOpen) return null
 
-  const handleOverlayClick = (e) => {
-    if (e.target === e.currentTarget) {
-      onCancel?.()
-    }
-  }
-
   const handleConfirm = () => {
     onConfirm?.()
   }
@@ -61,7 +56,7 @@ export default function ConfirmDialog({
   }
 
   return createPortal(
-    <div className="confirm-dialog-overlay" onClick={handleOverlayClick}>
+    <div className="confirm-dialog-overlay" {...backdropDismiss(() => onCancel?.())}>
       <div className="confirm-dialog-modal">
         <div className="confirm-dialog-header">
           <h3 className="confirm-dialog-title">{title}</h3>

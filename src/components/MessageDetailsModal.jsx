@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useEscClaim } from '../lib/escClaimRegistry.js';
+import { backdropDismiss } from '../utils/backdropDismiss.js';
 import './MessageDetailsModal.css';
 
 /** 消息文本：assistant 用 content 字符串；user content 可能是多模态数组（取 text 部分 + 标注图片数）。 */
@@ -167,7 +168,7 @@ export default function MessageDetailsModal({ open, onClose, message }) {
   const meta = message.metadata && typeof message.metadata === 'object' ? message.metadata : null;
 
   const modal = (
-    <div className="message-details-modal-backdrop" role="presentation" onClick={onClose}>
+    <div className="message-details-modal-backdrop" role="presentation" {...backdropDismiss(onClose)}>
       <div
         className="message-details-modal"
         role="dialog"

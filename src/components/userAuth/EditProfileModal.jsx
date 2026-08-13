@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { useEscClaim } from "../../lib/escClaimRegistry.js";
+import { backdropDismiss } from "../../utils/backdropDismiss.js";
 import './EditProfileModal.css';
 
 /**
@@ -200,7 +201,7 @@ export default function EditProfileModal({ open, onClose, user, onSaved, title =
   const displayInitial = (editNickname || user?.nickname || user?.id || 'U').trim().charAt(0).toUpperCase();
 
   return (
-    <div className="user-system-edit-profile-overlay" role="presentation" onClick={handleCancel}>
+    <div className="user-system-edit-profile-overlay" role="presentation" {...backdropDismiss(handleCancel)}>
       <div
         className="user-system-edit-profile-dialog"
         role="dialog"

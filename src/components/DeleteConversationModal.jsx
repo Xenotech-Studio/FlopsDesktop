@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { backdropDismiss } from '../utils/backdropDismiss.js';
 import './DeleteConversationModal.css';
 
 /** 删除对话的二次确认弹窗（与 RenameConversationModal 同风格）。 */
@@ -16,7 +17,7 @@ export default function DeleteConversationModal({ open, title, onCancel, onConfi
   };
 
   return (
-    <div className="delete-conv-backdrop" onClick={onCancel} onKeyDown={handleKeyDown}>
+    <div className="delete-conv-backdrop" {...backdropDismiss(onCancel)} onKeyDown={handleKeyDown}>
       <div className="delete-conv-card" onClick={(e) => e.stopPropagation()}>
         <h2 className="delete-conv-title">删除对话</h2>
         <p className="delete-conv-body">

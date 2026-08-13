@@ -1,4 +1,5 @@
 import React from "react";
+import { backdropDismiss } from "../utils/backdropDismiss.js";
 
 export default function WelcomeDialog({
   open,
@@ -21,7 +22,7 @@ export default function WelcomeDialog({
       aria-modal="true"
       aria-labelledby="welcome-dialog-title"
     >
-      <div className="welcome-dialog-backdrop" onClick={onClose} />
+      <div className="welcome-dialog-backdrop" {...backdropDismiss(onClose)} />
       <div className="welcome-dialog-card">
         <h2 id="welcome-dialog-title" className="welcome-dialog-title">
           {kind === "upgrade"

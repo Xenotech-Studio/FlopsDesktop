@@ -6,6 +6,7 @@ import { createCocoderGitProvider, readGitPayloadCache } from "../lib/cocoderGit
 import { createCocoderGitHostBridge } from "../lib/cocoderGitAdapter/cocoderGitHostBridge.js";
 import { ensureGitCoreStylesInjected, GIT_SCOPE_CLASS } from "../lib/cocoderGitAdapter/scopedCss.js";
 import { registerGitView } from "../lib/cocoderGitAdapter/gitViewRegistry.js";
+import { backdropDismiss } from "../utils/backdropDismiss.js";
 import "../cocoder-git-desktop.css";
 
 /**
@@ -363,7 +364,7 @@ export default function CocoderGitView({
       </div>
 
       {resetPick ? (
-        <div className="cocoder-git-view__modal-backdrop" onClick={() => settleResetPick(null)}>
+        <div className="cocoder-git-view__modal-backdrop" {...backdropDismiss(() => settleResetPick(null))}>
           <div className="cocoder-git-view__modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
             <div className="cocoder-git-view__modal-title">
               Reset {resetPick.ref} → {String(resetPick.targetSha || "").slice(0, 7)}

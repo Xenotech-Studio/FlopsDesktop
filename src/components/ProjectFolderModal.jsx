@@ -14,6 +14,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useEscClaim } from '../lib/escClaimRegistry.js';
 import { getMutationHeaders } from '../flowtaskCoreInit.js';
+import { backdropDismiss } from '../utils/backdropDismiss.js';
 import './project-folder-modal.css';
 
 const serverBaseOf = (session) =>
@@ -104,9 +105,9 @@ export default function ProjectFolderModal({
         <div
             className="project-folder-modal-backdrop"
             role="presentation"
-            onClick={() => {
+            {...backdropDismiss(() => {
                 if (!submitting) onClose?.();
-            }}
+            })}
         >
             <form
                 className="project-folder-modal"

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
+import { backdropDismiss } from "../utils/backdropDismiss.js";
 import { Loader2, CheckCircle2, AlertCircle, Monitor } from "lucide-react";
 import "./ExecutorTaskDetailModal.css";
 
@@ -188,7 +189,7 @@ export default function ExecutorTaskDetailModal({
 
   // 经 portal 渲染到 body：避免被 composer / UsageHoverTooltip 的 stacking context 困住而盖不住对话 tab 栏。
   return createPortal(
-    <div className="exec-task-detail-backdrop" role="presentation" onClick={() => onClose?.()}>
+    <div className="exec-task-detail-backdrop" role="presentation" {...backdropDismiss(() => onClose?.())}>
       <div
         className="exec-task-detail-modal"
         role="dialog"

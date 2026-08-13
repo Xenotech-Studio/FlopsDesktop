@@ -12,6 +12,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import SettingsHelpHint from './SettingsHelpHint.jsx';
+import { backdropDismiss } from '../utils/backdropDismiss.js';
 
 const SORT_OPTIONS = [
   { value: 'trending', label: '趋势' },
@@ -819,9 +820,7 @@ export default function SettingsSkillsDiscoverSection({ coreApi, localDeviceId }
         <div
           className="skills-hub-modal-root"
           role="presentation"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) closeDetail();
-          }}
+          {...backdropDismiss(closeDetail)}
         >
           <div
             className="skills-hub-modal"
@@ -1038,9 +1037,7 @@ export default function SettingsSkillsDiscoverSection({ coreApi, localDeviceId }
         <div
           className="skills-hub-modal-root"
           role="presentation"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) closeGithubModal();
-          }}
+          {...backdropDismiss(closeGithubModal)}
         >
           <div
             className="skills-hub-modal"

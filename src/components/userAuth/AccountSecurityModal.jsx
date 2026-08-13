@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
 import { useEscClaim } from "../../lib/escClaimRegistry.js";
+import { backdropDismiss } from "../../utils/backdropDismiss.js";
 import './EditProfileModal.css';
 import './AccountSecurityModal.css';
 
@@ -140,7 +141,7 @@ export default function AccountSecurityModal({ open, onClose, userId, onRevokedC
   if (!open) return null;
 
   return (
-    <div className="user-system-edit-profile-overlay" role="presentation" onClick={handleCancel}>
+    <div className="user-system-edit-profile-overlay" role="presentation" {...backdropDismiss(handleCancel)}>
       <div
         className="user-system-edit-profile-dialog user-system-security-dialog"
         role="dialog"
@@ -284,10 +285,10 @@ export default function AccountSecurityModal({ open, onClose, userId, onRevokedC
         <div
           className="user-system-security-detail-overlay"
           role="presentation"
-          onClick={(e) => {
+          {...backdropDismiss((e) => {
             e.stopPropagation();
             setDetailSession(null);
-          }}
+          })}
         >
           <div
             className="user-system-security-detail-dialog"

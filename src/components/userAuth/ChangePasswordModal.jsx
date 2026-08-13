@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from "react";
+import { backdropDismiss } from "../../utils/backdropDismiss.js";
 import './EditProfileModal.css';
 
 /**
@@ -99,7 +100,7 @@ export default function ChangePasswordModal({ open, onClose, userId, onSuccess }
   if (!userId) return null;
 
   return (
-    <div className="user-system-edit-profile-overlay" role="presentation" onClick={handleCancel}>
+    <div className="user-system-edit-profile-overlay" role="presentation" {...backdropDismiss(handleCancel)}>
       <div
         className="user-system-edit-profile-dialog"
         role="dialog"

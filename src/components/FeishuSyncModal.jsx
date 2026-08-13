@@ -24,6 +24,7 @@ import {
   wikiParentsFromTargets,
 } from '../lib/flowdocFeishuApi.js';
 import { lsGet, lsSet } from '../lib/localSettings.js';
+import { backdropDismiss } from '../utils/backdropDismiss.js';
 import './FeishuSyncModal.css';
 
 const _COMPRESS_PREF_KEY = 'flowdoc.feishu.compressPref'; // '' 每次问 | 'always' | 'never'
@@ -672,9 +673,7 @@ export default function FeishuSyncModal({
     <>
       <div
         className="feishu-sync-overlay"
-        onMouseDown={(e) => {
-          if (e.target === e.currentTarget) onClose();
-        }}
+        {...backdropDismiss(onClose)}
         onContextMenu={(e) => e.stopPropagation()}
       >
         <div className="feishu-sync-modal" role="dialog" aria-modal="true">

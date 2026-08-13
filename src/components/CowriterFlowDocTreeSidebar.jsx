@@ -19,6 +19,7 @@ import {
   FlowDocTreeFileWithChildrenOpened,
 } from "../icons/Icons.jsx";
 import { lsGetJSON, lsSetJSON, LS_KEYS } from "../lib/localSettings.js";
+import { backdropDismiss } from "../utils/backdropDismiss.js";
 
 function itemLabel(item) {
   if (!item || typeof item !== "object") return "";
@@ -969,7 +970,7 @@ export default function CowriterFlowDocTreeSidebar({
           isDialog ? " cowriter-flowdoc-tree-backdrop--fixed" : ""
         }`}
         aria-hidden={!open}
-        onClick={onClose}
+        {...backdropDismiss(onClose)}
       />
       <div
         id={resolvedPanelId}

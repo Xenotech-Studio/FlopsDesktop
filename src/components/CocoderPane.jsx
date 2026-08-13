@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState, useCallback, useMe
 import { createPortal } from "react-dom";
 import { X, XCircle, ChevronRight, ChevronLeft, Copy, FolderOpen, Crosshair, Check, SquareTerminal, Plus, GitBranch } from "lucide-react";
 import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
+import { backdropDismiss } from "../utils/backdropDismiss.js";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import CocoderFileTree from "./CocoderFileTree.jsx";
 import CocoderFileView from "./CocoderFileView.jsx";
@@ -943,7 +944,7 @@ export default function CocoderPane({
           <div
             className={`cowriter-flowdoc-tree-backdrop${treeOpen ? " cowriter-flowdoc-tree-backdrop--visible" : ""}`}
             aria-hidden={!treeOpen}
-            onClick={() => setTreeOpen(false)}
+            {...backdropDismiss(() => setTreeOpen(false))}
           />
           <div
             id={COCODER_TREE_PANEL_ID}

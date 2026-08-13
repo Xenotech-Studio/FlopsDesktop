@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useEscClaim } from '../lib/escClaimRegistry.js';
+import { backdropDismiss } from '../utils/backdropDismiss.js';
 import {
   Check,
   ChevronRight,
@@ -2869,7 +2870,7 @@ export default function CowriterDocPane({
         ? createPortal(
             <div
               className="cowriter-webpage-config-backdrop"
-              onClick={() => setWebPageConfig(null)}
+              {...backdropDismiss(() => setWebPageConfig(null))}
               onContextMenu={(e) => e.stopPropagation()}
             >
               <div

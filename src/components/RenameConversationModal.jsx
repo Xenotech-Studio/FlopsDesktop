@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
+import { backdropDismiss } from "../utils/backdropDismiss.js";
 import "./RenameConversationModal.css";
 
 /**
@@ -46,9 +47,7 @@ export default function RenameConversationModal({ open, initialValue, onCancel, 
     <div
       className="rename-modal-backdrop"
       role="presentation"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onCancel?.();
-      }}
+      {...backdropDismiss(() => onCancel?.())}
     >
       <div
         className="rename-modal-card"

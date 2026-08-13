@@ -35,6 +35,7 @@ import UsageStatsPanel from "./UsageStatsPanel.jsx";
 import SettingsSkillsHub from "./SettingsSkillsHub.jsx";
 import ExecuterTab from "./ExecuterTab.jsx";
 import EditProfileModal from "./userAuth/EditProfileModal.jsx";
+import { backdropDismiss } from "../utils/backdropDismiss.js";
 import ChangePasswordModal from "./userAuth/ChangePasswordModal.jsx";
 import AccountSecurityModal from "./userAuth/AccountSecurityModal.jsx";
 import { CLEARABLE_NAMESPACES } from "../lib/localSettings.js";
@@ -1037,7 +1038,7 @@ export default function SettingsTab({
                         const configured = Object.keys(modelConfigForSettings.provider_key_status || {});
                         const addable = BYOK_PROVIDER_KEYS.filter((p) => !configured.includes(p));
                         return (
-                          <div className="allowlist-modal-backdrop" onClick={closeAddProviderModal}>
+                          <div className="allowlist-modal-backdrop" {...backdropDismiss(closeAddProviderModal)}>
                             <div className="allowlist-modal" onClick={(e) => e.stopPropagation()}>
                               <h3 className="allowlist-modal-title">选择供应商</h3>
                               <div className="allowlist-modal-picker">
@@ -1082,7 +1083,7 @@ export default function SettingsTab({
                         const label = providerKeyLabel(cat, addProviderType);
                         const tokenTrim = addProviderToken.trim();
                         return (
-                          <div className="allowlist-modal-backdrop" onClick={closeAddProviderModal}>
+                          <div className="allowlist-modal-backdrop" {...backdropDismiss(closeAddProviderModal)}>
                             <div className="allowlist-modal" onClick={(e) => e.stopPropagation()}>
                               <h3 className="allowlist-modal-title">
                                 {isManage ? `配置 ${label} 订阅` : `添加 ${label} 订阅`}

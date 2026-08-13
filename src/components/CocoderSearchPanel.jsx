@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom";
 import { Search, X, Loader2, CaseSensitive, Regex, AlertTriangle, ChevronDown, ChevronRight, Filter, MonitorUp, Settings, Plus } from "lucide-react";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
+import { backdropDismiss } from "../utils/backdropDismiss.js";
 import { cocoderSearchFiles, cocoderListDevices, cocoderListDirsBatch, pathDirname } from "../lib/cocoderFs.js";
 import { DEFAULT_SEARCH_EXCLUDE_PATTERNS, derivePatternType, getSessionSearchExcludePatterns, getSessionSearchExcludeRules, setSessionSearchExcludeRules, validatePattern } from "../lib/cocoderRootMeta.js";
 import { CocoderFileIcon } from "../lib/cocoderFileIcon.js";
@@ -979,7 +980,7 @@ export default function CocoderSearchPanel({
         ? createPortal(
             <div
               className="cocoder-add-backdrop"
-              onClick={closeExcludeModal}
+              {...backdropDismiss(closeExcludeModal)}
               onKeyDown={(e) => {
                 e.stopPropagation();
                 if (e.key === "Escape" && !e.nativeEvent?.isComposing) closeExcludeModal();

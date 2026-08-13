@@ -9,6 +9,7 @@ import {
   setCachedKAgent,
 } from "../flops-chat-ui";
 import { encodeDiagBlob } from "../utils/diagBlob.js";
+import { backdropDismiss } from "../utils/backdropDismiss.js";
 import "./ConversationDiagModal.css";
 
 /** 桌面端 K_user localStorage 键（与 index.js / EncryptionReloginOverlay 一致）。 */
@@ -161,7 +162,7 @@ export default function ConversationDiagModal({ open, onClose, conversation, use
   if (!open) return null;
 
   return (
-    <div className="conv-diag-modal-backdrop" role="presentation" onClick={onClose}>
+    <div className="conv-diag-modal-backdrop" role="presentation" {...backdropDismiss(onClose)}>
       <div
         className="conv-diag-modal"
         role="dialog"
