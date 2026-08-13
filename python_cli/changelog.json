@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.1.28",
+    "date": "2026-08-13",
+    "changes": [
+      "WSL 执行对齐 Unix：bash -lic + script pty + PIPE+reader，前后台合一",
+      "Windows 后台执行统一走 pwsh -Login launcher，根治后台 conda 秒退"
+    ]
+  },
+  {
     "version": "0.1.27",
     "date": "2026-08-11",
     "changes": [
