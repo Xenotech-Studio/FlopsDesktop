@@ -5127,6 +5127,13 @@ class RuntimeService:
             )
         if tool_name == "local_browser_click":
             return call_browser("click", {"ref": a.get("ref")}, conversation_id=cid)
+        if tool_name == "local_browser_handle_dialog":
+            # 应答页面弹出的 alert/confirm。accept 缺省视为「确定」。
+            return call_browser(
+                "dialog.handle",
+                {"accept": a.get("accept", True), "promptText": a.get("prompt_text")},
+                conversation_id=cid,
+            )
         if tool_name == "local_browser_query":
             # 按 selector / 文本查任意元素并当场分配 ref —— 把「寻址」从 read 的可交互判定里解耦。
             return call_browser(
@@ -5224,6 +5231,9 @@ class RuntimeService:
             # UI 把视图切到某台设备时发一次，让该对话在那台机器上的 object 重新拥有活 session。
             # 通路统一后**本机也走中继**，缺它会导致「切设备/打开面板不恢复窗口」在所有设备上失效。
             "conversation.activate",
+            # 页内 JS 对话框（alert/confirm）的应答。UI 上那个确认条点「确定/取消」就走这条 ——
+            # CDP 接管后原生弹窗不再出现，人只能从面板应答，因此这条必须放行。
+            "dialog.handle",
         }
         if command not in allowed:
             return {"ok": False, "error": f"relay: command not allowed: {command}"}

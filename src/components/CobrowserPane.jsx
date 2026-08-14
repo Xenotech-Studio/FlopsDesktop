@@ -260,6 +260,14 @@ export default function CobrowserPane({
 
   const activeTab = tabs.find((t) => t.id === activeId) || null;
 
+  /** 页面弹出的 JS 对话框（alert/confirm）。
+   *
+   *  **为什么必须画在这里**：主进程用 CDP 的 Page 域接管了对话框（不接管的话原生模态会阻塞
+   *  渲染器，agent 之后每条命令都超时）。接管的副作用是**原生弹窗不再出现，人也看不见了** ——
+   *  所以面板必须把它渲染出来，否则就成了「为了让 agent 能处理，把人的能力一起砍掉」。
+   *  人点这里的按钮和 agent 调 local_browser_handle_dialog 走的是同一条 dialog.handle 命令。 */
+  const pendingDialog = activeTab?.pendingDialog || null;
+
   /** 导航态直接从当前活动标签派生，**不另存一份 state**。
    *
    *  tabs 本机由主进程的 browser:state 广播实时推（导航事件一触发就推），跨机由 frame.grab
@@ -926,9 +934,14 @@ export default function CobrowserPane({
   // 没有活标签就显示空态 + 影子标签（服务端记录），由用户点影子恢复、或点「＋」显式新建。
 
   // 显隐：pane 挂载即显示本会话组，卸载/切走时隐藏（不销毁组，切回即恢复）。跨机时恒隐藏本机浏览器。
+  //
+  // **有挂起的 JS 对话框时也要隐藏**：原生 WebContentsView 渲染在所有 DOM 之上，不让开的话
+  // 下面那个居中弹窗会被浏览器画面整个盖住 —— 人根本看不见，也就无从应答，而 CDP 接管之后
+  // 系统原生弹窗又不再出现，等于彻底没有入口。让开这一下是安全的：对话框挂起期间页面 JS 本就
+  // 被冻结，画面是死的，没有信息在流失；应答之后立刻恢复显示。
   useEffect(() => {
     if (!browser) return undefined;
-    const wantVisible = !!paneActive && !isCross;
+    const wantVisible = !!paneActive && !isCross && !pendingDialog;
     browser.setVisible(wantVisible, conversationId);
     if (wantVisible) {
       requestAnimationFrame(() => {
@@ -941,7 +954,7 @@ export default function CobrowserPane({
         browser.setVisible(false, conversationId);
       } catch (_e) {}
     };
-  }, [browser, conversationId, paneActive, isCross, sendBounds, refreshState]);
+  }, [browser, conversationId, paneActive, isCross, pendingDialog, sendBounds, refreshState]);
 
   // 锚点尺寸/位置变化（含分隔条拖拽引起的 shell 宽度变化）→ 重新 setBounds。
   useEffect(() => {
@@ -1094,6 +1107,16 @@ export default function CobrowserPane({
       setEditingAddress(false);
     },
     [sendCmd],
+  );
+
+  const answerDialog = useCallback(
+    async (accept) => {
+      await sendCmd("dialog.handle", { accept });
+      // 应答后页面 JS 才恢复，随即会有新的 broadcast/轮询把 pendingDialog 清掉；
+      // 这里再补一次读取，缩短确认条停留在屏幕上的时间。
+      await refreshState();
+    },
+    [sendCmd, refreshState],
   );
 
   const navAction = useCallback(
@@ -1352,6 +1375,35 @@ export default function CobrowserPane({
 
       {/* 视口：同机 = 原生 WebContentsView 覆盖锚点；跨机 = server 中继帧渲染到 canvas + 输入回传 */}
       <div className="cobrowser-viewport-wrap">
+        {/* 页内 JS 对话框的应答条。原生弹窗已被 CDP 接管，不再自己出现，这里是人唯一的应答入口。
+            z-index 要压过中继画布与各类空态覆盖层；alert 没有「取消」语义，只给一个确定。 */}
+        {pendingDialog ? (
+          <div className="cobrowser-jsdialog" role="alertdialog" aria-modal="true">
+            <div className="cobrowser-jsdialog-card">
+              <div className="cobrowser-jsdialog-title">
+                {pendingDialog.type === "alert" ? "页面提示" : "页面请求确认"}
+              </div>
+              <p className="cobrowser-jsdialog-msg">{pendingDialog.message || "（无内容）"}</p>
+              <div className="cobrowser-jsdialog-actions">
+                {pendingDialog.type === "alert" ? null : (
+                  <button type="button" className="cobrowser-jsdialog-btn" onClick={() => void answerDialog(false)}>
+                    取消
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="cobrowser-jsdialog-btn cobrowser-jsdialog-btn--primary"
+                  onClick={() => void answerDialog(true)}
+                >
+                  确定
+                </button>
+              </div>
+              <p className="cobrowser-jsdialog-hint">
+                网页弹出的对话框，页面已暂停等待应答{pendingDialog.url ? ` · ${pendingDialog.url}` : ""}
+              </p>
+            </div>
+          </div>
+        ) : null}
         {isCross ? (
           <>
             <div

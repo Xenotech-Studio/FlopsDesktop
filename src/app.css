@@ -6991,6 +6991,84 @@ html[data-theme="dark"] .composer-attach-menu {
   opacity: 0.75;
 }
 
+/* 页内 JS 对话框（alert/confirm）的应答条。
+ * 原生弹窗被 CDP 接管后不再出现，这是人唯一的应答入口，所以必须压过中继画布与所有空态覆盖层。 */
+.cobrowser-jsdialog {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(17, 24, 39, 0.34);
+  backdrop-filter: blur(2px);
+}
+.cobrowser-jsdialog-card {
+  animation: cobrowser-jsdialog-in 0.14s ease-out;
+}
+@keyframes cobrowser-jsdialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.98);
+  }
+}
+.cobrowser-jsdialog-card {
+  max-width: 420px;
+  width: 100%;
+  padding: 16px 18px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--color-border, #e5e5e5);
+  background: var(--color-bg, #fff);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.18);
+}
+.cobrowser-jsdialog-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text-strong, #171717);
+}
+.cobrowser-jsdialog-msg {
+  margin: 8px 0 14px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--color-text, #404040);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 40vh;
+  overflow: auto;
+}
+.cobrowser-jsdialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.cobrowser-jsdialog-btn {
+  padding: 5px 14px;
+  border-radius: 6px;
+  border: 1px solid var(--color-border, #e5e5e5);
+  background: var(--color-bg, #fff);
+  color: var(--color-text, #404040);
+  font-size: 12px;
+  cursor: pointer;
+}
+.cobrowser-jsdialog-btn:hover {
+  background: var(--color-bg-muted, #f3f4f6);
+}
+.cobrowser-jsdialog-btn--primary {
+  border-color: #4f8cff;
+  background: #4f8cff;
+  color: #fff;
+}
+.cobrowser-jsdialog-btn--primary:hover {
+  background: #3f7bee;
+}
+.cobrowser-jsdialog-hint {
+  margin: 10px 0 0;
+  font-size: 11px;
+  opacity: 0.6;
+  word-break: break-all;
+}
+
 /* 拖拽重排：拖起来的那个半透明，落点画一条竖线。与 cocoder 文件 tab 同一套观感。 */
 .browser-tab--dragging {
   opacity: 0.4;

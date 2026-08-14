@@ -175,11 +175,15 @@ const MUTATING_COMMANDS = new Set([
   "tab.close",
   "tab.activate",
 ]);
+// **dialog.handle 刻意不在此列**。变更类命令在派发前会 await setInputShield()，而护盾是靠
+// executeJavaScript 注入的 —— JS 对话框挂起时渲染器被阻塞，那句 await 永远不会返回，
+// 于是这条专门用来解除阻塞的命令会把自己锁死。别"顺手补全"。
 
 const COMMAND_LABELS = {
   navigate: "导航",
   read: "读取页面",
   query: "查询元素",
+  "dialog.handle": "应答弹窗",
   click: "点击",
   hover: "悬停",
   type: "输入",
@@ -346,6 +350,16 @@ function windowSummary(win, conv) {
     loading,
     canGoBack,
     canGoForward,
+    // 挂起的 JS 对话框。放在 windowSummary 里，read/get_state/hover/frame.grab 与本机广播
+    // 就都自动带上了 —— agent 点完「删除」，下一次 read 自然看见「有个 confirm 在等你」，
+    // 不需要另造一个「查有没有弹窗」的探测工具；UI 也用同一份数据画确认条。
+    pendingDialog: win.pendingDialog || null,
+    // 只在刚发生后的一小段时间内上报：它是「你上一步可能被静默取消了」的提示，
+    // 过了这阵子还挂着只会误导后面无关的操作。
+    lastAutoDismissedDialog:
+      win.lastAutoDismissedDialog && nowMs() - win.lastAutoDismissedDialog.at < AUTO_DISMISS_REPORT_MS
+        ? win.lastAutoDismissedDialog
+        : null,
     passive: !!win.passive,
     active: conv ? conv.activeWindowId === win.id : false,
   };
@@ -357,7 +371,10 @@ function convWindowsPayload(conv) {
     const win = getWindow(wid);
     if (win) tabs.push(windowSummary(win, conv));
   }
-  return { tabs, activeId: conv.activeWindowId };
+  // 顶层再给一份**当前活动窗口**的挂起对话框：调用方（agent / UI）关心的几乎总是它，
+  // 不必自己去 tabs 里按 activeId 翻一遍。
+  const act = conv.activeWindowId ? getWindow(conv.activeWindowId) : null;
+  return { tabs, activeId: conv.activeWindowId, pendingDialog: (act && act.pendingDialog) || null };
 }
 
 /** 向渲染层广播某对话列的状态（窗口列表 / 导航态 / 接管态）。 */
@@ -591,6 +608,12 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
     passive: !!passive,
     createdAt: nowMs(),
     lastAgentAt: 0,
+    /** 当前挂起的 JS 对话框（alert/confirm/beforeunload），由 CDP 事件维护；无则 null。 */
+    pendingDialog: null,
+    /** 最近一次被兜底自动取消的对话框（供 agent 察觉「我以为成功了其实被取消了」）。 */
+    lastAutoDismissedDialog: null,
+    _dialogTimer: null,
+    _dialogHooked: false,
     _shown: false,
   };
   windows.set(id, win);
@@ -602,6 +625,10 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
   try {
     wc.debugger.on("detach", () => {
       win.debuggerAttached = false;
+      // detach 之后 CDP 不再接管，挂起的对话框也就无从应答；清干净，别让 UI 显示一个
+      // 点了没反应的确认条。
+      clearDialogTimer(win);
+      win.pendingDialog = null;
     });
   } catch (_e) {}
 
@@ -892,11 +919,92 @@ function normalizeUrl(input) {
 }
 
 // ── webContents.debugger（进程内 CDP）──────────────────────────────────────────
+/** 无人应答时自动 dismiss 的兜底时长。 */
+const DIALOG_AUTO_DISMISS_MS = 30 * 1000;
+/** 自动取消的痕迹向 agent 上报多久。够它下一两步看到即可，不必长期挂着。 */
+const AUTO_DISMISS_REPORT_MS = 2 * 60 * 1000;
+
+/** 应答一个挂起的 JS 对话框。accept=false 即「取消」。 */
+async function handleDialog(win, { accept, promptText } = {}) {
+  if (!win.pendingDialog) return { ok: false, error: "no pending dialog" };
+  if (!ensureDebugger(win)) return { ok: false, error: "debugger unavailable" };
+  const params = { accept: !!accept };
+  // promptText 只对 prompt 有意义，而 **Electron 根本没实现 window.prompt**（实测：调用直接
+  // 让脚本抛错，连 javascriptDialogOpening 都不会发）。参数保留是为了协议完整，别指望它生效。
+  if (promptText != null) params.promptText = String(promptText);
+  await cdp(win, "Page.handleJavaScriptDialog", params);
+  // 不在这里清 pendingDialog：Page.javascriptDialogClosed 会到，由它统一清，
+  // 这样「人在面板上点的」「agent 调工具的」「兜底超时的」三条路收敛到同一处。
+  return { ok: true };
+}
+
+function clearDialogTimer(win) {
+  if (win._dialogTimer) {
+    clearTimeout(win._dialogTimer);
+    win._dialogTimer = null;
+  }
+}
+
+/** 挂 debugger 并接管 JS 对话框。
+ *
+ *  **Page.enable 是有副作用的**（已实测，Electron 40.10.6 / Chromium 144）：一旦启用，
+ *  window.alert/confirm 不再弹 Electron 原生模态，而是发 Page.javascriptDialogOpening
+ *  交给 CDP 客户端应答。这意味着接管之后**人类用户也看不到原生弹窗了** —— 所以
+ *  CobrowserPane 必须把 pendingDialog 渲染成页内确认条，否则等于把人的能力一起砍掉。
+ *
+ *  不接管的代价更大：不 enable 时原生模态会**阻塞渲染器**，此后每一条 executeJavaScript
+ *  都不会 resolve（实测 4s 仍 pending），agent 的所有命令一路超时——这正是「点了删除之后
+ *  agent 就卡住、只能人工点确认」的机制。 */
 function ensureDebugger(win) {
   if (win.debuggerAttached) return true;
   try {
-    win.view.webContents.debugger.attach("1.3");
+    const dbg = win.view.webContents.debugger;
+    dbg.attach("1.3");
     win.debuggerAttached = true;
+    if (!win._dialogHooked) {
+      win._dialogHooked = true;
+      dbg.on("message", (_event, method, params) => {
+        // **热路径**：Page.enable 之后 lifecycle 事件（frameNavigated/loadEventFired…）会密集推送，
+        // 这里必须第一时间按前缀弹开，不做任何多余工作。
+        if (!method || method.charCodeAt(0) !== 80 /* 'P' */) return;
+        if (method === "Page.javascriptDialogOpening") {
+          const p = params || {};
+          win.pendingDialog = {
+            type: String(p.type || "confirm"),
+            message: String(p.message == null ? "" : p.message).slice(0, 2000),
+            defaultPrompt: String(p.defaultPrompt || ""),
+            url: String(p.url || ""),
+            at: nowMs(),
+          };
+          clearDialogTimer(win);
+          // 兜底：没人应答就自动**取消**。默认 dismiss 而不是 accept —— accept 一个 confirm
+          // 是破坏性动作（「确定要删除吗」正是这种）。但也不能永远挂着：模态期间渲染器被阻塞，
+          // 之后每条命令都会超时，等于把这个窗口废掉。
+          win._dialogTimer = setTimeout(() => {
+            win._dialogTimer = null;
+            if (!win.pendingDialog) return;
+            const d = win.pendingDialog;
+            try {
+              cdp(win, "Page.handleJavaScriptDialog", { accept: false }).catch(() => {});
+            } catch (_e) {}
+            // **留痕给 agent 看**，不能只写 console。否则它拿到的是一个静默的 ok:true，
+            // 完全不知道刚才弹过一个「确定要删除吗」、而且已被自动按了「取消」——
+            // 它会以为删除成功了。这条痕迹会随 windowSummary 上报一小段时间。
+            win.lastAutoDismissedDialog = { type: d.type, message: d.message, at: nowMs() };
+            console.log(`[browser] dialog auto-dismissed after ${DIALOG_AUTO_DISMISS_MS}ms: ${d.message}`);
+          }, DIALOG_AUTO_DISMISS_MS);
+          broadcastWindowConvs(win.id);
+          return;
+        }
+        if (method === "Page.javascriptDialogClosed") {
+          clearDialogTimer(win);
+          win.pendingDialog = null;
+          broadcastWindowConvs(win.id);
+        }
+      });
+    }
+    // 命令不需要 enable，事件才需要。截图（Page.captureScreenshot）此前一直没 enable 也能用。
+    cdp(win, "Page.enable").catch(() => {});
     return true;
   } catch (_e) {
     win.debuggerAttached = false;
@@ -1165,11 +1273,35 @@ async function highlightRef(win, ref) {
   } catch (_e) {}
 }
 
+/** 有上限的页内注入：超时就放弃，**绝不永久挂起调用方**。
+ *
+ *  为什么必须有这东西：executeJavaScript 依赖渲染器执行 JS，而 JS 对话框挂起时渲染器是冻结的，
+ *  那个 promise 永远不会 resolve。execCommand 的 finally 里有一句 `await setInputShield(win,false)`
+ *  卸护盾 —— 于是 agent 点了「删除」触发 confirm 之后，**它自己那次 click 调用会一直挂到
+ *  兜底 dismiss（30s）才返回**，拿回一个迟到的 ok:true，既不知道弹过窗、也不知道那个 confirm
+ *  已被自动取消，很可能以为删除成功了。
+ *
+ *  这不是弹窗专属的问题：任何让渲染器卡住的情况（死循环脚本、debugger 断点、极慢的同步 XHR）
+ *  都会踩到同一处。所以上限加在这里，而不是在弹窗那条路上打补丁。 */
+async function jsInWinBounded(win, script, ms = 3000) {
+  let timer = null;
+  try {
+    return await Promise.race([
+      jsInWin(win, script),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(undefined), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /** agent 操作期间的页内输入护盾（WebContentsView 无 setIgnoreMouseEvents）。 */
 async function setInputShield(win, on) {
   try {
     if (on) {
-      await jsInWin(
+      await jsInWinBounded(
         win,
         `(() => {
           let s = document.getElementById('__flops_agent_shield__');
@@ -1186,7 +1318,7 @@ async function setInputShield(win, on) {
         })()`,
       );
     } else {
-      await jsInWin(
+      await jsInWinBounded(
         win,
         `(() => { const s = document.getElementById('__flops_agent_shield__'); if (s) s.remove(); return true; })()`,
       );
@@ -1196,7 +1328,7 @@ async function setInputShield(win, on) {
 
 async function shieldPassThrough(win) {
   try {
-    await jsInWin(
+    await jsInWinBounded(
       win,
       `(() => { const s = document.getElementById('__flops_agent_shield__'); if (s) s.style.pointerEvents = 'none'; return true; })()`,
     );
@@ -1379,6 +1511,34 @@ async function capturePng(win) {
 
 function waitMs(ms) {
   return new Promise((resolve) => setTimeout(resolve, Math.max(0, Math.min(30000, ms || 0))));
+}
+
+/** 页面动作之后，给 JS 对话框事件一个短暂的落地窗口。
+ *
+ *  confirm 几乎总是由 agent 自己这一次 click/type 触发的，所以**当拍就该让它看见**，
+ *  而不是指望它下一步想起来去 read。但 CDP 的 javascriptDialogOpening 是异步到达的，
+ *  动作命令返回得比它还快，不等一下就会漏报。
+ *
+ *  一旦事件到达立即返回，所以有弹窗时几乎不花时间；没弹窗时才付满这点上限。 */
+async function settleDialog(win, ms = 150) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (win.pendingDialog) return win.pendingDialog;
+    await waitMs(25);
+  }
+  return win.pendingDialog || null;
+}
+
+/** 页面动作类命令的统一返回补充：把弹窗状态挂上去。 */
+function withDialogState(win, res) {
+  return {
+    ...res,
+    pendingDialog: win.pendingDialog || null,
+    lastAutoDismissedDialog:
+      win.lastAutoDismissedDialog && nowMs() - win.lastAutoDismissedDialog.at < AUTO_DISMISS_REPORT_MS
+        ? win.lastAutoDismissedDialog
+        : null,
+  };
 }
 
 async function waitForIdle(win, timeoutMs) {
@@ -1587,6 +1747,17 @@ async function runCommand(command, a, gkey, ctx) {
       const snap = await jsInWin(win, SNAPSHOT_JS(a.max_chars || 6000, a.max_elements || 120));
       return { ok: true, id: win.id, ...snap };
     }
+    case "dialog.handle": {
+      // 应答页面弹出的 alert/confirm。人在面板上点、agent 调工具，走的都是这一条。
+      const win = await ensureActiveWindow(gkey, { createIfMissing: false });
+      if (!win) return { ok: false, error: "no active window" };
+      if (isAgent) win.lastAgentAt = nowMs();
+      const res = await handleDialog(win, { accept: a.accept !== false, promptText: a.promptText });
+      if (!res.ok) return res;
+      // 应答后页面 JS 才恢复执行，给它一拍再回快照，否则 agent 看到的还是「按下确定之前」的页面。
+      await new Promise((r) => setTimeout(r, 250));
+      return { ok: true, id: win.id, ...convWindowsPayload(conv) };
+    }
     case "query": {
       const win = await ensureActiveWindow(gkey);
       if (isAgent) win.lastAgentAt = nowMs();
@@ -1605,7 +1776,10 @@ async function runCommand(command, a, gkey, ctx) {
       }
       const res = await clickRef(win, a.ref);
       if (a.wait !== false) await waitForIdle(win, a.timeout_ms || 3000);
-      return res;
+      // 触发 confirm 的正是这一次点击 —— 等一小会儿让对话框事件落地，当拍就把它交给 agent，
+      // 不必指望它下一步想起来去 read。有弹窗时几乎不花时间（settleDialog 见到就返回）。
+      await settleDialog(win);
+      return withDialogState(win, res);
     }
     case "hover": {
       // 不 waitForIdle：hover 通常不触发导航/网络，等 idle 只会白白多花几百毫秒；
@@ -1629,7 +1803,10 @@ async function runCommand(command, a, gkey, ctx) {
         win.lastAgentAt = nowMs();
         await highlightRef(win, a.ref);
       }
-      return typeInto(win, a.ref, a.text, a.clear !== false, !!a.submit);
+      const typed = await typeInto(win, a.ref, a.text, a.clear !== false, !!a.submit);
+      // submit=true 会触发表单提交，同样可能弹 confirm（「确认提交？」）。
+      await settleDialog(win);
+      return withDialogState(win, typed);
     }
     case "press_key": {
       const win = await ensureActiveWindow(gkey);
@@ -1643,7 +1820,9 @@ async function runCommand(command, a, gkey, ctx) {
             await cdp(win, "Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk });
           } catch (_e) {}
         }
-        return { ok: true, key };
+        // Enter 提交表单同样可能弹 confirm。
+        await settleDialog(win);
+        return withDialogState(win, { ok: true, key });
       }
       return { ok: false, error: "debugger unavailable for key events" };
     }
