@@ -6993,6 +6993,19 @@ html[data-theme="dark"] .composer-attach-menu {
 
 /* 页内 JS 对话框（alert/confirm）的应答条。
  * 原生弹窗被 CDP 接管后不再出现，这是人唯一的应答入口，所以必须压过中继画布与所有空态覆盖层。 */
+/* 弹窗背景板：页面被冻住那一刻的定格，垫在遮罩层之下（z-index 比 .cobrowser-jsdialog 小 1）。
+   原生 WebContentsView 渲染在所有 DOM 之上，弹窗期间必须把它挪开，这张图顶住背景，
+   用户看到的仍是那个网页而不是空白面板。尺寸就是被挪走那个视图的尺寸，故 fill 直接铺满。 */
+.cobrowser-jsdialog-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 29;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  pointer-events: none;
+  user-select: none;
+}
 .cobrowser-jsdialog {
   position: absolute;
   inset: 0;
@@ -7013,6 +7026,11 @@ html[data-theme="dark"] .composer-attach-menu {
     transform: translateY(-6px) scale(0.98);
   }
 }
+/* tabIndex={-1} 是为了让弹窗出现时能把焦点落进来（Tab 可达两个按钮、读屏正确播报）。
+   但它自身不该显示焦点环 —— 那是给键盘导航到的元素看的，容器只是个落脚点。 */
+.cobrowser-jsdialog-card:focus {
+  outline: none;
+}
 .cobrowser-jsdialog-card {
   max-width: 420px;
   width: 100%;
@@ -7029,7 +7047,8 @@ html[data-theme="dark"] .composer-attach-menu {
 }
 .cobrowser-jsdialog-msg {
   margin: 8px 0 14px;
-  font-size: 13px;
+  /* 这是用户要据以做决定的那句话，13px 在模态里偏小。 */
+  font-size: 14px;
   line-height: 1.5;
   color: var(--color-text, #404040);
   white-space: pre-wrap;
@@ -7064,9 +7083,10 @@ html[data-theme="dark"] .composer-attach-menu {
 }
 .cobrowser-jsdialog-hint {
   margin: 10px 0 0;
-  font-size: 11px;
-  opacity: 0.6;
-  word-break: break-all;
+  /* 11px + 0.6 不透明度 + break-all 折行的长 URL＝"小字"观感的三个来源，一并去掉。
+     现在只有一个域名，不需要强制断词。 */
+  font-size: 12px;
+  opacity: 0.72;
 }
 
 /* 拖拽重排：拖起来的那个半透明，落点画一条竖线。与 cocoder 文件 tab 同一套观感。 */

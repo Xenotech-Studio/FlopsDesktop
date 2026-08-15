@@ -5126,7 +5126,10 @@ class RuntimeService:
                 conversation_id=cid,
             )
         if tool_name == "local_browser_click":
-            return call_browser("click", {"ref": a.get("ref")}, conversation_id=cid)
+            # on_dialog：这一步若触发页面确认框怎么答（覆盖层同步应答，不产生原生框）
+            return call_browser(
+                "click", {"ref": a.get("ref"), "on_dialog": a.get("on_dialog")}, conversation_id=cid
+            )
         if tool_name == "local_browser_handle_dialog":
             # 应答页面弹出的 alert/confirm。accept 缺省视为「确定」。
             return call_browser(
@@ -5152,6 +5155,7 @@ class RuntimeService:
                     "text": a.get("text"),
                     "submit": bool(a.get("submit")),
                     "clear": a.get("clear", True),
+                    "on_dialog": a.get("on_dialog"),
                 },
                 conversation_id=cid,
             )
@@ -5162,7 +5166,7 @@ class RuntimeService:
                 conversation_id=cid,
             )
         if tool_name == "local_browser_press_key":
-            return call_browser("press_key", {"key": a.get("key") or "Enter"}, conversation_id=cid)
+            return call_browser("press_key", {"key": a.get("key") or "Enter", "on_dialog": a.get("on_dialog")}, conversation_id=cid)
         if tool_name == "local_browser_tabs":
             op = str(a.get("op") or "list").strip()
             cmd = {

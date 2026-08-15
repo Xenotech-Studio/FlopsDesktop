@@ -49,6 +49,27 @@ function groupKeyOf(conversationId) {
  * 标签按会话隔离（Phase 3）：所有 browser.command 都带 conversationId；主进程据此命中本会话标签组。
  * 主进程广播 browser:state / browser:agent-activity 带 groupKey，此组件按本会话 groupKey 过滤。
  */
+/** 弹窗的来源标注 —— **防钓鱼用，不能删掉**。
+ *
+ *  各家浏览器都有这一行（Chrome 的「example.com 显示」）：页面能让 confirm 显示任意文字，
+ *  而我们这个弹窗长得像 Flops 自己的 UI，不标出处就等于给了任意网页一个伪装成系统提示的入口。
+ *
+ *  只取 hostname：完整 URL 又长又得 break-all 折行，正是观感差的来源，而路径部分对
+ *  「这是谁在问我」毫无帮助 —— 判断可信与否靠的就是域名。
+ */
+function dialogOriginHint(url) {
+  const s = String(url || "").trim();
+  if (!s) return "网页对话框";
+  try {
+    const u = new URL(s);
+    if (u.hostname) return `来自 ${u.hostname} 的网页对话框`;
+    if (u.protocol === "file:") return "本地文件的网页对话框";
+    return "网页对话框"; // about:blank / data: 等无来源可标，退回通用文案
+  } catch (_e) {
+    return "网页对话框";
+  }
+}
+
 export default function CobrowserPane({
   conversationId,
   layoutMode,
@@ -267,6 +288,33 @@ export default function CobrowserPane({
    *  所以面板必须把它渲染出来，否则就成了「为了让 agent 能处理，把人的能力一起砍掉」。
    *  人点这里的按钮和 agent 调 local_browser_handle_dialog 走的是同一条 dialog.handle 命令。 */
   const pendingDialog = activeTab?.pendingDialog || null;
+
+  /** 弹窗背景板：`undefined`＝还没取，`string|null`＝取过了（null＝没取到）。
+   *
+   *  三态是必须的，不能只用 `string|null`：下面那个可见性 effect 要等**取回来之后**才把原生视图
+   *  挪开 —— 先挪开再等图片，中间就会闪一帧空白面板，正是这次要修的观感问题。 */
+  const [dialogBackdrop, setDialogBackdrop] = useState(undefined);
+  const dialogKey = pendingDialog ? String(pendingDialog.requestId || pendingDialog.at || "1") : "";
+  useEffect(() => {
+    if (!browser || !dialogKey || isCross) {
+      setDialogBackdrop(undefined); // 没弹窗 / 跨机（中继画面本身就是定格的，不需要底图）
+      return;
+    }
+    let alive = true;
+    void (async () => {
+      let img = null;
+      try {
+        const r = await browser.dialogBackdrop(conversationId);
+        img = (r && r.result && r.result.backdrop) || null;
+      } catch (_e) {
+        img = null;
+      }
+      if (alive) setDialogBackdrop(img); // 取不到也要落定成 null，否则视图永远不让位、弹窗看不见
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [browser, conversationId, dialogKey, isCross]);
 
   /** 导航态直接从当前活动标签派生，**不另存一份 state**。
    *
@@ -935,13 +983,16 @@ export default function CobrowserPane({
 
   // 显隐：pane 挂载即显示本会话组，卸载/切走时隐藏（不销毁组，切回即恢复）。跨机时恒隐藏本机浏览器。
   //
-  // **有挂起的 JS 对话框时也要隐藏**：原生 WebContentsView 渲染在所有 DOM 之上，不让开的话
-  // 下面那个居中弹窗会被浏览器画面整个盖住 —— 人根本看不见，也就无从应答，而 CDP 接管之后
-  // 系统原生弹窗又不再出现，等于彻底没有入口。让开这一下是安全的：对话框挂起期间页面 JS 本就
-  // 被冻结，画面是死的，没有信息在流失；应答之后立刻恢复显示。
+  // **有挂起弹窗时必须让开**：原生 WebContentsView 渲染在所有 DOM 之上，不挪走的话下面那个
+  // 我们自己的弹窗会被页面画面整个盖住 —— 人看不见也点不到，页面却正冻在同步 XHR 上等他点。
+  //
+  // （这一段曾经因为相反的理由被删掉过：那时覆盖层还有 native 分支，本机弹的是 Electron 原生
+  // 模态，人本来就看得见、点得动，再把画面藏起来只会平白多一层。现在没有原生框了，前提反转。）
   useEffect(() => {
     if (!browser) return undefined;
-    const wantVisible = !!paneActive && !isCross && !pendingDialog;
+    // 等 dialogBackdrop 落定（不再是 undefined）才让位：先挪开再等图会闪一帧空白。
+    const yieldForDialog = !!pendingDialog && dialogBackdrop !== undefined;
+    const wantVisible = !!paneActive && !isCross && !yieldForDialog;
     browser.setVisible(wantVisible, conversationId);
     if (wantVisible) {
       requestAnimationFrame(() => {
@@ -954,7 +1005,7 @@ export default function CobrowserPane({
         browser.setVisible(false, conversationId);
       } catch (_e) {}
     };
-  }, [browser, conversationId, paneActive, isCross, pendingDialog, sendBounds, refreshState]);
+  }, [browser, conversationId, paneActive, isCross, pendingDialog, dialogBackdrop, sendBounds, refreshState]);
 
   // 锚点尺寸/位置变化（含分隔条拖拽引起的 shell 宽度变化）→ 重新 setBounds。
   useEffect(() => {
@@ -1109,15 +1160,71 @@ export default function CobrowserPane({
     [sendCmd],
   );
 
+  /** 一个弹窗只应答一次。
+   *
+   *  Esc 把"手快点了两下"从边角情况变成了常态：按住 Esc 会持续触发 keydown（自动重复），
+   *  每一下都发一条 dialog.handle。第二条起主进程那边挂起表里已经没有这个请求了，返回
+   *  「no pending dialog」，于是弹窗刚关掉、屏幕上紧接着蹦出一条"应答弹窗失败"。 */
+  const answeringRef = useRef(false);
+  useEffect(() => {
+    answeringRef.current = false; // 换了一个新弹窗（requestId 变了）就重新允许应答
+  }, [dialogKey]);
+
   const answerDialog = useCallback(
     async (accept) => {
-      await sendCmd("dialog.handle", { accept });
+      if (answeringRef.current) return;
+      answeringRef.current = true;
+      const res = await sendCmd("dialog.handle", { accept });
+      // 只有**失败**才解锁重试。成功不解锁：解锁了就等于把上面那条重复应答的路又开回来。
+      if (!res || res.ok === false) answeringRef.current = false;
       // 应答后页面 JS 才恢复，随即会有新的 broadcast/轮询把 pendingDialog 清掉；
       // 这里再补一次读取，缩短确认条停留在屏幕上的时间。
       await refreshState();
     },
     [sendCmd, refreshState],
   );
+
+  /** Esc 关闭弹窗，并接入桌面端的 Esc 认领注册表（src/lib/escClaimRegistry.js）。
+   *
+   *  那套机制不是优先级分发，是「认领 / 让路」：认领存在时，ChatTab 的全局「Esc 开侧边栏」
+   *  整体让路。不认领的后果不是 Esc 失灵，而是关掉弹窗的同时**顺手把侧边栏也弹出来**。
+   *
+   *  语义按浏览器惯例，也是安全的一侧：
+   *    confirm / prompt → Esc = 取消（被 confirm 拦住的动作根本没发生，重试无副作用）
+   *    alert            → 只有「确定」一个选择，Esc 就等于按它
+   *
+   *  监听挂 document 冒泡阶段，与本文件里标签右键菜单那段一致；菜单叠在上层时先让它关
+   *  （同 FeishuSyncModal 的 `if (compressPrompt) return` 写法）。 */
+  useEscClaim(!!pendingDialog);
+  /** 弹窗出现时把 DOM 焦点落到卡片上。
+   *  主进程那一句 webContents.focus() 解决的是"焦点在哪个 webContents"，这里解决的是
+   *  "在文档内落到哪个元素"：Tab 能走到两个按钮上，读屏也能正确播报 alertdialog。 */
+  const dialogCardRef = useRef(null);
+  useEffect(() => {
+    if (!dialogKey) return;
+    const t = setTimeout(() => {
+      try {
+        dialogCardRef.current?.focus({ preventScroll: true });
+      } catch (_e) {}
+    }, 0);
+    return () => clearTimeout(t);
+  }, [dialogKey]);
+  const answerDialogRef = useRef(answerDialog);
+  answerDialogRef.current = answerDialog;
+  const dialogIsAlert = pendingDialog?.type === "alert";
+  useEffect(() => {
+    if (!dialogKey) return undefined;
+    const onKey = (ev) => {
+      if (ev.key !== "Escape" || ev.repeat) return;
+      if (tabMenu) return; // 标签右键菜单在上层，先让它关
+      ev.preventDefault();
+      void answerDialogRef.current(dialogIsAlert);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+    // answerDialog 走 ref 镜像：它依赖 sendCmd/refreshState，那两个的身份每轮轮询都会变，
+    // 直接进依赖数组会让监听反复增删（本文件别处已因这类 churn 出过抽搐问题）。
+  }, [dialogKey, dialogIsAlert, tabMenu]);
 
   const navAction = useCallback(
     (action) => {
@@ -1375,11 +1482,19 @@ export default function CobrowserPane({
 
       {/* 视口：同机 = 原生 WebContentsView 覆盖锚点；跨机 = server 中继帧渲染到 canvas + 输入回传 */}
       <div className="cobrowser-viewport-wrap">
-        {/* 页内 JS 对话框的应答条。原生弹窗已被 CDP 接管，不再自己出现，这里是人唯一的应答入口。
+        {/* 页内 JS 对话框的应答入口 —— **本机、跨机一律渲染**。
+            页面的 alert/confirm/prompt 已在注入层被全部收编（不再有原生框这条分叉），所以无论
+            触发者是人还是 agent、浏览器在本机还是别的设备，这里都是唯一的应答入口。
+            此刻页面正阻塞在同步 XHR 上等这个决定，上面那个 effect 已经把原生视图挪开让位。
             z-index 要压过中继画布与各类空态覆盖层；alert 没有「取消」语义，只给一个确定。 */}
+        {pendingDialog && dialogBackdrop ? (
+          // 页面被冻住那一刻的定格。页面此刻真的静止（JS 线程冻着），所以静态图与"实时画面"
+          // 在视觉上没有区别；下面那层遮罩的 backdrop-filter 会把它虚化，弹窗浮在其上。
+          <img className="cobrowser-jsdialog-backdrop" src={dialogBackdrop} alt="" draggable={false} />
+        ) : null}
         {pendingDialog ? (
           <div className="cobrowser-jsdialog" role="alertdialog" aria-modal="true">
-            <div className="cobrowser-jsdialog-card">
+            <div className="cobrowser-jsdialog-card" ref={dialogCardRef} tabIndex={-1}>
               <div className="cobrowser-jsdialog-title">
                 {pendingDialog.type === "alert" ? "页面提示" : "页面请求确认"}
               </div>
@@ -1399,7 +1514,7 @@ export default function CobrowserPane({
                 </button>
               </div>
               <p className="cobrowser-jsdialog-hint">
-                网页弹出的对话框，页面已暂停等待应答{pendingDialog.url ? ` · ${pendingDialog.url}` : ""}
+                {dialogOriginHint(pendingDialog.url)}
               </p>
             </div>
           </div>

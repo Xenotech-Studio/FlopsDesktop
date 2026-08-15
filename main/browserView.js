@@ -21,7 +21,30 @@
 
 const http = require("http");
 const crypto = require("crypto");
-const { WebContentsView } = require("electron");
+const { WebContentsView, protocol, session } = require("electron");
+
+// ── 页面对话框统一通道（方案 Z 最小版）──────────────────────────────────────
+/** 覆盖层用来「同步问主进程」的自定义协议。
+ *
+ *  **为什么必须是自定义特权协议，而不是回环 HTTP**：注入脚本要用**同步 XHR** 阻塞页面主线程
+ *  （见 DIALOG_OVERRIDE_JS 的注释），而同步 XHR 受页面 CSP 的 connect-src 约束 —— 一个
+ *  `connect-src 'self'` 的站点会直接把通道掐死。特权协议的 bypassCSP 让请求不受页面 CSP 管辖
+ *  （实测 /tmp/dp13 C：connect-src 'none' 的页面上照样通），顺带绕开 CORS 预检与
+ *  Private Network Access 那一整套本地网络限制。
+ *
+ *  registerSchemesAsPrivileged **必须在 app ready 之前调用**，所以放在模块顶层：main.js 在
+ *  whenReady 之前就 require 了本模块。 */
+const DIALOG_SCHEME = "flops-dlg";
+try {
+  protocol.registerSchemesAsPrivileged([
+    {
+      scheme: DIALOG_SCHEME,
+      privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, bypassCSP: true },
+    },
+  ]);
+} catch (_e) {
+  // 已注册过（热重载）或已 ready —— 后者会让通道失效，覆盖层会回落到「立即取消」。
+}
 
 // ── 模块状态 ────────────────────────────────────────────────────────────────
 let deps = { getMainWindow: () => null, app: null };
@@ -200,6 +223,9 @@ const COMMAND_LABELS = {
 
 function configure(options) {
   deps = { ...deps, ...options };
+  // 协议处理器要在**任何页面加载之前**就位。configure 由 main.js 在 whenReady 里第一时间调用，
+  // 早于 startBridgeServer 与任何 createWindow，正合适。
+  ensureDialogProtocol();
 }
 
 // ── 工具函数 ─────────────────────────────────────────────────────────────────
@@ -614,6 +640,14 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
     lastAutoDismissedDialog: null,
     _dialogTimer: null,
     _dialogHooked: false,
+    _pageEnabled: false,
+    _pageEnablePromise: null,
+    /** 注入脚本用它向主进程表明"我是哪个窗口"。每窗一份、随机，避免别的窗口冒名应答。 */
+    _dialogNonce: crypto.randomBytes(16).toString("hex"),
+    /** agent 预声明策略被就地应答掉的最近一条（供工具返回值留痕）。 */
+    lastOverriddenDialog: null,
+    /** 弹窗背景板（data:image/jpeg）。只在有挂起弹窗时非空，应答即清。 */
+    _dialogBackdrop: null,
     _shown: false,
   };
   windows.set(id, win);
@@ -628,6 +662,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
       // detach 之后 CDP 不再接管，挂起的对话框也就无从应答；清干净，别让 UI 显示一个
       // 点了没反应的确认条。
       clearDialogTimer(win);
+      abortDialogWaiters(win.id); // 挂起的同步 XHR 必须放行，否则那个页面永远冻着
       win.pendingDialog = null;
     });
   } catch (_e) {}
@@ -670,9 +705,25 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
   }
 
   const target = url && String(url).trim() ? String(url).trim() : HOME_URL;
-  try {
-    wc.loadURL(normalizeUrl(target));
-  } catch (_e) {}
+  // **必须在 loadURL 之前把覆盖注册好**：addScriptToEvaluateOnNewDocument 只对**注册之后创建的
+  // 文档**生效（实测：注册晚于加载开始时，那个文档不受保护，页面照样弹原生框）。
+  // 而 Page.enable 在**尚未加载任何文档**的 view 上会**永久挂住**（也是实测踩到的），
+  // 所以顺序只能是：about:blank → attach → Page.enable → addScript → 目标 URL。三步缺一不可。
+  void (async () => {
+    try {
+      await wc.loadURL("about:blank");
+      if (ensureDebugger(win)) {
+        await ensureDebuggerReady(win);
+        await cdpBounded(win, "Page.addScriptToEvaluateOnNewDocument", { source: DIALOG_OVERRIDE_JS(win._dialogNonce) }, 2000);
+        win._dialogOverrideInstalled = true;
+      }
+    } catch (_e) {
+      // 注入失败不阻断建窗：CDP 兜底层仍能读到对话框消息（只是原生 sheet 会残留）
+    }
+    try {
+      wc.loadURL(normalizeUrl(target));
+    } catch (_e) {}
+  })();
   markWindowDirty(id); // 先登记；url/title 由随后的 onNav 补齐
   return win;
 }
@@ -754,6 +805,10 @@ function destroyWindow(wid, { forget = false } = {}) {
   if (!win) return false;
   // 先取 owner——下面 windows.delete 之后就查不到了。
   if (forget) markWindowRemoved(wid, win.ownerConversationId);
+  // 挂起的对话框请求先放行：windows.delete 之后 nonce 查不到该窗口，那些同步 XHR 就再也
+  // 等不到应答了（虽然页面正在销毁，但 promise 会一直悬着）。
+  clearDialogTimer(win);
+  abortDialogWaiters(wid);
   try {
     if (win.debuggerAttached) win.view.webContents.debugger.detach();
   } catch (_e) {}
@@ -919,14 +974,266 @@ function normalizeUrl(input) {
 }
 
 // ── webContents.debugger（进程内 CDP）──────────────────────────────────────────
+/** 注入到**页面主世界**的对话框覆盖脚本（经 Page.addScriptToEvaluateOnNewDocument，早于页面脚本）。
+ *
+ *  **为什么非覆盖不可**：Electron 的 alert/confirm 在 macOS 上是挂在窗口上的原生 sheet。CDP 的
+ *  Page.handleJavaScriptDialog 只解决 **Chromium 层**的对话框状态 —— 页面 JS 会解冻、返回值也正确
+ *  （删除确实执行了），但**那个 sheet 不会消失**，必须人手点掉。这是实测结论（/tmp/dp11）：
+ *      SHEET begin → CDP handle{accept:true} → Closed{result:true} → **始终没有 sheet-end**
+ *      再发一次 handleJavaScriptDialog → "No dialog is showing"（Chromium 认为早就没了）
+ *  试过的拆除手段：再发一次 ❌ / blur+focus ❌ / wc.focus() ❌ / 重新导航 ✅（但会丢页面状态，
+ *  不可用）。Electron 40 的 API 里也确实没有任何关闭 JS 对话框的方法。
+ *  结论：**只有让页面压根不调用真的 confirm，原生 sheet 才不会被创建。**
+ *
+ *  **不再有 'native' 分支**（方案 Z）：无论触发者是人还是 agent，一律收到我们自己渲染的弹窗上。
+ *  分叉版本曾是「人 → 原生框 / agent → 无声拦截」，等于同一件事有两套界面、其中一套还看不见。
+ *
+ *  **同步语义靠同步 XHR 撑住**：confirm 必须同步返回 true/false，页面 `if (!confirm()) return;`
+ *  不认 Promise、也不能先返回占位值（那样删除会被直接跳过）。但"同步返回"要求的不是"决定同步
+ *  产生"，而是"**页面 JS 线程被阻塞到决定到达**"—— 原生框做的正是这件事。所以这里用同步 XHR
+ *  向主进程发问并阻塞，主进程慢慢渲染弹窗、等人点，答案回来 confirm 才返回。实测（/tmp/dp13）：
+ *      协议处理器故意拖 2500ms → confirm 等满 2522ms 返回 true，
+ *      且 confirm 之前挂的 setTimeout(...,0) 在返回那一刻**仍未执行** → 线程是真被冻住的。
+ *      拖 12 秒：无 unresponsive 事件，主进程心跳 115 次不受影响，同源的其它标签页也没被冻。
+ *
+ *  **Atomics.wait 这条路是死的**，不用再想：强开 COOP/COEP 让页面进入 crossOriginIsolated、
+ *  SharedArrayBuffer 确实可用之后，主线程调用**仍然**抛
+ *  `TypeError: Atomics.wait cannot be called in this context`（window agent 的 [[CanBlock]] 恒为
+ *  false，规范如此）。拿到隔离也没有收益，只有对第三方站点的破坏。
+ *
+ *  失败回落到原函数（弹原生框）：通道断了（协议没注册上、窗口正在销毁）时，宁可给一个丑但能用的
+ *  原生框，也不能静默返回 false —— 那会让用户点了删除却什么都没发生，且毫无解释。 */
+const DIALOG_OVERRIDE_JS = (nonce) => `(function () {
+  if (window.__flopsDialogInstalled) return;   // 幂等：导航重放 / 重复注入都安全
+  window.__flopsDialogInstalled = true;
+  var NONCE = ${JSON.stringify(String(nonce || ""))};
+  var nativeAlert = window.alert ? window.alert.bind(window) : function () {};
+  var nativeConfirm = window.confirm ? window.confirm.bind(window) : function () { return false; };
+  var nativePrompt = window.prompt ? window.prompt.bind(window) : function () { return null; };
+  // 'ask' = 交给我们的弹窗等人点；agent 派发动作前会临时写成 accept/dismiss 做快捷应答。
+  window.__flopsDialogPolicy = 'ask';
+  function policy() { return window.__flopsDialogPolicy || 'ask'; }
+  function def(name, fn) {
+    try { Object.defineProperty(window, name, { value: fn, writable: true, configurable: true }); }
+    catch (e) { window[name] = fn; }
+  }
+  function ask(type, message, dflt) {
+    var msg = String(message == null ? '' : message);
+    if (msg.length > 2000) msg = msg.slice(0, 2000) + '…';
+    var url = '${DIALOG_SCHEME}://ask/?n=' + encodeURIComponent(NONCE)
+      + '&t=' + encodeURIComponent(type)
+      + '&p=' + encodeURIComponent(policy())
+      + '&m=' + encodeURIComponent(msg)
+      + '&d=' + encodeURIComponent(dflt == null ? '' : String(dflt));
+    var x = new XMLHttpRequest();
+    x.open('GET', url, false);   // ← false = 同步。这一行就是"页面冻住等人点"的全部实现
+    x.send(null);
+    return JSON.parse(x.responseText);
+  }
+  def('alert', function (msg) {
+    // alert 无返回值，但**仍然要阻塞**：页面预期"用户已经看到了"才继续往下走。
+    try { ask('alert', msg, null); } catch (e) { return nativeAlert(msg); }
+    return undefined;
+  });
+  def('confirm', function (msg) {
+    var r;
+    try { r = ask('confirm', msg, null); } catch (e) { return nativeConfirm(msg); }
+    return !!(r && r.result);
+  });
+  def('prompt', function (msg, dflt) {
+    // Electron 本来根本没实现 window.prompt（页面调用直接抛错，实测过）。收编之后反而能用了。
+    var r;
+    try { r = ask('prompt', msg, dflt); } catch (e) { return nativePrompt(msg, dflt); }
+    return r && r.result ? String(r.text == null ? '' : r.text) : null;
+  });
+})()`;
+
+// ── 挂起中的对话框请求表（方案 Z 的"等人点"就挂在这里）─────────────────────
+/** requestId → { finish, winId, timer }。协议处理器把请求挂起、把 resolve 存进来，
+ *  由 dialog.handle 命令（人在面板上点 / agent 调工具，同一条路）取出并应答。 */
+const dialogWaiters = new Map();
+let dialogReqSeq = 0;
+let dialogProtocolReady = false;
+/** 无人应答的兜底：**同步 XHR 在文档环境不能设 timeout**，主进程不回应 = 页面永久冻死。
+ *  所以这条超时不是优化，是安全绳。 */
+const DIALOG_ANSWER_TIMEOUT_MS = 120 * 1000;
+
+/** 抓一张「页面此刻的样子」当弹窗背景板。
+ *
+ *  **必须用 webContents.capturePage()，绝不能用本文件里的 capturePng()** —— 后者先试 CDP 的
+ *  Page.captureScreenshot，而那条路在渲染器被同步 XHR 冻住时**永远不返回**（实测 /tmp/dp17：
+ *  4004ms 超时仍 pending）。capturePage 取的是合成器手上已有的那一帧，冻着照样拿得到：实测
+ *  20ms 返回，中心像素与冻结前的基线**完全一致**。
+ *
+ *  为什么一张静态图就够：弹窗弹出时页面**真的**是静止的（JS 线程冻在同步 XHR 上，什么都动不了），
+ *  所以定格与"实时画面"在视觉上没有任何区别。叠一个透明 WebContentsView 来保持"真·实时"，
+ *  换到的是同一张画面，却要多管一个原生 view 的生命周期、层级、尺寸同步和一套独立的弹窗 UI。
+ *
+ *  另一条路（DOM 半透明遮罩盖住原生视图）是不可能的，已实测：主窗口的 contentView.children 里
+ *  **只有子 view**，BrowserWindow 自己的 webContents 不在其中 —— 它是窗口底层，任何 addChildView
+ *  的 view 都合成在它之上，没有哪个 index 能把浏览器视图塞到 DOM 底下。 */
+async function captureDialogBackdrop(win) {
+  try {
+    const img = await Promise.race([win.view.webContents.capturePage(), waitMs(1000).then(() => null)]);
+    if (!img || img.isEmpty()) return null;
+    // JPEG 而非 PNG：一次性背景板，体积远比保真重要（1280×800 的 PNG 动辄几百 KB）。
+    return "data:image/jpeg;base64," + img.toJPEG(72).toString("base64");
+  } catch (_e) {
+    return null; // 抓不到就退回空背景 —— 比让弹窗迟迟不出现要好
+  }
+}
+
+function dialogJson(obj) {
+  return new Response(JSON.stringify(obj), {
+    headers: { "content-type": "application/json", "access-control-allow-origin": "*", "cache-control": "no-store" },
+  });
+}
+
+function findWindowByDialogNonce(nonce) {
+  if (!nonce) return null;
+  for (const win of windows.values()) if (win._dialogNonce === nonce) return win;
+  return null;
+}
+
+/** 注册协议处理器。**必须在任何页面加载之前**完成，由 configure() 在 app ready 后立即调用。 */
+function ensureDialogProtocol() {
+  if (dialogProtocolReady) return;
+  try {
+    // 视图跑在 persist:flopsbrowser 分区里，处理器就必须注册在**那个 session** 上；
+    // 注册到 defaultSession 对这些视图不生效。
+    session.fromPartition(BROWSER_PARTITION).protocol.handle(DIALOG_SCHEME, (req) => onDialogRequest(req));
+    dialogProtocolReady = true;
+  } catch (e) {
+    console.error("[browser] dialog protocol register failed:", (e && e.message) || e);
+  }
+}
+
+/** 页面的同步 XHR 落到这里。**每一条路径都必须返回一个 Response** —— 不回应就是把页面冻死。 */
+async function onDialogRequest(req) {
+  let u = null;
+  try {
+    u = new URL(req.url);
+  } catch (_e) {
+    return dialogJson({ result: false, reason: "bad-url" });
+  }
+  const q = u.searchParams;
+  const win = findWindowByDialogNonce(q.get("n") || "");
+  // 认不出来源（nonce 不匹配 / 窗口已销毁）→ 按取消放行，别把页面吊死。
+  if (!win) return dialogJson({ result: false, reason: "unknown-window" });
+
+  const type = String(q.get("t") || "confirm");
+  const policy = String(q.get("p") || "ask");
+  const message = String(q.get("m") || "");
+  const dflt = String(q.get("d") || "");
+
+  // agent 预声明了决策（on_dialog=accept/dismiss）→ 立刻应答，不劳人动手；但**留痕**，
+  // 让工具返回值和面板都能看到"agent 替你答了什么"，而不是无声无息。
+  if (policy === "accept" || policy === "dismiss") {
+    const accepted = policy === "accept";
+    win.lastOverriddenDialog = { type, message, via: "override", answer: policy, at: nowMs() };
+    return dialogJson({ result: accepted, text: accepted ? dflt : null });
+  }
+
+  // **在登记 pendingDialog 之前抓**：面板拿到 backdrop 才会把原生视图挪开，顺序反了会闪一下空白。
+  win._dialogBackdrop = await captureDialogBackdrop(win);
+
+  // **把键盘焦点交回渲染层**，否则面板上那个弹窗按 Esc 没有反应。
+  //
+  // 实测（/tmp/dp19）：用户在页面里操作过之后焦点归浏览器视图（view:true / mainUI:false）；
+  // 面板为了露出弹窗会把视图挪出屏幕，此时变成 **{windowFocused:true, mainUI:false, view:false}**
+  // —— 窗口有系统焦点，但窗口内没有任何 webContents 持有它，键盘事件无处可去。
+  // 补这一句之后 mainUI:true，Escape 确实送达渲染层的 document。
+  //
+  // 这不是"抢焦点"：没有动 app.focus / win.focus，不会把焦点从别的应用抢过来，
+  // 只是在同一个窗口内部把它从"正要被藏起来的视图"移回应用 UI。
+  try {
+    const mw = getMainWindow();
+    if (mw && mw.webContents && !mw.webContents.isDestroyed()) mw.webContents.focus();
+  } catch (_e) {}
+
+  const requestId = `d${++dialogReqSeq}`;
+  return await new Promise((resolve) => {
+    const finish = (accepted, text) => {
+      if (!dialogWaiters.has(requestId)) return; // 只应答一次：人点了 + 超时到了也不会双发
+      clearTimeout(entry.timer);
+      dialogWaiters.delete(requestId);
+      if (win.pendingDialog && win.pendingDialog.requestId === requestId) {
+        win.pendingDialog = null;
+        win._dialogBackdrop = null;
+        broadcastWindowConvs(win.id); // 让面板把弹窗收起来
+      }
+      resolve(dialogJson({ result: !!accepted, text: accepted ? (text == null ? dflt : String(text)) : null }));
+    };
+    const entry = { finish, winId: win.id, timer: setTimeout(() => finish(false, null), DIALOG_ANSWER_TIMEOUT_MS) };
+    dialogWaiters.set(requestId, entry);
+    win.pendingDialog = {
+      type,
+      message,
+      defaultText: dflt,
+      via: "override", // 区别于 CDP 兜底层：这一种**没有**残留的原生 sheet
+      requestId,
+      url: win.url || "",
+      at: nowMs(),
+    };
+    broadcastWindowConvs(win.id); // 面板据此渲染我们自己的弹窗
+  });
+}
+
+/** 窗口销毁 / debugger 掉线时，把它挂起的请求全部按取消放行 —— 否则那个页面会一直冻着。 */
+function abortDialogWaiters(winId) {
+  // 只调 finish，**不要先 delete**：finish 靠 map 里还在不在来保证「只应答一次」，
+  // 先删掉的话它会直接 return，那个 promise 永远悬着 —— 正是我们想避免的死冻。
+  for (const entry of Array.from(dialogWaiters.values())) {
+    if (entry.winId === winId) {
+      try {
+        entry.finish(false, null);
+      } catch (_e) {}
+    }
+  }
+}
+
+/** 派发 agent 动作前后设置/复位页面里的对话框策略位。
+ *
+ *  写的时机很关键：**动作派发之前**渲染器还没被冻住，这一句写得进去；动作之后页面若真弹了
+ *  对话框，覆盖函数读到的就是这个值，同步返回，原生 sheet 从不产生。 */
+async function setDialogPolicy(win, policy) {
+  const v = JSON.stringify(String(policy || "ask"));
+  await jsInWinBounded(win, `(() => { window.__flopsDialogPolicy = ${v}; return true; })()`, 800);
+}
+
+/** 读走「agent 预声明策略被就地应答掉」的那条记录（读后即清，避免下一次动作重复上报）。
+ *
+ *  记录现在由**主进程**在协议处理器里写（onDialogRequest 的 accept/dismiss 快捷路径），
+ *  不再需要回页面里取 —— 页面那次同步 XHR 已经把消息原文送到主进程手上了。 */
+function takeOverriddenDialog(win) {
+  const m = win.lastOverriddenDialog || null;
+  win.lastOverriddenDialog = null;
+  return m;
+}
+
 /** 无人应答时自动 dismiss 的兜底时长。 */
 const DIALOG_AUTO_DISMISS_MS = 30 * 1000;
 /** 自动取消的痕迹向 agent 上报多久。够它下一两步看到即可，不必长期挂着。 */
 const AUTO_DISMISS_REPORT_MS = 2 * 60 * 1000;
+/** 对话框弹出时，距上一次 agent 操作多久以内算「agent 触发的」。对话框是被那次点击当场触发的，
+ *  毫秒级即可判定；给几秒余量覆盖页面里的异步确认。 */
+const AGENT_DIALOG_TRIGGER_WINDOW_MS = 5 * 1000;
 
-/** 应答一个挂起的 JS 对话框。accept=false 即「取消」。 */
+/** 应答一个挂起的 JS 对话框。accept=false 即「取消」。
+ *
+ *  两种来源走两条应答路，由 pendingDialog.via 区分：
+ *   - `override`（主路）：页面正阻塞在同步 XHR 上，resolve 挂起表里那个请求即可，**无原生 sheet**；
+ *   - `cdp`（兜底，覆盖漏网时才有）：走 Page.handleJavaScriptDialog，页面会解冻、返回值也对，
+ *     但**那个原生 sheet 不会消失**，仍需人手点掉（Electron 40 无 API 可拆，已实测）。 */
 async function handleDialog(win, { accept, promptText } = {}) {
   if (!win.pendingDialog) return { ok: false, error: "no pending dialog" };
+
+  const rid = win.pendingDialog.requestId;
+  if (rid && dialogWaiters.has(rid)) {
+    dialogWaiters.get(rid).finish(!!accept, promptText);
+    return { ok: true, via: "override" };
+  }
+
   if (!ensureDebugger(win)) return { ok: false, error: "debugger unavailable" };
   const params = { accept: !!accept };
   // promptText 只对 prompt 有意义，而 **Electron 根本没实现 window.prompt**（实测：调用直接
@@ -970,6 +1277,7 @@ function ensureDebugger(win) {
         if (method === "Page.javascriptDialogOpening") {
           const p = params || {};
           win.pendingDialog = {
+            via: "cdp", // 兜底层：应答后原生 sheet 会残留，需人手点掉
             type: String(p.type || "confirm"),
             message: String(p.message == null ? "" : p.message).slice(0, 2000),
             defaultPrompt: String(p.defaultPrompt || ""),
@@ -977,22 +1285,36 @@ function ensureDebugger(win) {
             at: nowMs(),
           };
           clearDialogTimer(win);
-          // 兜底：没人应答就自动**取消**。默认 dismiss 而不是 accept —— accept 一个 confirm
-          // 是破坏性动作（「确定要删除吗」正是这种）。但也不能永远挂着：模态期间渲染器被阻塞，
-          // 之后每条命令都会超时，等于把这个窗口废掉。
-          win._dialogTimer = setTimeout(() => {
-            win._dialogTimer = null;
-            if (!win.pendingDialog) return;
-            const d = win.pendingDialog;
-            try {
-              cdp(win, "Page.handleJavaScriptDialog", { accept: false }).catch(() => {});
-            } catch (_e) {}
-            // **留痕给 agent 看**，不能只写 console。否则它拿到的是一个静默的 ok:true，
-            // 完全不知道刚才弹过一个「确定要删除吗」、而且已被自动按了「取消」——
-            // 它会以为删除成功了。这条痕迹会随 windowSummary 上报一小段时间。
-            win.lastAutoDismissedDialog = { type: d.type, message: d.message, at: nowMs() };
-            console.log(`[browser] dialog auto-dismissed after ${DIALOG_AUTO_DISMISS_MS}ms: ${d.message}`);
-          }, DIALOG_AUTO_DISMISS_MS);
+          // **只对 agent 触发的对话框设兜底**。人自己在浏览器里点删除弹出的 confirm，他面对的是
+          // 原生框（CDP 接管不会让原生框消失，实测如此），思考 30 秒是常事 —— 系统替他按「取消」
+          // 是抢答。判据用窗口本地的 lastAgentAt：对话框恰恰是被 agent 那次点击当场触发的，
+          // 所以这个时间戳必然是毫秒级新鲜的；人的回合它是陈旧的。
+          const agentTriggered = nowMs() - (win.lastAgentAt || 0) < AGENT_DIALOG_TRIGGER_WINDOW_MS;
+          if (agentTriggered) {
+            // 兜底：agent 没应答就自动**取消**。默认 dismiss 而不是 accept —— accept 一个 confirm
+            // 是破坏性动作（「确定要删除吗」正是这种）。但也不能永远挂着：模态期间渲染器被阻塞，
+            // 之后每条命令都会超时，等于把这个窗口废掉。
+            win._dialogTimer = setTimeout(async () => {
+              win._dialogTimer = null;
+              if (!win.pendingDialog) return;
+              const d = win.pendingDialog;
+              // **必须 await 真实结果**。此前这里是 `.catch(() => {})` + 无条件写日志/留痕 ——
+              // 于是命令失败时照样打印「auto-dismissed」，线上出现过「日志说关了、框还在」，
+              // 而那条日志根本没验证过任何事情。宁可报错，也不能假装成功。
+              try {
+                await cdp(win, "Page.handleJavaScriptDialog", { accept: false });
+              } catch (e) {
+                console.error(
+                  `[browser] dialog auto-dismiss FAILED after ${DIALOG_AUTO_DISMISS_MS}ms: ${(e && e.message) || e} | message="${d.message}"`,
+                );
+                return; // 没关掉就别留痕：留了等于骗 agent「这个框已经被取消了」
+              }
+              // 只有真的关掉了才留痕给 agent 看。否则它拿到一个静默的 ok:true，完全不知道刚才
+              // 弹过「确定要删除吗」、而且已被自动按了「取消」—— 它会以为删除成功了。
+              win.lastAutoDismissedDialog = { type: d.type, message: d.message, at: nowMs() };
+              console.log(`[browser] dialog auto-dismissed after ${DIALOG_AUTO_DISMISS_MS}ms: ${d.message}`);
+            }, DIALOG_AUTO_DISMISS_MS);
+          }
           broadcastWindowConvs(win.id);
           return;
         }
@@ -1004,7 +1326,13 @@ function ensureDebugger(win) {
       });
     }
     // 命令不需要 enable，事件才需要。截图（Page.captureScreenshot）此前一直没 enable 也能用。
-    cdp(win, "Page.enable").catch(() => {});
+    // 这里是 fire-and-forget，**存下 promise** 供 ensureDebuggerReady 等待（见那里的注释）。
+    if (!win._pageEnablePromise) {
+      win._pageEnablePromise = cdp(win, "Page.enable").then(
+        () => { win._pageEnabled = true; },
+        () => { win._pageEnablePromise = null; },   // 失败则允许下次重试
+      );
+    }
     return true;
   } catch (_e) {
     win.debuggerAttached = false;
@@ -1012,8 +1340,61 @@ function ensureDebugger(win) {
   }
 }
 
+/** 确保 debugger 已挂 **且 Page 域事件已经开始投递**。
+ *
+ *  ensureDebugger 里的 Page.enable 是 fire-and-forget：全新窗口上的**第一次**点击可能抢在它
+ *  落地之前派发 —— 那次点击弹出的 confirm 不会产生 javascriptDialogOpening，pendingDialog 是空的，
+ *  agent 完全看不见自己捅出来的对话框，而页面已经卡住。会触发对话框的命令（click/type/press_key）
+ *  在动作前 await 这个函数，把那个窗口关掉。
+ *
+ *  **注意超时兜底不是可选的**：实测在「尚未加载任何文档」的 WebContentsView 上发 Page.enable
+ *  会**永久挂住**（探针在这里死过一次，日志停在 attach 之后就再无输出）。本函数的调用方都已
+ *  经过 ensureActiveWindow、窗口必有文档，但仍加上限，避免任何边角情况把命令拖死。 */
+async function ensureDebuggerReady(win) {
+  if (!ensureDebugger(win)) return false;
+  if (win._pageEnabled) return true;
+  if (win._pageEnablePromise) {
+    await Promise.race([win._pageEnablePromise, waitMs(1500)]);
+  }
+  return true;
+}
+
 async function cdp(win, method, params) {
   return win.view.webContents.debugger.sendCommand(method, params || {});
+}
+
+/** 有上限的 CDP 调用：超时返回 `{__timeout: true}` 而**不抛错**。
+ *
+ *  为什么必须有：`Input.dispatchMouseEvent` 要等**渲染器 ack** 才 resolve，而页面在 click 处理
+ *  器里调 `confirm()` 时渲染器是冻结的 —— 这条 ack 永远不来。实测（/tmp/dp8）：
+ *      mouseMoved 1ms ✓ / mousePressed 0ms ✓ / **mouseReleased 卡满 3000ms 仍 pending**
+ *  于是 agent 那次 local_browser_click 一直显示「执行中」，直到人手动点掉弹窗才返回 ——
+ *  它拿不到 pendingDialog，也就永远没机会自己应答。
+ *
+ *  关键在于：**Page.javascriptDialogOpening 早在 mouseReleased 挂住时就已经到达**（实测同上），
+ *  pendingDialog 那时已经填好。所以超时放弃不丢任何信息，纯粹是停止空等。
+ *  同一实测还确认 handleJavaScriptDialog 在输入命令挂着时仍能 0ms 返回（通道无队头阻塞）。
+ *
+ *  超时后那个 promise 会一直挂到对话框被应答；挂个空 catch 免得它日后 reject 变成
+ *  unhandled rejection。 */
+async function cdpBounded(win, method, params, ms = 1500) {
+  // **reject 必须转成值**，不能只挂 .catch()：`.catch()` 返回的是**新** promise，原 promise 仍会
+  // 把下面的 Promise.race 一起带崩。后果不是理论上的 —— 派发若 reject（例如「No dialog is
+  // showing」这类），clickRef 会掉进它的 catch、回落到 `el.click()`，**同一个按钮被点第二次**。
+  const p = win.view.webContents.debugger
+    .sendCommand(method, params || {})
+    .then((v) => v, (e) => ({ __error: String((e && e.message) || e) }));
+  let timer = null;
+  try {
+    return await Promise.race([
+      p,
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve({ __timeout: true }), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 // ── 页面读取 / 操作（executeJavaScript 注入）─────────────────────────────────
@@ -1342,10 +1723,14 @@ async function clickRef(win, ref) {
   if (ensureDebugger(win)) {
     try {
       await shieldPassThrough(win);
-      await cdp(win, "Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.x, y: rect.y });
-      await cdp(win, "Input.dispatchMouseEvent", { type: "mousePressed", x: rect.x, y: rect.y, button: "left", clickCount: 1 });
-      await cdp(win, "Input.dispatchMouseEvent", { type: "mouseReleased", x: rect.x, y: rect.y, button: "left", clickCount: 1 });
-      return { ok: true, ref, via: "cdp" };
+      await cdpBounded(win, "Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.x, y: rect.y });
+      await cdpBounded(win, "Input.dispatchMouseEvent", { type: "mousePressed", x: rect.x, y: rect.y, button: "left", clickCount: 1 });
+      const up = await cdpBounded(win, "Input.dispatchMouseEvent", {
+        type: "mouseReleased", x: rect.x, y: rect.y, button: "left", clickCount: 1,
+      });
+      // 超时**不是失败**：鼠标事件已经派发出去了，页面处理器也已经跑起来了（否则不会冻住）。
+      // 绝不能因此回落到下面的 JS click —— 那会把同一个按钮点第二次。
+      return { ok: true, ref, via: "cdp", blocked: !!(up && up.__timeout) };
     } catch (_e) {
       // 落到 JS click
     }
@@ -1434,10 +1819,10 @@ async function typeInto(win, ref, text, clear, submit) {
   if (ensureDebugger(win)) {
     try {
       if (clear) {
-        await cdp(win, "Input.dispatchKeyEvent", { type: "keyDown", key: "Delete", code: "Delete", windowsVirtualKeyCode: 46 });
-        await cdp(win, "Input.dispatchKeyEvent", { type: "keyUp", key: "Delete", code: "Delete", windowsVirtualKeyCode: 46 });
+        await cdpBounded(win, "Input.dispatchKeyEvent", { type: "keyDown", key: "Delete", code: "Delete", windowsVirtualKeyCode: 46 });
+        await cdpBounded(win, "Input.dispatchKeyEvent", { type: "keyUp", key: "Delete", code: "Delete", windowsVirtualKeyCode: 46 });
       }
-      if (str) await cdp(win, "Input.insertText", { text: str });
+      if (str) await cdpBounded(win, "Input.insertText", { text: str });
       via = "cdp";
     } catch (_e) {
       via = "js";
@@ -1513,6 +1898,26 @@ function waitMs(ms) {
   return new Promise((resolve) => setTimeout(resolve, Math.max(0, Math.min(30000, ms || 0))));
 }
 
+/** 在指定的对话框策略下执行一个页面动作，结束后复位并把「页面问了什么」带出来。
+ *
+ *  on_dialog 的三档语义（默认 ask）：
+ *    ask     —— **不预先决定**：页面阻塞在同步 XHR 上，我们的弹窗渲染出来等人点。agent 这次
+ *               调用会因此等不到渲染器 ack 而超时返回（cdpBounded 的既有行为），返回值里带
+ *               pendingDialog；它可以自己调 dialog.handle 应答，也可以让用户点。
+ *    accept  —— 主进程就地答"确定"，不等人，一次到位。
+ *    dismiss —— 主进程就地答"取消"。
+ *
+ *  **复位一定要做**，否则策略会漏给下一次「人自己操作」，把他本该看见的弹窗直接吃掉。 */
+async function withDialogPolicy(win, onDialog, run) {
+  const policy = onDialog === "accept" || onDialog === "dismiss" ? onDialog : "ask";
+  await setDialogPolicy(win, policy);
+  try {
+    return await run();
+  } finally {
+    await setDialogPolicy(win, "ask"); // 复位：人的回合 = 走我们自己的弹窗等他点
+  }
+}
+
 /** 页面动作之后，给 JS 对话框事件一个短暂的落地窗口。
  *
  *  confirm 几乎总是由 agent 自己这一次 click/type 触发的，所以**当拍就该让它看见**，
@@ -1530,9 +1935,13 @@ async function settleDialog(win, ms = 150) {
 }
 
 /** 页面动作类命令的统一返回补充：把弹窗状态挂上去。 */
-function withDialogState(win, res) {
+function withDialogState(win, res, overridden) {
   return {
     ...res,
+    // overriddenDialog：「页面问了这个，主进程已按 on_dialog 就地答了」，人来不及看见，故留痕。
+    // pendingDialog：正挂着等应答。via='override' 表示页面阻塞在同步 XHR 上、**无原生 sheet**；
+    // via='cdp' 是覆盖漏网（跨源 iframe 等）时的兜底层，应答后原生 sheet **会残留需人点**。
+    overriddenDialog: overridden || null,
     pendingDialog: win.pendingDialog || null,
     lastAutoDismissedDialog:
       win.lastAutoDismissedDialog && nowMs() - win.lastAutoDismissedDialog.at < AUTO_DISMISS_REPORT_MS
@@ -1570,6 +1979,17 @@ async function runCommand(command, a, gkey, ctx) {
       conv.visible = !!a.visible;
       applyBounds();
       return { ok: true };
+    }
+
+    /** 弹窗背景板：有挂起弹窗时，把「页面被冻住那一刻的画面」交给面板当底图。
+     *
+     *  归在**本地视图管线**这一类（和 setBounds / setVisible 同列），不走服务器中继：它的存在
+     *  理由只有一个 —— 本机原生 WebContentsView 盖在所有 DOM 之上，要让弹窗可见就得把它挪开，
+     *  挪开就得有东西顶住背景。跨机场景根本不需要：那边看到的中继画面本身就是定格的页面。
+     *  走中继反而要让一张几十 KB 的 JPEG 绕一圈网络，没有任何收益。 */
+    case "view.dialogBackdrop": {
+      const dw = activeWindowOf(gkey);
+      return { ok: true, backdrop: (dw && dw._dialogBackdrop) || null };
     }
 
     // UI 消费者引用计数：只表示「此刻有没有人在看」，用于 GC 不回收正在用的资源。
@@ -1770,16 +2190,19 @@ async function runCommand(command, a, gkey, ctx) {
     }
     case "click": {
       const win = await ensureActiveWindow(gkey);
+      await ensureDebuggerReady(win); // 见函数注释：抢在第一次点击之前把 Page 事件通道打开
       if (isAgent) {
         win.lastAgentAt = nowMs();
         await highlightRef(win, a.ref);
       }
-      const res = await clickRef(win, a.ref);
-      if (a.wait !== false) await waitForIdle(win, a.timeout_ms || 3000);
-      // 触发 confirm 的正是这一次点击 —— 等一小会儿让对话框事件落地，当拍就把它交给 agent，
-      // 不必指望它下一步想起来去 read。有弹窗时几乎不花时间（settleDialog 见到就返回）。
+      const res = await withDialogPolicy(win, a.on_dialog, async () => {
+        const r = await clickRef(win, a.ref);
+        if (a.wait !== false) await waitForIdle(win, a.timeout_ms || 3000);
+        return r;
+      });
+      // 覆盖生效时页面根本不会冻住，这里几乎立刻返回；覆盖漏网（跨源 iframe 等）才靠 CDP 事件。
       await settleDialog(win);
-      return withDialogState(win, res);
+      return withDialogState(win, res, takeOverriddenDialog(win));
     }
     case "hover": {
       // 不 waitForIdle：hover 通常不触发导航/网络，等 idle 只会白白多花几百毫秒；
@@ -1799,30 +2222,36 @@ async function runCommand(command, a, gkey, ctx) {
     }
     case "type": {
       const win = await ensureActiveWindow(gkey);
+      await ensureDebuggerReady(win);
       if (isAgent) {
         win.lastAgentAt = nowMs();
         await highlightRef(win, a.ref);
       }
-      const typed = await typeInto(win, a.ref, a.text, a.clear !== false, !!a.submit);
+      const typed = await withDialogPolicy(win, a.on_dialog, () =>
+        typeInto(win, a.ref, a.text, a.clear !== false, !!a.submit),
+      );
       // submit=true 会触发表单提交，同样可能弹 confirm（「确认提交？」）。
       await settleDialog(win);
-      return withDialogState(win, typed);
+      return withDialogState(win, typed, takeOverriddenDialog(win));
     }
     case "press_key": {
       const win = await ensureActiveWindow(gkey);
+      await ensureDebuggerReady(win);
       if (isAgent) win.lastAgentAt = nowMs();
       if (ensureDebugger(win)) {
         const key = String(a.key || "Enter");
         const map = { Enter: 13, Tab: 9, Escape: 27, Backspace: 8, ArrowDown: 40, ArrowUp: 38, ArrowLeft: 37, ArrowRight: 39 };
         const vk = map[key] || 0;
-        for (const type of ["rawKeyDown", "keyUp"]) {
-          try {
-            await cdp(win, "Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk });
-          } catch (_e) {}
-        }
+        await withDialogPolicy(win, a.on_dialog, async () => {
+          for (const type of ["rawKeyDown", "keyUp"]) {
+            try {
+              await cdpBounded(win, "Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk });
+            } catch (_e) {}
+          }
+        });
         // Enter 提交表单同样可能弹 confirm。
         await settleDialog(win);
-        return withDialogState(win, { ok: true, key });
+        return withDialogState(win, { ok: true, key }, takeOverriddenDialog(win));
       }
       return { ok: false, error: "debugger unavailable for key events" };
     }
@@ -2041,6 +2470,7 @@ async function execCommand(command, args, ctx) {
   const isControlOrMeta =
     command === "view.setBounds" ||
     command === "view.setVisible" ||
+    command === "view.dialogBackdrop" ||
     command === "control.takeover" ||
     command === "control.resume" ||
     command === "control.get" ||
@@ -2100,9 +2530,18 @@ async function execCommand(command, args, ctx) {
     errored = e;
   } finally {
     if (shieldWin) {
-      await setInputShield(shieldWin, false);
-      const nowActive = activeWindowOf(gkey);
-      if (nowActive && nowActive !== shieldWin) await setInputShield(nowActive, false);
+      // **有对话框挂着时不要等卸护盾**。卸护盾走 executeJavaScript，而渲染器此刻被 confirm 冻着，
+      // 即便有 3s 上限也是白白多等 3 秒 —— 而这条命令要做的事（派发点击、拿到 pendingDialog）
+      // 早就完成了，agent 该立刻拿到结果去应答对话框。fire-and-forget 是安全的：那句移除
+      // 会排在渲染器队列里，对话框一被应答就自动执行，护盾不会残留。
+      const blockedByDialog = !!shieldWin.pendingDialog;
+      const teardown = async () => {
+        await setInputShield(shieldWin, false);
+        const nowActive = activeWindowOf(gkey);
+        if (nowActive && nowActive !== shieldWin) await setInputShield(nowActive, false);
+      };
+      if (blockedByDialog) void teardown();
+      else await teardown();
     }
     if (mutating) {
       conv.controlHolder = "idle";
