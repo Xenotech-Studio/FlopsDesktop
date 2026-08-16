@@ -14,6 +14,7 @@ import {
   buildSlateDocumentFromUserMessageContent,
   refPillJumpFields,
 } from "../flops-chat-ui/composerHydrateFromUserMessage.js";
+import { refKindIcon } from "../flops-chat-ui/refKindIcon.js";
 import { useCocoderRefJump } from "../flops-chat-ui/useCocoderRefJump.js";
 
 /**
@@ -161,6 +162,9 @@ function insertRefPillAtSelection(editor, refData) {
     refKey,
     mention,
     title: String(refData?.title || ""),
+    // kind 决定 pill 的图标（refKindIcon）。此前这里不带 kind、RefPillElement 也硬编码 📄，
+    // 于是新增引用类型时 composer 里永远是旧图标，与发出去之后的气泡对不上。
+    kind: String(refData?.kind || ""),
     isPointer: !(typeof refData?.content_md === "string" && refData.content_md.length > 0),
     // 本地文件引用带上 Cocoder 跳转字段（RefPillElement 据此渲染可点击 pill），与已发送消息一致
     ...refPillJumpFields(refData),
@@ -430,7 +434,7 @@ const RefPillElement = (props) => {
   const inner = (
     <>
       <span className="ref-chip__icon" aria-hidden="true">
-        📄
+        {refKindIcon(element.kind)}
       </span>
       <span className="ref-chip__title">{label}</span>
     </>

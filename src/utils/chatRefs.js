@@ -1,3 +1,4 @@
+import { refKindIcon } from "../flops-chat-ui/refKindIcon.js";
 /** 与 FlopsWeb Chat.jsx 一致：composer mention 截断与行号后缀（FlowDoc 引用） */
 
 export const MENTION_TITLE_MAX_VISUAL_WIDTH = 16;
@@ -46,15 +47,6 @@ export function describeRefChip(refData) {
   const charCount = typeof refData?.char_count === "number" ? refData.char_count : 0;
   const isPointer = !(typeof refData?.content_md === "string" && refData.content_md.length > 0);
   const subtitle = isPointer ? "按需阅读" : `${charCount.toLocaleString()} 字`;
-  const icon =
-    kind === "local_dir"
-      ? "📂"
-      : kind.startsWith("local_file")
-        ? "📁"
-        : kind.startsWith("browser_tab")
-          ? "🌐" // 引用的是「我这个标签页的当前状态」，不是一个地址 —— 故意与 url_full 的 🔗 区分
-          : kind === "url_full"
-            ? "🔗"
-            : "📄";
+  const icon = refKindIcon(kind);
   return { kind, fullTitle, mentionText, label, subtitle, isPointer, icon };
 }

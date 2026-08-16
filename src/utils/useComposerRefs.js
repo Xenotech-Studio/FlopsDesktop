@@ -46,7 +46,7 @@ export function useComposerRefs({ setTextValue, getTextareaEl } = {}) {
       const subtitle = isPointer ? "按需阅读" : `${n} 字`;
       setPendingRefs((prev) => [
         ...prev.filter((x) => x.key !== key),
-        { key, label, subtitle, isPointer },
+        { key, kind: String(fullRecord.kind || ""), label, subtitle, isPointer },
       ]);
       insertMention(mt);
     },

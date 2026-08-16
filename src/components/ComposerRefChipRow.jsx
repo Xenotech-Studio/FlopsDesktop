@@ -1,3 +1,4 @@
+import { refKindIcon } from "../flops-chat-ui/refKindIcon.js";
 import React from "react";
 
 /**
@@ -17,7 +18,7 @@ export default function ComposerRefChipRow({ items, onRemove }) {
           role="listitem"
         >
           <span className="ref-chip__icon" aria-hidden="true">
-            📄
+            {refKindIcon(item.kind)}
           </span>
           <span className="ref-chip__title">{item.label}</span>
           <span className="ref-chip__sub">{item.subtitle}</span>
