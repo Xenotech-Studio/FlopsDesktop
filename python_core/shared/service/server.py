@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import json
+import os
+import signal
 import sys
 import threading
 import urllib.parse
@@ -12,6 +15,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 
 from ..config import CONFIG_FILE, DEFAULT_RUNTIME_HOST, DEFAULT_RUNTIME_PORT, RuntimeErrorResponse, SESSION_FILE
 from ..storage import AppConfigStore, SessionStore
+from . import runtime_lock
 from .runtime_service import RuntimeService
 
 
@@ -38,7 +42,11 @@ def _normalize_api_path(path: str) -> str:
     return path
 
 
-def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[], None]] = None):
+def build_handler(
+    service: RuntimeService,
+    request_shutdown: Optional[Callable[[], None]] = None,
+    identity: Optional[Dict[str, Any]] = None,
+):
     class RuntimeHandler(BaseHTTPRequestHandler):
         def do_OPTIONS(self) -> None:  # noqa: N802
             self.send_response(204)
@@ -50,7 +58,10 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
             path = _normalize_api_path(parsed_url.path)
             try:
                 if path == "/health":
-                    _json_response(self, 200, {"ok": True})
+                    # 除 ok 外还自报身份（pid / launcher / port / exe）。停止方靠这个
+                    # 认出"端口上这个 core 是谁起的"，协作式 shutdown 失败时才有 pid 可强杀。
+                    # 旧客户端只读 ok，多出来的字段无害。
+                    _json_response(self, 200, {"ok": True, **(identity or {})})
                     return
                 if path == "/core/auth/session":
                     _json_response(self, 200, service.session())
@@ -631,35 +642,127 @@ def build_handler(service: RuntimeService, request_shutdown: Optional[Callable[[
     return RuntimeHandler
 
 
+class FlopsRuntimeHTTPServer(ThreadingHTTPServer):
+    """带端口独占语义的 HTTP server。
+
+    ``allow_reuse_address``（即 SO_REUSEADDR）在两个平台上语义相反：
+
+    * Unix：只放宽 TIME_WAIT 限制，**不允许**两个活着的 listener 共用同一端口。
+      保留它，杀掉旧 core 后能立刻重新 bind（否则 restart 要干等几十秒）。
+    * Windows：语义是"允许抢占已被别人绑定的端口"，两个 core 能同时"监听" 18300，
+      连接随机落到其中一个——正是要根除的打架。故在 Windows 上关掉，
+      让第二个实例老老实实 EADDRINUSE 失败。
+    """
+
+    allow_reuse_address = not sys.platform.startswith("win")
+    daemon_threads = True
+
+
 def run_server(host: str, port: int) -> None:
-    import sys
+    # ── 单实例守卫：必须在 start_executor_presence_loop() 之前 ──────────────
+    # device_id 存 ~/.flops-desktop，三种启动方式共用。旧实现先注册 executor 后 bind，
+    # 第二个 core 会先用同一个 device_id 抢注册、再在 bind 时崩掉，这个窗口里远端派发的
+    # 任务可能落到马上要死的那个实例上。
+    existing = runtime_lock.detect_running_instance(host, port)
+    if existing is not None:
+        print(
+            f"[runtime] 本机已有 core 在 {host}:{port} 上运行："
+            f"{runtime_lock.describe_instance(existing)}；本进程退出，不重复注册 executor。",
+            file=sys.stderr,
+        )
+        print(
+            "[runtime] 如需换成本进程接管，请先停掉它："
+            "flops core stop（或桌面端设置页「停止 Core」）。",
+            file=sys.stderr,
+        )
+        raise SystemExit(3)
 
     service = RuntimeService(store=SessionStore(SESSION_FILE), config_store=AppConfigStore(CONFIG_FILE))
-    service.start_executor_presence_loop()
     server_holder: Dict[str, ThreadingHTTPServer] = {}
 
     def _request_shutdown() -> None:
         server = server_holder.get("server")
         if server is None:
             return
+        # shutdown() 会阻塞到 serve_forever 退出，故必须另起线程调用（不能在处理请求
+        # 的那个线程里调，会自锁）。
         threading.Thread(target=server.shutdown, name="runtime-shutdown", daemon=True).start()
 
-    handler_cls = build_handler(service, request_shutdown=_request_shutdown)
-    server = ThreadingHTTPServer((host, port), handler_cls)
+    identity = runtime_lock.runtime_identity(port)
+    handler_cls = build_handler(service, request_shutdown=_request_shutdown, identity=identity)
+
+    # bind 先于一切副作用：它才是跨进程的真正互斥点（守卫探测与 bind 之间存在竞态，
+    # 两个 core 同时起来时靠这里分胜负）。
+    try:
+        server = FlopsRuntimeHTTPServer((host, port), handler_cls)
+    except OSError as exc:
+        occupant = runtime_lock.detect_running_instance(host, port)
+        detail = f"：{runtime_lock.describe_instance(occupant)}" if occupant else ""
+        print(
+            f"[runtime] 端口 {host}:{port} 已被占用（{exc}），本进程退出{detail}。",
+            file=sys.stderr,
+        )
+        raise SystemExit(3) from exc
+
     server_holder["server"] = server
+    runtime_lock.write_lock(port)
+    atexit.register(runtime_lock.release_lock)
+    _install_signal_handlers(_request_shutdown)
+
+    service.start_executor_presence_loop()
     print(f"[runtime] HTTP server listening on http://{host}:{port}", file=sys.stderr)
+    print(
+        f"[runtime] pid={identity['pid']} launcher={identity['launcher']} "
+        f"lock={runtime_lock.RUNTIME_LOCK_FILE}",
+        file=sys.stderr,
+    )
     print("[runtime] Executor will connect via WebSocket when session exists (~/.flops-desktop/session.json).", file=sys.stderr)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        # 后台任务（start_new_session=True）与 PTY（os.setsid()）都不在 core 的进程组里，
+        # 杀进程组带不走它们——只有走到这里的 stop_executor_presence_loop() 才能清干净。
+        # SIGTERM 之所以必须有 handler，就是为了让信号也能走到这一段（默认行为会直接
+        # 终止进程，连 atexit 都不跑）。
         service.stop_executor_presence_loop()
         try:
             service.set_executor_offline()
         except Exception:
             pass
         server.server_close()
+        runtime_lock.release_lock()
+        print("[runtime] 已停止（后台任务与终端会话已清理）。", file=sys.stderr)
+
+
+def _install_signal_handlers(request_shutdown: Callable[[], None]) -> None:
+    """把 SIGTERM 等接到与 ``POST /core/runtime/shutdown`` 同一条优雅停机路径上。
+
+    没有 handler 时 SIGTERM 会直接终止进程：``atexit`` 不跑、``bg_task_registry.shutdown()``
+    不跑，于是 ``flops core stop`` 杀掉 core 后，它起的后台任务和 PTY 全部变成孤儿。
+    收到第二次信号则直接硬退——留给"core 已经卡到连优雅停机都走不完"的情况，
+    调用方随后升级到 SIGKILL 也不会再等。
+    """
+    state = {"tripped": False}
+
+    def _handler(signum, _frame):  # noqa: ANN001
+        if state["tripped"]:
+            print(f"[runtime] 再次收到信号 {signum}，强制退出。", file=sys.stderr)
+            os._exit(1)
+        state["tripped"] = True
+        print(f"[runtime] 收到信号 {signum}，开始优雅停机…", file=sys.stderr)
+        request_shutdown()
+
+    for name in ("SIGTERM", "SIGINT", "SIGHUP", "SIGBREAK"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            signal.signal(sig, _handler)
+        except (ValueError, OSError, RuntimeError):
+            # 非主线程 / 平台不支持：忽略，退回默认行为
+            continue
 
 
 def parse_args() -> Tuple[str, int]:
