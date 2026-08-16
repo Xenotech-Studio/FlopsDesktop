@@ -2467,22 +2467,32 @@ function ChatConversationPanel({
         setCowriterPendingSubdocTab(null);
       }
 
+      // cobrowser 子桶：无「打开项」列表，仅 {open:true} 占位（标签由主进程按 conversationId 分组）。
+      // 是否在模式切换器里列出「浏览」，取决于该桶是否存在 —— 与 cowriter/coplanner/cocoder 一致
+      //（各自的 open 状态由子桶内容 cwIds/cpIds/ccIds 决定），而非它是否恰为当前 active_mode。
+      // 否则「开了 cobrowser 再切到别的 mode（如 cowriter）然后刷新」时，active_mode≠cobrowser 会把
+      // 浏览项整个丢掉：切换器上看不到浏览模式、切走就再也切不回来（标签数据仍在主进程 cobrowser_store，
+      // 故点＋新开时旧标签还在）。这正是本 bug 的根因。
+      const cobrowserBucketOpen =
+        !!layout.cobrowser && typeof layout.cobrowser === "object" && layout.cobrowser.open !== false;
+
       // 可见 mode：active_mode 对应的桶若为空则退回单列聊天。
       let effectiveMode = activeMode;
       if (effectiveMode === "cowriter" && !cwIds.length) effectiveMode = "default";
       if (effectiveMode === "coplanner" && !cpIds.length) effectiveMode = "default";
       if (effectiveMode === "cocoder" && !ccIds.length) effectiveMode = "default";
       // 兜底：active_mode=default（如关掉某桶时服务端死写的）但仍有其它桶存活 → 自动恢复一个可见 mode，
-      // 避免「关 cocoder 后 Cmd+R，还活着的 cowriter 也一起消失」。
+      // 避免「关 cocoder 后 Cmd+R，还活着的 cowriter 也一起消失」。cobrowser 同理垫底。
       if (effectiveMode === "default") {
         if (cwIds.length) effectiveMode = "cowriter";
         else if (cpIds.length) effectiveMode = "coplanner";
         else if (ccIds.length) effectiveMode = "cocoder";
+        else if (cobrowserBucketOpen) effectiveMode = "cobrowser";
       }
       setChatLayoutMode(effectiveMode);
-      // 与 mode 同步：cobrowserOpen 决定模式切换器里是否列出「浏览」这一项。不恢复它的话，
-      // 刷新后即便分栏回来了，切换器上也看不到浏览模式（切走就再也切不回来）。
-      setCobrowserOpen(effectiveMode === "cobrowser");
+      // 与 mode 同步：cobrowserOpen 决定模式切换器里是否列出「浏览」这一项，由子桶是否存在决定（见上），
+      // 刷新后即使当前 active 的是别的 mode，浏览项也保留、可切回。
+      setCobrowserOpen(cobrowserBucketOpen);
 
       if (effectiveMode === "cowriter" && cwIds.length) {
         const run = async () => {
