@@ -2,7 +2,7 @@ const fs = require("fs");
 const http = require("http");
 const https = require("https");
 const path = require("path");
-const { screen, dialog, BrowserWindow } = require("electron");
+const { screen, dialog, BrowserWindow, nativeTheme } = require("electron");
 const quickOpenGlobal = require("./quickOpenGlobalShortcut");
 const { createDownloadManager } = require("./downloadManager");
 
@@ -125,6 +125,12 @@ function registerIpcHandlers(opts) {
   ipcMain.handle("core:settings:setAppearance", (_event, payload) => {
     const next = settings.normalizeAppearanceMode(payload && payload.appearance);
     settings.writeWindowCloseSetting({ appearance: next });
+    // 外壳主题 → 进程级 nativeTheme.themeSource。Chromium 据此决定所有
+    // WebContentsView（内嵌浏览器）网页的 prefers-color-scheme，实时生效，
+    // 且自动覆盖之后新建/恢复的视图；'system'|'light'|'dark' 与 themeSource 取值一致。
+    try {
+      nativeTheme.themeSource = next;
+    } catch (_e) {}
     return { appearance: next };
   });
   ipcMain.handle("core:settings:getShowModelPriceInDropdown", () => {

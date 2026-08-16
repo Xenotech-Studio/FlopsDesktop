@@ -1118,6 +1118,12 @@ app.whenReady().then(async () => {
   await browserView.startBridgeServer();
   const winCloseSetting = settings.readWindowCloseSetting();
   destroyWindowOnClose = winCloseSetting.destroyWindowOnClose;
+  // 启动即把持久化的外壳主题下发到进程级 nativeTheme.themeSource，使内嵌浏览器
+  // （WebContentsView）网页的 prefers-color-scheme 一开始就跟随外壳主题而非操作系统。
+  // 之后的切换由 ipcHandlers 的 core:settings:setAppearance 同步。
+  try {
+    nativeTheme.themeSource = settings.normalizeAppearanceMode(winCloseSetting.appearance);
+  } catch (_e) {}
 
   if (IS_TRAY_STARTUP_MODE && process.platform === "darwin") {
     app.setActivationPolicy("accessory");
