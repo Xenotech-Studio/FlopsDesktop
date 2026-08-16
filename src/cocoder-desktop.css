@@ -1494,7 +1494,7 @@ html[data-theme="dark"] .cocoder-term-panel {
     0 4px 20px rgba(0, 0, 0, 0.42),
     0 0 1px rgba(0, 0, 0, 0.6);
 }
-/* 分隔条：热区跨接缝上下各半（top = -gap、height = 2×gap），横线居中接缝 */
+/* 分隔条：热区跨接缝上下各半（top = -gap、height = 2×gap），横线贴终端卡片上沿 */
 .cocoder-term-panel-resizer {
   position: absolute;
   top: calc(-1 * var(--cocoder-term-panel-gap) - 1px);
@@ -1508,7 +1508,9 @@ html[data-theme="dark"] .cocoder-term-panel {
 .cocoder-term-panel-resizer::before {
   content: "";
   position: absolute;
-  top: calc(var(--cocoder-term-panel-gap) / 2);
+  /* 横线贴着下方终端卡片的上边缘：热区顶在 -(gap+1px)，卡片上沿在热区内偏移 gap+1px，
+     再减去横线自身 1.5px 高，使横线底边恰好压在卡片上沿，而非居中接缝 */
+  top: calc(var(--cocoder-term-panel-gap) - 0.5px);
   left: 10px; /* 避开卡片圆角弧，只覆盖直线段 */
   right: 10px;
   height: 1.5px;
