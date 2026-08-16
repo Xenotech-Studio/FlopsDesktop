@@ -58,6 +58,12 @@ contextBridge.exposeInMainWorld("flopsCore", {
      *  两个消费场景共用——页面弹窗挂起、DOM 浮层要浮到视口上。纯本地视图管线，不走服务器中继。 */
     viewportStill: (conversationId) =>
       ipcRenderer.invoke("browser:command", { command: "view.viewportStill", args: {}, conversationId }),
+    /** 网页显示比例（page zoom）。全局一份、跨对话共享：主进程改全局缓存 + 应用到所有活窗口 + 落盘。
+     *  纯本地视图管线，不走服务器中继（同 setBounds/setVisible）。 */
+    setZoom: (zoom, conversationId) =>
+      ipcRenderer.invoke("browser:command", { command: "view.setZoom", args: { zoom }, conversationId }),
+    getZoom: (conversationId) =>
+      ipcRenderer.invoke("browser:command", { command: "view.getZoom", args: {}, conversationId }),
     /** 用户「接管」：此后 agent 的 local_browser_* 调用返回 user has taken over，直到 resume。 */
     takeover: (conversationId) =>
       ipcRenderer.invoke("browser:command", { command: "control.takeover", args: {}, conversationId }),
@@ -136,6 +142,7 @@ contextBridge.exposeInMainWorld("flopsCore", {
   setWindowCloseBehavior: (payload) => ipcRenderer.invoke("core:settings:setWindowCloseBehavior", payload),
   getAppearance: () => ipcRenderer.invoke("core:settings:getAppearance"),
   setAppearance: (payload) => ipcRenderer.invoke("core:settings:setAppearance", payload),
+  getCobrowserZoom: () => ipcRenderer.invoke("core:settings:getCobrowserZoom"),
   getShowModelPriceInDropdown: () => ipcRenderer.invoke("core:settings:getShowModelPriceInDropdown"),
   setShowModelPriceInDropdown: (payload) => ipcRenderer.invoke("core:settings:setShowModelPriceInDropdown", payload),
   getAppIcon: () => ipcRenderer.invoke("core:settings:getAppIcon"),

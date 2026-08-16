@@ -16,6 +16,21 @@ function normalizeAppearanceMode(value) {
   return APPEARANCE_MODES.includes(v) ? v : "system";
 }
 
+// 内建浏览器（Cobrowser）网页显示比例（webContents.setZoomFactor）。全局一份：cobrowser 窗口
+// 跨对话共享同一持久化分区，每对话/每窗口存会互相冲突。缺省 1.0（100%）。
+// clamp 到 [0.25, 1.5]：0.25 是 Chromium 的 page-zoom 下限；上限给到 1.5 够放大无障碍需求。
+const COBROWSER_ZOOM_MIN = 0.25;
+const COBROWSER_ZOOM_MAX = 1.5;
+const COBROWSER_ZOOM_DEFAULT = 1.0;
+
+function normalizeCobrowserZoom(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return COBROWSER_ZOOM_DEFAULT;
+  const clamped = Math.min(COBROWSER_ZOOM_MAX, Math.max(COBROWSER_ZOOM_MIN, n));
+  // 归一到两位小数，避免浮点脏值（0.7500000001）写盘。
+  return Math.round(clamped * 100) / 100;
+}
+
 function normalizeFloatBallSizeByStyle(input) {
   if (!input || typeof input !== "object") return undefined;
   const out = {};
@@ -253,6 +268,7 @@ function readWindowCloseSetting() {
         showModelPriceInDropdown: true,
         appIcon: "tray-icon",
         appearance: "system",
+        cobrowserZoom: COBROWSER_ZOOM_DEFAULT,
         floatBallEnabled: false,
         floatBallSize: undefined,
         floatBallSizeByStyle: undefined,
@@ -267,6 +283,7 @@ function readWindowCloseSetting() {
       showModelPriceInDropdown: data.showModelPriceInDropdown !== false,
       appIcon: typeof data.appIcon === "string" && data.appIcon.trim() ? data.appIcon.trim() : "tray-icon",
       appearance: normalizeAppearanceMode(data.appearance),
+      cobrowserZoom: normalizeCobrowserZoom(data.cobrowserZoom),
       floatBallEnabled: data.floatBallEnabled === true,
       floatBallX: typeof data.floatBallX === "number" && Number.isFinite(data.floatBallX) ? data.floatBallX : undefined,
       floatBallY: typeof data.floatBallY === "number" && Number.isFinite(data.floatBallY) ? data.floatBallY : undefined,
@@ -284,6 +301,7 @@ function readWindowCloseSetting() {
       showModelPriceInDropdown: true,
       appIcon: "tray-icon",
       appearance: "system",
+      cobrowserZoom: COBROWSER_ZOOM_DEFAULT,
       floatBallEnabled: false,
       floatBallSize: undefined,
       floatBallSizeByStyle: undefined,
@@ -311,6 +329,10 @@ module.exports = {
   COMPOSER_DRAFTS_FILENAME,
   APPEARANCE_MODES,
   normalizeAppearanceMode,
+  COBROWSER_ZOOM_MIN,
+  COBROWSER_ZOOM_MAX,
+  COBROWSER_ZOOM_DEFAULT,
+  normalizeCobrowserZoom,
   getSettingsPath,
   getOpenConversationsPath,
   readOpenConversations,

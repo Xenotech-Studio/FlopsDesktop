@@ -6763,6 +6763,65 @@ html[data-theme="dark"] .composer-attach-menu {
 .browser-tab-new:hover {
   background: var(--color-bg-muted, #f3f4f6);
 }
+
+/* Cobrowser 标签页「胶囊皮肤」：视觉对齐 Cowriter/Coplanner 的悬浮胶囊
+   （.cowriter-doc-tab-segment）—— pill 圆角、未选中透明悬浮、选中白底 + composer-pill 同款晕影、
+   圆形关闭键。**只换皮、不动宽度策略**：min/max-width、flex、gap、overflow 全部沿用 .browser-tab
+   原值（内容自适应 96–220px + 横向溢出）。作用域限定 .cobrowser-bar —— 顶栏全屏浏览器
+   （BrowserPanel，同样用 .browser-tab）保持原折叠页样式不受影响。 */
+.cobrowser-bar .browser-tab {
+  /* 与选中态同宽占位，避免 1px 描边导致标题左右跳（同 .cowriter-doc-tab-segment） */
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--color-text-muted, #525252);
+  /* 与选中态统一字重，避免 500/600 切换时字宽变化抖动 */
+  font-weight: 600;
+}
+.cobrowser-bar .browser-tab:not(.is-active):hover {
+  color: var(--color-text, #262626);
+}
+.cobrowser-bar .browser-tab.is-active {
+  background: var(--color-bg, #fff);
+  color: var(--color-text-strong, #171717);
+  font-weight: 600;
+  border: 1px solid color-mix(in srgb, var(--color-border, #e5e5e5) 72%, transparent);
+  /* 与 .composer-pill / .cowriter-doc-tab-segment--active 一致：零偏移 + 较大晕影 */
+  box-shadow:
+    0 0 10px color-mix(in srgb, var(--color-text, #111111) 6%, transparent),
+    0 0 32px color-mix(in srgb, var(--color-text, #111111) 5%, transparent);
+}
+html[data-theme="dark"] .cobrowser-bar .browser-tab.is-active {
+  box-shadow:
+    0 0 20px rgba(0, 0, 0, 0.5),
+    0 0 1px rgba(0, 0, 0, 0.55);
+}
+/* 关闭键改圆形，对齐 .cowriter-doc-tab-segment-dismiss 的圆钮观感 */
+.cobrowser-bar .browser-tab-close {
+  border-radius: 50%;
+}
+.cobrowser-bar .browser-tab-close:hover {
+  background: color-mix(in srgb, var(--color-bg-muted, #f3f4f6), #000 14%);
+  color: var(--color-text, #262626);
+}
+.cobrowser-bar .browser-tab.is-active .browser-tab-close:hover {
+  background: color-mix(in srgb, var(--color-bg, #fff), #000 10%);
+}
+html[data-theme="dark"] .cobrowser-bar .browser-tab-close:hover {
+  background: color-mix(in srgb, color-mix(in srgb, var(--color-bg) 72%, var(--color-border)), #fff 12%);
+}
+/* 未选中态的「灰底胶囊轨道」：Cowriter/Coplanner 的未选中标签本身是透明的，灰色胶囊感来自
+   容器 .cowriter-doc-tabs-scroll 的浅底。而 cowriter-desktop.css:1321/1325 用
+   :not(:has(.cowriter-doc-tab-segment)) 把非文档 tab 场景（含 cobrowser）的轨道底清成透明，
+   于是 cobrowser 未选中标签成了「透明叠透明」、没有灰底，和 Cowriter 看起来不一样。
+   这里按 .cobrowser-bar 作用域把灰底轨道补回来（取值与 .cowriter-doc-tabs-scroll 完全一致），
+   选择器加到 3 个 class 以压过那条 :not(:has()) 覆盖。仅视觉、不动宽度策略。 */
+.cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scroll {
+  background: var(--color-bg-muted, #f3f4f6);
+}
+html[data-theme="dark"] .cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scroll {
+  background: color-mix(in srgb, var(--color-bg) 72%, var(--color-border));
+}
 .browser-addressbar {
   display: flex;
   align-items: center;
@@ -6861,6 +6920,10 @@ html[data-theme="dark"] .composer-attach-menu {
 }
 .cobrowser-addressbar {
   gap: 6px;
+  /* 底部留白 = 行间距：标签胶囊下沿→地址胶囊上沿的间距约 12px（6px 预留 slack + 6px 本行 padding-top），
+     而基类 .browser-addressbar 的 padding 上下都是 6px，导致「地址胶囊下沿→底部分隔线」只有 6px，偏小。
+     这里单独把 padding-bottom 提到 12px，让上下两处间距一致（仅覆盖底距，不动 padding-top/左右）。 */
+  padding-bottom: 12px;
 }
 /* 接管 / 交还按钮 */
 .cobrowser-control-btn {
@@ -6889,6 +6952,81 @@ html[data-theme="dark"] .composer-attach-menu {
   border-color: #3b82f6;
   color: #1d4ed8;
 }
+
+/* ── 地址栏行「胶囊化」：与第一行标签页共用同一套设计语言 ──────────────────────────
+   关键 token（全部取自标签胶囊 .browser-tab / .cowriter-doc-tab-segment）：
+     · 圆角 999px（全 pill）           · 高度 var(--cowriter-doc-tab-capsule-height, 28px)
+     · 灰底 = 未聚焦/默认（亮 --color-bg-muted / 暗 color-mix(bg 72%, border)）
+     · 白底 + composer-pill 晕影 = 聚焦/hover 的「悬浮」态
+     · 圆形图标钮 hover 灰圆（对齐 .browser-tab-close）
+   作用域限定 .cobrowser-addressbar —— 顶栏全屏浏览器（BrowserPanel 用裸 .browser-addressbar）不受影响。
+   仅改视觉/尺寸，导航/输入/⋮/接管的交互不动。 */
+
+/* 导航 + ⋮ 按钮：圆形胶囊钮（28×28），透明底，hover 显灰圆——与标签的圆形关闭键同款。
+   line-height:0 + svg display:block 消除内联 SVG 的基线间隙，让图标在圆钮里严格居中
+   （否则奇数图标尺寸/基线会让刷新那种圆圈图标与 hover 圆环不同心）。 */
+.cobrowser-addressbar .browser-nav-btn {
+  width: var(--cowriter-doc-tab-capsule-height, 28px);
+  height: var(--cowriter-doc-tab-capsule-height, 28px);
+  padding: 0;
+  border-radius: 999px;
+  line-height: 0;
+}
+.cobrowser-addressbar .browser-nav-btn svg {
+  display: block;
+}
+.cobrowser-addressbar .browser-nav-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-bg-muted, #f3f4f6), #000 14%);
+  color: var(--color-text, #262626);
+}
+html[data-theme="dark"] .cobrowser-addressbar .browser-nav-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, color-mix(in srgb, var(--color-bg) 72%, var(--color-border)), #fff 12%);
+}
+
+/* 地址输入：全圆角胶囊 + 28px 高 + 灰底轨道观感；聚焦转白底 + 淡边 + 晕影（对齐选中标签，
+   取代原来的蓝色聚焦描边——回到中性胶囊语言）。
+   **min-height 必须显式压掉**：全局 `input { min-height: 36px }`(app.css:56) 比 height 优先级更高，
+   不覆盖的话输入框会被撑到 36px，比同行 28px 的按钮高出一截（用户反馈的「被撑高」根因）。 */
+.cobrowser-addressbar .browser-address-input {
+  height: var(--cowriter-doc-tab-capsule-height, 28px);
+  min-height: var(--cowriter-doc-tab-capsule-height, 28px);
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: var(--color-bg-muted, #f3f4f6);
+}
+html[data-theme="dark"] .cobrowser-addressbar .browser-address-input {
+  background: color-mix(in srgb, var(--color-bg) 72%, var(--color-border));
+}
+.cobrowser-addressbar .browser-address-input:focus {
+  background: var(--color-bg, #fff);
+  border: 1px solid color-mix(in srgb, var(--color-border, #e5e5e5) 72%, transparent);
+  box-shadow:
+    0 0 10px color-mix(in srgb, var(--color-text, #111111) 6%, transparent),
+    0 0 32px color-mix(in srgb, var(--color-text, #111111) 5%, transparent);
+}
+html[data-theme="dark"] .cobrowser-addressbar .browser-address-input:focus {
+  box-shadow:
+    0 0 20px rgba(0, 0, 0, 0.5),
+    0 0 1px rgba(0, 0, 0, 0.55);
+}
+
+/* 接管/交还：本已是 pill（14px/28px），改 999px 显式对齐 + hover 加悬浮晕影；
+   amber/blue 语义描边由 --takeover/--resume 保留（这里不写 border 简写，避免盖掉语义色）。 */
+.cobrowser-addressbar .cobrowser-control-btn {
+  border-radius: 999px;
+}
+.cobrowser-addressbar .cobrowser-control-btn:hover {
+  background: var(--color-bg, #fff);
+  box-shadow:
+    0 0 10px color-mix(in srgb, var(--color-text, #111111) 6%, transparent),
+    0 0 32px color-mix(in srgb, var(--color-text, #111111) 5%, transparent);
+}
+html[data-theme="dark"] .cobrowser-addressbar .cobrowser-control-btn:hover {
+  box-shadow:
+    0 0 20px rgba(0, 0, 0, 0.5),
+    0 0 1px rgba(0, 0, 0, 0.55);
+}
+
 /* 网页视口占位（原生 WebContentsView 覆盖其上）+ 状态覆盖层 */
 .cobrowser-viewport-wrap {
   position: relative;
@@ -7180,6 +7318,67 @@ html[data-theme="dark"] .cobrowser-tab-drop-line {
 .cobrowser-tab-ctx-dropdown .webpage-header-subtab-dropdown__item:disabled {
   opacity: 0.4;
   cursor: default;
+}
+
+/* 地址栏「⋮」下拉：复用下拉外壳，补 z-index（同 .cobrowser-tab-ctx-dropdown 的理由——portal
+   到 body 但在根层叠上下文里要压过定格图(29)/弹窗(30)）与内边距。 */
+.cobrowser-more-dropdown {
+  z-index: 9999;
+  min-width: 172px;
+  padding: 6px;
+}
+.cobrowser-more-zoom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 6px;
+}
+.cobrowser-more-zoom__label {
+  font-size: 13px;
+  color: var(--color-text-body, #262626);
+  white-space: nowrap;
+}
+.cobrowser-more-zoom__ctrl {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.cobrowser-more-zoom__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: none;
+  background: transparent;
+  color: var(--color-text-body, #262626);
+  /* 圆形，与地址栏/标签的圆形图标钮同款胶囊语言 */
+  border-radius: 999px;
+  cursor: pointer;
+}
+.cobrowser-more-zoom__btn:hover:not(:disabled) {
+  background: var(--color-bg-muted, #f3f4f6);
+}
+.cobrowser-more-zoom__btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.cobrowser-more-zoom__val {
+  min-width: 46px;
+  height: 26px;
+  padding: 0 4px;
+  border: none;
+  background: transparent;
+  color: var(--color-text-body, #262626);
+  border-radius: 999px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  cursor: pointer;
+}
+.cobrowser-more-zoom__val:hover {
+  background: var(--color-bg-muted, #f3f4f6);
 }
 
 /* 连接中：中继首帧到达前盖住空画布。转圈是这里唯一的"还在进行中"信号，

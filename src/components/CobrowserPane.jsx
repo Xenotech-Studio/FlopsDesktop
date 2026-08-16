@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, Maximize2, Hand, Play, Monitor, MonitorOff, AtSign } from "lucide-react";
+import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, Maximize2, Hand, Play, Monitor, MonitorOff, AtSign, MoreVertical, Minus } from "lucide-react";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import { cocoderListDevices } from "../lib/cocoderFs.js";
 import { truncateMentionTitle } from "../utils/chatRefs.js";
@@ -10,6 +10,23 @@ import { useNativeViewportPresence } from "../lib/nativeViewportVisibility.js";
 import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget } from "../lib/cobrowserRouting.js";
 
 const HOME_URL = "https://www.bing.com";
+/** 显示比例档位（page zoom）。<1 = 缩小 → 网页按更宽视口重排、窄面板里看到更多内容。
+ *  与主进程 settings.normalizeCobrowserZoom 的 [0.25,1.5] clamp 相容。 */
+const ZOOM_LADDER = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25];
+const ZOOM_DEFAULT = 1.0;
+/** 找到 ladder 里最接近 z 的下标（用于 −/+ 步进定位起点）。 */
+function nearestZoomIndex(z) {
+  let best = 0;
+  let bestD = Infinity;
+  for (let i = 0; i < ZOOM_LADDER.length; i += 1) {
+    const d = Math.abs(ZOOM_LADDER[i] - z);
+    if (d < bestD) {
+      bestD = d;
+      best = i;
+    }
+  }
+  return best;
+}
 /** 标签拖拽的自定义 MIME：只认本组件发起的拖拽，页面级的文件拖入不受影响。 */
 const TAB_DRAG_MIME = "application/x-flops-cobrowser-tab";
 const GLOBAL_GROUP = "__global__";
@@ -604,6 +621,100 @@ export default function CobrowserPane({
       document.removeEventListener("keydown", onKey);
     };
   }, [tabMenu]);
+
+  // ── 地址栏「⋮」菜单：目前只含显示比例（page zoom）。全局设置（跨对话共享）。 ─────────
+  const [zoom, setZoomState] = useState(ZOOM_DEFAULT);
+  const [moreMenu, setMoreMenu] = useState(null); // { placement: { top, right } } | null
+  const moreMenuRef = useRef(null);
+  const moreBtnRef = useRef(null);
+  useEscClaim(!!moreMenu);
+  // 菜单从地址栏往下弹，压在网页视口上；不认领遮挡就会被原生 WebContentsView 整个吃掉。
+  useBrowserOcclusionClaim(!!moreMenu);
+  useEffect(() => setMoreMenu(null), [conversationId]);
+
+  // 初始比例：从主进程全局设置读一次（菜单显示当前档位）。
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      try {
+        const res = await api?.getCobrowserZoom?.();
+        const z = Number(res && res.zoom);
+        if (alive && Number.isFinite(z) && z > 0) setZoomState(z);
+      } catch (_e) {}
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [api]);
+
+  // 菜单开着时：位置跟随（相对「⋮」按钮右对齐下弹）+ 外部点击/Esc 关闭。
+  useLayoutEffect(() => {
+    if (!moreMenu) return undefined;
+    const sync = () => {
+      const el = moreBtnRef.current;
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      setMoreMenu((prev) =>
+        prev ? { ...prev, placement: { top: r.bottom + 4, right: window.innerWidth - r.right } } : null,
+      );
+    };
+    sync();
+    window.addEventListener("resize", sync);
+    window.addEventListener("scroll", sync, true);
+    return () => {
+      window.removeEventListener("resize", sync);
+      window.removeEventListener("scroll", sync, true);
+    };
+  }, [moreMenu?.opened]);
+
+  useEffect(() => {
+    if (!moreMenu) return undefined;
+    const close = () => setMoreMenu(null);
+    const onPointerDown = (ev) => {
+      if (moreMenuRef.current?.contains(ev.target)) return;
+      if (moreBtnRef.current?.contains(ev.target)) return;
+      close();
+    };
+    const onKey = (ev) => {
+      if (ev.key === "Escape") close();
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [moreMenu]);
+
+  /** 应用新比例：本地乐观更新 UI + 发本地视图命令（主进程改全局缓存/落盘/应用到所有活窗口）。
+   *  菜单开着时原生视图正让位（面板显示定格图），主进程会回一张缩放后的实时定格图 —— 命中就
+   *  立刻替换背景，用户不必关掉菜单即可看到缩放效果。 */
+  const applyZoom = useCallback(
+    (next) => {
+      const z = Math.min(1.5, Math.max(0.25, Math.round(Number(next) * 100) / 100));
+      if (!Number.isFinite(z) || z <= 0) return;
+      setZoomState(z);
+      void (async () => {
+        try {
+          const res = await browser?.setZoom?.(z, conversationId);
+          const still = cmdPayload(res)?.still;
+          // 只在仍处于让位态（显示定格图）时更新，避免覆盖掉正常的实时画面/落定成旧图。
+          if (still && stillReason) setViewportStill(still);
+        } catch (_e) {}
+      })();
+    },
+    [browser, conversationId, stillReason],
+  );
+  const stepZoom = useCallback(
+    (dir) => {
+      const idx = nearestZoomIndex(zoom);
+      const nextIdx = Math.min(ZOOM_LADDER.length - 1, Math.max(0, idx + dir));
+      applyZoom(ZOOM_LADDER[nextIdx]);
+    },
+    [zoom, applyZoom],
+  );
+  const zoomAtMin = zoom <= ZOOM_LADDER[0] + 1e-6;
+  const zoomAtMax = zoom >= ZOOM_LADDER[ZOOM_LADDER.length - 1] - 1e-6;
 
   const allTabs = useMemo(() => {
     const liveByGlobalId = new Map(tabs.map((t) => [`${targetDeviceId}:${t.id}`, t]));
@@ -1587,7 +1698,7 @@ export default function CobrowserPane({
           title="刷新"
           aria-label="刷新"
         >
-          <RotateCw size={15} />
+          <RotateCw size={16} />
         </button>
         <form
           className="browser-address-form"
@@ -1620,6 +1731,18 @@ export default function CobrowserPane({
             <span>接管</span>
           </button>
         )}
+        <button
+          ref={moreBtnRef}
+          type="button"
+          className="browser-nav-btn cobrowser-more-btn"
+          aria-label="更多"
+          aria-haspopup="menu"
+          aria-expanded={!!moreMenu}
+          title="更多"
+          onClick={() => setMoreMenu((prev) => (prev ? null : { opened: Date.now(), placement: null }))}
+        >
+          <MoreVertical size={16} />
+        </button>
       </div>
 
       {/* 视口：同机 = 原生 WebContentsView 覆盖锚点；跨机 = server 中继帧渲染到 canvas + 输入回传 */}
@@ -1879,6 +2002,55 @@ export default function CobrowserPane({
               >
                 <Plus size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 新建标签页
               </button>
+            </div>,
+            document.body,
+          )
+        : null}
+
+      {/* 地址栏「⋮」菜单：portal 到 body（同 tab 右键菜单，就地渲染会被浮动栏 overflow 裁掉）。
+          目前只含「显示比例」步进器；比例是全局设置（跨对话共享）。 */}
+      {moreMenu && moreMenu.placement
+        ? createPortal(
+            <div
+              ref={moreMenuRef}
+              className="webpage-header-subtab-dropdown cobrowser-more-dropdown"
+              style={{ position: "fixed", top: moreMenu.placement.top, right: moreMenu.placement.right }}
+              role="menu"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="cobrowser-more-zoom" role="group" aria-label="显示比例">
+                <span className="cobrowser-more-zoom__label">显示比例</span>
+                <div className="cobrowser-more-zoom__ctrl">
+                  <button
+                    type="button"
+                    className="cobrowser-more-zoom__btn"
+                    aria-label="缩小"
+                    title="缩小（网页排版更宽、看到更多）"
+                    disabled={zoomAtMin}
+                    onClick={() => stepZoom(-1)}
+                  >
+                    <Minus size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    className="cobrowser-more-zoom__val"
+                    title="点击重置为 100%"
+                    onClick={() => applyZoom(ZOOM_DEFAULT)}
+                  >
+                    {Math.round(zoom * 100)}%
+                  </button>
+                  <button
+                    type="button"
+                    className="cobrowser-more-zoom__btn"
+                    aria-label="放大"
+                    title="放大"
+                    disabled={zoomAtMax}
+                    onClick={() => stepZoom(1)}
+                  >
+                    <Plus size={14} />
+                  </button>
+                </div>
+              </div>
             </div>,
             document.body,
           )

@@ -22,6 +22,7 @@
 const http = require("http");
 const crypto = require("crypto");
 const { WebContentsView, protocol, session } = require("electron");
+const settings = require("./settings");
 
 // ── 页面对话框统一通道（方案 Z 最小版）──────────────────────────────────────
 /** 覆盖层用来「同步问主进程」的自定义协议。
@@ -50,6 +51,30 @@ try {
 let deps = { getMainWindow: () => null, app: null };
 let bridgeServer = null;
 let bridgeInfo = null; // { url, token }
+
+// 内建浏览器网页显示比例（page zoom）。全局一份（见 settings.normalizeCobrowserZoom 注释）。
+// f<1 = 缩小：CSS 布局视口变宽、页面重排、窄面板里看到更多内容。configure() 时从设置回灌。
+// Electron 的 zoom 按 origin 存，跨 origin 导航会回默认，所以必须在建窗 + 每次导航后反复应用。
+let cobrowserZoom = settings.COBROWSER_ZOOM_DEFAULT;
+
+/** 把当前全局缩放应用到某个窗口的 webContents。纯 webContents API，不需 debugger。 */
+function applyZoom(win) {
+  try {
+    if (win && win.view && win.view.webContents) {
+      win.view.webContents.setZoomFactor(cobrowserZoom);
+    }
+  } catch (_e) {}
+}
+
+/** 改全局缩放：归一 → 落盘 → 回灌缓存 → 应用到所有活窗口（含离屏/被动窗口）。 */
+function setCobrowserZoomAll(value) {
+  cobrowserZoom = settings.normalizeCobrowserZoom(value);
+  try {
+    settings.writeWindowCloseSetting({ cobrowserZoom });
+  } catch (_e) {}
+  for (const [, win] of windows) applyZoom(win);
+  return cobrowserZoom;
+}
 
 const BROWSER_PARTITION = "persist:flopsbrowser";
 const HOME_URL = "about:blank";
@@ -298,6 +323,10 @@ function configure(options) {
   // 协议处理器要在**任何页面加载之前**就位。configure 由 main.js 在 whenReady 里第一时间调用，
   // 早于 startBridgeServer 与任何 createWindow，正合适。
   ensureDialogProtocol();
+  // 回灌持久化的全局缩放，供随后建的窗口首帧就用（applyZoom 在建窗/导航时读它）。
+  try {
+    cobrowserZoom = settings.normalizeCobrowserZoom(settings.readWindowCloseSetting().cobrowserZoom);
+  } catch (_e) {}
 }
 
 // ── 工具函数 ─────────────────────────────────────────────────────────────────
@@ -977,6 +1006,9 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
       win.url = wc.getURL() || "";
       win.title = wc.getTitle() || "";
     } catch (_e) {}
+    // 每次导航都重设 zoom：Electron 的 zoom 按 origin 存，跨 origin 会回默认（100%），
+    // 不在这里反复应用的话，用户设了 75%、点个外链跳到别的站又变回 100%。
+    applyZoom(win);
     broadcastWindowConvs(id);
     markWindowDirty(id); // 防抖合并后上报（一次导航会连打多个事件）
   };
@@ -996,6 +1028,9 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
     throw e;
   }
 
+  // 首帧就带上全局缩放（about:blank 起就生效；后续导航由 onNav 反复重设）。
+  applyZoom(win);
+
   const target = url && String(url).trim() ? String(url).trim() : HOME_URL;
   // **必须在 loadURL 之前把覆盖注册好**：addScriptToEvaluateOnNewDocument 只对**注册之后创建的
   // 文档**生效（实测：注册晚于加载开始时，那个文档不受保护，页面照样弹原生框）。
@@ -1008,6 +1043,9 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
         await ensureDebuggerReady(win);
         await cdpBounded(win, "Page.addScriptToEvaluateOnNewDocument", { source: DIALOG_OVERRIDE_JS(win._dialogNonce) }, 2000);
         win._dialogOverrideInstalled = true;
+        // 默认 color-scheme 兜底：未声明 color-scheme 的网页，其默认滚动条/表单控件跟随外壳亮暗
+        //（prefers-color-scheme 已由 nativeTheme.themeSource 跟随外壳）。不覆盖页面自己的声明。见 COLOR_SCHEME_DEFAULT_JS。
+        await cdpBounded(win, "Page.addScriptToEvaluateOnNewDocument", { source: COLOR_SCHEME_DEFAULT_JS }, 2000);
       }
     } catch (_e) {
       // 注入失败不阻断建窗：CDP 兜底层仍能读到对话框消息（只是原生 sheet 会残留）
@@ -1266,6 +1304,44 @@ function normalizeUrl(input) {
 }
 
 // ── webContents.debugger（进程内 CDP）──────────────────────────────────────────
+/** 默认 color-scheme 兜底脚本（经 Page.addScriptToEvaluateOnNewDocument，document-start 注入）。
+ *
+ *  背景：nativeTheme.themeSource 已让内页的 prefers-color-scheme 跟随外壳亮暗，但 Chromium 的**默认
+ *  滚动条 / 表单控件 / 默认画布底色**看的是根元素的 used `color-scheme`，不是 prefers-color-scheme。
+ *  页面若没声明 color-scheme（CSS `:root{color-scheme}` 或 `<meta name=color-scheme>` 都算），used 值
+ *  是 `normal` → Chromium 一律按浅色画 UA 控件 → 暗色模式下滚动条仍是浅色。
+ *
+ *  兜底做法：页面**完全没声明**时，补一个 `<meta name="color-scheme" content="light dark">`。
+ *  'light dark' = 由 prefers-color-scheme 决定（已跟随外壳），于是默认滚动条/表单控件跟着外壳亮暗走。
+ *
+ *  **绝不覆盖网页自己的声明**（用户明确要求）：
+ *   - DOMContentLoaded 时先查 getComputedStyle(:root).colorScheme，非 'normal' 说明页面已声明 → 直接放手；
+ *   - 用 meta 而非注入 CSS：页面自己的 CSS `color-scheme` 永远压过 meta，即便外链样式表晚于我们的检查
+ *     才生效、站点声明依旧胜出，我们只填「页面啥都没声明」这一种情况。 */
+const COLOR_SCHEME_DEFAULT_JS = `(function () {
+  if (window.__flopsColorSchemeInstalled) return;   // 幂等：导航重放 / 重复注入都安全
+  window.__flopsColorSchemeInstalled = true;
+  function ensureDefaultColorScheme() {
+    try {
+      var de = document.documentElement;
+      if (!de) return;
+      var used = "";
+      try { used = (getComputedStyle(de).colorScheme || "").trim().toLowerCase(); } catch (e) {}
+      if (used && used !== "normal") return;                       // 页面已声明 → 尊重，不动
+      if (document.querySelector('meta[name="color-scheme"]')) return; // 已有（含站点自己的）meta → 不重复
+      var m = document.createElement("meta");
+      m.setAttribute("name", "color-scheme");
+      m.setAttribute("content", "light dark");
+      (document.head || de).appendChild(m);
+    } catch (e) {}
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", ensureDefaultColorScheme, { once: true });
+  } else {
+    ensureDefaultColorScheme();
+  }
+})();`;
+
 /** 注入到**页面主世界**的对话框覆盖脚本（经 Page.addScriptToEvaluateOnNewDocument，早于页面脚本）。
  *
  *  **为什么非覆盖不可**：Electron 的 alert/confirm 在 macOS 上是挂在窗口上的原生 sheet。CDP 的
@@ -1376,6 +1452,25 @@ async function captureViewportStill(win) {
   } catch (_e) {
     return null; // 抓不到就退回空背景 —— 比让弹窗迟迟不出现要好
   }
+}
+
+/** 抓一张**反映当前实时状态**的定格图（用 CDP 截图，会强制离屏渲染当前 DOM/布局）。
+ *
+ *  与 captureViewportStill（capturePage 取合成器已有帧）的区别：调缩放时原生视图正 setVisible(false)
+ *  让位，capturePage 拿到的往往是旧帧；CDP Page.captureScreenshot 对隐藏视图照样离屏渲染（frame.grab
+ *  同理），能抓到缩放后的新画面。**仅限页面未冻结的场景**（overlay/缩放）——弹窗冻结时 CDP 会永久
+ *  挂起（见 captureViewportStill 注释），那条路仍走 capturePage。 */
+async function captureViewportStillFresh(win) {
+  try {
+    if (ensureDebugger(win)) {
+      const res = await Promise.race([
+        cdp(win, "Page.captureScreenshot", { format: "jpeg", quality: 72, captureBeyondViewport: false }),
+        waitMs(1000).then(() => null),
+      ]);
+      if (res && res.data) return "data:image/jpeg;base64," + res.data;
+    }
+  } catch (_e) {}
+  return captureViewportStill(win); // 兜底：debugger 不可用 / CDP 失败
 }
 
 function dialogJson(obj) {
@@ -2284,6 +2379,24 @@ async function runCommand(command, a, gkey, ctx) {
       applyBounds();
       return { ok: true };
     }
+    // 全局网页显示比例（page zoom）。全机一份、跨对话共享，故忽略 conv：直接改全局 + 应用到
+    // 所有活窗口 + 落盘。归本地视图管线（和 setBounds/setVisible 同列），不走服务器中继。
+    case "view.setZoom": {
+      const zoom = setCobrowserZoomAll(a.zoom);
+      // 主动回一张缩放后的定格图：调缩放时菜单开着，原生视图正让位（面板显示的是 still），
+      // 不重抓的话用户要等关掉菜单才看到变化。抓的是**本会话当前活动窗口**缩放后的实时帧。
+      let still = null;
+      const dw = activeWindowOf(gkey);
+      if (dw) {
+        // 等渲染器把 zoom 应用 + 重排完再抓，否则抓到的还是旧帧（setZoomFactor 到渲染器生效是异步的）。
+        await waitMs(140);
+        still = await captureViewportStillFresh(dw);
+      }
+      return { ok: true, zoom, still };
+    }
+    case "view.getZoom": {
+      return { ok: true, zoom: cobrowserZoom };
+    }
     case "view.setVisible": {
       // owner 缺省归到 "default"，老调用方（不传 owner）行为不变。
       const owner = String(a.owner || "default");
@@ -2843,6 +2956,8 @@ async function execCommand(command, args, ctx) {
   const isControlOrMeta =
     command === "view.setBounds" ||
     command === "view.setVisible" ||
+    command === "view.setZoom" ||
+    command === "view.getZoom" ||
     command === "view.viewportStill" ||
     command === "control.takeover" ||
     command === "control.resume" ||

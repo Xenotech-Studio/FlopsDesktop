@@ -133,6 +133,12 @@ function registerIpcHandlers(opts) {
     } catch (_e) {}
     return { appearance: next };
   });
+  // Cobrowser 网页显示比例（全局）。只读：写入 + 应用到各视图走 browserView 的 view.setZoom 命令
+  //（那条路同时改全局缓存、落盘、应用到所有活窗口），这里只给渲染层拿初始值渲染菜单。
+  ipcMain.handle("core:settings:getCobrowserZoom", () => {
+    const s = settings.readWindowCloseSetting();
+    return { zoom: settings.normalizeCobrowserZoom(s.cobrowserZoom) };
+  });
   ipcMain.handle("core:settings:getShowModelPriceInDropdown", () => {
     const s = settings.readWindowCloseSetting();
     return { showModelPriceInDropdown: s.showModelPriceInDropdown !== false };
