@@ -50,8 +50,10 @@ contextBridge.exposeInMainWorld("flopsCore", {
     /** rect 可带 radius：原生视图的圆角（cobrowser 分栏把网页做成内缩卡片，全屏浏览器传 0）。 */
     setBounds: (rect, conversationId) =>
       ipcRenderer.invoke("browser:command", { command: "view.setBounds", args: rect, conversationId }),
-    setVisible: (visible, conversationId) =>
-      ipcRenderer.invoke("browser:command", { command: "view.setVisible", args: { visible }, conversationId }),
+    /** owner：哪个 UI 消费者在要求可见（"pane" = cobrowser 左栏，"panel" = 顶栏全屏浏览器）。
+     *  主进程按 owner 集合取并集 —— 同一会话组被两处同时消费时，一边撤销不会把另一边关掉。 */
+    setVisible: (visible, conversationId, owner) =>
+      ipcRenderer.invoke("browser:command", { command: "view.setVisible", args: { visible, owner }, conversationId }),
     /** 视口定格图：原生视图挪开前先抓一张顶住背景，视觉上网页「还在」。
      *  两个消费场景共用——页面弹窗挂起、DOM 浮层要浮到视口上。纯本地视图管线，不走服务器中继。 */
     viewportStill: (conversationId) =>

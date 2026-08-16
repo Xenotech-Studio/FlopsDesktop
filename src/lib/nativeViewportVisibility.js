@@ -1,0 +1,266 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+
+/**
+ * 原生视口（内建浏览器的 WebContentsView）该不该上屏 —— **观察，而不是枚举**。
+ *
+ * 原生 WebContentsView 永远合成在窗口 DOM 之上（实测：主窗口 contentView.children 里只有子 view，
+ * BrowserWindow 自己的 webContents 不在其中，没有任何 index 能把子 view 塞到 DOM 底下）。由此派生
+ * 两类问题，过去都是靠**逐个场景加判断**来治，于是永远漏：
+ *
+ *   ① 页面切走了视图还留着 —— ChatTab 是 `display:none` 隐藏而**非卸载**，`isActive` 仍为真，
+ *      于是切到设置页时浏览器还浮在上面。同类的还有全屏浏览器 tab、项目工作区、docs 覆盖层、
+ *      面板收起……每加一个顶层界面就要补一条判断。
+ *   ② DOM 浮层被视图挡住 —— 靠每个浮层自己「认领遮挡」，而全仓浮层挂载方式根本不统一
+ *      （有的 portal 到 body，有的就地渲染），没有单一挂载点可以统一监听。
+ *
+ * 这里换一个问法：不问「现在是哪个页面 / 哪个浮层」，而是问 DOM 两个几何问题 ——
+ *   **锚点此刻真的画在屏幕上吗？** / **锚点上面压着别的东西吗？**
+ * 这两个判据对「将来新增的页面/浮层」自动成立，不需要任何登记。
+ *
+ * ── 判据一：锚点真实可见性（实测 /tmp/dp27）─────────────────────────────
+ *                        ResizeObserver   IntersectionObserver   checkVisibility()
+ *   祖先 display:none          0×0 ✅            false ✅              false ✅
+ *   祖先 visibility:hidden     不触发 ❌          不触发 ❌              false ✅
+ * 所以**判据**用 checkVisibility()（两种都抓得到），**触发**用 RO + IO（几何一变就醒）。
+ *
+ * ── 判据二：几何遮挡 ────────────────────────────────────────────────
+ * document.elementsFromPoint 在锚点矩形上采样，看最顶层是不是锚点自己。它不关心浮层是谁、
+ * 挂在哪、是不是 portal —— 这正是「不穷举」的关键。实测：全屏浮层五点全中，局部浮层角点中。
+ *
+ * **已知盲区**：elementsFromPoint 跳过 `pointer-events:none` 的元素，纯装饰浮层探测不到。
+ * 这类留给 browserOcclusionRegistry 的显式认领（已降级为逃生舱）。反过来这也是好事 ——
+ * 我们自己的定格图正是 pointer-events:none，不会把自己判成遮挡、进而自激振荡。
+ *
+ * ── 触发策略（实测 /tmp/dp28）───────────────────────────────────────
+ *   聊天流式输出 40 条×50 token 期间：body childList **不带 subtree → 0 次**，带 subtree → 2160 次。
+ *   portal 浮层挂到 body：不带 subtree 也能抓到（1 次）。
+ * 所以 MutationObserver 只观察 body 的直接子节点。就地渲染的浮层（加号菜单、删除确认框这类
+ * 不走 portal 的）由输入事件后的下一帧兜住 —— 浮层几乎总是由点击/按键打开的。
+ * 5 点探测实测 36～55μs，按事件驱动的频率完全可以忽略。
+ */
+
+/** 采样点用**像素内缩**而不是百分比：角上的菜单尺寸是固定的，而面板宽度会变 —— 用百分比的话，
+ *  面板一宽，25% 处就跑到菜单外面去了，那个菜单就再也检测不到。 */
+const EDGE_INSET_PX = 16;
+
+/** 不可见是**默认值**（fail-safe）。以前是「默认显示、发现问题才藏」，失败时浏览器浮在设置页上
+ *  —— 破坏性且莫名其妙。现在反过来：探测链路任何一环出问题，结果都是「浏览器没出来」，
+ *  同样是 bug，但无害且一眼看得见。 */
+const HIDDEN = { onScreen: false, occluded: false, rectKey: "" };
+
+/** 遮挡持续这么久还没解除就告警一次：万一有个常驻元素压在采样点上，会表现为「浏览器永远不出现」。
+ *  这种静默卡死最难查，所以宁可在控制台留一条线索。 */
+const STUCK_WARN_MS = 3000;
+
+function isVisibleEl(el) {
+  if (typeof el.checkVisibility === "function") {
+    // display:none / visibility:hidden / content-visibility / opacity:0 一次全覆盖
+    return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+  }
+  return !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+}
+
+/** 纯函数，便于单测：给定锚点元素，算出它此刻该不该让原生视图上屏。 */
+export function probeAnchor(el) {
+  if (!el || !el.isConnected || !isVisibleEl(el)) return HIDDEN;
+
+  const r = el.getBoundingClientRect();
+  if (!(r.width > 1 && r.height > 1)) return HIDDEN;
+
+  const vw = window.innerWidth || 0;
+  const vh = window.innerHeight || 0;
+  // 整个滚出视口 / 窗口小到容不下：同样按不可见处理
+  if (r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh) return HIDDEN;
+
+  const inset = Math.min(EDGE_INSET_PX, Math.floor(Math.min(r.width, r.height) / 3));
+  const pts = [
+    [r.left + r.width / 2, r.top + r.height / 2],
+    [r.left + inset, r.top + inset],
+    [r.right - inset, r.top + inset],
+    [r.left + inset, r.bottom - inset],
+    [r.right - inset, r.bottom - inset],
+  ];
+
+  let blocker = null;
+  for (const [px, py] of pts) {
+    const x = Math.min(vw - 1, Math.max(0, px));
+    const y = Math.min(vh - 1, Math.max(0, py));
+    const top = document.elementsFromPoint(x, y)[0];
+    // **空数组要显式处理**：点落在视口外时 elementsFromPoint 返回 []，top 是 undefined。
+    // 实测踩过这个坑（探针把它当成了「被遮挡」）。这里按不可见处理，语义才对。
+    if (!top) return HIDDEN;
+    if (top !== el && !el.contains(top)) {
+      blocker = top;
+      break;
+    }
+  }
+  // rectKey 让调用方能发现「几何变了」—— 尤其是**纯平移**（见 observeMove 的注释）。
+  const rectKey = `${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.width)},${Math.round(r.height)}`;
+  return blocker
+    ? { onScreen: true, occluded: true, rectKey, blocker }
+    : { onScreen: true, occluded: false, rectKey };
+}
+
+/**
+ * 观察元素的**位置**变化（含纯平移）—— 浏览器没有 PositionObserver，这是 Floating UI 用的
+ * rootMargin 取景法：用元素当前矩形反算一组负 rootMargin，让交集比例恰好为 1；元素一旦移动，
+ * 比例就偏离 1 → 回调 → 重新取景。无轮询、无常驻开销。
+ *
+ * **为什么非要它不可**：全部对话侧边栏是 push-overflow 式抽屉 —— `.chat-tab-main` 恒 `flex:0 0 100%`，
+ * 展开时整列被右推 296px 而**列宽不变**（app.css 的注释原话：「push 只平移不改列宽，chat 区零
+ * reflow（ResizeObserver 不触发）」）。于是锚点平移了 296px，而 RO 看尺寸、IO 看与视口的交集，
+ * 两者都不响，原生视图就停在原地不跟着让开。实测（/tmp/dp30）一次 260ms 抽屉动画：
+ *   RO 触发 0 次 / IO 触发 1 次 / **移动观察器 20 次**，left 轨迹 29→316 平滑收敛到终点。
+ * 20 次≈每帧一次，所以视图是跟着动画走的，不是最后跳一下。
+ */
+function observeMove(element, onMove) {
+  let io = null;
+  let timeoutId = 0;
+  const root = document.documentElement;
+  const cleanup = () => {
+    clearTimeout(timeoutId);
+    if (io) io.disconnect();
+    io = null;
+  };
+  function refresh(skip, threshold) {
+    cleanup();
+    const { left, top, width, height } = element.getBoundingClientRect();
+    if (!skip) onMove();
+    if (!width || !height) {
+      // 元素此刻没有尺寸（祖先 display:none 等）：没法取景，过一会儿自查一次，
+      // 否则观察器就此长眠 —— 元素恢复尺寸后再也不会通知。
+      timeoutId = setTimeout(() => refresh(true, 1), 500);
+      return;
+    }
+    const rootMargin =
+      `${-Math.floor(top)}px ${-Math.floor(root.clientWidth - (left + width))}px ` +
+      `${-Math.floor(root.clientHeight - (top + height))}px ${-Math.floor(left)}px`;
+    const th = Math.max(0, Math.min(1, threshold)) || 1;
+    let isFirst = true;
+    const cb = (entries) => {
+      const ratio = entries[0].intersectionRatio;
+      if (ratio !== th) {
+        if (!isFirst) return refresh(false, 1);
+        // 首帧就不等于目标比例：元素处在视口边缘，按实测比例重新取景后再观察
+        if (ratio === 0) timeoutId = setTimeout(() => refresh(false, 1e-7), 100);
+        else refresh(false, ratio);
+      }
+      isFirst = false;
+    };
+    try {
+      io = new IntersectionObserver(cb, { rootMargin, threshold: th });
+      io.observe(element);
+    } catch (_e) {
+      io = null; // rootMargin 非法（元素在视口外很远）等情况：静默降级，靠其它触发源
+    }
+  }
+  refresh(true, 1);
+  return cleanup;
+}
+
+/**
+ * 订阅锚点的「该不该上屏 / 有没有被盖住 / 几何变没变」。
+ *
+ * @param anchorRef 视口占位元素的 ref（原生视图就贴在它的矩形上）
+ * @param active    false 时停掉所有观察并直接报不可见（对话切走、跨机中继等场景没必要探测）
+ * @returns {{ onScreen: boolean, occluded: boolean, rectKey: string }}
+ *          rectKey 是锚点矩形的指纹，变了就说明该重新贴合原生视图（含纯平移）。
+ */
+export function useNativeViewportPresence(anchorRef, { active = true } = {}) {
+  const [presence, setPresence] = useState(HIDDEN);
+  const rafRef = useRef(0);
+  const occludedRef = useRef(false);
+  const stuckSinceRef = useRef(0);
+  const warnedRef = useRef(false);
+
+  const schedule = useCallback(() => {
+    if (rafRef.current) return; // 同一帧内多个信号合并成一次探测
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = 0;
+      const next = probeAnchor(anchorRef.current);
+      occludedRef.current = next.occluded;
+
+      // 遮挡卡死告警：只在「持续被挡」时计时，正常开合菜单不会触发
+      if (next.occluded) {
+        if (!stuckSinceRef.current) stuckSinceRef.current = Date.now();
+        else if (!warnedRef.current && Date.now() - stuckSinceRef.current > STUCK_WARN_MS) {
+          warnedRef.current = true;
+          try {
+            console.warn(
+              "[cobrowser] 视口被持续遮挡超过 3s，浏览器画面不会出现。压在上面的元素：",
+              next.blocker,
+            );
+          } catch (_e) {}
+        }
+      } else {
+        stuckSinceRef.current = 0;
+        warnedRef.current = false;
+      }
+
+      setPresence((prev) =>
+        prev.onScreen === next.onScreen && prev.occluded === next.occluded && prev.rectKey === next.rectKey
+          ? prev
+          : next,
+      );
+    });
+  }, [anchorRef]);
+
+  useEffect(() => {
+    if (!active) {
+      setPresence(HIDDEN);
+      return undefined;
+    }
+    const el = anchorRef.current;
+    if (!el) {
+      setPresence(HIDDEN);
+      return undefined;
+    }
+
+    schedule(); // 挂载时先测一次：默认值是「不可见」，不测就永远不上屏
+
+    const ro = new ResizeObserver(schedule);
+    ro.observe(el);
+    // display:none 时 IO 会报 isIntersecting:false（实测），与 RO 互为补充
+    const io = new IntersectionObserver(schedule, { threshold: [0, 0.01, 1] });
+    io.observe(el);
+    // **只观察 body 的直接子节点**：portal 浮层都挂在这里；带 subtree 会被聊天流式输出打爆
+    // （实测 2160 次 vs 0 次）
+    const mo = new MutationObserver(schedule);
+    mo.observe(document.body, { childList: true });
+    // 纯平移只有它能发现（侧边栏 push 布局：位置变、尺寸不变，RO/IO 都不响）
+    const stopMove = observeMove(el, schedule);
+
+    const onWin = () => schedule();
+    window.addEventListener("resize", onWin);
+    window.addEventListener("scroll", onWin, true);
+    // 就地渲染（不走 portal）的浮层：加号菜单、删除确认框这类 body MutationObserver 看不到，
+    // 但它们几乎总是由点击/按键打开的，所以在输入之后补一次探测。
+    const onInput = () => schedule();
+    document.addEventListener("pointerdown", onInput, true);
+    document.addEventListener("keydown", onInput, true);
+    document.addEventListener("focusin", onInput, true);
+
+    // 兜底轮询**只在被遮挡时跑**：浮层可能自己定时关掉（toast），那种情况没有任何事件通知我们。
+    // 未被遮挡时不轮询，所以常态零开销。
+    const tick = setInterval(() => {
+      if (occludedRef.current) schedule();
+    }, 400);
+
+    return () => {
+      ro.disconnect();
+      io.disconnect();
+      mo.disconnect();
+      stopMove();
+      clearInterval(tick);
+      window.removeEventListener("resize", onWin);
+      window.removeEventListener("scroll", onWin, true);
+      document.removeEventListener("pointerdown", onInput, true);
+      document.removeEventListener("keydown", onInput, true);
+      document.removeEventListener("focusin", onInput, true);
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+      rafRef.current = 0;
+    };
+  }, [active, anchorRef, schedule]);
+
+  return presence;
+}

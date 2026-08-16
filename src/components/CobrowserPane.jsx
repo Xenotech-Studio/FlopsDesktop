@@ -5,6 +5,7 @@ import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import { cocoderListDevices } from "../lib/cocoderFs.js";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { useBrowserOcclusionClaim, useIsBrowserOccluded } from "../lib/browserOcclusionRegistry.js";
+import { useNativeViewportPresence } from "../lib/nativeViewportVisibility.js";
 import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget } from "../lib/cobrowserRouting.js";
 
 const HOME_URL = "https://www.bing.com";
@@ -340,8 +341,15 @@ export default function CobrowserPane({
    *    ② 浮层遮挡认领 —— 下拉/右键菜单要浮上来（见 lib/browserOcclusionRegistry.js）。
    *  合并成一个 stillReason 是刻意的：两套各自抓图、各自控显隐的话，菜单在弹窗期间打开就会
    *  互相覆盖对方的图、并对 setVisible 打架。弹窗优先——它那张图是页面冻住那一刻抓的，更准。 */
-  const occludedByOverlay = useIsBrowserOccluded();
-  const stillReason = pendingDialog ? `dialog:${dialogKey}` : occludedByOverlay ? "overlay" : "";
+  /** 视口此刻**真的**在屏幕上吗 / 上面压着东西吗 —— 观察 DOM 得出，不枚举页面和浮层。
+   *  见 lib/nativeViewportVisibility.js：判据是锚点的 checkVisibility + elementsFromPoint 采样。
+   *  跨机时不必探测（那边是 DOM 画布，浮层本来就盖得住）。 */
+  const presence = useNativeViewportPresence(anchorRef, { active: !!paneActive && !isCross });
+  /** 显式认领**降级为逃生舱**：几何探测看不见 pointer-events:none 的装饰浮层，也赶不上
+   *  「浮层已决定要开、但还没落进 DOM」的那一帧。主路是上面的 presence。 */
+  const occludedByClaim = useIsBrowserOccluded();
+  const occluded = presence.occluded || occludedByClaim;
+  const stillReason = pendingDialog ? `dialog:${dialogKey}` : occluded ? "overlay" : "";
 
   /** 视口定格图：`undefined`＝还没取，`string|null`＝取过了（null＝没取到）。
    *
@@ -1060,8 +1068,12 @@ export default function CobrowserPane({
     if (!browser) return undefined;
     // 等 viewportStill 落定（不再是 undefined）才让位：先挪开再等图会闪一帧空白。
     const yieldViewport = !!stillReason && viewportStill !== undefined;
-    const wantVisible = !!paneActive && !isCross && !yieldViewport;
-    browser.setVisible(wantVisible, conversationId);
+    // **presence.onScreen 是这里的单一事实源**。以前只判 paneActive（＝「是不是当前对话」），
+    // 而 ChatTab 是 display:none 隐藏、不卸载 —— 切到设置页时 paneActive 依然为真，原生视图
+    // 就那么浮在设置页上面。改判「锚点此刻真的画在屏幕上吗」，设置页/全屏浏览器 tab/项目
+    // 工作区/docs/面板收起 全部一次覆盖，将来新增的顶层界面也不用回来补判断。
+    const wantVisible = !!paneActive && !isCross && presence.onScreen && !yieldViewport;
+    browser.setVisible(wantVisible, conversationId, "pane");
     if (wantVisible) {
       requestAnimationFrame(() => {
         sendBounds();
@@ -1070,10 +1082,10 @@ export default function CobrowserPane({
     }
     return () => {
       try {
-        browser.setVisible(false, conversationId);
+        browser.setVisible(false, conversationId, "pane");
       } catch (_e) {}
     };
-  }, [browser, conversationId, paneActive, isCross, stillReason, viewportStill, sendBounds, refreshState]);
+  }, [browser, conversationId, paneActive, isCross, presence.onScreen, stillReason, viewportStill, sendBounds, refreshState]);
 
   // 锚点尺寸/位置变化（含分隔条拖拽引起的 shell 宽度变化）→ 重新 setBounds。
   useEffect(() => {
@@ -1103,6 +1115,18 @@ export default function CobrowserPane({
     return () => mo.disconnect();
   }, [browser, paneActive, sendBounds]);
 
+  /** 锚点几何一变就重新贴合原生视图 —— 关键是它**能感知纯平移**。
+   *
+   *  「全部对话」侧边栏是 push-overflow 式抽屉：展开时整列被右推 296px 而**列宽不变**
+   *  （app.css 原话「push 只平移不改列宽，chat 区零 reflow（ResizeObserver 不触发）」）。
+   *  于是锚点平移了、下面那个 ResizeObserver 却一声不响，原生视图就赖在原地不让开。
+   *  presence.rectKey 由 lib 里的移动观察器驱动（实测 260ms 动画期间回调 20 次≈每帧一次），
+   *  所以视图是跟着抽屉动画一起滑的，不是最后跳一下。 */
+  useEffect(() => {
+    if (!browser || !presence.onScreen) return;
+    sendBounds();
+  }, [browser, presence.onScreen, presence.rectKey, sendBounds]);
+
   // 父级重排信号（拖拽分隔条 / 切 mode）：ResizeObserver 有批处理延迟，这里额外强制跟手一帧。
   useEffect(() => {
     if (paneActive) requestAnimationFrame(sendBounds);
@@ -1114,7 +1138,7 @@ export default function CobrowserPane({
     const onReclaim = (e) => {
       const gk = String((e && e.detail && e.detail.groupKey) || "");
       if (gk !== myGroupKey || !paneActive) return;
-      browser.setVisible(true, conversationId);
+      browser.setVisible(true, conversationId, "pane");
       requestAnimationFrame(() => {
         sendBounds();
         refreshState();

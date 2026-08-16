@@ -89,7 +89,7 @@ export default function BrowserPanel({ hidden, conversationId = "" }) {
   // 显隐切换：通知主进程原生层显隐，并在显示时立即对齐锚点。
   useEffect(() => {
     if (!browser) return;
-    browser.setVisible(!hidden, groupKey);
+    browser.setVisible(!hidden, groupKey, "panel");
     if (!hidden) {
       // 等布局稳定后测量。
       requestAnimationFrame(() => {
@@ -109,7 +109,7 @@ export default function BrowserPanel({ hidden, conversationId = "" }) {
   useEffect(() => {
     return () => {
       try {
-        if (browser) browser.setVisible(false, groupKey);
+        if (browser) browser.setVisible(false, groupKey, "panel");
       } catch (_e) {}
     };
   }, [browser, groupKey]);

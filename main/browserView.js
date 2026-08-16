@@ -277,7 +277,13 @@ function getConv(gkey) {
     c = {
       windowIds: [],
       activeWindowId: null,
+      /** 派生值：visibleOwners 非空即可见。**不要直接写它**，走 view.setVisible。 */
       visible: false,
+      /** 「谁在要求这一组可见」。**必须是集合而不是布尔**：同一个会话组可能同时有两个 UI 消费者
+       *  （cobrowser 左栏 + 顶栏全屏浏览器 tab），布尔就是「最后写者生效」—— 两边的 effect 谁后跑
+       *  谁说了算，而其中一边的判定跑在 rAF 里（视口可见性探测），顺序根本不可控，表现为切到
+       *  全屏浏览器 tab 偶发黑屏。改成集合之后：一边撤销不影响另一边，顺序无关。 */
+      visibleOwners: new Set(),
       bounds: null,
       controlHolder: "idle",
       lastActivity: nowMs(),
@@ -2207,9 +2213,14 @@ async function runCommand(command, a, gkey, ctx) {
       return { ok: true };
     }
     case "view.setVisible": {
-      conv.visible = !!a.visible;
+      // owner 缺省归到 "default"，老调用方（不传 owner）行为不变。
+      const owner = String(a.owner || "default");
+      if (!conv.visibleOwners) conv.visibleOwners = new Set();
+      if (a.visible) conv.visibleOwners.add(owner);
+      else conv.visibleOwners.delete(owner);
+      conv.visible = conv.visibleOwners.size > 0;
       applyBounds();
-      return { ok: true };
+      return { ok: true, visible: conv.visible, owners: Array.from(conv.visibleOwners) };
     }
 
     /** 视口定格图：把「网页此刻的画面」交给面板当底图，好让原生视图先挪开。
