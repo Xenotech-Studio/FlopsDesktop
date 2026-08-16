@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, Maximize2, Hand, Play, Monitor, MonitorOff } from "lucide-react";
+import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, Maximize2, Hand, Play, Monitor, MonitorOff, AtSign } from "lucide-react";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import { cocoderListDevices } from "../lib/cocoderFs.js";
+import { truncateMentionTitle } from "../utils/chatRefs.js";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { useBrowserOcclusionClaim, useIsBrowserOccluded } from "../lib/browserOcclusionRegistry.js";
 import { useNativeViewportPresence } from "../lib/nativeViewportVisibility.js";
@@ -124,6 +125,8 @@ export default function CobrowserPane({
   hideModeSwitcher = false,
   activeLayoutModes = undefined,
   paneActive = true,
+  /** 把拼好的 flops_ref 插进 composer（宿主的 insertReadyRef）。缺省时不渲染引用入口。 */
+  onInsertRef = null,
   /** 分栏宽度/模式切换的重排信号（父级拖拽分隔条或切 mode 时自增），驱动锚点重新 setBounds 跟手 */
   reflowSignal = 0,
   /** 会话（用于跨机检测：session.device_id = 本机 executor id；并拉取在线执行端能力） */
@@ -1273,6 +1276,42 @@ export default function CobrowserPane({
     answeringRef.current = false; // 换了一个新弹窗（requestId 变了）就重新允许应答
   }, [dialogKey]);
 
+  /** 把某个标签页引用进对话。
+   *
+   *  **身份是 window_id，不是 URL。** 用户要引用的是「我这个标签页此刻这个 session 的状态」——
+   *  含登录态、滚动位置、页面自己的 DOM。同一个 URL 换个 session 打开可以是完全不同的东西，
+   *  所以 url/title 只是引用那一刻的**观测属性**（写进 source 供漂移检测与降级展示），
+   *  真正的身份是那个稳定的 tab-object id。也正因如此不能复用 url_full：那个 kind 的语义是
+   *  「去抓这个地址」（服务端无状态抓取，不带用户 cookie），拿不到登录墙后面的真实内容。
+   *
+   *  **恒为指针**（content_md 空）：页面是活的，塞一份正文快照进历史只会过期 + 每轮复读涨 token。
+   *  agent 需要内容时按 refetch hint 走 local_browser_read(window_id=...)，读到的才是「我的 session」。 */
+  const insertTabRef = useCallback(
+    (tab) => {
+      if (typeof onInsertRef !== "function" || !tab) return;
+      const wid = String(tab.globalId || "").trim();
+      if (!wid) return;
+      const title = String(tab.title || "").trim() || String(tab.url || "").trim() || "浏览器标签页";
+      onInsertRef({
+        // key 用完整 window_id：同一个标签页重复引用只留一条 chip（register 按 key 去重）
+        key: `browser_tab_full:${wid}`,
+        kind: "browser_tab_full",
+        title,
+        mention_text: `@${truncateMentionTitle(title)}`,
+        content_md: "", // 恒指针
+        char_count: 0,
+        captured_at: Math.floor(Date.now() / 1000),
+        source: {
+          window_id: wid, // ← 身份
+          executor_id: String(tab.executorId || ""),
+          url: String(tab.url || ""), // ← 以下均为引用那一刻的观测属性
+          title,
+        },
+      });
+    },
+    [onInsertRef],
+  );
+
   const answerDialog = useCallback(
     async (accept) => {
       if (answeringRef.current) return;
@@ -1793,6 +1832,22 @@ export default function CobrowserPane({
                 <XCircle size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 全部关闭
               </button>
               <div className="cobrowser-tab-ctx-dropdown__sep" role="separator" />
+              {onInsertRef ? (
+                // 挂在标签右键菜单上，而不是标签条上的通用按钮：引用的身份是**被右键的那个**
+                // 标签页，不是「当前活动的那个」。菜单天然带着 tab 对象，语义正好对上。
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="webpage-header-subtab-dropdown__item"
+                  onClick={() => {
+                    const t = tabMenu.tab;
+                    setTabMenu(null);
+                    insertTabRef(t);
+                  }}
+                >
+                  <AtSign size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 引用此标签页
+                </button>
+              ) : null}
               <button
                 type="button"
                 role="menuitem"

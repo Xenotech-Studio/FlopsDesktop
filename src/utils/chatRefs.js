@@ -51,8 +51,10 @@ export function describeRefChip(refData) {
       ? "📂"
       : kind.startsWith("local_file")
         ? "📁"
-        : kind === "url_full"
-          ? "🔗"
-          : "📄";
+        : kind.startsWith("browser_tab")
+          ? "🌐" // 引用的是「我这个标签页的当前状态」，不是一个地址 —— 故意与 url_full 的 🔗 区分
+          : kind === "url_full"
+            ? "🔗"
+            : "📄";
   return { kind, fullTitle, mentionText, label, subtitle, isPointer, icon };
 }

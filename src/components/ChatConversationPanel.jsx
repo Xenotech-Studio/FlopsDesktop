@@ -1086,11 +1086,13 @@ function ChatConversationPanel({
     },
     [insertRefIntoComposer],
   );
-  /** Cocoder 里已经拼好的引用（git 窗口右键「引用给 AI」、终端选区/会话引用）直插 composer。
+  /** **已经拼好的 flops_ref 直插 composer**（不限 Cocoder：git 窗口右键「引用给 AI」、终端选区/
+   *  会话引用、cobrowser 标签页引用都走这条）。
    *  与 insertCocoderSelectionRef / insertCocoderDirRef 的分工：那两个由本文件按参数拼 ref
-   *  （文件/目录两种固定形状）；git 与终端的 ref 形状多、正文要现取 diff/scrollback，拼装留在
-   *  各自的适配层（cocoderGitHostBridge / CocoderTerminal），这里只负责落进 composer 并回焦。 */
-  const insertCocoderReadyRef = useCallback(
+   *  （文件/目录两种固定形状）；其余 ref 形状多、正文可能要现取（diff / scrollback），拼装留在
+   *  各自的适配层（cocoderGitHostBridge / CocoderTerminal / CobrowserPane），这里只负责落进
+   *  composer 并回焦。 */
+  const insertReadyRef = useCallback(
     (ref) => {
       insertRefIntoComposer(ref);
       requestAnimationFrame(() => composerRef.current?.focus?.());
@@ -7283,7 +7285,7 @@ function ChatConversationPanel({
             onRemoveRoot={removeCocoderRoot}
             onInsertSelectionRef={insertCocoderSelectionRef}
             onInsertDirRef={insertCocoderDirRef}
-            onInsertRef={insertCocoderReadyRef}
+            onInsertRef={insertReadyRef}
             safeMode={cocoderSafeMode}
             onToggleSafeMode={toggleCocoderSafeMode}
             revealTarget={cocoderRevealTarget}
@@ -7335,6 +7337,7 @@ function ChatConversationPanel({
             hideModeSwitcher={false}
             activeLayoutModes={activeLeftPaneModes}
             paneActive={isActive}
+            onInsertRef={insertReadyRef}
             reflowSignal={cowriterPaneEffectiveWidthPx}
             session={session}
           />
