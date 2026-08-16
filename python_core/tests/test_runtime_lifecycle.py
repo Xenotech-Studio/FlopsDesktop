@@ -114,10 +114,37 @@ class RuntimeLifecycleTest(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            # core 往 stderr 写中文（"[runtime] 已停止…"）；不指定就走平台默认，
+            # Windows 是 cp1252，解码 UTF-8 中文即崩，把 stdout 读成 None。
+            encoding="utf-8",
+            errors="replace",
             start_new_session=not IS_WINDOWS,
         )
         self.procs.append(proc)
         return proc
+
+    def graceful_shutdown(self, proc: subprocess.Popen) -> None:
+        """请 core 优雅停机，让它跑完 run_server 的 finally（释放锁 / 清后台任务）。
+
+        Unix：SIGTERM（Popen.terminate()）走 core 的信号 handler。
+        Windows：没有可捕获的 SIGTERM，Popen.terminate() 是 TerminateProcess 硬杀，
+        atexit/finally 全不跑；改用产品自身的协作式停机入口 POST /core/runtime/shutdown
+        （flops stop 的第一段也是它），run_server 的 finally 会 release_lock 后退出。
+        """
+        if IS_WINDOWS:
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/core/runtime/shutdown",
+                    data=b"{}",
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                _OPENER.open(req, timeout=5).read()
+            except Exception:
+                proc.terminate()  # 兜底：连协作式都不通就硬杀
+        else:
+            proc.terminate()
+        proc.wait(timeout=30)
 
     @property
     def lock_path(self) -> Path:
@@ -143,9 +170,8 @@ class RuntimeLifecycleTest(unittest.TestCase):
         self.assertEqual(info["port"], self.port)
         self.assertEqual(info["launcher"], "cli")
 
-        proc.terminate()
-        proc.wait(timeout=30)
-        self.assertFalse(self.lock_path.exists(), "退出时必须删掉自己的锁文件")
+        self.graceful_shutdown(proc)
+        self.assertFalse(self.lock_path.exists(), "优雅退出时必须删掉自己的锁文件")
 
     # ── 单实例守卫 ──────────────────────────────────────────────────────
     def test_second_instance_refuses_to_start(self) -> None:
@@ -159,6 +185,8 @@ class RuntimeLifecycleTest(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=60,
         )
         self.assertEqual(second.returncode, 3, f"重复实例应以 3 退出，实到 stdout：{second.stdout}")

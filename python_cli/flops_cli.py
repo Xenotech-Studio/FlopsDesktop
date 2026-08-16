@@ -472,7 +472,35 @@ def _reap_if_child(pid: int) -> None:
         pass
 
 
+def _pid_exists_windows(pid: int) -> bool:
+    """Windows 上判进程是否还在。
+
+    不能用 ``os.kill(pid, 0)``：Windows 的 sig=0 是 ``CTRL_C_EVENT`` 而非"仅探测"——
+    对不存在的 pid 抛 ``OSError``(WinError 87 参数错误，不是 ``ProcessLookupError``)，
+    对存在的还会给它所在的控制台进程组投一个 Ctrl+C（CLI 用 CREATE_NEW_PROCESS_GROUP
+    起的 core 正是组长）。前者会让"杀完确认"循环里的 ``os.kill`` 未捕获抛出、直接崩掉
+    stop/restart；后者是误伤。改问 ``tasklist``，与 ``main/coreProcess.js`` 的
+    ``pidAlive`` 同一判据。"""
+    if pid <= 0:
+        return False
+    try:
+        out = subprocess.check_output(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=15,
+        )
+    except (subprocess.SubprocessError, OSError):
+        # 探不了就当活着：调用方随后会用端口是否空出来做最终判定（同 coreProcess.js）
+        return True
+    # 命中时 CSV 第二列是被引号包起来的 pid（如 "python.exe","1234",...）；
+    # 未命中时 tasklist 打 "INFO: No tasks..."，不含该串。
+    return f'"{pid}"' in out
+
+
 def _pid_exists(pid: int) -> bool:
+    if sys.platform.startswith("win"):
+        return _pid_exists_windows(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

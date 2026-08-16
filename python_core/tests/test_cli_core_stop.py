@@ -270,5 +270,104 @@ class CliCoreStopTest(unittest.TestCase):
         self.assertEqual(flops_cli._stop_local_core("stop"), 0, "本来就没在跑应视为成功")
 
 
+@unittest.skipUnless(IS_WINDOWS, "覆盖 Windows 专属路径：tasklist / netstat / taskkill")
+class CliCoreStopWindowsTest(unittest.TestCase):
+    """Windows 停 core 路径，Mac/Linux 覆盖不到，且这里恰好踩过一个会崩的坑。
+
+    ``_pid_exists`` 早期在所有平台无脑用 ``os.kill(pid, 0)``。Windows 上 sig=0 是
+    ``CTRL_C_EVENT`` 而非"仅探测"：对不存在的 pid 抛 ``OSError``(WinError 87，
+    **不是** ``ProcessLookupError``)。于是 taskkill 杀完 core 后的"确认已退出"循环里，
+    ``_pid_exists(已死 pid)`` 未捕获抛出，把整条 stop/restart 带崩——正是本用例守的回归点。
+
+    Windows 没有 SIGTERM，三段式在这里退化为：协作式(HTTP shutdown) → taskkill /F /T。
+    用真子进程端到端验，端口/锁文件全指向临时目录，不碰 18300 上的真核。
+    """
+
+    def setUp(self) -> None:
+        self.port = free_port()
+        self._tmp = tempfile.TemporaryDirectory(prefix="flops-cli-wintest-")
+        self.marker = os.path.join(self._tmp.name, "marker")
+        self.procs: list[subprocess.Popen] = []
+        self._orig_base = flops_cli.RUNTIME_BASE_URL
+        self._orig_lock = flops_cli.CORE_LOCK_FILE
+        flops_cli.RUNTIME_BASE_URL = f"http://127.0.0.1:{self.port}"
+        flops_cli.CORE_LOCK_FILE = Path(self._tmp.name) / "runtime.pid"
+
+    def tearDown(self) -> None:
+        flops_cli.RUNTIME_BASE_URL = self._orig_base
+        flops_cli.CORE_LOCK_FILE = self._orig_lock
+        for proc in self.procs:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=10)
+                except Exception:
+                    pass
+        self._tmp.cleanup()
+
+    def start_fake_core(self, *, obey_shutdown: bool) -> subprocess.Popen:
+        # CREATE_NEW_PROCESS_GROUP：与 CLI 真起 core 时一致（flops_cli._spawn_runtime_subprocess），
+        # 也正是让旧 os.kill(pid,0) 会朝其进程组投 Ctrl+C 的那种进程。obey_sigterm 传 0：
+        # Windows 上 taskkill /F 触发不了 SIGTERM 处理器，给不给都一样。
+        proc = subprocess.Popen(
+            [
+                sys.executable, "-c", FAKE_CORE, str(self.port),
+                "1" if obey_shutdown else "0",
+                "0",
+                self.marker,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
+        self.procs.append(proc)
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            line = proc.stdout.readline()
+            if line.strip() == "READY":
+                return proc
+            if not line:
+                break
+        self.fail("假 core 没起来")
+
+    def test_pid_exists_uses_tasklist_not_os_kill(self) -> None:
+        proc = self.start_fake_core(obey_shutdown=True)
+        self.assertTrue(flops_cli._pid_exists(proc.pid), "活着的进程必须判为在")
+        # 下面这些在旧实现里会抛 OSError(WinError 87)，而不是干净返回 False
+        self.assertFalse(flops_cli._pid_exists(999999), "不存在的 pid 必须判为不在且不抛")
+        self.assertFalse(flops_cli._pid_exists(0), "非法 pid 直接 False")
+
+    def test_port_scan_finds_listener(self) -> None:
+        proc = self.start_fake_core(obey_shutdown=True)
+        self.assertIn(
+            proc.pid,
+            flops_cli._get_listener_pids_on_port(self.port),
+            "netstat -ano 必须能从 LISTENING 行解析出监听 pid",
+        )
+
+    def test_stop_prefers_cooperative(self) -> None:
+        proc = self.start_fake_core(obey_shutdown=True)
+        rc = flops_cli._stop_local_core("stop")
+        self.assertEqual(rc, 0)
+        proc.wait(timeout=20)
+        self.assertEqual(
+            Path(self.marker).read_text(encoding="utf-8"),
+            "cooperative",
+            "core 配合时应走 HTTP shutdown，不该动 taskkill",
+        )
+
+    def test_stop_escalates_to_taskkill(self) -> None:
+        """不理 shutdown 时必须 taskkill /F /T 收尾——且杀完的确认循环不得崩。"""
+        proc = self.start_fake_core(obey_shutdown=False)
+        rc = flops_cli._stop_local_core("stop")
+        self.assertEqual(rc, 0)
+        self.assertFalse(flops_cli._pid_exists(proc.pid), "赖着不走的 core 必须被强杀")
+        self.assertFalse(Path(self.marker).exists(), "既没 shutdown 也没（Windows 收不到）SIGTERM")
+
+    def test_stop_is_noop_when_nothing_running(self) -> None:
+        self.assertEqual(flops_cli._stop_local_core("stop"), 0, "本来就没在跑应视为成功")
+
+
 if __name__ == "__main__":
     unittest.main()
