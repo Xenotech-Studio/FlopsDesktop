@@ -4,6 +4,7 @@ import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, Chevron
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import { cocoderListDevices } from "../lib/cocoderFs.js";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
+import { useBrowserOcclusionClaim, useIsBrowserOccluded } from "../lib/browserOcclusionRegistry.js";
 import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget } from "../lib/cobrowserRouting.js";
 
 const HOME_URL = "https://www.bing.com";
@@ -57,6 +58,49 @@ function groupKeyOf(conversationId) {
  *  只取 hostname：完整 URL 又长又得 break-all 折行，正是观感差的来源，而路径部分对
  *  「这是谁在问我」毫无帮助 —— 判断可信与否靠的就是域名。
  */
+/** 底部反圆角遮罩的配置，取自 CSS 变量 + 当前主题的面板背景色。
+ *
+ *  让 app.css 当**唯一真源**：半径改一处就够，不必渲染层和主进程各写一份再对齐。变量声明在
+ *  .cobrowser-viewport-wrap 上，锚点是它的子元素故能继承到。
+ *
+ *  颜色必须一起下发：遮罩画的是「网页下摆之外那块面板背景」，明暗主题下不是同一个颜色，
+ *  拿错了圆角外面就是一块突兀的白（或黑）。 */
+function readCornerConfig(anchorEl) {
+  if (!anchorEl) return null;
+  try {
+    // 从**外壳**读，不是从锚点读：遮罩要遮出来的那条弧线，必须和外壳那圈 1px 描边环
+    // （box-shadow 的第一层，沿 border-radius 走）完全重合，否则左下角会露出楔形。
+    const pane = anchorEl.closest(".cowriter-doc-pane");
+    if (!pane) return null;
+    const cs = getComputedStyle(pane);
+    // 读**解析后**的 border-radius，而不是自定义属性 —— 这一步是刻意的：
+    // getPropertyValue("--x") 返回的是声明时的记号流，很可能是 "var(...)" 或 "calc(54px / 2)"
+    // （外壳半径正是 calc(--composer-pill-height / 2)），parseFloat 会得到 NaN、遮罩直接消失。
+    // borderBottom*Radius 则一定是解析好的像素值。副作用是好的：CSS 怎么改，遮罩就怎么跟。
+    const px = (v) => {
+      const n = parseFloat(v);
+      return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+    };
+    const bl = px(cs.borderBottomLeftRadius);
+    const br = px(cs.borderBottomRightRadius);
+    if (!bl && !br) return null;
+    // **聊天区底色，不是面板背景**：圆弧之外那块地方在外壳**外面**（视口是齐平贴边的，网页方角
+    // 捅出去了），本该露出的是外壳背后那层底色。上一版错刷了面板白，结果是一块白方角戳在圆角
+    // 外面压住阴影。往上找第一个真正有底色的祖先，比写死变量名可靠。
+    let color = "";
+    for (let n = pane.parentElement; n && !color; n = n.parentElement) {
+      const bg = getComputedStyle(n).backgroundColor;
+      if (bg && bg !== "transparent" && !/^rgba\(0,\s*0,\s*0,\s*0\)$/.test(bg.replace(/\s/g, "$&"))) color = bg;
+    }
+    // 外壳真实的三层投影，原样交给遮罩复刻。getComputedStyle 拿到的已经是当前主题**实际生效**
+    // 的那一组（暗色有单独规则），所以主题同步是白给的 —— 切换时重发一次 bounds 即可。
+    const shadow = cs.boxShadow && cs.boxShadow !== "none" ? cs.boxShadow : "";
+    return { bl, br, color: color || cs.backgroundColor || "#ffffff", shadow };
+  } catch (_e) {
+    return null;
+  }
+}
+
 function dialogOriginHint(url) {
   const s = String(url || "").trim();
   if (!s) return "网页对话框";
@@ -289,32 +333,41 @@ export default function CobrowserPane({
    *  人点这里的按钮和 agent 调 local_browser_handle_dialog 走的是同一条 dialog.handle 命令。 */
   const pendingDialog = activeTab?.pendingDialog || null;
 
-  /** 弹窗背景板：`undefined`＝还没取，`string|null`＝取过了（null＝没取到）。
+  const dialogKey = pendingDialog ? String(pendingDialog.requestId || pendingDialog.at || "1") : "";
+
+  /** 原生视图**让位**的两个来源，统一成一条路：
+   *    ① 挂起弹窗 —— 页面冻在同步 XHR 上等应答，我们的弹窗要浮上来；
+   *    ② 浮层遮挡认领 —— 下拉/右键菜单要浮上来（见 lib/browserOcclusionRegistry.js）。
+   *  合并成一个 stillReason 是刻意的：两套各自抓图、各自控显隐的话，菜单在弹窗期间打开就会
+   *  互相覆盖对方的图、并对 setVisible 打架。弹窗优先——它那张图是页面冻住那一刻抓的，更准。 */
+  const occludedByOverlay = useIsBrowserOccluded();
+  const stillReason = pendingDialog ? `dialog:${dialogKey}` : occludedByOverlay ? "overlay" : "";
+
+  /** 视口定格图：`undefined`＝还没取，`string|null`＝取过了（null＝没取到）。
    *
    *  三态是必须的，不能只用 `string|null`：下面那个可见性 effect 要等**取回来之后**才把原生视图
-   *  挪开 —— 先挪开再等图片，中间就会闪一帧空白面板，正是这次要修的观感问题。 */
-  const [dialogBackdrop, setDialogBackdrop] = useState(undefined);
-  const dialogKey = pendingDialog ? String(pendingDialog.requestId || pendingDialog.at || "1") : "";
+   *  挪开 —— 先挪开再等图片，中间就会闪一帧空白面板，正是上一轮修掉的观感问题。 */
+  const [viewportStill, setViewportStill] = useState(undefined);
   useEffect(() => {
-    if (!browser || !dialogKey || isCross) {
-      setDialogBackdrop(undefined); // 没弹窗 / 跨机（中继画面本身就是定格的，不需要底图）
-      return;
+    if (!browser || !stillReason || isCross) {
+      setViewportStill(undefined); // 无需让位 / 跨机（中继画面本身就是 DOM，浮层自然盖得住）
+      return undefined;
     }
     let alive = true;
     void (async () => {
       let img = null;
       try {
-        const r = await browser.dialogBackdrop(conversationId);
-        img = (r && r.result && r.result.backdrop) || null;
+        const r = await browser.viewportStill(conversationId);
+        img = (r && r.result && r.result.still) || null;
       } catch (_e) {
         img = null;
       }
-      if (alive) setDialogBackdrop(img); // 取不到也要落定成 null，否则视图永远不让位、弹窗看不见
+      if (alive) setViewportStill(img); // 取不到也要落定成 null，否则视图永远不让位、浮层看不见
     })();
     return () => {
       alive = false;
     };
-  }, [browser, conversationId, dialogKey, isCross]);
+  }, [browser, conversationId, stillReason, isCross]);
 
   /** 导航态直接从当前活动标签派生，**不另存一份 state**。
    *
@@ -501,6 +554,8 @@ export default function CobrowserPane({
   const [tabMenu, setTabMenu] = useState(null); // { tab, placement: { top, left } }
   const tabMenuRef = useRef(null);
   useEscClaim(!!tabMenu);
+  // 右键菜单从标签条往下弹，正压在网页视口上；不认领就会被原生视图整个吃掉。
+  useBrowserOcclusionClaim(!!tabMenu);
   useEffect(() => setTabMenu(null), [conversationId]);
 
   // 位置跟随（窗口 resize / 滚动时同步到 tab 底部左对齐）
@@ -871,7 +926,20 @@ export default function CobrowserPane({
     // 离屏/收起时 rect 为 0：不发送 0 锚点（显隐由 setVisible 控制）。否则会把该组 bounds 清成 0，
     // 在「最大化」共享同一组的场景下会把全屏视图也挤成 0 → 黑屏。
     if (!(r.width > 0 && r.height > 0)) return;
-    browser.setBounds({ x: r.x, y: r.y, width: r.width, height: r.height }, conversationId);
+    // radius=0：浏览器视图铺满、四角不裁（顶部因此天然是直角，正好衔接上方 header）。
+    // corners：底部两角交给主进程叠的反圆角遮罩 view 去做 —— setBorderRadius 只吃一个数字，
+    // 表达不了「上直角 + 下大圆角」，详见 main/browserView.js 的 cornerMasks 注释。
+    browser.setBounds(
+      {
+        x: r.x,
+        y: r.y,
+        width: r.width,
+        height: r.height,
+        radius: 0,
+        corners: readCornerConfig(anchorRef.current),
+      },
+      conversationId,
+    );
   }, [browser, conversationId]);
 
   const refreshState = useCallback(async () => {
@@ -990,9 +1058,9 @@ export default function CobrowserPane({
   // 模态，人本来就看得见、点得动，再把画面藏起来只会平白多一层。现在没有原生框了，前提反转。）
   useEffect(() => {
     if (!browser) return undefined;
-    // 等 dialogBackdrop 落定（不再是 undefined）才让位：先挪开再等图会闪一帧空白。
-    const yieldForDialog = !!pendingDialog && dialogBackdrop !== undefined;
-    const wantVisible = !!paneActive && !isCross && !yieldForDialog;
+    // 等 viewportStill 落定（不再是 undefined）才让位：先挪开再等图会闪一帧空白。
+    const yieldViewport = !!stillReason && viewportStill !== undefined;
+    const wantVisible = !!paneActive && !isCross && !yieldViewport;
     browser.setVisible(wantVisible, conversationId);
     if (wantVisible) {
       requestAnimationFrame(() => {
@@ -1005,7 +1073,7 @@ export default function CobrowserPane({
         browser.setVisible(false, conversationId);
       } catch (_e) {}
     };
-  }, [browser, conversationId, paneActive, isCross, pendingDialog, dialogBackdrop, sendBounds, refreshState]);
+  }, [browser, conversationId, paneActive, isCross, stillReason, viewportStill, sendBounds, refreshState]);
 
   // 锚点尺寸/位置变化（含分隔条拖拽引起的 shell 宽度变化）→ 重新 setBounds。
   useEffect(() => {
@@ -1022,6 +1090,17 @@ export default function CobrowserPane({
       ro.disconnect();
       window.removeEventListener("resize", onWinResize);
     };
+  }, [browser, paneActive, sendBounds]);
+
+  /** 明暗主题切换 → 重发一次 bounds，让底部遮罩换成新主题的面板背景色。
+   *  只观察 documentElement 的 data-theme/class：主题就是在那儿翻的，观察面更大只会白跑。 */
+  useEffect(() => {
+    if (!browser) return undefined;
+    const mo = new MutationObserver(() => {
+      if (paneActive) sendBounds();
+    });
+    mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "class"] });
+    return () => mo.disconnect();
   }, [browser, paneActive, sendBounds]);
 
   // 父级重排信号（拖拽分隔条 / 切 mode）：ResizeObserver 有批处理延迟，这里额外强制跟手一帧。
@@ -1487,10 +1566,10 @@ export default function CobrowserPane({
             触发者是人还是 agent、浏览器在本机还是别的设备，这里都是唯一的应答入口。
             此刻页面正阻塞在同步 XHR 上等这个决定，上面那个 effect 已经把原生视图挪开让位。
             z-index 要压过中继画布与各类空态覆盖层；alert 没有「取消」语义，只给一个确定。 */}
-        {pendingDialog && dialogBackdrop ? (
-          // 页面被冻住那一刻的定格。页面此刻真的静止（JS 线程冻着），所以静态图与"实时画面"
-          // 在视觉上没有区别；下面那层遮罩的 backdrop-filter 会把它虚化，弹窗浮在其上。
-          <img className="cobrowser-jsdialog-backdrop" src={dialogBackdrop} alt="" draggable={false} />
+        {stillReason && viewportStill ? (
+          // 视口定格图，顶住背景让原生视图挪开。弹窗场景下页面**真的**静止（JS 线程冻着），
+          // 静态图与实时画面没有视觉区别；浮层场景下页面仍在跑，这一两秒是静止的（已知取舍）。
+          <img className="cobrowser-viewport-still" src={viewportStill} alt="" draggable={false} />
         ) : null}
         {pendingDialog ? (
           <div className="cobrowser-jsdialog" role="alertdialog" aria-modal="true">

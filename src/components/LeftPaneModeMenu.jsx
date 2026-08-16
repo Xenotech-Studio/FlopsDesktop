@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
+import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry.js";
 import { SIDEBAR_MODES, SIDEBAR_MODE_MAP } from "./sidebarModes.js";
 import ModeSwitchIcon from "./ModeSwitchIcon.jsx";
 
@@ -45,6 +46,11 @@ export default function LeftPaneModeMenu({
   }, [menuPos]);
 
   useEscClaim(!!menuPos);
+  /** 认领「内建浏览器让位」：本菜单从左栏顶部往下弹，正落在 cobrowser 分栏的网页视口上，
+   *  而原生 WebContentsView 永远合成在 DOM 之上（不是层级配置问题，是合成模型，见注册表注释）。
+   *  不认领的话，在 cobrowser 模式下点这个按钮什么都看不见 —— 菜单确实渲染了，只是被网页盖住。
+   *  其它模式（cocoder / cowriter / coplanner）下没有订阅者，认领是空操作。 */
+  useBrowserOcclusionClaim(!!menuPos);
   useEffect(() => {
     if (!menuPos) return undefined;
     const onEsc = (ev) => {

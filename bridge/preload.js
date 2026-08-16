@@ -47,14 +47,15 @@ contextBridge.exposeInMainWorld("flopsCore", {
   browser: {
     command: (command, args, conversationId) =>
       ipcRenderer.invoke("browser:command", { command, args, conversationId }),
+    /** rect 可带 radius：原生视图的圆角（cobrowser 分栏把网页做成内缩卡片，全屏浏览器传 0）。 */
     setBounds: (rect, conversationId) =>
       ipcRenderer.invoke("browser:command", { command: "view.setBounds", args: rect, conversationId }),
     setVisible: (visible, conversationId) =>
       ipcRenderer.invoke("browser:command", { command: "view.setVisible", args: { visible }, conversationId }),
-    /** 页面弹窗挂起时的背景板（页面被冻住那一刻的定格）。原生视图要挪开才能露出我们的弹窗，
-     *  这张图顶住背景，视觉上页面「还在」。纯本地视图管线，不走服务器中继。 */
-    dialogBackdrop: (conversationId) =>
-      ipcRenderer.invoke("browser:command", { command: "view.dialogBackdrop", args: {}, conversationId }),
+    /** 视口定格图：原生视图挪开前先抓一张顶住背景，视觉上网页「还在」。
+     *  两个消费场景共用——页面弹窗挂起、DOM 浮层要浮到视口上。纯本地视图管线，不走服务器中继。 */
+    viewportStill: (conversationId) =>
+      ipcRenderer.invoke("browser:command", { command: "view.viewportStill", args: {}, conversationId }),
     /** 用户「接管」：此后 agent 的 local_browser_* 调用返回 user has taken over，直到 resume。 */
     takeover: (conversationId) =>
       ipcRenderer.invoke("browser:command", { command: "control.takeover", args: {}, conversationId }),

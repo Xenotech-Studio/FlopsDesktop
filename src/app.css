@@ -6818,6 +6818,24 @@ html[data-theme="dark"] .composer-attach-menu {
 }
 
 /* ── Cobrowser 左栏（内建浏览器嵌进对话区左侧列，复用 .cowriter-doc-pane 外壳）───────── */
+
+/* 外壳的**下两角**必须与网页下摆的反圆角遮罩走同一条弧线。
+ *
+ * 外壳默认是 27/27/27/**12** —— 左下角被刻意收小以贴近 macOS 窗口圆角。而 box-shadow 的第一层
+ * `0 0 0 1px` 是一圈描边环，它沿 border-radius 走：网页按 27px 弯、描边环按 12px 弯，左下角
+ * 就会露出一块楔形，看起来像"背后还有一个没做圆角的框"。两层投影同理。
+ *
+ * 选择器**必须是两个类**：cowriter-desktop.css 在 app.css 之后引入，同特异性下 `.cowriter-doc-pane`
+ * 的 border-radius 简写会赢过这里的单类长写。两个类（0,2,0）压过一个类（0,1,0），与顺序无关。
+ *
+ * --cobrowser-corner 是这一处的唯一可调点：外壳下两角、定格图下两角、以及主进程那两个遮罩
+ * 全都跟着它走（遮罩是由渲染层读**解析后**的 border-bottom-*-radius 下发的，见 readCornerConfig）。
+ * 想让左下角回到贴窗口的 12px，把它改成 12px 即可，三处会一起变。 */
+.cowriter-doc-pane.left-pane-placeholder--cobrowser {
+  --cobrowser-corner: var(--cowriter-doc-pane-radius, 27px);
+  border-bottom-left-radius: var(--cobrowser-corner);
+  border-bottom-right-radius: var(--cobrowser-corner);
+}
 .left-pane-placeholder--cobrowser {
   display: flex;
   flex-direction: column;
@@ -6877,6 +6895,11 @@ html[data-theme="dark"] .composer-attach-menu {
   flex: 1;
   min-height: 0;
   display: flex;
+  /* 网页视口**铺满**（无左右/底部边距），顶部天然直角衔接上方 header，底部两角由主进程叠的
+     两个「反圆角遮罩」view 遮成大圆角 —— 为什么必须这么绕，见 main/browserView.js 里
+     cornerMasks 的长注释（一句话：View.setBorderRadius 只吃一个数字，做不出逐角非对称，
+     而统一圆角要削平顶部就得永久牺牲网页顶部 R 像素）。
+     半径的唯一真源是外壳的 --cobrowser-corner（见上方规则）。 */
 }
 .cobrowser-viewport-anchor {
   flex: 1;
@@ -6993,15 +7016,20 @@ html[data-theme="dark"] .composer-attach-menu {
 
 /* 页内 JS 对话框（alert/confirm）的应答条。
  * 原生弹窗被 CDP 接管后不再出现，这是人唯一的应答入口，所以必须压过中继画布与所有空态覆盖层。 */
-/* 弹窗背景板：页面被冻住那一刻的定格，垫在遮罩层之下（z-index 比 .cobrowser-jsdialog 小 1）。
-   原生 WebContentsView 渲染在所有 DOM 之上，弹窗期间必须把它挪开，这张图顶住背景，
-   用户看到的仍是那个网页而不是空白面板。尺寸就是被挪走那个视图的尺寸，故 fill 直接铺满。 */
-.cobrowser-jsdialog-backdrop {
+/* 视口定格图：原生视图挪开期间顶住背景，用户看到的仍是那个网页而不是空白面板。
+   两个场景共用——页面弹窗挂起、DOM 浮层遮挡认领。z-index 29 垫在 .cobrowser-jsdialog(30) 之下。
+   inset/圆角必须与锚点**逐像素对齐**：这张图是照着原生视图的矩形抓的，对不齐就会在让位的
+   那一瞬看到画面跳一下。故复用同两个变量，顶部同样不内缩。 */
+.cobrowser-viewport-still {
   position: absolute;
   inset: 0;
   z-index: 29;
-  width: 100%;
-  height: 100%;
+  /* 定格图是 **DOM**，逐角圆角对它来说是白给的 —— 跟着外壳同一个变量走。
+     必须做：让位时原生视图和它的反圆角遮罩一起隐藏，若定格图是直角就会在那一瞬
+     从外壳圆角里戳出两个方角。 */
+  border-bottom-left-radius: var(--cobrowser-corner);
+  border-bottom-right-radius: var(--cobrowser-corner);
+  /* 抓图尺寸就是被挪走那个视图的尺寸，直接铺满不做裁切 */
   object-fit: fill;
   pointer-events: none;
   user-select: none;

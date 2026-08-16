@@ -321,7 +321,207 @@ function presentingConvForWindow(wid) {
  * **但保持原有宽高**（既保住页面 layout 供 agent 离屏操作，又不会因隐藏而重排页面）。
  * 显隐/锚点是 per-conversation 的，一个对话列隐藏自己绝不波及别的对话列（黑屏根因修复）。
  */
+// ── 底部反圆角遮罩（E1）────────────────────────────────────────────────────
+/** 为什么要这两个小 view，而不是给浏览器视图设圆角。
+ *
+ *  诉求是「网页铺满、**顶部两角直角**（无缝衔接上方 header）、**底部两角大圆角**（随外壳卡片
+ *  弯过去）」。这是逐角非对称形状，而 View.setBorderRadius **只吃一个数字** —— 逐角的对象 /
+ *  数组 / 字符串形式实测全被原生绑定拒（TypeError: conversion failure）；查了最新版官方文档
+ *  （Electron 43，本项目 40.10.6）依然是单个数字，明写 no per-corner。升级也解决不了。
+ *
+ *  而统一圆角削不平顶部：要把圆角顶部「变直」只能裁掉或盖住顶部那 R 像素，两条都等于**永久
+ *  隐藏网页最上面 R 像素**（站点导航栏被切一截）；而底部要不戳出外壳的 27px 圆角，R 又必须
+ *  ≥27。所以统一圆角 = 顶部两个 27px 的缺口，或者牺牲网页顶部 27px。都不能接受。
+ *
+ *  于是反过来做：**浏览器视图半径 0、完全铺满**（顶部天然就是直角），在左下 / 右下各叠一个
+ *  很小的透明 WebContentsView，画「方块挖掉四分之一圆」的反圆角、填面板背景色，把下摆**遮**
+ *  成圆的。一个网页像素都不丢。
+ *
+ *  为什么遮罩必须是 WebContentsView 而不是廉价的普通 View：反圆角是**凹**形，而普通 View 只
+ *  能是纯色 + 统一圆角的圆角矩形（凸形），拼不出凹角。凹形需要真正的渲染面。
+ *
+ *  已知代价（都是原生 view 的固有行为）：
+ *   - **两个角落会吃掉点击** —— 看不见网页但点上去仍打到遮罩上，不会穿透到底下的 DOM。
+ *     Electron 文档对 setBorderRadius 也写了同样的话。角落里一般没有可点的东西。
+ *   - 每个 WebContentsView 是一个独立渲染进程，两个角落 = 两个进程。
+ *
+ *  全局只有一对：主窗口同一时刻至多一个浏览器视图上屏（visibleGroupKey 是单例），
+ *  所以遮罩跟着「当前上屏的那个矩形」走，不必按窗口/对话各建一对。
+ */
+const cornerMasks = {
+  bl: null,
+  br: null,
+  /** 已加载的形状签名（corner|radius|color），变了才重新 loadURL —— 每帧重载会闪。 */
+  loaded: { bl: "", br: "" },
+  visible: false,
+  /** 新建浏览器视图会插到遮罩上面，需要把遮罩重新提到最顶。 */
+  orderDirty: true,
+};
+
+/** 颜色来自渲染层，要进 CSS —— 必须白名单校验，不能直接拼进 data URL。 */
+function safeCssColor(v) {
+  const s = String(v || "").trim();
+  if (/^#[0-9a-fA-F]{3,8}$/.test(s)) return s;
+  if (/^rgba?\(\s*[\d.]+\s*,\s*[\d.]+\s*,\s*[\d.]+\s*(,\s*[\d.]+\s*)?\)$/.test(s)) return s;
+  return "#ffffff";
+}
+
+/** 投影串同样要进 CSS，同样只做白名单校验。getComputedStyle 序列化出来的值只会含
+ *  数字/颜色函数/逗号这些字符，出现别的一律当作不可信，退回「不画投影」。 */
+function safeCssShadow(v) {
+  const s = String(v || "").trim();
+  if (!s || s === "none") return "";
+  if (s.length > 600) return "";
+  return /^[0-9a-zA-Z\s.,%()#/_-]+$/.test(s) ? s : "";
+}
+
+/** 遮罩页：**把外壳的那个角原样重建一遍**，而不是「画一块底色」。
+ *
+ *  上一版在这里刷面板白，方向根本就是错的：视口是**齐平**贴着外壳边的，网页那个方角是捅到
+ *  外壳**外面**去了；「视口方角内、圆弧外」那块楔形根本不属于面板，那里本该是**聊天区底色 +
+ *  外壳的三层投影**。刷面板白的结果就是一块白方角戳在圆角之外、压住阴影。
+ *
+ *  正确做法：放一个 div 复刻外壳那个角 —— 同样的圆角半径、同样的 box-shadow，另外三边远远伸出
+ *  遮罩之外，于是在遮罩这个小窗口里唯一可见的边界就是那条圆弧。两条 CSS 性质让它成立：
+ *   1. **外投影天生只画在 border box 之外** → 圆弧内部保持透明，网页照常透出来（不必再做挖洞）；
+ *   2. 在真实投影**之后**追加一层 `0 0 0 <大> <聊天区底色>`，把外壳之外填成正确底色，
+ *      且这一层同样沿 border-radius 走。box-shadow 先列的画在上面，所以真投影压在底色之上。
+ *
+ *  **投影被遮罩边界裁掉不会出现断裂**：越过边界之后，DOM 画的真投影就接上了 —— 同一条弧线、
+ *  同一组投影参数。反过来，把遮罩放大到能容下整片投影才是错的：那样我们的投影会和 DOM 的真
+ *  投影在外壳外面重叠画两遍。 */
+function cornerMaskUrl(corner, radius, chatBg, shadow) {
+  const isLeft = corner === "bl";
+  const r = Math.max(1, Math.round(radius));
+  // 伸出量只要远大于遮罩尺寸即可：遮罩是 r×r（约 27px），400 绰绰有余。
+  const OUT = 400;
+  const side = isLeft ? `left:0;right:-${OUT}px;` : `right:0;left:-${OUT}px;`;
+  const radiusProp = isLeft ? "border-bottom-left-radius" : "border-bottom-right-radius";
+  const layers = [shadow, `0 0 0 ${OUT}px ${chatBg}`].filter(Boolean).join(",");
+  const html =
+    '<!doctype html><meta charset="utf-8"><style>' +
+    "html,body{margin:0;padding:0;height:100%;background:transparent;overflow:hidden}" +
+    "#s{position:absolute;top:-" +
+    OUT +
+    "px;bottom:0;" +
+    side +
+    radiusProp +
+    ":" +
+    r +
+    "px;background:transparent;box-shadow:" +
+    layers +
+    "}" +
+    "</style><div id=s></div>";
+  return "data:text/html;charset=utf-8," + encodeURIComponent(html);
+}
+
+function makeCornerMask() {
+  const v = new WebContentsView({
+    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false },
+  });
+  try {
+    // 透明背景：view 与页面两侧都要透，缺一边都会糊成一块实色。
+    v.setBackgroundColor("#00000000");
+  } catch (_e) {}
+  return v;
+}
+
+function raiseCornerMasks() {
+  const mainWin = getMainWindow();
+  if (!mainWin || !cornerMasks.bl || !cornerMasks.br) return;
+  try {
+    // 重复 addChildView = 提到最顶（Electron 文档明确语义），无需 removeChildView。
+    mainWin.contentView.addChildView(cornerMasks.bl);
+    mainWin.contentView.addChildView(cornerMasks.br);
+    cornerMasks.orderDirty = false;
+  } catch (_e) {}
+}
+
+function hideCornerMasks() {
+  if (!cornerMasks.visible) return;
+  cornerMasks.visible = false;
+  for (const k of ["bl", "br"]) {
+    try {
+      if (cornerMasks[k]) cornerMasks[k].setVisible(false);
+    } catch (_e) {}
+  }
+}
+
+/** 把遮罩贴到当前上屏的视口矩形的两个下角；target 为 null 表示没有需要遮的视口。 */
+function applyCornerMasks(target) {
+  if (!target) {
+    hideCornerMasks();
+    return;
+  }
+  const mainWin = getMainWindow();
+  if (!mainWin) return;
+  const { rect, corners } = target;
+  // color 是**聊天区**底色（外壳背后那层），不是面板背景 —— 见 cornerMaskUrl 的注释。
+  const color = safeCssColor(corners.color);
+  const shadow = safeCssShadow(corners.shadow);
+  // 半径不能超过视口的一半，否则两个遮罩会重叠、形状也不再是「角」。
+  const cap = Math.floor(Math.min(rect.width, rect.height) / 2);
+  const radii = { bl: Math.min(Math.max(0, Math.round(corners.bl) || 0), cap), br: Math.min(Math.max(0, Math.round(corners.br) || 0), cap) };
+
+  if (!cornerMasks.bl) {
+    cornerMasks.bl = makeCornerMask();
+    cornerMasks.br = makeCornerMask();
+    cornerMasks.orderDirty = true;
+  }
+
+  for (const k of ["bl", "br"]) {
+    const view = cornerMasks[k];
+    const r = radii[k];
+    if (!view) continue;
+    if (r <= 0) {
+      try {
+        view.setVisible(false);
+      } catch (_e) {}
+      continue;
+    }
+    const sig = `${k}|${r}|${color}|${shadow}`;
+    if (cornerMasks.loaded[k] !== sig) {
+      cornerMasks.loaded[k] = sig;
+      // 半径 / 底色 / 投影任一变了才重载（明暗切换会全变；拖拽改宽度都不变，所以不会白闪）
+      try {
+        void view.webContents.loadURL(cornerMaskUrl(k, r, color, shadow));
+      } catch (_e) {}
+    }
+    try {
+      view.setBounds({
+        x: k === "bl" ? rect.x : rect.x + rect.width - r,
+        y: rect.y + rect.height - r,
+        width: r,
+        height: r,
+      });
+      view.setVisible(true);
+    } catch (_e) {}
+  }
+  cornerMasks.visible = true;
+  if (cornerMasks.orderDirty) raiseCornerMasks();
+}
+
+function destroyCornerMasks() {
+  for (const k of ["bl", "br"]) {
+    const v = cornerMasks[k];
+    cornerMasks[k] = null;
+    cornerMasks.loaded[k] = "";
+    if (!v) continue;
+    try {
+      const mainWin = getMainWindow();
+      if (mainWin) mainWin.contentView.removeChildView(v);
+    } catch (_e) {}
+    try {
+      v.webContents.close();
+    } catch (_e) {}
+  }
+  cornerMasks.visible = false;
+  cornerMasks.orderDirty = true;
+}
+
 function applyBounds() {
+  /** 本轮该把底部反圆角遮罩贴到哪个矩形上（至多一个上屏视口，见 cornerMasks 注释）。 */
+  let maskTarget = null;
   for (const [wid, win] of windows) {
     const conv = presentingConvForWindow(wid);
     const onscreen = !!conv && hasArea(conv.bounds);
@@ -329,6 +529,14 @@ function applyBounds() {
     const real = onscreen ? roundRect(conv.bounds) : hiddenBoundsFor(win);
     try {
       win.view.setBounds(real);
+      // 浏览器视图自身的圆角。cobrowser 分栏现在传 0（铺满 + 顶部直角），底部两角由
+      // cornerMasks 那两个反圆角遮罩来做 —— 原因见 cornerMasks 的长注释。这条通路仍然保留：
+      // 它是逐消费者的（全屏浏览器同样传 0，将来若有场景需要统一圆角，改传值即可）。
+      const radius = onscreen ? Math.max(0, Number(conv && conv.radius) || 0) : 0;
+      if (typeof win.view.setBorderRadius === "function" && win._radius !== radius) {
+        win.view.setBorderRadius(radius);
+        win._radius = radius;
+      }
       if (typeof win.view.setVisible === "function") win.view.setVisible(onscreen);
       // 由隐藏切到显示时补一帧 setBounds，规避 WebContentsView 重显偶发黑帧（内容未合成）。
       if (onscreen && win._shown !== true) {
@@ -340,8 +548,12 @@ function applyBounds() {
         }, 0);
       }
       win._shown = onscreen;
+      // 遮罩跟着上屏的那个视口走。窗口下屏 / 视口被弹窗或浮层藏起来时 onscreen 为 false，
+      // 遮罩也就跟着隐藏 —— 否则它会浮在 DOM 定格图和弹窗上面，露出两个突兀的小方块。
+      if (onscreen && conv && conv.corners) maskTarget = { rect: real, corners: conv.corners };
     } catch (_e) {}
   }
+  applyCornerMasks(maskTarget);
 }
 
 // ── 广播 ─────────────────────────────────────────────────────────────────────
@@ -647,7 +859,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
     /** agent 预声明策略被就地应答掉的最近一条（供工具返回值留痕）。 */
     lastOverriddenDialog: null,
     /** 弹窗背景板（data:image/jpeg）。只在有挂起弹窗时非空，应答即清。 */
-    _dialogBackdrop: null,
+    _dialogStill: null,
     _shown: false,
   };
   windows.set(id, win);
@@ -699,6 +911,8 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
 
   try {
     mainWin.contentView.addChildView(view);
+    // 新加的子 view 在最顶层，会压住底部遮罩 —— 标记待重排，下一次 applyBounds 把遮罩提回去。
+    cornerMasks.orderDirty = true;
   } catch (e) {
     windows.delete(id);
     throw e;
@@ -1058,7 +1272,10 @@ let dialogProtocolReady = false;
  *  所以这条超时不是优化，是安全绳。 */
 const DIALOG_ANSWER_TIMEOUT_MS = 120 * 1000;
 
-/** 抓一张「页面此刻的样子」当弹窗背景板。
+/** 抓一张「页面此刻的样子」当视口定格图。
+ *
+ *  两个消费场景，同一张图：① 弹窗挂起（页面冻着等应答）② DOM 浮层要浮到视口上（原生视图
+ *  必须让位）。两者都得先把画面留住再把原生视图挪开，否则面板会闪出一块空白。
  *
  *  **必须用 webContents.capturePage()，绝不能用本文件里的 capturePng()** —— 后者先试 CDP 的
  *  Page.captureScreenshot，而那条路在渲染器被同步 XHR 冻住时**永远不返回**（实测 /tmp/dp17：
@@ -1072,7 +1289,7 @@ const DIALOG_ANSWER_TIMEOUT_MS = 120 * 1000;
  *  另一条路（DOM 半透明遮罩盖住原生视图）是不可能的，已实测：主窗口的 contentView.children 里
  *  **只有子 view**，BrowserWindow 自己的 webContents 不在其中 —— 它是窗口底层，任何 addChildView
  *  的 view 都合成在它之上，没有哪个 index 能把浏览器视图塞到 DOM 底下。 */
-async function captureDialogBackdrop(win) {
+async function captureViewportStill(win) {
   try {
     const img = await Promise.race([win.view.webContents.capturePage(), waitMs(1000).then(() => null)]);
     if (!img || img.isEmpty()) return null;
@@ -1135,7 +1352,7 @@ async function onDialogRequest(req) {
   }
 
   // **在登记 pendingDialog 之前抓**：面板拿到 backdrop 才会把原生视图挪开，顺序反了会闪一下空白。
-  win._dialogBackdrop = await captureDialogBackdrop(win);
+  win._dialogStill = await captureViewportStill(win);
 
   // **把键盘焦点交回渲染层**，否则面板上那个弹窗按 Esc 没有反应。
   //
@@ -1159,7 +1376,7 @@ async function onDialogRequest(req) {
       dialogWaiters.delete(requestId);
       if (win.pendingDialog && win.pendingDialog.requestId === requestId) {
         win.pendingDialog = null;
-        win._dialogBackdrop = null;
+        win._dialogStill = null;
         broadcastWindowConvs(win.id); // 让面板把弹窗收起来
       }
       resolve(dialogJson({ result: !!accepted, text: accepted ? (text == null ? dflt : String(text)) : null }));
@@ -1972,6 +2189,20 @@ async function runCommand(command, a, gkey, ctx) {
     // 渲染层：锚点跟随 / 显隐（每对话列各自的 bounds/visible，互不影响别列）
     case "view.setBounds": {
       conv.bounds = { x: a.x || 0, y: a.y || 0, width: a.width || 0, height: a.height || 0 };
+      // 圆角由**消费者**说了算：cobrowser 分栏把网页做成一张内缩的卡片（带圆角），
+      // 顶栏的全屏浏览器则是贴边铺满（0）。所以它跟着锚点矩形一起来，不写死在建窗时。
+      conv.radius = Math.max(0, Number(a.radius) || 0);
+      // corners：底部两角的反圆角遮罩配置（半径 + 面板背景色）。渲染层从 CSS 变量读，
+      // 明暗主题切换时会重发，所以颜色跟着主题走。缺省 = 不遮。
+      conv.corners =
+        a.corners && typeof a.corners === "object"
+          ? {
+              bl: Number(a.corners.bl) || 0,
+              br: Number(a.corners.br) || 0,
+              color: String(a.corners.color || ""),
+              shadow: String(a.corners.shadow || ""),
+            }
+          : null;
       applyBounds();
       return { ok: true };
     }
@@ -1981,15 +2212,19 @@ async function runCommand(command, a, gkey, ctx) {
       return { ok: true };
     }
 
-    /** 弹窗背景板：有挂起弹窗时，把「页面被冻住那一刻的画面」交给面板当底图。
+    /** 视口定格图：把「网页此刻的画面」交给面板当底图，好让原生视图先挪开。
      *
      *  归在**本地视图管线**这一类（和 setBounds / setVisible 同列），不走服务器中继：它的存在
      *  理由只有一个 —— 本机原生 WebContentsView 盖在所有 DOM 之上，要让弹窗可见就得把它挪开，
      *  挪开就得有东西顶住背景。跨机场景根本不需要：那边看到的中继画面本身就是定格的页面。
      *  走中继反而要让一张几十 KB 的 JPEG 绕一圈网络，没有任何收益。 */
-    case "view.dialogBackdrop": {
+    case "view.viewportStill": {
       const dw = activeWindowOf(gkey);
-      return { ok: true, backdrop: (dw && dw._dialogBackdrop) || null };
+      if (!dw) return { ok: true, still: null };
+      // 弹窗挂起时页面是**冻住**的，那一刻已经抓过一张（onDialogRequest 里），直接复用：
+      // 重抓一次内容完全相同，纯属浪费；更要紧的是别让两条让位路径各抓各的、互相覆盖。
+      if (dw._dialogStill) return { ok: true, still: dw._dialogStill };
+      return { ok: true, still: await captureViewportStill(dw) };
     }
 
     // UI 消费者引用计数：只表示「此刻有没有人在看」，用于 GC 不回收正在用的资源。
@@ -2470,7 +2705,7 @@ async function execCommand(command, args, ctx) {
   const isControlOrMeta =
     command === "view.setBounds" ||
     command === "view.setVisible" ||
-    command === "view.dialogBackdrop" ||
+    command === "view.viewportStill" ||
     command === "control.takeover" ||
     command === "control.resume" ||
     command === "control.get" ||
@@ -2639,6 +2874,7 @@ function stopBridgeServer() {
 }
 
 function destroyAll() {
+  destroyCornerMasks();
   for (const wid of Array.from(windows.keys())) destroyWindow(wid);
   convs.clear();
   stopBridgeServer();
