@@ -245,6 +245,12 @@ def _locate_runtime_binary() -> Optional[Path]:
     return None
 
 
+#: 打本机 core 一律绕开 http_proxy/ALL_PROXY。urllib 默认连 127.0.0.1 也走代理，
+#: 于是设了代理的机器上 _runtime_healthy() 恒为 False：CLI 认定"本机没有 core"，
+#: 再拉起一个 —— 多实例打架的成因之一。只对本机连接生效，打远端服务器仍走代理。
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _request(
     path: str,
     method: str = "GET",
@@ -261,7 +267,7 @@ def _request(
         headers={"Content-Type": "application/json"},
         method=method,
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _LOCAL_OPENER.open(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8")
     return json.loads(raw) if raw else {}
 
@@ -279,7 +285,7 @@ def fetch_core_runtime_info(timeout: int = 25) -> Dict[str, Any]:
 def _runtime_healthy() -> bool:
     try:
         req = urllib.request.Request(url=f"{RUNTIME_BASE_URL}/health", method="GET")
-        with urllib.request.urlopen(req, timeout=1) as resp:
+        with _LOCAL_OPENER.open(req, timeout=1) as resp:
             return resp.status == 200
     except Exception:
         return False
@@ -304,7 +310,11 @@ _CORE_SPAWN_STRIP_ENV = frozenset(
 
 
 def _env_for_core_spawn() -> dict:
-    return {k: v for k, v in os.environ.items() if k not in _CORE_SPAWN_STRIP_ENV}
+    env = {k: v for k, v in os.environ.items() if k not in _CORE_SPAWN_STRIP_ENV}
+    # 让 core 在 /health 与锁文件里自报"我是 CLI 起的"。三种启动方式进程名各不相同，
+    # 停止方（桌面端设置页 / flops core stop）靠这个字段才能说清关掉的是谁。
+    env["FLOPS_CORE_LAUNCHER"] = "cli"
+    return env
 
 
 def _spawn_runtime_subprocess() -> None:
@@ -435,6 +445,33 @@ def _get_listener_pids_on_port(port: int) -> List[int]:
     return sorted(pids)
 
 
+def _pid_is_zombie(pid: int) -> bool:
+    if sys.platform.startswith("win"):
+        return False
+    try:
+        out = subprocess.check_output(
+            ["ps", "-o", "state=", "-p", str(pid)],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+    except (subprocess.CalledProcessError, FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return False
+    return out.strip().upper().startswith("Z")
+
+
+def _reap_if_child(pid: int) -> None:
+    """目标若是本进程的子进程就回收它。
+
+    交互模式下 CLI 会亲手 spawn core（``_spawn_runtime_subprocess`` 用 Popen 且从不
+    wait），随后同一个会话里执行 ``/core restart`` 杀掉它 —— 不回收就会留下僵尸。
+    """
+    try:
+        os.waitpid(pid, os.WNOHANG)
+    except (ChildProcessError, OSError):
+        pass
+
+
 def _pid_exists(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -442,6 +479,12 @@ def _pid_exists(pid: int) -> bool:
         return False
     except PermissionError:
         return True
+    # 僵尸进程已经死了，但在被父进程回收前 os.kill(pid, 0) 依然成功。若不识别，
+    # "杀完确认"这一步会把已死的 core 判成"仍未退出"，报一个假失败。
+    # 顺序要紧：先判再回收 —— 回收之后进程彻底消失，就再也看不出它曾是僵尸。
+    if _pid_is_zombie(pid):
+        _reap_if_child(pid)
+        return False
     return True
 
 
@@ -457,7 +500,8 @@ def _signal_pid(pid: int, sig: int) -> None:
 def _kill_pid_hard(pid: int) -> None:
     if sys.platform.startswith("win"):
         subprocess.run(
-            ["taskkill", "/F", "/PID", str(pid)],
+            # /T 连子进程一起收：Windows 没有 SIGTERM，core 的优雅清理指望不上
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=20,
@@ -467,46 +511,188 @@ def _kill_pid_hard(pid: int) -> None:
         _signal_pid(pid, signal.SIGKILL)
 
 
-def run_core_restart() -> int:
-    """结束监听 core 端口的进程并重新拉起 runtime（不调用 core 的 shutdown API）。"""
-    port = _parse_runtime_port()
-    me = os.getpid()
-    was_healthy = _runtime_healthy()
-    pids = [p for p in _get_listener_pids_on_port(port) if p != me and p > 0]
+# ── 定位本机 core ────────────────────────────────────────────────────────────
+#
+# 三种启动方式进程名各不相同（yarn dev 的 Python / 发行版 flops-core / CLI 拉起的
+# 二者之一），按名字找注定漏。线索按可靠性取三条：/health 自报 → 锁文件 → 端口扫。
 
-    if not pids and was_healthy:
+CORE_LOCK_FILE = Path.home() / ".flops-desktop" / "runtime.pid"
+
+_LAUNCHER_LABELS = {
+    "desktop-dev": "开发模式（yarn dev）",
+    "desktop-packaged": "桌面端 / 开机启动",
+    "cli": "命令行（flops）",
+    "manual": "手动启动",
+}
+
+
+def _describe_core(info: Dict[str, Any]) -> str:
+    if not isinstance(info, dict) or not info.get("pid"):
+        return "未知实例"
+    launcher = _LAUNCHER_LABELS.get(str(info.get("launcher") or ""), str(info.get("launcher") or "未知来源"))
+    version = info.get("core_version") or "版本未知"
+    return f"pid={info['pid']}（{launcher}，core {version}）"
+
+
+def _read_core_lock_file() -> Optional[Dict[str, Any]]:
+    try:
+        data = json.loads(CORE_LOCK_FILE.read_text(encoding="utf-8") or "{}")
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    try:
+        pid = int(data.get("pid") or 0)
+    except (TypeError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    data["pid"] = pid
+    return data
+
+
+def _fetch_core_identity() -> Optional[Dict[str, Any]]:
+    """/health 自报的身份。新版含 pid/launcher；旧版只有 {"ok": true}。"""
+    try:
+        data = _request("/health", timeout=3)
+    except (OSError, urllib.error.HTTPError, ValueError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _resolve_core_pids(port: int) -> List[Dict[str, Any]]:
+    me = os.getpid()
+    found: Dict[int, Dict[str, Any]] = {}
+
+    def add(pid: Any, info: Dict[str, Any]) -> None:
+        try:
+            n = int(pid)
+        except (TypeError, ValueError):
+            return
+        if n <= 0 or n == me or n in found:
+            return
+        found[n] = {**info, "pid": n}
+
+    identity = _fetch_core_identity()
+    if identity and identity.get("pid"):
+        add(identity["pid"], {**identity, "source": "health"})
+
+    lock = _read_core_lock_file()
+    if lock and _pid_exists(lock["pid"]):
+        add(lock["pid"], {**lock, "source": "lock_file"})
+
+    for pid in _get_listener_pids_on_port(port):
+        add(pid, {"source": "port_scan"})
+
+    return list(found.values())
+
+
+def _request_core_shutdown() -> bool:
+    """请 core 自己优雅退出。
+
+    这一步不能省：后台任务用 start_new_session=True 起、PTY 用 os.setsid()，
+    都不在 core 的进程组里，外部杀进程组带不走它们；只有 core 自己的
+    bg_task_registry.shutdown() / terminal shutdown 能收干净。
+    """
+    try:
+        _request("/core/runtime/shutdown", method="POST", payload={}, timeout=5)
+        return True
+    except urllib.error.HTTPError as exc:
+        # 旧版 core 只注册 /v1/*
+        if exc.code == 404:
+            try:
+                _request("/v1/runtime/shutdown", method="POST", payload={}, timeout=5)
+                return True
+            except (OSError, urllib.error.HTTPError, ValueError, json.JSONDecodeError):
+                return False
+        return False
+    except (OSError, ValueError, json.JSONDecodeError):
+        return False
+
+
+def _wait_until(predicate, timeout: float, interval: float = 0.15) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return predicate()
+
+
+def _terminate_core_processes(targets: List[Dict[str, Any]], label: str) -> None:
+    """SIGTERM → 等 → SIGKILL。先 SIGTERM 是为了让 core 跑完自己的清理。"""
+    pids = [int(t["pid"]) for t in targets]
+    if not pids:
+        return
+    print(f"[{label}] 结束进程: {', '.join(_describe_core(t) for t in targets)}", file=sys.stderr)
+    for pid in pids:
+        if sys.platform.startswith("win"):
+            _kill_pid_hard(pid)
+        else:
+            _signal_pid(pid, signal.SIGTERM)
+
+    _wait_until(lambda: not [p for p in pids if _pid_exists(p)], timeout=8.0)
+    alive = [p for p in pids if _pid_exists(p)]
+    if alive:
+        print(f"[{label}] 仍在运行，强制结束: {alive}", file=sys.stderr)
+        for pid in alive:
+            _kill_pid_hard(pid)
+        _wait_until(lambda: not [p for p in pids if _pid_exists(p)], timeout=3.0)
+
+
+def _stop_local_core(label: str) -> int:
+    """停掉本机 core：定位 → 协作式 → 强杀。返回 0 表示端口已空出来。
+
+    与桌面端 main/runtime.js 的 stopCoreServiceFromUi 同一套语义，务必同步演进。
+    """
+    port = _parse_runtime_port()
+    was_healthy = _runtime_healthy()
+    targets = _resolve_core_pids(port)
+
+    if not was_healthy and not targets:
+        print(f"[{label}] 端口 {port} 上无监听进程，本机 core 已处于停止状态。", file=sys.stderr)
+        return 0
+
+    if was_healthy:
         print(
-            f"[restart] /health 仍成功，但无法解析占用端口 {port} 的进程。"
+            f"[{label}] 请求 core 优雅停机（清理后台任务与终端会话）"
+            + (f"：{_describe_core(targets[0])}" if targets else ""),
+            file=sys.stderr,
+        )
+        if _request_core_shutdown():
+            if _wait_until(lambda: not _runtime_healthy(), timeout=8.0):
+                # 端口空出来（server_close）与进程退出之间隔着一段清理，先给它走完；
+                # 真卡在清理里不退的才动手 —— 留着会挡住下次启动的单实例守卫。
+                pids = [int(t["pid"]) for t in targets]
+                _wait_until(lambda: not [p for p in pids if _pid_exists(p)], timeout=5.0)
+                lingering = [t for t in targets if _pid_exists(int(t["pid"]))]
+                if lingering:
+                    print(f"[{label}] 端口已释放但进程仍在，补一刀。", file=sys.stderr)
+                    _terminate_core_processes(lingering, label)
+                print(f"[{label}] 本机 core 已优雅停止。", file=sys.stderr)
+                return 0
+        print(f"[{label}] 优雅停机未在超时内完成，改为强制结束。", file=sys.stderr)
+
+    if not targets:
+        print(
+            f"[{label}] core 仍在响应，但无法解析占用端口 {port} 的进程。"
             " 请安装 lsof（macOS/Linux）或确保可用 ss/fuser（Linux），"
             "或手动结束监听该端口的进程后再执行。",
             file=sys.stderr,
         )
         return 1
 
-    if pids:
-        print(f"[restart] 结束监听端口 {port} 的进程: {pids}", file=sys.stderr)
-        for pid in pids:
-            _signal_pid(pid, signal.SIGTERM)
-        deadline = time.time() + 6.0
-        while time.time() < deadline:
-            alive = [p for p in pids if _pid_exists(p)]
-            if not alive:
-                break
-            time.sleep(0.15)
-        alive = [p for p in pids if _pid_exists(p)]
-        if alive:
-            print(f"[restart] 仍在运行，强制结束: {alive}", file=sys.stderr)
-            for pid in alive:
-                _kill_pid_hard(pid)
-            time.sleep(0.25)
-    else:
-        print(f"[restart] 端口 {port} 上无监听进程，将直接启动 core。", file=sys.stderr)
+    _terminate_core_processes(targets, label)
 
-    deadline = time.time() + 8.0
-    while time.time() < deadline and _runtime_healthy():
-        time.sleep(0.1)
-    if _runtime_healthy():
-        print("[restart] 旧进程仍未退出，请手动检查后重试。", file=sys.stderr)
+    if not _wait_until(lambda: not _runtime_healthy(), timeout=8.0):
+        print(f"[{label}] 旧进程仍未退出，请手动检查后重试。", file=sys.stderr)
+        return 1
+    return 0
+
+
+def run_core_restart() -> int:
+    """停掉本机 core（协作式优先，超时强杀）并重新拉起 runtime。"""
+    if _stop_local_core("restart") != 0:
         return 1
 
     try:
@@ -526,48 +712,10 @@ def run_core_restart() -> int:
 
 
 def run_core_stop() -> int:
-    """结束监听 core 端口的进程，不重新拉起（便于改用手动 python runtime.py / 发行版外调试）。"""
-    port = _parse_runtime_port()
-    me = os.getpid()
-    was_healthy = _runtime_healthy()
-    pids = [p for p in _get_listener_pids_on_port(port) if p != me and p > 0]
-
-    if not pids and was_healthy:
-        print(
-            f"[stop] /health 仍成功，但无法解析占用端口 {port} 的进程。"
-            " 请安装 lsof（macOS/Linux）或确保可用 ss/fuser（Linux），"
-            "或手动结束监听该端口的进程后再执行。",
-            file=sys.stderr,
-        )
-        return 1
-
-    if not pids:
-        print(f"[stop] 端口 {port} 上无监听进程，本机 core 已处于停止状态。", file=sys.stderr)
-        return 0
-
-    print(f"[stop] 结束监听端口 {port} 的进程: {pids}", file=sys.stderr)
-    for pid in pids:
-        _signal_pid(pid, signal.SIGTERM)
-    deadline = time.time() + 6.0
-    while time.time() < deadline:
-        alive = [p for p in pids if _pid_exists(p)]
-        if not alive:
-            break
-        time.sleep(0.15)
-    alive = [p for p in pids if _pid_exists(p)]
-    if alive:
-        print(f"[stop] 仍在运行，强制结束: {alive}", file=sys.stderr)
-        for pid in alive:
-            _kill_pid_hard(pid)
-        time.sleep(0.25)
-
-    deadline = time.time() + 8.0
-    while time.time() < deadline and _runtime_healthy():
-        time.sleep(0.1)
-    if _runtime_healthy():
-        print("[stop] 旧进程仍未退出，请手动检查后重试。", file=sys.stderr)
-        return 1
-
+    """停掉本机 core，不重新拉起（便于改用手动 python runtime.py / 发行版外调试）。"""
+    rc = _stop_local_core("stop")
+    if rc != 0:
+        return rc
     print(
         "[stop] 本机 core 已停止。可手动启动源码 core，例如在 FlopsDesktop 目录："
         "PYTHONPATH=. python3 python_core/runtime.py",

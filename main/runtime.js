@@ -450,8 +450,12 @@ async function stopCoreServiceFromUi() {
   const shutdown = await requestRuntimeShutdownBestEffort();
 
   if (shutdown.ok && !(await isRuntimeReachable())) {
-    // 协作式成功。仍要确认进程真的退了：serve_forever 退出后卡在清理里的 core
-    // 会让端口空出来但进程还在，下次启动会被单实例守卫挡住。
+    // 协作式成功。仍要确认进程真的退了：端口空出来（server_close）与进程退出之间
+    // 隔着一段清理，先给它走完；真卡在清理里不退的才补刀 —— 留着会挡住下次启动的
+    // 单实例守卫。
+    for (const target of targets) {
+      await coreProcess.waitForPidExit(target.pid, 5000);
+    }
     const lingering = targets.filter((t) => coreProcess.pidAlive(t.pid));
     for (const target of lingering) {
       await coreProcess.terminateCoreProcess(target.pid, { graceMs: 3000 });

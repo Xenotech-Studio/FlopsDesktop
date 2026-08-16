@@ -87,6 +87,26 @@ function pidAliveRaw(pid) {
 }
 
 /**
+ * 等子进程真正退出。
+ *
+ * 断言"死了没"不能用 signal 0：这些假 core 是本测试进程的子进程，退出后到被
+ * libuv 回收之间是僵尸，signal 0 照样成功。用 'exit' 事件才是独立可信的判据
+ * （也避免拿被测代码自己的 pidAlive 去验它自己）。
+ */
+function waitForChildExit(child, timeoutMs = 8000) {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve(true);
+  }
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), timeoutMs);
+    child.once("exit", () => {
+      clearTimeout(timer);
+      resolve(true);
+    });
+  });
+}
+
+/**
  * 起一个占端口的假 core。
  *
  * 用假 core 而不是真 core，是为了能精确制造各种"不听话"的姿态（不理 SIGTERM、
@@ -120,6 +140,11 @@ function spawnFakeCore({ port, detached, gracefulMarkerPath, ignoreSigterm, exit
   const child = spawn(process.execPath, ["-e", script], {
     stdio: ["ignore", "pipe", "pipe"],
     detached: Boolean(detached),
+  });
+  // 内核给出的死因，独立于被测代码自己的记账：signal="SIGKILL" 才算真的被强杀，
+  // code=0 才算它自己优雅退的。只看 terminateCoreProcess 返回的 mode 是自证。
+  child.exitInfo = new Promise((resolve) => {
+    child.once("exit", (code, signal) => resolve({ code, signal }));
   });
   return new Promise((resolve, reject) => {
     let out = "";
@@ -256,6 +281,9 @@ test("terminateCoreProcess：先 SIGTERM，让 core 有机会自己清理", asyn
       fs.existsSync(marker),
       "SIGTERM 必须先送达并让目标跑完清理——直接 SIGKILL 会把后台任务/PTY 留成孤儿",
     );
+    const { code, signal } = await child.exitInfo;
+    assert.strictEqual(signal, null, `不该是被信号打死的，实得 ${signal}`);
+    assert.strictEqual(code, 0, "应当是目标自己 exit(0) 退出的");
   } finally {
     if (fs.existsSync(marker)) fs.unlinkSync(marker);
     if (pidAliveRaw(child.pid)) child.kill("SIGKILL");
@@ -270,7 +298,9 @@ test("terminateCoreProcess：SIGTERM 无效时升级到 SIGKILL", async () => {
     const result = await coreProcess.terminateCoreProcess(child.pid, { graceMs: 1200 });
     assert.strictEqual(result.ok, true);
     assert.strictEqual(result.mode, "killed", "赖着不走的必须被强杀");
-    assert.strictEqual(pidAliveRaw(child.pid), false);
+    assert.strictEqual(await waitForChildExit(child, 2000), true, "进程必须真的没了");
+    const { signal } = await child.exitInfo;
+    assert.strictEqual(signal, "SIGKILL", `必须是被 SIGKILL 打死的，实得 ${signal}`);
   } finally {
     if (pidAliveRaw(child.pid)) child.kill("SIGKILL");
   }
@@ -348,7 +378,9 @@ test("stopCoreServiceFromUi：core 不配合时升级强杀（这是旧实现放
     assert.strictEqual(result.stage, "force");
     assert.strictEqual(result.mode, "force_killed");
     assert.ok(result.killed.length > 0, "应报出实际被强杀的目标");
-    assert.strictEqual(pidAliveRaw(child.pid), false, "进程必须真的没了");
+    assert.strictEqual(await waitForChildExit(child, 2000), true, "进程必须真的没了");
+    const { signal } = await child.exitInfo;
+    assert.strictEqual(signal, "SIGKILL", `必须是被 SIGKILL 打死的，实得 ${signal}`);
   } finally {
     if (pidAliveRaw(child.pid)) child.kill("SIGKILL");
   }

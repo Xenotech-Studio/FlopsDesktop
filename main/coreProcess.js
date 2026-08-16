@@ -89,11 +89,23 @@ function pidAlive(pid) {
   }
   try {
     process.kill(n, 0);
-    return true;
   } catch (error) {
     // EPERM = 进程在但不属于我们；ESRCH = 真没了
     return Boolean(error && error.code === "EPERM");
   }
+  // 僵尸（已退出、尚未被父进程回收）对 signal 0 依然应答。不识别的话，
+  // "杀完确认"会把已死的 core 判成"仍未退出"，报一个假失败。
+  const state = runCommand("ps", ["-o", "state=", "-p", String(n)], 8000);
+  if (state === null) {
+    // ps 跑不起来：无从判断，按"还在"处理，交给上层的端口探测兜底
+    return true;
+  }
+  const trimmed = state.trim().toUpperCase();
+  if (!trimmed) {
+    // 进程表里已经没有它了（signal 0 与这次 ps 之间刚被回收）
+    return false;
+  }
+  return !trimmed.startsWith("Z");
 }
 
 function runCommand(command, args, timeoutMs = 15000) {
