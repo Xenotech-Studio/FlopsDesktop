@@ -7029,7 +7029,16 @@ html[data-theme="dark"] .composer-attach-menu {
      从外壳圆角里戳出两个方角。 */
   border-bottom-left-radius: var(--cobrowser-corner);
   border-bottom-right-radius: var(--cobrowser-corner);
-  /* 抓图尺寸就是被挪走那个视图的尺寸，直接铺满不做裁切 */
+  /* **width/height 必须显式写，不能只靠 inset:0。**
+     `<img>` 是替换元素：绝对定位下 width:auto 解析为**固有宽度**，此时 left/right/width 过约束、
+     right 被忽略 —— 即 inset:0 只把它定位到左上角，**根本不拉伸**（实测：容器 200×100、图片
+     自然尺寸 400×200，只写 inset:0 渲染成 400×200；加上这两行才是 200×100）。
+     而 capturePage() 在 Retina 上返回的是**物理像素**（实测 scaleFactor=2 时，320×200 的视口
+     抓出来是 640×400）。两者叠加，定格图就按 640×400 渲染，比视口整整大一倍。
+     1x 屏上抓图尺寸恰好等于视口逻辑尺寸，bug 完全隐形 —— 换到 Retina 才显形。
+     抓图仍保持 2x（更清晰），显示尺寸交给容器。 */
+  width: 100%;
+  height: 100%;
   object-fit: fill;
   pointer-events: none;
   user-select: none;
