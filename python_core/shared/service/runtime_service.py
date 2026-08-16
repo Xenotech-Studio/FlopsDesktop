@@ -5121,7 +5121,12 @@ class RuntimeService:
         if tool_name == "local_browser_navigate":
             return call_browser(
                 "navigate",
-                {"url": a.get("url"), "action": a.get("action"), "new_tab": bool(a.get("new_tab"))},
+                {
+                    "url": a.get("url"),
+                    "action": a.get("action"),
+                    "new_tab": bool(a.get("new_tab")),
+                    "window_id": a.get("window_id"),
+                },
                 conversation_id=cid,
             )
         if tool_name == "local_browser_read":
@@ -5133,7 +5138,7 @@ class RuntimeService:
         if tool_name == "local_browser_click":
             # on_dialog：这一步若触发页面确认框怎么答（覆盖层同步应答，不产生原生框）
             return call_browser(
-                "click", {"ref": a.get("ref"), "on_dialog": a.get("on_dialog")}, conversation_id=cid
+                "click", {"ref": a.get("ref"), "on_dialog": a.get("on_dialog"), "window_id": a.get("window_id")}, conversation_id=cid
             )
         if tool_name == "local_browser_handle_dialog":
             # 应答页面弹出的 alert/confirm。accept 缺省视为「确定」。
@@ -5151,7 +5156,7 @@ class RuntimeService:
             )
         if tool_name == "local_browser_hover":
             # 只把鼠标移上去、不按下：用于触发「hover 才显形」的行内按钮 / 下拉菜单 / tooltip。
-            return call_browser("hover", {"ref": a.get("ref")}, conversation_id=cid)
+            return call_browser("hover", {"ref": a.get("ref"), "window_id": a.get("window_id")}, conversation_id=cid)
         if tool_name == "local_browser_type":
             return call_browser(
                 "type",
@@ -5161,17 +5166,18 @@ class RuntimeService:
                     "submit": bool(a.get("submit")),
                     "clear": a.get("clear", True),
                     "on_dialog": a.get("on_dialog"),
+                    "window_id": a.get("window_id"),
                 },
                 conversation_id=cid,
             )
         if tool_name == "local_browser_scroll":
             return call_browser(
                 "scroll",
-                {"direction": a.get("direction") or "down", "amount": a.get("amount")},
+                {"direction": a.get("direction") or "down", "amount": a.get("amount"), "window_id": a.get("window_id")},
                 conversation_id=cid,
             )
         if tool_name == "local_browser_press_key":
-            return call_browser("press_key", {"key": a.get("key") or "Enter", "on_dialog": a.get("on_dialog")}, conversation_id=cid)
+            return call_browser("press_key", {"key": a.get("key") or "Enter", "on_dialog": a.get("on_dialog"), "window_id": a.get("window_id")}, conversation_id=cid)
         if tool_name == "local_browser_tabs":
             op = str(a.get("op") or "list").strip()
             cmd = {
