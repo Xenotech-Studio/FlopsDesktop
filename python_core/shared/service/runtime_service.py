@@ -5085,7 +5085,12 @@ class RuntimeService:
             return {"ok": False, "error": "内建浏览器不可用：请在 FlopsDesktop 应用内运行执行端。"}
 
         if tool_name == "local_browser_screenshot":
-            res = call_browser("screenshot", {"id": a.get("tab_id")}, timeout=30.0, conversation_id=cid)
+            res = call_browser(
+                "screenshot",
+                {"id": a.get("tab_id"), "window_id": a.get("window_id")},
+                timeout=30.0,
+                conversation_id=cid,
+            )
             if not res.get("ok"):
                 return res
             b64 = res.get("base64") or ""
@@ -5122,7 +5127,7 @@ class RuntimeService:
         if tool_name == "local_browser_read":
             return call_browser(
                 "read",
-                {"max_chars": a.get("max_chars"), "max_elements": a.get("max_elements")},
+                {"max_chars": a.get("max_chars"), "max_elements": a.get("max_elements"), "window_id": a.get("window_id")},
                 conversation_id=cid,
             )
         if tool_name == "local_browser_click":
@@ -5141,7 +5146,7 @@ class RuntimeService:
             # 按 selector / 文本查任意元素并当场分配 ref —— 把「寻址」从 read 的可交互判定里解耦。
             return call_browser(
                 "query",
-                {"selector": a.get("selector"), "text": a.get("text"), "limit": a.get("limit")},
+                {"selector": a.get("selector"), "text": a.get("text"), "limit": a.get("limit"), "window_id": a.get("window_id")},
                 conversation_id=cid,
             )
         if tool_name == "local_browser_hover":

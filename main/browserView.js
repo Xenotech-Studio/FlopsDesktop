@@ -137,11 +137,65 @@ function isLegacyWindowId(id) {
 }
 
 /** 去掉服务端记录里的执行端前缀，取回本机 object id。UI 传下来的是 `{executorId}:{objId}`。 */
+/** **接收外部 window_id 的统一入口**：剥掉执行端前缀，得到主进程 windows Map 用的短 id。
+ *
+ *  两种书写形式指的是同一个窗口：
+ *    短    `win-<16hex>`              —— windows Map 的键，也是主进程各命令的入参出参
+ *    完整  `{executor_id}:win-<16hex>` —— 服务端存储与跨设备视图用的形式（上报时拼出，
+ *                                        cobrowser_store.normalize_record 再兜一层）
+ *
+ *  **前缀不是唯一性的来源**，别把它当成命名空间隔离来理解：短 id 是 `crypto.randomBytes(8)`
+ *  ——64 位随机，本身就全局唯一。前缀承担的是另外两件事：
+ *    ① **自解释**：人和 agent 扫一眼就知道这个窗口长在哪台执行端，不必再去查一次注册表；
+ *    ② **legacy 兜底**：早期用过进程内自增 id（`win-1`、`win-27`，见 isLegacyWindowId），
+ *       那种才会跨机相撞，cobrowser_store 那条「避免不同机器的 win-1 互相覆盖」说的是它们。
+ *
+ *  规则很简单：**凡是接收外部 window_id 的入口，一律先过这个函数**。agent 手里的 id 可能
+ *  来自任意一种来源（工具返回值、服务端记录、引用、前端面板），而工具描述里都叫 window_id、
+ *  它分辨不出来 —— 与其要求调用方转换，不如在边界上一律归一。
+ *
+ *  取**最后一个**冒号之后，所以执行端 id 自身含冒号也不会切错。 */
 function normalizeObjectId(raw) {
   const s = String(raw || "").trim();
   if (!s) return "";
   const i = s.lastIndexOf(":");
   return i >= 0 ? s.slice(i + 1) : s;
+}
+
+/** 拼出完整形式：给 agent / 服务端 / 跨设备视图用的那一种。
+ *  之所以对外优先给完整形式，不是因为短 id 不够唯一（它是 64 位随机），而是因为完整形式
+ *  **自带「在哪台机器上」这条信息**，agent 拿到就能直接用、不必再查一次。
+ *  selfExecutorId 尚未注入（env.identify 之前）时退化成短 id —— 那时也确实没有前缀可拼。 */
+function globalWindowId(shortId) {
+  const sid = String(shortId || "").trim();
+  if (!sid) return "";
+  return selfExecutorId ? `${selfExecutorId}:${sid}` : sid;
+}
+
+/** 按 window_id 定位一个窗口；**windowId 为空则回落「本对话的活动窗口」**（＝旧行为，不变）。
+ *
+ *  两种书写形式都吃（见 normalizeObjectId：同一个窗口，前缀只是限定词）。本机注册表里找不到时，去服务端记录里捞该窗口的
+ *  url 并 **就地恢复** —— window 是持久对象、session 只是短命的 WebContentsView，所以引用一个
+ *  已经睡着（进程重启过 / 被 GC）的标签页应该把它唤回来，而不是回一句 no such window。
+ *  这条恢复路径与「影子标签点一下就回来」是同一套（ensureSession + 服务端记录里的 url）。
+ *
+ *  找不到任何依据时返回 null，由调用方决定报错措辞。 */
+async function resolveWindow(gkey, windowId, opts = {}) {
+  const wid = normalizeObjectId(windowId);
+  if (!wid) return await ensureActiveWindow(gkey, opts); // 缺省：旧行为原样保留
+
+  const alive = getWindow(wid);
+  if (alive) return alive;
+
+  // 没有活 session：查服务端记录拿 url 再恢复。查不到就不硬造一个空白页 —— 那会让
+  // 「引用了一个不存在的窗口」静默变成「凭空开了个 about:blank」，比报错更难查。
+  const recs = await fetchConvRecords(gkey);
+  const rec = recs.find((r) => normalizeObjectId(r.window_id) === wid);
+  if (!rec) return null;
+  return ensureSession(wid, {
+    ownerConvId: groupKeyOf(rec.owner_conversation_id || gkey),
+    url: rec.url,
+  });
 }
 
 // ── 对话视图态（消费者列，每对话一列）─────────────────────────────────────────
@@ -2308,13 +2362,15 @@ async function runCommand(command, a, gkey, ctx) {
       return { ok: true, id: win.id, ...convWindowsPayload(conv) };
     }
     case "tab.close": {
-      detachWindowFromConv(gkey, a.id);
+      detachWindowFromConv(gkey, normalizeObjectId(a.id));
       broadcastConvState(gkey);
       return { ok: true, ...convWindowsPayload(conv) };
     }
     case "tab.activate": {
-      if (conv.windowIds.includes(a.id)) {
-        conv.activeWindowId = a.id;
+      // 同样容忍完整 id：agent 可能拿的是 local_browser_windows 给的那一个（见 normalizeObjectId）。
+      const tid = normalizeObjectId(a.id);
+      if (conv.windowIds.includes(tid)) {
+        conv.activeWindowId = tid;
         applyBounds();
         broadcastConvState(gkey);
         return { ok: true, ...convWindowsPayload(conv) };
@@ -2328,6 +2384,12 @@ async function runCommand(command, a, gkey, ctx) {
         const w = getWindow(wid);
         return w
           ? {
+              // **两种形式都给**，并且把「到处能用的那一个」放在最显眼的名字上：
+              //   window_id  = 完整 id，可直接喂给任何接受 window_id 的工具（跨设备也认）
+              //   local_id   = 短 id，主进程内部键，调试/对账用
+              // 旧字段 windowId 保留不动：跨机中继与前端面板都在读它，改名是无谓的破坏。
+              window_id: globalWindowId(w.id),
+              local_id: w.id,
               windowId: w.id,
               executorId: w.executorId,
               owner: w.ownerConversationId,
@@ -2342,7 +2404,7 @@ async function runCommand(command, a, gkey, ctx) {
       return { ok: true, windows: items.filter(Boolean) };
     }
     case "conversations.forWindow": {
-      const w = getWindow(a.windowId);
+      const w = getWindow(normalizeObjectId(a.windowId));
       if (!w) return { ok: false, error: `no such window: ${a.windowId}` };
       const referencing = convsReferencingWindow(w.id);
       const interacting = referencing.filter((cid) => {
@@ -2351,6 +2413,8 @@ async function runCommand(command, a, gkey, ctx) {
       });
       return {
         ok: true,
+        window_id: globalWindowId(w.id), // 完整 id：可直接喂回任何接受 window_id 的工具
+        local_id: w.id,
         windowId: w.id,
         executorId: w.executorId,
         owner: w.ownerConversationId,
@@ -2364,18 +2428,18 @@ async function runCommand(command, a, gkey, ctx) {
     }
     case "window.share": {
       // 把已存在的窗口引用进目标对话（FlowDoc 式多对多）。target 默认 = 当前 ctx 对话。
-      const w = getWindow(a.windowId);
+      const w = getWindow(normalizeObjectId(a.windowId));
       if (!w) return { ok: false, error: `no such window: ${a.windowId}` };
       const target = groupKeyOf(a.conversationId != null ? a.conversationId : ctx.conversationId);
       attachWindowToConv(target, w.id, { active: !!a.active });
       broadcastConvState(target);
-      return { ok: true, windowId: w.id, conversationId: target };
+      return { ok: true, window_id: globalWindowId(w.id), local_id: w.id, windowId: w.id, conversationId: target };
     }
     case "window.unshare": {
       const target = groupKeyOf(a.conversationId != null ? a.conversationId : ctx.conversationId);
-      detachWindowFromConv(target, a.windowId);
+      detachWindowFromConv(target, normalizeObjectId(a.windowId));
       broadcastConvState(target);
-      return { ok: true, windowId: a.windowId, conversationId: target };
+      return { ok: true, window_id: globalWindowId(normalizeObjectId(a.windowId)), windowId: normalizeObjectId(a.windowId), conversationId: target };
     }
 
     // 导航 / 读取 / 操作 —— 面向 agent（也用于 UI go/reload）
@@ -2408,10 +2472,14 @@ async function runCommand(command, a, gkey, ctx) {
       return { ok: true, id: win.id, url: wc.getURL(), title: wc.getTitle() };
     }
     case "read": {
-      const win = await ensureActiveWindow(gkey);
+      // window_id 缺省＝本对话的活动窗口（旧行为）；传了就按它定位，必要时把睡着的窗口唤回来。
+      // **只读命令**：不碰输入护盾（不在 MUTATING_COMMANDS 里）、不改 controlHolder、不动活动窗口，
+      // 所以在非活动窗口上读取不会打扰用户正在看的那一个。
+      const win = await resolveWindow(gkey, a.window_id);
+      if (!win) return { ok: false, error: `no such window: ${a.window_id}` };
       if (isAgent) win.lastAgentAt = nowMs();
       const snap = await jsInWin(win, SNAPSHOT_JS(a.max_chars || 6000, a.max_elements || 120));
-      return { ok: true, id: win.id, ...snap };
+      return { ok: true, id: win.id, window_id: globalWindowId(win.id), ...snap };
     }
     case "dialog.handle": {
       // 应答页面弹出的 alert/confirm。人在面板上点、agent 调工具，走的都是这一条。
@@ -2425,14 +2493,18 @@ async function runCommand(command, a, gkey, ctx) {
       return { ok: true, id: win.id, ...convWindowsPayload(conv) };
     }
     case "query": {
-      const win = await ensureActiveWindow(gkey);
+      // window_id 缺省＝本对话的活动窗口（旧行为）；传了就按它定位，必要时把睡着的窗口唤回来。
+      // **只读命令**：不碰输入护盾（不在 MUTATING_COMMANDS 里）、不改 controlHolder、不动活动窗口，
+      // 所以在非活动窗口上读取不会打扰用户正在看的那一个。
+      const win = await resolveWindow(gkey, a.window_id);
+      if (!win) return { ok: false, error: `no such window: ${a.window_id}` };
       if (isAgent) win.lastAgentAt = nowMs();
       const res = await jsInWin(
         win,
         QUERY_JS({ selector: a.selector, text: a.text, limit: Math.min(Number(a.limit) || 50, 200) }),
       );
       if (res && res.error) return { ok: false, error: res.error };
-      return { ok: true, id: win.id, ...res };
+      return { ok: true, id: win.id, window_id: globalWindowId(win.id), ...res };
     }
     case "click": {
       const win = await ensureActiveWindow(gkey);
@@ -2507,10 +2579,21 @@ async function runCommand(command, a, gkey, ctx) {
       return scrollWin(win, String(a.direction || "down"), a.amount);
     }
     case "screenshot": {
-      const win = await ensureActiveWindow(gkey);
+      // window_id 缺省＝本对话的活动窗口（旧行为）；传了就按它定位，必要时把睡着的窗口唤回来。
+      // **只读命令**：不碰输入护盾（不在 MUTATING_COMMANDS 里）、不改 controlHolder、不动活动窗口，
+      // 所以在非活动窗口上读取不会打扰用户正在看的那一个。
+      const win = await resolveWindow(gkey, a.window_id);
+      if (!win) return { ok: false, error: `no such window: ${a.window_id}` };
       if (isAgent) win.lastAgentAt = nowMs();
       const base64 = await capturePng(win);
-      return { ok: true, id: win.id, base64, mime: "image/png", url: win.view.webContents.getURL() };
+      return {
+        ok: true,
+        id: win.id,
+        window_id: globalWindowId(win.id),
+        base64,
+        mime: "image/png",
+        url: win.view.webContents.getURL(),
+      };
     }
     case "wait": {
       const win = activeWindowOf(gkey);
