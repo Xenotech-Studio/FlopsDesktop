@@ -379,8 +379,14 @@ test("stopCoreServiceFromUi：core 不配合时升级强杀（这是旧实现放
     assert.strictEqual(result.mode, "force_killed");
     assert.ok(result.killed.length > 0, "应报出实际被强杀的目标");
     assert.strictEqual(await waitForChildExit(child, 2000), true, "进程必须真的没了");
-    const { signal } = await child.exitInfo;
-    assert.strictEqual(signal, "SIGKILL", `必须是被 SIGKILL 打死的，实得 ${signal}`);
+    const { code, signal } = await child.exitInfo;
+    if (process.platform === "win32") {
+      // Windows 没有 POSIX 信号：taskkill /F 让进程带非零码退出、signal 恒为 null。
+      // 死因判据退化为"不是它自己 exit(0) 优雅退的"——假 core 优雅退是 exit(0)。
+      assert.notStrictEqual(code, 0, `强杀后不该是优雅退出（code=0），实得 code=${code} signal=${signal}`);
+    } else {
+      assert.strictEqual(signal, "SIGKILL", `必须是被 SIGKILL 打死的，实得 ${signal}`);
+    }
   } finally {
     if (pidAliveRaw(child.pid)) child.kill("SIGKILL");
   }
