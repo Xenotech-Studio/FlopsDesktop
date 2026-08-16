@@ -3,19 +3,68 @@ const RUNTIME_BASE_URL = process.env.FLOPS_RUNTIME_URL || "http://127.0.0.1:1830
 /** 新版 Core 使用 /core/*；仍在运行的旧版仅注册 /v1/*。404 时回退，便于登录、关 Core 等。 */
 const CORE_API_PREFIX = "/core";
 
+/**
+ * 默认请求超时。
+ *
+ * 裸 fetch 没有超时：半死的 core（TCP 连得上、不回包）会让调用方永久挂起——
+ * 「停止 Core」按钮无限转圈就是这么来的（stopCoreServiceFromUi 在等一个永不
+ * 返回的 /health）。这里给所有请求兜一个上限，探活/关停等短请求由调用方传更小的值。
+ *
+ * 取值偏大是刻意的：core 上有 tree_grep 搜索、文件上传等本来就慢的 RPC，
+ * 超时只用来兜死锁，不该把正常的慢请求判死。
+ */
+const DEFAULT_REQUEST_TIMEOUT_MS = 180000;
+/** 探活类请求：必须快速失败，否则整条停止/状态链路都被拖住。 */
+const HEALTH_TIMEOUT_MS = 2000;
+
 function legacyV1PathForCorePath(pathname) {
   if (!pathname || typeof pathname !== "string") return null;
   if (!pathname.startsWith(`${CORE_API_PREFIX}/`)) return null;
   return `/v1${pathname.slice(CORE_API_PREFIX.length)}`;
 }
 
+/**
+ * 带超时的 fetch。若调用方自带 signal，则两者取先到者（外部取消仍然有效）。
+ */
+async function fetchWithTimeout(url, options = {}, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const externalSignal = options.signal;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (error) {
+    if (error && error.name === "AbortError" && !(externalSignal && externalSignal.aborted)) {
+      throw new Error(`Runtime request timed out after ${timeoutMs}ms: ${url}`);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
+  }
+}
+
 async function requestRuntime(path, options = {}) {
+  const { timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, ...fetchOptions } = options;
   const url = (p) => `${RUNTIME_BASE_URL}${p}`;
   const doFetch = async (p) => {
-    const response = await fetch(url(p), {
-      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
-      ...options,
-    });
+    const response = await fetchWithTimeout(
+      url(p),
+      {
+        headers: { "Content-Type": "application/json", ...(fetchOptions.headers || {}) },
+        ...fetchOptions,
+      },
+      timeoutMs,
+    );
     const payload = await response.json().catch(() => ({}));
     return { response, payload };
   };
@@ -36,15 +85,28 @@ async function requestRuntime(path, options = {}) {
   return payload;
 }
 
+/**
+ * 探 /health 并返回 payload。新版 core 会带 pid/launcher/port/exe 等身份字段，
+ * 停止方据此认出"端口上这个 core 是谁起的"；旧版只回 {ok:true}。
+ * 不通返回 null（不抛）。
+ */
+async function fetchRuntimeHealth(timeoutMs = HEALTH_TIMEOUT_MS) {
+  try {
+    const response = await fetchWithTimeout(`${RUNTIME_BASE_URL}/health`, {}, timeoutMs);
+    if (!response.ok) {
+      return null;
+    }
+    const payload = await response.json().catch(() => ({}));
+    return payload && typeof payload === "object" ? payload : { ok: true };
+  } catch (_error) {
+    return null;
+  }
+}
+
 async function waitForRuntimeReady(maxRetries = 20, delayMs = 200) {
   for (let i = 0; i < maxRetries; i += 1) {
-    try {
-      const response = await fetch(`${RUNTIME_BASE_URL}/health`);
-      if (response.ok) {
-        return true;
-      }
-    } catch (error) {
-      // Runtime may still be booting.
+    if (await fetchRuntimeHealth()) {
+      return true;
     }
     await new Promise((resolve) => setTimeout(resolve, delayMs));
   }
@@ -53,7 +115,9 @@ async function waitForRuntimeReady(maxRetries = 20, delayMs = 200) {
 
 module.exports = {
   RUNTIME_BASE_URL,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  HEALTH_TIMEOUT_MS,
   requestRuntime,
+  fetchRuntimeHealth,
   waitForRuntimeReady,
 };
-

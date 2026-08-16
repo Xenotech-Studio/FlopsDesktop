@@ -1874,69 +1874,94 @@ function App() {
     }
   }
 
-  async function handleRuntimeStart() {
+  /**
+   * 把主进程返回的结构化结果翻成一句人话。
+   *
+   * 这三个 IPC 都是 resolve 一个 {ok, mode, ...} 而不是抛错——以前调用方压根不看
+   * 返回值，于是「停止失败」在界面上完全静默，用户只看到 Core 还亮着。
+   */
+  function describeRuntimeControlFailure(action, result) {
+    const mode = String(result?.mode || "unknown");
+    const targets = Array.isArray(result?.targets) ? result.targets.filter(Boolean) : [];
+    const detail = String(result?.detail || "").trim();
+    const known = {
+      target_unresolved: "无法定位 Core 进程",
+      still_running_after_kill: "强制结束后 Core 仍在响应",
+      shutdown_timeout: "Core 未在超时内退出",
+      shutdown_failed: "关停请求失败",
+      service_start_timeout: "Core 启动超时",
+      runtime_binary_missing: "找不到 Core 运行时（flops-core）",
+      failed_to_start: "Core 进程启动失败",
+      stopped_by_user: "Core 已被手动停止，请点「启动」恢复",
+    }[mode];
+    const parts = [`${action}失败：${known || mode}`];
+    if (targets.length > 0) {
+      parts.push(`目标：${targets.join("、")}`);
+    }
+    if (detail) {
+      parts.push(detail);
+    }
+    return parts.join("。");
+  }
+
+  async function runRuntimeControl(action, invoke) {
     setRuntimeCtlLoading(true);
     setError("");
     setRuntimeControlError("");
     try {
-      if (!coreApi || typeof coreApi.runtimeStart !== "function") {
+      if (!coreApi) {
         throw new Error("Core bridge is not available");
       }
-      await coreApi.runtimeStart();
+      const result = await invoke();
       await refreshRuntimeInfo();
+      if (result && result.ok === false) {
+        const msg = describeRuntimeControlFailure(action, result);
+        setError(msg);
+        setRuntimeControlError(msg);
+        return result;
+      }
       setRuntimeControlError("");
+      return result;
     } catch (e) {
       const msg = e.message || String(e);
       setError(msg);
       setRuntimeControlError(msg);
+      return { ok: false, mode: msg };
     } finally {
       setRuntimeCtlLoading(false);
     }
+  }
+
+  async function handleRuntimeStart() {
+    return runRuntimeControl("启动 Core", () => {
+      if (typeof coreApi.runtimeStart !== "function") {
+        throw new Error("Core bridge is not available");
+      }
+      return coreApi.runtimeStart();
+    });
   }
 
   async function handleRuntimeRestart() {
-    setRuntimeCtlLoading(true);
-    setError("");
-    setRuntimeControlError("");
-    try {
-      if (
-        !coreApi ||
-        typeof coreApi.runtimeStart !== "function" ||
-        typeof coreApi.runtimeStop !== "function"
-      ) {
+    // 走主进程的 restart：它内部是「三段式停止 + 启动」，比这里连打两个 IPC 更可靠
+    // （两个 IPC 之间的空窗期会被自动重启逻辑钻空子）。
+    return runRuntimeControl("重启 Core", () => {
+      if (typeof coreApi.runtimeRestart === "function") {
+        return coreApi.runtimeRestart();
+      }
+      if (typeof coreApi.runtimeStart !== "function" || typeof coreApi.runtimeStop !== "function") {
         throw new Error("Core bridge is not available");
       }
-      await coreApi.runtimeStop();
-      await coreApi.runtimeStart();
-      await refreshRuntimeInfo();
-      setRuntimeControlError("");
-    } catch (e) {
-      const msg = e.message || String(e);
-      setError(msg);
-      setRuntimeControlError(msg);
-    } finally {
-      setRuntimeCtlLoading(false);
-    }
+      return coreApi.runtimeStop().then(() => coreApi.runtimeStart());
+    });
   }
 
   async function handleRuntimeStop() {
-    setRuntimeCtlLoading(true);
-    setError("");
-    setRuntimeControlError("");
-    try {
-      if (!coreApi || typeof coreApi.runtimeStop !== "function") {
+    return runRuntimeControl("停止 Core", () => {
+      if (typeof coreApi.runtimeStop !== "function") {
         throw new Error("Core bridge is not available");
       }
-      await coreApi.runtimeStop();
-      await refreshRuntimeInfo();
-      setRuntimeControlError("");
-    } catch (e) {
-      const msg = e.message || String(e);
-      setError(msg);
-      setRuntimeControlError(msg);
-    } finally {
-      setRuntimeCtlLoading(false);
-    }
+      return coreApi.runtimeStop();
+    });
   }
 
   async function handleToggleStartup() {

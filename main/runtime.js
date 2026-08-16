@@ -2,7 +2,13 @@ const { app, BrowserWindow } = require("electron");
 const { spawn, spawnSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
-const { requestRuntime, waitForRuntimeReady } = require("../bridge/runtimeClient");
+const {
+  RUNTIME_BASE_URL,
+  requestRuntime,
+  fetchRuntimeHealth,
+  waitForRuntimeReady,
+} = require("../bridge/runtimeClient");
+const coreProcess = require("./coreProcess");
 const browserView = require("./browserView");
 
 const RUNTIME_POLL_INTERVAL_MS = 2000;
@@ -10,6 +16,28 @@ const RUNTIME_POLL_INTERVAL_MS = 2000;
 let runtimeProcess = null;
 let runtimeOwnedByElectron = false;
 let runtimeStatusTimer = null;
+
+/**
+ * 用户在设置页主动停掉了 Core —— 在此期间禁止任何自动重启。
+ *
+ * 没有这个闸门时「停止」几乎不可能观察到成功：requestRuntimeWithAutoStart 在
+ * ipcHandlers 里有几十处调用，停完随便哪个后台请求失败都会立刻把 core 拉回来，
+ * 而且是谁发的请求谁拉（dev Electron 拉起 python core、托盘拉起 flops-core 二进制），
+ * 于是变成多来源 ping-pong。只有显式的 start / restart 才解除。
+ */
+let coreStoppedByUser = false;
+
+function getRuntimePort() {
+  try {
+    const parsed = new URL(RUNTIME_BASE_URL);
+    if (parsed.port) {
+      return Number.parseInt(parsed.port, 10);
+    }
+    return parsed.protocol === "https:" ? 443 : 80;
+  } catch (_error) {
+    return 18300;
+  }
+}
 
 function getPythonCommand() {
   if (process.env.PYTHON_EXECUTABLE) {
@@ -121,46 +149,75 @@ function buildCoreProcessEnv() {
   }
   // Core stderr 是 pipe/inherit；关掉 Python 缓冲，确保 print(..., file=sys.stderr) 即时可见。
   next.PYTHONUNBUFFERED = "1";
+  // 让 core 在 /health 与锁文件里自报"我是谁起的"。三种启动方式进程名各不相同，
+  // 停止方靠这个字段才能在 UI 上说清"关掉的是开发模式 / 开机启动 / CLI 的 core"。
+  next.FLOPS_CORE_LAUNCHER = app.isPackaged ? "desktop-packaged" : "desktop-dev";
   return next;
 }
 
-function killRuntimeProcessTree(pid) {
+/**
+ * SIGTERM → 等 → SIGKILL 地终结一个 Core。
+ *
+ * 先 SIGTERM 而不是直接 SIGKILL 是必须的：Core 的后台任务（start_new_session=True）
+ * 与 PTY（os.setsid()）都不在它的进程组里，杀进程组带不走，只有 Core 收到 SIGTERM
+ * 后自己跑的清理路径能收走它们。
+ */
+async function killRuntimeProcessTree(pid) {
   if (!pid) {
-    return;
+    return { ok: false, mode: "invalid_pid" };
   }
-  if (process.platform === "win32") {
-    spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
-    return;
-  }
-  try {
-    process.kill(-pid, "SIGTERM");
-  } catch (_error) {
-    try {
-      process.kill(pid, "SIGTERM");
-    } catch (_innerError) {
-      return;
-    }
-  }
-  setTimeout(() => {
-    try {
-      process.kill(-pid, "SIGKILL");
-    } catch (_error) {
-      try {
-        process.kill(pid, "SIGKILL");
-      } catch (_innerError) {
-        // ignore if process already exited
-      }
-    }
-  }, 1000).unref();
+  return coreProcess.terminateCoreProcess(pid);
+}
+
+/** 端口上 core 的身份（新版含 pid/launcher）；不通返回 null。 */
+async function getRuntimeIdentity() {
+  return fetchRuntimeHealth();
 }
 
 async function isRuntimeReachable() {
-  try {
-    await requestRuntime("/health");
-    return true;
-  } catch (_error) {
-    return false;
+  return Boolean(await fetchRuntimeHealth());
+}
+
+/**
+ * 定位当前该被终结的 Core，按线索可靠性排序：
+ * /health 自报 pid → 锁文件 → 按端口扫监听者。
+ *
+ * 返回数组而不是单个：Windows 上 SO_REUSEADDR 允许多个进程同时监听同一端口，
+ * 历史版本可能留下不止一个实例，必须全部清掉。
+ */
+async function resolveCoreTargets() {
+  const port = getRuntimePort();
+  const seen = new Map();
+  const add = (pid, extra) => {
+    const n = Number(pid);
+    if (!Number.isInteger(n) || n <= 0 || n === process.pid) {
+      return;
+    }
+    if (!seen.has(n)) {
+      seen.set(n, { pid: n, ...extra });
+    }
+  };
+
+  const health = await fetchRuntimeHealth();
+  if (health && health.pid) {
+    add(health.pid, {
+      launcher: health.launcher || "",
+      coreVersion: health.core_version || "",
+      exe: health.exe || "",
+      source: "health",
+    });
   }
+
+  const lock = coreProcess.readCoreLockFile();
+  if (lock && coreProcess.pidAlive(lock.pid)) {
+    add(lock.pid, lock);
+  }
+
+  for (const pid of coreProcess.findListenerPidsOnPort(port)) {
+    add(pid, { source: "port_scan" });
+  }
+
+  return [...seen.values()];
 }
 
 /**
@@ -224,7 +281,7 @@ async function startPythonRuntime(options = {}) {
 async function startPythonRuntimeInner(options = {}) {
   const { forceRestart = false, background = false } = options;
   if (forceRestart) {
-    stopPythonRuntime();
+    await stopPythonRuntime();
   }
 
   if (runtimeProcess) {
@@ -300,12 +357,16 @@ async function startPythonRuntimeInner(options = {}) {
   return { ok: true, mode: "started_new" };
 }
 
-async function ensureServiceProcess() {
+async function ensureServiceProcess(options = {}) {
+  const { userInitiated = false } = options;
   if (await isRuntimeReachable()) {
     // 这条早退分支绕过了 startPythonRuntime —— 而它恰恰是"老 core 还活着"最常走的一条，
     // 也就是 bridge 地址最需要被纠正的那条。别漏。
     await pushBrowserBridgeToCore();
     return { ok: true, mode: "already_running" };
+  }
+  if (coreStoppedByUser && !userInitiated) {
+    return { ok: false, mode: "stopped_by_user" };
   }
   const runtimeState = await startPythonRuntime({ forceRestart: false, background: true });
   if (!runtimeState.ok) {
@@ -315,12 +376,18 @@ async function ensureServiceProcess() {
 }
 
 async function startCoreServiceFromUi() {
-  const serviceState = await ensureServiceProcess();
+  // 显式启动即解除「用户已停止」闸门
+  coreStoppedByUser = false;
+  const serviceState = await ensureServiceProcess({ userInitiated: true });
   if (!serviceState.ok) {
     return { ok: false, mode: serviceState.mode };
   }
   const ready = await waitForRuntimeReady(60, 200);
   return { ok: ready, mode: ready ? "service_running" : "service_start_timeout" };
+}
+
+function isCoreStoppedByUser() {
+  return coreStoppedByUser;
 }
 
 async function reportExecutorOfflineBestEffort() {
@@ -339,7 +406,7 @@ async function reportExecutorOfflineBestEffort() {
   }
 }
 
-async function requestRuntimeShutdownBestEffort() {
+async function requestRuntimeShutdownBestEffort(waitMs = 6000) {
   try {
     const reachable = await isRuntimeReachable();
     if (!reachable) {
@@ -348,13 +415,14 @@ async function requestRuntimeShutdownBestEffort() {
     await requestRuntime("/core/runtime/shutdown", {
       method: "POST",
       body: JSON.stringify({}),
+      timeoutMs: 5000,
     });
-    for (let i = 0; i < 30; i += 1) {
-      const up = await isRuntimeReachable();
-      if (!up) {
+    const deadline = Date.now() + waitMs;
+    while (Date.now() < deadline) {
+      if (!(await isRuntimeReachable())) {
         return { ok: true, mode: "shutdown_confirmed" };
       }
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await new Promise((resolve) => setTimeout(resolve, 150));
     }
     return { ok: false, mode: "shutdown_timeout" };
   } catch (_error) {
@@ -362,26 +430,101 @@ async function requestRuntimeShutdownBestEffort() {
   }
 }
 
+/**
+ * 停止 Core：定位 → 协作式 → 强杀，三段式。
+ *
+ * 三段缺一不可：
+ * - 定位在最前，因为协作式一旦成功，进程就没了，事后无从知道刚才关掉的是谁的 core；
+ *   UI 要能告诉用户"关掉的是开发模式 / 开机启动 / CLI 起的那个"。
+ * - 协作式优先于强杀：只有 Core 自己能清掉它那些不在自身进程组里的后台任务与 PTY。
+ * - 强杀兜底：Core 卡死时协作式永远等不到，旧实现到这里就放弃了（这就是"杀不掉"）。
+ */
 async function stopCoreServiceFromUi() {
+  // 先立闸门：协作式关停要等几秒，这期间任何一个后台 IPC 失败都会把 core 拉回来。
+  coreStoppedByUser = true;
+
+  const targets = await resolveCoreTargets();
+  const described = targets.map((t) => coreProcess.describeCoreTarget(t));
+
   await reportExecutorOfflineBestEffort();
   const shutdown = await requestRuntimeShutdownBestEffort();
-  if (shutdown.ok) {
-    return { ok: true, mode: shutdown.mode };
+
+  if (shutdown.ok && !(await isRuntimeReachable())) {
+    // 协作式成功。仍要确认进程真的退了：serve_forever 退出后卡在清理里的 core
+    // 会让端口空出来但进程还在，下次启动会被单实例守卫挡住。
+    const lingering = targets.filter((t) => coreProcess.pidAlive(t.pid));
+    for (const target of lingering) {
+      await coreProcess.terminateCoreProcess(target.pid, { graceMs: 3000 });
+    }
+    return {
+      ok: true,
+      mode: shutdown.mode,
+      stage: "cooperative",
+      targets: described,
+      killed: [],
+    };
   }
-  return { ok: false, mode: shutdown.mode };
+
+  if (targets.length === 0) {
+    // 协作式没成，又一个 pid 都定位不到：lsof/ss/netstat 都不可用的环境
+    return {
+      ok: false,
+      mode: "target_unresolved",
+      stage: "locate",
+      targets: [],
+      killed: [],
+      detail:
+        `Core 仍在 ${RUNTIME_BASE_URL} 上响应，但无法定位其进程。` +
+        "请安装 lsof（macOS/Linux）或确保 ss/fuser 可用，或手动结束该进程。",
+    };
+  }
+
+  const killed = [];
+  for (const target of targets) {
+    const result = await coreProcess.terminateCoreProcess(target.pid);
+    if (result.ok && result.mode !== "already_gone") {
+      killed.push(`${coreProcess.describeCoreTarget(target)} → ${result.mode}`);
+    }
+  }
+
+  const stillUp = await isRuntimeReachable();
+  if (stillUp) {
+    return {
+      ok: false,
+      mode: "still_running_after_kill",
+      stage: "force",
+      targets: described,
+      killed,
+    };
+  }
+  return { ok: true, mode: "force_killed", stage: "force", targets: described, killed };
 }
 
 async function restartCoreServiceFromUi() {
-  await stopCoreServiceFromUi();
-  return startCoreServiceFromUi();
+  const stopped = await stopCoreServiceFromUi();
+  const started = await startCoreServiceFromUi();
+  if (started.ok) {
+    return started;
+  }
+  // 起不来时把停止阶段的信息带出去，否则 UI 只看到一个没有上下文的 start 失败
+  return { ...started, stopStage: stopped.mode, targets: stopped.targets };
 }
 
 async function requestRuntimeWithAutoStart(pathname, init) {
   try {
     return await requestRuntime(pathname, init);
   } catch (_error) {
-    const state = await startCoreServiceFromUi();
+    // 用户刚在设置页停掉了 Core：这里有几十处调用点，任何一处自动重启都会让
+    // 「停止」看上去没生效。要恢复请显式点启动/重启。
+    if (coreStoppedByUser) {
+      throw _error;
+    }
+    const state = await ensureServiceProcess();
     if (!state.ok) {
+      throw _error;
+    }
+    const ready = await waitForRuntimeReady(60, 200);
+    if (!ready) {
       throw _error;
     }
     return requestRuntime(pathname, init);
@@ -390,7 +533,8 @@ async function requestRuntimeWithAutoStart(pathname, init) {
 
 async function requestRuntimeStatusOnly() {
   try {
-    return await requestRuntime("/core/runtime/info");
+    // 状态轮询每 2s 一次，必须快速失败：默认超时会让整条指示灯链路卡在一个死 core 上
+    return await requestRuntime("/core/runtime/info", { timeoutMs: 5000 });
   } catch (_error) {
     return {
       ok: false,
@@ -417,14 +561,32 @@ async function stopRuntimeGracefully() {
   return stopPythonRuntime();
 }
 
-function stopPythonRuntime() {
+/**
+ * 终结「本 Electron 亲手起的」那个 Core。
+ *
+ * 注意 runtimeProcess 只在 background=false 时才被赋值，而实际启动路径
+ * （ensureServiceProcess）恒用 background=true —— 所以这条路平时走不到，
+ * 真正的停止入口是 stopCoreServiceFromUi 的三段式。这里保留是给
+ * forceRestart 与 stopRuntimeGracefully 的兜底。
+ */
+async function stopPythonRuntime() {
   if (runtimeProcess) {
-    killRuntimeProcessTree(runtimeProcess.pid);
+    const pid = runtimeProcess.pid;
     runtimeProcess = null;
     runtimeOwnedByElectron = false;
+    await killRuntimeProcessTree(pid);
     return { ok: true, mode: "stopped_owned_process" };
   }
-  return { ok: false, mode: "no_owned_process" };
+  // 没有"自己的"进程时退回按端口/锁文件定位：core 是 detached 起的，
+  // 上一次 Electron 留下的那个对本次进程而言就是"别人的 core"。
+  const targets = await resolveCoreTargets();
+  if (targets.length === 0) {
+    return { ok: false, mode: "no_owned_process" };
+  }
+  for (const target of targets) {
+    await coreProcess.terminateCoreProcess(target.pid);
+  }
+  return { ok: true, mode: "stopped_located_process" };
 }
 
 function startRuntimeStatusMonitor(onTick) {
@@ -448,7 +610,11 @@ module.exports = {
   getRuntimeLaunchTarget,
   getPythonCommand,
   getPackagedRuntimeBinaryPath,
+  getRuntimePort,
   isRuntimeReachable,
+  getRuntimeIdentity,
+  resolveCoreTargets,
+  isCoreStoppedByUser,
   startPythonRuntime,
   stopPythonRuntime,
   killRuntimeProcessTree,
