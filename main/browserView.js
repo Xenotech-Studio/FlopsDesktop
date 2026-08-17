@@ -3196,6 +3196,9 @@ async function execCommand(command, args, ctx) {
   const mutating = MUTATING_COMMANDS.has(command);
   const label = COMMAND_LABELS[command] || command;
   const activeBefore = activeWindowOf(gkey);
+  const activeBeforeId = activeBefore ? activeBefore.id : null;
+  // 操作前快照本对话窗口列，用于事后检测「这次操作新建了 passive 窗口」（target=_blank / window.open）。
+  const windowIdsBefore = Array.isArray(conv.windowIds) ? conv.windowIds.slice() : [];
   const isVisibleGroup = conv.visible && hasArea(conv.bounds);
 
   // **目标窗口必须在上护盾之前解析出来**：护盾要罩的就是这条命令真正要操作的那一个。
@@ -3267,6 +3270,31 @@ async function execCommand(command, args, ctx) {
       broadcastConvState(gkey);
     }
     const activeAfter = activeWindowOf(gkey);
+    // **活动窗口变化信号**：agent 的 click / type(submit) / press(Enter) / navigate 可能触发
+    // target=_blank / window.open —— setWindowOpenHandler(:1086) 同步新建 passive 窗口并把它设为活动。
+    // 此前这件事只广播给面板 UI，agent 的工具结果里毫无痕迹：它只能一直读旧 window_id、看到页面没变、
+    // 误判「操作没生效」（淘宝搜索即此坑）。这里把「活动窗口变没变、变成了谁、它的 url/title」直接塞进
+    // 返回值，**只在发生变化时**详细回报，让 agent 立刻知道该去读新标签而不是干瞪旧窗口。
+    if (result && typeof result === "object") {
+      const activeAfterId = activeAfter ? activeAfter.id : null;
+      if (activeAfterId && activeAfterId !== activeBeforeId) {
+        result.active_window_changed = true;
+        result.active_window_id = globalWindowId(activeAfterId);
+        let au = "";
+        let at = "";
+        try {
+          const wc2 = activeAfter.view.webContents;
+          au = wc2.getURL() || "";
+          at = wc2.getTitle() || "";
+        } catch (_e) {}
+        result.active_url = au || activeAfter.url || "";
+        result.active_title = at || activeAfter.title || "";
+      }
+      // 这次操作新出现的窗口（几乎总是被动新标签）。只在有新窗口时带上，省 token。
+      const afterIds = Array.isArray(conv.windowIds) ? conv.windowIds : [];
+      const newIds = afterIds.filter((wid) => !windowIdsBefore.includes(wid));
+      if (newIds.length) result.new_window_ids = newIds.map((wid) => globalWindowId(wid));
+    }
     broadcastActivity(gkey, {
       command,
       label,
