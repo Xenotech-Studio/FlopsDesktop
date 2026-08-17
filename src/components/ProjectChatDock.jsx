@@ -3,13 +3,19 @@ import { MessageSquare, MessagesSquare, Plus, Search, X } from "lucide-react";
 
 import ChatConversationPanel from "./ChatConversationPanel.jsx";
 import { formatAgentDisplayLabel } from "../utils/agentDisplay.js";
-import { buildAuthHeaders } from "../flowtaskCoreInit.js";
+import { buildAuthHeaders, fetchUserProjects } from "../flowtaskCoreInit.js";
 import { decryptConvListTitles } from "../lib/convTitleDecrypt.js";
 import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
 import "./project-chat-dock.css";
 
 const DEFAULT_WIDTH_PX = 440;
 const MIN_WIDTH_PX = 340;
+
+/** 选择器的搜索范围分段（顺序即呈现顺序） */
+const SCOPES = [
+  { key: "project", label: "项目内", title: "只搜索归属本项目的对话" },
+  { key: "all", label: "全部", title: "搜索全部对话（含未归属与别的项目）" },
+];
 
 /** 上限跟随窗口宽（项目图至少留 380px 可用），与 Cowriter 分栏同口径的「不许把主视图挤没」。 */
 function clampDockWidth(px) {
@@ -119,11 +125,22 @@ export default function ProjectChatDock({
   const [streamingById, setStreamingById] = useState({});
 
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [convs, setConvs] = useState([]);
+  /**
+   * 选择器的搜索范围："project"=只看归属本项目的对话（默认，项目卡的本分）；
+   * "all"=全部对话（含未归属与别的项目的）。后者就是 /api/conversations 不带
+   * flowtask_project_id 的原样返回，无需后端配合。
+   * 两个范围各自缓存一份列表（null=还没拉过）：来回切不重拉、也不会把上一个范围的结果错渲染成新范围。
+   */
+  const [scope, setScope] = useState("project");
+  const [convsByScope, setConvsByScope] = useState({ project: null, all: null });
   const [listLoading, setListLoading] = useState(false);
   const [listError, setListError] = useState(null);
   const [search, setSearch] = useState("");
   const [creating, setCreating] = useState(false);
+  /** 「全部」范围下给每条对话标归属用的 项目 id → 名称（懒拉一次，与项目胶囊下拉同源 /api/flowtask/projects） */
+  const [projectNameById, setProjectNameById] = useState(null);
+
+  const convs = convsByScope[scope];
 
   /** 未打开任何对话时选择器常驻（无可关闭的底层内容） */
   const showPicker = pickerOpen || openIds.length === 0;
@@ -166,31 +183,55 @@ export default function ProjectChatDock({
     };
   }, [resizing]);
 
-  /* ── 本项目对话列表（选择器数据源，与 ProjectChatPanel 同一端点） ── */
-  const loadConversations = useCallback(async () => {
-    if (!pid || !base) return;
-    setListLoading(true);
-    setListError(null);
-    try {
-      const res = await fetch(
-        `${base}/api/conversations?flowtask_project_id=${encodeURIComponent(pid)}`,
-        { headers: buildAuthHeaders() },
-      );
-      const json = res.ok ? await res.json() : [];
-      // 直连网关不经 Core 解密，加密对话 title 是 [encrypted title] 哨兵，本地解一遍
-      setConvs(decryptConvListTitles(Array.isArray(json) ? json : []));
-    } catch (e) {
-      setListError(e?.message || String(e));
-      setConvs([]);
-    } finally {
-      setListLoading(false);
-    }
-  }, [pid, base]);
+  /* ── 选择器数据源（与 ProjectChatPanel 同一端点，只是 scope=all 时不带项目过滤） ── */
+  const loadConversations = useCallback(
+    async (which) => {
+      if (!base) return;
+      if (which === "project" && !pid) return;
+      setListLoading(true);
+      setListError(null);
+      try {
+        const url =
+          which === "all"
+            ? `${base}/api/conversations`
+            : `${base}/api/conversations?flowtask_project_id=${encodeURIComponent(pid)}`;
+        const res = await fetch(url, { headers: buildAuthHeaders() });
+        const json = res.ok ? await res.json() : [];
+        // 直连网关不经 Core 解密，加密对话 title 是 [encrypted title] 哨兵，本地解一遍
+        const list = decryptConvListTitles(Array.isArray(json) ? json : []);
+        setConvsByScope((prev) => ({ ...prev, [which]: list }));
+      } catch (e) {
+        setListError(e?.message || String(e));
+        setConvsByScope((prev) => ({ ...prev, [which]: [] }));
+      } finally {
+        setListLoading(false);
+      }
+    },
+    [pid, base],
+  );
 
   useEffect(() => {
     if (!showPicker) return;
-    void loadConversations();
-  }, [showPicker, loadConversations]);
+    void loadConversations(scope);
+  }, [showPicker, scope, loadConversations]);
+
+  /** 「全部」范围才需要项目名（给每条对话标归属）；拉一次即够，切回项目内不重拉。 */
+  useEffect(() => {
+    if (scope !== "all" || projectNameById) return;
+    let cancelled = false;
+    (async () => {
+      const list = await fetchUserProjects();
+      if (cancelled) return;
+      const m = {};
+      for (const p of Array.isArray(list) ? list : []) {
+        if (p?.id != null) m[String(p.id)] = String(p.name || "").trim() || "(未命名)";
+      }
+      setProjectNameById(m);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [scope, projectNameById]);
 
   useEffect(() => {
     onActiveConversationChange?.(activeId || "");
@@ -275,13 +316,17 @@ export default function ProjectChatDock({
         }
       }
       openConversation(cid, { title: "新对话", updated_at: new Date().toISOString() });
-      void loadConversations();
+      // 新建的必然归属本项目，两份缓存都过期了：当前这份就地重拉，另一份置空等下次切过去再拉
+      setConvsByScope((prev) =>
+        scope === "all" ? { project: null, all: prev.all } : { project: prev.project, all: null },
+      );
+      void loadConversations(scope);
     } catch (e) {
       onError?.(`新建对话失败：${e?.message || e}`);
     } finally {
       setCreating(false);
     }
-  }, [creating, coreApi, pid, onError, openConversation, loadConversations]);
+  }, [creating, coreApi, pid, scope, onError, openConversation, loadConversations]);
 
   const handleMetaUpdate = useCallback(
     (cid, patch) => {
@@ -327,13 +372,26 @@ export default function ProjectChatDock({
   );
 
   const filteredConvs = useMemo(() => {
-    const list = [...convs].sort(
+    const list = [...(convs || [])].sort(
       (a, b) => new Date(b.updated_at || 0).getTime() - new Date(a.updated_at || 0).getTime(),
     );
     const q = search.trim().toLowerCase();
     if (!q) return list;
     return list.filter((c) => String(c.title || "新对话").toLowerCase().includes(q));
   }, [convs, search]);
+
+  /** 「全部」范围下每行的归属徽标：本项目 / 别的项目名 / 未归属。项目内范围不显示（恒本项目）。 */
+  const ownerOf = useCallback(
+    (c) => {
+      if (scope !== "all") return null;
+      const owner = c?.flowtask_project_id != null ? String(c.flowtask_project_id).trim() : "";
+      if (!owner) return { label: "未归属", mine: false };
+      if (owner === pid) return { label: "本项目", mine: true };
+      // 项目名还没拉回来（或该项目不在我的列表里，如别人共享给我的）→ 先给个中性标，不显 id
+      return { label: projectNameById?.[owner] || "其它项目", mine: false };
+    },
+    [scope, pid, projectNameById],
+  );
 
   const pendingRefTitle =
     taskRefRequest && !activeId ? String(taskRefRequest.title || "").trim() || "任务" : "";
@@ -445,11 +503,15 @@ export default function ProjectChatDock({
           <div className="project-chat-dock__picker">
             <div className="project-chat-dock__picker-head">
               <h3 className="project-chat-dock__picker-title">
-                {projectName ? `${projectName} · 对话` : "本项目的对话"}
+                {scope === "all" ? "全部对话" : projectName ? `${projectName} · 对话` : "本项目的对话"}
               </h3>
               {pendingRefTitle ? (
                 <p className="project-chat-dock__picker-hint project-chat-dock__picker-hint--ref">
                   已选中任务「{pendingRefTitle}」，选择或新建一条对话后会自动插入输入框。
+                </p>
+              ) : scope === "all" ? (
+                <p className="project-chat-dock__picker-hint">
+                  正在搜索全部对话；打开别的项目 / 未归属的对话不会改变它的归属。
                 </p>
               ) : (
                 <p className="project-chat-dock__picker-hint">
@@ -465,35 +527,60 @@ export default function ProjectChatDock({
                 <Plus size={14} strokeWidth={2} aria-hidden />
                 <span>{creating ? "正在新建…" : "新建对话"}</span>
               </button>
-              <label className="project-chat-dock__search">
-                <Search size={14} strokeWidth={2} aria-hidden />
-                <input
-                  type="search"
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder="搜索对话…"
-                  autoComplete="off"
-                  spellCheck={false}
-                />
-              </label>
+              <div className="project-chat-dock__search-row">
+                <label className="project-chat-dock__search">
+                  <Search size={14} strokeWidth={2} aria-hidden />
+                  <input
+                    type="search"
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder={scope === "all" ? "搜索全部对话…" : "搜索本项目对话…"}
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                </label>
+                {/* 搜索范围：项目内（默认）/ 全部。两份列表各自缓存，切换不清搜索词。 */}
+                <div className="project-chat-dock__scope" role="group" aria-label="搜索范围">
+                  {SCOPES.map((s) => (
+                    <button
+                      key={s.key}
+                      type="button"
+                      className={`project-chat-dock__scope-btn${scope === s.key ? " is-active" : ""}`}
+                      aria-pressed={scope === s.key}
+                      onClick={() => setScope(s.key)}
+                      title={s.title}
+                    >
+                      {s.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
             {listError ? (
               <p className="project-chat-dock__empty" role="alert">
                 {listError}
               </p>
-            ) : listLoading && convs.length === 0 ? (
+            ) : !convs ? (
+              /* 该范围还没拉过（首开 / 刚切范围）→ 加载态；已有缓存则直接渲染旧数据，后台静默刷新 */
               <p className="project-chat-dock__empty" aria-live="polite">
                 正在加载对话…
               </p>
             ) : filteredConvs.length === 0 ? (
               <p className="project-chat-dock__empty">
-                {search.trim() ? "没有匹配的对话。" : "本项目下还没有对话，先新建一条吧。"}
+                {search.trim()
+                  ? scope === "all"
+                    ? "全部对话里没有匹配的。"
+                    : "本项目里没有匹配的对话，可切到「全部」再找找。"
+                  : scope === "all"
+                    ? "还没有任何对话。"
+                    : "本项目下还没有对话，先新建一条吧。"}
               </p>
             ) : (
               <ul className="project-chat-dock__list">
                 {filteredConvs.map((c) => {
                   const cid = String(c.id);
                   const title = c.title || "新对话";
+                  const owner = ownerOf(c);
                   return (
                     <li key={cid}>
                       <button
@@ -507,7 +594,7 @@ export default function ProjectChatDock({
                             agent_profile: c.agent_profile,
                           })
                         }
-                        title={title}
+                        title={owner ? `${title}（${owner.label}）` : title}
                       >
                         <MessageSquare
                           size={14}
@@ -515,7 +602,18 @@ export default function ProjectChatDock({
                           aria-hidden
                           className="project-chat-dock__item-icon"
                         />
-                        <span className="project-chat-dock__item-title">{title}</span>
+                        {/* 归属徽标只在「全部」范围出现，落到标题下面一行：一行塞不下
+                            标题+徽标+时间（卡最窄 340px），标题才是主要扫读目标。 */}
+                        <span className="project-chat-dock__item-body">
+                          <span className="project-chat-dock__item-title">{title}</span>
+                          {owner ? (
+                            <span
+                              className={`project-chat-dock__item-owner${owner.mine ? " is-mine" : ""}`}
+                            >
+                              {owner.label}
+                            </span>
+                          ) : null}
+                        </span>
                         <span className="project-chat-dock__item-time">
                           {formatConvTime(c.updated_at)}
                         </span>
