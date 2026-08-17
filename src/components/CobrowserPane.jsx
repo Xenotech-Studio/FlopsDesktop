@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, Maximize2, Hand, Play, Monitor, MonitorOff, AtSign, MoreVertical, Minus } from "lucide-react";
+import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, Maximize2, Monitor, MonitorOff, AtSign, MoreVertical, Minus, LocateFixed, LocateOff } from "lucide-react";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import { cocoderListDevices } from "../lib/cocoderFs.js";
 import { truncateMentionTitle } from "../utils/chatRefs.js";
@@ -50,8 +50,7 @@ const COMMAND_CN = {
   navigate: "导航",
   get_state: "读取状态",
   "conversation.activate": "恢复窗口",
-  "control.takeover": "接管",
-  "control.resume": "交还",
+  "control.setFollow": "切换跟随",
 };
 
 function groupKeyOf(conversationId) {
@@ -64,7 +63,9 @@ function groupKeyOf(conversationId) {
  * 同一分栏外壳（.cowriter-doc-pane）。用户和 agent 共用同一浏览器实例（同一会话标签组）：
  *  - 用户可直接在其中浏览/点击/输入（原生 WebContentsView 覆盖在锚点上）。
  *  - agent 经 local_browser_* 操作同一组标签，操作实时可见（页内高亮 + 顶栏「Agent 正在操作」徽标 + 操作日志）。
- *  - 「接管」后 agent 调用被拒（user has taken over），「交还」后恢复。
+ *  - 地址栏那个开关控制「视图跟不跟着 agent 走」：开 = agent 读/查/跳转/开新标签，这一列都跟过去；
+ *    关 = 你浏览你的、agent 在后台标签里做它的（新标签在未选中状态打开，不打断你正看的页面）。
+ *    **它只管视图，不拦 agent 的操作** —— 从前那对「接管 / 交还」按钮已删除。
  *
  * 标签按会话隔离（Phase 3）：所有 browser.command 都带 conversationId；主进程据此命中本会话标签组。
  * 主进程广播 browser:state / browser:agent-activity 带 groupKey，此组件按本会话 groupKey 过滤。
@@ -338,9 +339,15 @@ export default function CobrowserPane({
 
   const [tabs, setTabs] = useState([]);
   const [activeId, setActiveId] = useState(null);
+  /** agent 的工作标签（主进程 conv.agentWindowId）。跟随关掉时它可以不是 activeId ——
+   *  标签条据此点一颗小点，否则「agent 在后台标签里干活」对用户就是全然不可见的。 */
+  const [agentActiveId, setAgentActiveId] = useState(null);
   const [address, setAddress] = useState("");
   const [editingAddress, setEditingAddress] = useState(false);
   const [controlHolder, setControlHolder] = useState("idle");
+  /** 视图是否跟随 agent（per-对话，主进程权威 + 本机落盘）。默认 true —— 与主进程 getConv 一致，
+   *  免得首帧显示"不跟随"、拿到广播后又跳回"跟随"。 */
+  const [followAgent, setFollowAgentState] = useState(true);
   const [activityLog, setActivityLog] = useState([]);
   const [agentBusy, setAgentBusy] = useState(false);
 
@@ -1071,7 +1078,9 @@ export default function CobrowserPane({
       if (r) {
         setTabs(r.tabs || []);
         setActiveId(r.activeId || null);
+        setAgentActiveId(r.agentActiveId || null);
         if (typeof r.controlHolder === "string") setControlHolder(r.controlHolder);
+        if (typeof r.followAgent === "boolean") setFollowAgentState(r.followAgent);
         // 导航态不在这里写：它由 activeTab 派生（见上面的声明），r.tabs 一落地就跟着更新了。
       }
     } catch (_e) {}
@@ -1088,7 +1097,9 @@ export default function CobrowserPane({
       if (!data || data.groupKey !== myGroupKey) return;
       setTabs(data.tabs || []);
       setActiveId(data.activeId || null);
+      setAgentActiveId(data.agentActiveId || null);
       if (typeof data.controlHolder === "string") setControlHolder(data.controlHolder);
+      if (typeof data.followAgent === "boolean") setFollowAgentState(data.followAgent);
     });
     return off;
   }, [browser, myGroupKey, isCross]);
@@ -1106,7 +1117,10 @@ export default function CobrowserPane({
   useEffect(() => {
     setTabs([]);
     setActiveId(null);
+    setAgentActiveId(null);
     setRemoteEmpty(false);
+    // followAgent **刻意不清**：它是 per-对话的偏好，不属于某台执行端的标签快照。清成默认值
+    // 只会让开关在切设备时闪一下（关 → 跟随 → 关），而紧随其后的 get_state 本就会把真值带回来。
     // 导航态无需单独重置：它派生自 activeTab，上面清空 tabs 后自然归零。
     // 切到这台设备 = 表达了「我要看它」的意图 → 让该对话在这台机器上的 object 重新拥有活
     // session（conversation.activate：有记录才恢复，没有则保持空态，不凭空建）。
@@ -1307,9 +1321,11 @@ export default function CobrowserPane({
               img.src = `data:image/jpeg;base64,${r.base64}`;
             }
             if (typeof r.controlHolder === "string") setControlHolder(r.controlHolder);
+            if (typeof r.followAgent === "boolean") setFollowAgentState(r.followAgent);
             if (Array.isArray(r.tabs)) {
               setTabs(r.tabs);
               setActiveId(r.activeId || null);
+              setAgentActiveId(r.agentActiveId || null);
             }
           }
         } catch (_e) {} finally {
@@ -1547,19 +1563,28 @@ export default function CobrowserPane({
     [sendCmd],
   );
 
-  const onTakeover = useCallback(() => void sendCmd("control.takeover", {}), [sendCmd]);
-  const onResume = useCallback(() => void sendCmd("control.resume", {}), [sendCmd]);
+  /** 切「视图跟随 agent」。乐观置位 —— 主进程广播（含落盘后的权威值）随后会回填。 */
+  const onToggleFollow = useCallback(() => {
+    const next = !followAgent;
+    setFollowAgentState(next);
+    void sendCmd("control.setFollow", { follow: next });
+  }, [followAgent, sendCmd]);
+
+  /** agent 此刻在**别的**标签上干活（跟随关掉时的常态）。用于把状态药丸说清楚。 */
+  const agentElsewhere = !!agentActiveId && !!activeId && agentActiveId !== activeId;
 
   const lastActivity = activityLog[0] || null;
   const statusText = useMemo(() => {
     // 用户操作失败优先级最高：它是对刚才那一次点击的直接回应，压过 agent 的状态播报。
     if (cmdError) return cmdError;
-    if (controlHolder === "user") return "你已接管——Agent 暂停操作";
     if (agentBusy || controlHolder === "agent") {
-      return lastActivity ? `Agent 正在${lastActivity.label}…` : "Agent 正在操作…";
+      const what = lastActivity ? `Agent 正在${lastActivity.label}` : "Agent 正在操作";
+      // 不跟随时 agent 的动作在屏幕上毫无痕迹 —— 必须说清"它在另一个标签页"，
+      // 否则用户只看到一个转圈的药丸而页面一动不动，会以为卡住了。
+      return agentElsewhere ? `${what}（另一个标签页）…` : `${what}…`;
     }
     return "";
-  }, [cmdError, controlHolder, agentBusy, lastActivity]);
+  }, [cmdError, controlHolder, agentBusy, lastActivity, agentElsewhere]);
 
   if (!browser) {
     return (
@@ -1615,16 +1640,20 @@ export default function CobrowserPane({
                 const nearby = !!localDeviceId && t.executorId === localDeviceId;
                 // 活/死只有当前驱动的那台执行端回报得了；别处的标签无从判断，一律不画成未加载。
                 const sleeping = t.isCurrentDevice && !t.live;
+                // **agent 的工作标签**（而且不是你正在看的那一个）。不跟随时 agent 的动作全在
+                // 屏幕之外，标签条上这颗小点是它唯一的痕迹 —— 点这个标签就能过去看。
+                const agentHere = t.isCurrentDevice && t.live && t.localId === agentActiveId && !selected;
                 const cls = [
                   "browser-tab",
                   selected ? "is-active" : "",
                   sleeping ? "browser-tab--sleeping" : "",
+                  agentHere ? "browser-tab--agent-active" : "",
                   dragTabId === t.globalId ? "browser-tab--dragging" : "",
                 ]
                   .filter(Boolean)
                   .join(" ");
                 const where = nearby ? "" : `运行在「${deviceNameOf(t.executorId)}」上（画面经中继）`;
-                const state = sleeping ? "未加载，点击加载" : "";
+                const state = sleeping ? "未加载，点击加载" : agentHere ? "Agent 正在用这个标签页，点一下过去看" : "";
                 return (
                   <div
                     key={t.key}
@@ -1651,6 +1680,7 @@ export default function CobrowserPane({
                     ) : (
                       <Monitor size={13} className="browser-tab-icon" aria-hidden />
                     )}
+                    {agentHere ? <span className="browser-tab-agent-dot" aria-label="Agent 正在用这个标签页" /> : null}
                     <span className="browser-tab-label">{t.title || t.url || "新标签页"}</span>
                     <button
                       type="button"
@@ -1781,17 +1811,28 @@ export default function CobrowserPane({
             spellCheck={false}
           />
         </form>
-        {controlHolder === "user" ? (
-          <button type="button" className="cobrowser-control-btn cobrowser-control-btn--resume" onClick={onResume} title="把控制交还给 Agent">
-            <Play size={13} strokeWidth={2} aria-hidden />
-            <span>交还 Agent</span>
-          </button>
-        ) : (
-          <button type="button" className="cobrowser-control-btn cobrowser-control-btn--takeover" onClick={onTakeover} title="我来接管，暂停 Agent 操作">
-            <Hand size={13} strokeWidth={2} aria-hidden />
-            <span>接管</span>
-          </button>
-        )}
+        {/* 「视图跟随 Agent」开关（原来这个位置是「接管 / 交还」）。**它只管视图，不拦 agent**：
+            开 = agent 读/查/跳转/开新标签，这一列都跟着切过去；
+            关 = 你浏览你的，agent 在后台标签里做它的（新标签在未选中状态打开）。
+            per-对话，默认开；主进程权威 + 本机落盘（cobrowser-follow.json）。 */}
+        <button
+          type="button"
+          className={`cobrowser-control-btn ${followAgent ? "cobrowser-control-btn--follow-on" : "cobrowser-control-btn--follow-off"}`}
+          onClick={onToggleFollow}
+          aria-pressed={followAgent}
+          title={
+            followAgent
+              ? "正在跟随 Agent：它打开、切换、读取哪个标签页，这里就跟着切过去。点一下改为不跟随"
+              : "不跟随 Agent：你浏览你的页面，Agent 在后台标签页里做它的事（新标签不会打断你）。点一下改为跟随"
+          }
+        >
+          {followAgent ? (
+            <LocateFixed size={13} strokeWidth={2} aria-hidden />
+          ) : (
+            <LocateOff size={13} strokeWidth={2} aria-hidden />
+          )}
+          <span>{followAgent ? "跟随 Agent" : "不跟随"}</span>
+        </button>
         <button
           ref={moreBtnRef}
           type="button"
@@ -1911,7 +1952,7 @@ export default function CobrowserPane({
             ) : null}
             {statusText ? (
               <div
-                className={`cobrowser-status${controlHolder === "user" ? " cobrowser-status--user" : " cobrowser-status--agent"}`}
+                className="cobrowser-status cobrowser-status--agent"
                 role="status"
               >
                 <span className="cobrowser-status-dot" aria-hidden />
@@ -1933,7 +1974,7 @@ export default function CobrowserPane({
             ) : null}
             {statusText ? (
               <div
-                className={`cobrowser-status${controlHolder === "user" ? " cobrowser-status--user" : " cobrowser-status--agent"}`}
+                className="cobrowser-status cobrowser-status--agent"
                 role="status"
               >
                 <span className="cobrowser-status-dot" aria-hidden />

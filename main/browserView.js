@@ -197,7 +197,11 @@ function globalWindowId(shortId) {
   return selfExecutorId ? `${selfExecutorId}:${sid}` : sid;
 }
 
-/** 按 window_id 定位一个窗口；**windowId 为空则回落「本对话的活动窗口」**（＝旧行为，不变）。
+/** 按 window_id 定位一个窗口；**windowId 为空则回落「本对话的当前窗口」**。
+ *
+ *  「当前窗口」按 `opts.origin` 取：agent → 它自己的工作窗口（ensureAgentWindow），
+ *  其它 → 用户视图那一个（ensureActiveWindow）。跟随关掉时这两者可以不是同一个窗口 ——
+ *  agent 在后台标签干活，而人在看自己的页面，各问各的指针（见 getConv 的 agentWindowId 注释）。
  *
  *  两种书写形式都吃（见 normalizeObjectId：同一个窗口，前缀只是限定词）。本机注册表里找不到时，去服务端记录里捞该窗口的
  *  url 并 **就地恢复** —— window 是持久对象、session 只是短命的 WebContentsView，所以引用一个
@@ -209,7 +213,10 @@ function globalWindowId(shortId) {
  *  null 就只能给出同一句含糊的错误。 */
 async function resolveWindow(gkey, windowId, opts = {}) {
   const wid = normalizeObjectId(windowId);
-  if (!wid) return { win: await ensureActiveWindow(gkey, opts) }; // 缺省：旧行为原样保留
+  if (!wid) {
+    const win = opts.origin === "agent" ? await ensureAgentWindow(gkey, opts) : await ensureActiveWindow(gkey, opts);
+    return { win };
+  }
 
   const conv = getConv(gkey);
   const alive = getWindow(wid);
@@ -244,9 +251,11 @@ async function resolveWindow(gkey, windowId, opts = {}) {
 // ── 对话视图态（消费者列，每对话一列）─────────────────────────────────────────
 // convId -> {
 //   windowIds: [],            // 该对话引用的窗口有序表（= 标签条；owner + shared）
-//   activeWindowId,           // 该对话列当前前台窗口
+//   activeWindowId,           // 【视图】该对话列当前前台窗口 = 用户看到的那一个
+//   agentWindowId,            // 【agent】agent 的当前工作窗口；null = 回落 activeWindowId
+//   followAgent,              // 用户视图是否跟随 agent 的目标窗口（per-对话，默认 true）
 //   visible, bounds,          // 该对话列显隐 + 锚点矩形（per-conversation，互不影响）
-//   controlHolder,            // idle|user|agent
+//   controlHolder,            // idle|agent（agent 变更类命令期间的瞬时态）
 //   lastActivity,             // 生命周期 GC 判据（ms）
 //   uiRefs,                   // 挂载中的 UI 消费者引用计数（>0 时 GC 不回收）
 // }
@@ -377,7 +386,30 @@ function getConv(gkey) {
   if (!c) {
     c = {
       windowIds: [],
+      /** 【视图】用户在这一列里看到哪个窗口。**只有它决定上屏**（见 applyBounds / presentingConvForWindow）。 */
       activeWindowId: null,
+      /** 【agent】agent 的当前工作窗口 —— 它不带 window_id 时操作的那一个。
+       *
+       *  **为什么必须和视图分成两个字段**：从前只有 activeWindowId，一个字段同时表示
+       *  「用户看到哪一个」和「agent 默认操作哪一个」。于是 agent 每开一个新标签、每切一次标签，
+       *  用户正在读的页面都会被顶掉 —— 这正是"跟随开关"要治的病。而如果反过来只保留视图那一个、
+       *  让 agent 也读它，跟随关掉时 agent 开完新标签紧接着的 read 就会去读**用户正在看的那一页**，
+       *  工具链直接坏掉。所以两个指针都得有。
+       *
+       *  null = 从未被 agent 动过 → 一律回落 activeWindowId（见 agentWindowOf / ensureAgentWindow），
+       *  于是「没开过跟随开关的对话」行为与从前逐字节相同。 */
+      agentWindowId: null,
+      /** 用户视图是否跟随 agent 的目标窗口。默认 true（＝历史行为），落盘见 settings.readCobrowserFollow。 */
+      followAgent: (() => {
+        try {
+          return settings.readCobrowserFollow(key);
+        } catch (_e) {
+          return true;
+        }
+      })(),
+      /** agent 命令在飞的计数 + 最后一次结束时刻 —— 给 window.open 做归因用（见 agentJustActed）。 */
+      _agentCmdInFlight: 0,
+      _agentCmdEndedAt: 0,
       /** 派生值：visibleOwners 非空即可见。**不要直接写它**，走 view.setVisible。 */
       visible: false,
       /** 「谁在要求这一组可见」。**必须是集合而不是布尔**：同一个会话组可能同时有两个 UI 消费者
@@ -399,6 +431,23 @@ function getConv(gkey) {
 function touchConv(gkey) {
   const c = convs.get(gkey);
   if (c) c.lastActivity = nowMs();
+}
+
+/** 「这一步的 window.open 是 agent 弄出来的吗」—— 站点自发的弹窗没有 origin，只能按时序归因。
+ *
+ *  依据：agent 的 click / type(submit) / press(Enter) / navigate 经 CDP 派发后，站点的
+ *  window.open 在同一拍就被 setWindowOpenHandler 接住 —— execCommand 里那套
+ *  windowIdsBefore/after 差集（用来回报 new_window_ids）本来就建立在这个前提上。
+ *  1.5s 宽限给异步弹窗（setTimeout(() => window.open(...))、fetch 回来再开）兜底。
+ *
+ *  **误判方向是安全的**，这是敢用时序归因的全部理由：判成 agent，最坏结果是"新标签没抢前台"
+ *  （跟随开着时 execCommand 末尾会把视图切过去，等于没差）；判成 user 才会抢前台，而人点
+ *  target=_blank 的链接本就该前台打开（Chrome 就是这个行为）。 */
+const AGENT_ACT_GRACE_MS = 1500;
+function agentJustActed(conv) {
+  if (!conv) return false;
+  if ((conv._agentCmdInFlight || 0) > 0) return true;
+  return nowMs() - (conv._agentCmdEndedAt || 0) < AGENT_ACT_GRACE_MS;
 }
 
 function getWindow(wid) {
@@ -755,10 +804,17 @@ function convWindowsPayload(conv) {
   // 顶层再给一份**当前活动窗口**的挂起对话框：调用方（agent / UI）关心的几乎总是它，
   // 不必自己去 tabs 里按 activeId 翻一遍。
   const act = conv.activeWindowId ? getWindow(conv.activeWindowId) : null;
-  return { tabs, activeId: conv.activeWindowId, pendingDialog: (act && act.pendingDialog) || null };
+  return {
+    tabs,
+    activeId: conv.activeWindowId,
+    // agent 的工作标签（跟随关掉时可以不是 activeId）。面板据此在那个标签上点一颗小点 ——
+    // 否则"agent 在后台干活"对用户就是全然不可见的，只剩一句状态药丸。
+    agentActiveId: conv.agentWindowId || conv.activeWindowId,
+    pendingDialog: (act && act.pendingDialog) || null,
+  };
 }
 
-/** 向渲染层广播某对话列的状态（窗口列表 / 导航态 / 接管态）。 */
+/** 向渲染层广播某对话列的状态（窗口列表 / 导航态 / agent 瞬时态 / 视图跟随开关）。 */
 function broadcastConvState(gkey) {
   const win = getMainWindow();
   if (!win) return;
@@ -768,6 +824,7 @@ function broadcastConvState(gkey) {
     win.webContents.send("browser:state", {
       groupKey: gkey,
       controlHolder: conv.controlHolder,
+      followAgent: !!conv.followAgent,
       ...convWindowsPayload(conv),
     });
   } catch (_e) {}
@@ -1086,9 +1143,13 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
     wc.setWindowOpenHandler(({ url: openUrl }) => {
       try {
         if (openUrl && openUrl !== "about:blank") {
+          const ownerKey = groupKeyOf(win.ownerConversationId);
           const child = createWindow({ ownerConvId: win.ownerConversationId, url: openUrl, passive: true });
-          attachWindowToConv(win.ownerConversationId, child.id, { active: true });
-          broadcastConvState(groupKeyOf(win.ownerConversationId));
+          // 站点自发的弹窗没有 origin，按时序归因（见 agentJustActed）：agent 触发的弹窗不抢用户
+          // 前台（跟随开着时由 execCommand 末尾统一切过去）；人点 target=_blank 则照旧前台打开。
+          const origin = agentJustActed(convs.get(ownerKey)) ? "agent" : "user";
+          attachWindowToConv(win.ownerConversationId, child.id, { active: true, origin });
+          broadcastConvState(ownerKey);
         }
       } catch (_e) {}
       return { action: "deny" };
@@ -1188,15 +1249,38 @@ function ensureSession(rawObjectId, { ownerConvId, url, passive = false } = {}) 
   return createWindow({ ownerConvId, url, passive });
 }
 
-/** 把窗口挂进某对话（owner 或 share）；asShare=false 由调用语义决定（owner 打开 vs 引用）。 */
-function attachWindowToConv(cid, wid, { active = false } = {}) {
+/** 把窗口挂进某对话（owner 或 share）；asShare=false 由调用语义决定（owner 打开 vs 引用）。
+ *
+ *  `active:true` 的落点按 **origin** 分岔 —— 这是「视图跟随 agent」开关的两个落点之一：
+ *   - `user`（人点＋/点标签/右键新标签/切设备/远端中继输入）→ 视图与 agent 指针**一起**走。
+ *     人的手势永远抢前台，**不受跟随开关影响**；agent 的默认目标跟着人走也是旧行为
+ *     （那时两者本就是同一个字段）。
+ *   - `agent` → **只动 agent 指针**，不碰用户视图。视图要不要跟过去，由 execCommand 末尾
+ *     按 conv.followAgent 统一决定（见那里的注释）—— 分散在每个 attach 点各判一次跟随，
+ *     必然漏掉只读命令那一半（read/query/screenshot 根本不走这里）。
+ *
+ *  `|| !conv.activeWindowId` 兜底对两种 origin 都保留：视图一个窗口都没有（空态）时，
+ *  显示 agent 刚开的那个是净收益 —— 没有任何"正在看的页面"会被跳走。 */
+function attachWindowToConv(cid, wid, { active = false, origin = "user" } = {}) {
   const gkey = groupKeyOf(cid);
   const conv = getConv(gkey);
   const win = getWindow(wid);
   if (!win) return false;
   if (!conv.windowIds.includes(wid)) conv.windowIds.push(wid);
   if (win.ownerConversationId !== gkey) win.sharedWith.add(gkey);
-  if (active || !conv.activeWindowId) conv.activeWindowId = wid;
+  if (active || !conv.activeWindowId) {
+    if (origin === "agent") {
+      conv.agentWindowId = wid;
+      if (!conv.activeWindowId) conv.activeWindowId = wid;
+    } else {
+      conv.activeWindowId = wid;
+      // 人的手势也把 agent 的默认目标带过去（旧行为：那时两者本就是同一个字段）—— 于是用户
+      // 打开一个标签再说「读一下这一页」时，不带 window_id 的命令落在他看的那一页上。
+      // **但 agent 正在动手时不动它**（agentJustActed）：否则用户中途点一下别的标签，就能把
+      // agent 的下一条 type/click 甩到另一个窗口上去 —— 在填表单/登录的场景里那是会写坏东西的。
+      if (!agentJustActed(conv) || !conv.agentWindowId) conv.agentWindowId = wid;
+    }
+  }
   touchConv(gkey);
   applyBounds();
   markWindowDirty(wid); // sharedWith 变了：服务端的对话索引要跟着长出这条引用
@@ -1215,6 +1299,9 @@ function detachWindowFromConv(cid, wid) {
     if (conv.activeWindowId === wid) {
       conv.activeWindowId = conv.windowIds.length ? conv.windowIds[0] : null;
     }
+    // agent 指针置 null 即回落视图那一个（agentWindowOf / ensureAgentWindow 都按 null 回落）。
+    // 比替它猜 windowIds[0] 稳：agent 的下一条命令会自己解析出该用哪个窗口。
+    if (conv.agentWindowId === wid) conv.agentWindowId = null;
     touchConv(gkey);
   }
   if (win) win.sharedWith.delete(gkey);
@@ -1260,6 +1347,7 @@ function destroyWindow(wid, { forget = false } = {}) {
     if (conv.windowIds.includes(wid)) {
       conv.windowIds = conv.windowIds.filter((x) => x !== wid);
       if (conv.activeWindowId === wid) conv.activeWindowId = conv.windowIds.length ? conv.windowIds[0] : null;
+      if (conv.agentWindowId === wid) conv.agentWindowId = null; // 回落视图指针，见 detachWindowFromConv
       affected.push(cid);
     }
   }
@@ -1282,13 +1370,18 @@ function pruneDeadWindows() {
         if (conv.windowIds.includes(wid)) {
           conv.windowIds = conv.windowIds.filter((x) => x !== wid);
           if (conv.activeWindowId === wid) conv.activeWindowId = conv.windowIds.length ? conv.windowIds[0] : null;
+          if (conv.agentWindowId === wid) conv.agentWindowId = null; // 回落视图指针，见 detachWindowFromConv
         }
       }
     }
   }
 }
 
-/** 取（必要时恢复/创建）某对话的活动窗口；agent/UI 命令的操作对象。
+/** 取（必要时恢复/创建）某对话的**视图**窗口（用户看到的那一个）；agent 侧请走 ensureAgentWindow。
+ *
+ *  下面三处 attachWindowToConv 都不传 origin（＝按 user 处理，两个指针一起设），这是刻意的：
+ *  它们只在「这一列一个可用窗口都没有」时才会走到，此时不存在"用户正在看的页面被跳走"的问题，
+ *  把刚恢复/新建的那个同时设为视图与 agent 的当前窗口是唯一合理的结果。
  *
  *  对话一个活 session 都没有时（进程重启过、被 idle-GC 回收过），**先按服务端 tab-object 记录
  *  恢复**，恢复不到才新建。旧实现直接 createWindow(HOME_URL)：agent 上一轮开的页面、登录态、
@@ -1343,6 +1436,43 @@ function activeWindowOf(cid) {
   const conv = convs.get(groupKeyOf(cid));
   if (!conv || !conv.activeWindowId) return null;
   return getWindow(conv.activeWindowId);
+}
+
+/** 【agent 视角】当前工作窗口：agent 指针优先，未设/已死则回落用户视图那一个（＝旧行为）。
+ *
+ *  凡是「agent 不带 window_id 时该操作谁」的问题都问这个，而不是 activeWindowOf ——
+ *  后者现在只表示"用户看到哪一个"，跟随关掉时两者可以是不同的窗口。 */
+function agentWindowOf(cid) {
+  const conv = convs.get(groupKeyOf(cid));
+  const w = conv && conv.agentWindowId ? getWindow(conv.agentWindowId) : null;
+  return w || activeWindowOf(cid);
+}
+
+/** ensureActiveWindow 的 agent 版：指针指着的窗口活着就用它，否则退回老路。
+ *
+ *  中间那一档（object 还在 windowIds 里、但 session 已死）必须按**同一个 object id** 重新绑
+ *  session，与 ensureActiveWindow 里那一段同理：否则 agent 的工作台会被静默换成别的窗口，
+ *  而原 object 变成再也追不回的影子。 */
+async function ensureAgentWindow(cid, opts = {}) {
+  const gkey = groupKeyOf(cid);
+  const conv = getConv(gkey);
+  const wid = conv.agentWindowId;
+  if (wid) {
+    if (conv.windowIds.includes(wid)) {
+      const alive = getWindow(wid);
+      if (alive) return alive;
+      const win = ensureSession(wid, { ownerConvId: gkey, url: HOME_URL });
+      if (win) {
+        attachWindowToConv(gkey, win.id, { active: true, origin: "agent" });
+        broadcastConvState(gkey);
+        return win;
+      }
+    } else {
+      // 指针越界（那个窗口被关掉 / 从本对话 unshare 了）：清掉，回落视图指针。
+      conv.agentWindowId = null;
+    }
+  }
+  return ensureActiveWindow(cid, opts);
 }
 
 /** 释放整个对话视图态：解引用其所有窗口（无人再引用者销毁），删除 conv。 */
@@ -2667,19 +2797,24 @@ async function runCommand(command, a, gkey, ctx) {
       return { ok: true, reaped: false };
     }
 
-    // 接管 / 交还
-    case "control.takeover": {
-      conv.controlHolder = "user";
+    // 视图跟随 agent（per-对话）。**只管视图，不拦 agent 的任何命令** —— 从前那对
+    // 「接管 / 交还」按钮及其 controlHolder==='user' 拦截已整体删除（见 execCommand 注释）。
+    case "control.setFollow": {
+      conv.followAgent = !!a.follow;
+      try {
+        settings.writeCobrowserFollow(gkey, conv.followAgent);
+      } catch (_e) {}
+      // 刚打开跟随：立刻把视图对齐到 agent 当前工作的那个标签，别等它下一条命令 ——
+      // 用户点"跟随"表达的就是"我现在要看 agent 在看什么"。
+      if (conv.followAgent && conv.agentWindowId && conv.windowIds.includes(conv.agentWindowId)) {
+        conv.activeWindowId = conv.agentWindowId;
+        applyBounds();
+      }
       broadcastConvState(gkey);
-      return { ok: true, controlHolder: conv.controlHolder };
-    }
-    case "control.resume": {
-      conv.controlHolder = "idle";
-      broadcastConvState(gkey);
-      return { ok: true, controlHolder: conv.controlHolder };
+      return { ok: true, followAgent: conv.followAgent, ...convWindowsPayload(conv) };
     }
     case "control.get":
-      return { ok: true, controlHolder: conv.controlHolder };
+      return { ok: true, controlHolder: conv.controlHolder, followAgent: !!conv.followAgent };
 
     // 窗口（= 标签）
     case "tab.list":
@@ -2694,7 +2829,9 @@ async function runCommand(command, a, gkey, ctx) {
         ownerConvId: restoreOwner ? groupKeyOf(restoreOwner) : gkey,
         url: a.url,
       });
-      attachWindowToConv(gkey, win.id, { active: true });
+      // origin 决定新标签抢不抢用户前台：人点「＋」/点影子标签/切设备 → 抢（不受跟随开关影响）；
+      // agent 的 local_browser_tabs(op=new) → 只动 agent 指针，视图由 execCommand 末尾按跟随决定。
+      attachWindowToConv(gkey, win.id, { active: true, origin: ctx.origin });
       broadcastConvState(gkey);
       return { ok: true, id: win.id, ...convWindowsPayload(conv) };
     }
@@ -2707,8 +2844,18 @@ async function runCommand(command, a, gkey, ctx) {
       // 同样容忍完整 id：agent 可能拿的是 local_browser_windows 给的那一个（见 normalizeObjectId）。
       const tid = normalizeObjectId(a.id);
       if (conv.windowIds.includes(tid)) {
-        conv.activeWindowId = tid;
-        applyBounds();
+        if (isAgent) {
+          // **agent 切标签只切它自己的工作指针**，不拽用户视图（跟随开着时由 execCommand 末尾切）。
+          // 仍然回 ok:true —— 对 agent 而言这次切换是**成功**的：它接下来不带 window_id 的命令
+          // 确实会落在这个窗口上。回 false 会让它以为切不过去，进而反复重试。
+          conv.agentWindowId = tid;
+        } else {
+          conv.activeWindowId = tid;
+          // 人选了哪个标签，agent 的默认目标就跟着走（旧行为）—— 但 agent 正在动手时不动它，
+          // 理由同 attachWindowToConv 里那段注释（别把它进行中的操作甩到另一个窗口上）。
+          if (!agentJustActed(conv) || !conv.agentWindowId) conv.agentWindowId = tid;
+          applyBounds();
+        }
         broadcastConvState(gkey);
         return { ok: true, ...convWindowsPayload(conv) };
       }
@@ -2734,7 +2881,11 @@ async function runCommand(command, a, gkey, ctx) {
               url: w.url,
               title: w.title,
               passive: !!w.passive,
+              // active = **用户正在看的**那一个（视图指针，字段语义不变，别改——工具说明按它写的）；
+              // agent_active = **你自己**的工作标签。跟随关掉时两者可以不同：你在后台标签干活，
+              // 人在看自己的页面。要在"你正在用的那个"上操作，不带 window_id 即可。
               active: conv.activeWindowId === w.id,
+              agent_active: (conv.agentWindowId || conv.activeWindowId) === w.id,
             }
           : null;
       });
@@ -2768,7 +2919,7 @@ async function runCommand(command, a, gkey, ctx) {
       const w = getWindow(normalizeObjectId(a.windowId));
       if (!w) return { ok: false, error: `no such window: ${a.windowId}` };
       const target = groupKeyOf(a.conversationId != null ? a.conversationId : ctx.conversationId);
-      attachWindowToConv(target, w.id, { active: !!a.active });
+      attachWindowToConv(target, w.id, { active: !!a.active, origin: ctx.origin });
       broadcastConvState(target);
       return { ok: true, window_id: globalWindowId(w.id), local_id: w.id, windowId: w.id, conversationId: target };
     }
@@ -2790,10 +2941,10 @@ async function runCommand(command, a, gkey, ctx) {
       }
       if (a.new_tab) {
         win = createWindow({ ownerConvId: gkey, url: a.url, passive: false });
-        attachWindowToConv(gkey, win.id, { active: true });
+        attachWindowToConv(gkey, win.id, { active: true, origin: ctx.origin });
         broadcastConvState(gkey);
       } else {
-        win = ctx.targetWin || (await resolveWindow(gkey, a.window_id)).win;
+        win = ctx.targetWin || (await resolveWindow(gkey, a.window_id, { origin: ctx.origin })).win;
         if (!win) return { ok: false, error: `no such window: ${a.window_id}` };
       }
       if (isAgent) win.lastAgentAt = nowMs();
@@ -2816,10 +2967,13 @@ async function runCommand(command, a, gkey, ctx) {
       return { ok: true, id: win.id, url: wc.getURL(), title: wc.getTitle() };
     }
     case "read": {
-      // window_id 缺省＝本对话的活动窗口（旧行为）；传了就按它定位，必要时把睡着的窗口唤回来。
-      // **只读命令**：不碰输入护盾（不在 MUTATING_COMMANDS 里）、不改 controlHolder、不动活动窗口，
-      // 所以在非活动窗口上读取不会打扰用户正在看的那一个。
-      const resolved = await resolveWindow(gkey, a.window_id);
+      // window_id 缺省＝**agent 自己的工作窗口**（人调用时是视图窗口）；传了就按它定位，
+      // 必要时把睡着的窗口唤回来。
+      // **只读命令**：不碰输入护盾（不在 MUTATING_COMMANDS 里）、不改 controlHolder、
+      // 自身也不动任何指针 —— 所以在非活动窗口上读取不打扰用户正在看的那一个。
+      // （跟随开着时，视图会由 execCommand 末尾统一切到这次读的那个窗口 —— 那正是"让我看到
+      //   agent 在看什么"的意思；跟随关掉则一动不动。判定收在那一处，这里不重复。）
+      const resolved = await resolveWindow(gkey, a.window_id, { origin: ctx.origin });
       if (resolved.error) return { ok: false, error: resolved.error };
       const win = resolved.win;
       if (isAgent) win.lastAgentAt = nowMs();
@@ -2827,8 +2981,12 @@ async function runCommand(command, a, gkey, ctx) {
       return { ok: true, id: win.id, window_id: globalWindowId(win.id), ...snap };
     }
     case "dialog.handle": {
-      // 应答页面弹出的 alert/confirm。人在面板上点、agent 调工具，走的都是这一条。
-      const win = await ensureActiveWindow(gkey, { createIfMissing: false });
+      // 应答页面弹出的 alert/confirm。人在面板上点、agent 调工具，走的都是这一条 ——
+      // 但各应答**各自那个窗口**上的弹窗：agent 触发的 confirm 挂在它的工作标签上，
+      // 而面板上那个确认条画的是用户视图标签的 pendingDialog。跟随关掉时两者可以不是同一个。
+      const win = isAgent
+        ? await ensureAgentWindow(gkey, { createIfMissing: false })
+        : await ensureActiveWindow(gkey, { createIfMissing: false });
       if (!win) return { ok: false, error: "no active window" };
       if (isAgent) win.lastAgentAt = nowMs();
       const res = await handleDialog(win, { accept: a.accept !== false, promptText: a.promptText });
@@ -2838,10 +2996,13 @@ async function runCommand(command, a, gkey, ctx) {
       return { ok: true, id: win.id, ...convWindowsPayload(conv) };
     }
     case "query": {
-      // window_id 缺省＝本对话的活动窗口（旧行为）；传了就按它定位，必要时把睡着的窗口唤回来。
-      // **只读命令**：不碰输入护盾（不在 MUTATING_COMMANDS 里）、不改 controlHolder、不动活动窗口，
-      // 所以在非活动窗口上读取不会打扰用户正在看的那一个。
-      const resolved = await resolveWindow(gkey, a.window_id);
+      // window_id 缺省＝**agent 自己的工作窗口**（人调用时是视图窗口）；传了就按它定位，
+      // 必要时把睡着的窗口唤回来。
+      // **只读命令**：不碰输入护盾（不在 MUTATING_COMMANDS 里）、不改 controlHolder、
+      // 自身也不动任何指针 —— 所以在非活动窗口上读取不打扰用户正在看的那一个。
+      // （跟随开着时，视图会由 execCommand 末尾统一切到这次读的那个窗口 —— 那正是"让我看到
+      //   agent 在看什么"的意思；跟随关掉则一动不动。判定收在那一处，这里不重复。）
+      const resolved = await resolveWindow(gkey, a.window_id, { origin: ctx.origin });
       if (resolved.error) return { ok: false, error: resolved.error };
       const win = resolved.win;
       if (isAgent) win.lastAgentAt = nowMs();
@@ -2855,7 +3016,7 @@ async function runCommand(command, a, gkey, ctx) {
     case "click": {
       // 用 execCommand 预解析的目标窗口（ctx.targetWin）—— 护盾就是罩在它身上的，
       // 这里必须是**同一个对象**，各解析一次就可能错位。
-      const win = ctx.targetWin || (await resolveWindow(gkey, a.window_id)).win;
+      const win = ctx.targetWin || (await resolveWindow(gkey, a.window_id, { origin: ctx.origin })).win;
       if (!win) return { ok: false, error: `no such window: ${a.window_id}` };
       await ensureDebuggerReady(win); // 见函数注释：抢在第一次点击之前把 Page 事件通道打开
       if (isAgent) {
@@ -2877,7 +3038,7 @@ async function runCommand(command, a, gkey, ctx) {
       // 补上寻址：hover 和 click 是同一类「对某个元素施加动作」，而 hover-reveal 是既定范式
       // （先 hover 再 read）。只有 click 能寻址而 hover 不能的话，agent 在非活动窗口上就走不完
       // hover → read → click 这条链。
-      const win = ctx.targetWin || (await resolveWindow(gkey, a.window_id)).win;
+      const win = ctx.targetWin || (await resolveWindow(gkey, a.window_id, { origin: ctx.origin })).win;
       if (!win) return { ok: false, error: `no such window: ${a.window_id}` };
       if (isAgent) {
         win.lastAgentAt = nowMs();
@@ -2894,7 +3055,7 @@ async function runCommand(command, a, gkey, ctx) {
     case "type": {
       // 用 execCommand 预解析的目标窗口（ctx.targetWin）—— 护盾就是罩在它身上的，
       // 这里必须是**同一个对象**，各解析一次就可能错位。
-      const win = ctx.targetWin || (await resolveWindow(gkey, a.window_id)).win;
+      const win = ctx.targetWin || (await resolveWindow(gkey, a.window_id, { origin: ctx.origin })).win;
       if (!win) return { ok: false, error: `no such window: ${a.window_id}` };
       await ensureDebuggerReady(win);
       if (isAgent) {
@@ -2911,7 +3072,7 @@ async function runCommand(command, a, gkey, ctx) {
     case "press_key": {
       // 用 execCommand 预解析的目标窗口（ctx.targetWin）—— 护盾就是罩在它身上的，
       // 这里必须是**同一个对象**，各解析一次就可能错位。
-      const win = ctx.targetWin || (await resolveWindow(gkey, a.window_id)).win;
+      const win = ctx.targetWin || (await resolveWindow(gkey, a.window_id, { origin: ctx.origin })).win;
       if (!win) return { ok: false, error: `no such window: ${a.window_id}` };
       await ensureDebuggerReady(win);
       if (isAgent) win.lastAgentAt = nowMs();
@@ -2935,16 +3096,19 @@ async function runCommand(command, a, gkey, ctx) {
     case "scroll": {
       // 用 execCommand 预解析的目标窗口（ctx.targetWin）—— 护盾就是罩在它身上的，
       // 这里必须是**同一个对象**，各解析一次就可能错位。
-      const win = ctx.targetWin || (await resolveWindow(gkey, a.window_id)).win;
+      const win = ctx.targetWin || (await resolveWindow(gkey, a.window_id, { origin: ctx.origin })).win;
       if (!win) return { ok: false, error: `no such window: ${a.window_id}` };
       if (isAgent) win.lastAgentAt = nowMs();
       return scrollWin(win, String(a.direction || "down"), a.amount);
     }
     case "screenshot": {
-      // window_id 缺省＝本对话的活动窗口（旧行为）；传了就按它定位，必要时把睡着的窗口唤回来。
-      // **只读命令**：不碰输入护盾（不在 MUTATING_COMMANDS 里）、不改 controlHolder、不动活动窗口，
-      // 所以在非活动窗口上读取不会打扰用户正在看的那一个。
-      const resolved = await resolveWindow(gkey, a.window_id);
+      // window_id 缺省＝**agent 自己的工作窗口**（人调用时是视图窗口）；传了就按它定位，
+      // 必要时把睡着的窗口唤回来。
+      // **只读命令**：不碰输入护盾（不在 MUTATING_COMMANDS 里）、不改 controlHolder、
+      // 自身也不动任何指针 —— 所以在非活动窗口上读取不打扰用户正在看的那一个。
+      // （跟随开着时，视图会由 execCommand 末尾统一切到这次读的那个窗口 —— 那正是"让我看到
+      //   agent 在看什么"的意思；跟随关掉则一动不动。判定收在那一处，这里不重复。）
+      const resolved = await resolveWindow(gkey, a.window_id, { origin: ctx.origin });
       if (resolved.error) return { ok: false, error: resolved.error };
       const win = resolved.win;
       if (isAgent) win.lastAgentAt = nowMs();
@@ -2959,18 +3123,29 @@ async function runCommand(command, a, gkey, ctx) {
       };
     }
     case "wait": {
-      const win = activeWindowOf(gkey);
+      // agent 等的是**它自己**那个页面加载完，不是用户正在看的那一个。
+      const win = isAgent ? agentWindowOf(gkey) : activeWindowOf(gkey);
       if (a.until === "idle" && win) await waitForIdle(win, a.timeout_ms);
       else await waitMs(a.ms || 500);
       return { ok: true };
     }
     case "get_state": {
+      // 视图态：面板拿它画地址栏/前进后退/标签选中，所以取**用户看到的**那一个（不是 agent 的）。
       const win = activeWindowOf(gkey);
-      if (!win) return { ok: true, tab: null, controlHolder: conv.controlHolder, ...convWindowsPayload(conv) };
+      if (!win) {
+        return {
+          ok: true,
+          tab: null,
+          controlHolder: conv.controlHolder,
+          followAgent: !!conv.followAgent,
+          ...convWindowsPayload(conv),
+        };
+      }
       const wc = win.view.webContents;
       return {
         ok: true,
         controlHolder: conv.controlHolder,
+        followAgent: !!conv.followAgent,
         tab: {
           id: win.id,
           url: wc.getURL(),
@@ -3004,6 +3179,7 @@ async function runCommand(command, a, gkey, ctx) {
           url: "",
           title: "",
           controlHolder: conv.controlHolder,
+          followAgent: !!conv.followAgent,
           ...convWindowsPayload(conv),
         };
       }
@@ -3036,6 +3212,7 @@ async function runCommand(command, a, gkey, ctx) {
         url: wc.getURL(),
         title: wc.getTitle(),
         controlHolder: conv.controlHolder,
+        followAgent: !!conv.followAgent,
         ...convWindowsPayload(conv),
       };
     }
@@ -3148,9 +3325,13 @@ async function runCommand(command, a, gkey, ctx) {
 
 /**
  * 命令入口。ctx = { origin: 'user'|'agent', conversationId }。
- *  - agent 命令若该对话已被用户接管（controlHolder==='user'）→ 直接返回 user has taken over。
  *  - agent 变更类命令：置 controlHolder='agent' + 广播 activity(start) + 可见列套输入护盾；
  *    结束后卸护盾 + controlHolder='idle' + 广播 activity(end)。
+ *
+ *  **这里没有「用户接管 / 暂停 agent」那一档**，是刻意去掉的：一个常驻的大按钮把"人和 agent
+ *  抢同一个浏览器"当成了主要矛盾，而实际的痛点是**视图被 agent 拽着到处跳**。所以现在这一层
+ *  不再拒绝 agent 的命令，只决定「用户的视口要不要跟着 agent 走」——
+ *  见下面 finally 里「视图跟随」那一段，那是 conv.followAgent 唯一的执行点。
  */
 async function execCommand(command, args, ctx) {
   const a = args && typeof args === "object" ? args : {};
@@ -3165,8 +3346,7 @@ async function execCommand(command, args, ctx) {
     command === "view.setZoom" ||
     command === "view.getZoom" ||
     command === "view.viewportStill" ||
-    command === "control.takeover" ||
-    command === "control.resume" ||
+    command === "control.setFollow" ||
     command === "control.get" ||
     command === "group.destroy" ||
     command === "conversation.clearStorage" ||
@@ -3180,13 +3360,6 @@ async function execCommand(command, args, ctx) {
     command === "window.unshare" ||
     command === "env.identify";
 
-  if (origin === "agent" && !isControlOrMeta) {
-    const conv = getConv(gkey);
-    if (conv.controlHolder === "user") {
-      return { ok: false, error: "user has taken over", takenOver: true };
-    }
-  }
-
   if (origin !== "agent" || isControlOrMeta) {
     return runCommand(command, a, gkey, cx);
   }
@@ -3195,8 +3368,11 @@ async function execCommand(command, args, ctx) {
   const conv = getConv(gkey);
   const mutating = MUTATING_COMMANDS.has(command);
   const label = COMMAND_LABELS[command] || command;
-  const activeBefore = activeWindowOf(gkey);
+  // **agent 视角的"当前窗口"**（不是用户视图那一个）：默认操作对象 + active_window_changed 的比较基准。
+  const activeBefore = agentWindowOf(gkey);
   const activeBeforeId = activeBefore ? activeBefore.id : null;
+  // 用户此刻在看哪一个 —— 护盾判据与 off_screen 回报都按它算（见下）。
+  const viewBeforeId = conv.activeWindowId || null;
   // 操作前快照本对话窗口列，用于事后检测「这次操作新建了 passive 窗口」（target=_blank / window.open）。
   const windowIdsBefore = Array.isArray(conv.windowIds) ? conv.windowIds.slice() : [];
   const isVisibleGroup = conv.visible && hasArea(conv.bounds);
@@ -3207,12 +3383,16 @@ async function execCommand(command, args, ctx) {
   // 解析出来经 cx 下传，保证护盾与 case 拿到的是**同一个对象**，而不是各解析一次。
   let targetWin = activeBefore;
   if (mutating && a.window_id) {
-    const r = await resolveWindow(gkey, a.window_id);
+    const r = await resolveWindow(gkey, a.window_id, { origin });
     // 提前失败：窗口不存在 / 越界时不该先把 controlHolder 翻成 agent、广播一轮再报错。
     if (r.error) return { ok: false, error: r.error };
     targetWin = r.win;
   }
   cx.targetWin = targetWin;
+
+  // 「agent 正在动手」的时间窗（含 1.5s 余温），供 setWindowOpenHandler 给站点自发的弹窗归因。
+  // 放在这里而不是只包住 mutating：window.open 也可能由一次 navigate/get_state 后的异步脚本发起。
+  conv._agentCmdInFlight = (conv._agentCmdInFlight || 0) + 1;
 
   if (mutating) {
     conv.controlHolder = "agent";
@@ -3231,8 +3411,13 @@ async function execCommand(command, args, ctx) {
   // 要求 `conv.activeWindowId === wid`，所以**只有「活动 + 可见」的那个窗口在屏幕上**，非活动
   // 窗口停在 HIDDEN_ORIGIN、人物理上碰不到。于是判据收紧成一句：**目标就是屏上那个才要护盾**。
   // 这比「罩住活动窗口」既更正确（不可能罩错），也更省（不给离屏窗口做无谓的注入）。
+  //
+  // 判据从前写成 `targetWin === activeBefore`，那是在「视图 = agent 的活动窗口」还是同一个字段
+  // 时的等价写法。两个指针拆开之后必须**按视图指针判**（下面这一句就是上面那段注释的字面意思）：
+  // 否则跟随关掉时 activeBefore 是 agent 的后台标签，会给一个离屏窗口做无谓注入，
+  // 而用户屏幕上那个真该罩的反倒漏掉。
   let shieldWin = null;
-  if (mutating && isVisibleGroup && targetWin && targetWin === activeBefore) {
+  if (mutating && isVisibleGroup && targetWin && targetWin.id === viewBeforeId) {
     shieldWin = targetWin;
     await setInputShield(shieldWin, true);
   }
@@ -3258,23 +3443,31 @@ async function execCommand(command, args, ctx) {
       if (blockedByDialog) void teardown();
       else await teardown();
     }
-    // **离屏如实告知**：agent 在非活动标签上操作时，用户屏幕上毫无动静（只有活动窗口在屏上）。
-    // 不加 UI 角标是因为那属于面板设计、不该在这一层单方面决定；但 agent 必须知道「这次操作
-    // 用户没看见」，好决定要不要主动回报结果。活动广播的 tabId 已经指向目标窗口，将来面板要
-    // 做角标，数据是现成的。
-    if (result && typeof result === "object" && a.window_id && targetWin && targetWin !== activeBefore) {
+    conv._agentCmdInFlight = Math.max(0, (conv._agentCmdInFlight || 0) - 1);
+    conv._agentCmdEndedAt = nowMs();
+    // **离屏如实告知**：判据是「操作期间那个窗口在不在用户屏幕上」，所以比的是**视图指针**
+    // （viewBeforeId），不是 agent 自己的工作指针 —— 跟随关掉时 agent 的工作标签本身就在离屏。
+    // agent 需要知道「这次操作用户没看见」，好决定要不要主动回报结果。
+    if (result && typeof result === "object" && a.window_id && targetWin && targetWin.id !== viewBeforeId) {
       result.off_screen = true;
     }
     if (mutating) {
       conv.controlHolder = "idle";
       broadcastConvState(gkey);
     }
-    const activeAfter = activeWindowOf(gkey);
+    // 这次操作新出现的窗口（几乎总是被动新标签 target=_blank / window.open）。
+    const afterIds = Array.isArray(conv.windowIds) ? conv.windowIds : [];
+    const newIds = afterIds.filter((wid) => !windowIdsBefore.includes(wid));
+    // agent 视角的"操作后当前窗口"：setWindowOpenHandler 把新弹窗设成了 agent 指针，所以这里能看见。
+    const activeAfter = agentWindowOf(gkey);
     // **活动窗口变化信号**：agent 的 click / type(submit) / press(Enter) / navigate 可能触发
-    // target=_blank / window.open —— setWindowOpenHandler(:1086) 同步新建 passive 窗口并把它设为活动。
-    // 此前这件事只广播给面板 UI，agent 的工具结果里毫无痕迹：它只能一直读旧 window_id、看到页面没变、
-    // 误判「操作没生效」（淘宝搜索即此坑）。这里把「活动窗口变没变、变成了谁、它的 url/title」直接塞进
-    // 返回值，**只在发生变化时**详细回报，让 agent 立刻知道该去读新标签而不是干瞪旧窗口。
+    // target=_blank / window.open —— setWindowOpenHandler 同步新建 passive 窗口并把它设为 agent 的
+    // 当前窗口。此前这件事只广播给面板 UI，agent 的工具结果里毫无痕迹：它只能一直读旧 window_id、
+    // 看到页面没变、误判「操作没生效」（淘宝搜索即此坑）。这里把「当前窗口变没变、变成了谁、它的
+    // url/title」直接塞进返回值，**只在发生变化时**详细回报。
+    //
+    // 注意这个信号一直是**按 agent 视角**算的（"你接下来该读哪个窗口"），与用户视图跟不跟随无关：
+    // 跟随关掉时用户屏幕上什么都没变，但 agent 的工作窗口确实换了，它必须知道。
     if (result && typeof result === "object") {
       const activeAfterId = activeAfter ? activeAfter.id : null;
       if (activeAfterId && activeAfterId !== activeBeforeId) {
@@ -3290,16 +3483,40 @@ async function execCommand(command, args, ctx) {
         result.active_url = au || activeAfter.url || "";
         result.active_title = at || activeAfter.title || "";
       }
-      // 这次操作新出现的窗口（几乎总是被动新标签）。只在有新窗口时带上，省 token。
-      const afterIds = Array.isArray(conv.windowIds) ? conv.windowIds : [];
-      const newIds = afterIds.filter((wid) => !windowIdsBefore.includes(wid));
       if (newIds.length) result.new_window_ids = newIds.map((wid) => globalWindowId(wid));
+    }
+
+    // ── 视图跟随：**整个开关唯一的执行点** ────────────────────────────────────
+    //
+    // 收在这一处（而不是散在每个 attachWindowToConv / tab.activate 里）是刻意的：只读命令
+    // （read/query/screenshot）根本不碰任何指针，散着判就必然漏掉它们那一半，而"agent 读哪页
+    // 我就看哪页"恰恰是这个开关最常用的场景。
+    //
+    // 「这一步真正动过的窗口」的取值优先级：
+    //   ① 本次新出现的窗口 —— 弹窗/新标签就是 agent 接下来要看的那个（click 的返回值里还是旧窗口）
+    //   ② result.id —— read/query/screenshot/navigate/tab.new/hover/dialog.handle 都回它
+    //   ③ 显式寻址时的目标窗口 —— click/type/press_key/scroll 的返回值**不带 id**（clickRef 只回
+    //      {ok,ref,via}），带 window_id 在别的标签上点一下就得靠这一条才跟得过去
+    //   ④ agent 指针 —— tab.activate 这类只挪指针、不回 id 的命令走这条
+    //   ⑤ 预解析的目标窗口 —— 兜底（不带 window_id 时它就是 agent 指针本身）
+    if (conv.followAgent) {
+      const touched =
+        (newIds.length ? newIds[newIds.length - 1] : null) ||
+        (result && typeof result === "object" && result.id) ||
+        (a.window_id && targetWin ? targetWin.id : null) ||
+        conv.agentWindowId ||
+        (targetWin ? targetWin.id : null);
+      if (touched && conv.activeWindowId !== touched && conv.windowIds.includes(touched)) {
+        conv.activeWindowId = touched;
+        applyBounds();
+        broadcastConvState(gkey);
+      }
     }
     broadcastActivity(gkey, {
       command,
       label,
       ref: a.ref ?? null,
-      // 目标窗口优先：navigate(new_tab) 这类会换活动窗口的仍回落 activeAfter。
+      // 目标窗口优先：navigate(new_tab) 这类会换 agent 当前窗口的仍回落 activeAfter。
       tabId: targetWin ? targetWin.id : activeAfter ? activeAfter.id : activeBefore ? activeBefore.id : null,
       phase: "end",
       ok: !errored && !!(result && result.ok !== false),

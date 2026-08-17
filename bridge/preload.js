@@ -64,12 +64,6 @@ contextBridge.exposeInMainWorld("flopsCore", {
       ipcRenderer.invoke("browser:command", { command: "view.setZoom", args: { zoom }, conversationId }),
     getZoom: (conversationId) =>
       ipcRenderer.invoke("browser:command", { command: "view.getZoom", args: {}, conversationId }),
-    /** 用户「接管」：此后 agent 的 local_browser_* 调用返回 user has taken over，直到 resume。 */
-    takeover: (conversationId) =>
-      ipcRenderer.invoke("browser:command", { command: "control.takeover", args: {}, conversationId }),
-    /** 用户「交还」给 agent。 */
-    resume: (conversationId) =>
-      ipcRenderer.invoke("browser:command", { command: "control.resume", args: {}, conversationId }),
     /** 释放整个会话组（关窗口、清 map）——会话删除/退出时调用。 */
     destroyGroup: (conversationId) =>
       ipcRenderer.invoke("browser:command", { command: "group.destroy", args: {}, conversationId }),

@@ -96,9 +96,11 @@ windows: Map<objectId, {
 // 对话视图态（消费者列，每对话一列）
 convs: Map<convId, {
   windowIds: [],            // 该对话引用的窗口有序表（= 它的标签条；owner + shared）
-  activeWindowId,           // 该对话列当前前台窗口
+  activeWindowId,           // 【视图】该对话列当前前台窗口 = 用户看到的那一个
+  agentWindowId,            // 【agent】agent 的当前工作窗口；null = 回落 activeWindowId
+  followAgent,              // 用户视图是否跟随 agent 的目标窗口（per-对话，默认 true）
   visible, bounds,          // 该对话列的显隐 + 锚点矩形（per-conversation，互不影响）
-  controlHolder,            // idle|user|agent（turn-taking）
+  controlHolder,            // idle|agent（agent 变更类命令期间的瞬时态）
   lastActivity,             // 最后一次任意来源的命令
   lastAgentAt,              // 最后一次 **agent** 工具调用 —— GC 主判据
   uiRefs,                   // 当前挂载中的 UI 消费者数（>0 表示有人正在看）
@@ -117,13 +119,40 @@ convs: Map<convId, {
 | Agent | python_core → 主进程 | 回环 HTTP `127.0.0.1:随机端口` | 32 hex 随机 token（`X-Flops-Browser-Token`），仅绑 loopback | `agent` |
 | 同机 UI | renderer → 主进程 | Electron IPC | 无 token（依赖 `contextIsolation`+`sandbox` 的进程内信任） | `user` |
 
-两条通路的信任模型不同但各自成立：IPC 是进程树内，HTTP 是同机跨进程需显式密钥（token 在 core 的环境变量里，同用户进程可读——因此其安全边界实质是"同机同用户"，与 IPC 拿到的默认信任等价）。命令入口据 origin 区分 **agent / user**，这是 turn-taking 唯一的身份判据。
+两条通路的信任模型不同但各自成立：IPC 是进程树内，HTTP 是同机跨进程需显式密钥（token 在 core 的环境变量里，同用户进程可读——因此其安全边界实质是"同机同用户"，与 IPC 拿到的默认信任等价）。命令入口据 origin 区分 **agent / user**，这是"视图该不该跟着走"唯一的身份判据（第五节）。
 
-## 五、turn-taking / 输入护盾（主进程，per-conversation）
+## 五、视图跟随 / 输入护盾（主进程，per-conversation）
 
-- 每个对话列各自的 `controlHolder`（idle|user|agent）。
-- Agent 变更类命令期间置 `agent` 并广播 `browser:agent-activity`；用户"接管"后置 `user`，此后 agent 命令直接返回 `user has taken over` 不执行，直至"交还"。
+### 5.1 视图跟随（`followAgent`，默认开）
+
+**一个字段拆成两个是这一节的全部要点。** `activeWindowId` 从前同时表示"用户看到哪一个"和"agent 不带 `window_id` 时操作哪一个"，于是 agent 每开一个新标签都会把用户正在读的页面顶掉。现在：
+
+- `activeWindowId` = **视图**（`applyBounds` / `presentingConvForWindow` / 标签条选中态 / `frame.grab` / 远端 `input.*` 都只看它）；
+- `agentWindowId` = **agent 的工作标签**（`null` 时回落视图那一个，故未设置时行为与从前逐字节相同）。
+
+规则只有两条：
+
+| origin | 效果 |
+|---|---|
+| `user`（点标签 / ＋ / 右键新标签 / 切设备 / 远端中继输入） | 两个指针**一起**走。人的手势永远抢前台，**不受 `followAgent` 影响** |
+| `agent` | 只动 `agentWindowId`。视图跟不跟，由 `execCommand` 末尾按 `conv.followAgent` **统一**决定 |
+
+跟随判定刻意收在 `execCommand` 的 `finally` **一处**（取"这一步真正动过的窗口"：本次新开的窗口 > `result.id` > `agentWindowId` > 预解析目标），因此 `read` / `query` / `screenshot` 这些只读命令在跟随开着时也会把视图切过去——"让我看到 agent 在看什么"本就是这个开关的全部意义。分散到各个 `attachWindowToConv` 调用点去判，必然漏掉只读那一半。
+
+跟随**关掉**时不需要任何新机制：非活动窗口本来就停在 `HIDDEN_ORIGIN`，CDP 的点击/输入/截图对离屏窗口一样有效（见第十节 `frame.grab` 注释）。所以"agent 在后台标签里干活"是既有能力，从前只是被视图指针连坐了。
+
+`window.open` / `target=_blank` 没有 origin，按时序归因（`agentJustActed`：agent 命令在飞，或刚结束 1.5s 内）。误判方向是安全的：判成 agent 只会"新标签不抢前台"，判成 user 才会抢，而人点 `target=_blank` 本就该前台打开。
+
+落盘：`cobrowser-follow.json`（`{[convId]: false}`，只记"关"这个偏离默认的值，与 `composer-drafts.json` 同构）。**per-机器，不跨设备同步**——执行点在 executor 内存里，落服务端会造出第二个真源。
+
+> **没有"接管 / 交还"了。** 那对按钮（以及 `control.takeover` / `control.resume` / `controlHolder==='user'` / `user has taken over`）已整体删除：一个常驻的大按钮把"人和 agent 抢同一个浏览器"当成了主要矛盾，而真实痛点是**视图被 agent 拽着到处跳**。现在这一层不拒绝 agent 的任何命令，只决定视口跟不跟。
+
+### 5.2 输入护盾（保留）
+
+- `controlHolder`（idle|agent）只剩 agent 变更类命令期间的**瞬时态**，供 UI 画「Agent 正在操作」药丸。
+- Agent 变更类命令期间广播 `browser:agent-activity`（start/end）。
 - `WebContentsView` 无 `setIgnoreMouseEvents`，故输入护盾用**页内覆盖层**实现（CDP 真实点击派发前后短暂开合）。
+- 护盾判据是「**目标就是用户屏幕上那一个**」（`isVisibleGroup && conv.activeWindowId === targetWin.id`）。从前写成 `targetWin === activeBefore`，那在两个指针合一时等价；拆开之后必须按视图指针判，否则跟随关掉时会给一个离屏窗口做无谓注入、而真正该罩的那个漏掉。
 - Agent 点击/输入对目标 ref 注入瞬态高亮 + `scrollIntoView`。
 
 ## 六、生命周期归属：资源归对话，消费者只 attach/detach
@@ -161,7 +190,7 @@ convs: Map<convId, {
 - **目标离线**：徽标转警示色并**停止轮询**（不空转打服务器），画面停在最后一帧。
 - **执行端无 `executor.browser` 能力**：见第八节。
 
-> 早期这里是个已修复的缺陷：`CobrowserPane` 只走本机 IPC，而 agent 在路由到的那台机器上操作窗口，二者是两台机器上的两个 `WebContentsView`——agent 看得到页面（截图经 core→server→LLM），**人看到的却是本机那个无关的空浏览器**，接管/turn-taking 也作用错了对象。
+> 早期这里是个已修复的缺陷：`CobrowserPane` 只走本机 IPC，而 agent 在路由到的那台机器上操作窗口，二者是两台机器上的两个 `WebContentsView`——agent 看得到页面（截图经 core→server→LLM），**人看到的却是本机那个无关的空浏览器**，视图跟随/输入护盾也作用错了对象。
 
 ## 八、无能力优雅降级（已有，保留）
 
@@ -189,9 +218,9 @@ convs: Map<convId, {
 复用 cocoder 的"UI→server→executor 直连 RPC"通路（`POST /api/cocoder/*` 模式），不新增 WS 端点、不引流式反压：
 
 - **通路**：`CobrowserPane` → `POST /api/cobrowser/exec {device_id, conversation_id, command, args}` → server `_send_run_tool_and_wait_stream(local_browser_relay, ...)` → executor `_run_local_browser_relay`（白名单命令，origin=user）→ `call_browser` → 主进程 `execCommand` → 窗口组。
-- **下行帧**：`frame.grab` 用 CDP `Page.captureScreenshot(jpeg)` 抓当前活动窗口一帧（隐藏窗口也能离屏取），带 `cssW/cssH` 视口尺寸；UI ~5fps 轮询（in-flight 守卫）绘制到 `<canvas>`，并从帧结果同步标签条/接管态。
+- **下行帧**：`frame.grab` 用 CDP `Page.captureScreenshot(jpeg)` 抓当前活动窗口一帧（隐藏窗口也能离屏取），带 `cssW/cssH` 视口尺寸；UI ~5fps 轮询（in-flight 守卫）绘制到 `<canvas>`，并从帧结果同步标签条/跟随态。
   - **抓帧不得有副作用**：远端该对话可能一个活 session 都没有（进程重启后服务端记录还在，`WebContentsView` 早没了）。此时如实返回 `{ok:true, empty:true}`，UI 显示"该设备上这个对话当前没有打开的浏览器窗口"的空态。**绝不能**为了截图而当场新建窗口——旧实现走 `ensureActiveWindow`，于是用户"切到远端看看"变成"在远端凭空开了个 `about:blank`"。
-- **上行输入**：canvas 鼠标/滚轮/键盘按 `cssW/cssH` 映射成窗口 CSS 像素 → `input.click/move/scroll/key/type` → CDP `Input.*`。origin=user → turn-taking 视作用户。
+- **上行输入**：canvas 鼠标/滚轮/键盘按 `cssW/cssH` 映射成窗口 CSS 像素 → `input.click/move/scroll/key/type` → CDP `Input.*`。origin=user → 视作**人的手势**（视图跟随开关不管人）。
 - **鉴权**：复用 executor WS + token（`_cocoder_require_online_executor` 校验 `executor.browser`）；`conversation_id` 穿透命中窗口组。
 - **同机不变**：`isCross=false` 仍走原生 `WebContentsView` 层叠快路径，零传输。
 - **权衡/后续**：轮询帧率有往返上限（server 中转，非推流）；可后续升级为 `Page.startScreencast` 推流 + WS 长连提升帧率/降带宽；断线重连由轮询天然容错。

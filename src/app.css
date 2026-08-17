@@ -6899,7 +6899,7 @@ html[data-theme="dark"] .cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scr
      这里单独把 padding-bottom 提到 12px，让上下两处间距一致（仅覆盖底距，不动 padding-top/左右）。 */
   padding-bottom: 12px;
 }
-/* 接管 / 交还按钮 */
+/* 地址栏右侧的「跟随 Agent」开关（原「接管 / 交还」那个位置——那对按钮已删除） */
 .cobrowser-control-btn {
   flex: 0 0 auto;
   display: inline-flex;
@@ -6918,13 +6918,13 @@ html[data-theme="dark"] .cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scr
 .cobrowser-control-btn:hover {
   background: var(--color-bg, #fff);
 }
-.cobrowser-control-btn--takeover {
-  border-color: #f59e0b;
-  color: #b45309;
-}
-.cobrowser-control-btn--resume {
+/* 开 = 激活态（蓝，与「Agent 正在操作」药丸同一族色）；关 = 中性灰，不喧哗。 */
+.cobrowser-control-btn--follow-on {
   border-color: #3b82f6;
   color: #1d4ed8;
+}
+.cobrowser-control-btn--follow-off {
+  color: var(--color-text-muted, #737373);
 }
 
 /* ── 地址栏行「胶囊化」：与第一行标签页共用同一套设计语言 ──────────────────────────
@@ -6984,8 +6984,8 @@ html[data-theme="dark"] .cobrowser-addressbar .browser-address-input:focus {
     0 0 1px rgba(0, 0, 0, 0.55);
 }
 
-/* 接管/交还：本已是 pill（14px/28px），改 999px 显式对齐 + hover 加悬浮晕影；
-   amber/blue 语义描边由 --takeover/--resume 保留（这里不写 border 简写，避免盖掉语义色）。 */
+/* 跟随开关：本已是 pill（14px/28px），改 999px 显式对齐 + hover 加悬浮晕影；
+   开/关的语义描边由 --follow-on/--follow-off 保留（这里不写 border 简写，避免盖掉语义色）。 */
 .cobrowser-addressbar .cobrowser-control-btn {
   border-radius: 999px;
 }
@@ -7037,9 +7037,6 @@ html[data-theme="dark"] .cobrowser-addressbar .cobrowser-control-btn:hover {
 }
 .cobrowser-status--agent {
   background: rgba(37, 99, 235, 0.94);
-}
-.cobrowser-status--user {
-  background: rgba(180, 83, 9, 0.94);
 }
 .cobrowser-status-dot {
   width: 7px;
@@ -7100,6 +7097,22 @@ html[data-theme="dark"] .cobrowser-addressbar .cobrowser-control-btn:hover {
 }
 .browser-tab--sleeping:hover {
   opacity: 0.85;
+}
+
+/* Agent 正在用的那个标签页（且不是你正在看的那一个）。
+   不跟随 Agent 时它的动作全在屏幕之外，这颗脉动的小点是唯一的痕迹 —— 与「未加载」的
+   虚线通道正交（一个说"谁在用"，一个说"有没有加载"），所以只占图标位与描边色，不动透明度。 */
+.browser-tab--agent-active {
+  border-color: color-mix(in srgb, #3b82f6 55%, var(--color-border, #e5e5e5));
+}
+.browser-tab-agent-dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  margin-right: 1px;
+  border-radius: 50%;
+  background: #2563eb;
+  animation: cobrowser-pulse 1.1s ease-in-out infinite;
 }
 
 /* 远端无活窗口的空态：盖在中继画布上说明情况 */

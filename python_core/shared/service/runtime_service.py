@@ -5215,9 +5215,10 @@ class RuntimeService:
         """跨机中继：远端 UI 经 server 直连本机浏览器（非 LLM 路径）。
 
         arguments = { command: 'frame.grab'|'input.click'|'input.move'|'input.scroll'|'input.key'|'input.type'|
-                                'get_state'|'tab.list'|'tab.activate'|'navigate'|'control.takeover'|'control.resume',
+                                'get_state'|'tab.list'|'tab.activate'|'navigate'|'control.setFollow'|'control.get',
                       args: {...} }
-        全部标 origin='user'（远端人在操作），主进程 turn-taking 视作用户。帧以 base64 原样回传，不走视觉上传。
+        全部标 origin='user'（远端人在操作），主进程据此把这些命令当**人的手势**（视图跟随开关不管人）。
+        帧以 base64 原样回传，不走视觉上传。
         """
         a = arguments if isinstance(arguments, dict) else {}
         if not browser_bridge_available():
@@ -5225,7 +5226,7 @@ class RuntimeService:
         command = str(a.get("command") or "").strip()
         if not command:
             return {"ok": False, "error": "relay: command is required"}
-        # 白名单：只允许中继查询/显示/输入/接管类命令，不放任意命令。
+        # 白名单：只允许中继查询/显示/输入/视图偏好类命令，不放任意命令。
         allowed = {
             "frame.grab",
             "input.click",
@@ -5239,8 +5240,8 @@ class RuntimeService:
             "tab.new",
             "tab.close",
             "navigate",
-            "control.takeover",
-            "control.resume",
+            # 视图是否跟随 agent（per-对话）。远端 UI 上那个开关点一下走这条。
+            "control.setFollow",
             "control.get",
             "conversation.reapIfOrphan",
             # UI 把视图切到某台设备时发一次，让该对话在那台机器上的 object 重新拥有活 session。

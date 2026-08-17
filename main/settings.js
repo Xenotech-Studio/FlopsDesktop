@@ -8,6 +8,7 @@ const OPEN_CONVERSATIONS_FILENAME = "open-conversations.json";
 const COMPOSER_DRAFTS_FILENAME = "composer-drafts.json";
 const VIEWPORT_STATES_FILENAME = "viewport-states.json";
 const LOCAL_SETTINGS_FILENAME = "local-settings.json";
+const COBROWSER_FOLLOW_FILENAME = "cobrowser-follow.json";
 
 const APPEARANCE_MODES = ["system", "light", "dark"];
 
@@ -156,6 +157,58 @@ function writeViewportState(projectId, kind, viewport) {
     fs.writeFileSync(p, JSON.stringify(states, null, 2), "utf8");
   } catch (_e) {
     // ignore
+  }
+}
+
+// ── Cobrowser「视图跟随 agent」开关（per-对话，本机偏好）───────────────────
+// 结构：{ [conversationId]: false }。与 composer-drafts.json 同构，但**只记 false**：
+// 默认是跟随（true），所以只有"关掉了"这件事需要落盘，文件因此恒定很小、且新对话零成本。
+//
+// **刻意不同步到服务端**：这个开关的唯一执行点是主进程里 agent 命令改不改 conv.activeWindowId，
+// 那件事发生在**持有浏览器窗口的这台机器**上。落服务端会造出第二个真源，而收益是零 ——
+// 视图目标判定本来就是"本机优先"（见 src/lib/cobrowserRouting.js），远端那份根本用不上。
+//
+// getConv() 每建一个对话条目都要读它，而 getConv 是热路径，所以整表懒加载进内存一次，
+// 之后只在写入时同步内存 + 落盘。
+function getCobrowserFollowPath() {
+  return path.join(app.getPath("userData"), COBROWSER_FOLLOW_FILENAME);
+}
+
+let cobrowserFollowCache = null;
+
+function readCobrowserFollowMap() {
+  if (cobrowserFollowCache) return cobrowserFollowCache;
+  let data = {};
+  try {
+    const p = getCobrowserFollowPath();
+    if (fs.existsSync(p)) {
+      const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) data = parsed;
+    }
+  } catch (_e) {
+    data = {};
+  }
+  cobrowserFollowCache = data;
+  return cobrowserFollowCache;
+}
+
+/** 该对话的视图是否跟随 agent。**默认 true**（＝历史行为：agent 换标签，视图跟着换）。 */
+function readCobrowserFollow(conversationId) {
+  const map = readCobrowserFollowMap();
+  return map[String(conversationId)] === false ? false : true;
+}
+
+function writeCobrowserFollow(conversationId, follow) {
+  const map = readCobrowserFollowMap();
+  const key = String(conversationId);
+  if (follow === false) map[key] = false;
+  else delete map[key]; // 回到默认值就把条目删掉，别让文件无限长
+  try {
+    const p = getCobrowserFollowPath();
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify(map, null, 2), "utf8");
+  } catch (_e) {
+    // ignore：落盘失败只影响下次启动的记忆，本次会话内的内存值仍然生效
   }
 }
 
@@ -347,6 +400,10 @@ module.exports = {
   readViewportState,
   writeViewportState,
   clearViewportStates,
+  COBROWSER_FOLLOW_FILENAME,
+  getCobrowserFollowPath,
+  readCobrowserFollow,
+  writeCobrowserFollow,
   LOCAL_SETTINGS_FILENAME,
   getLocalSettingsPath,
   readLocalSettings,
