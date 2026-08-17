@@ -5,7 +5,7 @@ import ChatConversationPanel from "./ChatConversationPanel.jsx";
 import { formatAgentDisplayLabel } from "../utils/agentDisplay.js";
 import { buildAuthHeaders, fetchUserProjects } from "../flowtaskCoreInit.js";
 import { decryptConvListTitles } from "../lib/convTitleDecrypt.js";
-import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
+import { lsGet, lsGetJSON, lsSet, lsSetJSON, LS_KEYS } from "../lib/localSettings.js";
 import "./project-chat-dock.css";
 
 const DEFAULT_WIDTH_PX = 440;
@@ -26,8 +26,29 @@ function clampDockWidth(px) {
   return Math.round(Math.min(max, Math.max(MIN_WIDTH_PX, raw)));
 }
 
-function readPersistedWidth() {
-  return clampDockWidth(Number(lsGet(LS_KEYS.projectChatDockWidth, DEFAULT_WIDTH_PX)));
+function readPersistedWidth(storageKey) {
+  return clampDockWidth(Number(lsGet(storageKey, DEFAULT_WIDTH_PX)));
+}
+
+/**
+ * 读回上次卡内打开的对话（id + 顺序 + 标题 + 活动项）。
+ * 数组顺序就是 tab 顺序；标题一并存下来，恢复时 tab 立刻有文案，不必等各面板 boot 回填。
+ * 传空 key = 该宿主不持久化（当前项目页即如此，行为不变）。
+ */
+function readPersistedOpenConvs(storageKey) {
+  if (!storageKey) return { ids: [], meta: {}, activeId: null };
+  const saved = lsGetJSON(storageKey, null);
+  const list = Array.isArray(saved?.convs) ? saved.convs : [];
+  const ids = [];
+  const meta = {};
+  for (const c of list) {
+    const id = String(c?.id || "").trim();
+    if (!id || ids.includes(id)) continue;
+    ids.push(id);
+    meta[id] = { title: String(c?.title || "").trim() || "新对话" };
+  }
+  const rawActive = saved?.activeId != null ? String(saved.activeId).trim() : "";
+  return { ids, meta, activeId: (rawActive && ids.includes(rawActive) && rawActive) || ids[0] || null };
 }
 
 function formatConvTime(iso) {
@@ -78,33 +99,48 @@ function DockConversationTab({ cid, label, isActive, streaming, onSelect, onClos
 }
 
 /**
- * 项目工作区右侧「对话卡」—— Coplanner 的镜像形态。
+ * 工作区右侧「对话卡」—— Coplanner 的镜像形态，两个工作区共用一份实现。
  *
  * Coplanner：对话是主视图，FlowTask 项目图作为左侧 companion pane（CoplannerPane）。
- * 本组件把这层关系反过来——项目页（任务图）是主视图，对话作为右侧 companion pane：
+ * 本组件把这层关系反过来——工作区主体（项目任务图 / Docs 文档）是主视图，对话是右侧 companion：
  *   - 卡片外观 / 顶部悬浮 tab 条 / 关闭钮全部复用 Cowriter 那一套全局类，与 Coplanner 视觉同构；
  *   - 多对话 tab 常驻（对标 ChatTab 的 .chat-panels-stack：非激活面板不卸载，只翻 is-active），
  *     切 tab 不丢流式与草稿；
- *   - 空态 / 顶栏左侧列表钮 → 对话选择器：列出本项目名下的对话（同 ProjectChatPanel 的
- *     /api/conversations?flowtask_project_id=…），也可现场新建一条并绑定到本项目。
+ *   - 空态 / 顶栏左侧列表钮 → 对话选择器 + 现场新建。
  *
- * 任务引用（图上节点右键「引用到对话」）由宿主 ChatTab 收成 taskRefRequest 下发，这里只负责
- * 转交给当前激活的面板；尚未打开任何对话时请求原样挂着，用户选/建对话后由面板 mount 时消费。
+ * 两种宿主的差别只在「有没有项目归属」这一件事上（projectId 传空即 Docs 形态）：
+ *   项目页：选择器可在「项目内 / 全部」间切范围，新建的对话自动绑定 flowtask_project_id；
+ *   Docs 页：对话与文档之间后端没有归属关系可言，故恒为全部范围、不显范围分段、新建不绑定。
+ *
+ * 引用（图上任务节点 / 文档树节点右键「引用到对话」）由宿主 ChatTab 收成 hostRefRequest 下发，
+ * 这里只负责转交给当前激活的面板；尚未打开任何对话时请求原样挂着，用户选/建对话后由面板 mount 时消费。
  */
 export default function ProjectChatDock({
+  /** 空 = Docs 等无项目归属的工作区形态（见上方说明） */
   projectId,
   projectName = "",
   session,
   coreApi,
   onClose,
   onError,
-  /** {requestId,taskId,projectId,title,mode}：图上右键选中的任务，待注入 composer */
-  taskRefRequest = null,
-  onTaskRefConsumed,
+  /** 待注入 composer 的引用请求，见 ChatConversationPanel.hostRefRequest */
+  hostRefRequest = null,
+  onHostRefConsumed,
   /** 当前激活对话变化时上报，供宿主避免同一对话在主聊天栈里重复「激活」 */
   onActiveConversationChange,
   /** 任务聚焦外包：卡内任务工具卡点标题 / 任务卡完成自动聚焦 → 去动宿主那张主任务图 */
   onHostFocusTask,
+  /**
+   * 卡宽的本地偏好键。两个宿主各存各的——项目图旁想要多宽、文档旁想要多宽是两回事，
+   * 共用一个键会让在一边拖宽顺手改掉另一边。不传则沿用项目页那份（向后兼容）。
+   */
+  widthStorageKey = LS_KEYS.projectChatDockWidth,
+  /**
+   * 卡内已打开对话（id + 顺序 + 活动项）的本地偏好键；不传 = 不持久化（项目页当前如此）。
+   * 与主页 tab 行同样的「记住上次开着哪些、什么顺序、选中谁」，只是主页那份走主进程 userData
+   * 的专属槽位（coreApi.setOpenConversations），本卡走本机偏好，见 LS_KEYS 里的说明。
+   */
+  openConvsStorageKey = null,
   /** ChatTab 透传给 ChatConversationPanel 的公共 props（模型/agent 菜单等） */
   panelProps,
   /** 全局会话元信息回写（标题等），与主聊天列表共用 */
@@ -112,15 +148,23 @@ export default function ProjectChatDock({
   onPanelStreamingChange,
 }) {
   const pid = String(projectId || "").trim();
+  /** 无项目归属的宿主（Docs 页）：没有「项目内」这个范围可言，恒走全部、不渲染范围分段 */
+  const scoped = Boolean(pid);
   const base = String(session?.server_base_url || "").trim().replace(/\/$/, "");
 
-  /** 卡内已打开的对话（对标 CoplannerPane 的 openProjectIds） */
-  const [openIds, setOpenIds] = useState([]);
+  /** 上次的卡内 tab 快照，只在挂载那次读一遍盘（三个 state 的懒初值共用） */
+  const restoredRef = useRef(undefined);
+  if (restoredRef.current === undefined) {
+    restoredRef.current = readPersistedOpenConvs(openConvsStorageKey);
+  }
+
+  /** 卡内已打开的对话（对标 CoplannerPane 的 openProjectIds），顺序即 tab 顺序 */
+  const [openIds, setOpenIds] = useState(() => restoredRef.current.ids);
   const openIdsRef = useRef(openIds);
   openIdsRef.current = openIds;
-  const [activeId, setActiveId] = useState(null);
-  /** cid → { title, updated_at }：tab 文案，来源为选择器列表 + 面板回写 */
-  const [metaById, setMetaById] = useState({});
+  const [activeId, setActiveId] = useState(() => restoredRef.current.activeId);
+  /** cid → { title, updated_at }：tab 文案，来源为上次快照 + 选择器列表 + 面板回写 */
+  const [metaById, setMetaById] = useState(() => restoredRef.current.meta);
   /** cid → bool：本卡内的流式态（tab 转圈），与全局 panelStreamingById 并行维护 */
   const [streamingById, setStreamingById] = useState({});
 
@@ -131,7 +175,8 @@ export default function ProjectChatDock({
    * flowtask_project_id 的原样返回，无需后端配合。
    * 两个范围各自缓存一份列表（null=还没拉过）：来回切不重拉、也不会把上一个范围的结果错渲染成新范围。
    */
-  const [scope, setScope] = useState("project");
+  const [rawScope, setScope] = useState("project");
+  const scope = scoped ? rawScope : "all";
   const [convsByScope, setConvsByScope] = useState({ project: null, all: null });
   const [listLoading, setListLoading] = useState(false);
   const [listError, setListError] = useState(null);
@@ -146,7 +191,7 @@ export default function ProjectChatDock({
   const showPicker = pickerOpen || openIds.length === 0;
 
   /* ── 分栏宽度 + 左缘拖拽 ── */
-  const [width, setWidth] = useState(readPersistedWidth);
+  const [width, setWidth] = useState(() => readPersistedWidth(widthStorageKey));
   const [resizing, setResizing] = useState(false);
   const resizeStartXRef = useRef(0);
   const resizeStartWidthRef = useRef(0);
@@ -169,7 +214,7 @@ export default function ProjectChatDock({
     };
     const onUp = () => {
       setResizing(false);
-      lsSet(LS_KEYS.projectChatDockWidth, String(widthRef.current));
+      lsSet(widthStorageKey, String(widthRef.current));
     };
     document.addEventListener("mousemove", onMove);
     document.addEventListener("mouseup", onUp);
@@ -181,7 +226,20 @@ export default function ProjectChatDock({
       document.body.style.userSelect = "";
       document.body.style.cursor = "";
     };
-  }, [resizing]);
+  }, [resizing, widthStorageKey]);
+
+  /**
+   * 落盘卡内 tab 快照（开了哪些 / 什么顺序 / 选中谁）。开关 tab、拖顺序、改标题都会走到这里。
+   * 注意收起对话卡或离开本页只是卸载组件，不清快照——与主页 tab 行同样的语义：下次回来照旧摆着。
+   * 真正的移除只有「关掉这个 tab」（closeConversationTab 改了 openIds）。
+   */
+  useEffect(() => {
+    if (!openConvsStorageKey) return;
+    lsSetJSON(openConvsStorageKey, {
+      convs: openIds.map((id) => ({ id, title: metaById[id]?.title || "新对话" })),
+      activeId: activeId || "",
+    });
+  }, [openConvsStorageKey, openIds, activeId, metaById]);
 
   /* ── 选择器数据源（与 ProjectChatPanel 同一端点，只是 scope=all 时不带项目过滤） ── */
   const loadConversations = useCallback(
@@ -393,8 +451,15 @@ export default function ProjectChatDock({
     [scope, pid, projectNameById],
   );
 
-  const pendingRefTitle =
-    taskRefRequest && !activeId ? String(taskRefRequest.title || "").trim() || "任务" : "";
+  /** 还没有对话可注入时，选择器上方提示「已选中 X，选完就插进去」；有活动对话则立刻消费、无需提示 */
+  const pendingRef = useMemo(() => {
+    if (!hostRefRequest || activeId) return null;
+    const isDoc = hostRefRequest.kind === "flowdoc";
+    return {
+      noun: isDoc ? "文档" : "任务",
+      title: String(hostRefRequest.title || "").trim() || (isDoc ? "文档" : "任务"),
+    };
+  }, [hostRefRequest, activeId]);
 
   return (
     <div
@@ -491,8 +556,8 @@ export default function ProjectChatDock({
                   agentComposerDisplayLabel={agentLabelOf(cid)}
                   disableLeftPane
                   onHostFocusTask={onHostFocusTask}
-                  taskRefRequest={isActive ? taskRefRequest : null}
-                  onTaskRefConsumed={onTaskRefConsumed}
+                  hostRefRequest={isActive ? hostRefRequest : null}
+                  onHostRefConsumed={onHostRefConsumed}
                 />
               </div>
             );
@@ -503,11 +568,21 @@ export default function ProjectChatDock({
           <div className="project-chat-dock__picker">
             <div className="project-chat-dock__picker-head">
               <h3 className="project-chat-dock__picker-title">
-                {scope === "all" ? "全部对话" : projectName ? `${projectName} · 对话` : "本项目的对话"}
+                {!scoped
+                  ? "对话"
+                  : scope === "all"
+                    ? "全部对话"
+                    : projectName
+                      ? `${projectName} · 对话`
+                      : "本项目的对话"}
               </h3>
-              {pendingRefTitle ? (
+              {pendingRef ? (
                 <p className="project-chat-dock__picker-hint project-chat-dock__picker-hint--ref">
-                  已选中任务「{pendingRefTitle}」，选择或新建一条对话后会自动插入输入框。
+                  已选中{pendingRef.noun}「{pendingRef.title}」，选择或新建一条对话后会自动插入输入框。
+                </p>
+              ) : !scoped ? (
+                <p className="project-chat-dock__picker-hint">
+                  选择一条已有对话，或新建一条。文档树里右键节点可把文档引用进当前对话。
                 </p>
               ) : scope === "all" ? (
                 <p className="project-chat-dock__picker-hint">
@@ -534,26 +609,31 @@ export default function ProjectChatDock({
                     type="search"
                     value={search}
                     onChange={(e) => setSearch(e.target.value)}
-                    placeholder={scope === "all" ? "搜索全部对话…" : "搜索本项目对话…"}
+                    placeholder={
+                      !scoped ? "搜索对话…" : scope === "all" ? "搜索全部对话…" : "搜索本项目对话…"
+                    }
                     autoComplete="off"
                     spellCheck={false}
                   />
                 </label>
-                {/* 搜索范围：项目内（默认）/ 全部。两份列表各自缓存，切换不清搜索词。 */}
-                <div className="project-chat-dock__scope" role="group" aria-label="搜索范围">
-                  {SCOPES.map((s) => (
-                    <button
-                      key={s.key}
-                      type="button"
-                      className={`project-chat-dock__scope-btn${scope === s.key ? " is-active" : ""}`}
-                      aria-pressed={scope === s.key}
-                      onClick={() => setScope(s.key)}
-                      title={s.title}
-                    >
-                      {s.label}
-                    </button>
-                  ))}
-                </div>
+                {/* 搜索范围：项目内（默认）/ 全部。两份列表各自缓存，切换不清搜索词。
+                    无项目归属的宿主（Docs 页）没有「项目内」可选，整段不渲染。 */}
+                {scoped ? (
+                  <div className="project-chat-dock__scope" role="group" aria-label="搜索范围">
+                    {SCOPES.map((s) => (
+                      <button
+                        key={s.key}
+                        type="button"
+                        className={`project-chat-dock__scope-btn${scope === s.key ? " is-active" : ""}`}
+                        aria-pressed={scope === s.key}
+                        onClick={() => setScope(s.key)}
+                        title={s.title}
+                      >
+                        {s.label}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
               </div>
             </div>
             {listError ? (
@@ -569,10 +649,10 @@ export default function ProjectChatDock({
               <p className="project-chat-dock__empty">
                 {search.trim()
                   ? scope === "all"
-                    ? "全部对话里没有匹配的。"
+                    ? "没有匹配的对话。"
                     : "本项目里没有匹配的对话，可切到「全部」再找找。"
                   : scope === "all"
-                    ? "还没有任何对话。"
+                    ? "还没有任何对话，先新建一条吧。"
                     : "本项目下还没有对话，先新建一条吧。"}
               </p>
             ) : (

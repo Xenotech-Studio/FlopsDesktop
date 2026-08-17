@@ -83,6 +83,23 @@ export const LS_KEYS = {
   projectSubtab: "uiState.projectSubtab",
   /** 项目工作区右侧对话卡是否展开（ProjectChatDock） */
   projectChatDockOpen: "uiState.projectChatDockOpen",
+  /** Docs 工作区右侧对话卡是否展开（与项目页那份独立） */
+  docsChatDockOpen: "uiState.docsChatDockOpen",
+  /** Docs 工作区已打开的文档 tab（{docIds, activeDocId}）——本页无会话可挂，只记本机 */
+  docsWorkspaceOpenDocs: "uiState.docsWorkspaceOpenDocs",
+  /**
+   * Docs 工作区对话卡里已打开的对话（{convs:[{id,title}], activeId}，数组顺序即 tab 顺序）。
+   * 主页 tab 行走 coreApi.setOpenConversations（主进程 userData 里的**单一**槽位，专属那一行），
+   * 对话卡不能共用那个槽位，故与本页其它状态（打开的文档、卡宽）一致记在本机偏好里。
+   */
+  docsChatDockOpenConvs: "uiState.docsChatDockOpenConvs",
+  /**
+   * 项目页对话卡「已打开对话」的键**前缀**，后面接 project id（每个项目各记各的，互不覆盖）。
+   * 值的形状与 docsChatDockOpenConvs 完全一致。用「前缀 + id」而非「一个键装一张 map」：
+   * 卡按 key={projectId} 重挂载、同一时刻只有一个项目在写，分键天然无并发读改写；
+   * 与 cache.doctree. 那条同款约定。清偏好时按 uiState 前缀整批清掉，不留孤儿。
+   */
+  projectChatDockOpenConvsPrefix: "uiState.projectChatDockOpenConvs.",
   activeConversation: "uiState.activeConversation",
   dictationMicDeviceId: "uiState.dictationMicDeviceId",
   convSidebarExpandedFolders: "uiState.convSidebarExpandedFolders",
@@ -98,6 +115,9 @@ export const LS_KEYS = {
   cowriterExternalTreeWidth: "layout.cowriter.externalTreeWidth",
   cocoderTermPanelHeight: "layout.cocoder.termPanelHeight",
   projectChatDockWidth: "layout.projectChatDockWidth",
+  /** Docs 工作区那张对话卡的宽度：与项目页那份分开存，两边各拖各的互不影响 */
+  docsChatDockWidth: "layout.docsChatDockWidth",
+  docsWorkspaceTreeWidth: "layout.docsWorkspaceTreeWidth",
   conversationLayoutMap: "layout.conversationLayoutMap",
   // editor.*
   cowriterChromeTextPreset: "editor.cowriterChromeTextPreset",

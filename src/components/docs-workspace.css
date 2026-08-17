@@ -1,0 +1,339 @@
+/*
+ * Docs 独立工作区 —— 左侧文档目录树 + 右侧文档区。
+ *
+ * 设计语言取自 FlowDoc 独立站（FlowDoc/src/styles.css 的 .app-header / .app-main / .editor）：
+ * 整页是**一张平面**，没有卡片——文档区不画底色、不描边、不圆角、不投影，正文直接落在页面上；
+ * 顶部是一条通栏磨砂窄带（对应独立站 .app-header：半透明 + blur、无边框），正文从它下面滚过；
+ * 正文用 .editor 那套版心（default 960 / compact 880 / small 820，左右留白 96px）居中。
+ *
+ * 实现上尽量不改零件、只重设它们已经暴露的变量：
+ *   --cowriter-rich-editor-top-gap / --cowriter-rich-editor-content-inset-top 同时驱动
+ *   正文滚动容器、加载骨架、顶底渐变三处几何，改这两个变量即可整体对齐，无需逐处覆盖。
+ */
+
+.docs-workspace {
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: stretch;
+    /*
+     * 本页内部的层级自成一体。
+     *
+     * 页面主体（.project-workspace-split__main）与右侧对话卡（.project-chat-dock-shell）是同层兄弟、
+     * 都是 z-index:auto 的定位元素，正常按 DOM 顺序后者压前者——但 __main 不成层叠上下文，
+     * 页内那些正 z-index（顶栏带 18、目录列 5、分栏细线 19）会**越过它**直接参与外层排序，
+     * 于是顶栏带把对话卡的投影切掉了。这里把它们统统关进本元素的层叠上下文：
+     * .docs-workspace 自身非定位、z-index:auto，整块在正常流位置原子绘制，先于定位的对话卡，
+     * 卡的阴影因此能正常盖到文档区（含顶栏）上。
+     *
+     * 安全性：页内需要盖住全屏的浮层（论文图片预览 / 附件预览 / 飞书同步弹窗 / 各处右键菜单）
+     * 一律 createPortal 到 body，不在本子树里，不受这层收束影响。
+     */
+    isolation: isolate;
+
+    /* 版心：与独立站 .editor 同档（下方按 preset 类切换） */
+    --flowdoc-page-content-max-width: 960px;
+    /* 通栏顶栏带高度（独立站 .app-header-content 是 40px，这里给图标钮留一点） */
+    --docs-topbar-height: 44px;
+    /* 正文左右留白：独立站桌面恒 96px；本页文档区会被对话卡挤窄，故按比例收敛到 24px 地板 */
+    --docs-page-gutter: clamp(24px, 7%, 96px);
+    /* 顶栏带下方到正文起点的距离（独立站 .editor padding-top 就是 96px） */
+    --docs-content-top-space: 96px;
+    /* 文档区与右侧对话卡之间的间隙（顶栏下边线也就止于此，不会顶到卡上） */
+    --docs-dock-gap: 4px;
+    /* 顶栏左右内边距；同时也是下边线右端的收进量（线跨度 = 顶栏内容跨度） */
+    --docs-topbar-inline-pad: 3px;
+    /*
+     * 页面底色：整页平面色，也是磨砂顶栏与骨架遮罩的取色基准。
+     * 浅色下 --color-bg 就是外壳白；暗色下 --color-bg 是 --dt-raised（比外壳亮一档，会显出「面板感」），
+     * 故暗色改锚在外壳底色 --dt-bg 上——两列因此同处一个平面，看不出接缝。
+     */
+    --docs-page-bg: var(--color-bg, #ffffff);
+}
+
+html[data-theme="dark"] .docs-workspace {
+    --docs-page-bg: var(--dt-bg, #141414);
+}
+
+/* 目录列：定宽 + 右缘拖拽把手（.cowriter-external-tree-resize-handle 由 cowriter-desktop.css 提供外观）。
+   宽度走内联 style，这里只声明「不参与 flex 伸缩」。 */
+.docs-workspace__tree {
+    position: relative;
+    flex: 0 0 auto;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    margin: 0 0 0 12px;
+    padding-right: 12px;
+    z-index: 5;
+    box-sizing: border-box;
+}
+
+.docs-workspace__tree--resizing {
+    user-select: none;
+}
+
+/* 文档列：吃掉剩余宽度；对话卡打开时被它挤窄（卡是定宽 flex 项，不是浮层） */
+.docs-workspace__doc {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+/*
+ * 对话卡展开时，文档列右侧让出一道间隙。
+ * 间隙给在文档列上（而不是卡的左外边距上）：这样顶栏那条通栏下边线的右端只画到文档区边界，
+ * 到间隙就停——原先边线一路顶到卡片上，两块区域像粘在一起。卡收起时不留这道边距，
+ * 否则边线会在窗口右缘前莫名短一截。
+ */
+.docs-workspace--with-dock .docs-workspace__doc {
+    margin-right: var(--docs-dock-gap);
+}
+
+/* 目录与文档区之间的极淡竖线：取代原先「卡片边缘」承担的分区职责。
+   画在文档列的左缘而不是目录列的右缘——目录面板是定位子元素，会盖住画在父级上的伪元素。 */
+.docs-workspace__doc::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 1px;
+    z-index: 19;
+    background: color-mix(in srgb, var(--color-border, #e5e5e5) 60%, transparent);
+    pointer-events: none;
+}
+
+/* ── 去卡片化：文档壳退成一张平面 ── */
+.docs-workspace__doc > .cowriter-doc-pane {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+}
+
+html[data-theme="dark"] .docs-workspace__doc > .cowriter-doc-pane {
+    box-shadow: none;
+}
+
+/*
+ * ── 顶栏：从「悬浮胶囊小岛」改成独占一行的通栏窄带（对应独立站 .app-header） ──
+ *
+ * 关键是**独占高度**，不是叠层：独立站里 .app-header 与滚动区 .app-main 是 flex 列的两个兄弟，
+ * 正文永远在顶栏下方开始、不会从它背后穿过去。这里把基类的 absolute 悬浮改回文档流中的一行
+ * （.cowriter-doc-pane 本就是 flex 列，.cowriter-doc-pane-stack 是 flex:1，自然占据其余高度）。
+ * 既然身后不再有内容经过，磨砂/半透明也就没有意义了——直接铺不透明页面底色。
+ */
+.docs-workspace .cowriter-doc-floating-bar {
+    position: relative; /* 保留 z-index 生效（tab 菜单等），但参与布局、不再叠在正文上 */
+    top: auto;
+    left: auto;
+    right: auto;
+    flex: 0 0 var(--docs-topbar-height);
+    height: var(--docs-topbar-height);
+    padding: 0 var(--docs-topbar-inline-pad);
+    box-sizing: border-box;
+    gap: 8px;
+    background: var(--docs-page-bg);
+    /* 独占一行后本行不该再漏点击到别处；里面的 tab / 图标钮照常可点 */
+    pointer-events: auto;
+}
+
+/*
+ * 顶栏的极淡下边线。
+ *
+ * 为什么不用 border-bottom：border 只能整条铺满，右端会一路顶到文档列边界、紧挨着对话卡。
+ * 改用伪元素就能把右端收进来一点——左端与目录分隔竖线交汇、保持齐平，右端停在顶栏自己的
+ * 内边距线上（也就是 kebab/关闭钮的右缘），线的跨度正好等于顶栏内容的跨度。
+ *
+ * 线本身的用意不变：这条带里放的是 13px 的文档名 / tab，与正文字号接近，滚动到位时正文紧贴带底，
+ * 没有分隔就容易糊在一起。1px 说明「这一行是顶栏」，仍不构成卡片边框。
+ */
+.docs-workspace .cowriter-doc-floating-bar::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: var(--docs-topbar-inline-pad);
+    bottom: 0;
+    height: 1px;
+    background: color-mix(in srgb, var(--color-border, #e5e5e5) 55%, transparent);
+    pointer-events: none;
+}
+
+/* 单文档时顶栏左侧的文档名（showSingleDocTitle） */
+.cowriter-doc-pane-title {
+    /* 必须 block：span 默认 inline，而 overflow / text-overflow 对非替换 inline 元素不生效——
+       原先长文档名既不截断也不出省略号，会一路顶到右侧图标钮下面去。 */
+    display: block;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 13px;
+    font-weight: 600;
+    line-height: var(--cowriter-doc-tab-capsule-height, 28px);
+    color: var(--color-text-strong);
+}
+
+/*
+ * 文档名的左缩进对齐「多文档时第一个 tab 的标签」（= 下面 .cowriter-doc-tab-segment-main 的
+ * padding-left），于是开第二篇文档、名字从标题变成 tab 时，文字不会横向跳一下。
+ * 顺带也把文字从目录分隔线上挪开——顶栏自身的 --docs-topbar-inline-pad 只有几个 px，
+ * 图标钮靠自己 28px 圆形的内白显得不挤，纯文字贴着边就很明显。
+ */
+.docs-workspace .cowriter-doc-pane-title {
+    padding-left: 10px;
+}
+
+/*
+ * 只有文档名、没有 tab 胶囊时，让胶囊轨道铺满 tabs 区。
+ * 轨道默认 width:fit-content（给灰底胶囊贴合 tab 用），文档名于是拿不到确定宽度、无从收缩；
+ * 铺满后它才会在右侧图标钮之前以省略号截断。有 tab 时不能这么干——那会把等分的 tab 拉宽。
+ */
+.docs-workspace .cowriter-doc-tabs-scroll:has(.cowriter-doc-pane-title) {
+    width: 100%;
+}
+
+/* ── tab：灰底胶囊 → 扁平文字 tab（选中一条 2px 下划线） ── */
+.docs-workspace .cowriter-doc-tabs-scroll,
+.docs-workspace .cowriter-doc-tabs-scroll-shell {
+    background: transparent;
+}
+
+/* 胶囊轨道的描边叠层（::after）在扁平顶栏里会画出一圈多余轮廓 */
+.docs-workspace .cowriter-doc-tabs-scroll::after,
+.docs-workspace .cowriter-doc-tabs-scroll-shell::after {
+    content: none;
+}
+
+.docs-workspace .cowriter-doc-tab-segment {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 220px;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+}
+
+.docs-workspace .cowriter-doc-tab-segment:not(.cowriter-doc-tab-segment--active):hover {
+    background: color-mix(in srgb, var(--color-text, #111111) 5%, transparent);
+}
+
+.docs-workspace .cowriter-doc-tab-segment--active {
+    background: transparent;
+    border: none;
+    /* 下划线用 inset 阴影画：不占布局、不与胶囊 overflow 打架 */
+    box-shadow: inset 0 -2px 0 color-mix(in srgb, var(--color-text-strong, #171717) 85%, transparent);
+}
+
+.docs-workspace .cowriter-doc-tab-segment-main {
+    padding: 6px 4px 5px 10px;
+    font-weight: 500;
+}
+
+.docs-workspace .cowriter-doc-tab-segment--active .cowriter-doc-tab-segment-main {
+    font-weight: 600;
+}
+
+/* ── 正文：版心居中 + 独立站留白；顶栏带是叠层，正文从它下面滚过 ── */
+.docs-workspace .cowriter-doc-pane-body--rich,
+.docs-workspace .cowriter-doc-pane-body--paper {
+    /* 顶栏已独占一行，滚动区顶缘就是它的下沿：
+       top-gap 归零（滚动容器上方不再留悬浮带的空档），
+       content-inset-top 只剩独立站 .editor 那 96px 正文起始留白——不必再叠顶栏高度。
+       这两个变量同时驱动滚动容器与骨架遮罩，改这里两处一起对齐。 */
+    --cowriter-rich-editor-top-gap: 0px;
+    --cowriter-rich-editor-content-inset-top: var(--docs-content-top-space);
+}
+
+/* 顶部渐变遮罩：那是给「正文从悬浮条下穿过」准备的淡出；现在顶栏独占一行、正文在它下方
+   硬边起始（与独立站 .app-main 同款），再叠渐变只会让顶部发灰。 */
+.docs-workspace .cowriter-doc-pane-body--rich::before,
+.docs-workspace .cowriter-doc-pane-body--paper::before {
+    content: none;
+}
+
+/* 底部渐变：保留，但取页面底色（默认取的 --color-bg 在暗色下是 raised，会露出一条亮边） */
+.docs-workspace .cowriter-doc-pane-body--rich::after {
+    background: linear-gradient(to top, var(--docs-page-bg), transparent);
+}
+
+.docs-workspace .cowriter-rich-editor-wrap {
+    padding-left: var(--docs-page-gutter);
+    padding-right: var(--docs-page-gutter);
+    padding-bottom: 96px;
+    /* 大纲钉住线：滚动容器顶缘（= 顶栏下沿）再往下 16px，与独立站「钉住停在顶栏下方」同口径。
+       容器内已无需让开的 chrome，故不再叠顶栏高度。 */
+    --flowdoc-outline-top: 16px;
+    --flowdoc-outline-rest-offset: 90px;
+}
+
+/* 骨架遮罩与正文同一套版心/留白，「骨架 → 正文」不横向跳位；底色取页面色而非 raised */
+.docs-workspace .cowriter-doc-pane-body--rich > .cowriter-doc-pane-skeleton {
+    padding-left: var(--docs-page-gutter);
+    padding-right: var(--docs-page-gutter);
+    padding-bottom: 96px;
+    background: var(--docs-page-bg);
+}
+
+/*
+ * 版心：内容根（RichEditor 的 .editor-wrapper / 骨架的 .flowdoc-editor-skeleton）收进
+ * --flowdoc-page-content-max-width 再左右 auto。滚动条仍在外层容器上，正文居中。
+ * 只管富文本：paper 自己就按该变量排版，flowbase（多维表格）/ webpage 本就该通栏，均不动。
+ */
+.docs-workspace .cowriter-rich-editor-wrap > .editor-wrapper,
+.docs-workspace .cowriter-doc-pane-skeleton .flowdoc-editor-skeleton {
+    max-width: var(--flowdoc-page-content-max-width, 960px);
+    margin-left: auto;
+    margin-right: auto;
+}
+
+/* 字号档对应的版心宽度，与独立站 .editor[data-flowdoc-editor-text-preset] 一致 */
+.docs-workspace .editor-wrapper.flowdoc-editor-text-preset-compact,
+.docs-workspace .flowdoc-editor-skeleton.flowdoc-editor-text-preset-compact {
+    --flowdoc-page-content-max-width: 880px;
+}
+
+.docs-workspace .editor-wrapper.flowdoc-editor-text-preset-small,
+.docs-workspace .flowdoc-editor-skeleton.flowdoc-editor-text-preset-small {
+    --flowdoc-page-content-max-width: 820px;
+}
+
+/* 未打开任何文档：居中占位 */
+.docs-workspace__empty {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    color: var(--color-text-muted);
+    text-align: center;
+}
+
+.docs-workspace__empty-icon {
+    color: var(--color-text-muted);
+    opacity: 0.7;
+}
+
+.docs-workspace__empty-title {
+    margin: 4px 0 0;
+    font-size: 18px;
+    font-weight: 600;
+    color: var(--color-text-strong);
+}
+
+.docs-workspace__empty-text {
+    margin: 0;
+    font-size: 13px;
+}

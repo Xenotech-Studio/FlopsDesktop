@@ -410,6 +410,12 @@ export default function CowriterFlowDocTreeSidebar({
   /** tab 右键「在文件树中定位」请求（{docId,nonce}|null）：展开路径+滚动+短暂高亮，处理后回调 onRevealed。 */
   revealTarget = null,
   onRevealed = null,
+  /**
+   * 行右键菜单的宿主追加项：`[{ key, label, onClick(nodeId, node) }]`，渲染在「重命名/删除」那组之上。
+   * 与 flowtask-core FlowChart 的 nodeContextMenuExtras 同一套约定——树本身不认业务语义（如「引用到对话」），
+   * 由宿主注入标签 + 回调。只对具体节点生效，根/空白右键菜单不显示。
+   */
+  rowContextMenuExtras = [],
 }) {
   const [flat, setFlat] = useState(() => readCachedTree(cacheKey)?.flat || []);
   const [rootId, setRootId] = useState(() => readCachedTree(cacheKey)?.rootId ?? null);
@@ -1103,6 +1109,25 @@ export default function CowriterFlowDocTreeSidebar({
                 <FolderPlus size={13} strokeWidth={2} aria-hidden />
                 <span>{ctxMenu.nodeId == null ? "新建文件夹" : "新建子文件夹"}</span>
               </button>
+              {ctxMenu.nodeId != null && rowContextMenuExtras.length > 0 ? (
+                <>
+                  <div className="cowriter-flowdoc-tree-context-menu-sep" aria-hidden />
+                  {rowContextMenuExtras.map((x) => (
+                    <button
+                      key={x.key}
+                      type="button"
+                      className="cowriter-flowdoc-tree-context-menu-item"
+                      onClick={() => {
+                        const id = ctxMenu.nodeId;
+                        setCtxMenu(null);
+                        x.onClick?.(id, flat.find((n) => idEq(n?.id, id)) || null);
+                      }}
+                    >
+                      <span>{x.label}</span>
+                    </button>
+                  ))}
+                </>
+              ) : null}
               {ctxMenu.nodeId != null ? (
                 <>
                   <div className="cowriter-flowdoc-tree-context-menu-sep" aria-hidden />

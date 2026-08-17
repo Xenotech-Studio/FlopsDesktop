@@ -587,13 +587,15 @@ function ChatConversationPanel({
   convSidebarOpenWidthPx = 0,
   composerFocusTickle = 0,
   /**
-   * 项目页右侧对话卡（ProjectChatDock）下发的任务引用请求：
-   * `{ requestId, taskId, projectId, title, mode }`，语义与 CoplannerPane 的 onInsertTaskRef 完全一致，
-   * 只是方向反过来——图在宿主侧、composer 在本面板里，故用「请求 + requestId 去重」跨组件传递。
-   * 消费后经 onTaskRefConsumed(requestId) 上报，让宿主清掉请求，避免换对话时把旧引用再插一遍。
+   * 工作区对话卡（ProjectChatDock）下发的引用请求 —— 「反客为主」各页共用的一条通道：
+   *   kind='task'    → `{ requestId, kind, taskId, projectId, title, mode }`（项目页任务图节点右键）
+   *   kind='flowdoc' → `{ requestId, kind, docId, title }`（Docs 页文档树节点右键）
+   * 语义与 CoplannerPane 的 onInsertTaskRef / CowriterDocPane 的 onPickDocAsChatRef 一致，只是方向反过来
+   * ——被引用物在宿主侧、composer 在本面板里，故用「请求 + requestId 去重」跨组件传递。
+   * 消费后经 onHostRefConsumed(requestId) 上报，让宿主清掉请求，避免换对话时把旧引用再插一遍。
    */
-  taskRefRequest = null,
-  onTaskRefConsumed,
+  hostRefRequest = null,
+  onHostRefConsumed,
   /** 禁用左侧工作区分栏（Cowriter/Coplanner/Cocoder）：项目页对话卡里本面板自己就是 companion，
    *  再嵌一层分栏没有几何空间。仅影响本实例的渲染，不动会话已落库的 layout。 */
   disableLeftPane = false,
@@ -1204,18 +1206,6 @@ function ChatConversationPanel({
     },
     [insertRefIntoComposer, getAuthHeaders, getServerBaseUrl],
   );
-
-  /** 项目页对话卡的任务引用请求：requestId 单调自增去重，消费一次即回报宿主清除。
-   *  只有 ProjectChatDock 会下发该 prop，普通聊天 tab 恒为 null，不进此路径。 */
-  const handledTaskRefReqIdRef = useRef(0);
-  useEffect(() => {
-    const req = taskRefRequest;
-    if (!req || req.requestId == null) return;
-    if (req.requestId === handledTaskRefReqIdRef.current) return;
-    handledTaskRefReqIdRef.current = req.requestId;
-    void insertFlowtaskTaskRef(req);
-    onTaskRefConsumed?.(req.requestId);
-  }, [taskRefRequest, insertFlowtaskTaskRef, onTaskRefConsumed]);
 
   const {
     pendingAttachments,
@@ -4264,7 +4254,9 @@ function ChatConversationPanel({
       if (!id) return;
       // 与 FlopsWeb onPickDocument 一致：选文档全文引用时顺手切进 cowriter 打开该文档。
       // 放在 bridge 分支前，避免走 bridge.insertRef 提前 return 时漏掉激活。
-      onActivateCowriterFromDoc(id);
+      // activate:false —— Docs 独立页的对话卡走这条：文档已经是宿主主视图了，不该再把本会话
+      // 切成 cowriter 布局（那还会把 layout_mode/doc_ids 落库，污染这条会话在别处的形态）。
+      if (payload?.activate !== false) onActivateCowriterFromDoc(id);
       const name = String(payload?.title || "").trim() || id;
       const refPayload = {
         key: `flowdoc_full:${id}`,
@@ -4287,6 +4279,25 @@ function ChatConversationPanel({
     },
     [insertRefIntoComposer, onActivateCowriterFromDoc],
   );
+
+  /**
+   * 工作区对话卡（项目页任务节点 / Docs 页文档节点右键「引用到对话」）下发的引用请求：
+   * requestId 单调自增去重，消费一次即回报宿主清除。只有 ProjectChatDock 会下发该 prop，
+   * 普通聊天 tab 恒为 null，不进此路径。
+   */
+  const handledHostRefReqIdRef = useRef(0);
+  useEffect(() => {
+    const req = hostRefRequest;
+    if (!req || req.requestId == null) return;
+    if (req.requestId === handledHostRefReqIdRef.current) return;
+    handledHostRefReqIdRef.current = req.requestId;
+    if (req.kind === "flowdoc") {
+      handlePickFlowDocRef({ docId: req.docId, title: req.title, activate: false });
+    } else {
+      void insertFlowtaskTaskRef(req);
+    }
+    onHostRefConsumed?.(req.requestId);
+  }, [hostRefRequest, insertFlowtaskTaskRef, handlePickFlowDocRef, onHostRefConsumed]);
 
   /**
    * Composer 加号 → Coplanner 项目：切进 coplanner 工作区并打开所选项目（非文档引用，不插 pill）。

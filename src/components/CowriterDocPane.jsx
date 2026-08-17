@@ -164,6 +164,29 @@ function flowDocTreeClickKeepsSidebarOpen(e) {
 /** 与 FlowTask ProjectViewToggle 一致：灰色轨道 + 选中项白色浮片；多文档时可关单页。
  *  isPreview（VS Code 风格预览 tab）：标签斜体；双击标题转常驻（onPromote）。
  *  isDragSource：本 tab 是拖拽重排的源，半透明提示「正在移动」（插入位指示线见 track 里的独立元素）。 */
+/**
+ * 单文档时顶栏左侧的文档名（只读文本，非 tab）。
+ * 多文档才有切换 tab；只有一篇时旧版顶栏左侧整个是空的——在 Docs 独立页那种「扁平文档站」外观下
+ * 这块空白很显眼，故由宿主开 showSingleDocTitle 显示文档名（对齐 FlowDoc 独立站顶栏的标题位）。
+ */
+function CowriterDocPaneTitle({ docId, conversationId, labelOverride }) {
+  const resolvedName = useFlowDocItemTitle(docId, conversationId);
+  const label = useMemo(() => {
+    const o = typeof labelOverride === 'string' ? labelOverride.trim() : '';
+    if (o) return o;
+    // 只要真标题，不要 formatFlowDocCardHeaderTitle 的 `标题 (doc_id)` —— 那个格式是给工具卡
+    // 消歧用的（agent 输出里 id 有意义）；页面顶栏的文档名带一串 id 只会挤掉标题本身。
+    // 名字尚未解析回来时宁可先显示占位，也不要退回裸 id。
+    const n = typeof resolvedName === 'string' ? resolvedName.trim() : '';
+    return n || '未命名文档';
+  }, [labelOverride, resolvedName]);
+  return (
+    <span className="cowriter-doc-pane-title" title={label}>
+      {label}
+    </span>
+  );
+}
+
 function CowriterDocTabSegment({
   docId,
   conversationId,
@@ -1525,6 +1548,10 @@ export default function CowriterDocPane({
   autoRevealInTree = true,
   onToggleAutoRevealInTree = null,
   onClosePane,
+  /** 顶栏关闭钮的文案（对话左栏是「收起文档面板」，Docs 独立页是「关闭当前文档」） */
+  closePaneLabel = '收起文档面板（恢复单列聊天）',
+  /** 只有一篇文档时，顶栏左侧显示文档名（Docs 独立页的扁平顶栏用；对话左栏保持原来的留空） */
+  showSingleDocTitle = false,
   focusAnchorRequest,
   onFocusAnchorHandled,
   pendingSubdocTab = null,
@@ -2429,6 +2456,13 @@ export default function CowriterDocPane({
           treeAriaControls="cowriter-flowdoc-tree-panel"
         />
       ) : null}
+      {showSingleDocTitle && ids.length === 1 ? (
+        <CowriterDocPaneTitle
+          docId={ids[0]}
+          conversationId={conversationId}
+          labelOverride={tabTitleOverrides[ids[0]]}
+        />
+      ) : null}
       {ids.length > 1
         ? ids.map((docId) => (
             <CowriterDocTabSegment
@@ -2536,8 +2570,8 @@ export default function CowriterDocPane({
             type="button"
             className="cowriter-doc-pane-close"
             onClick={onClosePane}
-            title="收起文档面板（恢复单列聊天）"
-            aria-label="收起文档面板"
+            title={closePaneLabel}
+            aria-label={closePaneLabel}
           >
             <X size={16} strokeWidth={2} aria-hidden />
           </button>

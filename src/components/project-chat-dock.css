@@ -85,6 +85,21 @@
     pointer-events: auto;
 }
 
+/*
+ * 四角同半径。
+ *
+ * .cowriter-doc-pane 默认是 27/27/27/**12** —— 左下角刻意收小，那是为「对话左栏的文档区」定制的：
+ * 它贴着窗口左下角铺到底，小半径才跟 macOS 窗角贴合。判据是**是否真的坐在窗口左下角**，
+ * 所以 wide-tree（左边让给了目录列、不再贴角）已经把它改回 27（cowriter-desktop.css:625）。
+ * 本卡四周都有 margin、离窗角远得很，属于同一类「不贴角」情形，理应同样用满半径。
+ *
+ * 只改变量、不重写 border-radius 简写：与 wide-tree 那条同一个调节点。
+ * 双类选择器 (0,2,0) 压过基类 (0,1,0)，与两个文件的引入顺序无关（同 cobrowser/cocoder 两处的先例）。
+ */
+.cowriter-doc-pane.project-chat-dock {
+    --cowriter-doc-pane-radius-bl: var(--cowriter-doc-pane-radius);
+}
+
 /* 卡片本体：外观全部来自 .cowriter-doc-pane，这里只调 tab 宽度地板（对话标题比文档名更长）
    与顶栏高度（供正文让位）。 */
 .project-chat-dock {

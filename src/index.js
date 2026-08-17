@@ -154,6 +154,17 @@ function App() {
       return v;
     });
   }, []);
+  /** Docs 工作区那份对话卡开关（与项目页独立记忆：两边想不想要 companion 是两回事） */
+  const [docsChatOpen, setDocsChatOpen] = useState(
+    () => lsGet(LS_KEYS.docsChatDockOpen, "off") === "on",
+  );
+  const handleSetDocsChatOpen = useCallback((next) => {
+    setDocsChatOpen((cur) => {
+      const v = typeof next === "function" ? Boolean(next(cur)) : Boolean(next);
+      lsSet(LS_KEYS.docsChatDockOpen, v ? "on" : "off");
+      return v;
+    });
+  }, []);
   /**
    * Docs 工作区是否打开（来自侧边栏 Docs 入口）。与 selectedProject 互斥：同一时刻只有一个工作区。
    * 取代旧的顶栏 Docs 按钮——顶栏在此为真时替换成 Docs 名胶囊（与项目胶囊同构）。
@@ -2593,6 +2604,18 @@ function App() {
                     </svg>
                   </button>
                 </div>
+                <span className="project-nav-divider" aria-hidden="true" />
+                {/* Docs 页右侧对话卡开关，与项目页那颗同款（同一个 ProjectChatDock，两个宿主） */}
+                <button
+                  type="button"
+                  className={`project-nav-chat-toggle${docsChatOpen ? " is-active" : ""}`}
+                  onClick={() => handleSetDocsChatOpen((v) => !v)}
+                  aria-pressed={docsChatOpen}
+                  title={docsChatOpen ? "收起右侧对话区" : "在右侧打开对话"}
+                  aria-label={docsChatOpen ? "收起右侧对话区" : "在右侧打开对话"}
+                >
+                  <MessagesSquare size={15} strokeWidth={2} aria-hidden />
+                </button>
               </div>
             ) : (
               <div className="tabs">
@@ -2703,6 +2726,8 @@ function App() {
               setProjectChatOpen={handleSetProjectChatOpen}
               docsOpen={docsOpen}
               setDocsOpen={setDocsOpen}
+              docsChatOpen={docsChatOpen}
+              setDocsChatOpen={handleSetDocsChatOpen}
               composerFocusTickle={composerFocusTickle}
               projectJumpEscConsumedRef={projectJumpEscConsumedRef}
               onClearWorkspace={() => { setSelectedProject(null); setDocsOpen(false); }}

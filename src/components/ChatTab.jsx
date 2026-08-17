@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { FileText } from "lucide-react";
 import { isEscClaimActive, hasVisibleAriaModal, useEscClaim } from "../lib/escClaimRegistry.js";
+import { LS_KEYS } from "../lib/localSettings.js";
 import { formatAgentDisplayLabel } from "../utils/agentDisplay.js";
 import ChatConversationPanel from "./ChatConversationPanel.jsx";
 import ConversationSidebar from "./ConversationSidebar.jsx";
@@ -12,6 +12,7 @@ import { BranchConfirmModal } from "../flops-chat-ui/index.js";
 import RenameConversationModal from "./RenameConversationModal.jsx";
 import ProjectWorkspaceBody from "./ProjectWorkspace.jsx";
 import ProjectChatDock from "./ProjectChatDock.jsx";
+import DocsWorkspace from "./DocsWorkspace.jsx";
 
 /** FlopsWeb 网页访问域，用于 tab 右键菜单「在浏览器打开」外链（对话页路由 /c/:conversationId）。 */
 const CHAT_WEB_ORIGIN = "https://flops.xenotech.studio";
@@ -95,6 +96,9 @@ export default function ChatTab({
   /** Docs 工作区开关，由 App 持有（与 selectedProject 互斥），见 index.js docsOpen 说明 */
   docsOpen = false,
   setDocsOpen,
+  /** Docs 工作区右侧「对话卡」开关；与项目页那份独立（同一组件、两个宿主） */
+  docsChatOpen = false,
+  setDocsChatOpen,
   composerFocusTickle,
   /** index.js Esc+数字消费标记：数字被消费后 ChatTab Esc keyup 不再打开侧边栏 */
   projectJumpEscConsumedRef,
@@ -133,24 +137,28 @@ export default function ChatTab({
     },
     [setSelectedProject, openOrSelectConversation],
   );
-  /* ── 项目页右侧对话卡（ProjectChatDock）：Coplanner 关系的镜像 ──
-     Coplanner 是「对话为主 + 任务图 companion」，这里是「项目图为主 + 对话 companion」。
-     任务引用走同一份 flowtask-core 通用 nodeContextMenuExtras API，只是回调把请求交给卡内
-     当前激活的对话面板（requestId 单调自增去重，面板消费后回报清除）。 */
-  const [projectTaskRefRequest, setProjectTaskRefRequest] = useState(null);
-  const projectTaskRefSeqRef = useRef(0);
+  /* ── 工作区右侧对话卡（ProjectChatDock）：Coplanner 关系的镜像 ──
+     Coplanner 是「对话为主 + 工作区 companion」，这里反过来：工作区主体（项目任务图 / Docs 文档）
+     为主，对话是 companion。两个工作区互斥（selectedProject 与 docsOpen 同时至多一个），故引用请求
+     与「卡内活动对话」共用一份 state，谁挂载谁收。
+     引用来源两处，走同一条 hostRefRequest 通道（requestId 单调自增去重，面板消费后回报清除）：
+       项目页 → flowtask-core 通用 nodeContextMenuExtras（任务节点右键）
+       Docs 页 → CowriterFlowDocTreeSidebar 的 rowContextMenuExtras（文档树节点右键） */
+  const [workspaceRefRequest, setWorkspaceRefRequest] = useState(null);
+  const workspaceRefSeqRef = useRef(0);
   /** 卡内当前激活的对话 id：同一对话若也在主聊天 tab 行里打开着，让位给卡内实例，避免两个
       实例同时 isActive（会互抢「当前 composer」注册，语音听写等会灌错输入框）。 */
-  const [projectDockActiveConvId, setProjectDockActiveConvId] = useState("");
+  const [workspaceDockActiveConvId, setWorkspaceDockActiveConvId] = useState("");
 
   const requestInsertProjectTaskRef = useCallback(
     ({ taskId, projectId, title, mode }) => {
       const tid = String(taskId || "").trim();
       if (!tid) return;
       setProjectChatOpen?.(true);
-      projectTaskRefSeqRef.current += 1;
-      setProjectTaskRefRequest({
-        requestId: projectTaskRefSeqRef.current,
+      workspaceRefSeqRef.current += 1;
+      setWorkspaceRefRequest({
+        requestId: workspaceRefSeqRef.current,
+        kind: "task",
         taskId: tid,
         projectId: String(projectId || "").trim(),
         title: String(title || "").trim(),
@@ -160,9 +168,27 @@ export default function ChatTab({
     [setProjectChatOpen],
   );
 
-  const handleProjectTaskRefConsumed = useCallback((requestId) => {
-    setProjectTaskRefRequest((cur) => (cur && cur.requestId === requestId ? null : cur));
+  /** Docs 页文档树行右键「引用到对话」：开卡 + 下发 flowdoc 引用请求 */
+  const requestInsertDocRef = useCallback(
+    ({ docId, title }) => {
+      const id = String(docId || "").trim();
+      if (!id) return;
+      setDocsChatOpen?.(true);
+      workspaceRefSeqRef.current += 1;
+      setWorkspaceRefRequest({
+        requestId: workspaceRefSeqRef.current,
+        kind: "flowdoc",
+        docId: id,
+        title: String(title || "").trim(),
+      });
+    },
+    [setDocsChatOpen],
+  );
+
+  const handleWorkspaceRefConsumed = useCallback((requestId) => {
+    setWorkspaceRefRequest((cur) => (cur && cur.requestId === requestId ? null : cur));
   }, []);
+
 
   /* ── 卡内对话 → 主图聚焦（Coplanner「点任务工具卡标题跳转 / 任务卡完成自动聚焦」的镜像）──
      协议与 CoplannerPane 那条一模一样：requestId 单调自增的 focusTaskRequest 下发给
@@ -562,6 +588,52 @@ export default function ChatTab({
     [setModelMenuOpen, setAgentMenuOpen],
   );
 
+  /** 两个工作区对话卡共用的一包 ChatConversationPanel 公共 props（模型 / agent 菜单等） */
+  const dockPanelProps = useMemo(
+    () => ({
+      modelMenuRef,
+      modelMenuOpen,
+      setModelMenuOpen: handleModelMenuOpenChange,
+      agentMenuRef,
+      agentMenuOpen,
+      setAgentMenuOpen: handleAgentMenuOpenChange,
+      selectedModel,
+      selectedModelLabel,
+      effectiveModelOptions,
+      modelPriceReference,
+      showModelPriceInDropdown,
+      handleSelectModel,
+      showTokenUsageInChat,
+      usageCurrencyDisplay,
+      modelThinkingStrengths,
+      modelCapabilities,
+      hideShortThinking,
+      ttsAutoplay,
+      composerFocusTickle,
+    }),
+    [
+      modelMenuRef,
+      modelMenuOpen,
+      handleModelMenuOpenChange,
+      agentMenuRef,
+      agentMenuOpen,
+      handleAgentMenuOpenChange,
+      selectedModel,
+      selectedModelLabel,
+      effectiveModelOptions,
+      modelPriceReference,
+      showModelPriceInDropdown,
+      handleSelectModel,
+      showTokenUsageInChat,
+      usageCurrencyDisplay,
+      modelThinkingStrengths,
+      modelCapabilities,
+      hideShortThinking,
+      ttsAutoplay,
+      composerFocusTickle,
+    ],
+  );
+
   const conversationInfoSummary =
     conversationInfoModalId && conversationList.length > 0
       ? conversationList.find((c) => c.id === conversationInfoModalId) || null
@@ -931,7 +1003,7 @@ export default function ChatTab({
         {visibleConvList.map((c) => {
           /* 同一对话若正被项目页对话卡渲染着，这里的实例让位（不认 active）：两个实例同时
              active 会互抢「当前 composer」注册（远程/本地听写会灌到看不见的那个）。 */
-          const isActive = c.id === conversationId && c.id !== projectDockActiveConvId;
+          const isActive = c.id === conversationId && c.id !== workspaceDockActiveConvId;
           const panelAgentLabel = (() => {
             const prof = c.agent_profile;
             const name = typeof prof?.display_name === "string" ? prof.display_name.trim() : "";
@@ -1016,43 +1088,52 @@ export default function ChatTab({
                 coreApi={coreApi}
                 onClose={() => setProjectChatOpen?.(false)}
                 onError={onPanelError}
-                taskRefRequest={projectTaskRefRequest}
-                onTaskRefConsumed={handleProjectTaskRefConsumed}
+                /* 卡内开着哪些对话 / 什么顺序 / 选中谁：逐项目分键记忆（卡按 key={projectId}
+                   重挂载，切项目即换键重读，各项目互不覆盖）。宽度仍是全项目共用一份。 */
+                openConvsStorageKey={`${LS_KEYS.projectChatDockOpenConvsPrefix}${selectedProjectId}`}
+                hostRefRequest={workspaceRefRequest}
+                onHostRefConsumed={handleWorkspaceRefConsumed}
                 onHostFocusTask={requestProjectGraphFocus}
-                onActiveConversationChange={setProjectDockActiveConvId}
+                onActiveConversationChange={setWorkspaceDockActiveConvId}
                 onConversationMetaUpdate={updateConversationMeta}
                 onPanelStreamingChange={onPanelStreamingChange}
-                panelProps={{
-                  modelMenuRef,
-                  modelMenuOpen,
-                  setModelMenuOpen: handleModelMenuOpenChange,
-                  agentMenuRef,
-                  agentMenuOpen,
-                  setAgentMenuOpen: handleAgentMenuOpenChange,
-                  selectedModel,
-                  selectedModelLabel,
-                  effectiveModelOptions,
-                  modelPriceReference,
-                  showModelPriceInDropdown,
-                  handleSelectModel,
-                  showTokenUsageInChat,
-                  usageCurrencyDisplay,
-                  modelThinkingStrengths,
-                  modelCapabilities,
-                  hideShortThinking,
-                  ttsAutoplay,
-                  composerFocusTickle,
-                }}
+                panelProps={dockPanelProps}
               />
             ) : null}
           </div>
         </div>
       ) : docsOpen ? (
-        <div className="chat-project-workspace chat-docs-workspace">
-          <div className="chat-docs-placeholder">
-            <FileText size={40} strokeWidth={1.5} aria-hidden className="chat-docs-placeholder-icon" />
-            <h2 className="chat-docs-placeholder-title">Docs</h2>
-            <p className="chat-docs-placeholder-text">文档功能即将推出。</p>
+        /* Docs 工作区：与项目页同构的「主体 + 右侧对话卡」两列（卡是定宽 flex 项，会挤窄文档区） */
+        <div className="chat-project-workspace">
+          <div className="project-workspace-split">
+            <div className="project-workspace-split__main">
+              <DocsWorkspace
+                session={session}
+                coreApi={coreApi}
+                onPickDocRef={requestInsertDocRef}
+                chatDockOpen={docsChatOpen}
+              />
+            </div>
+            {docsChatOpen ? (
+              <ProjectChatDock
+                /* projectId 空 = 无项目归属形态：不显「项目内/全部」分段、新建对话不绑项目 */
+                projectId=""
+                /* 卡宽与项目页那张分开记忆：文档旁与流程图旁想要的宽度不是一回事 */
+                widthStorageKey={LS_KEYS.docsChatDockWidth}
+                /* 卡内开着哪些对话 / 什么顺序 / 选中谁，也记住（对标主页 tab 行） */
+                openConvsStorageKey={LS_KEYS.docsChatDockOpenConvs}
+                session={session}
+                coreApi={coreApi}
+                onClose={() => setDocsChatOpen?.(false)}
+                onError={onPanelError}
+                hostRefRequest={workspaceRefRequest}
+                onHostRefConsumed={handleWorkspaceRefConsumed}
+                onActiveConversationChange={setWorkspaceDockActiveConvId}
+                onConversationMetaUpdate={updateConversationMeta}
+                onPanelStreamingChange={onPanelStreamingChange}
+                panelProps={dockPanelProps}
+              />
+            ) : null}
           </div>
         </div>
       ) : null}
