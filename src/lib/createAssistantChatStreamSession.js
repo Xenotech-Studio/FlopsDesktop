@@ -530,7 +530,11 @@ export function createAssistantChatStreamSession({
         }
       }
     }
-    if (typeof eventPayload.content === "string" && eventPayload.content.length > 0) {
+    // 仅真正的文本增量帧（TextDelta = {content, done}，不带 type）才当正文 append。
+    // task_event / user_injection / send_queue_trigger 等带 type 的帧已由各自分支渲染成块，
+    // 且这些 if 非互斥、上面分支不 return——少了 !type 守卫，它们的 content 会被这里二次
+    // append 成正文文本（task_event 表现为「卡片 + 原文 JSON 复述」）。与 Web 的 else-if 互斥链对齐。
+    if (typeof eventPayload.content === "string" && eventPayload.content.length > 0 && !eventPayload.type) {
       reportFirstAssistantText();
       // [eot timer] 起点候选：每个正文 content delta 覆盖记录末 token 时刻；流结束后即最后一个实质 token。
       markEotLastToken();
