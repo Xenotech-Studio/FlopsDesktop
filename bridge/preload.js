@@ -109,6 +109,17 @@ contextBridge.exposeInMainWorld("flopsCore", {
       ipcRenderer.on("browser:state", listener);
       return () => ipcRenderer.removeListener("browser:state", listener);
     },
+    /** 「引用选中文字给 AI」：主进程把选区 + 多重锚点推来，渲染层拼 browser_tab_selection ref 落进 composer。
+     *  payload: { conversationId, window_id, executor_id, url, title, captured_at, exact, anchors }。 */
+    onSelectionQuote: (cb) => {
+      const listener = (_e, data) => {
+        try {
+          cb(data);
+        } catch (_err) {}
+      };
+      ipcRenderer.on("browser:selection-quote", listener);
+      return () => ipcRenderer.removeListener("browser:selection-quote", listener);
+    },
     /** agent 操作事件（协同可视化）：{ groupKey, command, label, ref, tabId, phase }。 */
     onActivity: (cb) => {
       const listener = (_e, data) => {

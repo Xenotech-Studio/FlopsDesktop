@@ -21,7 +21,7 @@
 
 const http = require("http");
 const crypto = require("crypto");
-const { WebContentsView, protocol, session } = require("electron");
+const { WebContentsView, protocol, session, Menu, clipboard } = require("electron");
 const settings = require("./settings");
 
 // ── 页面对话框统一通道（方案 Z 最小版）──────────────────────────────────────
@@ -420,6 +420,42 @@ function presentingConvForWindow(wid) {
     if (conv.visible && conv.activeWindowId === wid && hasArea(conv.bounds)) return conv;
   }
   return null;
+}
+
+/** 与 presentingConvForWindow 同判据，但返回**对话 key**（供把选区引用路由回正在看它的那个对话的 composer）。 */
+function presentingConvKeyForWindow(wid) {
+  for (const [cid, conv] of convs) {
+    if (conv.visible && conv.activeWindowId === wid && hasArea(conv.bounds)) return cid;
+  }
+  return null;
+}
+
+/** 「引用选中文字给 AI」：就地算选区多重锚点 → 连同观测属性推给渲染层，由对应对话的 CobrowserPane
+ *  拼成 browser_tab_selection ref 落进 composer。内容级引用**必须带摘录**（exact），选区易失。 */
+async function quoteSelectionToComposer(win, params) {
+  const wc = win && win.view && win.view.webContents;
+  if (!wc) return;
+  let anchors = null;
+  try { anchors = await wc.executeJavaScript(SELECTION_ANCHOR_JS); } catch (_e) {}
+  const exact = String((anchors && anchors.exact) || (params && params.selectionText) || "");
+  if (!exact.trim()) return;
+  const cid = presentingConvKeyForWindow(win.id) || groupKeyOf(win.ownerConversationId);
+  const payload = {
+    conversationId: cid,
+    window_id: win.id,
+    executor_id: selfExecutorId || "",
+    url: String((anchors && anchors.url) || win.url || ""),
+    title: String((anchors && anchors.title) || win.title || ""),
+    captured_at: Math.floor(nowMs() / 1000),
+    exact,
+    anchors: anchors || null,
+  };
+  try {
+    const mw = getMainWindow();
+    if (mw && mw.webContents && !mw.webContents.isDestroyed()) {
+      mw.webContents.send("browser:selection-quote", payload);
+    }
+  } catch (_e) {}
 }
 
 // ── 显隐 / 锚点 ──────────────────────────────────────────────────────────────
@@ -925,6 +961,64 @@ async function reconcileSync() {
 // ── 窗口生命周期（资源注册表）─────────────────────────────────────────────────
 /** 建一个 session。`id` 用于**把新 session 绑回一个已存在的 object**（恢复影子标签）；
  *  不传则新建 object。直接调用它不做 1:1 检查——请走 ensureSession。 */
+/** 网页内容区右键菜单。Electron 的 webContents **默认不弹任何上下文菜单** —— 必须自己监听
+ *  context-menu 事件、按 params 拼一个 Menu 再 popup。这里按浏览器习惯给：导航 + 链接/图片 +
+ *  编辑（按 editFlags 启停）+ 检查元素。所有动作走 webContents 显式方法，不依赖 role 的焦点推断。 */
+function buildPageContextMenu(win, params) {
+  const wc = win && win.view && win.view.webContents;
+  if (!wc) return null;
+  const nav = wc.navigationHistory || null;
+  const canBack = nav ? nav.canGoBack() : wc.canGoBack();
+  const canFwd = nav ? nav.canGoForward() : wc.canGoForward();
+  const ef = params.editFlags || {};
+  const linkURL = params.linkURL || "";
+  const isImage = params.mediaType === "image" && params.srcURL;
+  // accelerator 仅作**右侧快捷键提示**（弹出菜单不注册快捷键，registerAccelerator:false 显式声明）；
+  // 实际按键由 Chromium 在页面里处理（Alt+←/→ 导航、Ctrl+C/V/X/A 编辑本就生效），这里只是显示对齐浏览器习惯。
+  const t = [
+    { label: "后退", accelerator: "Alt+Left", registerAccelerator: false, enabled: !!canBack, click: () => { try { nav ? nav.goBack() : wc.goBack(); } catch (_e) {} } },
+    { label: "前进", accelerator: "Alt+Right", registerAccelerator: false, enabled: !!canFwd, click: () => { try { nav ? nav.goForward() : wc.goForward(); } catch (_e) {} } },
+    { label: "重新加载", accelerator: "CmdOrCtrl+R", registerAccelerator: false, click: () => { try { wc.reload(); } catch (_e) {} } },
+  ];
+  if (params.selectionText) {
+    // 内容级引用入口：把选中文字连同多重锚点引用给 AI（browser_tab_selection）。
+    t.push({ type: "separator" });
+    t.push({ label: "引用选中文字给 AI", click: () => { void quoteSelectionToComposer(win, params); } });
+  }
+  if (linkURL) {
+    t.push({ type: "separator" });
+    t.push({
+      label: "在新标签页打开链接",
+      click: () => {
+        try {
+          const child = createWindow({ ownerConvId: win.ownerConversationId, url: linkURL, passive: true });
+          attachWindowToConv(win.ownerConversationId, child.id, { active: true });
+          broadcastConvState(groupKeyOf(win.ownerConversationId));
+        } catch (_e) {}
+      },
+    });
+    t.push({ label: "复制链接地址", click: () => { try { clipboard.writeText(linkURL); } catch (_e) {} } });
+  }
+  if (isImage) {
+    t.push({ type: "separator" });
+    t.push({ label: "复制图片", click: () => { try { wc.copyImageAt(params.x, params.y); } catch (_e) {} } });
+    t.push({ label: "复制图片地址", click: () => { try { clipboard.writeText(params.srcURL); } catch (_e) {} } });
+  }
+  if (params.isEditable) {
+    t.push({ type: "separator" });
+    t.push({ label: "剪切", accelerator: "CmdOrCtrl+X", registerAccelerator: false, enabled: !!ef.canCut, click: () => { try { wc.cut(); } catch (_e) {} } });
+    t.push({ label: "复制", accelerator: "CmdOrCtrl+C", registerAccelerator: false, enabled: !!ef.canCopy, click: () => { try { wc.copy(); } catch (_e) {} } });
+    t.push({ label: "粘贴", accelerator: "CmdOrCtrl+V", registerAccelerator: false, enabled: !!ef.canPaste, click: () => { try { wc.paste(); } catch (_e) {} } });
+    t.push({ label: "全选", accelerator: "CmdOrCtrl+A", registerAccelerator: false, enabled: ef.canSelectAll !== false, click: () => { try { wc.selectAll(); } catch (_e) {} } });
+  } else if (params.selectionText) {
+    t.push({ type: "separator" });
+    t.push({ label: "复制", accelerator: "CmdOrCtrl+C", registerAccelerator: false, click: () => { try { wc.copy(); } catch (_e) {} } });
+  }
+  t.push({ type: "separator" });
+  t.push({ label: "检查元素", accelerator: "CmdOrCtrl+Shift+I", registerAccelerator: false, click: () => { try { wc.inspectElement(params.x || 0, params.y || 0); } catch (_e) {} } });
+  return Menu.buildFromTemplate(t);
+}
+
 function createWindow({ ownerConvId, url, passive, id: presetId }) {
   const mainWin = getMainWindow();
   if (!mainWin) throw new Error("main window not available");
@@ -1018,6 +1112,16 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
   wc.on("did-start-loading", onNav);
   wc.on("did-stop-loading", onNav);
   wc.on("did-finish-load", onNav);
+
+  // 网页内容区右键菜单：Electron 默认不弹，须自己 popup。省略 x/y → 弹在鼠标当前位置
+  //（避免把「相对视图」的坐标错当成「相对窗口」坐标）。
+  wc.on("context-menu", (_e, params) => {
+    try {
+      const menu = buildPageContextMenu(win, params);
+      const mainWin = getMainWindow();
+      if (menu && mainWin) menu.popup({ window: mainWin });
+    } catch (_e2) {}
+  });
 
   try {
     mainWin.contentView.addChildView(view);
@@ -1341,6 +1445,79 @@ const COLOR_SCHEME_DEFAULT_JS = `(function () {
     ensureDefaultColorScheme();
   }
 })();`;
+
+/** 在页面里就地计算「选区多重锚点」（W3C Web Annotation 式）。经 webContents.executeJavaScript
+ *  **按需**求值（右键「引用选中文字」时才跑，不常驻注入），IIFE 直接把锚点对象回给主进程。
+ *
+ *  返回 { exact, prefix, suffix, selector, text_position:{start,end}, scroll_ratio, url, title }，
+ *  与 browser_tab_selection 的 source 结构对齐；无选区返回 null。多重锚点供 refetch 降级链
+ *  （text_quote → selector → text_position → scroll_ratio → 只跳 URL）在选区漂移后仍能回到现场。 */
+const SELECTION_ANCHOR_JS = `(function () {
+  try {
+    var sel = window.getSelection && window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
+    var exact = String(sel.toString() || "");
+    if (!exact.trim()) return null;
+    var range = sel.getRangeAt(0);
+    var root = document.body || document.documentElement;
+    var CTX = 32;
+    // 全文偏移：TreeWalker 走可见文本节点累加长度，定位 range 起止在整篇 textContent 里的位置。
+    function offsetOf(node, off) {
+      var pos = 0, w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null), n;
+      while ((n = w.nextNode())) { if (n === node) return pos + off; pos += (n.nodeValue || "").length; }
+      return pos;
+    }
+    var start = 0, end = 0;
+    try { start = offsetOf(range.startContainer, range.startOffset); end = offsetOf(range.endContainer, range.endOffset); } catch (e) {}
+    if (end < start) { var t = start; start = end; end = t; }
+    var full = "";
+    try { full = root.textContent || ""; } catch (e) {}
+    var prefix = full.slice(Math.max(0, start - CTX), start);
+    var suffix = full.slice(end, end + CTX);
+    // selector：commonAncestor 元素的 CSS path（就近 id 截断，否则 nth-of-type 兜底）。
+    function cssPath(el) {
+      if (el && el.nodeType !== 1) el = el.parentElement;
+      var parts = [];
+      while (el && el.nodeType === 1 && parts.length < 8) {
+        var s = el.nodeName.toLowerCase();
+        if (el.id) { try { s += "#" + CSS.escape(el.id); } catch (e) { s += "#" + el.id; } parts.unshift(s); break; }
+        var p = el.parentElement;
+        if (p) {
+          var same = Array.prototype.filter.call(p.children, function (c) { return c.nodeName === el.nodeName; });
+          if (same.length > 1) s += ":nth-of-type(" + (Array.prototype.indexOf.call(same, el) + 1) + ")";
+        }
+        parts.unshift(s); el = p;
+      }
+      return parts.join(" > ");
+    }
+    var selector = "";
+    try { selector = cssPath(range.commonAncestorContainer); } catch (e) {}
+    // scroll_ratio：优先取**选区所在的真实滚动容器**。很多站点（如 msn.cn）用内层 overflow 容器滚动，
+    // window.scrollY 恒为 0，只测 window 会把已滚动的页面记成 0；找不到内层滚动祖先再退回 window/文档。
+    // scroll_ratio = **选区在整篇内容里的绝对纵向位置 / 可滚动高度**，直接由选区位置算，而不是
+    // 「当前滚了多少」。这既是 refetch 真正想要的（滚到这个比例即可把选区带进视口），又与「谁在滚」
+    // 无关：rect.top 是视口相对，加回 window 滚动 + 各滚动祖先的 scrollTop，就还原出它在内容里的固定位置。
+    // （上一版按 overflow 祖先猜滚动源不可靠：msn.cn 真正滚的是 window，却猜中一个 scrollTop=0 的内层
+    //  容器，于是恒记成 0。read 实测 window.scrollY=4479/maxY=7847 正说明 window 才是滚动源。）
+    var sr = 0;
+    try {
+      var clamp01 = function (v) { return Math.min(1, Math.max(0, v)); };
+      var rect = range.getBoundingClientRect();
+      var de = document.documentElement;
+      var scrolled = window.scrollY || (document.scrollingElement ? document.scrollingElement.scrollTop : 0) || de.scrollTop || 0;
+      var startEl = range.commonAncestorContainer;
+      if (startEl && startEl.nodeType !== 1) startEl = startEl.parentElement;
+      for (var p = startEl; p; p = p.parentElement) { scrolled += p.scrollTop || 0; }
+      var absY = rect.top + scrolled;
+      var docH = Math.max(de.scrollHeight || 0, (document.body && document.body.scrollHeight) || 0);
+      var max = docH - (window.innerHeight || 0);
+      sr = max > 0 ? clamp01(absY / max) : 0;
+    } catch (e) {}
+    return { exact: exact, prefix: prefix, suffix: suffix, selector: selector,
+      text_position: { start: start, end: end }, scroll_ratio: sr,
+      url: location.href, title: document.title || "" };
+  } catch (e) { return null; }
+})()`;
 
 /** 注入到**页面主世界**的对话框覆盖脚本（经 Page.addScriptToEvaluateOnNewDocument，早于页面脚本）。
  *
@@ -1895,8 +2072,37 @@ const SNAPSHOT_JS = (maxChars, maxEls) => `(() => {
     return item;
   });
 
-  let text = (document.body ? document.body.innerText : '') || '';
-  text = text.replace(/\\n{3,}/g, '\\n\\n');
+  // innerText 不穿透 shadow DOM / 同源 iframe —— msn.cn 这类 Web Components 站点正文全在 shadow root 里，
+  // 只取 document.body.innerText 会漏掉整篇正文（截图有、文本没有，query 也搜不到）。这里做穿透式深度提取。
+  const SKIP_TAG = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, HEAD: 1, svg: 1, SVG: 1 };
+  const BLOCK_TAG = { P:1,DIV:1,SECTION:1,ARTICLE:1,LI:1,UL:1,OL:1,H1:1,H2:1,H3:1,H4:1,H5:1,H6:1,TR:1,HEADER:1,FOOTER:1,MAIN:1,ASIDE:1,NAV:1,BLOCKQUOTE:1,FIGCAPTION:1,PRE:1,HR:1 };
+  const deepText = (root) => {
+    const parts = [];
+    let budget = MAX_CHARS * 4; // 远大于 MAX_CHARS（后面还要截断）；防超大页把主线程拖死
+    const walk = (node) => {
+      if (budget <= 0 || !node) return;
+      const nt = node.nodeType;
+      if (nt === 3) { const v = node.nodeValue; if (v) { const s = v.replace(/\\s+/g, ' '); parts.push(s); budget -= s.length; } return; }
+      if (nt !== 1) return;
+      const tag = node.tagName;
+      if (SKIP_TAG[tag]) return;
+      let hidden = false;
+      try { const st = window.getComputedStyle(node); if (st && (st.display === 'none' || st.visibility === 'hidden')) hidden = true; } catch (e) {}
+      if (hidden) return;
+      if (tag === 'BR') { parts.push('\\n'); return; }
+      if (node.shadowRoot) { for (let c = node.shadowRoot.firstChild; c; c = c.nextSibling) walk(c); }
+      if (tag === 'IFRAME') { try { const d = node.contentDocument; if (d && d.body) walk(d.body); } catch (e) {} return; }
+      for (let c = node.firstChild; c; c = c.nextSibling) walk(c);
+      if (BLOCK_TAG[tag]) parts.push('\\n');
+    };
+    try { walk(root); } catch (e) {}
+    return parts.join('');
+  };
+  let text = '';
+  try { text = deepText(document.body || document.documentElement); } catch (e) {}
+  // 兜底：深度提取意外为空时回退 innerText，至少不劣于旧行为。
+  if (!text || !text.trim()) { try { text = (document.body ? document.body.innerText : '') || ''; } catch (e) {} }
+  text = text.replace(/[ \\t\\u00a0]+/g, ' ').replace(/ *\\n */g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim();
   let truncated = false;
   if (text.length > MAX_CHARS) { text = text.slice(0, MAX_CHARS); truncated = true; }
   return {

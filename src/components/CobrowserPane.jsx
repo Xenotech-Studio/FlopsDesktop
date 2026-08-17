@@ -1423,6 +1423,67 @@ export default function CobrowserPane({
     [onInsertRef],
   );
 
+  /** 内容级引用：把网页选中文字 + 多重锚点引用进对话（kind=browser_tab_selection）。
+   *
+   *  与 tab 级（browser_tab_full 恒指针、content_md 空）相反——**内容级必须带摘录 content_md**：
+   *  选区易失（滚动/改版/重排就没了），当场把文本快照进历史，同时保留多重锚点让 agent 能
+   *  refetch 回到现场（local_browser_read(window_id=...)，降级链 text_quote→selector→text_position→
+   *  scroll_ratio→只跳 URL）。身份仍是 window_id，url/title 是引用那一刻的观测属性。 */
+  const insertSelectionRef = useCallback(
+    (payload) => {
+      if (typeof onInsertRef !== "function" || !payload) return;
+      const wid = String(payload.window_id || "").trim();
+      const exact = String(payload.exact || "").trim();
+      if (!wid || !exact) return;
+      const a = payload.anchors && typeof payload.anchors === "object" ? payload.anchors : {};
+      const capturedAt = Number(payload.captured_at) || Math.floor(Date.now() / 1000);
+      const pageTitle = String(payload.title || "").trim();
+      // 标题取选区文本首段（更贴近「引用了什么」），退化到页面标题。
+      const snippet = exact.replace(/\s+/g, " ").trim();
+      const title = snippet.length > 40 ? snippet.slice(0, 40) + "…" : snippet || pageTitle || "网页选区";
+      onInsertRef({
+        // key 带 captured_at：同一标签的多次选区各留一条 chip（内容级每次都是新摘录，不同于 tab 级恒定 key）
+        key: `browser_tab_selection:${wid}:${capturedAt}`,
+        kind: "browser_tab_selection",
+        title,
+        mention_text: `@${truncateMentionTitle(title)}`,
+        content_md: exact, // ← 内容级必带摘录
+        char_count: exact.length,
+        captured_at: capturedAt,
+        source: {
+          window_id: wid, // ← 身份
+          executor_id: String(payload.executor_id || ""),
+          url: String(payload.url || ""), // ← 以下为引用那一刻的观测属性
+          title: pageTitle,
+          captured_at: capturedAt,
+          text_quote: {
+            exact,
+            prefix: String(a.prefix || ""),
+            suffix: String(a.suffix || ""),
+          },
+          selector: String(a.selector || ""),
+          text_position:
+            a.text_position && typeof a.text_position === "object"
+              ? { start: Number(a.text_position.start) || 0, end: Number(a.text_position.end) || 0 }
+              : null,
+          scroll_ratio: Number(a.scroll_ratio) || 0,
+        },
+      });
+    },
+    [onInsertRef],
+  );
+
+  // 订阅主进程推来的选区引用（右键「引用选中文字给 AI」）。主进程按「正在看该窗口的对话」路由，
+  // 这里再按 conversationId 过滤，确保只落进本对话的 composer。
+  useEffect(() => {
+    if (!browser || typeof browser.onSelectionQuote !== "function") return undefined;
+    return browser.onSelectionQuote((payload) => {
+      if (!payload) return;
+      if (groupKeyOf(payload.conversationId) !== groupKeyOf(conversationId)) return;
+      insertSelectionRef(payload);
+    });
+  }, [browser, conversationId, insertSelectionRef]);
+
   const answerDialog = useCallback(
     async (accept) => {
       if (answeringRef.current) return;
