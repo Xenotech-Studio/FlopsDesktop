@@ -1106,6 +1106,10 @@ class RuntimeService:
         ]
         # terminal.py 在所有平台上都有（含 read_scrollback/list_sessions），总是可用的。
         caps.append("executor.terminal")
+        # 写输入（local_terminal_send）单列一位能力，**不复用 executor.terminal**：
+        # 老执行端只有读实现，沿用旧能力位会让后端把写工具也暴露给它们，模型调了才撞
+        # "unknown tool" 的空。新位一出，后端按能力过滤，老端自然看不到这个工具。
+        caps.append("executor.terminal.input")
         if cursor_cli.cursor_cli_available():
             caps.append("executor.cursor.agent")
         if claude_cli.claude_cli_available():
@@ -5336,8 +5340,8 @@ class RuntimeService:
             _ = stream_sender, meta_sender, task, arguments
             return build_local_powershell_help_result()
         if tool_name == "local_terminal_read":
-            # 只读回看用户自己开着的交互式终端（Cocoder 终端面板）。**永不写 PTY**：
-            # 这条路径碰不到 term_input，模型无法借它往用户的 shell 里塞命令。
+            # 只读回看用户自己开着的交互式终端（Cocoder 终端面板）。这条分支**不碰 PTY 写端**
+            # ——要往终端里写输入是另一个工具（local_terminal_send），能力位也分开。
             a = arguments if isinstance(arguments, dict) else {}
             tid = str(a.get("term_id") or "").strip()
             if not tid:
@@ -5356,6 +5360,18 @@ class RuntimeService:
             _ = arguments
             terminals = get_terminal_manager().list_sessions()
             return {"ok": True, "count": len(terminals), "terminals": terminals}
+        if tool_name == "local_terminal_send":
+            # 往用户自己开着的交互终端写输入 —— 语义等价于替用户按键（含 \x03 这类控制字符）。
+            # 写完就返回，不等命令跑完：产生的输出照旧由会话读线程实时广播到用户屏幕上，
+            # 要看结果用 local_terminal_read 回看。
+            a = arguments if isinstance(arguments, dict) else {}
+            tid = str(a.get("term_id") or "").strip()
+            if not tid:
+                return {"ok": False, "error": "term_id is required"}
+            data = a.get("data")
+            if not isinstance(data, str):
+                return {"ok": False, "error": "data is required (string)"}
+            return get_terminal_manager().write_input(tid, data)
         if tool_name == "local_list_files":
             return self.list_workspace_files(arguments)
         if tool_name == "local_search_files":

@@ -44,6 +44,13 @@ _READ_CHUNK = 8192
 _FLUSH_INTERVAL_SEC = 0.025
 _FLUSH_MAX_BYTES = 4096
 
+# ---- local_terminal_send（写输入）的护栏 ----
+# 上限不是安全边界（用户已拍板开放任意文本），是防手滑：往交互 shell 里灌几十 KB 只会
+# 撑爆行编辑缓冲、把终端搞乱；真要跑长脚本该用 local_exec_command 或先写文件。
+_INPUT_MAX_BYTES = 16 * 1024
+# 单次写入的最长阻塞时间：见 _write_bytes 的注释（前台程序不读 stdin 时缓冲会满）。
+_INPUT_WRITE_TIMEOUT_SEC = 2.0
+
 # ---- local_terminal_read（只读回看）的参数上限 ----
 _READ_TAIL_DEFAULT = 200
 _READ_TAIL_MAX = 2000
@@ -131,6 +138,10 @@ class _TerminalSession:
         self.exited = False
         # 保护 scrollback / attached 的读写与「replay vs 实时输出」的发送顺序
         self.lock = threading.Lock()
+        # 写 PTY 专用锁：写路径要临时给 master_fd 置 O_NONBLOCK 再还原（见 _write_bytes），
+        # 两个写者并发会互相把标志位还原错。**不能复用上面的 lock**——那把锁读线程要用来
+        # 追加 scrollback，写者持着它阻塞就把输出泵一起卡住了。
+        self.write_lock = threading.Lock()
 
     def append_scrollback(self, data: bytes) -> None:
         self.scrollback.extend(data)
@@ -328,6 +339,10 @@ class TerminalManager:
                     continue
                 try:
                     data = os.read(sess.master_fd, _READ_CHUNK)
+                except BlockingIOError:
+                    # 写路径临时置了 O_NONBLOCK（见 _write_bytes），撞上这一瞬的空读。
+                    # 这不是 EOF，不能据此收会话——下一轮 select 再来。
+                    continue
                 except OSError:  # EIO：所有 slave 端关闭（shell 退出）
                     break
                 if not data:
@@ -408,6 +423,75 @@ class TerminalManager:
             return None
         return sess
 
+    def _write_bytes(self, sess: _TerminalSession, raw: bytes) -> int:
+        """把字节写进会话 PTY 的写端，返回实际写入的字节数。两个后端在此收口。
+
+        POSIX 侧**必须**在非阻塞模式下写：前台程序不读 stdin 时 tty 输入缓冲会填满，此时
+        对 tty 的阻塞 ``write`` 会一直等到写得下为止——WS 路径上那是用户按键（几个字节，撑不满），
+        但 ``write_input`` 是 agent 调的工具、跑在工作线程里，一次卡死就永久少一个线程槽。
+        单靠 ``select`` 不够：macOS 上 master 端会**报可写然后照样阻塞**（实测写 16KB 直接挂死），
+        所以这里临时置 ``O_NONBLOCK``、按 EAGAIN 重试到超时，最后在 finally 里还原标志位。
+        写不完按「写了多少算多少」返回，由调用方如实报告 partial。
+
+        标志位是**整个 open file description 的**属性，读线程也看得见 —— 故 ``_pump_posix``
+        对 ``BlockingIOError`` 做了跳过处理（那不是 EOF，不能据此收会话）。
+        """
+        if not raw:
+            return 0
+        if sess.conpty is not None:
+            # ConPTY.write() 收字节、内部循环写完；xterm.js 送的就是 UTF-8 字节，原样进子进程 stdin。
+            # 它不回写入量（管道断了静默返回、真错误才抛），故只能按「没抛就是全写了」计。
+            try:
+                sess.conpty.write(raw)
+            except (EOFError, OSError):
+                return 0
+            return len(raw)
+        import fcntl
+        import select
+
+        with sess.write_lock:
+            try:
+                flags = fcntl.fcntl(sess.master_fd, fcntl.F_GETFL)
+            except (OSError, ValueError):
+                return 0
+            restore = False
+            if not flags & os.O_NONBLOCK:
+                try:
+                    fcntl.fcntl(sess.master_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+                    restore = True
+                except (OSError, ValueError):
+                    # 置不上非阻塞就干脆不写：宁可这次不生效，也不拿工作线程去赌它写得下。
+                    return 0
+            try:
+                view = memoryview(raw)
+                total = 0
+                deadline = time.time() + _INPUT_WRITE_TIMEOUT_SEC
+                while view:
+                    try:
+                        n = os.write(sess.master_fd, view)
+                        total += n
+                        view = view[n:]
+                        continue
+                    except BlockingIOError:
+                        pass
+                    except (OSError, ValueError):
+                        break
+                    remaining = deadline - time.time()
+                    if remaining <= 0:
+                        break
+                    # 等可写；macOS 的可写信号不可全信，故取小超时轮询而不是一等到底。
+                    try:
+                        select.select([], [sess.master_fd], [], min(remaining, 0.1))
+                    except (OSError, ValueError):
+                        break
+                return total
+            finally:
+                if restore:
+                    try:
+                        fcntl.fcntl(sess.master_fd, fcntl.F_SETFL, flags)
+                    except (OSError, ValueError):
+                        pass
+
     def _handle_input(self, term_id: str, data: Dict[str, Any]) -> None:
         sess = self._get_live(term_id)
         if sess is None:
@@ -417,20 +501,60 @@ class TerminalManager:
             raw = base64.b64decode(str(data.get("data_b64") or ""))
         except Exception:
             return
-        if sess.conpty is not None:
-            # ConPTY.write() 收字节；xterm.js 送的就是 UTF-8 字节，原样写进子进程 stdin。
-            try:
-                sess.conpty.write(raw)
-            except (EOFError, OSError):
-                pass
-            return
-        view = memoryview(raw)
-        while view:
-            try:
-                written = os.write(sess.master_fd, view)
-            except OSError:
-                return
-            view = view[written:]
+        self._write_bytes(sess, raw)
+
+    # ---- 工具入口：agent 往用户的交互终端写输入（local_terminal_send 的执行端实现）----
+
+    def write_input(self, term_id: str, data: str) -> Dict[str, Any]:
+        """把一段文本原样写进某终端的 PTY —— 语义上**等价于用户在那个终端里敲了这些键**。
+
+        与 WS 的 ``term_input`` 走同一条写路径（``_write_bytes``），所以行为完全一致：
+        写进去之后由 shell / 前台程序自己解释（``\\n`` 才执行、``\\x03`` 是 Ctrl+C 打断当前
+        前台进程、``\\x04`` 是 EOF……），产生的输出照旧经 ``_emit_chunk`` 实时广播给正在
+        attach 的客户端 —— 用户会在自己的终端里看见这一切，本工具不另做回显。
+
+        只对 ``_sessions`` 里活着的会话生效；没有 / 已退出 → 结构化报错（不抛）。
+        """
+        tid = str(term_id or "").strip()
+        if not tid:
+            return {"ok": False, "error": "term_id is required"}
+        if not isinstance(data, str) or data == "":
+            return {"ok": False, "term_id": tid, "error": "data is required (non-empty string)"}
+        raw = data.encode("utf-8", errors="replace")
+        if len(raw) > _INPUT_MAX_BYTES:
+            return {
+                "ok": False,
+                "term_id": tid,
+                "error": f"data too large: {len(raw)} bytes (max {_INPUT_MAX_BYTES})",
+            }
+        sess = self._get_live(tid)
+        if sess is None:
+            with self._lock:
+                known = tid in self._sessions or tid in self._tombstones
+            return {
+                "ok": False,
+                "term_id": tid,
+                "alive": False,
+                "error": (
+                    "terminal session has exited (nothing is listening for input)"
+                    if known
+                    else "terminal session not found on this executor"
+                ),
+            }
+        written = self._write_bytes(sess, raw)
+        if written < len(raw):
+            return {
+                "ok": False,
+                "term_id": tid,
+                "alive": True,
+                "bytes_written": written,
+                "bytes_total": len(raw),
+                "error": (
+                    "partial write: the terminal stopped accepting input "
+                    "(foreground program not reading stdin, or the pty closed)"
+                ),
+            }
+        return {"ok": True, "term_id": tid, "alive": True, "bytes_written": written, "cwd": sess.cwd}
 
     def _apply_winsize(self, sess: _TerminalSession, cols: int, rows: int) -> None:
         sess.cols, sess.rows = cols, rows
@@ -506,8 +630,9 @@ class TerminalManager:
 
     # ---- 只读回看（local_terminal_read / local_terminal_list 的执行端实现）----
     #
-    # 【安全约束】这一段**只读**：不碰 master_fd 的写端、不发 term_input，绝不向用户正在用的
-    # 交互 shell 注入任何字节。它做的全部事情是把已经滚过去的 scrollback 解码成文本。
+    # 【范围】这一段**只读**：不碰 master_fd 的写端，只把已经滚过去的 scrollback 解码成文本。
+    # 写入是另一条明确的路（上面的 write_input / local_terminal_send），别把两者混在一起——
+    # 读路径不需要写权限，保持它碰不到写端，"回看"就永远不会变成"注入"。
 
     def _snapshot(self, term_id: str):
         """取某 term 的 (raw_bytes, alive, cwd, evicted, exit_code)；活会话优先，其次墓碑。
