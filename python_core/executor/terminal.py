@@ -2,6 +2,8 @@
 
 - ``term_open`` 幂等：无会话则起一个用户 login shell 的 PTY；已有同 term_id 会话则视为
   reattach——回 ``term_ready(replay=True)`` 并重放 scrollback，shell 进程原样保留。
+  带 ``attach_only=True`` 时**只 attach 不新建**（客户端从布局恢复出来的 tab 走这条），
+  没有会话就回 ``term_error(code="session_gone")``——见 _handle_open 里的注释。
 - PTY 输出恒写入 scrollback 环形缓冲（尾部 ``_SCROLLBACK_MAX`` 字节）；有客户端 attach 时
   同步经 WS 推 ``term_output``（base64，避免 UTF-8 码点被 chunk 边界截断）。
 - shell 退出 → ``term_exit(exit_code)`` + 会话回收；detach 超过 TTL 由 sweeper 杀会话，
@@ -221,8 +223,13 @@ class TerminalManager:
         except Exception:
             pass
 
-    def _send_error(self, term_id: str, error: str) -> None:
-        self._send({"type": "term_error", "term_id": term_id, "error": error})
+    def _send_error(self, term_id: str, error: str, code: str = "") -> None:
+        """错误回包。``code`` 是给客户端做**分支**用的机器可读标记（如 session_gone），
+        没有它客户端只能靠匹配英文文案来区分「该提示用户」和「该刷红字」。"""
+        payload: Dict[str, Any] = {"type": "term_error", "term_id": term_id, "error": error}
+        if code:
+            payload["code"] = code
+        self._send(payload)
 
     # ---- 消息入口（remote.py recv 循环内联调用，处理必须快） ----
 
@@ -257,6 +264,14 @@ class TerminalManager:
             sess = self._sessions.get(term_id)
         if sess is not None and not sess.exited:
             self._attach(sess, cols, rows)
+            return
+        if data.get("attach_only"):
+            # **只许 attach，不许新建。** 客户端从布局里恢复出来的 tab 走这条路：它手里的 term_id
+            # 只是一条 UI 记录，session 可能早就没了（被 local_terminal_close 关掉、shell 自己
+            # exit、或 detached TTL 回收）。此时若照旧 create，用户会拿到一个**同 id 但全新**的
+            # 空壳 shell —— 画面干净、历史没了、cwd 退回默认目录，看起来像"终端还在但莫名其妙
+            # 变了个样"。宁可如实说没了，让客户端把 tab 标成已结束、由用户决定要不要新开一个。
+            self._send_error(term_id, "terminal session has ended (nothing to attach to)", code="session_gone")
             return
         cwd = str(data.get("cwd") or "").strip() or self._default_cwd or os.path.expanduser("~")
         if not os.path.isdir(cwd):

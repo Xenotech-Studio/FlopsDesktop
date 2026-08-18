@@ -139,6 +139,51 @@ class TestQuotas(_FdCleanupMixin):
 
 
 @unittest.skipUnless(_IS_POSIX, "POSIX pty only")
+class TestAttachOnly(_FdCleanupMixin):
+    """attach_only：从布局恢复出来的 tab 只许接回旧会话，不许静默造一个同 id 的新壳。"""
+
+    def setUp(self):
+        super().setUp()
+        self.mgr = T.TerminalManager()
+        install_fake_spawn(self.mgr, self._keep)
+        self.sent = []
+        self.mgr.set_sender(self.sent.append)
+
+    def types(self):
+        return [m.get("type") for m in self.sent]
+
+    def test_attach_only_without_session_reports_gone_and_creates_nothing(self):
+        self.mgr._handle_open("deadterm0001", {"cwd": "/tmp", "attach_only": True})
+        self.assertEqual(self.mgr._sessions, {}, "attach_only 撞空绝不能建出会话")
+        self.assertEqual(self.types(), ["term_error"])
+        self.assertEqual(self.sent[0]["code"], "session_gone", "要给客户端一个机器可读的分支标记")
+
+    def test_attach_only_with_live_session_attaches_and_replays(self):
+        tid = self.mgr.open_session(cwd="/tmp")["term_id"]
+        self.mgr._emit_chunk(self.mgr._sessions[tid], b"earlier output\n")
+        self.sent.clear()
+        self.mgr._handle_open(tid, {"attach_only": True})
+        self.assertEqual(self.types(), ["term_ready", "term_output"], "活着就照常 attach + 重放 scrollback")
+        self.assertTrue(self.sent[0]["replay"])
+
+    def test_without_attach_only_it_still_creates(self):
+        """新建路径（本次会话里刚点「+」的那个终端）不带这个标志，行为一字不变。"""
+        self.mgr._handle_open("freshterm001", {"cwd": "/tmp"})
+        self.assertIn("freshterm001", self.mgr._sessions)
+        self.assertEqual(self.types()[0], "term_ready")
+        self.assertFalse(self.sent[0]["replay"])
+
+    def test_exited_session_is_not_attachable(self):
+        """墓碑不算数：会话已 exit → attach_only 同样报 gone，不复活。"""
+        tid = self.mgr.open_session(cwd="/tmp")["term_id"]
+        self.mgr._sessions[tid].exited = True
+        self.sent.clear()
+        self.mgr._handle_open(tid, {"attach_only": True})
+        self.assertEqual(self.types(), ["term_error"])
+        self.assertEqual(self.sent[0]["code"], "session_gone")
+
+
+@unittest.skipUnless(_IS_POSIX, "POSIX pty only")
 class TestCloseSession(_FdCleanupMixin):
     def setUp(self):
         super().setUp()
