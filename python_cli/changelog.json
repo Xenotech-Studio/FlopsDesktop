@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.1.31",
+    "date": "2026-08-18",
+    "changes": [
+      "Agent 可向 Cocoder 终端写入输入（回答交互提问、Ctrl+C 打断）",
+      "执行端能力新增 executor.terminal.input，后端工具按能力位可见"
+    ]
+  },
+  {
     "version": "0.1.30",
     "date": "2026-08-16",
     "changes": [
