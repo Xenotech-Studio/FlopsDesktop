@@ -55,7 +55,15 @@ import CobrowserPane from "./CobrowserPane.jsx";
 import CocoderFileTree from "./CocoderFileTree.jsx";
 import CocoderAddRootModal from "./CocoderAddRootModal.jsx";
 import MessageDetailsModal from "./MessageDetailsModal.jsx";
-import { rootFromId, rootIdFor, parseRootId, pathBasename, isPathWithinRoot, cocoderListDevices } from "../lib/cocoderFs.js";
+import {
+  rootFromId,
+  rootIdFor,
+  parseRootId,
+  pathBasename,
+  isPathWithinRoot,
+  cocoderListDevices,
+  cocoderListAgentTerminals,
+} from "../lib/cocoderFs.js";
 import {
   isTerminalKey,
   parseTerminalKey,
@@ -173,6 +181,46 @@ function isFlowbaseWidthKind({ chatLayoutMode, cowriterDocKind, cowriterDocWide,
   }
   if (chatLayoutMode === "cocoder") return !!cocoderActiveGitTab;
   return false;
+}
+
+/** 「Agent 终端 N」续号。与服务端投影同款规则（llm_system/cocoder_layout.py 的
+ *  _next_agent_term_name）：从现存名字里推最大编号再往后排，第一个不带数字。
+ *  两处必须一致 —— 补同步接回来的终端和投影写进来的终端住同一条名字序列，各排各的会撞名。 */
+const AGENT_TERM_NAME = "Agent 终端";
+const AGENT_TERM_NAME_RE = /^Agent 终端(?:\s*(\d+))?$/;
+function nextAgentTermNames(existingNames, count) {
+  let maxN = 0;
+  for (const nm of Object.values(existingNames || {})) {
+    const m = AGENT_TERM_NAME_RE.exec(String(nm || "").trim());
+    if (m) maxN = Math.max(maxN, m[1] ? parseInt(m[1], 10) : 1);
+  }
+  return Array.from({ length: Math.max(0, count) }, (_, i) =>
+    maxN + i === 0 ? AGENT_TERM_NAME : `${AGENT_TERM_NAME} ${maxN + i + 1}`,
+  );
+}
+
+/** Agent 终端补同步的合并算法（纯函数：给定现状 + 服务端说还活着的，算出新的 keys/names）。
+ *  **只增不减** —— 用户已有的 tab 一个都不动；服务端没提到的（含已死的）原样保留，
+ *  该不该摘那是另一件事（客户端删 tab 会连带 kill PTY，不能拿"没查到"当依据）。
+ *  返回 fresh 为空即表示无需落库，调用方据此跳过一次 persist。 */
+function mergeAgentTerminals(prevKeys, prevNames, liveList) {
+  const prev = Array.isArray(prevKeys) ? prevKeys : [];
+  const fresh = [];
+  for (const t of Array.isArray(liveList) ? liveList : []) {
+    const deviceId = String(t?.deviceId || "").trim();
+    const termId = String(t?.termId || "").trim();
+    if (!deviceId || !termId) continue;
+    const key = terminalKeyFor(deviceId, termId);
+    if (prev.includes(key) || fresh.includes(key)) continue;
+    fresh.push(key);
+  }
+  if (!fresh.length) return { keys: prev, names: prevNames || {}, fresh };
+  const names = nextAgentTermNames(prevNames, fresh.length);
+  const nextNames = { ...(prevNames || {}) };
+  fresh.forEach((k, i) => {
+    nextNames[k] = names[i];
+  });
+  return { keys: [...prev, ...fresh], names: nextNames, fresh };
 }
 
 function parseFlowDocUrl(raw) {
@@ -1890,6 +1938,63 @@ function ChatConversationPanel({
   coplannerOpenProjectIdsRef.current = coplannerOpenProjectIds;
   cocoderOpenProjectIdsRef.current = cocoderOpenProjectIds;
   cobrowserOpenRef.current = cobrowserOpen;
+
+  /** Agent 终端补同步：把「本对话里 agent 还开着、但布局里没有」的终端接回终端面板。
+   *
+   *  为什么需要：终端 tab 的可见性来自布局桶，而布局桶是**创建时刻的快照**。两条会漏：
+   *  ① 关掉工作区会把整个 cocoder 子桶清掉（closeCocoderMode 只 detach 不 kill），PTY 还在
+   *     执行端上活着、agent 还在用它，用户却再也看不到，重开工作区也回不来；
+   *  ② agent 在用户没开工作区时建的终端从一开始就没投影（服务端在 project_ids 为空时跳过，
+   *     因为客户端无 root 时会丢掉整个 open_files）。
+   *
+   *  **只在两个事件上拉，刻意不做定时轮询**：进 cocoder（含切回本对话时恢复出的就是 cocoder，
+   *  靠 isActive 触发）、以及根数量 0→1（补 ② 那段"无 root 窗口期"）。此后 agent 再建终端由
+   *  创建时刻的投影 + SSE 立刻可见，轮询补不到任何新东西，却要给每台执行端加一轮
+   *  local_terminal_list 往返（不同于隔壁那个 6s 设备轮询——那个只读服务端 Redis，不碰执行端）。
+   *
+   *  **只增不减**：绝不动用户已有的 tab；死掉的条目由服务端在查询时摘自己的索引，这里不管。 */
+  const hasCocoderRoots = cocoderRoots.length > 0;
+  useEffect(() => {
+    if (!isActive || chatLayoutMode !== "cocoder" || !hasCocoderRoots || !session) return undefined;
+    const cid = String(panelId || "").trim();
+    if (!cid) return undefined;
+    const ctrl = new AbortController();
+    // effect 重跑 / 卸载即作废：切走对话、退出 cocoder 都会走到 cleanup，
+    // 在途结果一律丢弃，绝不写进已经换了主人的状态里。
+    let cancelled = false;
+    void (async () => {
+      let list = [];
+      try {
+        list = await cocoderListAgentTerminals({ session, conversationId: cid, signal: ctrl.signal });
+      } catch {
+        return; // 补偿性同步：失败静默，等下次触发再补，不弹错打断用户
+      }
+      if (cancelled || !list.length) return;
+      const merged = mergeAgentTerminals(cocoderTermKeysRef.current, cocoderTermNamesRef.current, list);
+      if (!merged.fresh.length) return;
+      // 同步写 ref：紧随其后的 persistCocoderLayout 内部读的是 ref，等渲染刷新会拿到旧值。
+      cocoderTermKeysRef.current = merged.keys;
+      setCocoderTermKeys(merged.keys);
+      cocoderTermNamesRef.current = merged.names;
+      setCocoderTermNames(merged.names);
+      // 仅在终端面板原本没有激活项时才指过去：已有激活项说明用户正看着某个终端，不抢。
+      if (!cocoderActiveTermKeyRef.current) {
+        cocoderActiveTermKeyRef.current = merged.fresh[0];
+        setCocoderActiveTermKey(merged.fresh[0]);
+      }
+      persistCocoderLayout(
+        cocoderOpenProjectIdsRef.current,
+        cocoderActiveProjectIdRef.current,
+        cocoderOpenFileKeysRef.current,
+        cocoderActiveFileKeyRef.current,
+      );
+    })();
+    return () => {
+      cancelled = true;
+      ctrl.abort();
+    };
+  }, [isActive, chatLayoutMode, hasCocoderRoots, session, panelId, persistCocoderLayout]);
+
   // Cowriter active/preview 快照 ref：重排/预览打开等回调里读当前值（setState 异步，闭包直读会过期）。
   const cowriterActiveDocIdRef = useRef(cowriterActiveDocId);
   const cowriterPreviewDocIdRef = useRef(cowriterPreviewDocId);

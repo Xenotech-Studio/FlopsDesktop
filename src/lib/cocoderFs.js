@@ -484,6 +484,30 @@ export async function cocoderListDevices({ session, signal }) {
     .filter((d) => d.deviceId);
 }
 
+/**
+ * 本对话里 **agent 自己开的、此刻还活着的**交互式终端（补同步用）。
+ *
+ * 终端 tab 的可见性来自会话布局桶，而布局桶是**创建时刻的快照**：关掉工作区会把整个 cocoder
+ * 子桶清掉（只 detach 不 kill），PTY 还在执行端上活着、agent 还在用，用户却再也看不到；
+ * agent 在用户没开工作区时建的终端更是从一开始就没投影进来。这个端点回答「哪些该被接回」。
+ *
+ * 返回 [{ deviceId, termId, cwd, bufferedBytes, totalLines, attached }]。
+ */
+export async function cocoderListAgentTerminals({ session, conversationId, signal }) {
+  const data = await callCocoderApi(session, "terminals", { conversation_id: conversationId }, { signal });
+  const list = Array.isArray(data?.terminals) ? data.terminals : [];
+  return list
+    .map((t) => ({
+      deviceId: String(t?.device_id || "").trim(),
+      termId: String(t?.term_id || "").trim(),
+      cwd: String(t?.cwd || ""),
+      bufferedBytes: Number(t?.buffered_bytes) || 0,
+      totalLines: Number(t?.total_lines) || 0,
+      attached: Boolean(t?.attached),
+    }))
+    .filter((t) => t.deviceId && t.termId);
+}
+
 // deviceId → boolean（是否支持 local_stat_file）。一次探明后缓存，避免每次开文件都重探。
 const statSupportCache = new Map();
 
