@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.1.33",
+    "date": "2026-08-18",
+    "changes": [
+      "终端可关闭任何会话（含用户手开），attach_only 防静默复活",
+      "close 同步 Cocoder 布局桶，已结束终端不再残留"
+    ]
+  },
+  {
     "version": "0.1.32",
     "date": "2026-08-18",
     "changes": [
