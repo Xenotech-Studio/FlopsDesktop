@@ -1,5 +1,14 @@
 [
   {
+    "version": "0.1.32",
+    "date": "2026-08-18",
+    "changes": [
+      "Agent 可主动打开交互式终端（local_terminal_open/close），支持 REPL/ssh/有状态会话",
+      "agent 终端写入走敏感扫描，用户手开终端不受影响",
+      "终端可投影到 Cocoder 面板（agent 先干活、用户后来看全过程）"
+    ]
+  },
+  {
     "version": "0.1.31",
     "date": "2026-08-18",
     "changes": [
