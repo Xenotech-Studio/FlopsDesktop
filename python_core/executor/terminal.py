@@ -7,6 +7,13 @@
 - shell 退出 → ``term_exit(exit_code)`` + 会话回收；detach 超过 TTL 由 sweeper 杀会话，
   防止客户端再也不回来时 shell 无限累积。
 
+会话有**两个来源**，共用同一张表（``_sessions``）与同一条读写路径：
+- ``origin="user"``：客户端连 ``/api/ws/terminal`` 触发 ``term_open``（Cocoder 终端面板）；
+- ``origin="agent"``：agent 调 ``local_terminal_open`` → :meth:`TerminalManager.open_session`，
+  与任何 UI 无关，无头执行端（CLI）上同样成立。它建出来即 detached（见 open_session 注释），
+  输出只进 scrollback，用 ``local_terminal_read`` 回看；把 term_id 推给 Cocoder 当 tab 后，
+  用户点开即 ``_attach`` 重放全部 scrollback。
+
 跨平台 PTY 后端：
 - POSIX（Linux/macOS）：``pty.fork`` + 原生 ``fcntl``/``termios``/``select``；shell 拿到控制终端
   （job control / Ctrl+C 语义完整）。
@@ -44,12 +51,25 @@ _READ_CHUNK = 8192
 _FLUSH_INTERVAL_SEC = 0.025
 _FLUSH_MAX_BYTES = 4096
 
+# ---- agent 自建会话（local_terminal_open）的护栏 ----
+# 槽位是**和用户共用**的（_MAX_SESSIONS 不分来源）：agent 开完不关，用户自己在 Cocoder 里
+# 点「+」也会撞上限。所以 agent 另有一道更紧的配额，且只数「还没被真客户端接管」的那些
+# ——用户已经接手在用的终端不该算进 agent 的欠账里。
+_AGENT_MAX_SESSIONS = 3
+# agent 建的会话天生 detached（没有任何客户端 attach），12h 对它太长：跑完没人 close 就白占
+# 一个槽位到执行端重启。用户接管过（adopted）之后按普通会话的 TTL 走，避免「用户接手用了一
+# 会儿、关掉 tab、三小时后回来发现 shell 没了」。
+_AGENT_DETACHED_TTL_SECONDS = int(os.environ.get("FLOPS_TERM_AGENT_DETACHED_TTL_SECONDS") or 2 * 3600)
+
 # ---- local_terminal_send（写输入）的护栏 ----
 # 上限不是安全边界（用户已拍板开放任意文本），是防手滑：往交互 shell 里灌几十 KB 只会
 # 撑爆行编辑缓冲、把终端搞乱；真要跑长脚本该用 local_exec_command 或先写文件。
 _INPUT_MAX_BYTES = 16 * 1024
 # 单次写入的最长阻塞时间：见 _write_bytes 的注释（前台程序不读 stdin 时缓冲会满）。
 _INPUT_WRITE_TIMEOUT_SEC = 2.0
+# read_after_ms（写完等一会儿回带新增输出）的上限：这段等待占着执行端一个工作线程槽，
+# 不能让模型传个 10 分钟把线程池坐穿。要等更久就分多次 local_terminal_read 轮询。
+_READ_AFTER_MAX_MS = 15_000
 
 # ---- local_terminal_read（只读回看）的参数上限 ----
 _READ_TAIL_DEFAULT = 200
@@ -66,6 +86,16 @@ _TOMBSTONE_MAX_BYTES = 128 * 1024
 # 锚点最多允许跨多少行：客户端只给 sha256、不给行数，服务端得逐个长度试。选区再长也不至于
 # 上百行（那种量级用户会直接说「看那个终端」而不是选中一段），封个上界免得退化成 O(n²)。
 _ANCHOR_MAX_LINES = 64
+
+
+def new_terminal_id() -> str:
+    """生成一个新的 term_id（24 位小写 hex）。
+
+    形态刻意与前端 ``cocoderTerminal.js`` 的 ``newTerminalId()`` 一致（12 随机字节 → hex）：
+    agent 开的终端要能原样推给 Cocoder 当 tab key，且必须过服务端 ``/api/ws/terminal`` 的
+    ``^[A-Za-z0-9_-]{8,64}$`` 校验——否则用户点开那个 tab 会被中继直接拒掉。
+    """
+    return os.urandom(12).hex()
 
 
 def _clamp(value: Optional[int], default: int, lo: int, hi: int) -> int:
@@ -118,6 +148,13 @@ class _TerminalSession:
         conpty: Optional[Any] = None,
     ) -> None:
         self.term_id = term_id
+        # 会话由谁发起："user"=客户端连 WS 开的（Cocoder 终端面板）；"agent"=local_terminal_open
+        # 开的（由 open_session 在 spawn 后改写这一位）。provenance，**不随后续 attach 变**：
+        # 配额、TTL、close 权限都按它判。
+        self.origin = "user"
+        # 是否被真客户端 attach 过。agent 建的会话一旦被用户接管，TTL 就按普通会话算
+        #（否则「用户接手用着、关掉 tab、几小时后回来」会发现 shell 被短 TTL 收走了）。
+        self.adopted = False
         self.pid = pid
         # POSIX: PTY master fd（select/os.read/os.write 的对象）。Windows 恒为 -1。
         self.master_fd = master_fd
@@ -133,6 +170,9 @@ class _TerminalSession:
         # 环形缓冲是否已经丢过更早的字节。read_scrollback 要如实告诉模型「前面还有，但取不回来了」，
         # 否则它会把缓冲区开头当成会话开头去推理。
         self.evicted = False
+        # 本会话**累计**产出过多少字节（不随环形缓冲淘汰而回退）。read_after_ms 靠它定位
+        # 「我写进去之后新出来的那一段」——直接记缓冲区长度是不行的：中途淘汰会让长度不增反减。
+        self.produced = 0
         self.attached = True
         self.detached_at: Optional[float] = None
         self.exited = False
@@ -144,6 +184,7 @@ class _TerminalSession:
         self.write_lock = threading.Lock()
 
     def append_scrollback(self, data: bytes) -> None:
+        self.produced += len(data)
         self.scrollback.extend(data)
         overflow = len(self.scrollback) - _SCROLLBACK_MAX
         if overflow > 0:
@@ -240,6 +281,8 @@ class TerminalManager:
         with sess.lock:
             sess.attached = True
             sess.detached_at = None
+            # 真客户端接上来了：agent 建的会话从此按普通会话的 TTL/配额算（见 adopted 注释）。
+            sess.adopted = True
             replay = bytes(sess.scrollback)
             self._send({"type": "term_ready", "term_id": sess.term_id, "replay": True})
             if replay:
@@ -503,15 +546,152 @@ class TerminalManager:
             return
         self._write_bytes(sess, raw)
 
+    # ---- 工具入口：agent 自己开/关交互终端（local_terminal_open / local_terminal_close）----
+    #
+    # 【为什么不复用 _handle_open】那条路是**客户端连上来**才触发的：PTY 由「有人 attach」创建。
+    # 无头执行端（CLI）上没有前端去连，agent 就永远开不出终端 —— 于是交互式会话这个能力在
+    # headless 下根本不存在。这里给它一个与 UI 无关的入口：spawn 归 spawn，attach 归 attach。
+    # 反过来 UI 侧也照常受益：拿到 term_id 推给 Cocoder 当 tab，用户点开即 _attach 重放全部
+    # scrollback —— agent 先干活、用户后来看全过程。
+
+    def open_session(
+        self,
+        cwd: str = "",
+        cols: Optional[int] = None,
+        rows: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """agent 主动开一个长驻交互式终端，返回新 term_id。
+
+        与 WS 的 ``term_open`` 唯一的实质差别在**初始 attach 状态**：这里建出来就是 detached。
+        不能沿用默认的 ``attached=True`` —— 那样 (1) 输出会一直往 WS 上推，而中继那头没有任何
+        客户端在等，纯属浪费；(2) 会话永远等不到 ``term_detach``，``detached_at`` 恒为 None，
+        **TTL 清扫器的条件永远不成立**，这个 shell 会一直占着槽位到执行端重启。
+
+        cwd 给了但不存在时**明确报错**（而不是像 WS 路径那样默默退回 ~）：agent 是照着自己
+        给的路径去干活的，静默换目录只会让后面每条命令都跑错地方。
+        """
+        if not (_IS_POSIX or _IS_WINDOWS):
+            return {"ok": False, "error": "interactive terminal is not supported on this platform"}
+        cols_i = _clamp(cols, 80, 2, 500)
+        rows_i = _clamp(rows, 24, 2, 300)
+        want_cwd = str(cwd or "").strip()
+        resolved_cwd = want_cwd or self._default_cwd or os.path.expanduser("~")
+        if not os.path.isdir(resolved_cwd):
+            if want_cwd:
+                return {"ok": False, "error": f"cwd is not a directory: {resolved_cwd}"}
+            resolved_cwd = os.path.expanduser("~")
+        with self._lock:
+            alive = [s for s in self._sessions.values() if not s.exited]
+            if len(alive) >= _MAX_SESSIONS:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"too many terminal sessions on this executor "
+                        f"({len(alive)}/{_MAX_SESSIONS}, including the user's own terminals)"
+                    ),
+                    "hint": "close one with local_terminal_close, or run the command with local_exec_command instead",
+                }
+            held = [s for s in alive if s.origin == "agent" and not s.adopted]
+            if len(held) >= _AGENT_MAX_SESSIONS:
+                return {
+                    "ok": False,
+                    "error": f"you already hold {len(held)} open terminals (max {_AGENT_MAX_SESSIONS})",
+                    "open_term_ids": [s.term_id for s in held],
+                    "hint": "reuse one of them (local_terminal_send), or close one with local_terminal_close",
+                }
+        term_id = new_terminal_id()
+        try:
+            sess = self._spawn(term_id, resolved_cwd, cols_i, rows_i)
+        except Exception as e:  # noqa: BLE001 — spawn 失败要结构化回给模型，不是抛给 WS 层
+            return {"ok": False, "error": f"failed to spawn shell: {e}"}
+        # 读线程还没起、也还没进 _sessions，此刻改状态没有并发写者。
+        sess.origin = "agent"
+        sess.attached = False
+        sess.detached_at = time.time()
+        with self._lock:
+            self._sessions[term_id] = sess
+        self._ensure_sweeper()
+        threading.Thread(
+            target=self._reader_loop, args=(sess,), name=f"term-reader-{term_id[:8]}", daemon=True
+        ).start()
+        return {
+            "ok": True,
+            "term_id": term_id,
+            "alive": True,
+            "cwd": resolved_cwd,
+            "cols": cols_i,
+            "rows": rows_i,
+            "origin": "agent",
+        }
+
+    def close_session(self, term_id: str) -> Dict[str, Any]:
+        """关掉一个**自己开的**终端（local_terminal_close 的执行端实现）。
+
+        刻意**不允许关用户自己开的终端**：那是他屏幕上正开着的 shell，里面可能跑着东西、
+        存着一整个会话的上下文，agent 没有理由替他关。用户开的终端由用户关 tab 时的
+        ``term_kill`` 负责。
+
+        幂等：已经退出/不存在的 term_id 返回 ok:true（重试不该炸）。
+        """
+        tid = str(term_id or "").strip()
+        if not tid:
+            return {"ok": False, "error": "term_id is required"}
+        sess = self._get_live(tid)
+        if sess is None:
+            return {
+                "ok": True,
+                "term_id": tid,
+                "alive": False,
+                "already_closed": True,
+                "message": "terminal session is already gone (exited, killed or never existed)",
+            }
+        if sess.origin != "agent":
+            return {
+                "ok": False,
+                "term_id": tid,
+                "alive": True,
+                "error": (
+                    "this terminal was opened by the user — local_terminal_close only closes "
+                    "terminals you opened yourself with local_terminal_open"
+                ),
+            }
+        self._kill_session(sess)
+        return {"ok": True, "term_id": tid, "alive": False, "closed": True}
+
     # ---- 工具入口：agent 往用户的交互终端写输入（local_terminal_send 的执行端实现）----
 
-    def write_input(self, term_id: str, data: str) -> Dict[str, Any]:
+    def _new_output_since(self, sess: _TerminalSession, mark: int) -> Dict[str, Any]:
+        """取 ``sess.produced == mark`` 之后新产出的那段输出，解码成文本行。
+
+        环形缓冲可能已经把这段的开头淘汰掉了（新增量比缓冲区还大），此时按缓冲区实际长度取，
+        并如实标 ``evicted`` —— 宁可少给也不能给串了位置的内容。
+        """
+        with sess.lock:
+            grown = max(0, sess.produced - mark)
+            buf = bytes(sess.scrollback)
+        take = min(grown, len(buf))
+        evicted = grown > len(buf)
+        chunk = buf[-take:] if take else b""
+        lines, truncated = self._clip_lines(decode_scrollback(chunk))
+        return {
+            "bytes": take,
+            "evicted": evicted,
+            "lines": lines,
+            "truncated": truncated,
+        }
+
+    def write_input(self, term_id: str, data: str, read_after_ms: Optional[int] = None) -> Dict[str, Any]:
         """把一段文本原样写进某终端的 PTY —— 语义上**等价于用户在那个终端里敲了这些键**。
 
         与 WS 的 ``term_input`` 走同一条写路径（``_write_bytes``），所以行为完全一致：
         写进去之后由 shell / 前台程序自己解释（``\\n`` 才执行、``\\x03`` 是 Ctrl+C 打断当前
         前台进程、``\\x04`` 是 EOF……），产生的输出照旧经 ``_emit_chunk`` 实时广播给正在
         attach 的客户端 —— 用户会在自己的终端里看见这一切，本工具不另做回显。
+
+        ``read_after_ms``：写完等这么多毫秒，把**这段时间内新产出的输出**一并回带。终端没有
+        「命令结束」这种信号（不像 local_exec_command 有退出码），没有它模型只能盲发一条再
+        另起一轮 local_terminal_read 去猜跑完没有 —— REPL 场景下每一次交互都要烧两个回合。
+        上限 ``_READ_AFTER_MAX_MS``：这段等待占着执行端一个工作线程槽。
 
         只对 ``_sessions`` 里活着的会话生效；没有 / 已退出 → 结构化报错（不抛）。
         """
@@ -541,6 +721,10 @@ class TerminalManager:
                     else "terminal session not found on this executor"
                 ),
             }
+        # 写之前先记下产出水位：之后回带的「新增输出」必须以**写入那一刻**为界，
+        # 晚记一步就会把命令自己的头几行漏在界外。
+        with sess.lock:
+            mark = sess.produced
         written = self._write_bytes(sess, raw)
         if written < len(raw):
             return {
@@ -554,7 +738,16 @@ class TerminalManager:
                     "(foreground program not reading stdin, or the pty closed)"
                 ),
             }
-        return {"ok": True, "term_id": tid, "alive": True, "bytes_written": written, "cwd": sess.cwd}
+        out = {"ok": True, "term_id": tid, "alive": True, "bytes_written": written, "cwd": sess.cwd}
+        wait_ms = _clamp(read_after_ms, 0, 0, _READ_AFTER_MAX_MS) if read_after_ms is not None else 0
+        if wait_ms > 0:
+            time.sleep(wait_ms / 1000.0)
+            after = self._new_output_since(sess, mark)
+            after["waited_ms"] = wait_ms
+            # 等待期间 shell 可能就退出了（比如刚写的是 exit / Ctrl+D）——如实回报。
+            after["still_alive"] = self._get_live(tid) is not None
+            out["read_after"] = after
+        return out
 
     def _apply_winsize(self, sess: _TerminalSession, cols: int, rows: int) -> None:
         sess.cols, sess.rows = cols, rows
@@ -781,6 +974,9 @@ class TerminalManager:
                     "term_id": s.term_id,
                     "alive": True,
                     "attached": bool(s.attached),
+                    # 谁开的：user=用户在 Cocoder 里开的，agent=你自己用 local_terminal_open 开的
+                    #（只有后者能被 local_terminal_close 关掉）。
+                    "origin": s.origin,
                     "cwd": s.cwd,
                     "cols": s.cols,
                     "rows": s.rows,
@@ -800,6 +996,13 @@ class TerminalManager:
             self._sweeper_started = True
         threading.Thread(target=self._sweeper_loop, name="term-sweeper", daemon=True).start()
 
+    @staticmethod
+    def _detached_ttl_for(sess: _TerminalSession) -> int:
+        """该会话 detach 多久算过期：agent 建且没人接管过的用短 TTL，其余用默认 12h。"""
+        if sess.origin == "agent" and not sess.adopted:
+            return _AGENT_DETACHED_TTL_SECONDS
+        return _DETACHED_TTL_SECONDS
+
     def _sweeper_loop(self) -> None:
         while True:
             time.sleep(60)
@@ -808,7 +1011,10 @@ class TerminalManager:
                 stale = [
                     s
                     for s in self._sessions.values()
-                    if not s.exited and not s.attached and s.detached_at and (now - s.detached_at) > _DETACHED_TTL_SECONDS
+                    if not s.exited
+                    and not s.attached
+                    and s.detached_at
+                    and (now - s.detached_at) > self._detached_ttl_for(s)
                 ]
             for s in stale:
                 print(f"[terminal] reaping detached session {s.term_id} (TTL)", file=sys.stderr)

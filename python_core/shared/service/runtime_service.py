@@ -1110,6 +1110,9 @@ class RuntimeService:
         # 老执行端只有读实现，沿用旧能力位会让后端把写工具也暴露给它们，模型调了才撞
         # "unknown tool" 的空。新位一出，后端按能力过滤，老端自然看不到这个工具。
         caps.append("executor.terminal.input")
+        # agent 自建/关闭终端（local_terminal_open / local_terminal_close）再单列一位：
+        # 同上，只有带 open_session 的执行端才该被后端暴露这两个工具。
+        caps.append("executor.terminal.open")
         if cursor_cli.cursor_cli_available():
             caps.append("executor.cursor.agent")
         if claude_cli.claude_cli_available():
@@ -5361,9 +5364,9 @@ class RuntimeService:
             terminals = get_terminal_manager().list_sessions()
             return {"ok": True, "count": len(terminals), "terminals": terminals}
         if tool_name == "local_terminal_send":
-            # 往用户自己开着的交互终端写输入 —— 语义等价于替用户按键（含 \x03 这类控制字符）。
-            # 写完就返回，不等命令跑完：产生的输出照旧由会话读线程实时广播到用户屏幕上，
-            # 要看结果用 local_terminal_read 回看。
+            # 往交互终端写输入 —— 语义等价于替用户按键（含 \x03 这类控制字符）。默认写完就返回，
+            # 不等命令跑完：产生的输出照旧由会话读线程实时广播到用户屏幕上，要看结果用
+            # local_terminal_read 回看；传 read_after_ms 则多等一会儿把新增输出一并回带。
             a = arguments if isinstance(arguments, dict) else {}
             tid = str(a.get("term_id") or "").strip()
             if not tid:
@@ -5371,7 +5374,21 @@ class RuntimeService:
             data = a.get("data")
             if not isinstance(data, str):
                 return {"ok": False, "error": "data is required (string)"}
-            return get_terminal_manager().write_input(tid, data)
+            return get_terminal_manager().write_input(tid, data, read_after_ms=a.get("read_after_ms"))
+        if tool_name == "local_terminal_open":
+            # agent 自己开一个长驻交互终端（与 UI 无关：无头执行端上同样成立）。
+            # cwd 沿用 local_* 家族的解析口径（相对路径按 workspace_root 拼、越界按配置拦），
+            # 与 local_exec_command 一致 —— 起点一致，模型不用为两个工具记两套路径规则。
+            # 这是「少踩错目录」的护栏而非安全边界：交互 shell 起来之后自己 cd 哪儿都行。
+            a = arguments if isinstance(arguments, dict) else {}
+            return get_terminal_manager().open_session(
+                cwd=str(self._resolve_workspace_path(str(a.get("cwd") or ""))),
+                cols=a.get("cols"),
+                rows=a.get("rows"),
+            )
+        if tool_name == "local_terminal_close":
+            a = arguments if isinstance(arguments, dict) else {}
+            return get_terminal_manager().close_session(str(a.get("term_id") or ""))
         if tool_name == "local_list_files":
             return self.list_workspace_files(arguments)
         if tool_name == "local_search_files":
