@@ -1814,7 +1814,12 @@ export default function CobrowserPane({
         {/* 「视图跟随 Agent」开关（原来这个位置是「接管 / 交还」）。**它只管视图，不拦 agent**：
             开 = agent 读/查/跳转/开新标签，这一列都跟着切过去；
             关 = 你浏览你的，agent 在后台标签里做它的（新标签在未选中状态打开）。
-            per-对话，默认开；主进程权威 + 本机落盘（cobrowser-follow.json）。 */}
+            per-对话，默认开；主进程权威 + 本机落盘（cobrowser-follow.json）。
+
+            **文案写的是"当前是什么状态"，不是"点了会怎样"** —— 这是刻意的。此前写作
+            「跟随 Agent」/「不跟随」，读起来像个动作标签（"点我去跟随"），于是光看按钮
+            分不清此刻究竟跟没跟；两个状态还得靠图标细节去认。现在两句都是进行时的状态
+            陈述（"正在…中"），一眼就是答案，要不要点则交给 tooltip 说明。 */}
         <button
           type="button"
           className={`cobrowser-control-btn ${followAgent ? "cobrowser-control-btn--follow-on" : "cobrowser-control-btn--follow-off"}`}
@@ -1822,8 +1827,8 @@ export default function CobrowserPane({
           aria-pressed={followAgent}
           title={
             followAgent
-              ? "正在跟随 Agent：它打开、切换、读取哪个标签页，这里就跟着切过去。点一下改为不跟随"
-              : "不跟随 Agent：你浏览你的页面，Agent 在后台标签页里做它的事（新标签不会打断你）。点一下改为跟随"
+              ? "正在跟随 Agent：它打开、切换、读取哪个标签页，这一列就跟着切过去。\n点一下改为静默浏览：你看你的，它在后台标签页里做它的。"
+              : "静默浏览中：你浏览自己的页面，Agent 在后台标签页里做它的事（它新开的标签不会打断你，只在标签条上点一个小点）。\n点一下改为跟随它。"
           }
         >
           {followAgent ? (
@@ -1831,7 +1836,7 @@ export default function CobrowserPane({
           ) : (
             <LocateOff size={13} strokeWidth={2} aria-hidden />
           )}
-          <span>{followAgent ? "跟随 Agent" : "不跟随"}</span>
+          <span>{followAgent ? "正在跟随 Agent" : "静默浏览中"}</span>
         </button>
         <button
           ref={moreBtnRef}

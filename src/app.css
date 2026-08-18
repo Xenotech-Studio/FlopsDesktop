@@ -6744,6 +6744,15 @@ html[data-theme="dark"] .composer-attach-menu {
    原值（内容自适应 96–220px + 横向溢出）。作用域限定 .cobrowser-bar —— 顶栏全屏浏览器
    （BrowserPanel，同样用 .browser-tab）保持原折叠页样式不受影响。 */
 .cobrowser-bar .browser-tab {
+  /* **高度必须显式取胶囊 token，不能继续靠 padding 撑**。
+     基类 .browser-tab 没有 height，盒高是内容撑出来的：12px 字号的标签 span 行盒 ≈16.5px
+     ＋ padding 6+6 ＋ border 1+1 = 30.5px。数值上这跟现在的 token 值一样（token 就是照它定的），
+     但**隐式高度必须换成显式的**：那 16.5px 是字体的 normal 行高算出来的，换字体、改字号、
+     哪怕系统字体升级都会漂移，而地址栏那一行是按 token 定死的 —— 两行迟早再次对不齐。
+     写死成同一个 token 之后，两行由同一个值驱动，不存在漂移的余地。
+     border-box 下 30.5px 含描边 → 内容盒 28.5px，16.5px 的行盒居中放得下，不会裁字。 */
+  height: var(--cowriter-doc-tab-capsule-height, 28px);
+  padding: 0 8px;
   /* 与选中态同宽占位，避免 1px 描边导致标题左右跳（同 .cowriter-doc-tab-segment） */
   border: 1px solid transparent;
   border-radius: 999px;
@@ -6783,6 +6792,18 @@ html[data-theme="dark"] .cobrowser-bar .browser-tab.is-active {
 }
 html[data-theme="dark"] .cobrowser-bar .browser-tab-close:hover {
   background: color-mix(in srgb, color-mix(in srgb, var(--color-bg) 72%, var(--color-border)), #fff 12%);
+}
+/* 「＋」也钉到同一个胶囊尺寸：它原本是 padding 6px + 15px 图标 = 27px 的方角钮，与下一行
+   地址栏那排 28px 圆钮差 1px、圆角也不同族。同一列上下两行的圆钮理应长得一样。 */
+.cobrowser-bar .browser-tab-new {
+  width: var(--cowriter-doc-tab-capsule-height, 28px);
+  height: var(--cowriter-doc-tab-capsule-height, 28px);
+  padding: 0;
+  border-radius: 999px;
+  line-height: 0;
+}
+.cobrowser-bar .browser-tab-new svg {
+  display: block;
 }
 /* 未选中态的「灰底胶囊轨道」：Cowriter/Coplanner 的未选中标签本身是透明的，灰色胶囊感来自
    容器 .cowriter-doc-tabs-scroll 的浅底。而 cowriter-desktop.css:1321/1325 用
@@ -6868,6 +6889,24 @@ html[data-theme="dark"] .cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scr
   --cobrowser-corner: var(--cowriter-doc-pane-radius, 27px);
   border-bottom-left-radius: var(--cobrowser-corner);
   border-bottom-right-radius: var(--cobrowser-corner);
+  /* **cobrowser 这一栏的胶囊高度单独放大到 30.5px**（Cowriter/Coplanner 仍是 28px）。
+   *
+   * 30.5 不是拍脑袋的数：它就是标签胶囊原本靠内容撑出来的高度（12px 字号的行盒 ≈16.5px
+   * ＋ padding 6+6 ＋ border 1+1），浏览器这一栏的两行一直是按它长出来的观感。上一版把标签
+   * 压到 28 去迁就地址栏，方向反了——这里改成让地址栏那一行长到 30.5 去对齐标签行。
+   *
+   * **只覆盖变量、不逐个改规则**是刻意的：这一栏里凡是有高度的东西——标签胶囊、＋、
+   * 模式切换器（.cowriter-doc-catalog-inline-btn / -in-track / -lead-divider）、最大化/收起、
+   * 标签轨道 min-height、地址栏的导航圆钮 / 地址输入 / 跟随开关——**全都已经引用这一个 token**。
+   * 覆盖它一处，两行连同其中每个元素一起长到 30.5，此后也不可能再分叉。
+   * 下面那条 padding-top: calc(... + 胶囊高 + 6px) 同样跟着走，浮层顶栏的预留space自动补上。
+   *
+   * **选择器必须两个类**，理由与上面 --cobrowser-corner 那段完全相同：token 的原始声明
+   * `.cowriter-doc-pane { --cowriter-doc-tab-capsule-height: 28px }` 在 cowriter-desktop.css，
+   * 而那个文件在 app.css **之后**引入 —— 单类写法同特异性会输给它。
+   *
+   * 想整体调这一栏的行高，改这一个值即可（非 Retina 外接屏上若觉得 .5px 边缘发虚，改 30 或 31）。 */
+  --cowriter-doc-tab-capsule-height: 30.5px;
 }
 .left-pane-placeholder--cobrowser {
   display: flex;
@@ -6878,7 +6917,9 @@ html[data-theme="dark"] .cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scr
   /* 顶栏（.cowriter-doc-floating-bar）是 position:absolute 的浮层，**不占文档流** —— 不给它
      预留高度的话，标签条会直接压在紧随其后的地址栏上（两行重叠）。Cocoder 早就是这么留的
      （cocoder-desktop.css:13 同款 calc），cobrowser 一直漏了。
-     +6px 而非 Cocoder 的 +2px：这里的标签用 padding 撑高（约 31px），比 28px 的胶囊变量高一点。 */
+     +6px 而非 Cocoder 的 +2px：这里是**纯留白**（标签胶囊下沿 → 地址栏上沿的呼吸位），
+     不再兼作误差补偿 —— 胶囊变量现在就等于标签的真实高度（本栏覆盖为 30.5px，见上），
+     标签不会再比预留的 space 高出一截。 */
   padding-top: calc(var(--cowriter-doc-bar-inset, 14px) + var(--cowriter-doc-tab-capsule-height, 28px) + 6px);
 }
 .cobrowser-bar .cobrowser-tabs-track {
@@ -6905,7 +6946,8 @@ html[data-theme="dark"] .cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scr
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 28px;
+  /* 同一个胶囊 token：这一行与上面标签行的高度由它统一说了算，改一处两行一起动。 */
+  height: var(--cowriter-doc-tab-capsule-height, 28px);
   padding: 0 10px;
   border-radius: 14px;
   border: 1px solid var(--color-border-strong, #d4d4d4);
@@ -6929,7 +6971,7 @@ html[data-theme="dark"] .cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scr
 
 /* ── 地址栏行「胶囊化」：与第一行标签页共用同一套设计语言 ──────────────────────────
    关键 token（全部取自标签胶囊 .browser-tab / .cowriter-doc-tab-segment）：
-     · 圆角 999px（全 pill）           · 高度 var(--cowriter-doc-tab-capsule-height, 28px)
+     · 圆角 999px（全 pill）           · 高度 var(--cowriter-doc-tab-capsule-height)（本栏覆盖为 30.5px）
      · 灰底 = 未聚焦/默认（亮 --color-bg-muted / 暗 color-mix(bg 72%, border)）
      · 白底 + composer-pill 晕影 = 聚焦/hover 的「悬浮」态
      · 圆形图标钮 hover 灰圆（对齐 .browser-tab-close）
@@ -6957,37 +6999,79 @@ html[data-theme="dark"] .cobrowser-addressbar .browser-nav-btn:hover:not(:disabl
   background: color-mix(in srgb, color-mix(in srgb, var(--color-bg) 72%, var(--color-border)), #fff 12%);
 }
 
-/* 地址输入：全圆角胶囊 + 28px 高 + 灰底轨道观感；聚焦转白底 + 淡边 + 晕影（对齐选中标签，
-   取代原来的蓝色聚焦描边——回到中性胶囊语言）。
+/* 地址输入：全圆角胶囊 + 胶囊 token 高 + 灰底轨道观感；聚焦**只加一圈中性 outline**——
+   底色不变、无晕影、不是蓝色聚焦环。地址栏是常驻控件，一天要聚焦几十次：换底会让整条栏
+   一闪一闪，晕影在这条窄胶囊上又会糊成一团灰雾，所以聚焦的全部表达就收敛成外沿那一圈。
+
+   **聚焦框用 outline 而不是 border，是刻意的。** 三种画法只有 border 参与布局：
+     · border      → 算在 border-box 之内，会把内容盒往里挤（30.5 → 28.5），文字/光标随之位移；
+                     要抵消就得常年挂一条 1px 透明边占位，等于为了不动而先让一块地方空着。
+     · box-shadow  → 画在盒外、不参与布局，但它是"晕"，正是上一版要去掉的东西。
+     · outline     → 画在 border 盒**外沿**、不参与布局，且现代 Chromium 会自动跟随 border-radius
+                     贴着这只 pill 走。既不挤内容、也不推邻居，正好。
+   于是静息态连那条透明占位边都一并省掉：border: none，内容盒恒等于 30.5px，聚焦零位移。
+
    **min-height 必须显式压掉**：全局 `input { min-height: 36px }`(app.css:56) 比 height 优先级更高，
-   不覆盖的话输入框会被撑到 36px，比同行 28px 的按钮高出一截（用户反馈的「被撑高」根因）。 */
+   不覆盖的话输入框会被撑到 36px，比同行的按钮高出一截（用户反馈的「被撑高」根因）。 */
 .cobrowser-addressbar .browser-address-input {
   height: var(--cowriter-doc-tab-capsule-height, 28px);
   min-height: var(--cowriter-doc-tab-capsule-height, 28px);
+  /* 同理要压成 0（它是 form 的 flex 子项）—— 见下方跟随开关那段注释。 */
+  min-width: 0;
   border-radius: 999px;
-  border: 1px solid transparent;
-  background: var(--color-bg-muted, #f3f4f6);
+  /* 压掉基类的 `border: 1px solid var(--color-border-strong)`(:6849)。
+     基类 :focus(:6860) 那句 `border-color:#3b82f6` 因此也无从显形——border-style: none 时
+     用到的边框宽度恒为 0，颜色再蓝也画不出来。不必再写一条 border-color 去盖它。 */
+  border: none;
+  /* 底色走一个中间变量，**只为让 :focus 能原样引用它**（聚焦不换底，见下）。
+     一份值、两处用，改灰底时不必记得同步第二处。 */
+  --cobrowser-addr-bg: var(--color-bg-muted, #f3f4f6);
+  background: var(--cobrowser-addr-bg);
 }
 html[data-theme="dark"] .cobrowser-addressbar .browser-address-input {
-  background: color-mix(in srgb, var(--color-bg) 72%, var(--color-border));
+  --cobrowser-addr-bg: color-mix(in srgb, var(--color-bg) 72%, var(--color-border));
 }
 .cobrowser-addressbar .browser-address-input:focus {
-  background: var(--color-bg, #fff);
-  border: 1px solid color-mix(in srgb, var(--color-border, #e5e5e5) 72%, transparent);
-  box-shadow:
-    0 0 10px color-mix(in srgb, var(--color-text, #111111) 6%, transparent),
-    0 0 32px color-mix(in srgb, var(--color-text, #111111) 5%, transparent);
+  /* **聚焦不换底**：静息什么色，聚焦还是什么色，只多一圈 outline。
+     这里必须**显式重写一遍**，不能把声明删掉了事：基类 .browser-address-input:focus(:6860)
+     也有一句 `background: var(--color-bg, #fff)`，它与静息那条规则同特异性(0,2,0)，
+     眼下纯靠"静息那条写在后面"才没翻白 —— 哪天有人挪动规则顺序就会莫名其妙地闪白。
+     引用同一个 --cobrowser-addr-bg：自定义属性是在**元素上**解析的，暗色主题那条
+     (0,3,0) 会先把它改成暗色灰底，所以这一句在明暗两套下都自动取到对的值，无需重复写死。 */
+  background: var(--cobrowser-addr-bg);
+  /* **这一圈独挑大梁**：晕影撤掉之后，「聚焦了」这件事全靠它说清楚，所以要比静息态（无边 + 灰底）
+     明确一档——不能沿用从前那条 72% 透明度的淡边，那是配着晕影用的轻描边，单独上几乎看不见。
+     取 border-strong 往文字色里兑 25%，落在 ≈#a3a3a3：压在 #f3f4f6 的浅灰胶囊上对比充足、
+     一眼看得见，又完全中性（R=G=B），不喧哗。
+     写 outline 简写把 1px solid 一起钉住，同时压掉基类的 `outline: none`(:6858)。 */
+  outline: 1px solid color-mix(in srgb, var(--color-border-strong, #d4d4d4), var(--color-text, #111111) 25%);
+  /* 紧贴 pill 外沿，不留缝。默认值本就是 0，显式写出来是防止将来有人加了全局 outline-offset
+     之后这里莫名浮出一圈。 */
+  outline-offset: 0;
 }
 html[data-theme="dark"] .cobrowser-addressbar .browser-address-input:focus {
-  box-shadow:
-    0 0 20px rgba(0, 0, 0, 0.5),
-    0 0 1px rgba(0, 0, 0, 0.55);
+  /* 暗色下方向相反：底是 #1e1e1e，这一圈要往**亮**里走才看得见。#3e3e3e 兑 22% 白 ≈ #686868，
+     在深底上清晰，且仍落在这套暗色梯度的中性灰上（全梯度 R=G=B，不会泛色）。
+     只改 outline-color——1px solid 与 offset 由上面那条规则钉住，不重复写简写。 */
+  outline-color: color-mix(in srgb, var(--color-border, #3e3e3e), #ffffff 22%);
+}
+
+/* 地址栏是一行 flex，而跟随开关现在是**状态文案**（「正在跟随 Agent」/「静默浏览中」），
+   比原来的动作短语宽。要让窄面板里也放得下，必须让地址输入把空间让出来：
+   flex 子项默认 `min-width:auto`，而 <input> 的 min-content 宽度由默认 size(≈20 字符)决定，
+   不显式压成 0 的话它根本不肯缩，整行就会被挤出去（开关是 flex:0 0 auto + nowrap，不会先屈服）。
+   两层都要写：form 是 addressbar 的 flex 子项，input 又是 form 的 flex 子项。 */
+.cobrowser-addressbar .browser-address-form {
+  min-width: 0;
 }
 
 /* 跟随开关：本已是 pill（14px/28px），改 999px 显式对齐 + hover 加悬浮晕影；
-   开/关的语义描边由 --follow-on/--follow-off 保留（这里不写 border 简写，避免盖掉语义色）。 */
+   开/关的语义描边由 --follow-on/--follow-off 保留（这里不写 border 简写，避免盖掉语义色）。
+   横向 padding 与图标间距各收一点：状态文案比原来的动作短语长，省下的这几 px 全留给地址栏。 */
 .cobrowser-addressbar .cobrowser-control-btn {
   border-radius: 999px;
+  padding: 0 9px;
+  gap: 3px;
 }
 .cobrowser-addressbar .cobrowser-control-btn:hover {
   background: var(--color-bg, #fff);
