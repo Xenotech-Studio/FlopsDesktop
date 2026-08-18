@@ -926,78 +926,6 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   border-radius: 4px;
 }
 
-/* 设置 → 内建浏览器·安全上下文白名单 */
-.settings-trusted-origins-input {
-  display: block;
-  width: 100%;
-  margin: 0 0 8px;
-  padding: 8px 10px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 12px;
-  line-height: 1.6;
-  color: var(--color-text-strong, #171717);
-  background: var(--color-bg-muted, #f3f4f6);
-  border: 1px solid transparent;
-  border-radius: 8px;
-  outline: none;
-  resize: vertical;
-}
-.settings-trusted-origins-input:focus {
-  background: var(--color-bg, #fff);
-  border-color: color-mix(in srgb, var(--color-border-strong, #d4d4d4), var(--color-text, #111111) 25%);
-}
-html[data-theme="dark"] .settings-trusted-origins-input {
-  background: color-mix(in srgb, var(--color-bg) 72%, var(--color-border));
-}
-html[data-theme="dark"] .settings-trusted-origins-input:focus {
-  border-color: color-mix(in srgb, var(--color-border, #3e3e3e), #ffffff 22%);
-}
-/* 写错的行：警示色，但不用红底大块——它只是"这几行会被丢掉"，不是错误弹窗 */
-.settings-trusted-origins-bad {
-  color: #b45309;
-}
-html[data-theme="dark"] .settings-trusted-origins-bad {
-  color: #fbbf24;
-}
-.settings-trusted-origins-actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin: 4px 0 12px;
-}
-.settings-trusted-origins-save {
-  height: 28px;
-  padding: 0 14px;
-  border-radius: 999px;
-  border: 1px solid var(--color-border-strong, #d4d4d4);
-  background: var(--color-bg-muted, #f3f4f6);
-  color: var(--color-text-body, #262626);
-  font-size: 12px;
-  cursor: pointer;
-}
-.settings-trusted-origins-save:hover:not(:disabled) {
-  background: var(--color-bg, #fff);
-}
-.settings-trusted-origins-save:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-.settings-trusted-origins-restart {
-  font-size: 12px;
-  color: #b45309;
-}
-html[data-theme="dark"] .settings-trusted-origins-restart {
-  color: #fbbf24;
-}
-/* 风险须知：整段压成小字 + 左侧一条警示竖线，与上面的说明文案区分开 */
-.settings-trusted-origins-warn {
-  margin: 0;
-  padding-left: 10px;
-  border-left: 2px solid color-mix(in srgb, #b45309 45%, transparent);
-  font-size: 12px;
-  line-height: 1.6;
-}
-
 /* 设置 → 本地技能 */
 .settings-skills-local-toolbar {
   margin: 0 0 12px 0;
@@ -7564,6 +7492,213 @@ html[data-theme="dark"] .cobrowser-tab-drop-line {
   font-size: 12px;
   line-height: 1.6;
   max-width: 320px;
+}
+
+/* ── 内建浏览器设置弹窗（地址栏 ⋮ →「设置…」）─────────────────────────────────
+   入口贴着浏览器本身，而不是全局设置页：要配它的时机永远是"我正在这个页面上遇到了问题"。
+
+   **z-index 必须够高**：#root 不建立层叠上下文（见 .cobrowser-tab-ctx-dropdown 那段注释），
+   所以这个 portal 到 body 的遮罩是和面板内的定位元素在同一个根层叠上下文里比大小 ——
+   要压过定格图(29)、页面弹窗(30)、⋮ 下拉(9999)。取 100060，与 cocoder/cowriter 的模态同层。
+
+   **另一半在 JS 里**：整屏遮罩必然盖住网页视口，而原生 WebContentsView 永远合成在 DOM 之上，
+   光有 z-index 没用 —— CobrowserPane 会在弹窗打开期间 useBrowserOcclusionClaim 把原生视图挪开
+   （背景由视口定格图顶住）。两者缺一，弹窗都是"渲染了但看不见"。 */
+.cobrowser-settings-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100060;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  box-sizing: border-box;
+  background: rgba(0, 0, 0, 0.4);
+}
+.cobrowser-settings-card {
+  width: min(560px, 100%);
+  max-height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--color-bg, #fff);
+  border: 1px solid var(--color-border, #e5e5e5);
+  border-radius: 14px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.22);
+  overflow: hidden;
+}
+.cobrowser-settings-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 18px 12px;
+  border-bottom: 1px solid var(--color-border, #e5e5e5);
+}
+.cobrowser-settings-title {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 600;
+  color: var(--color-text-strong, #171717);
+}
+/* 副标题要点明"本机级"：入口开在某个对话的面板里，不说清楚会被当成这个对话的设置。 */
+.cobrowser-settings-subtitle {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--color-text-muted, #737373);
+}
+.cobrowser-settings-close {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--color-text-muted, #737373);
+  cursor: pointer;
+}
+.cobrowser-settings-close:hover {
+  background: var(--color-bg-muted, #f3f4f6);
+  color: var(--color-text, #262626);
+}
+html[data-theme="dark"] .cobrowser-settings-close:hover {
+  background: color-mix(in srgb, var(--color-bg) 72%, var(--color-border));
+}
+/* 内容区自己滚：白名单那段风险须知不短，小窗口下不能把弹窗撑出屏幕。 */
+.cobrowser-settings-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 18px 18px;
+}
+/* 分节：目前只有「安全上下文白名单」一节，但按多节结构搭 —— 以后往弹窗里加设置项时
+   直接再来一个 <section>，间距自动成立，不必回头改布局。 */
+.cobrowser-settings-section + .cobrowser-settings-section {
+  margin-top: 22px;
+  padding-top: 18px;
+  border-top: 1px solid var(--color-border, #e5e5e5);
+}
+.cobrowser-settings-section-title {
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text-strong, #171717);
+}
+.cobrowser-settings-desc {
+  margin: 0 0 12px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--color-text-muted, #737373);
+}
+.cobrowser-settings-hint {
+  margin: 0 0 8px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--color-text-muted, #737373);
+}
+
+.cobrowser-settings-input {
+  display: block;
+  width: 100%;
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--color-text-strong, #171717);
+  background: var(--color-bg-muted, #f3f4f6);
+  border: 1px solid transparent;
+  border-radius: 8px;
+  outline: none;
+  resize: vertical;
+}
+.cobrowser-settings-input:focus {
+  background: var(--color-bg, #fff);
+  border-color: color-mix(in srgb, var(--color-border-strong, #d4d4d4), var(--color-text, #111111) 25%);
+}
+html[data-theme="dark"] .cobrowser-settings-input {
+  background: color-mix(in srgb, var(--color-bg) 72%, var(--color-border));
+}
+html[data-theme="dark"] .cobrowser-settings-input:focus {
+  border-color: color-mix(in srgb, var(--color-border, #3e3e3e), #ffffff 22%);
+}
+/* 写错的行：警示色，但不用红底大块——它只是"这几行会被丢掉"，不是错误弹窗 */
+.cobrowser-settings-bad {
+  color: #b45309;
+}
+html[data-theme="dark"] .cobrowser-settings-bad {
+  color: #fbbf24;
+}
+.cobrowser-settings-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 4px 0 12px;
+}
+.cobrowser-settings-save {
+  height: 28px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border-strong, #d4d4d4);
+  background: var(--color-bg-muted, #f3f4f6);
+  color: var(--color-text-body, #262626);
+  font-size: 12px;
+  cursor: pointer;
+}
+.cobrowser-settings-save:hover:not(:disabled) {
+  background: var(--color-bg, #fff);
+}
+.cobrowser-settings-save:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.cobrowser-settings-restart {
+  font-size: 12px;
+  color: #b45309;
+}
+/* 「立刻重启」：与保存钮同尺寸，但用警示描边 —— 它的后果（关掉整个应用）比保存重得多，
+   不能长得像个普通次要按钮。 */
+.cobrowser-settings-relaunch {
+  height: 28px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, #b45309 55%, transparent);
+  background: transparent;
+  color: #b45309;
+  font-size: 12px;
+  cursor: pointer;
+}
+.cobrowser-settings-relaunch:hover:not(:disabled) {
+  background: color-mix(in srgb, #b45309 10%, transparent);
+}
+.cobrowser-settings-relaunch:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+html[data-theme="dark"] .cobrowser-settings-relaunch {
+  border-color: color-mix(in srgb, #fbbf24 45%, transparent);
+  color: #fbbf24;
+}
+html[data-theme="dark"] .cobrowser-settings-relaunch:hover:not(:disabled) {
+  background: color-mix(in srgb, #fbbf24 12%, transparent);
+}
+.cobrowser-settings-relaunch-note {
+  margin-top: -6px;
+}
+html[data-theme="dark"] .cobrowser-settings-restart {
+  color: #fbbf24;
+}
+/* 风险须知：整段压成小字 + 左侧一条警示竖线，与上面的说明文案区分开 */
+.cobrowser-settings-warn {
+  margin: 0;
+  padding-left: 10px;
+  border-left: 2px solid color-mix(in srgb, #b45309 45%, transparent);
+  font-size: 12px;
+  line-height: 1.6;
 }
 
 /* Agent 操作日志 */

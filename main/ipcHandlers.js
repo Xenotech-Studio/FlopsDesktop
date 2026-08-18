@@ -21,6 +21,7 @@ function registerIpcHandlers(opts) {
     setDestroyWindowOnClose,
     autoUpdater,
     runQuitAndInstallUpdate,
+    relaunchApp,
     updateBaseUrl,
     shell,
     reregisterGlobalQuickOpenShortcut,
@@ -807,6 +808,13 @@ function registerIpcHandlers(opts) {
   ipcMain.handle("app:quitAndInstall", () => {
     if (autoUpdater && typeof runQuitAndInstallUpdate === "function") {
       return runQuitAndInstallUpdate();
+    }
+  });
+  // 重启应用。目前唯一调用方是内建浏览器设置里的「安全上下文白名单」——那个开关是启动参数，
+  // Chromium 只在启动时解析一次，改完非重启不可（详见 main.js 的 relaunchApp 注释）。
+  ipcMain.handle("app:relaunch", () => {
+    if (typeof relaunchApp === "function") {
+      return relaunchApp();
     }
   });
   ipcMain.handle("app:getVersionHistory", async () => {

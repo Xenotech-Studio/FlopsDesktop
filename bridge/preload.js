@@ -245,6 +245,8 @@ contextBridge.exposeInMainWorld("flopsCore", {
   warmMacosFilesystemPrivacyProbeViaCore: () => ipcRenderer.invoke("core:system:macosFilesystemPrivacyProbe"),
   checkForUpdates: () => ipcRenderer.invoke("app:checkForUpdates"),
   quitAndInstall: () => ipcRenderer.invoke("app:quitAndInstall"),
+  /** 关闭并重新打开应用（退出后自动起新实例）。启动参数类设置改完要靠它生效。 */
+  relaunchApp: () => ipcRenderer.invoke("app:relaunch"),
   getVersionHistory: () => ipcRenderer.invoke("app:getVersionHistory"),
   downloadVersion: (payload) => ipcRenderer.invoke("app:downloadVersion", payload),
   /**

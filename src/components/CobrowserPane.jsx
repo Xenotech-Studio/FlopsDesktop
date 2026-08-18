@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, Maximize2, Monitor, MonitorOff, AtSign, MoreVertical, Minus, LocateFixed, LocateOff } from "lucide-react";
+import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, Maximize2, Monitor, MonitorOff, AtSign, MoreVertical, Minus, LocateFixed, LocateOff, Settings } from "lucide-react";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
+import CobrowserSettingsModal from "./CobrowserSettingsModal.jsx";
 import { cocoderListDevices } from "../lib/cocoderFs.js";
 import { truncateMentionTitle } from "../utils/chatRefs.js";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
@@ -629,14 +630,18 @@ export default function CobrowserPane({
     };
   }, [tabMenu]);
 
-  // ── 地址栏「⋮」菜单：目前只含显示比例（page zoom）。全局设置（跨对话共享）。 ─────────
+  // ── 地址栏「⋮」菜单：显示比例（page zoom，跨对话共享）+ 「设置…」入口。 ─────────
   const [zoom, setZoomState] = useState(ZOOM_DEFAULT);
   const [moreMenu, setMoreMenu] = useState(null); // { placement: { top, right } } | null
   const moreMenuRef = useRef(null);
   const moreBtnRef = useRef(null);
+  /** 内建浏览器设置弹窗（⋮ →「设置…」）。内容是本机级设置，与当前对话无关。 */
+  const [settingsOpen, setSettingsOpen] = useState(false);
   useEscClaim(!!moreMenu);
   // 菜单从地址栏往下弹，压在网页视口上；不认领遮挡就会被原生 WebContentsView 整个吃掉。
-  useBrowserOcclusionClaim(!!moreMenu);
+  // **设置弹窗同理，而且更硬**：它是整屏遮罩，必然盖住视口 —— 不认领的话点了「设置…」
+  // 看起来就是"没反应"（弹窗其实渲染了，压在原生视图底下）。见 lib/browserOcclusionRegistry.js。
+  useBrowserOcclusionClaim(!!moreMenu || settingsOpen);
   useEffect(() => setMoreMenu(null), [conversationId]);
 
   // 初始比例：从主进程全局设置读一次（菜单显示当前档位）。
@@ -1547,6 +1552,7 @@ export default function CobrowserPane({
     const onKey = (ev) => {
       if (ev.key !== "Escape" || ev.repeat) return;
       if (tabMenu) return; // 标签右键菜单在上层，先让它关
+      if (settingsOpen) return; // 设置弹窗在上层，同理（否则一下 Esc 既关弹窗又替页面把对话框答了）
       ev.preventDefault();
       void answerDialogRef.current(dialogIsAlert);
     };
@@ -1554,7 +1560,7 @@ export default function CobrowserPane({
     return () => document.removeEventListener("keydown", onKey);
     // answerDialog 走 ref 镜像：它依赖 sendCmd/refreshState，那两个的身份每轮轮询都会变，
     // 直接进依赖数组会让监听反复增删（本文件别处已因这类 churn 出过抽搐问题）。
-  }, [dialogKey, dialogIsAlert, tabMenu]);
+  }, [dialogKey, dialogIsAlert, tabMenu, settingsOpen]);
 
   const navAction = useCallback(
     (action) => {
@@ -2158,10 +2164,27 @@ export default function CobrowserPane({
                   </button>
                 </div>
               </div>
+              <div className="cobrowser-tab-ctx-dropdown__sep" />
+              <button
+                type="button"
+                role="menuitem"
+                className="webpage-header-subtab-dropdown__item"
+                onClick={() => {
+                  // 先关菜单再开弹窗：两者都认领遮挡，同时开着会让定格图的取/放多跑一轮。
+                  setMoreMenu(null);
+                  setSettingsOpen(true);
+                }}
+              >
+                <Settings size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 设置…
+              </button>
             </div>,
             document.body,
           )
         : null}
+
+      {/* 内建浏览器设置（本机级）。弹窗自己 portal 到 body；打开期间上面那句
+          useBrowserOcclusionClaim 会把原生视图挪开，否则整屏遮罩会被网页吃掉。 */}
+      {settingsOpen ? <CobrowserSettingsModal onClose={() => setSettingsOpen(false)} /> : null}
 
       {/* 操作日志（协同可视化）：最近若干条 agent 操作 */}
       {activityLog.length > 0 ? (

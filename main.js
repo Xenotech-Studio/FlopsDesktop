@@ -184,6 +184,36 @@ async function runQuitAndInstallUpdate() {
   }
 }
 
+/**
+ * 重启应用（退出后自动起一个新实例）。
+ *
+ * 目前唯一的调用方是内建浏览器设置里的「安全上下文白名单」：那个白名单经
+ * --unsafely-treat-insecure-origin-as-secure 在 ready 之前 append，而 Chromium 把它解析进
+ * SecureOriginAllowlist 单例时**只解析一次就缓存**（ParseCmdlineIfNeeded 有 has_cmdline_been_parsed_
+ * 守卫），首次解析发生在第一个渲染子进程启动时（= 主窗口创建那一刻）。所以运行时再 appendSwitch
+ * 改不动它，销毁重建 WebContentsView 也没用（新 renderer 拿到的是缓存里的旧表）——**只能整个进程重启**。
+ *
+ * ① `isForceQuitRequested = true` 是关键，不是可选项：before-quit 在它为假时会 preventDefault
+ *    并把窗口藏到后台（见文件末尾那个 handler）。不设它的表现是「点了重启，窗口没了，应用没重启」。
+ * ② 先停 Core 再退，理由同 runQuitAndInstallUpdate：减轻子进程残留。
+ * ③ 用 app.quit() 而不是官方示例里的 app.exit(0)：exit 会跳过 before-quit / will-quit，
+ *    destroyTray、stopRuntimeStatusMonitor、桌宠窗口销毁、browserView.destroyAll 就都不跑了。
+ *    既然已有 force-quit 机制，走 quit 更干净，也与上面更新安装那条路一致。
+ *
+ * 单实例锁的边角：本应用启动时 requestSingleInstanceLock({role:"ui"})，拿不到锁的实例会立刻退出。
+ * app.relaunch() 的语义是「当前实例**退出后**再启动新实例」，锁随进程结束释放，正常不会撞车。
+ * 万一实测发现重启后没起来，退路有二：改用 app.exit(0)（更快释放，但没有清理），
+ * 或 app.relaunch({ args: process.argv.slice(1).concat(["--relaunch"]) }) 配合新实例侧短延时重试拿锁。
+ */
+async function relaunchApp() {
+  isForceQuitRequested = true;
+  try {
+    await runtime.stopCoreServiceFromUi();
+  } catch (_e) {}
+  app.relaunch();
+  app.quit();
+}
+
 function resizeMainWindowForDockedDevTools(expanded) {
   const win = mainWindow;
   if (!win || win.isDestroyed()) return;
@@ -1199,6 +1229,7 @@ app.whenReady().then(async () => {
       },
       autoUpdater,
       runQuitAndInstallUpdate,
+      relaunchApp,
       updateBaseUrl: _updateBase,
       shell,
       reregisterGlobalQuickOpenShortcut,
@@ -1233,6 +1264,7 @@ app.whenReady().then(async () => {
     },
     autoUpdater,
     runQuitAndInstallUpdate,
+    relaunchApp,
     updateBaseUrl: _updateBase,
     shell,
     reregisterGlobalQuickOpenShortcut,

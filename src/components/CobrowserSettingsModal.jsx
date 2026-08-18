@@ -1,0 +1,225 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
+import { X } from "lucide-react";
+import { useEscClaim } from "../lib/escClaimRegistry.js";
+import { backdropDismiss } from "../utils/backdropDismiss.js";
+
+/** 校验一条「安全上下文白名单」origin，规则与主进程 main/settings.js 的同名函数一致。
+ *
+ *  这里这一份**只为即时反馈**（让用户当场看到哪一行写错了），主进程那份才是信任边界 ——
+ *  保存时会再归一化一次，渲染层传什么过去都不影响最终落盘的形状。 */
+function normalizeTrustedInsecureOrigin(value) {
+  const raw = String(value == null ? "" : value).trim();
+  if (!raw || raw.includes("*")) return "";
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    return "";
+  }
+  if (u.protocol !== "http:" || !u.hostname || u.username || u.password) return "";
+  return u.origin;
+}
+
+/**
+ * 内建浏览器设置弹窗（入口：cobrowser 地址栏右上角 ⋮ →「设置…」）。
+ *
+ * **为什么不放进全局设置页**：它是浏览器自己的设置，配置的时机永远是"我正在这个页面上遇到了
+ * 问题"，跑去全局设置页翻一遍再回来是绕远路。所以入口贴着浏览器本身。
+ *
+ * **但它配的是本机级的东西**（写进 settings.json，对所有对话、所有标签生效）—— 入口开在某个
+ * 对话的面板里，不说清楚会被当成"这个对话的设置"，故副标题显式点明。
+ *
+ * bridge 自取 window.flopsCore：与 CobrowserPane 同款（那边也是自取），不必让面板多透传一层。
+ */
+export default function CobrowserSettingsModal({ onClose = () => {} }) {
+  const coreApi = typeof window !== "undefined" ? window.flopsCore : null;
+  const supported = !!coreApi && typeof coreApi.getCobrowserTrustedInsecureOrigins === "function";
+
+  const [draft, setDraft] = useState("");
+  const [applied, setApplied] = useState([]);
+  const [saved, setSaved] = useState([]);
+  const [busy, setBusy] = useState(false);
+  const [relaunching, setRelaunching] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+
+  useEscClaim(true);
+
+  useEffect(() => {
+    if (!supported) return undefined;
+    let alive = true;
+    void (async () => {
+      try {
+        const res = await coreApi.getCobrowserTrustedInsecureOrigins();
+        if (!alive || !res) return;
+        const list = Array.isArray(res.origins) ? res.origins : [];
+        setSaved(list);
+        setDraft(list.join("\n"));
+        setApplied(Array.isArray(res.applied) ? res.applied : []);
+      } catch {
+        /* 读不到就保持空态，用户仍可写入 */
+      } finally {
+        if (alive) setLoaded(true);
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [coreApi, supported]);
+
+  // Esc 关闭。useEscClaim(true) 只是向注册表宣告"这一层吃 Esc"（好让下层别抢），
+  // 真正的关闭动作仍要自己监听 —— 与其它弹窗一致。
+  useEffect(() => {
+    const onKey = (ev) => {
+      if (ev.key !== "Escape" || ev.repeat) return;
+      ev.preventDefault();
+      onClose();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  /** 逐行解析草稿：合法的归一化留下，非法的原样留着报给用户（**不静默吞掉**，
+   *  否则用户以为自己加上了，实际上那一行被丢了 —— 这个开关写错不会报错，只会不生效）。 */
+  const parsed = useMemo(() => {
+    const ok = [];
+    const bad = [];
+    for (const line of String(draft || "").split(/[\r\n,]+/)) {
+      const t = line.trim();
+      if (!t) continue;
+      const origin = normalizeTrustedInsecureOrigin(t);
+      if (origin) {
+        if (!ok.includes(origin)) ok.push(origin);
+      } else if (!bad.includes(t)) {
+        bad.push(t);
+      }
+    }
+    return { ok, bad };
+  }, [draft]);
+
+  const sameList = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+  const dirty = !sameList(parsed.ok, saved);
+  const needsRestart = loaded && sameList(parsed.ok, saved) && !sameList(saved, applied);
+
+  const onSave = async () => {
+    if (!supported || busy) return;
+    setBusy(true);
+    try {
+      const res = await coreApi.setCobrowserTrustedInsecureOrigins({ origins: parsed.ok });
+      const list = Array.isArray(res?.origins) ? res.origins : parsed.ok;
+      setSaved(list);
+      setDraft(list.join("\n"));
+      if (Array.isArray(res?.applied)) setApplied(res.applied);
+    } catch {
+      /* 写失败：草稿保留，用户可重试 */
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** 立刻重启应用让白名单生效。
+   *
+   *  **先保存再重启**：按钮只在 needsRestart（草稿=已存盘、但≠本次启动生效的那份）时出现，
+   *  正常路径下没有未存的改动；但用户完全可能保存后又敲了一行再点重启，那一行不能被重启吞掉。
+   *  落盘本身是安全的 —— 主进程 writeWindowCloseSetting 用的是 fs.writeFileSync（同步），
+   *  IPC 一返回文件就已经在盘上，不需要额外 flush。 */
+  const onRelaunch = async () => {
+    if (!supported || busy || relaunching) return;
+    setRelaunching(true); // 防连点：app.relaunch() 调多次会在退出后起多个实例
+    try {
+      if (dirty) await onSave();
+      await coreApi.relaunchApp?.();
+    } catch {
+      setRelaunching(false); // 没退成（不支持/抛错）就把按钮放回去，别卡在"重启中…"
+    }
+  };
+
+  return createPortal(
+    <div className="cobrowser-settings-backdrop" {...backdropDismiss(onClose)}>
+      <div className="cobrowser-settings-card" role="dialog" aria-modal="true" aria-label="内建浏览器设置">
+        <div className="cobrowser-settings-head">
+          <div>
+            <h2 className="cobrowser-settings-title">内建浏览器设置</h2>
+            <p className="cobrowser-settings-subtitle">对本机所有对话生效</p>
+          </div>
+          <button type="button" className="cobrowser-settings-close" onClick={onClose} aria-label="关闭" title="关闭">
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="cobrowser-settings-body">
+          <section className="cobrowser-settings-section">
+            <h3 className="cobrowser-settings-section-title">安全上下文白名单</h3>
+            <p className="cobrowser-settings-desc">
+              浏览器只在<strong>安全上下文</strong>（https 或 localhost）里暴露 WebCodecs、摄像头/麦克风、地理位置、通知、Service
+              Worker 这些能力。访问 <code className="settings-code-inline">http://192.168.x.x:8080</code>{" "}
+              这类局域网地址时它们全部不可用，站点通常会自动降级（例如高画质离线渲染退回实时录屏）。把地址写在下面，内建浏览器就会把它当作安全来源。
+            </p>
+            {supported ? (
+              <>
+                <textarea
+                  className="cobrowser-settings-input"
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                  placeholder={"http://192.168.1.50:8080\nhttp://nas.local:9000"}
+                  rows={4}
+                  spellCheck={false}
+                  aria-label="视为安全上下文的 http 地址，每行一个"
+                />
+                <p className="cobrowser-settings-hint">
+                  每行一个，必须是完整地址：<code className="settings-code-inline">http://主机:端口</code>
+                  。端口要和实际站点一致（80 端口可省略）。不支持{" "}
+                  <code className="settings-code-inline">http://192.168.*</code> 这类通配 —— 这个开关只认精确地址，写通配等于没写。
+                </p>
+                {parsed.bad.length ? (
+                  <p className="cobrowser-settings-hint cobrowser-settings-bad">
+                    这几行无法识别，保存时会被丢弃：{parsed.bad.join("、")}
+                  </p>
+                ) : null}
+                <div className="cobrowser-settings-actions">
+                  <button
+                    type="button"
+                    className="cobrowser-settings-save"
+                    onClick={onSave}
+                    disabled={busy || relaunching || !dirty}
+                  >
+                    {busy ? "保存中…" : dirty ? "保存" : "已保存"}
+                  </button>
+                  {needsRestart ? (
+                    <>
+                      <span className="cobrowser-settings-restart">已保存，重启 Flops 后生效</span>
+                      <button
+                        type="button"
+                        className="cobrowser-settings-relaunch"
+                        onClick={onRelaunch}
+                        disabled={relaunching}
+                        title="关闭并重新打开 Flops，让白名单生效"
+                      >
+                        {relaunching ? "重启中…" : "立刻重启"}
+                      </button>
+                    </>
+                  ) : null}
+                </div>
+                {needsRestart ? (
+                  <p className="cobrowser-settings-hint cobrowser-settings-relaunch-note">
+                    会关闭并重新打开应用，进行中的任务会中断。
+                  </p>
+                ) : null}
+                <p className="cobrowser-settings-hint cobrowser-settings-warn">
+                  <strong>风险须知</strong>：列进来的地址会拿到上述全部能力，而局域网 http 是明文的 ——
+                  同一网络里任何人只要拿到那个 IP（ARP 欺骗、DHCP 重新分配等），就继承了这些权限，页面内容也可能被中途篡改。
+                  内建浏览器所有对话共用一份浏览数据，这类站点注册的 Service Worker 会长期留存。只加你自己的、清楚来路的地址；
+                  条件允许时优先给站点上 https，或用 <code className="settings-code-inline">http://localhost</code>（可 ssh -L
+                  转发到本机），那两种方式不需要放宽任何设置。
+                </p>
+              </>
+            ) : (
+              <p className="cobrowser-settings-hint">当前环境不支持修改该设置（需在 FlopsDesktop 应用内运行）。</p>
+            )}
+          </section>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
