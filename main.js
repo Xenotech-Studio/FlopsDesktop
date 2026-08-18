@@ -28,6 +28,39 @@ const { warmupMacosFilesystemPrivacyProbes } = require("./main/macosFilesystemPr
 app.commandLine.appendSwitch("ignore-gpu-blocklist");
 app.commandLine.appendSwitch("enable-gpu-rasterization");
 app.commandLine.appendSwitch("enable-oop-rasterization");
+
+// 内建浏览器的「安全上下文白名单」：把用户点名的 http origin 交给 Chromium 当作安全来源。
+//
+// 为什么需要：WebCodecs / getUserMedia / 地理位置 / 通知 / Service Worker 只在**安全上下文**
+// （https 或 localhost）暴露。而专业用户常常要访问 http://<局域网IP>:<port> 上自建的服务，
+// 那种 origin 天生不安全，站点只能降级（例如高画质离线重渲染退回实时录屏）。
+// 安全上下文是**按文档自身 origin** 判定的，不会因为宿主是 Electron 就沾光，所以除了这个
+// 开关没有别的口子：webPreferences 没有对应字段（webSecurity:false 关的是同源策略，
+// 不影响 isSecureContext），CDP 的 Security/Emulation 域也没有相应命令。
+//
+// 三条硬约束，都体现在这里的写法上：
+//   ① **必须在 app ready 之前 append**（Electron 命令行开关的既定要求）——所以放在模块顶层，
+//      与上面那三条 GPU flag 同处，早于任何 whenReady 逻辑；
+//   ② **一个开关、值里逗号分隔多个 origin**。重复 append 同名开关只有最后一次生效，
+//      所以必须 join 成一条，不能循环 append；
+//   ③ 它是**进程级**的，对本应用所有 webContents 生效（含 cobrowser 的 WebContentsView）。
+//      Electron 19+ 才真正把它传播到渲染子进程（electron/electron#33189），我们在 40.x。
+// 因此它也**没法热切**：改完设置必须重启，UI 据 markTrustedInsecureOriginsApplied 记下的
+// 这一份与当前存盘值比对，如实提示"重启后生效"。
+//
+// 读盘早于 ready 是安全的：app.getPath("userData") 在 ready 前即可用，且本应用不改 userData
+// 路径。整体 try 兜底——配置读不出来最多是白名单不生效，绝不能让应用起不来。
+try {
+  const trustedInsecureOrigins = settings.normalizeTrustedInsecureOrigins(
+    settings.readWindowCloseSetting().cobrowserTrustedInsecureOrigins,
+  );
+  if (trustedInsecureOrigins.length) {
+    app.commandLine.appendSwitch("unsafely-treat-insecure-origin-as-secure", trustedInsecureOrigins.join(","));
+  }
+  settings.markTrustedInsecureOriginsApplied(trustedInsecureOrigins);
+} catch (_e) {
+  settings.markTrustedInsecureOriginsApplied([]);
+}
 const floatBall = require("./main/floatBall");
 const quickOpenGlobal = require("./main/quickOpenGlobalShortcut");
 const { UI_LAYOUT_LOCAL_STORAGE_KEYS } = require("./main/uiLayoutCacheKeys");

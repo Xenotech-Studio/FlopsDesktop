@@ -148,6 +148,11 @@ contextBridge.exposeInMainWorld("flopsCore", {
   getAppearance: () => ipcRenderer.invoke("core:settings:getAppearance"),
   setAppearance: (payload) => ipcRenderer.invoke("core:settings:setAppearance", payload),
   getCobrowserZoom: () => ipcRenderer.invoke("core:settings:getCobrowserZoom"),
+  /** 内建浏览器「安全上下文白名单」（http origin 数组）。
+   *  返回 { origins（存盘的）, applied（本次启动生效的）, needsRestart }——这个开关是启动参数，改完要重启。 */
+  getCobrowserTrustedInsecureOrigins: () => ipcRenderer.invoke("core:settings:getCobrowserTrustedInsecureOrigins"),
+  setCobrowserTrustedInsecureOrigins: (payload) =>
+    ipcRenderer.invoke("core:settings:setCobrowserTrustedInsecureOrigins", payload),
   getShowModelPriceInDropdown: () => ipcRenderer.invoke("core:settings:getShowModelPriceInDropdown"),
   setShowModelPriceInDropdown: (payload) => ipcRenderer.invoke("core:settings:setShowModelPriceInDropdown", payload),
   getAppIcon: () => ipcRenderer.invoke("core:settings:getAppIcon"),

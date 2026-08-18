@@ -926,6 +926,78 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   border-radius: 4px;
 }
 
+/* 设置 → 内建浏览器·安全上下文白名单 */
+.settings-trusted-origins-input {
+  display: block;
+  width: 100%;
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--color-text-strong, #171717);
+  background: var(--color-bg-muted, #f3f4f6);
+  border: 1px solid transparent;
+  border-radius: 8px;
+  outline: none;
+  resize: vertical;
+}
+.settings-trusted-origins-input:focus {
+  background: var(--color-bg, #fff);
+  border-color: color-mix(in srgb, var(--color-border-strong, #d4d4d4), var(--color-text, #111111) 25%);
+}
+html[data-theme="dark"] .settings-trusted-origins-input {
+  background: color-mix(in srgb, var(--color-bg) 72%, var(--color-border));
+}
+html[data-theme="dark"] .settings-trusted-origins-input:focus {
+  border-color: color-mix(in srgb, var(--color-border, #3e3e3e), #ffffff 22%);
+}
+/* 写错的行：警示色，但不用红底大块——它只是"这几行会被丢掉"，不是错误弹窗 */
+.settings-trusted-origins-bad {
+  color: #b45309;
+}
+html[data-theme="dark"] .settings-trusted-origins-bad {
+  color: #fbbf24;
+}
+.settings-trusted-origins-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 4px 0 12px;
+}
+.settings-trusted-origins-save {
+  height: 28px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border-strong, #d4d4d4);
+  background: var(--color-bg-muted, #f3f4f6);
+  color: var(--color-text-body, #262626);
+  font-size: 12px;
+  cursor: pointer;
+}
+.settings-trusted-origins-save:hover:not(:disabled) {
+  background: var(--color-bg, #fff);
+}
+.settings-trusted-origins-save:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.settings-trusted-origins-restart {
+  font-size: 12px;
+  color: #b45309;
+}
+html[data-theme="dark"] .settings-trusted-origins-restart {
+  color: #fbbf24;
+}
+/* 风险须知：整段压成小字 + 左侧一条警示竖线，与上面的说明文案区分开 */
+.settings-trusted-origins-warn {
+  margin: 0;
+  padding-left: 10px;
+  border-left: 2px solid color-mix(in srgb, #b45309 45%, transparent);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
 /* 设置 → 本地技能 */
 .settings-skills-local-toolbar {
   margin: 0 0 12px 0;

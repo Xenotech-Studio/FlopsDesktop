@@ -139,6 +139,27 @@ function registerIpcHandlers(opts) {
     const s = settings.readWindowCloseSetting();
     return { zoom: settings.normalizeCobrowserZoom(s.cobrowserZoom) };
   });
+  // 内建浏览器「安全上下文白名单」：交给 Chromium 的 --unsafely-treat-insecure-origin-as-secure。
+  //
+  // 返回值里 origins 与 applied 是**两件事**，UI 靠比对它们决定要不要提示重启：
+  //   origins = 存盘的（改完立刻就变），applied = 本次进程启动时真正 append 进命令行的那一份。
+  // 这个开关是启动参数，没有热切的可能，所以必须让用户看得见这个差。
+  const readTrustedInsecureOrigins = () =>
+    settings.normalizeTrustedInsecureOrigins(settings.readWindowCloseSetting().cobrowserTrustedInsecureOrigins);
+  const sameOrigins = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+
+  ipcMain.handle("core:settings:getCobrowserTrustedInsecureOrigins", () => {
+    const origins = readTrustedInsecureOrigins();
+    const applied = settings.getAppliedTrustedInsecureOrigins();
+    return { origins, applied, needsRestart: !sameOrigins(origins, applied) };
+  });
+  ipcMain.handle("core:settings:setCobrowserTrustedInsecureOrigins", (_event, payload) => {
+    // 归一化在主进程再做一遍：渲染层那边的校验只为即时反馈，不能当作信任边界。
+    const origins = settings.normalizeTrustedInsecureOrigins(payload && payload.origins);
+    settings.writeWindowCloseSetting({ cobrowserTrustedInsecureOrigins: origins });
+    const applied = settings.getAppliedTrustedInsecureOrigins();
+    return { origins, applied, needsRestart: !sameOrigins(origins, applied) };
+  });
   ipcMain.handle("core:settings:getShowModelPriceInDropdown", () => {
     const s = settings.readWindowCloseSetting();
     return { showModelPriceInDropdown: s.showModelPriceInDropdown !== false };

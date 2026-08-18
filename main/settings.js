@@ -32,6 +32,62 @@ function normalizeCobrowserZoom(value) {
   return Math.round(clamped * 100) / 100;
 }
 
+// ── 内建浏览器：视为安全上下文的 http origin 白名单 ────────────────────────────
+// 交给 Chromium 的 --unsafely-treat-insecure-origin-as-secure（进程级启动开关）。
+// 用途：WebCodecs / getUserMedia / 地理位置 / 通知 / Service Worker 这些 API 只在
+// **安全上下文**（https 或 localhost）暴露，而专业用户常常要访问 http://<局域网IP>:<port>
+// 上自建的服务 —— 那种 origin 天生不安全，功能只能降级。把它显式列进白名单即可解开。
+//
+// 校验必须严格，因为**写错了不会报错、只会静默不生效**，用户会以为自己开了：
+//   · 必须能被 URL 解析出 http origin；https 直接拒（它本来就是安全上下文，进白名单无意义）；
+//   · 含 `*` 的通配一律拒 —— Chromium 这个开关只认精确 origin，`http://192.168.*` 是纯粹的错觉；
+//   · 路径/查询/用户名密码一律丢掉，只留 origin 本身；
+//   · **端口必须与实际站点一致**（origin 含端口）。80 端口按 URL 规范会被规范化掉，
+//     所以 `http://a.b:80` 与 `http://a.b` 归一到同一个值，两种写法都能用。
+function normalizeTrustedInsecureOrigin(value) {
+  const raw = String(value == null ? "" : value).trim();
+  if (!raw || raw.includes("*")) return "";
+  let u;
+  try {
+    u = new URL(raw);
+  } catch (_e) {
+    return "";
+  }
+  if (u.protocol !== "http:") return "";
+  if (!u.hostname) return "";
+  if (u.username || u.password) return "";
+  // URL.origin 天然只保留 scheme://host[:port]，并规范掉默认端口 —— 正是我们要的形状。
+  return u.origin;
+}
+
+/** 归一化整份白名单：数组或（逗号/空白分隔的）字符串都吃，静默丢掉非法项并去重。 */
+function normalizeTrustedInsecureOrigins(value) {
+  const list = Array.isArray(value)
+    ? value
+    : typeof value === "string"
+      ? value.split(/[\s,]+/)
+      : [];
+  const out = [];
+  for (const item of list) {
+    const origin = normalizeTrustedInsecureOrigin(item);
+    if (origin && !out.includes(origin)) out.push(origin);
+  }
+  return out;
+}
+
+/** 本次进程启动时**实际 append 进命令行**的那一份（main.js 在 ready 之前写入）。
+ *
+ *  之所以要单独记一份：这个开关是启动参数，改了设置**必须重启**才生效。存了什么和
+ *  正在生效的是什么可以不一致，UI 得能如实告诉用户「已保存，重启后生效」，
+ *  而不是让人以为点完保存就好了。 */
+let appliedTrustedInsecureOrigins = [];
+function markTrustedInsecureOriginsApplied(list) {
+  appliedTrustedInsecureOrigins = Array.isArray(list) ? list.slice() : [];
+}
+function getAppliedTrustedInsecureOrigins() {
+  return appliedTrustedInsecureOrigins.slice();
+}
+
 function normalizeFloatBallSizeByStyle(input) {
   if (!input || typeof input !== "object") return undefined;
   const out = {};
@@ -322,6 +378,7 @@ function readWindowCloseSetting() {
         appIcon: "tray-icon",
         appearance: "system",
         cobrowserZoom: COBROWSER_ZOOM_DEFAULT,
+        cobrowserTrustedInsecureOrigins: [],
         floatBallEnabled: false,
         floatBallSize: undefined,
         floatBallSizeByStyle: undefined,
@@ -337,6 +394,7 @@ function readWindowCloseSetting() {
       appIcon: typeof data.appIcon === "string" && data.appIcon.trim() ? data.appIcon.trim() : "tray-icon",
       appearance: normalizeAppearanceMode(data.appearance),
       cobrowserZoom: normalizeCobrowserZoom(data.cobrowserZoom),
+      cobrowserTrustedInsecureOrigins: normalizeTrustedInsecureOrigins(data.cobrowserTrustedInsecureOrigins),
       floatBallEnabled: data.floatBallEnabled === true,
       floatBallX: typeof data.floatBallX === "number" && Number.isFinite(data.floatBallX) ? data.floatBallX : undefined,
       floatBallY: typeof data.floatBallY === "number" && Number.isFinite(data.floatBallY) ? data.floatBallY : undefined,
@@ -355,6 +413,7 @@ function readWindowCloseSetting() {
       appIcon: "tray-icon",
       appearance: "system",
       cobrowserZoom: COBROWSER_ZOOM_DEFAULT,
+      cobrowserTrustedInsecureOrigins: [],
       floatBallEnabled: false,
       floatBallSize: undefined,
       floatBallSizeByStyle: undefined,
@@ -386,6 +445,10 @@ module.exports = {
   COBROWSER_ZOOM_MAX,
   COBROWSER_ZOOM_DEFAULT,
   normalizeCobrowserZoom,
+  normalizeTrustedInsecureOrigin,
+  normalizeTrustedInsecureOrigins,
+  markTrustedInsecureOriginsApplied,
+  getAppliedTrustedInsecureOrigins,
   getSettingsPath,
   getOpenConversationsPath,
   readOpenConversations,
