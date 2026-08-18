@@ -625,11 +625,17 @@ class TerminalManager:
         }
 
     def close_session(self, term_id: str) -> Dict[str, Any]:
-        """关掉一个**自己开的**终端（local_terminal_close 的执行端实现）。
+        """关掉一个终端会话（local_terminal_close 的执行端实现）。
 
-        刻意**不允许关用户自己开的终端**：那是他屏幕上正开着的 shell，里面可能跑着东西、
-        存着一整个会话的上下文，agent 没有理由替他关。用户开的终端由用户关 tab 时的
-        ``term_kill`` 负责。
+        **任何来源的会话都能关**，包括用户自己在 Cocoder 里开的那些 —— 与用户点 tab 上的 X
+        走的是同一个 ``_kill_session``，语义完全一致（SIGHUP → 3s 后 SIGKILL 兜底，attach 着的
+        客户端收到 ``term_exit``）。曾经这里挡着「只许关自己开的」，现已按产品要求放开：
+        agent 本来就能用 ``local_terminal_send`` 往用户的 shell 里敲任意键（包括 ``exit``），
+        挡住 close 并不构成实际保护，只是让"关掉它"这件事绕远路。
+
+        代价是它确实能关掉用户正用着的 shell（里面可能跑着东西、存着一整个会话的上下文），
+        所以工具描述里要求先 ``local_terminal_list``/``local_terminal_read`` 看清是谁的、在干什么。
+        返回里带 ``origin``，让调用方知道自己刚关的是不是用户的。
 
         幂等：已经退出/不存在的 term_id 返回 ok:true（重试不该炸）。
         """
@@ -645,18 +651,9 @@ class TerminalManager:
                 "already_closed": True,
                 "message": "terminal session is already gone (exited, killed or never existed)",
             }
-        if sess.origin != "agent":
-            return {
-                "ok": False,
-                "term_id": tid,
-                "alive": True,
-                "error": (
-                    "this terminal was opened by the user — local_terminal_close only closes "
-                    "terminals you opened yourself with local_terminal_open"
-                ),
-            }
+        origin = sess.origin
         self._kill_session(sess)
-        return {"ok": True, "term_id": tid, "alive": False, "closed": True}
+        return {"ok": True, "term_id": tid, "alive": False, "closed": True, "origin": origin}
 
     # ---- 工具入口：agent 往用户的交互终端写输入（local_terminal_send 的执行端实现）----
 
@@ -974,8 +971,9 @@ class TerminalManager:
                     "term_id": s.term_id,
                     "alive": True,
                     "attached": bool(s.attached),
-                    # 谁开的：user=用户在 Cocoder 里开的，agent=你自己用 local_terminal_open 开的
-                    #（只有后者能被 local_terminal_close 关掉）。
+                    # 谁开的：user=用户在 Cocoder 里开的，agent=你自己用 local_terminal_open 开的。
+                    # 两者都能被 local_terminal_close 关掉，但关 user 的等于关掉用户屏幕上那个
+                    # shell —— 这一位就是让调用方在动手前分得清。
                     "origin": s.origin,
                     "cwd": s.cwd,
                     "cols": s.cols,

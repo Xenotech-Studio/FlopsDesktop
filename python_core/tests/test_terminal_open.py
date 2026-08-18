@@ -152,15 +152,20 @@ class TestCloseSession(_FdCleanupMixin):
         r = self.mgr.close_session(tid)
         self.assertTrue(r["ok"], r)
         self.assertTrue(r["closed"])
+        self.assertEqual(r["origin"], "agent")
         self.assertEqual([s.term_id for s in self.killed], [tid])
 
-    def test_refuses_to_close_a_user_terminal(self):
-        """agent 不得替用户关掉他正开着的 shell（里面可能跑着东西）。"""
+    def test_can_close_a_user_terminal(self):
+        """按产品要求放开：用户自己开的终端也能关（agent 本来就能往里敲 exit，挡 close 不构成保护）。
+
+        返回里带 origin，让调用方知道自己刚关的是用户的还是自己的。
+        """
         self.mgr._handle_open("useraaaa1234", {"cwd": "/tmp"})
         r = self.mgr.close_session("useraaaa1234")
-        self.assertFalse(r["ok"])
-        self.assertIn("opened by the user", r["error"])
-        self.assertEqual(self.killed, [])
+        self.assertTrue(r["ok"], r)
+        self.assertTrue(r["closed"])
+        self.assertEqual(r["origin"], "user")
+        self.assertEqual([s.term_id for s in self.killed], ["useraaaa1234"])
 
     def test_close_is_idempotent(self):
         r = self.mgr.close_session("nosuchterm123")
