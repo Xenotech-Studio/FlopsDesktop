@@ -12,6 +12,7 @@ import { cocoderListDir, cocoderProbeStat, pathBasename } from "../lib/cocoderFs
 import { gitTabKeyFor } from "../lib/cocoderGitTab.js";
 import { buildShellSessionRef } from "../lib/cocoderTerminalRefs.js";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
+import ConfirmDialog from "./ConfirmDialog.jsx";
 import { CocoderFileIcon } from "../lib/cocoderFileIcon.js";
 import "../cocoder-desktop.css";
 
@@ -165,8 +166,17 @@ export default function CocoderPane({
   onCloseTerminal = () => {},
   // 双击列表项名称改名（宿主更新名字表并随 term key 持久化）。
   onRenameTerminal = () => {},
+  // 「已结束」的 tab 被点击并确认后：原位换一个新 termId 重开。
+  onRestartTerminal = () => {},
+  // 某终端的会话已经没了（进程退出 / attach_only 撞空）→ 宿主把 tab 标成「已结束」。
+  onTerminalSessionGone = () => {},
+  // 某终端的会话已建立 → 宿主收回它的创建通行证（跨挂载只许创建一次）。
+  onTerminalEstablished = () => {},
   // termId → 初始 cwd（宿主维护的瞬态 map，仅新建终端首连时带给执行端 spawn）。
   terminalCwds = {},
+  // 本次会话里亲手新建过的 termId 集合：只有它们允许执行端 create，其余一律 attach_only
+  //（从布局恢复出来的 tab 若照旧 create，会得到一个同 id 的空壳 shell —— 历史没了、cwd 回默认）。
+  terminalCreatableIds = null,
   // 目录展开状态（受控恢复 + 变化回传持久化）：透传给内嵌 CocoderFileTree。
   expandedKeys = null,
   onExpandedChange = null,
@@ -242,6 +252,8 @@ export default function CocoderPane({
   // 单独一套 state（不复用 tabCtxMenu）：文件 tab 的菜单项（关闭其他/在文件树中定位…）对终端
   // 一条都不适用，两者只是碰巧都叫「右键菜单」。位置跟随指针（列表项窄，贴项对齐反而更挤）。
   const [termCtxMenu, setTermCtxMenu] = useState(null); // { term, x, y }
+  /** 点了「已结束」的终端 tab → 问是否原位新开一个。{ key, name, ... } | null */
+  const [restartAsk, setRestartAsk] = useState(null);
   const termCtxMenuRef = useRef(null);
   useEscClaim(!!termCtxMenu);
   useEffect(() => {
@@ -1108,6 +1120,9 @@ export default function CocoderPane({
                 termName={t.name}
                 onInsertRef={onInsertRef}
                 offline={isOffline(t.deviceId)}
+                attachOnly={!terminalCreatableIds?.has?.(t.termId)}
+                onSessionGone={() => onTerminalSessionGone(t.key)}
+                onSessionEstablished={() => onTerminalEstablished(t.termId)}
               />
             ))}
           </div>
@@ -1121,7 +1136,7 @@ export default function CocoderPane({
                 {terminals.map((t) => (
                   <div
                     key={t.key}
-                    className={`cocoder-term-item${t.key === activeTermKey ? " cocoder-term-item--active" : ""}${isOffline(t.deviceId) ? " cocoder-term-item--offline" : ""}`}
+                    className={`cocoder-term-item${t.key === activeTermKey ? " cocoder-term-item--active" : ""}${isOffline(t.deviceId) ? " cocoder-term-item--offline" : ""}${t.exited ? " cocoder-term-item--exited" : ""}`}
                     role="none"
                     onContextMenu={
                       onInsertRef
@@ -1163,12 +1178,17 @@ export default function CocoderPane({
                         className="cocoder-term-item__main"
                         role="tab"
                         aria-selected={t.key === activeTermKey}
-                        onClick={() => onSelectTerminal(t.key)}
+                        onClick={() => (t.exited ? setRestartAsk(t) : onSelectTerminal(t.key))}
                         onDoubleClick={() => startTermRename(t.key, t.name)}
-                        title={`${t.name} @ ${deviceLabels[t.deviceId] || t.deviceId}（双击重命名）`}
+                        title={
+                          t.exited
+                            ? `${t.name} @ ${deviceLabels[t.deviceId] || t.deviceId}（会话已结束，点击可新开一个）`
+                            : `${t.name} @ ${deviceLabels[t.deviceId] || t.deviceId}（双击重命名）`
+                        }
                       >
                         <SquareTerminal size={13} aria-hidden />
                         <span className="cocoder-term-item__label">{t.name}</span>
+                        {t.exited ? <span className="cocoder-term-item__exited">已结束</span> : null}
                         <span className="cocoder-term-item__device">{deviceLabels[t.deviceId] || t.deviceId}</span>
                       </button>
                     )}
@@ -1274,6 +1294,21 @@ export default function CocoderPane({
             document.body,
           )
         : null}
+      {/* 点了一个「已结束」的 tab：以前这里是执行端静默给你造一个同 id 的空壳 shell，
+          现在改成明确问一句 —— 用户知道自己是在新开，而不是以为终端自己抽风把历史弄丢了。 */}
+      <ConfirmDialog
+        isOpen={!!restartAsk}
+        title="终端已结束"
+        message={`「${restartAsk?.name || ""}」的会话已经结束（进程退出或被回收），历史输出无法恢复。要在原位新开一个终端吗？新终端从执行端默认工作目录启动。`}
+        confirmText="新开一个"
+        cancelText="取消"
+        onConfirm={() => {
+          const t = restartAsk;
+          setRestartAsk(null);
+          if (t) onRestartTerminal(t.key);
+        }}
+        onCancel={() => setRestartAsk(null)}
+      />
     </>
   );
 }

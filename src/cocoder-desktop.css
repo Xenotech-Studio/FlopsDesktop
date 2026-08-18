@@ -2370,6 +2370,27 @@ html[data-theme="dark"] .cocoder-tree-root-action.cocoder-tree-root-action--offl
   filter: grayscale(0.6);
 }
 
+/* 会话已结束（进程退出 / attach_only 撞空）：名字压暗划掉 + 尾部「已结束」小标。
+   与离线态刻意不同 —— 离线是"等它回来"，已结束是"回不来了，点一下才新开"。 */
+.cocoder-term-item--exited .cocoder-term-item__label {
+  opacity: 0.45;
+  text-decoration: line-through;
+}
+.cocoder-term-item--exited .cocoder-term-item__device {
+  opacity: 0.4;
+}
+.cocoder-term-item__exited {
+  flex: none;
+  margin-left: 4px;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 9px;
+  line-height: 14px;
+  white-space: nowrap;
+  color: var(--color-text-subtle, #8a8a8a);
+  background: var(--color-surface-hover, rgba(127, 127, 127, 0.14));
+}
+
 /* ── 文件查看器离线态 ── */
 /* 离线全屏遮罩：居中，完全盖住编辑器窗口（与终端离线遮罩「关门」感一致） */
 .cocoder-view--offline .cocoder-view-body { opacity: 0; pointer-events: none; }

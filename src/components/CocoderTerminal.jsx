@@ -85,6 +85,18 @@ export default function CocoderTerminal({
   // 执行端离线：仅视觉降级（画面置灰 + 顶角「重连中」提示）。底层 WS 退避重连不停，
   // 执行端回来即自动 reattach 重放 scrollback，无需卸载/重建终端。
   offline = false,
+  /** 只许接回旧会话、不许新建。**从布局里恢复出来的 tab 一律传 true**：那个 term_id 只是一条
+   *  UI 记录，执行端的 session 可能早没了（被关掉 / shell 自己 exit / TTL 回收），而执行端的
+   *  term_open 是 create-or-attach —— 不拦的话用户会拿到一个同 id 的**空壳 shell**：画面干净、
+   *  历史没了、cwd 退回默认目录，看起来像"终端还在但莫名变了个样"。只有本次会话里刚点「+」
+   *  新建的那个终端传 false（它本来就该被创建），且创建成功后组件自己收回这张通行证。 */
+  attachOnly = false,
+  /** 会话已经没了（进程退出，或 attach_only 撞空）→ 通知宿主把 tab 标成「已结束」。 */
+  onSessionGone = null,
+  /** 会话已建立（首次 term_ready）→ 通知宿主收回这个 termId 的创建通行证。
+   *  组件内的 allowCreateRef 只管住本次挂载；**跨挂载**得靠宿主把 id 从集合里摘掉，
+   *  否则切走左栏再切回来（重挂载）时它又拿到通行证，静默复活的老毛病会在这个子集上复发。 */
+  onSessionEstablished = null,
 }) {
   const hostRef = useRef(null);
   const stRef = useRef(null); // 可变运行态：{ term, fit, ws, disposed, exited, retryMs, timer }
@@ -104,6 +116,14 @@ export default function CocoderTerminal({
   termNameRef.current = termName;
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
+  const onSessionGoneRef = useRef(onSessionGone);
+  onSessionGoneRef.current = onSessionGone;
+  const onSessionEstablishedRef = useRef(onSessionEstablished);
+  onSessionEstablishedRef.current = onSessionEstablished;
+  /** 「还允许创建吗」。初值取 !attachOnly；**首次 term_ready 之后收回**——会话既已存在，
+   *  后续的断线重连就该是纯 attach。否则网络抖一下、期间 shell 恰好退了，重连又会静默造一个
+   *  空壳，等于把这次修的 bug 在重连路径上原样留一份。 */
+  const allowCreateRef = useRef(!attachOnly);
 
   /** 选中文本后的浮动小菜单锚点：{ x, y } | null。取松手时的指针坐标。 */
   const [selMenu, setSelMenu] = useState(null);
@@ -206,6 +226,8 @@ export default function CocoderTerminal({
       params.set("rows", String(term.rows));
       // 初始 cwd：仅首次 spawn 生效（执行端 reattach 已有 PTY 时忽略），server 原样塞进 term_open
       if (cwd) params.set("cwd", cwd);
+      // 没有创建通行证 → 只 attach。老执行端不认这个参数，行为与改动前一致（照旧 create）。
+      if (!allowCreateRef.current) params.set("attach_only", "1");
       let ws;
       try {
         ws = new WebSocket(`${base}/api/ws/terminal?${params.toString()}`);
@@ -225,6 +247,9 @@ export default function CocoderTerminal({
           if (msg.data_b64) term.write(bytesFromB64(msg.data_b64));
         } else if (msg.type === "term_ready") {
           st.retryMs = 1500;
+          // 会话已就位：收回创建通行证，之后的重连一律纯 attach（见 allowCreateRef 注释）。
+          allowCreateRef.current = false;
+          onSessionEstablishedRef.current?.();
           if (msg.replay) term.reset(); // reattach：清屏后由紧随其后的 scrollback 重放重建画面
           // 建连期间窗口可能变过尺寸，ready 后同步一次真实 cols/rows
           sendJson({ type: "term_resize", cols: term.cols, rows: term.rows });
@@ -232,6 +257,14 @@ export default function CocoderTerminal({
           st.exited = true;
           const code = msg.exit_code;
           term.write(`\r\n\x1b[90m[进程已退出${code === null || code === undefined ? "" : `，exit code ${code}`}]\x1b[0m\r\n`);
+          onSessionGoneRef.current?.();
+        } else if (msg.type === "term_error" && msg.code === "session_gone") {
+          // attach_only 撞空：这个 tab 指向的会话已经不在了。标 exited 阻断重连（别再去撞），
+          // 并告诉宿主把 tab 标成「已结束」—— 用户点它时由宿主问"要不要新开一个"，
+          // 而不是像以前那样静默复活出一个空壳 shell。
+          st.exited = true;
+          term.write(`\r\n\x1b[90m[终端会话已结束（进程已退出或被回收）]\x1b[0m\r\n`);
+          onSessionGoneRef.current?.();
         } else if (msg.type === "term_error") {
           // 执行端离线时，中继每次重连都回一条 term_error（executor 未连接）。此时顶角已有
           // 「执行端离线 · 重连中…」提示，再往 scrollback 写红字纯属刷屏——直接吞掉。

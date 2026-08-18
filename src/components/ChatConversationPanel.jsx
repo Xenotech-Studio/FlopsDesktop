@@ -1858,9 +1858,11 @@ function ChatConversationPanel({
           deviceId: t?.deviceId || "",
           termId: t?.termId || "",
           name: cocoderTermNames[k] || (i > 0 ? `终端 ${i + 1}` : "终端"),
+          // 会话已经没了（进程退出 / attach_only 撞空）：tab 置灰，点它问是否新开一个。
+          exited: cocoderExitedTermKeys.includes(k),
         };
       }),
-    [cocoderTermKeys, cocoderTermNames],
+    [cocoderTermKeys, cocoderTermNames, cocoderExitedTermKeys],
   );
   const cocoderDeviceLabels = useMemo(() => {
     const m = {};
@@ -3556,6 +3558,25 @@ function ChatConversationPanel({
   /** 新开终端的初始 cwd（termId → 绝对路径）。仅新建时用一次：执行端 spawn PTY 后 cwd 归 shell 管，
    *  reattach 不需要；刻意不持久化，重启后空 map 走 reattach/默认目录即可。 */
   const cocoderTermCwdRef = useRef({});
+  /** 本次会话里**亲手新建**过的 termId 集合 —— 只有它们才允许执行端 create（其余一律 attach_only）。
+   *  从布局恢复出来的 tab 不在这里面：它们的 session 可能早没了，照旧 create 会给用户一个同 id 的
+   *  空壳 shell（历史没了、cwd 回默认）。与 cwd map 同款：瞬态、不持久化。 */
+  const cocoderTermCreatableRef = useRef(new Set());
+  /** 已确认「会话没了」的终端 key（进程退出 / attach_only 撞空）。tab 置灰，点击问是否新开。
+   *  刻意**不持久化**：服务端 cocoder 桶是字段白名单重建，加字段会被静默丢弃；而且重启后
+   *  attach_only 会在首次连接时把该标的重新标上，自愈，不需要存。 */
+  const [cocoderExitedTermKeys, setCocoderExitedTermKeys] = useState([]);
+  /** 会话已建立 → 收回这个 termId 的创建通行证。跨挂载只许创建一次：不然切走左栏再切回来
+   *  （重挂载）时它又拿到通行证，PTY 若在这期间死了就会静默复活出一个空壳，老毛病复发。 */
+  const forgetCocoderTerminalCreatable = useCallback((termId) => {
+    const t = String(termId || "").trim();
+    if (t) cocoderTermCreatableRef.current.delete(t);
+  }, []);
+  const markCocoderTerminalExited = useCallback((key) => {
+    const k = String(key || "").trim();
+    if (!k) return;
+    setCocoderExitedTermKeys((prev) => (prev.includes(k) ? prev : [...prev, k]));
+  }, []);
   /** 新开一个交互式终端（真终端：执行端 PTY，经云端 WS 中继），落到底部终端面板。
    *  (deviceId, cwd)：树菜单「在此路径打开终端」按根传入；deviceId 缺省时（面板「+」按钮）
    *  依次回退：当前激活终端的设备 → 当前激活文件 tab 的设备 → 第一个 root 的设备。 */
@@ -3580,6 +3601,8 @@ function ChatConversationPanel({
     const termId = newTerminalId();
     const initialCwd = String(cwd || "").trim();
     if (initialCwd) cocoderTermCwdRef.current[termId] = initialCwd;
+    // 亲手新建的才发创建通行证（其余 tab 一律 attach_only，见 cocoderTermCreatableRef 注释）
+    cocoderTermCreatableRef.current.add(termId);
     const key = terminalKeyFor(dev, termId);
     // 自动命名「终端 N」：N = 现存终端有效名（含旧无名 tab 的位置兜底名）里最大编号 + 1。
     // 不用纯 ref 计数：刷新后 ref 归零会撞名；从现存名推导天然接续且跳过用户自定义名。
@@ -3718,6 +3741,46 @@ function ChatConversationPanel({
         const na = list[idx] || list[idx - 1] || list[0] || null;
         cocoderActiveTermKeyRef.current = na;
         setCocoderActiveTermKey(na);
+      }
+      persistCocoderLayout(
+        cocoderOpenProjectIdsRef.current,
+        cocoderActiveProjectIdRef.current,
+        cocoderOpenFileKeysRef.current,
+        cocoderActiveFileKeyRef.current,
+      );
+    },
+    [persistCocoderLayout],
+  );
+
+  /** 「这个终端已结束，新开一个」：**原位**换一个新 termId，保留位置、名字与设备。
+   *
+   *  为什么不是"重连一下"：会话已经没了，能做的只有起一个新 shell。以前这件事由执行端的
+   *  create-or-attach 在重挂载时**静默**完成（同 id 换了个进程，历史没了、cwd 回默认，看着像
+   *  终端自己抽风）；现在 attach_only 把那条路堵死，改成用户点一下、明确知道自己在新开。
+   *  cwd 无法恢复（初始 cwd 只在瞬态 map 里，且 shell 后来 cd 去哪儿执行端也不跟踪），
+   *  新终端落在执行端默认工作目录 —— 这点在确认框文案里讲明。 */
+  const restartCocoderTerminal = useCallback(
+    (key) => {
+      const k = String(key || "").trim();
+      const parsed = parseTerminalKey(k);
+      const prev = cocoderTermKeysRef.current;
+      const idx = prev.indexOf(k);
+      if (!parsed?.deviceId || idx < 0) return;
+      const nextKey = terminalKeyFor(parsed.deviceId, newTerminalId());
+      cocoderTermCreatableRef.current.add(parseTerminalKey(nextKey).termId);
+      const list = prev.map((x) => (x === k ? nextKey : x));
+      // 名字跟着搬过去（用户可能已经改过名），旧 key 的名字条目一并清掉
+      const { [k]: oldName, ...restNames } = cocoderTermNamesRef.current;
+      const nextNames = { ...restNames };
+      if (oldName) nextNames[nextKey] = oldName;
+      cocoderTermKeysRef.current = list;
+      setCocoderTermKeys(list);
+      cocoderTermNamesRef.current = nextNames;
+      setCocoderTermNames(nextNames);
+      setCocoderExitedTermKeys((s) => s.filter((x) => x !== k));
+      if (cocoderActiveTermKeyRef.current === k || !cocoderActiveTermKeyRef.current) {
+        cocoderActiveTermKeyRef.current = nextKey;
+        setCocoderActiveTermKey(nextKey);
       }
       persistCocoderLayout(
         cocoderOpenProjectIdsRef.current,
@@ -7429,7 +7492,11 @@ function ChatConversationPanel({
             onSelectTerminal={selectCocoderTerminal}
             onCloseTerminal={closeCocoderTerminal}
             onRenameTerminal={renameCocoderTerminal}
+            onRestartTerminal={restartCocoderTerminal}
+            onTerminalSessionGone={markCocoderTerminalExited}
+            onTerminalEstablished={forgetCocoderTerminalCreatable}
             terminalCwds={cocoderTermCwdRef.current}
+            terminalCreatableIds={cocoderTermCreatableRef.current}
             expandedKeys={cocoderExpandedKeys}
             onExpandedChange={handleCocoderExpandedChange}
             paneActive={isActive}
