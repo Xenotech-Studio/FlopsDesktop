@@ -1680,6 +1680,26 @@ function ChatConversationPanel({
   /** 终端显示名：裸 term key → 名字（创建时自动编号「终端 N」，列表里双击可改）。持久化时编码进
    *  落库 key（term:...||name，服务端桶白名单不认新字段，借 open_files 字符串通道），hydrate 拆回。 */
   const [cocoderTermNames, setCocoderTermNames] = useState({});
+  /** 已确认「会话没了」的终端 key（进程退出 / attach_only 撞空）。tab 置灰，点击问是否新开。
+   *  刻意**不持久化**：服务端 cocoder 桶是字段白名单重建，加字段会被静默丢弃；而且重启后
+   *  attach_only 会在首次连接时把该标的重新标上，自愈，不需要存。
+   *  **声明必须留在 cocoderTerminals memo（下方）之前** —— 那个 memo 在渲染期同步读它。 */
+  const [cocoderExitedTermKeys, setCocoderExitedTermKeys] = useState([]);
+  /** 本次会话里**亲手新建**过的 termId 集合 —— 只有它们才允许执行端 create（其余一律 attach_only）。
+   *  从布局恢复出来的 tab 不在这里面：它们的 session 可能早没了，照旧 create 会给用户一个同 id 的
+   *  空壳 shell（历史没了、cwd 回默认）。与 cwd map 同款：瞬态、不持久化。 */
+  const cocoderTermCreatableRef = useRef(new Set());
+  /** 会话已建立 → 收回这个 termId 的创建通行证。跨挂载只许创建一次：不然切走左栏再切回来
+   *  （重挂载）时它又拿到通行证，PTY 若在这期间死了就会静默复活出一个空壳，老毛病复发。 */
+  const forgetCocoderTerminalCreatable = useCallback((termId) => {
+    const t = String(termId || "").trim();
+    if (t) cocoderTermCreatableRef.current.delete(t);
+  }, []);
+  const markCocoderTerminalExited = useCallback((key) => {
+    const k = String(key || "").trim();
+    if (!k) return;
+    setCocoderExitedTermKeys((prev) => (prev.includes(k) ? prev : [...prev, k]));
+  }, []);
   /** 预览 tab（VS Code 风格）：树中单击以临时方式打开的 tab 的 key（null=无），标签斜体。同一时刻至多一个，
    *  再单击别的文件原位替换；双击 tab 标题 / 编辑内容 / 双击树节点（不带 preview 再开）→ 转常驻（置 null）。 */
   const [cocoderPreviewFileKey, setCocoderPreviewFileKey] = useState(null);
@@ -3558,25 +3578,6 @@ function ChatConversationPanel({
   /** 新开终端的初始 cwd（termId → 绝对路径）。仅新建时用一次：执行端 spawn PTY 后 cwd 归 shell 管，
    *  reattach 不需要；刻意不持久化，重启后空 map 走 reattach/默认目录即可。 */
   const cocoderTermCwdRef = useRef({});
-  /** 本次会话里**亲手新建**过的 termId 集合 —— 只有它们才允许执行端 create（其余一律 attach_only）。
-   *  从布局恢复出来的 tab 不在这里面：它们的 session 可能早没了，照旧 create 会给用户一个同 id 的
-   *  空壳 shell（历史没了、cwd 回默认）。与 cwd map 同款：瞬态、不持久化。 */
-  const cocoderTermCreatableRef = useRef(new Set());
-  /** 已确认「会话没了」的终端 key（进程退出 / attach_only 撞空）。tab 置灰，点击问是否新开。
-   *  刻意**不持久化**：服务端 cocoder 桶是字段白名单重建，加字段会被静默丢弃；而且重启后
-   *  attach_only 会在首次连接时把该标的重新标上，自愈，不需要存。 */
-  const [cocoderExitedTermKeys, setCocoderExitedTermKeys] = useState([]);
-  /** 会话已建立 → 收回这个 termId 的创建通行证。跨挂载只许创建一次：不然切走左栏再切回来
-   *  （重挂载）时它又拿到通行证，PTY 若在这期间死了就会静默复活出一个空壳，老毛病复发。 */
-  const forgetCocoderTerminalCreatable = useCallback((termId) => {
-    const t = String(termId || "").trim();
-    if (t) cocoderTermCreatableRef.current.delete(t);
-  }, []);
-  const markCocoderTerminalExited = useCallback((key) => {
-    const k = String(key || "").trim();
-    if (!k) return;
-    setCocoderExitedTermKeys((prev) => (prev.includes(k) ? prev : [...prev, k]));
-  }, []);
   /** 新开一个交互式终端（真终端：执行端 PTY，经云端 WS 中继），落到底部终端面板。
    *  (deviceId, cwd)：树菜单「在此路径打开终端」按根传入；deviceId 缺省时（面板「+」按钮）
    *  依次回退：当前激活终端的设备 → 当前激活文件 tab 的设备 → 第一个 root 的设备。 */
