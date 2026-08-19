@@ -2458,6 +2458,13 @@ html[data-theme="dark"] .cocoder-terminal-offline {
   align-items: center;
   justify-content: center;
   overflow: auto;
+  /* 不预留滚动条槽位（基类是 scrollbar-gutter: stable）。那 12px 是给文本/代码态防
+     「出现滚动条时整片内容横跳」用的，媒体态没有这个问题：图片 object-fit:contain、
+     视频/PDF 都是适应容器，永远不溢出，预留的槽位只会把居中的画面顶偏一截。
+     仍保留 overflow:auto 而非 hidden —— 面板被拖到极矮时二进制信息卡可能超高，
+     auto 还能滚到，hidden 会直接裁掉且无从补救。
+     同特异性(0,1,0)靠后于基类规则取胜；基类在本文件上方的 .cocoder-view-body。 */
+  scrollbar-gutter: auto;
 }
 
 /* 预览 + 信息面板的纵向容器：面板展开时压缩 stage 的高度（面板紧贴预览下方），
