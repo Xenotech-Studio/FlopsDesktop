@@ -3,9 +3,8 @@
     "version": "0.3.2",
     "date": "developing",
     "changes": [
-      "Agent 交互式终端：可打开/写入/关闭终端、Ctrl+C 打断，支持无界面 CLI 场景",
-      "终端「已结束」标记与 attach_only：关闭后不再静默复活空壳",
-      "浏览器协同完善：网页弹窗（alert/确认框）接管为客户端居中弹窗",
+      "Cocoder模式agent可自由操控交互式终端",
+      "Cobrowser浏览器协同功能完善和稳定性提升",
       "修复后台任务完成提醒在对话中重复显示",
       "Cowriter 块级拖拽优化，不再卡顿",
       "Cowriter 修复bug：新建文档后首次点击第一行不再崩溃"
