@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { FileText, Loader2, RefreshCw, AlertTriangle, ChevronRight, ChevronUp, ChevronDown, Monitor, Circle, Check, X, WrapText, AlignLeft, Palette, Shield, ShieldCheck, CaseSensitive, Regex, Replace, ReplaceAll, WifiOff, ZoomIn, ZoomOut, Maximize2, Eye, Code2, FileQuestion, ArrowUpCircle, Play } from "lucide-react";
+import { FileText, Loader2, RefreshCw, AlertTriangle, ChevronRight, ChevronUp, ChevronDown, Monitor, Circle, Check, X, WrapText, AlignLeft, Palette, Shield, ShieldCheck, CaseSensitive, Regex, Replace, ReplaceAll, WifiOff, Maximize2, Eye, Code2, FileQuestion, ArrowUpCircle, Play } from "lucide-react";
 import { EditorState, Compartment, StateField, StateEffect } from "@codemirror/state";
 import {
   EditorView,
@@ -45,6 +45,10 @@ import {
   pathBasename,
 } from "../lib/cocoderFs.js";
 import { cocoderFileKind, isInlineMediaKind, formatBytes } from "../lib/cocoderFileKind.js";
+// 全屏图片预览复用全局那一套（文档内嵌图片 / 论文视图 / 附件预览弹窗同款）：滚轮与双指缩放、
+// 拖拽平移、双击 2.5×、Esc 关闭（自带 __flopsEscClaim 认领）。只 import 不改，子模块零改动。
+import PaperImagePreview from "../flowdoc-editor-core/PaperImagePreview.jsx";
+import { detectPreviewTopOffset } from "../flowdoc-editor-core/previewTopOffset.js";
 import { pickCocoderTheme } from "../lib/cocoderThemes.js";
 import { UsageHoverTooltip } from "../flops-chat-ui";
 
@@ -371,8 +375,9 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
   const [media, setMedia] = useState({ status: "idle" }); // idle|loading|ok|error|upgrade
   const mediaReqRef = useRef(0);
   const [manualLoad, setManualLoad] = useState(false); // 用户点了「加载预览」
-  // 图片缩放：null = 适应窗口（默认），数字 = 具体倍率。
-  const [zoom, setZoom] = useState(null);
+  // 全屏预览开关（图片专用）。内联态刻意不自带缩放控件：细看就进全屏，那里的滚轮/拖拽/双击
+  // 比顶栏三个按钮好用，也和文档内嵌图片、附件弹窗的体验一致。
+  const [fullscreen, setFullscreen] = useState(false);
   // 视频编码不被 Chromium 支持时 <video> 会静默黑屏 + onError；给一句人话而不是空白。
   const [videoError, setVideoError] = useState(false);
   const mediaBytes = Number.isFinite(state.totalBytes) ? state.totalBytes : null;
@@ -391,7 +396,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
     mediaReqRef.current += 1;
     setMedia({ status: "idle" });
     setManualLoad(false);
-    setZoom(null);
+    setFullscreen(false); // 全屏开着时切文件：连同关掉，否则遮罩会指向已经换掉的 URL
   }, [file?.deviceId, file?.path]);
 
   useEffect(() => {
@@ -428,13 +433,6 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
     load();
   };
 
-  const zoomStep = (dir) => {
-    setZoom((z) => {
-      const cur = z || 1;
-      const next = dir > 0 ? cur * 1.25 : cur / 1.25;
-      return Math.min(16, Math.max(0.05, next));
-    });
-  };
   useEffect(() => setVideoError(false), [media.status, media.url]);
 
   /* ── SVG：文本 + 本地预览开关 ──────────────────────────────────────────────
@@ -1091,36 +1089,21 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
                 </span>
               ) : null}
               {mode === "media" && kind === "image" && media.status === "ok" ? (
-                <>
-                  <UsageHoverTooltip content="缩小" placement="below" align="end" showDelayMs={120}>
-                    <button type="button" className="cocoder-view-reload" aria-label="缩小" onClick={() => zoomStep(-1)}>
-                      <ZoomOut size={13} aria-hidden />
-                    </button>
-                  </UsageHoverTooltip>
-                  <span className="cocoder-view-mediainfo cocoder-view-mediainfo--zoom">
-                    {zoom ? `${Math.round(zoom * 100)}%` : "适应"}
-                  </span>
-                  <UsageHoverTooltip content="放大" placement="below" align="end" showDelayMs={120}>
-                    <button type="button" className="cocoder-view-reload" aria-label="放大" onClick={() => zoomStep(1)}>
-                      <ZoomIn size={13} aria-hidden />
-                    </button>
-                  </UsageHoverTooltip>
-                  <UsageHoverTooltip
-                    content={zoom ? "回到适应窗口" : "已是适应窗口，点击按 100% 显示"}
-                    placement="below"
-                    align="end"
-                    showDelayMs={120}
+                <UsageHoverTooltip
+                  content="全屏预览（也可双击图片）"
+                  placement="below"
+                  align="end"
+                  showDelayMs={120}
+                >
+                  <button
+                    type="button"
+                    className="cocoder-view-reload"
+                    aria-label="全屏预览"
+                    onClick={() => setFullscreen(true)}
                   >
-                    <button
-                      type="button"
-                      className="cocoder-view-reload"
-                      aria-label="适应窗口"
-                      onClick={() => setZoom((z) => (z ? null : 1))}
-                    >
-                      <Maximize2 size={13} aria-hidden />
-                    </button>
-                  </UsageHoverTooltip>
-                </>
+                    <Maximize2 size={13} aria-hidden />
+                  </button>
+                </UsageHoverTooltip>
               ) : null}
               <UsageHoverTooltip content="重新读取（丢弃已缓存的预览）" placement="below" align="end" showDelayMs={120}>
                 <button type="button" className="cocoder-view-reload" aria-label="重新读取" onClick={reloadMedia}>
@@ -1296,12 +1279,15 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
               </div>
             )
           ) : kind === "image" ? (
-            <div className={`cocoder-media-stage${zoom ? " is-zoomed" : ""}`}>
+            <div className="cocoder-media-stage">
+              {/* 内联态只负责「一眼看清是什么」：适应窗口显示，细看走全屏。
+                  双击进全屏与文档内嵌图片同款（那边也是双击 / 右上角按钮双入口）。 */}
               <img
                 className="cocoder-media-img"
                 src={media.url}
                 alt={fileName}
-                style={zoom ? { width: `${zoom * 100}%`, height: "auto", maxWidth: "none", maxHeight: "none" } : undefined}
+                title="双击全屏预览"
+                onDoubleClick={() => setFullscreen(true)}
                 draggable={false}
               />
             </div>
@@ -1506,6 +1492,19 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
           <AlertTriangle size={14} aria-hidden />
           <span>文件过大，只读预览前 {truncInfo.lineCount.toLocaleString()} 行（约 {truncInfo.kb.toLocaleString()} KB）</span>
         </div>
+      ) : null}
+
+      {/* 全屏图片预览：Portal 到 body（自理 Esc / 点遮罩关闭 / 滚轮缩放 / 拖拽平移）。
+          只喂当前这一张——喂「同目录所有图片」虽能左右切图，但每张都要各触发一次 COS 上传，
+          代价远大于收益。单图时组件自动隐掉左右箭头。
+          条件里带 media.url：隐藏的 keep-alive 实例（hidden）不该把遮罩挂到全局。 */}
+      {fullscreen && kind === "image" && media.status === "ok" && media.url && !hidden ? (
+        <PaperImagePreview
+          images={[{ src: media.url, alt: fileName, title: fileName }]}
+          initialIndex={0}
+          onClose={() => setFullscreen(false)}
+          topOffset={detectPreviewTopOffset()}
+        />
       ) : null}
     </div>
   );

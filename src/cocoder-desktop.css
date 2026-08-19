@@ -2470,17 +2470,6 @@ html[data-theme="dark"] .cocoder-terminal-offline {
   padding: 12px;
   box-sizing: border-box;
 }
-/* 放大到超出视口时不再居中裁切，改为左上对齐 + 由 body 滚动。 */
-.cocoder-view-body--media:has(.cocoder-media-stage.is-zoomed) {
-  align-items: flex-start;
-  justify-content: flex-start;
-}
-.cocoder-media-stage.is-zoomed {
-  width: auto;
-  height: auto;
-  align-items: flex-start;
-  justify-content: flex-start;
-}
 /* SVG 预览是盖在编辑器上的一层（编辑器仍挂载着保留光标/滚动/未存改动）。
    定位上下文必须是 body 自己：.cocoder-view-body 默认没有 position，最近的定位祖先是
    .cocoder-view —— 那样覆盖层会连顶栏一起盖住，连「切回源码」的按钮都点不到。 */
@@ -2511,6 +2500,8 @@ html[data-theme="dark"] .cocoder-media-stage--overlay {
   background-position: 0 0, 0 8px, 8px -8px, -8px 0;
   box-shadow: 0 1px 6px rgba(0, 0, 0, 0.12);
 }
+/* 双击可进全屏 → 给个 zoom-in 光标做可发现性。SVG 那层覆盖预览没有这个交互，用 :not 排除掉。 */
+.cocoder-media-stage:not(.cocoder-media-stage--overlay) .cocoder-media-img { cursor: zoom-in; }
 html[data-theme="dark"] .cocoder-media-img {
   background-color: #2a2a2a;
   box-shadow: 0 1px 6px rgba(0, 0, 0, 0.5);
@@ -2585,5 +2576,4 @@ html[data-theme="dark"] .cocoder-media-btn:hover { background: rgba(255, 255, 25
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
-.cocoder-view-mediainfo--zoom { min-width: 34px; text-align: center; }
 html[data-theme="dark"] .cocoder-view-mediainfo { color: var(--dt-text-dim, #969696); }
