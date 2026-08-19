@@ -476,27 +476,41 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
     };
   }, [infoOpen, media.status, media.url]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  /** 信息面板的行数据：前端即时可得的在前，ffprobe 补的在后；值为空的行整条不渲染。 */
+  /**
+   * 信息面板的行数据：前端即时可得的在前，ffprobe 补的在后；值为空的行整条不渲染。
+   *
+   * 【为什么视频专属字段要门控 is_motion 而不是「有没有 video 流」】
+   * ffprobe 对**静态图片也返回 codec_type=video 的流**——一张 JPG 会报 codec=mjpeg、
+   * pix_fmt=yuvj420p、container="piped png sequence" 这类东西。按 v 是否存在来渲染，
+   * 图片就会摆出一副视频的样子（用户实际反馈：「JPG 其实能承载视频？？」）。
+   * is_motion 由服务端按 nb_frames>1 / duration>0 算好回传，才是「真的是动态视频」的判据。
+   * 静态图最终只剩：格式 / 尺寸 / 文件大小。
+   */
   const infoRows = useMemo(() => {
     if (!file) return [];
     const v = probe.status === "ok" ? probe.info?.video : null;
     const p = probe.status === "ok" ? probe.info : null;
+    const motion = probe.status === "ok" ? !!probe.info?.is_motion : false;
     const ext = (String(file.path).split(".").pop() || "").toUpperCase();
     const w = natural?.width || v?.width;
     const h = natural?.height || v?.height;
-    const dur = natural?.duration ?? p?.duration;
+    // 时长有两个来源，可信度不同：
+    //   natural.duration 来自 <video> 元素，只有真视频才有，直接可信（且不必等探测回来）；
+    //   ffprobe 的 duration 对静态图会被 image2 demuxer 编造出来（单帧 JPG = 0.04s），
+    //   所以只有在 is_motion 确认后才采信。
+    const dur = natural?.duration ?? (motion ? p?.duration : null);
     const rows = [
       ["格式", ext || "—"],
       ["尺寸", w && h ? `${w} × ${h}` : null],
       ["文件大小", Number.isFinite(mediaBytes) ? formatBytes(mediaBytes) : null],
       ["时长", Number.isFinite(dur) && dur > 0 ? formatDuration(dur) : null],
-      // 帧率只对动态视频有意义：服务端已把静态图的 ffprobe 假值（r_frame_rate=25/1）抹成 null。
-      ["帧率", v?.fps ? `${v.fps} fps` : null],
-      ["编码", v?.codec_long || v?.codec ? `${v.codec_long || v.codec}${v.profile ? ` · ${v.profile}` : ""}` : null],
-      ["像素格式", v?.pix_fmt || null],
-      ["码率", Number.isFinite(p?.bit_rate) && p.bit_rate > 0 ? `${Math.round(p.bit_rate / 1000)} kbps` : null],
-      ["容器", p?.container || null],
-      ["音频", p?.audio?.codec ? `${p.audio.codec}${p.audio.channels ? ` · ${p.audio.channels}ch` : ""}${p.audio.sample_rate ? ` · ${p.audio.sample_rate}Hz` : ""}` : null],
+      // ↓ 以下全是「动态视频专属」，静态图一律不给。
+      ["帧率", motion && v?.fps ? `${v.fps} fps` : null],
+      ["编码", motion && (v?.codec_long || v?.codec) ? `${v.codec_long || v.codec}${v.profile ? ` · ${v.profile}` : ""}` : null],
+      ["像素格式", motion ? v?.pix_fmt || null : null],
+      ["码率", motion && Number.isFinite(p?.bit_rate) && p.bit_rate > 0 ? `${Math.round(p.bit_rate / 1000)} kbps` : null],
+      ["容器", motion ? p?.container || null : null],
+      ["音频", motion && p?.audio?.codec ? `${p.audio.codec}${p.audio.channels ? ` · ${p.audio.channels}ch` : ""}${p.audio.sample_rate ? ` · ${p.audio.sample_rate}Hz` : ""}` : null],
     ];
     return rows.filter(([, val]) => val !== null && val !== undefined && val !== "");
   }, [file, natural, probe, mediaBytes]);
