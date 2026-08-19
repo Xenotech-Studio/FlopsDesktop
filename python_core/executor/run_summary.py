@@ -44,7 +44,9 @@ def repo_name_from_url(repo_url: str) -> str:
 
 
 def safe_read_text(path: Path, max_bytes: int = 200_000) -> str:
-    data = path.read_bytes()[:max_bytes]
+    # 只读 max_bytes，不整文件读进来再切片：切片版本在一个 4GB 的日志/二进制上会先分配 4GB。
+    with path.open("rb") as fh:
+        data = fh.read(max_bytes)
     return data.decode("utf-8", errors="ignore")
 
 
@@ -70,17 +72,36 @@ def safe_read_text_head_tail(path: Path, max_bytes: int = 200_000):
     对只增不减的日志尤其重要：纯留开头会让读取者把"开头的截断点"误当成最新进度，
     保留尾部才能看到真正的末尾。头 60% / 尾 40%，两端在换行处裁齐避免半行。
     返回 (content, truncated, total_lines)。
+
+    【内存】不整文件读进内存：先 stat 拿大小，小文件才整读；超 max_bytes 时只 seek 读头尾两段，
+    行数交给流式的 count_text_lines。旧实现无条件 `path.read_bytes()`，点开一个 4GB 的视频/日志
+    就是执行端上一次 4GB 分配（Cocoder 打开任意文件都会走到这里）。
     """
-    raw = path.read_bytes()
-    total = len(raw)
-    total_lines = (raw.count(b"\n") + 1) if total else 0
+    try:
+        total = path.stat().st_size
+    except OSError:
+        total = 0
+
     if total <= max_bytes:
-        return raw.decode("utf-8", errors="ignore"), False, total_lines
+        with path.open("rb") as fh:
+            raw = fh.read(max_bytes + 1)
+        # stat 与真实读取之间文件可能被改大；以实际读到的字节为准，超了就落到下面的头尾分支。
+        if len(raw) <= max_bytes:
+            total_lines = (raw.count(b"\n") + 1) if raw else 0
+            return raw.decode("utf-8", errors="ignore"), False, total_lines
+        total = max(total, len(raw))
 
     head_budget = (max_bytes * 3) // 5
     tail_budget = max_bytes - head_budget
-    head = raw[:head_budget].decode("utf-8", errors="ignore")
-    tail = raw[total - tail_budget:].decode("utf-8", errors="ignore")
+    with path.open("rb") as fh:
+        head_bytes = fh.read(head_budget)
+        fh.seek(0, 2)
+        total = fh.tell()  # 以打开那一刻的真实大小为准（stat 之后可能已变）
+        fh.seek(max(0, total - tail_budget))
+        tail_bytes = fh.read(tail_budget)
+    total_lines = count_text_lines(path)
+    head = head_bytes.decode("utf-8", errors="ignore")
+    tail = tail_bytes.decode("utf-8", errors="ignore")
     # 头部丢掉结尾残行，尾部丢掉开头残行
     nl = head.rfind("\n")
     if nl != -1:

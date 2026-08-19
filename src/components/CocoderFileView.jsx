@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { FileText, Loader2, RefreshCw, AlertTriangle, ChevronRight, ChevronUp, ChevronDown, Monitor, Circle, Check, X, WrapText, AlignLeft, Palette, Shield, ShieldCheck, CaseSensitive, Regex, Replace, ReplaceAll, WifiOff } from "lucide-react";
+import { FileText, Loader2, RefreshCw, AlertTriangle, ChevronRight, ChevronUp, ChevronDown, Monitor, Circle, Check, X, WrapText, AlignLeft, Palette, Shield, ShieldCheck, CaseSensitive, Regex, Replace, ReplaceAll, WifiOff, ZoomIn, ZoomOut, Maximize2, Eye, Code2, FileQuestion, ArrowUpCircle, Play } from "lucide-react";
 import { EditorState, Compartment, StateField, StateEffect } from "@codemirror/state";
 import {
   EditorView,
@@ -34,7 +34,17 @@ import { css as cssLang } from "@codemirror/lang-css";
 import { json as jsonLang } from "@codemirror/lang-json";
 import { html as htmlLang } from "@codemirror/lang-html";
 import { markdown as markdownLang } from "@codemirror/lang-markdown";
-import { cocoderReadFile, cocoderWriteFile, cocoderProbeFile, pathBasename } from "../lib/cocoderFs.js";
+import {
+  cocoderReadFile,
+  cocoderWriteFile,
+  cocoderProbeFile,
+  cocoderStatFile,
+  cocoderPreviewUrlCached,
+  invalidatePreviewUrl,
+  isMissingPreviewCapability,
+  pathBasename,
+} from "../lib/cocoderFs.js";
+import { cocoderFileKind, isInlineMediaKind, formatBytes } from "../lib/cocoderFileKind.js";
 import { pickCocoderTheme } from "../lib/cocoderThemes.js";
 import { UsageHoverTooltip } from "../flops-chat-ui";
 
@@ -50,6 +60,11 @@ const PAD_Y = 0;
 
 /** 超过此字节数（或被后端截断）的文件走只读虚拟滚动 fallback，不进 CodeMirror（保存会截断毁文件）。 */
 const EDITOR_MAX_BYTES = 512 * 1024;
+
+/** 媒体预览的大小门槛。取 URL = 执行端把整个文件流式传到 COS，所以不能像读文本那样无脑自动。
+ *  ≤ AUTO：打开即预览；AUTO~MANUAL：出「加载预览」按钮由用户决定；> MANUAL：只出信息卡。 */
+const MEDIA_AUTO_MAX_BYTES = 10 * 1024 * 1024; // 10 MB
+const MEDIA_MANUAL_MAX_BYTES = 500 * 1024 * 1024; // 500 MB
 /** 编辑后防抖自动保存延时（ms）。 */
 const AUTOSAVE_DEBOUNCE_MS = 1000;
 /** 外部改动轮询间隔（ms）。stat 探测极轻（只 stat + 512B crc32），可高频。 */
@@ -258,17 +273,44 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
 
   const fileName = file ? pathBasename(file.path) : "";
 
-  // 只读 fallback 判定：截断 / 超阈值 → readonly。status 未 ok 时默认 editor（host 保持挂载不销毁）。
+  /**
+   * 文件类型：**只看扩展名，且必须在读之前定**。
+   * 判定不能像 mode 那样从 state 派生——等 state 就位时，执行端已经把这个文件按文本读过一遍了
+   * （一个 4GB 的 mp4 就是一次 4GB 的读）。所以 kind 只依赖 file.path，load() 据它分流。
+   */
+  const kind = useMemo(() => cocoderFileKind(file?.path), [file?.path]);
+  const isMedia = isInlineMediaKind(kind);
+
+  // 渲染模式。text/svg 沿用原逻辑（截断/超阈值 → 只读虚拟滚动）；媒体与二进制各走自己的分支。
+  // 下游三处消费它：CM 生命周期 effect（非 editor 即销毁视图）、外部改动轮询（仅 editor 轮询）、
+  // showEditorHost（仅 editor 挂 CM host）。
   const mode = useMemo(() => {
+    if (isMedia) return "media";
+    if (kind === "binary") return "binary";
     if (state.status !== "ok") return "editor";
     const big =
       state.truncated ||
       (Number.isFinite(state.totalBytes) && state.totalBytes > EDITOR_MAX_BYTES) ||
       (typeof state.content === "string" && state.content.length > EDITOR_MAX_BYTES);
     return big ? "readonly" : "editor";
-  }, [state]);
+  }, [state, isMedia, kind]);
 
   /* ───────────────────────── 读取 ───────────────────────── */
+
+  /** 媒体/二进制分支：只 stat（拿大小做门槛与缓存键），绝不读内容。 */
+  const loadNonText = (seq) => {
+    setState({ status: "loading" });
+    cocoderStatFile({ session: sessionRef.current, deviceId: file.deviceId, path: file.path })
+      .then(({ sizeBytes, mtime }) => {
+        if (reqRef.current !== seq) return;
+        setState({ status: "ok", content: "", truncated: false, totalBytes: sizeBytes, totalLines: null, mtime });
+      })
+      .catch((e) => {
+        if (reqRef.current !== seq) return;
+        // 执行端不支持 stat（老 core）：媒体分支刻意不退化成 read_file——那正是乱码 + 大文件全读的老路。
+        setState({ status: "error", error: String(e?.message || e) });
+      });
+  };
 
   const load = () => {
     if (!file) {
@@ -282,6 +324,10 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = 0;
+    }
+    if (isMedia || kind === "binary") {
+      loadNonText(seq);
+      return;
     }
     setState({ status: "loading" });
     cocoderReadFile({ session, deviceId: file.deviceId, path: file.path })
@@ -314,6 +360,106 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
   // session 不进 deps：重读只应由「文件身份变化」驱动，session 上游身份变化不应触发重读
   // （请求时从闭包/sessionRef 取即可）。注意：曾怀疑 read_file 洪泛源于 session 引用抖动，
   // 实际根因在轮询链路（cocoderProbeFile 误判 stat 不可用退化为 read_file + 隐藏面板也在轮询）。
+
+  /* ───────────────────────── 媒体预览（图片 / 视频 / PDF） ─────────────────────────
+   * 取 URL 的代价不是一次网络请求，而是**执行端把文件流式上传到 COS**。所以门槛比文本读严得多：
+   *   · 只在本 tab 真正激活时才取（后台预取的实例一律不取——CocoderPane 会把本对话所有 tab
+   *     都挂上，不设这道门，恢复一个开了 5 个视频的会话就是 5 个并发上传）
+   *   · 小文件自动取，中等文件要用户点一下，超大文件只出信息卡
+   *   · URL 按 (device,path,size,mtime) 缓存 + 在途去重，切来切去不重复上传
+   */
+  const [media, setMedia] = useState({ status: "idle" }); // idle|loading|ok|error|upgrade
+  const mediaReqRef = useRef(0);
+  const [manualLoad, setManualLoad] = useState(false); // 用户点了「加载预览」
+  // 图片缩放：null = 适应窗口（默认），数字 = 具体倍率。
+  const [zoom, setZoom] = useState(null);
+  // 视频编码不被 Chromium 支持时 <video> 会静默黑屏 + onError；给一句人话而不是空白。
+  const [videoError, setVideoError] = useState(false);
+  const mediaBytes = Number.isFinite(state.totalBytes) ? state.totalBytes : null;
+  const sizeTier = useMemo(() => {
+    if (!Number.isFinite(mediaBytes)) return "auto"; // 大小未知：按自动处理（stat 已成功，通常有值）
+    if (mediaBytes <= MEDIA_AUTO_MAX_BYTES) return "auto";
+    if (mediaBytes <= MEDIA_MANUAL_MAX_BYTES) return "manual";
+    return "toolarge";
+  }, [mediaBytes]);
+  const shouldFetchMedia =
+    mode === "media" && state.status === "ok" && active && !offline &&
+    (sizeTier === "auto" || (sizeTier === "manual" && manualLoad));
+
+  // 换文件 → 清掉上一份预览态（否则切到新图会先闪出旧图）
+  useEffect(() => {
+    mediaReqRef.current += 1;
+    setMedia({ status: "idle" });
+    setManualLoad(false);
+    setZoom(null);
+  }, [file?.deviceId, file?.path]);
+
+  useEffect(() => {
+    if (!shouldFetchMedia || !file) return;
+    if (media.status === "ok" || media.status === "loading") return;
+    const seq = ++mediaReqRef.current;
+    setMedia({ status: "loading" });
+    cocoderPreviewUrlCached({
+      session: sessionRef.current,
+      deviceId: file.deviceId,
+      path: file.path,
+      sizeBytes: mediaBytes,
+      mtime: state.mtime ?? null,
+    })
+      .then((res) => {
+        if (mediaReqRef.current !== seq) return;
+        setMedia({ status: "ok", ...res });
+      })
+      .catch((e) => {
+        if (mediaReqRef.current !== seq) return;
+        if (isMissingPreviewCapability(e)) {
+          setMedia({ status: "upgrade" });
+          return;
+        }
+        setMedia({ status: "error", error: String(e?.message || e) });
+      });
+  }, [shouldFetchMedia, file?.deviceId, file?.path, mediaBytes, state.mtime]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /** 媒体分支的「重新读取」：丢缓存 + 重新 stat（文件在执行端被替换后拿新画面）。 */
+  const reloadMedia = () => {
+    if (file) invalidatePreviewUrl(file.deviceId, file.path);
+    mediaReqRef.current += 1;
+    setMedia({ status: "idle" });
+    load();
+  };
+
+  const zoomStep = (dir) => {
+    setZoom((z) => {
+      const cur = z || 1;
+      const next = dir > 0 ? cur * 1.25 : cur / 1.25;
+      return Math.min(16, Math.max(0.05, next));
+    });
+  };
+  useEffect(() => setVideoError(false), [media.status, media.url]);
+
+  /* ── SVG：文本 + 本地预览开关 ──────────────────────────────────────────────
+   * SVG 是文本，既该能编辑也该能看。刻意**不走上传通道**：内容已经在手里了，
+   * 直接在渲染进程做一个 blob object URL 就行——零网络、不产生任何 COS 对象。 */
+  const [svgPreview, setSvgPreview] = useState(false);
+  useEffect(() => setSvgPreview(false), [file?.deviceId, file?.path]);
+  const svgUrl = useMemo(() => {
+    if (kind !== "svg" || !svgPreview || state.status !== "ok") return "";
+    try {
+      return URL.createObjectURL(new Blob([state.content || ""], { type: "image/svg+xml" }));
+    } catch {
+      return "";
+    }
+  }, [kind, svgPreview, state.status, state.content]);
+  useEffect(() => {
+    if (!svgUrl) return undefined;
+    return () => {
+      try {
+        URL.revokeObjectURL(svgUrl);
+      } catch {
+        /* noop */
+      }
+    };
+  }, [svgUrl]);
 
   /* ───────────────────────── 保存 ───────────────────────── */
 
@@ -679,7 +825,9 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
   // 内容就位 → 建/更 CodeMirror。editor 模式：首次建视图、后续 dispatch 换文（不销毁重建）。readonly：销毁视图。
   useEffect(() => {
     if (state.status !== "ok") return; // loading/idle/error：保留既有视图，切文件不闪
-    if (mode === "readonly") {
+    // 非 editor（只读虚拟滚动 / 媒体 / 二进制）一律销毁 CM 视图：媒体分支根本没有 host 节点可挂，
+    // 留着上一个文件的实例会让 keep-alive 池里的旧文档跟着媒体 tab 一起活着。
+    if (mode !== "editor") {
       if (viewRef.current) {
         viewRef.current.destroy();
         viewRef.current = null;
@@ -895,7 +1043,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
     );
   }
 
-  const showEditorHost = state.status !== "idle" && state.status !== "error" && mode !== "readonly";
+  const showEditorHost = state.status !== "idle" && state.status !== "error" && mode === "editor";
 
   return (
     <div className={`cocoder-view${hidden ? " cocoder-view--hidden" : ""}${offline ? " cocoder-view--offline" : ""}`}>
@@ -934,6 +1082,73 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
         })()}
 
         <span className="cocoder-view-toolbar">
+          {/* 媒体/二进制模式：配色·换行·保存指示器都无意义，换成尺寸信息 + 图片缩放控件。 */}
+          {mode === "media" || mode === "binary" ? (
+            <>
+              {Number.isFinite(mediaBytes) ? (
+                <span className="cocoder-view-mediainfo" title={`${mediaBytes} 字节`}>
+                  {formatBytes(mediaBytes)}
+                </span>
+              ) : null}
+              {mode === "media" && kind === "image" && media.status === "ok" ? (
+                <>
+                  <UsageHoverTooltip content="缩小" placement="below" align="end" showDelayMs={120}>
+                    <button type="button" className="cocoder-view-reload" aria-label="缩小" onClick={() => zoomStep(-1)}>
+                      <ZoomOut size={13} aria-hidden />
+                    </button>
+                  </UsageHoverTooltip>
+                  <span className="cocoder-view-mediainfo cocoder-view-mediainfo--zoom">
+                    {zoom ? `${Math.round(zoom * 100)}%` : "适应"}
+                  </span>
+                  <UsageHoverTooltip content="放大" placement="below" align="end" showDelayMs={120}>
+                    <button type="button" className="cocoder-view-reload" aria-label="放大" onClick={() => zoomStep(1)}>
+                      <ZoomIn size={13} aria-hidden />
+                    </button>
+                  </UsageHoverTooltip>
+                  <UsageHoverTooltip
+                    content={zoom ? "回到适应窗口" : "已是适应窗口，点击按 100% 显示"}
+                    placement="below"
+                    align="end"
+                    showDelayMs={120}
+                  >
+                    <button
+                      type="button"
+                      className="cocoder-view-reload"
+                      aria-label="适应窗口"
+                      onClick={() => setZoom((z) => (z ? null : 1))}
+                    >
+                      <Maximize2 size={13} aria-hidden />
+                    </button>
+                  </UsageHoverTooltip>
+                </>
+              ) : null}
+              <UsageHoverTooltip content="重新读取（丢弃已缓存的预览）" placement="below" align="end" showDelayMs={120}>
+                <button type="button" className="cocoder-view-reload" aria-label="重新读取" onClick={reloadMedia}>
+                  <RefreshCw size={13} aria-hidden />
+                </button>
+              </UsageHoverTooltip>
+            </>
+          ) : (
+          <>
+          {kind === "svg" ? (
+            <UsageHoverTooltip
+              content={svgPreview ? "正在预览渲染结果，点击回到源码编辑" : "正在编辑源码，点击预览渲染结果"}
+              placement="below"
+              align="end"
+              showDelayMs={120}
+            >
+              <button
+                type="button"
+                className={`cocoder-view-reload${svgPreview ? " cocoder-view-reload--active" : ""}`}
+                aria-label="切换 SVG 预览"
+                aria-pressed={svgPreview}
+                onClick={() => setSvgPreview((v) => !v)}
+              >
+                {svgPreview ? <Code2 size={13} aria-hidden /> : <Eye size={13} aria-hidden />}
+              </button>
+            </UsageHoverTooltip>
+          ) : null}
+
           <UsageHoverTooltip
             content={themeMode === "gray" ? "纯灰阶配色，点击切换到 VS Code 彩色" : "VS Code 彩色配色，点击切换到纯灰阶"}
             placement="below"
@@ -987,6 +1202,8 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
               <RefreshCw size={13} aria-hidden />
             </button>
           )}
+          </>
+          )}
         </span>
       </div>
 
@@ -1005,7 +1222,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
       ) : null}
 
       <div
-        className={`cocoder-view-body${mode === "readonly" ? "" : " cocoder-view-body--editor"}`}
+        className={`cocoder-view-body${mode === "readonly" || mode === "media" || mode === "binary" ? "" : " cocoder-view-body--editor"}${mode === "media" || mode === "binary" ? " cocoder-view-body--media" : ""}${kind === "svg" && svgPreview ? " cocoder-view-body--svgpreview" : ""}`}
         ref={scrollRef}
         onScroll={state.status === "ok" && mode === "readonly" ? onScroll : undefined}
       >
@@ -1017,6 +1234,119 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
           <div className="cocoder-view-hint"><Loader2 size={16} className="cocoder-add-spin" aria-hidden /> 读取中…</div>
         ) : state.status === "error" ? (
           <div className="cocoder-view-hint cocoder-view-hint--error">读取失败：{state.error}</div>
+        ) : null}
+
+        {/* ── 二进制：不读内容、不可编辑，出一张信息卡（对齐 VS Code 的「无法显示二进制文件」）── */}
+        {mode === "binary" && state.status === "ok" ? (
+          <div className="cocoder-media-notice">
+            <FileQuestion size={40} aria-hidden />
+            <div className="cocoder-media-notice__title">{fileName}</div>
+            <div className="cocoder-media-notice__sub">
+              二进制文件，无法以文本显示{Number.isFinite(mediaBytes) ? ` · ${formatBytes(mediaBytes)}` : ""}
+            </div>
+          </div>
+        ) : null}
+
+        {/* ── 媒体：图片 / 视频 / PDF 内联渲染（VS Code 式，就在编辑区里，不弹窗）── */}
+        {mode === "media" && state.status === "ok" ? (
+          sizeTier === "toolarge" ? (
+            <div className="cocoder-media-notice">
+              <FileQuestion size={40} aria-hidden />
+              <div className="cocoder-media-notice__title">{fileName}</div>
+              <div className="cocoder-media-notice__sub">
+                文件过大（{formatBytes(mediaBytes)}），不提供内联预览
+              </div>
+            </div>
+          ) : media.status === "upgrade" ? (
+            <div className="cocoder-media-notice">
+              <ArrowUpCircle size={40} aria-hidden />
+              <div className="cocoder-media-notice__title">该执行端还不支持文件预览</div>
+              <div className="cocoder-media-notice__sub">
+                升级执行端（{deviceName || file.deviceId}）到最新版即可在这里直接查看图片和视频。
+              </div>
+            </div>
+          ) : media.status === "error" ? (
+            <div className="cocoder-media-notice cocoder-media-notice--error">
+              <AlertTriangle size={40} aria-hidden />
+              <div className="cocoder-media-notice__title">预览失败</div>
+              <div className="cocoder-media-notice__sub">{media.error}</div>
+              <button type="button" className="cocoder-media-btn" onClick={reloadMedia}>重试</button>
+            </div>
+          ) : media.status === "loading" ? (
+            <div className="cocoder-view-hint">
+              <Loader2 size={16} className="cocoder-add-spin" aria-hidden />{" "}
+              正在准备预览{Number.isFinite(mediaBytes) ? `（${formatBytes(mediaBytes)}）` : ""}…
+            </div>
+          ) : media.status !== "ok" ? (
+            // idle：要么在等激活（后台 tab 不预取），要么是中等大小等用户点一下
+            sizeTier === "manual" ? (
+              <div className="cocoder-media-notice">
+                <Play size={40} aria-hidden />
+                <div className="cocoder-media-notice__title">{fileName}</div>
+                <div className="cocoder-media-notice__sub">
+                  {formatBytes(mediaBytes)} · 较大文件不自动加载
+                </div>
+                <button type="button" className="cocoder-media-btn" onClick={() => setManualLoad(true)}>
+                  加载预览
+                </button>
+              </div>
+            ) : (
+              <div className="cocoder-view-hint">
+                <Loader2 size={16} className="cocoder-add-spin" aria-hidden /> 准备中…
+              </div>
+            )
+          ) : kind === "image" ? (
+            <div className={`cocoder-media-stage${zoom ? " is-zoomed" : ""}`}>
+              <img
+                className="cocoder-media-img"
+                src={media.url}
+                alt={fileName}
+                style={zoom ? { width: `${zoom * 100}%`, height: "auto", maxWidth: "none", maxHeight: "none" } : undefined}
+                draggable={false}
+              />
+            </div>
+          ) : kind === "video" ? (
+            <div className="cocoder-media-stage">
+              {videoError ? (
+                <div className="cocoder-media-notice">
+                  <AlertTriangle size={40} aria-hidden />
+                  <div className="cocoder-media-notice__title">这个视频的编码浏览器放不了</div>
+                  <div className="cocoder-media-notice__sub">
+                    常见于 HEVC/H.265、ProRes 等（容器是 .mp4/.mov 也可能）。文件本身没问题。
+                  </div>
+                </div>
+              ) : (
+                <video
+                  className="cocoder-media-video"
+                  src={media.url}
+                  controls
+                  preload="metadata"
+                  onError={() => setVideoError(true)}
+                  /* 原生控制条的焦点黑洞：点过控制条/退出全屏后 Esc 不再派发到页面，
+                     唯一可观察信号是 retarget 到宿主的 focus 事件——在它上面把焦点拉回宿主。 */
+                  onFocus={(e) => {
+                    const host = e.currentTarget;
+                    setTimeout(() => {
+                      try {
+                        host.focus({ preventScroll: true });
+                      } catch {
+                        /* noop */
+                      }
+                    }, 0);
+                  }}
+                />
+              )}
+            </div>
+          ) : kind === "pdf" ? (
+            <iframe className="cocoder-media-pdf" src={media.url} title={fileName} />
+          ) : null
+        ) : null}
+
+        {/* ── SVG 预览：本地 blob，零网络 ── */}
+        {kind === "svg" && svgPreview && svgUrl ? (
+          <div className="cocoder-media-stage cocoder-media-stage--overlay">
+            <img className="cocoder-media-img" src={svgUrl} alt={fileName} draggable={false} />
+          </div>
         ) : null}
 
         {showEditorHost ? <div className="cocoder-cm-host" ref={hostRef} /> : null}

@@ -2447,3 +2447,143 @@ html[data-theme="dark"] .cocoder-view-offline {
 html[data-theme="dark"] .cocoder-terminal-offline {
   color: var(--dt-text-dim, #969696);
 }
+
+/* ─────────────────────────── 非文本文件内联预览（图片 / 视频 / PDF / 二进制信息卡） ───────────────────────────
+   对标 VS Code：预览就在编辑区原位显示，不是弹窗。所以这些类全部长在 .cocoder-view-body 内部。
+   配色一律走 --color-*（跨主题有定义），不用 --dt-*（只在 dark 下有定义，浅色会失效）。 */
+
+/* 媒体模式下 body 变成居中舞台；不要 --editor 那套内边距。 */
+.cocoder-view-body--media {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: auto;
+}
+
+.cocoder-media-stage {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  box-sizing: border-box;
+}
+/* 放大到超出视口时不再居中裁切，改为左上对齐 + 由 body 滚动。 */
+.cocoder-view-body--media:has(.cocoder-media-stage.is-zoomed) {
+  align-items: flex-start;
+  justify-content: flex-start;
+}
+.cocoder-media-stage.is-zoomed {
+  width: auto;
+  height: auto;
+  align-items: flex-start;
+  justify-content: flex-start;
+}
+/* SVG 预览是盖在编辑器上的一层（编辑器仍挂载着保留光标/滚动/未存改动）。
+   定位上下文必须是 body 自己：.cocoder-view-body 默认没有 position，最近的定位祖先是
+   .cocoder-view —— 那样覆盖层会连顶栏一起盖住，连「切回源码」的按钮都点不到。 */
+.cocoder-view-body--svgpreview { position: relative; overflow: hidden; }
+.cocoder-media-stage--overlay {
+  position: absolute;
+  inset: 0;
+  background: var(--color-surface, #fff);
+  z-index: 2;
+}
+html[data-theme="dark"] .cocoder-media-stage--overlay {
+  background: var(--dt-bg, #1e1e1e);
+}
+
+/* 棋盘格底：透明 PNG/SVG 的通行画法，让 alpha 一眼可见。 */
+.cocoder-media-img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  image-rendering: auto;
+  background-color: #fff;
+  background-image:
+    linear-gradient(45deg, rgba(0, 0, 0, 0.06) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(0, 0, 0, 0.06) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(0, 0, 0, 0.06) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(0, 0, 0, 0.06) 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.12);
+}
+html[data-theme="dark"] .cocoder-media-img {
+  background-color: #2a2a2a;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.5);
+}
+
+.cocoder-media-video {
+  max-width: 100%;
+  max-height: 100%;
+  outline: none;
+  background: #000;
+  border-radius: 4px;
+}
+
+.cocoder-media-pdf {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: var(--color-surface, #fff);
+}
+
+/* 信息卡：二进制 / 过大 / 需升级执行端 / 预览失败 共用。 */
+.cocoder-media-notice {
+  margin: auto;
+  padding: 32px 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  text-align: center;
+  color: var(--color-text-subtle, #8a8a8a);
+  max-width: 420px;
+}
+.cocoder-media-notice svg { opacity: 0.35; margin-bottom: 4px; }
+.cocoder-media-notice__title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--color-text-body, #333);
+  word-break: break-all;
+}
+.cocoder-media-notice__sub { font-size: 11.5px; line-height: 1.6; }
+.cocoder-media-notice--error .cocoder-media-notice__sub {
+  color: var(--color-danger, #d24b4b);
+  word-break: break-word;
+}
+html[data-theme="dark"] .cocoder-media-notice { color: var(--dt-text-dim, #969696); }
+html[data-theme="dark"] .cocoder-media-notice__title { color: var(--dt-text, #d4d4d4); }
+
+.cocoder-media-btn {
+  margin-top: 8px;
+  padding: 4px 14px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--color-text-body, #333);
+  background: var(--color-bg-muted, #f3f4f6);
+  border: 1px solid var(--color-border, #e2e2e2);
+  border-radius: 4px;
+  cursor: pointer;
+}
+.cocoder-media-btn:hover { background: var(--color-border, #e6e6e6); }
+html[data-theme="dark"] .cocoder-media-btn {
+  color: var(--dt-text, #d4d4d4);
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.12);
+}
+html[data-theme="dark"] .cocoder-media-btn:hover { background: rgba(255, 255, 255, 0.12); }
+
+/* 顶栏里的尺寸 / 缩放百分比文字：与 .cocoder-view-reload 图标按钮同一行基线。 */
+.cocoder-view-mediainfo {
+  font-size: 10.5px;
+  color: var(--color-text-subtle, #8a8a8a);
+  padding: 0 4px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.cocoder-view-mediainfo--zoom { min-width: 34px; text-align: center; }
+html[data-theme="dark"] .cocoder-view-mediainfo { color: var(--dt-text-dim, #969696); }

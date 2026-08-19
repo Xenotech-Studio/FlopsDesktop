@@ -336,6 +336,106 @@ export async function cocoderWriteFile({ session, deviceId, path, content, signa
   return { ok: true };
 }
 
+/**
+ * 纯 stat（**绝不 fallback 到 read_file**）。返回 { sizeBytes, mtime, headHash } | 抛错。
+ *
+ * 与 cocoderProbeFile 的区别是要命的：那个在执行端不支持 stat 时会退化成 read_file 读文件头，
+ * 对文本文件无所谓，但媒体路径调它 = 把一个 4GB 的 mp4 送进执行端的文本读取路径。
+ * 媒体分支只能用这个；执行端不支持 stat 就直接失败（UI 提示升级），不许退化。
+ * @param {object} p { session, deviceId, path, signal }
+ */
+export async function cocoderStatFile({ session, deviceId, path, signal }) {
+  const data = await callCocoderApi(session, "stat_file", { device_id: deviceId, path }, { signal });
+  if (data && data.ok === false) throw new Error(data.error || "stat failed");
+  return {
+    sizeBytes: Number.isFinite(data.size_bytes) ? data.size_bytes : null,
+    mtime: Number.isFinite(data.mtime) ? data.mtime : null,
+    headHash: data.head_hash ?? null,
+  };
+}
+
+/**
+ * 把执行端上的一个媒体文件推到预览 COS 桶，拿回可直接喂给 <img>/<video> 的 HTTPS URL。
+ * 服务端 POST /api/cocoder/preview_url → 执行端 local_file_to_preview_url。
+ *
+ * 产物落独立预览桶（COCODER_PREVIEW/，7 天生命周期），**不进聊天附件体系**。
+ * 扩展名白名单由执行端强制（前端 cocoderFileKind.MEDIA_EXTS 与之对偶）。
+ * 老执行端无 executor.files.preview_url 能力位 → 服务端 400 "missing capabilities"，
+ * 这里抛错，调用方据此提示「升级执行端」（见 isMissingPreviewCapability）。
+ * @param {object} p { session, deviceId, path, signal }
+ * @returns {Promise<{ url, filename, mimeType, sizeBytes }>}
+ */
+export async function cocoderPreviewUrl({ session, deviceId, path, signal }) {
+  const data = await callCocoderApi(session, "preview_url", { device_id: deviceId, path }, { signal });
+  if (data && data.ok === false) throw new Error(data.error || "preview failed");
+  const url = String(data.url || "").trim();
+  if (!url) throw new Error("预览服务未返回 URL");
+  return {
+    url,
+    filename: String(data.filename || ""),
+    mimeType: String(data.mime_type || ""),
+    sizeBytes: Number.isFinite(data.size_bytes) ? data.size_bytes : null,
+  };
+}
+
+/** 错误是否为「执行端太老、没有预览能力」——UI 据此出升级提示而不是通用报错。 */
+export function isMissingPreviewCapability(err) {
+  const msg = String(err?.message || err || "");
+  return /missing capabilities/i.test(msg) && /preview_url/i.test(msg);
+}
+
+/**
+ * 预览 URL 缓存 + 在途去重。
+ *
+ * 【为什么必须有】服务端每次上传都生成新的 COS key（`<8hex>_<分钟戳>_<原名>`，无去重），
+ * 所以「切走再切回 / 重挂实例 / 双实例并发」各会多产生一个 COS 对象。缓存键带上 size+mtime：
+ * 文件在执行端被改过 → 键变 → 自动重新上传，不会拿到过期画面。
+ * 只在内存里（Map），进程重启即失效——预览桶 7 天生命周期本来就把陈旧对象兜住了。
+ */
+const previewUrlCache = new Map(); // cacheKey → { url, filename, mimeType, sizeBytes }
+const previewUrlInflight = new Map(); // cacheKey → Promise
+
+function previewCacheKey(deviceId, path, sizeBytes, mtime) {
+  return `${deviceId} ${path} ${sizeBytes ?? ""} ${mtime ?? ""}`;
+}
+
+/**
+ * 带缓存的预览 URL 获取。同一 (device, path, size, mtime) 只上传一次；
+ * 并发调用共享同一个在途 Promise（切 tab 时前后两个实例同时要图不会双传）。
+ * @param {object} p { session, deviceId, path, sizeBytes, mtime, signal }
+ */
+export async function cocoderPreviewUrlCached({ session, deviceId, path, sizeBytes, mtime, signal }) {
+  const key = previewCacheKey(deviceId, path, sizeBytes, mtime);
+  const hit = previewUrlCache.get(key);
+  if (hit) return hit;
+  const inflight = previewUrlInflight.get(key);
+  // 注意：在途 Promise 刻意不接 signal —— 它是共享的，一个调用方 abort 不该掐掉另一个的上传。
+  if (inflight) return inflight;
+
+  const p = cocoderPreviewUrl({ session, deviceId, path, signal })
+    .then((res) => {
+      previewUrlCache.set(key, res);
+      return res;
+    })
+    .finally(() => {
+      previewUrlInflight.delete(key);
+    });
+  previewUrlInflight.set(key, p);
+  return p;
+}
+
+/** 丢弃某个文件的预览缓存（手动刷新按钮用）。不传 path 则清空整个缓存。 */
+export function invalidatePreviewUrl(deviceId, path) {
+  if (!deviceId && !path) {
+    previewUrlCache.clear();
+    return;
+  }
+  const prefix = `${deviceId} ${path} `;
+  for (const k of previewUrlCache.keys()) {
+    if (k.startsWith(prefix)) previewUrlCache.delete(k);
+  }
+}
+
 // local_stat_file 一旦被判定为「未部署」，该执行端后续直接走 read fallback，不再每次都白试一遍 stat。
 // 按 device 记（而非全局布尔）：一台旧执行端不能把其它执行端也拖进 read_file fallback。
 const statToolUnavailableDevices = new Set();

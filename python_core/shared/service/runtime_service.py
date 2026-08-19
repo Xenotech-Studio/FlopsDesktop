@@ -129,6 +129,19 @@ _AGENT_VISION_RESIZE_LONG_EDGE = 2048
 _AGENT_VISION_RESIZE_BYTES = 4 * 1024 * 1024
 _AGENT_VISION_RESIZE_JPEG_QUALITY = 82
 
+# local_file_to_preview_url 的扩展名白名单（Cocoder 内联预览专用）。
+# 这条通道会把执行端本地文件推到公网可读的 COS URL，白名单就是它的安全边界:
+# 只放确定要在浏览器里内联渲染的媒体类型,源码/配置/密钥类一律走文本读取路径。
+# 与前端 cocoderFileKind.js 的分类表同步（两处）。
+_COCODER_PREVIEW_EXTS = {
+    # 图片
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".avif",
+    # 视频
+    ".mp4", ".webm", ".mov", ".m4v", ".ogv",
+    # 文档
+    ".pdf",
+}
+
 
 def _basename_for_upload(name: str) -> str:
     b = (name or "file.bin").replace("\\", "/").split("/")[-1].strip()
@@ -484,12 +497,18 @@ def _forward_f2u_cos_progress_sse(
     access_token: str,
     meta_sender: Any,
     should_stop: Callable[[], bool],
+    progress_route: str = "api/file_to_url/progress",
 ) -> None:
-    """订阅 GET …/api/file_to_url/progress：转发 cos_upload；遇 404 等重试；should_stop 含用户取消。"""
+    """订阅 GET …/{progress_route}：转发 cos_upload；遇 404 等重试；should_stop 含用户取消。
+
+    progress_route 随上传路由走（附件走 api/file_to_url/progress，Cocoder 预览走
+    api/cocoder_preview_upload/progress）；两条路由在服务端是各自独立的 Redis 进度命名空间。
+    """
     conn: Optional[http.client.HTTPConnection] = None
     try:
         root = (base_url or "").strip().rstrip("/") + "/"
-        full = urljoin(root, f"api/file_to_url/progress?progress_id={quote(progress_id, safe='')}")
+        route = (progress_route or "api/file_to_url/progress").strip().lstrip("/")
+        full = urljoin(root, f"{route}?progress_id={quote(progress_id, safe='')}")
         pu = urlparse(full)
         host = (pu.hostname or "").strip()
         if not host:
@@ -1101,6 +1120,10 @@ class RuntimeService:
             "executor.files.read",
             "executor.files.write",
             "executor.files.delete",
+            # Cocoder 非文本文件内联预览（local_file_to_preview_url）。单列一位而非复用
+            # executor.files.read：老执行端有 read 却没有这个工具，复用旧位会让前端以为能预览、
+            # 调过去才撞 "Unknown local tool"。新位一出，UI 能提前显示「升级执行端以启用预览」。
+            "executor.files.preview_url",
             "executor.project.run_summary",
             "executor.skills.install",
         ]
@@ -3306,7 +3329,13 @@ class RuntimeService:
 
         # 图片扩展名:走 COS 上传 + isMeta user 注入路径,模型直接获得视觉输入。
         # 退化:Pillow 不可用时不做缩放,大图依赖 server 端 FILE_TO_URL_MAX_BYTES 兜底。
-        if target_path.suffix.lower() in _AGENT_VISION_IMAGE_EXTS:
+        #
+        # for_agent_vision=False:UI 读路径(/api/cocoder/* 恒传 False)。人类在 Cocoder 里点一个
+        # png 不该静默产生一个 COS 对象——那是给模型看图用的通道,不是给文件浏览用的。
+        # 缺省 True 保持模型侧行为不变(老服务端不带这个字段)。
+        for_agent_vision = payload.get("for_agent_vision")
+        for_agent_vision = True if for_agent_vision is None else bool(for_agent_vision)
+        if for_agent_vision and target_path.suffix.lower() in _AGENT_VISION_IMAGE_EXTS:
             return self._read_image_for_agent_vision(target_path)
 
         has_range = offset_line is not None or (limit_line is not None and limit_line > 0)
@@ -3471,14 +3500,24 @@ class RuntimeService:
             "hint": "图片已转 COS URL,服务端会在本轮工具结果后追加 isMeta user 的 image_url,下一轮你即可直接观察图像内容。",
         }
 
-    def local_file_to_attachment_url(
+    def _upload_local_file(
         self,
         payload: Dict[str, Any],
         meta_sender: Optional[Any] = None,
         task_id: Optional[str] = None,
         conversation_id: Optional[str] = None,
+        *,
+        upload_route: str = "api/file_to_url",
+        progress_route: str = "api/file_to_url/progress",
     ) -> Dict[str, Any]:
-        """读取执行端本地文件，经 Flops /api/file_to_url 上传 COS，返回与聊天附件同源的 HTTPS URL。单文件大小由服务端 FILE_TO_URL_MAX_BYTES 等限制，执行端不做预检。"""
+        """读取执行端本地文件，经 Flops 的某条上传路由送 COS，返回公网 HTTPS URL。
+
+        目的地由 upload_route / progress_route 决定，其余（multipart 信封、256KB 分块流式发送、
+        SSE 双通道进度、取消检测）与目的地无关，两个公开工具共用本实现：
+          · local_file_to_attachment_url → api/file_to_url            （聊天附件桶 CHAT_FILES/）
+          · local_file_to_preview_url    → api/cocoder_preview_upload （Cocoder 预览桶，7 天过期）
+        单文件大小由服务端各自的 max_bytes 限制，执行端不做预检。
+        """
         session = self.store.load()
         if not session:
             return {"ok": False, "success": False, "error": "Not logged in"}
@@ -3537,7 +3576,7 @@ class RuntimeService:
         base = (session.server_base_url or "").strip().rstrip("/")
         if not base:
             return {"ok": False, "success": False, "error": "server_base_url is not configured"}
-        url_api_base = urljoin(base + "/", "api/file_to_url")
+        url_api_base = urljoin(base + "/", (upload_route or "api/file_to_url").strip().lstrip("/"))
         # 仅非 SSE 路径下用「客户端 send 字节」按 multipart→file 比例合成 server_receive；
         # SSE 路径（use_cos_progress_sse）由服务端 Redis 写入的真实字节做权威源——若两条都在写
         # attachment_transfer.server_receive，TCP 缓冲态 vs 服务端实收会互相覆盖，进度条来回跳。
@@ -3613,7 +3652,7 @@ class RuntimeService:
             # 进度全部交由 SSE（sr/cu）权威驱动；这里仅靠之前发送的 progress_mode=dual 已让 UI 进入双轨布局。
             t_sse = threading.Thread(
                 target=_forward_f2u_cos_progress_sse,
-                args=(base, progress_id, tok, meta_sender, _should_stop_f2u),
+                args=(base, progress_id, tok, meta_sender, _should_stop_f2u, progress_route),
                 daemon=True,
             )
             t_post = threading.Thread(target=_do_post, daemon=True)
@@ -3702,6 +3741,63 @@ class RuntimeService:
                 },
             },
         }
+
+    def local_file_to_attachment_url(
+        self,
+        payload: Dict[str, Any],
+        meta_sender: Optional[Any] = None,
+        task_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """本地文件 → 聊天附件 COS URL（CHAT_FILES/，永久保留）。模型侧附件通道，行为不变。"""
+        return self._upload_local_file(
+            payload,
+            meta_sender=meta_sender,
+            task_id=task_id,
+            conversation_id=conversation_id,
+            upload_route="api/file_to_url",
+            progress_route="api/file_to_url/progress",
+        )
+
+    def local_file_to_preview_url(
+        self,
+        payload: Dict[str, Any],
+        meta_sender: Optional[Any] = None,
+        task_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """本地文件 → Cocoder 预览 COS URL（独立桶 COCODER_PREVIEW/，7 天生命周期）。
+
+        与附件通道刻意分家：人类在 Cocoder 里浏览一个本地文件，产物不该混进聊天附件体系
+        （那里没有任何清理，对象永久保留）。
+
+        扩展名白名单是这条通道的安全边界——它是「按路径把执行端本地文件推到公网可读 URL」的
+        能力，只有确定要在浏览器里内联渲染的媒体类型才允许。.env / .pem / 源码等一律不在表内，
+        走文本读取路径，永远不会被上传。
+        """
+        path_input = str(payload.get("path") or payload.get("file_path") or "").strip()
+        if not path_input:
+            return {"ok": False, "success": False, "error": "path or file_path is required"}
+        ext = Path(path_input).suffix.lower()
+        if ext not in _COCODER_PREVIEW_EXTS:
+            return {
+                "ok": False,
+                "success": False,
+                "error": (
+                    f"扩展名 {ext or '(无)'} 不在预览白名单内，不允许上传预览。"
+                    f"支持：{', '.join(sorted(_COCODER_PREVIEW_EXTS))}"
+                ),
+            }
+        merged = dict(payload)
+        merged.setdefault("folder", "cocoder")
+        return self._upload_local_file(
+            merged,
+            meta_sender=meta_sender,
+            task_id=task_id,
+            conversation_id=conversation_id,
+            upload_route="api/cocoder_preview_upload",
+            progress_route="api/cocoder_preview_upload/progress",
+        )
 
     def local_url_to_workspace_file(
         self, payload: Dict[str, Any], meta_sender: Optional[Any] = None
@@ -5409,6 +5505,16 @@ class RuntimeService:
             tc = (task or {}).get("conversation_id") if isinstance(task, dict) else None
             conv = str(tc).strip() if tc is not None else ""
             return self.local_file_to_attachment_url(
+                arguments,
+                meta_sender=meta_sender,
+                task_id=tid,
+                conversation_id=conv or None,
+            )
+        if tool_name == "local_file_to_preview_url":
+            tid = (task or {}).get("task_id") if isinstance(task, dict) else None
+            tc = (task or {}).get("conversation_id") if isinstance(task, dict) else None
+            conv = str(tc).strip() if tc is not None else ""
+            return self.local_file_to_preview_url(
                 arguments,
                 meta_sender=meta_sender,
                 task_id=tid,
