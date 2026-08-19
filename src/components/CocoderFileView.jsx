@@ -123,6 +123,66 @@ function languageExtFor(name) {
   }
 }
 
+/* ── 媒体信息面板「默认展开与否」：客户端级偏好 ─────────────────────────────────
+ * 层级选客户端（localSettings）而非对话级：这是「我默认爱看详情」的个人看图习惯，
+ * 与同组件里的 cocoder.wordWrap / cocoder.themeMode 同类；同一张图在不同对话里表现
+ * 不一致反而像 bug。（对话级要往 cowriter_layout 桶加字段，而那个桶服务端按白名单
+ * 重建，新字段不改服务端会被静默丢弃——为一个开关不值当。）
+ *
+ * 为什么不照抄 wordWrap 那样「各实例各自 useState 初值读一次」：文件 tab 是 keep-alive
+ * 池，进对话就把本对话所有 tab 都挂上了。各读各的初值，先挂载的实例会永远停在旧值——
+ * 用户在 A 里点开详情、切到 B 还是收起的，正是这次要消灭的那个抱怨。
+ * 所以用模块级单一真相 + 订阅：一处翻转，所有已挂载实例同步。
+ *
+ * window.localSettings 不存在时（Web / 测试）：读到 false、写入是 no-op，但模块级变量
+ * 仍在，于是退化为「本次会话内有效、不跨重启」，行为不炸。
+ */
+const MEDIA_INFO_PREF_KEY = "cocoder.mediaInfoOpen";
+let mediaInfoOpenPref = null; // null = 尚未从 localSettings 读过
+const mediaInfoPrefSubs = new Set();
+
+function readMediaInfoPref() {
+  if (mediaInfoOpenPref === null) {
+    let v;
+    try {
+      v = window.localSettings?.get?.(MEDIA_INFO_PREF_KEY, false);
+    } catch {
+      v = false;
+    }
+    mediaInfoOpenPref = v === null || v === undefined ? false : !!v;
+  }
+  return mediaInfoOpenPref;
+}
+
+function writeMediaInfoPref(next) {
+  mediaInfoOpenPref = !!next;
+  try {
+    window.localSettings?.set?.(MEDIA_INFO_PREF_KEY, mediaInfoOpenPref);
+  } catch {
+    /* noop */
+  }
+  mediaInfoPrefSubs.forEach((fn) => {
+    try {
+      fn(mediaInfoOpenPref);
+    } catch {
+      /* noop */
+    }
+  });
+}
+
+/** 返回 [open, setOpen]；setOpen 收布尔值（不是 updater），写偏好并广播给所有实例。 */
+function useMediaInfoOpenPref() {
+  const [open, setOpen] = useState(readMediaInfoPref);
+  useEffect(() => {
+    mediaInfoPrefSubs.add(setOpen);
+    setOpen(readMediaInfoPref()); // 挂载时对齐：本实例挂得晚，期间别处可能已翻过
+    return () => {
+      mediaInfoPrefSubs.delete(setOpen);
+    };
+  }, []);
+  return [open, writeMediaInfoPref];
+}
+
 /** 秒 → `1:23` / `1:02:03`（媒体信息面板的时长）。 */
 function formatDuration(sec) {
   const s = Math.max(0, Math.round(Number(sec) || 0));
@@ -398,7 +458,9 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
   //   probe   —— 服务端 ffprobe 补的深层字段（编码 / 帧率 / 像素格式 / 码率 / 容器）。
   //              浏览器不暴露这些，而执行端没有 ffprobe（也不能假设用户机器装了），
   //              服务端本来就用它跑转码流水线，且文件此刻已在 COS 有公网 URL。
-  const [infoOpen, setInfoOpen] = useState(false);
+  // 展开与否是**客户端级偏好**（见 useMediaInfoOpenPref），不是每个文件的临时状态：
+  // 开过一次，之后打开任何媒体文件都默认展开，直到手动收起。
+  const [infoOpen, setInfoOpen] = useMediaInfoOpenPref();
   const [natural, setNatural] = useState(null); // { width, height, duration? }
   const [probe, setProbe] = useState({ status: "idle" }); // idle|loading|ok|error
   const mediaBytes = Number.isFinite(state.totalBytes) ? state.totalBytes : null;
@@ -1203,7 +1265,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
               {/* 媒体信息：只对图片/视频有意义（pdf 由阅读器自带信息，binary 没有可读元数据）。 */}
               {mode === "media" && (kind === "image" || kind === "video") && media.status === "ok" ? (
                 <UsageHoverTooltip
-                  content={infoOpen ? "收起媒体信息" : "查看媒体信息（尺寸 / 编码 / 帧率等）"}
+                  content={infoOpen ? "收起媒体信息（设置会记住）" : "查看媒体信息 · 尺寸/编码/帧率等（设置会记住）"}
                   placement="below"
                   align="end"
                   showDelayMs={120}
@@ -1213,7 +1275,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
                     className={`cocoder-view-reload${infoOpen ? " cocoder-view-reload--active" : ""}`}
                     aria-label="媒体信息"
                     aria-pressed={infoOpen}
-                    onClick={() => setInfoOpen((v) => !v)}
+                    onClick={() => setInfoOpen(!infoOpen)}
                   >
                     <Info size={13} aria-hidden />
                   </button>
