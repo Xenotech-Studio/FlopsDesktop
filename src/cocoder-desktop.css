@@ -2460,16 +2460,72 @@ html[data-theme="dark"] .cocoder-terminal-offline {
   overflow: auto;
 }
 
-.cocoder-media-stage {
+/* 预览 + 信息面板的纵向容器：面板展开时压缩 stage 的高度（面板紧贴预览下方），
+   而不是浮在图上或把图挤出视口。 */
+.cocoder-media-shell {
   width: 100%;
   height: 100%;
   min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* 高度交给 flex 伸缩，不写 height:100%：写死 100% 会在信息面板占位后把自己撑出 shell。
+   SVG 覆盖层那份是 position:absolute + inset:0，不受这里的 flex 影响。 */
+.cocoder-media-stage {
+  width: 100%;
+  min-height: 0;
+  flex: 1 1 auto;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 12px;
   box-sizing: border-box;
 }
+
+/* 媒体信息面板：紧贴预览下方，两列键值网格。 */
+.cocoder-media-info {
+  flex: 0 0 auto;
+  max-height: 45%;
+  overflow: auto;
+  padding: 10px 14px 12px;
+  border-top: 1px solid var(--color-border, #e6e6e6);
+  background: var(--color-bg-muted, #fafafa);
+  font-size: 11.5px;
+  line-height: 1.7;
+}
+.cocoder-media-info__grid {
+  margin: 0;
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 2px 14px;
+}
+.cocoder-media-info__k {
+  color: var(--color-text-subtle, #8a8a8a);
+  white-space: nowrap;
+}
+.cocoder-media-info__v {
+  margin: 0;
+  color: var(--color-text-body, #333);
+  word-break: break-word;
+  font-variant-numeric: tabular-nums;
+}
+.cocoder-media-info__note {
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--color-text-subtle, #8a8a8a);
+}
+.cocoder-media-info__note--err { color: var(--color-danger, #d24b4b); }
+html[data-theme="dark"] .cocoder-media-info {
+  border-top-color: rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+}
+html[data-theme="dark"] .cocoder-media-info__k { color: var(--dt-text-dim, #969696); }
+html[data-theme="dark"] .cocoder-media-info__v { color: var(--dt-text, #d4d4d4); }
+html[data-theme="dark"] .cocoder-media-info__note { color: var(--dt-text-dim, #969696); }
 /* SVG 预览是盖在编辑器上的一层（编辑器仍挂载着保留光标/滚动/未存改动）。
    定位上下文必须是 body 自己：.cocoder-view-body 默认没有 position，最近的定位祖先是
    .cocoder-view —— 那样覆盖层会连顶栏一起盖住，连「切回源码」的按钮都点不到。 */

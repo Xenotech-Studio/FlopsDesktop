@@ -424,6 +424,39 @@ export async function cocoderPreviewUrlCached({ session, deviceId, path, sizeByt
   return p;
 }
 
+/**
+ * 媒体深层元数据（编码 / 帧率 / 像素格式 / 码率 / 容器）。POST /api/cocoder/media_info
+ * → 服务端对预览桶里的那个 URL 跑一次 ffprobe（只读文件头，不下载整个文件）。
+ *
+ * 前端自己能拿到的（宽高、时长、大小、扩展名）**不走这条路**——那些是 DOM 上的零成本属性。
+ * 这里只补浏览器拿不到的：codec / profile / fps / pix_fmt / bit_rate。
+ * 按 URL 缓存：URL 本身已含内容指纹（预览上传每次生成新 key），同 URL 结果必然相同。
+ * @param {object} p { session, url, signal }
+ */
+const mediaInfoCache = new Map(); // url → info
+const mediaInfoInflight = new Map(); // url → Promise
+
+export async function cocoderMediaInfo({ session, url, signal }) {
+  const key = String(url || "");
+  if (!key) throw new Error("url is required");
+  const hit = mediaInfoCache.get(key);
+  if (hit) return hit;
+  const inflight = mediaInfoInflight.get(key);
+  if (inflight) return inflight;
+
+  const p = callCocoderApi(session, "media_info", { url: key }, { signal })
+    .then((data) => {
+      if (!data || data.ok === false) throw new Error((data && data.error) || "probe failed");
+      mediaInfoCache.set(key, data);
+      return data;
+    })
+    .finally(() => {
+      mediaInfoInflight.delete(key);
+    });
+  mediaInfoInflight.set(key, p);
+  return p;
+}
+
 /** 丢弃某个文件的预览缓存（手动刷新按钮用）。不传 path 则清空整个缓存。 */
 export function invalidatePreviewUrl(deviceId, path) {
   if (!deviceId && !path) {

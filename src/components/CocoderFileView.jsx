@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { FileText, Loader2, RefreshCw, AlertTriangle, ChevronRight, ChevronUp, ChevronDown, Monitor, Circle, Check, X, WrapText, AlignLeft, Palette, Shield, ShieldCheck, CaseSensitive, Regex, Replace, ReplaceAll, WifiOff, Maximize2, Eye, Code2, FileQuestion, ArrowUpCircle, Play } from "lucide-react";
+import { FileText, Loader2, RefreshCw, AlertTriangle, ChevronRight, ChevronUp, ChevronDown, Monitor, Circle, Check, X, WrapText, AlignLeft, Palette, Shield, ShieldCheck, CaseSensitive, Regex, Replace, ReplaceAll, WifiOff, Maximize2, Eye, Code2, FileQuestion, ArrowUpCircle, Play, Info } from "lucide-react";
 import { EditorState, Compartment, StateField, StateEffect } from "@codemirror/state";
 import {
   EditorView,
@@ -40,6 +40,7 @@ import {
   cocoderProbeFile,
   cocoderStatFile,
   cocoderPreviewUrlCached,
+  cocoderMediaInfo,
   invalidatePreviewUrl,
   isMissingPreviewCapability,
   pathBasename,
@@ -120,6 +121,16 @@ function languageExtFor(name) {
     default:
       return null;
   }
+}
+
+/** 秒 → `1:23` / `1:02:03`（媒体信息面板的时长）。 */
+function formatDuration(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const ss = s % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(ss)}` : `${m}:${pad(ss)}`;
 }
 
 function isDarkTheme() {
@@ -380,6 +391,16 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
   const [fullscreen, setFullscreen] = useState(false);
   // 视频编码不被 Chromium 支持时 <video> 会静默黑屏 + onError；给一句人话而不是空白。
   const [videoError, setVideoError] = useState(false);
+  // ── 媒体信息面板 ───────────────────────────────────────────────────────────
+  // 两个来源，分层：
+  //   natural —— 浏览器自己就知道的（<img>.naturalWidth / <video>.videoWidth + duration），
+  //              零网络、随元素加载即得，面板一打开就有内容。
+  //   probe   —— 服务端 ffprobe 补的深层字段（编码 / 帧率 / 像素格式 / 码率 / 容器）。
+  //              浏览器不暴露这些，而执行端没有 ffprobe（也不能假设用户机器装了），
+  //              服务端本来就用它跑转码流水线，且文件此刻已在 COS 有公网 URL。
+  const [infoOpen, setInfoOpen] = useState(false);
+  const [natural, setNatural] = useState(null); // { width, height, duration? }
+  const [probe, setProbe] = useState({ status: "idle" }); // idle|loading|ok|error
   const mediaBytes = Number.isFinite(state.totalBytes) ? state.totalBytes : null;
   const sizeTier = useMemo(() => {
     if (!Number.isFinite(mediaBytes)) return "auto"; // 大小未知：按自动处理（stat 已成功，通常有值）
@@ -397,6 +418,8 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
     setMedia({ status: "idle" });
     setManualLoad(false);
     setFullscreen(false); // 全屏开着时切文件：连同关掉，否则遮罩会指向已经换掉的 URL
+    setNatural(null);
+    setProbe({ status: "idle" });
   }, [file?.deviceId, file?.path]);
 
   useEffect(() => {
@@ -434,6 +457,49 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
   };
 
   useEffect(() => setVideoError(false), [media.status, media.url]);
+
+  // 面板打开且 URL 就位时才探（ffprobe 是服务端子进程，不该在用户没要看信息时白跑）。
+  useEffect(() => {
+    if (!infoOpen || media.status !== "ok" || !media.url) return;
+    if (probe.status === "ok" || probe.status === "loading") return;
+    let cancelled = false;
+    setProbe({ status: "loading" });
+    cocoderMediaInfo({ session: sessionRef.current, url: media.url })
+      .then((info) => {
+        if (!cancelled) setProbe({ status: "ok", info });
+      })
+      .catch((e) => {
+        if (!cancelled) setProbe({ status: "error", error: String(e?.message || e) });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [infoOpen, media.status, media.url]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /** 信息面板的行数据：前端即时可得的在前，ffprobe 补的在后；值为空的行整条不渲染。 */
+  const infoRows = useMemo(() => {
+    if (!file) return [];
+    const v = probe.status === "ok" ? probe.info?.video : null;
+    const p = probe.status === "ok" ? probe.info : null;
+    const ext = (String(file.path).split(".").pop() || "").toUpperCase();
+    const w = natural?.width || v?.width;
+    const h = natural?.height || v?.height;
+    const dur = natural?.duration ?? p?.duration;
+    const rows = [
+      ["格式", ext || "—"],
+      ["尺寸", w && h ? `${w} × ${h}` : null],
+      ["文件大小", Number.isFinite(mediaBytes) ? formatBytes(mediaBytes) : null],
+      ["时长", Number.isFinite(dur) && dur > 0 ? formatDuration(dur) : null],
+      // 帧率只对动态视频有意义：服务端已把静态图的 ffprobe 假值（r_frame_rate=25/1）抹成 null。
+      ["帧率", v?.fps ? `${v.fps} fps` : null],
+      ["编码", v?.codec_long || v?.codec ? `${v.codec_long || v.codec}${v.profile ? ` · ${v.profile}` : ""}` : null],
+      ["像素格式", v?.pix_fmt || null],
+      ["码率", Number.isFinite(p?.bit_rate) && p.bit_rate > 0 ? `${Math.round(p.bit_rate / 1000)} kbps` : null],
+      ["容器", p?.container || null],
+      ["音频", p?.audio?.codec ? `${p.audio.codec}${p.audio.channels ? ` · ${p.audio.channels}ch` : ""}${p.audio.sample_rate ? ` · ${p.audio.sample_rate}Hz` : ""}` : null],
+    ];
+    return rows.filter(([, val]) => val !== null && val !== undefined && val !== "");
+  }, [file, natural, probe, mediaBytes]);
 
   /* ── SVG：文本 + 本地预览开关 ──────────────────────────────────────────────
    * SVG 是文本，既该能编辑也该能看。刻意**不走上传通道**：内容已经在手里了，
@@ -1105,6 +1171,25 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
                   </button>
                 </UsageHoverTooltip>
               ) : null}
+              {/* 媒体信息：只对图片/视频有意义（pdf 由阅读器自带信息，binary 没有可读元数据）。 */}
+              {mode === "media" && (kind === "image" || kind === "video") && media.status === "ok" ? (
+                <UsageHoverTooltip
+                  content={infoOpen ? "收起媒体信息" : "查看媒体信息（尺寸 / 编码 / 帧率等）"}
+                  placement="below"
+                  align="end"
+                  showDelayMs={120}
+                >
+                  <button
+                    type="button"
+                    className={`cocoder-view-reload${infoOpen ? " cocoder-view-reload--active" : ""}`}
+                    aria-label="媒体信息"
+                    aria-pressed={infoOpen}
+                    onClick={() => setInfoOpen((v) => !v)}
+                  >
+                    <Info size={13} aria-hidden />
+                  </button>
+                </UsageHoverTooltip>
+              ) : null}
               <UsageHoverTooltip content="重新读取（丢弃已缓存的预览）" placement="below" align="end" showDelayMs={120}>
                 <button type="button" className="cocoder-view-reload" aria-label="重新读取" onClick={reloadMedia}>
                   <RefreshCw size={13} aria-hidden />
@@ -1279,6 +1364,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
               </div>
             )
           ) : kind === "image" ? (
+            <div className="cocoder-media-shell">
             <div className="cocoder-media-stage">
               {/* 内联态只负责「一眼看清是什么」：适应窗口显示，细看走全屏。
                   单击即进全屏——光标已经是 zoom-in（放大镜），只认双击会让「变成放大镜却点不动」。
@@ -1291,10 +1377,25 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
                 title="点击全屏预览"
                 onClick={() => setFullscreen(true)}
                 onDoubleClick={() => setFullscreen(true)}
+                /* 自然尺寸：浏览器加载完就知道，零成本。命中缓存时 load 可能早于 React 绑好
+                   onLoad（同一 URL 已在别处载入过），所以 ref 回调里也补测一次。 */
+                ref={(el) => {
+                  if (el && el.complete && el.naturalWidth > 0) {
+                    setNatural((prev) =>
+                      prev && prev.width === el.naturalWidth ? prev : { width: el.naturalWidth, height: el.naturalHeight },
+                    );
+                  }
+                }}
+                onLoad={(e) =>
+                  setNatural({ width: e.currentTarget.naturalWidth, height: e.currentTarget.naturalHeight })
+                }
                 draggable={false}
               />
             </div>
+            <MediaInfoPanel open={infoOpen} rows={infoRows} probe={probe} />
+            </div>
           ) : kind === "video" ? (
+            <div className="cocoder-media-shell">
             <div className="cocoder-media-stage">
               {videoError ? (
                 <div className="cocoder-media-notice">
@@ -1311,6 +1412,15 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
                   controls
                   preload="metadata"
                   onError={() => setVideoError(true)}
+                  /* 视频的自然尺寸与时长在 loadedmetadata 就位（preload="metadata" 已经会拉） */
+                  onLoadedMetadata={(e) => {
+                    const v = e.currentTarget;
+                    setNatural({
+                      width: v.videoWidth,
+                      height: v.videoHeight,
+                      duration: Number.isFinite(v.duration) ? v.duration : undefined,
+                    });
+                  }}
                   /* 原生控制条的焦点黑洞：点过控制条/退出全屏后 Esc 不再派发到页面，
                      唯一可观察信号是 retarget 到宿主的 focus 事件——在它上面把焦点拉回宿主。 */
                   onFocus={(e) => {
@@ -1325,6 +1435,8 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
                   }}
                 />
               )}
+            </div>
+            <MediaInfoPanel open={infoOpen} rows={infoRows} probe={probe} />
             </div>
           ) : kind === "pdf" ? (
             <iframe className="cocoder-media-pdf" src={media.url} title={fileName} />
@@ -1508,6 +1620,37 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
           onClose={() => setFullscreen(false)}
           topOffset={detectPreviewTopOffset()}
         />
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * 媒体信息面板：紧贴预览下方展开的键值表（顶栏 Info 按钮 toggle）。
+ * rows 里前端即时可得的字段（格式/尺寸/大小/时长）一打开就在；ffprobe 补的深层字段
+ * （编码/帧率/像素格式/码率/容器）随探测返回逐步填进来，所以 loading 只是行尾的一个细提示，
+ * 不遮挡已有内容。
+ */
+function MediaInfoPanel({ open, rows, probe }) {
+  if (!open) return null;
+  return (
+    <div className="cocoder-media-info" role="region" aria-label="媒体信息">
+      <dl className="cocoder-media-info__grid">
+        {rows.map(([k, v]) => (
+          <React.Fragment key={k}>
+            <dt className="cocoder-media-info__k">{k}</dt>
+            <dd className="cocoder-media-info__v">{v}</dd>
+          </React.Fragment>
+        ))}
+      </dl>
+      {probe.status === "loading" ? (
+        <div className="cocoder-media-info__note">
+          <Loader2 size={11} className="cocoder-add-spin" aria-hidden /> 正在读取编码信息…
+        </div>
+      ) : probe.status === "error" ? (
+        <div className="cocoder-media-info__note cocoder-media-info__note--err">
+          编码信息读取失败：{probe.error}
+        </div>
       ) : null}
     </div>
   );
