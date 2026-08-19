@@ -479,12 +479,20 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
   /**
    * 信息面板的行数据：前端即时可得的在前，ffprobe 补的在后；值为空的行整条不渲染。
    *
-   * 【为什么视频专属字段要门控 is_motion 而不是「有没有 video 流」】
+   * 【门控分两档，不是「video 流有就全显示」也不是「非视频就全藏」】
    * ffprobe 对**静态图片也返回 codec_type=video 的流**——一张 JPG 会报 codec=mjpeg、
-   * pix_fmt=yuvj420p、container="piped png sequence" 这类东西。按 v 是否存在来渲染，
-   * 图片就会摆出一副视频的样子（用户实际反馈：「JPG 其实能承载视频？？」）。
-   * is_motion 由服务端按 nb_frames>1 / duration>0 算好回传，才是「真的是动态视频」的判据。
-   * 静态图最终只剩：格式 / 尺寸 / 文件大小。
+   * pix_fmt=yuvj444p、container=image2。早先按「v 是否存在」渲染，图片就摆出一副视频的
+   * 样子（用户反馈「JPG 其实能承载视频？？」）；之后一刀切按 is_motion 全藏，图片又只
+   * 剩三行、信息量还不如没做。两个极端都不对，真正的分界是**字段本身的语义**：
+   *
+   *   A. 动态媒体才有的 —— 时长 / 帧率 / 码率 / 容器 / 音频轨。
+   *      静态图上这些要么不存在，要么是 ffprobe 编出来的假值（image2 会给单帧 JPG
+   *      编一个 duration=0.04 = 1 帧 × 假的 25fps，码率也跟着这个假时长算）。→ 门控 is_motion。
+   *   B. 编码与像素层面的 —— 编码 / 像素格式 / 色彩空间 / 色彩范围 / 位深。
+   *      这些对静态图同样是真实信息（JPEG 的 yuvj444p、8bit 就是这张图的事实）。→ 不门控。
+   *
+   * 各格式给的字段并不齐（PNG 没有 color_space、H.264 没有 color_range…），缺的是 null，
+   * 由最后那道 filter 整行丢掉，所以不会出现一排「—」。
    */
   const infoRows = useMemo(() => {
     if (!file) return [];
@@ -499,15 +507,22 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
     //   ffprobe 的 duration 对静态图会被 image2 demuxer 编造出来（单帧 JPG = 0.04s），
     //   所以只有在 is_motion 确认后才采信。
     const dur = natural?.duration ?? (motion ? p?.duration : null);
+    // color_range 的 pc/tv 是 ffmpeg 黑话，给个人话；未知值原样带出。
+    const rangeLabel = { pc: "全范围 (pc)", tv: "有限范围 (tv)" }[v?.color_range] || v?.color_range || null;
     const rows = [
       ["格式", ext || "—"],
       ["尺寸", w && h ? `${w} × ${h}` : null],
       ["文件大小", Number.isFinite(mediaBytes) ? formatBytes(mediaBytes) : null],
+      // ── A 档：动态媒体专属，静态图一律不给 ──
       ["时长", Number.isFinite(dur) && dur > 0 ? formatDuration(dur) : null],
-      // ↓ 以下全是「动态视频专属」，静态图一律不给。
       ["帧率", motion && v?.fps ? `${v.fps} fps` : null],
-      ["编码", motion && (v?.codec_long || v?.codec) ? `${v.codec_long || v.codec}${v.profile ? ` · ${v.profile}` : ""}` : null],
-      ["像素格式", motion ? v?.pix_fmt || null : null],
+      // ── B 档：编码/像素层面，静态图同样有意义，不门控 ──
+      ["编码", v?.codec_long || v?.codec ? `${v.codec_long || v.codec}${v.profile ? ` · ${v.profile}` : ""}` : null],
+      ["像素格式", v?.pix_fmt || null],
+      ["色彩空间", v?.color_space || null],
+      ["色彩范围", rangeLabel],
+      ["位深", v?.bits_per_raw_sample ? `${v.bits_per_raw_sample} bit` : null],
+      // ── A 档（续）──
       ["码率", motion && Number.isFinite(p?.bit_rate) && p.bit_rate > 0 ? `${Math.round(p.bit_rate / 1000)} kbps` : null],
       ["容器", motion ? p?.container || null : null],
       ["音频", motion && p?.audio?.codec ? `${p.audio.codec}${p.audio.channels ? ` · ${p.audio.channels}ch` : ""}${p.audio.sample_rate ? ` · ${p.audio.sample_rate}Hz` : ""}` : null],
