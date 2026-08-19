@@ -1090,7 +1090,7 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
               ) : null}
               {mode === "media" && kind === "image" && media.status === "ok" ? (
                 <UsageHoverTooltip
-                  content="全屏预览（也可双击图片）"
+                  content="全屏预览（也可点击图片）"
                   placement="below"
                   align="end"
                   showDelayMs={120}
@@ -1281,12 +1281,15 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
           ) : kind === "image" ? (
             <div className="cocoder-media-stage">
               {/* 内联态只负责「一眼看清是什么」：适应窗口显示，细看走全屏。
-                  双击进全屏与文档内嵌图片同款（那边也是双击 / 右上角按钮双入口）。 */}
+                  单击即进全屏——光标已经是 zoom-in（放大镜），只认双击会让「变成放大镜却点不动」。
+                  双击一并保留（兼容文档内嵌图片的习惯）：双击时 onClick 先触发一次，
+                  setFullscreen(true) 幂等，重复调用无副作用，不需要防抖。 */}
               <img
                 className="cocoder-media-img"
                 src={media.url}
                 alt={fileName}
-                title="双击全屏预览"
+                title="点击全屏预览"
+                onClick={() => setFullscreen(true)}
                 onDoubleClick={() => setFullscreen(true)}
                 draggable={false}
               />
