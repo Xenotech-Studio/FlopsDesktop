@@ -2516,6 +2516,73 @@ class RuntimeService:
             running_only=running_only,
         )
 
+    def report_browser_download_event(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """内建浏览器的下载事件（Electron 主进程 will-download → 本机 HTTP → 这里 → WS → server）。
+
+        **复用 task_finished 那条通道**：服务端收到后按 task_id 幂等去重 → 入 pending_task_events →
+        有活跃 run 就在 tool-loop 边界 drain 成 isMeta 穿插，会话空闲就自主起一轮 run。整条链路
+        既有，这里只是把一条"非子进程型"事件塞进去，服务端唯一需要认的新东西是 kind 字段
+        （据它换一套渲染文案，见 backend/conversation_system/task_events.py）。
+
+        两个阶段各发一条，**task_id 必须不同**：服务端的 SETNX 去重是按 task_id 做的，
+        同 id 的第二条会被当作重连重发直接丢弃。
+
+        主进程侧是 fire-and-forget：这里返回什么它都不看。未登录/WS 未连时静默丢弃——
+        下载本身照常完成，只是 agent 收不到通知，不该因此让下载失败。
+        """
+        a = payload if isinstance(payload, dict) else {}
+        task_id = str(a.get("taskId") or "").strip()
+        conversation_id = str(a.get("conversationId") or "").strip()
+        phase = str(a.get("phase") or "").strip()
+        if not task_id or not conversation_id or phase not in ("started", "done"):
+            return {"ok": False, "error": "taskId / conversationId / phase 必填"}
+        # 用 store.load() 而不是 _load_session_or_raise()：未登录时这里该静默返回，
+        # 不该抛 401 —— 主进程是 fire-and-forget，抛了也没人接，反而在 core 日志里刷噪音。
+        try:
+            session = self.store.load()
+        except Exception:
+            session = None
+        if not session or not getattr(session, "user_id", ""):
+            return {"ok": False, "error": "not logged in"}
+        device_id = getattr(session, "device_id", "") or ""
+        if not device_id:
+            try:
+                device_id = self.config_store.load()["device_id"]
+            except Exception:
+                device_id = ""
+        event = {
+            "type": "task_finished",
+            "kind": "browser_download",
+            "phase": phase,
+            "task_id": task_id,
+            "conversation_id": conversation_id,
+            "user_id": session.user_id,
+            "device_id": device_id,
+            "status": "running" if phase == "started" else (str(a.get("state") or "") or "completed"),
+            "download_url": str(a.get("url") or ""),
+            "download_filename": str(a.get("filename") or ""),
+            "download_save_path": str(a.get("savePath") or ""),
+            "download_total_bytes": int(a.get("totalBytes") or 0),
+            "download_received_bytes": int(a.get("receivedBytes") or 0),
+            "ended_at": datetime.now().isoformat() if phase == "done" else "",
+        }
+        # 加密对话：带上 k_conv_wire / k_agent_wire，否则服务端在会话**空闲**时拿不到 K_conv、
+        # 起不了 run，这条通知就只能压在队列里等下一轮 —— 而"下载完了"恰恰常常发生在用户
+        # 已经不说话的时候。做法与后台命令完全一致（同一个 wire_provider），只是 blob 的来源
+        # 从"任务记录"换成了"按对话缓存的那一份"（见 _run_local_browser_tool 里的缓存）。
+        try:
+            blobs = (getattr(self, "_browser_key_blobs", None) or {}).get(conversation_id) or {}
+            wires = get_bg_task_registry().compute_wires(
+                blobs.get("k_conv_blob") or "", blobs.get("k_agent_blob") or ""
+            )
+            for k in ("k_conv_wire", "k_agent_wire"):
+                if wires.get(k):
+                    event[k] = wires[k]
+        except Exception:
+            pass
+        sent = get_bg_task_registry().emit_async_event(event)
+        return {"ok": bool(sent)}
+
     def set_executor_config(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         current = self.config_store.load()
         next_config: Dict[str, Any] = dict(current)
@@ -5184,6 +5251,26 @@ class RuntimeService:
         """
         a = arguments if isinstance(arguments, dict) else {}
         cid = str(conversation_id or "")
+        # 加密对话的密钥 blob：server 随**每条** local_browser_* 的 run_tool 下发（见 server.py
+        # 的 _needs_key_blobs），executor/remote.py 统一注入成 _k_conv_blob/_k_agent_blob 私字段。
+        # 这里按对话缓存下来 —— 因为下载是**异步副作用**：点击这次 run_tool 早就返回了，
+        # 下载完成事件才姗姗来迟，那时手上没有任何 run_tool 上下文可取 blob。
+        # 只存 K_user-包裹的密文，本进程不解它（解不解由 wire_provider 用本机 K_user 现场做）。
+        try:
+            kcb = str(a.get("_k_conv_blob") or "").strip()
+            kab = str(a.get("_k_agent_blob") or "").strip()
+            if cid and (kcb or kab):
+                cache = getattr(self, "_browser_key_blobs", None)
+                if cache is None:
+                    cache = {}
+                    self._browser_key_blobs = cache
+                cache[cid] = {"k_conv_blob": kcb, "k_agent_blob": kab}
+                # 粗暴封顶：一台执行端不会同时活跃几十个加密对话，超了就丢最早的。
+                if len(cache) > 64:
+                    for k in list(cache.keys())[:-64]:
+                        cache.pop(k, None)
+        except Exception:
+            pass
         if not browser_bridge_available():
             return {"ok": False, "error": "内建浏览器不可用：请在 FlopsDesktop 应用内运行执行端。"}
 

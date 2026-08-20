@@ -467,6 +467,12 @@ def build_handler(
                         except Exception:
                             pass
                     return
+                # 内建浏览器下载事件：Electron 主进程 will-download 推过来，转发进 WS 异步事件通道
+                # （→ server → pending_task_events → isMeta）。主进程是 fire-and-forget，
+                # 这里永远回 200，未登录之类的情况在返回体里说明即可。
+                if path == "/core/browser/download_event":
+                    _json_response(self, 200, service.report_browser_download_event(payload))
+                    return
                 if path == "/core/auth/login":
                     _json_response(self, 200, service.login(payload))
                     return

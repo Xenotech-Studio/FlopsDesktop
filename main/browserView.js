@@ -21,7 +21,9 @@
 
 const http = require("http");
 const crypto = require("crypto");
-const { WebContentsView, protocol, session, Menu, clipboard } = require("electron");
+const fs = require("fs");
+const path = require("path");
+const { app, WebContentsView, protocol, session, Menu, clipboard } = require("electron");
 const settings = require("./settings");
 
 // ── 页面对话框统一通道（方案 Z 最小版）──────────────────────────────────────
@@ -332,6 +334,9 @@ function configure(options) {
   // 协议处理器要在**任何页面加载之前**就位。configure 由 main.js 在 whenReady 里第一时间调用，
   // 早于 startBridgeServer 与任何 createWindow，正合适。
   ensureDialogProtocol();
+  // 下载接管同样要早于任何页面加载：没挂钩子时 Electron 的默认行为是弹**系统 Save 对话框**，
+  // 那是个 agent 碰不到、还盖在应用上的原生 sheet（CDP 只能接管 alert/confirm/prompt）。
+  ensureDownloadHandler();
   // 回灌持久化的全局缩放，供随后建的窗口首帧就用（applyZoom 在建窗/导航时读它）。
   try {
     cobrowserZoom = settings.normalizeCobrowserZoom(settings.readWindowCloseSetting().cobrowserZoom);
@@ -777,6 +782,11 @@ function windowSummary(win, conv) {
     id: win.id,
     title,
     url,
+    // 页面是空白（下载型链接把导航转成了下载）时，把**建窗时请求的那个地址**兜底给出来。
+    // 否则 agent 只看得到一个 about:blank，永远追不回那个链接。
+    ...((!url || url === "about:blank") && win.requestedUrl && win.requestedUrl !== "about:blank"
+      ? { requested_url: win.requestedUrl }
+      : {}),
     loading,
     canGoBack,
     canGoForward,
@@ -1100,6 +1110,13 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
     ownerConversationId: ownerConvId,
     sharedWith: new Set(),
     url: "",
+    /** 建窗时**请求**的那个地址（url 字段只反映导航后的 wc.getURL()）。
+     *
+     *  为什么要单独记：下载型链接（target=_blank + Content-Disposition: attachment）会让
+     *  Chromium 把导航转成下载、文档停在 about:blank —— 于是 wc.getURL() 是 about:blank，
+     *  而**原始地址在系统里再无第二处留存**（元素侧也不给 href）。agent 因此彻底追不回
+     *  "刚才那个链接指向哪"。记下来，windowSummary 在 url 为空/about:blank 时兜底暴露它。 */
+    requestedUrl: String(url || ""),
     title: "",
     passive: !!passive,
     createdAt: nowMs(),
@@ -1790,6 +1807,166 @@ function findWindowByDialogNonce(nonce) {
   if (!nonce) return null;
   for (const win of windows.values()) if (win._dialogNonce === nonce) return win;
   return null;
+}
+
+// ── 下载接管 ─────────────────────────────────────────────────────────────────
+//
+// **不挂 will-download 的后果是死锁**：Electron 默认行为是弹系统 Save 对话框——那是 OS 原生
+// sheet，不是 DOM，我们那套 CDP 弹窗接管（Page 域，只管 alert/confirm/prompt）对它完全无效。
+// agent 没有任何工具能关掉它，而它还盖在应用上挡着用户。任何下载型链接都会踩到。
+//
+// 接管之后：自动落盘到 userData/downloads/<对话>/，并分两个阶段把事件推给 agent
+// （触发时 + 完成时，见 reportDownloadEvent）。中途进度**不推**：下载是秒级到分钟级的事，
+// 每变一次就塞一条 isMeta 会把对话冲垮；agent 需要时自己 local_read_file / 看目录即可。
+let downloadHandlerAttached = false;
+
+/** 每对话一个下载目录。对话 id 直接做目录名不安全（可能含 / 等），做一次保守净化。 */
+function downloadDirFor(gkey) {
+  const safe = String(gkey || GLOBAL_GROUP).replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 80) || GLOBAL_GROUP;
+  const dir = path.join(app.getPath("userData"), "downloads", safe);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+/** 同名文件不覆盖：a.zip → a (1).zip → a (2).zip，与浏览器习惯一致。 */
+function uniqueSavePath(dir, filename) {
+  const base = String(filename || "download").replace(/[/\\]/g, "_") || "download";
+  const ext = path.extname(base);
+  const stem = ext ? base.slice(0, -ext.length) : base;
+  let p = path.join(dir, base);
+  for (let i = 1; i < 1000 && fs.existsSync(p); i += 1) p = path.join(dir, `${stem} (${i})${ext}`);
+  return p;
+}
+
+/** 找出触发下载的那个窗口（webContents 反查注册表）。 */
+function windowByWebContents(wc) {
+  if (!wc) return null;
+  for (const [, win] of windows) {
+    try {
+      if (win.view && win.view.webContents === wc) return win;
+    } catch (_e) {}
+  }
+  return null;
+}
+
+function ensureDownloadHandler() {
+  if (downloadHandlerAttached) return;
+  let ses;
+  try {
+    ses = session.fromPartition(BROWSER_PARTITION);
+  } catch (_e) {
+    return;
+  }
+  if (!ses) return;
+  downloadHandlerAttached = true;
+  ses.on("will-download", (_event, item, wc) => {
+    let gkey = GLOBAL_GROUP;
+    let srcWin = null;
+    try {
+      srcWin = windowByWebContents(wc);
+      if (srcWin) gkey = presentingConvKeyForWindow(srcWin.id) || groupKeyOf(srcWin.ownerConversationId);
+    } catch (_e) {}
+
+    const id = `bdl-${crypto.randomBytes(8).toString("hex")}`;
+    let savePath = "";
+    try {
+      savePath = uniqueSavePath(downloadDirFor(gkey), item.getFilename());
+      // 设了 savePath 就不会弹系统对话框——这一句是整个接管的要害。
+      item.setSavePath(savePath);
+    } catch (_e) {}
+
+    const url = (() => {
+      try {
+        return item.getURL() || "";
+      } catch (_e) {
+        return "";
+      }
+    })();
+    const filename = (() => {
+      try {
+        return item.getFilename() || "";
+      } catch (_e) {
+        return "";
+      }
+    })();
+    const totalBytes = (() => {
+      try {
+        return Number(item.getTotalBytes()) || 0;
+      } catch (_e) {
+        return 0;
+      }
+    })();
+
+    // ① 触发阶段：立刻告诉 agent「下载开始了，会落到哪」。**不等 done** —— 大文件可能要很久，
+    //    而 agent 此刻多半正卡在"我点了一下，什么都没发生"的困惑里。
+    reportDownloadEvent({
+      taskId: id,
+      phase: "started",
+      conversationId: gkey,
+      url,
+      filename,
+      savePath,
+      totalBytes,
+    });
+
+    item.once("done", (_e2, state) => {
+      let receivedBytes = 0;
+      try {
+        receivedBytes = Number(item.getReceivedBytes()) || 0;
+      } catch (_e3) {}
+      // ② 完成阶段。**task_id 必须与 started 那条不同**：服务端按 task_id 做 SETNX 幂等去重，
+      //    同 id 的第二条会被当成"重连重发"直接丢掉，两阶段就变成一阶段。
+      reportDownloadEvent({
+        taskId: `${id}-done`,
+        phase: "done",
+        conversationId: gkey,
+        url,
+        filename,
+        savePath,
+        totalBytes,
+        receivedBytes,
+        state: String(state || ""),
+      });
+      // 下载型链接常以 target=_blank 打开：站点先开一个窗口，服务端回 Content-Disposition，
+      // Chromium 把导航转成下载，那个窗口就永远停在 about:blank。留着只会污染标签条、
+      // 并让 agent 以为"打开了一个空页面"。这里顺手收掉——只收**被动且确实空白**的那种。
+      try {
+        if (srcWin && srcWin.passive && windows.has(srcWin.id)) {
+          const cur = srcWin.view.webContents.getURL() || "";
+          if (!cur || cur === "about:blank") destroyWindow(srcWin.id, { forget: true });
+        }
+      } catch (_e4) {}
+    });
+  });
+}
+
+/** 把下载事件送去执行端 core（127.0.0.1:18300），由它经既有 WS 异步事件通道转发给服务端，
+ *  最终以 isMeta 消息穿插进对话 / 或在会话空闲时自主唤起一轮 run。
+ *
+ *  **为什么绕这一圈**：isMeta 那条链路的起点在执行端（bg_task_registry 的 async_event_sender
+ *  → WS → server → pending_task_events → drain 成 isMeta），主进程根本不在链路上，也没有
+ *  用户 token。而主进程本来就在用 HTTP 调 core（见 main/runtime.js），复用这条通路最省。
+ *  fire-and-forget：core 没起来/没登录时下载照常完成，只是 agent 收不到通知，不该因此报错。 */
+function reportDownloadEvent(payload) {
+  try {
+    const body = Buffer.from(JSON.stringify(payload || {}), "utf8");
+    const base = process.env.FLOPS_RUNTIME_URL || "http://127.0.0.1:18300";
+    const u = new URL("/core/browser/download_event", base);
+    const req = http.request(
+      {
+        hostname: u.hostname,
+        port: u.port,
+        path: u.pathname,
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Content-Length": body.length },
+        timeout: 5000,
+      },
+      (res) => res.resume(),
+    );
+    req.on("error", () => {});
+    req.on("timeout", () => req.destroy());
+    req.end(body);
+  } catch (_e) {}
 }
 
 /** 注册协议处理器。**必须在任何页面加载之前**完成，由 configure() 在 app ready 后立即调用。 */

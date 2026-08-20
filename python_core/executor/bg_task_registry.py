@@ -159,6 +159,46 @@ class BgTaskRegistry:
             # 即使无 running 任务也要发（空快照正是断电重启要传达的信号）。
             self._emit_running_snapshot()
 
+    def compute_wires(self, k_conv_blob: str, k_agent_blob: str = "") -> Dict[str, str]:
+        """把 K_user-包裹的 blob 现场算成给服务端用的 wire，复用 _emit_finished 用的**同一个**
+        wire_provider（runtime_service 在 WS 建好时注入的那个）。
+
+        给「非子进程型事件」用：它们没有任务记录可挂 blob，但只要拿得到 blob 就该能算出 wire，
+        没道理让加密对话因为事件种类不同就收不到通知。首个调用方是浏览器下载事件。
+        """
+        with self._lock:
+            provider = self._wire_provider
+        if provider is None or not (k_conv_blob or k_agent_blob):
+            return {}
+        try:
+            got = provider(k_conv_blob or "", k_agent_blob or "")
+            return dict(got) if isinstance(got, dict) else {}
+        except Exception as e:
+            print(f"[bg_task_registry] compute_wires failed: {e}", file=sys.stderr)
+            return {}
+
+    def emit_async_event(self, payload: Dict[str, Any]) -> bool:
+        """把一条**非子进程型**的异步事件借这条 WS 通道发给服务端。
+
+        本注册表原本只服务于自己 spawn/register 的子进程任务，但那条「executor → WS →
+        server → pending_task_events → drain 成 isMeta」的链路是通用的：任何执行端侧发生的、
+        需要穿插进对话（或在会话空闲时唤起一轮 run）的事件都该走它，没必要各修一条。
+        首个外部调用方是内建浏览器的下载事件（主进程 will-download → core HTTP → 这里）。
+
+        与 _emit_finished 的区别：payload 由调用方给全，本方法不碰注册表、不做重发挂起
+        （下载事件错过就错过，不值得为它引入一套待发队列——真需要时 agent 自己看目录即可）。
+        """
+        with self._lock:
+            sender = self._async_event_sender
+        if sender is None:
+            return False
+        try:
+            sender(dict(payload or {}))
+            return True
+        except Exception as e:
+            print(f"[bg_task_registry] emit_async_event failed: {e}", file=sys.stderr)
+            return False
+
     def set_wire_provider(
         self, provider: Optional[Callable[[str, str], Dict[str, str]]]
     ) -> None:
