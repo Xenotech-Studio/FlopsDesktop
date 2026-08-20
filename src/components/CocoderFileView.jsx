@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { FileText, Loader2, RefreshCw, AlertTriangle, ChevronRight, ChevronUp, ChevronDown, Monitor, Circle, Check, X, WrapText, AlignLeft, Palette, Shield, ShieldCheck, CaseSensitive, Regex, Replace, ReplaceAll, WifiOff, Maximize2, Eye, Code2, FileQuestion, ArrowUpCircle, Play, Info } from "lucide-react";
+import { FileText, Loader2, RefreshCw, AlertTriangle, ChevronRight, ChevronUp, ChevronDown, Monitor, Circle, Check, X, WrapText, AlignLeft, Palette, Shield, ShieldCheck, CaseSensitive, Regex, Replace, ReplaceAll, WifiOff, Maximize2, Eye, Code2, FileQuestion, ArrowUpCircle, Play, Info, Download } from "lucide-react";
 import { EditorState, Compartment, StateField, StateEffect } from "@codemirror/state";
 import {
   EditorView,
@@ -519,6 +519,52 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
   };
 
   useEffect(() => setVideoError(false), [media.status, media.url]);
+
+  /* ── 下载到本机 ──────────────────────────────────────────────────────────────
+   * 走全 app 统一的那条路：主进程 downloadManager（原生保存对话框 + 主进程流式写盘，
+   * 关窗/重载都不中断）。媒体文件此刻已经在预览桶有公网 URL，直接把 URL 交给它即可。
+   *
+   * 刻意不用 cobrowser 那套 will-download 静默落盘：那是给 **Agent 驱动** 的下载用的
+   * （不能阻塞在对话框上，所以存进 app 私有目录）。用户手点的下载存到那儿等于找不到。
+   * 成功不提示——保存位置是用户自己在系统对话框里选的，没什么可通知的；只有失败才出声。
+   *
+   * 下载的是「远端设备上的那个文件」的副本：Cocoder 可以开远程执行端的文件，预览 URL 是
+   * 它上传到 COS 的那一份，所以下载落到的是**运行 Desktop 的这台机器**——正是「下载到本地」。
+   */
+  const [downloadError, setDownloadError] = useState("");
+  const downloadErrTimerRef = useRef(0);
+  const showDownloadError = (msg) => {
+    setDownloadError(msg);
+    if (downloadErrTimerRef.current) clearTimeout(downloadErrTimerRef.current);
+    downloadErrTimerRef.current = setTimeout(() => setDownloadError(""), 4000);
+  };
+  useEffect(() => () => downloadErrTimerRef.current && clearTimeout(downloadErrTimerRef.current), []);
+
+  const downloadMedia = () => {
+    const url = media.status === "ok" ? media.url : "";
+    if (!url) return;
+    const api = typeof window !== "undefined" && window.flopsCore ? window.flopsCore.fileDownload : null;
+    if (api && typeof api.start === "function") {
+      Promise.resolve(api.start({ url, filename: fileName }))
+        .then((r) => {
+          // canceled = 用户在保存对话框里点了取消，不算失败，不出声。
+          if (r && r.ok === false) showDownloadError(String(r.error || "下载失败"));
+        })
+        .catch((e) => showDownloadError(String(e?.message || e)));
+      return;
+    }
+    // 没有主进程门面（非 Electron）：退回一个真 <a download>，让全局拦截器/浏览器各自处理。
+    try {
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = fileName || "";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } catch (e) {
+      showDownloadError(String(e?.message || e));
+    }
+  };
 
   // 面板打开且 URL 就位时才探（ffprobe 是服务端子进程，不该在用户没要看信息时白跑）。
   useEffect(() => {
@@ -1281,6 +1327,14 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
                   </button>
                 </UsageHoverTooltip>
               ) : null}
+              {/* 下载到本机：图片/视频/PDF 都有意义（二进制态没有预览 URL，拿不到可下载的东西）。 */}
+              {mode === "media" && media.status === "ok" ? (
+                <UsageHoverTooltip content="下载到本地" placement="below" align="end" showDelayMs={120}>
+                  <button type="button" className="cocoder-view-reload" aria-label="下载到本地" onClick={downloadMedia}>
+                    <Download size={13} aria-hidden />
+                  </button>
+                </UsageHoverTooltip>
+              ) : null}
               <UsageHoverTooltip content="重新读取（丢弃已缓存的预览）" placement="below" align="end" showDelayMs={120}>
                 <button type="button" className="cocoder-view-reload" aria-label="重新读取" onClick={reloadMedia}>
                   <RefreshCw size={13} aria-hidden />
@@ -1377,6 +1431,14 @@ export default function CocoderFileView({ session, file, deviceName = "", worksp
           <AlertTriangle size={13} aria-hidden />
           <span>文件已被外部修改，保存将覆盖外部改动。</span>
           <button type="button" onClick={load}>放弃本地改动并刷新</button>
+        </div>
+      ) : null}
+
+      {/* 下载只在**失败**时出声：成功了保存位置是用户自己在系统对话框里选的，没什么可通知。 */}
+      {downloadError ? (
+        <div className="cocoder-view-extbanner" role="alert">
+          <AlertTriangle size={13} aria-hidden />
+          <span>下载失败：{downloadError}</span>
         </div>
       ) : null}
 
