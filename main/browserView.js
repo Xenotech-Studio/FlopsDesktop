@@ -490,9 +490,12 @@ function presentingConvKeyForWindow(wid) {
 async function quoteSelectionToComposer(win, params) {
   const wc = win && win.view && win.view.webContents;
   if (!wc) return;
+  const exactSel = String((params && params.selectionText) || "");
   let anchors = null;
-  try { anchors = await wc.executeJavaScript(SELECTION_ANCHOR_JS); } catch (_e) {}
-  const exact = String((anchors && anchors.exact) || (params && params.selectionText) || "");
+  try {
+    anchors = await wc.executeJavaScript(SELECTION_ANCHOR_JS(exactSel, Number(params && params.x) || 0, Number(params && params.y) || 0));
+  } catch (_e) {}
+  const exact = String((anchors && anchors.exact) || exactSel || "");
   if (!exact.trim()) return;
   const cid = presentingConvKeyForWindow(win.id) || groupKeyOf(win.ownerConversationId);
   const payload = {
@@ -1597,71 +1600,106 @@ const COLOR_SCHEME_DEFAULT_JS = `(function () {
 /** 在页面里就地计算「选区多重锚点」（W3C Web Annotation 式）。经 webContents.executeJavaScript
  *  **按需**求值（右键「引用选中文字」时才跑，不常驻注入），IIFE 直接把锚点对象回给主进程。
  *
+ *  **不用 window.getSelection()**：它对 shadow DOM 里的选区一律返回折叠/空（Chromium 行为），
+ *  msn.cn 这类 Web Components 站点正文全在 shadow root 里 → 旧版恒 return null、整份锚点为空、
+ *  scroll_ratio 落成 0。改用右键事件已可靠给到的 selectionText(exact) + 命中坐标(x,y)：exact 去
+ *  「穿透 shadow/iframe 的深度全文」搜位置（prefix/suffix/text_position），坐标经 elementFromPoint
+ *  逐层穿透定位命中元素（selector / 滚动容器 / rect）。
+ *
  *  返回 { exact, prefix, suffix, selector, text_position:{start,end}, scroll_ratio, url, title }，
- *  与 browser_tab_selection 的 source 结构对齐；无选区返回 null。多重锚点供 refetch 降级链
+ *  与 browser_tab_selection 的 source 结构对齐；exact 为空返回 null。多重锚点供 refetch 降级链
  *  （text_quote → selector → text_position → scroll_ratio → 只跳 URL）在选区漂移后仍能回到现场。 */
-const SELECTION_ANCHOR_JS = `(function () {
+const SELECTION_ANCHOR_JS = (exact, cx, cy) => `(function () {
   try {
-    var sel = window.getSelection && window.getSelection();
-    if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
-    var exact = String(sel.toString() || "");
-    if (!exact.trim()) return null;
-    var range = sel.getRangeAt(0);
-    var root = document.body || document.documentElement;
-    var CTX = 32;
-    // 全文偏移：TreeWalker 走可见文本节点累加长度，定位 range 起止在整篇 textContent 里的位置。
-    function offsetOf(node, off) {
-      var pos = 0, w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null), n;
-      while ((n = w.nextNode())) { if (n === node) return pos + off; pos += (n.nodeValue || "").length; }
-      return pos;
+    var EXACT = ${JSON.stringify(String(exact || ""))};
+    var CX = ${Number(cx) || 0}, CY = ${Number(cy) || 0}, CTX = 32;
+    if (!EXACT || !EXACT.trim()) return null;
+    var SKIP = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, HEAD: 1, svg: 1, SVG: 1 };
+    // 深度全文：穿透 shadow DOM / 同源 iframe（与 read 的 deepText 同源）。selectionchange/getSelection
+    // 对 shadow 选区是盲的，所以位置改由「exact 在深度全文里的下标」来定，绕开 getSelection。
+    function deepText(root, cap) {
+      var parts = [], budget = cap;
+      (function walk(node) {
+        if (budget <= 0 || !node) return;
+        var nt = node.nodeType;
+        if (nt === 3) { var v = node.nodeValue; if (v) { var s = v.replace(/\\s+/g, " "); parts.push(s); budget -= s.length; } return; }
+        if (nt !== 1) return;
+        var tag = node.tagName; if (SKIP[tag]) return;
+        try { var st = getComputedStyle(node); if (st && (st.display === "none" || st.visibility === "hidden")) return; } catch (e) {}
+        if (node.shadowRoot) { for (var c = node.shadowRoot.firstChild; c; c = c.nextSibling) walk(c); }
+        if (tag === "IFRAME") { try { var d = node.contentDocument; if (d && d.body) walk(d.body); } catch (e) {} return; }
+        for (var ch = node.firstChild; ch; ch = ch.nextSibling) walk(ch);
+      })(root);
+      return parts.join("");
     }
-    var start = 0, end = 0;
-    try { start = offsetOf(range.startContainer, range.startOffset); end = offsetOf(range.endContainer, range.endOffset); } catch (e) {}
-    if (end < start) { var t = start; start = end; end = t; }
-    var full = "";
-    try { full = root.textContent || ""; } catch (e) {}
-    var prefix = full.slice(Math.max(0, start - CTX), start);
-    var suffix = full.slice(end, end + CTX);
-    // selector：commonAncestor 元素的 CSS path（就近 id 截断，否则 nth-of-type 兜底）。
+    // 命中坐标（右键点就在选区内）经 open shadow root 逐层穿透，定位最深的命中元素。
+    function deepElementFromPoint(x, y) {
+      var el = null; try { el = document.elementFromPoint(x, y); } catch (e) {}
+      var g = 0;
+      while (el && el.shadowRoot && g++ < 20) {
+        var inner = null; try { inner = el.shadowRoot.elementFromPoint(x, y); } catch (e) {}
+        if (!inner || inner === el) break; el = inner;
+      }
+      return el;
+    }
+    // composed 父：跨 shadow 边界用 host 继续上溯。
+    function cparent(el) { if (!el) return null; if (el.parentElement) return el.parentElement; var r = el.getRootNode && el.getRootNode(); return (r && r.host) || null; }
     function cssPath(el) {
       if (el && el.nodeType !== 1) el = el.parentElement;
-      var parts = [];
-      while (el && el.nodeType === 1 && parts.length < 8) {
+      var parts = [], g = 0;
+      while (el && el.nodeType === 1 && parts.length < 8 && g++ < 50) {
         var s = el.nodeName.toLowerCase();
         if (el.id) { try { s += "#" + CSS.escape(el.id); } catch (e) { s += "#" + el.id; } parts.unshift(s); break; }
         var p = el.parentElement;
-        if (p) {
-          var same = Array.prototype.filter.call(p.children, function (c) { return c.nodeName === el.nodeName; });
-          if (same.length > 1) s += ":nth-of-type(" + (Array.prototype.indexOf.call(same, el) + 1) + ")";
-        }
-        parts.unshift(s); el = p;
+        if (p) { var same = Array.prototype.filter.call(p.children, function (c) { return c.nodeName === el.nodeName; }); if (same.length > 1) s += ":nth-of-type(" + (Array.prototype.indexOf.call(same, el) + 1) + ")"; }
+        parts.unshift(s); el = cparent(el);
       }
       return parts.join(" > ");
     }
-    var selector = "";
-    try { selector = cssPath(range.commonAncestorContainer); } catch (e) {}
-    // scroll_ratio：优先取**选区所在的真实滚动容器**。很多站点（如 msn.cn）用内层 overflow 容器滚动，
-    // window.scrollY 恒为 0，只测 window 会把已滚动的页面记成 0；找不到内层滚动祖先再退回 window/文档。
-    // scroll_ratio = **选区在整篇内容里的绝对纵向位置 / 可滚动高度**，直接由选区位置算，而不是
-    // 「当前滚了多少」。这既是 refetch 真正想要的（滚到这个比例即可把选区带进视口），又与「谁在滚」
-    // 无关：rect.top 是视口相对，加回 window 滚动 + 各滚动祖先的 scrollTop，就还原出它在内容里的固定位置。
-    // （上一版按 overflow 祖先猜滚动源不可靠：msn.cn 真正滚的是 window，却猜中一个 scrollTop=0 的内层
-    //  容器，于是恒记成 0。read 实测 window.scrollY=4479/maxY=7847 正说明 window 才是滚动源。）
+    function clamp01(v) { return Math.min(1, Math.max(0, v)); }
+    function scrollableAncestor(el) {
+      var n = el && el.nodeType === 1 ? el : (el && el.parentElement);
+      while (n && n !== document.body && n !== document.documentElement) {
+        try { var oy = getComputedStyle(n).overflowY; if ((oy === "auto" || oy === "scroll" || oy === "overlay") && n.scrollHeight - n.clientHeight > 1) return n; } catch (e) {}
+        n = cparent(n);
+      }
+      return null;
+    }
+
+    var el = deepElementFromPoint(CX, CY);
+
+    // text_position / prefix / suffix：深度全文里按「空白折叠」匹配 exact。
+    var start = 0, end = 0, prefix = "", suffix = "";
+    try {
+      var full = deepText(document.body || document.documentElement, 1000000).replace(/\\s+/g, " ");
+      var exN = EXACT.replace(/\\s+/g, " ").trim();
+      var idx = exN ? full.indexOf(exN) : -1;
+      if (idx >= 0) { start = idx; end = idx + exN.length; prefix = full.slice(Math.max(0, start - CTX), start); suffix = full.slice(end, end + CTX); }
+    } catch (e) {}
+
+    // scroll_ratio = 命中元素在其滚动容器内容里的绝对纵向位置 / 可滚动高度（滚到此比例即把选区带回视口）。
+    // 优先内层 overflow 滚动容器（跨 shadow）；无则退回 window/文档（msn.cn 实测是 window 在滚）。
     var sr = 0;
     try {
-      var clamp01 = function (v) { return Math.min(1, Math.max(0, v)); };
-      var rect = range.getBoundingClientRect();
-      var de = document.documentElement;
-      var scrolled = window.scrollY || (document.scrollingElement ? document.scrollingElement.scrollTop : 0) || de.scrollTop || 0;
-      var startEl = range.commonAncestorContainer;
-      if (startEl && startEl.nodeType !== 1) startEl = startEl.parentElement;
-      for (var p = startEl; p; p = p.parentElement) { scrolled += p.scrollTop || 0; }
-      var absY = rect.top + scrolled;
-      var docH = Math.max(de.scrollHeight || 0, (document.body && document.body.scrollHeight) || 0);
-      var max = docH - (window.innerHeight || 0);
-      sr = max > 0 ? clamp01(absY / max) : 0;
+      var rect = el ? el.getBoundingClientRect() : null;
+      var sc = scrollableAncestor(el);
+      if (rect && sc) {
+        var scRect = sc.getBoundingClientRect();
+        var within = (rect.top - scRect.top) + sc.scrollTop;
+        var m = sc.scrollHeight - sc.clientHeight;
+        sr = m > 0 ? clamp01(within / m) : 0;
+      } else if (rect) {
+        var de = document.documentElement;
+        var absTop = rect.top + (window.scrollY || (document.scrollingElement ? document.scrollingElement.scrollTop : 0) || de.scrollTop || 0);
+        var max = (de.scrollHeight || 0) - (window.innerHeight || 0);
+        sr = max > 0 ? clamp01(absTop / max) : 0;
+      }
     } catch (e) {}
-    return { exact: exact, prefix: prefix, suffix: suffix, selector: selector,
+
+    var selector = "";
+    try { selector = cssPath(el); } catch (e) {}
+
+    return { exact: EXACT, prefix: prefix, suffix: suffix, selector: selector,
       text_position: { start: start, end: end }, scroll_ratio: sr,
       url: location.href, title: document.title || "" };
   } catch (e) { return null; }
