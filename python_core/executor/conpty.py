@@ -33,6 +33,52 @@ conhost）通用。
   拿不到 shell 真实退出码**——它是 shell 的祖父进程；对终端而言退出码只是提示，真信息在 scrollback）
 - ``.close(force=False)``  幂等；force=True 用 Job 对象级联杀掉 conhost + shell
 - ``.pid``  conhost 的 pid（不是 shell 的）
+- ``.interrupt()``  Ctrl+C 旁路（见下方「已知限制」）——杀掉 shell 底下正在跑的命令
+
+════════════════════ 已知限制与根治方向：Windows 的 Ctrl+C ════════════════════
+
+**现象**：Windows 上 Ctrl+C 只能取消**空闲提示符下已输入的那一行**，打不断**正在运行的命令**。
+Mac/Linux 没有这个问题。手动按键（WS ``term_input``）和 agent 工具（``local_terminal_send``
+``keys=["ctrl_c"]``）都受影响 —— 两条通路在 ``terminal.py::_write_bytes`` 收口，是同一段代码。
+
+**根因**：POSIX 侧 ``os.write(master_fd, b"\\x03")`` 由内核 tty **行规程**在 ISIG 模式下解释成
+INTR，给前台进程组发 SIGINT，语义由内核提供。Windows 这条匿名管道没有行规程：
+``WriteFile(hin, b"\\x03")`` 只是往 conhost 的输入流里塞一个字节，conhost 会把它翻成一个
+**Ctrl+C 按键事件**（所以空闲态的行取消是好的、PSReadLine 读得到），但**不产生
+CTRL_C_EVENT 控制事件**，于是运行中的前台进程收不到任何信号。
+
+**已实测排除**（Win11 25H2 build 26200，两台机器）：
+- ``ENABLE_PROCESSED_INPUT``：命令执行期间本来就是开的（实测 mode=0x1f7），补设无效
+- ``GenerateConsoleCtrlEvent``：AttachConsole 后对 group 0 调用返回成功但无效果；
+  定向 shell pid 报 ``ERROR_INVALID_PARAMETER(87)``
+- conhost signal 管道：协议里只有 resize（code 8）之类，没有 Ctrl+C 码
+- 换 **OpenConsole.exe**（VS Code 随 node-pty 分发的那份）替代系统 conhost：行为完全一致，仍无效
+- 换 **conpty.dll**（node-pty 的可再分发 ConPTY 实现）走标准 ``CreatePseudoConsole``：
+  与系统 ``CreatePseudoConsole`` 在同一进程里 A/B，两者都是 hr=S_OK 但 shell 不可交互
+- 换 ``cmd.exe`` 作前台 shell：同样打不断 → 不是 PowerShell 特有，是后端层面的限制
+
+**未解之谜**：``CreatePseudoConsole``（系统的和 conpty.dll 的都试过）返回 S_OK、
+``CreateProcessW`` 也成功，但子 shell 不接伪终端 —— 输出漏回父进程、伪终端管道只收到十几字节
+的初始 VT。这正是本文件开头放弃 ``CreatePseudoConsole`` 的原因，两台机器上独立复现。
+⚠️ 但那批探测都跑在 ``local_exec_command`` 的 shell 里，而它是 ``CREATE_NO_WINDOW``
+（**无 console**）+ stdout 重定向到管道起的 —— console attach 语义恰恰对这个最敏感，
+所以**这个"ConPTY 坏了"的结论并不可靠，很可能是测试环境的 confound**。
+决定性实验（尚未做）：把同一个探针放进一个**有正常 console 的进程**里再跑一遍。
+
+**根治方向**（有空再啃，按这个顺序）：
+1. 先做上面那个决定性实验，排除 confound。VS Code 的终端在同样这两台机器上是好的，
+   而它就是 ConPTY —— 所以「ConPTY 在这台机器上不可用」这个前提本身就很可疑，
+   更可能是我们的调用姿势或测试环境有问题。
+2. 若确认 ConPTY 可用 → 切回标准 ``CreatePseudoConsole``，Ctrl+C 白捡（那是唯一语义正确的解），
+   本文件的 conhost --headless 路径可作为老系统的回退。
+3. 若确认不可用 → 跟进微软 Windows Terminal 的 OpenConsole 分发方式，或去查 conhost 版本差异。
+
+**当前的权宜之计**：``interrupt()`` —— 找到 shell 底下正在跑的命令并连同后代杀掉，
+模拟出"打断"的观感。**这是在没有信号机制的地方模拟信号**，语义是降级的：
+- 是 kill 不是 SIGINT：程序没有清理机会（``finally`` / ``KeyboardInterrupt`` 不执行、
+  临时文件不删）
+- 打不断 shell **进程内**执行的东西（``Start-Sleep``、``while($true){}`` 这类 PowerShell 内建），
+  因为压根没有子进程可杀
 """
 
 from __future__ import annotations
@@ -209,10 +255,87 @@ _k32.AssignProcessToJobObject.restype = wintypes.BOOL
 _k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
 _k32.TerminateJobObject.restype = wintypes.BOOL
 
+# ---- 进程树快照（Ctrl+C 旁路要用：找出 shell 底下正在跑的那个命令）----
+_TH32CS_SNAPPROCESS = 0x00000002
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+_PROCESS_TERMINATE = 0x0001
+_MAX_PATH = 260
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * _MAX_PATH),
+    ]
+
+
+_k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+_k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+
+_k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+_k32.Process32FirstW.restype = wintypes.BOOL
+
+_k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+_k32.Process32NextW.restype = wintypes.BOOL
+
+_k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_k32.OpenProcess.restype = wintypes.HANDLE
+
 
 def _win_error(fn: str) -> OSError:
     err = ctypes.get_last_error()
     return OSError(f"{fn} failed (GetLastError={err}): {ctypes.FormatError(err)}")
+
+
+def _snapshot_children() -> Dict[int, List[int]]:
+    """全系统进程快照 → {父 pid: [子 pid, ...]}。取不到快照返回空表（调用方据此什么都不做）。"""
+    snap = _k32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == _INVALID_HANDLE_VALUE:
+        return {}
+    try:
+        entry = _PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        children: Dict[int, List[int]] = {}
+        ok = _k32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            children.setdefault(int(entry.th32ParentProcessID), []).append(int(entry.th32ProcessID))
+            ok = _k32.Process32NextW(snap, ctypes.byref(entry))
+        return children
+    finally:
+        _k32.CloseHandle(snap)
+
+
+def _descendants(root: int, children: Dict[int, List[int]]) -> List[int]:
+    """root 的全部后代 pid（不含 root 自身），广度优先。带 seen 防环（pid 复用可能造出环）。"""
+    out: List[int] = []
+    seen = {root}
+    queue = list(children.get(root, ()))
+    while queue:
+        pid = queue.pop(0)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        out.append(pid)
+        queue.extend(children.get(pid, ()))
+    return out
+
+
+def _terminate(pid: int) -> bool:
+    h = _k32.OpenProcess(_PROCESS_TERMINATE, False, pid)
+    if not h:
+        return False
+    try:
+        return bool(_k32.TerminateProcess(h, 1))
+    finally:
+        _k32.CloseHandle(h)
 
 
 def _make_env_block(env: Dict[str, str]) -> ctypes.Array:
@@ -403,6 +526,34 @@ class ConPTY:
                     return
                 raise _win_error("WriteFile")
             view = view[nwritten.value:]
+
+    def interrupt(self) -> int:
+        """Ctrl+C 旁路：杀掉 shell 底下正在跑的那条命令（连同它的后代）。返回杀掉的进程数。
+
+        **这是权宜之计，不是 Ctrl+C 的正确语义**，原因见本文件头部「已知限制与根治方向」。
+        写 0x03 到 conhost 只会变成一个按键事件、不产生 CTRL_C_EVENT，所以运行中的前台命令
+        打不断；这里靠"找出那条命令并杀掉"模拟出打断的观感。
+
+        进程树是 conhost（self.pid）→ shell → 当前命令。所以要杀的是 **shell 的子进程**：
+          · 不碰 conhost：杀了它整个伪终端就没了
+          · 不碰 shell 本身：杀了它这个终端会话就没了（用户只是想打断一条命令）
+          · 连后代一起杀：npm → node → esbuild 这种，只杀直接子进程会留下孤儿继续跑
+        杀的顺序是**先后代后父**，避免父进程先死、后代被系统重新挂到别处而漏杀。
+
+        空闲提示符下 shell 没有子进程 → 这里什么都不做、返回 0，调用方照常把 0x03 写进去，
+        于是"取消当前输入行"的既有正确行为不受影响。
+        """
+        children = _snapshot_children()
+        if not children:
+            return 0
+        killed = 0
+        # conhost 通常只有一个子 shell；真有多个就都处理（不额外猜哪个是"当前"的）
+        for shell_pid in children.get(int(self.pid), ()):
+            targets = _descendants(shell_pid, children)
+            for pid in reversed(targets):  # 后代在前、父在后
+                if _terminate(pid):
+                    killed += 1
+        return killed
 
     def resize(self, cols: int, rows: int) -> None:
         with self._lock:

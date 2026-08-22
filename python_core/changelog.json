@@ -1,5 +1,15 @@
 [
   {
+    "version": "0.2.26",
+    "date": "2026-08-23",
+    "changes": [
+      "Windows 交互式终端 Ctrl+C 旁路：打断运行中的命令（此前只能取消空闲输入行）",
+      "ConPTY.interrupt()：杀掉 shell 底下正在跑的命令及其后代进程树，不碰 shell 与 conhost",
+      "已知缺口：打不断 PowerShell 内建命令（Start-Sleep 等，无子进程可杀）；是 kill 非 SIGINT",
+      "conpty.py 头部记录 Windows Ctrl+C 的完整排查结论与根治方向"
+    ]
+  },
+  {
     "version": "0.2.25",
     "date": "2026-08-19",
     "changes": [

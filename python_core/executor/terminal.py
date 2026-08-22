@@ -503,6 +503,25 @@ class TerminalManager:
                 sess.conpty.write(raw)
             except (EOFError, OSError):
                 return 0
+            # Windows 的 Ctrl+C 旁路。POSIX 不需要：那边内核 tty 行规程在 ISIG 下把 0x03 解释成
+            # INTR、给前台进程组发 SIGINT，语义天然正确。Windows 这条管道没有行规程，写进去的
+            # 0x03 只会被 conhost 翻成一个按键事件（所以空闲提示符下"取消当前行"是好的），
+            # **不产生 CTRL_C_EVENT**，运行中的命令因此打不断。详见 conpty.py 头部的
+            # 「已知限制与根治方向」。这里退而求其次：把 shell 底下那条命令连同后代杀掉。
+            #
+            # 判据用 `raw == b"\x03"`（整条输入就是一个 0x03）而不是"包含 0x03"：
+            # 用户粘贴的文本、程序回传的数据里都可能夹带 0x03，按包含判会误杀。
+            # 真实的 Ctrl+C 无论走 WS term_input（手动按键）还是 local_terminal_send(keys=["ctrl_c"])
+            # （agent），到这里都恰好是单独一个字节 —— 两条通路都在本函数收口。
+            #
+            # 顺序是**先写后杀**：先写让空闲态的行取消照常发生；有命令在跑时那个 0x03 会被忽略，
+            # 随后的 kill 才是真正让它停下来的那一下。反过来先杀再写会多出一次 ^C 与空提示符。
+            if raw == b"\x03":
+                try:
+                    sess.conpty.interrupt()
+                except Exception:
+                    # 快照/权限失败不该让这次输入整体失败：0x03 已经写进去了，如实报成功。
+                    pass
             return len(raw)
         import fcntl
         import select
