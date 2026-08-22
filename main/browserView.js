@@ -326,6 +326,7 @@ const COMMAND_LABELS = {
   "tab.activate": "切换窗口",
   "tab.list": "列出窗口",
   wait: "等待",
+  "wait.change": "等待画面变化",
   get_state: "读取状态",
 };
 
@@ -1948,10 +1949,15 @@ function ensureDownloadHandler() {
  *  用户 token。而主进程本来就在用 HTTP 调 core（见 main/runtime.js），复用这条通路最省。
  *  fire-and-forget：core 没起来/没登录时下载照常完成，只是 agent 收不到通知，不该因此报错。 */
 function reportDownloadEvent(payload) {
+  postToCore("/core/browser/download_event", payload);
+}
+
+/** 把一条事件 fire-and-forget 地送去执行端 core。下载与等待共用。 */
+function postToCore(pathname, payload) {
   try {
     const body = Buffer.from(JSON.stringify(payload || {}), "utf8");
     const base = process.env.FLOPS_RUNTIME_URL || "http://127.0.0.1:18300";
-    const u = new URL("/core/browser/download_event", base);
+    const u = new URL(pathname, base);
     const req = http.request(
       {
         hostname: u.hostname,
@@ -1967,6 +1973,135 @@ function reportDownloadEvent(payload) {
     req.on("timeout", () => req.destroy());
     req.end(body);
   } catch (_e) {}
+}
+
+// ── 等待画面变化 ─────────────────────────────────────────────────────────────
+//
+// 场景：agent 弹出一个"请扫码"之类的界面，需要**真人做完某件事**页面才会变。此前它只能在
+// LLM 层反复调 read 轮询——每轮一次完整往返，等几分钟就是几十次调用，用户还看着它空转。
+//
+// **watcher 放在主进程**（页面就在这一层），完成/超时经 HTTP → core → 既有 WS 事件通道回报，
+// 与下载事件同一条已验证的链路。**刻意不注册进 bg_task_registry**：那套东西与真实子进程
+// 深度耦合（_watch_proc 里 proc.wait()、stop 走进程组、log 文件读 tail），塞一个"没有进程的
+// 等待"进去要同时伪造 proc / log / exit_code 三样，收益只有 local_task_list 能看见它。
+// 取消改由本模块的 wait.cancel 提供，代价小得多。
+const activeWaits = new Map(); // waitId -> { cancelled: bool }
+
+/** 页面可见文本。判定「画面变了」用它取 hash —— 比像素 diff 便宜得多，也比只看 URL 灵敏
+ *  （SPA 扫码成功常常不换 URL，只是弹层消失）。截断 20k 字符：再长对"变没变"没有增益。 */
+const WAIT_TEXT_JS = `(() => {
+  try {
+    const t = (document.body && document.body.innerText) || '';
+    return t.replace(/\\s+/g, ' ').trim().slice(0, 20000);
+  } catch (e) { return ''; }
+})()`;
+
+const selectorPresentJS = (sel) =>
+  `(() => { try { return !!document.querySelector(${JSON.stringify(String(sel))}); } catch (e) { return null; } })()`;
+
+function hashText(s) {
+  return crypto.createHash("sha1").update(String(s || ""), "utf8").digest("hex");
+}
+
+/** 采一次样：URL + 文本 hash + 各 selector 是否存在。 */
+async function sampleWaitState(win, until) {
+  const out = { url: "", textHash: "", selectors: {} };
+  try {
+    out.url = win.view.webContents.getURL() || "";
+  } catch (_e) {}
+  if (until.text_changed) {
+    try {
+      out.textHash = hashText(await jsInWinBounded(win, WAIT_TEXT_JS, 3000));
+    } catch (_e) {}
+  }
+  for (const key of ["selector_appears", "selector_gone"]) {
+    const sel = until[key];
+    if (!sel) continue;
+    try {
+      out.selectors[sel] = await jsInWinBounded(win, selectorPresentJS(sel), 3000);
+    } catch (_e) {
+      out.selectors[sel] = null;
+    }
+  }
+  return out;
+}
+
+/** 拿当前样本与基线比：命中任一条件即返回原因，否则返回 ""。 */
+function matchWaitCondition(until, base, cur) {
+  if (until.url_changed && base.url && cur.url && cur.url !== base.url) {
+    return `url_changed:${cur.url}`;
+  }
+  if (until.selector_appears && cur.selectors[until.selector_appears] === true) {
+    return `selector_appears:${until.selector_appears}`;
+  }
+  if (until.selector_gone && cur.selectors[until.selector_gone] === false) {
+    return `selector_gone:${until.selector_gone}`;
+  }
+  if (until.text_changed && base.textHash && cur.textHash && cur.textHash !== base.textHash) {
+    return "text_changed";
+  }
+  return "";
+}
+
+/** 等待主循环。返回 { changed, reason, url, title, elapsed_seconds, timed_out, cancelled }。
+ *
+ *  文本变化要求**连续两次采样一致**才算数：页面上有时钟、轮播、倒计时的话，单次比较会一直
+ *  "变"，等于秒回一个假阳性。URL / selector 是离散事件，不需要这道防抖。 */
+async function runWaitLoop(win, until, timeoutMs, pollMs, waitId) {
+  const started = nowMs();
+  const base = await sampleWaitState(win, until);
+  let pendingReason = "";
+  let interval = Math.max(250, pollMs);
+  while (nowMs() - started < timeoutMs) {
+    const rec = waitId ? activeWaits.get(waitId) : null;
+    if (rec && rec.cancelled) {
+      return { changed: false, cancelled: true, elapsed_seconds: Math.round((nowMs() - started) / 1000) };
+    }
+    await waitMs(interval);
+    interval = Math.min(3000, Math.round(interval * 1.3)); // 退避：人类动作是秒级，不必越等越密
+    let cur;
+    try {
+      cur = await sampleWaitState(win, until);
+    } catch (_e) {
+      continue;
+    }
+    const reason = matchWaitCondition(until, base, cur);
+    if (!reason) {
+      pendingReason = "";
+      continue;
+    }
+    if (reason === "text_changed") {
+      // 防抖：要求**连续两拍内容彼此一致、且都与原始基线不同** —— 即"页面确实变了并且稳定
+      // 下来了"。基线**不能**跟着更新：那样第一拍会把新内容当成新基线，第二拍页面稳定时反而
+      // 比不出差异，真正的一次性变化被永久吞掉；而时钟/轮播这种每拍都不同的页面倒会立刻命中。
+      // （这正是上一版的写法，两个方向都反了。）
+      if (!pendingReason || pendingReason !== cur.textHash) {
+        pendingReason = cur.textHash;
+        continue;
+      }
+    }
+    let title = "";
+    try {
+      title = win.view.webContents.getTitle() || "";
+    } catch (_e) {}
+    return {
+      changed: true,
+      reason,
+      url: cur.url,
+      title,
+      elapsed_seconds: Math.round((nowMs() - started) / 1000),
+    };
+  }
+  let url = "";
+  try {
+    url = win.view.webContents.getURL() || "";
+  } catch (_e) {}
+  return { changed: false, timed_out: true, url, elapsed_seconds: Math.round((nowMs() - started) / 1000) };
+}
+
+/** 后台模式的结果回报：与下载事件同一条通道（core → WS → server → isMeta）。 */
+function reportWaitEvent(payload) {
+  postToCore("/core/browser/wait_event", payload);
 }
 
 /** 注册协议处理器。**必须在任何页面加载之前**完成，由 configure() 在 app ready 后立即调用。 */
@@ -3390,6 +3525,52 @@ async function runCommand(command, a, gkey, ctx) {
         mime: "image/png",
         url: win.view.webContents.getURL(),
       };
+    }
+    // 等待画面变化。阻塞式直接在这里 await 到条件满足/超时；后台式立刻返回 wait_id，
+    // 循环继续跑，结束时经 reportWaitEvent 回报（→ core → WS → isMeta）。
+    case "wait.change": {
+      const resolved = await resolveWindow(gkey, a.window_id, { origin: ctx.origin });
+      if (resolved.error) return { ok: false, error: resolved.error };
+      const win = resolved.win;
+      if (isAgent) win.lastAgentAt = nowMs();
+      const u = a.until && typeof a.until === "object" ? a.until : {};
+      // 缺省条件：url + 文本。两者都便宜，且覆盖"跳转"与"弹层消失/内容刷新"两大类。
+      const until = {
+        url_changed: u.url_changed !== false,
+        text_changed: u.text_changed !== false,
+        selector_appears: String(u.selector_appears || "").trim(),
+        selector_gone: String(u.selector_gone || "").trim(),
+      };
+      const timeoutMs = Math.max(1000, Math.min(1800, Number(a.timeout_seconds) || 90)) * 1000;
+      const pollMs = Math.max(250, Math.min(10000, Number(a.poll_interval_ms) || 1000));
+      const meta = { window_id: globalWindowId(win.id), until, timeout_seconds: Math.round(timeoutMs / 1000) };
+
+      if (!a.background) {
+        const r = await runWaitLoop(win, until, timeoutMs, pollMs, null);
+        return { ok: true, ...meta, ...r };
+      }
+      const waitId = `bwt-${crypto.randomBytes(8).toString("hex")}`;
+      activeWaits.set(waitId, { cancelled: false });
+      void (async () => {
+        let r;
+        try {
+          r = await runWaitLoop(win, until, timeoutMs, pollMs, waitId);
+        } catch (e) {
+          r = { changed: false, error: String((e && e.message) || e) };
+        } finally {
+          activeWaits.delete(waitId);
+        }
+        // 取消是 agent 自己发的 wait.cancel，它已经知道了，不必再推一条 isMeta 打扰对话。
+        if (r && r.cancelled) return;
+        reportWaitEvent({ waitId, conversationId: gkey, ...meta, ...r });
+      })();
+      return { ok: true, background: true, wait_id: waitId, ...meta };
+    }
+    case "wait.cancel": {
+      const wid = String(a.wait_id || "").trim();
+      const rec = wid ? activeWaits.get(wid) : null;
+      if (rec) rec.cancelled = true;
+      return { ok: true, cancelled: !!rec, wait_id: wid };
     }
     case "wait": {
       // agent 等的是**它自己**那个页面加载完，不是用户正在看的那一个。

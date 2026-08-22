@@ -1154,6 +1154,13 @@ class RuntimeService:
         # 探活带 8s 结果缓存 + 0.5s 超时，能力是随心跳反复上报的，不会因此变慢。
         if bridge_health_ok():
             caps.append("executor.browser")
+            # 「等待画面变化」（local_browser_wait_change / _cancel）单列一位，**不复用
+            # executor.browser**：老桌面端一样上报 executor.browser，但 browserView 的
+            # runCommand 里没有 wait.change / wait.cancel 分支，core 也没有
+            # /core/browser/wait_event 路由。复用旧位的话，阻塞式会以 "unknown browser
+            # command" 收场，而**后台式更糟——它是静默的**：agent 收到"已在后台等待，稍后
+            # 通知你"，回报却因为 404 被 fire-and-forget 吞掉，那条通知永远不会来。
+            caps.append("executor.browser.wait")
         return caps
 
     def _device_info(self) -> Dict[str, str]:
@@ -2582,6 +2589,60 @@ class RuntimeService:
             pass
         sent = get_bg_task_registry().emit_async_event(event)
         return {"ok": bool(sent)}
+
+    def report_browser_wait_event(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """内建浏览器「等待画面变化」的后台模式结果（主进程 watcher → 本机 HTTP → WS → server）。
+
+        与 report_browser_download_event 同形、同通道：打成 task_finished + kind 判别位，
+        服务端的去重/入队/drain/唤起对话全部复用，只多认一个 kind。加密对话的 wire 也照搬
+        （blob 由浏览器工具调用时按对话缓存下来，见 _run_local_browser_tool）。
+        """
+        a = payload if isinstance(payload, dict) else {}
+        wait_id = str(a.get("waitId") or "").strip()
+        conversation_id = str(a.get("conversationId") or "").strip()
+        if not wait_id or not conversation_id:
+            return {"ok": False, "error": "waitId / conversationId 必填"}
+        try:
+            session = self.store.load()
+        except Exception:
+            session = None
+        if not session or not getattr(session, "user_id", ""):
+            return {"ok": False, "error": "not logged in"}
+        device_id = getattr(session, "device_id", "") or ""
+        if not device_id:
+            try:
+                device_id = self.config_store.load()["device_id"]
+            except Exception:
+                device_id = ""
+        changed = bool(a.get("changed"))
+        event = {
+            "type": "task_finished",
+            "kind": "browser_wait",
+            "task_id": wait_id,
+            "conversation_id": conversation_id,
+            "user_id": session.user_id,
+            "device_id": device_id,
+            "status": "completed" if changed else ("timed_out" if a.get("timed_out") else "error"),
+            "wait_changed": changed,
+            "wait_reason": str(a.get("reason") or ""),
+            "wait_url": str(a.get("url") or ""),
+            "wait_title": str(a.get("title") or ""),
+            "wait_window_id": str(a.get("window_id") or ""),
+            "wait_elapsed_seconds": int(a.get("elapsed_seconds") or 0),
+            "wait_timeout_seconds": int(a.get("timeout_seconds") or 0),
+            "ended_at": datetime.now().isoformat(),
+        }
+        try:
+            blobs = (getattr(self, "_browser_key_blobs", None) or {}).get(conversation_id) or {}
+            wires = get_bg_task_registry().compute_wires(
+                blobs.get("k_conv_blob") or "", blobs.get("k_agent_blob") or ""
+            )
+            for k in ("k_conv_wire", "k_agent_wire"):
+                if wires.get(k):
+                    event[k] = wires[k]
+        except Exception:
+            pass
+        return {"ok": bool(get_bg_task_registry().emit_async_event(event))}
 
     def set_executor_config(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         current = self.config_store.load()
@@ -5390,6 +5451,32 @@ class RuntimeService:
                 {"windowId": a.get("window_id"), "conversationId": a.get("target_conversation_id"), "active": bool(a.get("active"))},
                 conversation_id=cid,
             )
+        if tool_name == "local_browser_wait_change":
+            bg = bool(a.get("background"))
+            try:
+                secs = int(a.get("timeout_seconds") or (600 if bg else 90))
+            except (TypeError, ValueError):
+                secs = 600 if bg else 90
+            secs = max(1, min(1800, secs))
+            until = a.get("until") if isinstance(a.get("until"), dict) else {}
+            args = {
+                "window_id": a.get("window_id"),
+                "until": until,
+                "timeout_seconds": secs,
+                "poll_interval_ms": a.get("poll_interval_ms"),
+                "background": bg,
+            }
+            # **阻塞式必须显式放大 bridge 超时**：call_browser 默认 60s、其余浏览器工具传 30s，
+            # 不放大的话等待还没到点，这一跳就先断了。+15s 余量给最后一次采样与回包。
+            # 后台式立刻返回，用短超时即可。
+            return call_browser(
+                "wait.change",
+                args,
+                timeout=20.0 if bg else float(secs) + 15.0,
+                conversation_id=cid,
+            )
+        if tool_name == "local_browser_wait_cancel":
+            return call_browser("wait.cancel", {"wait_id": a.get("wait_id")}, timeout=15.0, conversation_id=cid)
         if tool_name == "local_browser_unshare_window":
             return call_browser(
                 "window.unshare",

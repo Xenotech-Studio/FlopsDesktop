@@ -473,6 +473,10 @@ def build_handler(
                 if path == "/core/browser/download_event":
                     _json_response(self, 200, service.report_browser_download_event(payload))
                     return
+                # 「等待画面变化」后台模式的结果回报，与 download_event 同形同通道。
+                if path == "/core/browser/wait_event":
+                    _json_response(self, 200, service.report_browser_wait_event(payload))
+                    return
                 if path == "/core/auth/login":
                     _json_response(self, 200, service.login(payload))
                     return
