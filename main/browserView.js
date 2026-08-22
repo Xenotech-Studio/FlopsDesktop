@@ -2529,14 +2529,15 @@ async function rectForRef(win, ref) {
     const r = el.getBoundingClientRect();
     return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, tag: el.tagName.toLowerCase() };
   })()`;
-  return jsInWin(win, js);
+  // 有上限：渲染器没响应时不该无声地拖到 bridge 超时（见 waitForPaintFrame 注释）。
+  return jsInWinBounded(win, js, 5000);
 }
 
 /** agent 点击/输入时对目标 ref 注入瞬态高亮（outline+pulse）+ 平滑 scrollIntoView。 */
 async function highlightRef(win, ref) {
   try {
     const sel = refSelectorLiteral(ref);
-    await jsInWin(
+    await jsInWinBounded(
       win,
       `(() => {
         const el = document.querySelector(${sel});
@@ -2648,9 +2649,17 @@ async function clickRef(win, ref) {
  *  样式计算 + 布局 + 提交。hover 触发的 UI 往往不是同步出现的（CSS transition、
  *  React 的 onMouseEnter → setState → 重渲染都要至少一帧），不等这一下就返回，
  *  agent 紧接着的 read 会读到「悬停前」的 DOM，白跑一趟还以为元素不存在。 */
+/** 等一帧真正画出来。**必须有上限**：requestAnimationFrame 在窗口不合成时（非活动标签停在
+ *  HIDDEN_ORIGIN、被系统遮挡、渲染器忙成一团）根本不会回调，那句 await 就永远挂着。
+ *  这是"hover 明明生效了、工具却超时"的头号嫌疑：鼠标事件早已派发出去（菜单都弹出来了），
+ *  卡住的是它后面这一步。等不到帧不是错误——最多是快照拍早了一点，直接往下走即可。 */
 async function waitForPaintFrame(win) {
   try {
-    await jsInWin(win, `new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))`);
+    await jsInWinBounded(
+      win,
+      `new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))`,
+      1500,
+    );
   } catch (_e) {}
 }
 
@@ -2838,6 +2847,46 @@ async function settleDialog(win, ms = 150) {
 }
 
 /** 页面动作类命令的统一返回补充：把弹窗状态挂上去。 */
+/** 页内 JS 超时（executeJavaScript 拿不回来）时的**结构化答复**。
+ *
+ *  **要害是先看有没有挂起的对话框**。页面 alert/confirm/prompt 被我们用**同步 XHR** 接管
+ *  （DIALOG_OVERRIDE_JS，`x.open(url, false)` 那一行就是"页面冻住等人点"的全部实现），
+ *  它会把渲染器的 **JS 主线程整个阻塞**到应答到达为止。这时候：
+ *    · 已经画出来的内容照常显示、动画照常（所以人看着"页面很流畅、菜单瞬间就弹出来了"）；
+ *    · 但**任何 executeJavaScript 都排不进去**——不是超时那么简单，是**永远不会执行**；
+ *    · 于是这一条之后的每一次 read / query / 快照全部跟着挂，直到页面被刷新。
+ *  这正是"hover 瞬间生效 → 快照超时 → 后续 query 全挂 → 刷新才好"的完整链条。
+ *
+ *  jsInWinBounded 的超时只是**我们不等了**，底层那次调用仍排在渲染器队列里（没有取消 API），
+ *  所以光加超时治不了级联，必须把真正的原因告诉调用方——而对话框这种是**一句话就能解开的**。 */
+function rendererStuckResult(win, extra) {
+  const pending = (win && win.pendingDialog) || null;
+  if (pending) {
+    return {
+      ok: false,
+      renderer_blocked_by_dialog: true,
+      pendingDialog: pending,
+      ...extra,
+      error:
+        `这个页面弹出了一个 ${pending.type || "对话框"} 正等着应答，页面的 JS 线程被它冻住了` +
+        `（所以读取/查询全都超时，但画面看起来一切正常）。` +
+        `内容：${String(pending.message || "").slice(0, 200)}。` +
+        `用 local_browser_handle_dialog 应答它（accept true/false），应答完页面立刻恢复，不用刷新。`,
+    };
+  }
+  return {
+    ok: false,
+    renderer_unresponsive: true,
+    ...extra,
+    error:
+      "这个标签页的 JS 线程没有响应：页面里可能有脚本在死循环，或有被接管的对话框没应答完。" +
+      "注意画面可能看起来完全正常——已经画出来的内容不受影响。" +
+      "先用 local_browser_get_state 看看有没有 pendingDialog（有就用 local_browser_handle_dialog 应答）；" +
+      "没有的话用 local_browser_navigate(action=\"reload\") 重新加载这个页面——重载走浏览器进程，" +
+      "不需要那条卡住的 JS 线程配合，是最轻的恢复手段；再不行才 local_browser_tabs(op=close) 关掉重开。",
+  };
+}
+
 function withDialogState(win, res, overridden) {
   return {
     ...res,
@@ -3154,7 +3203,14 @@ async function runCommand(command, a, gkey, ctx) {
       if (resolved.error) return { ok: false, error: resolved.error };
       const win = resolved.win;
       if (isAgent) win.lastAgentAt = nowMs();
-      const snap = await jsInWin(win, SNAPSHOT_JS(a.max_chars || 6000, a.max_elements || 120));
+      // 有上限：渲染器卡死时无界版会一路拖到 bridge 的 30s 超时，agent 只拿到一句含糊的
+      // timed out，既不知道发生了什么、也不知道能做什么。超时改成**结构化**的答复。
+      const snap = await jsInWinBounded(win, SNAPSHOT_JS(a.max_chars || 6000, a.max_elements || 120), 15000);
+      if (!snap) {
+        // 走统一判定：**先看是不是被挂起的对话框冻住的**——那是最常见的原因，而且一句
+        // handle_dialog 就能解开，不该笼统报成"渲染进程没响应"让 agent 去关标签页。
+        return rendererStuckResult(win, { id: win.id, window_id: globalWindowId(win.id) });
+      }
       return { ok: true, id: win.id, window_id: globalWindowId(win.id), ...snap };
     }
     case "dialog.handle": {
@@ -3183,10 +3239,16 @@ async function runCommand(command, a, gkey, ctx) {
       if (resolved.error) return { ok: false, error: resolved.error };
       const win = resolved.win;
       if (isAgent) win.lastAgentAt = nowMs();
-      const res = await jsInWin(
+      const res = await jsInWinBounded(
         win,
         QUERY_JS({ selector: a.selector, text: a.text, limit: Math.min(Number(a.limit) || 50, 200) }),
+        12000,
       );
+      if (!res) {
+        // 走统一判定：**先看是不是被挂起的对话框冻住的**——那是最常见的原因，而且一句
+        // handle_dialog 就能解开，不该笼统报成"渲染进程没响应"让 agent 去关标签页。
+        return rendererStuckResult(win, { id: win.id, window_id: globalWindowId(win.id) });
+      }
       if (res && res.error) return { ok: false, error: res.error };
       return { ok: true, id: win.id, window_id: globalWindowId(win.id), ...res };
     }
@@ -3222,12 +3284,42 @@ async function runCommand(command, a, gkey, ctx) {
         await highlightRef(win, a.ref);
       }
       const res = await hoverRef(win, a.ref);
+      // **hover 同样要过一遍对话框关**（此前只有 click / type / press_key 做了，是个漏网）。
+      // 站点的 hover 处理器一样可能弹 confirm/alert —— 而弹窗被我们用同步 XHR 接管，它会把
+      // 渲染器的 JS 主线程整个冻住：画面照常（菜单瞬间就弹出来了），但**此后任何
+      // executeJavaScript 都排不进去**，于是下面这份快照连同后续每一次 read/query 全部超时，
+      // 直到有人刷新页面。settleDialog 给它一拍时间显形，withDialogState 把 pendingDialog
+      // 挂进返回值——agent 因此能直接看到"有个对话框在等你"，一句 handle_dialog 就解开了。
+      await settleDialog(win);
+      // 快照**必须有上限**：鼠标事件在 hoverRef 里早就派发出去了（hover 已经生效），
+      // 若在这一步无界地等 SNAPSHOT，页面正忙（菜单展开动画、大 DOM、乃至渲染器卡死）时
+      // 就会一路拖到 bridge 的 30s 超时，agent 得到的是一句含糊的 timed out ——
+      // 而它眼里"hover 明明成功了"。宁可少给一份快照，也不能把已经成功的操作报成失败。
       // **顺带回一份刷新后的快照**。hover 的全部意义就是让原本不存在的元素冒出来，
       // 只回「悬停成功」等于把最关键的产物扣下了 —— agent 还得再调一次 read，而这中间
       // 鼠标可能已经不在那儿了（下一条命令的 mouseMoved 会把 hover 状态带走），
       // 新按钮转瞬即逝。趁鼠标还停在原处把清单取回来，ref 也才对得上。
-      const snap = await jsInWin(win, SNAPSHOT_JS(a.max_chars || 6000, a.max_elements || 120));
-      return { ...res, id: win.id, ...snap };
+      const snap = await jsInWinBounded(win, SNAPSHOT_JS(a.max_chars || 6000, a.max_elements || 120), 8000);
+      if (!snap) {
+        // 快照没取回来时，**先问清楚是不是被对话框冻住的**（rendererStuckResult 会看 pendingDialog）：
+        // 那是最常见、也是唯一"一句话就能解开"的原因。hover 本身是成功的，所以 ok 保持 true，
+        // 只标注快照缺席 —— 不能把已经生效的操作报成失败。
+        const stuck = rendererStuckResult(win, {});
+        return withDialogState(
+          win,
+          {
+            ...res,
+            id: win.id,
+            window_id: globalWindowId(win.id),
+            snapshot_timed_out: true,
+            note:
+              "hover 已经派发成功（页面通常已经响应了），但随后的页面快照 8 秒内没取回来。" +
+              stuck.error,
+          },
+          takeOverriddenDialog(win),
+        );
+      }
+      return withDialogState(win, { ...res, id: win.id, ...snap }, takeOverriddenDialog(win));
     }
     case "type": {
       // 用 execCommand 预解析的目标窗口（ctx.targetWin）—— 护盾就是罩在它身上的，
