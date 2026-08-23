@@ -4,6 +4,7 @@
     "date": "developing",
     "changes": [
       "Cocoder模式agent可自由操控交互式终端",
+      "Cocoder 支持图片/视频/PDF 内联预览",
       "Cobrowser浏览器协同功能完善和稳定性提升",
       "修复后台任务完成提醒在对话中重复显示",
       "Cowriter 块级拖拽优化，不再卡顿",
