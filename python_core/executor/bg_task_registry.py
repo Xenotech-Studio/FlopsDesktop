@@ -301,6 +301,32 @@ class BgTaskRegistry:
                 file=sys.stderr,
             )
 
+    @staticmethod
+    def _subagent_fields(snap: Dict[str, Any]) -> Dict[str, Any]:
+        """子 agent 型任务（kind=="subagent"）特有的上报字段，仅在有值时出现。
+
+        服务端据 `kind`/`task_id` 判定这是异步 sub agent，据 `session_id` 把完成信号挂回
+        subagent 会话注册表（普通命令型后台任务无这些字段，payload 形状不变）。
+        """
+        if snap.get("kind") != "subagent":
+            return {}
+        out: Dict[str, Any] = {"kind": "subagent"}
+        for k in (
+            "subagent_kind",
+            "session_id",
+            "agent_cwd",
+            "prompt_preview",
+            "model",
+            "result_text",
+            "pending_question",
+            "interrupted_for_question",
+            "agent_ok",
+        ):
+            v = snap.get(k)
+            if v not in (None, "", False):
+                out[k] = v
+        return out
+
     def _build_started_payload(self, task_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
             r = self._tasks.get(task_id)
@@ -318,6 +344,7 @@ class BgTaskRegistry:
             "user_id": snap.get("user_id", ""),
             "device_id": snap.get("device_id", ""),
             "started_at": snap.get("started_at", ""),
+            **self._subagent_fields(snap),
         }
 
     def _build_finished_payload(self, task_id: str) -> Optional[Dict[str, Any]]:
@@ -368,6 +395,7 @@ class BgTaskRegistry:
             "user_id": snap.get("user_id", ""),
             "device_id": snap.get("device_id", ""),
             "ended_at": snap.get("ended_at", ""),
+            **self._subagent_fields(snap),
             **wires,
         }
 
@@ -481,6 +509,7 @@ class BgTaskRegistry:
             "conversation_id": conversation_id,
             "user_id": user_id,
             "device_id": device_id,
+            "kind": "command",
             # K_user-包裹的密钥 blob（仅加密对话有），下划线前缀：不进 task_finished 快照，
             # 只在 _build_finished_payload 里喂给 wire_provider 算 wire。
             "_k_conv_blob": (k_conv_blob or "").strip(),
@@ -530,6 +559,9 @@ class BgTaskRegistry:
         device_id: str = "",
         k_conv_blob: str = "",
         k_agent_blob: str = "",
+        kind: str = "command",
+        extra: Optional[Dict[str, Any]] = None,
+        finalize_hook: Optional[Callable[[], Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Adopt 一个已经由调用方（runtime_service 走 run_via_user_shell）起好的进程/PTY job。
 
@@ -537,6 +569,13 @@ class BgTaskRegistry:
         已在跑的 _PtyJob（$SHELL -il + PTY，与前台同一 launcher），输出由外部 reader 线程边读边写日志，
         因此额外托管 reader_thread + log_fp，交给 _watch_proc 在退出时收尾。生命周期（watcher / task_finished /
         stop 走进程组 / GC / atexit）与 spawn() 完全一致。
+
+        kind / extra / finalize_hook（子 agent 异步化引入）：
+        - kind="subagent" 让 task_started / task_finished 额外带 subagent 字段（session_id 等）。
+        - extra 是登记时就已知的公开字段（subagent_kind / prompt_preview / agent_cwd …）。
+        - finalize_hook 在进程退出、状态定稿之后、发 task_finished 之前调用一次，返回值合并进
+          记录 —— 给调用方一个「收尾解析（session_id / 结论摘要 / 待答问题）」的钩子，保证这些
+          字段一定赶得上同一条 task_finished。抛异常只记 warning，不阻断事件发送。
         """
         tid = (task_id or uuid.uuid4().hex).strip() or uuid.uuid4().hex
         started_at = _now_iso()
@@ -559,6 +598,7 @@ class BgTaskRegistry:
             "conversation_id": conversation_id,
             "user_id": user_id,
             "device_id": device_id,
+            "kind": (kind or "command").strip() or "command",
             "_k_conv_blob": (k_conv_blob or "").strip(),
             "_k_agent_blob": (k_agent_blob or "").strip(),
             "_proc": proc,
@@ -566,7 +606,14 @@ class BgTaskRegistry:
             "_log_fp": log_fp,
             "_finished_event": finished_event,
             "_finished_emitted": False,
+            "_finalize_hook": finalize_hook,
         }
+        if isinstance(extra, dict):
+            for k, v in extra.items():
+                ks = str(k)
+                if ks.startswith("_") or ks in record:
+                    continue
+                record[ks] = v
         with self._lock:
             self._tasks[tid] = record
 
@@ -590,6 +637,52 @@ class BgTaskRegistry:
             "cwd": cwd,
             "started_at": started_at,
         }
+
+    def update_task_fields(
+        self,
+        task_id: str,
+        fields: Dict[str, Any],
+        *,
+        reemit_started: bool = False,
+    ) -> bool:
+        """把若干公开字段合并进任务记录（下划线开头的私字段一律拒绝）。
+
+        典型用法：CLI 子 agent 起来后从 stream-json 首行拿到 session_id，回填进记录并
+        `reemit_started=True` 让服务端补上这条关联（task_started 服务端幂等，重发安全）。
+        任务已结束（非 running）时只更新记录、不重发 started。
+        """
+        if not task_id or not isinstance(fields, dict) or not fields:
+            return False
+        with self._lock:
+            r = self._tasks.get(task_id)
+            if r is None:
+                return False
+            for k, v in fields.items():
+                ks = str(k)
+                if ks.startswith("_"):
+                    continue
+                r[ks] = v
+            still_running = r.get("status") == "running"
+        if reemit_started and still_running:
+            self._emit_started(task_id)
+        return True
+
+    def _run_finalize_hook(self, task_id: str) -> None:
+        """进程退出、状态定稿后、发 task_finished 之前跑一次调用方的收尾钩子。"""
+        with self._lock:
+            r = self._tasks.get(task_id)
+            hook = r.get("_finalize_hook") if r is not None else None
+            if r is not None:
+                r.pop("_finalize_hook", None)
+        if hook is None:
+            return
+        try:
+            got = hook()
+        except Exception as e:
+            print(f"[bg_task_registry] finalize_hook failed for {task_id}: {e}", file=sys.stderr)
+            return
+        if isinstance(got, dict) and got:
+            self.update_task_fields(task_id, got)
 
     def _watch_proc(self, task_id: str) -> None:
         with self._lock:
@@ -639,6 +732,9 @@ class BgTaskRegistry:
                 ev = r.get("_finished_event")
             else:
                 ev = None
+        # 收尾钩子先跑（子 agent 在这里解析 session_id / 结论摘要 / 待答问题），保证这些字段
+        # 赶得上同一条 task_finished；再置 finished_event，让 wait_task 拿到的也是定稿快照。
+        self._run_finalize_hook(task_id)
         if ev is not None:
             ev.set()
         # 尝试发送；发送失败时记录留在表里，下次 set_async_event_sender 重接会重发

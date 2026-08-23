@@ -1022,6 +1022,32 @@ def _cursor_agent_total_cap_seconds(raw: Any) -> int:
     return max(0, min(v, _TOOL_TIMEOUT_CAP_SEC))
 
 
+def _subagent_session_id_wait_seconds(raw: Any, default: float) -> float:
+    """后台 spawn 时为拿 session_id 的有界等待秒数；非法/缺省用 default，上限 60s。
+
+    0（或负）表示完全不等——纯 task_id 模式，session_id 全靠事后补挂。
+    """
+    if raw is None or (isinstance(raw, str) and not str(raw).strip()):
+        return float(default)
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return float(default)
+    return max(0.0, min(v, 60.0))
+
+
+def _claude_agent_env() -> Dict[str, str]:
+    """跑 claude CLI 用的环境变量。
+
+    claude 在 root 下拒绝 --dangerously-skip-permissions(=bypassPermissions)，除非声明受控沙箱。
+    专用算力执行端（如 Kiri4090）常以 root 跑，本就要全权自动 → 注入 IS_SANDBOX=1 放行。
+    """
+    env = dict(os.environ)
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        env.setdefault("IS_SANDBOX", "1")
+    return env
+
+
 class RuntimeService:
     def __init__(self, store: SessionStore, config_store: AppConfigStore):
         self.store = store
@@ -4358,6 +4384,347 @@ class RuntimeService:
         summary = run_summary.build_run_summary(project_path)
         return {"ok": True, "project_path": str(project_path), "run_summary": summary}
 
+    # ── CLI 子 agent 异步（后台）spawn ────────────────────────────────────────
+    # track=notify/none 时服务端下发 background=true：CLI 进程交给 bg_task_registry 托管，
+    # 脱离本轮对话独立跑，工具**立刻返回 task_id**（尽量连 session_id 一起）。完成时由 registry
+    # 发 task_finished（带 conversation_id=spawner / session_id / 结论摘要 / 可选 k_conv_wire）回收。
+    #
+    # session_id 时序（实测 claude 2.1.239，Windows）：stream-json 首行 system/init 就带 session_id，
+    # spawn 后约 2.15s 到达；~/.claude/projects/<enc-cwd>/<sid>.jsonl 落盘约 2.26s（晚 0.11s）。
+    # 故取 stdout 为最早、最可靠来源；下面按此做**有界等待**，超时则只回 task_id，
+    # session_id 稍后经 update_task_fields + 重发 task_started 补齐（服务端 SADD 幂等）。
+    _SUBAGENT_SESSION_ID_WAIT_SEC = 20.0
+
+    def _run_agent_background(
+        self,
+        *,
+        agent_kind: str,
+        cli_mod: Any,
+        payload: Dict[str, Any],
+        shell_cmd: str,
+        cwd_path: Path,
+        cwd_input: str,
+        prompt: str,
+        env: Dict[str, str],
+        resume_session_id: Optional[str],
+        task_context: Optional[Dict[str, Any]] = None,
+        task_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """把 claude / cursor CLI 子 agent 起成后台任务，立即返回句柄。
+
+        与前台路径共用同一条 launcher（run_via_user_shell）与同一套 stream-json 解析，唯一区别是
+        「不 wait」：reader 线程边读边把原始 stream-json 落到 ~/.flops/tasks/<task_id>.log，同时喂
+        增量解析器攒 session_id / agent blocks / 模型 / AskUserQuestion 状态；进程退出后由 registry
+        的 finalize_hook 定稿这些字段，随 task_finished 一起上报。
+        """
+        blocks_init = getattr(cli_mod, f"{agent_kind}_agent_blocks_init")
+        feed_blocks = getattr(cli_mod, f"{agent_kind}_feed_agent_blocks")
+        finalize_blocks = getattr(cli_mod, f"{agent_kind}_finalize_agent_blocks")
+        extract_session_id = getattr(cli_mod, f"extract_{agent_kind}_session_id")
+        persist_session = getattr(cli_mod, f"persist_{agent_kind}_session")
+
+        stream_idle_timeout_seconds = _executor_timeout_seconds(payload.get("stream_idle_timeout_seconds"))
+        max_total_seconds = _cursor_agent_total_cap_seconds(payload.get("timeout_seconds"))
+        sid_wait_seconds = _subagent_session_id_wait_seconds(
+            payload.get("session_id_wait_seconds"), self._SUBAGENT_SESSION_ID_WAIT_SEC
+        )
+
+        tid = (task_id or uuid.uuid4().hex).strip() or uuid.uuid4().hex
+        log_path = default_task_log_dir() / f"{tid}.log"
+        try:
+            log_fp = open(log_path, "ab", buffering=0)
+        except Exception as e:
+            return {
+                "ok": False,
+                "background": True,
+                "agent_type": agent_kind,
+                "error": f"open background log failed: {e}",
+                "cwd": str(cwd_path),
+            }
+
+        start_time = time.time()
+        blocks_state = blocks_init()
+        line_buf: List[str] = [""]
+        session_ready = threading.Event()
+        state: Dict[str, Any] = {
+            "session_id": None,
+            "session_attached": False,
+            "model": None,
+            "last_chunk_time": start_time,
+            "ask_uq_seen": False,
+            "ask_uq_tid": None,
+            "ask_uq_seen_at": 0.0,
+            "ask_uq_resolved": False,
+            "ask_uq_interrupted": False,
+            "stopped_reason": "",
+        }
+        registry = get_bg_task_registry()
+
+        def _attach_session_id(sid: str) -> None:
+            """把 session_id 回填进任务记录并重发 task_started（服务端幂等），只成功一次。
+
+            sink 线程可能在 register() 之前就拿到 sid（理论窗口极小），那次 update 会因记录不存在
+            而失败——主线程 register 之后与 finalize 时各补一次，三处任一成功即可。
+            """
+            if not sid or state.get("session_attached"):
+                return
+            if registry.update_task_fields(tid, {"session_id": sid}, reemit_started=True):
+                state["session_attached"] = True
+
+        def _bg_sink(text: str) -> None:
+            try:
+                log_fp.write(text.encode("utf-8", "replace"))
+            except Exception:
+                pass
+            state["last_chunk_time"] = time.time()
+            line_buf[0] += text
+            while "\n" in line_buf[0]:
+                line, line_buf[0] = line_buf[0].split("\n", 1)
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped)
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                if not state["session_id"]:
+                    sid = obj.get("session_id")
+                    if isinstance(sid, str) and sid:
+                        state["session_id"] = sid
+                        self._mark_agent_session_running(agent_kind, sid)
+                        # 后台档在**开跑时**就落会话索引（不等收尾）：subagent_find_sessions 立刻可见。
+                        try:
+                            persist_session(cwd_path, cwd_input or ".", sid, prompt)
+                        except Exception:
+                            pass
+                        _attach_session_id(sid)
+                        session_ready.set()
+                if not state["model"]:
+                    _m = obj.get("model") if obj.get("type") == "system" else None
+                    if not _m:
+                        _msg = obj.get("message")
+                        _m = _msg.get("model") if isinstance(_msg, dict) else None
+                    if isinstance(_m, str) and _m:
+                        state["model"] = _m
+                try:
+                    feed_blocks(obj, blocks_state)
+                except Exception:
+                    pass
+                # AskUserQuestion（claude 专有）：headless 下会被当场取消，与前台同策——落定即打断，
+                # 不让它继续「看起来被取消了…」地说下去；待答问题随 task_finished 结构化上报。
+                if agent_kind == "claude":
+                    if not state["ask_uq_seen"]:
+                        _uq = claude_cli.claude_obj_askuq_tool_id(obj)
+                        if _uq:
+                            state["ask_uq_seen"] = True
+                            state["ask_uq_tid"] = _uq
+                            state["ask_uq_seen_at"] = time.time()
+                    elif not state["ask_uq_resolved"]:
+                        _blk = (blocks_state.get("tool_index") or {}).get(state.get("ask_uq_tid"))
+                        if _blk is not None and _blk.get("status") == "completed":
+                            state["ask_uq_resolved"] = True
+
+        stop_reader = threading.Event()
+        try:
+            proc, reader_thread, _ = run_via_user_shell(
+                shell_cmd,
+                str(cwd_path),
+                env=env,
+                stream_sender=_bg_sink,
+                stop_event=stop_reader,
+                retain_output=False,
+                pipe_encoding="utf-8",
+                background=True,
+            )
+            reader_thread.start()
+        except Exception as e:
+            try:
+                log_fp.close()
+            except Exception:
+                pass
+            self._unmark_agent_session_running(agent_kind, resume_session_id)
+            return {
+                "ok": False,
+                "background": True,
+                "agent_type": agent_kind,
+                "error": f"spawn background {agent_kind} agent failed: {e}",
+                "cwd": str(cwd_path),
+            }
+
+        def _terminate(reason: str) -> None:
+            state["stopped_reason"] = reason
+            stop_reader.set()
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+        def _bg_watchdog() -> None:
+            """前台 while 循环的后台等价物：空闲/总时长超时与 AskUserQuestion 打断。"""
+            while True:
+                if proc.poll() is not None:
+                    return
+                now = time.time()
+                if state["ask_uq_resolved"] or (
+                    state["ask_uq_seen"] and (now - state["ask_uq_seen_at"]) > 3.0
+                ):
+                    state["ask_uq_interrupted"] = True
+                    _terminate("ask_user_question")
+                    return
+                if (now - state["last_chunk_time"]) >= stream_idle_timeout_seconds:
+                    _terminate("idle_timeout")
+                    return
+                if max_total_seconds > 0 and (now - start_time) >= max_total_seconds:
+                    _terminate("total_timeout")
+                    return
+                time.sleep(0.5)
+
+        def _bg_finalize() -> Dict[str, Any]:
+            """进程退出后、task_finished 发出前定稿：session_id / 结论摘要 / 待答问题 / 模型。"""
+            try:
+                blocks = finalize_blocks(blocks_state)
+            except Exception:
+                blocks = list(blocks_state.get("blocks") or [])
+            sid = str(state.get("session_id") or "")
+            if not sid:
+                # 兜底：整份 stream-json 都在日志里，从落盘内容回捞一次
+                try:
+                    with open(log_path, "rb") as f:
+                        f.seek(0, os.SEEK_END)
+                        size = f.tell()
+                        f.seek(max(0, size - 262144))
+                        raw = f.read().decode("utf-8", errors="replace")
+                    sid = extract_session_id(raw) or ""
+                except Exception:
+                    sid = ""
+                if sid:
+                    try:
+                        persist_session(cwd_path, cwd_input or ".", sid, prompt)
+                    except Exception:
+                        pass
+            _attach_session_id(sid)
+            self._unmark_agent_session_running(agent_kind, sid or None)
+            self._unmark_agent_session_running(agent_kind, resume_session_id)
+
+            rec = registry.get_task(tid) or {}
+            exit_code = rec.get("exit_code")
+            ask_uq_interrupted = bool(state.get("ask_uq_interrupted"))
+            out: Dict[str, Any] = {
+                "agent_ok": bool(exit_code == 0 or ask_uq_interrupted),
+                "stopped_reason": state.get("stopped_reason") or "",
+            }
+            if sid:
+                out["session_id"] = sid
+            if state.get("model"):
+                out["model"] = state["model"]
+            if agent_kind == "claude":
+                try:
+                    pq = claude_cli.claude_extract_pending_question(blocks)
+                except Exception:
+                    pq = None
+                if pq:
+                    out["pending_question"] = pq
+                    out["interrupted_for_question"] = True
+                    try:
+                        blocks = claude_cli.claude_truncate_blocks_at_askuq(blocks)
+                    except Exception:
+                        pass
+            texts = [
+                str(b.get("content") or "")
+                for b in blocks
+                if isinstance(b, dict) and b.get("type") == "text"
+            ]
+            result_text = "\n".join(t for t in texts if t).strip()
+            if result_text:
+                # 结论摘要给服务端渲染「子 agent 完成」卡用；正文全量仍在会话里可查，这里只带尾部。
+                out["result_text"] = result_text[-4000:]
+            return out
+
+        session_bg = self.store.load()
+        user_id_bg = session_bg.user_id if session_bg else ""
+        device_info_bg = self._device_info()
+        conversation_id_bg = str(
+            payload.get("_conversation_id")
+            or ((task_context or {}).get("conversation_id") if isinstance(task_context, dict) else "")
+            or ""
+        ).strip()
+        prompt_preview = (prompt or "").strip()[:120]
+        try:
+            spawn_info = registry.register(
+                task_id=tid,
+                proc=proc,
+                log_path=log_path,
+                reader_thread=reader_thread,
+                log_fp=log_fp,
+                command=f"{agent_kind} agent (background)",
+                cwd=str(cwd_path),
+                description=f"{agent_kind} 子 agent：{prompt_preview[:60]}",
+                conversation_id=conversation_id_bg,
+                user_id=user_id_bg,
+                device_id=device_info_bg.get("device_id", ""),
+                k_conv_blob=str(payload.get("_k_conv_blob") or "").strip(),
+                k_agent_blob=str(payload.get("_k_agent_blob") or "").strip(),
+                kind="subagent",
+                extra={
+                    "subagent_kind": agent_kind,
+                    "agent_cwd": str(cwd_path),
+                    "prompt_preview": prompt_preview,
+                    "session_id": str(state.get("session_id") or resume_session_id or ""),
+                },
+                finalize_hook=_bg_finalize,
+            )
+        except Exception as e:
+            _terminate("register_failed")
+            return {
+                "ok": False,
+                "background": True,
+                "agent_type": agent_kind,
+                "error": f"register background {agent_kind} agent failed: {e}",
+                "cwd": str(cwd_path),
+            }
+
+        threading.Thread(
+            target=_bg_watchdog, name=f"bg-subagent-watch-{tid[:8]}", daemon=True
+        ).start()
+
+        # register 之后补一次：覆盖 sink 抢在 register 之前拿到 sid 的窗口
+        if state.get("session_id"):
+            _attach_session_id(str(state["session_id"]))
+        # 有界等待 session_id：实测 ~2.2s 到；等不到就先只回 task_id，稍后由 sink 补挂
+        if not state.get("session_id") and sid_wait_seconds > 0:
+            session_ready.wait(timeout=sid_wait_seconds)
+            if state.get("session_id"):
+                _attach_session_id(str(state["session_id"]))
+
+        session_id_out = str(state.get("session_id") or resume_session_id or "")
+        result: Dict[str, Any] = {
+            "ok": True,
+            "background": True,
+            "agent_type": agent_kind,
+            "task_id": spawn_info["task_id"],
+            "pid": spawn_info["pid"],
+            "log_path": spawn_info["log_path"],
+            "cwd": str(cwd_path),
+            "started_at": spawn_info["started_at"],
+            "executor_via_user_shell": True,
+        }
+        if session_id_out:
+            result["session_id"] = session_id_out
+            result["note"] = (
+                f"{agent_kind} 子 agent 已在后台独立运行（task_id={tid}），不占用本轮对话；"
+                f"完成后经 task_finished 回收。期间可用 subagent_get_session 查 session_id={session_id_out}。"
+            )
+        else:
+            result["session_id_pending"] = True
+            result["note"] = (
+                f"{agent_kind} 子 agent 已在后台独立运行（task_id={tid}），但 {sid_wait_seconds:.0f}s 内"
+                f"还没拿到 session_id（CLI 启动偏慢）。稍后会随 task_started/task_finished 补上，"
+                f"届时用 task_id 关联即可。"
+            )
+        return result
+
     def run_cursor_agent(
         self,
         payload: Dict[str, Any],
@@ -4398,6 +4765,21 @@ class RuntimeService:
             resume_session_id=resume_session_id,
             prompt=prompt,
         )
+        # 异步档（服务端 track=notify/none → background=true）：交给 bg_task_registry 托管，立即返回
+        if bool(payload.get("background")):
+            return self._run_agent_background(
+                agent_kind="cursor",
+                cli_mod=cursor_cli,
+                payload=payload,
+                shell_cmd=shell_cmd,
+                cwd_path=cwd_path,
+                cwd_input=cwd_input,
+                prompt=prompt,
+                env=dict(os.environ),
+                resume_session_id=resume_session_id,
+                task_context=task_context,
+                task_id=task_id,
+            )
         proc: Optional[Any] = None
         result_holder: Dict[str, str] = {}
         start_time = time.time()
@@ -4651,6 +5033,21 @@ class RuntimeService:
             resume_session_id=resume_session_id,
             prompt=prompt,
         )
+        # 异步档（服务端 track=notify/none → background=true）：交给 bg_task_registry 托管，立即返回
+        if bool(payload.get("background")):
+            return self._run_agent_background(
+                agent_kind="claude",
+                cli_mod=claude_cli,
+                payload=payload,
+                shell_cmd=shell_cmd,
+                cwd_path=cwd_path,
+                cwd_input=cwd_input,
+                prompt=prompt,
+                env=_claude_agent_env(),
+                resume_session_id=resume_session_id,
+                task_context=task_context,
+                task_id=task_id,
+            )
         proc: Optional[Any] = None
         result_holder: Dict[str, str] = {}
         start_time = time.time()
@@ -4758,11 +5155,7 @@ class RuntimeService:
         if use_stream and stream_sender:
             stream_for_shell = _claude_chunk_sender
 
-        # claude 在 root 下拒绝 --dangerously-skip-permissions(=bypassPermissions)，除非声明受控沙箱。
-        # 专用算力执行端(如 Kiri4090)常以 root 跑，本就要全权自动 → 注入 IS_SANDBOX=1 放行。
-        _claude_env = dict(os.environ)
-        if hasattr(os, "geteuid") and os.geteuid() == 0:
-            _claude_env.setdefault("IS_SANDBOX", "1")
+        _claude_env = _claude_agent_env()
         try:
             proc, reader_thread, result_holder = run_via_user_shell(
                 shell_cmd,
@@ -5698,6 +6091,15 @@ class RuntimeService:
             return self.local_url_to_workspace_file(arguments, meta_sender=meta_sender)
         if tool_name == "local_flowdrive_download":
             return self.flowdrive_download(arguments)
+        if tool_name in ("local_claude_agent", "local_cursor_agent") and isinstance(arguments, dict) and bool(
+            arguments.get("background")
+        ):
+            # 异步子 agent：task_finished 要按 conversation_id 定向回 spawner 对话，经私字段透传
+            # （与 local_exec_command 后台分支同策）。
+            arguments = dict(arguments)
+            arguments["_conversation_id"] = (
+                (task or {}).get("conversation_id") if isinstance(task, dict) else ""
+            ) or ""
         if tool_name == "local_cursor_agent":
             tid = (task or {}).get("task_id") if isinstance(task, dict) else None
             return self.run_cursor_agent(arguments, task_context=task, stream_sender=stream_sender, task_id=tid, meta_sender=meta_sender)
@@ -5760,6 +6162,9 @@ class RuntimeService:
         caps = self._base_executor_capabilities()
         caps.extend([
             "executor.command.background",
+            # 子 agent 异步 spawn（S3A）：服务端据此才敢给 local_claude_agent / local_cursor_agent
+            # 下发 background=true（track=notify/none）。老执行端无此能力 → 服务端退回同步档。
+            "executor.subagent.background",
             "executor.skills.invoke",
             "executor.task.list",
             "executor.task.stop",
