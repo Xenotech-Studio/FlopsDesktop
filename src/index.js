@@ -934,6 +934,9 @@ function App() {
           // Core 列表已在 Python 侧解密 title，侧栏项目分组直接用这份数据，不再直连网关拉取。
           flowtask_project_id: c.flowtask_project_id ?? null,
           flowtask_folder_id: c.flowtask_folder_id ?? null,
+          // S9 加密子对话：Core 解不开时标 'need_parent'（钥匙在发起它的那个对话手里）。
+          // 不透传的话侧栏只能显示服务端哨兵 [encrypted title]，用户无从知道该怎么办。
+          locked_reason: c.locked_reason ?? null,
         })),
       );
       /**
@@ -985,6 +988,16 @@ function App() {
       setError(e.message || String(e));
     }
   }
+
+  // S9：打开父对话时 Core 顺带解出了它名下子对话的 K_conv（见 runtime_service
+  // decrypt_subagent_children_into_cache）。此刻侧栏里那几条子会话还是「待解锁」，
+  // 而列表数据本身没变化 —— 只有重拉一次 Core 列表才会带上解好的标题。
+  useEffect(() => {
+    if (!session) return undefined;
+    const onKConvCacheUpdated = () => { void loadHistoryList(); };
+    window.addEventListener('flops-kconv-cache-updated', onKConvCacheUpdated);
+    return () => window.removeEventListener('flops-kconv-cache-updated', onKConvCacheUpdated);
+  }, [session, coreApi]);
 
   // 侧栏打开时的静默后台刷新：historyList 已在 session 就绪时预载，这里只在打开瞬间悄悄对齐最新数据
   // （loadHistoryList 不清空、只在完成时替换，失败保留旧值），故打开不闪空态、不显示加载态。

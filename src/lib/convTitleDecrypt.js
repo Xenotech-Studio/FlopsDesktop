@@ -14,6 +14,11 @@
  *   - k_conv_blob: base64
  * 三件套缺一就走「原 sentinel 显示」路径，不抛错。
  *
+ * S9 加密子对话（subagent spawn 出来的那种）没有自己的 k_conv_blob —— K_conv 存在**父对话
+ * meta 的加密字段**里，只有打开过父对话才会进 K_conv 缓存。这里解不开时不再静默留 sentinel，
+ * 而是打上 `locked_reason: 'need_parent'`，让侧栏渲染成「锁着 + 说明要先打开父对话」，
+ * 否则用户只看到一行 [encrypted title]，既不知道为什么、也不知道怎么办。
+ *
  * 失败一律保持原 c.title（sentinel），不替换；K_user 缺时直接 noop 返原列表。
  * 复用 chat-ui module-level K_conv cache，多次刷新不重派。
  * 与 FlopsWeb src/utils/convTitleDecrypt.js 同构，仅 localStorage key 不同
@@ -24,6 +29,7 @@ import {
     deriveKConvFromBlob,
     getCachedKConv,
     setCachedKConv,
+    isParentMetaChildConv,
     base64ToBytes,
     aesGcmDecrypt,
 } from '../flops-chat-ui';
@@ -45,10 +51,15 @@ export function decryptConvListTitles(list) {
                 setCachedKConv(c.id, kConv);
             } catch { return c; }
         }
-        if (!kConv) return c;
+        if (!kConv) {
+            // S9 加密子对话：K_conv 在父对话 meta 里，父对话没打开过就没这把钥匙。
+            // 标出来让 UI 说清楚「要先打开父对话」，别只丢个 [encrypted title] 给用户。
+            return isParentMetaChildConv(c) ? { ...c, locked_reason: 'need_parent' } : c;
+        }
         try {
             const pt = aesGcmDecrypt(base64ToBytes(c.title_ciphertext), kConv);
-            return { ...c, title: JSON.parse(new TextDecoder().decode(pt)) };
+            // 解开了就把锁标清掉：父对话刚被打开、本轮重解走的就是这条
+            return { ...c, title: JSON.parse(new TextDecoder().decode(pt)), locked_reason: null };
         } catch { return c; }
     });
 }

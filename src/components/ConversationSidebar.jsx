@@ -72,7 +72,10 @@ function highlightTitle(title, query) {
  *  右侧 hover 才出现的「重命名 / 删除」操作按钮。 */
 const ConvRow = memo(function ConvRow({ conv, active, opened, indented, indented2, highlighted, query, onOpen, onRename, onDelete, onDragStart, onDragEnd }) {
     const id = String(conv.id);
-    const title = conv.title || '新对话';
+    // S9 加密子对话未解锁：钥匙在发起它的那个对话手里，本次会话还没打开过它。
+    // 服务端落库的哨兵是 [encrypted title]，直接显示只会让人以为坏了。
+    const locked = conv.locked_reason === 'need_parent';
+    const title = locked ? '子对话 · 待解锁' : (conv.title || '新对话');
     return (
         <div
             className={`conv-sidebar-item${active ? ' is-active' : ''}${
@@ -87,14 +90,14 @@ const ConvRow = memo(function ConvRow({ conv, active, opened, indented, indented
                 type="button"
                 className="conv-sidebar-item-main"
                 onClick={() => onOpen(id, { title, updated_at: conv.updated_at || '' })}
-                title={title}
+                title={locked ? '这是子 agent 的对话，密钥由发起它的对话保管。先打开那个对话即可解锁。' : title}
                 /* button 原生吃掉 mousedown，不会替父 div 发起拖拽——自己也标 draggable，
                    dragstart 冒泡到外层 div 的 onDragStart（无拖动位移时 click 照常触发） */
                 draggable={onDragStart ? true : undefined}
             >
                 <MessageSquare size={15} strokeWidth={2} aria-hidden className="conv-sidebar-item-icon" />
-                <span className="conv-sidebar-item-title">
-                    {query ? highlightTitle(title, query) : title}
+                <span className={`conv-sidebar-item-title${locked ? ' is-locked' : ''}`}>
+                    {query && !locked ? highlightTitle(title, query) : title}
                 </span>
             </button>
             {(onRename || onDelete) ? (

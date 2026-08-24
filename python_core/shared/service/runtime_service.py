@@ -1577,6 +1577,7 @@ class RuntimeService:
                     derive_kconv_from_blob,
                     get_cached_kconv,
                     set_cached_kconv,
+                    is_parent_meta_child_conv,
                     _aes_gcm_decrypt,
                 )
                 import base64 as _b64
@@ -1594,9 +1595,15 @@ class RuntimeService:
                             kconv = derive_kconv_from_blob(c["k_conv_blob"], k_user_bytes)
                             set_cached_kconv(c.get("id", ""), kconv)
                         if not kconv:
+                            # S9 加密子对话：K_conv 存在**父对话 meta 的加密字段**里，
+                            # 父对话本次会话没打开过就没这把钥匙。标出来让侧栏渲染成
+                            # 「待解锁 + 先打开发起它的对话」，别只丢一行 [encrypted title]。
+                            if is_parent_meta_child_conv(c):
+                                c["locked_reason"] = "need_parent"
                             continue
                         pt = _aes_gcm_decrypt(_b64.b64decode(ct), kconv)
                         c["title"] = _json.loads(pt.decode("utf-8"))
+                        c["locked_reason"] = None  # 父对话刚被打开、本轮重解走这条
                     except Exception:
                         pass
         except Exception:
@@ -1646,6 +1653,7 @@ class RuntimeService:
             mark_read=mark_read,
         )
         _perf_http_ms = (time.perf_counter() - _perf_http0) * 1000.0
+        _child_keys = 0  # 本次顺带解出的子对话 K_conv 数（见函数末尾返回值）
         _perf_dec0 = time.perf_counter()
         _perf_msgs = (
             len(conversation.get("messages"))
@@ -1667,6 +1675,7 @@ class RuntimeService:
                 from ...client.srp_client import (
                     get_cached_kconv, set_cached_kconv,
                     derive_kconv_from_blob, decrypt_message_local,
+                    decrypt_subagent_children_into_cache,
                 )
                 kconv = get_cached_kconv(conversation_id)
                 if kconv is None and conversation.get("k_conv_blob") and session.k_user_base64:
@@ -1674,7 +1683,17 @@ class RuntimeService:
                     k_user_bytes = _b64.b64decode(session.k_user_base64)
                     kconv = derive_kconv_from_blob(conversation["k_conv_blob"], k_user_bytes)
                     set_cached_kconv(conversation_id, kconv)
+                if kconv is None:
+                    # S9 加密子对话：自己没有 k_conv_blob，K_conv 在父对话 meta 里。
+                    # 用户可能从通知直接点进子对话（父对话这次压根没打开过）→ 去捞一次父 meta。
+                    kconv = self._resolve_child_kconv_via_parent(session, conversation)
                 if kconv is not None:
+                    # 本对话若是父对话 → 顺带把名下子对话的 K_conv 全预缓存，
+                    # 这样侧栏那些「待解锁」的子会话下次刷新就有标题了。
+                    try:
+                        _child_keys = decrypt_subagent_children_into_cache(conversation, kconv)
+                    except Exception:
+                        _child_keys = 0
                     if isinstance(conversation.get("messages"), list):
                         conversation["messages"] = [
                             decrypt_message_local(m, kconv) if isinstance(m, dict) else m
@@ -1713,7 +1732,9 @@ class RuntimeService:
         except Exception:
             pass
         print(_perf_line, file=sys.stderr, flush=True)
-        return {"ok": True, "conversation": conversation}
+        # child_keys_cached>0 = 刚打开的是父对话、名下子对话此刻已可解 →
+        # renderer 据此刷新侧栏，把那些「待解锁」的子会话标题当场换成明文。
+        return {"ok": True, "conversation": conversation, "child_keys_cached": _child_keys}
 
     def get_conversation_meta(self, conversation_id: str) -> Dict[str, Any]:
         """只读 conv 顶层 meta（不含 messages）。给 resume 轮询读 active_chat_v2_run_id 用：
@@ -5423,6 +5444,45 @@ class RuntimeService:
                 self._conv_crypto_locks[conversation_id] = lk
             return lk
 
+    def _resolve_child_kconv_via_parent(
+        self, session: Session, conv: Dict[str, Any]
+    ) -> Optional[bytes]:
+        """S9 加密子对话：K_conv 存在**父对话 meta 的加密字段** subagent_children 里
+        （受父 K_conv 保护，服务器解不开）。这里去把父对话的 meta 捞回来，本地解出全部
+        子 key 入缓存，返回本对话那把。
+
+        走 /conversations/{parent}/meta 轻量端点：只要 k_conv_blob +
+        subagent_children_ciphertext 两个字段，没必要为一把钥匙把父对话上百条消息
+        拉下来再逐条解密。
+
+        捞不到（父对话被删 / 不在当前账号下 / 无 K_user）返回 None —— 调用方保持密文
+        形态，renderer 那边显示锁定态，不装作解开了。
+        """
+        if not isinstance(conv, dict) or not session.k_user_base64:
+            return None
+        if conv.get("k_conv_source") != "parent_meta":
+            return None
+        parent_id = str(conv.get("k_conv_parent") or "").strip()
+        child_id = str(conv.get("id") or "").strip()
+        if not parent_id or not child_id:
+            return None
+        try:
+            import base64 as _b64
+            from ...client.srp_client import get_cached_kconv, prime_child_keys_from_parent
+
+            parent_meta = self.client_remote.get_conversation_meta(
+                base_url=session.server_base_url,
+                access_token=session.access_token,
+                device_id=session.device_id,
+                conversation_id=parent_id,
+            )
+            if not isinstance(parent_meta, dict):
+                return None
+            prime_child_keys_from_parent(parent_meta, _b64.b64decode(session.k_user_base64))
+            return get_cached_kconv(child_id)
+        except Exception:
+            return None
+
     def _prime_conv_crypto_caches(
         self, session: Session, conversation_id: str, conv: Dict[str, Any]
     ) -> None:
@@ -5446,6 +5506,13 @@ class RuntimeService:
             if k_conv_blob:
                 try:
                     set_cached_kconv(conversation_id, derive_kconv_from_blob(k_conv_blob, k_user_bytes))
+                except Exception:
+                    pass
+            else:
+                # S9 加密子对话没有 k_conv_blob —— 钥匙在父对话 meta 里。resume/subscribe
+                # 这些路径也得走通，否则子对话能打开却收不到实时流（SSE 解不开）。
+                try:
+                    self._resolve_child_kconv_via_parent(session, conv)
                 except Exception:
                     pass
 

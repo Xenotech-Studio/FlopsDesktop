@@ -4009,6 +4009,15 @@ function ChatConversationPanel({
         markEotStage("getConv-done");
         const _perfFetch = _perfNow();
         if (res && res.notFound === true) return false;
+        // S9：刚打开的若是父对话，Core 会顺带解出它名下加密子对话的 K_conv。
+        // 侧栏那些子会话此刻还显示「待解锁」，广播一声让它重拉列表换成真标题。
+        if (Number(res?.child_keys_cached) > 0) {
+          try {
+            window.dispatchEvent(new CustomEvent('flops-kconv-cache-updated', {
+              detail: { count: Number(res.child_keys_cached) },
+            }));
+          } catch { /* ignore */ }
+        }
         const conv = res?.conversation;
         if (!conv) return false;
         captureConversationBoundProject(conv);

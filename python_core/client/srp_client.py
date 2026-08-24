@@ -383,6 +383,75 @@ def clear_cached_kagent(agent_id: Optional[str] = None) -> None:
         _kagent_cache.clear()
 
 
+def is_parent_meta_child_conv(conv: Dict[str, Any]) -> bool:
+    """这条 conv 是不是「K_conv 存在父对话 meta 里」的加密子对话（S9）。
+
+    两种数据形态都认，因为服务端两个端点给的字段不一样：
+      1. 单会话端点返回整份 meta → 有明确的 k_conv_source == "parent_meta"。
+      2. 列表端点只投影固定几个字段（server.py 的 _project），**不带** k_conv_source
+         → 只能靠形态判定：加密、有 title 密文、却没有 k_conv_blob。普通加密对话一定
+         带 k_conv_blob（K_user 包的），所以不会误判。
+
+    与 flops-chat-ui/crypto/conv.js 的 isParentMetaChildConv 同构，改一处两处都要改。
+    """
+    if not isinstance(conv, dict) or not conv.get("encrypted"):
+        return False
+    if conv.get("k_conv_source") == "parent_meta":
+        return True
+    return bool(conv.get("title_ciphertext")) and not conv.get("k_conv_blob")
+
+
+def decrypt_subagent_children_into_cache(conv: Dict[str, Any], parent_kconv: bytes) -> int:
+    """父对话 meta 的加密字段 subagent_children（= AES-GCM(JSON({childId: b64(K_conv)}),
+    父 K_conv)）→ 把所有子对话 K_conv 预缓存。返回缓存进去的条数。
+
+    服务器解不开这个字段（它没有 K_user，也就没有父 K_conv），零知识由此保住。
+    """
+    if not isinstance(conv, dict):
+        return 0
+    ct = conv.get("subagent_children_ciphertext")
+    if not isinstance(ct, str) or not ct or len(parent_kconv or b"") != _KEY_LEN:
+        return 0
+    n = 0
+    try:
+        pt = _aes_gcm_decrypt(base64.b64decode(ct), parent_kconv)
+        mapping = json.loads(pt.decode("utf-8"))
+        if isinstance(mapping, dict):
+            for child_id, b64key in mapping.items():
+                try:
+                    kc = base64.b64decode(b64key)
+                    if len(kc) == _KEY_LEN:
+                        set_cached_kconv(str(child_id), kc)
+                        n += 1
+                except Exception:
+                    continue  # 单把坏 key 不该拖垮同批其它子对话
+    except Exception:
+        return 0
+    return n
+
+
+def prime_child_keys_from_parent(parent_conv: Dict[str, Any], k_user_bytes: Optional[bytes]) -> int:
+    """已知父对话 meta（含 k_conv_blob + subagent_children_ciphertext）→ 把它名下所有
+    加密子对话的 K_conv 预缓存。返回条数。
+
+    父 K_conv 优先取缓存，miss 才用 K_user 现派。
+    """
+    if not isinstance(parent_conv, dict):
+        return 0
+    pid = str(parent_conv.get("id") or "").strip()
+    parent_k = get_cached_kconv(pid) if pid else None
+    if parent_k is None and parent_conv.get("k_conv_blob") and k_user_bytes:
+        try:
+            parent_k = derive_kconv_from_blob(parent_conv["k_conv_blob"], k_user_bytes)
+            if pid:
+                set_cached_kconv(pid, parent_k)
+        except Exception:
+            return 0
+    if parent_k is None:
+        return 0
+    return decrypt_subagent_children_into_cache(parent_conv, parent_k)
+
+
 def decrypt_message_local(msg: Dict[str, Any], k_conv: bytes) -> Dict[str, Any]:
     """每个 ciphertext 字段独立解；某字段坏不影响其他字段。"""
     if not isinstance(msg, dict):

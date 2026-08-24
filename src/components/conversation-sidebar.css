@@ -311,6 +311,13 @@ html[data-theme="dark"] {
     flex-shrink: 0;
     color: var(--color-text-muted);
 }
+/* S9 加密子对话未解锁：弱化 + 斜体，跟普通标题区分开 ——
+   它不是"一条标题很怪的会话"，是"暂时看不到标题的会话"。 */
+.conv-sidebar-item-title.is-locked {
+    opacity: 0.62;
+    font-style: italic;
+}
+
 .conv-sidebar-item-title {
     min-width: 0;
     overflow: hidden;
