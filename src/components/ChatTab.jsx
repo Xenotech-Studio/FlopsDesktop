@@ -410,11 +410,17 @@ export default function ChatTab({
         }
       }
     };
+    /** escHeldRef 和 index.js 的 projectJumpEscHeldRef 同源问题：只由 Esc keyup 清，keyup 一丢
+     *  就永久残留。残留后下一次「keydown 落在别处、keyup 落回渲染层」的孤立 keyup 会凭空开侧边栏。
+     *  焦点离开渲染层时 keyup 必然收不到，就地清掉。 */
+    const onBlur = () => { escHeldRef.current = false; };
     window.addEventListener('keydown', onDown);
     window.addEventListener('keyup', onUp);
+    window.addEventListener('blur', onBlur);
     return () => {
       window.removeEventListener('keydown', onDown);
       window.removeEventListener('keyup', onUp);
+      window.removeEventListener('blur', onBlur);
     };
   }, [historyDropdownOpen, setHistoryDropdownOpen]);
 

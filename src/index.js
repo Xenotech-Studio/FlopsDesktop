@@ -658,22 +658,56 @@ function App() {
    * Esc + 数字 1-9 直切到第 N 个项目工作区（对齐 Cmd+数字切换已打开对话的肌肉记忆）。
    * 按住 Esc 记 escHeldRef，配合数字键消费；松开 Esc 清标记。projectMenuList 已在上面 mount 预加载。
    * 项目工作区仅在 activeTab==="chat" 时可见（见渲染处 selectedProject && activeTab==="chat"），故先切回 chat。
+   *
+   * held 唯一的清除路径是 Esc keyup，而这个 keyup 有多条正常丢失的路径：按键中途焦点换到
+   * WebContentsView（cobrowser 关浮层回焦、主进程 mw.webContents.focus()）、窗口失焦、原生菜单
+   * 弹出、以及点过原生 video 控制条后的 Esc 黑洞。丢一次 held 就永久卡 true，此后在侧边栏搜索框
+   * 打 1/2/3 会直接切项目。故补三道互相独立的防线：侧边栏 gate + 按住时长上限 + window blur 兜底。
    */
   const projectJumpEscHeldRef = useRef(false);
   /** 跨组件信号：ChatTab Esc keyup 检查此标记，若已被 index.js 数字消费则跳过开侧栏 */
   const projectJumpEscConsumedRef = useRef(false);
+  /** Esc keydown 时刻；配合 ESC_HOLD_MAX_MS 判定「这次 keyup 已经丢了」 */
+  const projectJumpEscDownAtRef = useRef(0);
+  /**
+   * 侧边栏开关的 ref 镜像。刻意**不**把 historyDropdownOpen 写进下面 effect 的 deps：
+   * 开侧边栏是 ChatTab 的 Esc keyup 监听触发的，两个监听之间栈清空会触发微任务检查点，React 对
+   * discrete 事件的 SyncLane 更新会就地 flush passive effect；本 effect 若因 deps 变化被重跑，
+   * 其 keyup 监听会在**同一次派发中**被 remove，而 DOM 规范规定派发中被移除的监听器直接跳过
+   * ⇒ 本该清 held 的 onUp 当次不执行，反而复现要修的残留。用 ref 读值即可绕开整个时序问题。
+   */
+  const historyDropdownOpenRef = useRef(historyDropdownOpen);
+  historyDropdownOpenRef.current = historyDropdownOpen;
   useEffect(() => {
+    /** 真人按住 Esc 再按数字不会超过这个量级；超了就认定 keyup 已丢失 */
+    const ESC_HOLD_MAX_MS = 5000;
+    const clearEscHold = () => {
+      projectJumpEscHeldRef.current = false;
+      projectJumpEscDownAtRef.current = 0;
+    };
     const onDown = (e) => {
       if (e.key === "Escape") {
         projectJumpEscHeldRef.current = true;
+        projectJumpEscDownAtRef.current = Date.now();
         projectJumpEscConsumedRef.current = false;
         return;
       }
       if (!projectJumpEscHeldRef.current) return;
+      // 防线 1：侧边栏开着 ⇒ 用户在搜索框打字。真「按住 Esc」会先被 ChatTab 的 keydown 用来收起
+      // 侧边栏（ChatTab.jsx 的 historyDropdownOpen 分支），所以能走到这里的 held 恒为残留态。
+      if (historyDropdownOpenRef.current) {
+        clearEscHold();
+        return;
+      }
+      // 防线 2：按住时长上限——keyup 丢失后的自愈，不依赖任何具体丢失原因。
+      if (Date.now() - projectJumpEscDownAtRef.current > ESC_HOLD_MAX_MS) {
+        clearEscHold();
+        return;
+      }
       // Esc + ` → 打开 Docs（用 code 避开输入法中英文差异）
       if (e.code === "Backquote") {
         e.preventDefault();
-        projectJumpEscHeldRef.current = false;
+        clearEscHold();
         projectJumpEscConsumedRef.current = true;
         setSelectedProject(null);
         setDocsOpen(true);
@@ -693,7 +727,7 @@ function App() {
     };
     const onUp = (e) => {
       if (e.key === "Escape") {
-        projectJumpEscHeldRef.current = false;
+        clearEscHold();
         // 注意：不要在这里 reset projectJumpEscConsumedRef。它和 ChatTab 的 Esc keyup
         // 都挂在 window 上，触发顺序不保证；若 index.js 的 keyup 先跑会把标记清成 false，
         // ChatTab keyup 读到 false 就误开侧边栏。consumed 已在每次 Esc keydown（上面）重置，
@@ -702,9 +736,12 @@ function App() {
     };
     window.addEventListener("keydown", onDown);
     window.addEventListener("keyup", onUp);
+    // 防线 3：焦点离开本渲染层（切到 WebContentsView / 别的窗口）后 keyup 必然收不到，就地清残留。
+    window.addEventListener("blur", clearEscHold);
     return () => {
       window.removeEventListener("keydown", onDown);
       window.removeEventListener("keyup", onUp);
+      window.removeEventListener("blur", clearEscHold);
     };
   }, [projectMenuList, activeTab]);
 
