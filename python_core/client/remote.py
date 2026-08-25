@@ -850,6 +850,7 @@ class ClientRemote:
         target_conversation_id: str,
         target_kconv_bytes: Optional[bytes] = None,
         requester_kconv_bytes: Optional[bytes] = None,
+        requester_kagent_bytes: Optional[bytes] = None,
     ) -> Dict[str, Any]:
         """档 B 授权解密桥：用户对「agent 想读对话 D」的决策回传。
 
@@ -862,8 +863,8 @@ class ClientRemote:
             "decision": decision,
             "target_conversation_id": target_conversation_id,
         }
-        if target_kconv_bytes is not None or requester_kconv_bytes is not None:
-            from .srp_client import fetch_transport_pubkey, wrap_kconv_for_wire
+        if target_kconv_bytes is not None or requester_kconv_bytes is not None or requester_kagent_bytes is not None:
+            from .srp_client import fetch_transport_pubkey, wrap_kconv_for_wire, wrap_kagent_for_wire
 
             pem = fetch_transport_pubkey(base_url, device_id)
             if target_kconv_bytes is not None:
@@ -871,6 +872,12 @@ class ClientRemote:
             # 发起方加密时一并带上，服务端据此立刻唤醒它；不带则事件入队等下次打开（不丢）
             if requester_kconv_bytes is not None:
                 body["requester_k_conv_wire"] = wrap_kconv_for_wire(requester_kconv_bytes, pem)
+            # 发起方绑定加密 agent：续起 run 入口要 k_agent_wire，缺则 400 被吞、续起不执行
+            if requester_kagent_bytes is not None:
+                try:
+                    body["requester_k_agent_wire"] = wrap_kagent_for_wire(requester_kagent_bytes, pem)
+                except Exception:
+                    pass
         return request_json(
             method="POST",
             base_url=base_url,
@@ -891,19 +898,27 @@ class ClientRemote:
         decision: str,
         titles: Optional[list] = None,
         requester_kconv_bytes: Optional[bytes] = None,
+        requester_kagent_bytes: Optional[bytes] = None,
     ) -> Dict[str, Any]:
         """批量标题解密授权：把客户端解好的标题明文（titles=[{conversation_id,title}]）回传。
         服务端无 K_user、不解标题，只短驻留缓存 5min。requester wire 可选（唤醒加密发起方）。"""
         body: Dict[str, Any] = {"request_id": request_id, "decision": decision}
         if decision == "approve":
             body["titles"] = titles or []
-            if requester_kconv_bytes is not None:
-                from .srp_client import fetch_transport_pubkey, wrap_kconv_for_wire
+            if requester_kconv_bytes is not None or requester_kagent_bytes is not None:
+                from .srp_client import fetch_transport_pubkey, wrap_kconv_for_wire, wrap_kagent_for_wire
                 pem = fetch_transport_pubkey(base_url, device_id)
-                try:
-                    body["requester_k_conv_wire"] = wrap_kconv_for_wire(requester_kconv_bytes, pem)
-                except Exception:
-                    pass
+                if requester_kconv_bytes is not None:
+                    try:
+                        body["requester_k_conv_wire"] = wrap_kconv_for_wire(requester_kconv_bytes, pem)
+                    except Exception:
+                        pass
+                # 发起方绑定加密 agent：续起 run 入口要 k_agent_wire，缺则 400 被吞、续起不执行
+                if requester_kagent_bytes is not None:
+                    try:
+                        body["requester_k_agent_wire"] = wrap_kagent_for_wire(requester_kagent_bytes, pem)
+                    except Exception:
+                        pass
         return request_json(
             method="POST",
             base_url=base_url,

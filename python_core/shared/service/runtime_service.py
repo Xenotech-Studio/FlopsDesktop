@@ -5479,6 +5479,14 @@ class RuntimeService:
                 requester_k = get_cached_kconv(requester)
             except Exception:
                 requester_k = None
+        # 发起方绑定加密 agent：续起 run 入口 unwrap_request_keys 要求 k_agent_wire，缺则 400 被吞、
+        # 续起 run 永不执行（点允许后卡「提交中」、agent 不继续的根因）。一并解出发起方 K_agent 带上。
+        requester_kagent = None
+        if decision == "approve":
+            try:
+                requester_kagent = self._resolve_kagent_for_conv(session, requester)
+            except Exception:
+                requester_kagent = None
         return self.client_remote.submit_conversation_access_decision(
             base_url=session.server_base_url,
             access_token=session.access_token,
@@ -5489,6 +5497,7 @@ class RuntimeService:
             target_conversation_id=target,
             target_kconv_bytes=target_k,
             requester_kconv_bytes=requester_k,
+            requester_kagent_bytes=requester_kagent,
         )
 
     def submit_conversation_titles_decision(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -5545,6 +5554,13 @@ class RuntimeService:
                 requester_k = get_cached_kconv(requester)
             except Exception:
                 requester_k = None
+        # 发起方绑定加密 agent：续起 run 入口要 k_agent_wire，缺则 400 被吞、续起不执行（同 access）。
+        requester_kagent = None
+        if decision == "approve":
+            try:
+                requester_kagent = self._resolve_kagent_for_conv(session, requester)
+            except Exception:
+                requester_kagent = None
         return self.client_remote.submit_conversation_titles_decision(
             base_url=session.server_base_url,
             access_token=session.access_token,
@@ -5554,6 +5570,7 @@ class RuntimeService:
             decision=decision,
             titles=titles,
             requester_kconv_bytes=requester_k,
+            requester_kagent_bytes=requester_kagent,
         )
 
     def mint_child_kconv(self, payload: Dict[str, Any]) -> Dict[str, Any]:
