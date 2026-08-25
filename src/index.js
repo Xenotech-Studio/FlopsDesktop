@@ -932,6 +932,57 @@ function App() {
   }, [session, coreApi]);
 
   /** 仅在下拉打开时拉取，用于「历史对话」下拉列表，不参与 tab 行 */
+  /**
+   * 列表驱动自动 mint：把列表里所有 pre-mint 的加密子对话就地升级成 direct。
+   *
+   * eager-mint 靠 SSE subagent_child_spawned 触发，客户端不在线（或那条事件丢了）时 spawn
+   * 出来的子对话就一直停在 pre-mint —— 侧栏显示「子对话 · 待解锁」，得等用户点进去才自愈。
+   * 这里每次拉完列表顺手扫一遍，用户既不用打开侧栏、也不用打开子对话。
+   *
+   * 判定直接用 Core 在列表里标好的 locked_reason（Core 侧同一套形态判定），
+   * 密钥编排也全在 Core（renderer 不直连 flops server、也不该在这里碰 K_user）。
+   * mint 成功后重拉一次列表，把 Core 那边已经变 direct 的标题换上来。
+   */
+  async function autoMintPreMintChildren(list) {
+    if (!coreApi || !Array.isArray(list) || list.length === 0) return;
+    const pending = list
+      .filter((c) => c && c.locked_reason === "need_parent")
+      .map((c) => String(c.id || "").trim())
+      .filter((id) => id && !mintedChildrenRef.current.has(id));
+    if (pending.length === 0) return;
+    let minted = 0;
+    // 并发封顶 3：一次列表里可能有十几条待 mint，串行太慢、全并发又太冲
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < pending.length) {
+        const id = pending[cursor];
+        cursor += 1;
+        mintedChildrenRef.current.add(id);
+        try {
+          const res = await fetchRuntimeCoreOrV1(
+            coreApi.runtimeBaseUrl,
+            "/core/chat/mint_child_kconv",
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ child_conversation_id: id }),
+            },
+          );
+          if (!res.ok) {
+            mintedChildrenRef.current.delete(id); // 网络失败 → 下一轮列表允许重试
+            continue;
+          }
+          const data = await res.json().catch(() => ({}));
+          if (data?.minted) minted += 1;
+        } catch {
+          mintedChildrenRef.current.delete(id);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(3, pending.length) }, worker));
+    if (minted > 0) void loadHistoryList();
+  }
+
   async function loadHistoryList() {
     if (!coreApi || typeof coreApi.listConversations !== "function" || !session) return;
     try {
@@ -968,6 +1019,8 @@ function App() {
           setConversationId(fallback);
         }
       }
+      // 列表已经渲染出去了，mint 在后台补做，不 await（它要打好几趟网络）
+      void autoMintPreMintChildren(list);
     } catch (_e) {
       // 静默失败：保留已有 historyList（预载 / 后台刷新都不该因一次失败清空侧栏）；
       // 首次加载失败时 historyList 本即为初始空值，无需显式清空。
