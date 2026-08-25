@@ -136,6 +136,7 @@ export default function CocoderPane({
   onRemoveRoot = () => {},
   onInsertSelectionRef = () => {},
   onInsertDirRef = null,
+  onInsertFileRef = null,
   // 通用 flops_refs 引用出口（git 窗口右键「引用给 AI」、终端选区引用等直接给成型的 ref 对象）。
   // 与 onInsertSelectionRef/onInsertDirRef 的区别：那两个是「给参数、宿主拼 ref」，这个是「已拼好」。
   onInsertRef = null,
@@ -976,6 +977,7 @@ export default function CocoderPane({
               onOpenFile={openFileAndCloseDrawer}
               onOpenFileAtLine={onOpenFileAtLine}
               onInsertDirRef={onInsertDirRef}
+              onInsertFileRef={onInsertFileRef}
               onRemoveRoot={onRemoveRoot}
               headerSlot={<span className="cowriter-flowdoc-tree-panel-title">代码目录</span>}
               safeMode={safeMode}

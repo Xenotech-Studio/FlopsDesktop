@@ -1136,6 +1136,29 @@ function ChatConversationPanel({
     },
     [insertRefIntoComposer],
   );
+  /** Cocoder 文件树：文件节点「引用给 AI」→ local_file_full 引用（同样 pointer 模式，content_md 空，
+   *  agent 按 hint 自取全文）。与 insertCocoderDirRef 唯一的差别是 kind 与 mention 后缀（目录带 /）——
+   *  形状对齐左区拖拽入口（insertLocalPathRefsFromEntries）里文件那一支，两个入口产出同一种 ref。
+   *  注意与 insertCocoderSelectionRef 的分工：那个是选中片段（local_file_lines，直接嵌正文）。 */
+  const insertCocoderFileRef = useCallback(
+    ({ path, name, deviceId } = {}) => {
+      const p = String(path || "").trim();
+      if (!p) return;
+      const dev = String(deviceId || "").trim();
+      const fname = String(name || p.split(/[\\/]/).pop() || "文件");
+      insertRefIntoComposer({
+        key: `local_file_full:${dev}:${p}`,
+        kind: "local_file_full",
+        title: fname,
+        mention_text: `@${fname}`,
+        content_md: "", // 空 → pointer 模式，不炸上下文；agent 按 hint 自取
+        char_count: 0,
+        source: { path: p, device_id: dev || undefined },
+      });
+      requestAnimationFrame(() => composerRef.current?.focus?.());
+    },
+    [insertRefIntoComposer],
+  );
   /** **已经拼好的 flops_ref 直插 composer**（不限 Cocoder：git 窗口右键「引用给 AI」、终端选区/
    *  会话引用、cobrowser 标签页引用都走这条）。
    *  与 insertCocoderSelectionRef / insertCocoderDirRef 的分工：那两个由本文件按参数拼 ref
@@ -7278,6 +7301,7 @@ function ChatConversationPanel({
               onOpenFile={openCocoderFile}
               onOpenFileAtLine={openCocoderRef}
               onInsertDirRef={insertCocoderDirRef}
+              onInsertFileRef={insertCocoderFileRef}
               onRemoveRoot={removeCocoderRoot}
               safeMode={cocoderSafeMode}
               onToggleSafeMode={toggleCocoderSafeMode}
@@ -7484,6 +7508,7 @@ function ChatConversationPanel({
             onRemoveRoot={removeCocoderRoot}
             onInsertSelectionRef={insertCocoderSelectionRef}
             onInsertDirRef={insertCocoderDirRef}
+            onInsertFileRef={insertCocoderFileRef}
             onInsertRef={insertReadyRef}
             safeMode={cocoderSafeMode}
             onToggleSafeMode={toggleCocoderSafeMode}
