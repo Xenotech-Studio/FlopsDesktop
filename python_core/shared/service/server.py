@@ -526,6 +526,14 @@ def build_handler(
                 if path == "/core/chat/kconv":
                     _json_response(self, 200, service.get_conversation_kconv(payload))
                     return
+                if path == "/core/chat/access/decision":
+                    _json_response(
+                        self, 200, service.submit_conversation_access_decision(payload)
+                    )
+                    return
+                if path == "/core/chat/mint_child_kconv":
+                    _json_response(self, 200, service.mint_child_kconv(payload))
+                    return
                 if path == "/core/models/select":
                     _json_response(self, 200, service.set_model_config(payload))
                     return

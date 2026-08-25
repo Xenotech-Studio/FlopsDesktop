@@ -5444,6 +5444,147 @@ class RuntimeService:
                 self._conv_crypto_locks[conversation_id] = lk
             return lk
 
+    def submit_conversation_access_decision(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """档 B 授权解密桥（WP3）：renderer 弹的授权卡上用户点了允许/拒绝。
+
+        允许时要现场解出目标对话 D 的 K_conv。D 可能是：普通加密对话（有自己的 k_conv_blob）、
+        已 mint 的 direct 子对话（同上）、或尚未 mint 的加密子对话（钥匙在父对话 meta 里，
+        走 _resolve_child_kconv_via_parent 绕行）。三条都不通就直接报错，绝不发一个没有
+        wire 的 approve 让服务端 400 —— 那样用户以为授权成功了，实际 agent 永远读不到。
+        """
+        session = self._load_session_or_raise()
+        request_id = str(payload.get("request_id") or "").strip()
+        decision = str(payload.get("decision") or "").strip().lower()
+        requester = str(payload.get("requester_conversation_id") or "").strip()
+        target = str(payload.get("target_conversation_id") or "").strip()
+        if not request_id:
+            raise RuntimeErrorResponse(400, "request_id is required")
+        if decision not in ("approve", "reject"):
+            raise RuntimeErrorResponse(400, "decision must be approve or reject")
+        if not requester:
+            raise RuntimeErrorResponse(400, "requester_conversation_id is required")
+
+        target_k = None
+        requester_k = None
+        if decision == "approve":
+            if not target:
+                raise RuntimeErrorResponse(400, "target_conversation_id is required for approve")
+            target_k = self._resolve_kconv_for_conversation(session, target)
+            if target_k is None:
+                raise RuntimeErrorResponse(
+                    400, "拿不到目标对话的密钥（可能已被删除，或不在当前账号下）"
+                )
+            try:
+                from ...client.srp_client import get_cached_kconv
+                requester_k = get_cached_kconv(requester)
+            except Exception:
+                requester_k = None
+        return self.client_remote.submit_conversation_access_decision(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            requester_conversation_id=requester,
+            request_id=request_id,
+            decision=decision,
+            target_conversation_id=target,
+            target_kconv_bytes=target_k,
+            requester_kconv_bytes=requester_k,
+        )
+
+    def mint_child_kconv(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """eager-mint（WP3）：服务端刚 spawn 一条加密子对话，趁本端此刻手里有父对话的
+        K_conv，立刻把它 mint 成 direct（k_conv_blob = AES-GCM(child_K_conv, K_user)）。
+
+        全程静默、失败不抛给用户：这只是把「用户真正打开该子对话时才会做的自愈」提前到
+        spawn 瞬间，没做成也不影响正确性，只是少了那点提前量。所以各种拿不到的情况都
+        返回 {ok: True, minted: False, reason}，让 renderer 安静地跳过。
+        """
+        session = self._load_session_or_raise()
+        child_id = str(payload.get("child_conversation_id") or "").strip()
+        if not child_id:
+            raise RuntimeErrorResponse(400, "child_conversation_id is required")
+        if not session.k_user_base64:
+            return {"ok": True, "minted": False, "reason": "no_kuser"}
+        try:
+            meta = self.client_remote.get_conversation_meta(
+                base_url=session.server_base_url,
+                access_token=session.access_token,
+                device_id=session.device_id,
+                conversation_id=child_id,
+            )
+        except Exception:
+            return {"ok": True, "minted": False, "reason": "meta_fetch_failed"}
+        if not isinstance(meta, dict) or not meta.get("encrypted"):
+            return {"ok": True, "minted": False, "reason": "not_encrypted"}
+        # 已有自己的 blob = 已经 direct（端点本身幂等，但没必要白跑一趟网络）
+        if meta.get("k_conv_blob"):
+            return {"ok": True, "minted": False, "reason": "already_direct"}
+        if not str(meta.get("k_conv_parent") or "").strip():
+            return {"ok": True, "minted": False, "reason": "not_a_child"}
+        child_k = self._resolve_kconv_for_conversation(session, child_id, meta=meta)
+        if child_k is None:
+            return {"ok": True, "minted": False, "reason": "no_parent_key"}
+        try:
+            import base64 as _b64
+            from ...client.srp_client import wrap_kconv_blob_for_user
+
+            blob = wrap_kconv_blob_for_user(child_k, _b64.b64decode(session.k_user_base64))
+        except Exception:
+            return {"ok": True, "minted": False, "reason": "wrap_failed"}
+        try:
+            self.client_remote.upgrade_encrypted_kconv(
+                base_url=session.server_base_url,
+                access_token=session.access_token,
+                device_id=session.device_id,
+                conversation_id=child_id,
+                k_conv_blob=blob,
+            )
+        except Exception:
+            return {"ok": True, "minted": False, "reason": "upgrade_failed"}
+        return {"ok": True, "minted": True}
+
+    def _resolve_kconv_for_conversation(
+        self, session: Session, conversation_id: str, meta: Optional[Dict[str, Any]] = None
+    ) -> Optional[bytes]:
+        """解出任意一条自有加密对话的 K_conv。与 flops-chat-ui/crypto/access.js 的
+        resolveKConvForConversation 同构：缓存 → 自己的 k_conv_blob → 父镜像绕行。
+        三条都不通返回 None（不要假装拿到了）。"""
+        cid = str(conversation_id or "").strip()
+        if not cid:
+            return None
+        try:
+            from ...client.srp_client import (
+                derive_kconv_from_blob, get_cached_kconv, set_cached_kconv,
+            )
+        except Exception:
+            return None
+        cached = get_cached_kconv(cid)
+        if cached is not None:
+            return cached
+        if meta is None:
+            try:
+                meta = self.client_remote.get_conversation_meta(
+                    base_url=session.server_base_url,
+                    access_token=session.access_token,
+                    device_id=session.device_id,
+                    conversation_id=cid,
+                )
+            except Exception:
+                return None
+        if not isinstance(meta, dict) or not session.k_user_base64:
+            return None
+        import base64 as _b64
+        k_user_bytes = _b64.b64decode(session.k_user_base64)
+        if meta.get("k_conv_blob"):
+            try:
+                k = derive_kconv_from_blob(meta["k_conv_blob"], k_user_bytes)
+                set_cached_kconv(cid, k)
+                return k
+            except Exception:
+                return None
+        # 没有自己的 blob → 未 mint 的加密子对话，钥匙在父对话 meta 里
+        return self._resolve_child_kconv_via_parent(session, meta)
+
     def _resolve_child_kconv_via_parent(
         self, session: Session, conv: Dict[str, Any]
     ) -> Optional[bytes]:

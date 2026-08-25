@@ -383,6 +383,20 @@ def clear_cached_kagent(agent_id: Optional[str] = None) -> None:
         _kagent_cache.clear()
 
 
+def wrap_kconv_blob_for_user(kconv_bytes: bytes, k_user_bytes: bytes) -> str:
+    """把一把 K_conv 用 K_user 重包成独立 k_conv_blob（= /new 同款形态）。
+
+    用于把加密子对话 mint 成 direct：客户端解出 child_K_conv 后重包一份自包含 blob 上送，
+    此后不再依赖父对话（父删也不丢）。与 flops-chat-ui/crypto/conv.js 的
+    wrapKConvBlobForUser 同构。返回 base64(AES-GCM(K_conv, K_user))。
+    """
+    if len(kconv_bytes or b"") != _KEY_LEN:
+        raise RuntimeErrorResponse(500, "wrap_kconv_blob_for_user: K_conv invalid")
+    if len(k_user_bytes or b"") != _KEY_LEN:
+        raise RuntimeErrorResponse(500, "wrap_kconv_blob_for_user: K_user invalid")
+    return base64.b64encode(_aes_gcm_encrypt(bytes(kconv_bytes), bytes(k_user_bytes))).decode("ascii")
+
+
 def is_parent_meta_child_conv(conv: Dict[str, Any]) -> bool:
     """这条 conv 是不是「K_conv 存在父对话 meta 里」的加密子对话（S9）。
 

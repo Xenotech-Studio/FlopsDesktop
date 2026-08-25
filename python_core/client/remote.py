@@ -838,6 +838,68 @@ class ClientRemote:
         )
         return res
 
+    def submit_conversation_access_decision(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        device_id: str,
+        requester_conversation_id: str,
+        request_id: str,
+        decision: str,
+        target_conversation_id: str,
+        target_kconv_bytes: Optional[bytes] = None,
+        requester_kconv_bytes: Optional[bytes] = None,
+    ) -> Dict[str, Any]:
+        """档 B 授权解密桥：用户对「agent 想读对话 D」的决策回传。
+
+        approve 必须带 D 的 K_conv wire —— 服务端没有 K_user，不给 wire 它永远读不到 D
+        （这正是零知识要的效果）。wire 在本机用 transport.pub 现场包，明文钥匙不出本机。
+        服务端契约是 approve / reject（不是 approved / rejected），见 server.py。
+        """
+        body: Dict[str, Any] = {
+            "request_id": request_id,
+            "decision": decision,
+            "target_conversation_id": target_conversation_id,
+        }
+        if target_kconv_bytes is not None or requester_kconv_bytes is not None:
+            from .srp_client import fetch_transport_pubkey, wrap_kconv_for_wire
+
+            pem = fetch_transport_pubkey(base_url, device_id)
+            if target_kconv_bytes is not None:
+                body["target_k_conv_wire"] = wrap_kconv_for_wire(target_kconv_bytes, pem)
+            # 发起方加密时一并带上，服务端据此立刻唤醒它；不带则事件入队等下次打开（不丢）
+            if requester_kconv_bytes is not None:
+                body["requester_k_conv_wire"] = wrap_kconv_for_wire(requester_kconv_bytes, pem)
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path=f"/api/conversations/{requester_conversation_id}/access/decision",
+            token=access_token,
+            payload=body,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def upgrade_encrypted_kconv(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        device_id: str,
+        conversation_id: str,
+        k_conv_blob: str,
+    ) -> Dict[str, Any]:
+        """把一条加密子对话 mint 成 direct：上送用 K_user 重包的独立 k_conv_blob。
+        服务端只存这个 opaque blob（零知识不破），并保留 k_conv_parent 父镜像。"""
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path=f"/api/conversations/{conversation_id}/upgrade_encrypted_kconv",
+            token=access_token,
+            payload={"k_conv_blob": k_conv_blob},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
     def submit_ask_answer(
         self,
         *,
