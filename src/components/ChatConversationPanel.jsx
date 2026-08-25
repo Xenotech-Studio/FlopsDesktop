@@ -1,5 +1,7 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
+import ConversationAccessRequestModal from "./ConversationAccessRequestModal.jsx";
+import ConversationTitlesRequestModal from "./ConversationTitlesRequestModal.jsx";
 import {
   mergeDocumentBlocks,
   UsageHoverTooltip,
@@ -836,6 +838,30 @@ function ChatConversationPanel({
   /** server SIGTERM 期间收到 v2_reload_pending：消息流末尾显示「服务器热更新中」banner，
    *  下一次 fetch 收到任意非 reload_pending 事件时清掉。 */
   const [reloadPending, setReloadPending] = useState(false);
+  /** 档 B 对话访问授权 / 批量标题解密授权：真挂起 → 对话流内嵌卡。live 走 index.js SSE 转发的 window 事件，
+   *  刷新/重启走 conv GET 投影（load 时同样 dispatch 这两个 window 事件），按 panelId 认领本对话的那条。 */
+  const [pendingAccessReq, setPendingAccessReq] = useState(null);
+  const [pendingTitlesReq, setPendingTitlesReq] = useState(null);
+  useEffect(() => {
+    const onAccess = (ev) => {
+      const d = ev?.detail;
+      if (!d?.requestId) return;
+      if (String(d.requesterConversationId || "") !== String(panelId || "")) return;
+      setPendingAccessReq((prev) => (prev && prev.requestId === String(d.requestId) ? prev : d));
+    };
+    const onTitles = (ev) => {
+      const d = ev?.detail;
+      if (!d?.requestId) return;
+      if (String(d.requesterConversationId || "") !== String(panelId || "")) return;
+      setPendingTitlesReq((prev) => (prev && prev.requestId === String(d.requestId) ? prev : d));
+    };
+    window.addEventListener("flops-conversation-access-request", onAccess);
+    window.addEventListener("flops-conversation-titles-request", onTitles);
+    return () => {
+      window.removeEventListener("flops-conversation-access-request", onAccess);
+      window.removeEventListener("flops-conversation-titles-request", onTitles);
+    };
+  }, [panelId]);
   const [toolCardViewMode, setToolCardViewMode] = useState({});
   const [stickyExpandVisibleByKey, setStickyExpandVisibleByKey] = useState({});
   const [submittingSafetyReviewId, setSubmittingSafetyReviewId] = useState("");
@@ -4095,6 +4121,32 @@ function ChatConversationPanel({
         // 敏感 tool_call 渲染成普通"成功"卡且丢确认按钮。server GET 附带 pending_safety_review，据此把
         // 对应 tool block（按 tool_call_id 匹配）重建成可点确认卡（对齐 web Chat.jsx 的同款重建逻辑）。
         local = applyPendingUserInteractionToLocal(local, conv, cid);
+        // 档 B 对话访问授权 / 批量标题解密授权（刷新/重启续恢复）：server GET 附带 pending_conversation_access
+        // / pending_titles_authorization 投影 → 复用与 live SSE 同一条 window 事件转给本面板，重建对话流内嵌卡。
+        try {
+          const pca = conv?.pending_conversation_access;
+          if (pca?.request_id) {
+            window.dispatchEvent(new CustomEvent("flops-conversation-access-request", {
+              detail: {
+                requestId: String(pca.request_id),
+                requesterConversationId: String(pca.requester_conversation_id || cid || ""),
+                targetConversationId: String(pca.target_conversation_id || ""),
+                reason: String(pca.reason || ""),
+              },
+            }));
+          }
+          const pta = conv?.pending_titles_authorization;
+          if (pta?.request_id) {
+            window.dispatchEvent(new CustomEvent("flops-conversation-titles-request", {
+              detail: {
+                requestId: String(pta.request_id),
+                requesterConversationId: String(pta.requester_conversation_id || cid || ""),
+                count: Number(pta.count || (Array.isArray(pta.target_ids) ? pta.target_ids.length : 0)),
+                targetIds: Array.isArray(pta.target_ids) ? pta.target_ids.map(String) : [],
+              },
+            }));
+          }
+        } catch { /* ignore */ }
         // 续起：把用户刚提交、但 server 落库结果里缺结构化 answers 的 ask 卡补成已选态（见 applyLocalAskAnswerOverlay）。
         if (pendingAskAnswerOverlayRef.current) {
           local = applyLocalAskAnswerOverlay(local, pendingAskAnswerOverlayRef.current);
@@ -7719,6 +7771,19 @@ function ChatConversationPanel({
                 <span className="chat-reload-pending-banner__text">服务器热更新中，稍后将继续…</span>
               </div>
             ) : null}
+            {/* 档 B 对话访问授权 / 批量标题解密授权：真挂起 → 对话流内嵌确认卡（非全屏），点后 Core 提交决策 → 续起 run */}
+            <ConversationAccessRequestModal
+              request={pendingAccessReq}
+              currentConversationId={panelId}
+              runtimeBaseUrl={coreApi?.runtimeBaseUrl}
+              onResolved={() => setPendingAccessReq(null)}
+            />
+            <ConversationTitlesRequestModal
+              request={pendingTitlesReq}
+              currentConversationId={panelId}
+              runtimeBaseUrl={coreApi?.runtimeBaseUrl}
+              onResolved={() => setPendingTitlesReq(null)}
+            />
           </div>
         </div>
         </ChatScrollRootContext.Provider>

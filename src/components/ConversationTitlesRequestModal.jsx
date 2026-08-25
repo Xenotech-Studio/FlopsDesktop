@@ -1,28 +1,31 @@
+import { useState } from "react";
 import { fetchRuntimeCoreOrV1 } from "../lib/runtimeCoreOrV1Fetch.js";
 
 /**
- * 批量标题解密授权（list_conversations 触发）的授权卡：agent 想看 N 个加密对话的标题以便定位，
- * 问用户放不放行。内容区复用安全审核卡那套 class（tool-card-safety-*），与档 B 授权卡同形态。
+ * 批量标题解密授权（list_conversations 触发）——真挂起后的**对话流内嵌确认卡**（非全屏遮罩）。
+ * 只在发起方对话（currentConversationId === request.requesterConversationId）的消息流尾部渲染；
+ * 点 允许/拒绝 → Core 提交决策 → 服务端续起 run 把重建的列表注入挂起的 list_conversations 调用续跑。
  *
  * 密钥编排全在 Core 做（renderer 不直连 flops server、不碰 K_user）：Core 用 K_user 逐个解出这些
- * 对话的标题明文打包上送，明文钥匙不出本机。服务端只短驻留缓存 5min（仅标题、不含内容）。
+ * 对话的标题明文打包上送，明文钥匙不出本机。服务端只短驻留缓存（仅标题、不含内容）。
  */
 export default function ConversationTitlesRequestModal({
   request,
+  currentConversationId,
   runtimeBaseUrl,
-  submitting,
-  error,
-  onSubmitting,
-  onError,
   onResolved,
 }) {
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState("");
   if (!request) return null;
+  // 内嵌在发起方对话流里：非发起方对话不渲染（该卡属于发起方对话）。
+  if (String(request.requesterConversationId || "") !== String(currentConversationId || "")) return null;
   const count = request.count || (request.targetIds || []).length;
 
   const submit = async (decision) => {
     if (submitting) return;
-    onSubmitting(true);
-    onError("");
+    setSubmitting(true);
+    setError("");
     try {
       const res = await fetchRuntimeCoreOrV1(runtimeBaseUrl, "/core/chat/access/titles_decision", {
         method: "POST",
@@ -43,72 +46,58 @@ export default function ConversationTitlesRequestModal({
         }
         throw new Error(detail || `提交失败（HTTP ${res.status}）`);
       }
-      onResolved();
+      onResolved?.();
     } catch (e) {
-      onError(e?.message || String(e));
+      setError(e?.message || String(e));
     } finally {
-      onSubmitting(false);
+      setSubmitting(false);
     }
   };
 
   return (
     <div
-      role="presentation"
+      className="chat-inline-auth-card"
+      role="group"
+      aria-label="批量标题解密授权"
       style={{
-        position: "fixed",
-        inset: 0,
-        zIndex: 9999,
-        background: "rgba(0,0,0,0.45)",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
+        margin: "10px 0 6px",
+        padding: "12px 14px",
+        border: "1px solid var(--color-border, #e5e5e5)",
+        borderRadius: 10,
+        background: "var(--color-surface, #fff)",
       }}
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        onClick={(e) => e.stopPropagation()}
-        style={{
-          width: "min(460px, 92vw)",
-          background: "var(--color-surface, #fff)",
-          color: "var(--color-text-primary, #222)",
-          borderRadius: 12,
-          padding: "20px 24px",
-          boxShadow: "0 12px 36px rgba(0,0,0,0.25)",
-        }}
-      >
-        <h2 style={{ margin: "0 0 4px", fontSize: "1.05rem" }}>Agent 请求查看加密对话的标题</h2>
-        <div className="tool-card-safety tool-card-safety-compact" style={{ padding: 0 }}>
-          <p className="tool-card-safety-intro">
-            这个对话里的 agent 想列出你的对话来定位，其中有 <strong>{count}</strong> 个是<strong>加密</strong>对话、标题服务端看不到。
-            你同意后，客户端才会用你的密钥把这些标题解出来交给它（明文标题 5 分钟内有效，只给标题、不含内容）。
+      <div style={{ fontSize: "0.98rem", fontWeight: 600, margin: "0 0 8px" }}>Agent 请求查看加密对话的标题</div>
+      <div className="tool-card-safety tool-card-safety-compact" style={{ padding: 0 }}>
+        <p className="tool-card-safety-intro">
+          这个对话里的 agent 想列出你的对话来定位，其中有 <strong>{count}</strong> 个是<strong>加密</strong>对话、标题服务端看不到。
+          你同意后，客户端才会用你的密钥把这些标题解出来交给它（只给标题、不含内容）。
+        </p>
+        {error ? (
+          <p
+            className="tool-card-safety-suggestion-text"
+            style={{ color: "var(--color-danger, #d33)", marginTop: 8 }}
+          >
+            {error}
           </p>
-          {error ? (
-            <p
-              className="tool-card-safety-suggestion-text"
-              style={{ color: "var(--color-danger, #d33)", marginTop: 8 }}
-            >
-              {error}
-            </p>
-          ) : null}
-          <div className="tool-card-safety-actions">
-            <button
-              type="button"
-              className="btn btn-secondary tool-card-safety-btn"
-              onClick={() => submit("reject")}
-              disabled={submitting}
-            >
-              拒绝
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary tool-card-safety-btn"
-              onClick={() => submit("approve")}
-              disabled={submitting}
-            >
-              {submitting ? "提交中..." : "允许解密标题"}
-            </button>
-          </div>
+        ) : null}
+        <div className="tool-card-safety-actions">
+          <button
+            type="button"
+            className="btn btn-secondary tool-card-safety-btn"
+            onClick={() => submit("reject")}
+            disabled={submitting}
+          >
+            拒绝
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary tool-card-safety-btn"
+            onClick={() => submit("approve")}
+            disabled={submitting}
+          >
+            {submitting ? "提交中..." : "允许解密标题"}
+          </button>
         </div>
       </div>
     </div>

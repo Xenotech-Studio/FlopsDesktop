@@ -1,30 +1,30 @@
+import { useState } from "react";
 import { fetchRuntimeCoreOrV1 } from "../lib/runtimeCoreOrV1Fetch.js";
 
 /**
- * WP3 档 B 授权解密桥的授权卡：agent 想读一条它无权解的加密对话，问用户放不放行。
- *
- * 内容区刻意复用安全审核确认卡那套 class（tool-card-safety-*，见 chat-ui 的 ToolCardFrame），
- * 保持「说明 + 理由框 + 拒绝/允许」的同一形态与同一视觉。外面套遮罩是因为这条事件走**用户级**
- * inbox 流 —— 发起方对话未必开着，没有对应的工具卡可以挂。
+ * WP3 档 B 授权解密桥的授权卡：agent 想读一条它无权解的加密对话——真挂起后的**对话流内嵌确认卡**
+ * （非全屏遮罩）。只在发起方对话（currentConversationId === request.requesterConversationId）的消息
+ * 流尾部渲染；点 允许/拒绝 → Core 提交决策 → 服务端续起 run 把目标对话内容注入挂起的
+ * request_conversation_access 调用续跑（reject 则注入拒绝结果）。
  *
  * 密钥编排全在 Core 做（renderer 不直连 flops server，也不该在这里碰 K_user）：
  * Core 解出目标对话 D 的 K_conv、用 transport.pub 现场包成 wire 再上送，明文钥匙不出本机。
  */
 export default function ConversationAccessRequestModal({
   request,
+  currentConversationId,
   runtimeBaseUrl,
-  submitting,
-  error,
-  onSubmitting,
-  onError,
   onResolved,
 }) {
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState("");
   if (!request) return null;
+  if (String(request.requesterConversationId || "") !== String(currentConversationId || "")) return null;
 
   const submit = async (decision) => {
     if (submitting) return;
-    onSubmitting(true);
-    onError("");
+    setSubmitting(true);
+    setError("");
     try {
       const res = await fetchRuntimeCoreOrV1(runtimeBaseUrl, "/core/chat/access/decision", {
         method: "POST",
@@ -46,83 +46,69 @@ export default function ConversationAccessRequestModal({
         }
         throw new Error(detail || `提交失败（HTTP ${res.status}）`);
       }
-      onResolved();
+      onResolved?.();
     } catch (e) {
-      onError(e?.message || String(e));
+      setError(e?.message || String(e));
     } finally {
-      onSubmitting(false);
+      setSubmitting(false);
     }
   };
 
   return (
     <div
-      role="presentation"
+      className="chat-inline-auth-card"
+      role="group"
+      aria-label="对话访问授权"
       style={{
-        position: "fixed",
-        inset: 0,
-        zIndex: 9999,
-        background: "rgba(0,0,0,0.45)",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
+        margin: "10px 0 6px",
+        padding: "12px 14px",
+        border: "1px solid var(--color-border, #e5e5e5)",
+        borderRadius: 10,
+        background: "var(--color-surface, #fff)",
       }}
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        onClick={(e) => e.stopPropagation()}
-        style={{
-          width: "min(460px, 92vw)",
-          background: "var(--color-surface, #fff)",
-          color: "var(--color-text-primary, #222)",
-          borderRadius: 12,
-          padding: "20px 24px",
-          boxShadow: "0 12px 36px rgba(0,0,0,0.25)",
-        }}
-      >
-        <h2 style={{ margin: "0 0 4px", fontSize: "1.05rem" }}>Agent 请求读取另一个对话</h2>
-        <div className="tool-card-safety tool-card-safety-compact" style={{ padding: 0 }}>
-          <p className="tool-card-safety-intro">
-            这个对话里的 agent 想读取另一条<strong>加密</strong>对话的内容。那条对话的密钥只有你手里有，
-            服务端解不开 —— 你同意后，客户端才会把它的密钥交出去（一次性，10 分钟内有效）。
+      <div style={{ fontSize: "0.98rem", fontWeight: 600, margin: "0 0 8px" }}>Agent 请求读取另一个对话</div>
+      <div className="tool-card-safety tool-card-safety-compact" style={{ padding: 0 }}>
+        <p className="tool-card-safety-intro">
+          这个对话里的 agent 想读取另一条<strong>加密</strong>对话的内容。那条对话的密钥只有你手里有，
+          服务端解不开 —— 你同意后，客户端才会把它的密钥交出去（一次性，10 分钟内有效）。
+        </p>
+        <div className="tool-card-safety-suggestion-box">
+          <p className="tool-card-safety-suggestion-text">
+            {request.reason?.trim() ? `理由：${request.reason.trim()}` : "（agent 没有说明理由）"}
           </p>
-          <div className="tool-card-safety-suggestion-box">
-            <p className="tool-card-safety-suggestion-text">
-              {request.reason?.trim() ? `理由：${request.reason.trim()}` : "（agent 没有说明理由）"}
-            </p>
-            <p
-              className="tool-card-safety-suggestion-text"
-              style={{ marginTop: 6, opacity: 0.72, fontSize: "0.82em", wordBreak: "break-all" }}
-            >
-              {`目标对话 id：${request.targetConversationId}`}
-            </p>
-          </div>
-          {error ? (
-            <p
-              className="tool-card-safety-suggestion-text"
-              style={{ color: "var(--color-danger, #d33)", marginTop: 8 }}
-            >
-              {error}
-            </p>
-          ) : null}
-          <div className="tool-card-safety-actions">
-            <button
-              type="button"
-              className="btn btn-secondary tool-card-safety-btn"
-              onClick={() => submit("reject")}
-              disabled={submitting}
-            >
-              拒绝
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary tool-card-safety-btn"
-              onClick={() => submit("approve")}
-              disabled={submitting}
-            >
-              {submitting ? "提交中..." : "允许本次读取"}
-            </button>
-          </div>
+          <p
+            className="tool-card-safety-suggestion-text"
+            style={{ marginTop: 6, opacity: 0.72, fontSize: "0.82em", wordBreak: "break-all" }}
+          >
+            {`目标对话 id：${request.targetConversationId}`}
+          </p>
+        </div>
+        {error ? (
+          <p
+            className="tool-card-safety-suggestion-text"
+            style={{ color: "var(--color-danger, #d33)", marginTop: 8 }}
+          >
+            {error}
+          </p>
+        ) : null}
+        <div className="tool-card-safety-actions">
+          <button
+            type="button"
+            className="btn btn-secondary tool-card-safety-btn"
+            onClick={() => submit("reject")}
+            disabled={submitting}
+          >
+            拒绝
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary tool-card-safety-btn"
+            onClick={() => submit("approve")}
+            disabled={submitting}
+          >
+            {submitting ? "提交中..." : "允许本次读取"}
+          </button>
         </div>
       </div>
     </div>

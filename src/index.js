@@ -22,8 +22,6 @@ import { LocalDictationProvider } from "./lib/localDictationStore.jsx";
 import BeaconReporter from "./lib/BeaconReporter.jsx";
 import { runInboxStreamLoop } from "./lib/streamInbox.js";
 import { fetchRuntimeCoreOrV1 } from "./lib/runtimeCoreOrV1Fetch.js";
-import ConversationAccessRequestModal from "./components/ConversationAccessRequestModal.jsx";
-import ConversationTitlesRequestModal from "./components/ConversationTitlesRequestModal.jsx";
 import "./app.css";
 import "./flops-chat-ui/chat-ui.css";
 import "./cowriter-desktop.css";
@@ -247,18 +245,8 @@ function App() {
    *  推送（启动 SADD / 结束 SREM），inbox_snapshot.tasks 种子（带具体 task_id）。tab ⏳ 用它判「agent
    *  未跑但后台任务在跑」。带具体 id 而非布尔：部分任务结束后按 id 精确移除，不会残留 ⏳。 */
   const [panelRunningTasksById, setPanelRunningTasksById] = useState({});
-  /**
-   * WP3 档 B 授权解密桥：agent 想读一条它无权解的加密对话，服务端经 inbox SSE 来问用户。
-   * null=没有待决请求。服务端的授权凭据只在内核内存暂存 600s 一次性，所以每次都要问，
-   * 不做「记住选择」。
-   */
-  const [pendingAccessRequest, setPendingAccessRequest] = useState(null);
-  const [accessDecisionSubmitting, setAccessDecisionSubmitting] = useState(false);
-  const [accessDecisionError, setAccessDecisionError] = useState("");
-  // 批量标题解密授权（list_conversations 触发）
-  const [pendingTitlesRequest, setPendingTitlesRequest] = useState(null);
-  const [titlesDecisionSubmitting, setTitlesDecisionSubmitting] = useState(false);
-  const [titlesDecisionError, setTitlesDecisionError] = useState("");
+  /* WP3 档 B 对话访问授权 / 批量标题解密授权：已改真挂起 + 对话流内嵌卡（在发起方对话面板尾部渲染），
+     inbox SSE 事件经 window 事件转给对应 panelId 的 ChatConversationPanel，不再在 App 顶层持状态/弹窗。 */
   /** eager-mint 去重：同一条子对话别因为重连收到重复事件而 mint 多次。 */
   const mintedChildrenRef = useRef(new Set());
 
@@ -1313,34 +1301,31 @@ function App() {
         }
         try { window.dispatchEvent(new Event("conversation-updated")); } catch { /* ignore */ }
       } else if (ev.type === "conversation_access_request" && ev.request_id) {
-        /* WP3 档 B：agent 想读一条它无权解的加密对话，服务端来问用户。
-           这条走用户级 inbox 流（发起方对话未必开着），所以状态提到 App 顶层。 */
-        setPendingAccessRequest((prev) =>
-          prev && prev.requestId === String(ev.request_id)
-            ? prev
-            : {
-                requestId: String(ev.request_id),
-                requesterConversationId: String(ev.requester_conversation_id || ""),
-                targetConversationId: String(ev.target_conversation_id || ""),
-                reason: String(ev.reason || ""),
-              },
-        );
-        setAccessDecisionError("");
-        setAccessDecisionSubmitting(false);
+        /* WP3 档 B：agent 想读一条它无权解的加密对话，服务端来问用户。已改真挂起 → 对话流内嵌卡：
+           经 window 事件转给发起方对话面板（ChatConversationPanel 按 panelId 认领并在消息流尾部渲染）。 */
+        try {
+          window.dispatchEvent(new CustomEvent("flops-conversation-access-request", {
+            detail: {
+              requestId: String(ev.request_id),
+              requesterConversationId: String(ev.requester_conversation_id || ""),
+              targetConversationId: String(ev.target_conversation_id || ""),
+              reason: String(ev.reason || ""),
+            },
+          }));
+        } catch { /* ignore */ }
       } else if (ev.type === "conversation_titles_request" && ev.request_id) {
-        /* 批量标题解密授权：agent 调 list_conversations 想看 N 个加密对话的标题，服务端来问用户。 */
-        setPendingTitlesRequest((prev) =>
-          prev && prev.requestId === String(ev.request_id)
-            ? prev
-            : {
-                requestId: String(ev.request_id),
-                requesterConversationId: String(ev.requester_conversation_id || ""),
-                count: Number(ev.count || 0),
-                targetIds: Array.isArray(ev.target_ids) ? ev.target_ids.map(String) : [],
-              },
-        );
-        setTitlesDecisionError("");
-        setTitlesDecisionSubmitting(false);
+        /* 批量标题解密授权：agent 调 list_conversations 想看 N 个加密对话的标题，服务端来问用户。
+           同为真挂起 → 对话流内嵌卡，经 window 事件转给发起方对话面板。 */
+        try {
+          window.dispatchEvent(new CustomEvent("flops-conversation-titles-request", {
+            detail: {
+              requestId: String(ev.request_id),
+              requesterConversationId: String(ev.requester_conversation_id || ""),
+              count: Number(ev.count || 0),
+              targetIds: Array.isArray(ev.target_ids) ? ev.target_ids.map(String) : [],
+            },
+          }));
+        } catch { /* ignore */ }
       } else if (ev.type === "subagent_child_spawned" && ev.child_conversation_id) {
         /* WP3 eager-mint：服务端刚 spawn 一条加密子对话，趁 Core 此刻手里有父对话的 K_conv，
            立刻把它 mint 成 direct。纯后台，失败也不打扰用户（打开子对话时还会再自愈一次）。 */
@@ -3003,26 +2988,8 @@ function App() {
         changelogByVersion={changelogByVersion}
       />
       <EncryptionReloginOverlay session={session} onLogout={handleLogout} />
-      {/* WP3 档 B：授权卡走用户级 inbox 事件，跟当前打开的是哪条对话无关，所以挂在 App 顶层 */}
-      <ConversationAccessRequestModal
-        request={pendingAccessRequest}
-        runtimeBaseUrl={coreApi?.runtimeBaseUrl}
-        submitting={accessDecisionSubmitting}
-        error={accessDecisionError}
-        onSubmitting={setAccessDecisionSubmitting}
-        onError={setAccessDecisionError}
-        onResolved={() => setPendingAccessRequest(null)}
-      />
-      {/* 批量标题解密授权卡（list_conversations 想看 N 个加密对话标题）：同为用户级 inbox 事件，挂顶层 */}
-      <ConversationTitlesRequestModal
-        request={pendingTitlesRequest}
-        runtimeBaseUrl={coreApi?.runtimeBaseUrl}
-        submitting={titlesDecisionSubmitting}
-        error={titlesDecisionError}
-        onSubmitting={setTitlesDecisionSubmitting}
-        onError={setTitlesDecisionError}
-        onResolved={() => setPendingTitlesRequest(null)}
-      />
+      {/* 档 B 对话访问授权 / 批量标题解密授权卡：已改真挂起 + 对话流内嵌（在 ChatConversationPanel
+          消息流尾部渲染），不再挂 App 顶层全屏弹窗。 */}
     </div>
     </LocalDictationProvider>
     </RemoteMicProvider>
