@@ -531,6 +531,11 @@ def build_handler(
                         self, 200, service.submit_conversation_access_decision(payload)
                     )
                     return
+                if path == "/core/chat/access/titles_decision":
+                    _json_response(
+                        self, 200, service.submit_conversation_titles_decision(payload)
+                    )
+                    return
                 if path == "/core/chat/mint_child_kconv":
                     _json_response(self, 200, service.mint_child_kconv(payload))
                     return

@@ -23,6 +23,7 @@ import BeaconReporter from "./lib/BeaconReporter.jsx";
 import { runInboxStreamLoop } from "./lib/streamInbox.js";
 import { fetchRuntimeCoreOrV1 } from "./lib/runtimeCoreOrV1Fetch.js";
 import ConversationAccessRequestModal from "./components/ConversationAccessRequestModal.jsx";
+import ConversationTitlesRequestModal from "./components/ConversationTitlesRequestModal.jsx";
 import "./app.css";
 import "./flops-chat-ui/chat-ui.css";
 import "./cowriter-desktop.css";
@@ -254,6 +255,10 @@ function App() {
   const [pendingAccessRequest, setPendingAccessRequest] = useState(null);
   const [accessDecisionSubmitting, setAccessDecisionSubmitting] = useState(false);
   const [accessDecisionError, setAccessDecisionError] = useState("");
+  // 批量标题解密授权（list_conversations 触发）
+  const [pendingTitlesRequest, setPendingTitlesRequest] = useState(null);
+  const [titlesDecisionSubmitting, setTitlesDecisionSubmitting] = useState(false);
+  const [titlesDecisionError, setTitlesDecisionError] = useState("");
   /** eager-mint 去重：同一条子对话别因为重连收到重复事件而 mint 多次。 */
   const mintedChildrenRef = useRef(new Set());
 
@@ -1322,6 +1327,20 @@ function App() {
         );
         setAccessDecisionError("");
         setAccessDecisionSubmitting(false);
+      } else if (ev.type === "conversation_titles_request" && ev.request_id) {
+        /* 批量标题解密授权：agent 调 list_conversations 想看 N 个加密对话的标题，服务端来问用户。 */
+        setPendingTitlesRequest((prev) =>
+          prev && prev.requestId === String(ev.request_id)
+            ? prev
+            : {
+                requestId: String(ev.request_id),
+                requesterConversationId: String(ev.requester_conversation_id || ""),
+                count: Number(ev.count || 0),
+                targetIds: Array.isArray(ev.target_ids) ? ev.target_ids.map(String) : [],
+              },
+        );
+        setTitlesDecisionError("");
+        setTitlesDecisionSubmitting(false);
       } else if (ev.type === "subagent_child_spawned" && ev.child_conversation_id) {
         /* WP3 eager-mint：服务端刚 spawn 一条加密子对话，趁 Core 此刻手里有父对话的 K_conv，
            立刻把它 mint 成 direct。纯后台，失败也不打扰用户（打开子对话时还会再自愈一次）。 */
@@ -2993,6 +3012,16 @@ function App() {
         onSubmitting={setAccessDecisionSubmitting}
         onError={setAccessDecisionError}
         onResolved={() => setPendingAccessRequest(null)}
+      />
+      {/* 批量标题解密授权卡（list_conversations 想看 N 个加密对话标题）：同为用户级 inbox 事件，挂顶层 */}
+      <ConversationTitlesRequestModal
+        request={pendingTitlesRequest}
+        runtimeBaseUrl={coreApi?.runtimeBaseUrl}
+        submitting={titlesDecisionSubmitting}
+        error={titlesDecisionError}
+        onSubmitting={setTitlesDecisionSubmitting}
+        onError={setTitlesDecisionError}
+        onResolved={() => setPendingTitlesRequest(null)}
       />
     </div>
     </LocalDictationProvider>

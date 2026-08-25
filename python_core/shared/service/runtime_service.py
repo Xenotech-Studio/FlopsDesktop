@@ -5491,6 +5491,71 @@ class RuntimeService:
             requester_kconv_bytes=requester_k,
         )
 
+    def submit_conversation_titles_decision(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """批量标题解密授权（list_conversations 触发）：renderer 弹的批量授权卡上用户点了允许/拒绝。
+
+        允许时用 K_user 逐个解出这些加密对话的标题明文打包上送。每条：取 meta → 解出该对话 K_conv
+        （_resolve_kconv_for_conversation：缓存/自己 blob/父镜像绕行）→ 用它解 title_ciphertext。
+        单条拿不到钥匙/解不开就静默跳过，不阻断整批。服务端没有 K_user、不解标题，只短驻留缓存客户端
+        解好的明文（5min TTL）。明文钥匙不出本机。"""
+        session = self._load_session_or_raise()
+        request_id = str(payload.get("request_id") or "").strip()
+        decision = str(payload.get("decision") or "").strip().lower()
+        requester = str(payload.get("requester_conversation_id") or "").strip()
+        target_ids = payload.get("target_ids") if isinstance(payload.get("target_ids"), list) else []
+        if not request_id:
+            raise RuntimeErrorResponse(400, "request_id is required")
+        if decision not in ("approve", "reject"):
+            raise RuntimeErrorResponse(400, "decision must be approve or reject")
+        if not requester:
+            raise RuntimeErrorResponse(400, "requester_conversation_id is required")
+
+        titles = []
+        requester_k = None
+        if decision == "approve":
+            import base64 as _b64
+            import json as _json
+            from ...client.srp_client import _aes_gcm_decrypt, get_cached_kconv
+            for raw in target_ids:
+                cid = str(raw or "").strip()
+                if not cid:
+                    continue
+                try:
+                    meta = self.client_remote.get_conversation_meta(
+                        base_url=session.server_base_url,
+                        access_token=session.access_token,
+                        device_id=session.device_id,
+                        conversation_id=cid,
+                    )
+                except Exception:
+                    continue
+                ct = meta.get("title_ciphertext") if isinstance(meta, dict) else None
+                if not ct:
+                    continue
+                k = self._resolve_kconv_for_conversation(session, cid, meta=meta)
+                if k is None:
+                    continue
+                try:
+                    title = _json.loads(_aes_gcm_decrypt(_b64.b64decode(ct), k).decode("utf-8"))
+                    if isinstance(title, str):
+                        titles.append({"conversation_id": cid, "title": title})
+                except Exception:
+                    continue
+            try:
+                requester_k = get_cached_kconv(requester)
+            except Exception:
+                requester_k = None
+        return self.client_remote.submit_conversation_titles_decision(
+            base_url=session.server_base_url,
+            access_token=session.access_token,
+            device_id=session.device_id,
+            requester_conversation_id=requester,
+            request_id=request_id,
+            decision=decision,
+            titles=titles,
+            requester_kconv_bytes=requester_k,
+        )
+
     def mint_child_kconv(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """eager-mint（WP3）：服务端刚 spawn 一条加密子对话，趁本端此刻手里有父对话的
         K_conv，立刻把它 mint 成 direct（k_conv_blob = AES-GCM(child_K_conv, K_user)）。

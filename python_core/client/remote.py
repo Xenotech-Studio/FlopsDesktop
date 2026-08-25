@@ -880,6 +880,39 @@ class ClientRemote:
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
+    def submit_conversation_titles_decision(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        device_id: str,
+        requester_conversation_id: str,
+        request_id: str,
+        decision: str,
+        titles: Optional[list] = None,
+        requester_kconv_bytes: Optional[bytes] = None,
+    ) -> Dict[str, Any]:
+        """批量标题解密授权：把客户端解好的标题明文（titles=[{conversation_id,title}]）回传。
+        服务端无 K_user、不解标题，只短驻留缓存 5min。requester wire 可选（唤醒加密发起方）。"""
+        body: Dict[str, Any] = {"request_id": request_id, "decision": decision}
+        if decision == "approve":
+            body["titles"] = titles or []
+            if requester_kconv_bytes is not None:
+                from .srp_client import fetch_transport_pubkey, wrap_kconv_for_wire
+                pem = fetch_transport_pubkey(base_url, device_id)
+                try:
+                    body["requester_k_conv_wire"] = wrap_kconv_for_wire(requester_kconv_bytes, pem)
+                except Exception:
+                    pass
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path=f"/api/conversations/{requester_conversation_id}/access/titles_decision",
+            token=access_token,
+            payload=body,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
     def upgrade_encrypted_kconv(
         self,
         *,
