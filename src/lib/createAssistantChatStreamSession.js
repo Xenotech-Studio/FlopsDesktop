@@ -537,9 +537,12 @@ export function createAssistantChatStreamSession({
     if (eventPayload.type === "tool_result") {
       setStreamStatus("tool_result");
       if (eventPayload.resumed && eventPayload.tool_call_id) {
+        // 续起注入结果：挂起工具卡在**持久化 messages** 里、不在本 stream 的 localAssistantBlocks，
+        // 只回调上层按 tool_call_id 把它置 completed。**绝不**再走下面的 index/upsertToolBlock ——
+        // resumed 事件无 index，upsertToolBlock 会在空的续起流里**新建一张重复工具卡**（续跑时闪出第二张
+        // list_conversations 卡的根因），流式结束合并后才消失。用 else-if 短路掉。
         onResumedToolResult?.(eventPayload.tool_call_id, eventPayload.result);
-      }
-      if (typeof eventPayload.index === "number") {
+      } else if (typeof eventPayload.index === "number") {
         const i = findLastToolBlockByIndex(eventPayload.index);
         if (i >= 0) {
           const prevR = localAssistantBlocks[i].result;

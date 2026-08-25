@@ -434,6 +434,9 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
         if (b?.type !== 'tool') return false;
         // sensitive_review 挂起：tool 被标成 awaiting_confirmation
         if (b?.status === 'awaiting_confirmation') return true;
+        // 工具授权（批量标题解密 / 档B对话访问）挂起：tool 被标成 awaiting_authorization，同样本轮未完成，
+        // 不该露回复结束操作栏（与 safety 挂起一致）。
+        if (b?.status === 'awaiting_authorization') return true;
         // ask_user_question：含提问卡的这条 assistant 永远不是回复结束——
         //   · 未答：正停下等用户选择，本轮没结束；
         //   · 已答（result.status==='answered' 等终态）：答案会让本轮以「新 run」续跑，真正的回复结束在续段

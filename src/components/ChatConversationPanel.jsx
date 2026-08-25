@@ -5588,9 +5588,12 @@ function ChatConversationPanel({
     const requester = String(payload?.requester_conversation_id || panelId || "").trim();
     if (!requestId || (decision !== "approve" && decision !== "reject") || !requester) return;
     if (submittingAuthorizationId) return;
+    // 乐观态**在 await 之前**置好（与 safety 同款）：badge 立刻从「待授权」变「提交中」/「已拒绝」，
+    // 按钮离开 awaiting_authorization 分支消失，不再「按钮提交中 + badge 待授权」并存。
+    const optimisticStatus = decision === "approve" ? "confirming" : "rejected_by_user";
     try {
       setSubmittingAuthorizationId(requestId);
-      patchToolBlocksByAuthRequestId(requestId, { authorization_error: "" });
+      patchToolBlocksByAuthRequestId(requestId, { status: optimisticStatus, authorization_error: "" });
       const path = kind === "access" ? "/core/chat/access/decision" : "/core/chat/access/titles_decision";
       const body =
         kind === "access"
@@ -5620,14 +5623,15 @@ function ChatConversationPanel({
         }
         throw new Error(detail || `提交失败（HTTP ${res.status}）`);
       }
-      // 成功：本卡离开 awaiting_authorization（按钮消失）；续起是新 run，轮询接回续跑结果。
-      patchToolBlocksByAuthRequestId(requestId, {
-        status: decision === "approve" ? "confirming" : "rejected_by_user",
-      });
+      // 成功：乐观态已置（confirming/rejected），本卡离开 awaiting_authorization；续起是新 run，轮询接回。
       resumedAwaitingRunIdRef.current = null;
       pollResumeRunRef.current?.(requester);
     } catch (e) {
-      patchToolBlocksByAuthRequestId(requestId, { authorization_error: e?.message || String(e) });
+      // 失败回滚：让授权卡重新出现供重试（与 safety 回滚到 awaiting_confirmation 同款）。
+      patchToolBlocksByAuthRequestId(requestId, {
+        status: "awaiting_authorization",
+        authorization_error: e?.message || String(e),
+      });
     } finally {
       setSubmittingAuthorizationId("");
     }
