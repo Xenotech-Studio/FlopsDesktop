@@ -437,6 +437,10 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
         // 工具授权（批量标题解密 / 档B对话访问）挂起：tool 被标成 awaiting_authorization，同样本轮未完成，
         // 不该露回复结束操作栏（与 safety 挂起一致）。
         if (b?.status === 'awaiting_authorization') return true;
+        // 点「允许/拒绝」后乐观置态（confirming=提交中 / rejected_by_user=已拒绝）：仍在「提交中→续跑完成」
+        // 途中，本轮尚未真正结束，操作栏须继续隐藏，否则提交瞬间会闪出复制/重新生成行。续跑完成后 block
+        // 会被置 completed，自然离开这两个态、操作栏挂到续段。
+        if (b?.status === 'confirming' || b?.status === 'rejected_by_user') return true;
         // ask_user_question：含提问卡的这条 assistant 永远不是回复结束——
         //   · 未答：正停下等用户选择，本轮没结束；
         //   · 已答（result.status==='answered' 等终态）：答案会让本轮以「新 run」续跑，真正的回复结束在续段
