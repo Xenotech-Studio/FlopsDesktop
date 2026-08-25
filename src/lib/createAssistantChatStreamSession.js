@@ -483,6 +483,44 @@ export function createAssistantChatStreamSession({
       }
       syncBlocks();
     }
+    if (eventPayload.type === "tool_authorization_required") {
+      // 批量标题解密 / 档B对话访问授权：把授权请求挂到触发它的工具 block（list_conversations /
+      // request_conversation_access），置 status=awaiting_authorization + auth_request，按钮内嵌进该工具卡。
+      const authReq = {
+        kind: eventPayload.authorization_kind === "access" ? "access" : "titles",
+        request_id: String(eventPayload.request_id || ""),
+        requester_conversation_id: String(eventPayload.requester_conversation_id || ""),
+        count: Number(eventPayload.count || 0),
+        target_ids: Array.isArray(eventPayload.target_ids) ? eventPayload.target_ids.map(String) : [],
+        target_conversation_id: String(eventPayload.target_conversation_id || ""),
+        reason: String(eventPayload.reason || ""),
+      };
+      if (authReq.request_id) {
+        let attachedIdx = -1;
+        if (typeof eventPayload.index === "number") {
+          const ix = findLastToolBlockByIndex(eventPayload.index);
+          if (ix >= 0 && localAssistantBlocks[ix].status !== "completed") attachedIdx = ix;
+        }
+        if (attachedIdx < 0) {
+          for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
+            const item = localAssistantBlocks[i];
+            if (item.type === "tool" && item.tool_name === eventPayload.tool_name && item.status !== "completed") {
+              attachedIdx = i;
+              break;
+            }
+          }
+        }
+        if (attachedIdx >= 0) {
+          localAssistantBlocks[attachedIdx] = {
+            ...localAssistantBlocks[attachedIdx],
+            status: "awaiting_authorization",
+            auth_request: authReq,
+            authorization_error: "",
+          };
+          syncBlocks();
+        }
+      }
+    }
     if (eventPayload.type === "tool_result_chunk") {
       const idx = eventPayload.index ?? 0;
       const i = findLastToolBlockByIndex(idx);

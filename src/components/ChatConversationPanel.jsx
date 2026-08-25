@@ -1,7 +1,6 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import ConversationAccessRequestModal from "./ConversationAccessRequestModal.jsx";
-import ConversationTitlesRequestModal from "./ConversationTitlesRequestModal.jsx";
+import { fetchRuntimeCoreOrV1 } from "../lib/runtimeCoreOrV1Fetch.js";
 import {
   mergeDocumentBlocks,
   UsageHoverTooltip,
@@ -383,6 +382,36 @@ function applyPendingUserInteractionToLocal(local, conv, conversationId) {
         ) {
           changed = true;
           return { ...b, result: null };
+        }
+        return b;
+      });
+      return changed ? { ...msg, blocks } : msg;
+    });
+  }
+  // 档 B 对话访问 / 批量标题解密授权：GET 投影（含 tool_call_id）→ 把触发它的 list_conversations /
+  // request_conversation_access 工具 block 标成 awaiting_authorization + auth_request（按钮内嵌进该卡）。
+  const pca = conv?.pending_conversation_access;
+  const pta = conv?.pending_titles_authorization;
+  const authSrc = pca?.request_id ? { kind: "access", p: pca } : pta?.request_id ? { kind: "titles", p: pta } : null;
+  if (authSrc && authSrc.p.tool_call_id) {
+    const p = authSrc.p;
+    const tcid = String(p.tool_call_id);
+    const authReq = {
+      kind: authSrc.kind,
+      request_id: String(p.request_id),
+      requester_conversation_id: String(p.requester_conversation_id || conversationId || ""),
+      count: Number(p.count || (Array.isArray(p.target_ids) ? p.target_ids.length : 0)),
+      target_ids: Array.isArray(p.target_ids) ? p.target_ids.map(String) : [],
+      target_conversation_id: String(p.target_conversation_id || ""),
+      reason: String(p.reason || ""),
+    };
+    out = out.map((msg) => {
+      if (!Array.isArray(msg?.blocks)) return msg;
+      let changed = false;
+      const blocks = msg.blocks.map((b) => {
+        if (b?.type === "tool" && String(b.tool_call_id || "") === tcid && b.status !== "awaiting_authorization") {
+          changed = true;
+          return { ...b, status: "awaiting_authorization", auth_request: authReq, authorization_error: "" };
         }
         return b;
       });
@@ -838,30 +867,10 @@ function ChatConversationPanel({
   /** server SIGTERM 期间收到 v2_reload_pending：消息流末尾显示「服务器热更新中」banner，
    *  下一次 fetch 收到任意非 reload_pending 事件时清掉。 */
   const [reloadPending, setReloadPending] = useState(false);
-  /** 档 B 对话访问授权 / 批量标题解密授权：真挂起 → 对话流内嵌卡。live 走 index.js SSE 转发的 window 事件，
-   *  刷新/重启走 conv GET 投影（load 时同样 dispatch 这两个 window 事件），按 panelId 认领本对话的那条。 */
-  const [pendingAccessReq, setPendingAccessReq] = useState(null);
-  const [pendingTitlesReq, setPendingTitlesReq] = useState(null);
-  useEffect(() => {
-    const onAccess = (ev) => {
-      const d = ev?.detail;
-      if (!d?.requestId) return;
-      if (String(d.requesterConversationId || "") !== String(panelId || "")) return;
-      setPendingAccessReq((prev) => (prev && prev.requestId === String(d.requestId) ? prev : d));
-    };
-    const onTitles = (ev) => {
-      const d = ev?.detail;
-      if (!d?.requestId) return;
-      if (String(d.requesterConversationId || "") !== String(panelId || "")) return;
-      setPendingTitlesReq((prev) => (prev && prev.requestId === String(d.requestId) ? prev : d));
-    };
-    window.addEventListener("flops-conversation-access-request", onAccess);
-    window.addEventListener("flops-conversation-titles-request", onTitles);
-    return () => {
-      window.removeEventListener("flops-conversation-access-request", onAccess);
-      window.removeEventListener("flops-conversation-titles-request", onTitles);
-    };
-  }, [panelId]);
+  // 档 B 对话访问 / 批量标题解密授权：授权按钮已内嵌进触发它的工具卡（handleAuthorizationDecision +
+  // ToolCardFrame awaiting_authorization）。live 走 stream 的 tool_authorization_required 标记工具 block、
+  // 刷新/重启走 applyPendingUserInteractionToLocal 按 tool_call_id 标记；不再用 window 事件 + 独立卡。
+  const [submittingAuthorizationId, setSubmittingAuthorizationId] = useState("");
   const [toolCardViewMode, setToolCardViewMode] = useState({});
   const [stickyExpandVisibleByKey, setStickyExpandVisibleByKey] = useState({});
   const [submittingSafetyReviewId, setSubmittingSafetyReviewId] = useState("");
@@ -4120,33 +4129,10 @@ function ChatConversationPanel({
         // 挂起/恢复（刷新/重启续恢复）：awaiting 态只活在 SSE 内存里、没落库，历史消息会把"待确认"的
         // 敏感 tool_call 渲染成普通"成功"卡且丢确认按钮。server GET 附带 pending_safety_review，据此把
         // 对应 tool block（按 tool_call_id 匹配）重建成可点确认卡（对齐 web Chat.jsx 的同款重建逻辑）。
+        // 含档 B 对话访问 / 批量标题解密授权：applyPendingUserInteractionToLocal 已据 GET 投影
+        // （pending_conversation_access / pending_titles_authorization，含 tool_call_id）把对应工具 block
+        // 标成 awaiting_authorization（授权按钮内嵌进该卡），刷新/重启即重建。
         local = applyPendingUserInteractionToLocal(local, conv, cid);
-        // 档 B 对话访问授权 / 批量标题解密授权（刷新/重启续恢复）：server GET 附带 pending_conversation_access
-        // / pending_titles_authorization 投影 → 复用与 live SSE 同一条 window 事件转给本面板，重建对话流内嵌卡。
-        try {
-          const pca = conv?.pending_conversation_access;
-          if (pca?.request_id) {
-            window.dispatchEvent(new CustomEvent("flops-conversation-access-request", {
-              detail: {
-                requestId: String(pca.request_id),
-                requesterConversationId: String(pca.requester_conversation_id || cid || ""),
-                targetConversationId: String(pca.target_conversation_id || ""),
-                reason: String(pca.reason || ""),
-              },
-            }));
-          }
-          const pta = conv?.pending_titles_authorization;
-          if (pta?.request_id) {
-            window.dispatchEvent(new CustomEvent("flops-conversation-titles-request", {
-              detail: {
-                requestId: String(pta.request_id),
-                requesterConversationId: String(pta.requester_conversation_id || cid || ""),
-                count: Number(pta.count || (Array.isArray(pta.target_ids) ? pta.target_ids.length : 0)),
-                targetIds: Array.isArray(pta.target_ids) ? pta.target_ids.map(String) : [],
-              },
-            }));
-          }
-        } catch { /* ignore */ }
         // 续起：把用户刚提交、但 server 落库结果里缺结构化 answers 的 ask 卡补成已选态（见 applyLocalAskAnswerOverlay）。
         if (pendingAskAnswerOverlayRef.current) {
           local = applyLocalAskAnswerOverlay(local, pendingAskAnswerOverlayRef.current);
@@ -5548,6 +5534,80 @@ function ChatConversationPanel({
     }
   }
 
+  // 工具授权（批量标题解密 / 档B对话访问）：按钮内嵌进 list_conversations / request_conversation_access
+  // 工具卡（ToolCardFrame awaiting_authorization）。点后按 request_id 打补丁 + 经 Core 提交决策 + 续起。
+  function patchToolBlocksByAuthRequestId(requestId, patch) {
+    if (!requestId) return;
+    setCurrentAssistantBlocks((prev) =>
+      prev.map((block) =>
+        block?.type === "tool" && block.auth_request?.request_id === requestId ? { ...block, ...patch } : block,
+      ),
+    );
+    setMessages((prev) =>
+      prev.map((msg) => {
+        if (!msg?.blocks || !Array.isArray(msg.blocks)) return msg;
+        return {
+          ...msg,
+          blocks: msg.blocks.map((block) =>
+            block?.type === "tool" && block.auth_request?.request_id === requestId ? { ...block, ...patch } : block,
+          ),
+        };
+      }),
+    );
+  }
+
+  async function handleAuthorizationDecision(payload) {
+    const kind = payload?.kind === "access" ? "access" : "titles";
+    const requestId = String(payload?.request_id || "").trim();
+    const decision = String(payload?.decision || "").trim();
+    const requester = String(payload?.requester_conversation_id || panelId || "").trim();
+    if (!requestId || (decision !== "approve" && decision !== "reject") || !requester) return;
+    if (submittingAuthorizationId) return;
+    try {
+      setSubmittingAuthorizationId(requestId);
+      patchToolBlocksByAuthRequestId(requestId, { authorization_error: "" });
+      const path = kind === "access" ? "/core/chat/access/decision" : "/core/chat/access/titles_decision";
+      const body =
+        kind === "access"
+          ? {
+              request_id: requestId,
+              decision,
+              requester_conversation_id: requester,
+              target_conversation_id: String(payload?.target_conversation_id || ""),
+            }
+          : {
+              request_id: requestId,
+              decision,
+              requester_conversation_id: requester,
+              target_ids: Array.isArray(payload?.target_ids) ? payload.target_ids : [],
+            };
+      const res = await fetchRuntimeCoreOrV1(coreApi?.runtimeBaseUrl, path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        let detail = "";
+        try {
+          detail = (await res.json())?.detail || "";
+        } catch {
+          /* ignore */
+        }
+        throw new Error(detail || `提交失败（HTTP ${res.status}）`);
+      }
+      // 成功：本卡离开 awaiting_authorization（按钮消失）；续起是新 run，轮询接回续跑结果。
+      patchToolBlocksByAuthRequestId(requestId, {
+        status: decision === "approve" ? "confirming" : "rejected_by_user",
+      });
+      resumedAwaitingRunIdRef.current = null;
+      pollResumeRunRef.current?.(requester);
+    } catch (e) {
+      patchToolBlocksByAuthRequestId(requestId, { authorization_error: e?.message || String(e) });
+    } finally {
+      setSubmittingAuthorizationId("");
+    }
+  }
+
   async function handleSendMessage(event, opts) {
     event?.preventDefault?.();
     // P2 兜底续发：opts.overrideContent/overrideText/overrideRefs 直发认领的待发队首（不读/不清
@@ -6515,6 +6575,12 @@ function ChatConversationPanel({
   handleSafetyDecisionRef.current = handleSafetyDecision;
   const requestSafetyDecision = useCallback((payload) => {
     void handleSafetyDecisionRef.current?.(payload);
+  }, []);
+
+  const handleAuthorizationDecisionRef = useRef(handleAuthorizationDecision);
+  handleAuthorizationDecisionRef.current = handleAuthorizationDecision;
+  const requestAuthorizationDecision = useCallback((payload) => {
+    void handleAuthorizationDecisionRef.current?.(payload);
   }, []);
 
   const fetchFlowDocItemName = useCallback(
@@ -7745,6 +7811,7 @@ function ChatConversationPanel({
               stickyExpandVisibleByKey={stickyExpandVisibleByKey}
               fileCardScrollRefs={fileCardScrollRefs}
               submittingSafetyReviewId={submittingSafetyReviewId}
+              submittingAuthorizationId={submittingAuthorizationId}
               editingUserAfterIndex={editingUserAfterIndex}
               setEditingUserAfterIndex={setEditingUserAfterIndex}
               requestRegenerate={requestRegenerate}
@@ -7752,6 +7819,7 @@ function ChatConversationPanel({
               requestContinueAgent={requestContinueAgent}
               streamingContinuesLastAssistant={streamingContinuesLastAssistant}
               requestSafetyDecision={requestSafetyDecision}
+              requestAuthorizationDecision={requestAuthorizationDecision}
               onActivateCowriterFromDoc={onActivateCowriterFromDoc}
               onFocusCoplannerTask={onFocusCoplannerTask}
               userMessageRegenDisabled={userMessageRegenDisabled}
@@ -7771,19 +7839,8 @@ function ChatConversationPanel({
                 <span className="chat-reload-pending-banner__text">服务器热更新中，稍后将继续…</span>
               </div>
             ) : null}
-            {/* 档 B 对话访问授权 / 批量标题解密授权：真挂起 → 对话流内嵌确认卡（非全屏），点后 Core 提交决策 → 续起 run */}
-            <ConversationAccessRequestModal
-              request={pendingAccessReq}
-              currentConversationId={panelId}
-              runtimeBaseUrl={coreApi?.runtimeBaseUrl}
-              onResolved={() => setPendingAccessReq(null)}
-            />
-            <ConversationTitlesRequestModal
-              request={pendingTitlesReq}
-              currentConversationId={panelId}
-              runtimeBaseUrl={coreApi?.runtimeBaseUrl}
-              onResolved={() => setPendingTitlesReq(null)}
-            />
+            {/* 档 B 对话访问授权 / 批量标题解密授权：授权按钮已内嵌进触发它的工具卡（ToolCardFrame
+                awaiting_authorization 分支），不再在消息流尾部渲染独立卡。 */}
           </div>
         </div>
         </ChatScrollRootContext.Provider>

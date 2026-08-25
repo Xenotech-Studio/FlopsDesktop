@@ -45,6 +45,7 @@ function arePropsEqual(prev, next) {
     prev.stickyExpandVisibleByKey === next.stickyExpandVisibleByKey &&
     prev.fileCardScrollRefs === next.fileCardScrollRefs &&
     prev.submittingSafetyReviewId === next.submittingSafetyReviewId &&
+    prev.submittingAuthorizationId === next.submittingAuthorizationId &&
     prev.editingUserAfterIndex === next.editingUserAfterIndex &&
     prev.setEditingUserAfterIndex === next.setEditingUserAfterIndex &&
     prev.requestRegenerate === next.requestRegenerate &&
@@ -52,6 +53,7 @@ function arePropsEqual(prev, next) {
     prev.requestContinueAgent === next.requestContinueAgent &&
     prev.streamingContinuesLastAssistant === next.streamingContinuesLastAssistant &&
     prev.requestSafetyDecision === next.requestSafetyDecision &&
+    prev.requestAuthorizationDecision === next.requestAuthorizationDecision &&
     prev.onActivateCowriterFromDoc === next.onActivateCowriterFromDoc &&
     prev.onFocusCoplannerTask === next.onFocusCoplannerTask &&
     prev.userMessageRegenDisabled === next.userMessageRegenDisabled &&
@@ -92,6 +94,7 @@ function ChatConversationMessagesInner({
   stickyExpandVisibleByKey,
   fileCardScrollRefs,
   submittingSafetyReviewId,
+  submittingAuthorizationId,
   editingUserAfterIndex,
   setEditingUserAfterIndex,
   requestRegenerate,
@@ -99,6 +102,7 @@ function ChatConversationMessagesInner({
   requestContinueAgent,
   streamingContinuesLastAssistant = false,
   requestSafetyDecision,
+  requestAuthorizationDecision,
   onActivateCowriterFromDoc,
   onFocusCoplannerTask,
   userMessageRegenDisabled,
@@ -268,6 +272,8 @@ function ChatConversationMessagesInner({
             fileCardScrollRefs={fileCardScrollRefs}
             onSafetyDecision={requestSafetyDecision}
             submittingSafetyReviewId={submittingSafetyReviewId}
+            onAuthorizationDecision={requestAuthorizationDecision}
+            submittingAuthorizationId={submittingAuthorizationId}
             onActivateCowriterFromDoc={cowriterFromDoc}
             onFocusCoplannerTask={onFocusCoplannerTask}
           />
@@ -283,6 +289,8 @@ function ChatConversationMessagesInner({
       fileCardScrollRefs,
       requestSafetyDecision,
       submittingSafetyReviewId,
+      requestAuthorizationDecision,
+      submittingAuthorizationId,
       onActivateCowriterFromDoc,
       onFocusCoplannerTask,
       hideShortThinking,
