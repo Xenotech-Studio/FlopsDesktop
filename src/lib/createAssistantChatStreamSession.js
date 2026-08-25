@@ -62,6 +62,10 @@ export function createAssistantChatStreamSession({
   onContextProjectionEvent,
   /** SSE history_revision：持久化消息被服务端修订，需与 GET 会话对齐（流式中勿清块） */
   onHistoryRevision,
+  /** 续起完成信号：apply_resume 注入挂起工具结果后发的 tool_result 带 resumed+tool_call_id。上层据此把
+   *  持久化 messages 里「那条挂起/提交中的工具卡」按 tool_call_id 精确置 completed（挂起工具卡在 messages
+   *  里、不在本 session 的 localAssistantBlocks，故必须回调上层 patch）。 */
+  onResumedToolResult,
   /** SSE cowriter_layout：服务端 FlowDoc 工具已更新会话 CoWriter 布局（不入消息表） */
   onCowriterLayout,
   /** P2 SSE user_injection：用户「立刻穿插」消息流式推来，内联进当前工作块；回调让上层撤掉乐观钉 */
@@ -532,6 +536,9 @@ export function createAssistantChatStreamSession({
     }
     if (eventPayload.type === "tool_result") {
       setStreamStatus("tool_result");
+      if (eventPayload.resumed && eventPayload.tool_call_id) {
+        onResumedToolResult?.(eventPayload.tool_call_id, eventPayload.result);
+      }
       if (typeof eventPayload.index === "number") {
         const i = findLastToolBlockByIndex(eventPayload.index);
         if (i >= 0) {

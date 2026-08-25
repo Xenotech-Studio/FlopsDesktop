@@ -5148,6 +5148,7 @@ function ChatConversationPanel({
         allowConversationTitle: false,
         onUsageEvent: (ev) => resumeStreamCbRef.current.mergeUsage(ev),
         onContextProjectionEvent: (ev) => resumeStreamCbRef.current.mergeContextProjection(ev),
+        onResumedToolResult: completeSuspendedBlockByToolCallId,
         onHistoryRevision: () => {
           // inbox 续起：对端 user 是本端唯一来源，不能 truncate（见 isInboxResume / inboxResumeRunIdRef 注释）。
           // markRead 与 isInboxResume 解耦：subscribe/resume replay 是被动观察一个已存在的 run（含后台常驻
@@ -5556,6 +5557,30 @@ function ChatConversationPanel({
     );
   }
 
+  // 续起完成信号：apply_resume 注入挂起工具结果后发 tool_result(resumed+tool_call_id)。据此把 messages 里
+  // 「那条挂起/提交中的工具卡」（安全审核 / ask / 批量标题 / 档B访问 通用）按 tool_call_id 精确置 completed，
+  // 不再只能等 history_revision 全量重取（慢且卡在「提交中」）。只动仍处挂起/乐观态的那条。
+  function completeSuspendedBlockByToolCallId(toolCallId, result) {
+    const id = String(toolCallId || "");
+    if (!id) return;
+    const patchBlock = (block) => {
+      if (
+        block?.type === "tool" &&
+        String(block.tool_call_id || "") === id &&
+        (block.status === "awaiting_authorization" ||
+          block.status === "awaiting_confirmation" ||
+          block.status === "confirming")
+      ) {
+        return { ...block, status: "completed", result: result !== undefined ? result : block.result, auth_request: undefined };
+      }
+      return block;
+    };
+    setCurrentAssistantBlocks((prev) => prev.map(patchBlock));
+    setMessages((prev) =>
+      prev.map((msg) => (Array.isArray(msg?.blocks) ? { ...msg, blocks: msg.blocks.map(patchBlock) } : msg)),
+    );
+  }
+
   async function handleAuthorizationDecision(payload) {
     const kind = payload?.kind === "access" ? "access" : "titles";
     const requestId = String(payload?.request_id || "").trim();
@@ -5744,6 +5769,7 @@ function ChatConversationPanel({
         allowConversationTitle: true,
         onUsageEvent: mergeUsageFromStreamEvent,
         onContextProjectionEvent: mergeContextProjectionFromStreamEvent,
+        onResumedToolResult: completeSuspendedBlockByToolCallId,
         onHistoryRevision: () => {
           void hydrateFromServerConversation({ truncateForActiveV2: true });
         },
@@ -5951,6 +5977,7 @@ function ChatConversationPanel({
         allowConversationTitle: false,
         onUsageEvent: mergeUsageFromStreamEvent,
         onContextProjectionEvent: mergeContextProjectionFromStreamEvent,
+        onResumedToolResult: completeSuspendedBlockByToolCallId,
         onHistoryRevision: () => {
           void hydrateFromServerConversation({ truncateForActiveV2: true });
         },
@@ -6094,6 +6121,7 @@ function ChatConversationPanel({
         allowConversationTitle: false,
         onUsageEvent: mergeUsageFromStreamEvent,
         onContextProjectionEvent: mergeContextProjectionFromStreamEvent,
+        onResumedToolResult: completeSuspendedBlockByToolCallId,
         onHistoryRevision: () => {
           void hydrateFromServerConversation({ truncateForActiveV2: true });
         },
