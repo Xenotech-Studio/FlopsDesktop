@@ -492,6 +492,9 @@ export function createAssistantChatStreamSession({
       // request_conversation_access），置 status=awaiting_authorization + auth_request，按钮内嵌进该工具卡。
       const authReq = {
         kind: eventPayload.authorization_kind === "access" ? "access" : "titles",
+        // send=写授权（subagent_continue 向无钥加密对话发消息）/ read=读授权：仅切卡片文案，
+        // 决策链路仍走 access。CursorAgentCard 据 authReq.action 切「允许发送/读取」。
+        action: eventPayload.authorization_action === "send" ? "send" : "read",
         request_id: String(eventPayload.request_id || ""),
         requester_conversation_id: String(eventPayload.requester_conversation_id || ""),
         count: Number(eventPayload.count || 0),

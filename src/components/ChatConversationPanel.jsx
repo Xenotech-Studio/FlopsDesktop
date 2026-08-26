@@ -398,6 +398,8 @@ function applyPendingUserInteractionToLocal(local, conv, conversationId) {
     const tcid = String(p.tool_call_id);
     const authReq = {
       kind: authSrc.kind,
+      // 重载后从 pending_conversation_access.action 还原 send/read 文案（决策路径不变）。
+      action: (p.action === "send" ? "send" : "read"),
       request_id: String(p.request_id),
       requester_conversation_id: String(p.requester_conversation_id || conversationId || ""),
       count: Number(p.count || (Array.isArray(p.target_ids) ? p.target_ids.length : 0)),
