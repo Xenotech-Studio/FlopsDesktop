@@ -3,9 +3,11 @@
     "version": "0.3.3",
     "date": "developing",
     "changes": [
-      "Subagent 授权确认改为对话流内嵌卡片，支持批量标题授权",
+      "新增将Flops对话作为subagent的功能，对话可以开子对话",
+      "Subagent支持异步模式，让子agent在后台处理后返回结果",
       "新增智谱 GLM（含 Coding Plan）模型供应商接入",
-      "Cocoder 文件树右键：引用给 AI、子目录打开终端"
+      "Cocoder 功能完善：根目录可引用、子文件夹可打开终端",
+      "包括侧边栏在内的一些基础功能体验修复"
     ]
   },
   {
