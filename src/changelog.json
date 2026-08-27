@@ -1,7 +1,16 @@
 [
   {
-    "version": "0.3.2",
+    "version": "0.3.3",
     "date": "developing",
+    "changes": [
+      "Subagent 授权确认改为对话流内嵌卡片，支持批量标题授权",
+      "新增智谱 GLM（含 Coding Plan）模型供应商接入",
+      "Cocoder 文件树右键：引用给 AI、子目录打开终端"
+    ]
+  },
+  {
+    "version": "0.3.2",
+    "date": "2026-08-23",
     "changes": [
       "Cocoder模式agent可自由操控交互式终端",
       "Cocoder 支持图片/视频/PDF 内联预览",
