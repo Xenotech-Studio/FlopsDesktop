@@ -46,6 +46,7 @@ export function getAllowlistProviderKeyFromModelId(modelId) {
   if (market.startsWith("deepseek/")) return "deepseek";
   if (market.startsWith("boundlessai/")) return "boundlessai";
   if (market.startsWith("aiprimetech/")) return "aiprimetech";
+  if (market.startsWith("zhipu/")) return "zhipu";
   return "other";
 }
 

@@ -30,7 +30,7 @@ import {
 } from "../utils/models.js";
 
 // 可 BYOK 配置 key 的供应商（official=官方套餐 / flops=资源节点 / other 不在此列）
-const BYOK_PROVIDER_KEYS = ["openrouter", "minimax", "dashscope", "deepseek", "aiprimetech", "bailianplan"];
+const BYOK_PROVIDER_KEYS = ["openrouter", "minimax", "dashscope", "deepseek", "aiprimetech", "bailianplan", "zhipu"];
 import UsageStatsPanel from "./UsageStatsPanel.jsx";
 import SettingsSkillsHub from "./SettingsSkillsHub.jsx";
 import ExecuterTab from "./ExecuterTab.jsx";
