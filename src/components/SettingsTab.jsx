@@ -215,12 +215,14 @@ export default function SettingsTab({
   const [addProviderStep, setAddProviderStep] = useState("");
   const [addProviderType, setAddProviderType] = useState("");
   const [addProviderToken, setAddProviderToken] = useState("");
+  const [addProviderSearch, setAddProviderSearch] = useState(""); // 'pick' 步的供应商搜索词
   const [addProviderTesting, setAddProviderTesting] = useState(false);
   const [addProviderTestResult, setAddProviderTestResult] = useState(null); // {ok, message} | null
   const [addProviderSaving, setAddProviderSaving] = useState(false);
 
   // 第一步：打开「选供应商」弹窗
   const openAddProviderModal = useCallback(() => {
+    setAddProviderSearch("");
     setAddProviderType("");
     setAddProviderToken("");
     setAddProviderTestResult(null);
@@ -1049,15 +1051,33 @@ export default function SettingsTab({
                         const modalByok = byokProviderKeysFrom(
                           (Array.isArray(cat) ? cat : []).map((e) => e && e.key).filter(Boolean),
                         );
-                        const addable = modalByok.filter((p) => !configured.includes(p));
+                        // 搜索匹配 key 与展示名两者（与 Web 同口径）
+                        const q = addProviderSearch.trim().toLowerCase();
+                        const addable = modalByok.filter(
+                          (p) =>
+                            !configured.includes(p) &&
+                            (!q ||
+                              p.toLowerCase().includes(q) ||
+                              providerKeyLabel(cat, p).toLowerCase().includes(q)),
+                        );
                         return (
                           <div className="allowlist-modal-backdrop" {...backdropDismiss(closeAddProviderModal)}>
                             <div className="allowlist-modal" onClick={(e) => e.stopPropagation()}>
                               <h3 className="allowlist-modal-title">选择供应商</h3>
+                              <input
+                                type="text"
+                                className="allowlist-modal-input allowlist-modal-search"
+                                placeholder="搜索供应商…"
+                                value={addProviderSearch}
+                                autoFocus
+                                autoComplete="off"
+                                spellCheck={false}
+                                onChange={(e) => setAddProviderSearch(e.target.value)}
+                              />
                               <div className="allowlist-modal-picker">
                                 {addable.length === 0 ? (
                                   <span className="allowlist-add-provider-empty">
-                                    已添加全部可配置供应商
+                                    {addProviderSearch ? "无匹配供应商" : "已添加全部可配置供应商"}
                                   </span>
                                 ) : (
                                   addable.map((pk) => (

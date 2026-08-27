@@ -1416,6 +1416,11 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   font-size: 13px;
   box-sizing: border-box;
 }
+/* 「选择供应商」弹窗的搜索框：补足与下方列表的间距（.allowlist-modal-picker 只有 4px，
+   原先它直接贴在标题下，标题自带 14px 下边距） */
+.allowlist-modal-search {
+  margin-bottom: 6px;
+}
 /* API Key 输入：用 text + text-security 打码，避免被浏览器/密码管理器当成密码弹"保存密码" */
 .allowlist-key-mask {
   -webkit-text-security: disc;
