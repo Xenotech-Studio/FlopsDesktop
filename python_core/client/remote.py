@@ -271,6 +271,25 @@ class ClientRemote:
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
+    def get_conversation_titles_request_targets(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        device_id: str,
+        conversation_id: str,
+        request_id: str,
+    ) -> Dict[str, Any]:
+        """批量标题授权一次性下发：取回本请求全部隐藏对话 {id,title_ciphertext,k_conv_blob,k_conv_parent}，
+        本地用 K_user 批量解密，替代逐条 get_conversation_meta（50 条 50~100 次往返 → 1 次）。"""
+        return request_json(
+            method="GET",
+            base_url=base_url,
+            path=f"/api/conversations/{conversation_id}/access/titles_request_targets?request_id={request_id}",
+            token=access_token,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
     def get_conversation_messages_before(
         self,
         *,

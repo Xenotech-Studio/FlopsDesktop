@@ -5525,31 +5525,67 @@ class RuntimeService:
             import base64 as _b64
             import json as _json
             from ...client.srp_client import _aes_gcm_decrypt, get_cached_kconv
-            for raw in target_ids:
-                cid = str(raw or "").strip()
-                if not cid:
-                    continue
-                try:
-                    meta = self.client_remote.get_conversation_meta(
-                        base_url=session.server_base_url,
-                        access_token=session.access_token,
-                        device_id=session.device_id,
-                        conversation_id=cid,
-                    )
-                except Exception:
-                    continue
-                ct = meta.get("title_ciphertext") if isinstance(meta, dict) else None
-                if not ct:
-                    continue
-                k = self._resolve_kconv_for_conversation(session, cid, meta=meta)
-                if k is None:
-                    continue
-                try:
-                    title = _json.loads(_aes_gcm_decrypt(_b64.b64decode(ct), k).decode("utf-8"))
-                    if isinstance(title, str):
-                        titles.append({"conversation_id": cid, "title": title})
-                except Exception:
-                    continue
+            # 批量下发：一次取回全部隐藏对话 {id,title_ciphertext,k_conv_blob}，本地批量解密，
+            # 避免逐条 get_conversation_meta（50 条 = 50~100 次往返 → 1 次）。缺批量则回落逐条。
+            _batch = None
+            try:
+                _r = self.client_remote.get_conversation_titles_request_targets(
+                    base_url=session.server_base_url,
+                    access_token=session.access_token,
+                    device_id=session.device_id,
+                    conversation_id=requester,
+                    request_id=request_id,
+                )
+                if isinstance(_r, dict) and isinstance(_r.get("targets"), list):
+                    _batch = _r["targets"]
+            except Exception:
+                _batch = None
+            if _batch:
+                for t in _batch:
+                    if not isinstance(t, dict):
+                        continue
+                    cid = str(t.get("id") or "").strip()
+                    ct = t.get("title_ciphertext")
+                    if not cid or not ct:
+                        continue
+                    # 用请求里带的 blob 就地解 K_conv（不再 fetch meta）；无自带 blob 的子对话回落逐条。
+                    _syn = {"k_conv_blob": t.get("k_conv_blob") or "", "k_conv_parent": t.get("k_conv_parent") or ""}
+                    k = self._resolve_kconv_for_conversation(session, cid, meta=_syn if _syn.get("k_conv_blob") else None)
+                    if k is None:
+                        continue
+                    try:
+                        title = _json.loads(_aes_gcm_decrypt(_b64.b64decode(ct), k).decode("utf-8"))
+                        if isinstance(title, str):
+                            titles.append({"conversation_id": cid, "title": title})
+                    except Exception:
+                        continue
+            else:
+                # 回落：逐条 fetch meta + 解密（老路径，慢；无批量下发时兜底，保证不回归）。
+                for raw in target_ids:
+                    cid = str(raw or "").strip()
+                    if not cid:
+                        continue
+                    try:
+                        meta = self.client_remote.get_conversation_meta(
+                            base_url=session.server_base_url,
+                            access_token=session.access_token,
+                            device_id=session.device_id,
+                            conversation_id=cid,
+                        )
+                    except Exception:
+                        continue
+                    ct = meta.get("title_ciphertext") if isinstance(meta, dict) else None
+                    if not ct:
+                        continue
+                    k = self._resolve_kconv_for_conversation(session, cid, meta=meta)
+                    if k is None:
+                        continue
+                    try:
+                        title = _json.loads(_aes_gcm_decrypt(_b64.b64decode(ct), k).decode("utf-8"))
+                        if isinstance(title, str):
+                            titles.append({"conversation_id": cid, "title": title})
+                    except Exception:
+                        continue
             try:
                 requester_k = get_cached_kconv(requester)
             except Exception:
