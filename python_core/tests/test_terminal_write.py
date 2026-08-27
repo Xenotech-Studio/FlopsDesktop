@@ -189,5 +189,71 @@ class TestWriteInputBlocking(unittest.TestCase):
             pass
 
 
+class _FakeConPTY:
+    """记录写入字节的假 ConPTY，用来在非 Windows 上验 Windows 写路径（LF→CR 归一 + Ctrl+C 旁路）。"""
+
+    def __init__(self):
+        self.writes = []
+        self.interrupts = 0
+
+    def write(self, data):
+        self.writes.append(bytes(data))
+
+    def interrupt(self):
+        self.interrupts += 1
+
+
+class TestWriteInputWindowsCRLF(unittest.TestCase):
+    """ConPTY（Windows）写路径：裸 ``\\n`` / ``\\r\\n`` 归一成 ``\\r``（回车=CR），``\\x03`` Ctrl+C 旁路不受影响。
+
+    用假 ConPTY 会话跑，与真实平台无关 —— ``_write_bytes`` 里 ``sess.conpty is not None`` 分支先于
+    POSIX 路径收口，Linux CI 上照样覆盖到归一逻辑。verifies 的是 PSReadLine 卡在续行 ``>>`` 的根治：
+    ``data="cmd\\n"`` 到 Windows 也应如按下回车般提交。
+    """
+
+    def _mgr_with_conpty(self, term_id="w1"):
+        mgr = T.TerminalManager()
+        fake = _FakeConPTY()
+        sess = T._TerminalSession(term_id, pid=1234, master_fd=-1, cols=80, rows=24, cwd="C:\\x", conpty=fake)
+        mgr._sessions[term_id] = sess
+        return mgr, fake
+
+    def test_lone_lf_becomes_cr(self):
+        mgr, fake = self._mgr_with_conpty()
+        r = mgr.write_input("w1", "yarn dev\n")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(fake.writes, [b"yarn dev\r"])
+        # bytes_written 报原始输入长度（全部被接受），不因归一而漂移
+        self.assertEqual(r["bytes_written"], len("yarn dev\n".encode("utf-8")))
+
+    def test_crlf_collapses_to_cr(self):
+        mgr, fake = self._mgr_with_conpty()
+        r = mgr.write_input("w1", "a\r\nb\r\n")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(fake.writes, [b"a\rb\r"])
+
+    def test_multiple_lf(self):
+        mgr, fake = self._mgr_with_conpty()
+        mgr.write_input("w1", "x\ny\n")
+        self.assertEqual(fake.writes, [b"x\ry\r"])
+
+    def test_no_newline_untouched(self):
+        mgr, fake = self._mgr_with_conpty()
+        mgr.write_input("w1", "partial")
+        self.assertEqual(fake.writes, [b"partial"])
+
+    def test_cr_only_untouched(self):
+        mgr, fake = self._mgr_with_conpty()
+        mgr.write_input("w1", "already\r")
+        self.assertEqual(fake.writes, [b"already\r"])
+
+    def test_ctrl_c_byte_unchanged_and_interrupts(self):
+        mgr, fake = self._mgr_with_conpty()
+        r = mgr.write_input("w1", "\x03")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(fake.writes, [b"\x03"])  # 无 \r/\n，归一不碰它
+        self.assertEqual(fake.interrupts, 1)  # Ctrl+C 旁路照常触发
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.35",
+    "date": "2026-08-27",
+    "changes": [
+      "Windows 交互终端：命令结尾换行自动转回车提交，不再卡在 PSReadLine 续行 >>"
+    ]
+  },
+  {
     "version": "0.1.34",
     "date": "2026-08-19",
     "changes": [

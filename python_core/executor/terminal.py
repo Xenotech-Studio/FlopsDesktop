@@ -497,10 +497,16 @@ class TerminalManager:
         if not raw:
             return 0
         if sess.conpty is not None:
+            # Windows 提交键是 CR（\r），不是 LF（\n）。ConPTY 这条管道没有 POSIX 行规程（ICRNL），
+            # 裸 \n 会被 PSReadLine 当成「缓冲内插入换行」→进多行续行（>> 提示符）、命令不提交
+            # （server 侧 local_terminal_send 的 data="cmd\n" 约定本是 Unix 语义，在 Windows 上失效）。
+            # 这里把 \r\n 与裸 \n 统一成 \r，让 "cmd\n" 在 Windows 也如按下回车般提交。
+            # 只碰换行字节：\x03（下面的 Ctrl+C 旁路）等控制字节不含 \r/\n，raw==b"\x03" 判据不受影响。
+            out = raw.replace(b"\r\n", b"\r").replace(b"\n", b"\r")
             # ConPTY.write() 收字节、内部循环写完；xterm.js 送的就是 UTF-8 字节，原样进子进程 stdin。
             # 它不回写入量（管道断了静默返回、真错误才抛），故只能按「没抛就是全写了」计。
             try:
-                sess.conpty.write(raw)
+                sess.conpty.write(out)
             except (EOFError, OSError):
                 return 0
             # Windows 的 Ctrl+C 旁路。POSIX 不需要：那边内核 tty 行规程在 ISIG 下把 0x03 解释成
