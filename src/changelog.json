@@ -1,7 +1,7 @@
 [
   {
     "version": "0.3.3",
-    "date": "developing",
+    "date": "2026-08-27",
     "changes": [
       "新增将Flops对话作为subagent的功能，对话可以开子对话",
       "Subagent支持异步模式，让子agent在后台处理后返回结果",
