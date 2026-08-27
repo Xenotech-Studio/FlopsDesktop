@@ -29,8 +29,6 @@ import {
   marketIdOf,
 } from "../utils/models.js";
 
-// 可 BYOK 配置 key 的供应商（official=官方套餐 / flops=资源节点 / other 不在此列）
-const BYOK_PROVIDER_KEYS = ["openrouter", "minimax", "dashscope", "deepseek", "aiprimetech", "bailianplan", "zhipu"];
 import UsageStatsPanel from "./UsageStatsPanel.jsx";
 import SettingsSkillsHub from "./SettingsSkillsHub.jsx";
 import ExecuterTab from "./ExecuterTab.jsx";
@@ -39,6 +37,16 @@ import { backdropDismiss } from "../utils/backdropDismiss.js";
 import ChangePasswordModal from "./userAuth/ChangePasswordModal.jsx";
 import AccountSecurityModal from "./userAuth/AccountSecurityModal.jsx";
 import { CLEARABLE_NAMESPACES } from "../lib/localSettings.js";
+
+/**
+ * 可 BYOK 配置 key 的供应商：以服务端 `allowlist_provider_catalog` 为准（与 Web 同口径），
+ * 剔除 official=官方套餐 / flops=资源节点 / other=未归组。
+ * 不能写死列表——新接入的供应商（如 kimicode / zhipu-coding）只在 catalog 里出现，
+ * 写死会让已配 key 的供应商在设置页整块消失、且无法从「添加订阅」里选到。
+ */
+function byokProviderKeysFrom(providerKeys) {
+  return (providerKeys || []).filter((k) => k && k !== "official" && k !== "flops" && k !== "other");
+}
 
 /** 与 FlopsWeb `Settings.jsx` 对齐：显示名/称呼名长度上限 */
 const AGENT_NAME_MAX = 64;
@@ -893,6 +901,8 @@ export default function SettingsTab({
                       catalog.length > 0
                         ? catalog.map((e) => e && e.key).filter(Boolean)
                         : [...new Set(Object.keys(groups))].sort();
+                    // BYOK 供应商：允许用户自行配置 key（排除官方/资源节点/其他）
+                    const byokProviderKeys = byokProviderKeysFrom(orderKeys);
                     const priceRefMap = modelConfigForSettings.model_price_reference || {};
                     const providerKeyStatus = modelConfigForSettings.provider_key_status || {};
                     const officialInfo = modelConfigForSettings.official_subscription || {};
@@ -932,12 +942,12 @@ export default function SettingsTab({
                     };
                     // 用户的 BYOK 列表：已配 key 的供应商（provider_key_status）
                     const configuredProviders = Object.keys(providerKeyStatus);
-                    const shownByok = BYOK_PROVIDER_KEYS.filter((p) => configuredProviders.includes(p));
+                    const shownByok = byokProviderKeys.filter((p) => configuredProviders.includes(p));
                     // 默认只展示 订阅 + 在线资源节点 + 用户已添加（已配 key）的 BYOK 供应商
                     const visibleKeys = orderKeys.filter(
                       (pk) => pk === "official" || pk === "flops" || shownByok.includes(pk),
                     );
-                    const addableProviders = BYOK_PROVIDER_KEYS.filter((p) => !shownByok.includes(p));
+                    const addableProviders = byokProviderKeys.filter((p) => !shownByok.includes(p));
                     const renderProviderSection = (providerKey) => {
                       const entries = groups[providerKey];
                       if (!entries || entries.length === 0) return null;
@@ -989,7 +999,7 @@ export default function SettingsTab({
                                 {startedModels}/{totalModels} 已启动
                               </span>
                             </button>
-                            {BYOK_PROVIDER_KEYS.includes(providerKey) ? (
+                            {byokProviderKeys.includes(providerKey) ? (
                               <button
                                 type="button"
                                 className="allowlist-provider-config-btn"
@@ -1036,7 +1046,10 @@ export default function SettingsTab({
                     ? (() => {
                         const cat = modelConfigForSettings.allowlist_provider_catalog || [];
                         const configured = Object.keys(modelConfigForSettings.provider_key_status || {});
-                        const addable = BYOK_PROVIDER_KEYS.filter((p) => !configured.includes(p));
+                        const modalByok = byokProviderKeysFrom(
+                          (Array.isArray(cat) ? cat : []).map((e) => e && e.key).filter(Boolean),
+                        );
+                        const addable = modalByok.filter((p) => !configured.includes(p));
                         return (
                           <div className="allowlist-modal-backdrop" {...backdropDismiss(closeAddProviderModal)}>
                             <div className="allowlist-modal" onClick={(e) => e.stopPropagation()}>
