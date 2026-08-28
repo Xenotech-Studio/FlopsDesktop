@@ -1841,6 +1841,45 @@ class RuntimeService:
             "subagent_status": subagent_status,
         }
 
+    def get_executor_subagent_view(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """查看 claude / cursor 型 CLI 子对话内容：与 flops 子对话（Core 本机解密）不同，claude /
+        cursor 的 session 活在执行端设备上，只能走远端 server 派发到执行端拉取。经 Core 的鉴权远端
+        客户端 POST /api/conversations/{convId}/executor_subagent_view，透传
+        {session_id, agent_type, device_id, cwd}，把 server 返回的 {ok, agent_blocks, ...} 原样上抛。
+        conversation_id 只作路径归属校验用（任一本账号对话皆可），renderer 传当前活跃对话即可。"""
+        if not isinstance(payload, dict):
+            payload = {}
+        cid = str(payload.get("conversation_id") or "").strip()
+        session_id = str(payload.get("session_id") or "").strip()
+        agent_type = str(payload.get("agent_type") or "").strip()
+        if not cid:
+            return {"ok": False, "error": "conversation_id is required"}
+        if not session_id:
+            return {"ok": False, "error": "session_id is required"}
+        if agent_type not in ("claude", "cursor"):
+            return {"ok": False, "error": "unsupported agent_type"}
+        raw_device = payload.get("device_id")
+        target_device_id = str(raw_device).strip() if raw_device is not None else ""
+        raw_cwd = payload.get("cwd")
+        cwd = str(raw_cwd).strip() if raw_cwd is not None else ""
+        session = self._load_session_or_raise()
+        try:
+            result = self.client_remote.executor_subagent_view(
+                base_url=session.server_base_url,
+                access_token=session.access_token,
+                device_id=session.device_id,
+                conversation_id=cid,
+                session_id=session_id,
+                agent_type=agent_type,
+                target_device_id=target_device_id or None,
+                cwd=cwd or None,
+            )
+        except RuntimeErrorResponse as exc:
+            return {"ok": False, "error": str(getattr(exc, "detail", "") or exc) or "read_failed"}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc) or "read_failed"}
+        return result if isinstance(result, dict) else {"ok": False, "error": "read_failed"}
+
     def get_conversation_messages_before(
         self, conversation_id: str, before_index: int, limit: int
     ) -> Dict[str, Any]:

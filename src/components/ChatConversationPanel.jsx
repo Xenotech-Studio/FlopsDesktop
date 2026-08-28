@@ -708,11 +708,17 @@ function ChatConversationPanel({
   const [subagentViewOpen, setSubagentViewOpen] = useState(false);
   const [subagentViewTarget, setSubagentViewTarget] = useState("");
   const [subagentViewTitle, setSubagentViewTitle] = useState("");
+  const [subagentViewAgentType, setSubagentViewAgentType] = useState("flops");
+  const [subagentViewDeviceId, setSubagentViewDeviceId] = useState("");
+  const [subagentViewCwd, setSubagentViewCwd] = useState("");
   const handleOpenSubagentView = useCallback((info) => {
     const sid = String(info?.sessionId || "").trim();
     if (!sid) return;
     setSubagentViewTarget(sid);
     setSubagentViewTitle(String(info?.title || "").trim());
+    setSubagentViewAgentType(String(info?.agentType || "flops").trim() || "flops");
+    setSubagentViewDeviceId(String(info?.deviceId || "").trim());
+    setSubagentViewCwd(String(info?.cwd || "").trim());
     setSubagentViewOpen(true);
   }, []);
   const [usageStats, setUsageStats] = useState(null);
@@ -8174,6 +8180,10 @@ function ChatConversationPanel({
       onClose={() => setSubagentViewOpen(false)}
       targetSessionId={subagentViewTarget}
       title={subagentViewTitle}
+      agentType={subagentViewAgentType}
+      deviceId={subagentViewDeviceId}
+      cwd={subagentViewCwd}
+      parentConversationId={panelId}
       coreApi={coreApi}
     />
     </CocoderWorkspaceContext.Provider>

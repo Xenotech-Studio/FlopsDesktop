@@ -203,6 +203,8 @@ contextBridge.exposeInMainWorld("flopsCore", {
   getConversationKConv: (payload) => ipcRenderer.invoke("core:chat:getConversationKConv", payload),
   /** 查看 flops 型子对话内容：子对话 K_conv 只在 Core 缓存，Core 经父对话绕出并本机解密后返回明文 */
   getSubagentView: (payload) => ipcRenderer.invoke("core:chat:getSubagentView", payload),
+  /** 查看 claude / cursor 型 CLI 子对话内容：session 活在执行端上，Core 经远端 server 派发拉取 */
+  getExecutorSubagentView: (payload) => ipcRenderer.invoke("core:chat:getExecutorSubagentView", payload),
   getModelConfig: () => ipcRenderer.invoke("core:model:getConfig"),
   setModel: (payload) => ipcRenderer.invoke("core:model:set", payload),
   setModelAllowlist: (payload) => ipcRenderer.invoke("core:model:setAllowlist", payload),

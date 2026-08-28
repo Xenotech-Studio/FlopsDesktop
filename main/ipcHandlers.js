@@ -561,6 +561,14 @@ function registerIpcHandlers(opts) {
       body: JSON.stringify(payload || {}),
     }),
   );
+  // 查看 claude / cursor 型 CLI 子对话内容：这些 session 活在执行端设备上，Core 经远端 server
+  // 派发到执行端拉取（非本机解密），故走独立的 executor_subagent_view Core 代理路由。
+  ipcMain.handle("core:chat:getExecutorSubagentView", async (_event, payload) =>
+    requestRuntimeWithAutoStart("/core/chat/executor_subagent_view", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+  );
   ipcMain.handle("core:model:getConfig", async () => requestRuntimeWithAutoStart("/core/models/config"));
   ipcMain.handle("core:model:set", async (_event, payload) =>
     requestRuntimeWithAutoStart("/core/models/select", {

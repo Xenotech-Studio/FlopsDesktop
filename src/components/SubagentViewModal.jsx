@@ -43,17 +43,86 @@ function buildSubagentBlock(data, sessionId) {
 }
 
 /**
- * 查看 flops 型子对话内容弹窗：宿主（Desktop）经 coreApi.getSubagentView 拉取（子对话 K_conv
- * 只在 Core 缓存、经父对话绕出本机解密，renderer 永不见密钥）。弹窗退化为纯容器（遮罩 + 关闭），
- * 内容本体是复用的工具卡（完全展开态）。
+ * 从执行端（claude / cursor CLI）子对话结果直接构造 subagent_start 工具卡 block：executor 已把
+ * 内容 reshape 成 agent_blocks（type: tool | text | thinking），无需再转换，直接塞进工具卡展开态。
  */
-export default function SubagentViewModal({ isOpen, onClose, targetSessionId, coreApi }) {
+function buildExecutorSubagentBlock(result, sessionId, agentType) {
+  const out = {
+    session_id: sessionId,
+    agent_blocks: Array.isArray(result?.agent_blocks) ? result.agent_blocks : [],
+  };
+  if (result && typeof result.model === "string" && result.model) out.model = result.model;
+  return {
+    type: "tool",
+    tool_name: "subagent_start",
+    index: 0,
+    status: result && result.running ? "running" : "completed",
+    arguments: JSON.stringify({
+      agent_type: agentType,
+      prompt: String((result && result.prompt_preview) || ""),
+      session_id: sessionId,
+    }),
+    result: out,
+  };
+}
+
+/**
+ * 查看子对话内容弹窗：
+ *  - flops 型：宿主经 coreApi.getSubagentView 拉取（子对话 K_conv 只在 Core 缓存、经父对话绕出本机
+ *    解密，renderer 永不见密钥）。
+ *  - claude / cursor 型：session 活在执行端设备上，经 coreApi.getExecutorSubagentView 走远端 server
+ *    派发到执行端拉取；executor 已返回 agent_blocks，直接构造工具卡。
+ * 弹窗退化为纯容器（遮罩 + 关闭），内容本体是复用的工具卡（完全展开态）。
+ */
+export default function SubagentViewModal({
+  isOpen,
+  onClose,
+  targetSessionId,
+  coreApi,
+  agentType = "flops",
+  deviceId,
+  cwd,
+  parentConversationId,
+}) {
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(false);
+  const isExecutorAgent = agentType === "claude" || agentType === "cursor";
 
   const refresh = useCallback(async () => {
-    if (!targetSessionId || typeof coreApi?.getSubagentView !== "function") {
+    if (!targetSessionId) {
+      setError("查看子对话不可用");
+      return;
+    }
+    if (isExecutorAgent) {
+      if (typeof coreApi?.getExecutorSubagentView !== "function") {
+        setError("查看子对话不可用");
+        return;
+      }
+      setLoading(true);
+      try {
+        const json = await coreApi.getExecutorSubagentView({
+          conversation_id: parentConversationId || targetSessionId,
+          session_id: targetSessionId,
+          agent_type: agentType,
+          device_id: deviceId,
+          cwd,
+        });
+        if (json && json.ok) {
+          setData(json);
+          setError(null);
+        } else {
+          setData(null);
+          setError(String(json?.error || "子对话无法读取"));
+        }
+      } catch (e) {
+        setError(String(e?.message || e || "读取失败"));
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
+    if (typeof coreApi?.getSubagentView !== "function") {
       setError("查看子对话不可用");
       return;
     }
@@ -75,7 +144,7 @@ export default function SubagentViewModal({ isOpen, onClose, targetSessionId, co
     } finally {
       setLoading(false);
     }
-  }, [coreApi, targetSessionId]);
+  }, [coreApi, targetSessionId, isExecutorAgent, agentType, deviceId, cwd, parentConversationId]);
 
   useEffect(() => {
     if (!isOpen) return undefined;
@@ -95,10 +164,13 @@ export default function SubagentViewModal({ isOpen, onClose, targetSessionId, co
     return () => document.removeEventListener("keydown", onKey);
   }, [isOpen, onClose]);
 
-  const fakeBlock = useMemo(
-    () => (data && data.success ? buildSubagentBlock(data, targetSessionId) : null),
-    [data, targetSessionId],
-  );
+  const fakeBlock = useMemo(() => {
+    if (!data) return null;
+    if (isExecutorAgent) {
+      return data.ok ? buildExecutorSubagentBlock(data, targetSessionId, agentType) : null;
+    }
+    return data.success ? buildSubagentBlock(data, targetSessionId) : null;
+  }, [data, targetSessionId, isExecutorAgent, agentType]);
 
   if (!isOpen) return null;
 

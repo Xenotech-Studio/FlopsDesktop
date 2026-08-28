@@ -443,6 +443,35 @@ class ClientRemote:
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
+    def executor_subagent_view(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        device_id: str,
+        conversation_id: str,
+        session_id: str,
+        agent_type: str,
+        target_device_id: Optional[str] = None,
+        cwd: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """查看 claude / cursor 型 CLI 子对话内容：这些 session 活在执行端设备上，server 经
+        websocket 把 get_session 派发到执行端。走远端 server 的 executor_subagent_view 端点，
+        透传 {session_id, agent_type, device_id, cwd} 返回 {ok, agent_blocks, ...}。"""
+        body: Dict[str, Any] = {"session_id": session_id, "agent_type": agent_type}
+        if target_device_id:
+            body["device_id"] = target_device_id
+        if cwd:
+            body["cwd"] = cwd
+        return request_json(
+            method="POST",
+            base_url=base_url,
+            path=f"/api/conversations/{conversation_id}/executor_subagent_view",
+            token=access_token,
+            payload=body,
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
     def upload_flowdoc_snapshot(
         self,
         *,
