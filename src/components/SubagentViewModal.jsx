@@ -1,23 +1,56 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { backdropDismiss } from "../utils/backdropDismiss.js";
-import { Loader2, CheckCircle2, Lock, RefreshCw } from "lucide-react";
-import { AgentToolBlocks } from "../flops-chat-ui";
+import { Loader2, Lock, RefreshCw } from "lucide-react";
+import { ToolBlockRenderer } from "../flops-chat-ui";
 import "./SubagentViewModal.css";
 
 const MESSAGE_LIMIT = 30;
 
 /**
- * 查看 flops 型子对话内容弹窗：宿主（Desktop）经 coreApi.getSubagentView 拉取。子对话 K_conv
- * 只在 Core 缓存、由 Core 经父对话绕出并本机解密后返回明文，renderer 永不见密钥。
- * 打开即拉一次，另有手动「刷新」按钮。解不开时显示锁定态。
+ * 把 Core 读回的子对话数据适配成一个「subagent_start 工具调用 block」，交给真正的工具卡
+ * （ToolBlockRenderer → SubagentCard/CursorAgentCard）以完全展开态渲染，与主对话流里展开的
+ * 子 agent 卡完全一致。提问 = 首条 user 消息；回答 = 其余消息转 agent_blocks 文本块。
  */
-export default function SubagentViewModal({ isOpen, onClose, targetSessionId, title, coreApi }) {
+function buildSubagentBlock(data, sessionId) {
+  const messages = Array.isArray(data?.messages) ? data.messages : [];
+  let prompt = "";
+  let rest = messages;
+  if (messages.length && messages[0] && messages[0].role === "user") {
+    prompt = String(messages[0].content || "");
+    rest = messages.slice(1);
+  } else {
+    prompt = String((data && data.prompt_preview) || "");
+  }
+  const agentBlocks = rest.map((m) => ({
+    type: "text",
+    content:
+      m && m.role === "user"
+        ? `\n\n**· 追问 ·**\n\n${String(m.content || "")}`
+        : String((m && m.content) || ""),
+  }));
+  const result = { session_id: sessionId, agent_blocks: agentBlocks };
+  if (data && typeof data.model === "string" && data.model) result.model = data.model;
+  return {
+    type: "tool",
+    tool_name: "subagent_start",
+    index: 0,
+    status: data && data.is_running ? "running" : "completed",
+    arguments: JSON.stringify({ agent_type: "flops", prompt, session_id: sessionId }),
+    result,
+  };
+}
+
+/**
+ * 查看 flops 型子对话内容弹窗：宿主（Desktop）经 coreApi.getSubagentView 拉取（子对话 K_conv
+ * 只在 Core 缓存、经父对话绕出本机解密，renderer 永不见密钥）。弹窗退化为纯容器（遮罩 + 关闭），
+ * 内容本体是复用的工具卡（完全展开态）。
+ */
+export default function SubagentViewModal({ isOpen, onClose, targetSessionId, coreApi }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(false);
-  const listRef = useRef(null);
 
   const refresh = useCallback(async () => {
     if (!targetSessionId || typeof coreApi?.getSubagentView !== "function") {
@@ -34,7 +67,7 @@ export default function SubagentViewModal({ isOpen, onClose, targetSessionId, ti
         setData(json);
         setError(null);
       } else {
-        setData(json || null);
+        setData(null);
         setError(String(json?.error || "子对话无法解锁"));
       }
     } catch (e) {
@@ -62,124 +95,64 @@ export default function SubagentViewModal({ isOpen, onClose, targetSessionId, ti
     return () => document.removeEventListener("keydown", onKey);
   }, [isOpen, onClose]);
 
+  const fakeBlock = useMemo(
+    () => (data && data.success ? buildSubagentBlock(data, targetSessionId) : null),
+    [data, targetSessionId],
+  );
+
   if (!isOpen) return null;
-
-  const success = Boolean(data && data.success);
-  const messages = success && Array.isArray(data.messages) ? data.messages : [];
-  const isRunning = success && Boolean(data.is_running);
-  const resolvedTitle = (success && String(data.title || "").trim()) || String(title || "").trim() || "子对话";
-
-  const statusBadge = () => {
-    if (!success) return null;
-    if (isRunning) {
-      return (
-        <span className="subagent-view-status subagent-view-status--running">
-          <Loader2 size={13} className="subagent-view-spin" aria-hidden="true" /> 运行中
-        </span>
-      );
-    }
-    return (
-      <span className="subagent-view-status subagent-view-status--done">
-        <CheckCircle2 size={13} aria-hidden="true" /> 已完成
-      </span>
-    );
-  };
 
   return createPortal(
     <div className="subagent-view-backdrop" role="presentation" {...backdropDismiss(() => onClose?.())}>
       <div
-        className="subagent-view-modal"
+        className="subagent-view-shell"
         role="dialog"
         aria-modal="true"
-        aria-labelledby="subagent-view-title"
+        aria-label="子对话内容"
         onClick={(e) => e.stopPropagation()}
       >
-        <header className="subagent-view-header">
-          <div className="subagent-view-header-main">
-            <h2 id="subagent-view-title" title={resolvedTitle}>
-              {resolvedTitle}
-            </h2>
-            <div className="subagent-view-subtitle">
-              {statusBadge()}
-              {success ? (
-                <span className="subagent-view-count">{data.message_count ?? messages.length} 条消息</span>
-              ) : null}
-            </div>
-          </div>
-          <div className="subagent-view-header-actions">
-            <button
-              type="button"
-              className="subagent-view-refresh"
-              onClick={() => refresh()}
-              disabled={loading}
-              title="刷新"
-              aria-label="刷新"
-            >
-              <RefreshCw size={14} className={loading ? "subagent-view-spin" : undefined} aria-hidden="true" />
-              刷新
-            </button>
-            <button
-              type="button"
-              className="subagent-view-close"
-              onClick={() => onClose?.()}
-              aria-label="关闭"
-            >
-              ×
-            </button>
-          </div>
-        </header>
-        <div className="subagent-view-body">
-          {!success && !loading ? (
-            <div className="subagent-view-locked">
-              <Lock size={18} aria-hidden="true" />
-              <div className="subagent-view-locked-text">
-                {error || "子对话内容暂不可用"}
-              </div>
-            </div>
-          ) : null}
-          {loading && !data ? (
+        <div className="subagent-view-shell-controls">
+          <button
+            type="button"
+            className="subagent-view-refresh"
+            onClick={() => refresh()}
+            disabled={loading}
+            title="刷新"
+            aria-label="刷新"
+          >
+            <RefreshCw size={14} className={loading ? "subagent-view-spin" : undefined} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="subagent-view-close"
+            onClick={() => onClose?.()}
+            aria-label="关闭"
+          >
+            ×
+          </button>
+        </div>
+
+        <div className="subagent-view-shell-body">
+          {loading && !fakeBlock ? (
             <div className="subagent-view-loading">
               <Loader2 size={16} className="subagent-view-spin" aria-hidden="true" /> 加载中…
             </div>
-          ) : null}
-          {success ? (
-            <div className="subagent-view-messages subagent-view-thread cursor-agent-card-body" ref={listRef}>
-              {messages.length === 0 ? (
-                <div className="subagent-view-empty">（暂无消息）</div>
-              ) : (
-                // 复用工具卡展开态呈现：每条消息装进 .cursor-agent-reply 容器 + 回答/提问 label，
-                // 内容走与卡片同一个 AgentToolBlocks（.agent-subblock-text + MarkdownContent），视觉一致。
-                messages.map((m, i) => {
-                  const role = String(m.role || "assistant").toLowerCase() === "user" ? "user" : "assistant";
-                  return (
-                    <div
-                      key={i}
-                      className={`subagent-view-turn subagent-view-turn--${role} cursor-agent-reply`}
-                    >
-                      <span className="cursor-agent-reply-label">
-                        {role === "user" ? "提问" : "回答"}
-                      </span>
-                      <div className="cursor-agent-reply-body">
-                        <AgentToolBlocks
-                          blocks={[{ type: "text", content: String(m.content || "") }]}
-                          conversationId={targetSessionId}
-                          cardKeyPrefix={`sav-${i}`}
-                        />
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-              {isRunning ? (
-                <div className="subagent-view-thinking">
-                  <Loader2 size={13} className="subagent-view-spin" aria-hidden="true" /> 思考中…
-                </div>
-              ) : null}
+          ) : fakeBlock ? (
+            // 复用真正的工具卡组件：以完全展开态渲染，视觉与主对话里展开的子 agent 卡一致。
+            <div className="tool-cards-wrap subagent-view-card-host">
+              <ToolBlockRenderer
+                block={fakeBlock}
+                cardKey={`subagent-view-${targetSessionId}`}
+                conversationId={targetSessionId}
+                defaultExpanded
+              />
             </div>
-          ) : null}
-          {success && error ? (
-            <div className="subagent-view-error">刷新失败：{error}</div>
-          ) : null}
+          ) : (
+            <div className="subagent-view-locked">
+              <Lock size={18} aria-hidden="true" />
+              <div className="subagent-view-locked-text">{error || "子对话内容暂不可用"}</div>
+            </div>
+          )}
         </div>
       </div>
     </div>,
