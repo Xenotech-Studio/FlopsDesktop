@@ -3,17 +3,10 @@ import { createPortal } from "react-dom";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { backdropDismiss } from "../utils/backdropDismiss.js";
 import { Loader2, CheckCircle2, Lock, RefreshCw } from "lucide-react";
+import { AgentToolBlocks } from "../flops-chat-ui";
 import "./SubagentViewModal.css";
 
 const MESSAGE_LIMIT = 30;
-
-function roleLabel(role) {
-  const r = String(role || "").toLowerCase();
-  if (r === "user") return "用户";
-  if (r === "assistant") return "子agent";
-  if (r === "system") return "系统";
-  return r || "子agent";
-}
 
 /**
  * 查看 flops 型子对话内容弹窗：宿主（Desktop）经 coreApi.getSubagentView 拉取。子对话 K_conv
@@ -150,19 +143,32 @@ export default function SubagentViewModal({ isOpen, onClose, targetSessionId, ti
             </div>
           ) : null}
           {success ? (
-            <div className="subagent-view-messages" ref={listRef}>
+            <div className="subagent-view-messages subagent-view-thread cursor-agent-card-body" ref={listRef}>
               {messages.length === 0 ? (
                 <div className="subagent-view-empty">（暂无消息）</div>
               ) : (
-                messages.map((m, i) => (
-                  <div
-                    key={i}
-                    className={`subagent-view-msg subagent-view-msg--${String(m.role || "assistant").toLowerCase()}`}
-                  >
-                    <div className="subagent-view-msg-role">{roleLabel(m.role)}</div>
-                    <div className="subagent-view-msg-content">{String(m.content || "")}</div>
-                  </div>
-                ))
+                // 复用工具卡展开态呈现：每条消息装进 .cursor-agent-reply 容器 + 回答/提问 label，
+                // 内容走与卡片同一个 AgentToolBlocks（.agent-subblock-text + MarkdownContent），视觉一致。
+                messages.map((m, i) => {
+                  const role = String(m.role || "assistant").toLowerCase() === "user" ? "user" : "assistant";
+                  return (
+                    <div
+                      key={i}
+                      className={`subagent-view-turn subagent-view-turn--${role} cursor-agent-reply`}
+                    >
+                      <span className="cursor-agent-reply-label">
+                        {role === "user" ? "提问" : "回答"}
+                      </span>
+                      <div className="cursor-agent-reply-body">
+                        <AgentToolBlocks
+                          blocks={[{ type: "text", content: String(m.content || "") }]}
+                          conversationId={targetSessionId}
+                          cardKeyPrefix={`sav-${i}`}
+                        />
+                      </div>
+                    </div>
+                  );
+                })
               )}
               {isRunning ? (
                 <div className="subagent-view-thinking">
