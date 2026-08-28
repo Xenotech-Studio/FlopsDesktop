@@ -1755,6 +1755,92 @@ class RuntimeService:
                 pass
         return {"ok": True, "conversation": conversation}
 
+    def get_subagent_view(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """查看 flops 型子对话内容（工具卡「点开查看子对话」用）：复用 get_conversation 的
+        读取 + 本机派 K_conv 解密路径，把子对话最近若干条消息 reshape 成扁平 {role, content}
+        列表返给 renderer。子对话密钥在父对话 meta 里，get_conversation 内部的
+        _resolve_child_kconv_via_parent 会自动绕父对话解出——这里无需额外处理。
+
+        解不开 / 拿不到（父对话被删、不在当前账号下、无 K_user）返回 {success: False, error}，
+        不抛栈——renderer 那边显示锁定态。"""
+        if not isinstance(payload, dict):
+            payload = {}
+        cid = str(payload.get("conversation_id") or "").strip()
+        if not cid:
+            return {"success": False, "error": "conversation_id is required"}
+        try:
+            raw_limit = int(payload.get("limit") or 30)
+        except (TypeError, ValueError):
+            raw_limit = 30
+        limit = max(1, min(raw_limit, 200))
+        try:
+            # 只取最近 limit 条；不清子对话未读（mark_read=False）。
+            res = self.get_conversation(cid, messages_limit=limit, mark_read=False)
+        except Exception as exc:
+            return {"success": False, "error": str(exc) or "read_failed"}
+        conv = res.get("conversation") if isinstance(res, dict) else None
+        if not isinstance(conv, dict):
+            return {"success": False, "error": "conversation_not_available"}
+        # 加密子对话未解开：messages 还是 sentinel 密文形态。以 encrypted 且首条像密文/
+        # 缺 title 为不可用信号——但更稳妥的判据是能否读出明文，逐条 reshape 时若全空则视为锁定。
+        raw_messages = conv.get("messages")
+        if not isinstance(raw_messages, list):
+            raw_messages = []
+
+        def _coerce_text(content: Any) -> str:
+            if content is None:
+                return ""
+            if isinstance(content, str):
+                return content
+            if isinstance(content, list):
+                parts = []
+                for part in content:
+                    if isinstance(part, str):
+                        parts.append(part)
+                    elif isinstance(part, dict):
+                        t = part.get("text") if isinstance(part.get("text"), str) else None
+                        if t:
+                            parts.append(t)
+                return "\n".join(p for p in parts if p)
+            return str(content)
+
+        shaped = []
+        for m in raw_messages[-limit:]:
+            if not isinstance(m, dict):
+                continue
+            if m.get("isMeta") or m.get("is_meta"):
+                continue
+            role = str(m.get("role") or "").strip() or "assistant"
+            text = _coerce_text(m.get("content"))
+            shaped.append({"role": role, "content": text})
+
+        title = ""
+        t = conv.get("title")
+        if isinstance(t, str):
+            title = t
+        elif t is not None:
+            title = str(t)
+
+        # 是否仍在跑：子对话若带活跃 run 标记即视为运行中，否则 False。
+        is_running = bool(
+            conv.get("active_chat_v2_run_id")
+            or conv.get("is_running")
+            or (isinstance(conv.get("subagent_status"), str)
+                and conv.get("subagent_status") in ("running", "in_progress"))
+        )
+        subagent_status = conv.get("subagent_status")
+        if not isinstance(subagent_status, str):
+            subagent_status = None
+
+        return {
+            "success": True,
+            "title": title,
+            "messages": shaped,
+            "message_count": len(shaped),
+            "is_running": is_running,
+            "subagent_status": subagent_status,
+        }
+
     def get_conversation_messages_before(
         self, conversation_id: str, before_index: int, limit: int
     ) -> Dict[str, Any]:

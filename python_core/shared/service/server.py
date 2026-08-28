@@ -526,6 +526,9 @@ def build_handler(
                 if path == "/core/chat/kconv":
                     _json_response(self, 200, service.get_conversation_kconv(payload))
                     return
+                if path == "/core/chat/subagent_view":
+                    _json_response(self, 200, service.get_subagent_view(payload))
+                    return
                 if path == "/core/chat/access/decision":
                     _json_response(
                         self, 200, service.submit_conversation_access_decision(payload)

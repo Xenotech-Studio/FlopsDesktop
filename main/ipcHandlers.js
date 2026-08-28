@@ -553,6 +553,14 @@ function registerIpcHandlers(opts) {
       body: JSON.stringify(payload || {}),
     }),
   );
+  // 查看 flops 型子对话内容（工具卡「点开查看子对话」弹窗）：子对话 K_conv 只在 Core 缓存，
+  // 由 Core 经父对话绕出、本机解密后返回明文；renderer 永不见密钥。
+  ipcMain.handle("core:chat:getSubagentView", async (_event, payload) =>
+    requestRuntimeWithAutoStart("/core/chat/subagent_view", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+  );
   ipcMain.handle("core:model:getConfig", async () => requestRuntimeWithAutoStart("/core/models/config"));
   ipcMain.handle("core:model:set", async (_event, payload) =>
     requestRuntimeWithAutoStart("/core/models/select", {

@@ -58,6 +58,7 @@ import CocoderAddRootModal from "../cocoder-ui-core/components/CocoderAddRootMod
 // core CocoderPane 不再自 import 左区模式胶囊（宿主 chrome，含全部 sidebar 模式），由宿主注入。
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import MessageDetailsModal from "./MessageDetailsModal.jsx";
+import SubagentViewModal from "./SubagentViewModal.jsx";
 import {
   rootFromId,
   rootIdFor,
@@ -702,6 +703,17 @@ function ChatConversationPanel({
   const [messageDetailsTarget, setMessageDetailsTarget] = useState(null);
   const handleShowMessageDetails = useCallback((msg) => {
     if (msg) setMessageDetailsTarget(msg);
+  }, []);
+  // 查看 flops 型子对话内容弹窗：工具卡「点开查看子对话」触发，Core 经父对话解出子 K_conv
+  const [subagentViewOpen, setSubagentViewOpen] = useState(false);
+  const [subagentViewTarget, setSubagentViewTarget] = useState("");
+  const [subagentViewTitle, setSubagentViewTitle] = useState("");
+  const handleOpenSubagentView = useCallback((info) => {
+    const sid = String(info?.sessionId || "").trim();
+    if (!sid) return;
+    setSubagentViewTarget(sid);
+    setSubagentViewTitle(String(info?.title || "").trim());
+    setSubagentViewOpen(true);
   }, []);
   const [usageStats, setUsageStats] = useState(null);
   const [usageRuns, setUsageRuns] = useState([]);
@@ -7866,6 +7878,7 @@ function ChatConversationPanel({
               onEditComposerBridgeReady={onEditComposerBridgeReady}
               onEditComposerBridgeClear={onEditComposerBridgeClear}
               onShowMessageDetails={handleShowMessageDetails}
+              onOpenSubagentView={handleOpenSubagentView}
             />
             </ModelVisionContext.Provider>
             {reloadPending ? (
@@ -8155,6 +8168,13 @@ function ChatConversationPanel({
       open={Boolean(messageDetailsTarget)}
       onClose={() => setMessageDetailsTarget(null)}
       message={messageDetailsTarget}
+    />
+    <SubagentViewModal
+      isOpen={subagentViewOpen}
+      onClose={() => setSubagentViewOpen(false)}
+      targetSessionId={subagentViewTarget}
+      title={subagentViewTitle}
+      coreApi={coreApi}
     />
     </CocoderWorkspaceContext.Provider>
     </CocoderRefContext.Provider>

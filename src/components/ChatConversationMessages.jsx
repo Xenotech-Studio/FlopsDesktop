@@ -61,7 +61,8 @@ function arePropsEqual(prev, next) {
     prev.currentAssistantBlocks === next.currentAssistantBlocks &&
     prev.onEditComposerBridgeReady === next.onEditComposerBridgeReady &&
     prev.onEditComposerBridgeClear === next.onEditComposerBridgeClear &&
-    prev.onShowMessageDetails === next.onShowMessageDetails
+    prev.onShowMessageDetails === next.onShowMessageDetails &&
+    prev.onOpenSubagentView === next.onOpenSubagentView
   );
 }
 
@@ -111,6 +112,7 @@ function ChatConversationMessagesInner({
   onEditComposerBridgeReady,
   onEditComposerBridgeClear,
   onShowMessageDetails,
+  onOpenSubagentView,
 }) {
   const streamBlocksEffective = useMemo(() => {
     if (streamBlocksForUi.length > 0) return streamBlocksForUi;
@@ -276,6 +278,7 @@ function ChatConversationMessagesInner({
             submittingAuthorizationId={submittingAuthorizationId}
             onActivateCowriterFromDoc={cowriterFromDoc}
             onFocusCoplannerTask={onFocusCoplannerTask}
+            onOpenSubagentView={onOpenSubagentView}
           />
         );
       }
@@ -293,6 +296,7 @@ function ChatConversationMessagesInner({
       submittingAuthorizationId,
       onActivateCowriterFromDoc,
       onFocusCoplannerTask,
+      onOpenSubagentView,
       hideShortThinking,
     ],
   );
