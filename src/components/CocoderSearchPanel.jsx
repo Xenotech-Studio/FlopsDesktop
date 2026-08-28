@@ -3,9 +3,9 @@ import { createPortal } from "react-dom";
 import { Search, X, Loader2, CaseSensitive, Regex, AlertTriangle, ChevronDown, ChevronRight, Filter, MonitorUp, Settings, Plus } from "lucide-react";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { backdropDismiss } from "../utils/backdropDismiss.js";
-import { cocoderSearchFiles, cocoderListDevices, cocoderListDirsBatch, pathDirname } from "../lib/cocoderFs.js";
+import { cocoderSearchFiles, cocoderListDevices, cocoderListDirsBatch, pathDirname } from "../cocoder-ui-core/lib/cocoderFs.js";
 import { DEFAULT_SEARCH_EXCLUDE_PATTERNS, derivePatternType, getSessionSearchExcludePatterns, getSessionSearchExcludeRules, setSessionSearchExcludeRules, validatePattern } from "../lib/cocoderRootMeta.js";
-import { CocoderFileIcon } from "../lib/cocoderFileIcon.js";
+import { CocoderFileIcon } from "../cocoder-ui-core/lib/cocoderFileIcon.js";
 
 /**
  * Cocoder 全局搜索浮层（VS Code 搜索面板式）：挂在文件树容器内（absolute 覆盖树身），

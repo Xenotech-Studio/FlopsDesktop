@@ -26,7 +26,7 @@
  * 路径含非 ASCII，而执行端管道解码不一定是 UTF-8，故 base64 成纯 ASCII 再回传。
  */
 
-import { cocoderExecCommand, cocoderReadFilesBatch, timingLog, timingNow, cocoderTimingOn } from "../cocoderFs.js";
+import { cocoderExecCommand, cocoderReadFilesBatch, timingLog, timingNow, cocoderTimingOn } from "../../cocoder-ui-core/lib/cocoderFs.js";
 
 /** PowerShell 单引号字面量：内部无任何展开（$ ` \ 全字面），内嵌 ' → ''。 */
 export function psq(s) {

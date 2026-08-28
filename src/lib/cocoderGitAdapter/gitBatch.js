@@ -14,7 +14,7 @@
  * 由调用方（provider）按路径形态二选一。
  */
 
-import { cocoderExecCommand, cocoderReadFilesBatch } from "../cocoderFs.js";
+import { cocoderExecCommand, cocoderReadFilesBatch } from "../../cocoder-ui-core/lib/cocoderFs.js";
 
 /** git log 等结构化输出的字段分隔符：ASCII 0x1F（unit separator）。
  *  不用 %x00：NUL 经 PTY/JSON/文本读取链路易被吞或替换，0x1F 全链路安全且不会出现在提交信息里。 */

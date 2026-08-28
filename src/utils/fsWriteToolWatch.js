@@ -11,7 +11,7 @@
  *
  * 宁可漏报不可误报：漏了只是少刷一次（用户手动点刷新即可），误报是白发一趟 list_dirs。
  */
-import { notifyFsWrite } from "../lib/cocoderFileTreeRegistry.js";
+import { notifyFsWrite } from "../cocoder-ui-core/lib/cocoderFileTreeRegistry.js";
 
 /**
  * 落点明确的写工具：结果里带被写文件/目录的绝对路径。

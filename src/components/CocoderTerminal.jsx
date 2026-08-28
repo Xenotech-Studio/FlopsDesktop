@@ -4,8 +4,8 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WifiOff } from "lucide-react";
 import "@xterm/xterm/css/xterm.css";
-import { registerTerminalClient, unregisterTerminalClient } from "../lib/cocoderTerminal.js";
-import { buildShellSelectionRef } from "../lib/cocoderTerminalRefs.js";
+import { registerTerminalClient, unregisterTerminalClient } from "../cocoder-ui-core/lib/cocoderTerminal.js";
+import { buildShellSelectionRef } from "../cocoder-ui-core/lib/cocoderTerminalRefs.js";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 
 /**

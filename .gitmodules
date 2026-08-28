@@ -10,3 +10,6 @@
 [submodule "src/git-util-ui-core"]
 	path = src/git-util-ui-core
 	url = git@github.com:Xenotech-Studio/git-util-ui-core.git
+[submodule "src/cocoder-ui-core"]
+	path = src/cocoder-ui-core
+	url = git@github.com:Xenotech-Studio/cocoder-ui-core.git

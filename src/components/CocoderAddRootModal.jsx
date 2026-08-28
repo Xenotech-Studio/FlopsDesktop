@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { X, Folder, Loader2 } from "lucide-react";
-import { cocoderListDir, pathBasename, pathDirname, pathJoin } from "../lib/cocoderFs.js";
+import { cocoderListDir, pathBasename, pathDirname, pathJoin } from "../cocoder-ui-core/lib/cocoderFs.js";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { backdropDismiss } from "../utils/backdropDismiss.js";
 

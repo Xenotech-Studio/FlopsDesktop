@@ -8,12 +8,12 @@ import CocoderFileTree from "./CocoderFileTree.jsx";
 import CocoderFileView from "./CocoderFileView.jsx";
 import CocoderGitView from "./CocoderGitView.jsx";
 import CocoderTerminal from "./CocoderTerminal.jsx";
-import { cocoderListDir, cocoderProbeStat, pathBasename } from "../lib/cocoderFs.js";
-import { gitTabKeyFor } from "../lib/cocoderGitTab.js";
-import { buildShellSessionRef } from "../lib/cocoderTerminalRefs.js";
+import { cocoderListDir, cocoderProbeStat, pathBasename } from "../cocoder-ui-core/lib/cocoderFs.js";
+import { gitTabKeyFor } from "../cocoder-ui-core/lib/cocoderGitTab.js";
+import { buildShellSessionRef } from "../cocoder-ui-core/lib/cocoderTerminalRefs.js";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import ConfirmDialog from "./ConfirmDialog.jsx";
-import { CocoderFileIcon } from "../lib/cocoderFileIcon.js";
+import { CocoderFileIcon } from "../cocoder-ui-core/lib/cocoderFileIcon.js";
 import "../cocoder-desktop.css";
 
 const COCODER_TREE_PANEL_ID = "cocoder-catalog-tree-panel";

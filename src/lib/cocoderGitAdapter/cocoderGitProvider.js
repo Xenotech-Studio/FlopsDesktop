@@ -14,7 +14,7 @@
  * 两者协议与返回形状一致，本文件只组装 { args, cwd } / { ancestry } 这类与 shell 无关的命令。
  */
 
-import { cocoderReadFile, pathBasename, timingLog, timingNow, cocoderTimingOn } from "../cocoderFs.js";
+import { cocoderReadFile, pathBasename, timingLog, timingNow, cocoderTimingOn } from "../../cocoder-ui-core/lib/cocoderFs.js";
 import { emitHostEvent } from "../../git-util-ui-core/hostEvents.js";
 import { runGitBatch, isWindowsPath } from "./gitBatch.js";
 import { runGitBatchPs } from "./gitBatchPs.js";

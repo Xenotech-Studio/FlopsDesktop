@@ -44,13 +44,13 @@ import {
   invalidatePreviewUrl,
   isMissingPreviewCapability,
   pathBasename,
-} from "../lib/cocoderFs.js";
-import { cocoderFileKind, isInlineMediaKind, formatBytes } from "../lib/cocoderFileKind.js";
+} from "../cocoder-ui-core/lib/cocoderFs.js";
+import { cocoderFileKind, isInlineMediaKind, formatBytes } from "../cocoder-ui-core/lib/cocoderFileKind.js";
 // 全屏图片预览复用全局那一套（文档内嵌图片 / 论文视图 / 附件预览弹窗同款）：滚轮与双指缩放、
 // 拖拽平移、双击 2.5×、Esc 关闭（自带 __flopsEscClaim 认领）。只 import 不改，子模块零改动。
 import PaperImagePreview from "../flowdoc-editor-core/PaperImagePreview.jsx";
 import { detectPreviewTopOffset } from "../flowdoc-editor-core/previewTopOffset.js";
-import { pickCocoderTheme } from "../lib/cocoderThemes.js";
+import { pickCocoderTheme } from "../cocoder-ui-core/lib/cocoderThemes.js";
 import { UsageHoverTooltip } from "../flops-chat-ui";
 
 /** 把绝对路径拆成 breadcrumb 段（按 / 或 \ 切分、去空段）。末段为文件名。 */

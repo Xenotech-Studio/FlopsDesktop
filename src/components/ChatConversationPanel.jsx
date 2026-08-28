@@ -64,7 +64,7 @@ import {
   isPathWithinRoot,
   cocoderListDevices,
   cocoderListAgentTerminals,
-} from "../lib/cocoderFs.js";
+} from "../cocoder-ui-core/lib/cocoderFs.js";
 import {
   isTerminalKey,
   parseTerminalKey,
@@ -73,8 +73,8 @@ import {
   splitTerminalKeysAndNames,
   newTerminalId,
   killTerminalClient,
-} from "../lib/cocoderTerminal.js";
-import { isGitTabKey, gitTabKeyFor, parseGitTabKey } from "../lib/cocoderGitTab.js";
+} from "../cocoder-ui-core/lib/cocoderTerminal.js";
+import { isGitTabKey, gitTabKeyFor, parseGitTabKey } from "../cocoder-ui-core/lib/cocoderGitTab.js";
 import SidebarModeSwitcher from "./SidebarModeSwitcher.jsx";
 import CowriterFlowDocTreeSidebar from "./CowriterFlowDocTreeSidebar.jsx";
 import CoplannerProjectTreeSidebar from "./CoplannerProjectTreeSidebar.jsx";
