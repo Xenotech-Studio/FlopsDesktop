@@ -6,7 +6,7 @@ import { backdropDismiss } from "../utils/backdropDismiss.js";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import CocoderFileTree from "./CocoderFileTree.jsx";
 import CocoderFileView from "./CocoderFileView.jsx";
-import CocoderGitView from "./CocoderGitView.jsx";
+import CocoderGitView from "../cocoder-ui-core/components/CocoderGitView.jsx";
 import CocoderTerminal from "./CocoderTerminal.jsx";
 import { cocoderListDir, cocoderProbeStat, pathBasename } from "../cocoder-ui-core/lib/cocoderFs.js";
 import { gitTabKeyFor } from "../cocoder-ui-core/lib/cocoderGitTab.js";

@@ -13,7 +13,7 @@
  * 改由 gitViewRegistry 反过来匹配——它知道当前开着哪些仓库根，只要命令的工作目录落在
  * 某个根之内就刷那个面板（见 notifyGitWrite 的前缀匹配）。
  */
-import { notifyGitWrite } from "../lib/cocoderGitAdapter/gitViewRegistry.js";
+import { notifyGitWrite } from "../cocoder-ui-core/lib/cocoderGitAdapter/gitViewRegistry.js";
 
 /* ── git 子命令分类 ──────────────────────────────────────────────────────────
    宁可漏报不可误报：漏了只是少刷一次（用户手动刷即可），误报会让大仓库凭空重拉一趟 git log。*/
