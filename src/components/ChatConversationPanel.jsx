@@ -51,10 +51,12 @@ import { globalVoiceAudio } from "../utils/globalVoiceAudio.js";
 import { markRegenerateConfirm, markChatSend, reportEotUiReady, markEotStage, markEotGetConv, markStopClick, markStopStage, reportStopReady } from "../lib/regenerateTimer.js";
 import CowriterDocPane from "./CowriterDocPane.jsx";
 import CoplannerPane from "./CoplannerPane.jsx";
-import CocoderPane from "./CocoderPane.jsx";
+import CocoderPane from "../cocoder-ui-core/components/CocoderPane.jsx";
 import CobrowserPane from "./CobrowserPane.jsx";
-import CocoderFileTree from "./CocoderFileTree.jsx";
-import CocoderAddRootModal from "./CocoderAddRootModal.jsx";
+import CocoderFileTree from "../cocoder-ui-core/components/CocoderFileTree.jsx";
+import CocoderAddRootModal from "../cocoder-ui-core/components/CocoderAddRootModal.jsx";
+// core CocoderPane 不再自 import 左区模式胶囊（宿主 chrome，含全部 sidebar 模式），由宿主注入。
+import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import MessageDetailsModal from "./MessageDetailsModal.jsx";
 import {
   rootFromId,
@@ -7638,6 +7640,7 @@ function ChatConversationPanel({
             onClosePane={closeCocoderMode}
             hideModeSwitcher={cowriterWideTreeActive}
             activeLayoutModes={activeLeftPaneModes}
+            LeadControls={LeftPaneLeadControls}
             session={session}
             sessionId={panelId}
             roots={cocoderRoots}
