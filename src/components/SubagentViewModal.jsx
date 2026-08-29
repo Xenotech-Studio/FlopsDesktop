@@ -5,6 +5,7 @@ import { backdropDismiss } from "../utils/backdropDismiss.js";
 import { Loader2, Lock, RefreshCw } from "lucide-react";
 import { ToolBlockRenderer, ChatMessageList, ConversationIdContext, ToolCardDiagContext } from "../flops-chat-ui";
 import { rawMessagesToLocal } from "../utils/messageTransform.js";
+import ThinkingBlock from "./ThinkingBlock.jsx";
 import "./SubagentViewModal.css";
 
 const MESSAGE_LIMIT = 30;
@@ -243,6 +244,7 @@ export default function SubagentViewModal({
                 <ChatMessageList
                   messages={flopsMessages}
                   assistantLabel="Flops"
+                  renderThinkingBlock={(block) => <ThinkingBlock block={block} />}
                   conversationId={targetSessionId}
                   toolCardViewMode={{}}
                   setToolCardMode={() => {}}
