@@ -146,44 +146,59 @@ export default function SubagentViewModal({
 
   if (!isOpen) return null;
 
+  const agentLabel = agentType === "claude" ? "Claude" : agentType === "cursor" ? "Cursor" : "Flops";
+  const running = isExecutorAgent ? Boolean(data && data.running) : Boolean(data && data.is_running);
+  const sidShort = String(targetSessionId || "").slice(0, 8);
+  const subtitleParts = [];
+  if (sidShort) subtitleParts.push(`会话 ${sidShort}`);
+  if (data) subtitleParts.push(running ? "运行中" : "已完成");
+
   return createPortal(
     <div className="subagent-view-backdrop" role="presentation" {...backdropDismiss(() => onClose?.())}>
       <div
-        className="subagent-view-shell"
+        className="subagent-view-modal"
         role="dialog"
         aria-modal="true"
-        aria-label="子对话内容"
+        aria-labelledby="subagent-view-modal-title"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="subagent-view-shell-controls">
-          <button
-            type="button"
-            className="subagent-view-refresh"
-            onClick={() => refresh()}
-            disabled={loading}
-            title="刷新"
-            aria-label="刷新"
-          >
-            <RefreshCw size={14} className={loading ? "subagent-view-spin" : undefined} aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            className="subagent-view-close"
-            onClick={() => onClose?.()}
-            aria-label="关闭"
-          >
-            ×
-          </button>
-        </div>
+        <header className="subagent-view-header">
+          <div className="subagent-view-header-main">
+            <h2 id="subagent-view-modal-title">{`${agentLabel} 子对话`}</h2>
+            {subtitleParts.length ? (
+              <div className="subagent-view-subtitle">{subtitleParts.join(" · ")}</div>
+            ) : null}
+          </div>
+          <div className="subagent-view-header-actions">
+            <button
+              type="button"
+              className="subagent-view-refresh"
+              onClick={() => refresh()}
+              disabled={loading}
+              title="刷新"
+              aria-label="刷新"
+            >
+              <RefreshCw size={14} className={loading ? "subagent-view-spin" : undefined} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="subagent-view-close"
+              onClick={() => onClose?.()}
+              aria-label="关闭"
+            >
+              ×
+            </button>
+          </div>
+        </header>
 
-        <div className="subagent-view-shell-body">
+        <div className="subagent-view-body">
           {loading && !fakeBlock && !flopsMessages ? (
             <div className="subagent-view-loading">
               <Loader2 size={16} className="subagent-view-spin" aria-hidden="true" /> 加载中…
             </div>
           ) : fakeBlock ? (
             // claude / cursor 型：复用真正的工具卡组件，以完全展开态渲染，视觉与主对话里展开的子 agent 卡一致。
-            <div className="tool-cards-wrap subagent-view-card-host">
+            <div className="tool-cards-wrap">
               <ToolBlockRenderer
                 block={fakeBlock}
                 cardKey={`subagent-view-${targetSessionId}`}
@@ -200,28 +215,25 @@ export default function SubagentViewModal({
               />
             </div>
           ) : flopsMessages ? (
-            // flops 型：用共享的普通对话消息渲染器渲染子对话（含工具卡）；套一层带背景的对话面板，
-            // 否则消息（assistant 气泡无底色）直接铺在半透明遮罩上、可读性差。
-            <div className="subagent-view-conv-panel">
-              <ConversationIdContext.Provider value={targetSessionId || ""}>
-                <ToolCardDiagContext.Provider value={() => undefined}>
-                  <ChatMessageList
-                    messages={flopsMessages}
-                    assistantLabel="Flops"
-                    conversationId={targetSessionId}
-                    toolCardViewMode={{}}
-                    setToolCardMode={() => {}}
-                    stickyExpandVisibleByKey={{}}
-                    fileCardScrollRefs={{}}
-                    onSafetyDecision={() => {}}
-                    submittingSafetyReviewId={null}
-                    onAuthorizationDecision={() => {}}
-                    submittingAuthorizationId={null}
-                    hideEmptyPlaceholder
-                  />
-                </ToolCardDiagContext.Provider>
-              </ConversationIdContext.Provider>
-            </div>
+            // flops 型：普通对话消息渲染器渲染子对话（含工具卡）；弹窗 body 已有实底背景，直接渲染。
+            <ConversationIdContext.Provider value={targetSessionId || ""}>
+              <ToolCardDiagContext.Provider value={() => undefined}>
+                <ChatMessageList
+                  messages={flopsMessages}
+                  assistantLabel="Flops"
+                  conversationId={targetSessionId}
+                  toolCardViewMode={{}}
+                  setToolCardMode={() => {}}
+                  stickyExpandVisibleByKey={{}}
+                  fileCardScrollRefs={{}}
+                  onSafetyDecision={() => {}}
+                  submittingSafetyReviewId={null}
+                  onAuthorizationDecision={() => {}}
+                  submittingAuthorizationId={null}
+                  hideEmptyPlaceholder
+                />
+              </ToolCardDiagContext.Provider>
+            </ConversationIdContext.Provider>
           ) : (
             <div className="subagent-view-locked">
               <Lock size={18} aria-hidden="true" />

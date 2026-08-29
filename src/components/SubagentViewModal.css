@@ -1,61 +1,65 @@
+/* 对齐 Desktop 既有弹窗设计语言（参照 ExecutorTaskDetailModal）：
+   遮罩 rgba(15,23,42,0.45) z10060、实底卡片(bg/border/radius/shadow)、标题栏(标题+副标题+关闭×)、滚动内容区。 */
 .subagent-view-backdrop {
   position: fixed;
   inset: 0;
   z-index: 10060;
   background: rgba(15, 23, 42, 0.45);
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
   padding: 40px 16px 24px;
   overflow-y: auto;
 }
 
-/* 弹窗退化为纯容器：无边框/无背景，工具卡自身的边框即弹窗边框。 */
-.subagent-view-shell {
-  position: relative;
+.subagent-view-modal {
   width: min(720px, 100%);
-  max-height: min(86vh, 840px);
+  max-height: min(85vh, 860px);
   display: flex;
   flex-direction: column;
-}
-
-.subagent-view-shell-controls {
-  position: absolute;
-  top: -34px;
-  right: 0;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  z-index: 2;
-}
-
-.subagent-view-shell-body {
-  overflow-y: auto;
-  min-height: 0;
-  flex: 1;
-}
-
-.subagent-view-card-host {
-  width: 100%;
-}
-
-/* flops 普通对话面板：给消息流一层实底背景（assistant 气泡本身无底色），与主对话区一致、避免铺在遮罩上 */
-.subagent-view-conv-panel {
-  width: 100%;
   background: var(--color-bg);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-lg, 12px);
-  padding: 12px 14px;
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.18);
+  overflow: hidden;
 }
 
-.subagent-view-spin {
-  animation: subagent-view-spin 1s linear infinite;
+.subagent-view-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--color-border);
+  flex-shrink: 0;
 }
 
-@keyframes subagent-view-spin {
-  to {
-    transform: rotate(360deg);
-  }
+.subagent-view-header-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.subagent-view-header h2 {
+  margin: 0;
+  font-size: var(--text-lg, 1.05rem);
+  font-weight: var(--font-weight-semibold, 600);
+  color: var(--color-text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.subagent-view-subtitle {
+  margin-top: 4px;
+  font-size: 0.8rem;
+  color: var(--color-text-muted);
+}
+
+.subagent-view-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .subagent-view-refresh {
@@ -63,9 +67,9 @@
   align-items: center;
   gap: 5px;
   border: 1px solid var(--color-border);
-  background: var(--color-bg);
-  font-size: 0.8rem;
+  background: transparent;
   color: var(--color-text-muted);
+  font-size: 0.8rem;
   cursor: pointer;
   padding: 5px 9px;
   border-radius: var(--radius-md, 8px);
@@ -82,19 +86,34 @@
 }
 
 .subagent-view-close {
-  border: 1px solid var(--color-border);
-  background: var(--color-bg);
-  font-size: 1.25rem;
+  border: none;
+  background: transparent;
+  font-size: 1.5rem;
   line-height: 1;
   color: var(--color-text-muted);
   cursor: pointer;
-  padding: 3px 10px;
+  padding: 4px 8px;
   border-radius: var(--radius-md, 8px);
 }
 
 .subagent-view-close:hover {
   background: var(--color-bg-muted);
   color: var(--color-text);
+}
+
+.subagent-view-body {
+  padding: 14px 16px 18px;
+  overflow-y: auto;
+  flex: 1;
+  min-height: 0;
+}
+
+.subagent-view-spin {
+  animation: subagent-view-spin 1s linear infinite;
+}
+
+@keyframes subagent-view-spin {
+  to { transform: rotate(360deg); }
 }
 
 .subagent-view-loading {
@@ -105,9 +124,6 @@
   font-size: 0.85rem;
   padding: 24px 0;
   justify-content: center;
-  background: var(--color-bg);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-lg, 12px);
 }
 
 .subagent-view-locked {
@@ -116,9 +132,9 @@
   gap: 10px;
   padding: 20px 16px;
   border: 1px dashed var(--color-border);
-  border-radius: var(--radius-lg, 12px);
+  border-radius: var(--radius-md, 8px);
   color: var(--color-text-muted);
-  background: var(--color-bg);
+  background: var(--color-bg-muted);
 }
 
 .subagent-view-locked-text {
