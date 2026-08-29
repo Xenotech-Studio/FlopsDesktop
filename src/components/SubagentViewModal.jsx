@@ -188,29 +188,40 @@ export default function SubagentViewModal({
                 block={fakeBlock}
                 cardKey={`subagent-view-${targetSessionId}`}
                 conversationId={targetSessionId}
+                toolCardViewMode={{}}
+                setToolCardMode={() => {}}
+                stickyExpandVisibleByKey={{}}
+                fileCardScrollRefs={{}}
+                onSafetyDecision={() => {}}
+                submittingSafetyReviewId={null}
+                onAuthorizationDecision={() => {}}
+                submittingAuthorizationId={null}
                 defaultExpanded
               />
             </div>
           ) : flopsMessages ? (
-            // flops 型：用共享的普通对话消息渲染器渲染子对话（含工具卡），而非把整段塞进一张工具卡。
-            <ConversationIdContext.Provider value={targetSessionId || ""}>
-              <ToolCardDiagContext.Provider value={() => undefined}>
-                <ChatMessageList
-                  messages={flopsMessages}
-                  assistantLabel="Flops"
-                  conversationId={targetSessionId}
-                  toolCardViewMode={{}}
-                  setToolCardMode={() => {}}
-                  stickyExpandVisibleByKey={{}}
-                  fileCardScrollRefs={{}}
-                  onSafetyDecision={() => {}}
-                  submittingSafetyReviewId={null}
-                  onAuthorizationDecision={() => {}}
-                  submittingAuthorizationId={null}
-                  hideEmptyPlaceholder
-                />
-              </ToolCardDiagContext.Provider>
-            </ConversationIdContext.Provider>
+            // flops 型：用共享的普通对话消息渲染器渲染子对话（含工具卡）；套一层带背景的对话面板，
+            // 否则消息（assistant 气泡无底色）直接铺在半透明遮罩上、可读性差。
+            <div className="subagent-view-conv-panel">
+              <ConversationIdContext.Provider value={targetSessionId || ""}>
+                <ToolCardDiagContext.Provider value={() => undefined}>
+                  <ChatMessageList
+                    messages={flopsMessages}
+                    assistantLabel="Flops"
+                    conversationId={targetSessionId}
+                    toolCardViewMode={{}}
+                    setToolCardMode={() => {}}
+                    stickyExpandVisibleByKey={{}}
+                    fileCardScrollRefs={{}}
+                    onSafetyDecision={() => {}}
+                    submittingSafetyReviewId={null}
+                    onAuthorizationDecision={() => {}}
+                    submittingAuthorizationId={null}
+                    hideEmptyPlaceholder
+                  />
+                </ToolCardDiagContext.Provider>
+              </ConversationIdContext.Provider>
+            </div>
           ) : (
             <div className="subagent-view-locked">
               <Lock size={18} aria-hidden="true" />

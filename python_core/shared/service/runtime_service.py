@@ -1835,9 +1835,13 @@ class RuntimeService:
             metadata = m.get("metadata")
             if metadata is not None:
                 full["metadata"] = metadata
-            # tool 消息 content 常为 JSON 字符串（工具结果），同样封顶
-            if isinstance(full["content"], str):
-                full["content"] = _cap_content(full["content"])
+            # 思考块 / run 分组 / 内联事件所需的原始字段（rawMessagesToLocal 用它们重建思考块与分组）：
+            for _pk in ("run_id", "reasoning_seconds", "kind", "arrival"):
+                if m.get(_pk) is not None:
+                    full[_pk] = m.get(_pk)
+            for _rk in ("reasoning_content", "thinking", "reasoning"):
+                if m.get(_rk) is not None:
+                    full[_rk] = _cap_content(m.get(_rk))
             shaped_full.append(full)
 
         title = ""
