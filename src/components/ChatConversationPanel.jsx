@@ -65,7 +65,6 @@ import {
   parseRootId,
   pathBasename,
   isPathWithinRoot,
-  cocoderListDevices,
   cocoderListAgentTerminals,
 } from "../cocoder-ui-core/lib/cocoderFs.js";
 import {
@@ -76,7 +75,9 @@ import {
   splitTerminalKeysAndNames,
   newTerminalId,
   killTerminalClient,
+  mergeAgentTerminals,
 } from "../cocoder-ui-core/lib/cocoderTerminal.js";
+import { useCocoderDeviceList } from "../cocoder-ui-core/lib/useCocoderDeviceList.js";
 import { isGitTabKey, gitTabKeyFor, parseGitTabKey } from "../cocoder-ui-core/lib/cocoderGitTab.js";
 import SidebarModeSwitcher from "./SidebarModeSwitcher.jsx";
 import CowriterFlowDocTreeSidebar from "./CowriterFlowDocTreeSidebar.jsx";
@@ -187,45 +188,8 @@ function isFlowbaseWidthKind({ chatLayoutMode, cowriterDocKind, cowriterDocWide,
   return false;
 }
 
-/** 「Agent 终端 N」续号。与服务端投影同款规则（llm_system/cocoder_layout.py 的
- *  _next_agent_term_name）：从现存名字里推最大编号再往后排，第一个不带数字。
- *  两处必须一致 —— 补同步接回来的终端和投影写进来的终端住同一条名字序列，各排各的会撞名。 */
-const AGENT_TERM_NAME = "Agent 终端";
-const AGENT_TERM_NAME_RE = /^Agent 终端(?:\s*(\d+))?$/;
-function nextAgentTermNames(existingNames, count) {
-  let maxN = 0;
-  for (const nm of Object.values(existingNames || {})) {
-    const m = AGENT_TERM_NAME_RE.exec(String(nm || "").trim());
-    if (m) maxN = Math.max(maxN, m[1] ? parseInt(m[1], 10) : 1);
-  }
-  return Array.from({ length: Math.max(0, count) }, (_, i) =>
-    maxN + i === 0 ? AGENT_TERM_NAME : `${AGENT_TERM_NAME} ${maxN + i + 1}`,
-  );
-}
-
-/** Agent 终端补同步的合并算法（纯函数：给定现状 + 服务端说还活着的，算出新的 keys/names）。
- *  **只增不减** —— 用户已有的 tab 一个都不动；服务端没提到的（含已死的）原样保留，
- *  该不该摘那是另一件事（客户端删 tab 会连带 kill PTY，不能拿"没查到"当依据）。
- *  返回 fresh 为空即表示无需落库，调用方据此跳过一次 persist。 */
-function mergeAgentTerminals(prevKeys, prevNames, liveList) {
-  const prev = Array.isArray(prevKeys) ? prevKeys : [];
-  const fresh = [];
-  for (const t of Array.isArray(liveList) ? liveList : []) {
-    const deviceId = String(t?.deviceId || "").trim();
-    const termId = String(t?.termId || "").trim();
-    if (!deviceId || !termId) continue;
-    const key = terminalKeyFor(deviceId, termId);
-    if (prev.includes(key) || fresh.includes(key)) continue;
-    fresh.push(key);
-  }
-  if (!fresh.length) return { keys: prev, names: prevNames || {}, fresh };
-  const names = nextAgentTermNames(prevNames, fresh.length);
-  const nextNames = { ...(prevNames || {}) };
-  fresh.forEach((k, i) => {
-    nextNames[k] = names[i];
-  });
-  return { keys: [...prev, ...fresh], names: nextNames, fresh };
-}
+// AGENT_TERM_NAME / nextAgentTermNames / mergeAgentTerminals 已下沉 cocoder-ui-core/lib/cocoderTerminal.js
+// （纯函数、与服务端 cocoder_layout.py 同款续号规则），此处经 import 复用。
 
 function parseFlowDocUrl(raw) {
   const s = String(raw || "").trim();
@@ -1787,12 +1751,13 @@ function ChatConversationPanel({
   const [cocoderAutoSelectInTree, setCocoderAutoSelectInTree] = useState(true);
   /** 目录树展开集合（nodeKey 字符串列表，格式 deviceId\0absPath）：跟 openFiles/activeFile 同级随会话持久化。 */
   const [cocoderExpandedKeys, setCocoderExpandedKeys] = useState([]);
-  const [cocoderDevices, setCocoderDevices] = useState([]);
-  // 首拉是否已回：回来之前一律当在线，避免根/文件 tab 首帧闪一下「离线」置灰。
-  const [cocoderDevicesLoaded, setCocoderDevicesLoaded] = useState(false);
-  // 手动重试计数：根行离线徽标点一下即 +1，令下面的轮询 effect 重跑、立即重拉一次在线列表。
-  const [cocoderDeviceRefreshNonce, setCocoderDeviceRefreshNonce] = useState(0);
-  const refreshCocoderDevices = useCallback(() => setCocoderDeviceRefreshNonce((n) => n + 1), []);
+  // 在线执行端列表轮询下沉 cocoder-ui-core（state + 6s poll + 手动重试都在 hook 内）。
+  // 宿主据 devices 派生 cocoderOfflineDeviceIds / cocoderDeviceLabels（见下）。
+  const {
+    devices: cocoderDevices,
+    devicesLoaded: cocoderDevicesLoaded,
+    refresh: refreshCocoderDevices,
+  } = useCocoderDeviceList({ session, active: chatLayoutMode === "cocoder" });
   const [cocoderAddOpen, setCocoderAddOpen] = useState(false);
   // Git Graph 不再是独立浮层 state：它现在是一条普通 tab（key = git:{deviceId}:{absPath}），
   // 与文件 tab 同住 cocoderOpenFileKeys、一起落库进 open_files（hydrate 按 git: 前缀识别）。
@@ -2010,26 +1975,6 @@ function ChatConversationPanel({
     setCocoderDeviceWorkspaceRoots((m) => (m[d] === w ? m : { ...m, [d]: w }));
   }, []);
   // removeCocoderRoot 定义在 closeCocoderMode 之后（移除最后一个根需退出 cocoder，依赖后者）。
-  /** cocoder 模式下轮询在线执行端列表（供根节点徽标 + 添加弹窗选择 + 离线降级）。
-   *  过去只在进 cocoder 时拉一次：执行端中途掉线/回来都察觉不到。改为每 6s 轮询 + 手动重试即时重拉，
-   *  online 标志变化即驱动根 / 文件 tab / 终端的置灰只读与自动恢复（单一数据源，见 cocoderOfflineDeviceIds）。 */
-  useEffect(() => {
-    if (chatLayoutMode !== "cocoder" || !session) return undefined;
-    let cancelled = false;
-    const fetchOnce = () => {
-      cocoderListDevices({ session })
-        .then((list) => {
-          if (cancelled) return;
-          setCocoderDevices(list);
-          setCocoderDevicesLoaded(true);
-        })
-        .catch(() => {}); // 网络抖动不清空列表：留着上次 online 快照，别把整树误判离线
-    };
-    fetchOnce();
-    const timer = setInterval(fetchOnce, 6000);
-    return () => { cancelled = true; clearInterval(timer); };
-  }, [chatLayoutMode, session, cocoderDeviceRefreshNonce]);
-
   /** 三个 mode 「打开项数量」的实时快照 ref：退出某 mode 时，pickFallbackLayoutMode 靠这些读到
    *  其它 mode 是否还有活着的打开项（setState 异步，闭包直读 state 会拿到过期值）。 */
   const cowriterOpenDocIdsRef = useRef(cowriterOpenDocIds);
