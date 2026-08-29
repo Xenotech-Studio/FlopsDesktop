@@ -1804,7 +1804,18 @@ class RuntimeService:
                 return "\n".join(p for p in parts if p)
             return str(content)
 
+        # 单条 string content 封顶，防超大工具参数/结果撑爆 IPC / 渲染。
+        _MAX_CONTENT_CHARS = 20000
+
+        def _cap_content(content: Any) -> Any:
+            if isinstance(content, str) and len(content) > _MAX_CONTENT_CHARS:
+                return content[:_MAX_CONTENT_CHARS]
+            return content
+
         shaped = []
+        # messages_full：保留 tool_calls / tool_call_id / metadata 的原始解密消息，供 renderer
+        # 用普通对话消息渲染器（rawMessagesToLocal → ChatMessageList）重建工具卡；不做 text 扁平化。
+        shaped_full = []
         for m in raw_messages[-limit:]:
             if not isinstance(m, dict):
                 continue
@@ -1813,6 +1824,21 @@ class RuntimeService:
             role = str(m.get("role") or "").strip() or "assistant"
             text = _coerce_text(m.get("content"))
             shaped.append({"role": role, "content": text})
+
+            full: Dict[str, Any] = {"role": role, "content": _cap_content(m.get("content"))}
+            tool_calls = m.get("tool_calls")
+            if isinstance(tool_calls, list) and tool_calls:
+                full["tool_calls"] = tool_calls
+            tool_call_id = m.get("tool_call_id")
+            if tool_call_id is not None:
+                full["tool_call_id"] = tool_call_id
+            metadata = m.get("metadata")
+            if metadata is not None:
+                full["metadata"] = metadata
+            # tool 消息 content 常为 JSON 字符串（工具结果），同样封顶
+            if isinstance(full["content"], str):
+                full["content"] = _cap_content(full["content"])
+            shaped_full.append(full)
 
         title = ""
         t = conv.get("title")
@@ -1836,6 +1862,7 @@ class RuntimeService:
             "success": True,
             "title": title,
             "messages": shaped,
+            "messages_full": shaped_full,
             "message_count": len(shaped),
             "is_running": is_running,
             "subagent_status": subagent_status,
