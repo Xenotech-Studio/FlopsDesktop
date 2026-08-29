@@ -141,7 +141,29 @@ export default function SubagentViewModal({
   // 视觉与主对话流一致（工具卡由 rawMessagesToLocal 从 tool_calls/tool 消息重建）。
   const flopsMessages = useMemo(() => {
     if (!data || isExecutorAgent || !data.success) return null;
-    return rawMessagesToLocal(data.messages_full || data.messages || []);
+    const raw = Array.isArray(data.messages_full)
+      ? data.messages_full
+      : Array.isArray(data.messages)
+        ? data.messages
+        : [];
+    const local = rawMessagesToLocal(raw);
+    // 临时诊断（dev 控制台）：定位「工具卡不显示」断点。无 messages_full→Core 陈旧(需重建/重启 core)；
+    // 有但 toolBlocks=0→数据；toolBlocks>0 却不显示→ChatMessageList 陈旧。诊断完删。
+    try {
+      const toolCallMsgs = raw.filter((m) => Array.isArray(m && m.tool_calls) && m.tool_calls.length).length;
+      const toolBlocks = local.reduce(
+        (n, m) => n + ((m && m.blocks ? m.blocks : []).filter((b) => b && b.type === "tool").length),
+        0,
+      );
+      // eslint-disable-next-line no-console
+      console.debug("[subagent_view diag]", {
+        hasMessagesFull: Array.isArray(data.messages_full),
+        rawCount: raw.length,
+        toolCallMsgs,
+        toolBlocks,
+      });
+    } catch { /* noop */ }
+    return local;
   }, [data, isExecutorAgent]);
 
   if (!isOpen) return null;
