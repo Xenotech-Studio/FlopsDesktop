@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from "react-dom";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { backdropDismiss } from "../utils/backdropDismiss.js";
-import { Lock, RefreshCw } from "lucide-react";
+import { ExternalLink, Lock, RefreshCw } from "lucide-react";
 import { ToolBlockRenderer, ChatMessageList, ConversationIdContext, ToolCardDiagContext } from "../flops-chat-ui";
 import { rawMessagesToLocal } from "../utils/messageTransform.js";
 import ThinkingBlock from "./ThinkingBlock.jsx";
@@ -51,6 +51,7 @@ export default function SubagentViewModal({
   deviceId,
   cwd,
   parentConversationId,
+  onOpenConversation,
 }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
@@ -237,6 +238,18 @@ export default function SubagentViewModal({
             ) : null}
           </div>
           <div className="subagent-view-header-actions">
+            {!isExecutorAgent && targetSessionId && typeof onOpenConversation === "function" ? (
+              // 「打开原对话」（仅 flops）：在 Desktop 打开或激活该子对话的 tab。
+              <button
+                type="button"
+                className="subagent-view-refresh"
+                onClick={() => onOpenConversation(targetSessionId)}
+                title="打开原对话"
+                aria-label="打开原对话"
+              >
+                <ExternalLink size={14} aria-hidden="true" />
+              </button>
+            ) : null}
             <button
               type="button"
               className="subagent-view-refresh"

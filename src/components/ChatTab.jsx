@@ -957,6 +957,7 @@ export default function ChatTab({
             <ChatConversationPanel
               key={`welcome-panel:${refreshNonce[welcomeAdoptedCid] || 0}`}
               panelId={welcomeAdoptedCid || ""}
+              onOpenConversation={openOrSelectConversation}
               isActive={welcomeSlotIsActive}
               session={session}
               coreApi={coreApi}
@@ -1027,6 +1028,7 @@ export default function ChatTab({
               <ChatConversationPanel
                 key={`panel:${refreshNonce[c.id] || 0}`}
                 panelId={c.id}
+              onOpenConversation={openOrSelectConversation}
                 isActive={isActive}
                 session={session}
                 coreApi={coreApi}

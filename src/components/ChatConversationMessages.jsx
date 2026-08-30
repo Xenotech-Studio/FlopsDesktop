@@ -62,7 +62,8 @@ function arePropsEqual(prev, next) {
     prev.onEditComposerBridgeReady === next.onEditComposerBridgeReady &&
     prev.onEditComposerBridgeClear === next.onEditComposerBridgeClear &&
     prev.onShowMessageDetails === next.onShowMessageDetails &&
-    prev.onOpenSubagentView === next.onOpenSubagentView
+    prev.onOpenSubagentView === next.onOpenSubagentView &&
+    prev.onOpenConversation === next.onOpenConversation
   );
 }
 
@@ -113,6 +114,7 @@ function ChatConversationMessagesInner({
   onEditComposerBridgeClear,
   onShowMessageDetails,
   onOpenSubagentView,
+  onOpenConversation,
 }) {
   const streamBlocksEffective = useMemo(() => {
     if (streamBlocksForUi.length > 0) return streamBlocksForUi;
@@ -231,6 +233,7 @@ function ChatConversationMessagesInner({
               content={block.content}
               variant="injection"
               onOpenSubagentView={onOpenSubagentView}
+              onOpenConversation={onOpenConversation}
             />
           </div>
         );
@@ -284,6 +287,7 @@ function ChatConversationMessagesInner({
             onActivateCowriterFromDoc={cowriterFromDoc}
             onFocusCoplannerTask={onFocusCoplannerTask}
             onOpenSubagentView={onOpenSubagentView}
+              onOpenConversation={onOpenConversation}
           />
         );
       }
@@ -302,6 +306,7 @@ function ChatConversationMessagesInner({
       onActivateCowriterFromDoc,
       onFocusCoplannerTask,
       onOpenSubagentView,
+      onOpenConversation,
       hideShortThinking,
     ],
   );
@@ -403,6 +408,7 @@ function ChatConversationMessagesInner({
           userMessageRegenDisabled={userMessageRegenDisabled}
           onShowMessageDetails={onShowMessageDetails}
           onOpenSubagentView={onOpenSubagentView}
+              onOpenConversation={onOpenConversation}
         />
       ) : null}
       <div ref={chatBottomRef} aria-hidden="true" style={{ height: 0 }} />

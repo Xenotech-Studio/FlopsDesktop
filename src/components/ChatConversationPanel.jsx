@@ -570,6 +570,7 @@ function queueItemClipboardText(item) {
  */
 function ChatConversationPanel({
   panelId,
+  onOpenConversation,
   isActive,
   /** 列表项里带来的 cowriter_layout（GET /api/conversations 已返回）：boot 期间就知道要不要铺文档骨架，
    *  不必等 getConversation 那次（meta+消息绑定、逐条解密慢）才知道。 */
@@ -7850,6 +7851,7 @@ function ChatConversationPanel({
               onEditComposerBridgeClear={onEditComposerBridgeClear}
               onShowMessageDetails={handleShowMessageDetails}
               onOpenSubagentView={handleOpenSubagentView}
+              onOpenConversation={onOpenConversation}
             />
             </ModelVisionContext.Provider>
             {reloadPending ? (
@@ -8150,6 +8152,7 @@ function ChatConversationPanel({
       cwd={subagentViewCwd}
       parentConversationId={panelId}
       coreApi={coreApi}
+      onOpenConversation={onOpenConversation}
     />
     </CocoderWorkspaceContext.Provider>
     </CocoderRefContext.Provider>
