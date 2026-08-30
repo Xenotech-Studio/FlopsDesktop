@@ -44,6 +44,8 @@ const DEFAULT_REGISTRY = {
   setActiveComposer: noop,
   clearActiveComposer: noop,
   getActiveComposer: () => null,
+  setActiveSender: noop,
+  clearActiveSender: noop,
 };
 
 const RemoteMicStateContext = createContext(DEFAULT_STATE);
@@ -54,8 +56,9 @@ export function useRemoteMic() {
   return useContext(RemoteMicStateContext);
 }
 
-/** panel 用：注册当前活跃 composer（stable，订阅它不会因 remoteMic 变化而重渲染）。
- *  getActiveComposer 供本地听写 store（localDictationStore）读同一份活跃 composer。 */
+/** panel 用：注册当前活跃 composer 与其「发送」入口（stable，订阅它不会因 remoteMic 变化而
+ *  重渲染）。getActiveComposer 供本地听写 store（localDictationStore）读同一份活跃 composer；
+ *  setActiveSender 让手机端的「发送」按钮能触发本机发送（SSE event=send）。 */
 export function useRemoteMicRegistry() {
   return useContext(RemoteMicRegistryContext);
 }
@@ -76,6 +79,8 @@ export function RemoteMicProvider({ session, children }) {
   const remoteMicRef = useRef(null);
   remoteMicRef.current = remoteMic;
   const remoteLastTextRef = useRef(""); // 最近一次 result 灰字，done/error 缺 text 时兜底
+  // 被「手机点发送」打断的那次按住的 sessionId：其后续迟到帧一律丢弃（见下面 SSE handler 顶部）
+  const abortedSessionRef = useRef("");
   const remoteInviteTimerRef = useRef(null);
 
   // 当前活跃对话窗的 composerRef（ref-of-ref）：灰字往这里灌
@@ -87,6 +92,18 @@ export function RemoteMicProvider({ session, children }) {
   }, []);
   const clearActiveComposer = useCallback((ref) => {
     if (activeComposerRef.current === ref) activeComposerRef.current = null;
+  }, []);
+
+  // 当前活跃对话窗的「发送」入口（= 用户点发送按钮）。手机端点发送时经 SSE event=send 打到这里。
+  // 与 composer 分开注册：composer 句柄由 MiniSlateComposer 给，发送门槛（空内容 / 附件在传 /
+  // agent 在跑时入待发队列）全在 panel 的 handleSendMessage 里，只有 panel 能提供。
+  const activeSenderRef = useRef(null);
+  const getActiveSender = useCallback(() => activeSenderRef.current, []);
+  const setActiveSender = useCallback((fn) => {
+    activeSenderRef.current = typeof fn === "function" ? fn : null;
+  }, []);
+  const clearActiveSender = useCallback((fn) => {
+    if (activeSenderRef.current === fn) activeSenderRef.current = null;
   }, []);
 
   const [remoteMicError, setRemoteMicError] = useState("");
@@ -250,7 +267,9 @@ export function RemoteMicProvider({ session, children }) {
   // per-press 事件流：连接级 accepted（手机进页，remote_mic.py）→ connected；每次按住一条
   // 新 WS（asr.py）：begin → recording（开灰字段）→ result 流入 → result.final 定稿
   // （finalizing）→ done commit 转正、回 connected；cancelled/error 也只结束这一次。
-  // 连接级收尾：bye（手机关闭）清 chip；电脑自己断开走 stopRemoteDictation 本地清。
+  // 连接级另有两条：send（手机点发送）触发本机发送，连接不动 —— 在录时它会**打断**这一次按住
+  // （灰字就地转正后提交，不等火山最后一帧），被打断那次的迟到帧靠 abortedSessionRef 丢弃；
+  // bye（手机关闭）清 chip。电脑自己断开走 stopRemoteDictation 本地清。
   useEffect(() => {
     const onRemoteDictation = (e) => {
       const detail = e?.detail || {};
@@ -258,6 +277,11 @@ export function RemoteMicProvider({ session, children }) {
       if (!cur) return; // 没有进行中的手机语音会话
       const composer = () => getActiveComposer();
       const evName = String(detail.event || "");
+      // 被「手机点发送」打断的那一次按住：灰字转正 + 提交都已经做完，它后面迟到的 result / 终态帧
+      // 必须一律丢弃 —— 否则 result 会命中下面 phase === "connected" 的隐式开录兜底，在刚清空的
+      // composer 里重开一个灰字锚点，把这次按住的尾巴写回去（发完消息输入框又冒出半句话）。
+      // send 帧自身不带 sessionId，不会自我过滤；下一次按住的 begin 带新 sessionId，正常放行。
+      if (detail.sessionId && detail.sessionId === abortedSessionRef.current) return;
       const setPhase = (next) => {
         remoteMicRef.current = next;
         setRemoteMic(next);
@@ -336,6 +360,23 @@ export function RemoteMicProvider({ session, children }) {
         flashRemoteMicError(
           detail.message ? `手机语音输入出错：${detail.message}` : "手机语音输入出错",
         );
+      } else if (evName === "send") {
+        // 手机端点了「发送」：把在途灰字转正后，等价于用户在本机点发送按钮。
+        // 与本机听写的发送路径同一取舍（localDictationStore 的 stopLocalDictation(false)）——
+        // **不等火山最后一帧**，此刻已识别的灰字立即转正并提交。
+        if (inflight) {
+          // 这次按住就此作废：手机侧随后会 cancel 掉它的 ASR 会话，但在那之前火山还会继续吐
+          // result，且 cancel 自身也会带来一个终态帧。记下 sessionId，让 handler 顶部把这些
+          // 迟到帧全部丢掉，别写回刚被清空的 composer。
+          abortedSessionRef.current = cur.sessionId || "";
+          composer()?.dictationCommit(remoteLastTextRef.current || "");
+          remoteLastTextRef.current = "";
+          setPhase({ ...cur, phase: "connected", sessionId: "" });
+        }
+        // 延后一帧再发：刚 commit 的文本要经 Slate onChange → reportChange → panel 的
+        // composerSnapshot 才进得了 canSend 的判断，同步调会被空内容门槛挡掉。
+        // 发送门槛与空内容处理都在 panel 的 handleSendMessage 里，这里不重复判断。
+        requestAnimationFrame(() => getActiveSender()?.());
       } else if (evName === "bye") {
         // 手机关闭录音页：连接结束，清 chip（在途灰字防御性转正）
         if (inflight) {
@@ -347,7 +388,13 @@ export function RemoteMicProvider({ session, children }) {
     };
     window.addEventListener("flopsRemoteDictation", onRemoteDictation);
     return () => window.removeEventListener("flopsRemoteDictation", onRemoteDictation);
-  }, [getActiveComposer, clearRemoteInviteTimer, clearRemoteMic, flashRemoteMicError]);
+  }, [
+    getActiveComposer,
+    getActiveSender,
+    clearRemoteInviteTimer,
+    clearRemoteMic,
+    flashRemoteMicError,
+  ]);
 
   // Provider 卸载（≈ app 退出）时收尾一条在场连接：pending 作废邀请；已建连写 disconnected
   // 标记 + 打断在录的一次（fire-and-forget）。切对话不再卸载连接——这才是全局单例的意义。
@@ -398,8 +445,20 @@ export function RemoteMicProvider({ session, children }) {
 
   // setter/getter 都是 useCallback([]) → 此 memo 恒不重算，registry identity 永远稳定
   const registryValue = useMemo(
-    () => ({ setActiveComposer, clearActiveComposer, getActiveComposer }),
-    [setActiveComposer, clearActiveComposer, getActiveComposer],
+    () => ({
+      setActiveComposer,
+      clearActiveComposer,
+      getActiveComposer,
+      setActiveSender,
+      clearActiveSender,
+    }),
+    [
+      setActiveComposer,
+      clearActiveComposer,
+      getActiveComposer,
+      setActiveSender,
+      clearActiveSender,
+    ],
   );
 
   return (
