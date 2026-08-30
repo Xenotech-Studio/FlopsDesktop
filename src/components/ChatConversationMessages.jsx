@@ -226,7 +226,12 @@ function ChatConversationMessagesInner({
       if (block.type === "task_event") {
         return (
           <div key={`${keyPrefix}-taskevent-${blockIdx}`} className="task-event-inline">
-            <TaskEventCard taskEvent={block.task_event} content={block.content} variant="injection" />
+            <TaskEventCard
+              taskEvent={block.task_event}
+              content={block.content}
+              variant="injection"
+              onOpenSubagentView={onOpenSubagentView}
+            />
           </div>
         );
       }
@@ -397,6 +402,7 @@ function ChatConversationMessagesInner({
           renderErrorRow={renderErrorRow}
           userMessageRegenDisabled={userMessageRegenDisabled}
           onShowMessageDetails={onShowMessageDetails}
+          onOpenSubagentView={onOpenSubagentView}
         />
       ) : null}
       <div ref={chatBottomRef} aria-hidden="true" style={{ height: 0 }} />

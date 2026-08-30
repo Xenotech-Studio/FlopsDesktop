@@ -118,6 +118,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
    *  anchoring(overflow-anchor) 接管，普通滚动与上滚加载位置都由浏览器自动维持，无抖、无过渡。 */
   nonVirtual = false,
   onShowMessageDetails,
+  onOpenSubagentView,
   },
   ref,
 ) {
@@ -809,6 +810,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
             variant="trigger"
             onReprocess={onReprocess}
             reprocessDisabled={!conversationId || loading || streaming || conversationFetchLoading}
+            onOpenSubagentView={onOpenSubagentView}
           />
         );
       }
