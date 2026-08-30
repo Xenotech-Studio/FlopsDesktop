@@ -1768,14 +1768,24 @@ class RuntimeService:
         cid = str(payload.get("conversation_id") or "").strip()
         if not cid:
             return {"success": False, "error": "conversation_id is required"}
+        # 轮次分页（对齐 claude：默认只看最近一轮 + 「加载更早」向前翻）。一轮 = 一条 role=user(非 meta)
+        # 消息 + 其后到下一条 user 之前的所有消息。limit_rounds=N 取最近 N 轮；before_round_index=K
+        # 取 K 之前的 N 轮（客户端把当前最旧轮下标回传实现向前翻）。为正确切分轮次取全量消息
+        # （子对话规模有限；与 server.py 端同口径全量扫描）。
         try:
-            raw_limit = int(payload.get("limit") or 30)
+            limit_rounds = max(1, min(int(payload.get("limit_rounds") or 1), 50))
         except (TypeError, ValueError):
-            raw_limit = 30
-        limit = max(1, min(raw_limit, 200))
+            limit_rounds = 1
+        before_round_index = None
+        _bri = payload.get("before_round_index")
+        if _bri is not None:
+            try:
+                before_round_index = int(_bri)
+            except (TypeError, ValueError):
+                before_round_index = None
         try:
-            # 只取最近 limit 条；不清子对话未读（mark_read=False）。
-            res = self.get_conversation(cid, messages_limit=limit, mark_read=False)
+            # 取全量消息以正确切分轮次；不清子对话未读（mark_read=False）。
+            res = self.get_conversation(cid, messages_limit=None, mark_read=False)
         except Exception as exc:
             return {"success": False, "error": str(exc) or "read_failed"}
         conv = res.get("conversation") if isinstance(res, dict) else None
@@ -1786,6 +1796,24 @@ class RuntimeService:
         raw_messages = conv.get("messages")
         if not isinstance(raw_messages, list):
             raw_messages = []
+
+        # 轮次切分（role/isMeta 在此处的消息上已明文可读）：先过滤 meta 得展示序列，再按 user 边界切。
+        disp = [
+            m for m in raw_messages
+            if isinstance(m, dict) and not (m.get("isMeta") or m.get("is_meta"))
+        ]
+        starts = [j for j, m in enumerate(disp) if str(m.get("role") or "") == "user"]
+        if not starts or starts[0] != 0:
+            starts = [0] + [s for s in starts if s != 0]
+        total_rounds = len(starts)
+        if before_round_index is not None:
+            end_round = max(0, min(before_round_index, total_rounds))
+        else:
+            end_round = total_rounds
+        start_round = max(0, end_round - limit_rounds)
+        msg_start = starts[start_round] if start_round < total_rounds else len(disp)
+        msg_end = starts[end_round] if end_round < total_rounds else len(disp)
+        window = disp[msg_start:msg_end]
 
         def _coerce_text(content: Any) -> str:
             if content is None:
@@ -1816,7 +1844,7 @@ class RuntimeService:
         # messages_full：保留 tool_calls / tool_call_id / metadata 的原始解密消息，供 renderer
         # 用普通对话消息渲染器（rawMessagesToLocal → ChatMessageList）重建工具卡；不做 text 扁平化。
         shaped_full = []
-        for m in raw_messages[-limit:]:
+        for m in window:
             if not isinstance(m, dict):
                 continue
             if m.get("isMeta") or m.get("is_meta"):
@@ -1868,6 +1896,10 @@ class RuntimeService:
             "messages": shaped,
             "messages_full": shaped_full,
             "message_count": len(shaped),
+            "total_rounds": total_rounds,
+            "round_start_index": start_round,          # 本次返回的最旧一轮下标（0=最早）
+            "round_end_index": max(start_round, end_round - 1),
+            "has_more": start_round > 0,               # 还有更早的轮次可翻
             "is_running": is_running,
             "subagent_status": subagent_status,
         }

@@ -108,6 +108,33 @@
   min-height: 0;
 }
 
+/* 顶部「加载更早对话」：向前翻一轮（更早轮次在上方） */
+.subagent-view-loadmore {
+  display: flex;
+  justify-content: center;
+  padding: 2px 0 12px;
+}
+
+.subagent-view-loadmore-btn {
+  border: 1px solid var(--color-border);
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: 0.82rem;
+  cursor: pointer;
+  padding: 5px 14px;
+  border-radius: 999px;
+}
+
+.subagent-view-loadmore-btn:hover:not(:disabled) {
+  background: var(--color-bg-muted);
+  color: var(--color-text);
+}
+
+.subagent-view-loadmore-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 .subagent-view-spin {
   animation: subagent-view-spin 1s linear infinite;
 }

@@ -55,7 +55,26 @@ export default function SubagentViewModal({
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(false);
+  // 轮次分页（flops）：累积已加载的原始消息（最旧在前），配 oldestRound/hasMore 向前翻。
+  const [rawAccum, setRawAccum] = useState([]);
+  const [oldestRound, setOldestRound] = useState(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const isExecutorAgent = agentType === "claude" || agentType === "cursor";
+
+  // flops 轮次拉取：beforeRoundIndex=null → 最近一轮（初始/刷新）；否则取该下标之前一轮（加载更早）。
+  const fetchFlopsRound = useCallback(
+    async (beforeRoundIndex) => {
+      const payload = { conversation_id: targetSessionId, limit_rounds: 1 };
+      if (beforeRoundIndex != null) payload.before_round_index = beforeRoundIndex;
+      const json = await coreApi.getSubagentView(payload);
+      if (!json || !json.success) {
+        throw new Error(String(json?.error || "子对话无法解锁"));
+      }
+      return json;
+    },
+    [coreApi, targetSessionId],
+  );
 
   const refresh = useCallback(async () => {
     if (!targetSessionId) {
@@ -96,28 +115,58 @@ export default function SubagentViewModal({
     }
     setLoading(true);
     try {
-      const json = await coreApi.getSubagentView({
-        conversation_id: targetSessionId,
-        limit: MESSAGE_LIMIT,
-      });
-      if (json && json.success) {
-        setData(json);
-        setError(null);
-      } else {
-        setData(null);
-        setError(String(json?.error || "子对话无法解锁"));
-      }
+      // flops：轮次分页——初始/刷新拉最近一轮，重置累积。
+      const json = await fetchFlopsRound(null);
+      setData(json);
+      setRawAccum(
+        Array.isArray(json.messages_full)
+          ? json.messages_full
+          : Array.isArray(json.messages)
+            ? json.messages
+            : [],
+      );
+      setOldestRound(typeof json.round_start_index === "number" ? json.round_start_index : null);
+      setHasMore(Boolean(json.has_more));
+      setError(null);
     } catch (e) {
+      setData(null);
+      setRawAccum([]);
+      setHasMore(false);
       setError(String(e?.message || e || "读取失败"));
     } finally {
       setLoading(false);
     }
-  }, [coreApi, targetSessionId, isExecutorAgent, agentType, deviceId, cwd, parentConversationId]);
+  }, [coreApi, targetSessionId, isExecutorAgent, agentType, deviceId, cwd, parentConversationId, fetchFlopsRound]);
+
+  // 加载更早一轮：取 oldestRound 之前一轮，PREPEND 到累积消息头部（保持最旧在前）。
+  const loadMore = useCallback(async () => {
+    if (loadingMore || oldestRound == null || oldestRound <= 0) return;
+    setLoadingMore(true);
+    try {
+      const json = await fetchFlopsRound(oldestRound);
+      const older = Array.isArray(json.messages_full)
+        ? json.messages_full
+        : Array.isArray(json.messages)
+          ? json.messages
+          : [];
+      if (older.length) setRawAccum((prev) => [...older, ...prev]);
+      setOldestRound(typeof json.round_start_index === "number" ? json.round_start_index : 0);
+      setHasMore(Boolean(json.has_more));
+    } catch (e) {
+      setError(String(e?.message || e || "读取失败"));
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [loadingMore, oldestRound, fetchFlopsRound]);
 
   useEffect(() => {
     if (!isOpen) return undefined;
     setData(null);
     setError(null);
+    setRawAccum([]);
+    setOldestRound(null);
+    setHasMore(false);
+    setLoadingMore(false);
     refresh();
     return undefined;
   }, [isOpen, refresh]);
@@ -138,34 +187,12 @@ export default function SubagentViewModal({
     return data.ok ? buildExecutorSubagentBlock(data, targetSessionId, agentType) : null;
   }, [data, targetSessionId, isExecutorAgent, agentType]);
 
-  // flops 型：把 Core 返回的原始解密消息转本地消息列表，交给共享的 ChatMessageList 渲染，
+  // flops 型：把累积的原始解密消息转本地消息列表（最旧在前），交给共享的 ChatMessageList 渲染，
   // 视觉与主对话流一致（工具卡由 rawMessagesToLocal 从 tool_calls/tool 消息重建）。
   const flopsMessages = useMemo(() => {
     if (!data || isExecutorAgent || !data.success) return null;
-    const raw = Array.isArray(data.messages_full)
-      ? data.messages_full
-      : Array.isArray(data.messages)
-        ? data.messages
-        : [];
-    const local = rawMessagesToLocal(raw);
-    // 临时诊断（dev 控制台）：定位「工具卡不显示」断点。无 messages_full→Core 陈旧(需重建/重启 core)；
-    // 有但 toolBlocks=0→数据；toolBlocks>0 却不显示→ChatMessageList 陈旧。诊断完删。
-    try {
-      const toolCallMsgs = raw.filter((m) => Array.isArray(m && m.tool_calls) && m.tool_calls.length).length;
-      const toolBlocks = local.reduce(
-        (n, m) => n + ((m && m.blocks ? m.blocks : []).filter((b) => b && b.type === "tool").length),
-        0,
-      );
-      // eslint-disable-next-line no-console
-      console.debug("[subagent_view diag]", {
-        hasMessagesFull: Array.isArray(data.messages_full),
-        rawCount: raw.length,
-        toolCallMsgs,
-        toolBlocks,
-      });
-    } catch { /* noop */ }
-    return local;
-  }, [data, isExecutorAgent]);
+    return rawMessagesToLocal(rawAccum);
+  }, [data, isExecutorAgent, rawAccum]);
 
   if (!isOpen) return null;
 
@@ -241,6 +268,19 @@ export default function SubagentViewModal({
             // flops 型：普通对话消息渲染器渲染子对话（含工具卡）；弹窗 body 已有实底背景，直接渲染。
             <ConversationIdContext.Provider value={targetSessionId || ""}>
               <ToolCardDiagContext.Provider value={() => undefined}>
+                {hasMore ? (
+                  // 更早的轮次在上方：顶部「加载更早」按钮向前翻一轮。
+                  <div className="subagent-view-loadmore">
+                    <button
+                      type="button"
+                      className="subagent-view-loadmore-btn"
+                      onClick={() => loadMore()}
+                      disabled={loadingMore}
+                    >
+                      {loadingMore ? "加载中…" : "加载更早对话"}
+                    </button>
+                  </div>
+                ) : null}
                 <ChatMessageList
                   messages={flopsMessages}
                   assistantLabel="Flops"
