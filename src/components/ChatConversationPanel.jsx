@@ -7084,7 +7084,8 @@ function ChatConversationPanel({
       touchY = y;
     };
     const onKeyDown = (e) => {
-      if (e.key === "ArrowUp" || e.key === "PageUp" || e.key === "Home") stopFollow();
+      // ArrowUp 改由下方 Cmd/裸箭头滚动 handler 接管（它自己置 autoFollowRef=false），此处不再监听，避免双重触发。
+      if (e.key === "PageUp" || e.key === "Home") stopFollow();
     };
     const onScroll = () => {
       const top = el.scrollTop;
@@ -7119,14 +7120,15 @@ function ChatConversationPanel({
   }, [panelId, showWelcomeChrome]);
 
   /**
-   * Cmd/Ctrl + ↑↓ 滚动消息区（无论焦点在哪）。
+   * ↑↓ 滚动消息区（焦点不在输入框时；对齐 Web 60672c5 的裸箭头设计）。
+   * 裸 ↑/↓=跳 100px、Shift+↑/↓=快跳 400px、双击 ↓=到底；Cmd/Ctrl+箭头作别名走同一路径。
    *
    * 约束：macOS 在 Cmd 按住时会吞掉箭头的 keyup，但浏览器 key-repeat 正常触发。
    * 因此 repeat 事件是"键仍被按住"的唯一证据，用它驱动并维持连贯滚动：
    *   · 单击（无 repeat）        → smooth 跳一次（松箭头不会进入连滚）
    *   · 按住（repeat 到达）      → rAF 时间基匀速连滚（任意刷新率/key-repeat 速度都稳）
    *   · 松箭头（repeat 停）      → 自适应心跳超时后停（无需 keyup）
-   *   · 400ms 内两次单击 ↓        → 滚到底
+   *   · 350ms 内两次单击 ↓        → 滚到底 + 恢复跟随
    *   · 松 Cmd / 失焦            → 立即停
    */
   useEffect(() => {
@@ -7175,7 +7177,10 @@ function ChatConversationPanel({
     const onKeyDown = (e) => {
       if (e.key === 'Shift') { shiftHeld = true; return; }
       if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
-      if (!(e.metaKey || e.ctrlKey)) return;
+      // 输入框焦点守卫：焦点在输入框/文本域/可编辑区 → 放行原生（光标/选区），不劫持。
+      // 裸箭头由此接管消息区滚动；Cmd/Ctrl+箭头作为别名走同一路径（顺带 preventDefault 掉 macOS 原生跳顶/底）。
+      const t = e.target;
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
       e.preventDefault();
       shiftHeld = e.shiftKey;
 
