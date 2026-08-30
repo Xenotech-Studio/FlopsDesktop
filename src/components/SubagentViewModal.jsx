@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from "react-dom";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { backdropDismiss } from "../utils/backdropDismiss.js";
-import { Loader2, Lock, RefreshCw } from "lucide-react";
+import { Lock, RefreshCw } from "lucide-react";
 import { ToolBlockRenderer, ChatMessageList, ConversationIdContext, ToolCardDiagContext } from "../flops-chat-ui";
 import { rawMessagesToLocal } from "../utils/messageTransform.js";
 import ThinkingBlock from "./ThinkingBlock.jsx";
@@ -260,8 +260,20 @@ export default function SubagentViewModal({
 
         <div className="subagent-view-body" ref={bodyRef}>
           {loading && !fakeBlock && !flopsMessages ? (
-            <div className="subagent-view-loading">
-              <Loader2 size={16} className="subagent-view-spin" aria-hidden="true" /> 加载中…
+            // 初始加载：骨架屏占位（保持正常高度、不塌陷），数据到了再替换成真实内容。
+            <div className="subagent-view-skeleton" aria-hidden="true">
+              {[0, 1].map((t) => (
+                <div className="subagent-view-skel-turn" key={t}>
+                  <div className="subagent-view-skel-bar subagent-view-skel-user" />
+                  <div className="subagent-view-skel-lines">
+                    <div className="subagent-view-skel-bar w30" />
+                    <div className="subagent-view-skel-bar w95" />
+                    <div className="subagent-view-skel-bar w85" />
+                    <div className="subagent-view-skel-bar w70" />
+                    <div className="subagent-view-skel-card" />
+                  </div>
+                </div>
+              ))}
             </div>
           ) : fakeBlock ? (
             // claude / cursor 型：复用真正的工具卡组件，以完全展开态渲染，视觉与主对话里展开的子 agent 卡一致。
