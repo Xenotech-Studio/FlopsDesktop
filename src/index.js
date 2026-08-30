@@ -1425,17 +1425,26 @@ function App() {
     }
   }
 
-  /** 从历史或外部打开：保证在已打开列表中并选中（各 Panel 自行 getConversation） */
+  /** 从历史或外部打开：保证在已打开列表中并选中（各 Panel 自行 getConversation）。
+   *  已打开 → 只选中、不移动位置；未打开 → 插到**当前活跃对话的右边**（而非最左），
+   *  新 tab 紧挨着来源对话，符合"从这个对话里打开它"的空间直觉（打开原对话 / 分支 fork /
+   *  历史 / 项目打开等所有新开入口同此）。无活跃锚点（如欢迎态）时回落到最前。 */
   function openOrSelectConversation(id, seed = null) {
     if (!id) return;
     setHistoryDropdownOpen(false);
     setDocsOpen(false);
+    const anchorId = conversationId; // 插入锚点=点开这一刻的当前活跃对话（setConversationId 之前捕获）
     setConversationId(id);
     setConversationList((prev) => {
-      if (prev.some((c) => c.id === id)) return prev;
+      if (prev.some((c) => c.id === id)) return prev; // 已打开：位置不动
       const title = seed?.title || "新对话";
       const updated_at = seed?.updated_at || "";
-      return [{ id, title, updated_at }, ...prev];
+      const newTab = { id, title, updated_at };
+      const anchorIdx = prev.findIndex((c) => c.id === anchorId);
+      if (anchorIdx < 0) return [newTab, ...prev]; // 无锚点：回落到最前
+      const next = prev.slice();
+      next.splice(anchorIdx + 1, 0, newTab); // 插到当前活跃对话右边
+      return next;
     });
   }
 
