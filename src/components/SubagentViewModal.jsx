@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { backdropDismiss } from "../utils/backdropDismiss.js";
@@ -60,6 +60,9 @@ export default function SubagentViewModal({
   const [oldestRound, setOldestRound] = useState(null);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
+  // 滚动锚定：加载更早时先记录「距底距离」，prepend 后按新高度还原 scrollTop，视口不跳。
+  const bodyRef = useRef(null);
+  const pendingAnchorRef = useRef(null);
   const isExecutorAgent = agentType === "claude" || agentType === "cursor";
 
   // flops 轮次拉取：beforeRoundIndex=null → 最近一轮（初始/刷新）；否则取该下标之前一轮（加载更早）。
@@ -149,7 +152,12 @@ export default function SubagentViewModal({
         : Array.isArray(json.messages)
           ? json.messages
           : [];
-      if (older.length) setRawAccum((prev) => [...older, ...prev]);
+      if (older.length) {
+        // prepend 前记录距底距离；useLayoutEffect 在新内容布局后据此还原 scrollTop。
+        const el = bodyRef.current;
+        pendingAnchorRef.current = el ? el.scrollHeight - el.scrollTop : null;
+        setRawAccum((prev) => [...older, ...prev]);
+      }
       setOldestRound(typeof json.round_start_index === "number" ? json.round_start_index : 0);
       setHasMore(Boolean(json.has_more));
     } catch (e) {
@@ -158,6 +166,15 @@ export default function SubagentViewModal({
       setLoadingMore(false);
     }
   }, [loadingMore, oldestRound, fetchFlopsRound]);
+
+  // 加载更早内容布局完成后还原滚动位置：新 scrollTop = 新 scrollHeight − 记录的距底距离，视口不跳。
+  useLayoutEffect(() => {
+    const el = bodyRef.current;
+    if (el && pendingAnchorRef.current != null) {
+      el.scrollTop = el.scrollHeight - pendingAnchorRef.current;
+      pendingAnchorRef.current = null;
+    }
+  }, [rawAccum]);
 
   useEffect(() => {
     if (!isOpen) return undefined;
@@ -241,7 +258,7 @@ export default function SubagentViewModal({
           </div>
         </header>
 
-        <div className="subagent-view-body">
+        <div className="subagent-view-body" ref={bodyRef}>
           {loading && !fakeBlock && !flopsMessages ? (
             <div className="subagent-view-loading">
               <Loader2 size={16} className="subagent-view-spin" aria-hidden="true" /> 加载中…
