@@ -1003,7 +1003,8 @@ function ChatConversationPanel({
   // 全局 remote mic 单例：本面板激活时把自己的 composerRef 注册为「当前活跃 composer」，
   // 手机灰字/听写文本就打到它身上（连接由哪个对话发起无关，只看谁激活）。registry 的
   // identity 恒稳，故本面板不会因手机按住阶段变化而重渲染。
-  const { setActiveComposer, clearActiveComposer } = useRemoteMicRegistry();
+  const { setActiveComposer, clearActiveComposer, setActiveSender, clearActiveSender } =
+    useRemoteMicRegistry();
   useEffect(() => {
     if (!isActive) return undefined;
     setActiveComposer(composerRef);
@@ -6512,6 +6513,20 @@ function ChatConversationPanel({
 
   const handleSendMessageRef = useRef(handleSendMessage);
   handleSendMessageRef.current = handleSendMessage;
+
+  // 手机远程麦克风的「发送」：本面板激活时把发送入口注册给全局 remote mic store，手机端点发送
+  // 时经 SSE event=send 打到这里。与上面的 setActiveComposer 同一套「谁激活谁接管」的语义 ——
+  // 连接由哪个对话发起无关，文字落在哪个窗就发哪个窗。
+  // identity 恒稳（读 ref 取最新实现），注册后不会因本面板重渲染反复换绑。
+  const remoteMicSend = useCallback(() => {
+    // 空内容 / 附件在传 / agent 在跑时入待发队列等门槛都在 handleSendMessage 内部，这里直接转交
+    void handleSendMessageRef.current?.(undefined);
+  }, []);
+  useEffect(() => {
+    if (!isActive) return undefined;
+    setActiveSender(remoteMicSend);
+    return () => clearActiveSender(remoteMicSend);
+  }, [isActive, remoteMicSend, setActiveSender, clearActiveSender]);
   // 兜底续发：非挂起的干净收尾 done 报 send_queue_pending>0（本 run 收尾窗口里又入队、未被服务端
   // 自动续发的条目）时，待 loading 落定后认领队首、用 override 起一条新 run 发出；其余条目由新 run 的
   // 回合边界 _try_continue_with_send_queue 依序续发。取消/挂起/报错路径不置位（队列保持）。
