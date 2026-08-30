@@ -641,8 +641,36 @@ export default function CobrowserPane({
   // 菜单从地址栏往下弹，压在网页视口上；不认领遮挡就会被原生 WebContentsView 整个吃掉。
   // **设置弹窗同理，而且更硬**：它是整屏遮罩，必然盖住视口 —— 不认领的话点了「设置…」
   // 看起来就是"没反应"（弹窗其实渲染了，压在原生视图底下）。见 lib/browserOcclusionRegistry.js。
+  // **常规路径下 ⋮ 菜单已不再认领遮挡** —— 它改画在页面里了（见主进程 COBROWSER_MENU_JS）。
+  // 认领会把原生视图挪开、换成一张定格图，于是"调缩放"最需要的实时反馈恰恰没有了。
+  // 这里仍带 moreMenu 是因为**降级路径**（注入不上的文档 / 跨机）还会用外壳下拉，那时要认领。
+  // 设置弹窗一直要认领：它是整屏遮罩、必然盖住视口，不认领就是"点了没反应"。
   useBrowserOcclusionClaim(!!moreMenu || settingsOpen);
   useEffect(() => setMoreMenu(null), [conversationId]);
+
+  /** 点「⋮」：**先试页面内菜单，不支持才回退外壳下拉**。
+   *
+   *  回退不是可选项 —— PDF 内置查看器、错误页、about:blank 这些文档注入不上，
+   *  渲染器卡死时 eval 也拿不回东西。没有这条，用户在那些页面上点 ⋮ 会毫无反应。
+   *  跨机（isCross）直接走外壳：页面内菜单虽然会画进中继帧里，但要在 5fps 的 JPEG 上
+   *  点一个 −/+ 小按钮，手感很差。 */
+  const openShellMoreMenu = useCallback(() => {
+    setMoreMenu((prev) => (prev ? null : { opened: Date.now(), placement: null }));
+  }, []);
+
+  const onMoreClick = useCallback(async () => {
+    if (isCross) {
+      openShellMoreMenu();
+      return;
+    }
+    if (moreMenu) {
+      setMoreMenu(null);
+      return;
+    }
+    const r = cmdPayload(await sendCmd("menu.toggle", {}));
+    if (r && r.supported) return; // 页面内菜单已接管
+    openShellMoreMenu();
+  }, [isCross, moreMenu, sendCmd, openShellMoreMenu]);
 
   // 初始比例：从主进程全局设置读一次（菜单显示当前档位）。
   useEffect(() => {
@@ -1143,6 +1171,25 @@ export default function CobrowserPane({
   }, [targetDeviceId, browser, conversationId, isCross]);
 
   // 订阅 agent 操作事件（协同可视化）：更新「Agent 正在操作」徽标 + 追加操作日志。
+  // 页面内菜单改了缩放 → 同步外壳这份 state。缩放是全局设置（跨对话共享），故**不按 groupKey 过滤**。
+  useEffect(() => {
+    if (!browser || typeof browser.onZoom !== "function") return undefined;
+    return browser.onZoom((d) => {
+      const z = Number(d && d.zoom);
+      if (Number.isFinite(z) && z > 0) setZoomState(z);
+    });
+  }, [browser]);
+
+  // 页面内菜单点了「设置…」→ 打开外壳设置弹窗（设置面板刻意留在外壳层：它是编辑类 UI，
+  // 放进页面等于把键入暴露给站点 JS，而且尺寸大、会被 view 裁掉）。按 groupKey 认领。
+  useEffect(() => {
+    if (!browser || typeof browser.onOpenSettings !== "function") return undefined;
+    return browser.onOpenSettings((d) => {
+      if (!d || d.groupKey !== myGroupKey) return;
+      setSettingsOpen(true);
+    });
+  }, [browser, myGroupKey]);
+
   useEffect(() => {
     if (!browser || typeof browser.onActivity !== "function") return undefined;
     const off = browser.onActivity((ev) => {
@@ -1852,7 +1899,7 @@ export default function CobrowserPane({
           aria-haspopup="menu"
           aria-expanded={!!moreMenu}
           title="更多"
-          onClick={() => setMoreMenu((prev) => (prev ? null : { opened: Date.now(), placement: null }))}
+          onClick={() => void onMoreClick()}
         >
           <MoreVertical size={16} />
         </button>
