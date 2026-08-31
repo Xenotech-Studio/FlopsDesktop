@@ -59,6 +59,16 @@ let bridgeInfo = null; // { url, token }
 // Electron 的 zoom 按 origin 存，跨 origin 导航会回默认，所以必须在建窗 + 每次导航后反复应用。
 let cobrowserZoom = settings.COBROWSER_ZOOM_DEFAULT;
 
+// ── 快照代数（snapshot generation）─────────────────────────────────────────────
+/** 全局单调递增的采样序号。每次 read/query/hover 跑重编号快照就取一个新值存进 win.snapshotGen，
+ *  返回给 agent 的 ref 带上它（g<gen>:<n>）。click/type/hover 消费 ref 时校验：gen 不匹配 → 硬报错
+ *  「ref 已过期」，把「query/read 重排后旧 ref 静默指向别的元素」从静默错位升级为显式错误。
+ *
+ *  **为什么全局而非 per-conv/per-window 计数**：两个窗口若各从 1 起算，gen 会撞（winA 的 g2:17 拿到
+ *  winB 上校验 gen 相等却指向别的元素 —— 正是要防的静默错位）。全局取号保证任意两次采样的 gen 唯一；
+ *  存到 win 上则保证「读 B 不会让 A 的 ref 失效」（A 的 DOM 没被动过）。 */
+let snapshotSeq = 0;
+
 /** 把当前全局缩放应用到某个窗口的 webContents。纯 webContents API，不需 debugger。 */
 function applyZoom(win) {
   try {
@@ -1341,6 +1351,8 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
     passive: !!passive,
     createdAt: nowMs(),
     lastAgentAt: 0,
+    /** 本窗口最近一次 read/query/hover 采样的代数（见 snapshotSeq）。ref 校验的比较基准。 */
+    snapshotGen: 0,
     /** 当前挂起的 JS 对话框（alert/confirm/beforeunload），由 CDP 事件维护；无则 null。 */
     pendingDialog: null,
     /** 最近一次被兜底自动取消的对话框（供 agent 察觉「我以为成功了其实被取消了」）。 */
@@ -2923,6 +2935,51 @@ function refSelectorLiteral(ref) {
   return JSON.stringify(`[data-flops-ref="${n}"]`);
 }
 
+// ── ref 代数编解码 ─────────────────────────────────────────────────────────────
+/** 取下一个采样代数并记到 win 上（read/query/hover 跑重编号快照前调用）。 */
+function bumpSnapshotGen(win) {
+  win.snapshotGen = ++snapshotSeq;
+  return win.snapshotGen;
+}
+
+/** 给一份快照结果里的 elements[].ref 打上代数标（number → "g<gen>:<n>" 字符串），并挂 snapshot_gen。
+ *  DOM 里的 data-flops-ref 仍是纯数字 —— 代数只活在主进程 + 返回给 agent 的 ref 串里。 */
+function encodeSnapshotRefs(gen, snapLike) {
+  if (!snapLike || typeof snapLike !== "object") return snapLike;
+  if (Array.isArray(snapLike.elements)) {
+    for (const el of snapLike.elements) {
+      if (el && el.ref != null) el.ref = `g${gen}:${el.ref}`;
+    }
+  }
+  snapLike.snapshot_gen = gen;
+  return snapLike;
+}
+
+/** 解析并校验 agent 传来的 ref，返回可喂给 refSelectorLiteral 的**纯数字**（空 ref 返回 null）。
+ *
+ *  - `g<gen>:<n>`：校验 gen === win.snapshotGen，不匹配即**硬报错**（把静默错位升级为显式错误）；
+ *  - 纯数字（旧习惯 / 向后兼容）：按**当前** gen 解析，不做过期校验（平滑过渡）；
+ *  - 其它：报格式错误。 */
+function assertRefFresh(win, rawRef) {
+  if (rawRef == null || rawRef === "") return null;
+  const s = String(rawRef).trim();
+  const m = /^g(\d+):(\d+)$/.exec(s);
+  if (m) {
+    const gen = Number(m[1]);
+    const n = Number(m[2]);
+    if (gen !== win.snapshotGen) {
+      throw new Error(
+        `ref 已过期：${rawRef} 来自第 ${gen} 次采样，当前是第 ${win.snapshotGen} 次` +
+          `（页面已被 read / query / hover 重新采样，ref 编号已重排）。请重新 local_browser_read 或 ` +
+          `local_browser_query 取最新 ref 再操作 —— **切勿沿用旧 ref 盲点**，旧编号很可能已指向另一个元素。`,
+      );
+    }
+    return n;
+  }
+  if (/^\d+$/.test(s)) return Number(s); // 向后兼容：纯数字按当前 gen 解析
+  throw new Error(`invalid ref: ${rawRef}（须为 read/query 返回的 ref，形如 "g3:17"）`);
+}
+
 async function rectForRef(win, ref) {
   const sel = refSelectorLiteral(ref);
   const js = `(() => {
@@ -2930,7 +2987,12 @@ async function rectForRef(win, ref) {
     if (!el) return null;
     el.scrollIntoView({ block: 'center', inline: 'center' });
     const r = el.getBoundingClientRect();
-    return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, tag: el.tagName.toLowerCase() };
+    // 回显用：click 成功后把「实际点中的是这个元素」交给 agent 事后核对（clicked_label/href）。
+    let label = '';
+    try { label = (el.getAttribute('aria-label') || el.value || el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 120); } catch (e) {}
+    let href = '';
+    try { href = el.tagName === 'A' ? (el.href || el.getAttribute('href') || '') : ''; } catch (e) {}
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, tag: el.tagName.toLowerCase(), label: label, href: href };
   })()`;
   // 有上限：渲染器没响应时不该无声地拖到 bridge 超时（见 waitForPaintFrame 注释）。
   return jsInWinBounded(win, js, 5000);
@@ -3027,6 +3089,11 @@ async function clickRef(win, ref) {
   const sel = refSelectorLiteral(ref);
   const rect = await rectForRef(win, ref);
   if (!rect) throw new Error(`element not found for ref=${ref}（先调用 read 获取最新 ref）`);
+  // 回显：把「实际点中的元素」带回给 agent 事后核对（配合 ref 代数校验，双保险防错点）。
+  const echo = {};
+  if (rect.tag) echo.clicked_tag = rect.tag;
+  if (rect.label) echo.clicked_label = rect.label;
+  if (rect.href) echo.clicked_href = rect.href;
   if (ensureDebugger(win)) {
     try {
       await shieldPassThrough(win);
@@ -3037,13 +3104,13 @@ async function clickRef(win, ref) {
       });
       // 超时**不是失败**：鼠标事件已经派发出去了，页面处理器也已经跑起来了（否则不会冻住）。
       // 绝不能因此回落到下面的 JS click —— 那会把同一个按钮点第二次。
-      return { ok: true, ref, via: "cdp", blocked: !!(up && up.__timeout) };
+      return { ok: true, ref, via: "cdp", blocked: !!(up && up.__timeout), ...echo };
     } catch (_e) {
       // 落到 JS click
     }
   }
   await jsInWin(win, `(() => { const el = document.querySelector(${sel}); if (el) el.click(); return !!el; })()`);
-  return { ok: true, ref, via: "js" };
+  return { ok: true, ref, via: "js", ...echo };
 }
 
 /** 等页面走完一帧再返回。
@@ -3613,6 +3680,10 @@ async function runCommand(command, a, gkey, ctx) {
       if (resolved.error) return { ok: false, error: resolved.error };
       const win = resolved.win;
       if (isAgent) win.lastAgentAt = nowMs();
+      // **采样即令旧 ref 过期**：SNAPSHOT_JS 会清空并重编 data-flops-ref，所以在跑它之前就取新代数。
+      // 即便这次快照超时没取回来，DOM 也可能已被重编号，旧 ref 必须失效（宁可让 agent 重读，
+      // 也不能放任旧 ref 静默指向别的元素）。
+      const gen = bumpSnapshotGen(win);
       // 有上限：渲染器卡死时无界版会一路拖到 bridge 的 30s 超时，agent 只拿到一句含糊的
       // timed out，既不知道发生了什么、也不知道能做什么。超时改成**结构化**的答复。
       const snap = await jsInWinBounded(win, SNAPSHOT_JS(a.max_chars || 6000, a.max_elements || 120), 15000);
@@ -3621,6 +3692,7 @@ async function runCommand(command, a, gkey, ctx) {
         // handle_dialog 就能解开，不该笼统报成"渲染进程没响应"让 agent 去关标签页。
         return rendererStuckResult(win, { id: win.id, window_id: globalWindowId(win.id) });
       }
+      encodeSnapshotRefs(gen, snap); // elements[].ref → "g<gen>:<n>"
       return { ok: true, id: win.id, window_id: globalWindowId(win.id), ...snap };
     }
     case "dialog.handle": {
@@ -3649,6 +3721,8 @@ async function runCommand(command, a, gkey, ctx) {
       if (resolved.error) return { ok: false, error: resolved.error };
       const win = resolved.win;
       if (isAgent) win.lastAgentAt = nowMs();
+      // 采样即令旧 ref 过期（同 read：QUERY_JS 也清空并重编 data-flops-ref）。
+      const gen = bumpSnapshotGen(win);
       const res = await jsInWinBounded(
         win,
         QUERY_JS({ selector: a.selector, text: a.text, limit: Math.min(Number(a.limit) || 50, 200) }),
@@ -3660,6 +3734,7 @@ async function runCommand(command, a, gkey, ctx) {
         return rendererStuckResult(win, { id: win.id, window_id: globalWindowId(win.id) });
       }
       if (res && res.error) return { ok: false, error: res.error };
+      encodeSnapshotRefs(gen, res); // elements[].ref → "g<gen>:<n>"
       return { ok: true, id: win.id, window_id: globalWindowId(win.id), ...res };
     }
     case "click": {
@@ -3667,13 +3742,15 @@ async function runCommand(command, a, gkey, ctx) {
       // 这里必须是**同一个对象**，各解析一次就可能错位。
       const win = ctx.targetWin || (await resolveWindow(gkey, a.window_id, { origin: ctx.origin })).win;
       if (!win) return { ok: false, error: `no such window: ${a.window_id}` };
+      // ref 代数校验：过期（页面已被 read/query/hover 重新采样）→ 硬报错，不盲点。
+      const refN = assertRefFresh(win, a.ref);
       await ensureDebuggerReady(win); // 见函数注释：抢在第一次点击之前把 Page 事件通道打开
       if (isAgent) {
         win.lastAgentAt = nowMs();
-        await highlightRef(win, a.ref);
+        await highlightRef(win, refN);
       }
       const res = await withDialogPolicy(win, a.on_dialog, async () => {
-        const r = await clickRef(win, a.ref);
+        const r = await clickRef(win, refN);
         if (a.wait !== false) await waitForIdle(win, a.timeout_ms || 3000);
         return r;
       });
@@ -3689,11 +3766,13 @@ async function runCommand(command, a, gkey, ctx) {
       // hover → read → click 这条链。
       const win = ctx.targetWin || (await resolveWindow(gkey, a.window_id, { origin: ctx.origin })).win;
       if (!win) return { ok: false, error: `no such window: ${a.window_id}` };
+      // 悬停目标的 ref 要按**悬停前**的当前代数校验（下面的快照才 bump 出新代数）。
+      const refN = assertRefFresh(win, a.ref);
       if (isAgent) {
         win.lastAgentAt = nowMs();
-        await highlightRef(win, a.ref);
+        await highlightRef(win, refN);
       }
-      const res = await hoverRef(win, a.ref);
+      const res = await hoverRef(win, refN);
       // **hover 同样要过一遍对话框关**（此前只有 click / type / press_key 做了，是个漏网）。
       // 站点的 hover 处理器一样可能弹 confirm/alert —— 而弹窗被我们用同步 XHR 接管，它会把
       // 渲染器的 JS 主线程整个冻住：画面照常（菜单瞬间就弹出来了），但**此后任何
@@ -3709,6 +3788,8 @@ async function runCommand(command, a, gkey, ctx) {
       // 只回「悬停成功」等于把最关键的产物扣下了 —— agent 还得再调一次 read，而这中间
       // 鼠标可能已经不在那儿了（下一条命令的 mouseMoved 会把 hover 状态带走），
       // 新按钮转瞬即逝。趁鼠标还停在原处把清单取回来，ref 也才对得上。
+      // 采样即令旧 ref 过期（同 read/query）：先 bump 再跑重编号快照。
+      const gen = bumpSnapshotGen(win);
       const snap = await jsInWinBounded(win, SNAPSHOT_JS(a.max_chars || 6000, a.max_elements || 120), 8000);
       if (!snap) {
         // 快照没取回来时，**先问清楚是不是被对话框冻住的**（rendererStuckResult 会看 pendingDialog）：
@@ -3729,6 +3810,7 @@ async function runCommand(command, a, gkey, ctx) {
           takeOverriddenDialog(win),
         );
       }
+      encodeSnapshotRefs(gen, snap); // elements[].ref → "g<gen>:<n>"
       return withDialogState(win, { ...res, id: win.id, ...snap }, takeOverriddenDialog(win));
     }
     case "type": {
@@ -3736,13 +3818,15 @@ async function runCommand(command, a, gkey, ctx) {
       // 这里必须是**同一个对象**，各解析一次就可能错位。
       const win = ctx.targetWin || (await resolveWindow(gkey, a.window_id, { origin: ctx.origin })).win;
       if (!win) return { ok: false, error: `no such window: ${a.window_id}` };
+      // ref 代数校验（type 的 ref 可选：省略时往当前聚焦元素输入，refN=null 保持该行为）。
+      const refN = assertRefFresh(win, a.ref);
       await ensureDebuggerReady(win);
       if (isAgent) {
         win.lastAgentAt = nowMs();
-        await highlightRef(win, a.ref);
+        await highlightRef(win, refN);
       }
       const typed = await withDialogPolicy(win, a.on_dialog, () =>
-        typeInto(win, a.ref, a.text, a.clear !== false, !!a.submit),
+        typeInto(win, refN, a.text, a.clear !== false, !!a.submit),
       );
       // submit=true 会触发表单提交，同样可能弹 confirm（「确认提交？」）。
       await settleDialog(win);
