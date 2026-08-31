@@ -5020,10 +5020,11 @@ class RuntimeService:
         定稿落 result["agent_blocks"]。（Cursor 工具输出字段形态待执行端实测，无输出时仅入参块。）
         """
         exe, sub = cursor_cli.resolve_cursor_agent_cli()
-        if not exe or not sub:
+        # sub 现在恒为空（裸命令，无子命令），只判 exe。
+        if not exe:
             raise RuntimeErrorResponse(
                 503,
-                "Cursor Agent CLI is not available on this executor (`agent` not on PATH; install via official CLI)",
+                "Cursor Agent CLI is not available on this executor (`cursor-agent`/`agent` not on PATH; install via official CLI)",
             )
         prompt = str(payload.get("prompt") or "").strip()
         if not prompt:

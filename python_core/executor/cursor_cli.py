@@ -1,7 +1,9 @@
 """Cursor Agent CLI detection and stream-json parsing.
 
-官方安装（如 Windows: ``irm 'https://cursor.com/install?win32=true' | iex``）后，PATH 上为 ``agent``，
-调用形态为 ``agent chat ...``。不再探测 ``cursor`` 可执行文件。
+官方安装同时在 PATH 上提供 ``cursor-agent``（规范名）与 ``agent``（通用别名，指向同一二进制）。
+Headless 调用是**裸命令 + 顶层选项**：``cursor-agent -p --output-format stream-json ... <prompt>``，
+**没有子命令**（``chat`` 从来不是它的子命令 —— 之前误加的 ``chat`` 会被当成 prompt 位置参数吞掉）。
+不再探测 ``cursor`` 可执行文件。
 """
 
 from __future__ import annotations
@@ -22,13 +24,19 @@ _cursor_available_cache: Optional[Tuple[bool, float]] = None
 
 def resolve_cursor_agent_cli() -> Tuple[Optional[str], List[str]]:
     """
-    本机 Cursor Agent CLI：PATH 上的 ``agent``，参数前缀为 ``["chat"]``（即 ``agent chat ...``）。
+    本机 Cursor Agent CLI 可执行文件 + 子命令前缀。
 
-    无 ``agent`` 时返回 ``(None, [])``。
+    优先探测 ``cursor-agent``（规范名），回退 ``agent``（通用别名，指向同一二进制）——
+    ``agent`` 名字太泛、可能撞上机器上无关的同名程序，故规范名优先。
+    子命令前缀恒为空 ``[]``：headless 是裸命令 + 顶层选项
+    ``cursor-agent -p --output-format stream-json ... <prompt>``，**没有子命令**
+    （``chat`` 不是子命令，之前误加会被当 prompt 位置参数吞掉）。
+
+    都不在 PATH 时返回 ``(None, [])``。
     """
-    agent = shutil.which("agent")
-    if agent:
-        return agent, ["chat"]
+    exe = shutil.which("cursor-agent") or shutil.which("agent")
+    if exe:
+        return exe, []
     return None, []
 
 
@@ -39,7 +47,7 @@ def invalidate_cursor_cli_availability_cache() -> None:
 
 
 def cursor_cli_available(force_refresh: bool = False) -> bool:
-    """True if ``agent`` 在 PATH 上且 ``agent chat --help`` 成功。"""
+    """True if ``cursor-agent``/``agent`` 在 PATH 上且 ``--help`` 成功。"""
     global _cursor_available_cache
     now = time.monotonic()
     if not force_refresh and _cursor_available_cache is not None:
@@ -57,7 +65,7 @@ def cursor_cli_available(force_refresh: bool = False) -> bool:
             "text": True,
         }
         kw.update(windows_subprocess_kwargs())
-        r = subprocess.run([exe, "chat", "--help"], **kw)
+        r = subprocess.run([exe, "--help"], **kw)
         ok = r.returncode == 0
         _cursor_available_cache = (ok, now)
         return ok
@@ -67,7 +75,7 @@ def cursor_cli_available(force_refresh: bool = False) -> bool:
 
 
 def cursor_cli_path() -> Optional[str]:
-    """PATH 上的 ``agent`` 可执行文件路径；无则 None。"""
+    """PATH 上的 ``cursor-agent``/``agent`` 可执行文件路径；无则 None。"""
     exe, _ = resolve_cursor_agent_cli()
     return exe
 
