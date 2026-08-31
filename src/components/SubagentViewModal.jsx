@@ -69,7 +69,9 @@ export default function SubagentViewModal({
   // flops 轮次拉取：beforeRoundIndex=null → 最近一轮（初始/刷新）；否则取该下标之前一轮（加载更早）。
   const fetchFlopsRound = useCallback(
     async (beforeRoundIndex) => {
-      const payload = { conversation_id: targetSessionId, limit_rounds: 1 };
+      // 子 agent 弹窗要看完整工作过程：一个 subagent 常有多轮 trigger 提问（父反复喂消息），
+      // 每轮都带工具调用；默认只取 1 轮会把绝大多数工具步骤切掉。取满 50 轮（后端上限）≈ 全部工作。
+      const payload = { conversation_id: targetSessionId, limit_rounds: 50 };
       if (beforeRoundIndex != null) payload.before_round_index = beforeRoundIndex;
       const json = await coreApi.getSubagentView(payload);
       if (!json || !json.success) {

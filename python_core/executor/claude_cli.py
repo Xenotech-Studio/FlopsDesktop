@@ -647,10 +647,13 @@ def claude_select_agent_blocks(
             "blocks": [dict(blocks[i], index=i) for i in idxs],
         }
     if mode == "full":
-        cap = 400
-        sel = blocks[:cap]
+        # 查看已跑完的 claude 子对话要看完整工作过程；400 上限会把长会话的后段工具步骤 + 结论静默切掉。
+        # 提到 1500（覆盖绝大多数会话）；真超限时保留**尾部**（结论/最近工具步骤更重要），并置 truncated。
+        cap = 1500
+        sel = blocks[-cap:] if total > cap else blocks
+        base = max(0, total - len(sel))
         return {"mode": "full", "total_blocks": total, "returned": len(sel), "truncated": total > cap,
-                "blocks": [dict(b, index=i) for i, b in enumerate(sel)]}
+                "blocks": [dict(b, index=base + i) for i, b in enumerate(sel)]}
     # range（默认）
     if tail and int(tail) > 0:
         start = max(0, total - int(tail))
