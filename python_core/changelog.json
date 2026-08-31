@@ -1,5 +1,15 @@
 [
   {
+    "version": "0.2.28",
+    "date": "2026-09-01",
+    "changes": [
+      "修复 Cursor 子 agent 调错 IDE 版 CLI 导致命令静默失败，改用官方独立 cursor-agent",
+      "Cursor 子 agent 授予最高执行权限（--force），headless 下 shell 命令不再被审批拦截",
+      "子 agent「查看对话」支持 claude/cursor 型（Core 按需代理读取执行端对话记录）",
+      "后台任务/子 agent 完成通知即时写入对话，不再攒到下次操作才显示"
+    ]
+  },
+  {
     "version": "0.2.26",
     "date": "2026-08-23",
     "changes": [
