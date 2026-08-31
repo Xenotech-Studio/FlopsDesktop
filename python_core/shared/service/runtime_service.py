@@ -6424,11 +6424,9 @@ class RuntimeService:
             "tab.new",
             "tab.close",
             "navigate",
-            # 页面内「⋮」菜单的开关。**本机也走中继**（见 CobrowserPane 里 sendCmdTo 的注释：
-            # 同机/跨机通路已统一），所以少了这一条就是"本机点 ⋮ 永远降级到外壳下拉"——
-            # 页面内菜单一次都不会被调用，而且现象与"功能没写"一模一样，极难排查。
-            # **新增 browser 命令时务必回来加白名单。**
-            "menu.toggle",
+            # 注：本机 ⋮ 菜单已迁到独立的 chrome view（本地视图管线、直连 IPC，不走中继），
+            # 故此处不再有 menu.toggle。chrome view 是本机独有 UI，跨机保持外壳下拉降级。
+            # **新增 browser 中继命令时务必回来加白名单。**
             # 视图是否跟随 agent（per-对话）。远端 UI 上那个开关点一下走这条。
             "control.setFollow",
             "control.get",

@@ -68,33 +68,24 @@ function applyZoom(win) {
   } catch (_e) {}
 }
 
-/** 改全局缩放：归一 → 落盘 → 回灌缓存 → 应用到所有活窗口（含离屏/被动窗口）。 */
-/** 显示比例档位。**与 src/components/CobrowserPane.jsx 的 ZOOM_LADDER 保持一致** ——
- *  页面内菜单的 −/+ 在主进程这边算档位（页面只发方向），外壳那份下拉仍在渲染层算，
- *  两边踩同一串数才不会出现「同一个 + 号，两条路走出不同结果」。改一处要改两处。 */
-const ZOOM_LADDER = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25];
-const ZOOM_DEFAULT_VALUE = 1.0;
-
-function nearestZoomLadderIndex(z) {
-  let best = 0;
-  let bestD = Infinity;
-  for (let i = 0; i < ZOOM_LADDER.length; i += 1) {
-    const d = Math.abs(ZOOM_LADDER[i] - z);
-    if (d < bestD) {
-      bestD = d;
-      best = i;
-    }
-  }
-  return best;
-}
-
+/** 改全局缩放：归一 → 落盘 → 回灌缓存 → 应用到所有活窗口（含离屏/被动窗口）。
+ *
+ *  缩放档位（ZOOM_LADDER）与步进现在只在渲染层算：⋮ 菜单发的是**绝对目标值**（view.setZoom），
+ *  主进程不再从「方向」推档位，故这里不留 ladder。 */
 function setCobrowserZoomAll(value) {
   cobrowserZoom = settings.normalizeCobrowserZoom(value);
   try {
     settings.writeWindowCloseSetting({ cobrowserZoom });
   } catch (_e) {}
   for (const [, win] of windows) applyZoom(win);
-  broadcastChromeZoom(); // chrome 菜单开着时同步读数（外部变更）
+  broadcastChromeZoom(); // chrome view（⋮ 菜单）开着时同步读数（外部变更）
+  // 外壳那份 zoom state 也要跟着走（跨机下拉的读数 / 步进起点）：任何来源改了缩放都广播给主窗口。
+  try {
+    const mw = getMainWindow();
+    if (mw && mw.webContents && !mw.webContents.isDestroyed()) {
+      mw.webContents.send("browser:zoom", { zoom: cobrowserZoom });
+    }
+  } catch (_e) {}
   return cobrowserZoom;
 }
 
@@ -1465,10 +1456,8 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
         // 默认 color-scheme 兜底：未声明 color-scheme 的网页，其默认滚动条/表单控件跟随外壳亮暗
         //（prefers-color-scheme 已由 nativeTheme.themeSource 跟随外壳）。不覆盖页面自己的声明。见 COLOR_SCHEME_DEFAULT_JS。
         await cdpBounded(win, "Page.addScriptToEvaluateOnNewDocument", { source: COLOR_SCHEME_DEFAULT_JS }, 2000);
-        // 页面内「⋮」菜单（缩放实时可见的唯一办法，见 COBROWSER_MENU_JS 头部）。注入的只是
-        // 一个存根，建 DOM 推迟到第一次 toggle。注入不上的文档（PDF/错误页）由 menu.toggle
-        // 回 supported:false，渲染层自动回退外壳下拉。
-        await cdpBounded(win, "Page.addScriptToEvaluateOnNewDocument", { source: COBROWSER_MENU_JS(win._dialogNonce) }, 2000);
+        // 注：⋮ 缩放菜单 / 设置弹窗已迁到独立的 chrome view（见 chromeView / CobrowserChromeRoot），
+        // 不再往页面里注入任何菜单脚本（页面零感知、PDF/错误页同样可用）。
       }
     } catch (_e) {
       // 注入失败不阻断建窗：CDP 兜底层仍能读到对话框消息（只是原生 sheet 会残留）
@@ -1810,123 +1799,6 @@ function normalizeUrl(input) {
  *   - DOMContentLoaded 时先查 getComputedStyle(:root).colorScheme，非 'normal' 说明页面已声明 → 直接放手；
  *   - 用 meta 而非注入 CSS：页面自己的 CSS `color-scheme` 永远压过 meta，即便外链样式表晚于我们的检查
  *     才生效、站点声明依旧胜出，我们只填「页面啥都没声明」这一种情况。 */
-/** 地址栏「⋮」菜单的**页面内**实现（缩放 + 设置入口）。
- *
- *  **为什么画在页面里而不是外壳 DOM**：原生 WebContentsView 永远合成在 DOM 之上，外壳画的
- *  浮层必须先把原生视图挪开、拿一张定格图顶住背景（见 lib/browserOcclusionRegistry.js）。
- *  于是「调缩放」这件事最需要的实时反馈恰恰没有了——菜单开着时用户看到的是一张**静止的**
- *  截图，−/+ 按半天毫无动静。画进页面里，缩放一改页面就地重排，菜单还开着，所见即所得。
- *
- *  代价与边界（改这段前务必读）：
- *   1. **菜单活在用户的页面里**。closed shadow root 挡得住随手 querySelector，但宿主元素仍在
- *      DOM 上，站点 JS 能删它、盖它，也能伪造它发出的那条 fetch（nonce 就在本脚本里，页面
- *      拿得到）。因此**这条通道上只准挂低价值动作**：改缩放、打开设置面板。缩放被伪造的最坏
- *      后果是页面被缩放一下，用户看得见也能改回来。**绝不要**往这里加「改安全上下文白名单」
- *      「关标签页」「导航到某处」这类——那等于给任意网页开一个提权入口。
- *   2. 菜单被 view 的 bounds 物理裁剪，出不了视口。所以尺寸必须小、贴右上角内沿。
- *   3. 有些文档注入不上（PDF 内置查看器、错误页、about:blank）。那时 window.__cobrowserMenu
- *      不存在，menu.toggle 回 supported:false，渲染层据此**回退到外壳下拉**。
- *
- *  **懒加载**：注入的只是一个存根，真正建 DOM 推迟到第一次 toggle。绝大多数页面用户从不开
- *  这个菜单，那就一分钱不花（每个文档都要跑的脚本，越轻越好）。 */
-const COBROWSER_MENU_JS = (nonce) => `(function () {
-  if (window.__cobrowserMenuInstalled) return;   // 幂等：导航重放 / 重复注入都安全
-  window.__cobrowserMenuInstalled = true;
-  var NONCE = ${JSON.stringify(String(nonce || ""))};
-  var host = null, root = null, open = false, zoom = 1;
-
-  function send(action, delta) {
-    // **异步 fetch**，不是弹窗那条同步 XHR：菜单不该冻住页面主线程（那条之所以同步，是要
-    // 复刻原生 modal 的阻塞语义）。scheme 注册时带了 supportFetchAPI + corsEnabled + bypassCSP，
-    // 所以严格 CSP 的站点上也通。
-    try {
-      var u = 'flops-dlg://menu/?n=' + encodeURIComponent(NONCE) + '&a=' + encodeURIComponent(action);
-      if (delta != null) u += '&d=' + encodeURIComponent(String(delta));
-      return fetch(u).then(function (r) { return r.json(); }).catch(function () { return null; });
-    } catch (e) { return Promise.resolve(null); }
-  }
-
-  function build() {
-    host = document.createElement('div');
-    host.style.cssText = 'all:initial;position:fixed;top:0;right:0;z-index:2147483647;';
-    root = host.attachShadow({ mode: 'closed' });
-    root.innerHTML = [
-      '<style>',
-      ':host{all:initial}',
-      '.wrap{position:fixed;top:8px;right:8px;display:none;padding:6px;',
-      '  border-radius:12px;background:#fff;color:#262626;',
-      '  border:1px solid rgba(0,0,0,.08);box-shadow:0 8px 28px rgba(0,0,0,.18);',
-      '  font:13px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;',
-      '  -webkit-user-select:none;user-select:none}',
-      '.wrap.on{display:block}',
-      '.row{display:flex;align-items:center;gap:8px;padding:2px 4px}',
-      '.lbl{color:#737373;font-size:12px;margin-right:2px}',
-      '.ctrl{display:flex;align-items:center;gap:2px;background:#f3f4f6;border-radius:999px;padding:2px}',
-      '.btn{width:28px;height:28px;border:0;border-radius:999px;background:transparent;',
-      '  color:#262626;font-size:15px;line-height:0;cursor:pointer}',
-      '.btn:hover{background:rgba(0,0,0,.08)}',
-      '.val{min-width:52px;height:28px;border:0;border-radius:999px;background:transparent;',
-      '  color:#262626;font-size:12px;cursor:pointer}',
-      '.val:hover{background:rgba(0,0,0,.08)}',
-      '.sep{height:1px;margin:4px 6px;background:rgba(0,0,0,.08)}',
-      '.item{display:block;width:100%;height:28px;padding:0 10px;border:0;border-radius:8px;',
-      '  background:transparent;color:#262626;font-size:12px;text-align:left;cursor:pointer}',
-      '.item:hover{background:rgba(0,0,0,.06)}',
-      '@media (prefers-color-scheme: dark){',
-      '  .wrap{background:#1e1e1e;color:#ededed;border-color:rgba(255,255,255,.12)}',
-      '  .ctrl{background:#2a2a2a}.btn,.val,.item{color:#ededed}',
-      '  .btn:hover,.val:hover,.item:hover{background:rgba(255,255,255,.10)}',
-      '  .sep{background:rgba(255,255,255,.12)}}',
-      '</style>',
-      '<div class="wrap">',
-      '  <div class="row"><span class="lbl">显示比例</span>',
-      '    <span class="ctrl">',
-      '      <button class="btn" data-a="out" title="缩小">−</button>',
-      '      <button class="val" data-a="reset" title="点击重置为 100%">100%</button>',
-      '      <button class="btn" data-a="in" title="放大">+</button>',
-      '    </span></div>',
-      '  <div class="sep"></div>',
-      '  <button class="item" data-a="settings">设置…</button>',
-      '</div>',
-    ].join('');
-    root.addEventListener('click', function (e) {
-      var t = e.target && e.target.closest ? e.target.closest('[data-a]') : null;
-      if (!t) return;
-      e.preventDefault(); e.stopPropagation();
-      var a = t.getAttribute('data-a');
-      if (a === 'settings') { hide(); send('settings'); return; }
-      var delta = a === 'in' ? 1 : a === 'out' ? -1 : 0;
-      send('zoom', delta).then(function (r) { if (r && r.zoom) setZoom(r.zoom); });
-    }, true);
-    (document.body || document.documentElement).appendChild(host);
-    // 点菜单外任意处收起。capture 阶段，且只认不在 host 内的点击（composedPath 能穿 shadow）。
-    document.addEventListener('mousedown', function (e) {
-      if (!open) return;
-      if (e.composedPath && e.composedPath().indexOf(host) >= 0) return;
-      hide();
-    }, true);
-  }
-
-  function setZoom(z) {
-    zoom = Number(z) || 1;
-    try { root.querySelector('.val').textContent = Math.round(zoom * 100) + '%'; } catch (e) {}
-  }
-  function show(z) {
-    if (!host) build();
-    if (z != null) setZoom(z);
-    open = true;
-    try { root.querySelector('.wrap').classList.add('on'); } catch (e) {}
-  }
-  function hide() {
-    open = false;
-    try { root && root.querySelector('.wrap').classList.remove('on'); } catch (e) {}
-  }
-
-  window.__cobrowserMenu = {
-    toggle: function (z) { if (open) { hide(); } else { show(z); } return true; },
-    hide: hide,
-  };
-})();`;
 
 const COLOR_SCHEME_DEFAULT_JS = `(function () {
   if (window.__flopsColorSchemeInstalled) return;   // 幂等：导航重放 / 重复注入都安全
@@ -2523,48 +2395,8 @@ async function onDialogRequest(req) {
   // 认不出来源（nonce 不匹配 / 窗口已销毁）→ 按取消放行，别把页面吊死。
   if (!win) return dialogJson({ result: false, reason: "unknown-window" });
 
-  // ── 页面内「⋮」菜单回调（flops-dlg://menu/?a=...）──────────────────────────
-  //
-  // **安全边界（勿越）**：这条通道的调用方是**用户正在浏览的那个页面**，nonce 就写在注入脚本
-  // 里，站点 JS 拿得到、也就伪造得了。所以这里只准放**低价值、用户可见、可撤销**的动作：
-  //   · zoom     —— 改缩放。最坏后果是页面被缩放一下，用户看得见也能改回来。
-  //   · settings —— 打开外壳的设置面板。用户会看到它弹出来，不是静默动作。
-  // **绝不要**在这里加改安全上下文白名单、关标签页、导航、读写文件之类——那等于给任意网页
-  // 开一个提权入口。要加新动作前先问一句：「恶意页面拿它能做什么？」
-  if (u.host === "menu") {
-    const action = String(q.get("a") || "");
-    if (action === "zoom") {
-      const d = Number(q.get("d")) || 0;
-      let next = cobrowserZoom;
-      if (d === 0) {
-        next = ZOOM_DEFAULT_VALUE; // 点读数 = 重置 100%
-      } else {
-        const idx = nearestZoomLadderIndex(cobrowserZoom);
-        next = ZOOM_LADDER[Math.max(0, Math.min(ZOOM_LADDER.length - 1, idx + (d > 0 ? 1 : -1)))];
-      }
-      const applied = setCobrowserZoomAll(next);
-      // 广播给渲染层：外壳那份 zoom state 要跟着走，否则回退用的 DOM 下拉会显示旧值。
-      try {
-        const mw = getMainWindow();
-        if (mw && mw.webContents && !mw.webContents.isDestroyed()) {
-          mw.webContents.send("browser:zoom", { zoom: applied });
-        }
-      } catch (_e) {}
-      return dialogJson({ ok: true, zoom: applied });
-    }
-    if (action === "settings") {
-      try {
-        const mw = getMainWindow();
-        if (mw && mw.webContents && !mw.webContents.isDestroyed()) {
-          mw.webContents.send("browser:open-settings", {
-            groupKey: presentingConvKeyForWindow(win.id) || groupKeyOf(win.ownerConversationId),
-          });
-        }
-      } catch (_e) {}
-      return dialogJson({ ok: true });
-    }
-    return dialogJson({ ok: false, reason: "unknown-menu-action" });
-  }
+  // 注：flops-dlg://menu 页面内菜单回调已随 chrome view 迁移删除。本协议现在只服务
+  // flops-dlg://ask（页面 alert/confirm/prompt 的同步阻塞通道，见 DIALOG_OVERRIDE_JS）。
 
   const type = String(q.get("t") || "confirm");
   const policy = String(q.get("p") || "ask");
@@ -3527,25 +3359,6 @@ async function runCommand(command, a, gkey, ctx) {
       }
       return { ok: true, zoom, still };
     }
-    // 页面内「⋮」菜单的开关。**返回 supported=false 就是让渲染层回退外壳下拉的信号**：
-    // PDF 内置查看器、错误页、about:blank 这些文档注入不上（没有 window.__cobrowserMenu），
-    // 渲染器卡死时 eval 也拿不回东西 —— 两种情况都不能让「点了 ⋮ 没反应」。
-    // 有界 eval：渲染器卡住时 1.5s 就放弃并降级，不能让点一下菜单也卡满 30s。
-    case "menu.toggle": {
-      const win = activeWindowOf(gkey);
-      if (!win) return { ok: true, supported: false, reason: "no-active-window" };
-      let r;
-      try {
-        r = await jsInWinBounded(
-          win,
-          `(() => { try { return !!(window.__cobrowserMenu && window.__cobrowserMenu.toggle(${JSON.stringify(cobrowserZoom)})); } catch (e) { return false; } })()`,
-          1500,
-        );
-      } catch (_e) {
-        r = false;
-      }
-      return { ok: true, supported: !!r, zoom: cobrowserZoom };
-    }
     case "view.getZoom": {
       return { ok: true, zoom: cobrowserZoom };
     }
@@ -4257,7 +4070,7 @@ async function execCommand(command, args, ctx) {
     command === "view.setVisible" ||
     command === "view.setZoom" ||
     command === "view.getZoom" ||
-    command === "menu.toggle" ||
+    command === "chrome.toggle" ||
     command === "view.viewportStill" ||
     command === "control.setFollow" ||
     command === "control.get" ||

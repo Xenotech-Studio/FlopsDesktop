@@ -646,12 +646,9 @@ export default function CobrowserPane({
   useEffect(() => setMoreMenu(null), [conversationId]);
   useEffect(() => setChromeMenuOpen(false), [conversationId]);
 
-  /** 点「⋮」：**先试页面内菜单，不支持才回退外壳下拉**。
-   *
-   *  回退不是可选项 —— PDF 内置查看器、错误页、about:blank 这些文档注入不上，
-   *  渲染器卡死时 eval 也拿不回东西。没有这条，用户在那些页面上点 ⋮ 会毫无反应。
-   *  跨机（isCross）直接走外壳：页面内菜单虽然会画进中继帧里，但要在 5fps 的 JPEG 上
-   *  点一个 −/+ 小按钮，手感很差。 */
+  /** 外壳 DOM 下拉，仅**跨机降级**用（isCross）：chrome view 只在本机画、远端看不到，
+   *  而在 5fps 的中继帧上点 −/+ 小按钮手感很差，所以跨机直接用外壳这份下拉。
+   *  本机走独立 chrome view（见 onMoreClick / CobrowserChromeRoot）。 */
   const openShellMoreMenu = useCallback(() => {
     setMoreMenu((prev) => (prev ? null : { opened: Date.now(), placement: null }));
   }, []);
@@ -1183,8 +1180,8 @@ export default function CobrowserPane({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [targetDeviceId, browser, conversationId, isCross]);
 
-  // 订阅 agent 操作事件（协同可视化）：更新「Agent 正在操作」徽标 + 追加操作日志。
-  // 页面内菜单改了缩放 → 同步外壳这份 state。缩放是全局设置（跨对话共享），故**不按 groupKey 过滤**。
+  // 缩放改变广播 → 同步外壳这份 state（跨机下拉的读数 / 步进起点）。缩放是全局设置
+  // （跨对话共享），故**不按 groupKey 过滤**；任何来源（chrome view ⋮ / view.setZoom）都收。
   useEffect(() => {
     if (!browser || typeof browser.onZoom !== "function") return undefined;
     return browser.onZoom((d) => {

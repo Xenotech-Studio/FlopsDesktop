@@ -114,8 +114,8 @@ contextBridge.exposeInMainWorld("flopsCore", {
       ipcRenderer.on("browser:selection-quote", listener);
       return () => ipcRenderer.removeListener("browser:selection-quote", listener);
     },
-    /** 页面内「⋮」菜单改了缩放：{ zoom }。外壳那份 zoom state 要跟着走，
-     *  否则回退用的 DOM 下拉会显示旧值。 */
+    /** 缩放改变广播：{ zoom }。任何来源（chrome view ⋮ 菜单 / view.setZoom）改了缩放，
+     *  外壳那份 zoom state 要跟着走（跨机下拉的读数 / 步进起点）。 */
     onZoom: (cb) => {
       const listener = (_e, data) => {
         try {
@@ -124,16 +124,6 @@ contextBridge.exposeInMainWorld("flopsCore", {
       };
       ipcRenderer.on("browser:zoom", listener);
       return () => ipcRenderer.removeListener("browser:zoom", listener);
-    },
-    /** 页面内「⋮」菜单点了「设置…」：{ groupKey }。由对应的 CobrowserPane 打开设置弹窗。 */
-    onOpenSettings: (cb) => {
-      const listener = (_e, data) => {
-        try {
-          cb(data);
-        } catch (_err) {}
-      };
-      ipcRenderer.on("browser:open-settings", listener);
-      return () => ipcRenderer.removeListener("browser:open-settings", listener);
     },
     /** agent 操作事件（协同可视化）：{ groupKey, command, label, ref, tabId, phase }。 */
     onActivity: (cb) => {
