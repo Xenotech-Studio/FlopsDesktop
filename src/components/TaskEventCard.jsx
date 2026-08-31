@@ -110,8 +110,8 @@ export default function TaskEventCard({
   /** 资源节点微信监听：来了新消息触发唤醒。不是"任务完成"，直接把消息内容显示出来。 */
   const isWechat = kind === 'wechat_message';
   const wxSession = String(ev.session_name || '').trim();
-  // sender 原始串混了 [N] 序号前缀 + [You were mentioned] 标记 → 清洗成纯名字 + 被@标记。
-  const { name: wxSender, mentioned: wxMentioned } = parseWechatSender(ev.sender);
+  // sender 原始串混了 [N] 序号前缀 + [You were mentioned] 标记 → 清洗成纯名字（被@徽章已下线，仅取名字）。
+  const { name: wxSender } = parseWechatSender(ev.sender);
   const wxText = String(ev.text || '').trim();
   const wxPreview = String(ev.preview || '').trim();
   const wxBodyState = String(ev.body_state || '').trim();
@@ -305,9 +305,6 @@ export default function TaskEventCard({
         <span className="task-event-dot" aria-hidden="true" />
       )}
       <span className="task-event-title">{title}</span>
-      {isWechat && wxMentioned ? (
-        <span className="task-event-wxmention" title="这条消息 @ 了你">@我</span>
-      ) : null}
       <span className="task-event-desc">{desc}</span>
       <span className="task-event-status">{summary}</span>
       {hasHeadButtons ? null : headCaret}
