@@ -235,7 +235,14 @@ def _compact_tool_line(tool_name: str, d: Dict[str, Any]) -> Optional[str]:
         if u and dest:
             return f"下载到本地 · {_trunc_cli(dest, 40)} ← {_trunc_cli(u, 56)}"
         return f"下载到本地 · {_trunc_cli(u or dest, 100)}" if (u or dest) else None
-    if n in ("read_page_subagent", "read_pages"):
+    if n in ("fetch_url_rendered", "read_page_subagent", "read_page_raw", "read_pages"):
+        # items:[{url}] 是工具的正式形态；urls / url 是 tool-test 与旧调用的简写形态
+        items = d.get("items")
+        if isinstance(items, list) and items:
+            first = items[0]
+            u0 = str((first.get("url") if isinstance(first, dict) else "") or "").strip()
+            if u0:
+                return f"阅读 {_trunc_cli(u0, 80)}"
         urls = d.get("urls")
         if isinstance(urls, list) and urls:
             u = str(urls[0] or "").strip()
@@ -243,6 +250,13 @@ def _compact_tool_line(tool_name: str, d: Dict[str, Any]) -> Optional[str]:
                 return f"阅读 {_trunc_cli(u, 80)}"
         u2 = str(d.get("url") or "").strip()
         return f"阅读 {_trunc_cli(u2, 80)}" if u2 else None
+    if n == "fetch_url":
+        u = str(d.get("url") or "").strip()
+        if not u:
+            urls = d.get("urls")
+            if isinstance(urls, list) and urls:
+                u = str(urls[0] or "").strip()
+        return f"取回 {_trunc_cli(u, 80)}" if u else None
     if n == "search_engine":
         q = d.get("queries")
         if isinstance(q, list) and q:
