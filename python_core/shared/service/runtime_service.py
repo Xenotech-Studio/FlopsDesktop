@@ -3749,17 +3749,34 @@ class RuntimeService:
 
     def _maybe_resize_image_for_vision(
         self, src: Path
-    ) -> Tuple[Path, Dict[str, Any], Optional[Path]]:
+    ) -> Tuple[Path, Dict[str, Any], Optional[Path], Optional[str]]:
         """长边或字节超阈值时用 Pillow 缩到 2048 边、JPEG q=82,写工作区临时文件。
 
-        返回 (用于上传的路径, 元数据, 需要 caller 删除的临时文件路径 or None)。
-        Pillow 不可用或读图失败时直接返回原图路径,不阻断流程。
+        返回 (用于上传的路径, 元数据, 需要 caller 删除的临时文件路径 or None, 坏图错误信息 or None)。
+        · Pillow 不可用(ImportError)：返回原图路径 + error=None——不阻断,与历史行为一致；
+        · 图片能解码但缩放/存盘出别的岔子：返回原图路径 + error=None——宽松回退传原图；
+        · 图片**根本解不开**(UnidentifiedImageError / 截断 / 结构损坏)：返回 error=清晰可行动的报错,
+          由 caller 直接 ok=False 报出——不再把坏字节静默上传、拖到视觉模型那头才炸出晦涩报错。
         """
         meta: Dict[str, Any] = {"resized": False}
         try:
             from PIL import Image  # type: ignore
+            from PIL import UnidentifiedImageError  # type: ignore
         except ImportError:
-            return src, meta, None
+            return src, meta, None, None
+
+        # 前置校验:确认这确实是一张能被解码的图片。坏图(典型:PowerShell `>` 重定向把
+        # adb screencap -p 的二进制当文本写坏)在这里快速失败,避免坏字节被静默上传、
+        # 拖到视觉模型那头才炸出晦涩的「图片输入格式/解析错误」。.load() 触发真正解码,
+        # 截断/结构损坏才会暴露(Image.open 是惰性的,只读文件头)。
+        try:
+            with Image.open(src) as _probe:
+                _probe.load()
+        except (UnidentifiedImageError, SyntaxError, OSError) as exc:
+            return src, meta, None, self._diagnose_corrupt_image(src, exc)
+        except Exception:
+            # 超大图 DecompressionBomb 等非「坏图」异常:不判死,交给下面原有宽松路径处理。
+            pass
 
         try:
             with Image.open(src) as img:
@@ -3774,7 +3791,7 @@ class RuntimeService:
                 if not need_resize:
                     meta["width"] = orig_w
                     meta["height"] = orig_h
-                    return src, meta, None
+                    return src, meta, None, None
                 img2 = img.copy()
 
             img2.thumbnail(
@@ -3806,9 +3823,55 @@ class RuntimeService:
             meta["resized"] = True
             meta["width"] = img2.size[0]
             meta["height"] = img2.size[1]
-            return tmp_path, meta, tmp_path
+            return tmp_path, meta, tmp_path, None
         except Exception:
-            return src, meta, None
+            # 图片本身能解码(已过上面的前置校验),只是缩放/存盘阶段出岔子:宽松回退传原图。
+            return src, meta, None, None
+
+    def _diagnose_corrupt_image(self, src: Path, exc: Exception) -> str:
+        """给坏图拼一句清晰、可行动的报错:文件路径 + 实际字节头 hex + 识别出的损坏类型。
+
+        重点识别 Windows PowerShell `>` 重定向毁二进制这一常见坑(UTF-16 BOM + CRLF 翻译 +
+        控制台 DBCS 解码,三重不可逆损坏):字节头是 UTF-16 BOM 且解码后能看到图像格式特征
+        (PNG/JPEG/GIF chunk 名)→ 点名成因与正确姿势;否则退回通用「不是有效图像文件」。
+        """
+        head = b""
+        try:
+            with open(src, "rb") as f:
+                head = f.read(64)
+        except OSError:
+            pass
+        head_hex = head[:12].hex(" ") if head else "(读不到)"
+        base = (
+            f"'{src}' 不是有效的图像文件,无法解码({type(exc).__name__})。"
+            f"字节头: {head_hex}。"
+        )
+        # UTF-16 BOM(ff fe = LE / fe ff = BE):强烈提示文件被当文本处理过。
+        if head[:2] in (b"\xff\xfe", b"\xfe\xff"):
+            looks_like_image = False
+            try:
+                text = head.decode("utf-16", errors="ignore")
+                looks_like_image = any(
+                    sig in text for sig in ("PNG", "IHDR", "JFIF", "Exif", "GIF8")
+                )
+            except Exception:
+                looks_like_image = False
+            if looks_like_image:
+                return (
+                    base
+                    + " 字节头是 UTF-16 BOM(ff fe)且内部残留 PNG/JPEG 特征——这是一张真图被"
+                    "**当文本重新编码**毁掉了,典型成因是 Windows PowerShell 的 `>` 重定向"
+                    "(如 `adb screencap -p > x.png`)会给二进制加 UTF-16 编码+CRLF 换行翻译,"
+                    "破坏不可逆。正确姿势:在 cmd(非 PowerShell)下用 `adb exec-out screencap -p > x.png`,"
+                    "或 `adb shell screencap -p /sdcard/x.png && adb pull /sdcard/x.png`,"
+                    "或任何把输出按二进制写盘的方式。请重新生成这张图后再读。"
+                )
+            return (
+                base
+                + " 字节头是 UTF-16 BOM(ff fe),疑似二进制文件被当文本(UTF-16)重写过而损坏——"
+                "常见于 Windows PowerShell `>` 重定向二进制输出。请用按二进制写盘的方式重新生成。"
+            )
+        return base + " 请确认它是完好的图片,或重新生成后再读。"
 
     def _read_image_for_agent_vision(self, target_path: Path) -> Dict[str, Any]:
         """local_read_file 命中图片扩展时:Pillow 量尺寸+按需缩放→走 local_file_to_attachment_url 上传 COS。
@@ -3825,7 +3888,16 @@ class RuntimeService:
                 "path": str(target_path),
             }
 
-        upload_path, meta, tmp_to_clean = self._maybe_resize_image_for_vision(target_path)
+        upload_path, meta, tmp_to_clean, corrupt_err = self._maybe_resize_image_for_vision(
+            target_path
+        )
+        if corrupt_err:
+            return {
+                "ok": False,
+                "success": False,
+                "error": corrupt_err,
+                "path": str(target_path),
+            }
         try:
             upload_result = self.local_file_to_attachment_url(
                 {"path": str(upload_path), "folder": "agent-vision"},
