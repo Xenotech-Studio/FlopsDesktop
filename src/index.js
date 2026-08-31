@@ -12,6 +12,7 @@ import { compareVersions } from "./utils/version.js";
 import LoginForm from "./components/LoginForm.jsx";
 import FloatBallOverlay from "./components/FloatBallOverlay.jsx";
 import FloatBallQuickChatOverlay from "./components/FloatBallQuickChatOverlay.jsx";
+import CobrowserChromeRoot from "./components/CobrowserChromeRoot.jsx";
 import WelcomeDialog from "./components/WelcomeDialog.jsx";
 import EncryptionReloginOverlay from "./components/EncryptionReloginOverlay.jsx";
 import SettingsTab from "./components/SettingsTab.jsx";
@@ -3047,6 +3048,7 @@ const floatBallRoute = (() => {
     const raw = String(window.location.hash || "").replace(/^#/, "");
     if (raw === "float-ball" || raw === "/float-ball") return "ball";
     if (raw === "float-ball-quick" || raw === "/float-ball-quick") return "quick";
+    if (raw === "cobrowser-chrome" || raw === "/cobrowser-chrome") return "cobrowser-chrome";
     return null;
   } catch (_e) {
     return null;
@@ -3058,6 +3060,10 @@ if (floatBallRoute === "ball") {
   root.render(<FloatBallOverlay />);
 } else if (floatBallRoute === "quick") {
   root.render(<FloatBallQuickChatOverlay />);
+} else if (floatBallRoute === "cobrowser-chrome") {
+  // 内建浏览器「chrome view」：独立 WebContentsView，只挂浏览器自有 UI（⋮ 菜单 / 设置弹窗），
+  // 不加载整个 <App/>。见 components/CobrowserChromeRoot.jsx 与 main/browserView.js 的 chromeView。
+  root.render(<CobrowserChromeRoot />);
 } else {
   // Desktop 安全网：把残余的 `<a download>` 下载改走主进程（原生保存 + 关窗不中断）。
   installDownloadInterceptor();

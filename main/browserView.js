@@ -94,6 +94,7 @@ function setCobrowserZoomAll(value) {
     settings.writeWindowCloseSetting({ cobrowserZoom });
   } catch (_e) {}
   for (const [, win] of windows) applyZoom(win);
+  broadcastChromeZoom(); // chrome 菜单开着时同步读数（外部变更）
   return cobrowserZoom;
 }
 
@@ -739,9 +740,209 @@ function destroyCornerMasks() {
   cornerMasks.orderDirty = true;
 }
 
+// ── chrome view（浏览器自有 UI 的独立叠加视图）─────────────────────────────────
+/** 一个独立的 WebContentsView，专门承载浏览器**自己**的 UI（⋮ 缩放菜单、设置弹窗）。
+ *
+ *  它是网页 view 的**兄弟**（同为 contentView 的子 view），不是网页 view 的子级，于是：
+ *   - 能盖到网页 view 之外（菜单可上移、部分探出视口顶）——页面内注入版被 view bounds 物理
+ *     裁剪，出不了视口，这是它做不到的那一点；
+ *   - 网页 view 保持实时合成、**不冻结**（区别于外壳 DOM 浮层的「抓定格图 + 藏原生 view」）；
+ *   - 独立 zoomFactor 恒 1.0（从不 setZoomFactor，不跟网页缩放）；
+ *   - 页面**零感知**：不同进程、零注入，PDF / 错误页 / about:blank 同样可用。
+ *
+ *  骨架照抄 cornerMasks（见上）：**全局一个、懒建、复用、不销毁**（主窗口同一时刻至多一个视口
+ *  上屏，visibleGroupKey 单例，跟着「当前上屏矩形」走即可），透明背景 #00000000，
+ *  backgroundThrottling:false，重复 addChildView 提层 + orderDirty 标记。
+ *
+ *  **透明 view 仍吃点击**（cornerMasks 注释已述）：bounds 覆盖多大就吃多大范围的点击，与透明无关。
+ *  所以 menu 模式的矩形必须**紧凑**（右上角一小块，探出视口顶的部分开着时会吃掉那一条的点击，
+ *  瞬态可接受）；settings 模式矩形 = 整块视口，吃掉页面点击正是 modal 该有的语义。
+ *
+ *  内容加载沿用浮球窗口的成例（floatBall.js）：dev 走 http://localhost:4000/#/<hash>，
+ *  prod 走 loadFile(dist/index.html,{hash})，preload 用主窗口那一份 bridge/preload.js —— 于是
+ *  chrome root 直接拿到 window.flopsCore（缩放/设置数据复用现有 API），无需另造桥。 */
+const CHROME_ROUTE_HASH = "cobrowser-chrome";
+const CHROME_MENU_W = 240;
+const CHROME_MENU_H = 132;
+const CHROME_MENU_MARGIN = 8; // 菜单距视口右缘
+const CHROME_MENU_UP = 40; // 菜单上移探出视口顶的量
+const chromeView = {
+  view: null,
+  /** 内容已 loadURL/loadFile 过（懒建时置位）。 */
+  loaded: false,
+  /** 渲染层已 did-finish-load、可安全 send present（否则先挂 pendingPresent 等 flush）。 */
+  ready: false,
+  visible: false,
+  mode: "menu", // "menu" | "settings"
+  /** 当前呈现给哪个对话视口（gkey）。 */
+  gkey: null,
+  pendingPresent: null,
+  /** 新建网页 view / 遮罩重排会把 chrome view 压下去，需要重新提到最顶。 */
+  orderDirty: true,
+};
+
+function chromeAppRoot() {
+  return deps.appRoot || path.join(__dirname, "..");
+}
+
+function ensureChromeView() {
+  if (chromeView.view) return chromeView.view;
+  const v = new WebContentsView({
+    webPreferences: {
+      preload: path.join(chromeAppRoot(), "bridge", "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+      // **不设 partition**：chrome UI 走默认 session（与主窗口一致），不进网页那个持久化分区。
+    },
+  });
+  try {
+    v.setBackgroundColor("#00000000");
+  } catch (_e) {}
+  chromeView.view = v;
+  chromeView.orderDirty = true;
+  v.webContents.on("did-finish-load", () => {
+    chromeView.ready = true;
+    const p = chromeView.pendingPresent;
+    chromeView.pendingPresent = null;
+    if (p) {
+      try {
+        v.webContents.send("cobrowserChrome:present", p);
+      } catch (_e) {}
+    }
+  });
+  try {
+    if (app && app.isPackaged) {
+      void v.webContents.loadFile(path.join(chromeAppRoot(), "dist", "index.html"), { hash: CHROME_ROUTE_HASH });
+    } else {
+      void v.webContents.loadURL(`http://localhost:4000/#/${CHROME_ROUTE_HASH}`);
+    }
+    chromeView.loaded = true;
+  } catch (_e) {}
+  return v;
+}
+
+/** 把「让 chrome UI 渲染什么」推给它。渲染层还没 ready 时先挂起，did-finish-load 再 flush。 */
+function sendChromePresent() {
+  const payload = { mode: chromeView.mode, zoom: cobrowserZoom, groupKey: chromeView.gkey || "" };
+  if (!chromeView.view) return;
+  if (chromeView.ready) {
+    try {
+      const wc = chromeView.view.webContents;
+      if (wc && !wc.isDestroyed()) wc.send("cobrowserChrome:present", payload);
+    } catch (_e) {}
+  } else {
+    chromeView.pendingPresent = payload;
+  }
+}
+
+/** 缩放变了、且 chrome 菜单开着 → 把新读数推给它（自发缩放已由命令返回值更新，这里覆盖外部变更）。 */
+function broadcastChromeZoom() {
+  if (!chromeView.view || !chromeView.visible || !chromeView.ready) return;
+  try {
+    const wc = chromeView.view.webContents;
+    if (wc && !wc.isDestroyed()) wc.send("cobrowserChrome:zoom", { zoom: cobrowserZoom });
+  } catch (_e) {}
+}
+
+/** 重复 addChildView = 提到最顶（Electron 文档明确语义），无需 removeChildView。 */
+function raiseChromeView() {
+  const mainWin = getMainWindow();
+  if (!mainWin || !chromeView.view) return;
+  try {
+    mainWin.contentView.addChildView(chromeView.view);
+    chromeView.orderDirty = false;
+  } catch (_e) {}
+}
+
+/** 菜单矩形：右上角、上移探出视口顶；settings 矩形 = 整块视口。 */
+function chromeBoundsFor(rect, mode) {
+  if (mode === "settings") {
+    return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+  }
+  const w = Math.min(CHROME_MENU_W, rect.width);
+  const h = Math.min(CHROME_MENU_H, rect.height + CHROME_MENU_UP);
+  let x = rect.x + rect.width - w - CHROME_MENU_MARGIN;
+  if (x < rect.x) x = rect.x;
+  let y = rect.y - CHROME_MENU_UP;
+  if (y < 0) y = 0; // 不能顶出主窗口内容区（y<0 会被裁）
+  return { x, y, width: w, height: h };
+}
+
+/** 把 chrome view 贴到当前上屏视口矩形上；无上屏视口 → 隐藏。由 applyBounds 统一调度。 */
+function applyChromeBounds(rect) {
+  if (!chromeView.view || !chromeView.visible) return;
+  if (!rect || !hasArea(rect)) {
+    hideChromeView("no-viewport");
+    return;
+  }
+  try {
+    chromeView.view.setBounds(chromeBoundsFor(rect, chromeView.mode));
+    chromeView.view.setVisible(true);
+  } catch (_e) {}
+  if (chromeView.orderDirty) raiseChromeView();
+}
+
+function showChromeView(gkey, mode) {
+  ensureChromeView();
+  if (gkey) chromeView.gkey = gkey;
+  chromeView.mode = mode === "settings" ? "settings" : "menu";
+  chromeView.visible = true;
+  chromeView.orderDirty = true;
+  applyBounds(); // 由 applyBounds 据当前上屏视口贴 bounds + 提层
+  sendChromePresent();
+}
+
+function hideChromeView(_reason) {
+  if (!chromeView.view || !chromeView.visible) return;
+  chromeView.visible = false;
+  try {
+    chromeView.view.setVisible(false);
+  } catch (_e) {}
+}
+
+/** ⋮ 开关：开着就收起，否则以 menu 模式打开。 */
+function toggleChromeView(gkey) {
+  if (chromeView.visible) {
+    hideChromeView("toggle");
+    return { ok: true, visible: false };
+  }
+  showChromeView(gkey, "menu");
+  return { ok: true, visible: true };
+}
+
+/** 渲染层请求切模式（菜单里点「设置…」→ settings：把 view 从菜单小矩形放大到整块视口）。 */
+function chromeSetMode(mode) {
+  if (!chromeView.view || !chromeView.visible) return;
+  chromeView.mode = mode === "settings" ? "settings" : "menu";
+  chromeView.orderDirty = true;
+  applyBounds();
+  sendChromePresent();
+}
+
+function destroyChromeView() {
+  const v = chromeView.view;
+  chromeView.view = null;
+  chromeView.loaded = false;
+  chromeView.ready = false;
+  chromeView.visible = false;
+  chromeView.orderDirty = true;
+  if (!v) return;
+  try {
+    const mainWin = getMainWindow();
+    if (mainWin) mainWin.contentView.removeChildView(v);
+  } catch (_e) {}
+  try {
+    v.webContents.close();
+  } catch (_e) {}
+}
+
 function applyBounds() {
   /** 本轮该把底部反圆角遮罩贴到哪个矩形上（至多一个上屏视口，见 cornerMasks 注释）。 */
   let maskTarget = null;
+  /** 当前上屏视口矩形（chrome view 跟着它走；单例，至多一个）。 */
+  let chromeRect = null;
   for (const [wid, win] of windows) {
     const conv = presentingConvForWindow(wid);
     const onscreen = !!conv && hasArea(conv.bounds);
@@ -771,9 +972,14 @@ function applyBounds() {
       // 遮罩跟着上屏的那个视口走。窗口下屏 / 视口被弹窗或浮层藏起来时 onscreen 为 false，
       // 遮罩也就跟着隐藏 —— 否则它会浮在 DOM 定格图和弹窗上面，露出两个突兀的小方块。
       if (onscreen && conv && conv.corners) maskTarget = { rect: real, corners: conv.corners };
+      if (onscreen) chromeRect = real;
     } catch (_e) {}
   }
+  // 遮罩重排（重复 addChildView 提顶）会压住 chrome view —— 记下来，好让 chrome 在其后再提一次。
+  const masksWereDirty = cornerMasks.orderDirty;
   applyCornerMasks(maskTarget);
+  if (masksWereDirty && chromeView.visible) chromeView.orderDirty = true;
+  applyChromeBounds(chromeRect);
 }
 
 // ── 广播 ─────────────────────────────────────────────────────────────────────
@@ -1221,6 +1427,14 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
       const menu = buildPageContextMenu(win, params);
       const mainWin = getMainWindow();
       if (menu && mainWin) menu.popup({ window: mainWin });
+    } catch (_e2) {}
+  });
+
+  // chrome view（⋮ 菜单 / 设置）开着时用户点回网页 → 页面获焦 → 收起 chrome view。
+  // 这是**零注入**的关闭主触发（见 chromeView 注释）：不依赖往页面里塞任何东西。
+  wc.on("focus", () => {
+    try {
+      if (chromeView.visible) hideChromeView("page-focus");
     } catch (_e2) {}
   });
 
@@ -3346,6 +3560,13 @@ async function runCommand(command, a, gkey, ctx) {
       return { ok: true, visible: conv.visible, owners: Array.from(conv.visibleOwners) };
     }
 
+    // chrome view 的 ⋮ 开关（本机独立叠加视图，承载缩放菜单 / 设置弹窗）。归**本地视图管线**
+    // （和 setBounds/setVisible/viewportStill 同列，直连 IPC，不走服务器中继）：chrome view 只在
+    // 本机画、跨机看不到，语义上没有「远端」可言。据 gkey 定位上屏视口，menu 模式 show/hide。
+    case "chrome.toggle": {
+      return toggleChromeView(gkey);
+    }
+
     /** 视口定格图：把「网页此刻的画面」交给面板当底图，好让原生视图先挪开。
      *
      *  归在**本地视图管线**这一类（和 setBounds / setVisible 同列），不走服务器中继：它的存在
@@ -4297,6 +4518,7 @@ function stopBridgeServer() {
 
 function destroyAll() {
   destroyCornerMasks();
+  destroyChromeView();
   for (const wid of Array.from(windows.keys())) destroyWindow(wid);
   convs.clear();
   stopBridgeServer();
@@ -4315,6 +4537,22 @@ function registerIpcHandlers(ipcMain) {
     } catch (e) {
       return { ok: false, error: String((e && e.message) || e) };
     }
+  });
+
+  // chrome view（浏览器自有 UI）→ 主进程。放在 browserView 自己这里（chromeView 状态就在本文件），
+  // 不必跨到 ipcHandlers.js 再导出内部控制函数。setMode：菜单→设置把 view 放大到整块视口；
+  // dismiss：菜单点外 / 设置点关 → 收起 view。
+  ipcMain.handle("cobrowserChrome:setMode", (_e, payload) => {
+    try {
+      chromeSetMode(payload && payload.mode);
+    } catch (_err) {}
+    return { ok: true };
+  });
+  ipcMain.handle("cobrowserChrome:dismiss", () => {
+    try {
+      hideChromeView("renderer-dismiss");
+    } catch (_err) {}
+    return { ok: true };
   });
 }
 

@@ -635,6 +635,9 @@ export default function CobrowserPane({
   const [moreMenu, setMoreMenu] = useState(null); // { placement: { top, right } } | null
   const moreMenuRef = useRef(null);
   const moreBtnRef = useRef(null);
+  /** 本机 ⋮ 菜单是否开着（画在独立的 chrome view 里，见 CobrowserChromeRoot）。仅用于外壳补发
+   *  dismiss（方案 b）：chrome view 盖住的点击进不了外壳，点外壳其它地方才要外壳这边关它。 */
+  const [chromeMenuOpen, setChromeMenuOpen] = useState(false);
   /** 内建浏览器设置弹窗（⋮ →「设置…」）。内容是本机级设置，与当前对话无关。 */
   const [settingsOpen, setSettingsOpen] = useState(false);
   useEscClaim(!!moreMenu);
@@ -647,6 +650,7 @@ export default function CobrowserPane({
   // 设置弹窗一直要认领：它是整屏遮罩、必然盖住视口，不认领就是"点了没反应"。
   useBrowserOcclusionClaim(!!moreMenu || settingsOpen);
   useEffect(() => setMoreMenu(null), [conversationId]);
+  useEffect(() => setChromeMenuOpen(false), [conversationId]);
 
   /** 点「⋮」：**先试页面内菜单，不支持才回退外壳下拉**。
    *
@@ -660,17 +664,32 @@ export default function CobrowserPane({
 
   const onMoreClick = useCallback(async () => {
     if (isCross) {
+      // 跨机：chrome view 只在本机画、远端看不到 → 保持外壳下拉降级路径。
       openShellMoreMenu();
       return;
     }
-    if (moreMenu) {
-      setMoreMenu(null);
-      return;
-    }
-    const r = cmdPayload(await sendCmd("menu.toggle", {}));
-    if (r && r.supported) return; // 页面内菜单已接管
-    openShellMoreMenu();
-  }, [isCross, moreMenu, sendCmd, openShellMoreMenu]);
+    // 本机：切独立 chrome view 的 ⋮ 菜单（不冻结页面、能戳出视口边界、页面零感知）。
+    // 归本地视图管线（直连 IPC，不走服务器中继）——见主进程 chrome.toggle 命令。
+    try {
+      await api?.browser?.command?.("chrome.toggle", {}, conversationId);
+    } catch (_e) {}
+    setChromeMenuOpen((v) => !v);
+  }, [isCross, api, conversationId, openShellMoreMenu]);
+
+  // 方案 b：chrome ⋮ 菜单开着时，点外壳其它地方（chrome view 盖不到的区域）→ 外壳补发 dismiss。
+  // 点网页由主进程的 page-focus 兜底关闭；点菜单本身进不了外壳（被 chrome view 吃掉）。
+  useEffect(() => {
+    if (isCross || !chromeMenuOpen) return undefined;
+    const onDown = (ev) => {
+      if (moreBtnRef.current?.contains(ev.target)) return; // 点 ⋮ 由 onMoreClick 自己 toggle
+      try {
+        window.cobrowserChrome?.dismiss?.();
+      } catch (_e) {}
+      setChromeMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [isCross, chromeMenuOpen]);
 
   // 初始比例：从主进程全局设置读一次（菜单显示当前档位）。
   useEffect(() => {

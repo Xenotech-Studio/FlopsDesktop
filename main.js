@@ -1177,7 +1177,7 @@ app.whenReady().then(async () => {
   cleanupOldPathInstancesBestEffort();
   // 内建浏览器反向通道：须在 spawn python_core 之前起好（await 确保 env 已写入），
   // 端口/token 才能随 env 继承给 Core。
-  browserView.configure({ getMainWindow, app });
+  browserView.configure({ getMainWindow, app, appRoot: __dirname });
   await browserView.startBridgeServer();
   const winCloseSetting = settings.readWindowCloseSetting();
   destroyWindowOnClose = winCloseSetting.destroyWindowOnClose;

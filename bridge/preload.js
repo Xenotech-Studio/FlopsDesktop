@@ -407,6 +407,34 @@ contextBridge.exposeInMainWorld("flopsCore", {
   },
 });
 
+// ── window.cobrowserChrome：内建浏览器「chrome view」自有 UI 的桥 ───────────────
+// 只给加载在 #/cobrowser-chrome 路由里的那个独立 WebContentsView 用（主窗口不消费）。
+// 主进程 → chrome：present（该渲染什么：menu/settings + zoom + groupKey）、zoom（读数变更）；
+// chrome → 主进程：setMode（菜单→设置，把 view 放大到整块视口）、dismiss（收起 view）。
+// 缩放/设置数据仍复用 window.flopsCore 现有 API，不在这里重复。
+contextBridge.exposeInMainWorld("cobrowserChrome", {
+  onPresent: (cb) => {
+    const listener = (_e, data) => {
+      try {
+        cb(data);
+      } catch (_err) {}
+    };
+    ipcRenderer.on("cobrowserChrome:present", listener);
+    return () => ipcRenderer.removeListener("cobrowserChrome:present", listener);
+  },
+  onZoom: (cb) => {
+    const listener = (_e, data) => {
+      try {
+        cb(data);
+      } catch (_err) {}
+    };
+    ipcRenderer.on("cobrowserChrome:zoom", listener);
+    return () => ipcRenderer.removeListener("cobrowserChrome:zoom", listener);
+  },
+  setMode: (mode) => ipcRenderer.invoke("cobrowserChrome:setMode", { mode }),
+  dismiss: () => ipcRenderer.invoke("cobrowserChrome:dismiss"),
+});
+
 // ── window.localSettings：本地偏好统一门面 ─────────────────────────────
 // 同步语义（对齐 localStorage）：启动时 sendSync 一次性水合整份偏好到内存镜像，
 // get() 同步读镜像，set()/remove() 同步改镜像 + debounce 批量异步落盘，
