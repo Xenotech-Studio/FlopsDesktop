@@ -766,7 +766,6 @@ const CHROME_ROUTE_HASH = "cobrowser-chrome";
 const CHROME_MENU_W = 240;
 const CHROME_MENU_H = 132;
 const CHROME_MENU_MARGIN = 8; // 菜单距视口右缘
-const CHROME_MENU_UP = 40; // 菜单上移探出视口顶的量
 const chromeView = {
   view: null,
   /** 内容已 loadURL/loadFile 过（懒建时置位）。 */
@@ -863,11 +862,12 @@ function chromeBoundsFor(rect, mode) {
     return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
   }
   const w = Math.min(CHROME_MENU_W, rect.width);
-  const h = Math.min(CHROME_MENU_H, rect.height + CHROME_MENU_UP);
+  const h = Math.min(CHROME_MENU_H, rect.height);
   let x = rect.x + rect.width - w - CHROME_MENU_MARGIN;
   if (x < rect.x) x = rect.x;
-  let y = rect.y - CHROME_MENU_UP;
-  if (y < 0) y = 0; // 不能顶出主窗口内容区（y<0 会被裁）
+  // 菜单顶边贴视口顶（≈ 地址栏里 ⋮ 按钮的下沿），从这里**向下**展开——像传统下拉菜单。
+  // 此前上移探出视口顶会盖住 ⋮ 按钮本身（用户实测反馈），改为不探出、右对齐视口右沿。
+  const y = rect.y;
   return { x, y, width: w, height: h };
 }
 
