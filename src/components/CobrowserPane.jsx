@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, Maximize2, Monitor, MonitorOff, AtSign, MoreVertical, Minus, LocateFixed, LocateOff } from "lucide-react";
+import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, Monitor, MonitorOff, AtSign, MoreVertical, Minus, LocateFixed, LocateOff } from "lucide-react";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import { cocoderListDevices } from "../cocoder-ui-core/lib/cocoderFs.js";
 import { truncateMentionTitle } from "../utils/chatRefs.js";
@@ -139,7 +139,6 @@ export default function CobrowserPane({
   layoutMode,
   onSelectLayoutMode,
   onClosePane,
-  onMaximize,
   hideModeSwitcher = false,
   activeLayoutModes = undefined,
   paneActive = true,
@@ -1096,7 +1095,7 @@ export default function CobrowserPane({
     if (!browser || !anchorRef.current) return;
     const r = anchorRef.current.getBoundingClientRect();
     // 离屏/收起时 rect 为 0：不发送 0 锚点（显隐由 setVisible 控制）。否则会把该组 bounds 清成 0，
-    // 在「最大化」共享同一组的场景下会把全屏视图也挤成 0 → 黑屏。
+    // 切回来时原生视图没有有效矩形可贴 → 黑屏。
     if (!(r.width > 0 && r.height > 0)) return;
     // radius=0：浏览器视图铺满、四角不裁（顶部因此天然是直角，正好衔接上方 header）。
     // corners：底部两角交给主进程叠的反圆角遮罩 view 去做 —— setBorderRadius 只吃一个数字，
@@ -1250,8 +1249,8 @@ export default function CobrowserPane({
     const yieldViewport = !!stillReason && viewportStill !== undefined;
     // **presence.onScreen 是这里的单一事实源**。以前只判 paneActive（＝「是不是当前对话」），
     // 而 ChatTab 是 display:none 隐藏、不卸载 —— 切到设置页时 paneActive 依然为真，原生视图
-    // 就那么浮在设置页上面。改判「锚点此刻真的画在屏幕上吗」，设置页/全屏浏览器 tab/项目
-    // 工作区/docs/面板收起 全部一次覆盖，将来新增的顶层界面也不用回来补判断。
+    // 就那么浮在设置页上面。改判「锚点此刻真的画在屏幕上吗」，设置页/项目工作区/docs/
+    // 面板收起 全部一次覆盖，将来新增的顶层界面也不用回来补判断。
     const wantVisible = !!paneActive && !isCross && presence.onScreen && !yieldViewport;
     browser.setVisible(wantVisible, conversationId, "pane");
     if (wantVisible) {
@@ -1311,22 +1310,6 @@ export default function CobrowserPane({
   useEffect(() => {
     if (paneActive) requestAnimationFrame(sendBounds);
   }, [reflowSignal, paneActive, sendBounds]);
-
-  // 从全屏浏览器「最大化」返回本会话组时，重新抢回可见与锚点（visibleGroupKey 是主进程单例）。
-  useEffect(() => {
-    if (!browser) return undefined;
-    const onReclaim = (e) => {
-      const gk = String((e && e.detail && e.detail.groupKey) || "");
-      if (gk !== myGroupKey || !paneActive) return;
-      browser.setVisible(true, conversationId, "pane");
-      requestAnimationFrame(() => {
-        sendBounds();
-        refreshState();
-      });
-    };
-    window.addEventListener("flops:cobrowser-reclaim", onReclaim);
-    return () => window.removeEventListener("flops:cobrowser-reclaim", onReclaim);
-  }, [browser, myGroupKey, conversationId, paneActive, sendBounds, refreshState]);
 
   // 跨机中继：轮询抓帧渲染到 canvas（~5fps，in-flight 守卫），并从帧结果同步标签条/接管态。
   useEffect(() => {
@@ -1790,17 +1773,6 @@ export default function CobrowserPane({
           </div>
         </div>
         <div className="cowriter-doc-close-slot cobrowser-actions">
-          {typeof onMaximize === "function" ? (
-            <button
-              type="button"
-              className="cowriter-doc-pane-close"
-              onClick={() => onMaximize(conversationId)}
-              title="在全屏浏览器中打开（同一实例）"
-              aria-label="最大化浏览器"
-            >
-              <Maximize2 size={15} strokeWidth={2} aria-hidden />
-            </button>
-          ) : null}
           <button
             type="button"
             className="cowriter-doc-pane-close"

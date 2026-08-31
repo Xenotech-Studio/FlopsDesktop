@@ -43,15 +43,15 @@ contextBridge.exposeInMainWorld("flopsCore", {
     }
   },
   // 内建浏览器（browser use）：渲染层控制标签页/导航/锚点跟随；agent 侧走 python_core 反向通道。
-  // conversationId：Cobrowser 每会话独立标签组（Phase 3）；顶栏全屏浏览器 tab 传空 → 全局组。
+  // conversationId：Cobrowser 每会话独立标签组（Phase 3）；传空 → 全局组（agent 无对话上下文时）。
   browser: {
     command: (command, args, conversationId) =>
       ipcRenderer.invoke("browser:command", { command, args, conversationId }),
-    /** rect 可带 radius：原生视图的圆角（cobrowser 分栏把网页做成内缩卡片，全屏浏览器传 0）。 */
+    /** rect 可带 radius：原生视图的圆角（cobrowser 分栏铺满传 0，下两角交给主进程的反圆角遮罩）。 */
     setBounds: (rect, conversationId) =>
       ipcRenderer.invoke("browser:command", { command: "view.setBounds", args: rect, conversationId }),
-    /** owner：哪个 UI 消费者在要求可见（"pane" = cobrowser 左栏，"panel" = 顶栏全屏浏览器）。
-     *  主进程按 owner 集合取并集 —— 同一会话组被两处同时消费时，一边撤销不会把另一边关掉。 */
+    /** owner：哪个 UI 消费者在要求可见（当前只有 "pane" = cobrowser 左栏）。
+     *  主进程按 owner 集合取并集 —— 同一会话组被多处同时消费时，一边撤销不会把另一边关掉。 */
     setVisible: (visible, conversationId, owner) =>
       ipcRenderer.invoke("browser:command", { command: "view.setVisible", args: { visible, owner }, conversationId }),
     /** 视口定格图：原生视图挪开前先抓一张顶住背景，视觉上网页「还在」。
@@ -70,7 +70,7 @@ contextBridge.exposeInMainWorld("flopsCore", {
     /** 对话被永久删除：释放窗口 + 清该对话独立分区的持久化存储（登录态）。 */
     clearConversationStorage: (conversationId) =>
       ipcRenderer.invoke("browser:command", { command: "conversation.clearStorage", args: {}, conversationId }),
-    /** UI 消费者引用计数：CobrowserPane/BrowserPanel 挂载 +1、卸载 -1；GC 据此不回收有 UI 的对话。 */
+    /** UI 消费者引用计数：CobrowserPane 挂载 +1、卸载 -1；GC 据此不回收有 UI 的对话。 */
     attachUI: (conversationId) =>
       ipcRenderer.invoke("browser:command", { command: "conversation.attachUI", args: {}, conversationId }),
     detachUI: (conversationId) =>

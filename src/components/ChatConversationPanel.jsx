@@ -3406,21 +3406,6 @@ function ChatConversationPanel({
     }
   }, [panelId, pickFallbackLayoutMode]);
 
-  /** Cobrowser「最大化」：切到顶栏全屏浏览器 tab，并让它显示同一会话组（同一浏览器实例）。
-   *  经 window 事件跨到 index.js（两者不在同一子树），index.js 切 activeTab=browser + 传 conversationId。 */
-  const handleCobrowserMaximize = useCallback(
-    (cid) => {
-      try {
-        window.dispatchEvent(
-          new CustomEvent("flops:cobrowser-maximize", {
-            detail: { conversationId: String(cid || panelId || "") },
-          }),
-        );
-      } catch (_e) {}
-    },
-    [panelId],
-  );
-
   /* 会话面板卸载时**不再销毁**本对话的浏览器窗口。
    *
    * 浏览器窗口是 executor 上的资源，归属**对话**（agent 的工作上下文），不归属这个面板。
@@ -7700,7 +7685,6 @@ function ChatConversationPanel({
             layoutMode={chatLayoutMode}
             onSelectLayoutMode={switchLeftPaneMode}
             onClosePane={closeCobrowserMode}
-            onMaximize={handleCobrowserMaximize}
             hideModeSwitcher={false}
             activeLayoutModes={activeLeftPaneModes}
             paneActive={isActive}

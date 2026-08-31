@@ -1,7 +1,7 @@
 # Cobrowser（browser use）架构设计
 
 > 内建浏览器（browser use / Cobrowser）的架构定位、资源模型、协议通路与归属权设计。
-> 本文是权威设计说明；实现散落在 `main/browserView.js`（资源宿主）、`python_core/shared/service/browser_bridge.py`（执行端桥接客户端）、`bridge/preload.js`（渲染层 IPC）、`src/components/CobrowserPane.jsx` / `BrowserPanel.jsx`（消费者 UI）、以及后端 `backend/tools/tool_defs.py` + `server.py`（Agent 工具与路由）。
+> 本文是权威设计说明；实现散落在 `main/browserView.js`（资源宿主）、`python_core/shared/service/browser_bridge.py`（执行端桥接客户端）、`bridge/preload.js`（渲染层 IPC）、`src/components/CobrowserPane.jsx`（消费者 UI——**唯一**的浏览器入口，见第一节）、以及后端 `backend/tools/tool_defs.py` + `server.py`（Agent 工具与路由）。
 
 ## 一、架构定位：浏览器是 executor 上的一种本地资源
 
@@ -34,7 +34,8 @@ FlopsDesktop（Electron）**从来不是"纯前端"**：它同时是 **前端 UI
 
 - **资源（Resource）**：浏览器窗口，宿主在 executor 机器的主进程。
 - **消费者（Consumer）**：任何要看/操作它的实体——Agent（经回环 HTTP）、同机 UI（经 IPC 后门）、跨机 UI（经 server 中继）。
-- **同机后门**：`CobrowserPane`/`BrowserPanel` → `preload(browser:command)` → 本机主进程 `execCommand` → 同一批 `WebContentsView`。
+- **同机后门**：`CobrowserPane` → `preload(browser:command)` → 本机主进程 `execCommand` → 同一批 `WebContentsView`。
+  UI 侧只有这一个入口：浏览器**长在对话的左栏里**，跟着对话走。曾经另有一个顶栏「浏览器」tab（`BrowserPanel`，全屏、默认全局组，左栏右上角一颗「最大化」按钮切过去），已删除——它与左栏共用同一批窗口、能力完全是左栏的子集（没有 ⋮ 菜单/设置弹窗、没有跨机中继、没有 ghost tab/拖拽），却要为「同一组被两处同时消费」额外维护一整套抢可见/回收锚点的协调逻辑（`flops:cobrowser-maximize` / `flops:cobrowser-reclaim`）。
 - **Agent 通路**：`local_browser_*` 工具 → server 路由到 `executor.browser` 设备 → WS `run_tool`（带 `conversation_id`）→ `python_core` → `browser_bridge.call_browser`（回环 HTTP + token）→ 主进程 `execCommand(origin=agent)` → 同一批 `WebContentsView`。
 
 ## 二、原子对象：浏览器窗口（Browser Window）

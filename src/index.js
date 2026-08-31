@@ -17,7 +17,6 @@ import WelcomeDialog from "./components/WelcomeDialog.jsx";
 import EncryptionReloginOverlay from "./components/EncryptionReloginOverlay.jsx";
 import SettingsTab from "./components/SettingsTab.jsx";
 import ChatTab from "./components/ChatTab.jsx";
-import BrowserPanel from "./components/BrowserPanel.jsx";
 import { RemoteMicProvider } from "./lib/remoteMicStore.jsx";
 import { LocalDictationProvider } from "./lib/localDictationStore.jsx";
 import BeaconReporter from "./lib/BeaconReporter.jsx";
@@ -127,8 +126,6 @@ function writeCachedTtsAutoplay(enabled) {
 function App() {
   const coreApi = window.flopsCore;
   const [activeTab, setActiveTab] = useState("chat");
-  /** Cobrowser「最大化」：全屏浏览器 tab 要显示哪个会话组（空=全局组）。由左栏最大化事件设置。 */
-  const [browserMaximizeConversationId, setBrowserMaximizeConversationId] = useState("");
   /**
    * 当前选中的项目（来自 ChatTab 内 ConversationSidebar 的项目行点击）；null = 全局 Chat 视图。
    * 提到 App 层是因为全局顶栏（Chat/Docs/设置 那一行）在选中项目时要替换成项目子 tab + 项目名胶囊，
@@ -319,23 +316,10 @@ function App() {
       if (next === "chat" && activeTab !== "chat") {
         setWelcomeEntranceSkipToken((t) => t + 1);
       }
-      // 用户直接点顶栏「浏览器」= 全局组（非某会话的最大化）；清掉最大化会话绑定。
-      if (next === "browser") setBrowserMaximizeConversationId("");
       setActiveTab(next);
     },
     [activeTab],
   );
-
-  /** 左栏 Cobrowser「最大化」：切到全屏浏览器 tab，并让它显示同一会话组（同一浏览器实例）。 */
-  useEffect(() => {
-    const onMaximize = (e) => {
-      const cid = String((e && e.detail && e.detail.conversationId) || "");
-      setBrowserMaximizeConversationId(cid);
-      setActiveTab("browser");
-    };
-    window.addEventListener("flops:cobrowser-maximize", onMaximize);
-    return () => window.removeEventListener("flops:cobrowser-maximize", onMaximize);
-  }, []);
 
   /** 展开更新说明的版本号，null 表示都折叠 */
   const [expandedChangelogVersion, setExpandedChangelogVersion] = useState(null);
@@ -2789,13 +2773,6 @@ function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => selectMainTab("browser")}
-                  className={`tab-button${activeTab === "browser" ? " is-active" : ""}`}
-                >
-                  浏览器
-                </button>
-                <button
-                  type="button"
                   onClick={() => selectMainTab("settings")}
                   className={`tab-button${activeTab === "settings" ? " is-active" : ""}`}
                 >
@@ -2893,10 +2870,6 @@ function App() {
               projectJumpEscConsumedRef={projectJumpEscConsumedRef}
               onClearWorkspace={() => { setSelectedProject(null); setDocsOpen(false); }}
             />
-          ) : null}
-
-          {session ? (
-            <BrowserPanel hidden={activeTab !== "browser"} conversationId={browserMaximizeConversationId} />
           ) : null}
 
           {session && activeTab === "settings" ? (

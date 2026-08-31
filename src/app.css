@@ -6748,25 +6748,8 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
   border-left-color: rgba(255, 255, 255, 0.28);
 }
 
-/* ===== 内建浏览器（browser use）面板 ===== */
-.browser-panel {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  background: var(--color-bg, #fff);
-}
-.browser-panel[hidden] {
-  display: none;
-}
-.browser-tabstrip {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 6px 8px 0 8px;
-  overflow-x: auto;
-  scrollbar-width: thin;
-}
+/* ===== 内建浏览器（browser use）：标签条 / 地址栏 / 视口锚点的基类 =====
+   唯一宿主是 Cobrowser 左栏（CobrowserPane），下面 .cobrowser-* 那批规则在此之上换皮。 */
 .browser-tab {
   display: flex;
   align-items: center;
@@ -6834,8 +6817,8 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
 /* Cobrowser 标签页「胶囊皮肤」：视觉对齐 Cowriter/Coplanner 的悬浮胶囊
    （.cowriter-doc-tab-segment）—— pill 圆角、未选中透明悬浮、选中白底 + composer-pill 同款晕影、
    圆形关闭键。**只换皮、不动宽度策略**：min/max-width、flex、gap、overflow 全部沿用 .browser-tab
-   原值（内容自适应 96–220px + 横向溢出）。作用域限定 .cobrowser-bar —— 顶栏全屏浏览器
-   （BrowserPanel，同样用 .browser-tab）保持原折叠页样式不受影响。 */
+   原值（内容自适应 96–220px + 横向溢出）。作用域仍限定 .cobrowser-bar：基类保持中性，
+   将来若再有第二个宿主，不必先把皮从基类里剥出来。 */
 .cobrowser-bar .browser-tab {
   /* **高度必须显式取胶囊 token，不能继续靠 padding 撑**。
      基类 .browser-tab 没有 height，盒高是内容撑出来的：12px 字号的标签 span 行盒 ≈16.5px
@@ -6959,10 +6942,6 @@ html[data-theme="dark"] .cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scr
   min-height: 0;
   background: var(--color-bg, #fff);
 }
-.browser-panel--unsupported {
-  align-items: center;
-  justify-content: center;
-}
 
 /* ── Cobrowser 左栏（内建浏览器嵌进对话区左侧列，复用 .cowriter-doc-pane 外壳）───────── */
 
@@ -7068,7 +7047,7 @@ html[data-theme="dark"] .cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scr
      · 灰底 = 未聚焦/默认（亮 --color-bg-muted / 暗 color-mix(bg 72%, border)）
      · 白底 + composer-pill 晕影 = 聚焦/hover 的「悬浮」态
      · 圆形图标钮 hover 灰圆（对齐 .browser-tab-close）
-   作用域限定 .cobrowser-addressbar —— 顶栏全屏浏览器（BrowserPanel 用裸 .browser-addressbar）不受影响。
+   作用域限定 .cobrowser-addressbar —— 皮不进裸 .browser-addressbar 基类，基类保持中性。
    仅改视觉/尺寸，导航/输入/⋮/接管的交互不动。 */
 
 /* 导航 + ⋮ 按钮：圆形胶囊钮（28×28），透明底，hover 显灰圆——与标签的圆形关闭键同款。

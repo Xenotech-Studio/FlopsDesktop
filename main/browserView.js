@@ -439,10 +439,10 @@ function getConv(gkey) {
       _agentCmdEndedAt: 0,
       /** 派生值：visibleOwners 非空即可见。**不要直接写它**，走 view.setVisible。 */
       visible: false,
-      /** 「谁在要求这一组可见」。**必须是集合而不是布尔**：同一个会话组可能同时有两个 UI 消费者
-       *  （cobrowser 左栏 + 顶栏全屏浏览器 tab），布尔就是「最后写者生效」—— 两边的 effect 谁后跑
-       *  谁说了算，而其中一边的判定跑在 rAF 里（视口可见性探测），顺序根本不可控，表现为切到
-       *  全屏浏览器 tab 偶发黑屏。改成集合之后：一边撤销不影响另一边，顺序无关。 */
+      /** 「谁在要求这一组可见」。**必须是集合而不是布尔**：同一个会话组可能同时有多个 UI 消费者，
+       *  布尔就是「最后写者生效」—— 各自的 effect 谁后跑谁说了算，而其中一些判定跑在 rAF 里
+       *  （视口可见性探测），顺序根本不可控，历史上表现为偶发黑屏。改成集合之后：一边撤销不影响
+       *  另一边，顺序无关。（当前只剩 cobrowser 左栏一个消费者，集合语义留着不动。） */
       visibleOwners: new Set(),
       bounds: null,
       controlHolder: "idle",
@@ -954,7 +954,7 @@ function applyBounds() {
       win.view.setBounds(real);
       // 浏览器视图自身的圆角。cobrowser 分栏现在传 0（铺满 + 顶部直角），底部两角由
       // cornerMasks 那两个反圆角遮罩来做 —— 原因见 cornerMasks 的长注释。这条通路仍然保留：
-      // 它是逐消费者的（全屏浏览器同样传 0，将来若有场景需要统一圆角，改传值即可）。
+      // 它是逐消费者的（将来若有场景需要统一圆角，改传值即可）。
       const radius = onscreen ? Math.max(0, Number(conv && conv.radius) || 0) : 0;
       if (typeof win.view.setBorderRadius === "function" && win._radius !== radius) {
         win.view.setBorderRadius(radius);
@@ -1103,7 +1103,7 @@ function syncEnabled() {
   return !!(serverSync.baseUrl && serverSync.token && selfExecutorId);
 }
 
-/** 全局/全屏浏览器组（__global__）不属于任何对话，不进服务端对话索引。
+/** 全局组（__global__，无对话上下文的调用归到这里）不属于任何对话，不进服务端对话索引。
  *
  *  注意判据是**归属**（有没有 owner 对话），与分区无关 —— 分区改成全机共享后这条依然成立：
  *  服务端记录按对话索引（cobrowser:conv:{uid}:{cid}），UI 与 agent 也只按 conversation_id 查，
@@ -3395,8 +3395,8 @@ async function runCommand(command, a, gkey, ctx) {
     // 渲染层：锚点跟随 / 显隐（每对话列各自的 bounds/visible，互不影响别列）
     case "view.setBounds": {
       conv.bounds = { x: a.x || 0, y: a.y || 0, width: a.width || 0, height: a.height || 0 };
-      // 圆角由**消费者**说了算：cobrowser 分栏把网页做成一张内缩的卡片（带圆角），
-      // 顶栏的全屏浏览器则是贴边铺满（0）。所以它跟着锚点矩形一起来，不写死在建窗时。
+      // 圆角由**消费者**说了算（cobrowser 分栏把网页做成一张内缩的卡片），
+      // 所以它跟着锚点矩形一起来，不写死在建窗时。
       conv.radius = Math.max(0, Number(a.radius) || 0);
       // corners：底部两角的反圆角遮罩配置（半径 + 面板背景色）。渲染层从 CSS 变量读，
       // 明暗主题切换时会重发，所以颜色跟着主题走。缺省 = 不遮。
