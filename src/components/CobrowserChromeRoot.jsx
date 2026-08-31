@@ -41,7 +41,7 @@ function nearestZoomIndex(z) {
 const CSS = `
 :root, html, body, #root { background: transparent !important; margin: 0; padding: 0; height: 100%; }
 .cbchrome-menu {
-  position: fixed; top: 8px; right: 8px; padding: 6px;
+  position: fixed; top: 0; right: 8px; padding: 6px;
   border-radius: 12px; background: #fff; color: #262626;
   border: 1px solid rgba(0,0,0,.08); box-shadow: 0 8px 28px rgba(0,0,0,.18);
   font: 13px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;

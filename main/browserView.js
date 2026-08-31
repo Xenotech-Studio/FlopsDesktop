@@ -867,7 +867,8 @@ function chromeBoundsFor(rect, mode) {
   if (x < rect.x) x = rect.x;
   // 菜单顶边贴视口顶（≈ 地址栏里 ⋮ 按钮的下沿），从这里**向下**展开——像传统下拉菜单。
   // 此前上移探出视口顶会盖住 ⋮ 按钮本身（用户实测反馈），改为不探出、右对齐视口右沿。
-  const y = rect.y;
+  // 上移探出视口顶 12px：贴紧 ⋮ 按钮下沿（按钮在视口上方的地址栏行内，主体不会被盖住）。
+  const y = rect.y - 12;
   return { x, y, width: w, height: h };
 }
 
