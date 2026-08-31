@@ -6354,6 +6354,12 @@ html[data-theme="dark"] .composer-attach-menu {
   background: rgba(255, 255, 255, 0.14);
   color: #ffffff;
 }
+/* 折叠态与用户气泡等高：图标按钮默认 24px 命中区会把黑底触发气泡的单行高度撑到 ~44px
+   （比用户气泡 ~40px 高 ~4px）。触发气泡里收到 20px（≈单行文本 14×1.45 行高），折叠单行
+   与用户气泡对齐；灰色内联卡（.task-event-head 场景）与展开态 body 不受影响。 */
+.task-event-trigger-bubble .task-event-viewbtn {
+  min-height: 20px;
+}
 /* 箭头按钮（复用 .task-event-viewbtn）：ChevronDown 展开旋转 180°，带过渡动画。 */
 .task-event-caretbtn svg {
   transition: transform 0.18s ease;
