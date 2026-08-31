@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import CobrowserSettingsModal from "./CobrowserSettingsModal.jsx";
 
 /**
  * 内建浏览器「chrome view」的渲染根。
@@ -14,7 +15,10 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
  *     cobrowserChrome.dismiss（收起 view）。
  *   - 缩放/设置数据复用 window.flopsCore 现有 API（view.setZoom 等），不另造桥。
  *
- * 第 1 步：menu 模式 UI 完整；settings 模式先占位，第 2 步把 CobrowserSettingsModal 搬进来。
+ * settings 模式复用 CobrowserSettingsModal（零改动）：它 portal 到本 view 的 document.body、
+ * 自带 .cobrowser-settings-backdrop（position:fixed inset:0）—— 而本 view 恰好就是整块视口尺寸
+ * （主进程 chromeBoundsFor 的 settings 分支），于是「暗底只覆盖浏览器视口」天然成立，网页 view
+ * 在其后保持实时合成、不冻结（透明处 42% 变暗、卡片处不透）。
  */
 
 const ZOOM_LADDER = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25];
@@ -54,17 +58,12 @@ const CSS = `
 .cbchrome-sep { height: 1px; margin: 4px 6px; background: rgba(0,0,0,.08); }
 .cbchrome-item { display: block; width: 100%; height: 28px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; color: #262626; font-size: 12px; text-align: left; cursor: pointer; }
 .cbchrome-item:hover { background: rgba(0,0,0,.06); }
-.cbchrome-backdrop { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.42); }
-.cbchrome-placeholder { min-width: 280px; padding: 20px 24px; border-radius: 14px; background: #fff; color: #262626; box-shadow: 0 18px 48px rgba(0,0,0,.28); font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-.cbchrome-placeholder button { margin-top: 14px; height: 30px; padding: 0 14px; border: 0; border-radius: 8px; background: #f3f4f6; color: #262626; cursor: pointer; }
 @media (prefers-color-scheme: dark) {
   .cbchrome-menu { background: #1e1e1e; color: #ededed; border-color: rgba(255,255,255,.12); }
   .cbchrome-ctrl { background: #2a2a2a; }
   .cbchrome-btn, .cbchrome-val, .cbchrome-item { color: #ededed; }
   .cbchrome-btn:hover:not(:disabled), .cbchrome-val:hover, .cbchrome-item:hover { background: rgba(255,255,255,.10); }
   .cbchrome-sep { background: rgba(255,255,255,.12); }
-  .cbchrome-placeholder { background: #1e1e1e; color: #ededed; }
-  .cbchrome-placeholder button { background: #2a2a2a; color: #ededed; }
 }
 `;
 
@@ -106,23 +105,22 @@ export default function CobrowserChromeRoot() {
     } catch (_e) {}
   }, [bridge]);
 
-  // Esc 关闭（两种模式都适用）；menu 模式下窗口失焦也关（点回网页由主进程的 page-focus 兜底，
-  // 这里补齐「点到别处让 chrome view 失焦」的情况）。
+  // menu 模式：Esc 关闭 + 窗口失焦关闭（点回网页由主进程 page-focus 兜底，这里补齐「点到别处
+  // 让 chrome view 失焦」）。settings 模式不在这里管：CobrowserSettingsModal 自带 Esc / 点暗底关闭，
+  // 且它该常驻到用户显式关闭，不能因失焦（点了 textarea 之外）就消失。
   useEffect(() => {
-    if (!present) return undefined;
+    if (mode !== "menu") return undefined;
     const onKey = (e) => {
       if (e.key === "Escape") dismiss();
     };
-    const onBlur = () => {
-      if (mode === "menu") dismiss();
-    };
+    const onBlur = () => dismiss();
     window.addEventListener("keydown", onKey);
     window.addEventListener("blur", onBlur);
     return () => {
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("blur", onBlur);
     };
-  }, [present, mode, dismiss]);
+  }, [mode, dismiss]);
 
   const applyZoom = useCallback(
     async (next) => {
@@ -161,19 +159,11 @@ export default function CobrowserChromeRoot() {
   if (!present) return styleTag;
 
   if (mode === "settings") {
-    // 第 1 步占位：第 2 步把 CobrowserSettingsModal 搬进来（暗底只覆盖浏览器视口——view 已是视口尺寸）。
+    // 复用外壳同款设置弹窗（零改动）：暗底只覆盖浏览器视口——本 view 已是整块视口尺寸。
     return (
       <>
         {styleTag}
-        <div className="cbchrome-backdrop" onMouseDown={(e) => e.target === e.currentTarget && dismiss()}>
-          <div className="cbchrome-placeholder">
-            <div>内建浏览器设置</div>
-            <div style={{ color: "#737373", fontSize: 12, marginTop: 6 }}>（第 2 步接入设置弹窗）</div>
-            <button type="button" onClick={dismiss}>
-              关闭
-            </button>
-          </div>
-        </div>
+        <CobrowserSettingsModal onClose={dismiss} />
       </>
     );
   }
