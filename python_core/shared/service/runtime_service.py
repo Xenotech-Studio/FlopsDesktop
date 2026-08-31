@@ -851,6 +851,10 @@ def _build_cursor_agent_shell_command(
         elems.extend(
             [
                 _powershell_single_quoted_literal("--trust"),
+                # --force：无条件放行命令执行（除非显式 deny），对齐 claude 的
+                # --permission-mode bypassPermissions。只 --trust 仅信任工作区、命令仍走
+                # 审批，headless 下没人批 → shell 被静默拦。用正式名 --force（非别名 --yolo）。
+                _powershell_single_quoted_literal("--force"),
                 _powershell_single_quoted_literal("--model"),
                 _powershell_single_quoted_literal(model),
                 _powershell_single_quoted_literal("-p"),
@@ -883,6 +887,8 @@ def _build_cursor_agent_shell_command(
         exe,
         *sub,
         "--trust",
+        # --force：对齐 claude 的 bypassPermissions —— 只 --trust 命令仍走审批、headless 拦死。
+        "--force",
         "--model",
         model,
         "-p",
