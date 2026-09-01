@@ -521,6 +521,61 @@ export default function CobrowserPane({
   const [dragTabId, setDragTabId] = useState(null);
   const [dropLeft, setDropLeft] = useState(null);
 
+  // ── 标签条溢出：标签太多时中段横向滚动，模式切换器钉左、＋钉右始终可见 ──────────
+  // 复用 Cowriter 的 --overflowing 机制（见 CowriterDocPane / cowriter-desktop.css）：
+  // 基类 .cowriter-doc-tabs-scroll 平时 overflow:visible（不裁，选中标签的投影能透出）；
+  // 只有实测到内容溢出（scrollWidth>clientWidth）才加 --overflowing 打开 overflow-x:auto + 裁切。
+  // 根因就在这里——cobrowser 此前从不加这个 class，于是 scroll 恒 visible、标签/＋ 直接戳出容器。
+  const tabsScrollRef = useRef(null);
+  const [tabsOverflowing, setTabsOverflowing] = useState(false);
+
+  const syncTabsOverflow = useCallback(() => {
+    const el = tabsScrollRef.current;
+    if (!el) return;
+    const next = el.scrollWidth > el.clientWidth + 1;
+    setTabsOverflowing((prev) => (prev === next ? prev : next));
+  }, []);
+
+  useLayoutEffect(() => {
+    const scrollEl = tabsScrollRef.current;
+    const trackEl = tabsTrackRef.current;
+    if (!scrollEl) return undefined;
+    let raf = 0;
+    const schedule = () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(syncTabsOverflow);
+    };
+    schedule();
+    const ro = new ResizeObserver(schedule);
+    ro.observe(scrollEl);
+    if (trackEl) ro.observe(trackEl);
+    let mo;
+    if (trackEl && typeof MutationObserver !== "undefined") {
+      mo = new MutationObserver(schedule);
+      mo.observe(trackEl, { subtree: true, childList: true, characterData: true });
+    }
+    return () => {
+      cancelAnimationFrame(raf);
+      ro.disconnect();
+      mo?.disconnect();
+    };
+  }, [syncTabsOverflow]);
+
+  // 鼠标滚轮竖向 → 横向滚动标签区（触控板横向手势浏览器原生支持，这里补鼠标滚轮）。
+  // 必须 addEventListener + passive:false：React 的 onWheel 默认 passive，preventDefault 会被忽略。
+  useEffect(() => {
+    const el = tabsScrollRef.current;
+    if (!el) return undefined;
+    const onWheel = (e) => {
+      if (el.scrollWidth <= el.clientWidth + 1) return;
+      if (Math.abs(e.deltaY) < Math.abs(e.deltaX)) return;
+      el.scrollLeft += e.deltaY;
+      e.preventDefault();
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
+
   /** 指针落在第几条缝里（0 = 最左，n = 最右），以及该画在哪个 x 上。 */
   const dropTargetFromEvent = useCallback((e) => {
     const track = tabsTrackRef.current;
@@ -1639,7 +1694,10 @@ export default function CobrowserPane({
       {/* 顶栏：模式切换器 + 标签条 + 最大化/收起 */}
       <div className="cowriter-doc-floating-bar cobrowser-bar">
         <div className="cowriter-doc-tabs" role="tablist" aria-label="浏览器标签页">
-          <div className="cowriter-doc-tabs-scroll">
+          <div
+            className={`cowriter-doc-tabs-scroll${tabsOverflowing ? " cowriter-doc-tabs-scroll--overflowing" : ""}`}
+            ref={tabsScrollRef}
+          >
             <div
               className="cowriter-doc-tabs-track cobrowser-tabs-track"
               ref={tabsTrackRef}
@@ -1649,6 +1707,8 @@ export default function CobrowserPane({
             >
               {/* 放置指示线：落点在两个标签之间的那条缝上。插回原位时不画（见 onTabsDragOver）。 */}
               {dropLeft != null ? <div className="cobrowser-tab-drop-line" style={{ left: dropLeft }} aria-hidden /> : null}
+              {/* 模式切换器留在滚动轨道里（保留其全部既有样式），靠 sticky:left 钉在滚动视口左端
+                  ——标签太多横向滚时它不随之滚走，与 Cowriter 目录列同款做法（灰底自遮挡下方掠过的标签）。 */}
               {!hideModeSwitcher ? (
                 <LeftPaneLeadControls
                   mode={layoutMode}
@@ -1733,44 +1793,46 @@ export default function CobrowserPane({
                   </div>
                 );
               })}
-              <button
-                type="button"
-                className="browser-tab-new"
-                onClick={() => {
-                  // 「＋」优先建**本机**标签页 —— 你面前这台机器上的浏览器，走近路那条。
-                  //
-                  // 但「优先」得有资格验证：只有本机确实以执行端身份在线且上报了 executor.browser，
-                  // 服务器才路由得到它。否则退回当前正在看的那台 —— 宁可开在别处（看得见、能用），
-                  // 也不能发给一个路由不到的 id 然后静默失败。
-                  //
-                  // 落点与当前视图不同才切视图：不然新标签开在这台、画面还停在另一台，点了像没反应。
-                  void (async () => {
-                    const home = localCanHostBrowser ? localDeviceId : targetDeviceId;
-                    if (!home) {
-                      setCmdError("找不到可用的浏览器执行端：这台机器没有以执行端身份在线，也没有其它可用设备。");
-                      return;
-                    }
-                    if (home !== targetDeviceId) setViewTargetOverride(home);
-                    const res = await sendCmdTo(home, "tab.new", { url: HOME_URL });
-                    if (!cmdPayload(res)) {
-                      setCmdError(
-                        home === localDeviceId
-                          ? "新建标签页失败：本机执行端没有响应（服务器转发不到）。"
-                          : `新建标签页失败：${deviceNameOf(home)} 没有响应。`,
-                      );
-                      return;
-                    }
-                    await new Promise((r) => setTimeout(r, 1200));
-                    await fetchServerWindows();
-                  })();
-                }}
-                title="新建标签页"
-                aria-label="新建标签页"
-              >
-                <Plus size={15} />
-              </button>
             </div>
           </div>
+          {/* 「＋」钉在标签区右端外（flex 层，不进滚动区）：标签太多时中段横向滚、＋ 始终可见，
+              与左侧模式切换器 snap 在左端对称。标签不多时它就紧跟在标签后面（scroll 用 fit-content）。 */}
+          <button
+            type="button"
+            className="browser-tab-new"
+            onClick={() => {
+              // 「＋」优先建**本机**标签页 —— 你面前这台机器上的浏览器，走近路那条。
+              //
+              // 但「优先」得有资格验证：只有本机确实以执行端身份在线且上报了 executor.browser，
+              // 服务器才路由得到它。否则退回当前正在看的那台 —— 宁可开在别处（看得见、能用），
+              // 也不能发给一个路由不到的 id 然后静默失败。
+              //
+              // 落点与当前视图不同才切视图：不然新标签开在这台、画面还停在另一台，点了像没反应。
+              void (async () => {
+                const home = localCanHostBrowser ? localDeviceId : targetDeviceId;
+                if (!home) {
+                  setCmdError("找不到可用的浏览器执行端：这台机器没有以执行端身份在线，也没有其它可用设备。");
+                  return;
+                }
+                if (home !== targetDeviceId) setViewTargetOverride(home);
+                const res = await sendCmdTo(home, "tab.new", { url: HOME_URL });
+                if (!cmdPayload(res)) {
+                  setCmdError(
+                    home === localDeviceId
+                      ? "新建标签页失败：本机执行端没有响应（服务器转发不到）。"
+                      : `新建标签页失败：${deviceNameOf(home)} 没有响应。`,
+                  );
+                  return;
+                }
+                await new Promise((r) => setTimeout(r, 1200));
+                await fetchServerWindows();
+              })();
+            }}
+            title="新建标签页"
+            aria-label="新建标签页"
+          >
+            <Plus size={15} />
+          </button>
         </div>
         <div className="cowriter-doc-close-slot cobrowser-actions">
           <button

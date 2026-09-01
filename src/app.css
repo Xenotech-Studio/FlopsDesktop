@@ -7000,6 +7000,37 @@ html[data-theme="dark"] .cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scr
   gap: 4px;
   min-width: 0;
 }
+/* 标签条：[滚动标签区][＋ 钉右]。基类 .cowriter-doc-tabs 无 display，这里让它成 flex 行；
+   ＋ flex:none 钉右恒可见，标签区收缩到极限后进横向滚动。模式切换器留在滚动轨道里靠 sticky 钉左。 */
+.cobrowser-bar .cowriter-doc-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+/* 中段滚动区：flex 不 grow（标签不多时保持 fit-content，＋ 紧跟其后）、可 shrink 到 0 以下
+   （标签多时收缩到可用宽度、内容溢出→由 --overflowing 打开的 overflow-x:auto 横向滚动）。
+   **min-width:0 是关键**：没有它 flex 子项不会被压到内容宽度以下，整条会被撑爆、元素戳出容器
+   —— 这正是「＋/标签戳出去」老 bug 的根因之一（另一半是从不加 --overflowing，scroll 恒 visible）。 */
+.cobrowser-bar .cowriter-doc-tabs > .cowriter-doc-tabs-scroll {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+/* ＋ 钉右不缩；父级 .cowriter-doc-tabs 是 pointer-events:none（见 cowriter-desktop.css 的
+   `.cowriter-doc-floating-bar > .cowriter-doc-tabs`），直接子项要显式收回 auto 才可点
+   —— 基类只给 .cowriter-doc-tabs-scroll 收回了，＋ 移到 flex 层后要补上。 */
+.cobrowser-bar .cowriter-doc-tabs > .browser-tab-new {
+  flex: 0 0 auto;
+  pointer-events: auto;
+}
+/* 模式切换器钉左：cobrowser 无 tab-segment，基类那条 `:not(:has(tab-segment))` 把目录列压成了
+   position:static（见 cowriter-desktop.css:2048，同为 (0,3,0) 且晚于 app.css 加载）——横向滚时它会
+   随标签滚走。这里用 4 类选择器 (0,4,0) 稳压过去，改回 sticky:left 钉在滚动视口左端（与 Cowriter
+   目录列同款）；灰底（--combo 那条规则仍生效）自遮挡下方掠过的标签。 */
+.cobrowser-bar .cowriter-doc-tabs-scroll .cobrowser-tabs-track .cowriter-doc-catalog-in-track {
+  position: sticky;
+  left: 0;
+  z-index: 4;
+}
 .cobrowser-actions {
   display: flex;
   align-items: center;
