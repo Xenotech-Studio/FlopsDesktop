@@ -6694,8 +6694,7 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
 .task-event-trigger-bubble {
   display: block;
   cursor: default;
-  /* 四边同值：微信图标离气泡上下左右等距。三端同步为 10。 */
-  padding: 10px;
+  padding: 8px 12px;
 }
 .task-event-head--trigger {
   width: 100%;
@@ -6994,33 +6993,6 @@ html[data-theme="dark"] .cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scr
      不再兼作误差补偿 —— 胶囊变量现在就等于标签的真实高度（本栏覆盖为 30.5px，见上），
      标签不会再比预留的 space 高出一截。 */
   padding-top: calc(var(--cowriter-doc-bar-inset, 14px) + var(--cowriter-doc-tab-capsule-height, 28px) + 6px);
-}
-.cobrowser-bar .cowriter-doc-tabs {
-  /* 标签条改为一行两段：[滚动标签区 flex:1][＋ 钉右端]。
-     标签太多时滚动区内部横向滚、＋ 恒可见 —— 修复「＋ 被挤出容器」。
-     基类 .cowriter-doc-tabs 的 margin-right:auto 保留（把关闭键推到最右）。 */
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-.cobrowser-bar .cowriter-doc-tabs > .browser-tab-new {
-  flex: none;
-  width: 28px;
-  height: 28px;
-  border-radius: 999px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border: none;
-  background: transparent;
-  cursor: pointer;
-  color: var(--color-text-secondary, #6b7280);
-}
-/* 滚动标签区：占满除 ＋ 之外的宽度；min-width:0 是关键 —— 没有它 flex 子项不会被压到内容宽度
-   以下，溢出时整个 bar 仍会被撑爆（＋ 戳出去的老 bug 就是这样）。 */
-.cobrowser-bar .cowriter-doc-tabs > .cowriter-doc-tabs-scroll {
-  flex: 1 1 0;
-  min-width: 0;
 }
 .cobrowser-bar .cobrowser-tabs-track {
   display: flex;
