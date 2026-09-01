@@ -1639,7 +1639,16 @@ export default function CobrowserPane({
       {/* 顶栏：模式切换器 + 标签条 + 最大化/收起 */}
       <div className="cowriter-doc-floating-bar cobrowser-bar">
         <div className="cowriter-doc-tabs" role="tablist" aria-label="浏览器标签页">
-          <div className="cowriter-doc-tabs-scroll">
+          <div
+            className="cowriter-doc-tabs-scroll"
+            onWheel={(e) => {
+              // 竖向滚轮 → 横向滚动标签区（触控板横向手势浏览器原生支持，这里补鼠标滚轮）。
+              if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+                e.currentTarget.scrollLeft += e.deltaY;
+                e.preventDefault();
+              }
+            }}
+          >
             <div
               className="cowriter-doc-tabs-track cobrowser-tabs-track"
               ref={tabsTrackRef}
@@ -1733,10 +1742,14 @@ export default function CobrowserPane({
                   </div>
                 );
               })}
-              <button
-                type="button"
-                className="browser-tab-new"
-                onClick={() => {
+            </div>
+          </div>
+          {/* 「＋」钉在滚动区右端（不随标签滚动）：标签太多时标签区横向滚、＋ 始终可见 —— 与左侧
+              模式切换器 snap 在左端对称。 */}
+          <button
+            type="button"
+            className="browser-tab-new"
+            onClick={() => {
                   // 「＋」优先建**本机**标签页 —— 你面前这台机器上的浏览器，走近路那条。
                   //
                   // 但「优先」得有资格验证：只有本机确实以执行端身份在线且上报了 executor.browser，
@@ -1769,8 +1782,6 @@ export default function CobrowserPane({
               >
                 <Plus size={15} />
               </button>
-            </div>
-          </div>
         </div>
         <div className="cowriter-doc-close-slot cobrowser-actions">
           <button
