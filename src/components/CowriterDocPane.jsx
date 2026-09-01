@@ -86,6 +86,26 @@ const PAPER_SUBDOC_DEFAULT_NAMES = {
  */
 const SUBDOC_ANCHOR_TYPES = ['document', 'transcription', 'webpage', 'paper', 'flowbase'];
 
+/**
+ * 从内容元素向上找最近的滚动容器（computed overflow-y 为 auto/scroll）。
+ *
+ * 内嵌文档的滚动容器按锚点类型分属不同代码库，宿主拿不到统一的 ref：
+ *   - paper    → core PaperEditor 的 .paper-subdoc-embed
+ *   - flowbase → core FlowBaseView 的 .flowbase-subdoc-embed
+ *   - 其余     → 本文件在 strip 路径自己套的 .cowriter-rich-editor-wrap
+ * 三者都已是 overflow-y:auto，故不再另套滚动层（会变成双层滚动），改为运行时上溯认领。
+ * 判定用 computed style 而非 scrollHeight——后者在内容未超长时为假。
+ */
+function findScrollParent(el) {
+  let n = el && el.parentElement;
+  while (n) {
+    const oy = getComputedStyle(n).overflowY;
+    if (oy === 'auto' || oy === 'scroll') return n;
+    n = n.parentElement;
+  }
+  return null;
+}
+
 /** 两组 subdoc 引用是否等价；相同则复用旧数组，避免 seed→对账 时白刷一轮 subdoc 名字请求 */
 function sameSubdocRefs(a, b) {
   if (a === b) return true;
@@ -908,6 +928,21 @@ function CowriterConnectedDocSession({
   const subdocEmbedRichFocusRequest =
     focusAnchorRequest && focusAnchorRequest.docId === subdocEffectiveId ? focusAnchorRequest : null;
 
+  /*
+   * 内嵌富文本文档的浮动大纲接线。与主文档（richScrollWrapRef/richContentRef）同构，但滚动容器
+   * 三条路径各不相同且有两条在 core 里，故用 findScrollParent 在挂载时上溯认领：
+   *   contentCb 拿到 .editor-wrapper → 存进 contentRef（喂 editorContentRef）→ 上溯出滚动容器。
+   * scrollRef 必须随认领结果换新对象：FloatingOutline 的一众 effect 把 scrollContainerRef 放在
+   * 依赖里读 .current，若沿用同一个 ref 对象，认领完成不会触发重跑，大纲会停在「没有滚动容器」态。
+   */
+  const subdocContentRef = useRef(null);
+  const [subdocScrollEl, setSubdocScrollEl] = useState(null);
+  const subdocContentCb = useCallback((el) => {
+    subdocContentRef.current = el;
+    setSubdocScrollEl(el ? findScrollParent(el) : null);
+  }, []);
+  const subdocScrollRef = useMemo(() => ({ current: subdocScrollEl }), [subdocScrollEl]);
+
   /** Cowriter 内仅对富文本 subdoc 建 Yjs（与主文档会话一致）；听写 subdoc 见下方占位 */
   const subdocYjsId = useMemo(() => {
     if (!subdocEffectiveId || subdocEffectiveType !== 'document') {
@@ -1142,19 +1177,40 @@ function CowriterConnectedDocSession({
                 hostTitle: richDocTreeTitle || '',
               })
           : null;
-      return (
-        <RichEditor
-          ydoc={subdocYjsData.ydoc}
-          provider={subdocYjsData.provider}
-          docId={subdocEffectiveId}
-          treeManager={treeManager}
-          initialDocTitle={subdocTitleHint || undefined}
-          focusAnchorRequest={subdocEmbedRichFocusRequest}
-          onFocusAnchorHandled={onFocusAnchorHandled}
-          chromeTextPreset={chromeTextPreset}
-          viewerUserId={collabUser?.id ? String(collabUser.id) : null}
-          onPickSelectionAsChatRef={wrappedPickSelectionForEmbed}
-        />
+      /*
+       * 大纲与编辑器平级放进「当前路径的滚动容器」里，不再另套一层滚动：
+       *   paper/flowbase → core 的 .paper-subdoc-embed / .flowbase-subdoc-embed 已是 overflow-y:auto，
+       *                    直接当兄弟塞进去即可（也保住 core 那两条 `> .editor-wrapper` 版心规则——
+       *                    中间插 div 会让子代选择器失配，居中/内距全丢）。
+       *   strip 路径     → core 不管，本文件补一层 .cowriter-rich-editor-wrap（与主文档同一个类，
+       *                    滚动/内距/滚动条样式/大纲钉住线一次到位）。
+       */
+      const inner = (
+        <>
+          <FloatingOutline
+            scrollContainerRef={subdocScrollRef}
+            editorContentRef={subdocContentRef}
+          />
+          <RichEditor
+            ydoc={subdocYjsData.ydoc}
+            provider={subdocYjsData.provider}
+            docId={subdocEffectiveId}
+            treeManager={treeManager}
+            contentRef={subdocContentCb}
+            initialDocTitle={subdocTitleHint || undefined}
+            focusAnchorRequest={subdocEmbedRichFocusRequest}
+            onFocusAnchorHandled={onFocusAnchorHandled}
+            editorPaneHidden={hidden}
+            chromeTextPreset={chromeTextPreset}
+            viewerUserId={collabUser?.id ? String(collabUser.id) : null}
+            onPickSelectionAsChatRef={wrappedPickSelectionForEmbed}
+          />
+        </>
+      );
+      return ownsSubdocStrip ? (
+        <div className="cowriter-rich-editor-wrap">{inner}</div>
+      ) : (
+        inner
       );
     }
     if (subdocEffectiveType === 'webpage') {
@@ -1210,6 +1266,12 @@ function CowriterConnectedDocSession({
     onFocusAnchorHandled,
     coreApi,
     onDocWideChange,
+    ownsSubdocStrip,
+    subdocScrollRef,
+    subdocContentCb,
+    treeManager,
+    hidden,
+    onPickSelectionAsChatRef,
   ]);
 
   if (!id) return null;

@@ -255,6 +255,16 @@ html[data-theme="dark"] .docs-workspace__doc > .cowriter-doc-pane {
     --cowriter-rich-editor-content-inset-top: var(--docs-content-top-space);
 }
 
+/* 同理收回基类给内嵌文档胶囊行的「让开悬浮 tab 行」让位（cowriter-desktop.css 的
+   `.cowriter-doc-pane:has(.cowriter-doc-tab-segment) .cowriter-doc-subdoc-strip`）：
+   这里顶栏已 position:relative 独占一行，strip 排在它下方本就不会被压住，
+   再补 54px 顶 padding 只会凭空多出一大块空白。特异性 (0,4,0) > 基类 (0,3,0)，不靠源码顺序。
+   注意上面那条把两个 inset 变量设在 body 上（比 .cowriter-doc-session-layer 更深），
+   故基类新增的 session-layer 级回调在本页不生效，正文留白仍由 --docs-content-top-space 定。 */
+.docs-workspace .cowriter-doc-pane:has(.cowriter-doc-tab-segment) .cowriter-doc-subdoc-strip {
+    padding-top: 6px;
+}
+
 /* 顶部渐变遮罩：那是给「正文从悬浮条下穿过」准备的淡出；现在顶栏独占一行、正文在它下方
    硬边起始（与独立站 .app-main 同款），再叠渐变只会让顶部发灰。 */
 .docs-workspace .cowriter-doc-pane-body--rich::before,

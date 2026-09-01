@@ -1139,7 +1139,9 @@ html[data-theme="dark"] .cowriter-doc-pane {
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 6px 12px 2px;
+  /* 左 = --cowriter-doc-bar-inset + 1px：与文档 tab 胶囊（floating-bar left:bar-inset）
+     视觉对齐——圆形胶囊边缘光学上略缩，多给 1px 让两行左缘看起来齐平；右侧对称 */
+  padding: 6px calc(var(--cowriter-doc-bar-inset, 14px) + 1px) 2px;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
@@ -1147,6 +1149,31 @@ html[data-theme="dark"] .cowriter-doc-pane {
 
 .cowriter-doc-subdoc-strip::-webkit-scrollbar {
   display: none;
+}
+
+/*
+ * 多文档：让开绝对定位的文档切换 tab 行。strip 是 .cowriter-doc-session-layer 的正常流首子元素，
+ * 从 pane 顶 y=0 起排；而 .cowriter-doc-floating-bar 是 absolute 浮层（不占流）、z-index:18，
+ * tab 实测落在 y 14→46 —— 未让位时胶囊(y 6→30.5)与 tab 重叠 16.5px 且被压在下面。
+ * 算式与 .cowriter-doc-pane-body--flowbase(:1627) 同款：bar-inset(14) + capsule(28) + 呼吸位。
+ * 注意 capsule 变量是 min-height 地板，tab 真实高 32px（底缘 46 而非 44）；取 +12 使实际
+ * 间隙正好 8px（若跟 flowbase 写 +14 则为 10px）。paper/flowbase 不渲染本 strip，不受影响。
+ */
+.cowriter-doc-pane:has(.cowriter-doc-tab-segment) .cowriter-doc-subdoc-strip {
+  padding-top: calc(var(--cowriter-doc-bar-inset, 14px) + var(--cowriter-doc-tab-capsule-height, 28px) + 12px);
+}
+
+/*
+ * 有 strip 时正文回到基础顶距：让开 tab 行的职责已由上面那条 padding 承担，
+ * 若正文再叠一份 `.cowriter-doc-pane:has(.cowriter-doc-tab-segment)`(:672) 的 92px，
+ * tab 行的 28px 会被重复计入（实测首行 y=124.5→若不回调补丁后将达 172.5）。
+ * 这里写在 .cowriter-doc-session-layer（:672 的后代）上：自定义属性靠继承覆盖，
+ * 更深元素直接胜出，与 :672 无特异性之争。效果是「有 strip 时正文相对 strip 的位置恒定」——
+ * 单/多文档同为 strip 底缘 + 64px（实测 32.5→96.5 与 80.5→144.5）。
+ */
+.cowriter-doc-session-layer:has(.cowriter-doc-subdoc-strip) {
+  --cowriter-rich-editor-top-gap: 22px;
+  --cowriter-rich-editor-content-inset-top: 64px;
 }
 
 .cowriter-doc-subdoc-entry {
@@ -1647,6 +1674,61 @@ html[data-theme="dark"] .cowriter-doc-pane-kebab:hover {
   width: 100%;
   max-width: none;
   align-self: stretch;
+}
+
+/*
+ * ── 内嵌文档的浮动大纲：把「滚动容器」这份变量契约补给 core 的两个容器 ──
+ *
+ * 大纲的 sticky 钉住线（floatingOutline.css）算式是
+ *     top = -inset-top + top-gap + outline-top - rest-offset
+ * 其中 `-inset-top + top-gap` 恒等于**所在滚动容器的 padding-top 的相反数**（.cowriter-rich-editor-wrap
+ * 的 padding-top 正是 inset-top - top-gap），所以这两个变量在这里不是「正文留白」，而是
+ * 「告诉大纲：我这个滚动容器的 padding-top 是多少」。core 的两个内嵌容器不是 .cowriter-rich-editor-wrap，
+ * 拿不到 :1750 那份变量，必须按各自真实 padding-top 补一份，否则钉住线会按 42px 的假设算错位。
+ * outline-top / rest-offset / width 沿用与主文档一致的观感值。
+ */
+
+/* paper：core 给的 padding 是 96px（左右被上面那条覆写成 54/38，上下仍是 96） */
+.cowriter-doc-pane-body--paper .paper-subdoc-embed {
+  --cowriter-rich-editor-content-inset-top: 96px;
+  --cowriter-rich-editor-top-gap: 0px;
+  --flowdoc-outline-top: -10px;
+  --flowdoc-outline-rest-offset: 60px;
+  --flowdoc-outline-width: 240px;
+}
+
+/*
+ * flowbase：core 把横向内距全放在子 .editor-wrapper 上（padding:24px 24px 96px），容器自身 padding 为 0
+ * —— 于是 gutter（内容左缘 − 滚动容器左缘）实测为 0，低于 FloatingOutline 的 MIN_GUTTER(16px) 硬门槛，
+ * 大纲根本画不出来。把横向内距上提到容器（与 paper 那条 54/38 同款做法），子级横向归零：
+ * 正文左缘仍是 54px 不变，但这 54px 现在落在滚动容器的 padding 里，gutter 随之 = 54。
+ * 上下仍由子级的 24/96 负责，故容器 padding-top 仍是 0，钉住线契约不受影响。
+ */
+.cowriter-doc-pane .flowbase-subdoc-embed {
+  padding-left: 54px;
+  padding-right: 38px;
+  --cowriter-rich-editor-content-inset-top: 0px;
+  --cowriter-rich-editor-top-gap: 0px;
+  --flowdoc-outline-top: -10px;
+  --flowdoc-outline-rest-offset: 60px;
+  --flowdoc-outline-width: 240px;
+}
+
+.cowriter-doc-pane .flowbase-subdoc-embed > .editor-wrapper {
+  padding-left: 0;
+  padding-right: 0;
+}
+
+/*
+ * strip 路径复用 .cowriter-rich-editor-wrap，于是也吃到了 :1785 那条「多文档 tab」的 13px 钉住线。
+ * 但那条是为「wrap 顶在 pane 顶、正文要从悬浮 tab 条底下滚过」准备的；内嵌文档的 wrap 起点在
+ * 胶囊行之下（实测 y≈80），tab 条根本不在它上方，套用会让钉住线平白下移 23px。收回基准值 -10px。
+ * 特异性 (0,4,0) > 被覆盖者 (0,3,0)，不靠源码顺序。
+ */
+.cowriter-doc-pane:has(.cowriter-doc-tab-segment)
+  .cowriter-doc-pane-body--subdoc
+  .cowriter-rich-editor-wrap {
+  --flowdoc-outline-top: -10px;
 }
 
 /* 正文区顶/底：仅均匀渐变；Paper 底条在 PDF/HTML 视口内 */
