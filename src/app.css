@@ -6880,18 +6880,29 @@ html[data-theme="dark"] .cobrowser-bar .browser-tab-close:hover {
 }
 .cobrowser-bar .browser-tab-new svg {
   display: block;
+  /* 自成层：＋ 钉右后自身带一层遮挡底（::before，见下面那对左右钉规则），那层会盖在按钮的
+     行内内容之上——图标必须显式抬到它上面，否则横向滚时「＋」自己被自己的遮挡底吃掉。
+     与模式切换器把两颗按钮抬到渐变之上（.cowriter-doc-catalog-inline-btn 的 z-index:1）同理。 */
+  position: relative;
+  z-index: 1;
 }
 /* 未选中态的「灰底胶囊轨道」：Cowriter/Coplanner 的未选中标签本身是透明的，灰色胶囊感来自
    容器 .cowriter-doc-tabs-scroll 的浅底。而 cowriter-desktop.css:1321/1325 用
    :not(:has(.cowriter-doc-tab-segment)) 把非文档 tab 场景（含 cobrowser）的轨道底清成透明，
    于是 cobrowser 未选中标签成了「透明叠透明」、没有灰底，和 Cowriter 看起来不一样。
    这里按 .cobrowser-bar 作用域把灰底轨道补回来（取值与 .cowriter-doc-tabs-scroll 完全一致），
-   选择器加到 3 个 class 以压过那条 :not(:has()) 覆盖。仅视觉、不动宽度策略。 */
-.cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scroll {
-  background: var(--color-bg-muted, #f3f4f6);
+   选择器加到 3 个 class 以压过那条 :not(:has()) 覆盖。仅视觉、不动宽度策略。
+
+   轨道底色收进一个变量：钉在两端的元素（模式切换器、＋）要拿同一个色做遮挡底，
+   分头写死两遍迟早分叉——尤其暗色那支是个 color-mix，肉眼比不出差半档。 */
+.cobrowser-bar {
+  --cobrowser-tabs-track-bg: var(--color-bg-muted, #f3f4f6);
 }
-html[data-theme="dark"] .cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scroll {
-  background: color-mix(in srgb, var(--color-bg) 72%, var(--color-border));
+html[data-theme="dark"] .cobrowser-bar {
+  --cobrowser-tabs-track-bg: color-mix(in srgb, var(--color-bg) 72%, var(--color-border));
+}
+.cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scroll {
+  background: var(--cobrowser-tabs-track-bg);
 }
 .browser-addressbar {
   display: flex;
@@ -7000,36 +7011,71 @@ html[data-theme="dark"] .cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scr
   gap: 4px;
   min-width: 0;
 }
-/* 标签条：[滚动标签区][＋ 钉右]。基类 .cowriter-doc-tabs 无 display，这里让它成 flex 行；
-   ＋ flex:none 钉右恒可见，标签区收缩到极限后进横向滚动。模式切换器留在滚动轨道里靠 sticky 钉左。 */
-.cobrowser-bar .cowriter-doc-tabs {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-/* 中段滚动区：flex 不 grow（标签不多时保持 fit-content，＋ 紧跟其后）、可 shrink 到 0 以下
-   （标签多时收缩到可用宽度、内容溢出→由 --overflowing 打开的 overflow-x:auto 横向滚动）。
-   **min-width:0 是关键**：没有它 flex 子项不会被压到内容宽度以下，整条会被撑爆、元素戳出容器
-   —— 这正是「＋/标签戳出去」老 bug 的根因之一（另一半是从不加 --overflowing，scroll 恒 visible）。 */
-.cobrowser-bar .cowriter-doc-tabs > .cowriter-doc-tabs-scroll {
-  flex: 0 1 auto;
-  min-width: 0;
-}
-/* ＋ 钉右不缩；父级 .cowriter-doc-tabs 是 pointer-events:none（见 cowriter-desktop.css 的
-   `.cowriter-doc-floating-bar > .cowriter-doc-tabs`），直接子项要显式收回 auto 才可点
-   —— 基类只给 .cowriter-doc-tabs-scroll 收回了，＋ 移到 flex 层后要补上。 */
-.cobrowser-bar .cowriter-doc-tabs > .browser-tab-new {
-  flex: 0 0 auto;
-  pointer-events: auto;
-}
-/* 模式切换器钉左：cobrowser 无 tab-segment，基类那条 `:not(:has(tab-segment))` 把目录列压成了
-   position:static（见 cowriter-desktop.css:2048，同为 (0,3,0) 且晚于 app.css 加载）——横向滚时它会
-   随标签滚走。这里用 4 类选择器 (0,4,0) 稳压过去，改回 sticky:left 钉在滚动视口左端（与 Cowriter
-   目录列同款）；灰底（--combo 那条规则仍生效）自遮挡下方掠过的标签。 */
+/* ── 标签轨道两端各钉一个：左 = 模式切换器，右 = ＋。**两端同一种做法** ────────────────
+   都留在滚动轨道 .cobrowser-tabs-track 内（＋ 排在标签之后），靠 position:sticky 钉在滚动视口的
+   对应一侧，于是两者都在灰底胶囊**之内**——不是胶囊外另起的独立按钮。标签太多时中段照常横向滚，
+   标签从两端的钉子下面掠过，由钉子自带的灰底遮掉。
+   .cowriter-doc-tabs 保持基类的块级布局（scroll 自己就是 width:fit-content + max-width:100%），
+   不再改成 flex 行——＋ 回到轨道内之后没有第二个 flex 子项要摆了。
+
+   模式切换器：cobrowser 无 tab-segment，基类那条 `:not(:has(tab-segment))` 把目录列压成了
+   position:static（cowriter-desktop.css，同为 (0,3,0) 且晚于 app.css 加载）——横向滚时它会随标签
+   滚走。这里用 4 类选择器 (0,4,0) 稳压过去；灰底由 --combo 那条规则提供。 */
 .cobrowser-bar .cowriter-doc-tabs-scroll .cobrowser-tabs-track .cowriter-doc-catalog-in-track {
   position: sticky;
   left: 0;
   z-index: 4;
+}
+/* ＋ 同款钉右（选择器同深度 (0,4,0)、z-index 同为 4：一对左右钉，规则理应对称）。
+   sticky + right:0 的行为正是要的三态：标签不多时不触发偏移，＋ 就紧跟在最后一个标签后面；
+   标签多到溢出时它被拉回视口右缘常驻；滚到底时又回到自然位置，不会盖住最后一个标签。 */
+.cobrowser-bar .cowriter-doc-tabs-scroll .cobrowser-tabs-track .browser-tab-new {
+  position: sticky;
+  right: 0;
+  z-index: 4;
+}
+/* 遮挡底：横向滚时标签会从 ＋ 下面掠过，得有一层不透明的轨道底把它们吃掉。
+   **不能靠按钮自己的 background**：按钮是 border-radius:999px 的圆钮，圆外那四个角是漏的，
+   底下掠过的选中标签（白底+描边）会从左上/左下两个角尖里透出来一牙月牙。所以遮挡底做成
+   矩形伪元素，向左多铺一段渐隐（与模式切换器右缘那段渐变镜像，免得出现一条硬切边）。
+   只在 --overflowing 时铺：没溢出时右邻并无标签可遮，反而会把最后一个标签的右端染灰。
+   pointer-events:none 是必须的——这块伪元素越出按钮盒 28px 压在标签上，不关掉就等于把那一条
+   标签的点击吃成「新建标签页」。 */
+.cobrowser-bar .cowriter-doc-tabs-scroll--overflowing .browser-tab-new::before {
+  content: "";
+  position: absolute;
+  z-index: 0;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  width: calc(100% + var(--cowriter-doc-catalog-fade-past-edge, 28px));
+  pointer-events: none;
+  /* 实色段严格铺满按钮自身（宽=胶囊高），越出的那 28px 才开始渐隐 */
+  background: linear-gradient(
+    to left,
+    var(--cobrowser-tabs-track-bg) 0,
+    var(--cobrowser-tabs-track-bg) var(--cowriter-doc-tab-capsule-height, 28px),
+    color-mix(in srgb, var(--cobrowser-tabs-track-bg) 42%, transparent)
+      calc(var(--cowriter-doc-tab-capsule-height, 28px) + 10px),
+    transparent 100%
+  );
+}
+/* hover 圆：基类 .browser-tab-new:hover 的底色恰好就是灰底轨道同色，在这一栏里本就等于没反应；
+   钉右之后更是被上面那层遮挡底压住看不见。改用 ::after 画在遮挡底之上（同为 z-index auto 的
+   定位伪元素，靠 ::before → ::after 的绘制顺序压过去），取值与模式切换器两颗按钮 / 关闭键同一档。 */
+.cobrowser-bar .cobrowser-tabs-track .browser-tab-new::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  pointer-events: none;
+  transition: background 0.15s ease;
+}
+.cobrowser-bar .cobrowser-tabs-track .browser-tab-new:hover::after {
+  background: color-mix(in srgb, var(--cobrowser-tabs-track-bg), #000 14%);
+}
+html[data-theme="dark"] .cobrowser-bar .cobrowser-tabs-track .browser-tab-new:hover::after {
+  background: color-mix(in srgb, var(--cobrowser-tabs-track-bg), #fff 12%);
 }
 .cobrowser-actions {
   display: flex;

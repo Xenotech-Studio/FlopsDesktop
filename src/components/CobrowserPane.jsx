@@ -1793,46 +1793,47 @@ export default function CobrowserPane({
                   </div>
                 );
               })}
+              {/* 「＋」与左侧模式切换器**同一种钉法**：留在滚动轨道里（排在标签之后），靠 sticky:right
+                  钉在滚动视口右端 —— 它因此始终在灰底胶囊**之内**，而不是胶囊外另起的一颗独立按钮。
+                  横向滚时标签从它下面掠过，由它自带的灰底 + 左缘渐变遮掉（见 app.css 那对左右钉规则）。 */}
+              <button
+                type="button"
+                className="browser-tab-new"
+                onClick={() => {
+                  // 「＋」优先建**本机**标签页 —— 你面前这台机器上的浏览器，走近路那条。
+                  //
+                  // 但「优先」得有资格验证：只有本机确实以执行端身份在线且上报了 executor.browser，
+                  // 服务器才路由得到它。否则退回当前正在看的那台 —— 宁可开在别处（看得见、能用），
+                  // 也不能发给一个路由不到的 id 然后静默失败。
+                  //
+                  // 落点与当前视图不同才切视图：不然新标签开在这台、画面还停在另一台，点了像没反应。
+                  void (async () => {
+                    const home = localCanHostBrowser ? localDeviceId : targetDeviceId;
+                    if (!home) {
+                      setCmdError("找不到可用的浏览器执行端：这台机器没有以执行端身份在线，也没有其它可用设备。");
+                      return;
+                    }
+                    if (home !== targetDeviceId) setViewTargetOverride(home);
+                    const res = await sendCmdTo(home, "tab.new", { url: HOME_URL });
+                    if (!cmdPayload(res)) {
+                      setCmdError(
+                        home === localDeviceId
+                          ? "新建标签页失败：本机执行端没有响应（服务器转发不到）。"
+                          : `新建标签页失败：${deviceNameOf(home)} 没有响应。`,
+                      );
+                      return;
+                    }
+                    await new Promise((r) => setTimeout(r, 1200));
+                    await fetchServerWindows();
+                  })();
+                }}
+                title="新建标签页"
+                aria-label="新建标签页"
+              >
+                <Plus size={15} />
+              </button>
             </div>
           </div>
-          {/* 「＋」钉在标签区右端外（flex 层，不进滚动区）：标签太多时中段横向滚、＋ 始终可见，
-              与左侧模式切换器 snap 在左端对称。标签不多时它就紧跟在标签后面（scroll 用 fit-content）。 */}
-          <button
-            type="button"
-            className="browser-tab-new"
-            onClick={() => {
-              // 「＋」优先建**本机**标签页 —— 你面前这台机器上的浏览器，走近路那条。
-              //
-              // 但「优先」得有资格验证：只有本机确实以执行端身份在线且上报了 executor.browser，
-              // 服务器才路由得到它。否则退回当前正在看的那台 —— 宁可开在别处（看得见、能用），
-              // 也不能发给一个路由不到的 id 然后静默失败。
-              //
-              // 落点与当前视图不同才切视图：不然新标签开在这台、画面还停在另一台，点了像没反应。
-              void (async () => {
-                const home = localCanHostBrowser ? localDeviceId : targetDeviceId;
-                if (!home) {
-                  setCmdError("找不到可用的浏览器执行端：这台机器没有以执行端身份在线，也没有其它可用设备。");
-                  return;
-                }
-                if (home !== targetDeviceId) setViewTargetOverride(home);
-                const res = await sendCmdTo(home, "tab.new", { url: HOME_URL });
-                if (!cmdPayload(res)) {
-                  setCmdError(
-                    home === localDeviceId
-                      ? "新建标签页失败：本机执行端没有响应（服务器转发不到）。"
-                      : `新建标签页失败：${deviceNameOf(home)} 没有响应。`,
-                  );
-                  return;
-                }
-                await new Promise((r) => setTimeout(r, 1200));
-                await fetchServerWindows();
-              })();
-            }}
-            title="新建标签页"
-            aria-label="新建标签页"
-          >
-            <Plus size={15} />
-          </button>
         </div>
         <div className="cowriter-doc-close-slot cobrowser-actions">
           <button
