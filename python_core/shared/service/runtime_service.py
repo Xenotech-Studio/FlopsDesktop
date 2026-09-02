@@ -5669,7 +5669,10 @@ class RuntimeService:
             cwd_path = self._resolve_subagent_cwd(cwd_input)
             if cwd_path.exists() and cwd_path.is_dir():
                 abs_cwd = str(cwd_path)
-        data = claude_cli.claude_read_native_session(abs_cwd, session_id)
+        # rounds_mode：弹窗查看默认 'current'（只回当前轮，修"运行中显示的不是当前轮"+ 长会话过线）；
+        # agent 自己的 subagent_get_session 不传 → 'all'（保持原行为不变）。'current'/'all' 见 claude_cli。
+        _rounds_mode = str(payload.get("rounds_mode") or "all").strip().lower()
+        data = claude_cli.claude_read_native_session(abs_cwd, session_id, rounds_mode=_rounds_mode)
         if not data:
             return {"ok": False, "error": f"Claude session not found: {session_id}", "session_id": session_id}
         all_blocks = data.pop("agent_blocks", []) or []

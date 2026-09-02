@@ -729,8 +729,59 @@ def claude_truncate_blocks_at_askuq(blocks: List[Dict[str, Any]]) -> List[Dict[s
     return blocks[: last_idx + 1]
 
 
-def claude_read_native_session(abs_cwd: Optional[str], session_id: str) -> Optional[Dict[str, Any]]:
-    """读取某 session 的完整 transcript → agent_blocks（复用同款 parser）。"""
+def _claude_line_is_real_user_prompt(o: Any) -> bool:
+    """transcript 行是否是**真实的用户提问**（本轮起点），而非工具结果回灌。
+
+    claude .jsonl 里 tool_result 也走 type=user 消息（content[].type=='tool_result'）——那不是
+    新一轮的提问。真实提问：type=user 且 content 是非空字符串，或 content 列表里**不含** tool_result
+    项（即纯 text 提问）。据此在运行中/完成的 transcript 里都能稳定切出"当前轮"。"""
+    if not isinstance(o, dict) or o.get("type") != "user":
+        return False
+    msg = o.get("message") if isinstance(o.get("message"), dict) else {}
+    content = msg.get("content")
+    if isinstance(content, str):
+        return bool(content.strip())
+    if isinstance(content, list):
+        if not content:
+            return False
+        return not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+    return False
+
+
+def _claude_slice_raw_by_rounds(raw: str, rounds_mode: str) -> Tuple[str, int, int]:
+    """按真实用户提问边界切 transcript 原文。
+
+    返回 (sliced_raw, total_rounds, shown_from_round)。rounds_mode:
+      - 'current'（默认）：只留**最后一个**真实 user 边界 → 末尾（本轮提问 + 其后全部步骤）；
+        运行中（.jsonl 持续追加）与完成后语义一致（完成后=最后一轮）。
+      - 'all'：整段不切（"加载更早"用）。
+    非 user 前导行（system/summary 等，边界 0 之前）在 current 模式下不返回（它们不属任何提问轮）。"""
+    lines = raw.splitlines()
+    starts: List[int] = []
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            o = json.loads(s)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if _claude_line_is_real_user_prompt(o):
+            starts.append(i)
+    total_rounds = len(starts)
+    if rounds_mode != "current" or not starts:
+        return raw, total_rounds, 0
+    last = starts[-1]
+    return "\n".join(lines[last:]), total_rounds, max(0, total_rounds - 1)
+
+
+def claude_read_native_session(
+    abs_cwd: Optional[str], session_id: str, rounds_mode: str = "all"
+) -> Optional[Dict[str, Any]]:
+    """读取某 session 的 transcript → agent_blocks（复用同款 parser）。
+
+    rounds_mode='current'：只回**当前轮**（最后一个真实 user 提问边界→末尾）——弹窗默认，避免长会话
+    整段过线、也修"运行中点开显示的不是当前轮"。'all'：整段（"加载更早"）。附 round_meta 供客户端翻页。"""
     sid = str(session_id or "").strip()
     if not sid:
         return None
@@ -751,7 +802,15 @@ def claude_read_native_session(abs_cwd: Optional[str], session_id: str) -> Optio
         return None
     raw = summary.pop("_raw", "")
     summary.pop("_mtime", None)
-    summary["agent_blocks"] = claude_stream_json_to_agent_blocks(raw)
+    mode = str(rounds_mode or "all").strip().lower()
+    sliced_raw, total_rounds, shown_from = _claude_slice_raw_by_rounds(raw, mode)
+    summary["agent_blocks"] = claude_stream_json_to_agent_blocks(sliced_raw)
+    summary["round_meta"] = {
+        "rounds_mode": "current" if mode == "current" else "all",
+        "total_rounds": total_rounds,
+        "shown_from_round": shown_from,               # current 模式=最后一轮下标；all=0
+        "has_more": mode == "current" and total_rounds > 1,  # 还有更早的轮次可「加载更早」
+    }
     return summary
 
 
