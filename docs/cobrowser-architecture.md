@@ -460,13 +460,21 @@ now - max(lastAgentAt, lastActivity) <= IDLE_TTL_MS → 跳过
 而不是被甩回整串的最左端。两层各算各的，但权威在 UI：
 
 - **UI（`pickFallbackTab`）**：按标签条**看到的顺序**（`allTabs`：sort_key / 拖拽序，且混着多台
-  执行端的标签）向左找第一个 `isCurrentDevice && live` 的，没有再向右找；批量关闭时排除同一批
-  里的其它标签。远端标签不算（选中它意味着切设备）、影子标签不算（**关闭不该顺手创建资源**，
-  见第六节）。结果随 `window.reap` 的 `activateAfter` 一起下发。
-- **执行端（`fallbackActiveWindowId`）**：UI 没给目标时（或 agent / GC / 崩溃等根本没有 UI 参与的
-  路径）按本机 `windowIds` 的位置左邻优先兜底。`window.reap` 里**先落位再销毁**，
-  `destroyWindow` 只在 `activeWindowId` 恰好是被销毁那个时才自己挑，于是不会先跳到别处再跳回来，
-  也只广播一次。
+  执行端的标签）向左找第一个 `isCurrentDevice` 的，没有再向右找；批量关闭时排除同一批里的
+  其它标签。**不要求它此刻有活实体**——用户心智里标签就是标签，"背后的 `WebContentsView` 建没
+  建出来"是实现细节，不该让左邻在视觉上被跳过去；落到影子标签就**就地恢复实体**（`window.reap`
+  带上 `activateAfterUrl`/`activateAfterOwner`，执行端按原 objectId + 原 url 走 `ensureSession`，
+  与点影子标签同一套）。这不违反第六节的"UI 不创建资源"：那条禁的是**自作主张**创建（面板一打开
+  就凭空开个 Bing），而这里是用户显式动作的直接延续，与他手点那一格等价。
+  远端标签仍然不算——选中它意味着**切设备**，那是另一个量级的动作。
+  结果随 `window.reap` 的 `activateAfter` 一起下发。
+- **执行端（`fallbackActiveWindowId`）**：UI 没给目标时（agent `tab.close` / idle GC /
+  `pruneDeadWindows` / 崩溃清理这些根本没有 UI 参与的路径）按本机 `windowIds` 的位置兜底，
+  但**先在左侧找有活 session 的**，都没有才退回位置上的左邻。与 UI 那条的差异是刻意的：
+  执行端手里没有服务端记录，对一个只剩 object 的标签，它自己恢复只能退化成 `HOME_URL`
+  （见 `ensureActiveWindow`），等于把用户的页面换成一张空白页；能带着正确 url 恢复的只有 UI。
+  `window.reap` 里**先落位（必要时先恢复）再销毁**，`destroyWindow` 只在 `activeWindowId` 恰好是
+  被销毁那个时才自己挑，于是不会先跳到别处再跳回来，也只广播一次。
 
 `agentWindowId` 不参与这套挑选：它指着被关窗口时置 `null`（= 回落视图那一个，既有语义），
 指着别的窗口时**一个字都不动**——agent 可能正在那儿填表单。

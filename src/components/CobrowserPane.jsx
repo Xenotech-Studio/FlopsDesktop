@@ -26,17 +26,18 @@ const CLOSE_TOMBSTONE_TTL_MS = 120 * 1000;
  *  且混着多台执行端的标签）。这件事只有这一层算得了：主进程的 windowIds 只是本机 attach 顺序，
  *  既不含别的设备的标签、也不知道用户拖成了什么样。
  *
- *  候选必须是**能就地顶上的**：同一台执行端（`isCurrentDevice`）且有活 session（`live`）。
- *   - 远端标签不算：选中它意味着切设备，那是另一个量级的动作，不该由"关个标签"顺手触发；
- *   - 影子标签不算：它没有实体，选中它等于**为了关一个标签而新建一个窗口**——
- *     UI 是消费者不是所有者，关闭动作不该凭空创建资源（见架构文档第六节）。
+ *  候选是**这台执行端上的标签**（`isCurrentDevice`），**不要求它此刻有活实体**：
+ *   - 影子标签照样算数。用户的心智里标签就是标签，"这一格背后的 WebContentsView 建没建出来"
+ *     是实现细节，不该让左邻在视觉上被跳过去。落到影子标签时**就地把实体恢复出来**（按原
+ *     objectId + 原 url 走 ensureSession，与点影子标签同一套，见 window.reap 的 activateAfter）。
+ *     这不违反"UI 不凭空创建资源"——这是用户显式动作（关标签）的直接延续，与他点那一格等价。
+ *   - 远端标签仍然不算：选中它意味着**切设备**，那是另一个量级的动作，不该由"关个标签"顺手触发。
  *   - 正在同一批被关掉的（closingGids）当然也不算。
- *  左边找不到就向右找（关掉的是最左那个时走这条）；两边都没有 → null，落成空态，
- *  剩下的影子/远端标签仍在条上，用户点一下即可。 */
+ *  左边找不到就向右找（关掉的是最左那个时走这条）；两边都没有 → null，落成空态。 */
 function pickFallbackTab(closed, list, closingGids) {
   const i = (list || []).findIndex((x) => x && x.globalId === closed.globalId);
   if (i < 0) return null;
-  const usable = (x) => x && !closingGids.has(x.globalId) && x.isCurrentDevice && x.live;
+  const usable = (x) => x && !closingGids.has(x.globalId) && x.isCurrentDevice;
   for (let k = i - 1; k >= 0; k--) if (usable(list[k])) return list[k];
   for (let k = i + 1; k < list.length; k++) if (usable(list[k])) return list[k];
   return null;
@@ -1165,9 +1166,16 @@ export default function CobrowserPane({
       // activateAfter：关掉的若正是当前选中那一格，把"该轮到谁"一并告诉执行端（标签条上的左邻，
       // 见 pickFallbackTab）。**跟着 reap 一起发**而不是事后补一条 tab.activate：那样会先看到
       // 执行端自己挑的窗口、再跳到我们要的那个，白闪一下。
+      //
+      // url / ownerConversationId 一并带上：左邻可能是**影子标签**（记录在、实体没建出来），
+      // 那边要按原 objectId + 原 url 就地恢复一个 session（与点影子标签同一套）。这两个字段
+      // 只有这一层有——执行端手里没有服务端记录，自己恢复只能退化成 HOME_URL，等于把用户的
+      // 页面换成一张空白页。
       void relayTo(t.executorId, "window.reap", {
         windowId: t.localId,
         activateAfter: activateAfter ? activateAfter.localId : "",
+        activateAfterUrl: activateAfter ? activateAfter.url || "" : "",
+        activateAfterOwner: activateAfter ? activateAfter.ownerConversationId || "" : "",
       }).then((r) => {
         if (!r || r.ok === false) {
           try {

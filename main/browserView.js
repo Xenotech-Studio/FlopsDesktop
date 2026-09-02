@@ -3818,18 +3818,28 @@ async function runCommand(command, a, gkey, ctx) {
       // 那个顺序算，这台机器算不出来。给不出目标（比如左右都没有本机活标签）时留空，
       // 由 fallbackActiveWindowId 按本机顺序兜底。
       const desiredNext = normalizeObjectId(a.activateAfter);
-      if (
-        desiredNext &&
-        desiredNext !== rid &&
-        conv.activeWindowId === rid &&
-        conv.windowIds.includes(desiredNext) &&
-        getWindow(desiredNext)
-      ) {
+      if (desiredNext && desiredNext !== rid && conv.activeWindowId === rid) {
         // **先落位再销毁**：destroyWindow 只在 activeWindowId 恰好是被销毁那个时才自己挑回落
         // 目标，先把它设成 UI 想要的，那一步就不会再改，并且**只广播一次**（不会先跳到别处
         // 再跳回来）。agent 指针不在这里动：它若指着被销毁的窗口，destroyWindow 会置 null，
         // 那是"回落到视图窗口"的既有语义；它若指着别的窗口，就更不该动。
-        conv.activeWindowId = desiredNext;
+        //
+        // 目标可能是**影子标签**（tab-object 有、活 session 没有：进程重启过、被 GC 回收过，
+        // 或它本来就是别处开的、本机从没建过实体）。标签存在就该能接替 —— 实体建没建出来是
+        // 实现细节，不该让用户眼里的左邻被跳过去。所以这里按原 objectId + UI 带来的原 url
+        // 就地恢复一个 session（ensureSession 保证 1:1，不会重复开），与点影子标签同一套。
+        let nextWin = getWindow(desiredNext);
+        if (!nextWin) {
+          const owner = String(a.activateAfterOwner || "").trim();
+          nextWin = ensureSession(desiredNext, {
+            ownerConvId: owner ? groupKeyOf(owner) : gkey,
+            url: String(a.activateAfterUrl || ""),
+          });
+        }
+        // attachWindowToConv 而不是直接写 activeWindowId：恢复出来的 object 可能还不在这一列的
+        // windowIds 里（影子标签本就没挂进来过），只设指针会得到一个"活动窗口不在窗口列表里"
+        // 的破状态。origin:"user" —— 这是用户关标签的直接延续，与他手点那一格等价。
+        if (nextWin) attachWindowToConv(gkey, nextWin.id, { active: true, origin: "user" });
       }
       if (target) {
         // **对话簿记全部交给 destroyWindow，这里一个字段都不许提前动。**
