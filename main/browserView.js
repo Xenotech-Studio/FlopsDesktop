@@ -1637,17 +1637,43 @@ function attachWindowToConv(cid, wid, { active = false, origin = "user" } = {}) 
 }
 
 /** 把窗口从某对话解引用；无任何对话再引用 → 销毁其 WebContentsView。 */
+/** 关掉/摘掉 `wid` 之后，这一列的视图该落到哪个窗口上。**左邻优先。**
+ *
+ *  旧行为是 `windowIds[0]`（整串的最左边），与用户开标签的方式对不上：新标签总是开在当前
+ *  标签的**右边**（父 → 子，`attachWindowToConv` 就是往后 push），所以关掉一个标签时，
+ *  直觉上该回到它**左边**那个 —— 那多半正是把它开出来的"父"标签。回落到队首等于每关一个
+ *  子标签就被甩回最左端，用户还得自己点回来。
+ *
+ *  取的是**位置**上的左邻（`windowIds` 就是这一列的排布顺序），不是时间上的最近使用：
+ *   - 左边逐个往前找第一个**有活 session**的；没有就向右找（被关的是最左那个时走这条）；
+ *   - 两边都没有活 session（都是等待恢复的 object）→ 退回位置上的左邻，点一下即可恢复；
+ *   - 一个都不剩 → null（空态）。
+ *
+ *  **调用点必须在从 windowIds 摘掉 wid 之前**：位置信息就在那个列表里，摘完就无从谈起"左邻"。 */
+function fallbackActiveWindowId(conv, wid) {
+  const list = Array.isArray(conv.windowIds) ? conv.windowIds : [];
+  const rest = list.filter((x) => x !== wid);
+  if (!rest.length) return null;
+  const i = list.indexOf(wid);
+  if (i < 0) return rest.includes(conv.activeWindowId) ? conv.activeWindowId : rest[0];
+  for (let k = i - 1; k >= 0; k--) if (list[k] !== wid && getWindow(list[k])) return list[k];
+  for (let k = i + 1; k < list.length; k++) if (list[k] !== wid && getWindow(list[k])) return list[k];
+  // 删掉下标 i 之后，i 之前的元素下标不变 —— 所以 rest[i-1] 就是位置上的左邻。
+  return rest[Math.max(0, i - 1)] || null;
+}
+
 function detachWindowFromConv(cid, wid) {
   const gkey = groupKeyOf(cid);
   const conv = convs.get(gkey);
   const win = getWindow(wid);
   if (conv) {
+    // 回落目标必须在摘掉它之前算（见 fallbackActiveWindowId）。
+    const wasActive = conv.activeWindowId === wid;
+    const nextActive = wasActive ? fallbackActiveWindowId(conv, wid) : null;
     conv.windowIds = conv.windowIds.filter((x) => x !== wid);
-    if (conv.activeWindowId === wid) {
-      conv.activeWindowId = conv.windowIds.length ? conv.windowIds[0] : null;
-    }
+    if (wasActive) conv.activeWindowId = nextActive;
     // agent 指针置 null 即回落视图那一个（agentWindowOf / ensureAgentWindow 都按 null 回落）。
-    // 比替它猜 windowIds[0] 稳：agent 的下一条命令会自己解析出该用哪个窗口。
+    // 比替它猜一个稳：agent 的下一条命令会自己解析出该用哪个窗口。
     if (conv.agentWindowId === wid) conv.agentWindowId = null;
     touchConv(gkey);
   }
@@ -1699,8 +1725,11 @@ function destroyWindow(wid, { forget = false } = {}) {
   const affected = [];
   for (const [cid, conv] of convs) {
     if (conv.windowIds.includes(wid) || conv.activeWindowId === wid || conv.agentWindowId === wid) {
+      // 左邻优先的回落，且必须在摘掉 wid 之前算（见 fallbackActiveWindowId）。
+      const wasActive = conv.activeWindowId === wid;
+      const nextActive = wasActive ? fallbackActiveWindowId(conv, wid) : null;
       conv.windowIds = conv.windowIds.filter((x) => x !== wid);
-      if (conv.activeWindowId === wid) conv.activeWindowId = conv.windowIds.length ? conv.windowIds[0] : null;
+      if (wasActive) conv.activeWindowId = nextActive;
       if (conv.agentWindowId === wid) conv.agentWindowId = null; // 回落视图指针，见 detachWindowFromConv
       affected.push(cid);
     }
@@ -1722,8 +1751,10 @@ function pruneDeadWindows() {
       windows.delete(wid);
       for (const [, conv] of convs) {
         if (conv.windowIds.includes(wid)) {
+          const wasActive = conv.activeWindowId === wid;
+          const nextActive = wasActive ? fallbackActiveWindowId(conv, wid) : null; // 左邻优先，摘之前算
           conv.windowIds = conv.windowIds.filter((x) => x !== wid);
-          if (conv.activeWindowId === wid) conv.activeWindowId = conv.windowIds.length ? conv.windowIds[0] : null;
+          if (wasActive) conv.activeWindowId = nextActive;
           if (conv.agentWindowId === wid) conv.agentWindowId = null; // 回落视图指针，见 detachWindowFromConv
         }
       }
@@ -3779,6 +3810,27 @@ async function runCommand(command, a, gkey, ctx) {
       const rid = normalizeObjectId(a.windowId != null ? a.windowId : a.id);
       if (!rid) return { ok: false, error: "window.reap: windowId is required" };
       const target = getWindow(rid);
+      // UI 指定的回落目标：标签条上那个"左邻"（见 CobrowserPane 的 pickFallbackTab）。
+      //
+      // 为什么由 UI 指定而不是全靠这边的 fallbackActiveWindowId：**顺序的权威在标签条那边**。
+      // 主进程的 windowIds 只是本机的 attach 顺序，而用户看到的一行里还混着别的执行端的标签、
+      // 影子标签，并且可以拖拽重排（sort_key 存在服务端）。"左边那一个"必须按用户眼睛看到的
+      // 那个顺序算，这台机器算不出来。给不出目标（比如左右都没有本机活标签）时留空，
+      // 由 fallbackActiveWindowId 按本机顺序兜底。
+      const desiredNext = normalizeObjectId(a.activateAfter);
+      if (
+        desiredNext &&
+        desiredNext !== rid &&
+        conv.activeWindowId === rid &&
+        conv.windowIds.includes(desiredNext) &&
+        getWindow(desiredNext)
+      ) {
+        // **先落位再销毁**：destroyWindow 只在 activeWindowId 恰好是被销毁那个时才自己挑回落
+        // 目标，先把它设成 UI 想要的，那一步就不会再改，并且**只广播一次**（不会先跳到别处
+        // 再跳回来）。agent 指针不在这里动：它若指着被销毁的窗口，destroyWindow 会置 null，
+        // 那是"回落到视图窗口"的既有语义；它若指着别的窗口，就更不该动。
+        conv.activeWindowId = desiredNext;
+      }
       if (target) {
         // **对话簿记全部交给 destroyWindow，这里一个字段都不许提前动。**
         // 它靠 `conv.windowIds.includes(wid)` 现算 affected 列表来决定广播给谁；先把 windowIds
@@ -3794,9 +3846,13 @@ async function runCommand(command, a, gkey, ctx) {
       // 被关掉的标签凭空复活成一个空白页。摘完自己广播（没有 destroyWindow 帮忙了）。
       const touched = [];
       for (const [cid, c] of convs) {
-        if (!c.windowIds.includes(rid)) continue;
+        // 判据与 destroyWindow 一致：windowIds 里没有、但指针还指着它的，也要修好并广播，
+        // 否则那一列会留着一个指向不存在窗口的 activeWindowId（标签条显示不出选中态）。
+        if (!c.windowIds.includes(rid) && c.activeWindowId !== rid && c.agentWindowId !== rid) continue;
+        const wasActive = c.activeWindowId === rid;
+        const nextActive = wasActive ? fallbackActiveWindowId(c, rid) : null; // 左邻优先，摘之前算
         c.windowIds = c.windowIds.filter((x) => x !== rid);
-        if (c.activeWindowId === rid) c.activeWindowId = c.windowIds.length ? c.windowIds[0] : null;
+        if (wasActive) c.activeWindowId = nextActive;
         if (c.agentWindowId === rid) c.agentWindowId = null;
         touched.push(cid);
       }

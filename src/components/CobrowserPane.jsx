@@ -15,6 +15,32 @@ const HOME_URL = "https://www.bing.com";
  *  （browserView.js reconcileEntities），留一倍余量。这不是"关闭多久后生效"，只是一个防呆上限——
  *  正常情况下墓碑早在实体消失、或该记录重新出现在服务端列表时就作废了。 */
 const CLOSE_TOMBSTONE_TTL_MS = 120 * 1000;
+
+/** 关掉 `closed` 之后，选中态该落到标签条上的哪一格。**左邻优先。**
+ *
+ *  对应用户开标签的方式：新标签总是开在当前标签的右边（父 → 子），所以关掉一个标签时，
+ *  直觉上回到它左边那个——多半正是把它开出来的"父"。旧行为落到整串的最左端，每关一个子标签
+ *  就被甩回队首。
+ *
+ *  **按标签条看到的顺序算**（传进来的 list 就是 allTabs：已经过 sort_key / 拖拽乐观序排好，
+ *  且混着多台执行端的标签）。这件事只有这一层算得了：主进程的 windowIds 只是本机 attach 顺序，
+ *  既不含别的设备的标签、也不知道用户拖成了什么样。
+ *
+ *  候选必须是**能就地顶上的**：同一台执行端（`isCurrentDevice`）且有活 session（`live`）。
+ *   - 远端标签不算：选中它意味着切设备，那是另一个量级的动作，不该由"关个标签"顺手触发；
+ *   - 影子标签不算：它没有实体，选中它等于**为了关一个标签而新建一个窗口**——
+ *     UI 是消费者不是所有者，关闭动作不该凭空创建资源（见架构文档第六节）。
+ *   - 正在同一批被关掉的（closingGids）当然也不算。
+ *  左边找不到就向右找（关掉的是最左那个时走这条）；两边都没有 → null，落成空态，
+ *  剩下的影子/远端标签仍在条上，用户点一下即可。 */
+function pickFallbackTab(closed, list, closingGids) {
+  const i = (list || []).findIndex((x) => x && x.globalId === closed.globalId);
+  if (i < 0) return null;
+  const usable = (x) => x && !closingGids.has(x.globalId) && x.isCurrentDevice && x.live;
+  for (let k = i - 1; k >= 0; k--) if (usable(list[k])) return list[k];
+  for (let k = i + 1; k < list.length; k++) if (usable(list[k])) return list[k];
+  return null;
+}
 /** 显示比例档位（page zoom）。<1 = 缩小 → 网页按更宽视口重排、窄面板里看到更多内容。
  *  与主进程 settings.normalizeCobrowserZoom 的 [0.25,1.5] clamp 相容。 */
 const ZOOM_LADDER = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25];
@@ -1094,7 +1120,7 @@ export default function CobrowserPane({
    *  「点了叉没反应，还变灰了」。确认后无论成败都放手 —— 删失败它会重新出现，
    *  宁可让用户看见「没删掉」，也不能假装删了。 */
   const closeOne = useCallback(
-    async (t) => {
+    async (t, activateAfter) => {
       const base = String(session?.server_base_url || "").replace(/\/+$/, "");
       const tok = String(session?.access_token || "").trim();
       const cid = String(conversationId || "").trim();
@@ -1136,7 +1162,13 @@ export default function CobrowserPane({
       // 「reap 的 HTTP 响应先于主进程 broadcastConvState 到达」这种常态时序。现在闪回由墓碑
       // 从判据上根治，这条 reap 回到它本来的身份：best-effort 的加速，失败就等 60s 对账。
       // 顺带把执行端离线时那 2.5 秒的干等也省了。
-      void relayTo(t.executorId, "window.reap", { windowId: t.localId }).then((r) => {
+      // activateAfter：关掉的若正是当前选中那一格，把"该轮到谁"一并告诉执行端（标签条上的左邻，
+      // 见 pickFallbackTab）。**跟着 reap 一起发**而不是事后补一条 tab.activate：那样会先看到
+      // 执行端自己挑的窗口、再跳到我们要的那个，白闪一下。
+      void relayTo(t.executorId, "window.reap", {
+        windowId: t.localId,
+        activateAfter: activateAfter ? activateAfter.localId : "",
+      }).then((r) => {
         if (!r || r.ok === false) {
           try {
             console.warn("[cobrowser] 实体回收未成功（已由 meta 关闭，等对账兜底）:", gid, r);
@@ -1162,7 +1194,14 @@ export default function CobrowserPane({
         gids.forEach((g) => next.add(g));
         return next;
       });
-      await Promise.all(items.map((t) => closeOne(t)));
+      // 只有「被关的正是当前选中那一格」才需要指定回落目标 —— 关别的标签时选中态本来就不该动
+      // （执行端那边同理：destroyWindow 只在 activeWindowId 命中被关窗口时才回落）。
+      // 批量关闭（关闭其他/左侧/右侧/全部）要把**同一批里的其它标签**排除在候选之外，
+      // 否则会回落到一个下一秒也要消失的标签上。
+      const closing = new Set(gids);
+      const activeItem = items.find((t) => t.isCurrentDevice && t.live && t.localId === activeId);
+      const fallback = activeItem ? pickFallbackTab(activeItem, allTabsRef.current || [], closing) : null;
+      await Promise.all(items.map((t) => closeOne(t, t === activeItem ? fallback : null)));
       // 这里曾等 600ms 再重拉：那时记录是**执行端**关完窗口后回头删的，要留一个往返的余量。
       // 现在删记录就是 closeOne 那次 POST 的直接结果（响应回来时服务端已经删干净了），
       // 等待没有任何意义 —— 立刻重拉，标签条收敛快一拍。
@@ -1191,7 +1230,7 @@ export default function CobrowserPane({
         return changed ? next : prev;
       });
     },
-    [closeOne, fetchServerWindows, canHostBrowser, targetDeviceId],
+    [closeOne, fetchServerWindows, canHostBrowser, targetDeviceId, activeId],
   );
 
   const onTabClose = useCallback((t) => closeTabs([t]), [closeTabs]);
