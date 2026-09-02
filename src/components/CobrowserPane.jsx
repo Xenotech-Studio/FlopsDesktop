@@ -444,11 +444,18 @@ export default function CobrowserPane({
    *
    *  这正是刚才那个 bug：把「＋」的落点直接钉成 localDeviceId，而本机压根不在注册表里
    *  （所以路由才会一直把视图推到远端），于是点「＋」既不落本机也不落远端，静默什么都没发生。 */
-  const localCanHostBrowser = useMemo(() => {
-    if (!localDeviceId) return false;
-    const d = (devices || []).find((x) => x.deviceId === localDeviceId);
-    return !!(d && d.online && Array.isArray(d.capabilities) && d.capabilities.includes("executor.browser"));
-  }, [devices, localDeviceId]);
+  /** 某台执行端此刻能不能托管浏览器（在线 + 上报了 executor.browser）。判据是**服务端的执行端
+   *  注册表**，不是本地推测 —— 见 localCanHostBrowser 的注释，那是同一条判据的本机特例。 */
+  const canHostBrowser = useCallback(
+    (eid) => {
+      if (!eid) return false;
+      const d = (devices || []).find((x) => x.deviceId === eid);
+      return !!(d && d.online && Array.isArray(d.capabilities) && d.capabilities.includes("executor.browser"));
+    },
+    [devices],
+  );
+
+  const localCanHostBrowser = useMemo(() => canHostBrowser(localDeviceId), [canHostBrowser, localDeviceId]);
 
   /** 刚被用户点叉、但服务端记录可能还没删干净的窗口（globalId）。
    *
@@ -466,6 +473,32 @@ export default function CobrowserPane({
 
   const [justClosed, setJustClosed] = useState(() => new Set());
   useEffect(() => setJustClosed(new Set()), [conversationId]);
+
+  /** justClosed 的对偶：刚点「＋」在服务端建好、但本地缓存的 serverWindows 还没拉到的记录
+   *  （globalId → {rec, at}）。
+   *
+   *  为什么需要它：开标签现在是「先写服务端 meta」，写完那一刻标签就**该**出现在标签条上了，
+   *  但客户端手上的 serverWindows 是 15s 一拍的快照。没有这层占位，用户点＋之后要盯着一个
+   *  没变化的标签条等一次往返（在线时还要再等执行端把 session 建出来才有实时标签兜底，
+   *  离线时则永远等不到）——观感就是"点了没反应"。
+   *
+   *  收口方式与 firstSeenLiveRef 同一套「被一轮拉取证伪就放手」：任何一次**在它之后发起**
+   *  的成功拉取回来后就丢掉这条占位，不管那次结果里有没有它。有 → 真身已到位，占位多余；
+   *  没有 → 记录已被别处删掉，占位不该赖着不走。 */
+  const [pendingOpen, setPendingOpen] = useState(() => new Map());
+  useEffect(() => setPendingOpen(new Map()), [conversationId]);
+  useEffect(() => {
+    if (!serverFetchedAt || !pendingOpen.size) return;
+    let changed = false;
+    const next = new Map(pendingOpen);
+    for (const [gid, v] of pendingOpen) {
+      if (serverFetchedAt > (v?.at || 0)) {
+        next.delete(gid);
+        changed = true;
+      }
+    }
+    if (changed) setPendingOpen(next);
+  }, [serverFetchedAt, pendingOpen]);
 
   /** **单行混排的完整窗口列表**：这个对话在**所有设备**上的窗口，一条也不漏。
    *
@@ -824,7 +857,12 @@ export default function CobrowserPane({
     const liveByGlobalId = new Map(tabs.map((t) => [`${targetDeviceId}:${t.id}`, t]));
     const seen = new Set();
     const out = [];
-    for (const w of serverWindows || []) {
+    // 服务端记录 + 刚建好还没拉到的占位（见 pendingOpen）。占位与真身同形（就是服务端回给
+    // 我们的那条记录本身），所以下面整套渲染/排序逻辑一视同仁，不必为它开分支。
+    const recs = [...(serverWindows || [])];
+    const known = new Set(recs.map((w) => String(w?.window_id || "")));
+    for (const [gid, v] of pendingOpen) if (v?.rec && !known.has(gid)) recs.push(v.rec);
+    for (const w of recs) {
       const gid = String(w?.window_id || "");
       if (!gid) continue;
       seen.add(gid);
@@ -902,7 +940,7 @@ export default function CobrowserPane({
       return ba - bb || va - vb || a.globalId.localeCompare(b.globalId);
     });
     return out.filter((t) => !justClosed.has(t.globalId));
-  }, [serverWindows, tabs, targetDeviceId, conversationId, justClosed, serverFetchedAt, pendingOrder]);
+  }, [serverWindows, tabs, targetDeviceId, conversationId, justClosed, serverFetchedAt, pendingOrder, pendingOpen]);
 
   // 镜像同步：拖拽回调经 allTabsRef 读当前列表（见上面的声明注释）。
   allTabsRef.current = allTabs;
@@ -1074,6 +1112,74 @@ export default function CobrowserPane({
   );
 
   const onTabClose = useCallback((t) => closeTabs([t]), [closeTabs]);
+
+  /** 「＋」新建标签页：**meta 先行**，与关闭对称。
+   *
+   *    POST /windows/open（服务端分配 window_id、写记录）→ 乐观占位，标签当场出现
+   *      → 服务端已 fire-and-forget 把 tab.new 推给那台执行端，实体由它自己建
+   *
+   *  **前端不再自己发 tab.new**：那条推送由服务端在写完 meta 之后发（见 server.py 的
+   *  _cobrowser_push_tab_new），带着同一个 window_id，于是实体与记录天然是同一条 tab-object。
+   *  前端再发一次只会重复。
+   *
+   *  落点选择照旧：优先本机（你面前这台的浏览器，走近路），本机没资格才退回当前正在看的那台。
+   *  落点与当前视图不同就切视图 —— 不然新标签开在这台、画面还停在另一台，点了像没反应。
+   *
+   *  **离线拦截放在这里**：meta 先行意味着即使那台机器不在线，记录也会写成功、标签也会出现，
+   *  只是它是个影子（没有实体，点一下才恢复）。那在「用户刚刚说我要开一个新标签页」这个意图
+   *  下是个坏结果 —— 他要的是一个**能用**的页面。所以在线与否在这里拦，而不是让服务端拒绝：
+   *  服务端那条写入对「别的路径（比如已经存在的记录）」仍然必须与在线状态无关。 */
+  const openNewTab = useCallback(async () => {
+    const base = String(session?.server_base_url || "").replace(/\/+$/, "");
+    const tok = String(session?.access_token || "").trim();
+    const cid = String(conversationId || "").trim();
+    const home = localCanHostBrowser ? localDeviceId : targetDeviceId;
+    if (!home) {
+      setCmdError("找不到可用的浏览器执行端：这台机器没有以执行端身份在线，也没有其它可用设备。");
+      return;
+    }
+    if (!canHostBrowser(home)) {
+      setCmdError(
+        home === localDeviceId
+          ? "新建标签页失败：本机执行端没有在线（服务器转发不到）。"
+          : `新建标签页失败：${deviceNameOf(home)} 当前不在线。`,
+      );
+      return;
+    }
+    if (!base || !tok || !cid) return;
+    if (home !== targetDeviceId) setViewTargetOverride(home);
+    let rec = null;
+    try {
+      const res = await fetch(`${base}/api/cobrowser/windows/open`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
+        body: JSON.stringify({ conversation_id: cid, device_id: home, url: HOME_URL }),
+      });
+      if (!res.ok) {
+        setCmdError("新建标签页失败（服务器未接受）。");
+        return;
+      }
+      rec = (await res.json())?.window || null;
+    } catch {
+      setCmdError("新建标签页失败（网络不通）。");
+      return;
+    }
+    const gid = String(rec?.window_id || "");
+    if (gid) setPendingOpen((prev) => new Map(prev).set(gid, { rec, at: Date.now() }));
+    // 立刻重拉一次让真身尽早顶上占位；实体那边由服务端推的 tab.new 建，稍后经 broadcastConvState
+    // 变成实时标签（同一个 globalId，allTabs 里就地从虚线变实线，不会多出一格）。
+    await fetchServerWindows();
+  }, [
+    session?.server_base_url,
+    session?.access_token,
+    conversationId,
+    localCanHostBrowser,
+    localDeviceId,
+    targetDeviceId,
+    canHostBrowser,
+    deviceNameOf,
+    fetchServerWindows,
+  ]);
 
   // 切设备落地：targetDeviceId 已经是目标机器了，这时才发激活命令（sendCmd 此刻按新 isCross 分流）。
   // tab.new 带 windowId 走 ensureSession —— 活着就复用、死了就按原 objectId + 原 owner 分区恢复，
@@ -1798,34 +1904,7 @@ export default function CobrowserPane({
               <button
                 type="button"
                 className="browser-tab-new"
-                onClick={() => {
-                  // 「＋」优先建**本机**标签页 —— 你面前这台机器上的浏览器，走近路那条。
-                  //
-                  // 但「优先」得有资格验证：只有本机确实以执行端身份在线且上报了 executor.browser，
-                  // 服务器才路由得到它。否则退回当前正在看的那台 —— 宁可开在别处（看得见、能用），
-                  // 也不能发给一个路由不到的 id 然后静默失败。
-                  //
-                  // 落点与当前视图不同才切视图：不然新标签开在这台、画面还停在另一台，点了像没反应。
-                  void (async () => {
-                    const home = localCanHostBrowser ? localDeviceId : targetDeviceId;
-                    if (!home) {
-                      setCmdError("找不到可用的浏览器执行端：这台机器没有以执行端身份在线，也没有其它可用设备。");
-                      return;
-                    }
-                    if (home !== targetDeviceId) setViewTargetOverride(home);
-                    const res = await sendCmdTo(home, "tab.new", { url: HOME_URL });
-                    if (!cmdPayload(res)) {
-                      setCmdError(
-                        home === localDeviceId
-                          ? "新建标签页失败：本机执行端没有响应（服务器转发不到）。"
-                          : `新建标签页失败：${deviceNameOf(home)} 没有响应。`,
-                      );
-                      return;
-                    }
-                    await new Promise((r) => setTimeout(r, 1200));
-                    await fetchServerWindows();
-                  })();
-                }}
+                onClick={() => void openNewTab()}
                 title="新建标签页"
                 aria-label="新建标签页"
               >
@@ -2184,14 +2263,7 @@ export default function CobrowserPane({
                 className="webpage-header-subtab-dropdown__item"
                 onClick={() => {
                   setTabMenu(null);
-                  void (async () => {
-                    const home = localCanHostBrowser ? localDeviceId : targetDeviceId;
-                    if (!home) return;
-                    if (home !== targetDeviceId) setViewTargetOverride(home);
-                    await sendCmdTo(home, "tab.new", { url: HOME_URL });
-                    await new Promise((r) => setTimeout(r, 1200));
-                    await fetchServerWindows();
-                  })();
+                  void openNewTab();
                 }}
               >
                 <Plus size={12} className="cobrowser-tab-ctx-dropdown__icon" /> 新建标签页
