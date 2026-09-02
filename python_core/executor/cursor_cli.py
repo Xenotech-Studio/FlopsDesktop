@@ -9,6 +9,7 @@ Headless 调用是**裸命令 + 顶层选项**：``cursor-agent -p --output-form
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import time
@@ -397,39 +398,74 @@ def persist_cursor_session(cwd_path: Path, cwd_input: str, session_id: str, prom
         f.write(json.dumps(record, ensure_ascii=True) + "\n")
 
 
-def _cursor_tool_result_output(obj: Dict[str, Any]) -> str:
-    """尽力从 cursor tool_call 完成事件里取输出文本（字段形态未在本机实测，多路兜底）。"""
-    for k in ("output", "result", "stdout", "content"):
-        v = obj.get(k)
-        if isinstance(v, str) and v.strip():
-            return v
-        if isinstance(v, dict):
-            for kk in ("output", "stdout", "content", "text"):
-                vv = v.get(kk)
-                if isinstance(vv, str) and vv.strip():
-                    return vv
-    tc = obj.get("tool_call")
-    if isinstance(tc, dict):
-        for _k, inner in tc.items():
-            if isinstance(inner, dict):
-                for kk in ("result", "output", "stdout", "content"):
-                    vv = inner.get(kk)
-                    if isinstance(vv, str) and vv.strip():
-                        return vv
+def _cursor_result_to_text(res: Any) -> str:
+    """把 tool_call.{xxxToolCall}.result.{success|error} 的结果体转成一行/一段可读输出。
+
+    实测(2026-09-02)：shell 的 success 有 stdout/stderr/exitCode；glob 等是结构化 dict(files/totalFiles…)。
+    优先取 stdout(+stderr)，否则常见文本字段，再否则 compact json 截断兜底。"""
+    if isinstance(res, str):
+        return res
+    if isinstance(res, dict):
+        out = res.get("stdout")
+        if isinstance(out, str) and out.strip():
+            err = res.get("stderr")
+            return out + (("\n" + err) if isinstance(err, str) and err.strip() else "")
+        for kk in ("output", "content", "text", "message"):
+            vv = res.get(kk)
+            if isinstance(vv, str) and vv.strip():
+                return vv
+        try:
+            return json.dumps(res, ensure_ascii=False)[:2000]
+        except (TypeError, ValueError):
+            return ""
     return ""
 
 
+def _cursor_tool_result_output(obj: Dict[str, Any]) -> Tuple[str, bool]:
+    """从 cursor tool_call 完成事件取 (输出文本, 成功bool)。
+
+    实测真实形态：``tool_call.{xxxToolCall}.result.{success|error}``（success/error 二选一，决定成败）。
+    旧版 / 顶层字段作兜底。"""
+    tc = obj.get("tool_call")
+    if isinstance(tc, dict):
+        for _k, inner in tc.items():
+            if not isinstance(inner, dict):
+                continue
+            res = inner.get("result")
+            if isinstance(res, dict):
+                if "error" in res:
+                    return _cursor_result_to_text(res.get("error")), False
+                if "success" in res:
+                    return _cursor_result_to_text(res.get("success")), True
+            # 少数无 result 包裹时 inner 直接带 stdout 等
+            direct = _cursor_result_to_text(inner)
+            if direct:
+                return direct, True
+    for k in ("output", "result", "stdout", "content"):
+        v = obj.get(k)
+        if isinstance(v, str) and v.strip():
+            return v, obj.get("subtype") != "error"
+        if isinstance(v, dict):
+            txt = _cursor_result_to_text(v)
+            if txt:
+                return txt, obj.get("subtype") != "error"
+    return "", obj.get("subtype") != "error"
+
+
 def cursor_agent_blocks_init() -> Dict[str, Any]:
-    """增量构建 cursor 子 agent block 数组的状态（含 assistant 累计去重用的 assistant_emitted）。"""
-    return {"blocks": [], "assistant_emitted": "", "_last_tool": None}
+    """增量构建 cursor 子 agent block 数组的状态（assistant 累计去重用 assistant_emitted；
+    tool_index 按 call_id 配对 started↔completed，_last_tool 作无 call_id 时的兜底）。"""
+    return {"blocks": [], "assistant_emitted": "", "_last_tool": None, "tool_index": {}}
 
 
 def cursor_feed_agent_blocks(obj: Dict[str, Any], state: Dict[str, Any]) -> bool:
     """喂一条 cursor stream-json 对象，原地更新 state['blocks']；有变化返回 True。
 
-    与 claude 同构产出 {type:'text'|'tool', ...}。assistant 文本走与流式相同的累计快照去重，
-    增量并入末尾文本块（被工具块打断后自然起新文本块）；tool_call started 产出工具块入参，
-    completed/result/error 尽力回填输出（字段形态待 cursor 执行端实测）。
+    与 claude 同构产出 {type:'text'|'thinking'|'tool', ...}：
+    - assistant 文本走与流式相同的累计快照去重，增量并入末尾文本块（被工具/思考块打断后自然起新块）；
+    - thinking(subtype=delta) 是**增量碎片**，直接 concat 进末尾思考块（claude 无此独立事件，此处补齐）；
+    - tool_call started 产出工具块入参并按 call_id 登记；completed 按 call_id（并行多工具时不错配）
+      回填 result，成败由 result.{success|error} 决定。
     """
     t = obj.get("type")
     if t == "assistant":
@@ -441,23 +477,41 @@ def cursor_feed_agent_blocks(obj: Dict[str, Any], state: Dict[str, Any]) -> bool
                 state["blocks"].append({"type": "text", "content": delta})
             return True
         return False
-    if t == "tool_call" and obj.get("subtype") == "started":
-        name, args = _extract_cursor_tool_call_name_args(obj)
-        blk = {
-            "type": "tool",
-            "tool_name": name or "tool",
-            "arguments": json.dumps(args or {}, ensure_ascii=False),
-            "result": None,
-            "status": "running",
-        }
-        state["blocks"].append(blk)
-        state["_last_tool"] = blk
-        return True
-    if t == "tool_call" and obj.get("subtype") in ("completed", "result", "finished", "success", "error"):
-        blk = state.get("_last_tool")
+    if t == "thinking":
+        txt = obj.get("text")
+        if isinstance(txt, str) and txt:
+            if state["blocks"] and state["blocks"][-1].get("type") == "thinking":
+                state["blocks"][-1]["content"] += txt
+            else:
+                state["blocks"].append({"type": "thinking", "content": txt})
+            return True
+        return False
+    if t == "tool_call":
+        st = obj.get("subtype")
+        cid = obj.get("call_id")
+        if st == "started":
+            name, args = _extract_cursor_tool_call_name_args(obj)
+            blk = {
+                "type": "tool",
+                "tool_name": name or "tool",
+                "arguments": json.dumps(args or {}, ensure_ascii=False),
+                "result": None,
+                "status": "running",
+            }
+            state["blocks"].append(blk)
+            state["_last_tool"] = blk
+            if isinstance(cid, str) and cid:
+                state.setdefault("tool_index", {})[cid] = blk
+            return True
+        # 完成/结果：优先按 call_id 配对（cursor 会并行多个 started 再逐个 completed），回退最近工具块
+        blk = None
+        if isinstance(cid, str) and cid:
+            blk = state.get("tool_index", {}).get(cid)
+        if not isinstance(blk, dict):
+            blk = state.get("_last_tool")
         if isinstance(blk, dict) and blk.get("status") == "running":
-            out = _cursor_tool_result_output(obj)
-            blk["result"] = {"stdout": out, "success": obj.get("subtype") != "error"}
+            out, success = _cursor_tool_result_output(obj)
+            blk["result"] = {"stdout": out, "success": success}
             blk["status"] = "completed"
             return True
     return False
@@ -515,3 +569,181 @@ def extract_cursor_stream_json_text(raw_stdout: str) -> str:
     if joined.strip():
         return joined
     return last_result or ""
+
+
+# ── Cursor 原生会话存储读取（弹窗"查看对话"用，与 claude get_claude_agent_session 对齐）────────
+# 落盘位置：~/.cursor/projects/<slug>/agent-transcripts/<sid>/<sid>.jsonl（另有 chats/<hash>/<sid>/store.db
+# 是 SQLite，本模块不用它）。slug = cwd 去前导 '/' 再把 '/' 与 '.' 换成 '-'（与 claude 编码同规则）。
+# 转写格式 ≠ 实时 stream-json：每行 {role:'user'|'assistant', message:{content:[块]}}，块为
+# {type:'text',text} / {type:'tool_use',name,input}。**tool_result 不落盘** → 工具块只有入参、状态直接
+# completed(best-effort)。每个 role=='user' 行都是**真实一轮**（正文包 <user_query>/<image_files>），
+# 无 claude 那种 tool_result 伪装成 user，故当前轮边界 = 最后一个 role=='user' 行。
+
+def cursor_projects_root() -> Path:
+    """~/.cursor/projects 根目录。"""
+    return Path.home() / ".cursor" / "projects"
+
+
+def cursor_encode_cwd(abs_cwd: str) -> str:
+    """把绝对 cwd 编码成 ~/.cursor/projects 下的目录名（去前导 '/'，'/' 与 '.' → '-'）。"""
+    s = str(abs_cwd or "").rstrip("/").lstrip("/")
+    return re.sub(r"[/.]", "-", s)
+
+
+def _cursor_transcript_file_for_sid(abs_cwd: Optional[str], session_id: str) -> Optional[Path]:
+    """定位某会话的转写 jsonl。给 cwd 先按 slug 直取；否则扫所有 project 目录找 agent-transcripts/<sid>/。"""
+    root = cursor_projects_root()
+    if not root.is_dir():
+        return None
+    sid = str(session_id or "").strip()
+    if not sid:
+        return None
+    if abs_cwd:
+        p = root / cursor_encode_cwd(abs_cwd) / "agent-transcripts" / sid / f"{sid}.jsonl"
+        if p.is_file():
+            return p
+    try:
+        for proj in root.iterdir():
+            if not proj.is_dir():
+                continue
+            p = proj / "agent-transcripts" / sid / f"{sid}.jsonl"
+            if p.is_file():
+                return p
+    except OSError:
+        return None
+    return None
+
+
+def _cursor_transcript_line_is_real_user(o: Any) -> bool:
+    """转写行是否是真实用户一轮（本轮起点）。cursor 转写里 role=='user' 即真实轮（无 tool_result 伪装）。"""
+    return isinstance(o, dict) and o.get("role") == "user"
+
+
+_CURSOR_USER_QUERY_RE = re.compile(r"<user_query>\s*(.*?)\s*</user_query>", re.DOTALL)
+
+
+def _cursor_clean_user_text(content: Any) -> str:
+    """从 user 行 message.content 取干净的提问文本：优先 <user_query>…</user_query> 内文，
+    否则去掉 <timestamp>…</timestamp> 后的剩余文本（图片轮回落到 <image_files> 标记的简述）。"""
+    if not isinstance(content, list):
+        return ""
+    raw = "".join(
+        b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"
+    )
+    m = _CURSOR_USER_QUERY_RE.search(raw)
+    if m:
+        return m.group(1).strip()
+    cleaned = re.sub(r"<timestamp>.*?</timestamp>", "", raw, flags=re.DOTALL).strip()
+    return cleaned
+
+
+def _cursor_first_user_query(raw: str) -> str:
+    """切片内第一条真实用户提问的干净文本（作 prompt_preview）。"""
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            o = json.loads(s)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if _cursor_transcript_line_is_real_user(o):
+            txt = _cursor_clean_user_text((o.get("message") or {}).get("content"))
+            if txt:
+                return txt[:200] + ("..." if len(txt) > 200 else "")
+    return ""
+
+
+def _cursor_slice_transcript_by_rounds(raw: str, rounds_mode: str) -> Tuple[str, int, int]:
+    """按真实用户边界切转写。返回 (sliced_raw, total_rounds, shown_from_round)。
+    'current'：最后一个 role=='user' 行 → 末尾（本轮提问 + 其后全部）；'all'：整段。"""
+    lines = raw.splitlines()
+    starts: List[int] = []
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            o = json.loads(s)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if _cursor_transcript_line_is_real_user(o):
+            starts.append(i)
+    total_rounds = len(starts)
+    if rounds_mode != "current" or not starts:
+        return raw, total_rounds, 0
+    last = starts[-1]
+    return "\n".join(lines[last:]), total_rounds, max(0, total_rounds - 1)
+
+
+def cursor_transcript_to_agent_blocks(raw: str) -> List[Dict[str, Any]]:
+    """把转写 jsonl 构建成与 claude 同构的 agent_blocks（text/thinking/tool）。
+
+    只取 role=='assistant' 行的 content：text→文本块，tool_use→工具块（入参齐、无结果、状态 completed），
+    thinking→思考块（转写通常不含，兜底支持）。role=='user' 行不产块（与 claude 一致，提问另作 preview）。"""
+    blocks: List[Dict[str, Any]] = []
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            o = json.loads(s)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if o.get("role") != "assistant":
+            continue
+        content = (o.get("message") or {}).get("content")
+        if not isinstance(content, list):
+            continue
+        for b in content:
+            if not isinstance(b, dict):
+                continue
+            bt = b.get("type")
+            if bt == "text":
+                txt = b.get("text")
+                if isinstance(txt, str) and txt.strip():
+                    blocks.append({"type": "text", "content": txt})
+            elif bt == "thinking":
+                th = b.get("thinking") or b.get("text")
+                if isinstance(th, str) and th.strip():
+                    blocks.append({"type": "thinking", "content": th})
+            elif bt == "tool_use":
+                blocks.append({
+                    "type": "tool",
+                    "tool_name": str(b.get("name") or "tool").strip().lower() or "tool",
+                    "arguments": json.dumps(b.get("input") or {}, ensure_ascii=False),
+                    "result": None,        # 转写不落 tool_result → best-effort 无结果
+                    "status": "completed",
+                })
+    return blocks
+
+
+def cursor_read_native_session(
+    abs_cwd: Optional[str], session_id: str, rounds_mode: str = "all"
+) -> Optional[Dict[str, Any]]:
+    """读取某 cursor 会话转写 → agent_blocks（与 claude_read_native_session 同形，供弹窗查看）。
+
+    rounds_mode='current'：只回当前轮（最后一个真实 user 边界→末尾）——弹窗默认；'all'：整段。附 round_meta。"""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return None
+    path = _cursor_transcript_file_for_sid(abs_cwd, sid)
+    if path is None:
+        return None
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    mode = str(rounds_mode or "all").strip().lower()
+    sliced_raw, total_rounds, shown_from = _cursor_slice_transcript_by_rounds(raw, mode)
+    return {
+        "session_id": sid,
+        "agent_blocks": cursor_transcript_to_agent_blocks(sliced_raw),
+        "prompt_preview": _cursor_first_user_query(sliced_raw),
+        "round_meta": {
+            "rounds_mode": "current" if mode == "current" else "all",
+            "total_rounds": total_rounds,
+            "shown_from_round": shown_from,
+            "has_more": mode == "current" and total_rounds > 1,
+        },
+    }

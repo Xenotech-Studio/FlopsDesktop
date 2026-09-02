@@ -5697,13 +5697,48 @@ class RuntimeService:
         return data
 
     def get_cursor_agent_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Cursor 原生 transcript 格式待逆向；Phase 1b 暂不支持读取内容。"""
-        return {
-            "ok": False,
-            "error": "查看 cursor 会话内容暂未支持（cursor 原生存储格式待适配）；可用 subagent_find_sessions 列会话并 subagent_continue 续接。",
-            "agent_type": "cursor",
-            "session_id": str(payload.get("session_id") or "").strip(),
-        }
+        """读取某 cursor 会话转写（~/.cursor/projects/<slug>/agent-transcripts/<sid>/<sid>.jsonl），按 mode
+        取子集。与 get_claude_agent_session 同形：block schema 对齐 → runtime/服务端/前端全部复用。"""
+        session_id = str(payload.get("session_id") or "").strip()
+        if not session_id:
+            raise RuntimeErrorResponse(400, "session_id is required for subagent_get_session")
+        cwd_input = str(payload.get("cwd") or "").strip()
+        abs_cwd: Optional[str] = None
+        if cwd_input:
+            cwd_path = self._resolve_subagent_cwd(cwd_input)
+            if cwd_path.exists() and cwd_path.is_dir():
+                abs_cwd = str(cwd_path)
+        # rounds_mode：弹窗默认 'current'（只回当前轮，最后一个真实 user 边界→末尾）；agent 自取不传→'all'。
+        _rounds_mode = str(payload.get("rounds_mode") or "all").strip().lower()
+        data = cursor_cli.cursor_read_native_session(abs_cwd, session_id, rounds_mode=_rounds_mode)
+        if not data:
+            return {
+                "ok": False,
+                "error": f"Cursor session not found: {session_id}",
+                "session_id": session_id,
+                "agent_type": "cursor",
+            }
+        all_blocks = data.pop("agent_blocks", []) or []
+
+        def _int(v, d=0):
+            try:
+                return int(v)
+            except (TypeError, ValueError):
+                return d
+
+        # 复用 claude 的 block 选择器（schema 通用：text/thinking/tool），mode=outline/range/grep/full
+        selection = claude_cli.claude_select_agent_blocks(
+            all_blocks,
+            mode=str(payload.get("mode") or "outline"),
+            offset=_int(payload.get("offset")),
+            limit=_int(payload.get("limit")),
+            tail=_int(payload.get("tail")),
+            keyword=str(payload.get("keyword") or ""),
+            context=_int(payload.get("context")),
+        )
+        running = session_id in self._running_agent_session_ids("cursor")
+        data.update({"ok": True, "agent_type": "cursor", "running": running, **selection})
+        return data
 
     def _conv_crypto_lock(self, conversation_id: str) -> threading.Lock:
         """取该对话的拉取锁（首用即建）。同一对话的并发 _fetch 串行化 → 合并成一次 GET。"""
