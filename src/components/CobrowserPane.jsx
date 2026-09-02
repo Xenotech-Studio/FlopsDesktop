@@ -503,6 +503,10 @@ export default function CobrowserPane({
     closedTombstonesRef.current = new Map();
   }, [conversationId]);
 
+  /** refreshState 的 ref 镜像（赋值点在 refreshState 声明之后）。closeTabs 关完标签要主动
+   *  收敛一次执行端视图态，而它声明在前，只能经 ref 取。 */
+  const refreshStateRef = useRef(null);
+
   /** justClosed 的对偶：刚点「＋」在服务端建好、但本地缓存的 serverWindows 还没拉到的记录
    *  （globalId → {rec, at}）。
    *
@@ -1163,6 +1167,21 @@ export default function CobrowserPane({
       // 现在删记录就是 closeOne 那次 POST 的直接结果（响应回来时服务端已经删干净了），
       // 等待没有任何意义 —— 立刻重拉，标签条收敛快一拍。
       await fetchServerWindows();
+      // 再主动读一次执行端的视图态（tabs / activeId）。正常情况下这是多余的：实体销毁时主进程
+      // 会广播 conv 状态，渲染层订阅那条广播。但这一层**不能只靠广播**——广播漏一次（本文件
+      // 就因此出过「页面切走了、标签却不消失、还没有任何标签显示选中」），UI 就会一直停在旧
+      // 快照上，而本机路径没有任何轮询会把它拉回来。关标签是低频的显式动作，多一次往返换一个
+      // 确定收敛的终态，值。走 ref 镜像是因为 refreshState 声明在本回调之后（依赖数组在渲染期
+      // 求值，直接引用会撞 TDZ），且它的身份每轮都会变，进依赖数组会引起无谓的重建。
+      //
+      // **执行端不在线就别读**：get_state 走统一命令出口，失败会弹一条「读取状态失败」——
+      // 而"执行端离线也能关掉标签"恰恰是这次改造的招牌，关成功了却弹个红字是自己打自己。
+      // 离线时也没什么可收敛的：那边根本没有活 session。
+      if (canHostBrowser(targetDeviceId)) {
+        try {
+          await refreshStateRef.current?.();
+        } catch (_e) {}
+      }
       setJustClosed((prev) => {
         const next = new Set(prev);
         let changed = false;
@@ -1172,7 +1191,7 @@ export default function CobrowserPane({
         return changed ? next : prev;
       });
     },
-    [closeOne, fetchServerWindows],
+    [closeOne, fetchServerWindows, canHostBrowser, targetDeviceId],
   );
 
   const onTabClose = useCallback((t) => closeTabs([t]), [closeTabs]);
@@ -1351,6 +1370,11 @@ export default function CobrowserPane({
       }
     } catch (_e) {}
   }, [sendCmd]);
+
+  // ref 镜像：closeTabs 声明在 refreshState 之前（关标签后要主动收敛一次视图态），
+  // 依赖数组在渲染期求值，直接引用会撞 TDZ；且 refreshState 的身份每轮都变，进依赖数组会
+  // 让 closeTabs → 各处回调连锁重建（本文件别处已因这类 churn 出过抽搐问题）。
+  refreshStateRef.current = refreshState;
 
   // 订阅主进程状态广播（导航 / 标签 / 接管态），按本会话 groupKey 过滤。跨机时以 relay 帧为准，不订本机。
   //

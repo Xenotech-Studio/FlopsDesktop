@@ -1690,9 +1690,15 @@ function destroyWindow(wid, { forget = false } = {}) {
   } catch (_e) {}
   windows.delete(wid);
   // 从所有引用它的对话里摘除，修活动，广播。
+  //
+  // **调用方注意：别在调用本函数之前先把 wid 从 conv.windowIds 里摘掉。** 下面这个 affected
+  // 列表是现算的，它同时决定了「广播给哪些对话」——提前摘干净，affected 就是空的，视图确实
+  // 变了却一条广播都不发，渲染层于是永远停在旧快照上（死标签不消失、activeId 指着不存在的窗口）。
+  // 判据额外认 active/agent 指针：万一某个对话的 windowIds 已被别处摘掉、指针却还指着它，
+  // 这里也要修好并广播，而不是把一个悬空指针留在那儿。
   const affected = [];
   for (const [cid, conv] of convs) {
-    if (conv.windowIds.includes(wid)) {
+    if (conv.windowIds.includes(wid) || conv.activeWindowId === wid || conv.agentWindowId === wid) {
       conv.windowIds = conv.windowIds.filter((x) => x !== wid);
       if (conv.activeWindowId === wid) conv.activeWindowId = conv.windowIds.length ? conv.windowIds[0] : null;
       if (conv.agentWindowId === wid) conv.agentWindowId = null; // 回落视图指针，见 detachWindowFromConv
@@ -3773,9 +3779,19 @@ async function runCommand(command, a, gkey, ctx) {
       const rid = normalizeObjectId(a.windowId != null ? a.windowId : a.id);
       if (!rid) return { ok: false, error: "window.reap: windowId is required" };
       const target = getWindow(rid);
-      // 没有活 session 也要把 id 从各对话的窗口列里摘掉：留着那条悬挂引用，
-      // ensureActiveWindow 下次会照着它 ensureSession(HOME_URL)，把一个已经被关掉的标签
-      // 凭空复活成一个空白页。
+      if (target) {
+        // **对话簿记全部交给 destroyWindow，这里一个字段都不许提前动。**
+        // 它靠 `conv.windowIds.includes(wid)` 现算 affected 列表来决定广播给谁；先把 windowIds
+        // 摘干净，affected 就是空的，于是**一条 broadcastConvState 都发不出去** —— 原生视图确实
+        // 销毁了、活动窗口也确实回落到了邻近那个，但渲染层对此一无所知：它手里的 tabs 还留着
+        // 那条已死的标签、activeId 还指着那个已经不存在的窗口。用户看到的就是
+        // 「页面瞬间没了并切到隔壁，标签却不消失，而且没有任何标签显示为选中」。
+        destroyWindow(rid, { forget: false });
+        return { ok: true, reaped: true, window_id: globalWindowId(rid), local_id: rid, windowId: rid };
+      }
+      // 没有活 session：object 可能还挂在某些对话的 windowIds 里（影子引用）。这条必须自己摘 ——
+      // 留着那条悬挂引用，ensureActiveWindow 下次会照着它 ensureSession(HOME_URL)，把一个已经
+      // 被关掉的标签凭空复活成一个空白页。摘完自己广播（没有 destroyWindow 帮忙了）。
       const touched = [];
       for (const [cid, c] of convs) {
         if (!c.windowIds.includes(rid)) continue;
@@ -3784,12 +3800,9 @@ async function runCommand(command, a, gkey, ctx) {
         if (c.agentWindowId === rid) c.agentWindowId = null;
         touched.push(cid);
       }
-      if (target) destroyWindow(rid, { forget: false }); // 内部会再广播一次，幂等
-      else {
-        applyBounds();
-        for (const cid of touched) broadcastConvState(cid);
-      }
-      return { ok: true, reaped: !!target, window_id: globalWindowId(rid), local_id: rid, windowId: rid };
+      if (touched.length) applyBounds();
+      for (const cid of touched) broadcastConvState(cid);
+      return { ok: true, reaped: false, window_id: globalWindowId(rid), local_id: rid, windowId: rid };
     }
     case "window.unshare": {
       const target = groupKeyOf(a.conversationId != null ? a.conversationId : ctx.conversationId);
