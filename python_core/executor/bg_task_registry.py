@@ -37,6 +37,53 @@ _DEFAULT_LOG_TAIL_BYTES = 2048
 _DETAIL_TAIL_LINES = 3  # 任务详情弹窗只展示末 N 行（执行端就截断，省 wire 流量）
 _WAIT_TIMEOUT_CAP_SECONDS = 180.0
 _SHUTDOWN_GRACE_SECONDS_DEFAULT = 2.0
+# P3：_watch_proc 有界等待的轮询间隔（原 _PtyJob.wait 是 0.05s；这里 watcher 层稍放宽即可）。
+_WATCH_POLL_INTERVAL_SECONDS = 0.2
+# P2：PID 存活审计线程扫描周期。兜住 watcher 漏终态化（主进程真的死了但 wait 收不到/线程异常）。
+_LIVENESS_AUDIT_INTERVAL_SECONDS = 60.0
+
+
+def _pid_alive(pid: int) -> bool:
+    """跨平台 PID 存活探测。**仅作辅助**——主判恒用 ``proc.poll()``（PtyJob/subprocess 通用、
+    能拿退出码）；本函数用于 proc 句柄缺失、或 waitpid 因 reparent/ECHILD 收不到时的兜底判死。
+
+    判死方向必须保守（宁可判活不可误判死，否则会把还在跑的任务熄灯，且不可恢复）：
+      - POSIX：``os.kill(pid,0)`` —— 存在返 True（含未 reap 的 zombie）；ProcessLookupError→False；
+        PermissionError（存在但无权）→ True；其它 OSError → 保守 True。
+      - Windows：OpenProcess(QUERY_LIMITED_INFORMATION) + GetExitCodeProcess==STILL_ACTIVE；
+        打不开且 GetLastError==ERROR_INVALID_PARAMETER(87,无此 pid)→死，其余（权限等）→保守 True。
+      - 探测本身抛错 / pid<=0 → 一律保守 True。
+    """
+    if pid <= 0:
+        return True
+    if _IS_WINDOWS:
+        try:
+            import ctypes  # 局部 import：仅 Windows 用到，避免 POSIX 端多余依赖
+            k32 = ctypes.windll.kernel32
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            ERROR_INVALID_PARAMETER = 87
+            h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not h:
+                return k32.GetLastError() != ERROR_INVALID_PARAMETER
+            try:
+                code = ctypes.c_ulong()
+                if k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return code.value == STILL_ACTIVE
+                return True
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OSError, OverflowError, ValueError):
+        return True
 
 
 def default_task_log_dir() -> Path:
@@ -136,6 +183,12 @@ class BgTaskRegistry:
             target=self._gc_loop, name="bg-task-gc", daemon=True
         )
         self._gc_thread.start()
+        # P2：PID 存活审计线程 —— 周期性把「进程已死但 watcher 没能终态化」的 running 条目强制收尾，
+        # 断掉「僵尸 running 条目每次重连被重申 → 服务端假 ⏳」的根。与 _gc_thread 同生命周期。
+        self._audit_thread = threading.Thread(
+            target=self._liveness_audit_loop, name="bg-task-liveness-audit", daemon=True
+        )
+        self._audit_thread.start()
         # 注册 atexit 让进程退出时杀掉自己起的 bg 任务
         atexit.register(self._atexit_shutdown)
 
@@ -684,61 +737,132 @@ class BgTaskRegistry:
         if isinstance(got, dict) and got:
             self.update_task_fields(task_id, got)
 
+    def _wait_proc_bounded(self, proc: Any, task_id: str) -> Optional[int]:
+        """P3：有界等待子进程退出。原来直接 ``proc.wait()`` 无 timeout —— _PtyJob.wait 是 waitpid
+        轮询，直接子进程（登录 shell）被长命前台孙进程拖着不退时可**永不返回**；进程被 reparent 后
+        waitpid 也可能收不到。这里改成 poll 轮询 + PID 存活双判：
+
+          - ``proc.poll()`` 给出退出码 → 立即返回（正常路径，语义与原 wait 完全一致，返回真实退出码）；
+          - poll 恒 None 但 OS 层该 PID 已不存在（reparent/ECHILD）→ 判死返回 None，交定稿路径收尾；
+          - 直接子进程**确实还活着**（如 shell 在等一个 7 天的前台 dev-server）→ poll None + PID 存活
+            → 继续等（这是**真的在跑**，不该误杀；这类"进程活着但已被放弃"的收敛属绝对时龄兜底范畴，
+            不在 P2/P3 的 PID 存活语义内，见交付说明）。
+        进程退出前遇到解释器 shutdown 也返回（None），交由 shutdown/atexit 收尾。"""
+        pid = int(getattr(proc, "pid", 0) or 0)
+        while not self._shutdown_event.is_set():
+            try:
+                rc = proc.poll()
+            except Exception as e:
+                # poll 本身抛错（句柄异常等）：无法再等，判死收尾，避免线程永久卡死
+                print(f"[bg_task_registry] poll failed for {task_id}: {e}", file=sys.stderr)
+                return None
+            if rc is not None:
+                return rc
+            if pid > 0 and not _pid_alive(pid):
+                return None
+            time.sleep(_WATCH_POLL_INTERVAL_SECONDS)
+        return None
+
+    def _finalize_running_task(
+        self, task_id: str, exit_code: Optional[int], *, forced: bool = False
+    ) -> bool:
+        """把一个任务**定稿并发 task_finished**。``_watch_proc``（正常退出）与 PID 审计线程（强制收尾）
+        共用这一段——同一把锁、同一套字段、同一条发送路径，杜绝两路径状态/次序不一致。
+
+        幂等靠记录里的 ``_finalized`` 标记（锁内一次性置位）：谁先拿到锁谁定稿，另一方直接返回 False。
+        与 stop() 不抢：stop() 只置 killing/killed + 杀进程，定稿仍由本方（经 watcher/审计）完成；这里读
+        当前 status，killing/killed → 终态 killed，否则 exited —— 保持原 _watch_proc 的映射不变。"""
+        ended_at = _now_iso()
+        ended_at_ts = time.time()
+        with self._lock:
+            r = self._tasks.get(task_id)
+            if r is None or r.get("_finalized"):
+                return False
+            r["_finalized"] = True
+            prev_status = r.get("status")
+            r["status"] = "killed" if prev_status in ("killing", "killed") else "exited"
+            r["exit_code"] = int(exit_code) if exit_code is not None else None
+            r["ended_at"] = ended_at
+            r["ended_at_ts"] = ended_at_ts
+            r["runtime_seconds"] = max(0, int(ended_at_ts - r.get("started_at_ts", ended_at_ts)))
+            r.pop("_proc", None)
+            rt = r.get("_reader_thread")
+            lf = r.get("_log_fp")
+            ev = r.get("_finished_event")
+        # adopt() 路径（PTY）：等 reader 把残余输出刷完再关句柄，保证 emit 读到完整 log tail；有孙进程
+        # 占住 tty 时 join 超时即返回，不无限等。锁外做（join/close 可能阻塞，不能占着 self._lock）。
+        if rt is not None:
+            try:
+                rt.join(timeout=5.0)
+            except Exception:
+                pass
+        if lf is not None:
+            try:
+                lf.close()
+            except Exception:
+                pass
+        # 收尾钩子先跑（子 agent 在这里解析 session_id / 结论摘要 / 待答问题），保证这些字段赶得上
+        # 同一条 task_finished；再置 finished_event，让 wait_task 拿到的也是定稿快照。
+        self._run_finalize_hook(task_id)
+        if ev is not None:
+            ev.set()
+        # 尝试发送；发送失败时记录留在表里（_finished_emitted 未置），下次重连 _reemit_pending_finished 重发。
+        self._emit_finished(task_id)
+        if forced:
+            print(
+                f"[bg_task_registry] liveness-audit force-finalized dead task {task_id} "
+                f"(exit={exit_code}) —— watcher 未能终态化，审计线程兜底",
+                file=sys.stderr,
+            )
+        return True
+
     def _watch_proc(self, task_id: str) -> None:
         with self._lock:
             rec = self._tasks.get(task_id)
         if rec is None:
             return
         proc = rec["_proc"]
-        try:
-            exit_code = proc.wait()
-        except Exception as e:
-            exit_code = -1
-            print(f"[bg_task_registry] wait failed for {task_id}: {e}", file=sys.stderr)
+        exit_code = self._wait_proc_bounded(proc, task_id)
+        self._finalize_running_task(task_id, exit_code)
 
-        # adopt() 路径（PTY + run_via_user_shell）：主进程退出后，等 reader 线程把 PTY 里剩余输出
-        # 刷进日志文件，再关掉 log 句柄，保证随后 emit 读到的 log tail 完整。有孙进程占住 tty 时
-        # join 会超时——主进程已退，task_finished 照发，不无限等。spawn() 路径无这两个键，跳过。
-        rt = rec.get("_reader_thread")
-        if rt is not None:
+    # ── P2：PID 存活审计（兜住 watcher 漏终态化的僵尸 running 条目）──────────────
+    def _liveness_audit_loop(self) -> None:
+        # 启动延迟一会儿再首次扫，避开冷启动时与 watcher 抢锁（与 _gc_loop 同款节奏）
+        if self._shutdown_event.wait(min(60.0, _LIVENESS_AUDIT_INTERVAL_SECONDS)):
+            return
+        while not self._shutdown_event.is_set():
             try:
-                rt.join(timeout=5.0)
-            except Exception:
-                pass
-        lf = rec.get("_log_fp")
-        if lf is not None:
-            try:
-                lf.close()
-            except Exception:
-                pass
+                self._liveness_audit_once()
+            except Exception as e:
+                print(f"[bg_task_registry] liveness audit error: {e}", file=sys.stderr)
+            if self._shutdown_event.wait(_LIVENESS_AUDIT_INTERVAL_SECONDS):
+                return
 
-        ended_at = _now_iso()
-        ended_at_ts = time.time()
-        runtime_seconds = max(0, int(ended_at_ts - rec.get("started_at_ts", ended_at_ts)))
+    def _liveness_audit_once(self) -> None:
+        """遍历 running 条目，把**进程已死却没终态化**的强制收尾。主判 proc.poll()（跨平台、带退出码），
+        辅判 _pid_alive()（proc 句柄缺失/reparent 兜底）。判活的一律不动（含"进程真活着但已被放弃"——
+        那不在本审计的 PID 存活语义内）。锁内只取轻量快照，poll/kill 与 finalize 都在锁外做，避免占锁阻塞。"""
+        candidates: List[tuple] = []  # (tid, proc, pid)
         with self._lock:
-            r = self._tasks.get(task_id)
-            if r is not None:
-                prev_status = r.get("status")
-                if prev_status in ("killing", "killed"):
-                    final_status = "killed"
-                else:
-                    final_status = "exited"
-                r["status"] = final_status
-                r["exit_code"] = int(exit_code) if exit_code is not None else None
-                r["ended_at"] = ended_at
-                r["ended_at_ts"] = ended_at_ts
-                r["runtime_seconds"] = runtime_seconds
-                r.pop("_proc", None)
-                ev = r.get("_finished_event")
-            else:
-                ev = None
-        # 收尾钩子先跑（子 agent 在这里解析 session_id / 结论摘要 / 待答问题），保证这些字段
-        # 赶得上同一条 task_finished；再置 finished_event，让 wait_task 拿到的也是定稿快照。
-        self._run_finalize_hook(task_id)
-        if ev is not None:
-            ev.set()
-        # 尝试发送；发送失败时记录留在表里，下次 set_async_event_sender 重接会重发
-        self._emit_finished(task_id)
+            for tid, r in self._tasks.items():
+                if r.get("status") != "running" or r.get("_finalized"):
+                    continue
+                candidates.append((tid, r.get("_proc"), int(r.get("pid") or 0)))
+        for tid, proc, pid in candidates:
+            dead = False
+            exit_code: Optional[int] = None
+            if proc is not None:
+                try:
+                    rc = proc.poll()
+                except Exception:
+                    rc = None
+                if rc is not None:
+                    dead, exit_code = True, rc
+            # proc 缺失、或 poll 恒 None 时的兜底：OS 层 PID 已不存在 → 判死（exit 未知）
+            if not dead and (proc is None or pid > 0) and not _pid_alive(pid):
+                dead, exit_code = True, None
+            if dead:
+                self._finalize_running_task(tid, exit_code, forced=True)
 
     # ── 查询 ────────────────────────────────────────────────────────────
     def list_tasks(self, *, include_running_only: bool = False) -> List[Dict[str, Any]]:
