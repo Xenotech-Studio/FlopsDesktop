@@ -1,7 +1,7 @@
 /**
  * CoWriter 打开文档：内嵌 subdoc 不单独占标签，应打开锚点并切换内嵌 tab。
  */
-import { fetchFlowdocTxItemGetJson } from "../flowdoc/txItemSharedFetch.js";
+import { fetchFlowdocTxItemGetJson, invalidateFlowdocTxItemJson } from "../flowdoc/txItemSharedFetch.js";
 
 /** Agent 创建/删除/promote subdoc 后刷新 Paper 顶栏胶囊（与 FlowDoc FlopsFullChatPanel 一致） */
 const FLOPS_SUBDOC_MUTATION_TOOLS = new Set([
@@ -49,6 +49,9 @@ export function dispatchCowriterAnchorSubdocsRefreshForToolResult(toolName, rawR
   }
   for (const aid of anchors) {
     if (!aid) continue;
+    // 工具是在服务端直接改的锚点 meta.subdocs，没经过本端任何写路径，8s 读缓存不会自动作废；
+    // 不先作废，下面派发的刷新事件里那次 getItem 就可能又拿回旧列表（新建的 subdoc 不显示）。
+    invalidateFlowdocTxItemJson(aid);
     window.dispatchEvent(new CustomEvent("flowdocAnchorSubdocsRefresh", { detail: { anchorDocId: aid } }));
   }
 }
