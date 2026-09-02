@@ -314,7 +314,8 @@ const IDLE_TTL_MS = (() => {
   const min = Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_MIN;
   return Math.max(5, Math.min(24 * 60, min)) * 60 * 1000;
 })();
-let gcTimer = null;
+// 常驻维护心跳的句柄（60s 一拍：实体对账 + 分频的 idle GC）。见 startMaintenanceTimer。
+let maintenanceTimer = null;
 
 const MUTATING_COMMANDS = new Set([
   "navigate",
@@ -1225,6 +1226,77 @@ async function fetchConvRecords(convId) {
   }
 }
 
+/** 拉「本执行端名下现存的 window_id 全集」（跨对话）。**对账的输入面。**
+ *
+ *  与 fetchConvRecords 的分工：那条按对话查、要完整记录去恢复某一个窗口；这条按执行端查、
+ *  只要 id，问的是「我手上这些实体，meta 还认哪些」。必须**跨对话**——本机实体分散在多个
+ *  对话里，按单个对话查得到的是局部集合，拿它去对账会把别的对话的窗口全判成多余。
+ *
+ *  **返回 null = 这一轮不可信**（离线/超时/HTTP 失败/返回体不是数组），与「返回空数组」严格
+ *  区分：空数组是「meta 说你名下一个窗口都没有」，是一个有效结论；null 是没有结论。
+ *  reconcileEntities 见 null 直接跳过这一轮——把两者混同就会在断网时把所有窗口杀光。 */
+async function fetchExecutorWindowIds() {
+  if (!syncEnabled()) return null;
+  const base = String(serverSync.baseUrl).replace(/\/+$/, "");
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 5000);
+  try {
+    const res = await fetch(
+      `${base}/api/cobrowser/executor_windows?executor_id=${encodeURIComponent(selfExecutorId)}`,
+      { headers: { Authorization: `Bearer ${serverSync.token}` }, signal: ac.signal }
+    );
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (!data || data.ok === false || !Array.isArray(data.window_ids)) return null;
+    return data.window_ids.map((x) => String(x || "")).filter(Boolean);
+  } catch (_e) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 新建的实体在这段时间内豁免对账（见 reconcileEntities）。 */
+const RECONCILE_GRACE_MS = 8000;
+
+/** 实体向 meta 看齐：**meta 里没有的实体，销毁**。60s 一轮（见 maintenance timer）。
+ *
+ *  这是「标签条 = 对话 meta 的即时投影」这套模型在执行端的那一半。标签的开/关由 UI 直接写
+ *  服务端 meta（与本机在不在线无关），本机实体反过来向 meta 看齐：
+ *    - **多退**：meta 里没有的实体 → 销毁（就是这个函数）；
+ *    - **少补**：meta 里有而本机没有的 → **不在这里补**。补是按需的（用户点影子标签 / agent
+ *      引用到它才恢复），批量重开一台机器上所有记录会静默发一堆请求、触发一片登录弹窗。
+ *
+ *  ── 三道安全门，少一道都会误杀 ──────────────────────────────────────────────
+ *  ① **拉取失败直接返回**（ids === null）。断网时「meta 说你没有窗口」这句话根本不成立。
+ *  ② **destroy-only，且绝不因空集全删**：这里只按「逐个实体在不在集合里」判，空集合确实会
+ *     导致全部销毁——那正是「这个用户在这台机器上的标签全被关掉了」的正确结果。真正要防的是
+ *     **假空集**，那由 ① 挡住（拉不到不是空集）。
+ *  ③ **两道时序门**，防止杀掉「刚建出来、meta 还没来得及知道」的窗口：
+ *     - `_syncedAt > 0`：从没上报成功过的实体（离线期间新建的）不参与对账；
+ *     - `_syncedAt < pullStartedAt`：上报发生在这次拉取之后 → 这份快照本来就看不见它；
+ *     - `now - createdAt > GRACE`：刚建的实体（防抖 800ms + 网络往返）一律豁免 8 秒。
+ *
+ *  销毁一律 `forget:false`：**meta 那一份已经没了**（正因如此才走到这里），再 forget 一次
+ *  等于对着不存在的记录多发一条删除；更糟的是「unshare 掉最后一个引用」那种情况下会把别人
+ *  刚接手的记录删掉。实体的死不该反过来动 meta —— 那是这次改造的核心边界。 */
+async function reconcileEntities() {
+  if (!syncEnabled()) return;
+  const pullStartedAt = nowMs();
+  const ids = await fetchExecutorWindowIds();
+  if (!ids) return; // 门 ①
+  const live = new Set(ids.map((x) => normalizeObjectId(x)).filter(Boolean));
+  const now = nowMs();
+  for (const [wid, win] of Array.from(windows)) {
+    // 全局组（无 owner 对话）的窗口从不上报，meta 里当然没有它——不是"被关掉了"。
+    if (!syncableWindow(win)) continue;
+    if (!(win._syncedAt > 0) || win._syncedAt >= pullStartedAt) continue; // 门 ③
+    if (now - (win.createdAt || 0) <= RECONCILE_GRACE_MS) continue; // 门 ③
+    if (live.has(wid)) continue;
+    destroyWindow(wid, { forget: false }); // 门 ②
+  }
+}
+
 /** 本执行端新开/恢复出窗口时清掉该对话的 miss 标记：下次真需要恢复时不会被负缓存挡住。 */
 function invalidateConvRecordsMiss(convId) {
   convRecordsMiss.delete(groupKeyOf(convId));
@@ -1233,15 +1305,28 @@ function invalidateConvRecordsMiss(convId) {
 async function flushSync() {
   if (!syncEnabled()) return;
   const upsert = [];
+  const upsertIds = [];
   for (const wid of syncDirty) {
     const win = getWindow(wid);
-    if (syncableWindow(win)) upsert.push(windowRecord(win));
+    if (syncableWindow(win)) {
+      upsert.push(windowRecord(win));
+      upsertIds.push(wid);
+    }
   }
   const removed = Array.from(syncRemoved).map((wid) => `${selfExecutorId}:${wid}`);
   syncDirty.clear();
   syncRemoved.clear();
   if (!upsert.length && !removed.length) return;
-  await postSync({ upsert, removed });
+  const res = await postSync({ upsert, removed });
+  // ACK 回写：**服务端确认收下之后**才记 _syncedAt（postSync 网络失败回 null）。
+  // 这是 reconcileEntities 敢按 meta 回收实体的唯一凭据，见 _syncedAt 字段注释。
+  if (res && res.ok !== false) {
+    const at = nowMs();
+    for (const wid of upsertIds) {
+      const win = getWindow(wid);
+      if (win) win._syncedAt = at;
+    }
+  }
 }
 
 /** 全量对账：把本机当前存活的窗口整体上报，服务端清掉本执行端名下多余的记录。只影响本执行端。
@@ -1351,6 +1436,12 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
     title: "",
     passive: !!passive,
     createdAt: nowMs(),
+    /** 服务端**确认收下**这条记录的时刻（flushSync 拿到 ACK 才写）。0 = 从未同步成功。
+     *
+     *  只为一件事存在：reconcileEntities 的准入门。「meta 里没有它」对一个从没上报成功过的窗口
+     *  什么都不能说明（离线时刚建的窗口本来就不在 meta 里），只有对上报成功过的窗口，
+     *  这句话才等价于「它已经被谁关掉了」。少了这道门，离线新建的窗口会被下一轮对账当场杀掉。 */
+    _syncedAt: 0,
     lastAgentAt: 0,
     /** 本窗口最近一次 read/query/hover 采样的代数（见 snapshotSeq）。ref 校验的比较基准。 */
     snapshotGen: 0,
@@ -1590,6 +1681,7 @@ function destroyWindow(wid, { forget = false } = {}) {
   // 等不到应答了（虽然页面正在销毁，但 promise 会一直悬着）。
   clearDialogTimer(win);
   abortDialogWaiters(wid);
+  cancelWaitsForWindow(wid);
   try {
     if (win.debuggerAttached) win.view.webContents.debugger.detach();
   } catch (_e) {}
@@ -1772,20 +1864,41 @@ function gcSweep() {
   }
 }
 
-function startGcTimer() {
-  if (gcTimer) return;
-  gcTimer = setInterval(() => {
+/** 常驻维护心跳：60s 一拍。
+ *
+ *  两件事挂在同一个定时器上，各自的周期不同，用计数分频：
+ *   - 每拍：reconcileEntities（实体向 meta 看齐）。60s 是**兜底**周期，不是主通路 ——
+ *     正常关标签时 UI 会立刻补一条 window.reap，实体当场就没了；这一拍管的是漏掉的那些
+ *     （执行端当时离线、UI 那条 best-effort 请求失败、别的设备关的标签）。
+ *   - 每 5 拍（5 分钟）：gcSweep（idle-TTL 回收孤儿对话），周期与改造前一致。
+ *
+ *  合成一个定时器而不是两个：这两件事都是"闲时维护"，分开只是多一个要记得 start/stop 的句柄。 */
+const MAINTENANCE_TICK_MS = 60 * 1000;
+const GC_SWEEP_EVERY_TICKS = 5;
+let maintenanceTicks = 0;
+
+function startMaintenanceTimer() {
+  if (maintenanceTimer) return;
+  maintenanceTicks = 0;
+  maintenanceTimer = setInterval(() => {
+    maintenanceTicks += 1;
+    // 对账是 async 的，但这里刻意不 await：它自带超时与失败即跳过，没有需要串行的后续。
     try {
-      gcSweep();
+      void reconcileEntities();
     } catch (_e) {}
-  }, 5 * 60 * 1000);
-  if (gcTimer.unref) gcTimer.unref();
+    if (maintenanceTicks % GC_SWEEP_EVERY_TICKS === 0) {
+      try {
+        gcSweep();
+      } catch (_e) {}
+    }
+  }, MAINTENANCE_TICK_MS);
+  if (maintenanceTimer.unref) maintenanceTimer.unref();
 }
 
-function stopGcTimer() {
-  if (gcTimer) {
-    clearInterval(gcTimer);
-    gcTimer = null;
+function stopMaintenanceTimer() {
+  if (maintenanceTimer) {
+    clearInterval(maintenanceTimer);
+    maintenanceTimer = null;
   }
 }
 
@@ -2263,7 +2376,26 @@ function postToCore(pathname, payload) {
 // 深度耦合（_watch_proc 里 proc.wait()、stop 走进程组、log 文件读 tail），塞一个"没有进程的
 // 等待"进去要同时伪造 proc / log / exit_code 三样，收益只有 local_task_list 能看见它。
 // 取消改由本模块的 wait.cancel 提供，代价小得多。
-const activeWaits = new Map(); // waitId -> { cancelled: bool }
+const activeWaits = new Map(); // waitId -> { cancelled: bool, closed: bool, windowId: string }
+
+/** 窗口没了 → 取消挂在它身上的后台 wait。**由 destroyWindow 统一调用。**
+ *
+ *  少了这一句，被关掉（或被 reconcileEntities 回收掉）的窗口上那个 watcher 会继续空转到超时：
+ *  sampleWaitState 的每一次取样都会静默失败（webContents 已销毁），于是它既不会命中条件、
+ *  也察觉不到自己在等一个已经不存在的页面，最长能空跑 30 分钟。
+ *
+ *  标 closed（而不是复用 cancelled 的静默语义）是为了让结果**照常回报**一条 isMeta：
+ *  agent 发起后台等待后就在等这条事件，它并不知道标签被人关了——静默丢弃等于让它永远等下去。
+ *  wait.cancel 那条路仍然静默，因为那是 agent 自己发的，它当然知道。 */
+function cancelWaitsForWindow(wid) {
+  if (!wid) return;
+  for (const [, rec] of activeWaits) {
+    if (rec && rec.windowId === wid && !rec.cancelled) {
+      rec.cancelled = true;
+      rec.closed = true;
+    }
+  }
+}
 
 /** 页面可见文本。判定「画面变了」用它取 hash —— 比像素 diff 便宜得多，也比只看 URL 灵敏
  *  （SPA 扫码成功常常不换 URL，只是弹层消失）。截断 20k 字符：再长对"变没变"没有增益。 */
@@ -2333,7 +2465,14 @@ async function runWaitLoop(win, until, timeoutMs, pollMs, waitId) {
   while (nowMs() - started < timeoutMs) {
     const rec = waitId ? activeWaits.get(waitId) : null;
     if (rec && rec.cancelled) {
-      return { changed: false, cancelled: true, elapsed_seconds: Math.round((nowMs() - started) / 1000) };
+      return {
+        changed: false,
+        cancelled: true,
+        // closed = 窗口被销毁导致的取消（见 cancelWaitsForWindow）：这一种要照常回报给 agent。
+        closed: !!rec.closed,
+        reason: rec.closed ? "window_closed" : "",
+        elapsed_seconds: Math.round((nowMs() - started) / 1000),
+      };
     }
     await waitMs(interval);
     interval = Math.min(3000, Math.round(interval * 1.3)); // 退避：人类动作是秒级，不必越等越密
@@ -3627,6 +3766,35 @@ async function runCommand(command, a, gkey, ctx) {
       broadcastConvState(target);
       return { ok: true, window_id: globalWindowId(w.id), local_id: w.id, windowId: w.id, conversationId: target };
     }
+    case "window.reap": {
+      // **只回收实体，绝不碰 meta。** UI 关标签走的是「先写服务端 meta，再给执行端补一条
+      // best-effort 的 window.reap」——走到这里时那条记录已经删干净了，这边要做的只是把本机
+      // 这个 WebContentsView 送走。因此 destroyWindow 用 forget:false：再 forget 一次是对着
+      // 不存在的记录多发一条删除，更糟的是「unshare 掉最后一个引用」时会误删别人刚接手的记录。
+      //
+      // 这条命令是**幂等**的：窗口早就不在（比如 60s 对账刚回收过、或用户连点两下）时回
+      // ok:true / reaped:false，不当错误 —— 调用方本来就是 best-effort 发的，报错没有意义。
+      const rid = normalizeObjectId(a.windowId != null ? a.windowId : a.id);
+      if (!rid) return { ok: false, error: "window.reap: windowId is required" };
+      const target = getWindow(rid);
+      // 没有活 session 也要把 id 从各对话的窗口列里摘掉：留着那条悬挂引用，
+      // ensureActiveWindow 下次会照着它 ensureSession(HOME_URL)，把一个已经被关掉的标签
+      // 凭空复活成一个空白页。
+      const touched = [];
+      for (const [cid, c] of convs) {
+        if (!c.windowIds.includes(rid)) continue;
+        c.windowIds = c.windowIds.filter((x) => x !== rid);
+        if (c.activeWindowId === rid) c.activeWindowId = c.windowIds.length ? c.windowIds[0] : null;
+        if (c.agentWindowId === rid) c.agentWindowId = null;
+        touched.push(cid);
+      }
+      if (target) destroyWindow(rid, { forget: false }); // 内部会再广播一次，幂等
+      else {
+        applyBounds();
+        for (const cid of touched) broadcastConvState(cid);
+      }
+      return { ok: true, reaped: !!target, window_id: globalWindowId(rid), local_id: rid, windowId: rid };
+    }
     case "window.unshare": {
       const target = groupKeyOf(a.conversationId != null ? a.conversationId : ctx.conversationId);
       detachWindowFromConv(target, normalizeObjectId(a.windowId));
@@ -3910,7 +4078,8 @@ async function runCommand(command, a, gkey, ctx) {
         return { ok: true, ...meta, ...r };
       }
       const waitId = `bwt-${crypto.randomBytes(8).toString("hex")}`;
-      activeWaits.set(waitId, { cancelled: false });
+      // 记住等的是哪个窗口：那个窗口被销毁时要连带取消（见 cancelWaitsForWindow）。
+      activeWaits.set(waitId, { cancelled: false, closed: false, windowId: win.id });
       void (async () => {
         let r;
         try {
@@ -3921,7 +4090,9 @@ async function runCommand(command, a, gkey, ctx) {
           activeWaits.delete(waitId);
         }
         // 取消是 agent 自己发的 wait.cancel，它已经知道了，不必再推一条 isMeta 打扰对话。
-        if (r && r.cancelled) return;
+        // 但 closed（窗口被关掉/被对账回收）**必须回报**：那不是 agent 发起的，静默丢弃就是
+        // 让它一直等一个永远不会来的事件。
+        if (r && r.cancelled && !r.closed) return;
         reportWaitEvent({ waitId, conversationId: gkey, ...meta, ...r });
       })();
       return { ok: true, background: true, wait_id: waitId, ...meta };
@@ -4169,6 +4340,7 @@ async function execCommand(command, args, ctx) {
     command === "conversations.forWindow" ||
     command === "window.share" ||
     command === "window.unshare" ||
+    command === "window.reap" ||
     command === "env.identify";
 
   if (origin !== "agent" || isControlOrMeta) {
@@ -4341,7 +4513,7 @@ async function execCommand(command, args, ctx) {
 function startBridgeServer() {
   if (bridgeInfo) return Promise.resolve(bridgeInfo);
   const token = crypto.randomBytes(24).toString("hex");
-  startGcTimer();
+  startMaintenanceTimer();
 
   bridgeServer = http.createServer((req, res) => {
     const send = (code, obj) => {
@@ -4411,7 +4583,7 @@ function stopBridgeServer() {
     if (bridgeServer) bridgeServer.close();
   } catch (_e) {}
   bridgeServer = null;
-  stopGcTimer();
+  stopMaintenanceTimer();
 }
 
 function destroyAll() {

@@ -6502,6 +6502,9 @@ class RuntimeService:
             "tab.activate",
             "tab.new",
             "tab.close",
+            # 实体回收：UI 关标签是「先写服务端 meta，再补一条 best-effort 的 window.reap」，
+            # 这条就是那个补。它只销毁本机的 WebContentsView，不碰任何服务端记录。
+            "window.reap",
             "navigate",
             # 注：本机 ⋮ 菜单已迁到独立的 chrome view（本地视图管线、直连 IPC，不走中继），
             # 故此处不再有 menu.toggle。chrome view 是本机独有 UI，跨机保持外壳下拉降级。
