@@ -1329,17 +1329,13 @@ async function flushSync() {
   }
 }
 
-/** 全量对账：把本机当前存活的窗口整体上报，服务端清掉本执行端名下多余的记录。只影响本执行端。
- *
- *  **刻意不在启动时调用**：新进程的 windows 是空的，启动即对账会把上一次会话留下的记录全删光——
- *  而那些记录正是「重启可恢复」要读的东西。悬挂记录改由 30 天 TTL + 显式关闭 + 影子标签本身
- *  （点开即重建，本就无害）兜底。此函数保留给显式修复场景。 */
-async function reconcileSync() {
-  if (!syncEnabled()) return;
-  const upsert = [];
-  for (const [, win] of windows) if (syncableWindow(win)) upsert.push(windowRecord(win));
-  await postSync({ upsert, full_reconcile: true });
-}
+// 这里曾有一个 reconcileSync（把本机存活窗口整体上报、让服务端清掉本执行端名下多余记录，即
+// /windows/sync 的 full_reconcile）。**已删除**，它自始至终没有调用方，而且方向是反的：那是
+// 「实体是权威、meta 向实体看齐」，与现在的模型正好相反——meta 才是标签成员关系的权威，实体
+// 向它看齐（见 reconcileEntities）。留着一个方向相反的对账原语，早晚有人顺手接上，一接就会把
+// 「离线期间在别的设备上开的标签」「本机还没恢复出 session 的影子标签」整批删掉。
+// 服务端 replace_executor_windows 及 full_reconcile 分支保留（显式修复场景的入口），只是没有
+// 任何执行端代码会去触发它。
 
 // ── 窗口生命周期（资源注册表）─────────────────────────────────────────────────
 /** 建一个 session。`id` 用于**把新 session 绑回一个已存在的 object**（恢复影子标签）；
@@ -4275,7 +4271,9 @@ async function runCommand(command, a, gkey, ctx) {
       if (a.serverBaseUrl != null) serverSync.baseUrl = String(a.serverBaseUrl || "").trim();
       if (a.accessToken != null) serverSync.token = String(a.accessToken || "").trim();
       // 首次拿到完整凭据 → 把已存在的窗口补报一次（凭据到位前创建的窗口没能上报）。
-      // 注意这里**不能**做全量对账：见 reconcileSync 注释。
+      // 注意这里**只能补报，不能反向对账**（"我这儿只有这些，其余请删掉"）：新进程的 windows
+      // 才刚开始填，那么做会把上一次会话留下的记录全删光，而那正是「重启可恢复」要读的东西。
+      // 补报还有一层作用：这些窗口从此有了 _syncedAt，才够格参与 reconcileEntities 的回收判定。
       if (!hadCreds && syncEnabled()) {
         for (const [wid, w] of windows) if (syncableWindow(w)) syncDirty.add(wid);
         scheduleSync();

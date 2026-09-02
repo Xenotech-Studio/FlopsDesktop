@@ -1052,6 +1052,10 @@ export default function CobrowserPane({
           headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
           body: JSON.stringify({ conversation_id: cid, window_id: gid }),
         });
+        // 403 = 服务端说"本对话没有引用这个窗口"。那是标签条拿着一份过期快照（这条引用已被
+        // 别处摘掉），对用户而言它**本来就该消失**——按成功处理，别弹一条莫名其妙的失败。
+        // 记录这边已经干净了，实体不归我们判（可能正在别的对话里开着），所以也不补 reap。
+        if (res.status === 403) return;
         if (!res.ok) {
           setCmdError("关闭标签页失败（服务器未接受），已恢复显示。");
           return;
@@ -1066,15 +1070,21 @@ export default function CobrowserPane({
       if (action !== "removed" || !t.executorId) return;
       // 实体回收：刻意**不走 sendCmdTo**（那会在失败时弹一条"关闭窗口失败"）——记录已经删了，
       // 关闭对用户而言已经成功，此刻再报错只会让人以为没关掉。失败留在控制台，由对账兜底。
-      // 也刻意**不 await**：执行端离线时这条请求要等满服务端 25s 超时，没有理由让"关标签"
-      // 卡在那儿；关闭的可见结果早就由 meta 定了。
-      void relayTo(t.executorId, "window.reap", { windowId: t.localId }).then((r) => {
+      const reap = relayTo(t.executorId, "window.reap", { windowId: t.localId }).then((r) => {
         if (!r || r.ok === false) {
           try {
             console.warn("[cobrowser] 实体回收未成功（已由 meta 关闭，等对账兜底）:", gid, r);
           } catch (_e) {}
         }
       });
+      // **等它，但最多 2.5 秒。** 两头的坑各在一边：
+      //  - 完全不等：调用方（closeTabs）会在 POST 一回来就撤掉 justChanged 乐观隐藏，而那时本机
+      //    可能还有活 session。allTabs 第二趟专门兜"本机活着、服务端没有"的窗口，它对这个刚被
+      //    删掉的 gid 没有 firstSeen 记录（在 meta 里时被删过），于是当场按"新开的还没同步"重新
+      //    push 回列表 —— 关掉的标签会闪回来，直到下一拍轮询才被证伪（最坏 15s）。
+      //  - 死等：执行端离线时这条中继要等满服务端 25s 超时，"关个标签"卡 25 秒。
+      // 2.5s 足够覆盖在线执行端的一次中继往返；超时就放手，剩下的交给 60s 对账。
+      await Promise.race([reap, new Promise((r) => setTimeout(r, 2500))]);
     },
     [session?.server_base_url, session?.access_token, conversationId, relayTo],
   );

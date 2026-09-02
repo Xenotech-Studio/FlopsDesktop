@@ -92,6 +92,8 @@ windows: Map<objectId, {
   url, title,               // object 的**状态**（随导航变），非身份
   passive,                  // 被动窗口（站点 window.open/新窗口）vs 主动
   createdAt, lastAgentAt,
+  _syncedAt,                // 服务端**确认收下**这条记录的时刻（0=从未同步成功）。
+                            // 实体对账的准入门，见第十五节——没这一条就会把离线期间新建的窗口杀掉
 }>
 
 // 对话视图态（消费者列，每对话一列）
@@ -162,13 +164,14 @@ convs: Map<convId, {
 
 **窗口归属「对话」**（agent 的工作上下文），**不归属任何 UI**。三类消费者——agent 工具、本机 UI、跨机中继 UI——一律只 attach/detach，**谁都不拥有它**。
 
-由此，回收只由三件事触发，别无其他：
+由此，回收只由四件事触发，别无其他：
 
 | # | 触发 | 落点 |
 |---|---|---|
-| ① | **显式关闭** | agent 的 `local_browser_tabs(op=close)` / 用户点标签 × → `tab.close` |
+| ① | **显式关闭** | agent 的 `local_browser_tabs(op=close)` → `tab.close`；用户点标签 × → **先删服务端 meta，再补一条 `window.reap`**（第十五节） |
 | ② | **对话被永久删除** | `conversation.clearStorage`（只释放窗口资源；**不**清浏览器存储——那是全机共享的） |
 | ③ | **纯 idle 兜底** | 主进程 `gcSweep`，判据见第十一节 |
+| ④ | **meta 对账** | `reconcileEntities` 60s 一轮：meta 里没有的实体销毁（第十五节）。这是"别的设备关掉了这个标签"「本机当时离线错过了回收」两种情况的唯一兜底 |
 
 推论，每一条都曾被写反过：
 
@@ -213,6 +216,9 @@ convs: Map<convId, {
 | 跨机 split-brain 静默（两台桌面端互相看不见） | 按对话绑定/窗口物理位置判定目标 + 设备分组行（第十三节） |
 | 跨机时人看不到画面 | 轮询-RPC 中继（第十节） |
 | run 结束无信号，靠短 TTL 猜 | 落幕下发 `reapIfOrphan` 提前触发判定（第十一节） |
+| 标签条是"某台执行端内存"的投影：**执行端离线就关不掉标签**，记录删不掉、刷新重启都赶不走 | 标签条是**对话 meta 的即时投影**：开/关由 UI 直写服务端，实体反过来向 meta 看齐（第十五节） |
+| 同一个"关掉"分裂成三条实现路径（本机 / 远端中继 / 影子删记录），失败模式各不相同 | 一条路径：`POST /windows/close` → 按服务端判定的 `removed` 才补 `window.reap` |
+| 「关闭 vs 取消共享」由执行端判定，而它的 `sharedWith` 跨设备时不完整 | 判定收归服务端 `close_window`（唯一有全貌的一方） |
 
 ## 十、跨机中继（已实现：轮询-RPC 模型）
 
@@ -327,8 +333,14 @@ now - max(lastAgentAt, lastActivity) <= IDLE_TTL_MS → 跳过
   **800ms 防抖合并**（一次导航会连打 `did-start/stop-loading`、`page-title-updated` 等多枪）后
   `POST /api/cobrowser/windows/sync`。凭据（server base + token）随 `env.identify` 由渲染层注入——
   主进程自身没有用户 token，与 `executorId` 同一注入点。
+- **UI 直写**（第十五节，与上行并列的另一条写入面）：`POST /windows/open`、`POST /windows/close`、
+  `POST /windows/reorder`。写的都是「标签成员关系与次序」这层**对话级**的事实——它不属于任何
+  一台执行端，单台机器既看不到全貌也无权替别人决定。
 - **下行**：`GET /api/cobrowser/windows?conversation_id=` （对话 → 窗口）、
-  `GET /api/cobrowser/windows/{window_id}`（窗口 → 对话，反查）。主进程侧的读取通路是
+  `GET /api/cobrowser/windows/{window_id}`（窗口 → 对话，反查）、
+  `GET /api/cobrowser/executor_windows?executor_id=`（执行端 → 它名下 window_id 全集，**跨对话**，
+  供实体对账；路径刻意不挂在 `/windows/` 下，那里有 `{window_id:path}` 这个 catch-all 会撞上）。
+  主进程侧的读取通路是
   `fetchConvRecords`（与 `postSync` 对称），**3s 超时**，拿不到就退回新建，绝不让 agent 的工具
   调用挂在网络上；带 **30s 负缓存**（只缓存"查不到"与"查询失败"——查到记录必然紧跟一次恢复，
   之后就走不回这条冷路径了。没有它的话，一个从没开过浏览器的对话里 agent 每条命令都要白等
@@ -365,17 +377,20 @@ now - max(lastAgentAt, lastActivity) <= IDLE_TTL_MS → 跳过
 
 这是本期最容易写错的一处，`destroyWindow(wid, {forget})` 显式区分：
 
-- `forget=true`（**显式关闭**：`tab.close`、`window.unshare` 掉最后一个引用）→ 连服务端记录一起删。
-- `forget=false`（**隐式回收**：应用退出 `destroyAll`、idle-TTL GC）→ 只回收本机原生资源（session），
-  **object 记录保留**。默认即 false——应用退出走的正是 `destroyAll`，若默认删记录，退出即清空，
-  "重启可恢复"就是空话。
+- `forget=true`（**agent 的显式关闭**：`tab.close`、`window.unshare` 掉最后一个引用）→ 连服务端
+  记录一起删。
+- `forget=false`（**隐式回收**：应用退出 `destroyAll`、idle-TTL GC、`window.reap`、
+  `reconcileEntities`）→ 只回收本机原生资源（session），**object 记录保留**。默认即 false——
+  应用退出走的正是 `destroyAll`，若默认删记录，退出即清空，"重启可恢复"就是空话。
   （注：面板卸载已**不再**销毁任何资源，见第六节，因此不在此列。）
+- **用户点 ×** 不走上面任何一条：记录由 UI 直接让服务端删，实体再单独回收（第十五节）。
 - 对话永久删除 → `server.py::delete_conversation` 调 `clear_conversation`：只属于该对话的窗口整条
   删除，被其它对话共享的只摘引用并把 owner 顺位移交。
 
-另注：`replace_executor_windows`（全量对账）**刻意不在启动时调用**——新进程 `windows` 是空的，
-启动即对账会把上一次会话的记录全删光，而那正是恢复要读的数据。悬挂记录由 TTL + 显式关闭 +
-影子标签本身（点开即重建，本就无害）兜底。
+另注：`replace_executor_windows`（全量对账，`/windows/sync` 的 `full_reconcile` 分支）**没有任何
+执行端调用方**，端点保留给显式修复场景。执行端侧那个对称的 `reconcileSync` 已删除：它方向是反的
+（实体权威、meta 向实体看齐），与第十五节的模型正相反，留着早晚有人顺手接上——一接就会把
+"离线期间在别的设备上开的标签"和"本机还没恢复出 session 的影子标签"整批删掉。
 
 ### 与浏览器分区的关系（别误解）
 
@@ -388,7 +403,85 @@ now - max(lastAgentAt, lastActivity) <= IDLE_TTL_MS → 跳过
 
 跨设备"看到"的是"这个对话开过什么"，不是"把登录好的会话搬过去"。
 
-## 十五、legacy 记录清理：一次性脚本，不是常驻机制
+## 十五、标签的开与关：meta 先行，实体最终一致
+
+前面十六节讲的是"窗口是什么、活在哪、谁能碰"。这一节只讲一件事：**用户点「＋」和点「×」时，
+到底谁先动。**
+
+### 病灶：标签条曾是"某台执行端内存"的投影
+
+改造前，开/关标签都要那台执行端在场：点 × → `sendCmd("tab.close")` 中继到执行端 →
+`detachWindowFromConv` → `destroyWindow({forget:true})` → 由**它**回头删服务端记录。于是：
+
+- **执行端离线就关不掉标签**。记录删不掉，标签永远挂在标签条上，刷新不掉、重启也不掉
+  （记录在服务端），用户没有任何办法把它弄走。
+- 「关闭 vs 取消共享」的判定落在执行端，而它只有自己内存里那份 `sharedWith`，跨设备时不完整。
+- 同一个"关掉"分裂成三条实现路径（本机活 session / 远端中继 / 影子标签删记录），三条路的失败
+  模式各不相同，修好一条不等于修好另外两条。
+
+### 模型：标签条 = 对话 meta 的即时投影
+
+**标签的成员关系是对话的属性，不是某台机器的属性。** 因此：
+
+- **开/关 = UI 直接写服务端 meta**（`POST /windows/open` / `/close`），立刻生效、立刻反映在所有
+  设备的标签条上，**与执行端在不在线无关**；
+- **实体（`WebContentsView`）向 meta 看齐**，两个方向：
+  - **多退**：meta 里没有的实体 → 销毁（`reconcileEntities`，60s 一轮）；
+  - **少补**：meta 里有而本机没有的 → **不批量补**。开标签时服务端顺手推一条 `tab.new`（在线才
+    收得到），错过就降级成影子标签，用户点一下（或 agent 引用到）再恢复。批量重开一台机器上的
+    全部记录会静默发一堆请求、触发一片登录弹窗。
+
+### 权威边界（三条，别混用）
+
+| 事实 | 权威 | 理由 |
+|---|---|---|
+| **标签成员关系**（这个对话有哪些标签、次序） | **服务端 meta** | 对话级、跨执行端，单台机器看不到全貌 |
+| **视图态**（`activeWindowId` / `agentWindowId` / `followAgent` / 显隐 / 锚点） | **执行端本机** | 天然是本机的、per-对话的呈现状态，落库只会立刻陈旧 |
+| **实体存活**（哪个 `WebContentsView` 还活着） | **执行端**，但由 meta 驱动对账 | 资源在它手里，只有它答得了"还在不在"；但"该不该在"由 meta 说了算 |
+
+### 关：`POST /windows/close` → best-effort `window.reap`
+
+1. UI 对**任何**标签（本机实时 / 远端 / 影子）都只发这一条 `POST /windows/close`；
+2. 服务端 `close_window` 做**唯一一次**归属判定：还有别的对话引用 → `unshared`（只摘本对话这条
+   引用，owner 必要时顺位移交，**实体留着**）；没有了 → `removed`（记录整条删）；
+3. UI 只在 `removed` 时补一条 `window.reap` 给那台执行端（只销毁实体、**不碰 meta**，
+   因此用 `forget:false`）。这条命令失败/超时/机器离线都无所谓——60s 对账会兜底。
+
+`window.reap` 等最多 2.5 秒就放手：等，是因为调用方随后要撤掉乐观隐藏，此刻本机若还有活
+session，`allTabs` 第二趟（"本机活着、服务端没有 → 可能是刚开还没同步"）会把它当新标签重新
+push 回列表，关掉的标签会闪回来；不死等，是因为执行端离线时这条中继要满 25s 超时才回来。
+
+### 开：`POST /windows/open` → 服务端 fire-and-forget 推 `tab.new`
+
+1. UI 先验**在线**（离线就拦住不发——meta 先行意味着记录照样写得成功，但用户点「＋」要的是一个
+   *能用*的页面，不是一个影子）；
+2. 服务端分配 `win-<16hex>`（与执行端 `newWindowObjectId` 同形制）、写下三键记录、**返回记录本身**；
+3. 服务端随后 fire-and-forget 推一条 `tab.new`（带同一个 `window_id`）给那台执行端，
+   它走 `ensureSession` 按这个 object id 绑 session——于是实体与记录天生是同一条 tab-object，
+   不需要任何 id 转译或事后认领。推不到就是个影子标签，不影响本次成功；
+4. UI 侧 `pendingOpen` 乐观占位（`justClosed` 的对偶）：占位就是服务端回的那条记录，标签条当场
+   多一格，实体到位后原地从虚线变实线，不会多出一格。
+
+### `reconcileEntities` 的三道门（少一道都会误杀）
+
+| 门 | 判据 | 挡住的事故 |
+|---|---|---|
+| ① 拉取失败整轮跳过 | `fetchExecutorWindowIds()` 返回 `null` ≠ 返回 `[]` | 断网时"meta 说你没有窗口"根本不成立，混同两者 = 断网即全杀 |
+| ② destroy-only | 只按"逐个实体在不在集合里"判，没有任何"集合空则全删"分支 | 真正要防的是**假空集**，由门 ① 挡住；真空集（这台机器上的标签确实都被关了）本就该全销毁 |
+| ③ 时序门 | `_syncedAt > 0` 且 `_syncedAt < pullStartedAt` 且 `now - createdAt > 8s` | 杀掉"刚建出来、meta 还没来得及知道"的窗口：没上报成功过的（离线期间建的）不参与；上报发生在本次拉取之后的，这份快照本就看不见它；再叠一个 8s 宽限覆盖 800ms 防抖 + 网络往返 |
+
+`_syncedAt` 是"服务端确认收下过这条记录"的时刻，只在 `flushSync` 拿到 ACK 时回写——它是门 ③ 的
+唯一凭据，也是这套对账敢下手的全部底气。
+
+### 已知的不对称（有意留下）
+
+- **agent 的 `tab.close` 仍走执行端本地判定**（`detachWindowFromConv`）。对"实体活在本机"的窗口，
+  本机的 `sharedWith` 就是完整的，判定不会错；agent 也只能操作它够得着的窗口。UI 那条路才必须
+  上服务端——它要关的可能是一台离线机器上、自己从没见过的窗口。
+- **窗口列表下行仍是 15s 轮询**：别的设备开/关标签，本机最多 15s 后才看到（第十七节第 2 条）。
+  meta 先行让写入即时了，读取的即时化是另一件事。
+
+## 十六、legacy 记录清理：一次性脚本，不是常驻机制
 
 早期的 `win-N` 自增 ID 记录（第二节）已无法与任何活 session 对应，只会当僵尸影子挂在标签条上。
 
@@ -410,7 +503,7 @@ python3 backend/scripts/purge_legacy_cobrowser.py --apply   # 执行
 运行时仅保留 `isLegacyWindowId` 作为**正确性防护**（旧格式 ID 不可复用为 object 身份），它不做
 任何清理动作。
 
-## 十六、遗留 / 后续项
+## 十七、遗留 / 后续项
 
 1. 跨机中继升级为 CDP screencast 推流 + WS 长连（更高帧率/更低带宽），替代当前轮询-RPC。
 2. 窗口列表下行目前是 15s 轮询（`CobrowserPane`），另一端开窗口最多 15s 后可见；可后续走既有推送通道即时化。
