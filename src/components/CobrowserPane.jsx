@@ -979,46 +979,66 @@ export default function CobrowserPane({
     [sendCmd, onGhostClick],
   );
 
-  /** 标签条统一「叉」入口：乐观移除 + 服务端确认。
+  /** 标签条统一「叉」入口：**meta 先行**——先让服务端删记录，再给执行端补一条实体回收。
    *
-   *  对用户只有一个语义：**这个标签页关掉**。落到实现上分三条路（哪条走通取决于窗口恰好在哪，
-   *  用户不需要知道）：正在驱动的这台且有活 session → 直接 tab.close；在别的执行端 → 中继一条
-   *  tab.close 过去让它自己关，再兜底删记录；没有活 session → 删记录即可。
+   *  对用户只有一个语义：**这个标签页关掉**。所以这里也只有一条实现路径，本机/远端/影子
+   *  三种标签一视同仁：
    *
-   *  先本地隐藏再确认，是因为「关掉」到「服务端记录真没」之间有延迟；不隐藏的话它会先降级成
-   *  虚线未加载态挂在那儿，直到下一拍 15s 轮询才消失，观感是「点了叉没反应，还变灰了」。
-   *  确认后无论成败都放手：删成功了轮询结果里本就没有它；删失败了它会重新出现——
+   *    POST /windows/close（记录即刻消失，标签条当场少一格）→ best-effort window.reap（实体）
+   *
+   *  改造前是按「窗口恰好在哪」分三条路：本机活 session 走 tab.close、远端中继 tab.close、
+   *  影子删记录。三条路各有各的病：
+   *    - **执行端离线就关不掉**（前两条都要那台机器在场才删得掉记录）——这是最刺眼的一条；
+   *    - 「关闭 vs 取消共享」的判定分散在执行端，跨设备时它看不到全貌；
+   *    - 后两条分支引用了一个根本不存在的 `gid`（重构时丢了 `const gid = t.globalId`），
+   *      ReferenceError 被 catch 静默吞掉 —— 影子标签点叉实际上什么都没做。
+   *
+   *  现在记录归服务端单一权威（它才知道这个窗口还被哪些对话引用，见 close_window），实体归
+   *  执行端。**实体回收失败不影响关闭成功**：那台机器 60s 一轮的对账会把 meta 里没有的实体
+   *  收掉（见 browserView.js reconcileEntities），所以这条 reap 只是"在线时顺手快一点"。
+   *
+   *  先本地隐藏（justClosed）再确认：不隐藏的话它会先降级成虚线影子挂在那儿，观感是
+   *  「点了叉没反应，还变灰了」。确认后无论成败都放手 —— 删失败它会重新出现，
    *  宁可让用户看见「没删掉」，也不能假装删了。 */
   const closeOne = useCallback(
     async (t) => {
+      const base = String(session?.server_base_url || "").replace(/\/+$/, "");
+      const tok = String(session?.access_token || "").trim();
+      const cid = String(conversationId || "").trim();
+      const gid = String(t?.globalId || "");
+      if (!base || !tok || !cid || !gid) return;
+      let action = "";
       try {
-        if (t.isCurrentDevice && t.live) {
-          await sendCmd("tab.close", { id: t.localId });
-        } else if (!t.isCurrentDevice && t.executorId) {
-          // **关别的设备上的窗口：必须让那台机器自己动手。**
-          //
-          // 浏览器窗口是物理上长在某台机器的 WebContentsView，本机主进程碰不到它。此前这里只
-          // POST 删了服务端记录，结果是：Mac 上看着没了，XENO-PC 上那个窗口还好端端活着，
-          // 刷新也不掉（渲染层重载不动主进程内存），只有整个重启 Electron 才消失。
-          //
-          // 中继一条 tab.close 过去，那边走 detachWindowFromConv → destroyWindow({forget:true})：
-          // removeChildView + webContents.close() 真正释放资源、windows.delete 清内存、
-          // broadcastConvState 立刻推给它自己的渲染层（对端连刷新都不用），
-          // 并且由**它自己**删服务端记录 —— 窗口对象已从 windows 里删除，markWindowDirty
-          // 之后再也捞不到它，记录不会被重新 upsert 回去（长不回来）。
-          await relayTo(t.executorId, "tab.close", { id: t.localId });
-          // 兜底：设备离线（中继失败）或那台机器上本就没有这个窗口时，上面不会删记录 ——
-          // destroyWindow 发现 getWindow 为 null 会直接 return false，不触发 markWindowRemoved。
-          await onGhostDelete({ id: gid, executorId: t.executorId });
-        } else {
-          // 本机的影子（有记录、无活 session）：只删记录即可。
-          await onGhostDelete({ id: gid, executorId: t.executorId });
+        const res = await fetch(`${base}/api/cobrowser/windows/close`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
+          body: JSON.stringify({ conversation_id: cid, window_id: gid }),
+        });
+        if (!res.ok) {
+          setCmdError("关闭标签页失败（服务器未接受），已恢复显示。");
+          return;
         }
-      } catch (_e) {
-        /* 网络/IPC 失败：调用方的确认会把它放回列表 */
+        action = String((await res.json())?.action || "");
+      } catch {
+        setCmdError("关闭标签页失败（网络不通），已恢复显示。");
+        return;
       }
+      // unshare：这个窗口在别的对话里还开着，**实体必须留着**，只是本对话不再引用它。
+      // 判定在服务端做（只有它有全貌），这里照着结论行事即可。
+      if (action !== "removed" || !t.executorId) return;
+      // 实体回收：刻意**不走 sendCmdTo**（那会在失败时弹一条"关闭窗口失败"）——记录已经删了，
+      // 关闭对用户而言已经成功，此刻再报错只会让人以为没关掉。失败留在控制台，由对账兜底。
+      // 也刻意**不 await**：执行端离线时这条请求要等满服务端 25s 超时，没有理由让"关标签"
+      // 卡在那儿；关闭的可见结果早就由 meta 定了。
+      void relayTo(t.executorId, "window.reap", { windowId: t.localId }).then((r) => {
+        if (!r || r.ok === false) {
+          try {
+            console.warn("[cobrowser] 实体回收未成功（已由 meta 关闭，等对账兜底）:", gid, r);
+          } catch (_e) {}
+        }
+      });
     },
-    [sendCmd, onGhostDelete],
+    [session?.server_base_url, session?.access_token, conversationId, relayTo],
   );
 
   /** 关闭一批标签（单个叉、以及右键菜单的关闭其他/左侧/右侧/全部，走的都是这里）。
@@ -1037,8 +1057,9 @@ export default function CobrowserPane({
         return next;
       });
       await Promise.all(items.map((t) => closeOne(t)));
-      // 主进程对「显式关闭」已改为立即上报（不进 800ms 防抖），这里仍留一点余量给往返。
-      await new Promise((r) => setTimeout(r, 600));
+      // 这里曾等 600ms 再重拉：那时记录是**执行端**关完窗口后回头删的，要留一个往返的余量。
+      // 现在删记录就是 closeOne 那次 POST 的直接结果（响应回来时服务端已经删干净了），
+      // 等待没有任何意义 —— 立刻重拉，标签条收敛快一拍。
       await fetchServerWindows();
       setJustClosed((prev) => {
         const next = new Set(prev);
@@ -1075,31 +1096,9 @@ export default function CobrowserPane({
     };
   }, [pendingFocus, targetDeviceId, sendCmd, fetchServerWindows]);
 
-  /** 删除一条影子标签 = 删掉这个 tab-object 的服务端记录（"我不要再记着它了"）。
-   *
-   *  影子标签此前只能"点击恢复"，没有丢弃入口：想彻底清掉得先把它点亮成活标签再点叉，
-   *  很反直觉；而且持有它的那台设备若已离线，就完全没辙。所以这里**直接让服务端删记录**，
-   *  不经过那台执行端 —— 记录本就存在服务端，删除不需要资源宿主在场。
-   *  服务端 remove_windows 会连 conv / exec 两个索引里的引用一并摘净（见 cobrowser_store）。 */
-  const onGhostDelete = useCallback(
-    async (g) => {
-      const base = String(session?.server_base_url || "").replace(/\/+$/, "");
-      const tok = String(session?.access_token || "").trim();
-      if (!base || !tok || !g?.id) return;
-      try {
-        await fetch(`${base}/api/cobrowser/windows/sync`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
-          body: JSON.stringify({ executor_id: g.executorId, removed: [g.id] }),
-        });
-      } catch {
-        /* 网络失败：下一拍轮询会还原真实状态，不做本地假删 */
-      }
-      void fetchServerWindows();
-    },
-    [session?.server_base_url, session?.access_token, fetchServerWindows],
-  );
-
+  // onGhostDelete 已删除：它是「影子标签直接删服务端记录」的专用路径（POST /windows/sync
+  // 带 removed），而 closeOne 现在对所有标签都走 POST /windows/close —— 影子标签本就是
+  // 「有记录、没实体」，那条统一路径处理它天然正确，且多了归属判定（unshare vs 删除）。
 
   /** 远端该对话当前没有任何活窗口：中继帧回报 empty，用于显示空态而不是一片空白画布。 */
   const [remoteEmpty, setRemoteEmpty] = useState(false);
