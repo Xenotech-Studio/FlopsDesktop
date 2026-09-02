@@ -10,6 +10,11 @@ import { useNativeViewportPresence } from "../lib/nativeViewportVisibility.js";
 import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget } from "../lib/cobrowserRouting.js";
 
 const HOME_URL = "https://www.bing.com";
+
+/** 关闭墓碑的有效期（见 closedTombstonesRef）。取 120s：实体最迟由执行端 60s 一轮的对账收掉
+ *  （browserView.js reconcileEntities），留一倍余量。这不是"关闭多久后生效"，只是一个防呆上限——
+ *  正常情况下墓碑早在实体消失、或该记录重新出现在服务端列表时就作废了。 */
+const CLOSE_TOMBSTONE_TTL_MS = 120 * 1000;
 /** 显示比例档位（page zoom）。<1 = 缩小 → 网页按更宽视口重排、窄面板里看到更多内容。
  *  与主进程 settings.normalizeCobrowserZoom 的 [0.25,1.5] clamp 相容。 */
 const ZOOM_LADDER = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25];
@@ -474,6 +479,30 @@ export default function CobrowserPane({
   const [justClosed, setJustClosed] = useState(() => new Set());
   useEffect(() => setJustClosed(new Set()), [conversationId]);
 
+  /** **关闭墓碑**：本会话主动关掉过的 globalId → 关闭时刻。allTabs 第二趟据此拒绝"复活"。
+   *
+   *  为什么 justClosed 不够：它只活到「POST 回来 + 重拉列表」为止（closeTabs 末尾就撤），
+   *  而**实体（WebContentsView）的死比记录的死晚**——中间那段窗口里，标签在 meta 里已经没了、
+   *  在本机 `tabs` 里却还活着，正好命中第二趟那条「本机活着、服务端没有 → 大概是刚开还没同步」
+   *  的兜底，于是被当作新标签重新 push 回列表：**关掉的标签闪回来**，要等下一拍 15s 轮询
+   *  把它证伪才真的消失。用户看到的就是「关掉 → 闪一下又出现 → 过一会儿才没」。
+   *
+   *  这段窗口比想象中长得多，2.5 秒的等待盖不住它：
+   *    - `unshared` / 403 / 没有 executorId 这几条分支根本不回收实体，closeOne 直接就返回了；
+   *    - reap 的 HTTP 响应与主进程 `broadcastConvState` 是两条独立通道，响应先到是常态；
+   *    - 执行端是旧版（中继白名单没有 window.reap）时 reap 秒失败，实体活到 60s 对账才死；
+   *    - 远端设备的 `tabs` 靠抓帧/get_state 轮询刷新，与 reap 完全不同步。
+   *
+   *  所以正确的判据不是"等实体死"，而是**"这条记录是我自己删的"**——这件事一旦发生就是确定的，
+   *  不依赖任何后续时序。墓碑就是记这个。两种情况下作废：
+   *    ① 这个 gid 又出现在服务端记录里（被恢复/重新共享进本对话）——见第一趟；
+   *    ② 超过 TTL（120s，覆盖 60s 对账最坏情况还有余量）——防止某条记录因为未知原因永远不死时，
+   *       墓碑把一个真实存在的标签永久藏起来。 */
+  const closedTombstonesRef = useRef(new Map());
+  useEffect(() => {
+    closedTombstonesRef.current = new Map();
+  }, [conversationId]);
+
   /** justClosed 的对偶：刚点「＋」在服务端建好、但本地缓存的 serverWindows 还没拉到的记录
    *  （globalId → {rec, at}）。
    *
@@ -862,10 +891,23 @@ export default function CobrowserPane({
     const recs = [...(serverWindows || [])];
     const known = new Set(recs.map((w) => String(w?.window_id || "")));
     for (const [gid, v] of pendingOpen) if (v?.rec && !known.has(gid)) recs.push(v.rec);
+    const tombstones = closedTombstonesRef.current;
     for (const w of recs) {
       const gid = String(w?.window_id || "");
       if (!gid) continue;
       seen.add(gid);
+      // 服务端记录里又有它了 → 关闭墓碑作废（被恢复 / 重新共享进本对话，是个真实存在的标签）。
+      // 第一趟是唯一看得到"meta 全集"的地方，作废点必须在这里。
+      //
+      // **但必须先确认这份快照比那次关闭新**：15s 轮询可能在关闭之前就发出去了、关闭之后才回来，
+      // 那份 serverWindows 里当然还带着这条已经被删掉的记录。照它销墓碑并渲染，就等于让一个
+      // 陈旧的快照把刚关掉的标签变回来——闪回会以更窄的窗口重新出现。快照旧就整条跳过：
+      // 既不渲染，也不动墓碑，等下一拍真正的结果。
+      const closedAt = tombstones.get(gid);
+      if (closedAt != null) {
+        if (!(serverFetchedAt > closedAt)) continue;
+        tombstones.delete(gid);
+      }
       const live = liveByGlobalId.get(gid) || null;
       const eid = String(w.executor_id || "");
       out.push({
@@ -898,6 +940,15 @@ export default function CobrowserPane({
       if (seen.has(gid)) {
         firstSeen.delete(gid); // 已同步上去，不必再跟踪
         continue;
+      }
+      // **这条 gid 是我们自己关掉的** → 记录已经删了，实体只是还没回收完（见 closedTombstonesRef）。
+      // 它不是"刚开还没同步"，绝不能被下面那条兜底当成新标签重新显示出来。
+      const closedAt = tombstones.get(gid);
+      if (closedAt != null) {
+        if (Date.now() - closedAt < CLOSE_TOMBSTONE_TTL_MS) continue;
+        // 超过 TTL 还活着：实体的死彻底失灵了（60s 对账都没收掉）。此时宁可把它显示出来让用户
+        // 能再关一次，也不要用墓碑把一个真实存在的窗口永久藏起来。
+        tombstones.delete(gid);
       }
       let since = firstSeen.get(gid);
       if (since == null) {
@@ -1055,36 +1106,39 @@ export default function CobrowserPane({
         // 403 = 服务端说"本对话没有引用这个窗口"。那是标签条拿着一份过期快照（这条引用已被
         // 别处摘掉），对用户而言它**本来就该消失**——按成功处理，别弹一条莫名其妙的失败。
         // 记录这边已经干净了，实体不归我们判（可能正在别的对话里开着），所以也不补 reap。
-        if (res.status === 403) return;
-        if (!res.ok) {
+        if (res.status !== 403 && !res.ok) {
           setCmdError("关闭标签页失败（服务器未接受），已恢复显示。");
           return;
         }
-        action = String((await res.json())?.action || "");
+        action = res.status === 403 ? "not_in_conversation" : String((await res.json())?.action || "");
       } catch {
         setCmdError("关闭标签页失败（网络不通），已恢复显示。");
         return;
       }
+      // **立墓碑**：走到这里就意味着「本对话的 meta 里已经没有这个窗口了」——removed（整条删）、
+      // unshared（只摘本对话这条引用）、missing（本来就没有）、not_in_conversation（别处摘的）
+      // 四种都成立。墓碑必须在这里立、且**对四种一视同仁**：实体的死总是晚于记录的死（甚至根本
+      // 不死，比如 unshared），而标签条一看到"本机活着、服务端没有"就会把它当新标签重新显示。
+      // 这是「关掉的标签闪回来」的根因，见 closedTombstonesRef 的注释。
+      closedTombstonesRef.current.set(gid, Date.now());
       // unshare：这个窗口在别的对话里还开着，**实体必须留着**，只是本对话不再引用它。
       // 判定在服务端做（只有它有全貌），这里照着结论行事即可。
       if (action !== "removed" || !t.executorId) return;
       // 实体回收：刻意**不走 sendCmdTo**（那会在失败时弹一条"关闭窗口失败"）——记录已经删了，
       // 关闭对用户而言已经成功，此刻再报错只会让人以为没关掉。失败留在控制台，由对账兜底。
-      const reap = relayTo(t.executorId, "window.reap", { windowId: t.localId }).then((r) => {
+      //
+      // **不 await**（此处曾有一个"最多等 2.5 秒"的 race，已删）：那是在墓碑之前，用"等实体死"
+      // 来避开闪回，可它盖不住 unshared/403/无 executorId 这些根本不回收实体的分支，也盖不住
+      // 「reap 的 HTTP 响应先于主进程 broadcastConvState 到达」这种常态时序。现在闪回由墓碑
+      // 从判据上根治，这条 reap 回到它本来的身份：best-effort 的加速，失败就等 60s 对账。
+      // 顺带把执行端离线时那 2.5 秒的干等也省了。
+      void relayTo(t.executorId, "window.reap", { windowId: t.localId }).then((r) => {
         if (!r || r.ok === false) {
           try {
             console.warn("[cobrowser] 实体回收未成功（已由 meta 关闭，等对账兜底）:", gid, r);
           } catch (_e) {}
         }
       });
-      // **等它，但最多 2.5 秒。** 两头的坑各在一边：
-      //  - 完全不等：调用方（closeTabs）会在 POST 一回来就撤掉 justChanged 乐观隐藏，而那时本机
-      //    可能还有活 session。allTabs 第二趟专门兜"本机活着、服务端没有"的窗口，它对这个刚被
-      //    删掉的 gid 没有 firstSeen 记录（在 meta 里时被删过），于是当场按"新开的还没同步"重新
-      //    push 回列表 —— 关掉的标签会闪回来，直到下一拍轮询才被证伪（最坏 15s）。
-      //  - 死等：执行端离线时这条中继要等满服务端 25s 超时，"关个标签"卡 25 秒。
-      // 2.5s 足够覆盖在线执行端的一次中继往返；超时就放手，剩下的交给 60s 对账。
-      await Promise.race([reap, new Promise((r) => setTimeout(r, 2500))]);
     },
     [session?.server_base_url, session?.access_token, conversationId, relayTo],
   );
