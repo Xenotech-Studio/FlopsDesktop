@@ -609,6 +609,113 @@ function isWindowDevToolsOpen(win) {
   return !!(win && (win._devtoolsView || win._devtoolsDetached));
 }
 
+// ── 让 devtools 前端自己长出 Dock side / Close（Chrome 里那一组）─────────────────
+//
+// Electron 生成的 devtools URL 里 **can_dock 是空的**（实测：原生 detach 与自建宿主两种模式都一样），
+// 于是前端认为"宿主不支持停靠"，⋮ 菜单里只剩一句 "DevTools is undocked"，既没有 Dock side 那一排、
+// 也没有关闭按钮。把 URL 上的 can_dock 改成 true 再加载一次，那一组就长出来了（实测菜单里出现
+// Dock side / Undock into separate window / Dock to left / Dock to bottom / Dock to right），
+// 且重载后前端与页面的连接仍在。
+//
+// 但**切换动作它自己做不到**：dock 本来是宿主的事，前端只能"请求"。它请求的方式实测为
+//   · InspectorFrontendHost.setIsDocked([false, null])
+//   · 并把选择持久化到 localStorage.currentDockState（"right"/"left"/"bottom"/"undocked"）
+// 所以我们在页面里把这两处接住，转成一条带前缀的 console.log 发回主进程（devtools 是
+// devtools:// 页面，preload 靠不住，console-message 实测可用且足够）——收到之后调我们自己的
+// setWindowDevToolsDock / closeWindowDevTools 真正去改布局。前端负责"表达意图"，我们负责"执行"。
+const DEVTOOLS_DOCK_MARK = "__FLOPS_DEVTOOLS__";
+const DEVTOOLS_DOCK_BRIDGE_JS = `(() => {
+  if (window.__flopsDockBridge) return "already";
+  window.__flopsDockBridge = true;
+  const emit = (kind, value) => { try { console.log(${JSON.stringify(DEVTOOLS_DOCK_MARK)} + kind + ":" + value); } catch (e) {} };
+  const readSide = () => { try { return String(JSON.parse(localStorage.getItem("currentDockState") || '""') || ""); } catch (e) { return ""; } };
+  // ① 换边：前端把选择写进 currentDockState —— 无论"换停靠边"还是"变独立窗口"都会走这里，
+  //    比只盯 setIsDocked 稳（两个已停靠的边之间切换未必会重新调那个方法）。
+  try {
+    const ls = window.localStorage;
+    const orig = ls.setItem.bind(ls);
+    ls.setItem = (k, v) => {
+      const r = orig(k, v);
+      if (k === "currentDockState") {
+        let side = String(v == null ? "" : v);
+        try { side = String(JSON.parse(v)); } catch (e) { side = side.replace(/"/g, ""); }
+        emit("dock", side);
+      }
+      return r;
+    };
+  } catch (e) {}
+  const host = window.InspectorFrontendHost;
+  if (host) {
+    // ② 兜底：宿主回调这条路也接住（与 ① 重复触发无所谓，切到同一个形态是幂等的）。
+    if (typeof host.setIsDocked === "function") {
+      const o = host.setIsDocked.bind(host);
+      host.setIsDocked = (...a) => { const r = o(...a); emit("dock", readSide() || (a[0] ? "right" : "undocked")); return r; };
+    }
+    // ③ devtools 工具栏上那颗关闭按钮。**不透传给原方法**：外部宿主模式下它关不掉我们这个 view，
+    //    真正的关闭由主进程 closeWindowDevTools 负责。
+    if (typeof host.closeWindow === "function") {
+      host.closeWindow = () => { emit("close", "1"); };
+    }
+  }
+  return "ok";
+})()`;
+
+/** devtools 页面加载完成后：先补 can_dock=true（需要重载一次），再装意图回传桥。 */
+function wireDevToolsDockUi(win, view) {
+  const wc = view && view.webContents;
+  if (!wc || wc.isDestroyed()) return;
+  const url = String(wc.getURL() || "");
+  if (!url.startsWith("devtools://")) return;
+  if (!/[?&]can_dock=true/.test(url)) {
+    const next = /[?&]can_dock=/.test(url) ? url.replace(/can_dock=[^&]*/, "can_dock=true") : `${url}&can_dock=true`;
+    try {
+      void wc.loadURL(next); // 重载后会再进一次 did-finish-load，那一次才装桥
+    } catch (_e) {}
+    return;
+  }
+  // 前端在**加载完成后会自己写一次** currentDockState（实测写的是 "undocked" —— 外部宿主模式下
+  // 它认为自己没被停靠）。那不是用户意图，照单执行的话每次开 devtools 都会立刻弹成独立窗口。
+  // 记下装桥时刻，紧随其后的那一小段窗口期内的 dock 意图一律忽略（close 不受影响，
+  // 前端不会自发调 closeWindow）。
+  win._devtoolsBridgeAt = nowMs();
+  try {
+    void wc.executeJavaScript(DEVTOOLS_DOCK_BRIDGE_JS);
+  } catch (_e) {}
+}
+
+/** 装桥后的静默窗口：这段时间里的 dock 意图判定为"前端自报家门"而非用户点击。 */
+const DEVTOOLS_DOCK_SETTLE_MS = 1500;
+
+/** 前端表达的意图 → 我们真正去改布局。side 来自 devtools 自己的 currentDockState 口径。 */
+function onDevToolsDockIntent(win, kind, value) {
+  if (!win || !isWindowDevToolsOpen(win)) return;
+  if (kind === "close") {
+    closeWindowDevTools(win);
+    sendChromePresent();
+    return;
+  }
+  if (nowMs() - (win._devtoolsBridgeAt || 0) < DEVTOOLS_DOCK_SETTLE_MS) return; // 见 wireDevToolsDockUi
+  const side = String(value || "").trim();
+  const dock = side === "undocked" ? "undock" : side === "left" || side === "bottom" || side === "right" ? side : "";
+  if (!dock || dock === normalizeDock(win._devtoolsDock)) return;
+  setWindowDevToolsDock(win, dock);
+  sendChromePresent();
+}
+
+/** 我们自己（⋮ 菜单 / F12）改了形态时，把 devtools 前端的显示状态也对齐 —— 否则它的 Dock side
+ *  菜单会一直高亮着旧的那一项。best-effort：只写它的持久化值，不强求它当场重绘。 */
+function syncDevToolsDockState(win) {
+  const wc = win && win._devtoolsView && win._devtoolsView.webContents;
+  if (!wc || wc.isDestroyed()) return;
+  const dock = normalizeDock(win._devtoolsDock);
+  const side = dock === "undock" ? "undocked" : dock;
+  try {
+    void wc.executeJavaScript(
+      `try { localStorage.setItem("currentDockState", ${JSON.stringify(JSON.stringify(side))}); } catch (e) {}`,
+    );
+  } catch (_e) {}
+}
+
 // ── 中缝拖拽条 ────────────────────────────────────────────────────────────────
 /** 网页与 devtools 之间那条可拖的缝。**只能是原生 view，不能是 DOM**：外壳的 DOM 永远盖不住
  *  WebContentsView（cornerMasks / chromeView 之所以也做成原生 view，是同一个原因）。
@@ -798,6 +905,7 @@ function setWindowDevToolsDock(win, dock) {
     if (chromeView.visible) chromeView.orderDirty = true;
   }
   applyBounds();
+  syncDevToolsDockState(win); // 让 devtools 自己的 Dock side 菜单也跟着高亮到新形态
   return true;
 }
 
@@ -820,6 +928,20 @@ function openWindowDevTools(win) {
   try {
     view = new WebContentsView({ webPreferences: {} });
     mainWin.contentView.addChildView(view);
+    // devtools 前端的 Dock side / Close：每次加载完都过一遍（第一次补 can_dock 会触发第二次加载）。
+    view.webContents.on("did-finish-load", () => wireDevToolsDockUi(win, view));
+    // 前端的意图经 console 带前缀回传（devtools:// 页面上 preload 靠不住，这条实测可用）。
+    // Electron 版本间这个事件的签名有两种形态，两种都吃。
+    view.webContents.on("console-message", (...args) => {
+      const msg = typeof args[1] === "string" ? args[1] : args[2] || (args[0] && args[0].message) || "";
+      const s = String(msg || "");
+      const i = s.indexOf(DEVTOOLS_DOCK_MARK);
+      if (i < 0) return;
+      const rest = s.slice(i + DEVTOOLS_DOCK_MARK.length);
+      const sep = rest.indexOf(":");
+      if (sep < 0) return;
+      onDevToolsDockIntent(win, rest.slice(0, sep), rest.slice(sep + 1));
+    });
     // 先摆到屏外：bounds 由随后的 applyBounds 统一给（单一出口，这里不自作主张）。
     view.setBounds({ x: HIDDEN_ORIGIN.x, y: HIDDEN_ORIGIN.y, width: DEVTOOLS_DEFAULT_WIDTH, height: 480 });
     wc.setDevToolsWebContents(view.webContents);
