@@ -364,6 +364,9 @@ function configure(options) {
   try {
     cobrowserZoom = settings.normalizeCobrowserZoom(settings.readWindowCloseSetting().cobrowserZoom);
   } catch (_e) {}
+  // 外壳侧的 F12（焦点在 React UI 上时）。此刻主窗口可能还没建出来——那就等第一个网页
+  // 建出来时再挂（createWindow 里也会调一次），两处都是幂等的。
+  ensureShellDevToolsShortcut();
 }
 
 // ── 工具函数 ─────────────────────────────────────────────────────────────────
@@ -492,6 +495,84 @@ function convsReferencingWindow(wid) {
 }
 
 /** 当前“呈现”某窗口的对话：列可见 + 把它设为活动 + 有有效锚点。至多一个。 */
+/** 此刻**真正画在屏幕上**的那个内嵌网页（至多一个）。presentingConvForWindow 的反向查询。
+ *
+ *  给外壳侧的 F12 用：键落在 React UI 里时，主进程得自己回答"用户正在看哪一页"。判据与
+ *  applyBounds 一致（对话列可见 + 有有效锚点 + 有活动窗口），所以答案与眼睛看到的必然一致。 */
+function presentedWindow() {
+  for (const [, conv] of convs) {
+    if (!conv.visible || !hasArea(conv.bounds)) continue;
+    const w = conv.activeWindowId ? getWindow(conv.activeWindowId) : null;
+    if (w) return w;
+  }
+  return null;
+}
+
+/** F12 / ⌥⌘I / Ctrl+Shift+I —— 开发者工具的按键判定。
+ *
+ *  mac 上两种组合都认：⌥⌘I 是 Chrome/Safari 的惯例，⌘⇧I 是右键菜单里那条「检查元素」标注的
+ *  （也是 Electron 默认菜单的写法）。用户按哪个都该开，没必要让他记我们选了哪一种。 */
+function isDevToolsChord(input) {
+  if (!input || input.type !== "keyDown" || input.isAutoRepeat) return false;
+  if (input.key === "F12") return true;
+  if (String(input.key || "").toLowerCase() !== "i") return false;
+  if (process.platform === "darwin") return !!(input.meta && (input.alt || input.shift));
+  return !!(input.control && input.shift && !input.meta);
+}
+
+/** 给某个内嵌网页开/关 devtools。**必须 detach 成独立窗口**：这个 view 的位置尺寸由 applyBounds
+ *  全权管理（每次显隐/切标签/改锚点都会重设），docked 的 devtools 会去改宿主窗口的内容区布局，
+ *  两边当场打架——表现为 devtools 一出来页面就错位，或者 devtools 自己被我们下一帧的 setBounds
+ *  挤没。detach 之后它是一个普通窗口，与我们的布局管线彻底无关。
+ *
+ *  再按一次关掉：F12 在浏览器里本就是开关键。
+ *
+ *  **与我们自己的 CDP 会话可以并存**（实测，Electron 38 / Chromium 140）：dialog 接管与截图走
+ *  `webContents.debugger.attach()`，devtools 走它自己的通道，两者互不驱逐——
+ *    · devtools 已开 → `debugger.attach("1.3")` 成功、`Page.enable` 成功；
+ *    · 先 attach 再开 devtools → `debugger.isAttached()` 仍为 true，且没有收到 detach 事件。
+ *  所以不需要在开 devtools 前后做任何拆装。真万一将来某版 Chromium 改成互斥，两边也都已经是
+ *  防御式的：ensureDebugger 的 try/catch 会返回 false，debugger 的 "detach" 事件会把
+ *  debuggerAttached 置回 false 并放行挂起的对话框——降级而已，不会崩。 */
+function toggleWindowDevTools(win) {
+  const wc = win && win.view && win.view.webContents;
+  if (!wc || wc.isDestroyed()) return false;
+  try {
+    if (wc.isDevToolsOpened()) wc.closeDevTools();
+    else wc.openDevTools({ mode: "detach" });
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+
+/** 外壳（React UI）那一侧的 F12。**只在屏幕上确实有内嵌网页时才拦这个键**。
+ *
+ *  为什么外壳也要挂一份：网页 view 的 before-input-event 只在焦点在网页里时才触发，而"刚打开
+ *  浏览器分栏、还没点进页面"时焦点还在 React UI 上，那一下 F12 没人接。这一份补的就是那个缺口。
+ *
+ *  屏幕上没有内嵌网页时**不拦**（不 preventDefault、什么都不做）：F12 在外壳里保持原样，
+ *  我们不擅自把它变成"开应用自己的 devtools"——那是另一件事，该由应用层显式决定。
+ *
+ *  用 before-input-event 而不是 globalShortcut：后者是全局抢占，应用没聚焦时也吃掉 F12，
+ *  对一个这么常用的键太霸道。范式与 floatBall.js 里那两处转发一致。 */
+const shellDevToolsHooked = new WeakSet();
+function ensureShellDevToolsShortcut() {
+  const mainWin = getMainWindow();
+  const wc = mainWin && mainWin.webContents;
+  if (!wc || wc.isDestroyed() || shellDevToolsHooked.has(wc)) return;
+  shellDevToolsHooked.add(wc);
+  try {
+    wc.on("before-input-event", (event, input) => {
+      if (!isDevToolsChord(input)) return;
+      const win = presentedWindow();
+      if (!win) return;
+      event.preventDefault();
+      toggleWindowDevTools(win);
+    });
+  } catch (_e) {}
+}
+
 function presentingConvForWindow(wid) {
   for (const [, conv] of convs) {
     if (conv.visible && conv.activeWindowId === wid && hasArea(conv.bounds)) return conv;
@@ -942,6 +1023,10 @@ function destroyChromeView() {
 }
 
 function applyBounds() {
+  // 外壳侧 F12 的挂钩点之三：主窗口可能是**后建的/重建的**（关掉所有窗口再从 dock 拉起来），
+  // 那时 configure 早跑完了、也未必有新网页要建。applyBounds 每次显隐/切标签都会走，
+  // 拿它当兜底最稳；本体只是一次 WeakSet 查询，可忽略不计。
+  ensureShellDevToolsShortcut();
   /** 本轮该把底部反圆角遮罩贴到哪个矩形上（至多一个上屏视口，见 cornerMasks 注释）。 */
   let maskTarget = null;
   /** 当前上屏视口矩形（chrome view 跟着它走；单例，至多一个）。 */
@@ -1394,7 +1479,16 @@ function buildPageContextMenu(win, params) {
     t.push({ label: "复制", accelerator: "CmdOrCtrl+C", registerAccelerator: false, click: () => { try { wc.copy(); } catch (_e) {} } });
   }
   t.push({ type: "separator" });
+  // 检查元素 = 开 devtools 并定位到右键那个元素；下面那条是"只开 devtools"（与 F12 同一个落点）。
+  // 两条都留：前者是右键菜单的既有语义，后者让 F12 这件事在菜单里可见（快捷键不写在任何界面上，
+  // 用户就只能靠猜）。accelerator 在这里只作显示，不注册（registerAccelerator:false）。
   t.push({ label: "检查元素", accelerator: "CmdOrCtrl+Shift+I", registerAccelerator: false, click: () => { try { wc.inspectElement(params.x || 0, params.y || 0); } catch (_e) {} } });
+  t.push({
+    label: wc.isDevToolsOpened() ? "关闭开发者工具" : "开发者工具",
+    accelerator: "F12",
+    registerAccelerator: false,
+    click: () => toggleWindowDevTools(win),
+  });
   return Menu.buildFromTemplate(t);
 }
 
@@ -1510,6 +1604,19 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
   wc.on("did-start-loading", onNav);
   wc.on("did-stop-loading", onNav);
   wc.on("did-finish-load", onNav);
+
+  // F12 / ⌥⌘I / Ctrl+Shift+I → 开这一页的 devtools。
+  //
+  // **必须走 before-input-event**：网页里的按键默认全被页面自己吃掉，主进程收不到；而这条钩子
+  // 在按键交给页面**之前**触发，正是浏览器外壳该有的拦截位置（F12 本就属于外壳，不属于页面）。
+  // 目标不用猜——事件来自哪个 webContents，就开哪一页的 devtools。
+  wc.on("before-input-event", (event, input) => {
+    if (!isDevToolsChord(input)) return;
+    event.preventDefault();
+    toggleWindowDevTools(win);
+  });
+  // 外壳那一侧的同款快捷键（焦点还在 React UI 上时兜底）。挂一次即可，WeakSet 去重。
+  ensureShellDevToolsShortcut();
 
   // 网页内容区右键菜单：Electron 默认不弹，须自己 popup。省略 x/y → 弹在鼠标当前位置
   //（避免把「相对视图」的坐标错当成「相对窗口」坐标）。
