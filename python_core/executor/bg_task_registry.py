@@ -42,6 +42,67 @@ _WATCH_POLL_INTERVAL_SECONDS = 0.2
 # P2：PID 存活审计线程扫描周期。兜住 watcher 漏终态化（主进程真的死了但 wait 收不到/线程异常）。
 _LIVENESS_AUDIT_INTERVAL_SECONDS = 60.0
 
+# ── 卡死看门狗（layer-1）：kind=subagent 运行中但**产出心跳长时间冻结** → 疑似卡死（API 挂起/死循环）──
+# 产出心跳 = log 文件（executor 捕获的 claude stdout）mtime，等价于 claude transcript mtime：claude 健康
+# 时实时写 stdout/transcript，卡死则冻结。阈值可配（不同任务合理耗时不同）。**安全护栏**：只在进程树
+# "空闲"（无 CPU，典型 API 挂起 socket 阻塞）时才自动杀；在算（本地训练/模型保存/死循环）只告警不杀，
+# 避免误杀合法长计算。见 _liveness_audit_once。
+def _wd_env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, "") or default)
+    except (TypeError, ValueError):
+        return default
+
+
+_SUBAGENT_OUTPUT_STALL_SECONDS = _wd_env_float("FLOPS_SUBAGENT_OUTPUT_STALL_SECONDS", 900.0)  # 15 min 无产出
+_SUBAGENT_WATCHDOG_ENABLED = str(os.environ.get("FLOPS_SUBAGENT_WATCHDOG", "1")).strip().lower() not in ("0", "false", "no", "off")
+_WATCHDOG_CPU_ACTIVE_PCT = _wd_env_float("FLOPS_SUBAGENT_WATCHDOG_CPU_PCT", 5.0)  # 进程树 CPU% 超此=在算，不自动杀
+_WATCHDOG_WARN_INTERVAL_SECONDS = 300.0  # "在算但无产出"告警节流
+
+
+def _task_output_heartbeat(rec: Dict[str, Any]) -> float:
+    """任务的产出心跳时间戳：log 文件（claude stdout 捕获）最后写入时间；无 log 时回退 started_at_ts。
+    claude 会话健康时实时写 stdout/transcript → mtime 持续推进；卡死则冻结。这是比 PID 存活更准的信号。"""
+    lp = rec.get("log_path")
+    if lp:
+        try:
+            return os.path.getmtime(lp)
+        except OSError:
+            pass
+    return float(rec.get("started_at_ts") or 0.0)
+
+
+def _proc_tree_cpu_active(pid: int, sample_seconds: float = 0.4) -> Optional[bool]:
+    """进程 + 子孙 在采样窗口内是否在消耗 CPU（总 CPU% > 阈值）。卡死判定的安全护栏：
+    在算（本地训练/模型保存/死循环）→ True（不自动杀）；空闲（典型 API 挂起 socket 阻塞）→ False（可判卡死）。
+    psutil 不可用/进程已逝 → None（调用方保守处理：无法确认在算时，不因 CPU 未知而放过 idle 判定）。"""
+    if pid <= 0:
+        return None
+    try:
+        import psutil
+    except Exception:
+        return None
+    try:
+        p = psutil.Process(pid)
+        procs = [p] + p.children(recursive=True)
+        for q in procs:  # 首次调用建立基线（psutil 语义：第一次 cpu_percent 返回 0）
+            try:
+                q.cpu_percent(None)
+            except Exception:
+                pass
+        time.sleep(max(0.1, sample_seconds))
+        total = 0.0
+        for q in procs:
+            try:
+                total += q.cpu_percent(None)
+            except Exception:
+                pass
+        return total > _WATCHDOG_CPU_ACTIVE_PCT
+    except psutil.NoSuchProcess:
+        return None
+    except Exception:
+        return None
+
 
 def _pid_alive(pid: int) -> bool:
     """跨平台 PID 存活探测。**仅作辅助**——主判恒用 ``proc.poll()``（PtyJob/subprocess 通用、
@@ -842,13 +903,18 @@ class BgTaskRegistry:
         """遍历 running 条目，把**进程已死却没终态化**的强制收尾。主判 proc.poll()（跨平台、带退出码），
         辅判 _pid_alive()（proc 句柄缺失/reparent 兜底）。判活的一律不动（含"进程真活着但已被放弃"——
         那不在本审计的 PID 存活语义内）。锁内只取轻量快照，poll/kill 与 finalize 都在锁外做，避免占锁阻塞。"""
-        candidates: List[tuple] = []  # (tid, proc, pid)
+        now = time.time()
+        candidates: List[tuple] = []  # (tid, proc, pid, kind, heartbeat, started_ts)
         with self._lock:
             for tid, r in self._tasks.items():
                 if r.get("status") != "running" or r.get("_finalized"):
                     continue
-                candidates.append((tid, r.get("_proc"), int(r.get("pid") or 0)))
-        for tid, proc, pid in candidates:
+                candidates.append((
+                    tid, r.get("_proc"), int(r.get("pid") or 0),
+                    str(r.get("kind") or ""), _task_output_heartbeat(r),
+                    float(r.get("started_at_ts") or now),
+                ))
+        for tid, proc, pid, kind, heartbeat, started_ts in candidates:
             dead = False
             exit_code: Optional[int] = None
             if proc is not None:
@@ -863,6 +929,48 @@ class BgTaskRegistry:
                 dead, exit_code = True, None
             if dead:
                 self._finalize_running_task(tid, exit_code, forced=True)
+                continue
+            # ── 卡死看门狗：进程活着但 kind=subagent 的产出心跳长时间冻结 → 疑似卡死 ──
+            if not (_SUBAGENT_WATCHDOG_ENABLED and kind == "subagent"):
+                continue
+            stale = now - heartbeat
+            age = now - started_ts
+            if stale < _SUBAGENT_OUTPUT_STALL_SECONDS or age < _SUBAGENT_OUTPUT_STALL_SECONDS:
+                continue  # 未超阈值，或任务太年轻（给 log 建起来的时间）
+            # 安全护栏：在算（本地训练/模型保存/死循环）不自动杀，只节流告警；空闲（API 挂起）才杀。
+            active = _proc_tree_cpu_active(pid)
+            if active is True:
+                # 在算但无产出：可能合法长计算/模型保存，也可能死循环——不自动杀，节流告警交人工判断。
+                with self._lock:
+                    r = self._tasks.get(tid)
+                    _last_warn = float(r.get("_wd_warn_ts") or 0.0) if r is not None else now
+                    _should_warn = r is not None and (now - _last_warn) > _WATCHDOG_WARN_INTERVAL_SECONDS
+                    if _should_warn:
+                        r["_wd_warn_ts"] = now
+                if _should_warn:
+                    print(
+                        f"[bg_task_registry] WATCHDOG subagent {tid} 无产出 {int(stale)}s 但进程树在算 "
+                        f"→ 只告警不杀（可能合法长计算/死循环，需人工判断）",
+                        file=sys.stderr,
+                    )
+                continue
+            # active in (False, None)：空闲 or 无法确认 → 判卡死，杀进程树 + 终态化 failed
+            print(
+                f"[bg_task_registry] WATCHDOG killing stalled subagent {tid}: 无产出 {int(stale)}s "
+                f"且进程树空闲（cpu_active={active}）—— 疑似 API 挂起/卡死",
+                file=sys.stderr,
+            )
+            with self._lock:
+                r = self._tasks.get(tid)
+                if r is not None and r.get("status") == "running":
+                    r["stall_reason"] = f"watchdog: no output for {int(stale)}s (suspected stall)"
+                    r["exit_code"] = None
+            try:
+                # 复用 stop()：killpg SIGTERM→SIGKILL、置 killed；watcher 随之终态化 + 发 task_finished(killed)
+                # → 服务端映射 failed → subagent_done(failed) 卡 + 唤醒 spawner，agent 循环被驱动知道失败。
+                self.stop(tid, grace_seconds=3.0)
+            except Exception as e:
+                print(f"[bg_task_registry] WATCHDOG stop failed {tid}: {e}", file=sys.stderr)
 
     # ── 查询 ────────────────────────────────────────────────────────────
     def list_tasks(self, *, include_running_only: bool = False) -> List[Dict[str, Any]]:
