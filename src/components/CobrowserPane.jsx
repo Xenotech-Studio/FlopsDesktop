@@ -1209,6 +1209,18 @@ export default function CobrowserPane({
       const closing = new Set(gids);
       const activeItem = items.find((t) => t.isCurrentDevice && t.live && t.localId === activeId);
       const fallback = activeItem ? pickFallbackTab(activeItem, allTabsRef.current || [], closing) : null;
+      // **选中态跟着乐观隐藏一起走，不等执行端。**
+      //
+      // 少了这一句就是用户看到的那个中间态：标签格立刻没了（乐观隐藏是本地的），可 activeId
+      // 还指着刚被关掉的那个窗口——而那一格已经不渲染了，于是**没有任何标签显示为选中**，
+      // 直到执行端把 reap 做完、广播回来才归位。那段空缺 = 一次「UI → 服务器 → 执行端」中继
+      // 往返（服务器在公网上，几百毫秒到一秒都可能），足够看得清清楚楚。
+      //
+      // 标签条的选中态是**纯 UI 事实**，本地就能立刻算对（回落目标是我们自己挑的），没有理由
+      // 让它排在网络往返后面。页面区不同：那是执行端的原生 WebContentsView，只能由它来切，
+      // 所以"旧页面残留到广播到达"消不掉——但那已经不是空缺，而是一个正常的加载过渡。
+      // 关闭失败时不用回滚：末尾的 refreshState / 执行端广播会把真值写回来。
+      if (activeItem && fallback) setActiveId(fallback.localId);
       await Promise.all(items.map((t) => closeOne(t, t === activeItem ? fallback : null)));
       // 这里曾等 600ms 再重拉：那时记录是**执行端**关完窗口后回头删的，要留一个往返的余量。
       // 现在删记录就是 closeOne 那次 POST 的直接结果（响应回来时服务端已经删干净了），
@@ -1970,7 +1982,11 @@ export default function CobrowserPane({
                       驱动的那台执行端能给出这个事实），点一下按原 URL 加载回来，与浏览器丢弃
                       休眠标签后重新加载同理。 */}
               {allTabs.map((t) => {
-                const selected = t.isCurrentDevice && t.live && t.localId === activeId;
+                // **选中不要求 live**：回落目标可能是影子标签（记录在、实体还没建出来），
+                // 关标签时 UI 会立刻把选中态乐观切过去，而它的实体要等执行端恢复完才回来。
+                // 要求 live 的话，那段时间里这一格照样不高亮 —— 正是要消除的"无选中"空缺。
+                // 虚线（未加载）与选中是两个正交的视觉通道，本来就该能同时出现。
+                const selected = t.isCurrentDevice && t.localId === activeId;
                 // 「本地快通路」按**本机**判，不是按当前查看的执行端判：能走近路的定义就是
                 // 「这个窗口长在我这台机器的主进程里」。
                 const nearby = !!localDeviceId && t.executorId === localDeviceId;
