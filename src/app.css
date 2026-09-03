@@ -6820,6 +6820,24 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
    原值（内容自适应 96–220px + 横向溢出）。作用域仍限定 .cobrowser-bar：基类保持中性，
    将来若再有第二个宿主，不必先把皮从基类里剥出来。 */
 .cobrowser-bar .browser-tab {
+  /* ── 宽度：等宽均分（与 Cowriter/FlowDoc 文档 tab 同一套策略）────────────────────
+     标签宽度**不跟着网站名长短走**：所有标签一样宽，标签越多每格越窄，窄到保底宽就横向滚动。
+     这才是浏览器标签条该有的行为（Chrome 同理）——按内容自适应会让标签条在导航/改标题时
+     整排跟着抖，且同一批标签宽窄不一，视觉上没有秩序。
+
+     三个值各司其职（缺一不可）：
+       flex: 1 1 0    —— 基准尺寸归零、可增可缩，于是**容器宽度被平均分配**，与内容无关；
+       min-width      —— 保底。分到的份额小于它就不再缩，转而撑破轨道触发横向滚动
+                          （.cowriter-doc-tabs-scroll 的既有机制，不必另造）；
+       max-width      —— 上限。只有两三个标签时不至于每格拉成半屏宽，取值与 FlowDoc 一致。
+
+     **前提是轨道宽度受约束**，否则"均分"无从谈起：.cowriter-doc-tabs-track 已经是 width:100%，
+     而它的父级 .cowriter-doc-tabs-scroll 是 width:fit-content + max-width:100% ——
+     标签少时按内容收窄（标签条不会横贯整条顶栏），多到顶满可视宽后每格开始被压缩。
+     ＋ 与模式切换器是 flex:0 0 auto 且 sticky 钉在两端，不参与均分，也不受影响。 */
+  flex: 1 1 0;
+  min-width: var(--cobrowser-tab-min-w, 96px);
+  max-width: min(200px, 34vw);
   /* **高度必须显式取胶囊 token，不能继续靠 padding 撑**。
      基类 .browser-tab 没有 height，盒高是内容撑出来的：12px 字号的标签 span 行盒 ≈16.5px
      ＋ padding 6+6 ＋ border 1+1 = 30.5px。数值上这跟现在的 token 值一样（token 就是照它定的），
@@ -6914,9 +6932,48 @@ html[data-theme="dark"] .cobrowser-bar .browser-tab-close:hover {
   flex: 0 0 auto;
   white-space: nowrap;
 }
-/* 无障碍：系统开了「减少动态效果」就不要收窄动画，直接消失（时长归零即可，逻辑层不受影响）。 */
+/* ── 打开动画：从无到有展开（关闭动画的镜像）──────────────────────────────────────
+   与关闭那条**不同做法**，是被布局逼的，不是随手写的：
+   关闭时那一格的宽度是已知的（点叉那一刻量得到），所以按 width 收到 0；
+   打开时目标宽度**算不出来也量不到**——它是 flex 均分的结果，取决于此刻有几个标签、
+   轨道多宽，而这一格还没参与过布局。于是改为动 flex-grow：0 → 1 就是"从不占份额到占满
+   自己那一份"，终点由 flex 自己算，天然正确，也不需要先渲染一帧再测量（那会闪一下全宽）。
+
+   min-width 必须一起从 0 动到保底宽：标签多到溢出时容器没有可分配的空间，flex-grow 再怎么长
+   也是 0 宽，那一格会先"消失"150ms 再啪地跳出来。两条一起动，两种状态就都对了：
+     · 没溢出 → grow 分到的份额驱动它展开；
+     · 已溢出 → 份额恒为 0，改由 min-width 从 0 长到 96px 驱动。
+   padding/border/margin 与关闭那条对称收放，margin-inline-end 抵消轨道 gap 的道理同上。
+
+   fill-mode: both —— 第一帧就落在 0% 状态上，避免"先画出全宽再收回去从头长"的闪跳。 */
+@keyframes cobrowser-tab-expand {
+  0% {
+    flex-grow: 0;
+    min-width: 0;
+    opacity: 0;
+    padding-left: 0;
+    padding-right: 0;
+    border-left-width: 0;
+    border-right-width: 0;
+    margin-inline-end: -4px;
+  }
+  60% {
+    opacity: 1;
+  }
+  100% {
+    flex-grow: 1;
+    min-width: var(--cobrowser-tab-min-w, 96px);
+    opacity: 1;
+  }
+}
+.cobrowser-bar .browser-tab.browser-tab--opening {
+  overflow: hidden;
+  animation: cobrowser-tab-expand 150ms cubic-bezier(0, 0, 0.2, 1) both;
+}
+/* 无障碍：系统开了「减少动态效果」就不要开合动画，直接出现/消失（时长归零即可，逻辑层不受影响）。 */
 @media (prefers-reduced-motion: reduce) {
-  .cobrowser-bar .browser-tab.browser-tab--closing {
+  .cobrowser-bar .browser-tab.browser-tab--closing,
+  .cobrowser-bar .browser-tab.browser-tab--opening {
     animation-duration: 1ms;
   }
 }
@@ -7061,6 +7118,9 @@ html[data-theme="dark"] .cobrowser-bar {
   align-items: center;
   gap: 4px;
   min-width: 0;
+  /* 标签的保底宽度收进变量：开/关动画的 keyframes 要用同一个值当终点/起点，
+     分两处写死迟早漂移（见 cobrowser-tab-expand）。 */
+  --cobrowser-tab-min-w: 96px;
 }
 /* ── 标签轨道两端各钉一个：左 = 模式切换器，右 = ＋。**两端同一种做法** ────────────────
    都留在滚动轨道 .cobrowser-tabs-track 内（＋ 排在标签之后），靠 position:sticky 钉在滚动视口的

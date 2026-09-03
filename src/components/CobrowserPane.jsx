@@ -21,6 +21,19 @@ const CLOSE_TOMBSTONE_TTL_MS = 120 * 1000;
  *  同时它大致盖住了「UI → 服务器 → 执行端」那一跳，于是标签收完时下面的页面往往已经切好。 */
 const TAB_CLOSE_ANIM_MS = 150;
 
+/** 新标签的展开动画时长（与 app.css 的 @keyframes cobrowser-tab-expand 必须一致）。
+ *  与关闭动画取同一个值：开合是一对镜像动作，节奏不同会显得一头快一头慢。 */
+const TAB_OPEN_ANIM_MS = 150;
+
+/** 还没拿到网页标题时标签上显示的占位。
+ *
+ *  **刻意用英文字面量、不做本地化**：它对齐的是浏览器的既有约定（Chrome 对无标题文档就显示
+ *  Untitled），用户在这里期待的是"浏览器的样子"，而不是一句本地化的产品文案。
+ *  链路：新窗口建出来时 webContents.getTitle() 是空串，服务端记录的 title 也是空串（open_window
+ *  写的就是 ""），要等页面 page-title-updated / did-navigate 才有真标题（见 browserView 的 onNav
+ *  与 windowSummary）。这中间的每一拍，标签上显示的都是这个占位。 */
+const UNTITLED_LABEL = "Untitled";
+
 /** 关掉 `closed` 之后，选中态该落到标签条上的哪一格。**左邻优先。**
  *
  *  对应用户开标签的方式：新标签总是开在当前标签的右边（父 → 子），所以关掉一个标签时，
@@ -550,6 +563,16 @@ export default function CobrowserPane({
    *  也不存在"动画期间反悔"——关闭在服务端已经落定，这里只是把消失这件事画得像 Chrome 一点。 */
   const [closingTabs, setClosingTabs] = useState(() => new Map());
   useEffect(() => setClosingTabs(new Map()), [conversationId]);
+
+  /** 正在播「展开」动画的标签（globalId 集合）。closingTabs 的镜像，但**只装我们自己刚开的那一格**。
+   *
+   *  为什么不是"凡是新出现在列表里的都播"：标签条的新增来源有好几种——切对话后的首次渲染、
+   *  15s 轮询拉回别的设备开的标签、进程重启后恢复出的一批、agent 自己开的。那些"新增"对用户
+   *  而言并不是"刚刚打开"，无差别播动画会变成每次刷新标签条集体抽搐一次（尤其首次挂载，
+   *  一排标签同时展开）。所以只在**用户点＋、服务端确认建好**的那一拍标记这一个 gid，
+   *  别的新增一律照旧直接出现。 */
+  const [openingTabs, setOpeningTabs] = useState(() => new Set());
+  useEffect(() => setOpeningTabs(new Set()), [conversationId]);
 
   /** justClosed 的对偶：刚点「＋」在服务端建好、但本地缓存的 serverWindows 还没拉到的记录
    *  （globalId → {rec, at}）。
@@ -1364,7 +1387,20 @@ export default function CobrowserPane({
       return;
     }
     const gid = String(rec?.window_id || "");
-    if (gid) setPendingOpen((prev) => new Map(prev).set(gid, { rec, at: Date.now() }));
+    if (gid) {
+      setPendingOpen((prev) => new Map(prev).set(gid, { rec, at: Date.now() }));
+      // 展开动画：与乐观占位同一拍标记，于是这一格**从出现的第一帧起**就是收拢态，
+      // 由 CSS 把它展开（见 browser-tab--opening），而不是先啪地画出全宽再动。
+      setOpeningTabs((prev) => new Set(prev).add(gid));
+      setTimeout(() => {
+        setOpeningTabs((prev) => {
+          if (!prev.has(gid)) return prev;
+          const next = new Set(prev);
+          next.delete(gid);
+          return next;
+        });
+      }, TAB_OPEN_ANIM_MS);
+    }
     // 立刻重拉一次让真身尽早顶上占位；实体那边由服务端推的 tab.new 建，稍后经 broadcastConvState
     // 变成实时标签（同一个 globalId，allTabs 里就地从虚线变实线，不会多出一格）。
     await fetchServerWindows();
@@ -2054,6 +2090,9 @@ export default function CobrowserPane({
                 const agentHere = t.isCurrentDevice && t.live && t.localId === agentActiveId && !selected;
                 // 正在播关闭动画的那一格：收窄 + 渐隐，动画结束才真正从列表里消失（见 closingTabs）。
                 const closing = closingTabs.get(t.globalId) || null;
+                // 刚由本人点＋建出来的那一格：从收拢态展开（见 openingTabs）。
+                // 关闭优先于打开——同一格不可能同时开合，真撞上了以"正在离开"为准。
+                const opening = !closing && openingTabs.has(t.globalId);
                 const cls = [
                   "browser-tab",
                   selected ? "is-active" : "",
@@ -2061,6 +2100,7 @@ export default function CobrowserPane({
                   agentHere ? "browser-tab--agent-active" : "",
                   dragTabId === t.globalId ? "browser-tab--dragging" : "",
                   closing ? "browser-tab--closing" : "",
+                  opening ? "browser-tab--opening" : "",
                 ]
                   .filter(Boolean)
                   .join(" ");
@@ -2095,7 +2135,9 @@ export default function CobrowserPane({
                       <Monitor size={13} className="browser-tab-icon" aria-hidden />
                     )}
                     {agentHere ? <span className="browser-tab-agent-dot" aria-label="Agent 正在用这个标签页" /> : null}
-                    <span className="browser-tab-label">{t.title || t.url || "新标签页"}</span>
+                    {/* 标题没到就显示 Untitled（不退回 URL）：等宽标签下，一格里塞半截 URL 既读不出
+                        是什么站、又会在标题到达时整格文字跳变。URL 仍在 title 悬浮提示里，随时可查。 */}
+                    <span className="browser-tab-label">{t.title || UNTITLED_LABEL}</span>
                     <button
                       type="button"
                       className="browser-tab-close"
