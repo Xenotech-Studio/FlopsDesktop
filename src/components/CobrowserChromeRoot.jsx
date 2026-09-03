@@ -58,6 +58,18 @@ const CSS = `
 .cbchrome-sep { height: 1px; margin: 4px 6px; background: rgba(0,0,0,.08); }
 .cbchrome-item { display: block; width: 100%; height: 28px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; color: #262626; font-size: 12px; text-align: left; cursor: pointer; }
 .cbchrome-item:hover { background: rgba(0,0,0,.06); }
+/* 开发者工具停靠形态：四个方位钮做成一排分段控件，当前形态高亮（devtools 前端自己不给这组
+   按钮 —— Electron 两种宿主模式下 can_dock 都是空的，所以入口只能长在这儿）。 */
+.cbchrome-dock { display: flex; gap: 2px; background: #f3f4f6; border-radius: 999px; padding: 2px; }
+.cbchrome-dock-btn { width: 30px; height: 26px; border: 0; border-radius: 999px; background: transparent; color: #525252; font-size: 11px; cursor: pointer; }
+.cbchrome-dock-btn:hover { background: rgba(0,0,0,.08); }
+.cbchrome-dock-btn.is-on { background: #fff; color: #171717; box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+@media (prefers-color-scheme: dark) {
+  .cbchrome-dock { background: #2a2a2a; }
+  .cbchrome-dock-btn { color: #bdbdbd; }
+  .cbchrome-dock-btn:hover { background: rgba(255,255,255,.10); }
+  .cbchrome-dock-btn.is-on { background: #3a3a3a; color: #fff; }
+}
 @media (prefers-color-scheme: dark) {
   .cbchrome-menu { background: #1e1e1e; color: #ededed; border-color: rgba(255,255,255,.12); }
   .cbchrome-ctrl { background: #2a2a2a; }
@@ -150,6 +162,21 @@ export default function CobrowserChromeRoot() {
     } catch (_e) {}
   }, [bridge]);
 
+  // ── 开发者工具（F12）──────────────────────────────────────────────────────
+  // 形态切换只能长在这里：Electron 的 devtools 前端**不提供** dock 按钮（实测两种宿主模式下
+  // devtools URL 的 can_dock 都是空的，前端 DOM 里也没有相应控件）。
+  const devtools = present && present.devtools ? present.devtools : { open: false, dock: "right" };
+  const setDock = useCallback(
+    (dock) => {
+      try {
+        bridge?.setDevtoolsDock?.(dock);
+      } catch (_e) {}
+      // 切形态是"看着它变"的操作，菜单留着挡视线；关闭那一档则收起菜单。
+      if (dock === "close") dismiss();
+    },
+    [bridge, dismiss],
+  );
+
   const zoomAtMin = zoom <= ZOOM_LADDER[0] + 1e-6;
   const zoomAtMax = zoom >= ZOOM_LADDER[ZOOM_LADDER.length - 1] - 1e-6;
   const pct = useMemo(() => `${Math.round(zoom * 100)}%`, [zoom]);
@@ -199,6 +226,31 @@ export default function CobrowserChromeRoot() {
             </button>
           </span>
         </div>
+        <div className="cbchrome-sep" />
+        <div className="cbchrome-row">
+          <span className="cbchrome-lbl">开发者工具</span>
+          <span className="cbchrome-dock">
+            {[
+              { id: "right", label: "右", title: "停靠到网页右侧" },
+              { id: "left", label: "左", title: "停靠到网页左侧" },
+              { id: "bottom", label: "下", title: "停靠到网页下方" },
+              { id: "undock", label: "⧉", title: "独立窗口" },
+            ].map((d) => (
+              <button
+                key={d.id}
+                type="button"
+                className={`cbchrome-dock-btn${devtools.open && devtools.dock === d.id ? " is-on" : ""}`}
+                title={d.title}
+                onClick={() => setDock(d.id)}
+              >
+                {d.label}
+              </button>
+            ))}
+          </span>
+        </div>
+        <button type="button" className="cbchrome-item" onClick={() => setDock(devtools.open ? "close" : "right")}>
+          {devtools.open ? "关闭开发者工具" : "打开开发者工具（F12）"}
+        </button>
         <div className="cbchrome-sep" />
         <button type="button" className="cbchrome-item" onClick={openSettings}>
           设置…

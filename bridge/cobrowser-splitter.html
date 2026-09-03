@@ -1,0 +1,74 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <!--
+      内建浏览器「网页 ↔ devtools」之间那条可拖的中缝。
+
+      为什么是一个独立页面而不是外壳里的一个 div：外壳的 DOM 永远盖不住 WebContentsView（原生 view
+      合成在网页内容之上），所以这条缝只能自己也是一个原生 view。同理见 cornerMasks / chromeView。
+
+      交互约定（与 main/browserView.js 的 splitterView 对应）：
+        · 坐标一律上报 screenX/screenY —— 拖拽期间主进程会把这条 view **临时放大成整块视口**
+          （否则指针一快就离开这 6px、事件断掉），页面内坐标系随之改变，只有屏幕坐标是稳的；
+        · 轴向由主进程用 executeJavaScript 写 body.className（col = 竖缝改宽，row = 横缝改高）。
+    -->
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        overflow: hidden;
+        background: transparent;
+        -webkit-user-select: none;
+        user-select: none;
+      }
+      #handle {
+        position: fixed;
+        inset: 0;
+        cursor: col-resize;
+      }
+      body.row #handle {
+        cursor: row-resize;
+      }
+      /* 拖起来之后主进程会把本 view 铺满整个视口；那一刻整块都不该再显示成"缝"的光标之外的东西，
+         保持全透明即可（只吃鼠标，不画任何像素）。 */
+    </style>
+  </head>
+  <body class="col">
+    <div id="handle"></div>
+    <script>
+      (() => {
+        const api = window.cobrowserSplitter || null;
+        const handle = document.getElementById("handle");
+        let dragging = false;
+        const pt = (e) => ({ screenX: e.screenX, screenY: e.screenY });
+        handle.addEventListener("mousedown", (e) => {
+          if (e.button !== 0 || !api) return;
+          dragging = true;
+          e.preventDefault();
+          try {
+            api.begin(pt(e));
+          } catch (_e) {}
+        });
+        window.addEventListener("mousemove", (e) => {
+          if (!dragging || !api) return;
+          try {
+            api.move(pt(e));
+          } catch (_e) {}
+        });
+        const stop = (e) => {
+          if (!dragging || !api) return;
+          dragging = false;
+          try {
+            api.end(pt(e));
+          } catch (_e) {}
+        };
+        window.addEventListener("mouseup", stop);
+        // 指针以任何方式离开这个 view（切窗口、系统抢焦点）都要收尾，否则主进程会一直
+        // 停在"铺满整块视口"的拖拽态上，网页就点不动了。
+        window.addEventListener("blur", stop);
+      })();
+    </script>
+  </body>
+</html>

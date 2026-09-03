@@ -423,6 +423,19 @@ contextBridge.exposeInMainWorld("cobrowserChrome", {
   },
   setMode: (mode) => ipcRenderer.invoke("cobrowserChrome:setMode", { mode }),
   dismiss: () => ipcRenderer.invoke("cobrowserChrome:dismiss"),
+  /** 开发者工具的停靠形态：right | left | bottom | undock | close。
+   *  Electron 的 devtools 前端**不提供** dock 切换按钮（实测：两种宿主模式下 devtools URL 里
+   *  can_dock 都是空的，DOM 里也没有相应控件），所以这个入口只能由我们自己提供。 */
+  setDevtoolsDock: (dock) => ipcRenderer.invoke("cobrowserChrome:setDevtoolsDock", { dock }),
+});
+
+// ── window.cobrowserSplitter：网页 ↔ devtools 中缝拖拽条的桥 ────────────────────
+// 只给 bridge/cobrowser-splitter.html 那个 6px 的原生 view 用。坐标一律是屏幕坐标
+// （拖拽期间那条 view 会被主进程临时放大成整块视口，页面内坐标系不可靠）。
+contextBridge.exposeInMainWorld("cobrowserSplitter", {
+  begin: (p) => ipcRenderer.send("cobrowserSplitter:begin", p),
+  move: (p) => ipcRenderer.send("cobrowserSplitter:move", p),
+  end: (p) => ipcRenderer.send("cobrowserSplitter:end", p),
 });
 
 // ── window.localSettings：本地偏好统一门面 ─────────────────────────────

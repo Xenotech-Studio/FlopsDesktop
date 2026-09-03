@@ -23,7 +23,7 @@ const http = require("http");
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
-const { app, WebContentsView, protocol, session, Menu, clipboard } = require("electron");
+const { app, BrowserWindow, WebContentsView, protocol, session, Menu, clipboard } = require("electron");
 const settings = require("./settings");
 
 // ── 页面对话框统一通道（方案 Z 最小版）──────────────────────────────────────
@@ -535,21 +535,270 @@ function isDevToolsChord(input) {
 // **注意 `wc.isDevToolsOpened()` 对这种自定义宿主恒为 false**（Electron 不跟踪它），所以开关状态
 // 只能由我们自己记（win._devtoolsView），任何地方都别去问那个 API。
 const DEVTOOLS_DEFAULT_WIDTH = 380;
+const DEVTOOLS_DEFAULT_HEIGHT = 320;
 const DEVTOOLS_MIN_WIDTH = 280;
+const DEVTOOLS_MIN_HEIGHT = 160;
 const DEVTOOLS_MAX_RATIO = 0.6; // devtools 最多占视口的六成，剩下的留给网页
+const SPLITTER_THICKNESS = 6; // 中缝拖拽条的厚度（原生 view，见 splitterView）
 
-/** 本轮 devtools 该占多宽。视口太窄（分完连 120px 都不剩）就返回 0 —— 这一轮不分栏，
- *  网页占满，devtools 留在屏外等视口变宽。宁可暂时不显示，也不要把网页挤成一条缝。 */
-function devtoolsWidthFor(rect, win) {
-  if (!win || !win._devtoolsView || !hasArea(rect)) return 0;
-  const max = Math.floor(Number(rect.width || 0) * DEVTOOLS_MAX_RATIO);
-  if (max < 120) return 0;
-  const want = Number(win._devtoolsWidth) || DEVTOOLS_DEFAULT_WIDTH;
-  return Math.max(Math.min(DEVTOOLS_MIN_WIDTH, max), Math.min(want, max));
+function normalizeDock(v) {
+  const s = String(v || "").trim();
+  return s === "left" || s === "bottom" || s === "undock" ? s : "right";
+}
+
+/** 读一次落盘的 devtools 偏好（形态 + 尺寸）。首次开 devtools 时用它初始化那个窗口的状态。 */
+function readDevtoolsPrefs() {
+  try {
+    const s = settings.readWindowCloseSetting();
+    return {
+      dock: normalizeDock(s.cobrowserDevtoolsDock),
+      width: Number(s.cobrowserDevtoolsWidth) || DEVTOOLS_DEFAULT_WIDTH,
+      height: Number(s.cobrowserDevtoolsHeight) || DEVTOOLS_DEFAULT_HEIGHT,
+    };
+  } catch (_e) {
+    return { dock: "right", width: DEVTOOLS_DEFAULT_WIDTH, height: DEVTOOLS_DEFAULT_HEIGHT };
+  }
+}
+
+function clampSpan(want, total, min, fallback) {
+  const max = Math.floor(Number(total || 0) * DEVTOOLS_MAX_RATIO);
+  if (max < 120) return 0; // 视口太小，这一轮不分栏（宁可不显示，也不把网页挤成一条缝）
+  const w = Number(want) || fallback;
+  return Math.max(Math.min(min, max), Math.min(w, max));
+}
+
+/** 一次算齐：网页矩形、devtools 矩形、中缝矩形、拖拽轴向。**分栏几何的唯一出处**——
+ *  applyBounds、拖拽换算、⋮ 菜单都从这里读，不各算各的。
+ *
+ *  dev 为 null = 这一轮不分栏（没开 devtools / 独立窗口形态 / 视口太小），网页占满整块。 */
+function devtoolsLayout(anchor, win) {
+  const none = { page: anchor, dev: null, seam: null, axis: "col" };
+  if (!win || !win._devtoolsView || !hasArea(anchor)) return none;
+  const dock = normalizeDock(win._devtoolsDock);
+  if (dock === "undock") return none; // 独立窗口：网页占满，几何由那个窗口自己管
+  const half = Math.round(SPLITTER_THICKNESS / 2);
+  if (dock === "bottom") {
+    const h = clampSpan(win._devtoolsHeight, anchor.height, DEVTOOLS_MIN_HEIGHT, DEVTOOLS_DEFAULT_HEIGHT);
+    if (!h) return { ...none, axis: "row" };
+    return {
+      page: { ...anchor, height: anchor.height - h },
+      dev: { x: anchor.x, y: anchor.y + anchor.height - h, width: anchor.width, height: h },
+      seam: { x: anchor.x, y: anchor.y + anchor.height - h - half, width: anchor.width, height: SPLITTER_THICKNESS },
+      axis: "row",
+    };
+  }
+  const w = clampSpan(win._devtoolsWidth, anchor.width, DEVTOOLS_MIN_WIDTH, DEVTOOLS_DEFAULT_WIDTH);
+  if (!w) return none;
+  if (dock === "left") {
+    return {
+      page: { ...anchor, x: anchor.x + w, width: anchor.width - w },
+      dev: { x: anchor.x, y: anchor.y, width: w, height: anchor.height },
+      seam: { x: anchor.x + w - half, y: anchor.y, width: SPLITTER_THICKNESS, height: anchor.height },
+      axis: "col",
+    };
+  }
+  return {
+    page: { ...anchor, width: anchor.width - w },
+    dev: { x: anchor.x + anchor.width - w, y: anchor.y, width: w, height: anchor.height },
+    seam: { x: anchor.x + anchor.width - w - half, y: anchor.y, width: SPLITTER_THICKNESS, height: anchor.height },
+    axis: "col",
+  };
 }
 
 function isWindowDevToolsOpen(win) {
   return !!(win && (win._devtoolsView || win._devtoolsDetached));
+}
+
+// ── 中缝拖拽条 ────────────────────────────────────────────────────────────────
+/** 网页与 devtools 之间那条可拖的缝。**只能是原生 view，不能是 DOM**：外壳的 DOM 永远盖不住
+ *  WebContentsView（cornerMasks / chromeView 之所以也做成原生 view，是同一个原因）。
+ *
+ *  拖拽期间会把这条 6px 的窄条**临时放大成整块视口**（透明、只吃鼠标）：不这么做的话，指针稍微
+ *  快一点离开那 6px，事件就落到网页 view 上、拖拽当场断掉——原生 view 之间没有 DOM 那种
+ *  pointer capture 可用。放大是这套方案能跟手的关键。
+ *
+ *  坐标一律用 **screenX/screenY**：拖拽中这条 view 自己的几何在变，页面内坐标系跟着变，
+ *  只有屏幕坐标是稳的。 */
+const splitterView = {
+  view: null,
+  ready: false,
+  visible: false,
+  axis: "", // 已下发给页面的轴向（col/row），变了才 executeJavaScript
+  dragging: false,
+  drag: null, // { wid, dock, startX, startY, startW, startH }
+  orderDirty: true,
+};
+
+function ensureSplitterView() {
+  if (splitterView.view) return splitterView.view;
+  const v = new WebContentsView({
+    webPreferences: {
+      preload: path.join(chromeAppRoot(), "bridge", "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+    },
+  });
+  try {
+    v.setBackgroundColor("#00000000");
+  } catch (_e) {}
+  splitterView.view = v;
+  splitterView.orderDirty = true;
+  v.webContents.on("did-finish-load", () => {
+    splitterView.ready = true;
+    splitterView.axis = ""; // 重新下发一次轴向
+  });
+  try {
+    void v.webContents.loadFile(path.join(chromeAppRoot(), "bridge", "cobrowser-splitter.html"));
+  } catch (_e) {}
+  return v;
+}
+
+function raiseSplitterView() {
+  const mainWin = getMainWindow();
+  if (!mainWin || !splitterView.view) return;
+  try {
+    mainWin.contentView.addChildView(splitterView.view); // 重复 add = 提到最顶（同 cornerMasks）
+    splitterView.orderDirty = false;
+  } catch (_e) {}
+}
+
+/** rect=null 表示这一轮不需要中缝（没分栏 / 下屏）。拖拽中则强制铺满 full。 */
+function applySplitterBounds(rect, axis, full) {
+  // 拖拽进行中绝不撤掉这条 view：拖到极限时 devtoolsLayout 可能算出"这一轮不分栏"（seam 为 null），
+  // 一撤 view 就再也收不到 mouseup —— 主进程会永远停在铺满整块的拖拽态上，网页从此点不动。
+  if (!rect && splitterView.dragging && splitterView.view) {
+    try {
+      splitterView.view.setVisible(true);
+    } catch (_e) {}
+    return;
+  }
+  if (!rect) {
+    if (splitterView.view && splitterView.visible) {
+      splitterView.visible = false;
+      try {
+        splitterView.view.setVisible(false);
+      } catch (_e) {}
+    }
+    return;
+  }
+  const v = ensureSplitterView();
+  const target = splitterView.dragging && full ? full : rect;
+  try {
+    v.setBounds(roundRect(target));
+    v.setVisible(true);
+    splitterView.visible = true;
+  } catch (_e) {}
+  if (splitterView.ready && splitterView.axis !== axis) {
+    splitterView.axis = axis;
+    try {
+      v.webContents.executeJavaScript(`document.body.className=${JSON.stringify(axis === "row" ? "row" : "col")}`);
+    } catch (_e) {}
+  }
+  if (splitterView.orderDirty) raiseSplitterView();
+}
+
+// ── 独立窗口形态（undock）──────────────────────────────────────────────────────
+/** 把 devtools view 搬进一个**我们自建的** BrowserWindow。
+ *
+ *  为什么不用 Electron 原生的 detach 窗口：那个窗口不作为 BrowserWindow 暴露（实测
+ *  `getAllWindows()` 里根本没有它），拿不到句柄 → 位置、尺寸、标题、关闭统统不可控。
+ *  而 WebContentsView **可以跨窗口搬家**（实测：removeChildView + addChildView 之后 devtools
+ *  仍然连着页面、还能再搬回来），于是自建窗口是更好的那条路。 */
+function ensureUndockWindow(win) {
+  if (win._devtoolsWindow && !win._devtoolsWindow.isDestroyed()) return win._devtoolsWindow;
+  const w = new BrowserWindow({
+    width: 900,
+    height: 640,
+    title: "开发者工具",
+    backgroundColor: "#1e1e1e",
+    show: true,
+  });
+  win._devtoolsWindow = w;
+  // 主窗口没了，这个独立 devtools 就是个孤儿（被调试的网页 view 是主窗口的子 view，一起没了）。
+  // 跟着关掉，别留一扇连着死会话的窗口在桌面上。
+  try {
+    const mainWin = getMainWindow();
+    if (mainWin) {
+      mainWin.once("closed", () => {
+        try {
+          if (w && !w.isDestroyed()) w.destroy();
+        } catch (_e) {}
+      });
+    }
+  } catch (_e) {}
+  const layout = () => {
+    try {
+      const b = w.getContentBounds();
+      if (win._devtoolsView) win._devtoolsView.setBounds({ x: 0, y: 0, width: b.width, height: b.height });
+    } catch (_e) {}
+  };
+  w.on("resize", layout);
+  w.on("closed", () => {
+    // 关掉这个窗口 = 关掉 devtools（与浏览器的一贯语义一致）。窗口销毁时它的子 view 也随之作废，
+    // 所以这里只清状态、不再去 removeChildView。
+    win._devtoolsWindow = null;
+    win._devtoolsView = null;
+    try {
+      const wc = win.view && win.view.webContents;
+      if (wc && !wc.isDestroyed()) wc.closeDevTools();
+    } catch (_e) {}
+    applyBounds();
+  });
+  setTimeout(layout, 0);
+  return w;
+}
+
+/** 切换 devtools 的停靠形态。devtools 没开着时只记偏好（下次开就按它来）。 */
+function setWindowDevToolsDock(win, dock) {
+  const next = normalizeDock(dock);
+  const prev = normalizeDock(win && win._devtoolsDock);
+  if (!win) return false;
+  win._devtoolsDock = next;
+  try {
+    settings.writeWindowCloseSetting({ cobrowserDevtoolsDock: next });
+  } catch (_e) {}
+  if (!win._devtoolsView || next === prev) {
+    applyBounds();
+    return true;
+  }
+  const mainWin = getMainWindow();
+  if (next === "undock") {
+    const w = ensureUndockWindow(win);
+    try {
+      if (mainWin) mainWin.contentView.removeChildView(win._devtoolsView);
+    } catch (_e) {}
+    try {
+      w.contentView.addChildView(win._devtoolsView);
+      const b = w.getContentBounds();
+      win._devtoolsView.setBounds({ x: 0, y: 0, width: b.width, height: b.height });
+      if (typeof win._devtoolsView.setVisible === "function") win._devtoolsView.setVisible(true);
+    } catch (_e) {}
+  } else if (prev === "undock") {
+    const w = win._devtoolsWindow;
+    win._devtoolsWindow = null;
+    try {
+      if (w && !w.isDestroyed()) w.contentView.removeChildView(win._devtoolsView);
+    } catch (_e) {}
+    try {
+      if (mainWin) mainWin.contentView.addChildView(win._devtoolsView);
+    } catch (_e) {}
+    // 先摘 closed 监听再销毁：那个回调是给"用户自己关窗口"用的（= 关 devtools），
+    // 这里是"搬回内嵌"，不能顺手把 devtools 也关了。
+    try {
+      if (w && !w.isDestroyed()) {
+        w.removeAllListeners("closed");
+        w.destroy();
+      }
+    } catch (_e) {}
+    // 重新回到主窗口视图树的最顶，遮罩/chrome/中缝都要再提一次层。
+    cornerMasks.orderDirty = true;
+    splitterView.orderDirty = true;
+    if (chromeView.visible) chromeView.orderDirty = true;
+  }
+  applyBounds();
+  return true;
 }
 
 function openWindowDevTools(win) {
@@ -578,10 +827,21 @@ function openWindowDevTools(win) {
     // 不让 Electron 再去动主窗口的布局。
     wc.openDevTools({ mode: "detach" });
     win._devtoolsView = view;
-    if (!win._devtoolsWidth) win._devtoolsWidth = DEVTOOLS_DEFAULT_WIDTH;
-    // 新加的子 view 在最上层，会盖住反圆角遮罩与 chrome view —— 标脏，让 applyBounds 重新提层。
+    // 形态与尺寸沿用上次的选择（落盘在 settings，全局一份 —— 见 settings.js 那段注释）。
+    const prefs = readDevtoolsPrefs();
+    if (!win._devtoolsDock) win._devtoolsDock = prefs.dock;
+    if (!win._devtoolsWidth) win._devtoolsWidth = prefs.width;
+    if (!win._devtoolsHeight) win._devtoolsHeight = prefs.height;
+    // 新加的子 view 在最上层，会盖住反圆角遮罩、chrome view 与中缝 —— 标脏，让 applyBounds 重新提层。
     cornerMasks.orderDirty = true;
+    splitterView.orderDirty = true;
     if (chromeView.visible) chromeView.orderDirty = true;
+    if (normalizeDock(win._devtoolsDock) === "undock") {
+      // 上次就是独立窗口形态：直接搬过去（setWindowDevToolsDock 里那半段逻辑）。
+      win._devtoolsDock = "right"; // 先假装内嵌，好让 setWindowDevToolsDock 走"搬出去"的分支
+      setWindowDevToolsDock(win, "undock");
+      return true;
+    }
     applyBounds();
     return true;
   } catch (_e) {
@@ -605,6 +865,16 @@ function closeWindowDevTools(win, { relayout = true } = {}) {
   win._devtoolsDetached = false;
   const view = win._devtoolsView;
   win._devtoolsView = null;
+  // 独立窗口形态：先摘 closed 监听（那是给"用户关窗口"用的，会反过来清 devtools 状态），
+  // 再销毁窗口——否则回调会在我们清理的中途再跑一遍。
+  const dtWin = win._devtoolsWindow;
+  win._devtoolsWindow = null;
+  if (dtWin && !dtWin.isDestroyed()) {
+    try {
+      dtWin.removeAllListeners("closed");
+      dtWin.destroy();
+    } catch (_e) {}
+  }
   if (view) {
     try {
       const mainWin = getMainWindow();
@@ -932,7 +1202,7 @@ function destroyCornerMasks() {
  *  chrome root 直接拿到 window.flopsCore（缩放/设置数据复用现有 API），无需另造桥。 */
 const CHROME_ROUTE_HASH = "cobrowser-chrome";
 const CHROME_MENU_W = 240;
-const CHROME_MENU_H = 132;
+const CHROME_MENU_H = 162; // 缩放一行 + 开发者工具一组 + 设置…（透明 view 覆盖多大吃多大点击，别给多了）
 const CHROME_MENU_MARGIN = 8; // 菜单距视口右缘
 const chromeView = {
   view: null,
@@ -993,7 +1263,15 @@ function ensureChromeView() {
 
 /** 把「让 chrome UI 渲染什么」推给它。渲染层还没 ready 时先挂起，did-finish-load 再 flush。 */
 function sendChromePresent() {
-  const payload = { mode: chromeView.mode, zoom: cobrowserZoom, groupKey: chromeView.gkey || "" };
+  // devtools 的开关与形态一并推过去，让菜单里那一组能高亮当前选择。取"此刻上屏的那一页"——
+  // 菜单本来就是贴着它开的（与 setDevtoolsDock 的目标口径一致）。
+  const dtWin = presentedWindow();
+  const payload = {
+    mode: chromeView.mode,
+    zoom: cobrowserZoom,
+    groupKey: chromeView.gkey || "",
+    devtools: { open: isWindowDevToolsOpen(dtWin), dock: normalizeDock(dtWin && dtWin._devtoolsDock) },
+  };
   if (!chromeView.view) return;
   if (chromeView.ready) {
     try {
@@ -1139,20 +1417,26 @@ function applyBounds() {
   let maskTarget = null;
   /** 当前上屏视口矩形（chrome view 跟着它走；单例，至多一个）。 */
   let chromeRect = null;
+  /** 网页与 devtools 之间的中缝（拖拽条）；seamFull = 拖拽期间铺满用的整块视口。 */
+  let seamRect = null;
+  let seamAxis = "col";
+  let seamFull = null;
   for (const [wid, win] of windows) {
     const conv = presentingConvForWindow(wid);
     const onscreen = !!conv && hasArea(conv.bounds);
     // 上屏用对话列的锚点矩形；下屏只换坐标、沿用当前尺寸 —— 隐藏不是一次 resize。
     const anchor = onscreen ? roundRect(conv.bounds) : null;
-    // 内嵌 devtools 开着 → 把锚点矩形一分为二：网页占左边，devtools 占右边那条。
-    const dtW = onscreen ? devtoolsWidthFor(anchor, win) : 0;
-    const real = onscreen ? { ...anchor, width: Math.max(0, anchor.width - dtW) } : hiddenBoundsFor(win);
+    // 内嵌 devtools 开着 → 按停靠形态把锚点矩形一分为二（右/左/下），网页拿剩下那块。
+    const layout = onscreen ? devtoolsLayout(anchor, win) : { page: null, dev: null, seam: null, axis: "col" };
+    const real = onscreen ? roundRect(layout.page) : hiddenBoundsFor(win);
     // devtools view 与网页 view 同进退：宿主下屏（切标签/收面板/被弹窗让位）它也跟着离屏，
-    // 否则会留一条 devtools 悬在别的标签页上面。
-    applyDevToolsBounds(
-      win,
-      dtW > 0 ? { x: anchor.x + anchor.width - dtW, y: anchor.y, width: dtW, height: anchor.height } : null,
-    );
+    // 否则会留一条 devtools 悬在别的标签页上面。独立窗口形态不归这里管（它在自己的窗口里）。
+    if (normalizeDock(win._devtoolsDock) !== "undock") applyDevToolsBounds(win, layout.dev);
+    if (onscreen && layout.seam) {
+      seamRect = layout.seam;
+      seamAxis = layout.axis;
+      seamFull = anchor; // 拖拽期间铺满这块，见 applySplitterBounds
+    }
     try {
       win.view.setBounds(real);
       // 浏览器视图自身的圆角。cobrowser 分栏现在传 0（铺满 + 顶部直角），底部两角由
@@ -1186,10 +1470,15 @@ function applyBounds() {
       if (onscreen) chromeRect = anchor;
     } catch (_e) {}
   }
-  // 遮罩重排（重复 addChildView 提顶）会压住 chrome view —— 记下来，好让 chrome 在其后再提一次。
+  // 遮罩重排（重复 addChildView 提顶）会压住 chrome view 与中缝 —— 记下来，好让它们在其后再提一次。
   const masksWereDirty = cornerMasks.orderDirty;
   applyCornerMasks(maskTarget);
-  if (masksWereDirty && chromeView.visible) chromeView.orderDirty = true;
+  if (masksWereDirty) {
+    splitterView.orderDirty = true;
+    if (chromeView.visible) chromeView.orderDirty = true;
+  }
+  // 中缝在 chrome view **之前**摆：⋮ 菜单/设置弹窗该盖在拖拽条之上（它是模态语义）。
+  applySplitterBounds(seamRect, seamAxis, seamFull);
   applyChromeBounds(chromeRect);
 }
 
@@ -4942,6 +5231,77 @@ function registerIpcHandlers(ipcMain) {
       hideChromeView("renderer-dismiss");
     } catch (_err) {}
     return { ok: true };
+  });
+
+  // ⋮ 菜单里的「开发者工具」组。目标恒是**此刻上屏的那一页**——菜单本来就是贴着它开的。
+  ipcMain.handle("cobrowserChrome:setDevtoolsDock", (_e, payload) => {
+    const dock = String((payload && payload.dock) || "").trim();
+    const win = presentedWindow();
+    if (!win) return { ok: false, error: "no presented window" };
+    try {
+      if (dock === "close") {
+        closeWindowDevTools(win);
+      } else if (!isWindowDevToolsOpen(win)) {
+        // 还没开就先开（开的时候会读落盘偏好），再切到用户点的那个形态。
+        win._devtoolsDock = normalizeDock(dock);
+        openWindowDevTools(win);
+      } else {
+        setWindowDevToolsDock(win, dock);
+      }
+      sendChromePresent(); // 菜单里的高亮跟着变
+    } catch (_err) {
+      return { ok: false };
+    }
+    return { ok: true, dock: normalizeDock(win._devtoolsDock), open: isWindowDevToolsOpen(win) };
+  });
+
+  // ── 中缝拖拽（见 splitterView / bridge/cobrowser-splitter.html）──────────────
+  ipcMain.on("cobrowserSplitter:begin", (_e, p) => {
+    const win = presentedWindow();
+    if (!win || !win._devtoolsView) return;
+    splitterView.dragging = true;
+    splitterView.drag = {
+      wid: win.id,
+      dock: normalizeDock(win._devtoolsDock),
+      startX: Number((p && p.screenX) || 0),
+      startY: Number((p && p.screenY) || 0),
+      startW: Number(win._devtoolsWidth) || DEVTOOLS_DEFAULT_WIDTH,
+      startH: Number(win._devtoolsHeight) || DEVTOOLS_DEFAULT_HEIGHT,
+    };
+    applyBounds(); // 把拖拽条铺满整块视口，接住后续所有鼠标事件
+  });
+
+  ipcMain.on("cobrowserSplitter:move", (_e, p) => {
+    const d = splitterView.drag;
+    if (!splitterView.dragging || !d) return;
+    const win = getWindow(d.wid);
+    if (!win || !win._devtoolsView) return;
+    // 往"网页那一侧"拖 = devtools 变大。三种形态的正负号在这里一次说清。
+    if (d.dock === "bottom") {
+      win._devtoolsHeight = Math.max(80, d.startH + (d.startY - Number((p && p.screenY) || 0)));
+    } else if (d.dock === "left") {
+      win._devtoolsWidth = Math.max(80, d.startW + (Number((p && p.screenX) || 0) - d.startX));
+    } else {
+      win._devtoolsWidth = Math.max(80, d.startW + (d.startX - Number((p && p.screenX) || 0)));
+    }
+    applyBounds(); // 实时跟手；真正的夹取在 devtoolsLayout 里按当前视口做
+  });
+
+  ipcMain.on("cobrowserSplitter:end", () => {
+    const d = splitterView.drag;
+    splitterView.dragging = false;
+    splitterView.drag = null;
+    applyBounds(); // 拖拽条缩回 6px
+    const win = d ? getWindow(d.wid) : null;
+    if (!win) return;
+    // 落盘的是**用户拖出来的意图值**，不是被这一次视口夹取后的值：视口会变宽变窄，
+    // 下次视口大一点时该按原意图恢复，而不是被这次的上限永久钳死。
+    try {
+      settings.writeWindowCloseSetting({
+        cobrowserDevtoolsWidth: Math.round(Number(win._devtoolsWidth) || DEVTOOLS_DEFAULT_WIDTH),
+        cobrowserDevtoolsHeight: Math.round(Number(win._devtoolsHeight) || DEVTOOLS_DEFAULT_HEIGHT),
+      });
+    } catch (_err) {}
   });
 }
 

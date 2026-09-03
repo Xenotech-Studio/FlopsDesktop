@@ -368,6 +368,25 @@ function writeOpenConversations(list) {
   }
 }
 
+// 内建浏览器开发者工具的停靠形态与尺寸。全局一份（不按对话/标签分）：这是"我习惯把 devtools
+// 放哪儿、多宽"的个人偏好，与具体在调哪个页面无关，跟 cobrowserZoom 同理。
+const DEVTOOLS_DOCKS = ["right", "left", "bottom", "undock"];
+const DEVTOOLS_DOCK_DEFAULT = "right";
+const DEVTOOLS_WIDTH_DEFAULT = 380;
+const DEVTOOLS_HEIGHT_DEFAULT = 320;
+
+function normalizeDevtoolsDock(v) {
+  const s = String(v || "").trim();
+  return DEVTOOLS_DOCKS.includes(s) ? s : DEVTOOLS_DOCK_DEFAULT;
+}
+
+/** 尺寸只做「是不是个正经数」的规整，真正的夹取在 browserView 按当前视口算（视口宽高会变，
+ *  落盘的值不该被某一次的视口尺寸永久钳死）。 */
+function normalizeDevtoolsSize(v, fallback) {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 120 && n <= 4000 ? Math.round(n) : fallback;
+}
+
 function readWindowCloseSetting() {
   try {
     const p = getSettingsPath();
@@ -379,6 +398,9 @@ function readWindowCloseSetting() {
         appearance: "system",
         cobrowserZoom: COBROWSER_ZOOM_DEFAULT,
         cobrowserTrustedInsecureOrigins: [],
+        cobrowserDevtoolsDock: DEVTOOLS_DOCK_DEFAULT,
+        cobrowserDevtoolsWidth: DEVTOOLS_WIDTH_DEFAULT,
+        cobrowserDevtoolsHeight: DEVTOOLS_HEIGHT_DEFAULT,
         floatBallEnabled: false,
         floatBallSize: undefined,
         floatBallSizeByStyle: undefined,
@@ -395,6 +417,9 @@ function readWindowCloseSetting() {
       appearance: normalizeAppearanceMode(data.appearance),
       cobrowserZoom: normalizeCobrowserZoom(data.cobrowserZoom),
       cobrowserTrustedInsecureOrigins: normalizeTrustedInsecureOrigins(data.cobrowserTrustedInsecureOrigins),
+      cobrowserDevtoolsDock: normalizeDevtoolsDock(data.cobrowserDevtoolsDock),
+      cobrowserDevtoolsWidth: normalizeDevtoolsSize(data.cobrowserDevtoolsWidth, DEVTOOLS_WIDTH_DEFAULT),
+      cobrowserDevtoolsHeight: normalizeDevtoolsSize(data.cobrowserDevtoolsHeight, DEVTOOLS_HEIGHT_DEFAULT),
       floatBallEnabled: data.floatBallEnabled === true,
       floatBallX: typeof data.floatBallX === "number" && Number.isFinite(data.floatBallX) ? data.floatBallX : undefined,
       floatBallY: typeof data.floatBallY === "number" && Number.isFinite(data.floatBallY) ? data.floatBallY : undefined,
@@ -414,6 +439,9 @@ function readWindowCloseSetting() {
       appearance: "system",
       cobrowserZoom: COBROWSER_ZOOM_DEFAULT,
       cobrowserTrustedInsecureOrigins: [],
+      cobrowserDevtoolsDock: DEVTOOLS_DOCK_DEFAULT,
+      cobrowserDevtoolsWidth: DEVTOOLS_WIDTH_DEFAULT,
+      cobrowserDevtoolsHeight: DEVTOOLS_HEIGHT_DEFAULT,
       floatBallEnabled: false,
       floatBallSize: undefined,
       floatBallSizeByStyle: undefined,
@@ -445,6 +473,12 @@ module.exports = {
   COBROWSER_ZOOM_MAX,
   COBROWSER_ZOOM_DEFAULT,
   normalizeCobrowserZoom,
+  DEVTOOLS_DOCKS,
+  DEVTOOLS_DOCK_DEFAULT,
+  DEVTOOLS_WIDTH_DEFAULT,
+  DEVTOOLS_HEIGHT_DEFAULT,
+  normalizeDevtoolsDock,
+  normalizeDevtoolsSize,
   normalizeTrustedInsecureOrigin,
   normalizeTrustedInsecureOrigins,
   markTrustedInsecureOriginsApplied,
