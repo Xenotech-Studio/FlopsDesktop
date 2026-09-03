@@ -520,12 +520,105 @@ function isDevToolsChord(input) {
   return !!(input.control && input.shift && !input.meta);
 }
 
-/** 给某个内嵌网页开/关 devtools。**必须 detach 成独立窗口**：这个 view 的位置尺寸由 applyBounds
- *  全权管理（每次显隐/切标签/改锚点都会重设），docked 的 devtools 会去改宿主窗口的内容区布局，
- *  两边当场打架——表现为 devtools 一出来页面就错位，或者 devtools 自己被我们下一帧的 setBounds
- *  挤没。detach 之后它是一个普通窗口，与我们的布局管线彻底无关。
- *
- *  再按一次关掉：F12 在浏览器里本就是开关键。
+// ── 内嵌开发者工具：devtools 装进**我们自己的 WebContentsView**，嵌在网页右侧 ─────────────
+//
+// 为什么不是 Electron 的原生 dock（mode:'right'），也不是可跟随的独立窗口——两条路都实测过：
+//   · `mode:'right'`：主窗口 contentBounds、网页 view 的 bounds、我们的子 view 数量**全都不变**，
+//     devtools 是 Chromium 挂在**宿主窗口**上的内部图层。也就是说它画在整个应用窗口的右侧、
+//     盖住我们的 React UI，而我们的布局对它一无所知、不会给它让位。那不是"浏览器内的右边"。
+//   · `mode:'detach'`：打开后 `BrowserWindow.getAllWindows()` **一个新窗口都没有**——那是个原生
+//     窗口，不作为 BrowserWindow 暴露，公开 API 拿不到句柄，也就无从 setBounds 跟随。
+//   · `setDevToolsWebContents(我们自建 view 的 webContents)`：devtools 前端**真的**加载进我们的
+//     view（URL 实测为 devtools://devtools/bundled/devtools_app.html?...），位置尺寸完全由我们
+//     控制，天然落进 applyBounds 这个单一布局出口。选它。
+//
+// **注意 `wc.isDevToolsOpened()` 对这种自定义宿主恒为 false**（Electron 不跟踪它），所以开关状态
+// 只能由我们自己记（win._devtoolsView），任何地方都别去问那个 API。
+const DEVTOOLS_DEFAULT_WIDTH = 380;
+const DEVTOOLS_MIN_WIDTH = 280;
+const DEVTOOLS_MAX_RATIO = 0.6; // devtools 最多占视口的六成，剩下的留给网页
+
+/** 本轮 devtools 该占多宽。视口太窄（分完连 120px 都不剩）就返回 0 —— 这一轮不分栏，
+ *  网页占满，devtools 留在屏外等视口变宽。宁可暂时不显示，也不要把网页挤成一条缝。 */
+function devtoolsWidthFor(rect, win) {
+  if (!win || !win._devtoolsView || !hasArea(rect)) return 0;
+  const max = Math.floor(Number(rect.width || 0) * DEVTOOLS_MAX_RATIO);
+  if (max < 120) return 0;
+  const want = Number(win._devtoolsWidth) || DEVTOOLS_DEFAULT_WIDTH;
+  return Math.max(Math.min(DEVTOOLS_MIN_WIDTH, max), Math.min(want, max));
+}
+
+function isWindowDevToolsOpen(win) {
+  return !!(win && (win._devtoolsView || win._devtoolsDetached));
+}
+
+function openWindowDevTools(win) {
+  if (!win || isWindowDevToolsOpen(win)) return true;
+  const wc = win.view && win.view.webContents;
+  const mainWin = getMainWindow();
+  if (!wc || wc.isDestroyed()) return false;
+  // 兜底：将来某版 Electron 若拿掉 setDevToolsWebContents，退回独立窗口（能用 > 好看）。
+  if (typeof wc.setDevToolsWebContents !== "function" || !mainWin) {
+    try {
+      wc.openDevTools({ mode: "detach" });
+      win._devtoolsDetached = true;
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+  let view = null;
+  try {
+    view = new WebContentsView({ webPreferences: {} });
+    mainWin.contentView.addChildView(view);
+    // 先摆到屏外：bounds 由随后的 applyBounds 统一给（单一出口，这里不自作主张）。
+    view.setBounds({ x: HIDDEN_ORIGIN.x, y: HIDDEN_ORIGIN.y, width: DEVTOOLS_DEFAULT_WIDTH, height: 480 });
+    wc.setDevToolsWebContents(view.webContents);
+    // 宿主已被换成我们的 view，这句只是"打开"；mode 在这条路上不起作用，给 detach 是为了
+    // 不让 Electron 再去动主窗口的布局。
+    wc.openDevTools({ mode: "detach" });
+    win._devtoolsView = view;
+    if (!win._devtoolsWidth) win._devtoolsWidth = DEVTOOLS_DEFAULT_WIDTH;
+    // 新加的子 view 在最上层，会盖住反圆角遮罩与 chrome view —— 标脏，让 applyBounds 重新提层。
+    cornerMasks.orderDirty = true;
+    if (chromeView.visible) chromeView.orderDirty = true;
+    applyBounds();
+    return true;
+  } catch (_e) {
+    try {
+      if (view && mainWin) mainWin.contentView.removeChildView(view);
+    } catch (_e2) {}
+    try {
+      if (view) view.webContents.close();
+    } catch (_e2) {}
+    win._devtoolsView = null;
+    return false;
+  }
+}
+
+function closeWindowDevTools(win, { relayout = true } = {}) {
+  if (!win) return false;
+  const wc = win.view && win.view.webContents;
+  try {
+    if (wc && !wc.isDestroyed()) wc.closeDevTools();
+  } catch (_e) {}
+  win._devtoolsDetached = false;
+  const view = win._devtoolsView;
+  win._devtoolsView = null;
+  if (view) {
+    try {
+      const mainWin = getMainWindow();
+      if (mainWin) mainWin.contentView.removeChildView(view);
+    } catch (_e) {}
+    try {
+      view.webContents.close();
+    } catch (_e) {}
+  }
+  if (relayout) applyBounds(); // 网页收回整块视口
+  return true;
+}
+
+/** F12 与右键菜单共用的落点。开关状态用我们自己的记录（见上面那段注释）。
  *
  *  **与我们自己的 CDP 会话可以并存**（实测，Electron 38 / Chromium 140）：dialog 接管与截图走
  *  `webContents.debugger.attach()`，devtools 走它自己的通道，两者互不驱逐——
@@ -535,15 +628,8 @@ function isDevToolsChord(input) {
  *  防御式的：ensureDebugger 的 try/catch 会返回 false，debugger 的 "detach" 事件会把
  *  debuggerAttached 置回 false 并放行挂起的对话框——降级而已，不会崩。 */
 function toggleWindowDevTools(win) {
-  const wc = win && win.view && win.view.webContents;
-  if (!wc || wc.isDestroyed()) return false;
-  try {
-    if (wc.isDevToolsOpened()) wc.closeDevTools();
-    else wc.openDevTools({ mode: "detach" });
-    return true;
-  } catch (_e) {
-    return false;
-  }
+  if (!win) return false;
+  return isWindowDevToolsOpen(win) ? closeWindowDevTools(win) : openWindowDevTools(win);
 }
 
 /** 外壳（React UI）那一侧的 F12。**只在屏幕上确实有内嵌网页时才拦这个键**。
@@ -1022,6 +1108,28 @@ function destroyChromeView() {
   } catch (_e) {}
 }
 
+/** 把某个窗口的内嵌 devtools 摆到 rect；rect 为 null = 这一轮不该上屏（挪到屏外并隐藏）。
+ *  与网页 view 同一套做法：不销毁、只挪走，切回来就在。 */
+function applyDevToolsBounds(win, rect) {
+  const view = win && win._devtoolsView;
+  if (!view) return;
+  try {
+    if (rect && hasArea(rect)) {
+      view.setBounds(roundRect(rect));
+      if (typeof view.setVisible === "function") view.setVisible(true);
+    } else {
+      const cur = view.getBounds ? view.getBounds() : null;
+      view.setBounds({
+        x: HIDDEN_ORIGIN.x,
+        y: HIDDEN_ORIGIN.y,
+        width: Math.max(1, Math.round((cur && cur.width) || DEVTOOLS_DEFAULT_WIDTH)),
+        height: Math.max(1, Math.round((cur && cur.height) || 480)),
+      });
+      if (typeof view.setVisible === "function") view.setVisible(false);
+    }
+  } catch (_e) {}
+}
+
 function applyBounds() {
   // 外壳侧 F12 的挂钩点之三：主窗口可能是**后建的/重建的**（关掉所有窗口再从 dock 拉起来），
   // 那时 configure 早跑完了、也未必有新网页要建。applyBounds 每次显隐/切标签都会走，
@@ -1035,7 +1143,16 @@ function applyBounds() {
     const conv = presentingConvForWindow(wid);
     const onscreen = !!conv && hasArea(conv.bounds);
     // 上屏用对话列的锚点矩形；下屏只换坐标、沿用当前尺寸 —— 隐藏不是一次 resize。
-    const real = onscreen ? roundRect(conv.bounds) : hiddenBoundsFor(win);
+    const anchor = onscreen ? roundRect(conv.bounds) : null;
+    // 内嵌 devtools 开着 → 把锚点矩形一分为二：网页占左边，devtools 占右边那条。
+    const dtW = onscreen ? devtoolsWidthFor(anchor, win) : 0;
+    const real = onscreen ? { ...anchor, width: Math.max(0, anchor.width - dtW) } : hiddenBoundsFor(win);
+    // devtools view 与网页 view 同进退：宿主下屏（切标签/收面板/被弹窗让位）它也跟着离屏，
+    // 否则会留一条 devtools 悬在别的标签页上面。
+    applyDevToolsBounds(
+      win,
+      dtW > 0 ? { x: anchor.x + anchor.width - dtW, y: anchor.y, width: dtW, height: anchor.height } : null,
+    );
     try {
       win.view.setBounds(real);
       // 浏览器视图自身的圆角。cobrowser 分栏现在传 0（铺满 + 顶部直角），底部两角由
@@ -1059,8 +1176,14 @@ function applyBounds() {
       win._shown = onscreen;
       // 遮罩跟着上屏的那个视口走。窗口下屏 / 视口被弹窗或浮层藏起来时 onscreen 为 false，
       // 遮罩也就跟着隐藏 —— 否则它会浮在 DOM 定格图和弹窗上面，露出两个突兀的小方块。
-      if (onscreen && conv && conv.corners) maskTarget = { rect: real, corners: conv.corners };
-      if (onscreen) chromeRect = real;
+      //
+      // **这两个用的是 anchor（整块视口）而不是压窄后的网页矩形**，devtools 开着时也一样：
+      //  · 反圆角遮罩做的是**分栏容器**的底部两个圆角，容器的几何没变；改用网页矩形的话，
+      //    右下那块楔形会落到网页与 devtools 的接缝上，正中间冒出一个小方块；
+      //  · chrome view（⋮ 下拉）锚的是 DOM 地址栏右端那颗按钮，那一行横跨整个分栏、
+      //    不因 devtools 分走右侧而移动。
+      if (onscreen && conv && conv.corners) maskTarget = { rect: anchor, corners: conv.corners };
+      if (onscreen) chromeRect = anchor;
     } catch (_e) {}
   }
   // 遮罩重排（重复 addChildView 提顶）会压住 chrome view —— 记下来，好让 chrome 在其后再提一次。
@@ -1484,7 +1607,8 @@ function buildPageContextMenu(win, params) {
   // 用户就只能靠猜）。accelerator 在这里只作显示，不注册（registerAccelerator:false）。
   t.push({ label: "检查元素", accelerator: "CmdOrCtrl+Shift+I", registerAccelerator: false, click: () => { try { wc.inspectElement(params.x || 0, params.y || 0); } catch (_e) {} } });
   t.push({
-    label: wc.isDevToolsOpened() ? "关闭开发者工具" : "开发者工具",
+    // 状态问我们自己：wc.isDevToolsOpened() 对自定义 devtools 宿主恒为 false（见 openWindowDevTools）。
+    label: isWindowDevToolsOpen(win) ? "关闭开发者工具" : "开发者工具",
     accelerator: "F12",
     registerAccelerator: false,
     click: () => toggleWindowDevTools(win),
@@ -1550,6 +1674,13 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
     /** 弹窗背景板（data:image/jpeg）。只在有挂起弹窗时非空，应答即清。 */
     _dialogStill: null,
     _shown: false,
+    /** 内嵌 devtools（我们自建的 WebContentsView）。null = 没开。**开关状态的唯一事实源**——
+     *  wc.isDevToolsOpened() 对自定义宿主恒为 false，见 openWindowDevTools。 */
+    _devtoolsView: null,
+    /** devtools 那一栏的宽度（px）。将来做中缝拖拽就是改这个值 + applyBounds。 */
+    _devtoolsWidth: 0,
+    /** 退化路径：setDevToolsWebContents 不可用时开的独立 devtools 窗口（我们控制不了它的位置）。 */
+    _devtoolsDetached: false,
   };
   windows.set(id, win);
 
@@ -1811,6 +1942,10 @@ function destroyWindow(wid, { forget = false } = {}) {
   clearDialogTimer(win);
   abortDialogWaiters(wid);
   cancelWaitsForWindow(wid);
+  // 内嵌 devtools 跟着宿主一起走：不清的话它会作为一个孤儿子 view 留在主窗口上，
+  // 位置还停在最后一次 applyBounds 给的地方（一条挂在别的标签页上的调试面板）。
+  // relayout:false —— 本函数末尾本来就会调 applyBounds，不必多跑一趟。
+  if (isWindowDevToolsOpen(win)) closeWindowDevTools(win, { relayout: false });
   try {
     if (win.debuggerAttached) win.view.webContents.debugger.detach();
   } catch (_e) {}
