@@ -25,6 +25,10 @@ const TAB_CLOSE_ANIM_MS = 150;
  *  与关闭动画取同一个值：开合是一对镜像动作，节奏不同会显得一头快一头慢。 */
 const TAB_OPEN_ANIM_MS = 150;
 
+/** 标签轨道的 flex gap（app.css 里 .cobrowser-bar .cobrowser-tabs-track 的 gap:4px）。
+ *  判断"右边还塞不塞得下一格"时要把这条缝算进去，否则会在刚好差一条缝时播出挤压动画。 */
+const TAB_TRACK_GAP_PX = 4;
+
 /** 还没拿到网页标题时标签上显示的占位。
  *
  *  **刻意用英文字面量、不做本地化**：它对齐的是浏览器的既有约定（Chrome 对无标题文档就显示
@@ -570,9 +574,14 @@ export default function CobrowserPane({
    *  15s 轮询拉回别的设备开的标签、进程重启后恢复出的一批、agent 自己开的。那些"新增"对用户
    *  而言并不是"刚刚打开"，无差别播动画会变成每次刷新标签条集体抽搐一次（尤其首次挂载，
    *  一排标签同时展开）。所以只在**用户点＋、服务端确认建好**的那一拍标记这一个 gid，
-   *  别的新增一律照旧直接出现。 */
-  const [openingTabs, setOpeningTabs] = useState(() => new Set());
-  useEffect(() => setOpeningTabs(new Set()), [conversationId]);
+   *  别的新增一律照旧直接出现。
+   *
+   *  值是**展开动画的目标宽度**（px）。等宽均分下这个值不用预测 flex 的计算结果——任何一个
+   *  现存标签的当前宽度就是它，量一下即可。只有"右侧富余空间装得下这一格"时才会有值：
+   *  装不下就没有富余空间可占，展开必然要挤窄别人，那时宁可不播动画、让位一次性发生
+   *  （见 openNewTab 里的判定）。 */
+  const [openingTabs, setOpeningTabs] = useState(() => new Map());
+  useEffect(() => setOpeningTabs(new Map()), [conversationId]);
 
   /** justClosed 的对偶：刚点「＋」在服务端建好、但本地缓存的 serverWindows 还没拉到的记录
    *  （globalId → {rec, at}）。
@@ -1388,18 +1397,37 @@ export default function CobrowserPane({
     }
     const gid = String(rec?.window_id || "");
     if (gid) {
+      // ── 展开动画的两个前提，必须在**加进列表之前**的这一拍量 ──────────────────
+      //  ① 目标宽度：等宽均分下，任何一个现存标签的当前宽度就是新标签的目标宽；
+      //  ② 富余空间够不够：轨道右边还剩多少（可用宽 = 承载它的 .cowriter-doc-tabs 的宽度，
+      //     scroll 自己是 fit-content、量不出富余）。够 → 新标签占的是空白，其他标签全程
+      //     纹丝不动；不够 → 展开必然挤窄别人，那就**不播动画**，让位一次性发生，
+      //     总比整排跟着抖 150ms 强。一个标签都没有时也不播：没有"其他标签"可打扰，
+      //     也没有可参照的宽度。
+      let openW = 0;
+      const scrollEl = tabsScrollRef.current;
+      const trackEl = tabsTrackRef.current;
+      const sibling = trackEl ? trackEl.querySelector("[data-cobrowser-tab]") : null;
+      if (scrollEl && trackEl && sibling) {
+        const w = Math.round(sibling.getBoundingClientRect().width);
+        const host = scrollEl.parentElement; // .cowriter-doc-tabs：可用宽度的真正上限
+        const room = (host ? host.clientWidth : 0) - trackEl.scrollWidth;
+        if (w > 0 && room >= w + TAB_TRACK_GAP_PX) openW = w;
+      }
       setPendingOpen((prev) => new Map(prev).set(gid, { rec, at: Date.now() }));
-      // 展开动画：与乐观占位同一拍标记，于是这一格**从出现的第一帧起**就是收拢态，
-      // 由 CSS 把它展开（见 browser-tab--opening），而不是先啪地画出全宽再动。
-      setOpeningTabs((prev) => new Set(prev).add(gid));
-      setTimeout(() => {
-        setOpeningTabs((prev) => {
-          if (!prev.has(gid)) return prev;
-          const next = new Set(prev);
-          next.delete(gid);
-          return next;
-        });
-      }, TAB_OPEN_ANIM_MS);
+      if (openW) {
+        // 与乐观占位同一拍标记，于是这一格**从出现的第一帧起**就是收拢态，由 CSS 把它展开
+        //（见 browser-tab--opening），而不是先啪地画出全宽再动。
+        setOpeningTabs((prev) => new Map(prev).set(gid, openW));
+        setTimeout(() => {
+          setOpeningTabs((prev) => {
+            if (!prev.has(gid)) return prev;
+            const next = new Map(prev);
+            next.delete(gid);
+            return next;
+          });
+        }, TAB_OPEN_ANIM_MS);
+      }
     }
     // 立刻重拉一次让真身尽早顶上占位；实体那边由服务端推的 tab.new 建，稍后经 broadcastConvState
     // 变成实时标签（同一个 globalId，allTabs 里就地从虚线变实线，不会多出一格）。
@@ -2090,9 +2118,9 @@ export default function CobrowserPane({
                 const agentHere = t.isCurrentDevice && t.live && t.localId === agentActiveId && !selected;
                 // 正在播关闭动画的那一格：收窄 + 渐隐，动画结束才真正从列表里消失（见 closingTabs）。
                 const closing = closingTabs.get(t.globalId) || null;
-                // 刚由本人点＋建出来的那一格：从收拢态展开（见 openingTabs）。
+                // 刚由本人点＋建出来的那一格：从收拢态展开（见 openingTabs；值 = 目标宽度）。
                 // 关闭优先于打开——同一格不可能同时开合，真撞上了以"正在离开"为准。
-                const opening = !closing && openingTabs.has(t.globalId);
+                const opening = closing ? 0 : openingTabs.get(t.globalId) || 0;
                 const cls = [
                   "browser-tab",
                   selected ? "is-active" : "",
@@ -2111,8 +2139,15 @@ export default function CobrowserPane({
                     key={t.key}
                     className={cls}
                     data-cobrowser-tab={t.globalId}
-                    // 收窄动画的起点宽度（点叉那一刻量的实际宽度；CSS 插值不了 auto）。
-                    style={closing ? { "--cobrowser-tab-closing-w": `${closing.w}px` } : undefined}
+                    // 开合动画的宽度端点（都由 JS 现量：CSS 插值不了 auto，也算不出 flex 的分配结果）。
+                    // 关：起点 = 点叉那刻的实际宽度，收到 0；开：终点 = 现存标签的宽度，从 0 长过去。
+                    style={
+                      closing
+                        ? { "--cobrowser-tab-closing-w": `${closing.w}px` }
+                        : opening
+                          ? { "--cobrowser-tab-opening-w": `${opening}px` }
+                          : undefined
+                    }
                     draggable
                     onDragStart={(e) => {
                       e.dataTransfer.setData(TAB_DRAG_MIME, t.globalId);

@@ -6932,24 +6932,26 @@ html[data-theme="dark"] .cobrowser-bar .browser-tab-close:hover {
   flex: 0 0 auto;
   white-space: nowrap;
 }
-/* ── 打开动画：从无到有展开（关闭动画的镜像）──────────────────────────────────────
-   与关闭那条**不同做法**，是被布局逼的，不是随手写的：
-   关闭时那一格的宽度是已知的（点叉那一刻量得到），所以按 width 收到 0；
-   打开时目标宽度**算不出来也量不到**——它是 flex 均分的结果，取决于此刻有几个标签、
-   轨道多宽，而这一格还没参与过布局。于是改为动 flex-grow：0 → 1 就是"从不占份额到占满
-   自己那一份"，终点由 flex 自己算，天然正确，也不需要先渲染一帧再测量（那会闪一下全宽）。
+/* ── 打开动画：从无到有展开（关闭动画的镜像，做法也镜像）────────────────────────────
+   **必须让新标签在动画期间退出 flex 分配**（flex:0 0 auto + 动 width），这是这条动画唯一的
+   要害。上一版动的是 flex-grow 0→1，看着更"自然"，实际是错的：均分布局下让一格逐步占份额，
+   等于把"其他标签让位"这件事摊进了这 150ms —— 其他标签会跟着一起渐进变窄，整排都在动。
+   用户要的是 Chrome 的行为：新标签占的是**右侧富余空间**，其他标签全程纹丝不动。
 
-   min-width 必须一起从 0 动到保底宽：标签多到溢出时容器没有可分配的空间，flex-grow 再怎么长
-   也是 0 宽，那一格会先"消失"150ms 再啪地跳出来。两条一起动，两种状态就都对了：
-     · 没溢出 → grow 分到的份额驱动它展开；
-     · 已溢出 → 份额恒为 0，改由 min-width 从 0 长到 96px 驱动。
-   padding/border/margin 与关闭那条对称收放，margin-inline-end 抵消轨道 gap 的道理同上。
+   退出 flex 之后为什么其他标签就不动了：轨道的父级 .cowriter-doc-tabs-scroll 是
+   width:fit-content，而 flex:0 0 auto 那一格的 max-content 贡献就是它的 width —— 于是这一格
+   每长 1px，容器就跟着宽 1px，留给其余标签（flex:1 1 0）的空间**一点没少**，它们的份额恒定。
+   前提是容器还没顶到 max-width:100%；顶到了就没有富余空间可占，那时 JS 侧直接不播动画
+   （见 CobrowserPane 的 openNewTab：量兄弟标签宽度 + 算剩余空间，不够就瞬间落位），
+   让位一次性发生，而不是全员抖 150ms。
+
+   终点宽度由 JS 量好经 --cobrowser-tab-opening-w 传进来：等宽均分下，**任何一个现存标签的
+   当前宽度**就是新标签的目标宽（它们本来就一样宽），不需要预测 flex 的计算结果。
 
    fill-mode: both —— 第一帧就落在 0% 状态上，避免"先画出全宽再收回去从头长"的闪跳。 */
 @keyframes cobrowser-tab-expand {
   0% {
-    flex-grow: 0;
-    min-width: 0;
+    width: 0;
     opacity: 0;
     padding-left: 0;
     padding-right: 0;
@@ -6957,16 +6959,18 @@ html[data-theme="dark"] .cobrowser-bar .browser-tab-close:hover {
     border-right-width: 0;
     margin-inline-end: -4px;
   }
-  60% {
+  55% {
     opacity: 1;
   }
   100% {
-    flex-grow: 1;
-    min-width: var(--cobrowser-tab-min-w, 96px);
+    width: var(--cobrowser-tab-opening-w, 140px);
     opacity: 1;
   }
 }
 .cobrowser-bar .browser-tab.browser-tab--opening {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: none;
   overflow: hidden;
   animation: cobrowser-tab-expand 150ms cubic-bezier(0, 0, 0.2, 1) both;
 }
