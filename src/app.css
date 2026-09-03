@@ -6869,6 +6869,57 @@ html[data-theme="dark"] .cobrowser-bar .browser-tab.is-active {
 html[data-theme="dark"] .cobrowser-bar .browser-tab-close:hover {
   background: color-mix(in srgb, color-mix(in srgb, var(--color-bg) 72%, var(--color-border)), #fff 12%);
 }
+
+/* ── 关闭动画：变暗 + 收窄消失（对齐 Chrome 关标签的手感）──────────────────────────
+   为什么用 animation 而不是 transition：收窄要从「这一格此刻的实际宽度」收到 0，而标签宽度是
+   内容自适应的（96–220px），CSS 插值不了 auto。transition 得先把测量值写成起始样式、再等下一帧
+   改成终值（两帧 dance）；keyframes 直接把起点写进 from，一次渲染就能跑起来 —— 起始宽度由
+   JS 量好经 --cobrowser-tab-closing-w 传进来（见 CobrowserPane 的 closingTabs）。
+
+   min-width/max-width 必须在这里清零/放开：基类那对 96px/220px 会把 width 动画卡在 96px 上，
+   看起来就是"缩到一半突然消失"。margin-inline-end 补一个 -4px 抵消轨道的 gap：一格收到 0 宽时
+   它两侧的 gap 还在，不抵消的话动画收完那一刻会再"啪"地塌掉 4px。
+
+   pointer-events:none —— 正在离开的一格不接受点击/拖拽/右键，避免动画期间点到一个已经关掉的标签。
+   forwards 保持终态，直到 React 在动画结束后把它从列表里摘掉（两边时长同为 150ms，见
+   TAB_CLOSE_ANIM_MS）。 */
+@keyframes cobrowser-tab-collapse {
+  0% {
+    width: var(--cobrowser-tab-closing-w, 140px);
+    opacity: 1;
+  }
+  35% {
+    opacity: 0.32;
+  }
+  100% {
+    width: 0;
+    opacity: 0;
+    padding-left: 0;
+    padding-right: 0;
+    border-left-width: 0;
+    border-right-width: 0;
+    margin-inline-end: -4px;
+  }
+}
+.cobrowser-bar .browser-tab.browser-tab--closing {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: none;
+  overflow: hidden;
+  pointer-events: none;
+  animation: cobrowser-tab-collapse 150ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+/* 收窄期间标签内文字不重排：定住行内元素，让它跟着容器一起被裁掉，而不是逐字换行/挤压。 */
+.cobrowser-bar .browser-tab.browser-tab--closing .browser-tab-label {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+/* 无障碍：系统开了「减少动态效果」就不要收窄动画，直接消失（时长归零即可，逻辑层不受影响）。 */
+@media (prefers-reduced-motion: reduce) {
+  .cobrowser-bar .browser-tab.browser-tab--closing {
+    animation-duration: 1ms;
+  }
+}
 /* 「＋」也钉到同一个胶囊尺寸：它原本是 padding 6px + 15px 图标 = 27px 的方角钮，与下一行
    地址栏那排 28px 圆钮差 1px、圆角也不同族。同一列上下两行的圆钮理应长得一样。 */
 .cobrowser-bar .browser-tab-new {

@@ -16,6 +16,11 @@ const HOME_URL = "https://www.bing.com";
  *  正常情况下墓碑早在实体消失、或该记录重新出现在服务端列表时就作废了。 */
 const CLOSE_TOMBSTONE_TTL_MS = 120 * 1000;
 
+/** 关闭标签的收窄动画时长（与 app.css 的 @keyframes cobrowser-tab-collapse 必须一致）。
+ *  150ms：对齐 Chrome 关标签的手感——短到不拖沓，又足够让"这一格正在离开"被看清；
+ *  同时它大致盖住了「UI → 服务器 → 执行端」那一跳，于是标签收完时下面的页面往往已经切好。 */
+const TAB_CLOSE_ANIM_MS = 150;
+
 /** 关掉 `closed` 之后，选中态该落到标签条上的哪一格。**左邻优先。**
  *
  *  对应用户开标签的方式：新标签总是开在当前标签的右边（父 → 子），所以关掉一个标签时，
@@ -534,6 +539,18 @@ export default function CobrowserPane({
    *  收敛一次执行端视图态，而它声明在前，只能经 ref 取。 */
   const refreshStateRef = useRef(null);
 
+  /** 正在播关闭动画的标签：globalId → { w, tab }。
+   *
+   *  `w` 是点叉那一刻量到的实际宽度——CSS 动画插值不了 `auto`，收窄必须有个确定的起点，
+   *  而标签宽度是内容自适应的（96–220px），只能现量。`tab` 是那一格的完整快照：动画期间
+   *  它的数据来源随时可能消失（meta 已删、实体已销毁），有了快照就不依赖任何数据源，
+   *  150ms 一定播得完，不会播到一半被卸载。
+   *
+   *  **纯视觉层**：逻辑层（POST /close、墓碑、reap）照旧在点击那一刻就并行发出去，动画不拦它们，
+   *  也不存在"动画期间反悔"——关闭在服务端已经落定，这里只是把消失这件事画得像 Chrome 一点。 */
+  const [closingTabs, setClosingTabs] = useState(() => new Map());
+  useEffect(() => setClosingTabs(new Map()), [conversationId]);
+
   /** justClosed 的对偶：刚点「＋」在服务端建好、但本地缓存的 serverWindows 还没拉到的记录
    *  （globalId → {rec, at}）。
    *
@@ -1016,13 +1033,21 @@ export default function CobrowserPane({
       }
       return t.sortKey == null ? [2, t.createdAt] : [1, t.sortKey];
     };
+    // 正在播关闭动画的那几格：数据源里已经没有它们了（meta 删了、实体也可能销毁了），
+    // 用点叉那一刻存下的快照补回来，让动画一定播得完。排序在后面，快照带着 sortKey/createdAt，
+    // 于是它们**留在原来的位置**上收窄消失，而不是先跳到队尾再消失。
+    for (const [gid, v] of closingTabs) {
+      if (v?.tab && !out.some((x) => x.globalId === gid)) out.push(v.tab);
+    }
     out.sort((a, b) => {
       const [ba, va] = rank(a);
       const [bb, vb] = rank(b);
       return ba - bb || va - vb || a.globalId.localeCompare(b.globalId);
     });
-    return out.filter((t) => !justClosed.has(t.globalId));
-  }, [serverWindows, tabs, targetDeviceId, conversationId, justClosed, serverFetchedAt, pendingOrder, pendingOpen]);
+    // justClosed 是乐观隐藏，但正在播动画的那几格要**继续渲染**（动画结束后从 closingTabs
+    // 移除，那一刻才真正从列表消失，与乐观隐藏无缝交接）。
+    return out.filter((t) => closingTabs.has(t.globalId) || !justClosed.has(t.globalId));
+  }, [serverWindows, tabs, targetDeviceId, conversationId, justClosed, serverFetchedAt, pendingOrder, pendingOpen, closingTabs]);
 
   // 镜像同步：拖拽回调经 allTabsRef 读当前列表（见上面的声明注释）。
   allTabsRef.current = allTabs;
@@ -1197,6 +1222,38 @@ export default function CobrowserPane({
       const items = (list || []).filter(Boolean);
       if (!items.length) return;
       const gids = items.map((t) => t.globalId);
+      // ── 关闭动画（纯视觉，不拦任何逻辑）────────────────────────────────────────
+      // 先量宽度：必须在这一拍同步做完，此刻 DOM 里那几格还在。CSS 插值不了 auto，收窄要有起点。
+      // 量完连同快照一起进 closingTabs，本次渲染那几格就带上 is-closing 开始收窄+渐隐；
+      // 与此同时下面的 POST /close、reap 照常并行发出——**动画的 150ms 与网络往返是重叠的**，
+      // 而不是先播完再去关。用户看到的因此是一个连贯动作：标签收窄的同时下面的页面正在切。
+      const anim = new Map();
+      const track = tabsTrackRef.current;
+      if (track) {
+        for (const el of track.querySelectorAll("[data-cobrowser-tab]")) {
+          const gid = el.getAttribute("data-cobrowser-tab") || "";
+          const item = items.find((t) => t.globalId === gid);
+          if (!item) continue;
+          anim.set(gid, { w: Math.round(el.getBoundingClientRect().width), tab: item });
+        }
+      }
+      if (anim.size) {
+        setClosingTabs((prev) => {
+          const next = new Map(prev);
+          for (const [g, v] of anim) next.set(g, v);
+          return next;
+        });
+        // 动画结束就把它们从 closingTabs 摘掉 —— 那一刻起由 justClosed / 墓碑接手隐藏，无缝。
+        setTimeout(() => {
+          setClosingTabs((prev) => {
+            if (!prev.size) return prev;
+            const next = new Map(prev);
+            let changed = false;
+            for (const g of anim.keys()) if (next.delete(g)) changed = true;
+            return changed ? next : prev;
+          });
+        }, TAB_CLOSE_ANIM_MS);
+      }
       setJustClosed((prev) => {
         const next = new Set(prev);
         gids.forEach((g) => next.add(g));
@@ -1995,12 +2052,15 @@ export default function CobrowserPane({
                 // **agent 的工作标签**（而且不是你正在看的那一个）。不跟随时 agent 的动作全在
                 // 屏幕之外，标签条上这颗小点是它唯一的痕迹 —— 点这个标签就能过去看。
                 const agentHere = t.isCurrentDevice && t.live && t.localId === agentActiveId && !selected;
+                // 正在播关闭动画的那一格：收窄 + 渐隐，动画结束才真正从列表里消失（见 closingTabs）。
+                const closing = closingTabs.get(t.globalId) || null;
                 const cls = [
                   "browser-tab",
                   selected ? "is-active" : "",
                   sleeping ? "browser-tab--sleeping" : "",
                   agentHere ? "browser-tab--agent-active" : "",
                   dragTabId === t.globalId ? "browser-tab--dragging" : "",
+                  closing ? "browser-tab--closing" : "",
                 ]
                   .filter(Boolean)
                   .join(" ");
@@ -2011,6 +2071,8 @@ export default function CobrowserPane({
                     key={t.key}
                     className={cls}
                     data-cobrowser-tab={t.globalId}
+                    // 收窄动画的起点宽度（点叉那一刻量的实际宽度；CSS 插值不了 auto）。
+                    style={closing ? { "--cobrowser-tab-closing-w": `${closing.w}px` } : undefined}
                     draggable
                     onDragStart={(e) => {
                       e.dataTransfer.setData(TAB_DRAG_MIME, t.globalId);
