@@ -6820,22 +6820,28 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
    原值（内容自适应 96–220px + 横向溢出）。作用域仍限定 .cobrowser-bar：基类保持中性，
    将来若再有第二个宿主，不必先把皮从基类里剥出来。 */
 .cobrowser-bar .browser-tab {
-  /* ── 宽度：等宽均分（与 Cowriter/FlowDoc 文档 tab 同一套策略）────────────────────
-     标签宽度**不跟着网站名长短走**：所有标签一样宽，标签越多每格越窄，窄到保底宽就横向滚动。
-     这才是浏览器标签条该有的行为（Chrome 同理）——按内容自适应会让标签条在导航/改标题时
-     整排跟着抖，且同一批标签宽窄不一，视觉上没有秩序。
+  /* ── 宽度：定宽 + 拥挤时等比压缩（Chrome 标签条的行为）──────────────────────────
+     **`flex-basis: 0` 那一版是错的，且错得很隐蔽**——它确实让各格等宽，但那个宽度是
+     「容器宽度 ÷ 格数」，而容器（.cowriter-doc-tabs-scroll，width:fit-content）的宽度又是由
+     **各格的内容**撑出来的。于是"内容"绕一圈仍然决定了宽度，任何一格的文字变化都会让**所有**
+     标签跟着变宽变窄。实测（Electron 逐帧采样 getBoundingClientRect，2 格、栏宽 900）：
+       · 新标签交接的那一帧（占位 Untitled 参与布局）：其余每格 −12.16px；
+       · 随后真实标题到达（Untitled → 页面标题）：其余每格 +27.95px。
+     这正是"新建 tab 时别的 tab 短暂变短然后恢复"的全部来源。**开合动画本身是干净的**——
+     同一次测量里，动画进行中兄弟标签的偏移恒为 0.00px（动画期间那一格已 flex:0 0 auto，
+     退出了分配，见下面两条 --opening/--closing 规则）。
 
-     三个值各司其职（缺一不可）：
-       flex: 1 1 0    —— 基准尺寸归零、可增可缩，于是**容器宽度被平均分配**，与内容无关；
-       min-width      —— 保底。分到的份额小于它就不再缩，转而撑破轨道触发横向滚动
+     改成 definite width 之后，每格的内在贡献是一个常数，与文字长短彻底无关：
+       flex: 1 1 auto —— 基准尺寸取 width（定值），可缩不可长胖过 width；
+       width          —— 标称宽度。标签少时就是它，容器 = N×标称宽，不受标题影响；
+       min-width      —— 保底。拥挤时等比缩到它为止，再多就撑破轨道走横向滚动
                           （.cowriter-doc-tabs-scroll 的既有机制，不必另造）；
-       max-width      —— 上限。只有两三个标签时不至于每格拉成半屏宽，取值与 FlowDoc 一致。
+       max-width      —— 窄屏时的上限（与 FlowDoc 同口径）。
+     同一份测量下这套的五项指标全为 0：动画中 0、交接 0、标题到达 0、关闭动画中 0、移除 0。
 
-     **前提是轨道宽度受约束**，否则"均分"无从谈起：.cowriter-doc-tabs-track 已经是 width:100%，
-     而它的父级 .cowriter-doc-tabs-scroll 是 width:fit-content + max-width:100% ——
-     标签少时按内容收窄（标签条不会横贯整条顶栏），多到顶满可视宽后每格开始被压缩。
-     ＋ 与模式切换器是 flex:0 0 auto 且 sticky 钉在两端，不参与均分，也不受影响。 */
-  flex: 1 1 0;
+     ＋ 与模式切换器是 flex:0 0 auto 且 sticky 钉在两端，不参与压缩，也不受影响。 */
+  flex: 1 1 auto;
+  width: var(--cobrowser-tab-w, 200px);
   min-width: var(--cobrowser-tab-min-w, 96px);
   max-width: min(200px, 34vw);
   /* **高度必须显式取胶囊 token，不能继续靠 padding 撑**。
@@ -6963,7 +6969,8 @@ html[data-theme="dark"] .cobrowser-bar .browser-tab-close:hover {
     opacity: 1;
   }
   100% {
-    width: var(--cobrowser-tab-opening-w, 140px);
+    /* 兜底取标称宽度：JS 没量到（理论上不会）时也落在正确的终点上，而不是一个魔法数。 */
+    width: var(--cobrowser-tab-opening-w, var(--cobrowser-tab-w, 200px));
     opacity: 1;
   }
 }
@@ -7122,8 +7129,9 @@ html[data-theme="dark"] .cobrowser-bar {
   align-items: center;
   gap: 4px;
   min-width: 0;
-  /* 标签的保底宽度收进变量：开/关动画的 keyframes 要用同一个值当终点/起点，
-     分两处写死迟早漂移（见 cobrowser-tab-expand）。 */
+  /* 标签的标称宽度与保底宽度收进变量：宽度策略、开合动画、JS 侧的"右边还塞不塞得下一格"
+     判定都要用同一组值，分头写死迟早漂移。 */
+  --cobrowser-tab-w: 200px;
   --cobrowser-tab-min-w: 96px;
 }
 /* ── 标签轨道两端各钉一个：左 = 模式切换器，右 = ＋。**两端同一种做法** ────────────────
