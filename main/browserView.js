@@ -931,13 +931,19 @@ const DEVTOOLS_DOCK_BRIDGE_JS = `(() => {
     const ls = window.localStorage;
     const orig = ls.setItem.bind(ls);
     ls.setItem = (k, v) => {
-      const r = orig(k, v);
       if (k === "currentDockState") {
         let side = String(v == null ? "" : v);
         try { side = String(JSON.parse(v)); } catch (e) { side = side.replace(/"/g, ""); }
+        // 主进程自己回写 undocked 时不要当成用户意图往回报，否则会被理解成"用户要独立窗口"。
+        if (window.__flopsDockQuiet) return orig(k, v);
         emit("dock", side);
+        // **永远钉在 undocked**：前端若在**加载时**读到停靠态，就会在自己的 root 里给"被调试
+        // 页面"预留一块（实测 380 宽的视口里，面板只占右侧 250、左边 151 空着 —— 那正是用户
+        // 报的"左边 1/3 空 DOM"）。真正的停靠由我们的原生 view 做，所以前端必须一直以为自己
+        // 是独立窗口，才会铺满分给它的那块。它这一刻的内存状态爱是什么是什么，不落盘就行。
+        return orig(k, JSON.stringify("undocked"));
       }
-      return r;
+      return orig(k, v);
     };
   } catch (e) {}
   const host = window.InspectorFrontendHost;
@@ -954,7 +960,28 @@ const DEVTOOLS_DOCK_BRIDGE_JS = `(() => {
 
 function wireDevToolsDockBridge(win, view) {
   const wc = view && view.webContents;
-  if (!wc || wc.isDestroyed() || view._flopsDockBridged) return;
+  if (!wc || wc.isDestroyed()) return;
+  // 注入本体每次加载都要做（重载后是新文档，上一份补丁没了）；下面的监听只挂一次。
+  win._devtoolsBridgeAt = nowMs();
+  try {
+    void wc.executeJavaScript(DEVTOOLS_DOCK_BRIDGE_JS);
+  } catch (_e) {}
+  // 一次性修复：历史版本把停靠态写进了持久化，前端会照着它进停靠布局、给网页留白。
+  // 改回 undocked 并重载一次 —— ws 连接写在 URL 里，重载后前端自己重连（实测安全）。
+  if (!view._flopsDockRepaired) {
+    view._flopsDockRepaired = true;
+    void wc
+      .executeJavaScript(
+        `(() => { try { const v = localStorage.getItem("currentDockState");
+          if (v && String(JSON.parse(v)) !== "undocked") { localStorage.setItem("currentDockState", JSON.stringify("undocked")); return true; }
+        } catch (e) {} return false; })()`,
+      )
+      .then((needsReload) => {
+        if (needsReload && !wc.isDestroyed()) wc.reload();
+      })
+      .catch(() => {});
+  }
+  if (view._flopsDockBridged) return;
   view._flopsDockBridged = true;
   wc.on("console-message", (...args) => {
     // 这个事件的签名在 Electron 各版本间有两种形态，两种都吃。
@@ -967,10 +994,8 @@ function wireDevToolsDockBridge(win, view) {
     if (sep < 0) return;
     onDevToolsDockIntent(win, rest.slice(0, sep), rest.slice(sep + 1));
   });
-  win._devtoolsBridgeAt = nowMs();
-  try {
-    void wc.executeJavaScript(DEVTOOLS_DOCK_BRIDGE_JS);
-  } catch (_e) {}
+  // 重载（含上面那次一次性修复）之后要重新注入补丁。
+  wc.on("did-finish-load", () => wireDevToolsDockBridge(win, view));
 }
 
 function onDevToolsDockIntent(win, kind, value) {
@@ -986,6 +1011,19 @@ function onDevToolsDockIntent(win, kind, value) {
   if (!dock || dock === normalizeDock(win._devtoolsDock)) return;
   setWindowDevToolsDock(win, dock);
   sendChromePresent();
+  // **换完必须让前端重载一次。** 它一旦自己进了停靠态，就会在自己的 root 里给"被调试页面"
+  // 预留一块（实测 380 宽的视口里面板只剩 250、另一侧空着）—— 那块留白正是用户看到的问题。
+  // 重载后它回到 undocked、重新铺满我们分给它的矩形；ws 连接写在 URL 里，重载不断线（实测）。
+  // 只有**前端发起**的换边需要这一下；从 ⋮ 菜单换时它压根不知道，自然也不会进停靠布局。
+  const wc = win._devtoolsView && win._devtoolsView.webContents;
+  if (wc && !wc.isDestroyed()) {
+    syncDevToolsDockState(win); // 先把持久值钉回 undocked，再重载才有意义
+    setTimeout(() => {
+      try {
+        if (!wc.isDestroyed()) wc.reload();
+      } catch (_e) {}
+    }, 120);
+  }
 }
 
 /** 我们自己（⋮ 菜单 / F12）改了形态时，把 devtools 前端的记忆也对齐，免得它自己的 Dock side
@@ -993,11 +1031,15 @@ function onDevToolsDockIntent(win, kind, value) {
 function syncDevToolsDockState(win) {
   const wc = win && win._devtoolsView && win._devtoolsView.webContents;
   if (!wc || wc.isDestroyed()) return;
-  const dock = normalizeDock(win._devtoolsDock);
-  const side = dock === "undock" ? "undocked" : dock;
+  // **永远写 undocked**，不写我们当前的形态。理由见桥里那段：前端一旦在加载时读到停靠态，
+  // 就会在自己的 root 里给"被调试页面"留出一块空白（实测 380 宽视口里面板只占右侧 250）。
+  // 代价是 devtools 自己那个 Dock side 菜单里的高亮永远停在"Undocked"——纯显示问题，
+  // 四个选项照样能点、点了由我们真正去停靠。铺满 > 菜单里那个圆点。
   try {
     void wc.executeJavaScript(
-      `try { localStorage.setItem("currentDockState", ${JSON.stringify(JSON.stringify(side))}); } catch (e) {}`,
+      `try { window.__flopsDockQuiet = true; localStorage.setItem("currentDockState", ${JSON.stringify(
+        JSON.stringify("undocked"),
+      )}); } finally { window.__flopsDockQuiet = false; }`,
     );
   } catch (_e) {}
 }
