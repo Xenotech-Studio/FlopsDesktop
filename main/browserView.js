@@ -23,7 +23,7 @@ const http = require("http");
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
-const { app, BrowserWindow, WebContentsView, protocol, session, Menu, clipboard } = require("electron");
+const { app, BrowserWindow, WebContentsView, protocol, session, Menu, clipboard, shell } = require("electron");
 const settings = require("./settings");
 
 // ── 页面对话框统一通道（方案 Z 最小版）──────────────────────────────────────
@@ -1062,6 +1062,24 @@ function openWindowDevTools(win) {
   let view = null;
   try {
     view = new WebContentsView({ webPreferences: {} });
+    // **必须拦掉 devtools 前端自己的 window.open**：它启动时会开一个
+    // devtools://…/device_mode_emulation_frame.html（设备模拟外框）。我们这个 view 是普通
+    // WebContentsView，没有 window-open 策略时 Electron 就按默认行为**给它开一个真窗口**——
+    // 800×600、标题 "DevTools"、里面只有个空外框。用户看到的"一片空白的弹窗"就是它
+    // （实测：loadURL 返回那一刻 BrowserWindow 数 1→2，新增窗口的 URL 正是那个 frame）。
+    // devtools 内部页面一律不许外弹；真正的外部链接（文档、issue）交给系统浏览器。
+    try {
+      view.webContents.setWindowOpenHandler(({ url }) => {
+        const u = String(url || "");
+        if (u.startsWith("devtools://")) return { action: "deny" };
+        if (/^https?:/i.test(u)) {
+          try {
+            void shell.openExternal(u);
+          } catch (_e2) {}
+        }
+        return { action: "deny" };
+      });
+    } catch (_e) {}
     mainWin.contentView.addChildView(view);
     // 先摆到屏外：bounds 由随后的 applyBounds 统一给（单一出口，这里不自作主张）。
     view.setBounds({ x: HIDDEN_ORIGIN.x, y: HIDDEN_ORIGIN.y, width: DEVTOOLS_DEFAULT_WIDTH, height: 480 });
