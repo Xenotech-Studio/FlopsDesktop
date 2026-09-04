@@ -375,6 +375,29 @@ const DEVTOOLS_DOCK_DEFAULT = "right";
 const DEVTOOLS_WIDTH_DEFAULT = 380;
 const DEVTOOLS_HEIGHT_DEFAULT = 320;
 
+// 开发者工具「增强模式」：开启后启动时打开一个**仅限本机**的 CDP 调试端口，让 devtools 前端
+// 走 WebSocket 直连被调试页面（而不是 Electron 的进程内桥）。收益是我们能自己拼 devtools URL、
+// 带上 can_dock=true —— 于是 DevTools 自带的 Dock side / Close 按钮、停靠分界线全部回来。
+//
+// **为什么必须是开关、且默认关**：那个端口意味着本机任何进程都能连上来完全控制这个浏览器
+// （读 cookie/localStorage = 所有登录态、执行任意 JS、截屏）。网页那一侧我们已经堵死
+// （remote-allow-origins 只放行 devtools://devtools，网页的 Origin 进不来），但同机其它进程
+// 这条仍在。所以谁需要谁自己开；且命令行开关没有热切的可能，改了必须重启。
+function normalizeDevtoolsEnhanced(v) {
+  return v === true;
+}
+
+/** 本次进程启动时**真正 append 了调试端口**的那一份（main.js 在 ready 之前写入）。
+ *  与 appliedTrustedInsecureOrigins 同理：存了什么与正在生效的是什么可以不一致，
+ *  UI 要能如实说"已保存，重启后生效"。 */
+let appliedDevtoolsEnhanced = false;
+function markDevtoolsEnhancedApplied(v) {
+  appliedDevtoolsEnhanced = v === true;
+}
+function getAppliedDevtoolsEnhanced() {
+  return appliedDevtoolsEnhanced;
+}
+
 function normalizeDevtoolsDock(v) {
   const s = String(v || "").trim();
   return DEVTOOLS_DOCKS.includes(s) ? s : DEVTOOLS_DOCK_DEFAULT;
@@ -401,6 +424,7 @@ function readWindowCloseSetting() {
         cobrowserDevtoolsDock: DEVTOOLS_DOCK_DEFAULT,
         cobrowserDevtoolsWidth: DEVTOOLS_WIDTH_DEFAULT,
         cobrowserDevtoolsHeight: DEVTOOLS_HEIGHT_DEFAULT,
+        cobrowserDevtoolsEnhanced: false,
         floatBallEnabled: false,
         floatBallSize: undefined,
         floatBallSizeByStyle: undefined,
@@ -420,6 +444,7 @@ function readWindowCloseSetting() {
       cobrowserDevtoolsDock: normalizeDevtoolsDock(data.cobrowserDevtoolsDock),
       cobrowserDevtoolsWidth: normalizeDevtoolsSize(data.cobrowserDevtoolsWidth, DEVTOOLS_WIDTH_DEFAULT),
       cobrowserDevtoolsHeight: normalizeDevtoolsSize(data.cobrowserDevtoolsHeight, DEVTOOLS_HEIGHT_DEFAULT),
+      cobrowserDevtoolsEnhanced: normalizeDevtoolsEnhanced(data.cobrowserDevtoolsEnhanced),
       floatBallEnabled: data.floatBallEnabled === true,
       floatBallX: typeof data.floatBallX === "number" && Number.isFinite(data.floatBallX) ? data.floatBallX : undefined,
       floatBallY: typeof data.floatBallY === "number" && Number.isFinite(data.floatBallY) ? data.floatBallY : undefined,
@@ -442,6 +467,7 @@ function readWindowCloseSetting() {
       cobrowserDevtoolsDock: DEVTOOLS_DOCK_DEFAULT,
       cobrowserDevtoolsWidth: DEVTOOLS_WIDTH_DEFAULT,
       cobrowserDevtoolsHeight: DEVTOOLS_HEIGHT_DEFAULT,
+      cobrowserDevtoolsEnhanced: false,
       floatBallEnabled: false,
       floatBallSize: undefined,
       floatBallSizeByStyle: undefined,
@@ -479,6 +505,9 @@ module.exports = {
   DEVTOOLS_HEIGHT_DEFAULT,
   normalizeDevtoolsDock,
   normalizeDevtoolsSize,
+  normalizeDevtoolsEnhanced,
+  markDevtoolsEnhancedApplied,
+  getAppliedDevtoolsEnhanced,
   normalizeTrustedInsecureOrigin,
   normalizeTrustedInsecureOrigins,
   markTrustedInsecureOriginsApplied,

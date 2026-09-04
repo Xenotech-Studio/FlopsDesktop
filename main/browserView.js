@@ -818,7 +818,163 @@ function setWindowDevToolsDock(win, dock) {
     if (chromeView.visible) chromeView.orderDirty = true;
   }
   applyBounds();
+  syncDevToolsDockState(win); // 让 devtools 自己的 Dock side 菜单也跟着高亮到新形态
   return true;
+}
+
+// ── 增强模式：devtools 走 CDP WebSocket 直连，于是 URL 归我们拼（can_dock=true）────────────
+//
+// 默认那条路（setDevToolsWebContents + openDevTools）用的是 Electron 的**进程内桥**，桥绑在
+// Electron 自己发起的那次导航上，而它拼的 URL 里 can_dock 恒为空 —— 想改 URL 就得重新导航，
+// 一导航桥就断（实测：Elements 树整棵空，UI 在、数据全无）。这是个死循环。
+//
+// 增强模式换一条连线：devtools 前端本来就支持 `?ws=`（远程调试的标准用法），连接由**前端自己
+// 发起**，与 Electron 装不装桥无关。于是 URL 随我们拼、can_dock=true 从第一帧就在、不需要重载。
+// 前提是启动时开了本机 CDP 端口（见 main.js 那段与设置项 cobrowserDevtoolsEnhanced）。
+//
+// 实测（Electron 38 / Chromium 140，随机端口 + remote-allow-origins=devtools://devtools）：
+//   Elements 树 = 被调试页面的真实 DOM ✓   Dock side 五项齐全 ✓   labels 71（空壳只有 45）
+let devtoolsPortCache = 0;
+/** Chromium 用 --remote-debugging-port=0 挑的那个随机端口，写在 userData/DevToolsActivePort
+ *  第一行。**现读不缓存失败结果**：文件是启动早期写的，首次读可能赶在写之前。 */
+function readDevToolsPort() {
+  if (devtoolsPortCache > 0) return devtoolsPortCache;
+  try {
+    const p = path.join(app.getPath("userData"), "DevToolsActivePort");
+    const n = Number(String(fs.readFileSync(p, "utf8")).split("\n")[0].trim());
+    if (Number.isFinite(n) && n > 0) devtoolsPortCache = n;
+  } catch (_e) {}
+  return devtoolsPortCache;
+}
+
+function devtoolsEnhancedActive() {
+  try {
+    return settings.getAppliedDevtoolsEnhanced() === true && readDevToolsPort() > 0;
+  } catch (_e) {
+    return false;
+  }
+}
+
+/** 拿这个网页在 CDP 里的 targetId（拼 ws://…/devtools/page/<id> 用）。
+ *  走已有的 debugger 会话问 Target.getTargetInfo —— 精确到"就是这个 webContents"，
+ *  比按 URL 去 /json/list 里猜稳（同一 URL 开两个标签时那种猜法会张冠李戴）。 */
+async function resolvePageTargetId(win) {
+  try {
+    if (!ensureDebugger(win)) return "";
+    const info = await cdp(win, "Target.getTargetInfo");
+    const id = info && info.targetInfo && info.targetInfo.targetId;
+    return id ? String(id) : "";
+  } catch (_e) {
+    return "";
+  }
+}
+
+/** 增强模式下把 devtools 前端加载进我们自己的 view。成功返回 true。
+ *  **不碰 setDevToolsWebContents / openDevTools** —— 那是进程内桥那条路的东西，这里纯 loadURL。 */
+async function loadEnhancedDevTools(win, view) {
+  const port = readDevToolsPort();
+  if (!port) return false;
+  const targetId = await resolvePageTargetId(win);
+  if (!targetId) return false;
+  const wsParam = `127.0.0.1:${port}/devtools/page/${targetId}`;
+  const url = `devtools://devtools/bundled/devtools_app.html?can_dock=true&ws=${encodeURIComponent(wsParam)}`;
+  const wc = view && view.webContents;
+  if (!wc || wc.isDestroyed()) return false;
+  await wc.loadURL(url);
+  return true;
+}
+
+// ── devtools 自带 Dock side / Close 的意图回传 ────────────────────────────────
+//
+// 增强模式下前端真的长出了那组按钮，但**切换动作它自己做不到** —— dock 是宿主的事，它只能
+// "请求"。实测它的请求方式有两条，都接住（换边未必重新调 setIsDocked，所以 currentDockState
+// 那条才是主判据）：
+//   · InspectorFrontendHost.setIsDocked([bool, null])
+//   · localStorage.currentDockState = "right"|"left"|"bottom"|"undocked"
+// 回传用带前缀的 console.log —— devtools:// 页面上 preload 靠不住，console-message 实测可用。
+// 收到之后调我们自己的 setWindowDevToolsDock / closeWindowDevTools：**前端表达意图，我们执行**。
+const DEVTOOLS_DOCK_MARK = "__FLOPS_DEVTOOLS__";
+/** 装桥后的静默窗口：前端加载完会**自己写一次** currentDockState（外部宿主下写的是 "undocked"），
+ *  那不是用户意图，照单执行的话每次开 devtools 都会立刻弹成独立窗口。 */
+const DEVTOOLS_DOCK_SETTLE_MS = 1500;
+const DEVTOOLS_DOCK_BRIDGE_JS = `(() => {
+  if (window.__flopsDockBridge) return "already";
+  window.__flopsDockBridge = true;
+  const emit = (kind, value) => { try { console.log(${JSON.stringify(DEVTOOLS_DOCK_MARK)} + kind + ":" + value); } catch (e) {} };
+  const readSide = () => { try { return String(JSON.parse(localStorage.getItem("currentDockState") || '""') || ""); } catch (e) { return ""; } };
+  try {
+    const ls = window.localStorage;
+    const orig = ls.setItem.bind(ls);
+    ls.setItem = (k, v) => {
+      const r = orig(k, v);
+      if (k === "currentDockState") {
+        let side = String(v == null ? "" : v);
+        try { side = String(JSON.parse(v)); } catch (e) { side = side.replace(/"/g, ""); }
+        emit("dock", side);
+      }
+      return r;
+    };
+  } catch (e) {}
+  const host = window.InspectorFrontendHost;
+  if (host) {
+    if (typeof host.setIsDocked === "function") {
+      const o = host.setIsDocked.bind(host);
+      host.setIsDocked = (...a) => { const r = o(...a); emit("dock", readSide() || (a[0] ? "right" : "undocked")); return r; };
+    }
+    // 工具栏那颗关闭键。**不透传原方法**：它关不掉我们这个 view，真正的关闭由主进程负责。
+    if (typeof host.closeWindow === "function") host.closeWindow = () => { emit("close", "1"); };
+  }
+  return "ok";
+})()`;
+
+function wireDevToolsDockBridge(win, view) {
+  const wc = view && view.webContents;
+  if (!wc || wc.isDestroyed() || view._flopsDockBridged) return;
+  view._flopsDockBridged = true;
+  wc.on("console-message", (...args) => {
+    // 这个事件的签名在 Electron 各版本间有两种形态，两种都吃。
+    const msg = typeof args[1] === "string" ? args[1] : args[2] || (args[0] && args[0].message) || "";
+    const s = String(msg || "");
+    const i = s.indexOf(DEVTOOLS_DOCK_MARK);
+    if (i < 0) return;
+    const rest = s.slice(i + DEVTOOLS_DOCK_MARK.length);
+    const sep = rest.indexOf(":");
+    if (sep < 0) return;
+    onDevToolsDockIntent(win, rest.slice(0, sep), rest.slice(sep + 1));
+  });
+  win._devtoolsBridgeAt = nowMs();
+  try {
+    void wc.executeJavaScript(DEVTOOLS_DOCK_BRIDGE_JS);
+  } catch (_e) {}
+}
+
+function onDevToolsDockIntent(win, kind, value) {
+  if (!win || !isWindowDevToolsOpen(win)) return;
+  if (kind === "close") {
+    closeWindowDevTools(win);
+    sendChromePresent();
+    return;
+  }
+  if (nowMs() - (win._devtoolsBridgeAt || 0) < DEVTOOLS_DOCK_SETTLE_MS) return; // 见 DEVTOOLS_DOCK_SETTLE_MS
+  const side = String(value || "").trim();
+  const dock = side === "undocked" ? "undock" : side === "left" || side === "bottom" || side === "right" ? side : "";
+  if (!dock || dock === normalizeDock(win._devtoolsDock)) return;
+  setWindowDevToolsDock(win, dock);
+  sendChromePresent();
+}
+
+/** 我们自己（⋮ 菜单 / F12）改了形态时，把 devtools 前端的记忆也对齐，免得它自己的 Dock side
+ *  菜单一直高亮着旧的那一项。best-effort。 */
+function syncDevToolsDockState(win) {
+  const wc = win && win._devtoolsView && win._devtoolsView.webContents;
+  if (!wc || wc.isDestroyed()) return;
+  const dock = normalizeDock(win._devtoolsDock);
+  const side = dock === "undock" ? "undocked" : dock;
+  try {
+    void wc.executeJavaScript(
+      `try { localStorage.setItem("currentDockState", ${JSON.stringify(JSON.stringify(side))}); } catch (e) {}`,
+    );
+  } catch (_e) {}
 }
 
 function openWindowDevTools(win) {
@@ -842,10 +998,35 @@ function openWindowDevTools(win) {
     mainWin.contentView.addChildView(view);
     // 先摆到屏外：bounds 由随后的 applyBounds 统一给（单一出口，这里不自作主张）。
     view.setBounds({ x: HIDDEN_ORIGIN.x, y: HIDDEN_ORIGIN.y, width: DEVTOOLS_DEFAULT_WIDTH, height: 480 });
-    wc.setDevToolsWebContents(view.webContents);
-    // 宿主已被换成我们的 view，这句只是"打开"；mode 在这条路上不起作用，给 detach 是为了
-    // 不让 Electron 再去动主窗口的布局。
-    wc.openDevTools({ mode: "detach" });
+    if (devtoolsEnhancedActive()) {
+      // 增强模式：自己拼 URL、自己加载（异步：要先问出 targetId）。失败就地回落进程内桥那条路，
+      // 用户至少还有一个能用的 devtools。
+      const target = view;
+      void loadEnhancedDevTools(win, target)
+        .then((ok) => {
+          if (ok) {
+            wireDevToolsDockBridge(win, target);
+            return;
+          }
+          throw new Error("enhanced devtools unavailable");
+        })
+        .catch((e) => {
+          try {
+            console.warn("[cobrowser] devtools 增强模式不可用，回落进程内桥：", (e && e.message) || e);
+          } catch (_e2) {}
+          try {
+            if (win._devtoolsView === target && !wc.isDestroyed()) {
+              wc.setDevToolsWebContents(target.webContents);
+              wc.openDevTools({ mode: "detach" });
+            }
+          } catch (_e2) {}
+        });
+    } else {
+      wc.setDevToolsWebContents(view.webContents);
+      // 宿主已被换成我们的 view，这句只是"打开"；mode 在这条路上不起作用，给 detach 是为了
+      // 不让 Electron 再去动主窗口的布局。
+      wc.openDevTools({ mode: "detach" });
+    }
     win._devtoolsView = view;
     // 形态与尺寸沿用上次的选择（落盘在 settings，全局一份 —— 见 settings.js 那段注释）。
     const prefs = readDevtoolsPrefs();

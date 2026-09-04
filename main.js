@@ -61,6 +61,36 @@ try {
 } catch (_e) {
   settings.markTrustedInsecureOriginsApplied([]);
 }
+// ── 开发者工具「增强模式」：本机 CDP 调试端口（默认关，见 settings.normalizeDevtoolsEnhanced）──
+//
+// 开了它，devtools 前端就能走 WebSocket 直连被调试页面，于是**我们可以自己拼 devtools URL**
+// 并带上 can_dock=true —— DevTools 自带的 Dock side / Close 按钮、停靠分界线全部回来。
+// 不开的话，只能用 Electron 的进程内桥（setDevToolsWebContents），那条路上 can_dock 恒为空，
+// 而想改 URL 就得重新导航、一导航桥就断（实测：Elements 树整棵空）。
+//
+// 两个开关缺一不可，且都必须在 ready 之前 append（同上面白名单那段的约束①）：
+//   · remote-debugging-port=0 —— **让 Chromium 自己挑随机端口**，不写死。端口号它会写进
+//     userData/DevToolsActivePort，用的时候现读（见 browserView 的 readDevToolsPort）。
+//     写死端口既容易撞、又给了本机攻击者一个固定靶子。
+//   · remote-allow-origins=devtools://devtools —— Chromium 111+ 拒绝带 Origin 头的 CDP
+//     WebSocket 升级，而 devtools 前端页面必然带 Origin，所以必须显式放行。
+//     **只放行 devtools 自己这一个 origin，绝不用 `*`**：用 `*` 等于让你正在浏览的任何网页
+//     都能连上这个端口接管浏览器、把别的标签页的登录态捞走。Origin 由浏览器强制写入，
+//     网页伪造不了，所以这道收紧是真实有效的边界。
+//
+// 残余风险（已在设置项文案里如实告知用户）：本机同用户的其它进程仍可连这个端口完全控制浏览器。
+// 这也正是它默认关、且单独做成一个开关的原因。
+try {
+  const devtoolsEnhanced = settings.readWindowCloseSetting().cobrowserDevtoolsEnhanced === true;
+  if (devtoolsEnhanced) {
+    app.commandLine.appendSwitch("remote-debugging-port", "0");
+    app.commandLine.appendSwitch("remote-allow-origins", "devtools://devtools");
+  }
+  settings.markDevtoolsEnhancedApplied(devtoolsEnhanced);
+} catch (_e) {
+  settings.markDevtoolsEnhancedApplied(false);
+}
+
 const floatBall = require("./main/floatBall");
 const quickOpenGlobal = require("./main/quickOpenGlobalShortcut");
 const { UI_LAYOUT_LOCAL_STORAGE_KEYS } = require("./main/uiLayoutCacheKeys");
