@@ -539,7 +539,7 @@ const DEVTOOLS_DEFAULT_HEIGHT = 320;
 const DEVTOOLS_MIN_WIDTH = 280;
 const DEVTOOLS_MIN_HEIGHT = 160;
 const DEVTOOLS_MAX_RATIO = 0.6; // devtools 最多占视口的六成，剩下的留给网页
-const SPLITTER_THICKNESS = 6; // 中缝拖拽条的厚度（原生 view，见 splitterView）
+const SPLITTER_THICKNESS = 4; // 中缝的厚度 = 命中区；视觉上只画中间 1px 的线（见 splitter 页面）
 
 function normalizeDock(v) {
   const s = String(v || "").trim();
@@ -690,7 +690,10 @@ function raiseSplitterView() {
 }
 
 /** 拖拽期间的加宽带：沿缝方向铺满，垂直方向各留 DRAG_BAND_PX，且不超出视口。 */
-const DRAG_BAND_PX = 180;
+// 拖拽时向两侧各放大这么多来接住鼠标。**收得很小是有原因的**：这条 view 的透明在实际合成里
+// 靠不住（用户实测：放大后是一整块灰矩形），所以放大范围必须小到"万一画出底色也不碍眼"。
+// 30px 足够兜住正常拖速——而且拖拽中缝本来就跟着光标走，光标只有在夹到上下限时才会离开它。
+const DRAG_BAND_PX = 30;
 function dragBandRect(seam, axis, full) {
   if (!seam || !full) return null;
   if (axis === "row") {
@@ -723,6 +726,15 @@ function applySplitterBounds(rect, axis, full) {
     return;
   }
   const v = ensureSplitterView();
+  // 样式类先于几何下发：反过来的话，view 已经放大、页面还停在静止态的底色上，
+  // 那几帧就是一整块灰 —— 正是用户看到的"拖起来变成灰色大矩形"。
+  const wantCls = `${axis === "row" ? "row" : "col"}${splitterView.dragging ? " dragging" : ""}`;
+  if (splitterView.ready && splitterView.axis !== wantCls) {
+    splitterView.axis = wantCls;
+    try {
+      v.webContents.executeJavaScript(`document.body.className=${JSON.stringify(wantCls)}`);
+    } catch (_e) {}
+  }
   // 拖拽期间把这条缝**适度**放大来接住鼠标（指针一快就会离开 6px，原生 view 之间没有 DOM 那种
   // pointer capture）。**只放大成沿缝的一条带，不再铺满整块视口**：铺满意味着这条 view 要在
   // 拖拽全程盖住两边的内容，一旦它的透明没能合成，用户看到的就是整块糊住——而拖拽恰恰是最需要
@@ -734,13 +746,6 @@ function applySplitterBounds(rect, axis, full) {
     v.setVisible(true);
     splitterView.visible = true;
   } catch (_e) {}
-  const cls = `${axis === "row" ? "row" : "col"}${splitterView.dragging ? " dragging" : ""}`;
-  if (splitterView.ready && splitterView.axis !== cls) {
-    splitterView.axis = cls;
-    try {
-      v.webContents.executeJavaScript(`document.body.className=${JSON.stringify(cls)}`);
-    } catch (_e) {}
-  }
   if (splitterView.orderDirty) raiseSplitterView();
 }
 

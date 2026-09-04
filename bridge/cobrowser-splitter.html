@@ -9,88 +9,62 @@
       合成在网页内容之上），所以这条缝只能自己也是一个原生 view。同理见 cornerMasks / chromeView。
 
       交互约定（与 main/browserView.js 的 splitterView 对应）：
-        · 坐标一律上报 screenX/screenY —— 拖拽期间主进程会把这条 view **临时放大成整块视口**
-          （否则指针一快就离开这 6px、事件断掉），页面内坐标系随之改变，只有屏幕坐标是稳的；
+        · 坐标一律上报 screenX/screenY —— 拖拽期间主进程会把这条 view **临时放大成沿缝 ±30px 的带**
+          （否则指针一快就离开这 4px、事件断掉），页面内坐标系随之改变，只有屏幕坐标是稳的；
         · 轴向由主进程用 executeJavaScript 写 body.className（col = 竖缝改宽，row = 横缝改高）。
     -->
     <style>
-      /* ── 这条缝**是要看得见的**（对齐 Chrome 的 dock 分隔条）────────────────────────────
-         早先的版本让它全透明、并且骑在网页与 devtools 的交界上各压 3px，指望"隐身"。实际它画出了
-         自己的底色，观感就是两块中间夹了一条空白带。现在主进程给它**独占**的 6px（page | seam |
-         dev 严丝合缝，见 devtoolsLayout），这里就把它画成一条正经分隔条：平时一条很淡的线，
-         hover 变蓝提示可拖，拖拽时保持蓝色。 */
+      /* ── 这条缝：命中区 4px，**画出来的只有中间 1px** ──────────────────────────────
+         两次实测反馈决定了这里的写法：
+           · "平时太粗" —— 之前整条 6px 都铺了底色，看着就是一条粗灰带。现在底色只铺在
+             紧贴中线的 1px 上（用 linear-gradient 精确着色），两侧留给邻居，观感就是一条细线。
+           · "拖起来变成灰色大矩形" —— 拖拽时主进程会把这条 view 放大来接住鼠标，而放大后
+             整块都被底色填满了。所以：**静止态也不给 body 铺底**，底色只由那 1px 的渐变提供；
+             拖拽态连那 1px 都不画（下面 body.dragging），于是无论放大到多少、无论这个 view 的
+             透明有没有真的合成，最坏情况也只是一块**没有任何着色的**区域。 */
       html,
       body {
         margin: 0;
         height: 100%;
         overflow: hidden;
-        background: var(--gutter);
+        background: transparent;
         -webkit-user-select: none;
         user-select: none;
       }
       :root {
-        --gutter: #f0f0f0; /* devtools 工具栏同族的中性底，浅色 */
-        --line: #d0d0d0;
+        --line: #d0d0d0; /* 静止：很淡的一条，浅色主题 */
         --accent: #1a73e8; /* Chrome 拖拽高亮蓝 */
       }
       @media (prefers-color-scheme: dark) {
         :root {
-          --gutter: #282828;
           --line: #3d3d3d;
           --accent: #8ab4f8;
         }
       }
       #handle {
         position: fixed;
-        inset: 0;
+        inset: 0; /* 命中区 = 整条 4px，比视觉线宽，好抓（Chrome 同理） */
         cursor: col-resize;
+        background: linear-gradient(to right, transparent calc(50% - 0.5px), var(--line) calc(50% - 0.5px), var(--line) calc(50% + 0.5px), transparent calc(50% + 0.5px));
       }
       body.row #handle {
         cursor: row-resize;
+        background: linear-gradient(to bottom, transparent calc(50% - 0.5px), var(--line) calc(50% - 0.5px), var(--line) calc(50% + 0.5px), transparent calc(50% + 0.5px));
       }
-      /* 分隔线本体：竖缝画一条竖线、横缝画一条横线，都居中。用伪元素而不是给 #handle 描边，
-         是为了 hover/拖拽时只加粗这条线、不改变命中区（命中区始终是整条 6px）。 */
-      #handle::before {
-        content: "";
-        position: absolute;
-        background: var(--line);
-        transition:
-          background-color 90ms ease,
-          transform 90ms ease;
+      /* hover：线变 Chrome 蓝并加粗到 2px，提示可拖。命中区不变。 */
+      body.col #handle:hover {
+        background: linear-gradient(to right, transparent calc(50% - 1px), var(--accent) calc(50% - 1px), var(--accent) calc(50% + 1px), transparent calc(50% + 1px));
       }
-      body.col #handle::before {
-        top: 0;
-        bottom: 0;
-        left: 50%;
-        width: 1px;
-        transform: translateX(-0.5px);
+      body.row #handle:hover {
+        background: linear-gradient(to bottom, transparent calc(50% - 1px), var(--accent) calc(50% - 1px), var(--accent) calc(50% + 1px), transparent calc(50% + 1px));
       }
-      body.row #handle::before {
-        left: 0;
-        right: 0;
-        top: 50%;
-        height: 1px;
-        transform: translateY(-0.5px);
-      }
-      #handle:hover::before {
-        background: var(--accent);
-      }
-      body.col #handle:hover::before {
-        transform: translateX(-0.5px) scaleX(2);
-      }
-      body.row #handle:hover::before {
-        transform: translateY(-0.5px) scaleY(2);
-      }
-      /* 拖拽中：主进程会把本 view 加宽成沿缝的一条带（±180px）来接住鼠标 —— 指针一快就会离开
-         6px，而原生 view 之间没有 DOM 那种 pointer capture。那条带**必须不画任何东西**：
-           · 底色要透明，否则会盖住两侧正在实时变化的内容，而拖拽恰恰最需要看清两边宽度；
-           · 那条线也不能画 —— 带被视口边缘裁剪时它的 50% 已经不是缝的位置了，画出来反而误导。
-         真正的边界这时由两块 view 自己的边缘呈现（它们每帧都在跟手重排），不需要我们再描一遍。 */
+      /* 拖拽中：view 被放大成沿缝 ±30px 的带来接住鼠标。这时**一个像素都不画** ——
+         放大后的中点未必还是真正的缝（贴边时带会被裁剪），画线反而误导；而且不画就意味着
+         即使这个 view 的透明没能合成，也不会出现用户报的那块灰矩形。
+         真正的边界这时由两侧 view 自己的边缘呈现（每帧跟手重排）。 */
+      body.dragging #handle,
       body.dragging {
-        background: transparent;
-      }
-      body.dragging #handle::before {
-        display: none;
+        background: transparent !important;
       }
     </style>
   </head>
@@ -125,7 +99,7 @@
         };
         window.addEventListener("mouseup", stop);
         // 指针以任何方式离开这个 view（切窗口、系统抢焦点）都要收尾，否则主进程会一直
-        // 停在"铺满整块视口"的拖拽态上，网页就点不动了。
+        // 停在放大的拖拽态上，那条带会一直挡着两侧的点击。
         window.addEventListener("blur", stop);
       })();
     </script>
