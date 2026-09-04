@@ -14,14 +14,31 @@
         · 轴向由主进程用 executeJavaScript 写 body.className（col = 竖缝改宽，row = 横缝改高）。
     -->
     <style>
+      /* ── 这条缝**是要看得见的**（对齐 Chrome 的 dock 分隔条）────────────────────────────
+         早先的版本让它全透明、并且骑在网页与 devtools 的交界上各压 3px，指望"隐身"。实际它画出了
+         自己的底色，观感就是两块中间夹了一条空白带。现在主进程给它**独占**的 6px（page | seam |
+         dev 严丝合缝，见 devtoolsLayout），这里就把它画成一条正经分隔条：平时一条很淡的线，
+         hover 变蓝提示可拖，拖拽时保持蓝色。 */
       html,
       body {
         margin: 0;
         height: 100%;
         overflow: hidden;
-        background: transparent;
+        background: var(--gutter);
         -webkit-user-select: none;
         user-select: none;
+      }
+      :root {
+        --gutter: #f0f0f0; /* devtools 工具栏同族的中性底，浅色 */
+        --line: #d0d0d0;
+        --accent: #1a73e8; /* Chrome 拖拽高亮蓝 */
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --gutter: #282828;
+          --line: #3d3d3d;
+          --accent: #8ab4f8;
+        }
       }
       #handle {
         position: fixed;
@@ -31,8 +48,50 @@
       body.row #handle {
         cursor: row-resize;
       }
-      /* 拖起来之后主进程会把本 view 铺满整个视口；那一刻整块都不该再显示成"缝"的光标之外的东西，
-         保持全透明即可（只吃鼠标，不画任何像素）。 */
+      /* 分隔线本体：竖缝画一条竖线、横缝画一条横线，都居中。用伪元素而不是给 #handle 描边，
+         是为了 hover/拖拽时只加粗这条线、不改变命中区（命中区始终是整条 6px）。 */
+      #handle::before {
+        content: "";
+        position: absolute;
+        background: var(--line);
+        transition:
+          background-color 90ms ease,
+          transform 90ms ease;
+      }
+      body.col #handle::before {
+        top: 0;
+        bottom: 0;
+        left: 50%;
+        width: 1px;
+        transform: translateX(-0.5px);
+      }
+      body.row #handle::before {
+        left: 0;
+        right: 0;
+        top: 50%;
+        height: 1px;
+        transform: translateY(-0.5px);
+      }
+      #handle:hover::before {
+        background: var(--accent);
+      }
+      body.col #handle:hover::before {
+        transform: translateX(-0.5px) scaleX(2);
+      }
+      body.row #handle:hover::before {
+        transform: translateY(-0.5px) scaleY(2);
+      }
+      /* 拖拽中：主进程会把本 view 加宽成沿缝的一条带（±180px）来接住鼠标 —— 指针一快就会离开
+         6px，而原生 view 之间没有 DOM 那种 pointer capture。那条带**必须不画任何东西**：
+           · 底色要透明，否则会盖住两侧正在实时变化的内容，而拖拽恰恰最需要看清两边宽度；
+           · 那条线也不能画 —— 带被视口边缘裁剪时它的 50% 已经不是缝的位置了，画出来反而误导。
+         真正的边界这时由两块 view 自己的边缘呈现（它们每帧都在跟手重排），不需要我们再描一遍。 */
+      body.dragging {
+        background: transparent;
+      }
+      body.dragging #handle::before {
+        display: none;
+      }
     </style>
   </head>
   <body class="col">

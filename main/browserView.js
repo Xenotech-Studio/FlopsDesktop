@@ -576,14 +576,18 @@ function devtoolsLayout(anchor, win) {
   if (!win || !win._devtoolsView || !hasArea(anchor)) return none;
   const dock = normalizeDock(win._devtoolsDock);
   if (dock === "undock") return none; // 独立窗口：网页占满，几何由那个窗口自己管
-  const half = Math.round(SPLITTER_THICKNESS / 2);
+  // **中缝占实地，不骑在交界上。** 早先的写法是把这条 6px 摆在网页与 devtools 的边界上、各压
+  // 3px，指望它"透明地隐身"—— 结果它画出了自己的底色，看起来就是两块中间夹了一条空白带
+  // （用户报的正是这个）。现在三块严丝合缝地排开：page | seam | dev，总和恰好等于锚点矩形，
+  // 那条缝于是成为**有意画出来的分隔条**（Chrome 的 dock 分隔条也是这么一条）。
   if (dock === "bottom") {
     const h = clampSpan(win._devtoolsHeight, anchor.height, DEVTOOLS_MIN_HEIGHT, DEVTOOLS_DEFAULT_HEIGHT);
     if (!h) return { ...none, axis: "row" };
+    const pageH = Math.max(0, anchor.height - h - SPLITTER_THICKNESS);
     return {
-      page: { ...anchor, height: anchor.height - h },
-      dev: { x: anchor.x, y: anchor.y + anchor.height - h, width: anchor.width, height: h },
-      seam: { x: anchor.x, y: anchor.y + anchor.height - h - half, width: anchor.width, height: SPLITTER_THICKNESS },
+      page: { ...anchor, height: pageH },
+      dev: { x: anchor.x, y: anchor.y + pageH + SPLITTER_THICKNESS, width: anchor.width, height: h },
+      seam: { x: anchor.x, y: anchor.y + pageH, width: anchor.width, height: SPLITTER_THICKNESS },
       axis: "row",
     };
   }
@@ -591,16 +595,17 @@ function devtoolsLayout(anchor, win) {
   if (!w) return none;
   if (dock === "left") {
     return {
-      page: { ...anchor, x: anchor.x + w, width: anchor.width - w },
+      page: { ...anchor, x: anchor.x + w + SPLITTER_THICKNESS, width: Math.max(0, anchor.width - w - SPLITTER_THICKNESS) },
       dev: { x: anchor.x, y: anchor.y, width: w, height: anchor.height },
-      seam: { x: anchor.x + w - half, y: anchor.y, width: SPLITTER_THICKNESS, height: anchor.height },
+      seam: { x: anchor.x + w, y: anchor.y, width: SPLITTER_THICKNESS, height: anchor.height },
       axis: "col",
     };
   }
+  const pageW = Math.max(0, anchor.width - w - SPLITTER_THICKNESS);
   return {
-    page: { ...anchor, width: anchor.width - w },
-    dev: { x: anchor.x + anchor.width - w, y: anchor.y, width: w, height: anchor.height },
-    seam: { x: anchor.x + anchor.width - w - half, y: anchor.y, width: SPLITTER_THICKNESS, height: anchor.height },
+    page: { ...anchor, width: pageW },
+    dev: { x: anchor.x + pageW + SPLITTER_THICKNESS, y: anchor.y, width: w, height: anchor.height },
+    seam: { x: anchor.x + pageW, y: anchor.y, width: SPLITTER_THICKNESS, height: anchor.height },
     axis: "col",
   };
 }
@@ -684,7 +689,21 @@ function raiseSplitterView() {
   } catch (_e) {}
 }
 
-/** rect=null 表示这一轮不需要中缝（没分栏 / 下屏）。拖拽中则强制铺满 full。 */
+/** 拖拽期间的加宽带：沿缝方向铺满，垂直方向各留 DRAG_BAND_PX，且不超出视口。 */
+const DRAG_BAND_PX = 180;
+function dragBandRect(seam, axis, full) {
+  if (!seam || !full) return null;
+  if (axis === "row") {
+    const y = Math.max(full.y, seam.y - DRAG_BAND_PX);
+    const bottom = Math.min(full.y + full.height, seam.y + seam.height + DRAG_BAND_PX);
+    return { x: seam.x, y, width: seam.width, height: Math.max(seam.height, bottom - y) };
+  }
+  const x = Math.max(full.x, seam.x - DRAG_BAND_PX);
+  const right = Math.min(full.x + full.width, seam.x + seam.width + DRAG_BAND_PX);
+  return { x, y: seam.y, width: Math.max(seam.width, right - x), height: seam.height };
+}
+
+/** rect=null 表示这一轮不需要中缝（没分栏 / 下屏）。拖拽中会加宽成沿缝的一条带。 */
 function applySplitterBounds(rect, axis, full) {
   // 拖拽进行中绝不撤掉这条 view：拖到极限时 devtoolsLayout 可能算出"这一轮不分栏"（seam 为 null），
   // 一撤 view 就再也收不到 mouseup —— 主进程会永远停在铺满整块的拖拽态上，网页从此点不动。
@@ -704,16 +723,22 @@ function applySplitterBounds(rect, axis, full) {
     return;
   }
   const v = ensureSplitterView();
-  const target = splitterView.dragging && full ? full : rect;
+  // 拖拽期间把这条缝**适度**放大来接住鼠标（指针一快就会离开 6px，原生 view 之间没有 DOM 那种
+  // pointer capture）。**只放大成沿缝的一条带，不再铺满整块视口**：铺满意味着这条 view 要在
+  // 拖拽全程盖住两边的内容，一旦它的透明没能合成，用户看到的就是整块糊住——而拖拽恰恰是最需要
+  // 看清两边宽度的时候。带宽 ±DRAG_BAND 足够跟上正常拖速，视觉影响也只在缝附近。
+  const band = splitterView.dragging && full ? dragBandRect(rect, axis, full) : null;
+  const target = band || rect;
   try {
     v.setBounds(roundRect(target));
     v.setVisible(true);
     splitterView.visible = true;
   } catch (_e) {}
-  if (splitterView.ready && splitterView.axis !== axis) {
-    splitterView.axis = axis;
+  const cls = `${axis === "row" ? "row" : "col"}${splitterView.dragging ? " dragging" : ""}`;
+  if (splitterView.ready && splitterView.axis !== cls) {
+    splitterView.axis = cls;
     try {
-      v.webContents.executeJavaScript(`document.body.className=${JSON.stringify(axis === "row" ? "row" : "col")}`);
+      v.webContents.executeJavaScript(`document.body.className=${JSON.stringify(cls)}`);
     } catch (_e) {}
   }
   if (splitterView.orderDirty) raiseSplitterView();
