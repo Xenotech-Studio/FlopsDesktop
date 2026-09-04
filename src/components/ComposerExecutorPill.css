@@ -98,7 +98,47 @@
   background: #d1d5db;
 }
 
-/* 多设备 tab 行 */
+/* 顶部执行端下拉（选择要查看哪台在线执行端的后台任务） */
+.executor-pill-select-row {
+  margin: -2px 0 8px;
+}
+
+.executor-pill-select {
+  width: 100%;
+  padding: 4px 8px;
+  border: 1px solid var(--color-border, #d1d5db);
+  border-radius: 6px;
+  background: var(--color-bg, #fff);
+  color: var(--color-text-strong, #111827);
+  font-size: 12px;
+  font-family: inherit;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.executor-pill-select:hover {
+  border-color: var(--color-text-muted, #9ca3af);
+}
+
+.executor-pill-select:focus-visible {
+  outline: none;
+  border-color: var(--color-text-muted, #9ca3af);
+}
+
+/* 「全部」模式下卡片上的执行端标注 */
+.executor-pill-task-dev {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--color-bg-muted, #f3f4f6);
+  color: var(--color-text-muted, #6b7280);
+  font-size: 10px;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 多设备 tab 行（已由顶部下拉取代，样式保留以防复用） */
 .executor-pill-tabs {
   display: flex;
   flex-wrap: wrap;
