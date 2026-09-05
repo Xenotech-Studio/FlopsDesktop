@@ -294,10 +294,9 @@ html[data-theme="dark"] .conversation-tab.is-collapsed.is-tasks-running .convers
   background: #93c5fd;
 }
 
-/* 快捷键角标暗色：浅底深字（亮色是深底白字）。全 tab 一套配色，不随选中态变——
-   胶囊与 tab 底之间隔着一圈顶栏色描边，本就不靠底色对比来立轮廓。 */
+/* 快捷键角标暗色：底色沿用亮色那份中灰（#8a8a8a，两套共用），只把字反成深色。
+   全 tab 一套配色，不随选中态变。 */
 html[data-theme="dark"] .conversation-tab-cmd-badge {
-  background: #e6e6e6;
   color: #1a1a1a;
 }
 
