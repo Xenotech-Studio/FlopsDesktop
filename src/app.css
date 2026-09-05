@@ -2298,6 +2298,15 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   min-width: 0;
   overflow-x: auto;
   overflow-y: hidden;
+  /* 快捷键角标向下探出 tab 2px、外面还有 2px 贴纸描边，而这里的 overflow-y:hidden
+     （overflow-x:auto 的强制搭配，写 visible 也会被算成 auto）会把它切掉。用 padding 把
+     裁剪边界往下推、再用等量负 margin 把外框尺寸还原：tab 行的位置与容器占位一点没变，
+     只是多出 4px 可见余量。4 = 探出 2 + 描边 2，实测 3px 时描边最后 1 行会被切。
+     只给下边（上面没有探出物）：这块 padding 仍属本容器，会接管顶栏下方 4px 内的滚轮
+     （wheel 监听把竖向滚轮转成 tab 横向滚动），单侧能把这层影响减半；且该监听在 tab 行
+     没有横向溢出时直接放行，多数情况下无感。 */
+  padding-bottom: 4px;
+  margin-bottom: -4px;
   scrollbar-width: none;
   /* auto（不用 smooth）：原生 wheel 监听里 scrollLeft += delta 时，smooth 会把每次写入
      动画化 → 鼠标滚轮出现"延迟感"。保持 auto 让写入即时生效，手感跟原生滚动一致。 */
@@ -2503,6 +2512,10 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   box-sizing: border-box;
   border: none;
   background: #f3f4f6;
+  /* 自身底色同时登记成变量：快捷键角标那圈"贴纸"描边要与所在 tab 的底色一致，
+     而底色随 hover/选中/主题变四种值。用变量让描边自动跟随，省掉四条重复规则，
+     也不会在 hover（关闭渐变把右侧重涂成 hover 色）时露出色差。 */
+  --conv-tab-bg: #f3f4f6;
   color: #525252;
   border-radius: 8px;
   font-size: 13px;
@@ -2520,11 +2533,13 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
 }
 .conversation-tab:hover {
   background: #e5e5e5;
+  --conv-tab-bg: #e5e5e5;
   color: #111111;
 }
 /* 与底部选中态、用户消息气泡一致（浅主题下气泡为 #000） */
 .conversation-tab.is-active {
   background: #000000;
+  --conv-tab-bg: #000000;
   color: #e8e8e8;
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12), 0 1px 2px rgba(0, 0, 0, 0.08);
 }
@@ -2730,17 +2745,22 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
 }
 
 /* 按住 Cmd/Ctrl 时出现的快捷键角标（第 N 个未折叠 tab = Cmd+N）：右下角的小胶囊。
-   纯色底、无渐变无阴影无过渡，与状态点同一套扁平风格。z-index 高于关闭渐变(0)与 ×(2)，
-   hover 时不被那层不透明渐变盖掉。胶囊自身圆角 999px，实测仍落在 tab 8px 圆角轮廓内侧。 */
+   纯悬挂——绝对定位并向右下各探出 2px，不占位、不推动任何东西：出现与消失是瞬时的，
+   为它挪版面（挤标题、移状态图标）比偶尔压住一点标题尾巴更扰人。压住的部分靠"贴纸"
+   描边与底下内容划清界限：box-shadow 只有 2px 扩散、零模糊零位移，是实心圈不是投影，
+   颜色取所在 tab 的底色变量，故在常规/hover/选中/暗色四种底色下都与 tab 齐色，
+   探出 tab 的那一圈则落在顶栏底色上，读起来就是一张贴在 tab 角上的小贴纸。
+   z-index 高于关闭渐变(0)与 ×(2)，hover 时不被那层不透明渐变盖掉。 */
 .conversation-tab-cmd-badge {
   position: absolute;
-  right: 2px;
-  bottom: 1px;
+  right: -2px;
+  bottom: -2px;
   z-index: 3;
   padding: 1px 3.5px;
   border-radius: 999px;
   background: #404040;
   color: #ffffff;
+  box-shadow: 0 0 0 2px var(--conv-tab-bg, #f3f4f6);
   font-size: 9px;
   line-height: 1;
   font-weight: 600;
@@ -2751,25 +2771,6 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
 .conversation-tab.is-active .conversation-tab-cmd-badge {
   background: #e8e8e8;
   color: #171717;
-}
-/* 加了底片后胶囊宽 13.1px、左缘距 tab 右缘 15.1px，而标题内容区默认只让到 12px——差这
-   3px 会被不透明胶囊压住。按状态槽同款手法让标题提前收省略号，只在按住 Cmd 期间生效。
-   已有状态图标时以状态槽那份 13px 为准（更大，且它要避的是图标不是胶囊）：显式写出组合
-   选择器而不是靠源码顺序压过——同特异性靠顺序取胜在本仓被后续改动静默改坏过。 */
-.conversation-tab.has-cmd-badge .conversation-tab-label {
-  padding-right: 6px;
-}
-.conversation-tab.has-cmd-badge.is-streaming .conversation-tab-label,
-.conversation-tab.has-cmd-badge.is-tasks-running .conversation-tab-label,
-.conversation-tab.has-cmd-badge.is-unread .conversation-tab-label {
-  padding-right: 13px;
-}
-/* 状态图标（转圈/时钟/对勾）是右缘距 tab 8px、垂直居中，与胶囊的角落必然相交。按住 Cmd
-   期间把它整体上移让开角标：瞬时切换、无动画，且只影响"有状态 + 正按着 Cmd"的那几个 tab。
-   不选"胶囊盖在图标上"是因为盖住的正是转圈的一段弧，看起来像画坏了。 */
-.conversation-tab.has-cmd-badge .conversation-tab-status {
-  align-items: flex-start;
-  padding-top: 3px;
 }
 
 /* 聊天区 header tab 右键菜单 */
