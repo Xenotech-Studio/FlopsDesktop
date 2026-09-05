@@ -2740,9 +2740,9 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
 /* 按住 Cmd/Ctrl 时出现的快捷键角标（第 N 个未折叠 tab = Cmd+N）：右下角的小胶囊。
    纯悬挂——绝对定位并向右下各探出 2px，不占位、不推动任何东西：出现与消失是瞬时的，
    为它挪版面（挤标题、移状态图标）比偶尔压住一点标题尾巴更扰人。纯色一块，无描边无
-   投影无渐变无过渡；配色全 tab 一套，不随选中态反相。底色取中灰：深到接近黑会在
-   tab 上显得过重（这颗东西只是提示按哪个数字，不该抢标题的视觉重量），亮暗两套共用
-   同一个中灰底，只有字色相反。z-index 高于关闭渐变(0)与 ×(2)，hover 时不被盖掉。 */
+   投影无渐变无过渡。底色取中灰：深到接近黑会在 tab 上显得过重（这颗东西只是提示按哪个
+   数字，不该抢标题的视觉重量），亮暗两套共用同一个中灰底，只有字色相反。
+   z-index 高于关闭渐变(0)与 ×(2)，hover 时不被盖掉。 */
 .conversation-tab-cmd-badge {
   position: absolute;
   right: -2px;
@@ -2757,6 +2757,14 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   pointer-events: none;
+}
+/* 选中 tab：胶囊融进 tab —— 底色与字色都直接继承 tab 自己的那一份，数字靠 tab 的反白
+   字色读出来。用 inherit 而不是复制一遍色值：亮色（#000/#e8e8e8）与暗色
+   （--chat-user-bubble-bg/-fg）两套自动跟随，日后改选中态配色不会漏改这里。
+   特异性 (0,3,0) 压得过基础中灰(0,1,0)与暗色字色那条 (0,2,1)，两个主题都生效。 */
+.conversation-tab.is-active .conversation-tab-cmd-badge {
+  background-color: inherit;
+  color: inherit;
 }
 
 /* 聊天区 header tab 右键菜单 */
