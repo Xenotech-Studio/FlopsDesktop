@@ -212,25 +212,25 @@ html[data-theme="dark"] .chat-empty-stage::after {
    比页面底色亮一档 → 整行出现可见色带。tab chip 自身另有 dt-muted 配色，不受影响。 */
 html[data-theme="dark"] .conversation-bar {
   background: var(--dt-bg);
+  /* 角标贴纸描边=顶栏底色，与 background 同源同处（见 app.css --conv-bar-bg 说明）。
+     暗色顶栏另取 --dt-bg 而非亮色那条的 --color-bg（暗色下后者是抬升面 dt-raised，
+     比页面底色亮一档），描边自然要跟着走这一份。 */
+  --conv-bar-bg: var(--dt-bg);
 }
 
 html[data-theme="dark"] button.conversation-tab {
   background: var(--dt-muted);
-  /* 快捷键角标的贴纸描边跟随底色，暗色三态各自登记（见 app.css --conv-tab-bg 说明） */
-  --conv-tab-bg: var(--dt-muted);
   color: var(--color-text-muted);
 }
 
 html[data-theme="dark"] button.conversation-tab:hover {
   background: var(--dt-hover);
-  --conv-tab-bg: var(--dt-hover);
   color: var(--color-text-body);
 }
 
 /* 选中：与用户消息气泡同一底/字色，和未选 dt-muted 区分更明显 */
 html[data-theme="dark"] button.conversation-tab.is-active {
   background: var(--chat-user-bubble-bg);
-  --conv-tab-bg: var(--chat-user-bubble-bg);
   color: var(--chat-user-bubble-fg);
   box-shadow: inset 0 0 0 1px var(--dt-border);
 }

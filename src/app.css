@@ -2282,6 +2282,10 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   position: relative;
   z-index: 2;
   background: var(--color-bg, #ffffff);
+  /* 快捷键角标那圈"贴纸"描边取的就是这条顶栏的底色——贴纸贴在墙上，圈与墙同色、与贴纸
+     本身拉开。登记成变量由内部的角标继承：与 background 写在一处，两者不会各改各的。
+     （早先取 tab 自己的底色，选中 tab 是纯黑 → 黑圈糊在黑底上等于没有圈。） */
+  --conv-bar-bg: var(--color-bg, #ffffff);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2512,10 +2516,6 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   box-sizing: border-box;
   border: none;
   background: #f3f4f6;
-  /* 自身底色同时登记成变量：快捷键角标那圈"贴纸"描边要与所在 tab 的底色一致，
-     而底色随 hover/选中/主题变四种值。用变量让描边自动跟随，省掉四条重复规则，
-     也不会在 hover（关闭渐变把右侧重涂成 hover 色）时露出色差。 */
-  --conv-tab-bg: #f3f4f6;
   color: #525252;
   border-radius: 8px;
   font-size: 13px;
@@ -2533,13 +2533,11 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
 }
 .conversation-tab:hover {
   background: #e5e5e5;
-  --conv-tab-bg: #e5e5e5;
   color: #111111;
 }
 /* 与底部选中态、用户消息气泡一致（浅主题下气泡为 #000） */
 .conversation-tab.is-active {
   background: #000000;
-  --conv-tab-bg: #000000;
   color: #e8e8e8;
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12), 0 1px 2px rgba(0, 0, 0, 0.08);
 }
@@ -2748,9 +2746,9 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
    纯悬挂——绝对定位并向右下各探出 2px，不占位、不推动任何东西：出现与消失是瞬时的，
    为它挪版面（挤标题、移状态图标）比偶尔压住一点标题尾巴更扰人。压住的部分靠"贴纸"
    描边与底下内容划清界限：box-shadow 只有 2px 扩散、零模糊零位移，是实心圈不是投影，
-   颜色取所在 tab 的底色变量，故在常规/hover/选中/暗色四种底色下都与 tab 齐色，
-   探出 tab 的那一圈则落在顶栏底色上，读起来就是一张贴在 tab 角上的小贴纸。
-   z-index 高于关闭渐变(0)与 ×(2)，hover 时不被那层不透明渐变盖掉。 */
+   颜色取顶栏底色 --conv-bar-bg（贴纸贴在墙上：圈与墙同色、与贴纸本身拉开），于是探出
+   tab 的那半圈与顶栏融为一体、压在 tab 上的那半圈是一道与 tab 底色不同的清晰边界——
+   包括选中 tab 的纯黑底上那圈白。z-index 高于关闭渐变(0)与 ×(2)，hover 时不被盖掉。 */
 .conversation-tab-cmd-badge {
   position: absolute;
   right: -2px;
@@ -2760,7 +2758,7 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   border-radius: 999px;
   background: #404040;
   color: #ffffff;
-  box-shadow: 0 0 0 2px var(--conv-tab-bg, #f3f4f6);
+  box-shadow: 0 0 0 2px var(--conv-bar-bg, #ffffff);
   font-size: 9px;
   line-height: 1;
   font-weight: 600;
