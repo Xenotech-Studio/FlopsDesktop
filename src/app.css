@@ -2282,10 +2282,6 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   position: relative;
   z-index: 2;
   background: var(--color-bg, #ffffff);
-  /* 快捷键角标那圈"贴纸"描边取的就是这条顶栏的底色——贴纸贴在墙上，圈与墙同色、与贴纸
-     本身拉开。登记成变量由内部的角标继承：与 background 写在一处，两者不会各改各的。
-     （早先取 tab 自己的底色，选中 tab 是纯黑 → 黑圈糊在黑底上等于没有圈。） */
-  --conv-bar-bg: var(--color-bg, #ffffff);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2302,15 +2298,14 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   min-width: 0;
   overflow-x: auto;
   overflow-y: hidden;
-  /* 快捷键角标向下探出 tab 2px、外面还有 2px 贴纸描边，而这里的 overflow-y:hidden
-     （overflow-x:auto 的强制搭配，写 visible 也会被算成 auto）会把它切掉。用 padding 把
-     裁剪边界往下推、再用等量负 margin 把外框尺寸还原：tab 行的位置与容器占位一点没变，
-     只是多出 4px 可见余量。4 = 探出 2 + 描边 2，实测 3px 时描边最后 1 行会被切。
-     只给下边（上面没有探出物）：这块 padding 仍属本容器，会接管顶栏下方 4px 内的滚轮
-     （wheel 监听把竖向滚轮转成 tab 横向滚动），单侧能把这层影响减半；且该监听在 tab 行
-     没有横向溢出时直接放行，多数情况下无感。 */
-  padding-bottom: 4px;
-  margin-bottom: -4px;
+  /* 快捷键角标向下探出 tab 2px，而这里的 overflow-y:hidden（overflow-x:auto 的强制搭配，
+     写 visible 也会被算成 auto）会把它切掉。用 padding 把裁剪边界往下推、再用等量负
+     margin 把外框尺寸还原：tab 行的位置与容器占位一点没变，只是多出 2px 可见余量。
+     只给下边（上面没有探出物）：这块 padding 仍属本容器，会接管顶栏下方这 2px 内的滚轮
+     （wheel 监听把竖向滚轮转成 tab 横向滚动），少一分是一分；且该监听在 tab 行没有横向
+     溢出时直接放行，多数情况下无感。 */
+  padding-bottom: 2px;
+  margin-bottom: -2px;
   scrollbar-width: none;
   /* auto（不用 smooth）：原生 wheel 监听里 scrollLeft += delta 时，smooth 会把每次写入
      动画化 → 鼠标滚轮出现"延迟感"。保持 auto 让写入即时生效，手感跟原生滚动一致。 */
@@ -2744,13 +2739,9 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
 
 /* 按住 Cmd/Ctrl 时出现的快捷键角标（第 N 个未折叠 tab = Cmd+N）：右下角的小胶囊。
    纯悬挂——绝对定位并向右下各探出 2px，不占位、不推动任何东西：出现与消失是瞬时的，
-   为它挪版面（挤标题、移状态图标）比偶尔压住一点标题尾巴更扰人。压住的部分靠"贴纸"
-   描边与底下内容划清界限：box-shadow 只有 2px 扩散、零模糊零位移，是实心圈不是投影，
-   颜色取顶栏底色 --conv-bar-bg（贴纸贴在墙上：圈与墙同色、与贴纸本身拉开），于是探出
-   tab 的那半圈与顶栏融为一体、压在 tab 上的那半圈是一道与 tab 底色不同的清晰边界——
-   包括选中 tab 的纯黑底上那圈白。z-index 高于关闭渐变(0)与 ×(2)，hover 时不被盖掉。
-   配色全 tab 一套（亮色深底白字、暗色浅底深字），不随选中态反相：胶囊与 tab 底之间
-   永远隔着那圈描边，轮廓由描边立起来，不靠与 tab 底色的明暗差。 */
+   为它挪版面（挤标题、移状态图标）比偶尔压住一点标题尾巴更扰人。纯色一块，无描边无
+   投影无渐变无过渡；配色全 tab 一套（亮色深底白字、暗色浅底深字），不随选中态反相。
+   z-index 高于关闭渐变(0)与 ×(2)，hover 时不被那层不透明渐变盖掉。 */
 .conversation-tab-cmd-badge {
   position: absolute;
   right: -2px;
@@ -2760,7 +2751,6 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   border-radius: 999px;
   background: #404040;
   color: #ffffff;
-  box-shadow: 0 0 0 2px var(--conv-bar-bg, #ffffff);
   font-size: 9px;
   line-height: 1;
   font-weight: 600;
