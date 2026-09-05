@@ -1097,6 +1097,59 @@ const DEVTOOLS_DOCK_BRIDGE_JS = `(() => {
     // 工具栏那颗关闭键。**不透传原方法**：它关不掉我们这个 view，真正的关闭由主进程负责。
     if (typeof host.closeWindow === "function") host.closeWindow = () => { emit("close", "1"); };
   }
+  // ── Dock side 那四颗图标的高亮：改 DOM，不碰前端状态机（原因见外面那段长注释）──────
+  // 菜单是**每次打开现搭**的，且这四颗是 <devtools-button>，写它的 toggled 属性就会重渲染
+  // （实测：内部 <button> 的 class 立刻多/少一个 "toggled"）。所以只要在菜单挂上 body 的那一刻
+  // 把 toggled 改到真实那一项即可 —— 布局状态机全程不知情，自然也不会去排预留区。
+  const dockButtons = (from) => {
+    const out = []; const seen = new Set();
+    const visit = (root, d) => {
+      if (!root || d > 8 || out.length >= 4 || seen.has(root)) return;
+      seen.add(root);
+      // **起点自己也要查**：菜单挂上 body 的那个节点，内容就在它**自己的** shadow root 里
+      // （实测链路：devtools-button ← … ← div.soft-context-menu ← div.widget ← #shadow(div.vbox)
+      // ← 那个 body 子节点）。只查后代的话，从它出发一个也找不到 —— 这坑踩过一次。
+      const rj = root.getAttribute ? root.getAttribute("jslog") : null;
+      if (rj && rj.indexOf("current-dock-state-") >= 0) out.push(root);
+      if (root.shadowRoot) visit(root.shadowRoot, d + 1);
+      let els = []; try { els = root.querySelectorAll("*"); } catch (e) { return; }
+      for (const el of els) {
+        const j = el.getAttribute ? el.getAttribute("jslog") : null;
+        if (j && j.indexOf("current-dock-state-") >= 0) out.push(el);
+        if (out.length >= 4) return;
+        if (el.shadowRoot) visit(el.shadowRoot, d + 1);
+      }
+    };
+    visit(from || document, 0);
+    return out;
+  };
+  const paintDock = (from) => {
+    const want = String(window.__flopsRealDock || "");
+    if (!want) return 0;
+    let n = 0;
+    for (const b of dockButtons(from)) {
+      const j = b.getAttribute("jslog") || "";
+      const i = j.indexOf("current-dock-state-");
+      const side = j.slice(i + "current-dock-state-".length).split(/[^a-z]/)[0];
+      try { b.toggled = side === want; n++; } catch (e) {}
+    }
+    return n;
+  };
+  window.__flopsPaintDock = paintDock;
+  try {
+    // **只看 body 的直接子节点，且只在新挂上来的那棵子树里找**：菜单是一层 glass pane 挂到
+    // body 上的，这样 devtools 自己那些高频 DOM 变动（Elements/Console）一概不惊动，
+    // 而挂上来的若是 tooltip 之类，遍历范围也就那么点大。
+    new MutationObserver((records) => {
+      for (const rec of records) {
+        for (const node of rec.addedNodes || []) {
+          if (!node || node.nodeType !== 1) continue;
+          paintDock(node);
+          setTimeout(() => paintDock(node), 60); // 内容是异步填的，补一拍
+        }
+      }
+    }).observe(document.body, { childList: true });
+  } catch (e) {}
   return "ok";
 })()`;
 
@@ -1108,6 +1161,8 @@ function wireDevToolsDockBridge(win, view) {
   try {
     void wc.executeJavaScript(DEVTOOLS_DOCK_BRIDGE_JS);
   } catch (_e) {}
+  // 新文档上补一次「真实形态」，否则那四颗图标的高亮要等到下一次换边才对得上。
+  syncDevToolsDockState(win);
   // 一次性修复：历史版本把停靠态写进了持久化，前端会照着它进停靠布局、给网页留白。
   // 改回 undocked 并重载一次 —— ws 连接写在 URL 里，重载后前端自己重连（实测安全）。
   if (!view._flopsDockRepaired) {
@@ -1168,20 +1223,39 @@ function onDevToolsDockIntent(win, kind, value) {
   }
 }
 
-/** 我们自己（⋮ 菜单 / F12）改了形态时，把 devtools 前端的记忆也对齐，免得它自己的 Dock side
- *  菜单一直高亮着旧的那一项。best-effort。 */
+/** 我们自己（⋮ 菜单 / F12）改了形态时，把 devtools 前端对齐：**落盘值恒为 undocked**（布局），
+ *  **高亮走真实形态**（显示）。两者为什么必须分开走，见下面这段实测记录。
+ *
+ *  ── 为什么高亮不能靠写 currentDockState 来做（实测，Electron 40 / Chromium 144）──────
+ *  · 高亮的数据源是 **DockController 的内存态**（dockSide()），不是 localStorage：
+ *    启动后把 currentDockState 直写成 "right"，菜单重开高亮**纹丝不动**，仍是 Undock。
+ *  · localStorage 只在**启动时**被读一次用来初始化 DockController，之后没有任何监听
+ *    （直写既不改高亮、也不改布局 —— 布局那半边同样实测无变化，root 里没冒出预留区）。
+ *  · 那能不能直接改 DockController？ 够得着实例（devtools 前端是 ESM，但
+ *    `await import("./ui/legacy/legacy.js")` 能拿到 DockController），可是 dockSide 是**真私有
+ *    字段** `#dockSide`：实例上的自有属性只有 listeners / closeButton / currentDockStateSetting /
+ *    lastDockStateSetting，改不到。
+ *  · 走公开方法 setDockSide("right") 呢？ 高亮确实对了，但**布局当场跟着塌**：body class
+ *    从 "undocked" 变成 "right"，root 里的 split widget 在 390 宽的视口里变成 401 —— 前端开始
+ *    按"我被停靠了、要给被调试页面留位置"排版，正是用户当初报的那块空白。高亮与布局在
+ *    DockController 里是**同一个状态**，从状态机这一侧没有分开的余地。
+ *
+ *  所以走 DOM：菜单每次打开都是现搭的，四颗按钮是 <devtools-button>，写它的 toggled 属性就重渲染
+ *  （实测内部 <button> 的 class 立刻多一个 "toggled"）。我们在菜单挂到 body 的那一刻改高亮，
+ *  状态机全程不知情。读不到那四颗（将来 jslog 变了）就什么都不做，退回旧行为。 */
 function syncDevToolsDockState(win) {
   const wc = win && win._devtoolsView && win._devtoolsView.webContents;
   if (!wc || wc.isDestroyed()) return;
-  // **永远写 undocked**，不写我们当前的形态。理由见桥里那段：前端一旦在加载时读到停靠态，
-  // 就会在自己的 root 里给"被调试页面"留出一块空白（实测 380 宽视口里面板只占右侧 250）。
-  // 代价是 devtools 自己那个 Dock side 菜单里的高亮永远停在"Undocked"——纯显示问题，
-  // 四个选项照样能点、点了由我们真正去停靠。铺满 > 菜单里那个圆点。
+  const real = normalizeDock(win._devtoolsDock);
   try {
     void wc.executeJavaScript(
+      // 落盘恒 undocked：前端若在**加载时**读到停靠态，就会在自己的 root 里给"被调试页面"留白
+      // （实测 380 宽视口里面板只占右侧 250）。真正的停靠由我们的原生 view 做。
       `try { window.__flopsDockQuiet = true; localStorage.setItem("currentDockState", ${JSON.stringify(
         JSON.stringify("undocked"),
-      )}); } finally { window.__flopsDockQuiet = false; }`,
+      )}); } finally { window.__flopsDockQuiet = false; }
+       window.__flopsRealDock = ${JSON.stringify(real)};
+       if (window.__flopsPaintDock) window.__flopsPaintDock();`,
     );
   } catch (_e) {}
 }
