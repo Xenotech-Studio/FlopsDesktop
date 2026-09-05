@@ -579,16 +579,23 @@ function devtoolsLayout(anchor, win) {
   if (!win || !win._devtoolsView || !hasArea(anchor)) return none;
   const dock = normalizeDock(win._devtoolsDock);
   if (dock === "undock") return none; // 独立窗口：网页占满，几何由那个窗口自己管
-  // **中缝占实地，不骑在交界上。** 早先的写法是把这条窄条摆在网页与 devtools 的边界上、各压
-  // 3px，指望它"透明地隐身"—— 结果它画出了自己的底色，看起来就是两块中间夹了一条空白带
-  // （用户报的正是这个）。现在三块严丝合缝地排开：page | seam | dev，总和恰好等于锚点矩形，
-  // 那条缝于是成为**有意画出来的分隔条**（Chrome 的 dock 分隔条也是这么一条）。
+  // **三块严丝合缝排开：page | seam | dev，总和恰好等于锚点矩形**，那条缝是有意画出来的分隔条
+  // （Chrome 的 dock 分隔条也是这么一条）。
+  //
+  // **但网页要多伸 SPLITTER_THICKNESS-1 个像素、钻到中缝底下。** 中缝这条 view 只画贴着 devtools
+  // 那一侧的 1px，其余像素是透明的命中区；不让网页垫在下面的话，那几个透明像素透出的是**外壳
+  // 底色**（.cobrowser-viewport-anchor 没有自己的背景，就是面板的浅色）—— 网页浅色时看不出来，
+  // 一旦网页整片深色（用户在 devtools 里选中 html 根节点、蓝色高亮盖满网页）就是一条浅色缝，
+  // 用户报的正是它。垫上之后，网页之外只剩那画出来的 1px。
+  // 透明能不能真的合成？能 —— 反圆角遮罩 cornerMasks 与 ⋮ 下拉 chromeView 都是这么盖在网页上的。
+  // 代价：网页最靠缝的这 2px 被中缝吃掉鼠标事件（等于把拖拽命中区做宽了一点），可以接受。
+  const LINE_PX = 1; // 中缝真正画出来的那一条，见 bridge/cobrowser-splitter.html
   if (dock === "bottom") {
     const h = clampSpan(win._devtoolsHeight, anchor.height, DEVTOOLS_MIN_HEIGHT, DEVTOOLS_DEFAULT_HEIGHT);
     if (!h) return { ...none, axis: "row" };
     const pageH = Math.max(0, anchor.height - h - SPLITTER_THICKNESS);
     return {
-      page: { ...anchor, height: pageH },
+      page: { ...anchor, height: Math.max(0, anchor.height - h - LINE_PX) },
       dev: { x: anchor.x, y: anchor.y + pageH + SPLITTER_THICKNESS, width: anchor.width, height: h },
       seam: { x: anchor.x, y: anchor.y + pageH, width: anchor.width, height: SPLITTER_THICKNESS },
       axis: "row",
@@ -597,8 +604,9 @@ function devtoolsLayout(anchor, win) {
   const w = clampSpan(win._devtoolsWidth, anchor.width, DEVTOOLS_MIN_WIDTH, DEVTOOLS_DEFAULT_WIDTH);
   if (!w) return none;
   if (dock === "left") {
+    // 线画在中缝的左沿（贴 devtools），网页从线右边一格起，垫住剩下的透明像素。
     return {
-      page: { ...anchor, x: anchor.x + w + SPLITTER_THICKNESS, width: Math.max(0, anchor.width - w - SPLITTER_THICKNESS) },
+      page: { ...anchor, x: anchor.x + w + LINE_PX, width: Math.max(0, anchor.width - w - LINE_PX) },
       dev: { x: anchor.x, y: anchor.y, width: w, height: anchor.height },
       seam: { x: anchor.x + w, y: anchor.y, width: SPLITTER_THICKNESS, height: anchor.height },
       axis: "col",
@@ -606,7 +614,7 @@ function devtoolsLayout(anchor, win) {
   }
   const pageW = Math.max(0, anchor.width - w - SPLITTER_THICKNESS);
   return {
-    page: { ...anchor, width: pageW },
+    page: { ...anchor, width: Math.max(0, anchor.width - w - LINE_PX) },
     dev: { x: anchor.x + pageW + SPLITTER_THICKNESS, y: anchor.y, width: w, height: anchor.height },
     seam: { x: anchor.x + pageW, y: anchor.y, width: SPLITTER_THICKNESS, height: anchor.height },
     axis: "col",
@@ -2355,8 +2363,10 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
 
   try {
     mainWin.contentView.addChildView(view);
-    // 新加的子 view 在最顶层，会压住底部遮罩 —— 标记待重排，下一次 applyBounds 把遮罩提回去。
+    // 新加的子 view 在最顶层，会压住底部遮罩和中缝 —— 标记待重排，下一次 applyBounds 把它们提回去。
+    // 中缝这条**必须**提回去：网页现在垫在它底下 2px（见 devtoolsLayout），被网页压住那条线就没了。
     cornerMasks.orderDirty = true;
+    splitterView.orderDirty = true;
   } catch (e) {
     windows.delete(id);
     throw e;
