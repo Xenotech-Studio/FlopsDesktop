@@ -2729,27 +2729,47 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   display: block;
 }
 
-/* 按住 Cmd/Ctrl 时出现的快捷键角标（第 N 个未折叠 tab = Cmd+N）。贴右下角，整体落在
-   tab 的 12px 右内边距内：标题文字到不了这里，状态槽/关闭 × 是居中偏右（图标右缘距 tab
-   右缘 8px），故三者互不压盖。z-index 高于关闭渐变(0)与 ×(2)，hover 时角标仍看得见。
-   与状态点同风格：纯扁平、无底片无渐变，靠 currentColor + 透明度压低存在感。 */
+/* 按住 Cmd/Ctrl 时出现的快捷键角标（第 N 个未折叠 tab = Cmd+N）：右下角的小胶囊。
+   纯色底、无渐变无阴影无过渡，与状态点同一套扁平风格。z-index 高于关闭渐变(0)与 ×(2)，
+   hover 时不被那层不透明渐变盖掉。胶囊自身圆角 999px，实测仍落在 tab 8px 圆角轮廓内侧。 */
 .conversation-tab-cmd-badge {
   position: absolute;
   right: 2px;
   bottom: 1px;
   z-index: 3;
+  padding: 1px 3.5px;
+  border-radius: 999px;
+  background: #404040;
+  color: #ffffff;
   font-size: 9px;
   line-height: 1;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
-  color: inherit;
-  /* 压低但要读得清：这颗角标存在的意义就是被看清「按 Cmd+几」，太淡等于没有。
-     选中态底色更实（黑/气泡色），字再提一档才与未选中观感齐平。 */
-  opacity: 0.75;
   pointer-events: none;
 }
+/* 选中 tab 底色是纯黑，深灰胶囊会糊在上面 → 就地反相（浅底深字），值与暗色那套一致 */
 .conversation-tab.is-active .conversation-tab-cmd-badge {
-  opacity: 0.85;
+  background: #e8e8e8;
+  color: #171717;
+}
+/* 加了底片后胶囊宽 13.1px、左缘距 tab 右缘 15.1px，而标题内容区默认只让到 12px——差这
+   3px 会被不透明胶囊压住。按状态槽同款手法让标题提前收省略号，只在按住 Cmd 期间生效。
+   已有状态图标时以状态槽那份 13px 为准（更大，且它要避的是图标不是胶囊）：显式写出组合
+   选择器而不是靠源码顺序压过——同特异性靠顺序取胜在本仓被后续改动静默改坏过。 */
+.conversation-tab.has-cmd-badge .conversation-tab-label {
+  padding-right: 6px;
+}
+.conversation-tab.has-cmd-badge.is-streaming .conversation-tab-label,
+.conversation-tab.has-cmd-badge.is-tasks-running .conversation-tab-label,
+.conversation-tab.has-cmd-badge.is-unread .conversation-tab-label {
+  padding-right: 13px;
+}
+/* 状态图标（转圈/时钟/对勾）是右缘距 tab 8px、垂直居中，与胶囊的角落必然相交。按住 Cmd
+   期间把它整体上移让开角标：瞬时切换、无动画，且只影响"有状态 + 正按着 Cmd"的那几个 tab。
+   不选"胶囊盖在图标上"是因为盖住的正是转圈的一段弧，看起来像画坏了。 */
+.conversation-tab.has-cmd-badge .conversation-tab-status {
+  align-items: flex-start;
+  padding-top: 3px;
 }
 
 /* 聊天区 header tab 右键菜单 */

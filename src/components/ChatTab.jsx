@@ -827,7 +827,7 @@ export default function ChatTab({
                 key={c.id}
                 type="button"
                 data-tab-id={c.id}
-                className={`conversation-tab${tabCollapsed ? " is-collapsed" : ""}${conversationId === c.id ? " is-active" : ""}${tabStreaming ? " is-streaming" : ""}${tabHasTasks ? " is-tasks-running" : ""}${tabUnread ? " is-unread" : ""}${tabDragId === c.id ? " is-dragging" : ""}${tabDropTarget && tabDropTarget.id === c.id ? (tabDropTarget.after ? " drag-over-after" : " drag-over-before") : ""}`}
+                className={`conversation-tab${tabCollapsed ? " is-collapsed" : ""}${tabCmdBadge ? " has-cmd-badge" : ""}${conversationId === c.id ? " is-active" : ""}${tabStreaming ? " is-streaming" : ""}${tabHasTasks ? " is-tasks-running" : ""}${tabUnread ? " is-unread" : ""}${tabDragId === c.id ? " is-dragging" : ""}${tabDropTarget && tabDropTarget.id === c.id ? (tabDropTarget.after ? " drag-over-after" : " drag-over-before") : ""}`}
                 /* 折叠态点击=就地展开（不切对话）：窄条上没有标题可读，先还原成正常 tab 再决定切不切 */
                 onClick={() => (tabCollapsed ? toggleConversationTabCollapsed?.(c.id) : selectConversation(c.id))}
                 onContextMenu={(e) => {
@@ -893,8 +893,8 @@ export default function ChatTab({
                   <span className="conversation-tab-close-gradient" />
                 </span>
                 {tabCmdBadge ? (
-                  /* 按住 Cmd/Ctrl 时的快捷键角标：右下角，落在 tab 的 12px 右内边距里，
-                     不与居中偏右的状态槽/关闭 × 打架；层级高于关闭渐变，hover 时不被盖掉。 */
+                  /* 按住 Cmd/Ctrl 时的快捷键角标：右下角小胶囊，层级高于关闭渐变/×。
+                     出现时 has-cmd-badge 让标题与状态图标各自让位（见 app.css），不互相压。 */
                   <span className="conversation-tab-cmd-badge" aria-hidden="true">
                     {tabCmdBadge}
                   </span>
