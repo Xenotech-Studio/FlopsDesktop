@@ -2748,7 +2748,9 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
    描边与底下内容划清界限：box-shadow 只有 2px 扩散、零模糊零位移，是实心圈不是投影，
    颜色取顶栏底色 --conv-bar-bg（贴纸贴在墙上：圈与墙同色、与贴纸本身拉开），于是探出
    tab 的那半圈与顶栏融为一体、压在 tab 上的那半圈是一道与 tab 底色不同的清晰边界——
-   包括选中 tab 的纯黑底上那圈白。z-index 高于关闭渐变(0)与 ×(2)，hover 时不被盖掉。 */
+   包括选中 tab 的纯黑底上那圈白。z-index 高于关闭渐变(0)与 ×(2)，hover 时不被盖掉。
+   配色全 tab 一套（亮色深底白字、暗色浅底深字），不随选中态反相：胶囊与 tab 底之间
+   永远隔着那圈描边，轮廓由描边立起来，不靠与 tab 底色的明暗差。 */
 .conversation-tab-cmd-badge {
   position: absolute;
   right: -2px;
@@ -2764,11 +2766,6 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   pointer-events: none;
-}
-/* 选中 tab 底色是纯黑，深灰胶囊会糊在上面 → 就地反相（浅底深字），值与暗色那套一致 */
-.conversation-tab.is-active .conversation-tab-cmd-badge {
-  background: #e8e8e8;
-  color: #171717;
 }
 
 /* 聊天区 header tab 右键菜单 */

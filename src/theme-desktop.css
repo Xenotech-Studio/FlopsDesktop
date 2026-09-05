@@ -298,9 +298,9 @@ html[data-theme="dark"] .conversation-tab.is-collapsed.is-tasks-running .convers
   background: #93c5fd;
 }
 
-/* 快捷键角标暗色反相：浅底深字。选择器带 button.conversation-tab 是为了压过 app.css 里
-   .conversation-tab.is-active 那条（0,3,0）反相规则，否则暗色选中 tab 会落回浅色那套值。 */
-html[data-theme="dark"] button.conversation-tab .conversation-tab-cmd-badge {
+/* 快捷键角标暗色：浅底深字（亮色是深底白字）。全 tab 一套配色，不随选中态变——
+   胶囊与 tab 底之间隔着一圈顶栏色描边，本就不靠底色对比来立轮廓。 */
+html[data-theme="dark"] .conversation-tab-cmd-badge {
   background: #e6e6e6;
   color: #1a1a1a;
 }
