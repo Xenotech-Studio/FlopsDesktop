@@ -23,7 +23,17 @@ const http = require("http");
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
-const { app, BrowserWindow, WebContentsView, protocol, session, Menu, clipboard, shell } = require("electron");
+const {
+  app,
+  BrowserWindow,
+  WebContentsView,
+  protocol,
+  session,
+  Menu,
+  clipboard,
+  shell,
+  nativeTheme,
+} = require("electron");
 const settings = require("./settings");
 
 // ── 页面对话框统一通道（方案 Z 最小版）──────────────────────────────────────
@@ -367,6 +377,8 @@ function configure(options) {
   // 外壳侧的 F12（焦点在 React UI 上时）。此刻主窗口可能还没建出来——那就等第一个网页
   // 建出来时再挂（createWindow 里也会调一次），两处都是幂等的。
   ensureShellDevToolsShortcut();
+  // 系统主题一变，中缝那条线要跟着 devtools 顶栏改色。
+  watchThemeForSeamLine();
 }
 
 // ── 工具函数 ─────────────────────────────────────────────────────────────────
@@ -663,6 +675,9 @@ const splitterView = {
   dragging: false,
   drag: null, // { wid, dock, startX, startY, startW, startH }
   orderDirty: true,
+  /** 那条线的颜色：从 devtools 顶栏量回来的（见 SEAM_LINE_COLOR_JS），null = 还没量到，
+   *  页面用自己那套 @media 兜底值。 */
+  lineColor: null,
 };
 
 function ensureSplitterView() {
@@ -684,6 +699,7 @@ function ensureSplitterView() {
   v.webContents.on("did-finish-load", () => {
     splitterView.ready = true;
     splitterView.axis = ""; // 重新下发一次轴向
+    pushSeamLineColor(); // 内联样式随重载丢了，补一次
   });
   try {
     void v.webContents.loadFile(path.join(chromeAppRoot(), "bridge", "cobrowser-splitter.html"));
@@ -697,6 +713,115 @@ function raiseSplitterView() {
   try {
     mainWin.contentView.addChildView(splitterView.view); // 重复 add = 提到最顶（同 cornerMasks）
     splitterView.orderDirty = false;
+  } catch (_e) {}
+}
+
+// ── 中缝那条线的颜色：跟 devtools 顶栏走 ──────────────────────────────────────
+// 用户要"分界线跟 devtools header 一样的颜色"。**不硬编码**（硬编码必然跟着 Chromium 改版飘），
+// 直接去前端量那块顶栏的 computed background-color。
+//
+// 实测要点（探针，Electron 40 / Chromium 144）：
+//  · .tabbed-pane-header 在 **shadow DOM 里**（document.querySelector 够不着，逐层穿 shadowRoot
+//    才命中，depth=1）—— 所以下面这段是个带 shadowRoot 递归的查找，不是一句选择器；
+//  · 亮色读到 color(srgb 0.878275 0.910588 0.964078)（≈#e0e8f6），暗色 rgb(0, 63, 102)；
+//  · 与窗口 active/inactive **无关**（两种 body class 下同值），所以不必跟焦点，只在
+//    「devtools 打开」和「系统主题变化」两处读；
+//  · devtools 前端主题跟系统走（uiTheme 没设 = systemPreferred），nativeTheme 一变它**不用重载**
+//    就换色（实测），我们跟着 nativeTheme 的 updated 重读即可。
+const SEAM_LINE_COLOR_JS = `(() => {
+  const ok = (c) => !!c && c !== "transparent" && !/rgba\\(0, 0, 0, 0\\)/.test(c);
+  const seen = new Set();
+  const find = (root, depth) => {
+    if (!root || depth > 6 || seen.has(root)) return null;
+    seen.add(root);
+    let els = [];
+    try { els = root.querySelectorAll("*"); } catch (e) { return null; }
+    for (const el of els) {
+      const cn = el.className;
+      const cls = String((cn && cn.baseVal !== undefined ? cn.baseVal : cn) || "");
+      if (/\\btabbed-pane-header\\b/.test(cls)) {
+        const r = el.getBoundingClientRect();
+        // 认的是**最顶上那条横贯的顶栏**，不是抽屉（Console 那半扇）里的同名元素
+        if (r.y < 8 && r.width > 40 && r.height > 12 && r.height < 60) {
+          const bg = getComputedStyle(el).backgroundColor;
+          if (ok(bg)) return { via: "tabbed-pane-header", color: bg };
+        }
+      }
+      if (el.shadowRoot) { const hit = find(el.shadowRoot, depth + 1); if (hit) return hit; }
+    }
+    return null;
+  };
+  const hit = find(document, 0);
+  if (hit) return hit;
+  // 顶栏还没搭出来（刚 loadURL 那会儿）：先用 devtools 自己的底色变量顶一阵，随后重试。
+  const v = getComputedStyle(document.body).getPropertyValue("--sys-color-cdt-base-container").trim();
+  if (ok(v)) return { via: "--sys-color-cdt-base-container", color: v };
+  const b = getComputedStyle(document.body).backgroundColor;
+  return ok(b) ? { via: "body", color: b } : null;
+})()`;
+
+/** 读回来的值要塞进中缝页面的 CSS 自定义属性，先做一道形状校验（不是安全边界，是防脏值）。 */
+function looksLikeCssColor(s) {
+  const v = String(s || "").trim();
+  return !!v && v.length < 120 && /^[#a-z0-9(),.%/\s-]+$/i.test(v) && !/[;{}<>]/.test(v);
+}
+
+/** 把当前线色下发给中缝页面。内联在 :root 上，压过页面里那两条 @media 兜底规则。 */
+function pushSeamLineColor() {
+  const v = splitterView.view;
+  if (!v || !splitterView.ready || !splitterView.lineColor) return;
+  try {
+    void v.webContents.executeJavaScript(
+      `document.documentElement.style.setProperty("--line", ${JSON.stringify(splitterView.lineColor)})`,
+    );
+  } catch (_e) {}
+}
+
+function setSeamLineColor(color) {
+  if (!looksLikeCssColor(color) || color === splitterView.lineColor) return;
+  splitterView.lineColor = color;
+  pushSeamLineColor();
+}
+
+function anyWindowWithDevTools() {
+  for (const win of windows.values()) if (win && win._devtoolsView) return win;
+  return null;
+}
+
+async function readDevToolsHeaderColor(win) {
+  const wc = win && win._devtoolsView && win._devtoolsView.webContents;
+  if (!wc || wc.isDestroyed()) return null;
+  try {
+    const r = await wc.executeJavaScript(SEAM_LINE_COLOR_JS);
+    return r && looksLikeCssColor(r.color) ? r : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+/** devtools 刚打开时顶栏还没搭好（实测：loadURL 落地那一刻只读得到 CSS 变量，~300ms 后才有
+ *  .tabbed-pane-header），所以重试几轮；量到顶栏本体就收工，一直读不到就留着变量那个近似值，
+ *  再不行中缝页面里还有一套 @media 硬编码兜底。 */
+function scheduleSeamLineColorSync(win, delays = [250, 800, 2000, 5000]) {
+  const [ms, ...rest] = delays;
+  if (ms == null) return;
+  setTimeout(() => {
+    void readDevToolsHeaderColor(win).then((hit) => {
+      if (hit) setSeamLineColor(hit.color);
+      if ((!hit || hit.via !== "tabbed-pane-header") && rest.length) scheduleSeamLineColorSync(win, rest);
+    });
+  }, ms);
+}
+
+/** 系统主题一变，devtools 自己就换色（不重载），中缝跟着重读一次。 */
+function watchThemeForSeamLine() {
+  if (watchThemeForSeamLine.wired) return;
+  watchThemeForSeamLine.wired = true;
+  try {
+    nativeTheme.on("updated", () => {
+      const win = anyWindowWithDevTools();
+      if (win) scheduleSeamLineColorSync(win, [0, 400, 1200]);
+    });
   } catch (_e) {}
 }
 
@@ -1135,6 +1260,8 @@ function openWindowDevTools(win) {
     if (!win._devtoolsDock) win._devtoolsDock = prefs.dock;
     if (!win._devtoolsWidth) win._devtoolsWidth = prefs.width;
     if (!win._devtoolsHeight) win._devtoolsHeight = prefs.height;
+    // 中缝那条线跟 devtools 顶栏同色 —— 前端搭好顶栏要一小会儿，所以是重试式的读。
+    scheduleSeamLineColorSync(win);
     // 新加的子 view 在最上层，会盖住反圆角遮罩、chrome view 与中缝 —— 标脏，让 applyBounds 重新提层。
     cornerMasks.orderDirty = true;
     splitterView.orderDirty = true;

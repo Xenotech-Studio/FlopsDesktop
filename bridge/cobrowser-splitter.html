@@ -31,6 +31,11 @@
         -webkit-user-select: none;
         user-select: none;
       }
+      /* --line 的**真值由主进程内联到 :root 上**：它去 devtools 前端量顶栏
+         （.tabbed-pane-header，在 shadow DOM 里）的 computed background-color 再下发，
+         于是这条线跟 devtools 顶栏永远同色、也自动跟着主题走。见 browserView.js 的
+         SEAM_LINE_COLOR_JS / pushSeamLineColor。
+         下面这两条只是**兜底**：devtools 还没开、或顶栏读不到时用。内联样式压得过它们。 */
       :root {
         --line: #d0d0d0; /* 静止：很淡的一条，浅色主题 */
         --accent: #1a73e8; /* Chrome 拖拽高亮蓝 */
