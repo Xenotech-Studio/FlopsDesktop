@@ -539,7 +539,10 @@ const DEVTOOLS_DEFAULT_HEIGHT = 320;
 const DEVTOOLS_MIN_WIDTH = 280;
 const DEVTOOLS_MIN_HEIGHT = 160;
 const DEVTOOLS_MAX_RATIO = 0.6; // devtools 最多占视口的六成，剩下的留给网页
-const SPLITTER_THICKNESS = 4; // 中缝的厚度 = 命中区；视觉上只画中间 1px 的线（见 splitter 页面）
+// 中缝的厚度 = 命中区。视觉上只画贴着 devtools 那一侧的 1px（见 splitter 页面）：
+// 画在正中的话，靠 devtools 那半边剩下的透明像素会透出外壳底色，紧挨着面板就成了一条缝
+// —— 用户实测报的正是它。余下的透明缓冲全部甩到网页那一侧（白底上看不出来）。
+const SPLITTER_THICKNESS = 3;
 
 function normalizeDock(v) {
   const s = String(v || "").trim();
@@ -576,7 +579,7 @@ function devtoolsLayout(anchor, win) {
   if (!win || !win._devtoolsView || !hasArea(anchor)) return none;
   const dock = normalizeDock(win._devtoolsDock);
   if (dock === "undock") return none; // 独立窗口：网页占满，几何由那个窗口自己管
-  // **中缝占实地，不骑在交界上。** 早先的写法是把这条 6px 摆在网页与 devtools 的边界上、各压
+  // **中缝占实地，不骑在交界上。** 早先的写法是把这条窄条摆在网页与 devtools 的边界上、各压
   // 3px，指望它"透明地隐身"—— 结果它画出了自己的底色，看起来就是两块中间夹了一条空白带
   // （用户报的正是这个）。现在三块严丝合缝地排开：page | seam | dev，总和恰好等于锚点矩形，
   // 那条缝于是成为**有意画出来的分隔条**（Chrome 的 dock 分隔条也是这么一条）。
@@ -638,8 +641,8 @@ function isWindowDevToolsOpen(win) {
 /** 网页与 devtools 之间那条可拖的缝。**只能是原生 view，不能是 DOM**：外壳的 DOM 永远盖不住
  *  WebContentsView（cornerMasks / chromeView 之所以也做成原生 view，是同一个原因）。
  *
- *  拖拽期间会把这条 6px 的窄条**临时放大成整块视口**（透明、只吃鼠标）：不这么做的话，指针稍微
- *  快一点离开那 6px，事件就落到网页 view 上、拖拽当场断掉——原生 view 之间没有 DOM 那种
+ *  拖拽期间会把这条窄条**临时放大成沿缝的一条带**（不着色、只吃鼠标）：不这么做的话，指针稍微
+ *  快一点离开那几个像素，事件就落到网页 view 上、拖拽当场断掉——原生 view 之间没有 DOM 那种
  *  pointer capture 可用。放大是这套方案能跟手的关键。
  *
  *  坐标一律用 **screenX/screenY**：拖拽中这条 view 自己的几何在变，页面内坐标系跟着变，
@@ -707,7 +710,7 @@ function dragBandRect(seam, axis, full) {
 }
 
 /** rect=null 表示这一轮不需要中缝（没分栏 / 下屏）。拖拽中会加宽成沿缝的一条带。 */
-function applySplitterBounds(rect, axis, full) {
+function applySplitterBounds(rect, axis, full, side) {
   // 拖拽进行中绝不撤掉这条 view：拖到极限时 devtoolsLayout 可能算出"这一轮不分栏"（seam 为 null），
   // 一撤 view 就再也收不到 mouseup —— 主进程会永远停在铺满整块的拖拽态上，网页从此点不动。
   if (!rect && splitterView.dragging && splitterView.view) {
@@ -728,14 +731,15 @@ function applySplitterBounds(rect, axis, full) {
   const v = ensureSplitterView();
   // 样式类先于几何下发：反过来的话，view 已经放大、页面还停在静止态的底色上，
   // 那几帧就是一整块灰 —— 正是用户看到的"拖起来变成灰色大矩形"。
-  const wantCls = `${axis === "row" ? "row" : "col"}${splitterView.dragging ? " dragging" : ""}`;
+  const sideCls = side === "left" ? " side-left" : side === "bottom" ? " side-bottom" : " side-right";
+  const wantCls = `${axis === "row" ? "row" : "col"}${sideCls}${splitterView.dragging ? " dragging" : ""}`;
   if (splitterView.ready && splitterView.axis !== wantCls) {
     splitterView.axis = wantCls;
     try {
       v.webContents.executeJavaScript(`document.body.className=${JSON.stringify(wantCls)}`);
     } catch (_e) {}
   }
-  // 拖拽期间把这条缝**适度**放大来接住鼠标（指针一快就会离开 6px，原生 view 之间没有 DOM 那种
+  // 拖拽期间把这条缝**适度**放大来接住鼠标（指针一快就会离开这 3px，原生 view 之间没有 DOM 那种
   // pointer capture）。**只放大成沿缝的一条带，不再铺满整块视口**：铺满意味着这条 view 要在
   // 拖拽全程盖住两边的内容，一旦它的透明没能合成，用户看到的就是整块糊住——而拖拽恰恰是最需要
   // 看清两边宽度的时候。带宽 ±DRAG_BAND 足够跟上正常拖速，视觉影响也只在缝附近。
@@ -1711,6 +1715,7 @@ function applyBounds() {
   /** 网页与 devtools 之间的中缝（拖拽条）；seamFull = 拖拽期间铺满用的整块视口。 */
   let seamRect = null;
   let seamAxis = "col";
+  let seamSide = "right";
   let seamFull = null;
   for (const [wid, win] of windows) {
     const conv = presentingConvForWindow(wid);
@@ -1726,6 +1731,7 @@ function applyBounds() {
     if (onscreen && layout.seam) {
       seamRect = layout.seam;
       seamAxis = layout.axis;
+      seamSide = normalizeDock(win._devtoolsDock); // 线要贴着 devtools 那一侧画
       seamFull = anchor; // 拖拽期间铺满这块，见 applySplitterBounds
     }
     try {
@@ -1769,7 +1775,7 @@ function applyBounds() {
     if (chromeView.visible) chromeView.orderDirty = true;
   }
   // 中缝在 chrome view **之前**摆：⋮ 菜单/设置弹窗该盖在拖拽条之上（它是模态语义）。
-  applySplitterBounds(seamRect, seamAxis, seamFull);
+  applySplitterBounds(seamRect, seamAxis, seamFull, seamSide);
   applyChromeBounds(chromeRect);
 }
 
@@ -5582,7 +5588,7 @@ function registerIpcHandlers(ipcMain) {
     const d = splitterView.drag;
     splitterView.dragging = false;
     splitterView.drag = null;
-    applyBounds(); // 拖拽条缩回 6px
+    applyBounds(); // 拖拽带缩回 SPLITTER_THICKNESS
     const win = d ? getWindow(d.wid) : null;
     if (!win) return;
     // 落盘的是**用户拖出来的意图值**，不是被这一次视口夹取后的值：视口会变宽变窄，

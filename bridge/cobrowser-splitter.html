@@ -10,14 +10,14 @@
 
       交互约定（与 main/browserView.js 的 splitterView 对应）：
         · 坐标一律上报 screenX/screenY —— 拖拽期间主进程会把这条 view **临时放大成沿缝 ±30px 的带**
-          （否则指针一快就离开这 4px、事件断掉），页面内坐标系随之改变，只有屏幕坐标是稳的；
+          （否则指针一快就离开这 3px、事件断掉），页面内坐标系随之改变，只有屏幕坐标是稳的；
         · 轴向由主进程用 executeJavaScript 写 body.className（col = 竖缝改宽，row = 横缝改高）。
     -->
     <style>
-      /* ── 这条缝：命中区 4px，**画出来的只有中间 1px** ──────────────────────────────
+      /* ── 这条缝：命中区 3px，**画出来的只有贴着 devtools 那侧的 1px** ──────────────────────────────
          两次实测反馈决定了这里的写法：
            · "平时太粗" —— 之前整条 6px 都铺了底色，看着就是一条粗灰带。现在底色只铺在
-             紧贴中线的 1px 上（用 linear-gradient 精确着色），两侧留给邻居，观感就是一条细线。
+             紧贴 devtools 那一侧的 1px 上（linear-gradient 精确着色），观感就是一条细线。
            · "拖起来变成灰色大矩形" —— 拖拽时主进程会把这条 view 放大来接住鼠标，而放大后
              整块都被底色填满了。所以：**静止态也不给 body 铺底**，底色只由那 1px 的渐变提供；
              拖拽态连那 1px 都不画（下面 body.dragging），于是无论放大到多少、无论这个 view 的
@@ -43,20 +43,35 @@
       }
       #handle {
         position: fixed;
-        inset: 0; /* 命中区 = 整条 4px，比视觉线宽，好抓（Chrome 同理） */
+        inset: 0; /* 命中区 = 整条 3px，比视觉线宽，好抓（Chrome 的分隔条同理） */
         cursor: col-resize;
-        background: linear-gradient(to right, transparent calc(50% - 0.5px), var(--line) calc(50% - 0.5px), var(--line) calc(50% + 0.5px), transparent calc(50% + 0.5px));
       }
       body.row #handle {
         cursor: row-resize;
-        background: linear-gradient(to bottom, transparent calc(50% - 0.5px), var(--line) calc(50% - 0.5px), var(--line) calc(50% + 0.5px), transparent calc(50% + 0.5px));
       }
-      /* hover：线变 Chrome 蓝并加粗到 2px，提示可拖。命中区不变。 */
-      body.col #handle:hover {
-        background: linear-gradient(to right, transparent calc(50% - 1px), var(--accent) calc(50% - 1px), var(--accent) calc(50% + 1px), transparent calc(50% + 1px));
+      /* ── 线**贴着 devtools 那一侧**画，不是居中 ────────────────────────────────────
+         居中画的话，靠 devtools 那半边剩下的透明像素会透出外壳底色，紧挨着面板就是一条细缝
+         （用户实测报的正是它）。贴边之后：devtools 一侧零间隙；余下的透明缓冲全在网页那一侧，
+         而网页基本都是白底，那点缓冲看不出来。
+         side-* 由主进程按当前停靠边下发（见 applySplitterBounds）。 */
+      body.side-right #handle {
+        background: linear-gradient(to right, transparent calc(100% - 1px), var(--line) calc(100% - 1px));
       }
-      body.row #handle:hover {
-        background: linear-gradient(to bottom, transparent calc(50% - 1px), var(--accent) calc(50% - 1px), var(--accent) calc(50% + 1px), transparent calc(50% + 1px));
+      body.side-left #handle {
+        background: linear-gradient(to right, var(--line) 1px, transparent 1px);
+      }
+      body.side-bottom #handle {
+        background: linear-gradient(to bottom, transparent calc(100% - 1px), var(--line) calc(100% - 1px));
+      }
+      /* hover：那条线变 Chrome 蓝并加粗到 2px（仍贴着同一侧），命中区不变。 */
+      body.side-right #handle:hover {
+        background: linear-gradient(to right, transparent calc(100% - 2px), var(--accent) calc(100% - 2px));
+      }
+      body.side-left #handle:hover {
+        background: linear-gradient(to right, var(--accent) 2px, transparent 2px);
+      }
+      body.side-bottom #handle:hover {
+        background: linear-gradient(to bottom, transparent calc(100% - 2px), var(--accent) calc(100% - 2px));
       }
       /* 拖拽中：view 被放大成沿缝 ±30px 的带来接住鼠标。这时**一个像素都不画** ——
          放大后的中点未必还是真正的缝（贴边时带会被裁剪），画线反而误导；而且不画就意味着
