@@ -1131,6 +1131,60 @@ const DEVTOOLS_DOCK_BRIDGE_JS = `(() => {
     // 工具栏那颗关闭键。**不透传原方法**：它关不掉我们这个 view，真正的关闭由主进程负责。
     if (typeof host.closeWindow === "function") host.closeWindow = () => { emit("close", "1"); };
   }
+  // ── 顶栏那颗关闭 ✕：devtools 自己不装（can_dock 这条路上宿主被认成"外部"），我们补一颗 ──
+  // 插在 .tabbed-pane-header 的末尾：那是个 display:flex 的行，三个孩子分别是
+  // 左工具栏(0 0 auto) / 标签区(1 1 auto) / 右工具栏(0 0 auto)，追加一个 flex:0 0 auto 的按钮
+  // 就自然落在最右、标签区自己让位（实测 390 宽的面板里按钮落在 x=362、26x26，没有溢出）。
+  // 颜色一律走 devtools 自己的设计变量，明暗主题都跟着它走；变量没了才回落到写死的灰。
+  // 点击不走 InspectorFrontendHost.closeWindow（外部宿主下它关不掉我们这个 view，实测），
+  // 而是复用上面那条 console 回传通道，由主进程调 closeWindowDevTools。
+  const mountClose = () => {
+    const findHeader = (root, d) => {
+      if (!root || d > 6) return null;
+      let els = []; try { els = root.querySelectorAll("*"); } catch (e) { return null; }
+      for (const el of els) {
+        const cn = el.className;
+        const cls = String((cn && cn.baseVal !== undefined ? cn.baseVal : cn) || "");
+        if (/(^| )tabbed-pane-header( |$)/.test(cls)) {
+          const r = el.getBoundingClientRect();
+          if (r.y < 8 && r.width > 40) return el; // 最顶上那条，不是抽屉里的同名元素
+        }
+        if (el.shadowRoot) { const h = findHeader(el.shadowRoot, d + 1); if (h) return h; }
+      }
+      return null;
+    };
+    const header = findHeader(document, 0);
+    if (!header) return false;
+    const root = header.getRootNode();
+    if (root.querySelector && root.querySelector("#__flops-close-devtools")) return true;
+    const st = document.createElement("style");
+    st.textContent =
+      '#__flops-close-devtools{flex:0 0 auto;width:26px;height:26px;margin:0 2px 0 0;padding:0;' +
+      'display:inline-flex;align-items:center;justify-content:center;border:0;border-radius:4px;' +
+      'background:transparent;cursor:pointer;color:var(--sys-color-on-surface-subtle,#5f6368)}' +
+      '#__flops-close-devtools:hover{background:var(--sys-color-state-hover-on-subtle,rgba(31,31,31,.06))}' +
+      '#__flops-close-devtools:active{background:var(--sys-color-state-ripple-neutral-on-subtle,rgba(31,31,31,.12))}' +
+      '#__flops-close-devtools svg{width:16px;height:16px;display:block}';
+    const btn = document.createElement("button");
+    btn.id = "__flops-close-devtools";
+    btn.title = "Close DevTools";
+    btn.setAttribute("aria-label", "Close DevTools");
+    btn.innerHTML =
+      '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">' +
+      '<path d="M5 5l10 10M15 5L5 15"/></svg>';
+    btn.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); emit("close", "1"); });
+    header.appendChild(st);
+    header.appendChild(btn);
+    return true;
+  };
+  // 顶栏是异步搭的（实测：loadURL 落地那一刻还没有，~300ms 才有），所以铺一串重试，成了就收工。
+  // 页面重载（切形态那次）后是新文档，桥整份会重注，这里自然跟着重挂 —— 不用另设监听。
+  (() => {
+    let left = [0, 200, 600, 1500, 3000];
+    const tick = () => { if (!left.length) return; const ms = left.shift();
+      setTimeout(() => { if (!mountClose()) tick(); }, ms); };
+    tick();
+  })();
   // ── Dock side 那四颗图标的高亮：改 DOM，不碰前端状态机（原因见外面那段长注释）──────
   // 菜单是**每次打开现搭**的，且这四颗是 <devtools-button>，写它的 toggled 属性就会重渲染
   // （实测：内部 <button> 的 class 立刻多/少一个 "toggled"）。所以只要在菜单挂上 body 的那一刻
