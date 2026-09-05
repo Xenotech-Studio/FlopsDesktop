@@ -2553,6 +2553,48 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
 .conversation-tab.drag-over-after::after {
   right: -3px;
 }
+
+/* 折叠态：tab 收成一条没有内容的窄条——不显示标题/状态图标/关闭钮，点击即展开（不切对话），
+   右键菜单照常弹出（折叠态唯一的关闭入口）。底色/hover/选中/拖拽指示线全部沿用基础规则，
+   故活跃对话被折叠时窄条仍是选中底色，不会「不知道现在在哪个对话」。 */
+.conversation-tab.is-collapsed {
+  width: 12px;
+  min-width: 12px;
+  max-width: 12px;
+  padding: 0;
+  justify-content: center;
+  border-radius: 6px;
+}
+/* 折叠态里唯一保留的内容：状态点。后台任务/未读被折叠后仍要有存在感，否则收起=失去感知。
+   默认取 currentColor（跟随 tab 前景，选中态自动反色），任务/未读另给语义色。 */
+.conversation-tab-collapsed-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+.conversation-tab.is-collapsed.is-tasks-running .conversation-tab-collapsed-dot {
+  background: #2563eb;
+}
+.conversation-tab.is-collapsed.is-unread .conversation-tab-collapsed-dot {
+  background: #22c55e;
+}
+.conversation-tab.is-collapsed.is-active.is-tasks-running .conversation-tab-collapsed-dot {
+  background: #93c5fd;
+}
+.conversation-tab.is-collapsed.is-active.is-unread .conversation-tab-collapsed-dot {
+  background: #4ade80;
+}
+/* 流式中：点脉动（窄条塞不下转圈，用透明度表达"还在动"） */
+.conversation-tab.is-collapsed.is-streaming .conversation-tab-collapsed-dot {
+  animation: conversation-tab-collapsed-pulse 1.1s ease-in-out infinite;
+}
+@keyframes conversation-tab-collapsed-pulse {
+  50% {
+    opacity: 0.25;
+  }
+}
 .conversation-tab-label {
   display: block;
   min-width: 0;

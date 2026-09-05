@@ -289,6 +289,11 @@ html[data-theme="dark"] .conversation-tab-task-icon {
   color: #93c5fd;
 }
 
+/* 折叠 tab 的状态点同理：暗底上深蓝几乎看不见，与上面那颗时钟取同一浅蓝 */
+html[data-theme="dark"] .conversation-tab.is-collapsed.is-tasks-running .conversation-tab-collapsed-dot {
+  background: #93c5fd;
+}
+
 /* 语音开关按钮暗色：与三点触发器对齐（关闭态图标另转更暗以区分开/关） */
 html[data-theme="dark"] .voice-toggle-btn {
   background: var(--dt-muted);

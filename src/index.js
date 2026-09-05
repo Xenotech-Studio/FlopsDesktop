@@ -1456,6 +1456,32 @@ function App() {
     });
   }, []);
 
+  /**
+   * 顶部 tab 折叠/展开：折叠后该 tab 在 tab 行里收成一个无内容的窄条（仍可点、可右键、可拖），
+   * 且不参与 Cmd+数字的顺序计数（见 ChatTab 那个 effect）。折叠只是 tab 行的显示形态——
+   * 对话本身没关、panel 照常常驻、活跃对话可以是折叠的（此时窄条走 is-active 底色）；
+   * 刻意**不**做「切到它时自动展开」这类隐式规则，折叠态只由显式点击/右键菜单改变。
+   *
+   * 状态就存在 conversationList 项自身的 collapsed 字段上：这一行的顺序与内容本就由
+   * setOpenConversations effect 整份写进主进程 userData（open-conversations.json 原样存 JSON，
+   * 无字段白名单），故折叠态随之持久化、下次启动 getOpenConversations 一并恢复，无需另开键。
+   * 展开时删字段而非写 false，持久化文件里不留噪音。
+   */
+  const toggleConversationTabCollapsed = useCallback((id) => {
+    if (!id) return;
+    setConversationList((prev) => {
+      if (!prev.some((c) => c.id === id)) return prev;
+      return prev.map((c) => {
+        if (c.id !== id) return c;
+        if (c.collapsed) {
+          const { collapsed: _drop, ...rest } = c;
+          return rest;
+        }
+        return { ...c, collapsed: true };
+      });
+    });
+  }, []);
+
   const closeConversationTab = useCallback((id) => {
     if (!id) return;
     const prevList = conversationListRef.current;
@@ -2812,6 +2838,7 @@ function App() {
               selectConversation={selectConversation}
               openOrSelectConversation={openOrSelectConversation}
               reorderConversationTab={reorderConversationTab}
+              toggleConversationTabCollapsed={toggleConversationTabCollapsed}
               closeConversationTab={closeConversationTab}
               handleDeleteConversation={handleDeleteConversation}
               handleStartConversation={handleStartConversation}

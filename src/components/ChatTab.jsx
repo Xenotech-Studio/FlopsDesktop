@@ -33,6 +33,8 @@ export default function ChatTab({
   selectConversation,
   openOrSelectConversation,
   reorderConversationTab,
+  /** 顶部 tab 折叠/展开开关（折叠态=无内容窄条，不参与 Cmd+数字计数），见 index.js 说明 */
+  toggleConversationTabCollapsed,
   closeConversationTab,
   handleDeleteConversation,
   handleStartConversation,
@@ -777,13 +779,22 @@ export default function ChatTab({
                 !tabHasTasks &&
                 c.id !== conversationId &&
                 Boolean(panelUnreadById?.[c.id]);
+              const tabCollapsed = Boolean(c.collapsed);
+              const tabStatusLabel = tabStreaming
+                ? "回复生成中"
+                : tabHasTasks
+                  ? "后台任务运行中"
+                  : tabUnread
+                    ? "有新回复"
+                    : "";
               return (
               <button
                 key={c.id}
                 type="button"
                 data-tab-id={c.id}
-                className={`conversation-tab${conversationId === c.id ? " is-active" : ""}${tabStreaming ? " is-streaming" : ""}${tabHasTasks ? " is-tasks-running" : ""}${tabUnread ? " is-unread" : ""}${tabDragId === c.id ? " is-dragging" : ""}${tabDropTarget && tabDropTarget.id === c.id ? (tabDropTarget.after ? " drag-over-after" : " drag-over-before") : ""}`}
-                onClick={() => selectConversation(c.id)}
+                className={`conversation-tab${tabCollapsed ? " is-collapsed" : ""}${conversationId === c.id ? " is-active" : ""}${tabStreaming ? " is-streaming" : ""}${tabHasTasks ? " is-tasks-running" : ""}${tabUnread ? " is-unread" : ""}${tabDragId === c.id ? " is-dragging" : ""}${tabDropTarget && tabDropTarget.id === c.id ? (tabDropTarget.after ? " drag-over-after" : " drag-over-before") : ""}`}
+                /* 折叠态点击=就地展开（不切对话）：窄条上没有标题可读，先还原成正常 tab 再决定切不切 */
+                onClick={() => (tabCollapsed ? toggleConversationTabCollapsed?.(c.id) : selectConversation(c.id))}
                 onContextMenu={(e) => {
                   e.preventDefault();
                   setTabContextMenu({ id: c.id, x: e.clientX, y: e.clientY });
@@ -793,8 +804,19 @@ export default function ChatTab({
                 onDragEnd={handleTabDragEnd}
                 onDragOver={(e) => handleTabDragOver(e, c.id)}
                 onDrop={(e) => handleTabDrop(e, c.id)}
-                title={c.title}
+                title={
+                  tabCollapsed
+                    ? `${c.title}${tabStatusLabel ? `（${tabStatusLabel}）` : ""}｜已折叠，点击展开`
+                    : c.title
+                }
+                aria-label={tabCollapsed ? `${c.title}（已折叠，点击展开）` : undefined}
               >
+                {tabCollapsed ? (
+                  /* 折叠态：无标题/状态图标/关闭钮，只保留一个状态点——后台还在跑的对话被折叠后
+                     仍要有存在感，否则等于失去感知。无状态时窄条内是空的。 */
+                  tabStatusLabel ? <span className="conversation-tab-collapsed-dot" aria-hidden="true" /> : null
+                ) : (
+                <>
                 <span className="conversation-tab-label">{c.title}</span>
                 {tabStreaming || tabHasTasks || tabUnread ? (
                   /* 三种状态（转圈 / 时钟 / 对勾）共用固定宽度状态槽，切换状态不改变布局宽度、消除抖动 */
@@ -835,6 +857,8 @@ export default function ChatTab({
                   </span>
                   <span className="conversation-tab-close-gradient" />
                 </span>
+                </>
+                )}
               </button>
             );
             })}
@@ -892,6 +916,18 @@ export default function ChatTab({
               }}
             >
               重命名
+            </button>
+            {/* 折叠/展开：折叠态窄条上没有关闭钮，右键菜单是它唯一的操作入口（本项+关闭+删除） */}
+            <button
+              type="button"
+              role="menuitem"
+              className="conversation-tab-context-menu-item"
+              onClick={() => {
+                toggleConversationTabCollapsed?.(tabContextMenu.id);
+                setTabContextMenu(null);
+              }}
+            >
+              {conversationList.find((c) => c.id === tabContextMenu.id)?.collapsed ? "展开" : "折叠"}
             </button>
             <button
               type="button"
