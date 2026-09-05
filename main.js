@@ -1087,6 +1087,11 @@ function createWindow(options = {}) {
   if (IS_UNPACKAGED) {
     mainWindow.webContents.on("before-input-event", (event, input) => {
       if (input.type !== "keyDown" || input.key !== "F12") return;
+      // 内嵌浏览器在屏幕上时这一下归它（它自己也挂了一份 before-input-event 在这个 webContents 上）。
+      // **两份监听器互相拦不住** —— EventEmitter 会把注册的都跑一遍，preventDefault 只挡页面、
+      // 不挡兄弟监听器，所以之前一次 F12 会同时开出网页的 devtools 和外壳自己的（用户实测报的）。
+      // 让路而不是抢：屏幕上没有内嵌网页时，F12 仍旧开外壳的 devtools。
+      if (browserView.willHandleDevToolsChord(input)) return;
       event.preventDefault();
       const wc = mainWindow.webContents;
       if (!wc || wc.isDestroyed()) return;

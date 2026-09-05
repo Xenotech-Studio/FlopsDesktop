@@ -54,6 +54,15 @@
       body.row #handle {
         cursor: row-resize;
       }
+      /* 只有轴向、还没收到 side-* 时的兜底（主进程理应两个一起下发，但页面加载与几何下发是
+         两条异步线，宁可先画一条位置可能不完美的线，也别一条都没有 —— 首开 F12 那次就栽在
+         "没有 side-* 就一个 background 规则都不命中"上）。侧别到了会被下面的规则整条覆盖。 */
+      body.col #handle {
+        background: linear-gradient(to right, transparent calc(100% - 1px), var(--line) calc(100% - 1px));
+      }
+      body.row #handle {
+        background: linear-gradient(to bottom, transparent calc(100% - 1px), var(--line) calc(100% - 1px));
+      }
       /* ── 线**贴着 devtools 那一侧**画，不是居中 ────────────────────────────────────
          居中画的话，靠 devtools 那半边剩下的透明像素会透出外壳底色，紧挨着面板就是一条细缝
          （用户实测报的正是它）。贴边之后：devtools 一侧零间隙；余下的透明缓冲全在网页那一侧，

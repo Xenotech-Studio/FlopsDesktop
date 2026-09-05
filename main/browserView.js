@@ -698,7 +698,11 @@ function ensureSplitterView() {
   splitterView.orderDirty = true;
   v.webContents.on("did-finish-load", () => {
     splitterView.ready = true;
-    splitterView.axis = ""; // 重新下发一次轴向
+    // **首开 F12 的坑**：applySplitterBounds 会先于这次 did-finish-load 跑（view 刚建、页面还在载），
+    // 那一轮的类名下发不出去；而它只在"类名变了"时才发，于是页面永远停在 HTML 里那个默认的
+    // class="col" —— 没有 side-* 就没有任何 background 规则，线一条都不画（用户报的"首开没有分界线"）。
+    // 所以：类名照常记在 splitterView.axis 上（不管 ready 与否），页面一就绪就把记着的那份补发。
+    sendSplitterClass(splitterView.axis);
     pushSeamLineColor(); // 内联样式随重载丢了，补一次
   });
   try {
@@ -713,6 +717,15 @@ function raiseSplitterView() {
   try {
     mainWin.contentView.addChildView(splitterView.view); // 重复 add = 提到最顶（同 cornerMasks）
     splitterView.orderDirty = false;
+  } catch (_e) {}
+}
+
+/** 把轴向/侧别类名下发给中缝页面。页面没就绪时不发 —— did-finish-load 会拿 splitterView.axis 补。 */
+function sendSplitterClass(cls) {
+  const v = splitterView.view;
+  if (!v || !splitterView.ready || !cls) return;
+  try {
+    void v.webContents.executeJavaScript(`document.body.className=${JSON.stringify(cls)}`);
   } catch (_e) {}
 }
 
@@ -866,11 +879,10 @@ function applySplitterBounds(rect, axis, full, side) {
   // 那几帧就是一整块灰 —— 正是用户看到的"拖起来变成灰色大矩形"。
   const sideCls = side === "left" ? " side-left" : side === "bottom" ? " side-bottom" : " side-right";
   const wantCls = `${axis === "row" ? "row" : "col"}${sideCls}${splitterView.dragging ? " dragging" : ""}`;
-  if (splitterView.ready && splitterView.axis !== wantCls) {
+  if (splitterView.axis !== wantCls) {
+    // 先记账再下发：页面还没 ready 时也要记住，好让 did-finish-load 补发（见那边的注释）。
     splitterView.axis = wantCls;
-    try {
-      v.webContents.executeJavaScript(`document.body.className=${JSON.stringify(wantCls)}`);
-    } catch (_e) {}
+    if (splitterView.ready) sendSplitterClass(wantCls);
   }
   // 拖拽期间把这条缝**适度**放大来接住鼠标（指针一快就会离开这 3px，原生 view 之间没有 DOM 那种
   // pointer capture）。**只放大成沿缝的一条带，不再铺满整块视口**：铺满意味着这条 view 要在
@@ -5823,4 +5835,8 @@ module.exports = {
   // 兼容旧导出名：释放某对话的浏览器资源。
   destroyGroup: (conversationId) => destroyConversationResources(groupKeyOf(conversationId)),
   getBridgeInfo: () => bridgeInfo,
+  /** 这一下开发者工具快捷键会不会被内嵌浏览器接走？给外壳自己的 F12 处理器让路用
+   *  （main.js 的 before-input-event 与我们挂在同一个 webContents 上，preventDefault 拦不住
+   *  彼此 —— EventEmitter 会把所有监听器都跑一遍，于是一次 F12 开两个 devtools）。 */
+  willHandleDevToolsChord: (input) => !!(isDevToolsChord(input) && presentedWindow()),
 };
