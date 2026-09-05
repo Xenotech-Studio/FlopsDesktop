@@ -346,15 +346,17 @@ export default function ChatTab({
     return () => window.removeEventListener('keydown', onKey);
   }, [conversationList, conversationId, openOrSelectConversation]);
 
-  /** Cmd/Ctrl + 数字 1-9 跳转到第 N 个已打开对话 */
+  /** Cmd/Ctrl + 数字 1-9 跳转到第 N 个已打开对话。折叠的 tab 收起了不占序号——数的是
+   *  「tab 行里正常显示的第几个」，与眼睛看到的顺序一致（Cmd+←→ 仍按完整顺序逐个走）。 */
   useEffect(() => {
     const onKey = (e) => {
       if (!e.metaKey && !e.ctrlKey) return;
       const n = parseInt(e.key, 10);
       if (isNaN(n) || n < 1 || n > 9) return;
-      if (n > conversationList.length) return;
+      const numbered = conversationList.filter((c) => !c.collapsed);
+      if (n > numbered.length) return;
       e.preventDefault();
-      const c = conversationList[n - 1];
+      const c = numbered[n - 1];
       openOrSelectConversation(c.id, c);
     };
     window.addEventListener("keydown", onKey);
