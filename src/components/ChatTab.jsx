@@ -346,22 +346,53 @@ export default function ChatTab({
     return () => window.removeEventListener('keydown', onKey);
   }, [conversationList, conversationId, openOrSelectConversation]);
 
-  /** Cmd/Ctrl + 数字 1-9 跳转到第 N 个已打开对话。折叠的 tab 收起了不占序号——数的是
-   *  「tab 行里正常显示的第几个」，与眼睛看到的顺序一致（Cmd+←→ 仍按完整顺序逐个走）。 */
+  /** Cmd+数字的顺序基准：折叠的 tab 收起了不占序号——数的是「tab 行里正常显示的第几个」，
+   *  与眼睛看到的顺序一致（Cmd+←→ 仍按完整顺序逐个走）。跳转与角标共用这一份，杜绝两套算法漂移。 */
+  const numberedConversations = useMemo(
+    () => conversationList.filter((c) => !c.collapsed),
+    [conversationList],
+  );
+  /** 上面那份的反查表：tab id → 角标数字。Cmd+N 只到 9，第 10 个起没有快捷键也就没有角标。 */
+  const cmdBadgeNumberById = useMemo(() => {
+    const map = new Map();
+    numberedConversations.slice(0, 9).forEach((c, i) => map.set(c.id, i + 1));
+    return map;
+  }, [numberedConversations]);
+
+  /** 按住 Cmd/Ctrl 期间在 tab 上显示角标数字（松开即消失）。与下面 Cmd+数字跳转同一个
+   *  keydown 监听：修饰键状态只有一个来源，不会出现「角标说 3、按下去跳到 4」。 */
+  const [cmdBadgeVisible, setCmdBadgeVisible] = useState(false);
+
+  /** Cmd/Ctrl + 数字 1-9 跳转到第 N 个已打开对话（顺序 = numberedConversations） */
   useEffect(() => {
     const onKey = (e) => {
-      if (!e.metaKey && !e.ctrlKey) return;
+      const held = e.metaKey || e.ctrlKey;
+      // 每次 keydown 都同步一次修饰键状态：按住 Cmd 再按别的键时 held 仍为 true，角标不该闪掉。
+      // 值没变时 React 自行 bail out，不会因为普通打字反复重渲染。
+      setCmdBadgeVisible(held);
+      if (!held) return;
       const n = parseInt(e.key, 10);
       if (isNaN(n) || n < 1 || n > 9) return;
-      const numbered = conversationList.filter((c) => !c.collapsed);
-      if (n > numbered.length) return;
+      if (n > numberedConversations.length) return;
       e.preventDefault();
-      const c = numbered[n - 1];
+      const c = numberedConversations[n - 1];
       openOrSelectConversation(c.id, c);
     };
+    // 松开 Cmd 的那个 keyup 自身 metaKey 已为 false（修饰键 keyup 反映的是键后状态），
+    // 故这里同样只读 e.metaKey/e.ctrlKey，无需按 e.key 分辨是哪颗键。
+    const onKeyUp = (e) => setCmdBadgeVisible(e.metaKey || e.ctrlKey);
+    // Cmd+Tab 切走 / 焦点进 WebContentsView / 原生菜单弹出时 keyup 收不到（本仓 Esc 按住态踩过），
+    // blur 兜底清角标，否则回来后角标永久挂着。
+    const onBlur = () => setCmdBadgeVisible(false);
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [conversationList, openOrSelectConversation]);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [numberedConversations, openOrSelectConversation]);
 
   /** Cmd/Ctrl+R 拦截 Electron 页面刷新 → 改为刷新当前对话 */
   useEffect(() => {
@@ -782,6 +813,8 @@ export default function ChatTab({
                 c.id !== conversationId &&
                 Boolean(panelUnreadById?.[c.id]);
               const tabCollapsed = Boolean(c.collapsed);
+              // 折叠 tab 不在 numberedConversations 里，查表天然拿不到号，无需另加判断
+              const tabCmdBadge = cmdBadgeVisible ? cmdBadgeNumberById.get(c.id) : undefined;
               const tabStatusLabel = tabStreaming
                 ? "回复生成中"
                 : tabHasTasks
@@ -859,6 +892,13 @@ export default function ChatTab({
                   </span>
                   <span className="conversation-tab-close-gradient" />
                 </span>
+                {tabCmdBadge ? (
+                  /* 按住 Cmd/Ctrl 时的快捷键角标：右下角，落在 tab 的 12px 右内边距里，
+                     不与居中偏右的状态槽/关闭 × 打架；层级高于关闭渐变，hover 时不被盖掉。 */
+                  <span className="conversation-tab-cmd-badge" aria-hidden="true">
+                    {tabCmdBadge}
+                  </span>
+                ) : null}
                 </>
                 )}
               </button>

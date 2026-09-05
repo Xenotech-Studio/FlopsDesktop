@@ -2729,6 +2729,29 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   display: block;
 }
 
+/* 按住 Cmd/Ctrl 时出现的快捷键角标（第 N 个未折叠 tab = Cmd+N）。贴右下角，整体落在
+   tab 的 12px 右内边距内：标题文字到不了这里，状态槽/关闭 × 是居中偏右（图标右缘距 tab
+   右缘 8px），故三者互不压盖。z-index 高于关闭渐变(0)与 ×(2)，hover 时角标仍看得见。
+   与状态点同风格：纯扁平、无底片无渐变，靠 currentColor + 透明度压低存在感。 */
+.conversation-tab-cmd-badge {
+  position: absolute;
+  right: 2px;
+  bottom: 1px;
+  z-index: 3;
+  font-size: 9px;
+  line-height: 1;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: inherit;
+  /* 压低但要读得清：这颗角标存在的意义就是被看清「按 Cmd+几」，太淡等于没有。
+     选中态底色更实（黑/气泡色），字再提一档才与未选中观感齐平。 */
+  opacity: 0.75;
+  pointer-events: none;
+}
+.conversation-tab.is-active .conversation-tab-cmd-badge {
+  opacity: 0.85;
+}
+
 /* 聊天区 header tab 右键菜单 */
 .conversation-tab-context-menu {
   position: fixed;
