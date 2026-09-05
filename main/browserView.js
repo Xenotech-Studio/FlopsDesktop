@@ -678,6 +678,8 @@ const splitterView = {
   /** 那条线的颜色：从 devtools 顶栏量回来的（见 SEAM_LINE_COLOR_JS），null = 还没量到，
    *  页面用自己那套 @media 兜底值。 */
   lineColor: null,
+  /** 拖拽期间已下发的「线在放大带里的偏移」（px）；null = 还没发过。 */
+  linePos: null,
 };
 
 function ensureSplitterView() {
@@ -703,6 +705,7 @@ function ensureSplitterView() {
     // class="col" —— 没有 side-* 就没有任何 background 规则，线一条都不画（用户报的"首开没有分界线"）。
     // 所以：类名照常记在 splitterView.axis 上（不管 ready 与否），页面一就绪就把记着的那份补发。
     sendSplitterClass(splitterView.axis);
+    splitterView.linePos = null; // 内联的 --line-pos 随重载没了，下一帧重发
     pushSeamLineColor(); // 内联样式随重载丢了，补一次
   });
   try {
@@ -777,6 +780,23 @@ const SEAM_LINE_COLOR_JS = `(() => {
 function looksLikeCssColor(s) {
   const v = String(s || "").trim();
   return !!v && v.length < 120 && /^[#a-z0-9(),.%/\s-]+$/i.test(v) && !/[;{}<>]/.test(v);
+}
+
+/** 拖拽期间告诉页面「那条线该画在这条放大带的第几个像素」。
+ *
+ *  静止态页面自己就知道（线贴着 devtools 那一侧，见 side-* 规则）；一旦放大成带，页面的坐标系
+ *  与真实中缝就脱钩了 —— 几何只有主进程手里有。所以逐帧把带内偏移发过去：
+ *    offset = 真实中缝在带里的位置，再加上"线在中缝里的位置"（右/下停靠贴末像素，左停靠贴首像素）。
+ *  值没变就不发（夹到上下限时中缝不动，这里自然也静默）。 */
+function sendSplitterLinePos(offset, side) {
+  const v = splitterView.view;
+  if (!v || !splitterView.ready) return;
+  const px = Math.max(0, Math.round(offset) + (side === "left" ? 0 : SPLITTER_THICKNESS - 1));
+  if (splitterView.linePos === px) return;
+  splitterView.linePos = px;
+  try {
+    v.webContents.send("cobrowserSplitter:line", px);
+  } catch (_e) {}
 }
 
 /** 把当前线色下发给中缝页面。内联在 :root 上，压过页面里那两条 @media 兜底规则。 */
@@ -890,6 +910,8 @@ function applySplitterBounds(rect, axis, full, side) {
   // 看清两边宽度的时候。带宽 ±DRAG_BAND 足够跟上正常拖速，视觉影响也只在缝附近。
   const band = splitterView.dragging && full ? dragBandRect(rect, axis, full) : null;
   const target = band || rect;
+  // 线的位置**先于**几何下发，理由同类名：反过来的话会有几帧线还停在上一处。
+  if (band) sendSplitterLinePos(axis === "row" ? rect.y - band.y : rect.x - band.x, side);
   try {
     v.setBounds(roundRect(target));
     v.setVisible(true);

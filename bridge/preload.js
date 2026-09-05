@@ -433,12 +433,15 @@ contextBridge.exposeInMainWorld("cobrowserChrome", {
 });
 
 // ── window.cobrowserSplitter：网页 ↔ devtools 中缝拖拽条的桥 ────────────────────
-// 只给 bridge/cobrowser-splitter.html 那个 6px 的原生 view 用。坐标一律是屏幕坐标
-// （拖拽期间那条 view 会被主进程临时放大成整块视口，页面内坐标系不可靠）。
+// 只给 bridge/cobrowser-splitter.html 那条窄原生 view 用。坐标一律是屏幕坐标
+// （拖拽期间那条 view 会被主进程临时放大成沿缝的一条带，页面内坐标系不可靠）。
 contextBridge.exposeInMainWorld("cobrowserSplitter", {
   begin: (p) => ipcRenderer.send("cobrowserSplitter:begin", p),
   move: (p) => ipcRenderer.send("cobrowserSplitter:move", p),
   end: (p) => ipcRenderer.send("cobrowserSplitter:end", p),
+  /** 拖拽期间主进程逐帧下发「那条线该画在这条放大带的第几个像素」（带内偏移，px）。
+   *  放大之后页面自己算不出真实中缝在哪 —— 几何只有主进程知道。 */
+  onLine: (cb) => ipcRenderer.on("cobrowserSplitter:line", (_e, px) => cb(px)),
 });
 
 // ── window.localSettings：本地偏好统一门面 ─────────────────────────────

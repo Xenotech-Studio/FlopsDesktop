@@ -19,9 +19,10 @@
            · "平时太粗" —— 之前整条 6px 都铺了底色，看着就是一条粗灰带。现在底色只铺在
              紧贴 devtools 那一侧的 1px 上（linear-gradient 精确着色），观感就是一条细线。
            · "拖起来变成灰色大矩形" —— 拖拽时主进程会把这条 view 放大来接住鼠标，而放大后
-             整块都被底色填满了。所以：**静止态也不给 body 铺底**，底色只由那 1px 的渐变提供；
-             拖拽态连那 1px 都不画（下面 body.dragging），于是无论放大到多少、无论这个 view 的
-             透明有没有真的合成，最坏情况也只是一块**没有任何着色的**区域。 */
+             整块都被底色填满了。所以：**任何时候都不给 body 铺底**，着色只由那 1px 的渐变提供，
+             放大到多少都只有这一条线。
+           · "拖的过程中分界线消失了" —— 上一版拖拽态干脆一个像素都不画。现在改成**照画那一条**，
+             位置由主进程逐帧下发（见下面 body.dragging 那几条与 --line-pos）。 */
       html,
       body {
         margin: 0;
@@ -87,13 +88,33 @@
       body.side-bottom #handle:hover {
         background: linear-gradient(to bottom, transparent calc(100% - 2px), var(--accent) calc(100% - 2px));
       }
-      /* 拖拽中：view 被放大成沿缝 ±30px 的带来接住鼠标。这时**一个像素都不画** ——
-         放大后的中点未必还是真正的缝（贴边时带会被裁剪），画线反而误导；而且不画就意味着
-         即使这个 view 的透明没能合成，也不会出现用户报的那块灰矩形。
-         真正的边界这时由两侧 view 自己的边缘呈现（每帧跟手重排）。 */
+      /* 拖拽中：view 被放大成沿缝 ±30px 的带来接住鼠标。这时**只画那一条线，别的一律不画**：
+         · 整条带铺底色 = 用户报过的"拖起来变成一个灰色大矩形"；
+         · 一个像素都不画 = 用户报过的"拖的过程中分界线消失了"。
+         放大之后页面自己算不出真实中缝在带里的哪个位置（几何只有主进程知道），所以由主进程
+         逐帧下发 --line-pos（带内偏移，px；已含"线贴 devtools 那一侧"的那点位移）。
+         夹到上下限时中缝不动，下发的值也不动，线自然停住。 */
       body.dragging #handle,
       body.dragging {
-        background: transparent !important;
+        background: none !important;
+      }
+      body.dragging.col #handle {
+        background: linear-gradient(
+          to right,
+          transparent var(--line-pos, 0px),
+          var(--line) var(--line-pos, 0px),
+          var(--line) calc(var(--line-pos, 0px) + 1px),
+          transparent calc(var(--line-pos, 0px) + 1px)
+        ) !important;
+      }
+      body.dragging.row #handle {
+        background: linear-gradient(
+          to bottom,
+          transparent var(--line-pos, 0px),
+          var(--line) var(--line-pos, 0px),
+          var(--line) calc(var(--line-pos, 0px) + 1px),
+          transparent calc(var(--line-pos, 0px) + 1px)
+        ) !important;
       }
     </style>
   </head>
@@ -103,6 +124,11 @@
       (() => {
         const api = window.cobrowserSplitter || null;
         const handle = document.getElementById("handle");
+        // 拖拽期间线画在哪，由主进程逐帧告诉我们（见上面 body.dragging 那几条规则）。
+        try {
+          if (api && api.onLine)
+            api.onLine((px) => document.documentElement.style.setProperty("--line-pos", (Number(px) || 0) + "px"));
+        } catch (_e) {}
         let dragging = false;
         const pt = (e) => ({ screenX: e.screenX, screenY: e.screenY });
         handle.addEventListener("mousedown", (e) => {
