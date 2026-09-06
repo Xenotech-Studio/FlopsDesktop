@@ -61,6 +61,8 @@ export default function CobrowserDeviceBar() {
     device: null,
     zoomMode: "fit",
     zoom: 1,
+    requested: null,
+    capped: false,
     viewport: null,
     presets: [],
     ladder: [0.5, 0.75, 1, 1.25, 1.5],
@@ -95,8 +97,9 @@ export default function CobrowserDeviceBar() {
 
   if (!state.emulating) return null;
 
-  const vp = state.viewport;
-  const zoomValue = state.zoomMode === "fit" ? "fit" : String(Math.round(state.zoom * 100) / 100);
+  // 选中项是**用户点的那一档**（不是实际生效的倍率）：装不下被夹小时，选择框仍停在他选的那个数，
+  // 实际值另外标出来 —— 否则会出现"选了 150% 却跳回 92%"的诡异回弹。
+  const zoomValue = state.requested == null ? "fit" : String(Math.round(state.requested * 100) / 100);
   const knownPreset = state.presets.some((p) => p.id === dev.id);
 
   return (
@@ -148,10 +151,10 @@ export default function CobrowserDeviceBar() {
       </select>
 
       <span className="cbdev-spacer" />
-      {/* 手动倍率下设备装不进面板时，实际视口会小于标称尺寸（主进程 deviceViewMetrics 的取舍：
-          宁可视口跟着缩，也不把下半截切掉看不见）—— 不一样就标出来，免得输入框骗人。 */}
+      {/* 视口永远等于上面那两个输入框的数（页面按真实设备宽排版，不会被面板压扁）；
+          手动倍率装不下时主进程会把倍率夹到"整台装得下"，这里如实标出实际值。 */}
       <span className="cbdev-hint">
-        {vp && (vp.w !== dev.w || vp.h !== dev.h) ? `视口 ${vp.w}×${vp.h} · ` : ""}
+        {state.capped ? `装不下 · 实际 ${Math.round(state.zoom * 100)}% · ` : ""}
         {dev.dpr ? `DPR ${dev.dpr}` : ""}
       </span>
 

@@ -666,35 +666,44 @@ function deviceOf(win) {
  *
  *  于是关系恒为：view = 视口 × scale，metrics.scale = 我们说的"显示缩放"，zoomFactor 一律 1
  *  （全局那档缩放在模拟态下让位，两个一起写会叠乘）。 */
-function deviceZoomOf(win, area) {
-  const d = deviceOf(win);
-  const want = win._deviceZoom;
-  if (typeof want === "number" && want > 0) return want;
-  if (!area || !hasArea(area)) return 1;
-  // "适应"：整台设备完整装进这块地方，最多 1:1（不放大）
-  return Math.max(0.25, Math.min(1, area.width / d.w, area.height / d.h));
+/** 这块地方最多能把设备缩放到多大还完整装得下。 */
+function deviceFitScale(d, area) {
+  if (!area || !hasArea(area) || !(d.w > 0) || !(d.h > 0)) return 1;
+  return Math.min(area.width / d.w, area.height / d.h);
 }
 
 function deviceLayout(rect, win) {
   const bar = { x: rect.x, y: rect.y, width: rect.width, height: Math.min(DEVICE_BAR_H, rect.height) };
   const area = { x: rect.x, y: rect.y + bar.height, width: rect.width, height: Math.max(0, rect.height - bar.height) };
   const d = deviceOf(win);
-  const zoom = deviceZoomOf(win, area);
-  const fw = Math.min(area.width, Math.round(d.w * zoom));
-  const fh = Math.min(area.height, Math.round(d.h * zoom));
+  const fit = deviceFitScale(d, area);
+  // "适应" = 装得下的最大倍率，但不放大过 1:1；手动档 = 用户选的那个数。
+  const want = typeof win._deviceZoom === "number" && win._deviceZoom > 0 ? win._deviceZoom : Math.min(1, fit);
+  // **手动档也夹到装得下为止。** 超出去只有两种下场：要么画面被面板裁掉（用户报的"戳出去"），
+  // 要么像上一版那样把视口压小去迁就面板（用户报的"内容扁了"）—— 两个都不能要。
+  // 想真的"超出 + 滚动"就得用 metrics 的 viewport 子矩形渲染，实测**点击坐标会错**
+  // （偏移 y=300 后点 view 的 (100,100)，页面收到的还是 (100,100)，既没缩放也没偏移），
+  // 一个点不准的浏览器没法用，所以这条路不走。
+  const zoom = Math.max(0.1, Math.min(want, fit));
+  const fw = Math.max(1, Math.min(area.width, Math.round(d.w * zoom)));
+  const fh = Math.max(1, Math.min(area.height, Math.round(d.h * zoom)));
   const frame = {
     x: area.x + Math.round((area.width - fw) / 2),
     y: area.y + Math.round((area.height - fh) / 2),
     width: fw,
     height: fh,
   };
-  return { bar, area, frame, zoom };
+  return { bar, area, frame, zoom, want, capped: want - zoom > 0.005 };
 }
 
 /** 开着设备模拟时，网页 view 收成居中的那块设备画面（四周留白露出外壳底色 = Chrome 那圈灰）。 */
 function deviceFrameRect(rect, win) {
   if (!win || !win._deviceEmulation || !hasArea(rect)) return rect;
-  return deviceLayout(rect, win).frame;
+  const L = deviceLayout(rect, win);
+  // 算出来的实际倍率记下来给设备栏显示（present 那边拿不到面板矩形，自己算不了）
+  win._deviceZoomEff = L.zoom;
+  win._deviceZoomCapped = L.capped;
+  return L.frame;
 }
 
 /** 一次算齐：网页矩形、devtools 矩形、中缝矩形、拖拽轴向。**分栏几何的唯一出处**——
@@ -1698,20 +1707,38 @@ function deviceViewMetrics(win) {
   try {
     b = win.view.getBounds();
   } catch (_e) {}
-  // "适应"档的倍率是 deviceLayout 按可用区域算出来的，这里从 view 反推（frame = round(设备宽×zoom)）。
-  const zoom =
-    typeof win._deviceZoom === "number" && win._deviceZoom > 0
-      ? win._deviceZoom
-      : b && b.width > 0 && d.w > 0
-        ? b.width / d.w
-        : 1;
-  // 视口 = view ÷ 倍率。装得下时它就是设备标称尺寸（差 1px 以内按标称算，免得 round 抖）；
-  // 手动倍率下装不进面板时视口跟着缩 —— 宁可手机矮一截，也不要**画面被裁在面板边上**
-  // （用户报的"戳到 cobrowser 之外"就是裁剪的观感）。
-  const near = (raw, nominal) => (Math.abs(raw - nominal) <= 1 ? nominal : raw);
-  const w = b && b.width > 0 ? Math.max(1, near(Math.round(b.width / zoom), d.w)) : d.w;
-  const h = b && b.height > 0 ? Math.max(1, near(Math.round(b.height / zoom), d.h)) : d.h;
-  return { zoom, width: w, height: h, dpr: d.dpr };
+  // 倍率从 view 反推（frame = round(设备宽 × zoom)，见 deviceLayout），这样与实际几何严格一致。
+  const zoom = b && b.width > 0 && d.w > 0 ? b.width / d.w : 1;
+  // **视口恒等于用户设定的设备尺寸**，绝不跟着面板缩：一缩页面就按更窄的版面重排，
+  // 内容当场变形（用户报的"内容按剩下的区域排版、扁了"就是上一版这么干的）。
+  // 装不下由 deviceLayout 夹倍率来解决，不动视口。
+  return { zoom, width: d.w, height: d.h, dpr: d.dpr };
+}
+
+/** 下完 metrics 之后把 view 的尺寸抖一下（-1px 再回来）。
+ *
+ *  **不抖 scale 就不生效。** 实测（右下角放 marker，看得见才算真缩放）：
+ *    首次下发（此前刚改过 view 尺寸）→ 生效；
+ *    clear 之后原样重下、view 尺寸没变      → **不生效，只裁剪**；
+ *    页面重载后重下（= 我们导航后补发那条路）→ **不生效**；
+ *    重下两次                              → 仍不生效；
+ *    重下之后把 view 尺寸抖一下              → 生效。
+ *  也就是说 Chromium 是在**尺寸变化**那一刻才把 scale 纳入合成的。用户报的"改百分比没缩小 /
+ *  画面戳出去"，除了语义问题，还有一半是这个：开模拟时我们会重载页面，重载后补发的那次就哑了。 */
+function nudgeDeviceView(win) {
+  let b = null;
+  try {
+    b = win.view.getBounds();
+  } catch (_e) {}
+  if (!hasArea(b)) return;
+  try {
+    win.view.setBounds({ ...b, width: Math.max(1, b.width - 1) });
+  } catch (_e) {}
+  setTimeout(() => {
+    try {
+      if (win.view && !win.view.webContents.isDestroyed()) win.view.setBounds(b);
+    } catch (_e) {}
+  }, 30);
 }
 
 /** applyBounds 每帧都会走到，所以算出来一样就不发。 */
@@ -1727,7 +1754,9 @@ function syncDeviceMetrics(win) {
     deviceScaleFactor: m.dpr,
     mobile: true,
     scale: m.zoom, // ← 缩放就靠它（对照实测见 deviceLayout 上面那段）
-  }).catch(() => {});
+  })
+    .then(() => nudgeDeviceView(win)) // ← 抖一下 scale 才真的进合成，见 nudgeDeviceView
+    .catch(() => {});
   applyZoom(win); // 模拟态下把 zoomFactor 摁回 1，别和 scale 叠乘
 }
 
@@ -1805,7 +1834,7 @@ async function setDeviceSpec(win, spec) {
   return true;
 }
 
-/** 显示缩放。"fit" = 整台设备装进可用区域（见 deviceZoomOf）。 */
+/** 显示缩放。"fit" = 整台设备装进可用区域；手动档装不下时会被夹小（见 deviceLayout）。 */
 function setDeviceZoom(win, zoom) {
   if (!win || !win._deviceEmulation) return false;
   win._deviceZoom = zoom === "fit" ? "fit" : Math.max(0.25, Math.min(3, Number(zoom) || 1));
@@ -2196,10 +2225,13 @@ function sendDevicePresent() {
   const payload = {
     emulating,
     device: d ? { id: d.id, w: d.w, h: d.h, dpr: d.dpr } : null,
-    // 实际视口：手动倍率下装不下时会小于标称，栏里标出来（见 deviceViewMetrics）
-    viewport: m ? { w: m.width, h: m.height } : null,
+    viewport: m ? { w: m.width, h: m.height } : null, // 恒等于设备标称尺寸（见 deviceViewMetrics）
     zoomMode: emulating ? (win._deviceZoom === "fit" ? "fit" : "manual") : "fit",
-    zoom: m ? m.zoom : 1, // 实际生效的倍率（"适应"时是算出来的那个）
+    /** 用户点的那一档（"适应"时为 null）。 */
+    requested: emulating && typeof win._deviceZoom === "number" ? win._deviceZoom : null,
+    /** 实际生效的倍率：手动档装不下时会被夹小，栏里要如实标出来。 */
+    zoom: m ? m.zoom : 1,
+    capped: !!(emulating && win._deviceZoomCapped),
     presets: DEVICE_PRESETS.map((x) => ({ id: x.id, label: x.label, w: x.w, h: x.h })),
     ladder: DEVICE_ZOOM_LADDER,
   };
@@ -2244,7 +2276,9 @@ function applyDeviceBarBounds(rect) {
   // 其余每帧（比如拖中缝）算出来的 key 一样，就不发 —— applyBounds 是热路径。
   const win = presentedWindow();
   const d = win && win._deviceEmulation ? deviceOf(win) : null;
-  const key = d ? `${win.id}|${d.id}|${d.w}x${d.h}|${win._deviceZoom}|${rect.width}x${rect.height}` : "";
+  const key = d
+    ? `${win.id}|${d.id}|${d.w}x${d.h}|${win._deviceZoom}|${Math.round((win._deviceZoomEff || 0) * 1000)}|${rect.width}x${rect.height}`
+    : "";
   if (key && deviceBarView.presentKey !== key) {
     deviceBarView.presentKey = key;
     sendDevicePresent();
