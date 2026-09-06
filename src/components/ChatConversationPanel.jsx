@@ -661,6 +661,12 @@ function ChatConversationPanel({
    *  本地已有内容、需保留（见 hydrateFromServerConversation 的空读守卫）。 */
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
+  /** 挂起态敏感确认卡的响应式重建（对齐 web Chat.jsx:3989 的 useEffect）：hydrate 时把 GET 附带的
+   *  pending_safety_review 存进此 state；下面的 effect 一旦它变化就把对应 tool block 标 awaiting_confirmation
+   *  出确认按钮。此前 Desktop 只在 getConversation 一次性 hydrate（applyPendingUserInteractionToLocal）里应用，
+   *  非响应式 → 挂起态在非全量 hydrate 的路径（如续起流式中途、轻量刷新）到达时确认卡不重建、按钮不出现，
+   *  用户以为卡死（web 有响应式 effect 故正常）。 */
+  const [pendingSafetyReview, setPendingSafetyReview] = useState(null);
   const [rawServerMessages, setRawServerMessages] = useState([]);
   /** 重新回复非最新 user 命中 server 409 安全闸时弹的自定义确认 modal；null = 关闭。
    *  shape: { detail, afterUserIndex, editedPayload } */
@@ -1242,6 +1248,49 @@ function ChatConversationPanel({
 
   const panelIdRef = useRef(panelId);
   panelIdRef.current = panelId;
+  // 挂起态敏感确认卡的响应式重建（对齐 web Chat.jsx:3989）：pendingSafetyReview 一变（GET/续起刷新带来的
+  // psr）就把对应 tool block 标 awaiting_confirmation + review_id，ToolCardFrame 据此出「允许/拒绝」按钮。
+  // 全量 hydrate 那次已在 applyPendingUserInteractionToLocal(4089) 里应用过；本 effect 兜住「psr 在非全量
+  // hydrate 路径到达 / messages 被后续覆盖」时 Desktop 之前不重建、按钮不出现的缺口（web 一直有此 effect）。
+  useEffect(() => {
+    const psr = pendingSafetyReview;
+    if (!psr?.review_id || !psr?.tool_call_id) return;
+    const tcid = String(psr.tool_call_id);
+    const cid = String(panelIdRef.current || "").trim();
+    setMessages((prev) => {
+      if (!Array.isArray(prev)) return prev;
+      let anyChanged = false;
+      const next = prev.map((msg) => {
+        if (!Array.isArray(msg?.blocks)) return msg;
+        let changed = false;
+        const blocks = msg.blocks.map((b) => {
+          if (
+            b?.type === "tool" &&
+            String(b.tool_call_id || "") === tcid &&
+            b.status !== "awaiting_confirmation"
+          ) {
+            changed = true;
+            return {
+              ...b,
+              status: "awaiting_confirmation",
+              review_id: psr.review_id,
+              conversation_id: cid,
+              review: psr.review,
+              command: psr.command ?? b.command,
+              cwd: psr.cwd ?? b.cwd,
+            };
+          }
+          return b;
+        });
+        if (changed) {
+          anyChanged = true;
+          return { ...msg, blocks };
+        }
+        return msg;
+      });
+      return anyChanged ? next : prev; // 无匹配/已是 awaiting → 返回原引用，不触发无谓 re-render / 循环
+    });
+  }, [pendingSafetyReview?.review_id, pendingSafetyReview?.tool_call_id]);
   const getAuthHeadersRef = useRef(getAuthHeaders);
   getAuthHeadersRef.current = getAuthHeaders;
   const getServerBaseUrlRef = useRef(getServerBaseUrl);
@@ -4171,6 +4220,9 @@ function ChatConversationPanel({
         setConversationMentionedDevices(Array.isArray(conv.mentioned_devices) ? conv.mentioned_devices : []);
         setConversationDefaultDeviceId(readConvDefaultDeviceId(conv));
         setConversationExecutorDeviceNames(readConvExecutorDeviceNames(conv));
+        // 存进响应式 state：即使这次 setMessages(local) 之后又有别的路径覆盖 messages，下面的 effect
+        // 也会据此把敏感确认卡重新标出来（对齐 web：conversation 存 state + useEffect 响应 psr 变化）。
+        setPendingSafetyReview(conv?.pending_safety_review || null);
         const arid = conv?.active_chat_v2_run_id;
         serverActiveChatV2RunIdRef.current =
           typeof arid === "string" && arid.trim() ? arid.trim() : null;
@@ -5027,6 +5079,11 @@ function ChatConversationPanel({
               // 按 run 边界截断：只砍 active run 的 partial（SSE replay 重填），保留挂起轮 A 等其它 run 内容。
               localMessages = truncateMessagesAfterLastUser(localMessages, conv.active_chat_v2_run_id.trim());
             }
+            // 冷开 boot 路径同样接线挂起确认卡（对齐 hydrateFromServerConversation:4101/4141）：
+            // 存进响应式 state 供 effect 兜底，并在建好的 localMessages 上按 tool_call_id 就地把待确认的
+            // 敏感/授权 tool block 重建成可点卡——否则冷开挂起（子）对话时确认按钮永不出现（boot 路径此前漏接）。
+            setPendingSafetyReview(conv?.pending_safety_review || null);
+            localMessages = applyPendingUserInteractionToLocal(localMessages, conv, panelId);
             setMessages(localMessages);
             // 消息已就绪即可显示，不再等 CoWriter 布局水合（那是又一次远程往返，~1s）。
             // 提前清 bootLoading：聊天先出来，文档面板由下方 hydrate 完成后再渐进挂上。
