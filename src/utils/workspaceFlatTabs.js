@@ -1,0 +1,135 @@
+/**
+ * 工作区「扁平 tab 列表」——把四个 coxx 模式当作**一个整体有序列表**。
+ *
+ * 设计对标移动端走马灯（FlopsMobile `src/utils/collabLayout.ts` 的 `collabTabs()`）：
+ * 那边把所有模式的打开项按模式顺序摊成一个一维数组，塞进**单个** PagerView。于是
+ * 「模式内换 tab」与「跨到下一个模式」根本不是两件事，而是同一个 `index ± 1` ——
+ * 移动端整份代码里没有任何 nextMode / 边界交接分支，跨模式是扁平化的结构性副产品。
+ * 这里照搬那个模型，让 ⌘⇧← / ⌘⇧→ 在桌面端得到同一套语义。
+ *
+ * ── 语义（每一条都有对应单测，见 __tests__/workspaceFlatTabs.test.js）────────────
+ *  · 顺序：coplanner → cowriter → cocoder → cobrowser（见 WORKSPACE_FLAT_MODES）。
+ *  · 只收 activeModes 里的模式（= 面板的 activeLeftPaneModes，「当前有打开项」）。
+ *    没打开过的模式压根不在列表里，走不进去 —— 与模式切换器胶囊显示的那几格一致。
+ *  · **在 activeModes 里但一项都没有的模式，占一个 placeholder 格**。这是本文件相对
+ *    移动端唯一的刻意偏离：移动端空桶模式直接消失（`collabTabs` 里 for 循环 push 0 次），
+ *    桌面端不能这么做 —— 「cocoder 开了 root 但零个文件 tab」是真实存在的状态，贡献 0 格
+ *    的话那个模式既进不去也出不来。给它留一格，切过去即可，不再选中任何具体项。
+ *  · 两端夹死，**不循环**（对标移动端：pager 底层在 0 / count-1 自然夹住，全仓无 wrap 逻辑）。
+ *
+ * 本文件**零依赖、纯函数**：既是为了可单测（node --test 直接跑），也是为了让模式顺序
+ * 这个「单一事实来源」不反向依赖任何组件。sidebarModes.js 反过来按这里的顺序排列。
+ */
+
+/**
+ * 四个 coxx 模式的规范顺序（左 → 右），整个工作区导航的单一事实来源。
+ *
+ * 与移动端 `MOBILE_COLLAB_MODES` 逐项一致。移动端注释里记的理由同样适用：coplanner 排最左，
+ * 因为项目是「这次协同在做什么」的总纲，文档 / 代码 / 浏览器都是它下面的具体材料，
+ * 从左往右正好是从纲到目。
+ *
+ * ⚠️ 不要和服务端 `LAYOUT_MODES`（cowriter 在前）搞混：那个是落库桶的优先级口径，
+ * 与这里的**视觉顺序**是两码事。移动端同样把两份常量刻意分开（collabLayout.ts:22 vs :39），
+ * 并在注释里写明不许合并。
+ */
+export const WORKSPACE_FLAT_MODES = ["coplanner", "cowriter", "cocoder", "cobrowser"];
+
+/** tab 身份 = (mode, id) 压成字符串。对标移动端 `collabTabKey`：`${mode}:${id}`。
+ *  placeholder 格的 id 为空串，于是 key 形如 `cocoder:` —— 与移动端占位格写法一致。 */
+export function flatTabKey(mode, id) {
+  return `${String(mode || "")}:${String(id == null ? "" : id)}`;
+}
+
+/** 打开项列表规范化：去空白、去空、去重且**保序**。对标移动端 hydrate 里的 `norm()`。
+ *  去重不是洁癖：列表来自若干条独立的落库 / 回填路径，重复 id 会让同一格在导航里出现两次，
+ *  ⌘⇧→ 于是「按一下没动」。 */
+function normIds(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const x of raw) {
+    const s = String(x == null ? "" : x).trim();
+    if (!s || seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+  }
+  return out;
+}
+
+/**
+ * 摊平成一维 tab 列表。
+ *
+ * @param {object} state
+ *   - `activeModes`: string[]，**当集合用**（顺序无关，顺序一律以 WORKSPACE_FLAT_MODES 为准，
+ *      与 SidebarModeSwitcher 的 `SIDEBAR_MODES.filter(...)` 口径相同）
+ *   - `mode`: string，当前可见模式（chatLayoutMode）
+ *   - `[modeKey]`: `{ ids: string[], activeId: string|null }`，每个模式的**顶部 tab 条**列表
+ *
+ * 刻意不认识任何一种 tab 的**类型**：cocoder 那一格传进来的就是顶部 tab 条的 key 列表
+ * （当前是文件 + Git Graph），日后顶部条加了别的类型，只要它进了那个列表就自动被遍历到，
+ * 这里一行都不用改。
+ *
+ * @returns {{mode: string, id: string, key: string, placeholder: boolean}[]}
+ */
+export function workspaceFlatTabs(state) {
+  const active = new Set(Array.isArray(state?.activeModes) ? state.activeModes.map((m) => String(m || "")) : []);
+  const out = [];
+  for (const mode of WORKSPACE_FLAT_MODES) {
+    if (!active.has(mode)) continue;
+    const ids = normIds(state?.[mode]?.ids);
+    if (ids.length === 0) {
+      out.push({ mode, id: "", key: flatTabKey(mode, ""), placeholder: true });
+      continue;
+    }
+    for (const id of ids) out.push({ mode, id, key: flatTabKey(mode, id), placeholder: false });
+  }
+  return out;
+}
+
+/**
+ * 当前落点在扁平列表里的 key；不在列表里时返回 null。
+ *
+ * 对标移动端 `activeCollabTabKey()`，但**不做跨模式兜底**：移动端那份在 active 模式桶为空时
+ * 会回落到别的模式（因为走马灯必须始终停在某一页上，没有「无选中」这个状态）；桌面端的左区
+ * 允许 chatLayoutMode = "default"（左区整个不显示），此时返回 null 让导航安静地不动，
+ * 比擅自把用户弹进某个模式要克制。
+ *
+ * 模式在列表里、但 activeId 对不上任何一格时（刚关掉当前项、落库回填慢了一拍），
+ * 回落到该模式的第一格 —— 保证只要模式可见就一定有锚点，⌘⇧→ 不会因为对不上而失灵。
+ */
+export function activeFlatTabKey(state) {
+  const tabs = workspaceFlatTabs(state);
+  if (tabs.length === 0) return null;
+  const mode = String(state?.mode || "").trim();
+  if (!mode) return null;
+  const inMode = tabs.filter((t) => t.mode === mode);
+  if (inMode.length === 0) return null;
+  const activeId = String(state?.[mode]?.activeId == null ? "" : state[mode].activeId).trim();
+  const hit = activeId ? inMode.find((t) => t.id === activeId) : null;
+  return (hit || inMode[0]).key;
+}
+
+/**
+ * 规划一次 ⌘⇧← / ⌘⇧→。
+ *
+ * @param {object} state 同 workspaceFlatTabs
+ * @param {number} delta 负数 = 向左，正数 = 向右
+ * @returns {{handled: boolean, tab: object|null}}
+ *   - `handled`：这次按键**属于工作区导航**，调用方应当 preventDefault。
+ *     注意它在「已经到头、动不了」时**依然为 true** —— 到头了就该原地不动，
+ *     而不是把按键漏给下层（漏下去会变成编辑器的「选到行首」，同一个键时灵时不灵最难用）。
+ *     只有在压根没有工作区可导航（列表空 / 当前模式不在列表里，如 default 态）时才 false，
+ *     那种情况下这个键不归我们管，原样放行。
+ *   - `tab`：要落到的那一格；已到两端则为 null（夹死，不循环）。
+ */
+export function planFlatTabStep(state, delta) {
+  const tabs = workspaceFlatTabs(state);
+  if (tabs.length === 0) return { handled: false, tab: null };
+  const key = activeFlatTabKey(state);
+  if (!key) return { handled: false, tab: null };
+  const idx = tabs.findIndex((t) => t.key === key);
+  if (idx < 0) return { handled: false, tab: null };
+  const next = idx + (delta < 0 ? -1 : 1);
+  if (next < 0 || next >= tabs.length) return { handled: true, tab: null };
+  return { handled: true, tab: tabs[next] };
+}
