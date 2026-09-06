@@ -202,6 +202,10 @@ export default function CobrowserPane({
   reflowSignal = 0,
   /** 会话（用于跨机检测：session.device_id = 本机 executor id；并拉取在线执行端能力） */
   session = null,
+  /** 上报标签条给宿主的工作区导航（⌘⇧←→ 把四个 coxx 模式当整体列表走，见 utils/workspaceFlatTabs.js）。
+   *  形参：{ keys: globalId[], activeKey: globalId|null, select(globalId) }。
+   *  标签条的真身在主进程（按 conversationId 分组广播），宿主拿不到，只能由本组件递上去。 */
+  onNavStateChange = null,
 }) {
   const api = typeof window !== "undefined" ? window.flopsCore : null;
   const browser = api && api.browser ? api.browser : null;
@@ -1155,6 +1159,36 @@ export default function CobrowserPane({
     },
     [sendCmd, onGhostClick],
   );
+
+  /** 按 globalId 选中某个标签（宿主的 ⌘⇧←→ 走到 cobrowser 的某一格时下发）。
+   *  刻意复用 onTabClick 而不是直接发 tab.activate：本机 / 远端 / 影子三种标签的落点逻辑
+   *  （切前台 vs 恢复 session vs 切查看目标）全在那里，绕过去就得把它重写一遍。
+   *  经 allTabsRef 现读列表，不进依赖数组 —— 否则每次轮询换新数组都要重建回调。 */
+  const selectTabByGlobalId = useCallback(
+    (globalId) => {
+      const gid = String(globalId || "").trim();
+      if (!gid) return;
+      const t = (allTabsRef.current || []).find((x) => x.globalId === gid);
+      if (t) onTabClick(t);
+    },
+    [onTabClick],
+  );
+
+  /** 标签条快照上报给宿主。宿主只在按键那一刻读它，故这里给的是 ref 友好的纯数据 + 一个入口函数。
+   *  activeKey 的判据与标签条高亮 (`selected`) 完全一致：必须是本机那一格且 localId 命中 activeId，
+   *  两处口径不同就会出现「高亮在 A、⌘⇧→ 却从 B 开始走」。 */
+  const onNavStateChangeRef = useRef(onNavStateChange);
+  onNavStateChangeRef.current = onNavStateChange;
+  useEffect(() => {
+    const cb = onNavStateChangeRef.current;
+    if (typeof cb !== "function") return;
+    const activeTab = allTabs.find((t) => t.isCurrentDevice && t.localId === activeId);
+    cb({
+      keys: allTabs.map((t) => t.globalId),
+      activeKey: activeTab ? activeTab.globalId : null,
+      select: selectTabByGlobalId,
+    });
+  }, [allTabs, activeId, selectTabByGlobalId]);
 
   /** 标签条统一「叉」入口：**meta 先行**——先让服务端删记录，再给执行端补一条实体回收。
    *
