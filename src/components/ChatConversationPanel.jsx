@@ -1605,6 +1605,49 @@ function ChatConversationPanel({
     setCoplannerOpenProjectIds((prev) => (prev.length === 0 ? [pid] : prev));
     setCoplannerActiveProjectId((prev) => (prev == null ? pid : prev));
   }, []);
+  /** 与服务端 cowriter_layout_seq 对齐；SSE 仅当 seq 更大时应用。
+   *  声明在这里（而不是贴着 applyCowriterLayoutFromServerPayload）是因为下面的
+   *  patchLayoutTracked 要用它，而那个又要被更下面的一堆落库函数放进依赖数组。 */
+  const cowriterLayoutSeqRef = useRef(0);
+  /** 尚未拿到响应的本端布局写入笔数。见 patchLayoutTracked 的说明。 */
+  const cowriterLayoutInFlightRef = useRef(0);
+  /**
+   * **所有**本端布局落库的唯一出口：发请求 + 把服务端回的 seq 记进 cowriterLayoutSeqRef。
+   *
+   * 记 seq 这一步是这套跨端同步的关键闭环，之前漏了，于是「自己的回声被自己当成别端的新
+   * 改动应用回来」：
+   *   1. 切到文档 B → setActive(B) + POST（服务端记 seq=N+1，本端却没记下来，seqRef 还是 N）
+   *   2. 立刻切到文档 C → setActive(C) + POST（seq=N+2）
+   *   3. 第 1 步的 SSE 回声到了，带着 active_doc_id=B、seq=N+1。守卫判 N+1 > N → 放行
+   *      → setActive(B) → **视图被拉回上一个 tab**
+   * 记了 seq 之后，第 3 步变成 N+1 <= N+2 直接丢，而别端真正的新改动 seq 更大、照常应用。
+   *
+   * inFlight 计数补住剩下那个窗口：SSE 与 HTTP 是两条通道，回声可能比自己这次 POST 的响应
+   * 先到（那一刻 seqRef 还没来得及前进）。所以只要本端还有没落地的写入，就不让服务端帧改
+   * active_*（列表照常合并）—— 用户刚动过手，最后一次本地意图优先。
+   *
+   * ⚠️ 依赖数组必须保持为空、身份恒定：十几个落库函数在闭包里直接引用它而没把它列进各自的
+   * 依赖数组（列了反而要在声明前求值）。一旦这里加了依赖，那些闭包就会捉到旧的一份。
+   */
+  const patchLayoutTracked = useCallback((body) => {
+    const api = typeof window !== "undefined" ? window.flopsCore : null;
+    if (!api || typeof api.patchCowriterLayout !== "function") return Promise.resolve(null);
+    cowriterLayoutInFlightRef.current += 1;
+    return Promise.resolve(api.patchCowriterLayout(body))
+      .then((res) => {
+        const s = Math.floor(Number(res?.cowriter_layout_seq));
+        if (Number.isFinite(s) && s > cowriterLayoutSeqRef.current) cowriterLayoutSeqRef.current = s;
+        return res;
+      })
+      .catch((e) => {
+        console.warn("[left-pane] patch cowriter_layout failed", e);
+        return null;
+      })
+      .finally(() => {
+        cowriterLayoutInFlightRef.current = Math.max(0, cowriterLayoutInFlightRef.current - 1);
+      });
+  }, []);
+
   /** Coplanner/Cocoder 多项目落库：复用 cowriter_layout 端点（服务端存任意 JSON），写
    *  layout_mode + project_ids + active_project_id。刷新后由 applyCowriterLayoutFromServerPayload 的
    *  coplanner/cocoder 分支回填完整打开列表 + active（对标 cowriter 的 doc_ids/active_doc_id）。
@@ -1622,13 +1665,13 @@ function ChatConversationPanel({
         ),
       ];
       if (ids.length === 0) {
-        void api.patchCowriterLayout({ conversation_id: cid, layout_mode: "default" });
+        void patchLayoutTracked({ conversation_id: cid, layout_mode: "default" });
         return;
       }
       const rawActive = String(activeProjectId || "").trim();
       const active = rawActive && ids.includes(rawActive) ? rawActive : ids[0];
       Promise.resolve(
-        api.patchCowriterLayout({
+        patchLayoutTracked({
           conversation_id: cid,
           layout_mode: mode,
           project_ids: ids,
@@ -1865,7 +1908,7 @@ function ChatConversationPanel({
         ...new Set((Array.isArray(projectIds) ? projectIds : []).map((x) => String(x || "").trim()).filter(Boolean)),
       ];
       if (ids.length === 0) {
-        void api.patchCowriterLayout({ conversation_id: cid, layout_mode: "default" });
+        void patchLayoutTracked({ conversation_id: cid, layout_mode: "default" });
         return;
       }
       const rawActive = String(activeProjectId || "").trim();
@@ -1880,7 +1923,7 @@ function ChatConversationPanel({
       const at = String(cocoderActiveTermKeyRef.current || "").trim();
       const activeTerm = at && cocoderTermKeysRef.current.includes(at) ? at : null;
       Promise.resolve(
-        api.patchCowriterLayout({
+        patchLayoutTracked({
           conversation_id: cid,
           layout_mode: "cocoder",
           project_ids: ids,
@@ -2144,8 +2187,7 @@ function ChatConversationPanel({
   /** 打开锚点后切换到内嵌 subdoc tab（仅 paper 等由 CowriterDocPane 消费） */
   const [cowriterPendingSubdocTab, setCowriterPendingSubdocTab] = useState(null);
   const cowriterFocusAnchorSeqRef = useRef(0);
-  /** 与服务端 cowriter_layout_seq 对齐；SSE 仅当 seq 更大时应用 */
-  const cowriterLayoutSeqRef = useRef(0);
+  // cowriterLayoutSeqRef / cowriterLayoutInFlightRef 见上方 patchLayoutTracked 处的声明。
   /** 非 hydrate 的 SSE 布局异步应用：丢弃过期的 in-flight 解析结果 */
   const cowriterLayoutApplyGenRef = useRef(0);
   const [cowriterChromeTextPreset, setCowriterChromeTextPreset] = useState(() => readCowriterChromeTextPreset());
@@ -2624,13 +2666,29 @@ function ChatConversationPanel({
         ? String(layout.active_mode)
         : "default";
 
+      // 本端还有没落地的布局写入 → 这一帧很可能是我们自己更早那次写入的回声（SSE 与 HTTP 是
+      // 两条通道，回声可能比自己 POST 的响应先到，那一刻 seqRef 还没来得及前进）。打开项列表
+      // 照常合并，但**不让它改 active_***：用户刚动过手，最后一次本地意图优先。
+      // 不这么做就是「切了下一个 tab 又被拉回上一个」——⌘⇧←→ 连按时必现。
+      const keepLocalActive = !hydrate && cowriterLayoutInFlightRef.current > 0;
+      /** 列表已空时必须清 active（否则指向不存在的项），其余情况尊重 keepLocalActive。 */
+      const setActiveUnlessLocalNewer = (setter, next) => {
+        if (!keepLocalActive || next == null) setter(next);
+      };
+
       // coplanner / cocoder 子桶：无内嵌 subdoc、无需远程 resolve，同步铺出。
       const cpIds = norm(layout.coplanner?.project_ids);
       setCoplannerOpenProjectIds(cpIds);
-      setCoplannerActiveProjectId(cpIds.length ? pickActive(layout.coplanner?.active_project_id, cpIds) : null);
+      setActiveUnlessLocalNewer(
+        setCoplannerActiveProjectId,
+        cpIds.length ? pickActive(layout.coplanner?.active_project_id, cpIds) : null,
+      );
       const ccIds = norm(layout.cocoder?.project_ids);
       setCocoderOpenProjectIds(ccIds);
-      setCocoderActiveProjectId(ccIds.length ? pickActive(layout.cocoder?.active_project_id, ccIds) : null);
+      setActiveUnlessLocalNewer(
+        setCocoderActiveProjectId,
+        ccIds.length ? pickActive(layout.cocoder?.active_project_id, ccIds) : null,
+      );
       // cocoder 已打开文件 tab + 终端面板恢复（仅当仍有 root 时）：open_files 按 term: 前缀拆两份。
       const ccAll = ccIds.length ? norm(layout.cocoder?.open_files) : [];
       const ccFiles = ccAll.filter((k) => !isTerminalKey(k));
@@ -2638,7 +2696,10 @@ function ChatConversationPanel({
       const ccSplit = splitTerminalKeysAndNames(ccAll.filter(isTerminalKey));
       const ccTerms = ccSplit.keys;
       setCocoderOpenFileKeys(ccFiles);
-      setCocoderActiveFileKey(ccFiles.length ? pickActive(layout.cocoder?.active_file, ccFiles) : null);
+      setActiveUnlessLocalNewer(
+        setCocoderActiveFileKey,
+        ccFiles.length ? pickActive(layout.cocoder?.active_file, ccFiles) : null,
+      );
       // 终端面板：激活项按 active_term 恢复（须仍在列表里，否则退回第一个）。同步写 ref，供紧随其后的 persist 读新值。
       setCocoderTermKeys(ccTerms);
       cocoderTermKeysRef.current = ccTerms;
@@ -2665,7 +2726,7 @@ function ChatConversationPanel({
       const cwIds = norm(layout.cowriter?.doc_ids);
       const cwActive = pickActive(layout.cowriter?.active_doc_id, cwIds);
       setCowriterOpenDocIds(cwIds);
-      setCowriterActiveDocId(cwActive);
+      setActiveUnlessLocalNewer(setCowriterActiveDocId, cwActive);
       if (!cwIds.length) {
         setCowriterFocusAnchor(null);
         setCowriterPendingSubdocTab(null);
@@ -2699,6 +2760,10 @@ function ChatConversationPanel({
       setCobrowserOpen(cobrowserBucketOpen);
 
       if (effectiveMode === "cowriter" && cwIds.length) {
+        // 这次远程精修「打算把 active 停在哪」。resolve 是一次网络往返，期间用户完全可能自己
+        // 又切了 tab（⌘⇧←→ 连按最容易撞上）。回来时若 active 已经不是我们出发时定的那个，
+        // 说明有更新的本地意图接管了，这份结果就过期了 —— 只补列表，不再把人拉回去。
+        const intendedActive = keepLocalActive ? cowriterActiveDocIdRef.current : cwActive;
         const run = async () => {
           const cid = String(panelIdRef.current || "").trim();
           const resolved = await resolveCowriterLayoutFromServerIds(cwIds, cwActive || "", {
@@ -2708,8 +2773,10 @@ function ChatConversationPanel({
           });
           if (!resolved || !resolved.openDocIds.length) return;
           if (myGen !== cowriterLayoutApplyGenRef.current) return;
+          const staleActive = cowriterActiveDocIdRef.current !== intendedActive;
           const { openDocIds, activeDocId, embeddedSubdocId, focusDocId } = resolved;
           setCowriterOpenDocIds(openDocIds);
+          if (staleActive) return;
           setCowriterActiveDocId(activeDocId);
           if (embeddedSubdocId) {
             setCowriterPendingSubdocTab({ anchorId: activeDocId, subdocId: embeddedSubdocId });
@@ -2839,6 +2906,11 @@ function ChatConversationPanel({
         }
       }
 
+      // 出发时的 active。resolve 是网络往返，期间用户可能自己切了 tab / 切了 mode；回来若已经
+      // 变了，说明有更新的本地意图接管，这份结果过期 —— 只补列表，不把人拉回去。
+      // hydrate 是首屏恢复，不存在"更新的本地意图"，不设这道门（否则上面刚铺的骨架会自我否决）。
+      const activeAtStart = cowriterActiveDocIdRef.current;
+
       const resolved = await resolveCowriterLayoutFromServerIds(rawIds, activeRaw, {
         getAuthHeaders: () => getAuthHeadersRef.current(),
         conversationId: cid,
@@ -2851,9 +2923,11 @@ function ChatConversationPanel({
 
       if (Number.isFinite(seq)) cowriterLayoutSeqRef.current = seq;
 
+      const staleActive = !hydrate && cowriterActiveDocIdRef.current !== activeAtStart;
       const { openDocIds, activeDocId, embeddedSubdocId, focusDocId } = resolved;
-      setChatLayoutMode("cowriter");
       setCowriterOpenDocIds(openDocIds);
+      if (staleActive) return;
+      setChatLayoutMode("cowriter");
       setCowriterActiveDocId(activeDocId);
       if (embeddedSubdocId) {
         setCowriterPendingSubdocTab({ anchorId: activeDocId, subdocId: embeddedSubdocId });
@@ -2986,11 +3060,16 @@ function ChatConversationPanel({
         const d0 = String(docId || "").trim();
         if (!d0) return;
         const cid = String(panelId || "").trim();
+        // 出发时的 active。解析锚点是一次网络往返，期间用户完全可能已经自己切走（⌘⇧←→ 连按、
+        // 或者又点了别的 tab）。回来若 active 已经变了，说明有更新的意图接管了 —— 整个放弃，
+        // 否则这次迟到的打开会把视图从用户刚选的那一格拉回来。
+        const activeAtStart = cowriterActiveDocIdRef.current;
         const { anchorDocId, embeddedSubdocId } = await resolveCowriterActivationTarget(d0, {
           getAuthHeaders,
           conversationId: cid,
           serverBaseUrl: getServerBaseUrl(),
         });
+        if (cowriterActiveDocIdRef.current !== activeAtStart) return;
         const d = String(anchorDocId || "").trim() || d0;
         const api = typeof window !== "undefined" ? window.flopsCore : null;
         setChatLayoutMode("cowriter");
@@ -3000,7 +3079,7 @@ function ChatConversationPanel({
           const foc = serverFocusBodyFromOptions(options);
           if (cid && api && typeof api.patchCowriterLayout === "function") {
             const serverIds = cowriterLayoutDocIdsForServer(next);
-            void api.patchCowriterLayout({
+            void patchLayoutTracked({
               conversation_id: cid,
               layout_mode: "cowriter",
               doc_ids: serverIds.length > 0 ? serverIds : [d],
@@ -3086,7 +3165,7 @@ function ChatConversationPanel({
         setChatLayoutMode(pickFallbackLayoutMode("cowriter"));
         setCowriterActiveDocId(null);
         if (cid && api && typeof api.patchCowriterLayout === "function") {
-          void api.patchCowriterLayout({ conversation_id: cid, layout_mode: "default" });
+          void patchLayoutTracked({ conversation_id: cid, layout_mode: "default" });
         }
       } else {
         setCowriterActiveDocId((cur) => {
@@ -3099,7 +3178,7 @@ function ChatConversationPanel({
                 active && !isCowriterCreateDraftDocId(active) && serverIds.includes(active)
                   ? active
                   : serverIds[0];
-              void api.patchCowriterLayout({
+              void patchLayoutTracked({
                 conversation_id: cid,
                 layout_mode: "cowriter",
                 doc_ids: serverIds,
@@ -3138,7 +3217,7 @@ function ChatConversationPanel({
       setCowriterOpenDocIds((prev) => {
         const serverIds = cowriterLayoutDocIdsForServer(prev);
         if (serverIds.length > 0 && serverIds.includes(d)) {
-          void api.patchCowriterLayout({
+          void patchLayoutTracked({
             conversation_id: cid,
             layout_mode: "cowriter",
             doc_ids: serverIds,
@@ -3166,7 +3245,7 @@ function ChatConversationPanel({
       if (cid && api && typeof api.patchCowriterLayout === "function") {
         const serverIds = cowriterLayoutDocIdsForServer([keep]);
         if (serverIds.length > 0) {
-          void api.patchCowriterLayout({
+          void patchLayoutTracked({
             conversation_id: cid,
             layout_mode: "cowriter",
             doc_ids: serverIds,
@@ -3204,7 +3283,7 @@ function ChatConversationPanel({
         const serverIds = cowriterLayoutDocIdsForServer(list);
         if (serverIds.length > 0) {
           const activeRaw = String(cowriterActiveDocIdRef.current || "").trim();
-          void api.patchCowriterLayout({
+          void patchLayoutTracked({
             conversation_id: cid,
             layout_mode: "cowriter",
             doc_ids: serverIds,
@@ -3246,7 +3325,7 @@ function ChatConversationPanel({
       if (cid && api && typeof api.patchCowriterLayout === "function") {
         const serverIds = cowriterLayoutDocIdsForServer(list);
         if (serverIds.length > 0) {
-          void api.patchCowriterLayout({
+          void patchLayoutTracked({
             conversation_id: cid,
             layout_mode: "cowriter",
             doc_ids: serverIds,
@@ -3390,7 +3469,7 @@ function ChatConversationPanel({
     setCowriterDraftMarkdownByDocId({});
     setCowriterDraftTabTitleByDocId({});
     if (cid && api && typeof api.patchCowriterLayout === "function") {
-      void api.patchCowriterLayout({ conversation_id: cid, layout_mode: "default" });
+      void patchLayoutTracked({ conversation_id: cid, layout_mode: "default" });
     }
   }, [panelId]);
 
@@ -3405,7 +3484,7 @@ function ChatConversationPanel({
     // 避免在 setCoplannerOpenProjectIds 的 updater 内再触发一次 set 造成批处理竞争。
     setCoplannerActiveProjectId(null);
     if (cid && api && typeof api.patchCowriterLayout === "function") {
-      void api.patchCowriterLayout({ conversation_id: cid, layout_mode: "default" });
+      void patchLayoutTracked({ conversation_id: cid, layout_mode: "default" });
     }
   }, [panelId, pickFallbackLayoutMode]);
 
@@ -3436,7 +3515,7 @@ function ChatConversationPanel({
       // 明确指定 layout_mode=cocoder 且不带 project_ids → 服务端 pop 掉 cocoder 子桶。
       // 不用 layout_mode=default：那样服务端是 pop「当前 active_mode」子桶，active 若已被别处切成
       // cowriter/coplanner 会误清别的 mode 的保存态。
-      void api.patchCowriterLayout({ conversation_id: cid, layout_mode: "cocoder" });
+      void patchLayoutTracked({ conversation_id: cid, layout_mode: "cocoder" });
     }
   }, [panelId, pickFallbackLayoutMode]);
 
@@ -3450,7 +3529,7 @@ function ChatConversationPanel({
     setCobrowserOpen(true);
     setChatLayoutMode("cobrowser");
     if (cid && api && typeof api.patchCowriterLayout === "function") {
-      void api.patchCowriterLayout({ conversation_id: cid, layout_mode: "cobrowser", mode_only: true });
+      void patchLayoutTracked({ conversation_id: cid, layout_mode: "cobrowser", mode_only: true });
     }
   }, [panelId]);
 
@@ -3462,7 +3541,7 @@ function ChatConversationPanel({
     setCobrowserOpen(false);
     setChatLayoutMode(pickFallbackLayoutMode("cobrowser"));
     if (cid && api && typeof api.patchCowriterLayout === "function") {
-      void api.patchCowriterLayout({ conversation_id: cid, layout_mode: "cobrowser" });
+      void patchLayoutTracked({ conversation_id: cid, layout_mode: "cobrowser" });
     }
   }, [panelId, pickFallbackLayoutMode]);
 
@@ -3956,7 +4035,7 @@ function ChatConversationPanel({
       const api = typeof window !== "undefined" ? window.flopsCore : null;
       if (cid && api && typeof api.patchCowriterLayout === "function") {
         // mode_only：只切 active_mode，不带 doc_ids/project_ids，避免服务端把目标 mode 子桶清空。
-        void api.patchCowriterLayout({ conversation_id: cid, layout_mode: next, mode_only: true });
+        void patchLayoutTracked({ conversation_id: cid, layout_mode: next, mode_only: true });
       }
     },
     [exitLeftPaneLayout, panelId],
