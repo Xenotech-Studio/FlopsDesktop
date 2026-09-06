@@ -333,6 +333,10 @@ export default function ChatTab({
   useEffect(() => {
     const onKey = (e) => {
       if (!e.metaKey && !e.ctrlKey) return;
+      // 加了 Shift 的是**工作区**导航（⌘⇧←→ 在 coxx 扁平 tab 列表里走，见
+      // ChatConversationPanel 的 workspaceFlatTabs 监听），不是切对话。少了这一行，
+      // 这里会先把 ⌘⇧←→ 当成 ⌘←→ 吃掉并 preventDefault，工作区那套永远轮不上。
+      if (e.shiftKey) return;
       if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
       if (!conversationList.length) return;
       const idx = conversationList.findIndex((c) => c.id === conversationId);
