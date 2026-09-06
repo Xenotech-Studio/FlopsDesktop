@@ -132,6 +132,7 @@ import {
   buildChatOutboundMessage,
 } from "../utils/chatImageAttachments.js";
 import { userMessageRegenDisabledConversationPanel } from "../utils/userMessageEditAvailability.js";
+import { planFlatTabStep } from "../utils/workspaceFlatTabs.js";
 
 /** 与 FlopsWeb Chat.jsx 一致：外置目录宽度 localStorage、默认与偏置参数 */
 const COWRITER_EXTERNAL_TREE_WIDTH_STORAGE_KEY = "flopsCowriterExternalTreeWidth";
@@ -1987,6 +1988,12 @@ function ChatConversationPanel({
   coplannerOpenProjectIdsRef.current = coplannerOpenProjectIds;
   cocoderOpenProjectIdsRef.current = cocoderOpenProjectIds;
   cobrowserOpenRef.current = cobrowserOpen;
+  /** ⌘⇧←→ 工作区导航要读的另外两份快照：当前可见 mode、coplanner 的 active。
+   *  监听器挂在 window 上、只在按键那一刻读，走 ref 才不会拿到过期闭包。 */
+  const chatLayoutModeRef = useRef(chatLayoutMode);
+  const coplannerActiveProjectIdRef = useRef(coplannerActiveProjectId);
+  chatLayoutModeRef.current = chatLayoutMode;
+  coplannerActiveProjectIdRef.current = coplannerActiveProjectId;
 
   /** Agent 终端补同步：把「本对话里 agent 还开着、但布局里没有」的终端接回终端面板。
    *
@@ -2069,6 +2076,10 @@ function ChatConversationPanel({
     if (cobrowserOpen) modes.push("cobrowser");
     return modes;
   }, [cowriterOpenDocIds.length, coplannerOpenProjectIds.length, cocoderOpenProjectIds.length, cobrowserOpen]);
+  /** ⌘⇧←→ 的扁平列表只收「当前有打开项」的 mode，与切换器胶囊显示的那几格严格一致：
+   *  眼睛看不到的模式就不该按得进去。当集合用，顺序以 WORKSPACE_FLAT_MODES 为准。 */
+  const activeLeftPaneModesRef = useRef(activeLeftPaneModes);
+  activeLeftPaneModesRef.current = activeLeftPaneModes;
   /** 当前活跃 Cowriter 文档类型（document/paper/flowbase），决定 pane 宽度方案；flowbase 用更宽的 cap */
   const [cowriterDocKind, setCowriterDocKind] = useState("");
   /** 论文双语阅读态：左右两栏并排，需放宽文档区宽度（由 CowriterDocPane 上抛） */
@@ -3901,6 +3912,119 @@ function ChatConversationPanel({
     },
     [exitLeftPaneLayout, panelId],
   );
+
+  // ── ⌘⇧← / ⌘⇧→：把四个 coxx 模式当作一个整体列表来走 ──────────────────────────
+  /** Cobrowser 的标签条状态（由 CobrowserPane 上报）+ 下发选中的入口。
+   *
+   *  为什么用 ref 不用 state：这份数据**只在按键那一刻被读一次**，进 state 会让浏览器每导航
+   *  一次（标签标题变一下都算）就重渲染整个对话面板，纯属白烧。
+   *
+   *  CobrowserPane 只在 cobrowser 可见时挂载，切走后这里留的是最后一次快照 —— 这正合用：
+   *  cobrowserOpen 仍为真时它得在列表里占对应格数，而真要落进某一格时 select 找不到旧 key
+   *  也只是不选，switchLeftPaneMode 已经把人带进 cobrowser，它会显示自己的 active 标签。 */
+  const cobrowserNavRef = useRef({ keys: [], activeKey: null, select: null });
+  const onCobrowserNavStateChange = useCallback((s) => {
+    cobrowserNavRef.current = s && typeof s === "object" ? s : { keys: [], activeKey: null, select: null };
+  }, []);
+
+  /** 组装扁平列表要的状态快照。全部走 ref：见上面 chatLayoutModeRef 的说明。
+   *
+   *  cocoder 那一格喂的是**顶部 tab 条**的 key 列表（cocoderOpenFileKeys，当前含文件与 Git Graph
+   *  两种），不是底部终端面板。刻意按「顶部条列表」而非按类型取：日后顶部条支持别的 tab 类型，
+   *  只要它进了这个列表就自动被 ⌘⇧←→ 遍历到，本文件与 workspaceFlatTabs 都不用改。 */
+  const readWorkspaceFlatState = useCallback(
+    () => ({
+      activeModes: activeLeftPaneModesRef.current,
+      mode: chatLayoutModeRef.current,
+      coplanner: { ids: coplannerOpenProjectIdsRef.current, activeId: coplannerActiveProjectIdRef.current },
+      cowriter: { ids: cowriterOpenDocIdsRef.current, activeId: cowriterActiveDocIdRef.current },
+      cocoder: { ids: cocoderOpenFileKeysRef.current, activeId: cocoderActiveFileKeyRef.current },
+      cobrowser: { ids: cobrowserNavRef.current.keys, activeId: cobrowserNavRef.current.activeKey },
+    }),
+    [],
+  );
+
+  /** 落到扁平列表的某一格。
+   *
+   *  跨模式时**先切模式再选中**：两步都要做，只切模式会停在该模式自己的旧 active 上，
+   *  于是从右边走回来时落点和从左边走过去时不一样。
+   *
+   *  选中一律复用各模式现成的 handler，绝不直接 setState —— 那些 handler 里带着
+   *  cowriter_layout 落库（刷新 / 跨端要能回到同一格），绕过去就等于这条路径不持久化。 */
+  const focusWorkspaceFlatTab = useCallback(
+    (tab) => {
+      if (!tab) return;
+      if (tab.mode !== chatLayoutModeRef.current) switchLeftPaneMode(tab.mode);
+      // placeholder = 该模式一项都没打开，切过去就是全部，没有「具体哪一格」可选。
+      if (tab.placeholder) return;
+      if (tab.mode === "coplanner") openCoplannerProject(tab.id);
+      else if (tab.mode === "cowriter") onSelectCowriterDocTab(tab.id);
+      else if (tab.mode === "cocoder") selectCocoderFile(tab.id);
+      else if (tab.mode === "cobrowser") {
+        const sel = cobrowserNavRef.current.select;
+        if (typeof sel === "function") sel(tab.id);
+      }
+    },
+    [switchLeftPaneMode, openCoplannerProject, onSelectCowriterDocTab, selectCocoderFile],
+  );
+
+  /** 走一步。抽出来是因为有两个入口：本地 window keydown，以及焦点在内嵌浏览器网页里时
+   *  由主进程 before-input-event 转发回来的那一路（见 main/browserView.js）。 */
+  const stepWorkspaceFlatTab = useCallback(
+    (delta) => {
+      const { handled, tab } = planFlatTabStep(readWorkspaceFlatState(), delta);
+      if (tab) focusWorkspaceFlatTab(tab);
+      return handled;
+    },
+    [readWorkspaceFlatState, focusWorkspaceFlatTab],
+  );
+
+  /**
+   * ⌘⇧← / ⌘⇧→ 全局监听。
+   *
+   * **capture 阶段**：CodeMirror（Cocoder 代码编辑器）把 ⌘⇧←→ 绑成了「选到行首/行尾」并
+   * preventDefault，Slate 文档区则会走 contenteditable 的原生选区扩展 —— 两者都挂在编辑器
+   * DOM 上走冒泡。只有在 window 的捕获阶段才抢得到。这是刻意的取舍：工作区导航键必须处处
+   * 一致，一个「看焦点脸色时灵时不灵」的快捷键比没有更难用。
+   *
+   * isActiveRef 守卫：每个打开的对话都挂着一份本组件，不守就是几份监听同时响应。
+   *
+   * 列表为空（左区压根没开）时**不** preventDefault，原样放行 —— 那种情况这个键不归我们管。
+   */
+  useEffect(() => {
+    const onKey = (e) => {
+      if (!isActiveRef.current) return;
+      if (!e.shiftKey || e.altKey) return;
+      if (!e.metaKey && !e.ctrlKey) return;
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      // 到头了动不了也照样吞掉（planFlatTabStep 在两端返回 handled:true / tab:null）：
+      // 漏下去会变成编辑器的「选到行首」，同一个键在最后一格上突然换个行为最费解。
+      if (!stepWorkspaceFlatTab(e.key === "ArrowLeft" ? -1 : 1)) return;
+      e.preventDefault();
+      e.stopPropagation();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [stepWorkspaceFlatTab]);
+
+  /** 焦点在内嵌浏览器的网页里时，按键被网页 webContents 吃掉，渲染层的 window 监听根本收不到。
+   *  主进程在 before-input-event 里截下同一组合键转发过来（见 main/browserView.js），
+   *  接进同一条 stepWorkspaceFlatTab —— 两条入口共用一套语义，不会出现「浏览器里走法不一样」。 */
+  useEffect(() => {
+    const br = typeof window !== "undefined" ? window.flopsCore?.browser : null;
+    if (!br || typeof br.onWorkspaceNav !== "function") return undefined;
+    const off = br.onWorkspaceNav((data) => {
+      if (!isActiveRef.current) return;
+      const dir = Number(data?.dir);
+      if (dir !== 1 && dir !== -1) return;
+      stepWorkspaceFlatTab(dir);
+    });
+    return () => {
+      try {
+        if (typeof off === "function") off();
+      } catch (_e) {}
+    };
+  }, [stepWorkspaceFlatTab]);
 
   /** 路径是否落在当前已打开的某个工作区根内（同执行端）——「这个引用现在能不能真的打开」的唯一判定。
    *  两个消费方：openCocoderRef 的前置校验（越界拒开 + toast），以及经 CocoderWorkspaceContext 下发给
@@ -7716,6 +7840,7 @@ function ChatConversationPanel({
             onInsertRef={insertReadyRef}
             reflowSignal={cowriterPaneEffectiveWidthPx}
             session={session}
+            onNavStateChange={onCobrowserNavStateChange}
           />
           <div
             className="cowriter-doc-pane-resize-handle"
