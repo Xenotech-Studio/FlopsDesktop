@@ -85,8 +85,10 @@ function applyZoom(win) {
     if (win && win.view && win.view.webContents) {
       // 设备模拟态下这颗 zoom 归设备栏用（view = 设备尺寸 × zoom，见 deviceLayout），
       // 全局那档缩放这时先让位 —— 两个都往 setZoomFactor 上写会互相覆盖。
-      const z = win._deviceEmulation ? deviceViewMetrics(win).zoom : cobrowserZoom;
-      win.view.webContents.setZoomFactor(z);
+      // 设备模拟态下缩放由 metrics.scale 负责，这颗 zoomFactor 必须是 1：
+      // 两个都作用于同一块画面，会叠乘（实测 setZoomFactor 在 metrics 覆盖下只裁剪不缩放，
+      // 留着它有害无益）。全局那档缩放这时让位。
+      win.view.webContents.setZoomFactor(win._deviceEmulation ? 1 : cobrowserZoom);
     }
   } catch (_e) {}
 }
@@ -653,12 +655,17 @@ function deviceOf(win) {
 
 /** 设备模拟的几何：一条设备栏 + 一块居中的设备画面。
  *
- *  缩放用的是 **webContents.setZoomFactor**，不是 Emulation 那个 scale —— 实测对照：
- *    · metrics(393x700) + view 295x525 + setZoomFactor(0.75)：页面仍报 innerWidth 393，
- *      抓图 590x1050 = view×dpr、四角全是内容 → 整块手机版面按 75% 铺满这块 view，正是要的；
- *    · Emulation.setPageScaleFactor(0.75)：抓图仍是 786x1400（模拟视口原尺寸），view 只露一角；
- *    · metrics 里的 scale：同样只作用于截图，合成到 view 上还是 1:1。
- *  于是关系恒为：view = 设备尺寸 × zoom，模拟视口 = 设备尺寸，zoomFactor = zoom。 */
+ *  缩放用的是 **Emulation.setDeviceMetricsOverride 里的 scale**。四角打 marker 的对照实测
+ *  （view 197x426、设备 393x852，看得见右下角那块 marker 才算真缩放，只看得见左上角就是裁剪）：
+ *    · setZoomFactor(0.5)          → 只有左上角 marker，其余三角是页面底色 = **裁剪，没缩放**；
+ *    · setPageScaleFactor(0.5)     → 同上，无效；
+ *    · metrics{scale:0.5}          → **四角 marker 全在** = 整块设备视口按 50% 合成进这块 view；
+ *    · metrics{scale:0.5} 但 view 给设备原尺寸 → 内容只占 view 左上四分之一（说明 view 必须
+ *      恰好等于 设备×scale）。
+ *  （早先一版误判成"scale 只作用于截图"，是因为那次的测试页只有单色背景，裁剪与缩放看起来一样。）
+ *
+ *  于是关系恒为：view = 视口 × scale，metrics.scale = 我们说的"显示缩放"，zoomFactor 一律 1
+ *  （全局那档缩放在模拟态下让位，两个一起写会叠乘）。 */
 function deviceZoomOf(win, area) {
   const d = deviceOf(win);
   const want = win._deviceZoom;
@@ -1691,14 +1698,19 @@ function deviceViewMetrics(win) {
   try {
     b = win.view.getBounds();
   } catch (_e) {}
+  // "适应"档的倍率是 deviceLayout 按可用区域算出来的，这里从 view 反推（frame = round(设备宽×zoom)）。
   const zoom =
     typeof win._deviceZoom === "number" && win._deviceZoom > 0
       ? win._deviceZoom
       : b && b.width > 0 && d.w > 0
         ? b.width / d.w
         : 1;
-  const w = b && b.width > 0 ? Math.max(1, Math.round(b.width / zoom)) : d.w;
-  const h = b && b.height > 0 ? Math.max(1, Math.round(b.height / zoom)) : d.h;
+  // 视口 = view ÷ 倍率。装得下时它就是设备标称尺寸（差 1px 以内按标称算，免得 round 抖）；
+  // 手动倍率下装不进面板时视口跟着缩 —— 宁可手机矮一截，也不要**画面被裁在面板边上**
+  // （用户报的"戳到 cobrowser 之外"就是裁剪的观感）。
+  const near = (raw, nominal) => (Math.abs(raw - nominal) <= 1 ? nominal : raw);
+  const w = b && b.width > 0 ? Math.max(1, near(Math.round(b.width / zoom), d.w)) : d.w;
+  const h = b && b.height > 0 ? Math.max(1, near(Math.round(b.height / zoom), d.h)) : d.h;
   return { zoom, width: w, height: h, dpr: d.dpr };
 }
 
@@ -1714,8 +1726,9 @@ function syncDeviceMetrics(win) {
     height: m.height,
     deviceScaleFactor: m.dpr,
     mobile: true,
+    scale: m.zoom, // ← 缩放就靠它（对照实测见 deviceLayout 上面那段）
   }).catch(() => {});
-  applyZoom(win); // zoomFactor 那一半（applyZoom 在模拟态下读的就是这个 zoom）
+  applyZoom(win); // 模拟态下把 zoomFactor 摁回 1，别和 scale 叠乘
 }
 
 /** 把三样覆盖重下一遍（导航后用）。 */
