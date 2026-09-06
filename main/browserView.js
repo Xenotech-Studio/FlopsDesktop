@@ -527,6 +527,15 @@ function presentedWindow() {
  *
  *  mac 上两种组合都认：⌥⌘I 是 Chrome/Safari 的惯例，⌘⇧I 是右键菜单里那条「检查元素」标注的
  *  （也是 Electron 默认菜单的写法）。用户按哪个都该开，没必要让他记我们选了哪一种。 */
+function isWorkspaceNavChord(input) {
+  if (!input || input.type !== "keyDown") return false;
+  if (!input.shift || input.alt) return false;
+  // meta || control：与渲染层那份监听的判据逐字一致（e.metaKey || e.ctrlKey），
+  // 否则同一组合键在网页里和在 UI 里认不认会不一样。
+  if (!input.meta && !input.control) return false;
+  return input.key === "ArrowLeft" || input.key === "ArrowRight";
+}
+
 function isDevToolsChord(input) {
   if (!input || input.type !== "keyDown" || input.isAutoRepeat) return false;
   if (input.key === "F12") return true;
@@ -931,28 +940,44 @@ async function readDevToolsHeaderColor(win) {
   }
 }
 
-/** devtools 刚打开时顶栏还没搭好（实测：loadURL 落地那一刻只读得到 CSS 变量，~300ms 后才有
- *  .tabbed-pane-header），所以重试几轮；量到顶栏本体就收工，一直读不到就留着变量那个近似值，
- *  再不行中缝页面里还有一套 @media 硬编码兜底。 */
-function scheduleSeamLineColorSync(win, delays = [250, 800, 2000, 5000]) {
+/** 重试式重读。两条路等的**不是一回事**，靠 stopOnHit 区分：
+ *
+ *  · 开 devtools（stopOnHit=true）：等的是**顶栏出现** —— loadURL 落地那一刻只读得到 CSS 变量，
+ *    ~300ms 后才有 .tabbed-pane-header。读到顶栏本体就收工。
+ *  · 换主题（stopOnHit=false）：等的是**颜色变化**，这时顶栏一直都在。实测切主题后
+ *    **0ms 读到的还是旧色，50ms 才变**；早停就把旧色永久留下 —— 用户报的"分界线不跟着亮暗
+ *    实时切换"正是它（updated 事件本身是照发的，devtools 也确实自己换了色，就是我们读早了）。
+ *
+ *  一直读不到就留着 CSS 变量那个近似值，再不行中缝页面里还有一套 @media 硬编码兜底。 */
+function scheduleSeamLineColorSync(win, delays = [250, 800, 2000, 5000], stopOnHit = true) {
   const [ms, ...rest] = delays;
   if (ms == null) return;
   setTimeout(() => {
     void readDevToolsHeaderColor(win).then((hit) => {
       if (hit) setSeamLineColor(hit.color);
-      if ((!hit || hit.via !== "tabbed-pane-header") && rest.length) scheduleSeamLineColorSync(win, rest);
+      const settled = stopOnHit && hit && hit.via === "tabbed-pane-header";
+      if (!settled && rest.length) scheduleSeamLineColorSync(win, rest, stopOnHit);
     });
   }, ms);
 }
 
-/** 系统主题一变，devtools 自己就换色（不重载），中缝跟着重读一次。 */
+/** 中缝该跟哪一个 devtools 走：优先此刻上屏的那一页（缝本来就画在它旁边）。 */
+function windowForSeamLine() {
+  const p = presentedWindow();
+  if (p && p._devtoolsView) return p;
+  return anyWindowWithDevTools();
+}
+
+/** 主题一变（外壳里切亮/暗会写进程级 nativeTheme.themeSource，见 ipcHandlers 的 setAppearance），
+ *  devtools 自己就换色（不重载，实测 ~50ms 到位），中缝跟着重读。
+ *  **整串跑完、不早停** —— 理由见 scheduleSeamLineColorSync。 */
 function watchThemeForSeamLine() {
   if (watchThemeForSeamLine.wired) return;
   watchThemeForSeamLine.wired = true;
   try {
     nativeTheme.on("updated", () => {
-      const win = anyWindowWithDevTools();
-      if (win) scheduleSeamLineColorSync(win, [0, 400, 1200]);
+      const win = windowForSeamLine();
+      if (win) scheduleSeamLineColorSync(win, [80, 250, 700, 1500], false);
     });
   } catch (_e) {}
 }
@@ -3075,6 +3100,26 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
     event.preventDefault();
     toggleWindowDevTools(win);
   });
+
+  // ⌘⇧← / ⌘⇧→ → 工作区扁平 tab 导航（把四个 coxx 模式当一个整体列表走）。
+  //
+  // 同 F12 一路的道理：网页里的按键默认全被页面自己吃掉，渲染层挂在 window 上的那份监听
+  // 在焦点落进网页时**根本不触发**。不补这一条，用户一点浏览器画面，这个快捷键就哑了 ——
+  // 而 cobrowser 恰恰是整体列表里的一员，「走进去就出不来」是最难受的一种坏法。
+  //
+  // 这里只负责「截下来 + 转发」，往哪走由渲染层那份唯一的 stepWorkspaceFlatTab 决定，
+  // 主进程不复制一份列表逻辑（它也看不到 cowriter/coplanner/cocoder 的打开项）。
+  wc.on("before-input-event", (event, input) => {
+    if (!isWorkspaceNavChord(input)) return;
+    event.preventDefault();
+    try {
+      const mw = getMainWindow();
+      if (mw && mw.webContents && !mw.webContents.isDestroyed()) {
+        mw.webContents.send("browser:workspace-nav", { dir: input.key === "ArrowLeft" ? -1 : 1 });
+      }
+    } catch (_e) {}
+  });
+
   // 外壳那一侧的同款快捷键（焦点还在 React UI 上时兜底）。挂一次即可，WeakSet 去重。
   ensureShellDevToolsShortcut();
 
