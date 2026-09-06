@@ -1,0 +1,123 @@
+/* 设备模拟工具条。挂在独立的原生 view 里（路由 #/cobrowser-device），
+   view 的高度就是这条栏的高度（主进程 DEVICE_BAR_H），所以这里一律按"铺满自己这块"来写。 */
+.cbdev {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  box-sizing: border-box;
+  font: 12px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  color: #3c4043;
+  background: #f1f3f4;
+  border-bottom: 1px solid #dadce0;
+  -webkit-user-select: none;
+  user-select: none;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.cbdev-select,
+.cbdev-num {
+  height: 22px;
+  border: 1px solid #dadce0;
+  border-radius: 4px;
+  background: #fff;
+  color: inherit;
+  font: inherit;
+  padding: 0 4px;
+  box-sizing: border-box;
+}
+.cbdev-select {
+  padding-right: 18px;
+  max-width: 148px;
+}
+.cbdev-num {
+  width: 52px;
+  text-align: center;
+  /* 数字输入的上下箭头在这么矮的栏里挤得难看，去掉 —— 尺寸靠键入与预设 */
+  -moz-appearance: textfield;
+}
+.cbdev-num::-webkit-outer-spin-button,
+.cbdev-num::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.cbdev-select:focus,
+.cbdev-num:focus {
+  outline: none;
+  border-color: #1a73e8;
+}
+
+.cbdev-x {
+  color: #80868b;
+}
+
+.cbdev-btn {
+  height: 22px;
+  min-width: 22px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.cbdev-btn:hover {
+  background: rgba(60, 64, 67, 0.08);
+}
+.cbdev-btn:active {
+  background: rgba(60, 64, 67, 0.16);
+}
+.cbdev-btn svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+}
+
+.cbdev-sep {
+  width: 1px;
+  height: 16px;
+  background: #dadce0;
+  flex: 0 0 auto;
+}
+.cbdev-spacer {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.cbdev-hint {
+  color: #80868b;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (prefers-color-scheme: dark) {
+  .cbdev {
+    color: #e8eaed;
+    background: #292a2d;
+    border-bottom-color: #3c4043;
+  }
+  .cbdev-select,
+  .cbdev-num {
+    background: #202124;
+    border-color: #3c4043;
+    color: #e8eaed;
+  }
+  .cbdev-sep {
+    background: #3c4043;
+  }
+  .cbdev-btn:hover {
+    background: rgba(232, 234, 237, 0.1);
+  }
+  .cbdev-btn:active {
+    background: rgba(232, 234, 237, 0.18);
+  }
+  .cbdev-hint,
+  .cbdev-x {
+    color: #9aa0a6;
+  }
+}

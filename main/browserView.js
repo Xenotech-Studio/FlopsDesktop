@@ -83,7 +83,10 @@ let snapshotSeq = 0;
 function applyZoom(win) {
   try {
     if (win && win.view && win.view.webContents) {
-      win.view.webContents.setZoomFactor(cobrowserZoom);
+      // 设备模拟态下这颗 zoom 归设备栏用（view = 设备尺寸 × zoom，见 deviceLayout），
+      // 全局那档缩放这时先让位 —— 两个都往 setZoomFactor 上写会互相覆盖。
+      const z = win._deviceEmulation ? deviceViewMetrics(win).zoom : cobrowserZoom;
+      win.view.webContents.setZoomFactor(z);
     }
   } catch (_e) {}
 }
@@ -600,19 +603,82 @@ function clampSpan(want, total, min, fallback) {
 //     截图，合成到 view 上仍是 1:1，于是只看得见手机版面的左上角（抓图四角三白一蓝）；
 //   · 宽=393、高=当前可用高（Chrome 的 Responsive 就是这么跟着视口走的）—— 页面 innerWidth 393、
 //     dpr 3、touch 5 点、iPhone UA，抓图 786x1240 = view×dpr，四角全是内容色，严丝合缝。
-const DEVICE_EMULATION = {
-  width: 393, // iPhone 15 Pro 的 CSS 宽
-  deviceScaleFactor: 3,
-  maxTouchPoints: 5,
-  ua: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+const DEVICE_UA = {
+  iphone:
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+  ipad: "Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+  android:
+    "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
 };
+/** 设备栏里那几个预设。**唯一真源在这里**，渲染层从 present payload 里拿，不各写一份。 */
+const DEVICE_PRESETS = [
+  { id: "iphone-se", label: "iPhone SE", w: 375, h: 667, dpr: 2, ua: DEVICE_UA.iphone },
+  { id: "iphone-15", label: "iPhone 15 Pro", w: 393, h: 852, dpr: 3, ua: DEVICE_UA.iphone },
+  { id: "pixel-7", label: "Pixel 7", w: 412, h: 915, dpr: 2.6, ua: DEVICE_UA.android },
+  { id: "ipad-mini", label: "iPad mini", w: 768, h: 1024, dpr: 2, ua: DEVICE_UA.ipad },
+  { id: "ipad-pro", label: 'iPad Pro 11"', w: 834, h: 1194, dpr: 2, ua: DEVICE_UA.ipad },
+];
+const DEVICE_DEFAULT_ID = "iphone-15";
+const DEVICE_ZOOM_LADDER = [0.5, 0.75, 1, 1.25, 1.5];
+const DEVICE_MIN_SPAN = 200;
+const DEVICE_MAX_SPAN = 2560;
+const DEVICE_BAR_H = 36; // 设备栏（我们自己画的那条）占的高度
+const DEVICE_TOUCH_POINTS = 5;
 
-/** 开着设备模拟时，网页 view 收成居中的一条手机宽列（两侧留白露出外壳底色，等价于 Chrome 那圈灰）。
- *  高度不动 —— 高走"可用多少给多少"，页面自己滚，不做缩放（见上面为什么不用 scale）。 */
+function devicePreset(id) {
+  return DEVICE_PRESETS.find((d) => d.id === id) || DEVICE_PRESETS.find((d) => d.id === DEVICE_DEFAULT_ID);
+}
+function clampSpan2(v, fallback) {
+  const n = Math.round(Number(v) || 0);
+  if (!n) return fallback;
+  return Math.max(DEVICE_MIN_SPAN, Math.min(DEVICE_MAX_SPAN, n));
+}
+/** 当前设备（含自定义尺寸）。第一次用时按默认预设建。 */
+function deviceOf(win) {
+  if (!win._device) {
+    const p = devicePreset(DEVICE_DEFAULT_ID);
+    win._device = { id: p.id, w: p.w, h: p.h, dpr: p.dpr, ua: p.ua };
+  }
+  return win._device;
+}
+
+/** 设备模拟的几何：一条设备栏 + 一块居中的设备画面。
+ *
+ *  缩放用的是 **webContents.setZoomFactor**，不是 Emulation 那个 scale —— 实测对照：
+ *    · metrics(393x700) + view 295x525 + setZoomFactor(0.75)：页面仍报 innerWidth 393，
+ *      抓图 590x1050 = view×dpr、四角全是内容 → 整块手机版面按 75% 铺满这块 view，正是要的；
+ *    · Emulation.setPageScaleFactor(0.75)：抓图仍是 786x1400（模拟视口原尺寸），view 只露一角；
+ *    · metrics 里的 scale：同样只作用于截图，合成到 view 上还是 1:1。
+ *  于是关系恒为：view = 设备尺寸 × zoom，模拟视口 = 设备尺寸，zoomFactor = zoom。 */
+function deviceZoomOf(win, area) {
+  const d = deviceOf(win);
+  const want = win._deviceZoom;
+  if (typeof want === "number" && want > 0) return want;
+  if (!area || !hasArea(area)) return 1;
+  // "适应"：整台设备完整装进这块地方，最多 1:1（不放大）
+  return Math.max(0.25, Math.min(1, area.width / d.w, area.height / d.h));
+}
+
+function deviceLayout(rect, win) {
+  const bar = { x: rect.x, y: rect.y, width: rect.width, height: Math.min(DEVICE_BAR_H, rect.height) };
+  const area = { x: rect.x, y: rect.y + bar.height, width: rect.width, height: Math.max(0, rect.height - bar.height) };
+  const d = deviceOf(win);
+  const zoom = deviceZoomOf(win, area);
+  const fw = Math.min(area.width, Math.round(d.w * zoom));
+  const fh = Math.min(area.height, Math.round(d.h * zoom));
+  const frame = {
+    x: area.x + Math.round((area.width - fw) / 2),
+    y: area.y + Math.round((area.height - fh) / 2),
+    width: fw,
+    height: fh,
+  };
+  return { bar, area, frame, zoom };
+}
+
+/** 开着设备模拟时，网页 view 收成居中的那块设备画面（四周留白露出外壳底色 = Chrome 那圈灰）。 */
 function deviceFrameRect(rect, win) {
   if (!win || !win._deviceEmulation || !hasArea(rect)) return rect;
-  const w = Math.min(DEVICE_EMULATION.width, rect.width);
-  return { x: rect.x + Math.round((rect.width - w) / 2), y: rect.y, width: w, height: rect.height };
+  return deviceLayout(rect, win).frame;
 }
 
 /** 一次算齐：网页矩形、devtools 矩形、中缝矩形、拖拽轴向。**分栏几何的唯一出处**——
@@ -1049,6 +1115,7 @@ function setWindowDevToolsDock(win, dock) {
     // 重新回到主窗口视图树的最顶，遮罩/chrome/中缝都要再提一次层。
     cornerMasks.orderDirty = true;
     splitterView.orderDirty = true;
+    if (deviceBarView.visible) deviceBarView.orderDirty = true;
     if (chromeView.visible) chromeView.orderDirty = true;
   }
   applyBounds();
@@ -1532,6 +1599,7 @@ function openWindowDevTools(win) {
     // 新加的子 view 在最上层，会盖住反圆角遮罩、chrome view 与中缝 —— 标脏，让 applyBounds 重新提层。
     cornerMasks.orderDirty = true;
     splitterView.orderDirty = true;
+    if (deviceBarView.visible) deviceBarView.orderDirty = true;
     if (chromeView.visible) chromeView.orderDirty = true;
     if (normalizeDock(win._devtoolsDock) === "undock") {
       // 上次就是独立窗口形态：直接搬过去（setWindowDevToolsDock 里那半段逻辑）。
@@ -1587,39 +1655,52 @@ function closeWindowDevTools(win, { relayout = true } = {}) {
   return true;
 }
 
-/** 让模拟视口跟这块 view 的尺寸一致。applyBounds 每帧都会走到，所以尺寸没变就不发。 */
-function syncDeviceMetrics(win, rect) {
-  if (!win || !win._deviceEmulation || !hasArea(rect)) return;
-  const key = `${rect.width}x${rect.height}`;
-  if (win._deviceMetricsKey === key) return;
-  win._deviceMetricsKey = key;
-  void cdp(win, "Emulation.setDeviceMetricsOverride", {
-    width: rect.width,
-    height: rect.height,
-    deviceScaleFactor: DEVICE_EMULATION.deviceScaleFactor,
-    mobile: true,
-  }).catch(() => {});
-}
-
-/** 把三样覆盖重下一遍（导航后用）。尺寸以当前这块 view 为准。 */
-function reapplyDeviceEmulation(win) {
-  if (!win || !win._deviceEmulation || !ensureDebugger(win)) return;
+/** 这块 view 此刻的倍率，以及按它反推出来的**模拟视口**。
+ *
+ *  关系恒为 view = 视口 × zoom。"适应"时视口就是设备标称尺寸；手动倍率下如果设备装不进这块地方，
+ *  view 会被裁到可用大小 —— 这时**视口跟着 view 缩**（= Chrome 的 Responsive），而不是保持标称、
+ *  把下半截切掉看不见。设备栏会把实际视口标出来。 */
+function deviceViewMetrics(win) {
+  const d = deviceOf(win);
   let b = null;
   try {
     b = win.view.getBounds();
-  } catch (_e) {
-    return;
-  }
-  if (!hasArea(b)) return;
-  win._deviceMetricsKey = `${b.width}x${b.height}`;
+  } catch (_e) {}
+  const zoom =
+    typeof win._deviceZoom === "number" && win._deviceZoom > 0
+      ? win._deviceZoom
+      : b && b.width > 0 && d.w > 0
+        ? b.width / d.w
+        : 1;
+  const w = b && b.width > 0 ? Math.max(1, Math.round(b.width / zoom)) : d.w;
+  const h = b && b.height > 0 ? Math.max(1, Math.round(b.height / zoom)) : d.h;
+  return { zoom, width: w, height: h, dpr: d.dpr };
+}
+
+/** applyBounds 每帧都会走到，所以算出来一样就不发。 */
+function syncDeviceMetrics(win) {
+  if (!win || !win._deviceEmulation) return;
+  const m = deviceViewMetrics(win);
+  const key = `${m.width}x${m.height}@${m.dpr}z${Math.round(m.zoom * 1000)}`;
+  if (win._deviceMetricsKey === key) return;
+  win._deviceMetricsKey = key;
   void cdp(win, "Emulation.setDeviceMetricsOverride", {
-    width: b.width,
-    height: b.height,
-    deviceScaleFactor: DEVICE_EMULATION.deviceScaleFactor,
+    width: m.width,
+    height: m.height,
+    deviceScaleFactor: m.dpr,
     mobile: true,
   }).catch(() => {});
-  void cdp(win, "Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: DEVICE_EMULATION.maxTouchPoints }).catch(() => {});
-  void cdp(win, "Emulation.setUserAgentOverride", { userAgent: DEVICE_EMULATION.ua }).catch(() => {});
+  applyZoom(win); // zoomFactor 那一半（applyZoom 在模拟态下读的就是这个 zoom）
+}
+
+/** 把三样覆盖重下一遍（导航后用）。 */
+function reapplyDeviceEmulation(win) {
+  if (!win || !win._deviceEmulation || !ensureDebugger(win)) return;
+  const d = deviceOf(win);
+  win._deviceMetricsKey = null;
+  syncDeviceMetrics(win);
+  void cdp(win, "Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: DEVICE_TOUCH_POINTS }).catch(() => {});
+  void cdp(win, "Emulation.setUserAgentOverride", { userAgent: d.ua }).catch(() => {});
 }
 
 /** 开/关设备模拟。视口尺寸、触摸、UA 一起换，然后重载 —— UA 嗅探与 touch 检测多半在加载时就定了，
@@ -1632,31 +1713,68 @@ async function setDeviceEmulation(win, on) {
   if (want && !win._uaBeforeEmulation) win._uaBeforeEmulation = win.view.webContents.getUserAgent();
   win._deviceEmulation = want;
   win._deviceMetricsKey = null;
-  applyBounds(); // 先把 view 收成手机列 / 放回整块，metrics 跟着这块 view 走
+  if (want && !win._deviceZoom) win._deviceZoom = "fit";
+  const d = deviceOf(win);
+  applyBounds(); // 先把 view 摆成设备画面 / 放回整块，metrics 与 zoom 跟着这块几何走
   try {
     if (want) {
-      const b = win.view.getBounds();
-      win._deviceMetricsKey = `${b.width}x${b.height}`;
-      await cdp(win, "Emulation.setDeviceMetricsOverride", {
-        width: b.width,
-        height: b.height,
-        deviceScaleFactor: DEVICE_EMULATION.deviceScaleFactor,
-        mobile: true,
-      });
-      await cdp(win, "Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: DEVICE_EMULATION.maxTouchPoints });
+      syncDeviceMetrics(win);
+      await cdp(win, "Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: DEVICE_TOUCH_POINTS });
       await cdp(win, "Emulation.setEmitTouchEventsForMouse", { enabled: true, configuration: "mobile" }).catch(() => {});
-      await cdp(win, "Emulation.setUserAgentOverride", { userAgent: DEVICE_EMULATION.ua });
+      await cdp(win, "Emulation.setUserAgentOverride", { userAgent: d.ua });
     } else {
       await cdp(win, "Emulation.clearDeviceMetricsOverride");
       await cdp(win, "Emulation.setTouchEmulationEnabled", { enabled: false });
       await cdp(win, "Emulation.setEmitTouchEventsForMouse", { enabled: false, configuration: "desktop" }).catch(() => {});
       await cdp(win, "Emulation.setUserAgentOverride", { userAgent: win._uaBeforeEmulation || win.view.webContents.getUserAgent() });
+      applyZoom(win); // 回到全局缩放
     }
   } catch (_e) {}
   syncDevToolsDeviceState(win); // devtools 那颗按钮的高亮跟着我们的真值走
+  sendDevicePresent();
   try {
     win.view.webContents.reload();
   } catch (_e) {}
+  return true;
+}
+
+/** 换设备 / 改自定义尺寸 / 旋转。尺寸变化不必重载；**UA 变了才重载**（换机型可能跨平台）。 */
+async function setDeviceSpec(win, spec) {
+  if (!win || !win._deviceEmulation) return false;
+  const cur = deviceOf(win);
+  const preset = spec && spec.id ? devicePreset(spec.id) : null;
+  const next = preset
+    ? { id: preset.id, w: preset.w, h: preset.h, dpr: preset.dpr, ua: preset.ua }
+    : {
+        id: "custom",
+        w: clampSpan2(spec && spec.w, cur.w),
+        h: clampSpan2(spec && spec.h, cur.h),
+        dpr: Number(spec && spec.dpr) > 0 ? Number(spec.dpr) : cur.dpr,
+        ua: cur.ua,
+      };
+  const uaChanged = next.ua !== cur.ua;
+  win._device = next;
+  win._deviceMetricsKey = null;
+  applyBounds();
+  syncDeviceMetrics(win);
+  if (uaChanged) {
+    try {
+      await cdp(win, "Emulation.setUserAgentOverride", { userAgent: next.ua });
+      win.view.webContents.reload();
+    } catch (_e) {}
+  }
+  sendDevicePresent();
+  return true;
+}
+
+/** 显示缩放。"fit" = 整台设备装进可用区域（见 deviceZoomOf）。 */
+function setDeviceZoom(win, zoom) {
+  if (!win || !win._deviceEmulation) return false;
+  win._deviceZoom = zoom === "fit" ? "fit" : Math.max(0.25, Math.min(3, Number(zoom) || 1));
+  win._deviceMetricsKey = null;
+  applyBounds();
+  syncDeviceMetrics(win);
+  sendDevicePresent();
   return true;
 }
 
@@ -1976,6 +2094,142 @@ const CHROME_ROUTE_HASH = "cobrowser-chrome";
 const CHROME_MENU_W = 240;
 const CHROME_MENU_H = 162; // 缩放一行 + 开发者工具一组 + 设置…（透明 view 覆盖多大吃多大点击，别给多了）
 const CHROME_MENU_MARGIN = 8; // 菜单距视口右缘
+// ── 设备栏：设备模拟时我们自己画的那条工具条 ─────────────────────────────────
+//
+// 为什么又是一个原生 view：外壳 DOM 盖不住 WebContentsView（同 cornerMasks / chromeView / 中缝）。
+// 与 chromeView **分开**：那个是模态语义的（⋮ 菜单/设置，点页面就收），设备栏要在整个模拟期间一直在。
+// 它占设备画面上方那一条（DEVICE_BAR_H），设备画面居中摆在余下的地方 —— 见 deviceLayout。
+const DEVICE_ROUTE_HASH = "cobrowser-device";
+const deviceBarView = {
+  view: null,
+  ready: false,
+  visible: false,
+  orderDirty: true,
+  pendingPresent: null,
+  /** 上一次推给栏的内容指纹（窗口/设备/缩放/栏宽），变了才重推。 */
+  presentKey: "",
+};
+
+function ensureDeviceBarView() {
+  if (deviceBarView.view) return deviceBarView.view;
+  const v = new WebContentsView({
+    webPreferences: {
+      preload: path.join(chromeAppRoot(), "bridge", "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+    },
+  });
+  try {
+    v.setBackgroundColor("#00000000");
+  } catch (_e) {}
+  deviceBarView.view = v;
+  deviceBarView.orderDirty = true;
+  v.webContents.on("did-finish-load", () => {
+    deviceBarView.ready = true;
+    const p = deviceBarView.pendingPresent;
+    deviceBarView.pendingPresent = null;
+    if (p) {
+      try {
+        v.webContents.send("cobrowserDevice:present", p);
+      } catch (_e) {}
+    } else {
+      sendDevicePresent();
+    }
+  });
+  try {
+    if (app && app.isPackaged) {
+      void v.webContents.loadFile(path.join(chromeAppRoot(), "dist", "index.html"), { hash: DEVICE_ROUTE_HASH });
+    } else {
+      void v.webContents.loadURL(`http://localhost:4000/#/${DEVICE_ROUTE_HASH}`);
+    }
+  } catch (_e) {}
+  return v;
+}
+
+/** 设备栏该显示什么：当前设备、缩放、预设表（真源在主进程，渲染层不另写一份）。 */
+function sendDevicePresent() {
+  const win = presentedWindow();
+  if (!deviceBarView.view) return;
+  const emulating = !!(win && win._deviceEmulation);
+  const d = emulating ? deviceOf(win) : null;
+  const m = emulating ? deviceViewMetrics(win) : null;
+  const payload = {
+    emulating,
+    device: d ? { id: d.id, w: d.w, h: d.h, dpr: d.dpr } : null,
+    // 实际视口：手动倍率下装不下时会小于标称，栏里标出来（见 deviceViewMetrics）
+    viewport: m ? { w: m.width, h: m.height } : null,
+    zoomMode: emulating ? (win._deviceZoom === "fit" ? "fit" : "manual") : "fit",
+    zoom: m ? m.zoom : 1, // 实际生效的倍率（"适应"时是算出来的那个）
+    presets: DEVICE_PRESETS.map((x) => ({ id: x.id, label: x.label, w: x.w, h: x.h })),
+    ladder: DEVICE_ZOOM_LADDER,
+  };
+  if (deviceBarView.ready) {
+    try {
+      const wc = deviceBarView.view.webContents;
+      if (wc && !wc.isDestroyed()) wc.send("cobrowserDevice:present", payload);
+    } catch (_e) {}
+  } else {
+    deviceBarView.pendingPresent = payload;
+  }
+}
+
+function raiseDeviceBarView() {
+  const mainWin = getMainWindow();
+  if (!mainWin || !deviceBarView.view) return;
+  try {
+    mainWin.contentView.addChildView(deviceBarView.view);
+    deviceBarView.orderDirty = false;
+  } catch (_e) {}
+}
+
+/** rect=null 表示这一轮不显示（没在模拟 / 下屏）。 */
+function applyDeviceBarBounds(rect) {
+  if (!rect) {
+    deviceBarView.presentKey = "";
+    if (deviceBarView.view && deviceBarView.visible) {
+      deviceBarView.visible = false;
+      try {
+        deviceBarView.view.setVisible(false);
+      } catch (_e) {}
+    }
+    return;
+  }
+  const v = ensureDeviceBarView();
+  try {
+    v.setBounds(roundRect(rect));
+    v.setVisible(true);
+    deviceBarView.visible = true;
+  } catch (_e) {}
+  // 刚露面、换了标签页、面板尺寸变了（"适应"的百分比会跟着变）都要重推一次；
+  // 其余每帧（比如拖中缝）算出来的 key 一样，就不发 —— applyBounds 是热路径。
+  const win = presentedWindow();
+  const d = win && win._deviceEmulation ? deviceOf(win) : null;
+  const key = d ? `${win.id}|${d.id}|${d.w}x${d.h}|${win._deviceZoom}|${rect.width}x${rect.height}` : "";
+  if (key && deviceBarView.presentKey !== key) {
+    deviceBarView.presentKey = key;
+    sendDevicePresent();
+  }
+  if (deviceBarView.orderDirty) raiseDeviceBarView();
+}
+
+function destroyDeviceBarView() {
+  const v = deviceBarView.view;
+  deviceBarView.view = null;
+  deviceBarView.ready = false;
+  deviceBarView.visible = false;
+  deviceBarView.orderDirty = true;
+  if (!v) return;
+  try {
+    const mainWin = getMainWindow();
+    if (mainWin) mainWin.contentView.removeChildView(v);
+  } catch (_e) {}
+  try {
+    v.webContents.close();
+  } catch (_e) {}
+}
+
 const chromeView = {
   view: null,
   /** 内容已 loadURL/loadFile 过（懒建时置位）。 */
@@ -2194,6 +2448,8 @@ function applyBounds() {
   let seamAxis = "col";
   let seamSide = "right";
   let seamFull = null;
+  /** 设备模拟那条工具栏（至多一个上屏视口，同 chromeRect）。 */
+  let deviceBarRect = null;
   for (const [wid, win] of windows) {
     const conv = presentingConvForWindow(wid);
     const onscreen = !!conv && hasArea(conv.bounds);
@@ -2205,6 +2461,9 @@ function applyBounds() {
     // devtools view 与网页 view 同进退：宿主下屏（切标签/收面板/被弹窗让位）它也跟着离屏，
     // 否则会留一条 devtools 悬在别的标签页上面。独立窗口形态不归这里管（它在自己的窗口里）。
     if (normalizeDock(win._devtoolsDock) !== "undock") applyDevToolsBounds(win, layout.dev);
+    if (onscreen && win._deviceEmulation && hasArea(layout.page)) {
+      deviceBarRect = deviceLayout(layout.page, win).bar;
+    }
     if (onscreen && layout.seam) {
       seamRect = layout.seam;
       seamAxis = layout.axis;
@@ -2214,7 +2473,7 @@ function applyBounds() {
     try {
       win.view.setBounds(real);
       // 模拟中的视口尺寸必须与这块 view 一模一样，否则页面按更大的版面排、view 只露出左上角。
-      if (onscreen && win._deviceEmulation) syncDeviceMetrics(win, real);
+      if (onscreen && win._deviceEmulation) syncDeviceMetrics(win);
       // 浏览器视图自身的圆角。cobrowser 分栏现在传 0（铺满 + 顶部直角），底部两角由
       // cornerMasks 那两个反圆角遮罩来做 —— 原因见 cornerMasks 的长注释。这条通路仍然保留：
       // 它是逐消费者的（将来若有场景需要统一圆角，改传值即可）。
@@ -2251,10 +2510,12 @@ function applyBounds() {
   applyCornerMasks(maskTarget);
   if (masksWereDirty) {
     splitterView.orderDirty = true;
+    if (deviceBarView.visible) deviceBarView.orderDirty = true;
     if (chromeView.visible) chromeView.orderDirty = true;
   }
   // 中缝在 chrome view **之前**摆：⋮ 菜单/设置弹窗该盖在拖拽条之上（它是模态语义）。
   applySplitterBounds(seamRect, seamAxis, seamFull, seamSide);
+  applyDeviceBarBounds(deviceBarRect);
   applyChromeBounds(chromeRect);
 }
 
@@ -2841,6 +3102,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
     // 中缝这条**必须**提回去：网页现在垫在它底下 2px（见 devtoolsLayout），被网页压住那条线就没了。
     cornerMasks.orderDirty = true;
     splitterView.orderDirty = true;
+    deviceBarView.orderDirty = true;
   } catch (e) {
     windows.delete(id);
     throw e;
@@ -5978,6 +6240,7 @@ function stopBridgeServer() {
 function destroyAll() {
   destroyCornerMasks();
   destroyChromeView();
+  destroyDeviceBarView();
   for (const wid of Array.from(windows.keys())) destroyWindow(wid);
   convs.clear();
   stopBridgeServer();
@@ -6007,6 +6270,50 @@ function registerIpcHandlers(ipcMain) {
     } catch (_err) {}
     return { ok: true };
   });
+  // 设备栏（#/cobrowser-device 那个 view）→ 主进程。目标恒是**此刻上屏的那一页**（栏本来就贴着它）。
+  ipcMain.handle("cobrowserDevice:set", async (_e, payload) => {
+    const win = presentedWindow();
+    if (!win) return { ok: false };
+    try {
+      await setDeviceSpec(win, payload || {});
+    } catch (_err) {
+      return { ok: false };
+    }
+    return { ok: true };
+  });
+  ipcMain.handle("cobrowserDevice:setZoom", (_e, payload) => {
+    const win = presentedWindow();
+    if (!win) return { ok: false };
+    try {
+      setDeviceZoom(win, payload && payload.zoom);
+    } catch (_err) {
+      return { ok: false };
+    }
+    return { ok: true };
+  });
+  ipcMain.handle("cobrowserDevice:rotate", async () => {
+    const win = presentedWindow();
+    if (!win || !win._deviceEmulation) return { ok: false };
+    const d = deviceOf(win);
+    try {
+      // 旋转 = 宽高互换。预设一旦转过就变成自定义（"iPhone 15 Pro 横放"没必要再单列一个预设）。
+      await setDeviceSpec(win, { w: d.h, h: d.w });
+    } catch (_err) {
+      return { ok: false };
+    }
+    return { ok: true };
+  });
+  ipcMain.handle("cobrowserDevice:close", async () => {
+    const win = presentedWindow();
+    if (!win) return { ok: false };
+    try {
+      await setDeviceEmulation(win, false);
+    } catch (_err) {
+      return { ok: false };
+    }
+    return { ok: true };
+  });
+
   ipcMain.handle("cobrowserChrome:dismiss", () => {
     try {
       hideChromeView("renderer-dismiss");

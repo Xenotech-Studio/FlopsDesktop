@@ -13,6 +13,7 @@ import LoginForm from "./components/LoginForm.jsx";
 import FloatBallOverlay from "./components/FloatBallOverlay.jsx";
 import FloatBallQuickChatOverlay from "./components/FloatBallQuickChatOverlay.jsx";
 import CobrowserChromeRoot from "./components/CobrowserChromeRoot.jsx";
+import CobrowserDeviceBar from "./components/CobrowserDeviceBar.jsx";
 import WelcomeDialog from "./components/WelcomeDialog.jsx";
 import EncryptionReloginOverlay from "./components/EncryptionReloginOverlay.jsx";
 import SettingsTab from "./components/SettingsTab.jsx";
@@ -3068,6 +3069,7 @@ const floatBallRoute = (() => {
     if (raw === "float-ball" || raw === "/float-ball") return "ball";
     if (raw === "float-ball-quick" || raw === "/float-ball-quick") return "quick";
     if (raw === "cobrowser-chrome" || raw === "/cobrowser-chrome") return "cobrowser-chrome";
+    if (raw === "cobrowser-device" || raw === "/cobrowser-device") return "cobrowser-device";
     return null;
   } catch (_e) {
     return null;
@@ -3079,6 +3081,10 @@ if (floatBallRoute === "ball") {
   root.render(<FloatBallOverlay />);
 } else if (floatBallRoute === "quick") {
   root.render(<FloatBallQuickChatOverlay />);
+} else if (floatBallRoute === "cobrowser-device") {
+  // 内建浏览器「设备模拟工具条」：同样是独立 WebContentsView，常驻在设备画面上方那一条。
+  // 见 components/CobrowserDeviceBar.jsx 与 main/browserView.js 的 deviceBarView。
+  root.render(<CobrowserDeviceBar />);
 } else if (floatBallRoute === "cobrowser-chrome") {
   // 内建浏览器「chrome view」：独立 WebContentsView，只挂浏览器自有 UI（⋮ 菜单 / 设置弹窗），
   // 不加载整个 <App/>。见 components/CobrowserChromeRoot.jsx 与 main/browserView.js 的 chromeView。
