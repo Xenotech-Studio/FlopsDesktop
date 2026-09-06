@@ -582,6 +582,39 @@ function clampSpan(want, total, min, fallback) {
   return Math.max(Math.min(min, max), Math.min(w, max));
 }
 
+// ── 设备模拟（devtools 左上角那颗「切换设备工具栏」）──────────────────────────
+//
+// **为什么要我们自己做**（实测，Chromium 144）：devtools 的设备模拟 UI（DeviceModeView：设备下拉、
+// 旋转、DPR、那圈手机外框）住在 AdvancedApp 的 deviceModeView 里，而这块 widget 只在**停靠态**才
+// 显示；独立窗口态它被 hideMain 藏起来，改由一个叫 toolbox 的**另开窗口**
+// （devtools://…/device_mode_emulation_frame.html）来承载 —— 那个 window.open 正是我们拦掉的那个
+// 空白弹窗，而且就算放它出来，Electron 也只能给它一个真 BrowserWindow，塞不回我们的 view 树里。
+// 我们又必须钉住"独立窗口态"（前端一进停靠布局就会给被调试页面排预留区，见 syncDevToolsDockState），
+// 于是那颗按钮点下去只是翻了它自己一个空转的开关：实测点完 toggled=true，但 device-mode-toolbar /
+// device-mode-view 一个都没长出来，页面 innerWidth / dpr / UA 全无变化。
+//
+// 所以按钮由我们接管：点击经 console 桥回传，主进程用**自己那条 CDP**（webContents.debugger，
+// 与 devtools 的 ws 会话并存，早先验过）下 Emulation.*，并把网页 view 收成一条手机宽的列。
+// 实测过的两种下法，选了后者：
+//   · setDeviceMetricsOverride(393x852, scale=0.73) + view 收到 286x620 —— **不行**：scale 只作用于
+//     截图，合成到 view 上仍是 1:1，于是只看得见手机版面的左上角（抓图四角三白一蓝）；
+//   · 宽=393、高=当前可用高（Chrome 的 Responsive 就是这么跟着视口走的）—— 页面 innerWidth 393、
+//     dpr 3、touch 5 点、iPhone UA，抓图 786x1240 = view×dpr，四角全是内容色，严丝合缝。
+const DEVICE_EMULATION = {
+  width: 393, // iPhone 15 Pro 的 CSS 宽
+  deviceScaleFactor: 3,
+  maxTouchPoints: 5,
+  ua: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+};
+
+/** 开着设备模拟时，网页 view 收成居中的一条手机宽列（两侧留白露出外壳底色，等价于 Chrome 那圈灰）。
+ *  高度不动 —— 高走"可用多少给多少"，页面自己滚，不做缩放（见上面为什么不用 scale）。 */
+function deviceFrameRect(rect, win) {
+  if (!win || !win._deviceEmulation || !hasArea(rect)) return rect;
+  const w = Math.min(DEVICE_EMULATION.width, rect.width);
+  return { x: rect.x + Math.round((rect.width - w) / 2), y: rect.y, width: w, height: rect.height };
+}
+
 /** 一次算齐：网页矩形、devtools 矩形、中缝矩形、拖拽轴向。**分栏几何的唯一出处**——
  *  applyBounds、拖拽换算、⋮ 菜单都从这里读，不各算各的。
  *
@@ -1177,12 +1210,65 @@ const DEVTOOLS_DOCK_BRIDGE_JS = `(() => {
     header.appendChild(btn);
     return true;
   };
+  // ── 左上角那颗「切换设备工具栏」：接管它 ──────────────────────────────────
+  // 它自己那套（DeviceModeView）在独立窗口态是藏起来的，点了只翻一个空转的开关 —— 所以我们
+  // 截下点击、回传给主进程，由主进程用自己那条 CDP 真的去模拟（见 DEVICE_EMULATION 那段）。
+  // 用 capture 阶段监听：前端的处理器照跑不误（它翻它的空转开关），我们只是搭个便车。
+  const deviceBtn = () => {
+    const out = [];
+    const seen = new Set();
+    const visit = (root, d) => {
+      if (!root || d > 8 || out.length || seen.has(root)) return;
+      seen.add(root);
+      if (root.shadowRoot) visit(root.shadowRoot, d + 1);
+      let els = []; try { els = root.querySelectorAll("*"); } catch (e) { return; }
+      for (const el of els) {
+        const j = el.getAttribute ? el.getAttribute("jslog") : null;
+        if (j && j.indexOf("emulation.toggle-device-mode") >= 0) { out.push(el); return; }
+        if (el.shadowRoot) visit(el.shadowRoot, d + 1);
+      }
+    };
+    visit(document, 0);
+    return out[0] || null;
+  };
+  const paintDevice = () => {
+    const b = deviceBtn();
+    if (b) { try { b.toggled = !!window.__flopsRealDevice; } catch (e) {} }
+    return !!b;
+  };
+  window.__flopsPaintDevice = paintDevice;
+  // 这颗按钮的点击**在 document 捕获阶段就吃掉**，前端自己那套处理器根本收不到。
+  // 不这么做就是两家人同时往同一个 target 写 Emulation.*：实测前端会按它自己记着的设备
+  // （上次选的 Nexus 5）改 UA、和我们的覆盖打架。吃掉之后实测：按钮状态不动、
+  // emulation.show-device-mode 不变、页面视口/UA 全无变化 —— 干净地只剩我们一家。
+  const isDeviceBtn = (t) => {
+    let n = t;
+    while (n) {
+      const j = n.getAttribute ? n.getAttribute("jslog") : null;
+      if (j && j.indexOf("emulation.toggle-device-mode") >= 0) return true;
+      n = n.parentNode || n.host;
+    }
+    return false;
+  };
+  for (const type of ["pointerdown", "mousedown", "click", "pointerup", "mouseup"]) {
+    document.addEventListener(type, (e) => {
+      const t = e.composedPath ? e.composedPath()[0] : e.target;
+      if (!isDeviceBtn(t)) return;
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      if (type === "click") { emit("device", "toggle"); setTimeout(paintDevice, 0); }
+    }, true);
+  }
+  // 前端自己那份"设备模式开着"的记忆钉死在 false：万一历史版本留下 true，它会在加载时自己去模拟。
+  try { window.__flopsDockQuiet = true; localStorage.setItem("emulation.show-device-mode", "false"); }
+  catch (e) {} finally { window.__flopsDockQuiet = false; }
+  const wireDevice = () => paintDevice();
   // 顶栏是异步搭的（实测：loadURL 落地那一刻还没有，~300ms 才有），所以铺一串重试，成了就收工。
   // 页面重载（切形态那次）后是新文档，桥整份会重注，这里自然跟着重挂 —— 不用另设监听。
   (() => {
     let left = [0, 200, 600, 1500, 3000];
     const tick = () => { if (!left.length) return; const ms = left.shift();
-      setTimeout(() => { if (!mountClose()) tick(); }, ms); };
+      setTimeout(() => { const a = mountClose(); const b = wireDevice(); if (!a || !b) tick(); }, ms); };
     tick();
   })();
   // ── Dock side 那四颗图标的高亮：改 DOM，不碰前端状态机（原因见外面那段长注释）──────
@@ -1251,6 +1337,7 @@ function wireDevToolsDockBridge(win, view) {
   } catch (_e) {}
   // 新文档上补一次「真实形态」，否则那四颗图标的高亮要等到下一次换边才对得上。
   syncDevToolsDockState(win);
+  syncDevToolsDeviceState(win);
   // 一次性修复：历史版本把停靠态写进了持久化，前端会照着它进停靠布局、给网页留白。
   // 改回 undocked 并重载一次 —— ws 连接写在 URL 里，重载后前端自己重连（实测安全）。
   if (!view._flopsDockRepaired) {
@@ -1288,6 +1375,12 @@ function onDevToolsDockIntent(win, kind, value) {
   if (kind === "close") {
     closeWindowDevTools(win);
     sendChromePresent();
+    return;
+  }
+  // 设备模拟：前端那颗按钮只是个空转开关（见 DEVICE_EMULATION 那段），真值和执行都在我们这边。
+  // 放在静默窗之前：它只由**真实点击**触发，不会像 currentDockState 那样在加载时被前端自己写一次。
+  if (kind === "device") {
+    void setDeviceEmulation(win, !win._deviceEmulation);
     return;
   }
   if (nowMs() - (win._devtoolsBridgeAt || 0) < DEVTOOLS_DOCK_SETTLE_MS) return; // 见 DEVTOOLS_DOCK_SETTLE_MS
@@ -1344,6 +1437,18 @@ function syncDevToolsDockState(win) {
       )}); } finally { window.__flopsDockQuiet = false; }
        window.__flopsRealDock = ${JSON.stringify(real)};
        if (window.__flopsPaintDock) window.__flopsPaintDock();`,
+    );
+  } catch (_e) {}
+}
+
+/** 把「设备模拟开着没有」推给 devtools 那颗按钮的高亮（它自己那份状态是空转的，不能信）。 */
+function syncDevToolsDeviceState(win) {
+  const wc = win && win._devtoolsView && win._devtoolsView.webContents;
+  if (!wc || wc.isDestroyed()) return;
+  try {
+    void wc.executeJavaScript(
+      `window.__flopsRealDevice = ${win._deviceEmulation ? "true" : "false"};
+       if (window.__flopsPaintDevice) window.__flopsPaintDevice();`,
     );
   } catch (_e) {}
 }
@@ -1450,6 +1555,8 @@ function openWindowDevTools(win) {
 
 function closeWindowDevTools(win, { relayout = true } = {}) {
   if (!win) return false;
+  // 设备模拟的开关就长在 devtools 顶栏上，devtools 一关就没处点了 —— 顺手收回，别让页面卡在手机版面。
+  if (win._deviceEmulation) void setDeviceEmulation(win, false);
   const wc = win.view && win.view.webContents;
   try {
     if (wc && !wc.isDestroyed()) wc.closeDevTools();
@@ -1477,6 +1584,79 @@ function closeWindowDevTools(win, { relayout = true } = {}) {
     } catch (_e) {}
   }
   if (relayout) applyBounds(); // 网页收回整块视口
+  return true;
+}
+
+/** 让模拟视口跟这块 view 的尺寸一致。applyBounds 每帧都会走到，所以尺寸没变就不发。 */
+function syncDeviceMetrics(win, rect) {
+  if (!win || !win._deviceEmulation || !hasArea(rect)) return;
+  const key = `${rect.width}x${rect.height}`;
+  if (win._deviceMetricsKey === key) return;
+  win._deviceMetricsKey = key;
+  void cdp(win, "Emulation.setDeviceMetricsOverride", {
+    width: rect.width,
+    height: rect.height,
+    deviceScaleFactor: DEVICE_EMULATION.deviceScaleFactor,
+    mobile: true,
+  }).catch(() => {});
+}
+
+/** 把三样覆盖重下一遍（导航后用）。尺寸以当前这块 view 为准。 */
+function reapplyDeviceEmulation(win) {
+  if (!win || !win._deviceEmulation || !ensureDebugger(win)) return;
+  let b = null;
+  try {
+    b = win.view.getBounds();
+  } catch (_e) {
+    return;
+  }
+  if (!hasArea(b)) return;
+  win._deviceMetricsKey = `${b.width}x${b.height}`;
+  void cdp(win, "Emulation.setDeviceMetricsOverride", {
+    width: b.width,
+    height: b.height,
+    deviceScaleFactor: DEVICE_EMULATION.deviceScaleFactor,
+    mobile: true,
+  }).catch(() => {});
+  void cdp(win, "Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: DEVICE_EMULATION.maxTouchPoints }).catch(() => {});
+  void cdp(win, "Emulation.setUserAgentOverride", { userAgent: DEVICE_EMULATION.ua }).catch(() => {});
+}
+
+/** 开/关设备模拟。视口尺寸、触摸、UA 一起换，然后重载 —— UA 嗅探与 touch 检测多半在加载时就定了，
+ *  不重载的话页面还是那副桌面样子（Chrome 的设备模式同样会提示"需要重新加载"）。 */
+async function setDeviceEmulation(win, on) {
+  if (!win || !win.view || win.view.webContents.isDestroyed()) return false;
+  const want = !!on;
+  if (win._deviceEmulation === want) return true;
+  if (!ensureDebugger(win)) return false;
+  if (want && !win._uaBeforeEmulation) win._uaBeforeEmulation = win.view.webContents.getUserAgent();
+  win._deviceEmulation = want;
+  win._deviceMetricsKey = null;
+  applyBounds(); // 先把 view 收成手机列 / 放回整块，metrics 跟着这块 view 走
+  try {
+    if (want) {
+      const b = win.view.getBounds();
+      win._deviceMetricsKey = `${b.width}x${b.height}`;
+      await cdp(win, "Emulation.setDeviceMetricsOverride", {
+        width: b.width,
+        height: b.height,
+        deviceScaleFactor: DEVICE_EMULATION.deviceScaleFactor,
+        mobile: true,
+      });
+      await cdp(win, "Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: DEVICE_EMULATION.maxTouchPoints });
+      await cdp(win, "Emulation.setEmitTouchEventsForMouse", { enabled: true, configuration: "mobile" }).catch(() => {});
+      await cdp(win, "Emulation.setUserAgentOverride", { userAgent: DEVICE_EMULATION.ua });
+    } else {
+      await cdp(win, "Emulation.clearDeviceMetricsOverride");
+      await cdp(win, "Emulation.setTouchEmulationEnabled", { enabled: false });
+      await cdp(win, "Emulation.setEmitTouchEventsForMouse", { enabled: false, configuration: "desktop" }).catch(() => {});
+      await cdp(win, "Emulation.setUserAgentOverride", { userAgent: win._uaBeforeEmulation || win.view.webContents.getUserAgent() });
+    }
+  } catch (_e) {}
+  syncDevToolsDeviceState(win); // devtools 那颗按钮的高亮跟着我们的真值走
+  try {
+    win.view.webContents.reload();
+  } catch (_e) {}
   return true;
 }
 
@@ -2021,7 +2201,7 @@ function applyBounds() {
     const anchor = onscreen ? roundRect(conv.bounds) : null;
     // 内嵌 devtools 开着 → 按停靠形态把锚点矩形一分为二（右/左/下），网页拿剩下那块。
     const layout = onscreen ? devtoolsLayout(anchor, win) : { page: null, dev: null, seam: null, axis: "col" };
-    const real = onscreen ? roundRect(layout.page) : hiddenBoundsFor(win);
+    const real = onscreen ? roundRect(deviceFrameRect(layout.page, win)) : hiddenBoundsFor(win);
     // devtools view 与网页 view 同进退：宿主下屏（切标签/收面板/被弹窗让位）它也跟着离屏，
     // 否则会留一条 devtools 悬在别的标签页上面。独立窗口形态不归这里管（它在自己的窗口里）。
     if (normalizeDock(win._devtoolsDock) !== "undock") applyDevToolsBounds(win, layout.dev);
@@ -2033,6 +2213,8 @@ function applyBounds() {
     }
     try {
       win.view.setBounds(real);
+      // 模拟中的视口尺寸必须与这块 view 一模一样，否则页面按更大的版面排、view 只露出左上角。
+      if (onscreen && win._deviceEmulation) syncDeviceMetrics(win, real);
       // 浏览器视图自身的圆角。cobrowser 分栏现在传 0（铺满 + 顶部直角），底部两角由
       // cornerMasks 那两个反圆角遮罩来做 —— 原因见 cornerMasks 的长注释。这条通路仍然保留：
       // 它是逐消费者的（将来若有场景需要统一圆角，改传值即可）。
@@ -2609,6 +2791,9 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
     // 每次导航都重设 zoom：Electron 的 zoom 按 origin 存，跨 origin 会回默认（100%），
     // 不在这里反复应用的话，用户设了 75%、点个外链跳到别的站又变回 100%。
     applyZoom(win);
+    // 设备模拟同理，而且还多一层：devtools 前端连着同一个 target，它自己那套设备模式是关的，
+    // 页面一重载它就会把 metrics 覆盖清掉（实测：重载后 dpr 从 3 掉回 2）。所以每次导航补一遍。
+    if (win._deviceEmulation) reapplyDeviceEmulation(win);
     broadcastWindowConvs(id);
     markWindowDirty(id); // 防抖合并后上报（一次导航会连打多个事件）
   };
