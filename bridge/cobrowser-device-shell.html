@@ -3,15 +3,16 @@
   <head>
     <meta charset="utf-8" />
     <!--
-      设备模拟时垫在网页 view **底下**的那个"手机外壳"。
+      设备模拟时垫在网页 view **底下**的那一层：一块底衬 + 一台手机的机身。
 
       为什么是一个独立的原生 view：外壳的 DOM 盖不住 WebContentsView（同 cornerMasks / chromeView /
-      中缝）。为什么垫在底下而不是盖在上面：盖上去的话，中间那块虽然可以画成透明，但**鼠标事件仍会被
+      中缝）。为什么垫在底下而不是盖在上面：盖上去的话中间那块虽然可以画成透明，但**鼠标事件仍会被
       它吃掉**（WebContentsView 没有 setIgnoreMouseEvents），网页就点不动了。垫在底下则完全不碰输入 ——
-      中间被网页 view 严丝合缝盖住，露出来的只有四周那一圈边框。
+      屏幕那块被网页 view 严丝合缝盖住，露出来的只有机身边框与四周的底衬。
 
       几何全由主进程给（见 browserView.js 的 deviceLayout / DEVICE_SHELL）：
-        view 矩形 = 屏幕矩形 + 四周边框 + 投影留白，这里只负责画。
+        view 矩形 = 设备栏以下的**整块可用区域**（这样底衬能铺满，不再是白花花一片）；
+        机身矩形 = --x/--y/--w/--h（view 内的相对坐标），屏幕 = 机身再内缩边框厚度。
     -->
     <style>
       html,
@@ -19,35 +20,54 @@
         margin: 0;
         height: 100%;
         overflow: hidden;
-        background: transparent; /* 投影留白那一圈要透出底下的面板 */
       }
-      /* 机身。inset 的那一圈是留给投影的空间（主进程已把 view 放大了同样的量）。 */
+      /* 底衬：手机四周那一圈。Chrome 的设备模式也是这么一块灰底，画面才不至于浮在白纸上。 */
+      body {
+        background: #e8eaed;
+      }
+      @media (prefers-color-scheme: dark) {
+        body {
+          background: #1b1c1e;
+        }
+      }
+      /* 机身。四周比屏幕多出 --pad 的量留给投影。 */
       #body {
-        position: fixed;
-        inset: var(--pad, 10px);
+        position: absolute;
+        left: var(--x, 0px);
+        top: var(--y, 0px);
+        width: var(--w, 0px);
+        height: var(--h, 0px);
+        box-sizing: border-box;
+        padding: var(--pad, 10px);
+      }
+      #case {
+        width: 100%;
+        height: 100%;
+        box-sizing: border-box;
         border-radius: var(--radius, 26px);
         background: linear-gradient(160deg, #3a3a3d 0%, #202023 42%, #141416 100%);
         box-shadow:
           0 10px 26px rgba(0, 0, 0, 0.36),
           0 2px 6px rgba(0, 0, 0, 0.28),
           inset 0 0 0 1px rgba(255, 255, 255, 0.09);
+        position: relative;
       }
       /* 屏幕的位置（会被网页 view 完全盖住）。画一圈内阴影，让屏幕与机身之间有个"沉进去"的交界。 */
       #screen {
         position: absolute;
         left: var(--bezel-x, 10px);
         right: var(--bezel-x, 10px);
-        top: var(--bezel-top, 16px);
-        bottom: var(--bezel-bottom, 16px);
+        top: var(--bezel-top, 18px);
+        bottom: var(--bezel-bottom, 18px);
         background: #000;
         box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.9);
       }
-      /* 听筒条与 home 条：只画在边框带里，绝不越界到屏幕上（越界也会被网页 view 盖掉）。 */
+      /* 听筒条与 home 条：只画在边框带里，绝不越界到屏幕上。 */
       #ear {
         position: absolute;
         left: 50%;
         transform: translateX(-50%);
-        top: calc(var(--bezel-top, 16px) / 2 - 2px);
+        top: calc(var(--bezel-top, 18px) / 2 - 2px);
         width: 34px;
         height: 4px;
         border-radius: 2px;
@@ -57,7 +77,7 @@
         position: absolute;
         left: 50%;
         transform: translateX(-50%);
-        bottom: calc(var(--bezel-bottom, 16px) / 2 - 2px);
+        bottom: calc(var(--bezel-bottom, 18px) / 2 - 2px);
         width: 64px;
         height: 4px;
         border-radius: 2px;
@@ -72,9 +92,11 @@
   </head>
   <body>
     <div id="body">
-      <div id="screen"></div>
-      <div id="ear"></div>
-      <div id="home"></div>
+      <div id="case">
+        <div id="screen"></div>
+        <div id="ear"></div>
+        <div id="home"></div>
+      </div>
     </div>
   </body>
 </html>

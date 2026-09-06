@@ -2191,6 +2191,8 @@ const deviceShellView = {
   styleKey: "",
   /** 当前被提到外壳之上的那个网页 view 属于哪个窗口。换标签页时要重提。 */
   overWid: null,
+  /** 已经把这条 view 挂进了哪个主窗口的视图树（null = 还没挂）。 */
+  host: null,
 };
 
 function ensureDeviceShellView() {
@@ -2205,10 +2207,8 @@ function ensureDeviceShellView() {
   deviceShellView.styleKey = "";
   v.webContents.on("did-finish-load", () => {
     deviceShellView.ready = true;
-    deviceShellView.styleKey = ""; // 重新下发一次尺寸
-    // 立刻补发：页面加载完时未必还会有下一次 applyBounds，而 HTML 里那套默认值与
-    // DEVICE_SHELL 差几个像素，差的那几像素会在屏幕上下沿露出黑边。
-    sendDeviceShellStyle();
+    deviceShellView.styleKey = ""; // 几何重新下发一次（下一轮 applyBounds 会补）
+    applyBounds();
   });
   try {
     void v.webContents.loadFile(path.join(chromeAppRoot(), "bridge", "cobrowser-device-shell.html"));
@@ -2216,18 +2216,24 @@ function ensureDeviceShellView() {
   return v;
 }
 
-/** 边框尺寸下发（CSS 变量）。屏幕矩形由主进程摆网页 view 决定，这里只要边框带的厚度对得上。 */
-function sendDeviceShellStyle() {
+/** 把「机身在这块 view 里的位置」与边框厚度下发过去（CSS 变量）。算出来没变就不发。 */
+function sendDeviceShellStyle(area, shell) {
   const v = deviceShellView.view;
-  if (!v || !deviceShellView.ready) return;
+  if (!v || !deviceShellView.ready || !area || !shell) return;
   const sh = DEVICE_SHELL;
-  const key = `${sh.pad}|${sh.bezelX}|${sh.bezelTop}|${sh.bezelBottom}|${sh.radius}`;
+  const x = shell.x - area.x;
+  const y = shell.y - area.y;
+  const key = `${x},${y},${shell.width},${shell.height}|${sh.pad}|${sh.bezelX}|${sh.bezelTop}|${sh.bezelBottom}|${sh.radius}`;
   if (deviceShellView.styleKey === key) return;
   deviceShellView.styleKey = key;
   const slim = Math.min(sh.bezelTop, sh.bezelBottom) < DEVICE_SHELL_SLIM;
   try {
     void v.webContents.executeJavaScript(
       `(() => { const r = document.documentElement.style;
+        r.setProperty("--x", "${x}px");
+        r.setProperty("--y", "${y}px");
+        r.setProperty("--w", "${shell.width}px");
+        r.setProperty("--h", "${shell.height}px");
         r.setProperty("--pad", "${sh.pad}px");
         r.setProperty("--bezel-x", "${sh.bezelX}px");
         r.setProperty("--bezel-top", "${sh.bezelTop}px");
@@ -2239,9 +2245,11 @@ function sendDeviceShellStyle() {
   } catch (_e) {}
 }
 
-/** rect=null 表示这一轮不显示（没在模拟 / 下屏）。win 是那台正在被模拟的窗口（要提到外壳之上）。 */
-function applyDeviceShellBounds(rect, win) {
-  if (!rect) {
+/** area=null 表示这一轮不显示（没在模拟 / 下屏）。
+ *  view 铺的是**设备栏以下的整块可用区域**（底衬要铺满，手机四周才不是白花花一片），
+ *  机身画在里面的 shell 矩形上。win = 正在被模拟的那个窗口（它的网页 view 要压在外壳之上）。 */
+function applyDeviceShellBounds(area, shell, win) {
+  if (!area || !shell) {
     if (deviceShellView.view && deviceShellView.visible) {
       deviceShellView.visible = false;
       deviceShellView.overWid = null;
@@ -2252,19 +2260,27 @@ function applyDeviceShellBounds(rect, win) {
     return;
   }
   const v = ensureDeviceShellView();
-  // 需要重新提层的两种情形：外壳刚上屏；以及**换了标签页**（新那个网页 view 若是外壳之前建的，
-  // 层序上就在外壳底下，会被这块深色机身整个盖住）。
-  const needRaise = !deviceShellView.visible || deviceShellView.overWid !== (win && win.id);
+  const mainWin = getMainWindow();
+  // 需要重新挂/提层的三种情形：还没挂进视图树（**第一版就漏了这一步，view 建了却从没 addChildView，
+  // 于是根本不上屏 —— 用户看到的"没有边框"就是它**）；主窗口换了（关掉再从 dock 拉起来）；
+  // 换了标签页（新那个网页 view 若是外壳之前建的，层序上就在外壳底下，会被整块机身盖住）。
+  const needAttach = mainWin && deviceShellView.host !== mainWin;
+  const needRaise = needAttach || !deviceShellView.visible || deviceShellView.overWid !== (win && win.id);
+  if (needAttach) {
+    try {
+      mainWin.contentView.addChildView(v);
+      deviceShellView.host = mainWin;
+    } catch (_e) {}
+  }
   try {
-    v.setBounds(roundRect(rect));
+    v.setBounds(roundRect(area));
     v.setVisible(true);
     deviceShellView.visible = true;
   } catch (_e) {}
-  sendDeviceShellStyle();
-  // 外壳必须在网页 view **之下**。新建/重新上屏时把网页 view 提一次层即可（addChildView = 提到最顶），
-  // 随后本轮 applyBounds 末尾会把遮罩/中缝/设备栏/chrome 依次再提回去。
+  sendDeviceShellStyle(area, shell);
+  // 外壳必须在网页 view **之下**（addChildView = 提到最顶），随后本轮 applyBounds 末尾会把
+  // 遮罩/中缝/设备栏/chrome 依次再提回去。
   if (needRaise && win && win.view) {
-    const mainWin = getMainWindow();
     try {
       if (mainWin) mainWin.contentView.addChildView(win.view);
     } catch (_e) {}
@@ -2282,6 +2298,8 @@ function destroyDeviceShellView() {
   deviceShellView.visible = false;
   deviceShellView.ready = false;
   deviceShellView.styleKey = "";
+  deviceShellView.host = null;
+  deviceShellView.overWid = null;
   if (!v) return;
   try {
     const mainWin = getMainWindow();
@@ -2653,7 +2671,8 @@ function applyBounds() {
   let seamFull = null;
   /** 设备模拟那条工具栏（至多一个上屏视口，同 chromeRect）。 */
   let deviceBarRect = null;
-  /** 设备模拟的手机外壳（垫在网页 view 底下那圈边框）与它所属的窗口。 */
+  /** 设备模拟的手机外壳：底衬铺满的那块区域、机身矩形、所属窗口。 */
+  let deviceShellArea = null;
   let deviceShellRect = null;
   let deviceShellWin = null;
   for (const [wid, win] of windows) {
@@ -2670,6 +2689,7 @@ function applyBounds() {
     if (onscreen && win._deviceEmulation && hasArea(layout.page)) {
       const L = deviceLayout(layout.page, win);
       deviceBarRect = L.bar;
+      deviceShellArea = L.area;
       deviceShellRect = L.shell;
       deviceShellWin = win;
     }
@@ -2724,7 +2744,7 @@ function applyBounds() {
   }
   // 中缝在 chrome view **之前**摆：⋮ 菜单/设置弹窗该盖在拖拽条之上（它是模态语义）。
   // 外壳要在中缝/设备栏**之前**摆：它垫在最底下，摆完可能会把网页 view 提层，随后那几个再提回去。
-  applyDeviceShellBounds(deviceShellRect, deviceShellWin);
+  applyDeviceShellBounds(deviceShellArea, deviceShellRect, deviceShellWin);
   applySplitterBounds(seamRect, seamAxis, seamFull, seamSide);
   applyDeviceBarBounds(deviceBarRect);
   applyChromeBounds(chromeRect);
