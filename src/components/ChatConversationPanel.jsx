@@ -5023,6 +5023,31 @@ function ChatConversationPanel({
     return () => window.removeEventListener("flopsInboxConversationRun", onInboxRun);
   }, [panelId]);
 
+  /**
+   * inbox 实时：**别的端改了协同布局**（手机划走马灯 / 另一台 Desktop 开关文档），
+   * 服务端经 inbox 通道广播整桶过来（server.py _inbox_sse_notify_cowriter_layout）。
+   *
+   * 应用走的就是既有的 applyCowriterLayoutFromServerPayload：帧不带 layout_mode，正好命中
+   * 它的分桶分支（与 hydrate 同一条路径），所以不需要为广播另写一套解析。
+   * 它自带 `seq <= cowriterLayoutSeqRef.current 则丢` 的守卫 —— 本端自己那次 POST 触发的
+   * 回声会被挡掉；而"跟随"只 setState、不回写服务端（所有 patchCowriterLayout 都在用户操作
+   * 的 useCallback 里，没有 watch 布局 state 再写回的 effect），所以不会形成环。
+   */
+  useEffect(() => {
+    const onInboxLayout = (e) => {
+      const d = e?.detail || {};
+      if (String(d.conversationId || "") !== String(panelId || "")) return;
+      if (!d.layout || typeof d.layout !== "object") return;
+      try {
+        applyCowriterLayoutFromServerPayload({ seq: d.seq, layout: d.layout });
+      } catch (err) {
+        console.warn("[cowriter_layout inbox]", err);
+      }
+    };
+    window.addEventListener("flopsInboxCowriterLayout", onInboxLayout);
+    return () => window.removeEventListener("flopsInboxCowriterLayout", onInboxLayout);
+  }, [panelId, applyCowriterLayoutFromServerPayload]);
+
   // 恢复订阅 effect 的依赖收敛：下列回调中 hydrateFromServerConversation 依赖 rawServerMessages/
   // messageWindowMeta，流式途中每次 history_revision→hydrate→setRawServerMessages 都会换新引用；若把它
   //（及 onError/onConversationMetaUpdate 等 prop 回调）列进下方 effect 依赖，每次 hydrate 都会 teardown
@@ -8023,7 +8048,12 @@ function ChatConversationPanel({
                   )}
                   <div className="chat-composer-trailing-widgets">
                     {panelId && conversationDeviceIds.length > 0 ? (
-                      <ComposerExecutorPill deviceIds={conversationDeviceIds} coreApi={coreApi} active={isActive} />
+                      <ComposerExecutorPill
+                        deviceIds={conversationDeviceIds}
+                        coreApi={coreApi}
+                        active={isActive}
+                        conversationId={panelId}
+                      />
                     ) : null}
                     {composerContextMeter ? (
                       <UsageHoverTooltip

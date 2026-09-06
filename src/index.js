@@ -1308,6 +1308,25 @@ function App() {
         } catch {
           /* ignore */
         }
+      } else if (ev.type === "cowriter_layout" && ev.conversation_id != null) {
+        /* 协同布局跨端跟随：别的端（手机划走马灯 / 另一台 Desktop 开关文档）改了布局，
+           服务端经 inbox 通道广播整桶过来。这里只做转发，应用逻辑仍归对应会话面板 ——
+           它有 seq 守卫（seq <= 已应用则丢），自己触发的回声会被挡掉。 */
+        const id = String(ev.conversation_id).trim();
+        if (!id) return;
+        try {
+          window.dispatchEvent(
+            new CustomEvent("flopsInboxCowriterLayout", {
+              detail: {
+                conversationId: id,
+                seq: Math.floor(Number(ev.seq)) || 0,
+                layout: ev.layout && typeof ev.layout === "object" ? ev.layout : null,
+              },
+            }),
+          );
+        } catch {
+          /* ignore */
+        }
       } else if (ev.type === "conversation_unread" && ev.conversation_id != null) {
         const id = String(ev.conversation_id).trim();
         if (id) {
