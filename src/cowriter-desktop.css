@@ -1325,6 +1325,27 @@ html[data-theme="dark"] .cowriter-doc-tabs-scroll:not(.cowriter-doc-tabs-scroll-
   overflow-x: auto;
   overflow-y: hidden;
   clip-path: inset(0 round 999px);
+  /* 快捷键角标向下探出 tab 2px，而 overflow-y:hidden（overflow-x:auto 的强制搭配）与
+     clip-path 都会把它切掉。同 .conversation-tabs-wrap 的做法：padding 把裁剪边界往下推、
+     等量负 margin 把外框还原 —— 行位置与占位一点没变，只是多出 2px 可见余量。
+     只给下边（上面没有探出物）。灰底胶囊别跟着长高 2px 的处理见下面的 background-clip 一条。 */
+  padding-bottom: 2px;
+  margin-bottom: -2px;
+}
+
+/* 上面那 2px padding 是给角标让出的裁剪余量，不该被画成底色 —— 这个容器自带灰底胶囊
+   （对话 tab 那条没有背景，所以那边不需要这一步）。
+   为什么要写这么长一串选择器：设灰底的地方有四处，且都用 `background:` 简写，而简写会把
+   background-clip 一并复位成 border-box。要盖过它们就得在特异性和顺序上都赢：
+     · .cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scroll  (0,3,0) 在 app.css
+       → 这里第二条同为 (0,3,0)，靠 cowriter-desktop.css 晚于 app.css 加载取胜；
+     · html[data-theme="dark"] .cowriter-doc-tabs-scroll            (0,2,1) 在本文件后面
+       → 这里第三条 (0,3,1) 直接压过，不依赖顺序。
+   明暗两套 + 三处 tab 条，灰底胶囊都保持原高度。 */
+.cowriter-doc-tabs .cowriter-doc-tabs-scroll--overflowing,
+.cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scroll--overflowing,
+html[data-theme="dark"] .cowriter-doc-tabs .cowriter-doc-tabs-scroll--overflowing {
+  background-clip: content-box;
 }
 
 /* 非横向溢出：目录不必压在选中 tab 之上，否则最左文档阴影向左晕开会被目录灰底盖住 */
@@ -1388,7 +1409,9 @@ html[data-theme="dark"] .cowriter-doc-tabs-scroll:not(:has(.cowriter-doc-tab-seg
   max-width: min(200px, 34vw);
   min-height: var(--cowriter-doc-tab-capsule-height);
   border-radius: 999px;
-  overflow: hidden;
+  /* 不再 overflow:hidden：快捷键角标要探出右下角 2px（与对话 tab 同规格），裁在这里就没了。
+     内部元素本来就各自带圆角——main 是 999px、dismiss 是 50%、两者背景都 transparent
+     （hover 灰底也画在 main 自己的 999px 上），所以这层裁剪去掉后外观不变。 */
   box-sizing: border-box;
   /* 与选中态同宽占位，避免 1px 描边导致标题左右跳 */
   border: 1px solid transparent;

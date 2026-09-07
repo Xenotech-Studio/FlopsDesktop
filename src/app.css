@@ -2776,21 +2776,23 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
    WebContentsView）代价太大，角标 DOM 常驻、显隐交给这一句。 */
 .workspace-tab-cmd-badge {
   display: none;
-  /* 对话 tab 那颗是「悬挂」在边界外的（-2px）；工作区 tab 的胶囊自带 overflow:hidden
-     （圆角要裁住内部按钮底色），悬挂会被裁掉，所以这颗收进边界内。 */
-  right: 3px;
-  bottom: 2px;
 }
 body.workspace-tab-cmd-badge-on .workspace-tab-cmd-badge {
   display: block;
 }
-/* 选中态：与对话 tab 同款，融进 tab 自己的底色/字色。三处 tab 条的选中类名各不相同，
-   故逐个列出（cowriter 文档 / cocoder 文件共用 segment--active，cobrowser 是 is-active）。 */
-.cowriter-doc-tab-segment--active .workspace-tab-cmd-badge,
-.browser-tab.is-active .workspace-tab-cmd-badge {
-  background-color: inherit;
-  color: inherit;
+/* 探出量要按 tab 的**边框盒**算，而绝对定位的 right/bottom 相对的是**内边距盒**：工作区这三种
+   tab 的右/下都带 1px 边框（对话 tab 是 border:none，所以那边 -2px 正好就是 2px），照抄 -2px
+   只会探出 1px。补回这 1px，三处才都是货真价实的 2px。
+   边框宽度是用无头布局实测出来的（.cowriter-doc-tab-segment 与 .cobrowser-bar .browser-tab
+   都是 1px/1px），不是照 CSS 眼估的。 */
+.cowriter-doc-tab-segment > .workspace-tab-cmd-badge,
+.browser-tab > .workspace-tab-cmd-badge {
+  right: -3px;
+  bottom: -3px;
 }
+/* 刻意不给选中 tab 做特判：一律中灰胶囊同一套配色。对话 tab 那边有一条 is-active 的
+   inherit 是它自己的历史，工作区这边三处 tab 条的选中底色各不相同，跟着变只会让同一
+   颗角标在三个地方长得不一样——统一中灰反而最好认。 */
 
 /* 聊天区 header tab 右键菜单 */
 .conversation-tab-context-menu {
