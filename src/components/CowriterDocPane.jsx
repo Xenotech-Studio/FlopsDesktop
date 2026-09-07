@@ -38,6 +38,7 @@ import FlowDocToast from './FlowDocToast.jsx';
 import { normalizeCowriterChromeTextPreset } from '../utils/cowriterEditorChromePreset.js';
 import { isCowriterCreateDraftDocId } from '../utils/cowriterCreateDocDraft.js';
 import { normalizeSubdocRefs } from '../utils/subdocsMeta.js';
+import { flatTabBadgeNumber } from '../utils/workspaceFlatTabs.js';
 import {
   readCowriterDocItemSnapshot,
   writeCowriterDocItemSnapshot,
@@ -221,6 +222,7 @@ function CowriterDocTabSegment({
   isDragSource = false,
   onDragStart = null,
   onDragEnd = null,
+  badgeNumber = null,
 }) {
   const resolvedName = useFlowDocItemTitle(docId, conversationId);
   const label = useMemo(() => {
@@ -274,6 +276,13 @@ function CowriterDocTabSegment({
       >
         <span className="cowriter-doc-tab-segment-label">{label}</span>
       </button>
+      {/* ⌘⇧ 按住时才可见（纯 CSS，见 app.css .workspace-tab-cmd-badge）：常驻 DOM，
+          修饰键一按一放不重渲染整个文档区。数字由扁平列表统一给，见 workspaceFlatTabs。 */}
+      {badgeNumber != null ? (
+        <span className="workspace-tab-cmd-badge" aria-hidden="true">
+          {badgeNumber}
+        </span>
+      ) : null}
       {allowClose ? (
         <button
           type="button"
@@ -1588,6 +1597,9 @@ export default function CowriterDocPane({
   openDocIds,
   activeDocId,
   conversationId,
+  /** 本 mode 第一格在工作区扁平列表里的下标（见 utils/workspaceFlatTabs.js）；
+   *  -1 = 不出角标。tab 上的数字即 ⌘⇧+N 的 N。 */
+  cmdBadgeBase = -1,
   serverBaseUrl = '',
   getAuthHeaders,
   token,
@@ -2528,9 +2540,10 @@ export default function CowriterDocPane({
         />
       ) : null}
       {ids.length > 1
-        ? ids.map((docId) => (
+        ? ids.map((docId, tabIndex) => (
             <CowriterDocTabSegment
               key={docId}
+              badgeNumber={flatTabBadgeNumber(cmdBadgeBase, tabIndex)}
               docId={docId}
               conversationId={conversationId}
               isActive={docId === activeDocId}

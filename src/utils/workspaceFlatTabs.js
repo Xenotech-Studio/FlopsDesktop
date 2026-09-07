@@ -121,6 +121,56 @@ export function activeFlatTabKey(state) {
   return (hit || inMode[0]).key;
 }
 
+/** ⌘⇧+数字 只到 9，第 10 格起没有快捷键、也就不出角标（与对话 tab 的 Cmd+数字 同一口径）。 */
+export const FLAT_TAB_BADGE_MAX = 9;
+
+/**
+ * 某个 mode 的第一格在扁平列表里的 0-based 下标；该 mode 不在列表里则 -1。
+ *
+ * 三处 tab 条（cowriter 文档 / cocoder 文件 / cobrowser 标签）各自拿这个基数给自己的第 i 格
+ * 现算角标 `base + i + 1`。于是**角标上的数字 = ⌘⇧←→ 要走的步数 = ⌘⇧+N 的落点**，三套语义
+ * 同一个来源，不会各算各的然后漂移。
+ *
+ * coxx 模式互斥，同一时刻只有一个 mode 可见，所以实际效果是「当前可见模式的 tab 按它在整个
+ * 扁平列表里的绝对序号显示」：cowriter 有 2 篇 → 显示 1、2；切到 cocoder 的 3 个文件 → 显示
+ * 3、4、5。按 ⌘⇧+4 就直接跳到 cocoder 的第 2 个文件（先切模式再选中）。
+ */
+export function flatTabBaseIndex(state, mode) {
+  const m = String(mode || "").trim();
+  if (!m) return -1;
+  return workspaceFlatTabs(state).findIndex((t) => t.mode === m);
+}
+
+/** 某个 tab 条第 index 格该显示的角标数字；没有基数（mode 不在列表里）或超过 9 → null。
+ *  「base + i + 1、封顶 9」这条规则只写在这里，三处 tab 条都调它，不各写一份。 */
+export function flatTabBadgeNumber(base, index) {
+  const b = Math.floor(Number(base));
+  const i = Math.floor(Number(index));
+  if (!Number.isFinite(b) || b < 0 || !Number.isFinite(i) || i < 0) return null;
+  const n = b + i + 1;
+  return n <= FLAT_TAB_BADGE_MAX ? n : null;
+}
+
+/**
+ * 规划一次 ⌘⇧+N（N = 角标上的数字，1-based）。
+ *
+ * 与 planFlatTabStep 共用同一份扁平列表，所以「角标写着 4」和「按 ⌘⇧+4 落到哪」必然一致。
+ *
+ * @returns {{handled: boolean, tab: object|null}} 语义同 planFlatTabStep：
+ *   列表非空时 handled 恒为 true（越界就原地不动，但仍吞掉按键，理由同 planFlatTabStep）。
+ */
+export function planFlatTabJump(state, n) {
+  const tabs = workspaceFlatTabs(state);
+  if (tabs.length === 0) return { handled: false, tab: null };
+  const i = Math.floor(Number(n));
+  if (!Number.isFinite(i) || i < 1 || i > FLAT_TAB_BADGE_MAX) return { handled: false, tab: null };
+  const tab = tabs[i - 1];
+  if (!tab) return { handled: true, tab: null };
+  // 已经站在这一格上：不重复派发（省掉一次落库 + 一次无意义的 mode 切换）。
+  if (tab.key === activeFlatTabKey(state)) return { handled: true, tab: null };
+  return { handled: true, tab };
+}
+
 /**
  * 规划一次 ⌘⇧← / ⌘⇧→。
  *

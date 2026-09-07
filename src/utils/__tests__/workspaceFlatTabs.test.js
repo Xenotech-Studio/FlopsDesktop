@@ -10,10 +10,14 @@ import assert from "node:assert/strict";
 
 import {
   WORKSPACE_FLAT_MODES,
+  FLAT_TAB_BADGE_MAX,
   flatTabKey,
   workspaceFlatTabs,
   activeFlatTabKey,
   planFlatTabStep,
+  planFlatTabJump,
+  flatTabBaseIndex,
+  flatTabBadgeNumber,
 } from "../workspaceFlatTabs.js";
 
 /** 四个模式全开、各有若干项的典型状态。 */
@@ -194,4 +198,62 @@ test("单格列表：两个方向都夹死", () => {
   const s = { activeModes: ["cobrowser"], mode: "cobrowser", cobrowser: { ids: ["w1"], activeId: "w1" } };
   assert.deepEqual(planFlatTabStep(s, 1), { handled: true, tab: null });
   assert.deepEqual(planFlatTabStep(s, -1), { handled: true, tab: null });
+});
+
+// ── 角标序号 / ⌘⇧+N 直达 ─────────────────────────────────────────────────────
+
+test("角标基数 = 该 mode 第一格在扁平列表里的下标", () => {
+  const s = fullState();
+  assert.equal(flatTabBaseIndex(s, "coplanner"), 0);
+  assert.equal(flatTabBaseIndex(s, "cowriter"), 2);
+  assert.equal(flatTabBaseIndex(s, "cocoder"), 3);
+  assert.equal(flatTabBaseIndex(s, "cobrowser"), 5);
+});
+
+test("角标基数：mode 不在列表里 → -1", () => {
+  assert.equal(flatTabBaseIndex(fullState({ activeModes: ["cowriter"], mode: "cowriter" }), "cocoder"), -1);
+});
+
+test("cobrowser 的基数与它自己有几个标签无关（它排在最后）", () => {
+  const withTabs = fullState({ mode: "cobrowser" });
+  const noTabs = fullState({ mode: "cobrowser", cobrowser: { ids: [], activeId: null } });
+  assert.equal(flatTabBaseIndex(withTabs, "cobrowser"), flatTabBaseIndex(noTabs, "cobrowser"));
+});
+
+test("角标数字 = base + i + 1，封顶 9", () => {
+  assert.equal(flatTabBadgeNumber(0, 0), 1);
+  assert.equal(flatTabBadgeNumber(3, 1), 5);
+  assert.equal(flatTabBadgeNumber(8, 0), FLAT_TAB_BADGE_MAX);
+  assert.equal(flatTabBadgeNumber(9, 0), null, "第 10 格起没有快捷键，也就没有角标");
+  assert.equal(flatTabBadgeNumber(-1, 0), null, "mode 不在列表里");
+});
+
+test("角标数字与 ⌘⇧+N 的落点是同一格（同源不漂移）", () => {
+  const s = fullState();
+  // cocoder 第 2 个文件：基数 3 → 角标 5 → 按 ⌘⇧+5 应落到它
+  const badge = flatTabBadgeNumber(flatTabBaseIndex(s, "cocoder"), 1);
+  assert.equal(badge, 5);
+  assert.equal(planFlatTabJump(s, badge).tab.key, "cocoder:f2");
+});
+
+test("⌘⇧+N 跨模式落点", () => {
+  const s = fullState({ mode: "coplanner" });
+  assert.equal(planFlatTabJump(s, 3).tab.key, "cowriter:d1");
+  assert.equal(planFlatTabJump(s, 6).tab.key, "cobrowser:w1");
+});
+
+test("⌘⇧+N 落在当前格上 → 不重复派发", () => {
+  const s = fullState({ mode: "coplanner", coplanner: { ids: ["p1", "p2"], activeId: "p1" } });
+  assert.deepEqual(planFlatTabJump(s, 1), { handled: true, tab: null });
+});
+
+test("⌘⇧+N 越界 → 吞键但不动", () => {
+  const s = fullState(); // 共 6 格
+  assert.deepEqual(planFlatTabJump(s, 7), { handled: true, tab: null });
+});
+
+test("⌘⇧+N 超出 1..9 或列表空 → 不归我们管", () => {
+  assert.deepEqual(planFlatTabJump(fullState(), 0), { handled: false, tab: null });
+  assert.deepEqual(planFlatTabJump(fullState(), 10), { handled: false, tab: null });
+  assert.deepEqual(planFlatTabJump({ activeModes: [], mode: "default" }, 1), { handled: false, tab: null });
 });

@@ -2743,7 +2743,11 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
    投影无渐变无过渡。底色取中灰：深到接近黑会在 tab 上显得过重（这颗东西只是提示按哪个
    数字，不该抢标题的视觉重量），亮暗两套共用同一个中灰底，只有字色相反。
    z-index 高于关闭渐变(0)与 ×(2)，hover 时不被盖掉。 */
-.conversation-tab-cmd-badge {
+/* 工作区（coxx）tab 的快捷键角标与对话 tab 的共用同一套观感：一个声明块两个选择器，
+   免得两处各写一份、日后改配色漏改。差别只在显隐时机——对话那颗跟 ⌘（React state 控），
+   工作区这颗跟 ⌘⇧（body class 控，见下面一条与 ChatConversationPanel 的监听）。 */
+.conversation-tab-cmd-badge,
+.workspace-tab-cmd-badge {
   position: absolute;
   right: -2px;
   bottom: -2px;
@@ -2763,6 +2767,27 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
    （--chat-user-bubble-bg/-fg）两套自动跟随，日后改选中态配色不会漏改这里。
    特异性 (0,3,0) 压得过基础中灰(0,1,0)与暗色字色那条 (0,2,1)，两个主题都生效。 */
 .conversation-tab.is-active .conversation-tab-cmd-badge {
+  background-color: inherit;
+  color: inherit;
+}
+
+/* 工作区 tab 角标：默认不显示，只有按住 ⌘⇧（body class 由 ChatConversationPanel 挂）才现身。
+   走 CSS 而不是 React state：修饰键一按一放就重渲染整个工作区（底下挂着编辑器/终端/
+   WebContentsView）代价太大，角标 DOM 常驻、显隐交给这一句。 */
+.workspace-tab-cmd-badge {
+  display: none;
+  /* 对话 tab 那颗是「悬挂」在边界外的（-2px）；工作区 tab 的胶囊自带 overflow:hidden
+     （圆角要裁住内部按钮底色），悬挂会被裁掉，所以这颗收进边界内。 */
+  right: 3px;
+  bottom: 2px;
+}
+body.workspace-tab-cmd-badge-on .workspace-tab-cmd-badge {
+  display: block;
+}
+/* 选中态：与对话 tab 同款，融进 tab 自己的底色/字色。三处 tab 条的选中类名各不相同，
+   故逐个列出（cowriter 文档 / cocoder 文件共用 segment--active，cobrowser 是 is-active）。 */
+.cowriter-doc-tab-segment--active .workspace-tab-cmd-badge,
+.browser-tab.is-active .workspace-tab-cmd-badge {
   background-color: inherit;
   color: inherit;
 }
@@ -6845,6 +6870,8 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
   cursor: pointer;
   user-select: none;
   font-size: 12px;
+  /* ⌘⇧ 快捷键角标的定位基准（.workspace-tab-cmd-badge 是绝对定位） */
+  position: relative;
 }
 .browser-tab.is-active {
   background: var(--color-bg, #fff);

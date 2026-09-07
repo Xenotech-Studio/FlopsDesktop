@@ -132,7 +132,12 @@ import {
   buildChatOutboundMessage,
 } from "../utils/chatImageAttachments.js";
 import { userMessageRegenDisabledConversationPanel } from "../utils/userMessageEditAvailability.js";
-import { planFlatTabStep } from "../utils/workspaceFlatTabs.js";
+import {
+  planFlatTabStep,
+  planFlatTabJump,
+  flatTabBaseIndex,
+  flatTabBadgeNumber,
+} from "../utils/workspaceFlatTabs.js";
 
 /** 与 FlopsWeb Chat.jsx 一致：外置目录宽度 localStorage、默认与偏置参数 */
 const COWRITER_EXTERNAL_TREE_WIDTH_STORAGE_KEY = "flopsCowriterExternalTreeWidth";
@@ -4107,6 +4112,81 @@ function ChatConversationPanel({
     [readWorkspaceFlatState, focusWorkspaceFlatTab],
   );
 
+  /** ⌘⇧+N 直达第 N 格。与 stepWorkspaceFlatTab 共用同一份扁平列表和同一个派发函数，
+   *  所以「角标写着 4」「⌘⇧→ 走 4 步」「⌘⇧+4」三者落点必然是同一格。 */
+  const jumpWorkspaceFlatTab = useCallback(
+    (n) => {
+      const { handled, tab } = planFlatTabJump(readWorkspaceFlatState(), n);
+      if (tab) focusWorkspaceFlatTab(tab);
+      return handled;
+    },
+    [readWorkspaceFlatState, focusWorkspaceFlatTab],
+  );
+
+  /** 当前可见 mode 的第一格在扁平列表里的下标。三处 tab 条据此现算自己的角标
+   *  （base + i + 1），做到与 ⌘⇧←→ / ⌘⇧+N 同源同序。
+   *
+   *  cobrowser 排在整份顺序的最后，它的基数不依赖自己有几个标签，所以这里喂空数组就够
+   *  （真正的标签列表在主进程侧，渲染期拿不到，见 cobrowserNavRef 的说明）。 */
+  const workspaceTabBadgeBase = useMemo(() => {
+    if (!chatLayoutMode || chatLayoutMode === "default") return -1;
+    return flatTabBaseIndex(
+      {
+        activeModes: activeLeftPaneModes,
+        mode: chatLayoutMode,
+        coplanner: { ids: coplannerOpenProjectIds },
+        cowriter: { ids: cowriterOpenDocIds },
+        cocoder: { ids: cocoderOpenFileKeys },
+        cobrowser: { ids: [] },
+      },
+      chatLayoutMode,
+    );
+  }, [chatLayoutMode, activeLeftPaneModes, coplannerOpenProjectIds, cowriterOpenDocIds, cocoderOpenFileKeys]);
+
+  /** Cocoder 顶部文件 tab 的角标查表。cocoder-ui-core 是独立子模块，刻意不让它反向 import
+   *  宿主的 workspaceFlatTabs —— 这里把数字算好、以纯对象传进去。 */
+  const cocoderCmdBadgeByKey = useMemo(() => {
+    if (chatLayoutMode !== "cocoder" || workspaceTabBadgeBase < 0) return null;
+    const map = {};
+    cocoderOpenFileKeys.forEach((k, i) => {
+      const n = flatTabBadgeNumber(workspaceTabBadgeBase, i);
+      if (n != null) map[k] = n;
+    });
+    return map;
+  }, [chatLayoutMode, workspaceTabBadgeBase, cocoderOpenFileKeys]);
+
+  /**
+   * ⌘⇧ 按住态 → 根元素 class，三处 tab 条用纯 CSS 显隐自己的角标。
+   *
+   * 刻意不用 state / context：修饰键一按一放就要重渲染整个工作区（底下挂着编辑器、终端、
+   * WebContentsView），代价和收益完全不成比例。角标 DOM 常驻，显隐交给 CSS 一句话。
+   *
+   * 用 ⌘⇧ 而不是裸 ⌘：裸 ⌘ 已经是对话 tab 那一层的角标 + Cmd+数字 跳转（ChatTab.jsx），
+   * 两层用同一个组合键会互相抢。⌘ = 对话层、⌘⇧ = 工作区层，与 ⌘←→ / ⌘⇧←→ 的分工一致。
+   */
+  useEffect(() => {
+    if (!isActive) return undefined;
+    const root = typeof document !== "undefined" ? document.body : null;
+    if (!root) return undefined;
+    const CLS = "workspace-tab-cmd-badge-on";
+    const sync = (e) => {
+      const on = (e.metaKey || e.ctrlKey) && e.shiftKey;
+      root.classList.toggle(CLS, on);
+    };
+    const clear = () => root.classList.remove(CLS);
+    window.addEventListener("keydown", sync);
+    window.addEventListener("keyup", sync);
+    // Cmd+Tab 切走 / 焦点进 WebContentsView / 原生菜单弹出时 keyup 收不到（对话角标那边
+    // 也踩过这条），blur 兜底，否则回来角标永久挂着。
+    window.addEventListener("blur", clear);
+    return () => {
+      window.removeEventListener("keydown", sync);
+      window.removeEventListener("keyup", sync);
+      window.removeEventListener("blur", clear);
+      clear();
+    };
+  }, [isActive]);
+
   /**
    * ⌘⇧← / ⌘⇧→ 全局监听。
    *
@@ -4124,16 +4204,25 @@ function ChatConversationPanel({
       if (!isActiveRef.current) return;
       if (!e.shiftKey || e.altKey) return;
       if (!e.metaKey && !e.ctrlKey) return;
-      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
-      // 到头了动不了也照样吞掉（planFlatTabStep 在两端返回 handled:true / tab:null）：
-      // 漏下去会变成编辑器的「选到行首」，同一个键在最后一格上突然换个行为最费解。
-      if (!stepWorkspaceFlatTab(e.key === "ArrowLeft" ? -1 : 1)) return;
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        // 到头了动不了也照样吞掉（planFlatTabStep 在两端返回 handled:true / tab:null）：
+        // 漏下去会变成编辑器的「选到行首」，同一个键在最后一格上突然换个行为最费解。
+        if (!stepWorkspaceFlatTab(e.key === "ArrowLeft" ? -1 : 1)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      // ⌘⇧+1..9 直达第 N 格（N = tab 上的角标）。⇧+数字 在 mac 上是 !@#$… 这些符号，
+      // 故用 e.code（KeyboardEvent.code 不随修饰键变）取物理数字键，别用 e.key。
+      const m = /^Digit([1-9])$/.exec(String(e.code || ""));
+      if (!m) return;
+      if (!jumpWorkspaceFlatTab(Number(m[1]))) return;
       e.preventDefault();
       e.stopPropagation();
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [stepWorkspaceFlatTab]);
+  }, [stepWorkspaceFlatTab, jumpWorkspaceFlatTab]);
 
   /** 焦点在内嵌浏览器的网页里时，按键被网页 webContents 吃掉，渲染层的 window 监听根本收不到。
    *  主进程在 before-input-event 里截下同一组合键转发过来（见 main/browserView.js），
@@ -7770,6 +7859,7 @@ function ChatConversationPanel({
           style={{ width: `${cowriterPaneEffectiveWidthPx}px` }}
         >
           <CowriterDocPane
+            cmdBadgeBase={workspaceTabBadgeBase}
             openDocIds={cowriterOpenDocIds}
             activeDocId={cowriterActiveDocId}
             conversationId={panelId}
@@ -7889,6 +7979,7 @@ function ChatConversationPanel({
           style={{ width: `${cowriterPaneEffectiveWidthPx}px` }}
         >
           <CocoderPane
+            cmdBadgeByKey={cocoderCmdBadgeByKey}
             layoutMode={chatLayoutMode}
             onSelectLayoutMode={switchLeftPaneMode}
             onClosePane={closeCocoderMode}
@@ -7966,6 +8057,7 @@ function ChatConversationPanel({
           style={{ width: `${cowriterPaneEffectiveWidthPx}px` }}
         >
           <CobrowserPane
+            cmdBadgeBase={workspaceTabBadgeBase}
             conversationId={panelId}
             layoutMode={chatLayoutMode}
             onSelectLayoutMode={switchLeftPaneMode}

@@ -8,6 +8,7 @@ import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { useBrowserOcclusionClaim, useIsBrowserOccluded } from "../lib/browserOcclusionRegistry.js";
 import { useNativeViewportPresence } from "../lib/nativeViewportVisibility.js";
 import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget } from "../lib/cobrowserRouting.js";
+import { flatTabBadgeNumber } from "../utils/workspaceFlatTabs.js";
 
 const HOME_URL = "https://www.bing.com";
 
@@ -202,6 +203,8 @@ export default function CobrowserPane({
   reflowSignal = 0,
   /** 会话（用于跨机检测：session.device_id = 本机 executor id；并拉取在线执行端能力） */
   session = null,
+  /** 本 mode 第一格在工作区扁平列表里的下标（见 utils/workspaceFlatTabs.js）；-1 = 不出角标。 */
+  cmdBadgeBase = -1,
   /** 上报标签条给宿主的工作区导航（⌘⇧←→ 把四个 coxx 模式当整体列表走，见 utils/workspaceFlatTabs.js）。
    *  形参：{ keys: globalId[], activeKey: globalId|null, select(globalId) }。
    *  标签条的真身在主进程（按 conversationId 分组广播），宿主拿不到，只能由本组件递上去。 */
@@ -2136,7 +2139,10 @@ export default function CobrowserPane({
                     · **虚线 + 降透明 = 还没加载**。＝我们确知它此刻没有活 session（只有当前正在
                       驱动的那台执行端能给出这个事实），点一下按原 URL 加载回来，与浏览器丢弃
                       休眠标签后重新加载同理。 */}
-              {allTabs.map((t) => {
+              {allTabs.map((t, tabIndex) => {
+                // ⌘⇧ 按住时的快捷键角标（⌘⇧+N 直达）。cobrowser 排在工作区扁平列表最后，
+                // 基数由宿主给，这里只按本地顺序续号 —— 与 ⌘⇧←→ 走的步数天然一致。
+                const cmdBadge = flatTabBadgeNumber(cmdBadgeBase, tabIndex);
                 // **选中不要求 live**：回落目标可能是影子标签（记录在、实体还没建出来），
                 // 关标签时 UI 会立刻把选中态乐观切过去，而它的实体要等执行端恢复完才回来。
                 // 要求 live 的话，那段时间里这一格照样不高亮 —— 正是要消除的"无选中"空缺。
@@ -2207,6 +2213,11 @@ export default function CobrowserPane({
                     {/* 标题没到就显示 Untitled（不退回 URL）：等宽标签下，一格里塞半截 URL 既读不出
                         是什么站、又会在标题到达时整格文字跳变。URL 仍在 title 悬浮提示里，随时可查。 */}
                     <span className="browser-tab-label">{t.title || UNTITLED_LABEL}</span>
+                    {cmdBadge != null ? (
+                      <span className="workspace-tab-cmd-badge" aria-hidden="true">
+                        {cmdBadge}
+                      </span>
+                    ) : null}
                     <button
                       type="button"
                       className="browser-tab-close"

@@ -1392,6 +1392,9 @@ html[data-theme="dark"] .cowriter-doc-tabs-scroll:not(:has(.cowriter-doc-tab-seg
   box-sizing: border-box;
   /* 与选中态同宽占位，避免 1px 描边导致标题左右跳 */
   border: 1px solid transparent;
+  /* ⌘⇧ 快捷键角标的定位基准（.workspace-tab-cmd-badge 是绝对定位）。选中态那条自己也带
+     position:relative，这里补给未选中态——否则角标会跑去贴最近的定位祖先。 */
+  position: relative;
 }
 
 .cowriter-doc-tab-segment--active {
