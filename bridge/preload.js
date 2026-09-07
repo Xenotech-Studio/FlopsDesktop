@@ -416,6 +416,7 @@ contextBridge.exposeInMainWorld("flopsCore", {
 // 只给加载在 #/cobrowser-chrome 路由里的那个独立 WebContentsView 用（主窗口不消费）。
 // 主进程 → chrome：present（该渲染什么：menu/settings + zoom + groupKey）、zoom（读数变更）；
 // chrome → 主进程：setMode（菜单→设置，把 view 放大到整块视口）、dismiss（收起 view）。
+// （开发者工具那一组入口已撤：F12 开关 + devtools 自带 Dock side 菜单已经够用。）
 // 缩放/设置数据仍复用 window.flopsCore 现有 API，不在这里重复。
 contextBridge.exposeInMainWorld("cobrowserChrome", {
   onPresent: (cb) => {
@@ -438,10 +439,6 @@ contextBridge.exposeInMainWorld("cobrowserChrome", {
   },
   setMode: (mode) => ipcRenderer.invoke("cobrowserChrome:setMode", { mode }),
   dismiss: () => ipcRenderer.invoke("cobrowserChrome:dismiss"),
-  /** 开发者工具的停靠形态：right | left | bottom | undock | close。
-   *  Electron 的 devtools 前端**不提供** dock 切换按钮（实测：两种宿主模式下 devtools URL 里
-   *  can_dock 都是空的，DOM 里也没有相应控件），所以这个入口只能由我们自己提供。 */
-  setDevtoolsDock: (dock) => ipcRenderer.invoke("cobrowserChrome:setDevtoolsDock", { dock }),
 });
 
 // ── window.cobrowserDevice：设备模拟工具条的桥 ─────────────────────────────────

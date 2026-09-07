@@ -1524,7 +1524,6 @@ function onDevToolsDockIntent(win, kind, value) {
   if (!win || !isWindowDevToolsOpen(win)) return;
   if (kind === "close") {
     closeWindowDevTools(win);
-    sendChromePresent();
     return;
   }
   // 设备模拟：前端那颗按钮只是个空转开关（见 DEVICE_EMULATION 那段），真值和执行都在我们这边。
@@ -1538,11 +1537,10 @@ function onDevToolsDockIntent(win, kind, value) {
   const dock = side === "undocked" ? "undock" : side === "left" || side === "bottom" || side === "right" ? side : "";
   if (!dock || dock === normalizeDock(win._devtoolsDock)) return;
   setWindowDevToolsDock(win, dock);
-  sendChromePresent();
   // **换完必须让前端重载一次。** 它一旦自己进了停靠态，就会在自己的 root 里给"被调试页面"
   // 预留一块（实测 380 宽的视口里面板只剩 250、另一侧空着）—— 那块留白正是用户看到的问题。
   // 重载后它回到 undocked、重新铺满我们分给它的矩形；ws 连接写在 URL 里，重载不断线（实测）。
-  // 只有**前端发起**的换边需要这一下；从 ⋮ 菜单换时它压根不知道，自然也不会进停靠布局。
+  // 只有**前端发起**的换边需要这一下（F12 直接开的那次它没进过停靠布局，自然不用重载）。
   const wc = win._devtoolsView && win._devtoolsView.webContents;
   if (wc && !wc.isDestroyed()) {
     syncDevToolsDockState(win); // 先把持久值钉回 undocked，再重载才有意义
@@ -2218,7 +2216,7 @@ function destroyCornerMasks() {
  *  chrome root 直接拿到 window.flopsCore（缩放/设置数据复用现有 API），无需另造桥。 */
 const CHROME_ROUTE_HASH = "cobrowser-chrome";
 const CHROME_MENU_W = 240;
-const CHROME_MENU_H = 162; // 缩放一行 + 开发者工具一组 + 设置…（透明 view 覆盖多大吃多大点击，别给多了）
+const CHROME_MENU_H = 88; // 缩放一行 + 分隔线 + 设置…（透明 view 覆盖多大吃多大点击，别给多了）
 const CHROME_MENU_MARGIN = 8; // 菜单距视口右缘
 // ── 手机外壳：设备模拟时垫在网页 view **底下**的那圈边框 ─────────────────────
 //
@@ -2704,14 +2702,12 @@ function ensureChromeView() {
 
 /** 把「让 chrome UI 渲染什么」推给它。渲染层还没 ready 时先挂起，did-finish-load 再 flush。 */
 function sendChromePresent() {
-  // devtools 的开关与形态一并推过去，让菜单里那一组能高亮当前选择。取"此刻上屏的那一页"——
-  // 菜单本来就是贴着它开的（与 setDevtoolsDock 的目标口径一致）。
-  const dtWin = presentedWindow();
+  // 菜单里已经没有开发者工具那一组了（F12 开关 + devtools 自己顶栏的 Dock side 就够用），
+  // 所以这里也不再推它的开关/形态。
   const payload = {
     mode: chromeView.mode,
     zoom: cobrowserZoom,
     groupKey: chromeView.gkey || "",
-    devtools: { open: isWindowDevToolsOpen(dtWin), dock: normalizeDock(dtWin && dtWin._devtoolsDock) },
   };
   if (!chromeView.view) return;
   if (chromeView.ready) {
@@ -6779,28 +6775,6 @@ function registerIpcHandlers(ipcMain) {
       hideChromeView("renderer-dismiss");
     } catch (_err) {}
     return { ok: true };
-  });
-
-  // ⋮ 菜单里的「开发者工具」组。目标恒是**此刻上屏的那一页**——菜单本来就是贴着它开的。
-  ipcMain.handle("cobrowserChrome:setDevtoolsDock", (_e, payload) => {
-    const dock = String((payload && payload.dock) || "").trim();
-    const win = presentedWindow();
-    if (!win) return { ok: false, error: "no presented window" };
-    try {
-      if (dock === "close") {
-        closeWindowDevTools(win);
-      } else if (!isWindowDevToolsOpen(win)) {
-        // 还没开就先开（开的时候会读落盘偏好），再切到用户点的那个形态。
-        win._devtoolsDock = normalizeDock(dock);
-        openWindowDevTools(win);
-      } else {
-        setWindowDevToolsDock(win, dock);
-      }
-      sendChromePresent(); // 菜单里的高亮跟着变
-    } catch (_err) {
-      return { ok: false };
-    }
-    return { ok: true, dock: normalizeDock(win._devtoolsDock), open: isWindowDevToolsOpen(win) };
   });
 
   // ── 中缝拖拽（见 splitterView / bridge/cobrowser-splitter.html）──────────────
