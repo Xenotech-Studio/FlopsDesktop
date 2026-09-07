@@ -100,6 +100,13 @@ export const LS_KEYS = {
    * 与 cache.doctree. 那条同款约定。清偏好时按 uiState 前缀整批清掉，不留孤儿。
    */
   projectChatDockOpenConvsPrefix: "uiState.projectChatDockOpenConvs.",
+  /**
+   * 内建浏览器标签条上次选中的那一格（值 = 全局 windowId），键**前缀**后接对话的 groupKey
+   * （每个对话各记各的，互不覆盖；同 projectChatDockOpenConvsPrefix 那条约定）。
+   * 为什么记在本机而不是随会话上服务端：这是"这台机器上看到的是哪一格"，与视口、缩放同类，
+   * 换台机器本就该各看各的。
+   */
+  cobrowserActiveTabPrefix: "uiState.cobrowserActiveTab.",
   activeConversation: "uiState.activeConversation",
   dictationMicDeviceId: "uiState.dictationMicDeviceId",
   convSidebarExpandedFolders: "uiState.convSidebarExpandedFolders",

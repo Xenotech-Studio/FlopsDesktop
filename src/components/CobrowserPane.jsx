@@ -6,6 +6,7 @@ import { cocoderListDevices } from "../cocoder-ui-core/lib/cocoderFs.js";
 import { truncateMentionTitle } from "../utils/chatRefs.js";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { useBrowserOcclusionClaim, useIsBrowserOccluded } from "../lib/browserOcclusionRegistry.js";
+import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
 import { useNativeViewportPresence } from "../lib/nativeViewportVisibility.js";
 import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget } from "../lib/cobrowserRouting.js";
 import { flatTabBadgeNumber } from "../utils/workspaceFlatTabs.js";
@@ -1192,6 +1193,48 @@ export default function CobrowserPane({
       select: selectTabByGlobalId,
     });
   }, [allTabs, activeId, selectTabByGlobalId]);
+
+  // ── 上次选中的那一格：记住 + 重启后复原 ──────────────────────────────────────
+  //
+  // 重启后为什么会"一个都没选中"：选中态（conv.activeWindowId）住在执行端主进程的内存里，
+  // 进程一重启就没了；而标签条是从**服务端 meta** 画出来的，记录都还在。于是标签全在、
+  // 没有一格是选中的，下面自然也是空白 —— 用户报的正是这个。
+  //
+  // 落点选在渲染层、记在本机偏好（uiState.cobrowserActiveTab.<groupKey>）：这是"这台机器上
+  // 看的是哪一格"，与视口/缩放同类，跟 Docs 工作区记 openDocs 是同一套范式；换台机器本就该各看各的。
+  // 只记**本机**的标签：记住远端那一格的话，一开对话就会自动把查看目标切到别的设备去，太意外。
+  const activeTabKey = myGroupKey ? `${LS_KEYS.cobrowserActiveTabPrefix}${myGroupKey}` : "";
+  useEffect(() => {
+    if (!activeTabKey || isCross) return;
+    const cur = allTabs.find((t) => t.isCurrentDevice && t.localId === activeId);
+    if (cur) lsSet(activeTabKey, cur.globalId);
+  }, [activeTabKey, isCross, allTabs, activeId]);
+
+  /** 复原只在"确实没有任何选中"时做一次，之后一律听主进程的（跟随 agent、回落左邻都在那边）。 */
+  const restoredRef = useRef("");
+  useEffect(() => {
+    if (!activeTabKey || isCross || !canHostBrowser()) return undefined;
+    if (restoredRef.current === activeTabKey) return undefined;
+    if (activeId) {
+      restoredRef.current = activeTabKey; // 主进程已有选中态，不必也不该插手
+      return undefined;
+    }
+    const mine = allTabs.filter((t) => t.isCurrentDevice);
+    if (!mine.length || !serverFetchedAt) return undefined; // 等服务端那份 meta 到齐再说
+    // 慢一拍再落子：刚挂载时 get_state 与 meta 拉取谁先到不一定，抢在前面选会选到半截的列表上。
+    const timer = setTimeout(() => {
+      if (restoredRef.current === activeTabKey) return;
+      const list = (allTabsRef.current || []).filter((t) => t.isCurrentDevice);
+      if (!list.length) return;
+      const remembered = String(lsGet(activeTabKey, "") || "");
+      // 记过就回到那一格；没记过（或那一格已经关了）就选**本机最右边那个** —— 标签条是按
+      // sort_key/创建时间排的，最右边就是最近打开的那个，符合"接着上次"的直觉。
+      const target = (remembered && list.find((t) => t.globalId === remembered)) || list[list.length - 1];
+      restoredRef.current = activeTabKey;
+      if (target) onTabClick(target); // 没有实体也没关系：这条路会按原 windowId 把它恢复出来
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [activeTabKey, isCross, canHostBrowser, activeId, allTabs, serverFetchedAt, onTabClick]);
 
   /** 标签条统一「叉」入口：**meta 先行**——先让服务端删记录，再给执行端补一条实体回收。
    *
