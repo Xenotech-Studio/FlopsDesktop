@@ -137,8 +137,8 @@ import {
   planFlatTabJump,
   flatTabBaseIndex,
   flatTabBadgeNumber,
-  isWorkspaceNavModifier,
 } from "../utils/workspaceFlatTabs.js";
+import { isWorkspaceNavModifier } from "../utils/navModifiers.js";
 
 /** 与 FlopsWeb Chat.jsx 一致：外置目录宽度 localStorage、默认与偏置参数 */
 const COWRITER_EXTERNAL_TREE_WIDTH_STORAGE_KEY = "flopsCowriterExternalTreeWidth";

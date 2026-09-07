@@ -19,6 +19,9 @@
  *
  * 本文件**零依赖、纯函数**：既是为了可单测（node --test 直接跑），也是为了让模式顺序
  * 这个「单一事实来源」不反向依赖任何组件。sidebarModes.js 反过来按这里的顺序排列。
+ *
+ * 触发这套导航的**修饰键**判据不在这里，在 utils/navModifiers.js —— 那边要和对话层的判据
+ * 摆在一起才看得出两者互斥。本文件只管「列表长什么样、怎么走」。
  */
 
 /**
@@ -123,40 +126,6 @@ export function activeFlatTabKey(state) {
 
 /** ⌘⌃+数字 只到 9，第 10 格起没有快捷键、也就不出角标（与对话 tab 的 Cmd+数字 同一口径）。 */
 export const FLAT_TAB_BADGE_MAX = 9;
-
-function defaultIsMac() {
-  // 首选 preload 暴露的 process.platform（window.flopsCore.platform）：那是进程的事实，
-  // 比嗅 navigator 可靠。拿不到（单测 / preload 未就绪）再退回 UA 嗅探。
-  if (typeof window !== "undefined" && typeof window.flopsCore?.platform === "string") {
-    return window.flopsCore.platform === "darwin";
-  }
-  if (typeof navigator === "undefined") return false;
-  const p = String(navigator.userAgentData?.platform || navigator.platform || navigator.userAgent || "");
-  return /mac/i.test(p);
-}
-
-/**
- * 工作区层快捷键的修饰键判据：**mac 上是 ⌘+⌃，其它平台是 Ctrl+Alt。**
- *
- * 三个消费方共用这一个函数（方向键导航、数字直达、角标显隐的按住检测），别各写一份 ——
- * 判据一旦分叉，就会出现「角标亮着但按下去没反应」这类只在某一路上错的怪毛病。
- *
- * 为什么不是 ⌘⇧：那一版和系统快捷键撞得太狠（截图选区、输入法切换等一大片都在 ⌘⇧ 上）。
- * 裸 ⌘ 也不行，那是对话 tab 那一层（ChatTab.jsx 的 ⌘←→ 与 ⌘+数字）。
- * 于是分工是：**⌘ = 对话层，⌘⌃ = 工作区层。**
- *
- * mac 排除 alt、非 mac 排除 meta：都是为了不误吃更长的组合键。
- * ⚠️ Windows 某些键盘布局上 AltGr 会同时报 ctrl+alt，那种布局下打字可能误触；真遇到再收窄
- * （比如加 e.code 白名单），现按需求先这么定。
- *
- * @param {KeyboardEvent|{metaKey:boolean,ctrlKey:boolean,altKey:boolean}} e
- * @param {{isMac?: boolean}} [opts] 显式指定平台（单测用；缺省按 navigator 判断）
- */
-export function isWorkspaceNavModifier(e, opts = {}) {
-  if (!e) return false;
-  const mac = typeof opts.isMac === "boolean" ? opts.isMac : defaultIsMac();
-  return mac ? !!(e.metaKey && e.ctrlKey && !e.altKey) : !!(e.altKey && e.ctrlKey && !e.metaKey);
-}
 
 /**
  * 某个 mode 的第一格在扁平列表里的 0-based 下标；该 mode 不在列表里则 -1。

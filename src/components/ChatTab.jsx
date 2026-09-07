@@ -14,7 +14,7 @@ import RenameConversationModal from "./RenameConversationModal.jsx";
 import ProjectWorkspaceBody from "./ProjectWorkspace.jsx";
 import ProjectChatDock from "./ProjectChatDock.jsx";
 import DocsWorkspace from "./DocsWorkspace.jsx";
-import { isWorkspaceNavModifier } from "../utils/workspaceFlatTabs.js";
+import { isConversationNavModifier } from "../utils/navModifiers.js";
 
 /** FlopsWeb 网页访问域，用于 tab 右键菜单「在浏览器打开」外链（对话页路由 /c/:conversationId）。 */
 const CHAT_WEB_ORIGIN = "https://flops.xenotech.studio";
@@ -331,15 +331,14 @@ export default function ChatTab({
   const sidebarPrevFocusRef = useRef(null);
   const sidebarRestorePendingRef = useRef(false);
 
-  /** Cmd/Ctrl + ← → 切换已打开对话 */
+  /** 对话层 ← → 切换已打开对话（mac ⌘、Windows Alt；见 utils/navModifiers.js） */
   useEffect(() => {
     const onKey = (e) => {
-      if (!e.metaKey && !e.ctrlKey) return;
-      // 带工作区修饰键（⌘⌃ / Ctrl+Alt）的是**工作区**导航（在 coxx 扁平 tab 列表里走，见
-      // ChatConversationPanel 的 workspaceFlatTabs 监听），不是切对话。少了这一行，
-      // 这里会先把它当成 ⌘←→ 吃掉并 preventDefault，工作区那套永远轮不上 ——
-      // mac 上工作区组合含 ⌘、Windows 上含 Ctrl，两边都会撞进这个 if。
-      if (isWorkspaceNavModifier(e)) return;
+      // 对话层：mac 是 ⌘、Windows 是 Alt（键位物理位置与 ⌘ 对齐，肌肉记忆一致）。
+      // 判据里已排掉工作区层多按的那颗（mac 的 ⌃ / Windows 的 Ctrl），两层互斥，
+      // 见 utils/navModifiers.js。不排的话工作区的组合会连带被这里吃掉并 preventDefault，
+      // 工作区那套永远轮不上。
+      if (!isConversationNavModifier(e)) return;
       if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
       if (!conversationList.length) return;
       const idx = conversationList.findIndex((c) => c.id === conversationId);
@@ -389,16 +388,17 @@ export default function ChatTab({
     return map;
   }, [numberedConversations]);
 
-  /** 按住 Cmd/Ctrl 期间在 tab 上显示角标数字（松开即消失）。与下面 Cmd+数字跳转同一个
-   *  keydown 监听：修饰键状态只有一个来源，不会出现「角标说 3、按下去跳到 4」。 */
+  /** 按住对话层修饰键（mac ⌘ / Windows Alt）期间在 tab 上显示角标数字（松开即消失）。
+   *  与下面的数字跳转同一个 keydown 监听：修饰键状态只有一个来源，
+   *  不会出现「角标说 3、按下去跳到 4」。 */
   const [cmdBadgeVisible, setCmdBadgeVisible] = useState(false);
 
-  /** Cmd/Ctrl + 数字 1-9 跳转到第 N 个已打开对话（顺序 = numberedConversations） */
+  /** 对话层 + 数字 1-9 跳转到第 N 个已打开对话（mac ⌘、Windows Alt；顺序 = numberedConversations） */
   useEffect(() => {
     const onKey = (e) => {
-      // 工作区层是 ⌘⌃ / Ctrl+Alt，它同样含 ⌘（或 Ctrl），会连带点亮对话角标、甚至被下面的
-      // 数字跳转吃掉 —— 排掉它，两层各管各的。
-      const held = (e.metaKey || e.ctrlKey) && !isWorkspaceNavModifier(e);
+      // 对话层修饰键：mac ⌘ / Windows Alt，且已排掉工作区层多按的那颗（见 navModifiers.js）。
+      // 不排的话工作区的组合会连带点亮对话角标、甚至被下面的数字跳转吃掉。
+      const held = isConversationNavModifier(e);
       // 按住 Shift 时也不出对话序号角标：Shift+数字 在 mac 上是 !@#$… 这些符号，本来就跳不了，
       // 亮着一排数字反而误导。
       setCmdBadgeVisible(held && !e.shiftKey);
@@ -410,10 +410,9 @@ export default function ChatTab({
       const c = numberedConversations[n - 1];
       openOrSelectConversation(c.id, c);
     };
-    // 松开 Cmd 的那个 keyup 自身 metaKey 已为 false（修饰键 keyup 反映的是键后状态），
-    // 故这里同样只读 e.metaKey/e.ctrlKey，无需按 e.key 分辨是哪颗键。
-    const onKeyUp = (e) =>
-      setCmdBadgeVisible((e.metaKey || e.ctrlKey) && !e.shiftKey && !isWorkspaceNavModifier(e));
+    // 松开修饰键的那个 keyup 自身 metaKey/altKey 已为 false（修饰键 keyup 反映的是键后状态），
+    // 故这里同样只看修饰键状态，无需按 e.key 分辨是哪颗键。
+    const onKeyUp = (e) => setCmdBadgeVisible(isConversationNavModifier(e) && !e.shiftKey);
     // Cmd+Tab 切走 / 焦点进 WebContentsView / 原生菜单弹出时 keyup 收不到（本仓 Esc 按住态踩过），
     // blur 兜底清角标，否则回来后角标永久挂着。
     const onBlur = () => setCmdBadgeVisible(false);

@@ -533,7 +533,7 @@ function presentedWindow() {
  *  （也是 Electron 默认菜单的写法）。用户按哪个都该开，没必要让他记我们选了哪一种。 */
 /** 工作区导航的修饰键：mac 是 ⌘+⌃，其它平台是 Ctrl+Alt。
  *
- *  **必须与渲染层 src/utils/workspaceFlatTabs.js 的 isWorkspaceNavModifier 保持一致**，
+ *  **必须与渲染层 src/utils/navModifiers.js 的 isWorkspaceNavModifier 保持一致**，
  *  否则同一组合键「在网页里认、在 UI 里不认」（或反过来）。这里没法直接复用那个函数：
  *  主进程是 CommonJS 且不过 webpack，而那是 ESM；何况事件形状也不同（Electron 的
  *  before-input-event 给的是 input.meta/.control/.alt，不是 KeyboardEvent 的 metaKey 那套）。
