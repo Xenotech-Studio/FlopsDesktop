@@ -298,6 +298,24 @@ export function createAssistantChatStreamSession({
         syncBlocks();
       }
     }
+    if (eventPayload.type === "llm_retrying") {
+      // Issue #6 companion：server 端 LLM 流中途断开（如 litellm MidStreamFallbackError），
+      // 退避后**整步重发**（丢弃重发语义）。复位口径与 v2_step_rollback 相同：回滚到本 step
+      // 起点（半截正文/思考/投机工具卡一并丢弃），已 step_complete 的历史段与已完成工具卡不动；
+      // 重发的流会从零重产 text/thinking/tool_call 帧。服务端已 abort 自己的 TTS 合成器；桌面侧
+      // onTextDelta（voiceAutoPlay 试点）目前无调用方接线，接线时需在 retrying 丢弃在途语句。
+      // eslint-disable-next-line no-console
+      console.warn(
+        `[chat_v2 desktop onEvent] llm_retrying attempt=${eventPayload.attempt}/${eventPayload.max_attempts} → 回滚本 step 半截块`,
+      );
+      closeOpenThinking();
+      if (stepStartBlocksIdx < localAssistantBlocks.length) {
+        localAssistantBlocks = localAssistantBlocks.slice(0, stepStartBlocksIdx);
+        syncBlocks();
+      }
+      setStreamStatus("llm_retrying");
+      return;
+    }
     if (eventPayload.type === "user_injection") {
       // P2 用户「立刻穿插」：内联进当前流式工作块，并回调上层撤掉乐观钉
       localAssistantBlocks = [

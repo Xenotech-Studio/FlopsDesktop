@@ -133,6 +133,7 @@ function ChatConversationMessagesInner({
     if (streamStatus === "checking_tools") return "checking tools";
     if (streamStatus === "tool_running" || streamStatus === "tool_result") return "calling tools";
     if (streamStatus === "awaiting_safety_confirmation") return "awaiting confirmation";
+    if (streamStatus === "llm_retrying") return "connection dropped, auto-retrying";
     return "talking";
   }, [streamStatus]);
 
