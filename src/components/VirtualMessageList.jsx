@@ -2,6 +2,7 @@ import { Fragment, useMemo, useState, useEffect, useCallback, forwardRef, useImp
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { defaultRangeExtractor } from '@tanstack/virtual-core';
 import { MarkdownContent, ContextCompressDivider, UserMessageBubbleRow } from '../flops-chat-ui';
+import MiniSlateComposer from './MiniSlateComposer.jsx';
 import { formatUsageHoverDetail, formatUsageTiny } from '../utils/formatUsage.js';
 import { globalVoiceAudio } from '../utils/globalVoiceAudio.js';
 import TaskEventCard from './TaskEventCard.jsx';
@@ -399,6 +400,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
       <UserMessageBubbleRow
         content={msg.content}
         metadata={msg.metadata}
+        EditComposer={MiniSlateComposer}
         onContextMenu={onShowMessageDetails ? (e) => openMenuAt(e, msg) : undefined}
         afterUserIndex={afterUserIndex}
         requestRegenerate={requestRegenerate}
