@@ -1275,6 +1275,10 @@ function App() {
                   text: typeof ev.text === "string" ? ev.text : null,
                   // result 帧的段定稿标记：pill 据此 commit 灰字（缺省 false）
                   final: ev.final === true,
+                  // navigate 帧（手机手柄的一步）专属：axis=x 切对话 / y 滚消息区，delta 正负即方向。
+                  // 不在这里透传的话，store 收到事件也读不出参数。
+                  axis: typeof ev.axis === "string" ? ev.axis : "",
+                  delta: Number.isFinite(Number(ev.delta)) ? Number(ev.delta) : 0,
                   message: String(ev.message || ev.error || ""),
                 },
               }),

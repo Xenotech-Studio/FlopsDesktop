@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isEscClaimActive, hasVisibleAriaModal, useEscClaim } from "../lib/escClaimRegistry.js";
+import { useRemoteMicRegistry } from "../lib/remoteMicStore.jsx";
 import { LS_KEYS } from "../lib/localSettings.js";
 import { formatAgentDisplayLabel } from "../utils/agentDisplay.js";
 import ChatConversationPanel from "./ChatConversationPanel.jsx";
@@ -349,6 +350,28 @@ export default function ChatTab({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [conversationList, conversationId, openOrSelectConversation]);
+
+  /** 手机录音页左侧手柄左右推 → 切换已打开对话（SSE event=navigate, axis=x）。
+   *  与上面 Cmd+←→ 同一套语义：按 conversationList 顺序走一格、两端不循环。刻意不跟键盘处理器
+   *  合并 —— 那边还要管 ⌘⇧←→ 的工作区导航与 preventDefault，掺进来只会互相牵制。
+   *  ChatTab 是单例，无需 isActive 门控；conversationList / conversationId 变化时重新注册
+   *  （store 侧只是给 ref 赋值，代价可忽略）。 */
+  const { setActiveSwitcher, clearActiveSwitcher } = useRemoteMicRegistry();
+  const remoteMicSwitch = useCallback(
+    (delta) => {
+      if (!conversationList.length) return;
+      const idx = conversationList.findIndex((c) => c.id === conversationId);
+      if (idx < 0) return;
+      const next = idx + (delta < 0 ? -1 : 1);
+      if (next < 0 || next >= conversationList.length) return; // 两端不循环，对齐 Cmd+←→
+      openOrSelectConversation(conversationList[next].id, conversationList[next]);
+    },
+    [conversationList, conversationId, openOrSelectConversation],
+  );
+  useEffect(() => {
+    setActiveSwitcher(remoteMicSwitch);
+    return () => clearActiveSwitcher(remoteMicSwitch);
+  }, [remoteMicSwitch, setActiveSwitcher, clearActiveSwitcher]);
 
   /** Cmd+数字的顺序基准：折叠的 tab 收起了不占序号——数的是「tab 行里正常显示的第几个」，
    *  与眼睛看到的顺序一致（Cmd+←→ 仍按完整顺序逐个走）。跳转与角标共用这一份，杜绝两套算法漂移。 */

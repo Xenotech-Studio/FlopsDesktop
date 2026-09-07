@@ -1016,8 +1016,14 @@ function ChatConversationPanel({
   // 全局 remote mic 单例：本面板激活时把自己的 composerRef 注册为「当前活跃 composer」，
   // 手机灰字/听写文本就打到它身上（连接由哪个对话发起无关，只看谁激活）。registry 的
   // identity 恒稳，故本面板不会因手机按住阶段变化而重渲染。
-  const { setActiveComposer, clearActiveComposer, setActiveSender, clearActiveSender } =
-    useRemoteMicRegistry();
+  const {
+    setActiveComposer,
+    clearActiveComposer,
+    setActiveSender,
+    clearActiveSender,
+    setActiveScroller,
+    clearActiveScroller,
+  } = useRemoteMicRegistry();
   useEffect(() => {
     if (!isActive) return undefined;
     setActiveComposer(composerRef);
@@ -1219,6 +1225,24 @@ function ChatConversationPanel({
   const fileCardScrollRefs = useRef({});
   const loadedRef = useRef(false);
   const chatAreaRef = useRef(null);
+
+  /** 手机手柄上下推 → 滚本对话消息区（SSE event=navigate, axis=y）。本面板激活时注册，
+   *  与 setActiveComposer 同一套「谁激活谁接管」语义。
+   *  直接滚 chatAreaRef 这个 div 即可覆盖两种渲染模式：虚拟列表的 getScrollElement 拿的就是
+   *  它（见 render 处 chatMessagesScrollRef={chatAreaRef}），virtualizer 监听它的 scroll 事件
+   *  重算窗口；非虚拟模式下它本身就是滚动容器。
+   *  一步 = 视口 35%，够快又不至于一步蹦过一整屏丢上下文。 */
+  const remoteMicScroll = useCallback((delta) => {
+    const el = chatAreaRef.current;
+    if (!el) return;
+    const step = Math.max(120, Math.round(el.clientHeight * 0.35));
+    el.scrollBy({ top: (delta < 0 ? -1 : 1) * step, behavior: "smooth" });
+  }, []);
+  useEffect(() => {
+    if (!isActive) return undefined;
+    setActiveScroller(remoteMicScroll);
+    return () => clearActiveScroller(remoteMicScroll);
+  }, [isActive, remoteMicScroll, setActiveScroller, clearActiveScroller]);
   /**
    * 「跟随贴底」意图：true = 新内容到底部就跟过去；用户一上滚就置 false，滚回底部再恢复 true。
    *

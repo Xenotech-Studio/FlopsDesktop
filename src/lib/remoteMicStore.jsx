@@ -46,6 +46,10 @@ const DEFAULT_REGISTRY = {
   getActiveComposer: () => null,
   setActiveSender: noop,
   clearActiveSender: noop,
+  setActiveSwitcher: noop,
+  clearActiveSwitcher: noop,
+  setActiveScroller: noop,
+  clearActiveScroller: noop,
 };
 
 const RemoteMicStateContext = createContext(DEFAULT_STATE);
@@ -104,6 +108,29 @@ export function RemoteMicProvider({ session, children }) {
   }, []);
   const clearActiveSender = useCallback((fn) => {
     if (activeSenderRef.current === fn) activeSenderRef.current = null;
+  }, []);
+
+  // 手机录音页左侧手柄（SSE event=navigate）的两个执行入口，按能力归属分别注册：
+  //  - switcher：切换已打开对话，由 ChatTab 注册（只有它同时持有 conversationList /
+  //    conversationId / openOrSelectConversation，即 Cmd+←→ 那套）。ChatTab 是单例，不需 isActive 门。
+  //  - scroller：滚动消息区，由当前活跃的 ChatConversationPanel 注册（chatAreaRef 是它的真实
+  //    滚动容器 div）。切窗时随 isActive 换绑，与 composer/sender 同一套语义。
+  const activeSwitcherRef = useRef(null);
+  const getActiveSwitcher = useCallback(() => activeSwitcherRef.current, []);
+  const setActiveSwitcher = useCallback((fn) => {
+    activeSwitcherRef.current = typeof fn === "function" ? fn : null;
+  }, []);
+  const clearActiveSwitcher = useCallback((fn) => {
+    if (activeSwitcherRef.current === fn) activeSwitcherRef.current = null;
+  }, []);
+
+  const activeScrollerRef = useRef(null);
+  const getActiveScroller = useCallback(() => activeScrollerRef.current, []);
+  const setActiveScroller = useCallback((fn) => {
+    activeScrollerRef.current = typeof fn === "function" ? fn : null;
+  }, []);
+  const clearActiveScroller = useCallback((fn) => {
+    if (activeScrollerRef.current === fn) activeScrollerRef.current = null;
   }, []);
 
   const [remoteMicError, setRemoteMicError] = useState("");
@@ -377,6 +404,18 @@ export function RemoteMicProvider({ session, children }) {
         // composerSnapshot 才进得了 canSend 的判断，同步调会被空内容门槛挡掉。
         // 发送门槛与空内容处理都在 panel 的 handleSendMessage 里，这里不重复判断。
         requestAnimationFrame(() => getActiveSender()?.());
+      } else if (evName === "navigate") {
+        // 手机手柄的一步：x=切上/下一个已打开对话（等同 Cmd+←→），y=滚当前对话消息区。
+        // 手柄每走一格发一条，这里不累积、不节流，来一条执行一条。
+        const delta = Number(detail.delta) || 0;
+        if (!delta) return;
+        if (detail.axis === "y") {
+          getActiveScroller()?.(delta);
+        } else if (!inflight) {
+          // 录音/定稿中不切对话：灰字是每帧现取活跃 composer 的，切走会把同一句话劈成两半
+          // 落到两个对话里。手机侧录音时已隐藏手柄，这里是防御。滚动无此顾虑，故不设限。
+          getActiveSwitcher()?.(delta);
+        }
       } else if (evName === "bye") {
         // 手机关闭录音页：连接结束，清 chip（在途灰字防御性转正）
         if (inflight) {
@@ -391,6 +430,8 @@ export function RemoteMicProvider({ session, children }) {
   }, [
     getActiveComposer,
     getActiveSender,
+    getActiveSwitcher,
+    getActiveScroller,
     clearRemoteInviteTimer,
     clearRemoteMic,
     flashRemoteMicError,
@@ -451,6 +492,10 @@ export function RemoteMicProvider({ session, children }) {
       getActiveComposer,
       setActiveSender,
       clearActiveSender,
+      setActiveSwitcher,
+      clearActiveSwitcher,
+      setActiveScroller,
+      clearActiveScroller,
     }),
     [
       setActiveComposer,
@@ -458,6 +503,10 @@ export function RemoteMicProvider({ session, children }) {
       getActiveComposer,
       setActiveSender,
       clearActiveSender,
+      setActiveSwitcher,
+      clearActiveSwitcher,
+      setActiveScroller,
+      clearActiveScroller,
     ],
   );
 
