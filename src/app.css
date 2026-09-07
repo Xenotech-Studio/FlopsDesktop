@@ -2789,6 +2789,12 @@ body.workspace-tab-cmd-badge-on .workspace-tab-cmd-badge {
 .browser-tab > .workspace-tab-cmd-badge {
   right: -3px;
   bottom: -3px;
+  /* 选中 tab 有 1px 白描边（--active 的 border 画在边框盒上），角标探出时会与它相交，
+     视觉上像被一条白线横切。子元素 z 再高也压不过所属元素自己的边框层（同一层叠上下文），
+     唯一干净的解法：探出段绕过边框区——offset 加大到 -4px，让角标整体落到边框之外，
+     与描边线之间自然留出 1px 缝隙，不再相交。 */
+  right: -4px;
+  bottom: -4px;
 }
 /* 刻意不给选中 tab 做特判：一律中灰胶囊同一套配色。对话 tab 那边有一条 is-active 的
    inherit 是它自己的历史，工作区这边三处 tab 条的选中底色各不相同，跟着变只会让同一
