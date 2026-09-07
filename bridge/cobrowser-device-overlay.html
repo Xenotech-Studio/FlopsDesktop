@@ -1,0 +1,54 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <!--
+      设备模拟「屏幕之上」的那几块小贴片：四个圆角楔子 + 灵动岛。iPhone skin 专用。
+
+      为什么必须独立成 view 而且盖在网页之上：网页 view 是**矩形**，切不出圆角屏；圆角要靠在四角
+      压一块"外圆内透"的贴片来假装。灵动岛同理 —— 它得压在网页内容上面。
+      为什么不做成一整块盖住屏幕的透明 view：那样整块屏幕的鼠标事件都会被它吃掉
+      （WebContentsView 没有 setIgnoreMouseEvents），网页就点不动了。所以只在**真正要着色的那几小块**
+      上放 view：四个角各 R×R，加顶部中间一颗岛 —— 恰好也是真机上被遮住的那几块。
+
+      画什么由主进程写 body.className（tl/tr/bl/br/island）+ CSS 变量给（见 browserView.js 的
+      applyScreenOverlays）。
+    -->
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        overflow: hidden;
+        background: transparent; /* 透出底下的网页 */
+      }
+      #p {
+        position: fixed;
+        inset: 0;
+      }
+      /* 圆角楔子：以"屏幕内侧"那个角为圆心画一个半径 R 的透明圆，圆外全部涂成边框色。
+         于是这块 R×R 的贴片里，圆弧之外是边框、之内透出网页 —— 观感就是屏幕被切了个圆角。 */
+      body.tl #p {
+        background: radial-gradient(circle at 100% 100%, transparent 0 calc(var(--r, 34px) - 0.5px), var(--case, #000) var(--r, 34px));
+      }
+      body.tr #p {
+        background: radial-gradient(circle at 0 100%, transparent 0 calc(var(--r, 34px) - 0.5px), var(--case, #000) var(--r, 34px));
+      }
+      body.bl #p {
+        background: radial-gradient(circle at 100% 0, transparent 0 calc(var(--r, 34px) - 0.5px), var(--case, #000) var(--r, 34px));
+      }
+      body.br #p {
+        background: radial-gradient(circle at 0 0, transparent 0 calc(var(--r, 34px) - 0.5px), var(--case, #000) var(--r, 34px));
+      }
+      /* 灵动岛：一颗纯黑胶囊，view 的尺寸就是它的外接矩形。 */
+      body.island #p {
+        background: #000;
+        border-radius: 999px;
+        box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+      }
+    </style>
+  </head>
+  <body>
+    <div id="p"></div>
+  </body>
+</html>

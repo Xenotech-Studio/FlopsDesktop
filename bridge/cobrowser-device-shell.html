@@ -9,10 +9,12 @@
       中缝）。为什么垫在底下而不是盖在上面：盖上去的话中间那块虽然可以画成透明，但**鼠标事件仍会被
       它吃掉**（WebContentsView 没有 setIgnoreMouseEvents），网页就点不动了。垫在底下则完全不碰输入 ——
       屏幕那块被网页 view 严丝合缝盖住，露出来的只有机身边框与四周的底衬。
+      （屏幕圆角与灵动岛必须压在网页**之上**，那是另外几块小贴片，见 cobrowser-device-overlay.html。）
 
-      几何全由主进程给（见 browserView.js 的 deviceLayout / DEVICE_SHELL）：
-        view 矩形 = 设备栏以下的**整块可用区域**（这样底衬能铺满，不再是白花花一片）；
+      几何全由主进程给（见 browserView.js 的 deviceLayout / DEVICE_SKINS）：
+        view 矩形 = 设备栏以下的**整块可用区域**（底衬铺满，画面才不至于浮在白纸上）；
         机身矩形 = --x/--y/--w/--h（view 内的相对坐标），屏幕 = 机身再内缩边框厚度。
+      皮肤由 body 的 class 决定：skin-none / skin-square / skin-iphone。
     -->
     <style>
       html,
@@ -30,7 +32,6 @@
           background: #1b1c1e;
         }
       }
-      /* 机身。四周比屏幕多出 --pad 的量留给投影。 */
       #body {
         position: absolute;
         left: var(--x, 0px);
@@ -38,21 +39,16 @@
         width: var(--w, 0px);
         height: var(--h, 0px);
         box-sizing: border-box;
-        padding: var(--pad, 10px);
+        padding: var(--pad, 10px); /* 留给投影/侧键的余量 */
       }
       #case {
+        position: relative;
         width: 100%;
         height: 100%;
         box-sizing: border-box;
         border-radius: var(--radius, 26px);
-        background: linear-gradient(160deg, #3a3a3d 0%, #202023 42%, #141416 100%);
-        box-shadow:
-          0 10px 26px rgba(0, 0, 0, 0.36),
-          0 2px 6px rgba(0, 0, 0, 0.28),
-          inset 0 0 0 1px rgba(255, 255, 255, 0.09);
-        position: relative;
       }
-      /* 屏幕的位置（会被网页 view 完全盖住）。画一圈内阴影，让屏幕与机身之间有个"沉进去"的交界。 */
+      /* 屏幕的位置（会被网页 view 完全盖住）。画一圈内阴影，做出"沉进去"的交界。 */
       #screen {
         position: absolute;
         left: var(--bezel-x, 10px);
@@ -60,42 +56,149 @@
         top: var(--bezel-top, 18px);
         bottom: var(--bezel-bottom, 18px);
         background: #000;
+        border-radius: var(--screen-radius, 0px);
         box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.9);
       }
-      /* 听筒条与 home 条：只画在边框带里，绝不越界到屏幕上。 */
+
+      /* ── skin: none —— 只有投影和底衬，不画机身 ───────────────────────────── */
+      body.skin-none #case {
+        background: transparent;
+        /* 投影画在"屏幕"这个盒子上（此时机身盒 = 屏幕盒 + pad） */
+        box-shadow: none;
+      }
+      body.skin-none #screen {
+        box-shadow:
+          0 8px 24px rgba(0, 0, 0, 0.28),
+          0 2px 6px rgba(0, 0, 0, 0.18);
+      }
+      body.skin-none #ear,
+      body.skin-none #home,
+      body.skin-none .key {
+        display: none;
+      }
+
+      /* ── skin: squarescreen —— 深灰机身，上下边框加高 ─────────────────────── */
+      /* 加高是为了让**机身圆角与屏幕直角不在同一高度上打架**：圆角的圆弧全部落在屏幕上沿之上、
+         下沿之下，中间那段是笔直的边，屏幕就是一个规规矩矩的矩形（主进程保证 bezelTop ≥ radius）。 */
+      body.skin-square #case {
+        background: linear-gradient(160deg, #3a3a3d 0%, #202023 42%, #141416 100%);
+        box-shadow:
+          0 10px 26px rgba(0, 0, 0, 0.36),
+          0 2px 6px rgba(0, 0, 0, 0.28),
+          inset 0 0 0 1px rgba(255, 255, 255, 0.09);
+      }
+      body.skin-square .key {
+        display: none;
+      }
       #ear {
         position: absolute;
         left: 50%;
         transform: translateX(-50%);
         top: calc(var(--bezel-top, 18px) / 2 - 2px);
-        width: 34px;
-        height: 4px;
-        border-radius: 2px;
+        width: 46px;
+        height: 5px;
+        border-radius: 3px;
         background: rgba(255, 255, 255, 0.22);
       }
       #home {
         position: absolute;
         left: 50%;
         transform: translateX(-50%);
-        bottom: calc(var(--bezel-bottom, 18px) / 2 - 2px);
-        width: 64px;
-        height: 4px;
-        border-radius: 2px;
+        bottom: calc(var(--bezel-bottom, 18px) / 2 - 3px);
+        width: 74px;
+        height: 6px;
+        border-radius: 3px;
         background: rgba(255, 255, 255, 0.28);
       }
-      /* 边框太窄时（小设备 / 小面板）这两条会顶到屏幕上，索性不画 —— 由主进程加 class 控制。 */
+      /* 边框太窄时这两条会顶到屏幕上，索性不画（主进程加 slim class）。 */
       body.slim #ear,
       body.slim #home {
         display: none;
       }
+
+      /* ── skin: iphone —— 拟真：钛金属中框 + 同心圆角 + 侧键 ────────────────── */
+      body.skin-iphone #ear,
+      body.skin-iphone #home {
+        display: none;
+      }
+      body.skin-iphone #case {
+        /* 中框：横向的金属渐变（高光在两侧），外面一圈更深的收边 */
+        background:
+          linear-gradient(
+            100deg,
+            #6f6f76 0%,
+            #b9bcc4 6%,
+            #83868f 14%,
+            #55575e 50%,
+            #83868f 86%,
+            #b9bcc4 94%,
+            #6f6f76 100%
+          );
+        box-shadow:
+          0 14px 34px rgba(0, 0, 0, 0.4),
+          0 3px 8px rgba(0, 0, 0, 0.3),
+          inset 0 0 0 1px rgba(255, 255, 255, 0.28),
+          inset 0 0 0 3px rgba(0, 0, 0, 0.45);
+      }
+      /* 中框与屏幕之间那圈黑色内衬（真机上是屏幕本身的黑边） */
+      body.skin-iphone #case::after {
+        content: "";
+        position: absolute;
+        inset: 3px;
+        border-radius: calc(var(--radius, 48px) - 3px);
+        background: #050507;
+      }
+      body.skin-iphone #screen {
+        z-index: 1;
+      }
+      /* 侧键：贴着中框外沿的小凸起，探进 pad 那圈余量里 */
+      .key {
+        position: absolute;
+        background: linear-gradient(180deg, #9a9da5, #6d7078);
+        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+      }
+      .key.left {
+        left: -2px;
+        width: 3px;
+        border-radius: 2px 0 0 2px;
+      }
+      .key.right {
+        right: -2px;
+        width: 3px;
+        border-radius: 0 2px 2px 0;
+      }
+      .key.silent {
+        top: 15%;
+        height: 26px;
+      }
+      .key.volup {
+        top: 24%;
+        height: 44px;
+      }
+      .key.voldown {
+        top: 36%;
+        height: 44px;
+      }
+      .key.power {
+        top: 27%;
+        height: 66px;
+      }
+      /* 机身太小的时候侧键会挤成一团，跟着 slim 一起收起来 */
+      body.slim .key {
+        display: none;
+      }
     </style>
   </head>
-  <body>
+  <body class="skin-square">
     <div id="body">
       <div id="case">
         <div id="screen"></div>
         <div id="ear"></div>
         <div id="home"></div>
+        <div class="key left silent"></div>
+        <div class="key left volup"></div>
+        <div class="key left voldown"></div>
+        <div class="key right power"></div>
       </div>
     </div>
   </body>

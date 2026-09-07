@@ -24,6 +24,14 @@ const COBROWSER_ZOOM_MIN = 0.25;
 const COBROWSER_ZOOM_MAX = 1.5;
 const COBROWSER_ZOOM_DEFAULT = 1.0;
 
+/** 设备模拟的外壳皮肤（none | squarescreen | iphone）。真源表在 browserView 的 DEVICE_SKINS，
+ *  这里只管落盘时别写进脏值。 */
+const DEVICE_SKIN_DEFAULT = "iphone";
+function normalizeDeviceSkin(value) {
+  const v = String(value == null ? "" : value).trim();
+  return v === "none" || v === "squarescreen" || v === "iphone" ? v : DEVICE_SKIN_DEFAULT;
+}
+
 function normalizeCobrowserZoom(value) {
   const n = Number(value);
   if (!Number.isFinite(n)) return COBROWSER_ZOOM_DEFAULT;
@@ -425,6 +433,7 @@ function readWindowCloseSetting() {
         cobrowserDevtoolsWidth: DEVTOOLS_WIDTH_DEFAULT,
         cobrowserDevtoolsHeight: DEVTOOLS_HEIGHT_DEFAULT,
         cobrowserDevtoolsEnhanced: false,
+        cobrowserDeviceSkin: DEVICE_SKIN_DEFAULT,
         floatBallEnabled: false,
         floatBallSize: undefined,
         floatBallSizeByStyle: undefined,
@@ -445,6 +454,7 @@ function readWindowCloseSetting() {
       cobrowserDevtoolsWidth: normalizeDevtoolsSize(data.cobrowserDevtoolsWidth, DEVTOOLS_WIDTH_DEFAULT),
       cobrowserDevtoolsHeight: normalizeDevtoolsSize(data.cobrowserDevtoolsHeight, DEVTOOLS_HEIGHT_DEFAULT),
       cobrowserDevtoolsEnhanced: normalizeDevtoolsEnhanced(data.cobrowserDevtoolsEnhanced),
+      cobrowserDeviceSkin: normalizeDeviceSkin(data.cobrowserDeviceSkin),
       floatBallEnabled: data.floatBallEnabled === true,
       floatBallX: typeof data.floatBallX === "number" && Number.isFinite(data.floatBallX) ? data.floatBallX : undefined,
       floatBallY: typeof data.floatBallY === "number" && Number.isFinite(data.floatBallY) ? data.floatBallY : undefined,
@@ -468,6 +478,7 @@ function readWindowCloseSetting() {
       cobrowserDevtoolsWidth: DEVTOOLS_WIDTH_DEFAULT,
       cobrowserDevtoolsHeight: DEVTOOLS_HEIGHT_DEFAULT,
       cobrowserDevtoolsEnhanced: false,
+      cobrowserDeviceSkin: DEVICE_SKIN_DEFAULT,
       floatBallEnabled: false,
       floatBallSize: undefined,
       floatBallSizeByStyle: undefined,
@@ -504,6 +515,7 @@ module.exports = {
   DEVTOOLS_WIDTH_DEFAULT,
   DEVTOOLS_HEIGHT_DEFAULT,
   normalizeDevtoolsDock,
+  normalizeDeviceSkin,
   normalizeDevtoolsSize,
   normalizeDevtoolsEnhanced,
   markDevtoolsEnhancedApplied,

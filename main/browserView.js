@@ -377,7 +377,9 @@ function configure(options) {
   ensureDownloadHandler();
   // 回灌持久化的全局缩放，供随后建的窗口首帧就用（applyZoom 在建窗/导航时读它）。
   try {
-    cobrowserZoom = settings.normalizeCobrowserZoom(settings.readWindowCloseSetting().cobrowserZoom);
+    const st = settings.readWindowCloseSetting();
+    cobrowserZoom = settings.normalizeCobrowserZoom(st.cobrowserZoom);
+    deviceSkinId = settings.normalizeDeviceSkin(st.cobrowserDeviceSkin);
   } catch (_e) {}
   // 外壳侧的 F12（焦点在 React UI 上时）。此刻主窗口可能还没建出来——那就等第一个网页
   // 建出来时再挂（createWindow 里也会调一次），两处都是幂等的。
@@ -634,10 +636,33 @@ const DEVICE_ZOOM_LADDER = [0.5, 0.75, 1, 1.25, 1.5];
 const DEVICE_MIN_SPAN = 200;
 const DEVICE_MAX_SPAN = 2560;
 const DEVICE_BAR_H = 36; // 设备栏（我们自己画的那条）占的高度
-/** 手机外壳：屏幕四周的边框带 + 投影留白（都是固定像素，不随缩放变 —— 它是 chrome，不是内容）。 */
-const DEVICE_SHELL = { pad: 10, bezelX: 10, bezelTop: 18, bezelBottom: 18, radius: 26 };
-/** 边框窄到这个数以下就不画听筒条/home 条（会顶到屏幕上）。 */
+/** 外壳皮肤表。**唯一真源在这里**，设备栏从 present payload 里拿，渲染层不另写一份。
+ *  所有数值都是固定像素、不随缩放变 —— 它是 chrome，不是内容。
+ *    pad          机身外的余量（给投影和侧键）
+ *    bezelX/Top/Bottom  边框带厚度（屏幕 = 机身内缩这几个数）
+ *    radius       机身圆角
+ *    screenRadius 屏幕圆角（>0 才需要在网页之上贴四个圆角楔子）
+ *    island       顶部灵动岛（也是压在网页之上的一块贴片）
+ *    keys         侧键
+ *
+ *  squarescreen 的上下边框**必须 ≥ 机身圆角**：这样圆弧整个落在屏幕上沿之上/下沿之下，
+ *  中间是笔直的边，直角屏幕与圆角机身不会在同一高度上打架（用户明确要求的那一条）。 */
+const DEVICE_SKINS = [
+  { id: "none", label: "无边框", pad: 16, bezelX: 0, bezelTop: 0, bezelBottom: 0, radius: 6, screenRadius: 0, island: false, keys: false },
+  { id: "squarescreen", label: "方屏", pad: 10, bezelX: 14, bezelTop: 38, bezelBottom: 38, radius: 30, screenRadius: 0, island: false, keys: false },
+  { id: "iphone", label: "iPhone", pad: 12, bezelX: 13, bezelTop: 13, bezelBottom: 13, radius: 48, screenRadius: 35, island: true, keys: true },
+];
+const DEVICE_SKIN_DEFAULT = "iphone";
+/** 灵动岛（屏幕坐标系内，固定像素）：宽 × 高 × 距屏幕上沿。 */
+const DEVICE_ISLAND = { w: 118, h: 34, top: 11 };
+/** 边框窄到这个数以下就不画听筒条/home 条/侧键（会顶到屏幕上）。 */
 const DEVICE_SHELL_SLIM = 12;
+
+/** 当前皮肤（全局一份，落盘在 settings）。 */
+let deviceSkinId = DEVICE_SKIN_DEFAULT;
+function deviceSkin() {
+  return DEVICE_SKINS.find((x) => x.id === deviceSkinId) || DEVICE_SKINS[DEVICE_SKINS.length - 1];
+}
 const DEVICE_TOUCH_POINTS = 5;
 
 function devicePreset(id) {
@@ -681,7 +706,7 @@ function deviceLayout(rect, win) {
   const area = { x: rect.x, y: rect.y + bar.height, width: rect.width, height: Math.max(0, rect.height - bar.height) };
   const d = deviceOf(win);
   // 外壳（边框 + 投影留白）**先占地**：屏幕能用的是扣掉它之后剩下的，否则边框会被面板边裁掉。
-  const sh = DEVICE_SHELL;
+  const sh = deviceSkin();
   const padX = sh.pad + sh.bezelX;
   const inner = {
     x: area.x + padX,
@@ -710,7 +735,7 @@ function deviceLayout(rect, win) {
     height: shellH,
   };
   const frame = { x: shell.x + padX, y: shell.y + sh.pad + sh.bezelTop, width: fw, height: fh };
-  return { bar, area, inner, shell, frame, zoom, want, capped: want - zoom > 0.005 };
+  return { bar, area, inner, shell, frame, zoom, want, capped: want - zoom > 0.005, skin: sh };
 }
 
 /** 开着设备模拟时，网页 view 收成居中的那块设备画面（四周留白露出外壳底色 = Chrome 那圈灰）。 */
@@ -1851,6 +1876,23 @@ async function setDeviceSpec(win, spec) {
   return true;
 }
 
+/** 换外壳皮肤（全局，落盘）。几何跟着变（边框厚度不同 → 可用区域不同 → 倍率也可能变）。 */
+function setDeviceSkin(id) {
+  const next = settings.normalizeDeviceSkin(id);
+  if (next === deviceSkinId) return true;
+  deviceSkinId = next;
+  deviceShellView.styleKey = "";
+  screenOverlay.styleKey = "";
+  hideScreenOverlays(); // 新皮肤要不要贴片由 applyBounds 重新决定
+  try {
+    settings.writeWindowCloseSetting({ cobrowserDeviceSkin: next });
+  } catch (_e) {}
+  applyBounds();
+  for (const win of windows.values()) if (win && win._deviceEmulation) syncDeviceMetrics(win);
+  sendDevicePresent();
+  return true;
+}
+
 /** 显示缩放。"fit" = 整台设备装进可用区域；手动档装不下时会被夹小（见 deviceLayout）。 */
 function setDeviceZoom(win, zoom) {
   if (!win || !win._deviceEmulation) return false;
@@ -2216,17 +2258,18 @@ function ensureDeviceShellView() {
   return v;
 }
 
-/** 把「机身在这块 view 里的位置」与边框厚度下发过去（CSS 变量）。算出来没变就不发。 */
+/** 把「机身在这块 view 里的位置」+ 边框厚度 + 皮肤下发过去。算出来没变就不发。 */
 function sendDeviceShellStyle(area, shell) {
   const v = deviceShellView.view;
   if (!v || !deviceShellView.ready || !area || !shell) return;
-  const sh = DEVICE_SHELL;
+  const sh = deviceSkin();
   const x = shell.x - area.x;
   const y = shell.y - area.y;
-  const key = `${x},${y},${shell.width},${shell.height}|${sh.pad}|${sh.bezelX}|${sh.bezelTop}|${sh.bezelBottom}|${sh.radius}`;
+  const slim = sh.bezelTop > 0 && Math.min(sh.bezelTop, sh.bezelBottom) < DEVICE_SHELL_SLIM;
+  const cls = `skin-${sh.id === "squarescreen" ? "square" : sh.id}${slim ? " slim" : ""}`;
+  const key = `${cls}|${x},${y},${shell.width},${shell.height}|${sh.pad}|${sh.bezelX}|${sh.bezelTop}|${sh.bezelBottom}|${sh.radius}|${sh.screenRadius}`;
   if (deviceShellView.styleKey === key) return;
   deviceShellView.styleKey = key;
-  const slim = Math.min(sh.bezelTop, sh.bezelBottom) < DEVICE_SHELL_SLIM;
   try {
     void v.webContents.executeJavaScript(
       `(() => { const r = document.documentElement.style;
@@ -2239,7 +2282,8 @@ function sendDeviceShellStyle(area, shell) {
         r.setProperty("--bezel-top", "${sh.bezelTop}px");
         r.setProperty("--bezel-bottom", "${sh.bezelBottom}px");
         r.setProperty("--radius", "${sh.radius}px");
-        document.body.className = ${JSON.stringify(slim ? "slim" : "")};
+        r.setProperty("--screen-radius", "${sh.screenRadius}px");
+        document.body.className = ${JSON.stringify(cls)};
         return "ok"; })()`,
     );
   } catch (_e) {}
@@ -2285,11 +2329,159 @@ function applyDeviceShellBounds(area, shell, win) {
       if (mainWin) mainWin.contentView.addChildView(win.view);
     } catch (_e) {}
     deviceShellView.overWid = win.id;
+    screenOverlay.orderDirty = true; // 网页 view 提层了，贴片要重新压回它上面
     cornerMasks.orderDirty = true;
     splitterView.orderDirty = true;
     deviceBarView.orderDirty = true;
     if (chromeView.visible) chromeView.orderDirty = true;
   }
+}
+
+// ── 屏幕之上的小贴片：四个圆角楔子 + 灵动岛（iPhone skin 专用）────────────────
+//
+// 网页 view 是矩形、切不出圆角屏，所以在四个角各压一块"外边框内透明"的贴片假装圆角；灵动岛同理，
+// 它必须压在网页内容之上。**只在真正要着色的那几小块放 view**：整块盖住屏幕的话，透明区域的鼠标
+// 事件也会被吃掉（WebContentsView 没有 setIgnoreMouseEvents），网页就点不动了。
+const SCREEN_OVERLAY_PARTS = ["tl", "tr", "bl", "br", "island"];
+const screenOverlay = {
+  views: {}, // part -> WebContentsView
+  ready: {}, // part -> bool
+  visible: false,
+  orderDirty: true,
+  host: null,
+  styleKey: "",
+};
+
+function ensureScreenOverlayPart(part) {
+  if (screenOverlay.views[part]) return screenOverlay.views[part];
+  const v = new WebContentsView({
+    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false },
+  });
+  try {
+    v.setBackgroundColor("#00000000"); // 圆弧之内要透出网页
+  } catch (_e) {}
+  screenOverlay.views[part] = v;
+  screenOverlay.ready[part] = false;
+  v.webContents.on("did-finish-load", () => {
+    screenOverlay.ready[part] = true;
+    screenOverlay.styleKey = ""; // 重新下发一次
+    applyBounds();
+  });
+  try {
+    void v.webContents.loadFile(path.join(chromeAppRoot(), "bridge", "cobrowser-device-overlay.html"));
+  } catch (_e) {}
+  return v;
+}
+
+function sendScreenOverlayStyle(radius) {
+  const key = `${radius}`;
+  if (screenOverlay.styleKey === key) return;
+  let allReady = true;
+  for (const part of SCREEN_OVERLAY_PARTS) if (!screenOverlay.ready[part]) allReady = false;
+  if (!allReady) return;
+  screenOverlay.styleKey = key;
+  for (const part of SCREEN_OVERLAY_PARTS) {
+    const v = screenOverlay.views[part];
+    if (!v) continue;
+    try {
+      void v.webContents.executeJavaScript(
+        `(() => { document.documentElement.style.setProperty("--r", "${radius}px");
+          document.body.className = ${JSON.stringify(part)}; return "ok"; })()`,
+      );
+    } catch (_e) {}
+  }
+}
+
+/** 按当前 skin 与屏幕矩形算出各贴片的位置；不需要贴片时返回 null。 */
+function screenOverlayPlan(frame) {
+  const sk = deviceSkin();
+  if (!hasArea(frame)) return null;
+  const r = Math.max(0, Math.min(sk.screenRadius, Math.floor(Math.min(frame.width, frame.height) / 2)));
+  const wantIsland = !!sk.island && frame.width > DEVICE_ISLAND.w + 24 && frame.height > DEVICE_ISLAND.h * 3;
+  if (!r && !wantIsland) return null;
+  const rects = {};
+  if (r > 0) {
+    rects.tl = { x: frame.x, y: frame.y, width: r, height: r };
+    rects.tr = { x: frame.x + frame.width - r, y: frame.y, width: r, height: r };
+    rects.bl = { x: frame.x, y: frame.y + frame.height - r, width: r, height: r };
+    rects.br = { x: frame.x + frame.width - r, y: frame.y + frame.height - r, width: r, height: r };
+  }
+  if (wantIsland) {
+    rects.island = {
+      x: frame.x + Math.round((frame.width - DEVICE_ISLAND.w) / 2),
+      y: frame.y + DEVICE_ISLAND.top,
+      width: DEVICE_ISLAND.w,
+      height: DEVICE_ISLAND.h,
+    };
+  }
+  return { rects, radius: r };
+}
+
+function hideScreenOverlays() {
+  if (!screenOverlay.visible) return;
+  screenOverlay.visible = false;
+  for (const part of SCREEN_OVERLAY_PARTS) {
+    const v = screenOverlay.views[part];
+    if (!v) continue;
+    try {
+      v.setVisible(false);
+    } catch (_e) {}
+  }
+}
+
+function applyScreenOverlays(plan) {
+  if (!plan) {
+    hideScreenOverlays();
+    return;
+  }
+  const mainWin = getMainWindow();
+  const needAttach = mainWin && screenOverlay.host !== mainWin;
+  for (const part of SCREEN_OVERLAY_PARTS) {
+    const rect = plan.rects[part];
+    if (!rect) {
+      const v = screenOverlay.views[part];
+      if (v) {
+        try {
+          v.setVisible(false);
+        } catch (_e) {}
+      }
+      continue;
+    }
+    const v = ensureScreenOverlayPart(part);
+    if (needAttach || screenOverlay.orderDirty) {
+      try {
+        if (mainWin) mainWin.contentView.addChildView(v); // 重复 add = 提到最顶（同 cornerMasks）
+      } catch (_e) {}
+    }
+    try {
+      v.setBounds(roundRect(rect));
+      v.setVisible(true);
+    } catch (_e) {}
+  }
+  if (needAttach) screenOverlay.host = mainWin;
+  screenOverlay.orderDirty = false;
+  screenOverlay.visible = true;
+  sendScreenOverlayStyle(plan.radius);
+}
+
+function destroyScreenOverlays() {
+  const mainWin = getMainWindow();
+  for (const part of SCREEN_OVERLAY_PARTS) {
+    const v = screenOverlay.views[part];
+    screenOverlay.views[part] = null;
+    screenOverlay.ready[part] = false;
+    if (!v) continue;
+    try {
+      if (mainWin) mainWin.contentView.removeChildView(v);
+    } catch (_e) {}
+    try {
+      v.webContents.close();
+    } catch (_e) {}
+  }
+  screenOverlay.visible = false;
+  screenOverlay.orderDirty = true;
+  screenOverlay.host = null;
+  screenOverlay.styleKey = "";
 }
 
 function destroyDeviceShellView() {
@@ -2382,6 +2574,8 @@ function sendDevicePresent() {
     zoom: m ? m.zoom : 1,
     capped: !!(emulating && win._deviceZoomCapped),
     presets: DEVICE_PRESETS.map((x) => ({ id: x.id, label: x.label, w: x.w, h: x.h })),
+    skin: deviceSkinId,
+    skins: DEVICE_SKINS.map((x) => ({ id: x.id, label: x.label })),
     ladder: DEVICE_ZOOM_LADDER,
   };
   if (deviceBarView.ready) {
@@ -2675,6 +2869,8 @@ function applyBounds() {
   let deviceShellArea = null;
   let deviceShellRect = null;
   let deviceShellWin = null;
+  /** 屏幕圆角/灵动岛那几块贴片。 */
+  let overlayPlan = null;
   for (const [wid, win] of windows) {
     const conv = presentingConvForWindow(wid);
     const onscreen = !!conv && hasArea(conv.bounds);
@@ -2692,6 +2888,7 @@ function applyBounds() {
       deviceShellArea = L.area;
       deviceShellRect = L.shell;
       deviceShellWin = win;
+      overlayPlan = screenOverlayPlan(L.frame);
     }
     if (onscreen && layout.seam) {
       seamRect = layout.seam;
@@ -2745,6 +2942,8 @@ function applyBounds() {
   // 中缝在 chrome view **之前**摆：⋮ 菜单/设置弹窗该盖在拖拽条之上（它是模态语义）。
   // 外壳要在中缝/设备栏**之前**摆：它垫在最底下，摆完可能会把网页 view 提层，随后那几个再提回去。
   applyDeviceShellBounds(deviceShellArea, deviceShellRect, deviceShellWin);
+  // 贴片压在网页 view 之上、其余覆盖层之下（遮罩/中缝/设备栏/chrome 随后各自再提一次）。
+  applyScreenOverlays(overlayPlan);
   applySplitterBounds(seamRect, seamAxis, seamFull, seamSide);
   applyDeviceBarBounds(deviceBarRect);
   applyChromeBounds(chromeRect);
@@ -6493,6 +6692,7 @@ function destroyAll() {
   destroyChromeView();
   destroyDeviceBarView();
   destroyDeviceShellView();
+  destroyScreenOverlays();
   for (const wid of Array.from(windows.keys())) destroyWindow(wid);
   convs.clear();
   stopBridgeServer();
@@ -6538,6 +6738,14 @@ function registerIpcHandlers(ipcMain) {
     if (!win) return { ok: false };
     try {
       setDeviceZoom(win, payload && payload.zoom);
+    } catch (_err) {
+      return { ok: false };
+    }
+    return { ok: true };
+  });
+  ipcMain.handle("cobrowserDevice:setSkin", (_e, payload) => {
+    try {
+      setDeviceSkin(payload && payload.skin);
     } catch (_err) {
       return { ok: false };
     }

@@ -66,6 +66,8 @@ export default function CobrowserDeviceBar() {
     viewport: null,
     presets: [],
     ladder: [0.5, 0.75, 1, 1.25, 1.5],
+    skin: "iphone",
+    skins: [],
   });
 
   useEffect(() => {
@@ -93,6 +95,10 @@ export default function CobrowserDeviceBar() {
   const pickZoom = useCallback((v) => {
     const a = api();
     if (a) void a.setZoom(v === "fit" ? "fit" : Number(v));
+  }, []);
+  const pickSkin = useCallback((v) => {
+    const a = api();
+    if (a) void a.setSkin(v);
   }, []);
 
   if (!state.emulating) return null;
@@ -146,6 +152,14 @@ export default function CobrowserDeviceBar() {
         {state.ladder.map((z) => (
           <option key={z} value={String(z)}>
             {Math.round(z * 100)}%
+          </option>
+        ))}
+      </select>
+
+      <select className="cbdev-select" title="外壳皮肤" value={state.skin} onChange={(e) => pickSkin(e.target.value)}>
+        {state.skins.map((sk) => (
+          <option key={sk.id} value={sk.id}>
+            {sk.label}
           </option>
         ))}
       </select>

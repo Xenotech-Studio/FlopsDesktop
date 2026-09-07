@@ -447,7 +447,8 @@ contextBridge.exposeInMainWorld("cobrowserChrome", {
 // ── window.cobrowserDevice：设备模拟工具条的桥 ─────────────────────────────────
 // 只给加载在 #/cobrowser-device 路由里的那条原生 view 用（见 main/browserView.js 的 deviceBarView）。
 // 主进程 → 栏：present（当前设备、缩放、预设表 —— 真源在主进程，渲染层不另写一份）。
-// 栏 → 主进程：set（换预设 / 自定义宽高）、setZoom（"fit" 或倍率）、rotate（宽高互换）、close（退出模拟）。
+// 栏 → 主进程：set（换预设 / 自定义宽高）、setZoom（"fit" 或倍率）、setSkin（外壳皮肤）、
+// rotate（宽高互换）、close（退出模拟）。
 contextBridge.exposeInMainWorld("cobrowserDevice", {
   onPresent: (cb) => {
     const listener = (_e, data) => {
@@ -460,6 +461,7 @@ contextBridge.exposeInMainWorld("cobrowserDevice", {
   },
   set: (spec) => ipcRenderer.invoke("cobrowserDevice:set", spec || {}),
   setZoom: (zoom) => ipcRenderer.invoke("cobrowserDevice:setZoom", { zoom }),
+  setSkin: (skin) => ipcRenderer.invoke("cobrowserDevice:setSkin", { skin }),
   rotate: () => ipcRenderer.invoke("cobrowserDevice:rotate"),
   close: () => ipcRenderer.invoke("cobrowserDevice:close"),
 });
