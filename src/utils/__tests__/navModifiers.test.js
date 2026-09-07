@@ -11,7 +11,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { isConversationNavModifier, isWorkspaceNavModifier } from "../navModifiers.js";
+import { isConversationNavModifier, isWorkspaceNavModifier, parseNavDigit } from "../navModifiers.js";
 
 const MAC = { isMac: true };
 const WIN = { isMac: false };
@@ -138,4 +138,64 @@ test("全组合矩阵：每个平台各自恰好有 2 种组合命中对话层�
     assert.equal(conv, 2, `对话层命中数不对（isMac=${opts.isMac}）`);
     assert.equal(ws, 2, `工作区层命中数不对（isMac=${opts.isMac}）`);
   }
+});
+
+// ── 数字键解析（主键盘数字排 + 数字小键盘）────────────────────────────────────
+
+/** 造一个按键事件；code 与 key 分开给，正是为了测两者不一致的那些情况。 */
+const keyEv = (code, key) => ({ code, key });
+
+test("主键盘数字排：Digit1..Digit9", () => {
+  for (let n = 1; n <= 9; n += 1) {
+    assert.equal(parseNavDigit(keyEv(`Digit${n}`, String(n))), n);
+  }
+});
+
+test("数字小键盘：Numpad1..Numpad9", () => {
+  for (let n = 1; n <= 9; n += 1) {
+    assert.equal(parseNavDigit(keyEv(`Numpad${n}`, String(n))), n);
+  }
+});
+
+test("NumLock 关掉时小键盘照样认（这正是不能只看 e.key 的原因）", () => {
+  // NumLock off 时浏览器给的 key 是这些导航名，只看 key 就整个小键盘失效。
+  assert.equal(parseNavDigit(keyEv("Numpad1", "End")), 1);
+  assert.equal(parseNavDigit(keyEv("Numpad2", "ArrowDown")), 2);
+  assert.equal(parseNavDigit(keyEv("Numpad3", "PageDown")), 3);
+  assert.equal(parseNavDigit(keyEv("Numpad5", "Clear")), 5);
+  assert.equal(parseNavDigit(keyEv("Numpad9", "PageUp")), 9);
+});
+
+test("带修饰键导致 e.key 变成符号时，仍按 code 认", () => {
+  // mac 上 ⇧1 是 "!"；某些布局下 Alt+数字 也会变成别的字符。
+  assert.equal(parseNavDigit(keyEv("Digit1", "!")), 1);
+  assert.equal(parseNavDigit(keyEv("Digit4", "$")), 4);
+});
+
+test("0 与 Numpad0 不是导航数字（角标只到 9，没有第 0 格）", () => {
+  assert.equal(parseNavDigit(keyEv("Digit0", "0")), null);
+  assert.equal(parseNavDigit(keyEv("Numpad0", "0")), null);
+});
+
+test("非数字键一律 null", () => {
+  assert.equal(parseNavDigit(keyEv("KeyA", "a")), null);
+  assert.equal(parseNavDigit(keyEv("ArrowLeft", "ArrowLeft")), null);
+  assert.equal(parseNavDigit(keyEv("NumpadAdd", "+")), null);
+  assert.equal(parseNavDigit(keyEv("F1", "F1")), null);
+});
+
+test("没有 code 时回退看 e.key，但必须整个就是一位 1-9", () => {
+  assert.equal(parseNavDigit(keyEv("", "7")), 7, "非常规键盘报不出 code 时的兜底");
+  assert.equal(parseNavDigit(keyEv(undefined, "7")), 7);
+  // 裸 parseInt 会把这些当成 1，必须挡住
+  assert.equal(parseNavDigit(keyEv("", "1abc")), null);
+  assert.equal(parseNavDigit(keyEv("", "12")), null);
+  assert.equal(parseNavDigit(keyEv("", " 1")), null);
+  assert.equal(parseNavDigit(keyEv("", "0")), null);
+});
+
+test("空事件不崩", () => {
+  assert.equal(parseNavDigit(null), null);
+  assert.equal(parseNavDigit(undefined), null);
+  assert.equal(parseNavDigit({}), null);
 });

@@ -76,3 +76,25 @@ export function isWorkspaceNavModifier(e, opts) {
     ? !!(e.metaKey && e.ctrlKey && !e.altKey)
     : !!(e.altKey && e.ctrlKey && !e.metaKey);
 }
+
+/** 主键盘数字排 + 数字小键盘。`code` 不随修饰键、键盘布局、NumLock 变化，是唯一可靠的口径。 */
+const NAV_DIGIT_CODE = /^(?:Digit|Numpad)([1-9])$/;
+
+/**
+ * 从按键事件里取 1..9；不是导航数字键则 null。**两层共用**，别各写一份。
+ *
+ * 以 `e.code` 为准而不是 `e.key`，两个原因：
+ *  · **NumLock 关掉时小键盘的 `e.key` 是 "End" / "PageDown" / "Clear" 这些**，只看 key 就
+ *    整个小键盘失效；`code` 恒为 Numpad1..Numpad9。
+ *  · 带修饰键时 `e.key` 在不少布局上会变成符号或死键（mac 上 ⇧1 是 "!"），`code` 不受影响。
+ *
+ * `e.key` 只作回退，且要求它**整个**就是一位 1-9 —— 不能用裸 parseInt："1abc" 会被当成 1。
+ * 回退这一层是留给报不出标准 `code` 的非常规键盘 / 输入法的。
+ */
+export function parseNavDigit(e) {
+  if (!e) return null;
+  const m = NAV_DIGIT_CODE.exec(String(e.code || ""));
+  if (m) return Number(m[1]);
+  const k = String(e.key || "");
+  return /^[1-9]$/.test(k) ? Number(k) : null;
+}

@@ -138,7 +138,7 @@ import {
   flatTabBaseIndex,
   flatTabBadgeNumber,
 } from "../utils/workspaceFlatTabs.js";
-import { isWorkspaceNavModifier } from "../utils/navModifiers.js";
+import { isWorkspaceNavModifier, parseNavDigit } from "../utils/navModifiers.js";
 
 /** 与 FlopsWeb Chat.jsx 一致：外置目录宽度 localStorage、默认与偏置参数 */
 const COWRITER_EXTERNAL_TREE_WIDTH_STORAGE_KEY = "flopsCowriterExternalTreeWidth";
@@ -4237,11 +4237,13 @@ function ChatConversationPanel({
       }
       // ⌘⌃+1..9 直达第 N 格（N = tab 上的角标）。用 e.code（KeyboardEvent.code 不随修饰键变）
       // 取物理数字键而不是 e.key：带修饰键时 e.key 可能是符号或死键，各平台/布局还不一样。
-      const m = /^Digit([1-9])$/.exec(String(e.code || ""));
-      if (!m) return;
-      if (!jumpWorkspaceFlatTab(Number(m[1]))) return;
+      const n = parseNavDigit(e);
+      if (n == null) return;
+      // **识别出数字就吞**，哪怕这一格不存在 / 没有工作区可导航。理由同对话层：
+      // Windows 上 Ctrl+Alt+小键盘数字 一样会落进 legacy 的「Alt 码输入」，漏下去插字符。
       e.preventDefault();
       e.stopPropagation();
+      jumpWorkspaceFlatTab(n);
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);

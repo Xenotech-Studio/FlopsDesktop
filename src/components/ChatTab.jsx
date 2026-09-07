@@ -14,7 +14,7 @@ import RenameConversationModal from "./RenameConversationModal.jsx";
 import ProjectWorkspaceBody from "./ProjectWorkspace.jsx";
 import ProjectChatDock from "./ProjectChatDock.jsx";
 import DocsWorkspace from "./DocsWorkspace.jsx";
-import { isConversationNavModifier } from "../utils/navModifiers.js";
+import { isConversationNavModifier, parseNavDigit } from "../utils/navModifiers.js";
 
 /** FlopsWeb 网页访问域，用于 tab 右键菜单「在浏览器打开」外链（对话页路由 /c/:conversationId）。 */
 const CHAT_WEB_ORIGIN = "https://flops.xenotech.studio";
@@ -403,10 +403,14 @@ export default function ChatTab({
       // 亮着一排数字反而误导。
       setCmdBadgeVisible(held && !e.shiftKey);
       if (!held) return;
-      const n = parseInt(e.key, 10);
-      if (isNaN(n) || n < 1 || n > 9) return;
-      if (n > numberedConversations.length) return;
+      // 主键盘数字排 + 小键盘都认（parseNavDigit 走 e.code，不受 NumLock / 布局影响）。
+      const n = parseNavDigit(e);
+      if (n == null) return;
+      // **识别出数字就吞**，哪怕没有第 n 个对话可跳。
+      // Windows 上尤其要紧：Alt+小键盘数字 是 legacy 的「Alt 码输入」，漏下去会往输入框里
+      // 插字符（Alt+1 → ☺）。少了这一行，「按了没反应」就会变成「按了插了个怪字符」。
       e.preventDefault();
+      if (n > numberedConversations.length) return;
       const c = numberedConversations[n - 1];
       openOrSelectConversation(c.id, c);
     };
