@@ -8,7 +8,7 @@ import { WORKSPACE_FLAT_MODES } from "../utils/workspaceFlatTabs.js";
  * 保证图标 / 文案 / 顺序一致。
  *
  * **顺序不在这里定**，而是取自 workspaceFlatTabs 的 WORKSPACE_FLAT_MODES —— 胶囊上看到的
- * 左右顺序，必须与 ⌘⇧← / ⌘⇧→ 走的顺序是同一个，否则「按右键却往左跳」。两边各写一份数组
+ * 左右顺序，必须与 ⌘⌃← / ⌘⌃→ 走的顺序是同一个，否则「按右键却往左跳」。两边各写一份数组
  * 迟早会漂移，所以这里只提供每个模式的图标/文案，排列交给那份常量。
  */
 const MODE_CHROME = {

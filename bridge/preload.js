@@ -114,7 +114,7 @@ contextBridge.exposeInMainWorld("flopsCore", {
       ipcRenderer.on("browser:selection-quote", listener);
       return () => ipcRenderer.removeListener("browser:selection-quote", listener);
     },
-    /** ⌘⇧← / ⌘⇧→ 从网页里转发回来：焦点落在内嵌浏览器的页面上时，渲染层挂在 window 上的
+    /** ⌘⌃← / ⌘⌃→ 从网页里转发回来：焦点落在内嵌浏览器的页面上时，渲染层挂在 window 上的
      *  按键监听收不到（页面先吃掉），由主进程 before-input-event 截下来经这条推回。
      *  payload: { dir: -1 | 1 }。消费方见 ChatConversationPanel 的 stepWorkspaceFlatTab。 */
     onWorkspaceNav: (cb) => {

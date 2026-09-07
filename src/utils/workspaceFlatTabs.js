@@ -5,7 +5,7 @@
  * 那边把所有模式的打开项按模式顺序摊成一个一维数组，塞进**单个** PagerView。于是
  * 「模式内换 tab」与「跨到下一个模式」根本不是两件事，而是同一个 `index ± 1` ——
  * 移动端整份代码里没有任何 nextMode / 边界交接分支，跨模式是扁平化的结构性副产品。
- * 这里照搬那个模型，让 ⌘⇧← / ⌘⇧→ 在桌面端得到同一套语义。
+ * 这里照搬那个模型，让 ⌘⌃← / ⌘⌃→ 在桌面端得到同一套语义。
  *
  * ── 语义（每一条都有对应单测，见 __tests__/workspaceFlatTabs.test.js）────────────
  *  · 顺序：coplanner → cowriter → cocoder → cobrowser（见 WORKSPACE_FLAT_MODES）。
@@ -42,7 +42,7 @@ export function flatTabKey(mode, id) {
 
 /** 打开项列表规范化：去空白、去空、去重且**保序**。对标移动端 hydrate 里的 `norm()`。
  *  去重不是洁癖：列表来自若干条独立的落库 / 回填路径，重复 id 会让同一格在导航里出现两次，
- *  ⌘⇧→ 于是「按一下没动」。 */
+ *  ⌘⌃→ 于是「按一下没动」。 */
 function normIds(raw) {
   if (!Array.isArray(raw)) return [];
   const out = [];
@@ -79,7 +79,7 @@ export function workspaceFlatTabs(state) {
   // 命中就可见（cobrowserVisible 压根不看 cobrowserOpen），但它们要进 activeLeftPaneModes
   // 还得有打开项。两者一旦错开，当前 mode 就整个不在列表里 → activeFlatTabKey 解析不出锚点
   // → planFlatTabStep 判 handled:false → **快捷键完全失灵**，表现就是「从 cobrowser 按
-  // ⌘⇧←→ 切不回来」，而且是静默的（连吞键都不吞）。
+  // ⌘⌃←→ 切不回来」，而且是静默的（连吞键都不吞）。
   //
   // 补在这里而不是去改 activeLeftPaneModes：那个是给模式切换器胶囊用的「有打开项才显示」，
   // 语义正确，不该为导航让步。导航要的是另一件事——你现在站着的那一格必须在地图上。
@@ -107,7 +107,7 @@ export function workspaceFlatTabs(state) {
  * 比擅自把用户弹进某个模式要克制。
  *
  * 模式在列表里、但 activeId 对不上任何一格时（刚关掉当前项、落库回填慢了一拍），
- * 回落到该模式的第一格 —— 保证只要模式可见就一定有锚点，⌘⇧→ 不会因为对不上而失灵。
+ * 回落到该模式的第一格 —— 保证只要模式可见就一定有锚点，⌘⌃→ 不会因为对不上而失灵。
  */
 export function activeFlatTabKey(state) {
   const tabs = workspaceFlatTabs(state);
@@ -121,19 +121,53 @@ export function activeFlatTabKey(state) {
   return (hit || inMode[0]).key;
 }
 
-/** ⌘⇧+数字 只到 9，第 10 格起没有快捷键、也就不出角标（与对话 tab 的 Cmd+数字 同一口径）。 */
+/** ⌘⌃+数字 只到 9，第 10 格起没有快捷键、也就不出角标（与对话 tab 的 Cmd+数字 同一口径）。 */
 export const FLAT_TAB_BADGE_MAX = 9;
+
+function defaultIsMac() {
+  // 首选 preload 暴露的 process.platform（window.flopsCore.platform）：那是进程的事实，
+  // 比嗅 navigator 可靠。拿不到（单测 / preload 未就绪）再退回 UA 嗅探。
+  if (typeof window !== "undefined" && typeof window.flopsCore?.platform === "string") {
+    return window.flopsCore.platform === "darwin";
+  }
+  if (typeof navigator === "undefined") return false;
+  const p = String(navigator.userAgentData?.platform || navigator.platform || navigator.userAgent || "");
+  return /mac/i.test(p);
+}
+
+/**
+ * 工作区层快捷键的修饰键判据：**mac 上是 ⌘+⌃，其它平台是 Ctrl+Alt。**
+ *
+ * 三个消费方共用这一个函数（方向键导航、数字直达、角标显隐的按住检测），别各写一份 ——
+ * 判据一旦分叉，就会出现「角标亮着但按下去没反应」这类只在某一路上错的怪毛病。
+ *
+ * 为什么不是 ⌘⇧：那一版和系统快捷键撞得太狠（截图选区、输入法切换等一大片都在 ⌘⇧ 上）。
+ * 裸 ⌘ 也不行，那是对话 tab 那一层（ChatTab.jsx 的 ⌘←→ 与 ⌘+数字）。
+ * 于是分工是：**⌘ = 对话层，⌘⌃ = 工作区层。**
+ *
+ * mac 排除 alt、非 mac 排除 meta：都是为了不误吃更长的组合键。
+ * ⚠️ Windows 某些键盘布局上 AltGr 会同时报 ctrl+alt，那种布局下打字可能误触；真遇到再收窄
+ * （比如加 e.code 白名单），现按需求先这么定。
+ *
+ * @param {KeyboardEvent|{metaKey:boolean,ctrlKey:boolean,altKey:boolean}} e
+ * @param {{isMac?: boolean}} [opts] 显式指定平台（单测用；缺省按 navigator 判断）
+ */
+export function isWorkspaceNavModifier(e, opts = {}) {
+  if (!e) return false;
+  const mac = typeof opts.isMac === "boolean" ? opts.isMac : defaultIsMac();
+  return mac ? !!(e.metaKey && e.ctrlKey && !e.altKey) : !!(e.altKey && e.ctrlKey && !e.metaKey);
+}
 
 /**
  * 某个 mode 的第一格在扁平列表里的 0-based 下标；该 mode 不在列表里则 -1。
  *
  * 三处 tab 条（cowriter 文档 / cocoder 文件 / cobrowser 标签）各自拿这个基数给自己的第 i 格
- * 现算角标 `base + i + 1`。于是**角标上的数字 = ⌘⇧←→ 要走的步数 = ⌘⇧+N 的落点**，三套语义
+ * 现算角标 `base + i + 1`。于是**角标上的数字 = ⌘⌃←→ 要走的步数 = ⌘⌃+N 的落点**，三套语义
  * 同一个来源，不会各算各的然后漂移。
  *
  * coxx 模式互斥，同一时刻只有一个 mode 可见，所以实际效果是「当前可见模式的 tab 按它在整个
  * 扁平列表里的绝对序号显示」：cowriter 有 2 篇 → 显示 1、2；切到 cocoder 的 3 个文件 → 显示
- * 3、4、5。按 ⌘⇧+4 就直接跳到 cocoder 的第 2 个文件（先切模式再选中）。
+ * 3、4、5。按 ⌘⌃+4 就直接跳到 cocoder 的第 2 个文件（先切模式再选中）。
  */
 export function flatTabBaseIndex(state, mode) {
   const m = String(mode || "").trim();
@@ -152,9 +186,9 @@ export function flatTabBadgeNumber(base, index) {
 }
 
 /**
- * 规划一次 ⌘⇧+N（N = 角标上的数字，1-based）。
+ * 规划一次 ⌘⌃+N（N = 角标上的数字，1-based）。
  *
- * 与 planFlatTabStep 共用同一份扁平列表，所以「角标写着 4」和「按 ⌘⇧+4 落到哪」必然一致。
+ * 与 planFlatTabStep 共用同一份扁平列表，所以「角标写着 4」和「按 ⌘⌃+4 落到哪」必然一致。
  *
  * @returns {{handled: boolean, tab: object|null}} 语义同 planFlatTabStep：
  *   列表非空时 handled 恒为 true（越界就原地不动，但仍吞掉按键，理由同 planFlatTabStep）。
@@ -172,7 +206,7 @@ export function planFlatTabJump(state, n) {
 }
 
 /**
- * 规划一次 ⌘⇧← / ⌘⇧→。
+ * 规划一次 ⌘⌃← / ⌘⌃→。
  *
  * @param {object} state 同 workspaceFlatTabs
  * @param {number} delta 负数 = 向左，正数 = 向右

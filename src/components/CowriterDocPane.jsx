@@ -276,7 +276,7 @@ function CowriterDocTabSegment({
       >
         <span className="cowriter-doc-tab-segment-label">{label}</span>
       </button>
-      {/* ⌘⇧ 按住时才可见（纯 CSS，见 app.css .workspace-tab-cmd-badge）：常驻 DOM，
+      {/* ⌘⌃ 按住时才可见（纯 CSS，见 app.css .workspace-tab-cmd-badge）：常驻 DOM，
           修饰键一按一放不重渲染整个文档区。数字由扁平列表统一给，见 workspaceFlatTabs。 */}
       {badgeNumber != null ? (
         <span className="workspace-tab-cmd-badge" aria-hidden="true">
@@ -1598,7 +1598,7 @@ export default function CowriterDocPane({
   activeDocId,
   conversationId,
   /** 本 mode 第一格在工作区扁平列表里的下标（见 utils/workspaceFlatTabs.js）；
-   *  -1 = 不出角标。tab 上的数字即 ⌘⇧+N 的 N。 */
+   *  -1 = 不出角标。tab 上的数字即 ⌘⌃+N 的 N。 */
   cmdBadgeBase = -1,
   serverBaseUrl = '',
   getAuthHeaders,
