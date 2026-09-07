@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
+import CobrowserProxySettings from "./CobrowserProxySettings.jsx";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
@@ -191,6 +192,8 @@ export default function CobrowserSettingsModal({ onClose = () => {} }) {
         </div>
 
         <div className="cobrowser-settings-body">
+          {/* 代理情景（自研的 SwitchyOmega 等价物，真源在 main/cobrowserProxy.js） */}
+          <CobrowserProxySettings />
           <section className="cobrowser-settings-section">
             <h3 className="cobrowser-settings-section-title">安全上下文白名单</h3>
             <p className="cobrowser-settings-desc">

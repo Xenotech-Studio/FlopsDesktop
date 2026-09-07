@@ -35,6 +35,7 @@ const {
   nativeTheme,
 } = require("electron");
 const settings = require("./settings");
+const cobrowserProxy = require("./cobrowserProxy");
 
 // ── 页面对话框统一通道（方案 Z 最小版）──────────────────────────────────────
 /** 覆盖层用来「同步问主进程」的自定义协议。
@@ -386,6 +387,11 @@ function configure(options) {
   ensureShellDevToolsShortcut();
   // 系统主题一变，中缝那条线要跟着 devtools 顶栏改色。
   watchThemeForSeamLine();
+  // 代理情景：读盘 + 挂 407 认证钩子 + 把上次那个情景应用回本分区（重启保持）。
+  cobrowserProxy.configure({
+    getPartition: () => BROWSER_PARTITION,
+    onChange: () => sendChromePresent(), // ⋮ 菜单里那组要跟着高亮
+  });
 }
 
 // ── 工具函数 ─────────────────────────────────────────────────────────────────
@@ -2224,7 +2230,17 @@ function destroyCornerMasks() {
  *  chrome root 直接拿到 window.flopsCore（缩放/设置数据复用现有 API），无需另造桥。 */
 const CHROME_ROUTE_HASH = "cobrowser-chrome";
 const CHROME_MENU_W = 240;
-const CHROME_MENU_H = 88; // 缩放一行 + 分隔线 + 设置…（透明 view 覆盖多大吃多大点击，别给多了）
+const CHROME_MENU_BASE_H = 88; // 缩放一行 + 分隔线 + 设置…
+const CHROME_MENU_PROXY_ROW_H = 30; // 代理组：标题一行 + 每个情景一行
+/** 菜单实际高度按内容算 —— 这条 view 是透明的，覆盖多大就吃多大点击，不能给多。 */
+function chromeMenuHeight() {
+  let n = 0;
+  try {
+    n = cobrowserProxy.publicState().profiles.length;
+  } catch (_e) {}
+  if (!n) return CHROME_MENU_BASE_H;
+  return CHROME_MENU_BASE_H + 9 + CHROME_MENU_PROXY_ROW_H * (n + 1); // 9 = 分隔线
+}
 const CHROME_MENU_MARGIN = 8; // 菜单距视口右缘
 /** 菜单四周多放出来的一圈，专门给 box-shadow 用。
  *  **WebContentsView 会把内容裁在自己的 bounds 里**，view 恰好只包住菜单本体时，那圈阴影
@@ -2722,6 +2738,7 @@ function sendChromePresent() {
     zoom: cobrowserZoom,
     groupKey: chromeView.gkey || "",
     shadowPad: CHROME_SHADOW_PAD, // 页面按它内缩菜单本体（见 chromeBoundsFor）
+    proxy: cobrowserProxy.publicState(), // 代理情景表 + 当前选中，菜单里那组照它画
   };
   if (!chromeView.view) return;
   if (chromeView.ready) {
@@ -2759,7 +2776,7 @@ function chromeBoundsFor(rect, mode) {
     return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
   }
   const w = Math.min(CHROME_MENU_W, rect.width);
-  const h = Math.min(CHROME_MENU_H, rect.height);
+  const h = Math.min(chromeMenuHeight(), rect.height);
   let x = rect.x + rect.width - w - CHROME_MENU_MARGIN;
   if (x < rect.x) x = rect.x;
   // 菜单顶边贴视口顶（≈ 地址栏里 ⋮ 按钮的下沿），从这里**向下**展开——像传统下拉菜单。
@@ -6735,6 +6752,18 @@ function registerIpcHandlers(ipcMain) {
     } catch (_err) {}
     return { ok: true };
   });
+  cobrowserProxy.registerIpcHandlers(ipcMain);
+  /** ⋮ 菜单里切代理情景（设置页那套 CRUD 走 cobrowserProxy 自己的通道）。 */
+  ipcMain.handle("cobrowserChrome:setProxyProfile", async (_e, payload) => {
+    try {
+      await cobrowserProxy.setCurrentProfile(payload && payload.profileId);
+    } catch (_err) {
+      return { ok: false };
+    }
+    sendChromePresent();
+    return { ok: true, state: cobrowserProxy.publicState() };
+  });
+
   // 设备栏（#/cobrowser-device 那个 view）→ 主进程。目标恒是**此刻上屏的那一页**（栏本来就贴着它）。
   ipcMain.handle("cobrowserDevice:set", async (_e, payload) => {
     const win = presentedWindow();

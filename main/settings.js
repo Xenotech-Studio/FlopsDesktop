@@ -32,6 +32,17 @@ function normalizeDeviceSkin(value) {
   return v === "none" || v === "squarescreen" || v === "iphone" ? v : DEVICE_SKIN_DEFAULT;
 }
 
+/** 内建浏览器的代理配置（情景模式表 + 当前情景）。结构由 main/cobrowserProxy.js 定义并二次规范化，
+ *  这里只做"是不是个对象、别写进脏值"这一层。 */
+function normalizeCobrowserProxy(value) {
+  const src = value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  return {
+    profiles: Array.isArray(src.profiles) ? src.profiles.slice(0, 60) : [],
+    currentProfileId: typeof src.currentProfileId === "string" && src.currentProfileId.trim() ? src.currentProfileId.trim() : "direct",
+  };
+}
+const COBROWSER_PROXY_DEFAULT = { profiles: [], currentProfileId: "direct" };
+
 function normalizeCobrowserZoom(value) {
   const n = Number(value);
   if (!Number.isFinite(n)) return COBROWSER_ZOOM_DEFAULT;
@@ -434,6 +445,7 @@ function readWindowCloseSetting() {
         cobrowserDevtoolsHeight: DEVTOOLS_HEIGHT_DEFAULT,
         cobrowserDevtoolsEnhanced: false,
         cobrowserDeviceSkin: DEVICE_SKIN_DEFAULT,
+        cobrowserProxy: COBROWSER_PROXY_DEFAULT,
         floatBallEnabled: false,
         floatBallSize: undefined,
         floatBallSizeByStyle: undefined,
@@ -455,6 +467,7 @@ function readWindowCloseSetting() {
       cobrowserDevtoolsHeight: normalizeDevtoolsSize(data.cobrowserDevtoolsHeight, DEVTOOLS_HEIGHT_DEFAULT),
       cobrowserDevtoolsEnhanced: normalizeDevtoolsEnhanced(data.cobrowserDevtoolsEnhanced),
       cobrowserDeviceSkin: normalizeDeviceSkin(data.cobrowserDeviceSkin),
+      cobrowserProxy: normalizeCobrowserProxy(data.cobrowserProxy),
       floatBallEnabled: data.floatBallEnabled === true,
       floatBallX: typeof data.floatBallX === "number" && Number.isFinite(data.floatBallX) ? data.floatBallX : undefined,
       floatBallY: typeof data.floatBallY === "number" && Number.isFinite(data.floatBallY) ? data.floatBallY : undefined,
@@ -479,6 +492,7 @@ function readWindowCloseSetting() {
       cobrowserDevtoolsHeight: DEVTOOLS_HEIGHT_DEFAULT,
       cobrowserDevtoolsEnhanced: false,
       cobrowserDeviceSkin: DEVICE_SKIN_DEFAULT,
+      cobrowserProxy: COBROWSER_PROXY_DEFAULT,
       floatBallEnabled: false,
       floatBallSize: undefined,
       floatBallSizeByStyle: undefined,
@@ -516,6 +530,7 @@ module.exports = {
   DEVTOOLS_HEIGHT_DEFAULT,
   normalizeDevtoolsDock,
   normalizeDeviceSkin,
+  normalizeCobrowserProxy,
   normalizeDevtoolsSize,
   normalizeDevtoolsEnhanced,
   markDevtoolsEnhancedApplied,

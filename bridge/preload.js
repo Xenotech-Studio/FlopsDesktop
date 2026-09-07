@@ -438,10 +438,26 @@ contextBridge.exposeInMainWorld("cobrowserChrome", {
     return () => ipcRenderer.removeListener("cobrowserChrome:zoom", listener);
   },
   setMode: (mode) => ipcRenderer.invoke("cobrowserChrome:setMode", { mode }),
+  /** ⋮ 菜单里切代理情景（情景表随 present 一起下发，见 browserView 的 sendChromePresent）。 */
+  setProxyProfile: (profileId) => ipcRenderer.invoke("cobrowserChrome:setProxyProfile", { profileId }),
   dismiss: () => ipcRenderer.invoke("cobrowserChrome:dismiss"),
 });
 
-// ── window.cobrowserDevice：设备模拟工具条的桥 ─────────────────────────────────
+// ── window.cobrowserProxy：内建浏览器的代理情景（设置页 CRUD + 查询）────────────
+// 代理是 session 级的，作用于整条 persist:flopsbrowser 分区（= 本机所有 cobrowser 页面）。
+// 情景模型与 PAC 编译都在主进程 main/cobrowserProxy.js，这里只是转发。
+contextBridge.exposeInMainWorld("cobrowserProxy", {
+  getState: () => ipcRenderer.invoke("cobrowserProxy:getState"),
+  setCurrent: (profileId) => ipcRenderer.invoke("cobrowserProxy:setCurrent", { profileId }),
+  saveProfiles: (profiles, currentProfileId) =>
+    ipcRenderer.invoke("cobrowserProxy:saveProfiles", { profiles, currentProfileId }),
+  /** 这条 URL 现在会走哪儿（auto/pac 情景下用来验规则）。 */
+  resolve: (url) => ipcRenderer.invoke("cobrowserProxy:resolve", { url }),
+  /** 当前生效的 PAC 源码（auto 情景的编译结果，设置页可预览）。 */
+  currentPac: () => ipcRenderer.invoke("cobrowserProxy:currentPac"),
+});
+
+// ── window.cobrowserDevice：设备模拟工具条的桥 ─────────────────────────────────// ── window.cobrowserDevice：设备模拟工具条的桥 ─────────────────────────────────
 // 只给加载在 #/cobrowser-device 路由里的那条原生 view 用（见 main/browserView.js 的 deviceBarView）。
 // 主进程 → 栏：present（当前设备、缩放、预设表 —— 真源在主进程，渲染层不另写一份）。
 // 栏 → 主进程：set（换预设 / 自定义宽高）、setZoom（"fit" 或倍率）、setSkin（外壳皮肤）、

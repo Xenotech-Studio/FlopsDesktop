@@ -62,10 +62,19 @@ const CSS = `
 .cbchrome-sep { height: 1px; margin: 4px 6px; background: rgba(0,0,0,.08); }
 .cbchrome-item { display: block; width: 100%; height: 28px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; color: #262626; font-size: 12px; text-align: left; cursor: pointer; }
 .cbchrome-item:hover { background: rgba(0,0,0,.06); }
+/* 代理情景：一行一个，当前那条打勾。表由主进程随 present 下发（真源在 main/cobrowserProxy.js）。 */
+.cbchrome-proxy { display: flex; align-items: center; gap: 8px; width: 100%; height: 30px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; color: #262626; font-size: 12px; text-align: left; cursor: pointer; }
+.cbchrome-proxy:hover { background: rgba(0,0,0,.06); }
+.cbchrome-proxy .dot { width: 8px; height: 8px; border-radius: 999px; background: #c4c4c4; flex: 0 0 auto; }
+.cbchrome-proxy.is-on { font-weight: 600; }
+.cbchrome-proxy.is-on .dot { background: #1a73e8; }
+.cbchrome-proxy .grow { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cbchrome-proxy .kind { color: #8a8a8a; font-size: 11px; }
 @media (prefers-color-scheme: dark) {
   .cbchrome-menu { background: #1e1e1e; color: #ededed; border-color: rgba(255,255,255,.12); }
   .cbchrome-ctrl { background: #2a2a2a; }
-  .cbchrome-btn, .cbchrome-val, .cbchrome-item { color: #ededed; }
+  .cbchrome-btn, .cbchrome-val, .cbchrome-item, .cbchrome-proxy { color: #ededed; }
+  .cbchrome-proxy:hover { background: rgba(255,255,255,.10); }
   .cbchrome-btn:hover:not(:disabled), .cbchrome-val:hover, .cbchrome-item:hover { background: rgba(255,255,255,.10); }
   .cbchrome-sep { background: rgba(255,255,255,.12); }
 }
@@ -161,6 +170,21 @@ export default function CobrowserChromeRoot() {
     } catch (_e) {}
   }, [bridge]);
 
+  // 代理情景（随 present 下发）。切换即刻生效于整条 persist:flopsbrowser 分区；已打开的页面
+  // 要刷新才会走新线路 —— 与 Chrome 换代理同理，所以切完顺手收起菜单，用户下一步自然是刷新。
+  const proxy = (present && present.proxy) || { profiles: [], currentProfileId: "direct" };
+  const pickProxy = useCallback(
+    (profileId) => {
+      try {
+        bridge?.setProxyProfile?.(profileId);
+      } catch (_e) {}
+      dismiss();
+    },
+    [bridge, dismiss],
+  );
+  const proxyKind = (p) =>
+    p.type === "direct" ? "直连" : p.type === "auto" ? "自动切换" : p.type === "pac" ? "PAC" : `${p.type} ${p.host || ""}:${p.port || ""}`;
+
   const zoomAtMin = zoom <= ZOOM_LADDER[0] + 1e-6;
   const zoomAtMax = zoom >= ZOOM_LADDER[ZOOM_LADDER.length - 1] - 1e-6;
   const pct = useMemo(() => `${Math.round(zoom * 100)}%`, [zoom]);
@@ -215,6 +239,27 @@ export default function CobrowserChromeRoot() {
             </button>
           </span>
         </div>
+        {proxy.profiles.length > 1 ? (
+          <>
+            <div className="cbchrome-sep" />
+            <div className="cbchrome-row">
+              <span className="cbchrome-lbl">代理</span>
+            </div>
+            {proxy.profiles.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                className={`cbchrome-proxy${p.id === proxy.currentProfileId ? " is-on" : ""}`}
+                onClick={() => pickProxy(p.id)}
+                title={proxyKind(p)}
+              >
+                <span className="dot" />
+                <span className="grow">{p.name}</span>
+                <span className="kind">{p.type === "direct" ? "" : proxyKind(p)}</span>
+              </button>
+            ))}
+          </>
+        ) : null}
         <div className="cbchrome-sep" />
         <button type="button" className="cbchrome-item" onClick={openSettings}>
           设置…
