@@ -40,8 +40,12 @@ function nearestZoomIndex(z) {
 
 const CSS = `
 :root, html, body, #root { background: transparent !important; margin: 0; padding: 0; height: 100%; }
+/* 这条 view 比菜单本体大一圈（主进程 CHROME_SHADOW_PAD），多出来的那圈是给 box-shadow 的
+   —— WebContentsView 把内容裁在自己的 bounds 里，view 只包住盒子的话阴影就被裁没了。
+   菜单本体按同样的量内缩，屏幕上的位置与从前一致。 */
+.cbchrome-pad { position: fixed; inset: 0; }
 .cbchrome-menu {
-  position: fixed; top: 0; right: 8px; padding: 6px;
+  position: fixed; top: var(--cbchrome-pad, 28px); right: var(--cbchrome-pad, 28px); padding: 6px;
   border-radius: 12px; background: #fff; color: #262626;
   border: 1px solid rgba(0,0,0,.08); box-shadow: 0 8px 28px rgba(0,0,0,.18);
   font: 13px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -84,6 +88,13 @@ export default function CobrowserChromeRoot() {
       setPresent(data || null);
       const z = Number(data && data.zoom);
       if (Number.isFinite(z) && z > 0) setZoom(z);
+      // 阴影圈的宽度由主进程说了算（它同时决定 view 的 bounds），这里只负责按它内缩。
+      const pad = Number(data && data.shadowPad);
+      if (Number.isFinite(pad) && pad >= 0) {
+        try {
+          document.documentElement.style.setProperty("--cbchrome-pad", `${pad}px`);
+        } catch (_e) {}
+      }
     });
     const offZoom = bridge.onZoom?.((data) => {
       const z = Number(data && data.zoom);
@@ -173,6 +184,10 @@ export default function CobrowserChromeRoot() {
   return (
     <>
       {styleTag}
+      {/* 阴影那一圈也在这条 view 里，落在它上面的点击**到不了网页**（原生 view 整块吃鼠标，
+          CSS 的 pointer-events 只管页面内部的分发）。从前这块本属于网页，点它=点菜单外面，
+          由网页获焦顺带收起菜单；现在得我们自己收 —— 语义等价。 */}
+      <div className="cbchrome-pad" onMouseDown={dismiss} />
       <div className="cbchrome-menu">
         <div className="cbchrome-row">
           <span className="cbchrome-lbl">显示比例</span>

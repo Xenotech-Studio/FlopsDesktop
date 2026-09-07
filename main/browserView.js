@@ -2218,6 +2218,11 @@ const CHROME_ROUTE_HASH = "cobrowser-chrome";
 const CHROME_MENU_W = 240;
 const CHROME_MENU_H = 88; // 缩放一行 + 分隔线 + 设置…（透明 view 覆盖多大吃多大点击，别给多了）
 const CHROME_MENU_MARGIN = 8; // 菜单距视口右缘
+/** 菜单四周多放出来的一圈，专门给 box-shadow 用。
+ *  **WebContentsView 会把内容裁在自己的 bounds 里**，view 恰好只包住菜单本体时，那圈阴影
+ *  画在盒子外面、正好落在裁剪线外 —— 用户看到的"阴影被截断"就是它（右、下两侧尤其明显，
+ *  因为菜单贴着视口右缘，左侧阴影还剩一点在 view 内）。放出这一圈，阴影才有地方画。 */
+const CHROME_SHADOW_PAD = 28;
 // ── 手机外壳：设备模拟时垫在网页 view **底下**的那圈边框 ─────────────────────
 //
 // 为什么垫在底下、而不是像中缝那样盖在上面：盖上去的话中间那块虽然能画成透明，但**鼠标事件照样
@@ -2708,6 +2713,7 @@ function sendChromePresent() {
     mode: chromeView.mode,
     zoom: cobrowserZoom,
     groupKey: chromeView.gkey || "",
+    shadowPad: CHROME_SHADOW_PAD, // 页面按它内缩菜单本体（见 chromeBoundsFor）
   };
   if (!chromeView.view) return;
   if (chromeView.ready) {
@@ -2752,7 +2758,10 @@ function chromeBoundsFor(rect, mode) {
   // 此前上移探出视口顶会盖住 ⋮ 按钮本身（用户实测反馈），改为不探出、右对齐视口右沿。
   // 上移探出视口顶 12px：贴紧 ⋮ 按钮下沿（按钮在视口上方的地址栏行内，主体不会被盖住）。
   const y = rect.y - 12;
-  return { x, y, width: w, height: h };
+  // view 四周各放出 CHROME_SHADOW_PAD 给阴影；菜单本体在页面里按同样的量内缩，位置不变。
+  // 探出视口也没关系：这条 view 是主窗口的子 view，只被**窗口**裁，不被视口裁。
+  const pad = CHROME_SHADOW_PAD;
+  return { x: x - pad, y: y - pad, width: w + pad * 2, height: h + pad * 2 };
 }
 
 /** 把 chrome view 贴到当前上屏视口矩形上；无上屏视口 → 隐藏。由 applyBounds 统一调度。 */
