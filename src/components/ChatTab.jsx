@@ -371,9 +371,9 @@ export default function ChatTab({
   useEffect(() => {
     const onKey = (e) => {
       const held = e.metaKey || e.ctrlKey;
-      // 每次 keydown 都同步一次修饰键状态：按住 Cmd 再按别的键时 held 仍为 true，角标不该闪掉。
-      // 值没变时 React 自行 bail out，不会因为普通打字反复重渲染。
-      setCmdBadgeVisible(held);
+      // ⌘⇧←→ 是工作区导航（跨 coxx 模式切 tab），按住 Shift 时不出对话序号角标：
+      // 一是没有跳转语义（Shift+数字不是任何功能的快捷键），二是它正被工作区导航高频连按，角标闪个不停。
+      setCmdBadgeVisible(held && !e.shiftKey);
       if (!held) return;
       const n = parseInt(e.key, 10);
       if (isNaN(n) || n < 1 || n > 9) return;
@@ -384,7 +384,7 @@ export default function ChatTab({
     };
     // 松开 Cmd 的那个 keyup 自身 metaKey 已为 false（修饰键 keyup 反映的是键后状态），
     // 故这里同样只读 e.metaKey/e.ctrlKey，无需按 e.key 分辨是哪颗键。
-    const onKeyUp = (e) => setCmdBadgeVisible(e.metaKey || e.ctrlKey);
+    const onKeyUp = (e) => setCmdBadgeVisible((e.metaKey || e.ctrlKey) && !e.shiftKey);
     // Cmd+Tab 切走 / 焦点进 WebContentsView / 原生菜单弹出时 keyup 收不到（本仓 Esc 按住态踩过），
     // blur 兜底清角标，否则回来后角标永久挂着。
     const onBlur = () => setCmdBadgeVisible(false);
