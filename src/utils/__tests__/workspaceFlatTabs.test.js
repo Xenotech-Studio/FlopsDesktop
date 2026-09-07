@@ -81,6 +81,32 @@ test("占位格可被走进、也可被走出（否则那个模式就成了黑�
   assert.equal(outOfCocoder.tab.key, "cobrowser:w1");
 });
 
+// ── 回归：当前 mode 不在 activeModes 里（「从 cobrowser 切不回来」）─────────────
+
+test("当前 mode 不在 activeModes 里时，它仍然占一格", () => {
+  // 真实成因：cobrowserVisible 只看 chatLayoutMode，不看 cobrowserOpen；而 activeLeftPaneModes
+  // 要求 cobrowserOpen。两者错开时当前 mode 会整个不在列表里，锚点解析不出 → 快捷键静默失灵。
+  const s = fullState({ activeModes: ["coplanner", "cowriter"], mode: "cobrowser" });
+  assert.deepEqual(keys(s), ["coplanner:p1", "coplanner:p2", "cowriter:d1", "cobrowser:w1"]);
+  assert.equal(activeFlatTabKey(s), "cobrowser:w1");
+});
+
+test("从不在 activeModes 里的当前 mode 能走回上一个模式", () => {
+  const s = fullState({ activeModes: ["coplanner", "cowriter"], mode: "cobrowser" });
+  assert.equal(planFlatTabStep(s, -1).tab.key, "cowriter:d1");
+});
+
+test("当前 mode 不在 activeModes 且零打开项 → 占位格，仍走得出去", () => {
+  const s = fullState({ activeModes: ["cowriter"], mode: "cobrowser", cobrowser: { ids: [], activeId: null } });
+  assert.deepEqual(keys(s), ["cowriter:d1", "cobrowser:"]);
+  assert.equal(planFlatTabStep(s, -1).tab.key, "cowriter:d1");
+});
+
+test("default 不是 coxx 模式，不会被塞进列表", () => {
+  const s = fullState({ activeModes: [], mode: "default" });
+  assert.deepEqual(keys(s), []);
+});
+
 test("全空 activeModes → 空列表，按键不归我们管", () => {
   const s = fullState({ activeModes: [], mode: "default" });
   assert.deepEqual(keys(s), []);

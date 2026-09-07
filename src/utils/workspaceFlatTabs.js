@@ -73,6 +73,18 @@ function normIds(raw) {
  */
 export function workspaceFlatTabs(state) {
   const active = new Set(Array.isArray(state?.activeModes) ? state.activeModes.map((m) => String(m || "")) : []);
+  // **当前可见的 mode 一定是成员**，哪怕它不在 activeModes 里。
+  //
+  // 「可见」与「在 activeModes 里」并不等价，这是两套判据：coplanner / cobrowser 只要 mode
+  // 命中就可见（cobrowserVisible 压根不看 cobrowserOpen），但它们要进 activeLeftPaneModes
+  // 还得有打开项。两者一旦错开，当前 mode 就整个不在列表里 → activeFlatTabKey 解析不出锚点
+  // → planFlatTabStep 判 handled:false → **快捷键完全失灵**，表现就是「从 cobrowser 按
+  // ⌘⇧←→ 切不回来」，而且是静默的（连吞键都不吞）。
+  //
+  // 补在这里而不是去改 activeLeftPaneModes：那个是给模式切换器胶囊用的「有打开项才显示」，
+  // 语义正确，不该为导航让步。导航要的是另一件事——你现在站着的那一格必须在地图上。
+  const curMode = String(state?.mode || "").trim();
+  if (curMode && WORKSPACE_FLAT_MODES.includes(curMode)) active.add(curMode);
   const out = [];
   for (const mode of WORKSPACE_FLAT_MODES) {
     if (!active.has(mode)) continue;
