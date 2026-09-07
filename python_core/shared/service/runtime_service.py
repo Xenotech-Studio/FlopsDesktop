@@ -54,6 +54,7 @@ from ...executor.remote import ExecutorRemote
 from ...executor.shell_runner import run_via_user_shell, wsl_executable
 from ...executor.bg_task_registry import get_registry as get_bg_task_registry, default_task_log_dir
 from ...executor.terminal import get_terminal_manager
+from ...executor.disk_scan import DiskScanRegistry
 from ..subprocess_stream import windows_subprocess_kwargs
 from ..skill_invoke_prepare import (
     build_flops_skill_invoke_visibility_preamble,
@@ -1084,6 +1085,9 @@ class RuntimeService:
         # 缺锁时它们都在缓存写好前各自发一次 get_conversation GET（trace 里 0.03s/0.41s 两连发）。
         self._conv_crypto_locks_guard = threading.Lock()
         self._conv_crypto_locks: Dict[str, threading.Lock] = {}
+        # 磁盘透镜（Disk Lens）扫描生命周期：scan_id -> 扫描状态，本执行端进程内存维护，
+        # 重启即丢——与 bg_task_registry 同一套"看不见即不在"的取舍，见 disk_scan.py 顶部注释。
+        self._disk_scans = DiskScanRegistry()
 
     def cancel_executor_tool_task(self, task_id: str) -> None:
         """由执行端 WebSocket 收到 cancel_tool 时调用：终止该 task 对应子进程 / 搜索线程。"""
@@ -1158,6 +1162,10 @@ class RuntimeService:
             "executor.files.preview_url",
             "executor.project.run_summary",
             "executor.skills.install",
+            # 磁盘透镜（local_disk_scan_start/_snapshot/_stop）单列一位，不复用 executor.files.list：
+            # 老执行端有列目录/读文件却没有扫描线程注册表，复用旧位会让 UI 以为能开磁盘透镜，
+            # 点开就撞 "Unknown local tool"。
+            "executor.files.disk_scan",
         ]
         # terminal.py 在所有平台上都有（含 read_scrollback/list_sessions），总是可用的。
         caps.append("executor.terminal")
@@ -6698,6 +6706,26 @@ class RuntimeService:
             return self.read_workspace_text(arguments)
         if tool_name == "local_stat_file":
             return self.stat_workspace_file(arguments)
+        if tool_name == "local_disk_scan_start":
+            _ = stream_sender, meta_sender, task
+            a = arguments if isinstance(arguments, dict) else {}
+            resolved = self._resolve_workspace_path(str(a.get("path") or ""))
+            options = a.get("options") if isinstance(a.get("options"), dict) else {}
+            return self._disk_scans.start(str(resolved), options)
+        if tool_name == "local_disk_scan_snapshot":
+            _ = stream_sender, meta_sender, task
+            a = arguments if isinstance(arguments, dict) else {}
+            return self._disk_scans.snapshot(
+                str(a.get("scan_id") or ""),
+                focus_path=a.get("focus_path"),
+                top_n=a.get("top_n"),
+                max_depth=a.get("max_depth"),
+                view_path=a.get("view_path"),
+            )
+        if tool_name == "local_disk_scan_stop":
+            _ = stream_sender, meta_sender, task
+            a = arguments if isinstance(arguments, dict) else {}
+            return self._disk_scans.stop(str(a.get("scan_id") or ""))
         if tool_name == "local_write_file":
             return self.write_workspace_text(arguments)
         if tool_name == "local_edit_file":
