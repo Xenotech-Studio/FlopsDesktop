@@ -79,6 +79,7 @@ import {
 } from "../cocoder-ui-core/lib/cocoderTerminal.js";
 import { useCocoderDeviceList } from "../cocoder-ui-core/lib/useCocoderDeviceList.js";
 import { isGitTabKey, gitTabKeyFor, parseGitTabKey } from "../cocoder-ui-core/lib/cocoderGitTab.js";
+import { isLensTabKey, lensTabKeyFor, parseLensTabKey } from "../cocoder-ui-core/lib/cocoderLensTab.js";
 import SidebarModeSwitcher from "./SidebarModeSwitcher.jsx";
 import CowriterFlowDocTreeSidebar from "./CowriterFlowDocTreeSidebar.jsx";
 import CoplannerProjectTreeSidebar from "./CoplannerProjectTreeSidebar.jsx";
@@ -186,12 +187,13 @@ const FLOWDOC_WEB_ORIGIN = "https://doc.xenotech.studio";
  *
  * 纯函数、模块级：拖拽起手的回调声明在组件靠前位置，引用不到渲染尾部才算出的常量。
  */
-function isFlowbaseWidthKind({ chatLayoutMode, cowriterDocKind, cowriterDocWide, cocoderActiveGitTab }) {
+function isFlowbaseWidthKind({ chatLayoutMode, cowriterDocKind, cowriterDocWide, cocoderActiveGitTab, cocoderActiveLensTab }) {
   if (chatLayoutMode === "coplanner" || chatLayoutMode === "cobrowser") return true;
   if (chatLayoutMode === "cowriter") {
     return cowriterDocKind === "flowbase" || (!!cowriterDocWide && cowriterDocKind === "paper");
   }
-  if (chatLayoutMode === "cocoder") return !!cocoderActiveGitTab;
+  // cocoder：git 窗口 / 磁盘透镜(treemap) 需横向空间走宽版；普通文件走窄版（与 Web 对齐）。
+  if (chatLayoutMode === "cocoder") return !!cocoderActiveGitTab || !!cocoderActiveLensTab;
   return false;
 }
 
@@ -2013,12 +2015,21 @@ function ChatConversationPanel({
   /** 当前激活文件 { deviceId, path } | null：由 activeFileKey 派生（key 与 root id 同构，parseRootId 可拆）。
    *  active tab 是 git 窗口时返回 null——文件查看器让位给 git 视图（叠层覆盖 body）。 */
   const cocoderActiveFile = useMemo(
-    () => (cocoderActiveFileKey && !isGitTabKey(cocoderActiveFileKey) ? parseRootId(cocoderActiveFileKey) : null),
+    () =>
+      cocoderActiveFileKey && !isGitTabKey(cocoderActiveFileKey) && !isLensTabKey(cocoderActiveFileKey)
+        ? parseRootId(cocoderActiveFileKey)
+        : null,
     [cocoderActiveFileKey],
   );
   /** 当前激活的 git tab { deviceId, path } | null：active tab 是 git key 时派生，驱动 CocoderPane 里的 git 视图。 */
   const cocoderActiveGitTab = useMemo(
     () => (cocoderActiveFileKey && isGitTabKey(cocoderActiveFileKey) ? parseGitTabKey(cocoderActiveFileKey) : null),
+    [cocoderActiveFileKey],
+  );
+  /** 当前激活的磁盘透镜 tab { deviceId, path } | null：同 cocoderActiveGitTab 套路，驱动 CocoderPane 的
+   *  磁盘透镜(treemap)视图 + pane 宽度桶判定（走同一个 isFlowbaseWidthKind）。 */
+  const cocoderActiveLensTab = useMemo(
+    () => (cocoderActiveFileKey && isLensTabKey(cocoderActiveFileKey) ? parseLensTabKey(cocoderActiveFileKey) : null),
     [cocoderActiveFileKey],
   );
   /** 已打开 tab 数据（供 CocoderPane 渲染）：文件 → { key, kind:"file", deviceId, path, name(basename) }；
@@ -2031,6 +2042,10 @@ function ChatConversationPanel({
           if (isGitTabKey(k)) {
             const g = parseGitTabKey(k) || { deviceId: "", path: "" };
             return { key: k, kind: "git", deviceId: g.deviceId, path: g.path, name: pathBasename(g.path) || g.path || "Git" };
+          }
+          if (isLensTabKey(k)) {
+            const l = parseLensTabKey(k) || { deviceId: "", path: "" };
+            return { key: k, kind: "lens", deviceId: l.deviceId, path: l.path, name: pathBasename(l.path) || l.path || "磁盘透镜" };
           }
           const { deviceId, path } = parseRootId(k);
           return { key: k, kind: "file", deviceId, path, name: pathBasename(path) || path };
@@ -2654,7 +2669,7 @@ function ChatConversationPanel({
       e.preventDefault();
       e.stopPropagation();
       // 选桶判据与渲染侧共用同一个纯函数，不再各写一遍（见 isFlowbaseWidthKind）。
-      const fb = isFlowbaseWidthKind({ chatLayoutMode, cowriterDocKind, cowriterDocWide, cocoderActiveGitTab });
+      const fb = isFlowbaseWidthKind({ chatLayoutMode, cowriterDocKind, cowriterDocWide, cocoderActiveGitTab, cocoderActiveLensTab });
       cowriterResizeTargetIsFlowbaseRef.current = fb;
       cowriterPaneResizeStartX.current = e.clientX;
       cowriterPaneResizeStartWidth.current = fb
@@ -2662,7 +2677,7 @@ function ChatConversationPanel({
         : cowriterPaneWidthRef.current;
       setCowriterPaneResizing(true);
     },
-    [chatLayoutMode, cowriterDocKind, cowriterDocWide, cocoderActiveGitTab],
+    [chatLayoutMode, cowriterDocKind, cowriterDocWide, cocoderActiveGitTab, cocoderActiveLensTab],
   );
 
   const applyCowriterLayoutFromServerPayload = useCallback((payload, opts = {}) => {
@@ -3610,7 +3625,11 @@ function ChatConversationPanel({
       // 该根下已打开的文件（含 git 窗口 tab）一并关闭（根移除后无从访问）。
       const { deviceId: rmDev, path: rmPath } = parseRootId(id);
       const underRemoved = (fileKey) => {
-        const parsed = isGitTabKey(fileKey) ? parseGitTabKey(fileKey) : parseRootId(fileKey);
+        const parsed = isGitTabKey(fileKey)
+          ? parseGitTabKey(fileKey)
+          : isLensTabKey(fileKey)
+            ? parseLensTabKey(fileKey)
+            : parseRootId(fileKey);
         if (!parsed) return false;
         return parsed.deviceId === rmDev && String(parsed.path).startsWith(rmPath);
       };
@@ -3770,8 +3789,14 @@ function ChatConversationPanel({
     }
     if (!dev) {
       const activeKey = String(cocoderActiveFileKeyRef.current || "").trim();
-      // active tab 可能是 git 窗口：git key 也编码了真实 deviceId，走 parseGitTabKey 取回（勿用 parseRootId 会拿到 "git"）。
-      if (activeKey) dev = (isGitTabKey(activeKey) ? parseGitTabKey(activeKey)?.deviceId : parseRootId(activeKey).deviceId) || "";
+      // active tab 可能是 git 窗口 / 磁盘透镜：其 key 也编码了真实 deviceId，走对应 parse 取回（勿用 parseRootId 会拿到 "git"/"lens"）。
+      if (activeKey)
+        dev =
+          (isGitTabKey(activeKey)
+            ? parseGitTabKey(activeKey)?.deviceId
+            : isLensTabKey(activeKey)
+              ? parseLensTabKey(activeKey)?.deviceId
+              : parseRootId(activeKey).deviceId) || "";
     }
     if (!dev) {
       const firstRoot = (cocoderOpenProjectIdsRef.current || []).find(
@@ -3831,6 +3856,28 @@ function ChatConversationPanel({
   const closeCocoderGitGraph = useCallback(() => {
     const k = String(cocoderActiveFileKeyRef.current || "").trim();
     if (k && isGitTabKey(k)) closeCocoderFile(k);
+  }, [closeCocoderFile]);
+
+  /** 文件树目录菜单「磁盘透镜」→ 以一条普通 tab 打开 treemap 面板（key=lens:{deviceId}:{absPath}）。
+   *  照 openCocoderGitGraph 同一套：已开则复用切换、否则追加激活，落库 open_files。 */
+  const openCocoderDiskLens = useCallback(
+    (deviceId, path) => {
+      const dev = String(deviceId || "").trim();
+      const p = String(path || "").trim();
+      if (!dev || !p) return;
+      const key = lensTabKeyFor(dev, p);
+      const prev = cocoderOpenFileKeysRef.current;
+      const list = prev.includes(key) ? prev : [...prev, key];
+      setCocoderOpenFileKeys(list);
+      setCocoderActiveFileKey(key);
+      persistCocoderLayout(cocoderOpenProjectIdsRef.current, cocoderActiveProjectIdRef.current, list, key);
+    },
+    [persistCocoderLayout],
+  );
+  /** 磁盘透镜视图头部的关闭按钮：只为当前激活 tab 渲染，故关的就是当前激活的 lens tab。 */
+  const closeCocoderDiskLens = useCallback(() => {
+    const k = String(cocoderActiveFileKeyRef.current || "").trim();
+    if (k && isLensTabKey(k)) closeCocoderFile(k);
   }, [closeCocoderFile]);
 
   /** 点终端面板 tab 切换激活终端：同步写 ref 并落库 active_term（重开会话恢复到同一个终端）。 */
@@ -7044,6 +7091,7 @@ function ChatConversationPanel({
     cowriterDocKind,
     cowriterDocWide,
     cocoderActiveGitTab,
+    cocoderActiveLensTab,
   })
     ? "flowbase"
     : cocoderVisible
@@ -7829,6 +7877,7 @@ function ChatConversationPanel({
               onToggleSafeMode={toggleCocoderSafeMode}
               onOpenTerminal={openCocoderTerminal}
               onOpenGitGraph={openCocoderGitGraph}
+              onOpenDiskLens={openCocoderDiskLens}
               headerSlot={
                 <SidebarModeSwitcher
                   mode={chatLayoutMode}
@@ -8047,6 +8096,9 @@ function ChatConversationPanel({
             onOpenGitGraph={openCocoderGitGraph}
             gitView={isActive ? cocoderActiveGitTab : null}
             onCloseGitView={closeCocoderGitGraph}
+            onOpenDiskLens={openCocoderDiskLens}
+            lensView={isActive ? cocoderActiveLensTab : null}
+            onCloseDiskLens={closeCocoderDiskLens}
             terminals={cocoderTerminals}
             activeTermKey={cocoderActiveTermKey}
             onSelectTerminal={selectCocoderTerminal}
