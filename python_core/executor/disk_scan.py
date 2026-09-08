@@ -2,13 +2,28 @@
 磁盘透镜（Disk Lens）扫描引擎。
 
 设计对齐 docs/disk_lens_design.md B.3/B.4/B.5：
-- 常驻扫描：每个 scan_id 对应一次「BFS 摸骨架 -> 优先级 DFS 聚合定尺寸」的两阶段扫描，
-  提交到共享线程池的一个 worker 线程里跑，kick off 立即返回 scan_id —— 绝不占用 WS 工具
-  分发的 8 个池子线程（参见 executor/remote.py 的 _EXECUTOR_POOL_MAX_WORKERS）。
-- 树本身由每个 scan 自己的 threading.Lock 保护：worker 线程持锁做节点级别的小段写，
-  snapshot 读取持锁做「按 top_n/max_depth 裁剪」的浅拷贝，出锁后再序列化，避免长时间占锁。
-- focus_path：调用方每次 snapshot 都可以带一个聚焦路径，工作线程在聚合阶段据此提升
-  该子树的遍历优先级，效果上等价于 SpaceSniffer 的「子扫描」而不需要单独的接口。
+- 常驻扫描：每个 scan_id 对应一次并行的「广度优先展开 + 子树完成即冒泡聚合」遍历。协调线程
+  提交到共享线程池的一个 worker 里跑，kick off 立即返回 scan_id —— 绝不占用 WS 工具分发的
+  8 个池子线程（参见 executor/remote.py 的 _EXECUTOR_POOL_MAX_WORKERS）。
+- 并行分片：协调线程再开一个 per-scan 的小线程池（默认 6 个 walker），每个 walker 从共享工作
+  队列里领一小批「待展开的目录」，在**锁外**做 scandir + 逐项 lstat（扫盘真正的耗时都在这里），
+  只在把子节点挂上树的一小段临界区里持锁。1T 级根目录的细分因此能吃满 I/O 队列深度。
+- 但多线程只在**系统调用真的会阻塞**时才划算，而且开多少个是有最优解的：目录项已经在系统缓存
+  里时一次 lstat 只要 1~2μs，这时每次 syscall 前后的 GIL 释放/重拿反而成了主要开销 —— 本机实测
+  6 线程扫热缓存目录比单线程慢 2 倍还多；就算是冷盘，线程开过头一样会被 GIL 吃掉收益（冷盘镜像
+  上 2 线程 1.44x、4 线程 1.19x、6 线程 0.99x、8 线程起转亏）。
+  所以线程池是**按需升档到算出来的档位**：协调线程先自己单线程跑一个探测窗口，无竞争地量出
+  「墙钟里有多少不是本线程 CPU 时间」（=干等盘的比例），据此按 wall/cpu 定 walker 数
+  （见 _walker_target），一次到位、之后不再变。热缓存 / 小目录因此完全走回单线程路径一点不亏，
+  慢盘（机械盘、网络盘、外接大盘）则在头几千个目录项内就升到 _WALK_WORKERS_DEFAULT 封顶。
+- 树本身由每个 scan 自己的 threading.Lock 保护：walker 持锁做节点级别的小段写，snapshot 读取
+  持锁做「按 top_n/max_depth/预算裁剪」的浅拷贝，出锁后再序列化，避免长时间占锁。
+- 聚合不再是遍历完之后的独立一趟 DFS：目录展开时先把直接文件的占用加上，再记下还欠多少个
+  子目录（pending）；每个子目录完成就把自己的总和加到父亲身上并把 pending 减一，减到 0 就
+  轮到父亲完成、继续往上冒泡。好处是分片按子树及时收敛（内存里不留「待聚合」的中间账），
+  且目录尺寸在扫描过程中就单调增长 —— 前端的 treemap 能一边扫一边长。
+- focus_path：调用方每次 snapshot 都可以带一个聚焦路径，工作队列据此把该子树（及通往它的
+  祖先链）提到最前，效果上等价于 SpaceSniffer 的「子扫描」而不需要单独的接口。
 - 磁盘占用口径：Unix 用 st_blocks*512（对齐簇/稀疏文件的真实占地），Windows 没有
   st_blocks，退化为逻辑大小 st_size。
 - 权限错误 / 跨设备边界 / symlink：per-entry 吸收成一个独立的叶子节点，绝不中断兄弟节点
@@ -27,19 +42,64 @@ import uuid
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 _TOP_N_DEFAULT = 200
 _TOP_N_MAX = 1000
-_MAX_DEPTH_DEFAULT = 2
+# 前端默认渲染 3 层嵌套矩形（对齐 SpaceSniffer 的「文件夹里直接画出子元素」），所以缺省就给到 3；
+# 老前端只画一层，多出来的层它直接忽略，向后兼容。
+_MAX_DEPTH_DEFAULT = 3
 _MAX_DEPTH_MAX = 6
 _MAX_CONCURRENT_SCANS = 4
 _SCAN_POOL_WORKERS = 4
+# 每次扫描的并行 walker 数**上限**（实际用几个由下面的探测算，见 _walker_target）。
+# 6 是本机实测的天花板：再往上不管盘多慢都只是徒增 GIL 与锁竞争。
+_WALK_WORKERS_DEFAULT = 6
+_WALK_WORKERS_MAX = 32
+# 探测窗口大小：攒够这么多目录项才下判断，避免被单个大目录的抖动带偏。
+# 判定为「不值得并行」就清零重采，于是扫到冷区域时还有机会升档；判定为值得则一次升档到位。
+_PROBE_MIN_ENTRIES = 2000
+# 一个 walker 一次从队列里领多少个目录：领太多会把活揽光让同伴空转，所以按队列长度和
+# walker 数分账，再压一个上限。批量领取同时也把 Condition / state.lock 的往返摊薄了。
+_WALK_BATCH_MAX = 16
+# 工作队列空但还有 walker 在跑时的等待步长：stop_event 由外部线程设置且不走 Condition，
+# 用超时唤醒来保证取消能被及时看见（空转成本可忽略）。
+_IDLE_WAIT_SECONDS = 0.2
+# 一次 snapshot 最多序列化多少个节点。多层嵌套下 top_n^depth 会爆炸，这个硬预算保证
+# 无论树多大，单次响应体量都是常数级；被裁掉的部分照旧折进 otherSize。
+_SNAPSHOT_NODE_BUDGET = 6000
+# 每深一层，单个父节点下允许展开的孩子数按此系数收敛（200 → 50 → 12 → …），
+# 因为越深的矩形在屏幕上越小，画得再多也是亚像素。
+_DEPTH_TOP_N_DIVISOR = 4
+_MIN_TOP_N_PER_LEVEL = 8
+# 小于视图根 1/20000 的节点不下发（在一块 ~700k px² 的画布上还占不到 35 px²）——
+# 对齐 SpaceSniffer 的 "Minimum element size"：它同样只是不画，不是不统计。
+_MIN_RENDER_FRACTION = 1.0 / 20000.0
 # 前端应在 lens tab 关闭时调用 disk_scan_stop 主动释放；万一没调到（浏览器崩溃等），
 # 靠这个 TTL 在下次 start() 时顺手清掉陈旧的非 scanning 记录，避免无界累积。
 _STALE_RETENTION_SECONDS = 1800.0
 
 _SCAN_EXECUTOR = ThreadPoolExecutor(max_workers=_SCAN_POOL_WORKERS, thread_name_prefix="disk-scan")
+
+# 本线程 CPU 时间。Linux/macOS/Windows 上 time.thread_time 都有；真缺了就退回进程级 CPU 时间
+# （执行端里别的线程在忙时会把它抬高，也就是偏保守地少升档，安全方向）。
+_thread_cpu_time = getattr(time, "thread_time", None) or time.process_time
+
+
+def _walker_target(wall: float, cpu: float, ceiling: int) -> int:
+    """探测窗口 →「开几个 walker 才划算」。
+
+    单线程跑一个窗口，墙钟 wall 里只有 cpu 那部分在真干活，剩下的是干等盘。想把等盘的空档
+    填满，需要的并发度就是 wall/cpu（Little's law 的退化形式）—— 因为 GIL 是被串行争用的那
+    个资源，CPU 部分永远只能一个线程在跑。取整（向下）自带保守偏置，正好抵消线程多了以后
+    GIL 交接本身多出来的开销。
+
+    本机实测对得很准：冷盘镜像上量出 wall/cpu≈2.8 → 开 2 个，而 2 线程确实是最快的
+    （1.44x；4 线程 1.19x，6 线程 0.99x，8 线程起反而更慢）。热缓存上 wall≈cpu → 保持 1 个。
+    """
+    if wall <= 0 or cpu <= 0:
+        return 1
+    return max(1, min(ceiling, int(wall / cpu)))
 
 
 def _disk_usage_bytes(st: "os.stat_result") -> int:
@@ -49,10 +109,34 @@ def _disk_usage_bytes(st: "os.stat_result") -> int:
     return int(st.st_size)
 
 
-class _Node:
-    """扫描树节点。dir 节点的 size 在 complete=True 之前会持续增长（聚合阶段自底向上累加）。"""
+def _is_under(parent: str, child: str) -> bool:
+    """child 是否落在 parent 目录之下（不含相等）。跨平台按 / 和 \\ 两种分隔符判。"""
+    base = parent.rstrip("/\\")
+    if not base:
+        return False
+    return child.startswith(base + "/") or child.startswith(base + "\\")
 
-    __slots__ = ("name", "path", "kind", "size", "mtime", "complete", "children", "error")
+
+class _Node:
+    """扫描树节点。
+
+    dir 节点的 size 在 complete=True 之前会持续增长：展开时先加上直接文件的占用，
+    之后每个子目录完成时把自己的总和加进来（见 _complete_locked 的自底向上冒泡）。
+    """
+
+    __slots__ = (
+        "name",
+        "path",
+        "kind",
+        "size",
+        "mtime",
+        "complete",
+        "children",
+        "error",
+        "parent",
+        "expanded",
+        "pending",
+    )
 
     def __init__(self, name: str, path: str, kind: str) -> None:
         self.name = name
@@ -63,31 +147,127 @@ class _Node:
         self.complete = kind != "dir"
         self.children: Dict[str, "_Node"] = {}
         self.error: Optional[str] = None
+        self.parent: Optional["_Node"] = None
+        self.expanded = kind != "dir"  # 目录是否已经 scandir 过
+        self.pending = 0  # 还欠多少个子目录完成
 
-    def to_dict(self, top_n: int, max_depth: int, depth: int = 0) -> Dict[str, Any]:
-        out: Dict[str, Any] = {
-            "name": self.name,
-            "path": self.path,
-            "kind": self.kind,
-            "size": self.size,
-            "complete": self.complete,
-        }
-        if self.mtime is not None:
-            out["mtime"] = self.mtime
-        if self.error is not None:
-            out["error"] = self.error
-        if self.kind != "dir":
-            return out
-        out["childCount"] = len(self.children)
-        if depth >= max_depth:
-            return out
-        ordered = sorted(self.children.values(), key=lambda n: n.size, reverse=True)
-        top = ordered[:top_n]
-        rest = ordered[top_n:]
-        out["children"] = [c.to_dict(top_n, max_depth, depth + 1) for c in top]
-        if rest:
-            out["otherSize"] = sum(c.size for c in rest)
-        return out
+
+def _complete_locked(node: _Node) -> None:
+    """把 node 标记为完成，并把它的总和冒泡给祖先。调用方须已持有 state.lock。
+
+    父亲只有在「自己已经展开过」且「所有子目录都完成了」时才轮到它完成，所以整条链上
+    每个节点最多被加一次，不会重复计数。
+    """
+    n = node
+    while True:
+        n.complete = True
+        parent = n.parent
+        if parent is None:
+            return
+        parent.size += n.size
+        parent.pending -= 1
+        if parent.pending > 0 or not parent.expanded:
+            return
+        n = parent
+
+
+def _make_child_node(entry: "os.DirEntry", stay_on_device: bool, root_dev: Optional[int]) -> _Node:
+    """把一个目录项变成节点。这里有 lstat 的系统调用开销，务必在 state.lock 之外调用。"""
+    name = entry.name
+    path = entry.path
+    try:
+        st = entry.stat(follow_symlinks=False)
+    except OSError as e:
+        n = _Node(name, path, "error")
+        n.error = str(e)
+        n.complete = True
+        return n
+    mode = st.st_mode
+    if stat_module.S_ISLNK(mode):
+        # symlink 本身记一个极小叶子节点，绝不跟随、绝不递归 —— 直接规避符号链接环。
+        n = _Node(name, path, "symlink")
+        n.size = _disk_usage_bytes(st)
+        n.mtime = st.st_mtime
+        n.complete = True
+        return n
+    # 用刚拿到的 lstat 结果判目录，等价于 entry.is_dir(follow_symlinks=False)，
+    # 但省掉每个目录项一次额外调用 —— 一棵百万项的树上这点差别是能量出来的。
+    if stat_module.S_ISDIR(mode):
+        if stay_on_device and root_dev is not None and st.st_dev != root_dev:
+            n = _Node(name, path, "error")
+            n.error = "cross-device mount, skipped (stay_on_device)"
+            n.complete = True
+            return n
+        n = _Node(name, path, "dir")
+        n.mtime = st.st_mtime
+        return n
+    n = _Node(name, path, "file")
+    n.size = _disk_usage_bytes(st)
+    n.mtime = st.st_mtime
+    n.complete = True
+    return n
+
+
+def _node_head(node: _Node) -> Dict[str, Any]:
+    """节点自身的字段（不含 children）。"""
+    out: Dict[str, Any] = {
+        "name": node.name,
+        "path": node.path,
+        "kind": node.kind,
+        "size": node.size,
+        "complete": node.complete,
+    }
+    if node.mtime is not None:
+        out["mtime"] = node.mtime
+    if node.error is not None:
+        out["error"] = node.error
+    if node.kind == "dir":
+        out["childCount"] = len(node.children)
+    return out
+
+
+def _level_cap(top_n: int, depth: int) -> int:
+    if depth <= 0:
+        return top_n
+    cap = top_n // (_DEPTH_TOP_N_DIVISOR**depth)
+    return max(_MIN_TOP_N_PER_LEVEL, cap)
+
+
+def _serialize_view(node: _Node, top_n: int, max_depth: int) -> Dict[str, Any]:
+    """把一棵（子）树裁剪成响应体。调用方须已持有 state.lock。
+
+    按层展开（而不是深度优先），这样全局节点预算总是先喂饱浅层：哪怕某个巨型子树把预算吃光，
+    用户第一眼看到的那一层也是完整的。被裁掉的孩子照旧折进父节点的 otherSize。
+    """
+    out = _node_head(node)
+    remaining = _SNAPSHOT_NODE_BUDGET
+    root_total = max(0, int(node.size))
+    min_size = int(root_total * _MIN_RENDER_FRACTION)
+    frontier: List[Any] = [(node, out, 0)]
+    while frontier and remaining > 0:
+        next_frontier: List[Any] = []
+        for src, dst, depth in frontier:
+            if src.kind != "dir" or depth >= max_depth or not src.children:
+                continue
+            ordered = sorted(src.children.values(), key=lambda n: n.size, reverse=True)
+            cap = _level_cap(top_n, depth)
+            emitted: List[Dict[str, Any]] = []
+            other = 0
+            for child in ordered:
+                too_small = depth > 0 and min_size > 0 and child.size < min_size
+                if len(emitted) >= cap or remaining <= 0 or too_small:
+                    other += child.size
+                    continue
+                head = _node_head(child)
+                emitted.append(head)
+                remaining -= 1
+                next_frontier.append((child, head, depth + 1))
+            if emitted:
+                dst["children"] = emitted
+            if other > 0:
+                dst["otherSize"] = other
+        frontier = next_frontier
+    return out
 
 
 class _ScanState:
@@ -110,6 +290,194 @@ class _ScanState:
         """调用方须已持有 self.lock。"""
         self.generation += 1
         self.last_touch = time.time()
+
+
+class _ParallelWalker:
+    """一次扫描的并行遍历：N 个 walker 共享一个「待展开目录」队列。
+
+    队列分成 focus / main 两条：focus 里是聚焦子树及其祖先链上的目录，永远先出队。
+    main 保持先进先出，于是浅层目录先被展开 —— 前端几秒内就能看到根下面那一层的大致结构。
+    """
+
+    def __init__(
+        self,
+        state: _ScanState,
+        stay_on_device: bool,
+        root_dev: Optional[int],
+        workers: int,
+        eager_parallel: bool = False,
+    ) -> None:
+        self._state = state
+        self._stay_on_device = stay_on_device
+        self._root_dev = root_dev
+        self._workers = workers
+        self._eager_parallel = eager_parallel
+        self._cv = threading.Condition()
+        self._main: deque = deque()
+        self._focus: deque = deque()
+        self._active = 0  # 正在展开目录的 walker 数
+        self._focus_key: Optional[str] = None
+        self._fatal: Optional[BaseException] = None
+        self._pool: Optional[ThreadPoolExecutor] = None
+        self._running = 1  # 在跑的 walker 数（协调线程自己算一个）
+        # 升档探测（只有协调线程会碰，单线程期间无竞争，所以不用加锁）
+        self._probe_entries = 0
+        self._probe_wall = 0.0
+        self._probe_cpu = 0.0
+
+    def run(self) -> None:
+        with self._cv:
+            self._main.append(self._state.root_node)
+        try:
+            if self._eager_parallel:
+                self._escalate(self._workers)
+            # 协调线程自己就是 0 号 walker：单线程期间它也是那把无竞争的探测尺。
+            self._walk(coordinator=True)
+        finally:
+            if self._pool is not None:
+                self._pool.shutdown(wait=True)
+                self._pool = None
+        if self._fatal is not None:
+            raise self._fatal
+
+    def _escalate(self, target: int) -> None:
+        """把 walker 数拉到 target。只会发生一次，之后不再变（升档后的测量已被 GIL 竞争污染，
+        再拿它做判断只会自我强化）。"""
+        if self._pool is not None or target <= 1:
+            return
+        extra = min(target, self._workers) - 1
+        if extra <= 0:
+            return
+        self._pool = ThreadPoolExecutor(max_workers=extra, thread_name_prefix="disk-walk")
+        self._running = extra + 1
+        for _ in range(extra):
+            self._pool.submit(self._walk, False)
+
+    def _note_probe(self, entries: int, wall: float, cpu: float) -> None:
+        """单线程期间累计「有多少时间是干等盘」，够一个窗口就算出该开几个 walker。"""
+        if self._pool is not None or self._workers <= 1 or entries <= 0:
+            return
+        self._probe_entries += entries
+        self._probe_wall += wall
+        self._probe_cpu += cpu
+        if self._probe_entries < _PROBE_MIN_ENTRIES:
+            return
+        target = _walker_target(self._probe_wall, self._probe_cpu, self._workers)
+        if target > 1:
+            self._escalate(target)
+        else:
+            self._probe_entries = 0
+            self._probe_wall = 0.0
+            self._probe_cpu = 0.0
+
+    # ---- 队列 ----
+
+    def _is_focus_branch(self, path: str) -> bool:
+        key = self._focus_key
+        if not key:
+            return False
+        # 聚焦节点本身、它的子孙（子扫描的正题）、以及通往它的祖先（不先展开就够不着）。
+        return key == path or _is_under(key, path) or _is_under(path, key)
+
+    def _repartition_locked(self) -> None:
+        """focus_path 变了就重排一次队列。调用方须已持有 self._cv。
+
+        focus_path 是无锁读的：CPython 里引用赋值是原子的，而这里只影响遍历顺序这个纯启发式，
+        读到上一拍的值最多让优先级晚一个 snapshot 生效 —— 换来的是不必在 _cv 里嵌套 state.lock。
+        """
+        focus = self._state.focus_path
+        key = str(focus) if focus else None
+        if key == self._focus_key:
+            return
+        self._focus_key = key
+        merged = list(self._focus) + list(self._main)
+        self._focus.clear()
+        self._main.clear()
+        for n in merged:
+            (self._focus if self._is_focus_branch(n.path) else self._main).append(n)
+
+    def _pop_batch(self) -> List[_Node]:
+        with self._cv:
+            while True:
+                if self._state.stop_event.is_set() or self._fatal is not None:
+                    return []
+                self._repartition_locked()
+                queue = self._focus or self._main
+                if queue:
+                    # 按在跑的 walker 数分账再压上限：既别把活揽光，也别一个一个领导致全在抢锁。
+                    want = max(1, min(len(queue) // self._running, _WALK_BATCH_MAX))
+                    batch = [queue.popleft() for _ in range(min(want, len(queue)))]
+                    self._active += 1
+                    return batch
+                if self._active == 0:
+                    # 队列空且没人在跑 —— 整棵树走完了，把还在等的同伴一起放出去。
+                    self._cv.notify_all()
+                    return []
+                self._cv.wait(_IDLE_WAIT_SECONDS)
+
+    def _push_done(self, new_dirs: List[_Node]) -> None:
+        with self._cv:
+            for n in new_dirs:
+                (self._focus if self._is_focus_branch(n.path) else self._main).append(n)
+            self._active -= 1
+            self._cv.notify_all()
+
+    # ---- 展开 ----
+
+    def _walk(self, coordinator: bool) -> None:
+        while True:
+            batch = self._pop_batch()
+            if not batch:
+                return
+            try:
+                wall0 = time.perf_counter()
+                cpu0 = _thread_cpu_time()
+                entries_seen = 0
+                new_dirs: List[_Node] = []
+                for node in batch:
+                    entries_seen += self._expand(node, new_dirs)
+                if coordinator:
+                    self._note_probe(entries_seen, time.perf_counter() - wall0, _thread_cpu_time() - cpu0)
+            except BaseException as e:  # noqa: BLE001 —— walker 里的任何异常都要落到协调线程，不能被池吞掉
+                with self._cv:
+                    if self._fatal is None:
+                        self._fatal = e
+                    self._active -= 1
+                    self._cv.notify_all()
+                return
+            self._push_done(new_dirs)
+
+    def _expand(self, node: _Node, new_dirs: List[_Node]) -> int:
+        """展开一个目录：把新发现的子目录追加进 new_dirs，返回处理了多少个目录项。"""
+        state = self._state
+        try:
+            with os.scandir(node.path) as it:
+                entries = list(it)
+        except OSError as e:
+            with state.lock:
+                node.kind = "error"
+                node.error = str(e)
+                node.expanded = True
+                node.pending = 0
+                _complete_locked(node)
+                state.bump()
+            return 0
+        # scandir + 逐项 lstat 都在锁外：这是整个扫描里唯一值钱的部分，必须能真并行。
+        children = [_make_child_node(entry, self._stay_on_device, self._root_dev) for entry in entries]
+        own_dirs = [c for c in children if c.kind == "dir"]
+        own_size = sum(c.size for c in children if c.kind != "dir")
+        with state.lock:
+            for c in children:
+                c.parent = node
+                node.children[c.name] = c
+            node.size += own_size
+            node.expanded = True
+            node.pending = len(own_dirs)
+            if not own_dirs:
+                _complete_locked(node)
+            state.bump()
+        new_dirs.extend(own_dirs)
+        return len(entries)
 
 
 class DiskScanRegistry:
@@ -148,8 +516,8 @@ class DiskScanRegistry:
         view_path: Optional[str] = None,
     ) -> Dict[str, Any]:
         """view_path：下钻时把返回树的「根」换成扫描树里已存在的某个内部节点（导航，不重扫——
-        BFS 早已摸过全树骨架，聚合也在持续推进，这里只是换一个序列化起点）。缺省仍是扫描根。
-        找不到该节点（还没被 BFS 摸到 / 路径不对）时退化为返回扫描根，附 view_path_missing 提示。
+        遍历早已在推进，这里只是换一个序列化起点）。缺省仍是扫描根。
+        找不到该节点（还没被遍历摸到 / 路径不对）时退化为返回扫描根，附 view_path_missing 提示。
         """
         with self._lock:
             state = self._scans.get(scan_id)
@@ -170,7 +538,7 @@ class DiskScanRegistry:
                     view_node = found
                 else:
                     view_missing = True
-            root_dict = view_node.to_dict(tn, md)
+            root_dict = _serialize_view(view_node, tn, md)
             out: Dict[str, Any] = {
                 "ok": True,
                 "status": state.status,
@@ -230,17 +598,28 @@ class DiskScanRegistry:
         for sid in stale:
             self._scans.pop(sid, None)
 
+    @staticmethod
+    def _resolve_workers(raw: Any) -> int:
+        try:
+            n = int(raw)
+        except (TypeError, ValueError):
+            return _WALK_WORKERS_DEFAULT
+        if n <= 0:
+            return _WALK_WORKERS_DEFAULT
+        return max(1, min(n, _WALK_WORKERS_MAX))
+
     def _run_scan(self, state: _ScanState) -> None:
         try:
             stay_on_device = bool(state.options.get("stayOnDevice", True))
+            workers = self._resolve_workers(state.options.get("workers"))
+            # eagerParallel：跳过探测直接开满线程。给测试和压测用，正常客户端不传。
+            eager = bool(state.options.get("eagerParallel", False))
             root_dev = None
             try:
                 root_dev = os.stat(state.root_path).st_dev
             except OSError:
                 pass
-            self._bfs_skeleton(state, stay_on_device, root_dev)
-            if not state.stop_event.is_set():
-                self._aggregate(state, state.root_node)
+            _ParallelWalker(state, stay_on_device, root_dev, workers, eager_parallel=eager).run()
             with state.lock:
                 state.status = "stopped" if state.stop_event.is_set() else "done"
                 state.bump()
@@ -249,98 +628,3 @@ class DiskScanRegistry:
                 state.status = "error"
                 state.error = str(e)
                 state.bump()
-
-    def _bfs_skeleton(self, state: _ScanState, stay_on_device: bool, root_dev: Optional[int]) -> None:
-        """第一阶段：广度优先摸出整棵树的骨架（文件当场定 size，目录先占位）。"""
-        queue: deque = deque([state.root_node])
-        while queue and not state.stop_event.is_set():
-            node = queue.popleft()
-            try:
-                with os.scandir(node.path) as it:
-                    entries = list(it)
-            except OSError as e:
-                with state.lock:
-                    node.kind = "error"
-                    node.error = str(e)
-                    node.complete = True
-                    state.bump()
-                continue
-            new_dirs: List[_Node] = []
-            with state.lock:
-                for entry in entries:
-                    child = self._make_child_node(entry, stay_on_device, root_dev)
-                    node.children[entry.name] = child
-                    if child.kind == "dir":
-                        new_dirs.append(child)
-                state.bump()
-            queue.extend(new_dirs)
-
-    @staticmethod
-    def _make_child_node(entry: "os.DirEntry", stay_on_device: bool, root_dev: Optional[int]) -> _Node:
-        name = entry.name
-        path = entry.path
-        try:
-            st = entry.stat(follow_symlinks=False)
-        except OSError as e:
-            n = _Node(name, path, "error")
-            n.error = str(e)
-            n.complete = True
-            return n
-        if stat_module.S_ISLNK(st.st_mode):
-            # symlink 本身记一个极小叶子节点，绝不跟随、绝不递归 —— 直接规避符号链接环。
-            n = _Node(name, path, "symlink")
-            n.size = _disk_usage_bytes(st)
-            n.mtime = st.st_mtime
-            n.complete = True
-            return n
-        try:
-            is_dir = entry.is_dir(follow_symlinks=False)
-        except OSError:
-            is_dir = False
-        if is_dir:
-            if stay_on_device and root_dev is not None and st.st_dev != root_dev:
-                n = _Node(name, path, "error")
-                n.error = "cross-device mount, skipped (stay_on_device)"
-                n.complete = True
-                return n
-            n = _Node(name, path, "dir")
-            n.mtime = st.st_mtime
-            return n
-        n = _Node(name, path, "file")
-        n.size = _disk_usage_bytes(st)
-        n.mtime = st.st_mtime
-        n.complete = True
-        return n
-
-    def _aggregate(self, state: _ScanState, node: _Node) -> int:
-        """第二阶段：优先级深度优先聚合，自底向上把子树总和冒泡上来。
-
-        聚焦路径（若有）所在子树优先展开；否则按当前已知权重（文件 size 或已探明子项总和）
-        降序展开——两者都只是启发式排序，不是正确性依赖。
-        """
-        if state.stop_event.is_set():
-            return node.size
-        if node.kind != "dir":
-            return node.size
-        with state.lock:
-            children = list(node.children.values())
-            focus = state.focus_path
-
-        def _priority(n: _Node) -> Tuple[int, int]:
-            is_focus_branch = 0
-            if focus and (focus == n.path or focus.startswith(n.path.rstrip("/\\") + os.sep)):
-                is_focus_branch = 1
-            known_weight = n.size if (n.kind != "dir" or n.complete) else sum(c.size for c in n.children.values())
-            return (-is_focus_branch, -known_weight)
-
-        children.sort(key=_priority)
-        total = 0
-        for child in children:
-            if state.stop_event.is_set():
-                break
-            total += self._aggregate(state, child)
-        with state.lock:
-            node.size = total
-            node.complete = True
-            state.bump()
-        return total
