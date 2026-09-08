@@ -8063,6 +8063,7 @@ function ChatConversationPanel({
             session={session}
             sessionId={panelId}
             roots={cocoderRoots}
+            devices={cocoderDevices}
             deviceLabels={cocoderDeviceLabels}
             offlineDeviceIds={cocoderOfflineDeviceIds}
             onRetryDevice={refreshCocoderDevices}
