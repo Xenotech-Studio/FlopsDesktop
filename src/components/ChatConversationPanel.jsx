@@ -78,6 +78,7 @@ import {
   mergeAgentTerminals,
 } from "../cocoder-ui-core/lib/cocoderTerminal.js";
 import { useCocoderDeviceList } from "../cocoder-ui-core/lib/useCocoderDeviceList.js";
+import { cocoderPrefKey, splitCocoderPrefKeys } from "../cocoder-ui-core/lib/cocoderLayoutPrefs.js";
 import { isGitTabKey, gitTabKeyFor, parseGitTabKey } from "../cocoder-ui-core/lib/cocoderGitTab.js";
 import { isLensTabKey, lensTabKeyFor, parseLensTabKey } from "../cocoder-ui-core/lib/cocoderLensTab.js";
 import SidebarModeSwitcher from "./SidebarModeSwitcher.jsx";
@@ -1891,6 +1892,10 @@ function ChatConversationPanel({
   // 「当前该显示哪个 git 视图」由 activeFileKey 是否 git key 派生（见 cocoderActiveGitTab）。
   /** Cocoder 保护模式（Safe Mode）：默认关。开启后停自动保存（手动 Cmd+S 仍可存）。随工作区持久化到 cocoder 桶。 */
   const [cocoderSafeMode, setCocoderSafeMode] = useState(false);
+  /** md 文件打开时的默认视图（"edit"|"preview"）：对话级偏好，整个 cocoder 一份、不分文件（夹）。
+   *  借 open_files 的 pref: 哨兵条目落 cowriter_layout 桶（服务端 schema 不认新字段，同终端名 ||name 通道），
+   *  对话隔离随桶天然成立。默认 edit = 不落条目。 */
+  const [cocoderMdDefaultView, setCocoderMdDefaultView] = useState("edit");
   /** 点击 agent 回复里的代码引用 → 打开 Cocoder 文件后要 reveal+高亮的目标（{nonce,fileKey,lineStart,lineEnd}|null）。 */
   const [cocoderRevealTarget, setCocoderRevealTarget] = useState(null);
   const cocoderRevealNonceRef = useRef(0);
@@ -1920,6 +1925,7 @@ function ChatConversationPanel({
   const cocoderPreviewFileKeyRef = useRef(cocoderPreviewFileKey);
   const cocoderSafeModeRef = useRef(cocoderSafeMode);
   const cocoderExpandedKeysRef = useRef(cocoderExpandedKeys);
+  const cocoderMdDefaultViewRef = useRef(cocoderMdDefaultView);
   cocoderActiveProjectIdRef.current = cocoderActiveProjectId;
   cocoderOpenFileKeysRef.current = cocoderOpenFileKeys;
   cocoderActiveFileKeyRef.current = cocoderActiveFileKey;
@@ -1929,6 +1935,7 @@ function ChatConversationPanel({
   cocoderPreviewFileKeyRef.current = cocoderPreviewFileKey;
   cocoderSafeModeRef.current = cocoderSafeMode;
   cocoderExpandedKeysRef.current = cocoderExpandedKeys;
+  cocoderMdDefaultViewRef.current = cocoderMdDefaultView;
   /** Cocoder 落库：把 roots + active root + 已打开文件 + active 文件一起写进 cocoder 桶（服务端整桶重建，
    *  故每次都要带全）。roots 空 = 退回 default（对标关最后一个 root）。 */
   const persistCocoderLayout = useCallback(
@@ -1966,6 +1973,8 @@ function ChatConversationPanel({
           open_files: [
             ...files,
             ...cocoderTermKeysRef.current.map((k) => terminalKeyWithName(k, cocoderTermNamesRef.current[k])),
+            // 对话级偏好走 pref: 哨兵条目（默认 edit 不落，见 cocoderLayoutPrefs.js）
+            ...(cocoderMdDefaultViewRef.current === "preview" ? [cocoderPrefKey("md_default_view", "preview")] : []),
           ],
           active_file: activeFile,
           active_term: activeTerm,
@@ -1976,6 +1985,22 @@ function ChatConversationPanel({
       ).catch((e) => console.warn("[cocoder] persist layout failed", e));
     },
     [panelId],
+  );
+  /** md 默认视图偏好变更（来自任一 md 文件工具栏的预览切换）：同值短路，否则同步 ref + 落库。 */
+  const handleCocoderMdViewModeChange = useCallback(
+    (mode) => {
+      const next = mode === "preview" ? "preview" : "edit";
+      if (cocoderMdDefaultViewRef.current === next) return;
+      cocoderMdDefaultViewRef.current = next;
+      setCocoderMdDefaultView(next);
+      persistCocoderLayout(
+        cocoderOpenProjectIdsRef.current,
+        cocoderActiveProjectIdRef.current,
+        cocoderOpenFileKeysRef.current,
+        cocoderActiveFileKeyRef.current,
+      );
+    },
+    [persistCocoderLayout],
   );
   /** 切换 Cocoder 保护模式：翻转 + 立刻同步 ref（供 persist 读新值）+ 落库到 cocoder 桶。 */
   const toggleCocoderSafeMode = useCallback(() => {
@@ -2734,8 +2759,14 @@ function ChatConversationPanel({
         setCocoderActiveProjectId,
         ccIds.length ? pickActive(layout.cocoder?.active_project_id, ccIds) : null,
       );
-      // cocoder 已打开文件 tab + 终端面板恢复（仅当仍有 root 时）：open_files 按 term: 前缀拆两份。
-      const ccAll = ccIds.length ? norm(layout.cocoder?.open_files) : [];
+      // cocoder 已打开文件 tab + 终端面板恢复（仅当仍有 root 时）：open_files 先拆 pref: 偏好哨兵，
+      // 再按 term: 前缀拆文件 tab / 终端面板两份（哨兵不滤会渲成幽灵文件 tab）。
+      const ccRaw = ccIds.length ? norm(layout.cocoder?.open_files) : [];
+      const ccPrefSplit = splitCocoderPrefKeys(ccRaw);
+      const ccAll = ccPrefSplit.keys;
+      const ccMdView = ccPrefSplit.prefs.md_default_view === "preview" ? "preview" : "edit";
+      setCocoderMdDefaultView(ccMdView);
+      cocoderMdDefaultViewRef.current = ccMdView;
       const ccFiles = ccAll.filter((k) => !isTerminalKey(k));
       // 落库 term key 可能带 ||name 后缀：拆回裸 key 列表 + 名字表。
       const ccSplit = splitTerminalKeysAndNames(ccAll.filter(isTerminalKey));
@@ -2897,9 +2928,16 @@ function ChatConversationPanel({
       );
       setActive(provActive);
       if (mode === "cocoder") {
-        // cocoder 单模式 delta 里也带文件列表（若有）：open_files 按 term: 前缀拆文件 tab / 终端面板两份。
+        // cocoder 单模式 delta 里也带文件列表（若有）：open_files 先拆 pref: 偏好哨兵，
+        // 再按 term: 前缀拆文件 tab / 终端面板两份。
         const fRaw = Array.isArray(layout.open_files) ? layout.open_files : [];
-        const all = [...new Set(fRaw.map((x) => String(x || "").trim()).filter(Boolean))];
+        const deltaPrefSplit = splitCocoderPrefKeys(
+          [...new Set(fRaw.map((x) => String(x || "").trim()).filter(Boolean))],
+        );
+        const all = deltaPrefSplit.keys;
+        const deltaMdView = deltaPrefSplit.prefs.md_default_view === "preview" ? "preview" : "edit";
+        setCocoderMdDefaultView(deltaMdView);
+        cocoderMdDefaultViewRef.current = deltaMdView;
         const files = all.filter((k) => !isTerminalKey(k));
         // 落库 term key 可能带 ||name 后缀：拆回裸 key 列表 + 名字表。
         const termSplit = splitTerminalKeysAndNames(all.filter(isTerminalKey));
@@ -8082,6 +8120,8 @@ function ChatConversationPanel({
             onReorderFiles={reorderCocoderFiles}
             onRemoveRoot={removeCocoderRoot}
             onInsertSelectionRef={insertCocoderSelectionRef}
+            mdDefaultView={cocoderMdDefaultView}
+            onMdViewModeChange={handleCocoderMdViewModeChange}
             onInsertDirRef={insertCocoderDirRef}
             onInsertFileRef={insertCocoderFileRef}
             onInsertRef={insertReadyRef}
