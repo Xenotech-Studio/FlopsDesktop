@@ -1681,10 +1681,16 @@ function ChatConversationPanel({
       });
   }, []);
 
-  /** Coplanner/Cocoder 多项目落库：复用 cowriter_layout 端点（服务端存任意 JSON），写
+  /** Coplanner/Cocoder 多项目落库：复用 cowriter_layout 端点，写
    *  layout_mode + project_ids + active_project_id。刷新后由 applyCowriterLayoutFromServerPayload 的
    *  coplanner/cocoder 分支回填完整打开列表 + active（对标 cowriter 的 doc_ids/active_doc_id）。
-   *  空列表 = 退回 default（对标 removeCowriterDoc 关最后一个）。落库失败仅告警，不回滚 UI。 */
+   *  空列表 = 退回 default（对标 removeCowriterDoc 关最后一个）。落库失败仅告警，不回滚 UI。
+   *
+   *  【注意】服务端 cowriter_layout 端点是 **schema 白名单**，不是任意 JSON：payload 里
+   *  白名单外的新字段会被静默丢弃（Desktop Core proxy 侧已实证全字段透传，丢在服务端）。
+   *  给桶加对话级扩展状态**不要新增 JSON 字段**，走 open_files 字符串数组的哨兵条目通道：
+   *  终端显示名 = `term:...||name`（cocoderTerminal.js），偏好 = `pref:<name>=<value>`
+   *  （cocoder-ui-core/lib/cocoderLayoutPrefs.js，如 md 默认视图）。 */
   const persistLeftPaneMultiProject = useCallback(
     (mode, projectIds, activeProjectId) => {
       const cid = String(panelId || "").trim();
