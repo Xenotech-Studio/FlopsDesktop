@@ -390,7 +390,10 @@ function configure(options) {
   // 代理情景：读盘 + 挂 407 认证钩子 + 把上次那个情景应用回本分区（重启保持）。
   cobrowserProxy.configure({
     getPartition: () => BROWSER_PARTITION,
-    onChange: () => sendChromePresent(), // ⋮ 菜单里那组要跟着高亮
+    onChange: (st) => {
+      sendChromePresent(); // 代理下拉里那组要跟着高亮
+      broadcastProxyState(st); // 地址栏那颗按钮要跟着变色/显隐
+    },
   });
 }
 
@@ -2230,16 +2233,16 @@ function destroyCornerMasks() {
  *  chrome root 直接拿到 window.flopsCore（缩放/设置数据复用现有 API），无需另造桥。 */
 const CHROME_ROUTE_HASH = "cobrowser-chrome";
 const CHROME_MENU_W = 240;
-const CHROME_MENU_BASE_H = 88; // 缩放一行 + 分隔线 + 设置…
-const CHROME_MENU_PROXY_ROW_H = 30; // 代理组：标题一行 + 每个情景一行
-/** 菜单实际高度按内容算 —— 这条 view 是透明的，覆盖多大就吃多大点击，不能给多。 */
-function chromeMenuHeight() {
-  let n = 0;
+const CHROME_MENU_BASE_H = 88; // ⋮ 菜单：缩放一行 + 分隔线 + 设置…
+const CHROME_PROXY_ROW_H = 30; // 代理下拉：一个情景一行
+const CHROME_PROXY_BASE_H = 46; // 代理下拉：分隔线 + 「设置…」一行 + 上下 padding
+/** 代理下拉的高度按情景数算 —— 这条 view 是透明的，覆盖多大就吃多大点击，不能给多。 */
+function chromeProxyHeight() {
+  let n = 1;
   try {
-    n = cobrowserProxy.publicState().profiles.length;
+    n = Math.max(1, cobrowserProxy.publicState().profiles.length);
   } catch (_e) {}
-  if (!n) return CHROME_MENU_BASE_H;
-  return CHROME_MENU_BASE_H + 9 + CHROME_MENU_PROXY_ROW_H * (n + 1); // 9 = 分隔线
+  return CHROME_PROXY_BASE_H + CHROME_PROXY_ROW_H * n;
 }
 const CHROME_MENU_MARGIN = 8; // 菜单距视口右缘
 /** 菜单四周多放出来的一圈，专门给 box-shadow 用。
@@ -2679,7 +2682,11 @@ const chromeView = {
   /** 渲染层已 did-finish-load、可安全 send present（否则先挂 pendingPresent 等 flush）。 */
   ready: false,
   visible: false,
-  mode: "menu", // "menu" | "settings"
+  mode: "menu", // "menu" | "proxy" | "settings"
+  /** proxy 下拉的锚点：触发按钮右缘相对视口左沿的 x（外壳量好传过来），null = 按 ⋮ 那样右对齐。 */
+  anchorX: null,
+  /** settings 模式打开时先落在哪一页（"proxy" | "security"）。 */
+  settingsPage: "",
   /** 当前呈现给哪个对话视口（gkey）。 */
   gkey: null,
   pendingPresent: null,
@@ -2729,6 +2736,17 @@ function ensureChromeView() {
   return v;
 }
 
+/** 代理状态推给所有渲染窗口（地址栏那颗按钮的显隐与颜色靠它）。 */
+function broadcastProxyState(st) {
+  try {
+    for (const w of BrowserWindow.getAllWindows()) {
+      if (!w || w.isDestroyed()) continue;
+      const wc = w.webContents;
+      if (wc && !wc.isDestroyed()) wc.send("cobrowserProxy:state", st);
+    }
+  } catch (_e) {}
+}
+
 /** 把「让 chrome UI 渲染什么」推给它。渲染层还没 ready 时先挂起，did-finish-load 再 flush。 */
 function sendChromePresent() {
   // 菜单里已经没有开发者工具那一组了（F12 开关 + devtools 自己顶栏的 Dock side 就够用），
@@ -2738,7 +2756,8 @@ function sendChromePresent() {
     zoom: cobrowserZoom,
     groupKey: chromeView.gkey || "",
     shadowPad: CHROME_SHADOW_PAD, // 页面按它内缩菜单本体（见 chromeBoundsFor）
-    proxy: cobrowserProxy.publicState(), // 代理情景表 + 当前选中，菜单里那组照它画
+    proxy: cobrowserProxy.publicState(), // 代理情景表 + 当前选中 + 功能区按钮开关
+    settingsPage: chromeView.settingsPage || "",
   };
   if (!chromeView.view) return;
   if (chromeView.ready) {
@@ -2776,9 +2795,12 @@ function chromeBoundsFor(rect, mode) {
     return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
   }
   const w = Math.min(CHROME_MENU_W, rect.width);
-  const h = Math.min(chromeMenuHeight(), rect.height);
-  let x = rect.x + rect.width - w - CHROME_MENU_MARGIN;
+  const h = Math.min(mode === "proxy" ? chromeProxyHeight() : CHROME_MENU_BASE_H, rect.height);
+  // 代理下拉挂在**触发它的那颗按钮**下面（外壳把按钮右缘的 x 传过来）；⋮ 菜单照旧右对齐视口。
+  const anchor = mode === "proxy" && Number.isFinite(Number(chromeView.anchorX)) ? Number(chromeView.anchorX) : null;
+  let x = anchor == null ? rect.x + rect.width - w - CHROME_MENU_MARGIN : rect.x + anchor - w;
   if (x < rect.x) x = rect.x;
+  if (x + w > rect.x + rect.width) x = rect.x + rect.width - w;
   // 菜单顶边贴视口顶（≈ 地址栏里 ⋮ 按钮的下沿），从这里**向下**展开——像传统下拉菜单。
   // 此前上移探出视口顶会盖住 ⋮ 按钮本身（用户实测反馈），改为不探出、右对齐视口右沿。
   // 上移探出视口顶 4px：贴在 ⋮ 按钮下方一点点（不再紧贴按钮下沿，留一点呼吸空间）。
@@ -2806,7 +2828,7 @@ function applyChromeBounds(rect) {
 function showChromeView(gkey, mode) {
   ensureChromeView();
   if (gkey) chromeView.gkey = gkey;
-  chromeView.mode = mode === "settings" ? "settings" : "menu";
+  chromeView.mode = mode === "settings" ? "settings" : mode === "proxy" ? "proxy" : "menu";
   chromeView.visible = true;
   chromeView.orderDirty = true;
   applyBounds(); // 由 applyBounds 据当前上屏视口贴 bounds + 提层
@@ -2822,19 +2844,22 @@ function hideChromeView(_reason) {
 }
 
 /** ⋮ 开关：开着就收起，否则以 menu 模式打开。 */
-function toggleChromeView(gkey) {
-  if (chromeView.visible) {
+function toggleChromeView(gkey, mode) {
+  const want = mode === "proxy" ? "proxy" : "menu";
+  // 已经开着同一种 → 收起；开着另一种（⋮ 开着又点了代理按钮）→ 直接换模式，不必先关再开。
+  if (chromeView.visible && chromeView.mode === want) {
     hideChromeView("toggle");
     return { ok: true, visible: false };
   }
-  showChromeView(gkey, "menu");
+  showChromeView(gkey, want);
   return { ok: true, visible: true };
 }
 
 /** 渲染层请求切模式（菜单里点「设置…」→ settings：把 view 从菜单小矩形放大到整块视口）。 */
-function chromeSetMode(mode) {
+function chromeSetMode(mode, page) {
   if (!chromeView.view || !chromeView.visible) return;
-  chromeView.mode = mode === "settings" ? "settings" : "menu";
+  chromeView.mode = mode === "settings" ? "settings" : mode === "proxy" ? "proxy" : "menu";
+  if (chromeView.mode === "settings") chromeView.settingsPage = String(page || "");
   chromeView.orderDirty = true;
   applyBounds();
   sendChromePresent();
@@ -5671,7 +5696,9 @@ async function runCommand(command, a, gkey, ctx) {
     // （和 setBounds/setVisible/viewportStill 同列，直连 IPC，不走服务器中继）：chrome view 只在
     // 本机画、跨机看不到，语义上没有「远端」可言。据 gkey 定位上屏视口，menu 模式 show/hide。
     case "chrome.toggle": {
-      return toggleChromeView(gkey);
+      // mode: "menu"（⋮）| "proxy"（功能区那颗代理按钮的下拉）；anchorX = 按钮右缘相对视口左沿的 x
+      chromeView.anchorX = Number.isFinite(Number(payload.anchorX)) ? Number(payload.anchorX) : null;
+      return toggleChromeView(gkey, payload.mode);
     }
 
     /** 视口定格图：把「网页此刻的画面」交给面板当底图，好让原生视图先挪开。
@@ -6748,7 +6775,7 @@ function registerIpcHandlers(ipcMain) {
   // dismiss：菜单点外 / 设置点关 → 收起 view。
   ipcMain.handle("cobrowserChrome:setMode", (_e, payload) => {
     try {
-      chromeSetMode(payload && payload.mode);
+      chromeSetMode(payload && payload.mode, payload && payload.page);
     } catch (_err) {}
     return { ok: true };
   });

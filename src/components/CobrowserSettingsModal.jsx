@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import CobrowserProxySettings from "./CobrowserProxySettings.jsx";
+import "./CobrowserSettingsPages.css";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
@@ -33,7 +34,15 @@ function normalizeTrustedInsecureOrigin(value) {
  *
  * bridge 自取 window.flopsCore：与 CobrowserPane 同款（那边也是自取），不必让面板多透传一层。
  */
-export default function CobrowserSettingsModal({ onClose = () => {} }) {
+const PAGES = [
+  { id: "proxy", label: "代理" },
+  { id: "security", label: "安全上下文" },
+  { id: "devtools", label: "开发者工具" },
+];
+
+export default function CobrowserSettingsModal({ onClose = () => {}, initialPage = "" }) {
+  // 左侧栏分页。initialPage 由主进程随 present 下发 —— 从代理下拉里点「设置…」时直接落到代理页。
+  const [page, setPage] = useState(PAGES.some((x) => x.id === initialPage) ? initialPage : PAGES[0].id);
   const coreApi = typeof window !== "undefined" ? window.flopsCore : null;
   const supported = !!coreApi && typeof coreApi.getCobrowserTrustedInsecureOrigins === "function";
 
@@ -191,9 +200,23 @@ export default function CobrowserSettingsModal({ onClose = () => {} }) {
           </button>
         </div>
 
-        <div className="cobrowser-settings-body">
+        <div className="cobrowser-settings-body cbset-split">
+          <nav className="cbset-nav">
+            {PAGES.map((x) => (
+              <button
+                key={x.id}
+                type="button"
+                className={`cbset-nav-item${page === x.id ? " is-on" : ""}`}
+                onClick={() => setPage(x.id)}
+              >
+                {x.label}
+              </button>
+            ))}
+          </nav>
+          <div className="cbset-page">
           {/* 代理情景（自研的 SwitchyOmega 等价物，真源在 main/cobrowserProxy.js） */}
-          <CobrowserProxySettings />
+          {page === "proxy" ? <CobrowserProxySettings /> : null}
+          {page === "security" ? (
           <section className="cobrowser-settings-section">
             <h3 className="cobrowser-settings-section-title">安全上下文白名单</h3>
             <p className="cobrowser-settings-desc">
@@ -263,8 +286,10 @@ export default function CobrowserSettingsModal({ onClose = () => {} }) {
               <p className="cobrowser-settings-hint">当前环境不支持修改该设置（需在 FlopsDesktop 应用内运行）。</p>
             )}
           </section>
+          ) : null}
 
           {/* 开发者工具增强模式：本机 CDP 调试端口。与白名单同款「存盘值 / 本次生效值 / 要不要重启」三元组。 */}
+          {page === "devtools" ? (
           <section className="cobrowser-settings-section">
             <h3 className="cobrowser-settings-section-title">开发者工具增强模式</h3>
             <p className="cobrowser-settings-desc">
@@ -298,6 +323,8 @@ export default function CobrowserSettingsModal({ onClose = () => {} }) {
               <p className="cobrowser-settings-hint">当前环境不支持修改该设置（需在 FlopsDesktop 应用内运行）。</p>
             )}
           </section>
+          ) : null}
+          </div>
         </div>
       </div>
     </div>,

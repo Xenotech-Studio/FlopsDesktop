@@ -53,6 +53,7 @@ export default function CobrowserProxySettings() {
   const [showPac, setShowPac] = useState(false);
   const [probeUrl, setProbeUrl] = useState("https://www.google.com/");
   const [probeResult, setProbeResult] = useState("");
+  const [buttonEnabled, setButtonEnabled] = useState(false);
 
   useEffect(() => {
     if (!bridge) return;
@@ -61,6 +62,7 @@ export default function CobrowserProxySettings() {
         const s = await bridge.getState();
         setProfiles(Array.isArray(s?.profiles) ? s.profiles : []);
         setCurrent(s?.currentProfileId || "direct");
+        setButtonEnabled(!!s?.buttonEnabled);
       } catch (_e) {}
     })();
   }, [bridge]);
@@ -135,8 +137,27 @@ export default function CobrowserProxySettings() {
     <section className="cobrowser-settings-section">
       <h3 className="cobrowser-settings-section-title">代理</h3>
       <p className="cobrowser-settings-desc">
-        情景模式切换，等价于 SwitchyOmega。作用于本机内建浏览器的**全部**页面（代理是 session
-        级的，做不到每个标签各用各的）。切换立即生效，已打开的页面刷新后走新线路。
+        情景模式切换，等价于 SwitchyOmega。作用于本机内建浏览器的<strong>全部</strong>页面（代理是
+        session 级的，做不到每个标签各用各的）。切换立即生效，已打开的页面刷新后走新线路。
+      </p>
+
+      <label className="cobrowser-settings-check">
+        <input
+          type="checkbox"
+          checked={buttonEnabled}
+          onChange={(e) => {
+            const v = e.target.checked;
+            setButtonEnabled(v);
+            try {
+              void bridge.setButtonEnabled(v);
+            } catch (_err) {}
+          }}
+        />
+        <span>在功能区域显示 proxy 控制按钮</span>
+      </label>
+      <p className="cobrowser-settings-hint" style={{ marginTop: 0 }}>
+        开了之后地址栏「跟随 Agent」右边会多一颗代理按钮，点它就能切情景。关掉只是不显示那颗按钮，
+        代理配置与当前情景都照常生效。
       </p>
 
       <label className="cobrowser-settings-hint" style={{ display: "block", marginBottom: 6 }}>
@@ -155,11 +176,11 @@ export default function CobrowserProxySettings() {
       </label>
 
       {editable.map((p) => (
-        <div key={p.id} style={{ border: "1px solid rgba(128,128,128,.28)", borderRadius: 8, padding: 8, marginBottom: 8 }}>
-          <div style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 6 }}>
+        <div key={p.id} style={{ border: "1px solid rgba(128,128,128,.28)", borderRadius: 8, padding: 8, marginBottom: 8, boxSizing: "border-box", maxWidth: "100%" }}>
+          <div style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 6, flexWrap: "wrap" }}>
             <input
               className="cobrowser-settings-input"
-              style={{ flex: "0 0 140px", height: 26 }}
+              style={{ flex: "1 1 120px", minWidth: 0, height: 26 }}
               value={p.name}
               onChange={(e) => patch(p.id, { name: e.target.value })}
               placeholder="情景名"
@@ -172,37 +193,40 @@ export default function CobrowserProxySettings() {
               ))}
             </select>
             <span style={{ flex: "1 1 auto" }} />
-            <button type="button" onClick={() => move(p.id, -1)} title="上移">↑</button>
-            <button type="button" onClick={() => move(p.id, 1)} title="下移">↓</button>
-            <button type="button" onClick={() => removeProfile(p.id)} title="删除">✕</button>
+            {/* 三颗操作钮绑在一起：外层允许换行（窄面板下名字/类型要占整行），它们仨不该被拆散 */}
+            <span style={{ display: "flex", gap: 4, flex: "0 0 auto" }}>
+              <button type="button" onClick={() => move(p.id, -1)} title="上移">↑</button>
+              <button type="button" onClick={() => move(p.id, 1)} title="下移">↓</button>
+              <button type="button" onClick={() => removeProfile(p.id)} title="删除">✕</button>
+            </span>
           </div>
 
           {(p.type === "http" || p.type === "socks5") && (
             <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
               <input
                 className="cobrowser-settings-input"
-                style={{ flex: "0 0 180px", height: 26 }}
+                style={{ flex: "1 1 140px", minWidth: 0, height: 26 }}
                 value={p.host || ""}
                 onChange={(e) => patch(p.id, { host: e.target.value })}
                 placeholder="主机，如 127.0.0.1"
               />
               <input
                 className="cobrowser-settings-input"
-                style={{ flex: "0 0 90px", height: 26 }}
+                style={{ flex: "0 1 90px", minWidth: 0, height: 26 }}
                 value={p.port || ""}
                 onChange={(e) => patch(p.id, { port: Number(e.target.value) || 0 })}
                 placeholder="端口"
               />
               <input
                 className="cobrowser-settings-input"
-                style={{ flex: "0 0 120px", height: 26 }}
+                style={{ flex: "1 1 110px", minWidth: 0, height: 26 }}
                 value={(p.auth && p.auth.username) || ""}
                 onChange={(e) => patch(p.id, { auth: { ...(p.auth || {}), username: e.target.value } })}
                 placeholder="用户名（可选）"
               />
               <input
                 className="cobrowser-settings-input"
-                style={{ flex: "0 0 120px", height: 26 }}
+                style={{ flex: "1 1 110px", minWidth: 0, height: 26 }}
                 type="password"
                 onChange={(e) => patch(p.id, { auth: { ...(p.auth || {}), password: e.target.value } })}
                 placeholder={p.auth && p.auth.hasPassword ? "密码（已设置）" : "密码（可选）"}
@@ -255,7 +279,7 @@ export default function CobrowserProxySettings() {
         </div>
       ))}
 
-      <div className="cobrowser-settings-actions" style={{ gap: 8 }}>
+      <div className="cobrowser-settings-actions" style={{ gap: 8, flexWrap: "wrap" }}>
         <button type="button" onClick={addProfile}>+ 新增情景</button>
         <button type="button" className="cobrowser-settings-save" onClick={save} disabled={busy}>
           {busy ? "保存中…" : "保存并应用"}

@@ -437,8 +437,9 @@ contextBridge.exposeInMainWorld("cobrowserChrome", {
     ipcRenderer.on("cobrowserChrome:zoom", listener);
     return () => ipcRenderer.removeListener("cobrowserChrome:zoom", listener);
   },
-  setMode: (mode) => ipcRenderer.invoke("cobrowserChrome:setMode", { mode }),
-  /** ⋮ 菜单里切代理情景（情景表随 present 一起下发，见 browserView 的 sendChromePresent）。 */
+  /** page：settings 模式打开时先落在哪一页（"proxy" | "security"）。 */
+  setMode: (mode, page) => ipcRenderer.invoke("cobrowserChrome:setMode", { mode, page }),
+  /** 代理下拉里切情景（情景表随 present 一起下发，见 browserView 的 sendChromePresent）。 */
   setProxyProfile: (profileId) => ipcRenderer.invoke("cobrowserChrome:setProxyProfile", { profileId }),
   dismiss: () => ipcRenderer.invoke("cobrowserChrome:dismiss"),
 });
@@ -448,6 +449,18 @@ contextBridge.exposeInMainWorld("cobrowserChrome", {
 // 情景模型与 PAC 编译都在主进程 main/cobrowserProxy.js，这里只是转发。
 contextBridge.exposeInMainWorld("cobrowserProxy", {
   getState: () => ipcRenderer.invoke("cobrowserProxy:getState"),
+  /** 功能区那颗按钮显不显示（只管显示，不影响代理本身）。 */
+  setButtonEnabled: (enabled) => ipcRenderer.invoke("cobrowserProxy:setButtonEnabled", { enabled }),
+  /** 代理状态变化广播（切情景 / 改表 / 开关按钮）—— 地址栏那颗按钮据此更新。 */
+  onState: (cb) => {
+    const listener = (_e, data) => {
+      try {
+        cb(data);
+      } catch (_err) {}
+    };
+    ipcRenderer.on("cobrowserProxy:state", listener);
+    return () => ipcRenderer.removeListener("cobrowserProxy:state", listener);
+  },
   setCurrent: (profileId) => ipcRenderer.invoke("cobrowserProxy:setCurrent", { profileId }),
   saveProfiles: (profiles, currentProfileId) =>
     ipcRenderer.invoke("cobrowserProxy:saveProfiles", { profiles, currentProfileId }),

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, Monitor, MonitorOff, AtSign, MoreVertical, Minus, LocateFixed, LocateOff } from "lucide-react";
+import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, Monitor, MonitorOff, AtSign, MoreVertical, Minus, LocateFixed, LocateOff, Network } from "lucide-react";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import { cocoderListDevices } from "../cocoder-ui-core/lib/cocoderFs.js";
 import { truncateMentionTitle } from "../utils/chatRefs.js";
@@ -857,6 +857,39 @@ export default function CobrowserPane({
     setMoreMenu((prev) => (prev ? null : { opened: Date.now(), placement: null }));
   }, []);
 
+  // ── 功能区那颗代理按钮（SwitchyOmega 那种）─────────────────────────────────
+  // 状态由主进程推（cobrowserProxy:state）：情景表、当前情景、以及"这颗按钮要不要显示"。
+  // 点击开的是 chrome view 的 proxy 下拉 —— 与 ⋮ 同一套机制（原生 view 才盖得住网页，
+  // 外壳 DOM 盖不住），锚点 x 由这里量好传过去，下拉就挂在按钮正下方。
+  const proxyBtnRef = useRef(null);
+  const [proxyState, setProxyState] = useState({ profiles: [], currentProfileId: "direct", buttonEnabled: false });
+  useEffect(() => {
+    const bridge = typeof window !== "undefined" ? window.cobrowserProxy : null;
+    if (!bridge) return undefined;
+    void (async () => {
+      try {
+        const st = await bridge.getState();
+        if (st) setProxyState(st);
+      } catch (_e) {}
+    })();
+    return bridge.onState ? bridge.onState((st) => st && setProxyState(st)) : undefined;
+  }, []);
+  const proxyProfile = (proxyState.profiles || []).find((p) => p.id === proxyState.currentProfileId) || null;
+  const proxyOn = !!proxyProfile && proxyProfile.type !== "direct";
+  const onProxyClick = useCallback(async () => {
+    if (isCross) return; // chrome view 只在本机画
+    let anchorX = null;
+    try {
+      const btn = proxyBtnRef.current?.getBoundingClientRect();
+      const anchor = anchorRef.current?.getBoundingClientRect();
+      if (btn && anchor) anchorX = Math.round(btn.right - anchor.left);
+    } catch (_e) {}
+    try {
+      await api?.browser?.command?.("chrome.toggle", { mode: "proxy", anchorX }, conversationId);
+    } catch (_e) {}
+    setChromeMenuOpen((v) => !v);
+  }, [isCross, api, conversationId]);
+
   const onMoreClick = useCallback(async () => {
     if (isCross) {
       // 跨机：chrome view 只在本机画、远端看不到 → 保持外壳下拉降级路径。
@@ -877,6 +910,7 @@ export default function CobrowserPane({
     if (isCross || !chromeMenuOpen) return undefined;
     const onDown = (ev) => {
       if (moreBtnRef.current?.contains(ev.target)) return; // 点 ⋮ 由 onMoreClick 自己 toggle
+      if (proxyBtnRef.current?.contains(ev.target)) return; // 代理按钮同理，由 onProxyClick 自己 toggle
       try {
         window.cobrowserChrome?.dismiss?.();
       } catch (_e) {}
@@ -2382,6 +2416,34 @@ export default function CobrowserPane({
           )}
           <span>{followAgent ? "正在跟随 Agent" : "静默浏览中"}</span>
         </button>
+        {!isCross && proxyState.buttonEnabled ? (
+          <button
+            ref={proxyBtnRef}
+            type="button"
+            className="browser-nav-btn"
+            aria-label="代理"
+            aria-haspopup="menu"
+            title={`代理：${proxyProfile ? proxyProfile.name : "直连"}`}
+            onClick={() => void onProxyClick()}
+            style={{ position: "relative", color: proxyOn ? "#1a73e8" : undefined }}
+          >
+            <Network size={16} />
+            {proxyOn ? (
+              <span
+                aria-hidden
+                style={{
+                  position: "absolute",
+                  right: 4,
+                  bottom: 4,
+                  width: 6,
+                  height: 6,
+                  borderRadius: 999,
+                  background: "#1a73e8",
+                }}
+              />
+            ) : null}
+          </button>
+        ) : null}
         <button
           ref={moreBtnRef}
           type="button"

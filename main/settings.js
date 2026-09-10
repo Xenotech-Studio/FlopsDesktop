@@ -42,6 +42,9 @@ function normalizeCobrowserProxy(value) {
   };
 }
 const COBROWSER_PROXY_DEFAULT = { profiles: [], currentProfileId: "direct" };
+/** 地址栏功能区里那颗代理按钮显不显示。**默认关**：没配过代理的人不该平白多一颗按钮；
+ *  开关本身在「浏览器设置 → 代理」页顶部，配代理的人一眼就能看到。 */
+const COBROWSER_PROXY_BUTTON_DEFAULT = false;
 
 function normalizeCobrowserZoom(value) {
   const n = Number(value);
@@ -446,6 +449,7 @@ function readWindowCloseSetting() {
         cobrowserDevtoolsEnhanced: false,
         cobrowserDeviceSkin: DEVICE_SKIN_DEFAULT,
         cobrowserProxy: COBROWSER_PROXY_DEFAULT,
+        cobrowserProxyButton: COBROWSER_PROXY_BUTTON_DEFAULT,
         floatBallEnabled: false,
         floatBallSize: undefined,
         floatBallSizeByStyle: undefined,
@@ -468,6 +472,7 @@ function readWindowCloseSetting() {
       cobrowserDevtoolsEnhanced: normalizeDevtoolsEnhanced(data.cobrowserDevtoolsEnhanced),
       cobrowserDeviceSkin: normalizeDeviceSkin(data.cobrowserDeviceSkin),
       cobrowserProxy: normalizeCobrowserProxy(data.cobrowserProxy),
+      cobrowserProxyButton: data.cobrowserProxyButton === true,
       floatBallEnabled: data.floatBallEnabled === true,
       floatBallX: typeof data.floatBallX === "number" && Number.isFinite(data.floatBallX) ? data.floatBallX : undefined,
       floatBallY: typeof data.floatBallY === "number" && Number.isFinite(data.floatBallY) ? data.floatBallY : undefined,
@@ -493,6 +498,7 @@ function readWindowCloseSetting() {
       cobrowserDevtoolsEnhanced: false,
       cobrowserDeviceSkin: DEVICE_SKIN_DEFAULT,
       cobrowserProxy: COBROWSER_PROXY_DEFAULT,
+      cobrowserProxyButton: COBROWSER_PROXY_BUTTON_DEFAULT,
       floatBallEnabled: false,
       floatBallSize: undefined,
       floatBallSizeByStyle: undefined,

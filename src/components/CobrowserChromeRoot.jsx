@@ -164,9 +164,9 @@ export default function CobrowserChromeRoot() {
     [zoom, applyZoom],
   );
 
-  const openSettings = useCallback(() => {
+  const openSettings = useCallback((page) => {
     try {
-      bridge?.setMode?.("settings");
+      bridge?.setMode?.("settings", typeof page === "string" ? page : "");
     } catch (_e) {}
   }, [bridge]);
 
@@ -182,8 +182,9 @@ export default function CobrowserChromeRoot() {
     },
     [bridge, dismiss],
   );
-  const proxyKind = (p) =>
-    p.type === "direct" ? "直连" : p.type === "auto" ? "自动切换" : p.type === "pac" ? "PAC" : `${p.type} ${p.host || ""}:${p.port || ""}`;
+  /** 副标题：只有固定代理才值得再标一行地址；direct/auto/pac 的名字本身已经说明了一切
+   *  （否则会出现"自动切换自动切换"这种重复）。 */
+  const proxyKind = (p) => (p.type === "http" || p.type === "socks5" ? `${p.type} ${p.host || ""}:${p.port || ""}` : "");
 
   const zoomAtMin = zoom <= ZOOM_LADDER[0] + 1e-6;
   const zoomAtMax = zoom >= ZOOM_LADDER[ZOOM_LADDER.length - 1] - 1e-6;
@@ -198,7 +199,36 @@ export default function CobrowserChromeRoot() {
     return (
       <>
         {styleTag}
-        <CobrowserSettingsModal onClose={dismiss} />
+        <CobrowserSettingsModal onClose={dismiss} initialPage={(present && present.settingsPage) || ""} />
+      </>
+    );
+  }
+
+  // proxy 模式：功能区那颗代理按钮的下拉。情景一行一个，末尾一条「设置…」直接落到代理页。
+  if (mode === "proxy") {
+    return (
+      <>
+        {styleTag}
+        <div className="cbchrome-pad" onMouseDown={dismiss} />
+        <div className="cbchrome-menu">
+          {proxy.profiles.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              className={`cbchrome-proxy${p.id === proxy.currentProfileId ? " is-on" : ""}`}
+              onClick={() => pickProxy(p.id)}
+              title={proxyKind(p) || p.name}
+            >
+              <span className="dot" />
+              <span className="grow">{p.name}</span>
+              <span className="kind">{proxyKind(p)}</span>
+            </button>
+          ))}
+          <div className="cbchrome-sep" />
+          <button type="button" className="cbchrome-item" onClick={() => openSettings("proxy")}>
+            设置…
+          </button>
+        </div>
       </>
     );
   }
@@ -239,29 +269,8 @@ export default function CobrowserChromeRoot() {
             </button>
           </span>
         </div>
-        {proxy.profiles.length > 1 ? (
-          <>
-            <div className="cbchrome-sep" />
-            <div className="cbchrome-row">
-              <span className="cbchrome-lbl">代理</span>
-            </div>
-            {proxy.profiles.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                className={`cbchrome-proxy${p.id === proxy.currentProfileId ? " is-on" : ""}`}
-                onClick={() => pickProxy(p.id)}
-                title={proxyKind(p)}
-              >
-                <span className="dot" />
-                <span className="grow">{p.name}</span>
-                <span className="kind">{p.type === "direct" ? "" : proxyKind(p)}</span>
-              </button>
-            ))}
-          </>
-        ) : null}
         <div className="cbchrome-sep" />
-        <button type="button" className="cbchrome-item" onClick={openSettings}>
+        <button type="button" className="cbchrome-item" onClick={() => openSettings("")}>
           设置…
         </button>
       </div>

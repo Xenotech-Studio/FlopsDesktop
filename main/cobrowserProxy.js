@@ -37,6 +37,8 @@ const DIRECT_PROFILE = { id: "direct", name: "直连", type: "direct" };
 
 let deps = { getPartition: () => "persist:flopsbrowser", onChange: () => {} };
 let state = { profiles: [], currentProfileId: "direct" };
+/** 地址栏功能区那颗按钮显不显示。只管显示，不影响代理本身（设置页永远可编辑）。 */
+let buttonEnabled = false;
 let applied = { key: "", pac: "" };
 
 // ── 规范化 ───────────────────────────────────────────────────────────────────
@@ -222,9 +224,12 @@ function wireAuth() {
 
 function loadFromSettings() {
   try {
-    state = normalizeConfig(settings.readWindowCloseSetting().cobrowserProxy);
+    const st = settings.readWindowCloseSetting();
+    state = normalizeConfig(st.cobrowserProxy);
+    buttonEnabled = st.cobrowserProxyButton === true;
   } catch (_e) {
     state = { profiles: [], currentProfileId: "direct" };
+    buttonEnabled = false;
   }
 }
 
@@ -243,7 +248,20 @@ function publicState() {
       builtin: p.id === "direct",
     })),
     currentProfileId: state.currentProfileId,
+    buttonEnabled,
   };
+}
+
+/** 功能区那颗按钮的显隐。落盘 + 广播（地址栏那一行要跟着出现/消失）。 */
+function setButtonEnabled(v) {
+  buttonEnabled = !!v;
+  try {
+    settings.writeWindowCloseSetting({ cobrowserProxyButton: buttonEnabled });
+  } catch (_e) {}
+  try {
+    deps.onChange(publicState());
+  } catch (_e) {}
+  return buttonEnabled;
 }
 
 /** 启动时调一次：读盘 → 挂认证钩子 → 把上次那个情景应用回去（重启保持）。 */
@@ -283,6 +301,10 @@ async function saveProfiles(rawProfiles, rawCurrent) {
 
 function registerIpcHandlers(ipcMain) {
   ipcMain.handle("cobrowserProxy:getState", () => publicState());
+  ipcMain.handle("cobrowserProxy:setButtonEnabled", (_e, payload) => {
+    setButtonEnabled(payload && payload.enabled);
+    return { ok: true, state: publicState() };
+  });
   ipcMain.handle("cobrowserProxy:setCurrent", async (_e, payload) => {
     const ok = await setCurrentProfile(payload && payload.profileId);
     return { ok, state: publicState() };
@@ -311,6 +333,7 @@ module.exports = {
   registerIpcHandlers,
   publicState,
   setCurrentProfile,
+  setButtonEnabled,
   saveProfiles,
   // 纯函数，给单测用
   __test__: { compileAutoPac, normalizeConfig, normalizeProfile, normalizeRule, guessRuleKind, proxyConfigOf, pacTargetOf },
