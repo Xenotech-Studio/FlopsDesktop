@@ -80,7 +80,7 @@ import {
 import { useCocoderDeviceList } from "../cocoder-ui-core/lib/useCocoderDeviceList.js";
 import { cocoderPrefKey, splitCocoderPrefKeys } from "../cocoder-ui-core/lib/cocoderLayoutPrefs.js";
 import { isGitTabKey, gitTabKeyFor, parseGitTabKey } from "../cocoder-ui-core/lib/cocoderGitTab.js";
-import { isLensTabKey, lensTabKeyFor, parseLensTabKey } from "../cocoder-ui-core/lib/cocoderLensTab.js";
+import { isLensTabKey, lensTabKeyFor, lensPendingTabKeyFor, parseLensTabKey } from "../cocoder-ui-core/lib/cocoderLensTab.js";
 import SidebarModeSwitcher from "./SidebarModeSwitcher.jsx";
 import CowriterFlowDocTreeSidebar from "./CowriterFlowDocTreeSidebar.jsx";
 import CoplannerProjectTreeSidebar from "./CoplannerProjectTreeSidebar.jsx";
@@ -3902,15 +3902,21 @@ function ChatConversationPanel({
     if (k && isGitTabKey(k)) closeCocoderFile(k);
   }, [closeCocoderFile]);
 
-  /** 文件树目录菜单「磁盘透镜」→ 以一条普通 tab 打开 treemap 面板（key=lens:{deviceId}:{absPath}）。
-   *  照 openCocoderGitGraph 同一套：已开则复用切换、否则追加激活，落库 open_files。 */
+  /** 文件树目录菜单「磁盘透镜」→ 以一条普通 tab 打开 treemap 面板。新开（右键的目录此前没有
+   *  对应 tab）一律走待确认态 key（lensp:{deviceId}:{absPath}）——CocoderDiskLensView 挂载即
+   *  自动弹「选择扫描目标」弹窗，而非直接续扫；用户确认后 confirmCocoderDiskLensTarget 把 tab
+   *  key 换成已确认态。已开的 tab（待确认或已确认，两种态都要认）直接复用切换、不重新弹窗/
+   *  不建重复 tab——这是「关闭 tab 再重开」与「同一 tab 内再次右键同目录」的分野：前者 key
+   *  已经随关闭被清出列表，故下面两个 includes 都会落空，走「新开」分支重新弹窗。 */
   const openCocoderDiskLens = useCallback(
     (deviceId, path) => {
       const dev = String(deviceId || "").trim();
       const p = String(path || "").trim();
       if (!dev || !p) return;
-      const key = lensTabKeyFor(dev, p);
+      const confirmedKey = lensTabKeyFor(dev, p);
+      const pendingKey = lensPendingTabKeyFor(dev, p);
       const prev = cocoderOpenFileKeysRef.current;
+      const key = prev.includes(confirmedKey) ? confirmedKey : prev.includes(pendingKey) ? pendingKey : pendingKey;
       const list = prev.includes(key) ? prev : [...prev, key];
       setCocoderOpenFileKeys(list);
       setCocoderActiveFileKey(key);
@@ -3923,6 +3929,29 @@ function ChatConversationPanel({
     const k = String(cocoderActiveFileKeyRef.current || "").trim();
     if (k && isLensTabKey(k)) closeCocoderFile(k);
   }, [closeCocoderFile]);
+  /** 「选择扫描目标」弹窗确认（首次开 tab 自动弹出 / 顶栏「重新选择根目录」主动重开）：把
+   *  oldKey（待确认态或已确认态，都可能）换成 confirmedKey = lens:{dev}:{absPath}——确认的
+   *  目标未必等于右键原路径（用户可在弹窗里改），所以不能简单去掉 lensp: 前缀了事，必须整个
+   *  重算。换成的 confirmedKey 若与列表里另一条已存在的 tab 撞了（重选到了一个已经开着的
+   *  目录），丢弃这条（避免同目标开两条 tab），直接切到已存在那条。落库后下次刷新，这条 tab
+   *  会恢复成已确认态、直接续扫，不再弹窗。 */
+  const confirmCocoderDiskLensTarget = useCallback(
+    (oldKey, deviceId, path) => {
+      const ok = String(oldKey || "").trim();
+      const dev = String(deviceId || "").trim();
+      const p = String(path || "").trim();
+      if (!ok || !dev || !p) return;
+      const prev = cocoderOpenFileKeysRef.current;
+      if (!prev.includes(ok)) return; // 确认送达前这条 tab 已被关闭（竞态）：忽略
+      const confirmedKey = lensTabKeyFor(dev, p);
+      const collides = confirmedKey !== ok && prev.includes(confirmedKey);
+      const list = collides ? prev.filter((k) => k !== ok) : prev.map((k) => (k === ok ? confirmedKey : k));
+      setCocoderOpenFileKeys(list);
+      setCocoderActiveFileKey(confirmedKey);
+      persistCocoderLayout(cocoderOpenProjectIdsRef.current, cocoderActiveProjectIdRef.current, list, confirmedKey);
+    },
+    [persistCocoderLayout],
+  );
 
   /** 点终端面板 tab 切换激活终端：同步写 ref 并落库 active_term（重开会话恢复到同一个终端）。 */
   const selectCocoderTerminal = useCallback(
@@ -8146,6 +8175,7 @@ function ChatConversationPanel({
             onOpenDiskLens={openCocoderDiskLens}
             lensView={isActive ? cocoderActiveLensTab : null}
             onCloseDiskLens={closeCocoderDiskLens}
+            onConfirmDiskLensTarget={confirmCocoderDiskLensTarget}
             terminals={cocoderTerminals}
             activeTermKey={cocoderActiveTermKey}
             onSelectTerminal={selectCocoderTerminal}
