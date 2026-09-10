@@ -6726,6 +6726,13 @@ class RuntimeService:
             _ = stream_sender, meta_sender, task
             a = arguments if isinstance(arguments, dict) else {}
             return self._disk_scans.stop(str(a.get("scan_id") or ""))
+        if tool_name == "local_disk_scan_delete":
+            # 用户在磁盘透镜里右键删除。path 直接按扫描树里的绝对路径匹配（**不过**
+            # _resolve_workspace_path：扫描根可以在工作区之外，节点路径本来就是扫描时
+            # 产出的绝对路径），越界防护由 delete_path 用扫描根做严格子树判定。
+            _ = stream_sender, meta_sender, task
+            a = arguments if isinstance(arguments, dict) else {}
+            return self._disk_scans.delete_path(str(a.get("scan_id") or ""), str(a.get("path") or ""))
         if tool_name == "local_write_file":
             return self.write_workspace_text(arguments)
         if tool_name == "local_edit_file":

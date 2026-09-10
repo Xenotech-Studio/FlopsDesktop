@@ -28,13 +28,18 @@
   st_blocks，退化为逻辑大小 st_size。
 - 权限错误 / 跨设备边界 / symlink：per-entry 吸收成一个独立的叶子节点，绝不中断兄弟节点
   或整个扫描（对齐 local_delete 的 _preflight_delete_stats catch-and-continue 惯例）。
+- 删除（delete_path）：用户在透镜里右键删掉一个矩形。真删完之后就地做**树手术**（摘节点 +
+  沿祖先链扣账），而不是重扫——1T 的盘重扫一次要几分钟，为删一个文件重来一遍不可接受。
+  与扫描线程并发安全见 delete_path / _detach_locked 的注释。
 
 注册表挂在单个 RuntimeService 实例上（不是跨执行端/跨进程共享的全局单例）：执行端进程
 重启，正在跑的扫描天然消失，前端靠 snapshot 返回 unknown scan_id 感知需要重开。
 """
 from __future__ import annotations
 
+import errno
 import os
+import shutil
 import stat as stat_module
 import threading
 import time
@@ -78,6 +83,9 @@ _MIN_RENDER_FRACTION = 1.0 / 20000.0
 # 前端应在 lens tab 关闭时调用 disk_scan_stop 主动释放；万一没调到（浏览器崩溃等），
 # 靠这个 TTL 在下次 start() 时顺手清掉陈旧的非 scanning 记录，避免无界累积。
 _STALE_RETENTION_SECONDS = 1800.0
+# 沿 parent 往上找根时的步数上限（_is_detached）。真实路径深度远够不着，纯粹是防御性护栏：
+# 万一哪天有人把树连成环，宁可当作「没被摘掉」照常扫，也不能把 walker 线程转死在这里。
+_ANCESTOR_WALK_GUARD = 4096
 
 _SCAN_EXECUTOR = ThreadPoolExecutor(max_workers=_SCAN_POOL_WORKERS, thread_name_prefix="disk-scan")
 
@@ -169,6 +177,82 @@ def _complete_locked(node: _Node) -> None:
         if parent.pending > 0 or not parent.expanded:
             return
         n = parent
+
+
+def _is_detached(node: _Node, root: _Node) -> bool:
+    """node 是否已被 delete_path 从活树上摘掉（它自己或某个祖先断了链）。
+
+    无锁读：只沿 parent 往上走。与并发删除擦肩而过时最坏情况是白扫一个刚被删掉的目录一次
+    （scandir 直接 ENOENT，吸收成 error 节点挂在已经断链的子树上，不影响活树的账）——
+    换来的是不必为每次目录展开去抢 state.lock。CPython 里 __slots__ 属性的读写本身是原子的。
+    """
+    n = node
+    for _ in range(_ANCESTOR_WALK_GUARD):
+        if n is root:
+            return False
+        parent = n.parent
+        if parent is None:
+            return True
+        n = parent
+    return False
+
+
+def _detach_locked(state: "_ScanState", node: _Node) -> int:
+    """把一个已经从磁盘上删掉的节点从树上摘除，并修正祖先的账。调用方须已持有 state.lock。
+
+    返回从祖先身上扣掉的字节数（前端拿来显示「已释放 X」）。重复调用是幂等的（第二次
+    node.parent 已经是 None，直接返回 0）—— 两个客户端同时删同一个路径不会把账扣两遍。
+
+    账怎么扣，取决于这个节点的尺寸**有没有已经冒泡上去**（见 _complete_locked）：
+    - 未完成的目录：dir 的 size 只在完成的那一刻才加给父亲，此刻父亲身上根本没有它的账，
+      欠的只是「还差几个子目录完成」一笔 —— 减 pending，减到 0 就轮到父亲完成、继续往上冒泡。
+      （否则这条链上的 pending 永远归不了零，整棵树再也到不了 done。）
+    - 已完成的节点（文件 / 软链 / 扫完的目录）：size 已经加进父亲，并且沿着「父亲也已完成」
+      的链一路加到了更上层 —— 所以从父亲开始逐级扣，扣到第一个**未完成**的祖先为止（再往上
+      本来就还没收到这笔账）。
+    """
+    parent = node.parent
+    if parent is None:
+        return 0  # 已经被摘过 / 本身就是扫描根（调用方拒绝删根）
+    if parent.children.get(node.name) is node:
+        del parent.children[node.name]
+    # 断链必须发生在改账之前：被删子树里可能还有 walker 在跑，它们完成时的冒泡沿 parent
+    # 往上走，走到这里就是终点（parent=None），绝不会再加回活树上。
+    node.parent = None
+    if node.kind == "dir" and not node.complete:
+        parent.pending -= 1
+        if parent.pending <= 0 and parent.expanded and not parent.complete:
+            _complete_locked(parent)
+        state.bump()
+        return 0
+    freed = max(0, int(node.size))
+    cur: Optional[_Node] = parent
+    while cur is not None and freed:
+        cur.size -= freed
+        if not cur.complete:
+            break
+        cur = cur.parent
+    state.bump()
+    return freed
+
+
+def _delete_error(exc: OSError, path: str) -> Dict[str, Any]:
+    """OSError → 结构化错误。reason 是给前端分类提示用的稳定码（前端不解析 errno/英文文案）。"""
+    eno = getattr(exc, "errno", None)
+    if eno in (errno.EACCES, errno.EPERM, errno.EROFS):
+        reason = "permission"
+    elif eno == errno.ENOENT:
+        reason = "not_found"
+    elif eno in (errno.EBUSY, errno.ETXTBSY, errno.ENOTEMPTY):
+        reason = "busy"
+    else:
+        reason = "io"
+    # 出错的可能是 rmtree 递归到的某个子路径（exc.filename），带上更有助于定位。
+    failed_at = getattr(exc, "filename", None)
+    out: Dict[str, Any] = {"ok": False, "reason": reason, "error": str(exc), "path": path}
+    if failed_at and str(failed_at) != path:
+        out["failed_at"] = str(failed_at)
+    return out
 
 
 def _make_child_node(entry: "os.DirEntry", stay_on_device: bool, root_dev: Optional[int]) -> _Node:
@@ -283,6 +367,10 @@ class _ScanState:
         self.stop_event = threading.Event()
         base_name = os.path.basename(root_path.rstrip("/\\")) or root_path
         self.root_node = _Node(base_name, root_path, "dir")
+        # 正在删除中的路径（delete_path 的占位），由 self.lock 保护。两个客户端同时删同一棵
+        # 子树时，慢的那个会在半路撞上快的那个正在删的目录，报出一个「删了一半」的假故障 ——
+        # 有这个占位就能提前把它挡成一句「正在删除中」。
+        self.deleting: set = set()
         self.created_at = time.time()
         self.last_touch = self.created_at
 
@@ -450,6 +538,9 @@ class _ParallelWalker:
     def _expand(self, node: _Node, new_dirs: List[_Node]) -> int:
         """展开一个目录：把新发现的子目录追加进 new_dirs，返回处理了多少个目录项。"""
         state = self._state
+        # 队列里可能躺着刚被用户删掉的整棵子树：别再花 scandir 去证实它没了。
+        if _is_detached(node, state.root_node):
+            return 0
         try:
             with os.scandir(node.path) as it:
                 entries = list(it)
@@ -558,6 +649,131 @@ class DiskScanRegistry:
             return {"ok": True, "already_gone": True}
         state.stop_event.set()
         return {"ok": True}
+
+    def delete_path(self, scan_id: str, path: str) -> Dict[str, Any]:
+        """永久删除扫描树里的一个节点：文件/软链 os.unlink（不跟随），目录 shutil.rmtree。
+
+        这是**用户在磁盘透镜里右键点删除**的落点，不是模型工具：不走 local_delete 那套
+        「云端复核 + __double_check_approved」链（人自己点的，UI 上另有一次确认弹窗），
+        但 local_delete 的另外两条硬约束原样保留：
+        - 目标必须落在扫描根**之下**（严格子树；扫描根自己拒删，对齐 delete_workspace_path 的
+          "Refusing to delete workspace root directory" —— 根没了这次扫描也就没有根了）；
+        - 一切 OSError 吸收成结构化 {"ok": False, "reason": ...} 返回，绝不上抛。
+
+        与扫描本身不同，删除是同步跑完才回包的（调用方要等结果），因此**会**占住一个 WS 工具
+        分发线程直到 rmtree 结束 —— 与 local_delete 同惯例，用户手动触发、频次极低，可接受。
+
+        并发（扫描仍在跑时删）：真正的 unlink/rmtree 在**锁外**做（rmtree 一棵大树可能要几秒，
+        持锁会把所有 walker 一起堵死），删完再持锁做树手术，且届时**重读**节点的
+        complete/size —— 所以「walker 恰好在我们删的同时把这个目录标成完成/error 并冒泡了」
+        这类竞态天然被吸收：手术看到的是那一刻的真实账。反过来，walker 在被删子树里
+        scandir 撞 ENOENT 也只是在一棵马上要断链的子树里记个 error 叶子，不污染活树。
+        """
+        with self._lock:
+            state = self._scans.get(scan_id)
+        if state is None:
+            return {"ok": False, "reason": "unknown_scan", "error": f"unknown scan_id: {scan_id}"}
+        target = str(path or "").strip()
+        if not target:
+            return {"ok": False, "reason": "bad_request", "error": "path is required"}
+
+        with state.lock:
+            node = self._find_node_locked(state, target)
+            if node is state.root_node:
+                return {
+                    "ok": False,
+                    "reason": "is_scan_root",
+                    "error": "refusing to delete the scan root; 换一个扫描目标再删",
+                    "path": target,
+                }
+            if node is None:
+                # 越界（不在扫描根之下）和「还没扫到 / 已经不在树里」要分开报：前者是安全边界，
+                # 后者只是时序，前端提示完全不同。
+                if not _is_under(state.root_path, target):
+                    return {
+                        "ok": False,
+                        "reason": "outside_scan_root",
+                        "error": f"path is outside the scan root: {target}",
+                        "path": target,
+                    }
+                return {
+                    "ok": False,
+                    "reason": "not_in_tree",
+                    "error": f"path is not in the current scan tree: {target}",
+                    "path": target,
+                }
+            if node.kind == "error":
+                # 权限不足扫不到 / 跨设备挂载点：树里连尺寸都不准，更不该在这里递归删。
+                return {
+                    "ok": False,
+                    "reason": "unsupported_node",
+                    "error": "这个节点扫描时就没能读取（权限或挂载点），不支持在透镜里删除",
+                    "path": target,
+                }
+            kind = node.kind
+            name = node.name
+            # 往下一律用树里的规范路径（就是前端右键那个节点的 path），而不是入参那串：
+            # 校验过的是它，删的也该是它。
+            target = node.path
+            conflict = any(
+                d == target or _is_under(d, target) or _is_under(target, d) for d in state.deleting
+            )
+            if conflict:
+                # 同一棵子树上已经有一次删除在跑（另一个客户端 / 另一个窗口）。让它删完就是了 ——
+                # 两个 rmtree 撞在一起只会让慢的那个在半路撞上 ENOENT，报出一个假的「删了一半」。
+                return {"ok": False, "reason": "in_progress", "error": "该路径正在删除中", "path": target}
+            state.deleting.add(target)
+
+        try:
+            return self._delete_resolved(state, node, target, kind, name)
+        finally:
+            with state.lock:
+                state.deleting.discard(target)
+
+    @staticmethod
+    def _delete_resolved(state: _ScanState, node: _Node, target: str, kind: str, name: str) -> Dict[str, Any]:
+        """delete_path 校验通过之后的后半段：锁外真删 + 持锁做树手术。"""
+        try:
+            st = os.lstat(target)
+        except FileNotFoundError:
+            # 磁盘上早就没了（别处删过 / 上一次删除只是回包丢了）：不算失败，照旧做树手术让视图追上。
+            with state.lock:
+                freed = _detach_locked(state, node)
+            return {"ok": True, "already_gone": True, "path": target, "name": name, "kind": kind, "freed_bytes": freed}
+        except OSError as e:
+            return _delete_error(e, target)
+
+        mode = st.st_mode
+        actual = "symlink" if stat_module.S_ISLNK(mode) else ("dir" if stat_module.S_ISDIR(mode) else "file")
+        if actual != kind:
+            # 扫描之后类型变了（目录被换成软链等）。宁可让用户重扫一次，也不能拿「树里是文件」
+            # 的心智去 rmtree 一棵现在才出现的目录。
+            return {
+                "ok": False,
+                "reason": "type_changed",
+                "error": f"磁盘上的类型已变化（树里是 {kind}，现在是 {actual}），请重新扫描后再删",
+                "path": target,
+            }
+
+        try:
+            if actual == "dir":
+                # rmtree 拒绝对软链动手（且 POSIX 上走 fd-based 递归），上面的 lstat 判型只是
+                # 让错误更早、更好读，真正的防线在 rmtree 自己。
+                shutil.rmtree(target)
+            else:
+                os.unlink(target)  # 软链删链接本身，绝不跟随到目标
+        except OSError as e:
+            if os.path.lexists(target):
+                # 目录删了一半失败（典型：里面某个子目录没权限）——树里的尺寸随之失真，
+                # 但**不做**手术：此刻没有任何可靠依据算得出还剩多少，交给用户重扫。
+                out = _delete_error(e, target)
+                out["partial"] = actual == "dir"
+                return out
+            # 报了错但目标其实已经没了：按成功走完手术。
+
+        with state.lock:
+            freed = _detach_locked(state, node)
+        return {"ok": True, "path": target, "name": name, "kind": kind, "freed_bytes": freed}
 
     # ---- 内部 ----
 
