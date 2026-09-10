@@ -61,7 +61,8 @@
 }
 
 .executor-pill-panel {
-  width: 320px;
+  /* 顶部「<下拉框> 上的后台任务： 包含其他对话 []」压成一行，需要比原来 320px 多点横向余量 */
+  width: 300px;
   padding: 12px 14px;
   background: var(--color-bg, #fff);
   border: 1px solid var(--color-border, #d1d5db);
@@ -72,40 +73,27 @@
   line-height: 1.4;
 }
 
-.executor-pill-panel-header {
+/* 顶部唯一一行：「<下拉框> 上的后台任务：  包含其他对话 []」。
+   下拉框可被挤压（min-width:0），文案与复选框都不换行，复选框靠右。 */
+.executor-pill-scope-row {
   display: flex;
   align-items: center;
-  gap: 8px;
-  margin-bottom: 8px;
-}
-
-.executor-pill-online-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  flex: 0 0 auto;
-}
-
-.executor-pill-online-dot.is-online {
-  background: #10b981;
-}
-
-.executor-pill-online-dot.is-offline {
-  background: #9ca3af;
-}
-
-.executor-pill-online-dot.is-unknown {
-  background: #d1d5db;
-}
-
-/* 顶部执行端下拉（选择要查看哪台在线执行端的后台任务） */
-.executor-pill-select-row {
+  gap: 4px;
   margin: -2px 0 8px;
+  font-size: 12px;
+  color: var(--color-text-muted, #6b7280);
+}
+
+.executor-pill-scope-text {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 .executor-pill-select {
-  width: 100%;
-  padding: 4px 8px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 120px;
+  padding: 3px 6px;
   border: 1px solid var(--color-border, #d1d5db);
   border-radius: 6px;
   background: var(--color-bg, #fff);
@@ -178,21 +166,6 @@
   min-width: 0;
 }
 
-.executor-pill-device-name {
-  font-weight: 500;
-  flex: 1 1 auto;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-}
-
-.executor-pill-online-text {
-  color: var(--color-text-muted, #6b7280);
-  font-size: 12px;
-  flex: 0 0 auto;
-}
-
 .executor-pill-error {
   margin-bottom: 8px;
   padding: 6px 8px;
@@ -202,19 +175,33 @@
   font-size: 12px;
 }
 
-.executor-pill-tasks-header {
+/* 「包含其他对话」过滤开关：内联在顶部那一行右端，文字在前、复选框在后 */
+.executor-pill-conv-filter {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  margin-bottom: 6px;
-  font-size: 12px;
+  gap: 4px;
+  margin-left: auto;
+  flex: 0 0 auto;
+  font-size: 11px;
+  white-space: nowrap;
   color: var(--color-text-muted, #6b7280);
+  cursor: pointer;
+  user-select: none;
 }
 
-.executor-pill-tasks-count {
-  font-variant-numeric: tabular-nums;
-  font-weight: 500;
+.executor-pill-conv-filter:hover {
   color: var(--color-text-strong, #111827);
+}
+
+/* 宿主 app.css 有全局 `input { min-height: 36px }`，不归零会把复选框撑成 36px 高把整行顶开。 */
+.executor-pill-conv-filter-box {
+  min-height: 0;
+  width: 12px;
+  height: 12px;
+  margin: 0;
+  flex: none;
+  accent-color: var(--color-accent, #2563eb);
+  cursor: pointer;
 }
 
 .executor-pill-task-list {

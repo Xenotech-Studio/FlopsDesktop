@@ -78,46 +78,45 @@ function taskStatusBadge(t) {
 
 /**
  * 面板主体。已从「按对话设备开 tab」改为「顶部下拉选设备 + 单列表」。
- * tasks 为归一化条目 [{ task, deviceId, deviceName }]（单设备模式=该设备任务；全部模式=各在线设备任务合并）。
+ * tasks 为归一化条目 [{ task, deviceId, deviceName }]（单设备模式=该设备任务；全部模式=各在线设备任务合并），
+ * 且已按对话过滤过——下拉挑设备、复选框挑对话，两者正交。
+ * 顶部只留一行：「<下拉框> 上的后台任务：  包含其他对话 [ ]」——设备名/在线态都由下拉框自身表达
+ * （离线设备的选项带「（离线）」后缀），运行中条数看列表本身，故不再单开标题行与计数行。
  */
 function DevicePanelContent({
   selectEl,
-  headerName,
-  headerOnline, // true | false | null(全部模式)
-  headerStatusText,
   error,
   loading,
   tasks,
   showDeviceOnCard,
   fetchedAt,
   emptyHint,
+  showConvFilter,
+  onlyThisConv,
+  onToggleOnlyThisConv,
   onOpenTask,
 }) {
-  const runningCount = useMemo(
-    () => tasks.filter((e) => String(e?.task?.status || "").toLowerCase() === "running").length,
-    [tasks],
-  );
-
   return (
     <>
-      {selectEl}
-      <div className="executor-pill-panel-header">
-        <span
-          className={`executor-pill-online-dot ${
-            headerOnline === true ? "is-online" : headerOnline === false ? "is-offline" : "is-unknown"
-          }`}
-          aria-hidden="true"
-        />
-        <span className="executor-pill-device-name" title={headerName}>
-          {headerName || "执行端"}
-        </span>
-        <span className="executor-pill-online-text">{headerStatusText}</span>
+      <div className="executor-pill-scope-row">
+        {selectEl}
+        <span className="executor-pill-scope-text">后台：</span>
+        {showConvFilter ? (
+          <label
+            className="executor-pill-conv-filter"
+            title="勾选后同时显示其它对话发起的后台任务；不勾选只看当前这个对话"
+          >
+            <span>其他对话</span>
+            <input
+              type="checkbox"
+              className="executor-pill-conv-filter-box"
+              checked={!onlyThisConv}
+              onChange={(ev) => onToggleOnlyThisConv?.(!ev.target.checked)}
+            />
+          </label>
+        ) : null}
       </div>
       {error ? <div className="executor-pill-error">读取失败：{error}</div> : null}
-      <div className="executor-pill-tasks-header">
-        <span>正在跑的后台任务</span>
-        <span className="executor-pill-tasks-count">{runningCount}</span>
-      </div>
       {tasks.length > 0 ? (
         <ul className="executor-pill-task-list">
           {tasks.map((e) => {
@@ -174,6 +173,7 @@ function DevicePanelContent({
  */
 const ALL_DEVICES = "__all__";
 const SELECTED_DEVICE_STORAGE_KEY = "flops.executorPill.selectedDevice";
+const ONLY_THIS_CONV_STORAGE_KEY = "flops.executorPill.onlyThisConv";
 
 function readStoredSelection() {
   try {
@@ -184,7 +184,20 @@ function readStoredSelection() {
   }
 }
 
-export default function ComposerExecutorPill({ deviceIds, coreApi, active = false }) {
+function readStoredOnlyThisConv() {
+  try {
+    return window.localStorage.getItem(ONLY_THIS_CONV_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export default function ComposerExecutorPill({
+  deviceIds,
+  coreApi,
+  active = false,
+  conversationId = "",
+}) {
   const ids = useMemo(
     () => (Array.isArray(deviceIds) ? deviceIds.filter((x) => typeof x === "string" && x.trim()) : []),
     [deviceIds],
@@ -195,6 +208,9 @@ export default function ComposerExecutorPill({ deviceIds, coreApi, active = fals
   const [selectedDev, setSelectedDev] = useState(
     () => readStoredSelection() || ids[0] || ALL_DEVICES,
   );
+  // 「只看本对话」：面板级过滤，与设备下拉正交（下拉挑设备，它挑对话）。记忆到 localStorage。
+  // 注意 UI 上的复选框是它的反面（「包含其他对话」= !onlyThisConv），存储与语义仍以本变量为准。
+  const [onlyThisConv, setOnlyThisConv] = useState(readStoredOnlyThisConv);
   const [detailTask, setDetailTask] = useState(null); // { deviceId, deviceName, task }
   const refreshTimerRef = useRef(null);
   const aliveRef = useRef(true);
@@ -294,6 +310,15 @@ export default function ComposerExecutorPill({ deviceIds, coreApi, active = fals
     }
   }, [selectedDev]);
 
+  // 记忆「只看本对话」开关。
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(ONLY_THIS_CONV_STORAGE_KEY, onlyThisConv ? "1" : "0");
+    } catch {
+      /* ignore */
+    }
+  }, [onlyThisConv]);
+
   // 首次拿到在线设备列表后校正默认值：记忆项若已不在线且非本对话设备，回落到本对话首台 / 全部。
   // 只校正一次，不覆盖用户随后的手动切换。
   useEffect(() => {
@@ -339,18 +364,30 @@ export default function ComposerExecutorPill({ deviceIds, coreApi, active = fals
 
   if (ids.length === 0) return null;
 
-  // 触发器顶上的脉冲点：仅代表「本对话设备」有 running 任务——浏览其它设备不影响它。
-  const anyRunning = ids.some((did) => {
+  // 触发器上的数字与脉冲点：都只看「本对话设备」上正在跑的后台任务——浏览其它设备 / 切过滤都不影响它。
+  const runningTaskCount = ids.reduce((n, did) => {
     const tasks = stateByDev[did]?.data?.tasks;
-    return Array.isArray(tasks) && tasks.some((t) => String(t?.status || "").toLowerCase() === "running");
-  });
+    if (!Array.isArray(tasks)) return n;
+    return n + tasks.filter((t) => String(t?.status || "").toLowerCase() === "running").length;
+  }, 0);
+  const anyRunning = runningTaskCount > 0;
 
   // 归一化当前视图任务：单设备=该设备任务；全部=各在线设备任务合并（卡片标注设备）。
-  const viewTasks = displayedIds.flatMap((did) => {
+  const allViewTasks = displayedIds.flatMap((did) => {
     const d = stateByDev[did]?.data;
     const arr = Array.isArray(d?.tasks) ? d.tasks : [];
     return arr.map((t) => ({ task: t, deviceId: did, deviceName: d?.device_name || did }));
   });
+
+  // 「只看本对话」过滤：执行端 bg task 记录自带 conversation_id（bg_task_registry 落库、
+  // local_task_list 原样透传），故纯前端即可过滤，不必额外请求。没有 cid（欢迎态）时不提供过滤。
+  const convId = String(conversationId || "").trim();
+  const canFilterByConv = !!convId;
+  const viewTasks =
+    onlyThisConv && canFilterByConv
+      ? allViewTasks.filter((e) => String(e.task?.conversation_id || "") === convId)
+      : allViewTasks;
+  const hiddenByConvCount = allViewTasks.length - viewTasks.length;
   const viewLoading = displayedIds.some((did) => !!stateByDev[did]?.loading && !stateByDev[did]?.data);
   const viewFetchedAt = displayedIds
     .map((did) => stateByDev[did]?.data?.fetched_at)
@@ -364,59 +401,51 @@ export default function ComposerExecutorPill({ deviceIds, coreApi, active = fals
       (stateByDev[selectedDev]?.data?.ok === false ? stateByDev[selectedDev].data.error || "未知错误" : null)
     : null;
 
-  const headerName = isAll ? "全部在线执行端" : singleData?.device_name || selectedDev;
-  const headerOnline = isAll ? null : singleData ? !!singleData.online : null;
-  const headerStatusText = isAll
-    ? `${onlineIds.length} 台在线`
-    : singleData == null
-      ? viewLoading
-        ? "加载中…"
-        : "—"
-      : singleData.online
-        ? "在线"
-        : "离线";
-  const emptyHint = isAll
-    ? viewLoading
-      ? "加载中…"
-      : "所有在线执行端暂无运行中的后台任务"
-    : singleData?.online === false
-      ? "执行端离线"
-      : viewLoading
-        ? "加载中…"
-        : "暂无运行中的后台任务";
+  // 过滤把非空列表清空时，明确说是过滤造成的——否则会被误读成「执行端上没任务」。
+  const emptyHint =
+    hiddenByConvCount > 0 && allViewTasks.length > 0
+      ? `本对话暂无运行中的后台任务（已隐藏 ${hiddenByConvCount} 条其它对话的任务）`
+      : isAll
+        ? viewLoading
+          ? "加载中…"
+          : "所有在线执行端暂无运行中的后台任务"
+        : singleData?.online === false
+          ? "执行端离线"
+          : viewLoading
+            ? "加载中…"
+            : "暂无运行中的后台任务";
 
   // 下拉：全部 + 全量在线设备（本对话设备标注）；选中项若已离线仍保留一个可选项以维持受控值。
+  // 直接返回 <select>（不再包一层行容器）——它现在是顶部那一行里的第一个 flex 子项。
   const selectEl = (
-    <div className="executor-pill-select-row">
-      <select
-        className="executor-pill-select"
-        value={selectedDev || ALL_DEVICES}
-        onChange={(e) => setSelectedDev(e.target.value)}
-        title="选择要查看的执行端"
-      >
-        <option value={ALL_DEVICES}>
-          全部在线执行端{onlineIds.length ? `（${onlineIds.length}）` : ""}
+    <select
+      className="executor-pill-select"
+      value={selectedDev || ALL_DEVICES}
+      onChange={(e) => setSelectedDev(e.target.value)}
+      title="选择要查看的执行端"
+    >
+      <option value={ALL_DEVICES}>
+        全部在线执行端{onlineIds.length ? `（${onlineIds.length}）` : ""}
+      </option>
+      {onlineDevices
+        .filter((d) => d?.online)
+        .map((d) => {
+          const id = String(d?.device_id || "");
+          if (!id) return null;
+          const nm = d?.device_name || id;
+          return (
+            <option key={id} value={id}>
+              {nm}
+              {ids.includes(id) ? " · 本对话" : ""}
+            </option>
+          );
+        })}
+      {!isAll && selectedDev && !onlineIds.includes(selectedDev) ? (
+        <option value={selectedDev}>
+          {stateByDev[selectedDev]?.data?.device_name || selectedDev}（离线）
         </option>
-        {onlineDevices
-          .filter((d) => d?.online)
-          .map((d) => {
-            const id = String(d?.device_id || "");
-            if (!id) return null;
-            const nm = d?.device_name || id;
-            return (
-              <option key={id} value={id}>
-                {nm}
-                {ids.includes(id) ? " · 本对话" : ""}
-              </option>
-            );
-          })}
-        {!isAll && selectedDev && !onlineIds.includes(selectedDev) ? (
-          <option value={selectedDev}>
-            {stateByDev[selectedDev]?.data?.device_name || selectedDev}（离线）
-          </option>
-        ) : null}
-      </select>
-    </div>
+      ) : null}
+    </select>
   );
 
   const panel = (
@@ -427,15 +456,15 @@ export default function ComposerExecutorPill({ deviceIds, coreApi, active = fals
     >
       <DevicePanelContent
         selectEl={selectEl}
-        headerName={headerName}
-        headerOnline={headerOnline}
-        headerStatusText={headerStatusText}
         error={singleError}
         loading={viewLoading}
         tasks={viewTasks}
         showDeviceOnCard={isAll}
         fetchedAt={viewFetchedAt}
         emptyHint={emptyHint}
+        showConvFilter={canFilterByConv}
+        onlyThisConv={onlyThisConv}
+        onToggleOnlyThisConv={setOnlyThisConv}
         onOpenTask={(e) =>
           setDetailTask({
             deviceId: e.deviceId,
@@ -462,11 +491,13 @@ export default function ComposerExecutorPill({ deviceIds, coreApi, active = fals
       >
         <span
           className="composer-executor-pill"
-          title={ids.length === 1 ? "本对话使用过的执行端" : `本对话用过 ${ids.length} 台执行端`}
+          title={`${ids.length === 1 ? "本对话使用过的执行端" : `本对话用过 ${ids.length} 台执行端`}${
+            runningTaskCount > 0 ? ` · ${runningTaskCount} 个后台任务运行中` : ""
+          }`}
         >
           <Monitor size={14} aria-hidden="true" />
-          {ids.length > 1 ? (
-            <span className="composer-executor-pill-count">{ids.length}</span>
+          {runningTaskCount > 0 ? (
+            <span className="composer-executor-pill-count">{runningTaskCount}</span>
           ) : null}
           {anyRunning ? (
             <span
