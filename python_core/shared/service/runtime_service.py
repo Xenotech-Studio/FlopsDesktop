@@ -48,6 +48,7 @@ from ...client.remote import ClientRemote
 from ..exec_stream_sanitize import ExecStreamSanitizeState, strip_leading_pager_tui_full
 from ...executor import cursor_cli
 from ...executor import claude_cli
+from ...executor import codex_cli
 from ...executor import run_summary
 from ...executor import tree_grep
 from ...executor.remote import ExecutorRemote
@@ -972,6 +973,84 @@ def _build_claude_agent_shell_command(
     return shlex.join(argv)
 
 
+def _build_codex_agent_shell_command(
+    *,
+    exe: str,
+    sub: List[str],
+    model: str,
+    resume_session_id: Optional[str],
+    prompt: str,
+    cwd: str,
+) -> str:
+    """
+    与 _build_cursor_agent_shell_command / _build_claude_agent_shell_command 同构：交给
+    run_via_user_shell（Windows: pwsh -Login / Unix: 登录 shell PTY）。
+
+    headless 调用：``codex exec --json --skip-git-repo-check
+    --dangerously-bypass-approvals-and-sandbox -C <cwd> [-m <model>] <prompt>``。
+    ``--dangerously-bypass-approvals-and-sandbox`` 对标 Cursor 的 ``--trust``/Claude 的
+    ``bypassPermissions`` —— 执行端为用户自有可信环境，赋予全权以便自动完成任务。
+    续接是**子命令**而非旗标：``codex exec resume <thread_id> ...``，须紧跟在 ``exec`` 之后、
+    其余旗标之前。``-C <cwd>`` 显式传工作目录（codex 无隐式读进程 cwd 的约定）。
+    model 为空 / auto / default 时不传 ``-m``（用执行端 codex 的默认模型）。
+    """
+    pass_model = bool(model) and model.strip().lower() not in ("", "auto", "default")
+    if sys.platform == "win32":
+        elems: List[str] = [_powershell_single_quoted_literal(p) for p in sub]
+        if resume_session_id:
+            elems.extend(
+                [
+                    _powershell_single_quoted_literal("resume"),
+                    _powershell_single_quoted_literal(resume_session_id),
+                ]
+            )
+        elems.extend(
+            [
+                _powershell_single_quoted_literal("--json"),
+                _powershell_single_quoted_literal("--skip-git-repo-check"),
+                _powershell_single_quoted_literal("--dangerously-bypass-approvals-and-sandbox"),
+                _powershell_single_quoted_literal("-C"),
+                _powershell_single_quoted_literal(cwd),
+            ]
+        )
+        if pass_model:
+            elems.extend(
+                [
+                    _powershell_single_quoted_literal("-m"),
+                    _powershell_single_quoted_literal(model),
+                ]
+            )
+        b64 = base64.b64encode((prompt or "").encode("utf-8")).decode("ascii")
+        lines = [
+            f"$exe = {_powershell_single_quoted_literal(exe)}",
+            "$promptText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String("
+            + _powershell_single_quoted_literal(b64)
+            + "))",
+            "$arguments = @(",
+            ",\n".join(f"  {e}" for e in elems),
+            ")",
+            "$arguments += $promptText",
+            "& $exe @arguments",
+        ]
+        return "\n".join(lines)
+    argv: List[str] = [exe, *sub]
+    if resume_session_id:
+        argv.extend(["resume", resume_session_id])
+    argv.extend(
+        [
+            "--json",
+            "--skip-git-repo-check",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "-C",
+            cwd,
+        ]
+    )
+    if pass_model:
+        argv.extend(["-m", model])
+    argv.append(prompt)
+    return shlex.join(argv)
+
+
 def _safe_unzip_bytes_to_dir(zip_bytes: bytes, dest_dir: Path) -> int:
     """将 zip 字节安全解压到 dest_dir（拒绝 zip slip / ..）。"""
     dest_dir = dest_dir.resolve()
@@ -1180,6 +1259,8 @@ class RuntimeService:
             caps.append("executor.cursor.agent")
         if claude_cli.claude_cli_available():
             caps.append("executor.claude.agent")
+        if codex_cli.codex_cli_available():
+            caps.append("executor.codex.agent")
         if _detect_conda_available():
             caps.append("executor.command.conda")
         if _detect_wsl_available():
@@ -4786,6 +4867,9 @@ class RuntimeService:
                     continue
                 if not state["session_id"]:
                     sid = obj.get("session_id")
+                    if not sid and obj.get("type") == "thread.started":
+                        # codex 没有 session_id 字段，会话标识是 thread.started 事件的 thread_id。
+                        sid = obj.get("thread_id")
                     if isinstance(sid, str) and sid:
                         state["session_id"] = sid
                         self._mark_agent_session_running(agent_kind, sid)
@@ -5283,6 +5367,269 @@ class RuntimeService:
         sessions = sessions[-limit:][::-1]
         return {"ok": True, "cwd": cwd_input or ".", "sessions": sessions}
 
+    def run_codex_agent(
+        self,
+        payload: Dict[str, Any],
+        task_context: Optional[Dict[str, Any]] = None,
+        stream_sender: Optional[Any] = None,
+        task_id: Optional[str] = None,
+        meta_sender: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Run Codex CLI agent in the workspace. When stream_sender is set, streams output via stream_sender(chunk).
+
+        与 run_cursor_agent 近乎逐行同构，唯一实质差异：会话标识不是 stream-json 的 session_id，
+        而是 NDJSON 首个 ``type=="thread.started"`` 事件里的 ``thread_id``——嗅探处单独判该事件类型。
+        当 meta_sender 可用时周期性 send_meta({"agent_blocks": <快照>})，前端按主 agent 同款结构化渲染；
+        定稿落 result["agent_blocks"]。
+        """
+        exe, sub = codex_cli.resolve_codex_cli()
+        if not exe:
+            raise RuntimeErrorResponse(
+                503,
+                "Codex CLI is not available on this executor (`codex` not on PATH; install via official CLI)",
+            )
+        prompt = str(payload.get("prompt") or "").strip()
+        if not prompt:
+            raise RuntimeErrorResponse(400, "prompt is required for local_codex_agent")
+        cwd_input = str(payload.get("cwd") or "").strip()
+        stream_idle_timeout_seconds = _executor_timeout_seconds(payload.get("stream_idle_timeout_seconds"))
+        max_total_seconds = _cursor_agent_total_cap_seconds(payload.get("timeout_seconds"))
+        cwd_path = self._resolve_subagent_cwd(cwd_input)
+        if not cwd_path.exists() or not cwd_path.is_dir():
+            raise RuntimeErrorResponse(404, f"Workspace path does not exist or is not a directory: {cwd_path}")
+
+        resume_session_id = str(payload.get("resume_session_id") or "").strip() or None
+        if resume_session_id:
+            self._mark_agent_session_running("codex", resume_session_id)
+        model = str(payload.get("model") or "").strip()
+        shell_cmd = _build_codex_agent_shell_command(
+            exe=exe,
+            sub=sub,
+            model=model,
+            resume_session_id=resume_session_id,
+            prompt=prompt,
+            cwd=str(cwd_path),
+        )
+        # 异步档（服务端 track=notify/none → background=true）：交给 bg_task_registry 托管，立即返回
+        if bool(payload.get("background")):
+            return self._run_agent_background(
+                agent_kind="codex",
+                cli_mod=codex_cli,
+                payload=payload,
+                shell_cmd=shell_cmd,
+                cwd_path=cwd_path,
+                cwd_input=cwd_input,
+                prompt=prompt,
+                env=dict(os.environ),
+                resume_session_id=resume_session_id,
+                task_context=task_context,
+                task_id=task_id,
+            )
+        proc: Optional[Any] = None
+        result_holder: Dict[str, str] = {}
+        start_time = time.time()
+        stream_shared: Dict[str, Any] = {
+            "last_chunk_time": start_time,
+            "session_id": None,
+        }
+        reader_thread: Optional[threading.Thread] = None
+        use_stream = bool(stream_sender) or bool(
+            task_context
+            and isinstance(task_context, dict)
+            and str(task_context.get("task_id") or "").strip()
+            and str(task_context.get("user_id") or "").strip()
+            and str(task_context.get("device_id") or "").strip()
+        )
+        batch_interval = 0.02
+        batch_max_chars = 2048
+        line_buf: List[str] = [""]
+        batch: List[str] = []
+        batch_at = [start_time]
+        # 结构化子 agent block（与主 agent 同构）：直播经 meta_sender 推 set:{agent_blocks}，定稿落 result
+        blocks_state = codex_cli.codex_agent_blocks_init()
+        meta_at = [start_time]
+        meta_interval = 0.25
+
+        def _codex_send_blocks_snapshot(force: bool = False) -> None:
+            if not meta_sender:
+                return
+            now = time.time()
+            if not force and (now - meta_at[0]) < meta_interval:
+                return
+            meta_at[0] = now
+            try:
+                meta_sender({"agent_blocks": list(blocks_state["blocks"])})
+            except Exception:
+                pass
+
+        def _codex_flush() -> None:
+            if not batch:
+                return
+            try:
+                combined = "".join(batch)
+                batch.clear()
+                stream_sender(combined)
+                stream_shared["last_chunk_time"] = time.time()
+            except Exception:
+                pass
+            batch_at[0] = time.time()  # 重置 batch 时间以便下一轮
+
+        def _codex_chunk_sender(chunk: str) -> None:
+            line_buf[0] += chunk
+            while "\n" in line_buf[0]:
+                line, line_buf[0] = line_buf[0].split("\n", 1)
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped)
+                    if not stream_shared.get("session_id") and obj.get("type") == "thread.started":
+                        sid = obj.get("thread_id")
+                        if isinstance(sid, str) and sid:
+                            stream_shared["session_id"] = sid
+                            self._mark_agent_session_running("codex", sid)
+                    if codex_cli.codex_feed_agent_blocks(obj, blocks_state):
+                        _codex_send_blocks_snapshot()
+                    to_send = codex_cli.codex_stream_line_to_chunk(obj, stream_shared)
+                    if to_send:
+                        batch.append(to_send)
+                        now = time.time()
+                        if (
+                            now - batch_at[0] >= batch_interval
+                            or sum(len(s) for s in batch) >= batch_max_chars
+                        ):
+                            _codex_flush()
+                except (json.JSONDecodeError, TypeError):
+                    pass
+
+        stop_reader = threading.Event()
+        stream_for_shell: Optional[Any] = None
+        if use_stream and stream_sender:
+            stream_for_shell = _codex_chunk_sender
+
+        try:
+            # 与 exec_workspace_command 一致：run_via_user_shell（登录 shell / PTY + merge_noninteractive_exec_env）
+            proc, reader_thread, result_holder = run_via_user_shell(
+                shell_cmd,
+                str(cwd_path),
+                env=dict(os.environ),
+                stream_sender=stream_for_shell,
+                stop_event=stop_reader,
+                # Codex NDJSON 为 UTF-8；中文 Windows 上 preferred_pipe_decode_encoding 常为 GBK，会乱码
+                pipe_encoding="utf-8",
+            )
+            with self._active_process_lock:
+                if task_id:
+                    self._active_processes[task_id] = proc
+            reader_thread.start()
+
+            while True:
+                if task_id and task_id in self._cancelled_tool_task_ids:
+                    stop_reader.set()
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    raise RuntimeErrorResponse(499, "Codex agent task cancelled by user")
+
+                now = time.time()
+                if (now - stream_shared["last_chunk_time"]) >= stream_idle_timeout_seconds:
+                    stop_reader.set()
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    break
+                if max_total_seconds > 0 and (now - start_time) >= max_total_seconds:
+                    stop_reader.set()
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    break
+
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.2)
+
+            if reader_thread is not None and reader_thread.is_alive():
+                reader_thread.join(timeout=15)
+            if use_stream and stream_sender:
+                _codex_flush()
+            _codex_send_blocks_snapshot(force=True)
+            raw_stdout = result_holder.get("stdout", "")
+            stderr_str = (result_holder.get("stderr", "") or "")[-24000:]
+            exit_code = int(proc.returncode if proc is not None and proc.returncode is not None else -1)
+        except FileNotFoundError:
+            raise RuntimeErrorResponse(503, "`codex` executable not found on PATH") from None
+        finally:
+            self._unmark_agent_session_running("codex", resume_session_id)
+            self._unmark_agent_session_running("codex", stream_shared.get("session_id"))
+            with self._active_process_lock:
+                if task_id and task_id in self._active_processes:
+                    del self._active_processes[task_id]
+                if task_id:
+                    self._cancelled_tool_task_ids.discard(task_id)
+
+        # raw_stdout / stderr_str / exit_code 已在 try 内由 result_holder 与 proc 得到
+        # 从 NDJSON 中提取 thread_id（用于多轮 resume 与持久化），命名仍叫 session_id 供上层通用处理
+        session_id = None
+        if use_stream and stream_shared.get("session_id"):
+            session_id = stream_shared.get("session_id")
+        if not session_id:
+            session_id = codex_cli.extract_codex_session_id(raw_stdout)
+        if session_id and exit_code == 0:
+            codex_cli.persist_codex_session(cwd_path, cwd_input or ".", session_id, prompt)
+        # 从 NDJSON 中提取助手正文（agent_message item 的 text），供模型/用户使用
+        stdout_str = codex_cli.extract_codex_stream_json_text(raw_stdout)
+        if not stdout_str:
+            stdout_str = raw_stdout[-24000:]
+        else:
+            stdout_str = stdout_str[-24000:]
+        result: Dict[str, Any] = {
+            "ok": exit_code == 0,
+            "stdout": stdout_str,
+            "stderr": stderr_str,
+            "exit_code": exit_code,
+            "cwd": str(cwd_path),
+            "executor_via_user_shell": True,
+        }
+        agent_blocks = codex_cli.codex_stream_json_to_agent_blocks(raw_stdout)
+        if agent_blocks:
+            result["agent_blocks"] = agent_blocks
+        if session_id:
+            result["session_id"] = session_id
+        return result
+
+    def list_codex_agent_sessions(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """列出本执行端上、指定工作目录下已持久化的 Codex 会话（供「按描述找会话」用）。"""
+        if not codex_cli.codex_cli_available():
+            raise RuntimeErrorResponse(503, "Codex CLI is not available on this executor (`codex` not on PATH)")
+        cwd_input = str(payload.get("cwd") or "").strip()
+        limit = int(payload.get("limit") or 20)
+        limit = max(1, min(limit, 100))
+        cwd_path = self._resolve_subagent_cwd(cwd_input)
+        if not cwd_path.exists() or not cwd_path.is_dir():
+            raise RuntimeErrorResponse(404, f"Workspace path does not exist or is not a directory: {cwd_path}")
+        path = cwd_path / ".flops" / "codex_sessions.jsonl"
+        sessions: List[Dict[str, Any]] = []
+        if path.is_file():
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            sessions.append(json.loads(line))
+                        except (json.JSONDecodeError, TypeError):
+                            continue
+            except OSError:
+                pass
+        # 按时间倒序（新在前），取 limit 条
+        sessions = sessions[-limit:][::-1]
+        return {"ok": True, "cwd": cwd_input or ".", "sessions": sessions}
+
     def run_claude_agent(
         self,
         payload: Dict[str, Any],
@@ -5746,6 +6093,51 @@ class RuntimeService:
         )
         running = session_id in self._running_agent_session_ids("cursor")
         data.update({"ok": True, "agent_type": "cursor", "running": running, **selection})
+        return data
+
+    def get_codex_agent_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """读取某 codex 会话 rollout（~/.codex/sessions/YYYY/MM/DD/rollout-<ISO>-<uuid>.jsonl），按 mode
+        取子集。与 get_cursor_agent_session/get_claude_agent_session 同形：block schema 对齐 →
+        runtime/服务端/前端全部复用。payload 的 session_id 即 thread_id（文件名尾段 uuid）。"""
+        session_id = str(payload.get("session_id") or "").strip()
+        if not session_id:
+            raise RuntimeErrorResponse(400, "session_id is required for subagent_get_session")
+        cwd_input = str(payload.get("cwd") or "").strip()
+        abs_cwd: Optional[str] = None
+        if cwd_input:
+            cwd_path = self._resolve_subagent_cwd(cwd_input)
+            if cwd_path.exists() and cwd_path.is_dir():
+                abs_cwd = str(cwd_path)
+        # rounds_mode：弹窗默认 'current'（只回当前轮，最后一个真实 user 边界→末尾）；agent 自取不传→'all'。
+        _rounds_mode = str(payload.get("rounds_mode") or "all").strip().lower()
+        data = codex_cli.codex_read_native_session(abs_cwd, session_id, rounds_mode=_rounds_mode)
+        if not data:
+            return {
+                "ok": False,
+                "error": f"Codex session not found: {session_id}",
+                "session_id": session_id,
+                "agent_type": "codex",
+            }
+        all_blocks = data.pop("agent_blocks", []) or []
+
+        def _int(v, d=0):
+            try:
+                return int(v)
+            except (TypeError, ValueError):
+                return d
+
+        # 复用 claude 的 block 选择器（schema 通用：text/thinking/tool），mode=outline/range/grep/full
+        selection = claude_cli.claude_select_agent_blocks(
+            all_blocks,
+            mode=str(payload.get("mode") or "outline"),
+            offset=_int(payload.get("offset")),
+            limit=_int(payload.get("limit")),
+            tail=_int(payload.get("tail")),
+            keyword=str(payload.get("keyword") or ""),
+            context=_int(payload.get("context")),
+        )
+        running = session_id in self._running_agent_session_ids("codex")
+        data.update({"ok": True, "agent_type": "codex", "running": running, **selection})
         return data
 
     def _conv_crypto_lock(self, conversation_id: str) -> threading.Lock:
@@ -6763,7 +7155,11 @@ class RuntimeService:
             return self.local_url_to_workspace_file(arguments, meta_sender=meta_sender)
         if tool_name == "local_flowdrive_download":
             return self.flowdrive_download(arguments)
-        if tool_name in ("local_claude_agent", "local_cursor_agent") and isinstance(arguments, dict) and bool(
+        if tool_name in (
+            "local_claude_agent",
+            "local_cursor_agent",
+            "local_codex_agent",
+        ) and isinstance(arguments, dict) and bool(
             arguments.get("background")
         ):
             # 异步子 agent：task_finished 要按 conversation_id 定向回 spawner 对话，经私字段透传
@@ -6786,6 +7182,13 @@ class RuntimeService:
             return self.list_claude_agent_sessions(arguments)
         if tool_name == "local_claude_agent_get_session":
             return self.get_claude_agent_session(arguments)
+        if tool_name == "local_codex_agent":
+            tid = (task or {}).get("task_id") if isinstance(task, dict) else None
+            return self.run_codex_agent(arguments, task_context=task, stream_sender=stream_sender, task_id=tid, meta_sender=meta_sender)
+        if tool_name == "local_codex_agent_list_sessions":
+            return self.list_codex_agent_sessions(arguments)
+        if tool_name == "local_codex_agent_get_session":
+            return self.get_codex_agent_session(arguments)
         if tool_name == "_flops_install_skill_extract":
             return self.install_skill_from_flops_artifact(arguments)
         if tool_name == "_flops_uninstall_skill":

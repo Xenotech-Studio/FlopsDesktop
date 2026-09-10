@@ -64,7 +64,7 @@ export default function SubagentViewModal({
   // 滚动锚定：加载更早时先记录「距底距离」，prepend 后按新高度还原 scrollTop，视口不跳。
   const bodyRef = useRef(null);
   const pendingAnchorRef = useRef(null);
-  const isExecutorAgent = agentType === "claude" || agentType === "cursor";
+  const isExecutorAgent = agentType === "claude" || agentType === "cursor" || agentType === "codex";
 
   // flops 轮次拉取：beforeRoundIndex=null → 最近一轮（初始/刷新）；否则取该下标之前一轮（加载更早）。
   const fetchFlopsRound = useCallback(
@@ -214,7 +214,8 @@ export default function SubagentViewModal({
 
   if (!isOpen) return null;
 
-  const agentLabel = agentType === "claude" ? "Claude" : agentType === "cursor" ? "Cursor" : "Flops";
+  const agentLabel =
+    agentType === "claude" ? "Claude" : agentType === "cursor" ? "Cursor" : agentType === "codex" ? "Codex" : "Flops";
   const running = isExecutorAgent ? Boolean(data && data.running) : Boolean(data && data.is_running);
   const sidShort = String(targetSessionId || "").slice(0, 8);
   const subtitleParts = [];
