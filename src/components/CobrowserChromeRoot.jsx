@@ -85,6 +85,39 @@ export default function CobrowserChromeRoot() {
   const core = typeof window !== "undefined" ? window.flopsCore : null;
 
   // present === null：主进程还没告诉我们要渲染什么 → 全透明什么都不画。
+  // ── 样式没加载上时自救一次 ────────────────────────────────────────────────
+  // 这条 view 是**长命**的：ensureChromeView 只在第一次用到时 loadURL，之后整个应用生命周期都不重载。
+  // dev 下 webpack-dev-server 开着 hot:true，style-loader 的热更新会先摘掉旧 <style> 再插新的；
+  // 万一这中间出岔子（或渲染进程复活后没带上样式），这条 view 就会一直停在"有 DOM、没样式"的状态 ——
+  // 用户报的"设置弹窗样式全丢"正是这个形状（内容都在、全是浏览器默认样式）。
+  // 判据用**规则条数**而不是 <style> 标签数：标签可能在、里面是空的。整包正常是 6000+ 条，
+  // 这里给个极宽松的下限，只兜"几乎什么都没有"的情形，然后重载一次（sessionStorage 上锁，绝不循环）。
+  useEffect(() => {
+    let rules = 0;
+    try {
+      for (const sheet of document.styleSheets) {
+        try {
+          rules += sheet.cssRules ? sheet.cssRules.length : 0;
+        } catch (_e) {
+          /* 跨源样式表读不到规则，忽略 */
+        }
+      }
+    } catch (_e) {
+      return;
+    }
+    if (rules >= 200) return;
+    try {
+      if (sessionStorage.getItem("cbchrome:style-reloaded") === "1") return;
+      sessionStorage.setItem("cbchrome:style-reloaded", "1");
+    } catch (_e) {
+      return; // sessionStorage 都没有就别自作主张重载
+    }
+    try {
+      console.warn("[cobrowser-chrome] 样式表只有", rules, "条规则，判为没加载上，重载一次自救");
+      location.reload();
+    } catch (_e) {}
+  }, []);
+
   const [present, setPresent] = useState(null);
   const mode = present ? present.mode : null;
   const groupKey = present ? present.groupKey || "" : "";
