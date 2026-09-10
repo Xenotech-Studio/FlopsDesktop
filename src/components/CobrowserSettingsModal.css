@@ -155,6 +155,61 @@ html[data-theme="dark"] .cobrowser-settings-input {
 html[data-theme="dark"] .cobrowser-settings-input:focus {
   border-color: color-mix(in srgb, var(--color-border, #3e3e3e), #ffffff 22%);
 }
+/* 节内裸控件兜底：代理页大量 <select>/<input>/<button> 没挂类（原本靠主窗口 app.css 的全局元素
+   样式），而这条 chrome view 长驻页面里没有全局表——在这里给它们一份同样的皮肤。只作用于
+   .cobrowser-settings-section 内，不污染 chrome view 里其它 UI。 */
+.cobrowser-settings-section select,
+.cobrowser-settings-section input:not([type="checkbox"]) {
+  display: inline-block;
+  width: auto;
+  margin: 0 0 8px;
+  padding: 6px 10px;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--color-text-strong, #171717);
+  background: var(--color-bg-muted, #f3f4f6);
+  border: 1px solid var(--color-border, #d4d4d4);
+  border-radius: 8px;
+  outline: none;
+  box-sizing: border-box;
+}
+.cobrowser-settings-section select:focus,
+.cobrowser-settings-section input:not([type="checkbox"]):focus {
+  border-color: color-mix(in srgb, var(--color-border-strong, #d4d4d4), var(--color-text, #111111) 25%);
+}
+.cobrowser-settings-section button {
+  display: inline-block;
+  margin: 0 4px 6px 0;
+  padding: 6px 12px;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--color-text-strong, #171717);
+  background: var(--color-bg-muted, #f3f4f6);
+  border: 1px solid var(--color-border, #d4d4d4);
+  border-radius: 8px;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+.cobrowser-settings-section button:hover {
+  background: color-mix(in srgb, var(--color-border, #d4d4d4) 40%, var(--color-bg-muted, #f3f4f6));
+}
+.cobrowser-settings-section button:active {
+  background: color-mix(in srgb, var(--color-border, #d4d4d4) 60%, var(--color-bg-muted, #f3f4f6));
+}
+html[data-theme="dark"] .cobrowser-settings-section select,
+html[data-theme="dark"] .cobrowser-settings-section input:not([type="checkbox"]) {
+  background: color-mix(in srgb, var(--color-bg) 72%, var(--color-border));
+  border-color: var(--color-border, #3e3e3e);
+}
+html[data-theme="dark"] .cobrowser-settings-section button {
+  background: color-mix(in srgb, var(--color-bg) 72%, var(--color-border));
+  border-color: var(--color-border, #3e3e3e);
+}
+html[data-theme="dark"] .cobrowser-settings-section button:hover {
+  background: color-mix(in srgb, var(--color-border, #3e3e3e) 55%, var(--color-bg));
+}
 /* 写错的行：警示色，但不用红底大块——它只是"这几行会被丢掉"，不是错误弹窗 */
 .cobrowser-settings-bad {
   color: #b45309;
@@ -287,6 +342,8 @@ html[data-theme="dark"] .cobrowser-settings-restart {
 
 /* 代理页里那几颗小按钮（↑ ↓ ✕ / 新增情景 / 查看 PAC / 查询）。原来是裸 <button>，
    全局表在时靠浏览器默认样式也还行，一旦不在就成了纯原生按钮 —— 一并收进自带样式里。 */
+/* 特异度高于下方 .cobrowser-settings-section button（元素级兜底），保证 cbset-btn 的紧凑形态不被覆盖 */
+.cobrowser-settings-section .cbset-btn,
 .cbset-btn {
   height: 26px;
   min-width: 26px;
@@ -300,9 +357,102 @@ html[data-theme="dark"] .cobrowser-settings-restart {
   line-height: 1;
   cursor: pointer;
 }
+.cobrowser-settings-section .cbset-btn:hover,
 .cbset-btn:hover {
   background: rgba(128, 128, 128, 0.18);
 }
+.cobrowser-settings-section .cbset-btn:active,
 .cbset-btn:active {
   background: rgba(128, 128, 128, 0.26);
+}
+
+/* ── 代理页（CobrowserProxySettings）──────────────────────────────────────── */
+.cbset-h4 {
+  margin: 14px 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  opacity: 0.8;
+}
+.cbset-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+.cbset-row > select {
+  height: 26px;
+}
+.cbset-grow {
+  flex: 1 1 120px;
+  min-width: 0;
+}
+.cbset-port {
+  flex: 0 1 84px;
+  min-width: 0;
+}
+.cbset-x {
+  opacity: 0.5;
+}
+.cbset-row .cobrowser-settings-input {
+  height: 26px;
+}
+.cbset-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.cbset-inline-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+}
+.cbset-btns {
+  display: flex;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+/* 三种模式：一列单选卡片，选中的那张带蓝边 */
+.cbset-modes {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.cbset-mode {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid rgba(128, 128, 128, 0.28);
+  border-radius: 8px;
+  cursor: pointer;
+}
+.cbset-mode.is-on {
+  border-color: #1a73e8;
+  background: rgba(26, 115, 232, 0.08);
+}
+.cbset-mode-label {
+  font-weight: 600;
+  min-width: 64px;
+}
+.cbset-mode-hint {
+  font-size: 12px;
+  opacity: 0.7;
+}
+.cbset-rules {
+  margin-top: 8px;
+  padding: 8px;
+  border: 1px solid rgba(128, 128, 128, 0.28);
+  border-radius: 8px;
+}
+.cbset-rule > select:first-child {
+  flex: 0 0 96px;
+}
+.cbset-pac {
+  margin-top: 8px;
+  padding: 8px;
+  max-height: 200px;
+  overflow: auto;
+  background: rgba(128, 128, 128, 0.12);
+  border-radius: 6px;
+  font-size: 11px;
 }

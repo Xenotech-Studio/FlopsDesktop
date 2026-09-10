@@ -439,19 +439,24 @@ contextBridge.exposeInMainWorld("cobrowserChrome", {
   },
   /** page：settings 模式打开时先落在哪一页（"proxy" | "security"）。 */
   setMode: (mode, page) => ipcRenderer.invoke("cobrowserChrome:setMode", { mode, page }),
-  /** 代理下拉里切情景（情景表随 present 一起下发，见 browserView 的 sendChromePresent）。 */
-  setProxyProfile: (profileId) => ipcRenderer.invoke("cobrowserChrome:setProxyProfile", { profileId }),
+  /** 代理下拉里切模式：direct | proxy | auto（当前状态随 present 一起下发）。 */
+  setProxyMode: (mode) => ipcRenderer.invoke("cobrowserChrome:setProxyMode", { mode }),
   dismiss: () => ipcRenderer.invoke("cobrowserChrome:dismiss"),
 });
 
-// ── window.cobrowserProxy：内建浏览器的代理情景（设置页 CRUD + 查询）────────────
+// ── window.cobrowserProxy：内建浏览器的代理（一台服务器 + 三种模式 + auto 规则表）──────
 // 代理是 session 级的，作用于整条 persist:flopsbrowser 分区（= 本机所有 cobrowser 页面）。
-// 情景模型与 PAC 编译都在主进程 main/cobrowserProxy.js，这里只是转发。
+// 模型与 PAC 编译都在主进程 main/cobrowserProxy.js，这里只是转发。
 contextBridge.exposeInMainWorld("cobrowserProxy", {
   getState: () => ipcRenderer.invoke("cobrowserProxy:getState"),
+  /** 切模式：direct | proxy | auto。 */
+  setMode: (mode) => ipcRenderer.invoke("cobrowserProxy:setMode", { mode }),
+  /** 整份保存：{ server:{host,port,protocol,auth:{username,password}}, mode, rules, fallback }。
+   *  密码：空串 = 不改，null = 清掉（密码不会回传给 UI，只能这么约定）。 */
+  save: (config) => ipcRenderer.invoke("cobrowserProxy:save", config || {}),
   /** 功能区那颗按钮显不显示（只管显示，不影响代理本身）。 */
   setButtonEnabled: (enabled) => ipcRenderer.invoke("cobrowserProxy:setButtonEnabled", { enabled }),
-  /** 代理状态变化广播（切情景 / 改表 / 开关按钮）—— 地址栏那颗按钮据此更新。 */
+  /** 代理状态变化广播（切模式 / 改配置 / 开关按钮）—— 地址栏那颗按钮据此更新。 */
   onState: (cb) => {
     const listener = (_e, data) => {
       try {
@@ -461,12 +466,9 @@ contextBridge.exposeInMainWorld("cobrowserProxy", {
     ipcRenderer.on("cobrowserProxy:state", listener);
     return () => ipcRenderer.removeListener("cobrowserProxy:state", listener);
   },
-  setCurrent: (profileId) => ipcRenderer.invoke("cobrowserProxy:setCurrent", { profileId }),
-  saveProfiles: (profiles, currentProfileId) =>
-    ipcRenderer.invoke("cobrowserProxy:saveProfiles", { profiles, currentProfileId }),
-  /** 这条 URL 现在会走哪儿（auto/pac 情景下用来验规则）。 */
+  /** 这条 URL 现在会走哪儿（auto 模式下用来验规则）。 */
   resolve: (url) => ipcRenderer.invoke("cobrowserProxy:resolve", { url }),
-  /** 当前生效的 PAC 源码（auto 情景的编译结果，设置页可预览）。 */
+  /** 当前生效的 PAC 源码（auto 模式的编译结果，设置页可预览）。 */
   currentPac: () => ipcRenderer.invoke("cobrowserProxy:currentPac"),
 });
 

@@ -1,157 +1,166 @@
 /**
- * 内建浏览器的代理切换（SwitchyOmega 的等价物，自研）。
+ * 内建浏览器的代理切换（SwitchyOmega / ZeroOmega 的等价物，自研）。
  *
  * 为什么不是装扩展：实测 ZeroOmega 3.5.1（MV3）在我们这版 Electron（40.10.6 / Chromium 144）上
  * **开机自检就失败** —— 装载时报 `Permission 'proxy' is unknown.`，它的 service worker 起来后
  * 立刻抛 `Your browser does not support proxy settings!` 然后停摆（Electron 不提供 chrome.proxy，
- * 那是它整个功能的地基）。而 Electron 自带 `session.setProxy` 是一级 API，实测四种形态全通，
- * 于是这套东西自己做，反而更稳。
+ * 那是它整个功能的地基）。而 Electron 自带 `session.setProxy` 是一级 API，实测全通，于是自己做。
  *
- * 模型（与 SwitchyOmega 同构，术语沿用「情景模式」）：
- *   · direct            直连
- *   · http / socks5     固定代理服务器（可带用户名密码）
- *   · pac               外部 PAC 脚本（给 URL）
- *   · auto              **自动切换**：一张规则表，命中哪条就走那条指向的情景，都不命中走默认
+ * 模型（照 ZeroOmega 的产品形态来，**只有一台代理服务器 + 三种模式**）：
+ *   server   全局唯一的那台代理：host / port（默认 127.0.0.1:7890，Clash/V2Ray 的惯例口）、
+ *            protocol（http | socks5）、可选用户名密码。
+ *   mode     direct  直连 —— 完全无视这套东西
+ *            proxy   全部请求走 server
+ *            auto    按规则表：命中的规则说走代理就走代理、说直连就直连；一条都不命中走 fallback
+ *   rules    auto 模式的规则表，语法与 SwitchyOmega 同（见 RULE_TYPES）
+ *   fallback auto 模式下规则都不命中时走哪边（direct | proxy）
  *
- * auto 的实现是把规则表**编译成一段 PAC 脚本**再交给 Chromium（compileAutoPac）。PAC 用
- * `data:application/x-ns-proxy-autoconfig;base64,…` 下发 —— 实测这条路既能真的分流
- * （请求确实走到了对应代理），resolveProxy 也能如实报出结果，不必再起本地 HTTP 托管。
+ * 早先一版做成了「一堆情景模式各配各的代理」，被用户指出过度设计 —— SwitchyOmega 的真实用法里
+ * 代理服务器就一台，用户切的只是"走不走 / 按规则走"。这版按那个形态重做，不留旧结构的迁移
+ * （上线一天、没有存量数据；老键值直接按默认值处理）。
  *
- * 作用范围：整条 persist:flopsbrowser 分区 = 本机所有 cobrowser 页面。**代理是 session 级的**，
- * 想做「每个标签各用各的代理」就得给每个标签开独立分区，那会把登录态拆散（我们整套设计正是靠
- * 共享分区保活登录），所以这里只做全局 + 规则分流 —— 这也覆盖了 SwitchyOmega 的绝大多数真实用法。
+ * auto 的实现：把规则表**编译成一段 PAC** 交给 Chromium（compileAutoPac），用
+ * `data:application/x-ns-proxy-autoconfig;base64,…` 下发 —— 实测既真的分流，resolveProxy 也如实
+ * 报得出结果，不必起本地 HTTP 托管。
+ *
+ * 作用范围：整条 persist:flopsbrowser 分区 = 本机所有 cobrowser 页面。代理是 session 级的，
+ * "每个标签各用各的"得拆分区、会把登录态拆散，所以不做。
  */
 
 const { app, session } = require("electron");
 const settings = require("./settings");
 
-const PROFILE_TYPES = new Set(["direct", "http", "socks5", "pac", "auto"]);
-/** 规则条件的种类，语法向 SwitchyOmega 靠：
- *    host      主机通配（默认）：example.com / *.example.com / *.foo.*
- *    url       整个 URL 通配（写了 :// 或 / 时自动判成这个）
- *    regex     /…/ 包起来 = 对整个 URL 做正则
- *    keyword   kw:xxx = URL 里含这个子串 */
-const RULE_KINDS = new Set(["host", "url", "regex", "keyword"]);
+const MODES = new Set(["direct", "proxy", "auto"]);
+const ACTIONS = new Set(["proxy", "direct"]);
+const PROTOCOLS = new Set(["http", "socks5"]);
 
-const DIRECT_PROFILE = { id: "direct", name: "直连", type: "direct" };
+/** 规则条件的种类，语义逐条对齐 SwitchyOmega 的 wiki：
+ *    host       Host wildcard（默认）。`*.example.com` / `.example.com` 匹配所有子域**和主域本身**；
+ *               `**.example.com` 只匹配子域、不含主域；没有通配符就是精确匹配主机名。
+ *    url        URL wildcard。对整个 URL 做 shell 通配，`*` 能跨过 `/`；**协议要写对**
+ *               （`http://x/*` 不匹配 https）。写了 `://` 或 `/` 的匹配式自动判成这种。
+ *    regex      URL regex。`/…/` 包起来，对整个 URL 做正则。
+ *    hostRegex  Host regex。`host:/…/`，对主机名做正则。
+ *    keyword    Keyword。`kw:xxx`，等价于 URL wildcard `http://*xxx*` —— **只匹配 http，不匹配 https**
+ *               （SwitchyOmega 就是这么定义的：这条条件是给"含敏感关键词的明文请求走代理"用的）。 */
+const RULE_TYPES = new Set(["host", "url", "regex", "hostRegex", "keyword"]);
+
+const DEFAULT_SERVER = { host: "127.0.0.1", port: 7890, protocol: "http" };
 
 let deps = { getPartition: () => "persist:flopsbrowser", onChange: () => {} };
-let state = { profiles: [], currentProfileId: "direct" };
-/** 地址栏功能区那颗按钮显不显示。只管显示，不影响代理本身（设置页永远可编辑）。 */
+let state = { server: { ...DEFAULT_SERVER }, mode: "direct", rules: [], fallback: "direct" };
+/** 地址栏功能区那颗按钮显不显示。只管显示，不影响代理本身。 */
 let buttonEnabled = false;
 let applied = { key: "", pac: "" };
 
 // ── 规范化 ───────────────────────────────────────────────────────────────────
 
-function normalizeRule(raw) {
-  if (!raw || typeof raw !== "object") return null;
-  const pattern = String(raw.pattern == null ? "" : raw.pattern).trim();
-  if (!pattern) return null;
-  let kind = String(raw.kind || "").trim();
-  if (!RULE_KINDS.has(kind)) kind = guessRuleKind(pattern);
-  return { pattern, kind, profileId: String(raw.profileId || "direct") };
-}
-
-/** 没显式给种类时按写法猜，规则表写起来才顺手（"*.google.com" 直接就是主机通配）。 */
-function guessRuleKind(pattern) {
+/** 没显式给种类时按写法猜，规则写起来才顺手（"*.google.com" 直接就是主机通配）。 */
+function guessRuleType(pattern) {
   const p = String(pattern || "").trim();
   if (p.length > 1 && p.startsWith("/") && p.endsWith("/")) return "regex";
+  if (p.toLowerCase().startsWith("host:/") && p.endsWith("/")) return "hostRegex";
   if (p.toLowerCase().startsWith("kw:")) return "keyword";
   if (p.includes("://") || p.includes("/")) return "url";
   return "host";
 }
 
-function normalizeProfile(raw) {
+function normalizeRule(raw) {
   if (!raw || typeof raw !== "object") return null;
-  const id = String(raw.id || "").trim();
-  if (!id || id === "direct") return null; // direct 是内置的，不允许被覆盖
-  const type = PROFILE_TYPES.has(String(raw.type)) ? String(raw.type) : "http";
-  const out = { id, name: String(raw.name || id).slice(0, 60), type };
-  if (raw.color) out.color = String(raw.color).slice(0, 24);
-  if (type === "http" || type === "socks5") {
-    out.host = String(raw.host || "").trim().slice(0, 200);
-    out.port = Math.max(1, Math.min(65535, Math.round(Number(raw.port) || 0))) || 0;
-    const u = raw.auth && String(raw.auth.username || "");
-    const p = raw.auth && String(raw.auth.password || "");
-    if (u || p) out.auth = { username: u || "", password: p || "" };
-  } else if (type === "pac") {
-    out.pacUrl = String(raw.pacUrl || "").trim().slice(0, 2000);
-  } else if (type === "auto") {
-    out.rules = Array.isArray(raw.rules) ? raw.rules.map(normalizeRule).filter(Boolean).slice(0, 500) : [];
-    out.defaultProfileId = String(raw.defaultProfileId || "direct");
-  }
+  const pattern = String(raw.pattern == null ? "" : raw.pattern).trim();
+  if (!pattern) return null;
+  let type = String(raw.type || "").trim();
+  if (!RULE_TYPES.has(type)) type = guessRuleType(pattern);
+  const action = ACTIONS.has(String(raw.action)) ? String(raw.action) : "proxy";
+  return { type, pattern, action };
+}
+
+function normalizeServer(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const out = {
+    host: String(src.host || "").trim().slice(0, 200) || DEFAULT_SERVER.host,
+    // 没填端口时才落到默认 7890；填了就夹到 1..65535（先判"填没填"，别让 max(1,0) 把默认值吃掉）
+    port: (() => {
+      const n = Math.round(Number(src.port) || 0);
+      return n > 0 ? Math.min(65535, n) : DEFAULT_SERVER.port;
+    })(),
+    protocol: PROTOCOLS.has(String(src.protocol)) ? String(src.protocol) : DEFAULT_SERVER.protocol,
+  };
+  const u = src.auth && String(src.auth.username || "");
+  const p = src.auth && String(src.auth.password || "");
+  if (u || p) out.auth = { username: u || "", password: p || "" };
   return out;
 }
 
 function normalizeConfig(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
-  const profiles = Array.isArray(src.profiles) ? src.profiles.map(normalizeProfile).filter(Boolean).slice(0, 60) : [];
-  const ids = new Set(profiles.map((p) => p.id));
-  const current = String(src.currentProfileId || "direct");
-  return { profiles, currentProfileId: ids.has(current) ? current : "direct" };
-}
-
-function allProfiles() {
-  return [DIRECT_PROFILE, ...state.profiles];
-}
-function findProfile(id) {
-  return allProfiles().find((p) => p.id === String(id || "")) || DIRECT_PROFILE;
+  return {
+    server: normalizeServer(src.server),
+    mode: MODES.has(String(src.mode)) ? String(src.mode) : "direct",
+    rules: Array.isArray(src.rules) ? src.rules.map(normalizeRule).filter(Boolean).slice(0, 500) : [],
+    fallback: ACTIONS.has(String(src.fallback)) ? String(src.fallback) : "direct",
+  };
 }
 
 // ── 规则表 → PAC ─────────────────────────────────────────────────────────────
 
-/** 一个情景在 PAC 里怎么写。只有终端情景（direct/http/socks5）能直接落成一句 PAC 返回值；
- *  规则指向 auto/pac 时递归取它的默认值（带环路保护），不做嵌套展开 —— 那样规则语义会变得难猜。 */
-function pacTargetOf(profileId, seen = new Set()) {
-  const id = String(profileId || "direct");
-  if (seen.has(id)) return "DIRECT"; // 环：直接兜底，别递归到栈溢出
-  seen.add(id);
-  const p = findProfile(id);
-  if (p.type === "http") return p.host && p.port ? `PROXY ${p.host}:${p.port}` : "DIRECT";
-  if (p.type === "socks5") return p.host && p.port ? `SOCKS5 ${p.host}:${p.port}` : "DIRECT";
-  if (p.type === "auto") return pacTargetOf(p.defaultProfileId, seen);
-  if (p.type === "pac") return "DIRECT"; // 外部 PAC 没法在这里内联，只能当直连
-  return "DIRECT";
-}
-
 const jsStr = (s) => JSON.stringify(String(s));
 
-/** 单条规则 → 一句 PAC 里的条件表达式。 */
-function ruleCondition(rule) {
-  const p = rule.pattern;
-  if (rule.kind === "regex") {
-    const body = p.slice(1, -1);
-    // 正则原样嵌进去（PAC 引擎就是 JS）；写坏了只影响这一条，compile 时会先试着 new RegExp 验一下
-    return `(function(){ try { return new RegExp(${jsStr(body)}).test(url); } catch (e) { return false; } })()`;
-  }
-  if (rule.kind === "keyword") {
-    const kw = p.slice(3);
-    return `url.indexOf(${jsStr(kw)}) !== -1`;
-  }
-  if (rule.kind === "url") return `shExpMatch(url, ${jsStr(p)})`;
-  // host 通配：*.example.com 按 SwitchyOmega 的习惯**也匹配 example.com 本身**
-  const bare = p.startsWith("*.") ? p.slice(2) : "";
-  return bare ? `(shExpMatch(host, ${jsStr(p)}) || host === ${jsStr(bare)})` : `shExpMatch(host, ${jsStr(p)})`;
+/** PAC 里"走代理"那句怎么写。 */
+function pacProxyTarget(server) {
+  const s = server || state.server;
+  return `${s.protocol === "socks5" ? "SOCKS5" : "PROXY"} ${s.host}:${s.port}`;
 }
 
-/** 把一个 auto 情景编译成 PAC 脚本。纯函数，好测（见 __test__）。 */
-function compileAutoPac(profile) {
-  const rules = Array.isArray(profile && profile.rules) ? profile.rules : [];
-  const lines = [];
-  for (const r of rules) {
-    const rule = normalizeRule(r);
-    if (!rule) continue;
-    if (rule.kind === "regex") {
-      try {
-        new RegExp(rule.pattern.slice(1, -1));
-      } catch (_e) {
-        continue; // 正则写坏了就跳过这条，别让整张表哑掉
-      }
+/** 单条规则 → PAC 里的条件表达式（url / host 两个自由变量就是 FindProxyForURL 的入参）。 */
+function ruleCondition(rule) {
+  const p = rule.pattern;
+  switch (rule.type) {
+    case "regex":
+      return `(function(){ try { return new RegExp(${jsStr(p.slice(1, -1))}).test(url); } catch (e) { return false; } })()`;
+    case "hostRegex":
+      return `(function(){ try { return new RegExp(${jsStr(p.slice(6, -1))}).test(host); } catch (e) { return false; } })()`;
+    case "keyword":
+      // SwitchyOmega 定义：等价于 URL wildcard "http://*kw*" —— 明文 http 才算，https 不算
+      return `(url.substr(0, 7) === "http://" && url.indexOf(${jsStr(p.slice(3))}) !== -1)`;
+    case "url":
+      return `shExpMatch(url, ${jsStr(p)})`;
+    default: {
+      // host wildcard 的三种前缀语义（见 RULE_TYPES 注释）
+      if (p.startsWith("**.")) return `shExpMatch(host, ${jsStr("*" + p.slice(2))})`; // 只要子域
+      if (p.startsWith("*.")) return `(shExpMatch(host, ${jsStr(p)}) || host === ${jsStr(p.slice(2))})`;
+      if (p.startsWith(".")) return `(shExpMatch(host, ${jsStr("*" + p)}) || host === ${jsStr(p.slice(1))})`;
+      if (!p.includes("*")) return `host === ${jsStr(p)}`; // 没通配符 = 精确主机名
+      return `shExpMatch(host, ${jsStr(p)})`;
     }
-    lines.push(`  if (${ruleCondition(rule)}) return ${jsStr(pacTargetOf(rule.profileId))};`);
   }
-  const fallback = pacTargetOf(profile && profile.defaultProfileId);
-  return ["function FindProxyForURL(url, host) {", ...lines, `  return ${jsStr(fallback)};`, "}"].join("\n");
+}
+
+/** 规则里的正则写坏了就跳过那一条，别让整张表哑掉。 */
+function ruleIsValid(rule) {
+  if (rule.type === "regex" || rule.type === "hostRegex") {
+    const body = rule.type === "regex" ? rule.pattern.slice(1, -1) : rule.pattern.slice(6, -1);
+    try {
+      new RegExp(body);
+    } catch (_e) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** 把 auto 模式编译成 PAC。纯函数（输入齐全时不读模块状态），好测。 */
+function compileAutoPac(cfg) {
+  const c = cfg || state;
+  const proxyStr = pacProxyTarget(c.server);
+  const target = (action) => (action === "proxy" ? proxyStr : "DIRECT");
+  const lines = [];
+  for (const r of Array.isArray(c.rules) ? c.rules : []) {
+    const rule = normalizeRule(r);
+    if (!rule || !ruleIsValid(rule)) continue;
+    lines.push(`  if (${ruleCondition(rule)}) return ${jsStr(target(rule.action))};`);
+  }
+  return ["function FindProxyForURL(url, host) {", ...lines, `  return ${jsStr(target(c.fallback))};`, "}"].join("\n");
 }
 
 function pacDataUrl(pac) {
@@ -160,18 +169,18 @@ function pacDataUrl(pac) {
 
 // ── 下发 ─────────────────────────────────────────────────────────────────────
 
-/** 情景 → setProxy 的参数。 */
-function proxyConfigOf(profile) {
-  const p = profile || DIRECT_PROFILE;
-  if (p.type === "http" && p.host && p.port)
-    return { config: { proxyRules: `http=${p.host}:${p.port};https=${p.host}:${p.port}`, proxyBypassRules: "<local>" }, pac: "" };
-  if (p.type === "socks5" && p.host && p.port)
-    // socks5:// 走的是**本地 DNS**（域名在本机解析后再连代理）。要远端解析得用 socks5h，
-    // Chromium 的 proxyRules 不认那个写法 —— 需要远端 DNS 的场景请改用 auto/pac 里的 SOCKS5 返回值。
-    return { config: { proxyRules: `socks5://${p.host}:${p.port}`, proxyBypassRules: "<local>" }, pac: "" };
-  if (p.type === "pac" && p.pacUrl) return { config: { mode: "pac_script", pacScript: p.pacUrl }, pac: "" };
-  if (p.type === "auto") {
-    const pac = compileAutoPac(p);
+/** 当前配置 → session.setProxy 的参数。 */
+function proxyConfigOf(cfg) {
+  const c = cfg || state;
+  const s = c.server;
+  if (c.mode === "proxy") {
+    // socks5:// 走**本地 DNS**（Chromium 的 proxyRules 不认 socks5h）；要远端解析用 auto 模式即可 ——
+    // PAC 返回的 SOCKS5 由 Chromium 走远端解析。
+    const rules = s.protocol === "socks5" ? `socks5://${s.host}:${s.port}` : `http=${s.host}:${s.port};https=${s.host}:${s.port}`;
+    return { config: { proxyRules: rules, proxyBypassRules: "<local>" }, pac: "" };
+  }
+  if (c.mode === "auto") {
+    const pac = compileAutoPac(c);
     return { config: { mode: "pac_script", pacScript: pacDataUrl(pac) }, pac };
   }
   return { config: { mode: "direct" }, pac: "" };
@@ -185,12 +194,11 @@ function browserSession() {
   }
 }
 
-/** 把当前情景应用到内建浏览器那条 session 上。算出来与上次一样就不重下。 */
+/** 把当前配置应用到内建浏览器那条 session 上。算出来与上次一样就不重下。 */
 async function applyCurrent({ force = false } = {}) {
   const ses = browserSession();
   if (!ses) return false;
-  const profile = findProfile(state.currentProfileId);
-  const { config, pac } = proxyConfigOf(profile);
+  const { config, pac } = proxyConfigOf(state);
   const key = JSON.stringify(config);
   if (!force && applied.key === key) return true;
   try {
@@ -203,16 +211,15 @@ async function applyCurrent({ force = false } = {}) {
 }
 
 // ── 代理认证（407）────────────────────────────────────────────────────────────
-// Chromium 遇到需要认证的代理会走 app 的 'login' 事件，authInfo.isProxy 为 true。
-// 凭据从当前情景里取；没配就放手（弹不出输入框也总比无限重试强）。
+// Chromium 遇到要认证的代理会走 app 的 'login' 事件（authInfo.isProxy）。凭据从 server.auth 取；
+// 没配就放手 —— 弹不出输入框也总比无限重试强。
 function wireAuth() {
   if (wireAuth.wired) return;
   wireAuth.wired = true;
   try {
     app.on("login", (event, _wc, _details, authInfo, callback) => {
       if (!authInfo || !authInfo.isProxy) return;
-      const p = findProfile(state.currentProfileId);
-      const auth = p && p.auth;
+      const auth = state.server && state.server.auth;
       if (!auth || !auth.username) return;
       event.preventDefault();
       callback(auth.username, auth.password || "");
@@ -228,7 +235,7 @@ function loadFromSettings() {
     state = normalizeConfig(st.cobrowserProxy);
     buttonEnabled = st.cobrowserProxyButton === true;
   } catch (_e) {
-    state = { profiles: [], currentProfileId: "direct" };
+    state = normalizeConfig(null);
     buttonEnabled = false;
   }
 }
@@ -240,31 +247,29 @@ function persist() {
 }
 
 function publicState() {
+  const s = state.server;
   return {
-    profiles: allProfiles().map((p) => ({
-      ...p,
+    server: {
+      host: s.host,
+      port: s.port,
+      protocol: s.protocol,
       // 密码不出主进程：UI 只需要知道"配没配"
-      auth: p.auth ? { username: p.auth.username, hasPassword: !!p.auth.password } : undefined,
-      builtin: p.id === "direct",
-    })),
-    currentProfileId: state.currentProfileId,
+      auth: s.auth ? { username: s.auth.username, hasPassword: !!s.auth.password } : undefined,
+    },
+    mode: state.mode,
+    rules: state.rules.map((r) => ({ ...r })),
+    fallback: state.fallback,
     buttonEnabled,
   };
 }
 
-/** 功能区那颗按钮的显隐。落盘 + 广播（地址栏那一行要跟着出现/消失）。 */
-function setButtonEnabled(v) {
-  buttonEnabled = !!v;
-  try {
-    settings.writeWindowCloseSetting({ cobrowserProxyButton: buttonEnabled });
-  } catch (_e) {}
+function notify() {
   try {
     deps.onChange(publicState());
   } catch (_e) {}
-  return buttonEnabled;
 }
 
-/** 启动时调一次：读盘 → 挂认证钩子 → 把上次那个情景应用回去（重启保持）。 */
+/** 启动时调一次：读盘 → 挂认证钩子 → 把上次的模式应用回去（重启保持）。 */
 function configure(options) {
   deps = { ...deps, ...(options || {}) };
   loadFromSettings();
@@ -272,48 +277,65 @@ function configure(options) {
   void applyCurrent({ force: true });
 }
 
-async function setCurrentProfile(id) {
-  const next = findProfile(id).id;
-  if (next !== state.currentProfileId) {
-    state.currentProfileId = next;
+/** 切模式（⋮ 下拉 / 设置页都走这条）。 */
+async function setMode(mode) {
+  const next = MODES.has(String(mode)) ? String(mode) : state.mode;
+  if (next !== state.mode) {
+    state.mode = next;
     persist();
   }
   const ok = await applyCurrent({ force: true });
-  try {
-    deps.onChange(publicState());
-  } catch (_e) {}
+  notify();
   return ok;
 }
 
-/** 设置页整表保存。保存后立刻重下当前情景（改的可能正是它）。 */
-async function saveProfiles(rawProfiles, rawCurrent) {
-  state = normalizeConfig({
-    profiles: rawProfiles,
-    currentProfileId: rawCurrent == null ? state.currentProfileId : rawCurrent,
-  });
+/** 设置页整份保存（server / rules / fallback / mode）。
+ *  密码字段：UI 传空串表示"不改"，传 null 表示"清掉" —— 密码本身不会回传给 UI，得这么约定。 */
+async function saveConfig(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const next = normalizeConfig({ ...state, ...src, server: { ...state.server, ...(src.server || {}) } });
+  const incomingAuth = src.server && src.server.auth;
+  if (incomingAuth && typeof incomingAuth === "object") {
+    const username = String(incomingAuth.username || "");
+    let password = state.server.auth ? state.server.auth.password : "";
+    if (incomingAuth.password === null) password = "";
+    else if (typeof incomingAuth.password === "string" && incomingAuth.password) password = incomingAuth.password;
+    next.server.auth = username || password ? { username, password } : undefined;
+  } else if (src.server && "auth" in src.server && !incomingAuth) {
+    next.server.auth = undefined;
+  }
+  state = next;
   persist();
   const ok = await applyCurrent({ force: true });
-  try {
-    deps.onChange(publicState());
-  } catch (_e) {}
+  notify();
   return ok;
+}
+
+/** 功能区那颗按钮的显隐。落盘 + 广播。 */
+function setButtonEnabled(v) {
+  buttonEnabled = !!v;
+  try {
+    settings.writeWindowCloseSetting({ cobrowserProxyButton: buttonEnabled });
+  } catch (_e) {}
+  notify();
+  return buttonEnabled;
 }
 
 function registerIpcHandlers(ipcMain) {
   ipcMain.handle("cobrowserProxy:getState", () => publicState());
+  ipcMain.handle("cobrowserProxy:setMode", async (_e, payload) => {
+    const ok = await setMode(payload && payload.mode);
+    return { ok, state: publicState() };
+  });
+  ipcMain.handle("cobrowserProxy:save", async (_e, payload) => {
+    const ok = await saveConfig(payload || {});
+    return { ok, state: publicState() };
+  });
   ipcMain.handle("cobrowserProxy:setButtonEnabled", (_e, payload) => {
     setButtonEnabled(payload && payload.enabled);
     return { ok: true, state: publicState() };
   });
-  ipcMain.handle("cobrowserProxy:setCurrent", async (_e, payload) => {
-    const ok = await setCurrentProfile(payload && payload.profileId);
-    return { ok, state: publicState() };
-  });
-  ipcMain.handle("cobrowserProxy:saveProfiles", async (_e, payload) => {
-    const ok = await saveProfiles(payload && payload.profiles, payload && payload.currentProfileId);
-    return { ok, state: publicState() };
-  });
-  /** 调试/展示用：这条 URL 现在会走哪儿（PAC 场景下尤其有用）。 */
+  /** 这条 URL 现在会走哪儿（auto 模式下用来验规则）。 */
   ipcMain.handle("cobrowserProxy:resolve", async (_e, payload) => {
     const ses = browserSession();
     const url = String((payload && payload.url) || "").trim();
@@ -324,7 +346,7 @@ function registerIpcHandlers(ipcMain) {
       return { ok: false };
     }
   });
-  /** 当前生效的 PAC（auto 情景时给设置页做"预览编译结果"用）。 */
+  /** 当前生效的 PAC（auto 模式下给设置页预览编译结果）。 */
   ipcMain.handle("cobrowserProxy:currentPac", () => ({ pac: applied.pac || "" }));
 }
 
@@ -332,9 +354,9 @@ module.exports = {
   configure,
   registerIpcHandlers,
   publicState,
-  setCurrentProfile,
+  setMode,
+  saveConfig,
   setButtonEnabled,
-  saveProfiles,
   // 纯函数，给单测用
-  __test__: { compileAutoPac, normalizeConfig, normalizeProfile, normalizeRule, guessRuleKind, proxyConfigOf, pacTargetOf },
+  __test__: { compileAutoPac, normalizeConfig, normalizeRule, guessRuleType, proxyConfigOf, pacProxyTarget },
 };

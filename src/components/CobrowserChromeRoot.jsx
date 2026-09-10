@@ -203,21 +203,24 @@ export default function CobrowserChromeRoot() {
     } catch (_e) {}
   }, [bridge]);
 
-  // 代理情景（随 present 下发）。切换即刻生效于整条 persist:flopsbrowser 分区；已打开的页面
-  // 要刷新才会走新线路 —— 与 Chrome 换代理同理，所以切完顺手收起菜单，用户下一步自然是刷新。
-  const proxy = (present && present.proxy) || { profiles: [], currentProfileId: "direct" };
-  const pickProxy = useCallback(
-    (profileId) => {
+  // 代理状态（随 present 下发）：一台服务器 + 三种模式。切模式即刻生效于整条 persist:flopsbrowser
+  // 分区；已打开的页面要刷新才会走新线路 —— 与 Chrome 换代理同理，所以切完顺手收起菜单。
+  const proxy = (present && present.proxy) || { mode: "direct", server: null };
+  const pickProxyMode = useCallback(
+    (m) => {
       try {
-        bridge?.setProxyProfile?.(profileId);
+        bridge?.setProxyMode?.(m);
       } catch (_e) {}
       dismiss();
     },
     [bridge, dismiss],
   );
-  /** 副标题：只有固定代理才值得再标一行地址；direct/auto/pac 的名字本身已经说明了一切
-   *  （否则会出现"自动切换自动切换"这种重复）。 */
-  const proxyKind = (p) => (p.type === "http" || p.type === "socks5" ? `${p.type} ${p.host || ""}:${p.port || ""}` : "");
+  const serverLabel = proxy.server ? `${proxy.server.protocol === "socks5" ? "socks5" : "http"} ${proxy.server.host}:${proxy.server.port}` : "";
+  const PROXY_MODES = [
+    { id: "direct", label: "直接连接", kind: "" },
+    { id: "proxy", label: "走代理", kind: serverLabel },
+    { id: "auto", label: "自动切换", kind: "按规则" },
+  ];
 
   const zoomAtMin = zoom <= ZOOM_LADDER[0] + 1e-6;
   const zoomAtMax = zoom >= ZOOM_LADDER[ZOOM_LADDER.length - 1] - 1e-6;
@@ -237,24 +240,24 @@ export default function CobrowserChromeRoot() {
     );
   }
 
-  // proxy 模式：功能区那颗代理按钮的下拉。情景一行一个，末尾一条「设置…」直接落到代理页。
+  // proxy 模式：功能区那颗代理按钮的下拉。固定三项（直连 / 走代理 / 自动切换）+「设置…」。
   if (mode === "proxy") {
     return (
       <>
         {styleTag}
         <div className="cbchrome-pad" onMouseDown={dismiss} />
         <div className="cbchrome-menu">
-          {proxy.profiles.map((p) => (
+          {PROXY_MODES.map((m) => (
             <button
-              key={p.id}
+              key={m.id}
               type="button"
-              className={`cbchrome-proxy${p.id === proxy.currentProfileId ? " is-on" : ""}`}
-              onClick={() => pickProxy(p.id)}
-              title={proxyKind(p) || p.name}
+              className={`cbchrome-proxy${proxy.mode === m.id ? " is-on" : ""}`}
+              onClick={() => pickProxyMode(m.id)}
+              title={m.kind || m.label}
             >
               <span className="dot" />
-              <span className="grow">{p.name}</span>
-              <span className="kind">{proxyKind(p)}</span>
+              <span className="grow">{m.label}</span>
+              <span className="kind">{m.kind}</span>
             </button>
           ))}
           <div className="cbchrome-sep" />

@@ -2234,16 +2234,9 @@ function destroyCornerMasks() {
 const CHROME_ROUTE_HASH = "cobrowser-chrome";
 const CHROME_MENU_W = 240;
 const CHROME_MENU_BASE_H = 88; // ⋮ 菜单：缩放一行 + 分隔线 + 设置…
-const CHROME_PROXY_ROW_H = 30; // 代理下拉：一个情景一行
-const CHROME_PROXY_BASE_H = 46; // 代理下拉：分隔线 + 「设置…」一行 + 上下 padding
-/** 代理下拉的高度按情景数算 —— 这条 view 是透明的，覆盖多大就吃多大点击，不能给多。 */
-function chromeProxyHeight() {
-  let n = 1;
-  try {
-    n = Math.max(1, cobrowserProxy.publicState().profiles.length);
-  } catch (_e) {}
-  return CHROME_PROXY_BASE_H + CHROME_PROXY_ROW_H * n;
-}
+// 代理下拉是固定三项（直连 / 走代理 / 自动切换）+ 分隔线 + 「设置…」：
+// 3×30 + 9 + 30 + 上下 padding —— 这条 view 是透明的，覆盖多大就吃多大点击，不能给多。
+const CHROME_PROXY_H = 3 * 30 + 9 + 30 + 12;
 const CHROME_MENU_MARGIN = 8; // 菜单距视口右缘
 /** 菜单四周多放出来的一圈，专门给 box-shadow 用。
  *  **WebContentsView 会把内容裁在自己的 bounds 里**，view 恰好只包住菜单本体时，那圈阴影
@@ -2756,7 +2749,7 @@ function sendChromePresent() {
     zoom: cobrowserZoom,
     groupKey: chromeView.gkey || "",
     shadowPad: CHROME_SHADOW_PAD, // 页面按它内缩菜单本体（见 chromeBoundsFor）
-    proxy: cobrowserProxy.publicState(), // 代理情景表 + 当前选中 + 功能区按钮开关
+    proxy: cobrowserProxy.publicState(), // 代理：服务器 / 模式 / 规则 / 功能区按钮开关
     settingsPage: chromeView.settingsPage || "",
   };
   if (!chromeView.view) return;
@@ -2795,7 +2788,7 @@ function chromeBoundsFor(rect, mode) {
     return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
   }
   const w = Math.min(CHROME_MENU_W, rect.width);
-  const h = Math.min(mode === "proxy" ? chromeProxyHeight() : CHROME_MENU_BASE_H, rect.height);
+  const h = Math.min(mode === "proxy" ? CHROME_PROXY_H : CHROME_MENU_BASE_H, rect.height);
   // 代理下拉挂在**触发它的那颗按钮**下面（外壳把按钮右缘的 x 传过来）；⋮ 菜单照旧右对齐视口。
   const anchor = mode === "proxy" && Number.isFinite(Number(chromeView.anchorX)) ? Number(chromeView.anchorX) : null;
   let x = anchor == null ? rect.x + rect.width - w - CHROME_MENU_MARGIN : rect.x + anchor - w;
@@ -6782,10 +6775,10 @@ function registerIpcHandlers(ipcMain) {
     return { ok: true };
   });
   cobrowserProxy.registerIpcHandlers(ipcMain);
-  /** ⋮ 菜单里切代理情景（设置页那套 CRUD 走 cobrowserProxy 自己的通道）。 */
-  ipcMain.handle("cobrowserChrome:setProxyProfile", async (_e, payload) => {
+  /** 代理下拉里切模式（direct / proxy / auto）。设置页那套整份保存走 cobrowserProxy 自己的通道。 */
+  ipcMain.handle("cobrowserChrome:setProxyMode", async (_e, payload) => {
     try {
-      await cobrowserProxy.setCurrentProfile(payload && payload.profileId);
+      await cobrowserProxy.setMode(payload && payload.mode);
     } catch (_err) {
       return { ok: false };
     }

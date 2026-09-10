@@ -862,7 +862,7 @@ export default function CobrowserPane({
   // 点击开的是 chrome view 的 proxy 下拉 —— 与 ⋮ 同一套机制（原生 view 才盖得住网页，
   // 外壳 DOM 盖不住），锚点 x 由这里量好传过去，下拉就挂在按钮正下方。
   const proxyBtnRef = useRef(null);
-  const [proxyState, setProxyState] = useState({ profiles: [], currentProfileId: "direct", buttonEnabled: false });
+  const [proxyState, setProxyState] = useState({ mode: "direct", server: null, buttonEnabled: false });
   useEffect(() => {
     const bridge = typeof window !== "undefined" ? window.cobrowserProxy : null;
     if (!bridge) return undefined;
@@ -874,8 +874,10 @@ export default function CobrowserPane({
     })();
     return bridge.onState ? bridge.onState((st) => st && setProxyState(st)) : undefined;
   }, []);
-  const proxyProfile = (proxyState.profiles || []).find((p) => p.id === proxyState.currentProfileId) || null;
-  const proxyOn = !!proxyProfile && proxyProfile.type !== "direct";
+  // 图标状态：直连灰、走代理蓝、自动切换蓝（都算"代理在起作用"）
+  const proxyMode = proxyState.mode || "direct";
+  const proxyOn = proxyMode !== "direct";
+  const proxyModeLabel = proxyMode === "proxy" ? "走代理" : proxyMode === "auto" ? "自动切换" : "直接连接";
   const onProxyClick = useCallback(async () => {
     if (isCross) return; // chrome view 只在本机画
     let anchorX = null;
@@ -2424,7 +2426,7 @@ export default function CobrowserPane({
             className="browser-nav-btn"
             aria-label="代理"
             aria-haspopup="menu"
-            title={`代理：${proxyProfile ? proxyProfile.name : "直连"}`}
+            title={`代理：${proxyModeLabel}`}
             onClick={() => void onProxyClick()}
             style={{ position: "relative", color: proxyOn ? "#1a73e8" : undefined }}
           >

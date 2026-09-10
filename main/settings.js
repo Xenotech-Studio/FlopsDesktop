@@ -32,16 +32,20 @@ function normalizeDeviceSkin(value) {
   return v === "none" || v === "squarescreen" || v === "iphone" ? v : DEVICE_SKIN_DEFAULT;
 }
 
-/** 内建浏览器的代理配置（情景模式表 + 当前情景）。结构由 main/cobrowserProxy.js 定义并二次规范化，
- *  这里只做"是不是个对象、别写进脏值"这一层。 */
+/** 内建浏览器的代理配置（一台代理服务器 + 三种模式 + auto 的规则表）。
+ *  结构由 main/cobrowserProxy.js 定义并二次规范化，这里只做"是不是个对象、别写进脏值"这一层。 */
 function normalizeCobrowserProxy(value) {
   const src = value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  const server = src.server && typeof src.server === "object" ? src.server : {};
+  const mode = typeof src.mode === "string" && src.mode.trim() ? src.mode.trim() : "direct";
   return {
-    profiles: Array.isArray(src.profiles) ? src.profiles.slice(0, 60) : [],
-    currentProfileId: typeof src.currentProfileId === "string" && src.currentProfileId.trim() ? src.currentProfileId.trim() : "direct",
+    server: { ...server },
+    mode,
+    rules: Array.isArray(src.rules) ? src.rules.slice(0, 500) : [],
+    fallback: src.fallback === "proxy" ? "proxy" : "direct",
   };
 }
-const COBROWSER_PROXY_DEFAULT = { profiles: [], currentProfileId: "direct" };
+const COBROWSER_PROXY_DEFAULT = { server: {}, mode: "direct", rules: [], fallback: "direct" };
 /** 地址栏功能区里那颗代理按钮显不显示。**默认关**：没配过代理的人不该平白多一颗按钮；
  *  开关本身在「浏览器设置 → 代理」页顶部，配代理的人一眼就能看到。 */
 const COBROWSER_PROXY_BUTTON_DEFAULT = false;
