@@ -25,7 +25,7 @@ import time
 import unittest
 from typing import Any, Dict, Optional
 
-from python_core.executor.disk_scan import DiskScanRegistry, _Node
+from python_core.executor.disk_scan import DiskScanRegistry, _Node, _ParallelWalker, _ScanState
 
 
 def _usage(st: "os.stat_result") -> int:
@@ -395,6 +395,59 @@ class TestDeleteDuringScan(unittest.TestCase):
                 self.assertEqual(node.size, _du(node.path), f"size drifted at {node.path}")
                 self.assertEqual(node.size, sum(c.size for c in node.children.values()), f"double count at {node.path}")
                 stack.extend(node.children.values())
+        finally:
+            self.reg.stop(scan_id)
+
+    def test_delete_incomplete_dir_reports_partial_freed_bytes(self):
+        """删「仍在扫描、但已经有部分数据」的目录：freed_bytes 必须是正数（真实已知量），
+        不能像旧实现那样恒为 0——旧记账模型子树没整棵扫完就不把 size 记进父账，未完成目录
+        删除时只能报 0；新实现实时冒泡，此刻父账里确实已经含着这部分字节，删除必须如实
+        报出来，且删完树的账仍要自洽（不多不少、不重复计数）。
+
+        手动单步驱动展开（同 test_disk_scan_parallel 的 test_size_never_lags_behind_children_
+        mid_scan），不经线程池：在小 fixture 上跟后台 walker 线程抢时间窗口天然不可靠
+        （扫描几毫秒就整棵跑完，根本逮不到「t0 还没扫完但已有部分数据」这一拍）。
+        """
+        scan_id = "manual-incomplete-delete"
+        state = _ScanState(scan_id, self.root, {})
+        self.reg._scans[scan_id] = state
+        walker = _ParallelWalker(state, True, None, 1)
+        queue = [state.root_node]
+        found = False
+        while queue:
+            node = queue.pop(0)
+            new_dirs: list = []
+            walker._expand(node, new_dirs)
+            queue.extend(new_dirs)
+            t0 = _find(state.root_node, ["t0"])
+            if t0 is not None and t0.kind == "dir" and not t0.complete and t0.size > 0:
+                found = True
+                break
+        self.assertTrue(found, "没等到一个「仍在扫描但已有部分数据」的目录")
+
+        try:
+            res = self.reg.delete_path(scan_id, os.path.join(self.root, "t0"))
+            self.assertTrue(res.get("ok"), res)
+            self.assertEqual(res.get("kind"), "dir")
+            self.assertGreater(res.get("freed_bytes"), 0, "未完成目录的 freed_bytes 不该恒为 0")
+
+            self.assertIsNone(_find(state.root_node, ["t0"]))
+            stack = [state.root_node]
+            while stack:
+                n = stack.pop()
+                if n.kind != "dir":
+                    continue
+                self.assertEqual(n.size, sum(c.size for c in n.children.values()), f"double count at {n.path}")
+                stack.extend(n.children.values())
+
+            # 手动跑完剩下的队列（含 t0 子树里残留的、已经断链的节点——应当被 _is_detached
+            # 静默吸收，不touch 磁盘），验证收尾后整棵树仍与「删除后的磁盘现状」严丝合缝。
+            while queue:
+                node = queue.pop(0)
+                new_dirs = []
+                walker._expand(node, new_dirs)
+                queue.extend(new_dirs)
+            self.assertEqual(state.root_node.size, _du(self.root))
         finally:
             self.reg.stop(scan_id)
 
