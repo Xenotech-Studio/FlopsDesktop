@@ -18,10 +18,11 @@
   慢盘（机械盘、网络盘、外接大盘）则在头几千个目录项内就升到 _WALK_WORKERS_DEFAULT 封顶。
 - 树本身由每个 scan 自己的 threading.Lock 保护：walker 持锁做节点级别的小段写，snapshot 读取
   持锁做「按 top_n/max_depth/预算裁剪」的浅拷贝，出锁后再序列化，避免长时间占锁。
-- 聚合不再是遍历完之后的独立一趟 DFS：目录展开时先把直接文件的占用加上，再记下还欠多少个
-  子目录（pending）；每个子目录完成就把自己的总和加到父亲身上并把 pending 减一，减到 0 就
-  轮到父亲完成、继续往上冒泡。好处是分片按子树及时收敛（内存里不留「待聚合」的中间账），
-  且目录尺寸在扫描过程中就单调增长 —— 前端的 treemap 能一边扫一边长。
+- 聚合不再是遍历完之后的独立一趟 DFS：每个目录一展开（scandir 出直接子项）就把新增的
+  own_size 实时加给自己和**每一级祖先**，不等子目录扫完。好处是 parent.size 任意时刻都精确
+  等于 sum(children.size)——包括扫描中途；pending/complete 只用来追踪「这棵子树还有没有
+  没展开到的角落」，跟 size 的冒泡彻底解耦，不会出现子目录已经报出一个数、父目录却因为
+  还没「整棵子树都扫完」而显示更小的倒挂。
 - focus_path：调用方每次 snapshot 都可以带一个聚焦路径，工作队列据此把该子树（及通往它的
   祖先链）提到最前，效果上等价于 SpaceSniffer 的「子扫描」而不需要单独的接口。
 - 磁盘占用口径：Unix 用 st_blocks*512（对齐簇/稀疏文件的真实占地），Windows 没有
@@ -128,8 +129,10 @@ def _is_under(parent: str, child: str) -> bool:
 class _Node:
     """扫描树节点。
 
-    dir 节点的 size 在 complete=True 之前会持续增长：展开时先加上直接文件的占用，
-    之后每个子目录完成时把自己的总和加进来（见 _complete_locked 的自底向上冒泡）。
+    dir 节点的 size 实时冒泡：目录一展开（scandir 出直接子项）就立刻把新增的 own_size
+    加给自己和每一级祖先（见 _expand），不等子目录扫完。所以任意时刻
+    parent.size == sum(child.size for child in parent.children) 恒成立，包括扫描过程中；
+    complete 只表示「这棵子树还有没有没展开到的角落」，跟 size 的即时性无关。
     """
 
     __slots__ = (
@@ -161,10 +164,10 @@ class _Node:
 
 
 def _complete_locked(node: _Node) -> None:
-    """把 node 标记为完成，并把它的总和冒泡给祖先。调用方须已持有 state.lock。
+    """把 node 及其「刚好也满足完成条件」的祖先链标记为完成。调用方须已持有 state.lock。
 
-    父亲只有在「自己已经展开过」且「所有子目录都完成了」时才轮到它完成，所以整条链上
-    每个节点最多被加一次，不会重复计数。
+    size 早已经在 _expand 里实时冒泡给祖先了，这里纯粹是完成状态的传播：父亲只有在
+    「自己已经展开过」且「所有子目录都完成了」时才轮到它完成。
     """
     n = node
     while True:
@@ -172,7 +175,6 @@ def _complete_locked(node: _Node) -> None:
         parent = n.parent
         if parent is None:
             return
-        parent.size += n.size
         parent.pending -= 1
         if parent.pending > 0 or not parent.expanded:
             return
@@ -203,35 +205,31 @@ def _detach_locked(state: "_ScanState", node: _Node) -> int:
     返回从祖先身上扣掉的字节数（前端拿来显示「已释放 X」）。重复调用是幂等的（第二次
     node.parent 已经是 None，直接返回 0）—— 两个客户端同时删同一个路径不会把账扣两遍。
 
-    账怎么扣，取决于这个节点的尺寸**有没有已经冒泡上去**（见 _complete_locked）：
-    - 未完成的目录：dir 的 size 只在完成的那一刻才加给父亲，此刻父亲身上根本没有它的账，
-      欠的只是「还差几个子目录完成」一笔 —— 减 pending，减到 0 就轮到父亲完成、继续往上冒泡。
-      （否则这条链上的 pending 永远归不了零，整棵树再也到不了 done。）
-    - 已完成的节点（文件 / 软链 / 扫完的目录）：size 已经加进父亲，并且沿着「父亲也已完成」
-      的链一路加到了更上层 —— 所以从父亲开始逐级扣，扣到第一个**未完成**的祖先为止（再往上
-      本来就还没收到这笔账）。
+    size 是 _expand 里实时冒泡给**每一级**祖先的，不管这个节点本身 complete 与否，它当下的
+    size 都已经如数加在了每一个祖先身上——所以直接从 parent 开始逐级减到根，不用像过去那样
+    按 complete 状态分情况讨论。还没展开到的角落本来就没算进 size，也就无需再扣。
+
+    还欠展开的目录额外要把 parent.pending 减一，减到 0 才轮到父亲完成（否则这条链上的
+    pending 永远归不了零，整棵树再也到不了 done）。
     """
     parent = node.parent
     if parent is None:
         return 0  # 已经被摘过 / 本身就是扫描根（调用方拒绝删根）
     if parent.children.get(node.name) is node:
         del parent.children[node.name]
-    # 断链必须发生在改账之前：被删子树里可能还有 walker 在跑，它们完成时的冒泡沿 parent
+    # 断链必须发生在改账之前：被删子树里可能还有 walker 在跑，它们展开时的冒泡沿 parent
     # 往上走，走到这里就是终点（parent=None），绝不会再加回活树上。
     node.parent = None
-    if node.kind == "dir" and not node.complete:
-        parent.pending -= 1
-        if parent.pending <= 0 and parent.expanded and not parent.complete:
-            _complete_locked(parent)
-        state.bump()
-        return 0
+    pending_dir = node.kind == "dir" and not node.complete
     freed = max(0, int(node.size))
     cur: Optional[_Node] = parent
     while cur is not None and freed:
         cur.size -= freed
-        if not cur.complete:
-            break
         cur = cur.parent
+    if pending_dir:
+        parent.pending -= 1
+        if parent.pending <= 0 and parent.expanded and not parent.complete:
+            _complete_locked(parent)
     state.bump()
     return freed
 
@@ -562,6 +560,12 @@ class _ParallelWalker:
                 c.parent = node
                 node.children[c.name] = c
             node.size += own_size
+            if own_size:
+                # 实时冒泡：新增的字节立刻算进每一级祖先，不等这棵子树扫完（见模块顶部说明）。
+                ancestor = node.parent
+                while ancestor is not None:
+                    ancestor.size += own_size
+                    ancestor = ancestor.parent
             node.expanded = True
             node.pending = len(own_dirs)
             if not own_dirs:

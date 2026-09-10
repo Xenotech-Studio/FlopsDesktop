@@ -152,6 +152,41 @@ class TestDiskScanParallelParity(unittest.TestCase):
             stack.extend(node.children.values())
         self.assertGreater(checked, 20, "fixture 太小，没覆盖到多层嵌套")
 
+    def test_size_never_lags_behind_children_mid_scan(self):
+        """实时冒泡：任意时刻（包括扫描进行中）parent.size 都必须精确等于子项之和。
+
+        手动单步驱动展开（不经线程池、不靠 sleep 撞时机），确保每一次 _expand 之后——哪怕
+        子树远没扫完——父目录的 size 都不会滞后于它已经暴露出来的子目录（用户观感上的
+        「父 153MB、子却已经 22.7GB」倒挂：旧实现只在子树*整棵*扫完时才把 size 冒泡给父亲，
+        这里要证明新实现在每一步都是即时且精确的，不是碰巧不倒挂）。
+        """
+        state = _ScanState("t", self.root, {})
+        walker = _ParallelWalker(state, True, None, 1)
+        queue = [state.root_node]
+        steps = 0
+        while queue:
+            node = queue.pop(0)
+            new_dirs = []
+            walker._expand(node, new_dirs)
+            queue.extend(new_dirs)
+            steps += 1
+            stack = [state.root_node]
+            while stack:
+                n = stack.pop()
+                if n.kind != "dir":
+                    continue
+                self.assertEqual(
+                    n.size,
+                    sum(c.size for c in n.children.values()),
+                    f"step {steps}: {n.path} 的 size 与子项之和不符",
+                )
+                for c in n.children.values():
+                    self.assertGreaterEqual(
+                        n.size, c.size, f"step {steps}: 父 {n.path}({n.size}) < 子 {c.path}({c.size})"
+                    )
+                stack.extend(n.children.values())
+        self.assertGreater(steps, 20, "fixture 太小，没覆盖到多层嵌套展开")
+
     @unittest.skipIf(sys.platform == "win32", "chmod 000 在 Windows 上挡不住遍历")
     def test_unreadable_dir_absorbed_per_entry(self):
         """不可读目录只应该变成一个 error 叶子，兄弟节点照常扫完。"""
