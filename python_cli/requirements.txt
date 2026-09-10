@@ -1,2 +1,4 @@
 # 可选：对话模式 Tab 切换 agent 需要
 prompt_toolkit>=3.0.0
+# setuptools >=84 不再 vendor appdirs/packaging，PyInstaller runtime hook 需要它们明确存在
+appdirs>=1.4.4
