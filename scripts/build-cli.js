@@ -73,6 +73,13 @@ run(py, [
   "--specpath",
   workDir,
   ...addDataArgs,
+  // setuptools 84 起不再 vendor appdirs/packaging 到 pkg_resources.extern 下；
+  // pkg_resources 的 PyInstaller runtime hook（pyi_rth_pkgres）在 pkg_resources/extern/__init__.py
+  // 里用 load_module 动态 import 这两个包，AST 静态扫描追不到 → 不打包 → 运行时
+  // ImportError: The 'appdirs' package is required，启动即崩。旧版 setuptools 靠 vendored
+  // 模块侥幸能跑，构建机 setuptools 升级后就漏了，显式声明保底。
+  "--hidden-import=appdirs",
+  "--hidden-import=packaging",
   cliSource,
 ]);
 

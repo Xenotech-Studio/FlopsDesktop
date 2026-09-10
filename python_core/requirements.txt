@@ -10,3 +10,10 @@ cryptography>=43.0.0
 Pillow>=10.0.0
 # Windows 交互式终端（executor/terminal.py）直接用纯 ctypes 调 ConPTY（executor/conpty.py），
 # 零外部依赖——不再需要 pywinpty（其 winpty-rs 底层在部分环境会 panic 并打死执行端）。
+
+# setuptools 84 起不再 vendor 这两个包到 pkg_resources.extern 下，但 pkg_resources 自身的
+# PyInstaller runtime hook 仍会动态 import 它们（见 build-runtime.js / build-cli.js 里的
+# --hidden-import=appdirs/packaging 注释）。构建机需要能装到才有得收；build-cli.js 复用
+# build-runtime.js 先装好的这份环境，故声明在这里而非 python_cli/requirements.txt。
+appdirs>=1.4.4
+packaging>=24.0
