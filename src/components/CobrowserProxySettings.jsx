@@ -195,9 +195,9 @@ export default function CobrowserProxySettings() {
             <span style={{ flex: "1 1 auto" }} />
             {/* 三颗操作钮绑在一起：外层允许换行（窄面板下名字/类型要占整行），它们仨不该被拆散 */}
             <span style={{ display: "flex", gap: 4, flex: "0 0 auto" }}>
-              <button type="button" onClick={() => move(p.id, -1)} title="上移">↑</button>
-              <button type="button" onClick={() => move(p.id, 1)} title="下移">↓</button>
-              <button type="button" onClick={() => removeProfile(p.id)} title="删除">✕</button>
+              <button type="button" className="cbset-btn" onClick={() => move(p.id, -1)} title="上移">↑</button>
+              <button type="button" className="cbset-btn" onClick={() => move(p.id, 1)} title="下移">↓</button>
+              <button type="button" className="cbset-btn" onClick={() => removeProfile(p.id)} title="删除">✕</button>
             </span>
           </div>
 
@@ -280,11 +280,11 @@ export default function CobrowserProxySettings() {
       ))}
 
       <div className="cobrowser-settings-actions" style={{ gap: 8, flexWrap: "wrap" }}>
-        <button type="button" onClick={addProfile}>+ 新增情景</button>
+        <button type="button" className="cbset-btn" onClick={addProfile}>+ 新增情景</button>
         <button type="button" className="cobrowser-settings-save" onClick={save} disabled={busy}>
           {busy ? "保存中…" : "保存并应用"}
         </button>
-        <button type="button" onClick={loadPac}>查看生效的 PAC</button>
+        <button type="button" className="cbset-btn" onClick={loadPac}>查看生效的 PAC</button>
       </div>
       {msg ? <p className="cobrowser-settings-hint">{msg}</p> : null}
 
@@ -296,7 +296,7 @@ export default function CobrowserProxySettings() {
           onChange={(e) => setProbeUrl(e.target.value)}
           placeholder="试一个网址，看它走哪条线"
         />
-        <button type="button" onClick={probe}>查询</button>
+        <button type="button" className="cbset-btn" onClick={probe}>查询</button>
         {probeResult ? <code style={{ fontSize: 12 }}>{probeResult}</code> : null}
       </div>
 

@@ -1,6 +1,10 @@
 import React, { useEffect, useMemo, useState } from "react";
 import CobrowserProxySettings from "./CobrowserProxySettings.jsx";
-import "./CobrowserSettingsPages.css";
+// **自带样式，不靠全局表**：这个弹窗活在独立的 chrome view 里，那条 view 的页面长驻不重载，
+// 全局样式表一旦没到位（dev 的 HMR 半途失败等）弹窗就整个退化成浏览器默认样式（用户实测撞见过）。
+// 同一条 view 里的 ⋮ 菜单（CobrowserChromeRoot）从来没这个毛病，因为它的样式是组件内联的 ——
+// 这里照它的做法：?raw 拿到文本，渲染时自己 <style> 进去。见 CobrowserSettingsModal.css 的文件头。
+import settingsCss from "./CobrowserSettingsModal.css?raw";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
@@ -188,6 +192,8 @@ export default function CobrowserSettingsModal({ onClose = () => {}, initialPage
   };
 
   return createPortal(
+    <>
+    <style>{settingsCss}</style>
     <div className="cobrowser-settings-backdrop" {...backdropDismiss(onClose)}>
       <div className="cobrowser-settings-card" role="dialog" aria-modal="true" aria-label="内建浏览器设置">
         <div className="cobrowser-settings-head">
@@ -327,7 +333,8 @@ export default function CobrowserSettingsModal({ onClose = () => {}, initialPage
           </div>
         </div>
       </div>
-    </div>,
+    </div>
+    </>,
     document.body,
   );
 }
