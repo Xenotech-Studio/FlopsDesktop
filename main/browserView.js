@@ -5696,9 +5696,11 @@ async function runCommand(command, a, gkey, ctx) {
     // （和 setBounds/setVisible/viewportStill 同列，直连 IPC，不走服务器中继）：chrome view 只在
     // 本机画、跨机看不到，语义上没有「远端」可言。据 gkey 定位上屏视口，menu 模式 show/hide。
     case "chrome.toggle": {
-      // mode: "menu"（⋮）| "proxy"（功能区那颗代理按钮的下拉）；anchorX = 按钮右缘相对视口左沿的 x
-      chromeView.anchorX = Number.isFinite(Number(payload.anchorX)) ? Number(payload.anchorX) : null;
-      return toggleChromeView(gkey, payload.mode);
+      // mode: "menu"（⋮）| "proxy"（功能区那颗代理按钮的下拉）；anchorX = 按钮右缘相对视口左沿的 x。
+      // **参数在这个 switch 里叫 a，不叫 payload** —— 上一版写成 payload 直接 ReferenceError，
+      // 命令整条抛掉、被渲染层的 try/catch 静默吞了，表现就是"点 ⋮ 没反应"。
+      chromeView.anchorX = Number.isFinite(Number(a.anchorX)) ? Number(a.anchorX) : null;
+      return toggleChromeView(gkey, a.mode);
     }
 
     /** 视口定格图：把「网页此刻的画面」交给面板当底图，好让原生视图先挪开。

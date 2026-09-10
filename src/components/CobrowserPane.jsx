@@ -899,7 +899,8 @@ export default function CobrowserPane({
     // 本机：切独立 chrome view 的 ⋮ 菜单（不冻结页面、能戳出视口边界、页面零感知）。
     // 归本地视图管线（直连 IPC，不走服务器中继）——见主进程 chrome.toggle 命令。
     try {
-      await api?.browser?.command?.("chrome.toggle", {}, conversationId);
+      // 显式带上 mode：主进程按它决定开哪一种（menu = ⋮，proxy = 功能区那颗代理按钮）
+      await api?.browser?.command?.("chrome.toggle", { mode: "menu" }, conversationId);
     } catch (_e) {}
     setChromeMenuOpen((v) => !v);
   }, [isCross, api, conversationId, openShellMoreMenu]);
