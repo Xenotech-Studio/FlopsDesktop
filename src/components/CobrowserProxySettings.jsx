@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 
 /**
  * 内建浏览器「代理」设置页（浏览器设置弹窗的一页）。
@@ -35,7 +35,11 @@ const RULE_TYPES = [
 
 const emptyRule = () => ({ type: "host", pattern: "", action: "proxy" });
 
-export default function CobrowserProxySettings() {
+/** 弹窗关掉 / 切页时如果还有没保存的改动，由外面（CobrowserSettingsModal）通过这个句柄冲一次：
+ *    ref.current.isDirty()  草稿与上次读到/存过的那份不一样
+ *    ref.current.save()     与点「保存并应用」等价
+ *  用户实测：编辑完规则直接关窗口、重开就没了 —— 这一页的编辑不能靠"记得点保存"。 */
+const CobrowserProxySettings = forwardRef(function CobrowserProxySettings(_props, ref) {
   const bridge = api();
   const [server, setServer] = useState({ host: "127.0.0.1", port: 7890, protocol: "http", auth: undefined });
   const [username, setUsername] = useState("");
@@ -52,15 +56,39 @@ export default function CobrowserProxySettings() {
   const [probeUrl, setProbeUrl] = useState("https://www.google.com/");
   const [probeResult, setProbeResult] = useState("");
 
+  /** 上次从主进程读到 / 存过的那份的指纹；草稿指纹与它不一样就是 dirty。 */
+  const baselineRef = useRef("");
+  const fingerprint = (o) =>
+    JSON.stringify({
+      host: String(o.server.host || ""),
+      port: String(o.server.port || ""),
+      protocol: o.server.protocol || "http",
+      username: o.username || "",
+      mode: o.mode,
+      rules: (o.rules || []).map((r) => [r.type || "host", r.pattern || "", r.action || "proxy"]),
+      fallback: o.fallback,
+    });
+
   const hydrate = useCallback((s) => {
     if (!s) return;
-    setServer(s.server || {});
-    setUsername((s.server && s.server.auth && s.server.auth.username) || "");
+    const srv = s.server || {};
+    const user = (srv.auth && srv.auth.username) || "";
+    setServer(srv);
+    setUsername(user);
     setMode(s.mode || "direct");
     setRules(Array.isArray(s.rules) ? s.rules : []);
     setFallback(s.fallback || "direct");
     setButtonEnabled(!!s.buttonEnabled);
+    baselineRef.current = fingerprint({ server: srv, username: user, mode: s.mode || "direct", rules: s.rules || [], fallback: s.fallback || "direct" });
   }, []);
+
+  const dirty = useMemo(
+    () =>
+      !!password ||
+      clearPassword ||
+      fingerprint({ server, username, mode, rules, fallback }) !== baselineRef.current,
+    [server, username, password, clearPassword, mode, rules, fallback],
+  );
 
   useEffect(() => {
     if (!bridge) return undefined;
@@ -69,14 +97,25 @@ export default function CobrowserProxySettings() {
         hydrate(await bridge.getState());
       } catch (_e) {}
     })();
-    // 别处切了模式（代理下拉）这里也要跟着变
-    return bridge.onState ? bridge.onState((s) => s && setMode(s.mode || "direct")) : undefined;
+    // 别处切了模式（代理下拉）这里也要跟着变 —— 那是外面的真值，基线一并更新，别把它当成未保存的草稿
+    return bridge.onState
+      ? bridge.onState((s) => {
+          if (!s) return;
+          setMode(s.mode || "direct");
+          try {
+            const b = JSON.parse(baselineRef.current || "{}");
+            b.mode = s.mode || "direct";
+            baselineRef.current = JSON.stringify(b);
+          } catch (_e) {}
+        })
+      : undefined;
   }, [bridge, hydrate]);
 
-  const save = async () => {
-    if (!bridge) return;
+  const save = useCallback(async () => {
+    if (!bridge) return false;
     setBusy(true);
     setMsg("");
+    let ok = false;
     try {
       const auth = { username, password: clearPassword ? null : password };
       const res = await bridge.save({
@@ -88,13 +127,27 @@ export default function CobrowserProxySettings() {
       if (res?.state) hydrate(res.state);
       setPassword("");
       setClearPassword(false);
-      setMsg(res?.ok ? "已保存并生效（已打开的页面刷新后走新线路）" : "保存了，但下发代理失败");
+      ok = !!(res && res.ok);
+      setMsg(ok ? "已保存并生效（已打开的页面刷新后走新线路）" : "保存了，但下发代理失败");
     } catch (_e) {
       setMsg("保存失败");
     } finally {
       setBusy(false);
     }
-  };
+    return ok;
+  }, [bridge, username, password, clearPassword, server, mode, rules, fallback, hydrate]);
+
+  // 最新的 save/dirty 放进 ref，句柄永远拿到当前这一版（外面可能持着旧闭包）
+  const latest = useRef({ save, dirty });
+  latest.current = { save, dirty };
+  useImperativeHandle(
+    ref,
+    () => ({
+      isDirty: () => latest.current.dirty,
+      save: () => latest.current.save(),
+    }),
+    [],
+  );
 
   const loadPac = async () => {
     if (!bridge) return;
@@ -274,8 +327,8 @@ export default function CobrowserProxySettings() {
       ) : null}
 
       <div className="cobrowser-settings-actions" style={{ gap: 8, flexWrap: "wrap" }}>
-        <button type="button" className="cobrowser-settings-save" onClick={save} disabled={busy}>
-          {busy ? "保存中…" : "保存并应用"}
+        <button type="button" className="cobrowser-settings-save" onClick={save} disabled={busy || !dirty}>
+          {busy ? "保存中…" : dirty ? "保存并应用" : "已保存"}
         </button>
         <button type="button" className="cbset-btn" onClick={loadPac}>查看生效的 PAC</button>
       </div>
@@ -295,4 +348,6 @@ export default function CobrowserProxySettings() {
       {showPac ? <pre className="cbset-pac">{pac}</pre> : null}
     </section>
   );
-}
+});
+
+export default CobrowserProxySettings;

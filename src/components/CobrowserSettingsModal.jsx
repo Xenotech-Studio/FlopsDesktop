@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import CobrowserProxySettings from "./CobrowserProxySettings.jsx";
 // **自带样式，不靠全局表**：这个弹窗活在独立的 chrome view 里，那条 view 的页面长驻不重载，
 // 全局样式表一旦没到位（dev 的 HMR 半途失败等）弹窗就整个退化成浏览器默认样式（用户实测撞见过）。
@@ -47,6 +47,28 @@ const PAGES = [
 export default function CobrowserSettingsModal({ onClose = () => {}, initialPage = "" }) {
   // 左侧栏分页。initialPage 由主进程随 present 下发 —— 从代理下拉里点「设置…」时直接落到代理页。
   const [page, setPage] = useState(PAGES.some((x) => x.id === initialPage) ? initialPage : PAGES[0].id);
+
+  // 代理页的编辑不能丢：那一页自己有「保存并应用」，但用户编辑完直接关窗口/切页是常态，
+  // 所以关闭和切页前都先问它一句"还有没存的吗"，有就替它存（句柄见 CobrowserProxySettings）。
+  const proxyRef = useRef(null);
+  const flushProxy = useCallback(async () => {
+    const h = proxyRef.current;
+    if (!h) return;
+    try {
+      if (h.isDirty()) await h.save();
+    } catch (_e) {}
+  }, []);
+  const closeWithFlush = useCallback(() => {
+    void flushProxy().finally(() => onClose());
+  }, [flushProxy, onClose]);
+  const switchPage = useCallback(
+    (id) => {
+      if (id === page) return;
+      // 先冲代理页的草稿再换页（换页会把那一页卸掉）
+      void flushProxy().finally(() => setPage(id));
+    },
+    [page, flushProxy],
+  );
   const coreApi = typeof window !== "undefined" ? window.flopsCore : null;
   const supported = !!coreApi && typeof coreApi.getCobrowserTrustedInsecureOrigins === "function";
 
@@ -87,11 +109,11 @@ export default function CobrowserSettingsModal({ onClose = () => {}, initialPage
     const onKey = (ev) => {
       if (ev.key !== "Escape" || ev.repeat) return;
       ev.preventDefault();
-      onClose();
+      closeWithFlush();
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [closeWithFlush]);
 
   /** 逐行解析草稿：合法的归一化留下，非法的原样留着报给用户（**不静默吞掉**，
    *  否则用户以为自己加上了，实际上那一行被丢了 —— 这个开关写错不会报错，只会不生效）。 */
@@ -194,14 +216,14 @@ export default function CobrowserSettingsModal({ onClose = () => {}, initialPage
   return createPortal(
     <>
     <style>{settingsCss}</style>
-    <div className="cobrowser-settings-backdrop" {...backdropDismiss(onClose)}>
+    <div className="cobrowser-settings-backdrop" {...backdropDismiss(closeWithFlush)}>
       <div className="cobrowser-settings-card" role="dialog" aria-modal="true" aria-label="内建浏览器设置">
         <div className="cobrowser-settings-head">
           <div>
             <h2 className="cobrowser-settings-title">内建浏览器设置</h2>
             <p className="cobrowser-settings-subtitle">对本机所有对话生效</p>
           </div>
-          <button type="button" className="cobrowser-settings-close" onClick={onClose} aria-label="关闭" title="关闭">
+          <button type="button" className="cobrowser-settings-close" onClick={closeWithFlush} aria-label="关闭" title="关闭">
             <X size={16} />
           </button>
         </div>
@@ -213,7 +235,7 @@ export default function CobrowserSettingsModal({ onClose = () => {}, initialPage
                 key={x.id}
                 type="button"
                 className={`cbset-nav-item${page === x.id ? " is-on" : ""}`}
-                onClick={() => setPage(x.id)}
+                onClick={() => switchPage(x.id)}
               >
                 {x.label}
               </button>
@@ -221,7 +243,7 @@ export default function CobrowserSettingsModal({ onClose = () => {}, initialPage
           </nav>
           <div className="cbset-page">
           {/* 代理情景（自研的 SwitchyOmega 等价物，真源在 main/cobrowserProxy.js） */}
-          {page === "proxy" ? <CobrowserProxySettings /> : null}
+          {page === "proxy" ? <CobrowserProxySettings ref={proxyRef} /> : null}
           {page === "security" ? (
           <section className="cobrowser-settings-section">
             <h3 className="cobrowser-settings-section-title">安全上下文白名单</h3>
