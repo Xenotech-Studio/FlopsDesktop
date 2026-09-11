@@ -16,16 +16,46 @@ jobs:
       - name: 检查变动子模块 gitlink 在子仓远端可达
         env:
           ORG_READ_TOKEN: ${{ secrets.ORG_READ_TOKEN }}
+          PUSH_COMMITS: ${{ toJSON(github.event.commits) }}
         run: |
           set -euo pipefail
-          # 变动集：push = before..after；PR = base..head
+          # 变动集：PR = base..head；push 优先用载荷反推基线，回退 before..after
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             RANGE="${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
           else
             BEFORE="${{ github.event.before }}"
             AFTER="${{ github.sha }}"
-            # 新分支首推（before 为全零）→ 全量
-            if [[ "$BEFORE" =~ ^0+$ ]]; then RANGE=""; else RANGE="${BEFORE}..${AFTER}"; fi
+            RANGE=""; USE_FALLBACK=1
+            # 优先从本次 push 载荷（PUSH_COMMITS）反推「本次批次最早那个提交」的父，
+            # 用它做 diff 基线：force-push/rebase 后 before 可能落在异常靠前、甚至
+            # 已不被任何 ref 引用的悬空提交上（clone 里拿不到对象 → git diff 直接
+            # 128 炸穿 set -e）。载荷路径不受 force-push 影响，不要改回纯 before..after。
+            IDS=$(printf '%s' "$PUSH_COMMITS" | jq -r '.[]?.id // empty' 2>/dev/null || true)
+            if [ -n "$IDS" ]; then
+              NEED_FB=0; ROOTS=0; BASELINE=""
+              for id in $IDS; do
+                if ! git rev-parse -q --verify "${id}^" >/dev/null 2>&1; then NEED_FB=1; break; fi
+                parent=$(git rev-parse "${id}^")
+                if ! printf '%s\n' "$IDS" | grep -qxF "$parent"; then ROOTS=$((ROOTS+1)); BASELINE="$parent"; fi
+              done
+              if [ "$NEED_FB" -eq 0 ] && [ "$ROOTS" -eq 1 ]; then RANGE="${BASELINE}..${AFTER}"; USE_FALLBACK=0; fi
+            fi
+            if [ "$USE_FALLBACK" -eq 1 ]; then
+              # 新分支首推（before 为全零）→ 全量；否则回退 before..after
+              if [[ "$BEFORE" =~ ^0+$ ]]; then RANGE=""; else RANGE="${BEFORE}..${AFTER}"; fi
+            fi
+          fi
+          # RANGE 两端在校验前必须先确认对象存在：tag 被 force-move、rebase 重写、
+          # force-push 等场景会让 before（或反推出的基线）落在一个已经不再被任何
+          # ref 引用的悬空提交上，clone 里根本拿不到该对象，之后 git diff 遇 bad
+          # object 直接 128 硬挂。两端只要有一个解析不出来就降级为全量扫描。
+          if [ -n "$RANGE" ]; then
+            rb="${RANGE%%..*}"; ra="${RANGE##*..}"
+            if ! git rev-parse -q --verify "${rb}^{commit}" >/dev/null 2>&1 \
+               || ! git rev-parse -q --verify "${ra}^{commit}" >/dev/null 2>&1; then
+              echo "::warning::区间端点不可解析（force-push/rebase 后的悬空提交）: ${RANGE} —— 降级为全量扫描"
+              RANGE=""
+            fi
           fi
           echo "范围: ${RANGE:-<全量>}"
           if [ -n "$RANGE" ]; then
