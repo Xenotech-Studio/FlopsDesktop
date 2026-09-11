@@ -364,11 +364,12 @@ export default function ComposerExecutorPill({
 
   if (ids.length === 0) return null;
 
-  // 触发器上的数字与脉冲点：都只看「本对话设备」上正在跑的后台任务——浏览其它设备 / 切过滤都不影响它。
+  const convId = String(conversationId || "").trim();
+  // 触发器上的数字与脉冲点：仅统计「本对话设备」上属于本对话的 running 后台任务——浏览其它设备 / 切过滤都不影响它。
   const runningTaskCount = ids.reduce((n, did) => {
     const tasks = stateByDev[did]?.data?.tasks;
     if (!Array.isArray(tasks)) return n;
-    return n + tasks.filter((t) => String(t?.status || "").toLowerCase() === "running").length;
+    return n + tasks.filter((t) => String(t?.status || "").toLowerCase() === "running" && String(t?.conversation_id || "") === convId).length;
   }, 0);
   const anyRunning = runningTaskCount > 0;
 
@@ -381,7 +382,6 @@ export default function ComposerExecutorPill({
 
   // 「只看本对话」过滤：执行端 bg task 记录自带 conversation_id（bg_task_registry 落库、
   // local_task_list 原样透传），故纯前端即可过滤，不必额外请求。没有 cid（欢迎态）时不提供过滤。
-  const convId = String(conversationId || "").trim();
   const canFilterByConv = !!convId;
   const viewTasks =
     onlyThisConv && canFilterByConv
