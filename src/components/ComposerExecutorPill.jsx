@@ -206,7 +206,7 @@ export default function ComposerExecutorPill({
   const [stateByDev, setStateByDev] = useState({}); // device_id → { data, error, loading }
   const [onlineDevices, setOnlineDevices] = useState([]); // 全量在线执行端 [{ device_id, device_name, online }]
   const [selectedDev, setSelectedDev] = useState(
-    () => readStoredSelection() || ids[0] || ALL_DEVICES,
+    () => readStoredSelection() || ALL_DEVICES,
   );
   // 「只看本对话」：面板级过滤，与设备下拉正交（下拉挑设备，它挑对话）。记忆到 localStorage。
   // 注意 UI 上的复选框是它的反面（「包含其他对话」= !onlyThisConv），存储与语义仍以本变量为准。
@@ -319,7 +319,7 @@ export default function ComposerExecutorPill({
     }
   }, [onlyThisConv]);
 
-  // 首次拿到在线设备列表后校正默认值：记忆项若已不在线且非本对话设备，回落到本对话首台 / 全部。
+  // 首次拿到在线设备列表后校正默认值：记忆项若已不在线且非本对话设备，回落到全部在线。
   // 只校正一次，不覆盖用户随后的手动切换。
   useEffect(() => {
     if (defaultResolvedRef.current) return;
@@ -328,7 +328,7 @@ export default function ComposerExecutorPill({
     setSelectedDev((cur) => {
       if (cur === ALL_DEVICES) return cur;
       if (onlineIds.includes(cur) || ids.includes(cur)) return cur;
-      return ids[0] || ALL_DEVICES;
+      return ALL_DEVICES;
     });
   }, [onlineDevices, onlineIds, ids]);
 
