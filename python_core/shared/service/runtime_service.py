@@ -986,17 +986,23 @@ def _build_codex_agent_shell_command(
     与 _build_cursor_agent_shell_command / _build_claude_agent_shell_command 同构：交给
     run_via_user_shell（Windows: pwsh -Login / Unix: 登录 shell PTY）。
 
-    headless 调用：``codex exec --json --skip-git-repo-check
-    --dangerously-bypass-approvals-and-sandbox -C <cwd> [-m <model>] <prompt>``。
+    headless 调用：``codex -C <cwd> exec --json --skip-git-repo-check
+    --dangerously-bypass-approvals-and-sandbox [-m <model>] <prompt>``。
     ``--dangerously-bypass-approvals-and-sandbox`` 对标 Cursor 的 ``--trust``/Claude 的
     ``bypassPermissions`` —— 执行端为用户自有可信环境，赋予全权以便自动完成任务。
-    续接是**子命令**而非旗标：``codex exec resume <thread_id> ...``，须紧跟在 ``exec`` 之后、
-    其余旗标之前。``-C <cwd>`` 显式传工作目录（codex 无隐式读进程 cwd 的约定）。
+    续接是**子命令**而非旗标：``codex -C <cwd> exec resume <thread_id> ...``，resume 紧跟 ``exec``。
+    ``-C <cwd>`` 是**顶层** codex 旗标（exec resume 子命令不接受 -C，会报 unexpected argument），
+    故置于 exe 与子命令之间；codex 无隐式读进程 cwd 的约定，须显式传。
     model 为空 / auto / default 时不传 ``-m``（用执行端 codex 的默认模型）。
     """
     pass_model = bool(model) and model.strip().lower() not in ("", "auto", "default")
     if sys.platform == "win32":
-        elems: List[str] = [_powershell_single_quoted_literal(p) for p in sub]
+        # -C/--cd 是顶层 codex 旗标，须置于子命令(exec)之前——exec resume 下不接受 -C。
+        elems: List[str] = [
+            _powershell_single_quoted_literal("-C"),
+            _powershell_single_quoted_literal(cwd),
+            *[_powershell_single_quoted_literal(p) for p in sub],
+        ]
         if resume_session_id:
             elems.extend(
                 [
@@ -1009,8 +1015,6 @@ def _build_codex_agent_shell_command(
                 _powershell_single_quoted_literal("--json"),
                 _powershell_single_quoted_literal("--skip-git-repo-check"),
                 _powershell_single_quoted_literal("--dangerously-bypass-approvals-and-sandbox"),
-                _powershell_single_quoted_literal("-C"),
-                _powershell_single_quoted_literal(cwd),
             ]
         )
         if pass_model:
@@ -1033,7 +1037,9 @@ def _build_codex_agent_shell_command(
             "& $exe @arguments",
         ]
         return "\n".join(lines)
-    argv: List[str] = [exe, *sub]
+    # -C/--cd 是顶层 codex 旗标（`codex -C <dir> exec ...`），exec resume 子命令下不接受它
+    # （会报 unexpected argument '-C'）。置于 exe 与子命令之间，对 exec / exec resume 都生效。
+    argv: List[str] = [exe, "-C", cwd, *sub]
     if resume_session_id:
         argv.extend(["resume", resume_session_id])
     argv.extend(
@@ -1041,8 +1047,6 @@ def _build_codex_agent_shell_command(
             "--json",
             "--skip-git-repo-check",
             "--dangerously-bypass-approvals-and-sandbox",
-            "-C",
-            cwd,
         ]
     )
     if pass_model:
