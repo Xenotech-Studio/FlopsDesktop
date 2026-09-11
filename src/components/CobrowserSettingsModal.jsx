@@ -48,8 +48,8 @@ export default function CobrowserSettingsModal({ onClose = () => {}, initialPage
   // 左侧栏分页。initialPage 由主进程随 present 下发 —— 从代理下拉里点「设置…」时直接落到代理页。
   const [page, setPage] = useState(PAGES.some((x) => x.id === initialPage) ? initialPage : PAGES[0].id);
 
-  // 代理页的编辑不能丢：那一页自己有「保存并应用」，但用户编辑完直接关窗口/切页是常态，
-  // 所以关闭和切页前都先问它一句"还有没存的吗"，有就替它存（句柄见 CobrowserProxySettings）。
+  // 代理页是编辑即保存（防抖），但关窗 / 切页那一下防抖可能还没到点，密码框里也可能有没提交的字，
+  // 所以关闭和切页前都先问它一句"还有没存的吗"，有就替它冲掉（句柄见 CobrowserProxySettings）。
   const proxyRef = useRef(null);
   const flushProxy = useCallback(async () => {
     const h = proxyRef.current;

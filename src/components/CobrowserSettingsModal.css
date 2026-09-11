@@ -456,3 +456,20 @@ html[data-theme="dark"] .cobrowser-settings-restart {
   border-radius: 6px;
   font-size: 11px;
 }
+
+/* 代理页的保存状态（编辑即保存，没有保存按钮）：一行灰字，存中 / 已存 / 失败换个颜色 */
+.cbset-status {
+  font-size: 12px;
+  color: var(--color-text-muted, #6b7280);
+  transition: color 0.15s;
+}
+.cbset-status.is-pending,
+.cbset-status.is-saving {
+  color: var(--color-text-secondary, #8a8a8a);
+}
+.cbset-status.is-saved {
+  color: #15803d;
+}
+.cbset-status.is-error {
+  color: #b91c1c;
+}
