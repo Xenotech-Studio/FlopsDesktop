@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.42",
+    "date": "2026-09-11",
+    "changes": [
+      "修复 Linux 上 flops install 因 /bin/sh 不支持 pipefail 而失败"
+    ]
+  },
+  {
     "version": "0.1.41",
     "date": "2026-09-11",
     "changes": [

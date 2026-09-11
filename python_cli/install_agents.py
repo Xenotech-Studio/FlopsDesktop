@@ -246,9 +246,12 @@ def _run_install_unix(agent_key: str, cmd: str, proxy: Optional[str]) -> int:
         env.update(_proxy_env_vars(proxy))
         _eprint(f"[install:{agent_key}] 安装过程使用代理 {proxy}")
     _eprint(f"[install:{agent_key}] ⬇️  下载并执行安装脚本 ...")
-    # curl ... | bash 是管道:不加 pipefail 的话 shell 只看最后一条命令(bash/sh)的退出码——
-    # curl 连不上时输出为空,receiving 端空输入照样退出 0,失败被悄悄吃掉。
-    return subprocess.call(f"set -o pipefail; {cmd}", shell=True, env=env)
+    # curl ... | bash/sh 需要 pipefail，避免 curl 失败被接收端的成功退出码掩盖。
+    # 必须显式使用 bash：shell=True 默认的 /bin/sh 在 Ubuntu 上是 dash，不支持 pipefail。
+    if shutil.which("bash"):
+        return subprocess.call(["bash", "-c", f"set -o pipefail; {cmd}"], env=env)
+    _eprint(f"[install:{agent_key}] 未找到 bash，跳过 pipefail 保护")
+    return subprocess.call(["sh", "-c", cmd], env=env)
 
 
 def _windows_install_command(agent_key: str, proxy: Optional[str]) -> str:
