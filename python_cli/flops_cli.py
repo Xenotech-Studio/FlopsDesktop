@@ -32,6 +32,8 @@ from urllib.parse import quote, urlencode, urlparse
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Tuple
 
+import install_agents
+
 try:
     import readline  # noqa: F401 — 交互模式下启用行编辑与历史（若系统提供）
 except ImportError:
@@ -2808,6 +2810,8 @@ def build_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
             "  %(prog)s chat --message \"你好\"\n"
             "  %(prog)s drive ls\n"
             "  %(prog)s drive download REF -o /path/to/file   # REF 形态见 %(prog)s drive --help\n"
+            "  %(prog)s install claude\n"
+            "  %(prog)s install list\n"
             "\n"
             "子命令详解：%(prog)s <子命令> --help\n"
             "网盘专题：%(prog)s drive --help 与 %(prog)s drive download --help\n"
@@ -2950,6 +2954,8 @@ def build_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
     )
     d_dl.add_argument("-o", "--output", dest="output", default=None, help="本地保存路径")
     d_dl.add_argument("--json", action="store_true")
+
+    install_agents.add_install_subparser(sub)
     return parser
 
 
@@ -2975,6 +2981,8 @@ def dispatch(args: argparse.Namespace) -> int:
         return run_chat(args)
     if args.command == "drive":
         return run_drive(args)
+    if args.command == "install":
+        return install_agents.dispatch(args)
     return 1
 
 
