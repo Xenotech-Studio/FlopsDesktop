@@ -242,16 +242,20 @@ AGENTS: Dict[str, Dict[str, Any]] = {
 
 def _run_install_unix(agent_key: str, cmd: str, proxy: Optional[str]) -> int:
     env = os.environ.copy()
+    if agent_key == "codex":
+        # 官方脚本会直接读 /dev/tty，DEVNULL 之外还需显式禁用交互。
+        env["CODEX_NON_INTERACTIVE"] = "1"
     if proxy:
         env.update(_proxy_env_vars(proxy))
         _eprint(f"[install:{agent_key}] 安装过程使用代理 {proxy}")
     _eprint(f"[install:{agent_key}] ⬇️  下载并执行安装脚本 ...")
     # curl ... | bash/sh 需要 pipefail，避免 curl 失败被接收端的成功退出码掩盖。
     # 必须显式使用 bash：shell=True 默认的 /bin/sh 在 Ubuntu 上是 dash，不支持 pipefail。
+    # 禁止安装脚本读取用户终端输入，避免确认后启动需要 TTY 的 TUI。
     if shutil.which("bash"):
-        return subprocess.call(["bash", "-c", f"set -o pipefail; {cmd}"], env=env)
+        return subprocess.call(["bash", "-c", f"set -o pipefail; {cmd}"], env=env, stdin=subprocess.DEVNULL)
     _eprint(f"[install:{agent_key}] 未找到 bash，跳过 pipefail 保护")
-    return subprocess.call(["sh", "-c", cmd], env=env)
+    return subprocess.call(["sh", "-c", cmd], env=env, stdin=subprocess.DEVNULL)
 
 
 def _windows_install_command(agent_key: str, proxy: Optional[str]) -> str:
@@ -273,8 +277,15 @@ def _windows_install_command(agent_key: str, proxy: Optional[str]) -> str:
 def _run_install_windows(agent_key: str, proxy: Optional[str]) -> int:
     cmd = _windows_install_command(agent_key, proxy)
     _eprint(f"[install:{agent_key}] ⬇️  执行安装命令（PowerShell）...")
+    env = os.environ.copy()
+    if agent_key == "codex":
+        env["CODEX_NON_INTERACTIVE"] = "1"
     try:
-        return subprocess.call(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd])
+        # 与 Unix 一致：禁止交互提示吃掉终端输入并尝试启动 TUI。
+        return subprocess.call(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd],
+            env=env, stdin=subprocess.DEVNULL,
+        )
     except FileNotFoundError:
         _eprint(f"[install:{agent_key}] ❌ 未找到 powershell.exe。")
         return 1

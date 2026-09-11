@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.43",
+    "date": "2026-09-11",
+    "changes": [
+      "修复 flops install 误读用户终端输入导致误报安装失败"
+    ]
+  },
+  {
     "version": "0.1.42",
     "date": "2026-09-11",
     "changes": [
