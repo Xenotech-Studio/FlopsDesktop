@@ -78,7 +78,7 @@
   "build": {
     "appId": "studio.xenotech.flopsdesktop",
     "productName": "FlopsDesktop",
-    "icon": "build/icon.png",
+    "icon": "assets/icon.png",
     "publish": {
       "provider": "generic",
       "url": "http://flops.xenotech.studio/api/desktop-update"
@@ -120,7 +120,7 @@
       "notarize": true
     },
     "win": {
-      "icon": "build/icon.ico",
+      "icon": "assets/icon.ico",
       "executableName": "FlopsDesktop",
       "forceCodeSigning": false,
       "signAndEditExecutable": true,
@@ -134,8 +134,8 @@
       ]
     },
     "nsis": {
-      "installerIcon": "build/icon.ico",
-      "uninstallerIcon": "build/icon.ico",
+      "installerIcon": "assets/icon.ico",
+      "uninstallerIcon": "assets/icon.ico",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "perMachine": true,
