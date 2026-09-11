@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.2.33",
+    "date": "2026-09-11",
+    "changes": [
+      "fix(subagent): Codex exec resume 的 -C 参数移至顶层命令，修复续接会话报 unexpected argument"
+    ]
+  },
+  {
     "version": "0.2.30",
     "date": "2026-09-08",
     "changes": [
