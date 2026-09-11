@@ -192,16 +192,8 @@ def _detect_cursor_login() -> bool:
     return bool(isinstance(auth, dict) and (auth.get("email") or auth.get("userId")))
 
 
-def _setup_cursor_proxy(proxy: str) -> None:
-    del proxy  # cursor-agent 没有可写的代理配置文件，此参数用不上
-    _eprint(
-        "[install:cursor] ⚠ Cursor CLI 没有可代写的代理配置文件；"
-        "请在 Cursor 应用「设置 → Network / HTTP Proxy」里配置系统代理。"
-    )
-
-
 def _cursor_proxy_configured() -> Optional[bool]:
-    return None  # 走 GUI 管理，CLI 侧无从判断，list 表格里单独显示为 "GUI"
+    return None  # 走 GUI 管理，CLI 侧无从判断，list 表格里显示不支持命令行配置
 
 
 # ---------------------------------------------------------------------------
@@ -237,7 +229,7 @@ AGENTS: Dict[str, Dict[str, Any]] = {
         "install_unix": "curl https://cursor.com/install -fsSL | bash",
         "install_windows_url": "https://cursor.com/install?win32=true",
         "detect_login": _detect_cursor_login,
-        "setup_proxy": _setup_cursor_proxy,
+        "setup_proxy": None,  # 不支持命令行配置代理，需在 GUI 中配置
         "proxy_configured": _cursor_proxy_configured,
         "login_hint": "运行 `cursor-agent login` 完成浏览器登录，或设置 `CURSOR_API_KEY` / `--api-key`",
     },
@@ -327,6 +319,14 @@ def _agent_status(agent_key: str) -> Dict[str, Any]:
 
 def _do_install(agent_key: str, args: argparse.Namespace) -> int:
     agent = AGENTS[agent_key]
+    if args.setup_proxy is not None and agent["setup_proxy"] is None:
+        _eprint(
+            f"[install:{agent_key}] 错误：{agent_key} 不支持命令行配置代理（--setup-proxy）。"
+            "请到 Cursor 应用「设置 → Network / HTTP Proxy」手动配置。"
+            "如果要安装 cursor，去掉 --setup-proxy 参数即可；"
+            "--proxy（安装期走代理）仍支持。"
+        )
+        return 2
     label = agent["label"]
     status = _agent_status(agent_key)
     if status["installed"] and not args.force:
@@ -356,7 +356,10 @@ def _print_status_table(rows: List[Tuple[str, Dict[str, Any]]]) -> None:
     body: List[Tuple[str, ...]] = []
     for key, status in rows:
         proxy_val = status["proxy_configured"]
-        proxy_cell = "GUI" if proxy_val is None else ("✓" if proxy_val else "✗")
+        proxy_cell = (
+            "不支持（GUI 配置）" if AGENTS[key]["setup_proxy"] is None
+            else ("✓" if proxy_val else "✗")
+        )
         body.append((
             key,
             AGENTS[key]["label"],
@@ -412,7 +415,11 @@ def add_install_subparser(sub: "argparse._SubParsersAction[Any]") -> None:
         )
         p.add_argument(
             "--setup-proxy", dest="setup_proxy", metavar="HOST:PORT", default=None,
-            help="装好后把代理写进该产品自己的配置文件（装完即用）",
+            help=(
+                "不支持；请到 Cursor 应用「设置 → Network / HTTP Proxy」手动配置"
+                if AGENTS[key]["setup_proxy"] is None
+                else "装好后把代理写进该产品自己的配置文件（装完即用）"
+            ),
         )
         p.add_argument("--force", action="store_true", help="已安装时仍强制重装/更新")
     isub.add_parser("list", help="列出支持的 agent 与安装状态（已安装/版本/已登录/代理已配置）")
