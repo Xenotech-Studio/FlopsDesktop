@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.1.45",
+    "date": "2026-09-12",
+    "changes": [
+      "修复 Windows 带 --proxy 安装时被安全软件拦截",
+      "修复中文 Windows 下 install list 因特殊符号崩溃"
+    ]
+  },
+  {
     "version": "0.1.44",
     "date": "2026-09-11",
     "changes": [

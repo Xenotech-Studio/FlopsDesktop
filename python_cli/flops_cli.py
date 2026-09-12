@@ -3191,7 +3191,20 @@ def run_interactive() -> int:
     return _run_interactive_plain(state, parser)
 
 
+def _configure_stdio_utf8() -> None:
+    """非 UTF-8 控制台（Windows GBK / cp437 等）下避免 print/help 因 ✓、中文等崩掉。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def main() -> int:
+    _configure_stdio_utf8()
     _print_cli_version_hint_if_outdated()
     # Pillar 3 (0.1.0):server 上有更高 stable 版本时 banner 提示,交互模式 prompt 一键升级。
     # 网络/解析任何错误都 silent fall through;不阻断启动。

@@ -262,15 +262,15 @@ def _windows_install_command(agent_key: str, proxy: Optional[str]) -> str:
     url = AGENTS[agent_key]["install_windows_url"]
     if not proxy:
         return f"$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; irm '{url}' | iex"
-    # irm 的管道形式不支持 -Proxy；改成等价的「下载到临时文件再执行」。
+    # irm 管道形式不支持 -Proxy；用 DefaultWebProxy + 环境变量走代理，保持
+    # 「irm | iex」纯内存管道（不落盘），避免杀软把 OutFile+&tmp 当投放器拦截。
     proxy_url = _full_http_proxy_url(proxy)
     return (
         "$ErrorActionPreference = 'Stop'; "
         "$ProgressPreference = 'SilentlyContinue'; "
-        "$tmpFile = Join-Path $env:TEMP ('flops-install-' + [guid]::NewGuid().ToString() + '.ps1'); "
-        f"Invoke-WebRequest -Proxy '{proxy_url}' -UseBasicParsing -Uri '{url}' -OutFile $tmpFile; "
-        "& $tmpFile; "
-        "Remove-Item $tmpFile -Force"
+        f"$env:HTTP_PROXY = '{proxy_url}'; $env:HTTPS_PROXY = '{proxy_url}'; "
+        f"[System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy('{proxy_url}'); "
+        f"irm '{url}' | Out-String | iex"
     )
 
 
@@ -367,19 +367,21 @@ def _do_install(agent_key: str, args: argparse.Namespace) -> int:
 
 def _print_status_table(rows: List[Tuple[str, Dict[str, Any]]]) -> None:
     headers = ("AGENT", "名称", "已安装", "版本", "已登录", "代理已配置")
+    # 用 ASCII，避免中文 Windows 控制台默认 GBK 对 ✓/✗ 抛 UnicodeEncodeError。
+    yes, no = "yes", "-"
     body: List[Tuple[str, ...]] = []
     for key, status in rows:
         proxy_val = status["proxy_configured"]
         proxy_cell = (
             "不支持（GUI 配置）" if AGENTS[key]["setup_proxy"] is None
-            else ("✓" if proxy_val else "✗")
+            else (yes if proxy_val else no)
         )
         body.append((
             key,
             AGENTS[key]["label"],
-            "✓" if status["installed"] else "✗",
+            yes if status["installed"] else no,
             status["version"] or "-",
-            ("✓" if status["logged_in"] else "✗") if status["installed"] else "-",
+            (yes if status["logged_in"] else no) if status["installed"] else "-",
             proxy_cell,
         ))
     widths = [max(len(h), *(len(r[i]) for r in body)) for i, h in enumerate(headers)]
