@@ -35,6 +35,7 @@ import { installClientCompat, setDesktopApiContext } from "./lib/clientCompat.js
 import { installDownloadInterceptor } from "./lib/installDownloadInterceptor.js";
 import { buildAuthHeaders } from "./flowtaskCoreInit.js";
 import { createPinSync, pinOperationsBetween } from "./utils/conversationPins.js";
+import { reconcilePinTabSelection } from "./utils/pinTabSelection.js";
 import { lsGet, lsSet, lsGetJSON, lsSetJSON, LS_KEYS } from "./lib/localSettings.js";
 
 // 客户端最低支持版本网关：所有 fetch 自带 X-Client-Platform=desktop / Version，命中 426 弹强制升级遮罩
@@ -348,6 +349,7 @@ function App() {
   const conversationIdRef = useRef(conversationId);
   const pinSyncRef = useRef(null);
   const pinMetadataRef = useRef(new Map());
+  const pinSelectionIdsRef = useRef([]);
   // Only user actions call this setter. Passive snapshots use setConversationListState.
   const setConversationList = useCallback((update) => {
     const previous = conversationListRef.current;
@@ -1092,6 +1094,8 @@ function App() {
   useEffect(() => {
     if (!session) return;
     let cancelled = false;
+    let restoringSelection = true;
+    pinSelectionIdsRef.current = [];
     const cacheKey = `cache.conversationPins.${session.user_id}`;
     const cached = lsGetJSON(cacheKey, []);
     pinMetadataRef.current = new Map((Array.isArray(cached) ? cached : []).map(c => [c.id, c]));
@@ -1110,16 +1114,16 @@ function App() {
         return res.json();
       },
       onChange: ids => {
+        const previousIds = pinSelectionIdsRef.current;
+        pinSelectionIdsRef.current = ids;
         const rows = ids.map(id => pinMetadataRef.current.get(id) || { id, title: "新对话" });
         conversationListRef.current = rows;
         setConversationListState(rows);
         setPersistedOpenConversations(rows);
         lsSetJSON(cacheKey, rows);
-        setConversationId(current => {
-          if (ids.includes(current)) return current;
-          const saved = lsGet(LS_KEYS.activeConversation, "");
-          return ids.includes(saved) ? saved : ids[0] || "";
-        });
+        const savedId = lsGet(LS_KEYS.activeConversation, "");
+        const restoring = restoringSelection;
+        setConversationId(current => reconcilePinTabSelection(current, previousIds, ids, savedId, restoring));
         setWelcomeAdoptedCid(current => ids.includes(current) ? current : "");
       },
       onError: error => setError(error?.message || String(error)),
@@ -1137,6 +1141,7 @@ function App() {
       if (cancelled) return;
       legacy.forEach(c => { if (!pinMetadataRef.current.has(c.id)) pinMetadataRef.current.set(c.id, c); });
       await sync.start(legacy.map(c => c.id).filter(Boolean));
+      restoringSelection = false;
       if (!cancelled) setBootRestoring(false);
     })();
     return () => { cancelled = true; sync.dispose(); if (pinSyncRef.current === sync) pinSyncRef.current = null; };
@@ -1286,6 +1291,7 @@ function App() {
         }
       } else if (ev.type === "conversation_pins") {
         pinSyncRef.current?.receive(ev);
+        void loadHistoryList();
       } else if (ev.type === "cowriter_layout" && ev.conversation_id != null) {
         /* 协同布局跨端跟随：别的端（手机划走马灯 / 另一台 Desktop 开关文档）改了布局，
            服务端经 inbox 通道广播整桶过来。这里只做转发，应用逻辑仍归对应会话面板 ——
@@ -1362,6 +1368,7 @@ function App() {
             .catch(() => mintedChildrenRef.current.delete(childId));
         }
       } else if (ev.type === "sidebar_refresh") {
+        void loadHistoryList();
         try {
           window.dispatchEvent(new Event("conversation-updated"));
         } catch {

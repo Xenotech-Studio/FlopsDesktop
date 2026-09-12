@@ -1,0 +1,163 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createPinSync, applyPinOperations, pinOperationsBetween } from "../conversationPins.js";
+
+const frame = (ids, seq, initialized = true) => ({ conversation_ids: ids, seq, initialized });
+const deferred = () => {
+  let resolve, reject;
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+};
+const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+function client(request) {
+  const views = [], errors = [];
+  const sync = createPinSync({ request, onChange: ids => views.push(ids), onError: e => errors.push(e) });
+  return { sync, views, errors, ids: () => views[views.length - 1] };
+}
+
+test('rapid add/remove/add stays serial and old HTTP/SSE cannot undo the last click', async () => {
+  const calls = [], responses = [deferred(), deferred(), deferred()];
+  const c = client(ops => {
+    if (!ops) return Promise.resolve(frame([], 0));
+    calls.push(ops);
+    return responses[calls.length - 1].promise;
+  });
+  await c.sync.start();
+  c.sync.mutate([{ op: 'add', id: 'a' }]);
+  c.sync.mutate([{ op: 'remove', id: 'a' }]);
+  c.sync.mutate([{ op: 'add', id: 'a' }]);
+  assert.equal(calls.length, 1);
+  c.sync.receive(frame(['a'], 1));
+  responses[0].resolve(frame(['a'], 1));
+  await flush();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(c.ids(), ['a']);
+  c.sync.receive(frame([], 2));
+  responses[1].resolve(frame([], 2));
+  await flush();
+  assert.equal(calls.length, 3);
+  assert.deepEqual(c.ids(), ['a']);
+  responses[2].resolve(frame(['a'], 3));
+  await flush();
+  c.sync.receive(frame([], 2));
+  assert.deepEqual(c.ids(), ['a']);
+  assert.ok(c.views.slice(3).every(ids => ids.join() === 'a'));
+});
+
+test('newer device snapshot wins over a delayed response without echo writes', async () => {
+  const response = deferred();
+  let writes = 0;
+  const c = client(ops => {
+    if (!ops) return Promise.resolve(frame(['a'], 1));
+    writes++;
+    return response.promise;
+  });
+  await c.sync.start();
+  c.sync.mutate([{ op: 'add', id: 'b' }]);
+  c.sync.receive(frame(['b', 'c'], 3)); // other device removed a and added c
+  response.resolve(frame(['a', 'b'], 2));
+  await flush();
+  assert.deepEqual(c.ids(), ['b', 'c']);
+  assert.equal(writes, 1);
+});
+
+test('reconnect snapshot restores full order and ignores stale queued frames', async () => {
+  let requests = 0;
+  const c = client(() => { requests++; return Promise.resolve(frame(['a', 'b'], 2)); });
+  await c.sync.start();
+  c.sync.receive(frame(['d', 'b', 'c', 'a'], 12));
+  c.sync.receive(frame(['a'], 9));
+  assert.deepEqual(c.ids(), ['d', 'b', 'c', 'a']);
+  assert.equal(requests, 1);
+});
+
+test('cleared initialized state never uploads legacy tabs', async () => {
+  const calls = [];
+  const c = client(ops => { calls.push(ops); return Promise.resolve(frame([], 7)); });
+  await c.sync.start(['a', 'b']);
+  assert.deepEqual(c.ids(), []);
+  assert.equal(calls.length, 1);
+});
+
+test('first migration uploads ordered legacy IDs and preserves a newer SSE snapshot', async () => {
+  const response = deferred(), calls = [];
+  const c = client(ops => {
+    calls.push(ops);
+    return ops ? response.promise : Promise.resolve(frame([], 0, false));
+  });
+  const starting = c.sync.start(['b', 'a']);
+  await flush();
+  assert.deepEqual(calls[1], [{ op: 'initialize', conversation_ids: ['b', 'a'] }]);
+  c.sync.receive(frame(['a', 'b', 'c'], 2));
+  response.resolve(frame(['b', 'a'], 1));
+  await starting;
+  assert.deepEqual(c.ids(), ['a', 'b', 'c']);
+});
+
+test('actions queued during bootstrap apply after the initial snapshot', async () => {
+  const initial = deferred(), calls = [];
+  const c = client(ops => {
+    if (!ops) return initial.promise;
+    calls.push(ops);
+    return Promise.resolve(frame(['b'], 2));
+  });
+  const starting = c.sync.start();
+  c.sync.mutate([{ op: 'remove', id: 'a' }]);
+  assert.equal(calls.length, 0);
+  initial.resolve(frame(['a', 'b'], 1));
+  await starting;
+  await flush();
+  assert.deepEqual(c.ids(), ['b']);
+  assert.equal(calls.length, 1);
+});
+
+test('ambiguous HTTP failure reconciles then continues the queued intent', async () => {
+  let reads = 0, writes = 0;
+  const first = deferred();
+  const c = client(ops => {
+    if (!ops) return Promise.resolve(++reads === 1 ? frame([], 0) : frame(['a', 'b'], 2));
+    return ++writes === 1 ? first.promise : Promise.resolve(frame(['b'], 3));
+  });
+  await c.sync.start();
+  c.sync.mutate([{ op: 'add', id: 'a' }]);
+  c.sync.mutate([{ op: 'remove', id: 'a' }]);
+  first.reject(new Error('connection lost after commit'));
+  await flush();
+  assert.deepEqual(c.ids(), ['b']);
+  assert.equal(writes, 2);
+  assert.equal(c.errors.length, 1);
+});
+
+test('disposed account ignores delayed responses and stops its queue', async () => {
+  const response = deferred();
+  let writes = 0;
+  const c = client(ops => {
+    if (!ops) return Promise.resolve(frame([], 0));
+    writes++;
+    return response.promise;
+  });
+  await c.sync.start();
+  c.sync.mutate([{ op: 'add', id: 'a' }]);
+  c.sync.mutate([{ op: 'add', id: 'b' }]);
+  c.sync.dispose();
+  const count = c.views.length;
+  response.resolve(frame(['a'], 1));
+  await flush();
+  c.sync.receive(frame(['z'], 99));
+  assert.equal(c.views.length, count);
+  assert.equal(writes, 1);
+});
+
+test('reorder operations preserve unrelated device additions and do not resurrect removals', () => {
+  const ops = pinOperationsBetween(['a', 'b', 'c'], ['c', 'a', 'b']);
+  assert.deepEqual(applyPinOperations(['a', 'b', 'c', 'remote'], ops), ['c', 'a', 'b', 'remote']);
+  assert.deepEqual(applyPinOperations(['a', 'b', 'remote'], ops), ['a', 'b', 'remote']);
+  assert.deepEqual(pinOperationsBetween(['a', 'b'], ['a', 'b']), []);
+});
+
+test('malformed snapshots cannot erase the valid list', async () => {
+  const c = client(() => Promise.resolve(frame(['a'], 1)));
+  await c.sync.start();
+  for (const invalid of [null, frame({}, 9), frame([null], 9), frame(['b'], 1.5)]) c.sync.receive(invalid);
+  assert.deepEqual(c.ids(), ['a']);
+});
