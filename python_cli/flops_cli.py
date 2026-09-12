@@ -110,11 +110,15 @@ def _expected_core_version() -> str:
 
 
 def _current_cli_variant() -> str:
-    """与 scripts/build-cli-upload.js 推断同款:linux-x64 / macos-arm64 / windows-x64 ..."""
+    """与 scripts/build-cli-upload.js 推断同款:linux-x64 / darwin-arm64 / windows-x64 ...
+
+    注意 macOS 的 variant 名是 ``darwin-*``——服务端 ``CLI_VARIANTS`` 只认这套
+    （``macos-*`` 会被判非法并回 400），别写成 macos。
+    """
     import platform as _plat
     osname = (_plat.system() or "").lower()
-    if osname == "darwin":
-        osname = "macos"
+    if osname in ("darwin", "macos"):
+        osname = "darwin"
     elif osname.startswith("linux"):
         osname = "linux"
     elif osname.startswith("win"):
@@ -754,8 +758,67 @@ def run_core_stop() -> int:
     return 0
 
 
+def _cli_install_url(server: str, channel: str = "stable", version: str = "") -> str:
+    """拼 CLI 安装脚本 URL。
+
+    Windows 必须带 ``variant=<当前平台>``——服务端据此返回 PowerShell 脚本而不是 bash；
+    Unix 仅在指定 version 时带 variant，其余保持历史契约（无参 → 脚本内自行判断平台）。
+    """
+    params: list[str] = []
+    is_win = sys.platform.startswith("win")
+    variant = _current_cli_variant()
+    if variant and (is_win or version):
+        params.append(f"variant={quote(variant)}")
+    if version:
+        params.append(f"version={quote(version)}")
+    elif channel == "beta" and is_win:
+        params.append("channel=beta")
+    suffix = "?" + "&".join(params) if params else ""
+    return f"{server.rstrip('/')}/api/cli/install{suffix}"
+
+
+def _upgrade_command_line(server: str, channel: str = "stable", version: str = "") -> str:
+    """按平台生成「一行升级」命令（既展示给用户，也用于实际执行）。
+
+    Windows 走 PowerShell：``irm ... | Out-String | iex``。两个坑：
+    - 不能交给 cmd.exe（它不认单引号，curl 会拿到带引号的 URL 直接报
+      ``URL rejected: Port number was not a decimal number``），系统也没有 bash；
+    - 必须是纯内存管道。下到临时文件再执行会被杀软（如火绒）当成「投放器」
+      拦成 ``WinError 5``。
+    """
+    url = _cli_install_url(server, channel, version)
+    if sys.platform.startswith("win"):
+        return f"irm '{url}' | Out-String | iex"
+    cmd = f"curl -fsSL '{url}' | bash"
+    if channel == "beta" and not version:
+        cmd += " -s -- --beta"
+    return cmd
+
+
+def _run_upgrade_command(cmd: str) -> int:
+    """执行升级命令并返回**真实**退出码。
+
+    Windows 显式走 powershell（原因见 ``_upgrade_command_line``）。
+    Unix 加 ``pipefail``：否则 ``curl | bash`` 里 curl 失败会被管道末端的 bash
+    吞掉（bash 读到空输入照样退出 0），把失败的升级误报成成功。
+    """
+    try:
+        if sys.platform.startswith("win"):
+            head = "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; "
+            return subprocess.call(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", head + cmd],
+                stdin=subprocess.DEVNULL,
+            )
+        if shutil.which("bash"):
+            return subprocess.call(["bash", "-c", f"set -o pipefail; {cmd}"], stdin=subprocess.DEVNULL)
+        return subprocess.call(["sh", "-c", cmd], stdin=subprocess.DEVNULL)
+    except FileNotFoundError as exc:
+        print(f"[upgrade] 无法执行升级命令（找不到 {exc.filename or 'shell'}）。", file=sys.stderr)
+        return 1
+
+
 def run_upgrade(channel: str = "stable", version: str = "") -> int:
-    """就地升级 cli:跑服务端发布的 install 脚本(curl ... | bash)。
+    """就地升级 cli:跑服务端发布的 install 脚本。
 
     脚本会下载 headless tar.gz、解压到 ~/.local/share/flops-cli/versions/<ver>,
     更新 ~/.local/bin/flops 符号链接。跑完后建议用户重新启动 flops。
@@ -766,21 +829,10 @@ def run_upgrade(channel: str = "stable", version: str = "") -> int:
     """
     server = (os.environ.get("FLOPS_SERVER_URL") or "").strip().rstrip("/") or DEFAULT_SERVER_URL.rstrip("/")
     version = (version or "").strip()
-    if version:
-        variant = _current_cli_variant()
-        install_url = f"{server}/api/cli/install?version={quote(version)}&variant={quote(variant)}"
-        cmd = f"curl -fsSL '{install_url}' | bash"
-        label = f"version {version}"
-    elif channel == "beta":
-        install_url = f"{server}/api/cli/install"
-        cmd = f"curl -fsSL '{install_url}' | bash -s -- --beta"
-        label = "beta"
-    else:
-        install_url = f"{server}/api/cli/install"
-        cmd = f"curl -fsSL '{install_url}' | bash"
-        label = "stable"
+    label = f"version {version}" if version else ("beta" if channel == "beta" else "stable")
+    cmd = _upgrade_command_line(server, channel, version)
     print(f"[upgrade] ({label}) 拉取并执行 install 脚本 ...", file=sys.stderr)
-    rc = subprocess.call(cmd, shell=True)
+    rc = _run_upgrade_command(cmd)
     if rc == 0:
         print("[upgrade] 完成。请重新运行 `flops` 进入新版本。", file=sys.stderr)
     else:
@@ -841,9 +893,12 @@ def _maybe_prompt_self_update(*, interactive: bool) -> None:
         return
     if _semver_tuple(latest) <= _semver_tuple(local):
         return
+    _hint_server = (
+        (os.environ.get("FLOPS_SERVER_URL") or "").strip().rstrip("/") or DEFAULT_SERVER_URL.rstrip("/")
+    )
     print(
         f"[update] 检测到 cli 新版 {latest}(当前 {local})。一行升级:"
-        f"\n         curl -fsSL '{(os.environ.get('FLOPS_SERVER_URL') or DEFAULT_SERVER_URL).rstrip('/')}/api/cli/install' | bash",
+        f"\n         {_upgrade_command_line(_hint_server)}",
         file=sys.stderr,
     )
     if not interactive:
