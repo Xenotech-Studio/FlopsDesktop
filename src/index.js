@@ -34,7 +34,8 @@ import loginErrorMessage from "./utils/loginErrorMessage.js";
 import { installClientCompat, setDesktopApiContext } from "./lib/clientCompat.js";
 import { installDownloadInterceptor } from "./lib/installDownloadInterceptor.js";
 import { buildAuthHeaders } from "./flowtaskCoreInit.js";
-import { lsGet, lsSet, LS_KEYS } from "./lib/localSettings.js";
+import { createPinSync, pinOperationsBetween } from "./utils/conversationPins.js";
+import { lsGet, lsSet, lsGetJSON, lsSetJSON, LS_KEYS } from "./lib/localSettings.js";
 
 // 客户端最低支持版本网关：所有 fetch 自带 X-Client-Platform=desktop / Version，命中 426 弹强制升级遮罩
 installClientCompat();
@@ -222,7 +223,7 @@ function App() {
   const [draftAgentProfile, setDraftAgentProfile] = useState({ display_name: "", call_name: "" });
   const [showModelPriceInDropdown, setShowModelPriceInDropdown] = useState(true);
   /** 本次窗口内已打开的对话（tab 行）；会持久化，下次启动后首次出现新 tab 时合并到右侧 */
-  const [conversationList, setConversationList] = useState([]);
+  const [conversationList, setConversationListState] = useState([]);
   /** id → cowriter_layout（来自 GET /api/conversations 列表，含 layout_mode/doc_ids）。
    *  boot 时拉一次，让 ChatConversationPanel 在等首屏消息(meta+消息绑定、解密慢)时就知道要不要铺文档骨架。 */
   const [cowriterLayoutById, setCowriterLayoutById] = useState({});
@@ -338,7 +339,6 @@ function App() {
   const projectMenuRef = useRef(null);
   const historyDropdownRef = useRef(null);
   const tabContextMenuRef = useRef(null);
-  const hasMergedPersistedOpenRef = useRef(false);
   /** 默认工作区防抖保存：用 ref 存最新输入，避免闭包拿到旧值 */
   const executorWorkspaceRootRef = useRef("");
   const executorConfigStateRef = useRef(null);
@@ -346,6 +346,18 @@ function App() {
   const executorSaveDebounceRef = useRef(null);
   const conversationListRef = useRef(conversationList);
   const conversationIdRef = useRef(conversationId);
+  const pinSyncRef = useRef(null);
+  const pinMetadataRef = useRef(new Map());
+  // Only user actions call this setter. Passive snapshots use setConversationListState.
+  const setConversationList = useCallback((update) => {
+    const previous = conversationListRef.current;
+    const next = typeof update === "function" ? update(previous) : update;
+    next.forEach(c => pinMetadataRef.current.set(c.id, c));
+    conversationListRef.current = next;
+    setConversationListState(next);
+    pinSyncRef.current?.mutate(pinOperationsBetween(previous.map(c => c.id), next.map(c => c.id)));
+  }, []);
+
 
   useEffect(() => {
     setFlowdocRemoteBase(session?.server_base_url || "");
@@ -1019,22 +1031,8 @@ function App() {
           locked_reason: c.locked_reason ?? null,
         })),
       );
-      /**
-       * 服务端列表为权威：已打开 tab 中已被删除的对话从 tab 行移除（持久化由 setOpenConversations effect 跟进）。
-       * B1：欢迎面板刚发出首条消息、server 还未把新 cid 写进 list 时，不要把欢迎槽位接管的 cid 当成「已删除」误清掉。
-       */
-      const serverIds = new Set(list.map((c) => c.id).filter(Boolean));
-      const prevTabs = conversationListRef.current;
-      const protectId = welcomeAdoptedCid || null;
-      const nextTabs = prevTabs.filter((c) => c && c.id && (serverIds.has(c.id) || c.id === protectId));
-      if (nextTabs.length !== prevTabs.length) {
-        setConversationList(nextTabs);
-        const cur = conversationIdRef.current;
-        if (cur && !nextTabs.some((t) => t.id === cur)) {
-          const fallback = nextTabs[0]?.id ?? "";
-          setConversationId(fallback);
-        }
-      }
+      list.forEach(c => pinMetadataRef.current.set(c.id, { ...pinMetadataRef.current.get(c.id), ...c }));
+      setConversationListState(previous => previous.map(c => ({ ...c, ...pinMetadataRef.current.get(c.id) })));
       // 列表已经渲染出去了，mint 在后台补做，不 await（它要打好几趟网络）
       void autoMintPreMintChildren(list);
     } catch (_e) {
@@ -1086,94 +1084,67 @@ function App() {
   useEffect(() => {
     if (historyDropdownOpen && session) {
       loadHistoryList();
-      if (coreApi && typeof coreApi.getOpenConversations === "function") {
-        coreApi.getOpenConversations().then(setPersistedOpenConversations).catch(() => setPersistedOpenConversations([]));
-      } else {
-        setPersistedOpenConversations([]);
-      }
+      setPersistedOpenConversations(conversationListRef.current);
     }
   }, [historyDropdownOpen]);
 
-  /** 持久化已打开对话列表到主进程 userData（关窗口后下次可合并到新 tab 右侧） */
+  /** Server owns membership/order; per-user cache retains titles and local collapse state. */
   useEffect(() => {
-    if (!session || conversationList.length === 0 || !coreApi || typeof coreApi.setOpenConversations !== "function")
-      return;
-    if (conversationList.length === 1 && !hasMergedPersistedOpenRef.current) return;
-    coreApi.setOpenConversations(conversationList).catch(() => {});
-  }, [session, conversationList, coreApi]);
-
-  /** 首次出现「本窗口内的新 tab」后，把上次持久化的已打开对话合并到当前列表右侧 */
-  useEffect(() => {
-    if (conversationList.length < 1 || hasMergedPersistedOpenRef.current) return;
-    hasMergedPersistedOpenRef.current = true;
-    if (!coreApi || typeof coreApi.getOpenConversations !== "function") return;
-    coreApi
-      .getOpenConversations()
-      .then((stored) => {
-        if (!Array.isArray(stored) || stored.length === 0) return;
-        setConversationList((prev) => {
-          const ids = new Set(prev.map((c) => c.id));
-          const toAppend = stored.filter((p) => p && p.id && !ids.has(p.id));
-          if (toAppend.length === 0) return prev;
-          return [...prev, ...toAppend];
-        });
-      })
-      .catch(() => {});
-  }, [conversationList.length, coreApi]);
-
-  /**
-   * 启动恢复：session 就绪后，若上次有已打开对话则直接恢复成「多 tab」状态并选中上次活跃的那个，
-   * 而不是每次都回欢迎页。欢迎页 + 启动动画只在显式操作下出现（如 onQuickOpenNewChat →
-   * resetToWelcomeChatLayout：清空列表 + 清持久化 + 换 key 播动画）。无持久化对话时维持欢迎页。
-   */
-  useEffect(() => {
-    if (!session) return; // 未登录：登录页，欢迎槽位无意义，保持 bootRestoring 待登录后再判
-    if (hasMergedPersistedOpenRef.current) {
-      setBootRestoring(false);
-      return;
-    }
-    if (!coreApi || typeof coreApi.getOpenConversations !== "function") {
-      setBootRestoring(false);
-      return;
-    }
+    if (!session) return;
     let cancelled = false;
-    coreApi
-      .getOpenConversations()
-      .then((stored) => {
-        if (cancelled) return;
-        if (Array.isArray(stored) && stored.length > 0) {
-          hasMergedPersistedOpenRef.current = true;
-          setConversationList((prev) => {
-            const ids = new Set(prev.map((c) => c.id));
-            const merged = [...prev];
-            for (const p of stored) {
-              if (p && p.id && !ids.has(p.id)) merged.push(p);
-            }
-            return merged;
-          });
-          // 选中上次活跃对话（localStorage）；不在恢复列表里则退回第一个。直接显示聊天而非欢迎页。
-          setConversationId((cur) => {
-            if (cur) return cur; // 已有选中（如刚登录流程已设）则不覆盖
-            let active = "";
-            try {
-              active = lsGet(LS_KEYS.activeConversation, "") || "";
-            } catch {
-              active = "";
-            }
-            if (active && stored.some((p) => p && p.id === active)) return active;
-            return (stored[0] && stored[0].id) || "";
-          });
-        }
-        // 无持久化 → 不恢复，bootRestoring 解除后由欢迎槽位接管（空态欢迎页）
-        setBootRestoring(false);
-      })
-      .catch(() => {
-        if (!cancelled) setBootRestoring(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [session, coreApi]);
+    const cacheKey = `cache.conversationPins.${session.user_id}`;
+    const cached = lsGetJSON(cacheKey, []);
+    pinMetadataRef.current = new Map((Array.isArray(cached) ? cached : []).map(c => [c.id, c]));
+    conversationListRef.current = [];
+    setConversationListState([]);
+    setConversationId("");
+    const sync = createPinSync({
+      request: async operations => {
+        const base = String(session.server_base_url).replace(/\/$/, "");
+        const res = await fetch(`${base}/api/user/conversation-pins`, {
+          method: operations ? "POST" : "GET",
+          headers: { Authorization: `Bearer ${session.access_token}`, "Content-Type": "application/json" },
+          ...(operations ? { body: JSON.stringify({ operations }) } : {}),
+        });
+        if (!res.ok) throw new Error(`Pin 同步失败 (${res.status})`);
+        return res.json();
+      },
+      onChange: ids => {
+        const rows = ids.map(id => pinMetadataRef.current.get(id) || { id, title: "新对话" });
+        conversationListRef.current = rows;
+        setConversationListState(rows);
+        setPersistedOpenConversations(rows);
+        lsSetJSON(cacheKey, rows);
+        setConversationId(current => {
+          if (ids.includes(current)) return current;
+          const saved = lsGet(LS_KEYS.activeConversation, "");
+          return ids.includes(saved) ? saved : ids[0] || "";
+        });
+        setWelcomeAdoptedCid(current => ids.includes(current) ? current : "");
+      },
+      onError: error => setError(error?.message || String(error)),
+    });
+    pinSyncRef.current = sync;
+    (async () => {
+      // The legacy file is not account-scoped. Claim it once to prevent cross-account migration.
+      const ownerKey = "app.conversationPinsLegacyOwner";
+      const owner = lsGet(ownerKey, "");
+      let legacy = [];
+      if (!owner || owner === session.user_id) {
+        lsSet(ownerKey, session.user_id);
+        try { legacy = await coreApi?.getOpenConversations?.() || []; } catch {}
+      }
+      if (cancelled) return;
+      legacy.forEach(c => { if (!pinMetadataRef.current.has(c.id)) pinMetadataRef.current.set(c.id, c); });
+      await sync.start(legacy.map(c => c.id).filter(Boolean));
+      if (!cancelled) setBootRestoring(false);
+    })();
+    return () => { cancelled = true; sync.dispose(); if (pinSyncRef.current === sync) pinSyncRef.current = null; };
+  }, [session?.user_id, session?.access_token, session?.server_base_url, coreApi]);
+
+  useEffect(() => {
+    if (session && pinSyncRef.current) lsSetJSON(`cache.conversationPins.${session.user_id}`, conversationList);
+  }, [session, conversationList]);
 
   /**
    * 持久化当前活跃对话 id（供下次启动恢复选中态）。仅在非空时写入——不在 conversationId 为 ""
@@ -1313,6 +1284,8 @@ function App() {
         } catch {
           /* ignore */
         }
+      } else if (ev.type === "conversation_pins") {
+        pinSyncRef.current?.receive(ev);
       } else if (ev.type === "cowriter_layout" && ev.conversation_id != null) {
         /* 协同布局跨端跟随：别的端（手机划走马灯 / 另一台 Desktop 开关文档）改了布局，
            服务端经 inbox 通道广播整桶过来。这里只做转发，应用逻辑仍归对应会话面板 ——
@@ -1462,7 +1435,7 @@ function App() {
   }, []);
 
   /** 顶部 tab 拖拽排序：把 fromId 移到 toId 之前/之后。conversationList 顺序即 tab 顺序，
-   *  变化由既有 effect 自动 setOpenConversations 持久化、boot 时 getOpenConversations 恢复。 */
+   *  用户操作写 Pin；远端整桶更新复用相同顺序。 */
   const reorderConversationTab = useCallback((fromId, toId, placeAfter) => {
     if (!fromId || fromId === toId) return;
     setConversationList((prev) => {
@@ -1486,10 +1459,7 @@ function App() {
    * 对话本身没关、panel 照常常驻、活跃对话可以是折叠的（此时窄条走 is-active 底色）；
    * 刻意**不**做「切到它时自动展开」这类隐式规则，折叠态只由显式点击/右键菜单改变。
    *
-   * 状态就存在 conversationList 项自身的 collapsed 字段上：这一行的顺序与内容本就由
-   * setOpenConversations effect 整份写进主进程 userData（open-conversations.json 原样存 JSON，
-   * 无字段白名单），故折叠态随之持久化、下次启动 getOpenConversations 一并恢复，无需另开键。
-   * 展开时删字段而非写 false，持久化文件里不留噪音。
+   * collapsed 保存在用户分键的本地 Pin 缓存；服务端只保存成员与顺序。
    */
   const toggleConversationTabCollapsed = useCallback((id) => {
     if (!id) return;
