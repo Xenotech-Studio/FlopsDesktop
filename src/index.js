@@ -36,6 +36,7 @@ import { installDownloadInterceptor } from "./lib/installDownloadInterceptor.js"
 import { buildAuthHeaders } from "./flowtaskCoreInit.js";
 import { createPinSync, pinOperationsBetween } from "./utils/conversationPins.js";
 import { reconcilePinTabSelection } from "./utils/pinTabSelection.js";
+import { refreshPinTabMetadata } from "./utils/pinTabMetadata.js";
 import { lsGet, lsSet, lsGetJSON, lsSetJSON, LS_KEYS } from "./lib/localSettings.js";
 
 // 客户端最低支持版本网关：所有 fetch 自带 X-Client-Platform=desktop / Version，命中 426 弹强制升级遮罩
@@ -1034,7 +1035,7 @@ function App() {
         })),
       );
       list.forEach(c => pinMetadataRef.current.set(c.id, { ...pinMetadataRef.current.get(c.id), ...c }));
-      setConversationListState(previous => previous.map(c => ({ ...c, ...pinMetadataRef.current.get(c.id) })));
+      setConversationListState(previous => refreshPinTabMetadata(previous, pinMetadataRef.current));
       // 列表已经渲染出去了，mint 在后台补做，不 await（它要打好几趟网络）
       void autoMintPreMintChildren(list);
     } catch (_e) {
