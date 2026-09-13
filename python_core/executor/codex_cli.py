@@ -475,6 +475,49 @@ def _codex_rollout_file_for_thread_id(thread_id: str) -> Optional[Path]:
     return None
 
 
+def extract_codex_rollout_model(raw: str) -> Optional[str]:
+    """从 rollout 原文提取当前模型名（最后一条有效 turn_context.payload.model）。
+
+    逐行容错解析：rollout 末行常是半截写入，坏行/非 dict 行一律跳过。
+    ``rounds_mode='current'`` 的切片会丢掉轮首的 turn_context，所以模型名必须从
+    **完整原文**提取（这正是 ``codex_read_native_session`` 不拿 sliced_raw 提模型的原因）。
+    model 缺失或非字符串的 turn_context 不覆盖已有的值；整段读不到返回 None。
+    """
+    latest: Optional[str] = None
+    for line in str(raw or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            o = json.loads(s)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if not isinstance(o, dict) or o.get("type") != "turn_context":
+            continue
+        payload = o.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        model = payload.get("model")
+        if isinstance(model, str) and model.strip():
+            latest = model.strip()
+    return latest
+
+
+def codex_read_session_model(session_id: str) -> Optional[str]:
+    """读某 codex 会话的当前模型名；定位不到 rollout 或读不到模型时返回 None。"""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return None
+    path = _codex_rollout_file_for_thread_id(sid)
+    if path is None:
+        return None
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    return extract_codex_rollout_model(raw)
+
+
 def _codex_message_text(content: Any) -> str:
     """response_item(message).payload.content 取纯文本拼接（content 可能是 str 或块列表）。"""
     if isinstance(content, str):
@@ -653,6 +696,8 @@ def codex_read_native_session(
     sliced_raw, total_rounds, shown_from = _codex_slice_rollout_by_rounds(raw, mode)
     return {
         "session_id": sid,
+        # 模型名取完整原文（不是 sliced_raw）：current 轮切片会丢掉轮首 turn_context。
+        "model": extract_codex_rollout_model(raw),
         "agent_blocks": codex_rollout_to_agent_blocks(sliced_raw),
         "prompt_preview": _codex_first_user_prompt(sliced_raw),
         "round_meta": {

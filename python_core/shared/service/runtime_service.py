@@ -2004,8 +2004,8 @@ class RuntimeService:
         }
 
     def get_executor_subagent_view(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """查看 claude / cursor 型 CLI 子对话内容：与 flops 子对话（Core 本机解密）不同，claude /
-        cursor 的 session 活在执行端设备上，只能走远端 server 派发到执行端拉取。经 Core 的鉴权远端
+        """查看 claude / cursor / codex 型 CLI 子对话内容：与 flops 子对话（Core 本机解密）不同，这些
+        CLI 的 session 活在执行端设备上，只能走远端 server 派发到执行端拉取。经 Core 的鉴权远端
         客户端 POST /api/conversations/{convId}/executor_subagent_view，透传
         {session_id, agent_type, device_id, cwd}，把 server 返回的 {ok, agent_blocks, ...} 原样上抛。
         conversation_id 只作路径归属校验用（任一本账号对话皆可），renderer 传当前活跃对话即可。"""
@@ -2018,7 +2018,7 @@ class RuntimeService:
             return {"ok": False, "error": "conversation_id is required"}
         if not session_id:
             return {"ok": False, "error": "session_id is required"}
-        if agent_type not in ("claude", "cursor"):
+        if agent_type not in ("claude", "cursor", "codex"):
             return {"ok": False, "error": "unsupported agent_type"}
         raw_device = payload.get("device_id")
         target_device_id = str(raw_device).strip() if raw_device is not None else ""
