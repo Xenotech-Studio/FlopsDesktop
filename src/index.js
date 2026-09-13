@@ -1090,7 +1090,7 @@ function App() {
     }
   }, [historyDropdownOpen]);
 
-  /** Server owns membership/order; per-user cache retains titles and local collapse state. */
+  /** Server owns membership/order/collapse; per-user cache retains titles and migration seeds. */
   useEffect(() => {
     if (!session) return;
     let cancelled = false;
@@ -1113,10 +1113,14 @@ function App() {
         if (!res.ok) throw new Error(`Pin 同步失败 (${res.status})`);
         return res.json();
       },
-      onChange: ids => {
+      onChange: (ids, _seq, collapsedIds, collapseInitialized) => {
         const previousIds = pinSelectionIdsRef.current;
         pinSelectionIdsRef.current = ids;
-        const rows = ids.map(id => pinMetadataRef.current.get(id) || { id, title: "新对话" });
+        // Retain migration seeds while an old-schema SSE races bootstrap or migration fails.
+        const rows = ids.map(id => ({
+          ...(pinMetadataRef.current.get(id) || { id, title: "新对话" }),
+          collapsed: collapseInitialized ? collapsedIds.includes(id) : !!pinMetadataRef.current.get(id)?.collapsed,
+        }));
         conversationListRef.current = rows;
         setConversationListState(rows);
         setPersistedOpenConversations(rows);
@@ -1140,7 +1144,8 @@ function App() {
       }
       if (cancelled) return;
       legacy.forEach(c => { if (!pinMetadataRef.current.has(c.id)) pinMetadataRef.current.set(c.id, c); });
-      await sync.start(legacy.map(c => c.id).filter(Boolean));
+      const localCollapsedIds = [...pinMetadataRef.current.values()].filter(c => c.collapsed).map(c => c.id);
+      await sync.start(legacy.map(c => c.id).filter(Boolean), localCollapsedIds);
       restoringSelection = false;
       if (!cancelled) setBootRestoring(false);
     })();
@@ -1466,21 +1471,12 @@ function App() {
    * 对话本身没关、panel 照常常驻、活跃对话可以是折叠的（此时窄条走 is-active 底色）；
    * 刻意**不**做「切到它时自动展开」这类隐式规则，折叠态只由显式点击/右键菜单改变。
    *
-   * collapsed 保存在用户分键的本地 Pin 缓存；服务端只保存成员与顺序。
+   * collapsed 由服务端 Pin 保存，经同一队列同步；被动快照不产生写入。
    */
   const toggleConversationTabCollapsed = useCallback((id) => {
     if (!id) return;
-    setConversationList((prev) => {
-      if (!prev.some((c) => c.id === id)) return prev;
-      return prev.map((c) => {
-        if (c.id !== id) return c;
-        if (c.collapsed) {
-          const { collapsed: _drop, ...rest } = c;
-          return rest;
-        }
-        return { ...c, collapsed: true };
-      });
-    });
+    const row = conversationListRef.current.find(c => c.id === id);
+    if (row) pinSyncRef.current?.mutate([{ op: 'set_collapsed', id, collapsed: !row.collapsed }]);
   }, []);
 
   const closeConversationTab = useCallback((id) => {

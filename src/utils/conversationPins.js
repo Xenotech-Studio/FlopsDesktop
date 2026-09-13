@@ -32,6 +32,26 @@ export function pinOperationsBetween(previous, next) {
   return operations;
 }
 
+/** Project collapse intent in queue order, including remove/re-add resetting it. */
+export function projectPinState(state, operations) {
+  let ids = state.conversation_ids;
+  let collapsed = new Set(state.collapsed_ids || []);
+  let initialized = Array.isArray(state.collapsed_ids);
+  for (const op of operations) {
+    ids = applyPinOperations(ids, [op]);
+    if (op.op === 'initialize_collapsed' && !initialized) {
+      collapsed = new Set(op.collapsed_ids);
+      initialized = true;
+    } else if (op.op === 'set_collapsed') {
+      initialized = true;
+      if (op.collapsed && ids.includes(op.id)) collapsed.add(op.id);
+      else collapsed.delete(op.id);
+    }
+    collapsed = new Set([...collapsed].filter(id => ids.includes(id)));
+  }
+  return { conversation_ids: ids, collapsed_ids: ids.filter(id => collapsed.has(id)), collapse_initialized: initialized };
+}
+
 export function createPinSync({ request, onChange, onError }) {
   let state = { conversation_ids: [], seq: -1 };
   let pending = [];
@@ -39,11 +59,15 @@ export function createPinSync({ request, onChange, onError }) {
   let sending = false;
   let disposed = false;
   const emit = () => {
-    if (!disposed) onChange(applyPinOperations(state.conversation_ids, pending.flat()), state.seq);
+    if (disposed) return;
+    const projected = projectPinState(state, pending.flat());
+    onChange(projected.conversation_ids, state.seq, projected.collapsed_ids, projected.collapse_initialized);
   };
   const receive = frame => {
     if (disposed || !frame || !Number.isSafeInteger(frame.seq) || frame.seq <= state.seq ||
         !Array.isArray(frame.conversation_ids) || !frame.conversation_ids.every(id => typeof id === 'string' && id)) return;
+    if ('collapsed_ids' in frame && (!Array.isArray(frame.collapsed_ids) ||
+        !frame.collapsed_ids.every(id => typeof id === 'string' && id))) return;
     state = { ...frame, conversation_ids: [...new Set(frame.conversation_ids)] };
     emit();
   };
@@ -71,13 +95,20 @@ export function createPinSync({ request, onChange, onError }) {
   };
   return {
     receive,
-    async start(legacyIds = []) {
+    async start(legacyIds = [], legacyCollapsedIds = []) {
       try {
         let frame = await request();
         if (disposed) return;
         if (!frame.initialized && legacyIds.length) {
           frame = await request([{ op: 'initialize', conversation_ids: legacyIds }]);
         }
+        if (disposed) return;
+        // Only a device with saved collapsed tabs claims migration. Empty mobile state
+        // must not consume the desktop's one-time migration opportunity.
+        if (!Array.isArray(frame.collapsed_ids) && legacyCollapsedIds.length) {
+          frame = await request([{ op: 'initialize_collapsed', collapsed_ids: legacyCollapsedIds }]);
+        }
+        if (disposed) return;
         receive(frame);
       } catch (error) { if (!disposed) onError(error); }
       if (!disposed) { ready = true; void drain(); }

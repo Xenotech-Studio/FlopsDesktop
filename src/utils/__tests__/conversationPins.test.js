@@ -161,3 +161,78 @@ test('malformed snapshots cannot erase the valid list', async () => {
   for (const invalid of [null, frame({}, 9), frame([null], 9), frame(['b'], 1.5)]) c.sync.receive(invalid);
   assert.deepEqual(c.ids(), ['a']);
 });
+
+test('collapse queue projects rapid clicks over SSE without echo or stale rollback', async () => {
+  const responses = [deferred(), deferred()];
+  let writes = 0;
+  let visible;
+  const sync = createPinSync({
+    request: ops => ops ? responses[writes++].promise : Promise.resolve({ ...frame(['a', 'b'], 1), collapsed_ids: [] }),
+    onChange: (ids, seq, collapsed) => { visible = { ids, collapsed }; },
+    onError: error => { throw error; },
+  });
+  await sync.start();
+  sync.mutate([{ op: 'set_collapsed', id: 'a', collapsed: true }]);
+  assert.deepEqual(visible.collapsed, ['a']);
+  sync.mutate([{ op: 'set_collapsed', id: 'a', collapsed: false }]);
+  sync.receive({ ...frame(['a', 'b'], 2), collapsed_ids: ['a'] });
+  assert.deepEqual(visible.collapsed, []);
+  responses[0].resolve({ ...frame(['a', 'b'], 2), collapsed_ids: ['a'] });
+  await flush();
+  sync.receive({ ...frame(['a', 'b'], 4), collapsed_ids: ['b'] });
+  responses[1].resolve({ ...frame(['a', 'b'], 3), collapsed_ids: [] });
+  await flush();
+  assert.deepEqual(visible, { ids: ['a', 'b'], collapsed: ['b'] });
+  assert.equal(writes, 2);
+});
+
+test('saved desktop collapse migrates once, empty server state and mobile reads do not upload', async () => {
+  for (const collapsedIds of [undefined, []]) {
+    const calls = [];
+    const c = client(ops => {
+      calls.push(ops);
+      return Promise.resolve({ ...frame(['a'], ops ? 2 : 1), ...(ops ? { collapsed_ids: ['a'] } : collapsedIds ? { collapsed_ids: collapsedIds } : {}) });
+    });
+    await c.sync.start([], ['a']);
+    assert.equal(calls.length, collapsedIds ? 1 : 2);
+    if (!collapsedIds) assert.deepEqual(calls[1], [{ op: 'initialize_collapsed', collapsed_ids: ['a'] }]);
+  }
+  let calls = 0;
+  const c = client(() => { calls++; return Promise.resolve(frame(['a'], 1)); });
+  await c.sync.start();
+  c.sync.receive({ ...frame(['a'], 2), collapsed_ids: ['a'] });
+  assert.equal(calls, 1);
+});
+
+test('remove and re-add clears collapse in optimistic projection', async () => {
+  let collapsed;
+  const response = deferred();
+  const sync = createPinSync({
+    request: ops => ops ? response.promise : Promise.resolve({ ...frame(['a'], 1), collapsed_ids: ['a'] }),
+    onChange: (ids, seq, value) => { collapsed = value; },
+    onError: error => { throw error; },
+  });
+  await sync.start();
+  sync.mutate([{ op: 'remove', id: 'a' }, { op: 'add', id: 'a' }]);
+  assert.deepEqual(collapsed, []);
+  sync.dispose();
+  response.resolve({ ...frame(['a'], 2), collapsed_ids: [] });
+});
+
+test('old-schema bootstrap keeps migration seeds distinguishable until server confirms collapse', async () => {
+  const migration = deferred();
+  const views = [];
+  const sync = createPinSync({
+    request: ops => ops ? migration.promise : Promise.resolve(frame(['a'], 1)),
+    onChange: (ids, seq, collapsed, initialized) => views.push({ collapsed, initialized }),
+    onError: () => {},
+  });
+  const starting = sync.start([], ['a']);
+  await flush();
+  sync.receive(frame(['a'], 2));
+  assert.deepEqual(views[views.length - 1], { collapsed: [], initialized: false });
+  migration.reject(new Error('offline'));
+  await starting;
+  sync.receive({ ...frame(['a'], 3), collapsed_ids: [] });
+  assert.deepEqual(views[views.length - 1], { collapsed: [], initialized: true });
+});
