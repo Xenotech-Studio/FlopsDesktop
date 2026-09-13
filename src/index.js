@@ -243,9 +243,11 @@ function App() {
   /** 各已挂载 Panel 是否正在流式回答（tab 右侧 loading，关闭 tab 时随列表修剪） */
   const [panelStreamingById, setPanelStreamingById] = useState({});
   const [panelUnreadById, setPanelUnreadById] = useState({});
-  /** 各会话「运行中的后台任务」集合：{ [cid]: { [taskId]: true } }。数据源为 inbox 的 task_status
+  /** 各会话「运行中的后台任务」集合：{ [cid]: { [taskId]: taskMeta } }。数据源为 inbox 的 task_status
    *  推送（启动 SADD / 结束 SREM），inbox_snapshot.tasks 种子（带具体 task_id）。tab ⏳ 用它判「agent
-   *  未跑但后台任务在跑」。带具体 id 而非布尔：部分任务结束后按 id 精确移除，不会残留 ⏳。 */
+   *  未跑但后台任务在跑」。taskMeta 保留 task_status 已给的描述、设备和首次见到的开始时间，供 tab
+   *  hover 卡片展示；快照只有 id 时存 true 作为降级。带具体 id 而非布尔：部分任务结束后按 id
+   *  精确移除，不会残留 ⏳。 */
   const [panelRunningTasksById, setPanelRunningTasksById] = useState({});
   /* WP3 档 B 对话访问授权 / 批量标题解密授权：已改真挂起 + 对话流内嵌卡（在发起方对话面板尾部渲染），
      inbox SSE 事件经 window 事件转给对应 panelId 的 ChatConversationPanel，不再在 App 顶层持状态/弹窗。 */
@@ -1215,7 +1217,19 @@ function App() {
         if (id && tid) {
           setPanelRunningTasksById((prev) => {
             const cur = { ...(prev[id] || {}) };
-            if (status === "running") cur[tid] = true;
+            if (status === "running") {
+              // task_status 在任务刚启动时即推送；重连会重发 running，故保留已有 startedAt，
+              // 让 hover 卡里的已运行时长连续且不因网络重连归零。服务端快照只给 task id，
+              // 此处收到实时详情后自然用详情替换 true 的降级值。
+              const previousTask = cur[tid];
+              cur[tid] = {
+                ...(previousTask && typeof previousTask === "object" ? previousTask : {}),
+                description: String(ev.description || previousTask?.description || "").trim(),
+                deviceId: String(ev.device_id || previousTask?.deviceId || "").trim(),
+                status: "running",
+                startedAt: previousTask?.startedAt || new Date().toISOString(),
+              };
+            }
             else delete cur[tid];
             const next = { ...prev };
             if (Object.keys(cur).length > 0) next[id] = cur;

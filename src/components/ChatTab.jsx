@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { isEscClaimActive, hasVisibleAriaModal, useEscClaim } from "../lib/escClaimRegistry.js";
 import { useRemoteMicRegistry } from "../lib/remoteMicStore.jsx";
 import { LS_KEYS } from "../lib/localSettings.js";
@@ -18,6 +19,32 @@ import { isConversationNavModifier, parseNavDigit } from "../utils/navModifiers.
 
 /** FlopsWeb 网页访问域，用于 tab 右键菜单「在浏览器打开」外链（对话页路由 /c/:conversationId）。 */
 const CHAT_WEB_ORIGIN = "https://flops.xenotech.studio";
+const TAB_HOVER_DELAY_MS = 300;
+const TAB_HOVER_CARD_WIDTH_PX = 288;
+
+function formatTabLastActive(iso) {
+  if (!iso) return "暂无活动记录";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "暂无活动记录";
+  return date.toLocaleString("zh-CN", {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function formatTabTaskElapsed(startedAt, now) {
+  const start = Date.parse(String(startedAt || ""));
+  if (Number.isNaN(start)) return "运行中";
+  const seconds = Math.max(0, Math.floor((now - start) / 1000));
+  if (seconds < 60) return `已运行 ${seconds} 秒`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `已运行 ${minutes} 分钟`;
+  const hours = Math.floor(minutes / 60);
+  const remainingMinutes = minutes % 60;
+  return `已运行 ${hours} 小时${remainingMinutes ? ` ${remainingMinutes} 分钟` : ""}`;
+}
 
 export default function ChatTab({
   /** 非 chat tab 时隐藏而非卸载（保住已加载对话 panel 的 state，避免切回时全部重新加载） */
@@ -604,6 +631,74 @@ export default function ChatTab({
     [readLastTab, reorderConversationTab],
   );
 
+  /** 顶部 tab hover 详情卡：延迟打开，扫过 tab 行时不闪；卡片本身 pointer-events:none，
+   * 所以离开 tab 就立刻收起，绝不挡住下面正文的点击。 */
+  const tabHoverTimerRef = useRef(null);
+  const [tabHoverCard, setTabHoverCard] = useState(null); // { id, left, top }
+  const [tabHoverNow, setTabHoverNow] = useState(() => Date.now());
+  const clearTabHoverTimer = useCallback(() => {
+    if (tabHoverTimerRef.current) {
+      window.clearTimeout(tabHoverTimerRef.current);
+      tabHoverTimerRef.current = null;
+    }
+  }, []);
+  const scheduleTabHoverCard = useCallback(
+    (event, id) => {
+      clearTabHoverTimer();
+      const rect = event.currentTarget.getBoundingClientRect();
+      const maxLeft = Math.max(8, window.innerWidth - TAB_HOVER_CARD_WIDTH_PX - 8);
+      const left = Math.max(8, Math.min(rect.left, maxLeft));
+      const top = Math.max(8, Math.min(rect.bottom + 8, window.innerHeight - 8));
+      tabHoverTimerRef.current = window.setTimeout(() => {
+        tabHoverTimerRef.current = null;
+        setTabHoverCard({ id, left, top });
+      }, TAB_HOVER_DELAY_MS);
+    },
+    [clearTabHoverTimer],
+  );
+  const hideTabHoverCard = useCallback(() => {
+    clearTabHoverTimer();
+    setTabHoverCard(null);
+  }, [clearTabHoverTimer]);
+  useEffect(
+    () => () => clearTabHoverTimer(),
+    [clearTabHoverTimer],
+  );
+  useEffect(() => {
+    if (!tabHoverCard) return undefined;
+    setTabHoverNow(Date.now());
+    const timer = window.setInterval(() => setTabHoverNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [tabHoverCard]);
+  useEffect(() => {
+    if (!tabHoverCard) return undefined;
+    const reposition = () => {
+      setTabHoverCard((current) => {
+        if (!current) return current;
+        const maxLeft = Math.max(8, window.innerWidth - TAB_HOVER_CARD_WIDTH_PX - 8);
+        return {
+          ...current,
+          left: Math.max(8, Math.min(current.left, maxLeft)),
+          top: Math.max(8, Math.min(current.top, window.innerHeight - 8)),
+        };
+      });
+    };
+    window.addEventListener("resize", reposition);
+    return () => window.removeEventListener("resize", reposition);
+  }, [tabHoverCard]);
+  const hoveredConversation = tabHoverCard
+    ? conversationList.find((c) => c.id === tabHoverCard.id) || null
+    : null;
+  const hoveredTasks = useMemo(() => {
+    if (!hoveredConversation) return [];
+    return Object.entries(panelRunningTasksById?.[hoveredConversation.id] || {}).map(
+      ([taskId, task]) => ({
+        id: taskId,
+        ...(task && typeof task === "object" ? task : {}),
+      }),
+    );
+  }, [hoveredConversation, panelRunningTasksById]);
+
   /** 当前激活的对话对象（驱动 header ⋯ 菜单 + 诊断弹框 + 续聊）。 */
   const activeConversation =
     conversationList.find((c) => c.id === conversationId) || null;
@@ -866,12 +961,18 @@ export default function ChatTab({
                 className={`conversation-tab${tabCollapsed ? " is-collapsed" : ""}${conversationId === c.id ? " is-active" : ""}${tabStreaming ? " is-streaming" : ""}${tabHasTasks ? " is-tasks-running" : ""}${tabUnread ? " is-unread" : ""}${tabDragId === c.id ? " is-dragging" : ""}${tabDropTarget && tabDropTarget.id === c.id ? (tabDropTarget.after ? " drag-over-after" : " drag-over-before") : ""}`}
                 /* 折叠态点击=就地展开（不切对话）：窄条上没有标题可读，先还原成正常 tab 再决定切不切 */
                 onClick={() => (tabCollapsed ? toggleConversationTabCollapsed?.(c.id) : selectConversation(c.id))}
+                onMouseEnter={(e) => scheduleTabHoverCard(e, c.id)}
+                onMouseLeave={hideTabHoverCard}
                 onContextMenu={(e) => {
                   e.preventDefault();
+                  hideTabHoverCard();
                   setTabContextMenu({ id: c.id, x: e.clientX, y: e.clientY });
                 }}
                 draggable
-                onDragStart={(e) => handleTabDragStart(e, c.id)}
+                onDragStart={(e) => {
+                  hideTabHoverCard();
+                  handleTabDragStart(e, c.id);
+                }}
                 onDragEnd={handleTabDragEnd}
                 onDragOver={(e) => handleTabDragOver(e, c.id)}
                 onDrop={(e) => handleTabDrop(e, c.id)}
@@ -942,6 +1043,47 @@ export default function ChatTab({
             })}
           </div>
         </div>
+        {tabHoverCard && hoveredConversation && typeof document !== "undefined"
+          ? createPortal(
+              <section
+                className="conversation-tab-hover-card"
+                style={{ left: tabHoverCard.left, top: tabHoverCard.top }}
+                aria-label={`${hoveredConversation.title || "新对话"}详情`}
+              >
+                <div className="conversation-tab-hover-title">
+                  {hoveredConversation.title || "新对话"}
+                </div>
+                <div className="conversation-tab-hover-meta">
+                  <span>最后活跃 {formatTabLastActive(hoveredConversation.updated_at)}</span>
+                  {panelUnreadById?.[hoveredConversation.id] ? (
+                    <span className="conversation-tab-hover-unread">有未读消息</span>
+                  ) : null}
+                  {panelStreamingById?.[hoveredConversation.id] ? (
+                    <span>正在生成回复</span>
+                  ) : null}
+                </div>
+                {hoveredTasks.length > 0 ? (
+                  <div className="conversation-tab-hover-tasks">
+                    <div className="conversation-tab-hover-tasks-heading">
+                      后台任务 · {hoveredTasks.length} 个运行中
+                    </div>
+                    {hoveredTasks.map((task) => (
+                      <div className="conversation-tab-hover-task" key={task.id}>
+                        <div className="conversation-tab-hover-task-name" title={task.description || task.id}>
+                          {task.description || `后台任务 ${task.id.slice(0, 8)}`}
+                        </div>
+                        <div className="conversation-tab-hover-task-meta">
+                          <span>{task.status === "running" ? "运行中" : task.status || "运行中"}</span>
+                          <span>{formatTabTaskElapsed(task.startedAt, tabHoverNow)}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </section>,
+              document.body,
+            )
+          : null}
         {tabContextMenu ? (
           <div
             ref={tabContextMenuRef}

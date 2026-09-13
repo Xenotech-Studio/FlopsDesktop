@@ -2838,6 +2838,68 @@ body.workspace-tab-cmd-badge-on .cowriter-doc-tabs-scroll--overflowing {
   overflow: hidden;
 }
 
+/* 顶部对话 tab hover 详情：portal 到 body，避开横向 tab 滚动容器的裁剪；top 由 tab 底边计算，
+   bottom 留安全边距来限制矮窗口内的高度。pointer-events:none 保持「离开 tab 即隐藏」的语义。 */
+.conversation-tab-hover-card {
+  position: fixed;
+  z-index: 110;
+  bottom: 8px;
+  width: min(288px, calc(100vw - 16px));
+  max-height: min(320px, calc(100vh - 16px));
+  box-sizing: border-box;
+  overflow-y: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border, #e5e5e5);
+  border-radius: 10px;
+  background: var(--color-bg, #ffffff);
+  color: var(--color-text-strong, #171717);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
+  pointer-events: none;
+}
+.conversation-tab-hover-title {
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.conversation-tab-hover-meta,
+.conversation-tab-hover-task-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 8px;
+  margin-top: 5px;
+  color: var(--color-text-muted, #737373);
+  font-size: 11px;
+  line-height: 1.35;
+}
+.conversation-tab-hover-unread {
+  color: #16a34a;
+  font-weight: 600;
+}
+.conversation-tab-hover-tasks {
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid var(--color-border, #e5e5e5);
+}
+.conversation-tab-hover-tasks-heading {
+  color: var(--color-text-muted, #737373);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.conversation-tab-hover-task + .conversation-tab-hover-task {
+  margin-top: 8px;
+}
+.conversation-tab-hover-task-name {
+  margin-top: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
 /* 工具卡片右键菜单（portal 到 body；z-index 须高于聊天区浮层） */
 .tool-card-context-menu {
   position: fixed;
