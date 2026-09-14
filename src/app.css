@@ -2925,6 +2925,20 @@ body.workspace-tab-cmd-badge-on .cowriter-doc-tabs-scroll--overflowing {
   -webkit-line-clamp: 2;
 }
 
+.conversation-tab-hover-summary {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.conversation-tab-hover-summary-overall {
+  color: var(--color-text-muted, #737373);
+}
+.conversation-tab-hover-summary-latest {
+  margin-top: 2px;
+  color: color-mix(in srgb, var(--color-text-muted, #737373) 72%, white);
+}
+
 /* 工具卡片右键菜单（portal 到 body；z-index 须高于聊天区浮层） */
 .tool-card-context-menu {
   position: fixed;

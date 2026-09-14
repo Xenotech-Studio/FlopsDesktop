@@ -1177,7 +1177,7 @@ function App() {
    * 常驻 inbox 实时流(经本地 core,与 FlopsWeb 侧栏 inbox 同源):
    * 别端发消息 / 后台任务在某会话起 run / 未读 / 结构变化时实时感知。
    * - conversation_run(running) → 派发 flopsInboxConversationRun,让打开着该会话的面板重拉+订阅实时回放;
-   * - sidebar_refresh / conversation_unread → 刷新历史列表(派发 conversation-updated)。
+   * - conversation_summary → 直接合并 tab 元数据；sidebar_refresh / conversation_unread 才刷新历史列表。
    * desktop 范式:renderer 不直连 flops server,统一走 core(coreApi.runtimeBaseUrl)。
    */
   useEffect(() => {
@@ -1312,6 +1312,18 @@ function App() {
       } else if (ev.type === "conversation_pins") {
         pinSyncRef.current?.receive(ev);
         void loadHistoryList();
+      } else if (ev.type === "conversation_summary" && ev.conversation_id != null) {
+        // 概括已由 Core 解开 K_conv（或是明文会话）；只改现有内存元数据，
+        // 不为一条小 patch 重拉全量历史列表，也不触发 Pin 的用户操作同步。
+        const id = String(ev.conversation_id).trim();
+        const patch = ev.summary && typeof ev.summary === "object" ? ev.summary : null;
+        if (id && patch) {
+          const prior = pinMetadataRef.current.get(id) || { id };
+          pinMetadataRef.current.set(id, { ...prior, ...patch });
+          const next = refreshPinTabMetadata(conversationListRef.current, pinMetadataRef.current);
+          conversationListRef.current = next;
+          setConversationListState(next);
+        }
       } else if (ev.type === "cowriter_layout" && ev.conversation_id != null) {
         /* 协同布局跨端跟随：别的端（手机划走马灯 / 另一台 Desktop 开关文档）改了布局，
            服务端经 inbox 通道广播整桶过来。这里只做转发，应用逻辑仍归对应会话面板 ——

@@ -10,7 +10,7 @@
  *
  * server 端列表接口（/api/conversations 及变体）会在每条 conv 上带：
  *   - encrypted: bool
- *   - title_ciphertext / preview_ciphertext: base64 (空时 falsy)
+ *   - title/preview/summary_*_ciphertext: base64 (空时 falsy)
  *   - k_conv_blob: base64
  * 三件套缺一就走「原 sentinel 显示」路径，不抛错。
  *
@@ -43,7 +43,10 @@ export function decryptConvListTitles(list) {
     } catch { /* noop */ }
     if (!kUserBytes) return list;
     return list.map((c) => {
-        if (!c || !c.encrypted || (!c.title_ciphertext && !c.preview_ciphertext)) return c;
+        if (!c || !c.encrypted || (
+            !c.title_ciphertext && !c.preview_ciphertext
+            && !c.summary_overall_ciphertext && !c.summary_latest_ciphertext
+        )) return c;
         let kConv = getCachedKConv(c.id);
         if (!kConv && c.k_conv_blob) {
             try {
@@ -57,7 +60,7 @@ export function decryptConvListTitles(list) {
             return isParentMetaChildConv(c) ? { ...c, locked_reason: 'need_parent' } : c;
         }
         const next = { ...c, locked_reason: null };
-        for (const field of ["title", "preview"]) {
+        for (const field of ["title", "preview", "summary_overall", "summary_latest"]) {
             const ciphertext = c[`${field}_ciphertext`];
             if (!ciphertext) continue;
             try {

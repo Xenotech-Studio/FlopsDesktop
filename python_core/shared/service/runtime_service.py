@@ -1667,7 +1667,7 @@ class RuntimeService:
             access_token=session.access_token,
             device_id=session.device_id,
         )
-        # 加密 conv title / preview 本地解：列表里每条 encrypted conv 都带
+        # 加密 conv title / preview / smart summary 本地解：列表里每条 encrypted conv 都带
         # (*_ciphertext, k_conv_blob)，用 K_user 派 K_conv 后本地解出明文写回。
         # 单条解失败保留原 sentinel，不抛错；K_user 缺失整段跳过。
         try:
@@ -1685,7 +1685,12 @@ class RuntimeService:
                 for c in conversations:
                     if not isinstance(c, dict) or not c.get("encrypted"):
                         continue
-                    if not (c.get("title_ciphertext") or c.get("preview_ciphertext")):
+                    if not (
+                        c.get("title_ciphertext")
+                        or c.get("preview_ciphertext")
+                        or c.get("summary_overall_ciphertext")
+                        or c.get("summary_latest_ciphertext")
+                    ):
                         continue
                     try:
                         kconv = get_cached_kconv(c.get("id", ""))
@@ -1699,7 +1704,7 @@ class RuntimeService:
                             if is_parent_meta_child_conv(c):
                                 c["locked_reason"] = "need_parent"
                             continue
-                        for field in ("title", "preview"):
+                        for field in ("title", "preview", "summary_overall", "summary_latest"):
                             ct = c.get(f"{field}_ciphertext")
                             if not ct:
                                 continue
@@ -6592,11 +6597,45 @@ class RuntimeService:
         """常驻 inbox SSE：代理 flops /api/conversations/inbox/stream，供 UI 实时感知
         别端发消息 / 后台任务起 run / 未读 / 结构变化（与 FlopsWeb 侧栏 inbox 同源）。"""
         session = self._load_session_or_raise()
-        return self.client_remote.iter_inbox_events(
+        upstream = self.client_remote.iter_inbox_events(
             base_url=session.server_base_url,
             access_token=session.access_token,
             device_id=session.device_id,
         )
+
+        def _events() -> Generator[Dict[str, Any], None, None]:
+            for event in upstream:
+                if event.get("type") == "conversation_summary":
+                    summary = event.get("summary")
+                    conversation_id = str(event.get("conversation_id") or "").strip()
+                    if isinstance(summary, dict) and conversation_id and summary.get("encrypted"):
+                        try:
+                            from ...client.srp_client import (
+                                derive_kconv_from_blob,
+                                get_cached_kconv,
+                                set_cached_kconv,
+                                _aes_gcm_decrypt,
+                            )
+                            import base64 as _b64
+                            import json as _json
+                            kconv = get_cached_kconv(conversation_id)
+                            if kconv is None and summary.get("k_conv_blob") and session.k_user_base64:
+                                kconv = derive_kconv_from_blob(
+                                    summary["k_conv_blob"], _b64.b64decode(session.k_user_base64),
+                                )
+                                set_cached_kconv(conversation_id, kconv)
+                            if kconv is not None:
+                                for field in ("summary_overall", "summary_latest"):
+                                    ciphertext = summary.get(f"{field}_ciphertext")
+                                    if ciphertext:
+                                        summary[field] = _json.loads(_aes_gcm_decrypt(
+                                            _b64.b64decode(ciphertext), kconv,
+                                        ).decode("utf-8"))
+                        except Exception:
+                            pass  # 保留 cipher/sentinel；下一次完整列表拉取还能重试。
+                yield event
+
+        return _events()
 
     def prepare_chat_stream(
         self, payload: Dict[str, Any]

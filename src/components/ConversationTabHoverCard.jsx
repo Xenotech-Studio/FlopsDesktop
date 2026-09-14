@@ -49,6 +49,12 @@ export default function ConversationTabHoverCard({ conversation, tasks, unread, 
     const payload = JSON.parse(preview);
     if (payload && typeof payload === "object" && Object.hasOwn(payload, "ok")) preview = "";
   } catch { /* 普通正文或截断文本 */ }
+  const overall = typeof conversation?.summary_overall === "string"
+    ? conversation.summary_overall.trim()
+    : "";
+  const latest = typeof conversation?.summary_latest === "string"
+    ? conversation.summary_latest.trim()
+    : "";
   return (
     <section
       ref={cardRef}
@@ -58,7 +64,12 @@ export default function ConversationTabHoverCard({ conversation, tasks, unread, 
       aria-label={`${conversation?.title || "新对话"}详情`}
     >
       <div className="conversation-tab-hover-title">{conversation?.title || "新对话"}</div>
-      {preview ? <div className="conversation-tab-hover-preview">{preview}</div> : null}
+      {overall || latest ? (
+        <div className="conversation-tab-hover-summary">
+          {overall ? <div className="conversation-tab-hover-summary-overall">{overall}</div> : null}
+          {latest ? <div className="conversation-tab-hover-summary-latest">· {latest}</div> : null}
+        </div>
+      ) : (preview ? <div className="conversation-tab-hover-preview">{preview}</div> : null)}
       <div className="conversation-tab-hover-meta">
         <span>最后活跃 {formatLastActive(conversation?.updated_at)}</span>
         {unread ? <span className="conversation-tab-hover-unread">有未读消息</span> : null}
