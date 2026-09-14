@@ -45,6 +45,7 @@ export default function ConversationTabHoverCard({ conversation, tasks, unread, 
   let preview = typeof conversation?.preview === "string" ? conversation.preview.trim() : "";
   // 兼容旧服务端已截成 80 字符的工具结果，以及尚未解密的占位符。
   if (/^\{\s*"ok"\s*:/.test(preview) || preview === "[encrypted preview]") preview = "";
+  if ([...preview.replace(/\s/g, "")].length <= 4) preview = "";
   try {
     const payload = JSON.parse(preview);
     if (payload && typeof payload === "object" && Object.hasOwn(payload, "ok")) preview = "";
