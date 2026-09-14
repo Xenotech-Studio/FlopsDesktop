@@ -21,7 +21,6 @@ import { isConversationNavModifier, parseNavDigit } from "../utils/navModifiers.
 /** FlopsWeb 网页访问域，用于 tab 右键菜单「在浏览器打开」外链（对话页路由 /c/:conversationId）。 */
 const CHAT_WEB_ORIGIN = "https://flops.xenotech.studio";
 const TAB_HOVER_DELAY_MS = 300;
-const TAB_HOVER_CARD_WIDTH_PX = 288;
 
 export default function ChatTab({
   /** 非 chat tab 时隐藏而非卸载（保住已加载对话 panel 的 state，避免切回时全部重新加载） */
@@ -623,9 +622,8 @@ export default function ChatTab({
     (event, id) => {
       clearTabHoverTimer();
       const rect = event.currentTarget.getBoundingClientRect();
-      const maxLeft = Math.max(8, window.innerWidth - TAB_HOVER_CARD_WIDTH_PX - 8);
-      const left = Math.max(8, Math.min(rect.left, maxLeft));
-      const top = Math.max(8, Math.min(rect.bottom + 8, window.innerHeight - 8));
+      const left = rect.left;
+      const top = rect.bottom + 8;
       tabHoverTimerRef.current = window.setTimeout(() => {
         tabHoverTimerRef.current = null;
         setTabHoverCard({ id, left, top });
@@ -646,22 +644,6 @@ export default function ChatTab({
     setTabHoverNow(Date.now());
     const timer = window.setInterval(() => setTabHoverNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [tabHoverCard]);
-  useEffect(() => {
-    if (!tabHoverCard) return undefined;
-    const reposition = () => {
-      setTabHoverCard((current) => {
-        if (!current) return current;
-        const maxLeft = Math.max(8, window.innerWidth - TAB_HOVER_CARD_WIDTH_PX - 8);
-        return {
-          ...current,
-          left: Math.max(8, Math.min(current.left, maxLeft)),
-          top: Math.max(8, Math.min(current.top, window.innerHeight - 8)),
-        };
-      });
-    };
-    window.addEventListener("resize", reposition);
-    return () => window.removeEventListener("resize", reposition);
   }, [tabHoverCard]);
   const hoveredConversation = tabHoverCard
     ? conversationList.find((c) => c.id === tabHoverCard.id) || null

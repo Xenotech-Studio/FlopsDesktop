@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useLayoutEffect, useRef } from "react";
 
 function formatLastActive(iso) {
   if (!iso) return "暂无活动记录";
@@ -25,9 +25,34 @@ function formatTaskElapsed(startedAt, now) {
 }
 
 export default function ConversationTabHoverCard({ conversation, tasks, unread, streaming, now, style }) {
-  const preview = typeof conversation?.preview === "string" ? conversation.preview.trim() : "";
+  const cardRef = useRef(null);
+  useLayoutEffect(() => {
+    const card = cardRef.current;
+    const reposition = () => {
+      const { width, height } = card.getBoundingClientRect();
+      card.style.left = `${Math.max(8, Math.min(style.left, window.innerWidth - width - 8))}px`;
+      card.style.top = `${Math.max(8, Math.min(style.top, window.innerHeight - height - 8))}px`;
+    };
+    reposition();
+    const observer = new ResizeObserver(reposition);
+    observer.observe(card);
+    window.addEventListener("resize", reposition);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", reposition);
+    };
+  }, [style.left, style.top]);
+  let preview = typeof conversation?.preview === "string" ? conversation.preview.trim() : "";
+  // 兼容旧服务端已截成 80 字符的工具结果，以及尚未解密的占位符。
+  if (/^\{\s*"ok"\s*:/.test(preview) || preview === "[encrypted preview]") preview = "";
+  try {
+    const payload = JSON.parse(preview);
+    if (payload && typeof payload === "object" && Object.hasOwn(payload, "ok")) preview = "";
+  } catch { /* 普通正文或截断文本 */ }
   return (
     <section
+      ref={cardRef}
+      role="tooltip"
       className="conversation-tab-hover-card"
       style={style}
       aria-label={`${conversation?.title || "新对话"}详情`}
@@ -41,16 +66,11 @@ export default function ConversationTabHoverCard({ conversation, tasks, unread, 
       </div>
       {tasks.length > 0 ? (
         <div className="conversation-tab-hover-tasks">
-          <div className="conversation-tab-hover-tasks-heading">后台任务 · {tasks.length} 个运行中</div>
           {tasks.map((task) => (
             <div className="conversation-tab-hover-task" key={task.id}>
-              <div className="conversation-tab-hover-task-name" title={task.description || task.id}>
-                {task.description || `后台任务 ${task.id.slice(0, 8)}`}
-              </div>
-              <div className="conversation-tab-hover-task-meta">
-                <span>{task.status === "running" ? "运行中" : task.status || "运行中"}</span>
-                <span>{formatTaskElapsed(task.startedAt, now)}</span>
-              </div>
+              <span className="conversation-tab-hover-task-icon" aria-label="后台任务运行中">↻</span>
+              <span className="conversation-tab-hover-task-name">{task.description || `后台任务 ${task.id.slice(0, 8)}`}</span>
+              <span className="conversation-tab-hover-task-meta">{formatTaskElapsed(task.startedAt, now)}</span>
             </div>
           ))}
         </div>
