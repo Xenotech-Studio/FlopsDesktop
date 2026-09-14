@@ -38,6 +38,7 @@ import { createPinSync, pinOperationsBetween } from "./utils/conversationPins.js
 import { reconcilePinTabSelection } from "./utils/pinTabSelection.js";
 import { refreshPinTabMetadata } from "./utils/pinTabMetadata.js";
 import { lsGet, lsSet, lsGetJSON, lsSetJSON, LS_KEYS } from "./lib/localSettings.js";
+import { decryptConvListTitles } from "./lib/convTitleDecrypt.js";
 
 // 客户端最低支持版本网关：所有 fetch 自带 X-Client-Platform=desktop / Version，命中 426 弹强制升级遮罩
 installClientCompat();
@@ -1313,13 +1314,14 @@ function App() {
         pinSyncRef.current?.receive(ev);
         void loadHistoryList();
       } else if (ev.type === "conversation_summary" && ev.conversation_id != null) {
-        // 概括已由 Core 解开 K_conv（或是明文会话）；只改现有内存元数据，
-        // 不为一条小 patch 重拉全量历史列表，也不触发 Pin 的用户操作同步。
+        // 服务端推送保留 K_conv 密文；在 renderer 与列表读取走同一解密路径。只改
+        // 现有内存元数据，不为一条小 patch 重拉全量历史列表，也不触发 Pin 用户操作同步。
         const id = String(ev.conversation_id).trim();
         const patch = ev.summary && typeof ev.summary === "object" ? ev.summary : null;
         if (id && patch) {
           const prior = pinMetadataRef.current.get(id) || { id };
-          pinMetadataRef.current.set(id, { ...prior, ...patch });
+          const [nextMeta] = decryptConvListTitles([{ ...prior, ...patch, id }]);
+          pinMetadataRef.current.set(id, nextMeta || { ...prior, ...patch, id });
           const next = refreshPinTabMetadata(conversationListRef.current, pinMetadataRef.current);
           conversationListRef.current = next;
           setConversationListState(next);
