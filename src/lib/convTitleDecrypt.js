@@ -1,7 +1,7 @@
 /**
  * 给「直连远端网关拉对话列表」的组件用（ConversationSidebar 项目展开行 /
  * ProjectWorkspace 对话面板）：把每条 encrypted conv 的 title_ciphertext 用本机
- * K_user 派 K_conv 解出 plain title 写回 c.title。
+ * K_user 派 K_conv 解出 plain title / preview 写回列表项。
  *
  * 经 core IPC 的列表（coreApi.listConversations → historyList）由 Core 侧
  * runtime_service.list_conversations 解好，不需要这层；只有绕过 Core 的
@@ -10,7 +10,7 @@
  *
  * server 端列表接口（/api/conversations 及变体）会在每条 conv 上带：
  *   - encrypted: bool
- *   - title_ciphertext: base64 (空时 falsy)
+ *   - title_ciphertext / preview_ciphertext: base64 (空时 falsy)
  *   - k_conv_blob: base64
  * 三件套缺一就走「原 sentinel 显示」路径，不抛错。
  *
@@ -43,7 +43,7 @@ export function decryptConvListTitles(list) {
     } catch { /* noop */ }
     if (!kUserBytes) return list;
     return list.map((c) => {
-        if (!c || !c.encrypted || !c.title_ciphertext) return c;
+        if (!c || !c.encrypted || (!c.title_ciphertext && !c.preview_ciphertext)) return c;
         let kConv = getCachedKConv(c.id);
         if (!kConv && c.k_conv_blob) {
             try {
@@ -56,10 +56,17 @@ export function decryptConvListTitles(list) {
             // 标出来让 UI 说清楚「要先打开父对话」，别只丢个 [encrypted title] 给用户。
             return isParentMetaChildConv(c) ? { ...c, locked_reason: 'need_parent' } : c;
         }
-        try {
-            const pt = aesGcmDecrypt(base64ToBytes(c.title_ciphertext), kConv);
-            // 解开了就把锁标清掉：父对话刚被打开、本轮重解走的就是这条
-            return { ...c, title: JSON.parse(new TextDecoder().decode(pt)), locked_reason: null };
-        } catch { return c; }
+        const next = { ...c, locked_reason: null };
+        for (const field of ["title", "preview"]) {
+            const ciphertext = c[`${field}_ciphertext`];
+            if (!ciphertext) continue;
+            try {
+                const pt = aesGcmDecrypt(base64ToBytes(ciphertext), kConv);
+                next[field] = JSON.parse(new TextDecoder().decode(pt));
+            } catch {
+                // 一项失败不妨碍另一项：保持原哨兵/空值即可。
+            }
+        }
+        return next;
     });
 }

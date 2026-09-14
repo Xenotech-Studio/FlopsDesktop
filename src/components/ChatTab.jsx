@@ -15,36 +15,13 @@ import RenameConversationModal from "./RenameConversationModal.jsx";
 import ProjectWorkspaceBody from "./ProjectWorkspace.jsx";
 import ProjectChatDock from "./ProjectChatDock.jsx";
 import DocsWorkspace from "./DocsWorkspace.jsx";
+import ConversationTabHoverCard from "./ConversationTabHoverCard.jsx";
 import { isConversationNavModifier, parseNavDigit } from "../utils/navModifiers.js";
 
 /** FlopsWeb 网页访问域，用于 tab 右键菜单「在浏览器打开」外链（对话页路由 /c/:conversationId）。 */
 const CHAT_WEB_ORIGIN = "https://flops.xenotech.studio";
 const TAB_HOVER_DELAY_MS = 300;
 const TAB_HOVER_CARD_WIDTH_PX = 288;
-
-function formatTabLastActive(iso) {
-  if (!iso) return "暂无活动记录";
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "暂无活动记录";
-  return date.toLocaleString("zh-CN", {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-
-function formatTabTaskElapsed(startedAt, now) {
-  const start = Date.parse(String(startedAt || ""));
-  if (Number.isNaN(start)) return "运行中";
-  const seconds = Math.max(0, Math.floor((now - start) / 1000));
-  if (seconds < 60) return `已运行 ${seconds} 秒`;
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `已运行 ${minutes} 分钟`;
-  const hours = Math.floor(minutes / 60);
-  const remainingMinutes = minutes % 60;
-  return `已运行 ${hours} 小时${remainingMinutes ? ` ${remainingMinutes} 分钟` : ""}`;
-}
 
 export default function ChatTab({
   /** 非 chat tab 时隐藏而非卸载（保住已加载对话 panel 的 state，避免切回时全部重新加载） */
@@ -1045,42 +1022,14 @@ export default function ChatTab({
         </div>
         {tabHoverCard && hoveredConversation && typeof document !== "undefined"
           ? createPortal(
-              <section
-                className="conversation-tab-hover-card"
+              <ConversationTabHoverCard
+                conversation={hoveredConversation}
+                tasks={hoveredTasks}
+                unread={Boolean(panelUnreadById?.[hoveredConversation.id])}
+                streaming={Boolean(panelStreamingById?.[hoveredConversation.id])}
+                now={tabHoverNow}
                 style={{ left: tabHoverCard.left, top: tabHoverCard.top }}
-                aria-label={`${hoveredConversation.title || "新对话"}详情`}
-              >
-                <div className="conversation-tab-hover-title">
-                  {hoveredConversation.title || "新对话"}
-                </div>
-                <div className="conversation-tab-hover-meta">
-                  <span>最后活跃 {formatTabLastActive(hoveredConversation.updated_at)}</span>
-                  {panelUnreadById?.[hoveredConversation.id] ? (
-                    <span className="conversation-tab-hover-unread">有未读消息</span>
-                  ) : null}
-                  {panelStreamingById?.[hoveredConversation.id] ? (
-                    <span>正在生成回复</span>
-                  ) : null}
-                </div>
-                {hoveredTasks.length > 0 ? (
-                  <div className="conversation-tab-hover-tasks">
-                    <div className="conversation-tab-hover-tasks-heading">
-                      后台任务 · {hoveredTasks.length} 个运行中
-                    </div>
-                    {hoveredTasks.map((task) => (
-                      <div className="conversation-tab-hover-task" key={task.id}>
-                        <div className="conversation-tab-hover-task-name" title={task.description || task.id}>
-                          {task.description || `后台任务 ${task.id.slice(0, 8)}`}
-                        </div>
-                        <div className="conversation-tab-hover-task-meta">
-                          <span>{task.status === "running" ? "运行中" : task.status || "运行中"}</span>
-                          <span>{formatTabTaskElapsed(task.startedAt, tabHoverNow)}</span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                ) : null}
-              </section>,
+              />,
               document.body,
             )
           : null}

@@ -2862,6 +2862,17 @@ body.workspace-tab-cmd-badge-on .cowriter-doc-tabs-scroll--overflowing {
   font-weight: 600;
   line-height: 1.35;
 }
+.conversation-tab-hover-preview {
+  display: -webkit-box;
+  margin-top: 4px;
+  overflow: hidden;
+  color: var(--color-text-muted, #737373);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
 .conversation-tab-hover-meta,
 .conversation-tab-hover-task-meta {
   display: flex;

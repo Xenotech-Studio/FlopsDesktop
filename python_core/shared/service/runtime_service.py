@@ -1667,8 +1667,8 @@ class RuntimeService:
             access_token=session.access_token,
             device_id=session.device_id,
         )
-        # 加密 conv title 本地解：列表里每条 encrypted conv 都带
-        # (title_ciphertext, k_conv_blob)，用 K_user 派 K_conv 后本地解出 title 写回。
+        # 加密 conv title / preview 本地解：列表里每条 encrypted conv 都带
+        # (*_ciphertext, k_conv_blob)，用 K_user 派 K_conv 后本地解出明文写回。
         # 单条解失败保留原 sentinel，不抛错；K_user 缺失整段跳过。
         try:
             if isinstance(conversations, list) and session.k_user_base64:
@@ -1685,8 +1685,7 @@ class RuntimeService:
                 for c in conversations:
                     if not isinstance(c, dict) or not c.get("encrypted"):
                         continue
-                    ct = c.get("title_ciphertext")
-                    if not ct:
+                    if not (c.get("title_ciphertext") or c.get("preview_ciphertext")):
                         continue
                     try:
                         kconv = get_cached_kconv(c.get("id", ""))
@@ -1700,8 +1699,15 @@ class RuntimeService:
                             if is_parent_meta_child_conv(c):
                                 c["locked_reason"] = "need_parent"
                             continue
-                        pt = _aes_gcm_decrypt(_b64.b64decode(ct), kconv)
-                        c["title"] = _json.loads(pt.decode("utf-8"))
+                        for field in ("title", "preview"):
+                            ct = c.get(f"{field}_ciphertext")
+                            if not ct:
+                                continue
+                            try:
+                                pt = _aes_gcm_decrypt(_b64.b64decode(ct), kconv)
+                                c[field] = _json.loads(pt.decode("utf-8"))
+                            except Exception:
+                                pass  # 单字段失败保留原哨兵/空值，不影响另一字段
                         c["locked_reason"] = None  # 父对话刚被打开、本轮重解走这条
                     except Exception:
                         pass
@@ -7596,4 +7602,3 @@ class RuntimeService:
             get_terminal_manager().shutdown()
         except Exception:
             pass
-
