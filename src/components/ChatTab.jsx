@@ -16,6 +16,7 @@ import ProjectWorkspaceBody from "./ProjectWorkspace.jsx";
 import ProjectChatDock from "./ProjectChatDock.jsx";
 import DocsWorkspace from "./DocsWorkspace.jsx";
 import ConversationTabHoverCard from "./ConversationTabHoverCard.jsx";
+import { loadConversationHoverTasks } from "../utils/conversationHoverTasks.js";
 import { isConversationNavModifier, parseNavDigit } from "../utils/navModifiers.js";
 
 /** FlopsWeb 网页访问域，用于 tab 右键菜单「在浏览器打开」外链（对话页路由 /c/:conversationId）。 */
@@ -657,6 +658,15 @@ export default function ChatTab({
       }),
     );
   }, [hoveredConversation, panelRunningTasksById]);
+  const [hoveredTaskDetails, setHoveredTaskDetails] = useState(null);
+  useEffect(() => {
+    if (!hoveredConversation || !hoveredTasks.length) return undefined;
+    let cancelled = false;
+    loadConversationHoverTasks(coreApi, hoveredConversation.id, hoveredTasks).then((tasks) => {
+      if (!cancelled) setHoveredTaskDetails({ source: hoveredTasks, tasks });
+    });
+    return () => { cancelled = true; };
+  }, [coreApi, hoveredConversation, hoveredTasks]);
 
   /** 当前激活的对话对象（驱动 header ⋯ 菜单 + 诊断弹框 + 续聊）。 */
   const activeConversation =
@@ -1006,7 +1016,7 @@ export default function ChatTab({
           ? createPortal(
               <ConversationTabHoverCard
                 conversation={hoveredConversation}
-                tasks={hoveredTasks}
+                tasks={hoveredTaskDetails?.source === hoveredTasks ? hoveredTaskDetails.tasks : hoveredTasks}
                 unread={Boolean(panelUnreadById?.[hoveredConversation.id])}
                 streaming={Boolean(panelStreamingById?.[hoveredConversation.id])}
                 now={tabHoverNow}
