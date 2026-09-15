@@ -97,6 +97,9 @@ import {
   readCowriterFlowbasePaneWidthFromStorage,
   persistCowriterFlowbasePaneWidthPx,
   defaultCowriterFlowbasePaneWidthPx,
+  readCowriterXwidePaneWidthFromStorage,
+  persistCowriterXwidePaneWidthPx,
+  defaultCowriterXwidePaneWidthPx,
   readCowriterChatContentMaxWidthFromStorage,
   persistCowriterChatContentMaxWidthPx,
   clampCowriterChatContentMaxWidthPx,
@@ -176,26 +179,29 @@ const FLOWDOC_WEB_ORIGIN = "https://doc.xenotech.studio";
  * 支持 `<origin>/<docId12>`、`<origin>/r_<root12>`、`<origin>/r_<root12>/<itemId12>`。
  */
 /**
- * 左栏用**宽版**还是窄版宽度桶。
- *
- * 宽版（flowbase 桶：cowriterFlowbasePaneWidth + flowbase 的宽 cap）：项目、浏览器、
- * Base(flowbase) 文档、论文双语阅读、代码的 git tab。其余走窄版（cowriterPaneWidth）。
+ * 左栏宽度桶，三档：
+ *   · "xwide"    extra wide（cowriterXwidePaneWidth，独立记忆、默认比宽版再宽一档）：**只有浏览器**。
+ *   · "flowbase" 宽版（cowriterFlowbasePaneWidth + 不限宽 cap）：项目、Base(flowbase) 文档、
+ *                论文双语阅读、代码的 git tab / 磁盘透镜。
+ *   · ""         窄版（cowriterPaneWidth + 文字排版 cap）：其余。
  *
  * **必须只有这一个判据**。它曾经在两处各写一遍——渲染侧 leftPaneWidthKind 按它选桶**读**，
- * 拖拽侧 fb 按它选桶**写**。加 cobrowser 时只更新了渲染那处，于是在浏览器分栏里拖拽一路在改
+ * 拖拽侧按它选桶**写**。加 cobrowser 时只更新了渲染那处，于是在浏览器分栏里拖拽一路在改
  * 窄版的 cowriterPaneWidth，而画面读的是宽版的 cowriterFlowbasePaneWidth：改的和显示的是两个
  * 不同的值，表现为分隔条怎么拖都不动。抽成一处就是为了让这种漏项在结构上不可能发生。
+ * 三档化沿用同一原则：读 / 写 / 默认 / 持久化四处都按本函数的返回值分派（见 paneWidthBucketOf）。
  *
  * 纯函数、模块级：拖拽起手的回调声明在组件靠前位置，引用不到渲染尾部才算出的常量。
  */
-function isFlowbaseWidthKind({ chatLayoutMode, cowriterDocKind, cowriterDocWide, cocoderActiveGitTab, cocoderActiveLensTab }) {
-  if (chatLayoutMode === "coplanner" || chatLayoutMode === "cobrowser") return true;
+function leftPaneWidthBucket({ chatLayoutMode, cowriterDocKind, cowriterDocWide, cocoderActiveGitTab, cocoderActiveLensTab }) {
+  if (chatLayoutMode === "cobrowser") return "xwide";
+  if (chatLayoutMode === "coplanner") return "flowbase";
   if (chatLayoutMode === "cowriter") {
-    return cowriterDocKind === "flowbase" || (!!cowriterDocWide && cowriterDocKind === "paper");
+    return cowriterDocKind === "flowbase" || (!!cowriterDocWide && cowriterDocKind === "paper") ? "flowbase" : "";
   }
   // cocoder：git 窗口 / 磁盘透镜(treemap) 需横向空间走宽版；普通文件走窄版（与 Web 对齐）。
-  if (chatLayoutMode === "cocoder") return !!cocoderActiveGitTab || !!cocoderActiveLensTab;
-  return false;
+  if (chatLayoutMode === "cocoder") return cocoderActiveGitTab || cocoderActiveLensTab ? "flowbase" : "";
+  return "";
 }
 
 // AGENT_TERM_NAME / nextAgentTermNames / mergeAgentTerminals 已下沉 cocoder-ui-core/lib/cocoderTerminal.js
@@ -2058,7 +2064,7 @@ function ChatConversationPanel({
     [cocoderActiveFileKey],
   );
   /** 当前激活的磁盘透镜 tab { deviceId, path } | null：同 cocoderActiveGitTab 套路，驱动 CocoderPane 的
-   *  磁盘透镜(treemap)视图 + pane 宽度桶判定（走同一个 isFlowbaseWidthKind）。 */
+   *  磁盘透镜(treemap)视图 + pane 宽度桶判定（走同一个 leftPaneWidthBucket）。 */
   const cocoderActiveLensTab = useMemo(
     () => (cocoderActiveFileKey && isLensTabKey(cocoderActiveFileKey) ? parseLensTabKey(cocoderActiveFileKey) : null),
     [cocoderActiveFileKey],
@@ -2285,12 +2291,22 @@ function ChatConversationPanel({
     return clampCowriterPaneWidthPx(defaultCowriterFlowbasePaneWidthPx(preset), undefined, preset, "flowbase");
   });
   const cowriterFlowbasePaneWidthRef = useRef(cowriterFlowbasePaneWidth);
+  /** extra wide（浏览器独占）分栏宽度：与 flowbase 宽版分开记忆，默认再宽一档，可独立拖拽 */
+  const [cowriterXwidePaneWidth, setCowriterXwidePaneWidth] = useState(() => {
+    const preset = readCowriterChromeTextPreset();
+    const stored = readCowriterXwidePaneWidthFromStorage();
+    if (stored != null) {
+      return clampCowriterPaneWidthPx(stored, undefined, preset, "xwide");
+    }
+    return clampCowriterPaneWidthPx(defaultCowriterXwidePaneWidthPx(preset), undefined, preset, "xwide");
+  });
+  const cowriterXwidePaneWidthRef = useRef(cowriterXwidePaneWidth);
   const [cowriterPaneResizing, setCowriterPaneResizing] = useState(false);
   const cowriterPaneResizingRef = useRef(false);
   const cowriterPaneResizeStartX = useRef(0);
   const cowriterPaneResizeStartWidth = useRef(0);
-  /** 本次拖拽的目标是否为 flowbase 宽度（拖拽开始时定格，避免拖拽中 docKind 变化影响） */
-  const cowriterResizeTargetIsFlowbaseRef = useRef(false);
+  /** 本次拖拽写哪个桶（"xwide" | "flowbase" | ""；拖拽开始时定格，避免拖拽中 docKind 变化影响） */
+  const cowriterResizeTargetBucketRef = useRef("");
   const cowriterPaneWidthRef = useRef(cowriterPaneWidth);
   /** `.chat-body` 行宽（文档壳 + 聊天列），用于文档有效宽度与拖拽钳制 */
   const chatBodyRef = useRef(null);
@@ -2401,6 +2417,9 @@ function ChatConversationPanel({
   useEffect(() => {
     cowriterFlowbasePaneWidthRef.current = cowriterFlowbasePaneWidth;
   }, [cowriterFlowbasePaneWidth]);
+  useEffect(() => {
+    cowriterXwidePaneWidthRef.current = cowriterXwidePaneWidth;
+  }, [cowriterXwidePaneWidth]);
 
   useEffect(() => {
     chatBodyRowWidthRef.current = chatBodyRowWidthPx;
@@ -2617,20 +2636,24 @@ function ChatConversationPanel({
     const handleMouseMove = (e) => {
       const deltaX = e.clientX - cowriterPaneResizeStartX.current;
       const row = chatBodyRowWidthRef.current;
-      const fb = cowriterResizeTargetIsFlowbaseRef.current;
+      const bucket = cowriterResizeTargetBucketRef.current;
       const next = clampCowriterPaneWidthPx(
         cowriterPaneResizeStartWidth.current + deltaX,
         row > 0 ? row : undefined,
         cowriterChromeTextPreset,
-        fb ? "flowbase" : "",
+        bucket,
       );
-      if (fb) setCowriterFlowbasePaneWidth(next);
+      if (bucket === "xwide") setCowriterXwidePaneWidth(next);
+      else if (bucket === "flowbase") setCowriterFlowbasePaneWidth(next);
       else setCowriterPaneWidth(next);
     };
 
     const handleMouseUp = () => {
       cowriterPanePinnedRef.current = true;
-      if (cowriterResizeTargetIsFlowbaseRef.current) {
+      const bucket = cowriterResizeTargetBucketRef.current;
+      if (bucket === "xwide") {
+        persistCowriterXwidePaneWidthPx(cowriterXwidePaneWidthRef.current);
+      } else if (bucket === "flowbase") {
         persistCowriterFlowbasePaneWidthPx(cowriterFlowbasePaneWidthRef.current);
       } else {
         persistCowriterDocPaneWidthPx(cowriterPaneWidthRef.current);
@@ -2699,13 +2722,16 @@ function ChatConversationPanel({
     (e) => {
       e.preventDefault();
       e.stopPropagation();
-      // 选桶判据与渲染侧共用同一个纯函数，不再各写一遍（见 isFlowbaseWidthKind）。
-      const fb = isFlowbaseWidthKind({ chatLayoutMode, cowriterDocKind, cowriterDocWide, cocoderActiveGitTab, cocoderActiveLensTab });
-      cowriterResizeTargetIsFlowbaseRef.current = fb;
+      // 选桶判据与渲染侧共用同一个纯函数，不再各写一遍（见 leftPaneWidthBucket）。
+      const bucket = leftPaneWidthBucket({ chatLayoutMode, cowriterDocKind, cowriterDocWide, cocoderActiveGitTab, cocoderActiveLensTab });
+      cowriterResizeTargetBucketRef.current = bucket;
       cowriterPaneResizeStartX.current = e.clientX;
-      cowriterPaneResizeStartWidth.current = fb
-        ? cowriterFlowbasePaneWidthRef.current
-        : cowriterPaneWidthRef.current;
+      cowriterPaneResizeStartWidth.current =
+        bucket === "xwide"
+          ? cowriterXwidePaneWidthRef.current
+          : bucket === "flowbase"
+            ? cowriterFlowbasePaneWidthRef.current
+            : cowriterPaneWidthRef.current;
       setCowriterPaneResizing(true);
     },
     [chatLayoutMode, cowriterDocKind, cowriterDocWide, cocoderActiveGitTab, cocoderActiveLensTab],
@@ -7152,24 +7178,22 @@ function ChatConversationPanel({
   // 双语阅读放宽：仅在真实 cowriter 的 paper 文档区生效（切到非 paper 时即便标记残留也不放宽）
   const cowriterPaneWideActive = cowriterVisible && cowriterDocWide && cowriterDocKind === "paper";
 
-  // 左区宽度方案（只有宽/窄两档、共享存储）：项目=宽版(同 flowbase cap + cowriterFlowbasePaneWidth)，
-  // 代码=窄版(同普通文档 cap + cowriterPaneWidth)，文档=沿用当前文档类型 cowriterDocKind。
+  // 左区宽度方案（三档、各自独立存储）：浏览器=extra wide(cowriterXwidePaneWidth，不限宽 cap，默认最宽)；
+  // 项目=宽版(同 flowbase cap + cowriterFlowbasePaneWidth)；代码=窄版(同普通文档 cap + cowriterPaneWidth)；
+  // 文档=沿用当前文档类型 cowriterDocKind。
   // 取代散落的 cowriterDocKind==="flowbase" 判定：flowbase/coplanner 共享宽版，document/cocoder 共享窄版。
   // 论文双语阅读(paper wide)并入宽版：与 flowbase/coplanner 共用同一套独立持久化宽度 + 可拖拽 + 宽度上限，
-  // 从而与它们完全一致（不再走已删除的双语专属 cap / 强制铺满路径）。
+  // 从而与它们完全一致（不再走已删除的双语专属 cap / 强制铺满路径）。xwide 不参与折算：浏览器恒 xwide。
   // cocoder：文件 tab=窄版；git tab（activeFileKey 是 git: key → cocoderActiveGitTab 真）并入宽版，
   // 与 cowriter Base(flowbase) 文档同口径——git graph 需要更宽的横向空间。
-  const leftPaneWidthKind = isFlowbaseWidthKind({
-    chatLayoutMode,
-    cowriterDocKind,
-    cowriterDocWide,
-    cocoderActiveGitTab,
-    cocoderActiveLensTab,
-  })
-    ? "flowbase"
-    : cocoderVisible
-      ? ""
-      : cowriterDocKind;
+  const leftPaneWidthKind =
+    leftPaneWidthBucket({
+      chatLayoutMode,
+      cowriterDocKind,
+      cowriterDocWide,
+      cocoderActiveGitTab,
+      cocoderActiveLensTab,
+    }) || (cocoderVisible ? "" : cowriterDocKind);
 
   // 侧栏 aria 标签（wide-tree 下头部渲染的是切换器而非标题文本，标题仅存活于 aria）
   const leftPaneSidebarAriaLabel = coplannerVisible
@@ -7209,18 +7233,20 @@ function ChatConversationPanel({
     // 抽屉无关全宽：文档分栏的显示宽度与「存储宽度的钳制口径」一致，开合抽屉时不视觉跳动。
     // 双语阅读(paper wide)已在 leftPaneWidthKind 折算为 "flowbase"，故与 flowbase/coplanner 共用
     // 同一条「独立持久化宽度 + min(userW, 行宽兜底) 可拖拽」路径，宽度上限亦随之对齐。
-    const isFlowbase = leftPaneWidthKind === "flowbase";
-    return effectiveCowriterPaneWidthPx(
-      isFlowbase ? cowriterFlowbasePaneWidth : cowriterPaneWidth,
-      cowriterFullRowWidthPx,
-      cowriterChromeTextPreset,
-      leftPaneWidthKind,
-    );
+    // 浏览器走 "xwide"：同样的路径，但读自己那份 cowriterXwidePaneWidth。
+    const userW =
+      leftPaneWidthKind === "xwide"
+        ? cowriterXwidePaneWidth
+        : leftPaneWidthKind === "flowbase"
+          ? cowriterFlowbasePaneWidth
+          : cowriterPaneWidth;
+    return effectiveCowriterPaneWidthPx(userW, cowriterFullRowWidthPx, cowriterChromeTextPreset, leftPaneWidthKind);
   }, [
     leftPaneLayoutActive,
     leftPaneWidthKind,
     cowriterPaneWidth,
     cowriterFlowbasePaneWidth,
+    cowriterXwidePaneWidth,
     cowriterFullRowWidthPx,
     cowriterChromeTextPreset,
   ]);
@@ -8207,7 +8233,10 @@ function ChatConversationPanel({
           }`}
           data-cowriter-chrome-text-preset={cowriterChromeTextPreset}
           data-left-pane-mode="cobrowser"
+          // 宽度桶是 xwide（见 leftPaneWidthBucket）；doc-kind 仍标 flowbase 只为吃到 cowriter-desktop.css
+          // 里 [data-cowriter-doc-kind="flowbase"] 的 max-width:none，宽度本身由内联 style 决定。
           data-cowriter-doc-kind="flowbase"
+          data-cowriter-width-bucket="xwide"
           style={{ width: `${cowriterPaneEffectiveWidthPx}px` }}
         >
           <CobrowserPane

@@ -62,6 +62,35 @@ export function persistCowriterFlowbasePaneWidthPx(w) {
   }
 }
 
+/**
+ * extra wide 桶（内建浏览器 cobrowser 独占）的分栏宽度独立持久化：与 flowbase 宽版分开记忆，
+ * 在浏览器里拖宽不会把项目 / Base 文档也一起拖宽，反之亦然。默认比宽版再宽一档（见
+ * defaultCowriterXwidePaneWidthPx）。Desktop 独有：Web 没有 cobrowser，无需对齐。
+ */
+export const COWRITER_XWIDE_PANE_WIDTH_STORAGE_KEY = "flopsCowriterXwidePaneWidthPx";
+
+export function readCowriterXwidePaneWidthFromStorage() {
+  try {
+    const raw = lsGet(LS_KEYS.cowriterXwidePaneWidth, null);
+    if (raw == null || raw === "") return null;
+    const n = parseInt(String(raw).trim(), 10);
+    if (!Number.isFinite(n) || n < 280 || n > 4000) return null;
+    return n;
+  } catch {
+    return null;
+  }
+}
+
+export function persistCowriterXwidePaneWidthPx(w) {
+  try {
+    const x = Math.round(Number(w));
+    if (!Number.isFinite(x)) return;
+    lsSet(LS_KEYS.cowriterXwidePaneWidth, x);
+  } catch {
+    /* ignore */
+  }
+}
+
 /** 与 FlopsWeb `cowriterPaneMetrics.js` 同 key */
 export const COWRITER_CHAT_CONTENT_MAX_WIDTH_STORAGE_KEY = "flopsCowriterChatContentMaxWidthPx";
 export const COWRITER_CHAT_CONTENT_MAX_DEFAULT_PX = 450;
@@ -193,14 +222,19 @@ export function defaultCowriterPaneWidthPx(chromeTextPreset = "default") {
 /** 宽版面（flowbase 多维表格、论文双语阅读等宽内容类型）的 pane 宽度上限（与 FlopsWeb 一致） */
 export const FLOWBASE_PANE_MAX_WIDTH_CAP_PX = 1400;
 
+/** 宽版（flowbase）与 extra wide（xwide）在 JS 侧都不设固定上限：天花板只由行宽兜底
+ *  （maxCowriterPaneWidthForRow：行宽 − 文档壳边距 − 聊天列最小宽 360）决定。
+ *  两档的区别在默认宽度与各自独立的记忆，不在 cap。 */
+export const PANE_WIDTH_UNCAPPED_PX = 99999;
+
 /**
  * @param {string} [chromeTextPreset]
- * @param {string} [docKind] 'document' | 'paper' | 'flowbase' | '' — 宽内容类型用更大的上限
+ * @param {string} [docKind] 'document' | 'paper' | 'flowbase' | 'xwide' | '' — 宽内容类型用更大的上限
  */
 export function maxCowriterPaneWidthPx(chromeTextPreset = "default", docKind = "") {
   const p = normalizeCowriterChromeTextPreset(chromeTextPreset);
-  // flowbase 类型不限宽度，填满可用空间（论文双语阅读并入宽版路径时也折算为 flowbase）
-  if (docKind === "flowbase") return 99999;
+  // flowbase / xwide 不限宽度，填满可用空间（论文双语阅读并入宽版路径时也折算为 flowbase）
+  if (docKind === "flowbase" || docKind === "xwide") return PANE_WIDTH_UNCAPPED_PX;
   const cap = COWRITER_PANE_MAX_WIDTH_CAP_PX[p] ?? COWRITER_PANE_MAX_WIDTH_CAP_PX.default;
   if (typeof window === "undefined") return cap;
   return Math.min(cap, Math.floor(window.innerWidth * 0.72));
@@ -242,6 +276,11 @@ export function effectiveCowriterPaneWidthPx(userW, rowInnerWidthPx, chromeTextP
  */
 export const FLOWBASE_PANE_DEFAULT_WIDTH_RATIO = 0.55;
 
+/** 宽版默认宽度给右侧（聊天列 + 边距）留的余量；extra wide 留得更少 → 分栏默认更宽。 */
+export const FLOWBASE_PANE_DEFAULT_RESERVE_PX = 500;
+/** 420 = 聊天列约 392px（> 最小 360）+ 文档壳边距 28：浏览器默认尽量宽，但聊天列不贴着下限。 */
+export const XWIDE_PANE_DEFAULT_RESERVE_PX = 420;
+
 /**
  * flowbase 文档区默认宽度：按窗口宽度的固定比例给一个收敛默认（受本类型上限兜底），可再拖宽/拖窄。
  * @param {string} [chromeTextPreset]
@@ -250,7 +289,19 @@ export function defaultCowriterFlowbasePaneWidthPx(chromeTextPreset = "default")
   const p = normalizeCowriterChromeTextPreset(chromeTextPreset);
   const cap = maxCowriterPaneWidthPx(p, "flowbase");
   if (typeof window === "undefined") return cap;
-  return Math.min(cap, window.innerWidth - 500);
+  return Math.min(cap, window.innerWidth - FLOWBASE_PANE_DEFAULT_RESERVE_PX);
+}
+
+/**
+ * extra wide（cobrowser）默认宽度：与宽版同一套公式，只是给聊天列留的余量更小（420 vs 500），
+ * 首次进入浏览器就比项目 / Base 文档宽一档；之后仍由行宽兜底钳制、可拖拽。
+ * @param {string} [chromeTextPreset]
+ */
+export function defaultCowriterXwidePaneWidthPx(chromeTextPreset = "default") {
+  const p = normalizeCowriterChromeTextPreset(chromeTextPreset);
+  const cap = maxCowriterPaneWidthPx(p, "xwide");
+  if (typeof window === "undefined") return cap;
+  return Math.min(cap, window.innerWidth - XWIDE_PANE_DEFAULT_RESERVE_PX);
 }
 
 /**

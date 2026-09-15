@@ -118,6 +118,8 @@ export const LS_KEYS = {
   // layout.*（布局/尺寸，清空偏好会重置）
   cowriterDocPaneWidth: "layout.cowriter.docPaneWidth",
   cowriterFlowbasePaneWidth: "layout.cowriter.flowbasePaneWidth",
+  /** extra wide 桶（内建浏览器独占）的分栏宽，与 flowbase 宽版分开记忆 */
+  cowriterXwidePaneWidth: "layout.cowriter.xwidePaneWidth",
   cowriterChatContentMaxWidth: "layout.cowriter.chatContentMaxWidth",
   cowriterExternalTreeWidth: "layout.cowriter.externalTreeWidth",
   cocoderTermPanelHeight: "layout.cocoder.termPanelHeight",
