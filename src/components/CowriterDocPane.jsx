@@ -1650,6 +1650,8 @@ export default function CowriterDocPane({
   onSelectLayoutMode = null,
   /** string[]：只显示「当前有打开项」的 mode，透传给 LeftPaneLeadControls */
   activeLayoutModes = undefined,
+  /** 顶栏模式切换器形态 "menu" | "capsule"，由宿主按宽度桶 / 目录列状态决定（见 LeftPaneLeadControls） */
+  leadSwitcher = 'menu',
   /** Paper 双语阅读模式切换时上抛（用于宿主放宽文档区宽度）；签名 (wide: boolean) => void */
   onDocWideChange = null,
   /** 本对话是否是当前打开的那个（宿主 isActive）：只有它预取全部文档 tab，见下方 activatedDocIds */
@@ -2530,6 +2532,7 @@ export default function CowriterDocPane({
           onToggleTree={() => setTreeSidebarOpen((v) => !v)}
           treeOpen={treeSidebarOpen}
           treeAriaControls="cowriter-flowdoc-tree-panel"
+          switcher={leadSwitcher}
         />
       ) : null}
       {showSingleDocTitle && ids.length === 1 ? (

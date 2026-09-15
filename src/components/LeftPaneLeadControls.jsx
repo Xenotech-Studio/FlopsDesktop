@@ -1,6 +1,7 @@
 import React from "react";
 import { ListTree } from "lucide-react";
 import LeftPaneModeMenu from "./LeftPaneModeMenu.jsx";
+import SidebarModeSwitcher from "./SidebarModeSwitcher.jsx";
 
 /**
  * 左区顶栏「双图标组合」：一个灰底胶囊里并排两个图标。
@@ -11,6 +12,14 @@ import LeftPaneModeMenu from "./LeftPaneModeMenu.jsx";
  * catalogMode:
  *   'tree' — 右图标开合文档树（需 onToggleTree / treeOpen / treeAriaControls）
  *   'menu' — 右图标也是模式下拉（plan/code 占位无树时）
+ *
+ * switcher（左半边的形态）：
+ *   'menu'    — 单图标 + 下拉（默认，窄版）
+ *   'capsule' — 分段胶囊、四个候选全是 icon（SidebarModeSwitcher labels="none"）。宿主在
+ *               「超宽桶任何时候」与「宽版但目录列没铺开」时用它：这两种情形横向空间足够，
+ *               不必把候选藏进下拉；而 wide-tree 铺开时顶栏这一格根本不渲染，胶囊在目录列
+ *               header 上。胶囊本身已含全部候选，catalogMode='menu' 那个"再开一个下拉"的
+ *               右图标就没意义了，一并省掉；'tree' 的目录开合按钮照旧保留。
  */
 export default function LeftPaneLeadControls({
   mode,
@@ -21,12 +30,22 @@ export default function LeftPaneLeadControls({
   treeAriaControls = undefined,
   /** string[]：只显示「当前有打开项」的 mode；空数组时整个 lead controls 不渲染 */
   activeModes,
+  switcher = "menu",
 }) {
   if (Array.isArray(activeModes) && activeModes.length === 0) return null;
+  const capsule = switcher === "capsule";
   return (
-    <div className="cowriter-doc-catalog-in-track cowriter-doc-catalog-in-track--combo">
-      <LeftPaneModeMenu mode={mode} onSelectMode={onSelectMode} activeModes={activeModes} />
-      <span className="cowriter-doc-lead-divider" aria-hidden />
+    <div
+      className={`cowriter-doc-catalog-in-track cowriter-doc-catalog-in-track--combo${
+        capsule ? " cowriter-doc-catalog-in-track--capsule" : ""
+      }`}
+    >
+      {capsule ? (
+        <SidebarModeSwitcher mode={mode} onSelectMode={onSelectMode} activeModes={activeModes} labels="none" />
+      ) : (
+        <LeftPaneModeMenu mode={mode} onSelectMode={onSelectMode} activeModes={activeModes} />
+      )}
+      {capsule && catalogMode !== "tree" ? null : <span className="cowriter-doc-lead-divider" aria-hidden />}
       {catalogMode === "tree" ? (
         <button
           type="button"
@@ -39,7 +58,7 @@ export default function LeftPaneLeadControls({
         >
           <ListTree size={14} strokeWidth={2} aria-hidden />
         </button>
-      ) : (
+      ) : capsule ? null : (
         <LeftPaneModeMenu
           mode={mode}
           onSelectMode={onSelectMode}

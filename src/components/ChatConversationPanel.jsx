@@ -57,6 +57,12 @@ import CocoderFileTree from "../cocoder-ui-core/components/CocoderFileTree.jsx";
 import CocoderAddRootModal from "../cocoder-ui-core/components/CocoderAddRootModal.jsx";
 // core CocoderPane 不再自 import 左区模式胶囊（宿主 chrome，含全部 sidebar 模式），由宿主注入。
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
+
+/** CocoderPane（cocoder-ui-core 共享子模块）只接一个 LeadControls 组件、不透传形态开关，
+ *  胶囊形态就绑成另一个组件递进去。模块级常量：身份稳定，不会每次渲染都换组件重挂。 */
+function LeftPaneLeadControlsCapsule(props) {
+  return <LeftPaneLeadControls {...props} switcher="capsule" />;
+}
 import MessageDetailsModal from "./MessageDetailsModal.jsx";
 import SubagentViewModal from "./SubagentViewModal.jsx";
 import {
@@ -7337,6 +7343,20 @@ function ChatConversationPanel({
     return rowW >= totalNeeded;
   }, [cobrowserVisible, leftPaneVisible, bootDocSkeletonVisible, cowriterPaneEffectiveWidthPx, cowriterFullRowWidthPx, cowriterExternalTreeWidth, cowriterChatMainLayoutOuterPx]);
 
+  /**
+   * 左区顶栏那一格模式切换器的形态（LeftPaneLeadControls switcher）：
+   *   · 超宽桶（xwide = 浏览器）任何时候 → 分段胶囊（全 icon）
+   *   · 宽版桶（flowbase）且目录列没铺开（cowriterWideTreeActive 假）→ 分段胶囊（全 icon）
+   *   · 其余（窄版）→ 单图标 + 下拉
+   * 目录列铺开时顶栏这一格本就不渲染（hideModeSwitcher / hideInlineTreeUI），胶囊在目录列 header
+   * 上（带文字那版）。浏览器永不铺目录列（见 cowriterWideTreeActive 的 cobrowser 例外），
+   * 所以它恒走胶囊。
+   */
+  const leftPaneLeadSwitcher =
+    leftPaneWidthKind === "xwide" || (leftPaneWidthKind === "flowbase" && !cowriterWideTreeActive)
+      ? "capsule"
+      : "menu";
+
   const cowriterGroupPaddingLeft = useMemo(() => {
     if (!leftPaneLayoutActive) return 0;
     const CHAT_MAIN_MAX_W = cowriterChatMainLayoutOuterPx;
@@ -8069,6 +8089,7 @@ function ChatConversationPanel({
             layoutMode={chatLayoutMode}
             onSelectLayoutMode={switchLeftPaneMode}
             activeLayoutModes={activeLeftPaneModes}
+            leadSwitcher={leftPaneLeadSwitcher}
             focusAnchorRequest={cowriterFocusAnchor}
             onFocusAnchorHandled={onCowriterFocusAnchorHandled}
             pendingSubdocTab={cowriterPendingSubdocTab}
@@ -8120,6 +8141,7 @@ function ChatConversationPanel({
             onCloseProject={(pid) => closeCoplannerProject(pid)}
             hideModeSwitcher={cowriterWideTreeActive}
             activeLayoutModes={activeLeftPaneModes}
+            leadSwitcher={leftPaneLeadSwitcher}
             focusTaskRequest={coplannerFocusTask}
             onFocusResult={handleCoplannerFocusResult}
             onInsertTaskRef={insertFlowtaskTaskRef}
@@ -8158,7 +8180,7 @@ function ChatConversationPanel({
             onClosePane={closeCocoderMode}
             hideModeSwitcher={cowriterWideTreeActive}
             activeLayoutModes={activeLeftPaneModes}
-            LeadControls={LeftPaneLeadControls}
+            LeadControls={leftPaneLeadSwitcher === "capsule" ? LeftPaneLeadControlsCapsule : LeftPaneLeadControls}
             session={session}
             sessionId={panelId}
             roots={cocoderRoots}
@@ -8247,6 +8269,7 @@ function ChatConversationPanel({
             onClosePane={closeCobrowserMode}
             hideModeSwitcher={false}
             activeLayoutModes={activeLeftPaneModes}
+            leadSwitcher={leftPaneLeadSwitcher}
             paneActive={isActive}
             onInsertRef={insertReadyRef}
             reflowSignal={cowriterPaneEffectiveWidthPx}

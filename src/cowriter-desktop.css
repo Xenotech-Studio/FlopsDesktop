@@ -3226,6 +3226,30 @@ html[data-theme="dark"] .sidebar-mode-switcher__seg--active {
   max-width: 84px;
 }
 
+/* 全 icon 档位（SidebarModeSwitcher labels="none"）：四格都只剩图标、**激活项也不带文字**。
+   给左区顶栏标签轨道里那一格用（LeftPaneLeadControls switcher="capsule"：超宽桶任何时候、
+   宽版但目录列没铺开时）。每格锁成与同一胶囊里目录开合按钮（.cowriter-doc-catalog-inline-btn）
+   同尺寸的正方：边长 = 标签胶囊高（cobrowser 顶栏 30.5px / 其余 28px），border-box 含 1px 边框。 */
+.sidebar-mode-switcher--icons-all .sidebar-mode-switcher__seg {
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  width: var(--cowriter-doc-tab-capsule-height, 30px);
+  height: var(--cowriter-doc-tab-capsule-height, 30px);
+  min-width: var(--cowriter-doc-tab-capsule-height, 30px);
+  max-width: none;
+  padding: 0;
+}
+
+/* 顶栏组合胶囊里的分段切换器：灰底由外层 .cowriter-doc-catalog-in-track(--combo) 提供
+   （含横向溢出时的渐变遮挡底），自己不再铺一层不透明灰，否则会把渐变的起始段盖死。 */
+.cowriter-doc-catalog-in-track--capsule .sidebar-mode-switcher,
+html[data-theme="dark"] .cowriter-doc-catalog-in-track--capsule .sidebar-mode-switcher {
+  background: transparent;
+  /* 与 inline-btn 同层：溢出态的 ::before 渐变在 z-index:0，按钮们要压在它上面 */
+  position: relative;
+  z-index: 1;
+}
+
 /* ====================== Coplanner / Cocoder 占位面板 ====================== */
 
 .left-pane-placeholder__body {

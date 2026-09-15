@@ -197,6 +197,8 @@ export default function CobrowserPane({
   onClosePane,
   hideModeSwitcher = false,
   activeLayoutModes = undefined,
+  /** 顶栏模式切换器形态 "menu" | "capsule"，由宿主按宽度桶 / 目录列状态决定（见 LeftPaneLeadControls） */
+  leadSwitcher = "menu",
   paneActive = true,
   /** 把拼好的 flops_ref 插进 composer（宿主的 insertReadyRef）。缺省时不渲染引用入口。 */
   onInsertRef = null,
@@ -2205,6 +2207,7 @@ export default function CobrowserPane({
                   onSelectMode={onSelectLayoutMode}
                   activeModes={activeLayoutModes}
                   catalogMode="menu"
+                  switcher={leadSwitcher}
                 />
               ) : null}
               {/* **tab 就是 tab**：这个对话的全部标签页排成一行，都是同一种东西、彼此平级。

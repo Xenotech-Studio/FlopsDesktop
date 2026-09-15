@@ -96,6 +96,8 @@ export default function CoplannerPane({
   isActive = true,
   /** string[]：只显示「当前有打开项」的 mode，透传给 LeftPaneLeadControls */
   activeLayoutModes = undefined,
+  /** 顶栏模式切换器形态 "menu" | "capsule"，由宿主按宽度桶 / 目录列状态决定（见 LeftPaneLeadControls） */
+  leadSwitcher = "menu",
   /** Coplanner 聚焦请求 {requestId,taskId,projectId}：点任务工具卡标题时下发，透传给 ProjectGraphPanel。 */
   focusTaskRequest = null,
   /** 聚焦结果回调 onFocusResult(taskId, success)：透传给 ProjectGraphPanel→FlowChart，供来源卡飘 toast。 */
@@ -232,6 +234,7 @@ export default function CoplannerPane({
                   onToggleTree={() => setTreeOpen((v) => !v)}
                   treeOpen={treeOpen}
                   treeAriaControls={COPLANNER_TREE_PANEL_ID}
+                  switcher={leadSwitcher}
                 />
               ) : null}
               {ids.length >= 1
