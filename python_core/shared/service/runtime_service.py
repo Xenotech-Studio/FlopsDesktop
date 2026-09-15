@@ -5464,18 +5464,39 @@ class RuntimeService:
         blocks_state = codex_cli.codex_agent_blocks_init()
         meta_at = [start_time]
         meta_interval = 0.25
+        model_at = [0.0]
+        model_value: List[Optional[str]] = [None]
+        meta_lock = threading.Lock()
 
-        def _codex_send_blocks_snapshot(force: bool = False) -> None:
+        def _codex_send_blocks_snapshot(force: bool = False, model_only: bool = False) -> None:
             if not meta_sender:
                 return
-            now = time.time()
-            if not force and (now - meta_at[0]) < meta_interval:
-                return
-            meta_at[0] = now
-            try:
-                meta_sender({"agent_blocks": list(blocks_state["blocks"])})
-            except Exception:
-                pass
+            with meta_lock:
+                now = time.time()
+                model_changed = False
+                sid = stream_shared.get("session_id")
+                # exec JSON 不带 model。thread.started 后立即读 rollout；空窗期继续轮询，
+                # 不依赖正文事件（首 token 前也能显示），续接时也追踪新 turn_context 的模型。
+                if sid and (force or now - model_at[0] >= (1.0 if model_value[0] else meta_interval)):
+                    model_at[0] = now
+                    try:
+                        used_model = codex_cli.codex_read_session_model(sid)
+                        if isinstance(used_model, str) and used_model.strip():
+                            used_model = used_model.strip()
+                            model_changed = used_model != model_value[0]
+                            model_value[0] = used_model
+                    except Exception:
+                        pass
+                if not force and not model_changed and (model_only or now - meta_at[0] < meta_interval):
+                    return
+                meta_at[0] = now
+                snapshot: Dict[str, Any] = {"agent_blocks": list(blocks_state["blocks"])}
+                if model_value[0]:
+                    snapshot["model"] = model_value[0]
+                try:
+                    meta_sender(snapshot)
+                except Exception:
+                    pass
 
         def _codex_flush() -> None:
             if not batch:
@@ -5503,6 +5524,7 @@ class RuntimeService:
                         if isinstance(sid, str) and sid:
                             stream_shared["session_id"] = sid
                             self._mark_agent_session_running("codex", sid)
+                            _codex_send_blocks_snapshot(force=True)
                     if codex_cli.codex_feed_agent_blocks(obj, blocks_state):
                         _codex_send_blocks_snapshot()
                     to_send = codex_cli.codex_stream_line_to_chunk(obj, stream_shared)
@@ -5565,6 +5587,7 @@ class RuntimeService:
 
                 if proc.poll() is not None:
                     break
+                _codex_send_blocks_snapshot(model_only=True)
                 time.sleep(0.2)
 
             if reader_thread is not None and reader_thread.is_alive():
@@ -5614,6 +5637,17 @@ class RuntimeService:
             result["agent_blocks"] = agent_blocks
         if session_id:
             result["session_id"] = session_id
+        # exec JSON 流不带模型：从会话 rollout 取实际使用的模型（start/continue 共用此路径）。
+        try:
+            _used_model = None
+            if session_id:
+                _used_model = codex_cli.codex_read_session_model(session_id)
+            elif resume_session_id:
+                _used_model = codex_cli.codex_read_session_model(resume_session_id)
+            if isinstance(_used_model, str) and _used_model.strip():
+                result["model"] = _used_model.strip()
+        except Exception:
+            pass
         return result
 
     def list_codex_agent_sessions(self, payload: Dict[str, Any]) -> Dict[str, Any]:

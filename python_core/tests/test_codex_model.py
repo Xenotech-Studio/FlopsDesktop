@@ -79,3 +79,52 @@ def test_executor_subagent_view_passes_codex_model():
     )
     assert result == expected
     assert remote.executor_subagent_view.call_args.kwargs["agent_type"] == "codex"
+
+
+@pytest.mark.parametrize("resume", [None, "sid"])
+def test_running_model_meta_retries_before_any_reply(tmp_path, resume):
+    from python_core.shared.service import runtime_service
+
+    service = RuntimeService(None, None)
+    snapshots = []
+    proc = SimpleNamespace(returncode=None)
+    polls = [0]
+
+    def poll():
+        polls[0] += 1
+        if polls[0] >= 6:
+            proc.returncode = 0
+        return proc.returncode
+
+    proc.poll = poll
+    raw = json.dumps({"type": "thread.started", "thread_id": "sid"}) + "\n"
+
+    def shell(*args, **kwargs):
+        reader = SimpleNamespace(
+            start=lambda: kwargs["stream_sender"](raw),
+            is_alive=lambda: False,
+        )
+        return proc, reader, {"stdout": raw, "stderr": ""}
+
+    reads = [0]
+
+    def model(sid):
+        assert sid == "sid"
+        reads[0] += 1
+        return None if reads[0] == 1 else "gpt-6-astra"
+
+    payload = {"cwd": str(tmp_path), "prompt": "test"}
+    if resume:
+        payload["resume_session_id"] = resume
+    with patch.object(codex_cli, "resolve_codex_cli", return_value=("codex", ["exec"])), \
+         patch.object(codex_cli, "codex_read_session_model", side_effect=model), \
+         patch.object(runtime_service, "run_via_user_shell", side_effect=shell):
+        service.run_codex_agent(
+            payload, stream_sender=lambda chunk: None,
+            meta_sender=lambda value: snapshots.append((value, proc.returncode is None)),
+        )
+    assert snapshots[0] == ({"agent_blocks": []}, True)
+    assert any(
+        running and value.get("model") == "gpt-6-astra" and value["agent_blocks"] == []
+        for value, running in snapshots
+    )
