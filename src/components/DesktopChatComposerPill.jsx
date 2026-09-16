@@ -227,6 +227,7 @@ export default function DesktopChatComposerPill({
   const dictationActive = dictationState !== "idle";
 
   const handleComposerSend = useCallback(() => {
+    if (composerRef.current?.hasPendingRefs?.()) return;
     if (dictationLocked) {
       // 锁定（连续免手）：发送不结束听写。先让提交读走当前灰字，再重置当前 ASR 段——
       // 提交会清空 composer，flush 丢弃当前段并清锚点，后续语音开新段续写到新对话/新草稿。
@@ -254,6 +255,7 @@ export default function DesktopChatComposerPill({
     dictationLocked,
     stopLocalDictation,
     flushDictationForSend,
+    composerRef,
   ]);
 
   const isStopMode = Boolean(loading && showStopButton && isEmpty);
@@ -842,7 +844,7 @@ export default function DesktopChatComposerPill({
         <button
           type="button"
           onClick={isStopMode ? onStop : handleComposerSend}
-          disabled={isStopMode ? false : loading ? isEmpty : !canSend}
+          disabled={isStopMode ? false : composerSnapshot.pendingRefCount > 0 || (loading ? isEmpty : !canSend)}
           className={`send-button${isStopMode ? " is-stop" : ""}`}
           aria-label={isStopMode ? "Stop" : "Send"}
         >

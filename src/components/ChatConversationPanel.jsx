@@ -1,3 +1,4 @@
+import { useComposerReferences } from '../flops-chat-ui/useComposerReferences.js';
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { fetchRuntimeCoreOrV1 } from "../lib/runtimeCoreOrV1Fetch.js";
@@ -1121,36 +1122,9 @@ function ChatConversationPanel({
   const prevWelcomeFocusTickRef = useRef(welcomeFocusTick);
   const lastHandledWelcomeSkipTokenRef = useRef(0);
   const skipWelcomeEntranceForTabRemountRef = useRef(false);
-  const insertRefIntoComposer = useCallback((ref) => {
-    if (!ref || typeof ref !== "object") return;
-    const key = String(ref.key || "").trim();
-    const kind = String(ref.kind || "").trim();
-    const title = String(ref.title || "").trim();
-    if (!key || !kind || !title) return;
-    const explicitMention = typeof ref.mention_text === "string" ? ref.mention_text.trim() : "";
-    const mention = explicitMention || `@${truncateMentionTitle(title)}`;
-    const cm = typeof ref.content_md === "string" ? ref.content_md : "";
-    const fullRecord = {
-      key,
-      kind,
-      title,
-      content_md: cm,
-      char_count: typeof ref.char_count === "number" ? ref.char_count : cm.length,
-      captured_at: typeof ref.captured_at === "number" ? ref.captured_at : Math.floor(Date.now() / 1000),
-      source: ref.source && typeof ref.source === "object" ? ref.source : {},
-      mention_text: mention,
-    };
-    refDataByKeyRef.current.set(key, fullRecord);
-    composerRef.current?.insertRefPill({
-      key,
-      mention_text: mention,
-      title: mention.replace(/^@/, ""),
-      content_md: cm,
-      // kind + source 供 composer 解出 Cocoder 跳转字段（local_file* 引用的 pill 可点击跳转）
-      kind,
-      source: fullRecord.source,
-    });
-  }, []);
+  const { beginRef: beginComposerRef, insertRef: insertRefIntoComposer } = useComposerReferences({
+    composerRef, recordsRef: refDataByKeyRef, scope: panelId, formatTitle: truncateMentionTitle,
+  });
   /** Cocoder 代码区 Cmd+L：选中片段 → local_file_lines 引用（excerpt，直接嵌内容）插入 composer。 */
   const insertCocoderSelectionRef = useCallback(
     ({ text, lineStart, lineEnd, path, name, deviceId } = {}) => {
@@ -1347,53 +1321,33 @@ function ChatConversationPanel({
    *  mode='subtree' → flowtask_subtree 引用（excerpt 模式；插入时先拉「该任务 + 全部后代」文本子树内嵌 content_md，
    *                   让 agent 发送时即拿到完整前置依赖链，无需逐个 fetch）。 */
   const insertFlowtaskTaskRef = useCallback(
-    async ({ taskId, projectId, title, mode = "task" } = {}) => {
-      const tid = String(taskId || "").trim();
-      const pid = String(projectId || "").trim();
+    async ({ taskId, projectId, title, mode = 'task' } = {}) => {
+      const tid = String(taskId || '').trim();
+      const pid = String(projectId || '').trim();
       if (!tid || !pid) return;
-      const name = String(title || "").trim() || "任务";
-      if (mode === "subtree") {
-        let treeText = "";
-        let count = 0;
-        try {
-          const base = getServerBaseUrl();
-          const res = await fetch(
-            `${base}/api/flowtask/task_subtree?project_id=${encodeURIComponent(pid)}&task_id=${encodeURIComponent(tid)}`,
-            { headers: getAuthHeaders() },
-          );
-          if (res.ok) {
-            const data = await res.json();
-            treeText = typeof data?.tree === "string" ? data.tree : "";
-            count = typeof data?.task_count === "number" ? data.task_count : 0;
-          } else {
-            console.warn("[coplanner] task_subtree fetch failed", res.status);
-          }
-        } catch (e) {
-          console.warn("[coplanner] task_subtree fetch error", e);
-        }
-        insertRefIntoComposer({
-          key: `flowtask_subtree:${pid}:${tid}`,
-          kind: "flowtask_subtree",
-          title: `${name} +子树`,
-          mention_text: `@${truncateMentionTitle(name)} +子树`,
-          content_md: treeText, // 非空 → excerpt 模式，直接内嵌子树文本
-          char_count: treeText.length,
-          source: { task_id: tid, project_id: pid, task_count: count },
-        });
-      } else {
-        insertRefIntoComposer({
-          key: `flowtask_task:${pid}:${tid}`,
-          kind: "flowtask_task",
-          title: name,
-          mention_text: `@${truncateMentionTitle(name)}`,
-          content_md: "", // 空 → pointer 模式，agent 按 hint 用工具自取实时任务状态
-          char_count: 0,
-          source: { task_id: tid, project_id: pid },
-        });
-      }
-      requestAnimationFrame(() => composerRef.current?.focus?.());
+      const name = String(title || '').trim() || '任务';
+      const subtree = mode === 'subtree';
+      const preview = {
+        key: `${subtree ? 'flowtask_subtree' : 'flowtask_task'}:${pid}:${tid}`,
+        kind: subtree ? 'flowtask_subtree' : 'flowtask_task',
+        title: subtree ? `${name} +子树` : name,
+        mention_text: `@${truncateMentionTitle(name)}${subtree ? ' +子树' : ''}`,
+        content_md: '', source: { task_id: tid, project_id: pid },
+      };
+      const begin = beginComposerRef;
+      const ticket = begin(preview);
+      if (!ticket) return;
+      if (!subtree) { ticket.resolve(preview); return; }
+      try {
+        const res = await fetch(`${getServerBaseUrl()}/api/flowtask/task_subtree?project_id=${encodeURIComponent(pid)}&task_id=${encodeURIComponent(tid)}`, { headers: getAuthHeaders() });
+        if (!res.ok) throw new Error('无法读取任务子树');
+        const data = await res.json();
+        if (typeof data?.tree !== 'string' || !data.tree.trim()) throw new Error('任务子树为空');
+        ticket.resolve({ ...preview, content_md: data.tree, char_count: data.tree.length,
+          source: { ...preview.source, task_count: data.task_count || 0 } });
+      } catch (error) { ticket.reject(error); }
     },
-    [insertRefIntoComposer, getAuthHeaders, getServerBaseUrl],
+    [beginComposerRef, getAuthHeaders, getServerBaseUrl],
   );
 
   const {
@@ -5229,11 +5183,11 @@ function ChatConversationPanel({
   );
 
   const canSend = useMemo(() => {
-    if (!session || loading) return false;
+    if (!session || loading || composerSnapshot.pendingRefCount > 0) return false;
     const hasReady = pendingAttachments.some((a) => a.status === "ready" && a.cosUrl);
     if (pendingAttachments.some((a) => a.status === "uploading" || a.status === "error")) return false;
     return Boolean(!composerSnapshot.isEmpty || hasReady);
-  }, [session, loading, pendingAttachments, composerSnapshot.isEmpty]);
+  }, [session, loading, pendingAttachments, composerSnapshot.isEmpty, composerSnapshot.pendingRefCount]);
 
   const setToolCardMode = useCallback(
     (k, m) => {
@@ -6163,6 +6117,7 @@ function ChatConversationPanel({
     const editorText = hasOverride
       ? (hasOverrideContentArray ? extractQueueText(overrideContent) : override.overrideText || "")
       : composerRef.current?.getText() || "";
+    if (!hasOverride && composerRef.current?.hasPendingRefs?.()) return;
     const editorRefKeys = hasOverride ? [] : composerRef.current?.getRefKeys() || [];
     const textPart = editorText.trim();
     const filesSnapshot = hasOverride ? [] : [...pendingAttachments];
@@ -6798,6 +6753,7 @@ function ChatConversationPanel({
       opts && typeof opts.overrideText === "string" ? opts.overrideText.trim() : "";
     const isOverride = Boolean(overrideText);
     const editorText = isOverride ? overrideText : (composerRef.current?.getText() || "").trim();
+    if (!isOverride && composerRef.current?.hasPendingRefs?.()) return;
     const editorRefKeys = isOverride ? [] : composerRef.current?.getRefKeys() || [];
     const refsSnapshot = editorRefKeys
       .map((k) => refDataByKeyRef.current.get(k))
@@ -6921,6 +6877,7 @@ function ChatConversationPanel({
     const id = String(panelId || "").trim();
     if (!id || !coreApi?.enqueueSendQueue || !coreApi?.injectSendQueueItem) return;
     const editorText = (composerRef.current?.getText() || "").trim();
+    if (composerRef.current?.hasPendingRefs?.()) return;
     const editorRefKeys = composerRef.current?.getRefKeys() || [];
     const refsSnapshot = editorRefKeys
       .map((k) => refDataByKeyRef.current.get(k))
@@ -8208,6 +8165,7 @@ function ChatConversationPanel({
             onInsertDirRef={insertCocoderDirRef}
             onInsertFileRef={insertCocoderFileRef}
             onInsertRef={insertReadyRef}
+            onBeginRef={beginComposerRef}
             safeMode={cocoderSafeMode}
             onToggleSafeMode={toggleCocoderSafeMode}
             revealTarget={cocoderRevealTarget}
