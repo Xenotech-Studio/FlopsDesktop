@@ -1006,6 +1006,11 @@ function ChatConversationPanel({
   }, [selectedModel, currentModelThinkingOptions]);
 
   const currentStreamAbortRef = useRef(null);
+  /** 当前在跑的流式 session（createAssistantChatStreamSession 的返回值）：与 currentStreamAbortRef 同生命周期。
+   *  两个用途：① 卸载/切换时调 cancelPendingSync() 丢弃尚未派发的合帧更新，防止串话；② handleStopCurrentRun
+   *  手动打断时改读它的 getLocalAssistantBlocks/getFinalText（session 内部同步维护，不受合帧延迟影响），
+   *  而不是可能还没赶上最后一帧的 currentAssistantBlocks/streamingText React state。 */
+  const currentStreamSessionRef = useRef(null);
   const manualStopRef = useRef(false);
 
   /* [eot timer] 终点：loading 由 true→false 即本轮流彻底收尾——streamStatus 已置空、流式 UI 拆除、
@@ -1026,6 +1031,8 @@ function ChatConversationPanel({
         } catch (_e) {}
         currentStreamAbortRef.current = null;
       }
+      currentStreamSessionRef.current?.cancelPendingSync?.();
+      currentStreamSessionRef.current = null;
     };
   }, []);
   const composerRef = useRef(null);
@@ -5621,6 +5628,7 @@ function ChatConversationPanel({
         },
         onCowriterLayout: (ev) => resumeStreamCbRef.current.applyLayout(ev),
       });
+      currentStreamSessionRef.current = session;
       try {
         // 恢复流(subscribe_only)是被动订阅一个可能早已结束/孤立的 run，没有「请求—响应」语义。
         // 不加人为超时：到点抛错只会给用户弹一个无法消除的红气泡(web 端从不显示此类)。
@@ -5663,6 +5671,10 @@ function ChatConversationPanel({
           console.error("恢复 chat_v2 流结束/失败（已静默兜底）:", e);
         }
       } finally {
+        session.cancelPendingSync?.();
+        if (currentStreamSessionRef.current === session) {
+          currentStreamSessionRef.current = null;
+        }
         v2ResumeInFlightRef.current = false;
         if (!cancelled) {
           if (streamFailed) {
@@ -5698,6 +5710,7 @@ function ChatConversationPanel({
       cancelled = true;
       ac.abort();
       v2ResumeInFlightRef.current = false;
+      currentStreamSessionRef.current?.cancelPendingSync?.();
     };
     // 仅 run/会话/传输 标识变化才重启订阅；onError/onConversationMetaUpdate/mergeUsage/hydrate/applyLayout
     // 经 resumeStreamCbRef 取最新值，故意不入依赖（见上方 ref 注释）——否则流中 hydrate 换引用会反复重订阅。
@@ -6191,12 +6204,13 @@ function ChatConversationPanel({
     forceSnapOnceRef.current = true;
     setMessages((prev) => [...prev, { role: "user", content: userMessage, metadata: optimisticMeta }]);
 
+    let session = null;
     try {
       const abortController = new AbortController();
       currentStreamAbortRef.current = abortController;
       /* B1：panelId="" 时让 server 自己生成 cid；首发可附带 bound_agent_id（与原 index.js 顶层 handleSendMessage 行为一致） */
       const sendingFromWelcome = !String(panelId || "").trim();
-      const session = createAssistantChatStreamSession({
+      session = createAssistantChatStreamSession({
         panelId,
         coreApi,
         onConversationMetaUpdate,
@@ -6239,6 +6253,7 @@ function ChatConversationPanel({
         },
         onCowriterLayout: (ev) => applyCowriterLayoutFromServerPayload(ev),
       });
+      currentStreamSessionRef.current = session;
       const wrapOnEvent = (eventPayload) => {
         if (sendingFromWelcome && eventPayload && typeof eventPayload === "object") {
           const cidFromEvent = String(eventPayload.conversation_id || "").trim();
@@ -6320,6 +6335,8 @@ function ChatConversationPanel({
         setStreamStatus("");
       }
     } finally {
+      session?.cancelPendingSync?.();
+      if (currentStreamSessionRef.current === session) currentStreamSessionRef.current = null;
       currentStreamAbortRef.current = null;
       manualStopRef.current = false;
       setSubmittingSafetyReviewId("");
@@ -6401,10 +6418,11 @@ function ChatConversationPanel({
     setCurrentAssistantBlocks([]);
     setStreamStatus("thinking");
 
+    let session = null;
     try {
       const abortController = new AbortController();
       currentStreamAbortRef.current = abortController;
-      const session = createAssistantChatStreamSession({
+      session = createAssistantChatStreamSession({
         panelId,
         coreApi,
         onConversationMetaUpdate,
@@ -6447,6 +6465,7 @@ function ChatConversationPanel({
         },
         onCowriterLayout: (ev) => applyCowriterLayoutFromServerPayload(ev),
       });
+      currentStreamSessionRef.current = session;
       await withTimeout(
         // Phase 4: regenerate 也通过 SubscribeLoop with initialPayload 走 reconnect-aware 路径
         streamChatV2SubscribeLoop(
@@ -6524,6 +6543,8 @@ function ChatConversationPanel({
         setStreamStatus("");
       }
     } finally {
+      session?.cancelPendingSync?.();
+      if (currentStreamSessionRef.current === session) currentStreamSessionRef.current = null;
       currentStreamAbortRef.current = null;
       manualStopRef.current = false;
       setSubmittingSafetyReviewId("");
@@ -6545,10 +6566,11 @@ function ChatConversationPanel({
     setStreamStatus("thinking");
     forceSnapOnceRef.current = true;
 
+    let session = null;
     try {
       const abortController = new AbortController();
       currentStreamAbortRef.current = abortController;
-      const session = createAssistantChatStreamSession({
+      session = createAssistantChatStreamSession({
         panelId,
         coreApi,
         onConversationMetaUpdate,
@@ -6591,6 +6613,7 @@ function ChatConversationPanel({
         },
         onCowriterLayout: (ev) => applyCowriterLayoutFromServerPayload(ev),
       });
+      currentStreamSessionRef.current = session;
       await withTimeout(
         streamChatV2SubscribeLoop(
           coreApi.runtimeBaseUrl,
@@ -6652,6 +6675,8 @@ function ChatConversationPanel({
         setStreamStatus("");
       }
     } finally {
+      session?.cancelPendingSync?.();
+      if (currentStreamSessionRef.current === session) currentStreamSessionRef.current = null;
       currentStreamAbortRef.current = null;
       manualStopRef.current = false;
       setStreamingContinuesLastAssistant(false);
@@ -6670,8 +6695,11 @@ function ChatConversationPanel({
     globalVoiceAudio.stopPlayback();
     try {
       manualStopRef.current = true;
-      const snapshotBlocks = currentAssistantBlocks;
-      const snapshotText = streamingText;
+      // 流式帧合帧节流后，React state（currentAssistantBlocks/streamingText）可能还没赶上最新一帧
+      // （最多滞后一帧 ~16ms）。手动打断要保住"最后一个字"，改读当前 session 闭包里同步维护的
+      // localAssistantBlocks/finalText（不受合帧延迟影响）；没有活跃 session（理论上不该发生）时退回 state。
+      const snapshotBlocks = currentStreamSessionRef.current?.getLocalAssistantBlocks?.() ?? currentAssistantBlocks;
+      const snapshotText = currentStreamSessionRef.current?.getFinalText?.() ?? streamingText;
 
       if ((snapshotBlocks && snapshotBlocks.length > 0) || (snapshotText && snapshotText.trim())) {
         const stopNote = "[用户手动打断回复]";

@@ -83,6 +83,41 @@ export function createAssistantChatStreamSession({
   let finalText = "";
   let streamDone = false;
   let suspendedAwaitingUser = false;
+  /** 流式帧合帧节流：每 token 都 setState 会把 setCurrentAssistantBlocks/setStreamingText 顶穿整棵
+   *  8000+ 行的 ChatConversationPanel（选区被打字机式高频重渲染反复冲掉、composer 卡顿）。改成按帧
+   *  合帧——localAssistantBlocks/finalText 仍同步维护（其它逻辑、getFinalText/getLocalAssistantBlocks
+   *  都读它们，不受影响），只有「往 React 派发」这一步节流到 rAF。disposed 后不再派发，防止 done/取消/
+   *  卸载后一帧迟到的 flush 把已清空的流式态重新点亮（串话）。 */
+  let flushHandle = null;
+  let hasPendingSync = false;
+  let disposed = false;
+  const scheduleRaf =
+    typeof requestAnimationFrame === "function"
+      ? requestAnimationFrame
+      : (cb) => setTimeout(cb, 32);
+  const cancelRaf = typeof cancelAnimationFrame === "function" ? cancelAnimationFrame : clearTimeout;
+  const flushPending = () => {
+    flushHandle = null;
+    if (disposed || !hasPendingSync) return;
+    hasPendingSync = false;
+    setCurrentAssistantBlocks([...localAssistantBlocks]);
+    setStreamingText(finalText);
+  };
+  const scheduleSync = () => {
+    hasPendingSync = true;
+    if (flushHandle != null || disposed) return;
+    flushHandle = scheduleRaf(flushPending);
+  };
+  /** 收尾/取消/卸载时调用：丢弃尚未派发的合帧更新，且此后 syncBlocks 不再调度新的一帧
+   *  （调用方紧接着会自己把 React state 清空/换成最终态，迟到的 flush 绝不能再覆盖回去）。 */
+  const cancelPendingSync = () => {
+    if (flushHandle != null) {
+      cancelRaf(flushHandle);
+      flushHandle = null;
+    }
+    hasPendingSync = false;
+    disposed = true;
+  };
   /** [eot timer] 尾 token 间隔：每个实质 token（content / reasoning delta）覆写「当前 token 时刻」，
    *  并把上一轮的值滚进「上一个 token 时刻」。流结束(done)后 last-prev = 最后两个 token 间的尾部停顿。 */
   let lastContentTokenMs = null;
@@ -104,12 +139,11 @@ export function createAssistantChatStreamSession({
   let stepStartBlocksIdx = 0;
 
   const syncBlocks = () => {
-    setCurrentAssistantBlocks([...localAssistantBlocks]);
     finalText = localAssistantBlocks
       .filter((b) => b.type === "text")
       .map((b) => b.content)
       .join("");
-    setStreamingText(finalText);
+    scheduleSync();
     const merged = mergeDocumentBlocks(localAssistantBlocks);
     const docBlock = merged.find((b) => b.type === "document_block" && b.in_progress && b.doc_id);
     if (docBlock && docBlock.content !== undefined && coreApi?.runtimeBaseUrl) {
@@ -429,28 +463,39 @@ export function createAssistantChatStreamSession({
       }
     }
     if (eventPayload.type === "tool_stream") {
+      // 与其它分支统一走 localAssistantBlocks + syncBlocks（合帧节流）：此前这里直接对 React state 做
+      // 函数式更新，绕开 localAssistantBlocks，导致合帧后 getLocalAssistantBlocks()（Stop/收尾落最后一条
+      // assistant 用）读不到本地 cursor-agent 的实时输出。改为同一套「找最后一个 running 同名工具块」的
+      // 就地定位 + 不可变替换，语义与原函数式更新完全一致。
       const chunk = typeof eventPayload.chunk === "string" ? eventPayload.chunk : "";
       if (chunk) {
-        setCurrentAssistantBlocks((prev) => {
-          const list = [...prev];
-          const toolName = eventPayload.tool_name || "local_cursor_agent";
-          for (let i = list.length - 1; i >= 0; i--) {
-            if (list[i].type === "tool" && list[i].tool_name === toolName && list[i].status === "running") {
-              const cur = list[i].streaming_content || "";
-              let next;
-              if (chunk.startsWith(cur)) {
-                next = chunk;
-              } else if (cur.endsWith(chunk) || chunk === cur) {
-                next = cur;
-              } else {
-                next = cur + chunk;
-              }
-              list[i] = { ...list[i], streaming_content: next };
-              break;
-            }
+        const toolName = eventPayload.tool_name || "local_cursor_agent";
+        let targetIdx = -1;
+        for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
+          if (
+            localAssistantBlocks[i].type === "tool" &&
+            localAssistantBlocks[i].tool_name === toolName &&
+            localAssistantBlocks[i].status === "running"
+          ) {
+            targetIdx = i;
+            break;
           }
-          return list;
-        });
+        }
+        if (targetIdx >= 0) {
+          const cur = localAssistantBlocks[targetIdx].streaming_content || "";
+          let next;
+          if (chunk.startsWith(cur)) {
+            next = chunk;
+          } else if (cur.endsWith(chunk) || chunk === cur) {
+            next = cur;
+          } else {
+            next = cur + chunk;
+          }
+          localAssistantBlocks = localAssistantBlocks.map((item, idx) =>
+            idx === targetIdx ? { ...item, streaming_content: next } : item,
+          );
+          syncBlocks();
+        }
       }
     }
     if (eventPayload.type === "safety_confirmation_required") {
@@ -687,5 +732,8 @@ export function createAssistantChatStreamSession({
     getRunId: () => runId,
     getFinalText: () => finalText,
     getLocalAssistantBlocks: () => localAssistantBlocks,
+    /** 收尾/取消/卸载时调用：丢弃尚未派发的合帧更新并使本 session 之后的 syncBlocks 不再派发，
+     *  防止迟到的 rAF 把调用方随后清空/替换的流式 UI 状态又重新点亮（串话）。 */
+    cancelPendingSync,
   };
 }
