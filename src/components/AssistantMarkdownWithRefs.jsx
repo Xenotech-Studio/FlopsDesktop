@@ -1,4 +1,4 @@
-import React, { useMemo } from "react";
+import React, { memo, useMemo } from "react";
 import { MarkdownContent } from "../flops-chat-ui";
 import CodeRefPill from "../flops-chat-ui/CodeRefPill.jsx";
 import CodeClipCard from "../flops-chat-ui/CodeClipCard.jsx";
@@ -87,7 +87,7 @@ function refPropsFromAttrs(attrs) {
   return { deviceId, path, lineStart, lineEnd, fallbackLabel };
 }
 
-export default function AssistantMarkdownWithRefs({ text, onContextMenu, ...rest }) {
+function AssistantMarkdownWithRefs({ text, onContextMenu, ...rest }) {
   const src = typeof text === "string" ? text : String(text ?? "");
   const segments = useMemo(() => splitFlopsRefBlocks(src), [src]);
   const hasRef = segments.some((s) => s.type === "ref");
@@ -144,3 +144,10 @@ export default function AssistantMarkdownWithRefs({ text, onContextMenu, ...rest
 
   return <div className="assistant-md-with-refs" onContextMenu={onContextMenu}>{nodes}</div>;
 }
+
+/**
+ * memo 边界：text 是从 block.content 抽出的字符串值——流式追加走 `content += chunk`（原地改块对象，
+ * 引用不变），但抽出来的字符串本身是新值，正在追加的那个文本块仍会正确触发重渲染；已完成、内容没再变
+ * 的历史文本块（含同一轮里更早的段落）该值原样不变，可以安全跳过重渲染，避免其中的选中文本被流式 tick 打断。
+ */
+export default memo(AssistantMarkdownWithRefs);

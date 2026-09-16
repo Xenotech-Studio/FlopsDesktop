@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { useRemoteMic } from "../lib/remoteMicStore.jsx";
 import { useLocalDictation } from "../lib/localDictationStore.jsx";
@@ -20,7 +20,7 @@ const MIC_SLIDE_DEADZONE = 6;
  * 发送键旁独立的麦克风按钮（无背景纯 icon，风格同左侧加号），点击启动/结束实时语音听写；
  * 发送键本身只负责发送/停止，不再化身麦克风。
  */
-export default function DesktopChatComposerPill({
+function DesktopChatComposerPill({
   composerRef,
   composerSnapshot,
   onComposerChange,
@@ -854,3 +854,12 @@ export default function DesktopChatComposerPill({
     </form>
   );
 }
+
+/**
+ * memo 边界：流式合帧后 ChatConversationPanel 每帧仍会整体重渲染，composer 若跟着重渲染会打断
+ * Slate 编辑器内部维护的光标/选区。onSubmit/onStop 由父组件传入恒定身份的派发器（见
+ * ChatConversationPanel 的 stableSendForComposer/stableStopForComposer），其余 props 在纯流式期间
+ * （用户没在打字/换模型/加附件）本就不变——两者叠加，此 memo 能在流式 token 到达时真正跳过整棵
+ * composer 子树的重渲染。
+ */
+export default memo(DesktopChatComposerPill);

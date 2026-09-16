@@ -7035,6 +7035,14 @@ function ChatConversationPanel({
 
   const handleSendMessageRef = useRef(handleSendMessage);
   handleSendMessageRef.current = handleSendMessage;
+  /** composer 的 onSubmit/onStop 传这两个恒定身份的派发器，而不是 handleSendMessage/handleStopCurrentRun
+   *  本身——后两者是普通函数声明，每次渲染都是新引用，会让 DesktopChatComposerPill 的 React.memo 判等
+   *  失效：流式合帧后的每一帧仍会被判定为"props 变了"而重渲染 composer，光标/选区随之被打断。派发器身份
+   *  永不变（useCallback 空依赖），内部始终转发到 ref 里最新的实现，不会读到过期闭包。 */
+  const stableSendForComposer = useCallback((...args) => handleSendMessageRef.current?.(...args), []);
+  const handleStopCurrentRunRef = useRef(handleStopCurrentRun);
+  handleStopCurrentRunRef.current = handleStopCurrentRun;
+  const stableStopForComposer = useCallback((...args) => handleStopCurrentRunRef.current?.(...args), []);
 
   // 手机远程麦克风的「发送」：本面板激活时把发送入口注册给全局 remote mic store，手机端点发送
   // 时经 SSE event=send 打到这里。与上面的 setActiveComposer 同一套「谁激活谁接管」的语义 ——
@@ -7822,7 +7830,7 @@ function ChatConversationPanel({
               composerRef={composerRef}
               composerSnapshot={composerSnapshot}
               onComposerChange={handleComposerChange}
-              onSubmit={handleSendMessage}
+              onSubmit={stableSendForComposer}
               onComposerKeyDown={handleComposerKeyDown}
               loading={loading}
               canSend={canSend}
@@ -8530,9 +8538,9 @@ function ChatConversationPanel({
                   composerRef={composerRef}
                   composerSnapshot={composerSnapshot}
                   onComposerChange={handleComposerChange}
-                  onSubmit={handleSendMessage}
+                  onSubmit={stableSendForComposer}
                   onComposerKeyDown={handleComposerKeyDown}
-                  onStop={handleStopCurrentRun}
+                  onStop={stableStopForComposer}
                   loading={loading}
                   canSend={canSend}
                   disabled={bootLoading}

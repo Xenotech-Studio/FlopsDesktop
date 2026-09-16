@@ -15,6 +15,15 @@ import VirtualMessageList from "./VirtualMessageList.jsx";
 import ChatSkeleton from "./ChatSkeleton.jsx";
 import AssistantMarkdownWithRefs from "./AssistantMarkdownWithRefs.jsx";
 
+/**
+ * 工具卡 memo 边界：流式合帧后每帧仍会重新调用 renderBlock 产出所有块的 JSX，但块对象本身是不可变更新
+ * （upsertToolBlock/upsertToolBlockByIndex 等一律 `.map()`/spread 出新对象，未变的块保持同一引用，见
+ * createAssistantChatStreamSession.js）。renderBlock 里喂给它的其余 props 全部直接来自其 useCallback
+ * 闭包（无内联对象/箭头函数），同一帧内引用恒定。故 block 按引用 memo 足够也安全：未变的工具卡（历史消息里的、
+ * 或本轮更早已完成的）原样跳过重渲染，选中的卡片文本/终端输出不会被流式 tick 打断。
+ */
+const MemoToolBlockRenderer = memo(ToolBlockRenderer);
+
 function arePropsEqual(prev, next) {
   return (
     prev.chatBottomRef === next.chatBottomRef &&
@@ -272,7 +281,7 @@ function ChatConversationMessagesInner({
           );
         }
         return (
-          <ToolBlockRenderer
+          <MemoToolBlockRenderer
             key={`${keyPrefix}-tool-${blockIdx}`}
             block={block}
             cardKey={`${keyPrefix}-tool-${blockIdx}`}
