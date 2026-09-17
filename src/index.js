@@ -38,10 +38,14 @@ import { createPinSync, pinOperationsBetween } from "./utils/conversationPins.js
 import { reconcilePinTabSelection } from "./utils/pinTabSelection.js";
 import { refreshPinTabMetadata } from "./utils/pinTabMetadata.js";
 import { lsGet, lsSet, lsGetJSON, lsSetJSON, LS_KEYS } from "./lib/localSettings.js";
+import * as composerPerfDebug from "./lib/composerPerfDebug.js";
 import { decryptConvListTitles } from "./lib/convTitleDecrypt.js";
 
 // 客户端最低支持版本网关：所有 fetch 自带 X-Client-Platform=desktop / Version，命中 426 弹强制升级遮罩
 installClientCompat();
+
+// composer 性能诊断：恢复上次持久化的采样开关（默认关闭），见 lib/composerPerfDebug.js
+composerPerfDebug.initComposerPerfDebugFromStorage();
 
 // Desktop GUI 不再依赖 JS SDK；所有原本走 SDK 的操作（改密 / 会话 / 资料 / 头像 / 拉别人信息）
 // 都迁到 IPC → python_core (window.flopsCore.*)。本地 token 只保存在 core 的 session store。
@@ -250,6 +254,14 @@ function App() {
    *  hover 卡片展示；快照只有 id 时存 true 作为降级。带具体 id 而非布尔：部分任务结束后按 id
    *  精确移除，不会残留 ⏳。 */
   const [panelRunningTasksById, setPanelRunningTasksById] = useState({});
+  /** composer 性能诊断上下文：后台任务总数（默认关闭时 setContextSnapshot 只是一次廉价合并） */
+  useEffect(() => {
+    const total = Object.values(panelRunningTasksById).reduce(
+      (sum, tasks) => sum + Object.keys(tasks || {}).length,
+      0,
+    );
+    composerPerfDebug.setContextSnapshot({ backgroundTaskCount: total });
+  }, [panelRunningTasksById]);
   /* WP3 档 B 对话访问授权 / 批量标题解密授权：已改真挂起 + 对话流内嵌卡（在发起方对话面板尾部渲染），
      inbox SSE 事件经 window 事件转给对应 panelId 的 ChatConversationPanel，不再在 App 顶层持状态/弹窗。 */
   /** eager-mint 去重：同一条子对话别因为重连收到重复事件而 mint 多次。 */

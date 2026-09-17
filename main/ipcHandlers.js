@@ -33,6 +33,14 @@ function registerIpcHandlers(opts) {
   const restartCoreServiceFromUi = runtime.restartCoreServiceFromUi.bind(runtime);
   const stopCoreServiceFromUi = runtime.stopCoreServiceFromUi.bind(runtime);
 
+  /** composer 性能诊断用：GPU 子进程本次运行里崩溃/异常退出过几次（main.js 顶部强制
+   *  ignore-gpu-blocklist 后，机器本身驱动有问题时更容易撞上——崩溃后 Chromium 会话内自动
+   *  永久回退软件渲染，这正是"只有这个 app 卡、其它软件不卡"的经典成因之一）。 */
+  let gpuProcessGoneCount = 0;
+  app.on("child-process-gone", (_event, details) => {
+    if (details?.type === "GPU") gpuProcessGoneCount += 1;
+  });
+
   ipcMain.handle("core:auth:login", async (_event, payload) =>
     requestRuntimeWithAutoStart("/core/auth/login", {
       method: "POST",
@@ -409,6 +417,35 @@ function registerIpcHandlers(opts) {
     } catch (_e) {
       return { ok: false };
     }
+  });
+  /** composer 性能诊断「复制诊断信息」用：GPU 硬件加速特性状态 + 窗口缩放/最大化/全屏，主进程独有信息。 */
+  ipcMain.handle("app:diag:machineSnapshot", async () => {
+    const win = getMainWindow();
+    let gpuFeatureStatus = null;
+    let gpuBasicInfo = null;
+    try {
+      gpuFeatureStatus = app.getGPUFeatureStatus ? app.getGPUFeatureStatus() : null;
+    } catch (_e) {
+      gpuFeatureStatus = null;
+    }
+    try {
+      gpuBasicInfo = app.getGPUInfo ? await app.getGPUInfo("basic") : null;
+    } catch (_e) {
+      gpuBasicInfo = null;
+    }
+    let windowInfo = null;
+    if (win && !win.isDestroyed()) {
+      try {
+        windowInfo = {
+          isMaximized: win.isMaximized(),
+          isFullScreen: win.isFullScreen(),
+          zoomFactor: win.webContents.getZoomFactor(),
+        };
+      } catch (_e) {
+        windowInfo = null;
+      }
+    }
+    return { gpuFeatureStatus, gpuBasicInfo, gpuProcessGoneCount, window: windowInfo };
   });
   ipcMain.handle("core:chat:listConversations", async () => requestRuntimeWithAutoStart("/core/chat/conversations"));
   ipcMain.handle("core:chat:getConversation", async (_event, payload) => {

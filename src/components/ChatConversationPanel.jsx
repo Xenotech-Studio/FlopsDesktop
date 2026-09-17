@@ -2,6 +2,7 @@ import { useComposerReferences } from '../flops-chat-ui/useComposerReferences.js
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { fetchRuntimeCoreOrV1 } from "../lib/runtimeCoreOrV1Fetch.js";
+import * as composerPerfDebug from "../lib/composerPerfDebug.js";
 import {
   mergeDocumentBlocks,
   UsageHoverTooltip,
@@ -1070,6 +1071,17 @@ function ChatConversationPanel({
     setActiveComposer(composerRef);
     return () => clearActiveComposer(composerRef);
   }, [isActive, setActiveComposer, clearActiveComposer]);
+
+  /** composer 性能诊断（默认关闭，见 lib/composerPerfDebug.js）：只有当前激活面板的规模/流式态有意义，
+   *  非激活面板（常驻但隐藏）不上报，避免多 tab 互相覆盖。 */
+  useEffect(() => {
+    if (!isActive) return;
+    composerPerfDebug.setStreamingActive(loading);
+  }, [isActive, loading]);
+  useEffect(() => {
+    if (!isActive) return;
+    composerPerfDebug.setContextSnapshot({ activeConversationMessageCount: messages.length });
+  }, [isActive, messages.length]);
 
   /**
    * composer 草稿持久化（经 coreApi IPC → 主进程 composer-drafts.json）：

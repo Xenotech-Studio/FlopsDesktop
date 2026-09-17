@@ -16,6 +16,7 @@ import {
   buildSlateDocumentFromUserMessageContent,
   refPillJumpFields,
 } from "../flops-chat-ui/composerHydrateFromUserMessage.js";
+import { setImeComposing as reportImeComposing } from "../lib/composerPerfDebug.js";
 
 /**
  * 聊天输入框：替代 <textarea> 的最小富文本编辑器，支持两种 inline-void pill：
@@ -361,7 +362,13 @@ function replaceEditorChildren(editor, paragraphNodes) {
   Transforms.select(editor, Editor.end(editor, []));
 }
 
-function measureIsMultiline(domEl) {
+/** 内容区高度超过约 1.5 倍行高则视为多行（含自动折行），用于药丸圆角策略；与 fitComposerTextarea 的
+ *  MULTILINE_INNER_TO_LINE_RATIO 同一比例，两处各自维护是因为服务的是两套不同 DOM（textarea vs contenteditable）。 */
+const MULTILINE_INNER_TO_LINE_RATIO = 1.48;
+
+/** 兜底同步测量：仅在 ResizeObserver 尚未给出首个结果时用一次（见 isMultilineRef）。会强制同步布局，
+ *  不能放在每键都会触发的 reportChange 热路径里当常态调用。 */
+function measureIsMultilineSync(domEl) {
   if (!domEl) return false;
   const cs = getComputedStyle(domEl);
   const lh = parseFloat(cs.lineHeight);
@@ -369,7 +376,7 @@ function measureIsMultiline(domEl) {
   const pt = parseFloat(cs.paddingTop) || 0;
   const pb = parseFloat(cs.paddingBottom) || 0;
   const inner = Math.max(0, domEl.scrollHeight - pt - pb);
-  return inner > linePx * 1.48;
+  return inner > linePx * MULTILINE_INNER_TO_LINE_RATIO;
 }
 
 const DefaultElement = (props) => {
@@ -494,6 +501,35 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
   const [initialValue] = useState(() => EMPTY_VALUE);
   const dictationAnchorRef = useRef(null);
 
+  /**
+   * isMultiline 由 ResizeObserver 缓存，reportChange（每键都调）只读这个 ref，不再每键做
+   * getComputedStyle+scrollHeight 的强制同步布局读取——那是原先在打字机时最可疑的每键 layout
+   * thrashing 来源，慢机器上尤其明显（forced reflow 代价随整页 DOM 规模放大）。ResizeObserver
+   * 回调本身发生在浏览器已完成布局之后，读同一批属性不再触发额外重排。
+   * null = RO 首次回调尚未落地（挂载后一帧内），此时 reportChange 退回一次同步测量兜底。
+   */
+  const isMultilineRef = useRef(null);
+  useEffect(() => {
+    const el = editableContainerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return undefined;
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      if (!entry) return;
+      const cs = getComputedStyle(el);
+      const lh = parseFloat(cs.lineHeight);
+      const linePx = Number.isFinite(lh) && lh > 0 ? lh : 22;
+      const box = entry.contentBoxSize
+        ? Array.isArray(entry.contentBoxSize)
+          ? entry.contentBoxSize[0]
+          : entry.contentBoxSize
+        : null;
+      const blockSize = box ? box.blockSize : entry.contentRect.height;
+      isMultilineRef.current = blockSize > linePx * MULTILINE_INNER_TO_LINE_RATIO;
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
   const changeRef = useRef(() => {});
   const [refNotice, setRefNotice] = useState('');
   const refLifecycle = useMemo(() => createComposerRefLifecycle(editor, {
@@ -515,7 +551,8 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
     const skillSlug = extractSkillSlug(editor);
     const refKeys = extractRefKeys(editor);
     const empty = isEditorEmpty(editor);
-    const isMultiline = measureIsMultiline(editableContainerRef.current);
+    const isMultiline =
+      isMultilineRef.current !== null ? isMultilineRef.current : measureIsMultilineSync(editableContainerRef.current);
     onChange({ text, skillSlug, refKeys, pendingRefCount: pendingRefCount(editor), isMultiline, isEmpty: empty });
   }, [editor, onChange, refLifecycle]);
   changeRef.current = reportChange;
@@ -680,9 +717,11 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
           renderLeaf={renderLeaf}
           onCompositionStart={() => {
             imeComposingRef.current = true;
+            reportImeComposing(true);
           }}
           onCompositionEnd={() => {
             imeComposingRef.current = false;
+            reportImeComposing(false);
           }}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}

@@ -363,6 +363,8 @@ contextBridge.exposeInMainWorld("flopsCore", {
   windowToggleMaximize: () => ipcRenderer.invoke("app:window:toggleMaximize"),
   windowClose: () => ipcRenderer.invoke("app:window:close"),
   windowGetMaximized: () => ipcRenderer.invoke("app:window:getMaximized"),
+  /** composer 性能诊断用：GPU 硬件加速特性状态 + 窗口缩放/最大化/全屏（见 lib/composerPerfDebug.js） */
+  getMachineDiagSnapshot: () => ipcRenderer.invoke("app:diag:machineSnapshot"),
   /** CoWriter：主窗口小于预设时放大（退出 CoWriter 不缩小） */
   ensureCowriterLayoutSize: () => ipcRenderer.invoke("app:window:ensureCowriterLayoutSize"),
   onWindowMaximizedState: (cb) => {

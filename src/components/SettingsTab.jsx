@@ -31,6 +31,7 @@ import {
 
 import UsageStatsPanel from "./UsageStatsPanel.jsx";
 import SettingsSkillsHub from "./SettingsSkillsHub.jsx";
+import ComposerPerfDiagSettings from "./ComposerPerfDiagSettings.jsx";
 import ExecuterTab from "./ExecuterTab.jsx";
 import EditProfileModal from "./userAuth/EditProfileModal.jsx";
 import { backdropDismiss } from "../utils/backdropDismiss.js";
@@ -1527,6 +1528,7 @@ export default function SettingsTab({
                   重置分栏宽度 / 视口 / 视图模式等
                 </span>
               </div>
+              <ComposerPerfDiagSettings />
               </section>
             </div>
           ) : null}

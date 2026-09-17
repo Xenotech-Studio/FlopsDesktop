@@ -115,6 +115,8 @@ export const LS_KEYS = {
   lastLaunchedVersion: "app.lastLaunchedVersion",
   ttsAutoplay: "app.ttsAutoplay",
   encryptionReloginDeferUntil: "app.encryptionReloginDeferUntil",
+  /** composer 输入延迟 / FPS 诊断采样开关（见 lib/composerPerfDebug.js），默认关闭 */
+  composerPerfDebugEnabled: "app.composerPerfDebugEnabled",
   // layout.*（布局/尺寸，清空偏好会重置）
   cowriterDocPaneWidth: "layout.cowriter.docPaneWidth",
   cowriterFlowbasePaneWidth: "layout.cowriter.flowbasePaneWidth",

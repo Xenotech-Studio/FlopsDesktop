@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { isEscClaimActive, hasVisibleAriaModal, useEscClaim } from "../lib/escClaimRegistry.js";
 import { useRemoteMicRegistry } from "../lib/remoteMicStore.jsx";
 import { LS_KEYS } from "../lib/localSettings.js";
+import * as composerPerfDebug from "../lib/composerPerfDebug.js";
 import { formatAgentDisplayLabel } from "../utils/agentDisplay.js";
 import ChatConversationPanel from "./ChatConversationPanel.jsx";
 import ConversationSidebar from "./ConversationSidebar.jsx";
@@ -802,6 +803,10 @@ export default function ChatTab({
      开关开且有 session → 连；上报 openTabIds 为兴趣集；只播聚焦对话（conversationId）。
      后端优先级裁决：Mobile 在场时根本不推给 Desktop，这里连着也静默。 */
   const openTabIdsKey = visibleConvList.map((c) => c.id).join(",");
+  /** composer 性能诊断上下文（默认关闭时是一次廉价合并，见 lib/composerPerfDebug.js） */
+  useEffect(() => {
+    composerPerfDebug.setContextSnapshot({ openTabCount: visibleConvList.length });
+  }, [visibleConvList.length]);
   useEffect(() => {
     if (ttsAutoplay && session?.access_token) {
       globalVoiceAudio.connect({
