@@ -9,6 +9,10 @@ set -u
 ZERO=0000000000000000000000000000000000000000
 CI=0; [ "${1:-}" = "--ci" ] && CI=1
 TOP="$(git rev-parse --show-toplevel)"
+# git push 会把 GIT_DIR 导出给钩子；带着它去 `git -C <子仓>` 就仍在**本仓**里查，嵌套子模块的 gitlink
+# 永远"不存在"（本仓自己是别人的子模块时，子仓 gitdir 在 .git/modules/<本仓>/modules/... 下，
+# 只能靠子仓目录里的 .git 文件定位）。TOP 已取到，之后一律按目录定位。
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 PUSH_STDIN=''
 cleanup_push_stdin() { [ -z "$PUSH_STDIN" ] || rm -f "$PUSH_STDIN"; }
 if [ "$CI" -eq 0 ]; then
