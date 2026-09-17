@@ -177,6 +177,15 @@ function readCornerConfig(anchorEl) {
   }
 }
 
+/** 本渲染进程已经**应答过**的 showDocument requestId。
+ *
+ *  必须是模块级、跨组件实例：CobrowserPane 在切模式时会整个卸载，而「打开」这个动作本身就会把左栏切到
+ *  Cocoder —— 组件里的 ref 随之归零。若应答没送达主进程（例如执行端 python_core 版本旧、中继白名单里
+ *  还没有 showdoc.answer），那条请求就一直挂在主进程；用户切回浏览器 → 组件重挂 → 轮询又看到同一个
+ *  pendingShowDocument → 已授权站点会**再执行一遍**，立刻又被切回 Cocoder（实测反复弹回就是这么来的）。
+ *  记住"我已经答过它"，重挂后同一个 requestId 一律不再处理；主进程那边靠 180s 超时自行放行。 */
+const showDocSettledIds = new Set();
+
 /** 某 origin 是否已获永久授权（本类 "showDocument" 或全部 "*"）。与 main/settings.js 的 webApiGranted 同口径。 */
 function webApiGranted(grants, origin, scope) {
   const o = String(origin || "");
@@ -2139,13 +2148,43 @@ export default function CobrowserPane({
   const showDocTargetRef = useRef(targetDeviceId);
   showDocTargetRef.current = targetDeviceId;
 
+  /** showdoc.* 两条命令的出口：与其它命令一样先走中继（本机远端一视同仁）；**本机**且中继没成时退回
+   *  Electron 直连 IPC（browser.command → 同一个 execCommand）。中继会没成的现实原因：本机执行端 python_core
+   *  的中继白名单还是旧版（没放行 showdoc.*），而这两条命令是查看端自己的编排，主进程本来就在本机，
+   *  没理由被执行端版本卡住 —— 尤其 showdoc.answer 丢了会让请求永远挂着（见 showDocSettledIds）。 */
+  const sendShowDocCmd = useCallback(
+    async (dev, command, cmdArgs) => {
+      let r = null;
+      try {
+        r = await relayTo(dev, command, cmdArgs);
+      } catch (_e) {
+        r = null;
+      }
+      if (r && r.ok !== false) return r;
+      if (dev && dev === localDeviceId && browser && typeof browser.command === "function") {
+        try {
+          console.warn("[cobrowser] showdoc 中继未成，改走本机直连:", command, r && r.error);
+        } catch (_e) {}
+        try {
+          const d = await browser.command(command, cmdArgs, conversationId);
+          if (d && d.ok && d.result) return d.result;
+          return d && d.result ? d.result : { ok: false, error: (d && d.error) || "ipc failed" };
+        } catch (e) {
+          return { ok: false, error: String((e && e.message) || e) };
+        }
+      }
+      return r;
+    },
+    [relayTo, localDeviceId, browser, conversationId],
+  );
+
   /** 在执行端 dev 上解析路径。主路 showdoc.resolve（那台机器上 realpath + stat + 与其 Cocoder 根做
    *  realpath 后的包含判定，防符号链接逃逸）；那台不是 FlopsDesktop（中继不通）时退回 Cocoder 文件 API
    *  探存在性 + 字符串前缀判根——与引用 pill 同口径，只是没有 realpath，结果标 degraded。 */
   const resolveShowDocPath = useCallback(
     async (dev, p) => {
       const roots = (showDocRootsRef.current || []).filter((r) => r && r.deviceId === dev).map((r) => r.path);
-      const r = await relayTo(dev, "showdoc.resolve", { path: p, roots });
+      const r = await sendShowDocCmd(dev, "showdoc.resolve", { path: p, roots });
       if (r && r.ok !== false && typeof r.exists === "boolean") return r;
       let exists = false;
       let kind = null;
@@ -2163,19 +2202,28 @@ export default function CobrowserPane({
       const root = roots.find((rp) => isPathWithinRoot(p, rp)) || null;
       return { ok: true, exists, kind, realPath: p, matchedRoot: root ? { path: root, realPath: root } : null, openPath: root ? p : "", degraded: true };
     },
-    [relayTo, session],
+    [sendShowDocCmd, session],
   );
 
-  /** 回执给页面（挂在标签页所在执行端上的那条请求）。 */
+  /** 回执给页面（挂在标签页所在执行端上的那条请求）。先记"已答"，再发：发送失败也不能让重挂后的组件再执行一遍。 */
   const settleShowDoc = useCallback(
     async (tab, req, result) => {
+      showDocSettledIds.add(req.requestId);
+      let r = null;
       try {
-        await relayTo(showDocTargetRef.current, "showdoc.answer", { id: tab.id, requestId: req.requestId, ...result });
-      } catch (_e) {}
+        r = await sendShowDocCmd(showDocTargetRef.current, "showdoc.answer", { id: tab.id, requestId: req.requestId, ...result });
+      } catch (_e) {
+        r = null;
+      }
+      if (!r || r.ok === false) {
+        try {
+          console.warn("[cobrowser] showdoc.answer 未送达主进程，请求会挂到超时:", req.requestId, r && r.error);
+        } catch (_e) {}
+      }
       setShowDocCard((c) => (c && c.requestId === req.requestId ? null : c));
       await refreshState();
     },
-    [relayTo, refreshState],
+    [sendShowDocCmd, refreshState],
   );
 
   /** 校验通过（或已授权）之后的执行：交宿主打开 / 弹目录选择框，拿到结果回执。 */
@@ -2221,6 +2269,8 @@ export default function CobrowserPane({
     }
     const { tab, req } = showDocReq;
     if (showDocHandledRef.current === req.requestId) return;
+    // 本进程已经答过（应答可能没送达，主进程还挂着）：别再执行一遍，等它超时放行
+    if (showDocSettledIds.has(req.requestId)) return;
     showDocHandledRef.current = req.requestId;
     void (async () => {
       let grants = [];
