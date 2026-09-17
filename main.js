@@ -20,6 +20,7 @@ const settings = require("./main/settings");
 const launchAgent = require("./main/launchAgent");
 const runtime = require("./main/runtime");
 const { registerIpcHandlers } = require("./main/ipcHandlers");
+const { installExternalUrlGuard, routeToRenderer } = require("./main/externalUrlGuard");
 const browserView = require("./main/browserView");
 const { warmupMacosFilesystemPrivacyProbes } = require("./main/macosFilesystemPrivacyProbe");
 
@@ -1077,6 +1078,10 @@ function createWindow(options = {}) {
       });
     });
   }
+
+  // 渲染层的 window.open / <a target="_blank">（聊天里的普通链接）：不再让 Electron 另起原生窗口，
+  // http(s) 回传渲染层由当前对话在内建浏览器里开，其它 scheme 一律拒绝（见 main/externalUrlGuard.js）。
+  installExternalUrlGuard(mainWindow, routeToRenderer(mainWindow));
 
   if (app.isPackaged) {
     mainWindow.loadFile(path.join(__dirname, "dist", "index.html"));

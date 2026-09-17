@@ -300,6 +300,13 @@ contextBridge.exposeInMainWorld("flopsCore", {
       return () => ipcRenderer.removeListener("file-download:progress", handler);
     },
   },
+  /** 主进程接住的「渲染层要开外链」（window.open / <a target="_blank"> / 顶层导航出应用）：
+   *  { url, disposition }。由当前活跃对话在它的内建浏览器里开；没人接就退回系统浏览器（见 src/lib/externalUrlRouter.js）。 */
+  onOpenUrlRequest: (cb) => {
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on("app:open-url", handler);
+    return () => ipcRenderer.removeListener("app:open-url", handler);
+  },
   onVersionDownloadProgress: (cb) => {
     const handler = (_e, data) => cb(data);
     ipcRenderer.on("app:version-download-progress", handler);

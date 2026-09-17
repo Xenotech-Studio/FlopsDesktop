@@ -74,7 +74,9 @@ import {
   pathDirname,
   isPathWithinRoot,
   cocoderListAgentTerminals,
+  cocoderListDevices,
 } from "../cocoder-ui-core/lib/cocoderFs.js";
+import { registerActiveUrlOpener } from "../lib/externalUrlRouter.js";
 import {
   isTerminalKey,
   parseTerminalKey,
@@ -3624,6 +3626,61 @@ function ChatConversationPanel({
       void patchLayoutTracked({ conversation_id: cid, layout_mode: "cobrowser", mode_only: true });
     }
   }, [panelId]);
+
+  /** 聊天里点普通 http(s) 链接 → 在**本对话**的内建浏览器里开（主进程接住 window.open 后经
+   *  externalUrlRouter 交到这里；见 main/externalUrlGuard.js）。
+   *    · 走 meta-first：POST /api/cobrowser/windows/open（服务端写记录、推 tab.new 给执行端建实体），
+   *      与「＋」新建标签同一条路，落点固定**本机**执行端——链接是纯 URL、没有设备信息，人就在这台前面；
+   *    · 已经在浏览器模式：只多一个标签（它会成为前台标签），不动布局；不在 → 切过去（没开过就先开）；
+   *    · 本机没有在线的浏览器执行端 / 服务器没接受 → 返回 false，路由层退回系统浏览器，这里飘一句说明。
+   *  返回 Promise<boolean>：true = 已在内建浏览器里开。 */
+  const openUrlInCobrowser = useCallback(
+    async (url) => {
+      const cid = String(panelId || "").trim();
+      const base = String(session?.server_base_url || "").replace(/\/+$/, "");
+      const tok = String(session?.access_token || "").trim();
+      const localId = String(session?.device_id || "").trim();
+      if (!cid || !base || !tok || !localId || disableLeftPane) return false;
+      const toast = (msg) => {
+        setCocoderRefToast(msg);
+        if (cocoderRefToastTimerRef.current) clearTimeout(cocoderRefToastTimerRef.current);
+        cocoderRefToastTimerRef.current = setTimeout(() => setCocoderRefToast(null), 3200);
+      };
+      let local = null;
+      try {
+        const devices = await cocoderListDevices({ session });
+        local = devices.find((d) => d.deviceId === localId) || null;
+      } catch (_e) {
+        local = null;
+      }
+      if (!(local && local.online && Array.isArray(local.capabilities) && local.capabilities.includes("executor.browser"))) {
+        toast("本机执行端未在线，链接已用系统浏览器打开");
+        return false;
+      }
+      try {
+        const res = await fetch(`${base}/api/cobrowser/windows/open`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
+          body: JSON.stringify({ conversation_id: cid, device_id: localId, url }),
+        });
+        if (!res.ok) {
+          toast("内建浏览器没接受这个链接，已用系统浏览器打开");
+          return false;
+        }
+      } catch (_e) {
+        toast("网络不通，链接已用系统浏览器打开");
+        return false;
+      }
+      if (chatLayoutModeRef.current !== "cobrowser") handleOpenCobrowserFromComposer();
+      return true;
+    },
+    [panelId, session, disableLeftPane, handleOpenCobrowserFromComposer],
+  );
+  // 只有活跃的那个面板接外链（其它面板 display:none 藏着，链接不可能从它们点出来）
+  useEffect(() => {
+    if (!isActive) return undefined;
+    return registerActiveUrlOpener({ id: String(panelId || ""), open: openUrlInCobrowser });
+  }, [isActive, panelId, openUrlInCobrowser]);
 
   /** Cobrowser pane X：退出浏览器模式，回退到其它仍有打开项的 mode（或 default）。前端不销毁标签组，
    *  切回即恢复；用户若要彻底释放标签用 destroyGroup（这里只清模式，保活登录态与页面）。 */

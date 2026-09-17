@@ -2,6 +2,7 @@ const fs = require("fs");
 const path = require("path");
 const { BrowserWindow, screen } = require("electron");
 const { computeQuickChatWindowPlacement } = require("./deskPetQuickChatGeometry");
+const { installExternalUrlGuard, routeToSystemBrowser } = require("./externalUrlGuard");
 
 /**
  * 桌宠（悬浮球）仅 Electron 主进程 + 本地 settings.json，不经 Flops Runtime「Core」HTTP。
@@ -569,6 +570,8 @@ function ensureDeskPetQuickChatWindow() {
     } catch (_e) {}
   });
 
+  // 小窗里的外链：没有内建浏览器可用，直接系统浏览器；其它 scheme 拒绝（见 main/externalUrlGuard.js）
+  installExternalUrlGuard(quick, routeToSystemBrowser());
   if (ctx.app.isPackaged) {
     quick.loadFile(path.join(ctx.appRoot, "dist", "index.html"), { hash: FLOAT_BALL_QUICK_CHAT_HASH });
   } else {
@@ -869,6 +872,7 @@ function createFloatBallWindow() {
     moveSaveTimer = setTimeout(savePos, 400);
   });
 
+  installExternalUrlGuard(win, routeToSystemBrowser());
   if (ctx.app.isPackaged) {
     win.loadFile(path.join(ctx.appRoot, "dist", "index.html"), { hash: FLOAT_BALL_WEB_HASH });
   } else {
