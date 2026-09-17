@@ -2239,9 +2239,12 @@ export default function CobrowserPane({
       const p = (inRoots ? resolved.openPath : "") || resolved.realPath || req.path;
       let out;
       try {
+        // 宿主负责「原子打开」：先按 Cocoder 自己的口径预检（stat / list），过了才切模式；不过就原地不动、
+        // 把原因（not-found / not-accessible / executor-offline / open-failed / outside-roots）回上来。
         out = await host({
           deviceId: dev,
           path: p,
+          realPath: resolved.realPath || "",
           kind: resolved.kind,
           selection: req.selection || null,
           origin: req.origin,
@@ -2255,7 +2258,7 @@ export default function CobrowserPane({
         success: !!(out && out.success),
         reason: (out && out.reason) || "declined",
         expose,
-        kind: resolved.kind,
+        kind: (out && out.kind) || resolved.kind,
       });
     },
     [settleShowDoc],

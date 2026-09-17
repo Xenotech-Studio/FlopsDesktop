@@ -59,6 +59,18 @@ import CocoderAddRootModal from "../cocoder-ui-core/components/CocoderAddRootMod
 // core CocoderPane 不再自 import 左区模式胶囊（宿主 chrome，含全部 sidebar 模式），由宿主注入。
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 
+/** Cocoder 文件 API（stat_file / list_files → 执行端 local_*）的报错 → window.flops.showDocument 的原因码。
+ *  执行端那边的文案是固定的（runtime_service.py：File does not exist / Path is outside workspace root /
+ *  Path is not a file …），服务端把执行端离线包成 "Executor … is offline"。认不出的一律 open-failed。 */
+function showDocReasonFromError(e) {
+  const m = String((e && e.message) || e || "").toLowerCase();
+  if (/does not exist|not exist|http 404/.test(m)) return "not-found";
+  if (/outside workspace|permission denied|http 403/.test(m)) return "not-accessible";
+  if (/is offline|not registered|not online/.test(m)) return "executor-offline";
+  if (/not a file|not a directory/.test(m)) return "unsupported-kind";
+  return "open-failed";
+}
+
 /** CocoderPane（cocoder-ui-core 共享子模块）只接一个 LeadControls 组件、不透传形态开关，
  *  胶囊形态就绑成另一个组件递进去。模块级常量：身份稳定，不会每次渲染都换组件重挂。 */
 function LeftPaneLeadControlsCapsule(props) {
@@ -75,6 +87,8 @@ import {
   isPathWithinRoot,
   cocoderListAgentTerminals,
   cocoderListDevices,
+  cocoderListDir,
+  cocoderStatFile,
 } from "../cocoder-ui-core/lib/cocoderFs.js";
 import { registerActiveUrlOpener } from "../lib/externalUrlRouter.js";
 import {
@@ -4499,25 +4513,36 @@ function ChatConversationPanel({
   }, []);
   const clearCocoderTreeReveal = useCallback(() => setCocoderTreeReveal(null), []);
 
-  /** 在 Cocoder 里打开一条已确认落在根内的路径：文件 → 切模式 + 开常驻 tab + 定位到行（复用引用 pill 那条路）；
-   *  文件夹 → 切模式 + 树里定位并展开。 */
+  /** 在 Cocoder 里打开一条路径 —— **原子**：先确认能打开，再切模式。
+   *
+   *  「打开」在宿主这层只是加一个 tab key / 投一次 reveal，真正读文件是 CocoderFileView 挂起来之后走执行端
+   *  local_read_file，那一步受执行端自己的 workspace_root / 权限口径约束，与主进程 realpath 那次核对不是一回事：
+   *  文件确实存在但执行端拒读 → 以前就是"切到了 Cocoder、tab 打不开 / 什么都没打开"。所以切模式之前先拿同一条
+   *  口径预检一次（文件 stat_file / 目录 list_files），预检不过就原地不动、把原因回给页面。
+   *  返回 Promise<{ success, reason?, kind? }>；文件 → 常驻 tab + 定位到行；文件夹 → 树里定位并展开。 */
   const openCocoderTarget = useCallback(
-    ({ deviceId, path, kind, selection }) => {
+    async ({ deviceId, path, kind, selection }) => {
+      if (!isCocoderPathInWorkspace(deviceId, path)) return { success: false, reason: "outside-roots" };
+      try {
+        if (kind === "dir") await cocoderListDir({ session, deviceId, path });
+        else await cocoderStatFile({ session, deviceId, path });
+      } catch (e) {
+        return { success: false, reason: showDocReasonFromError(e) };
+      }
       if (kind === "dir") {
         switchLeftPaneMode("cocoder");
         revealCocoderFileInTree({ deviceId, path, kind: "dir" });
-        return true;
+        return { success: true, kind: "dir" };
       }
-      if (!isCocoderPathInWorkspace(deviceId, path)) return false;
       openCocoderRef({
         deviceId,
         path,
         lineStart: selection && selection.lineStart ? selection.lineStart : undefined,
         lineEnd: selection && selection.lineEnd ? selection.lineEnd : undefined,
       });
-      return true;
+      return { success: true, kind: "file" };
     },
-    [switchLeftPaneMode, revealCocoderFileInTree, isCocoderPathInWorkspace, openCocoderRef],
+    [session, switchLeftPaneMode, revealCocoderFileInTree, isCocoderPathInWorkspace, openCocoderRef],
   );
 
   /** 网页 window.flops.showDocument 经 CobrowserPane 校验（来源授权 / 执行端上 realpath + 根包含判定）后的落地：
@@ -4532,8 +4557,7 @@ function ChatConversationPanel({
       const p = String(req.path || "").trim();
       if (!dev || !p) return Promise.resolve({ success: false, reason: "invalid-path" });
       if (req.inRoots) {
-        const ok = openCocoderTarget({ deviceId: dev, path: p, kind: req.kind, selection: req.selection });
-        return Promise.resolve(ok ? { success: true } : { success: false, reason: "outside-roots" });
+        return openCocoderTarget({ deviceId: dev, path: p, kind: req.kind, selection: req.selection });
       }
       // 上一个还没答完就来了新的（理论上不会：每窗口只挂一个，且卡是模态的）→ 先把旧的按取消放掉
       if (cobrowserShowDocResolveRef.current) {
@@ -4546,19 +4570,13 @@ function ChatConversationPanel({
         setCobrowserShowDocPick({
           deviceId: dev,
           dir: String(req.suggestDir || (req.kind === "dir" ? p : pathDirname(p)) || "").trim(),
-          target: { path: p, kind: req.kind, selection: req.selection || null },
+          target: { path: p, realPath: String(req.realPath || "").trim(), kind: req.kind, selection: req.selection || null },
         });
       });
     },
     [openCocoderTarget],
   );
-  useEffect(() => {
-    const t = cocoderOpenAfterRoot;
-    if (!t) return;
-    if (!cocoderRoots.some((r) => r.id === t.rootId)) return; // 根还没落地，等下一轮
-    setCocoderOpenAfterRoot(null);
-    openCocoderTarget({ deviceId: t.deviceId, path: t.path, kind: t.kind, selection: t.selection });
-  }, [cocoderRoots, cocoderOpenAfterRoot, openCocoderTarget]);
+  /** 把结果回给 CobrowserPane（它再回执页面），并收掉目录选择框。resolver 只用一次。 */
   const settleCobrowserShowDocPick = useCallback((result) => {
     const r = cobrowserShowDocResolveRef.current;
     cobrowserShowDocResolveRef.current = null;
@@ -4569,6 +4587,17 @@ function ChatConversationPanel({
       } catch (_e) {}
     }
   }, []);
+  /** 目录选择框加了根之后的那一步：根在 cocoderRoots 里落地了才真正去开（预检 + 切模式），结果回给页面。 */
+  useEffect(() => {
+    const t = cocoderOpenAfterRoot;
+    if (!t) return;
+    if (!cocoderRoots.some((r) => r.id === t.rootId)) return; // 根还没落地，等下一轮
+    setCocoderOpenAfterRoot(null);
+    void openCocoderTarget({ deviceId: t.deviceId, path: t.path, kind: t.kind, selection: t.selection }).then(
+      (result) => settleCobrowserShowDocPick(result),
+      () => settleCobrowserShowDocPick({ success: false, reason: "open-failed" }),
+    );
+  }, [cocoderRoots, cocoderOpenAfterRoot, openCocoderTarget, settleCobrowserShowDocPick]);
   /** tab 右键菜单开关：切换「自动在文件树中定位」对话级偏好。 */
   const toggleCocoderAutoSelectInTree = useCallback(() => setCocoderAutoSelectInTree((v) => !v), []);
 
@@ -8433,14 +8462,32 @@ function ChatConversationPanel({
           onAdd={(dev, absPath) => {
             const t = cobrowserShowDocPick.target;
             addCocoderRoot(dev, absPath);
-            switchLeftPaneMode("cocoder");
-            // 目标仍在新根内（且是同一台执行端）→ 等根落地后顺势打开它（见 cocoderOpenAfterRoot）；
-            // 否则新根已激活，停在这一步。
+            // **不在这里切模式**：能不能打开要等根落地后预检了才知道（见 cocoderOpenAfterRoot 的 effect），
+            // 打不开就原地不动、把原因回给页面。目标要落在新根内（同一台执行端）；路径拼法与 realpath
+            // 两种写法都认（macOS 上 /tmp 与 /private/tmp 这类），都不在 → outside-roots（根照样加了，那是
+            // 用户自己的动作）。
             const sameDev = dev === cobrowserShowDocPick.deviceId;
-            if (sameDev && t && isPathWithinRoot(t.path, absPath)) {
-              setCocoderOpenAfterRoot({ rootId: rootIdFor(dev, absPath), deviceId: dev, path: t.path, kind: t.kind, selection: t.selection });
+            const pathUnderRoot = !sameDev || !t
+              ? ""
+              : isPathWithinRoot(t.path, absPath)
+                ? t.path
+                : t.realPath && isPathWithinRoot(t.realPath, absPath)
+                  ? t.realPath
+                  : "";
+            if (!pathUnderRoot) {
+              settleCobrowserShowDocPick({ success: false, reason: "outside-roots" });
+              return;
             }
-            settleCobrowserShowDocPick({ success: true });
+            setCobrowserShowDocPick(null); // 收框，但 resolver 留着等打开结果
+            setCocoderOpenAfterRoot({ rootId: rootIdFor(dev, absPath), deviceId: dev, path: pathUnderRoot, kind: t.kind, selection: t.selection });
+            // 兜底：根迟迟不落地（不该发生）→ 别让页面等到 180s 超时
+            const pendingResolver = cobrowserShowDocResolveRef.current;
+            setTimeout(() => {
+              if (pendingResolver && cobrowserShowDocResolveRef.current === pendingResolver) {
+                setCocoderOpenAfterRoot(null);
+                settleCobrowserShowDocPick({ success: false, reason: "open-failed" });
+              }
+            }, 10000);
           }}
           onClose={() => settleCobrowserShowDocPick({ success: false, reason: "declined" })}
         />
