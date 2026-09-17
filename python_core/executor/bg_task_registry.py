@@ -333,6 +333,14 @@ class BgTaskRegistry:
         payload = self._build_finished_payload(task_id)
         if payload is None:
             return False
+        # 可靠投递：先把 task_finished 落 outbox（复合键 {task_id}|finished，避免与同调用的工具 result
+        # 主键相撞），再尝试发送。发不出 / server 没回 task_event_ack → 重连时由 remote.py 的 outbox
+        # replay 重发直到 ack 删除。根治「fire-and-forget 单发一抖就永久丢」。
+        try:
+            from .result_outbox import get_outbox
+            get_outbox().put(f"{task_id}|finished", payload)
+        except Exception as _ob_e:
+            print(f"[bg_task_registry] outbox.put finished failed for {task_id}: {_ob_e}", file=sys.stderr)
         try:
             sender(payload)
         except Exception as e:
@@ -377,6 +385,14 @@ class BgTaskRegistry:
         payload = self._build_started_payload(task_id)
         if payload is None:
             return False
+        # 可靠投递：同 _emit_finished，task_started 也落 outbox（复合键 {task_id}|started），
+        # 重连由 outbox replay 兜底、收 task_event_ack 才删——修「任务在断连窗口内又起又完 → task_started
+        # 从未送达 → 服务端从没 SADD 进运行集」（17e8ffd2 现象）。
+        try:
+            from .result_outbox import get_outbox
+            get_outbox().put(f"{task_id}|started", payload)
+        except Exception as _ob_e:
+            print(f"[bg_task_registry] outbox.put started failed for {task_id}: {_ob_e}", file=sys.stderr)
         try:
             sender(payload)
         except Exception as e:
