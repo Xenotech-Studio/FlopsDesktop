@@ -3038,6 +3038,9 @@ function windowSummary(win, conv) {
     // 就都自动带上了 —— agent 点完「删除」，下一次 read 自然看见「有个 confirm 在等你」，
     // 不需要另造一个「查有没有弹窗」的探测工具；UI 也用同一份数据画确认条。
     pendingDialog: win.pendingDialog || null,
+    // 页面请求「在 Cocoder 打开本地路径」（window.flops.showDocument）。同 pendingDialog 的下发方式：
+    // 本机广播与远端 get_state 轮询都自动带上，查看端据此画确认卡 / 自动执行（已永久授权的站点）。
+    pendingShowDocument: win.pendingShowDocument || null,
     // 只在刚发生后的一小段时间内上报：它是「你上一步可能被静默取消了」的提示，
     // 过了这阵子还挂着只会误导后面无关的操作。
     lastAutoDismissedDialog:
@@ -3465,6 +3468,11 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
     snapshotGen: 0,
     /** 当前挂起的 JS 对话框（alert/confirm/beforeunload），由 CDP 事件维护；无则 null。 */
     pendingDialog: null,
+    /** 页面经 window.flops.showDocument 发起、正等查看端裁决的「在 Cocoder 打开本地路径」请求；无则 null。
+     *  见 onShowDocumentRequest。与 pendingDialog 同走 dialogWaiters 挂起表 + windowSummary 下发。 */
+    pendingShowDocument: null,
+    /** showDocument 限流：最近一分钟内的请求时间戳。 */
+    _showDocTimes: [],
     /** 最近一次被兜底自动取消的对话框（供 agent 察觉「我以为成功了其实被取消了」）。 */
     lastAutoDismissedDialog: null,
     _dialogTimer: null,
@@ -3538,6 +3546,9 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
   };
   wc.on("page-title-updated", onNav);
   wc.on("did-navigate", onNav);
+  // 顶层换了文档：发起 showDocument 的那个页面已经不在了，挂着的请求按中止放行（查看端的卡也随之消失）。
+  // 只挂 did-navigate（新文档），同文档的 hash 导航不算。
+  wc.on("did-navigate", () => abortShowDocument(win, "navigated"));
   wc.on("did-navigate-in-page", onNav);
   wc.on("did-start-loading", onNav);
   wc.on("did-stop-loading", onNav);
@@ -3621,6 +3632,9 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
         await ensureDebuggerReady(win);
         await cdpBounded(win, "Page.addScriptToEvaluateOnNewDocument", { source: DIALOG_OVERRIDE_JS(win._dialogNonce) }, 2000);
         win._dialogOverrideInstalled = true;
+        // 网页 → 外壳的公开 API（window.flops.showDocument）。与对话框覆盖同一条特权协议回主进程，
+        // 只在顶层 frame 安装。见 WEB_API_JS / onShowDocumentRequest。
+        await cdpBounded(win, "Page.addScriptToEvaluateOnNewDocument", { source: WEB_API_JS(win._dialogNonce) }, 2000);
         // 默认 color-scheme 兜底：未声明 color-scheme 的网页，其默认滚动条/表单控件跟随外壳亮暗
         //（prefers-color-scheme 已由 nativeTheme.themeSource 跟随外壳）。不覆盖页面自己的声明。见 COLOR_SCHEME_DEFAULT_JS。
         await cdpBounded(win, "Page.addScriptToEvaluateOnNewDocument", { source: COLOR_SCHEME_DEFAULT_JS }, 2000);
@@ -4237,6 +4251,47 @@ const DIALOG_OVERRIDE_JS = (nonce) => `(function () {
   });
 })()`;
 
+// ── 网页 → 外壳：window.flops.showDocument ────────────────────────────────────
+/** 注入到**页面主世界**、只装在顶层 frame 的公开 API（经 Page.addScriptToEvaluateOnNewDocument，
+ *  与对话框覆盖脚本同批注入，早于页面脚本）。
+ *
+ *  形状照 LSP 的 window/showDocument：
+ *      window.flops.showDocument({ uri | path, deviceId?, selection? })
+ *        → Promise<{ success: boolean, reason?: string, kind?: "file"|"dir" }>
+ *    · uri  : file:///abs/path（或直接给绝对路径 path）；相对路径 / ~ 一律不收（相对谁不明确）
+ *    · deviceId: 可选。页面若知道路径在哪台执行端就填；不填 = 由查看端决定（默认与本标签页同一台）
+ *    · selection: { start:{line,character}, end:{line,character} }（零基，同 LSP）→ 打开后定位到行
+ *
+ *  通道：fetch('flops-dlg://show-document/?n=<nonce>&u=…')——与 alert/confirm 覆盖同一条特权协议
+ *  （bypassCSP，页面 CSP 管不着），但这次是**异步**的：页面不需要冻住等人点。主进程按 nonce
+ *  找到窗口、核对请求的 Origin 头与窗口顶层 origin 一致，挂起等查看端裁决（确认卡 / 已授权站点自动
+ *  执行），有结果才回应。
+ *
+ *  只在顶层 frame 安装：第三方 iframe 里 window.flops 为 undefined，明确不支持子 frame 发起。
+ *  nonce 只在闭包里、不挂到 window 上。它的作用是"我是哪个窗口"，不是页面的能力凭证——
+ *  来源身份靠浏览器自己写的 Origin 头，页面伪造不了。 */
+const WEB_API_JS = (nonce) => `(function () {
+  try { if (window.top !== window) return; } catch (e) { return; }
+  if (window.flops) return;   // 幂等：导航重放 / 重复注入都安全
+  var NONCE = ${JSON.stringify(String(nonce || ""))};
+  function showDocument(params) {
+    var p = params && typeof params === 'object' ? params : {};
+    var uri = p.uri != null ? String(p.uri) : (p.path != null ? String(p.path) : '');
+    var q = '?n=' + encodeURIComponent(NONCE) + '&u=' + encodeURIComponent(uri);
+    if (p.deviceId != null && String(p.deviceId)) q += '&d=' + encodeURIComponent(String(p.deviceId));
+    if (p.selection && typeof p.selection === 'object') {
+      try { q += '&s=' + encodeURIComponent(JSON.stringify(p.selection)); } catch (e) {}
+    }
+    return fetch('${DIALOG_SCHEME}://show-document/' + q, { method: 'GET', cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (j) { return j && typeof j === 'object' ? j : { success: false, reason: 'bad-response' }; })
+      .catch(function () { return { success: false, reason: 'unavailable' }; });
+  }
+  var api = Object.freeze({ version: 1, showDocument: showDocument });
+  try { Object.defineProperty(window, 'flops', { value: api, writable: false, configurable: false, enumerable: false }); }
+  catch (e) { window.flops = api; }
+})()`;
+
 // ── 挂起中的对话框请求表（方案 Z 的"等人点"就挂在这里）─────────────────────
 /** requestId → { finish, winId, timer }。协议处理器把请求挂起、把 resolve 存进来，
  *  由 dialog.handle 命令（人在面板上点 / agent 调工具，同一条路）取出并应答。 */
@@ -4652,8 +4707,10 @@ async function onDialogRequest(req) {
   // 认不出来源（nonce 不匹配 / 窗口已销毁）→ 按取消放行，别把页面吊死。
   if (!win) return dialogJson({ result: false, reason: "unknown-window" });
 
-  // 注：flops-dlg://menu 页面内菜单回调已随 chrome view 迁移删除。本协议现在只服务
-  // flops-dlg://ask（页面 alert/confirm/prompt 的同步阻塞通道，见 DIALOG_OVERRIDE_JS）。
+  // 注：flops-dlg://menu 页面内菜单回调已随 chrome view 迁移删除。本协议现在服务两个 host：
+  //   flops-dlg://ask            页面 alert/confirm/prompt 的同步阻塞通道（见 DIALOG_OVERRIDE_JS）
+  //   flops-dlg://show-document  网页请求「在 Cocoder 打开本地路径」（异步 fetch，见 WEB_API_JS）
+  if (u.host === "show-document") return onShowDocumentRequest(req, u, win);
 
   const type = String(q.get("t") || "confirm");
   const policy = String(q.get("p") || "ask");
@@ -4724,6 +4781,227 @@ function abortDialogWaiters(winId) {
       } catch (_e) {}
     }
   }
+}
+
+// ── 网页请求「在 Cocoder 打开本地路径」（window.flops.showDocument）────────────────
+/** 查看端多久没裁决就按超时放行。比对话框略长：这条路上可能要弹目录选择框、让人改路径。 */
+const SHOW_DOCUMENT_TIMEOUT_MS = 180 * 1000;
+/** 每窗口每分钟最多几次请求。 */
+const SHOW_DOCUMENT_RATE_PER_MIN = 10;
+/** 未获永久授权的站点收到的**否定**应答统一延迟到至少这么久才回：把"立刻被拒（路径不存在 / 不在根内，
+ *  查看端自动否决）"与"人看了卡才拒"在时序上抹平一点，别让站点靠响应时间探测本地文件。 */
+const SHOW_DOCUMENT_MASKED_NEGATIVE_FLOOR_MS = 1500;
+
+function headerOf(req, name) {
+  try {
+    return String((req && req.headers && req.headers.get(name)) || "").trim();
+  } catch (_e) {
+    return "";
+  }
+}
+
+function originOfUrl(u) {
+  try {
+    const x = new URL(String(u || ""));
+    if (x.protocol !== "http:" && x.protocol !== "https:") return "";
+    return x.origin;
+  } catch (_e) {
+    return "";
+  }
+}
+
+/** 把 uri / path 解析成一条**绝对路径**字符串（不碰文件系统）。收：file:///abs、file://localhost/abs、
+ *  POSIX 绝对路径、Windows 盘符路径。拒：相对路径、~、其它 scheme。返回 "" 表示非法。 */
+function parseShowDocumentTarget(raw) {
+  const s = String(raw == null ? "" : raw).trim();
+  if (!s) return "";
+  if (/^file:/i.test(s)) {
+    let u;
+    try {
+      u = new URL(s);
+    } catch (_e) {
+      return "";
+    }
+    if (u.host && u.host !== "localhost") return "";
+    let p;
+    try {
+      p = decodeURIComponent(u.pathname);
+    } catch (_e) {
+      return "";
+    }
+    // file:///C:/x → C:/x（Windows 盘符前面那个 / 是 URI 语法带的）
+    if (/^\/[a-zA-Z]:[/\\]/.test(p)) p = p.slice(1);
+    return isAbsoluteFsPath(p) ? p : "";
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s) && !/^[a-zA-Z]:[/\\]/.test(s)) return ""; // 别的 scheme
+  return isAbsoluteFsPath(s) ? s : "";
+}
+
+function isAbsoluteFsPath(p) {
+  return /^(\/|[a-zA-Z]:[/\\])/.test(String(p || ""));
+}
+
+function parseShowDocumentSelection(raw) {
+  if (!raw) return null;
+  try {
+    const sel = JSON.parse(String(raw));
+    const st = sel && sel.start && Number.isFinite(Number(sel.start.line)) ? Number(sel.start.line) : null;
+    if (st == null || st < 0) return null;
+    const en = sel.end && Number.isFinite(Number(sel.end.line)) ? Math.max(st, Number(sel.end.line)) : st;
+    // LSP 零基 → 编辑器一基
+    return { lineStart: Math.floor(st) + 1, lineEnd: Math.floor(en) + 1 };
+  } catch (_e) {
+    return null;
+  }
+}
+
+/** 协议处理器：flops-dlg://show-document/?n=<nonce>&u=<uri>&d=<deviceId>&s=<selection>
+ *
+ *  安全层次（缺一不可）：
+ *    0. nonce ↔ 存活窗口（调用方已查好传进来）；请求的 Origin 头必须 == 该窗口**此刻**顶层 origin
+ *       （挡住第三方 iframe 借宿主窗口的 nonce 发请求）；每窗口同时只挂一个、每分钟限次。
+ *    1. 路径形状合法（绝对路径 / file URI），**不在这里碰文件系统**——查看端决定在哪台执行端解析。
+ *    2. 挂起 → 查看端（本机 / 远端）按授权表决定是自动执行还是弹卡；路径是否落在 Cocoder 根内、
+ *       realpath / stat 都由查看端经 showdoc.resolve 在目标执行端上做。
+ *    3. 应答经 showdoc.answer 回来：未授权站点的否定应答一律抹成 declined（不区分不存在 / 不在根内 /
+ *       人拒绝），且至少延迟 SHOW_DOCUMENT_MASKED_NEGATIVE_FLOOR_MS 才回。 */
+async function onShowDocumentRequest(req, u, win) {
+  const q = u.searchParams;
+  const pageOrigin = originOfUrl(win.view && !win.view.webContents.isDestroyed() ? win.view.webContents.getURL() : win.url);
+  // 来源核对。自定义协议的请求头里**没有** Origin / Referer（实测只有 accept 与 user-agent），但 Request 对象的
+  // referrer 属性是有的（Chromium 自己填的，页面 JS 改不了）：有就必须与窗口此刻的顶层 origin 一致；没有
+  // （站点 Referrer-Policy: no-referrer）就只靠 nonce——它只装在顶层 frame 的闭包里，跨域 iframe 拿不到。
+  let reqOrigin = "";
+  try {
+    reqOrigin = originOfUrl(req.referrer || "");
+  } catch (_e) {}
+  if (!pageOrigin || (reqOrigin && reqOrigin !== pageOrigin)) return dialogJson({ success: false, reason: "forbidden" });
+  if (win.pendingShowDocument) return dialogJson({ success: false, reason: "busy" });
+  const now = nowMs();
+  win._showDocTimes = (win._showDocTimes || []).filter((t) => now - t < 60 * 1000);
+  if (win._showDocTimes.length >= SHOW_DOCUMENT_RATE_PER_MIN) return dialogJson({ success: false, reason: "busy" });
+  win._showDocTimes.push(now);
+
+  const targetPath = parseShowDocumentTarget(q.get("u"));
+  if (!targetPath) return dialogJson({ success: false, reason: "invalid-path" });
+
+  const requestId = `s${++dialogReqSeq}`;
+  return await new Promise((resolve) => {
+    let done = false;
+    const finish = (accepted, extra) => {
+      if (done || !dialogWaiters.has(requestId)) return; // 只应答一次
+      done = true;
+      clearTimeout(entry.timer);
+      dialogWaiters.delete(requestId);
+      if (win.pendingShowDocument && win.pendingShowDocument.requestId === requestId) {
+        win.pendingShowDocument = null;
+        broadcastWindowConvs(win.id); // 让查看端把卡收起来
+      }
+      const x = extra && typeof extra === "object" ? extra : {};
+      if (accepted) {
+        resolve(dialogJson({ success: true, ...(x.kind ? { kind: x.kind } : {}) }));
+        return;
+      }
+      // 未授权站点：抹平原因 + 时序地板。授权站点（expose）：如实返回，方便它自己的开发者调试。
+      const reason = x.expose ? String(x.reason || "declined") : "declined";
+      const elapsed = nowMs() - now;
+      const wait = x.expose ? 0 : Math.max(0, SHOW_DOCUMENT_MASKED_NEGATIVE_FLOOR_MS - elapsed);
+      setTimeout(() => resolve(dialogJson({ success: false, reason })), wait);
+    };
+    const entry = {
+      finish,
+      winId: win.id,
+      timer: setTimeout(() => finish(false, { reason: "timeout", expose: true }), SHOW_DOCUMENT_TIMEOUT_MS),
+    };
+    dialogWaiters.set(requestId, entry);
+    win.pendingShowDocument = {
+      requestId,
+      origin: pageOrigin,
+      url: win.url || "",
+      path: targetPath,
+      uri: String(q.get("u") || ""),
+      // 页面声称的执行端（可选）。查看端只把它当默认值，仍要核对它是不是自己认识的设备。
+      deviceId: String(q.get("d") || "").trim(),
+      selection: parseShowDocumentSelection(q.get("s")),
+      at: now,
+    };
+    broadcastWindowConvs(win.id); // 查看端据此弹卡 / 自动执行
+  });
+}
+
+/** 中止某窗口挂起的 showDocument（顶层导航 / 窗口销毁走 abortDialogWaiters 亦会覆盖到）。 */
+function abortShowDocument(win, reason) {
+  const p = win && win.pendingShowDocument;
+  if (!p) return;
+  const entry = dialogWaiters.get(p.requestId);
+  if (entry) {
+    try {
+      entry.finish(false, { reason: reason || "aborted", expose: true });
+    } catch (_e) {}
+  } else {
+    win.pendingShowDocument = null;
+  }
+}
+
+/** 在**本机**文件系统上解析一条路径并判定它落在哪个根内。查看端把目标执行端的根列表一并发来，
+ *  两边都 realpath 后按分段前缀比对：根内的符号链接指向根外 → realpath 后不在根内 → 不命中（防逃逸）。
+ *  返回 { ok, exists, kind:"file"|"dir"|"other"|null, realPath, matchedRoot:{ path, realPath }|null, openPath }。
+ *  openPath = 以 matchedRoot.path（用户加根时的写法）为前缀重新拼出的路径——Cocoder 的 tab key /
+ *  树节点都按根的原始写法索引，用它才能对上。 */
+async function resolveShowDocumentPath(rawPath, roots) {
+  const input = String(rawPath || "").trim();
+  if (!isAbsoluteFsPath(input)) return { ok: false, error: "invalid-path" };
+  const resolved = path.resolve(input);
+  let realPath = "";
+  let kind = null;
+  try {
+    realPath = await fs.promises.realpath(resolved);
+    const st = await fs.promises.stat(realPath);
+    kind = st.isDirectory() ? "dir" : st.isFile() ? "file" : "other";
+  } catch (_e) {
+    return { ok: true, exists: false, kind: null, realPath: "", matchedRoot: null, openPath: "" };
+  }
+  const list = Array.isArray(roots) ? roots.map((r) => String(r || "").trim()).filter(Boolean) : [];
+  let matched = null;
+  for (const r of list) {
+    let rr = "";
+    try {
+      rr = await fs.promises.realpath(path.resolve(r));
+    } catch (_e) {
+      continue; // 根本身已不存在：跳过
+    }
+    if (fsPathWithin(realPath, rr)) {
+      matched = { path: r, realPath: rr };
+      break;
+    }
+  }
+  let openPath = "";
+  if (matched) {
+    // 相对段按原始大小写取（不能用 canonicalFsPath——它为了比较把大小写压平了）
+    const rel = stripFirmlink(realPath).slice(stripFirmlink(matched.realPath).length);
+    openPath = matched.path.replace(/[/\\]+$/, "") + rel;
+  }
+  return { ok: true, exists: true, kind, realPath, matchedRoot: matched, openPath };
+}
+
+/** 分隔符归一 + 去尾斜杠 + macOS 的 /System/Volumes/Data 固件链接剥成 /（同一目录的两种拼法，realpath 不会互相归一）。 */
+function stripFirmlink(p) {
+  let s = String(p || "").replace(/\\/g, "/").replace(/\/+$/, "");
+  if (process.platform === "darwin" && s.startsWith("/System/Volumes/Data/")) s = s.slice("/System/Volumes/Data".length);
+  return s;
+}
+
+/** 比较用的规范形：stripFirmlink 之上再压平大小写（Windows / macOS 默认卷大小写不敏感）。 */
+function canonicalFsPath(p) {
+  const s = stripFirmlink(p);
+  return process.platform === "darwin" || process.platform === "win32" ? s.toLowerCase() : s;
+}
+
+function fsPathWithin(childReal, rootReal) {
+  const c = canonicalFsPath(childReal);
+  const r = canonicalFsPath(rootReal);
+  if (!c || !r) return false;
+  return c === r || c.startsWith(r + "/");
 }
 
 /** 派发 agent 动作前后设置/复位页面里的对话框策略位。
@@ -6014,6 +6292,32 @@ async function runCommand(command, a, gkey, ctx) {
       }
       encodeSnapshotRefs(gen, snap); // elements[].ref → "g<gen>:<n>"
       return { ok: true, id: win.id, window_id: globalWindowId(win.id), ...snap };
+    }
+    // ── 网页 showDocument 请求的两条查看端命令（人的手势，本机 / 远端都经中继到达）──────────
+    // 在**本机**解析一条路径：realpath + stat + 与给定根列表（同为本机路径）做 realpath 后的包含判定。
+    // 纯文件系统操作，不依赖任何窗口——目标执行端可以根本没开过 cobrowser。
+    case "showdoc.resolve": {
+      return resolveShowDocumentPath(a.path, a.roots);
+    }
+    // 裁决：{ id | window_id, requestId, success, reason, expose, kind }。
+    // expose = 该站点已获永久授权 → 否定原因如实回给页面；否则一律抹成 declined（见 onShowDocumentRequest）。
+    case "showdoc.answer": {
+      const rid = String(a.requestId || "").trim();
+      let win = null;
+      if (a.id != null || a.window_id != null) {
+        const r = await resolveWindow(gkey, a.window_id != null ? a.window_id : a.id, { origin: "user" });
+        win = r && r.win ? r.win : null;
+      }
+      if (!win) for (const w of windows.values()) if (w.pendingShowDocument && w.pendingShowDocument.requestId === rid) win = w;
+      if (!win || !win.pendingShowDocument) return { ok: false, error: "no pending showDocument" };
+      if (rid && win.pendingShowDocument.requestId !== rid) return { ok: false, error: "requestId mismatch" };
+      const entry = dialogWaiters.get(win.pendingShowDocument.requestId);
+      if (!entry) {
+        win.pendingShowDocument = null;
+        return { ok: false, error: "request already settled" };
+      }
+      entry.finish(a.success === true, { reason: a.reason, expose: a.expose === true, kind: a.kind });
+      return { ok: true, id: win.id };
     }
     case "dialog.handle": {
       // 应答页面弹出的 alert/confirm。人在面板上点、agent 调工具，走的都是这一条 ——

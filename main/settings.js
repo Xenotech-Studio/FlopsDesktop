@@ -101,6 +101,70 @@ function normalizeTrustedInsecureOrigins(value) {
   return out;
 }
 
+// ── 内建浏览器：网页调用外壳 API（window.flops.*）的永久授权 ────────────────────
+// 网页经注入的 window.flops.showDocument 请求「在 Cocoder 里打开本地路径」时，默认每次都弹
+// 确认卡；用户可在卡上选「永远允许此站点」，粒度两档：本类操作（scope = "showDocument"）或
+// 全部操作（scope = "*"，含将来新增的 API）。授权存本机 settings（是"这台机器上的我信任它"），
+// 设置弹窗「安全」页可查看 / 撤销。
+//
+// 形状：[{ origin: "https://a.b", scopes: ["showDocument"] | ["*"], at: <ms> }]，origin 唯一。
+// origin 用 URL.origin 归一（http 与 https 都可：网页在哪个 origin 上跑，授权就记哪个）。
+const COBROWSER_WEB_API_SCOPES = ["showDocument"];
+
+function normalizeWebApiOrigin(value) {
+  const raw = String(value == null ? "" : value).trim();
+  if (!raw || raw.includes("*")) return "";
+  let u;
+  try {
+    u = new URL(raw);
+  } catch (_e) {
+    return "";
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+  if (!u.hostname || u.username || u.password) return "";
+  return u.origin;
+}
+
+function normalizeWebApiScopes(value) {
+  const list = Array.isArray(value) ? value : typeof value === "string" ? [value] : [];
+  const out = [];
+  for (const item of list) {
+    const s = String(item == null ? "" : item).trim();
+    if (s === "*") return ["*"]; // 全部 = 覆盖其它任何单项
+    if (COBROWSER_WEB_API_SCOPES.includes(s) && !out.includes(s)) out.push(s);
+  }
+  return out;
+}
+
+/** 归一化整份授权表：非法项静默丢掉、同 origin 合并、无 scope 的条目丢掉。 */
+function normalizeWebApiGrants(value) {
+  const list = Array.isArray(value) ? value : [];
+  const byOrigin = new Map();
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const origin = normalizeWebApiOrigin(item.origin);
+    const scopes = normalizeWebApiScopes(item.scopes);
+    if (!origin || scopes.length === 0) continue;
+    const prev = byOrigin.get(origin);
+    const at = Number.isFinite(Number(item.at)) ? Number(item.at) : 0;
+    if (!prev) {
+      byOrigin.set(origin, { origin, scopes, at });
+    } else {
+      byOrigin.set(origin, { origin, scopes: normalizeWebApiScopes([...prev.scopes, ...scopes]), at: Math.max(prev.at, at) });
+    }
+  }
+  return Array.from(byOrigin.values());
+}
+
+/** 某 origin 是否已获某类操作的永久授权（"*" 通吃）。 */
+function webApiGranted(grants, origin, scope) {
+  const o = normalizeWebApiOrigin(origin);
+  if (!o) return false;
+  const g = (Array.isArray(grants) ? grants : []).find((x) => x && x.origin === o);
+  if (!g) return false;
+  return g.scopes.includes("*") || g.scopes.includes(String(scope || ""));
+}
+
 /** 本次进程启动时**实际 append 进命令行**的那一份（main.js 在 ready 之前写入）。
  *
  *  之所以要单独记一份：这个开关是启动参数，改了设置**必须重启**才生效。存了什么和
@@ -447,6 +511,7 @@ function readWindowCloseSetting() {
         appearance: "system",
         cobrowserZoom: COBROWSER_ZOOM_DEFAULT,
         cobrowserTrustedInsecureOrigins: [],
+        cobrowserWebApiGrants: [],
         cobrowserDevtoolsDock: DEVTOOLS_DOCK_DEFAULT,
         cobrowserDevtoolsWidth: DEVTOOLS_WIDTH_DEFAULT,
         cobrowserDevtoolsHeight: DEVTOOLS_HEIGHT_DEFAULT,
@@ -470,6 +535,7 @@ function readWindowCloseSetting() {
       appearance: normalizeAppearanceMode(data.appearance),
       cobrowserZoom: normalizeCobrowserZoom(data.cobrowserZoom),
       cobrowserTrustedInsecureOrigins: normalizeTrustedInsecureOrigins(data.cobrowserTrustedInsecureOrigins),
+      cobrowserWebApiGrants: normalizeWebApiGrants(data.cobrowserWebApiGrants),
       cobrowserDevtoolsDock: normalizeDevtoolsDock(data.cobrowserDevtoolsDock),
       cobrowserDevtoolsWidth: normalizeDevtoolsSize(data.cobrowserDevtoolsWidth, DEVTOOLS_WIDTH_DEFAULT),
       cobrowserDevtoolsHeight: normalizeDevtoolsSize(data.cobrowserDevtoolsHeight, DEVTOOLS_HEIGHT_DEFAULT),
@@ -496,6 +562,7 @@ function readWindowCloseSetting() {
       appearance: "system",
       cobrowserZoom: COBROWSER_ZOOM_DEFAULT,
       cobrowserTrustedInsecureOrigins: [],
+      cobrowserWebApiGrants: [],
       cobrowserDevtoolsDock: DEVTOOLS_DOCK_DEFAULT,
       cobrowserDevtoolsWidth: DEVTOOLS_WIDTH_DEFAULT,
       cobrowserDevtoolsHeight: DEVTOOLS_HEIGHT_DEFAULT,
@@ -547,6 +614,11 @@ module.exports = {
   getAppliedDevtoolsEnhanced,
   normalizeTrustedInsecureOrigin,
   normalizeTrustedInsecureOrigins,
+  COBROWSER_WEB_API_SCOPES,
+  normalizeWebApiOrigin,
+  normalizeWebApiScopes,
+  normalizeWebApiGrants,
+  webApiGranted,
   markTrustedInsecureOriginsApplied,
   getAppliedTrustedInsecureOrigins,
   getSettingsPath,

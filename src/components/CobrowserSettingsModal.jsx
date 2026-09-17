@@ -75,6 +75,33 @@ export default function CobrowserSettingsModal({ onClose = () => {}, initialPage
   const [draft, setDraft] = useState("");
   const [applied, setApplied] = useState([]);
   const [saved, setSaved] = useState([]);
+  /** 网页调用外壳 API（window.flops.showDocument）的永久授权表：[{ origin, scopes, at }]。
+   *  只读 + 撤销；添加只能在确认卡上做（授权必须发生在"看到了那个请求"的当下）。 */
+  const grantsSupported = !!coreApi && typeof coreApi.getCobrowserWebApiGrants === "function";
+  const [webGrants, setWebGrants] = useState([]);
+  useEffect(() => {
+    if (!grantsSupported) return undefined;
+    let alive = true;
+    void (async () => {
+      try {
+        const res = await coreApi.getCobrowserWebApiGrants();
+        if (alive && res && Array.isArray(res.grants)) setWebGrants(res.grants);
+      } catch {
+        /* 读不到就空表 */
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [coreApi, grantsSupported]);
+  const revokeWebGrant = async (origin) => {
+    try {
+      const res = await coreApi.revokeCobrowserWebApi({ origin });
+      if (res && Array.isArray(res.grants)) setWebGrants(res.grants);
+    } catch {
+      /* ignore */
+    }
+  };
   const [busy, setBusy] = useState(false);
   const [relaunching, setRelaunching] = useState(false);
   const [loaded, setLoaded] = useState(false);
@@ -310,6 +337,38 @@ export default function CobrowserSettingsModal({ onClose = () => {}, initialPage
                   转发到本机），那两种方式不需要放宽任何设置。
                 </p>
               </>
+            ) : (
+              <p className="cobrowser-settings-hint">当前环境不支持修改该设置（需在 FlopsDesktop 应用内运行）。</p>
+            )}
+          </section>
+          ) : null}
+          {page === "security" ? (
+          <section className="cobrowser-settings-section">
+            <h3 className="cobrowser-settings-section-title">网页打开本地路径的授权</h3>
+            <p className="cobrowser-settings-desc">
+              网页可以调用 <code className="settings-code-inline">window.flops.showDocument({"{ uri }"})</code>{" "}
+              请求在 Cocoder 里打开本地文件或文件夹。默认每次都会弹确认卡；在卡上选了「永远允许此站点」的站点会记在这里，
+              之后它的请求不再询问、直接执行（路径仍必须落在 Cocoder 已打开的工作区内，否则会弹目录选择框）。
+              撤销后下次请求恢复询问。
+            </p>
+            {grantsSupported ? (
+              webGrants.length === 0 ? (
+                <p className="cobrowser-settings-hint">还没有永久授权的站点。</p>
+              ) : (
+                <ul className="cbset-grants">
+                  {webGrants.map((g) => (
+                    <li key={g.origin} className="cbset-grant">
+                      <code className="settings-code-inline cbset-grant-origin">{g.origin}</code>
+                      <span className="cbset-grant-scope">
+                        {Array.isArray(g.scopes) && g.scopes.includes("*") ? "全部操作" : "打开本地路径"}
+                      </span>
+                      <button type="button" className="cbset-btn" onClick={() => void revokeWebGrant(g.origin)}>
+                        撤销
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )
             ) : (
               <p className="cobrowser-settings-hint">当前环境不支持修改该设置（需在 FlopsDesktop 应用内运行）。</p>
             )}

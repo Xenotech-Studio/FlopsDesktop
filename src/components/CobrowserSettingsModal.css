@@ -473,3 +473,33 @@ html[data-theme="dark"] .cobrowser-settings-restart {
 .cbset-status.is-error {
   color: #b91c1c;
 }
+
+/* 「网页打开本地路径的授权」表：一行一个 origin，右侧撤销 */
+.cbset-grants {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.cbset-grant {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  border: 1px solid var(--color-border, #e5e5e5);
+  border-radius: 8px;
+}
+.cbset-grant-origin {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cbset-grant-scope {
+  flex: 0 0 auto;
+  font-size: 12px;
+  color: var(--color-text-muted, #6b7280);
+}

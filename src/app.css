@@ -7875,6 +7875,47 @@ html[data-theme="dark"] .cobrowser-addressbar .cobrowser-control-btn:hover {
   opacity: 0.72;
 }
 
+/* 网页 showDocument 确认卡（CobrowserPane）：在 jsdialog 卡的皮上加两行下拉与一行判定文案。 */
+.cobrowser-showdoc-card {
+  max-width: 480px;
+}
+.cobrowser-showdoc-path {
+  margin-bottom: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  word-break: break-all;
+}
+.cobrowser-showdoc-status {
+  margin: 0 0 12px;
+  font-size: 12px;
+  color: var(--color-text-muted, #6b7280);
+}
+.cobrowser-showdoc-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 8px;
+  font-size: 12px;
+  color: var(--color-text, #404040);
+}
+.cobrowser-showdoc-row > span {
+  flex: 0 0 3em;
+  color: var(--color-text-muted, #6b7280);
+}
+.cobrowser-showdoc-row > select {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  font-size: 12px;
+  border-radius: 6px;
+  border: 1px solid var(--color-border, #e5e5e5);
+  background: var(--color-bg, #fff);
+  color: inherit;
+}
+.cobrowser-showdoc-card .cobrowser-jsdialog-actions {
+  margin-top: 6px;
+}
+
 /* 拖拽重排：拖起来的那个半透明，落点画一条竖线。与 cocoder 文件 tab 同一套观感。 */
 .browser-tab--dragging {
   opacity: 0.4;

@@ -177,6 +177,12 @@ contextBridge.exposeInMainWorld("flopsCore", {
   getCobrowserDevtoolsEnhanced: () => ipcRenderer.invoke("core:settings:getCobrowserDevtoolsEnhanced"),
   setCobrowserDevtoolsEnhanced: (payload) => ipcRenderer.invoke("core:settings:setCobrowserDevtoolsEnhanced", payload),
   getCobrowserTrustedInsecureOrigins: () => ipcRenderer.invoke("core:settings:getCobrowserTrustedInsecureOrigins"),
+  /** 网页调用外壳 API（window.flops.showDocument）的永久授权表：[{ origin, scopes, at }]。
+   *  grant({origin, scope}) 追加一条（scope = "showDocument" | "*"），revoke({origin}) 撤销整个 origin。 */
+  getCobrowserWebApiGrants: () => ipcRenderer.invoke("core:settings:getCobrowserWebApiGrants"),
+  setCobrowserWebApiGrants: (payload) => ipcRenderer.invoke("core:settings:setCobrowserWebApiGrants", payload),
+  grantCobrowserWebApi: (payload) => ipcRenderer.invoke("core:settings:grantCobrowserWebApi", payload),
+  revokeCobrowserWebApi: (payload) => ipcRenderer.invoke("core:settings:revokeCobrowserWebApi", payload),
   setCobrowserTrustedInsecureOrigins: (payload) =>
     ipcRenderer.invoke("core:settings:setCobrowserTrustedInsecureOrigins", payload),
   getShowModelPriceInDropdown: () => ipcRenderer.invoke("core:settings:getShowModelPriceInDropdown"),

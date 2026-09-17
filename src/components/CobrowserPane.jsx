@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from "react-dom";
 import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, Monitor, MonitorOff, AtSign, MoreVertical, Minus, LocateFixed, LocateOff, Network } from "lucide-react";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
-import { cocoderListDevices } from "../cocoder-ui-core/lib/cocoderFs.js";
+import { cocoderListDevices, cocoderStatFile, isPathWithinRoot, pathDirname } from "../cocoder-ui-core/lib/cocoderFs.js";
 import { truncateMentionTitle } from "../utils/chatRefs.js";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { useBrowserOcclusionClaim, useIsBrowserOccluded } from "../lib/browserOcclusionRegistry.js";
@@ -177,6 +177,14 @@ function readCornerConfig(anchorEl) {
   }
 }
 
+/** 某 origin 是否已获永久授权（本类 "showDocument" 或全部 "*"）。与 main/settings.js 的 webApiGranted 同口径。 */
+function webApiGranted(grants, origin, scope) {
+  const o = String(origin || "");
+  const g = (Array.isArray(grants) ? grants : []).find((x) => x && x.origin === o);
+  if (!g || !Array.isArray(g.scopes)) return false;
+  return g.scopes.includes("*") || g.scopes.includes(scope);
+}
+
 function dialogOriginHint(url) {
   const s = String(url || "").trim();
   if (!s) return "网页对话框";
@@ -212,6 +220,11 @@ export default function CobrowserPane({
    *  形参：{ keys: globalId[], activeKey: globalId|null, select(globalId) }。
    *  标签条的真身在主进程（按 conversationId 分组广播），宿主拿不到，只能由本组件递上去。 */
   onNavStateChange = null,
+  /** Cocoder 当前打开的根 [{ deviceId, path }]：网页 showDocument 请求的路径沙箱（见 showDoc 一节）。 */
+  cocoderRoots = [],
+  /** 网页 showDocument 请求已通过来源 / 路径校验后交给宿主执行（切到 Cocoder 打开 / 弹目录选择框）。
+   *  形参 { deviceId, path, kind, selection, origin, inRoots, suggestDir }，须返回 Promise<{ success, reason }>。 */
+  onShowDocument = null,
 }) {
   const api = typeof window !== "undefined" ? window.flopsCore : null;
   const browser = api && api.browser ? api.browser : null;
@@ -439,7 +452,15 @@ export default function CobrowserPane({
    *  「浮层已决定要开、但还没落进 DOM」的那一帧。主路是上面的 presence。 */
   const occludedByClaim = useIsBrowserOccluded();
   const occluded = presence.occluded || occludedByClaim;
-  const stillReason = pendingDialog ? `dialog:${dialogKey}` : occluded ? "overlay" : "";
+  /** 网页 showDocument 请求的确认卡（见下方 showDoc 一节）：与 JS 弹窗同款，也要原生视图让位。 */
+  const [showDocCard, setShowDocCard] = useState(null);
+  const stillReason = pendingDialog
+    ? `dialog:${dialogKey}`
+    : showDocCard
+      ? `showdoc:${showDocCard.requestId}`
+      : occluded
+        ? "overlay"
+        : "";
 
   /** 视口定格图：`undefined`＝还没取，`string|null`＝取过了（null＝没取到）。
    *
@@ -2096,6 +2117,215 @@ export default function CobrowserPane({
     [sendCmd, refreshState],
   );
 
+  // ── 网页 → 外壳：window.flops.showDocument（请求在 Cocoder 打开本地路径）────────────────
+  /** 挂起请求由主进程随 tabs 下发（pendingShowDocument：本机广播 / 远端轮询同一份）。这里是查看端的
+   *  全部编排：读授权表 → 已授权站点自动执行、否则弹卡 → 在目标执行端 realpath/stat + 与该执行端的
+   *  Cocoder 根做包含判定（showdoc.resolve）→ 交宿主打开 / 弹目录选择框 → showdoc.answer 回执给页面。
+   *
+   *  两个"执行端"要分清：请求挂在**标签页所在**的那台（targetDeviceId，回执发回它）；路径解析在
+   *  **用户选定**的那台（页面给了 deviceId 就默认它，否则默认与标签页同一台；卡上可改）。 */
+  const showDocReq = useMemo(() => {
+    const t =
+      (activeTab && activeTab.pendingShowDocument ? activeTab : tabs.find((x) => x && x.pendingShowDocument)) || null;
+    return t ? { tab: t, req: t.pendingShowDocument } : null;
+  }, [tabs, activeTab]);
+  const showDocHandledRef = useRef("");
+  const showDocRootsRef = useRef(cocoderRoots);
+  showDocRootsRef.current = cocoderRoots;
+  const onShowDocumentRef = useRef(onShowDocument);
+  onShowDocumentRef.current = onShowDocument;
+  const showDocDevicesRef = useRef(devices);
+  showDocDevicesRef.current = devices;
+  const showDocTargetRef = useRef(targetDeviceId);
+  showDocTargetRef.current = targetDeviceId;
+
+  /** 在执行端 dev 上解析路径。主路 showdoc.resolve（那台机器上 realpath + stat + 与其 Cocoder 根做
+   *  realpath 后的包含判定，防符号链接逃逸）；那台不是 FlopsDesktop（中继不通）时退回 Cocoder 文件 API
+   *  探存在性 + 字符串前缀判根——与引用 pill 同口径，只是没有 realpath，结果标 degraded。 */
+  const resolveShowDocPath = useCallback(
+    async (dev, p) => {
+      const roots = (showDocRootsRef.current || []).filter((r) => r && r.deviceId === dev).map((r) => r.path);
+      const r = await relayTo(dev, "showdoc.resolve", { path: p, roots });
+      if (r && r.ok !== false && typeof r.exists === "boolean") return r;
+      let exists = false;
+      let kind = null;
+      try {
+        await cocoderStatFile({ session, deviceId: dev, path: p });
+        exists = true;
+        kind = "file";
+      } catch (e) {
+        const m = String((e && e.message) || e || "");
+        if (/not a file/i.test(m)) {
+          exists = true;
+          kind = "dir";
+        }
+      }
+      const root = roots.find((rp) => isPathWithinRoot(p, rp)) || null;
+      return { ok: true, exists, kind, realPath: p, matchedRoot: root ? { path: root, realPath: root } : null, openPath: root ? p : "", degraded: true };
+    },
+    [relayTo, session],
+  );
+
+  /** 回执给页面（挂在标签页所在执行端上的那条请求）。 */
+  const settleShowDoc = useCallback(
+    async (tab, req, result) => {
+      try {
+        await relayTo(showDocTargetRef.current, "showdoc.answer", { id: tab.id, requestId: req.requestId, ...result });
+      } catch (_e) {}
+      setShowDocCard((c) => (c && c.requestId === req.requestId ? null : c));
+      await refreshState();
+    },
+    [relayTo, refreshState],
+  );
+
+  /** 校验通过（或已授权）之后的执行：交宿主打开 / 弹目录选择框，拿到结果回执。 */
+  const runShowDoc = useCallback(
+    async (tab, req, dev, resolved, expose) => {
+      const host = onShowDocumentRef.current;
+      if (!resolved || !resolved.exists) return settleShowDoc(tab, req, { success: false, reason: "not-found", expose });
+      if (resolved.kind !== "file" && resolved.kind !== "dir") {
+        return settleShowDoc(tab, req, { success: false, reason: "unsupported-kind", expose });
+      }
+      if (typeof host !== "function") return settleShowDoc(tab, req, { success: false, reason: "unavailable", expose });
+      const inRoots = !!resolved.matchedRoot;
+      const p = (inRoots ? resolved.openPath : "") || resolved.realPath || req.path;
+      let out;
+      try {
+        out = await host({
+          deviceId: dev,
+          path: p,
+          kind: resolved.kind,
+          selection: req.selection || null,
+          origin: req.origin,
+          inRoots,
+          suggestDir: resolved.kind === "dir" ? p : pathDirname(p),
+        });
+      } catch (_e) {
+        out = { success: false, reason: "error" };
+      }
+      return settleShowDoc(tab, req, {
+        success: !!(out && out.success),
+        reason: (out && out.reason) || "declined",
+        expose,
+        kind: resolved.kind,
+      });
+    },
+    [settleShowDoc],
+  );
+
+  useEffect(() => {
+    if (!showDocReq) {
+      showDocHandledRef.current = "";
+      setShowDocCard(null);
+      return;
+    }
+    const { tab, req } = showDocReq;
+    if (showDocHandledRef.current === req.requestId) return;
+    showDocHandledRef.current = req.requestId;
+    void (async () => {
+      let grants = [];
+      try {
+        const g = await api?.getCobrowserWebApiGrants?.();
+        grants = (g && g.grants) || [];
+      } catch (_e) {}
+      const granted = webApiGranted(grants, req.origin, "showDocument");
+      // 页面声称的执行端只在"我认识它"时采纳；否则默认与标签页同一台。
+      const known = new Set((showDocDevicesRef.current || []).map((d) => d.deviceId));
+      const target = showDocTargetRef.current;
+      const dev = req.deviceId && (known.has(req.deviceId) || req.deviceId === target) ? req.deviceId : target;
+      if (granted) {
+        const resolved = await resolveShowDocPath(dev, req.path);
+        // 不弹卡，但仍挂一张 phase:"host" 的卡：让原生视图让位（定格图垫底），否则路径不在根内时
+        // 宿主弹出的目录选择框（DOM）会被合成在上面的原生视图整个盖住。settle 时一并清掉。
+        setShowDocCard({
+          requestId: req.requestId,
+          tabId: tab.id,
+          origin: req.origin,
+          path: req.path,
+          deviceId: dev,
+          deviceFromPage: !!req.deviceId,
+          resolved,
+          resolving: false,
+          grant: "granted",
+          phase: "host",
+        });
+        await runShowDoc(tab, req, dev, resolved, true);
+        return;
+      }
+      setShowDocCard({
+        requestId: req.requestId,
+        tabId: tab.id,
+        origin: req.origin,
+        path: req.path,
+        deviceId: dev,
+        deviceFromPage: !!req.deviceId,
+        resolved: null,
+        resolving: true,
+        grant: "once", // "once" | "showDocument" | "*"
+        phase: "ask", // "ask"（卡在屏上）| "host"（交宿主执行中：卡收起、定格图仍垫着，给目录选择框让位）
+      });
+      const resolved = await resolveShowDocPath(dev, req.path);
+      setShowDocCard((c) => (c && c.requestId === req.requestId && c.deviceId === dev ? { ...c, resolved, resolving: false } : c));
+    })();
+  }, [showDocReq, api, resolveShowDocPath, runShowDoc]);
+
+  const onShowDocDeviceChange = useCallback(
+    (dev) => {
+      const c = showDocCard;
+      if (!c || c.deviceId === dev) return;
+      setShowDocCard({ ...c, deviceId: dev, resolved: null, resolving: true });
+      void resolveShowDocPath(dev, c.path).then((resolved) =>
+        setShowDocCard((cur) => (cur && cur.requestId === c.requestId && cur.deviceId === dev ? { ...cur, resolved, resolving: false } : cur)),
+      );
+    },
+    [showDocCard, resolveShowDocPath],
+  );
+  const confirmShowDoc = useCallback(async () => {
+    const c = showDocCard;
+    if (!c || !showDocReq || c.phase !== "ask") return;
+    const { tab, req } = showDocReq;
+    if (c.grant === "showDocument" || c.grant === "*") {
+      try {
+        await api?.grantCobrowserWebApi?.({ origin: c.origin, scope: c.grant });
+      } catch (_e) {}
+    }
+    setShowDocCard({ ...c, phase: "host" });
+    const resolved = c.resolved || (await resolveShowDocPath(c.deviceId, c.path));
+    await runShowDoc(tab, req, c.deviceId, resolved, c.grant !== "once");
+  }, [showDocCard, showDocReq, api, resolveShowDocPath, runShowDoc]);
+  const cancelShowDoc = useCallback(() => {
+    const c = showDocCard;
+    if (!c || !showDocReq || c.phase !== "ask") return;
+    setShowDocCard(null);
+    void settleShowDoc(showDocReq.tab, showDocReq.req, { success: false, reason: "declined", expose: false });
+  }, [showDocCard, showDocReq, settleShowDoc]);
+  const showDocCardVisible = !!showDocCard && showDocCard.phase === "ask" && !pendingDialog;
+  useEscClaim(showDocCardVisible);
+  const cancelShowDocRef = useRef(cancelShowDoc);
+  cancelShowDocRef.current = cancelShowDoc;
+  useEffect(() => {
+    if (!showDocCardVisible) return undefined;
+    const onKey = (ev) => {
+      if (ev.key !== "Escape" || ev.repeat) return;
+      if (tabMenu) return;
+      ev.preventDefault();
+      cancelShowDocRef.current();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [showDocCardVisible, tabMenu]);
+  /** 卡上那行"这条路径怎么样"的判定文案。 */
+  const showDocStatus = useMemo(() => {
+    const c = showDocCard;
+    if (!c) return "";
+    if (c.resolving || !c.resolved) return "正在核对路径…";
+    const r = c.resolved;
+    if (!r.exists) return "该执行端上不存在这个路径";
+    const what = r.kind === "dir" ? "文件夹" : r.kind === "file" ? "文件" : "不支持的类型";
+    if (r.matchedRoot) return `${what} · 位于已打开的工作区「${r.matchedRoot.path}」内${r.degraded ? "（未做符号链接核对）" : ""}`;
+    return `${what} · 不在已打开的工作区内——点「打开」后可以选择要添加为工作区根的目录`;
+  }, [showDocCard]);
+
   /** Esc 关闭弹窗，并接入桌面端的 Esc 认领注册表（src/lib/escClaimRegistry.js）。
    *
    *  那套机制不是优先级分发，是「认领 / 让路」：认领存在时，ChatTab 的全局「Esc 开侧边栏」
@@ -2499,6 +2729,70 @@ export default function CobrowserPane({
               </div>
               <p className="cobrowser-jsdialog-hint">
                 {dialogOriginHint(pendingDialog.url)}
+              </p>
+            </div>
+          </div>
+        ) : null}
+        {/* 网页 showDocument 请求的确认卡（未永久授权的站点）。与 JS 弹窗同一张皮：
+            来源 / 路径 / 核对结果 / 执行端下拉（页面没说在哪台就默认与标签页同一台，可改）/ 授权档位。 */}
+        {showDocCardVisible ? (
+          <div className="cobrowser-jsdialog" role="alertdialog" aria-modal="true">
+            <div className="cobrowser-jsdialog-card cobrowser-showdoc-card" tabIndex={-1}>
+              <div className="cobrowser-jsdialog-title">网页请求在 Cocoder 中打开本地路径</div>
+              <p className="cobrowser-jsdialog-msg cobrowser-showdoc-path" title={showDocCard.path}>
+                {showDocCard.path}
+              </p>
+              <p className="cobrowser-showdoc-status">{showDocStatus}</p>
+              <label className="cobrowser-showdoc-row">
+                <span>执行端</span>
+                <select value={showDocCard.deviceId} onChange={(e) => onShowDocDeviceChange(e.target.value)}>
+                  {showDocCard.deviceId && !devices.some((d) => d.deviceId === showDocCard.deviceId) ? (
+                    <option value={showDocCard.deviceId}>{showDocCard.deviceId}</option>
+                  ) : null}
+                  {devices.map((d) => (
+                    <option key={d.deviceId} value={d.deviceId} disabled={!d.online}>
+                      {d.name}
+                      {d.online ? "" : "（离线）"}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="cobrowser-showdoc-row">
+                <span>授权</span>
+                <select
+                  value={showDocCard.grant}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setShowDocCard((c) => (c ? { ...c, grant: v } : c));
+                  }}
+                >
+                  <option value="once">仅本次</option>
+                  <option value="showDocument">永远允许此站点打开本地路径</option>
+                  <option value="*">永远允许此站点的全部操作</option>
+                </select>
+              </label>
+              <div className="cobrowser-jsdialog-actions">
+                <button type="button" className="cobrowser-jsdialog-btn" onClick={cancelShowDoc}>
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="cobrowser-jsdialog-btn cobrowser-jsdialog-btn--primary"
+                  onClick={() => void confirmShowDoc()}
+                  disabled={
+                    showDocCard.resolving ||
+                    !showDocCard.resolved ||
+                    !showDocCard.resolved.exists ||
+                    (showDocCard.resolved.kind !== "file" && showDocCard.resolved.kind !== "dir")
+                  }
+                >
+                  打开
+                </button>
+              </div>
+              <p className="cobrowser-jsdialog-hint">
+                来自 {showDocCard.origin} 的请求
+                {showDocCard.deviceFromPage ? "（页面指定了执行端）" : ""}
+                。永久授权可在浏览器设置的「安全」页撤销。
               </p>
             </div>
           </div>

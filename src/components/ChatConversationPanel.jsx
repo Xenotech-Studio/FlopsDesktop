@@ -71,6 +71,7 @@ import {
   rootIdFor,
   parseRootId,
   pathBasename,
+  pathDirname,
   isPathWithinRoot,
   cocoderListAgentTerminals,
 } from "../cocoder-ui-core/lib/cocoderFs.js";
@@ -1854,6 +1855,15 @@ function ChatConversationPanel({
   /** 预览 tab（VS Code 风格）：树中单击以临时方式打开的 tab 的 key（null=无），标签斜体。同一时刻至多一个，
    *  再单击别的文件原位替换；双击 tab 标题 / 编辑内容 / 双击树节点（不带 preview 再开）→ 转常驻（置 null）。 */
   const [cocoderPreviewFileKey, setCocoderPreviewFileKey] = useState(null);
+  /** 网页 showDocument 请求的路径**不在**已打开的根内时弹的目录选择框（复用 CocoderAddRootModal）：
+   *  { deviceId, dir, target:{ path, kind, selection } }｜null。用户在框里决定加哪个目录为根（预填目标所在目录，
+   *  可删掉末尾几段改开上级），或取消。结果经 cobrowserShowDocResolveRef 回给 CobrowserPane 再回执页面。 */
+  const [cobrowserShowDocPick, setCobrowserShowDocPick] = useState(null);
+  const cobrowserShowDocResolveRef = useRef(null);
+  /** 目录选择框里刚加了根、等这个根在 cocoderRoots 里落地后再打开的目标：{ rootId, deviceId, path, kind, selection }。
+   *  不能在 onAdd 里同步接着开：addCocoderRoot 与 openCocoderFile 各自整桶落库 project_ids，同一拍里后者读到的
+   *  还是旧根列表，会把刚加的根从服务端冲掉。 */
+  const [cocoderOpenAfterRoot, setCocoderOpenAfterRoot] = useState(null);
   /** 对话级偏好：打开文件时是否自动在文件树中定位（选中+滚动）。默认 true=当前行为。跟 openFiles/activeFileKey 同级、随会话生命周期。 */
   const [cocoderAutoSelectInTree, setCocoderAutoSelectInTree] = useState(true);
   /** 目录树展开集合（nodeKey 字符串列表，格式 deviceId\0absPath）：跟 openFiles/activeFile 同级随会话持久化。 */
@@ -1864,7 +1874,7 @@ function ChatConversationPanel({
     devices: cocoderDevices,
     devicesLoaded: cocoderDevicesLoaded,
     refresh: refreshCocoderDevices,
-  } = useCocoderDeviceList({ session, active: chatLayoutMode === "cocoder" });
+  } = useCocoderDeviceList({ session, active: chatLayoutMode === "cocoder" || !!cobrowserShowDocPick });
   const [cocoderAddOpen, setCocoderAddOpen] = useState(false);
   // Git Graph 不再是独立浮层 state：它现在是一条普通 tab（key = git:{deviceId}:{absPath}），
   // 与文件 tab 同住 cocoderOpenFileKeys、一起落库进 open_files（hydrate 按 git: 前缀识别）。
@@ -4422,14 +4432,86 @@ function ChatConversationPanel({
   );
 
   /** tab 右键「在文件树中定位」：递增 nonce 投递目标 {deviceId,path}，驱动当前生效的目录树逐层展开+高亮。 */
-  const revealCocoderFileInTree = useCallback(({ deviceId, path } = {}) => {
+  const revealCocoderFileInTree = useCallback(({ deviceId, path, kind } = {}) => {
     const dev = String(deviceId || "").trim();
     const p = String(path || "").trim();
     if (!dev || !p) return;
     cocoderTreeRevealNonceRef.current += 1;
-    setCocoderTreeReveal({ deviceId: dev, path: p, nonce: cocoderTreeRevealNonceRef.current });
+    // kind:"dir" → 树里定位到该目录后顺手展开它（网页 showDocument 打开文件夹的语义）；文件不带。
+    setCocoderTreeReveal({ deviceId: dev, path: p, ...(kind === "dir" ? { kind: "dir" } : {}), nonce: cocoderTreeRevealNonceRef.current });
   }, []);
   const clearCocoderTreeReveal = useCallback(() => setCocoderTreeReveal(null), []);
+
+  /** 在 Cocoder 里打开一条已确认落在根内的路径：文件 → 切模式 + 开常驻 tab + 定位到行（复用引用 pill 那条路）；
+   *  文件夹 → 切模式 + 树里定位并展开。 */
+  const openCocoderTarget = useCallback(
+    ({ deviceId, path, kind, selection }) => {
+      if (kind === "dir") {
+        switchLeftPaneMode("cocoder");
+        revealCocoderFileInTree({ deviceId, path, kind: "dir" });
+        return true;
+      }
+      if (!isCocoderPathInWorkspace(deviceId, path)) return false;
+      openCocoderRef({
+        deviceId,
+        path,
+        lineStart: selection && selection.lineStart ? selection.lineStart : undefined,
+        lineEnd: selection && selection.lineEnd ? selection.lineEnd : undefined,
+      });
+      return true;
+    },
+    [switchLeftPaneMode, revealCocoderFileInTree, isCocoderPathInWorkspace, openCocoderRef],
+  );
+
+  /** 网页 window.flops.showDocument 经 CobrowserPane 校验（来源授权 / 执行端上 realpath + 根包含判定）后的落地：
+   *    · inRoots      → 直接打开；
+   *    · 不在根内      → **不自动加根**，弹目录选择框，预填目标所在目录（文件则上升到其文件夹），用户可删掉末尾
+   *                     几段改成上级目录再「添加并打开」，或取消。加根之后若目标仍在新根内就顺势打开它。
+   *  返回 Promise<{ success, reason }>，由 CobrowserPane 回执给页面。 */
+  const onCobrowserShowDocument = useCallback(
+    (payload) => {
+      const req = payload && typeof payload === "object" ? payload : {};
+      const dev = String(req.deviceId || "").trim();
+      const p = String(req.path || "").trim();
+      if (!dev || !p) return Promise.resolve({ success: false, reason: "invalid-path" });
+      if (req.inRoots) {
+        const ok = openCocoderTarget({ deviceId: dev, path: p, kind: req.kind, selection: req.selection });
+        return Promise.resolve(ok ? { success: true } : { success: false, reason: "outside-roots" });
+      }
+      // 上一个还没答完就来了新的（理论上不会：每窗口只挂一个，且卡是模态的）→ 先把旧的按取消放掉
+      if (cobrowserShowDocResolveRef.current) {
+        try {
+          cobrowserShowDocResolveRef.current({ success: false, reason: "declined" });
+        } catch (_e) {}
+      }
+      return new Promise((resolve) => {
+        cobrowserShowDocResolveRef.current = resolve;
+        setCobrowserShowDocPick({
+          deviceId: dev,
+          dir: String(req.suggestDir || (req.kind === "dir" ? p : pathDirname(p)) || "").trim(),
+          target: { path: p, kind: req.kind, selection: req.selection || null },
+        });
+      });
+    },
+    [openCocoderTarget],
+  );
+  useEffect(() => {
+    const t = cocoderOpenAfterRoot;
+    if (!t) return;
+    if (!cocoderRoots.some((r) => r.id === t.rootId)) return; // 根还没落地，等下一轮
+    setCocoderOpenAfterRoot(null);
+    openCocoderTarget({ deviceId: t.deviceId, path: t.path, kind: t.kind, selection: t.selection });
+  }, [cocoderRoots, cocoderOpenAfterRoot, openCocoderTarget]);
+  const settleCobrowserShowDocPick = useCallback((result) => {
+    const r = cobrowserShowDocResolveRef.current;
+    cobrowserShowDocResolveRef.current = null;
+    setCobrowserShowDocPick(null);
+    if (r) {
+      try {
+        r(result);
+      } catch (_e) {}
+    }
+  }, []);
   /** tab 右键菜单开关：切换「自动在文件树中定位」对话级偏好。 */
   const toggleCocoderAutoSelectInTree = useCallback(() => setCocoderAutoSelectInTree((v) => !v), []);
 
@@ -8269,6 +8351,8 @@ function ChatConversationPanel({
             reflowSignal={cowriterPaneEffectiveWidthPx}
             session={session}
             onNavStateChange={onCobrowserNavStateChange}
+            cocoderRoots={cocoderRoots}
+            onShowDocument={onCobrowserShowDocument}
           />
           <div
             className="cowriter-doc-pane-resize-handle"
@@ -8279,6 +8363,30 @@ function ChatConversationPanel({
             aria-valuenow={cowriterPaneEffectiveWidthPx}
           />
         </div>
+      ) : null}
+      {isActive && cobrowserShowDocPick ? (
+        <CocoderAddRootModal
+          session={session}
+          devices={cocoderDevices}
+          preferredDeviceIds={[cobrowserShowDocPick.deviceId, ...cocoderPreferredDeviceIds]}
+          initialPath={cobrowserShowDocPick.dir}
+          title="该路径不在已打开的工作区内 —— 选择要添加为工作区根的目录"
+          confirmLabel="添加并打开"
+          ariaLabel="选择要添加为工作区根的目录"
+          onAdd={(dev, absPath) => {
+            const t = cobrowserShowDocPick.target;
+            addCocoderRoot(dev, absPath);
+            switchLeftPaneMode("cocoder");
+            // 目标仍在新根内（且是同一台执行端）→ 等根落地后顺势打开它（见 cocoderOpenAfterRoot）；
+            // 否则新根已激活，停在这一步。
+            const sameDev = dev === cobrowserShowDocPick.deviceId;
+            if (sameDev && t && isPathWithinRoot(t.path, absPath)) {
+              setCocoderOpenAfterRoot({ rootId: rootIdFor(dev, absPath), deviceId: dev, path: t.path, kind: t.kind, selection: t.selection });
+            }
+            settleCobrowserShowDocPick({ success: true });
+          }}
+          onClose={() => settleCobrowserShowDocPick({ success: false, reason: "declined" })}
+        />
       ) : null}
       {isActive && chatLayoutMode === "cocoder" && cocoderAddOpen ? (
         <CocoderAddRootModal

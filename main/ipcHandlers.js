@@ -161,6 +161,30 @@ function registerIpcHandlers(opts) {
     const applied = settings.getAppliedTrustedInsecureOrigins();
     return { origins, applied, needsRestart: !sameOrigins(origins, applied) };
   });
+  // 网页调用外壳 API（window.flops.showDocument）的永久授权表。纯存盘值，改完即生效，不用重启：
+  // 判定发生在渲染层收到请求的那一刻，每次都重新读。
+  const readWebApiGrants = () => settings.normalizeWebApiGrants(settings.readWindowCloseSetting().cobrowserWebApiGrants);
+  ipcMain.handle("core:settings:getCobrowserWebApiGrants", () => ({ grants: readWebApiGrants() }));
+  ipcMain.handle("core:settings:setCobrowserWebApiGrants", (_event, payload) => {
+    const grants = settings.normalizeWebApiGrants(payload && payload.grants);
+    settings.writeWindowCloseSetting({ cobrowserWebApiGrants: grants });
+    return { grants };
+  });
+  /** 追加一条授权：{ origin, scope }（scope = "showDocument" | "*"）。同 origin 合并，"*" 覆盖单项。 */
+  ipcMain.handle("core:settings:grantCobrowserWebApi", (_event, payload) => {
+    const origin = settings.normalizeWebApiOrigin(payload && payload.origin);
+    const scopes = settings.normalizeWebApiScopes(payload && payload.scope);
+    if (!origin || scopes.length === 0) return { grants: readWebApiGrants(), error: "invalid grant" };
+    const grants = settings.normalizeWebApiGrants([...readWebApiGrants(), { origin, scopes, at: Date.now() }]);
+    settings.writeWindowCloseSetting({ cobrowserWebApiGrants: grants });
+    return { grants };
+  });
+  ipcMain.handle("core:settings:revokeCobrowserWebApi", (_event, payload) => {
+    const origin = settings.normalizeWebApiOrigin(payload && payload.origin);
+    const grants = readWebApiGrants().filter((g) => g.origin !== origin);
+    settings.writeWindowCloseSetting({ cobrowserWebApiGrants: grants });
+    return { grants };
+  });
   // 开发者工具增强模式（本机 CDP 调试端口）。与白名单同款三元组：存盘值 / 本次启动生效值 /
   // 要不要重启 —— 命令行开关没有热切的可能，必须让用户看得见这个差。
   ipcMain.handle("core:settings:getCobrowserDevtoolsEnhanced", () => {
