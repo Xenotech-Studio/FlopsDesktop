@@ -4704,13 +4704,16 @@ async function onDialogRequest(req) {
   }
   const q = u.searchParams;
   const win = findWindowByDialogNonce(q.get("n") || "");
-  // 认不出来源（nonce 不匹配 / 窗口已销毁）→ 按取消放行，别把页面吊死。
-  if (!win) return dialogJson({ result: false, reason: "unknown-window" });
-
   // 注：flops-dlg://menu 页面内菜单回调已随 chrome view 迁移删除。本协议现在服务两个 host：
   //   flops-dlg://ask            页面 alert/confirm/prompt 的同步阻塞通道（见 DIALOG_OVERRIDE_JS）
   //   flops-dlg://show-document  网页请求「在 Cocoder 打开本地路径」（异步 fetch，见 WEB_API_JS）
-  if (u.host === "show-document") return onShowDocumentRequest(req, u, win);
+  // 两个 host 的应答形状不同（ask → {result}，show-document → {success}），认不出窗口时各按各的形状回。
+  if (u.host === "show-document") {
+    if (!win) return dialogJson({ success: false, reason: "unknown-window" });
+    return onShowDocumentRequest(req, u, win);
+  }
+  // 认不出来源（nonce 不匹配 / 窗口已销毁）→ 按取消放行，别把页面吊死。
+  if (!win) return dialogJson({ result: false, reason: "unknown-window" });
 
   const type = String(q.get("t") || "confirm");
   const policy = String(q.get("p") || "ask");

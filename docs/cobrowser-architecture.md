@@ -1,6 +1,7 @@
 # Cobrowser（browser use）架构设计
 
 > 内建浏览器（browser use / Cobrowser）的架构定位、资源模型、协议通路与归属权设计。
+> 网页 → 外壳的对外协议（`window.flops.showDocument`，网页请求在 Cocoder 打开本地路径）另见 [cobrowser-web-api.md](./cobrowser-web-api.md)。
 > 本文是权威设计说明；实现散落在 `main/browserView.js`（资源宿主）、`python_core/shared/service/browser_bridge.py`（执行端桥接客户端）、`bridge/preload.js`（渲染层 IPC）、`src/components/CobrowserPane.jsx`（消费者 UI——**唯一**的浏览器入口，见第一节）、以及后端 `backend/tools/tool_defs.py` + `server.py`（Agent 工具与路由）。
 
 ## 一、架构定位：浏览器是 executor 上的一种本地资源
