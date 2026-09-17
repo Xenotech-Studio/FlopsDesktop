@@ -4570,7 +4570,7 @@ function ChatConversationPanel({
    *  local_read_file，那一步受执行端自己的 workspace_root / 权限口径约束，与主进程 realpath 那次核对不是一回事：
    *  文件确实存在但执行端拒读 → 以前就是"切到了 Cocoder、tab 打不开 / 什么都没打开"。所以切模式之前先拿同一条
    *  口径预检一次（文件 stat_file / 目录 list_files），预检不过就原地不动、把原因回给页面。
-   *  返回 Promise<{ success, reason?, kind? }>；文件 → 常驻 tab + 定位到行；文件夹 → 树里定位并展开。 */
+   *  返回 Promise<{ success, reason?, kind? }>；文件 → 常驻 tab + 定位到行 + 树里定位；文件夹 → 树里定位并展开。 */
   const openCocoderTarget = useCallback(
     async ({ deviceId, path, kind, selection }) => {
       if (!isCocoderPathInWorkspace(deviceId, path)) return { success: false, reason: "outside-roots" };
@@ -4600,9 +4600,20 @@ function ChatConversationPanel({
         lineStart: selection && selection.lineStart ? selection.lineStart : undefined,
         lineEnd: selection && selection.lineEnd ? selection.lineEnd : undefined,
       });
+      // 文件也得在树里定位。openCocoderRef 只把 activeFile 交给树，树那头是"activeFile → selectedKey"按绝对路径
+      // 同步：(a) 祖先目录没展开时那一行根本不在 DOM 里，选中了也看不见；(b) key 用的是请求写法（/cloud/…），
+      // 树的行是执行端列出来的 realpath（/mnt/cloud/…），永远对不上。用户手点树里的文件没这两个问题（祖先必然
+      // 已展开、路径就是列出来的那条），所以只有 showDocument 这条路"文件开了、树没动"。走与文件夹同一条
+      // reveal：按名字逐层展开祖先 → 选中 → 滚动 → 贴行气泡。尊重「自动在文件树中定位」偏好（关了就不动树）。
+      // 非致命：文件已经开成 tab 了，树定位失败只是少了高亮，不影响 success；等结果只为留一行 warn。
+      if (cocoderAutoSelectInTree) {
+        void revealCocoderFileInTree({ deviceId, path, kind: "file" }, { wait: true, callout: true }).then((r) => {
+          if (!r || !r.ok) console.warn("[cocoder] showDocument 打开文件后树定位未成功:", r && r.reason);
+        });
+      }
       return { success: true, kind: "file" };
     },
-    [session, switchLeftPaneMode, revealCocoderFileInTree, isCocoderPathInWorkspace, openCocoderRef],
+    [session, switchLeftPaneMode, revealCocoderFileInTree, isCocoderPathInWorkspace, openCocoderRef, cocoderAutoSelectInTree],
   );
 
   /** 网页 window.flops.showDocument 经 CobrowserPane 校验（来源授权 / 执行端上 realpath + 根包含判定）后的落地：
