@@ -4505,14 +4505,21 @@ function ChatConversationPanel({
   /** tab 右键「在文件树中定位」：递增 nonce 投递目标 {deviceId,path}，驱动当前生效的目录树逐层展开+高亮。 */
   /** 等一次 reveal 的结果：{ nonce, resolve, timer }。树定位完成（或失败）经 clearCocoderTreeReveal(result) 回来。 */
   const cocoderTreeRevealWaitRef = useRef(null);
-  const revealCocoderFileInTree = useCallback(({ deviceId, path, kind } = {}, { wait = false, timeoutMs = 8000 } = {}) => {
+  const revealCocoderFileInTree = useCallback(({ deviceId, path, kind } = {}, { wait = false, timeoutMs = 8000, callout = false } = {}) => {
     const dev = String(deviceId || "").trim();
     const p = String(path || "").trim();
     if (!dev || !p) return wait ? Promise.resolve({ ok: false, reason: "invalid" }) : undefined;
     cocoderTreeRevealNonceRef.current += 1;
     const nonce = cocoderTreeRevealNonceRef.current;
     // kind:"dir" → 树里定位到该目录后顺手展开它（网页 showDocument 打开文件夹的语义）；文件不带。
-    setCocoderTreeReveal({ deviceId: dev, path: p, ...(kind === "dir" ? { kind: "dir" } : {}), nonce });
+    // callout → 树在那一行下面贴一个带尖角的小气泡说"已定位（并展开）"：替别人做的定位才需要这句说明。
+    setCocoderTreeReveal({
+      deviceId: dev,
+      path: p,
+      ...(kind === "dir" ? { kind: "dir" } : {}),
+      ...(callout ? { callout: true } : {}),
+      nonce,
+    });
     if (!wait) return undefined;
     // 需要结果的调用方（showDocument 打开文件夹）：树 onRevealed 回报即 resolve；树迟迟不回（没挂、没根）按超时算失败。
     return new Promise((resolve) => {
@@ -4566,15 +4573,13 @@ function ChatConversationPanel({
         // 树说没定位到（不在树里 / 列目录失败 / 超时）→ 切回原模式并报错，不留"切了但什么都没开"。
         const prevMode = chatLayoutModeRef.current;
         switchLeftPaneMode("cocoder");
-        const r = await revealCocoderFileInTree({ deviceId, path, kind: "dir" }, { wait: true });
+        // callout：可见反馈由树自己贴在那一行下面（带尖角的小气泡），不再飘全局 toast——那个在屏幕角落，
+        // 与"定位到了哪一行"这件事毫无空间关系。
+        const r = await revealCocoderFileInTree({ deviceId, path, kind: "dir" }, { wait: true, callout: true });
         if (!r || !r.ok) {
           if (prevMode && prevMode !== "cocoder") switchLeftPaneMode(prevMode);
           return { success: false, reason: r && r.reason === "root-not-found" ? "outside-roots" : "open-failed" };
         }
-        const name = pathBasename(path) || path;
-        setCocoderRefToast(`已在目录树中定位并展开「${name}」`);
-        if (cocoderRefToastTimerRef.current) clearTimeout(cocoderRefToastTimerRef.current);
-        cocoderRefToastTimerRef.current = setTimeout(() => setCocoderRefToast(null), 3200);
         return { success: true, kind: "dir" };
       }
       openCocoderRef({
