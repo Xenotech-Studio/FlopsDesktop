@@ -2876,8 +2876,9 @@ class RuntimeService:
         既有，这里只是把一条"非子进程型"事件塞进去，服务端唯一需要认的新东西是 kind 字段
         （据它换一套渲染文案，见 backend/conversation_system/task_events.py）。
 
-        两个阶段各发一条，**task_id 必须不同**：服务端的 SETNX 去重是按 task_id 做的，
-        同 id 的第二条会被当作重连重发直接丢弃。
+        两个阶段各发一条、**task_id 相同**（started / done 共用同一 id）：前端「运行中后台任务」
+        圆点按 task_id 配对（running 点亮、终态按同一 id 熄灭），两阶段必须同 id 才能配上。
+        服务端 SETNX 去重已改为按 (task_id, phase) 复合键，同 id 两阶段都能处理、done 不会被丢。
 
         主进程侧是 fire-and-forget：这里返回什么它都不看。未登录/WS 未连时静默丢弃——
         下载本身照常完成，只是 agent 收不到通知，不该因此让下载失败。

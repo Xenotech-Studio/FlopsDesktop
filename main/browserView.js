@@ -4466,10 +4466,12 @@ function ensureDownloadHandler() {
       try {
         receivedBytes = Number(item.getReceivedBytes()) || 0;
       } catch (_e3) {}
-      // ② 完成阶段。**task_id 必须与 started 那条不同**：服务端按 task_id 做 SETNX 幂等去重，
-      //    同 id 的第二条会被当成"重连重发"直接丢掉，两阶段就变成一阶段。
+      // ② 完成阶段。**task_id 必须与 started 那条相同**（都用 id）：前端「运行中后台任务」圆点
+      //    （tab ⏳）按 task_id 配对——running 增量点亮、终态增量按同一 id 熄灭。曾用 `${id}-done`
+      //    让两阶段 id 不同，导致 started 点亮的 bdl-X 永远等不到匹配的熄灭增量、tab 一直转圈。
+      //    服务端 SETNX 去重已改为按 (task_id, phase) 复合键，同 id 两阶段都能处理、不会被当重发丢弃。
       reportDownloadEvent({
-        taskId: `${id}-done`,
+        taskId: id,
         phase: "done",
         conversationId: gkey,
         url,
