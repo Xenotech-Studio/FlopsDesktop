@@ -525,6 +525,7 @@ function readWindowCloseSetting() {
         floatBallPosByStyle: undefined,
         floatBallStyle: "orb",
         quickOpenGlobalPrimaryAccelerator: DEFAULT_PRIMARY,
+        forceDisableGpuAccel: false,
       };
     const raw = fs.readFileSync(p, "utf8");
     const data = JSON.parse(raw);
@@ -553,6 +554,9 @@ function readWindowCloseSetting() {
       floatBallStyle:
         typeof data.floatBallStyle === "string" && data.floatBallStyle.trim() ? data.floatBallStyle.trim() : "orb",
       quickOpenGlobalPrimaryAccelerator: resolvePrimaryFromSettings(data),
+      // composer 性能诊断的 GPU A/B 对比开关：true 时 main.js 顶部跳过强制开 GPU 的三条 flag，
+      // 改走 app.disableHardwareAcceleration()。必须在 app.whenReady 之前读到，见 main.js。
+      forceDisableGpuAccel: data.forceDisableGpuAccel === true,
     };
   } catch (_error) {
     return {
@@ -576,6 +580,7 @@ function readWindowCloseSetting() {
       floatBallPosByStyle: undefined,
       floatBallStyle: "orb",
       quickOpenGlobalPrimaryAccelerator: DEFAULT_PRIMARY,
+      forceDisableGpuAccel: false,
     };
   }
 }

@@ -16,7 +16,7 @@ import {
   buildSlateDocumentFromUserMessageContent,
   refPillJumpFields,
 } from "../flops-chat-ui/composerHydrateFromUserMessage.js";
-import { setImeComposing as reportImeComposing } from "../lib/composerPerfDebug.js";
+import { setImeComposing as reportImeComposing, noteComposerOnChange } from "../lib/composerPerfDebug.js";
 
 /**
  * 聊天输入框：替代 <textarea> 的最小富文本编辑器，支持两种 inline-void pill：
@@ -545,6 +545,9 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
   }, [refNotice]);
 
   const reportChange = useCallback(() => {
+    // 诊断计数器（O(1)，enabled=false 时内部也只是两次自增，见 composerPerfDebug.js）：实测
+    // "IME 组合期间我们的状态更新触发了几次"，不靠代码读出来的猜测。
+    noteComposerOnChange(imeComposingRef.current);
     refLifecycle.reconcile();
     if (typeof onChange !== "function") return;
     const text = extractTextFromValue(editor.children);

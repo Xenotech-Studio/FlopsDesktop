@@ -445,7 +445,29 @@ function registerIpcHandlers(opts) {
         windowInfo = null;
       }
     }
-    return { gpuFeatureStatus, gpuBasicInfo, gpuProcessGoneCount, window: windowInfo };
+    const forceDisableGpuAccel = Boolean(settings.readWindowCloseSetting().forceDisableGpuAccel);
+    return { gpuFeatureStatus, gpuBasicInfo, gpuProcessGoneCount, forceDisableGpuAccel, window: windowInfo };
+  });
+  /** composer 性能诊断：渲染/GPU/主进程的 CPU%、渲染进程内存，轻量轮询用（2s 一拍，见 composerPerfDebug.js）。 */
+  ipcMain.handle("app:diag:appMetrics", async () => {
+    try {
+      return app.getAppMetrics ? app.getAppMetrics() : [];
+    } catch (_e) {
+      return [];
+    }
+  });
+  /** composer 性能诊断的 GPU A/B 对比开关：只读当前状态，供设置页显示"当前是否处于禁用硬件加速模式"。 */
+  ipcMain.handle("app:diag:getGpuAccelOverride", () => {
+    return { forceDisableGpuAccel: Boolean(settings.readWindowCloseSetting().forceDisableGpuAccel) };
+  });
+  /** 持久化 GPU A/B 开关并立刻重启生效——必须在下次启动的 app.whenReady 之前读到这个标记位
+   *  （main.js 顶部），所以这里直接同步写盘，不走渲染端那条 150ms 防抖的 localSettings 通道，
+   *  避免"点了重启，标记位还没落盘"的竞态。 */
+  ipcMain.handle("app:diag:setGpuAccelOverrideAndRelaunch", async (_event, payload) => {
+    const next = Boolean(payload && payload.disabled);
+    settings.writeWindowCloseSetting({ forceDisableGpuAccel: next });
+    await relaunchApp();
+    return { ok: true, forceDisableGpuAccel: next };
   });
   ipcMain.handle("core:chat:listConversations", async () => requestRuntimeWithAutoStart("/core/chat/conversations"));
   ipcMain.handle("core:chat:getConversation", async (_event, payload) => {

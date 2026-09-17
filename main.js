@@ -25,10 +25,22 @@ const browserView = require("./main/browserView");
 const { warmupMacosFilesystemPrivacyProbes } = require("./main/macosFilesystemPrivacyProbe");
 
 // GPU 加速: Electron 默认 blocklist 会关掉 M 芯片的硬件合成，强制软件渲染
-// 导致 FlowTask 画布平移/网页渲染严重卡顿；三条 flag 恢复 Metal 硬件路径
-app.commandLine.appendSwitch("ignore-gpu-blocklist");
-app.commandLine.appendSwitch("enable-gpu-rasterization");
-app.commandLine.appendSwitch("enable-oop-rasterization");
+// 导致 FlowTask 画布平移/网页渲染严重卡顿；三条 flag 恢复 Metal 硬件路径。
+//
+// 但这三条 flag 是"无视黑名单强制开 GPU"——如果某台机器的驱动本身有问题（黑名单本来就是为了
+// 保护这类机器），强制打开反而更容易撞上 GPU 进程崩溃，崩溃后 Chromium 会在本次运行内自动永久
+// 回退软件渲染，是"只有这个 app 卡、其它软件不卡"的可疑成因之一（见 composerPerfDebug.js）。
+// 设置页「输入框性能诊断」下有一个临时 A/B 对比开关：用户点一下就持久化这个标记位并重启，
+// 下次启动这里读到就整个跳过强制开 GPU，改走官方 API 彻底关掉硬件加速（比裸 --disable-gpu
+// 更彻底，一并挡掉 GPU 进程本身），拿"关掉后还卡不卡"当铁证，不用去解读一堆遥测数字。
+const forceDisableGpuAccel = Boolean(settings.readWindowCloseSetting().forceDisableGpuAccel);
+if (forceDisableGpuAccel) {
+  app.disableHardwareAcceleration();
+} else {
+  app.commandLine.appendSwitch("ignore-gpu-blocklist");
+  app.commandLine.appendSwitch("enable-gpu-rasterization");
+  app.commandLine.appendSwitch("enable-oop-rasterization");
+}
 
 // 内建浏览器的「安全上下文白名单」：把用户点名的 http origin 交给 Chromium 当作安全来源。
 //

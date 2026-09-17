@@ -365,6 +365,13 @@ contextBridge.exposeInMainWorld("flopsCore", {
   windowGetMaximized: () => ipcRenderer.invoke("app:window:getMaximized"),
   /** composer 性能诊断用：GPU 硬件加速特性状态 + 窗口缩放/最大化/全屏（见 lib/composerPerfDebug.js） */
   getMachineDiagSnapshot: () => ipcRenderer.invoke("app:diag:machineSnapshot"),
+  /** composer 性能诊断：渲染/GPU/主进程 CPU%、内存，轻量轮询用 */
+  getAppMetrics: () => ipcRenderer.invoke("app:diag:appMetrics"),
+  /** composer 性能诊断的 GPU A/B 对比开关：只读当前是否处于"已禁用硬件加速"状态 */
+  getGpuAccelOverride: () => ipcRenderer.invoke("app:diag:getGpuAccelOverride"),
+  /** 持久化 GPU A/B 开关并立刻重启生效（对比"关掉硬件加速还卡不卡"） */
+  setGpuAccelOverrideAndRelaunch: (disabled) =>
+    ipcRenderer.invoke("app:diag:setGpuAccelOverrideAndRelaunch", { disabled: Boolean(disabled) }),
   /** CoWriter：主窗口小于预设时放大（退出 CoWriter 不缩小） */
   ensureCowriterLayoutSize: () => ipcRenderer.invoke("app:window:ensureCowriterLayoutSize"),
   onWindowMaximizedState: (cb) => {
