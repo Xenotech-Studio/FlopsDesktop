@@ -4503,15 +4503,47 @@ function ChatConversationPanel({
   );
 
   /** tab 右键「在文件树中定位」：递增 nonce 投递目标 {deviceId,path}，驱动当前生效的目录树逐层展开+高亮。 */
-  const revealCocoderFileInTree = useCallback(({ deviceId, path, kind } = {}) => {
+  /** 等一次 reveal 的结果：{ nonce, resolve, timer }。树定位完成（或失败）经 clearCocoderTreeReveal(result) 回来。 */
+  const cocoderTreeRevealWaitRef = useRef(null);
+  const revealCocoderFileInTree = useCallback(({ deviceId, path, kind } = {}, { wait = false, timeoutMs = 8000 } = {}) => {
     const dev = String(deviceId || "").trim();
     const p = String(path || "").trim();
-    if (!dev || !p) return;
+    if (!dev || !p) return wait ? Promise.resolve({ ok: false, reason: "invalid" }) : undefined;
     cocoderTreeRevealNonceRef.current += 1;
+    const nonce = cocoderTreeRevealNonceRef.current;
     // kind:"dir" → 树里定位到该目录后顺手展开它（网页 showDocument 打开文件夹的语义）；文件不带。
-    setCocoderTreeReveal({ deviceId: dev, path: p, ...(kind === "dir" ? { kind: "dir" } : {}), nonce: cocoderTreeRevealNonceRef.current });
+    setCocoderTreeReveal({ deviceId: dev, path: p, ...(kind === "dir" ? { kind: "dir" } : {}), nonce });
+    if (!wait) return undefined;
+    // 需要结果的调用方（showDocument 打开文件夹）：树 onRevealed 回报即 resolve；树迟迟不回（没挂、没根）按超时算失败。
+    return new Promise((resolve) => {
+      const prev = cocoderTreeRevealWaitRef.current;
+      if (prev) {
+        clearTimeout(prev.timer);
+        prev.resolve({ ok: false, reason: "superseded" });
+      }
+      const entry = {
+        nonce,
+        resolve,
+        timer: setTimeout(() => {
+          if (cocoderTreeRevealWaitRef.current === entry) {
+            cocoderTreeRevealWaitRef.current = null;
+            resolve({ ok: false, reason: "timeout" });
+          }
+        }, timeoutMs),
+      };
+      cocoderTreeRevealWaitRef.current = entry;
+    });
   }, []);
-  const clearCocoderTreeReveal = useCallback(() => setCocoderTreeReveal(null), []);
+  /** 树的 onRevealed：清 reveal 状态；带结果（{ ok, reason, absPath }）时叫醒等它的人。老树不传参也照常清。 */
+  const clearCocoderTreeReveal = useCallback((result) => {
+    setCocoderTreeReveal(null);
+    const w = cocoderTreeRevealWaitRef.current;
+    if (w) {
+      cocoderTreeRevealWaitRef.current = null;
+      clearTimeout(w.timer);
+      w.resolve(result && typeof result === "object" ? result : { ok: true });
+    }
+  }, []);
 
   /** 在 Cocoder 里打开一条路径 —— **原子**：先确认能打开，再切模式。
    *
@@ -4530,8 +4562,19 @@ function ChatConversationPanel({
         return { success: false, reason: showDocReasonFromError(e) };
       }
       if (kind === "dir") {
+        // 文件夹的"打开" = 目录树里定位并展开。树只有切到 Cocoder 才挂载，所以先切、再等树回报；
+        // 树说没定位到（不在树里 / 列目录失败 / 超时）→ 切回原模式并报错，不留"切了但什么都没开"。
+        const prevMode = chatLayoutModeRef.current;
         switchLeftPaneMode("cocoder");
-        revealCocoderFileInTree({ deviceId, path, kind: "dir" });
+        const r = await revealCocoderFileInTree({ deviceId, path, kind: "dir" }, { wait: true });
+        if (!r || !r.ok) {
+          if (prevMode && prevMode !== "cocoder") switchLeftPaneMode(prevMode);
+          return { success: false, reason: r && r.reason === "root-not-found" ? "outside-roots" : "open-failed" };
+        }
+        const name = pathBasename(path) || path;
+        setCocoderRefToast(`已在目录树中定位并展开「${name}」`);
+        if (cocoderRefToastTimerRef.current) clearTimeout(cocoderRefToastTimerRef.current);
+        cocoderRefToastTimerRef.current = setTimeout(() => setCocoderRefToast(null), 3200);
         return { success: true, kind: "dir" };
       }
       openCocoderRef({
