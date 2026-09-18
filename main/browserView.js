@@ -3479,6 +3479,20 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
     _dialogHooked: false,
     _pageEnabled: false,
     _pageEnablePromise: null,
+    /** 建窗 bootstrap（about:blank → CDP 注册 → 目标 URL，见 bootstrapWindow）的 promise 与完成标记。
+     *  bootstrap 未完成前**不许**从外部对这个 wc 直接 loadURL —— 走 requestNavigation。 */
+    _bootstrap: null,
+    _bootstrapDone: false,
+    /** bootstrap 期间被 requestNavigation 记下的地址：注册完成后由 bootstrap 代为发出（替代建窗时的目标）。 */
+    _pendingNavUrl: null,
+    /** Page.addScriptToEvaluateOnNewDocument 三份脚本**全部确认注册**的时刻；0 = 尚未 / 失败。
+     *  did-navigate 的兜底补注入据此判断该文档是否已被 CDP 注册覆盖（见 createWindow 里那段监听）。 */
+    _newDocScriptsAt: 0,
+    /** 最近一次顶层非同文档导航的**发起**时刻（did-start-navigation）。与 _newDocScriptsAt 比较：
+     *  发起早于注册完成的导航，其文档可能先于注册创建 → 需要兜底补注入。 */
+    _lastNavStartAt: 0,
+    /** 顶层非同文档导航的发起计数。bootstrap 用它判断「about:blank 之后有没有别人插进来导航」。 */
+    _navSeq: 0,
     /** 注入脚本用它向主进程表明"我是哪个窗口"。每窗一份、随机，避免别的窗口冒名应答。 */
     _dialogNonce: crypto.randomBytes(16).toString("hex"),
     /** agent 预声明策略被就地应答掉的最近一条（供工具返回值留痕）。 */
@@ -3503,6 +3517,9 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
   try {
     wc.debugger.on("detach", () => {
       win.debuggerAttached = false;
+      // 会话没了，addScriptToEvaluateOnNewDocument 的注册也随之作废：之后的新文档只能靠
+      // did-navigate 兜底补注入（见 injectNewDocumentScriptsLate），把「已注册」标记清掉让它接管。
+      win._newDocScriptsAt = 0;
       // detach 之后 CDP 不再接管，挂起的对话框也就无从应答；清干净，别让 UI 显示一个
       // 点了没反应的确认条。
       clearDialogTimer(win);
@@ -3549,6 +3566,23 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
   // 顶层换了文档：发起 showDocument 的那个页面已经不在了，挂着的请求按中止放行（查看端的卡也随之消失）。
   // 只挂 did-navigate（新文档），同文档的 hash 导航不算。
   wc.on("did-navigate", () => abortShowDocument(win, "navigated"));
+  // 注入兜底（见 injectNewDocumentScriptsLate）：记下每次顶层新文档导航的**发起**时刻，提交时与
+  // CDP 注册完成时刻比较 —— 发起早于注册的导航，其文档可能在注册之前就创建了（同进程：文档创建
+  // 早于注册；跨进程：推测 RFH 在发起时就已挂上 CDP 会话、拿不到之后才注册的脚本），那份文档
+  // addScriptToEvaluateOnNewDocument 覆盖不到，只能事后补。判据取「发起」而不是「提交」是刻意
+  // 保守：多补一次是幂等空转，漏补一次就是 window.flops 不存在 / 弹原生 alert。
+  wc.on("did-start-navigation", (details) => {
+    const d = details && typeof details === "object" ? details : {};
+    if (d.isMainFrame === false || d.isSameDocument) return;
+    win._lastNavStartAt = nowMs();
+    win._navSeq += 1;
+  });
+  wc.on("did-navigate", (_e, navUrl) => {
+    const u = String(navUrl || "");
+    if (!u || u.startsWith("about:")) return; // about:blank 上没有页面脚本，无需注入
+    if (win._newDocScriptsAt > 0 && win._lastNavStartAt >= win._newDocScriptsAt) return; // 注册在先，CDP 已覆盖
+    void injectNewDocumentScriptsLate(win, u);
+  });
   wc.on("did-navigate-in-page", onNav);
   wc.on("did-start-loading", onNav);
   wc.on("did-stop-loading", onNav);
@@ -3621,35 +3655,132 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
   applyZoom(win);
 
   const target = url && String(url).trim() ? String(url).trim() : HOME_URL;
-  // **必须在 loadURL 之前把覆盖注册好**：addScriptToEvaluateOnNewDocument 只对**注册之后创建的
-  // 文档**生效（实测：注册晚于加载开始时，那个文档不受保护，页面照样弹原生框）。
-  // 而 Page.enable 在**尚未加载任何文档**的 view 上会**永久挂住**（也是实测踩到的），
-  // 所以顺序只能是：about:blank → attach → Page.enable → addScript → 目标 URL。三步缺一不可。
-  void (async () => {
-    try {
-      await wc.loadURL("about:blank");
-      if (ensureDebugger(win)) {
-        await ensureDebuggerReady(win);
-        await cdpBounded(win, "Page.addScriptToEvaluateOnNewDocument", { source: DIALOG_OVERRIDE_JS(win._dialogNonce) }, 2000);
-        win._dialogOverrideInstalled = true;
-        // 网页 → 外壳的公开 API（window.flops.showDocument）。与对话框覆盖同一条特权协议回主进程，
-        // 只在顶层 frame 安装。见 WEB_API_JS / onShowDocumentRequest。
-        await cdpBounded(win, "Page.addScriptToEvaluateOnNewDocument", { source: WEB_API_JS(win._dialogNonce) }, 2000);
-        // 默认 color-scheme 兜底：未声明 color-scheme 的网页，其默认滚动条/表单控件跟随外壳亮暗
-        //（prefers-color-scheme 已由 nativeTheme.themeSource 跟随外壳）。不覆盖页面自己的声明。见 COLOR_SCHEME_DEFAULT_JS。
-        await cdpBounded(win, "Page.addScriptToEvaluateOnNewDocument", { source: COLOR_SCHEME_DEFAULT_JS }, 2000);
-        // 注：⋮ 缩放菜单 / 设置弹窗已迁到独立的 chrome view（见 chromeView / CobrowserChromeRoot），
-        // 不再往页面里注入任何菜单脚本（页面零感知、PDF/错误页同样可用）。
-      }
-    } catch (_e) {
-      // 注入失败不阻断建窗：CDP 兜底层仍能读到对话框消息（只是原生 sheet 会残留）
-    }
-    try {
-      wc.loadURL(normalizeUrl(target));
-    } catch (_e) {}
-  })();
+  win._bootstrap = bootstrapWindow(win, target);
   markWindowDirty(id); // 先登记；url/title 由随后的 onNav 补齐
   return win;
+}
+
+/** 注入到每个新文档的三份脚本（document-start，早于页面脚本）。顺序即注册顺序。
+ *   · 对话框覆盖（alert/confirm/prompt → 我们自己的弹窗），见 DIALOG_OVERRIDE_JS；
+ *   · 网页 → 外壳的公开 API（window.flops.showDocument），只装顶层 frame，见 WEB_API_JS；
+ *   · 默认 color-scheme 兜底（不覆盖页面自己的声明），见 COLOR_SCHEME_DEFAULT_JS。
+ *  三份都是幂等的（各自有 installed 标记），所以 CDP 注册与事后补注入可以叠加而不打架。
+ *  注：⋮ 缩放菜单 / 设置弹窗已迁到独立的 chrome view（见 chromeView / CobrowserChromeRoot），
+ *  不再往页面里注入任何菜单脚本（页面零感知、PDF/错误页同样可用）。 */
+function newDocumentScripts(win) {
+  return [DIALOG_OVERRIDE_JS(win._dialogNonce), WEB_API_JS(win._dialogNonce), COLOR_SCHEME_DEFAULT_JS];
+}
+
+/** 经 CDP 把三份脚本注册到「之后创建的每个文档」。**全部确认注册**才返回 true 并记下时刻。
+ *
+ *  cdpBounded 超时/出错都**不抛**（返回 {__timeout}/{__error}），此前这里的调用一律不看返回值——
+ *  注册没落地也照样往下走去 loadURL(目标)，而且一个字不吭。现在按返回值判定并打日志：
+ *  注册失败的文档由 did-navigate 的兜底补注入接住（见 injectNewDocumentScriptsLate）。 */
+async function installNewDocumentScripts(win) {
+  const results = [];
+  for (const source of newDocumentScripts(win)) {
+    results.push(await cdpBounded(win, "Page.addScriptToEvaluateOnNewDocument", { source }, 2000));
+  }
+  const failed = results.filter((r) => !r || r.__timeout || r.__error || !r.identifier);
+  if (failed.length) {
+    console.warn(
+      `[browser] addScriptToEvaluateOnNewDocument on ${win.id}: ${failed.length}/${results.length} not confirmed ` +
+        `(${failed.map((r) => (r && (r.__error || (r.__timeout ? "timeout" : "no identifier"))) || "empty").join("; ")}); ` +
+        `falling back to late injection on did-navigate`,
+    );
+    return false;
+  }
+  win._newDocScriptsAt = nowMs();
+  return true;
+}
+
+/** 建窗 bootstrap：about:blank → attach → Page.enable → addScript ×3 → 目标 URL。
+ *
+ *  **必须在 loadURL(目标) 之前把脚本注册好**：addScriptToEvaluateOnNewDocument 只对**注册之后创建的
+ *  文档**生效（实测：注册晚于加载开始时，那个文档不受保护，页面照样弹原生框）。
+ *  而 Page.enable 在**尚未加载任何文档**的 view 上会**永久挂住**（也是实测踩到的），
+ *  所以顺序只能是：about:blank → attach → Page.enable → addScript → 目标 URL。三步缺一不可。
+ *
+ *  **这条链在建窗后是异步跑的，任何人都不能在它跑完之前对这个 wc 发导航。** loadURL 的 promise
+ *  一看到主 frame 开始了另一次导航就以 ERR_ABORTED 拒绝 —— 于是 `await loadURL("about:blank")`
+ *  抛出、直接跳过整段注册，末尾那句 loadURL(目标) 又把外来那次导航冲掉：结果是**页面没注入且
+ *  落到旧地址**。此前 navigate 命令恢复一个已死窗口（ensureSession → createWindow）后紧接着就
+ *  直接 loadURL，踩的正是这条（独立探针可稳定复现）。外部导航请走 requestNavigation：
+ *  bootstrap 未完成时它只把地址记成 override，由这里在注册完成后**只发一次**导航。
+ *
+ *  返回的 promise 在目标 URL **已发出**（不是已加载完）时 resolve，永不 reject。 */
+async function bootstrapWindow(win, target) {
+  const wc = win.view.webContents;
+  let blankAborted = false;
+  let navSeqAfterBlank = -1; // about:blank 加载完时的导航计数；-1 = 没走到那一步
+  try {
+    await wc.loadURL("about:blank");
+    navSeqAfterBlank = win._navSeq;
+    if (ensureDebugger(win)) {
+      await ensureDebuggerReady(win);
+      if (!win._pageEnabled) console.warn(`[browser] Page.enable on ${win.id} not confirmed within budget; registering scripts anyway`);
+      await installNewDocumentScripts(win);
+    } else {
+      console.warn(`[browser] debugger attach failed on ${win.id}; page scripts will only be injected late (did-navigate)`);
+    }
+  } catch (e) {
+    // 注入失败不阻断建窗：CDP 兜底层仍能读到对话框消息（只是原生 sheet 会残留），
+    // 且 did-navigate 兜底会把三份脚本事后补进去。
+    const msg = String((e && e.message) || e);
+    blankAborted = /ERR_ABORTED/.test(msg);
+    if (!wc.isDestroyed()) console.warn(`[browser] bootstrap of ${win.id} interrupted: ${msg}`);
+  }
+  // 以下到 loadURL 之间不能有 await：requestNavigation 依赖「_bootstrapDone 翻真」与「消费
+  // _pendingNavUrl」处在同一个同步段里，否则会漏掉恰好落在中间的那次请求。
+  win._bootstrapDone = true;
+  const override = win._pendingNavUrl;
+  win._pendingNavUrl = null;
+  if (wc.isDestroyed()) return;
+  let dest = target;
+  if (override) {
+    dest = override;
+    win.requestedUrl = String(override); // 建窗请求的地址已被这次导航替代（见字段注释）
+  } else if (blankAborted || (navSeqAfterBlank >= 0 && win._navSeq !== navSeqAfterBlank)) {
+    // 有外来的导航插了进来（不经 requestNavigation 的直接 loadURL）：要么打断了 about:blank，
+    // 要么落在 about:blank 之后、注册完成之前。那次导航表达的才是最新意图，别再用建窗时的目标
+    // 把它冲掉。它的文档由 did-navigate 兜底补注入。
+    return;
+  }
+  try {
+    wc.loadURL(normalizeUrl(dest));
+  } catch (_e) {}
+}
+
+/** 对某窗口发一次导航，**尊重 bootstrap 的顺序**（为什么必须尊重见 bootstrapWindow）。
+ *  bootstrap 未完成 → 记成 override，由 bootstrap 在注册完成后代发；返回的 promise 在那次导航
+ *  已发出时 resolve。已完成 → 直接 loadURL。两种情况调用方都可以紧接着 waitForIdle。 */
+function requestNavigation(win, url) {
+  if (!win._bootstrapDone) {
+    win._pendingNavUrl = String(url || "");
+    return win._bootstrap || Promise.resolve();
+  }
+  try {
+    win.view.webContents.loadURL(normalizeUrl(url));
+  } catch (_e) {}
+  return Promise.resolve();
+}
+
+/** 兜底：把三份新文档脚本**事后**注入到已提交的顶层文档里（主世界 executeJavaScript）。
+ *
+ *  只在 CDP 注册覆盖不到这份文档时才走到这里（判据见 createWindow 里的 did-navigate 监听）：
+ *  注册失败/超时、bootstrap 被外来导航打断、或该导航发起早于注册完成。它比 document-start 晚
+ *  （页面 head 里的内联脚本可能已经跑过），所以是安全网而不是主路径 —— 但对「页面启动后再查
+ *  window.flops」「稍后才调 confirm」这类常见用法足够。三份脚本各自幂等，重复注入是空转。 */
+async function injectNewDocumentScriptsLate(win, url) {
+  const wc = win.view.webContents;
+  if (!wc || wc.isDestroyed()) return;
+  try {
+    await wc.executeJavaScript(newDocumentScripts(win).join(";\n"));
+    console.log(`[browser] late-injected page scripts on ${win.id} (${url.slice(0, 120)})`);
+  } catch (e) {
+    // 特殊文档（chrome-error:// / PDF 查看器等）不接受 executeJavaScript，这些页面本也用不上注入。
+    console.warn(`[browser] late injection on ${win.id} failed: ${String((e && e.message) || e)}`);
+  }
 }
 
 /** **1:1 约束的唯一强制点**：一个 object 同一时刻至多一个活 session。
@@ -6256,6 +6387,19 @@ async function runCommand(command, a, gkey, ctx) {
       if (isAgent) win.lastAgentAt = nowMs();
       const wc = win.view.webContents;
       const action = String(a.action || "").trim();
+      // **不能绕过 bootstrap 直接动这个 wc**（见 bootstrapWindow）：窗口可能是上面 resolveWindow /
+      // ensureActiveWindow 刚按记录恢复出来的，about:blank → CDP 注册 → 目标 URL 那条链还在跑。
+      // 带 url 的导航交给 requestNavigation（bootstrap 代发，注册在先）；其余情况（new_tab 已把 url
+      // 交给 createWindow；back/forward/reload/stop）等它跑完再做 —— 对着 about:blank 做这些没有
+      // 意义，而且同样会打断注册。等完再 waitForIdle 才等的是目标页，而不是 about:blank 的空档。
+      if (a.url && !action && !a.new_tab) {
+        await requestNavigation(win, a.url);
+      } else if (!win._bootstrapDone && win._bootstrap) {
+        await win._bootstrap;
+        // bootstrap 刚把目标页**发出去**（还没加载完）：back/forward/reload 要作用在目标页上，
+        // 此刻动手只会把进行中的那次导航截断（reload 会取消它、停在 about:blank）。stop 除外。
+        if (action && action !== "stop") await waitForIdle(win, a.timeout_ms);
+      }
       if (action === "back") {
         if (wc.navigationHistory && wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack();
         else if (wc.canGoBack && wc.canGoBack()) wc.goBack();
@@ -6266,8 +6410,6 @@ async function runCommand(command, a, gkey, ctx) {
         wc.reload();
       } else if (action === "stop") {
         wc.stop();
-      } else if (a.url && !a.new_tab) {
-        wc.loadURL(normalizeUrl(a.url));
       }
       if (a.wait !== false) await waitForIdle(win, a.timeout_ms);
       return { ok: true, id: win.id, url: wc.getURL(), title: wc.getTitle() };
