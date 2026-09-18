@@ -426,6 +426,10 @@ export default function CowriterFlowDocTreeSidebar({
     () => new Set((readCachedTree(cacheKey)?.expanded || []).map(String)),
   );
   const [query, setQuery] = useState("");
+  const searchInputRef = useRef(null);
+  useEffect(() => {
+    if (open && presentation === "dialog") searchInputRef.current?.focus();
+  }, [open, presentation]);
   const treeListRef = useRef(null);
   // 供 load 判断「当前是否已有可显示的数据」而不进 deps（避免每次 flat 变都重建 load）
   const flatRef = useRef(flat);
@@ -1018,6 +1022,7 @@ export default function CowriterFlowDocTreeSidebar({
                   aria-hidden
                 />
                 <input
+                  ref={searchInputRef}
                   type="text"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
