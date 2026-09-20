@@ -2369,11 +2369,13 @@ class RuntimeService:
     def get_agentf(self, file: str) -> Dict[str, Any]:
         session = self._load_session_or_raise()
         f = (file or "").strip() or "default/SOUL.md"
+        k_agent_wire = self._build_agentf_kagent_wire(session, f)
         data = self.client_remote.get_agentf(
             base_url=session.server_base_url,
             access_token=session.access_token,
             device_id=session.device_id,
             file=f,
+            k_agent_wire=k_agent_wire,
         )
         if not isinstance(data, dict):
             return {"ok": True, "content": "", "file": f, "max_chars": 32000}
@@ -2390,16 +2392,57 @@ class RuntimeService:
             if c is not None and not isinstance(c, str):
                 raise RuntimeErrorResponse(400, "content must be a string")
             content = c if isinstance(c, str) else ""
+        k_agent_wire = self._build_agentf_kagent_wire(session, file)
         result = self.client_remote.set_agentf(
             base_url=session.server_base_url,
             access_token=session.access_token,
             device_id=session.device_id,
             file=file,
             content=content,
+            k_agent_wire=k_agent_wire,
         )
         if not isinstance(result, dict):
             return {"ok": True}
         return {"ok": True, **result}
+
+    def _build_agentf_kagent_wire(self, session: Session, file: str) -> Optional[str]:
+        """为加密 agent 的 agentf 读写构造请求 header；明文 agent 保持无 wire。"""
+        agent_id = (file or "").strip().split("/", 1)[0]
+        if not agent_id:
+            raise RuntimeErrorResponse(400, "agentf file must include an agent_id")
+        try:
+            profile = self.client_remote.get_agent_profile(
+                base_url=session.server_base_url,
+                access_token=session.access_token,
+                device_id=session.device_id,
+                agent_id=agent_id,
+            )
+            if not isinstance(profile, dict):
+                raise RuntimeError("agent profile response is invalid")
+            if not profile.get("encrypted"):
+                return None
+            if not session.k_user_base64:
+                raise RuntimeError("本机没有 K_user")
+            k_agent_blob = str(profile.get("k_agent_blob") or "").strip()
+            if not k_agent_blob:
+                raise RuntimeError("agent profile 缺少 k_agent_blob")
+
+            from ...client.srp_client import (
+                derive_kagent_from_blob,
+                fetch_transport_pubkey,
+                wrap_kagent_for_wire,
+            )
+
+            k_user = base64.b64decode(session.k_user_base64)
+            k_agent = derive_kagent_from_blob(k_agent_blob, k_user)
+            transport_pubkey = fetch_transport_pubkey(session.server_base_url, session.device_id)
+            return wrap_kagent_for_wire(k_agent, transport_pubkey)
+        except Exception as exc:
+            message = f"加密 agent {agent_id} 的 K_agent wire 构造失败：{exc}"
+            print(f"[agentf] {message}", file=sys.stderr)
+            if isinstance(exc, RuntimeErrorResponse):
+                raise RuntimeErrorResponse(exc.status_code, message)
+            raise RuntimeErrorResponse(502, message)
 
     def get_agent_ids(self) -> Dict[str, Any]:
         session = self._load_session_or_raise()
