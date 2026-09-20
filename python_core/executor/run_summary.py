@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import json
 import re
 from pathlib import Path
@@ -66,7 +67,114 @@ def count_text_lines(path: Path) -> int:
     return (newlines + 1) if size else 0
 
 
-def safe_read_text_head_tail(path: Path, max_bytes: int = 200_000):
+def _iter_display_lines(path: Path, max_line_chars: int):
+    """逐行生成有限长度的预览；readline 也限长，避免单行数 GB 的分配。"""
+    with path.open("rb") as fh:
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
+        prefix = ""
+        chars = raw_size = 0
+        last_char = ""
+        while True:
+            chunk = fh.readline(64 * 1024)
+            if not chunk and not raw_size:
+                break
+            raw_size += len(chunk)
+            ended = chunk.endswith(b"\n")
+            text = decoder.decode(chunk[:-1] if ended else chunk, final=ended or not chunk)
+            chars += len(text)
+            prefix += text[:max(0, max_line_chars - len(prefix))]
+            if text:
+                last_char = text[-1]
+            if not ended and chunk:
+                continue
+            # 保留 CRLF；换行符不计入“本行字符数”。
+            crlf = ended and last_char == "\r"
+            line_chars = chars - int(crlf)
+            clipped = line_chars > max_line_chars
+            if clipped:
+                line = prefix + f"  … （本行共 {line_chars} 字符，已截断）"
+                ending = "\r\n" if crlf else ("\n" if ended else "")
+            else:
+                line = prefix[:line_chars]
+                ending = "\r\n" if crlf else ("\n" if ended else "")
+            yield (line + ending).encode("utf-8"), clipped, raw_size, ended
+            if not chunk:
+                break
+            decoder.reset()
+            prefix = last_char = ""
+            chars = raw_size = 0
+
+
+def safe_read_text_head_tail(
+    path: Path, max_bytes: int = 200_000, max_line_chars: int = 2000,
+):
+    """优先覆盖所有行，超预算后保留头尾；内存与文件/单行大小无关。
+
+    无超长行时沿用原字节窗口和提示，确保普通文件输出完全兼容。
+    总行数沿用既有的换行符数量 +1 约定（包括末尾空行）。
+    """
+    if max_line_chars < 1:
+        raise ValueError("max_line_chars must be positive")
+    if max_bytes < 0:
+        raise ValueError("max_bytes must be non-negative")
+    head_budget = max_bytes * 3 // 5
+    tail_budget = max_bytes - head_budget
+    full = bytearray()
+    head = bytearray()
+    tail = bytearray()
+    overflow = clipped = False
+    total = newlines = displayed = 0
+    for line, shortened, raw_size, ended in _iter_display_lines(path, max_line_chars):
+        total += raw_size
+        newlines += int(ended)
+        clipped |= shortened
+        displayed += len(line)
+        if not overflow:
+            if displayed <= max_bytes:
+                full.extend(line)
+                continue
+            # 保行预算耗尽立即转头尾模式，不再累计全文。
+            head.extend(full[:head_budget])
+            if tail_budget:
+                tail.extend(full[-tail_budget:])
+            full.clear()
+            overflow = True
+        head.extend(line[:max(0, head_budget - len(head))])
+        if tail_budget:
+            tail.extend(line)
+            del tail[:-tail_budget]
+
+    if not clipped:
+        return _read_text_head_tail_legacy(path, max_bytes)
+    total_lines = newlines + 1 if total else 0
+    if not overflow:
+        # 放在首行，不新增提示行，保留全部源文件行的覆盖和行数。
+        note = "[部分超长行已截断显示] "
+        return note + full.decode("utf-8", errors="ignore"), True, total_lines
+
+    head_text = head.decode("utf-8", errors="ignore")
+    tail_text = tail.decode("utf-8", errors="ignore")
+    nl = head_text.rfind("\n")
+    if nl != -1:
+        head_text = head_text[:nl]
+    nl = tail_text.find("\n")
+    if nl != -1:
+        tail_text = tail_text[nl + 1:]
+    marker = (
+        "\n\n"
+        "===== ⚠ 文件过长，中间已省略（这不是文件的真实结尾邻近处）=====\n"
+        f"全文共 {total_lines} 行 / 约 {total} 字节；部分超长行已截断显示。"
+        f"本次按截断后的展示字节保留【开头 {head_budget} 字节】"
+        f"+【结尾 {tail_budget} 字节】，中间约 {displayed - max_bytes} 展示字节未包含。\n"
+        "上方是文件开头、下方是文件真正的结尾（含最后几行）。\n"
+        "如果你在看日志/进度，请以【下方结尾部分】为准，不要把上方开头的最后一行当成最新状态。\n"
+        f"需要中间内容：用 offset（起始行，1-based，全文共 {total_lines} 行）配合 limit 分页读取。\n"
+        "===== ⬇ 以下为文件结尾部分 ⬇ =====\n\n"
+    )
+    return head_text + marker + tail_text, True, total_lines
+
+
+def _read_text_head_tail_legacy(path: Path, max_bytes: int = 200_000):
     """读整文件；超 max_bytes 时头尾各留一段、中间省略（而非只留开头）。
 
     对只增不减的日志尤其重要：纯留开头会让读取者把"开头的截断点"误当成最新进度，
