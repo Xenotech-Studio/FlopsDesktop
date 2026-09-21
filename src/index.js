@@ -679,6 +679,9 @@ function App() {
    * WebContentsView（cobrowser 关浮层回焦、主进程 mw.webContents.focus()）、窗口失焦、原生菜单
    * 弹出、以及点过原生 video 控制条后的 Esc 黑洞。丢一次 held 就永久卡 true，此后在侧边栏搜索框
    * 打 1/2/3 会直接切项目。故补三道互相独立的防线：侧边栏 gate + 按住时长上限 + window blur 兜底。
+   *
+   * 注意这只是数字消费的其中一条路径：ConversationSidebar.jsx 自己还有一条不需要 Esc 的独立
+   * 「侧边栏开着 + 按数字」监听（选项目，不依赖这里的 held），那条路径自己挡输入法/搜索框打字。
    */
   const projectJumpEscHeldRef = useRef(false);
   /** 跨组件信号：ChatTab Esc keyup 检查此标记，若已被 index.js 数字消费则跳过开侧栏 */

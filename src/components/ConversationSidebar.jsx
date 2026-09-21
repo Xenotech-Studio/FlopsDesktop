@@ -250,11 +250,15 @@ function ConversationSidebar({
         return () => clearTimeout(t);
     }, [open, loadProjects]);
 
-    /** 侧边栏打开时数字键 1-9 选择第 N 个项目（对齐 Cmd+数字切换对话） */
+    /** 侧边栏打开时数字键 1-9 选择第 N 个项目（对齐 Cmd+数字切换对话）。
+     *  与 index.js 的「按住 Esc + 数字」是两条独立路径，本路径不需要 Esc——单纯「侧边栏开着 + 按数字」
+     *  就会触发，故必须自己挡住「数字其实是打给搜索框」的情形：字面输入（含中文输入法选候选词，
+     *  此时 target 也是搜索框、isComposing 为 true）一律放行给输入框，不当作跳转快捷键消费。 */
     useEffect(() => {
         if (!open || projects.length === 0) return;
         const onKey = (e) => {
             if (e.metaKey || e.ctrlKey || e.altKey) return;
+            if (e.target === searchInputRef.current) return;
             const n = parseInt(e.key, 10);
             if (isNaN(n) || n < 1 || n > 9) return;
             if (n > projects.length) return;
