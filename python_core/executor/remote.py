@@ -49,6 +49,7 @@ class ExecutorRemote:
         get_capabilities: Optional[Callable[[], List[str]]] = None,
         get_workspace_skills: Optional[Callable[[], List[Dict[str, Any]]]] = None,
         set_async_event_sender: Optional[Callable[[Optional[Callable[[Dict[str, Any]], None]]], None]] = None,
+        resolve_file_path: Optional[Callable[[str], Any]] = None,
         on_terminal_message: Optional[Callable[[Dict[str, Any]], None]] = None,
         set_terminal_event_sender: Optional[Callable[[Optional[Callable[[Dict[str, Any]], None]]], None]] = None,
     ) -> None:
@@ -258,6 +259,12 @@ class ExecutorRemote:
                         pass
                     _send_executor_sync_payloads()
 
+                from .file_stream import FileStreams
+                def send_file_frame(payload):
+                    # Dedicated bounded file protocol; never routed to tool output/outbox.
+                    with ws_send_lock:
+                        ws.send(json.dumps(payload))
+                file_streams = FileStreams(resolve_file_path, send_file_frame) if resolve_file_path else None
                 pool = ThreadPoolExecutor(max_workers=_EXECUTOR_POOL_MAX_WORKERS)
                 ws.settimeout(60)
                 while stop_event is None or not stop_event.is_set():
@@ -271,6 +278,9 @@ class ExecutorRemote:
                     try:
                         data = json.loads(raw) if isinstance(raw, str) else {}
                     except json.JSONDecodeError:
+                        continue
+                    if str(data.get("type", "")).startswith("file_") and file_streams:
+                        file_streams.handle(data)
                         continue
                     if data.get("type") == "cancel_tool":
                         ctid = str(data.get("task_id") or "").strip()
@@ -355,12 +365,16 @@ class ExecutorRemote:
                             ws.send(json.dumps({"type": "failed", "task_id": task_id, "error": "missing task_id or tool_name"}))
                         continue
                     pool.submit(_run_one_tool, task_id, tool_name, arguments, conv_id)
+                if file_streams:
+                    file_streams.close()
                 pool.shutdown(wait=False)
             except Exception as e:
                 print(f"[executor] Disconnected: {e}", file=sys.stderr)
                 if on_disconnected:
                     on_disconnected(str(e))
             finally:
+                if "file_streams" in locals() and file_streams:
+                    file_streams.close()
                 # 断线先解绑 async event sender，避免守护线程对已关闭 socket 发送
                 if set_async_event_sender:
                     try:

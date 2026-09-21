@@ -1237,6 +1237,7 @@ class RuntimeService:
             "executor.files.list",
             "executor.files.search",
             "executor.files.read",
+            "executor.files.read_stream.v1",
             "executor.files.write",
             "executor.files.delete",
             # Cocoder 非文本文件内联预览（local_file_to_preview_url）。单列一位而非复用
@@ -7699,6 +7700,7 @@ class RuntimeService:
                         get_capabilities=self._get_executor_capabilities_list,
                         get_workspace_skills=self._list_workspace_skills_for_redis,
                         set_async_event_sender=get_bg_task_registry().set_async_event_sender,
+                        resolve_file_path=self._resolve_workspace_path,
                         on_terminal_message=get_terminal_manager().handle_message,
                         set_terminal_event_sender=get_terminal_manager().set_sender,
                     )
