@@ -3,6 +3,7 @@ const http = require("http");
 const https = require("https");
 const path = require("path");
 const { screen, dialog, BrowserWindow, nativeTheme } = require("electron");
+const { createAgentReadRequests } = require("./agentReadRequests");
 const quickOpenGlobal = require("./quickOpenGlobalShortcut");
 const { createDownloadManager } = require("./downloadManager");
 
@@ -713,13 +714,15 @@ function registerIpcHandlers(opts) {
       body: JSON.stringify(payload && typeof payload === "object" ? payload : {}),
     }),
   );
+  const agentReads = createAgentReadRequests(requestRuntimeWithAutoStart);
+  ipcMain.handle("core:agent:read:cancel", (event, payload) => agentReads.cancel(event, payload));
   ipcMain.handle("core:agentf:get", async (_event, payload) => {
     const file =
       payload && typeof payload.file === "string" && payload.file.trim()
         ? payload.file.trim()
         : "default/SOUL.md";
     const q = new URLSearchParams({ file, meta: "1" });
-    return requestRuntimeWithAutoStart(`/core/agentf?${q.toString()}`);
+    return agentReads.read(_event, payload, `/core/agentf?${q.toString()}`);
   });
   ipcMain.handle("core:agentf:set", async (_event, payload) => {
     const file =
@@ -753,7 +756,7 @@ function registerIpcHandlers(opts) {
       throw new Error("agent_id is required");
     }
     const q = new URLSearchParams({ agent_id: agentId });
-    return requestRuntimeWithAutoStart(`/core/agent/profile?${q.toString()}`);
+    return agentReads.read(_event, payload, `/core/agent/profile?${q.toString()}`);
   });
   ipcMain.handle("core:agent:profile:set", async (_event, payload) =>
     requestRuntimeWithAutoStart("/core/agent/profile", {

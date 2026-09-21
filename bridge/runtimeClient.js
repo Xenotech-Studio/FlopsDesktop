@@ -30,16 +30,10 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = DEFAULT_REQUEST_T
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const externalSignal = options.signal;
-  const onExternalAbort = () => controller.abort();
-  if (externalSignal) {
-    if (externalSignal.aborted) {
-      controller.abort();
-    } else {
-      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
-    }
-  }
+  // 让取消信号持续覆盖响应体读取，而不只覆盖收到 headers 前的 fetch。
+  const signal = externalSignal ? AbortSignal.any([controller.signal, externalSignal]) : controller.signal;
   try {
-    return await fetch(url, { ...options, signal: controller.signal });
+    return await fetch(url, { ...options, signal });
   } catch (error) {
     if (error && error.name === "AbortError" && !(externalSignal && externalSignal.aborted)) {
       throw new Error(`Runtime request timed out after ${timeoutMs}ms: ${url}`);
@@ -47,9 +41,6 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = DEFAULT_REQUEST_T
     throw error;
   } finally {
     clearTimeout(timer);
-    if (externalSignal) {
-      externalSignal.removeEventListener("abort", onExternalAbort);
-    }
   }
 }
 
@@ -65,7 +56,11 @@ async function requestRuntime(path, options = {}) {
       },
       timeoutMs,
     );
-    const payload = await response.json().catch(() => ({}));
+    const payload = await response.json().catch((error) => {
+      fetchOptions.signal?.throwIfAborted();
+      if (error?.name === "AbortError") throw error;
+      return {};
+    });
     return { response, payload };
   };
 

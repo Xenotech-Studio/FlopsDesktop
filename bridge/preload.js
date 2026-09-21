@@ -263,6 +263,7 @@ contextBridge.exposeInMainWorld("flopsCore", {
   setAgentIdOrder: (payload) => ipcRenderer.invoke("core:agentf:agentOrder:set", payload),
   getAgentProfile: (payload) => ipcRenderer.invoke("core:agent:profile:get", payload),
   setAgentProfile: (payload) => ipcRenderer.invoke("core:agent:profile:set", payload),
+  cancelAgentRead: (payload) => ipcRenderer.invoke("core:agent:read:cancel", payload),
   getAgentFile: (payload) => ipcRenderer.invoke("core:agentf:get", payload),
   setAgentFile: (payload) => ipcRenderer.invoke("core:agentf:set", payload),
   setExecutorConfig: (payload) => ipcRenderer.invoke("core:executor:setConfig", payload),

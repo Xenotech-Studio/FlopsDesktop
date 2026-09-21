@@ -515,9 +515,12 @@ async function restartCoreServiceFromUi() {
 }
 
 async function requestRuntimeWithAutoStart(pathname, init) {
+  init?.signal?.throwIfAborted();
   try {
     return await requestRuntime(pathname, init);
   } catch (_error) {
+    // 主动取消不能触发自动启动或重试。
+    init?.signal?.throwIfAborted();
     // 用户刚在设置页停掉了 Core：这里有几十处调用点，任何一处自动重启都会让
     // 「停止」看上去没生效。要恢复请显式点启动/重启。
     if (coreStoppedByUser) {
@@ -531,6 +534,7 @@ async function requestRuntimeWithAutoStart(pathname, init) {
     if (!ready) {
       throw _error;
     }
+    init?.signal?.throwIfAborted();
     return requestRuntime(pathname, init);
   }
 }
