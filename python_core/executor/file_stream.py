@@ -15,7 +15,7 @@ import uuid
 CAPABILITY = "executor.files.read_stream.v1"
 CHUNK = 256 * 1024
 WINDOW = 4
-EDIT_LIMIT = 16 * 1024 * 1024
+EDIT_LIMIT = 64 * 1024 * 1024
 
 
 class FileError(Exception):
@@ -127,6 +127,7 @@ class FileStreams:
                 "file_id": f"{self.session}:{st.st_dev}:{st.st_ino}",
                 "canonical_path": str(path), "version": revision,
                 "size_bytes": st.st_size, "mtime_ns": str(st.st_mtime_ns),
+                "max_edit_bytes": EDIT_LIMIT,
                 "change_kind": "unknown", "previous_version": None, "verified_prefix_bytes": None}
 
     def run(self, rid, msg, transfer):
@@ -185,7 +186,7 @@ class FileStreams:
         if not msg.get("version") or not msg.get("sha256"):
             raise FileError(428, "Version and original content digest required")
         if st.st_size > EDIT_LIMIT:
-            raise FileError(413, "Full editing limit is 16 MiB")
+            raise FileError(413, "Full editing limit is 64 MiB")
         fd, name = tempfile.mkstemp(prefix=".flops-write-", dir=path.parent)
         try:
             total, seq = 0, 0
