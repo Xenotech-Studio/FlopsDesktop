@@ -549,6 +549,15 @@ function registerIpcHandlers(opts) {
   });
   ipcMain.handle("core:chat:deleteConversation", async (_event, conversationId) =>
     requestRuntimeWithAutoStart(`/core/chat/conversations/${encodeURIComponent(conversationId)}`, { method: "DELETE" }));
+  ipcMain.handle("core:chat:setConversationAgent", async (_event, payload) => {
+    const cid = String(payload?.conversation_id || "").trim();
+    const aid = String(payload?.bound_agent_id || "").trim();
+    if (!cid || !aid) throw new Error("conversation_id and bound_agent_id are required");
+    return requestRuntimeWithAutoStart(
+      `/core/chat/conversations/${encodeURIComponent(cid)}/agent`,
+      { method: "POST", body: JSON.stringify({ bound_agent_id: aid }) },
+    );
+  });
   ipcMain.handle("core:chat:setConversationTitle", async (_event, payload) => {
     const cid = String(payload?.conversation_id || payload?.conversationId || "").trim();
     if (!cid) throw new Error("conversation_id is required");

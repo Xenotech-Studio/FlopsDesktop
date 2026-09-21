@@ -1247,6 +1247,7 @@ export default function ChatTab({
                 agentMenuOpen={agentMenuOpen}
                 setAgentMenuOpen={handleAgentMenuOpenChange}
                 agentComposerDisplayLabel={panelAgentLabel}
+                boundAgentId={c.bound_agent_id}
                 selectedModel={selectedModel}
                 selectedModelLabel={selectedModelLabel}
                 effectiveModelOptions={effectiveModelOptions}

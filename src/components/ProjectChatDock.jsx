@@ -566,6 +566,7 @@ export default function ProjectChatDock({
                   onStreamingChange={handleStreamingChange}
                   onRequestCloseTab={closeConversationTab}
                   agentComposerDisplayLabel={agentLabelOf(cid)}
+                  boundAgentId={metaById[cid]?.bound_agent_id}
                   disableLeftPane
                   onHostFocusTask={onHostFocusTask}
                   hostRefRequest={isActive ? hostRefRequest : null}

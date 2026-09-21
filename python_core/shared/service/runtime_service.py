@@ -2092,6 +2092,22 @@ class RuntimeService:
         )
         return {"ok": True}
 
+    def set_conversation_agent(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        cid = str(payload.get("conversation_id") or "").strip()
+        aid = str(payload.get("bound_agent_id") or "").strip()
+        if not cid or not aid:
+            raise RuntimeErrorResponse(400, "conversation_id and bound_agent_id are required")
+        result = self.client_remote.set_conversation_agent(
+            base_url=session.server_base_url, access_token=session.access_token,
+            device_id=session.device_id, conversation_id=cid, bound_agent_id=aid,
+        )
+        # 绑定已落库；同步换掉按 conversation 缓存的 agent 身份与加密状态。
+        conv = result.get("conversation")
+        if isinstance(conv, dict):
+            self._prime_conv_crypto_caches(session, cid, conv)
+        return result
+
     def set_conversation_title(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """用户手动改对话标题：POST /api/conversations/{id}/title（后端置 title_user_set，
         自动起名 agent 不再覆盖）。与 Web 同契约。"""

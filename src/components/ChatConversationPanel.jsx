@@ -32,6 +32,9 @@ import ChatSkeleton from "./ChatSkeleton.jsx";
 import ComposerContextRing from "./ComposerContextRing.jsx";
 import ComposerExecutorPill from "./ComposerExecutorPill.jsx";
 import AgentPicker from "./AgentPicker.jsx";
+import ConfirmDialog from "./ConfirmDialog.jsx";
+import { formatAgentDisplayLabel } from "../utils/agentDisplay.js";
+import { hasConversationAgentMessages } from "../utils/conversationAgentSwitch.js";
 import ModelPicker from "./ModelPicker.jsx";
 import ThinkingStrengthPicker from "./ThinkingStrengthPicker.jsx";
 import {
@@ -634,6 +637,7 @@ function ChatConversationPanel({
   agentMenuOpen,
   setAgentMenuOpen,
   agentComposerDisplayLabel,
+  boundAgentId = "",
   selectedModel,
   selectedModelLabel,
   effectiveModelOptions,
@@ -697,6 +701,72 @@ function ChatConversationPanel({
   onHostFocusTask,
 }) {
   const [messages, setMessages] = useState([]);
+  const [agentSwitchNotice, setAgentSwitchNotice] = useState("");
+  useEffect(() => {
+    if (!agentSwitchNotice) return;
+    const timer = window.setTimeout(() => setAgentSwitchNotice(""), 5000);
+    return () => window.clearTimeout(timer);
+  }, [agentSwitchNotice]);
+  const [conversationAgentOptions, setConversationAgentOptions] = useState([]);
+  const [pendingAgentId, setPendingAgentId] = useState("");
+  const agentSwitchBusyRef = useRef(false);
+  useEffect(() => {
+    if (!isActive) setPendingAgentId("");
+  }, [isActive]);
+  const agentOptionsRequestRef = useRef(0);
+
+  const openConversationAgentMenu = async (open) => {
+    setAgentMenuOpen?.(open);
+    const requestId = ++agentOptionsRequestRef.current;
+    if (!open) return;
+    setConversationAgentOptions([]);
+    try {
+      const result = await coreApi.getAgentIds();
+      if (requestId !== agentOptionsRequestRef.current) return;
+      const ids = Array.isArray(result?.agent_ids) ? result.agent_ids : [];
+      setConversationAgentOptions(ids.map((id) => ({ value: String(id), label: formatAgentDisplayLabel(id) })));
+      if (!ids.length) setAgentSwitchNotice("暂无可切换的 agent，请先在设置中创建。");
+    } catch (e) {
+      if (requestId !== agentOptionsRequestRef.current) return;
+      setConversationAgentOptions([]);
+      setAgentSwitchNotice(`加载 agent 列表失败：${e?.message || e}`);
+    }
+  };
+
+  const switchConversationAgent = async (aid, confirmed = false) => {
+    setAgentMenuOpen?.(false);
+    if (!aid || aid === (boundAgentId || "default") || agentSwitchBusyRef.current) {
+      setPendingAgentId("");
+      return;
+    }
+    if (loadingRef.current) {
+      setPendingAgentId("");
+      setAgentSwitchNotice("请先停止当前生成，再切换 agent，以免运行中的请求与对话绑定不一致。");
+      return;
+    }
+    if (bootLoadingRef.current) {
+      setAgentSwitchNotice("对话正在加载，请稍后再切换 agent。");
+      return;
+    }
+    if (!confirmed && hasConversationAgentMessages(messagesRef.current, rawServerMessages)) {
+      setPendingAgentId(aid);
+      return;
+    }
+    setPendingAgentId("");
+    agentSwitchBusyRef.current = true;
+    try {
+      const result = await coreApi.setConversationAgent({ conversation_id: panelId, bound_agent_id: aid });
+      if (!result?.ok || !result?.conversation?.bound_agent_id) throw new Error(result?.error || "服务端未返回新的 agent 绑定");
+      onConversationMetaUpdate?.(panelId, {
+        bound_agent_id: result.conversation.bound_agent_id,
+        agent_profile: result.conversation.agent_profile || {},
+      });
+    } catch (e) {
+      setAgentSwitchNotice(`切换 agent 失败：${e?.message || e}`);
+    } finally {
+      agentSwitchBusyRef.current = false;
+    }
+  };
   /** 当前已渲染消息的同步快照：hydrate 在「撞上 save_merged_conversation 写空窗」时据此判定是否
    *  本地已有内容、需保留（见 hydrateFromServerConversation 的空读守卫）。 */
   const messagesRef = useRef(messages);
@@ -5657,6 +5727,8 @@ function ChatConversationPanel({
             onConversationMetaUpdate?.(panelId, {
               title: conv?.title || "新对话",
               updated_at: conv?.updated_at || "",
+              bound_agent_id: conv?.bound_agent_id || "",
+              agent_profile: conv?.agent_profile || {},
               model: typeof conv?.model === "string" ? conv.model : "",
             });
             const activeRid = conv?.active_chat_v2_run_id;
@@ -6350,6 +6422,10 @@ function ChatConversationPanel({
 
   async function handleSendMessage(event, opts) {
     event?.preventDefault?.();
+    if (agentSwitchBusyRef.current) {
+      setAgentSwitchNotice("正在切换 agent，请稍后再发送。");
+      return;
+    }
     // P2 兜底续发：opts.overrideContent/overrideText/overrideRefs 直发认领的待发队首（不读/不清
     // composer、不再入队），跳过 canSend / 附件门槛；普通发送 opts 为空，行为不变。
     // overrideContent 是队列里存的原始 content（可能是含 image_url 段的多模态数组）——有它就原样重发，
@@ -6586,6 +6662,10 @@ function ChatConversationPanel({
   }
 
   async function handleRegenerate(afterUserIndex, editedPayload, opts) {
+    if (agentSwitchBusyRef.current) {
+      setAgentSwitchNotice("正在切换 agent，请稍后再发送。");
+      return;
+    }
     // P1d：trigger task_event 的"重新处理"——按 task_event.task_id 锚定，afterUserIndex 可为 null
     const reprocessTaskId =
       opts && typeof opts.reprocessTaskId === "string" ? opts.reprocessTaskId.trim() : "";
@@ -6796,6 +6876,10 @@ function ChatConversationPanel({
   /** 继续生成：服务端静默续写，不增可见 user，流式并入最后一条 assistant，完成后拉 canonical 对齐。
    *  对照 web Chat.jsx 的 sendMessage({ continueAgent: true })。 */
   async function handleContinueAgent() {
+    if (agentSwitchBusyRef.current) {
+      setAgentSwitchNotice("正在切换 agent，请稍后再发送。");
+      return;
+    }
     if (!panelId || !coreApi?.runtimeBaseUrl || loading) return;
     onError?.("");
     setLoading(true);
@@ -8621,6 +8705,9 @@ function ChatConversationPanel({
             </div>
           </div>
         ) : null}
+        {agentSwitchNotice ? (
+          <div className="chat-drop-folder-toast" role="status">{agentSwitchNotice}</div>
+        ) : null}
         {dropFolderHint ? (
           <div className="chat-drop-folder-toast" role="status">
             文件夹不能作为附件上传，请拖到左侧「作为本地地址引用」
@@ -8871,12 +8958,11 @@ function ChatConversationPanel({
                       <AgentPicker
                         menuRef={agentMenuRef}
                         isOpen={agentMenuOpen}
-                        onOpenChange={setAgentMenuOpen}
-                        readOnly
+                        onOpenChange={openConversationAgentMenu}
                         displayLabel={agentComposerDisplayLabel}
-                        options={[]}
-                        selectedAgentId=""
-                        onSelect={() => {}}
+                        options={conversationAgentOptions}
+                        selectedAgentId={boundAgentId || "default"}
+                        onSelect={switchConversationAgent}
                       />
                     </div>
                   ) : (
@@ -8986,6 +9072,14 @@ function ChatConversationPanel({
           );
         }
       }}
+    />
+    <ConfirmDialog
+      isOpen={Boolean(pendingAgentId) && isActive}
+      title="切换 agent"
+      message="此对话已有消息记录。切换 agent 会导致新 agent 以当前对话上下文继续工作，可能出现身份错乱，不建议这样做。仍要切换吗？"
+      confirmText="仍要切换"
+      onCancel={() => setPendingAgentId("")}
+      onConfirm={() => switchConversationAgent(pendingAgentId, true)}
     />
     <MessageDetailsModal
       open={Boolean(messageDetailsTarget)}

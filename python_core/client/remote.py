@@ -320,6 +320,17 @@ class ClientRemote:
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
+    def set_conversation_agent(
+        self, *, base_url: str, access_token: str, device_id: str,
+        conversation_id: str, bound_agent_id: str,
+    ) -> Dict[str, Any]:
+        return request_json(
+            method="POST", base_url=base_url,
+            path=f"/api/conversations/{conversation_id}/agent",
+            token=access_token, payload={"bound_agent_id": bound_agent_id},
+            extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
     def set_conversation_title(
         self, *, base_url: str, access_token: str, device_id: str, conversation_id: str,
         title: str, k_conv_bytes: Optional[bytes] = None,

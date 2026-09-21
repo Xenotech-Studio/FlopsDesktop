@@ -1,7 +1,7 @@
 import React from "react";
 
 /**
- * 与 ModelPicker 共用 composer 区样式：可选 agent（草稿新会话）或只读展示已绑定 agent。
+ * 与 ModelPicker 共用 composer 区样式：选择 agent；已建对话的确认与落库由对话面板处理。
  */
 export default function AgentPicker({
   menuRef,
