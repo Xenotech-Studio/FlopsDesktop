@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { MessageSquare, MessagesSquare, Plus, Search, X } from "lucide-react";
 
 import ChatConversationPanel from "./ChatConversationPanel.jsx";
-import { formatAgentDisplayLabel } from "../utils/agentDisplay.js";
+import { formatAgentDisplayLabel, resolveNewConversationAgentId } from "../utils/agentDisplay.js";
 import { buildAuthHeaders, fetchUserProjects } from "../flowtaskCoreInit.js";
 import { decryptConvListTitles } from "../lib/convTitleDecrypt.js";
 import { lsGet, lsGetJSON, lsSet, lsSetJSON, LS_KEYS } from "../lib/localSettings.js";
@@ -358,7 +358,12 @@ export default function ProjectChatDock({
     }
     setCreating(true);
     try {
-      const res = await coreApi.startConversation({ encrypted: true });
+      // 与主聊天「新建对话」一致：default 还在列表里就用 default，否则落列表第一个。
+      const boundAgentId = await resolveNewConversationAgentId(coreApi);
+      const res = await coreApi.startConversation({
+        encrypted: true,
+        ...(boundAgentId ? { bound_agent_id: boundAgentId } : undefined),
+      });
       const cid = String(res?.conversation?.id || "").trim();
       if (!cid) throw new Error("未返回新对话");
       // 绑定 flowtask_project_id：服务端据此维护项目 → 对话反向索引，
@@ -373,7 +378,14 @@ export default function ProjectChatDock({
           console.warn("[project-chat-dock] bind flowtask_project_id failed", e);
         }
       }
-      openConversation(cid, { title: "新对话", updated_at: new Date().toISOString() });
+      const newBoundAgentId = String(res?.conversation?.bound_agent_id || "").trim();
+      const newAgentProfile = res?.conversation?.agent_profile;
+      openConversation(cid, {
+        title: "新对话",
+        updated_at: new Date().toISOString(),
+        ...(newBoundAgentId ? { bound_agent_id: newBoundAgentId } : {}),
+        ...(newAgentProfile ? { agent_profile: newAgentProfile } : {}),
+      });
       // 新建的必然归属本项目，两份缓存都过期了：当前这份就地重拉，另一份置空等下次切过去再拉
       setConvsByScope((prev) =>
         scope === "all" ? { project: null, all: prev.all } : { project: prev.project, all: null },

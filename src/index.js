@@ -28,7 +28,7 @@ import "./flops-chat-ui/chat-ui.css";
 import "./cowriter-desktop.css";
 import "./theme-desktop.css";
 import changelogData from "./changelog.json";
-import { formatAgentDisplayLabel } from "./utils/agentDisplay.js";
+import { formatAgentDisplayLabel, resolveNewConversationAgentId } from "./utils/agentDisplay.js";
 import { setFlowdocRemoteBase } from "./apis/file_to_url.js";
 import loginErrorMessage from "./utils/loginErrorMessage.js";
 import { installClientCompat, setDesktopApiContext } from "./lib/clientCompat.js";
@@ -1906,14 +1906,31 @@ function App() {
       }
       // 加密对话：right-click → "新建加密对话"。core 端 start_conversation 会现场
       // generate K_conv（用 session.k_user_base64 派生）+ POST encrypted+k_conv_blob
-      const payload = opts && opts.encrypted ? { encrypted: true } : undefined;
+      // 显式落 bound_agent_id：default 还在列表里就用 default，否则落列表第一个——
+      // 不再让「不传」交给 server 端兜底成早已被删掉的 default。
+      const boundAgentId = await resolveNewConversationAgentId(coreApi);
+      const payload = {
+        ...(opts && opts.encrypted ? { encrypted: true } : undefined),
+        ...(boundAgentId ? { bound_agent_id: boundAgentId } : undefined),
+      };
       const result = await coreApi.startConversation(payload);
       const newId = result?.conversation?.id;
       if (newId) {
+        const newBoundAgentId = String(result?.conversation?.bound_agent_id || "").trim();
+        const newAgentProfile = result?.conversation?.agent_profile;
         setConversationId(newId);
         setConversationList((prev) => {
           if (prev.some((c) => c.id === newId)) return prev;
-          return [{ id: newId, title: "新对话", updated_at: new Date().toISOString() }, ...prev];
+          return [
+            {
+              id: newId,
+              title: "新对话",
+              updated_at: new Date().toISOString(),
+              ...(newBoundAgentId ? { bound_agent_id: newBoundAgentId } : {}),
+              ...(newAgentProfile ? { agent_profile: newAgentProfile } : {}),
+            },
+            ...prev,
+          ];
         });
       }
     } catch (e) {
