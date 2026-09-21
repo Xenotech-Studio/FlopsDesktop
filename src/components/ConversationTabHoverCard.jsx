@@ -50,12 +50,15 @@ export default function ConversationTabHoverCard({ conversation, tasks, unread, 
     const payload = JSON.parse(preview);
     if (payload && typeof payload === "object" && Object.hasOwn(payload, "ok")) preview = "";
   } catch { /* 普通正文或截断文本 */ }
-  const overall = typeof conversation?.summary_overall === "string"
+  let overall = typeof conversation?.summary_overall === "string"
     ? conversation.summary_overall.trim()
     : "";
-  const latest = typeof conversation?.summary_latest === "string"
+  let latest = typeof conversation?.summary_latest === "string"
     ? conversation.summary_latest.trim()
     : "";
+  // 概括字段解密失败时保留服务端哨兵：别把密文占位符原样糊用户脸上，退化到 preview。
+  if (overall === "[encrypted summary_overall]") overall = "";
+  if (latest === "[encrypted summary_latest]") latest = "";
   return (
     <section
       ref={cardRef}
