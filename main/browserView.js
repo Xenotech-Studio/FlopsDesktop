@@ -1993,13 +1993,16 @@ function ensureShellDevToolsShortcut() {
   } catch (_e) {}
 }
 
-/** 外壳那一侧的 ⌘R / ⇧⌘R（Ctrl+R / Ctrl+Shift+R / F5）：屏幕上有内嵌网页时刷**那一页**。
+/** 外壳那一侧的 ⌘R / ⇧⌘R（Ctrl+R / Ctrl+Shift+R / F5）：**焦点在网页 view 上**时刷那一页。
  *
- *  不拦的话这两下落到应用菜单的 reload / forceReload role 上——那两个 role 作用在"焦点所在的
- *  BrowserWindow"，也就是外壳（React UI）自己：整个 Flops 界面被刷掉。屏幕上正摆着一个浏览器时
- *  按刷新，意思只可能是刷网页；没有内嵌网页时不拦，⌘R 仍是应用菜单那条「重新加载」（外壳自己的）。
- *  preventDefault 连同菜单快捷键一起挡下（Electron 语义：before-input-event 的 preventDefault
- *  同时阻止页面按键与菜单加速键）。范式同 ensureShellDevToolsShortcut。 */
+ *  网页有焦点时不拦的话，这两下落到应用菜单的 reload / forceReload role 上——那两个 role 作用在
+ *  "焦点所在的 BrowserWindow"——即使 WebContentsView 拿着焦点，BrowserWindow 仍是外壳，整个
+ *  Flops 界面被刷掉而网页纹丝不动，所以要 preventDefault 连菜单加速键一起挡。
+ *
+ *  但外壳钩子只在**外壳 webContents 持有焦点**时触发——那正是焦点在聊天输入框等 React UI 上的
+ *  时刻，此刻 ⌘R / ⇧⌘R 的意思是刷外壳 / 刷软件（应用菜单 role 的原有行为），绝不能被屏幕上恰好
+ *  摆着的网页抢走（实测回归：cobrowser 开着时 ⌘R 永远刷网页，对话与软件都刷不了）。因此这里加
+ *  焦点守卫：网页 view 真正持有焦点才拦，其余一律放行。范式同 ensureShellDevToolsShortcut。 */
 const shellReloadHooked = new WeakSet();
 function ensureShellReloadShortcut() {
   const mainWin = getMainWindow();
@@ -2012,6 +2015,8 @@ function ensureShellReloadShortcut() {
       if (!chord) return;
       const win = presentedWindow();
       if (!win) return;
+      const pageWc = win.view && win.view.webContents;
+      if (!pageWc || pageWc.isDestroyed() || !pageWc.isFocused()) return;
       event.preventDefault();
       reloadPage(win, chord.hard);
     });
