@@ -565,6 +565,39 @@ function isDevToolsChord(input) {
   return !!(input.control && input.shift && !input.meta);
 }
 
+/** 刷新快捷键 → null（不是）或 { hard }（hard = 忽略缓存的强制刷新）。
+ *  mac：⌘R / ⇧⌘R；其它：Ctrl+R / Ctrl+Shift+R，以及 F5 / Ctrl+F5 / Shift+F5（Windows 浏览器惯例；mac 上 F5 不算）。
+ *  带 ⌥/Alt 的一律不认——那是别的组合（⌥⌘R 之类），别把它吞了。 */
+function reloadChordOf(input) {
+  if (!input || input.type !== "keyDown" || input.isAutoRepeat) return null;
+  const key = String(input.key || "");
+  if (key === "F5") {
+    if (process.platform === "darwin" || input.meta || input.alt) return null;
+    return { hard: !!(input.shift || input.control) };
+  }
+  if (key.toLowerCase() !== "r" || input.alt) return null;
+  if (process.platform === "darwin") {
+    if (!input.meta || input.control) return null;
+    return { hard: !!input.shift };
+  }
+  if (!input.control || input.meta) return null;
+  return { hard: !!input.shift };
+}
+
+/** 刷新**这一页**：只动网页 view 的 webContents。chrome view / 设备外壳 / devtools 都是我们自己的
+ *  常驻 UI 页，"刷新"对它们没有意义，任何入口都不该刷到它们。 */
+function reloadPage(win, hard) {
+  const wc = win && win.view && win.view.webContents;
+  if (!wc || wc.isDestroyed()) return false;
+  try {
+    if (hard) wc.reloadIgnoringCache();
+    else wc.reload();
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+
 // ── 内嵌开发者工具：devtools 装进**我们自己的 WebContentsView**，嵌在网页右侧 ─────────────
 //
 // 为什么不是 Electron 的原生 dock（mode:'right'），也不是可跟随的独立窗口——两条路都实测过：
@@ -1960,6 +1993,31 @@ function ensureShellDevToolsShortcut() {
   } catch (_e) {}
 }
 
+/** 外壳那一侧的 ⌘R / ⇧⌘R（Ctrl+R / Ctrl+Shift+R / F5）：屏幕上有内嵌网页时刷**那一页**。
+ *
+ *  不拦的话这两下落到应用菜单的 reload / forceReload role 上——那两个 role 作用在"焦点所在的
+ *  BrowserWindow"，也就是外壳（React UI）自己：整个 Flops 界面被刷掉。屏幕上正摆着一个浏览器时
+ *  按刷新，意思只可能是刷网页；没有内嵌网页时不拦，⌘R 仍是应用菜单那条「重新加载」（外壳自己的）。
+ *  preventDefault 连同菜单快捷键一起挡下（Electron 语义：before-input-event 的 preventDefault
+ *  同时阻止页面按键与菜单加速键）。范式同 ensureShellDevToolsShortcut。 */
+const shellReloadHooked = new WeakSet();
+function ensureShellReloadShortcut() {
+  const mainWin = getMainWindow();
+  const wc = mainWin && mainWin.webContents;
+  if (!wc || wc.isDestroyed() || shellReloadHooked.has(wc)) return;
+  shellReloadHooked.add(wc);
+  try {
+    wc.on("before-input-event", (event, input) => {
+      const chord = reloadChordOf(input);
+      if (!chord) return;
+      const win = presentedWindow();
+      if (!win) return;
+      event.preventDefault();
+      reloadPage(win, chord.hard);
+    });
+  } catch (_e) {}
+}
+
 function presentingConvForWindow(wid) {
   for (const [, conv] of convs) {
     if (conv.visible && conv.activeWindowId === wid && hasArea(conv.bounds)) return conv;
@@ -2708,6 +2766,16 @@ function ensureChromeView() {
   } catch (_e) {}
   chromeView.view = v;
   chromeView.orderDirty = true;
+  // ⌘R / ⇧⌘R 落在 chrome view 里（⋮ 菜单 / 设置弹窗有焦点）时也刷正在看的那一页，别让它掉到应用菜单的
+  // reload role 上去刷外壳。chrome view 自己是常驻 UI 页，任何入口都不刷它。
+  v.webContents.on("before-input-event", (event, input) => {
+    const chord = reloadChordOf(input);
+    if (!chord) return;
+    const win = presentedWindow();
+    if (!win) return;
+    event.preventDefault();
+    reloadPage(win, chord.hard);
+  });
   v.webContents.on("did-finish-load", () => {
     chromeView.ready = true;
     const p = chromeView.pendingPresent;
@@ -3372,7 +3440,8 @@ function buildPageContextMenu(win, params) {
   const t = [
     { label: "后退", accelerator: "Alt+Left", registerAccelerator: false, enabled: !!canBack, click: () => { try { nav ? nav.goBack() : wc.goBack(); } catch (_e) {} } },
     { label: "前进", accelerator: "Alt+Right", registerAccelerator: false, enabled: !!canFwd, click: () => { try { nav ? nav.goForward() : wc.goForward(); } catch (_e) {} } },
-    { label: "重新加载", accelerator: "CmdOrCtrl+R", registerAccelerator: false, click: () => { try { wc.reload(); } catch (_e) {} } },
+    { label: "重新加载", accelerator: "CmdOrCtrl+R", registerAccelerator: false, click: () => reloadPage(win, false) },
+    { label: "强制重新加载（忽略缓存）", accelerator: "Shift+CmdOrCtrl+R", registerAccelerator: false, click: () => reloadPage(win, true) },
   ];
   if (params.selectionText) {
     // 内容级引用入口：把选中文字连同多重锚点引用给 AI（browser_tab_selection）。
@@ -3599,6 +3668,19 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
     toggleWindowDevTools(win);
   });
 
+  // ⌘R / ⇧⌘R（Ctrl+R / Ctrl+Shift+R / F5 / Ctrl+F5）→ 刷新 / 强制刷新（忽略缓存）**这一页**。
+  //
+  // 必须拦：不拦，这两下会落到应用菜单的 reload / forceReload role 上，而那两个 role 作用在"焦点所在的
+  // BrowserWindow"——即外壳（React UI）自己，整个 Flops 界面被刷掉（实测：焦点在网页 view 里时
+  // forceReload role 触发的是外壳的 did-start-loading，网页纹丝不动）。用户在网页里按刷新，意思只可能
+  // 是刷这张网页。事件来自哪个 webContents 就刷哪一页，与 F12 同一路。
+  wc.on("before-input-event", (event, input) => {
+    const chord = reloadChordOf(input);
+    if (!chord) return;
+    event.preventDefault();
+    reloadPage(win, chord.hard);
+  });
+
   // ⌘⌃← / ⌘⌃→ → 工作区扁平 tab 导航（把四个 coxx 模式当一个整体列表走）。
   //
   // 同 F12 一路的道理：网页里的按键默认全被页面自己吃掉，渲染层挂在 window 上的那份监听
@@ -3620,6 +3702,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
 
   // 外壳那一侧的同款快捷键（焦点还在 React UI 上时兜底）。挂一次即可，WeakSet 去重。
   ensureShellDevToolsShortcut();
+  ensureShellReloadShortcut();
 
   // 网页内容区右键菜单：Electron 默认不弹，须自己 popup。省略 x/y → 弹在鼠标当前位置
   //（避免把「相对视图」的坐标错当成「相对窗口」坐标）。
@@ -6407,7 +6490,10 @@ async function runCommand(command, a, gkey, ctx) {
         if (wc.navigationHistory && wc.navigationHistory.canGoForward()) wc.navigationHistory.goForward();
         else if (wc.canGoForward && wc.canGoForward()) wc.goForward();
       } else if (action === "reload") {
-        wc.reload();
+        // ignore_cache：强制刷新（绕过 HTTP 缓存，等于 ⇧⌘R）。走 navigate 的既有参数通道，跨机中继
+        // 白名单按命令名放行、args 原样透传，不必另加命令。
+        if (a.ignore_cache) wc.reloadIgnoringCache();
+        else wc.reload();
       } else if (action === "stop") {
         wc.stop();
       }

@@ -99,6 +99,12 @@ function cmdPayload(res) {
 }
 
 /** 命令 → 中文名，只用于给用户看的失败文案。查不到就原样显示命令名。 */
+/** 刷新按钮 tooltip 里的快捷键写法：按运行平台给（preload 暴露的 process.platform 是事实，比嗅 UA 可靠）。 */
+const RELOAD_HINT = (() => {
+  const mac = typeof window !== "undefined" && window.flopsCore && window.flopsCore.platform === "darwin";
+  return mac ? "刷新（⌘R）· ⇧点击 / ⇧⌘R 强制刷新（忽略缓存）" : "刷新（Ctrl+R / F5）· Shift+点击 / Ctrl+Shift+R 强制刷新（忽略缓存）";
+})();
+
 const COMMAND_CN = {
   "tab.new": "新建标签页",
   "tab.close": "关闭标签页",
@@ -2422,9 +2428,10 @@ export default function CobrowserPane({
     // 直接进依赖数组会让监听反复增删（本文件别处已因这类 churn 出过抽搐问题）。
   }, [dialogKey, dialogIsAlert, tabMenu]);
 
+  /** extra：随 action 一起带给 navigate 的附加参数（目前只有 reload 的 ignore_cache＝强制刷新）。 */
   const navAction = useCallback(
-    (action) => {
-      sendCmd("navigate", { action, wait: false });
+    (action, extra = {}) => {
+      sendCmd("navigate", { action, wait: false, ...extra });
     },
     [sendCmd],
   );
@@ -2649,11 +2656,13 @@ export default function CobrowserPane({
         >
           <ArrowRight size={16} />
         </button>
+        {/* ⇧点击 = 强制刷新（忽略缓存），对齐 ⇧⌘R；不另加一颗按钮——工具条本就只放最常用的三颗。
+            键盘 ⌘R / ⇧⌘R 由主进程 before-input-event 直接落在网页 view 上，不经这里。 */}
         <button
           type="button"
           className="browser-nav-btn"
-          onClick={() => navAction("reload")}
-          title="刷新"
+          onClick={(e) => navAction("reload", e.shiftKey ? { ignore_cache: true } : {})}
+          title={RELOAD_HINT}
           aria-label="刷新"
         >
           <RotateCw size={16} />

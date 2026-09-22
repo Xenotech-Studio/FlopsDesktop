@@ -541,3 +541,27 @@ python3 backend/scripts/purge_legacy_cobrowser.py --apply   # 执行
    `tab.list` 看到影子后按需恢复。
 5. `IDLE_TTL_MS` 的 2 小时是工程判断而非实测值（第十一节已列权衡）；有 env 旋钮，实际用下来
    不合适直接调，不必改代码。
+
+## 十八、外壳拦下的键盘快捷键（`before-input-event`）
+
+网页里的按键默认全被页面自己吃掉，主进程收不到；反过来，页面**不吃**的组合键会落到应用菜单的 role 上，
+而 `reload` / `forceReload` / `toggleDevTools` 这些 role 作用在"焦点所在的 BrowserWindow"——也就是外壳
+（React UI）自己，不是焦点所在的 `WebContentsView`（实测：焦点在网页 view 里时 `forceReload` role 触发的是
+外壳的 `did-start-loading`，网页纹丝不动）。所以浏览器外壳该管的键一律在 `before-input-event` 里截：
+事件来自哪个 webContents 就作用在哪一页，`preventDefault` 连同菜单加速键一起挡下。**不用 `globalShortcut`**
+（全局抢占，应用没聚焦也吃键）。
+
+| 组合键（mac / 其它） | 作用 | 挂在哪些 webContents 上 |
+|---|---|---|
+| F12 · ⌥⌘I / Ctrl+Shift+I | 开/关**这一页**的内嵌 devtools | 网页 view；外壳（屏幕上有内嵌网页时兜底） |
+| ⌘⌃← / ⌘⌃→ · Ctrl+Alt+←/→ | 工作区扁平 tab 导航（转发渲染层决定往哪走） | 网页 view |
+| ⌘R · Ctrl+R / F5 | 刷新**这一页** | 网页 view；chrome view；外壳（屏幕上有内嵌网页时兜底） |
+| ⇧⌘R · Ctrl+Shift+R / Ctrl+F5 / Shift+F5 | 强制刷新（忽略缓存，`reloadIgnoringCache`） | 同上 |
+
+刷新只动网页 view 的 webContents（`reloadPage`）：chrome view / 设备外壳 / devtools 都是我们自己的常驻 UI 页，
+任何入口都不刷它们。外壳兜底那份只在 `presentedWindow()` 存在时拦——屏幕上没有内嵌网页时，⌘R 仍是应用菜单
+那条「重新加载」（刷外壳自己，「清除界面布局缓存」的提示语指的就是它）。
+
+同一动作的其它入口：工具条刷新按钮（⇧点击＝强制刷新）走 `navigate {action:"reload", ignore_cache}` 命令，
+本机/跨机同一通路（中继白名单按命令名放行，`args` 原样透传，不必另加命令）；网页右键菜单「重新加载 /
+强制重新加载（忽略缓存）」直调 `reloadPage`。
