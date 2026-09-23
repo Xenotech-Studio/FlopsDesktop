@@ -35,6 +35,7 @@ import AgentPicker from "./AgentPicker.jsx";
 import ConfirmDialog from "./ConfirmDialog.jsx";
 import { formatAgentDisplayLabel } from "../utils/agentDisplay.js";
 import { hasConversationAgentMessages } from "../utils/conversationAgentSwitch.js";
+import { classifyActiveRun, isRunAlreadyActiveError } from "../utils/activeRunFollow.js";
 import ModelPicker from "./ModelPicker.jsx";
 import ThinkingStrengthPicker from "./ThinkingStrengthPicker.jsx";
 import {
@@ -1010,6 +1011,28 @@ function ChatConversationPanel({
    * 谁先到谁落地，另一条凭其内部幂等闸 no-op —— 把原来「只能等 poll」的 2s 砍成「inbox 一到就续」。
    */
   const adoptResumeRunRef = useRef(null);
+  /**
+   * 「服务端报活跃 run → 本面板对账」的函数引用（定义在 adoptResumeRun 之后；hydrate 等早于它定义的
+   * 回调经此 ref 调用）。见 reconcileActiveRun。
+   */
+  const reconcileActiveRunRef = useRef(null);
+  /** 「按服务端真值（meta）对账一次」的函数引用（定义在 reconcileActiveRun 之后；boot / 流收尾经此调用）。 */
+  const reconcileFromServerRef = useRef(null);
+  /**
+   * 正在 adopt（hydrate → setV2ResumeRunId）途中、订阅 effect 尚未接手的 run id。adopt 的同步前缀置上，
+   * 订阅 effect 真正为它起流时清空。作用：这段异步空窗里再来同一 run 的续起信号（inbox / poll / hydrate
+   * 对账）直接视作「已在跟」，不重复 adopt。它只描述本面板的动作，不是服务端镜像。
+   */
+  const adoptingRunIdRef = useRef(null);
+  /**
+   * 忙时（boot 加载中 / 自己的发送流或恢复流在飞）收到的 inbox 续起信号里的 run id。不能当场处理
+   * （boot 的 GET 可能早于该 run 起跑、拉不到它；自己的流收尾前也不该被打断），但也不能像以前那样直接
+   * 丢掉——丢了就再没有任何路径把面板接回这个 run。记下来，boot / 流收尾后用服务端真值对账一次。
+   */
+  const pendingInboxRunIdRef = useRef(null);
+  /** v2ResumeRunId 的 ref 镜像：供异步回调同步读「订阅 effect 当前跟的是哪个 run」。 */
+  const v2ResumeRunIdRef = useRef(null);
+  v2ResumeRunIdRef.current = v2ResumeRunId;
   /**
    * 挂起恢复轮询的单飞标志（整个轮询循环存活期间为 true，含 getConversation await 窗口）。
    * 同 cid 多面板（欢迎槽 + 列表）共享全局监听器会各调一次轮询；置此 ref 让后到者直接放行，
@@ -4841,6 +4864,10 @@ function ChatConversationPanel({
         const arid = conv?.active_chat_v2_run_id;
         serverActiveChatV2RunIdRef.current =
           typeof arid === "string" && arid.trim() ? arid.trim() : null;
+        // 对账：这次 GET 是服务端真值。它说有活跃 run 而本面板没在跟（典型：上一轮 done 后服务端紧接着
+        // 自起了待发队列 / 后台触发的新 run，其 inbox 信号恰落在本端收尾窗口里被忽略）→ 就地续订。
+        // 以前这里只刷镜像不订阅，镜像一非空反而把后续 inbox 信号也吞掉，面板从此接不回去。
+        reconcileActiveRunRef.current?.(serverActiveChatV2RunIdRef.current, "hydrate");
         onConversationMetaUpdate?.(cid, {
           title: conv.title || "新对话",
           updated_at: conv.updated_at || "",
@@ -5607,6 +5634,8 @@ function ChatConversationPanel({
     // 换会话：上一会话已完成 / 断流 run 的记录失效（run id 跨会话不复用，但清掉避免悬挂引用）。
     resumeCompletedRunIdRef.current = null;
     resumeFailedRunIdRef.current = null;
+    adoptingRunIdRef.current = null;
+    pendingInboxRunIdRef.current = null;
     setRawServerMessages([]);
     setUsageStats(null);
     setUsageRuns([]);
@@ -5635,6 +5664,8 @@ function ChatConversationPanel({
       return () => {};
     }
 
+    /** 本次 boot 的 GET 拉到的 active run（收尾时与加载期间吞掉的 inbox 信号比对） */
+    let bootActiveRid = null;
     (async () => {
       setBootLoading(true);
       try {
@@ -5733,6 +5764,7 @@ function ChatConversationPanel({
             });
             const activeRid = conv?.active_chat_v2_run_id;
             const activeRidStr = activeRid && String(activeRid).trim() ? String(activeRid).trim() : null;
+            bootActiveRid = activeRidStr;
             // 兜底（与 inbox 退避双保险）：若 boot 重拉到的 active run 正是已 parked 在「等用户」态的那个 run，
             // 不要再 setV2ResumeRunId 触发重订阅（否则又订阅→又挂起→inbox→死循环）。等用户答复时清空 parked 标志。
             setV2ResumeRunId(
@@ -5761,6 +5793,14 @@ function ChatConversationPanel({
         if (!cancelled) {
           setBootLoading(false);
           loadedRef.current = true;
+          // boot 期间吞掉的 inbox 续起信号：boot 的 GET 可能发出得比那个 run 起跑还早、拉不到它（此时
+          // 面板闲着、服务端在跑、tab 转圈）。与本次拉到的 active run 不同才按真值再对账一次；相同则 boot
+          // 自己的 setV2ResumeRunId 已接手。
+          const pendingRid = pendingInboxRunIdRef.current;
+          pendingInboxRunIdRef.current = null;
+          if (pendingRid && pendingRid !== bootActiveRid) {
+            void reconcileFromServerRef.current?.("boot-pending");
+          }
         }
       }
     })();
@@ -5781,9 +5821,6 @@ function ChatConversationPanel({
       const cid = String(e?.detail?.conversationId || "").trim();
       if (!e?.detail?.running || !cid || cid !== panelId) return;
       const evRunId = String(e?.detail?.runId || "").trim();
-      if (loadingRef.current || bootLoadingRef.current) return; // 本端正在流/加载 → 不打扰
-      if (serverActiveChatV2RunIdRef.current) return; // 已知有 active run → resume effect 已接手
-      if (v2ResumeInFlightRef.current) return;
       // 已订阅并续到「等用户」态、仍 parked 的挂起 run：server 还把它报成 running，但不能再整屏 boot 重载 + 重订阅它
       //（否则 boot→subscribe→再挂起→inbox 死循环：满屏重渲染 + 反复 sse-subscribe）。事件带 run_id 时只对「同一个
       // parked run」退避，别端真正新起的 run 仍照常续起；没带 run_id 则保守退避（loop 防护优先，新 run 会在用户答复/
@@ -5794,25 +5831,24 @@ function ChatConversationPanel({
       ) {
         return;
       }
-      if (decisionResumePendingRef.current) {
-        // 本地确认/回答续跑窗口：原来一律退避、干等 poll 每 ~600ms 拉一次 active_chat_v2_run_id（实测 ~2.2s）。
-        // 现在 inbox 已把新 run_id 直接推来 → 立刻走共享落地路径 adopt，抢在 poll 前面续订，省掉整段轮询空窗。
-        // 仅当带 run_id 才走快路径（adoptResumeRun 内部幂等闸会挡掉已结束/已 parked/已 active 的 run）；
-        // 不带 run_id 仍退避交给 poll 兜底（保守，避免误 adopt）。
-        if (evRunId) {
-          adoptResumeRunRef.current?.(evRunId, "inbox");
-        }
-        return; // 无论 adopt 与否，都不走下面的整屏 boot 重载
-      }
-      // 跨设备 follow 常规路径（对齐 web handleInboxConversationRun → refetchConversationCanonical + restore）：
-      // 事件带 run_id → 直接走共享 adopt（hydrateFromServerConversation 增量拉尾窗 60 条补回对端刚发的用户消息 +
-      // 按 run 边界 truncate，再 setV2ResumeRunId 续订 SSE 回放）。adopt 不开 bootLoading → 无骨架闪现、消息表平滑
-      // 续接，不再整屏 boot 重载。adoptResumeRun 内部幂等闸已挡掉已结束/已 parked/已 active 的 run。
       if (evRunId) {
-        adoptResumeRunRef.current?.(evRunId, "inbox");
+        // 带 run_id（当前服务端一律带）→ 统一走对账口径（reconcileActiveRun → classifyActiveRun）：
+        //  - 已在跟 / parked / 跑完 → 无事；
+        //  - 忙（boot 加载中、自己的发送流或恢复流在飞）→ 记到 pendingInboxRunIdRef，boot / 流收尾后按真值对账；
+        //  - 否则 adopt（hydrateFromServerConversation 增量拉尾窗补回对端刚发的用户消息 + 按 run 边界 truncate，
+        //    再 setV2ResumeRunId 续订 SSE 回放；不开 bootLoading → 无骨架闪现）。
+        // 以前这里两道守卫直接丢信号：①loading/bootLoading 时丢（boot 的 GET 可能早于该 run 起跑、拉不到它；
+        // 自己的流 done 后服务端紧接着自起的待发队列 run 也落在这个窗口）；②服务端镜像
+        // serverActiveChatV2RunIdRef 非空就当「resume effect 已接手」（镜像会被 hydrate 无条件刷新、断流也不清）。
+        // 两者都会造成「服务端在跑、tab 转圈、面板闲着、输入框可用、一发就 409」。
+        // 本地确认/回答续跑窗口（decisionResumePendingRef）同样收口到这里：adopt 内部会清该标志、抢占 poll。
+        reconcileActiveRunRef.current?.(evRunId, "inbox");
         return;
       }
-      // 不带 run_id 才回落旧的整屏 boot 重载兜底：拿不到 run_id 无法直接续订，靠重跑 boot 从 GET 发现 active run。
+      // 不带 run_id（旧服务端）才回落整屏 boot 重载兜底：拿不到 run_id 无法直接续订，靠重跑 boot 从 GET 发现 active run。
+      if (loadingRef.current || bootLoadingRef.current) return; // 本端正在流/加载 → 不打扰
+      if (v2ResumeInFlightRef.current) return;
+      if (decisionResumePendingRef.current) return; // 续跑窗口交给 poll 兜底
       inboxReloadRef.current = true; // 标记本次 boot 重跑为 inbox 触发 → 不截断 run1/task_event
       loadedRef.current = false;
       setInboxReloadNonce((n) => n + 1);
@@ -5871,6 +5907,8 @@ function ChatConversationPanel({
     if (resumeCompletedRunIdRef.current === v2ResumeRunId) return;
     if (v2ResumeInFlightRef.current) return;
     v2ResumeInFlightRef.current = true;
+    // adopt 的异步空窗到此结束：订阅 effect 已接手这个 run（此后由 v2ResumeInFlightRef + v2ResumeRunId 表达）。
+    if (adoptingRunIdRef.current === v2ResumeRunId) adoptingRunIdRef.current = null;
 
     // 本轮续起是否 inbox 跨设备 follow 来源（adoptResumeRun source==="inbox" 落的标志）：是则 replay 期间的
     // onHistoryRevision 二次 hydrate 也跳过 truncate，保住对端刚发、本端无乐观副本兜底的那条 user 消息。
@@ -5992,6 +6030,8 @@ function ChatConversationPanel({
             // 断流 ≠ 跑完：服务端那个 run 多半还在跑，记成 completed 会永久封死再订阅（见
             // resumeFailedRunIdRef 注释）。只记「断在这儿了」，等回前台重对齐拿服务端真相定夺。
             resumeFailedRunIdRef.current = v2ResumeRunId;
+            // 镜像也别留着：没有任何流在跟它了，留着只会让 prev_run_id 之类的读者误以为还在跑。
+            if (serverActiveChatV2RunIdRef.current === v2ResumeRunId) serverActiveChatV2RunIdRef.current = null;
           } else {
             // 本 run 已自然跑完（非 abort，cancelled=false）→ 记为已完成，封死对它的再次订阅（幂等闸，见上方守卫）。
             resumeCompletedRunIdRef.current = v2ResumeRunId;
@@ -6012,6 +6052,13 @@ function ChatConversationPanel({
           // 后台对齐 canonical（不 await、不堵输入）。挂起结束不 hydrate（否则冲掉本地 awaiting 卡）。
           if (!session.getSuspendedAwaitingUser?.()) {
             resumeStreamCbRef.current.hydrateBg();
+          }
+          // 本流在飞期间吞掉的 inbox 续起信号：是别的 run（服务端紧接着起的新一轮）就按真值对账一次；
+          // 是本 run 自己的起跑广播则直接丢。hydrateBg 的 GET 也会对账，这里只补「没走 hydrate」的路径。
+          const pendingRid = pendingInboxRunIdRef.current;
+          pendingInboxRunIdRef.current = null;
+          if (pendingRid && pendingRid !== v2ResumeRunId) {
+            void reconcileFromServerRef.current?.("resume-pending");
           }
         }
       }
@@ -6050,19 +6097,45 @@ function ChatConversationPanel({
   /**
    * 挂起恢复的「续起落地」共享路径：拿到新 run_id（来自 inbox 实时推送或 poll 命中）后统一处理——
    * 抢占在跑的 poll、置 active 镜像、canonical 重拉并按 run 边界 truncate、setV2ResumeRunId 触发订阅。
-   * 同步前缀（守卫→settle poll→置 active 镜像）跑完才 await hydrate：保证 inbox 与 poll 并发各调一次时，
-   * 后到的那次在 `serverActiveChatV2RunIdRef === runId` 守卫处直接 no-op，全程只续订一次。
+   * 同步前缀（守卫→置 adoptingRunIdRef→settle poll→置 active 镜像）跑完才 await hydrate：保证 inbox 与 poll
+   * 并发各调一次时，后到的那次在 classifyActiveRun 的「following」判定处直接 no-op，全程只续订一次。
    */
+  /**
+   * 本面板此刻的订阅态快照（供 classifyActiveRun）。全部取自同步 ref，不读 React state：
+   * - followingRunId：正在 adopt 的 > 在飞的流已捕获的 run_id > 订阅 effect 手里的 v2ResumeRunId
+   *   （后者非空即「在跟 / 即将跟」：finally 一律置 null、切会话也置 null，不会陈旧）；
+   * - streamActive：有 session 在飞（发送流 / 恢复流，起流前同步置、finally 清）或 boot 加载中。
+   */
+  const getRunFollowStateRef = useRef(() => ({}));
+  getRunFollowStateRef.current = () => ({
+    followingRunId:
+      adoptingRunIdRef.current ||
+      currentStreamSessionRef.current?.getRunId?.() ||
+      v2ResumeRunIdRef.current ||
+      null,
+    streamActive:
+      Boolean(currentStreamSessionRef.current) ||
+      v2ResumeInFlightRef.current ||
+      bootLoadingRef.current,
+    parkedRunId: resumedAwaitingRunIdRef.current,
+    completedRunId: resumeCompletedRunIdRef.current,
+  });
+
   const adoptResumeRun = useCallback(
     async (rid, source) => {
       const runId = String(rid || "").trim();
       if (!runId) return;
-      // 幂等闸：正在订阅 / 已订过同一 run / 该 run 已自然结束 / 已是当前 active 镜像 → 不重复 adopt。
-      if (v2ResumeInFlightRef.current) return;
-      if (resumeCompletedRunIdRef.current === runId) return;
-      if (serverActiveChatV2RunIdRef.current === runId) return;
-      // 已 parked 在「等用户」态的那个 run 不能再 adopt（会触发 boot→subscribe→再挂起→inbox 死循环）。
-      if (resumedAwaitingRunIdRef.current && runId === resumedAwaitingRunIdRef.current) return;
+      // 幂等闸：只看本面板**实际**订阅态（在飞的流跟的是谁 / 正在 adopt 谁 / parked / 已跑完），
+      // 服务端镜像 serverActiveChatV2RunIdRef 不再参与——它会被 hydrate 无条件刷新、断流也不清，
+      // 拿它当「已在跟」会把真正需要的续订吞掉（见 classifyActiveRun）。忙（别的流在飞）→ 记下待收尾后对账。
+      const verdict = classifyActiveRun(runId, getRunFollowStateRef.current());
+      if (verdict === "busy") {
+        pendingInboxRunIdRef.current = runId;
+        return;
+      }
+      if (verdict !== "follow") return;
+      adoptingRunIdRef.current = runId;
+      if (resumeFailedRunIdRef.current === runId) resumeFailedRunIdRef.current = null;
       // 抢占 poll：无论谁先到（inbox 推送 / poll 命中），settle 掉在跑的轮询，保证只续订一次。
       pollResumeActiveRef.current = false;
       if (pollResumeTimerRef.current) {
@@ -6100,6 +6173,52 @@ function ChatConversationPanel({
     [hydrateFromServerConversation],
   );
   adoptResumeRunRef.current = adoptResumeRun;
+
+  /**
+   * 对账入口：服务端说本会话活跃 run = rid（来源：GET/meta 真值、inbox conversation_run 推送、409 拒绝）。
+   * 本面板没在跟它 → adopt 订阅；忙 → 记到 pendingInboxRunIdRef 等收尾；其余（已在跟 / parked / 跑完）无事。
+   * 所有「发现服务端在跑」的路径都收口到这里，订阅不再依赖 inbox 信号恰好落在面板空闲的时刻。
+   */
+  const reconcileActiveRun = useCallback((rid, source) => {
+    const runId = String(rid || "").trim();
+    if (!runId) return "none";
+    const verdict = classifyActiveRun(runId, getRunFollowStateRef.current());
+    if (verdict === "busy") {
+      pendingInboxRunIdRef.current = runId;
+      return verdict;
+    }
+    if (verdict !== "follow") return verdict;
+    void adoptResumeRunRef.current?.(runId, source);
+    return verdict;
+  }, []);
+  reconcileActiveRunRef.current = reconcileActiveRun;
+
+  /**
+   * 按服务端真值对账一次：走 meta-only 端点（不拉 messages）读 active_chat_v2_run_id → reconcileActiveRun。
+   * 用于「忙时吞掉过 inbox 信号」的收尾（boot 完成 / 流结束）与发送被 409 拒绝后的自愈。
+   */
+  const reconcileFromServer = useCallback(
+    async (source) => {
+      const cid = String(panelId || "").trim();
+      if (!cid || !coreApi) return;
+      try {
+        const res =
+          typeof coreApi.getConversationMeta === "function"
+            ? await coreApi.getConversationMeta(cid)
+            : await coreApi.getConversation(cid, { messagesLimit: 1, markRead: false });
+        if (!res || res.notFound === true) return;
+        const arid = res?.conversation?.active_chat_v2_run_id;
+        const runId = typeof arid === "string" && arid.trim() ? arid.trim() : "";
+        // 镜像随真值走：没有活跃 run 时也要归零，否则 prev_run_id 之类的读者拿到陈旧值。
+        serverActiveChatV2RunIdRef.current = runId || null;
+        reconcileActiveRunRef.current?.(runId, source);
+      } catch {
+        /* 网络没缓过来：下一次信号（inbox / 前台 / hydrate）再对账 */
+      }
+    },
+    [panelId, coreApi],
+  );
+  reconcileFromServerRef.current = reconcileFromServer;
 
   /**
    * 回到前台 / 系统唤醒后的会话重对齐。
@@ -6517,7 +6636,9 @@ function ChatConversationPanel({
     // 发送是用户主动行为：本次消息变化无条件贴底（loading 此刻已 true，否则会落到「距底<100」的流式
     // 跟随判断，而新用户气泡刚撑高 scrollHeight → 判为不在底部 → 不滚）
     forceSnapOnceRef.current = true;
-    setMessages((prev) => [...prev, { role: "user", content: userMessage, metadata: optimisticMeta }]);
+    // 留住引用：服务端以「已有 run 在跑」拒收时要按身份撤掉这条乐观气泡（转入待发队列）。
+    const optimisticUserMsg = { role: "user", content: userMessage, metadata: optimisticMeta };
+    setMessages((prev) => [...prev, optimisticUserMsg]);
 
     let session = null;
     try {
@@ -6641,6 +6762,50 @@ function ChatConversationPanel({
     } catch (e) {
       if (e?.name === "AbortError" && manualStopRef.current) {
         /* stop handler */
+      } else if (isRunAlreadyActiveError(e) && String(panelId || "").trim()) {
+        // 服务端已有 run 在跑而本面板没在跟（对账漏网的兜底）：这不是用户的错，不弹红气泡。
+        // 与「agent 在跑时发送」同一语义——转入待发队列（由那个 run 的收束点按序消费），撤掉乐观气泡，
+        // 并立刻按服务端真值对账把面板接回正在跑的 run（输入框随之进入排队态）。
+        setStreamingText("");
+        setCurrentAssistantBlocks([]);
+        setStreamStatus("");
+        onError?.("");
+        // 这条发送流已经死了：先把 session 摘掉，下面的对账才会判「没人在跟」而直接续订，而不是判忙再等一轮。
+        if (currentStreamSessionRef.current === session) currentStreamSessionRef.current = null;
+        const cidForQueue = String(panelId || "").trim();
+        let queued = false;
+        if (coreApi?.enqueueSendQueue) {
+          try {
+            const data = await coreApi.enqueueSendQueue({
+              conversation_id: cidForQueue,
+              message: userMessage,
+              ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
+            });
+            const queuedContent = normalizeQueueContent(userMessage);
+            setSendQueue((q) => [
+              ...q,
+              {
+                id: data?.id || `tmp-${Date.now()}`,
+                content: queuedContent,
+                text: extractQueueText(queuedContent),
+                refs: refsSnapshot,
+                attachments: extractQueueAttachments(queuedContent),
+              },
+            ]);
+            queued = true;
+          } catch {
+            queued = false;
+          }
+        }
+        if (queued) {
+          setMessages((prev) => prev.filter((m) => m !== optimisticUserMsg));
+        } else {
+          // 连队列都进不去：退回原来的报错表现，气泡留着让用户能复制重发。
+          setMessages((prev) => [...prev, { role: "error", content: e.message || String(e) }]);
+        }
+        // 放在最后（其后紧接 finally 的 setLoading(false)，中间无 await）：续订 effect 的 setLoading(true)
+        // 必然排在它之后，不会被本次 finally 反向盖成 false。
+        void reconcileFromServerRef.current?.("send-rejected");
       } else {
         const message = e?.name === "AbortError" ? "已手动停止本轮执行。" : e.message || String(e);
         onError?.("");
@@ -6658,6 +6823,14 @@ function ChatConversationPanel({
       // [eot timer] 子段：进入 finally、即将翻 loading false。与终点 UI就绪之差 = React render/commit + 终点 useEffect。
       markEotStage("pre-loading-false");
       setLoading(false);
+      // 本流在飞期间吞掉的 inbox 续起信号：是本 run 自己的起跑广播（run_id 相同）直接丢；是别的 run
+      //（done 后服务端紧接着自起的待发队列 / 后台触发 run，或首发即被拒时真正在跑的那个）→ 按真值对账一次。
+      // 成功路径的 hydrateInBackground 也会对账，这里补的是报错 / 挂起等没走 hydrate 的路径。
+      const pendingRid = pendingInboxRunIdRef.current;
+      pendingInboxRunIdRef.current = null;
+      if (pendingRid && pendingRid !== (session?.getRunId?.() || null)) {
+        void reconcileFromServerRef.current?.("send-pending");
+      }
     }
   }
 
