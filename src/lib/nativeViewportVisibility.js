@@ -101,6 +101,34 @@ export function probeAnchor(el) {
     : { onScreen: true, occluded: false, rectKey };
 }
 
+const COBROWSER_ANCHOR_SELECTOR = ".cobrowser-viewport-anchor";
+
+/**
+ * 反向探测：给定一个矩形（调用方量出来的浮层实际渲染范围），问它是否压在**任意**已挂载、当前
+ * 可见的内建浏览器锚点上 —— 给「pointer-events:none 的浮层该不该主动认领遮挡」一个零猜测的判据。
+ *
+ * 为什么不能靠上面那套 probeAnchor：那是锚点反过来问「我头上压着什么」，用 elementsFromPoint
+ * 五点采样，两个天生盲区对这类浮层正好都踩中 —— ① pointer-events:none 的装饰浮层直接跳过
+ * （详见文件顶注释）；② 采样只在锚点自己的 5 个点上，锚点常常是整个内建浏览器视口那么大，
+ * 一个从 tab 下方弹出的小卡片/菜单很容易一个点都不落在上面。这里反过来，由浮层带着自己量出的
+ * 真实矩形主动问「我是不是压在锚点上」，用完整矩形相交而非采样点，对任意大小/位置都成立。
+ * 多个会话分栏可能各自挂着一个锚点（keep-alive 池），命中任意一个即算重叠。
+ */
+export function anyCobrowserAnchorOverlaps(rect) {
+  if (!rect || !(rect.width > 0) || !(rect.height > 0)) return false;
+  if (typeof document === "undefined") return false;
+  const anchors = document.querySelectorAll(COBROWSER_ANCHOR_SELECTOR);
+  for (const el of anchors) {
+    if (!el.isConnected || !isVisibleEl(el)) continue;
+    const r = el.getBoundingClientRect();
+    if (!(r.width > 0 && r.height > 0)) continue;
+    if (rect.left < r.right && rect.right > r.left && rect.top < r.bottom && rect.bottom > r.top) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * 观察元素的**位置**变化（含纯平移）—— 浏览器没有 PositionObserver，这是 Floating UI 用的
  * rootMargin 取景法：用元素当前矩形反算一组负 rootMargin，让交集比例恰好为 1；元素一旦移动，

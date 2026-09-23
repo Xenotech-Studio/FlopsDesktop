@@ -1,4 +1,6 @@
-import React, { useLayoutEffect, useRef } from "react";
+import React, { useLayoutEffect, useRef, useState } from "react";
+import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry.js";
+import { anyCobrowserAnchorOverlaps } from "../lib/nativeViewportVisibility.js";
 
 function formatLastActive(iso) {
   if (!iso) return "暂无活动记录";
@@ -26,22 +28,32 @@ function formatTaskElapsed(startedAt, now) {
 
 export default function ConversationTabHoverCard({ conversation, tasks, unread, streaming, now, style }) {
   const cardRef = useRef(null);
+  // 卡片本身 pointer-events:none（见 ChatTab.jsx 注释），nativeViewportVisibility 的
+  // elementsFromPoint 探测天生看不见它——压没压在内建浏览器上改由这里主动量、主动认领
+  // （见 browserOcclusionRegistry.js）。无重叠时 overlapsCobrowser 恒 false，零成本。
+  const [overlapsCobrowser, setOverlapsCobrowser] = useState(false);
   useLayoutEffect(() => {
     const card = cardRef.current;
     const reposition = () => {
       const { width, height } = card.getBoundingClientRect();
       card.style.left = `${Math.max(8, Math.min(style.left, window.innerWidth - width - 8))}px`;
       card.style.top = `${Math.max(8, Math.min(style.top, window.innerHeight - height - 8))}px`;
+      setOverlapsCobrowser(anyCobrowserAnchorOverlaps(card.getBoundingClientRect()));
     };
     reposition();
     const observer = new ResizeObserver(reposition);
     observer.observe(card);
     window.addEventListener("resize", reposition);
+    // cobrowser 锚点可能因与本卡片无关的操作（侧边栏切换等）挪动/变尺寸；卡片存活期通常
+    // 只有几秒，轮询兜底的代价可忽略不计（与 browserOcclusionRegistry 已接受的取舍一致）。
+    const poll = window.setInterval(reposition, 300);
     return () => {
       observer.disconnect();
       window.removeEventListener("resize", reposition);
+      window.clearInterval(poll);
     };
   }, [style.left, style.top]);
+  useBrowserOcclusionClaim(overlapsCobrowser);
   let preview = typeof conversation?.preview === "string" ? conversation.preview.trim() : "";
   // 兼容旧服务端已截成 80 字符的工具结果，以及尚未解密的占位符。
   if (/^\{\s*"ok"\s*:/.test(preview) || preview === "[encrypted preview]") preview = "";

@@ -1,6 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { isEscClaimActive, hasVisibleAriaModal, useEscClaim } from "../lib/escClaimRegistry.js";
+import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry.js";
+import { anyCobrowserAnchorOverlaps } from "../lib/nativeViewportVisibility.js";
 import { useRemoteMicRegistry } from "../lib/remoteMicStore.jsx";
 import { LS_KEYS } from "../lib/localSettings.js";
 import * as composerPerfDebug from "../lib/composerPerfDebug.js";
@@ -668,6 +670,34 @@ export default function ChatTab({
     });
     return () => { cancelled = true; };
   }, [coreApi, hoveredConversation, hoveredTasks]);
+
+  /** tab 右键菜单是否压在内建浏览器（cobrowser）原生视图上——原生 WebContentsView 永远合成在
+   *  DOM 之上，菜单不主动认领遮挡就会被网页整个吃掉（见 lib/browserOcclusionRegistry.js 头注释，
+   *  这个场景当初就是它的设计初衷）。菜单不像 hover 卡片那样 pointer-events:none，理论上能被
+   *  nativeViewportVisibility 的 elementsFromPoint 探测到，但那边只在锚点自身的 5 个采样点上找，
+   *  菜单从右键落点弹出、尺寸小，很容易一个点都不落在锚点上——量出菜单真实矩形主动判重叠更可靠。
+   *  无重叠时 contextMenuOverlapsCobrowser 恒 false，零成本。 */
+  const [contextMenuOverlapsCobrowser, setContextMenuOverlapsCobrowser] = useState(false);
+  useLayoutEffect(() => {
+    if (!tabContextMenu) {
+      setContextMenuOverlapsCobrowser(false);
+      return undefined;
+    }
+    const measure = () => {
+      const el = tabContextMenuRef?.current;
+      setContextMenuOverlapsCobrowser(el ? anyCobrowserAnchorOverlaps(el.getBoundingClientRect()) : false);
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    // 菜单开着期间 cobrowser 锚点仍可能挪动（侧边栏切换等与菜单无关的操作）；菜单存活期短，
+    // 轮询兜底代价可忽略（与 hover 卡片同一取舍）。
+    const poll = window.setInterval(measure, 300);
+    return () => {
+      window.removeEventListener("resize", measure);
+      window.clearInterval(poll);
+    };
+  }, [tabContextMenu, tabContextMenuRef]);
+  useBrowserOcclusionClaim(contextMenuOverlapsCobrowser);
 
   /** 当前激活的对话对象（驱动 header ⋯ 菜单 + 诊断弹框 + 续聊）。 */
   const activeConversation =
