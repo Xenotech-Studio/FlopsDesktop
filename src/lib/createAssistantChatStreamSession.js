@@ -130,6 +130,9 @@ export function createAssistantChatStreamSession({
    *  避免 inbox/boot 把同一挂起 run 反复重订阅（boot→subscribe→再挂起→inbox 死循环）。 */
   let runId = null;
   let localAssistantBlocks = [];
+  // 只在当前助手流还没有任何实质块时接受服务端 prefill 文本。旧服务器不发
+  // prefill_progress 时，这个状态不参与渲染，既有静态 Thinking… 回退保持不变。
+  let prefillActive = true;
   let saveDocDebounceTimer = null;
   let stopDocSavePromise = null;
   /** 本 step 起点（最近一次 step_complete 之后 blocks 长度）；v2_step_rollback 时回滚到此处。
@@ -190,6 +193,14 @@ export function createAssistantChatStreamSession({
       last.endedAt = Date.now();
       syncBlocks();
     }
+  };
+
+  const leavePrefill = () => {
+    prefillActive = false;
+  };
+
+  const restorePrefillIfBlank = () => {
+    prefillActive = localAssistantBlocks.length === 0 && !finalText;
   };
 
   const upsertToolBlock = (toolName, patch) => {
@@ -303,10 +314,20 @@ export function createAssistantChatStreamSession({
       recordServerStepTimingsFinal(eventPayload.timings);
       return;
     }
+    if (eventPayload.type === "prefill_progress") {
+      // 文本由服务器决定；客户端只负责在尚未出现正文 / thinking / 工具卡的
+      // prefill 空槽里显示它。乱序或迟到的 pulse 绝不能覆盖真实流内容。
+      const text = typeof eventPayload.text === "string" ? eventPayload.text : "";
+      if (prefillActive && localAssistantBlocks.length === 0 && !finalText && text) {
+        setStreamingText(text);
+      }
+      return;
+    }
     if (eventPayload.type === "thinking") {
       setStreamStatus("thinking");
     }
     if (eventPayload.type === "thinking_delta") {
+      leavePrefill();
       markFirstThinking();
       // [eot timer] 起点候选：reasoning delta 也算「有实质内容的 token」，覆盖记录末 token 时刻。
       markEotLastToken();
@@ -331,6 +352,7 @@ export function createAssistantChatStreamSession({
         localAssistantBlocks = localAssistantBlocks.slice(0, stepStartBlocksIdx);
         syncBlocks();
       }
+      restorePrefillIfBlank();
     }
     if (eventPayload.type === "llm_retrying") {
       // Issue #6 companion：server 端 LLM 流中途断开（如 litellm MidStreamFallbackError），
@@ -347,6 +369,7 @@ export function createAssistantChatStreamSession({
         localAssistantBlocks = localAssistantBlocks.slice(0, stepStartBlocksIdx);
         syncBlocks();
       }
+      restorePrefillIfBlank();
       setStreamStatus("llm_retrying");
       return;
     }
@@ -400,6 +423,7 @@ export function createAssistantChatStreamSession({
       }
     }
     if (eventPayload.type === "tool_call_start") {
+      leavePrefill();
       closeOpenThinking();
       const idx = eventPayload.index ?? 0;
       upsertToolBlockByIndex(idx, eventPayload.name, {
@@ -410,6 +434,7 @@ export function createAssistantChatStreamSession({
       });
     }
     if (eventPayload.type === "tool_call_delta") {
+      leavePrefill();
       const idx = eventPayload.index ?? 0;
       const i = findLastToolBlockByIndex(idx);
       if (i >= 0) {
@@ -421,6 +446,7 @@ export function createAssistantChatStreamSession({
       }
     }
     if (eventPayload.type === "tool_call_ready") {
+      leavePrefill();
       const idx = eventPayload.index ?? 0;
       upsertToolBlockByIndex(idx, eventPayload.name, {
         tool_name: eventPayload.name || "",
@@ -447,6 +473,7 @@ export function createAssistantChatStreamSession({
       }
     }
     if (eventPayload.type === "tool_start") {
+      leavePrefill();
       setStreamStatus("tool_running");
       if (typeof eventPayload.index === "number") {
         upsertToolBlockByIndex(eventPayload.index, eventPayload.tool_name, {
@@ -653,6 +680,7 @@ export function createAssistantChatStreamSession({
     // 且这些 if 非互斥、上面分支不 return——少了 !type 守卫，它们的 content 会被这里二次
     // append 成正文文本（task_event 表现为「卡片 + 原文 JSON 复述」）。与 Web 的 else-if 互斥链对齐。
     if (typeof eventPayload.content === "string" && eventPayload.content.length > 0 && !eventPayload.type) {
+      leavePrefill();
       reportFirstAssistantText();
       // [eot timer] 起点候选：每个正文 content delta 覆盖记录末 token 时刻；流结束后即最后一个实质 token。
       markEotLastToken();
