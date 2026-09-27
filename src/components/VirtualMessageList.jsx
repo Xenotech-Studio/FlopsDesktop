@@ -10,23 +10,14 @@ import AssistantMarkdownWithRefs from './AssistantMarkdownWithRefs.jsx';
 import { useMessageDetailsMenu } from './useMessageDetailsMenu.jsx';
 
 /**
- * 发送后、服务端首帧（哪怕是 prefill_progress）到达前的纯本地占位：这段真空期没有任何服务端
- * 信号可用（网络往返 + 服务端 estimates_done/completion_kw_built 本地准备，实测约 1.7s），
- * 之前是静态文案「Thinking…」，看起来像卡死。纯 CSS 动画、无 JS 计时器，挂载即从 0 开始跑，
- * 天然覆盖这段真空——一旦 streamingText 有值（首个 prefill_progress 或更早的正文/思考事件），
- * 这段分支就不再被渲染（见下方两处调用点：判断走的是同一个 text 是否非空）。
+ * 发送后、服务端首帧（哪怕是 prefill_progress）到达前的占位：这段真空期很短（普通对话
+ * 实测约 240ms），纯静态文案，不带本地动画——避免「本地动画播一下就被服务端心跳替换」
+ * 产生的二次视觉跳变。文案与心跳态 PREFILL_PROGRESS_TEXTS 的末态一致（见 flops_runner.py），
+ * 一旦 streamingText 有值（首个 prefill_progress 或更早的正文/思考事件），这段分支就不再
+ * 被渲染（见下方两处调用点：判断走的是同一个 text 是否非空）。
  */
 function AssistantThinkingPlaceholder() {
-  return (
-    <span className="assistant-thinking-placeholder">
-      Thinking
-      <span className="assistant-thinking-placeholder__dots" aria-hidden="true">
-        <span className="assistant-thinking-placeholder__dot" />
-        <span className="assistant-thinking-placeholder__dot" />
-        <span className="assistant-thinking-placeholder__dot" />
-      </span>
-    </span>
-  );
+  return <span className="assistant-thinking-placeholder">Thinking ...</span>;
 }
 
 /**

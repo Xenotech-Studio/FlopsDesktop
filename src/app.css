@@ -4054,32 +4054,10 @@ html[data-theme="dark"] .chat-reload-pending-banner {
   background: var(--surface-soft, rgba(255, 255, 255, 0.06));
 }
 
-/* 发送后、服务端首帧到达前的本地占位（网络往返 + 服务端本地准备，实测约 1.7s 空窗）。
-   纯 CSS 动画，挂载即播，不依赖任何 JS 计时器；颜色用 --color-text-subtle 而非上面
-   banner 那个未定义的 --text-secondary，跨明暗主题都对（见 theme-desktop.css 里的映射）。 */
+/* 发送后、服务端首帧到达前的本地占位：纯静态文案，不带动画（颜色用 --color-text-subtle
+   而非上面 banner 那个未定义的 --text-secondary，跨明暗主题都对，见 theme-desktop.css）。 */
 .assistant-thinking-placeholder {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
   color: var(--color-text-subtle);
-}
-.assistant-thinking-placeholder__dots {
-  display: inline-flex;
-  gap: 3px;
-}
-.assistant-thinking-placeholder__dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: currentColor;
-  opacity: 0.35;
-  animation: assistant-thinking-placeholder-pulse 1.2s ease-in-out infinite;
-}
-.assistant-thinking-placeholder__dot:nth-child(2) { animation-delay: 0.2s; }
-.assistant-thinking-placeholder__dot:nth-child(3) { animation-delay: 0.4s; }
-@keyframes assistant-thinking-placeholder-pulse {
-  0%, 80%, 100% { opacity: 0.3; transform: scale(0.85); }
-  40%           { opacity: 1;   transform: scale(1);    }
 }
 
 .chat-virtual-outer {
