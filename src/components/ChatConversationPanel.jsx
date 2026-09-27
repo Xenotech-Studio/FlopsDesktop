@@ -209,8 +209,8 @@ const FLOWDOC_WEB_ORIGIN = "https://doc.xenotech.studio";
  */
 /**
  * 左栏宽度桶，三档：
- *   · "xwide"    extra wide（cowriterXwidePaneWidth，独立记忆、默认比宽版再宽一档）：**只有浏览器**。
- *   · "flowbase" 宽版（cowriterFlowbasePaneWidth + 不限宽 cap）：项目、Base(flowbase) 文档、
+ *   · "xwide"    extra wide（cowriterXwidePaneWidth，独立记忆、默认比宽版再宽一档）：浏览器、项目(coplanner)。
+ *   · "flowbase" 宽版（cowriterFlowbasePaneWidth + 不限宽 cap）：Base(flowbase) 文档、
  *                论文双语阅读、代码的 git tab / 磁盘透镜。
  *   · ""         窄版（cowriterPaneWidth + 文字排版 cap）：其余。
  *
@@ -224,7 +224,7 @@ const FLOWDOC_WEB_ORIGIN = "https://doc.xenotech.studio";
  */
 function leftPaneWidthBucket({ chatLayoutMode, cowriterDocKind, cowriterDocWide, cocoderActiveGitTab, cocoderActiveLensTab }) {
   if (chatLayoutMode === "cobrowser") return "xwide";
-  if (chatLayoutMode === "coplanner") return "flowbase";
+  if (chatLayoutMode === "coplanner") return "xwide";
   if (chatLayoutMode === "cowriter") {
     return cowriterDocKind === "flowbase" || (!!cowriterDocWide && cowriterDocKind === "paper") ? "flowbase" : "";
   }
@@ -7673,12 +7673,12 @@ function ChatConversationPanel({
   // 双语阅读放宽：仅在真实 cowriter 的 paper 文档区生效（切到非 paper 时即便标记残留也不放宽）
   const cowriterPaneWideActive = cowriterVisible && cowriterDocWide && cowriterDocKind === "paper";
 
-  // 左区宽度方案（三档、各自独立存储）：浏览器=extra wide(cowriterXwidePaneWidth，不限宽 cap，默认最宽)；
-  // 项目=宽版(同 flowbase cap + cowriterFlowbasePaneWidth)；代码=窄版(同普通文档 cap + cowriterPaneWidth)；
+  // 左区宽度方案（三档、各自独立存储）：浏览器/项目(coplanner)=extra wide(cowriterXwidePaneWidth，不限宽 cap，默认最宽)；
+  // Base(flowbase) 文档=宽版(同 flowbase cap + cowriterFlowbasePaneWidth)；代码=窄版(同普通文档 cap + cowriterPaneWidth)；
   // 文档=沿用当前文档类型 cowriterDocKind。
-  // 取代散落的 cowriterDocKind==="flowbase" 判定：flowbase/coplanner 共享宽版，document/cocoder 共享窄版。
-  // 论文双语阅读(paper wide)并入宽版：与 flowbase/coplanner 共用同一套独立持久化宽度 + 可拖拽 + 宽度上限，
-  // 从而与它们完全一致（不再走已删除的双语专属 cap / 强制铺满路径）。xwide 不参与折算：浏览器恒 xwide。
+  // 取代散落的 cowriterDocKind==="flowbase" 判定：flowbase 共享宽版，document/cocoder 共享窄版，coplanner/cobrowser 共享 xwide。
+  // 论文双语阅读(paper wide)并入宽版：与 flowbase 共用同一套独立持久化宽度 + 可拖拽 + 宽度上限，
+  // 从而与其完全一致（不再走已删除的双语专属 cap / 强制铺满路径）。xwide 不参与折算：浏览器/coplanner 恒 xwide。
   // cocoder：文件 tab=窄版；git tab（activeFileKey 是 git: key → cocoderActiveGitTab 真）并入宽版，
   // 与 cowriter Base(flowbase) 文档同口径——git graph 需要更宽的横向空间。
   const leftPaneWidthKind =
@@ -8615,7 +8615,10 @@ function ChatConversationPanel({
           }`}
           data-cowriter-chrome-text-preset={cowriterChromeTextPreset}
           data-left-pane-mode="coplanner"
+          // 宽度桶是 xwide（见 leftPaneWidthBucket）；doc-kind 仍标 flowbase 只为吃到 cowriter-desktop.css
+          // 里 [data-cowriter-doc-kind="flowbase"] 的 max-width:none，宽度本身由内联 style 决定。
           data-cowriter-doc-kind="flowbase"
+          data-cowriter-width-bucket="xwide"
           style={{ width: `${cowriterPaneEffectiveWidthPx}px` }}
         >
           <CoplannerPane
