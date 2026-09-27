@@ -268,6 +268,27 @@ const fetchUserProjects = async () => {
     }
 };
 
+/** 新建项目（侧栏「新建项目」弹窗）。网关 POST /projects（无 id，与 upsert 的 /projects/{id} 区分）。 */
+const createProject = async (projectData) => {
+    if (!serverBase()) return null;
+    try {
+        const res = await fetch(url('/projects'), {
+            method: 'POST',
+            headers: getMutationHeaders(),
+            body: JSON.stringify(projectData),
+        });
+        if (!res.ok) {
+            console.error('[flowtaskCoreInit] createProject failed:', await res.text());
+            return null;
+        }
+        const data = await res.json();
+        return data?.project || data;
+    } catch (err) {
+        console.error('[flowtaskCoreInit] createProject error:', err);
+        return null;
+    }
+};
+
 /** 项目 upsert（EditProjectModal 保存 / 侧栏归档）。网关按 project id 走 POST /projects/{id}。 */
 const updateProject = async (projectData) => {
     const pid = projectData?.id != null ? String(projectData.id).trim() : '';
@@ -387,4 +408,4 @@ configureFlowTaskCore({
     preferenceStore: desktopPreferenceStore,
 });
 
-export { taskApi, getMutationHeaders, buildAuthHeaders, fetchUserProjects, peekUserInfo, requestUserInfo };
+export { taskApi, getMutationHeaders, buildAuthHeaders, fetchUserProjects, createProject, peekUserInfo, requestUserInfo };

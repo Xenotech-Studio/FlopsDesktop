@@ -1,0 +1,155 @@
+/* 新建项目弹窗 —— 走 --color-* 设计 token，跨主题与 Web 对齐（对齐 project-folder-modal.css 视觉语言）。 */
+
+.flowtask-create-project-modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 1000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: rgba(0, 0, 0, 0.45);
+}
+
+.flowtask-create-project-modal {
+    width: 100%;
+    max-width: 460px;
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--color-border);
+    border-radius: 14px;
+    background: var(--color-bg);
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.25);
+    overflow: hidden;
+}
+
+.flowtask-create-project-modal-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 16px 18px;
+    border-bottom: 1px solid var(--color-border);
+}
+.flowtask-create-project-modal-header h2 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--color-text-strong);
+}
+.flowtask-create-project-modal-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--color-text-muted);
+    font-size: 20px;
+    line-height: 1;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+}
+.flowtask-create-project-modal-close:hover:not(:disabled) {
+    background: var(--color-bg-muted);
+    color: var(--color-text);
+}
+.flowtask-create-project-modal-close:disabled {
+    opacity: 0.5;
+    cursor: default;
+}
+
+.flowtask-create-project-modal-body {
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+.flowtask-create-project-modal-hint {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.55;
+    color: var(--color-text-muted);
+}
+
+.flowtask-create-project-field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.flowtask-create-project-field-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--color-text-muted);
+}
+.flowtask-create-project-field-input {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 9px 12px;
+    border: 1px solid var(--color-border);
+    border-radius: 9px;
+    background: var(--color-bg-muted);
+    font: inherit;
+    font-size: 14px;
+    color: var(--color-text);
+    outline: none;
+    transition: border-color 0.12s ease;
+}
+.flowtask-create-project-field-input:focus {
+    border-color: var(--color-border-strong);
+}
+.flowtask-create-project-field-input:disabled {
+    opacity: 0.6;
+}
+.flowtask-create-project-field-textarea {
+    resize: vertical;
+    min-height: 60px;
+    font-family: inherit;
+}
+
+.flowtask-create-project-modal-error {
+    padding: 8px 10px;
+    border-radius: 8px;
+    font-size: 13px;
+    background: rgba(220, 80, 80, 0.12);
+    color: #f08a8a;
+}
+
+.flowtask-create-project-modal-footer {
+    display: flex;
+    justify-content: flex-end;
+    gap: 10px;
+    padding: 14px 18px;
+    border-top: 1px solid var(--color-border);
+}
+.flowtask-create-project-modal-btn {
+    padding: 8px 16px;
+    border-radius: 9px;
+    border: 1px solid transparent;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+.flowtask-create-project-modal-btn:disabled {
+    opacity: 0.55;
+    cursor: default;
+}
+.flowtask-create-project-modal-btn--ghost {
+    background: transparent;
+    border-color: var(--color-border);
+    color: var(--color-text);
+}
+.flowtask-create-project-modal-btn--ghost:hover:not(:disabled) {
+    background: var(--color-bg-muted);
+    border-color: var(--color-border-strong);
+}
+.flowtask-create-project-modal-btn--primary {
+    background: var(--color-accent, #2563eb);
+    color: #fff;
+}
+.flowtask-create-project-modal-btn--primary:hover:not(:disabled) {
+    filter: brightness(1.05);
+}

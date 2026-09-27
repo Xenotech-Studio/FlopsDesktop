@@ -113,6 +113,7 @@ import { isLensTabKey, lensTabKeyFor, lensPendingTabKeyFor, parseLensTabKey } fr
 import SidebarModeSwitcher from "./SidebarModeSwitcher.jsx";
 import CowriterFlowDocTreeSidebar from "./CowriterFlowDocTreeSidebar.jsx";
 import CoplannerProjectTreeSidebar from "./CoplannerProjectTreeSidebar.jsx";
+import FlowtaskCreateProjectModal from "./FlowtaskCreateProjectModal.jsx";
 import LeftPaneSidebarPlaceholder from "./LeftPaneSidebarPlaceholder.jsx";
 import { DocTreeManager } from "../tree/DocTreeManager.js";
 import {
@@ -1848,6 +1849,20 @@ function ChatConversationPanel({
       persistActiveCoplannerProject(next);
     },
     [persistActiveCoplannerProject, persistLeftPaneMultiProject],
+  );
+  /** 项目侧栏「新建项目」弹窗：创建成功后自动打开新项目 + 广播 flowtask-projects-changed
+   *  让侧栏（及其它订阅该事件的项目视图）重拉列表。 */
+  const [coplannerCreateProjectOpen, setCoplannerCreateProjectOpen] = useState(false);
+  const openCoplannerCreateProject = useCallback(() => setCoplannerCreateProjectOpen(true), []);
+  const closeCoplannerCreateProject = useCallback(() => setCoplannerCreateProjectOpen(false), []);
+  const handleCoplannerProjectCreated = useCallback(
+    (proj) => {
+      const pid = proj?.id != null ? String(proj.id) : "";
+      if (!pid) return;
+      window.dispatchEvent(new Event("flowtask-projects-changed"));
+      openCoplannerProject(pid);
+    },
+    [openCoplannerProject],
   );
   /** Coplanner 聚焦请求：点任务工具卡标题（create/update/delete）→ 进 coplanner 模式 +
    *  打开对应项目（create 带 project_id；update/delete 无则聚焦当前活动项目）+ 下发聚焦请求。
@@ -8459,7 +8474,9 @@ function ChatConversationPanel({
           ) : coplannerVisible ? (
             <CoplannerProjectTreeSidebar
               selectedProjectId={coplannerActiveProjectId}
+              openProjectIds={coplannerOpenProjectIds}
               onSelectProject={(pid) => openCoplannerProject(pid)}
+              onCreateProject={openCoplannerCreateProject}
               headerSlot={
                 <SidebarModeSwitcher
                   mode={chatLayoutMode}
@@ -8637,6 +8654,7 @@ function ChatConversationPanel({
             userId={session?.user_id ? String(session.user_id) : ""}
             onSelectProject={(pid) => openCoplannerProject(pid)}
             onCloseProject={(pid) => closeCoplannerProject(pid)}
+            onCreateProject={openCoplannerCreateProject}
             hideModeSwitcher={cowriterWideTreeActive}
             activeLayoutModes={activeLeftPaneModes}
             leadSwitcher={leftPaneLeadSwitcher}
@@ -8659,6 +8677,11 @@ function ChatConversationPanel({
           />
         </div>
       ) : null}
+      <FlowtaskCreateProjectModal
+        open={coplannerCreateProjectOpen}
+        onClose={closeCoplannerCreateProject}
+        onCreated={handleCoplannerProjectCreated}
+      />
       {cocoderVisible ? (
         <div
           className={`cowriter-doc-pane-shell${
