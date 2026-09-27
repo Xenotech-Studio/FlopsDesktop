@@ -10,17 +10,6 @@ import AssistantMarkdownWithRefs from './AssistantMarkdownWithRefs.jsx';
 import { useMessageDetailsMenu } from './useMessageDetailsMenu.jsx';
 
 /**
- * 发送后、服务端首帧（哪怕是 prefill_progress）到达前的占位：这段真空期很短（普通对话
- * 实测约 240ms），纯静态文案，不带本地动画——避免「本地动画播一下就被服务端心跳替换」
- * 产生的二次视觉跳变。文案与心跳态 PREFILL_PROGRESS_TEXTS 的末态一致（见 flops_runner.py），
- * 一旦 streamingText 有值（首个 prefill_progress 或更早的正文/思考事件），这段分支就不再
- * 被渲染（见下方两处调用点：判断走的是同一个 text 是否非空）。
- */
-function AssistantThinkingPlaceholder() {
-  return <span className="assistant-thinking-placeholder">Thinking ...</span>;
-}
-
-/**
  * ask_user_question 卡的内容签名：仅取各问的 header+question 文本（不含选项 / 不依赖 result 状态 / 格式差异），
  * 用于跨「持久化气泡（arguments 经 JSON.stringify 可能重排）」与「stream 回放块（server 原样 arguments）」匹配
  * 同一个问题。非 ask 卡 / 解析不出 questions / 空 → 返回 null（视作无签名，不参与去重）。
@@ -761,11 +750,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                       .map((b) => b.content)
                       .join('')
                       .trim();
-                    return _text ? (
-                      <MarkdownContent deferredMarkdown={false} text={_text} />
-                    ) : (
-                      <AssistantThinkingPlaceholder />
-                    );
+                    return _text ? <MarkdownContent deferredMarkdown={false} text={_text} /> : null;
                   })()}
                 </div>
               )}
@@ -889,11 +874,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                       .map((b) => b.content)
                       .join('')
                       .trim();
-                    return _text ? (
-                      <MarkdownContent deferredMarkdown={false} text={_text} />
-                    ) : (
-                      <AssistantThinkingPlaceholder />
-                    );
+                    return _text ? <MarkdownContent deferredMarkdown={false} text={_text} /> : null;
                   })()}
                 </div>
               )}

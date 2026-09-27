@@ -4054,12 +4054,6 @@ html[data-theme="dark"] .chat-reload-pending-banner {
   background: var(--surface-soft, rgba(255, 255, 255, 0.06));
 }
 
-/* 发送后、服务端首帧到达前的本地占位：纯静态文案，不带动画（颜色用 --color-text-subtle
-   而非上面 banner 那个未定义的 --text-secondary，跨明暗主题都对，见 theme-desktop.css）。 */
-.assistant-thinking-placeholder {
-  color: var(--color-text-subtle);
-}
-
 .chat-virtual-outer {
   position: relative;
   width: 100%;

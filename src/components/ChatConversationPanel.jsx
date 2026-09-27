@@ -5923,7 +5923,9 @@ function ChatConversationPanel({
     (async () => {
       resumeStreamCbRef.current.onError?.("");
       setLoading(true);
-      setStreamingText("");
+      // 预填与心跳期同一文案：走 streamingText → currentAssistantEffective 那条现成渲染路径，
+      // 气泡内正常文字样式显示，避免另立一套占位组件跟心跳态视觉不一致（见 handleSendMessage 同款）。
+      setStreamingText("Thinking ...");
       setCurrentAssistantBlocks([]);
       setStreamStatus("thinking");
       const session = createAssistantChatStreamSession({
@@ -6628,7 +6630,9 @@ function ChatConversationPanel({
     }
     onError?.("");
     setLoading(true);
-    setStreamingText("");
+    // 预填与心跳期同一文案：走 streamingText → currentAssistantEffective 那条现成渲染路径，
+    // 气泡内正常文字样式显示，静默期与服务端 prefill_progress 心跳视觉完全一致、无跳变。
+    setStreamingText("Thinking ...");
     setCurrentAssistantBlocks([]);
     setStreamStatus("thinking");
     const optimisticMeta = { timestamp: new Date().toISOString() };
@@ -6906,7 +6910,8 @@ function ChatConversationPanel({
     });
     onError?.("");
     setLoading(true);
-    setStreamingText("");
+    // 预填与心跳期同一文案（见 handleSendMessage 同款注释）。
+    setStreamingText("Thinking ...");
     setCurrentAssistantBlocks([]);
     setStreamStatus("thinking");
 
@@ -7057,7 +7062,8 @@ function ChatConversationPanel({
     onError?.("");
     setLoading(true);
     setStreamingContinuesLastAssistant(true);
-    setStreamingText("");
+    // 预填与心跳期同一文案（见 handleSendMessage 同款注释）。
+    setStreamingText("Thinking ...");
     setCurrentAssistantBlocks([]);
     setStreamStatus("thinking");
     forceSnapOnceRef.current = true;
