@@ -3370,6 +3370,17 @@ html[data-theme="dark"] .cowriter-doc-catalog-in-track--capsule .sidebar-mode-sw
   background: color-mix(in srgb, var(--color-text, #111111) 8%, transparent);
 }
 
+/* 抽屉方式打开的项目目录（CoplannerProjectTreeSidebar.jsx 现在 portal 到 document.body）：
+   需要 position:fixed 相对视口定位，而不是共享壳默认的 position:absolute 相对宿主 pane——
+   全宽模式下 pane 左边还有对话标签栏等兄弟栏目、pane 本身不是从窗口左缘(0)开始画的，
+   抽屉贴 pane 边缘就贴不到窗口真实左缘。id 选择器只命中这一个抽屉实例（wide-tree/dialog
+   两种呈现都不传这个 panelId，不受影响）。z-index 对齐 dialog 变体，盖过同样被 portal 的
+   backdrop（--fixed 时 z-index:10040）。 */
+#coplanner-project-tree-panel {
+  position: fixed;
+  z-index: 10050;
+}
+
 /* ============ Coplanner wide-tree 侧栏：项目列表（活跃 + 已归档折叠） ============ */
 .coplanner-tree-list {
   font-size: 12px;
