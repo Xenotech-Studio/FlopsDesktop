@@ -320,20 +320,16 @@ export default function CoplannerProjectTreeSidebar({
 
   /* 见 CowriterFlowDocTreeSidebar 同名处理：dialog 形态由输入区加号唤起，渲染点在
      .chat-composer-wrap（position:relative + z-index:1，自成层叠上下文）内，z-index 会被夹到宿主
-     第 1 层、被左栏 Cocoder/Cowriter 的浮层盖住 —— 故 portal 到 body。
-     抽屉（overlay 非 dialog）同理：全宽模式下宿主 pane（.cowriter-doc-pane）左边可能还有
-     对话标签栏等兄弟栏目，pane 本身就不是从窗口左缘(0)起画的——抽屉原本 position:absolute
-     相对该 pane 定位，会被连带限制在 pane 范围内，贴不到窗口真实左缘。portal 到 body 后配合
-     #coplanner-project-tree-panel 的 position:fixed（见 coplanner.css）即可覆盖到整个窗口。 */
-  const wrapOverlayPortal = (node) => (overlay ? createPortal(node, document.body) : node);
+     第 1 层、被左栏 Cocoder/Cowriter 的浮层盖住 —— 故 portal 到 body。 */
+  const wrapDialogPortal = (node) => (isDialog ? createPortal(node, document.body) : node);
 
-  return wrapOverlayPortal(
+  return wrapDialogPortal(
     <>
       {overlay ? (
         <div
           className={`cowriter-flowdoc-tree-backdrop${
             panelOpen ? " cowriter-flowdoc-tree-backdrop--visible" : ""
-          }${overlay ? " cowriter-flowdoc-tree-backdrop--fixed" : ""}`}
+          }${isDialog ? " cowriter-flowdoc-tree-backdrop--fixed" : ""}`}
           aria-hidden={!panelOpen}
           {...backdropDismiss(onClose)}
         />
