@@ -2598,7 +2598,7 @@ html[data-theme="dark"] .cowriter-flowdoc-tree-panel--dialog .cowriter-flowdoc-t
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 14px 12px 10px 0;
+  padding: 14px 12px 10px 12px;
   border-bottom: 1px solid color-mix(in srgb, var(--color-border, #e5e5e5) 65%, transparent);
 }
 
@@ -2656,7 +2656,7 @@ html[data-theme="dark"] .cowriter-flowdoc-tree-panel-close:hover {
   min-height: 0;
   overflow: auto;
   scrollbar-gutter: stable;
-  padding: 8px 0 12px;
+  padding: 8px 0 12px 8px;
   -webkit-overflow-scrolling: touch;
   scrollbar-width: auto;
   scrollbar-color: transparent transparent;
