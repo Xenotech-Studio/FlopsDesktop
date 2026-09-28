@@ -446,6 +446,12 @@ export default function CoplannerProjectTreeSidebar({
               setEditingProject(null);
               refetch();
             }}
+            onDeleted={() => {
+              setEditingProject(null);
+              refetch();
+              // 其它已打开该项目的视图（如 coplanner 顶部 tab）靠这条广播跟着刷新/自行处理消失的项目。
+              window.dispatchEvent(new Event("flowtask-projects-changed"));
+            }}
             requestUserInfo={requestUserInfo}
             onEscRegister={acquireEscClaim}
           />
