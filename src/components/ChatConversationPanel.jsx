@@ -4362,6 +4362,20 @@ function ChatConversationPanel({
     exitCoplannerMode();
   }, [coplannerActiveProjectId, coplannerOpenProjectIds, closeCoplannerProject, exitCoplannerMode]);
 
+  /** tab 右键「关闭其他」：一次 setState 收剩 keepId，对标 closeOtherCowriterDocs。 */
+  const closeOtherCoplannerProjects = useCallback(
+    (keepId) => {
+      const keep = String(keepId || "").trim();
+      const prev = coplannerOpenProjectIdsRef.current;
+      if (!keep || !prev.includes(keep) || prev.length <= 1) return;
+      setCoplannerOpenProjectIds([keep]);
+      setCoplannerActiveProjectId(keep);
+      persistLeftPaneMultiProject("coplanner", [keep], keep);
+      persistActiveCoplannerProject(keep);
+    },
+    [persistLeftPaneMultiProject, persistActiveCoplannerProject],
+  );
+
   /**
    * 三态切换器回调：只翻当前可见 mode，各 mode 打开项互不清空、回切即恢复。
    * 落库 active_mode（不带 project_ids/doc_ids → 服务端只改 active_mode、不碰各 mode 子桶内容），
@@ -8654,6 +8668,7 @@ function ChatConversationPanel({
             userId={session?.user_id ? String(session.user_id) : ""}
             onSelectProject={(pid) => openCoplannerProject(pid)}
             onCloseProject={(pid) => closeCoplannerProject(pid)}
+            onCloseOtherProjects={closeOtherCoplannerProjects}
             onCreateProject={openCoplannerCreateProject}
             hideModeSwitcher={cowriterWideTreeActive}
             activeLayoutModes={activeLeftPaneModes}

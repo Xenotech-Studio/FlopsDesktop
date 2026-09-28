@@ -1418,6 +1418,8 @@ html[data-theme="dark"] .cowriter-doc-tabs-scroll:not(:has(.cowriter-doc-tab-seg
   /* ⌘⌃ 快捷键角标的定位基准（.workspace-tab-cmd-badge 是绝对定位）。选中态那条自己也带
      position:relative，这里补给未选中态——否则角标会跑去贴最近的定位祖先。 */
   position: relative;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .cowriter-doc-tab-segment--active {
