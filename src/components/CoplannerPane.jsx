@@ -107,6 +107,8 @@ function CoplannerProjectTab({ pid, name, isActive, onSelect, onCloseTab, allowC
  *   点击切换 activeProjectId，X 关单项目。
  * - 已选中项目：挂 ProjectGraphPanel（ReactFlow 画布 + 协作），满屏 full-bleed；切 tab 按 activeProjectId
  *   remount（从服务端重载，避免隐藏画布的 ReactFlow 尺寸/多路协作连接问题）。
+ * - 任务详情恒在底部：流程图卡片下方的第二张独立卡片（CoplannerTaskDetailCard，可拖拽调高度），
+ *   经本组件 aside 之后的槽位 portal 进 pane-shell。
  * - 未打开任何项目：展示项目选择器（同源 /api/flowtask/projects），选中后经 onSelectProject 上抛，
  *   由父级加入 openProjectIds 并设为 active。
  * 复用 Cowriter 的分屏外壳（.cowriter-doc-pane + floating bar），保证左右分屏几何一致。
@@ -246,37 +248,13 @@ export default function CoplannerPane({
     };
   }, [tabCtxMenu]);
 
-  // 长宽比自适应：coplanner 画布区宽高比 < 1.2:1 时，任务详情从右侧栏改挂底部面板。
-  // 观察承载 ProjectGraphPanel 的 host（尺寸只随外层分栏变化，不随详情面板增删——无反馈回路），
-  // rAF 防抖 + 滞回带（1.2↘进 bottom / 1.32↗退回 sidebar）避免临界抖动。
-  const graphHostRef = useRef(null);
-  const [graphLayout, setGraphLayout] = useState("sidebar");
-  useEffect(() => {
-    const el = graphHostRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return undefined;
-    let raf = 0;
-    const evaluate = () => {
-      const w = el.clientWidth;
-      const h = el.clientHeight;
-      if (!w || !h) return;
-      setGraphLayout((prev) =>
-        prev === "bottom" ? (w > 1.05 * h ? "sidebar" : "bottom") : (w < 1.0 * h ? "bottom" : "sidebar"),
-      );
-    };
-    const onResize = () => {
-      if (raf) cancelAnimationFrame(raf);
-      raf = requestAnimationFrame(evaluate);
-    };
-    const ro = new ResizeObserver(onResize);
-    ro.observe(el);
-    evaluate();
-    return () => {
-      if (raf) cancelAnimationFrame(raf);
-      ro.disconnect();
-    };
-  }, [hasActiveProject, isActive]);
+  // 任务详情底部卡片的槽位：aside（流程图卡片）之后的 display:contents 空节点，ProjectGraphPanel
+  // 把详情卡片 portal 进来，成为 pane-shell 的平级第二张卡（对标 Cocoder 终端面板）。用 state 收
+  // DOM 节点（callback ref），挂载后触发一次重渲染把节点交给 ProjectGraphPanel。
+  const [detailCardSlot, setDetailCardSlot] = useState(null);
 
   return (
+    <>
     <aside
       className={`cowriter-doc-pane left-pane-placeholder left-pane-placeholder--coplanner${
         showInlineTree && treeOpen ? " cowriter-doc-pane--flowdoc-tree-open" : ""
@@ -345,8 +323,8 @@ export default function CoplannerPane({
         // 下仍会穿透背景残留，且会白留一条协作 WS/定时器；对齐 ProjectWorkspaceBody 的
         // `activeTab === 'graph' ? <ProjectGraphPanel/> : null`。切回激活时按 activeId remount 从服务端重载。
         isActive ? (
-          <div className="coplanner-graph-host" ref={graphHostRef}>
-            <ProjectGraphPanel key={activeId} projectId={activeId} userId={userId} unorganizedTopOffset={44} unorganizedLeftOffset={16} sidebarId="coplanner-task-inspector" uiSize="small" sidebarDefaultWidth={325} layout={graphLayout} focusTaskRequest={focusTaskRequest} onFocusResult={onFocusResult} nodeContextMenuExtras={nodeContextMenuExtras} />
+          <div className="coplanner-graph-host">
+            <ProjectGraphPanel key={activeId} projectId={activeId} userId={userId} unorganizedTopOffset={44} unorganizedLeftOffset={16} sidebarId="coplanner-task-inspector" uiSize="small" layout="bottom" bottomPanelSlot={detailCardSlot} focusTaskRequest={focusTaskRequest} onFocusResult={onFocusResult} nodeContextMenuExtras={nodeContextMenuExtras} />
           </div>
         ) : null
       ) : (
@@ -439,6 +417,8 @@ export default function CoplannerPane({
         </div>
       ) : null}
     </aside>
+    <div className="coplanner-detail-slot" ref={setDetailCardSlot} />
+    </>
   );
 }
 

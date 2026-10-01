@@ -125,6 +125,8 @@ export const LS_KEYS = {
   cowriterChatContentMaxWidth: "layout.cowriter.chatContentMaxWidth",
   cowriterExternalTreeWidth: "layout.cowriter.externalTreeWidth",
   cocoderTermPanelHeight: "layout.cocoder.termPanelHeight",
+  /** Coplanner 任务详情底部卡片高度（流程图卡片下方的第二张卡） */
+  coplannerDetailCardHeight: "layout.coplanner.detailCardHeight",
   projectChatDockWidth: "layout.projectChatDockWidth",
   /** Docs 工作区那张对话卡的宽度：与项目页那份分开存，两边各拖各的互不影响 */
   docsChatDockWidth: "layout.docsChatDockWidth",

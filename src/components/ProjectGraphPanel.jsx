@@ -10,6 +10,7 @@
  */
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { ReactFlowProvider } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import { ViewportStoreProvider } from '../flowtask-core/components/FlowChart/viewport/ViewportStore.js';
@@ -30,6 +31,8 @@ import {
     peekUserInfo,
     requestUserInfo,
 } from '../flowtaskCoreInit.js';
+import CoplannerTaskDetailCard from './CoplannerTaskDetailCard.jsx';
+import { DETAIL_CARD_GAP, readDetailCardHeight } from '../lib/coplannerDetailCardHeight.js';
 import './projects-tab.css';
 
 const NOOP = () => {};
@@ -232,7 +235,7 @@ function RemoteCollabPresenceBar({
 
 /* ───────────────────────── 沉浸式任务图 ───────────────────────── */
 
-export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0, unorganizedLeftOffset = 0, sidebarId = "project-task-inspector", uiSize, sidebarDefaultWidth, layout = 'sidebar', focusTaskRequest = null, onFocusResult = null, nodeContextMenuExtras = [] }) {
+export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0, unorganizedLeftOffset = 0, sidebarId = "project-task-inspector", uiSize, layout = 'sidebar', bottomPanelSlot = null, focusTaskRequest = null, onFocusResult = null, nodeContextMenuExtras = [] }) {
     /** WS 消息按 origin 滤自己（即便 MVP 未接 WS，也按 Web 同构保留 origin 身份） */
     const localOriginRef = useRef({
         userId: userId || null,
@@ -514,15 +517,16 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
         [handleAddNode],
     );
 
-    // 底部面板布局：coplanner 区域长宽比不足时由宿主传 layout='bottom'。
-    // 此时任务详情改挂画布下方（TaskInspectorBottomPanel），画布不再让出右侧栏宽度。
-    // 仍下传模式切换（用非持久化版）：切 toolbar 时隐藏底部面板、仅留完整浮动工具栏。
+    // 底部卡片布局：coplanner 恒传 layout='bottom' + bottomPanelSlot（其 aside 之后的槽位）。
+    // 任务详情（TaskInspectorBottomPanel）包进 CoplannerTaskDetailCard portal 到槽位，成为流程图卡片
+    // 下方的独立第二张卡；画布不再让出右侧栏宽度。项目页（ProjectWorkspace）走默认右侧栏。
+    // 仍下传模式切换（用非持久化版）：切 toolbar 时隐藏底部卡片、仅留完整浮动工具栏。
     const isBottomLayout = layout === 'bottom';
     // 详情面板（右侧栏 / 底部）当前是否已渲染——与下方渲染条件（selectedTask && taskViewMode==='sidebar'）同口径。
     // 用于聚焦补偿：已开则本次跳转不会再收缩画布，补偿归零，避免二次跳过头。
     const focusPanelOpen = selectedTask != null && taskViewMode === 'sidebar';
     return (
-        <div className={`ftc-root projects-tab-graph-root${isBottomLayout ? ' projects-tab-graph-root--bottom' : ''}`}>
+        <div className="ftc-root projects-tab-graph-root">
             <div
                 className="projects-tab-graph-canvas"
                 style={{ opacity: tasksLoading ? 0.4 : 1, position: 'relative' }}
@@ -560,9 +564,9 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
                             focusZoom={uiSize === 'small' ? 1.2 : 2}
                             // 聚焦补偿：只在「本次跳转会新开面板、画布随后收缩」时给真实尺寸；面板已开（focusPanelOpen）
                             // 时画布已是收缩态、本次不再变化 → 传 0，否则会二次补偿把节点推过头（二次跳 bug）。
-                            // 右侧栏 = 面板将开启的宽度（用当前/上次宽度，退默认）；底部面板估算 220px（min-height）。
-                            focusSideBarWidth={(!focusPanelOpen && !isBottomLayout) ? (sidebarWidth || sidebarDefaultWidth || 0) : 0}
-                            focusBottomPanelHeight={(!focusPanelOpen && isBottomLayout) ? 220 : 0}
+                            // 右侧栏 = 面板将开启的宽度（用当前/上次宽度）；底部卡片 = 持久化高度 + 两卡接缝。
+                            focusSideBarWidth={(!focusPanelOpen && !isBottomLayout) ? sidebarWidth : 0}
+                            focusBottomPanelHeight={(!focusPanelOpen && isBottomLayout) ? readDetailCardHeight() + DETAIL_CARD_GAP : 0}
                         />
                     </ReactFlowProvider>
                 </ViewportStoreProvider>
@@ -578,18 +582,21 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
             ) : null}
             {selectedTask && taskViewMode === 'sidebar' ? (
                 isBottomLayout ? (
-                    <div className="projects-tab-graph-bottom">
-                        <TaskInspectorBottomPanel
-                            task={selectedTask}
-                            onTaskChange={handleInspectorTaskChange}
-                            onClose={() => setSelectedTask(null)}
-                            userOptions={userOptions}
-                            requestUserInfo={requestUserInfo}
-                            projects={projects}
-                            reloadProjectTasks={reloadProjectTasks}
-                            uiSize={uiSize}
-                        />
-                    </div>
+                    bottomPanelSlot ? createPortal(
+                        <CoplannerTaskDetailCard>
+                            <TaskInspectorBottomPanel
+                                task={selectedTask}
+                                onTaskChange={handleInspectorTaskChange}
+                                onClose={() => setSelectedTask(null)}
+                                userOptions={userOptions}
+                                requestUserInfo={requestUserInfo}
+                                projects={projects}
+                                reloadProjectTasks={reloadProjectTasks}
+                                uiSize={uiSize}
+                            />
+                        </CoplannerTaskDetailCard>,
+                        bottomPanelSlot,
+                    ) : null
                 ) : (
                     <TaskInspectorSidebar
                         task={selectedTask}
@@ -602,7 +609,6 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
                         reloadProjectTasks={reloadProjectTasks}
                         uiSize={uiSize}
                         sidebarId={sidebarId}
-                        defaultWidth={sidebarDefaultWidth}
                     />
                 )
             ) : null}
