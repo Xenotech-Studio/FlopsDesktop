@@ -369,7 +369,7 @@ def build_handler(
                     try:
                         self.wfile.write(f"data: {json.dumps(start_event, ensure_ascii=True)}\n\n".encode("utf-8"))
                         self.wfile.flush()
-                    except (BrokenPipeError, ConnectionResetError):
+                    except ConnectionError:
                         return
 
                     try:
@@ -380,7 +380,7 @@ def build_handler(
                                     f"data: {json.dumps(payload_event, ensure_ascii=True)}\n\n".encode("utf-8")
                                 )
                                 self.wfile.flush()
-                            except (BrokenPipeError, ConnectionResetError):
+                            except ConnectionError:
                                 return
                             if event.get("error"):
                                 break
@@ -407,7 +407,7 @@ def build_handler(
                                 f"data: {json.dumps(error_event, ensure_ascii=True)}\n\n".encode("utf-8")
                             )
                             self.wfile.flush()
-                        except (BrokenPipeError, ConnectionResetError):
+                        except ConnectionError:
                             return
                     except Exception as exc:  # pragma: no cover
                         error_event = {
@@ -420,7 +420,7 @@ def build_handler(
                                 f"data: {json.dumps(error_event, ensure_ascii=True)}\n\n".encode("utf-8")
                             )
                             self.wfile.flush()
-                        except (BrokenPipeError, ConnectionResetError):
+                        except ConnectionError:
                             return
                     finally:
                         # 显式关闭上游 generator：让 iter_chat_events 内的 with urlopen() context
@@ -449,7 +449,7 @@ def build_handler(
                                     f"data: {json.dumps(event, ensure_ascii=True)}\n\n".encode("utf-8")
                                 )
                                 self.wfile.flush()
-                            except (BrokenPipeError, ConnectionResetError):
+                            except ConnectionError:
                                 return
                     except RuntimeErrorResponse as exc:
                         try:
@@ -457,7 +457,7 @@ def build_handler(
                                 f"data: {json.dumps({'error': str(exc.detail), 'done': True}, ensure_ascii=True)}\n\n".encode("utf-8")
                             )
                             self.wfile.flush()
-                        except (BrokenPipeError, ConnectionResetError):
+                        except ConnectionError:
                             return
                     except Exception as exc:  # pragma: no cover
                         try:
@@ -465,7 +465,7 @@ def build_handler(
                                 f"data: {json.dumps({'error': str(exc), 'done': True}, ensure_ascii=True)}\n\n".encode("utf-8")
                             )
                             self.wfile.flush()
-                        except (BrokenPipeError, ConnectionResetError):
+                        except ConnectionError:
                             return
                     finally:
                         try:
@@ -639,7 +639,7 @@ def build_handler(
             except RuntimeErrorResponse as exc:
                 _json_response(self, exc.status_code, {"ok": False, "error": exc.detail})
             except Exception as exc:  # pragma: no cover
-                if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+                if isinstance(exc, ConnectionError):
                     return
                 _json_response(self, 500, {"ok": False, "error": str(exc)})
 
