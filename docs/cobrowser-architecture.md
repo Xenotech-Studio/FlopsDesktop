@@ -226,12 +226,12 @@ convs: Map<convId, {
 复用 cocoder 的"UI→server→executor 直连 RPC"通路（`POST /api/cocoder/*` 模式），不新增 WS 端点、不引流式反压：
 
 - **通路**：`CobrowserPane` → `POST /api/cobrowser/exec {device_id, conversation_id, command, args}` → server `_send_run_tool_and_wait_stream(local_browser_relay, ...)` → executor `_run_local_browser_relay`（白名单命令，origin=user）→ `call_browser` → 主进程 `execCommand` → 窗口组。
-- **下行帧**：`frame.grab` 用 CDP `Page.captureScreenshot(jpeg)` 抓当前活动窗口一帧（隐藏窗口也能离屏取），带 `cssW/cssH` 视口尺寸；UI ~5fps 轮询（in-flight 守卫）绘制到 `<canvas>`，并从帧结果同步标签条/跟随态。
+- **下行帧**：`frame.start` / `frame.next` / `frame.stop` 推流（见第十九节）。老路径 `frame.grab`（CDP `Page.captureScreenshot`）保留，供老执行端回落。两者都带 `cssW/cssH` 视口尺寸，UI 绘制到 `<canvas>`，并从帧结果同步标签条/跟随态。
   - **抓帧不得有副作用**：远端该对话可能一个活 session 都没有（进程重启后服务端记录还在，`WebContentsView` 早没了）。此时如实返回 `{ok:true, empty:true}`，UI 显示"该设备上这个对话当前没有打开的浏览器窗口"的空态。**绝不能**为了截图而当场新建窗口——旧实现走 `ensureActiveWindow`，于是用户"切到远端看看"变成"在远端凭空开了个 `about:blank`"。
 - **上行输入**：canvas 鼠标/滚轮/键盘按 `cssW/cssH` 映射成窗口 CSS 像素 → `input.click/move/scroll/key/type` → CDP `Input.*`。origin=user → 视作**人的手势**（视图跟随开关不管人）。
 - **鉴权**：复用 executor WS + token（`_cocoder_require_online_executor` 校验 `executor.browser`）；`conversation_id` 穿透命中窗口组。
 - **同机不变**：`isCross=false` 仍走原生 `WebContentsView` 层叠快路径，零传输。
-- **权衡/后续**：轮询帧率有往返上限（server 中转，非推流）；可后续升级为 `Page.startScreencast` 推流 + WS 长连提升帧率/降带宽；断线重连由轮询天然容错。
+- **权衡/后续**：帧仍逐帧过一次 server 中转（非服务端主动推）；下一步可把 `frame.next` 换成执行端 WS 上推 + 查看端 WS 下推（第十九节末）。断线重连由取帧循环天然容错。
 
 ## 十一、idle-TTL 回收：判据与取值
 
@@ -565,3 +565,71 @@ python3 backend/scripts/purge_legacy_cobrowser.py --apply   # 执行
 同一动作的其它入口：工具条刷新按钮（⇧点击＝强制刷新）走 `navigate {action:"reload", ignore_cache}` 命令，
 本机/跨机同一通路（中继白名单按命令名放行，`args` 原样透传，不必另加命令）；网页右键菜单「重新加载 /
 强制重新加载（忽略缓存）」直调 `reloadPage`。
+
+
+## 十九、帧推流：`Page.startScreencast` + 投屏宿主窗口
+
+跨机看画面原先是 `frame.grab` 定时轮询（180ms 一发）。真正的瓶颈**不是那个间隔**，是执行端抓帧——
+实测数据（本机 macOS，Electron 40，1200×800 动画页）：
+
+| 场景 | 单帧耗时 | 体积 |
+|---|---|---|
+| `Page.captureScreenshot`，view 在屏（被合成） | ~75ms | JPEG q50 ≈ 32.6KB |
+| `Page.captureScreenshot`，**view 隐藏**（跨机时的常态） | **~1075ms** | 同上 |
+| `Page.startScreencast`，view 被合成 | ~11ms（92fps） | JPEG q60 ≈ **9.2KB** |
+
+即：远端看画面时执行端本机并没有显示这个网页，`WebContentsView` 处于隐藏态、**不被合成**，
+Chromium 每次截图都等不到新合成帧、走"强制取一帧"的慢路，于是上限约 **0.9fps**——与轮询间隔无关。
+
+### 为什么要有"投屏宿主窗口"
+
+隐藏的 view 不被合成，`startScreencast` 同样一帧都不推（实测只收到首帧，之后 2s 零帧）。实测过的
+隐藏形态与结果：
+
+| 形态 | screencast 帧率 |
+|---|---|
+| `view.setVisible(false)` | 0.5fps（只有首帧） |
+| view 可见但 bounds 挪到 `-10000`（现行隐藏做法） | 0.5fps |
+| view 可见但 bounds 在窗口内容区之外（`y=2000`） | 0.5fps |
+| `BrowserWindow.hide()` / 最小化 | 0.5fps |
+| view 被另一个 view **完全盖住** | 92fps ✅ |
+| **整个 BrowserWindow 挪到桌面之外**（`x=-12000`，`showInactive`） | 92fps ✅ |
+
+取最后一种：`ensureCastHostWindow()` 开一个 `showInactive`、`focusable:false`、`skipTaskbar` 的窗口，
+常驻桌面之外；`frame.start` 时把被观看、而本机又没上屏的 view **reparent** 进去（实测 0ms，
+webContents 不重建、URL 与页面 JS 状态原样），`frame.stop` / 上屏 / 窗口销毁时接回主窗口。
+`applyBounds` 是布局单一出口，这两步收在它的循环开头，避免和隐藏逻辑打架。
+
+**main.js 两处要排除它**（`browserView.isCastHostWindow`）：「隐藏所有窗口到后台」不能 hide 它
+（整窗隐藏＝掐断远端画面），「有没有可见窗口」不能算它（它不代表用户开着界面）。
+
+### 背压：懒 ack
+
+CDP 规定未 ack 的 screencast 帧最多 3 张（实测正是 3 张后停推、补 ack 立刻恢复）。我们**只在帧被
+取走时才 ack**，于是 Chromium 的产帧速率自动收敛到观看端的消费速率——看得慢就编得少，省的是执行端
+CPU。取走时只要最新那张，被跳过的旧帧一并 ack（它们已过期，ack 只为放开在途窗口）。
+`everyNthFrame` 保持 1：固定降帧看起来是一卡一卡的，节流交给懒 ack。
+
+静止页面不产生合成帧 → 3s 只推 1 帧，**不动的页面带宽几乎为零**（老轮询是不管页面动不动都 5fps×32KB）。
+
+### 为什么下行仍是长轮询而不是服务端推
+
+帧要穿「执行端主进程 → core → server → 查看端」四跳，每一跳都得新开推送通路（主进程→core 的
+本地桥是 `POST /exec` 请求-响应，core→server 有现成 WS 上行，server→查看端则要新开端点）。而
+**抓帧+编码这个大头已经被 screencast 消掉了**，剩下的只是一次往返。`frame.next` 长轮询复用现成的
+中继通路——鉴权、白名单、超时语义全不动，**服务端一行不改、不用重新部署**，查看端并发 2 条
+（`timeout_ms=400`）即可连续出帧；乱序到达按 `seq` 丢旧帧。
+
+**下一步**（真正的推送）选型：executor→server 走**现有的 executor WS**（`/api/ws/executor`），
+不新开连接——`backend/agent/tools/file_stream.py` 已经在那条 WS 上跑大流量（per-transfer 信用 +
+`maxsize=6` 有界队列，保证共享接收端不被拖住），帧流照抄这套即可；server→查看端新开一条
+`/api/ws/cobrowser`，对标 `/api/ws/terminal`（一条流一个连接、不落库、不进对话消息历史）。
+**不要**复用聊天 SSE：那是 per-run 的消息流，把帧塞进去会污染对话历史且无法多观看者分发。
+
+### 兼容与回收
+
+- 老执行端的中继白名单里没有 `frame.*`，会回 `relay: command not allowed`；查看端据此**自动回落**到
+  `frame.grab` 轮询（`legacy` 分支），跨版本不白屏。
+- 看门狗：`FRAME_STREAM_IDLE_MS`（6s）内没人来取帧就自动停流、把 view 接回主窗口——面板关了、
+  切走了、网断了都兜得住，不会留一个常驻合成的窗口白烧 GPU。
+- 切标签 / 跟随 agent 换窗口：`frame.next` 每次都对齐该对话**当前活动窗口**，旧窗口上的流就地停掉。

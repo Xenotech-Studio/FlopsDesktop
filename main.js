@@ -346,6 +346,8 @@ function effectiveAppearanceIsDark() {
 function hideAllWindowsToBackground() {
   const windows = BrowserWindow.getAllWindows();
   for (const win of windows) {
+    // 投屏宿主不能 hide：整窗隐藏会断掉合成，远端正在看的画面当场冻住（实测隐藏后零帧）。
+    if (browserView.isCastHostWindow(win)) continue;
     if (!win.isDestroyed() && !floatBall.isDeskPetFloatingFamilyWindow(win)) {
       win.hide();
     }
@@ -986,7 +988,10 @@ nativeTheme.on("updated", onNativeThemeUpdated);
 
 async function refreshRuntimeIndicator() {
   const running = await runtime.isRuntimeReachable();
-  const hasVisibleWindows = BrowserWindow.getAllWindows().some((win) => !win.isDestroyed() && win.isVisible());
+  // 投屏宿主排除在外：它常驻桌面之外、只为让被远端观看的网页保持合成，不代表"用户开着界面"。
+  const hasVisibleWindows = BrowserWindow.getAllWindows().some(
+    (win) => !win.isDestroyed() && win.isVisible() && !browserView.isCastHostWindow(win),
+  );
   const hasMainWindow = mainWindow && !mainWindow.isDestroyed();
 
   if (running) {

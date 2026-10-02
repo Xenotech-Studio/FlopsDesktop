@@ -106,6 +106,9 @@ const RELOAD_HINT = (() => {
 })();
 
 const COMMAND_CN = {
+  "frame.start": "开始推流",
+  "frame.next": "取帧",
+  "frame.stop": "停止推流",
   "tab.new": "新建标签页",
   "tab.close": "关闭标签页",
   "tab.activate": "切换标签页",
@@ -1894,13 +1897,68 @@ export default function CobrowserPane({
     if (paneActive) requestAnimationFrame(sendBounds);
   }, [reflowSignal, paneActive, sendBounds]);
 
-  // 跨机中继：轮询抓帧渲染到 canvas（~5fps，in-flight 守卫），并从帧结果同步标签条/接管态。
+  /** 跨机看画面：推流（frame.start/next/stop）+ canvas 绘制，并从帧结果同步标签条/接管态。
+   *
+   *  老做法是 `frame.grab` 定时轮询（180ms 一发、单发在途守卫）。真正的瓶颈不在那个间隔，而在
+   *  **执行端抓帧**：本机没显示这个网页时 view 不被合成，`Page.captureScreenshot` 每帧要 ~1075ms
+   *  （可见时 ~75ms），于是实际只有 ~0.9fps。现在执行端改用 `Page.startScreencast`：帧在合成那一刻
+   *  就编码好排队（JPEG 体积还小 3.5 倍），这边 `frame.next` 长轮询把最新一张取走，取走即 ack，
+   *  产帧速率自动跟着消费速率走（背压）。并发 2 条 next 让"下一帧"在"这一帧还在画"时就已上路。
+   *
+   *  老执行端不认 frame.* （中继白名单里没有）→ 自动回落到 frame.grab 轮询，跨版本不白屏。 */
   useEffect(() => {
     // 目标执行端离线时不空转轮询（server 会直接 400，徒增噪声）。
     if (!isCross || !paneActive || !crossDeviceId || crossOffline) return undefined;
     let stopped = false;
     let timer = null;
-    const tick = async () => {
+    /** 推流不可用（老执行端 / screencast 起不来）→ 回落轮询。 */
+    let legacy = false;
+    /** 已绘制的最大 seq：两条 next 并发时乱序到达，旧帧直接丢。 */
+    let drawnSeq = 0;
+    /** 画一帧 + 同步随帧回来的标签条/接管态。seq 只在推流路径上有（轮询路径恒为 0，不参与排序）。 */
+    const applyResult = (r, seq) => {
+      // 拿到任意一次成功回包 = 「前端 → 服务器 → 执行端 → 浏览器」整条链是通的，
+      // 据此收起"正在连接"。不必等到有像素：远端没有活窗口时回的是 empty，
+      // 那也是一个明确结论，该显示空态而不是继续转圈。
+      setRelayConnected(true);
+      setRelayError("");
+      // 远端该对话没有活窗口：主进程如实回报 empty（不再凭空造 about:blank 来截图）。
+      // 清掉画布，避免停留在上一台设备的残帧上。
+      setRemoteEmpty(!!r.empty);
+      if (r.empty && canvasRef.current) {
+        try {
+          const c = canvasRef.current;
+          c.getContext("2d").clearRect(0, 0, c.width, c.height);
+        } catch (_e) {}
+      }
+      if (r.base64 && canvasRef.current && seq >= drawnSeq) {
+        drawnSeq = seq;
+        const canvas = canvasRef.current;
+        const img = new Image();
+        img.onload = () => {
+          // 解码是异步的：等到这里时可能已经有更新的帧画过了，别用旧帧盖掉新帧。
+          if (stopped || seq < drawnSeq) return;
+          try {
+            const ctx = canvas.getContext("2d");
+            if (canvas.width !== img.width) canvas.width = img.width;
+            if (canvas.height !== img.height) canvas.height = img.height;
+            ctx.drawImage(img, 0, 0);
+            lastFrameRef.current = { cssW: r.cssW || img.width, cssH: r.cssH || img.height, imgW: img.width, imgH: img.height };
+          } catch (_e) {}
+        };
+        img.src = `data:image/jpeg;base64,${r.base64}`;
+      }
+      if (typeof r.controlHolder === "string") setControlHolder(r.controlHolder);
+      if (typeof r.followAgent === "boolean") setFollowAgentState(r.followAgent);
+      if (Array.isArray(r.tabs)) {
+        setTabs(r.tabs);
+        setActiveId(r.activeId || null);
+        setAgentActiveId(r.agentActiveId || null);
+      }
+    };
+
+    // ── 回落路径：老执行端不认 frame.*，照旧 180ms 轮询 frame.grab ──
+    const tickLegacy = async () => {
       if (stopped) return;
       if (!relayBusyRef.current) {
         relayBusyRef.current = true;
@@ -1909,53 +1967,58 @@ export default function CobrowserPane({
           const r = cmdPayload(raw);
           // 失败原因要留住。轮询是 5fps，但相同字符串的 setState 会被 React 自行短路，不会重渲。
           if (!r) setRelayError(raw && raw.error ? String(raw.error) : "");
-          if (r) {
-            // 拿到任意一次成功回包 = 「前端 → 服务器 → 执行端 → 浏览器」整条链是通的，
-            // 据此收起"正在连接"。不必等到有像素：远端没有活窗口时回的是 empty，
-            // 那也是一个明确结论，该显示空态而不是继续转圈。
-            setRelayConnected(true);
-            setRelayError("");
-            // 远端该对话没有活窗口：主进程如实回报 empty（不再凭空造 about:blank 来截图）。
-            // 清掉画布，避免停留在上一台设备的残帧上。
-            setRemoteEmpty(!!r.empty);
-            if (r.empty && canvasRef.current) {
-              try {
-                const c = canvasRef.current;
-                c.getContext("2d").clearRect(0, 0, c.width, c.height);
-              } catch (_e) {}
-            }
-            if (r.base64 && canvasRef.current) {
-              const canvas = canvasRef.current;
-              const img = new Image();
-              img.onload = () => {
-                try {
-                  const ctx = canvas.getContext("2d");
-                  if (canvas.width !== img.width) canvas.width = img.width;
-                  if (canvas.height !== img.height) canvas.height = img.height;
-                  ctx.drawImage(img, 0, 0);
-                  lastFrameRef.current = { cssW: r.cssW || img.width, cssH: r.cssH || img.height, imgW: img.width, imgH: img.height };
-                } catch (_e) {}
-              };
-              img.src = `data:image/jpeg;base64,${r.base64}`;
-            }
-            if (typeof r.controlHolder === "string") setControlHolder(r.controlHolder);
-            if (typeof r.followAgent === "boolean") setFollowAgentState(r.followAgent);
-            if (Array.isArray(r.tabs)) {
-              setTabs(r.tabs);
-              setActiveId(r.activeId || null);
-              setAgentActiveId(r.agentActiveId || null);
-            }
-          }
+          else applyResult(r, 0);
         } catch (_e) {} finally {
           relayBusyRef.current = false;
         }
       }
-      timer = setTimeout(tick, 180);
+      timer = setTimeout(tickLegacy, 180);
     };
-    tick();
+
+    // ── 推流路径：两条 frame.next 并发长轮询，取到就画、取到就续 ──
+    const pump = async () => {
+      while (!stopped && !legacy) {
+        let raw;
+        try {
+          raw = await relay("frame.next", { timeout_ms: 400 });
+        } catch (_e) {
+          await new Promise((res) => setTimeout(res, 300));
+          continue;
+        }
+        if (stopped) return;
+        const r = cmdPayload(raw);
+        if (!r) {
+          // 中继本身失败（执行端掉线/非 2xx）：留住原因，缓一拍再试，别打成忙等。
+          setRelayError(raw && raw.error ? String(raw.error) : "");
+          await new Promise((res) => setTimeout(res, 300));
+          continue;
+        }
+        // unchanged：这 400ms 里页面压根没动（静止页不产生合成帧）。不是错误，接着等下一帧。
+        applyResult(r, Number(r.seq) || 0);
+      }
+    };
+
+    void (async () => {
+      const raw = await relay("frame.start", { quality: 55, maxWidth: 1600, maxHeight: 1200 });
+      const r = cmdPayload(raw);
+      if (stopped) return;
+      if (!r || !r.streaming) {
+        // 老执行端：中继白名单里没有 frame.start，回的是 {ok:false,error:"relay: command not allowed"}。
+        legacy = true;
+        tickLegacy();
+        return;
+      }
+      applyResult(r, 0);
+      pump();
+      pump();
+    })();
+
     return () => {
       stopped = true;
       if (timer) clearTimeout(timer);
+      // 退订：面板关掉/切走/换设备后执行端不该再为我们保持合成与编码。不等结果（fire-and-forget）。
+      // 即便这条没送到，执行端的 idle 看门狗也会在 6s 后自行停流。
+      if (!legacy) void relay("frame.stop", {});
     };
   }, [isCross, paneActive, crossDeviceId, crossOffline, relay]);
 

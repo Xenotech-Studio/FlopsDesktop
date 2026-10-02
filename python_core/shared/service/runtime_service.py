@@ -7074,6 +7074,11 @@ class RuntimeService:
         # 白名单：只允许中继查询/显示/输入/视图偏好类命令，不放任意命令。
         allowed = {
             "frame.grab",
+            # 推流式看画面（替代 frame.grab 轮询）：start 开 screencast、next 长轮询取最新一帧、
+            # stop 收流。**新增 browser 中继命令必须同步这里**，否则远端一侧永远降级。
+            "frame.start",
+            "frame.next",
+            "frame.stop",
             "input.click",
             "input.move",
             "input.scroll",
@@ -7111,7 +7116,8 @@ class RuntimeService:
             return {"ok": False, "error": f"relay: command not allowed: {command}"}
         payload = a.get("args") if isinstance(a.get("args"), dict) else {}
         # frame.grab 单帧超时短一些，避免远端轮询被慢帧拖住。
-        timeout = 20.0 if command == "frame.grab" else 30.0
+        # frame.next 是长轮询：主进程最多挂 timeout_ms（上限 5s）再空手返回，给足余量即可。
+        timeout = 20.0 if command in ("frame.grab", "frame.next", "frame.start") else 30.0
         return call_browser(command, payload, timeout=timeout, conversation_id=str(conversation_id or ""), origin="user")
 
     def _run_local_tool_task(

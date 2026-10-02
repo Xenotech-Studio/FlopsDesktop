@@ -160,6 +160,116 @@ function hiddenBoundsFor(win) {
   return { x: HIDDEN_ORIGIN.x, y: HIDDEN_ORIGIN.y, width: Math.round(w), height: Math.round(h) };
 }
 
+// ── 投屏宿主窗口：被远端观看、但本机没在显示的网页，寄养在这里保持合成 ─────────────
+//
+// **为什么必须有它**：隐藏的 WebContentsView 不再被合成，于是
+//   · `Page.startScreencast` 一帧都不推（实测：隐藏后只收到首帧，之后 2s 零帧）；
+//   · `Page.captureScreenshot` 每次要 **~1075ms**（可见时 ~75ms）——Chromium 等不到新合成帧，
+//     每次都走"强制取一帧"的慢路，这正是跨机看画面只有 ~1fps 的真因（不是轮询间隔）。
+// 实测过的四种隐藏形态（setVisible(false) / bounds 挪到 -10000 / 整窗 hide / 最小化）全军覆没，
+// 只有两种仍满速合成：view 被另一个 view 完全盖住（92fps）、**整窗挪到桌面之外**（92fps）。
+// 取后者：开一个 show 但坐标在桌面外的 BrowserWindow，把被观看的 view 临时 reparent 进去。
+// reparent 实测 0ms、webContents 不重建、页面 JS 状态与 URL 原样（见 docs 第十九节）。
+const CAST_HOST_POS = { x: -12000, y: 0 };
+let castHostWin = null;
+/** 寄养在投屏宿主里的窗口 id 集合。 */
+const castHosted = new Set();
+
+function ensureCastHostWindow() {
+  if (castHostWin && !castHostWin.isDestroyed()) return castHostWin;
+  castHostWin = new BrowserWindow({
+    x: CAST_HOST_POS.x,
+    y: CAST_HOST_POS.y,
+    width: DEFAULT_HIDDEN_SIZE.width,
+    height: DEFAULT_HIDDEN_SIZE.height,
+    // show 必须为真（hide/最小化都会断掉合成），但不要抢焦点、不进任务栏/窗口菜单。
+    show: false,
+    focusable: false,
+    skipTaskbar: true,
+    frame: false,
+    transparent: false,
+    webPreferences: { offscreen: false, backgroundThrottling: false },
+  });
+  try {
+    castHostWin.setIgnoreMouseEvents(true);
+    if (process.platform === "darwin" && typeof castHostWin.excludedFromShownWindowsMenu === "boolean") {
+      castHostWin.excludedFromShownWindowsMenu = true;
+    }
+  } catch (_e) {}
+  // showInactive 而不是 show：前者不激活、不抢前台，但窗口是"可见"的，合成照跑。
+  try {
+    castHostWin.showInactive();
+    castHostWin.setPosition(CAST_HOST_POS.x, CAST_HOST_POS.y);
+  } catch (_e) {}
+  castHostWin.on("closed", () => {
+    castHostWin = null;
+    castHosted.clear();
+  });
+  return castHostWin;
+}
+
+/** 这个 BrowserWindow 是不是投屏宿主？——main.js 的"隐藏所有窗口""有没有可见窗口"要排除它。 */
+function isCastHostWindow(w) {
+  return !!(w && castHostWin && !castHostWin.isDestroyed() && w === castHostWin);
+}
+
+function destroyCastHostIfIdle() {
+  if (!castHostWin || castHostWin.isDestroyed() || castHosted.size) return;
+  const w = castHostWin;
+  castHostWin = null;
+  try {
+    w.destroy();
+  } catch (_e) {}
+}
+
+/** 把窗口的 view 寄养进投屏宿主（保持合成）。已经在里面则只校准尺寸。 */
+function moveToCastHost(win) {
+  if (!win || !win.view) return false;
+  const host = ensureCastHostWindow();
+  const b = hiddenBoundsFor(win); // 沿用它当前的宽高，别在这里 resize 页面
+  const size = { width: b.width, height: b.height };
+  try {
+    if (!castHosted.has(win.id)) {
+      const mainWin = getMainWindow();
+      if (mainWin && !mainWin.isDestroyed()) {
+        try {
+          mainWin.contentView.removeChildView(win.view);
+        } catch (_e) {}
+      }
+      host.contentView.addChildView(win.view);
+      castHosted.add(win.id);
+      win._castHosted = true;
+    }
+    host.setBounds({ x: CAST_HOST_POS.x, y: CAST_HOST_POS.y, ...size });
+    win.view.setBounds({ x: 0, y: 0, ...size });
+    if (typeof win.view.setVisible === "function") win.view.setVisible(true);
+  } catch (_e) {
+    return false;
+  }
+  return true;
+}
+
+/** 把窗口的 view 送回主窗口（它要上屏了，或者没人看了）。bounds/显隐交回 applyBounds。 */
+function returnFromCastHost(win) {
+  if (!win || !win.view || !castHosted.has(win.id)) return;
+  castHosted.delete(win.id);
+  win._castHosted = false;
+  try {
+    if (castHostWin && !castHostWin.isDestroyed()) castHostWin.contentView.removeChildView(win.view);
+  } catch (_e) {}
+  try {
+    const mainWin = getMainWindow();
+    if (mainWin && !mainWin.isDestroyed()) {
+      mainWin.contentView.addChildView(win.view);
+      // 新加的子 view 在最上层，会盖住遮罩/chrome view —— 标脏让 applyBounds 重新提层。
+      cornerMasks.orderDirty = true;
+      splitterView.orderDirty = true;
+      if (chromeView.visible) chromeView.orderDirty = true;
+    }
+  } catch (_e) {}
+  destroyCastHostIfIdle();
+}
+
 const GLOBAL_GROUP = "__global__";
 // 客观归属：本机 executor id（由渲染层 env.identify 注入；未知时为 null）。
 let selfExecutorId = null;
@@ -2995,6 +3105,13 @@ function applyBounds() {
   for (const [wid, win] of windows) {
     const conv = presentingConvForWindow(wid);
     const onscreen = !!conv && hasArea(conv.bounds);
+    // 远端正在看这一页、本机又没显示它 → 寄养到投屏宿主保持合成（否则 screencast 不出帧、
+    // 截图慢 14 倍，见 moveToCastHost 注释）。本轮不再走下面的隐藏逻辑。
+    if (!onscreen && win._frameStream) {
+      if (moveToCastHost(win)) continue;
+    }
+    // 要上屏（或已不再被观看）→ 先接回主窗口，再照常布局。
+    if (win._castHosted) returnFromCastHost(win);
     // 上屏用对话列的锚点矩形；下屏只换坐标、沿用当前尺寸 —— 隐藏不是一次 resize。
     const anchor = onscreen ? roundRect(conv.bounds) : null;
     // 内嵌 devtools 开着 → 按停靠形态把锚点矩形一分为二（右/左/下），网页拿剩下那块。
@@ -4009,6 +4126,9 @@ function destroyWindow(wid, { forget = false } = {}) {
   // 位置还停在最后一次 applyBounds 给的地方（一条挂在别的标签页上的调试面板）。
   // relayout:false —— 本函数末尾本来就会调 applyBounds，不必多跑一趟。
   if (isWindowDevToolsOpen(win)) closeWindowDevTools(win, { relayout: false });
+  // 推流中的窗口：先停流（ack 在途帧、放掉长轮询），再把 view 从投屏宿主接回来——
+  // 否则下面那句 removeChildView 对着主窗口做，而 view 其实挂在宿主上，宿主里就留一个孤儿。
+  stopFrameStream(win);
   try {
     if (win.debuggerAttached) win.view.webContents.debugger.detach();
   } catch (_e) {}
@@ -5310,6 +5430,11 @@ function ensureDebugger(win) {
         // **热路径**：Page.enable 之后 lifecycle 事件（frameNavigated/loadEventFired…）会密集推送，
         // 这里必须第一时间按前缀弹开，不做任何多余工作。
         if (!method || method.charCodeAt(0) !== 80 /* 'P' */) return;
+        // 推流热路径：开流时每合成一帧来一条，必须排在最前面，且不做任何多余工作。
+        if (method === "Page.screencastFrame") {
+          onScreencastFrame(win, params || {});
+          return;
+        }
         if (method === "Page.javascriptDialogOpening") {
           const p = params || {};
           win.pendingDialog = {
@@ -5397,6 +5522,163 @@ async function ensureDebuggerReady(win) {
 
 async function cdp(win, method, params) {
   return win.view.webContents.debugger.sendCommand(method, params || {});
+}
+
+// ── 帧推流（跨机看画面）：Page.startScreencast ────────────────────────────────────
+//
+// 与老的 frame.grab 轮询的区别：帧由 Chromium 在**合成那一刻**就编码好推过来，取帧方只是把
+// 队列里最新的一张拿走。实测（同一动画页，1200x800）：
+//   · captureScreenshot：可见 ~75ms/帧、隐藏 ~1075ms/帧，JPEG q50 ≈ 32.6KB
+//   · startScreencast  ：满速 ~92fps，JPEG q60 ≈ 9.2KB（小 3.5 倍 —— 它编的是合成器的缩放帧）
+//   · 静止页面 3s 只推 1 帧（没有新合成就没有帧）→ 不动的页面带宽几乎为零
+//
+// **背压是懒 ack 做的**：CDP 规定未 ack 的帧最多 3 张（实测正是 3 张后停推，补 ack 立即恢复）。
+// 我们**只在帧被取走时才 ack**，于是 Chromium 的产帧速率自动收敛到观看端的消费速率 ——
+// 看得慢就编得少，省的是执行端的 CPU。取走时把被跳过的旧帧一并 ack（它们已经没用了）。
+const FRAME_STREAM_IDLE_MS = 6000; // 这么久没人来取帧就自动停（面板关了/切走了/网断了）
+
+function streamStateOf(win) {
+  if (!win._frameStream) {
+    win._frameStream = {
+      /** 收到但还没 ack 的帧，最多 3 张（CDP 的在途上限）。取帧时取最后一张、ack 全部。 */
+      pending: [],
+      /** 等帧的长轮询 resolver 列表。 */
+      waiters: [],
+      started: false,
+      /** 最近一次"有人来取帧"的时刻，idle 看门狗据此停流。 */
+      lastPollAt: nowMs(),
+      opts: { quality: 55, maxWidth: 1600, maxHeight: 1200 },
+      seq: 0,
+    };
+  }
+  return win._frameStream;
+}
+
+/** screencast 事件入口（挂在 ensureDebugger 那一份 debugger.on("message") 里）。 */
+function onScreencastFrame(win, params) {
+  const st = win._frameStream;
+  if (!st) {
+    // 已经停流但事件还在路上：直接 ack 掉，别把 Chromium 的在途窗口占死。
+    try {
+      cdp(win, "Page.screencastFrameAck", { sessionId: params.sessionId }).catch(() => {});
+    } catch (_e) {}
+    return;
+  }
+  const meta = params.metadata || {};
+  st.seq += 1;
+  st.pending.push({
+    sessionId: params.sessionId,
+    base64: params.data || "",
+    seq: st.seq,
+    at: nowMs(),
+    cssW: Math.round(Number(meta.deviceWidth) || 0),
+    cssH: Math.round(Number(meta.deviceHeight) || 0),
+  });
+  // 兜底：协议上限是 3，真多出来就把最旧的 ack 掉（宁可丢帧也不让队列长）。
+  while (st.pending.length > 3) ackFrames(win, st.pending.splice(0, 1));
+  const w = st.waiters.shift();
+  if (w) w();
+}
+
+function ackFrames(win, frames) {
+  for (const f of frames) {
+    try {
+      cdp(win, "Page.screencastFrameAck", { sessionId: f.sessionId }).catch(() => {});
+    } catch (_e) {}
+  }
+}
+
+/** 开流（幂等）。窗口不在屏时顺带寄养到投屏宿主——不然一帧都不会来。 */
+async function startFrameStream(win, opts) {
+  const st = streamStateOf(win);
+  st.opts = {
+    quality: Math.max(20, Math.min(90, Number(opts && opts.quality) || st.opts.quality)),
+    maxWidth: Math.max(160, Math.min(3840, Number(opts && opts.maxWidth) || st.opts.maxWidth)),
+    maxHeight: Math.max(120, Math.min(2160, Number(opts && opts.maxHeight) || st.opts.maxHeight)),
+  };
+  st.lastPollAt = nowMs();
+  if (st.started) return true;
+  if (!ensureDebugger(win)) return false;
+  await ensureDebuggerReady(win); // Page 域事件没开起来就收不到 screencastFrame
+  applyBounds(); // _frameStream 已置位：不在屏的窗口这一下会被搬进投屏宿主
+  try {
+    await cdp(win, "Page.startScreencast", {
+      format: "jpeg",
+      quality: st.opts.quality,
+      maxWidth: st.opts.maxWidth,
+      maxHeight: st.opts.maxHeight,
+      everyNthFrame: 1, // 节流交给懒 ack，不在这里砍（砍了就是固定降帧，看起来一卡一卡）
+    });
+    st.started = true;
+  } catch (_e) {
+    return false;
+  }
+  if (!frameIdleTimer) frameIdleTimer = setInterval(sweepIdleFrameStreams, 2000);
+  return true;
+}
+
+/** 停流：ack 掉在途帧、唤醒等待者、把 view 送回主窗口。 */
+function stopFrameStream(win) {
+  const st = win && win._frameStream;
+  if (!st) return;
+  win._frameStream = null;
+  if (st.started) {
+    try {
+      cdp(win, "Page.stopScreencast").catch(() => {});
+    } catch (_e) {}
+  }
+  ackFrames(win, st.pending.splice(0));
+  for (const w of st.waiters.splice(0)) w();
+  if (win._castHosted) {
+    returnFromCastHost(win);
+    applyBounds();
+  }
+}
+
+let frameIdleTimer = null;
+function sweepIdleFrameStreams() {
+  // 主窗口没了（用户关掉了应用界面）→ 一律停流。否则投屏宿主作为"还活着的窗口"会挡住
+  // window-all-closed（Win/Linux 上应用因此不退出），而远端那边还在傻等帧。
+  const mainWin = getMainWindow();
+  const noShell = !mainWin || mainWin.isDestroyed();
+  let any = false;
+  for (const [, win] of windows) {
+    const st = win._frameStream;
+    if (!st) continue;
+    if (noShell || nowMs() - st.lastPollAt > FRAME_STREAM_IDLE_MS) stopFrameStream(win);
+    else any = true;
+  }
+  if (!any && frameIdleTimer) {
+    clearInterval(frameIdleTimer);
+    frameIdleTimer = null;
+  }
+}
+
+/** 取一帧：有就立刻给，没有就等到 timeoutMs。返回 null = 这段时间内没有新帧（页面没动）。 */
+async function takeFrame(win, timeoutMs) {
+  const st = streamStateOf(win);
+  st.lastPollAt = nowMs();
+  if (!st.pending.length) {
+    const ms = Math.max(0, Math.min(5000, Number(timeoutMs) || 0));
+    if (ms > 0) {
+      await new Promise((resolve) => {
+        let done = false;
+        const fire = () => {
+          if (done) return;
+          done = true;
+          resolve();
+        };
+        st.waiters.push(fire);
+        setTimeout(fire, ms);
+      });
+    }
+  }
+  if (!st.pending.length) return null;
+  // 只要最新的那一张；被跳过的旧帧一并 ack（它们已经过期，ack 是为了放开在途窗口）。
+  const frames = st.pending.splice(0);
+  const latest = frames[frames.length - 1];
+  ackFrames(win, frames);
+  return latest;
 }
 
 /** 有上限的 CDP 调用：超时返回 `{__timeout: true}` 而**不抛错**。
@@ -6890,6 +7172,71 @@ async function runCommand(command, a, gkey, ctx) {
         ...convWindowsPayload(conv),
       };
     }
+    // frame.start / frame.next / frame.stop：推流式看画面（替代 frame.grab 轮询）。
+    //
+    //   start → 对该对话**当前活动窗口**开 screencast（顺带把不在屏的 view 寄养到投屏宿主）
+    //   next  → 长轮询取最新一帧；没有新帧（页面没动）就等到 timeout_ms 再空手而归
+    //   stop  → 停流、放人
+    //
+    // 为什么 next 是长轮询而不是服务端推：帧要穿「执行端主进程 → core → server → 查看端」四跳，
+    // 每一跳都得新开推送通路；而 screencast 已经把**抓帧+编码**这个真正的大头（隐藏窗口 1075ms/帧）
+    // 消掉了，剩下的只是一次往返。长轮询复用现成的中继通路（鉴权/白名单/超时语义全不动），
+    // 查看端并发 2 条即可连续出帧。真正的 WS 推送是下一步（见 docs 第十九节"后续"）。
+    case "frame.start":
+    case "frame.next":
+    case "frame.stop": {
+      pruneDeadWindows();
+      let win = activeWindowOf(gkey);
+      if (!win && conv.windowIds.length) win = getWindow(conv.windowIds[0]);
+      if (command === "frame.stop") {
+        // 停流要停**该对话的所有**窗口：标签切过好几次的话，流可能挂在别的窗口上。
+        for (const wid of conv.windowIds) {
+          const w = getWindow(wid);
+          if (w && w._frameStream) stopFrameStream(w);
+        }
+        return { ok: true, stopped: true };
+      }
+      if (!win) {
+        return {
+          ok: true,
+          empty: true,
+          id: null,
+          base64: "",
+          mime: "image/jpeg",
+          cssW: 0,
+          cssH: 0,
+          url: "",
+          title: "",
+          controlHolder: conv.controlHolder,
+          followAgent: !!conv.followAgent,
+          ...convWindowsPayload(conv),
+        };
+      }
+      // 切标签 / 跟随 agent 换窗口：流要跟着当前活动窗口走，旧窗口上的流就地停掉。
+      for (const wid of conv.windowIds) {
+        const w = getWindow(wid);
+        if (w && w !== win && w._frameStream) stopFrameStream(w);
+      }
+      const ok = await startFrameStream(win, a);
+      if (!ok) return { ok: false, error: "screencast unavailable" };
+      const wc = win.view.webContents;
+      const base = () => ({
+        ok: true,
+        id: win.id,
+        mime: "image/jpeg",
+        url: wc.getURL(),
+        title: wc.getTitle(),
+        controlHolder: conv.controlHolder,
+        followAgent: !!conv.followAgent,
+        ...convWindowsPayload(conv),
+      });
+      if (command === "frame.start") return { ...base(), streaming: true };
+      const f = await takeFrame(win, a.timeout_ms == null ? 400 : a.timeout_ms);
+      if (!f) return { ...base(), streaming: true, unchanged: true, base64: "", cssW: 0, cssH: 0 };
+      // cssW/cssH：screencast 的 metadata 给的就是 CSS 像素视口，不必再 executeJavaScript 问一次
+      // （老路径每帧都要问一次，虽只 ~1ms，但那是一次额外的渲染器往返）。
+      return { ...base(), streaming: true, base64: f.base64, seq: f.seq, cssW: f.cssW, cssH: f.cssH };
+    }
     // 远端输入：坐标为窗口 CSS 像素（远端已按 css 视口尺寸映射）。origin=user → turn-taking 视作用户。
     case "input.click": {
       const win = await ensureActiveWindow(gkey);
@@ -7451,4 +7798,8 @@ module.exports = {
    *  （main.js 的 before-input-event 与我们挂在同一个 webContents 上，preventDefault 拦不住
    *  彼此 —— EventEmitter 会把所有监听器都跑一遍，于是一次 F12 开两个 devtools）。 */
   willHandleDevToolsChord: (input) => !!(isDevToolsChord(input) && presentedWindow()),
+  /** 这个 BrowserWindow 是不是"投屏宿主"（寄养被远端观看的网页、常驻桌面之外）。
+   *  main.js 的「隐藏所有窗口到后台」「有没有可见窗口」要排除它：hide 掉它等于掐断远端画面，
+   *  把它算进"可见窗口"又会让托盘逻辑以为用户还开着界面。 */
+  isCastHostWindow,
 };
