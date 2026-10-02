@@ -613,6 +613,7 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
                         onTaskSelect={setSelectedTask}
                         onTaskChange={handleAgendaTaskChange}
                         projects={projects}
+                        requestUserInfo={requestUserInfo}
                         uiSize={uiSize}
                     />
                 </CoplannerTaskDetailCard>,
