@@ -1384,6 +1384,8 @@ function App() {
               requesterConversationId: String(ev.requester_conversation_id || ""),
               targetConversationId: String(ev.target_conversation_id || ""),
               reason: String(ev.reason || ""),
+              needAgentKey: ev.need_agent_key === true,
+              targetAgentId: String(ev.target_agent_id || ""),
             },
           }));
         } catch { /* ignore */ }

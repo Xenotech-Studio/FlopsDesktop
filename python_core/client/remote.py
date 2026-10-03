@@ -908,6 +908,7 @@ class ClientRemote:
         decision: str,
         target_conversation_id: str,
         target_kconv_bytes: Optional[bytes] = None,
+        target_kagent_bytes: Optional[bytes] = None,
         requester_kconv_bytes: Optional[bytes] = None,
         requester_kagent_bytes: Optional[bytes] = None,
     ) -> Dict[str, Any]:
@@ -922,12 +923,25 @@ class ClientRemote:
             "decision": decision,
             "target_conversation_id": target_conversation_id,
         }
-        if target_kconv_bytes is not None or requester_kconv_bytes is not None or requester_kagent_bytes is not None:
+        if (
+            target_kconv_bytes is not None
+            or target_kagent_bytes is not None
+            or requester_kconv_bytes is not None
+            or requester_kagent_bytes is not None
+        ):
             from .srp_client import fetch_transport_pubkey, wrap_kconv_for_wire, wrap_kagent_for_wire
 
             pem = fetch_transport_pubkey(base_url, device_id)
             if target_kconv_bytes is not None:
                 body["target_k_conv_wire"] = wrap_kconv_for_wire(target_kconv_bytes, pem)
+            # 目标 bound agent 的 K_agent（与 target_k_conv_wire 对称）：驱动**目标**对话的 run 要它。
+            # 缺它服务端自调用会撞 400「encrypted target requires k_agent_wire」→ 目标 run 永不启动、
+            # 消息躺在待发区。只有跨 agent / 本机没解锁过那把钥的场景才需要上送。
+            if target_kagent_bytes is not None:
+                try:
+                    body["target_k_agent_wire"] = wrap_kagent_for_wire(target_kagent_bytes, pem)
+                except Exception:
+                    pass
             # 发起方加密时一并带上，服务端据此立刻唤醒它；不带则事件入队等下次打开（不丢）
             if requester_kconv_bytes is not None:
                 body["requester_k_conv_wire"] = wrap_kconv_for_wire(requester_kconv_bytes, pem)

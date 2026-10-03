@@ -6281,14 +6281,19 @@ class RuntimeService:
 
         target_k = None
         requester_k = None
+        # 本次要不要目标对话的 K_conv。use_agent 档（agent 想用另一个 agent 的身份新开子对话）
+        # **压根没有目标对话** —— 只给 target_agent_id，此时不能再硬要 target_conversation_id，
+        # 否则这类授权在 Core 这一层就被 400 掉了（服务端那边 need_conv_key=false 已表达此意）。
+        need_conv_key = bool(payload.get("need_conv_key", True)) and bool(target)
         if decision == "approve":
-            if not target:
+            if not target and not bool(payload.get("need_agent_key")):
                 raise RuntimeErrorResponse(400, "target_conversation_id is required for approve")
-            target_k = self._resolve_kconv_for_conversation(session, target)
-            if target_k is None:
-                raise RuntimeErrorResponse(
-                    400, "拿不到目标对话的密钥（可能已被删除，或不在当前账号下）"
-                )
+            if need_conv_key:
+                target_k = self._resolve_kconv_for_conversation(session, target)
+                if target_k is None:
+                    raise RuntimeErrorResponse(
+                        400, "拿不到目标对话的密钥（可能已被删除，或不在当前账号下）"
+                    )
             try:
                 from ...client.srp_client import get_cached_kconv
                 requester_k = get_cached_kconv(requester)
@@ -6302,6 +6307,28 @@ class RuntimeService:
                 requester_kagent = self._resolve_kagent_for_conv(session, requester)
             except Exception:
                 requester_kagent = None
+        # **目标**侧 K_agent：驱动目标对话的 run 要它（与 target K_conv 对称）。只在服务端授权卡说
+        # need_agent_key 时才解 —— 同 agent 的常见情形服务端自己就能从 ambient/keystash 取到，不必打扰本机。
+        # 两档取钥：有目标对话 → 按对话解它 bound agent 的钥；use_agent 档（只有 target_agent_id、
+        # 还没有目标对话）→ 按 agent_id 直取。target_agent_id 是服务端给的权威值，优先用它。
+        target_kagent = None
+        if decision == "approve" and bool(payload.get("need_agent_key")):
+            target_agent_id = str(payload.get("target_agent_id") or "").strip()
+            try:
+                if target_agent_id:
+                    target_kagent = self._resolve_kagent_by_agent_id(session, target_agent_id)
+                if target_kagent is None and target:
+                    target_kagent = self._resolve_kagent_for_conv(session, target)
+            except Exception:
+                target_kagent = None
+            if target_kagent is None:
+                # 不拦授权：服务端已改成"受理 approve 但回包标 agent_key_missing"，让 agent 侧拿到
+                # 结构化信号。这里只留一行日志便于定位（多为非加密 agent 或 K_user 缺失）。
+                print(
+                    f"[conv-access] need_agent_key 但拿不到目标 K_agent"
+                    f" agent_id={target_agent_id!r} target={target!r}",
+                    file=sys.stderr, flush=True,
+                )
         return self.client_remote.submit_conversation_access_decision(
             base_url=session.server_base_url,
             access_token=session.access_token,
@@ -6311,6 +6338,7 @@ class RuntimeService:
             decision=decision,
             target_conversation_id=target,
             target_kconv_bytes=target_k,
+            target_kagent_bytes=target_kagent,
             requester_kconv_bytes=requester_k,
             requester_kagent_bytes=requester_kagent,
         )
@@ -6659,6 +6687,45 @@ class RuntimeService:
             return get_cached_kconv(conversation_id)
         except Exception:
             # 任何失败都退化为明文路径（server 端会自动 sentinel；不爆栈）
+            return None
+
+    def _resolve_kagent_by_agent_id(self, session: Session, agent_id: str) -> Optional[bytes]:
+        """按 **agent_id** 直取 K_agent（不经对话）。
+
+        用于 use_agent 档：agent 想用另一个 agent 的身份新开子对话，此刻**还没有目标对话**，
+        服务端授权卡只给了 target_agent_id。_resolve_kagent_for_conv 是"按对话"的，覆盖不到。
+
+        缓存命中即用；未命中则拉 /api/agent/profile 拿 k_agent_blob，用本机 K_user 现场派生并写缓存
+        （与 _prime_conv_crypto_caches 里那段同款）。非加密 agent / 缺 K_user / 拉不到都返回 None。
+        """
+        aid = str(agent_id or "").strip()
+        if not aid:
+            return None
+        try:
+            from ...client.srp_client import (
+                get_cached_kagent, set_cached_kagent, derive_kagent_from_blob,
+            )
+            cached = get_cached_kagent(aid)
+            if cached is not None:
+                return cached
+            if not session.k_user_base64:
+                return None
+            prof = self.client_remote.get_agent_profile(
+                base_url=session.server_base_url,
+                access_token=session.access_token,
+                device_id=session.device_id,
+                agent_id=aid,
+            )
+            if not isinstance(prof, dict) or not prof.get("encrypted"):
+                return None  # 非加密 agent：没有要保护的钥
+            blob = str(prof.get("k_agent_blob") or "").strip()
+            if not blob:
+                return None
+            import base64 as _b64k
+            k = derive_kagent_from_blob(blob, _b64k.b64decode(session.k_user_base64))
+            set_cached_kagent(aid, k)
+            return k
+        except Exception:
             return None
 
     def _resolve_kagent_for_conv(self, session: Session, conversation_id: str) -> Optional[bytes]:

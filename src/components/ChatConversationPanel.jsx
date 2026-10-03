@@ -412,13 +412,17 @@ function applyPendingUserInteractionToLocal(local, conv, conversationId) {
     const authReq = {
       kind: authSrc.kind,
       // 重载后从 pending_conversation_access.action 还原 send/read 文案（决策路径不变）。
-      action: (p.action === "send" ? "send" : "read"),
+      action: (["send", "use_agent"].includes(p.action) ? p.action : "read"),
       request_id: String(p.request_id),
       requester_conversation_id: String(p.requester_conversation_id || conversationId || ""),
       count: Number(p.count || (Array.isArray(p.target_ids) ? p.target_ids.length : 0)),
       target_ids: Array.isArray(p.target_ids) ? p.target_ids.map(String) : [],
       target_conversation_id: String(p.target_conversation_id || ""),
       reason: String(p.reason || ""),
+      // 刷新/重启恢复出来的卡也要带：否则点允许少带 target_k_agent_wire
+      need_conv_key: p.need_conv_key !== false,
+      need_agent_key: p.need_agent_key === true,
+      target_agent_id: String(p.target_agent_id || ""),
     };
     out = out.map((msg) => {
       if (!Array.isArray(msg?.blocks)) return msg;
@@ -6535,6 +6539,10 @@ function ChatConversationPanel({
               decision,
               requester_conversation_id: requester,
               target_conversation_id: String(payload?.target_conversation_id || ""),
+              // 本次要不要目标 agent 的密钥、要哪个 —— Core 据此现场解目标 K_agent 并包 wire
+              // （renderer 不碰 K_user：密钥编排在 Core）。老服务端不发这两个字段 → false/""，行为不变。
+              need_agent_key: payload?.need_agent_key === true,
+              target_agent_id: String(payload?.target_agent_id || ""),
             }
           : {
               request_id: requestId,

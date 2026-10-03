@@ -584,13 +584,19 @@ export function createAssistantChatStreamSession({
         kind: eventPayload.authorization_kind === "access" ? "access" : "titles",
         // send=写授权（subagent_continue 向无钥加密对话发消息）/ read=读授权：仅切卡片文案，
         // 决策链路仍走 access。CursorAgentCard 据 authReq.action 切「允许发送/读取」。
-        action: eventPayload.authorization_action === "send" ? "send" : "read",
+        action: ["send", "use_agent"].includes(eventPayload.authorization_action)
+          ? eventPayload.authorization_action
+          : "read",
         request_id: String(eventPayload.request_id || ""),
         requester_conversation_id: String(eventPayload.requester_conversation_id || ""),
         count: Number(eventPayload.count || 0),
         target_ids: Array.isArray(eventPayload.target_ids) ? eventPayload.target_ids.map(String) : [],
         target_conversation_id: String(eventPayload.target_conversation_id || ""),
         reason: String(eventPayload.reason || ""),
+        // 本次要解哪几把钥 → 决策时透传给 Core（它才持 K_user、负责包 wire）
+        need_conv_key: eventPayload.need_conv_key !== false,
+        need_agent_key: eventPayload.need_agent_key === true,
+        target_agent_id: String(eventPayload.target_agent_id || ""),
       };
       if (authReq.request_id) {
         let attachedIdx = -1;

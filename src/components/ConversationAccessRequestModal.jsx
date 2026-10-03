@@ -35,6 +35,10 @@ export default function ConversationAccessRequestModal({
           decision,
           requester_conversation_id: request.requesterConversationId,
           target_conversation_id: request.targetConversationId,
+          // 本次要不要目标 agent 的密钥、要哪个 agent 的 —— Core 据此决定是否现场解一把
+          // 目标 K_agent 并包成 target_k_agent_wire（renderer 自己不碰 K_user，见文件头注释）。
+          need_agent_key: request.needAgentKey === true,
+          target_agent_id: String(request.targetAgentId || ""),
         }),
       });
       if (!res.ok) {
