@@ -1642,10 +1642,15 @@ export default function CobrowserPane({
   /** 最近一次抓帧失败的原因。有它就能回答"到底是还在连，还是根本连不上" ——
    *  比如远端 core 还活着但 Electron 关了，会一路返回 browser bridge unreachable。 */
   const [relayError, setRelayError] = useState("");
+  /** 对端执行端太旧（中继白名单里没有 frame.*）→ 已回落到老的 frame.grab 轮询。
+   *  必须显式告诉用户：降级路径只有 ~0.5fps（隐藏窗口每帧截图要 1~2 秒），他看到的"卡"
+   *  与推流侧的优化毫无关系 —— 不说出来，这个变量会污染一切体感判断。 */
+  const [relayLegacy, setRelayLegacy] = useState(false);
   useEffect(() => {
     setRelayConnected(false);
     setRelaySlow(false);
     setRelayError("");
+    setRelayLegacy(false);
     if (!isCross || !crossDeviceId || crossOffline) return undefined;
     const t = setTimeout(() => setRelaySlow(true), 8000);
     return () => clearTimeout(t);
@@ -2005,9 +2010,11 @@ export default function CobrowserPane({
       if (!r || !r.streaming) {
         // 老执行端：中继白名单里没有 frame.start，回的是 {ok:false,error:"relay: command not allowed"}。
         legacy = true;
+        setRelayLegacy(true);
         tickLegacy();
         return;
       }
+      setRelayLegacy(false);
       applyResult(r, 0);
       pump();
       pump();
@@ -2929,7 +2936,9 @@ export default function CobrowserPane({
               title={
                 crossOffline
                   ? `浏览器所在执行端 ${crossDeviceName} 当前离线，画面无法中继`
-                  : `浏览器运行在执行端 ${crossDeviceName}（画面经中继）`
+                  : relayLegacy
+                    ? `${crossDeviceName} 上的执行端版本较旧，不支持推流取帧，已回落到逐帧截图（约 0.5fps）。把那台机器的 Flops 执行端升级到最新版即可恢复流畅。`
+                    : `浏览器运行在执行端 ${crossDeviceName}（画面经中继）`
               }
             >
               {/* 图标必须跟着状态走。此前恒为 MonitorOff（带斜杠的"显示器关闭"），于是连上之后
@@ -2941,7 +2950,7 @@ export default function CobrowserPane({
               )}
               <span>
                 远端 · {crossDeviceName}
-                {crossOffline ? "（离线）" : relayConnected ? "" : "（连接中）"}
+                {crossOffline ? "（离线）" : relayLegacy ? "（对端版本旧 · 低帧率）" : relayConnected ? "" : "（连接中）"}
               </span>
             </div>
             <canvas
