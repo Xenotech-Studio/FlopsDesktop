@@ -5537,6 +5537,40 @@ async function cdp(win, method, params) {
 // 看得慢就编得少，省的是执行端的 CPU。取走时把被跳过的旧帧一并 ack（它们已经没用了）。
 const FRAME_STREAM_IDLE_MS = 6000; // 这么久没人来取帧就自动停（面板关了/切走了/网断了）
 
+// ── 自适应画质（抄自 HoloViewerPy 的工程做法：发送端梯度 + 跟不上就降档）─────────────────
+//
+// 为什么需要：真实网页一帧 1600 宽 q55 ≈ **157KB**（实测 Wikipedia 持续滚动），滚动时产帧
+// 13fps 就是 17Mbps——公网上的执行端上行根本吃不下。而静止页面 3s 只产 1 帧，带宽近零。
+// 也就是说"贵"只发生在运动的那几秒，正好是人眼对清晰度最不敏感的那几秒。
+//
+// 档位：降档时先降质量（便宜、无重排），到底了再降分辨率；升档反过来（先恢复分辨率）。
+// 与 HoloViewerPy 的 bitrate/scale 两级梯度同构。
+// 档位是一张**实测排好序的 (scale, quality) 表**，不是两个独立旋钮。
+//
+// 为什么不是两个旋钮：实测同一张真实网页持续滚动（Wikipedia，1440x900 视口）——
+//   质量轴（宽固定 1600）：q70 196KB → q55 162 → q40 138 → q30 119 → q20 96
+//   尺寸轴（质量固定 55）：1.0 161KB → 0.7 96 → 0.5 55 → 0.4 37
+// **一个 scale 档（−41%）比 quality 从 70 砍到 20（−51%，而且糊得没法看）还管用。**
+// 原先"先降 4 档质量再碰尺寸"的梯度把步数全浪费在弱杠杆上（实测 5Mbps 链路下降了两档、
+// 每帧 161.3KB → 160.4KB，等于没降）。现在直接按实测字节数排一张单调递减的表。
+const FRAME_LADDER = [
+  { scale: 1.0, quality: 55 }, // ≈161KB —— 顶档
+  { scale: 0.7, quality: 55 }, // ≈96KB  （−41%）
+  { scale: 0.7, quality: 40 }, // ≈80KB  （−50%）
+  { scale: 0.5, quality: 55 }, // ≈55KB  （−66%）
+  { scale: 0.5, quality: 30 }, // ≈38KB  （−76%）—— 底档
+];
+// 判据：查看端实测的 transportMs（一次往返耗时 − 执行端为等新帧阻塞的时间），即"这一帧在网络上
+// 真正花掉的时间"。查看端并发 2 条取帧，所以达成帧间隔 ≈ transportMs/2：
+//   · >170ms → 帧率已掉到 12fps 以下 → 降档（超出两倍就一次降两档，掉得快、回得慢）
+//   · <70ms  → 帧率在 28fps 以上，还有余量 → 升档
+// 用绝对阈值而不是"与最小值之差"：实测发现帧大小都差不多时，最小值≈当前值，差值恒等于 0，
+// 自校准会把"每帧都很贵"误判成"一切正常"。绝对阈值直接表达"我要大约 12fps"，RTT 38ms 远在其内。
+const FRAME_ADAPT_WINDOW = 6;        // 每积累这么多帧结算一次（6 帧 ≈ 0.5~1s，降档要跟得上手）
+const FRAME_TRANSPORT_DOWN_MS = 170;
+const FRAME_TRANSPORT_UP_MS = 70;
+const FRAME_IDLE_RESTORE_MS = 1200; // 这么久没产新帧 = 页面静止 → 把画质恢复一档
+
 function streamStateOf(win) {
   if (!win._frameStream) {
     win._frameStream = {
@@ -5547,11 +5581,65 @@ function streamStateOf(win) {
       started: false,
       /** 最近一次"有人来取帧"的时刻，idle 看门狗据此停流。 */
       lastPollAt: nowMs(),
+      /** 调用方要求的"满画质"上限；实际下发的是它乘上当前档位（见 effectiveCapture）。 */
       opts: { quality: 55, maxWidth: 1600, maxHeight: 1200 },
+      /** 当前档位（0 = 顶档满画质，与 HoloViewerPy 的 adaptive 初值同思路）。 */
+      step: 0,
+      /** 本结算窗口内：交付帧数、查看端报上来的 transportMs 累计。 */
+      delivered: 0,
+      transportSum: 0,
+      /** 最近一次收到新合成帧的时刻，用来判定"页面静止"。 */
+      lastFrameAt: 0,
+      /** 累计统计，供探针/日志读。 */
+      totalDelivered: 0,
+      totalBytes: 0,
       seq: 0,
     };
   }
   return win._frameStream;
+}
+
+/** 当前档位折算出的真实抓帧参数。质量直接取档位值（不超过调用方上限），尺寸按 scale 缩。 */
+function effectiveCapture(st) {
+  const lv = FRAME_LADDER[Math.max(0, Math.min(FRAME_LADDER.length - 1, st.step))];
+  return {
+    quality: Math.min(st.opts.quality, lv.quality),
+    maxWidth: Math.max(160, Math.round(st.opts.maxWidth * lv.scale)),
+    maxHeight: Math.max(120, Math.round(st.opts.maxHeight * lv.scale)),
+  };
+}
+
+/** 换档：stop + start 重开 screencast（startScreencast 重复调用不保证改参数，稳妥起见重开）。
+ *  在途帧一并 ack 掉——它们是旧档位的，留着只会让下一帧更晚。 */
+async function applyCaptureLadder(win) {
+  const st = win._frameStream;
+  if (!st || !st.started) return;
+  const cap = effectiveCapture(st);
+  ackFrames(win, st.pending.splice(0));
+  try {
+    await cdp(win, "Page.stopScreencast");
+    await cdp(win, "Page.startScreencast", { format: "jpeg", ...cap, everyNthFrame: 1 });
+  } catch (_e) {
+    st.started = false;
+  }
+}
+
+/** 结算一个窗口期，决定升/降档。判据见上面常量处的长注释（查看端实测传输开销，不是丢帧率）。
+ *  降档先降质量（便宜、不重排），到底再降分辨率；升档反过来先恢复分辨率。
+ *  返回 true 表示档位变了（调用方去重开 screencast）。 */
+function adaptFrameLadder(st) {
+  if (st.delivered < FRAME_ADAPT_WINDOW) return false;
+  const avg = st.transportSum / st.delivered;
+  const before = st.step;
+  if (avg > FRAME_TRANSPORT_DOWN_MS) {
+    // 掉得快：超出阈值两倍说明差得远，一次降两档，别让用户在中间档位上多卡几秒。
+    st.step = Math.min(FRAME_LADDER.length - 1, st.step + (avg > FRAME_TRANSPORT_DOWN_MS * 2 ? 2 : 1));
+  } else if (avg < FRAME_TRANSPORT_UP_MS) {
+    st.step = Math.max(0, st.step - 1); // 回得慢：一次只升一档，避免在阈值附近来回跳
+  }
+  st.delivered = 0;
+  st.transportSum = 0;
+  return st.step !== before;
 }
 
 /** screencast 事件入口（挂在 ensureDebugger 那一份 debugger.on("message") 里）。 */
@@ -5566,6 +5654,7 @@ function onScreencastFrame(win, params) {
   }
   const meta = params.metadata || {};
   st.seq += 1;
+  st.lastFrameAt = nowMs();
   st.pending.push({
     sessionId: params.sessionId,
     base64: params.data || "",
@@ -5604,9 +5693,7 @@ async function startFrameStream(win, opts) {
   try {
     await cdp(win, "Page.startScreencast", {
       format: "jpeg",
-      quality: st.opts.quality,
-      maxWidth: st.opts.maxWidth,
-      maxHeight: st.opts.maxHeight,
+      ...effectiveCapture(st), // 画质随档位走，见 adaptFrameLadder
       everyNthFrame: 1, // 节流交给懒 ack，不在这里砍（砍了就是固定降帧，看起来一卡一卡）
     });
     st.started = true;
@@ -5655,9 +5742,10 @@ function sweepIdleFrameStreams() {
 }
 
 /** 取一帧：有就立刻给，没有就等到 timeoutMs。返回 null = 这段时间内没有新帧（页面没动）。 */
-async function takeFrame(win, timeoutMs) {
+async function takeFrame(win, timeoutMs, transportMs) {
   const st = streamStateOf(win);
   st.lastPollAt = nowMs();
+  const waitStart = nowMs();
   if (!st.pending.length) {
     const ms = Math.max(0, Math.min(5000, Number(timeoutMs) || 0));
     if (ms > 0) {
@@ -5673,11 +5761,33 @@ async function takeFrame(win, timeoutMs) {
       });
     }
   }
-  if (!st.pending.length) return null;
+  if (!st.pending.length) {
+    // 这一拍没有新帧 = 页面静止。静止时不该停在运动期压下去的低画质上：
+    // 隔一会儿就往回升一档，等用户停下来看清楚（升档本身只在真静止时发生，不会和降档打架）。
+    if (st.lastFrameAt && nowMs() - st.lastFrameAt > FRAME_IDLE_RESTORE_MS) {
+      const beforeIdle = st.step;
+      st.step = Math.max(0, st.step - 1);
+      st.delivered = 0;
+      st.transportSum = 0;
+      if (st.step !== beforeIdle) {
+        st.lastFrameAt = nowMs(); // 换档会产一张新帧，别让它立刻再触发一次
+        void applyCaptureLadder(win);
+      }
+    }
+    return null;
+  }
   // 只要最新的那一张；被跳过的旧帧一并 ack（它们已经过期，ack 是为了放开在途窗口）。
   const frames = st.pending.splice(0);
   const latest = frames[frames.length - 1];
+  latest.waitMs = nowMs() - waitStart; // 查看端要拿它从往返耗时里扣掉
   ackFrames(win, frames);
+  st.delivered += 1;
+  // 查看端随**下一次**请求把上一帧的 transportMs 带上来；首帧没有，按 0 计（不触发降档）。
+  const t = Number(transportMs);
+  st.transportSum += Number.isFinite(t) && t >= 0 && t < 30000 ? t : 0;
+  st.totalDelivered += 1;
+  st.totalBytes += latest.base64.length;
+  if (adaptFrameLadder(st)) void applyCaptureLadder(win);
   return latest;
 }
 
@@ -7230,12 +7340,19 @@ async function runCommand(command, a, gkey, ctx) {
         followAgent: !!conv.followAgent,
         ...convWindowsPayload(conv),
       });
-      if (command === "frame.start") return { ...base(), streaming: true };
-      const f = await takeFrame(win, a.timeout_ms == null ? 400 : a.timeout_ms);
-      if (!f) return { ...base(), streaming: true, unchanged: true, base64: "", cssW: 0, cssH: 0 };
+      // 当前档位随每个回包带出去：查看端据此显示"正在降质"，探针据此量自适应是否生效。
+      const ladder = () => {
+        const st = win._frameStream;
+        if (!st) return {};
+        const cap = effectiveCapture(st);
+        return { capQuality: cap.quality, capMaxWidth: cap.maxWidth, capStep: st.step };
+      };
+      if (command === "frame.start") return { ...base(), streaming: true, ...ladder() };
+      const f = await takeFrame(win, a.timeout_ms == null ? 400 : a.timeout_ms, a.transport_ms);
+      if (!f) return { ...base(), streaming: true, unchanged: true, base64: "", cssW: 0, cssH: 0, ...ladder() };
       // cssW/cssH：screencast 的 metadata 给的就是 CSS 像素视口，不必再 executeJavaScript 问一次
       // （老路径每帧都要问一次，虽只 ~1ms，但那是一次额外的渲染器往返）。
-      return { ...base(), streaming: true, base64: f.base64, seq: f.seq, cssW: f.cssW, cssH: f.cssH };
+      return { ...base(), streaming: true, base64: f.base64, seq: f.seq, cssW: f.cssW, cssH: f.cssH, waitMs: f.waitMs, ...ladder() };
     }
     // 远端输入：坐标为窗口 CSS 像素（远端已按 css 视口尺寸映射）。origin=user → turn-taking 视作用户。
     case "input.click": {

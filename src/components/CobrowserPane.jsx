@@ -1920,6 +1920,11 @@ export default function CobrowserPane({
     let legacy = false;
     /** 已绘制的最大 seq：两条 next 并发时乱序到达，旧帧直接丢。 */
     let drawnSeq = 0;
+    /** 上一帧的 transportMs = 往返耗时 − 执行端自报的等待耗时（waitMs）。
+     *  **必须扣掉 waitMs**：长轮询在页面静止时会在执行端一直等到 400ms 超时，不扣的话
+     *  "页面没动"会被当成"网络慢"，画质白白掉档。执行端拿它自校准往返下限并升降档
+     *  （见 browserView.js 的 overheadFrom / adaptFrameLadder）。 */
+    let pendingTransport = -1;
     /** 画一帧 + 同步随帧回来的标签条/接管态。seq 只在推流路径上有（轮询路径恒为 0，不参与排序）。 */
     const applyResult = (r, seq) => {
       // 拿到任意一次成功回包 = 「前端 → 服务器 → 执行端 → 浏览器」整条链是通的，
@@ -1984,14 +1989,18 @@ export default function CobrowserPane({
     const pump = async () => {
       while (!stopped && !legacy) {
         let raw;
+        const tFetch = Date.now();
         try {
-          raw = await relay("frame.next", { timeout_ms: 400 });
+          raw = await relay("frame.next", { timeout_ms: 400, ...(pendingTransport >= 0 ? { transport_ms: Math.round(pendingTransport) } : {}) });
         } catch (_e) {
           await new Promise((res) => setTimeout(res, 300));
           continue;
         }
         if (stopped) return;
+        const elapsed = Date.now() - tFetch;
         const r = cmdPayload(raw);
+        // 只有真带了帧的那一拍才有传输代价可言；空手而归的不报（它的耗时几乎全是长轮询等待）。
+        pendingTransport = r && r.base64 ? Math.max(0, elapsed - (Number(r.waitMs) || 0)) : -1;
         if (!r) {
           // 中继本身失败（执行端掉线/非 2xx）：留住原因，缓一拍再试，别打成忙等。
           setRelayError(raw && raw.error ? String(raw.error) : "");
