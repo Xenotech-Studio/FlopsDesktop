@@ -1374,34 +1374,6 @@ function App() {
           });
         }
         try { window.dispatchEvent(new Event("conversation-updated")); } catch { /* ignore */ }
-      } else if (ev.type === "conversation_access_request" && ev.request_id) {
-        /* WP3 档 B：agent 想读一条它无权解的加密对话，服务端来问用户。已改真挂起 → 对话流内嵌卡：
-           经 window 事件转给发起方对话面板（ChatConversationPanel 按 panelId 认领并在消息流尾部渲染）。 */
-        try {
-          window.dispatchEvent(new CustomEvent("flops-conversation-access-request", {
-            detail: {
-              requestId: String(ev.request_id),
-              requesterConversationId: String(ev.requester_conversation_id || ""),
-              targetConversationId: String(ev.target_conversation_id || ""),
-              reason: String(ev.reason || ""),
-              needAgentKey: ev.need_agent_key === true,
-              targetAgentId: String(ev.target_agent_id || ""),
-            },
-          }));
-        } catch { /* ignore */ }
-      } else if (ev.type === "conversation_titles_request" && ev.request_id) {
-        /* 批量标题解密授权：agent 调 list_conversations 想看 N 个加密对话的标题，服务端来问用户。
-           同为真挂起 → 对话流内嵌卡，经 window 事件转给发起方对话面板。 */
-        try {
-          window.dispatchEvent(new CustomEvent("flops-conversation-titles-request", {
-            detail: {
-              requestId: String(ev.request_id),
-              requesterConversationId: String(ev.requester_conversation_id || ""),
-              count: Number(ev.count || 0),
-              targetIds: Array.isArray(ev.target_ids) ? ev.target_ids.map(String) : [],
-            },
-          }));
-        } catch { /* ignore */ }
       } else if (ev.type === "subagent_child_spawned" && ev.child_conversation_id) {
         /* WP3 eager-mint：服务端刚 spawn 一条加密子对话，趁 Core 此刻手里有父对话的 K_conv，
            立刻把它 mint 成 direct。纯后台，失败也不打扰用户（打开子对话时还会再自愈一次）。 */

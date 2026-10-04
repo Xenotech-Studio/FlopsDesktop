@@ -1335,6 +1335,135 @@ def _repl_apply_conversation_choice(state: Dict[str, Any], conv: Dict[str, Any])
                 break
 
 
+# ── 挂起待决策：四类统一处理（P1）────────────────────────────────────────────────
+# 服务端把四类人在回路（敏感确认 / 选择题 / 跨对话访问授权 / 批量标题授权）归一成会话响应里的
+# pending_decision，带 kind / prompt / options / needs / submit。CLI 据此就能自助应答：
+# 打印 prompt → 按 options 让用户选 → POST 到 core 的对应端点。
+#
+# **CLI 不需要写任何密码学代码**：pending_decision.needs 里那些材料（目标对话 K_conv、目标 agent
+# K_agent、批量标题明文）只约束直连服务端的客户端；CLI 走 core，core 持 K_user 会自己解出来补进
+# body（载荷里的 core_autofills_needs 就是这个契约）。这也是把这层抽象出来的主要收益。
+#
+# submit.path 是**服务端**路径，CLI 只跟 core 说话，故按 kind 映射到 core 的等价端点。
+_DECISION_CORE_PATH = {
+    "sensitive_review": "/core/chat/safety/decision",
+    "ask_user_question": "/core/chat/ask/answer",
+    "titles_authorization": "/core/chat/access/titles_decision",
+    "conversation_access": "/core/chat/access/decision",
+}
+
+
+def fetch_pending_decision(conversation_id: str) -> Optional[Dict[str, Any]]:
+    """取该对话当前的待决策（无则 None）。靠会话读响应里的归一化出口，不碰任何 per-kind 字段。"""
+    conv, _err = fetch_repl_conversation_detail(conversation_id)
+    if not isinstance(conv, dict):
+        return None
+    pd = conv.get("pending_decision")
+    return pd if isinstance(pd, dict) and pd.get("kind") else None
+
+
+def _ask_choice(options: List[Dict[str, Any]], allow_free_text: bool) -> Optional[str]:
+    """让用户在 options 里选一个；返回所选的 value。空输入/EOF → None（视为跳过）。"""
+    labels = [str(o.get("label") or o.get("value") or "") for o in options]
+    for i, lb in enumerate(labels, 1):
+        print(f"    {i}) {lb}")
+    tip = "    选择序号" + ("（或直接输入文本作答）" if allow_free_text else "") + "，回车跳过: "
+    try:
+        raw = input(tip).strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+    if not raw:
+        return None
+    if raw.isdigit() and 1 <= int(raw) <= len(options):
+        return str(options[int(raw) - 1].get("value") or labels[int(raw) - 1])
+    return raw if allow_free_text else None
+
+
+def _decision_payload(pd: Dict[str, Any], conversation_id: str, choice: str) -> Optional[Dict[str, Any]]:
+    """按 kind 拼 core 端点要的 body。需要客户端自备的材料一律交给 core 补，这里不碰。"""
+    kind = str(pd.get("kind") or "")
+    detail = pd.get("detail") if isinstance(pd.get("detail"), dict) else {}
+    rid = str(pd.get("request_id") or "")
+    if kind == "sensitive_review":
+        return {"conversation_id": conversation_id, "review_id": rid, "decision": choice}
+    if kind == "ask_user_question":
+        qs = detail.get("questions") if isinstance(detail.get("questions"), list) else []
+        first = qs[0] if qs and isinstance(qs[0], dict) else {}
+        return {
+            "conversation_id": conversation_id,
+            "answers": [{
+                "header": str(first.get("header") or ""),
+                "question": str(first.get("question") or ""),
+                "answer": choice,
+            }],
+        }
+    if kind == "titles_authorization":
+        return {
+            "request_id": rid,
+            "decision": choice,
+            "requester_conversation_id": str(detail.get("requester_conversation_id") or conversation_id),
+            "target_ids": detail.get("target_ids") or [],
+        }
+    if kind == "conversation_access":
+        return {
+            "request_id": rid,
+            "decision": choice,
+            "requester_conversation_id": str(detail.get("requester_conversation_id") or conversation_id),
+            "target_conversation_id": str(detail.get("target_conversation_id") or ""),
+            "need_agent_key": bool(detail.get("need_agent_key")),
+            "target_agent_id": str(detail.get("target_agent_id") or ""),
+        }
+    return None
+
+
+def handle_pending_decision(conversation_id: str) -> bool:
+    """有待决策就就地问用户并提交；返回是否真的提交了（调用方据此决定要不要续看回复）。
+
+    多题选择题（options 为空且 detail.questions 多于一题）这里只答第一题就提交——CLI 不做分页签，
+    够用且诚实；要完整多题交互去图形端。"""
+    pd = fetch_pending_decision(conversation_id)
+    if not pd:
+        return False
+    kind = str(pd.get("kind") or "")
+    core_path = _DECISION_CORE_PATH.get(kind)
+    prompt = str(pd.get("prompt") or "").strip()
+    options = pd.get("options") if isinstance(pd.get("options"), list) else []
+    print()
+    print("  ── 等你决策 ──")
+    for line in (prompt.splitlines() or [""]):
+        print(f"  {line}")
+    if not core_path:
+        print(f"  （本 CLI 还不认 kind={kind!r}，请到桌面端或网页端处理）")
+        return False
+    free_text = (kind == "ask_user_question")
+    if not options and not free_text:
+        print("  （服务端没给可选项，请到桌面端或网页端处理）")
+        return False
+    choice = _ask_choice(list(options), free_text)
+    if not choice:
+        print("  已跳过（这一轮仍挂起，之后可在任意端继续处理）")
+        return False
+    payload = _decision_payload(pd, conversation_id, choice)
+    if payload is None:
+        print("  （拼不出提交载荷，请到桌面端或网页端处理）")
+        return False
+    try:
+        _request(core_path, method="POST", payload=payload, timeout=120)
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read().decode("utf-8")
+        except Exception:
+            body = ""
+        print(f"  提交失败：{(body or str(exc.reason))[:300]}")
+        return False
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"  提交失败：{str(exc)[:300]}")
+        return False
+    print("  已提交，agent 会继续。")
+    return True
+
+
 def fetch_repl_conversation_detail(
     conversation_id: str,
 ) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -2099,7 +2228,12 @@ def _repl_chat_http_and_print(
             status = "running"
         elif t in ("tool_call_done", "tool_result"):
             status = "done"
-        elif t in ("safety_confirmation_required",):
+        elif t in (
+            "safety_confirmation_required",
+            "ask_user_question_required",
+            "tool_authorization_required",
+        ):
+            # 四类人在回路统一标成待决策；本轮流结束后 handle_pending_decision 会就地问用户
             status = "awaiting_confirmation"
         else:
             return
@@ -2183,6 +2317,16 @@ def _repl_chat_http_and_print(
         else:
             if not had_content:
                 print(f"{dn}: (空回复)")
+
+        # 这一轮可能是**挂起**结束的（敏感确认 / 选择题 / 跨对话授权 / 批量标题授权）：run 真收尾、
+        # 撤了 active run，等人拍板。此前 CLI 只打一行 awaiting_confirmation 就没了，那一轮永远挂着；
+        # 现在就地问用户并提交，提交成功后 agent 会被续起 —— 连着问是因为一次决策后可能紧接着又挂起
+        # （如先敏感确认、再跨对话授权），设上限防意外死循环。
+        _cid_now = str(state.get("conversation_id") or "").strip()
+        if _cid_now and tty:
+            for _ in range(4):
+                if not handle_pending_decision(_cid_now):
+                    break
 
         return 0
     except Exception as exc:

@@ -368,6 +368,8 @@ function applyPendingUserInteractionToLocal(local, conv, conversationId) {
           return {
             ...b,
             status: "awaiting_confirmation",
+            // P0 归一化出口：统一卡片优先用它的 prompt/options（没有则回退旧字段）
+            pending_decision: conv?.pending_decision || undefined,
             review_id: psr.review_id,
             conversation_id: conversationId,
             review: psr.review,
@@ -430,7 +432,10 @@ function applyPendingUserInteractionToLocal(local, conv, conversationId) {
       const blocks = msg.blocks.map((b) => {
         if (b?.type === "tool" && String(b.tool_call_id || "") === tcid && b.status !== "awaiting_authorization") {
           changed = true;
-          return { ...b, status: "awaiting_authorization", auth_request: authReq, authorization_error: "" };
+          return { ...b, status: "awaiting_authorization", auth_request: authReq,
+            // P0 归一化出口：同上
+            pending_decision: conv?.pending_decision || undefined,
+            authorization_error: "" };
         }
         return b;
       });
