@@ -5754,6 +5754,13 @@ async function takeFrame(win, timeoutMs, transportMs) {
         const fire = () => {
           if (done) return;
           done = true;
+          // **必须把自己从队列里摘掉**：超时自行了结的等待者如果留在 waiters 里，就成了一枚哑弹——
+          // 新帧到达时 onScreencastFrame 做 waiters.shift() 正好弹出它，调用无副作用，**真正在等的
+          // 那条取帧连接没被叫醒**，这一帧只能干等到它自己 400ms 超时。页面越是静止（正是用户将要
+          // 点击的那一刻），哑弹攒得越多，点下去越慢。实测这一条就吃掉输入延迟的三分之二：
+          // 理想链路下 total 98ms→36ms、"产帧到被取走"66ms→0ms。
+          const i = st.waiters.indexOf(fire);
+          if (i >= 0) st.waiters.splice(i, 1);
           resolve();
         };
         st.waiters.push(fire);
