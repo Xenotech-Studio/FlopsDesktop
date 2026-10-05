@@ -447,6 +447,28 @@ export default function CobrowserPane({
     [sendCmdTo, targetDeviceId],
   );
 
+  // Always read consumption from this machine, even while the pane is viewing a remote page.
+  const [localNewtabState, setLocalNewtabState] = useState(null);
+  const localNewtabsReady = !browser || localNewtabState?.executorId === localDeviceId;
+  const consumedNewtabIds = useMemo(() => new Set(localNewtabsReady ? localNewtabState?.consumedNewtabIds || [] : []),
+    [localNewtabState, localNewtabsReady]);
+  useEffect(() => {
+    if (!browser || !localDeviceId) return undefined;
+    let cancelled = false;
+    let sawBroadcast = false;
+    const accept = (data) => {
+      if (!cancelled && data?.executorId === localDeviceId) setLocalNewtabState(data);
+    };
+    const off = browser.onState((data) => {
+      if (data?.executorId !== localDeviceId) return;
+      sawBroadcast = true; accept(data);
+    });
+    void browser.command("get_state", {}, conversationId).then((raw) => {
+      if (!sawBroadcast) accept(cmdPayload(raw));
+    }).catch(() => {});
+    return () => { cancelled = true; off?.(); };
+  }, [browser, localDeviceId, conversationId]);
+
   const [tabs, setTabs] = useState([]);
   const [activeId, setActiveId] = useState(null);
   /** agent 的工作标签（主进程 conv.agentWindowId）。跟随关掉时它可以不是 activeId ——
@@ -1086,6 +1108,7 @@ export default function CobrowserPane({
     for (const w of recs) {
       const gid = String(w?.window_id || "");
       if (!gid) continue;
+      if (isDefaultPageTab(w) && (!localNewtabsReady || consumedNewtabIds.has(gid))) continue;
       seen.add(gid);
       // 服务端记录里又有它了 → 关闭墓碑作废（被恢复 / 重新共享进本对话，是个真实存在的标签）。
       // 第一趟是唯一看得到"meta 全集"的地方，作废点必须在这里。
@@ -1131,6 +1154,7 @@ export default function CobrowserPane({
     for (const t of tabs) {
       if (isDefaultPageTab(t) && t.special !== "newtab") continue;
       const gid = (t.globalId || `${targetDeviceId}:${t.id}`);
+      if (isDefaultPageTab(t) && (!localNewtabsReady || consumedNewtabIds.has(gid))) continue;
       if (seen.has(gid)) {
         firstSeen.delete(gid); // 已同步上去，不必再跟踪
         continue;
@@ -1194,7 +1218,7 @@ export default function CobrowserPane({
     // justClosed 是乐观隐藏，但正在播动画的那几格要**继续渲染**（动画结束后从 closingTabs
     // 移除，那一刻才真正从列表消失，与乐观隐藏无缝交接）。
     return out.filter((t) => closingTabs.has(t.globalId) || !justClosed.has(t.globalId));
-  }, [serverWindows, tabs, targetDeviceId, localDeviceId, conversationId, justClosed, serverFetchedAt, pendingOrder, pendingOpen, closingTabs]);
+  }, [serverWindows, tabs, targetDeviceId, localDeviceId, conversationId, justClosed, serverFetchedAt, pendingOrder, pendingOpen, closingTabs, localNewtabsReady, consumedNewtabIds]);
 
   // 镜像同步：拖拽回调经 allTabsRef 读当前列表（见上面的声明注释）。
   allTabsRef.current = allTabs;
@@ -1215,6 +1239,7 @@ export default function CobrowserPane({
           (w) =>
             w &&
             w.window_id &&
+            (!isDefaultPageTab(w) || (localNewtabsReady && !consumedNewtabIds.has(w.window_id))) &&
             (w.special === "newtab" ? !!localDeviceId && targetDeviceId === localDeviceId :
               String(w.executor_id || "") === String(targetDeviceId || "")) &&
             !liveGlobalIds.has(w.window_id),
@@ -1228,7 +1253,7 @@ export default function CobrowserPane({
           // 用当前对话去建会换分区 → 共享窗口被另一个对话恢复时静默丢登录态。
           ownerConversationId: String(w.owner_conversation_id || ""),
         })),
-    [serverWindows, liveGlobalIds, targetDeviceId, localDeviceId],
+    [serverWindows, liveGlobalIds, targetDeviceId, localDeviceId, localNewtabsReady, consumedNewtabIds],
   );
 
   /** 点影子标签：在**当前所选设备**上重开该 URL（同机走 IPC，跨机走中继——sendCmd 已按 isCross 分流）。 */
@@ -1531,7 +1556,8 @@ export default function CobrowserPane({
       // 这里曾等 600ms 再重拉：那时记录是**执行端**关完窗口后回头删的，要留一个往返的余量。
       // 现在删记录就是 closeOne 那次 POST 的直接结果（响应回来时服务端已经删干净了），
       // 等待没有任何意义 —— 立刻重拉，标签条收敛快一拍。
-      const remaining = await fetchServerWindows();
+      const remaining = (await fetchServerWindows())?.filter((w) =>
+        !isDefaultPageTab(w) || !consumedNewtabIds.has(w.window_id));
       // 再主动读一次执行端的视图态（tabs / activeId）。正常情况下这是多余的：实体销毁时主进程
       // 会广播 conv 状态，渲染层订阅那条广播。但这一层**不能只靠广播**——广播漏一次（本文件
       // 就因此出过「页面切走了、标签却不消失、还没有任何标签显示选中」），UI 就会一直停在旧
@@ -1562,7 +1588,7 @@ export default function CobrowserPane({
         onClosePane?.();
       }
     },
-    [closeOne, fetchServerWindows, canHostBrowser, targetDeviceId, activeId, onClosePane],
+    [closeOne, fetchServerWindows, canHostBrowser, targetDeviceId, activeId, onClosePane, consumedNewtabIds],
   );
 
   const onTabClose = useCallback((t) => closeTabs([t]), [closeTabs]);
@@ -1875,7 +1901,7 @@ export default function CobrowserPane({
   // never mistake the initial empty arrays, an offline executor, or a failed meta fetch for emptiness.
   useEffect(() => {
     if (!paneActive || !serverFetchedAt || stateReadyFor !== `${conversationId}:${targetDeviceId}` ||
-        initialPageHandledRef.current) return;
+        initialPageHandledRef.current || !localNewtabsReady) return;
     if (allTabs.length) {
       initialPageHandledRef.current = true;
       return;
@@ -1884,7 +1910,7 @@ export default function CobrowserPane({
     if (!canHostBrowser(home)) return;
     void openNewTab();
   }, [paneActive, serverFetchedAt, stateReadyFor, conversationId, targetDeviceId, allTabs,
-      localCanHostBrowser, localDeviceId, canHostBrowser, openNewTab]);
+      localCanHostBrowser, localDeviceId, canHostBrowser, openNewTab, localNewtabsReady]);
 
   // 显隐：pane 挂载即显示本会话组，卸载/切走时隐藏（不销毁组，切回即恢复）。跨机时恒隐藏本机浏览器。
   //

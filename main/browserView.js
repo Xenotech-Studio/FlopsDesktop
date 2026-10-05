@@ -36,6 +36,7 @@ const {
   nativeTheme,
 } = require("electron");
 const settings = require("./settings");
+const { consumedNewtabs, consumeNewtab } = require("./cobrowserNewtabConsumption");
 const cobrowserProxy = require("./cobrowserProxy");
 const videoCodec = require("./cobrowserCodec");
 
@@ -3270,12 +3271,14 @@ function convWindowsPayload(conv) {
   const tabs = [];
   for (const wid of conv.windowIds) {
     const win = getWindow(wid);
-    if (win) tabs.push(windowSummary(win, conv));
+    if (win && !consumedNewtabs(selfExecutorId).has(globalWindowId(win.id))) tabs.push(windowSummary(win, conv));
   }
   // 顶层再给一份**当前活动窗口**的挂起对话框：调用方（agent / UI）关心的几乎总是它，
   // 不必自己去 tabs 里按 activeId 翻一遍。
   const act = conv.activeWindowId ? getWindow(conv.activeWindowId) : null;
   return {
+    executorId: selfExecutorId,
+    consumedNewtabIds: [...consumedNewtabs(selfExecutorId)],
     tabs,
     activeId: conv.activeWindowId,
     // agent 的工作标签（跟随关掉时可以不是 activeId）。面板据此在那个标签上点一颗小点 ——
@@ -3441,6 +3444,7 @@ async function fetchConvRecords(convId) {
     const data = await res.json();
     const list = Array.isArray(data && data.windows) ? data.windows : [];
     const mine = list
+      .filter((w) => !consumedNewtabs(selfExecutorId).has(w?.window_id))
       .filter((w) => w && w.url && (w.special === "newtab" || String(w.executor_id || "") === String(selfExecutorId || "")))
       .sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0));
     if (mine.length) convRecordsMiss.delete(convId);
@@ -3995,8 +3999,14 @@ async function bootstrapWindow(win, target) {
 }
 
 function openFromNewtab(win, url, origin = "user", conversationId = win.ownerConversationId) {
+  if (!selfExecutorId) throw new Error("Local executor identity is required to navigate a default page");
   const child = createWindow({ ownerConvId: conversationId, url, passive: false });
+  // Create first so a creation failure leaves the home page usable. Retire only this replica.
+  consumeNewtab(selfExecutorId, globalWindowId(win.id));
   attachWindowToConv(conversationId, child.id, { active: true, origin });
+  // Defer destruction until Electron has returned from will-navigate/window-open callbacks.
+  // The ledger already prevents stale polling/restoration from reviving it.
+  setImmediate(() => destroyWindow(win.id, { forget: false }));
   broadcastConvState(conversationId);
   return child;
 }
@@ -4073,6 +4083,9 @@ async function createDefaultSession(ownerConvId) {
 function ensureSession(rawObjectId, { ownerConvId, url, passive = false } = {}) {
   pruneDeadWindows();
   const objId = normalizeObjectId(rawObjectId);
+  if (objId && consumedNewtabs(selfExecutorId).has(globalWindowId(objId))) {
+    throw new Error("This default page was already consumed on this device; open a new tab instead");
+  }
   if (objId && !isLegacyWindowId(objId)) {
     const alive = getWindow(objId);
     if (alive) return alive; // 复用
@@ -7648,6 +7661,7 @@ async function runCommand(command, a, gkey, ctx) {
         for (const [wid, w] of windows) if (syncableWindow(w)) syncDirty.add(wid);
         scheduleSync();
       }
+      for (const cid of convs.keys()) broadcastConvState(cid);
       return { ok: true, executorId: selfExecutorId, sync: syncEnabled() };
     }
 
