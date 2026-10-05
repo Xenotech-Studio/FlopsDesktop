@@ -1,10 +1,12 @@
 /**
- * 待命唤醒后一轮的断句单测：唤醒这一轮「说完即自动发送」，断句阈值（turnConfig.WAKE_TURN_SILENCE_MS）
- * 必须容得下说话中途停下来想词——否则半句话会被当成说完直接发出去（真机反馈过）。
+ * 待命唤醒后一轮的流程单测：这一轮「说结束词才发送」——静音只给识别分段（turnConfig.
+ * WAKE_TURN_SEGMENT_SILENCE_MS），每段定稿文字累积进输入框，停多久都不发；某段结尾是结束词才发。
  *
- * 用假 WebSocket 驱动 VoiceDictationSession 的连续 VAD（与 startWakeTurn 同参数），断言：
- *  - 3s 的想词停顿不断句，整句只开一段识别、只发一次 finish、只回调一次定稿；
- *  - 定稿后会话被收掉（store 在 onSegmentEnd 里 cancel），之后再有人说话也不会开第二段（不会重复发送）；
+ * 用假 WebSocket 驱动真实的 VoiceDictationSession（与 startWakeTurn 同参数），onSegmentEnd 里按
+ * startWakeTurn 的同一套处置（decideWakeSegment → 转正 → 非空才发 → 收会话）操作一个假输入框，断言：
+ *  - 长时间停顿只分段、不发送；说了结束词才发、只发一次、结束词不进消息；
+ *  - 只说结束词而输入框为空：不发空消息，会话继续听；
+ *  - 发出后会话已收，之后再有人说话不会开新段、不会重复发送；
  *  - 普通听写（不传 vadSilenceMs）仍按原 1.5s 断句，不受影响。
  *
  * 跑法（本仓没有 test runner，用 Node 自带的）：
@@ -14,7 +16,8 @@ import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 
 import { VoiceDictationSession, floatTo16kInt16 } from "../voiceDictation.js";
-import { WAKE_TURN_MAX_MS, WAKE_TURN_SILENCE_MS } from "../wakeWord/turnConfig.js";
+import { decideWakeSegment } from "../wakeWord/endCommand.js";
+import { WAKE_TURN_SEGMENT_SILENCE_MS } from "../wakeWord/turnConfig.js";
 
 class FakeWebSocket {
   static CONNECTING = 0;
@@ -80,35 +83,71 @@ beforeEach(() => {
   FakeWebSocket.instances = [];
 });
 
-test("参数：唤醒这一轮断句 ≥ 3s，总时长上限容得下多次停顿", () => {
-  assert.ok(WAKE_TURN_SILENCE_MS >= 3000);
-  assert.ok(WAKE_TURN_MAX_MS >= 60000);
-});
-
-test("唤醒这一轮：3s 想词停顿不断句，整句只开一段、只发一次 finish、只定稿一次", () => {
-  const { s, calls, feed } = makeSession({
-    vadSilenceMs: WAKE_TURN_SILENCE_MS,
-    onSegmentEnd: (sess) => sess.cancel(), // 同 startWakeTurn：定稿即收会话、自动发送
+/** 按 startWakeTurn 的处置驱动一轮：返回会话、假输入框、已发送的消息 */
+function makeWakeTurn() {
+  const composer = { text: "" };
+  const sends = [];
+  const turn = makeSession({
+    vadSilenceMs: WAKE_TURN_SEGMENT_SILENCE_MS,
+    onSegmentEnd: (sess, finalText) => {
+      const { action, commitText } = decideWakeSegment(finalText);
+      composer.text += commitText;
+      if (action !== "send" || !composer.text.trim()) return;
+      sends.push(composer.text);
+      composer.text = "";
+      sess.cancel();
+    },
   });
-  feed(speech, 1000);
-  feed(silence, 3000); // 停下来想词
-  assert.equal(finishCount(), 0, "想词停顿不应触发断句");
-  feed(speech, 1000);
-  feed(silence, WAKE_TURN_SILENCE_MS + 200); // 真说完了
-  assert.equal(calls.start, 1);
-  assert.equal(finishCount(), 1);
+  /** 服务端回这一段的最终结果 + done（= 一段定稿） */
+  const serverFinal = (text) => {
+    const ws = FakeWebSocket.instances.at(-1);
+    ws.serverSays({ type: "result", text, last: true });
+    ws.serverSays({ type: "done" });
+  };
+  return { ...turn, composer, sends, serverFinal };
+}
 
-  const ws = FakeWebSocket.instances[0];
-  ws.serverSays({ type: "result", text: "帮我查一下明天的天气", last: true });
-  ws.serverSays({ type: "done" });
-  assert.deepEqual(calls.end, ["帮我查一下明天的天气"]);
+test("长时间停顿只分段不发送，说结束词才发、只发一次、结束词不进消息", () => {
+  const { s, calls, feed, composer, sends, serverFinal } = makeWakeTurn();
+  feed(speech, 1000);
+  feed(silence, WAKE_TURN_SEGMENT_SILENCE_MS + 200);
+  assert.equal(finishCount(), 1, "静音应收束这一段识别");
+  serverFinal("帮我查一下明天北京的天气，");
+  feed(silence, 15000); // 停下来想很久
+  assert.deepEqual(sends, [], "停顿再久也不应发送");
+  assert.equal(composer.text, "帮我查一下明天北京的天气，");
+
+  feed(speech, 1000);
+  feed(silence, WAKE_TURN_SEGMENT_SILENCE_MS + 200);
+  serverFinal("顺便看看后天。好的，发送。");
+  assert.deepEqual(sends, ["帮我查一下明天北京的天气，顺便看看后天。"]);
+  assert.equal(calls.start, 2);
   assert.equal(s.state, "closed");
 
-  // 会话已收：之后再有人说话也不会开第二段 / 再定稿一次
+  // 会话已收：之后再有人说话也不会开新段 / 重复发送
   feed(speech, 1000);
-  feed(silence, WAKE_TURN_SILENCE_MS + 200);
-  assert.equal(FakeWebSocket.instances.length, 1);
-  assert.deepEqual(calls.end, ["帮我查一下明天的天气"]);
+  feed(silence, WAKE_TURN_SEGMENT_SILENCE_MS + 200);
+  assert.equal(FakeWebSocket.instances.length, 2);
+  assert.equal(sends.length, 1);
+});
+
+test("正文中间出现「发送」不触发，继续累积", () => {
+  const { s, feed, composer, sends, serverFinal } = makeWakeTurn();
+  feed(speech, 1000);
+  feed(silence, WAKE_TURN_SEGMENT_SILENCE_MS + 200);
+  serverFinal("把这个文件发送给他");
+  assert.deepEqual(sends, []);
+  assert.equal(composer.text, "把这个文件发送给他");
+  assert.equal(s.state, "recording");
+});
+
+test("只说结束词而输入框为空：不发空消息，会话继续听", () => {
+  const { s, feed, sends, serverFinal } = makeWakeTurn();
+  feed(speech, 1000);
+  feed(silence, WAKE_TURN_SEGMENT_SILENCE_MS + 200);
+  serverFinal("好的，发送。");
+  assert.deepEqual(sends, []);
+  assert.equal(s.state, "recording");
 });
 
 test("普通听写（不传 vadSilenceMs）仍按原 1.5s 断句", () => {

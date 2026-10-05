@@ -12,8 +12,9 @@ import { VoiceDictationSession, getPreferredMicDeviceId } from "../utils/voiceDi
 import {
   WAKE_TURN_MAX_MS,
   WAKE_TURN_NO_SPEECH_MS,
-  WAKE_TURN_SILENCE_MS,
+  WAKE_TURN_SEGMENT_SILENCE_MS,
 } from "../utils/wakeWord/turnConfig.js";
+import { decideWakeSegment } from "../utils/wakeWord/endCommand.js";
 
 /**
  * 本地（内置电脑麦克风）语音听写的**全局单例**状态，与 remoteMicStore（手机麦克风）同构。
@@ -53,7 +54,7 @@ const DEFAULT_STATE = {
 // 避免麦克风权限被永久拒绝等情形下无限重连。
 const RELOCK_MAX_ATTEMPTS = 3;
 const RELOCK_DELAY_MS = 500;
-// 待命唤醒后一轮的断句 / 久未开口 / 总时长参数见 utils/wakeWord/turnConfig.js（与普通听写分开）。
+// 待命唤醒后一轮的分段 / 久未开口 / 总时长 / 结束词参数见 utils/wakeWord/turnConfig.js（与普通听写分开）。
 
 const LocalDictationContext = createContext(DEFAULT_STATE);
 
@@ -330,13 +331,15 @@ export function LocalDictationProvider({ session, children }) {
   }, []);
 
   /**
-   * 待命唤醒后的一轮对话（wakeWordStore 命中唤醒词后调用）：开一路连续会话（VAD 自动断句），
-   * 灰字照常流进当前活跃 composer；第一段**非空**识别定稿即转正，并经活跃面板的发送入口
-   * （与手机端「发送」同一个 = 用户点发送）发出去，随即收会话。ASR 连接只在这里、唤醒之后才建。
+   * 待命唤醒后的一轮对话（wakeWordStore 命中唤醒词后调用）：开一路连续会话，静音只用来给识别分段，
+   * 每段定稿的文字转正、累积进当前活跃 composer，用户中途停多久都行。某段定稿文字的**结尾**是结束词
+   * （「发送」「完毕」，见 turnConfig / endCommand）时剥掉结束词，并经活跃面板的发送入口（与手机端
+   * 「发送」同一个 = 用户点发送）发出去，随即收会话；剥完输入框为空则不发、继续听。
+   * 回车手动发送、长按退出待命照常可用（分别走 interrupted / cancelled）。ASR 连接只在唤醒之后才建。
    *
    * 返回 { cancel } 句柄；没有活跃对话窗、或已有听写在跑时直接返回 null（不开麦，也不回调 onEnd）。
    * 一旦开了会话，onEnd(outcome) 恰好调用一次（开麦失败也算：先回调 error 再返回 null）：
-   * sent | timeout（久未开口 / 超过总时长上限）| stopped（用户点 mic 结束）|
+   * sent | timeout（久未开口 / 超过总时长上限，文字留在输入框不发）| stopped（用户点 mic 结束）|
    * error | interrupted（被发送键 / 锁定 / 新听写等其它路径拆掉）| cancelled（调 cancel）。
    */
   const startWakeTurn = useCallback(
@@ -349,6 +352,7 @@ export function LocalDictationProvider({ session, children }) {
       let noSpeechTimer = null;
       let maxTimer = null;
       let segmentOpen = false; // VAD 判定在说话、当前有一段在识别
+      let heardSpeech = false; // 已有一段识别出字：之后不再计「久未开口」，只受总时长上限约束
       const clearNoSpeech = () => {
         if (noSpeechTimer) clearTimeout(noSpeechTimer);
         noSpeechTimer = null;
@@ -361,6 +365,8 @@ export function LocalDictationProvider({ session, children }) {
         if (wakeTurnEndRef.current === end) wakeTurnEndRef.current = null;
         // 只在会话仍归本轮时动共享态；已被别的路径拆掉/替换的就别把人家的 dictationState 打回 idle
         if (sessionInstanceRef.current === session) {
+          // 超时 / 退出待命时还有在识别的一段：在途灰字转正留在输入框（不发送），别随会话一起丢
+          if (boundComposerRef.current) bindActiveComposer()?.dictationCommit(session?.lastText || "");
           sessionInstanceRef.current = null;
           boundComposerRef.current = null;
           setDictationSpeaking(false);
@@ -375,6 +381,7 @@ export function LocalDictationProvider({ session, children }) {
       };
       const armNoSpeech = () => {
         clearNoSpeech();
+        if (heardSpeech) return;
         noSpeechTimer = setTimeout(() => {
           // 正在识别一段就别打断，等它收束
           if (!segmentOpen) end("timeout");
@@ -387,8 +394,8 @@ export function LocalDictationProvider({ session, children }) {
         serverBaseUrl: String(s0.server_base_url || ""),
         deviceId: getPreferredMicDeviceId(),
         continuous: true,
-        // 说完即自动发送：断句要容得下「停下来想词」，不能用普通听写的 1.5s
-        vadSilenceMs: WAKE_TURN_SILENCE_MS,
+        // 静音只分段、不决定发送（发送靠结束词）；分段越短，结束词说完后发得越快
+        vadSilenceMs: WAKE_TURN_SEGMENT_SILENCE_MS,
         onResult: (text) => {
           bindActiveComposer()?.dictationUpdate(text);
         },
@@ -403,13 +410,20 @@ export function LocalDictationProvider({ session, children }) {
         },
         onSegmentEnd: (finalText) => {
           segmentOpen = false;
-          bindActiveComposer()?.dictationCommit(finalText || "");
+          // 只认定稿文字：中间结果可能是「把这个发送」而人还没说完「…给他」，按它触发会误发
+          const { action, commitText } = decideWakeSegment(finalText);
+          const composer = bindActiveComposer();
+          composer?.dictationCommit(commitText);
           boundComposerRef.current = null;
-          if (!String(finalText || "").trim()) {
+          if (action === "noise") {
             // 只录到提示音/杂音：本轮继续等人开口
             armNoSpeech();
             return;
           }
+          heardSpeech = true;
+          clearNoSpeech();
+          if (action !== "send") return; // 没说结束词：文字已累积进输入框，继续听
+          if (!composer || composer.isEmpty?.()) return; // 剥完结束词什么都没有：不发空消息，继续听
           end("sent");
           // 与手机端「发送」同路径：等 Slate 写入落定后的下一帧再触发面板发送
           requestAnimationFrame(() => getActiveSender()?.());
@@ -435,11 +449,7 @@ export function LocalDictationProvider({ session, children }) {
       if (sessionInstanceRef.current === session && session.state === "recording") {
         setDictation("recording");
         armNoSpeech();
-        maxTimer = setTimeout(() => {
-          // 在途灰字转正留在输入框（不自动发送），别随会话一起丢
-          if (boundComposerRef.current) bindActiveComposer()?.dictationCommit(session.lastText || "");
-          end("timeout");
-        }, WAKE_TURN_MAX_MS);
+        maxTimer = setTimeout(() => end("timeout"), WAKE_TURN_MAX_MS); // 文字留在输入框、不发
       }
       return { cancel: () => end("cancelled") };
     },

@@ -3,6 +3,7 @@ import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { useRemoteMic } from "../lib/remoteMicStore.jsx";
 import { useLocalDictation } from "../lib/localDictationStore.jsx";
 import { useWakeWordStandby } from "../lib/wakeWordStore.jsx";
+import { WAKE_TURN_END_WORDS } from "../utils/wakeWord/turnConfig.js";
 import ComposerAttachWithFlowdoc from "./ComposerAttachWithFlowdoc.jsx";
 import { useComposerStackedForSlate } from "../utils/useComposerStackedForSlate.js";
 import MiniSlateComposer from "./MiniSlateComposer.jsx";
@@ -679,7 +680,7 @@ function DesktopChatComposerPill({
               {standbyStatus === "loading"
                 ? "正在开启待命…"
                 : standbyStatus === "awake"
-                  ? "已唤醒，请说…"
+                  ? `已唤醒 · 说完请说“${WAKE_TURN_END_WORDS.join("”或“")}”发出`
                   : `待命中 · 说 “${wakePhrase}” 唤醒`}
             </span>
             <button
