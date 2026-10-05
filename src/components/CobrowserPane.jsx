@@ -11,7 +11,7 @@ import { useNativeViewportPresence } from "../lib/nativeViewportVisibility.js";
 import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget } from "../lib/cobrowserRouting.js";
 import { flatTabBadgeNumber } from "../utils/workspaceFlatTabs.js";
 
-const HOME_URL = "https://www.bing.com";
+const HOME_URL = "flops://newtab";
 
 /** 关闭墓碑的有效期（见 closedTombstonesRef）。取 120s：实体最迟由执行端 60s 一轮的对账收掉
  *  （browserView.js reconcileEntities），留一倍余量。这不是"关闭多久后生效"，只是一个防呆上限——

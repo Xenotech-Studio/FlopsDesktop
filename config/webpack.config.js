@@ -66,6 +66,11 @@ module.exports = {
         ],
     },
     plugins: [
+        new HtmlWebpackPlugin({
+            template: path.resolve(__dirname, '../bridge/cobrowser-home.html'),
+            filename: 'cobrowser-home.html',
+            inject: false,
+        }),
         // beforeResolve 匹配的是 request（如 ./paperPdfViewerLib.js），不是绝对路径；限定 context 避免误伤
         new webpack.NormalModuleReplacementPlugin(/^\.\/paperPdfViewerLib\.js$/, (resolveData) => {
             const ctx = String(resolveData.context || '').replace(/\\/g, '/');

@@ -695,3 +695,15 @@ CPU。取走时只要最新那张，被跳过的旧帧一并 ack（它们已过�
 - 看门狗：`FRAME_STREAM_IDLE_MS`（6s）内没人来取帧就自动停流、把 view 接回主窗口——面板关了、
   切走了、网断了都兜得住，不会留一个常驻合成的窗口白烧 GPU。
 - 切标签 / 跟随 agent 换窗口：`frame.next` 每次都对齐该对话**当前活动窗口**，旧窗口上的流就地停掉。
+
+## 二十、默认页
+
+新标签使用稳定的逻辑地址 `flops://newtab`（UI「＋」与主进程无 URL 兜底一致）。执行端只在
+`normalizeUrl` 导航边界把它解析成本机 `cobrowser-home.html`；状态广播与 meta 上报还原逻辑地址，
+因此影子恢复和跨设备展示不依赖另一台机器的安装路径。明确传入的链接、`about:blank`、
+`showDocument` 跳转保持原含义；地址栏普通文本与默认页搜索都使用 Bing。
+
+页面是网页 WebContentsView 中的独立 HTML，无外部资源、无外壳 bundle。开发环境直接读
+`bridge/cobrowser-home.html`（外壳仍可跑 localhost:4000），webpack 同时生成
+`dist/cobrowser-home.html` 供打包环境加载。两种环境都离线可显示；回车后才联网搜索。
+`prefers-color-scheme` 跟随 Electron 的 `nativeTheme.themeSource`，适配外壳亮暗主题。

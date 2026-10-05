@@ -23,6 +23,7 @@ const http = require("http");
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
+const { pathToFileURL } = require("url");
 const {
   app,
   BrowserWindow,
@@ -116,7 +117,16 @@ function setCobrowserZoomAll(value) {
 }
 
 const BROWSER_PARTITION = "persist:flopsbrowser";
-const HOME_URL = "about:blank";
+// Stable across executors and installations; only resolve at the navigation boundary.
+const HOME_URL = "flops://newtab";
+
+function homePageUrl() {
+  return pathToFileURL(path.join(chromeAppRoot(), app.isPackaged ? "dist" : "bridge", "cobrowser-home.html")).href;
+}
+
+function publicPageUrl(url) {
+  return url === homePageUrl() ? HOME_URL : url;
+}
 
 // 浏览器状态（cookie / localStorage / IndexedDB）**按执行端共享**：一台机器一个罐子，
 // 这台机器上所有对话的浏览器窗口共用 persist:flopsbrowser。
@@ -3206,7 +3216,7 @@ function windowSummary(win, conv) {
   try {
     const wc = win.view.webContents;
     title = wc.getTitle() || "";
-    url = wc.getURL() || "";
+    url = publicPageUrl(wc.getURL() || "");
     loading = wc.isLoading();
     // navigationHistory 是新 API，旧 Electron 上取 wc 自身的同名方法（与 get_state 同款兜底）。
     canGoBack = wc.navigationHistory ? wc.navigationHistory.canGoBack() : wc.canGoBack();
@@ -3740,7 +3750,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
 
   const onNav = () => {
     try {
-      win.url = wc.getURL() || "";
+      win.url = publicPageUrl(wc.getURL() || "");
       win.title = wc.getTitle() || "";
     } catch (_e) {}
     // 每次导航都重设 zoom：Electron 的 zoom 按 origin 存，跨 origin 会回默认（100%），
@@ -4362,7 +4372,7 @@ function stopMaintenanceTimer() {
 
 function normalizeUrl(input) {
   const s = String(input || "").trim();
-  if (!s) return HOME_URL;
+  if (!s || s === HOME_URL || s === `${HOME_URL}/`) return homePageUrl();
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(s) || s.startsWith("about:")) return s;
   if (/^[^\s/]+\.[^\s/]+/.test(s)) return `https://${s}`;
   return `https://www.bing.com/search?q=${encodeURIComponent(s)}`;
