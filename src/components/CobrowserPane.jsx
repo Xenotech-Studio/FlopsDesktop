@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, Monitor, MonitorOff, AtSign, MoreVertical, Minus, LocateFixed, LocateOff, Network } from "lucide-react";
+import CobrowserRelayStats, { createRelayStats, recordRelayFrame } from "./CobrowserRelayStats.jsx";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import { cocoderListDevices, cocoderStatFile, isPathWithinRoot, pathDirname } from "../cocoder-ui-core/lib/cocoderFs.js";
 import { truncateMentionTitle } from "../utils/chatRefs.js";
@@ -354,6 +355,7 @@ export default function CobrowserPane({
   const anchorRef = useRef(null);
   const canvasRef = useRef(null);
   const relayBusyRef = useRef(false);
+  const relayStatsRef = useRef(createRelayStats());
   const lastFrameRef = useRef({ cssW: 0, cssH: 0, imgW: 0, imgH: 0 });
 
   // 跨机中继 RPC：POST /api/cobrowser/exec，经 server 转发到**指定** executor 的浏览器（非 LLM 路径）。
@@ -1944,10 +1946,27 @@ export default function CobrowserPane({
    *
    *  老执行端不认 frame.* （中继白名单里没有）→ 自动回落到 frame.grab 轮询，跨版本不白屏。 */
   useEffect(() => {
+    const stats = createRelayStats();
+    relayStatsRef.current = stats;
     // 目标执行端离线时不空转轮询（server 会直接 400，徒增噪声）。
     if (!isCross || !paneActive || !crossDeviceId || crossOffline) return undefined;
     let stopped = false;
     let timer = null;
+    let rttTimer = null;
+    // A small, non-overlapping request measures the full relay round trip even on static pages
+    // and legacy executors. Never confuse capture/long-poll waiting with network latency.
+    const probeRtt = async () => {
+      const started = performance.now();
+      try {
+        const result = cmdPayload(await relay("get_state"));
+        if (!stopped && result) {
+          stats.rttMs = performance.now() - started;
+          stats.rttAt = performance.now();
+        }
+      } catch (_e) {}
+      if (!stopped) rttTimer = setTimeout(probeRtt, 3000);
+    };
+    void probeRtt();
     /** 推流不可用（老执行端 / screencast 起不来）→ 回落轮询。 */
     let legacy = false;
     /** 已绘制的最大 seq：两条 next 并发时乱序到达，旧帧直接丢。 */
@@ -1985,6 +2004,7 @@ export default function CobrowserPane({
             if (canvas.width !== img.width) canvas.width = img.width;
             if (canvas.height !== img.height) canvas.height = img.height;
             ctx.drawImage(img, 0, 0);
+            stats.frames += 1;
             lastFrameRef.current = { cssW: r.cssW || img.width, cssH: r.cssH || img.height, imgW: img.width, imgH: img.height };
           } catch (_e) {}
         };
@@ -2005,23 +2025,28 @@ export default function CobrowserPane({
       if (!relayBusyRef.current) {
         relayBusyRef.current = true;
         try {
+          const started = performance.now();
           const raw = await relay("frame.grab", { quality: 50 });
+          if (stopped) return;
           const r = cmdPayload(raw);
           // 失败原因要留住。轮询是 5fps，但相同字符串的 setState 会被 React 自行短路，不会重渲。
           if (!r) setRelayError(raw && raw.error ? String(raw.error) : "");
-          else applyResult(r, 0);
+          else {
+            recordRelayFrame(stats, r, performance.now() - started);
+            applyResult(r, 0);
+          }
         } catch (_e) {} finally {
           relayBusyRef.current = false;
         }
       }
-      timer = setTimeout(tickLegacy, 180);
+      if (!stopped) timer = setTimeout(tickLegacy, 180);
     };
 
     // ── 推流路径：两条 frame.next 并发长轮询，取到就画、取到就续 ──
     const pump = async () => {
       while (!stopped && !legacy) {
         let raw;
-        const tFetch = Date.now();
+        const tFetch = performance.now();
         try {
           raw = await relay("frame.next", { timeout_ms: 400, ...(pendingTransport >= 0 ? { transport_ms: Math.round(pendingTransport) } : {}) });
         } catch (_e) {
@@ -2029,7 +2054,7 @@ export default function CobrowserPane({
           continue;
         }
         if (stopped) return;
-        const elapsed = Date.now() - tFetch;
+        const elapsed = performance.now() - tFetch;
         const r = cmdPayload(raw);
         // 只有真带了帧的那一拍才有传输代价可言；空手而归的不报（它的耗时几乎全是长轮询等待）。
         pendingTransport = r && r.base64 ? Math.max(0, elapsed - (Number(r.waitMs) || 0)) : -1;
@@ -2039,6 +2064,7 @@ export default function CobrowserPane({
           await new Promise((res) => setTimeout(res, 300));
           continue;
         }
+        recordRelayFrame(stats, r, elapsed);
         // unchanged：这 400ms 里页面压根没动（静止页不产生合成帧）。不是错误，接着等下一帧。
         applyResult(r, Number(r.seq) || 0);
       }
@@ -2056,6 +2082,7 @@ export default function CobrowserPane({
         return;
       }
       setRelayLegacy(false);
+      recordRelayFrame(stats, r, null);
       applyResult(r, 0);
       pump();
       pump();
@@ -2064,6 +2091,7 @@ export default function CobrowserPane({
     return () => {
       stopped = true;
       if (timer) clearTimeout(timer);
+      if (rttTimer) clearTimeout(rttTimer);
       // 退订：面板关掉/切走/换设备后执行端不该再为我们保持合成与编码。不等结果（fire-and-forget）。
       // 即便这条没送到，执行端的 idle 看门狗也会在 6s 后自行停流。
       if (!legacy) void relay("frame.stop", {});
@@ -2972,28 +3000,16 @@ export default function CobrowserPane({
         ) : null}
         {isCross ? (
           <>
-            <div
-              className={`cobrowser-remote-badge${crossOffline ? " is-offline" : ""}`}
-              title={
-                crossOffline
-                  ? `浏览器所在执行端 ${crossDeviceName} 当前离线，画面无法中继`
-                  : relayLegacy
-                    ? `${crossDeviceName} 上的执行端版本较旧，不支持推流取帧，已回落到逐帧截图（约 0.5fps）。把那台机器的 Flops 执行端升级到最新版即可恢复流畅。`
-                    : `浏览器运行在执行端 ${crossDeviceName}（画面经中继）`
-              }
-            >
-              {/* 图标必须跟着状态走。此前恒为 MonitorOff（带斜杠的"显示器关闭"），于是连上之后
-                  角标还在说"没连上"，与画面本身自相矛盾。现在只有真的离线才用 MonitorOff。 */}
-              {crossOffline ? (
-                <MonitorOff size={12} strokeWidth={2} aria-hidden />
-              ) : (
-                <Monitor size={12} strokeWidth={2} aria-hidden />
-              )}
-              <span>
-                远端 · {crossDeviceName}
-                {crossOffline ? "（离线）" : relayLegacy ? "（对端版本旧 · 低帧率）" : relayConnected ? "" : "（连接中）"}
-              </span>
-            </div>
+            <CobrowserRelayStats
+              key={`${conversationId}:${crossDeviceId}:${paneActive}:${crossOffline}`}
+              statsRef={relayStatsRef}
+              deviceName={crossDeviceName}
+              offline={crossOffline}
+              active={paneActive}
+              connected={relayConnected}
+              legacy={relayLegacy}
+              error={relayError}
+            />
             <canvas
               ref={canvasRef}
               className="cobrowser-remote-canvas"

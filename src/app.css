@@ -7687,17 +7687,34 @@ html[data-theme="dark"] .cobrowser-addressbar .cobrowser-control-btn:hover {
   top: 8px;
   left: 8px;
   z-index: 6;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 9px;
+  max-width: calc(100% - 16px);
+  box-sizing: border-box;
   border-radius: 12px;
   font-size: 11px;
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
   color: #fff;
-  background: rgba(17, 24, 39, 0.82);
-  pointer-events: none;
+  background: rgba(17, 24, 39, 0.88);
 }
+.cobrowser-remote-badge summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 3px 9px;
+  cursor: pointer;
+  list-style: none;
+}
+.cobrowser-remote-badge summary::-webkit-details-marker { display: none; }
+.cobrowser-remote-badge summary::after { content: "⌄"; }
+.cobrowser-remote-badge[open] summary::after { content: "⌃"; }
+.cobrowser-remote-badge summary:focus-visible { outline: 2px solid #93c5fd; border-radius: 12px; }
+.cobrowser-remote-name { max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cobrowser-relay-details { padding: 4px 12px 10px; width: 330px; max-width: 100%; box-sizing: border-box; max-height: 50vh; overflow: auto; }
+.cobrowser-relay-details dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; margin: 4px 0 10px; }
+.cobrowser-relay-details dt { color: #cbd5e1; }
+.cobrowser-relay-details dd { margin: 0; overflow-wrap: anywhere; }
+.cobrowser-relay-details p { margin: 6px 0 0; font-size: 10px; line-height: 1.5; color: #cbd5e1; }
 
 /* 目标执行端离线：中继无对端，徽标转警示色（画面停在最后一帧或空白） */
 .cobrowser-remote-badge.is-offline {
