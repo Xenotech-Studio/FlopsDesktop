@@ -11,6 +11,7 @@ import { useBrowserOcclusionClaim, useIsBrowserOccluded } from "../lib/browserOc
 import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
 import { useNativeViewportPresence } from "../lib/nativeViewportVisibility.js";
 import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget, isDefaultPageTab } from "../lib/cobrowserRouting.js";
+import { localNewtabSnapshot } from "../lib/cobrowserLocalNewtabs.js";
 import { flatTabBadgeNumber } from "../utils/workspaceFlatTabs.js";
 
 let relayTimingSequence = 0;
@@ -457,11 +458,12 @@ export default function CobrowserPane({
     let cancelled = false;
     let sawBroadcast = false;
     const accept = (data) => {
-      if (!cancelled && data?.executorId === localDeviceId) setLocalNewtabState(data);
+      const snapshot = localNewtabSnapshot(data, localDeviceId);
+      if (!cancelled && snapshot) setLocalNewtabState(snapshot);
+      return !!snapshot;
     };
     const off = browser.onState((data) => {
-      if (data?.executorId !== localDeviceId) return;
-      sawBroadcast = true; accept(data);
+      if (accept(data)) sawBroadcast = true;
     });
     void browser.command("get_state", {}, conversationId).then((raw) => {
       if (!sawBroadcast) accept(cmdPayload(raw));
@@ -1108,7 +1110,7 @@ export default function CobrowserPane({
     for (const w of recs) {
       const gid = String(w?.window_id || "");
       if (!gid) continue;
-      if (isDefaultPageTab(w) && (!localNewtabsReady || consumedNewtabIds.has(gid))) continue;
+      if (isDefaultPageTab(w) && consumedNewtabIds.has(gid)) continue;
       seen.add(gid);
       // 服务端记录里又有它了 → 关闭墓碑作废（被恢复 / 重新共享进本对话，是个真实存在的标签）。
       // 第一趟是唯一看得到"meta 全集"的地方，作废点必须在这里。
@@ -1154,7 +1156,7 @@ export default function CobrowserPane({
     for (const t of tabs) {
       if (isDefaultPageTab(t) && t.special !== "newtab") continue;
       const gid = (t.globalId || `${targetDeviceId}:${t.id}`);
-      if (isDefaultPageTab(t) && (!localNewtabsReady || consumedNewtabIds.has(gid))) continue;
+      if (isDefaultPageTab(t) && consumedNewtabIds.has(gid)) continue;
       if (seen.has(gid)) {
         firstSeen.delete(gid); // 已同步上去，不必再跟踪
         continue;
@@ -1239,7 +1241,7 @@ export default function CobrowserPane({
           (w) =>
             w &&
             w.window_id &&
-            (!isDefaultPageTab(w) || (localNewtabsReady && !consumedNewtabIds.has(w.window_id))) &&
+            (!isDefaultPageTab(w) || !consumedNewtabIds.has(w.window_id)) &&
             (w.special === "newtab" ? !!localDeviceId && targetDeviceId === localDeviceId :
               String(w.executor_id || "") === String(targetDeviceId || "")) &&
             !liveGlobalIds.has(w.window_id),

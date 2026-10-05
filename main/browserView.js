@@ -7649,6 +7649,11 @@ async function runCommand(command, a, gkey, ctx) {
       if (a.executorId != null && String(a.executorId).trim()) {
         selfExecutorId = String(a.executorId).trim();
         for (const [, w] of windows) if (!w.executorId && w.special !== "newtab") w.executorId = selfExecutorId;
+        // A restore may arrive before identity/its persisted ledger. Retire those actual views too,
+        // rather than merely omitting them from the next tabs payload.
+        for (const [wid] of [...windows]) {
+          if (consumedNewtabs(selfExecutorId).has(globalWindowId(wid))) destroyWindow(wid, { forget: false });
+        }
       }
       // 服务端同步凭据随身份一起注入（主进程自身没有用户 token）。渲染层在登录/换 token 时重注入。
       if (a.serverBaseUrl != null) serverSync.baseUrl = String(a.serverBaseUrl || "").trim();

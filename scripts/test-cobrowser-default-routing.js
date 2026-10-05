@@ -23,3 +23,17 @@ const path = require("node:path");
   }
   console.log("PASS: legacy/new default identity, no remote ownership evidence, local rendering on either device");
 })().catch((error) => { console.error(error); process.exitCode = 1; });
+
+(async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/lib/cobrowserLocalNewtabs.js'), 'utf8');
+  const { localNewtabSnapshot } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
+  const legacy = { ok: true, tabs: [{ id: 'newtab-0123456789abcdef', special: 'newtab' }], activeId: 'newtab-0123456789abcdef' };
+  const compatible = localNewtabSnapshot(legacy, 'mac');
+  assert.equal(compatible.executorId, 'mac', 'old native IPC must release the readiness gate');
+  assert.deepEqual(compatible.consumedNewtabIds, [], 'missing capability must not hide existing home tabs');
+  assert.equal(localNewtabSnapshot({ executorId: null, consumedNewtabIds: [] }, 'mac'), null, 'new process waits for identity');
+  assert.equal(localNewtabSnapshot({ executorId: 'pc', consumedNewtabIds: ['home'] }, 'mac'), null);
+  assert.deepEqual(localNewtabSnapshot({ executorId: 'mac', consumedNewtabIds: ['home'] }, 'mac').consumedNewtabIds, ['home']);
+  assert.equal(localNewtabSnapshot({ ok: false }, 'mac'), null, 'failed IPC must not be treated as empty success');
+  console.log('PASS: old/new native state compatibility, identity readiness and foreign-state isolation');
+})().catch((error) => { console.error(error); process.exitCode = 1; });
