@@ -9,6 +9,11 @@ import React, {
 } from "react";
 import { useRemoteMicRegistry } from "./remoteMicStore.jsx";
 import { VoiceDictationSession, getPreferredMicDeviceId } from "../utils/voiceDictation.js";
+import {
+  WAKE_TURN_MAX_MS,
+  WAKE_TURN_NO_SPEECH_MS,
+  WAKE_TURN_SILENCE_MS,
+} from "../utils/wakeWord/turnConfig.js";
 
 /**
  * 本地（内置电脑麦克风）语音听写的**全局单例**状态，与 remoteMicStore（手机麦克风）同构。
@@ -48,11 +53,7 @@ const DEFAULT_STATE = {
 // 避免麦克风权限被永久拒绝等情形下无限重连。
 const RELOCK_MAX_ATTEMPTS = 3;
 const RELOCK_DELAY_MS = 500;
-// 待命唤醒后的一轮：这么久没开口（VAD 没检测到说话）就放弃本轮、回待命。
-const WAKE_TURN_NO_SPEECH_MS = 8000;
-// 一轮总时长上限：连续会话把每段识别失败（断网 / 服务不可用）静默吞掉并在下次说话时重开段，
-// 周围一直有人说话时「久未开口」计时会被反复清零——没有这道上限，这一轮会一直挂在「已唤醒」。
-const WAKE_TURN_MAX_MS = 30000;
+// 待命唤醒后一轮的断句 / 久未开口 / 总时长参数见 utils/wakeWord/turnConfig.js（与普通听写分开）。
 
 const LocalDictationContext = createContext(DEFAULT_STATE);
 
@@ -386,6 +387,8 @@ export function LocalDictationProvider({ session, children }) {
         serverBaseUrl: String(s0.server_base_url || ""),
         deviceId: getPreferredMicDeviceId(),
         continuous: true,
+        // 说完即自动发送：断句要容得下「停下来想词」，不能用普通听写的 1.5s
+        vadSilenceMs: WAKE_TURN_SILENCE_MS,
         onResult: (text) => {
           bindActiveComposer()?.dictationUpdate(text);
         },
