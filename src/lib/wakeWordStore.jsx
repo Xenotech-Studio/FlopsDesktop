@@ -25,6 +25,7 @@ const noop = () => {};
 const DEFAULT_STATE = {
   standbyStatus: "off",
   standbyError: "",
+  standbyNotice: "",
   wakePhrase: "",
   enableStandby: async () => {},
   disableStandby: noop,
@@ -88,6 +89,15 @@ export function WakeWordStandbyProvider({ children }) {
     errorTimerRef.current = setTimeout(() => setStandbyError(""), 4000);
   }, []);
 
+  // 退出待命的短暂提示（chip 消失前留一句「已退出待命」，开/关都有明确反馈）
+  const [standbyNotice, setStandbyNotice] = useState("");
+  const noticeTimerRef = useRef(null);
+  const flashNotice = useCallback((message) => {
+    setStandbyNotice(message);
+    if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = setTimeout(() => setStandbyNotice(""), 1800);
+  }, []);
+
   const engineRef = useRef(null);
   const listenerRef = useRef(null);
   const turnRef = useRef(null); // startWakeTurn 返回的 { cancel }
@@ -106,10 +116,12 @@ export function WakeWordStandbyProvider({ children }) {
   }, []);
 
   const disableStandby = useCallback(() => {
+    if (statusRef.current === "off") return;
     generationRef.current += 1;
     releaseAll();
     setStatus("off");
-  }, [releaseAll, setStatus]);
+    flashNotice("已退出待命，麦克风已释放");
+  }, [releaseAll, setStatus, flashNotice]);
 
   const handleWake = useCallback(async () => {
     const listener = listenerRef.current;
@@ -145,6 +157,7 @@ export function WakeWordStandbyProvider({ children }) {
   const enableStandby = useCallback(async () => {
     if (statusRef.current !== "off") return;
     const gen = ++generationRef.current;
+    setStandbyNotice("");
     setStatus("loading");
     let engine = null;
     try {
@@ -181,13 +194,14 @@ export function WakeWordStandbyProvider({ children }) {
       generationRef.current += 1;
       releaseAll();
       if (errorTimerRef.current) clearTimeout(errorTimerRef.current);
+      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
     },
     [releaseAll],
   );
 
   const value = useMemo(
-    () => ({ standbyStatus, standbyError, wakePhrase, enableStandby, disableStandby }),
-    [standbyStatus, standbyError, wakePhrase, enableStandby, disableStandby],
+    () => ({ standbyStatus, standbyError, standbyNotice, wakePhrase, enableStandby, disableStandby }),
+    [standbyStatus, standbyError, standbyNotice, wakePhrase, enableStandby, disableStandby],
   );
 
   return <WakeWordContext.Provider value={value}>{children}</WakeWordContext.Provider>;

@@ -50,6 +50,9 @@ const RELOCK_MAX_ATTEMPTS = 3;
 const RELOCK_DELAY_MS = 500;
 // 待命唤醒后的一轮：这么久没开口（VAD 没检测到说话）就放弃本轮、回待命。
 const WAKE_TURN_NO_SPEECH_MS = 8000;
+// 一轮总时长上限：连续会话把每段识别失败（断网 / 服务不可用）静默吞掉并在下次说话时重开段，
+// 周围一直有人说话时「久未开口」计时会被反复清零——没有这道上限，这一轮会一直挂在「已唤醒」。
+const WAKE_TURN_MAX_MS = 30000;
 
 const LocalDictationContext = createContext(DEFAULT_STATE);
 
@@ -332,7 +335,7 @@ export function LocalDictationProvider({ session, children }) {
    *
    * 返回 { cancel } 句柄；没有活跃对话窗、或已有听写在跑时直接返回 null（不开麦，也不回调 onEnd）。
    * 一旦开了会话，onEnd(outcome) 恰好调用一次（开麦失败也算：先回调 error 再返回 null）：
-   * sent | timeout（久未开口）| stopped（用户点 mic 结束）|
+   * sent | timeout（久未开口 / 超过总时长上限）| stopped（用户点 mic 结束）|
    * error | interrupted（被发送键 / 锁定 / 新听写等其它路径拆掉）| cancelled（调 cancel）。
    */
   const startWakeTurn = useCallback(
@@ -343,6 +346,7 @@ export function LocalDictationProvider({ session, children }) {
       let session = null;
       let ended = false;
       let noSpeechTimer = null;
+      let maxTimer = null;
       let segmentOpen = false; // VAD 判定在说话、当前有一段在识别
       const clearNoSpeech = () => {
         if (noSpeechTimer) clearTimeout(noSpeechTimer);
@@ -352,6 +356,7 @@ export function LocalDictationProvider({ session, children }) {
         if (ended) return;
         ended = true;
         clearNoSpeech();
+        if (maxTimer) clearTimeout(maxTimer);
         if (wakeTurnEndRef.current === end) wakeTurnEndRef.current = null;
         // 只在会话仍归本轮时动共享态；已被别的路径拆掉/替换的就别把人家的 dictationState 打回 idle
         if (sessionInstanceRef.current === session) {
@@ -427,6 +432,11 @@ export function LocalDictationProvider({ session, children }) {
       if (sessionInstanceRef.current === session && session.state === "recording") {
         setDictation("recording");
         armNoSpeech();
+        maxTimer = setTimeout(() => {
+          // 在途灰字转正留在输入框（不自动发送），别随会话一起丢
+          if (boundComposerRef.current) bindActiveComposer()?.dictationCommit(session.lastText || "");
+          end("timeout");
+        }, WAKE_TURN_MAX_MS);
       }
       return { cancel: () => end("cancelled") };
     },

@@ -5755,6 +5755,17 @@ html[data-theme="dark"] .composer-mic-menu__unlock {
   background: #16a34a;
 }
 
+/* 待命中的 mic 图标：绿色常亮（一眼可见麦克风在待命监听；唤醒后那一轮走听写的红色态） */
+.composer-mic-button.is-standby {
+  color: #16a34a;
+  background: color-mix(in srgb, #16a34a 14%, transparent);
+}
+
+html[data-theme="dark"] .composer-mic-button.is-standby {
+  color: #4ade80;
+  background: color-mix(in srgb, #16a34a 20%, transparent);
+}
+
 .composer-wake-chip.is-awake .composer-wake-chip__dot {
   background: #dc2626;
   animation: mic-recording-pulse 0.8s ease-in-out infinite;

@@ -15,6 +15,12 @@ import {
 
 const MIC_LONG_PRESS_MS = 200;
 const MIC_SLIDE_DEADZONE = 6;
+// 【临时下线】连续免手（锁定）的入口手势「长按麦克风 → 向左滑动」。关掉后长按改为开关待命模式
+// （语音唤醒，见 wakeWordStore），设备菜单改由右键打开。滑动锁定的代码、localDictationStore 的
+// lock/unlock 全部保留；要恢复，把这里改回 true 即可（长按会回到「弹设备菜单 + 展开滑动轨道」）。
+const CONTINUOUS_LOCK_GESTURE_ENABLED = false;
+// 长按开关待命的判定时长：比滑动锁定的 200ms 长，稍慢一点的单击不会误开/误关待命。
+const MIC_STANDBY_LONG_PRESS_MS = 500;
 
 /**
  * 桌面端 composer：与 FlopsWeb 对齐的 Slate 内联 ref/skill pill + 加号菜单 + 发送。
@@ -229,8 +235,15 @@ function DesktopChatComposerPill({
 
   // 待命 / 语音唤醒（全局单例，见 wakeWordStore）：开关放在 mic 菜单里，状态由下方 chip 表达；
   // 唤醒后那一轮走的就是本地听写，mic 图标照常变红。
-  const { standbyStatus, standbyError, wakePhrase, enableStandby, disableStandby } = useWakeWordStandby();
+  const { standbyStatus, standbyError, standbyNotice, wakePhrase, enableStandby, disableStandby } =
+    useWakeWordStandby();
   const standbyOn = standbyStatus !== "off";
+  // 长按回调在计时器里触发，经 ref 读最新开关态
+  const toggleStandbyRef = useRef(null);
+  toggleStandbyRef.current = () => {
+    if (standbyOn) disableStandby();
+    else void enableStandby();
+  };
 
   const handleComposerSend = useCallback(() => {
     if (composerRef.current?.hasPendingRefs?.()) return;
@@ -359,6 +372,7 @@ function DesktopChatComposerPill({
   }, []);
 
   // -------------------- 长按滑动锁定（麦克风向左展开成轨道） --------------------
+  // 【入口临时下线】见文件顶部 CONTINUOUS_LOCK_GESTURE_ENABLED；下面代码原样保留以便恢复。
   // 长按麦克风 → 轨道自按钮向左展开成 pointer-events:none 的纯展示 overlay；按钮在 pointerdown 时已
   // 抓取指针捕获，故其后所有 pointermove/up 都落回按钮上（且 pointerleave 被抑制）——同一次按压无缝
   // 转成拖动。pointermove 把「向左位移」换算成 thumbX 传给 SlideToLock；越过 LOCK_RATIO 即锁定，
@@ -424,15 +438,23 @@ function DesktopChatComposerPill({
     });
   }, [computeSlideMax, setSlideActiveBoth]);
 
-  // 长按 → 同时弹出输入源菜单 + 滑动锁定轨道
+  // 长按：锁定中 / 手机麦在用 → 弹菜单（解锁与断开入口在里面）；否则
+  //  - CONTINUOUS_LOCK_GESTURE_ENABLED：同时弹出输入源菜单 + 滑动锁定轨道（原手势，暂下线）
+  //  - 现行：开关待命模式（语音唤醒），状态由输入框上方 chip 与 mic 图标的绿色待命态表达
   const handleMicLongPress = useCallback(() => {
     if (dictationLockedRef.current || remoteMicActiveRef.current) {
       micLongPressFiredRef.current = true;
       void openMicMenu();
       return;
     }
-    void openMicMenu();
-    beginSlide();
+    if (CONTINUOUS_LOCK_GESTURE_ENABLED) {
+      void openMicMenu();
+      beginSlide();
+      return;
+    }
+    micLongPressFiredRef.current = true; // 抑制松手后的 click，避免顺带启停听写
+    setMicMenuOpen(false);
+    toggleStandbyRef.current?.();
   }, [beginSlide, openMicMenu]);
 
   // 拖动中的指针移动：换算 thumbX（向左为正）。始终记录最新指针 X 供 beginSlide 取起点。
@@ -510,7 +532,7 @@ function DesktopChatComposerPill({
         if (!micPressedRef.current) return;
         micLongPressFiredRef.current = true;
         handleMicLongPress();
-      }, MIC_LONG_PRESS_MS);
+      }, CONTINUOUS_LOCK_GESTURE_ENABLED ? MIC_LONG_PRESS_MS : MIC_STANDBY_LONG_PRESS_MS);
     },
     [disabled, clearMicLongPressTimer, handleMicLongPress],
   );
@@ -672,6 +694,12 @@ function DesktopChatComposerPill({
             </button>
           </div>
         ) : null}
+        {!standbyOn && standbyNotice && !remoteMic && !dictationError && !remoteMicError && !standbyError ? (
+          <div className="composer-remote-mic-chip composer-wake-chip is-off" role="status">
+            <span className="composer-wake-chip__dot" aria-hidden="true" />
+            <span className="composer-remote-mic-chip__text">{standbyNotice}</span>
+          </div>
+        ) : null}
         <div className="composer-mic-wrap" ref={micWrapRef}>
           <button
             type="button"
@@ -693,6 +721,8 @@ function DesktopChatComposerPill({
                   ? " is-dictation"
                   : ""
             }${dictationState === "finalizing" ? " is-finalizing" : ""}${
+              standbyOn && !dictationActive && !dictationLocked && !remoteMic ? " is-standby" : ""
+            }${
               remoteMic
                 ? remoteMic.phase === "recording"
                   ? " is-remote-recording"
@@ -712,7 +742,11 @@ function DesktopChatComposerPill({
                     ? dictationState === "finalizing"
                       ? "正在定稿…"
                       : "结束语音输入"
-                    : "语音输入（长按锁定 / 选择麦克风）"
+                    : (CONTINUOUS_LOCK_GESTURE_ENABLED
+                      ? "语音输入（长按锁定 / 选择麦克风）"
+                      : standbyOn
+                        ? "待命中（长按退出待命 / 右键选择麦克风）"
+                        : "语音输入（长按开启待命唤醒 / 右键选择麦克风）")
             }
             title={
               remoteMic
@@ -723,7 +757,11 @@ function DesktopChatComposerPill({
                   ? "连续语音输入已锁定 · 点击解锁"
                   : dictationActive
                     ? "结束语音输入"
-                    : "语音输入（长按锁定 / 选择麦克风）"
+                    : (CONTINUOUS_LOCK_GESTURE_ENABLED
+                      ? "语音输入（长按锁定 / 选择麦克风）"
+                      : standbyOn
+                        ? "待命中（长按退出待命 / 右键选择麦克风）"
+                        : "语音输入（长按开启待命唤醒 / 右键选择麦克风）")
             }
           >
             {dictationLocked ? (
@@ -770,8 +808,8 @@ function DesktopChatComposerPill({
           ) : null}
           {micMenuOpen ? (
             <div className="composer-mic-menu" role="menu" aria-label="选择麦克风设备">
-              {/* 连续免手（锁定后麦克风常驻、发送不停、静音自动分段）经「长按麦克风 → 向左滑动」进入。
-                  这里的菜单只留设备选择；已锁定时顶部给一个解锁入口。 */}
+              {/* 菜单经右键麦克风打开（CONTINUOUS_LOCK_GESTURE_ENABLED 时长按也会弹出）：待命开关 +
+                  设备选择。连续免手（锁定）入口暂下线，万一已处于锁定态，顶部仍给一个解锁入口。 */}
               {dictationLocked ? (
                 <>
                   <button
