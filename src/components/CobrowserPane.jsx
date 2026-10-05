@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, Monitor, MonitorOff, AtSign, MoreVertical, Minus, LocateFixed, LocateOff, Network } from "lucide-react";
-import CobrowserRelayStats, { createRelayStats, recordRelayFrame } from "./CobrowserRelayStats.jsx";
+import CobrowserRelayStats, { createRelayStats, recordRelayFrame, measureRelayRequest } from "./CobrowserRelayStats.jsx";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import { cocoderListDevices, cocoderStatFile, isPathWithinRoot, pathDirname } from "../cocoder-ui-core/lib/cocoderFs.js";
 import { truncateMentionTitle } from "../utils/chatRefs.js";
@@ -11,6 +11,8 @@ import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
 import { useNativeViewportPresence } from "../lib/nativeViewportVisibility.js";
 import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget } from "../lib/cobrowserRouting.js";
 import { flatTabBadgeNumber } from "../utils/workspaceFlatTabs.js";
+
+let relayTimingSequence = 0;
 
 const HOME_URL = "flops://newtab";
 
@@ -360,18 +362,27 @@ export default function CobrowserPane({
 
   // 跨机中继 RPC：POST /api/cobrowser/exec，经 server 转发到**指定** executor 的浏览器（非 LLM 路径）。
   const relayTo = useCallback(
-    async (deviceId, command, cmdArgs = {}) => {
+    async (deviceId, command, cmdArgs = {}, timing = null) => {
       const base = String(session?.server_base_url || "").replace(/\/+$/, "");
       const tok = String(session?.access_token || "").trim();
       if (!base || !deviceId) return null;
       try {
-        const res = await fetch(`${base}/api/cobrowser/exec`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", ...(tok ? { Authorization: `Bearer ${tok}` } : {}) },
-          body: JSON.stringify({ device_id: deviceId, conversation_id: conversationId, command, args: cmdArgs }),
-        });
-        if (!res.ok) return null;
-        return await res.json();
+        // Keep a distinct URL for this non-overlapping probe loop. Reuse it across
+        // samples so the CORS preflight cache is not invalidated every 3 seconds.
+        const url = `${base}/api/cobrowser/exec${timing ? `?timing=${timing.requestKey}` : ""}`;
+        const request = async () => {
+          const res = await fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...(tok ? { Authorization: `Bearer ${tok}` } : {}) },
+            body: JSON.stringify({ device_id: deviceId, conversation_id: conversationId, command, args: cmdArgs }),
+          });
+          if (!res.ok) return null;
+          return await res.json();
+        };
+        if (!timing) return await request();
+        const measured = await measureRelayRequest(url, request);
+        Object.assign(timing, measured.timing);
+        return measured.result;
       } catch {
         return null;
       }
@@ -381,7 +392,7 @@ export default function CobrowserPane({
 
   /** 发给「当前查看的那台」。关闭别的设备上的窗口时要用 relayTo 指名道姓，不能用这个。 */
   const relay = useCallback(
-    (command, cmdArgs = {}) => (crossDeviceId ? relayTo(crossDeviceId, command, cmdArgs) : Promise.resolve(null)),
+    (command, cmdArgs = {}, timing = null) => (crossDeviceId ? relayTo(crossDeviceId, command, cmdArgs, timing) : Promise.resolve(null)),
     [relayTo, crossDeviceId],
   );
 
@@ -1963,14 +1974,15 @@ export default function CobrowserPane({
     let stopped = false;
     let timer = null;
     let rttTimer = null;
+    const requestKey = `${performance.timeOrigin}-${++relayTimingSequence}`;
     // A small, non-overlapping request measures the full relay round trip even on static pages
     // and legacy executors. Never confuse capture/long-poll waiting with network latency.
     const probeRtt = async () => {
-      const started = performance.now();
+      const timing = { requestKey };
       try {
-        const result = cmdPayload(await relay("get_state"));
+        const result = cmdPayload(await relay("get_state", {}, timing));
         if (!stopped && result) {
-          stats.rttMs = performance.now() - started;
+          Object.assign(stats, timing);
           stats.rttAt = performance.now();
         }
       } catch (_e) {}
