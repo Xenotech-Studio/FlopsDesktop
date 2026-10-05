@@ -608,10 +608,14 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
                     ) : null}
                     {/* 看详情时只隐藏不卸载：「返回日历」回到原先选中的日期 / 折叠状态 */}
                     <TaskAgendaPanel
+                        projectId={projectId}
                         hidden={selectedTask != null}
                         tasks={tasks}
                         onTaskSelect={setSelectedTask}
                         onTaskChange={handleAgendaTaskChange}
+                        setTasks={setTasks}
+                        reloadProjectTasks={reloadProjectTasks}
+                        nodeContextMenuExtras={nodeContextMenuExtras}
                         projects={projects}
                         requestUserInfo={requestUserInfo}
                         uiSize={uiSize}
