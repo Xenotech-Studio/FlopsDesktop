@@ -2288,6 +2288,10 @@ function ChatConversationPanel({
    *  监听器挂在 window 上、只在按键那一刻读，走 ref 才不会拿到过期闭包。 */
   const chatLayoutModeRef = useRef(chatLayoutMode);
   const coplannerActiveProjectIdRef = useRef(coplannerActiveProjectId);
+  const beforeCobrowserModeRef = useRef("default");
+  if (chatLayoutMode === "cobrowser" && chatLayoutModeRef.current !== "cobrowser") {
+    beforeCobrowserModeRef.current = chatLayoutModeRef.current;
+  }
   chatLayoutModeRef.current = chatLayoutMode;
   coplannerActiveProjectIdRef.current = coplannerActiveProjectId;
 
@@ -3830,10 +3834,21 @@ function ChatConversationPanel({
   const closeCobrowserMode = useCallback(() => {
     const cid = String(panelId || "").trim();
     const api = typeof window !== "undefined" ? window.flopsCore : null;
+    const previous = beforeCobrowserModeRef.current;
+    const available = (previous === "cowriter" && cowriterOpenDocIdsRef.current.length > 0) ||
+      (previous === "coplanner" && coplannerOpenProjectIdsRef.current.length > 0) ||
+      (previous === "cocoder" && cocoderOpenProjectIdsRef.current.length > 0);
+    const next = available ? previous : pickFallbackLayoutMode("cobrowser");
     setCobrowserOpen(false);
-    setChatLayoutMode(pickFallbackLayoutMode("cobrowser"));
+    setChatLayoutMode(next);
     if (cid && api && typeof api.patchCowriterLayout === "function") {
-      void patchLayoutTracked({ conversation_id: cid, layout_mode: "cobrowser" });
+      // Remove only the mode slot, then persist the chosen return mode. Tab meta is untouched.
+      void (async () => {
+        await patchLayoutTracked({ conversation_id: cid, layout_mode: "cobrowser" });
+        if (next !== "default" && chatLayoutModeRef.current === next) {
+          await patchLayoutTracked({ conversation_id: cid, layout_mode: next, mode_only: true });
+        }
+      })();
     }
   }, [panelId, pickFallbackLayoutMode]);
 

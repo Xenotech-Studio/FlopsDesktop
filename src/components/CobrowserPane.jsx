@@ -295,8 +295,10 @@ export default function CobrowserPane({
       });
       if (!res.ok) return;
       const data = await res.json();
-      setServerWindows(Array.isArray(data?.windows) ? data.windows : []);
+      if (!Array.isArray(data?.windows)) return;
+      setServerWindows(data.windows);
       setServerFetchedAt(startedAt);
+      return data.windows;
     } catch {
       /* 离线/抖动：保留上一次结果，下一拍再刷 */
     }
@@ -709,6 +711,13 @@ export default function CobrowserPane({
    *  又要用到 pendingOrder），直接把 allTabs 写进依赖数组会撞 TDZ —— 依赖数组在渲染期就求值。
    *  用 ref 读取最新值，回调本身不必因列表变化而重建。 */
   const allTabsRef = useRef([]);
+  const initialPageHandledRef = useRef(false);
+  const openingPageRef = useRef(false);
+  const [stateReadyFor, setStateReadyFor] = useState("");
+  useEffect(() => {
+    initialPageHandledRef.current = false;
+    setStateReadyFor("");
+  }, [conversationId]);
   const [dragTabId, setDragTabId] = useState(null);
   const [dropLeft, setDropLeft] = useState(null);
 
@@ -1369,7 +1378,7 @@ export default function CobrowserPane({
       closedTombstonesRef.current.set(gid, Date.now());
       // unshare：这个窗口在别的对话里还开着，**实体必须留着**，只是本对话不再引用它。
       // 判定在服务端做（只有它有全貌），这里照着结论行事即可。
-      if (action !== "removed" || !t.executorId) return;
+      if (action !== "removed" || !t.executorId) return true;
       // 实体回收：刻意**不走 sendCmdTo**（那会在失败时弹一条"关闭窗口失败"）——记录已经删了，
       // 关闭对用户而言已经成功，此刻再报错只会让人以为没关掉。失败留在控制台，由对账兜底。
       //
@@ -1398,6 +1407,7 @@ export default function CobrowserPane({
           } catch (_e) {}
         }
       });
+      return true;
     },
     [session?.server_base_url, session?.access_token, conversationId, relayTo],
   );
@@ -1468,11 +1478,12 @@ export default function CobrowserPane({
       // 所以"旧页面残留到广播到达"消不掉——但那已经不是空缺，而是一个正常的加载过渡。
       // 关闭失败时不用回滚：末尾的 refreshState / 执行端广播会把真值写回来。
       if (activeItem && fallback) setActiveId(fallback.localId);
-      await Promise.all(items.map((t) => closeOne(t, t === activeItem ? fallback : null)));
+      initialPageHandledRef.current = true;
+      const closed = await Promise.all(items.map((t) => closeOne(t, t === activeItem ? fallback : null)));
       // 这里曾等 600ms 再重拉：那时记录是**执行端**关完窗口后回头删的，要留一个往返的余量。
       // 现在删记录就是 closeOne 那次 POST 的直接结果（响应回来时服务端已经删干净了），
       // 等待没有任何意义 —— 立刻重拉，标签条收敛快一拍。
-      await fetchServerWindows();
+      const remaining = await fetchServerWindows();
       // 再主动读一次执行端的视图态（tabs / activeId）。正常情况下这是多余的：实体销毁时主进程
       // 会广播 conv 状态，渲染层订阅那条广播。但这一层**不能只靠广播**——广播漏一次（本文件
       // 就因此出过「页面切走了、标签却不消失、还没有任何标签显示选中」），UI 就会一直停在旧
@@ -1496,8 +1507,14 @@ export default function CobrowserPane({
         });
         return changed ? next : prev;
       });
+      // Only confirmed user closes exit the mode. Live-state loss, GC and remote polling do not.
+      // Include other executors/ghosts and concurrent opens when deciding whether this was the last tab.
+      if (closed.every(Boolean) && remaining?.length === 0 && !openingPageRef.current &&
+          !allTabsRef.current.some((t) => !closing.has(t.globalId) && !closedTombstonesRef.current.has(t.globalId))) {
+        onClosePane?.();
+      }
     },
-    [closeOne, fetchServerWindows, canHostBrowser, targetDeviceId, activeId],
+    [closeOne, fetchServerWindows, canHostBrowser, targetDeviceId, activeId, onClosePane],
   );
 
   const onTabClose = useCallback((t) => closeTabs([t]), [closeTabs]);
@@ -1519,77 +1536,84 @@ export default function CobrowserPane({
    *  下是个坏结果 —— 他要的是一个**能用**的页面。所以在线与否在这里拦，而不是让服务端拒绝：
    *  服务端那条写入对「别的路径（比如已经存在的记录）」仍然必须与在线状态无关。 */
   const openNewTab = useCallback(async () => {
-    const base = String(session?.server_base_url || "").replace(/\/+$/, "");
-    const tok = String(session?.access_token || "").trim();
-    const cid = String(conversationId || "").trim();
-    const home = localCanHostBrowser ? localDeviceId : targetDeviceId;
-    if (!home) {
-      setCmdError("找不到可用的浏览器执行端：这台机器没有以执行端身份在线，也没有其它可用设备。");
-      return;
-    }
-    if (!canHostBrowser(home)) {
-      setCmdError(
-        home === localDeviceId
-          ? "新建标签页失败：本机执行端没有在线（服务器转发不到）。"
-          : `新建标签页失败：${deviceNameOf(home)} 当前不在线。`,
-      );
-      return;
-    }
-    if (!base || !tok || !cid) return;
-    if (home !== targetDeviceId) setViewTargetOverride(home);
-    let rec = null;
+    if (openingPageRef.current) return;
+    initialPageHandledRef.current = true;
+    openingPageRef.current = true;
     try {
-      const res = await fetch(`${base}/api/cobrowser/windows/open`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
-        body: JSON.stringify({ conversation_id: cid, device_id: home, url: HOME_URL }),
-      });
-      if (!res.ok) {
-        setCmdError("新建标签页失败（服务器未接受）。");
+      const base = String(session?.server_base_url || "").replace(/\/+$/, "");
+      const tok = String(session?.access_token || "").trim();
+      const cid = String(conversationId || "").trim();
+      const home = localCanHostBrowser ? localDeviceId : targetDeviceId;
+      if (!home) {
+        setCmdError("找不到可用的浏览器执行端：这台机器没有以执行端身份在线，也没有其它可用设备。");
         return;
       }
-      rec = (await res.json())?.window || null;
-    } catch {
-      setCmdError("新建标签页失败（网络不通）。");
-      return;
-    }
-    const gid = String(rec?.window_id || "");
-    if (gid) {
-      // ── 展开动画的两个前提，必须在**加进列表之前**的这一拍量 ──────────────────
-      //  ① 目标宽度：等宽均分下，任何一个现存标签的当前宽度就是新标签的目标宽；
-      //  ② 富余空间够不够：轨道右边还剩多少（可用宽 = 承载它的 .cowriter-doc-tabs 的宽度，
-      //     scroll 自己是 fit-content、量不出富余）。够 → 新标签占的是空白，其他标签全程
-      //     纹丝不动；不够 → 展开必然挤窄别人，那就**不播动画**，让位一次性发生，
-      //     总比整排跟着抖 150ms 强。一个标签都没有时也不播：没有"其他标签"可打扰，
-      //     也没有可参照的宽度。
-      let openW = 0;
-      const scrollEl = tabsScrollRef.current;
-      const trackEl = tabsTrackRef.current;
-      const sibling = trackEl ? trackEl.querySelector("[data-cobrowser-tab]") : null;
-      if (scrollEl && trackEl && sibling) {
-        const w = Math.round(sibling.getBoundingClientRect().width);
-        const host = scrollEl.parentElement; // .cowriter-doc-tabs：可用宽度的真正上限
-        const room = (host ? host.clientWidth : 0) - trackEl.scrollWidth;
-        if (w > 0 && room >= w + TAB_TRACK_GAP_PX) openW = w;
+      if (!canHostBrowser(home)) {
+        setCmdError(
+          home === localDeviceId
+            ? "新建标签页失败：本机执行端没有在线（服务器转发不到）。"
+            : `新建标签页失败：${deviceNameOf(home)} 当前不在线。`,
+        );
+        return;
       }
-      setPendingOpen((prev) => new Map(prev).set(gid, { rec, at: Date.now() }));
-      if (openW) {
-        // 与乐观占位同一拍标记，于是这一格**从出现的第一帧起**就是收拢态，由 CSS 把它展开
-        //（见 browser-tab--opening），而不是先啪地画出全宽再动。
-        setOpeningTabs((prev) => new Map(prev).set(gid, openW));
-        setTimeout(() => {
-          setOpeningTabs((prev) => {
-            if (!prev.has(gid)) return prev;
-            const next = new Map(prev);
-            next.delete(gid);
-            return next;
-          });
-        }, TAB_OPEN_ANIM_MS);
+      if (!base || !tok || !cid) return;
+      if (home !== targetDeviceId) setViewTargetOverride(home);
+      let rec = null;
+      try {
+        const res = await fetch(`${base}/api/cobrowser/windows/open`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
+          body: JSON.stringify({ conversation_id: cid, device_id: home, url: HOME_URL }),
+        });
+        if (!res.ok) {
+          setCmdError("新建标签页失败（服务器未接受）。");
+          return;
+        }
+        rec = (await res.json())?.window || null;
+      } catch {
+        setCmdError("新建标签页失败（网络不通）。");
+        return;
       }
+      const gid = String(rec?.window_id || "");
+      if (gid) {
+        // ── 展开动画的两个前提，必须在**加进列表之前**的这一拍量 ──────────────────
+        //  ① 目标宽度：等宽均分下，任何一个现存标签的当前宽度就是新标签的目标宽；
+        //  ② 富余空间够不够：轨道右边还剩多少（可用宽 = 承载它的 .cowriter-doc-tabs 的宽度，
+        //     scroll 自己是 fit-content、量不出富余）。够 → 新标签占的是空白，其他标签全程
+        //     纹丝不动；不够 → 展开必然挤窄别人，那就**不播动画**，让位一次性发生，
+        //     总比整排跟着抖 150ms 强。一个标签都没有时也不播：没有"其他标签"可打扰，
+        //     也没有可参照的宽度。
+        let openW = 0;
+        const scrollEl = tabsScrollRef.current;
+        const trackEl = tabsTrackRef.current;
+        const sibling = trackEl ? trackEl.querySelector("[data-cobrowser-tab]") : null;
+        if (scrollEl && trackEl && sibling) {
+          const w = Math.round(sibling.getBoundingClientRect().width);
+          const host = scrollEl.parentElement; // .cowriter-doc-tabs：可用宽度的真正上限
+          const room = (host ? host.clientWidth : 0) - trackEl.scrollWidth;
+          if (w > 0 && room >= w + TAB_TRACK_GAP_PX) openW = w;
+        }
+        setPendingOpen((prev) => new Map(prev).set(gid, { rec, at: Date.now() }));
+        if (openW) {
+          // 与乐观占位同一拍标记，于是这一格**从出现的第一帧起**就是收拢态，由 CSS 把它展开
+          //（见 browser-tab--opening），而不是先啪地画出全宽再动。
+          setOpeningTabs((prev) => new Map(prev).set(gid, openW));
+          setTimeout(() => {
+            setOpeningTabs((prev) => {
+              if (!prev.has(gid)) return prev;
+              const next = new Map(prev);
+              next.delete(gid);
+              return next;
+            });
+          }, TAB_OPEN_ANIM_MS);
+        }
+      }
+      // 立刻重拉一次让真身尽早顶上占位；实体那边由服务端推的 tab.new 建，稍后经 broadcastConvState
+      // 变成实时标签（同一个 globalId，allTabs 里就地从虚线变实线，不会多出一格）。
+      await fetchServerWindows();
+    } finally {
+      openingPageRef.current = false;
     }
-    // 立刻重拉一次让真身尽早顶上占位；实体那边由服务端推的 tab.new 建，稍后经 broadcastConvState
-    // 变成实时标签（同一个 globalId，allTabs 里就地从虚线变实线，不会多出一格）。
-    await fetchServerWindows();
   }, [
     session?.server_base_url,
     session?.access_token,
@@ -1704,6 +1728,7 @@ export default function CobrowserPane({
     try {
       const r = cmdPayload(await sendCmd("get_state"));
       if (r) {
+        setStateReadyFor(`${conversationId}:${targetDeviceId}`);
         setTabs(r.tabs || []);
         setActiveId(r.activeId || null);
         setAgentActiveId(r.agentActiveId || null);
@@ -1712,7 +1737,7 @@ export default function CobrowserPane({
         // 导航态不在这里写：它由 activeTab 派生（见上面的声明），r.tabs 一落地就跟着更新了。
       }
     } catch (_e) {}
-  }, [sendCmd]);
+  }, [sendCmd, conversationId, targetDeviceId]);
 
   // ref 镜像：closeTabs 声明在 refreshState 之前（关标签后要主动收敛一次视图态），
   // 依赖数组在渲染期求值，直接引用会撞 TDZ；且 refreshState 的身份每轮都变，进依赖数组会
@@ -1819,13 +1844,20 @@ export default function CobrowserPane({
     };
   }, [browser, conversationId]);
 
-  // 注：打开面板时**只读取状态，绝不创建资源** —— 读取由上面那个「目标变化即重读」的 effect
-  // 统一负责（挂载时它也会跑一次），这里不再单独读一遍，免得两处各读一次又互相覆盖。
-  //
-  // UI 是消费者，不是所有者：「面板打开了而列表是空的」不构成开一个窗口的理由。旧实现在这里
-  // 无条件 tab.new(HOME_URL)，于是每次进浏览器分栏都会凭空多出一个 Bing——既污染了对话的
-  // 窗口列表（会同步到服务端、其它设备也看得见），也可能把 agent 的活动窗口挤到后面。
-  // 没有活标签就显示空态 + 影子标签（服务端记录），由用户点影子恢复、或点「＋」显式新建。
+  // Entering an empty browser is an explicit request for a new page. Wait for both sources;
+  // never mistake the initial empty arrays, an offline executor, or a failed meta fetch for emptiness.
+  useEffect(() => {
+    if (!paneActive || !serverFetchedAt || stateReadyFor !== `${conversationId}:${targetDeviceId}` ||
+        initialPageHandledRef.current) return;
+    if (allTabs.length) {
+      initialPageHandledRef.current = true;
+      return;
+    }
+    const home = localCanHostBrowser ? localDeviceId : targetDeviceId;
+    if (!canHostBrowser(home)) return;
+    void openNewTab();
+  }, [paneActive, serverFetchedAt, stateReadyFor, conversationId, targetDeviceId, allTabs,
+      localCanHostBrowser, localDeviceId, canHostBrowser, openNewTab]);
 
   // 显隐：pane 挂载即显示本会话组，卸载/切走时隐藏（不销毁组，切回即恢复）。跨机时恒隐藏本机浏览器。
   //
