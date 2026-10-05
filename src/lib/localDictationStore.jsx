@@ -41,12 +41,15 @@ const DEFAULT_STATE = {
   lockDictation: noop,
   unlockDictation: noop,
   flushDictationForSend: noop,
+  startWakeTurn: async () => null,
 };
 
 // 锁定模式下会话意外失败（非主动解锁）时的自动重启上限：连续这么多次仍拉不起就放弃锁定，
 // 避免麦克风权限被永久拒绝等情形下无限重连。
 const RELOCK_MAX_ATTEMPTS = 3;
 const RELOCK_DELAY_MS = 500;
+// 待命唤醒后的一轮：这么久没开口（VAD 没检测到说话）就放弃本轮、回待命。
+const WAKE_TURN_NO_SPEECH_MS = 8000;
 
 const LocalDictationContext = createContext(DEFAULT_STATE);
 
@@ -61,7 +64,7 @@ export function LocalDictationProvider({ session, children }) {
   sessionRef.current = session;
 
   // 复用 remoteMicStore 的活跃 composer 注册（panel 已在那儿注册；此处只读）。
-  const { getActiveComposer } = useRemoteMicRegistry();
+  const { getActiveComposer, getActiveSender } = useRemoteMicRegistry();
 
   const [dictationState, setDictationState] = useState("idle");
   const dictationStateRef = useRef("idle");
@@ -88,6 +91,8 @@ export function LocalDictationProvider({ session, children }) {
   const sessionInstanceRef = useRef(null);
   // 最近一次 dictationBegin 打在哪个 composer 句柄上——用于侦测切对话时的换绑。
   const boundComposerRef = useRef(null);
+  // 进行中的待命唤醒一轮的收尾函数（见 startWakeTurn）；会话被别的路径拆掉时据此通知待命层。
+  const wakeTurnEndRef = useRef(null);
 
   const [dictationError, setDictationError] = useState("");
   const dictationErrorTimerRef = useRef(null);
@@ -147,6 +152,7 @@ export function LocalDictationProvider({ session, children }) {
       boundComposerRef.current = null;
       setDictationSpeaking(false);
       setDictation("idle");
+      wakeTurnEndRef.current?.("interrupted");
     },
     [getActiveComposer, bindActiveComposer, setDictation],
   );
@@ -253,6 +259,7 @@ export function LocalDictationProvider({ session, children }) {
           /* ignore */
         }
         sessionInstanceRef.current = null;
+        wakeTurnEndRef.current?.("interrupted");
       }
       setDictation("starting");
       const composer = getActiveComposer();
@@ -318,6 +325,114 @@ export function LocalDictationProvider({ session, children }) {
     setDictationSpeaking(false);
   }, []);
 
+  /**
+   * 待命唤醒后的一轮对话（wakeWordStore 命中唤醒词后调用）：开一路连续会话（VAD 自动断句），
+   * 灰字照常流进当前活跃 composer；第一段**非空**识别定稿即转正，并经活跃面板的发送入口
+   * （与手机端「发送」同一个 = 用户点发送）发出去，随即收会话。ASR 连接只在这里、唤醒之后才建。
+   *
+   * 返回 { cancel } 句柄；没有活跃对话窗、或已有听写在跑时直接返回 null（不开麦，也不回调 onEnd）。
+   * 一旦开了会话，onEnd(outcome) 恰好调用一次（开麦失败也算：先回调 error 再返回 null）：
+   * sent | timeout（久未开口）| stopped（用户点 mic 结束）|
+   * error | interrupted（被发送键 / 锁定 / 新听写等其它路径拆掉）| cancelled（调 cancel）。
+   */
+  const startWakeTurn = useCallback(
+    async ({ onEnd } = {}) => {
+      if (sessionInstanceRef.current || lockedRef.current || dictationStateRef.current !== "idle") return null;
+      if (!getActiveComposer()) return null;
+
+      let session = null;
+      let ended = false;
+      let noSpeechTimer = null;
+      let segmentOpen = false; // VAD 判定在说话、当前有一段在识别
+      const clearNoSpeech = () => {
+        if (noSpeechTimer) clearTimeout(noSpeechTimer);
+        noSpeechTimer = null;
+      };
+      const end = (outcome) => {
+        if (ended) return;
+        ended = true;
+        clearNoSpeech();
+        if (wakeTurnEndRef.current === end) wakeTurnEndRef.current = null;
+        // 只在会话仍归本轮时动共享态；已被别的路径拆掉/替换的就别把人家的 dictationState 打回 idle
+        if (sessionInstanceRef.current === session) {
+          sessionInstanceRef.current = null;
+          boundComposerRef.current = null;
+          setDictationSpeaking(false);
+          setDictation("idle");
+        }
+        session?.cancel();
+        try {
+          onEnd?.(outcome);
+        } catch {
+          /* 待命层回调抛错不影响收尾 */
+        }
+      };
+      const armNoSpeech = () => {
+        clearNoSpeech();
+        noSpeechTimer = setTimeout(() => {
+          // 正在识别一段就别打断，等它收束
+          if (!segmentOpen) end("timeout");
+        }, WAKE_TURN_NO_SPEECH_MS);
+      };
+
+      const s0 = sessionRef.current || {};
+      session = new VoiceDictationSession({
+        token: String(s0.access_token || ""),
+        serverBaseUrl: String(s0.server_base_url || ""),
+        deviceId: getPreferredMicDeviceId(),
+        continuous: true,
+        onResult: (text) => {
+          bindActiveComposer()?.dictationUpdate(text);
+        },
+        onSegmentStart: () => {
+          segmentOpen = true;
+          clearNoSpeech();
+          const composer = getActiveComposer();
+          if (composer) {
+            composer.dictationBegin();
+            boundComposerRef.current = composer;
+          }
+        },
+        onSegmentEnd: (finalText) => {
+          segmentOpen = false;
+          bindActiveComposer()?.dictationCommit(finalText || "");
+          boundComposerRef.current = null;
+          if (!String(finalText || "").trim()) {
+            // 只录到提示音/杂音：本轮继续等人开口
+            armNoSpeech();
+            return;
+          }
+          end("sent");
+          // 与手机端「发送」同路径：等 Slate 写入落定后的下一帧再触发面板发送
+          requestAnimationFrame(() => getActiveSender()?.());
+        },
+        onVad: (speaking) => setDictationSpeaking(speaking),
+        onDone: (finalText) => {
+          // 用户在本轮中点了 mic（stop）：定稿但不自动发送
+          bindActiveComposer()?.dictationCommit(finalText || "");
+          end("stopped");
+        },
+        onError: (message) => {
+          bindActiveComposer()?.dictationCommit(session.lastText || "");
+          flashDictationError(message);
+          end("error");
+        },
+      });
+      sessionInstanceRef.current = session;
+      boundComposerRef.current = null;
+      wakeTurnEndRef.current = end;
+      setDictation("starting");
+      await session.start();
+      if (ended) return null;
+      if (sessionInstanceRef.current === session && session.state === "recording") {
+        setDictation("recording");
+        armNoSpeech();
+      }
+      return { cancel: () => end("cancelled") };
+    },
+    [getActiveComposer, getActiveSender, bindActiveComposer, flashDictationError, setDictation],
+  );
+
   // Provider 卸载（≈ app 退出）时放弃进行中的听写。切对话不再卸载——这才是全局单例的意义。
   useEffect(() => {
     const relock = relockRef.current;
@@ -343,6 +458,7 @@ export function LocalDictationProvider({ session, children }) {
       lockDictation,
       unlockDictation,
       flushDictationForSend,
+      startWakeTurn,
     }),
     [
       dictationState,
@@ -355,6 +471,7 @@ export function LocalDictationProvider({ session, children }) {
       lockDictation,
       unlockDictation,
       flushDictationForSend,
+      startWakeTurn,
     ],
   );
 

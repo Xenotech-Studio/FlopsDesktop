@@ -20,6 +20,7 @@ import SettingsTab from "./components/SettingsTab.jsx";
 import ChatTab from "./components/ChatTab.jsx";
 import { RemoteMicProvider } from "./lib/remoteMicStore.jsx";
 import { LocalDictationProvider } from "./lib/localDictationStore.jsx";
+import { WakeWordStandbyProvider } from "./lib/wakeWordStore.jsx";
 import BeaconReporter from "./lib/BeaconReporter.jsx";
 import { runInboxStreamLoop } from "./lib/streamInbox.js";
 import { fetchRuntimeCoreOrV1 } from "./lib/runtimeCoreOrV1Fetch.js";
@@ -2632,6 +2633,7 @@ function App() {
   return (
     <RemoteMicProvider session={session}>
     <LocalDictationProvider session={session}>
+    <WakeWordStandbyProvider>
     <BeaconReporter session={session} />
     <div className="app-page">
       <div className="app-shell">
@@ -3070,6 +3072,7 @@ function App() {
       {/* 档 B 对话访问授权 / 批量标题解密授权卡：已改真挂起 + 对话流内嵌（在 ChatConversationPanel
           消息流尾部渲染），不再挂 App 顶层全屏弹窗。 */}
     </div>
+    </WakeWordStandbyProvider>
     </LocalDictationProvider>
     </RemoteMicProvider>
   );

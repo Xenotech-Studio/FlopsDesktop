@@ -44,6 +44,7 @@ const DEFAULT_REGISTRY = {
   setActiveComposer: noop,
   clearActiveComposer: noop,
   getActiveComposer: () => null,
+  getActiveSender: () => null,
   setActiveSender: noop,
   clearActiveSender: noop,
   setActiveSwitcher: noop,
@@ -62,7 +63,8 @@ export function useRemoteMic() {
 
 /** panel 用：注册当前活跃 composer 与其「发送」入口（stable，订阅它不会因 remoteMic 变化而
  *  重渲染）。getActiveComposer 供本地听写 store（localDictationStore）读同一份活跃 composer；
- *  setActiveSender 让手机端的「发送」按钮能触发本机发送（SSE event=send）。 */
+ *  setActiveSender 让手机端的「发送」按钮能触发本机发送（SSE event=send）；getActiveSender 供
+ *  待命唤醒（localDictationStore.startWakeTurn）在说完一句后同样走这个发送入口。 */
 export function useRemoteMicRegistry() {
   return useContext(RemoteMicRegistryContext);
 }
@@ -490,6 +492,7 @@ export function RemoteMicProvider({ session, children }) {
       setActiveComposer,
       clearActiveComposer,
       getActiveComposer,
+      getActiveSender,
       setActiveSender,
       clearActiveSender,
       setActiveSwitcher,
@@ -501,6 +504,7 @@ export function RemoteMicProvider({ session, children }) {
       setActiveComposer,
       clearActiveComposer,
       getActiveComposer,
+      getActiveSender,
       setActiveSender,
       clearActiveSender,
       setActiveSwitcher,

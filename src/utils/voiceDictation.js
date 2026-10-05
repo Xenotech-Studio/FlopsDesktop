@@ -97,7 +97,7 @@ registerProcessor('flops-asr-tap', FlopsAsrTap);
 `;
 
 /** Float32 [-1,1] → Int16,顺带从 fromRate 线性重采样到 16k */
-function floatTo16kInt16(float32, fromRate) {
+export function floatTo16kInt16(float32, fromRate) {
   if (fromRate === TARGET_SAMPLE_RATE) {
     const out = new Int16Array(float32.length);
     for (let i = 0; i < float32.length; i++) {
@@ -118,6 +118,92 @@ function floatTo16kInt16(float32, fromRate) {
     out[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
   }
   return out;
+}
+
+/**
+ * 打开麦克风（共享模式，不独占）。deviceId 为空走系统默认；选定设备已拔出/不可用时退回默认。
+ * 失败原样抛出（调用方据 e.name 区分权限被拒）。听写会话与待命唤醒（utils/wakeWord）共用。
+ */
+export async function openMicStream(deviceId) {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    throw new Error('当前浏览器不支持麦克风采集(需 HTTPS)');
+  }
+  const baseAudio = {
+    channelCount: 1,
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+  };
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      audio: deviceId ? { ...baseAudio, deviceId: { exact: deviceId } } : baseAudio,
+    });
+  } catch (inner) {
+    // 选定设备已拔出/不可用（Overconstrained/NotFound）→ 退回系统默认设备
+    if (deviceId && (inner?.name === 'OverconstrainedError' || inner?.name === 'NotFoundError')) {
+      return navigator.mediaDevices.getUserMedia({ audio: baseAudio });
+    }
+    throw inner;
+  }
+}
+
+/**
+ * 在 stream 上挂一个只读 tap：每个音频块回调 onFloatChunk(float32, sampleRate)。
+ * 返回 { ctx, sourceNode, tapNode }，拆除见 closeFloatTap。AudioContext 优先开 16k，
+ * 不支持自定义采样率时用原生率（回调里带出实际 sampleRate，由调用方重采样）。
+ */
+export async function openFloatTap(stream, onFloatChunk) {
+  let ctx;
+  try {
+    ctx = new AudioContext({ sampleRate: TARGET_SAMPLE_RATE });
+  } catch {
+    ctx = new AudioContext(); // 浏览器不支持自定义采样率:用原生率,发送前重采样
+  }
+  if (ctx.state === 'suspended') {
+    try { await ctx.resume(); } catch { /* 用户手势内调用,一般不会失败 */ }
+  }
+  let sourceNode = null;
+  let tapNode = null;
+  try {
+    sourceNode = ctx.createMediaStreamSource(stream);
+    if (ctx.audioWorklet?.addModule) {
+      const blobUrl = URL.createObjectURL(new Blob([WORKLET_SOURCE], { type: 'application/javascript' }));
+      try {
+        await ctx.audioWorklet.addModule(blobUrl);
+      } finally {
+        URL.revokeObjectURL(blobUrl);
+      }
+      const node = new AudioWorkletNode(ctx, 'flops-asr-tap', { numberOfOutputs: 0 });
+      node.port.onmessage = (ev) => onFloatChunk(ev.data, ctx.sampleRate);
+      sourceNode.connect(node);
+      tapNode = node;
+    } else {
+      // 兜底:已废弃的 ScriptProcessor(旧 Safari);须接到 destination 才会触发回调,用 0 增益防回授
+      const proc = ctx.createScriptProcessor(4096, 1, 1);
+      proc.onaudioprocess = (ev) => onFloatChunk(ev.inputBuffer.getChannelData(0), ctx.sampleRate);
+      const mute = ctx.createGain();
+      mute.gain.value = 0;
+      sourceNode.connect(proc);
+      proc.connect(mute);
+      mute.connect(ctx.destination);
+      tapNode = proc;
+    }
+  } catch (e) {
+    // 半途失败（addModule 等）：别把已开的 AudioContext 漏掉；stream 归调用方
+    closeFloatTap({ ctx, sourceNode, tapNode });
+    throw e;
+  }
+  return { ctx, sourceNode, tapNode };
+}
+
+/** 拆 openFloatTap 的产物 + 停 stream 的全部 track（真正释放麦克风）。各参数可为空。 */
+export function closeFloatTap({ stream, ctx, sourceNode, tapNode } = {}) {
+  try { stream?.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
+  try { tapNode?.disconnect(); } catch { /* ignore */ }
+  try { sourceNode?.disconnect(); } catch { /* ignore */ }
+  if (tapNode?.port) tapNode.port.onmessage = null;
+  if (tapNode && 'onaudioprocess' in tapNode) tapNode.onaudioprocess = null;
+  if (ctx && ctx.state !== 'closed') ctx.close().catch(() => {});
 }
 
 export class VoiceDictationSession {
@@ -174,27 +260,7 @@ export class VoiceDictationSession {
     if (this.state !== 'idle') return;
     this.state = 'starting';
     try {
-      if (!navigator.mediaDevices?.getUserMedia) {
-        throw new Error('当前浏览器不支持麦克风采集(需 HTTPS)');
-      }
-      const baseAudio = {
-        channelCount: 1,
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      };
-      try {
-        this._stream = await navigator.mediaDevices.getUserMedia({
-          audio: this.deviceId ? { ...baseAudio, deviceId: { exact: this.deviceId } } : baseAudio,
-        });
-      } catch (inner) {
-        // 选定设备已拔出/不可用（Overconstrained/NotFound）→ 退回系统默认设备
-        if (this.deviceId && (inner?.name === 'OverconstrainedError' || inner?.name === 'NotFoundError')) {
-          this._stream = await navigator.mediaDevices.getUserMedia({ audio: baseAudio });
-        } else {
-          throw inner;
-        }
-      }
+      this._stream = await openMicStream(this.deviceId);
     } catch (e) {
       this._teardown();
       this.state = 'closed';
@@ -410,47 +476,16 @@ export class VoiceDictationSession {
   }
 
   async _openAudioPipeline() {
-    let ctx;
-    try {
-      ctx = new AudioContext({ sampleRate: TARGET_SAMPLE_RATE });
-    } catch {
-      ctx = new AudioContext(); // 浏览器不支持自定义采样率:用原生率,发送前重采样
-    }
-    this._audioCtx = ctx;
-    if (ctx.state === 'suspended') {
-      try { await ctx.resume(); } catch { /* 用户手势内调用,一般不会失败 */ }
-    }
-    this._sourceNode = ctx.createMediaStreamSource(this._stream);
-
-    const onFloatChunk = (float32) => {
+    const onFloatChunk = (float32, sampleRate) => {
       if (this.state !== 'recording' && this.state !== 'starting') return;
       // 连续模式:先跑 VAD（可能开/收束当前段），再把这一帧按段状态路由到 WS 或 preroll。
-      if (this.continuous) this._vadFeed(float32, ctx.sampleRate);
-      this._pushPcm(floatTo16kInt16(float32, ctx.sampleRate));
+      if (this.continuous) this._vadFeed(float32, sampleRate);
+      this._pushPcm(floatTo16kInt16(float32, sampleRate));
     };
-
-    if (ctx.audioWorklet?.addModule) {
-      const blobUrl = URL.createObjectURL(new Blob([WORKLET_SOURCE], { type: 'application/javascript' }));
-      try {
-        await ctx.audioWorklet.addModule(blobUrl);
-      } finally {
-        URL.revokeObjectURL(blobUrl);
-      }
-      const node = new AudioWorkletNode(ctx, 'flops-asr-tap', { numberOfOutputs: 0 });
-      node.port.onmessage = (ev) => onFloatChunk(ev.data);
-      this._sourceNode.connect(node);
-      this._tapNode = node;
-    } else {
-      // 兜底:已废弃的 ScriptProcessor(旧 Safari);须接到 destination 才会触发回调,用 0 增益防回授
-      const proc = ctx.createScriptProcessor(4096, 1, 1);
-      proc.onaudioprocess = (ev) => onFloatChunk(ev.inputBuffer.getChannelData(0));
-      const mute = ctx.createGain();
-      mute.gain.value = 0;
-      this._sourceNode.connect(proc);
-      proc.connect(mute);
-      mute.connect(ctx.destination);
-      this._tapNode = proc;
-    }
+    const { ctx, sourceNode, tapNode } = await openFloatTap(this._stream, onFloatChunk);
+    this._audioCtx = ctx;
+    this._sourceNode = sourceNode;
+    this._tapNode = tapNode;
   }
 
   /** 攒字节,凑满 CHUNK_BYTES 发一片 */
@@ -638,13 +673,9 @@ export class VoiceDictationSession {
   }
 
   _stopCapture() {
-    try { this._stream?.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
-    try { this._tapNode?.disconnect(); } catch { /* ignore */ }
-    try { this._sourceNode?.disconnect(); } catch { /* ignore */ }
-    if (this._tapNode?.port) this._tapNode.port.onmessage = null;
     const ctx = this._audioCtx;
     this._audioCtx = null;
-    if (ctx && ctx.state !== 'closed') ctx.close().catch(() => {});
+    closeFloatTap({ stream: this._stream, ctx, sourceNode: this._sourceNode, tapNode: this._tapNode });
   }
 
   _teardown() {

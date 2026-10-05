@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.3.9",
+    "date": "developing",
+    "changes": [
+      "新增待命模式：说 Hey Jarvis 唤醒语音对话"
+    ]
+  },
+  {
     "version": "0.3.8",
     "date": "2026-09-22",
     "changes": [

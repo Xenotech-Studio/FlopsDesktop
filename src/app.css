@@ -5742,6 +5742,24 @@ html[data-theme="dark"] .composer-mic-menu__unlock {
   text-decoration: underline;
 }
 
+/* 待命 / 语音唤醒 chip：沿用手机邀请 chip 外形；圆点 灰=加载中，绿=待命，红脉冲=已唤醒这一轮 */
+.composer-wake-chip__dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #9ca3af;
+}
+
+.composer-wake-chip.is-listening .composer-wake-chip__dot {
+  background: #16a34a;
+}
+
+.composer-wake-chip.is-awake .composer-wake-chip__dot {
+  background: #dc2626;
+  animation: mic-recording-pulse 0.8s ease-in-out infinite;
+}
+
 @keyframes mic-recording-pulse {
   0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, #dc2626 32%, transparent); }
   50%       { box-shadow: 0 0 0 5px color-mix(in srgb, #dc2626 0%, transparent); }

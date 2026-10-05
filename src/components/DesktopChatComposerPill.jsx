@@ -2,6 +2,7 @@ import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { useRemoteMic } from "../lib/remoteMicStore.jsx";
 import { useLocalDictation } from "../lib/localDictationStore.jsx";
+import { useWakeWordStandby } from "../lib/wakeWordStore.jsx";
 import ComposerAttachWithFlowdoc from "./ComposerAttachWithFlowdoc.jsx";
 import { useComposerStackedForSlate } from "../utils/useComposerStackedForSlate.js";
 import MiniSlateComposer from "./MiniSlateComposer.jsx";
@@ -225,6 +226,11 @@ function DesktopChatComposerPill({
     flushDictationForSend,
   } = useLocalDictation();
   const dictationActive = dictationState !== "idle";
+
+  // 待命 / 语音唤醒（全局单例，见 wakeWordStore）：开关放在 mic 菜单里，状态由下方 chip 表达；
+  // 唤醒后那一轮走的就是本地听写，mic 图标照常变红。
+  const { standbyStatus, standbyError, wakePhrase, enableStandby, disableStandby } = useWakeWordStandby();
+  const standbyOn = standbyStatus !== "off";
 
   const handleComposerSend = useCallback(() => {
     if (composerRef.current?.hasPendingRefs?.()) return;
@@ -614,9 +620,9 @@ function DesktopChatComposerPill({
           </div>
         ) : null}
         {/* 本地听写错误（本 pill）或全局手机语音错误（store，仅活跃窗可见）合并展示 */}
-        {dictationError || remoteMicError ? (
+        {dictationError || remoteMicError || standbyError ? (
           <div className="composer-dictation-error" role="alert">
-            {dictationError || remoteMicError}
+            {dictationError || remoteMicError || standbyError}
           </div>
         ) : null}
         {/* 邀请 chip 只在 inviting/pending 显示；accepted 后撤下，连接状态全由 mic 图标
@@ -641,6 +647,28 @@ function DesktopChatComposerPill({
               }}
             >
               取消
+            </button>
+          </div>
+        ) : null}
+        {standbyOn && !remoteMic && !dictationError && !remoteMicError && !standbyError ? (
+          <div className={`composer-remote-mic-chip composer-wake-chip is-${standbyStatus}`} role="status">
+            <span className="composer-wake-chip__dot" aria-hidden="true" />
+            <span className="composer-remote-mic-chip__text">
+              {standbyStatus === "loading"
+                ? "正在开启待命…"
+                : standbyStatus === "awake"
+                  ? "已唤醒，请说…"
+                  : `待命中 · 说 “${wakePhrase}” 唤醒`}
+            </span>
+            <button
+              type="button"
+              className="composer-remote-mic-chip__action"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                disableStandby();
+              }}
+            >
+              退出待命
             </button>
           </div>
         ) : null}
@@ -762,6 +790,24 @@ function DesktopChatComposerPill({
                   <div className="composer-mic-menu__divider" role="separator" />
                 </>
               ) : null}
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={standbyOn}
+                className={`composer-mic-menu__item${standbyOn ? " is-selected" : ""}`}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  setMicMenuOpen(false);
+                  if (standbyOn) disableStandby();
+                  else void enableStandby();
+                }}
+              >
+                <span className="composer-mic-menu__check" aria-hidden="true">
+                  {standbyOn ? "✓" : ""}
+                </span>
+                <span className="composer-mic-menu__label">待命模式（语音唤醒）</span>
+              </button>
+              <div className="composer-mic-menu__divider" role="separator" />
               <div className="composer-mic-menu__header">麦克风设备</div>
               <button
                 type="button"
