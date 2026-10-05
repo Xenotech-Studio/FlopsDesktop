@@ -10,11 +10,16 @@
  * 现在两者都由**窗口的物理位置**这一个事实源决定。
  */
 
+/** Recognize legacy logical home URLs too; never use them as device-location evidence. */
+export function isDefaultPageTab(tab) {
+  return tab?.special === "newtab" || String(tab?.url || "").replace(/\/+$/, "") === "flops://newtab";
+}
+
 /** 该对话的窗口按执行端分布：executorId → {count, lastAt}。这是「浏览器物理上在哪」的事实。 */
 export function groupWindowsByExecutor(serverWindows) {
   const m = new Map();
   for (const w of serverWindows || []) {
-    if (w?.special === "newtab") continue;
+    if (isDefaultPageTab(w)) continue;
     const eid = String(w?.executor_id || "").trim();
     if (!eid) continue;
     const cur = m.get(eid) || { count: 0, lastAt: 0 };

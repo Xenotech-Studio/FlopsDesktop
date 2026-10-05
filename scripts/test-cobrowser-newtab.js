@@ -60,6 +60,9 @@ app.whenReady().then(async () => {
   assert.equal((await cmd("get_state")).tabs.length, 1, "repeated reads reuse one local entity");
   assert.equal((await cmd("frame.grab")).empty, true, "replicas are not shared by remote frames");
   assert.equal((await cmd("frame.start")).empty, true, "replicas cannot start a remote stream");
+  for (const input of ["click", "move", "scroll", "key", "type"]) {
+    assert.equal((await cmd(`input.${input}`, { text: "remote", x: 20, y: 20 })).ok, false, "default pages reject remote input");
+  }
   await cmd("env.identify", { executorId: "device-mac" });
   assert.equal((await cmd("windows.forConversation")).windows[0].executorId, "", "identify must not bind a replica");
   for (const theme of ["dark", "light"]) {
@@ -88,6 +91,12 @@ app.whenReady().then(async () => {
   assert.equal(closed.ok, true);
   assert.equal(exists, false, "explicit close removes shared meta");
   assert.equal((await cmd("get_state")).tabs.length, 0);
+  assert.equal((await cmd("input.click", { x: 1, y: 1 })).ok, false);
+  assert.equal((await cmd("get_state")).tabs.length, 0, "remote input cannot create an implicit default page");
+  await cmd("tab.new", { windowId: "win-legacy", url: "flops://newtab" });
+  await until(() => webContents.getAllWebContents().some((wc) => wc.getURL().endsWith("/cobrowser-home.html") && !wc.isLoading()));
+  assert.equal((await cmd("frame.grab")).empty, true, "legacy default entities cannot stream during migration");
+  assert.equal((await cmd("input.type", { text: "remote" })).ok, false, "legacy default entities cannot accept remote input");
   console.log("PASS: local replicas, idempotent restore, neutral identity, light/dark, search/address navigation, sync exclusion, remote exclusion, second executor, close");
   browser.destroyAll();
   main.destroy();
