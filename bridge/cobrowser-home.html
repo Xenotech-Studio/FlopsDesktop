@@ -28,7 +28,8 @@
     document.querySelector('form').addEventListener('submit', (event) => {
       event.preventDefault();
       const query = document.querySelector('input').value.trim();
-      if (query) location.href = 'https://www.bing.com/search?q=' + encodeURIComponent(query);
+      // The host handles this as a new tab; the shared home document never navigates.
+      if (query) window.open('https://www.bing.com/search?q=' + encodeURIComponent(query), '_blank', 'noopener');
     });
   </script>
 </body>

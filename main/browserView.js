@@ -3750,6 +3750,12 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
     wc.setWindowOpenHandler(({ url: openUrl }) => {
       try {
         if (openUrl && openUrl !== "about:blank") {
+          // Home search is an explicit new-tab request, including pre-migration home entities.
+          // Deny Electron's popup below: only this ordinary, local child is created.
+          if (isDefaultPageWindow(win)) {
+            openFromNewtab(win, openUrl);
+            return { action: "deny" };
+          }
           const ownerKey = groupKeyOf(win.ownerConversationId);
           const child = createWindow({ ownerConvId: win.ownerConversationId, url: openUrl, passive: true });
           // 站点自发的弹窗没有 origin，按时序归因（见 agentJustActed）：agent 触发的弹窗不抢用户
@@ -3765,7 +3771,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
 
   // Default-page replicas never acquire a device-owned URL. Navigation opens a regular local tab.
   wc.on("will-navigate", (event, nextUrl) => {
-    if (win.special !== "newtab" || normalizeUrl(nextUrl) === homePageUrl()) return;
+    if (!isDefaultPageWindow(win) || normalizeUrl(nextUrl) === homePageUrl()) return;
     event.preventDefault();
     openFromNewtab(win, nextUrl);
   });
@@ -4000,7 +4006,7 @@ function openFromNewtab(win, url, origin = "user", conversationId = win.ownerCon
  *  已发出时 resolve。已完成 → 直接 loadURL。两种情况调用方都可以紧接着 waitForIdle。 */
 
 function requestNavigation(win, url) {
-  if (win.special === "newtab" && normalizeUrl(url) !== homePageUrl()) {
+  if (isDefaultPageWindow(win) && normalizeUrl(url) !== homePageUrl()) {
     const child = openFromNewtab(win, url);
     return child._bootstrap || Promise.resolve();
   }
@@ -7043,7 +7049,7 @@ async function runCommand(command, a, gkey, ctx) {
         win = ctx.targetWin || (await resolveWindow(gkey, a.window_id, { origin: ctx.origin })).win;
         if (!win) return { ok: false, error: `no such window: ${a.window_id}` };
       }
-      if (win.special === "newtab" && a.url && !a.action && normalizeUrl(a.url) !== homePageUrl()) {
+      if (isDefaultPageWindow(win) && a.url && !a.action && normalizeUrl(a.url) !== homePageUrl()) {
         win = openFromNewtab(win, a.url, ctx.origin, gkey);
       }
       if (isAgent) win.lastAgentAt = nowMs();
