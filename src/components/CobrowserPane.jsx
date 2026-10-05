@@ -450,6 +450,7 @@ export default function CobrowserPane({
   const [agentBusy, setAgentBusy] = useState(false);
 
   const activeTab = tabs.find((t) => t.id === activeId) || null;
+  const remoteDefaultPage = isCross && activeTab?.special === "newtab";
 
   /** 页面弹出的 JS 对话框（alert/confirm）。
    *
@@ -528,7 +529,7 @@ export default function CobrowserPane({
   // 实时标签的全局 id：主进程给的是稳定的 tab-object id，服务端记录统一带执行端前缀。
   // 「有活 session」= 该 object id 出现在实时标签里；否则它就是下面的影子标签。
   const liveGlobalIds = useMemo(
-    () => new Set(tabs.map((t) => `${targetDeviceId}:${t.id}`)),
+    () => new Set(tabs.map((t) => (t.globalId || `${targetDeviceId}:${t.id}`))),
     [tabs, targetDeviceId],
   );
 
@@ -1060,7 +1061,7 @@ export default function CobrowserPane({
   const zoomAtMax = zoom >= ZOOM_LADDER[ZOOM_LADDER.length - 1] - 1e-6;
 
   const allTabs = useMemo(() => {
-    const liveByGlobalId = new Map(tabs.map((t) => [`${targetDeviceId}:${t.id}`, t]));
+    const liveByGlobalId = new Map(tabs.map((t) => [(t.globalId || `${targetDeviceId}:${t.id}`), t]));
     const seen = new Set();
     const out = [];
     // 服务端记录 + 刚建好还没拉到的占位（见 pendingOpen）。占位与真身同形（就是服务端回给
@@ -1085,14 +1086,16 @@ export default function CobrowserPane({
         if (!(serverFetchedAt > closedAt)) continue;
         tombstones.delete(gid);
       }
-      const live = liveByGlobalId.get(gid) || null;
-      const eid = String(w.executor_id || "");
+      const live = w.special === "newtab" && targetDeviceId !== localDeviceId ? null : liveByGlobalId.get(gid) || null;
+      const special = w.special === "newtab";
+      const eid = special ? "" : String(w.executor_id || "");
       out.push({
         key: gid,
         globalId: gid,
         localId: live ? live.id : gid.slice(gid.lastIndexOf(":") + 1),
         executorId: eid,
-        isCurrentDevice: eid === String(targetDeviceId || ""),
+        special: special ? "newtab" : "",
+        isCurrentDevice: special ? !!localDeviceId && targetDeviceId === localDeviceId : eid === String(targetDeviceId || ""),
         live: !!live,
         title: (live && live.title) || w.title || "",
         url: (live && live.url) || w.url || "",
@@ -1113,7 +1116,7 @@ export default function CobrowserPane({
     // 且随 serverWindows/serverFetchedAt 更新自然重算，不需要额外 tick。
     const firstSeen = firstSeenLiveRef.current;
     for (const t of tabs) {
-      const gid = `${targetDeviceId}:${t.id}`;
+      const gid = (t.globalId || `${targetDeviceId}:${t.id}`);
       if (seen.has(gid)) {
         firstSeen.delete(gid); // 已同步上去，不必再跟踪
         continue;
@@ -1137,8 +1140,9 @@ export default function CobrowserPane({
         key: gid,
         globalId: gid,
         localId: t.id,
-        executorId: String(targetDeviceId || ""),
-        isCurrentDevice: true,
+        executorId: t.special === "newtab" ? "" : String(targetDeviceId || ""),
+        special: t.special || "",
+        isCurrentDevice: t.special === "newtab" ? targetDeviceId === localDeviceId : true,
         live: true,
         title: t.title || "",
         url: t.url || "",
@@ -1176,7 +1180,7 @@ export default function CobrowserPane({
     // justClosed 是乐观隐藏，但正在播动画的那几格要**继续渲染**（动画结束后从 closingTabs
     // 移除，那一刻才真正从列表消失，与乐观隐藏无缝交接）。
     return out.filter((t) => closingTabs.has(t.globalId) || !justClosed.has(t.globalId));
-  }, [serverWindows, tabs, targetDeviceId, conversationId, justClosed, serverFetchedAt, pendingOrder, pendingOpen, closingTabs]);
+  }, [serverWindows, tabs, targetDeviceId, localDeviceId, conversationId, justClosed, serverFetchedAt, pendingOrder, pendingOpen, closingTabs]);
 
   // 镜像同步：拖拽回调经 allTabsRef 读当前列表（见上面的声明注释）。
   allTabsRef.current = allTabs;
@@ -1197,7 +1201,8 @@ export default function CobrowserPane({
           (w) =>
             w &&
             w.window_id &&
-            String(w.executor_id || "") === String(targetDeviceId || "") &&
+            (w.special === "newtab" ? !!localDeviceId && targetDeviceId === localDeviceId :
+              String(w.executor_id || "") === String(targetDeviceId || "")) &&
             !liveGlobalIds.has(w.window_id),
         )
         .map((w) => ({
@@ -1209,7 +1214,7 @@ export default function CobrowserPane({
           // 用当前对话去建会换分区 → 共享窗口被另一个对话恢复时静默丢登录态。
           ownerConversationId: String(w.owner_conversation_id || ""),
         })),
-    [serverWindows, liveGlobalIds, targetDeviceId],
+    [serverWindows, liveGlobalIds, targetDeviceId, localDeviceId],
   );
 
   /** 点影子标签：在**当前所选设备**上重开该 URL（同机走 IPC，跨机走中继——sendCmd 已按 isCross 分流）。 */
@@ -1235,23 +1240,48 @@ export default function CobrowserPane({
    *  分流，所以不能在这里直接发 —— 挂起，等 targetDeviceId 真的变过去（下面那个 effect）。 */
   const onTabClick = useCallback(
     (t) => {
+      if (t.special === "newtab" && !localCanHostBrowser) {
+        setCmdError("默认页由本机独立显示；本机浏览器执行端不可用，请在桌面端启动本机执行端。");
+        return;
+      }
       if (t.isCurrentDevice) {
         // 同一台机器：活着就切前台，没活 session 就按原 objectId 恢复（ensureSession 保证 1:1）。
         if (t.live) sendCmd("tab.activate", { id: t.localId });
         else void onGhostClick({ id: t.globalId, url: t.url, ownerConversationId: t.ownerConversationId });
         return;
       }
-      if (!t.executorId) return;
-      setViewTargetOverride(t.executorId);
+      const renderDeviceId = t.special === "newtab" ? localDeviceId : t.executorId;
+      if (!renderDeviceId) return;
+      setViewTargetOverride(renderDeviceId);
       setPendingFocus({
-        executorId: t.executorId,
+        executorId: renderDeviceId,
         windowId: t.globalId,
         url: t.url,
         ownerConversationId: t.ownerConversationId,
       });
     },
-    [sendCmd, onGhostClick],
+    [sendCmd, onGhostClick, localDeviceId, localCanHostBrowser],
   );
+
+  // A remote executor can select its own replica. Viewing that state must not share its input/page.
+  useEffect(() => {
+    if (!remoteDefaultPage || !localCanHostBrowser || pendingFocus) return;
+    const tab = allTabs.find((t) => t.special === "newtab" && t.localId === activeId);
+    if (tab) onTabClick(tab);
+  }, [remoteDefaultPage, localCanHostBrowser, pendingFocus, allTabs, activeId, onTabClick]);
+
+  const defaultRestoreRef = useRef(false);
+  useEffect(() => {
+    if (!paneActive || !serverFetchedAt || stateReadyFor !== `${conversationId}:${targetDeviceId}` ||
+        activeId || pendingFocus || defaultRestoreRef.current ||
+        !localCanHostBrowser || targetDeviceId !== localDeviceId) return;
+    const tab = allTabs.find((t) => t.special === "newtab" && !justClosed.has(t.globalId));
+    if (!tab) return;
+    defaultRestoreRef.current = true;
+    void onGhostClick({ id: tab.globalId, url: HOME_URL, ownerConversationId: tab.ownerConversationId })
+      .finally(() => { defaultRestoreRef.current = false; });
+  }, [paneActive, serverFetchedAt, stateReadyFor, conversationId, activeId, pendingFocus, localCanHostBrowser, targetDeviceId,
+      localDeviceId, allTabs, justClosed, onGhostClick]);
 
   /** 按 globalId 选中某个标签（宿主的 ⌘⌃←→ 走到 cobrowser 的某一格时下发）。
    *  刻意复用 onTabClick 而不是直接发 tab.activate：本机 / 远端 / 影子三种标签的落点逻辑
@@ -1380,7 +1410,8 @@ export default function CobrowserPane({
       closedTombstonesRef.current.set(gid, Date.now());
       // unshare：这个窗口在别的对话里还开着，**实体必须留着**，只是本对话不再引用它。
       // 判定在服务端做（只有它有全貌），这里照着结论行事即可。
-      if (action !== "removed" || !t.executorId) return true;
+      const reapDeviceId = t.special === "newtab" ? localDeviceId : t.executorId;
+      if (action !== "removed" || !reapDeviceId) return true;
       // 实体回收：刻意**不走 sendCmdTo**（那会在失败时弹一条"关闭窗口失败"）——记录已经删了，
       // 关闭对用户而言已经成功，此刻再报错只会让人以为没关掉。失败留在控制台，由对账兜底。
       //
@@ -1397,7 +1428,7 @@ export default function CobrowserPane({
       // 那边要按原 objectId + 原 url 就地恢复一个 session（与点影子标签同一套）。这两个字段
       // 只有这一层有——执行端手里没有服务端记录，自己恢复只能退化成 HOME_URL，等于把用户的
       // 页面换成一张空白页。
-      void relayTo(t.executorId, "window.reap", {
+      void relayTo(reapDeviceId, "window.reap", {
         windowId: t.localId,
         activateAfter: activateAfter ? activateAfter.localId : "",
         activateAfterUrl: activateAfter ? activateAfter.url || "" : "",
@@ -1411,7 +1442,7 @@ export default function CobrowserPane({
       });
       return true;
     },
-    [session?.server_base_url, session?.access_token, conversationId, relayTo],
+    [session?.server_base_url, session?.access_token, conversationId, relayTo, localDeviceId],
   );
 
   /** 关闭一批标签（单个叉、以及右键菜单的关闭其他/左侧/右侧/全部，走的都是这里）。
@@ -1521,22 +1552,8 @@ export default function CobrowserPane({
 
   const onTabClose = useCallback((t) => closeTabs([t]), [closeTabs]);
 
-  /** 「＋」新建标签页：**meta 先行**，与关闭对称。
-   *
-   *    POST /windows/open（服务端分配 window_id、写记录）→ 乐观占位，标签当场出现
-   *      → 服务端已 fire-and-forget 把 tab.new 推给那台执行端，实体由它自己建
-   *
-   *  **前端不再自己发 tab.new**：那条推送由服务端在写完 meta 之后发（见 server.py 的
-   *  _cobrowser_push_tab_new），带着同一个 window_id，于是实体与记录天然是同一条 tab-object。
-   *  前端再发一次只会重复。
-   *
-   *  落点选择照旧：优先本机（你面前这台的浏览器，走近路），本机没资格才退回当前正在看的那台。
-   *  落点与当前视图不同就切视图 —— 不然新标签开在这台、画面还停在另一台，点了像没反应。
-   *
-   *  **离线拦截放在这里**：meta 先行意味着即使那台机器不在线，记录也会写成功、标签也会出现，
-   *  只是它是个影子（没有实体，点一下才恢复）。那在「用户刚刚说我要开一个新标签页」这个意图
-   *  下是个坏结果 —— 他要的是一个**能用**的页面。所以在线与否在这里拦，而不是让服务端拒绝：
-   *  服务端那条写入对「别的路径（比如已经存在的记录）」仍然必须与在线状态无关。 */
+  /** 默认页只创建对话 meta，不绑定设备、也不由服务端推向某台执行端。
+   * 当前查看端按需在本机恢复；无本机能力仍可保留标签，不能借用远端来冒充本机默认页。 */
   const openNewTab = useCallback(async () => {
     if (openingPageRef.current) return;
     initialPageHandledRef.current = true;
@@ -1545,27 +1562,13 @@ export default function CobrowserPane({
       const base = String(session?.server_base_url || "").replace(/\/+$/, "");
       const tok = String(session?.access_token || "").trim();
       const cid = String(conversationId || "").trim();
-      const home = localCanHostBrowser ? localDeviceId : targetDeviceId;
-      if (!home) {
-        setCmdError("找不到可用的浏览器执行端：这台机器没有以执行端身份在线，也没有其它可用设备。");
-        return;
-      }
-      if (!canHostBrowser(home)) {
-        setCmdError(
-          home === localDeviceId
-            ? "新建标签页失败：本机执行端没有在线（服务器转发不到）。"
-            : `新建标签页失败：${deviceNameOf(home)} 当前不在线。`,
-        );
-        return;
-      }
       if (!base || !tok || !cid) return;
-      if (home !== targetDeviceId) setViewTargetOverride(home);
       let rec = null;
       try {
         const res = await fetch(`${base}/api/cobrowser/windows/open`, {
           method: "POST",
           headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
-          body: JSON.stringify({ conversation_id: cid, device_id: home, url: HOME_URL }),
+          body: JSON.stringify({ conversation_id: cid, url: HOME_URL }),
         });
         if (!res.ok) {
           setCmdError("新建标签页失败（服务器未接受）。");
@@ -1612,6 +1615,13 @@ export default function CobrowserPane({
       }
       // 立刻重拉一次让真身尽早顶上占位；实体那边由服务端推的 tab.new 建，稍后经 broadcastConvState
       // 变成实时标签（同一个 globalId，allTabs 里就地从虚线变实线，不会多出一格）。
+      if (gid && localCanHostBrowser) {
+        setViewTargetOverride(localDeviceId);
+        setPendingFocus({ executorId: localDeviceId, windowId: gid, url: HOME_URL,
+          ownerConversationId: cid });
+      } else if (gid) {
+        setCmdError("默认页已建立；本机浏览器执行端不可用，启动后点击标签即可显示。");
+      }
       await fetchServerWindows();
     } finally {
       openingPageRef.current = false;
@@ -1788,7 +1798,7 @@ export default function CobrowserPane({
     // 用户切过去只能看到一句空态文案，还得自己去点虚线标签 —— 而 agent 那条路早就自动恢复了。
     let cancelled = false;
     (async () => {
-      await sendCmd("conversation.activate");
+      await sendCmd("conversation.activate", { includeDefaultPages: targetDeviceId === localDeviceId });
       if (!cancelled) refreshState();
     })();
     return () => {
@@ -2662,7 +2672,7 @@ export default function CobrowserPane({
                 const selected = t.isCurrentDevice && t.localId === activeId;
                 // 「本地快通路」按**本机**判，不是按当前查看的执行端判：能走近路的定义就是
                 // 「这个窗口长在我这台机器的主进程里」。
-                const nearby = !!localDeviceId && t.executorId === localDeviceId;
+                const nearby = t.special === "newtab" || (!!localDeviceId && t.executorId === localDeviceId);
                 // 活/死只有当前驱动的那台执行端回报得了；别处的标签无从判断，一律不画成未加载。
                 const sleeping = t.isCurrentDevice && !t.live;
                 // **agent 的工作标签**（而且不是你正在看的那一个）。不跟随时 agent 的动作全在
@@ -2685,7 +2695,7 @@ export default function CobrowserPane({
                   .filter(Boolean)
                   .join(" ");
                 const where = nearby ? "" : `运行在「${deviceNameOf(t.executorId)}」上（画面经中继）`;
-                const state = sleeping ? "未加载，点击加载" : agentHere ? "Agent 正在用这个标签页，点一下过去看" : "";
+                const state = t.special === "newtab" && !localCanHostBrowser ? "本机浏览器执行端不可用" : sleeping ? "未加载，点击加载" : agentHere ? "Agent 正在用这个标签页，点一下过去看" : "";
                 return (
                   <div
                     key={t.key}
@@ -3000,7 +3010,7 @@ export default function CobrowserPane({
         ) : null}
         {isCross ? (
           <>
-            <CobrowserRelayStats
+            {!remoteDefaultPage && <CobrowserRelayStats
               key={`${conversationId}:${crossDeviceId}:${paneActive}:${crossOffline}`}
               statsRef={relayStatsRef}
               deviceName={crossDeviceName}
@@ -3009,11 +3019,12 @@ export default function CobrowserPane({
               connected={relayConnected}
               legacy={relayLegacy}
               error={relayError}
-            />
+            />}
             <canvas
               ref={canvasRef}
               className="cobrowser-remote-canvas"
-              tabIndex={0}
+              style={remoteDefaultPage ? { visibility: "hidden" } : undefined}
+              tabIndex={remoteDefaultPage ? -1 : 0}
               onMouseDown={onCanvasClick}
               onContextMenu={(e) => e.preventDefault()}
               onWheel={onCanvasWheel}
@@ -3025,7 +3036,11 @@ export default function CobrowserPane({
             {/* 画布上的三种覆盖态，**互斥且按确定性排序**：离线（确知连不上）> 连接中（还不知道）
                 > 没有标签页（确知连上了且远端为空）。此前只有最后一种，于是前两种情况下用户面对的
                 是一块纯黑画布 —— 分不清"正在建立连接"还是"永远连不上"。 */}
-            {crossOffline ? (
+            {remoteDefaultPage ? (
+              <div className="cobrowser-remote-empty">
+                <p>{localCanHostBrowser ? "正在打开本机默认页…" : "默认页需要本机浏览器执行端，请启动本机执行端。"}</p>
+              </div>
+            ) : crossOffline ? (
               <div className="cobrowser-remote-empty">
                 <MonitorOff size={22} strokeWidth={1.5} aria-hidden />
                 <p>「{crossDeviceName}」当前离线</p>

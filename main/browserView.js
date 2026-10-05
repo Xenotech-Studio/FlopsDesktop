@@ -346,13 +346,19 @@ function normalizeObjectId(raw) {
   return i >= 0 ? s.slice(i + 1) : s;
 }
 
+function isNewtabId(id) {
+  return /^newtab-[a-f0-9]{16}$/.test(String(id || ""));
+}
+
 /** 拼出完整形式：给 agent / 服务端 / 跨设备视图用的那一种。
  *  之所以对外优先给完整形式，不是因为短 id 不够唯一（它是 64 位随机），而是因为完整形式
  *  **自带「在哪台机器上」这条信息**，agent 拿到就能直接用、不必再查一次。
  *  selfExecutorId 尚未注入（env.identify 之前）时退化成短 id —— 那时也确实没有前缀可拼。 */
+
 function globalWindowId(shortId) {
   const sid = String(shortId || "").trim();
   if (!sid) return "";
+  if (isNewtabId(sid)) return sid;
   return selfExecutorId ? `${selfExecutorId}:${sid}` : sid;
 }
 
@@ -3224,6 +3230,8 @@ function windowSummary(win, conv) {
   } catch (_e) {}
   return {
     id: win.id,
+    globalId: globalWindowId(win.id),
+    special: win.special || "",
     title,
     url,
     // 页面是空白（下载型链接把导航转成了下载）时，把**建窗时请求的那个地址**兜底给出来。
@@ -3325,7 +3333,7 @@ function syncEnabled() {
  *  服务端记录按对话索引（cobrowser:conv:{uid}:{cid}），UI 与 agent 也只按 conversation_id 查，
  *  一条没有对话的记录进去就是永远查不到的孤儿数据。所以这里不跟着分区一起改。 */
 function syncableWindow(win) {
-  return !!win && win.ownerConversationId && win.ownerConversationId !== GLOBAL_GROUP;
+  return !!win && win.special !== "newtab" && win.ownerConversationId && win.ownerConversationId !== GLOBAL_GROUP;
 }
 
 /** 主进程 session → tab-object 记录。上报的是 **object**（身份 + 归属 + url/title 状态），
@@ -3427,7 +3435,7 @@ async function fetchConvRecords(convId) {
     const data = await res.json();
     const list = Array.isArray(data && data.windows) ? data.windows : [];
     const mine = list
-      .filter((w) => w && w.url && String(w.executor_id || "") === String(selfExecutorId || ""))
+      .filter((w) => w && w.url && (w.special === "newtab" || String(w.executor_id || "") === String(selfExecutorId || "")))
       .sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0));
     if (mine.length) convRecordsMiss.delete(convId);
     else convRecordsMiss.set(convId, nowMs());
@@ -3504,7 +3512,7 @@ async function reconcileEntities() {
   const now = nowMs();
   for (const [wid, win] of Array.from(windows)) {
     // 全局组（无 owner 对话）的窗口从不上报，meta 里当然没有它——不是"被关掉了"。
-    if (!syncableWindow(win)) continue;
+    if (!syncableWindow(win) && win.special !== "newtab") continue;
     if (!(win._syncedAt > 0) || win._syncedAt >= pullStartedAt) continue; // 门 ③
     if (now - (win.createdAt || 0) <= RECONCILE_GRACE_MS) continue; // 门 ③
     if (live.has(wid)) continue;
@@ -3644,7 +3652,8 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
     id,
     view,
     debuggerAttached: false,
-    executorId: selfExecutorId,
+    executorId: isNewtabId(id) ? "" : selfExecutorId,
+    special: isNewtabId(id) ? "newtab" : "",
     ownerConversationId: ownerConvId,
     sharedWith: new Set(),
     url: "",
@@ -3663,7 +3672,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
      *  只为一件事存在：reconcileEntities 的准入门。「meta 里没有它」对一个从没上报成功过的窗口
      *  什么都不能说明（离线时刚建的窗口本来就不在 meta 里），只有对上报成功过的窗口，
      *  这句话才等价于「它已经被谁关掉了」。少了这道门，离线新建的窗口会被下一轮对账当场杀掉。 */
-    _syncedAt: 0,
+    _syncedAt: isNewtabId(id) ? nowMs() : 0,
     lastAgentAt: 0,
     /** 本窗口最近一次 read/query/hover 采样的代数（见 snapshotSeq）。ref 校验的比较基准。 */
     snapshotGen: 0,
@@ -3747,6 +3756,13 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
       return { action: "deny" };
     });
   } catch (_e) {}
+
+  // Default-page replicas never acquire a device-owned URL. Navigation opens a regular local tab.
+  wc.on("will-navigate", (event, nextUrl) => {
+    if (win.special !== "newtab" || normalizeUrl(nextUrl) === homePageUrl()) return;
+    event.preventDefault();
+    openFromNewtab(win, nextUrl);
+  });
 
   const onNav = () => {
     try {
@@ -3869,7 +3885,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
   // 首帧就带上全局缩放（about:blank 起就生效；后续导航由 onNav 反复重设）。
   applyZoom(win);
 
-  const target = url && String(url).trim() ? String(url).trim() : HOME_URL;
+  const target = win.special === "newtab" ? HOME_URL : (url && String(url).trim() ? String(url).trim() : HOME_URL);
   win._bootstrap = bootstrapWindow(win, target);
   markWindowDirty(id); // 先登记；url/title 由随后的 onNav 补齐
   return win;
@@ -3966,10 +3982,22 @@ async function bootstrapWindow(win, target) {
   } catch (_e) {}
 }
 
+function openFromNewtab(win, url, origin = "user", conversationId = win.ownerConversationId) {
+  const child = createWindow({ ownerConvId: conversationId, url, passive: false });
+  attachWindowToConv(conversationId, child.id, { active: true, origin });
+  broadcastConvState(conversationId);
+  return child;
+}
+
 /** 对某窗口发一次导航，**尊重 bootstrap 的顺序**（为什么必须尊重见 bootstrapWindow）。
  *  bootstrap 未完成 → 记成 override，由 bootstrap 在注册完成后代发；返回的 promise 在那次导航
  *  已发出时 resolve。已完成 → 直接 loadURL。两种情况调用方都可以紧接着 waitForIdle。 */
+
 function requestNavigation(win, url) {
+  if (win.special === "newtab" && normalizeUrl(url) !== homePageUrl()) {
+    const child = openFromNewtab(win, url);
+    return child._bootstrap || Promise.resolve();
+  }
   if (!win._bootstrapDone) {
     win._pendingNavUrl = String(url || "");
     return win._bootstrap || Promise.resolve();
@@ -3998,6 +4026,25 @@ async function injectNewDocumentScriptsLate(win, url) {
   }
 }
 
+async function createDefaultSession(ownerConvId) {
+  // No conversation means no shared tab-object (e.g. standalone bridge probes).
+  if (ownerConvId === GLOBAL_GROUP) return createWindow({ ownerConvId, url: "about:blank", passive: false });
+  if (!syncEnabled()) throw new Error("创建默认页需要连接服务端");
+  const res = await fetch(`${serverSync.baseUrl.replace(/\/+$/, "")}/api/cobrowser/windows/open`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${serverSync.token}` },
+    body: JSON.stringify({ conversation_id: ownerConvId, url: HOME_URL }),
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!res.ok) throw new Error("创建默认页失败");
+  const data = await res.json();
+  const rec = data && data.window;
+  if (!rec || rec.special !== "newtab" || !isNewtabId(rec.window_id)) {
+    throw new Error("服务端尚未支持无设备默认页，请更新服务端");
+  }
+  return ensureSession(rec.window_id, { ownerConvId, url: HOME_URL });
+}
+
 /** **1:1 约束的唯一强制点**：一个 object 同一时刻至多一个活 session。
  *
  *  - 该 object 已有活 session → **复用**，绝不再开一个；
@@ -4010,6 +4057,7 @@ async function injectNewDocumentScriptsLate(win, url) {
  *
  *  传入 legacy id（旧的进程内自增 win-N）时不可复用作身份：分配新 object id，
  *  换一个新的 object id 重开（旧记录的清理由一次性脚本负责，不在运行时做）。 */
+
 function ensureSession(rawObjectId, { ownerConvId, url, passive = false } = {}) {
   pruneDeadWindows();
   const objId = normalizeObjectId(rawObjectId);
@@ -4126,7 +4174,7 @@ function destroyWindow(wid, { forget = false } = {}) {
   const win = getWindow(wid);
   if (!win) return false;
   // 先取 owner——下面 windows.delete 之后就查不到了。
-  if (forget) markWindowRemoved(wid, win.ownerConversationId);
+  if (forget && win.special !== "newtab") markWindowRemoved(wid, win.ownerConversationId);
   // 挂起的对话框请求先放行：windows.delete 之后 nonce 查不到该窗口，那些同步 XHR 就再也
   // 等不到应答了（虽然页面正在销毁，但 promise 会一直悬着）。
   clearDialogTimer(win);
@@ -4209,12 +4257,12 @@ function pruneDeadWindows() {
  *
  *  只恢复**最近更新的那一条**：批量重开 N 页会静默发一堆请求、触发登录弹窗。其余记录仍是
  *  影子标签，由 agent（tab.list 能看到）或用户按需恢复。 */
-async function ensureActiveWindow(cid, { createIfMissing = true } = {}) {
+async function ensureActiveWindow(cid, { createIfMissing = true, includeDefaultPages = true } = {}) {
   const gkey = groupKeyOf(cid);
   const conv = getConv(gkey);
   pruneDeadWindows();
   if (!conv.windowIds.length) {
-    const recs = await fetchConvRecords(gkey);
+    const recs = (await fetchConvRecords(gkey)).filter((r) => includeDefaultPages || r.special !== "newtab");
     // await 期间可能有并发命令已经恢复过了——重查一次，避免重复恢复。
     if (conv.windowIds.length) {
       return getWindow(conv.activeWindowId) || getWindow(conv.windowIds[0]) || null;
@@ -4233,7 +4281,7 @@ async function ensureActiveWindow(cid, { createIfMissing = true } = {}) {
     // 没有任何记录可恢复。createIfMissing=false 时保持空态（UI 的「为查看而激活」走这条：
     // 有 object 就恢复，没有就老实空着——UI 不凭空创建资源）。
     if (!createIfMissing) return null;
-    const win = createWindow({ ownerConvId: gkey, url: HOME_URL, passive: false });
+    const win = await createDefaultSession(gkey);
     attachWindowToConv(gkey, win.id, { active: true });
     broadcastConvState(gkey);
     return win;
@@ -6643,7 +6691,7 @@ async function runCommand(command, a, gkey, ctx) {
     // 一条记录都没有就保持空态、由用户点「＋」显式新建。恢复本身复用 ensureSession，
     // 1:1 约束与原 owner 归属都保持不变。
     case "conversation.activate": {
-      const win = await ensureActiveWindow(gkey, { createIfMissing: false });
+      const win = await ensureActiveWindow(gkey, { createIfMissing: false, includeDefaultPages: a.includeDefaultPages !== false });
       return { ok: true, activated: !!win, id: win ? win.id : null, ...convWindowsPayload(conv) };
     }
     // 「孤儿」的判据从「没有 UI 在看」改成「没有任何消费者在用，且已闲置超过兜底 TTL」。
@@ -6688,10 +6736,10 @@ async function runCommand(command, a, gkey, ctx) {
       // ownerConversationId：沿用 object 的第一归属对话。归属是 object 的固有属性，
       // 不能被「这次恰好是谁恢复了它」改写，否则服务端记录里的 owner 会随手漂移。
       const restoreOwner = String(a.ownerConversationId || "").trim();
-      const win = ensureSession(a.windowId, {
-        ownerConvId: restoreOwner ? groupKeyOf(restoreOwner) : gkey,
-        url: a.url,
-      });
+      const ownerConvId = restoreOwner ? groupKeyOf(restoreOwner) : gkey;
+      const win = !a.windowId && normalizeUrl(a.url) === homePageUrl()
+        ? await createDefaultSession(ownerConvId)
+        : ensureSession(a.windowId, { ownerConvId, url: a.url });
       // origin 决定新标签抢不抢用户前台：人点「＋」/点影子标签/切设备 → 抢（不受跟随开关影响）；
       // agent 的 local_browser_tabs(op=new) → 只动 agent 指针，视图由 execCommand 末尾按跟随决定。
       attachWindowToConv(gkey, win.id, { active: true, origin: ctx.origin });
@@ -6699,7 +6747,18 @@ async function runCommand(command, a, gkey, ctx) {
       return { ok: true, id: win.id, ...convWindowsPayload(conv) };
     }
     case "tab.close": {
-      detachWindowFromConv(gkey, normalizeObjectId(a.id));
+      const closeId = normalizeObjectId(a.id);
+      if (isNewtabId(closeId)) {
+        if (!syncEnabled()) return { ok: false, error: "无法连接默认页的服务端记录" };
+        const res = await fetch(`${serverSync.baseUrl.replace(/\/+$/, "")}/api/cobrowser/windows/close`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${serverSync.token}` },
+          body: JSON.stringify({ conversation_id: gkey, window_id: closeId }),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!res.ok) return { ok: false, error: "关闭默认页失败" };
+        detachWindowFromConv(gkey, closeId);
+      } else detachWindowFromConv(gkey, closeId);
       broadcastConvState(gkey);
       return { ok: true, ...convWindowsPayload(conv) };
     }
@@ -6782,6 +6841,9 @@ async function runCommand(command, a, gkey, ctx) {
       const w = getWindow(normalizeObjectId(a.windowId));
       if (!w) return { ok: false, error: `no such window: ${a.windowId}` };
       const target = groupKeyOf(a.conversationId != null ? a.conversationId : ctx.conversationId);
+      if (w.special === "newtab" && target !== w.ownerConversationId && !w.sharedWith.has(target)) {
+        return { ok: false, error: "默认页属于对话；请在目标对话新建默认页" };
+      }
       attachWindowToConv(target, w.id, { active: !!a.active, origin: ctx.origin });
       broadcastConvState(target);
       return { ok: true, window_id: globalWindowId(w.id), local_id: w.id, windowId: w.id, conversationId: target };
@@ -6874,12 +6936,16 @@ async function runCommand(command, a, gkey, ctx) {
         return { ok: false, error: "new_tab 与 window_id 互斥：要在指定窗口里导航就别传 new_tab" };
       }
       if (a.new_tab) {
-        win = createWindow({ ownerConvId: gkey, url: a.url, passive: false });
+        win = normalizeUrl(a.url) === homePageUrl() ? await createDefaultSession(gkey)
+          : createWindow({ ownerConvId: gkey, url: a.url, passive: false });
         attachWindowToConv(gkey, win.id, { active: true, origin: ctx.origin });
         broadcastConvState(gkey);
       } else {
         win = ctx.targetWin || (await resolveWindow(gkey, a.window_id, { origin: ctx.origin })).win;
         if (!win) return { ok: false, error: `no such window: ${a.window_id}` };
+      }
+      if (win.special === "newtab" && a.url && !a.action && normalizeUrl(a.url) !== homePageUrl()) {
+        win = openFromNewtab(win, a.url, ctx.origin, gkey);
       }
       if (isAgent) win.lastAgentAt = nowMs();
       const wc = win.view.webContents;
@@ -7250,7 +7316,7 @@ async function runCommand(command, a, gkey, ctx) {
       pruneDeadWindows();
       let win = activeWindowOf(gkey);
       if (!win && conv.windowIds.length) win = getWindow(conv.windowIds[0]);
-      if (!win) {
+      if (!win || win.special === "newtab") {
         return {
           ok: true,
           empty: true,
@@ -7323,7 +7389,7 @@ async function runCommand(command, a, gkey, ctx) {
         }
         return { ok: true, stopped: true };
       }
-      if (!win) {
+      if (!win || win.special === "newtab") {
         return {
           ok: true,
           empty: true,
@@ -7443,7 +7509,7 @@ async function runCommand(command, a, gkey, ctx) {
       const hadCreds = syncEnabled();
       if (a.executorId != null && String(a.executorId).trim()) {
         selfExecutorId = String(a.executorId).trim();
-        for (const [, w] of windows) if (!w.executorId) w.executorId = selfExecutorId;
+        for (const [, w] of windows) if (!w.executorId && w.special !== "newtab") w.executorId = selfExecutorId;
       }
       // 服务端同步凭据随身份一起注入（主进程自身没有用户 token）。渲染层在登录/换 token 时重注入。
       if (a.serverBaseUrl != null) serverSync.baseUrl = String(a.serverBaseUrl || "").trim();

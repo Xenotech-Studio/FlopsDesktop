@@ -14,6 +14,7 @@
 export function groupWindowsByExecutor(serverWindows) {
   const m = new Map();
   for (const w of serverWindows || []) {
+    if (w?.special === "newtab") continue;
     const eid = String(w?.executor_id || "").trim();
     if (!eid) continue;
     const cur = m.get(eid) || { count: 0, lastAt: 0 };

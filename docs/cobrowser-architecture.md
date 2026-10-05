@@ -697,16 +697,33 @@ CPU。取走时只要最新那张，被跳过的旧帧一并 ack（它们已过�
 
 ## 二十、默认页
 
-新标签使用稳定的逻辑地址 `flops://newtab`（UI「＋」与主进程无 URL 兜底一致）。执行端只在
-`normalizeUrl` 导航边界把它解析成本机 `cobrowser-home.html`；状态广播与 meta 上报还原逻辑地址，
-因此影子恢复和跨设备展示不依赖另一台机器的安装路径。明确传入的链接、`about:blank`、
-`showDocument` 跳转保持原含义；地址栏普通文本与默认页搜索都使用 Bing。
+默认页是窗口模型的显式例外：meta 保存 `special: "newtab"`、空 `executor_id`、不带设备前缀的
+`newtab-<16hex>` ID 和 `flops://newtab`。它属于对话，不属于执行端；同一台执行端上仍由
+`ensureSession` 保证同一 ID 至多一个实体，不同设备各建自己的实体，输入、主题、焦点互不干扰。
+
+- **创建**：UI「＋」和 agent 新开默认页均先写 `windows/open`，不传设备 ID；服务端不向任一
+  执行端推 `tab.new`。查看端进入或点击时才在自己的本机执行端恢复，重复读取不重复建实体。
+- **标签与路由**：`groupWindowsByExecutor` 跳过默认页；标签条通过 `special` 识别，使用完整的
+  `globalId` 匹配本机实体，不拼设备前缀，不显示运行设备。查看端点击它切回本机，不借用远端。
+  远端的 `conversation.activate` 带 `includeDefaultPages:false`，不会为远端查看额外创建默认页。
+  抓帧/推流对默认页返回空画面；若远端选中了默认页，查看端切回自己的副本，不共享其输入。
+- **导航**：搜索、地址栏输入或 agent 导航离开默认页时，保留默认页，在发起设备新建普通网页
+  标签。只有新网页绑定设备；两台设备同时搜索不会改写或争抢默认页。新网页沿用正常共享与中继。
+- **同步与回收**：默认页副本不向 `windows/sync` 上报 URL、标题或设备；服务端拒收默认页副本
+  的 upsert/removed。`env.identify` 也不回填设备。服务端单独维护 `cobrowser:newtabs:{uid}` 索引，
+  将有效默认页 ID 加入每个执行端的保留集合，执行端全量对账不拥有这个索引。
+- **关闭**：任一端显式关闭就是关闭共同标签（服务端仍负责 close/unshare 判定）。关闭端顺手
+  reap 本地实体；其他端在后续 meta 轮询看到标签消失，实体最长在下一次 60s 对账时回收，离线端
+  重连后收敛。单个副本的 GC/退出不会删 meta。Agent 的 `tab.close` 同样走服务端关闭路径。
+- **不可用与兼容**：本机执行端不可用时，桌面标签保留并提示本机不可用；不自动远端渲染。
+  无 Electron bridge 的环境沿用「需在 FlopsDesktop 运行」占位。旧的带设备 ID 的默认页记录
+  保留原身份和恢复语义，不在读取时迁移；新建默认页使用新模型。先升级服务端，再升级桌面端。
 
 页面是网页 WebContentsView 中的独立 HTML，无外部资源、无外壳 bundle。开发环境直接读
 `bridge/cobrowser-home.html`（外壳仍可跑 localhost:4000），webpack 同时生成
-`dist/cobrowser-home.html` 供打包环境加载。两种环境都离线可显示；回车后才联网搜索。
-`prefers-color-scheme` 跟随 Electron 的 `nativeTheme.themeSource`，适配外壳亮暗主题。
-
+`dist/cobrowser-home.html` 供打包环境加载。逻辑 URL 只在执行端导航边界解析为本机文件路径。
+两种环境都离线可显示已加载的页面；新建 meta 和命令通路仍需服务端。`prefers-color-scheme`
+跟随 Electron 的 `nativeTheme.themeSource`。未新增中继命令，继续使用白名单已有的命令与参数。
 
 ### 最后一个标签与模式退出
 
