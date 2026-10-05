@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from "react-dom";
 import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, Monitor, MonitorOff, AtSign, MoreVertical, Minus, LocateFixed, LocateOff, Network } from "lucide-react";
 import CobrowserRelayStats, { createRelayStats, recordRelayFrame, measureRelayRequest } from "./CobrowserRelayStats.jsx";
+import { supportsRelayVp9, createRelayVideoDecoder } from "../lib/cobrowserVideo.js";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import { cocoderListDevices, cocoderStatFile, isPathWithinRoot, pathDirname } from "../cocoder-ui-core/lib/cocoderFs.js";
 import { truncateMentionTitle } from "../utils/chatRefs.js";
@@ -9,7 +10,7 @@ import { useEscClaim } from "../lib/escClaimRegistry.js";
 import { useBrowserOcclusionClaim, useIsBrowserOccluded } from "../lib/browserOcclusionRegistry.js";
 import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
 import { useNativeViewportPresence } from "../lib/nativeViewportVisibility.js";
-import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget } from "../lib/cobrowserRouting.js";
+import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget, isDefaultPageTab } from "../lib/cobrowserRouting.js";
 import { flatTabBadgeNumber } from "../utils/workspaceFlatTabs.js";
 
 let relayTimingSequence = 0;
@@ -461,7 +462,8 @@ export default function CobrowserPane({
   const [agentBusy, setAgentBusy] = useState(false);
 
   const activeTab = tabs.find((t) => t.id === activeId) || null;
-  const remoteDefaultPage = isCross && activeTab?.special === "newtab";
+  const remoteDefaultPage = isCross && isDefaultPageTab(activeTab);
+  const legacyDefaultPage = isDefaultPageTab(activeTab) && activeTab?.special !== "newtab";
 
   /** 页面弹出的 JS 对话框（alert/confirm）。
    *
@@ -1127,6 +1129,7 @@ export default function CobrowserPane({
     // 且随 serverWindows/serverFetchedAt 更新自然重算，不需要额外 tick。
     const firstSeen = firstSeenLiveRef.current;
     for (const t of tabs) {
+      if (isDefaultPageTab(t) && t.special !== "newtab") continue;
       const gid = (t.globalId || `${targetDeviceId}:${t.id}`);
       if (seen.has(gid)) {
         firstSeen.delete(gid); // 已同步上去，不必再跟踪
@@ -1276,10 +1279,11 @@ export default function CobrowserPane({
 
   // A remote executor can select its own replica. Viewing that state must not share its input/page.
   useEffect(() => {
-    if (!remoteDefaultPage || !localCanHostBrowser || pendingFocus) return;
-    const tab = allTabs.find((t) => t.special === "newtab" && t.localId === activeId);
+    if ((!remoteDefaultPage && !legacyDefaultPage) || !localCanHostBrowser || pendingFocus) return;
+    const tab = allTabs.find((t) => t.special === "newtab" && t.localId === activeId) ||
+      allTabs.find((t) => t.special === "newtab");
     if (tab) onTabClick(tab);
-  }, [remoteDefaultPage, localCanHostBrowser, pendingFocus, allTabs, activeId, onTabClick]);
+  }, [remoteDefaultPage, legacyDefaultPage, localCanHostBrowser, pendingFocus, allTabs, activeId, onTabClick]);
 
   const defaultRestoreRef = useRef(false);
   useEffect(() => {
@@ -1991,6 +1995,20 @@ export default function CobrowserPane({
     void probeRtt();
     /** 推流不可用（老执行端 / screencast 起不来）→ 回落轮询。 */
     let legacy = false;
+    let codec = "jpeg";
+    let requestKeyframe = true;
+    let decoderFailures = 0;
+    let jpegSecondPump = false;
+    const video = createRelayVideoDecoder((frame, packet, decodeMs) => {
+      if (stopped || !canvasRef.current) return;
+      const canvas = canvasRef.current;
+      if (canvas.width !== frame.displayWidth) canvas.width = frame.displayWidth;
+      if (canvas.height !== frame.displayHeight) canvas.height = frame.displayHeight;
+      canvas.getContext("2d").drawImage(frame, 0, 0);
+      stats.frames++;
+      stats.decodeMs = decodeMs;
+      lastFrameRef.current = { cssW: packet.cssW, cssH: packet.cssH, imgW: frame.displayWidth, imgH: frame.displayHeight };
+    });
     /** 已绘制的最大 seq：两条 next 并发时乱序到达，旧帧直接丢。 */
     let drawnSeq = 0;
     /** 上一帧的 transportMs = 往返耗时 − 执行端自报的等待耗时（waitMs）。
@@ -2014,7 +2032,8 @@ export default function CobrowserPane({
           c.getContext("2d").clearRect(0, 0, c.width, c.height);
         } catch (_e) {}
       }
-      if (r.base64 && canvasRef.current && seq >= drawnSeq) {
+      if (r.codec !== "vp9" && r.base64 && canvasRef.current && seq >= drawnSeq) {
+        const decodeStarted = performance.now();
         drawnSeq = seq;
         const canvas = canvasRef.current;
         const img = new Image();
@@ -2027,6 +2046,7 @@ export default function CobrowserPane({
             if (canvas.height !== img.height) canvas.height = img.height;
             ctx.drawImage(img, 0, 0);
             stats.frames += 1;
+            stats.decodeMs = performance.now() - decodeStarted;
             lastFrameRef.current = { cssW: r.cssW || img.width, cssH: r.cssH || img.height, imgW: img.width, imgH: img.height };
           } catch (_e) {}
         };
@@ -2039,6 +2059,7 @@ export default function CobrowserPane({
         setActiveId(r.activeId || null);
         setAgentActiveId(r.agentActiveId || null);
       }
+      if (r.base64 && r.codec === "vp9") return video.decode(r);
     };
 
     // ── 回落路径：老执行端不认 frame.*，照旧 180ms 轮询 frame.grab ──
@@ -2065,21 +2086,24 @@ export default function CobrowserPane({
     };
 
     // ── 推流路径：两条 frame.next 并发长轮询，取到就画、取到就续 ──
+    let pumpId = 0;
     const pump = async () => {
+      const timingKey = `${requestKey}-frames-${++pumpId}`;
       while (!stopped && !legacy) {
         let raw;
         const tFetch = performance.now();
+        const timing = { requestKey: timingKey };
         try {
-          raw = await relay("frame.next", { timeout_ms: 400, ...(pendingTransport >= 0 ? { transport_ms: Math.round(pendingTransport) } : {}) });
+          raw = await relay("frame.next", { timeout_ms: 400, viewer_id: requestKey, codec, after_seq: video.sequence, keyframe: requestKeyframe, ...(pendingTransport >= 0 ? { transport_ms: Math.round(pendingTransport) } : {}) }, timing);
         } catch (_e) {
           await new Promise((res) => setTimeout(res, 300));
           continue;
         }
         if (stopped) return;
-        const elapsed = performance.now() - tFetch;
+        const elapsed = timing.rttMs ?? performance.now() - tFetch;
         const r = cmdPayload(raw);
         // 只有真带了帧的那一拍才有传输代价可言；空手而归的不报（它的耗时几乎全是长轮询等待）。
-        pendingTransport = r && r.base64 ? Math.max(0, elapsed - (Number(r.waitMs) || 0)) : -1;
+        pendingTransport = r && r.base64 ? Math.max(0, elapsed - (Number(r.waitMs) || 0) - (Number(r.codecPipelineMs) || 0)) : -1;
         if (!r) {
           // 中继本身失败（执行端掉线/非 2xx）：留住原因，缓一拍再试，别打成忙等。
           setRelayError(raw && raw.error ? String(raw.error) : "");
@@ -2088,12 +2112,29 @@ export default function CobrowserPane({
         }
         recordRelayFrame(stats, r, elapsed);
         // unchanged：这 400ms 里页面压根没动（静止页不产生合成帧）。不是错误，接着等下一帧。
-        applyResult(r, Number(r.seq) || 0);
+        if (codec === "vp9" && r.codec !== "vp9" && !r.empty) {
+          codec = "jpeg"; video.reset();
+          if (!jpegSecondPump) { jpegSecondPump = true; void pump(); }
+        }
+        try {
+          await applyResult(r, Number(r.seq) || 0);
+          if (r.base64 && r.codec === "vp9") { requestKeyframe = false; decoderFailures = 0; }
+        } catch (_error) {
+          video.reset(); requestKeyframe = true;
+          if (++decoderFailures >= 2) {
+            codec = "jpeg";
+            stats.fallbackReason = "查看端 VP9 解码失败";
+            if (!jpegSecondPump) { jpegSecondPump = true; void pump(); }
+          }
+        }
       }
     };
 
     void (async () => {
-      const raw = await relay("frame.start", { quality: 55, maxWidth: 1600, maxHeight: 1200 });
+      const supported = await supportsRelayVp9();
+      if (stopped) return;
+      const raw = await relay("frame.start", { quality: 55, maxWidth: 1600, maxHeight: 1200,
+        viewer_id: requestKey, codec: supported ? "vp9" : "jpeg" });
       const r = cmdPayload(raw);
       if (stopped) return;
       if (!r || !r.streaming) {
@@ -2105,18 +2146,21 @@ export default function CobrowserPane({
       }
       setRelayLegacy(false);
       recordRelayFrame(stats, r, null);
+      codec = r.codec === "vp9" ? "vp9" : "jpeg";
       applyResult(r, 0);
-      pump();
-      pump();
+      void pump();
+      // JPEG frames are independent. VP9 deltas must arrive and decode in order.
+      if (codec === "jpeg") { jpegSecondPump = true; void pump(); }
     })();
 
     return () => {
       stopped = true;
       if (timer) clearTimeout(timer);
       if (rttTimer) clearTimeout(rttTimer);
+      video.reset();
       // 退订：面板关掉/切走/换设备后执行端不该再为我们保持合成与编码。不等结果（fire-and-forget）。
       // 即便这条没送到，执行端的 idle 看门狗也会在 6s 后自行停流。
-      if (!legacy) void relay("frame.stop", {});
+      if (!legacy) void relay("frame.stop", { viewer_id: requestKey });
     };
   }, [isCross, paneActive, crossDeviceId, crossOffline, relay]);
 
@@ -2134,29 +2178,32 @@ export default function CobrowserPane({
   }, []);
   const onCanvasClick = useCallback(
     (e) => {
+      if (remoteDefaultPage || pendingFocus || !activeId) return;
       const { x, y } = canvasToPage(e);
-      relay("input.click", { x, y, clickCount: e.detail || 1, button: e.button === 2 ? "right" : e.button === 1 ? "middle" : "left" });
+      relay("input.click", { windowId: activeId, x, y, clickCount: e.detail || 1, button: e.button === 2 ? "right" : e.button === 1 ? "middle" : "left" });
     },
-    [relay, canvasToPage],
+    [relay, canvasToPage, remoteDefaultPage, pendingFocus, activeId],
   );
   const onCanvasWheel = useCallback(
     (e) => {
+      if (remoteDefaultPage || pendingFocus || !activeId) return;
       const { x, y } = canvasToPage(e);
-      relay("input.scroll", { x, y, dx: e.deltaX, dy: e.deltaY });
+      relay("input.scroll", { windowId: activeId, x, y, dx: e.deltaX, dy: e.deltaY });
     },
-    [relay, canvasToPage],
+    [relay, canvasToPage, remoteDefaultPage, pendingFocus, activeId],
   );
   const onCanvasKeyDown = useCallback(
     (e) => {
       e.preventDefault();
+      if (remoteDefaultPage || pendingFocus || !activeId) return;
       if (e.key && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        relay("input.type", { text: e.key });
+        relay("input.type", { windowId: activeId, text: e.key });
       } else {
-        relay("input.key", { type: "rawKeyDown", key: e.key, code: e.code, keyCode: e.keyCode });
-        relay("input.key", { type: "keyUp", key: e.key, code: e.code, keyCode: e.keyCode });
+        relay("input.key", { windowId: activeId, type: "rawKeyDown", key: e.key, code: e.code, keyCode: e.keyCode });
+        relay("input.key", { windowId: activeId, type: "keyUp", key: e.key, code: e.code, keyCode: e.keyCode });
       }
     },
-    [relay],
+    [relay, remoteDefaultPage, pendingFocus, activeId],
   );
 
   // 地址栏跟随当前 tab（非编辑态时）。

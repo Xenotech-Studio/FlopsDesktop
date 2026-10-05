@@ -37,6 +37,7 @@ const {
 } = require("electron");
 const settings = require("./settings");
 const cobrowserProxy = require("./cobrowserProxy");
+const videoCodec = require("./cobrowserCodec");
 
 // ── 页面对话框统一通道（方案 Z 最小版）──────────────────────────────────────
 /** 覆盖层用来「同步问主进程」的自定义协议。
@@ -122,6 +123,11 @@ const HOME_URL = "flops://newtab";
 
 function homePageUrl() {
   return pathToFileURL(path.join(chromeAppRoot(), app.isPackaged ? "dist" : "bridge", "cobrowser-home.html")).href;
+}
+
+// Include pre-neutral default-page entities during the migration/reap grace period.
+function isDefaultPageWindow(win) {
+  return !!win && (win.special === "newtab" || publicPageUrl(win.view.webContents.getURL()) === HOME_URL);
 }
 
 function publicPageUrl(url) {
@@ -220,7 +226,7 @@ function ensureCastHostWindow() {
 
 /** 这个 BrowserWindow 是不是投屏宿主？——main.js 的"隐藏所有窗口""有没有可见窗口"要排除它。 */
 function isCastHostWindow(w) {
-  return !!(w && castHostWin && !castHostWin.isDestroyed() && w === castHostWin);
+  return videoCodec.isCodecWindow(w) || !!(w && castHostWin && !castHostWin.isDestroyed() && w === castHostWin);
 }
 
 function destroyCastHostIfIdle() {
@@ -5593,6 +5599,7 @@ async function cdp(win, method, params) {
 // **背压是懒 ack 做的**：CDP 规定未 ack 的帧最多 3 张（实测正是 3 张后停推，补 ack 立即恢复）。
 // 我们**只在帧被取走时才 ack**，于是 Chromium 的产帧速率自动收敛到观看端的消费速率 ——
 // 看得慢就编得少，省的是执行端的 CPU。取走时把被跳过的旧帧一并 ack（它们已经没用了）。
+const VP9_BITRATES = [4000000, 2500000, 1500000, 900000, 600000];
 const FRAME_STREAM_IDLE_MS = 6000; // 这么久没人来取帧就自动停（面板关了/切走了/网断了）
 
 // ── 自适应画质（抄自 HoloViewerPy 的工程做法：发送端梯度 + 跟不上就降档）─────────────────
@@ -5634,6 +5641,9 @@ function streamStateOf(win) {
     win._frameStream = {
       /** 收到但还没 ack 的帧，最多 3 张（CDP 的在途上限）。取帧时取最后一张、ack 全部。 */
       pending: [],
+      clients: new Map(),
+      lastSource: null,
+      legacyPollAt: 0,
       /** 等帧的长轮询 resolver 列表。 */
       waiters: [],
       started: false,
@@ -5659,6 +5669,10 @@ function streamStateOf(win) {
 
 /** 当前档位折算出的真实抓帧参数。质量直接取档位值（不超过调用方上限），尺寸按 scale 缩。 */
 function effectiveCapture(st) {
+  // VP9 needs a clear source. Adapt its bitrate, not the text's spatial resolution.
+  if ([...st.clients.values()].some((client) => client.codec === "vp9")) {
+    return { quality: 90, maxWidth: st.opts.maxWidth, maxHeight: st.opts.maxHeight };
+  }
   const lv = FRAME_LADDER[Math.max(0, Math.min(FRAME_LADDER.length - 1, st.step))];
   return {
     quality: Math.min(st.opts.quality, lv.quality),
@@ -5686,6 +5700,7 @@ async function applyCaptureLadder(win) {
  *  降档先降质量（便宜、不重排），到底再降分辨率；升档反过来先恢复分辨率。
  *  返回 true 表示档位变了（调用方去重开 screencast）。 */
 function adaptFrameLadder(st) {
+  if ([...st.clients.values()].some((client) => client.codec === "vp9")) { st.delivered = 0; st.transportSum = 0; return false; }
   if (st.delivered < FRAME_ADAPT_WINDOW) return false;
   const avg = st.transportSum / st.delivered;
   const before = st.step;
@@ -5718,9 +5733,11 @@ function onScreencastFrame(win, params) {
     base64: params.data || "",
     seq: st.seq,
     at: nowMs(),
+    scrollY: Number(meta.scrollOffsetY) || 0,
     cssW: Math.round(Number(meta.deviceWidth) || 0),
     cssH: Math.round(Number(meta.deviceHeight) || 0),
   });
+  st.lastSource = st.pending[st.pending.length - 1];
   // 兜底：协议上限是 3，真多出来就把最旧的 ack 掉（宁可丢帧也不让队列长）。
   while (st.pending.length > 3) ackFrames(win, st.pending.splice(0, 1));
   const w = st.waiters.shift();
@@ -5772,6 +5789,8 @@ function stopFrameStream(win) {
       cdp(win, "Page.stopScreencast").catch(() => {});
     } catch (_e) {}
   }
+  for (const client of st.clients.values()) videoCodec.close(client.streamId);
+  st.clients.clear();
   ackFrames(win, st.pending.splice(0));
   for (const w of st.waiters.splice(0)) w();
   if (win._castHosted) {
@@ -5790,6 +5809,9 @@ function sweepIdleFrameStreams() {
   for (const [, win] of windows) {
     const st = win._frameStream;
     if (!st) continue;
+    for (const [id, client] of st.clients) {
+      if (nowMs() - client.at > FRAME_STREAM_IDLE_MS) { videoCodec.close(client.streamId); st.clients.delete(id); }
+    }
     if (noShell || nowMs() - st.lastPollAt > FRAME_STREAM_IDLE_MS) stopFrameStream(win);
     else any = true;
   }
@@ -5800,10 +5822,15 @@ function sweepIdleFrameStreams() {
 }
 
 /** 取一帧：有就立刻给，没有就等到 timeoutMs。返回 null = 这段时间内没有新帧（页面没动）。 */
-async function takeFrame(win, timeoutMs, transportMs) {
+async function takeFrame(win, timeoutMs, transportMs, client = null, keyframe = false) {
   const st = streamStateOf(win);
   st.lastPollAt = nowMs();
   const waitStart = nowMs();
+  // A joining viewer or a lost response can recover even when the page is static.
+  // Only independent JPEG sources may be skipped; encoded deltas are never skipped.
+  if (client && !st.pending.length && st.lastSource && (keyframe || st.lastSource.seq > client.sourceSeq)) {
+    return { ...st.lastSource, waitMs: 0 };
+  }
   if (!st.pending.length) {
     const ms = Math.max(0, Math.min(5000, Number(timeoutMs) || 0));
     if (ms > 0) {
@@ -5829,7 +5856,7 @@ async function takeFrame(win, timeoutMs, transportMs) {
   if (!st.pending.length) {
     // 这一拍没有新帧 = 页面静止。静止时不该停在运动期压下去的低画质上：
     // 隔一会儿就往回升一档，等用户停下来看清楚（升档本身只在真静止时发生，不会和降档打架）。
-    if (st.lastFrameAt && nowMs() - st.lastFrameAt > FRAME_IDLE_RESTORE_MS) {
+    if (![...st.clients.values()].some((c) => c.codec === "vp9") && st.lastFrameAt && nowMs() - st.lastFrameAt > FRAME_IDLE_RESTORE_MS) {
       const beforeIdle = st.step;
       st.step = Math.max(0, st.step - 1);
       st.delivered = 0;
@@ -5854,6 +5881,78 @@ async function takeFrame(win, timeoutMs, transportMs) {
   st.totalBytes += latest.base64.length;
   if (adaptFrameLadder(st)) void applyCaptureLadder(win);
   return latest;
+}
+
+/** Negotiate without adding relay commands: old cores already pass frame.* args.
+ * Each viewer owns an encoder chain; an old JPEG viewer cannot consume its deltas.
+ */
+async function frameClient(win, args) {
+  const st = streamStateOf(win);
+  const id = typeof args.viewer_id === "string" ? args.viewer_id.slice(0, 160) : "";
+  if (!id) { st.legacyPollAt = nowMs(); return null; }
+  let client = st.clients.get(id);
+  if (!client) {
+    if (st.clients.size >= 8) return null; // bounded resources; return JPEG to excess viewers
+    client = { streamId: crypto.randomBytes(12).toString("hex"), codec: "jpeg", seq: 0, sourceSeq: 0,
+      step: 0, samples: [], tail: Promise.resolve(), at: nowMs(), failed: false };
+    st.clients.set(id, client);
+  }
+  client.at = nowMs();
+  if (args.codec === "vp9" && client.codec !== "vp9" && !client.failed) {
+    try {
+      // Publish the promise before yielding so a second request cannot open twice.
+      if (!client.opening) client.opening = videoCodec.open(client.streamId);
+      await client.opening;
+      if (win._frameStream !== st || !st.clients.has(id)) { videoCodec.close(client.streamId); return null; }
+      client.codec = "vp9";
+      if (st.started) await applyCaptureLadder(win);
+    } catch (error) { client.failed = true; client.fallbackReason = String(error.message || error); }
+  } else if (args.codec === "jpeg" && client.codec === "vp9") {
+    client.codec = "jpeg";
+    videoCodec.close(client.streamId);
+    if (st.started) await applyCaptureLadder(win);
+  }
+  return client;
+}
+
+async function takeVideoFrame(win, client, args) {
+  // The viewer uses one pump. Serialize defensively on the executor as well.
+  const previous = client.tail;
+  let release;
+  client.tail = new Promise((resolve) => { release = resolve; });
+  await previous;
+  try {
+    if (!win._frameStream || client.codec !== "vp9") return null;
+    const recover = !!args.keyframe || Number(args.after_seq) !== client.seq;
+    const source = await takeFrame(win, args.timeout_ms == null ? 400 : args.timeout_ms, -1, client, recover);
+    if (!source || !win._frameStream) return null;
+    const feedback = Number(args.transport_ms);
+    if (Number.isFinite(feedback) && feedback >= 0 && feedback < 30000) {
+      client.samples.push(feedback);
+      if (client.samples.length >= FRAME_ADAPT_WINDOW) {
+        const avg = client.samples.reduce((sum, value) => sum + value, 0) / client.samples.length;
+        client.step = Math.max(0, Math.min(VP9_BITRATES.length - 1, client.step + (avg > 170 ? 1 : avg < 70 ? -1 : 0)));
+        client.samples = [];
+      }
+    }
+    try {
+      const encoded = await videoCodec.encode(client.streamId, source.base64, {
+        bitrate: VP9_BITRATES[client.step], keyframe: recover || client.seq === 0,
+        timestamp: (client.seq + 1) * 33333,
+      });
+      client.seq++;
+      client.sourceSeq = source.seq;
+      return { ...encoded, codec: "vp9", streamId: client.streamId, seq: client.seq,
+        cssW: source.cssW, cssH: source.cssH, scrollY: source.scrollY, waitMs: source.waitMs };
+    } catch (error) {
+      // Continue with this independent JPEG; never strand the viewer on a broken chain.
+      client.codec = "jpeg"; client.failed = true;
+      client.fallbackReason = String(error.message || error);
+      videoCodec.close(client.streamId);
+      if (win._frameStream) void applyCaptureLadder(win);
+      return { ...source, codec: "jpeg", fallbackReason: client.fallbackReason };
+    }
+  } finally { release(); }
 }
 
 /** 有上限的 CDP 调用：超时返回 `{__timeout: true}` 而**不抛错**。
@@ -7316,7 +7415,7 @@ async function runCommand(command, a, gkey, ctx) {
       pruneDeadWindows();
       let win = activeWindowOf(gkey);
       if (!win && conv.windowIds.length) win = getWindow(conv.windowIds[0]);
-      if (!win || win.special === "newtab") {
+      if (!win || isDefaultPageWindow(win)) {
         return {
           ok: true,
           empty: true,
@@ -7385,11 +7484,19 @@ async function runCommand(command, a, gkey, ctx) {
         // 停流要停**该对话的所有**窗口：标签切过好几次的话，流可能挂在别的窗口上。
         for (const wid of conv.windowIds) {
           const w = getWindow(wid);
-          if (w && w._frameStream) stopFrameStream(w);
+          if (w && w._frameStream) {
+            const st = w._frameStream;
+            if (a.viewer_id) {
+              const client = st.clients.get(a.viewer_id);
+              if (client) videoCodec.close(client.streamId);
+              st.clients.delete(a.viewer_id);
+            } else st.legacyPollAt = 0;
+            if (!st.clients.size && nowMs() - st.legacyPollAt > FRAME_STREAM_IDLE_MS) stopFrameStream(w);
+          }
         }
         return { ok: true, stopped: true };
       }
-      if (!win || win.special === "newtab") {
+      if (!win || isDefaultPageWindow(win)) {
         return {
           ok: true,
           empty: true,
@@ -7410,6 +7517,7 @@ async function runCommand(command, a, gkey, ctx) {
         const w = getWindow(wid);
         if (w && w !== win && w._frameStream) stopFrameStream(w);
       }
+      const client = await frameClient(win, a);
       const ok = await startFrameStream(win, a);
       if (!ok) return { ok: false, error: "screencast unavailable" };
       const wc = win.view.webContents;
@@ -7428,18 +7536,22 @@ async function runCommand(command, a, gkey, ctx) {
         const st = win._frameStream;
         if (!st) return {};
         const cap = effectiveCapture(st);
-        return { capQuality: cap.quality, capMaxWidth: cap.maxWidth, capStep: st.step };
+        return { codec: client?.codec || "jpeg", capQuality: cap.quality, capMaxWidth: cap.maxWidth, capStep: client?.codec === "vp9" ? client.step : st.step,
+          bitrate: client?.codec === "vp9" ? VP9_BITRATES[client.step] : null, fallbackReason: client?.fallbackReason || null };
       };
       if (command === "frame.start") return { ...base(), streaming: true, ...ladder() };
-      const f = await takeFrame(win, a.timeout_ms == null ? 400 : a.timeout_ms, a.transport_ms);
+      const f = client?.codec === "vp9" ? await takeVideoFrame(win, client, a)
+        : await takeFrame(win, a.timeout_ms == null ? 400 : a.timeout_ms, a.transport_ms);
       if (!f) return { ...base(), streaming: true, unchanged: true, base64: "", cssW: 0, cssH: 0, ...ladder() };
       // cssW/cssH：screencast 的 metadata 给的就是 CSS 像素视口，不必再 executeJavaScript 问一次
       // （老路径每帧都要问一次，虽只 ~1ms，但那是一次额外的渲染器往返）。
-      return { ...base(), streaming: true, base64: f.base64, seq: f.seq, cssW: f.cssW, cssH: f.cssH, waitMs: f.waitMs, ...ladder() };
+      return { ...base(), streaming: true, ...ladder(), ...f, sessionId: undefined, at: undefined };
     }
     // 远端输入：坐标为窗口 CSS 像素（远端已按 css 视口尺寸映射）。origin=user → turn-taking 视作用户。
     case "input.click": {
-      const win = await ensureActiveWindow(gkey);
+      const win = activeWindowOf(gkey);
+      if (!win || isDefaultPageWindow(win)) return { ok: false, error: "default page has no remote input" };
+      if (a.windowId && normalizeObjectId(a.windowId) !== win.id) return { ok: false, error: "input window changed" };
       if (!ensureDebugger(win)) return { ok: false, error: "debugger unavailable" };
       const x = Number(a.x) || 0;
       const y = Number(a.y) || 0;
@@ -7455,7 +7567,9 @@ async function runCommand(command, a, gkey, ctx) {
       }
     }
     case "input.move": {
-      const win = await ensureActiveWindow(gkey);
+      const win = activeWindowOf(gkey);
+      if (!win || isDefaultPageWindow(win)) return { ok: false, error: "default page has no remote input" };
+      if (a.windowId && normalizeObjectId(a.windowId) !== win.id) return { ok: false, error: "input window changed" };
       if (!ensureDebugger(win)) return { ok: false, error: "debugger unavailable" };
       try {
         await cdp(win, "Input.dispatchMouseEvent", { type: "mouseMoved", x: Number(a.x) || 0, y: Number(a.y) || 0 });
@@ -7465,7 +7579,9 @@ async function runCommand(command, a, gkey, ctx) {
       }
     }
     case "input.scroll": {
-      const win = await ensureActiveWindow(gkey);
+      const win = activeWindowOf(gkey);
+      if (!win || isDefaultPageWindow(win)) return { ok: false, error: "default page has no remote input" };
+      if (a.windowId && normalizeObjectId(a.windowId) !== win.id) return { ok: false, error: "input window changed" };
       if (!ensureDebugger(win)) return { ok: false, error: "debugger unavailable" };
       try {
         await cdp(win, "Input.dispatchMouseEvent", {
@@ -7481,7 +7597,9 @@ async function runCommand(command, a, gkey, ctx) {
       }
     }
     case "input.key": {
-      const win = await ensureActiveWindow(gkey);
+      const win = activeWindowOf(gkey);
+      if (!win || isDefaultPageWindow(win)) return { ok: false, error: "default page has no remote input" };
+      if (a.windowId && normalizeObjectId(a.windowId) !== win.id) return { ok: false, error: "input window changed" };
       if (!ensureDebugger(win)) return { ok: false, error: "debugger unavailable" };
       try {
         const type = ["keyDown", "keyUp", "rawKeyDown", "char"].includes(a.type) ? a.type : "keyDown";
@@ -7494,7 +7612,9 @@ async function runCommand(command, a, gkey, ctx) {
       }
     }
     case "input.type": {
-      const win = await ensureActiveWindow(gkey);
+      const win = activeWindowOf(gkey);
+      if (!win || isDefaultPageWindow(win)) return { ok: false, error: "default page has no remote input" };
+      if (a.windowId && normalizeObjectId(a.windowId) !== win.id) return { ok: false, error: "input window changed" };
       if (!ensureDebugger(win)) return { ok: false, error: "debugger unavailable" };
       try {
         await cdp(win, "Input.insertText", { text: String(a.text || "") });
