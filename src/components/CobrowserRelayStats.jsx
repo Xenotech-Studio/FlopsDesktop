@@ -91,7 +91,7 @@ export default function CobrowserRelayStats({ statsRef, deviceName, offline, act
       <summary title={`远端 · ${deviceName} · ${status}；点击查看链路统计`}>
         {offline ? <MonitorOff size={12} aria-hidden /> : <Monitor size={12} aria-hidden />}
         <span className="cobrowser-remote-name">远端 · {deviceName}</span>
-        <span>{sample && running ? `${sample.fps.toFixed(1)} fps · ${rate(sample.bandwidth)}` : "— fps · — KB/s"} · {ms(freshRtt ? sample.rttMs : null)}</span>
+        <span>{sample?.codec === "vp9" ? "VP9" : "JPEG"} · {sample && running ? `${sample.fps.toFixed(1)} fps · ${rate(sample.bandwidth)}` : "— fps · — KB/s"} · {ms(freshRtt ? sample.rttMs : null)}</span>
         {viewerBusy ? <span> · 查看端忙</span> : null}
         {status !== "推流" ? <span> · {status}</span> : null}
       </summary>

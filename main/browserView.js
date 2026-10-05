@@ -7530,7 +7530,7 @@ async function runCommand(command, a, gkey, ctx) {
       const base = () => ({
         ok: true,
         id: win.id,
-        mime: "image/jpeg",
+        mime: client?.codec === "vp9" ? "video/vp9" : "image/jpeg",
         url: wc.getURL(),
         title: wc.getTitle(),
         controlHolder: conv.controlHolder,

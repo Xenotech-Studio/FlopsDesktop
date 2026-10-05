@@ -77,6 +77,16 @@ app.whenReady().then(async () => {
         const continuing = await exec("frame.next", { codec, viewer_id, after_seq: lost.seq, keyframe: true });
         assert.equal(continuing.codec, "vp9");
         assert.ok(samples.some((s) => s.frameType === "delta"));
+        let idleSequence = continuing.seq;
+        for (let attempt = 0; attempt < 8; attempt++) {
+          const drain = await exec("frame.next", { codec, viewer_id, after_seq: idleSequence, timeout_ms: 400 });
+          if (!drain.base64) break;
+          idleSequence = drain.seq;
+        }
+        for (let attempt = 0; attempt < 5; attempt++) {
+          const idle = await exec("frame.next", { codec, viewer_id, after_seq: idleSequence, timeout_ms: 400 });
+          assert.ok(!idle.base64, "Static VP9 must have zero payload without an explicit keyframe request");
+        }
       }
       await exec("frame.stop", { viewer_id });
       report.push({ codec, samples, elapsed, fps: samples.length * 1000 / elapsed,
