@@ -1,4 +1,5 @@
 import { useComposerReferences } from '../flops-chat-ui/useComposerReferences.js';
+import { flopsRefsUnavailable, FLOPS_REFS_UNAVAILABLE_TEXT, requireReadableQueueMessage } from '../flops-chat-ui/flopsRefsState.js';
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { fetchRuntimeCoreOrV1 } from "../lib/runtimeCoreOrV1Fetch.js";
@@ -6918,6 +6919,11 @@ function ChatConversationPanel({
     // 内部 confirm-retry 路径豁免 loading bail：外层 catch 把 loading 清掉了但闭包里
     // loading 还是 true（state 异步未刷新），不豁免就被这行直接 return 掉。
     if (editedMessage === undefined && loading && !confirmNonLatestRegenerate) return;
+    const targetUser = messages.filter(m => m.role === 'user' && !m.isMeta)[afterUserIndex];
+    if (!reprocessTaskId && flopsRefsUnavailable(targetUser?.metadata)) {
+      onError?.(FLOPS_REFS_UNAVAILABLE_TEXT);
+      return;
+    }
 
     // 计时起点：编辑后重发（edit & resend）语义上等同一次新发送 → chat 口径开表。所有 early-return guard
     // 已过、本次必然起流。仅 edited 路径开表；纯回退 regenerate / 重新处理 不动（其口径由 confirm 弹窗的
@@ -7548,6 +7554,12 @@ function ChatConversationPanel({
         const raw = items[0];
         const headId = raw?.id;
         if (!headId) return null;
+        try {
+          requireReadableQueueMessage(raw);
+        } catch (error) {
+          window.alert(error.message);
+          return null;
+        }
         const del = await coreApi.deleteSendQueueItem({ conversationId: id, itemId: headId });
         if (!del?.removed) return null; // 被别端/别路径抢先认领
         setSendQueue((q) => q.filter((it) => it.id !== headId));
