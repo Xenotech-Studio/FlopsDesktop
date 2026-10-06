@@ -466,11 +466,34 @@ def prime_child_keys_from_parent(parent_conv: Dict[str, Any], k_user_bytes: Opti
     return decrypt_subagent_children_into_cache(parent_conv, parent_k)
 
 
-def decrypt_message_local(msg: Dict[str, Any], k_conv: bytes) -> Dict[str, Any]:
+def decrypt_message_local(msg: Dict[str, Any], k_conv: bytes | None) -> Dict[str, Any]:
     """每个 ciphertext 字段独立解；某字段坏不影响其他字段。"""
     if not isinstance(msg, dict):
         return msg
     out = dict(msg)
+    meta = msg.get("metadata")
+    if isinstance(meta, dict) and "flops_refs_ciphertext" in meta:
+        refs_meta = dict(meta)
+        refs_meta.pop("flops_refs", None)
+        try:
+            if k_conv is None:
+                raise ValueError("missing K_conv")
+            refs = json.loads(_aes_gcm_decrypt(
+                base64.b64decode(meta["flops_refs_ciphertext"], validate=True), k_conv,
+            ).decode("utf-8"))
+            if not isinstance(refs, list):
+                raise ValueError("flops_refs must be a JSON array")
+            refs_meta["flops_refs"] = refs
+            refs_meta.pop("flops_refs_ciphertext")
+            refs_meta.pop("flops_refs_decryption_error", None)
+        except Exception:
+            # 保留原密文以便重试；绝不能把失败视为 [] 再通过编辑回写。
+            refs_meta["flops_refs_decryption_error"] = (
+                meta.get("flops_refs_decryption_error") or "missing_key"
+            ) if k_conv is None else "decrypt_failed"
+        out["metadata"] = refs_meta
+    if k_conv is None:
+        return out
     for plain_key, ct_key in _ENCRYPTED_MSG_FIELDS:
         if ct_key not in out:
             continue
