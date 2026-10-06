@@ -1825,6 +1825,13 @@ class RuntimeService:
             except Exception:
                 # 解密失败：messages 保留 sentinel，UI 起码不崩
                 pass
+        # 缺钥/派生失败也给 Ref 独立错误状态；保留密文，renderer/CLI 不能误认成无引用。
+        if isinstance(conversation, dict) and isinstance(conversation.get("messages"), list):
+            from ...client.srp_client import decrypt_message_local
+            conversation["messages"] = [
+                decrypt_message_local(m, None) if isinstance(m, dict) else m
+                for m in conversation["messages"]
+            ]
         # [getconv-perf] 临时埋点：decrypt 段含 _prime_conv_crypto_caches + 逐条 decrypt_message_local + title。
         # http=远端往返(含远端 GET handler 自报的 ~0.1s)，decrypt=Core 本机解密。诊断完即删，勿 commit。
         _perf_dec_ms = (time.perf_counter() - _perf_dec0) * 1000.0
@@ -2071,7 +2078,7 @@ class RuntimeService:
             kconv = self._resolve_kconv_for_conv(self._load_session_or_raise(), conversation_id)
         except Exception:
             kconv = None
-        if kconv is not None and isinstance(result, dict) and isinstance(result.get("messages"), list):
+        if isinstance(result, dict) and isinstance(result.get("messages"), list):
             try:
                 from ...client.srp_client import decrypt_message_local
                 result["messages"] = [
@@ -2163,7 +2170,7 @@ class RuntimeService:
             kconv = self._resolve_kconv_for_conv(session, cid)
         except Exception:
             kconv = None
-        if kconv is not None and isinstance(result, dict) and isinstance(result.get("items"), list):
+        if isinstance(result, dict) and isinstance(result.get("items"), list):
             try:
                 from ...client.srp_client import decrypt_message_local
                 result["items"] = [
