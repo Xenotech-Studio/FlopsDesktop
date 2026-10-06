@@ -360,6 +360,7 @@ class ClientRemote:
         conversation_id: str,
         message: Any,
         flops_refs: Optional[Any] = None,
+        flops_ref_keys: Optional[Dict[str, bytes]] = None,
         k_conv_bytes: Optional[bytes] = None,
     ) -> Dict[str, Any]:
         """P2 待发队列入队（agent 在跑时用户发的消息）。加密对话：用 transport.pub 包 K_conv
@@ -367,10 +368,17 @@ class ClientRemote:
         body: Dict[str, Any] = {"message": message, "device_id": device_id}
         if flops_refs is not None and isinstance(flops_refs, list) and len(flops_refs) > 0:
             body["flops_refs"] = flops_refs
+        if flops_ref_keys and k_conv_bytes is None:
+            raise RuntimeErrorResponse(400, "加密对话只能引用到加密对话，请新建或切换到加密对话")
         if k_conv_bytes is not None:
             from .srp_client import fetch_transport_pubkey, wrap_kconv_for_wire
             pem = fetch_transport_pubkey(base_url, device_id)
             body["k_conv_wire"] = wrap_kconv_for_wire(k_conv_bytes, pem)
+            if flops_ref_keys:
+                body["flops_ref_credentials"] = [
+                    {"conversation_id": cid, "target_k_conv_wire": wrap_kconv_for_wire(key, pem)}
+                    for cid, key in flops_ref_keys.items()
+                ]
         return request_json(
             method="POST",
             base_url=base_url,
@@ -378,6 +386,20 @@ class ClientRemote:
             token=access_token,
             payload=body,
             extra_headers={"X-Flops-Device-Id": device_id},
+        )
+
+    def resolve_conversation_ref(
+        self, *, base_url: str, access_token: str, device_id: str,
+        conversation_id: str, ref: Dict[str, Any], k_conv_bytes: Optional[bytes] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"ref": ref}
+        if k_conv_bytes is not None:
+            from .srp_client import fetch_transport_pubkey, wrap_kconv_for_wire
+            body["k_conv_wire"] = wrap_kconv_for_wire(k_conv_bytes, fetch_transport_pubkey(base_url, device_id))
+        return request_json(
+            method="POST", base_url=base_url,
+            path=f"/api/conversations/{conversation_id}/refs/resolve", token=access_token,
+            payload=body, extra_headers={"X-Flops-Device-Id": device_id},
         )
 
     def get_send_queue(
@@ -638,6 +660,7 @@ class ClientRemote:
         replay_from: int = 0,
         timeout: int = 900,
         flops_refs: Optional[Any] = None,
+        flops_ref_keys: Optional[Dict[str, bytes]] = None,
         thinking_strength: Any = None,
         k_conv_bytes: Optional[bytes] = None,
         k_agent_bytes: Optional[bytes] = None,
@@ -681,9 +704,10 @@ class ClientRemote:
             and not continue_agent
             and flops_refs is not None
             and isinstance(flops_refs, list)
-            and len(flops_refs) > 0
         ):
             body["flops_refs"] = flops_refs
+        if flops_ref_keys and not subscribe_only and not continue_agent and k_conv_bytes is None:
+            raise RuntimeErrorResponse(400, "加密对话只能引用到加密对话，请新建或切换到加密对话")
         # thinking_strength 透传（发消息 / regenerate 均可），与 FlopsWeb chat_v2 body 对齐；
         # subscribe_only 续流不带。JS 未传时为 None，body 不附——不改变默认行为。
         if not subscribe_only and thinking_strength not in (None, ""):
@@ -700,6 +724,11 @@ class ClientRemote:
                 body["k_conv_wire"] = wrap_kconv_for_wire(k_conv_bytes, pem)
             if k_agent_bytes is not None:
                 body["k_agent_wire"] = wrap_kagent_for_wire(k_agent_bytes, pem)
+            if flops_ref_keys and not subscribe_only and not continue_agent:
+                body["flops_ref_credentials"] = [
+                    {"conversation_id": cid, "target_k_conv_wire": wrap_kconv_for_wire(key, pem)}
+                    for cid, key in flops_ref_keys.items()
+                ]
         payload = json.dumps(body).encode("utf-8")
         req = urllib.request.Request(
             url=url,

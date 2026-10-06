@@ -217,6 +217,7 @@ contextBridge.exposeInMainWorld("flopsCore", {
   setConversationAgent: (payload) => ipcRenderer.invoke("core:chat:setConversationAgent", payload),
   setConversationTitle: (payload) => ipcRenderer.invoke("core:chat:setConversationTitle", payload),
   /** P2 待发队列：agent 在跑时用户发消息排队 / 立刻穿插（经 Core 代理远端 Flops，加密 wire 由 Core 现场算） */
+  resolveConversationRef: (payload) => ipcRenderer.invoke("core:chat:resolveConversationRef", payload),
   enqueueSendQueue: (payload) => ipcRenderer.invoke("core:chat:enqueueSendQueue", payload),
   getSendQueue: (conversationId) => ipcRenderer.invoke("core:chat:getSendQueue", conversationId),
   deleteSendQueueItem: (payload) => ipcRenderer.invoke("core:chat:deleteSendQueueItem", payload),

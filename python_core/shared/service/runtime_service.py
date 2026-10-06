@@ -1825,6 +1825,9 @@ class RuntimeService:
             except Exception:
                 # 解密失败：messages 保留 sentinel，UI 起码不崩
                 pass
+        if isinstance(conversation, dict) and conversation.get("encrypted"):
+            from ...client.srp_client import get_cached_kconv
+            conversation["locked_reason"] = None if get_cached_kconv(conversation_id) is not None else "missing_key"
         # 缺钥/派生失败也给 Ref 独立错误状态；保留密文，renderer/CLI 不能误认成无引用。
         if isinstance(conversation, dict) and isinstance(conversation.get("messages"), list):
             from ...client.srp_client import decrypt_message_local
@@ -2137,6 +2140,87 @@ class RuntimeService:
 
     # ---- P2 待发队列（agent 在跑时用户发消息排队 / 立刻穿插）。渲染端只传明文，
     #      加密对话的 k_conv_wire 由 core 现场算（同 chat_v2 自动附 wire 的范式）。----
+    def _resolve_flops_ref_keys(self, session: Session, current_id: str, refs: Any) -> Dict[str, bytes]:
+        """请求级旁路：取钥和包装留在 Core，renderer 与 Ref 中均不放密钥。"""
+        targets = {
+            str(ref.get("source", {}).get("conversation_id") or "").strip()
+            for ref in (refs if isinstance(refs, list) else [])
+            if isinstance(ref, dict) and ref.get("kind") in ("conversation_full", "conversation_message")
+            and isinstance(ref.get("source"), dict)
+        }
+        if not targets:
+            return {}
+        def meta(cid: str) -> Dict[str, Any]:
+            return self.client_remote.get_conversation_meta(
+                base_url=session.server_base_url, access_token=session.access_token,
+                device_id=session.device_id, conversation_id=cid,
+            )
+        current = meta(current_id)
+        keys: Dict[str, bytes] = {}
+        for cid in targets:
+            if not cid:
+                raise RuntimeErrorResponse(400, "引用缺少对话 ID")
+            target = current if cid == current_id else meta(cid)
+            if not target.get("encrypted"):
+                continue
+            if not current.get("encrypted"):
+                raise RuntimeErrorResponse(400, "加密对话只能引用到加密对话，请新建或切换到加密对话")
+            key = self._resolve_kconv_for_conversation(session, cid, meta=target)
+            if key is None or len(key) != 32:
+                raise RuntimeErrorResponse(400, "被引用对话已锁定，请解锁后重新引用")
+            keys[cid] = key
+        if keys and self._resolve_kconv_for_conversation(session, current_id, meta=current) is None:
+            raise RuntimeErrorResponse(400, "当前对话已锁定，请解锁后重试")
+        return keys
+
+    def resolve_conversation_ref(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        session = self._load_session_or_raise()
+        cid = str(payload.get("conversation_id") or "").strip()
+        ref = payload.get("ref")
+        if not cid or not isinstance(ref, dict):
+            raise RuntimeErrorResponse(400, "conversation_id and ref are required")
+        key = self._resolve_kconv_for_conversation(session, cid)
+        if key is None:
+            meta = self.client_remote.get_conversation_meta(
+                base_url=session.server_base_url, access_token=session.access_token,
+                device_id=session.device_id, conversation_id=cid,
+            )
+            if meta.get("encrypted"):
+                return {"success": False, "status": "credential_required", "error": "引用已锁定，请解锁后重试"}
+        result = self.client_remote.resolve_conversation_ref(
+            base_url=session.server_base_url, access_token=session.access_token,
+            device_id=session.device_id, conversation_id=cid, ref=ref,
+            k_conv_bytes=key,
+        )
+        if result.get("success") and result.get("encrypted") and key is not None:
+            import base64
+            from ...client.srp_client import _aes_gcm_decrypt, set_cached_kconv
+
+            target = str(ref.get("source", {}).get("conversation_id") or "")
+            meta = self.client_remote.get_conversation_meta(
+                base_url=session.server_base_url, access_token=session.access_token,
+                device_id=session.device_id, conversation_id=cid,
+            )
+            navigation_key = key if target == cid else None
+            for field in ("authorized_conversations_ciphertext", "subagent_children_ciphertext"):
+                scopes = meta.get("authorized_conversation_scopes")
+                scope = scopes.get(target) if isinstance(scopes, dict) else None
+                if field == "authorized_conversations_ciphertext" and scope is not None and (not isinstance(scope, list) or "read" not in scope):
+                    continue
+                try:
+                    values = json.loads(_aes_gcm_decrypt(base64.b64decode(meta[field]), key))
+                    candidate = base64.b64decode(values[target], validate=True)
+                    if len(candidate) == 32:
+                        navigation_key = candidate
+                        break
+                except Exception:
+                    continue
+            if navigation_key is not None:
+                set_cached_kconv(target, navigation_key)
+            elif self._resolve_kconv_for_conversation(session, target) is None:
+                return {"success": False, "status": "credential_required", "error": "引用已锁定，请重新引用"}
+        return result
+
     def enqueue_send_queue(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         session = self._load_session_or_raise()
         cid = str(payload.get("conversation_id") or "").strip()
@@ -2144,6 +2228,7 @@ class RuntimeService:
             raise RuntimeErrorResponse(400, "conversation_id is required")
         message = payload.get("message")
         flops_refs = payload.get("flops_refs")
+        ref_keys = self._resolve_flops_ref_keys(session, cid, flops_refs)
         return self.client_remote.enqueue_send_queue(
             base_url=session.server_base_url,
             access_token=session.access_token,
@@ -2151,6 +2236,7 @@ class RuntimeService:
             conversation_id=cid,
             message=message,
             flops_refs=flops_refs if isinstance(flops_refs, list) else None,
+            **({"flops_ref_keys": ref_keys} if ref_keys else {}),
             k_conv_bytes=self._resolve_kconv_for_conv(session, cid),
         )
 
@@ -6826,7 +6912,7 @@ class RuntimeService:
         flops_refs = None
         if isinstance(payload, dict):
             _raw_refs = payload.get("flops_refs")
-            if isinstance(_raw_refs, list) and len(_raw_refs) > 0:
+            if isinstance(_raw_refs, list):
                 flops_refs = _raw_refs
 
         if subscribe_only:
@@ -6876,6 +6962,7 @@ class RuntimeService:
             if not conversation_id:
                 raise RuntimeErrorResponse(502, "Failed to create conversation")
 
+        ref_keys = self._resolve_flops_ref_keys(session, conversation_id, flops_refs) if not continue_agent else {}
         after_user_index = payload.get("after_user_index")
         if after_user_index is not None:
             try:
@@ -6894,6 +6981,7 @@ class RuntimeService:
             continue_agent=continue_agent,
             after_user_index=after_user_index,
             flops_refs=flops_refs,
+            **({"flops_ref_keys": ref_keys} if ref_keys else {}),
             thinking_strength=thinking_strength,
             k_conv_bytes=self._resolve_kconv_for_conv(session, conversation_id),
             k_agent_bytes=self._resolve_kagent_for_conv(session, conversation_id),

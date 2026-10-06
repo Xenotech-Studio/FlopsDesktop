@@ -299,6 +299,12 @@ def build_handler(
                 return
 
             try:
+                if path.startswith("/core/chat/conversations/") and path.endswith("/refs/resolve"):
+                    cid = path[: -len("/refs/resolve")].rsplit("/", 1)[-1]
+                    merged = dict(payload) if isinstance(payload, dict) else {}
+                    merged["conversation_id"] = cid
+                    _json_response(self, 200, service.resolve_conversation_ref(merged))
+                    return
                 if path.startswith("/core/chat/conversations/") and path.endswith("/send_queue"):
                     conv_id = path[: -len("/send_queue")].rsplit("/", 1)[-1]
                     if not conv_id:
