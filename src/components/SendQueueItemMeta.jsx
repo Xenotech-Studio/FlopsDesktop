@@ -1,3 +1,5 @@
+import { ConversationRefChip } from "../flops-chat-ui/ConversationReferences.jsx";
+import { isConversationRef } from "../flops-chat-ui/conversationReferences.js";
 import React from "react";
 import { describeRefChip } from "../utils/chatRefs.js";
 
@@ -35,6 +37,7 @@ export default function SendQueueItemMeta({ refs, attachments }) {
         ),
       )}
       {refList.map((ref, i) => {
+        if (isConversationRef(ref)) return <ConversationRefChip key={ref.key || `r-${i}`} refData={ref} />;
         const { fullTitle, label, subtitle, isPointer, icon } = describeRefChip(ref);
         return (
           <span

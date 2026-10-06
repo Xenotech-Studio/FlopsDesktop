@@ -1,3 +1,5 @@
+import '../flops-chat-ui/conversationReferences.css';
+import { ConversationReferencesProvider, ConversationReferenceButton } from "../flops-chat-ui/ConversationReferences.jsx";
 import { useComposerReferences } from '../flops-chat-ui/useComposerReferences.js';
 import { flopsRefsUnavailable, FLOPS_REFS_UNAVAILABLE_TEXT, requireReadableQueueMessage } from '../flops-chat-ui/flopsRefsState.js';
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -1262,6 +1264,17 @@ function ChatConversationPanel({
   const prevWelcomeFocusTickRef = useRef(welcomeFocusTick);
   const lastHandledWelcomeSkipTokenRef = useRef(0);
   const skipWelcomeEntranceForTabRemountRef = useRef(false);
+  const conversationRefsApi = useMemo(() => ({
+    list: async () => (await coreApi.listConversations()).conversations || [],
+    load: async id => {
+      const result = await coreApi.getConversation(id, { markRead: false });
+      if (!result?.conversation) throw new Error('对话已删除或不可访问');
+      return result.conversation;
+    },
+    currentEncrypted: async () => Boolean(panelId && (await coreApi.getConversationMeta(panelId)).conversation?.encrypted),
+    resolve: ref => coreApi.resolveConversationRef({ conversation_id: panelId, ref }),
+    open: id => onOpenConversation?.(id),
+  }), [coreApi, panelId, onOpenConversation]);
   const { beginRef: beginComposerRef, insertRef: insertRefIntoComposer } = useComposerReferences({
     composerRef, recordsRef: refDataByKeyRef, scope: panelId, formatTitle: truncateMentionTitle,
   });
@@ -6963,7 +6976,7 @@ function ChatConversationPanel({
       return sliced.map((m, i) => {
         if (i !== keepThroughIdx || m.role !== "user") return m;
         const nextMeta = { ...(m.metadata || {}) };
-        if (Array.isArray(editedFlopsRefs) && editedFlopsRefs.length > 0) {
+        if (Array.isArray(editedFlopsRefs)) {
           nextMeta.flops_refs = editedFlopsRefs;
         } else {
           delete nextMeta.flops_refs;
@@ -7040,7 +7053,7 @@ function ChatConversationPanel({
                   // 补回窗口前缀的 user 数还原成绝对序号（取经 FlopsWeb），否则窗口没含开头时会回退过早。
                   { after_user_index: afterUserIndex + (messageWindowMeta?.userCountBefore || 0) }),
               ...(editedMessage !== undefined ? { message: editedMessage } : {}),
-              ...(Array.isArray(editedFlopsRefs) && editedFlopsRefs.length > 0
+              ...(Array.isArray(editedFlopsRefs)
                 ? { flops_refs: editedFlopsRefs }
                 : {}),
               ...(thinkingStrength ? { thinking_strength: thinkingStrength } : {}),
@@ -7339,8 +7352,10 @@ function ChatConversationPanel({
    *  message 与普通发送同构：有图时是 text + image_url 的多模态数组，续发/穿插原样喂给模型。
    *  opts.overrideText：程序化入队一条纯文本（show_visual 图卡忙态回注），不读/不清 composer、
    *  不带附件与引用。无该字段时行为不变（含被直接当事件回调用、收到 Event 对象的情形）。 */
+  const queueSubmitPendingRef = useRef(false);
   const enqueueMessage = useCallback(async (opts) => {
     const id = String(panelId || "").trim();
+    if (queueSubmitPendingRef.current) return;
     if (!id || !coreApi?.enqueueSendQueue) return;
     const overrideText =
       opts && typeof opts.overrideText === "string" ? opts.overrideText.trim() : "";
@@ -7359,6 +7374,7 @@ function ChatConversationPanel({
     const outbound = buildChatOutboundMessage(editorText, queueableImages);
     const queuedText = extractQueueText(outbound);
     const queuedAttachments = extractQueueAttachments(outbound);
+    queueSubmitPendingRef.current = true;
     const tempId = `tmp-${Date.now()}`;
     setSendQueue((q) => [
       ...q,
@@ -7371,12 +7387,7 @@ function ChatConversationPanel({
         pending: true,
       },
     ]);
-    if (!isOverride) {
-      composerRef.current?.clear?.();
-      refDataByKeyRef.current = new Map();
-      // 只清掉被带进队列的图片；非图片附件（服务端入队会丢）留在待发行里随下次真实发送走
-      removePendingAttachmentsByIds(queueableRaw.map((a) => a.id));
-    }
+
     try {
       const data = await coreApi.enqueueSendQueue({
         conversation_id: id,
@@ -7384,6 +7395,14 @@ function ChatConversationPanel({
         ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
       });
       const newId = data?.id;
+      if (!isOverride && panelIdRef.current === id
+        && (composerRef.current?.getText() || '').trim() === editorText
+        && JSON.stringify(composerRef.current?.getRefKeys() || []) === JSON.stringify(editorRefKeys)) {
+        composerRef.current?.clear?.();
+        refDataByKeyRef.current = new Map();
+        // 只清掉被带进队列的图片；非图片附件（服务端入队会丢）留在待发行里随下次真实发送走
+        removePendingAttachmentsByIds(queueableRaw.map((a) => a.id));
+      }
       setSendQueue((q) =>
         q.map((it) =>
           it.id === tempId
@@ -7400,7 +7419,7 @@ function ChatConversationPanel({
     } catch (e) {
       setSendQueue((q) => q.filter((it) => it.id !== tempId));
       onError?.(e?.message || String(e));
-    }
+    } finally { queueSubmitPendingRef.current = false; }
   }, [coreApi, panelId, onError, pendingAttachments, removePendingAttachmentsByIds]);
   /* enqueueMessage 定义在图卡回注 effect 之后：那边只能经 ref 取最新闭包（入 deps 会踩 TDZ） */
   const enqueueMessageRef = useRef(enqueueMessage);
@@ -8381,6 +8400,7 @@ function ChatConversationPanel({
 
   if (showWelcomeChrome) {
     return (
+      <ConversationReferencesProvider api={conversationRefsApi}>
       <FlowDocItemMetaProvider conversationId="" fetchItemName={fetchFlowDocItemName}>
         <div
           ref={emptyStageRef}
@@ -8396,6 +8416,7 @@ function ChatConversationPanel({
             onRemove={handleRemoveAttachment}
             className="attachment-row-empty"
           />
+          <ConversationReferenceButton existingRefs={() => refDataByKeyRef.current} onPick={insertRefIntoComposer} />
           <div className="composer-empty-row">
             <DesktopChatComposerPill
               composerRef={composerRef}
@@ -8482,12 +8503,14 @@ function ChatConversationPanel({
           </div>
         </div>
       </FlowDocItemMetaProvider>
+      </ConversationReferencesProvider>
     );
   }
 
   return (
     <FlowDocItemMetaProvider conversationId={panelId} fetchItemName={fetchFlowDocItemName}>
     {/* 提到最外层：composer（.chat-composer-wrap，在 .chat-area 之外）里的 ref pill 也要能跳 Cocoder */}
+    <ConversationReferencesProvider key={panelId} api={conversationRefsApi}>
     <CocoderRefContext.Provider value={openCocoderRef}>
     {/* 与 openCocoderRef 同一个工作区判定：让工具卡在点击前就知道跳不跳得动，跳不动改做降级动作 */}
     <CocoderWorkspaceContext.Provider value={isCocoderPathInWorkspace}>
@@ -9194,6 +9217,7 @@ function ChatConversationPanel({
                   }
                 />
               </div>
+              <ConversationReferenceButton existingRefs={() => refDataByKeyRef.current} onPick={insertRefIntoComposer} />
               {isActive ||
               (showTokenUsageInChat && panelId && !bootLoading && (usageStats || composerContextMeter)) ? (
                 <div className="chat-composer-model-agent-row">
@@ -9360,6 +9384,7 @@ function ChatConversationPanel({
     />
     </CocoderWorkspaceContext.Provider>
     </CocoderRefContext.Provider>
+    </ConversationReferencesProvider>
     </FlowDocItemMetaProvider>
   );
 }
