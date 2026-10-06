@@ -14,6 +14,11 @@ import FloatBallOverlay from "./components/FloatBallOverlay.jsx";
 import FloatBallQuickChatOverlay from "./components/FloatBallQuickChatOverlay.jsx";
 import CobrowserChromeRoot from "./components/CobrowserChromeRoot.jsx";
 import CobrowserDeviceBar from "./components/CobrowserDeviceBar.jsx";
+// DEV ONLY：今天空态仪表盘 4 变体截图原型，选型落地后把这行和下面的分支一起删掉
+// Keep the screenshot harness out of production bundles.
+const AgendaOverviewHarness = process.env.NODE_ENV !== "production"
+  ? require("./components/AgendaOverviewHarness.jsx").default
+  : null;
 import WelcomeDialog from "./components/WelcomeDialog.jsx";
 import EncryptionReloginOverlay from "./components/EncryptionReloginOverlay.jsx";
 import SettingsTab from "./components/SettingsTab.jsx";
@@ -3082,6 +3087,7 @@ const floatBallRoute = (() => {
     if (raw === "float-ball-quick" || raw === "/float-ball-quick") return "quick";
     if (raw === "cobrowser-chrome" || raw === "/cobrowser-chrome") return "cobrowser-chrome";
     if (raw === "cobrowser-device" || raw === "/cobrowser-device") return "cobrowser-device";
+    if (process.env.NODE_ENV !== "production" && (raw === "dev-harness-agenda" || raw === "/dev-harness-agenda")) return "dev-harness-agenda";
     return null;
   } catch (_e) {
     return null;
@@ -3101,6 +3107,9 @@ if (floatBallRoute === "ball") {
   // 内建浏览器「chrome view」：独立 WebContentsView，只挂浏览器自有 UI（⋮ 菜单 / 设置弹窗），
   // 不加载整个 <App/>。见 components/CobrowserChromeRoot.jsx 与 main/browserView.js 的 chromeView。
   root.render(<CobrowserChromeRoot />);
+} else if (floatBallRoute === "dev-harness-agenda") {
+  // DEV ONLY：隔离截图页，不走登录/真实项目数据。见 components/AgendaOverviewHarness.jsx。
+  root.render(<AgendaOverviewHarness />);
 } else {
   // Desktop 安全网：把残余的 `<a download>` 下载改走主进程（原生保存 + 关窗不中断）。
   installDownloadInterceptor();
