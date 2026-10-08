@@ -1,3 +1,4 @@
+import ExternalReferenceCard from "./ExternalReferenceCard";
 import { webApiGranted, webApiGrantSelection } from "../../main/cobrowserWebApiGrants.js";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -226,6 +227,7 @@ export default function CobrowserPane({
   paneActive = true,
   /** 把拼好的 flops_ref 插进 composer（宿主的 insertReadyRef）。缺省时不渲染引用入口。 */
   onInsertRef = null,
+  onInsertExternalReference = null,
   /** 分栏宽度/模式切换的重排信号（父级拖拽分隔条或切 mode 时自增），驱动锚点重新 setBounds 跟手 */
   reflowSignal = 0,
   /** 会话（用于跨机检测：session.device_id = 本机 executor id；并拉取在线执行端能力） */
@@ -507,11 +509,14 @@ export default function CobrowserPane({
   const occluded = presence.occluded || occludedByClaim;
   /** 网页 showDocument 请求的确认卡（见下方 showDoc 一节）：与 JS 弹窗同款，也要原生视图让位。 */
   const [showDocCard, setShowDocCard] = useState(null);
+  const [externalRefBusy, setExternalRefBusy] = useState(false);
   const stillReason = pendingDialog
     ? `dialog:${dialogKey}`
     : showDocCard
       ? `showdoc:${showDocCard.requestId}`
-      : occluded
+      : externalRefBusy
+        ? "external-reference"
+        : occluded
         ? "overlay"
         : "";
 
@@ -3026,6 +3031,9 @@ export default function CobrowserPane({
         ) : null}
         {/* 网页 showDocument 请求的确认卡（未永久授权的站点）。与 JS 弹窗同一张皮：
             来源 / 路径 / 核对结果 / 执行端下拉（页面没说在哪台就默认与标签页同一台，可改）/ 授权档位。 */}
+        <ExternalReferenceCard browser={browser} conversationId={conversationId} windowId={activeTab?.id}
+          active={!!paneActive && !isCross} blocked={!!pendingDialog || !!showDocCard}
+          onInsert={onInsertExternalReference} onBusy={setExternalRefBusy} />
         {showDocCardVisible ? (
           <div className="cobrowser-jsdialog" role="alertdialog" aria-modal="true">
             <div className="cobrowser-jsdialog-card cobrowser-showdoc-card" tabIndex={-1}>
@@ -3059,7 +3067,7 @@ export default function CobrowserPane({
                 >
                   <option value="once">仅本次</option>
                   <option value="showDocument">永远允许此站点打开本地路径</option>
-                  <option value="all-current">永远允许此站点的当前全部操作（不含未来新增）</option>
+                  <option value="all-current">永远允许当前全部操作（打开路径、插入引用；不含未来新增）</option>
                 </select>
               </label>
               <div className="cobrowser-jsdialog-actions">

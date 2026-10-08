@@ -345,12 +345,12 @@ export default function CobrowserSettingsModal({ onClose = () => {}, initialPage
           ) : null}
           {page === "security" ? (
           <section className="cobrowser-settings-section">
-            <h3 className="cobrowser-settings-section-title">网页打开本地路径的授权</h3>
+            <h3 className="cobrowser-settings-section-title">网页 API 授权</h3>
             <p className="cobrowser-settings-desc">
               网页可以调用 <code className="settings-code-inline">window.flops.showDocument({"{ uri }"})</code>{" "}
               请求在 Cocoder 里打开本地文件或文件夹。默认每次都会弹确认卡；在卡上选了「永远允许此站点」的站点会记在这里，
               之后它的请求不再询问、直接执行（路径仍必须落在 Cocoder 已打开的工作区内，否则会弹目录选择框）。
-              撤销后下次请求恢复询问。授权仅包含确认时列出的操作，未来新增能力需要另行授权。
+              撤销后下次请求恢复询问。insertReference 可将外部引用插入当前草稿，每次仍需确认目标。授权仅包含确认时列出的操作，未来新增能力需要另行授权。
             </p>
             {grantsSupported ? (
               webGrants.length === 0 ? (
@@ -361,7 +361,7 @@ export default function CobrowserSettingsModal({ onClose = () => {}, initialPage
                     <li key={g.origin} className="cbset-grant">
                       <code className="settings-code-inline cbset-grant-origin">{g.origin}</code>
                       <span className="cbset-grant-scope">
-                        {normalizeWebApiScopes(g.scopes).map((scope) => scope === "showDocument" ? "打开本地路径" : scope).join("、")}
+                        {normalizeWebApiScopes(g.scopes).map((scope) => scope === "showDocument" ? "打开本地路径" : scope === "insertReference" ? "插入外部引用" : scope).join("、")}
                       </span>
                       <button type="button" className="cbset-btn" onClick={() => void revokeWebGrant(g.origin)}>
                         撤销

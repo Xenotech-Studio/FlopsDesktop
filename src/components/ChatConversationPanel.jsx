@@ -1,3 +1,4 @@
+import { insertExternalReferenceIntoComposer } from "../utils/insertExternalReference";
 import '../flops-chat-ui/conversationReferences.css';
 import { ConversationReferencesProvider, ConversationReferenceButton } from "../flops-chat-ui/ConversationReferences.jsx";
 import { useComposerReferences } from '../flops-chat-ui/useComposerReferences.js';
@@ -1356,6 +1357,14 @@ function ChatConversationPanel({
     },
     [insertRefIntoComposer],
   );
+  // Bridge insertion uses the same visible-pill/onReady lifecycle as native references.
+  const externalRefScope = useRef(panelId);
+  externalRefScope.current = panelId;
+  const insertExternalReference = useCallback((ref, isCurrent) => insertExternalReferenceIntoComposer(ref, {
+    isCurrent: () => isActiveRef.current && externalRefScope.current === panelId && isCurrent(),
+    getConversation: () => coreApi.getConversationMeta(panelId),
+    composer: composerRef, records: refDataByKeyRef, insertRef: insertRefIntoComposer,
+  }), [panelId, coreApi, insertRefIntoComposer]);
   const chatBottomRef = useRef(null);
   const virtualMessageListRef = useRef(null);
   const olderScrollRestoreRef = useRef(null);
@@ -8872,6 +8881,7 @@ function ChatConversationPanel({
             leadSwitcher={leftPaneLeadSwitcher}
             paneActive={isActive}
             onInsertRef={insertReadyRef}
+            onInsertExternalReference={insertExternalReference}
             reflowSignal={cowriterPaneEffectiveWidthPx}
             session={session}
             onNavStateChange={onCobrowserNavStateChange}

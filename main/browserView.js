@@ -36,6 +36,23 @@ const {
   nativeTheme,
 } = require("electron");
 const settings = require("./settings");
+const { createExternalReferenceRequests } = require("./externalReferenceRequests");
+const externalRequests = createExternalReferenceRequests({
+  notify: (requests) => {
+    const wc = getMainWindow()?.webContents;
+    try { if (wc && !wc.isDestroyed()) wc.send("browser:externalReferences", requests); } catch (_) {}
+  },
+  grants: (origin) => settings.webApiGranted(settings.readWindowCloseSetting().cobrowserWebApiGrants, origin, "insertReference"),
+  saveGrant: (origin) => settings.writeWindowCloseSetting({ cobrowserWebApiGrants: settings.normalizeWebApiGrants([
+    ...(settings.readWindowCloseSetting().cobrowserWebApiGrants || []),
+    { origin, scopes: ["insertReference"], grantSchemaVersion: 2, at: Date.now() },
+  ]) }),
+  isCurrent: (context) => {
+    const win = windows.get(context.windowId);
+    return !!win && !win.view.webContents.isDestroyed() && win._navSeq === context.documentId
+      && win.view.webContents.mainFrame.url === context.documentUrl;
+  },
+});
 const { consumedNewtabs, consumeNewtab } = require("./cobrowserNewtabConsumption");
 const cobrowserProxy = require("./cobrowserProxy");
 const videoCodec = require("./cobrowserCodec");
@@ -3648,6 +3665,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
 
   const view = new WebContentsView({
     webPreferences: {
+      preload: path.join(__dirname, "..", "bridge", "cobrowserWebApiPreload.js"),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -3748,6 +3766,9 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
     });
   } catch (_e) {}
 
+  wc.on("destroyed", () => externalRequests.abort(win.id, true));
+  wc.on("render-process-gone", () => externalRequests.abort(win.id, true));
+
   // 被动窗口：站点 window.open / target=_blank → 不弹独立 OS 窗口，纳入注册表作为“被动窗口”，
   // 客观归属本机，主观第一归属沿用父窗的 owner 对话，并挂进该对话的窗口列 + 设为活动。
   try {
@@ -3807,6 +3828,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
   wc.on("did-start-navigation", (details) => {
     const d = details && typeof details === "object" ? details : {};
     if (d.isMainFrame === false || d.isSameDocument) return;
+    externalRequests.abort(win.id);
     win._lastNavStartAt = nowMs();
     win._navSeq += 1;
   });
@@ -4202,6 +4224,7 @@ function destroyWindow(wid, { forget = false } = {}) {
   if (forget && win.special !== "newtab") markWindowRemoved(wid, win.ownerConversationId);
   // 挂起的对话框请求先放行：windows.delete 之后 nonce 查不到该窗口，那些同步 XHR 就再也
   // 等不到应答了（虽然页面正在销毁，但 promise 会一直悬着）。
+  externalRequests.abort(wid, true);
   clearDialogTimer(win);
   abortDialogWaiters(wid);
   cancelWaitsForWindow(wid);
@@ -4709,7 +4732,13 @@ const WEB_API_JS = (nonce) => `(function () {
       .then(function (j) { return j && typeof j === 'object' ? j : { success: false, reason: 'bad-response' }; })
       .catch(function () { return { success: false, reason: 'unavailable' }; });
   }
-  var api = Object.freeze({ version: 1, showDocument: showDocument });
+  function insertReference(params) {
+    try {
+      if (!window.__flopsReferenceBridge) return Promise.resolve({ success: false, reason: 'unavailable' });
+      return window.__flopsReferenceBridge.insert(params).catch(function () { return { success: false, reason: 'unavailable' }; });
+    } catch (e) { return Promise.resolve({ success: false, reason: 'invalid_params' }); }
+  }
+  var api = Object.freeze({ version: 1, showDocument: showDocument, insertReference: insertReference });
   try { Object.defineProperty(window, 'flops', { value: api, writable: false, configurable: false, enumerable: false }); }
   catch (e) { window.flops = api; }
 })()`;
@@ -7986,6 +8015,22 @@ function destroyAll() {
 
 // ── 渲染层 IPC ───────────────────────────────────────────────────────────────
 function registerIpcHandlers(ipcMain) {
+  ipcMain.handle("browser:insertReference", (event, raw) => {
+    const win = [...windows.values()].find(w => w.view.webContents === event.sender);
+    const frame = event.senderFrame;
+    if (!win || !frame || frame !== event.sender.mainFrame) return { success: false, reason: "forbidden" };
+    let origin;
+    try { origin = new URL(frame.url).origin; } catch (_) { return { success: false, reason: "forbidden" }; }
+    if (!/^https?:\/\//.test(origin)) return { success: false, reason: "forbidden" };
+    return externalRequests.request(raw, { windowId: win.id, documentId: win._navSeq,
+      documentUrl: frame.url, origin, conversationId: presentingConvKeyForWindow(win.id) });
+  });
+  // Never expose host decisions through browser:command / executor relay / webpage preload.
+  ipcMain.handle("browser:externalReferenceAction", (event, payload) => {
+    if (event.sender !== getMainWindow()?.webContents || event.senderFrame !== event.sender.mainFrame) return { success: false, reason: "forbidden" };
+    try { return payload?.action === "list" ? externalRequests.list() : externalRequests.action(payload); }
+    catch (_) { return { success: false, reason: "unavailable" }; }
+  });
   ipcMain.handle("browser:command", async (_e, payload) => {
     const p = payload && typeof payload === "object" ? payload : {};
     try {

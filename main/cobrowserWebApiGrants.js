@@ -1,6 +1,6 @@
 // 主进程与 renderer 共用的纯授权策略；不依赖 Electron、文件系统或用户设置。
 // 当前可授权的 API；新增 API 只能加入此表，不能修改历史通配符快照。
-const COBROWSER_WEB_API_SCOPES = Object.freeze(["showDocument"]);
+const COBROWSER_WEB_API_SCOPES = Object.freeze(["showDocument", "insertReference"]);
 const LEGACY_WEB_API_SCOPES = Object.freeze(["showDocument"]);
 const WEB_API_GRANT_SCHEMA_VERSION = 2;
 

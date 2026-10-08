@@ -76,25 +76,15 @@ test('explicit scopes, origin isolation, malformed records and duplicate merge',
   }
 });
 
-test('future release: old wildcard stays frozen; new all-current is an explicit snapshot', () => {
-  // Simulate adding an API to the production catalog, without changing the historical catalog.
-  const source = fs.readFileSync(path.join(root, 'main/cobrowserWebApiGrants.js'), 'utf8')
-    .replace('COBROWSER_WEB_API_SCOPES = Object.freeze(["showDocument"])',
-      'COBROWSER_WEB_API_SCOPES = Object.freeze(["showDocument", "insertReference"])');
-  const module = { exports: {} };
-  vm.runInNewContext(source, { module, URL });
-  const future = module.exports;
-  assert.deepEqual(plain(future.COBROWSER_WEB_API_SCOPES), ['showDocument', 'insertReference']);
-  const old = [{ origin, scopes: ['*'] }];
-  const snapshot = policy.webApiGrantSelection('all-current');
-  assert.equal(future.webApiGranted(old, origin, 'showDocument'), true);
-  assert.equal(future.webApiGranted(old, origin, 'insertReference'), false);
-  assert.equal(future.webApiGranted([{ origin, ...snapshot }], origin, 'insertReference'), false);
-  const next = future.webApiGrantSelection('all-current');
-  assert.deepEqual(plain(next), { grantSchemaVersion: 2, scopes: ['showDocument', 'insertReference'] });
-  assert.equal(future.webApiGranted([{ origin, ...next }], origin, 'insertReference'), true);
+test('new all-current stores the explicit current catalog; old snapshots remain restricted', () => {
+  const old = [{ origin, grantSchemaVersion: 2, scopes: ['showDocument'] }];
+  assert.equal(policy.webApiGranted(old, origin, 'insertReference'), false);
+  const next = policy.webApiGrantSelection('all-current');
+  assert.deepEqual(next, { grantSchemaVersion: 2, scopes: ['showDocument', 'insertReference'] });
+  assert.equal(policy.webApiGranted([{ origin, ...next }], origin, 'insertReference'), true);
+  assert.equal(policy.webApiGranted([{ origin, ...next }], origin, 'futureApi'), false);
   next.scopes.pop();
-  assert.equal(future.COBROWSER_WEB_API_SCOPES.length, 2, 'selection is a copy');
+  assert.equal(policy.COBROWSER_WEB_API_SCOPES.length, 2);
 });
 
 test('settings lazily read legacy grants, write explicit v2 and preserve other settings', t => {
@@ -118,12 +108,13 @@ test('real IPC handler accepts old wildcard and new explicit grants, rejects unk
     { origin, ...policy.webApiGrantSelection('all-current') },
     { origin, ...policy.webApiGrantSelection('showDocument') },
   ]) {
+    settings.writeWindowCloseSetting({ cobrowserWebApiGrants: [] });
     const result = grant(null, request);
     assert.equal(result.error, undefined);
     const stored = JSON.parse(fs.readFileSync(file, 'utf8')).cobrowserWebApiGrants;
     assert.equal(stored[0].grantSchemaVersion, 2);
-    assert.deepEqual(stored[0].scopes, ['showDocument']);
-    assert.equal(settings.webApiGranted(stored, origin, 'insertReference'), false);
+    assert.deepEqual(stored[0].scopes, request.scopes || ['showDocument']);
+    assert.equal(settings.webApiGranted(stored, origin, 'insertReference'), !!request.scopes?.includes('insertReference'));
   }
   const before = fs.readFileSync(file, 'utf8');
   assert.ok(grant(null, { origin, scopes: ['showDocument'], grantSchemaVersion: 99 }).error);
@@ -150,6 +141,6 @@ test('renderer uses shared policy and confirmation submits explicit scopes while
     await confirm();
     assert.equal(opened.length, 1, 'showDocument still executes');
     assert.equal(opened[0][4], selection !== 'once', 'existing response masking is preserved');
-    assert.deepEqual(calls, selection === 'once' ? [] : [{ origin, grantSchemaVersion: 2, scopes: ['showDocument'] }]);
+    assert.deepEqual(calls, selection === 'once' ? [] : [{ origin, grantSchemaVersion: 2, scopes: selection === 'all-current' ? ['showDocument', 'insertReference'] : ['showDocument'] }]);
   }
 });

@@ -1,4 +1,4 @@
-# Cobrowser Web API：`window.flops.showDocument`
+# Cobrowser Web API：`window.flops`
 
 > 给**网页开发者 / 适配 agent** 看的对外规范：在 Flops 内建浏览器（Cobrowser）里打开的网页，如何请求宿主
 > 「在 Cocoder 里打开一个本地文件或文件夹」。读完本文即可开发，不需要了解 Flops 内部实现。
@@ -37,7 +37,7 @@
 const canShowDocument = typeof window.flops?.showDocument === "function";
 ```
 
-对象是冻结的：`window.flops = Object.freeze({ version: 1, showDocument })`。`version` 目前为 `1`，
+对象是冻结的：`window.flops = Object.freeze({ version: 1, showDocument, insertReference })`。`version` 目前为 `1`，
 以后有不兼容变更时递增；新增字段/新方法不会递增。
 
 另外，**只有 `http:` / `https:` 页面能成功调用**：`file://`、`about:blank` 等来源的页面即使有这个对象，调用也会得到
@@ -142,7 +142,7 @@ Cocoder 自己的口径预检一次（文件能 stat、目录能 list），预�
 ### 5.2 永久授权
 
 用户在卡上选了「永远允许…」并点「打开」后，该 **origin**（`scheme://host[:port]`，http 与 https 分开算）被记在用户**本机**的
-Flops 设置里（内建浏览器设置 → 「安全」页 → 「网页打开本地路径的授权」，可撤销）。此后：
+Flops 设置里（内建浏览器设置 → 「安全」页 → 「网页 API 授权」，可撤销）。此后：
 
 - 该站点的调用**不弹卡**，直接按第 6 节的默认设备解析并执行；
 - 否定原因如实返回、无延迟（见 4.1）；
@@ -264,3 +264,24 @@ Flops 里的一个本地资源 = **设备 id + 机内路径**。网页通常只�
 | `window.flops.version` | 变更 |
 |---|---|
 | `1` | 首版：`showDocument`（本文） |
+
+
+## insertReference：插入外部资源引用（v1，阶段 1）
+
+完整接口契约、精确 schema、错误码与跨端协调清单见 [insertReference v1](./insert-reference-v1.md)。
+
+```js
+if (typeof window.flops?.insertReference === 'function') {
+  const result = await window.flops.insertReference({
+    schemaVersion: 1, provider: 'hololab', type: 'workflow_node',
+    resource: { uri: 'https://hololab.example/nodes/7' },
+    display: { title: '发布流程' },
+  });
+}
+```
+
+网页传 provider + type，Flops 生成 `external:<provider>:<type>`，禁止传任意 kind/原始 FlowRef。
+仅同机 Cobrowser 顶层 HTTP/HTTPS 页面可用；独立 `insertReference` scope，历史 `*` 不覆盖。
+用户每次确认当前目标后插入 composer 草稿，**不发送消息、不自动读取**；已授权站点也需确认目标。
+`window.flops.version` 仍为 1；加密会话目前返回 `encrypted_unavailable`。
+未知 provider 使用现有通用 FileText pill；访问/文档/图标声明可保存，但专用展示、点击与模型读取待跨端阶段 2。

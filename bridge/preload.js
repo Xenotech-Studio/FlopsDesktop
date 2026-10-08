@@ -45,6 +45,12 @@ contextBridge.exposeInMainWorld("flopsCore", {
   // 内建浏览器（browser use）：渲染层控制标签页/导航/锚点跟随；agent 侧走 python_core 反向通道。
   // conversationId：Cobrowser 每会话独立标签组（Phase 3）；传空 → 全局组（agent 无对话上下文时）。
   browser: {
+    externalReferenceAction: (payload) => ipcRenderer.invoke("browser:externalReferenceAction", payload),
+    onExternalReferences: (cb) => {
+      const listener = (_event, requests) => cb(requests);
+      ipcRenderer.on("browser:externalReferences", listener);
+      return () => ipcRenderer.removeListener("browser:externalReferences", listener);
+    },
     command: (command, args, conversationId) =>
       ipcRenderer.invoke("browser:command", { command, args, conversationId }),
     /** rect 可带 radius：原生视图的圆角（cobrowser 分栏铺满传 0，下两角交给主进程的反圆角遮罩）。 */
