@@ -9,9 +9,11 @@
 > (top frame only). `window.flops.showDocument({ uri | path, deviceId?, selection? })` asks the host to open that
 > local file/folder in the Cocoder workspace pane and resolves to `{ success, reason?, kind? }`. Shape mirrors LSP
 > `window/showDocument`. The user is asked to confirm (unless they granted the site permanently); the path must
-> lie inside a workspace root the user has opened in Cocoder. **Sites without a permanent grant receive every
-> negative result as `reason: "declined"`, delayed to ≥ 1.5 s** — error codes cannot be used to probe the local
-> filesystem. Details below (Chinese).
+> lie inside a workspace root the user has opened in Cocoder. **For sites without a permanent grant, business
+> denials after the request is pending are masked as `reason: "declined"`, with a ≥ 1.5 s floor measured from host
+> request handling. Preflight rejections, timeout, and page-side failures are not masked.** File success confirms
+> preflight and invocation of the file-open flow; directory success also waits for the tree callback, not final painting.
+> Input access or conversion may throw synchronously before fetch. Details below (Chinese).
 
 ---
 
@@ -37,7 +39,7 @@
 const canShowDocument = typeof window.flops?.showDocument === "function";
 ```
 
-对象是冻结的：`window.flops = Object.freeze({ version: 1, showDocument, insertReference })`。`version` 目前为 `1`，
+对象是冻结的；本文已提供的公开能力为 `showDocument`，`insertReference` 仍按提案管理（见文末），不作为可依赖能力。`version` 目前为 `1`，
 以后有不兼容变更时递增；新增字段/新方法不会递增。
 
 另外，**只有 `http:` / `https:` 页面能成功调用**：`file://`、`about:blank` 等来源的页面即使有这个对象，调用也会得到
@@ -49,7 +51,7 @@ const canShowDocument = typeof window.flops?.showDocument === "function";
 
 ```ts
 window.flops.showDocument(params: {
-  uri?: string;        // file URI，如 "file:///Users/me/proj/src/a.ts"；与 path 二选一，同时给时 uri 优先
+  uri?: string;        // file URI，如 "file:///Users/me/proj/src/a.ts"；非 null/undefined 时优先于 path，空串也优先
   path?: string;       // 绝对路径，如 "/Users/me/proj/src/a.ts" 或 "C:\\proj\\a.ts"
   deviceId?: string;   // 可选：路径所在的 Flops 执行端 id；不填 = 默认按"本标签页所在的设备"解析（见第 6 节）
   selection?: {        // 可选：打开后定位到的行范围，**零基**（同 LSP）
@@ -67,55 +69,64 @@ window.flops.showDocument(params: {
 
 | 参数 | 必填 | 规则 |
 |---|---|---|
-| `uri` / `path` | 二选一 | **必须是绝对路径**：POSIX（`/…`）、Windows 盘符（`C:\…` / `C:/…`）、或 `file:///…`（`file://localhost/…` 也可，其它主机名不收）。`file:` URI 会做百分号解码。相对路径、`~` 开头、别的 scheme（`https://…`）一律 `invalid-path`，**不会**去猜"相对于哪个根"。 |
+| `uri` / `path` | 二选一 | 先按 `uri != null` 选值：`uri` 只有缺省、`undefined` 或 `null` 时才退回 `path`；`uri: ""` 仍覆盖有效的 `path`，路径校验时返回 `invalid-path`。**必须是绝对路径**：POSIX（`/…`）、Windows 盘符（`C:\…` / `C:/…`）、或 `file:///…`（`file://localhost/…` 也可，其它主机名不收）。`file:` URI 会做百分号解码。相对路径、`~` 开头、别的 scheme（`https://…`）在路径校验时返回 `invalid-path`，**不会**去猜"相对于哪个根"；来源或限流检查可能先返回其它前置拒绝。 |
 | `deviceId` | 否 | 只在宿主**认识**这个设备时采纳（它得是用户可见的执行端）；不认识的 id 静默忽略、退回默认。见第 6 节。 |
 | `selection` | 否 | 只取 `start.line` 与 `end.line`（**零基**；`character` 目前忽略）。宿主把它换成编辑器的 1 基行号定位：`start.line = 4` → 定位到第 5 行。`end.line < start.line` 时按 `start.line`。格式不对 → 当作没传。对文件夹无意义、忽略。 |
 
-调用不会抛异常（内部已兜底）；所有失败都以 `success: false` + `reason` 回来。
+常规宿主否定结果以 `success: false` + `reason` 返回；`fetch` 返回的 Promise 链中的请求或 JSON 解析异常会转为
+`unavailable`。但参数属性读取、`String(uri/path/deviceId)` 转换和 URI 编码发生在该链之前，可能**同步抛异常**，
+此时甚至还没有返回 Promise。`selection` 的序列化/编码失败会被忽略，但读取 `selection` 属性本身不在这层兜底内。
+不要依赖“所有失败都不会抛异常”；调用方应按需用 `try/catch` 包住调用及 `await`，并传入普通字符串和数据对象。
 
 ---
 
 ## 4. 返回值与原因码
 
-### 4.1 ⚠️ 先读这一条：未授权站点看到的否定应答**一律是 `declined`，且至少延迟 1.5 秒**
+### 4.1 ⚠️ 先读这一条：仅挂起后的业务否定会按授权状态掩码
 
-宿主把站点分两种：
+失败分三类：
 
-- **未永久授权**（默认；用户每次都要在确认卡上点「打开」）：**任何**否定结果——路径不存在、不在工作区内、用户点了取消、
-  用户在目录选择框里取消——统一返回 `{ success: false, reason: "declined" }`，并且从调用到应答**不少于 1.5 秒**。
-- **已永久授权**（用户在确认卡上选过「永远允许此站点…」）：不弹卡、直接执行，否定原因**如实**返回（`not-found`、`outside-roots`…），也不加延迟。
+- **前置拒绝**：`unknown-window`、`forbidden`、`busy`、路径校验的 `invalid-path` 在挂起之前返回，所有站点都可能看到，不加统一掩码或 1.5 秒延迟。
+- **挂起后的业务否定**：未永久授权时（默认；用户每次都要在确认卡上点「打开」），路径不存在、不在工作区内、用户取消等
+  统一返回 `{ success: false, reason: "declined" }`，从宿主开始处理请求到应答**不少于 1.5 秒**。
+  已永久授权，或本次在卡上选择永久授权并点「打开」时，业务否定原因如实返回（`not-found`、`outside-roots`…），不加这层延迟。
+- **超时与页面侧失败**：挂起后 **180 秒**仍未完成裁决回执，显式返回 `timeout`，所有站点可见；页面侧 Promise 链失败返回
+  `unavailable`，解析出的 JSON 为 `null` 或非对象时返回 `bad-response`，均不受掩码影响。调用前的同步异常见第 3 节。
 
-这是刻意设计：否则任何网页都能用错误码/响应时间探测用户本机某个路径存不存在。所以：
+业务否定掩码旨在减少未授权网页通过错误码/响应时间探测本地路径的机会，不是对所有失败或所有时间差的统一隐藏。所以：
 
 - **不要**据错误码判断"文件是否存在"；
 - **不要**试图用错误码差异判断自己有没有被授权——授权是用户在 Flops 里的选择，网页不应关心，也拿不到可靠信号；
-- 未授权时收到 `declined` 只表示"这次没打开"，请按"用户没同意"处理（例如提示"请在 Flops 里确认"），不要重试轰炸。
+- 未授权时收到 `declined` 只表示"这次没打开"，不能断定用户点了取消；可提示"未打开，请检查 Flops 中的确认结果"，不要重试轰炸。
 
 ### 4.2 原因码表
 
 | `reason` | 谁返回 | 含义 | 网页怎么处理 |
 |---|---|---|---|
 | `invalid-path` | 宿主，立即 | `uri`/`path` 不是绝对路径 / `file:` URI，或两者都没给 | 修正调用；这是开发期错误 |
-| `forbidden` | 宿主，立即 | 页面不是 `http(s)` 来源，或请求不是来自本页面顶层文档 | 不可恢复；通常只在非 http(s) 页面出现 |
+| `forbidden` | 宿主，立即 | 顶层页面不是 `http(s)` 来源，或可解析的请求 referrer 来源与当前顶层来源不符 | 不可恢复；通常只在非 http(s) 页面出现 |
 | `busy` | 宿主，立即 | 本标签页已有一个请求在等用户裁决；或 1 分钟内超过 10 次 | 等上一个 Promise 结束再调；别并发/轮询 |
 | `unknown-window` | 宿主，立即 | 发起页面所在的浏览器标签页已不存在（极少见） | 不可恢复 |
-| `declined` | 宿主 | 用户取消（确认卡 / 目录选择框），**以及未授权站点的一切其它否定结果**（见 4.1） | 按"用户没同意"处理 |
+| `declined` | 宿主 | 用户取消（确认卡 / 目录选择框），**以及未授权请求挂起后的其它业务否定**；不含前置拒绝、超时和页面侧失败（见 4.1） | 提示本次未打开，不推断具体原因 |
 | `not-found` | 宿主（仅已授权站点可见） | 目标设备上不存在这个路径 | 提示用户 |
 | `outside-roots` | 宿主（仅已授权站点可见） | 路径不在用户已打开的 Cocoder 工作区根内。正常情况会先弹目录选择框让用户加根；用户加的根**不包含**目标时也回这个（根照样加了） | 提示用户先在 Cocoder 里打开对应文件夹 |
 | `not-accessible` | 宿主（仅已授权站点可见） | 路径存在，但目标设备上的 Flops 执行端拒绝读它（在执行端配置的工作区范围之外 / 无权限） | 提示用户检查执行端的工作区设置 |
 | `executor-offline` | 宿主（仅已授权站点可见） | 目标设备的 Flops 执行端此刻不在线，Cocoder 打不开它上面的文件 | 提示用户 |
-| `open-failed` | 宿主（仅已授权站点可见） | 打开前的预检失败但原因认不出（执行端返回了别的错误、服务器异常等） | 当作失败 |
+| `open-failed` | 宿主（仅已授权站点可见） | 打开前的预检失败但原因认不出（执行端返回了别的错误、服务器异常等），或文件夹树定位失败/等待树回执超时 | 当作失败 |
 | `unsupported-kind` | 宿主（仅已授权站点可见） | 路径存在但既不是普通文件也不是目录（socket、设备文件等） | 提示用户 |
-| `timeout` | 宿主 | **180 秒**内没有得到裁决（用户一直没点、或没有任何 Flops 界面在看这个标签页——比如页面是 agent 在后台开的） | 提示用户到 Flops 里确认后重试；所有站点都能看到这个码 |
-| `unavailable` | 页面侧脚本；宿主（仅已授权站点可见） | 请求根本发不出去（浏览器正在关闭等），或宿主里没有能执行它的界面组件 | 当作功能不可用 |
-| `bad-response` | 页面侧脚本 | 宿主应答不是合法 JSON（不应出现） | 当作失败 |
+| `timeout` | 宿主 | 挂起后 **180 秒**内没有完成裁决回执（用户未确认、没有查看界面、执行或回执未完成等）；不保证正在进行的界面操作已取消 | 检查 Flops 中的实际状态后再决定是否重试；所有站点都能看到这个码 |
+| `unavailable` | 页面侧脚本；宿主（仅已授权站点可见） | 页面侧请求或 JSON 解析的 Promise 链失败，或宿主里没有能执行它的界面组件；页面侧返回不受授权掩码影响 | 当作功能不可用 |
+| `bad-response` | 页面侧脚本 | 应答可解析为 JSON，但值为 `null` 或非对象；没有完整响应字段校验，数组也会通过对象判断 | 当作失败 |
 | `error` | 宿主（仅已授权站点可见） | 宿主执行时内部出错 | 当作失败 |
 
 成功：`{ success: true, kind: "file" | "dir" }`。
 
-**原子性**：`success: true` 意味着 Cocoder **确实**打开了那个文件 / 定位到了那个文件夹。宿主在切换左栏模式之前会先按
-Cocoder 自己的口径预检一次（文件能 stat、目录能 list），预检不过就**什么都不动**——用户仍停在你的页面上，你拿到的是
-上面那些原因码；不会出现"切到了 Cocoder 但什么都没打开"。
+**成功边界**：切换左栏模式前先按 Cocoder 文件接口预检（文件 stat、目录 list）。预检失败不进入后续切换/打开步骤，
+但此前经用户确认添加的工作区根不会回滚。文件返回 `success: true` 表示预检通过、已调用常驻标签/行定位的打开逻辑，
+通常会提交模式切换、标签和行定位状态；**不表示编辑器已读完文件或已完成高亮**。若预检期间工作区根发生变化，打开逻辑还可能拒开，
+其结果没有再次汇入文件的成功应答。文件树定位仅在开启自动定位偏好时发起，失败不改变文件成功结果。
+文件夹还会**等待目录树成功回执**：已找到目标、完成所需目录加载并提交展开/选中状态；滚动与提示的绘制另行调度，
+不保证页面收到成功时已呈现在屏幕上。树回执失败或等待超过 8 秒时返回业务失败，并尝试切回先前模式；不承诺完整 UI 事务回滚。
 
 ### 4.3 看不到结果的两种情况
 
@@ -145,7 +156,7 @@ Cocoder 自己的口径预检一次（文件能 stat、目录能 list），预�
 Flops 设置里（内建浏览器设置 → 「安全」页 → 「网页 API 授权」，可撤销）。此后：
 
 - 该站点的调用**不弹卡**，直接按第 6 节的默认设备解析并执行；
-- 否定原因如实返回、无延迟（见 4.1）；
+- 挂起后的业务否定原因如实返回、不加掩码延迟（见 4.1）；
 - 路径不在工作区根内时仍会弹「选择目录」框（授权覆盖"自动执行"，不覆盖"扩张工作区"）。
 
 授权粒度：`打开本地路径`（只覆盖本 API）或 `当前全部操作`（只覆盖用户确认时明确列出的 API）。
@@ -166,16 +177,16 @@ Flops 设置里（内建浏览器设置 → 「安全」页 → 「网页 API �
 工作区根的目录」框：
 
 - 目录路径框**预填目标所在目录**（传的是文件 → 上升到它的文件夹）；
-- 用户可以删掉末尾几段改成上级目录、或换设备，然后点「添加并打开」：该目录成为新的工作区根，目标随后按 5.4 的原子规则打开（`success: true`，
-  或预检失败的原因码）；用户选的目录不包含目标 → `outside-roots`（根照样加了，不切模式）；
+- 用户可以删掉末尾几段改成上级目录、或换设备，然后点「添加并打开」：该目录成为新的工作区根，目标随后按 4.2 的成功边界和 5.4 的步骤处理（`success: true`，
+  或业务失败，原因码仍按 4.1 掩码）；用户选的目录不包含目标 → 业务原因 `outside-roots`（根照样加了，不切模式）；
 - 用户取消 → `declined`。
 
 Flops **不会**自动把任何目录变成工作区根；这一步永远由用户决定。
 
 ### 5.4 打开后发生什么
 
-- **文件**：Flops 左栏切到 Cocoder，以常驻标签页打开该文件，并在目录树里定位到它（展开祖先、选中、滚到可见）；给了 `selection` 就滚动并高亮对应行。
-- **文件夹**：切到 Cocoder，在目录树里定位到该文件夹并展开它。
+- **文件**：预检通过后，Flops 发起左栏切到 Cocoder、以常驻标签页打开文件，并投递行定位（给了 `selection` 就使用该范围）。内容读取和滚动/高亮异步完成；开启「自动在文件树中定位」时还会发起树定位，API 不等待文件读取、行高亮或文件树定位完成。
+- **文件夹**：预检通过后切到 Cocoder，请求目录树加载、展开并选中目标，等待树回执后返回；此路径不受文件的自动树定位偏好控制。成功回执不等待最终滚动与绘制。
 - **你的网页不会被关掉**：Cobrowser 视图只是被隐藏，用户按 ⌘⌃← / 点左栏顶部的模式切换胶囊回到浏览器时，页面状态原样保留；
   你的 Promise 也照常在页面里 resolve。
 
@@ -223,14 +234,14 @@ Flops 里的一个本地资源 = **设备 id + 机内路径**。网页通常只�
         // deviceId 通常留空：按本标签页所在设备解析
       });
       if (res.success) {
-        msg.textContent = res.kind === "dir" ? "已在 Cocoder 中定位到文件夹" : "已在 Cocoder 中打开";
+        msg.textContent = res.kind === "dir" ? "Cocoder 目录树已处理定位请求" : "已向 Cocoder 提交文件打开请求";
         return;
       }
-      // 3. 失败处理：未授权站点只会看到 declined / busy / invalid-path / timeout 这几种
+      // 3. 失败处理：业务否定可被掩码；前置拒绝、timeout 和页面侧失败仍可见（见 4.1）
       switch (res.reason) {
-        case "declined":     msg.textContent = "未打开（用户未确认）"; break;
+        case "declined":     msg.textContent = "未打开，请检查 Flops 中的确认结果"; break;
         case "busy":         msg.textContent = "上一个请求还在等待确认"; break;
-        case "timeout":      msg.textContent = "等待确认超时，请到 Flops 里确认后重试"; break;
+        case "timeout":      msg.textContent = "请求超时，请先检查 Flops 中的实际状态"; break;
         case "invalid-path": msg.textContent = "路径不合法（需要绝对路径）"; break;
         case "not-found":    msg.textContent = "目标设备上不存在该路径"; break;         // 仅已授权站点可见
         case "outside-roots":msg.textContent = "路径不在已打开的工作区内"; break;       // 仅已授权站点可见
@@ -250,7 +261,7 @@ Flops 里的一个本地资源 = **设备 id + 机内路径**。网页通常只�
 - **只在用户手势里调用**。每次调用都可能弹确认卡；页面加载即调、定时调、循环调都是骚扰，而且会撞上 `busy` 限流（每标签页同时一个、每分钟 10 次）。
 - **等 Promise 结束再发下一个**。同一标签页上并发的第二个请求立即得到 `busy`。
 - **Promise 可能挂很久**：用户在看卡、在目录选择框里改路径，最长 **180 秒**才超时。UI 上给"正在等待确认"的状态，别当成卡死。
-- **不要用错误码做存在性探测**（第 4.1 节）。未授权站点拿到的一律是 `declined`；已授权站点虽然能看到 `not-found`，那是给它自己的开发者调试用的，不是探针接口。
+- **不要用错误码做存在性探测**（第 4.1 节）。未授权请求挂起后的业务否定统一为 `declined`，前置拒绝、超时和页面侧失败除外；已授权站点虽然能看到 `not-found`，那是给它自己的开发者调试用的，不是探针接口。
 - **只传绝对路径**。不要传相对路径然后期待宿主帮你拼；如果你只有相对路径，用你自己知道的项目根拼成绝对路径再传。
 - **`selection` 是零基的**（LSP 约定）。第 1 行 = `line: 0`。
 - **页面导航会中止挂起的请求**，页面不会收到任何结果；如果你在点击后要跳转，先等 Promise 结束。
@@ -266,9 +277,11 @@ Flops 里的一个本地资源 = **设备 id + 机内路径**。网页通常只�
 | `1` | 首版：`showDocument`（本文） |
 
 
-## insertReference：插入外部资源引用（v1，阶段 1）
+## insertReference：插入外部资源引用（提案，非已提供能力）
 
-完整接口契约、精确 schema、错误码与跨端协调清单见 [insertReference v1](./insert-reference-v1.md)。
+`insertReference` 与 `external:<provider>:<type>` **仍是提案，不作为已提供的对外能力**。工作区中的实现片段或
+能力检测结果不代表已发布契约。拟议 schema、错误码与跨端协调记录见 [insertReference v1](./insert-reference-v1.md)；
+以下仅为提案调用形状，不是接入承诺。
 
 ```js
 if (typeof window.flops?.insertReference === 'function') {
@@ -280,8 +293,8 @@ if (typeof window.flops?.insertReference === 'function') {
 }
 ```
 
-网页传 provider + type，Flops 生成 `external:<provider>:<type>`，禁止传任意 kind/原始 FlowRef。
-仅同机 Cobrowser 顶层 HTTP/HTTPS 页面可用；独立 `insertReference` scope，历史 `*` 不覆盖。
-用户每次确认当前目标后插入 composer 草稿，**不发送消息、不自动读取**；已授权站点也需确认目标。
-`window.flops.version` 仍为 1；加密会话目前返回 `encrypted_unavailable`。
-未知 provider 使用现有通用 FileText pill；访问/文档/图标声明可保存，但专用展示、点击与模型读取待跨端阶段 2。
+提案约定网页传 provider + type，由 Flops 生成 `external:<provider>:<type>`，不接受任意 kind/原始 FlowRef。
+拟限定同机 Cobrowser 顶层 HTTP/HTTPS 页面、独立 `insertReference` scope，历史 `*` 不覆盖。
+拟在用户每次确认当前目标后插入 composer 草稿，**不发送消息、不自动读取**；已授权站点也需确认目标。
+提案拟保持 `window.flops.version` 为 1，并以 `encrypted_unavailable` 表示加密会话不可用。
+通用 pill、声明保存以及专用展示、点击和模型读取的发布范围仍待跨端协调，不构成当前公开能力。
