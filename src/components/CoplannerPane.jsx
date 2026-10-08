@@ -401,8 +401,7 @@ export default function CoplannerPane({
                   const pid = tabCtxMenu.pid;
                   setTabCtxMenu(null);
                   if (!pid || !FLOWTASK_WEB_ORIGIN) return;
-                  const url = new URL(FLOWTASK_WEB_ORIGIN);
-                  url.searchParams.set('project', pid);
+                  const url = new URL(`/p/${encodeURIComponent(pid)}`, FLOWTASK_WEB_ORIGIN);
                   void coreApi.openExternal(url.toString());
                 }}
               >
