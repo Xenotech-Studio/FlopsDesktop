@@ -63,11 +63,20 @@ test('wrong conversation, cancellation, stale document, timeout and rate limit',
   for (let i = 0; i < 10; i++) { p = f.broker.request(raw({ requestId: 'r' + i }), context); f.action('cancel', { reason: 'declined' }); assert.equal((await p).reason, 'declined'); }
   assert.equal((await f.broker.request(raw({ requestId: 'r11' }), context)).reason, 'busy');
 });
-test('composer gate: no insertion into encrypted, unavailable or changed conversations', async () => {
+test('composer gate: unlocked encrypted insertion, missing-key refusal and target revalidation', async () => {
   const { insertExternalReferenceIntoComposer: insert } = await import('../src/utils/insertExternalReference.js');
   let current = true, calls = 0, resolve;
   const args = { isCurrent: () => current, getConversation: async () => ({ conversation: { encrypted: true } }), composer: { current: { getRefKeys: () => [] } }, records: { current: new Map() }, insertRef: () => { calls++; return true; } };
+  assert.equal((await insert({}, args)).reason, 'encrypted_unavailable'); // old Core: unknown unlock state
+  args.getConversation = async () => ({ conversation: { encrypted: true, locked_reason: 'missing_key' } });
   assert.equal((await insert({}, args)).reason, 'encrypted_unavailable');
+  args.getConversation = async () => ({ conversation: { encrypted: true, locked_reason: null } });
+  assert.equal((await insert({}, args)).outcome, 'inserted');
+  assert.equal(calls, 1); calls = 0;
+  args.getConversation = async () => ({ conversation: null });
+  assert.equal((await insert({}, args)).reason, 'unavailable');
+  args.getConversation = async () => { throw new Error('offline'); };
+  assert.equal((await insert({}, args)).reason, 'unavailable');
   args.getConversation = () => new Promise(r => { resolve = r; });
   const pending = insert({}, args); current = false; resolve({ conversation: {} });
   assert.equal((await pending).reason, 'cancelled'); assert.equal(calls, 0);

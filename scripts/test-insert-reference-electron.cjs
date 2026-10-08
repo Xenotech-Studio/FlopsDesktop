@@ -79,9 +79,12 @@ app.whenReady().then(async () => {
   await start(); assert.equal((await answer()).success, true); assert.equal(await host('window.__fixture.keys().length'), 1);
   await start({ requestId: 'dedup' }); await card(); await click('插入引用'); assert.equal((await answer()).outcome, 'already_present');
   await start({ requestId: 'cancel' }); await card(); await click('取消'); assert.equal((await answer()).reason, 'declined');
-  await host('window.__fixture.setMeta({encrypted:true})');
+  await host('window.__fixture.setMeta({encrypted:true,locked_reason:null})');
   await start({ requestId: 'encrypted', resource: { uri: 'https://example.com/private' } }); await card(); await click('插入引用');
-  assert.equal((await answer()).reason, 'encrypted_unavailable'); assert.equal(await host('window.__fixture.keys().length'), 1);
+  assert.equal((await answer()).outcome, 'inserted'); assert.equal(await host('window.__fixture.keys().length'), 2);
+  await host('window.__fixture.setMeta({encrypted:true,locked_reason:"missing_key"})');
+  await start({ requestId: 'locked', resource: { uri: 'https://example.com/locked' } }); await card(); await click('插入引用');
+  assert.equal((await answer()).reason, 'encrypted_unavailable'); assert.equal(await host('window.__fixture.keys().length'), 2);
   await start({ requestId: 'switch' }); await card();
   await host(`window.__fixture.setTarget({id:${JSON.stringify(wid)},active:false})`);
   assert.equal((await answer()).reason, 'cancelled');
@@ -90,7 +93,7 @@ app.whenReady().then(async () => {
   await start({ requestId: 'navigation' }); await card();
   await wc.loadURL(origin + '/next');
   await until(() => host('!document.querySelector("[role=alertdialog]")'), 'navigation cancels card');
-  assert.equal(await host('window.__fixture.keys().length'), 1);
+  assert.equal(await host('window.__fixture.keys().length'), 2);
   console.log('PASS navigation cancellation; no extra insertion');
   app.exit(0);
 }).catch(e => { console.error(e); app.exit(1); });

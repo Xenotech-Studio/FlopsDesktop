@@ -101,3 +101,40 @@ def test_main_get_uses_existing_login_cache_and_parent_key_paths(source, monkeyp
             assert view['metadata']['flops_refs'] == REFS
     finally:
         crypto.clear_cached_kconv()
+
+
+@pytest.mark.parametrize('source', ['blob', 'cache', 'parent', 'missing', 'bad_blob', 'prime_failure', 'plain'])
+def test_meta_reports_resolved_key_state_without_loading_messages(source):
+    """The lightweight admission endpoint must not trust a remote unlocked flag."""
+    crypto.clear_cached_kconv()
+    user_key = b'u' * 32
+    nonce = bytes(range(12))
+    blob = base64.b64encode(nonce + AESGCM(user_key).encrypt(nonce, KEY, None)).decode()
+    conv = {'id': 'meta-test', 'encrypted': source != 'plain', 'locked_reason': None}
+    if source in ('blob', 'bad_blob'):
+        conv['k_conv_blob'] = blob if source == 'blob' else 'damaged'
+    if source == 'cache':
+        crypto.set_cached_kconv('meta-test', KEY)
+    remote = Mock()
+    remote.get_conversation_meta.return_value = conv
+    session = SimpleNamespace(server_base_url='invalid', access_token='test', device_id='d',
+                              k_user_base64=base64.b64encode(user_key).decode())
+    def parent(*args):
+        if source == 'parent':
+            crypto.set_cached_kconv('meta-test', KEY)
+            return KEY
+        return None
+    service = SimpleNamespace(client_remote=remote, _load_session_or_raise=lambda: session,
+                              _resolve_child_kconv_via_parent=parent)
+    def prime(*args):
+        if source == 'prime_failure':
+            raise ValueError('unreadable key metadata')
+        RuntimeService._prime_conv_crypto_caches(service, *args)
+    service._prime_conv_crypto_caches = prime
+    try:
+        result = RuntimeService.get_conversation_meta(service, 'meta-test')['conversation']
+        assert result['locked_reason'] == (None if source in ('blob', 'cache', 'parent', 'plain') else 'missing_key')
+        remote.get_conversation.assert_not_called()
+        remote.get_conversation_meta.assert_called_once()
+    finally:
+        crypto.clear_cached_kconv()

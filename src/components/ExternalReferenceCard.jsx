@@ -73,7 +73,7 @@ export default function ExternalReferenceCard({ browser, conversationId, windowI
       <div className="cobrowser-jsdialog-title">网页请求插入引用到当前输入框</div>
       <p className="cobrowser-jsdialog-msg">{req.title}</p>
       <p className="cobrowser-jsdialog-hint" style={{ overflowWrap: 'anywhere' }}>来源：{req.origin}<br />目标：{req.uri}<br />类型：{req.kind}</p>
-      <p className="cobrowser-jsdialog-hint">外部网站声明，未经服务端验证。{req.hasSnapshot ? '包含网页提供的快照。' : '仅资源链接。'}仅插入草稿，不发送消息或读取网页。暂不支持加密会话。</p>
+      <p className="cobrowser-jsdialog-hint">外部网站声明，未经服务端验证。{req.hasSnapshot ? '包含网页提供的快照。' : '仅资源链接。'}仅插入草稿，不发送消息或读取网页。</p>
       {req.hasSnapshot && <details><summary>查看网页提供的快照</summary><pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: 180, overflowY: 'auto' }}>{req.snapshotText}</pre></details>}
       {!req.granted && <label><input type="checkbox" checked={remember} disabled={working} onChange={e => setRemember(e.target.checked)} />允许此来源插入引用（每次仍确认目标）</label>}
       <div className="cobrowser-jsdialog-actions">

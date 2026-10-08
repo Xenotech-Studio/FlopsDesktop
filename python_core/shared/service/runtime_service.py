@@ -1874,6 +1874,13 @@ class RuntimeService:
                 self._prime_conv_crypto_caches(session, conversation_id, conversation)
             except Exception:
                 pass
+            if conversation.get("encrypted"):
+                # Same unlock contract as get_conversation: prime resolves the local
+                # blob or parent-held child key; metadata alone is not proof of a key.
+                from ...client.srp_client import get_cached_kconv
+                conversation["locked_reason"] = (
+                    None if get_cached_kconv(conversation_id) is not None else "missing_key"
+                )
         return {"ok": True, "conversation": conversation}
 
     def get_subagent_view(self, payload: Dict[str, Any]) -> Dict[str, Any]:

@@ -84,7 +84,7 @@ URL 校验只是声明校验，不是 SSRF 防护：阶段 1 不执行网络访�
 2. `browser:insertReference` 主进程处理器检查实际 `event.senderFrame === sender.mainFrame`，并匹配受管理 Cobrowser WebContents；origin 从真实 frame URL 取得，只接收 HTTP/HTTPS 来源。iframe 不注入接口；同源脚本可使用父页面能力，不能把 iframe 当作同源脚本安全隔离边界。
 3. 入站必须有正在呈现此标签页的本机对话；绑定 window/document 导航代次、URL、origin、conversationId。网页不能选会话。每窗口至多一个在途请求、滚动一分钟最多 10 个新有效请求；每文档最多缓存 100 个请求 ID，满后 busy，不淘汰后重新插入。
 4. 独立本机 IPC 把请求下发给可信主窗口，确认卡列出来源、完整资源 URL、类型、可展开的完整快照和草稿限定。**始终逐次确认目标**；旧 `*` 没有 insertReference 权限。用户可单次批准，或勾选保存独立 `insertReference` scope；已授权站点仍显示目标确认卡。此策略有意比 showDocument 更严格。
-5. 只有真实主窗口主 frame 能调用 host 决策 IPC；不经过任意 executor `browser:command` 中继。点击确认后主进程再次验证文档身份，生成 ref；可信 renderer 核对目标仍活动并查询会话元数据。加密会话返回 `encrypted_unavailable`；删除/锁定/查询失败返回 unavailable。元数据异步返回后再次核对目标。
+5. 只有真实主窗口主 frame 能调用 host 决策 IPC；不经过任意 executor `browser:command` 中继。点击确认后主进程再次验证文档身份，生成 ref；可信 renderer 核对目标仍活动并查询会话元数据。Core 根据本地 K_conv 缓存（含本次从密钥包或父对话解析的密钥）补齐 locked_reason；已解锁加密会话允许插入，缺钥/未明确解锁返回 `encrypted_unavailable`（兼容旧错误码）；删除/非加密锁定/查询失败返回 unavailable。元数据异步返回后再次核对目标。
 6. 使用桌面端 `MiniSlateComposer` + 共享 `useComposerReferences` 的 begin/resolve/onReady 生命周期插入 pill；只有真实可见 pill 就绪才写入待发 refs map。已有同 key 的可见就绪 pill 返回 already_present。不会发送消息、改历史消息、自动读取或转发凭证。
 7. renderer 回执完成后网页 Promise 返回成功。导航开始/窗口关闭/取消/切换活动目标取消在途请求；180 秒未完成超时。已插入的草稿不会因网页离开而撤回。进程崩溃或 IPC 丢失时不能提供跨进程持久化的 exactly-once 保证；网页不能把“未收到成功”理解为“必然未插入”。
 
@@ -105,7 +105,7 @@ URL 校验只是声明校验，不是 SSRF 防护：阶段 1 不执行网络访�
 | cancelled | 页面/窗口/目标失效或操作已过期 |
 | timeout | 180 秒仍未完成 |
 | unavailable | 无当前本机目标、会话不可用、composer 未就绪、桥不可达或执行失败 |
-| encrypted_unavailable | 当前加密会话暂不支持此入口 |
+| encrypted_unavailable | 加密会话缺钥、未解锁，或 Core 未明确确认解锁；已解锁会话支持此入口 |
 
 早期校验/来源拒绝可能没有 requestId；完成 schema 校验后的请求响应带 requestId。错误不泄露 composer 正文或本地文件信息。
 
@@ -141,7 +141,7 @@ URL 校验只是声明校验，不是 SSRF 防护：阶段 1 不执行网络访�
 | backend 协议 | 所有 chat/edit/regenerate/send_queue/fork 入口统一校验 external 三段 kind 与 schema；不得仅凭 kind/source 认定可信；禁止外部数据落内建读取分支；统一大小限额（含重复快照） |
 | 来源凭据 | 设计认证提交/签发及消息入口验签；绑定用户、origin、描述摘要、版本；网页不得获取读取 bearer token；无凭据标 unverified，不能伪造 desktop_observed 获能力 |
 | backend 读取 | 整族读取提示 + 按 ref-ID 查描述的 resolver；snapshot 不可信文本，link_only 无隐式工具能力；public_https 单独授权/SSRF/重定向/大小限制；provider 适配器必须绑定受验证 origin |
-| 加密/存储 | 核实并启用 flops_refs_ciphertext 写入；新描述、快照、来源凭据整体入密文；覆盖草稿、发送、编辑、队列、fork、日志、解密失败；完成后再评估解除 Desktop encrypted_unavailable 门禁 |
+| 加密/存储 | 核实并启用 flops_refs_ciphertext 写入；新描述、快照、来源凭据整体入密文；覆盖草稿、发送、编辑、队列、fork、日志、解密失败；Desktop 已改为仅拒绝缺钥/未明确解锁；发布前仍须核实服务端启用整体 refs 加密写入，本地纯文本草稿未加密 |
 | 共享 chat-ui / FlopsWeb | 整族显示 external 标记、可信来源区分、枚举图标/副标题、详情与明确打开目标；未知 schema 惰性降级；保留 source.external；更新共享模块并协调两端指针 |
 | FlopsMobile | 独立实现相同校验/展示降级与明确点击行为、历史/编辑还原 |
 | 跨设备 Cobrowser | 当前只走本机可信 renderer IPC；远端 executor 的确认、来源证据、活动目标与取消生命周期需设计中继，不能只开放任意 host action 命令 |
@@ -194,3 +194,26 @@ node scripts/test-conversation-agent-switch.cjs
 ```
 
 提交仅含 Desktop 改动。工作区原有的聊天界面修改、共享子模块变化均保留；前置授权提交 a33f431 在当前基线缺失，已先按原补丁恢复为本次实现的前置提交。未 push。
+
+
+### 加密对话准入与本地回归
+
+已解锁的加密对话可插入 external 引用；`encrypted_unavailable` 保留为缺钥/未明确解锁的兼容错误码。
+Core 的轻量 meta 查询先尝试准备密钥缓存，再明确返回 `locked_reason: null | "missing_key"`。
+旧 Core 未返回明确解锁状态时，Desktop 拒绝插入。发送时仍由接收对话提供 K_conv，网站无需加密。
+
+本次回归覆盖：本地 blob、已缓存密钥、父对话密钥、缺钥、损坏 blob、缓存准备异常；
+独立 Electron 中验证已解锁插入与缺钥拒绝；有/无快照的 external 描述经过 Core 发送参数、
+真实 SQLite 密文写入、服务端/Core 解密、队列入口、编辑与清空。
+跨仓测试的 HTTP 和队列传输使用替身，数据库由工作区根 conftest 隔离；不等同于线上部署验证。
+
+运行（在 Flops 工作区根目录，需检出 backend）：
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=FlopsDesktop:backend:backend/flops_agent/src python -m pytest FlopsDesktop/python_core/tests/test_flops_refs_crypto.py FlopsDesktop/python_core/tests/test_external_reference_encrypted_roundtrip.py -q
+```
+
+发布协调：确认运行中的服务端已启用 `FLOPS_REFS_ENCRYPTION_WRITES_ENABLED`，并验证目标客户端读回。
+backend/message_crypto 的“默认关闭”旧注释需由 backend 维护者修正；本次不修改 backend。
+本地纯文本草稿仍按既有方式保存，并未因解除消息 refs 门禁而加密。
+Python Core 改动需在联调结束后重启/更新进程生效；本次不重启运行中的 Flops。

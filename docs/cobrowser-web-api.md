@@ -296,5 +296,5 @@ if (typeof window.flops?.insertReference === 'function') {
 提案约定网页传 provider + type，由 Flops 生成 `external:<provider>:<type>`，不接受任意 kind/原始 FlowRef。
 拟限定同机 Cobrowser 顶层 HTTP/HTTPS 页面、独立 `insertReference` scope，历史 `*` 不覆盖。
 拟在用户每次确认当前目标后插入 composer 草稿，**不发送消息、不自动读取**；已授权站点也需确认目标。
-提案拟保持 `window.flops.version` 为 1，并以 `encrypted_unavailable` 表示加密会话不可用。
+`window.flops.version` 仍为 1；已解锁加密会话支持插入；缺钥、未解锁或 Core 未明确确认解锁时返回 `encrypted_unavailable`（保留旧错误码）。消息发送后，完整 refs 由接收对话的 `K_conv` 加密，网站无需加密。本地纯文本草稿的既有持久化不在此加密保证内。
 通用 pill、声明保存以及专用展示、点击和模型读取的发布范围仍待跨端协调，不构成当前公开能力。
