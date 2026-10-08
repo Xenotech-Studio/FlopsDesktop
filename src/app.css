@@ -7949,6 +7949,67 @@ html[data-theme="dark"] .cobrowser-addressbar .cobrowser-control-btn:hover {
   cursor: not-allowed;
 }
 
+/* External reference consent uses ConfirmDialog's 16px title, 14px body, 1.5
+   line-height and 20px padding, while retaining CoBrowser's themed card/buttons.
+   Scope to the existing dialog label so a CSS update does not remount a pending request. */
+.cobrowser-jsdialog[aria-label="插入外部引用"] .cobrowser-jsdialog-card {
+  max-width: 480px;
+  padding: 20px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.cobrowser-jsdialog[aria-label="插入外部引用"] .cobrowser-jsdialog-title {
+  margin-bottom: 16px;
+  font-size: 16px;
+  line-height: 1.5;
+}
+.cobrowser-jsdialog[aria-label="插入外部引用"] .cobrowser-jsdialog-msg {
+  margin: 0 0 12px;
+  font-weight: 600;
+  color: var(--color-text-strong);
+}
+.cobrowser-jsdialog[aria-label="插入外部引用"] .cobrowser-jsdialog-hint {
+  margin: 0 0 16px;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--color-text-body);
+  opacity: 1;
+}
+.cobrowser-jsdialog[aria-label="插入外部引用"] .cobrowser-jsdialog-hint + .cobrowser-jsdialog-hint {
+  padding-top: 12px;
+  border-top: 1px solid var(--color-border);
+  color: var(--color-text-muted);
+}
+.cobrowser-jsdialog[aria-label="插入外部引用"] details {
+  margin: 16px 0;
+  color: var(--color-text-body);
+}
+.cobrowser-jsdialog[aria-label="插入外部引用"] summary {
+  cursor: pointer;
+}
+.cobrowser-jsdialog[aria-label="插入外部引用"] summary:focus-visible {
+  outline: 2px solid var(--color-text-subtle);
+  outline-offset: 2px;
+}
+.cobrowser-jsdialog[aria-label="插入外部引用"] pre {
+  margin: 8px 0 0;
+  padding: 12px;
+  border-radius: 6px;
+  background: var(--color-bg-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.cobrowser-jsdialog[aria-label="插入外部引用"] .cobrowser-jsdialog-card > label {
+  margin: 16px 0;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--color-text-body);
+}
+.cobrowser-jsdialog[aria-label="插入外部引用"] .cobrowser-jsdialog-btn {
+  padding: 8px 16px;
+  font-size: 14px;
+}
+
 /* 网页 showDocument 确认卡（CobrowserPane）：在 jsdialog 卡的皮上加两行下拉与一行判定文案。 */
 .cobrowser-showdoc-card {
   max-width: 480px;
