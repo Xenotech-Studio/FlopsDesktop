@@ -1,3 +1,4 @@
+import { normalizeWebApiScopes } from "../../main/cobrowserWebApiGrants.js";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import CobrowserProxySettings from "./CobrowserProxySettings.jsx";
 // **自带样式，不靠全局表**：这个弹窗活在独立的 chrome view 里，那条 view 的页面长驻不重载，
@@ -349,7 +350,7 @@ export default function CobrowserSettingsModal({ onClose = () => {}, initialPage
               网页可以调用 <code className="settings-code-inline">window.flops.showDocument({"{ uri }"})</code>{" "}
               请求在 Cocoder 里打开本地文件或文件夹。默认每次都会弹确认卡；在卡上选了「永远允许此站点」的站点会记在这里，
               之后它的请求不再询问、直接执行（路径仍必须落在 Cocoder 已打开的工作区内，否则会弹目录选择框）。
-              撤销后下次请求恢复询问。
+              撤销后下次请求恢复询问。授权仅包含确认时列出的操作，未来新增能力需要另行授权。
             </p>
             {grantsSupported ? (
               webGrants.length === 0 ? (
@@ -360,7 +361,7 @@ export default function CobrowserSettingsModal({ onClose = () => {}, initialPage
                     <li key={g.origin} className="cbset-grant">
                       <code className="settings-code-inline cbset-grant-origin">{g.origin}</code>
                       <span className="cbset-grant-scope">
-                        {Array.isArray(g.scopes) && g.scopes.includes("*") ? "全部操作" : "打开本地路径"}
+                        {normalizeWebApiScopes(g.scopes).map((scope) => scope === "showDocument" ? "打开本地路径" : scope).join("、")}
                       </span>
                       <button type="button" className="cbset-btn" onClick={() => void revokeWebGrant(g.origin)}>
                         撤销

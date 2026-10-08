@@ -179,10 +179,18 @@ function registerIpcHandlers(opts) {
     settings.writeWindowCloseSetting({ cobrowserWebApiGrants: grants });
     return { grants };
   });
-  /** 追加一条授权：{ origin, scope }（scope = "showDocument" | "*"）。同 origin 合并，"*" 覆盖单项。 */
+  /** 新 UI 传 { origin, scopes, grantSchemaVersion: 2 }；旧 scope="*" 仅代表 showDocument。 */
   ipcMain.handle("core:settings:grantCobrowserWebApi", (_event, payload) => {
     const origin = settings.normalizeWebApiOrigin(payload && payload.origin);
-    const scopes = settings.normalizeWebApiScopes(payload && payload.scope);
+    const version = payload && payload.grantSchemaVersion;
+    if (version != null && ![1, settings.WEB_API_GRANT_SCHEMA_VERSION].includes(version)) {
+      return { grants: readWebApiGrants(), error: "invalid grant version" };
+    }
+    const scopes = settings.normalizeWebApiScopes(
+      version === settings.WEB_API_GRANT_SCHEMA_VERSION
+        ? (Array.isArray(payload.scopes) ? payload.scopes : [])
+        : payload && payload.scope,
+    );
     if (!origin || scopes.length === 0) return { grants: readWebApiGrants(), error: "invalid grant" };
     const grants = settings.normalizeWebApiGrants([...readWebApiGrants(), { origin, scopes, at: Date.now() }]);
     settings.writeWindowCloseSetting({ cobrowserWebApiGrants: grants });

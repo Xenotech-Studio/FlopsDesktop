@@ -1,3 +1,4 @@
+import { webApiGranted, webApiGrantSelection } from "../../main/cobrowserWebApiGrants.js";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, Monitor, MonitorOff, AtSign, MoreVertical, Minus, LocateFixed, LocateOff, Network } from "lucide-react";
@@ -199,14 +200,6 @@ function readCornerConfig(anchorEl) {
  *  pendingShowDocument → 已授权站点会**再执行一遍**，立刻又被切回 Cocoder（实测反复弹回就是这么来的）。
  *  记住"我已经答过它"，重挂后同一个 requestId 一律不再处理；主进程那边靠 180s 超时自行放行。 */
 const showDocSettledIds = new Set();
-
-/** 某 origin 是否已获永久授权（本类 "showDocument" 或全部 "*"）。与 main/settings.js 的 webApiGranted 同口径。 */
-function webApiGranted(grants, origin, scope) {
-  const o = String(origin || "");
-  const g = (Array.isArray(grants) ? grants : []).find((x) => x && x.origin === o);
-  if (!g || !Array.isArray(g.scopes)) return false;
-  return g.scopes.includes("*") || g.scopes.includes(scope);
-}
 
 function dialogOriginHint(url) {
   const s = String(url || "").trim();
@@ -2556,7 +2549,7 @@ export default function CobrowserPane({
         deviceFromPage: !!req.deviceId,
         resolved: null,
         resolving: true,
-        grant: "once", // "once" | "showDocument" | "*"
+        grant: "once", // "once" | "showDocument" | "all-current"
         phase: "ask", // "ask"（卡在屏上）| "host"（交宿主执行中：卡收起、定格图仍垫着，给目录选择框让位）
       });
       const resolved = await resolveShowDocPath(dev, req.path);
@@ -2579,9 +2572,9 @@ export default function CobrowserPane({
     const c = showDocCard;
     if (!c || !showDocReq || c.phase !== "ask") return;
     const { tab, req } = showDocReq;
-    if (c.grant === "showDocument" || c.grant === "*") {
+    if (c.grant === "showDocument" || c.grant === "all-current") {
       try {
-        await api?.grantCobrowserWebApi?.({ origin: c.origin, scope: c.grant });
+        await api?.grantCobrowserWebApi?.({ origin: c.origin, ...webApiGrantSelection(c.grant) });
       } catch (_e) {}
     }
     setShowDocCard({ ...c, phase: "host" });
@@ -3066,7 +3059,7 @@ export default function CobrowserPane({
                 >
                   <option value="once">仅本次</option>
                   <option value="showDocument">永远允许此站点打开本地路径</option>
-                  <option value="*">永远允许此站点的全部操作</option>
+                  <option value="all-current">永远允许此站点的当前全部操作（不含未来新增）</option>
                 </select>
               </label>
               <div className="cobrowser-jsdialog-actions">
