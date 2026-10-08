@@ -14,7 +14,7 @@ const COPLANNER_TREE_PANEL_ID = "coplanner-project-tree-panel";
 const FLOWTASK_WEB_ORIGIN = "https://task.xenotech.studio";
 
 const PROJECT_TAB_CTX_MENU_EST_W = 200;
-const PROJECT_TAB_CTX_MENU_EST_H = 210;
+const PROJECT_TAB_CTX_MENU_EST_H = 215;
 
 /**
  * 拉取用户项目列表（与项目胶囊下拉 / 侧栏 / 选择器同源 /api/flowtask/projects）。
@@ -380,22 +380,6 @@ export default function CoplannerPane({
                 type="button"
                 role="menuitem"
                 className="webpage-header-subtab-dropdown__item"
-                onClick={() => {
-                  const pid = tabCtxMenu.pid;
-                  setTabCtxMenu(null);
-                  const proj = (Array.isArray(projects) ? projects : []).find(
-                    (p) => String(p?.id) === String(pid),
-                  );
-                  if (proj) setEditingProject(proj);
-                }}
-              >
-                <Settings className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
-                <span>项目设置</span>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                className="webpage-header-subtab-dropdown__item"
                 disabled={!FLOWTASK_WEB_ORIGIN || typeof coreApi?.openExternal !== "function"}
                 onClick={() => {
                   const pid = tabCtxMenu.pid;
@@ -407,6 +391,23 @@ export default function CoplannerPane({
               >
                 <ExternalLink className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
                 <span>在 FlowTask 独立站打开</span>
+              </button>
+              <div className="cowriter-doc-tab-context-menu__sep" role="separator" />
+              <button
+                type="button"
+                role="menuitem"
+                className="webpage-header-subtab-dropdown__item"
+                onClick={() => {
+                  const pid = tabCtxMenu.pid;
+                  setTabCtxMenu(null);
+                  const proj = (Array.isArray(projects) ? projects : []).find(
+                    (p) => String(p?.id) === String(pid),
+                  );
+                  if (proj) setEditingProject(proj);
+                }}
+              >
+                <Settings className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
+                <span>项目设置</span>
               </button>
             </div>,
             document.body,
