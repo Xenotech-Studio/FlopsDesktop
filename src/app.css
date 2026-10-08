@@ -7892,6 +7892,63 @@ html[data-theme="dark"] .cobrowser-addressbar .cobrowser-control-btn:hover {
   opacity: 0.72;
 }
 
+/* Match the 16px / 8px checkbox rows used in settings, with theme-aware flat controls.
+   Reset the global input min-height so the consent row stays aligned. */
+.cobrowser-jsdialog-card > label:has(> input[type="checkbox"]) {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 12px 0;
+  color: var(--color-text-muted);
+  font-size: 12px;
+  line-height: 20px;
+  cursor: pointer;
+}
+.cobrowser-jsdialog-card input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  display: grid;
+  place-content: center;
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  min-height: 0;
+  padding: 0;
+  margin: 2px 0 0;
+  border: 1px solid var(--color-text-subtle);
+  border-radius: 3px;
+  background: var(--color-bg);
+  color: var(--color-bg);
+  box-shadow: none;
+  cursor: pointer;
+}
+.cobrowser-jsdialog-card input[type="checkbox"]:checked {
+  border-color: var(--color-text-strong);
+  background: var(--color-text-strong);
+}
+.cobrowser-jsdialog-card input[type="checkbox"]:checked::after {
+  content: "";
+  width: 8px;
+  height: 5px;
+  border: solid currentColor;
+  border-width: 0 0 2px 2px;
+  transform: translateY(-1px) rotate(-45deg);
+}
+.cobrowser-jsdialog-card input[type="checkbox"]:hover:not(:disabled) {
+  border-color: var(--color-text-strong);
+}
+.cobrowser-jsdialog-card input[type="checkbox"]:focus-visible {
+  outline: 2px solid var(--color-text-subtle);
+  outline-offset: 2px;
+}
+.cobrowser-jsdialog-card > label:has(> input[type="checkbox"]:disabled) {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.cobrowser-jsdialog-card input[type="checkbox"]:disabled {
+  cursor: not-allowed;
+}
+
 /* 网页 showDocument 确认卡（CobrowserPane）：在 jsdialog 卡的皮上加两行下拉与一行判定文案。 */
 .cobrowser-showdoc-card {
   max-width: 480px;
