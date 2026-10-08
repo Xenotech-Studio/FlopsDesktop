@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { X, XCircle, Settings, Folder } from "lucide-react";
+import { X, XCircle, Settings, Folder, ExternalLink } from "lucide-react";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import CoplannerProjectTreeSidebar from "./CoplannerProjectTreeSidebar.jsx";
 import { ProjectGraphPanel } from "./ProjectGraphPanel.jsx";
@@ -11,8 +11,10 @@ import { acquireEscClaim, useEscClaim } from "../lib/escClaimRegistry.js";
 const COPLANNER_TREE_PANEL_ID = "coplanner-project-tree-panel";
 
 /** 右键菜单估算尺寸（clamp 用）：与 CowriterDocPane 的 tab 右键菜单同一套定位规则。 */
+const FLOWTASK_WEB_ORIGIN = "https://task.xenotech.studio";
+
 const PROJECT_TAB_CTX_MENU_EST_W = 200;
-const PROJECT_TAB_CTX_MENU_EST_H = 170;
+const PROJECT_TAB_CTX_MENU_EST_H = 210;
 
 /**
  * 拉取用户项目列表（与项目胶囊下拉 / 侧栏 / 选择器同源 /api/flowtask/projects）。
@@ -114,6 +116,7 @@ function CoplannerProjectTab({ pid, name, isActive, onSelect, onCloseTab, allowC
  * 复用 Cowriter 的分屏外壳（.cowriter-doc-pane + floating bar），保证左右分屏几何一致。
  */
 export default function CoplannerPane({
+  coreApi = typeof window !== "undefined" ? window.flopsCore : null,
   layoutMode,
   onSelectLayoutMode,
   onClosePane,
@@ -388,6 +391,23 @@ export default function CoplannerPane({
               >
                 <Settings className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
                 <span>项目设置</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="webpage-header-subtab-dropdown__item"
+                disabled={!FLOWTASK_WEB_ORIGIN || typeof coreApi?.openExternal !== "function"}
+                onClick={() => {
+                  const pid = tabCtxMenu.pid;
+                  setTabCtxMenu(null);
+                  if (!pid || !FLOWTASK_WEB_ORIGIN) return;
+                  const url = new URL(FLOWTASK_WEB_ORIGIN);
+                  url.searchParams.set('project', pid);
+                  void coreApi.openExternal(url.toString());
+                }}
+              >
+                <ExternalLink className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
+                <span>在 FlowTask 独立站打开</span>
               </button>
             </div>,
             document.body,
