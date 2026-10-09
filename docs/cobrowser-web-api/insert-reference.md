@@ -1,4 +1,6 @@
-# 引用内容到聊天：window.flops.insertReference
+# API：引用内容到聊天
+
+`window.flops.insertReference`
 
 本页介绍 `window.flops.insertReference` API，用于把网页内容作为引用带入当前聊天的对话草稿，供用户检查后发送。
 
