@@ -39,7 +39,7 @@ const canInsertReference = typeof window.flops?.insertReference === "function";
 ## 3. 功能模块
 
 - [API：跳转到本地文件（`showDocument`）](/docs/build/cobrowser-web-api/show-document)：在 Cocoder 中打开文件或文件夹，包含完整签名、参数、原因码、示例与排错。
-- [API：引用内容到聊天（`insertReference`）](/docs/build/cobrowser-web-api/insert-reference)：把网页资源作为引用插入用户当前对话草稿，包含参数 schema、错误码、授权边界与完整示例。
+- [API：引用内容到对话（`insertReference`）](/docs/build/cobrowser-web-api/insert-reference)：把网页资源作为引用插入用户当前对话草稿，包含参数 schema、错误码、授权边界与完整示例。
 
 ---
 
