@@ -1,29 +1,17 @@
 # Cobrowser Web API：`window.flops`
 
-> 给**网页开发者 / 适配 agent** 看的对外规范：在 Flops 内建浏览器（Cobrowser）里打开的网页，如何请求宿主
-> 「在 Cocoder 里打开一个本地文件或文件夹」。本文说明通用规则；方法级细节见 [showDocument](/docs/build/cobrowser-web-api/show-document)。不需要了解 Flops 内部实现。
-> 实现以 `main/browserView.js`（注入脚本 `WEB_API_JS` / 处理器 `onShowDocumentRequest`）、
-> `src/components/CobrowserPane.jsx`（确认卡）为准；本文与实现同步维护。
+> 给**网页开发者 / 适配 agent**看的对外规范：网页通过 Flops 内建浏览器（Cobrowser）提供的宿主能力，打开本地路径或插入外部资源引用。本文说明通用规则，方法细节见第 3 节。
 >
-> **English TL;DR** — Pages rendered inside the Flops built-in browser get a frozen `window.flops` object
-> (top frame only). `window.flops.showDocument({ uri | path, deviceId?, selection? })` asks the host to open that
-> local file/folder in the Cocoder workspace pane and resolves to `{ success, reason?, kind? }`. Shape mirrors LSP
-> `window/showDocument`. The user is asked to confirm (unless they granted the site permanently); the path must
-> lie inside a workspace root the user has opened in Cocoder. **For sites without a permanent grant, business
-> denials after the request is pending are masked as `reason: "declined"`, with a ≥ 1.5 s floor measured from host
-> request handling. Preflight rejections, timeout, and page-side failures are not masked.** File success confirms
-> preflight and invocation of the file-open flow; directory success also waits for the tree callback, not final painting.
-> Input access or conversion may throw synchronously before fetch. Details below (Chinese).
+> **English TL;DR** — The Flops built-in browser exposes a frozen `window.flops` object in the top frame.
+> `showDocument` opens a local file or folder in Cocoder; `insertReference` inserts an external resource reference into the current conversation draft without sending it. Check each method before calling. Permissions are scoped to the page origin and explicitly granted operations; future methods are not covered. API version remains `1`.
 
 ---
 
 ## 1. 一句话定位
 
-网页里放一个「在 IDE 中打开」的按钮：用户点了，Flops 切到左栏的 **Cocoder**（代码工作区），打开对应文件并定位到行，
-或者在目录树里定位并展开对应文件夹。典型场景：本地 dev server 渲染出的调试页 / 文档站 / 构建报告，想让用户一键跳回源码。
+`window.flops` 是网页与 Flops 互通的宿主能力入口：用户点击网页按钮，即可请求在 Cocoder 打开文件或文件夹，或把网页资源作为引用插入当前对话草稿。
 
-形状对标 LSP 的 [`window/showDocument`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#window_showDocument)：
-`{ uri, selection }` → `{ success }`，多一个可选的 `deviceId`（Flops 是跨设备系统，见第 5 节）和一个 `reason`。
+典型场景：调试页一键跳回源码，或把工作流节点、工单、数据集的链接与快照带入对话。网页发出请求，Flops 负责来源校验、授权与执行；插入引用不会自动发送消息。
 
 ---
 
@@ -37,11 +25,12 @@
 
 ```js
 const canShowDocument = typeof window.flops?.showDocument === "function";
+const canInsertReference = typeof window.flops?.insertReference === "function";
 ```
 
-对象是冻结的；本文已提供的公开能力为 `showDocument`，`insertReference` 仍按提案管理（见文末），不作为可依赖能力。`version` 目前为 `1`，
-以后有不兼容变更时递增；新增字段/新方法不会递增。
+对象是冻结的；公开方法为 `showDocument` 和 `insertReference`。**分别检测要调用的方法**：只有对象存在、另一个方法可用或 `version === 1`，都不能保证当前客户端已提供所需方法。不要在经典脚本顶层声明 `const flops` / `let flops`，以免遮蔽全局标识符；直接使用 `window.flops`。
 
+`version` 目前为 `1`；新增兼容字段或方法不递增版本，详见第 7 节。
 另外，**只有 `http:` / `https:` 页面能成功调用**：`file://`、`about:blank` 等来源的页面即使有这个对象，调用也会得到
 `reason: "forbidden"`。
 
@@ -50,12 +39,15 @@ const canShowDocument = typeof window.flops?.showDocument === "function";
 ## 3. 功能模块
 
 - [showDocument](/docs/build/cobrowser-web-api/show-document)：在 Cocoder 中打开文件或文件夹，包含完整签名、参数、原因码、示例与排错。
+- [insertReference](/docs/build/cobrowser-web-api/insert-reference)：把网页资源作为引用插入用户当前对话草稿，包含参数 schema、错误码、授权边界与完整示例。
 
 ---
 
 ## 4. 授权模型与调用边界
 
-### 4.1 仅挂起后的业务否定按授权状态掩码
+### 4.1 showDocument：仅挂起后的业务否定按授权状态掩码
+
+本节仅适用于 `showDocument`；`insertReference` 的错误码直接表示对应失败，见其[返回值与原因码](/docs/build/cobrowser-web-api/insert-reference#2-返回值与原因码)。
 
 失败分三类：
 
@@ -74,14 +66,14 @@ const canShowDocument = typeof window.flops?.showDocument === "function";
 
 ### 4.2 永久授权
 
-用户在卡上选了「永远允许…」并点「打开」后，该 **origin**（`scheme://host[:port]`，http 与 https 分开算）被记在用户**本机**的
+用户在卡上选了「永远允许…」并确认执行后，该 **origin**（`scheme://host[:port]`，http 与 https 分开算）被记在用户**本机**的
 Flops 设置里（内建浏览器设置 → 「安全」页 → 「网页 API 授权」，可撤销）。此后：
 
-- 该站点的调用**不弹卡**，直接按第 5 节的默认设备解析并执行；
-- 挂起后的业务否定原因如实返回、不加掩码延迟（见 4.1）；
+- 该站点已获相应 scope 的调用**不弹卡**；`showDocument` 按第 5 节解析设备，`insertReference` 插入当前对话草稿；
+- `showDocument` 挂起后的业务否定原因如实返回、不加掩码延迟（见 4.1）；
 - 路径不在工作区根内时仍会弹「选择目录」框（授权覆盖"自动执行"，不覆盖"扩张工作区"）。
 
-授权粒度：`打开本地路径`（只覆盖本 API）或 `当前全部操作`（只覆盖用户确认时明确列出的 API）。
+授权 scope 为 `showDocument`（打开本地路径）和 `insertReference`（插入外部引用），可单独授权；`当前全部操作` 保存 `["showDocument", "insertReference"]`。插入权限不授予发送消息、读取外部资源或选择任意对话的能力。
 “当前全部”保存当时的显式 scope 数组，**未来新增的 API 默认未授权**，需要用户另行确认。
 
 授权记录使用 `grantSchemaVersion: 2`，形如
@@ -92,7 +84,7 @@ Flops 设置里（内建浏览器设置 → 「安全」页 → 「网页 API �
 这是对旧版“覆盖未来全部操作”承诺的安全收紧；设置页可查看实际授权操作并撤销。
 授权是用户的事，网页**没有**任何接口查询或申请它。
 
-### 4.3 调用与成功边界
+### 4.3 showDocument：调用与成功边界
 
 `uri` 只有缺省、`undefined` 或 `null` 时才退回 `path`；`uri: ""` 仍覆盖有效的 `path`，路径校验时返回 `invalid-path`。
 
@@ -110,7 +102,9 @@ Flops 设置里（内建浏览器设置 → 「安全」页 → 「网页 API �
 
 ---
 
-## 5. 设备维度：`deviceId`
+## 5. showDocument 的设备维度：`deviceId`
+
+`insertReference` 不接受 `deviceId` 或目标对话 ID，当前入口用于同机 Cobrowser 与当前对话草稿。
 
 Flops 里的一个本地资源 = **设备 id + 机内路径**。网页通常只知道路径、不知道自己在哪台设备的浏览器里被渲染，所以：
 
@@ -130,12 +124,12 @@ Flops 里的一个本地资源 = **设备 id + 机内路径**。网页通常只�
 - **只在用户手势里调用**。每次调用都可能弹确认卡；页面加载即调、定时调、循环调都是骚扰，而且会撞上 `busy` 限流（每标签页同时一个、每分钟 10 次）。
 - **等 Promise 结束再发下一个**。同一标签页上并发的第二个请求立即得到 `busy`。
 - **Promise 可能挂很久**：用户在看卡、在目录选择框里改路径，最长 **180 秒**才超时。UI 上给"正在等待确认"的状态，别当成卡死。
-- **不要用错误码做存在性探测**（第 4.1 节）。未授权请求挂起后的业务否定统一为 `declined`，前置拒绝、超时和页面侧失败除外；已授权站点虽然能看到 `not-found`，那是给它自己的开发者调试用的，不是探针接口。
-- **只传绝对路径**。不要传相对路径然后期待宿主帮你拼；如果你只有相对路径，用你自己知道的项目根拼成绝对路径再传。
-- **`selection` 是零基的**（LSP 约定）。第 1 行 = `line: 0`。
+- **showDocument：不要用错误码做存在性探测**（第 4.1 节）。未授权请求挂起后的业务否定统一为 `declined`，前置拒绝、超时和页面侧失败除外；已授权站点虽然能看到 `not-found`，那是给它自己的开发者调试用的，不是探针接口。
+- **showDocument：只传绝对路径**。不要传相对路径然后期待宿主帮你拼；如果你只有相对路径，用你自己知道的项目根拼成绝对路径再传。
+- **showDocument：`selection` 是零基的**（LSP 约定）。第 1 行 = `line: 0`。
 - **页面导航会中止挂起的请求**，页面不会收到任何结果；如果你在点击后要跳转，先等 Promise 结束。
 - **`deviceId` 留空为宜**，除非你确切知道路径所在的 Flops 执行端。
-- 想在 Flops 之外的浏览器里也能用？本 API 没有任何降级通道（没有 URL scheme 可以拉起 Flops）；请用能力检测隐藏入口。
+- 想在 Flops 之外的浏览器里也能用？先检测所需 API；网页自行隐藏入口或提供复制链接、下载等替代操作。API 不会自动降级，也没有用于这些方法的 URL scheme 拉起通道。
 
 ---
 
@@ -143,27 +137,14 @@ Flops 里的一个本地资源 = **设备 id + 机内路径**。网页通常只�
 
 | `window.flops.version` | 变更 |
 |---|---|
-| `1` | 首版：[`showDocument`](/docs/build/cobrowser-web-api/show-document) |
+| `1` | 提供 [showDocument](/docs/build/cobrowser-web-api/show-document) 与 [insertReference](/docs/build/cobrowser-web-api/insert-reference) |
+
+新增兼容字段或方法不递增 `window.flops.version`；不兼容变更才递增。`insertReference` 的 `schemaVersion: 1` 是独立的引用格式版本，不能替代方法可用性检测。
 
 ---
 
-## insertReference：插入外部资源引用（提案，非已提供能力）
+## 8. insertReference：插入外部资源引用
 
-`insertReference` 与 `external:<provider>:<type>` **仍是提案，不作为已提供的对外能力**。工作区中的实现片段或
-能力检测结果不代表已发布契约。以下仅为提案调用形状，不是接入承诺。
+网页提交资源描述，Flops 按来源授权后将引用插入当前对话草稿，**不自动发送消息，也不因插入而自动读取资源**。网页仅提供 `provider` 与 `type`，完整 `external:<provider>:<type>` 由 Flops 生成。
 
-```js
-if (typeof window.flops?.insertReference === 'function') {
-  const result = await window.flops.insertReference({
-    schemaVersion: 1, provider: 'hololab', type: 'workflow_node',
-    resource: { uri: 'https://hololab.example/nodes/7' },
-    display: { title: '发布流程' },
-  });
-}
-```
-
-提案约定网页传 provider + type，由 Flops 生成 `external:<provider>:<type>`，不接受任意 kind/原始 FlowRef。
-拟限定同机 Cobrowser 顶层 HTTP/HTTPS 页面、独立 `insertReference` scope，历史 `*` 不覆盖。
-拟在用户每次确认当前目标后插入 composer 草稿，**不发送消息、不自动读取**；已授权站点也需确认目标。
-提案拟保持 `window.flops.version` 为 1，并以 `encrypted_unavailable` 表示加密会话不可用。
-通用 pill、声明保存以及专用展示、点击和模型读取的发布范围仍待跨端协调，不构成当前公开能力。
+接入所需的字段约束、URL 规则、快照限额、错误码及可运行示例见 [insertReference 模块页](/docs/build/cobrowser-web-api/insert-reference)。

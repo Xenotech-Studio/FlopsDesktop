@@ -1,5 +1,7 @@
 # insertReference v1：接口契约与阶段 1 实施边界
 
+> 状态：`insertReference` 已作为正式对外 API 公开，接入请见 [insertReference 模块页](/docs/build/cobrowser-web-api/insert-reference)。下文保留阶段 1 的实施记录与历史验收边界，不代表当前发布状态；其中 HTTPS-only 资源 URI、每次确认目标、统一拒绝加密会话的描述已被新契约替代。当前规则为 resource.uri 支持 HTTP/HTTPS、相应 scope 授权后免确认、加密对话仅缺钥时拒绝。阶段 2 清单不应据此视为全部已实现。
+
 本文件是跨端协调基准。阶段 1 仅实现同机 Desktop Cobrowser → 用户确认 → 当前对话 composer 草稿；没有发送、读取资源、服务端来源认证或跨设备中继。实现依据见文末索引。阶段 2 项目均明确标为待协调。
 
 ## 1. 最终网页接口
