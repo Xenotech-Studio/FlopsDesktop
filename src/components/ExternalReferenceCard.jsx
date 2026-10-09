@@ -75,7 +75,7 @@ export default function ExternalReferenceCard({ browser, conversationId, windowI
   }, [req, blocked]);
   if (!visible) return null;
   return <div className="cobrowser-jsdialog" role="alertdialog" aria-modal="true" aria-label="插入外部引用">
-    <div className="cobrowser-jsdialog-card" ref={cardRef} tabIndex={-1} style={{ maxHeight: '90%', overflowY: 'auto' }}>
+    <div className="cobrowser-jsdialog-card cobrowser-external-reference-card" ref={cardRef} tabIndex={-1} style={{ maxHeight: '90%', overflowY: 'auto' }}>
       <div className="cobrowser-jsdialog-title">网页请求插入引用到当前输入框</div>
       <p className="cobrowser-jsdialog-msg">{req.title}</p>
       <p className="cobrowser-jsdialog-hint" style={{ overflowWrap: 'anywhere' }}>来源：{req.origin}<br />目标：{req.uri}<br />类型：{req.kind}</p>

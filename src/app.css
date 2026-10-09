@@ -7823,6 +7823,10 @@ html[data-theme="dark"] .cobrowser-addressbar .cobrowser-control-btn:hover {
 .cobrowser-jsdialog-card {
   animation: cobrowser-jsdialog-in 0.14s ease-out;
 }
+/* External reference admission should feel immediate; keep other dialogs unchanged. */
+.cobrowser-jsdialog-card.cobrowser-external-reference-card {
+  animation-duration: 0.06s;
+}
 @keyframes cobrowser-jsdialog-in {
   from {
     opacity: 0;
