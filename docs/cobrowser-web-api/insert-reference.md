@@ -1,4 +1,6 @@
-# insertReference：`window.flops.insertReference`
+# 引用内容到聊天：window.flops.insertReference
+
+本页介绍 `window.flops.insertReference` API，用于把网页内容作为引用带入当前聊天的对话草稿，供用户检查后发送。
 
 把网页里的资源作为引用插入用户当前对话草稿，供用户检查并随消息发送。接入前必须分别检测本方法是否可用，通用规则见 [Cobrowser Web API 总述](/docs/build/cobrowser-web-api)。
 

@@ -1,4 +1,6 @@
-# showDocument：`window.flops.showDocument`
+# 跳转到本地文件：window.flops.showDocument
+
+本页介绍 `window.flops.showDocument` API，用于从网页跳转到 Cocoder 中的本地文件或文件夹。
 
 请求在 Cocoder 中打开一个本地文件或文件夹。接入前必须做可用性检测，通用规则见 [Cobrowser Web API 总述](/docs/build/cobrowser-web-api)。
 
