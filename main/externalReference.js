@@ -11,13 +11,18 @@ function text(value, max, field, pattern) {
   if (typeof value !== 'string' || !value.length || [...value].length > max || /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(value) || (pattern && !pattern.test(value))) fail('invalid_params', field);
   return value;
 }
-function url(value, field) {
+function urlAny(value, field) {
   text(value, 2048, field);
   let u;
   try { u = new URL(value); } catch (_) { fail('invalid_url', field); }
-  if (!/^https:\/\//i.test(value) || u.protocol !== 'https:' || u.username || u.password || !u.hostname || Buffer.byteLength(value) > 2048 || /\s|\\/.test(value)) fail('invalid_url', field);
+  if (!/^https?:\/\//i.test(value) || !['http:', 'https:'].includes(u.protocol) || u.username || u.password || !u.hostname || Buffer.byteLength(value) > 2048 || /\s|\\/.test(value)) fail('invalid_url', field);
   if (Buffer.byteLength(u.href) > 2048) fail('invalid_url', field);
   return u.href;
+}
+function urlHttps(value, field) {
+  const normalized = urlAny(value, field);
+  if (new URL(normalized).protocol !== 'https:') fail('invalid_url', field);
+  return normalized;
 }
 function parseExternalReference(raw) {
   if (typeof raw !== 'string') fail('invalid_params', '$');
@@ -31,7 +36,7 @@ function parseExternalReference(raw) {
   const type = text(p.type, 64, 'type', /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/);
   const requestId = p.requestId === undefined ? crypto.randomUUID() : text(p.requestId, 64, 'requestId', /^[A-Za-z0-9_-]+$/);
   object(p.resource, ['uri', 'revision'], 'resource');
-  const resource = { uri: url(p.resource.uri, 'resource.uri') };
+  const resource = { uri: urlAny(p.resource.uri, 'resource.uri') };
   if (p.resource.revision !== undefined) resource.revision = text(p.resource.revision, 128, 'resource.revision', /^[\x20-\x7e]+$/);
   const display = { title: `${type} · ${new URL(resource.uri).hostname}`, icon: 'external' };
   if (p.display !== undefined) {
@@ -48,7 +53,7 @@ function parseExternalReference(raw) {
     object(p.access, p.access?.mode === 'link_only' ? ['mode'] : ['mode', 'url', 'mediaType'], 'access');
     if (!['link_only', 'public_https'].includes(p.access.mode)) fail('unsupported_access', 'access.mode');
     if (p.access.mode === 'public_https') {
-      access = { mode: 'public_https', url: p.access.url === undefined ? resource.uri : url(p.access.url, 'access.url') };
+      access = { mode: 'public_https', url: urlHttps(p.access.url === undefined ? resource.uri : p.access.url, 'access.url') };
       if (new URL(access.url).origin !== new URL(resource.uri).origin) fail('invalid_url', 'access.url');
       if (p.access.mediaType !== undefined) {
         if (!['text/plain', 'text/markdown', 'application/json'].includes(p.access.mediaType)) fail('invalid_params', 'access.mediaType');
@@ -59,7 +64,7 @@ function parseExternalReference(raw) {
   const descriptor = { schemaVersion: 1, resource, display, access };
   if (p.documentation !== undefined) {
     object(p.documentation, ['url'], 'documentation');
-    descriptor.documentation = { url: url(p.documentation.url, 'documentation.url') };
+    descriptor.documentation = { url: urlHttps(p.documentation.url, 'documentation.url') };
   }
   if (p.snapshot !== undefined) {
     object(p.snapshot, ['text', 'mediaType'], 'snapshot');

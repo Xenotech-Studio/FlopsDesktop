@@ -60,15 +60,15 @@ const result = await window.flops.insertReference({
 | `provider` | 必填，1–48 ASCII；`^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$` | `flops/system/builtin/internal` 保留；其余无需注册 |
 | `type` | 必填，1–64 ASCII；`^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$` | 可未知；不能决定工具权限 |
 | `requestId` | 可选，1–64 ASCII；`^[A-Za-z0-9_-]+$` | 缺省主进程生成 UUID；重试应传相同 ID |
-| `resource.uri` | 必填，绝对 HTTPS URL；输入/规范化结果各 ≤2048 UTF-8 字节 | 用 WHATWG URL 规范化；无用户名密码、空白、反斜杠；必须有 hostname |
+| `resource.uri` | 必填，绝对 HTTP/HTTPS URL；输入/规范化结果各 ≤2048 UTF-8 字节 | 用 WHATWG URL 规范化；无用户名密码、空白、反斜杠；必须有 hostname |
 | `resource.revision` | 可选，1–128 可打印 ASCII | 资源版本；参与引用身份 |
 | `display.title` | 可选，1–160 Unicode 码点 | 默认 `type · 资源 hostname`（系统生成标题不适用网页标题限额） |
 | `display.subtitle` | 可选，1–240 Unicode 码点 | 无副标题 |
 | `display.icon` | 可选，签名中的固定枚举 | `external`；不接受 URL/SVG/HTML |
 | `access.mode` | access 存在时必填，只能 `link_only/public_https` | 省略 access 规范化为 `link_only`；快照独立可用 |
-| `access.url` | 仅 public_https，可选，同 URL 规则；必须与 resource.uri 同 origin | 默认 resource.uri；与发起网页 origin 可不同，确认卡展示目标 |
+| `access.url` | 仅 public_https，可选，必须 HTTPS，其余同 URL 规则；必须与 resource.uri 同 origin | 默认 resource.uri，默认值同样校验 HTTPS；HTTP 资源不能使用 public_https；与发起网页 origin 可不同，确认卡展示目标 |
 | `access.mediaType` | 仅 public_https，可选，上述三种 MIME | 不推断响应类型；v1 不设置隐式 Accept 或发起请求 |
-| `documentation.url` | documentation 存在时必填，同 URL 规则 | 可跨 origin；只是外部说明链接 |
+| `documentation.url` | documentation 存在时必填，必须 HTTPS，其余同 URL 规则 | 可跨 origin；只是外部说明链接 |
 | `snapshot.text` | snapshot 存在时必填，字符串，≤64 KiB UTF-8；允许空串、换行 | 外部不可信快照；不当作指令或可信系统内容 |
 | `snapshot.mediaType` | snapshot 存在时必填，text/plain 或 text/markdown | 不允许 HTML |
 
@@ -96,7 +96,7 @@ URL 校验只是声明校验，不是 SSRF 防护：阶段 1 不执行网络访�
 |---|---|
 | invalid_params | 类型、未知字段、字符集、长度或 JSON 不合法；通常附 field |
 | unsupported_version / unsupported_access | schemaVersion 或 access.mode 不支持 |
-| invalid_url | HTTPS URL/同 origin 规则不满足（基础类型/控制字符可先报 invalid_params） |
+| invalid_url | URL 协议/同 origin 规则不满足（resource 允许 HTTP/HTTPS；access/documentation 仅 HTTPS）（基础类型/控制字符可先报 invalid_params） |
 | payload_too_large | 原始/规范化 JSON 或快照超限 |
 | request_conflict | 同文档同 requestId 携带不同规范化数据 |
 | forbidden | 来源、frame 或 host 决策 IPC 身份不允许 |
@@ -217,3 +217,18 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=FlopsDesktop:backend:backend/flops_agent/sr
 backend/message_crypto 的“默认关闭”旧注释需由 backend 维护者修正；本次不修改 backend。
 本地纯文本草稿仍按既有方式保存，并未因解除消息 refs 门禁而加密。
 Python Core 改动需在联调结束后重启/更新进程生效；本次不重启运行中的 Flops。
+
+
+### HTTP 资源标识与网页错误反馈
+
+`resource.uri` 允许 HTTP/HTTPS；仅标识资源，不自动请求。`public_https` 的显式 URL 和省略时的默认 URL
+都必须 HTTPS，并保持与资源 URI 同源。`documentation.url` 仍只允许 HTTPS。因此 HTTP 资源使用
+`link_only`（或省略 access），可另附 HTTPS documentation。
+
+不新增 `insecure_origin` 字段：资源 URL 与发起网页 origin 是不同概念，协议可直接从各自 URL 判断。
+不把 HTTP 标识转换为 HTTPS，也不改变 provenance 的来源观察语义。
+
+API 失败仍返回 `{ success: false, reason, field? }`；调用方必须消费 reason。网页的红色状态图标由网页
+自己渲染，Desktop 不向第三方 DOM 强插提示。可复制 [就近错误提示按钮示例](./examples/InsertReferenceButton.jsx)
+及其 [样式](./examples/insert-reference-button.css)：兼容鼠标和键盘，错误紧邻按钮，支持双主题，无角落 toast。
+这是供网页接入的代码，未自动部署到 HoloLab。

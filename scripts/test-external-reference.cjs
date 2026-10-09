@@ -102,3 +102,26 @@ test('automatic claim rechecks revoked grants and allows explicit confirmation',
   assert.equal((await pending).success, true);
   assert.deepEqual(f.saved, [context.origin]);
 });
+
+
+test('HTTP resource identity is allowed; access and documentation remain HTTPS-only', () => {
+  for (const uri of ['http://117.50.186.141:8828/nodes/1', 'https://example.com/nodes/1']) {
+    const p = parse(raw({ resource: { uri } }));
+    assert.equal(p.descriptor.resource.uri, uri);
+    assert.deepEqual(p.descriptor.access, { mode: 'link_only' });
+    assert.equal(build(p, context.origin).source.external.resource.uri, uri);
+  }
+  for (const extra of [
+    { access: { mode: 'public_https', url: 'http://example.com/read' } },
+    { resource: { uri: 'http://example.com/node' }, access: { mode: 'public_https' } },
+    { resource: { uri: 'http://example.com/node' }, access: { mode: 'public_https', url: 'https://example.com/read' } },
+  ]) assert.throws(() => parse(raw(extra)), { reason: 'invalid_url', field: 'access.url' });
+  assert.throws(() => parse(raw({ documentation: { url: 'http://example.com/docs' } })), { reason: 'invalid_url', field: 'documentation.url' });
+  const p = parse(raw({ resource: { uri: 'http://example.com/node' }, documentation: { url: 'https://docs.example.com/guide' } }));
+  assert.equal(p.descriptor.documentation.url, 'https://docs.example.com/guide');
+  for (const uri of ['http:example.com', 'http://', 'ftp://example.com', 'file:///tmp/x',
+    'http://user:password@example.com', 'http://example.com/a b', 'http://example.com/a\\b',
+    'http://example.com/a\nb', 'http://example.com/' + 'x'.repeat(2048)]) {
+    assert.throws(() => parse(raw({ resource: { uri } })), undefined, uri);
+  }
+});

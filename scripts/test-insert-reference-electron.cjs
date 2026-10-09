@@ -59,7 +59,7 @@ app.whenReady().then(async () => {
   assert.equal(await wc.executeJavaScript('window.flops.version'), 1);
   assert.equal(await wc.mainFrame.frames[0].executeJavaScript('typeof window.__flopsReferenceBridge'), 'undefined');
   console.log('PASS document-start API, v1, iframe isolation');
-  const params = { schemaVersion: 1, provider: 'hololab', type: 'workflow_node', requestId: 'first', resource: { uri: 'https://example.com/n/1' }, display: { title: '工作流节点' }, snapshot: { text: 'snapshot', mediaType: 'text/plain' } };
+  const params = { schemaVersion: 1, provider: 'hololab', type: 'workflow_node', requestId: 'first', resource: { uri: 'http://117.50.186.141:8828/n/1' }, display: { title: '工作流节点' }, snapshot: { text: 'snapshot', mediaType: 'text/plain' } };
   const start = async extra => { await wc.executeJavaScript(`window.answer=null; window.flops.insertReference(${JSON.stringify({ ...params, ...extra })}).then(r=>window.answer=r); 1`); };
   const answer = () => until(() => wc.executeJavaScript('window.answer'), 'webpage response');
   const card = () => until(() => host('!!document.querySelector("[role=alertdialog]")'), 'confirmation card');

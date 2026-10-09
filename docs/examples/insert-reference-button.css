@@ -1,0 +1,28 @@
+.flops-ref-action {
+  --ref-error: #b42318;
+  display: inline-flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  max-width: 100%;
+  color: inherit;
+  font: inherit;
+}
+.flops-ref-action button {
+  color: inherit;
+  background: transparent;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  padding: 4px 8px;
+  font: inherit;
+  cursor: pointer;
+}
+.flops-ref-action button:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.flops-ref-action button[aria-disabled="true"] { opacity: .6; cursor: progress; }
+.flops-ref-feedback { font-size: .875em; line-height: 1.5; overflow-wrap: anywhere; }
+.flops-ref-feedback:empty { display: none; }
+.flops-ref-feedback.is-error { color: var(--ref-error); }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .flops-ref-action { --ref-error: #ff9b92; }
+}
+[data-theme="dark"] .flops-ref-action { --ref-error: #ff9b92; }
