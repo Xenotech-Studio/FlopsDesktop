@@ -53,7 +53,14 @@ function createExternalReferenceRequests({ notify, grants, saveGrant, isCurrent,
     if (p.action === 'cancel') { finish(e, { success: false, reason: p.reason === 'declined' ? 'declined' : 'cancelled' }); return { success: true }; }
     if (p.action === 'claim') {
       if (e.claimed || !isCurrent(e.context)) { finish(e, { success: false, reason: 'cancelled' }); return { success: false, reason: 'cancelled' }; }
-      // Only the trusted desktop renderer reaches this method, following a user confirmation.
+      // Automatic admission rechecks the grant in main: it may have been revoked
+      // since this request was published. Fall back to a visible confirmation.
+      if (p.automatic === true && !grants(e.context.origin)) {
+        e.public = { ...e.public, granted: false };
+        notify(list());
+        return { success: false, reason: 'authorization_required' };
+      }
+      // Only the trusted desktop renderer reaches this method.
       if (p.remember === true) saveGrant(e.context.origin);
       e.claimed = true;
       return { success: true, ref: e.ref };

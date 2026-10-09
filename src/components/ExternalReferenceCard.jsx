@@ -40,7 +40,7 @@ export default function ExternalReferenceCard({ browser, conversationId, windowI
   }, [requests, conversationId, windowId, active]);
   useEffect(() => { onBusy(!!req); return () => onBusy(false); }, [!!req, onBusy]);
   useEffect(() => { setRemember(false); setWorking(false); cardRef.current?.focus(); }, [req?.id]);
-  const visible = !!req && !blocked;
+  const visible = !!req && !req.granted && !blocked;
   useEffect(() => { if (visible) cardRef.current?.focus(); }, [visible]);
   useEscClaim(visible);
   useEffect(() => {
@@ -49,7 +49,7 @@ export default function ExternalReferenceCard({ browser, conversationId, windowI
     document.addEventListener('keydown', key);
     return () => document.removeEventListener('keydown', key);
   }, [visible, req, working]);
-  const confirm = async () => {
+  const confirm = async (automatic = false) => {
     if (!req || executing.current.has(req.id)) return;
     executing.current.add(req.id);
     setWorking(true);
@@ -58,8 +58,11 @@ export default function ExternalReferenceCard({ browser, conversationId, windowI
       return !!s?.active && s.conversationId === req.conversationId && s.windowId === req.windowId && s.requests.some(r => r.id === req.id);
     };
     try {
-      const claimed = await act(req, 'claim', { remember });
-      if (!claimed.success) { await act(req, 'cancel'); return; }
+      const claimed = await act(req, 'claim', { remember: !automatic && remember, automatic });
+      if (!claimed.success) {
+        if (claimed.reason !== 'authorization_required') await act(req, 'cancel');
+        return;
+      }
       const result = isCurrent() && typeof live.current?.onInsert === 'function'
         ? await live.current.onInsert(claimed.ref, isCurrent)
         : { success: false, reason: 'cancelled' };
@@ -67,6 +70,9 @@ export default function ExternalReferenceCard({ browser, conversationId, windowI
     } catch (_) { await act(req, 'complete', { success: false, reason: 'unavailable' }); }
     finally { executing.current.delete(req.id); setWorking(false); }
   };
+  useEffect(() => {
+    if (req?.granted && !blocked) void confirm(true);
+  }, [req, blocked]);
   if (!visible) return null;
   return <div className="cobrowser-jsdialog" role="alertdialog" aria-modal="true" aria-label="插入外部引用">
     <div className="cobrowser-jsdialog-card" ref={cardRef} tabIndex={-1} style={{ maxHeight: '90%', overflowY: 'auto' }}>
@@ -75,7 +81,7 @@ export default function ExternalReferenceCard({ browser, conversationId, windowI
       <p className="cobrowser-jsdialog-hint" style={{ overflowWrap: 'anywhere' }}>来源：{req.origin}<br />目标：{req.uri}<br />类型：{req.kind}</p>
       <p className="cobrowser-jsdialog-hint">外部网站声明，未经服务端验证。{req.hasSnapshot ? '包含网页提供的快照。' : '仅资源链接。'}仅插入草稿，不发送消息或读取网页。</p>
       {req.hasSnapshot && <details><summary>查看网页提供的快照</summary><pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: 180, overflowY: 'auto' }}>{req.snapshotText}</pre></details>}
-      {!req.granted && <label><input type="checkbox" checked={remember} disabled={working} onChange={e => setRemember(e.target.checked)} />允许此来源插入引用（每次仍确认目标）</label>}
+      {!req.granted && <label><input type="checkbox" checked={remember} disabled={working} onChange={e => setRemember(e.target.checked)} />总是允许此来源的当前操作（打开本地路径、插入引用；不含未来新增）</label>}
       <div className="cobrowser-jsdialog-actions">
         <button type="button" className="cobrowser-jsdialog-btn" disabled={working} onClick={() => void act(req, 'cancel', { reason: 'declined' })}>取消</button>
         <button type="button" className="cobrowser-jsdialog-btn cobrowser-jsdialog-btn--primary" disabled={working} onClick={() => void confirm()}>{working ? '正在插入…' : '插入引用'}</button>

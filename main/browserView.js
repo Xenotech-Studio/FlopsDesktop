@@ -37,6 +37,7 @@ const {
 } = require("electron");
 const settings = require("./settings");
 const { createExternalReferenceRequests } = require("./externalReferenceRequests");
+const { webApiGrantSelection } = require("./cobrowserWebApiGrants");
 const externalRequests = createExternalReferenceRequests({
   notify: (requests) => {
     const wc = getMainWindow()?.webContents;
@@ -45,7 +46,7 @@ const externalRequests = createExternalReferenceRequests({
   grants: (origin) => settings.webApiGranted(settings.readWindowCloseSetting().cobrowserWebApiGrants, origin, "insertReference"),
   saveGrant: (origin) => settings.writeWindowCloseSetting({ cobrowserWebApiGrants: settings.normalizeWebApiGrants([
     ...(settings.readWindowCloseSetting().cobrowserWebApiGrants || []),
-    { origin, scopes: ["insertReference"], grantSchemaVersion: 2, at: Date.now() },
+    { origin, ...webApiGrantSelection("all-current"), at: Date.now() },
   ]) }),
   isCurrent: (context) => {
     const win = windows.get(context.windowId);

@@ -83,7 +83,7 @@ URL 校验只是声明校验，不是 SSRF 防护：阶段 1 不执行网络访�
 1. Cobrowser 顶层文档在 document-start 注入 `window.flops`；独立 sandbox preload 暴露仅可提交 JSON 的窄接口。
 2. `browser:insertReference` 主进程处理器检查实际 `event.senderFrame === sender.mainFrame`，并匹配受管理 Cobrowser WebContents；origin 从真实 frame URL 取得，只接收 HTTP/HTTPS 来源。iframe 不注入接口；同源脚本可使用父页面能力，不能把 iframe 当作同源脚本安全隔离边界。
 3. 入站必须有正在呈现此标签页的本机对话；绑定 window/document 导航代次、URL、origin、conversationId。网页不能选会话。每窗口至多一个在途请求、滚动一分钟最多 10 个新有效请求；每文档最多缓存 100 个请求 ID，满后 busy，不淘汰后重新插入。
-4. 独立本机 IPC 把请求下发给可信主窗口，确认卡列出来源、完整资源 URL、类型、可展开的完整快照和草稿限定。**始终逐次确认目标**；旧 `*` 没有 insertReference 权限。用户可单次批准，或勾选保存独立 `insertReference` scope；已授权站点仍显示目标确认卡。此策略有意比 showDocument 更严格。
+4. 独立本机 IPC 把请求下发给可信主窗口，确认卡列出来源、完整资源 URL、类型、可展开的完整快照和草稿限定。未授权来源显示确认卡与“总是允许”复选框；旧 `*` 没有 insertReference 权限。用户可单次批准，或勾选保存当前显式 scope 快照 `showDocument, insertReference`（不含未来新增 API）。已有 insertReference 授权时不弹卡，直接经主进程授权复核和当前活动 composer 校验插入；授权被撤销则回到确认卡。
 5. 只有真实主窗口主 frame 能调用 host 决策 IPC；不经过任意 executor `browser:command` 中继。点击确认后主进程再次验证文档身份，生成 ref；可信 renderer 核对目标仍活动并查询会话元数据。Core 根据本地 K_conv 缓存（含本次从密钥包或父对话解析的密钥）补齐 locked_reason；已解锁加密会话允许插入，缺钥/未明确解锁返回 `encrypted_unavailable`（兼容旧错误码）；删除/非加密锁定/查询失败返回 unavailable。元数据异步返回后再次核对目标。
 6. 使用桌面端 `MiniSlateComposer` + 共享 `useComposerReferences` 的 begin/resolve/onReady 生命周期插入 pill；只有真实可见 pill 就绪才写入待发 refs map。已有同 key 的可见就绪 pill 返回 already_present。不会发送消息、改历史消息、自动读取或转发凭证。
 7. renderer 回执完成后网页 Promise 返回成功。导航开始/窗口关闭/取消/切换活动目标取消在途请求；180 秒未完成超时。已插入的草稿不会因网页离开而撤回。进程崩溃或 IPC 丢失时不能提供跨进程持久化的 exactly-once 保证；网页不能把“未收到成功”理解为“必然未插入”。
@@ -163,7 +163,7 @@ URL 校验只是声明校验，不是 SSRF 防护：阶段 1 不执行网络访�
 | 请求状态机、限额、幂等与超时 | `main/externalReferenceRequests.js:4` |
 | 独立 insertReference scope；历史 wildcard 不变 | `main/cobrowserWebApiGrants.js:3` |
 | 主窗口订阅/决策桥 | `bridge/preload.js:48` |
-| 确认卡、取消与逐次目标确认 | `src/components/ExternalReferenceCard.jsx:5` |
+| 确认卡、记住授权后的自动插入与取消 | `src/components/ExternalReferenceCard.jsx:5` |
 | Cobrowser 卡片接入与原生网页让位 | `src/components/CobrowserPane.jsx:512` |
 | 桌面聊天面板 composer 接线 | `src/components/ChatConversationPanel.jsx:1363` |
 | 元数据/加密门禁、目标复核和同名 mention 处理 | `src/utils/insertExternalReference.js:2` |

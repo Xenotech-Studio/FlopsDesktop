@@ -86,3 +86,19 @@ test('composer gate: unlocked encrypted insertion, missing-key refusal and targe
   args.insertRef = ref => { assert.equal(ref.mention_text, '@same (2)'); return true; };
   assert.equal((await insert({ mention_text: '@same' }, args)).success, true);
 });
+
+
+test('automatic claim rechecks revoked grants and allows explicit confirmation', async () => {
+  let allowed = true;
+  const f = fixture({ grants: () => allowed });
+  const pending = f.broker.request(raw(), context);
+  assert.equal(f.list[0].granted, true);
+  allowed = false;
+  assert.equal(f.action('claim', { automatic: true }).reason, 'authorization_required');
+  assert.equal(f.list[0].granted, false);
+  assert.equal(f.saved.length, 0);
+  assert.equal(f.action('claim', { remember: true }).success, true);
+  f.action('complete', { success: true });
+  assert.equal((await pending).success, true);
+  assert.deepEqual(f.saved, [context.origin]);
+});
