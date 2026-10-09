@@ -1,7 +1,7 @@
 import { insertExternalReferenceIntoComposer } from "../utils/insertExternalReference";
 import '../flops-chat-ui/conversationReferences.css';
-import { ConversationReferencesProvider, ConversationReferenceButton } from "../flops-chat-ui/ConversationReferences.jsx";
-import { useComposerReferences } from '../flops-chat-ui/useComposerReferences.js';
+import { ConversationReferencesProvider } from "../flops-chat-ui/ConversationReferences.jsx";
+import { useComposerReferences, useConversationReferencePaste } from '../flops-chat-ui/useComposerReferences.js';
 import { flopsRefsUnavailable, FLOPS_REFS_UNAVAILABLE_TEXT, requireReadableQueueMessage } from '../flops-chat-ui/flopsRefsState.js';
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
@@ -629,6 +629,7 @@ function queueItemClipboardText(item) {
  */
 function ChatConversationPanel({
   panelId,
+  panelRunningTasksById,
   onOpenConversation,
   isActive,
   /** 列表项里带来的 cowriter_layout（GET /api/conversations 已返回）：boot 期间就知道要不要铺文档骨架，
@@ -1266,9 +1267,9 @@ function ChatConversationPanel({
   const lastHandledWelcomeSkipTokenRef = useRef(0);
   const skipWelcomeEntranceForTabRemountRef = useRef(false);
   const conversationRefsApi = useMemo(() => ({
-    list: async () => (await coreApi.listConversations()).conversations || [],
     load: async id => {
-      const result = await coreApi.getConversation(id, { markRead: false });
+      // A pointer reference needs only metadata; loading the whole history can take minutes.
+      const result = await coreApi.getConversationMeta(id);
       if (!result?.conversation) throw new Error('对话已删除或不可访问');
       return result.conversation;
     },
@@ -5413,8 +5414,12 @@ function ChatConversationPanel({
    * 粘贴 FlowDoc 访问链接 → 转引用 pill + 顺手开 cowriter（与 FlopsWeb onComposerPasteText 一致）。
    * 返回 true 表示已消费（composer 阻止默认粘贴）。
    */
+  const pasteConversationReference = useConversationReferencePaste({
+    api: conversationRefsApi, beginRef: beginComposerRef, recordsRef: refDataByKeyRef,
+  });
   const onComposerPasteText = useCallback(
     (text) => {
+      if (pasteConversationReference(text)) return true;
       const docId = parseFlowDocUrl(text);
       if (!docId) return false;
       // cowriter 立开走同步路径，不等 title 拉回，匹配 picker 体验
@@ -5436,7 +5441,7 @@ function ChatConversationPanel({
       })();
       return true;
     },
-    [onActivateCowriterFromDoc, getAuthHeaders, panelId, cowriterFlowdocTxBase, handlePickFlowDocRef],
+    [pasteConversationReference, onActivateCowriterFromDoc, getAuthHeaders, panelId, cowriterFlowdocTxBase, handlePickFlowDocRef],
   );
 
   /**
@@ -8425,7 +8430,6 @@ function ChatConversationPanel({
             onRemove={handleRemoveAttachment}
             className="attachment-row-empty"
           />
-          <ConversationReferenceButton existingRefs={() => refDataByKeyRef.current} onPick={insertRefIntoComposer} />
           <div className="composer-empty-row">
             <DesktopChatComposerPill
               composerRef={composerRef}
@@ -9227,7 +9231,6 @@ function ChatConversationPanel({
                   }
                 />
               </div>
-              <ConversationReferenceButton existingRefs={() => refDataByKeyRef.current} onPick={insertRefIntoComposer} />
               {isActive ||
               (showTokenUsageInChat && panelId && !bootLoading && (usageStats || composerContextMeter)) ? (
                 <div className="chat-composer-model-agent-row">
@@ -9269,6 +9272,7 @@ function ChatConversationPanel({
                         coreApi={coreApi}
                         active={isActive}
                         conversationId={panelId}
+                        runningTasks={panelRunningTasksById?.[panelId]}
                       />
                     ) : null}
                     {composerContextMeter ? (

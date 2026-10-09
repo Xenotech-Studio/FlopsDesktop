@@ -197,6 +197,7 @@ export default function ComposerExecutorPill({
   coreApi,
   active = false,
   conversationId = "",
+  runningTasks,
 }) {
   const ids = useMemo(
     () => (Array.isArray(deviceIds) ? deviceIds.filter((x) => typeof x === "string" && x.trim()) : []),
@@ -365,12 +366,8 @@ export default function ComposerExecutorPill({
   if (ids.length === 0) return null;
 
   const convId = String(conversationId || "").trim();
-  // 触发器上的数字与脉冲点：仅统计「本对话设备」上属于本对话的 running 后台任务——浏览其它设备 / 切过滤都不影响它。
-  const runningTaskCount = ids.reduce((n, did) => {
-    const tasks = stateByDev[did]?.data?.tasks;
-    if (!Array.isArray(tasks)) return n;
-    return n + tasks.filter((t) => String(t?.status || "").toLowerCase() === "running" && String(t?.conversation_id || "") === convId).length;
-  }, 0);
+  // 与顶栏 tab 同源：服务端 inbox 维护的本对话运行集，不受设备列表或 hover 过滤影响。
+  const runningTaskCount = Object.keys(runningTasks || {}).length;
   const anyRunning = runningTaskCount > 0;
 
   // 归一化当前视图任务：单设备=该设备任务；全部=各在线设备任务合并（卡片标注设备）。

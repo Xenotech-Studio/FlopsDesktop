@@ -1,3 +1,4 @@
+import { copyConversationRef } from '../flops-chat-ui/conversationReferences.js';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { isEscClaimActive, hasVisibleAriaModal, useEscClaim } from "../lib/escClaimRegistry.js";
@@ -763,6 +764,7 @@ export default function ChatTab({
   /** 两个工作区对话卡共用的一包 ChatConversationPanel 公共 props（模型 / agent 菜单等） */
   const dockPanelProps = useMemo(
     () => ({
+      panelRunningTasksById,
       modelMenuRef,
       modelMenuOpen,
       setModelMenuOpen: handleModelMenuOpenChange,
@@ -784,6 +786,7 @@ export default function ChatTab({
       composerFocusTickle,
     }),
     [
+      panelRunningTasksById,
       modelMenuRef,
       modelMenuOpen,
       handleModelMenuOpenChange,
@@ -1068,6 +1071,16 @@ export default function ChatTab({
             role="menu"
             aria-label="对话 tab 菜单"
           >
+            <button type="button" role="menuitem" className="conversation-tab-context-menu-item"
+              onClick={async () => {
+                const id = tabContextMenu.id;
+                try {
+                  await copyConversationRef(conversationList.find(c => c.id === id) || { id });
+                  setTabContextMenu(null);
+                } catch { onPanelError?.('复制引用失败，请重试'); }
+              }}>
+              复制此对话的引用
+            </button>
             <button
               type="button"
               role="menuitem"
@@ -1189,6 +1202,7 @@ export default function ChatTab({
             <ChatConversationPanel
               key={`welcome-panel:${refreshNonce[welcomeAdoptedCid] || 0}`}
               panelId={welcomeAdoptedCid || ""}
+              panelRunningTasksById={panelRunningTasksById}
               onOpenConversation={openOrSelectConversation}
               isActive={welcomeSlotIsActive}
               session={session}
@@ -1260,6 +1274,7 @@ export default function ChatTab({
               <ChatConversationPanel
                 key={`panel:${refreshNonce[c.id] || 0}`}
                 panelId={c.id}
+                panelRunningTasksById={panelRunningTasksById}
               onOpenConversation={openOrSelectConversation}
                 isActive={isActive}
                 session={session}
