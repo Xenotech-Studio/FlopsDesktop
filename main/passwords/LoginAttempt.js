@@ -1,0 +1,48 @@
+'use strict';
+const { randomBytes, createHmac } = require('node:crypto');
+// Per-page, memory-only heuristic. No server cookies or credential logging.
+class LoginAttempt {
+  constructor() { this.key = randomBytes(32); this.clear(); this.suppressed = null; this.username = null; }
+  remember(origin, username, now = Date.now()) {
+    if (username && username.length <= 4096) this.username = { origin, username, expires: now + 120000 };
+  }
+  start(credential, url, baseline, now = Date.now()) {
+    if (!credential.username && this.username?.origin === credential.origin && this.username.expires > now)
+      credential = { ...credential, username: this.username.username };
+    const fingerprint = createHmac('sha256', this.key).update(JSON.stringify(credential)).digest('hex');
+    if (this.suppressed?.fingerprint === fingerprint && this.suppressed.expires > now) return false;
+    if (this.attempt?.fingerprint === fingerprint && now - this.attempt.started < 1000) return false;
+    this.clear(); this.username = null;
+    this.attempt = { credential, url, baseline, fingerprint, started: now, stable: null };
+    return true;
+  }
+  navigate(url) {
+    try {
+      const origin = new URL(url).origin;
+      if (this.username?.origin !== origin) this.username = null;
+      if (this.attempt?.credential.origin !== origin) this.clear();
+      else if (this.attempt) this.attempt.stable = null;
+    } catch { this.clear(); this.username = null; }
+  }
+  observe(url, s, now = Date.now()) {
+    const a = this.attempt;
+    if (!a) return null;
+    const age = now - a.started;
+    if (age >= 30000 || new URL(url).origin !== a.credential.origin || (s.error && age >= 800)) { this.clear(); return null; }
+    const navigated = url !== a.url;
+    if (s.password && age >= (navigated ? 2500 : 8000)) { this.clear(); return null; }
+    // Account/avatar text is too ambiguous. Only a newly visible sign-out control is strong evidence.
+    const challenge = /(?:login|log-in|signin|sign-in|auth|verify|verification|challenge|two-factor|2fa|mfa|otp|error|reset|register|signup)/i.test(new URL(url).pathname);
+    const success = !s.password && !s.error && !s.challenge && s.loaded &&
+      ((navigated && !challenge) || (s.signedIn && !a.baseline.signedIn));
+    if (!success) { a.stable = null; return null; }
+    if (a.stable === null) a.stable = now;
+    if (now - a.stable < 2500) return null;
+    const credential = a.credential;
+    this.suppressed = { fingerprint: a.fingerprint, expires: now + 120000 };
+    this.clear(); return credential;
+  }
+  clear() { this.attempt = null; }
+  reset() { this.clear(); this.username = null; this.suppressed = null; }
+}
+module.exports = { LoginAttempt };

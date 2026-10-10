@@ -9,10 +9,14 @@ function createPasswordManager({ getParent, partition }) {
   const vault = new PasswordVault({ file: path.join(app.getPath('userData'), 'cobrowser-password-vault.json'), safeStorage });
   let panel = null, view = null, target = null, candidate = null, timer = null;
   let uiGeneration = 0;
-  const watching = new Map();
   const service = new PasswordService(ipcMain, { vault, onCandidate: (wc, credential) => {
-    if (!(watching.get(wc.id) > Date.now())) return;
-    watching.delete(wc.id);
+    if (candidate) return; // Never replace a confirmation being reviewed.
+    // Decrypt only after the success heuristic; unchanged credentials never interrupt.
+    try {
+      const existing = vault.list(credential.origin).find(e => e.username === credential.username);
+      if (existing && vault.get(existing.entryId).password === credential.password) return;
+    } catch { return; } // OS keyring unavailable/corrupt: keep manual UI as the explicit fallback.
+    finally { if (!panel) vault.lock(); }
     candidate = { wcId: wc.id, ...credential, expires: Date.now() + 120000 };
     clearTimeout(timer); timer = setTimeout(() => { candidate = null; refresh(); }, 120000);
     openPanel(wc);
@@ -28,7 +32,7 @@ function createPasswordManager({ getParent, partition }) {
   function state() {
     if (candidate && Date.now() >= candidate.expires) candidate = null;
     const origin = pageOrigin();
-    return { origin, watching: !!target && watching.get(target.id) > Date.now(), entries: vault.list(),
+    return { origin, entries: vault.list(),
       candidate: candidate ? { origin: candidate.origin, username: candidate.username,
         updating: vault.list(candidate.origin).some(e => e.username === candidate.username) } : null };
   }
@@ -61,10 +65,7 @@ function createPasswordManager({ getParent, partition }) {
       const assertActive = () => { if (generation !== uiGeneration || !view || view.webContents.isDestroyed()) throw new Error("document_changed"); };
       const { action, entryId } = request || {};
       if (action === 'state') return { ok: true, ...state() };
-      if (action === 'watch') {
-        if (!pageOrigin()) throw new Error('https_page_required');
-        await service.request(target, 'watch'); assertActive(); watching.set(target.id, Date.now() + 120000);
-      } else if (action === 'capture') {
+      if (action === 'capture') {
         if (!pageOrigin()) throw new Error('https_page_required');
         const origin = pageOrigin();
         const epoch = service.page(target).epoch;
@@ -92,14 +93,17 @@ function createPasswordManager({ getParent, partition }) {
   };
   ipcMain.handle(UI_CHANNEL, handler);
   const lock = () => {
-    uiGeneration++; watching.clear(); close();
-    for (const p of service.pages.values()) { p.permits.clear(); try { p.wc.mainFrame.send('flops-password-probe:v1', { operation: 'unwatch' }); } catch {} }
+    uiGeneration++; service.capturePaused = true; close();
+    for (const p of service.pages.values()) { p.permits.clear(); p.login.reset(); try { p.wc.mainFrame.send('flops-password-probe:v1', { operation: 'unwatch' }); } catch {} }
   };
+  const resume = () => { service.capturePaused = false; };
+  powerMonitor.on('unlock-screen', resume); powerMonitor.on('resume', resume);
   powerMonitor.on('lock-screen', lock); powerMonitor.on('suspend', lock);
   return {
-    bind(wc) { service.bind(wc); wc.once('destroyed', () => watching.delete(wc.id)); },
+    bind(wc) { service.bind(wc); wc.once('destroyed', () => { if (candidate?.wcId === wc.id) { candidate = null; clearTimeout(timer); refresh(); } }); },
     open: openPanel,
     dispose() { lock(); service.dispose(); partition.unregisterPreloadScript(preloadId); ipcMain.removeHandler(UI_CHANNEL);
+      powerMonitor.removeListener('unlock-screen', resume); powerMonitor.removeListener('resume', resume);
       powerMonitor.removeListener('lock-screen', lock); powerMonitor.removeListener('suspend', lock); },
   };
 }

@@ -18,8 +18,7 @@ async function action(name, id) {
 function render(r) {
   refreshVersion++;
   $('origin').textContent = r.origin || '当前页面不能填充（需要本机 HTTPS 页面）';
-  $('watch').disabled = !r.origin; $('capture').disabled = !r.origin;
-  $('watch').textContent = r.watching ? '等待本页提交…' : '下次提交时询问保存';
+  $('capture').disabled = !r.origin;
   $('candidate').hidden = !r.candidate;
   if (r.candidate) { $('save-title').textContent = r.candidate.updating ? '更新已有密码？' : '保存密码？';
     $('candidate-label').textContent = `${r.candidate.origin} · ${r.candidate.username || '（无用户名）'}`; }
@@ -45,7 +44,7 @@ function render(r) {
   }
   if (!r.entries?.length) $('entries').textContent = '尚无保存的密码。';
 }
-for (const name of ['watch','capture','save','dismiss']) $(name).onclick = () => action(name);
+for (const name of ['capture','save','dismiss']) $(name).onclick = () => action(name);
 window.passwords.onRefresh(() => action('state'));
 window.addEventListener('blur', () => { for (const el of document.querySelectorAll('.secret')) { el.value = ''; el.remove(); } });
 action('state');

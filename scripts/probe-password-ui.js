@@ -11,7 +11,7 @@ const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'flops-password-ui-'));
 app.setPath('userData', profile);
 let manager;
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-async function until(fn) { for (let i = 0; i < 100; i++) { if (await fn()) return; await delay(30); } throw new Error('timeout'); }
+async function until(fn) { for (let i = 0; i < 180; i++) { if (await fn()) return; await delay(30); } throw new Error('timeout'); }
 async function run() {
   await app.whenReady();
   assert.equal(safeStorage.isEncryptionAvailable(), true, 'real OS safeStorage is required for this probe');
@@ -56,8 +56,7 @@ async function run() {
   await outsider.loadURL('data:text/html,<title>Untrusted test sender</title>');
   assert.deepEqual(await outsider.webContents.executeJavaScript('window.passwords.action("state")'), { ok: false, error: 'forbidden' });
   outsider.destroy();
-  r = await action('watch'); assert.equal(r.ok, true);
-  await page.webContents.executeJavaScript(`document.querySelector('input[type=password]').value='probe-updated-password';document.querySelector('form').requestSubmit()`);
+  await page.webContents.executeJavaScript(`document.querySelector('input[type=password]').value='probe-updated-password';document.querySelector('form').requestSubmit();document.querySelector('form').remove();document.body.insertAdjacentHTML('beforeend','<button>Log out</button>')`);
   await until(async () => (await action('state')).candidate?.updating);
   // A detected submit is only a suggestion. The stored password is unchanged until confirm.
   assert.equal((await action('reveal', entryId)).password, 'probe-only-password');

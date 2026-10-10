@@ -1,6 +1,7 @@
 'use strict';
 // Host-owned page authorization and local vault operations. No public webpage API.
 const { randomUUID } = require('node:crypto');
+const { LoginAttempt } = require('./LoginAttempt');
 const CHANNEL = 'flops-password-probe:v1';
 
 function originOf(url, allowLoopback = false) {
@@ -23,28 +24,45 @@ class PasswordService {
   bind(wc) {
     if (this.pages.has(wc.id)) throw new Error('already_bound');
     const p = { wc, epoch: 0, token: null, pending: new Map(), permits: new Set(),
-      private: false, ready: false, external: new Set() };
+      private: false, ready: false, external: new Set(), login: new LoginAttempt() };
     const invalidate = () => {
       p.epoch++; p.token = null; p.permits.clear();
       for (const q of p.pending.values()) q.reject(new Error('document_changed'));
       p.pending.clear();
     };
     const navigation = (_event, _url, _inPlace, isMainFrame) => {
-      if (isMainFrame) invalidate();
+      if (isMainFrame) { invalidate(); p.login.navigate(_url); }
     };
     const inPage = (_event, _url, isMainFrame) => {
       if (isMainFrame) wc.mainFrame.send(CHANNEL, { operation: 'hello' });
     };
-    const destroyed = () => { invalidate(); this.pages.delete(wc.id); };
+    const destroyed = () => { invalidate(); clearInterval(p.loginTimer); p.login.reset(); this.pages.delete(wc.id); };
     wc.on('did-start-navigation', navigation);
     wc.once('destroyed', destroyed);
     wc.on('did-navigate-in-page', inPage);
     p.cleanup = () => {
+      clearInterval(p.loginTimer); p.login.reset();
       invalidate(); wc.removeListener('did-start-navigation', navigation);
       wc.removeListener('destroyed', destroyed);
       wc.removeListener('did-navigate-in-page', inPage);
     };
     this.pages.set(wc.id, p);
+    p.loginTimer = setInterval(async () => {
+      if (p.login.username?.expires <= Date.now()) p.login.username = null;
+      if (!p.login.attempt) return;
+      if (Date.now() - p.login.attempt.started >= 30000) { p.login.clear(); return; }
+      if (!p.token || p.polling) return;
+      p.polling = true;
+      const attempt = p.login.attempt;
+      try {
+        const status = await this.request(wc, 'status');
+        if (attempt !== p.login.attempt) return;
+        const credential = p.login.observe(wc.getURL(), status);
+        if (credential) this.onCandidate?.(wc, credential);
+      } catch { /* Navigation invalidates the sample; TTL still bounds captured plaintext. */ }
+      finally { p.polling = false; }
+    }, 300);
+    p.loginTimer.unref();
   }
   page(wc) {
     const p = this.pages.get(wc.id);
@@ -60,9 +78,13 @@ class PasswordService {
       p.token = m.token;
       return;
     }
+    if (this.capturePaused && ['username', 'candidate'].includes(m.kind)) return;
+    if (m.kind === 'username' && m.token === p.token && typeof m.username === 'string') {
+      p.login.remember(origin, m.username); return;
+    }
     if (m.kind === 'candidate' && m.token === p.token && typeof m.username === 'string' &&
         typeof m.password === 'string' && m.username.length <= 4096 && m.password.length > 0 && m.password.length <= 16384) {
-      this.onCandidate?.(p.wc, { origin, username: m.username, password: m.password });
+      p.login.start({ origin, username: m.username, password: m.password }, p.wc.getURL(), { signedIn: m.baseline?.signedIn === true });
       return;
     }
     const q = p.pending.get(m.id);
