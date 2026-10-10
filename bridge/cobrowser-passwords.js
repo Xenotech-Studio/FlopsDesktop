@@ -1,0 +1,51 @@
+'use strict';
+const $ = id => document.getElementById(id);
+const messages = { secure_storage_unavailable: '系统安全存储不可用，未保存任何密码。', vault_unavailable_or_corrupt: '无法解锁密码库；原文件已保留，请勿覆盖。',
+  ambiguous_or_missing_form: '未找到唯一的登录表单，请使用顶层单一登录表单。', https_page_required: '请先打开本机 HTTPS 登录页面。',
+  document_changed: '页面已变化，请重新选择。', fill_rejected: '页面与账号不匹配，或授权已失效。', preload_rejected: '表单已变化或不支持，请重新输入。' };
+let refreshVersion = 0;
+let busy = false;
+async function action(name, id) {
+  if (busy) return;
+  busy = true;
+  try {
+    const r = await window.passwords.action(name, id);
+    if (!r.ok) { $('status').textContent = messages[r.error] || '操作未完成，请重试。'; return; }
+    $('status').textContent = name === 'fill' ? '已填入。页面及有访问权限的 Agent 可以读取填入值。' : '';
+    render(r);
+  } finally { busy = false; }
+}
+function render(r) {
+  refreshVersion++;
+  $('origin').textContent = r.origin || '当前页面不能填充（需要本机 HTTPS 页面）';
+  $('watch').disabled = !r.origin; $('capture').disabled = !r.origin;
+  $('watch').textContent = r.watching ? '等待本页提交…' : '下次提交时询问保存';
+  $('candidate').hidden = !r.candidate;
+  if (r.candidate) { $('save-title').textContent = r.candidate.updating ? '更新已有密码？' : '保存密码？';
+    $('candidate-label').textContent = `${r.candidate.origin} · ${r.candidate.username || '（无用户名）'}`; }
+  $('entries').replaceChildren();
+  for (const item of r.entries || []) {
+    const row = document.createElement('div'); row.className = 'entry';
+    for (const text of [item.origin, item.username || '（无用户名）']) { const p = document.createElement('p'); p.textContent = text; row.append(p); }
+    const button = (label, fn) => { const b = document.createElement('button'); b.textContent = label; b.onclick = fn; row.append(b); return b; };
+    const fill = button('填入本页', () => action('fill', item.entryId)); fill.disabled = item.origin !== r.origin;
+    let secret = null;
+    const show = button('显示', async () => {
+      if (secret) { secret.value = ''; secret.remove(); secret = null; show.textContent = '显示'; return; }
+      const version = refreshVersion;
+      const result = await window.passwords.action('reveal', item.entryId);
+      if (!result.ok || version !== refreshVersion || !row.isConnected) return;
+      secret = document.createElement('input'); secret.className = 'secret'; secret.readOnly = true; secret.value = result.password;
+      row.append(secret); show.textContent = '隐藏';
+      setTimeout(() => { if (secret) { secret.value = ''; secret.remove(); secret = null; show.textContent = '显示'; } }, 15000);
+    });
+    let deleting = false;
+    const remove = button('删除', () => { if (!deleting) { deleting = true; remove.textContent = '确认删除'; } else action('delete', item.entryId); });
+    $('entries').append(row);
+  }
+  if (!r.entries?.length) $('entries').textContent = '尚无保存的密码。';
+}
+for (const name of ['watch','capture','save','dismiss']) $(name).onclick = () => action(name);
+window.passwords.onRefresh(() => action('state'));
+window.addEventListener('blur', () => { for (const el of document.querySelectorAll('.secret')) { el.value = ''; el.remove(); } });
+action('state');

@@ -1,31 +1,114 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Cobrowser vault v1 (proposed; no persistence implementation yet)",
+  "title": "Cobrowser local vault v1",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schemaVersion", "vaultId", "keyId", "keyWraps", "entries"],
+  "required": [
+    "schemaVersion",
+    "vaultId",
+    "keyId",
+    "keyWraps",
+    "entries",
+    "dataKeyWrap"
+  ],
   "properties": {
-    "schemaVersion": { "const": 1 },
-    "vaultId": { "type": "string", "format": "uuid" },
-    "keyId": { "type": "string", "format": "uuid" },
-    "keyWraps": { "type": "array", "minItems": 1, "items": {
-      "type": "object", "additionalProperties": false,
-      "required": ["kind", "wrappedKey"],
-      "properties": {
-        "kind": { "enum": ["safeStorage-local", "kuser-aes-gcm"] },
-        "wrappedKey": { "type": "string", "contentEncoding": "base64" }
+    "schemaVersion": {
+      "const": 1
+    },
+    "vaultId": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "keyId": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "keyWraps": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "wrappedKey"
+        ],
+        "properties": {
+          "kind": {
+            "enum": [
+              "safeStorage-local",
+              "kuser-aes-gcm"
+            ]
+          },
+          "wrappedKey": {
+            "type": "string",
+            "contentEncoding": "base64"
+          }
+        }
       }
-    } },
-    "entries": { "type": "array", "items": {
-      "type": "object", "additionalProperties": false,
-      "required": ["entryId", "revision", "nonce", "ciphertext", "tag"],
-      "properties": {
-        "entryId": { "type": "string", "format": "uuid" },
-        "revision": { "type": "integer", "minimum": 1 },
-        "nonce": { "type": "string", "contentEncoding": "base64", "description": "12 random bytes; never reuse under a key" },
-        "ciphertext": { "type": "string", "contentEncoding": "base64", "description": "AES-256-GCM of JSON {origin,username,password,createdAt,updatedAt}; AAD UTF-8 JSON array [1,vaultId,entryId,revision]" },
-        "tag": { "type": "string", "contentEncoding": "base64", "description": "16 bytes" }
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "entryId",
+          "revision",
+          "nonce",
+          "ciphertext",
+          "tag"
+        ],
+        "properties": {
+          "entryId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "nonce": {
+            "type": "string",
+            "contentEncoding": "base64",
+            "description": "12 random bytes; never reuse under a key"
+          },
+          "ciphertext": {
+            "type": "string",
+            "contentEncoding": "base64",
+            "description": "AES-256-GCM of JSON {origin,username,password,createdAt,updatedAt}; AAD UTF-8 JSON array [1,vaultId,entryId,revision]"
+          },
+          "tag": {
+            "type": "string",
+            "contentEncoding": "base64",
+            "description": "16 bytes"
+          }
+        }
       }
-    } }
+    },
+    "dataKeyWrap": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "nonce",
+        "ciphertext",
+        "tag"
+      ],
+      "properties": {
+        "nonce": {
+          "type": "string",
+          "contentEncoding": "base64"
+        },
+        "ciphertext": {
+          "type": "string",
+          "contentEncoding": "base64"
+        },
+        "tag": {
+          "type": "string",
+          "contentEncoding": "base64"
+        }
+      },
+      "description": "K_vault wraps a random 32-byte record key, AES-256-GCM AAD JSON [1,vaultId,keyId,\"data-key\"]"
+    }
   }
 }

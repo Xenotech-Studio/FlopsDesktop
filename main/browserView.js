@@ -36,6 +36,13 @@ const {
   nativeTheme,
 } = require("electron");
 const settings = require("./settings");
+const { createPasswordManager } = require("./passwords/passwordManager");
+let passwordManager = null;
+function ensurePasswordManager() {
+  if (!passwordManager) passwordManager = createPasswordManager({ getParent: getMainWindow,
+    partition: session.fromPartition(BROWSER_PARTITION) });
+  return passwordManager;
+}
 const { createExternalReferenceRequests } = require("./externalReferenceRequests");
 const { webApiGrantSelection } = require("./cobrowserWebApiGrants");
 const externalRequests = createExternalReferenceRequests({
@@ -3661,6 +3668,7 @@ function buildPageContextMenu(win, params) {
 }
 
 function createWindow({ ownerConvId, url, passive, id: presetId }) {
+  const passwords = ensurePasswordManager();
   const mainWin = getMainWindow();
   if (!mainWin) throw new Error("main window not available");
 
@@ -3676,6 +3684,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId }) {
     },
   });
 
+  passwords.bind(view.webContents);
   const id = presetId || newWindowObjectId();
   const win = {
     id,
@@ -8004,6 +8013,7 @@ function stopBridgeServer() {
 }
 
 function destroyAll() {
+  passwordManager?.dispose(); passwordManager = null;
   destroyCornerMasks();
   destroyChromeView();
   destroyDeviceBarView();
@@ -8016,6 +8026,13 @@ function destroyAll() {
 
 // ── 渲染层 IPC ───────────────────────────────────────────────────────────────
 function registerIpcHandlers(ipcMain) {
+  // Local trusted shell only: never expose credentials via browser:command or relay.
+  ipcMain.handle("browser:passwords:open", (event, payload) => {
+    if (event.sender !== getMainWindow()?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false };
+    const win = payload?.windowId ? getWindow(normalizeObjectId(payload.windowId)) : presentedWindow();
+    ensurePasswordManager().open(win?.view.webContents || null);
+    return { ok: true };
+  });
   ipcMain.handle("browser:insertReference", (event, raw) => {
     const win = [...windows.values()].find(w => w.view.webContents === event.sender);
     const frame = event.senderFrame;

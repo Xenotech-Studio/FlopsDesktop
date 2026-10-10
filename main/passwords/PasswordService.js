@@ -1,5 +1,5 @@
 'use strict';
-// Feasibility module only: no production IPC registration, vault persistence or UI yet.
+// Host-owned page authorization and local vault operations. No public webpage API.
 const { randomUUID } = require('node:crypto');
 const CHANNEL = 'flops-password-probe:v1';
 
@@ -12,8 +12,9 @@ function originOf(url, allowLoopback = false) {
 }
 
 class PasswordService {
-  constructor(ipcMain, { allowLoopback = false } = {}) {
+  constructor(ipcMain, { allowLoopback = false, vault = null, onCandidate = null } = {}) {
     this.pages = new Map();
+    this.vault = vault; this.onCandidate = onCandidate;
     this.allowLoopback = allowLoopback;
     this.ipcMain = ipcMain;
     this.listener = (event, message) => this.receive(event, message);
@@ -59,6 +60,11 @@ class PasswordService {
       p.token = m.token;
       return;
     }
+    if (m.kind === 'candidate' && m.token === p.token && typeof m.username === 'string' &&
+        typeof m.password === 'string' && m.username.length <= 4096 && m.password.length > 0 && m.password.length <= 16384) {
+      this.onCandidate?.(p.wc, { origin, username: m.username, password: m.password });
+      return;
+    }
     const q = p.pending.get(m.id);
     if (!q || m.token !== q.token || origin !== q.origin || p.epoch !== q.epoch) return;
     p.pending.delete(m.id);
@@ -92,7 +98,7 @@ class PasswordService {
   // Only a trusted local chrome UI may call this, after an actual user selection.
   authorize(wc, selection, formId) {
     const p = this.page(wc);
-    if (!p.private || !p.ready || selection.epoch !== p.epoch || selection.token !== p.token ||
+    if ((p.private && !p.ready) || selection.epoch !== p.epoch || selection.token !== p.token ||
         selection.origin !== originOf(wc.getURL(), this.allowLoopback) ||
         !selection.forms.some(f => f.id === formId)) throw new Error('authorization_rejected');
     const permit = { wcId: wc.id, epoch: p.epoch, token: p.token, origin: selection.origin, formId };
@@ -101,13 +107,21 @@ class PasswordService {
   }
   async fill(wc, permit, credential) {
     const p = this.page(wc);
-    if (!p.permits.delete(permit) || !p.private || !p.ready || permit.epoch !== p.epoch ||
+    if (!p.permits.delete(permit) || (p.private && !p.ready) || permit.epoch !== p.epoch ||
         permit.token !== p.token || permit.origin !== originOf(wc.getURL(), this.allowLoopback) ||
         credential.origin !== permit.origin) throw new Error('fill_rejected');
     if (typeof credential.username !== 'string' || typeof credential.password !== 'string' ||
         credential.username.length > 4096 || credential.password.length > 16384) throw new Error('invalid_credential');
     return this.request(wc, 'fill', { formId: permit.formId,
       username: credential.username, password: credential.password });
+  }
+  listAccounts(wc) { return this.vault.list(originOf(wc.getURL(), this.allowLoopback)); }
+  async fillAccount(wc, entryId, assertActive = () => {}) {
+    const selection = await this.inspect(wc);
+    if (selection.forms.length !== 1) throw new Error('ambiguous_or_missing_form');
+    assertActive();
+    const credential = this.vault.get(entryId);
+    return this.fill(wc, this.authorize(wc, selection, selection.forms[0].id), credential);
   }
   async enterPrivate(wc, stopExternalAccess) {
     const p = this.page(wc);

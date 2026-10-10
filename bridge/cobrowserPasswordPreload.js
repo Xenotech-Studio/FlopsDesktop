@@ -1,5 +1,5 @@
 'use strict';
-// Standalone sandbox preload for the feasibility harness. No main-world capability.
+// Sandbox page module, registered on the browser partition. No main-world capability.
 const { ipcRenderer } = require('electron');
 if (process.isMainFrame) {
   const CHANNEL = 'flops-password-probe:v1';
@@ -27,6 +27,21 @@ if (process.isMainFrame) {
     }
     return { forms: [...candidates].map(([id, f]) => ({ id, hasUsername: !!f.username })) };
   }
+  let armedUntil = 0;
+  function capture() {
+    const forms = scan().forms;
+    if (forms.length !== 1) throw new Error('ambiguous_form');
+    const f = candidates.get(forms[0].id);
+    if (!f.password.value || f.password.value.length > 16384 || (f.username?.value.length || 0) > 4096) throw new Error('empty_or_large');
+    return { username: f.username?.value || '', password: f.password.value };
+  }
+  document.addEventListener('submit', event => {
+    if (Date.now() > armedUntil || !event.isTrusted) return;
+    try {
+      const c = capture(); armedUntil = 0;
+      ipcRenderer.send(CHANNEL, { kind: 'candidate', token, ...c });
+    } catch { /* Unsupported form: no capture, no secret logging. */ }
+  }, true);
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
   function set(el, value) {
     setter.call(el, value);
@@ -34,12 +49,15 @@ if (process.isMainFrame) {
     el.dispatchEvent(new Event('change', { bubbles: true }));
   }
   ipcRenderer.on(CHANNEL, (_event, m) => {
+    if (m?.operation === 'unwatch') { armedUntil = 0; return; }
     if (m?.operation === 'hello') { ready(); return; }
     if (!m || m.token !== token || m.origin !== location.origin) return;
     let result;
     let ok = false;
     try {
       if (m.operation === 'inspect') result = scan();
+      else if (m.operation === 'watch') { armedUntil = Date.now() + 120000; result = { watching: true }; }
+      else if (m.operation === 'capture') result = capture();
       else if (m.operation === 'fill') {
         const f = candidates.get(m.formId);
         candidates.delete(m.formId);

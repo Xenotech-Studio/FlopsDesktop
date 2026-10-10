@@ -2,7 +2,7 @@ import ExternalReferenceCard from "./ExternalReferenceCard";
 import { webApiGranted, webApiGrantSelection } from "../../main/cobrowserWebApiGrants.js";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, Monitor, MonitorOff, AtSign, MoreVertical, Minus, LocateFixed, LocateOff, Network } from "lucide-react";
+import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, Monitor, MonitorOff, AtSign, MoreVertical, Minus, LocateFixed, LocateOff, Network, KeyRound } from "lucide-react";
 import CobrowserRelayStats, { createRelayStats, recordRelayFrame, measureRelayRequest } from "./CobrowserRelayStats.jsx";
 import { supportsRelayVp9, createRelayVideoDecoder } from "../lib/cobrowserVideo.js";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
@@ -2976,6 +2976,10 @@ export default function CobrowserPane({
             ) : null}
           </button>
         ) : null}
+        <button type="button" className="browser-nav-btn" aria-label="本机密码库"
+          title={isCross ? "请在页面所在设备打开密码库" : "本机密码库"}
+          disabled={isCross || !browser?.openPasswords}
+          onClick={() => void browser.openPasswords(activeTab?.id)}><KeyRound size={16} /></button>
         <button
           ref={moreBtnRef}
           type="button"

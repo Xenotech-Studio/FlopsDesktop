@@ -1,0 +1,106 @@
+'use strict';
+const path = require('node:path');
+const { app, BrowserWindow, WebContentsView, ipcMain, safeStorage, powerMonitor } = require('electron');
+const { PasswordVault } = require('./PasswordVault');
+const { PasswordService, originOf } = require('./PasswordService');
+const UI_CHANNEL = 'cobrowser:password-manager';
+
+function createPasswordManager({ getParent, partition }) {
+  const vault = new PasswordVault({ file: path.join(app.getPath('userData'), 'cobrowser-password-vault.json'), safeStorage });
+  let panel = null, view = null, target = null, candidate = null, timer = null;
+  let uiGeneration = 0;
+  const watching = new Map();
+  const service = new PasswordService(ipcMain, { vault, onCandidate: (wc, credential) => {
+    if (!(watching.get(wc.id) > Date.now())) return;
+    watching.delete(wc.id);
+    candidate = { wcId: wc.id, ...credential, expires: Date.now() + 120000 };
+    clearTimeout(timer); timer = setTimeout(() => { candidate = null; refresh(); }, 120000);
+    openPanel(wc);
+  } });
+  // Session preload coexists with the existing webpage reference preload (Electron 40).
+  const preloadId = partition.registerPreloadScript({ type: 'frame', filePath: path.resolve(__dirname, '../../bridge/cobrowserPasswordPreload.js') });
+  function refresh() { if (view && !view.webContents.isDestroyed()) view.webContents.send('passwords:refresh'); }
+  function close() {
+    if (panel && !panel.isDestroyed()) panel.close();
+    candidate = null; clearTimeout(timer); vault.lock();
+  }
+  function pageOrigin() { try { return target && !target.isDestroyed() ? originOf(target.getURL()) : null; } catch { return null; } }
+  function state() {
+    if (candidate && Date.now() >= candidate.expires) candidate = null;
+    const origin = pageOrigin();
+    return { origin, watching: !!target && watching.get(target.id) > Date.now(), entries: vault.list(),
+      candidate: candidate ? { origin: candidate.origin, username: candidate.username,
+        updating: vault.list(candidate.origin).some(e => e.username === candidate.username) } : null };
+  }
+  function openPanel(wc) {
+    target = wc;
+    if (panel && !panel.isDestroyed()) { panel.show(); panel.focus(); refresh(); return; }
+    panel = new BrowserWindow({ parent: getParent() || undefined, width: 520, height: 650,
+      title: '本机浏览器密码', show: false, autoHideMenuBar: true,
+      webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false } });
+    view = new WebContentsView({ webPreferences: { sandbox: true, contextIsolation: true,
+      nodeIntegration: false, preload: path.resolve(__dirname, '../../bridge/cobrowserPasswordUiPreload.js') } });
+    panel.contentView.addChildView(view);
+    const resize = () => { const [width, height] = panel.getContentSize(); view.setBounds({ x: 0, y: 0, width, height }); };
+    resize(); panel.on('resize', resize);
+    const ownedView = view;
+    panel.on('closed', () => {
+      uiGeneration++;
+      if (!ownedView.webContents.isDestroyed()) ownedView.webContents.close();
+      panel = null; view = null; candidate = null; clearTimeout(timer); vault.lock();
+    });
+    view.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    view.webContents.on('will-navigate', e => e.preventDefault());
+    view.webContents.loadFile(path.resolve(__dirname, '../../bridge/cobrowser-passwords.html'))
+      .then(() => { if (panel && !panel.isDestroyed()) panel.show(); }).catch(close);
+  }
+  const handler = async (event, request) => {
+    if (!view || event.sender !== view.webContents || event.senderFrame !== view.webContents.mainFrame) return { ok: false, error: 'forbidden' };
+    try {
+      const generation = uiGeneration;
+      const assertActive = () => { if (generation !== uiGeneration || !view || view.webContents.isDestroyed()) throw new Error("document_changed"); };
+      const { action, entryId } = request || {};
+      if (action === 'state') return { ok: true, ...state() };
+      if (action === 'watch') {
+        if (!pageOrigin()) throw new Error('https_page_required');
+        await service.request(target, 'watch'); assertActive(); watching.set(target.id, Date.now() + 120000);
+      } else if (action === 'capture') {
+        if (!pageOrigin()) throw new Error('https_page_required');
+        const origin = pageOrigin();
+        const epoch = service.page(target).epoch;
+        const c = await service.request(target, 'capture'); assertActive();
+        if (epoch !== service.page(target).epoch || origin !== pageOrigin()) throw new Error('document_changed');
+        candidate = { ...c, origin, wcId: target.id, expires: Date.now() + 120000 };
+        clearTimeout(timer); timer = setTimeout(() => { candidate = null; refresh(); }, 120000);
+      } else if (action === 'save') {
+        if (!candidate || Date.now() >= candidate.expires) throw new Error('candidate_expired');
+        vault.save(candidate); candidate = null; clearTimeout(timer);
+      } else if (action === 'dismiss') { candidate = null; clearTimeout(timer); }
+      else if (action === 'fill') {
+        if (!target || target.isDestroyed()) throw new Error('page_closed');
+        await service.fillAccount(target, String(entryId), assertActive);
+      } else if (action === 'delete') vault.delete(String(entryId));
+      else if (action === 'reveal') return { ok: true, password: vault.get(String(entryId)).password };
+      else throw new Error('unknown_action');
+      return { ok: true, ...state() };
+    } catch (e) {
+      // Never forward exception details containing paths, plaintext or raw IPC payloads.
+      const known = new Set(['secure_storage_unavailable', 'vault_unavailable_or_corrupt', 'https_page_required',
+        'document_changed', 'ambiguous_or_missing_form', 'fill_rejected', 'candidate_expired', 'preload_rejected', 'document_not_ready']);
+      return { ok: false, error: known.has(e.message) ? e.message : 'password_operation_failed' };
+    }
+  };
+  ipcMain.handle(UI_CHANNEL, handler);
+  const lock = () => {
+    uiGeneration++; watching.clear(); close();
+    for (const p of service.pages.values()) { p.permits.clear(); try { p.wc.mainFrame.send('flops-password-probe:v1', { operation: 'unwatch' }); } catch {} }
+  };
+  powerMonitor.on('lock-screen', lock); powerMonitor.on('suspend', lock);
+  return {
+    bind(wc) { service.bind(wc); wc.once('destroyed', () => watching.delete(wc.id)); },
+    open: openPanel,
+    dispose() { lock(); service.dispose(); partition.unregisterPreloadScript(preloadId); ipcMain.removeHandler(UI_CHANNEL);
+      powerMonitor.removeListener('lock-screen', lock); powerMonitor.removeListener('suspend', lock); },
+  };
+}
+module.exports = { createPasswordManager };
