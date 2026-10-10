@@ -11,6 +11,7 @@ test('navigation needs stable disappearance; prompt once including dismissal', (
   assert.equal(t.observe(origin + '/home', good, 500), null);
   assert.deepEqual(t.observe(origin + '/home', good, 3000), credential);
   assert.equal(t.observe(origin + '/home', good, 4000), null);
+  t.markPrompted(credential, 3000);
   assert.equal(t.start(credential, origin + '/login', {}, 5000), false);
 });
 test('SPA needs newly visible logout control', () => {
@@ -38,4 +39,20 @@ test('timeout and duplicate submit cannot extend plaintext retention', () => {
   t.observe(origin + '/home', good, 1000); t.navigate(origin + '/else');
   assert.equal(t.observe(origin + '/else', good, 3500), null);
   t.observe(origin + '/else', good, 30000); assert.equal(t.attempt, null);
+});
+
+test('successful but skipped prompt does not suppress a later login', () => {
+  const t = start(); t.observe(origin + '/home', good, 500);
+  assert.deepEqual(t.observe(origin + '/home', good, 3000), credential);
+  assert.equal(t.start(credential, origin + '/login', {}, 5000), true);
+});
+test('deletion and restoring prompts clear only the matching scope', () => {
+  const t = start(); t.markPrompted(credential, 1000); t.clear();
+  t.forgetPrompt('https://other.example', credential.username);
+  t.forgetPrompt(origin, 'another-user');
+  assert.equal(t.start(credential, origin + '/login', {}, 2000), false);
+  t.forgetPrompt(origin, credential.username);
+  assert.equal(t.start(credential, origin + '/login', {}, 2001), true);
+  t.markPrompted(credential, 3000); t.clear(); t.forgetPrompt(origin);
+  assert.equal(t.start(credential, origin + '/login', {}, 4000), true);
 });

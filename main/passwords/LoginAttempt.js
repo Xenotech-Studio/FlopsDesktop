@@ -9,7 +9,7 @@ class LoginAttempt {
   start(credential, url, baseline, now = Date.now()) {
     if (!credential.username && this.username?.origin === credential.origin && this.username.expires > now)
       credential = { ...credential, username: this.username.username };
-    const fingerprint = createHmac('sha256', this.key).update(JSON.stringify(credential)).digest('hex');
+    const fingerprint = this.fingerprint(credential);
     if (this.suppressed?.fingerprint === fingerprint && this.suppressed.expires > now) return false;
     if (this.attempt?.fingerprint === fingerprint && now - this.attempt.started < 1000) return false;
     this.clear(); this.username = null;
@@ -39,8 +39,22 @@ class LoginAttempt {
     if (a.stable === null) a.stable = now;
     if (now - a.stable < 2500) return null;
     const credential = a.credential;
-    this.suppressed = { fingerprint: a.fingerprint, expires: now + 120000 };
     this.clear(); return credential;
+  }
+  fingerprint(credential) {
+    return createHmac('sha256', this.key).update(JSON.stringify(credential)).digest('hex');
+  }
+  accountScope(origin, username) {
+    return createHmac('sha256', this.key).update(JSON.stringify([origin, username])).digest('hex');
+  }
+  // Success detection alone is not a prompt: stored/unchanged and never-save are skips.
+  markPrompted(credential, now = Date.now()) {
+    this.suppressed = { fingerprint: this.fingerprint(credential), origin: credential.origin,
+      scope: this.accountScope(credential.origin, credential.username), expires: now + 120000 };
+  }
+  forgetPrompt(origin, username = null) {
+    if (this.suppressed?.origin === origin && (username === null || this.suppressed.scope === this.accountScope(origin, username)))
+      this.suppressed = null;
   }
   clear() { this.attempt = null; }
   reset() { this.clear(); this.username = null; this.suppressed = null; }

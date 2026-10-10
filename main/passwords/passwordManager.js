@@ -21,6 +21,7 @@ function createPasswordManager({ getParent, partition }) {
     candidate = { wcId: wc.id, ...credential, expires: Date.now() + 120000 };
     clearTimeout(timer); timer = setTimeout(() => { candidate = null; if (promptOnly) close(); else { saveMode = false; layout(); refresh(); } }, 120000);
     openPanel(wc, true);
+    return true; // Only an accepted prompt starts the short-term suppression window.
   } });
   // Session preload coexists with the existing webpage reference preload (Electron 40).
   const preloadId = partition.registerPreloadScript({ type: 'frame', filePath: path.resolve(__dirname, '../../bridge/cobrowserPasswordPreload.js') });
@@ -93,11 +94,20 @@ function createPasswordManager({ getParent, partition }) {
         candidate = null; clearTimeout(timer); saveMode = false;
         if (promptOnly) { close(); return { ok: true, closed: true }; }
         layout();
-      } else if (action === 'allow-save') vault.neverSave(String(entryId), false);
+      } else if (action === 'allow-save') {
+        const origin = String(entryId); vault.neverSave(origin, false);
+        for (const p of service.pages.values()) p.login.forgetPrompt(origin);
+      }
       else if (action === 'fill') {
         if (!target || target.isDestroyed()) throw new Error('page_closed');
         await service.fillAccount(target, String(entryId), assertActive);
-      } else if (action === 'delete') vault.delete(String(entryId));
+      } else if (action === 'delete') {
+        const { origin, username } = vault.get(String(entryId));
+        vault.delete(String(entryId));
+        // Explicit deletion means the user may want to save this account again immediately.
+        // Keep other accounts' dismissals and the independent never-save preference intact.
+        for (const p of service.pages.values()) p.login.forgetPrompt(origin, username);
+      }
       else if (action === 'reveal') return { ok: true, password: vault.get(String(entryId)).password };
       else throw new Error('unknown_action');
       return { ok: true, ...state() };

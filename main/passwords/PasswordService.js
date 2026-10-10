@@ -49,6 +49,7 @@ class PasswordService {
     this.pages.set(wc.id, p);
     p.loginTimer = setInterval(async () => {
       if (p.login.username?.expires <= Date.now()) p.login.username = null;
+      if (p.login.suppressed?.expires <= Date.now()) p.login.suppressed = null;
       if (!p.login.attempt) return;
       if (Date.now() - p.login.attempt.started >= 30000) { p.login.clear(); return; }
       if (!p.token || p.polling) return;
@@ -58,7 +59,7 @@ class PasswordService {
         const status = await this.request(wc, 'status');
         if (attempt !== p.login.attempt) return;
         const credential = p.login.observe(wc.getURL(), status);
-        if (credential) this.onCandidate?.(wc, credential);
+        if (credential && this.onCandidate?.(wc, credential) === true) p.login.markPrompted(credential);
       } catch { /* Navigation invalidates the sample; TTL still bounds captured plaintext. */ }
       finally { p.polling = false; }
     }, 300);
