@@ -46,7 +46,7 @@ if (process.isMainFrame) {
     return { username: f.username?.value || '', password: f.password.value };
   }
   function submitting(event) {
-    if (!event.isTrusted) return;
+    if (!event.isTrusted || (event.type === 'keydown' && focus?.index >= 0)) return;
     const el = event.target;
     if (event.type === 'click') {
       const button = el.closest?.('button,input[type="submit"],[role="button"]');
@@ -74,10 +74,96 @@ if (process.isMainFrame) {
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
   }
+  let focus = null;
+  function hideSuggestions(notify = true) {
+    const previous = focus; focus = null;
+    if (!previous) return;
+    previous.observer?.disconnect(); clearTimeout(previous.timer);
+    previous.host?.remove();
+    if (notify) ipcRenderer.send(CHANNEL, { kind: 'hide-suggestions', token });
+  }
+  function positionSuggestions() {
+    const f = focus;
+    if (!f?.host) return;
+    if (!f.host.isConnected || !usable(f.field) || document.activeElement !== f.field) { hideSuggestions(); return; }
+    const r = f.field.getBoundingClientRect();
+    if (r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) { hideSuggestions(); return; }
+    const width = Math.min(320, innerWidth - 16);
+    const height = f.host.getBoundingClientRect().height;
+    const top = r.bottom + height + 6 <= innerHeight ? r.bottom + 6 : Math.max(8, r.top - height - 6);
+    for (const [key, value] of Object.entries({ left: `${Math.max(8, Math.min(r.left, innerWidth - width - 8))}px`, top: `${top}px`, width: `${width}px` })) {
+      if (f.host.style.getPropertyValue(key) !== value) f.host.style.setProperty(key, value, 'important');
+    }
+  }
+  window.addEventListener('focusin', event => {
+    hideSuggestions();
+    if (!event.isTrusted || !(event.target instanceof HTMLInputElement)) return;
+    scan();
+    const match = [...candidates].find(([, f]) => f.username === event.target || f.password === event.target);
+    if (!match) return;
+    focus = { id: crypto.randomUUID(), field: event.target, formId: match[0] };
+    focus.timer = setTimeout(hideSuggestions, 30000);
+    ipcRenderer.send(CHANNEL, { kind: 'focus', token, focusId: focus.id, formId: focus.formId });
+  }, true);
+  window.addEventListener('focusout', () => hideSuggestions(), true);
+  window.addEventListener('blur', () => hideSuggestions());
+  window.addEventListener('pointerdown', event => {
+    if (focus && event.target !== focus.field && event.target !== focus.host) hideSuggestions();
+  }, true);
+  window.addEventListener('scroll', positionSuggestions, true);
+  window.addEventListener('resize', positionSuggestions);
+  window.visualViewport?.addEventListener('resize', positionSuggestions);
+  window.visualViewport?.addEventListener('scroll', positionSuggestions);
+  window.addEventListener('keydown', event => {
+    if (!focus) return;
+    if (event.key === 'Escape') { hideSuggestions(); return; }
+    if (focus.buttons && ['ArrowDown', 'ArrowUp'].includes(event.key)) {
+      event.preventDefault();
+      focus.index = (focus.index + (event.key === 'ArrowDown' ? 1 : -1) + focus.buttons.length) % focus.buttons.length;
+      focus.buttons.forEach((b, i) => b.setAttribute('aria-selected', String(i === focus.index)));
+    } else if (event.key === 'Enter' && focus.index >= 0) {
+      event.preventDefault(); event.stopImmediatePropagation(); focus.select(focus.index, event);
+    }
+  }, true);
+  function showSuggestions(m) {
+    const f = focus;
+    if (!f || f.id !== m.focusId || !usable(f.field) || document.activeElement !== f.field || !m.entries?.length) return;
+    const host = document.createElement(`x-${crypto.randomUUID()}`);
+    f.host = host;
+    host.setAttribute('popover', 'manual');
+    for (const [key, value] of Object.entries({ all: 'initial', position: 'fixed', margin: '0', padding: '0', border: '0', background: 'transparent', 'z-index': '2147483647', inset: 'auto' })) host.style.setProperty(key, value, 'important');
+    const root = host.attachShadow({ mode: 'closed' });
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(`:host{color-scheme:light dark}section{font:13px system-ui,sans-serif;color:#242424;background:#fff;border:1px solid #d9dce3;border-radius:12px;box-shadow:0 8px 28px #0003;overflow:hidden;max-height:260px;overflow-y:auto}header{padding:11px 14px 7px;font-size:11px;color:#707680}button{display:block;width:100%;box-sizing:border-box;text-align:left;padding:10px 14px;border:0;background:transparent;color:inherit;font:inherit;cursor:pointer;overflow-wrap:anywhere}button:hover,button[aria-selected=true]{background:#edf2ff}button:last-child{border-top:1px solid #e6e8ee;color:#526078}@media(prefers-color-scheme:dark){section{background:#26282e;color:#eee;border-color:#484c56}header{color:#b6bbc7}button:last-child{border-color:#484c56;color:#c0caff}button:hover,button[aria-selected=true]{background:#363e53}}`);
+    root.adoptedStyleSheets = [sheet];
+    const section = document.createElement('section'); section.setAttribute('role', 'listbox'); section.setAttribute('aria-label', '已保存的账号');
+    const header = document.createElement('header'); header.textContent = `Flops 密码 · ${location.host}`; section.append(header);
+    f.index = -1; f.buttons = [];
+    f.select = (index, event) => {
+      if (!event.isTrusted || focus !== f || document.activeElement !== f.field || !usable(f.field) || !host.isConnected) return;
+      if (event.type === 'click' && document.elementFromPoint(event.clientX, event.clientY) !== host) return;
+      const entry = m.entries[index];
+      ipcRenderer.send(CHANNEL, { kind: entry ? 'choose' : 'manage', token, focusId: f.id, entryId: entry?.entryId });
+      f.observer?.disconnect(); host.remove(); f.host = null; // Keep focus identity until one-shot fill arrives.
+      if (!entry) hideSuggestions(false);
+    };
+    for (const [i, entry] of [...m.entries, null].entries()) {
+      const button = document.createElement('button'); button.type = 'button'; button.tabIndex = -1;
+      button.textContent = entry ? entry.username || '（无用户名）' : '管理密码…';
+      button.setAttribute('role', 'option');
+      button.addEventListener('pointerdown', event => event.preventDefault());
+      button.addEventListener('click', event => f.select(i, event));
+      f.buttons.push(button); section.append(button);
+    }
+    root.append(section); document.documentElement.append(host); host.showPopover(); positionSuggestions();
+    f.observer = new MutationObserver(positionSuggestions);
+    f.observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'hidden', 'disabled', 'type'] });
+  }
   ipcRenderer.on(CHANNEL, (_event, m) => {
-    if (m?.operation === 'unwatch') return;
-    if (m?.operation === 'hello') { ready(); return; }
+    if (m?.operation === 'unwatch') { hideSuggestions(); return; }
+    if (m?.operation === 'hello') { hideSuggestions(); ready(); return; }
     if (!m || m.token !== token || m.origin !== location.origin) return;
+    if (m.operation === 'suggestions') { try { showSuggestions(m); } catch { hideSuggestions(); } return; }
     let result;
     let ok = false;
     try {
@@ -85,6 +171,7 @@ if (process.isMainFrame) {
       else if (m.operation === 'status') result = signals();
       else if (m.operation === 'capture') result = capture();
       else if (m.operation === 'fill') {
+        if (m.focusId && (!focus || focus.id !== m.focusId || document.activeElement !== focus.field)) throw new Error('stale_focus');
         const f = candidates.get(m.formId);
         candidates.delete(m.formId);
         if (!f || !usable(f.password) || !allowedForm(f.password) ||
@@ -95,7 +182,9 @@ if (process.isMainFrame) {
         // Username input handlers may synchronously navigate, replace or hide the password.
         if (m.origin !== location.origin || !usable(f.password) || !allowedForm(f.password) ||
             f.password.type !== 'password') throw new Error('stale_form');
+        if (m.focusId && (!focus || focus.id !== m.focusId || document.activeElement !== focus.field)) throw new Error('stale_focus');
         set(f.password, m.password);
+        hideSuggestions();
         result = { filled: true };
       } else return;
       ok = true;

@@ -13,9 +13,9 @@ function originOf(url, allowLoopback = false) {
 }
 
 class PasswordService {
-  constructor(ipcMain, { allowLoopback = false, vault = null, onCandidate = null } = {}) {
+  constructor(ipcMain, { allowLoopback = false, vault = null, onCandidate = null, onManage = null } = {}) {
     this.pages = new Map();
-    this.vault = vault; this.onCandidate = onCandidate;
+    this.vault = vault; this.onCandidate = onCandidate; this.onManage = onManage;
     this.allowLoopback = allowLoopback;
     this.ipcMain = ipcMain;
     this.listener = (event, message) => this.receive(event, message);
@@ -26,7 +26,7 @@ class PasswordService {
     const p = { wc, epoch: 0, token: null, pending: new Map(), permits: new Set(),
       private: false, ready: false, external: new Set(), login: new LoginAttempt() };
     const invalidate = () => {
-      p.epoch++; p.token = null; p.permits.clear();
+      p.epoch++; p.token = null; p.permits.clear(); p.suggestion = null;
       for (const q of p.pending.values()) q.reject(new Error('document_changed'));
       p.pending.clear();
     };
@@ -78,6 +78,36 @@ class PasswordService {
       p.token = m.token;
       return;
     }
+    if (['focus', 'hide-suggestions', 'choose', 'manage'].includes(m.kind)) {
+      if (this.capturePaused || m.token !== p.token) return;
+      if (m.kind === 'hide-suggestions') { p.suggestion = null; return; }
+      if (m.kind === 'focus') {
+        p.suggestion = null;
+        if (!this.vault || typeof m.focusId !== 'string' || m.focusId.length > 64 || typeof m.formId !== 'string') return;
+        try {
+          const entries = this.vault.list(origin);
+          const s = { origin, token: p.token, epoch: p.epoch, forms: [{ id: m.formId }],
+            focusId: m.focusId, expires: Date.now() + 30000, ids: new Set(entries.map(e => e.entryId)) };
+          p.suggestion = s;
+          p.wc.mainFrame.send(CHANNEL, { operation: 'suggestions', token: p.token, origin,
+            focusId: m.focusId, entries: entries.map(({ entryId, username }) => ({ entryId, username })) });
+        } catch { /* Unavailable storage: toolbar provides the explicit error UI. */ }
+        finally { this.vault.lock?.(); }
+        return;
+      }
+      const s = p.suggestion;
+      p.suggestion = null; // One-use focus authorization, including manage/dismiss.
+      if (!s || s.focusId !== m.focusId || s.origin !== origin || s.epoch !== p.epoch || s.expires < Date.now()) return;
+      if (m.kind === 'manage') { this.onManage?.(p.wc); return; }
+      if (!s.ids.has(m.entryId)) return;
+      try {
+        const credential = this.vault.get(m.entryId);
+        const permit = this.authorize(p.wc, s, s.forms[0].id);
+        this.fill(p.wc, permit, credential, s.focusId).catch(() => {});
+      } catch { /* Stale selection never fills a different field or origin. */ }
+      finally { this.vault.lock?.(); }
+      return;
+    }
     if (this.capturePaused && ['username', 'candidate'].includes(m.kind)) return;
     if (m.kind === 'username' && m.token === p.token && typeof m.username === 'string') {
       p.login.remember(origin, m.username); return;
@@ -117,7 +147,7 @@ class PasswordService {
     if (p.epoch !== epoch) throw new Error('document_changed');
     return { origin, epoch, token: p.token, forms: result.forms };
   }
-  // Only a trusted local chrome UI may call this, after an actual user selection.
+  // Called by local chrome UI or an isolated-preload one-use field selection.
   authorize(wc, selection, formId) {
     const p = this.page(wc);
     if ((p.private && !p.ready) || selection.epoch !== p.epoch || selection.token !== p.token ||
@@ -127,14 +157,14 @@ class PasswordService {
     p.permits.add(permit);
     return permit;
   }
-  async fill(wc, permit, credential) {
+  async fill(wc, permit, credential, focusId = null) {
     const p = this.page(wc);
     if (!p.permits.delete(permit) || (p.private && !p.ready) || permit.epoch !== p.epoch ||
         permit.token !== p.token || permit.origin !== originOf(wc.getURL(), this.allowLoopback) ||
         credential.origin !== permit.origin) throw new Error('fill_rejected');
     if (typeof credential.username !== 'string' || typeof credential.password !== 'string' ||
         credential.username.length > 4096 || credential.password.length > 16384) throw new Error('invalid_credential');
-    return this.request(wc, 'fill', { formId: permit.formId,
+    return this.request(wc, 'fill', { formId: permit.formId, focusId,
       username: credential.username, password: credential.password });
   }
   listAccounts(wc) { return this.vault.list(originOf(wc.getURL(), this.allowLoopback)); }

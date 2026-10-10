@@ -14,7 +14,7 @@ const ui = () => webContents.getAllWebContents().find(w => w.getURL().endsWith('
 async function waitFor(fn, ms = 6500) { const end = Date.now() + ms; while (Date.now() < end) { const r = await fn(); if (r) return r; await delay(100); } throw new Error('probe timeout'); }
 const action = name => ui().executeJavaScript(`passwords.action(${JSON.stringify(name)})`);
 async function candidate() { return waitFor(async () => { if (!ui() || ui().isLoading()) return false; return (await action('state')).candidate; }); }
-async function closeUi() { const w = BrowserWindow.getAllWindows().find(w => w.getTitle() === '本机浏览器密码'); w?.close(); await delay(150); }
+async function closeUi() { const w = BrowserWindow.getAllWindows().find(w => ['本机浏览器密码', '保存网站密码'].includes(w.getTitle())); w?.close(); await delay(150); }
 const form = '<form><input autocomplete="username"><input type="password" autocomplete="current-password"><button>Log in</button></form>';
 async function load(mode) { await page.loadURL('https://fixture.example/' + mode); await delay(200); }
 async function submit(username = 'probe', password = 'synthetic-only') {
@@ -41,7 +41,7 @@ async function run() {
   await load('nav'); await submit(); assert.equal((await candidate()).username, 'probe'); await action('save'); await closeUi(); passed('navigation success');
   await load('nav'); await submit(); await delay(4000); assert.equal(ui(), undefined); passed('unchanged saved password suppressed');
   await load('spa'); await submit('probe', 'changed-only'); assert.equal((await candidate()).updating, true); await action('dismiss');
-  await delay(3500); assert.equal((await action('state')).candidate, null);
+  await delay(3500); assert.equal(ui(), undefined);
   await closeUi(); await load('spa'); await submit('probe', 'changed-only'); await delay(3500); assert.equal(ui(), undefined); passed('SPA success, update and dismissal suppression');
   await load('error'); await submit('wrong', 'wrong'); await delay(3500); assert.equal(ui(), undefined); passed('visible error rejected');
   await load('failure'); await submit('wrong', 'wrong'); await delay(4000); assert.equal(ui(), undefined); passed('returned login rejected');

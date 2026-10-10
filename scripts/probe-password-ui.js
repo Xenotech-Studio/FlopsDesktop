@@ -60,7 +60,9 @@ async function run() {
   await until(async () => (await action('state')).candidate?.updating);
   // A detected submit is only a suggestion. The stored password is unchanged until confirm.
   assert.equal((await action('reveal', entryId)).password, 'probe-only-password');
-  await action('dismiss');
+  const dismissedUi = ui; await action('dismiss'); await until(() => dismissedUi.isDestroyed());
+  manager.open(page.webContents);
+  await until(() => { ui = webContents.getAllWebContents().find(w => w.getURL().endsWith('/cobrowser-passwords.html')); return ui && !ui.isLoading(); });
   await page.loadURL('https://different.example/login'); await delay(100);
   assert.equal((await action('fill', entryId)).ok, false);
   const oldUi = ui; powerMonitor.emit('lock-screen');

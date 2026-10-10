@@ -69,3 +69,16 @@ test('invalid origin and password cannot be persisted', t => {
   assert.throws(() => vault.save({ ...credential, password: '' }));
   assert.equal(fs.existsSync(config.file), false);
 });
+test('never-save preferences are encrypted, survive restart and reject tampering', t => {
+  const { vault, config } = setup(t);
+  assert.deepEqual(vault.preferences(), []); // Old vaults have no preferences field.
+  vault.neverSave(credential.origin); vault.lock();
+  assert.deepEqual(vault.preferences(), [credential.origin]);
+  const raw = fs.readFileSync(config.file, 'utf8');
+  assert.equal(raw.includes(credential.origin), false);
+  vault.neverSave(credential.origin, false); vault.lock(); assert.deepEqual(vault.preferences(), []);
+  vault.lock(); const corrupt = JSON.parse(raw); corrupt.preferences.tag = Buffer.alloc(16).toString('base64');
+  fs.writeFileSync(config.file, JSON.stringify(corrupt));
+  assert.throws(() => vault.list(), /vault_unavailable_or_corrupt/);
+  assert.equal(fs.readFileSync(config.file, 'utf8'), JSON.stringify(corrupt));
+});

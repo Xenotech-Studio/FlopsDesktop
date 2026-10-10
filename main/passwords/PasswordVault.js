@@ -53,6 +53,7 @@ class PasswordVault {
         if (key.length !== 32) { key.fill(0); throw new Error('vault_corrupt'); }
         this.data = d; this.dataKey = key;
         // Authenticate every record before allowing any edit; never overwrite unreadable entries.
+        this.preferences(); // Authenticate optional encrypted preferences on reopen.
         const ids = new Set();
         for (const r of d.entries) {
           if (!r.entryId || ids.has(r.entryId) || !Number.isSafeInteger(r.revision) || r.revision < 1) throw new Error('vault_corrupt');
@@ -117,6 +118,26 @@ class PasswordVault {
   delete(entryId) {
     this.unlock();
     const next = { ...this.data, entries: this.data.entries.filter(r => r.entryId !== entryId) };
+    this.persist(next); this.data = next;
+  }
+  preferences() {
+    this.unlock();
+    if (!this.data.preferences) return [];
+    const bytes = open(this.dataKey, this.data.preferences, [1, this.data.vaultId, this.data.keyId, 'preferences']);
+    try {
+      const origins = JSON.parse(bytes.toString('utf8'));
+      if (!Array.isArray(origins) || origins.length > 10000) throw new Error('vault_corrupt');
+      for (const origin of origins) validateCredential({ origin, username: '', password: 'validation' });
+      return origins;
+    } finally { bytes.fill(0); }
+  }
+  neverSave(origin, disabled = true) {
+    validateCredential({ origin, username: '', password: 'validation' });
+    const origins = this.preferences().filter(o => o !== origin);
+    if (disabled) origins.push(origin);
+    if (origins.length > 10000) throw new Error('too_many_preferences');
+    const next = { ...this.data, preferences: seal(this.dataKey, Buffer.from(JSON.stringify(origins)),
+      [1, this.data.vaultId, this.data.keyId, 'preferences']) };
     this.persist(next); this.data = next;
   }
   lock() { this.dataKey?.fill(0); this.dataKey = null; this.data = null; }

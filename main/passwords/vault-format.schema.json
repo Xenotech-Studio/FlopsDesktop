@@ -109,6 +109,30 @@
         }
       },
       "description": "K_vault wraps a random 32-byte record key, AES-256-GCM AAD JSON [1,vaultId,keyId,\"data-key\"]"
+    },
+    "preferences": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "nonce",
+        "ciphertext",
+        "tag"
+      ],
+      "properties": {
+        "nonce": {
+          "type": "string",
+          "contentEncoding": "base64"
+        },
+        "ciphertext": {
+          "type": "string",
+          "contentEncoding": "base64"
+        },
+        "tag": {
+          "type": "string",
+          "contentEncoding": "base64"
+        }
+      },
+      "description": "Optional encrypted never-save origin array; data key AES-GCM AAD [1,vaultId,keyId,\"preferences\"]. Absent in older v1 vaults."
     }
   }
 }

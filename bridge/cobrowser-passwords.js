@@ -10,6 +10,7 @@ async function action(name, id) {
   busy = true;
   try {
     const r = await window.passwords.action(name, id);
+    if (r.closed) return;
     if (!r.ok) { $('status').textContent = messages[r.error] || '操作未完成，请重试。'; return; }
     $('status').textContent = name === 'fill' ? '已填入。页面及有访问权限的 Agent 可以读取填入值。' : '';
     render(r);
@@ -19,9 +20,13 @@ function render(r) {
   refreshVersion++;
   $('origin').textContent = r.origin || '当前页面不能填充（需要本机 HTTPS 页面）';
   $('capture').disabled = !r.origin;
+  hideCandidatePassword();
+  $('management').hidden = r.mode === 'save';
   $('candidate').hidden = !r.candidate;
-  if (r.candidate) { $('save-title').textContent = r.candidate.updating ? '更新已有密码？' : '保存密码？';
-    $('candidate-label').textContent = `${r.candidate.origin} · ${r.candidate.username || '（无用户名）'}`; }
+  if (r.candidate) { $('save-title').textContent = r.candidate.updating ? '更新此网站的密码？' : '保存此网站的密码？';
+    $('candidate-label').textContent = r.candidate.origin;
+    $('candidate-user').textContent = r.candidate.username || '（无用户名）';
+    $('save').textContent = r.candidate.updating ? '更新密码' : '保存'; }
   $('entries').replaceChildren();
   for (const item of r.entries || []) {
     const row = document.createElement('div'); row.className = 'entry';
@@ -42,9 +47,29 @@ function render(r) {
     const remove = button('删除', () => { if (!deleting) { deleting = true; remove.textContent = '确认删除'; } else action('delete', item.entryId); });
     $('entries').append(row);
   }
+  $('never-sites').replaceChildren();
+  for (const origin of r.neverSave || []) {
+    const row = document.createElement('p'); row.textContent = origin + ' ';
+    const button = document.createElement('button'); button.textContent = '重新询问'; button.onclick = () => action('allow-save', origin);
+    row.append(button); $('never-sites').append(row);
+  }
+  if (!r.neverSave?.length) $('never-sites').textContent = '无';
   if (!r.entries?.length) $('entries').textContent = '尚无保存的密码。';
 }
-for (const name of ['capture','save','dismiss']) $(name).onclick = () => action(name);
+let candidateShown = false, revealTimer = null;
+function hideCandidatePassword() {
+  candidateShown = false; clearTimeout(revealTimer);
+  $('candidate-password').value = '••••••••••••'; $('candidate-password').setAttribute('aria-label', '密码（已隐藏）'); $('show-candidate').textContent = '显示';
+}
+$('show-candidate').onclick = async () => {
+  if (candidateShown) { hideCandidatePassword(); return; }
+  const version = refreshVersion;
+  const r = await window.passwords.action('reveal-candidate');
+  if (!r.ok || version !== refreshVersion || !document.hasFocus()) return;
+  candidateShown = true; $('candidate-password').value = r.password; $('candidate-password').setAttribute('aria-label', '密码（已显示）'); $('show-candidate').textContent = '隐藏';
+  revealTimer = setTimeout(hideCandidatePassword, 15000);
+};
+for (const name of ['capture','save','dismiss','never']) $(name).onclick = () => action(name);
 window.passwords.onRefresh(() => action('state'));
-window.addEventListener('blur', () => { for (const el of document.querySelectorAll('.secret')) { el.value = ''; el.remove(); } });
+window.addEventListener('blur', () => { hideCandidatePassword(); for (const el of document.querySelectorAll('.secret')) { el.value = ''; el.remove(); } });
 action('state');
