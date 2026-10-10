@@ -1,0 +1,146 @@
+'use strict';
+// Feasibility module only: no production IPC registration, vault persistence or UI yet.
+const { randomUUID } = require('node:crypto');
+const CHANNEL = 'flops-password-probe:v1';
+
+function originOf(url, allowLoopback = false) {
+  const u = new URL(url);
+  if (u.protocol !== 'https:' && !(allowLoopback && u.protocol === 'http:' &&
+      ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname))) throw new Error('insecure_origin');
+  if (u.username || u.password) throw new Error('url_credentials');
+  return u.origin;
+}
+
+class PasswordService {
+  constructor(ipcMain, { allowLoopback = false } = {}) {
+    this.pages = new Map();
+    this.allowLoopback = allowLoopback;
+    this.ipcMain = ipcMain;
+    this.listener = (event, message) => this.receive(event, message);
+    ipcMain.on(CHANNEL, this.listener);
+  }
+  bind(wc) {
+    if (this.pages.has(wc.id)) throw new Error('already_bound');
+    const p = { wc, epoch: 0, token: null, pending: new Map(), permits: new Set(),
+      private: false, ready: false, external: new Set() };
+    const invalidate = () => {
+      p.epoch++; p.token = null; p.permits.clear();
+      for (const q of p.pending.values()) q.reject(new Error('document_changed'));
+      p.pending.clear();
+    };
+    const navigation = (_event, _url, _inPlace, isMainFrame) => {
+      if (isMainFrame) invalidate();
+    };
+    const inPage = (_event, _url, isMainFrame) => {
+      if (isMainFrame) wc.mainFrame.send(CHANNEL, { operation: 'hello' });
+    };
+    const destroyed = () => { invalidate(); this.pages.delete(wc.id); };
+    wc.on('did-start-navigation', navigation);
+    wc.once('destroyed', destroyed);
+    wc.on('did-navigate-in-page', inPage);
+    p.cleanup = () => {
+      invalidate(); wc.removeListener('did-start-navigation', navigation);
+      wc.removeListener('destroyed', destroyed);
+      wc.removeListener('did-navigate-in-page', inPage);
+    };
+    this.pages.set(wc.id, p);
+  }
+  page(wc) {
+    const p = this.pages.get(wc.id);
+    if (!p || wc.isDestroyed()) throw new Error('unbound_page');
+    return p;
+  }
+  receive(event, m) {
+    const p = this.pages.get(event.sender.id);
+    if (!p || p.wc.isDestroyed() || !m || event.senderFrame !== p.wc.mainFrame) return;
+    let origin;
+    try { origin = originOf(event.senderFrame.url, this.allowLoopback); } catch { return; }
+    if (m.kind === 'ready' && typeof m.token === 'string' && m.token.length === 36) {
+      p.token = m.token;
+      return;
+    }
+    const q = p.pending.get(m.id);
+    if (!q || m.token !== q.token || origin !== q.origin || p.epoch !== q.epoch) return;
+    p.pending.delete(m.id);
+    if (m.ok !== true) q.reject(new Error('preload_rejected'));
+    else q.resolve(m.result);
+  }
+  async request(wc, operation, payload = {}) {
+    const p = this.page(wc);
+    if (!p.token) throw new Error('document_not_ready');
+    const origin = originOf(wc.getURL(), this.allowLoopback);
+    const id = randomUUID();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        p.pending.delete(id); reject(new Error('preload_timeout'));
+      }, 3000);
+      const settle = (fn) => (value) => { clearTimeout(timer); fn(value); };
+      p.pending.set(id, { token: p.token, epoch: p.epoch, origin,
+        resolve: settle(resolve), reject: settle(reject) });
+      try { wc.mainFrame.send(CHANNEL, { id, operation, token: p.token, origin, ...payload }); }
+      catch { p.pending.get(id)?.reject(new Error('frame_unavailable')); p.pending.delete(id); }
+    });
+  }
+  async inspect(wc) {
+    const p = this.page(wc);
+    const epoch = p.epoch;
+    const origin = originOf(wc.getURL(), this.allowLoopback);
+    const result = await this.request(wc, 'inspect');
+    if (p.epoch !== epoch) throw new Error('document_changed');
+    return { origin, epoch, token: p.token, forms: result.forms };
+  }
+  // Only a trusted local chrome UI may call this, after an actual user selection.
+  authorize(wc, selection, formId) {
+    const p = this.page(wc);
+    if (!p.private || !p.ready || selection.epoch !== p.epoch || selection.token !== p.token ||
+        selection.origin !== originOf(wc.getURL(), this.allowLoopback) ||
+        !selection.forms.some(f => f.id === formId)) throw new Error('authorization_rejected');
+    const permit = { wcId: wc.id, epoch: p.epoch, token: p.token, origin: selection.origin, formId };
+    p.permits.add(permit);
+    return permit;
+  }
+  async fill(wc, permit, credential) {
+    const p = this.page(wc);
+    if (!p.permits.delete(permit) || !p.private || !p.ready || permit.epoch !== p.epoch ||
+        permit.token !== p.token || permit.origin !== originOf(wc.getURL(), this.allowLoopback) ||
+        credential.origin !== permit.origin) throw new Error('fill_rejected');
+    if (typeof credential.username !== 'string' || typeof credential.password !== 'string' ||
+        credential.username.length > 4096 || credential.password.length > 16384) throw new Error('invalid_credential');
+    return this.request(wc, 'fill', { formId: permit.formId,
+      username: credential.username, password: credential.password });
+  }
+  async enterPrivate(wc, stopExternalAccess) {
+    const p = this.page(wc);
+    if (p.private || typeof stopExternalAccess !== 'function') throw new Error('private_transition_rejected');
+    p.private = true; p.ready = false; p.epoch++; p.permits.clear();
+    // Failure deliberately leaves access blocked. Caller must destroy/rebuild the page.
+    await stopExternalAccess();
+    await Promise.allSettled([...p.external]);
+    if (this.pages.get(wc.id) !== p || wc.isDestroyed()) throw new Error('page_destroyed');
+    p.ready = true;
+  }
+  // All external paths must use this AND stop streaming callbacks on enterPrivate.
+  // This is not wired into browserView yet; do not claim a production privacy boundary.
+  async runExternal(wc, operation) {
+    const p = this.page(wc);
+    if (p.private) throw new Error('private_login');
+    const epoch = p.epoch;
+    const task = Promise.resolve().then(() => {
+      if (p.private || p.epoch !== epoch) throw new Error('private_login');
+      return operation();
+    });
+    p.external.add(task);
+    try {
+      const result = await task;
+      if (p.private || p.epoch !== epoch || wc.isDestroyed()) throw new Error('private_login');
+      return result;
+    } finally { p.external.delete(task); }
+  }
+  // No "unlock this same document" method: destroy/rebuild before resuming automation.
+  dispose() {
+    this.ipcMain.removeListener(CHANNEL, this.listener);
+    for (const p of this.pages.values()) p.cleanup();
+    this.pages.clear();
+  }
+}
+module.exports = { PasswordService, originOf, CHANNEL };
