@@ -1,7 +1,7 @@
 """
 磁盘透镜（Disk Lens）扫描引擎。
 
-设计对齐 docs/disk_lens_design.md B.3/B.4/B.5：
+设计对齐 docs/devdoc/disk_lens_design.md B.3/B.4/B.5：
 - 常驻扫描：每个 scan_id 对应一次并行的「广度优先展开 + 子树完成即冒泡聚合」遍历。协调线程
   提交到共享线程池的一个 worker 里跑，kick off 立即返回 scan_id —— 绝不占用 WS 工具分发的
   8 个池子线程（参见 executor/remote.py 的 _EXECUTOR_POOL_MAX_WORKERS）。

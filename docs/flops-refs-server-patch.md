@@ -2,7 +2,7 @@
 
 > **历史文档，禁止照抄覆盖现有实现。** 下列补丁已被后续重构及 Ref 加密存储契约取代，
 > 文件路径、定位行号和完整替换代码仅用于理解当时的设计。
-> 当前契约见主仓库 [FLOPS-REFS.md](../../docs/FLOPS-REFS.md)，尤其是「加密存储」章节；
+> 当前契约见主仓库 [FLOPS-REFS.md](../../docs/devdoc/FLOPS-REFS.md)，尤其是「加密存储」章节；
 > 服务端实现以 `backend/agent/conversation_system/message_normalize.py`、`message_crypto.py` 为准。
 
 下文保留当时的 Desktop / 执行端与服务端补丁记录，不作为当前实施步骤。
