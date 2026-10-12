@@ -12,6 +12,7 @@ if (process.isMainFrame) {
     el.getBoundingClientRect().width > 1 && el.getBoundingClientRect().height > 1;
   const allowedForm = el => !el.form || new URL(el.form.action, location.href).origin === location.origin;
   function scan() {
+    const previous = candidates;
     candidates = new Map();
     const passwords = [...document.querySelectorAll('input[type="password"]')].filter(usable);
     for (const password of passwords) {
@@ -22,7 +23,7 @@ if (process.isMainFrame) {
         ['text', 'email'].includes(el.type) && usable(el) &&
         (el.compareDocumentPosition(password) & Node.DOCUMENT_POSITION_FOLLOWING));
       const username = usernames.find(el => el.autocomplete === 'username') || usernames.at(-1);
-      const id = String(++sequence);
+      const id = [...previous].find(([, f]) => f.password === password && f.username === username)?.[0] || String(++sequence);
       candidates.set(id, { username, password });
     }
     return { forms: [...candidates].map(([id, f]) => ({ id, hasUsername: !!f.username })) };
@@ -50,7 +51,7 @@ if (process.isMainFrame) {
     const el = event.target;
     if (event.type === 'click') {
       const button = el.closest?.('button,input[type="submit"],[role="button"]');
-      if (!button || !(button.type === 'submit' || /^(log in|login|sign in|continue|next|登录|登陆|下一步|继续)$/i.test((button.textContent || button.value || '').trim()))) return;
+      if (!button || !(button.type === 'submit' || /^(login|signin|continue|next|登录|登陆|下一步|继续)$/i.test((button.innerText || button.value || button.textContent || '').replace(/\s+/g, '')))) return;
     }
     if (event.type === 'keydown' && (event.key !== 'Enter' || el.tagName !== 'INPUT')) return;
     try {
@@ -60,7 +61,7 @@ if (process.isMainFrame) {
       ipcRenderer.send(CHANNEL, { kind: 'candidate', token, ...c, baseline: signals() });
     } catch {
       // Username-only first step. Never emit a password candidate from this branch.
-      if (document.querySelector('input[type="password"]')) return;
+      if ([...document.querySelectorAll('input[type="password"]')].some(usable)) return;
       const inputs = [...document.querySelectorAll('input[autocomplete="username"],input[type="email"]')].filter(usable);
       if (inputs.length === 1 && inputs[0].value.length <= 4096 && allowedForm(inputs[0]))
         ipcRenderer.send(CHANNEL, { kind: 'username', token, username: inputs[0].value });
@@ -75,9 +76,11 @@ if (process.isMainFrame) {
     el.dispatchEvent(new Event('change', { bubbles: true }));
   }
   let focus = null;
+  let suppressedField = null;
   function hideSuggestions(notify = true) {
     const previous = focus; focus = null;
     if (!previous) return;
+    suppressedField = previous.field;
     previous.observer?.disconnect(); clearTimeout(previous.timer);
     previous.host?.remove();
     if (notify) ipcRenderer.send(CHANNEL, { kind: 'hide-suggestions', token });
@@ -95,16 +98,42 @@ if (process.isMainFrame) {
       if (f.host.style.getPropertyValue(key) !== value) f.host.style.setProperty(key, value, 'important');
     }
   }
+  function offerSuggestions(field, match) {
+    focus = { id: crypto.randomUUID(), field, formId: match[0] };
+    focus.timer = setTimeout(hideSuggestions, 30000);
+    ipcRenderer.send(CHANNEL, { kind: 'focus', token, focusId: focus.id, formId: focus.formId });
+  }
+  const matchingField = field => [...candidates].find(([, f]) => f.username === field || f.password === field);
   window.addEventListener('focusin', event => {
     hideSuggestions();
     if (!event.isTrusted || !(event.target instanceof HTMLInputElement)) return;
     scan();
-    const match = [...candidates].find(([, f]) => f.username === event.target || f.password === event.target);
-    if (!match) return;
-    focus = { id: crypto.randomUUID(), field: event.target, formId: match[0] };
-    focus.timer = setTimeout(hideSuggestions, 30000);
-    ipcRenderer.send(CHANNEL, { kind: 'focus', token, focusId: focus.id, formId: focus.formId });
+    suppressedField = null;
+    const match = matchingField(event.target);
+    if (match) offerSuggestions(event.target, match);
   }, true);
+  // SPA panes can reveal/insert a password while the username already has focus.
+  // Scan metadata only; credentials are captured exclusively at submission/manual capture.
+  // Stable IDs prevent unrelated DOM mutations from invalidating one-shot fill permits.
+  let scanTimer;
+  function scheduleScan() {
+    if (scanTimer) return;
+    scanTimer = setTimeout(() => {
+      scanTimer = null;
+      const field = document.activeElement;
+      const before = matchingField(field)?.[0];
+      scan();
+      const after = matchingField(field);
+      if (focus && (!candidates.has(focus.formId) || !usable(focus.field))) hideSuggestions();
+      if (!after) suppressedField = null;
+      if (!focus && after && field !== suppressedField && before !== after[0] && document.hasFocus()) offerSuggestions(field, after);
+      positionSuggestions();
+    }, 80);
+  }
+  const formObserver = new MutationObserver(scheduleScan);
+  formObserver.observe(document, { childList: true, subtree: true, attributes: true,
+    attributeFilter: ['class', 'style', 'hidden', 'inert', 'disabled', 'readonly', 'type', 'autocomplete', 'form', 'action'] });
+  for (const event of ['DOMContentLoaded', 'resize', 'transitionend', 'animationend']) window.addEventListener(event, scheduleScan, true);
   window.addEventListener('focusout', () => hideSuggestions(), true);
   window.addEventListener('blur', () => hideSuggestions());
   window.addEventListener('pointerdown', event => {
