@@ -125,7 +125,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   ref,
 ) {
   // 文本消息右键「显示消息详情」菜单（组件顶层单实例，避免在 map/条件里调 hook）
-  const { openMenuAt, menuPortal } = useMessageDetailsMenu(onShowMessageDetails);
+  const { openMenuAt, menuPortal } = useMessageDetailsMenu(onShowMessageDetails, { ...conversation, id: conversationId });
   // 全局语音的实时播放态：正在流式朗读哪个 conv 的哪个 run。用于给对应 assistant 消息的
   // 回放按钮点亮为「播放中」（见 globalVoiceAudio.onPlaybackChange）。
   const [voicePlayback, setVoicePlayback] = useState({ playing: false, conversationId: '', runId: null });
@@ -401,7 +401,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
         content={msg.content}
         metadata={msg.metadata}
         EditComposer={MiniSlateComposer}
-        onContextMenu={onShowMessageDetails ? (e) => openMenuAt(e, msg) : undefined}
+        onContextMenu={(e) => openMenuAt(e, msg)}
         afterUserIndex={afterUserIndex}
         requestRegenerate={requestRegenerate}
         regenDisabled={
@@ -514,7 +514,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
     return (
       <div
         className="assistant-bubble-wrap"
-        onContextMenu={onShowMessageDetails ? (e) => openMenuAt(e, msg) : undefined}
+        onContextMenu={(e) => openMenuAt(e, msg)}
       >
         <div className="bubble assistant-bubble">
           {!isContinuationAssistant ? (
