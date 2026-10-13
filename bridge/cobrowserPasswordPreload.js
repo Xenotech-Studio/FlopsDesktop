@@ -31,12 +31,25 @@ if (process.isMainFrame) {
   function signals() {
     const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
     const controls = [...document.querySelectorAll('a,button,[role="button"],input[type="submit"]')].filter(visible);
+    // Inspect only top-frame metadata, never CAPTCHA frame contents or answers.
+    const challengeRoots = [...document.querySelectorAll('[id*="captcha" i],[class*="captcha" i],[id*="geetest" i],[class*="geetest" i],[class*="yidun" i],iframe[src*="captcha" i],iframe[title*="challenge" i],iframe[title*="验证码"],iframe[title*="人机"]')].filter(visible);
+    for (const dialog of document.querySelectorAll('[role="dialog"],dialog')) {
+      if (visible(dialog) && /人机(?:验证|校验)|安全验证|拖动滑块|点击.*完成验证|verify (?:you are|that you)|security verification/i.test(dialog.textContent || '')) challengeRoots.push(dialog);
+    }
+    const error = [...document.querySelectorAll('[role="alert"],[aria-invalid="true"],.error,.error-message,[data-error]')].some(el => {
+      if (!visible(el)) return false;
+      const text = el.textContent.trim();
+      const explicit = /(?:密码|账号|账户|用户名).{0,12}(?:错误|不正确|不存在)|(?:incorrect|invalid|wrong).{0,16}(?:password|credentials|username)|(?:password|credentials).{0,16}(?:incorrect|invalid|wrong)/i.test(text);
+      if (explicit || (el.matches('input') && el.getAttribute('aria-invalid') === 'true')) return true;
+      if (challengeRoots.some(root => root.contains(el))) return false;
+      return el.getAttribute('aria-invalid') === 'true' || text.length > 0;
+    });
     return {
       loaded: document.readyState === 'complete',
       password: [...document.querySelectorAll('input[type="password"]')].some(visible),
       signedIn: controls.some(el => /^(sign out|log out|logout|退出登录|退出登陆|登出)$/i.test((el.textContent || el.value || el.getAttribute('aria-label') || '').trim())),
-      error: [...document.querySelectorAll('[role="alert"],[aria-invalid="true"],.error,.error-message,[data-error]')].some(el => visible(el) && (el.getAttribute('aria-invalid') === 'true' || el.textContent.trim().length > 0)),
-      challenge: [...document.querySelectorAll('input[autocomplete="one-time-code"],iframe[src*="captcha"],input[name*="otp"],input[name*="verification"]')].some(visible),
+      error,
+      challenge: challengeRoots.length > 0 || [...document.querySelectorAll('input[autocomplete="one-time-code"],iframe[src*="captcha"],input[name*="otp"],input[name*="verification"]')].some(visible),
     };
   }
   function capture() {

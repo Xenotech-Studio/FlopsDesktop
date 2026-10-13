@@ -56,3 +56,34 @@ test('deletion and restoring prompts clear only the matching scope', () => {
   t.markPrompted(credential, 3000); t.clear(); t.forgetPrompt(origin);
   assert.equal(t.start(credential, origin + '/login', {}, 4000), true);
 });
+
+test('CAPTCHA pauses password/ordinary TTL, then requires a fresh stable success', () => {
+  const t = start();
+  for (const now of [500, 9000, 35000, 60000]) {
+    assert.equal(t.observe(origin + '/login', { ...good, password: true, challenge: true }, now), null);
+    assert.ok(t.attempt);
+    assert.equal(t.expire(now + 100), false);
+  }
+  assert.equal(t.start(credential, origin + '/login', {}, 61000), false, 'resubmit cannot reset hard TTL');
+  t.navigate(origin + '/home');
+  assert.equal(t.observe(origin + '/home', good, 62000), null);
+  assert.deepEqual(t.observe(origin + '/home', good, 64500), credential);
+});
+test('challenge errors, cancellation, cross-origin and hard retention cap remain bounded', () => {
+  const challenge = { ...good, password: true, challenge: true };
+  const failed = start(); failed.observe(origin + '/login', challenge, 500);
+  failed.observe(origin + '/login', { ...challenge, error: true }, 1000);
+  assert.equal(failed.attempt, null);
+  const cancelled = start(); cancelled.observe(origin + '/login', challenge, 1000);
+  cancelled.observe(origin + '/login', { ...good, password: true }, 40000);
+  assert.ok(cancelled.attempt);
+  cancelled.observe(origin + '/login', { ...good, password: true }, 48000);
+  assert.equal(cancelled.attempt, null);
+  const capped = start(); capped.observe(origin + '/login', challenge, 500);
+  assert.equal(capped.expire(120000), true, 'also expires without further DOM replies');
+  const cross = start(); cross.observe(origin + '/login', challenge, 500);
+  cross.navigate('https://elsewhere.example/home'); assert.equal(cross.attempt, null);
+  const unresolved = start(); unresolved.observe(origin + '/login', challenge, 500);
+  unresolved.observe(origin + '/login', good, 40000);
+  assert.equal(unresolved.expire(70000), true);
+});

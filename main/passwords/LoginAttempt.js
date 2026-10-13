@@ -11,9 +11,9 @@ class LoginAttempt {
       credential = { ...credential, username: this.username.username };
     const fingerprint = this.fingerprint(credential);
     if (this.suppressed?.fingerprint === fingerprint && this.suppressed.expires > now) return false;
-    if (this.attempt?.fingerprint === fingerprint && now - this.attempt.started < 1000) return false;
+    if (this.attempt?.fingerprint === fingerprint && !this.expire(now)) return false;
     this.clear(); this.username = null;
-    this.attempt = { credential, url, baseline, fingerprint, started: now, stable: null };
+    this.attempt = { credential, url, baseline, fingerprint, started: now, deadline: now + 30000, passwordSince: now, challenging: false, stable: null };
     return true;
   }
   navigate(url) {
@@ -24,13 +24,24 @@ class LoginAttempt {
       else if (this.attempt) this.attempt.stable = null;
     } catch { this.clear(); this.username = null; }
   }
+  expire(now = Date.now()) {
+    const a = this.attempt;
+    if (a && (now - a.started >= 120000 || (!a.challenging && now >= a.deadline))) this.clear();
+    return !this.attempt;
+  }
   observe(url, s, now = Date.now()) {
     const a = this.attempt;
     if (!a) return null;
     const age = now - a.started;
-    if (age >= 30000 || new URL(url).origin !== a.credential.origin || (s.error && age >= 800)) { this.clear(); return null; }
+    if (this.expire(now) || new URL(url).origin !== a.credential.origin || (s.error && age >= 800)) { this.clear(); return null; }
+    // A visible challenge is an in-progress login, not a failed password.
+    // Explicit errors still win above; repeated challenges never extend the hard TTL.
+    if (s.challenge) { a.challenging = true; a.stable = null; return null; }
+    if (a.challenging) {
+      a.challenging = false; a.deadline = now + 30000; a.passwordSince = now;
+    }
     const navigated = url !== a.url;
-    if (s.password && age >= (navigated ? 2500 : 8000)) { this.clear(); return null; }
+    if (s.password && now - a.passwordSince >= (navigated ? 2500 : 8000)) { this.clear(); return null; }
     // Account/avatar text is too ambiguous. Only a newly visible sign-out control is strong evidence.
     const challenge = /(?:login|log-in|signin|sign-in|auth|verify|verification|challenge|two-factor|2fa|mfa|otp|error|reset|register|signup)/i.test(new URL(url).pathname);
     const success = !s.password && !s.error && !s.challenge && s.loaded &&

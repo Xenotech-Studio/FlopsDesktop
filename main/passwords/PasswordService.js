@@ -51,7 +51,7 @@ class PasswordService {
       if (p.login.username?.expires <= Date.now()) p.login.username = null;
       if (p.login.suppressed?.expires <= Date.now()) p.login.suppressed = null;
       if (!p.login.attempt) return;
-      if (Date.now() - p.login.attempt.started >= 30000) { p.login.clear(); return; }
+      if (p.login.expire()) return;
       if (!p.token || p.polling) return;
       p.polling = true;
       const attempt = p.login.attempt;
