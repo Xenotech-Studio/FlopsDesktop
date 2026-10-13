@@ -87,3 +87,42 @@ test('challenge errors, cancellation, cross-origin and hard retention cap remain
   unresolved.observe(origin + '/login', good, 40000);
   assert.equal(unresolved.expire(70000), true);
 });
+
+test('same-site result observation never changes credential ownership', () => {
+  const original = { ...credential, origin: 'https://passport.compshare.cn' };
+  const t = new LoginAttempt(); t.start(original, original.origin + '/login', {}, 0);
+  t.navigate(original.origin + '/redirect'); assert.ok(t.attempt);
+  t.navigate('https://console.compshare.cn/home'); assert.ok(t.attempt);
+  t.observe('https://console.compshare.cn/home', good, 1000);
+  assert.deepEqual(t.observe('https://console.compshare.cn/home', good, 3500), original);
+});
+test('registrable domain includes private suffixes; insecure and unrelated hops clear immediately', () => {
+  const { canObserveLoginResult: allowed } = require('../main/passwords/LoginAttempt');
+  for (const [a,b] of [
+    ['https://a.compshare.cn','https://b.compshare.cn'],
+    ['https://a.example.co.uk','https://b.example.co.uk'],
+  ]) assert.equal(allowed(a,b),true);
+  for (const [a,b] of [
+    ['https://a.compshare.cn','https://compshare.cn.evil.com'],
+    ['https://a.compshare.cn','http://b.compshare.cn'],
+    ['https://a.compshare.cn','https://b.compshare.cn:8443'],
+    ['https://a.compshare.cn','https://user@b.compshare.cn'],
+    ['https://a.github.io','https://b.github.io'],
+    ['https://a.co.uk','https://b.co.uk'],
+    ['https://a.unknown-suffix','https://b.unknown-suffix'],
+    ['https://127.0.0.1','https://127.0.0.2'],
+    ['https://a.compshare.cn','https://a.cоmpshare.cn'],
+  ]) assert.equal(allowed(a,b),false,`${a} -> ${b}`);
+  const t = start();t.navigate('https://unrelated.example/redirect');t.navigate(origin+'/home');
+  assert.equal(t.attempt,null,'returning cannot revive a discarded candidate');
+});
+test('path guard matches full segments, and readiness/errors still gate success', () => {
+  const t = start(); const url = origin + '/console/login-redirect';
+  t.observe(url,{...good,loaded:false},1000);assert.equal(t.attempt.stable,null);
+  t.observe(url,good,3000);assert.deepEqual(t.observe(url,good,5500),credential);
+  for (const path of ['/user/verify','/error','/login','/auth/callback']) {
+    const x=start();x.observe(origin+path,good,1000);
+    assert.equal(x.observe(origin+path,good,4000),null);
+    assert.ok(x.attempt);
+  }
+});

@@ -1,5 +1,18 @@
 'use strict';
 const { randomBytes, createHmac } = require('node:crypto');
+const { parse } = require('psl');
+
+// Observation only. This does NOT authorize filling or change credential.origin.
+function canObserveLoginResult(source, destination) {
+  try {
+    const a = new URL(source), b = new URL(destination);
+    if (a.username || a.password || b.username || b.password) return false;
+    if (a.origin === b.origin) return true;
+    if (a.protocol !== 'https:' || b.protocol !== 'https:' || a.port !== b.port) return false;
+    const left = parse(a.hostname), right = parse(b.hostname);
+    return !!(left.listed && right.listed && left.domain && left.domain === right.domain);
+  } catch { return false; }
+}
 // Per-page, memory-only heuristic. No server cookies or credential logging.
 class LoginAttempt {
   constructor() { this.key = randomBytes(32); this.clear(); this.suppressed = null; this.username = null; }
@@ -20,7 +33,7 @@ class LoginAttempt {
     try {
       const origin = new URL(url).origin;
       if (this.username?.origin !== origin) this.username = null;
-      if (this.attempt?.credential.origin !== origin) this.clear();
+      if (this.attempt && !canObserveLoginResult(this.attempt.credential.origin, url)) this.clear();
       else if (this.attempt) this.attempt.stable = null;
     } catch { this.clear(); this.username = null; }
   }
@@ -33,7 +46,7 @@ class LoginAttempt {
     const a = this.attempt;
     if (!a) return null;
     const age = now - a.started;
-    if (this.expire(now) || new URL(url).origin !== a.credential.origin || (s.error && age >= 800)) { this.clear(); return null; }
+    if (this.expire(now) || !canObserveLoginResult(a.credential.origin, url) || (s.error && age >= 800)) { this.clear(); return null; }
     // A visible challenge is an in-progress login, not a failed password.
     // Explicit errors still win above; repeated challenges never extend the hard TTL.
     if (s.challenge) { a.challenging = true; a.stable = null; return null; }
@@ -43,7 +56,7 @@ class LoginAttempt {
     const navigated = url !== a.url;
     if (s.password && now - a.passwordSince >= (navigated ? 2500 : 8000)) { this.clear(); return null; }
     // Account/avatar text is too ambiguous. Only a newly visible sign-out control is strong evidence.
-    const challenge = /(?:login|log-in|signin|sign-in|auth|verify|verification|challenge|two-factor|2fa|mfa|otp|error|reset|register|signup)/i.test(new URL(url).pathname);
+    const challenge = /(?:^|\/)(?:login|log-in|signin|sign-in|auth|verify|verification|challenge|two-factor|2fa|mfa|otp|error|reset|register|signup)(?:\/|$)/i.test(new URL(url).pathname);
     const success = !s.password && !s.error && !s.challenge && s.loaded &&
       ((navigated && !challenge) || (s.signedIn && !a.baseline.signedIn));
     if (!success) { a.stable = null; return null; }
@@ -70,4 +83,4 @@ class LoginAttempt {
   clear() { this.attempt = null; }
   reset() { this.clear(); this.username = null; this.suppressed = null; }
 }
-module.exports = { LoginAttempt };
+module.exports = { LoginAttempt, canObserveLoginResult };
