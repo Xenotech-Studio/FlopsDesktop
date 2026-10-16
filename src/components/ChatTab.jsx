@@ -1,7 +1,6 @@
 import { copyConversationRef } from '../flops-chat-ui/conversationReferences.js';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Quote } from "lucide-react";
 import { isEscClaimActive, hasVisibleAriaModal, useEscClaim } from "../lib/escClaimRegistry.js";
 import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry.js";
 import { anyCobrowserAnchorOverlaps } from "../lib/nativeViewportVisibility.js";
@@ -271,7 +270,6 @@ export default function ChatTab({
       {
         key: "insert_task_ref",
         label: "引用到对话",
-        icon: <Quote size={14} />,
         onClick: (nodeId, nodeData) =>
           requestInsertProjectTaskRef({
             taskId: nodeId,
@@ -283,7 +281,6 @@ export default function ChatTab({
       {
         key: "insert_task_ref_subtree",
         label: "引用任务及子树到对话",
-        icon: <Quote size={14} />,
         onClick: (nodeId, nodeData) =>
           requestInsertProjectTaskRef({
             taskId: nodeId,
