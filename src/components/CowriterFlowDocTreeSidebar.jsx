@@ -1,6 +1,6 @@
+import { useOverlayEvents } from '@flops/overlay-events';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { useEscClaim } from "../lib/escClaimRegistry.js";
 import {
   Check,
   ChevronRight,
@@ -775,9 +775,9 @@ export default function CowriterFlowDocTreeSidebar({
     const r = rowEl?.getBoundingClientRect?.();
     setCtxMenu(
       r
-        ? { x: r.right, y: r.bottom, flipY: r.top, align: "right", nodeId: String(nodeId) }
+        ? { anchor: rowEl, x: r.right, y: r.bottom, flipY: r.top, align: "right", nodeId: String(nodeId) }
         : // 取不到行几何时退回指针处（理论上不会走到）
-          { x: e.clientX || 0, y: e.clientY || 0, flipY: e.clientY || 0, align: "left", nodeId: String(nodeId) },
+          { anchor: e.currentTarget, x: e.clientX || 0, y: e.clientY || 0, flipY: e.clientY || 0, align: "left", nodeId: String(nodeId) },
     );
   }, []);
 
@@ -785,7 +785,7 @@ export default function CowriterFlowDocTreeSidebar({
     // 命中某行的右键由行处理器（stopPropagation）拦下，这里只处理空白区域 → 顶层新建
     if (e.target && e.target.closest && e.target.closest(".cowriter-flowdoc-tree-row")) return;
     e.preventDefault();
-    setCtxMenu({ x: e.clientX, y: e.clientY, flipY: e.clientY, align: "left", nodeId: null });
+    setCtxMenu({ anchor: e.currentTarget, x: e.clientX, y: e.clientY, flipY: e.clientY, align: "left", nodeId: null });
   }, []);
 
   /** 菜单实测尺寸 → 夹回视口：水平按 align 对齐锚点 x，下方放不下时翻到行/指针上方。
@@ -810,25 +810,8 @@ export default function CowriterFlowDocTreeSidebar({
     setCtxMenuPos({ top: Math.round(top), left: Math.round(left) });
   }, [ctxMenu]);
 
-  useEscClaim(!!ctxMenu);
-  useEffect(() => {
-    if (!ctxMenu) return undefined;
-    const close = () => setCtxMenu(null);
-    const onKey = (ev) => {
-      if (ev.key === "Escape") setCtxMenu(null);
-    };
-    window.addEventListener("mousedown", close);
-    window.addEventListener("resize", close);
-    window.addEventListener("keydown", onKey);
-    // 菜单锚在行上，滚动后就与该行脱节了 → 直接关闭（capture 以捕获树列表内部滚动）
-    window.addEventListener("scroll", close, true);
-    return () => {
-      window.removeEventListener("mousedown", close);
-      window.removeEventListener("resize", close);
-      window.removeEventListener("keydown", onKey);
-      window.removeEventListener("scroll", close, true);
-    };
-  }, [ctxMenu]);
+
+  useOverlayEvents({ active: !!ctxMenu, ownerId: 'cowriter-tree', anchor: ctxMenu?.anchor, overlay: ctxMenuRef, onClose: () => setCtxMenu(null) });
 
   // ---- 内联重命名 ----
   const [editingId, setEditingId] = useState(null);
