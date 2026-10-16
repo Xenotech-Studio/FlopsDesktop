@@ -1,3 +1,4 @@
+import { LocateFixed } from 'lucide-react';
 /**
  * 沉浸式任务图面板（ProjectGraphPanel）—— 从 ProjectWorkspace.jsx 抽出的独立文件。
  *
@@ -377,6 +378,7 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
             {
                 key: 'focus_task_in_graph',
                 label: '跳转到图中对应位置',
+                icon: <LocateFixed size={14} />,
                 onClick: (nodeId) => setCenterAfterLoad({ task_id: String(nodeId), openDetails: false }),
             },
             ...nodeContextMenuExtras.filter((item) => item?.key !== 'insert_task_ref_subtree'),
