@@ -46,6 +46,24 @@ FlopsDesktop（Electron）**从来不是"纯前端"**：它同时是 **前端 UI
 - **主动打开**：`local_browser_navigate(new_tab=true)` / UI 新建标签。
 - **被动接收**：网站自身的跳转（同窗口换页）与 `window.open` / target=_blank（**新建窗口**）必须被**感知并纳入管理**——它们也是这台 executor 上真实存在的窗口资源。
 
+### 网页弹窗：保留原生 WindowProxy
+
+普通网页的 `window.open()` / `target=_blank` 走 `setWindowOpenHandler` 的 `allow + createWindow`：
+回调用 `new WebContentsView(options)` 接管 Electron 提供的 **`options.webContents`**，返回
+`view.webContents`，并沿用 passive、owner conversation 和 agent 时序归因规则。不能自己另造实体再
+返回 `deny`：那样虽然有标签，页面收到的却是 `null`，`w.location.href = paymentUrl` 会直接报错。
+也不能只拷贝 `options.webPreferences`；必须保留 Chromium 创建的实体、opener、POST 和 referrer。
+
+原生弹窗由 Chromium 发起首次导航，不跑普通标签的 `bootstrapWindow`（否则会覆盖站点导航）。
+它使用同一 sandbox preload，通过限定在该 WebContents 主 frame 的同步 IPC 取回本窗三份既有脚本，
+在 preload 阶段执行；CDP 注册及晚注入兜底仍保留。这个内部 IPC 不暴露给网页，也不是 browser 中继命令。
+`window.close()` 后清理实体与标签；子标签可以独立于 opener 存活。显式 `noopener` 仍遵循浏览器语义，
+返回 null 是正常结果。同源策略仍由 Chromium 执行，不模拟或放宽 WindowProxy 权限。
+
+默认页搜索继续走 `openFromNewtab` 的本机副本消费逻辑；外壳页面的 `externalUrlGuard` 仍负责外链改道，
+不套用网页弹窗策略。回归探针：`scripts/test-cobrowser-injection.js`，覆盖返回值、location、opener、
+postMessage、close、POST、命名复用、noopener、passive 生命周期、agent 前台规则和 document-start 注入。
+
 ### object 与 session：同一个窗口的两个层次
 
 "窗口"这个词其实盖住了两样寿命完全不同的东西，必须拆开，否则跨设备可见与重启可恢复都无从谈起：

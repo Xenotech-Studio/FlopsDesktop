@@ -1,6 +1,15 @@
 // Narrow webpage capability. The main process independently validates senderFrame and JSON.
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webFrame } = require('electron');
 if (process.isMainFrame) {
+  // Native popup WebContents must retain Chromium's initial navigation/opener.
+  // CDP registration is asynchronous; bridge the existing page scripts at preload
+  // time instead. No IPC function or script source is exposed to the webpage.
+  if (process.argv.includes('--flops-cobrowser')) {
+    const source = ipcRenderer.sendSync('browser:popupScripts');
+    if (typeof source === 'string' && source) {
+      webFrame.executeJavaScript(source).catch(() => {});
+    }
+  }
   contextBridge.exposeInMainWorld('__flopsReferenceBridge', {
     insert: async (params) => {
       let raw;

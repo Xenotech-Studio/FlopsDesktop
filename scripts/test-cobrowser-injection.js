@@ -42,6 +42,8 @@ const log = (...a) => console.log(`[inject-test +${Date.now() - T0}ms]`, ...a);
 const waitMs = (ms) => new Promise((r) => setTimeout(r, ms));
 const ctx = { origin: "user", conversationId: "inject-test-conv" };
 let failures = 0;
+const requests = [];
+setTimeout(() => { console.error("popup/injection probe timed out"); app.exit(3); }, 45000).unref();
 function check(name, cond, detail) {
   log(`${cond ? "PASS" : "FAIL"} ${name}${detail ? " — " + detail : ""}`);
   if (!cond) failures++;
@@ -52,6 +54,9 @@ function startServer() {
   return new Promise((resolve) => {
     const srv = http.createServer((req, res) => {
       const u = req.url || "/";
+      let data = "";
+      req.on("data", chunk => { data += chunk; });
+      req.on("end", () => requests.push({ url: u, method: req.method, data, referer: req.headers.referer }));
       const body = `<!doctype html><html><head><title>probe ${u}</title>
 <script>window.__atStart = { flops: !!window.flops, dlg: !!window.__flopsDialogInstalled };</script>
 </head><body><h1>probe ${u}</h1>
@@ -112,6 +117,7 @@ const cmd = (command, args) => browserView.execCommand(command, args, ctx);
 app
   .whenReady()
   .then(async () => {
+    log(`Electron ${process.versions.electron}, Chromium ${process.versions.chrome}`);
     const { srv, port } = await startServer();
     const base = `http://127.0.0.1:${port}`;
     const mainWin = new BrowserWindow({ show: false, width: 900, height: 700 });
@@ -119,6 +125,90 @@ app
     browserView.configure({ getMainWindow: () => mainWin, app, appRoot: ROOT });
     await cmd("view.setBounds", { x: 0, y: 0, width: 800, height: 600 });
     await cmd("view.setVisible", { visible: true });
+
+    // Reproduce the payment pattern before other navigation tests.
+    await cmd("navigate", { new_tab: true, url: `${base}/payment-parent` });
+    const paymentParent = await waitWc(`${base}/payment-parent`);
+    await waitLoaded(paymentParent);
+    const paymentResult = await paymentParent.executeJavaScript(`(() => {
+      const w = window.__paymentPopup = window.open('about:blank');
+      try { w.location.href = ${JSON.stringify(`${base}/payment-child`)}; return { nonNull: !!w }; }
+      catch (e) { return { nonNull: !!w, error: e.message }; }
+    })()`, true);
+    log("PAYMENT REPRO", JSON.stringify(paymentResult));
+    check("payment WindowProxy non-null", paymentResult.nonNull);
+    const paymentChild = await waitWc(`${base}/payment-child`);
+    check("payment proxy location really navigates", !!paymentChild);
+    if (paymentChild) {
+      await waitLoaded(paymentChild);
+      check("payment navigation keeps document-start scripts", injectedEarly(await inspect(paymentChild)));
+      check("payment opener is live", await paymentChild.executeJavaScript("opener === null ? false : opener.location.pathname === '/payment-parent'"));
+      const security = paymentChild.getLastWebPreferences();
+      check("popup keeps sandbox and isolation", security.sandbox && security.contextIsolation && !security.nodeIntegration);
+      check("popup shares parent's session", paymentChild.session === paymentParent.session);
+      const state = await cmd("get_state");
+      const tab = state.tabs.find(t => t.url === `${base}/payment-child`);
+      check("popup registered as passive in parent's conversation", !!tab && tab.passive && tab.active);
+      check("no native popup BrowserWindow", BrowserWindow.getAllWindows().length === 1);
+      await paymentParent.executeJavaScript("window.__message = ''; addEventListener('message', e => window.__message=e.data); true");
+      await paymentChild.executeJavaScript("opener.postMessage('payment-complete', location.origin); true");
+      await waitMs(100);
+      check("popup can postMessage opener", await paymentParent.executeJavaScript("window.__message === 'payment-complete'"));
+      await paymentChild.executeJavaScript("opener.location.hash='payment-return'; true");
+      await waitMs(100);
+      check("popup can navigate opener", paymentParent.getURL().endsWith('#payment-return'));
+      await paymentParent.executeJavaScript("window.__paymentPopup.close(); true");
+      await waitMs(200);
+      check("window.close removes entity and tab", paymentChild.isDestroyed() && !(await cmd("get_state")).tabs.some(t => t.id === tab.id));
+      check("WindowProxy.closed updates", await paymentParent.executeJavaScript("window.__paymentPopup.closed"));
+    }
+    // Agent-attributed popups must not steal the user's foreground when follow is off.
+    await cmd("control.setFollow", { follow: false });
+    const beforeAgent = await cmd("get_state");
+    await browserView.execCommand("read", {}, { ...ctx, origin: "agent" });
+    await paymentParent.executeJavaScript(`window.open(${JSON.stringify(`${base}/agent-popup`)}); true`, true);
+    const agentChild = await waitWc(`${base}/agent-popup`);
+    if (agentChild) await waitLoaded(agentChild);
+    const afterAgent = await cmd("get_state");
+    const agentTab = afterAgent.tabs.find(t => t.url === `${base}/agent-popup`);
+    check("agent popup preserves foreground and advances agent pointer", !!agentTab && afterAgent.activeId === beforeAgent.activeId && afterAgent.agentActiveId === agentTab.id);
+    await waitMs(1600); // Let attribution grace expire before user-driven regression cases.
+
+    // Browser-owned navigation preserves form POST, named targets and noopener.
+    await paymentParent.executeJavaScript(`(() => {
+      const f=document.createElement('form'); f.method='POST'; f.target='_blank'; f.action='/payment-post';
+      const input=document.createElement('input'); input.name='order'; input.value='fixture';
+      f.append(input); document.body.append(f); f.submit(); return true;
+    })()`, true);
+    const posted = await waitWc(`${base}/payment-post`);
+    if (posted) await waitLoaded(posted);
+    check("target blank POST retains body and referrer", !!posted && requests.some(r => r.url === '/payment-post' && r.method === 'POST' && r.data === 'order=fixture' && r.referer.startsWith(`${base}/payment-parent`)));
+    await paymentParent.executeJavaScript(`window.__named=window.open(${JSON.stringify(`${base}/named`)}, 'payment-fixture', 'nodeIntegration=yes,contextIsolation=no,sandbox=no'); true`, true);
+    const named = await waitWc(`${base}/named`);
+    if (named) {
+      await waitLoaded(named);
+      const prefs = named.getLastWebPreferences();
+      check("window features cannot weaken security", prefs.sandbox && prefs.contextIsolation && !prefs.nodeIntegration);
+    }
+    const namedCount = (await cmd("get_state")).tabs.length;
+    check("named popup reuses WindowProxy", await paymentParent.executeJavaScript(`window.open('', 'payment-fixture') === window.__named`, true));
+    check("named popup does not duplicate tab", (await cmd("get_state")).tabs.length === namedCount);
+    check("explicit noopener still returns null", await paymentParent.executeJavaScript(`window.open(${JSON.stringify(`${base}/no-opener`)}, '_blank', 'noopener') === null`, true));
+    const noOpener = await waitWc(`${base}/no-opener`);
+    if (noOpener) await waitLoaded(noOpener);
+    check("explicit noopener child has no opener", !!noOpener && await noOpener.executeJavaScript("opener === null"));
+    const parentTab = (await cmd("get_state")).tabs.find(t => t.url.startsWith(`${base}/payment-parent`));
+    await cmd("tab.close", { window_id: parentTab.id });
+    await waitMs(150);
+    check("passive tabs survive opener closure", !!named && !named.isDestroyed() && !!posted && !posted.isDestroyed());
+
+    // Shell links continue to be rerouted; this guard does not own page popups.
+    const { installExternalUrlGuard } = require("../main/externalUrlGuard");
+    const routed = [];
+    installExternalUrlGuard(mainWin, url => routed.push(url));
+    const denied = await mainWin.webContents.executeJavaScript(`window.open(${JSON.stringify(`${base}/shell-link`)}) === null`, true);
+    check("externalUrlGuard still reroutes shell links", denied && routed[0] === `${base}/shell-link`);
+
 
     // S1 正常新建
     {
