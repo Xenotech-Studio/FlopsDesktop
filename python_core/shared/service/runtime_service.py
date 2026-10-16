@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urlparse, urljoin
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
 from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Set, Tuple
 
 import sys; print("CORE_LOADED_RUNTIME_SERVICE", file=sys.stderr, flush=True)
@@ -4534,8 +4534,11 @@ class RuntimeService:
         progress = _AttachmentTransferProgressEmitter(meta_sender, direction="download") if meta_sender else None
 
         req0 = Request(raw_url, headers={"User-Agent": "FlopsExecutor/1.0"}, method="GET")
+        # COS 下载显式直连，与 shared.http 的网络策略一致。macOS 的 urllib 即使没有
+        # *_proxy 环境变量也会读取系统代理，代理主机解析失败会伪装成下载 URL 的 DNS 错误。
+        opener = build_opener(ProxyHandler({}))
         try:
-            with urlopen(req0, timeout=timeout_sec) as resp:
+            with opener.open(req0, timeout=timeout_sec) as resp:
                 final_url = (resp.geturl() or "").strip() or raw_url
                 if not _is_allowed_tencent_cos_https_url(final_url):
                     return {
