@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, FileText, Folder, MessagesSquare } from "lucide-react";
@@ -40,6 +40,7 @@ import { refreshPinTabMetadata } from "./utils/pinTabMetadata.js";
 import { lsGet, lsSet, lsGetJSON, lsSetJSON, LS_KEYS } from "./lib/localSettings.js";
 import * as composerPerfDebug from "./lib/composerPerfDebug.js";
 import { decryptConvListTitles } from "./lib/convTitleDecrypt.js";
+import { createRuntimeInfoStore } from "./lib/runtimeInfoStore.js";
 
 // 客户端最低支持版本网关：所有 fetch 自带 X-Client-Platform=desktop / Version，命中 426 弹强制升级遮罩
 installClientCompat();
@@ -203,7 +204,9 @@ function App() {
   const [conversationId, setConversationId] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
-  const [runtimeInfo, setRuntimeInfo] = useState(null);
+  const [runtimeInfoStore] = useState(createRuntimeInfoStore);
+  const runtimeInfo = useSyncExternalStore(runtimeInfoStore.subscribe, runtimeInfoStore.getSummary);
+  const setRuntimeInfo = runtimeInfoStore.setSnapshot;
   /** 手动拉取 runtimeInfo（如 Executor 点击状态圆点时）期间的 UI 占位与 loading */
   const [runtimeInfoRefreshing, setRuntimeInfoRefreshing] = useState(false);
   const [runtimeCtlLoading, setRuntimeCtlLoading] = useState(false);
@@ -1423,7 +1426,7 @@ function App() {
     }
   }, [conversationId, panelUnreadById, coreApi, clearPanelUnread]);
 
-  function selectConversation(id) {
+  const selectConversation = useCallback((id) => {
     if (!id) return;
     setHistoryDropdownOpen(false);
     setConversationId(id);
@@ -1435,13 +1438,13 @@ function App() {
     if (panelUnreadById?.[id] && coreApi && typeof coreApi.getConversation === "function") {
       void Promise.resolve(coreApi.getConversation(id, { messagesLimit: 1 })).catch(() => {});
     }
-  }
+  }, [coreApi, panelUnreadById, clearPanelUnread]);
 
   /** 从历史或外部打开：保证在已打开列表中并选中（各 Panel 自行 getConversation）。
    *  已打开 → 只选中、不移动位置；未打开 → 插到**当前活跃对话的右边**（而非最左），
    *  新 tab 紧挨着来源对话，符合"从这个对话里打开它"的空间直觉（打开原对话 / 分支 fork /
    *  历史 / 项目打开等所有新开入口同此）。无活跃锚点（如欢迎态）时回落到最前。 */
-  function openOrSelectConversation(id, seed = null) {
+  const openOrSelectConversation = useCallback((id, seed = null) => {
     if (!id) return;
     setHistoryDropdownOpen(false);
     setDocsOpen(false);
@@ -1458,7 +1461,7 @@ function App() {
       next.splice(anchorIdx + 1, 0, newTab); // 插到当前活跃对话右边
       return next;
     });
-  }
+  }, [conversationId, setConversationList]);
 
   const updateConversationMeta = useCallback((id, patch) => {
     setConversationList((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)));
@@ -2571,7 +2574,7 @@ function App() {
     });
   }, [agentIds]);
 
-  async function handleSelectModel(modelName) {
+  const handleSelectModel = useCallback(async (modelName) => {
     const model = String(modelName || "").trim();
     if (!model) {
       return;
@@ -2627,7 +2630,7 @@ function App() {
       setSelectedModel(previous);
       setError(e.message || String(e));
     }
-  }
+  }, [effectiveSelectedModel, conversationId, conversationList, selectedModel, coreApi, setConversationList]);
 
   return (
     <RemoteMicProvider session={session}>
@@ -2984,7 +2987,7 @@ function App() {
               versionHistoryError={versionHistoryError}
               changelogByVersion={changelogByVersion}
               bundledManifest={bundledManifest}
-              runtimeInfo={runtimeInfo}
+              runtimeInfoStore={runtimeInfoStore}
               expandedChangelogVersion={expandedChangelogVersion}
               onExpandedChangelogVersionChange={setExpandedChangelogVersion}
               onOpenWelcomeDialog={handleOpenWelcomeDialog}

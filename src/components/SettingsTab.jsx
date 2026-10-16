@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   ArrowUpDown,
   BrainCog,
@@ -130,7 +130,7 @@ export default function SettingsTab({
   versionHistoryError,
   changelogByVersion,
   bundledManifest,
-  runtimeInfo,
+  runtimeInfoStore,
   expandedChangelogVersion,
   onExpandedChangelogVersionChange,
   onOpenWelcomeDialog,
@@ -172,6 +172,7 @@ export default function SettingsTab({
   session,
   onLogout,
 }) {
+  const runtimeInfo = useSyncExternalStore(runtimeInfoStore.subscribe, runtimeInfoStore.getSnapshot);
   const handleOpenCliDownload = useCallback(async () => {
     const url = "https://flops.xenotech.studio/download";
     try {

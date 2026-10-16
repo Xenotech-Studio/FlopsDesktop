@@ -304,6 +304,9 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   };
 
   const virtualizer = useVirtualizer({
+    // 文档流分支自己处理贴底/摘要定位/分页锚点；不要让虚拟器的滚动监听
+    // 再触发全量行重渲染。保留 hook 顺序，只有真正虚拟化时才订阅和测量。
+    enabled: !nonVirtual,
     count: virtualRows.length,
     getScrollElement: () => (chatMessagesScrollRef ? chatMessagesScrollRef.current : null),
     estimateSize: estimateRowSize,
