@@ -1,9 +1,29 @@
 'use strict';
 // Sandbox page module, registered on the browser partition. No main-world capability.
 const { ipcRenderer } = require('electron');
-if (process.isMainFrame) {
+const initializationCleanup = [];
+function initializePasswordPreload() {
+  // This sandbox uses the document's Web Crypto, not Node crypto. randomUUID is
+  // secure-context-only; getRandomValues also works on HTTP and initial blank pages.
+  if (!process.isMainFrame || typeof globalThis.crypto?.getRandomValues !== 'function' ||
+      typeof globalThis.MutationObserver !== 'function' || typeof globalThis.HTMLInputElement !== 'function') return;
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+  if (typeof setter !== 'function') return;
+  const randomValues = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
+  const randomToken = () => {
+    const bytes = randomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+    // Preserve the existing 36-character handshake contract with PasswordService.
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  };
+  const onWindow = (name, listener, options, target = window) => {
+    target.addEventListener(name, listener, options);
+    initializationCleanup.push(() => target.removeEventListener(name, listener, options));
+  };
   const CHANNEL = 'flops-password-probe:v1';
-  const token = crypto.randomUUID();
+  const token = randomToken();
   let candidates = new Map();
   let sequence = 0;
   const usable = el => el?.isConnected && !el.disabled && !el.readOnly &&
@@ -81,8 +101,7 @@ if (process.isMainFrame) {
     }
   }
   // Window capture runs before framework submit/click handlers clear or replace the form.
-  for (const name of ['submit', 'click', 'keydown']) window.addEventListener(name, submitting, true);
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+  for (const name of ['submit', 'click', 'keydown']) onWindow(name, submitting, true);
   function set(el, value) {
     setter.call(el, value);
     el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -112,12 +131,12 @@ if (process.isMainFrame) {
     }
   }
   function offerSuggestions(field, match) {
-    focus = { id: crypto.randomUUID(), field, formId: match[0] };
+    focus = { id: randomToken(), field, formId: match[0] };
     focus.timer = setTimeout(hideSuggestions, 30000);
     ipcRenderer.send(CHANNEL, { kind: 'focus', token, focusId: focus.id, formId: focus.formId });
   }
   const matchingField = field => [...candidates].find(([, f]) => f.username === field || f.password === field);
-  window.addEventListener('focusin', event => {
+  onWindow('focusin', event => {
     hideSuggestions();
     if (!event.isTrusted || !(event.target instanceof HTMLInputElement)) return;
     scan();
@@ -144,19 +163,22 @@ if (process.isMainFrame) {
     }, 80);
   }
   const formObserver = new MutationObserver(scheduleScan);
+  initializationCleanup.push(() => formObserver.disconnect());
   formObserver.observe(document, { childList: true, subtree: true, attributes: true,
     attributeFilter: ['class', 'style', 'hidden', 'inert', 'disabled', 'readonly', 'type', 'autocomplete', 'form', 'action'] });
-  for (const event of ['DOMContentLoaded', 'resize', 'transitionend', 'animationend']) window.addEventListener(event, scheduleScan, true);
-  window.addEventListener('focusout', () => hideSuggestions(), true);
-  window.addEventListener('blur', () => hideSuggestions());
-  window.addEventListener('pointerdown', event => {
+  for (const event of ['DOMContentLoaded', 'resize', 'transitionend', 'animationend']) onWindow(event, scheduleScan, true);
+  onWindow('focusout', () => hideSuggestions(), true);
+  onWindow('blur', () => hideSuggestions());
+  onWindow('pointerdown', event => {
     if (focus && event.target !== focus.field && event.target !== focus.host) hideSuggestions();
   }, true);
-  window.addEventListener('scroll', positionSuggestions, true);
-  window.addEventListener('resize', positionSuggestions);
-  window.visualViewport?.addEventListener('resize', positionSuggestions);
-  window.visualViewport?.addEventListener('scroll', positionSuggestions);
-  window.addEventListener('keydown', event => {
+  onWindow('scroll', positionSuggestions, true);
+  onWindow('resize', positionSuggestions);
+  if (window.visualViewport) {
+    onWindow('resize', positionSuggestions, undefined, window.visualViewport);
+    onWindow('scroll', positionSuggestions, undefined, window.visualViewport);
+  }
+  onWindow('keydown', event => {
     if (!focus) return;
     if (event.key === 'Escape') { hideSuggestions(); return; }
     if (focus.buttons && ['ArrowDown', 'ArrowUp'].includes(event.key)) {
@@ -170,7 +192,7 @@ if (process.isMainFrame) {
   function showSuggestions(m) {
     const f = focus;
     if (!f || f.id !== m.focusId || !usable(f.field) || document.activeElement !== f.field || !m.entries?.length) return;
-    const host = document.createElement(`x-${crypto.randomUUID()}`);
+    const host = document.createElement(`x-${randomToken()}`);
     f.host = host;
     host.setAttribute('popover', 'manual');
     for (const [key, value] of Object.entries({ all: 'initial', position: 'fixed', margin: '0', padding: '0', border: '0', background: 'transparent', 'z-index': '2147483647', inset: 'auto' })) host.style.setProperty(key, value, 'important');
@@ -201,7 +223,7 @@ if (process.isMainFrame) {
     f.observer = new MutationObserver(positionSuggestions);
     f.observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'hidden', 'disabled', 'type'] });
   }
-  ipcRenderer.on(CHANNEL, (_event, m) => {
+  const onMessage = (_event, m) => {
     if (m?.operation === 'unwatch') { hideSuggestions(); return; }
     if (m?.operation === 'hello') { hideSuggestions(); ready(); return; }
     if (!m || m.token !== token || m.origin !== location.origin) return;
@@ -232,10 +254,24 @@ if (process.isMainFrame) {
       ok = true;
     } catch { result = null; }
     ipcRenderer.send(CHANNEL, { id: m.id, token, ok, result });
-  });
+  };
+  ipcRenderer.on(CHANNEL, onMessage);
+  initializationCleanup.push(() => ipcRenderer.removeListener(CHANNEL, onMessage));
   const ready = () => ipcRenderer.send(CHANNEL, { kind: 'ready', token });
-  window.addEventListener('DOMContentLoaded', ready, { once: true });
+  onWindow('DOMContentLoaded', ready, { once: true });
   // A same-document navigation invalidates host authorizations; refresh private handshake.
-  window.addEventListener('hashchange', ready);
-  window.addEventListener('popstate', ready);
+  onWindow('hashchange', ready);
+  onWindow('popstate', ready);
+}
+
+try {
+  initializePasswordPreload();
+} catch {
+  // Unsupported documents must not emit preload-error or leave a partial bridge.
+  // Never fall back to Math.random or log credentials/document contents.
+  for (const cleanup of initializationCleanup.reverse()) {
+    try { cleanup(); } catch { /* Best effort for a document being destroyed. */ }
+  }
+} finally {
+  initializationCleanup.length = 0;
 }
