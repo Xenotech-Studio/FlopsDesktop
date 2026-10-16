@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { X, XCircle, Settings, Folder, ExternalLink } from "lucide-react";
+import { X, XCircle, Settings, Folder, ExternalLink, Quote } from "lucide-react";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import CoplannerProjectTreeSidebar from "./CoplannerProjectTreeSidebar.jsx";
 import { ProjectGraphPanel } from "./ProjectGraphPanel.jsx";
@@ -157,12 +157,14 @@ export default function CoplannerPane({
       {
         key: "insert_task_ref",
         label: "引用到对话",
+        icon: <Quote size={14} />,
         onClick: (nodeId, nodeData) =>
           onInsertTaskRef({ taskId: nodeId, projectId: activeId, title: nodeData?.title, mode: "task" }),
       },
       {
         key: "insert_task_ref_subtree",
         label: "引用任务及子树到对话",
+        icon: <Quote size={14} />,
         onClick: (nodeId, nodeData) =>
           onInsertTaskRef({ taskId: nodeId, projectId: activeId, title: nodeData?.title, mode: "subtree" }),
       },
