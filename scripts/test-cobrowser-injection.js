@@ -43,6 +43,25 @@ const waitMs = (ms) => new Promise((r) => setTimeout(r, ms));
 const ctx = { origin: "user", conversationId: "inject-test-conv" };
 let failures = 0;
 const requests = [];
+const popupCalls = [];
+// Observe Electron's real callback arguments; never manufacture popup options.
+app.on("web-contents-created", (_event, contents) => {
+  const original = contents.setWindowOpenHandler.bind(contents);
+  contents.setWindowOpenHandler = handler => original(details => {
+    const response = handler(details);
+    if (response.createWindow) {
+      const create = response.createWindow;
+      response.createWindow = options => {
+        const call = { disposition: details.disposition, url: details.url,
+          post: !!details.postBody, guest: options.webContents == null ? String(options.webContents) : options.webContents.constructor.name };
+        popupCalls.push(call); log("NATIVE POPUP", JSON.stringify(call));
+        return create(options);
+      };
+    }
+    return response;
+  });
+});
+process.on("uncaughtException", error => { console.error("UNCAUGHT MAIN", error.stack); app.exit(2); });
 setTimeout(() => { console.error("popup/injection probe timed out"); app.exit(3); }, 45000).unref();
 function check(name, cond, detail) {
   log(`${cond ? "PASS" : "FAIL"} ${name}${detail ? " — " + detail : ""}`);
@@ -56,7 +75,7 @@ function startServer() {
       const u = req.url || "/";
       let data = "";
       req.on("data", chunk => { data += chunk; });
-      req.on("end", () => requests.push({ url: u, method: req.method, data, referer: req.headers.referer }));
+      req.on("end", () => requests.push({ url: u, method: req.method, data, contentType: req.headers["content-type"], referer: req.headers.referer }));
       const body = `<!doctype html><html><head><title>probe ${u}</title>
 <script>window.__atStart = { flops: !!window.flops, dlg: !!window.__flopsDialogInstalled };</script>
 </head><body><h1>probe ${u}</h1>
@@ -125,6 +144,86 @@ app
     browserView.configure({ getMainWindow: () => mainWin, app, appRoot: ROOT });
     await cmd("view.setBounds", { x: 0, y: 0, width: 800, height: 600 });
     await cmd("view.setVisible", { visible: true });
+
+    // Real renderer input: OpenURLFromTab supplies no guest WebContents.
+    await cmd("navigate", { new_tab: true, url: `${base}/modifier-parent` });
+    const modifierParent = await waitWc(`${base}/modifier-parent`);
+    await waitLoaded(modifierParent);
+    mainWin.showInactive();
+    // Wait for the shown window compositor/hit-test tree before real mouse input.
+    await waitMs(300);
+    await modifierParent.debugger.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
+    const modifierId = (await cmd("get_state")).tabs.find(t => t.url === `${base}/modifier-parent`).id;
+    for (const [name, button, modifiers, disposition] of [
+      ["cmd-click", "left", 4, "background-tab"],
+      ["middle-click", "middle", 0, "background-tab"],
+      ["cmd-shift-click", "left", 12, "foreground-tab"],
+      ["shift-click", "left", 8, "new-window"],
+    ]) {
+      await cmd("tab.activate", { id: modifierId });
+      await waitMs(100);
+      const url = `${base}/${name}`;
+      const point = await modifierParent.executeJavaScript(`(() => {
+        const a=document.getElementById('pop'); a.href=${JSON.stringify(url)}; a.removeAttribute('target');
+        const r=a.getBoundingClientRect(); return {x:r.x+r.width/2,y:r.y+r.height/2};
+      })()`);
+      for (const type of ["mousePressed", "mouseReleased"]) await modifierParent.debugger.sendCommand("Input.dispatchMouseEvent", { type, ...point, button, modifiers, clickCount: 1 });
+      const child = await waitWc(url);
+      if (child) await waitLoaded(child);
+      const call = popupCalls.find(c => c.url === url);
+      check(`${name}: real ${disposition}`, call?.disposition === disposition, JSON.stringify(call));
+      const state = await cmd("get_state");
+      const tab = state.tabs.find(t => t.url === url);
+      check(`${name}: navigated passive cobrowser tab, no OS popup`, !!child && !!tab?.passive && BrowserWindow.getAllWindows().length === 1);
+      if (child) check(`${name}: document-start scripts`, injectedEarly(await inspect(child)));
+    }
+
+    // Modifier-click a POST submit button through Chromium, not a synthetic handler.
+    for (const enctype of ["application/x-www-form-urlencoded", "multipart/form-data"]) {
+      await cmd("tab.activate", { id: modifierId });
+      await waitMs(100);
+      const suffix = enctype.startsWith("multipart") ? "multipart" : "urlencoded";
+      const url = `${base}/modifier-post-${suffix}`;
+      const point = await modifierParent.executeJavaScript(`(() => {
+        document.querySelector('form')?.remove();
+        const f=document.createElement('form'); f.method='POST'; f.enctype=${JSON.stringify(enctype)}; f.action=${JSON.stringify(url)};
+        f.innerHTML='<input name="order" value="fixture"><button id="pay-submit">Pay fixture</button>';
+        document.body.append(f); const r=f.querySelector('button').getBoundingClientRect(); return {x:r.x+r.width/2,y:r.y+r.height/2};
+      })()`);
+      for (const type of ["mousePressed", "mouseReleased"]) await modifierParent.debugger.sendCommand("Input.dispatchMouseEvent", { type, ...point, button: "left", modifiers: 4, clickCount: 1 });
+      const child = await waitWc(url);
+      if (child) await waitLoaded(child);
+      const request = requests.find(r => r.url === `/modifier-post-${suffix}`);
+      const call = popupCalls.find(c => c.url === url);
+      check(`modifier POST ${suffix}: real popup retains body, content-type and referrer`, !!child && !!call && request?.method === "POST" && request.data.includes("fixture") && request.contentType.startsWith(enctype) && request.referer?.startsWith(`${base}/modifier-parent`), JSON.stringify(call));
+    }
+
+    // Fault injection changes only the mounting operation; popup args still come
+    // from a real renderer window.open / modifier-click and Electron openGuestWindow.
+    for (const guestPath of [true, false]) {
+      await cmd("tab.activate", { id: modifierId });
+      await waitMs(100);
+      const before = (await cmd("get_state")).tabs.length;
+      const mount = mainWin.contentView.addChildView;
+      let injected = false;
+      mainWin.contentView.addChildView = function (...args) {
+        mainWin.contentView.addChildView = mount; injected = true;
+        throw new Error("probe mount failure");
+      };
+      if (guestPath) {
+        await modifierParent.executeJavaScript("window.__failedPopup=window.open('about:blank'); true", true);
+      } else {
+        const point = await modifierParent.executeJavaScript(`(() => {
+          const a=document.getElementById('pop');a.href=${JSON.stringify(`${base}/fault-click`)};
+          const r=a.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};
+        })()`);
+        for (const type of ["mousePressed", "mouseReleased"]) await modifierParent.debugger.sendCommand("Input.dispatchMouseEvent", { type, ...point, button: "left", modifiers: 4, clickCount: 1 });
+      }
+      await waitMs(200);
+      mainWin.contentView.addChildView = mount;
+      check(`mount failure (${guestPath ? "guest" : "no guest"}): caught without orphan tab`, injected && (await cmd("get_state")).tabs.length === before);
+      if (guestPath) check("failed guest is closed after Electron lifecycle setup", await modifierParent.executeJavaScript("!window.__failedPopup || window.__failedPopup.closed"));
+    }
 
     // Reproduce the payment pattern before other navigation tests.
     await cmd("navigate", { new_tab: true, url: `${base}/payment-parent` });

@@ -48,13 +48,24 @@ FlopsDesktop（Electron）**从来不是"纯前端"**：它同时是 **前端 UI
 
 ### 网页弹窗：保留原生 WindowProxy
 
-普通网页的 `window.open()` / `target=_blank` 走 `setWindowOpenHandler` 的 `allow + createWindow`：
-回调用 `new WebContentsView(options)` 接管 Electron 提供的 **`options.webContents`**，返回
-`view.webContents`，并沿用 passive、owner conversation 和 agent 时序归因规则。不能自己另造实体再
-返回 `deny`：那样虽然有标签，页面收到的却是 `null`，`w.location.href = paymentUrl` 会直接报错。
-也不能只拷贝 `options.webPreferences`；必须保留 Chromium 创建的实体、opener、POST 和 referrer。
+普通网页的弹窗走 `setWindowOpenHandler` 的 `allow + createWindow`，但 Electron 40 有两条不同路径：
 
-原生弹窗由 Chromium 发起首次导航，不跑普通标签的 `bootstrapWindow`（否则会覆盖站点导航）。
+- `window.open()` / 普通 `target=_blank` / 普通 POST 开窗：回调提供真实 guest WebContents。
+  通过 `webContents.fromId(id) === guest` 验证后，只将明确的 `webContents` 和 `webPreferences`
+  字段传给 WebContentsView，返回同一个 `view.webContents`；保留原生 WindowProxy / opener。
+- Cmd/中键/Shift 点击（OpenURLFromTab，包括修饰键提交表单）：回调的 `webContents` 是 **undefined**。
+  不向构造器传这个字段，按既有安全配置创建 view，经 bootstrap 注册脚本后主动导航；从 handler 的
+  `referrer` / `postBody` 保留 httpReferrer、postData 和 Content-Type（含 multipart boundary）。
+  bootstrap 期间若用户明确改了目标地址，则丢弃原 POST 参数，避免向新地址重发请求体。
+
+**不能整包传入 BrowserWindowConstructorOptions**：即便只是显式存在的 `webContents: undefined`，
+WebContentsView 也会类型校验失败。也不能把真实 guest 替换成另一个实体，否则 Electron 会拒绝，
+原生 WindowProxy 关系也会丢失。passive、owner conversation 和 agent 时序归因规则沿用原实现。
+
+handler 异常返回 deny；createWindow 回调异常另行捕获。后者不能返回 `{action:'deny'}`：有 guest
+时必须先返回原实体让 Electron 完成生命周期绑定，再异步关闭清理；无 guest 时取消建窗即可。
+
+有 guest 的弹窗由 Chromium 发起首次导航，不跑普通标签的 bootstrap（否则会覆盖站点导航）。
 它使用同一 sandbox preload，通过限定在该 WebContents 主 frame 的同步 IPC 取回本窗三份既有脚本，
 在 preload 阶段执行；CDP 注册及晚注入兜底仍保留。这个内部 IPC 不暴露给网页，也不是 browser 中继命令。
 `window.close()` 后清理实体与标签；子标签可以独立于 opener 存活。显式 `noopener` 仍遵循浏览器语义，
@@ -63,6 +74,7 @@ FlopsDesktop（Electron）**从来不是"纯前端"**：它同时是 **前端 UI
 默认页搜索继续走 `openFromNewtab` 的本机副本消费逻辑；外壳页面的 `externalUrlGuard` 仍负责外链改道，
 不套用网页弹窗策略。回归探针：`scripts/test-cobrowser-injection.js`，覆盖返回值、location、opener、
 postMessage、close、POST、命名复用、noopener、passive 生命周期、agent 前台规则和 document-start 注入。
+另用真实 CDP 鼠标输入覆盖 Cmd/中键/Cmd+Shift/Shift 点击、两类 POST 编码，以及两条路径的挂载失败。
 
 ### object 与 session：同一个窗口的两个层次
 

@@ -28,6 +28,7 @@ const {
   app,
   BrowserWindow,
   WebContentsView,
+  webContents: electronWebContents,
   protocol,
   session,
   Menu,
@@ -3680,14 +3681,36 @@ function browserPagePreferences() {
   };
 }
 
-function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions }) {
+function isLiveWebContents(contents) {
+  try {
+    return !!contents && electronWebContents.fromId(contents.id) === contents && !contents.isDestroyed();
+  } catch { return false; }
+}
+
+function popupNavigationOptions({ referrer, postBody }) {
+  return {
+    ...(referrer ? { httpReferrer: referrer } : {}),
+    ...(postBody ? {
+      postData: postBody.data,
+      extraHeaders: `content-type: ${postBody.contentType}${postBody.boundary ? `; boundary=${postBody.boundary}` : ""}`,
+    } : {}),
+  };
+}
+
+function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, navigationOptions }) {
   const passwords = ensurePasswordManager();
   const mainWin = getMainWindow();
   if (!mainWin) throw new Error("main window not available");
 
-  // Native popups already have a Chromium-created WebContents and WindowProxy.
-  // Adopt it, including its opener/navigation/referrer/POST state; never replace it.
-  const view = new WebContentsView(popupOptions || { webPreferences: browserPagePreferences() });
+  // window.open supplies a live guest; OpenURLFromTab (Cmd/middle click) does not.
+  // Never pass BrowserWindowConstructorOptions wholesale: even an explicitly
+  // undefined webContents property makes WebContentsView's type check throw.
+  const guest = popupOptions?.webContents;
+  if (guest != null && !isLiveWebContents(guest)) throw new Error("invalid popup WebContents");
+  const view = new WebContentsView({
+    ...(guest ? { webContents: guest } : {}),
+    webPreferences: { ...popupOptions?.webPreferences, ...browserPagePreferences() },
+  });
 
   passwords.bind(view.webContents);
   const id = presetId || newWindowObjectId();
@@ -3792,30 +3815,59 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions })
   // 被动窗口：站点 window.open / target=_blank → 不弹独立 OS 窗口，纳入注册表作为“被动窗口”，
   // 客观归属本机，主观第一归属沿用父窗的 owner 对话，并挂进该对话的窗口列 + 设为活动。
   try {
-    wc.setWindowOpenHandler(({ url: openUrl }) => {
-      if (isDefaultPageWindow(win) && openUrl && openUrl !== "about:blank") {
-        // The local home replica is consumed; preserve that explicit search path.
-        openFromNewtab(win, openUrl);
+    wc.setWindowOpenHandler((details) => {
+      try {
+        const { url: openUrl } = details;
+        if (!getMainWindow() || wc.isDestroyed()) return { action: "deny" };
+        if (isDefaultPageWindow(win) && openUrl && openUrl !== "about:blank") {
+          // The local home replica is consumed; preserve that explicit search path.
+          openFromNewtab(win, openUrl);
+          return { action: "deny" };
+        }
+        const ownerKey = groupKeyOf(win.ownerConversationId);
+        const origin = agentJustActed(convs.get(ownerKey)) ? "agent" : "user";
+        return {
+          action: "allow",
+          outlivesOpener: true,
+          overrideBrowserWindowOptions: { webPreferences: browserPagePreferences() },
+          createWindow: (options) => {
+            let child;
+            let guest;
+            try {
+              guest = options?.webContents;
+              child = createWindow({
+                ownerConvId: win.ownerConversationId,
+                url: openUrl || "about:blank",
+                passive: true,
+                popupOptions: options,
+                navigationOptions: popupNavigationOptions(details),
+              });
+              attachWindowToConv(win.ownerConversationId, child.id, { active: true, origin });
+              broadcastConvState(ownerKey);
+              return child.view.webContents;
+            } catch (error) {
+              console.warn("[browser] popup creation failed", error?.message || "unknown error");
+              setImmediate(() => {
+                try {
+                  if (child) destroyWindow(child.id, { forget: true });
+                  else if (isLiveWebContents(guest)) guest.close();
+                } catch {}
+              });
+              // A createWindow callback cannot return {action:'deny'}. Electron
+              // requires the identical guest when one exists, then installs lifecycle
+              // listeners on it. Return it and defer close until that work completes.
+              if (isLiveWebContents(guest)) {
+                return guest;
+              }
+              // Electron 40's no-guest branch does not inspect the return value.
+              return undefined;
+            }
+          },
+        };
+      } catch (error) {
+        console.warn("[browser] popup request rejected", error?.message || "unknown error");
         return { action: "deny" };
       }
-      const ownerKey = groupKeyOf(win.ownerConversationId);
-      const origin = agentJustActed(convs.get(ownerKey)) ? "agent" : "user";
-      return {
-        action: "allow",
-        outlivesOpener: true,
-        overrideBrowserWindowOptions: { webPreferences: browserPagePreferences() },
-        createWindow: (options) => {
-          const child = createWindow({
-            ownerConvId: win.ownerConversationId,
-            url: openUrl || "about:blank",
-            passive: true,
-            popupOptions: options,
-          });
-          attachWindowToConv(win.ownerConversationId, child.id, { active: true, origin });
-          broadcastConvState(ownerKey);
-          return child.view.webContents;
-        },
-      };
     });
   } catch (_e) {}
 
@@ -3942,6 +3994,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions })
     deviceBarView.orderDirty = true;
   } catch (e) {
     windows.delete(id);
+    setImmediate(() => { try { wc.close(); } catch {} });
     throw e;
   }
 
@@ -3949,7 +4002,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions })
   applyZoom(win);
 
   const target = win.special === "newtab" ? HOME_URL : (url && String(url).trim() ? String(url).trim() : HOME_URL);
-  if (popupOptions) {
+  if (guest) {
     // Chromium owns the initial navigation (including about:blank then w.location).
     // Running bootstrapWindow here would overwrite it and break the WindowProxy.
     // Popup navigation cannot wait for asynchronous CDP registration. Its sandbox
@@ -3964,7 +4017,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions })
       if (windows.get(id) === win) destroyWindow(id, { forget: true });
     }));
   } else {
-    win._bootstrap = bootstrapWindow(win, target);
+    win._bootstrap = bootstrapWindow(win, target, navigationOptions);
   }
   markWindowDirty(id); // 先登记；url/title 由随后的 onNav 补齐
   return win;
@@ -4019,7 +4072,7 @@ async function installNewDocumentScripts(win) {
  *  bootstrap 未完成时它只把地址记成 override，由这里在注册完成后**只发一次**导航。
  *
  *  返回的 promise 在目标 URL **已发出**（不是已加载完）时 resolve，永不 reject。 */
-async function bootstrapWindow(win, target) {
+async function bootstrapWindow(win, target, navigationOptions) {
   const wc = win.view.webContents;
   let blankAborted = false;
   let navSeqAfterBlank = -1; // about:blank 加载完时的导航计数；-1 = 没走到那一步
@@ -4057,7 +4110,7 @@ async function bootstrapWindow(win, target) {
     return;
   }
   try {
-    wc.loadURL(normalizeUrl(dest));
+    void wc.loadURL(normalizeUrl(dest), override ? undefined : navigationOptions).catch(() => {});
   } catch (_e) {}
 }
 
