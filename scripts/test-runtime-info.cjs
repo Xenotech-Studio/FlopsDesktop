@@ -35,3 +35,16 @@ const count = notifications;
 store.setSnapshot({ ok: true });
 assert.equal(notifications, count);
 console.log('runtimeInfo: stable summary / fresh complete snapshot / model priority / offline / unsubscribe passed');
+
+// Settings consumes the full executor snapshot, not local HTTP health alone.
+const settingsSource = fs.readFileSync('src/components/ExecuterTab.jsx', 'utf8');
+const helpers = settingsSource.slice(settingsSource.indexOf('function executorRegistrationIsFatal'), settingsSource.indexOf('const MAC_FS_SHIELD_TOOLTIP'));
+const cardState = vm.runInNewContext(helpers + '\nderiveExecutorCardState');
+for (const [registered, error, expected] of [[true, null, 'ready'], [false, 'server closed WebSocket', 'waiting'], [false, 'heartbeat pong timeout', 'waiting'], [false, 'Invalid token', 'error']]) {
+  store.setSnapshot({ runtime_up: true, executor: { registered, last_error: error, connection_state: registered ? 'connected' : 'reconnecting', retry_in_seconds: 4 } });
+  const executor = store.getSnapshot().executor;
+  assert.equal(cardState({ runtimeUp: true, execReg: executor.registered, executorLastError: executor.last_error }), expected);
+  assert.equal(executor.retry_in_seconds, 4);
+}
+assert.ok(settingsSource.includes('Core ↔ 服务器已断开（重连中'));
+console.log('executor settings: local core up does not hide upstream disconnect; retry state propagated');

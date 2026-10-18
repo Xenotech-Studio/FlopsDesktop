@@ -7,6 +7,7 @@ import socket
 import sys
 import threading
 import time
+import builtins
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional
 
@@ -21,6 +22,14 @@ from ..shared.core_version import read_core_version_string
 from .result_outbox import get_outbox
 
 
+def print(*args, **kwargs):
+    """A detached core must survive the launcher's closed stderr pipe."""
+    try:
+        builtins.print(*args, **kwargs)
+    except (OSError, ValueError):
+        pass
+
+
 def _ws_url_from_base(base_url: str) -> str:
     base = base_url.rstrip("/").replace("https://", "wss://").replace("http://", "ws://")
     return base + "/api/ws/executor"
@@ -28,6 +37,10 @@ def _ws_url_from_base(base_url: str) -> str:
 
 class ExecutorRemote:
     """WebSocket 客户端：连接 server，首条 auth，之后接收 run_tool、回复 stream_chunk + result。"""
+
+    HEARTBEAT_INTERVAL = 20.0
+    HEARTBEAT_TIMEOUT = 10.0
+    RETRY_MAX = 30.0
 
     def run_ws_loop(
         self,
@@ -52,6 +65,8 @@ class ExecutorRemote:
         resolve_file_path: Optional[Callable[[str], Any]] = None,
         on_terminal_message: Optional[Callable[[Dict[str, Any]], None]] = None,
         set_terminal_event_sender: Optional[Callable[[Optional[Callable[[Dict[str, Any]], None]]], None]] = None,
+        get_connection_config: Optional[Callable[[], Dict[str, Any]]] = None,
+        on_state: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> None:
         """
         在调用线程中运行 WebSocket 循环：连接、auth、收 run_tool 时调用 on_run_tool(..., send_meta, conversation_id)，
@@ -63,19 +78,42 @@ class ExecutorRemote:
         """
         if websocket is None:
             raise RuntimeError("websocket-client is required for executor. Install with: pip install websocket-client")
-        ws_url = _ws_url_from_base(base_url)
+        retry_delay = 1.0
+        attempt = 0
+        def retry(error):
+            nonlocal retry_delay
+            if on_disconnected:
+                on_disconnected(str(error))
+            if on_state:
+                on_state({"connection_state": "reconnecting", "retry_attempt": attempt,
+                          "retry_in_seconds": retry_delay, "last_error": str(error)})
+            print(f"[executor] reconnect in {retry_delay:g}s (attempt={attempt})", file=sys.stderr)
+            (stop_event or threading.Event()).wait(retry_delay)
+            retry_delay = min(retry_delay * 2, self.RETRY_MAX)
         while stop_event is None or not stop_event.is_set():
+            attempt += 1
+            disconnect_reason = "disconnected"
+            file_streams = None
+            pool = None
             try:
+                if on_state:
+                    on_state({"connection_state": "connecting", "retry_attempt": attempt, "retry_in_seconds": 0})
+                if get_connection_config:
+                    current = get_connection_config()
+                    base_url = current["base_url"]
+                    access_token = current["access_token"]
+                    device_id = current.get("device_id", device_id)
+                    device_name = current.get("device_name", device_name)
+                    workspace_root = current.get("workspace_root", workspace_root)
+                if get_capabilities:
+                    capabilities = get_capabilities()
+                core_ver = read_core_version_string().strip()
+                ws_url = _ws_url_from_base(base_url)
                 ws = websocket.create_connection(ws_url, timeout=15)
             except Exception as e:
                 print(f"[executor] WebSocket connect failed: {e}", file=sys.stderr)
-                if on_disconnected:
-                    on_disconnected(str(e))
-                if stop_event and stop_event.is_set():
-                    return
-                time.sleep(3)
+                retry(e)
                 continue
-            core_ver = read_core_version_string().strip()
             auth = {
                 "type": "auth",
                 "access_token": access_token,
@@ -101,19 +139,19 @@ class ExecutorRemote:
                 if msg.get("type") == "auth_fail":
                     err = msg.get("error") or "auth failed"
                     print(f"[executor] Auth failed: {err}", file=sys.stderr)
-                    if on_disconnected:
-                        on_disconnected(err)
-                    ws.close()
-                    time.sleep(5)
-                    continue
+                    raise ConnectionError(err)
                 if msg.get("type") != "auth_ok":
                     print("[executor] Auth response unexpected, closing.", file=sys.stderr)
-                    ws.close()
-                    time.sleep(5)
-                    continue
+                    raise ConnectionError("unexpected auth response")
                 print(f"[executor] Connected (device_id={device_id}), server will show device online.", file=sys.stderr)
                 if on_connected:
                     on_connected()
+                if on_state:
+                    on_state({"connection_state": "connected", "retry_attempt": 0, "retry_in_seconds": 0, "last_error": None})
+                last_ping = time.monotonic()
+                last_sync = last_ping
+                pong_deadline = None
+                ping_payload = b"flops-core-heartbeat"
                 ws_send_lock = threading.Lock()
 
                 # 后台任务异步事件通道：bg_task_registry 等地方通过它向 server 推 task_finished。
@@ -266,15 +304,36 @@ class ExecutorRemote:
                         ws.send(json.dumps(payload))
                 file_streams = FileStreams(resolve_file_path, send_file_frame) if resolve_file_path else None
                 pool = ThreadPoolExecutor(max_workers=_EXECUTOR_POOL_MAX_WORKERS)
-                ws.settimeout(60)
+                ws.settimeout(1)
                 while stop_event is None or not stop_event.is_set():
+                    now = time.monotonic()
+                    if pong_deadline is not None and now >= pong_deadline:
+                        raise ConnectionError("heartbeat pong timeout")
+                    if now - last_ping >= self.HEARTBEAT_INTERVAL and pong_deadline is None:
+                        with ws_send_lock:
+                            ws.ping(ping_payload)
+                        last_ping = now
+                        pong_deadline = now + self.HEARTBEAT_TIMEOUT
                     try:
-                        raw = ws.recv()
-                    except socket.timeout:
-                        _send_executor_sync_payloads()
+                        opcode, raw = ws.recv_data(control_frame=True)
+                    except (socket.timeout, websocket.WebSocketTimeoutException):
                         continue
-                    except Exception:
-                        break
+                    if opcode == websocket.ABNF.OPCODE_CLOSE:
+                        raise ConnectionError("server closed WebSocket")
+                    if opcode == websocket.ABNF.OPCODE_PONG:
+                        if raw == ping_payload:
+                            pong_deadline = None
+                            # Only a healthy connection resets exponential backoff.
+                            retry_delay = 1.0
+                            attempt = 0
+                            if time.monotonic() - last_sync >= 60:
+                                _send_executor_sync_payloads()
+                                last_sync = time.monotonic()
+                        continue
+                    if opcode != websocket.ABNF.OPCODE_TEXT:
+                        continue
+                    if isinstance(raw, bytes):
+                        raw = raw.decode("utf-8")
                     try:
                         data = json.loads(raw) if isinstance(raw, str) else {}
                     except json.JSONDecodeError:
@@ -365,16 +424,16 @@ class ExecutorRemote:
                             ws.send(json.dumps({"type": "failed", "task_id": task_id, "error": "missing task_id or tool_name"}))
                         continue
                     pool.submit(_run_one_tool, task_id, tool_name, arguments, conv_id)
-                if file_streams:
-                    file_streams.close()
-                pool.shutdown(wait=False)
             except Exception as e:
                 print(f"[executor] Disconnected: {e}", file=sys.stderr)
-                if on_disconnected:
-                    on_disconnected(str(e))
+                disconnect_reason = str(e)
             finally:
-                if "file_streams" in locals() and file_streams:
+                if on_disconnected:
+                    on_disconnected(disconnect_reason)
+                if file_streams:
                     file_streams.close()
+                if pool is not None:
+                    pool.shutdown(wait=False)
                 # 断线先解绑 async event sender，避免守护线程对已关闭 socket 发送
                 if set_async_event_sender:
                     try:
@@ -392,4 +451,4 @@ class ExecutorRemote:
                     pass
             if stop_event and stop_event.is_set():
                 return
-            time.sleep(2)
+            retry(disconnect_reason)

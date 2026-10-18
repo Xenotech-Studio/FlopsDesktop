@@ -1146,6 +1146,9 @@ class RuntimeService:
         self.executor_remote = ExecutorRemote()
         self._executor_state: Dict[str, Any] = {
             "registered": False,
+            "connection_state": "starting",
+            "retry_attempt": 0,
+            "retry_in_seconds": 0,
             "last_success_at": None,
             "last_attempt_at": None,
             "last_error": None,
@@ -1301,6 +1304,23 @@ class RuntimeService:
         with self._executor_lock:
             self._executor_state["registered"] = registered
             self._executor_state["last_error"] = last_error
+            self._executor_state["connection_state"] = "connected" if registered else "reconnecting"
+            if registered:
+                self._executor_state["last_success_at"] = time.time()
+
+    def _update_executor_connection_state(self, state: Dict[str, Any]) -> None:
+        with self._executor_lock:
+            self._executor_state.update(state)
+            self._executor_state["registered"] = state.get("connection_state") == "connected"
+            self._executor_state["last_attempt_at"] = time.time()
+
+    def _executor_connection_config(self) -> Dict[str, Any]:
+        session = self.store.load()
+        if not session:
+            raise RuntimeError("no session; waiting for login")
+        device = self._device_info()
+        return {"base_url": session.server_base_url, "access_token": session.access_token,
+                "device_id": device["device_id"], "device_name": device["device_name"], "workspace_root": device["workspace_root"]}
 
     def login(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         user_id = (payload.get("user_id") or "").strip()
@@ -7822,11 +7842,13 @@ class RuntimeService:
 
         def _loop() -> None:
             import sys
+            from ...executor.remote import print
             print("[executor] Background thread started, checking session ...", file=sys.stderr)
             _no_session_log_ts: Optional[float] = None
             while not self._stop_event.is_set():
                 session = self.store.load()
                 if not session:
+                    self._update_executor_connection_state({"connection_state": "waiting_for_login", "retry_in_seconds": 5})
                     import sys
                     import time as _time
                     now = _time.time()
@@ -7901,15 +7923,30 @@ class RuntimeService:
                         resolve_file_path=self._resolve_workspace_path,
                         on_terminal_message=get_terminal_manager().handle_message,
                         set_terminal_event_sender=get_terminal_manager().set_sender,
+                        get_connection_config=self._executor_connection_config,
+                        on_state=self._update_executor_connection_state,
                     )
                 except Exception as e:
                     import sys
+                    self._set_executor_state(False, str(e))
                     print(f"[executor] Error in WS loop: {e}", file=sys.stderr)
                 if self._stop_event.is_set():
                     return
-                time.sleep(3)
+                self._stop_event.wait(3)
 
-        self._executor_thread = threading.Thread(target=_loop, name="executor-ws", daemon=True)
+        def _supervise() -> None:
+            # Session/config IO and callbacks must not permanently kill presence.
+            from ...executor.remote import print
+            while not self._stop_event.is_set():
+                try:
+                    _loop()
+                except Exception as exc:
+                    self._set_executor_state(False, str(exc))
+                    print(f"[executor] supervisor restarting after: {exc}", file=sys.stderr)
+                    self._stop_event.wait(3)
+            self._update_executor_connection_state({"connection_state": "stopped", "retry_in_seconds": 0})
+
+        self._executor_thread = threading.Thread(target=_supervise, name="executor-ws", daemon=True)
         self._executor_thread.start()
 
     def stop_executor_presence_loop(self) -> None:

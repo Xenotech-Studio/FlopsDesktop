@@ -173,13 +173,14 @@ export default function ExecuterTab({
 
   const executorTooltipValue = useMemo(() => {
     if (!runtimeUp) return "—（Core 未运行时不上报）";
-    if (execReg) return "已注册";
+    if (execReg) return "Core ↔ 服务器已连接（已注册）";
     if (executorLastError && executorRegistrationIsFatal(executorLastError)) {
       return `异常 · ${String(executorLastError)}`;
     }
-    if (executorLastError) return `待注册 · ${String(executorLastError)}`;
+    if (runtimeInfo?.executor?.connection_state === "reconnecting") return `Core ↔ 服务器已断开（重连中，${runtimeInfo.executor.retry_in_seconds || 1}s 后重试）`;
+    if (executorLastError) return `Core ↔ 服务器未连接 · ${String(executorLastError)}`;
     return "待注册（连接中…）";
-  }, [runtimeUp, execReg, executorLastError]);
+  }, [runtimeUp, execReg, executorLastError, runtimeInfo?.executor?.connection_state, runtimeInfo?.executor?.retry_in_seconds]);
 
   const dash = "--";
 
