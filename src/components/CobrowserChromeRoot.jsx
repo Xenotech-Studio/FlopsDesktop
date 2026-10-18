@@ -39,6 +39,17 @@ function nearestZoomIndex(z) {
 }
 
 const CSS = `
+:root {
+  --cbchrome-bg: #fff;
+  --cbchrome-bg-muted: #f3f4f6;
+  --cbchrome-text: #262626;
+  --cbchrome-muted: #737373;
+  --cbchrome-subtle: #999;
+  --cbchrome-border: rgba(0,0,0,.08);
+  --cbchrome-border-strong: #d7d7d7;
+  --cbchrome-hover: rgba(0,0,0,.06);
+  --cbchrome-hover-strong: rgba(0,0,0,.08);
+}
 :root, html, body, #root { background: transparent !important; margin: 0; padding: 0; height: 100%; }
 /* 这条 view 比菜单本体大一圈（主进程 CHROME_SHADOW_PAD），多出来的那圈是给 box-shadow 的
    —— WebContentsView 把内容裁在自己的 bounds 里，view 只包住盒子的话阴影就被裁没了。
@@ -46,61 +57,66 @@ const CSS = `
 .cbchrome-pad { position: fixed; inset: 0; }
 .cbchrome-menu {
   position: fixed; top: var(--cbchrome-pad, 28px); right: var(--cbchrome-pad, 28px); padding: 6px;
-  border-radius: 12px; background: #fff; color: #262626;
-  border: 1px solid rgba(0,0,0,.08); box-shadow: 0 8px 28px rgba(0,0,0,.18);
+  border-radius: 12px; background: var(--cbchrome-bg); color: var(--cbchrome-text);
+  border: 1px solid var(--cbchrome-border); box-shadow: 0 8px 28px rgba(0,0,0,.18);
   font: 13px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   -webkit-user-select: none; user-select: none;
 }
 .cbchrome-row { display: flex; align-items: center; gap: 8px; padding: 2px 4px; }
-.cbchrome-lbl { color: #737373; font-size: 12px; margin-right: 2px; }
-.cbchrome-ctrl { display: flex; align-items: center; gap: 2px; background: #f3f4f6; border-radius: 999px; padding: 2px; }
-.cbchrome-btn { width: 28px; height: 28px; border: 0; border-radius: 999px; background: transparent; color: #262626; font-size: 15px; line-height: 0; cursor: pointer; }
-.cbchrome-btn:hover:not(:disabled) { background: rgba(0,0,0,.08); }
+.cbchrome-lbl { color: var(--cbchrome-muted); font-size: 12px; margin-right: 2px; }
+.cbchrome-ctrl { display: flex; align-items: center; gap: 2px; background: var(--cbchrome-bg-muted); border-radius: 999px; padding: 2px; }
+.cbchrome-btn { width: 28px; height: 28px; border: 0; border-radius: 999px; background: transparent; color: var(--cbchrome-text); font-size: 15px; line-height: 0; cursor: pointer; }
+.cbchrome-btn:hover:not(:disabled) { background: var(--cbchrome-hover-strong); }
 .cbchrome-btn:disabled { opacity: .4; cursor: default; }
-.cbchrome-val { min-width: 52px; height: 28px; border: 0; border-radius: 999px; background: transparent; color: #262626; font-size: 12px; cursor: pointer; }
-.cbchrome-val:hover { background: rgba(0,0,0,.08); }
-.cbchrome-sep { height: 1px; margin: 4px 6px; background: rgba(0,0,0,.08); }
-.cbchrome-item { display: block; width: 100%; height: 28px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; color: #262626; font-size: 12px; text-align: left; cursor: pointer; }
-.cbchrome-item:hover { background: rgba(0,0,0,.06); }
-.cbchrome-bookmark { padding: 14px; min-width: 0; }
-.cbchrome-title { font-weight: 650; font-size: 14px; margin: 0 0 10px; }
-.cbchrome-input { box-sizing: border-box; width: 100%; height: 32px; border: 1px solid #d7d7d7; border-radius: 8px; padding: 0 10px; color: inherit; background: transparent; outline: none; }
-.cbchrome-input:focus { border-color: #1a73e8; box-shadow: 0 0 0 2px rgba(26,115,232,.15); }
-.cbchrome-url { margin-top: 7px; color: #777; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cbchrome-actions { display: flex; justify-content: flex-end; gap: 7px; margin-top: 12px; }
-.cbchrome-action { height: 30px; border: 0; border-radius: 8px; padding: 0 12px; cursor: pointer; color: #333; background: #eee; }
-.cbchrome-action.primary { color: #fff; background: #1a73e8; }
+.cbchrome-val { min-width: 52px; height: 28px; border: 0; border-radius: 999px; background: transparent; color: var(--cbchrome-text); font-size: 12px; cursor: pointer; }
+.cbchrome-val:hover { background: var(--cbchrome-hover-strong); }
+.cbchrome-sep { height: 1px; margin: 4px 6px; background: var(--cbchrome-border); }
+.cbchrome-item { display: block; width: 100%; height: 28px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; color: var(--cbchrome-text); font-size: 12px; text-align: left; cursor: pointer; }
+.cbchrome-item:hover { background: var(--cbchrome-hover); }
+.cbchrome-bookmark { min-width: 0; }
+.cbchrome-title { height: 28px; display: flex; align-items: center; padding: 0 10px; font-size: 12px; font-weight: 600; }
+.cbchrome-input { box-sizing: border-box; width: 100%; height: 30px; border: 1px solid transparent; border-radius: 8px; padding: 0 10px; color: var(--cbchrome-text); background: var(--cbchrome-bg-muted); font: inherit; font-size: 12px; outline: none; }
+.cbchrome-input::placeholder { color: var(--cbchrome-muted); }
+.cbchrome-input:focus { background: var(--cbchrome-bg); border-color: var(--cbchrome-border-strong); }
+.cbchrome-url { margin: 6px 10px 0; color: var(--cbchrome-muted); font-size: 11px; line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cbchrome-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 8px; padding: 6px 4px 0; border-top: 1px solid var(--cbchrome-border); }
+.cbchrome-action { height: 28px; border: 1px solid var(--cbchrome-border-strong); border-radius: 999px; padding: 0 12px; cursor: pointer; color: var(--cbchrome-text); background: var(--cbchrome-bg-muted); font: inherit; font-size: 12px; }
+.cbchrome-action:hover:not(:disabled) { background: var(--cbchrome-bg); }
+.cbchrome-action.primary { font-weight: 600; background: var(--cbchrome-bg-muted); border-color: var(--cbchrome-muted); }
+.cbchrome-action:disabled { opacity: .45; cursor: default; }
 .cbchrome-action.danger { color: #b42318; margin-right: auto; }
 .cbchrome-error { margin-top: 8px; color: #b42318; font-size: 11px; }
-.cbchrome-list { display: flex; flex-direction: column; box-sizing: border-box; height: 100%; padding: 14px; }
-.cbchrome-list-scroll { min-height: 0; overflow: auto; margin-top: 9px; }
-.cbchrome-bookmark-row { display: flex; align-items: center; gap: 8px; width: 100%; border: 0; border-radius: 8px; padding: 8px; background: transparent; color: inherit; text-align: left; cursor: pointer; }
-.cbchrome-bookmark-row:hover { background: rgba(0,0,0,.06); }
+.cbchrome-list { display: flex; flex-direction: column; box-sizing: border-box; height: 100%; }
+.cbchrome-list .cbchrome-input { flex: 0 0 auto; }
+.cbchrome-list-scroll { min-height: 0; overflow: auto; margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--cbchrome-border); }
+.cbchrome-bookmark-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 42px; border: 0; border-radius: 8px; padding: 5px 8px 5px 10px; background: transparent; color: inherit; text-align: left; cursor: pointer; }
+.cbchrome-bookmark-row:hover { background: var(--cbchrome-hover); }
 .cbchrome-bookmark-copy { min-width: 0; flex: 1; }
 .cbchrome-bookmark-name, .cbchrome-bookmark-url { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cbchrome-bookmark-name { font-size: 12px; font-weight: 600; }
-.cbchrome-bookmark-url { color: #777; font-size: 10px; margin-top: 3px; }
-.cbchrome-delete { border: 0; border-radius: 7px; background: transparent; color: #999; cursor: pointer; padding: 6px; }
+.cbchrome-bookmark-name { font-size: 12px; font-weight: 500; line-height: 1.25; }
+.cbchrome-bookmark-url { color: var(--cbchrome-muted); font-size: 10px; line-height: 1.25; margin-top: 2px; }
+.cbchrome-delete { border: 0; border-radius: 999px; background: transparent; color: var(--cbchrome-subtle); cursor: pointer; width: 26px; height: 26px; padding: 0; }
 .cbchrome-delete:hover { background: rgba(180,35,24,.1); color: #b42318; }
 /* 代理情景：一行一个，当前那条打勾。表由主进程随 present 下发（真源在 main/cobrowserProxy.js）。 */
-.cbchrome-proxy { display: flex; align-items: center; gap: 8px; width: 100%; height: 30px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; color: #262626; font-size: 12px; text-align: left; cursor: pointer; }
-.cbchrome-proxy:hover { background: rgba(0,0,0,.06); }
+.cbchrome-proxy { display: flex; align-items: center; gap: 8px; width: 100%; height: 30px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; color: var(--cbchrome-text); font-size: 12px; text-align: left; cursor: pointer; }
+.cbchrome-proxy:hover { background: var(--cbchrome-hover); }
 .cbchrome-proxy .dot { width: 8px; height: 8px; border-radius: 999px; background: #c4c4c4; flex: 0 0 auto; }
 .cbchrome-proxy.is-on { font-weight: 600; }
 .cbchrome-proxy.is-on .dot { background: #1a73e8; }
 .cbchrome-proxy .grow { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cbchrome-proxy .kind { color: #8a8a8a; font-size: 11px; }
+.cbchrome-proxy .kind { color: var(--cbchrome-muted); font-size: 11px; }
 @media (prefers-color-scheme: dark) {
-  .cbchrome-menu { background: #1e1e1e; color: #ededed; border-color: rgba(255,255,255,.12); }
-  .cbchrome-ctrl { background: #2a2a2a; }
-  .cbchrome-btn, .cbchrome-val, .cbchrome-item, .cbchrome-proxy { color: #ededed; }
-  .cbchrome-proxy:hover { background: rgba(255,255,255,.10); }
-  .cbchrome-btn:hover:not(:disabled), .cbchrome-val:hover, .cbchrome-item:hover { background: rgba(255,255,255,.10); }
-  .cbchrome-sep { background: rgba(255,255,255,.12); }
-  .cbchrome-input { border-color: #4a4a4a; }
-  .cbchrome-action { background: #333; color: #eee; }
-  .cbchrome-action.primary { background: #1a73e8; color: #fff; }
-  .cbchrome-bookmark-row:hover { background: rgba(255,255,255,.10); }
+  :root {
+    --cbchrome-bg: #1e1e1e;
+    --cbchrome-bg-muted: #2a2a2a;
+    --cbchrome-text: #ededed;
+    --cbchrome-muted: #a3a3a3;
+    --cbchrome-subtle: #8a8a8a;
+    --cbchrome-border: rgba(255,255,255,.12);
+    --cbchrome-border-strong: #4a4a4a;
+    --cbchrome-hover: rgba(255,255,255,.10);
+    --cbchrome-hover-strong: rgba(255,255,255,.10);
+  }
 }
 `;
 
