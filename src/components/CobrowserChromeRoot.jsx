@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import CobrowserSettingsModal from "./CobrowserSettingsModal.jsx";
 
 /**
@@ -73,12 +73,13 @@ const CSS = `
 .cbchrome-sep { height: 1px; margin: 4px 6px; background: var(--cbchrome-border); }
 .cbchrome-item { display: block; width: 100%; height: 28px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; color: var(--cbchrome-text); font-size: 12px; text-align: left; cursor: pointer; }
 .cbchrome-item:hover { background: var(--cbchrome-hover); }
-.cbchrome-bookmark { min-width: 0; }
+.cbchrome-bookmark { box-sizing: border-box; width: calc(100% - 2 * var(--cbchrome-pad, 28px)); min-width: 0; }
 .cbchrome-title { height: 28px; display: flex; align-items: center; padding: 0 10px; font-size: 12px; font-weight: 600; }
-.cbchrome-input { box-sizing: border-box; width: 100%; height: 30px; border: 1px solid transparent; border-radius: 8px; padding: 0 10px; color: var(--cbchrome-text); background: var(--cbchrome-bg-muted); font: inherit; font-size: 12px; outline: none; }
+.cbchrome-input { box-sizing: border-box; width: 100%; min-width: 0; height: 30px; border: 1px solid transparent; border-radius: 8px; padding: 0 10px; color: var(--cbchrome-text); background: var(--cbchrome-bg-muted); font: inherit; font-size: 12px; outline: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: ltr; }
 .cbchrome-input::placeholder { color: var(--cbchrome-muted); }
 .cbchrome-input:focus { background: var(--cbchrome-bg); border-color: var(--cbchrome-border-strong); }
 .cbchrome-url { margin: 6px 10px 0; color: var(--cbchrome-muted); font-size: 11px; line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cbchrome-url-input { display: block; box-sizing: border-box; width: calc(100% - 20px); min-width: 0; height: 20px; border: 0; padding: 0; outline: none; background: transparent; direction: ltr; text-overflow: clip; }
 .cbchrome-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 8px; padding: 6px 4px 0; border-top: 1px solid var(--cbchrome-border); }
 .cbchrome-action { height: 28px; border: 1px solid var(--cbchrome-border-strong); border-radius: 999px; padding: 0 12px; cursor: pointer; color: var(--cbchrome-text); background: var(--cbchrome-bg-muted); font: inherit; font-size: 12px; }
 .cbchrome-action:hover:not(:disabled) { background: var(--cbchrome-bg); }
@@ -271,6 +272,8 @@ export default function CobrowserChromeRoot() {
   const [bookmarkMessage, setBookmarkMessage] = useState("");
   const [bookmarkTitle, setBookmarkTitle] = useState("");
   const [bookmarkQuery, setBookmarkQuery] = useState("");
+  const bookmarkTitleRef = useRef(null);
+  const bookmarkUrlRef = useRef(null);
   const activePage = (present && present.activePage) || null;
   const currentBookmark = activePage ? bookmarks.find((x) => x.url === activePage.url) : null;
 
@@ -293,6 +296,13 @@ export default function CobrowserChromeRoot() {
   useEffect(() => {
     if (mode !== "bookmark" || !activePage) return;
     setBookmarkTitle(currentBookmark?.title || activePage.title || activePage.url || "");
+    requestAnimationFrame(() => {
+      const titleInput = bookmarkTitleRef.current;
+      const urlInput = bookmarkUrlRef.current;
+      try { titleInput?.setSelectionRange(0, 0); } catch (_e) {}
+      if (titleInput) titleInput.scrollLeft = 0;
+      if (urlInput) urlInput.scrollLeft = 0;
+    });
   }, [mode, activePage?.url, activePage?.title, currentBookmark?.id]);
 
   const saveBookmark = useCallback(async () => {
@@ -339,8 +349,8 @@ export default function CobrowserChromeRoot() {
   if (mode === "bookmark") {
     return <>{styleTag}<div className="cbchrome-pad" onMouseDown={dismiss} /><div className="cbchrome-menu cbchrome-bookmark">
       <div className="cbchrome-title">{currentBookmark ? "编辑收藏" : "添加收藏"}</div>
-      <input className="cbchrome-input" autoFocus value={bookmarkTitle} onChange={(e) => setBookmarkTitle(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") void saveBookmark(); }} placeholder="名称" />
-      <div className="cbchrome-url" title={activePage?.url || ""}>{activePage?.url || "当前页面不可收藏"}</div>
+      <input ref={bookmarkTitleRef} className="cbchrome-input" value={bookmarkTitle} onChange={(e) => setBookmarkTitle(e.target.value)} onBlur={(e) => { e.currentTarget.scrollLeft = 0; }} onKeyDown={(e) => { if (e.key === "Enter") void saveBookmark(); }} placeholder="名称" />
+      <input ref={bookmarkUrlRef} className="cbchrome-url cbchrome-url-input" readOnly value={activePage?.url || "当前页面不可收藏"} title={activePage?.url || ""} onBlur={(e) => { e.currentTarget.scrollLeft = 0; }} aria-label="网址" />
       {bookmarkMessage ? <div className="cbchrome-error">{bookmarkMessage}</div> : null}
       <div className="cbchrome-actions">
         {currentBookmark ? <button className="cbchrome-action danger" type="button" onClick={() => void deleteBookmark(currentBookmark, true)}>删除</button> : null}

@@ -2460,6 +2460,7 @@ const CHROME_MENU_BASE_H = 88; // ⋮ 菜单：缩放一行 + 分隔线 + 设置
 // 代理下拉是固定三项（直连 / 走代理 / 自动切换）+ 分隔线 + 「设置…」：
 // 3×30 + 9 + 30 + 上下 padding —— 这条 view 是透明的，覆盖多大就吃多大点击，不能给多。
 const CHROME_PROXY_H = 3 * 30 + 9 + 30 + 12;
+const CHROME_BOOKMARK_W = 420;
 const CHROME_BOOKMARK_H = 172;
 const CHROME_BOOKMARKS_W = 420;
 const CHROME_BOOKMARKS_H = 480;
@@ -3038,7 +3039,8 @@ function chromeBoundsFor(rect, mode) {
   if (mode === "settings") {
     return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
   }
-  const w = Math.min(mode === "bookmarks" ? CHROME_BOOKMARKS_W : CHROME_MENU_W, rect.width);
+  const desiredW = mode === "bookmark" ? CHROME_BOOKMARK_W : mode === "bookmarks" ? CHROME_BOOKMARKS_W : CHROME_MENU_W;
+  const w = Math.min(desiredW, rect.width);
   const desiredH = mode === "proxy" ? CHROME_PROXY_H : mode === "bookmark" ? CHROME_BOOKMARK_H : mode === "bookmarks" ? CHROME_BOOKMARKS_H : CHROME_MENU_BASE_H;
   const h = Math.min(desiredH, rect.height);
   // 代理下拉挂在**触发它的那颗按钮**下面（外壳把按钮右缘的 x 传过来）；⋮ 菜单照旧右对齐视口。
