@@ -3784,7 +3784,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     _bootstrapDone: false,
     /** bootstrap 期间被 requestNavigation 记下的地址：注册完成后由 bootstrap 代为发出（替代建窗时的目标）。 */
     _pendingNavUrl: null,
-    /** Page.addScriptToEvaluateOnNewDocument 三份脚本**全部确认注册**的时刻；0 = 尚未 / 失败。
+    /** Page.addScriptToEvaluateOnNewDocument 的脚本**全部确认注册**的时刻；0 = 尚未 / 失败。
      *  did-navigate 的兜底补注入据此判断该文档是否已被 CDP 注册覆盖（见 createWindow 里那段监听）。 */
     _newDocScriptsAt: 0,
     /** 最近一次顶层非同文档导航的**发起**时刻（did-start-navigation）。与 _newDocScriptsAt 比较：
@@ -3836,7 +3836,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   wc.on("render-process-gone", () => externalRequests.abort(win.id, true));
 
   // 被动窗口：站点 window.open / target=_blank → 不弹独立 OS 窗口，纳入注册表作为“被动窗口”，
-  // 客观归属本机，主观第一归属沿用父窗的 owner 对话，并挂进该对话的窗口列 + 设为活动。
+  // 客观归属本机，主观第一归属沿用父窗的 owner 对话；挂进窗口列，按 disposition 决定是否前台。
   try {
     wc.setWindowOpenHandler((details) => {
       try {
@@ -3865,7 +3865,11 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
                 popupOptions: options,
                 navigationOptions: popupNavigationOptions(details),
               });
-              attachWindowToConv(win.ownerConversationId, child.id, { active: true, origin });
+              // Cmd/middle-click requests a background tab: keep the user's
+              // current view selected. Agent popups still advance its own pointer;
+              // follow mode independently decides whether the user sees that tab.
+              const active = origin === "agent" || details.disposition !== "background-tab";
+              attachWindowToConv(win.ownerConversationId, child.id, { active, origin });
               broadcastConvState(ownerKey);
               return child.view.webContents;
             } catch (error) {
@@ -4046,18 +4050,42 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   return win;
 }
 
-/** 注入到每个新文档的三份脚本（document-start，早于页面脚本）。顺序即注册顺序。
+// Keep native modified-link gestures out of SPA click/auxclick routers. Some
+// sites remember keydown rather than checking the click's modifiers: if focus
+// arrived with Command already held, they pushState AND open a native tab.
+// will-navigate cannot cancel pushState. Stop only propagation, NOT the default
+// action, so Chromium still owns target/referrer/noopener and popup disposition.
+// No window.open/history replacement; ordinary clicks and non-links are untouched.
+const MODIFIED_LINK_GESTURE_JS = `(() => {
+  if (window.__flopsModifiedLinkInstalled) return;
+  window.__flopsModifiedLinkInstalled = true;
+  const preserveNativeLink = (event) => {
+    if (!event.isTrusted || event.defaultPrevented || event.altKey) return;
+    const modifiedLeft = event.button === 0 && (event.shiftKey || ${process.platform === "darwin" ? "event.metaKey" : "event.ctrlKey"});
+    if (!modifiedLeft && event.button !== 1) return;
+    const link = event.composedPath().find(node =>
+      node && (node.localName === 'a' || node.localName === 'area') && node.hasAttribute('href'));
+    if (!link || link.isContentEditable || link.hasAttribute('download')) return;
+    if (link.protocol !== 'http:' && link.protocol !== 'https:') return;
+    event.stopImmediatePropagation();
+  };
+  window.addEventListener('click', preserveNativeLink, true);
+  window.addEventListener('auxclick', preserveNativeLink, true);
+})();`;
+
+/** 注入到每个新文档的脚本（document-start，早于页面脚本）。顺序即注册顺序。
  *   · 对话框覆盖（alert/confirm/prompt → 我们自己的弹窗），见 DIALOG_OVERRIDE_JS；
  *   · 网页 → 外壳的公开 API（window.flops.showDocument），只装顶层 frame，见 WEB_API_JS；
  *   · 默认 color-scheme 兜底（不覆盖页面自己的声明），见 COLOR_SCHEME_DEFAULT_JS。
- *  三份都是幂等的（各自有 installed 标记），所以 CDP 注册与事后补注入可以叠加而不打架。
+ *   · 修饰键/中键链接手势交给浏览器，避免站点同时做页内路由，见 MODIFIED_LINK_GESTURE_JS。
+ *  都是幂等的（各自有 installed 标记），所以 CDP 注册与事后补注入可以叠加而不打架。
  *  注：⋮ 缩放菜单 / 设置弹窗已迁到独立的 chrome view（见 chromeView / CobrowserChromeRoot），
  *  不再往页面里注入任何菜单脚本（页面零感知、PDF/错误页同样可用）。 */
 function newDocumentScripts(win) {
-  return [DIALOG_OVERRIDE_JS(win._dialogNonce), WEB_API_JS(win._dialogNonce), COLOR_SCHEME_DEFAULT_JS];
+  return [DIALOG_OVERRIDE_JS(win._dialogNonce), WEB_API_JS(win._dialogNonce), COLOR_SCHEME_DEFAULT_JS, MODIFIED_LINK_GESTURE_JS];
 }
 
-/** 经 CDP 把三份脚本注册到「之后创建的每个文档」。**全部确认注册**才返回 true 并记下时刻。
+/** 经 CDP 把脚本注册到「之后创建的每个文档」。**全部确认注册**才返回 true 并记下时刻。
  *
  *  cdpBounded 超时/出错都**不抛**（返回 {__timeout}/{__error}），此前这里的调用一律不看返回值——
  *  注册没落地也照样往下走去 loadURL(目标)，而且一个字不吭。现在按返回值判定并打日志：
@@ -4080,7 +4108,7 @@ async function installNewDocumentScripts(win) {
   return true;
 }
 
-/** 建窗 bootstrap：about:blank → attach → Page.enable → addScript ×3 → 目标 URL。
+/** 建窗 bootstrap：about:blank → attach → Page.enable → 注册文档脚本 → 目标 URL。
  *
  *  **必须在 loadURL(目标) 之前把脚本注册好**：addScriptToEvaluateOnNewDocument 只对**注册之后创建的
  *  文档**生效（实测：注册晚于加载开始时，那个文档不受保护，页面照样弹原生框）。
@@ -4111,7 +4139,7 @@ async function bootstrapWindow(win, target, navigationOptions) {
     }
   } catch (e) {
     // 注入失败不阻断建窗：CDP 兜底层仍能读到对话框消息（只是原生 sheet 会残留），
-    // 且 did-navigate 兜底会把三份脚本事后补进去。
+    // 且 did-navigate 兜底会把文档脚本事后补进去。
     const msg = String((e && e.message) || e);
     blankAborted = /ERR_ABORTED/.test(msg);
     if (!wc.isDestroyed()) console.warn(`[browser] bootstrap of ${win.id} interrupted: ${msg}`);
@@ -4169,12 +4197,12 @@ function requestNavigation(win, url) {
   return Promise.resolve();
 }
 
-/** 兜底：把三份新文档脚本**事后**注入到已提交的顶层文档里（主世界 executeJavaScript）。
+/** 兜底：把新文档脚本**事后**注入到已提交的顶层文档里（主世界 executeJavaScript）。
  *
  *  只在 CDP 注册覆盖不到这份文档时才走到这里（判据见 createWindow 里的 did-navigate 监听）：
  *  注册失败/超时、bootstrap 被外来导航打断、或该导航发起早于注册完成。它比 document-start 晚
  *  （页面 head 里的内联脚本可能已经跑过），所以是安全网而不是主路径 —— 但对「页面启动后再查
- *  window.flops」「稍后才调 confirm」这类常见用法足够。三份脚本各自幂等，重复注入是空转。 */
+ *  window.flops」「稍后才调 confirm」这类常见用法足够。脚本各自幂等，重复注入是空转。 */
 async function injectNewDocumentScriptsLate(win, url) {
   const wc = win.view.webContents;
   if (!wc || wc.isDestroyed()) return;

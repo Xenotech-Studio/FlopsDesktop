@@ -154,6 +154,8 @@ app
     await waitMs(300);
     await modifierParent.debugger.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
     const modifierId = (await cmd("get_state")).tabs.find(t => t.url === `${base}/modifier-parent`).id;
+    let openerNavigations = 0;
+    modifierParent.on("did-start-navigation", (event) => { if (event.isMainFrame) openerNavigations++; });
     for (const [name, button, modifiers, disposition] of [
       ["cmd-click", "left", 4, "background-tab"],
       ["middle-click", "middle", 0, "background-tab"],
@@ -170,13 +172,76 @@ app
       for (const type of ["mousePressed", "mouseReleased"]) await modifierParent.debugger.sendCommand("Input.dispatchMouseEvent", { type, ...point, button, modifiers, clickCount: 1 });
       const child = await waitWc(url);
       if (child) await waitLoaded(child);
+      check(`${name}: opener URL unchanged`, modifierParent.getURL() === `${base}/modifier-parent`, modifierParent.getURL());
       const call = popupCalls.find(c => c.url === url);
       check(`${name}: real ${disposition}`, call?.disposition === disposition, JSON.stringify(call));
       const state = await cmd("get_state");
       const tab = state.tabs.find(t => t.url === url);
+      check(`${name}: respects foreground/background disposition`, state.activeId === (disposition === "background-tab" ? modifierId : tab?.id));
+      check(`${name}: no opener main-frame navigation`, openerNavigations === 0);
       check(`${name}: navigated passive cobrowser tab, no OS popup`, !!child && !!tab?.passive && BrowserWindow.getAllWindows().length === 1);
       if (child) check(`${name}: document-start scripts`, injectedEarly(await inspect(child)));
     }
+
+    // A JS-handled SPA link takes the popup-blocker fallback only on null.
+    // Exercise a real click: allow must preserve WindowProxy as well as the opener.
+    await cmd("tab.activate", { id: modifierId });
+    await waitMs(100);
+    const spaPoint = await modifierParent.executeJavaScript(`(() => {
+      const a = document.createElement('button'); a.id = 'spa-open'; a.textContent = 'Open popup';
+      a.href = ${JSON.stringify(`${base}/spa-popup`)}; document.body.append(a);
+      a.onclick = (event) => {
+        event.preventDefault();
+        const popup = window.open(a.href);
+        window.__spaPopupNonNull = popup !== null;
+        if (!popup) location.href = a.href;
+      };
+      const r = a.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    })()`);
+    for (const type of ["mousePressed", "mouseReleased"]) await modifierParent.debugger.sendCommand("Input.dispatchMouseEvent", { type, ...spaPoint, button: "left", modifiers: 4, clickCount: 1 });
+    const spaChild = await waitWc(`${base}/spa-popup`);
+    if (spaChild) await waitLoaded(spaChild);
+    check("SPA Cmd-click: popup created, no fallback navigation", !!spaChild && modifierParent.getURL() === `${base}/modifier-parent` && openerNavigations === 0);
+    check("SPA Cmd-click: WindowProxy is non-null", await modifierParent.executeJavaScript("window.__spaPopupNonNull === true"));
+    const spaState = await cmd("get_state");
+    check("SPA Cmd-click: opener stays selected", spaState.activeId === modifierId);
+    await modifierParent.executeJavaScript("document.getElementById('spa-open').remove(); true");
+
+    // Some SPAs remember modifier keydown rather than inspecting the click.
+    // Focus can move from the shell while Command is already held. No keydown
+    // reaches the page, but Chromium still receives metaKey on the mouse event.
+    for (const [name, button, modifiers] of [
+      ["cmd", "left", 4], ["middle", "middle", 0],
+      ["cmd-shift", "left", 12], ["shift", "left", 8],
+    ]) {
+      await cmd("tab.activate", { id: modifierId });
+      await waitMs(100);
+      const url = `${base}/spa-native-${name}`;
+      const point = await modifierParent.executeJavaScript(`(() => {
+        const a = document.getElementById('pop'); a.href = ${JSON.stringify(url)};
+        window.__spaRoutes = 0;
+        a.onclick = a.onauxclick = () => {
+          window.__spaRoutes++; history.pushState({}, '', '/spa-unwanted-route');
+        };
+        const r = a.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+      })()`);
+      for (const type of ["mousePressed", "mouseReleased"]) await modifierParent.debugger.sendCommand("Input.dispatchMouseEvent", { type, ...point, button, modifiers, clickCount: 1 });
+      const child = await waitWc(url);
+      if (child) await waitLoaded(child);
+      check(`SPA ${name}: native new tab without in-page routing`, !!child && modifierParent.getURL() === `${base}/modifier-parent` && await modifierParent.executeJavaScript("window.__spaRoutes === 0"));
+      await modifierParent.executeJavaScript(`document.getElementById('pop').onclick = document.getElementById('pop').onauxclick = null; history.replaceState({}, '', '/modifier-parent'); true`);
+    }
+
+    await cmd("tab.activate", { id: modifierId });
+    await waitMs(100);
+    const ordinaryPoint = await modifierParent.executeJavaScript(`(() => {
+      const a = document.getElementById('pop'); window.__ordinaryClicks = 0;
+      a.onclick = event => { event.preventDefault(); window.__ordinaryClicks++; };
+      const r = a.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    })()`);
+    for (const type of ["mousePressed", "mouseReleased"]) await modifierParent.debugger.sendCommand("Input.dispatchMouseEvent", { type, ...ordinaryPoint, button: "left", modifiers: 0, clickCount: 1 });
+    check("ordinary click keeps site handler and preventDefault", await modifierParent.executeJavaScript("window.__ordinaryClicks === 1") && modifierParent.getURL() === `${base}/modifier-parent`);
+    await modifierParent.executeJavaScript("document.getElementById('pop').onclick = null; true");
 
     // Modifier-click a POST submit button through Chromium, not a synthetic handler.
     for (const enctype of ["application/x-www-form-urlencoded", "multipart/form-data"]) {
@@ -238,6 +303,7 @@ app
     check("payment WindowProxy non-null", paymentResult.nonNull);
     const paymentChild = await waitWc(`${base}/payment-child`);
     check("payment proxy location really navigates", !!paymentChild);
+    check("window.open preserves opener URL", paymentParent.getURL() === `${base}/payment-parent`);
     if (paymentChild) {
       await waitLoaded(paymentChild);
       check("payment navigation keeps document-start scripts", injectedEarly(await inspect(paymentChild)));
@@ -377,6 +443,7 @@ app
       await wc.executeJavaScript(`document.getElementById('pop').click(); 1`);
       const child = await waitWc(`${base}/s1-popup`);
       check("S5 popup window created", !!child);
+      check("S5 target blank preserves opener URL", wc.getURL() === `${base}/s1`);
       if (child) {
         await waitLoaded(child);
         const i = await inspect(child);
