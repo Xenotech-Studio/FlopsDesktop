@@ -6994,6 +6994,14 @@ async function runCommand(command, a, gkey, ctx) {
       // 命令整条抛掉、被渲染层的 try/catch 静默吞了，表现就是"点 ⋮ 没反应"。
       chromeView.anchorX = Number.isFinite(Number(a.anchorX)) ? Number(a.anchorX) : null;
       chromeView.page = a.page && typeof a.page === "object" ? { url: String(a.page.url || ""), title: String(a.page.title || ""), iconCandidates: Array.isArray(a.page.iconCandidates) ? a.page.iconCandidates.slice(0, 12).map(safeIconUrl).filter(Boolean) : [] } : null;
+      if (a.mode === "bookmark") {
+        const target = activeWindowOf(gkey);
+        if (target?.view?.webContents && (!chromeView.page || chromeView.page.url === target.view.webContents.getURL())) {
+          // Use authoritative page metadata even if the toolbar snapshot is old.
+          if (chromeView.page) chromeView.page.iconCandidates = target.iconCandidates || [];
+          target.view.webContents.send("browser:requestIcons", { includeSiteIcon: true });
+        }
+      }
       return toggleChromeView(gkey, a.mode);
     }
 

@@ -48,6 +48,12 @@ async function main() {
   assert.strictEqual(normalize([{ id: "legacy", url: "https://legacy.example" }])[0].iconUrl, "");
   assert.strictEqual(normalize([{ id: "bad", url: "https://legacy.example", iconUrl: "data:image/png;base64,abc" }])[0].iconUrl, "");
   assert.strictEqual((await manager.upsert({ url: "https://lost.example" })).ok, false, "failed writes are explicit");
+  const notFound = createBookmarkManager({ app, getServer: () => ({ baseUrl: "https://server", token: "t" }),
+    fetchImpl: async () => ({ ok: false, status: 404, json: async () => ({ detail: "Not Found" }) }),
+  });
+  const unavailable = await notFound.list();
+  assert.strictEqual(unavailable.warning, "Not Found", "404 belongs to bookmark API, not the image cache");
+  assert.strictEqual(unavailable.bookmarks[0].iconUrl, "https://flops.example/touch.png", "404 preserves cached icon URL");
 
   const filtered = normalize(cached.bookmarks).filter((x) => `${x.title}\n${x.url}`.toLowerCase().includes("flops"));
   assert.strictEqual(filtered.length, 1, "local title/URL substring search");

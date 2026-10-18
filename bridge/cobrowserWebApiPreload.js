@@ -11,20 +11,23 @@ if (process.isMainFrame) {
       try { const u = new URL(value, base); return /^https?:$/.test(u.protocol) && !u.username && !u.password && u.href.length <= 4096 ? u.href : ''; } catch (_) { return ''; }
     };
     const manifests = new Map();
+    let siteIcons = [];
+    let siteManifestUrls = [];
+    let siteLookup;
     let timer;
     let generation = 0;
     const size = (value) => Math.max(0, ...String(value || '').split(/\s+/).map(s => s === 'any' ? 512 : Number(s.match(/^(\d+)x\d+$/)?.[1]) || 0));
     const collect = async () => {
       const gen = ++generation;
       const pageUrl = location.href;
-      const candidates = [];
+      const candidates = [...siteIcons];
       const add = (src, rank, pixels, base) => { const url = httpUrl(src, base); if (url) candidates.push({ url, rank, pixels }); };
       const publish = () => {
         if (gen !== generation || location.href !== pageUrl) return;
         candidates.sort((a, b) => a.rank - b.rank || b.pixels - a.pixels);
         ipcRenderer.send('browser:pageIcons', { pageUrl, urls: [...new Set(candidates.map(x => x.url))].slice(0, 12) });
       };
-      const manifestUrls = [];
+      const manifestUrls = [...siteManifestUrls];
       document.querySelectorAll('link[rel][href]').forEach(link => {
         const rel = link.rel.toLowerCase().split(/\s+/);
         const pixels = size(link.getAttribute('sizes'));
@@ -40,12 +43,12 @@ if (process.isMainFrame) {
           const controller = new AbortController();
           const timeout = setTimeout(() => controller.abort(), 3000);
           manifests.set(url, fetch(url, { credentials: 'omit', signal: controller.signal }).then(async response => {
-            if (!response.ok) return [];
+            if (!response.ok) { manifests.delete(url); return []; }
             const reader = response.body.getReader(); let bytes = 0; let text = ''; const decoder = new TextDecoder();
             while (true) { const part = await reader.read(); if (part.done) break; bytes += part.value.length; if (bytes > 262144) { await reader.cancel(); return []; } text += decoder.decode(part.value, { stream: true }); }
             const data = JSON.parse(text + decoder.decode());
             return (Array.isArray(data.icons) ? data.icons : []).slice(0, 32).map(icon => ({ ...icon, src: httpUrl(icon.src, response.url || url) }));
-          }).catch(() => []).finally(() => clearTimeout(timeout)));
+          }).catch(() => { manifests.delete(url); return []; }).finally(() => clearTimeout(timeout)));
           if (manifests.size > 16) manifests.delete(manifests.keys().next().value);
         }
         for (const icon of await manifests.get(url)) {
@@ -56,11 +59,44 @@ if (process.isMainFrame) {
       publish();
     };
     const schedule = () => { clearTimeout(timer); timer = setTimeout(() => void collect(), 80); };
+    // Subpages sometimes advertise a tiny article/video thumbnail as their touch
+    // icon. On bookmark intent only, read same-origin home metadata, anonymously.
+    // Parse inert HTML (never run scripts); retain URLs only, not image bytes.
+    const collectSiteIcons = () => {
+      if (siteLookup || !/^https?:$/.test(location.protocol) || location.pathname === '/') return;
+      const origin = location.origin;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 5000);
+      siteLookup = fetch(`${origin}/`, { credentials: 'omit', signal: controller.signal, redirect: 'error' }).then(async response => {
+        if (!response.ok || !response.headers.get('content-type')?.includes('text/html')) { siteLookup = null; return; }
+        const reader = response.body.getReader(); const decoder = new TextDecoder(); let html = ''; let bytes = 0;
+        while (bytes < 262144) {
+          const part = await reader.read(); if (part.done) break;
+          bytes += part.value.length; html += decoder.decode(part.value, { stream: true });
+          if (/<\/head\s*>/i.test(html)) break;
+        }
+        await reader.cancel();
+        if (location.origin !== origin) return;
+        const head = html.slice(0, 262144).split(/<\/head\s*>/i)[0];
+        const doc = new DOMParser().parseFromString(`${head}</head>`, 'text/html');
+        const base = httpUrl(doc.querySelector('base[href]')?.getAttribute('href'), `${origin}/`) || `${origin}/`;
+        doc.querySelectorAll('link[rel][href]').forEach(link => {
+          const rel = link.getAttribute('rel').toLowerCase().split(/\s+/);
+          const url = httpUrl(link.getAttribute('href'), base); if (!url) return;
+          const pixels = size(link.getAttribute('sizes'));
+          if ((rel.includes('apple-touch-icon') || rel.includes('apple-touch-icon-precomposed')) && (!pixels || pixels >= 128)) siteIcons.push({ url, rank: -1, pixels });
+          else if (rel.includes('icon') && pixels >= 128) siteIcons.push({ url, rank: 2, pixels });
+          if (rel.includes('manifest')) siteManifestUrls.push(url);
+        });
+        siteIcons = siteIcons.slice(0, 12); siteManifestUrls = siteManifestUrls.slice(0, 2);
+        schedule();
+      }).catch(() => { siteLookup = null; }).finally(() => clearTimeout(timeout));
+    };
     new MutationObserver(records => {
       if (records.some(r => r.type === 'attributes' ? /^(LINK|BASE)$/.test(r.target.tagName) : [...r.addedNodes, ...r.removedNodes].some(n => n.nodeType === 1 && (n.matches('link,base') || n.querySelector('link,base'))))) schedule();
     }).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['href', 'rel', 'sizes', 'purpose'] });
     document.addEventListener('DOMContentLoaded', schedule, { once: true });
-    ipcRenderer.on('browser:requestIcons', schedule);
+    ipcRenderer.on('browser:requestIcons', (_event, options) => { schedule(); if (options?.includeSiteIcon) collectSiteIcons(); });
     schedule();
     const source = ipcRenderer.sendSync('browser:popupScripts');
     if (typeof source === 'string' && source) {

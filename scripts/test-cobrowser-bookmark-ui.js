@@ -13,7 +13,7 @@ const ctx = { origin: 'user', conversationId: 'bookmark-ui-probe' };
 const cmd = (command, args = {}) => browser.execCommand(command, args, ctx);
 const wait = ms => new Promise(r => setTimeout(r, ms));
 const page = { url: 'https://example.test/a/very/long/path/for/bookmark-editor-verification?source=desktop&query=long-url', title: '这是一个非常长的收藏标题，从开头显示并在末尾省略，检查新建和编辑收藏的统一布局与完整边框' };
-let shell, records = [], nextId = 1;
+let shell, records = [], nextId = 1, offline = process.env.BOOKMARK_OFFLINE === '1', failure = '';
 const commands = [], metrics = [];
 ipcMain.on('localSettings:hydrate', event => { event.returnValue = {}; });
 ipcMain.handle('app:getVersion', () => 'bookmark-ui-probe');
@@ -52,8 +52,12 @@ app.whenReady().then(async () => {
   ipcMain.removeHandler('browser:command');
   ipcMain.handle('browser:command', async (_e, p) => {
     commands.push(p);
+    if (failure && p.command.startsWith('bookmarks.')) {
+      if (failure === `${p.command}:throw`) throw Error('Not Found: internal /private/debug-path');
+      if (failure === p.command) return { ok: true, result: { ok: false, error: 'Not Found: internal /private/debug-path' } };
+    }
     let result;
-    if (p.command === 'bookmarks.list') result = { ok: true, bookmarks: records };
+    if (p.command === 'bookmarks.list') result = { ok: true, bookmarks: records, stale: offline, warning: offline ? 'Not Found' : '' };
     else if (p.command === 'bookmarks.upsert') {
       const item = { ...p.args, id: p.args.id || String(nextId++) };
       records = [...records.filter(x => x.id !== item.id), item]; result = { ok: true, bookmarks: records };
@@ -81,6 +85,13 @@ app.whenReady().then(async () => {
   await cmd('env.identify', { executorId: 'bookmark-ui-probe' });
   await cmd('navigate', { new_tab: true, url: page.url });
   await shell.loadFile(path.join(out, 'pane.html')); await wait(2000);
+  if (process.env.BOOKMARK_BASELINE === '1') {
+    await click(shell.webContents, '.browser-address-star'); await wait(500);
+    const wc = shell.contentView.children.find(v => v.webContents?.getURL().includes('cobrowser-chrome')).webContents;
+    const baseline = await wc.executeJavaScript(`(()=>{const m=document.querySelector('.cbchrome-bookmark');return{text:m.innerText,height:m.clientHeight,scrollHeight:m.scrollHeight}})()`);
+    await screenshot(wc, 'offline-baseline'); fs.writeFileSync(path.join(out, 'baseline.json'), JSON.stringify(baseline));
+    console.log('BASELINE', baseline); browser.destroyAll(); shell.destroy(); app.exit(0); return;
+  }
   for (const theme of ['light', 'dark']) {
     console.log('UI theme', theme);
     nativeTheme.themeSource = theme;
@@ -100,6 +111,7 @@ app.whenReady().then(async () => {
       const ui = await wc.executeJavaScript(`(()=>{const m=document.querySelector('.cbchrome-bookmark'),t=document.querySelector('.cbchrome-input'),u=document.querySelector('.cbchrome-url-input');return{buttons:[...m.querySelectorAll('button')].map(b=>b.textContent),title:t.value,titleScroll:t.scrollLeft,url:u.value,urlScroll:u.scrollLeft,padding:getComputedStyle(m).padding,scrollHeight:m.scrollHeight,clientHeight:m.clientHeight}})()`);
       assert.deepEqual(ui.buttons, ['删除', '确定']); assert.equal(ui.titleScroll, 0); assert.equal(ui.urlScroll, 0);
       assert.ok(ui.url.startsWith('https://')); assert.equal(ui.padding, '16px'); assert.equal(ui.scrollHeight, ui.clientHeight);
+      assert.equal(await wc.executeJavaScript(`/Not Found|离线缓存|internal|debug-path/.test(document.body.innerText)`), false);
       const bounds = view.getBounds(); assert.equal(bounds.width, 436); assert.equal(bounds.height, 268);
       assert.ok(bounds.y + 28 >= toolbar.star.bottom);
       const viewport = commands.filter(c => c.command === 'view.setBounds').at(-1).args;
@@ -155,10 +167,34 @@ app.whenReady().then(async () => {
   await cmd('view.setBounds', { ...viewport, width: 320 });
   await cmd('chrome.toggle', { mode: 'bookmark', page }); await wait(200);
   assert.equal(view.getBounds().width, 376);
+  // Native setBounds is asynchronous with respect to renderer resize/layout.
+  for (let i = 0; i < 20 && await wc.executeJavaScript('innerHeight') !== view.getBounds().height; i++) await wait(100);
   await screenshot(wc, 'narrow-popup');
-  metrics.push({ mode: 'bookmark-narrow', bounds: view.getBounds() });
+  const narrow = await wc.executeJavaScript(`(()=>{const m=document.querySelector('.cbchrome-bookmark'),u=document.querySelector('.cbchrome-url-input');const initial=u.scrollLeft;u.scrollLeft=u.scrollWidth;const scrolled=u.scrollLeft;u.dispatchEvent(new FocusEvent('focusout',{bubbles:true}));return{height:m.clientHeight,scrollHeight:m.scrollHeight,width:m.clientWidth,scrollWidth:m.scrollWidth,initial,scrolled,reset:u.scrollLeft}})()`);
+  assert.equal(narrow.height, narrow.scrollHeight, JSON.stringify({ narrow, bounds: view.getBounds(), viewport })); assert.equal(narrow.width, narrow.scrollWidth);
+  assert.equal(narrow.initial, 0); assert.ok(narrow.scrolled > 0); assert.equal(narrow.reset, 0);
+  await screenshot(wc, 'narrow-popup');
+  metrics.push({ mode: 'bookmark-narrow', bounds: view.getBounds(), narrow });
   await wc.executeJavaScript('window.cobrowserChrome.dismiss()');
   await cmd('view.setBounds', viewport);
+  // Backend failures must never become layout rows or raw text, and must not
+  // falsely close a failed write as if it succeeded. Exercise rejected IPC too.
+  for (const operation of ['bookmarks.upsert', 'bookmarks.delete']) {
+    for (const thrown of [false, true]) {
+      records = operation.endsWith('delete') ? [{ ...page, id: 'legacy-no-icon' }] : [];
+      await cmd('chrome.toggle', { mode: 'bookmarks' }); await wait(100);
+      await wc.executeJavaScript('window.cobrowserChrome.dismiss()');
+      await cmd('chrome.toggle', { mode: 'bookmark', page }); await wait(200);
+      failure = operation + (thrown ? ':throw' : '');
+      await click(wc, operation.endsWith('delete') ? '.cbchrome-action.danger' : '.cbchrome-action.primary');
+      const result = await wc.executeJavaScript(`(()=>{const m=document.querySelector('.cbchrome-bookmark');return{text:m.innerText,height:m.clientHeight,scrollHeight:m.scrollHeight}})()`);
+      assert.ok(view.getVisible()); assert.equal(result.height, result.scrollHeight);
+      assert.ok(result.text.includes(operation.endsWith('delete') ? '未删除，请重试' : '未保存，请重试'));
+      assert.doesNotMatch(result.text, /Not Found|internal|debug-path|离线缓存/);
+      metrics.push({ failure, result }); failure = '';
+      await wc.executeJavaScript('window.cobrowserChrome.dismiss()');
+    }
+  }
   // Real isolated preload extraction, including relative manifest assets and SPA links.
   for (const kind of ['large', 'manifest', 'small', 'broken', 'none', 'dynamic']) {
     console.log('icon scenario', kind);
@@ -196,21 +232,31 @@ app.whenReady().then(async () => {
     }
   }
   if (process.env.BOOKMARK_LIVE_SITES === '1') {
-    for (const url of ['https://www.bilibili.com/', 'https://github.com/', 'https://www.zhihu.com/']) {
-      await cmd('navigate', { url }); await wait(4000);
-      const site = webContents.getAllWebContents().find(w => w.getURL().startsWith(new URL(url).origin));
-      if (!site) { metrics.push({ live: url, error: 'site not loaded' }); continue; }
+    offline = true;
+    for (const url of ['https://www.bilibili.com/', 'https://www.bilibili.com/video/BV1j9pS6fEnr/?spm_id_from=333.1007.tianma.1-1-1.click', 'https://github.com/', 'https://www.zhihu.com/']) {
+      const navigation = await cmd('navigate', { url }); await wait(4000);
+      let site = webContents.getAllWebContents().find(w => w.getURL().startsWith(new URL(url).origin));
+      if (!site) { await cmd('navigate', { url }); await wait(5000); site = webContents.getAllWebContents().find(w => w.getURL().startsWith(new URL(url).origin)); }
+      assert.ok(site, `live site not loaded: ${url} ${JSON.stringify(navigation)}`);
       site.setAudioMuted(true);
       const actualUrl = site.getURL();
       const state = await cmd('get_state');
       const find = obj => { if (!obj || typeof obj !== 'object') return null; if (obj.url === actualUrl && Array.isArray(obj.iconCandidates)) return obj.iconCandidates; for (const value of Object.values(obj)) { const result = find(value); if (result) return result; } return null; };
       const candidates = find(state) || [];
+      const links = await site.executeJavaScript(`Array.from(document.querySelectorAll('link[rel]')).filter(x=>/icon|manifest/.test(x.rel)).map(x=>({rel:x.rel,href:x.href,sizes:x.getAttribute('sizes')}))`);
       for (const theme of ['light', 'dark']) {
         nativeTheme.themeSource = theme;
-        await cmd('chrome.toggle', { mode: 'bookmark', page: { url: actualUrl, title: site.getTitle(), iconCandidates: candidates } }); await wait(2000);
+        await click(shell.webContents, '.browser-address-star'); await wait(2500);
         const icon = await wc.executeJavaScript(`(()=>{const e=document.querySelector('.cbchrome-site-icon'),i=e.querySelector('img');return{kind:e.dataset.iconKind,src:i?.src,naturalWidth:i?.naturalWidth,naturalHeight:i?.naturalHeight}})()`);
-        await screenshot(wc, `${theme}-${new URL(url).hostname}`);
-        metrics.push({ live: url, actualUrl, title: site.getTitle(), theme, candidates, icon });
+        const layout = await wc.executeJavaScript(`(()=>{const m=document.querySelector('.cbchrome-bookmark'),u=document.querySelector('.cbchrome-url-input');return{text:m.innerText,height:m.clientHeight,scrollHeight:m.scrollHeight,width:m.clientWidth,scrollWidth:m.scrollWidth,url:u.value,urlScroll:u.scrollLeft,buttons:[...m.querySelectorAll('button')].map(x=>({text:x.innerText,bottom:x.getBoundingClientRect().bottom})),bottom:m.getBoundingClientRect().bottom}})()`);
+        assert.doesNotMatch(layout.text, /离线缓存|Not Found|internal|debug-path/);
+        assert.equal(layout.height, layout.scrollHeight); assert.equal(layout.width, layout.scrollWidth);
+        assert.equal(layout.urlScroll, 0); assert.ok(layout.url.startsWith('https://'));
+        assert.ok(layout.buttons.every(b => b.bottom <= layout.bottom));
+        assert.equal(icon.kind, 'large', `real site icon ${actualUrl}`);
+        const label = new URL(url).hostname + (new URL(url).pathname.includes('/video/') ? '-video' : '');
+        await screenshot(wc, `${theme}-${label}`);
+        metrics.push({ live: url, actualUrl, title: site.getTitle(), theme, candidates, links, icon, layout });
         await wc.executeJavaScript('window.cobrowserChrome.dismiss()');
       }
     }

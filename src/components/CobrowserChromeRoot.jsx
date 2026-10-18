@@ -296,8 +296,10 @@ export default function CobrowserChromeRoot() {
       const res = await core?.browser?.command?.("bookmarks.list", {}, groupKey);
       const result = res?.result || res;
       setBookmarks(Array.isArray(result?.bookmarks) ? result.bookmarks : []);
-      setBookmarkMessage(result?.stale ? `离线缓存：${result.warning || "暂时无法连接服务端"}` : "");
-    } catch (e) { setBookmarkMessage(String(e?.message || e)); }
+      // Offline cache is a normal read fallback, not content for the editor.
+      // Never render backend details (404 bodies, URLs, stack traces, etc.).
+      setBookmarkMessage("");
+    } catch (_e) { setBookmarkMessage(""); }
     finally { setBookmarkLoading(false); }
   }, [core, groupKey]);
 
@@ -321,23 +323,27 @@ export default function CobrowserChromeRoot() {
   const saveBookmark = useCallback(async () => {
     if (!activePage?.url) return;
     setBookmarkMessage("");
-    const res = await core?.browser?.command?.("bookmarks.upsert", {
-      id: currentBookmark?.id, url: activePage.url, title: bookmarkTitle || activePage.url,
-      ...(bookmarkIcon !== null ? { iconUrl: bookmarkIcon } : {}),
-    }, groupKey);
-    const result = res?.result || res;
-    if (!result?.ok) { setBookmarkMessage(result?.error || "收藏未保存"); return; }
-    setBookmarks(result.bookmarks || []);
-    dismiss();
+    try {
+      const res = await core?.browser?.command?.("bookmarks.upsert", {
+        id: currentBookmark?.id, url: activePage.url, title: bookmarkTitle || activePage.url,
+        ...(bookmarkIcon !== null ? { iconUrl: bookmarkIcon } : {}),
+      }, groupKey);
+      const result = res?.result || res;
+      if (!result?.ok) { setBookmarkMessage("未保存，请重试"); return; }
+      setBookmarks(result.bookmarks || []);
+      dismiss();
+    } catch (_e) { setBookmarkMessage("未保存，请重试"); }
   }, [core, groupKey, activePage, currentBookmark, bookmarkTitle, bookmarkIcon, dismiss]);
 
   const deleteBookmark = useCallback(async (item, closeAfter = false) => {
     if (!item || !window.confirm(`删除收藏“${item.title || item.url}”？`)) return;
-    const res = await core?.browser?.command?.("bookmarks.delete", { id: item.id }, groupKey);
-    const result = res?.result || res;
-    if (!result?.ok) { setBookmarkMessage(result?.error || "删除失败"); return; }
-    setBookmarks(result.bookmarks || []);
-    if (closeAfter) dismiss();
+    try {
+      const res = await core?.browser?.command?.("bookmarks.delete", { id: item.id }, groupKey);
+      const result = res?.result || res;
+      if (!result?.ok) { setBookmarkMessage("未删除，请重试"); return; }
+      setBookmarks(result.bookmarks || []);
+      if (closeAfter) dismiss();
+    } catch (_e) { setBookmarkMessage("未删除，请重试"); }
   }, [core, groupKey, dismiss]);
 
   const removeCurrentBookmark = useCallback(() => {
@@ -369,10 +375,9 @@ export default function CobrowserChromeRoot() {
 
   if (mode === "bookmark") {
     return <>{styleTag}<div className="cbchrome-pad" onMouseDown={dismiss} /><div className="cbchrome-menu cbchrome-bookmark" role="dialog" aria-label="收藏">
-      <div className="cbchrome-bookmark-heading"><BookmarkIcon key={activePage?.url} url={activePage?.url} iconUrl={currentBookmark?.iconUrl} candidates={activePage?.iconCandidates} onResolved={setBookmarkIcon} /><div className="cbchrome-title">收藏</div></div>
+      <div className="cbchrome-bookmark-heading"><BookmarkIcon key={activePage?.url} url={activePage?.url} iconUrl={currentBookmark?.iconUrl} candidates={activePage?.iconCandidates} onResolved={setBookmarkIcon} /><div className="cbchrome-title" role="status">{bookmarkMessage || "收藏"}</div></div>
       <input ref={bookmarkTitleRef} className="cbchrome-input" value={bookmarkTitle} onChange={(e) => setBookmarkTitle(e.target.value)} onBlur={(e) => { e.currentTarget.scrollLeft = 0; }} onKeyDown={(e) => { if (e.key === "Enter") void saveBookmark(); }} placeholder="名称" aria-label="收藏名称" />
       <input ref={bookmarkUrlRef} className="cbchrome-url cbchrome-url-input" readOnly value={activePage?.url || "当前页面不可收藏"} title={activePage?.url || ""} onBlur={(e) => { e.currentTarget.scrollLeft = 0; }} aria-label="网址" />
-      {bookmarkMessage ? <div className="cbchrome-error">{bookmarkMessage}</div> : null}
       <div className="cbchrome-actions">
         <button className="cbchrome-action danger" type="button" disabled={bookmarkLoading} onClick={() => void removeCurrentBookmark()}>删除</button>
         <button className="cbchrome-action primary" type="button" disabled={!activePage?.url || bookmarkLoading} onClick={() => void saveBookmark()}>确定</button>
