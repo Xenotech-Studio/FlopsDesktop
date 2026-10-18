@@ -2460,7 +2460,7 @@ const CHROME_MENU_BASE_H = 88; // ⋮ 菜单：缩放一行 + 分隔线 + 设置
 // 代理下拉是固定三项（直连 / 走代理 / 自动切换）+ 分隔线 + 「设置…」：
 // 3×30 + 9 + 30 + 上下 padding —— 这条 view 是透明的，覆盖多大就吃多大点击，不能给多。
 const CHROME_PROXY_H = 3 * 30 + 9 + 30 + 12;
-const CHROME_BOOKMARK_W = 420;
+const CHROME_BOOKMARK_W = 600;
 const CHROME_BOOKMARK_H = 172;
 const CHROME_BOOKMARKS_W = 420;
 const CHROME_BOOKMARKS_H = 480;
