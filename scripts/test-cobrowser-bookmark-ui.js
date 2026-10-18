@@ -1,0 +1,147 @@
+// Actual React pane + native chrome view, isolated profile and in-memory bookmarks.
+// ./node_modules/.bin/electron scripts/test-cobrowser-bookmark-ui.js --user-data-dir=/tmp/flops-probe-<uuid>
+const { app, BrowserWindow, ipcMain, nativeTheme, session, desktopCapturer, systemPreferences } = require('electron');
+const fs = require('node:fs'), path = require('node:path'), assert = require('node:assert/strict');
+const ROOT = path.resolve(__dirname, '..');
+const profile = app.commandLine.getSwitchValue('user-data-dir');
+if (!profile.startsWith('/tmp/flops-probe-')) throw Error('isolated profile required');
+app.setPath('userData', profile); app.setPath('sessionData', profile);
+Object.defineProperty(app, 'isPackaged', { value: true });
+const browser = require('../main/browserView');
+const out = process.env.BOOKMARK_UI_OUTPUT || '/tmp/flops-bookmark-ui';
+const ctx = { origin: 'user', conversationId: 'bookmark-ui-probe' };
+const cmd = (command, args = {}) => browser.execCommand(command, args, ctx);
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const page = { url: 'https://example.test/a/very/long/path/for/bookmark-editor-verification?source=desktop&query=long-url', title: '这是一个非常长的收藏标题，从开头显示并在末尾省略，检查新建和编辑收藏的统一布局与完整边框' };
+let shell, records = [], nextId = 1;
+const commands = [], metrics = [];
+ipcMain.on('localSettings:hydrate', event => { event.returnValue = {}; });
+ipcMain.handle('app:getVersion', () => 'bookmark-ui-probe');
+ipcMain.handle('core:settings:getCobrowserZoom', () => 1);
+ipcMain.handle('core:settings:getCobrowserWebApiGrants', () => []);
+ipcMain.handle('core:settings:getCobrowserTrustedInsecureOrigins', () => []);
+ipcMain.handle('core:settings:getCobrowserDevtoolsEnhanced', () => false);
+app.on('window-all-closed', () => {});
+setTimeout(() => { console.error('FAIL timeout'); app.exit(2); }, 120000).unref();
+async function click(wc, selector) {
+  const p = await wc.executeJavaScript(`(()=>{const e=document.querySelector(${JSON.stringify(selector)});if(!e)throw Error('missing '+${JSON.stringify(selector)});const r=e.getBoundingClientRect();return{x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)}})()`);
+  wc.sendInputEvent({ type: 'mouseDown', ...p, button: 'left', clickCount: 1 });
+  wc.sendInputEvent({ type: 'mouseUp', ...p, button: 'left', clickCount: 1 });
+  await wait(250);
+}
+async function screenshot(wc, name) {
+  if (!wc.debugger.isAttached()) wc.debugger.attach('1.3');
+  const image = await wc.debugger.sendCommand('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+  fs.writeFileSync(path.join(out, name + '.png'), Buffer.from(image.data, 'base64'));
+}
+app.whenReady().then(async () => {
+  fs.mkdirSync(out, { recursive: true });
+  // Bundle the real pane, not a screenshot facsimile. Output stays outside repo.
+  const config = require('../config/webpack.config');
+  await new Promise((resolve, reject) => require('webpack')({ ...config, mode: 'development',
+    entry: path.join(__dirname, 'fixtures/bookmark-pane.jsx'), plugins: [],
+    output: { path: out, filename: 'pane.js' },
+  }, (err, stats) => err || stats.hasErrors() ? reject(err || Error(stats.toString({ all: false, errors: true }))) : resolve()));
+  fs.writeFileSync(path.join(out, 'pane.html'), '<meta charset="utf-8"><div id="root"></div><script src="pane.js"></script>');
+  shell = new BrowserWindow({ show: false, width: 1100, height: 650,
+    webPreferences: { preload: path.join(ROOT, 'bridge/preload.js'), sandbox: true, contextIsolation: true, backgroundThrottling: false } });
+  shell.showInactive();
+  browser.configure({ getMainWindow: () => shell, app, appRoot: ROOT });
+  browser.registerIpcHandlers(ipcMain);
+  ipcMain.removeHandler('browser:command');
+  ipcMain.handle('browser:command', async (_e, p) => {
+    commands.push(p);
+    let result;
+    if (p.command === 'bookmarks.list') result = { ok: true, bookmarks: records };
+    else if (p.command === 'bookmarks.upsert') {
+      const item = { ...p.args, id: p.args.id || String(nextId++) };
+      records = [...records.filter(x => x.id !== item.id), item]; result = { ok: true, bookmarks: records };
+    } else if (p.command === 'bookmarks.delete') {
+      records = records.filter(x => x.id !== p.args.id); result = { ok: true, bookmarks: records };
+    } else result = await browser.execCommand(p.command, p.args, { origin: 'user', conversationId: p.conversationId });
+    if (['bookmarks.upsert', 'bookmarks.delete'].includes(p.command)) shell.webContents.send('browser:bookmarks-changed', { bookmarks: records });
+    return { ok: true, result };
+  });
+  await session.fromPartition('persist:flopsbrowser').protocol.handle('https', () => new Response(`<title>${page.title}</title><body style="background:#f5f5f5">Bookmark UI isolated fixture</body>`, { headers: { 'content-type': 'text/html; charset=utf-8' } }));
+  await cmd('env.identify', { executorId: 'bookmark-ui-probe' });
+  await cmd('navigate', { new_tab: true, url: page.url });
+  await shell.loadFile(path.join(out, 'pane.html')); await wait(2000);
+  for (const theme of ['light', 'dark']) {
+    nativeTheme.themeSource = theme;
+    await shell.webContents.executeJavaScript(`document.documentElement.dataset.theme=${JSON.stringify(theme)}`);
+    for (const saved of [false, true]) {
+      records = saved ? [{ ...page, id: 'saved' }] : [];
+      shell.webContents.send('browser:bookmarks-changed', { bookmarks: records }); await wait(200);
+      const toolbar = await shell.webContents.executeJavaScript(`(()=>{const s=document.querySelector('.browser-address-star'),i=document.querySelector('.browser-address-input');const rect=e=>{const r=e.getBoundingClientRect();return{x:r.x,y:r.y,width:r.width,height:r.height,right:r.right,bottom:r.bottom}};return{star:rect(s),input:rect(i),pressed:s.getAttribute('aria-pressed'),paddingRight:parseFloat(getComputedStyle(i).paddingRight)}})()`);
+      assert.equal(toolbar.pressed, String(saved)); assert.ok(toolbar.star.x > toolbar.input.x && toolbar.star.right < toolbar.input.right);
+      assert.ok(toolbar.paddingRight >= toolbar.input.right - toolbar.star.x);
+      await shell.webContents.executeJavaScript('document.activeElement.blur()');
+      await click(shell.webContents, '.browser-address-star'); await wait(500);
+      assert.equal(await shell.webContents.executeJavaScript('document.activeElement.classList.contains("browser-address-input")'), false);
+      const view = shell.contentView.children.find(v => v.webContents?.getURL().includes('cobrowser-chrome'));
+      assert.ok(view?.getVisible());
+      const wc = view.webContents;
+      const ui = await wc.executeJavaScript(`(()=>{const m=document.querySelector('.cbchrome-bookmark'),t=document.querySelector('.cbchrome-input'),u=document.querySelector('.cbchrome-url-input');return{buttons:[...m.querySelectorAll('button')].map(b=>b.textContent),title:t.value,titleScroll:t.scrollLeft,url:u.value,urlScroll:u.scrollLeft,padding:getComputedStyle(m).padding,scrollHeight:m.scrollHeight,clientHeight:m.clientHeight}})()`);
+      assert.deepEqual(ui.buttons, ['删除', '确定']); assert.equal(ui.titleScroll, 0); assert.equal(ui.urlScroll, 0);
+      assert.ok(ui.url.startsWith('https://')); assert.equal(ui.padding, '16px'); assert.equal(ui.scrollHeight, ui.clientHeight);
+      const bounds = view.getBounds(); assert.equal(bounds.width, 496); assert.equal(bounds.height, 240);
+      assert.ok(bounds.y + 28 >= toolbar.star.bottom);
+      const viewport = commands.filter(c => c.command === 'view.setBounds').at(-1).args;
+      assert.ok(Math.abs(bounds.x + 28 - Math.max(viewport.x, toolbar.star.right - 440)) <= 1);
+      await screenshot(shell.webContents, `${theme}-${saved ? 'saved' : 'new'}-toolbar`);
+      await screenshot(wc, `${theme}-${saved ? 'saved' : 'new'}-popup`);
+      try { fs.writeFileSync(path.join(out, `${theme}-${saved ? 'saved' : 'new'}-window.png`), (await shell.capturePage()).toPNG()); } catch {}
+      if (systemPreferences.getMediaAccessStatus('screen') === 'granted') {
+        const sources = await desktopCapturer.getSources({ types: ['window'], thumbnailSize: { width: 1100, height: 650 } });
+        const own = sources.find(s => s.id === shell.getMediaSourceId());
+        if (own && !own.thumbnail.isEmpty()) fs.writeFileSync(path.join(out, `${theme}-${saved ? 'saved' : 'new'}-native.png`), own.thumbnail.toPNG());
+      }
+      metrics.push({ theme, saved, toolbar, bounds, ui });
+      await wc.executeJavaScript('window.cobrowserChrome.dismiss()'); await wait(100);
+    }
+  }
+  // New/save/update/delete, with real native input and native JS confirmations.
+  records = []; shell.webContents.send('browser:bookmarks-changed', { bookmarks: records });
+  await click(shell.webContents, '.browser-address-star');
+  const view = shell.contentView.children.find(v => v.webContents?.getURL().includes('cobrowser-chrome')), wc = view.webContents;
+  await click(wc, '.cbchrome-action.primary'); assert.equal(records.length, 1);
+  await click(shell.webContents, '.browser-address-star');
+  await wc.executeJavaScript(`(()=>{const i=document.querySelector('.cbchrome-input');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(i,'更新后的标题');i.dispatchEvent(new Event('input',{bubbles:true}))})()`);
+  await click(wc, '.cbchrome-action.primary'); assert.equal(records.length, 1); assert.equal(records[0].title, '更新后的标题');
+  let confirmations = 0, accept = false;
+  wc.debugger.on('message', (_e, method) => { if (method === 'Page.javascriptDialogOpening') { confirmations++; void wc.debugger.sendCommand('Page.handleJavaScriptDialog', { accept }); } });
+  await wc.debugger.sendCommand('Page.enable');
+  await click(shell.webContents, '.browser-address-star'); await click(wc, '.cbchrome-action.danger'); assert.equal(records.length, 1);
+  accept = true; await click(wc, '.cbchrome-action.danger'); assert.equal(records.length, 0);
+  await click(shell.webContents, '.browser-address-star');
+  const deletes = commands.filter(c => c.command === 'bookmarks.delete').length;
+  await click(wc, '.cbchrome-action.danger'); assert.equal(commands.filter(c => c.command === 'bookmarks.delete').length, deletes);
+  assert.equal(confirmations, 3); assert.equal(view.getVisible(), false);
+  // Mouse-down on the inline button preserves input focus and selection; no form submit.
+  await shell.webContents.executeJavaScript(`(()=>{const i=document.querySelector('.browser-address-input');i.focus();i.select()})()`);
+  shell.webContents.insertText('typed address'); await wait(100);
+  const navCount = commands.filter(c => c.command === 'navigate').length;
+  await click(shell.webContents, '.browser-address-star');
+  assert.equal(await shell.webContents.executeJavaScript('document.activeElement.className'), 'browser-address-input');
+  assert.equal(await shell.webContents.executeJavaScript('document.querySelector(".browser-address-input").value'), 'typed address');
+  assert.equal(commands.filter(c => c.command === 'navigate').length, navCount);
+  await wc.executeJavaScript('window.cobrowserChrome.dismiss()');
+  await click(shell.webContents, '[aria-label="收藏夹"]'); assert.equal(view.getBounds().width, 476);
+  await wc.executeJavaScript('window.cobrowserChrome.dismiss()');
+  await click(shell.webContents, '[aria-label="更多"]'); metrics.push({ mode: 'menu', bounds: view.getBounds() });
+  assert.equal(view.getBounds().width, 296); assert.equal(view.getBounds().height, 144);
+  await wc.executeJavaScript('window.cobrowserChrome.setMode("proxy")'); metrics.push({ mode: 'proxy', bounds: view.getBounds() });
+  assert.equal(view.getBounds().width, 296); assert.equal(view.getBounds().height, 197);
+  await wc.executeJavaScript('window.cobrowserChrome.setMode("settings")'); metrics.push({ mode: 'settings', bounds: view.getBounds() });
+  const viewport = commands.filter(c => c.command === 'view.setBounds').at(-1).args;
+  assert.deepEqual(view.getBounds(), Object.fromEntries(['x', 'y', 'width', 'height'].map(k => [k, Math.round(viewport[k])])));
+  await wc.executeJavaScript('window.cobrowserChrome.dismiss()');
+  await cmd('view.setBounds', { ...viewport, width: 320 });
+  await cmd('chrome.toggle', { mode: 'bookmark', page }); await wait(200);
+  assert.equal(view.getBounds().width, 376);
+  await screenshot(wc, 'narrow-popup');
+  metrics.push({ mode: 'bookmark-narrow', bounds: view.getBounds() });
+  fs.writeFileSync(path.join(out, 'metrics.json'), JSON.stringify(metrics, null, 2));
+  console.log('PASS inline star, themes, unified popup, save/update/delete/confirmation, draft discard, input focus, list/menu/proxy/settings', out);
+  browser.destroyAll(); shell.destroy(); app.exit(0);
+}).catch(error => { console.error(error); app.exit(1); });

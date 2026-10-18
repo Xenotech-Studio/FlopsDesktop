@@ -2961,6 +2961,14 @@ export default function CobrowserPane({
             onBlur={() => setEditingAddress(false)}
             spellCheck={false}
           />
+          <button ref={bookmarkBtnRef} type="button"
+            className={`browser-nav-btn browser-address-star${bookmarked ? " is-bookmarked" : ""}`}
+            aria-label={bookmarked ? "编辑收藏" : "添加收藏"} aria-pressed={bookmarked} aria-haspopup="dialog"
+            title={activeTab?.url === "flops://newtab" ? "默认页不能收藏" : bookmarked ? "编辑收藏" : "添加收藏"}
+            onMouseDown={(e) => e.preventDefault()}
+            disabled={!activeTab?.url || activeTab.url === "flops://newtab"} onClick={() => void onBookmarkClick()}>
+            <Star size={16} fill={bookmarked ? "currentColor" : "none"} />
+          </button>
         </form>
         {/* 「视图跟随 Agent」开关（原来这个位置是「接管 / 交还」）。**它只管视图，不拦 agent**：
             开 = agent 读/查/跳转/开新标签，这一列都跟着切过去；
@@ -3021,11 +3029,6 @@ export default function CobrowserPane({
           title={isCross ? "请在页面所在设备打开密码库" : "本机密码库"}
           disabled={isCross || !browser?.openPasswords}
           onClick={() => void browser.openPasswords(activeTab?.id)}><KeyRound size={16} /></button>
-        <button ref={bookmarkBtnRef} type="button" className="browser-nav-btn" aria-label={bookmarked ? "编辑收藏" : "添加收藏"}
-          title={activeTab?.url === "flops://newtab" ? "默认页不能收藏" : bookmarked ? "编辑收藏" : "添加收藏"}
-          disabled={!activeTab?.url || activeTab.url === "flops://newtab"} onClick={() => void onBookmarkClick()}>
-          <Star size={16} fill={bookmarked ? "currentColor" : "none"} />
-        </button>
         <button ref={bookmarkListBtnRef} type="button" className="browser-nav-btn" aria-label="收藏夹" title="收藏夹"
           onClick={() => void onBookmarkListClick()}><LibraryBig size={16} /></button>
         <button

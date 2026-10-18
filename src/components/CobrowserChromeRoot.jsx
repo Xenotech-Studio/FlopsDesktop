@@ -73,7 +73,13 @@ const CSS = `
 .cbchrome-sep { height: 1px; margin: 4px 6px; background: var(--cbchrome-border); }
 .cbchrome-item { display: block; width: 100%; height: 28px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; color: var(--cbchrome-text); font-size: 12px; text-align: left; cursor: pointer; }
 .cbchrome-item:hover { background: var(--cbchrome-hover); }
-.cbchrome-bookmark { box-sizing: border-box; width: calc(100% - 2 * var(--cbchrome-pad, 28px)); min-width: 0; }
+.cbchrome-bookmark { box-sizing: border-box; width: calc(100% - 2 * var(--cbchrome-pad, 28px)); min-width: 0; max-height: calc(100% - 2 * var(--cbchrome-pad, 28px)); overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 16px; }
+.cbchrome-bookmark > * { flex-shrink: 0; }
+.cbchrome-bookmark .cbchrome-title { height: 20px; padding: 0; }
+.cbchrome-bookmark .cbchrome-input { height: 32px; min-height: 32px; }
+.cbchrome-bookmark .cbchrome-url-input { margin: 0; width: 100%; min-height: 20px; padding: 0 10px; }
+.cbchrome-bookmark .cbchrome-actions { justify-content: space-between; margin: 0; padding: 12px 0 0; }
+.cbchrome-bookmark .cbchrome-action.danger { color: var(--cbchrome-text); }
 .cbchrome-title { height: 28px; display: flex; align-items: center; padding: 0 10px; font-size: 12px; font-weight: 600; }
 .cbchrome-input { box-sizing: border-box; width: 100%; min-width: 0; height: 30px; border: 1px solid transparent; border-radius: 8px; padding: 0 10px; color: var(--cbchrome-text); background: var(--cbchrome-bg-muted); font: inherit; font-size: 12px; outline: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: ltr; }
 .cbchrome-input::placeholder { color: var(--cbchrome-muted); }
@@ -326,6 +332,13 @@ export default function CobrowserChromeRoot() {
     if (closeAfter) dismiss();
   }, [core, groupKey, dismiss]);
 
+  const removeCurrentBookmark = useCallback(() => {
+    if (currentBookmark) return deleteBookmark(currentBookmark, true);
+    // Unsaved drafts have no server record to delete. Keep the same controls,
+    // but make abandoning the draft explicit and never send a delete request.
+    if (window.confirm("放弃这次收藏？当前输入不会保存。")) dismiss();
+  }, [currentBookmark, deleteBookmark, dismiss]);
+
   const filteredBookmarks = useMemo(() => {
     const q = bookmarkQuery.trim().toLocaleLowerCase();
     if (!q) return bookmarks;
@@ -347,15 +360,14 @@ export default function CobrowserChromeRoot() {
   }
 
   if (mode === "bookmark") {
-    return <>{styleTag}<div className="cbchrome-pad" onMouseDown={dismiss} /><div className="cbchrome-menu cbchrome-bookmark">
-      <div className="cbchrome-title">{currentBookmark ? "编辑收藏" : "添加收藏"}</div>
-      <input ref={bookmarkTitleRef} className="cbchrome-input" value={bookmarkTitle} onChange={(e) => setBookmarkTitle(e.target.value)} onBlur={(e) => { e.currentTarget.scrollLeft = 0; }} onKeyDown={(e) => { if (e.key === "Enter") void saveBookmark(); }} placeholder="名称" />
+    return <>{styleTag}<div className="cbchrome-pad" onMouseDown={dismiss} /><div className="cbchrome-menu cbchrome-bookmark" role="dialog" aria-label="收藏">
+      <div className="cbchrome-title">收藏</div>
+      <input ref={bookmarkTitleRef} className="cbchrome-input" value={bookmarkTitle} onChange={(e) => setBookmarkTitle(e.target.value)} onBlur={(e) => { e.currentTarget.scrollLeft = 0; }} onKeyDown={(e) => { if (e.key === "Enter") void saveBookmark(); }} placeholder="名称" aria-label="收藏名称" />
       <input ref={bookmarkUrlRef} className="cbchrome-url cbchrome-url-input" readOnly value={activePage?.url || "当前页面不可收藏"} title={activePage?.url || ""} onBlur={(e) => { e.currentTarget.scrollLeft = 0; }} aria-label="网址" />
       {bookmarkMessage ? <div className="cbchrome-error">{bookmarkMessage}</div> : null}
       <div className="cbchrome-actions">
-        {currentBookmark ? <button className="cbchrome-action danger" type="button" onClick={() => void deleteBookmark(currentBookmark, true)}>删除</button> : null}
-        <button className="cbchrome-action" type="button" onClick={dismiss}>取消</button>
-        <button className="cbchrome-action primary" type="button" disabled={!activePage?.url || bookmarkLoading} onClick={() => void saveBookmark()}>保存</button>
+        <button className="cbchrome-action danger" type="button" disabled={bookmarkLoading} onClick={() => void removeCurrentBookmark()}>删除</button>
+        <button className="cbchrome-action primary" type="button" disabled={!activePage?.url || bookmarkLoading} onClick={() => void saveBookmark()}>确定</button>
       </div>
     </div></>;
   }

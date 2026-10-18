@@ -7554,6 +7554,7 @@ html[data-theme="dark"] .cobrowser-addressbar .browser-nav-btn:hover:not(:disabl
    **min-height 必须显式压掉**：全局 `input { min-height: 36px }`(app.css:56) 比 height 优先级更高，
    不覆盖的话输入框会被撑到 36px，比同行的按钮高出一截（用户反馈的「被撑高」根因）。 */
 .cobrowser-addressbar .browser-address-input {
+  padding-right: 38px;
   height: var(--cowriter-doc-tab-capsule-height, 28px);
   min-height: var(--cowriter-doc-tab-capsule-height, 28px);
   /* 同理要压成 0（它是 form 的 flex 子项）—— 见下方跟随开关那段注释。 */
@@ -7567,6 +7568,23 @@ html[data-theme="dark"] .cobrowser-addressbar .browser-nav-btn:hover:not(:disabl
      一份值、两处用，改灰底时不必记得同步第二处。 */
   --cobrowser-addr-bg: var(--color-bg-muted, #f3f4f6);
   background: var(--cobrowser-addr-bg);
+}
+.cobrowser-addressbar .browser-address-star {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  padding: 0;
+  border-radius: 50%;
+}
+.cobrowser-addressbar .browser-address-star.is-bookmarked {
+  color: var(--color-accent, #2563eb);
+}
+html[data-theme="dark"] .cobrowser-addressbar .browser-address-star.is-bookmarked {
+  color: var(--color-accent, #60a5fa);
 }
 html[data-theme="dark"] .cobrowser-addressbar .browser-address-input {
   --cobrowser-addr-bg: color-mix(in srgb, var(--color-bg) 72%, var(--color-border));
@@ -7602,6 +7620,7 @@ html[data-theme="dark"] .cobrowser-addressbar .browser-address-input:focus {
    不显式压成 0 的话它根本不肯缩，整行就会被挤出去（开关是 flex:0 0 auto + nowrap，不会先屈服）。
    两层都要写：form 是 addressbar 的 flex 子项，input 又是 form 的 flex 子项。 */
 .cobrowser-addressbar .browser-address-form {
+  position: relative;
   min-width: 0;
 }
 
