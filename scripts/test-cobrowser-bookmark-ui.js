@@ -112,7 +112,12 @@ app.whenReady().then(async () => {
       assert.deepEqual(ui.buttons, ['删除', '确定']); assert.equal(ui.titleScroll, 0); assert.equal(ui.urlScroll, 0);
       assert.ok(ui.url.startsWith('https://')); assert.equal(ui.padding, '16px'); assert.equal(ui.scrollHeight, ui.clientHeight);
       assert.equal(await wc.executeJavaScript(`/Not Found|离线缓存|internal|debug-path/.test(document.body.innerText)`), false);
-      const bounds = view.getBounds(); assert.equal(bounds.width, 436); assert.equal(bounds.height, 268);
+      const geometry = await wc.executeJavaScript(`(()=>{const rect=s=>document.querySelector(s).getBoundingClientRect().toJSON();return{icon:rect('.cbchrome-bookmark .cbchrome-site-icon'),name:rect('.cbchrome-input'),url:rect('.cbchrome-url-input'),fields:rect('.cbchrome-bookmark-fields'),title:!!document.querySelector('.cbchrome-bookmark .cbchrome-title')}})()`);
+      assert.equal(geometry.icon.width, 48); assert.equal(geometry.title, false);
+      assert.equal(geometry.name.x, geometry.url.x); assert.equal(geometry.name.width, geometry.url.width);
+      assert.equal(geometry.name.x - geometry.icon.right, 12); assert.equal(geometry.url.y - geometry.name.bottom, 8);
+      assert.equal(geometry.icon.y + geometry.icon.height / 2, geometry.fields.y + geometry.fields.height / 2);
+      const bounds = view.getBounds(); assert.equal(bounds.width, 436); assert.equal(bounds.height, 208);
       assert.ok(bounds.y + 28 >= toolbar.star.bottom);
       const viewport = commands.filter(c => c.command === 'view.setBounds').at(-1).args;
       assert.ok(Math.abs(bounds.x + 28 - Math.max(viewport.x, toolbar.star.right - 380)) <= 1);
@@ -124,7 +129,7 @@ app.whenReady().then(async () => {
         const own = sources.find(s => s.id === shell.getMediaSourceId());
         if (own && !own.thumbnail.isEmpty()) fs.writeFileSync(path.join(out, `${theme}-${saved ? 'saved' : 'new'}-native.png`), own.thumbnail.toPNG());
       }
-      metrics.push({ theme, saved, toolbar, bounds, ui });
+      metrics.push({ theme, saved, toolbar, bounds, ui, geometry });
       await wc.executeJavaScript('window.cobrowserChrome.dismiss()'); await wait(100);
     }
   }
@@ -234,9 +239,13 @@ app.whenReady().then(async () => {
   if (process.env.BOOKMARK_LIVE_SITES === '1') {
     offline = true;
     for (const url of ['https://www.bilibili.com/', 'https://www.bilibili.com/video/BV1j9pS6fEnr/?spm_id_from=333.1007.tianma.1-1-1.click', 'https://github.com/', 'https://www.zhihu.com/']) {
-      const navigation = await cmd('navigate', { url }); await wait(4000);
-      let site = webContents.getAllWebContents().find(w => w.getURL().startsWith(new URL(url).origin));
-      if (!site) { await cmd('navigate', { url }); await wait(5000); site = webContents.getAllWebContents().find(w => w.getURL().startsWith(new URL(url).origin)); }
+      // Don't let the previous site's beforeunload/navigation handling interfere
+      // with an unrelated site's screenshot. Each gets its own isolated tab.
+      const previousIds = new Set(webContents.getAllWebContents().map(w => w.id));
+      const findSite = () => webContents.getAllWebContents().find(w => !previousIds.has(w.id) && w.getURL().startsWith(new URL(url).origin));
+      const navigation = await cmd('navigate', { url, new_tab: true }); await wait(4000);
+      let site = findSite();
+      if (!site) { await cmd('navigate', { url }); await wait(5000); site = findSite(); }
       assert.ok(site, `live site not loaded: ${url} ${JSON.stringify(navigation)}`);
       site.setAudioMuted(true);
       const actualUrl = site.getURL();

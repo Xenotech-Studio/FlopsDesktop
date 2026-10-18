@@ -76,12 +76,13 @@ const CSS = `
 .cbchrome-item:hover { background: var(--cbchrome-hover); }
 .cbchrome-bookmark { box-sizing: border-box; width: calc(100% - 2 * var(--cbchrome-pad, 28px)); min-width: 0; max-height: calc(100% - 2 * var(--cbchrome-pad, 28px)); overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 16px; }
 .cbchrome-bookmark > * { flex-shrink: 0; }
-.cbchrome-bookmark .cbchrome-title { height: 20px; padding: 0; }
 .cbchrome-bookmark .cbchrome-input { height: 32px; min-height: 32px; }
 .cbchrome-bookmark .cbchrome-url-input { margin: 0; width: 100%; min-height: 20px; padding: 0 10px; }
 .cbchrome-bookmark .cbchrome-actions { justify-content: space-between; margin: 0; padding: 12px 0 0; }
 .cbchrome-bookmark .cbchrome-action.danger { color: var(--cbchrome-text); }
-.cbchrome-bookmark-heading { display: flex; align-items: center; gap: 12px; height: 48px; min-width: 0; }
+.cbchrome-bookmark-content { display: grid; grid-template-columns: 48px minmax(0, 1fr); align-items: center; gap: 12px; min-width: 0; }
+.cbchrome-bookmark-fields { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.cbchrome-bookmark-status { flex: 1; min-width: 0; align-self: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: center; color: var(--cbchrome-muted); font-size: 11px; }
 .cbchrome-site-icon { position: relative; flex: 0 0 48px; width: 48px; height: 48px; border-radius: 10px; overflow: hidden; display: inline-flex; align-items: center; justify-content: center; background: var(--cbchrome-hover); color: var(--cbchrome-muted); font-size: 22px; font-weight: 600; }
 .cbchrome-site-icon img { position: absolute; width: 100%; height: 100%; object-fit: cover; }
 .cbchrome-bookmark-row .cbchrome-site-icon { flex-basis: 28px; width: 28px; height: 28px; border-radius: 6px; font-size: 14px; }
@@ -375,11 +376,16 @@ export default function CobrowserChromeRoot() {
 
   if (mode === "bookmark") {
     return <>{styleTag}<div className="cbchrome-pad" onMouseDown={dismiss} /><div className="cbchrome-menu cbchrome-bookmark" role="dialog" aria-label="收藏">
-      <div className="cbchrome-bookmark-heading"><BookmarkIcon key={activePage?.url} url={activePage?.url} iconUrl={currentBookmark?.iconUrl} candidates={activePage?.iconCandidates} onResolved={setBookmarkIcon} /><div className="cbchrome-title" role="status">{bookmarkMessage || "收藏"}</div></div>
-      <input ref={bookmarkTitleRef} className="cbchrome-input" value={bookmarkTitle} onChange={(e) => setBookmarkTitle(e.target.value)} onBlur={(e) => { e.currentTarget.scrollLeft = 0; }} onKeyDown={(e) => { if (e.key === "Enter") void saveBookmark(); }} placeholder="名称" aria-label="收藏名称" />
-      <input ref={bookmarkUrlRef} className="cbchrome-url cbchrome-url-input" readOnly value={activePage?.url || "当前页面不可收藏"} title={activePage?.url || ""} onBlur={(e) => { e.currentTarget.scrollLeft = 0; }} aria-label="网址" />
+      <div className="cbchrome-bookmark-content">
+        <BookmarkIcon key={activePage?.url} url={activePage?.url} iconUrl={currentBookmark?.iconUrl} candidates={activePage?.iconCandidates} onResolved={setBookmarkIcon} />
+        <div className="cbchrome-bookmark-fields">
+          <input ref={bookmarkTitleRef} className="cbchrome-input" value={bookmarkTitle} onChange={(e) => setBookmarkTitle(e.target.value)} onBlur={(e) => { e.currentTarget.scrollLeft = 0; }} onKeyDown={(e) => { if (e.key === "Enter") void saveBookmark(); }} placeholder="名称" aria-label="收藏名称" />
+          <input ref={bookmarkUrlRef} className="cbchrome-url cbchrome-url-input" readOnly value={activePage?.url || "当前页面不可收藏"} title={activePage?.url || ""} onBlur={(e) => { e.currentTarget.scrollLeft = 0; }} aria-label="网址" />
+        </div>
+      </div>
       <div className="cbchrome-actions">
         <button className="cbchrome-action danger" type="button" disabled={bookmarkLoading} onClick={() => void removeCurrentBookmark()}>删除</button>
+        <span className="cbchrome-bookmark-status" role="status">{bookmarkMessage}</span>
         <button className="cbchrome-action primary" type="button" disabled={!activePage?.url || bookmarkLoading} onClick={() => void saveBookmark()}>确定</button>
       </div>
     </div></>;
