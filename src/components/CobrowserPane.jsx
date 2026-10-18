@@ -2967,7 +2967,7 @@ export default function CobrowserPane({
             title={activeTab?.url === "flops://newtab" ? "默认页不能收藏" : bookmarked ? "编辑收藏" : "添加收藏"}
             onMouseDown={(e) => e.preventDefault()}
             disabled={!activeTab?.url || activeTab.url === "flops://newtab"} onClick={() => void onBookmarkClick()}>
-            <Star size={13} strokeWidth={1.5} fill={bookmarked ? "currentColor" : "none"} />
+            <Star size={15} strokeWidth={2} fill={bookmarked ? "currentColor" : "none"} />
           </button>
         </form>
         {/* 「视图跟随 Agent」开关（原来这个位置是「接管 / 交还」）。**它只管视图，不拦 agent**：

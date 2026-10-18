@@ -85,6 +85,13 @@ app.whenReady().then(async () => {
   await cmd('env.identify', { executorId: 'bookmark-ui-probe' });
   await cmd('navigate', { new_tab: true, url: page.url });
   await shell.loadFile(path.join(out, 'pane.html')); await wait(2000);
+  // Wait for the real pane to receive navigation state, not just mount its DOM.
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const ready = await shell.webContents.executeJavaScript(`document.querySelector('.browser-address-input')?.value === ${JSON.stringify(page.url)} && !document.querySelector('.browser-address-star')?.disabled`);
+    if (ready) break;
+    if (attempt === 99) throw Error('bookmark fixture navigation did not become ready');
+    await wait(100);
+  }
   if (process.env.BOOKMARK_BASELINE === '1') {
     await click(shell.webContents, '.browser-address-star'); await wait(500);
     const wc = shell.contentView.children.find(v => v.webContents?.getURL().includes('cobrowser-chrome')).webContents;
@@ -103,7 +110,8 @@ app.whenReady().then(async () => {
       assert.equal(toolbar.pressed, String(saved)); assert.ok(toolbar.star.x > toolbar.input.x && toolbar.star.right < toolbar.input.right);
       assert.ok(toolbar.paddingRight >= toolbar.input.right - toolbar.star.x);
       const starStyle = await shell.webContents.executeJavaScript(`(()=>{const s=document.querySelector('.browser-address-star'),svg=s.querySelector('svg');return{width:svg.getBoundingClientRect().width,color:getComputedStyle(s).color,stroke:getComputedStyle(svg).strokeWidth,fill:svg.getAttribute('fill')}})()`);
-      assert.equal(starStyle.width, 13); assert.equal(starStyle.stroke, '1.5px');
+      assert.equal(starStyle.width, 15); assert.equal(starStyle.stroke, '2px');
+      assert.equal(toolbar.star.width, 24); assert.equal(toolbar.star.height, 24);
       assert.equal(starStyle.fill, saved ? 'currentColor' : 'none');
       await shell.webContents.executeJavaScript('document.activeElement.blur()');
       await click(shell.webContents, '.browser-address-star'); await wait(500);
@@ -111,6 +119,19 @@ app.whenReady().then(async () => {
       const view = shell.contentView.children.find(v => v.webContents?.getURL().includes('cobrowser-chrome'));
       assert.ok(view?.getVisible());
       const wc = view.webContents;
+      if (process.env.BOOKMARK_STAR_ONLY === '1') {
+        assert.equal(await wc.executeJavaScript("document.querySelectorAll('.cbchrome-bookmark button').length"), 2);
+        await screenshot(shell.webContents, `${theme}-${saved ? 'saved' : 'new'}-toolbar`);
+        metrics.push({ theme, saved, toolbar, starStyle });
+        await wc.executeJavaScript('window.cobrowserChrome.dismiss()'); await wait(100);
+        continue;
+      }
+      await wc.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+      for (let attempt = 0; attempt < 100; attempt++) {
+        if (await wc.executeJavaScript(`document.querySelector('.cbchrome-url-input')?.value === ${JSON.stringify(page.url)}`)) break;
+        if (attempt === 99) throw Error('bookmark editor did not receive fixture URL');
+        await wait(100);
+      }
       const ui = await wc.executeJavaScript(`(()=>{const m=document.querySelector('.cbchrome-bookmark'),t=document.querySelector('.cbchrome-input'),u=document.querySelector('.cbchrome-url-input');return{buttons:[...m.querySelectorAll('button')].map(b=>b.textContent),title:t.value,titleScroll:t.scrollLeft,url:u.value,urlScroll:u.scrollLeft,padding:getComputedStyle(m).padding,scrollHeight:m.scrollHeight,clientHeight:m.clientHeight}})()`);
       assert.deepEqual(ui.buttons, ['删除', '确定']); assert.equal(ui.titleScroll, 0); assert.equal(ui.urlScroll, 0);
       assert.ok(ui.url.startsWith('https://')); assert.equal(ui.padding, '16px'); assert.equal(ui.scrollHeight, ui.clientHeight);
@@ -140,6 +161,14 @@ app.whenReady().then(async () => {
     }
   }
   // New/save/update/delete, with real native input and native JS confirmations.
+  if (process.env.BOOKMARK_STAR_ONLY === '1') {
+    await shell.webContents.executeJavaScript(`(()=>{const i=document.querySelector('.browser-address-input');i.focus();i.select()})()`);
+    shell.webContents.insertText('typed address'); await wait(100);
+    assert.equal(await shell.webContents.executeJavaScript("document.querySelector('.browser-address-input').value"), 'typed address');
+    fs.writeFileSync(path.join(out, 'metrics.json'), JSON.stringify(metrics, null, 2));
+    console.log('PASS star four states, popup opens, address typing', out);
+    browser.destroyAll(); shell.destroy(); app.exit(0); return;
+  }
   records = []; shell.webContents.send('browser:bookmarks-changed', { bookmarks: records });
   await click(shell.webContents, '.browser-address-star');
   const view = shell.contentView.children.find(v => v.webContents?.getURL().includes('cobrowser-chrome')), wc = view.webContents;

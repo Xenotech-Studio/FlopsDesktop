@@ -7587,9 +7587,9 @@ html[data-theme="dark"] .cobrowser-addressbar .browser-nav-btn:hover:not(:disabl
   color: color-mix(in srgb, var(--color-text-muted, #737373) 76%, transparent);
 }
 .cobrowser-addressbar .browser-address-star svg {
-  width: 13px;
-  height: 13px;
-  stroke-width: 1.5;
+  width: 15px;
+  height: 15px;
+  stroke-width: 2;
 }
 .cobrowser-addressbar .browser-address-star:hover:not(:disabled) {
   color: var(--color-text-muted, #737373);
