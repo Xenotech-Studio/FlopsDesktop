@@ -64,7 +64,7 @@ const externalRequests = createExternalReferenceRequests({
 });
 const { consumedNewtabs, consumeNewtab } = require("./cobrowserNewtabConsumption");
 const cobrowserProxy = require("./cobrowserProxy");
-const { createBookmarkManager } = require("./cobrowserBookmarks");
+const { createBookmarkManager, safeIconUrl } = require("./cobrowserBookmarks");
 const videoCodec = require("./cobrowserCodec");
 const { DEFER_PLAYBACK_JS, RELEASE_PLAYBACK_JS } = require("./cobrowserPlayback");
 
@@ -2470,8 +2470,8 @@ const CHROME_MENU_BASE_H = 88; // ⋮ 菜单：缩放一行 + 分隔线 + 设置
 // 代理下拉是固定三项（直连 / 走代理 / 自动切换）+ 分隔线 + 「设置…」：
 // 3×30 + 9 + 30 + 上下 padding —— 这条 view 是透明的，覆盖多大就吃多大点击，不能给多。
 const CHROME_PROXY_H = 3 * 30 + 9 + 30 + 12;
-const CHROME_BOOKMARK_W = 440;
-const CHROME_BOOKMARK_H = 184;
+const CHROME_BOOKMARK_W = 380;
+const CHROME_BOOKMARK_H = 212;
 const CHROME_BOOKMARKS_W = 420;
 const CHROME_BOOKMARKS_H = 480;
 const CHROME_MENU_MARGIN = 8; // 菜单距视口右缘
@@ -3011,7 +3011,7 @@ function sendChromePresent() {
     settingsPage: chromeView.settingsPage || "",
     activePage: chromeView.page || (() => {
       const w = activeWindowOf(chromeView.gkey || "");
-      return w ? { url: w.url || w.view?.webContents?.getURL?.() || "", title: w.title || w.view?.webContents?.getTitle?.() || "" } : null;
+      return w ? { url: w.url || w.view?.webContents?.getURL?.() || "", title: w.title || w.view?.webContents?.getTitle?.() || "", iconCandidates: w.iconCandidates || [] } : null;
     })(),
   };
   if (!chromeView.view) return;
@@ -3314,6 +3314,7 @@ function windowSummary(win, conv) {
   return {
     id: win.id,
     globalId: globalWindowId(win.id),
+    iconCandidates: win.iconCandidates || [],
     special: win.special || "",
     title,
     url,
@@ -3837,6 +3838,16 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   windows.set(id, win);
 
   const wc = view.webContents;
+  wc.ipc.on("browser:pageIcons", (event, data) => {
+    if (event.senderFrame !== wc.mainFrame || data?.pageUrl !== wc.getURL() || !Array.isArray(data.urls)) return;
+    const urls = [...new Set(data.urls.slice(0, 12).map(safeIconUrl).filter(Boolean))];
+    if (JSON.stringify(urls) === JSON.stringify(win.iconCandidates || [])) return;
+    win.iconCandidates = urls;
+    broadcastWindowConvs(id);
+    markWindowDirty(id);
+    if (chromeView.page?.url === data.pageUrl) chromeView.page = { ...chromeView.page, iconCandidates: urls };
+    if (chromeView.mode === "bookmark") sendChromePresent();
+  });
   // about:blank popups inherit the opener's preferences, ignoring override flags.
   // Ask by sender identity, not a popup-only flag. Playback state is sampled at
   // document start too: a foreground module awaiting play() must not deadlock
@@ -3964,6 +3975,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   wc.on("did-start-navigation", (details) => {
     const d = details && typeof details === "object" ? details : {};
     if (d.isMainFrame === false || d.isSameDocument) return;
+    win.iconCandidates = [];
     externalRequests.abort(win.id);
     win._lastNavStartAt = nowMs();
     win._navSeq += 1;
@@ -3975,6 +3987,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     void injectNewDocumentScriptsLate(win, u);
   });
   wc.on("did-navigate-in-page", onNav);
+  wc.on("did-navigate-in-page", () => wc.send("browser:requestIcons"));
   wc.on("did-start-loading", onNav);
   wc.on("did-stop-loading", onNav);
   wc.on("did-finish-load", onNav);
@@ -6980,7 +6993,7 @@ async function runCommand(command, a, gkey, ctx) {
       // **参数在这个 switch 里叫 a，不叫 payload** —— 上一版写成 payload 直接 ReferenceError，
       // 命令整条抛掉、被渲染层的 try/catch 静默吞了，表现就是"点 ⋮ 没反应"。
       chromeView.anchorX = Number.isFinite(Number(a.anchorX)) ? Number(a.anchorX) : null;
-      chromeView.page = a.page && typeof a.page === "object" ? { url: String(a.page.url || ""), title: String(a.page.title || "") } : null;
+      chromeView.page = a.page && typeof a.page === "object" ? { url: String(a.page.url || ""), title: String(a.page.title || ""), iconCandidates: Array.isArray(a.page.iconCandidates) ? a.page.iconCandidates.slice(0, 12).map(safeIconUrl).filter(Boolean) : [] } : null;
       return toggleChromeView(gkey, a.mode);
     }
 
@@ -6988,7 +7001,7 @@ async function runCommand(command, a, gkey, ctx) {
     case "bookmarks.list":
       return bookmarkManager.list();
     case "bookmarks.upsert": {
-      const res = await bookmarkManager.upsert({ id: a.id, url: a.url, title: a.title, folder: a.folder });
+      const res = await bookmarkManager.upsert({ id: a.id, url: a.url, title: a.title, folder: a.folder, ...(a.iconUrl != null ? { iconUrl: safeIconUrl(a.iconUrl) } : {}) });
       if (res.ok) broadcastBookmarksChanged(res.bookmarks);
       return res;
     }

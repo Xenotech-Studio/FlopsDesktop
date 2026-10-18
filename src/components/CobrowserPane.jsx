@@ -1027,9 +1027,9 @@ export default function CobrowserPane({
     if (!activeTab?.url || activeTab.url === "flops://newtab") return;
     await api?.browser?.command?.("chrome.toggle", {
       mode: "bookmark", anchorX: bookmarkAnchorX(bookmarkBtnRef),
-      page: { url: activeTab.url, title: activeTab.title || activeTab.url },
+      page: { url: activeTab.url, title: activeTab.title || activeTab.url, iconCandidates: activeTab.iconCandidates },
     }, conversationId);
-  }, [activeTab?.url, activeTab?.title, api, bookmarkAnchorX, conversationId]);
+  }, [activeTab?.url, activeTab?.title, activeTab?.iconCandidates, api, bookmarkAnchorX, conversationId]);
   const onBookmarkListClick = useCallback(async () => {
     await api?.browser?.command?.("chrome.toggle", {
       mode: "bookmarks", anchorX: bookmarkAnchorX(bookmarkListBtnRef),

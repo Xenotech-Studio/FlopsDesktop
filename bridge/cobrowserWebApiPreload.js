@@ -5,6 +5,63 @@ if (process.isMainFrame) {
   // CDP registration is asynchronous; bridge the existing page scripts at preload
   // time instead. No IPC function or script source is exposed to the webpage.
   if (process.argv.includes('--flops-cobrowser')) {
+    // Metadata stays in the isolated world. Never expose privileged fetch/IPC to sites.
+    const httpUrl = (value, base = document.baseURI) => {
+      if (typeof value !== 'string' || !value.trim()) return '';
+      try { const u = new URL(value, base); return /^https?:$/.test(u.protocol) && !u.username && !u.password && u.href.length <= 4096 ? u.href : ''; } catch (_) { return ''; }
+    };
+    const manifests = new Map();
+    let timer;
+    let generation = 0;
+    const size = (value) => Math.max(0, ...String(value || '').split(/\s+/).map(s => s === 'any' ? 512 : Number(s.match(/^(\d+)x\d+$/)?.[1]) || 0));
+    const collect = async () => {
+      const gen = ++generation;
+      const pageUrl = location.href;
+      const candidates = [];
+      const add = (src, rank, pixels, base) => { const url = httpUrl(src, base); if (url) candidates.push({ url, rank, pixels }); };
+      const publish = () => {
+        if (gen !== generation || location.href !== pageUrl) return;
+        candidates.sort((a, b) => a.rank - b.rank || b.pixels - a.pixels);
+        ipcRenderer.send('browser:pageIcons', { pageUrl, urls: [...new Set(candidates.map(x => x.url))].slice(0, 12) });
+      };
+      const manifestUrls = [];
+      document.querySelectorAll('link[rel][href]').forEach(link => {
+        const rel = link.rel.toLowerCase().split(/\s+/);
+        const pixels = size(link.getAttribute('sizes'));
+        if (rel.includes('apple-touch-icon') || rel.includes('apple-touch-icon-precomposed')) add(link.href, pixels && pixels < 128 ? 3 : 0, pixels);
+        else if (rel.includes('icon')) add(link.href, pixels >= 128 ? 2 : 3, pixels);
+        if (rel.includes('manifest')) { const url = httpUrl(link.href); if (url) manifestUrls.push(url); }
+      });
+      if (/^https?:$/.test(location.protocol)) add('/favicon.ico', 4, 0, location.origin);
+      publish();
+      await Promise.all(manifestUrls.slice(0, 2).map(async url => {
+        if (!manifests.has(url)) {
+          // Browser CORS applies; no main-process fetch or authenticated cross-site request.
+          const controller = new AbortController();
+          const timeout = setTimeout(() => controller.abort(), 3000);
+          manifests.set(url, fetch(url, { credentials: 'omit', signal: controller.signal }).then(async response => {
+            if (!response.ok) return [];
+            const reader = response.body.getReader(); let bytes = 0; let text = ''; const decoder = new TextDecoder();
+            while (true) { const part = await reader.read(); if (part.done) break; bytes += part.value.length; if (bytes > 262144) { await reader.cancel(); return []; } text += decoder.decode(part.value, { stream: true }); }
+            const data = JSON.parse(text + decoder.decode());
+            return (Array.isArray(data.icons) ? data.icons : []).slice(0, 32).map(icon => ({ ...icon, src: httpUrl(icon.src, response.url || url) }));
+          }).catch(() => []).finally(() => clearTimeout(timeout)));
+          if (manifests.size > 16) manifests.delete(manifests.keys().next().value);
+        }
+        for (const icon of await manifests.get(url)) {
+          const pixels = size(icon.sizes);
+          if (icon.src && pixels >= 128 && (!icon.purpose || /\b(any|maskable)\b/.test(icon.purpose))) add(icon.src, 1, pixels);
+        }
+      }));
+      publish();
+    };
+    const schedule = () => { clearTimeout(timer); timer = setTimeout(() => void collect(), 80); };
+    new MutationObserver(records => {
+      if (records.some(r => r.type === 'attributes' ? /^(LINK|BASE)$/.test(r.target.tagName) : [...r.addedNodes, ...r.removedNodes].some(n => n.nodeType === 1 && (n.matches('link,base') || n.querySelector('link,base'))))) schedule();
+    }).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['href', 'rel', 'sizes', 'purpose'] });
+    document.addEventListener('DOMContentLoaded', schedule, { once: true });
+    ipcRenderer.on('browser:requestIcons', schedule);
+    schedule();
     const source = ipcRenderer.sendSync('browser:popupScripts');
     if (typeof source === 'string' && source) {
       webFrame.executeJavaScript(source).catch(() => {});

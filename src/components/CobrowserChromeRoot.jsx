@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import BookmarkIcon from "./BookmarkIcon";
 import CobrowserSettingsModal from "./CobrowserSettingsModal.jsx";
 
 /**
@@ -80,6 +81,11 @@ const CSS = `
 .cbchrome-bookmark .cbchrome-url-input { margin: 0; width: 100%; min-height: 20px; padding: 0 10px; }
 .cbchrome-bookmark .cbchrome-actions { justify-content: space-between; margin: 0; padding: 12px 0 0; }
 .cbchrome-bookmark .cbchrome-action.danger { color: var(--cbchrome-text); }
+.cbchrome-bookmark-heading { display: flex; align-items: center; gap: 12px; height: 48px; min-width: 0; }
+.cbchrome-site-icon { position: relative; flex: 0 0 48px; width: 48px; height: 48px; border-radius: 10px; overflow: hidden; display: inline-flex; align-items: center; justify-content: center; background: var(--cbchrome-hover); color: var(--cbchrome-muted); font-size: 22px; font-weight: 600; }
+.cbchrome-site-icon img { position: absolute; width: 100%; height: 100%; object-fit: cover; }
+.cbchrome-bookmark-row .cbchrome-site-icon { flex-basis: 28px; width: 28px; height: 28px; border-radius: 6px; font-size: 14px; }
+.cbchrome-bookmark-row .cbchrome-site-icon img { max-width: 100%; max-height: 100%; }
 .cbchrome-title { height: 28px; display: flex; align-items: center; padding: 0 10px; font-size: 12px; font-weight: 600; }
 .cbchrome-input { box-sizing: border-box; width: 100%; min-width: 0; height: 30px; border: 1px solid transparent; border-radius: 8px; padding: 0 10px; color: var(--cbchrome-text); background: var(--cbchrome-bg-muted); font: inherit; font-size: 12px; outline: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: ltr; }
 .cbchrome-input::placeholder { color: var(--cbchrome-muted); }
@@ -277,6 +283,7 @@ export default function CobrowserChromeRoot() {
   const [bookmarkLoading, setBookmarkLoading] = useState(false);
   const [bookmarkMessage, setBookmarkMessage] = useState("");
   const [bookmarkTitle, setBookmarkTitle] = useState("");
+  const [bookmarkIcon, setBookmarkIcon] = useState(null);
   const [bookmarkQuery, setBookmarkQuery] = useState("");
   const bookmarkTitleRef = useRef(null);
   const bookmarkUrlRef = useRef(null);
@@ -316,12 +323,13 @@ export default function CobrowserChromeRoot() {
     setBookmarkMessage("");
     const res = await core?.browser?.command?.("bookmarks.upsert", {
       id: currentBookmark?.id, url: activePage.url, title: bookmarkTitle || activePage.url,
+      ...(bookmarkIcon !== null ? { iconUrl: bookmarkIcon } : {}),
     }, groupKey);
     const result = res?.result || res;
     if (!result?.ok) { setBookmarkMessage(result?.error || "收藏未保存"); return; }
     setBookmarks(result.bookmarks || []);
     dismiss();
-  }, [core, groupKey, activePage, currentBookmark, bookmarkTitle, dismiss]);
+  }, [core, groupKey, activePage, currentBookmark, bookmarkTitle, bookmarkIcon, dismiss]);
 
   const deleteBookmark = useCallback(async (item, closeAfter = false) => {
     if (!item || !window.confirm(`删除收藏“${item.title || item.url}”？`)) return;
@@ -361,7 +369,7 @@ export default function CobrowserChromeRoot() {
 
   if (mode === "bookmark") {
     return <>{styleTag}<div className="cbchrome-pad" onMouseDown={dismiss} /><div className="cbchrome-menu cbchrome-bookmark" role="dialog" aria-label="收藏">
-      <div className="cbchrome-title">收藏</div>
+      <div className="cbchrome-bookmark-heading"><BookmarkIcon key={activePage?.url} url={activePage?.url} iconUrl={currentBookmark?.iconUrl} candidates={activePage?.iconCandidates} onResolved={setBookmarkIcon} /><div className="cbchrome-title">收藏</div></div>
       <input ref={bookmarkTitleRef} className="cbchrome-input" value={bookmarkTitle} onChange={(e) => setBookmarkTitle(e.target.value)} onBlur={(e) => { e.currentTarget.scrollLeft = 0; }} onKeyDown={(e) => { if (e.key === "Enter") void saveBookmark(); }} placeholder="名称" aria-label="收藏名称" />
       <input ref={bookmarkUrlRef} className="cbchrome-url cbchrome-url-input" readOnly value={activePage?.url || "当前页面不可收藏"} title={activePage?.url || ""} onBlur={(e) => { e.currentTarget.scrollLeft = 0; }} aria-label="网址" />
       {bookmarkMessage ? <div className="cbchrome-error">{bookmarkMessage}</div> : null}
@@ -381,6 +389,7 @@ export default function CobrowserChromeRoot() {
         {bookmarkLoading && !bookmarks.length ? <div className="cbchrome-url">正在加载…</div> : null}
         {!bookmarkLoading && !filteredBookmarks.length ? <div className="cbchrome-url">没有匹配的收藏</div> : null}
         {filteredBookmarks.map((item) => <button key={item.id} type="button" className="cbchrome-bookmark-row" onClick={() => void core?.browser?.command?.("bookmarks.open", { url: item.url }, groupKey)}>
+          <BookmarkIcon url={item.url} iconUrl={item.iconUrl} />
           <span className="cbchrome-bookmark-copy"><span className="cbchrome-bookmark-name">{item.title || item.url}</span><span className="cbchrome-bookmark-url">{item.url}</span></span>
           <span className="cbchrome-delete" role="button" tabIndex={0} title="删除" onClick={(e) => { e.stopPropagation(); void deleteBookmark(item); }}>×</span>
         </button>)}

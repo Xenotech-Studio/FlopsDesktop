@@ -8,7 +8,7 @@ const { createBookmarkManager, normalize } = require("../main/cobrowserBookmarks
 async function main() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "flops-bookmarks-"));
   const app = { getPath: () => dir };
-  let server = [{ id: "server-1", url: "https://example.com", title: "Server", createdAt: 1, updatedAt: 2, folder: null }];
+  let server = [{ id: "server-1", url: "https://example.com", title: "Server", createdAt: 1, updatedAt: 2, folder: null, iconUrl: "" }];
   let online = true;
   const fetchImpl = async (url, options = {}) => {
     if (!online) throw new Error("offline");
@@ -17,6 +17,7 @@ async function main() {
       const existing = server.find((x) => x.url === input.url || x.id === input.id);
       const item = existing || { id: "server-2", createdAt: 3 };
       Object.assign(item, { url: input.url, title: input.title || input.url, updatedAt: 4, folder: input.folder || null });
+      if (input.iconUrl !== undefined) item.iconUrl = input.iconUrl;
       if (!existing) server.unshift(item);
       return response({ ok: true, bookmark: item });
     }
@@ -33,7 +34,7 @@ async function main() {
   const dedup = await manager.upsert({ url: "https://example.com", title: "Renamed" });
   assert.strictEqual(dedup.bookmarks.length, 1, "duplicate URL does not create a second bookmark");
   assert.strictEqual(dedup.bookmark.id, "server-1");
-  await manager.upsert({ url: "https://flops.example", title: "Flops Docs" });
+  await manager.upsert({ url: "https://flops.example", title: "Flops Docs", iconUrl: "https://flops.example/touch.png" });
   assert.strictEqual((await manager.remove("server-1")).bookmarks.length, 1);
 
   online = false;
@@ -41,6 +42,11 @@ async function main() {
   const cached = await manager.list();
   assert.strictEqual(cached.stale, true);
   assert.strictEqual(cached.bookmarks[0].url, "https://flops.example");
+  assert.strictEqual(cached.bookmarks[0].iconUrl, "https://flops.example/touch.png");
+  const restartedCache = require('child_process').execFileSync(process.execPath, ['-e', `const {createBookmarkManager}=require(${JSON.stringify(path.resolve(__dirname, '../main/cobrowserBookmarks'))});console.log(JSON.stringify(createBookmarkManager({app:{getPath:()=>${JSON.stringify(dir)}},getServer:()=>({baseUrl:'https://server',token:'t'})}).readCache()))`], { encoding: 'utf8' });
+  assert.strictEqual(JSON.parse(restartedCache)[0].iconUrl, "https://flops.example/touch.png", "URL survives a real new Node process");
+  assert.strictEqual(normalize([{ id: "legacy", url: "https://legacy.example" }])[0].iconUrl, "");
+  assert.strictEqual(normalize([{ id: "bad", url: "https://legacy.example", iconUrl: "data:image/png;base64,abc" }])[0].iconUrl, "");
   assert.strictEqual((await manager.upsert({ url: "https://lost.example" })).ok, false, "failed writes are explicit");
 
   const filtered = normalize(cached.bookmarks).filter((x) => `${x.title}\n${x.url}`.toLowerCase().includes("flops"));

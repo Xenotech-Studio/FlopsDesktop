@@ -1,6 +1,6 @@
 // Actual React pane + native chrome view, isolated profile and in-memory bookmarks.
 // ./node_modules/.bin/electron scripts/test-cobrowser-bookmark-ui.js --user-data-dir=/tmp/flops-probe-<uuid>
-const { app, BrowserWindow, ipcMain, nativeTheme, session, desktopCapturer, systemPreferences } = require('electron');
+const { app, BrowserWindow, ipcMain, nativeTheme, session, desktopCapturer, systemPreferences, net, webContents } = require('electron');
 const fs = require('node:fs'), path = require('node:path'), assert = require('node:assert/strict');
 const ROOT = path.resolve(__dirname, '..');
 const profile = app.commandLine.getSwitchValue('user-data-dir');
@@ -22,7 +22,7 @@ ipcMain.handle('core:settings:getCobrowserWebApiGrants', () => []);
 ipcMain.handle('core:settings:getCobrowserTrustedInsecureOrigins', () => []);
 ipcMain.handle('core:settings:getCobrowserDevtoolsEnhanced', () => false);
 app.on('window-all-closed', () => {});
-setTimeout(() => { console.error('FAIL timeout'); app.exit(2); }, 120000).unref();
+setTimeout(() => { console.error('FAIL timeout'); app.exit(2); }, 240000).unref();
 async function click(wc, selector) {
   const p = await wc.executeJavaScript(`(()=>{const e=document.querySelector(${JSON.stringify(selector)});if(!e)throw Error('missing '+${JSON.stringify(selector)});const r=e.getBoundingClientRect();return{x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)}})()`);
   wc.sendInputEvent({ type: 'mouseDown', ...p, button: 'left', clickCount: 1 });
@@ -35,6 +35,7 @@ async function screenshot(wc, name) {
   fs.writeFileSync(path.join(out, name + '.png'), Buffer.from(image.data, 'base64'));
 }
 app.whenReady().then(async () => {
+  app.on('web-contents-created', (_event, contents) => contents.on('console-message', (_e, level, message) => { if (level >= 3 && contents.getURL().includes('cobrowser-chrome')) console.log('chrome renderer', contents.id, message); }));
   fs.mkdirSync(out, { recursive: true });
   // Bundle the real pane, not a screenshot facsimile. Output stays outside repo.
   const config = require('../config/webpack.config');
@@ -62,11 +63,26 @@ app.whenReady().then(async () => {
     if (['bookmarks.upsert', 'bookmarks.delete'].includes(p.command)) shell.webContents.send('browser:bookmarks-changed', { bookmarks: records });
     return { ok: true, result };
   });
-  await session.fromPartition('persist:flopsbrowser').protocol.handle('https', () => new Response(`<title>${page.title}</title><body style="background:#f5f5f5">Bookmark UI isolated fixture</body>`, { headers: { 'content-type': 'text/html; charset=utf-8' } }));
+  const fixture = request => {
+    const url = new URL(request.url);
+    if (url.hostname !== 'example.test') return net.fetch(request, { bypassCustomProtocolHandlers: true });
+    if (url.pathname.startsWith('/icon-')) {
+      const size = url.pathname.includes('small') ? 16 : 512;
+      return new Response(`<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 100 100"><rect width="100" height="100" fill="#1670e8"/><text x="50" y="70" text-anchor="middle" font-size="60" fill="white">F</text></svg>`, { headers: { 'content-type': 'image/svg+xml' } });
+    }
+    if (url.pathname.endsWith('/manifest.json')) return Response.json({ icons: [{ src: '../icon-manifest.svg', sizes: '512x512' }] });
+    if (url.pathname.endsWith('.ico') || url.pathname.includes('broken')) return new Response('', { status: 404 });
+    const kind = url.searchParams.get('icons');
+    const links = kind === 'large' ? '<link rel="icon" sizes="16x16" href="/icon-small.svg"><link rel="manifest" href="/assets/manifest.json"><link rel="apple-touch-icon" sizes="180x180" href="/icon-touch.svg">' : kind === 'small' ? '<link rel="icon" sizes="16x16" href="/icon-small.svg">' : kind === 'manifest' ? '<link rel="manifest" href="/assets/manifest.json">' : kind === 'broken' ? '<link rel="apple-touch-icon" href="/broken.png"><link rel="icon" sizes="16x16" href="/icon-small.svg">' : '';
+    return new Response(`<title>${page.title}</title>${links}<body style="background:#f5f5f5">Bookmark UI isolated fixture</body>`, { headers: { 'content-type': 'text/html; charset=utf-8' } });
+  };
+  await session.fromPartition('persist:flopsbrowser').protocol.handle('https', fixture);
+  await session.defaultSession.protocol.handle('https', fixture);
   await cmd('env.identify', { executorId: 'bookmark-ui-probe' });
   await cmd('navigate', { new_tab: true, url: page.url });
   await shell.loadFile(path.join(out, 'pane.html')); await wait(2000);
   for (const theme of ['light', 'dark']) {
+    console.log('UI theme', theme);
     nativeTheme.themeSource = theme;
     await shell.webContents.executeJavaScript(`document.documentElement.dataset.theme=${JSON.stringify(theme)}`);
     for (const saved of [false, true]) {
@@ -84,10 +100,10 @@ app.whenReady().then(async () => {
       const ui = await wc.executeJavaScript(`(()=>{const m=document.querySelector('.cbchrome-bookmark'),t=document.querySelector('.cbchrome-input'),u=document.querySelector('.cbchrome-url-input');return{buttons:[...m.querySelectorAll('button')].map(b=>b.textContent),title:t.value,titleScroll:t.scrollLeft,url:u.value,urlScroll:u.scrollLeft,padding:getComputedStyle(m).padding,scrollHeight:m.scrollHeight,clientHeight:m.clientHeight}})()`);
       assert.deepEqual(ui.buttons, ['删除', '确定']); assert.equal(ui.titleScroll, 0); assert.equal(ui.urlScroll, 0);
       assert.ok(ui.url.startsWith('https://')); assert.equal(ui.padding, '16px'); assert.equal(ui.scrollHeight, ui.clientHeight);
-      const bounds = view.getBounds(); assert.equal(bounds.width, 496); assert.equal(bounds.height, 240);
+      const bounds = view.getBounds(); assert.equal(bounds.width, 436); assert.equal(bounds.height, 268);
       assert.ok(bounds.y + 28 >= toolbar.star.bottom);
       const viewport = commands.filter(c => c.command === 'view.setBounds').at(-1).args;
-      assert.ok(Math.abs(bounds.x + 28 - Math.max(viewport.x, toolbar.star.right - 440)) <= 1);
+      assert.ok(Math.abs(bounds.x + 28 - Math.max(viewport.x, toolbar.star.right - 380)) <= 1);
       await screenshot(shell.webContents, `${theme}-${saved ? 'saved' : 'new'}-toolbar`);
       await screenshot(wc, `${theme}-${saved ? 'saved' : 'new'}-popup`);
       try { fs.writeFileSync(path.join(out, `${theme}-${saved ? 'saved' : 'new'}-window.png`), (await shell.capturePage()).toPNG()); } catch {}
@@ -141,6 +157,64 @@ app.whenReady().then(async () => {
   assert.equal(view.getBounds().width, 376);
   await screenshot(wc, 'narrow-popup');
   metrics.push({ mode: 'bookmark-narrow', bounds: view.getBounds() });
+  await wc.executeJavaScript('window.cobrowserChrome.dismiss()');
+  await cmd('view.setBounds', viewport);
+  // Real isolated preload extraction, including relative manifest assets and SPA links.
+  for (const kind of ['large', 'manifest', 'small', 'broken', 'none', 'dynamic']) {
+    console.log('icon scenario', kind);
+    const url = `https://example.test/icons?icons=${kind}`;
+    await cmd('navigate', { url }); await wait(900);
+    const site = webContents.getAllWebContents().find(w => w.getURL() === url);
+    assert.ok(site); site.setAudioMuted(true);
+    if (kind === 'dynamic') {
+      await site.executeJavaScript(`(()=>{const l=document.createElement('link');l.rel='apple-touch-icon';l.href='/icon-dynamic.svg';l.sizes='180x180';document.head.append(l)})()`); await wait(400);
+    }
+    const getCandidates = async () => {
+      const state = await cmd('get_state');
+      const find = obj => { if (!obj || typeof obj !== 'object') return null; if (obj.url === url && Array.isArray(obj.iconCandidates)) return obj.iconCandidates; for (const value of Object.values(obj)) { const result = find(value); if (result) return result; } return null; };
+      return find(state) || [];
+    };
+    const candidates = await getCandidates();
+    if (kind === 'large') assert.ok(candidates[0]?.includes('icon-touch'));
+    if (kind === 'manifest') assert.ok(candidates[0]?.includes('/icon-manifest'));
+    if (kind === 'dynamic') assert.ok(candidates[0]?.includes('icon-dynamic'));
+    for (const theme of ['light', 'dark']) {
+      nativeTheme.themeSource = theme;
+      await cmd('chrome.toggle', { mode: 'bookmark', page: { url, title: page.title, iconCandidates: candidates } }); await wait(700);
+      if (kind === 'dynamic' && theme === 'light') {
+        // A late lower-priority candidate must not leave the already cached first image hidden.
+        await site.executeJavaScript(`(()=>{const l=document.createElement('link');l.rel='icon';l.href='/icon-small.svg';l.sizes='16x16';document.head.append(l)})()`);
+        await wait(600);
+      }
+      const icon = await wc.executeJavaScript(`(()=>{const e=document.querySelector('.cbchrome-site-icon'),i=e.querySelector('img');return{kind:e.dataset.iconKind,src:i?.src,rect:e.getBoundingClientRect().toJSON(),image:i?.getBoundingClientRect().toJSON()}})()`);
+      assert.equal(icon.kind, ['large', 'manifest', 'dynamic'].includes(kind) ? 'large' : ['small', 'broken'].includes(kind) ? 'favicon' : 'placeholder');
+      if (icon.kind === 'large') assert.equal(icon.image.width, 48);
+      if (icon.kind === 'favicon') assert.equal(icon.image.width, 16);
+      await screenshot(wc, `${theme}-icon-${kind}`); metrics.push({ theme, kind, candidates, icon });
+      await click(wc, '.cbchrome-action.primary');
+      assert.equal(records.find(r => r.url === url).iconUrl, icon.kind === 'placeholder' ? '' : icon.src);
+    }
+  }
+  if (process.env.BOOKMARK_LIVE_SITES === '1') {
+    for (const url of ['https://www.bilibili.com/', 'https://github.com/', 'https://www.zhihu.com/']) {
+      await cmd('navigate', { url }); await wait(4000);
+      const site = webContents.getAllWebContents().find(w => w.getURL().startsWith(new URL(url).origin));
+      if (!site) { metrics.push({ live: url, error: 'site not loaded' }); continue; }
+      site.setAudioMuted(true);
+      const actualUrl = site.getURL();
+      const state = await cmd('get_state');
+      const find = obj => { if (!obj || typeof obj !== 'object') return null; if (obj.url === actualUrl && Array.isArray(obj.iconCandidates)) return obj.iconCandidates; for (const value of Object.values(obj)) { const result = find(value); if (result) return result; } return null; };
+      const candidates = find(state) || [];
+      for (const theme of ['light', 'dark']) {
+        nativeTheme.themeSource = theme;
+        await cmd('chrome.toggle', { mode: 'bookmark', page: { url: actualUrl, title: site.getTitle(), iconCandidates: candidates } }); await wait(2000);
+        const icon = await wc.executeJavaScript(`(()=>{const e=document.querySelector('.cbchrome-site-icon'),i=e.querySelector('img');return{kind:e.dataset.iconKind,src:i?.src,naturalWidth:i?.naturalWidth,naturalHeight:i?.naturalHeight}})()`);
+        await screenshot(wc, `${theme}-${new URL(url).hostname}`);
+        metrics.push({ live: url, actualUrl, title: site.getTitle(), theme, candidates, icon });
+        await wc.executeJavaScript('window.cobrowserChrome.dismiss()');
+      }
+    }
+  }
   fs.writeFileSync(path.join(out, 'metrics.json'), JSON.stringify(metrics, null, 2));
   console.log('PASS inline star, themes, unified popup, save/update/delete/confirmation, draft discard, input focus, list/menu/proxy/settings', out);
   browser.destroyAll(); shell.destroy(); app.exit(0);

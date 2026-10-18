@@ -11,8 +11,14 @@ function normalize(items) {
       id: String(x.id), url: String(x.url), title: String(x.title || x.url),
       createdAt: Number(x.createdAt || 0), updatedAt: Number(x.updatedAt || 0),
       folder: x.folder == null || x.folder === "" ? null : String(x.folder),
+      iconUrl: safeIconUrl(x.iconUrl),
     }))
     .sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+function safeIconUrl(value) {
+  if (typeof value !== "string" || value.length > 4096) return "";
+  try { const u = new URL(value); return /^https?:$/.test(u.protocol) && !u.username && !u.password ? u.href : ""; } catch (_) { return ""; }
 }
 
 function createBookmarkManager({ app, getServer, fetchImpl = fetch }) {
@@ -89,4 +95,4 @@ function createBookmarkManager({ app, getServer, fetchImpl = fetch }) {
   return { list, upsert, remove, readCache };
 }
 
-module.exports = { createBookmarkManager, normalize };
+module.exports = { createBookmarkManager, normalize, safeIconUrl };
