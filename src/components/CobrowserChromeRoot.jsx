@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import BookmarkIcon from "./BookmarkIcon";
+import { normalizeBookmarkUrl } from "../../main/cobrowserBookmarkUrl";
 import CobrowserSettingsModal from "./CobrowserSettingsModal.jsx";
 
 /**
@@ -77,10 +78,10 @@ const CSS = `
 .cbchrome-bookmark { box-sizing: border-box; width: calc(100% - 2 * var(--cbchrome-pad, 28px)); min-width: 0; max-height: calc(100% - 2 * var(--cbchrome-pad, 28px)); overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 16px; }
 .cbchrome-bookmark > * { flex-shrink: 0; }
 .cbchrome-bookmark .cbchrome-input { height: 32px; min-height: 32px; }
-.cbchrome-bookmark .cbchrome-url-input { margin: 0; width: 100%; min-height: 20px; padding: 0 10px; }
+.cbchrome-bookmark .cbchrome-url-input { margin: 0; width: 100%; text-overflow: clip; }
 .cbchrome-bookmark .cbchrome-actions { justify-content: space-between; margin: 0; padding: 12px 0 0; }
-.cbchrome-bookmark .cbchrome-action.danger { color: var(--cbchrome-text); }
-.cbchrome-bookmark-content { display: grid; grid-template-columns: 48px minmax(0, 1fr); align-items: center; gap: 12px; min-width: 0; }
+.cbchrome-bookmark-content { display: grid; grid-template-columns: 72px minmax(0, 1fr); align-items: start; gap: 12px; min-width: 0; }
+.cbchrome-bookmark-content > .cbchrome-site-icon { width: 72px; height: 72px; border-radius: 10px; }
 .cbchrome-bookmark-fields { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .cbchrome-bookmark-status { flex: 1; min-width: 0; align-self: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: center; color: var(--cbchrome-muted); font-size: 11px; }
 .cbchrome-site-icon { position: relative; flex: 0 0 48px; width: 48px; height: 48px; border-radius: 10px; overflow: hidden; display: inline-flex; align-items: center; justify-content: center; background: var(--cbchrome-hover); color: var(--cbchrome-muted); font-size: 22px; font-weight: 600; }
@@ -92,13 +93,16 @@ const CSS = `
 .cbchrome-input::placeholder { color: var(--cbchrome-muted); }
 .cbchrome-input:focus { background: var(--cbchrome-bg); border-color: var(--cbchrome-border-strong); }
 .cbchrome-url { margin: 6px 10px 0; color: var(--cbchrome-muted); font-size: 11px; line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cbchrome-url-input { display: block; box-sizing: border-box; width: calc(100% - 20px); min-width: 0; height: 20px; border: 0; padding: 0; outline: none; background: transparent; direction: ltr; text-overflow: clip; }
 .cbchrome-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 8px; padding: 6px 4px 0; border-top: 1px solid var(--cbchrome-border); }
-.cbchrome-action { height: 28px; border: 1px solid var(--cbchrome-border-strong); border-radius: 999px; padding: 0 12px; cursor: pointer; color: var(--cbchrome-text); background: var(--cbchrome-bg-muted); font: inherit; font-size: 12px; }
-.cbchrome-action:hover:not(:disabled) { background: var(--cbchrome-bg); }
-.cbchrome-action.primary { font-weight: 600; background: var(--cbchrome-bg-muted); border-color: var(--cbchrome-muted); }
+/* Settings section's 8px corners/12px type, password prompt's solid primary,
+   and bookmark list's quiet danger treatment (not the settings save capsule). */
+.cbchrome-action { height: 32px; border: 1px solid var(--cbchrome-border); border-radius: 8px; padding: 0 12px; cursor: pointer; color: var(--cbchrome-text); background: var(--cbchrome-bg-muted); font: inherit; font-size: 12px; }
+.cbchrome-action:hover:not(:disabled) { background: var(--cbchrome-hover-strong); }
+.cbchrome-action.primary { font-weight: 600; background: #425fe8; border-color: #425fe8; color: #fff; }
+.cbchrome-action.primary:hover:not(:disabled) { background: color-mix(in srgb, #425fe8 90%, #000); }
 .cbchrome-action:disabled { opacity: .45; cursor: default; }
-.cbchrome-action.danger { color: #b42318; margin-right: auto; }
+.cbchrome-action.danger { color: var(--cbchrome-danger, #b42318); margin-right: auto; border-color: transparent; background: transparent; }
+.cbchrome-action.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--cbchrome-danger, #b42318) 10%, transparent); }
 .cbchrome-error { margin-top: 8px; color: #b42318; font-size: 11px; }
 .cbchrome-list { display: flex; flex-direction: column; box-sizing: border-box; height: 100%; }
 .cbchrome-list .cbchrome-input { flex: 0 0 auto; }
@@ -125,6 +129,7 @@ const CSS = `
     --cbchrome-bg-muted: #2a2a2a;
     --cbchrome-text: #ededed;
     --cbchrome-muted: #a3a3a3;
+    --cbchrome-danger: #f28b82;
     --cbchrome-subtle: #8a8a8a;
     --cbchrome-border: rgba(255,255,255,.12);
     --cbchrome-border-strong: #4a4a4a;
@@ -284,6 +289,7 @@ export default function CobrowserChromeRoot() {
   const [bookmarkLoading, setBookmarkLoading] = useState(false);
   const [bookmarkMessage, setBookmarkMessage] = useState("");
   const [bookmarkTitle, setBookmarkTitle] = useState("");
+  const [bookmarkUrl, setBookmarkUrl] = useState("");
   const [bookmarkIcon, setBookmarkIcon] = useState(null);
   const [bookmarkQuery, setBookmarkQuery] = useState("");
   const bookmarkTitleRef = useRef(null);
@@ -312,10 +318,13 @@ export default function CobrowserChromeRoot() {
   useEffect(() => {
     if (mode !== "bookmark" || !activePage) return;
     setBookmarkTitle(currentBookmark?.title || activePage.title || activePage.url || "");
+    setBookmarkUrl(currentBookmark?.url || activePage.url || "");
+    setBookmarkMessage("");
     requestAnimationFrame(() => {
       const titleInput = bookmarkTitleRef.current;
       const urlInput = bookmarkUrlRef.current;
       try { titleInput?.setSelectionRange(0, 0); } catch (_e) {}
+      try { urlInput?.setSelectionRange(0, 0); } catch (_e) {}
       if (titleInput) titleInput.scrollLeft = 0;
       if (urlInput) urlInput.scrollLeft = 0;
     });
@@ -324,17 +333,21 @@ export default function CobrowserChromeRoot() {
   const saveBookmark = useCallback(async () => {
     if (!activePage?.url) return;
     setBookmarkMessage("");
+    const url = normalizeBookmarkUrl(bookmarkUrl);
+    if (!url) { setBookmarkMessage("请输入有效的 HTTP/HTTPS 网址"); return; }
+    let sameSite = false;
+    try { sameSite = new URL(url).origin === new URL(activePage.url).origin; } catch (_) {}
     try {
       const res = await core?.browser?.command?.("bookmarks.upsert", {
-        id: currentBookmark?.id, url: activePage.url, title: bookmarkTitle || activePage.url,
-        ...(bookmarkIcon !== null ? { iconUrl: bookmarkIcon } : {}),
+        id: currentBookmark?.id, url, title: bookmarkTitle || url,
+        ...(!sameSite ? { iconUrl: "" } : bookmarkIcon !== null ? { iconUrl: bookmarkIcon } : {}),
       }, groupKey);
       const result = res?.result || res;
       if (!result?.ok) { setBookmarkMessage("未保存，请重试"); return; }
       setBookmarks(result.bookmarks || []);
       dismiss();
     } catch (_e) { setBookmarkMessage("未保存，请重试"); }
-  }, [core, groupKey, activePage, currentBookmark, bookmarkTitle, bookmarkIcon, dismiss]);
+  }, [core, groupKey, activePage, currentBookmark, bookmarkTitle, bookmarkUrl, bookmarkIcon, dismiss]);
 
   const deleteBookmark = useCallback(async (item, closeAfter = false) => {
     if (!item || !window.confirm(`删除收藏“${item.title || item.url}”？`)) return;
@@ -380,7 +393,7 @@ export default function CobrowserChromeRoot() {
         <BookmarkIcon key={activePage?.url} url={activePage?.url} iconUrl={currentBookmark?.iconUrl} candidates={activePage?.iconCandidates} onResolved={setBookmarkIcon} />
         <div className="cbchrome-bookmark-fields">
           <input ref={bookmarkTitleRef} className="cbchrome-input" value={bookmarkTitle} onChange={(e) => setBookmarkTitle(e.target.value)} onBlur={(e) => { e.currentTarget.scrollLeft = 0; }} onKeyDown={(e) => { if (e.key === "Enter") void saveBookmark(); }} placeholder="名称" aria-label="收藏名称" />
-          <input ref={bookmarkUrlRef} className="cbchrome-url cbchrome-url-input" readOnly value={activePage?.url || "当前页面不可收藏"} title={activePage?.url || ""} onBlur={(e) => { e.currentTarget.scrollLeft = 0; }} aria-label="网址" />
+          <input ref={bookmarkUrlRef} className="cbchrome-input cbchrome-url-input" value={bookmarkUrl} onChange={(e) => { setBookmarkUrl(e.target.value); setBookmarkMessage(""); }} onFocus={(e) => { e.currentTarget.setSelectionRange(0, 0); e.currentTarget.scrollLeft = 0; }} onBlur={(e) => { e.currentTarget.scrollLeft = 0; }} onKeyDown={(e) => { if (e.key === "Enter") void saveBookmark(); }} spellCheck={false} autoComplete="off" aria-label="网址" placeholder="https://" />
         </div>
       </div>
       <div className="cbchrome-actions">

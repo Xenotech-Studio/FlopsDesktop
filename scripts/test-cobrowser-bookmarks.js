@@ -4,11 +4,12 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { createBookmarkManager, normalize } = require("../main/cobrowserBookmarks");
+const { normalizeBookmarkUrl } = require("../main/cobrowserBookmarkUrl");
 
 async function main() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "flops-bookmarks-"));
   const app = { getPath: () => dir };
-  let server = [{ id: "server-1", url: "https://example.com", title: "Server", createdAt: 1, updatedAt: 2, folder: null, iconUrl: "" }];
+  let server = [{ id: "server-1", url: "https://example.com/", title: "Server", createdAt: 1, updatedAt: 2, folder: null, iconUrl: "" }];
   let online = true;
   const fetchImpl = async (url, options = {}) => {
     if (!online) throw new Error("offline");
@@ -41,7 +42,7 @@ async function main() {
   manager = make(); // process-restart simulation: reload persisted local cache
   const cached = await manager.list();
   assert.strictEqual(cached.stale, true);
-  assert.strictEqual(cached.bookmarks[0].url, "https://flops.example");
+  assert.strictEqual(cached.bookmarks[0].url, "https://flops.example/");
   assert.strictEqual(cached.bookmarks[0].iconUrl, "https://flops.example/touch.png");
   const restartedCache = require('child_process').execFileSync(process.execPath, ['-e', `const {createBookmarkManager}=require(${JSON.stringify(path.resolve(__dirname, '../main/cobrowserBookmarks'))});console.log(JSON.stringify(createBookmarkManager({app:{getPath:()=>${JSON.stringify(dir)}},getServer:()=>({baseUrl:'https://server',token:'t'})}).readCache()))`], { encoding: 'utf8' });
   assert.strictEqual(JSON.parse(restartedCache)[0].iconUrl, "https://flops.example/touch.png", "URL survives a real new Node process");
@@ -54,6 +55,16 @@ async function main() {
   const unavailable = await notFound.list();
   assert.strictEqual(unavailable.warning, "Not Found", "404 belongs to bookmark API, not the image cache");
   assert.strictEqual(unavailable.bookmarks[0].iconUrl, "https://flops.example/touch.png", "404 preserves cached icon URL");
+  let writes = 0;
+  const guarded = createBookmarkManager({ app, getServer: () => ({ baseUrl: "https://server", token: "t" }), fetchImpl: async () => { writes++; throw Error('unexpected write'); } });
+  for (const value of ['', 'not a url', 'https://', 'javascript:alert(1)', 'data:text/html,test', 'file:///tmp/test', 'https://user:secret@example.com', 'https://example.com:99999', 'https://example.com/%oops']) {
+    assert.equal(normalizeBookmarkUrl(value), '', value);
+    assert.equal((await guarded.upsert({ url: value })).ok, false);
+  }
+  assert.equal(writes, 0, 'invalid URLs never reach storage');
+  assert.equal(normalizeBookmarkUrl(' https://example.com/path?q=1 '), 'https://example.com/path?q=1');
+  assert.equal(normalizeBookmarkUrl('http://localhost:8080/'), 'http://localhost:8080/');
+  assert.equal(normalizeBookmarkUrl('https://[::1]/'), 'https://[::1]/');
 
   const filtered = normalize(cached.bookmarks).filter((x) => `${x.title}\n${x.url}`.toLowerCase().includes("flops"));
   assert.strictEqual(filtered.length, 1, "local title/URL substring search");

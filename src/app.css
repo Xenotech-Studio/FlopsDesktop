@@ -7581,10 +7581,18 @@ html[data-theme="dark"] .cobrowser-addressbar .browser-nav-btn:hover:not(:disabl
   border-radius: 50%;
 }
 .cobrowser-addressbar .browser-address-star.is-bookmarked {
-  color: var(--color-accent, #2563eb);
+  color: color-mix(in srgb, var(--color-text-muted, #737373) 78%, var(--color-accent, #2563eb));
 }
-html[data-theme="dark"] .cobrowser-addressbar .browser-address-star.is-bookmarked {
-  color: var(--color-accent, #60a5fa);
+.cobrowser-addressbar .browser-address-star {
+  color: color-mix(in srgb, var(--color-text-muted, #737373) 76%, transparent);
+}
+.cobrowser-addressbar .browser-address-star svg {
+  width: 13px;
+  height: 13px;
+  stroke-width: 1.5;
+}
+.cobrowser-addressbar .browser-address-star:hover:not(:disabled) {
+  color: var(--color-text-muted, #737373);
 }
 html[data-theme="dark"] .cobrowser-addressbar .browser-address-input {
   --cobrowser-addr-bg: color-mix(in srgb, var(--color-bg) 72%, var(--color-border));

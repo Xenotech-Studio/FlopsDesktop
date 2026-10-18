@@ -1,6 +1,7 @@
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const { normalizeBookmarkUrl } = require("./cobrowserBookmarkUrl");
 
 function normalize(items) {
   if (!Array.isArray(items)) return [];
@@ -80,8 +81,10 @@ function createBookmarkManager({ app, getServer, fetchImpl = fetch }) {
     }
   };
   const upsert = async (input) => {
+    const url = normalizeBookmarkUrl(input?.url);
+    if (!url) return { ok: false, error: "请输入有效的 HTTP/HTTPS 网址" };
     try {
-      const data = await request("/api/cobrowser/bookmarks", { method: "POST", body: JSON.stringify(input || {}) });
+      const data = await request("/api/cobrowser/bookmarks", { method: "POST", body: JSON.stringify({ ...input, url }) });
       const current = readCache().filter((x) => x.id !== data.bookmark.id && x.url !== data.bookmark.url);
       return { ok: true, bookmark: data.bookmark, bookmarks: writeCache([data.bookmark, ...current]) };
     } catch (e) { return { ok: false, error: `收藏未保存：${String(e?.message || e)}` }; }

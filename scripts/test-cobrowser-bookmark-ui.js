@@ -102,6 +102,9 @@ app.whenReady().then(async () => {
       const toolbar = await shell.webContents.executeJavaScript(`(()=>{const s=document.querySelector('.browser-address-star'),i=document.querySelector('.browser-address-input');const rect=e=>{const r=e.getBoundingClientRect();return{x:r.x,y:r.y,width:r.width,height:r.height,right:r.right,bottom:r.bottom}};return{star:rect(s),input:rect(i),pressed:s.getAttribute('aria-pressed'),paddingRight:parseFloat(getComputedStyle(i).paddingRight)}})()`);
       assert.equal(toolbar.pressed, String(saved)); assert.ok(toolbar.star.x > toolbar.input.x && toolbar.star.right < toolbar.input.right);
       assert.ok(toolbar.paddingRight >= toolbar.input.right - toolbar.star.x);
+      const starStyle = await shell.webContents.executeJavaScript(`(()=>{const s=document.querySelector('.browser-address-star'),svg=s.querySelector('svg');return{width:svg.getBoundingClientRect().width,color:getComputedStyle(s).color,stroke:getComputedStyle(svg).strokeWidth,fill:svg.getAttribute('fill')}})()`);
+      assert.equal(starStyle.width, 13); assert.equal(starStyle.stroke, '1.5px');
+      assert.equal(starStyle.fill, saved ? 'currentColor' : 'none');
       await shell.webContents.executeJavaScript('document.activeElement.blur()');
       await click(shell.webContents, '.browser-address-star'); await wait(500);
       assert.equal(await shell.webContents.executeJavaScript('document.activeElement.classList.contains("browser-address-input")'), false);
@@ -113,11 +116,14 @@ app.whenReady().then(async () => {
       assert.ok(ui.url.startsWith('https://')); assert.equal(ui.padding, '16px'); assert.equal(ui.scrollHeight, ui.clientHeight);
       assert.equal(await wc.executeJavaScript(`/Not Found|离线缓存|internal|debug-path/.test(document.body.innerText)`), false);
       const geometry = await wc.executeJavaScript(`(()=>{const rect=s=>document.querySelector(s).getBoundingClientRect().toJSON();return{icon:rect('.cbchrome-bookmark .cbchrome-site-icon'),name:rect('.cbchrome-input'),url:rect('.cbchrome-url-input'),fields:rect('.cbchrome-bookmark-fields'),title:!!document.querySelector('.cbchrome-bookmark .cbchrome-title')}})()`);
-      assert.equal(geometry.icon.width, 48); assert.equal(geometry.title, false);
+      assert.equal(geometry.icon.width, 72); assert.equal(geometry.icon.height, 72); assert.equal(geometry.title, false);
+      assert.equal(geometry.icon.top, geometry.name.top); assert.equal(geometry.icon.bottom, geometry.url.bottom);
       assert.equal(geometry.name.x, geometry.url.x); assert.equal(geometry.name.width, geometry.url.width);
       assert.equal(geometry.name.x - geometry.icon.right, 12); assert.equal(geometry.url.y - geometry.name.bottom, 8);
       assert.equal(geometry.icon.y + geometry.icon.height / 2, geometry.fields.y + geometry.fields.height / 2);
-      const bounds = view.getBounds(); assert.equal(bounds.width, 436); assert.equal(bounds.height, 208);
+      const styles = await wc.executeJavaScript(`(()=>{const n=document.querySelector('.cbchrome-input'),u=document.querySelector('.cbchrome-url-input'),b=document.querySelector('.cbchrome-action.primary');return{editable:!u.readOnly,nameBg:getComputedStyle(n).backgroundColor,urlBg:getComputedStyle(u).backgroundColor,nameRadius:getComputedStyle(n).borderRadius,urlRadius:getComputedStyle(u).borderRadius,buttonRadius:getComputedStyle(b).borderRadius,buttonBg:getComputedStyle(b).backgroundColor,urlCursor:u.selectionStart}})()`);
+      assert.ok(styles.editable); assert.equal(styles.nameBg, styles.urlBg); assert.equal(styles.nameRadius, styles.urlRadius); assert.equal(styles.buttonRadius, '8px'); assert.equal(styles.urlCursor, 0);
+      const bounds = view.getBounds(); assert.equal(bounds.width, 436); assert.equal(bounds.height, 224);
       assert.ok(bounds.y + 28 >= toolbar.star.bottom);
       const viewport = commands.filter(c => c.command === 'view.setBounds').at(-1).args;
       assert.ok(Math.abs(bounds.x + 28 - Math.max(viewport.x, toolbar.star.right - 380)) <= 1);
@@ -129,7 +135,7 @@ app.whenReady().then(async () => {
         const own = sources.find(s => s.id === shell.getMediaSourceId());
         if (own && !own.thumbnail.isEmpty()) fs.writeFileSync(path.join(out, `${theme}-${saved ? 'saved' : 'new'}-native.png`), own.thumbnail.toPNG());
       }
-      metrics.push({ theme, saved, toolbar, bounds, ui, geometry });
+      metrics.push({ theme, saved, toolbar, starStyle, bounds, ui, geometry, styles });
       await wc.executeJavaScript('window.cobrowserChrome.dismiss()'); await wait(100);
     }
   }
@@ -137,6 +143,14 @@ app.whenReady().then(async () => {
   records = []; shell.webContents.send('browser:bookmarks-changed', { bookmarks: records });
   await click(shell.webContents, '.browser-address-star');
   const view = shell.contentView.children.find(v => v.webContents?.getURL().includes('cobrowser-chrome')), wc = view.webContents;
+  const editUrl = async value => { await wc.executeJavaScript(`(()=>{const i=document.querySelector('.cbchrome-url-input');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(i,${JSON.stringify(value)});i.dispatchEvent(new Event('input',{bubbles:true}))})()`); await wait(100); };
+  const beforeInvalid = commands.filter(c => c.command === 'bookmarks.upsert').length;
+  for (const invalid of ['not a url', 'javascript:alert(1)', 'file:///tmp/test', 'https://']) {
+    await editUrl(invalid); await click(wc, '.cbchrome-action.primary');
+    assert.equal(commands.filter(c => c.command === 'bookmarks.upsert').length, beforeInvalid);
+    assert.ok(view.getVisible()); assert.match(await wc.executeJavaScript('document.body.innerText'), /请输入有效的 HTTP\/HTTPS 网址/);
+  }
+  await editUrl(page.url);
   await click(wc, '.cbchrome-action.primary'); assert.equal(records.length, 1);
   await click(shell.webContents, '.browser-address-star');
   await wc.executeJavaScript(`(()=>{const i=document.querySelector('.cbchrome-input');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(i,'更新后的标题');i.dispatchEvent(new Event('input',{bubbles:true}))})()`);
@@ -182,6 +196,16 @@ app.whenReady().then(async () => {
   metrics.push({ mode: 'bookmark-narrow', bounds: view.getBounds(), narrow });
   await wc.executeJavaScript('window.cobrowserChrome.dismiss()');
   await cmd('view.setBounds', viewport);
+  // Editable URL updates the existing record, not a duplicate; a new origin
+  // must not inherit the old site's icon. User typing remains ordinary input.
+  await click(shell.webContents, '.browser-address-star'); await click(wc, '.cbchrome-action.primary');
+  const editedId = records[0].id;
+  await click(shell.webContents, '.browser-address-star');
+  await wc.executeJavaScript(`(()=>{const i=document.querySelector('.cbchrome-url-input');i.focus();i.select()})()`);
+  wc.insertText('https://edited.example/path?source=bookmark'); await wait(100);
+  await click(wc, '.cbchrome-action.primary');
+  assert.equal(records.length, 1); assert.equal(records[0].id, editedId);
+  assert.equal(records[0].url, 'https://edited.example/path?source=bookmark'); assert.equal(records[0].iconUrl, '');
   // Backend failures must never become layout rows or raw text, and must not
   // falsely close a failed write as if it succeeded. Exercise rejected IPC too.
   for (const operation of ['bookmarks.upsert', 'bookmarks.delete']) {
@@ -229,7 +253,7 @@ app.whenReady().then(async () => {
       }
       const icon = await wc.executeJavaScript(`(()=>{const e=document.querySelector('.cbchrome-site-icon'),i=e.querySelector('img');return{kind:e.dataset.iconKind,src:i?.src,rect:e.getBoundingClientRect().toJSON(),image:i?.getBoundingClientRect().toJSON()}})()`);
       assert.equal(icon.kind, ['large', 'manifest', 'dynamic'].includes(kind) ? 'large' : ['small', 'broken'].includes(kind) ? 'favicon' : 'placeholder');
-      if (icon.kind === 'large') assert.equal(icon.image.width, 48);
+      if (icon.kind === 'large') assert.equal(icon.image.width, 72);
       if (icon.kind === 'favicon') assert.equal(icon.image.width, 16);
       await screenshot(wc, `${theme}-icon-${kind}`); metrics.push({ theme, kind, candidates, icon });
       await click(wc, '.cbchrome-action.primary');
