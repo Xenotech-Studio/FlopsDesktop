@@ -122,15 +122,29 @@ app.whenReady().then(async () => {
       if (process.env.BOOKMARK_BUTTONS_ONLY === '1') {
         await screenshot(wc, `${theme}-${saved ? 'saved' : 'new'}-popup`);
         await screenshot(shell.webContents, `${theme}-${saved ? 'saved' : 'new'}-toolbar`);
-        const colors = await wc.executeJavaScript(`(()=>{const style=s=>getComputedStyle(document.querySelector(s));const p=style('.cbchrome-action.primary'),d=style('.cbchrome-action.danger'),m=document.querySelector('.cbchrome-bookmark');return{primary:p.backgroundColor,text:p.color,delete:d.backgroundColor,input:style('.cbchrome-input').backgroundColor,height:m.clientHeight,scroll:m.scrollHeight}})()`);
+        const colors = await wc.executeJavaScript(`(()=>{const style=s=>getComputedStyle(document.querySelector(s));const p=style('.cbchrome-action.primary'),d=style('.cbchrome-action:not(.primary)'),m=document.querySelector('.cbchrome-bookmark');return{primary:p.backgroundColor,text:p.color,delete:d.backgroundColor,input:style('.cbchrome-input').backgroundColor,height:m.clientHeight,scroll:m.scrollHeight,buttons:[...m.querySelectorAll('button')].map(b=>b.textContent)}})()`);
         assert.equal(colors.primary, theme === 'light' ? 'rgb(0, 0, 0)' : 'rgb(58, 58, 58)');
-        assert.equal(colors.delete, colors.input); assert.equal(colors.height, colors.scroll);
+        assert.deepEqual(colors.buttons, [saved ? '删除' : '取消', '确认']);
+        if (!saved) assert.equal(await wc.executeJavaScript("getComputedStyle(document.querySelector('.cbchrome-action.cancel')).borderTopColor"), theme === 'light' ? 'rgb(215, 215, 215)' : 'rgb(74, 74, 74)');
+        assert.equal(colors.delete, saved ? colors.input : 'rgba(0, 0, 0, 0)'); assert.equal(colors.height, colors.scroll);
         await wc.executeJavaScript('window.__confirmCalls=0; window.confirm=()=>{window.__confirmCalls++; return false}; void 0');
         const deletesBefore = commands.filter(c => c.command === 'bookmarks.delete').length;
-        await click(wc, '.cbchrome-action.danger');
+        const writesBefore = commands.filter(c => c.command === 'bookmarks.upsert').length;
+        await wc.executeJavaScript(`(()=>{const i=document.querySelector('.cbchrome-input');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(i,'discard draft');i.dispatchEvent(new Event('input',{bubbles:true}))})()`);
+        await click(wc, '.cbchrome-action:not(.primary)');
         assert.equal(records.length, 0); assert.equal(view.getVisible(), false);
         assert.equal(commands.filter(c => c.command === 'bookmarks.delete').length - deletesBefore, saved ? 1 : 0);
+        assert.equal(commands.filter(c => c.command === 'bookmarks.upsert').length, writesBefore);
         assert.equal(await wc.executeJavaScript('window.__confirmCalls'), 0);
+        // Add, reopen and update through the real confirmation button.
+        await click(shell.webContents, '.browser-address-star'); await wait(300);
+        await click(wc, '.cbchrome-action.primary'); assert.equal(records.length, 1);
+        const savedId = records[0].id;
+        await click(shell.webContents, '.browser-address-star'); await wait(300);
+        assert.deepEqual(await wc.executeJavaScript("[...document.querySelectorAll('.cbchrome-bookmark button')].map(b=>b.textContent)"), ['删除', '确认']);
+        await wc.executeJavaScript(`(()=>{const i=document.querySelector('.cbchrome-input');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(i,'updated title');i.dispatchEvent(new Event('input',{bubbles:true}))})()`);
+        await click(wc, '.cbchrome-action.primary'); assert.equal(records.length, 1);
+        assert.equal(records[0].id, savedId); assert.equal(records[0].title, 'updated title');
         records = [{ ...page, id: 'list-delete' }];
         shell.webContents.send('browser:bookmarks-changed', { bookmarks: records });
         await click(shell.webContents, '[aria-label="收藏夹"]'); await wait(300);
@@ -154,7 +168,7 @@ app.whenReady().then(async () => {
         await wait(100);
       }
       const ui = await wc.executeJavaScript(`(()=>{const m=document.querySelector('.cbchrome-bookmark'),t=document.querySelector('.cbchrome-input'),u=document.querySelector('.cbchrome-url-input');return{buttons:[...m.querySelectorAll('button')].map(b=>b.textContent),title:t.value,titleScroll:t.scrollLeft,url:u.value,urlScroll:u.scrollLeft,padding:getComputedStyle(m).padding,scrollHeight:m.scrollHeight,clientHeight:m.clientHeight}})()`);
-      assert.deepEqual(ui.buttons, ['删除', '确定']); assert.equal(ui.titleScroll, 0); assert.equal(ui.urlScroll, 0);
+      assert.deepEqual(ui.buttons, [saved ? '删除' : '取消', '确认']); assert.equal(ui.titleScroll, 0); assert.equal(ui.urlScroll, 0);
       assert.ok(ui.url.startsWith('https://')); assert.equal(ui.padding, '16px'); assert.equal(ui.scrollHeight, ui.clientHeight);
       assert.equal(await wc.executeJavaScript(`/Not Found|离线缓存|internal|debug-path/.test(document.body.innerText)`), false);
       const geometry = await wc.executeJavaScript(`(()=>{const rect=s=>document.querySelector(s).getBoundingClientRect().toJSON();return{icon:rect('.cbchrome-bookmark .cbchrome-site-icon'),name:rect('.cbchrome-input'),url:rect('.cbchrome-url-input'),fields:rect('.cbchrome-bookmark-fields'),title:!!document.querySelector('.cbchrome-bookmark .cbchrome-title')}})()`);
@@ -211,7 +225,7 @@ app.whenReady().then(async () => {
   await click(shell.webContents, '.browser-address-star'); await click(wc, '.cbchrome-action.danger'); assert.equal(records.length, 0);
   await click(shell.webContents, '.browser-address-star');
   const deletes = commands.filter(c => c.command === 'bookmarks.delete').length;
-  await click(wc, '.cbchrome-action.danger'); assert.equal(commands.filter(c => c.command === 'bookmarks.delete').length, deletes);
+  await click(wc, '.cbchrome-action.cancel'); assert.equal(commands.filter(c => c.command === 'bookmarks.delete').length, deletes);
   assert.equal(confirmations, 0); assert.equal(view.getVisible(), false);
   // Mouse-down on the inline button preserves input focus and selection; no form submit.
   await shell.webContents.executeJavaScript(`(()=>{const i=document.querySelector('.browser-address-input');i.focus();i.select()})()`);

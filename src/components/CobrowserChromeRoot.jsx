@@ -104,6 +104,8 @@ const CSS = `
 .cbchrome-action:disabled { opacity: .45; cursor: default; }
 .cbchrome-action.danger { color: var(--cbchrome-text); margin-right: auto; border-color: transparent; background: var(--cbchrome-bg-muted); }
 .cbchrome-action.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--cbchrome-bg-muted) 90%, var(--cbchrome-text)); }
+.cbchrome-action.cancel { margin-right: auto; background: transparent; color: var(--cbchrome-text); border-color: var(--cbchrome-border-strong); }
+.cbchrome-action.cancel:hover:not(:disabled) { background: var(--cbchrome-hover); }
 .cbchrome-error { margin-top: 8px; color: #b42318; font-size: 11px; }
 .cbchrome-list { display: flex; flex-direction: column; box-sizing: border-box; height: 100%; }
 .cbchrome-list .cbchrome-input { flex: 0 0 auto; }
@@ -399,9 +401,9 @@ export default function CobrowserChromeRoot() {
         </div>
       </div>
       <div className="cbchrome-actions">
-        <button className="cbchrome-action danger" type="button" disabled={bookmarkLoading} onClick={() => void removeCurrentBookmark()}>删除</button>
+        <button className={`cbchrome-action ${currentBookmark ? "danger" : "cancel"}`} type="button" disabled={bookmarkLoading} onClick={() => void removeCurrentBookmark()}>{currentBookmark ? "删除" : "取消"}</button>
         <span className="cbchrome-bookmark-status" role="status">{bookmarkMessage}</span>
-        <button className="cbchrome-action primary" type="button" disabled={!activePage?.url || bookmarkLoading} onClick={() => void saveBookmark()}>确定</button>
+        <button className="cbchrome-action primary" type="button" disabled={!activePage?.url || bookmarkLoading} onClick={() => void saveBookmark()}>确认</button>
       </div>
     </div></>;
   }
