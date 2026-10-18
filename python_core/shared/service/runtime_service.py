@@ -7278,6 +7278,10 @@ class RuntimeService:
             # 页内 JS 对话框（alert/confirm）的应答。UI 上那个确认条点「确定/取消」就走这条 ——
             # CDP 接管后原生弹窗不再出现，人只能从面板应答，因此这条必须放行。
             "dialog.handle",
+            "bookmarks.list",
+            "bookmarks.upsert",
+            "bookmarks.delete",
+            "bookmarks.open",
             # 网页 window.flops.showDocument（请求在 Cocoder 打开本地路径）的查看端两步：
             # resolve = 在目标执行端上 realpath/stat + 与 Cocoder 根做包含判定（纯文件系统，无窗口依赖）；
             # answer  = 把人的裁决（或已授权站点的自动执行结果）回给挂起的页面请求。

@@ -2,7 +2,7 @@ import ExternalReferenceCard from "./ExternalReferenceCard";
 import { webApiGranted, webApiGrantSelection } from "../../main/cobrowserWebApiGrants.js";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, Monitor, MonitorOff, AtSign, MoreVertical, Minus, LocateFixed, LocateOff, Network, KeyRound } from "lucide-react";
+import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, Monitor, MonitorOff, AtSign, MoreVertical, Minus, LocateFixed, LocateOff, Network, KeyRound, Star, LibraryBig } from "lucide-react";
 import CobrowserRelayStats, { createRelayStats, recordRelayFrame, measureRelayRequest } from "./CobrowserRelayStats.jsx";
 import { supportsRelayVp9, createRelayVideoDecoder } from "../lib/cobrowserVideo.js";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
@@ -472,6 +472,7 @@ export default function CobrowserPane({
    *  标签条据此点一颗小点，否则「agent 在后台标签里干活」对用户就是全然不可见的。 */
   const [agentActiveId, setAgentActiveId] = useState(null);
   const [address, setAddress] = useState("");
+  const [bookmarks, setBookmarks] = useState([]);
   const [editingAddress, setEditingAddress] = useState(false);
   const [controlHolder, setControlHolder] = useState("idle");
   /** 视图是否跟随 agent（per-对话，主进程权威 + 本机落盘）。默认 true —— 与主进程 getConv 一致，
@@ -994,6 +995,46 @@ export default function CobrowserPane({
     } catch (_e) {}
     setChromeMenuOpen((v) => !v);
   }, [isCross, api, conversationId, openShellMoreMenu]);
+
+  const bookmarkBtnRef = useRef(null);
+  const bookmarkListBtnRef = useRef(null);
+  const refreshBookmarks = useCallback(async () => {
+    try {
+      const raw = await api?.browser?.command?.("bookmarks.list", {}, conversationId);
+      const res = raw?.result || raw;
+      if (Array.isArray(res?.bookmarks)) setBookmarks(res.bookmarks);
+    } catch (_e) {}
+  }, [api, conversationId]);
+  useEffect(() => { void refreshBookmarks(); }, [refreshBookmarks]);
+  useEffect(() => browser?.onBookmarksChanged?.((payload) => {
+    if (Array.isArray(payload?.bookmarks)) setBookmarks(payload.bookmarks);
+  }), [browser]);
+  useEffect(() => browser?.onBookmarkOpened?.((payload) => {
+    if (payload?.groupKey !== myGroupKey || !localDeviceId) return;
+    // 收藏列表永远在这台 Electron 上开；若刚才正在查看远端，随即切回本机让新标签可见。
+    setViewTargetOverride(localDeviceId);
+    void fetchServerWindows();
+  }), [browser, myGroupKey, localDeviceId, fetchServerWindows]);
+  const bookmarked = !!activeTab?.url && bookmarks.some((item) => item.url === activeTab.url);
+  const bookmarkAnchorX = useCallback((ref) => {
+    try {
+      const btn = ref.current?.getBoundingClientRect();
+      const anchor = anchorRef.current?.getBoundingClientRect();
+      return btn && anchor ? Math.round(btn.right - anchor.left) : null;
+    } catch (_e) { return null; }
+  }, []);
+  const onBookmarkClick = useCallback(async () => {
+    if (!activeTab?.url || activeTab.url === "flops://newtab") return;
+    await api?.browser?.command?.("chrome.toggle", {
+      mode: "bookmark", anchorX: bookmarkAnchorX(bookmarkBtnRef),
+      page: { url: activeTab.url, title: activeTab.title || activeTab.url },
+    }, conversationId);
+  }, [activeTab?.url, activeTab?.title, api, bookmarkAnchorX, conversationId]);
+  const onBookmarkListClick = useCallback(async () => {
+    await api?.browser?.command?.("chrome.toggle", {
+      mode: "bookmarks", anchorX: bookmarkAnchorX(bookmarkListBtnRef),
+    }, conversationId);
+  }, [api, bookmarkAnchorX, conversationId]);
 
   // 方案 b：chrome ⋮ 菜单开着时，点外壳其它地方（chrome view 盖不到的区域）→ 外壳补发 dismiss。
   // 点网页由主进程的 page-focus 兜底关闭；点菜单本身进不了外壳（被 chrome view 吃掉）。
@@ -2980,6 +3021,13 @@ export default function CobrowserPane({
           title={isCross ? "请在页面所在设备打开密码库" : "本机密码库"}
           disabled={isCross || !browser?.openPasswords}
           onClick={() => void browser.openPasswords(activeTab?.id)}><KeyRound size={16} /></button>
+        <button ref={bookmarkBtnRef} type="button" className="browser-nav-btn" aria-label={bookmarked ? "编辑收藏" : "添加收藏"}
+          title={activeTab?.url === "flops://newtab" ? "默认页不能收藏" : bookmarked ? "编辑收藏" : "添加收藏"}
+          disabled={!activeTab?.url || activeTab.url === "flops://newtab"} onClick={() => void onBookmarkClick()}>
+          <Star size={16} fill={bookmarked ? "currentColor" : "none"} />
+        </button>
+        <button ref={bookmarkListBtnRef} type="button" className="browser-nav-btn" aria-label="收藏夹" title="收藏夹"
+          onClick={() => void onBookmarkListClick()}><LibraryBig size={16} /></button>
         <button
           ref={moreBtnRef}
           type="button"

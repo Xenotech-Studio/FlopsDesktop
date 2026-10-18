@@ -62,6 +62,26 @@ const CSS = `
 .cbchrome-sep { height: 1px; margin: 4px 6px; background: rgba(0,0,0,.08); }
 .cbchrome-item { display: block; width: 100%; height: 28px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; color: #262626; font-size: 12px; text-align: left; cursor: pointer; }
 .cbchrome-item:hover { background: rgba(0,0,0,.06); }
+.cbchrome-bookmark { padding: 14px; min-width: 0; }
+.cbchrome-title { font-weight: 650; font-size: 14px; margin: 0 0 10px; }
+.cbchrome-input { box-sizing: border-box; width: 100%; height: 32px; border: 1px solid #d7d7d7; border-radius: 8px; padding: 0 10px; color: inherit; background: transparent; outline: none; }
+.cbchrome-input:focus { border-color: #1a73e8; box-shadow: 0 0 0 2px rgba(26,115,232,.15); }
+.cbchrome-url { margin-top: 7px; color: #777; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cbchrome-actions { display: flex; justify-content: flex-end; gap: 7px; margin-top: 12px; }
+.cbchrome-action { height: 30px; border: 0; border-radius: 8px; padding: 0 12px; cursor: pointer; color: #333; background: #eee; }
+.cbchrome-action.primary { color: #fff; background: #1a73e8; }
+.cbchrome-action.danger { color: #b42318; margin-right: auto; }
+.cbchrome-error { margin-top: 8px; color: #b42318; font-size: 11px; }
+.cbchrome-list { display: flex; flex-direction: column; box-sizing: border-box; height: 100%; padding: 14px; }
+.cbchrome-list-scroll { min-height: 0; overflow: auto; margin-top: 9px; }
+.cbchrome-bookmark-row { display: flex; align-items: center; gap: 8px; width: 100%; border: 0; border-radius: 8px; padding: 8px; background: transparent; color: inherit; text-align: left; cursor: pointer; }
+.cbchrome-bookmark-row:hover { background: rgba(0,0,0,.06); }
+.cbchrome-bookmark-copy { min-width: 0; flex: 1; }
+.cbchrome-bookmark-name, .cbchrome-bookmark-url { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cbchrome-bookmark-name { font-size: 12px; font-weight: 600; }
+.cbchrome-bookmark-url { color: #777; font-size: 10px; margin-top: 3px; }
+.cbchrome-delete { border: 0; border-radius: 7px; background: transparent; color: #999; cursor: pointer; padding: 6px; }
+.cbchrome-delete:hover { background: rgba(180,35,24,.1); color: #b42318; }
 /* 代理情景：一行一个，当前那条打勾。表由主进程随 present 下发（真源在 main/cobrowserProxy.js）。 */
 .cbchrome-proxy { display: flex; align-items: center; gap: 8px; width: 100%; height: 30px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; color: #262626; font-size: 12px; text-align: left; cursor: pointer; }
 .cbchrome-proxy:hover { background: rgba(0,0,0,.06); }
@@ -77,6 +97,10 @@ const CSS = `
   .cbchrome-proxy:hover { background: rgba(255,255,255,.10); }
   .cbchrome-btn:hover:not(:disabled), .cbchrome-val:hover, .cbchrome-item:hover { background: rgba(255,255,255,.10); }
   .cbchrome-sep { background: rgba(255,255,255,.12); }
+  .cbchrome-input { border-color: #4a4a4a; }
+  .cbchrome-action { background: #333; color: #eee; }
+  .cbchrome-action.primary { background: #1a73e8; color: #fff; }
+  .cbchrome-bookmark-row:hover { background: rgba(255,255,255,.10); }
 }
 `;
 
@@ -162,7 +186,7 @@ export default function CobrowserChromeRoot() {
   // 让 chrome view 失焦」）。settings 模式不在这里管：CobrowserSettingsModal 自带 Esc / 点暗底关闭，
   // 且它该常驻到用户显式关闭，不能因失焦（点了 textarea 之外）就消失。
   useEffect(() => {
-    if (mode !== "menu") return undefined;
+    if (!["menu", "proxy", "bookmark", "bookmarks"].includes(mode)) return undefined;
     const onKey = (e) => {
       if (e.key === "Escape") dismiss();
     };
@@ -226,6 +250,62 @@ export default function CobrowserChromeRoot() {
   const zoomAtMax = zoom >= ZOOM_LADDER[ZOOM_LADDER.length - 1] - 1e-6;
   const pct = useMemo(() => `${Math.round(zoom * 100)}%`, [zoom]);
 
+  const [bookmarks, setBookmarks] = useState([]);
+  const [bookmarkLoading, setBookmarkLoading] = useState(false);
+  const [bookmarkMessage, setBookmarkMessage] = useState("");
+  const [bookmarkTitle, setBookmarkTitle] = useState("");
+  const [bookmarkQuery, setBookmarkQuery] = useState("");
+  const activePage = (present && present.activePage) || null;
+  const currentBookmark = activePage ? bookmarks.find((x) => x.url === activePage.url) : null;
+
+  const loadBookmarks = useCallback(async () => {
+    setBookmarkLoading(true);
+    try {
+      const res = await core?.browser?.command?.("bookmarks.list", {}, groupKey);
+      const result = res?.result || res;
+      setBookmarks(Array.isArray(result?.bookmarks) ? result.bookmarks : []);
+      setBookmarkMessage(result?.stale ? `离线缓存：${result.warning || "暂时无法连接服务端"}` : "");
+    } catch (e) { setBookmarkMessage(String(e?.message || e)); }
+    finally { setBookmarkLoading(false); }
+  }, [core, groupKey]);
+
+  useEffect(() => {
+    if (mode !== "bookmark" && mode !== "bookmarks") return;
+    void loadBookmarks();
+  }, [mode, loadBookmarks]);
+
+  useEffect(() => {
+    if (mode !== "bookmark" || !activePage) return;
+    setBookmarkTitle(currentBookmark?.title || activePage.title || activePage.url || "");
+  }, [mode, activePage?.url, activePage?.title, currentBookmark?.id]);
+
+  const saveBookmark = useCallback(async () => {
+    if (!activePage?.url) return;
+    setBookmarkMessage("");
+    const res = await core?.browser?.command?.("bookmarks.upsert", {
+      id: currentBookmark?.id, url: activePage.url, title: bookmarkTitle || activePage.url,
+    }, groupKey);
+    const result = res?.result || res;
+    if (!result?.ok) { setBookmarkMessage(result?.error || "收藏未保存"); return; }
+    setBookmarks(result.bookmarks || []);
+    dismiss();
+  }, [core, groupKey, activePage, currentBookmark, bookmarkTitle, dismiss]);
+
+  const deleteBookmark = useCallback(async (item, closeAfter = false) => {
+    if (!item || !window.confirm(`删除收藏“${item.title || item.url}”？`)) return;
+    const res = await core?.browser?.command?.("bookmarks.delete", { id: item.id }, groupKey);
+    const result = res?.result || res;
+    if (!result?.ok) { setBookmarkMessage(result?.error || "删除失败"); return; }
+    setBookmarks(result.bookmarks || []);
+    if (closeAfter) dismiss();
+  }, [core, groupKey, dismiss]);
+
+  const filteredBookmarks = useMemo(() => {
+    const q = bookmarkQuery.trim().toLocaleLowerCase();
+    if (!q) return bookmarks;
+    return bookmarks.filter((x) => `${x.title || ""}\n${x.url || ""}`.toLocaleLowerCase().includes(q));
+  }, [bookmarks, bookmarkQuery]);
+
   const styleTag = <style>{CSS}</style>;
 
   if (!present) return styleTag;
@@ -238,6 +318,36 @@ export default function CobrowserChromeRoot() {
         <CobrowserSettingsModal onClose={dismiss} initialPage={(present && present.settingsPage) || ""} />
       </>
     );
+  }
+
+  if (mode === "bookmark") {
+    return <>{styleTag}<div className="cbchrome-pad" onMouseDown={dismiss} /><div className="cbchrome-menu cbchrome-bookmark">
+      <div className="cbchrome-title">{currentBookmark ? "编辑收藏" : "添加收藏"}</div>
+      <input className="cbchrome-input" autoFocus value={bookmarkTitle} onChange={(e) => setBookmarkTitle(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") void saveBookmark(); }} placeholder="名称" />
+      <div className="cbchrome-url" title={activePage?.url || ""}>{activePage?.url || "当前页面不可收藏"}</div>
+      {bookmarkMessage ? <div className="cbchrome-error">{bookmarkMessage}</div> : null}
+      <div className="cbchrome-actions">
+        {currentBookmark ? <button className="cbchrome-action danger" type="button" onClick={() => void deleteBookmark(currentBookmark, true)}>删除</button> : null}
+        <button className="cbchrome-action" type="button" onClick={dismiss}>取消</button>
+        <button className="cbchrome-action primary" type="button" disabled={!activePage?.url || bookmarkLoading} onClick={() => void saveBookmark()}>保存</button>
+      </div>
+    </div></>;
+  }
+
+  if (mode === "bookmarks") {
+    return <>{styleTag}<div className="cbchrome-pad" onMouseDown={dismiss} /><div className="cbchrome-menu cbchrome-list">
+      <div className="cbchrome-title">收藏夹</div>
+      <input className="cbchrome-input" autoFocus value={bookmarkQuery} onChange={(e) => setBookmarkQuery(e.target.value)} placeholder="搜索标题或网址" />
+      {bookmarkMessage ? <div className="cbchrome-error">{bookmarkMessage}</div> : null}
+      <div className="cbchrome-list-scroll">
+        {bookmarkLoading && !bookmarks.length ? <div className="cbchrome-url">正在加载…</div> : null}
+        {!bookmarkLoading && !filteredBookmarks.length ? <div className="cbchrome-url">没有匹配的收藏</div> : null}
+        {filteredBookmarks.map((item) => <button key={item.id} type="button" className="cbchrome-bookmark-row" onClick={() => void core?.browser?.command?.("bookmarks.open", { url: item.url }, groupKey)}>
+          <span className="cbchrome-bookmark-copy"><span className="cbchrome-bookmark-name">{item.title || item.url}</span><span className="cbchrome-bookmark-url">{item.url}</span></span>
+          <span className="cbchrome-delete" role="button" tabIndex={0} title="删除" onClick={(e) => { e.stopPropagation(); void deleteBookmark(item); }}>×</span>
+        </button>)}
+      </div>
+    </div></>;
   }
 
   // proxy 模式：功能区那颗代理按钮的下拉。固定三项（直连 / 走代理 / 自动切换）+「设置…」。

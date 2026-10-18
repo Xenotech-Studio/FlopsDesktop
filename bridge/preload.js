@@ -54,6 +54,16 @@ contextBridge.exposeInMainWorld("flopsCore", {
     },
     command: (command, args, conversationId) =>
       ipcRenderer.invoke("browser:command", { command, args, conversationId }),
+    onBookmarksChanged: (cb) => {
+      const listener = (_event, payload) => cb(payload);
+      ipcRenderer.on("browser:bookmarks-changed", listener);
+      return () => ipcRenderer.removeListener("browser:bookmarks-changed", listener);
+    },
+    onBookmarkOpened: (cb) => {
+      const listener = (_event, payload) => cb(payload);
+      ipcRenderer.on("browser:bookmark-opened", listener);
+      return () => ipcRenderer.removeListener("browser:bookmark-opened", listener);
+    },
     /** rect 可带 radius：原生视图的圆角（cobrowser 分栏铺满传 0，下两角交给主进程的反圆角遮罩）。 */
     setBounds: (rect, conversationId) =>
       ipcRenderer.invoke("browser:command", { command: "view.setBounds", args: rect, conversationId }),
@@ -633,4 +643,3 @@ contextBridge.exposeInMainWorld("cobrowserSplitter", {
     whenReady: Promise.resolve(),
   });
 })();
-

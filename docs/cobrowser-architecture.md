@@ -777,5 +777,18 @@ CPU。取走时只要最新那张，被跳过的旧帧一并 ack（它们已过�
 标签仍按既有服务端 close/unshare 规则处理。优先返回进入浏览器前仍有打开项的模式，否则使用
 既有模式优先级回退。下次进入没有标签时显示默认页。
 
+## 二十一、收藏夹
+
+收藏夹是用户级资源，与对话和窗口 meta 完全分离。服务端 Redis 键
+`cobrowser:bookmarks:{user_id}` 保存一份 JSON 列表，记录形状为
+`{id,url,title,createdAt,updatedAt,folder}`；URL 在单用户范围内唯一，重复收藏转为编辑。
+桌面端只在 `userData/cobrowser-bookmarks-<用户摘要>.json` 留按账号隔离的可替换缓存：每次成功读取服务端就整份覆盖，
+因此冲突以服务端为准；离线时可读缓存，但增删改必须得到服务端确认，失败会明确反馈且不改缓存。
+
+地址栏星标打开 chrome view 的当前页编辑模式，旁边的收藏夹按钮打开同一 chrome view 的列表模式；
+搜索只在已拉取列表上按标题/URL 过滤。列表项的打开命令经本机 IPC 直接在当前 Electron 主进程创建
+`WebContentsView`，不会把 URL 送给当前正在查看的远端执行端。删除前由 chrome view 二次确认。
+相关命令为 `bookmarks.list/upsert/delete/open`，并同步列入执行端 relay 白名单以保证协议版本一致。
+
 其他设备或 agent 清空标签、执行端断线或 GC 不主动切走本界面的模式：资源变化不代表当前用户
 要求改变工作区。只有本界面的显式关闭动作触发退出，避免读取过程中的暂时空态打断用户。

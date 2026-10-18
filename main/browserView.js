@@ -64,6 +64,7 @@ const externalRequests = createExternalReferenceRequests({
 });
 const { consumedNewtabs, consumeNewtab } = require("./cobrowserNewtabConsumption");
 const cobrowserProxy = require("./cobrowserProxy");
+const { createBookmarkManager } = require("./cobrowserBookmarks");
 const videoCodec = require("./cobrowserCodec");
 
 // ── 页面对话框统一通道（方案 Z 最小版）──────────────────────────────────────
@@ -2459,6 +2460,9 @@ const CHROME_MENU_BASE_H = 88; // ⋮ 菜单：缩放一行 + 分隔线 + 设置
 // 代理下拉是固定三项（直连 / 走代理 / 自动切换）+ 分隔线 + 「设置…」：
 // 3×30 + 9 + 30 + 上下 padding —— 这条 view 是透明的，覆盖多大就吃多大点击，不能给多。
 const CHROME_PROXY_H = 3 * 30 + 9 + 30 + 12;
+const CHROME_BOOKMARK_H = 172;
+const CHROME_BOOKMARKS_W = 420;
+const CHROME_BOOKMARKS_H = 480;
 const CHROME_MENU_MARGIN = 8; // 菜单距视口右缘
 /** 菜单四周多放出来的一圈，专门给 box-shadow 用。
  *  **WebContentsView 会把内容裁在自己的 bounds 里**，view 恰好只包住菜单本体时，那圈阴影
@@ -2897,17 +2901,28 @@ const chromeView = {
   /** 渲染层已 did-finish-load、可安全 send present（否则先挂 pendingPresent 等 flush）。 */
   ready: false,
   visible: false,
-  mode: "menu", // "menu" | "proxy" | "settings"
+  mode: "menu", // "menu" | "proxy" | "bookmark" | "bookmarks" | "settings"
   /** proxy 下拉的锚点：触发按钮右缘相对视口左沿的 x（外壳量好传过来），null = 按 ⋮ 那样右对齐。 */
   anchorX: null,
   /** settings 模式打开时先落在哪一页（"proxy" | "security"）。 */
   settingsPage: "",
+  page: null,
   /** 当前呈现给哪个对话视口（gkey）。 */
   gkey: null,
   pendingPresent: null,
   /** 新建网页 view / 遮罩重排会把 chrome view 压下去，需要重新提到最顶。 */
   orderDirty: true,
 };
+
+const bookmarkManager = createBookmarkManager({ app, getServer: () => serverSync });
+
+function broadcastBookmarksChanged(bookmarks) {
+  try {
+    for (const w of BrowserWindow.getAllWindows()) {
+      if (w && !w.isDestroyed()) w.webContents.send("browser:bookmarks-changed", { bookmarks });
+    }
+  } catch (_e) {}
+}
 
 function chromeAppRoot() {
   return deps.appRoot || path.join(__dirname, "..");
@@ -2983,6 +2998,10 @@ function sendChromePresent() {
     shadowPad: CHROME_SHADOW_PAD, // 页面按它内缩菜单本体（见 chromeBoundsFor）
     proxy: cobrowserProxy.publicState(), // 代理：服务器 / 模式 / 规则 / 功能区按钮开关
     settingsPage: chromeView.settingsPage || "",
+    activePage: chromeView.page || (() => {
+      const w = activeWindowOf(chromeView.gkey || "");
+      return w ? { url: w.url || w.view?.webContents?.getURL?.() || "", title: w.title || w.view?.webContents?.getTitle?.() || "" } : null;
+    })(),
   };
   if (!chromeView.view) return;
   if (chromeView.ready) {
@@ -3019,10 +3038,11 @@ function chromeBoundsFor(rect, mode) {
   if (mode === "settings") {
     return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
   }
-  const w = Math.min(CHROME_MENU_W, rect.width);
-  const h = Math.min(mode === "proxy" ? CHROME_PROXY_H : CHROME_MENU_BASE_H, rect.height);
+  const w = Math.min(mode === "bookmarks" ? CHROME_BOOKMARKS_W : CHROME_MENU_W, rect.width);
+  const desiredH = mode === "proxy" ? CHROME_PROXY_H : mode === "bookmark" ? CHROME_BOOKMARK_H : mode === "bookmarks" ? CHROME_BOOKMARKS_H : CHROME_MENU_BASE_H;
+  const h = Math.min(desiredH, rect.height);
   // 代理下拉挂在**触发它的那颗按钮**下面（外壳把按钮右缘的 x 传过来）；⋮ 菜单照旧右对齐视口。
-  const anchor = mode === "proxy" && Number.isFinite(Number(chromeView.anchorX)) ? Number(chromeView.anchorX) : null;
+  const anchor = ["proxy", "bookmark", "bookmarks"].includes(mode) && Number.isFinite(Number(chromeView.anchorX)) ? Number(chromeView.anchorX) : null;
   let x = anchor == null ? rect.x + rect.width - w - CHROME_MENU_MARGIN : rect.x + anchor - w;
   if (x < rect.x) x = rect.x;
   if (x + w > rect.x + rect.width) x = rect.x + rect.width - w;
@@ -3053,7 +3073,7 @@ function applyChromeBounds(rect) {
 function showChromeView(gkey, mode) {
   ensureChromeView();
   if (gkey) chromeView.gkey = gkey;
-  chromeView.mode = mode === "settings" ? "settings" : mode === "proxy" ? "proxy" : "menu";
+  chromeView.mode = ["settings", "proxy", "bookmark", "bookmarks"].includes(mode) ? mode : "menu";
   chromeView.visible = true;
   chromeView.orderDirty = true;
   applyBounds(); // 由 applyBounds 据当前上屏视口贴 bounds + 提层
@@ -3070,7 +3090,7 @@ function hideChromeView(_reason) {
 
 /** ⋮ 开关：开着就收起，否则以 menu 模式打开。 */
 function toggleChromeView(gkey, mode) {
-  const want = mode === "proxy" ? "proxy" : "menu";
+  const want = ["proxy", "bookmark", "bookmarks"].includes(mode) ? mode : "menu";
   // 已经开着同一种 → 收起；开着另一种（⋮ 开着又点了代理按钮）→ 直接换模式，不必先关再开。
   if (chromeView.visible && chromeView.mode === want) {
     hideChromeView("toggle");
@@ -3083,7 +3103,7 @@ function toggleChromeView(gkey, mode) {
 /** 渲染层请求切模式（菜单里点「设置…」→ settings：把 view 从菜单小矩形放大到整块视口）。 */
 function chromeSetMode(mode, page) {
   if (!chromeView.view || !chromeView.visible) return;
-  chromeView.mode = mode === "settings" ? "settings" : mode === "proxy" ? "proxy" : "menu";
+  chromeView.mode = ["settings", "proxy", "bookmark", "bookmarks"].includes(mode) ? mode : "menu";
   if (chromeView.mode === "settings") chromeView.settingsPage = String(page || "");
   chromeView.orderDirty = true;
   applyBounds();
@@ -3097,6 +3117,7 @@ function destroyChromeView() {
   chromeView.ready = false;
   chromeView.visible = false;
   chromeView.orderDirty = true;
+  chromeView.page = null;
   if (!v) return;
   try {
     const mainWin = getMainWindow();
@@ -6889,11 +6910,38 @@ async function runCommand(command, a, gkey, ctx) {
     // （和 setBounds/setVisible/viewportStill 同列，直连 IPC，不走服务器中继）：chrome view 只在
     // 本机画、跨机看不到，语义上没有「远端」可言。据 gkey 定位上屏视口，menu 模式 show/hide。
     case "chrome.toggle": {
-      // mode: "menu"（⋮）| "proxy"（功能区那颗代理按钮的下拉）；anchorX = 按钮右缘相对视口左沿的 x。
+      // mode: menu | proxy | bookmark（当前页编辑）| bookmarks（收藏列表）。
       // **参数在这个 switch 里叫 a，不叫 payload** —— 上一版写成 payload 直接 ReferenceError，
       // 命令整条抛掉、被渲染层的 try/catch 静默吞了，表现就是"点 ⋮ 没反应"。
       chromeView.anchorX = Number.isFinite(Number(a.anchorX)) ? Number(a.anchorX) : null;
+      chromeView.page = a.page && typeof a.page === "object" ? { url: String(a.page.url || ""), title: String(a.page.title || "") } : null;
       return toggleChromeView(gkey, a.mode);
+    }
+
+    // 收藏夹的真源在服务端、缓存只供离线读取。写操作失败绝不改缓存，调用方会展示明确错误。
+    case "bookmarks.list":
+      return bookmarkManager.list();
+    case "bookmarks.upsert": {
+      const res = await bookmarkManager.upsert({ id: a.id, url: a.url, title: a.title, folder: a.folder });
+      if (res.ok) broadcastBookmarksChanged(res.bookmarks);
+      return res;
+    }
+    case "bookmarks.delete": {
+      const res = await bookmarkManager.remove(a.id);
+      if (res.ok) broadcastBookmarksChanged(res.bookmarks);
+      return res;
+    }
+    case "bookmarks.open": {
+      const url = String(a.url || "").trim();
+      if (!url) return { ok: false, error: "收藏网址为空" };
+      // 这条命令只在接收它的 Electron 主进程创建 WebContentsView；即使当前 UI 正在看远端，
+      // 收藏列表也不会把 URL 中继给远端设备。
+      const win = createWindow({ ownerConvId: gkey, url, passive: false });
+      attachWindowToConv(gkey, win.id, { active: true, origin: "user" });
+      broadcastConvState(gkey);
+      try { getMainWindow()?.webContents?.send("browser:bookmark-opened", { groupKey: gkey, windowId: win.id }); } catch (_e) {}
+      hideChromeView("bookmark-open");
+      return { ok: true, id: win.id, ...convWindowsPayload(conv) };
     }
 
     /** 视口定格图：把「网页此刻的画面」交给面板当底图，好让原生视图先挪开。
