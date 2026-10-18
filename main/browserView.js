@@ -66,6 +66,7 @@ const { consumedNewtabs, consumeNewtab } = require("./cobrowserNewtabConsumption
 const cobrowserProxy = require("./cobrowserProxy");
 const { createBookmarkManager } = require("./cobrowserBookmarks");
 const videoCodec = require("./cobrowserCodec");
+const { DEFER_PLAYBACK_JS, RELEASE_PLAYBACK_JS } = require("./cobrowserPlayback");
 
 // ── 页面对话框统一通道（方案 Z 最小版）──────────────────────────────────────
 /** 覆盖层用来「同步问主进程」的自定义协议。
@@ -2190,6 +2191,15 @@ function presentingConvForWindow(wid) {
   return null;
 }
 
+function releasePresentedPlayback(win) {
+  if (!presentingConvForWindow(win.id) && !win._frameStream) return;
+  try {
+    for (const frame of win.view.webContents.mainFrame.framesInSubtree) {
+      void frame.executeJavaScript(RELEASE_PLAYBACK_JS).catch(() => {});
+    }
+  } catch (_e) {}
+}
+
 /** 与 presentingConvForWindow 同判据，但返回**对话 key**（供把选区引用路由回正在看它的那个对话的 composer）。 */
 function presentingConvKeyForWindow(wid) {
   for (const [cid, conv] of convs) {
@@ -3177,9 +3187,26 @@ function applyBounds() {
   for (const [wid, win] of windows) {
     const conv = presentingConvForWindow(wid);
     const onscreen = !!conv && hasArea(conv.bounds);
-    // 远端正在看这一页、本机又没显示它 → 寄养到投屏宿主保持合成（否则 screencast 不出帧、
-    // 截图慢 14 倍，见 moveToCastHost 注释）。本轮不再走下面的隐藏逻辑。
-    if (!onscreen && win._frameStream) {
+    // A rendering lease is not a tab selection: agent reads must not start media.
+    const agentBusy = [...convs.values()].some(c => c._agentCmdInFlight > 0 && c.windowIds.includes(wid));
+    const throttle = !(onscreen || win._frameStream || agentBusy);
+    try {
+      const wc = win.view.webContents;
+      if (wc.getBackgroundThrottling() !== throttle) {
+        wc.setBackgroundThrottling(throttle);
+        // Electron 40 can retain 'visible' when re-enabling throttling while
+        // already hidden. Refresh visibility off-screen, before final layout.
+        if (throttle) {
+          win.view.setBounds(hiddenBoundsFor(win));
+          win.view.setVisible(true);
+          win.view.setVisible(false);
+        }
+      }
+    } catch (_e) {}
+    if ((onscreen && win._shown !== true) || (!onscreen && win._frameStream && !win._castHosted)) releasePresentedPlayback(win);
+    // 远端观看或 agent 操作离屏页 → 寄养到屏外宿主保持合成；仅关节流仍可能让
+    // 从未合成过的后台页 captureScreenshot 挂起。agent 租约不放行媒体播放。
+    if (!onscreen && (win._frameStream || agentBusy)) {
       if (moveToCastHost(win)) continue;
     }
     // 要上屏（或已不再被观看）→ 先接回主窗口，再照常布局。
@@ -3697,7 +3724,7 @@ function browserPagePreferences() {
     contextIsolation: true,
     nodeIntegration: false,
     sandbox: true,
-    backgroundThrottling: false,
+    backgroundThrottling: true,
     additionalArguments: ["--flops-cobrowser"],
     // 全机共用一个持久化分区：登录一次，这台机器上所有对话的窗口都认。
     partition: BROWSER_PARTITION,
@@ -3811,9 +3838,14 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
 
   const wc = view.webContents;
   // about:blank popups inherit the opener's preferences, ignoring override flags.
-  // Ask by sender identity, not a popup-only flag; ordinary tabs get no scripts.
+  // Ask by sender identity, not a popup-only flag. Playback state is sampled at
+  // document start too: a foreground module awaiting play() must not deadlock
+  // waiting for dom-ready to release its promise.
   wc.ipc.on("browser:popupScripts", (event) => {
-    event.returnValue = popupOptions && event.senderFrame === wc.mainFrame ? newDocumentScripts(win).join(";\n") : "";
+    if (event.senderFrame !== wc.mainFrame) { event.returnValue = ""; return; }
+    const sources = popupOptions ? newDocumentScripts(win) : [DEFER_PLAYBACK_JS];
+    if (presentingConvForWindow(win.id) || win._frameStream) sources.push(RELEASE_PLAYBACK_JS);
+    event.returnValue = sources.join(";\n");
   });
   try {
     wc.setUserAgent(buildChromeUserAgent());
@@ -3946,6 +3978,8 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   wc.on("did-start-loading", onNav);
   wc.on("did-stop-loading", onNav);
   wc.on("did-finish-load", onNav);
+  wc.on("dom-ready", () => releasePresentedPlayback(win));
+  wc.on("did-frame-finish-load", () => releasePresentedPlayback(win));
 
   // F12 / ⌥⌘I / Ctrl+Shift+I → 开这一页的 devtools。
   //
@@ -4013,6 +4047,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   });
 
   try {
+    view.setVisible(false);
     mainWin.contentView.addChildView(view);
     // 新加的子 view 在最顶层，会压住底部遮罩和中缝 —— 标记待重排，下一次 applyBounds 把它们提回去。
     // 中缝这条**必须**提回去：网页现在垫在它底下 2px（见 devtoolsLayout），被网页压住那条线就没了。
@@ -4082,7 +4117,7 @@ const MODIFIED_LINK_GESTURE_JS = `(() => {
  *  注：⋮ 缩放菜单 / 设置弹窗已迁到独立的 chrome view（见 chromeView / CobrowserChromeRoot），
  *  不再往页面里注入任何菜单脚本（页面零感知、PDF/错误页同样可用）。 */
 function newDocumentScripts(win) {
-  return [DIALOG_OVERRIDE_JS(win._dialogNonce), WEB_API_JS(win._dialogNonce), COLOR_SCHEME_DEFAULT_JS, MODIFIED_LINK_GESTURE_JS];
+  return [DEFER_PLAYBACK_JS, DIALOG_OVERRIDE_JS(win._dialogNonce), WEB_API_JS(win._dialogNonce), COLOR_SCHEME_DEFAULT_JS, MODIFIED_LINK_GESTURE_JS];
 }
 
 /** 经 CDP 把脚本注册到「之后创建的每个文档」。**全部确认注册**才返回 true 并记下时刻。
@@ -5958,6 +5993,7 @@ async function startFrameStream(win, opts) {
   if (!ensureDebugger(win)) return false;
   await ensureDebuggerReady(win); // Page 域事件没开起来就收不到 screencastFrame
   applyBounds(); // _frameStream 已置位：不在屏的窗口这一下会被搬进投屏宿主
+  releasePresentedPlayback(win); // 也覆盖已因 agent 租约寄养、此刻才开始被远端观看的窗口
   try {
     await cdp(win, "Page.startScreencast", {
       format: "jpeg",
@@ -7964,6 +8000,7 @@ async function execCommand(command, args, ctx) {
   // 「agent 正在动手」的时间窗（含 1.5s 余温），供 setWindowOpenHandler 给站点自发的弹窗归因。
   // 放在这里而不是只包住 mutating：window.open 也可能由一次 navigate/get_state 后的异步脚本发起。
   conv._agentCmdInFlight = (conv._agentCmdInFlight || 0) + 1;
+  applyBounds();
 
   if (mutating) {
     conv.controlHolder = "agent";
@@ -8015,6 +8052,7 @@ async function execCommand(command, args, ctx) {
       else await teardown();
     }
     conv._agentCmdInFlight = Math.max(0, (conv._agentCmdInFlight || 0) - 1);
+    applyBounds();
     conv._agentCmdEndedAt = nowMs();
     // **离屏如实告知**：判据是「操作期间那个窗口在不在用户屏幕上」，所以比的是**视图指针**
     // （viewBeforeId），不是 agent 自己的工作指针 —— 跟随关掉时 agent 的工作标签本身就在离屏。
