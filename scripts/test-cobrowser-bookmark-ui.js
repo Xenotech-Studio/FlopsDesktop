@@ -53,6 +53,7 @@ app.whenReady().then(async () => {
   ipcMain.handle('browser:command', async (_e, p) => {
     commands.push(p);
     if (failure && p.command.startsWith('bookmarks.')) {
+      if (failure === `${p.command}:404`) return { ok: true, result: { ok: false, status: 404, error: 'Not Found: internal /private/debug-path' } };
       if (failure === `${p.command}:throw`) throw Error('Not Found: internal /private/debug-path');
       if (failure === p.command) return { ok: true, result: { ok: false, error: 'Not Found: internal /private/debug-path' } };
     }
@@ -127,6 +128,17 @@ app.whenReady().then(async () => {
         assert.deepEqual(colors.buttons, [saved ? '删除' : '取消', '确认']);
         if (!saved) assert.equal(await wc.executeJavaScript("getComputedStyle(document.querySelector('.cbchrome-action.cancel')).borderTopColor"), theme === 'light' ? 'rgb(215, 215, 215)' : 'rgb(74, 74, 74)');
         assert.equal(colors.delete, saved ? colors.input : 'rgba(0, 0, 0, 0)'); assert.equal(colors.height, colors.scroll);
+        for (const scenario of ['', ':404', ':throw']) {
+          failure = 'bookmarks.upsert' + scenario;
+          await click(wc, '.cbchrome-action.primary');
+          const feedback = await wc.executeJavaScript(`(()=>{const m=document.querySelector('.cbchrome-bookmark'),s=document.querySelector('[role="status"]'),a=document.querySelector('.cbchrome-actions');return{text:m.innerText,height:m.clientHeight,scroll:m.scrollHeight,statusBottom:s.getBoundingClientRect().bottom,actionsTop:a.getBoundingClientRect().top}})()`);
+          assert.ok(view.getVisible()); assert.equal(feedback.height, feedback.scroll);
+          assert.ok(feedback.statusBottom <= feedback.actionsTop);
+          assert.match(feedback.text, scenario === ':404' ? /服务端未提供收藏接口/ : /未保存，请重试/);
+          assert.doesNotMatch(feedback.text, /Not Found|internal|debug-path/);
+          await screenshot(wc, `${theme}-${saved ? 'saved' : 'new'}-failure${scenario === ':404' ? '-404' : ''}`);
+          failure = '';
+        }
         await wc.executeJavaScript('window.__confirmCalls=0; window.confirm=()=>{window.__confirmCalls++; return false}; void 0');
         const deletesBefore = commands.filter(c => c.command === 'bookmarks.delete').length;
         const writesBefore = commands.filter(c => c.command === 'bookmarks.upsert').length;
@@ -179,7 +191,7 @@ app.whenReady().then(async () => {
       assert.equal(geometry.icon.y + geometry.icon.height / 2, geometry.fields.y + geometry.fields.height / 2);
       const styles = await wc.executeJavaScript(`(()=>{const n=document.querySelector('.cbchrome-input'),u=document.querySelector('.cbchrome-url-input'),b=document.querySelector('.cbchrome-action.primary');return{editable:!u.readOnly,nameBg:getComputedStyle(n).backgroundColor,urlBg:getComputedStyle(u).backgroundColor,nameRadius:getComputedStyle(n).borderRadius,urlRadius:getComputedStyle(u).borderRadius,buttonRadius:getComputedStyle(b).borderRadius,buttonBg:getComputedStyle(b).backgroundColor,urlCursor:u.selectionStart}})()`);
       assert.ok(styles.editable); assert.equal(styles.nameBg, styles.urlBg); assert.equal(styles.nameRadius, styles.urlRadius); assert.equal(styles.buttonRadius, '8px'); assert.equal(styles.urlCursor, 0);
-      const bounds = view.getBounds(); assert.equal(bounds.width, 436); assert.equal(bounds.height, 224);
+      const bounds = view.getBounds(); assert.equal(bounds.width, 436); assert.equal(bounds.height, 248);
       assert.ok(bounds.y + 28 >= toolbar.star.bottom);
       const viewport = commands.filter(c => c.command === 'view.setBounds').at(-1).args;
       assert.ok(Math.abs(bounds.x + 28 - Math.max(viewport.x, toolbar.star.right - 380)) <= 1);

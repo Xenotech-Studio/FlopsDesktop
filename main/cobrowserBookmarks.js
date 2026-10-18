@@ -22,9 +22,29 @@ function safeIconUrl(value) {
   try { const u = new URL(value); return /^https?:$/.test(u.protocol) && !u.username && !u.password ? u.href : ""; } catch (_) { return ""; }
 }
 
-function createBookmarkManager({ app, getServer, fetchImpl = fetch }) {
+function createBookmarkManager({ app, getServer, fetchImpl = fetch, timeoutMs = 10000 }) {
   let memory = null;
   let memoryKey = "";
+  const diagnostic = (entry) => {
+    // Never log credentials, bookmark contents, or arbitrary server error bodies.
+    const line = JSON.stringify({ at: new Date().toISOString(), ...entry });
+    console.warn('[bookmarks]', line);
+    try {
+      const file = path.join(app.getPath('userData'), 'cobrowser-bookmark-diagnostics.jsonl');
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      if (fs.existsSync(file) && fs.statSync(file).size > 256 * 1024) fs.renameSync(file, file + '.previous');
+      fs.appendFileSync(file, line + '\n', { mode: 0o600 });
+    } catch (_) {}
+  };
+  const failure = (code, status = null) => Object.assign(new Error(code), { code, status });
+  const errorCode = (error) => error.name === 'TimeoutError' ? 'TIMEOUT' : typeof error.code === 'string' ? error.code : 'NETWORK_ERROR';
+  const publicError = (error, operation) => ({
+    ok: false, code: errorCode(error), status: error.status || null,
+    error: error.status === 404 && operation !== 'delete' ? '服务端未提供收藏接口，请更新服务端' :
+      [401, 403].includes(error.status) ? '登录或权限失效，请重新登录' :
+      error.code === 'INVALID_RESPONSE' ? '未能确认保存结果，请重试' :
+      operation === 'delete' ? '未删除，请重试' : '未保存，请重试',
+  });
   const cacheIdentity = () => {
     const server = getServer();
     let subject = "";
@@ -62,15 +82,27 @@ function createBookmarkManager({ app, getServer, fetchImpl = fetch }) {
   };
   const request = async (pathname, options = {}) => {
     const server = getServer();
-    if (!server.baseUrl || !server.token) throw new Error("尚未连接服务端");
-    const res = await fetchImpl(`${String(server.baseUrl).replace(/\/+$/, "")}${pathname}`, {
-      ...options,
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${server.token}`, ...(options.headers || {}) },
-    });
-    let data = null;
-    try { data = await res.json(); } catch (_e) {}
-    if (!res.ok || !data || data.ok === false) throw new Error(data?.detail || data?.error || `服务端返回 ${res.status}`);
-    return data;
+    const method = options.method || 'GET';
+    const route = pathname.replace(/\/bookmarks\/.+$/, '/bookmarks/:id');
+    try {
+      if (!server.baseUrl || !server.token) throw failure('NOT_CONNECTED');
+      const res = await fetchImpl(`${String(server.baseUrl).replace(/\/+$/, "")}${pathname}`, {
+        ...options,
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${server.token}`, ...(options.headers || {}) },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      let data = null;
+      try { data = await res.json(); } catch (error) { if (error.name === 'TimeoutError') throw error; }
+      if (!res.ok) throw failure('HTTP_ERROR', res.status);
+      if (!data || data.ok === false) throw failure('INVALID_RESPONSE', res.status);
+      if (method === 'POST' && (!data.bookmark?.id || !normalizeBookmarkUrl(data.bookmark?.url))) throw failure('INVALID_RESPONSE', res.status);
+      if (method === 'GET' && !Array.isArray(data.bookmarks)) throw failure('INVALID_RESPONSE', res.status);
+      if (method === 'DELETE' && data.deleted !== true) throw failure('INVALID_RESPONSE', res.status);
+      return data;
+    } catch (error) {
+      diagnostic({ method, route, status: error.status || null, code: errorCode(error) });
+      throw error;
+    }
   };
   const list = async () => {
     try {
@@ -87,13 +119,13 @@ function createBookmarkManager({ app, getServer, fetchImpl = fetch }) {
       const data = await request("/api/cobrowser/bookmarks", { method: "POST", body: JSON.stringify({ ...input, url }) });
       const current = readCache().filter((x) => x.id !== data.bookmark.id && x.url !== data.bookmark.url);
       return { ok: true, bookmark: data.bookmark, bookmarks: writeCache([data.bookmark, ...current]) };
-    } catch (e) { return { ok: false, error: `收藏未保存：${String(e?.message || e)}` }; }
+    } catch (e) { return publicError(e, 'save'); }
   };
   const remove = async (id) => {
     try {
       await request(`/api/cobrowser/bookmarks/${encodeURIComponent(String(id || ""))}`, { method: "DELETE" });
       return { ok: true, bookmarks: writeCache(readCache().filter((x) => x.id !== String(id || ""))) };
-    } catch (e) { return { ok: false, error: `删除失败：${String(e?.message || e)}` }; }
+    } catch (e) { return publicError(e, 'delete'); }
   };
   return { list, upsert, remove, readCache };
 }

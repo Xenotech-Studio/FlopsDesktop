@@ -53,7 +53,7 @@ async function main() {
     fetchImpl: async () => ({ ok: false, status: 404, json: async () => ({ detail: "Not Found" }) }),
   });
   const unavailable = await notFound.list();
-  assert.strictEqual(unavailable.warning, "Not Found", "404 belongs to bookmark API, not the image cache");
+  assert.strictEqual(unavailable.warning, "HTTP_ERROR", "404 belongs to bookmark API, not the image cache");
   assert.strictEqual(unavailable.bookmarks[0].iconUrl, "https://flops.example/touch.png", "404 preserves cached icon URL");
   let writes = 0;
   const guarded = createBookmarkManager({ app, getServer: () => ({ baseUrl: "https://server", token: "t" }), fetchImpl: async () => { writes++; throw Error('unexpected write'); } });

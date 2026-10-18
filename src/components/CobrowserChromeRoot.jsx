@@ -85,7 +85,7 @@ const CSS = `
 .cbchrome-bookmark-content { display: grid; grid-template-columns: 72px minmax(0, 1fr); align-items: start; gap: 12px; min-width: 0; }
 .cbchrome-bookmark-content > .cbchrome-site-icon { width: 72px; height: 72px; border-radius: 10px; }
 .cbchrome-bookmark-fields { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
-.cbchrome-bookmark-status { flex: 1; min-width: 0; align-self: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: center; color: var(--cbchrome-muted); font-size: 11px; }
+.cbchrome-bookmark-status { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; color: var(--cbchrome-muted); font-size: 11px; line-height: 14px; }
 .cbchrome-site-icon { position: relative; flex: 0 0 48px; width: 48px; height: 48px; border-radius: 10px; overflow: hidden; display: inline-flex; align-items: center; justify-content: center; background: var(--cbchrome-hover); color: var(--cbchrome-muted); font-size: 22px; font-weight: 600; }
 .cbchrome-site-icon img { position: absolute; width: 100%; height: 100%; object-fit: cover; }
 .cbchrome-bookmark-row .cbchrome-site-icon { flex-basis: 28px; width: 28px; height: 28px; border-radius: 6px; font-size: 14px; }
@@ -348,7 +348,7 @@ export default function CobrowserChromeRoot() {
         ...(!sameSite ? { iconUrl: "" } : bookmarkIcon !== null ? { iconUrl: bookmarkIcon } : {}),
       }, groupKey);
       const result = res?.result || res;
-      if (!result?.ok) { setBookmarkMessage("未保存，请重试"); return; }
+      if (!result?.ok) { setBookmarkMessage(result?.status === 404 ? "服务端未提供收藏接口，请更新服务端" : [401, 403].includes(result?.status) ? "登录或权限失效，请重新登录" : ["INVALID_RESPONSE", "TIMEOUT"].includes(result?.code) ? "未能确认保存结果，请刷新后重试" : "未保存，请重试"); return; }
       setBookmarks(result.bookmarks || []);
       dismiss();
     } catch (_e) { setBookmarkMessage("未保存，请重试"); }
@@ -400,9 +400,9 @@ export default function CobrowserChromeRoot() {
           <input ref={bookmarkUrlRef} className="cbchrome-input cbchrome-url-input" value={bookmarkUrl} onChange={(e) => { setBookmarkUrl(e.target.value); setBookmarkMessage(""); }} onFocus={(e) => { e.currentTarget.setSelectionRange(0, 0); e.currentTarget.scrollLeft = 0; }} onBlur={(e) => { e.currentTarget.scrollLeft = 0; }} onKeyDown={(e) => { if (e.key === "Enter") void saveBookmark(); }} spellCheck={false} autoComplete="off" aria-label="网址" placeholder="https://" />
         </div>
       </div>
+      {bookmarkMessage && <div className="cbchrome-bookmark-status" role="status">{bookmarkMessage}</div>}
       <div className="cbchrome-actions">
         <button className={`cbchrome-action ${currentBookmark ? "danger" : "cancel"}`} type="button" disabled={bookmarkLoading} onClick={() => void removeCurrentBookmark()}>{currentBookmark ? "删除" : "取消"}</button>
-        <span className="cbchrome-bookmark-status" role="status">{bookmarkMessage}</span>
         <button className="cbchrome-action primary" type="button" disabled={!activePage?.url || bookmarkLoading} onClick={() => void saveBookmark()}>确认</button>
       </div>
     </div></>;
