@@ -119,6 +119,27 @@ app.whenReady().then(async () => {
       const view = shell.contentView.children.find(v => v.webContents?.getURL().includes('cobrowser-chrome'));
       assert.ok(view?.getVisible());
       const wc = view.webContents;
+      if (process.env.BOOKMARK_BUTTONS_ONLY === '1') {
+        await screenshot(wc, `${theme}-${saved ? 'saved' : 'new'}-popup`);
+        await screenshot(shell.webContents, `${theme}-${saved ? 'saved' : 'new'}-toolbar`);
+        const colors = await wc.executeJavaScript(`(()=>{const style=s=>getComputedStyle(document.querySelector(s));const p=style('.cbchrome-action.primary'),d=style('.cbchrome-action.danger'),m=document.querySelector('.cbchrome-bookmark');return{primary:p.backgroundColor,text:p.color,delete:d.backgroundColor,input:style('.cbchrome-input').backgroundColor,height:m.clientHeight,scroll:m.scrollHeight}})()`);
+        assert.equal(colors.primary, theme === 'light' ? 'rgb(0, 0, 0)' : 'rgb(58, 58, 58)');
+        assert.equal(colors.delete, colors.input); assert.equal(colors.height, colors.scroll);
+        await wc.executeJavaScript('window.__confirmCalls=0; window.confirm=()=>{window.__confirmCalls++; return false}; void 0');
+        const deletesBefore = commands.filter(c => c.command === 'bookmarks.delete').length;
+        await click(wc, '.cbchrome-action.danger');
+        assert.equal(records.length, 0); assert.equal(view.getVisible(), false);
+        assert.equal(commands.filter(c => c.command === 'bookmarks.delete').length - deletesBefore, saved ? 1 : 0);
+        assert.equal(await wc.executeJavaScript('window.__confirmCalls'), 0);
+        records = [{ ...page, id: 'list-delete' }];
+        shell.webContents.send('browser:bookmarks-changed', { bookmarks: records });
+        await click(shell.webContents, '[aria-label="收藏夹"]'); await wait(300);
+        await click(wc, '.cbchrome-delete'); assert.equal(records.length, 0);
+        assert.equal(await wc.executeJavaScript('window.__confirmCalls'), 0);
+        metrics.push({ theme, saved, toolbar, starStyle, colors });
+        await wc.executeJavaScript('window.cobrowserChrome.dismiss()'); await wait(100);
+        continue;
+      }
       if (process.env.BOOKMARK_STAR_ONLY === '1') {
         assert.equal(await wc.executeJavaScript("document.querySelectorAll('.cbchrome-bookmark button').length"), 2);
         await screenshot(shell.webContents, `${theme}-${saved ? 'saved' : 'new'}-toolbar`);
@@ -160,13 +181,13 @@ app.whenReady().then(async () => {
       await wc.executeJavaScript('window.cobrowserChrome.dismiss()'); await wait(100);
     }
   }
-  // New/save/update/delete, with real native input and native JS confirmations.
-  if (process.env.BOOKMARK_STAR_ONLY === '1') {
+  // Targeted UI checks can finish without unrelated editor caret assertions.
+  if (process.env.BOOKMARK_STAR_ONLY === '1' || process.env.BOOKMARK_BUTTONS_ONLY === '1') {
     await shell.webContents.executeJavaScript(`(()=>{const i=document.querySelector('.browser-address-input');i.focus();i.select()})()`);
     shell.webContents.insertText('typed address'); await wait(100);
     assert.equal(await shell.webContents.executeJavaScript("document.querySelector('.browser-address-input').value"), 'typed address');
     fs.writeFileSync(path.join(out, 'metrics.json'), JSON.stringify(metrics, null, 2));
-    console.log('PASS star four states, popup opens, address typing', out);
+    console.log('PASS star four states, popup opens, address typing; button mode also checks colors and immediate editor/list/draft deletion', out);
     browser.destroyAll(); shell.destroy(); app.exit(0); return;
   }
   records = []; shell.webContents.send('browser:bookmarks-changed', { bookmarks: records });
@@ -184,15 +205,14 @@ app.whenReady().then(async () => {
   await click(shell.webContents, '.browser-address-star');
   await wc.executeJavaScript(`(()=>{const i=document.querySelector('.cbchrome-input');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(i,'更新后的标题');i.dispatchEvent(new Event('input',{bubbles:true}))})()`);
   await click(wc, '.cbchrome-action.primary'); assert.equal(records.length, 1); assert.equal(records[0].title, '更新后的标题');
-  let confirmations = 0, accept = false;
-  wc.debugger.on('message', (_e, method) => { if (method === 'Page.javascriptDialogOpening') { confirmations++; void wc.debugger.sendCommand('Page.handleJavaScriptDialog', { accept }); } });
+  let confirmations = 0;
+  wc.debugger.on('message', (_e, method) => { if (method === 'Page.javascriptDialogOpening') { confirmations++; void wc.debugger.sendCommand('Page.handleJavaScriptDialog', { accept: false }); } });
   await wc.debugger.sendCommand('Page.enable');
-  await click(shell.webContents, '.browser-address-star'); await click(wc, '.cbchrome-action.danger'); assert.equal(records.length, 1);
-  accept = true; await click(wc, '.cbchrome-action.danger'); assert.equal(records.length, 0);
+  await click(shell.webContents, '.browser-address-star'); await click(wc, '.cbchrome-action.danger'); assert.equal(records.length, 0);
   await click(shell.webContents, '.browser-address-star');
   const deletes = commands.filter(c => c.command === 'bookmarks.delete').length;
   await click(wc, '.cbchrome-action.danger'); assert.equal(commands.filter(c => c.command === 'bookmarks.delete').length, deletes);
-  assert.equal(confirmations, 3); assert.equal(view.getVisible(), false);
+  assert.equal(confirmations, 0); assert.equal(view.getVisible(), false);
   // Mouse-down on the inline button preserves input focus and selection; no form submit.
   await shell.webContents.executeJavaScript(`(()=>{const i=document.querySelector('.browser-address-input');i.focus();i.select()})()`);
   shell.webContents.insertText('typed address'); await wait(100);

@@ -44,6 +44,8 @@ const CSS = `
 :root {
   --cbchrome-bg: #fff;
   --cbchrome-bg-muted: #f3f4f6;
+  --cbchrome-primary-bg: #000;
+  --cbchrome-primary-text: #fff;
   --cbchrome-text: #262626;
   --cbchrome-muted: #737373;
   --cbchrome-subtle: #999;
@@ -94,15 +96,14 @@ const CSS = `
 .cbchrome-input:focus { background: var(--cbchrome-bg); border-color: var(--cbchrome-border-strong); }
 .cbchrome-url { margin: 6px 10px 0; color: var(--cbchrome-muted); font-size: 11px; line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cbchrome-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 8px; padding: 6px 4px 0; border-top: 1px solid var(--cbchrome-border); }
-/* Settings section's 8px corners/12px type, password prompt's solid primary,
-   and bookmark list's quiet danger treatment (not the settings save capsule). */
+/* Settings section's compact corners/type, product monochrome primary. */
 .cbchrome-action { height: 32px; border: 1px solid var(--cbchrome-border); border-radius: 8px; padding: 0 12px; cursor: pointer; color: var(--cbchrome-text); background: var(--cbchrome-bg-muted); font: inherit; font-size: 12px; }
 .cbchrome-action:hover:not(:disabled) { background: var(--cbchrome-hover-strong); }
-.cbchrome-action.primary { font-weight: 600; background: #425fe8; border-color: #425fe8; color: #fff; }
-.cbchrome-action.primary:hover:not(:disabled) { background: color-mix(in srgb, #425fe8 90%, #000); }
+.cbchrome-action.primary { font-weight: 600; background: var(--cbchrome-primary-bg); border-color: var(--cbchrome-primary-bg); color: var(--cbchrome-primary-text); }
+.cbchrome-action.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--cbchrome-primary-bg) 88%, var(--cbchrome-primary-text)); }
 .cbchrome-action:disabled { opacity: .45; cursor: default; }
-.cbchrome-action.danger { color: var(--cbchrome-danger, #b42318); margin-right: auto; border-color: transparent; background: transparent; }
-.cbchrome-action.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--cbchrome-danger, #b42318) 10%, transparent); }
+.cbchrome-action.danger { color: var(--cbchrome-text); margin-right: auto; border-color: transparent; background: var(--cbchrome-bg-muted); }
+.cbchrome-action.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--cbchrome-bg-muted) 90%, var(--cbchrome-text)); }
 .cbchrome-error { margin-top: 8px; color: #b42318; font-size: 11px; }
 .cbchrome-list { display: flex; flex-direction: column; box-sizing: border-box; height: 100%; }
 .cbchrome-list .cbchrome-input { flex: 0 0 auto; }
@@ -127,6 +128,8 @@ const CSS = `
   :root {
     --cbchrome-bg: #1e1e1e;
     --cbchrome-bg-muted: #2a2a2a;
+    --cbchrome-primary-bg: #3a3a3a;
+    --cbchrome-primary-text: #ededed;
     --cbchrome-text: #ededed;
     --cbchrome-muted: #a3a3a3;
     --cbchrome-danger: #f28b82;
@@ -350,7 +353,7 @@ export default function CobrowserChromeRoot() {
   }, [core, groupKey, activePage, currentBookmark, bookmarkTitle, bookmarkUrl, bookmarkIcon, dismiss]);
 
   const deleteBookmark = useCallback(async (item, closeAfter = false) => {
-    if (!item || !window.confirm(`删除收藏“${item.title || item.url}”？`)) return;
+    if (!item) return;
     try {
       const res = await core?.browser?.command?.("bookmarks.delete", { id: item.id }, groupKey);
       const result = res?.result || res;
@@ -362,9 +365,8 @@ export default function CobrowserChromeRoot() {
 
   const removeCurrentBookmark = useCallback(() => {
     if (currentBookmark) return deleteBookmark(currentBookmark, true);
-    // Unsaved drafts have no server record to delete. Keep the same controls,
-    // but make abandoning the draft explicit and never send a delete request.
-    if (window.confirm("放弃这次收藏？当前输入不会保存。")) dismiss();
+    // Unsaved drafts have no server record: discard immediately, without a request.
+    dismiss();
   }, [currentBookmark, deleteBookmark, dismiss]);
 
   const filteredBookmarks = useMemo(() => {
