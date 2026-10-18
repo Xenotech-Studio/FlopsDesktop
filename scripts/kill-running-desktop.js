@@ -1,20 +1,13 @@
 /**
- * `yarn dev` 的 predev：启动前杀掉安装版 FlopsDesktop（Electron + 它拉起的 core）。
- *
- * Electron：安装版和 dev 版都 app.setName("FlopsDesktop")，共用同一个 userData
- * （%APPDATA%\FlopsDesktop），而 --tray-startup（开机自启的托盘模式）不拿单实例锁——
- * 两者会同时跑在一个 profile 上：Chromium 报 "Unable to move the cache: Access is denied" /
- * "Gpu Cache Creation failed"，settings / drafts 等落盘文件也会互相覆盖。
- *
- * core：Electron 探到 18300 上有健康的 core 就直接复用（connected_existing），不问是谁起的；
- * 留着安装版的 flops-core，dev 界面背后跑的就是安装版那份旧代码。只杀 /health 自报
- * launcher=desktop-packaged 的那个，dev / cli / 手动起的 core 不动。
- *
- * 找不到进程不算错，脚本永远 exit 0，不挡 dev 启动。
+ * `yarn dev` 的 predev 清场脚本。
+ * 默认只清理带 --flops-development-instance 标记的旧开发实例。任何未标记实例
+ * 都视为用户实例并拒绝清场；只有人明确传 --force 才允许清理。
  */
 const { execFileSync } = require("child_process");
 const http = require("http");
 
+const DEV_MARKER = "--flops-development-instance";
+const FORCE = process.argv.slice(2).includes("--force");
 const RUNTIME_PORT = Number(process.env.FLOPS_RUNTIME_PORT) || 18300;
 
 function run(cmd, args) {
@@ -29,10 +22,54 @@ function killPid(pid) {
   if (process.platform === "win32") {
     run("taskkill.exe", ["/PID", String(pid), "/T", "/F"]);
   } else {
-    try {
-      process.kill(pid, "SIGTERM");
-    } catch (_) {}
+    try { process.kill(pid, "SIGTERM"); } catch (_) {}
   }
+}
+
+function parseWindowsProcesses(raw) {
+  try {
+    const parsed = JSON.parse(raw || "[]");
+    return (Array.isArray(parsed) ? parsed : [parsed]).map((entry) => ({
+      pid: Number(entry.ProcessId),
+      command: entry.CommandLine || "FlopsDesktop.exe",
+    }));
+  } catch (_) {
+    return [];
+  }
+}
+
+function parseDarwinProcesses(raw) {
+  return raw.split(/\r?\n/).flatMap((line) => {
+    const match = line.match(/^\s*(\d+)\s+(.+)$/);
+    if (!match) return [];
+    const command = match[2];
+    const isPackaged = command.includes("FlopsDesktop.app/Contents/MacOS/FlopsDesktop");
+    const isRepositoryDev = command.includes("/FlopsDesktop/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron");
+    const isDesktop = isPackaged || isRepositoryDev;
+    if (!isDesktop || command.includes(" --type=")) return [];
+    return [{ pid: Number(match[1]), command }];
+  });
+}
+
+function listDesktopProcesses() {
+  if (process.platform === "win32") {
+    const ps = `
+$ErrorActionPreference = 'SilentlyContinue'
+Get-CimInstance Win32_Process |
+  Where-Object {
+    $_.CommandLine -notmatch '--type=' -and
+    ($_.Name -eq 'FlopsDesktop.exe' -or
+     ($_.Name -eq 'electron.exe' -and $_.CommandLine -match '\\FlopsDesktop\\node_modules\\electron\\'))
+  } |
+  Select-Object ProcessId, CommandLine |
+  ConvertTo-Json -Compress
+`;
+    return parseWindowsProcesses(run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps]));
+  }
+  if (process.platform === "darwin") {
+    return parseDarwinProcesses(run("ps", ["-axo", "pid=,command="]));
+  }
+  return [];
 }
 
 /** http 模块不读 http_proxy，探本机 core 不会被代理带偏 */
@@ -40,13 +77,10 @@ function probeHealth() {
   return new Promise((resolve) => {
     const req = http.get({ host: "127.0.0.1", port: RUNTIME_PORT, path: "/health", timeout: 1500 }, (res) => {
       let body = "";
-      res.on("data", (c) => (body += c));
+      res.on("data", (chunk) => (body += chunk));
       res.on("end", () => {
-        try {
-          resolve(res.statusCode === 200 ? JSON.parse(body) : null);
-        } catch (_) {
-          resolve(null);
-        }
+        try { resolve(res.statusCode === 200 ? JSON.parse(body) : null); }
+        catch (_) { resolve(null); }
       });
     });
     req.on("timeout", () => req.destroy());
@@ -54,39 +88,41 @@ function probeHealth() {
   });
 }
 
-function killInstalledElectron() {
-  if (process.platform === "win32") {
-    // 只取主进程（不带 --type= 的那个），/T 连带杀掉 GPU / renderer 等子进程
-    const ps = `
-$ErrorActionPreference = 'SilentlyContinue'
-Get-CimInstance Win32_Process -Filter "Name = 'FlopsDesktop.exe'" |
-  Where-Object { $_.CommandLine -notmatch '--type=' } |
-  ForEach-Object { $_.ProcessId }
-`;
-    const pids = run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps]).split(/\s+/).filter(Boolean);
-    for (const pid of pids) {
-      killPid(pid);
-      console.log(`[predev] killed installed FlopsDesktop pid=${pid}`);
-    }
-  } else if (process.platform === "darwin") {
-    const pids = run("pgrep", ["-x", "FlopsDesktop"]).split(/\s+/).filter(Boolean);
-    for (const pid of pids) {
-      killPid(Number(pid));
-      console.log(`[predev] killed installed FlopsDesktop pid=${pid}`);
-    }
-  }
+function printProcess(prefix, processInfo) {
+  console.error(`[predev] ${prefix} PID ${processInfo.pid}`);
+  console.error(`[predev] command: ${processInfo.command}`);
 }
 
-async function killInstalledCore() {
+async function main() {
+  const processes = listDesktopProcesses();
+  const protectedProcesses = processes.filter((entry) => !entry.command.includes(DEV_MARKER));
   const health = await probeHealth();
-  if (!health || !health.pid || health.launcher !== "desktop-packaged") {
+  const hasProtectedCore = health && health.pid && health.launcher === "desktop-packaged";
+  if ((protectedProcesses.length || hasProtectedCore) && !FORCE) {
+    for (const entry of protectedProcesses) printProcess("refusing to kill unmarked FlopsDesktop", entry);
+    if (hasProtectedCore) console.error(`[predev] refusing to kill packaged core PID ${health.pid}.`);
+    console.error("[predev] aborted without killing anything. Ask the user what to do, or run this script manually with --force.");
+    process.exitCode = 2;
     return;
   }
-  killPid(Number(health.pid));
-  console.log(`[predev] killed installed core pid=${health.pid} (${health.core_version || "unknown version"})`);
+
+  const targets = FORCE ? processes : processes.filter((entry) => entry.command.includes(DEV_MARKER));
+  for (const entry of targets) {
+    printProcess(FORCE ? "--force will kill" : "killing marked development instance", entry);
+    killPid(entry.pid);
+  }
+
+  if (hasProtectedCore) {
+    console.error(`[predev] --force will kill packaged core PID ${health.pid} (${health.core_version || "unknown version"})`);
+    killPid(Number(health.pid));
+  }
 }
 
-(async () => {
-  killInstalledElectron();
-  await killInstalledCore();
-})();
+if (require.main === module) {
+  main().catch((error) => {
+    console.error(`[predev] failed: ${error.stack || error}`);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { DEV_MARKER, parseDarwinProcesses, parseWindowsProcesses };

@@ -378,7 +378,7 @@ function listFlopsDesktopProcessesBestEffort() {
   }
 }
 
-function cleanupOldPathInstancesBestEffort() {
+function reportOtherPathInstancesBestEffort() {
   if (process.platform !== "darwin") return;
   const currentExecPath = String(process.execPath || "");
   if (!currentExecPath) return;
@@ -389,9 +389,9 @@ function cleanupOldPathInstancesBestEffort() {
     if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
     if (!command.includes("/FlopsDesktop.app/Contents/MacOS/FlopsDesktop")) continue;
     if (command.includes(currentExecPath)) continue;
-    try {
-      process.kill(pid, "SIGTERM");
-    } catch (_error) {}
+    console.warn(
+      `[startup] another FlopsDesktop may be running at a different path; leaving it untouched (PID ${pid}): ${command}`,
+    );
   }
 }
 
@@ -1231,7 +1231,7 @@ function setupSystemResumeBroadcast() {
 }
 
 app.whenReady().then(async () => {
-  cleanupOldPathInstancesBestEffort();
+  reportOtherPathInstancesBestEffort();
   // 内建浏览器反向通道：须在 spawn python_core 之前起好（await 确保 env 已写入），
   // 端口/token 才能随 env 继承给 Core。
   browserView.configure({ getMainWindow, app, appRoot: __dirname });
