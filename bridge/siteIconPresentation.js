@@ -4,6 +4,7 @@
   else root.siteIconPresentation = factory();
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   const cache = new Map();
+  const CACHE_TTL = 5 * 60 * 1000;
   const dark = () => document.documentElement.dataset.theme
     ? document.documentElement.dataset.theme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
   function observeTheme(callback) {
@@ -61,7 +62,8 @@
   }
   async function resolve(url, pageUrl, isDark, transport, purpose = 'bookmark') {
     const key = JSON.stringify([url, pageUrl, isDark, purpose]);
-    if (cache.has(key)) return cache.get(key);
+    const cached = cache.get(key);
+    if (cached && cached.expiresAt > Date.now()) return cached.task;
     const task = (async () => {
       let result; try { result = await transport?.({ url, pageUrl, dark: isDark, purpose }); } catch {}
       for (const item of result?.candidates || []) {
@@ -73,8 +75,8 @@
       if (transport) throw Error('image unavailable');
       return { ...await decode(url, isDark), url, colorScheme: isDark ? 'dark' : 'light' };
     })();
-    cache.set(key, task); if (cache.size > 128) cache.delete(cache.keys().next().value);
-    try { return await task; } catch (e) { if (cache.get(key) === task) cache.delete(key); throw e; }
+    cache.set(key, { task, expiresAt: Date.now() + CACHE_TTL }); if (cache.size > 128) cache.delete(cache.keys().next().value);
+    try { return await task; } catch (e) { if (cache.get(key)?.task === task) cache.delete(key); throw e; }
   }
   return { dark, observeTheme, measure, resolve, invalidate: () => cache.clear(), backing: '#f2f2f2' };
 });

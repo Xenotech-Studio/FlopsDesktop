@@ -66,7 +66,7 @@ const { consumedNewtabs, consumeNewtab } = require("./cobrowserNewtabConsumption
 const cobrowserProxy = require("./cobrowserProxy");
 const { createBookmarkManager, safeIconUrl } = require("./cobrowserBookmarks");
 const { rankedFavicons } = require("./tabFavicons");
-const { iconAsset, rememberVariants } = require('./siteIconAssets');
+const { iconAsset, rememberVariants, invalidatePageIcons } = require('./siteIconAssets');
 const videoCodec = require("./cobrowserCodec");
 const { logView } = require("./cobrowserViewLog");
 const { DEFER_PLAYBACK_JS, RELEASE_PLAYBACK_JS } = require("./cobrowserPlayback");
@@ -3985,6 +3985,13 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   windows.set(id, win);
 
   const wc = view.webContents;
+  const refreshIconBytes = (pageUrl, urls) => {
+    invalidatePageIcons(pageUrl, urls);
+    for (const target of [getMainWindow()?.webContents, chromeView.view?.webContents,
+      ...[...windows.values()].filter(w => w.special === 'newtab').map(w => w.view?.webContents)]) {
+      if (target && !target.isDestroyed()) target.send('browser:iconVariants');
+    }
+  };
   win.documentLoading = wc.isLoadingMainFrame(); // adopted window.open guests may already be navigating
   wc.on('page-favicon-updated', async (_event, urls) => {
     const seq = win._navSeq;
@@ -4001,6 +4008,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
       win._faviconPageUrl = pageUrl;
       rememberRestoreInfo(win.id, { url: publicPageUrl(pageUrl), title: win.title, faviconUrls: ranked, ownerConvId: win.ownerConversationId });
       broadcastWindowConvs(id);
+      refreshIconBytes(pageUrl, ranked);
     } catch { /* navigation/destruction or unavailable icons: silent fallback */ }
   });
   // Local home document only; neither websites nor subframes can read the collection.
@@ -4022,12 +4030,12 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     const themeUrls = [...new Set((Array.isArray(data.themeUrls) ? data.themeUrls : []).slice(0, 12).map(safeIconUrl).filter(Boolean))];
     const scheme = data.scheme === 'dark' ? 'dark' : 'light';
     if (scheme !== (nativeTheme.shouldUseDarkColors ? 'dark' : 'light')) return;
+    rememberVariants(data.pageUrl, urls, themeUrls, scheme);
     if (JSON.stringify([urls, themeUrls, scheme]) === JSON.stringify([win.iconCandidates || [], win.iconThemeCandidates || [], win.iconScheme])) return;
     const refreshVariants = themeUrls.length > 0 || win.iconThemeCandidates?.length > 0;
     win.iconCandidates = urls;
     win.iconThemeCandidates = themeUrls;
     win.iconScheme = scheme;
-    rememberVariants(data.pageUrl, urls, themeUrls, scheme);
     if (refreshVariants) for (const target of [getMainWindow()?.webContents, chromeView.view?.webContents,
       ...[...windows.values()].filter(w => w.special === 'newtab').map(w => w.view?.webContents)]) {
       if (target && !target.isDestroyed()) target.send('browser:iconVariants');
@@ -4174,6 +4182,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   wc.on("did-start-navigation", (details) => {
     const d = details && typeof details === "object" ? details : {};
     if (d.isMainFrame === false || d.isSameDocument) return;
+    refreshIconBytes(win._faviconPageUrl || win.url, [...(win.faviconUrls || []), ...(win.iconCandidates || [])]);
     // Retain a known icon on reload, not on another document (even same origin).
     try {
       if (!(!win._bootstrapDone && d.url === 'about:blank') && (new URL(d.url).href !== win._faviconPageUrl || !/^https?:/.test(d.url))) win.faviconUrls = [];

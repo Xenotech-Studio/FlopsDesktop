@@ -5,6 +5,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { safeIconUrl } = require('./cobrowserBookmarks');
 let sessionAssets = new WeakMap();
+const ASSET_TTL = 5 * 60 * 1000;
+const VARIANT_TTL = 24 * 60 * 60 * 1000;
 let variants;
 function registry() {
   if (!variants) {
@@ -19,9 +21,8 @@ function rememberVariants(page, urls, themeUrls, scheme = 'dark') {
   let changed = false;
   for (const key of [page, ...urls].map(safeIconUrl).filter(Boolean)) {
     const previous = Array.isArray(records[key]) ? { dark: records[key] } : records[key] || {};
-    if (JSON.stringify(previous[scheme] || []) === JSON.stringify(matching)) continue;
     changed = true;
-    records[key] = { ...previous, [scheme]: matching };
+    records[key] = { ...previous, [scheme]: matching, updatedAt: { ...previous.updatedAt, [scheme]: Date.now() } };
   }
   if (!changed) return;
   const keys = Object.keys(records);
@@ -35,7 +36,8 @@ function rememberVariants(page, urls, themeUrls, scheme = 'dark') {
 async function fetchAsset(url, networkSession) {
   let assets = sessionAssets.get(networkSession);
   if (!assets) { assets = new Map(); sessionAssets.set(networkSession, assets); }
-  if (assets.has(url)) return assets.get(url);
+  const cached = assets.get(url);
+  if (cached && cached.expiresAt > Date.now()) return cached.task;
   const task = (async () => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 4000);
@@ -43,7 +45,7 @@ async function fetchAsset(url, networkSession) {
       let target = url, response;
       for (let i = 0; i < 4; i++) {
         // net.fetch uses defaultSession, which does NOT have cobrowser's PAC/proxy.
-        response = await networkSession.fetch(target, { signal: controller.signal, redirect: 'manual', credentials: 'omit' });
+        response = await networkSession.fetch(target, { signal: controller.signal, redirect: 'manual', credentials: 'omit', cache: 'no-cache' });
         if (response.status >= 300 && response.status < 400) {
           const next = safeIconUrl(new URL(response.headers.get('location'), target).href);
           await response.body?.cancel();
@@ -65,21 +67,28 @@ async function fetchAsset(url, networkSession) {
       return `data:${type};base64,${Buffer.concat(chunks).toString('base64')}`;
     } catch { return null; } finally { clearTimeout(timer); }
   })();
-  assets.set(url, task);
+  assets.set(url, { task, expiresAt: Date.now() + ASSET_TTL });
   if (assets.size > 64) assets.delete(assets.keys().next().value);
   const result = await task;
-  if (!result && assets.get(url) === task) assets.delete(url);
+  if (!result && assets.get(url)?.task === task) assets.delete(url);
   return result;
 }
 async function iconAsset({ url, pageUrl, dark, purpose } = {}) {
   url = safeIconUrl(url); if (!url) return null;
   const entry = registry()[safeIconUrl(pageUrl)] || registry()[url];
   // Bookmark metadata must never rewrite authoritative tab event candidates.
-  const alternatives = purpose === 'tab' ? [] : Array.isArray(entry)
-    ? (dark ? entry : []) : entry?.[dark ? 'dark' : 'light'] || [];
+  const scheme = dark ? 'dark' : 'light';
+  // Legacy records have no observation date: ignore until the next DOM scan.
+  const fresh = entry?.updatedAt?.[scheme] > Date.now() - VARIANT_TTL;
+  const alternatives = purpose === 'tab' || !fresh ? [] : entry?.[scheme] || [];
   // Returning candidates lets the shared decoder reject malformed images too.
   const urls = [...new Set([...alternatives, url])];
   const networkSession = getBrowserSession();
   return { candidates: await Promise.all(urls.map(async src => ({ url: src, data: await fetchAsset(src, networkSession) }))) };
 }
-module.exports = { iconAsset, rememberVariants, clearAssetCache: () => { sessionAssets = new WeakMap(); } };
+function invalidatePageIcons(pageUrl, urls = []) {
+  const entry = registry()[safeIconUrl(pageUrl)];
+  const assets = sessionAssets.get(getBrowserSession());
+  for (const url of [...urls, ...(Array.isArray(entry) ? entry : [...(entry?.dark || []), ...(entry?.light || [])])]) assets?.delete(url);
+}
+module.exports = { iconAsset, rememberVariants, invalidatePageIcons, clearAssetCache: () => { sessionAssets = new WeakMap(); } };

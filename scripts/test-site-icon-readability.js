@@ -74,7 +74,7 @@ app.whenReady().then(async()=>{
   await until(()=>js("document.querySelector('[data-kind=variant] .cbchrome-site-icon')?.dataset.iconBacking==='true'"));
   assert.equal(await js("/Not Found|not an image|internal error/.test(document.body.innerText)"),false);
   await page.executeJavaScript("document.querySelector('link[media]').href='/icon-dark.svg'");
-  await until(()=>js("document.querySelector('[data-kind=variant] .cbchrome-site-icon')?.dataset.iconBacking==='false'"));
+  await until(()=>js("document.querySelector('[data-kind=variant] .cbchrome-site-icon img')?.dataset.iconUrl.endsWith('icon-dark.svg')"));
   const homeWindow=new BrowserWindow({show:false,width:700,height:600,webPreferences:{preload:path.join(root,'bridge/cobrowserWebApiPreload.js'),sandbox:true,contextIsolation:true}});
   const home=()=>homeWindow.webContents;
   home().ipc.handle('browser:homeBookmarks',(_e,action,payload)=>action==='icon'?require('../main/siteIconAssets').iconAsset(payload):{bookmarks:records});

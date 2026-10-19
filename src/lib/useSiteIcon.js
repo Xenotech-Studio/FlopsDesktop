@@ -8,7 +8,7 @@ export default function useSiteIcon(urls, pageUrl, purpose = 'bookmark', refresh
   const key = JSON.stringify([urls, pageUrl, theme, revision, purpose, refreshKey]);
   useEffect(() => presentation.observeTheme(() => { presentation.invalidate(); setTheme(presentation.dark()); setRevision(n => n + 1); }), []);
   useEffect(() => window.flopsCore?.browser?.onIconVariants?.(() => {
-    if (purpose !== 'tab') { presentation.invalidate(); setRevision(n => n + 1); }
+    presentation.invalidate(); setRevision(n => n + 1);
   }), [purpose]);
   useEffect(() => {
     let cancelled = false;
