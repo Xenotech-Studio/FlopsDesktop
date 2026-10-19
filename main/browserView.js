@@ -2264,7 +2264,7 @@ function ensureShellReloadShortcut() {
 
 function presentingConvForWindow(wid) {
   for (const [, conv] of convs) {
-    if (conv.visible && conv.activeWindowId === wid && hasArea(conv.bounds)) return conv;
+    if (conv.visible && conv.activeWindowId === wid && !conv._closingIds?.has(wid) && hasArea(conv.bounds)) return conv;
   }
   return null;
 }
@@ -3310,6 +3310,15 @@ function applyBounds() {
       moveToCastHost(win);
       continue;
     }
+    // A close awaiting metadata is reversible, but must not leave pixels in the
+    // local viewport. Do not let attachment recovery remount that retained view.
+    if (!onscreen && [...convs.values()].some(c => c._closingIds?.has(wid))) {
+      win.view.setVisible(false);
+      applyDevToolsBounds(win, null);
+      detachPage(getMainWindow(), win, 'close-pending');
+      win._shown = false;
+      continue;
+    }
     // Reconcile actual membership even when a failed return lost its cached flag.
     if (onscreen && !viewAttached(getMainWindow(), win.view)) {
       if (!win._mountRetryTimer) logView("VISIBLE_BUT_UNATTACHED", {
@@ -3460,6 +3469,7 @@ function windowSummary(win, conv) {
 function convWindowsPayload(conv) {
   const tabs = [];
   for (const wid of conv.windowIds) {
+    if (conv._closingIds?.has(wid)) continue;
     const win = getWindow(wid);
     if (win && !consumedNewtabs(selfExecutorId).has(globalWindowId(win.id))) tabs.push(windowSummary(win, conv));
   }
@@ -4526,7 +4536,7 @@ function attachWindowToConv(cid, wid, { active = false, origin = "user" } = {}) 
   if (!win) return false;
   if (!conv.windowIds.includes(wid)) conv.windowIds.push(wid);
   if (win.ownerConversationId !== gkey) win.sharedWith.add(gkey);
-  if (active || !conv.activeWindowId) {
+  if (!conv._closingIds?.has(wid) && (active || !conv.activeWindowId)) {
     if (origin === "agent") {
       conv.agentWindowId = wid;
       if (!conv.activeWindowId) conv.activeWindowId = wid;
@@ -4562,7 +4572,7 @@ function attachWindowToConv(cid, wid, { active = false, origin = "user" } = {}) 
  *
  *  **调用点必须在从 windowIds 摘掉 wid 之前**：位置信息就在那个列表里，摘完就无从谈起"左邻"。 */
 function fallbackActiveWindowId(conv, wid) {
-  const list = Array.isArray(conv.windowIds) ? conv.windowIds : [];
+  const list = Array.isArray(conv.windowIds) ? conv.windowIds.filter(id => id === wid || !conv._closingIds?.has(id)) : [];
   const rest = list.filter((x) => x !== wid);
   if (!rest.length) return null;
   const i = list.indexOf(wid);
@@ -4699,6 +4709,7 @@ async function ensureActiveWindow(cid, { createIfMissing = true, includeDefaultP
   const gkey = groupKeyOf(cid);
   const conv = getConv(gkey);
   pruneDeadWindows();
+  if (conv.windowIds.length && conv.windowIds.every(id => conv._closingIds?.has(id))) return null;
   if (!conv.windowIds.length) {
     const recs = (await fetchConvRecords(gkey)).filter((r) => includeDefaultPages || r.special !== "newtab");
     // await 期间可能有并发命令已经恢复过了——重查一次，避免重复恢复。
@@ -4724,8 +4735,8 @@ async function ensureActiveWindow(cid, { createIfMissing = true, includeDefaultP
     broadcastConvState(gkey);
     return win;
   }
-  if (!conv.activeWindowId || !conv.windowIds.includes(conv.activeWindowId)) {
-    conv.activeWindowId = conv.windowIds[0];
+  if (!conv.activeWindowId || conv._closingIds?.has(conv.activeWindowId) || !conv.windowIds.includes(conv.activeWindowId)) {
+    conv.activeWindowId = conv.windowIds.find(id => !conv._closingIds?.has(id)) || null;
   }
   // conv.windowIds 里可能留着「object 还在、session 已死」的条目（进程重启后由服务端记录恢复
   // 挂回来的）。此时按同一个 object id 重新绑定一个 session，而不是另起炉灶——否则 agent 的
@@ -7133,6 +7144,52 @@ async function runCommand(command, a, gkey, ctx) {
   // GC 反而去看 hadUI —— 真正该决定寿命的信号被记下来然后扔掉了。
   if (isAgent) conv.lastAgentAt = nowMs();
   switch (command) {
+    // Local presentation transaction: metadata still decides deletion/unsharing.
+    // Retain the old page off-screen until ACK so a failed close is reversible.
+    case "view.closeTransition": {
+      conv._closingIds ||= new Set();
+      conv._closeTransitions ||= new Map();
+      const token = String(a.token || '');
+      if (!token) return { ok: false };
+      if (a.phase === 'prepare') {
+        if (conv._closeTransitions.has(token)) return { ok: true };
+        const ids = (a.ids || []).map(normalizeObjectId).filter(id => conv.windowIds.includes(id));
+        const before = conv.activeWindowId;
+        for (const id of ids) conv._closingIds.add(id);
+        if (ids.includes(before)) {
+          let next = normalizeObjectId(a.fallback?.id);
+          if (conv._closingIds.has(next)) next = null;
+          if (!next) next = fallbackActiveWindowId(conv, before);
+          if (next) {
+            const win = getWindow(next) || ensureSession(next, {
+              ownerConvId: a.fallback?.ownerConversationId || gkey, url: a.fallback?.url || HOME_URL,
+            });
+            if (!conv.windowIds.includes(win.id)) conv.windowIds.push(win.id);
+            conv.activeWindowId = win.id;
+            returnFromCastHost(win); // establish fallback membership before detaching the old page
+          } else conv.activeWindowId = null;
+          if (ids.includes(conv.agentWindowId)) conv.agentWindowId = conv.activeWindowId;
+        }
+        conv._closeTransitions.set(token, { before, after: conv.activeWindowId, ids });
+      } else if (a.phase === 'settle') {
+        const transition = conv._closeTransitions.get(token);
+        if (!transition) return { ok: true };
+        const success = new Set((a.closedIds || []).map(normalizeObjectId));
+        for (const id of transition.ids) {
+          conv._closingIds.delete(id);
+          if (success.has(id)) conv.windowIds = conv.windowIds.filter(wid => wid !== id);
+        }
+        // Do not steal selection from a newer close/new/switch gesture.
+        if (!success.has(transition.before) && getWindow(transition.before) &&
+            !conv._closingIds.has(transition.before) && conv.activeWindowId === transition.after) {
+          conv.activeWindowId = transition.before;
+        }
+        conv._closeTransitions.delete(token);
+      } else return { ok: false };
+      applyBounds();
+      broadcastConvState(gkey);
+      return { ok: true, ...convWindowsPayload(conv) };
+    }
     // 渲染层：锚点跟随 / 显隐（每对话列各自的 bounds/visible，互不影响别列）
     case "view.setBounds": {
       conv.bounds = { x: a.x || 0, y: a.y || 0, width: a.width || 0, height: a.height || 0 };
@@ -7292,7 +7349,7 @@ async function runCommand(command, a, gkey, ctx) {
       } catch (_e) {}
       // 刚打开跟随：立刻把视图对齐到 agent 当前工作的那个标签，别等它下一条命令 ——
       // 用户点"跟随"表达的就是"我现在要看 agent 在看什么"。
-      if (conv.followAgent && conv.agentWindowId && conv.windowIds.includes(conv.agentWindowId)) {
+      if (conv.followAgent && conv.agentWindowId && !conv._closingIds?.has(conv.agentWindowId) && conv.windowIds.includes(conv.agentWindowId)) {
         conv.activeWindowId = conv.agentWindowId;
         applyBounds();
       }
@@ -7347,7 +7404,7 @@ async function runCommand(command, a, gkey, ctx) {
     case "tab.activate": {
       // 同样容忍完整 id：agent 可能拿的是 local_browser_windows 给的那一个（见 normalizeObjectId）。
       const tid = normalizeObjectId(a.id);
-      if (conv.windowIds.includes(tid)) {
+      if (conv.windowIds.includes(tid) && !conv._closingIds?.has(tid)) {
         if (isAgent) {
           // **agent 切标签只切它自己的工作指针**，不拽用户视图（跟随开着时由 execCommand 末尾切）。
           // 仍然回 ok:true —— 对 agent 而言这次切换是**成功**的：它接下来不带 window_id 的命令
@@ -8175,6 +8232,7 @@ async function execCommand(command, args, ctx) {
   const cx = { origin, conversationId: gkey };
 
   const isControlOrMeta =
+    command === "view.closeTransition" ||
     command === "view.setBounds" ||
     command === "view.setVisible" ||
     command === "view.setZoom" ||
@@ -8344,7 +8402,7 @@ async function execCommand(command, args, ctx) {
         (a.window_id && targetWin ? targetWin.id : null) ||
         conv.agentWindowId ||
         (targetWin ? targetWin.id : null);
-      if (touched && conv.activeWindowId !== touched && conv.windowIds.includes(touched)) {
+      if (touched && !conv._closingIds?.has(touched) && conv.activeWindowId !== touched && conv.windowIds.includes(touched)) {
         conv.activeWindowId = touched;
         applyBounds();
         broadcastConvState(gkey);

@@ -1526,18 +1526,22 @@ export default function CobrowserPane({
       // 那边要按原 objectId + 原 url 就地恢复一个 session（与点影子标签同一套）。这两个字段
       // 只有这一层有——执行端手里没有服务端记录，自己恢复只能退化成 HOME_URL，等于把用户的
       // 页面换成一张空白页。
-      void relayTo(reapDeviceId, "window.reap", {
+      const reapArgs = {
         windowId: t.localId,
         activateAfter: activateAfter ? activateAfter.localId : "",
         activateAfterUrl: activateAfter ? activateAfter.url || "" : "",
         activateAfterOwner: activateAfter ? activateAfter.ownerConversationId || "" : "",
-      }).then((r) => {
+      };
+      const reap = reapDeviceId === localDeviceId && browser
+        ? browser.command('window.reap', reapArgs, conversationId)
+        : relayTo(reapDeviceId, 'window.reap', reapArgs);
+      void reap.then((r) => {
         if (!r || r.ok === false) {
           try {
             console.warn("[cobrowser] 实体回收未成功（已由 meta 关闭，等对账兜底）:", gid, r);
           } catch (_e) {}
         }
-      });
+      }).catch(error => console.warn('[cobrowser] local entity reap failed', error));
       return true;
     },
     [session?.server_base_url, session?.access_token, conversationId, relayTo, localDeviceId, browser],
@@ -1604,13 +1608,31 @@ export default function CobrowserPane({
       // 直到执行端把 reap 做完、广播回来才归位。那段空缺 = 一次「UI → 服务器 → 执行端」中继
       // 往返（服务器在公网上，几百毫秒到一秒都可能），足够看得清清楚楚。
       //
-      // 标签条的选中态是**纯 UI 事实**，本地就能立刻算对（回落目标是我们自己挑的），没有理由
-      // 让它排在网络往返后面。页面区不同：那是执行端的原生 WebContentsView，只能由它来切，
-      // 所以"旧页面残留到广播到达"消不掉——但那已经不是空缺，而是一个正常的加载过渡。
-      // 关闭失败时不用回滚：末尾的 refreshState / 执行端广播会把真值写回来。
+      // Native presentation follows the same optimistic transition as the strip.
+      // Retain (but detach) the old page until metadata confirms deletion, so a
+      // rejected close can restore it without a reload or lost form state.
       if (activeItem && fallback) setActiveId(fallback.localId);
       initialPageHandledRef.current = true;
+      const localItems = browser && targetDeviceId === localDeviceId ? items.filter(t => t.isCurrentDevice) : [];
+      const token = crypto.randomUUID();
+      let prepared = false;
+      if (localItems.length) {
+        try {
+          const raw = await browser.command('view.closeTransition', {
+            phase: 'prepare', token, ids: localItems.map(t => t.localId),
+            fallback: fallback ? { id: fallback.localId, url: fallback.url, ownerConversationId: fallback.ownerConversationId } : null,
+          }, conversationId);
+          prepared = cmdPayload(raw)?.ok === true;
+        } catch (error) { console.warn('[cobrowser] close presentation unavailable', error); }
+      }
       const closed = await Promise.all(items.map((t) => closeOne(t, t === activeItem ? fallback : null)));
+      if (prepared) {
+        try {
+          await browser.command('view.closeTransition', { phase: 'settle', token,
+            closedIds: items.filter((t, i) => closed[i] && localItems.includes(t)).map(t => t.localId),
+          }, conversationId);
+        } catch (error) { console.warn('[cobrowser] close settlement unavailable', error); }
+      }
       // 这里曾等 600ms 再重拉：那时记录是**执行端**关完窗口后回头删的，要留一个往返的余量。
       // 现在删记录就是 closeOne 那次 POST 的直接结果（响应回来时服务端已经删干净了），
       // 等待没有任何意义 —— 立刻重拉，标签条收敛快一拍。
@@ -1646,7 +1668,7 @@ export default function CobrowserPane({
         onClosePane?.();
       }
     },
-    [closeOne, fetchServerWindows, canHostBrowser, targetDeviceId, activeId, onClosePane, consumedNewtabIds],
+    [closeOne, fetchServerWindows, canHostBrowser, targetDeviceId, activeId, onClosePane, consumedNewtabIds, browser, localDeviceId, conversationId],
   );
 
   const onTabClose = useCallback((t) => closeTabs([t]), [closeTabs]);

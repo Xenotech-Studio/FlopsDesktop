@@ -9,10 +9,13 @@ app.setPath('userData', profile); app.setPath('sessionData', profile);
 Object.defineProperty(app, 'isPackaged', { value: true });
 const root = path.resolve(__dirname, '..');
 const Module = require('node:module');
+const { execFileSync } = require('node:child_process');
+const closeBaseline = process.env.PROBE_CLOSE === 'baseline';
+const baselineSource = file => execFileSync('git', ['show', `bc471ae:${file}`], { cwd: root, encoding: 'utf8' });
 const moduleFile = path.join(root, 'main/browserView.js');
 const probeModule = new Module(moduleFile, module);
 probeModule.filename = moduleFile; probeModule.paths = Module._nodeModulePaths(path.dirname(moduleFile));
-probeModule._compile(fs.readFileSync(moduleFile, 'utf8') + '\nmodule.exports.probeWindows = windows;', moduleFile);
+probeModule._compile((closeBaseline ? baselineSource('main/browserView.js') : fs.readFileSync(moduleFile, 'utf8')) + '\nmodule.exports.probeWindows = windows;', moduleFile);
 const browser = probeModule.exports;
 const cid = 'bookmark-ui-probe', ctx = { origin: 'user', conversationId: cid };
 const cmd = (command, args = {}) => browser.execCommand(command, args, ctx);
@@ -26,6 +29,7 @@ app.on('window-all-closed', () => {});
 setTimeout(() => app.exit(2), 120000).unref();
 let shell, server, base, serial = 0;
 let rejectNextOpen = false, legacyNextOpen = false;
+let rejectNextClose = false;
 const records = new Map(), events = [];
 app.whenReady().then(async () => {
   server = http.createServer(async (req, res) => {
@@ -50,6 +54,8 @@ app.whenReady().then(async () => {
       for (const id of body.removed || []) records.delete(id);
       events.push({ event: 'sync-ack', at: Date.now() });
     } else if (req.url === '/api/cobrowser/windows/close') {
+      if (process.env.PROBE_CLOSE) await wait(600);
+      if (rejectNextClose) { rejectNextClose = false; res.writeHead(500); res.end('{}'); return; }
       records.delete(body.window_id); data.action = 'removed';
     } else if (req.url.startsWith('/api/cobrowser/windows?')) {
       data.windows = [...records.values()]; events.push({ event: 'meta-read', at: Date.now(), count: records.size });
@@ -64,6 +70,11 @@ app.whenReady().then(async () => {
   });
   await new Promise(r => server.listen(0, '127.0.0.1', r)); base = `http://127.0.0.1:${server.address().port}`;
   const config = require('../config/webpack.config');
+  if (closeBaseline) {
+    const loader = path.join(profile, 'baseline-loader.cjs');
+    fs.writeFileSync(loader, `module.exports=function(){return require('node:child_process').execFileSync('git',['show','bc471ae:src/components/CobrowserPane.jsx'],{cwd:${JSON.stringify(root)},encoding:'utf8'})}`);
+    config.module = { ...config.module, rules: [...config.module.rules, { enforce:'pre', test:/CobrowserPane\.jsx$/, use:loader }] };
+  }
   await new Promise((resolve, reject) => require('webpack')({ ...config, mode: 'development',
     entry: path.join(__dirname, 'fixtures/bookmark-pane.jsx'), plugins: [], output: { path: profile, filename: 'pane.js' },
   }, (err, stats) => err || stats.hasErrors() ? reject(err || Error(stats.toString())) : resolve()));
@@ -84,6 +95,71 @@ app.whenReady().then(async () => {
   await shell.loadFile(path.join(profile, 'pane.html')); shell.showInactive();
   const js = code => shell.webContents.executeJavaScript(code);
   await until(() => js("document.querySelector('[data-cobrowser-tab].is-active') !== null"));
+  if (process.env.PROBE_CLOSE) {
+    await wait(500);
+    for (let i = 0; i < 6; i++) await cmd('navigate', { new_tab: true, url: base + '/close-' + i });
+    await wait(3000);
+    const runs = [];
+    for (let i = 0; i < 5; i++) {
+      await cmd('tab.activate', { id: (await cmd('get_state')).tabs.at(-1).id }); await wait(100);
+      const state = await cmd('get_state');
+      const old = browser.probeWindows.get(state.activeId);
+      const order = await js("[...document.querySelectorAll('[data-cobrowser-tab]')].map(e=>e.dataset.cobrowserTab)");
+      const index = order.indexOf(state.tabs.find(t=>t.id===old.id).globalId);
+      const nextId = state.tabs.find(t=>t.globalId === order[index > 0 ? index-1 : index+1]).id;
+      const next = browser.probeWindows.get(nextId);
+      const timing = {};
+      old.view.webContents.once('destroyed', () => { timing.destroyed = Date.now(); });
+      const timer = setInterval(() => {
+        if (!shell.contentView.children.includes(old.view)) timing.detached ||= Date.now();
+        if (shell.contentView.children.includes(next.view) && next.view.getVisible()) timing.attached ||= Date.now();
+      }, 1);
+      const clicked = await js(`(()=>{window.closeTiming={};const sel='[data-cobrowser-tab="${state.tabs.find(t=>t.id===old.id).globalId}"]';
+        window.closeObserver=new MutationObserver(()=>{const el=document.querySelector(sel);if(!el||el.classList.contains('browser-tab--closing'))closeTiming.removed ||= Date.now()});closeObserver.observe(document.body,{subtree:true,childList:true,attributes:true});const at=Date.now();document.querySelector(sel+' .browser-tab-close').click();return at})()`);
+      await until(() => !!timing.destroyed);
+      await wait(250); clearInterval(timer);
+      const ui = await js('closeObserver.disconnect();closeTiming');
+      runs.push(Object.fromEntries(Object.entries({ removed: ui.removed, ...timing }).map(([k,v])=>[k,v-clicked])));
+    }
+    console.log(JSON.stringify({ close: true, runs, profile }));
+    fs.writeFileSync(path.join(profile, 'close-timings.json'), JSON.stringify(runs, null, 2));
+    if (process.env.PROBE_CLOSE !== 'baseline') for (const r of runs) { assert.ok(r.attached<=50); assert.ok(r.detached<=50); }
+    if (process.env.PROBE_CLOSE !== 'baseline') {
+      // Metadata rejection restores the same WebContents, including unsaved state.
+      const original = browser.probeWindows.get((await cmd('get_state')).activeId);
+      await original.view.webContents.executeJavaScript('window.unsavedProbe="keep-me"');
+      rejectNextClose = true;
+      await js("document.querySelector('[data-cobrowser-tab].is-active .browser-tab-close').click()");
+      await wait(1000);
+      assert.equal(original.view.webContents.isDestroyed(), false);
+      assert.ok(shell.contentView.children.includes(original.view) && original.view.getVisible());
+      assert.equal(await original.view.webContents.executeJavaScript('window.unsavedProbe'), 'keep-me');
+      // Five closes in one turn, while earlier close requests remain in flight.
+      for (let i=0;i<5;i++) await cmd('navigate', {new_tab:true,url:base+'/burst-close-'+i});
+      await wait(3000);
+      const before = (await cmd('get_state')).tabs.length;
+      const valid = [];
+      const sampler = setInterval(()=>valid.push([...browser.probeWindows.values()].some(w=>shell.contentView.children.includes(w.view)&&w.view.getVisible())),2);
+      await js("[...document.querySelectorAll('[data-cobrowser-tab]:not(.browser-tab--closing) .browser-tab-close')].slice(-5).reverse().forEach(e=>e.click())");
+      await wait(1100); clearInterval(sampler);
+      assert.equal((await cmd('get_state')).tabs.length, before-5);
+      assert.ok(valid.length && valid.every(Boolean), 'rapid closes always retain visible content');
+      // Close all but the last via UI, then check the last page detaches immediately.
+      while ((await cmd('get_state')).tabs.length > 1) {
+        await js("document.querySelector('[data-cobrowser-tab].is-active .browser-tab-close').click()"); await wait(850);
+      }
+      const last = browser.probeWindows.get((await cmd('get_state')).activeId);
+      const started = Date.now();
+      await js("document.querySelector('[data-cobrowser-tab].is-active .browser-tab-close').click()");
+      for(let i=0;i<50 && shell.contentView.children.includes(last.view);i++) await wait(1);
+      assert.ok(Date.now()-started<=50 && !shell.contentView.children.includes(last.view), 'last tab leaves background immediately');
+      await wait(900);
+      assert.equal((await cmd('get_state')).activeId, null);
+      assert.equal((await cmd('get_state')).tabs.length, 0);
+      console.log(JSON.stringify({ closeRegression: true, rapidCloseSamples: valid.length, rollbackPreservedState:true, lastTab:true }));
+    }
+    browser.destroyAll(); shell.destroy(); server.close(); await wait(300); app.exit(0); return;
+  }
   if (process.env.PROBE_PLUS) {
     await wait(500); // device capabilities/identity hydration is not part of a '+' click
     const runs = [];
