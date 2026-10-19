@@ -9,9 +9,9 @@ import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
 import { cocoderListDevices, cocoderStatFile, isPathWithinRoot, pathDirname } from "../cocoder-ui-core/lib/cocoderFs.js";
 import { truncateMentionTitle } from "../utils/chatRefs.js";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
-import { useBrowserOcclusionClaim, useIsBrowserOccluded } from "../lib/browserOcclusionRegistry.js";
+import { useBrowserOcclusionClaim, useIsBrowserOccluded, isBrowserOccluded } from "../lib/browserOcclusionRegistry.js";
 import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
-import { useNativeViewportPresence } from "../lib/nativeViewportVisibility.js";
+import { useNativeViewportPresence, probeAnchor } from "../lib/nativeViewportVisibility.js";
 import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget, isDefaultPageTab } from "../lib/cobrowserRouting.js";
 import { localNewtabSnapshot } from "../lib/cobrowserLocalNewtabs.js";
 import { flatTabBadgeNumber } from "../utils/workspaceFlatTabs.js";
@@ -409,11 +409,15 @@ export default function CobrowserPane({
    *  「＋」曾经绕过这个出口直接调 relayTo，代价立刻显形：它既没有日志（排查时只能看到 get_state，
    *  看不到 tab.new 到底发没发出去），失败也无人接住（relayTo 一律吞成 null）。用户点了没反应，
    *  而我们连"发出去了吗、服务端怎么答的"都答不上来。这正是上一轮统一通路要消灭的分叉。 */
+  const restorePresentationRef = useRef(null);
   const sendCmdTo = useCallback(
     async (deviceId, command, cmdArgs = {}) => {
       const target = String(deviceId || "").trim();
       const where = target ? target + (target === localDeviceId ? "(本机)" : "(远端)") : "(空!)";
+      const restoresPresentation = target === localDeviceId && ["tab.activate", "tab.new"].includes(command);
+      if (restoresPresentation) await restorePresentationRef.current?.("tab-before");
       const res = await relayTo(target, command, cmdArgs);
+      if (restoresPresentation) await restorePresentationRef.current?.("tab-after");
       // 失败必须留痕。null＝请求本身没成（缺 base/deviceId、非 2xx、网络异常），
       // {ok:false}＝服务端或执行端明确拒绝（不在线、白名单、浏览器桥不可用……）。
       if (!res || res.ok === false) {
@@ -503,7 +507,7 @@ export default function CobrowserPane({
   /** 视口此刻**真的**在屏幕上吗 / 上面压着东西吗 —— 观察 DOM 得出，不枚举页面和浮层。
    *  见 lib/nativeViewportVisibility.js：判据是锚点的 checkVisibility + elementsFromPoint 采样。
    *  跨机时不必探测（那边是 DOM 画布，浮层本来就盖得住）。 */
-  const presence = useNativeViewportPresence(anchorRef, { active: !!paneActive && !isCross });
+  const presence = useNativeViewportPresence(anchorRef, { active: !!paneActive && !isCross, refreshKey: activeId });
   /** 显式认领**降级为逃生舱**：几何探测看不见 pointer-events:none 的装饰浮层，也赶不上
    *  「浮层已决定要开、但还没落进 DOM」的那一帧。主路是上面的 presence。 */
   const occludedByClaim = useIsBrowserOccluded();
@@ -1817,6 +1821,26 @@ export default function CobrowserPane({
     );
   }, [browser, conversationId]);
 
+  // A tab action must renew the existing pane owner from live geometry, even if
+  // React's visibility effect dependencies have not changed. Never reveal remote,
+  // hidden panes or cover a real dialog/overlay to repair a stale owner.
+  useLayoutEffect(() => {
+    const restore = async (reason) => {
+      if (!browser || isCross || !paneActive) return;
+      const current = probeAnchor(anchorRef.current);
+      const blocked = current.occluded || isBrowserOccluded() || !!pendingDialog || !!showDocCard || externalRefBusy;
+      if (!current.onScreen || blocked) return;
+      try {
+        sendBounds();
+        await browser.setVisible(true, conversationId, "pane", reason);
+      } catch (error) {
+        console.error("[cobrowser] pane visibility renewal failed", error);
+      }
+    };
+    restorePresentationRef.current = restore;
+    return () => { if (restorePresentationRef.current === restore) restorePresentationRef.current = null; };
+  }, [browser, isCross, paneActive, pendingDialog, showDocCard, externalRefBusy, sendBounds, conversationId]);
+
   const refreshState = useCallback(async () => {
     // 与所有命令一样走统一通路：读的永远是「当前查看的那台设备」的状态，本机远端同一套代码。
     try {
@@ -1969,7 +1993,7 @@ export default function CobrowserPane({
     // 就那么浮在设置页上面。改判「锚点此刻真的画在屏幕上吗」，设置页/项目工作区/docs/
     // 面板收起 全部一次覆盖，将来新增的顶层界面也不用回来补判断。
     const wantVisible = !!paneActive && !isCross && presence.onScreen && !yieldViewport;
-    browser.setVisible(wantVisible, conversationId, "pane");
+    browser.setVisible(wantVisible, conversationId, "pane", yieldViewport ? `yield:${stillReason}` : "presence");
     if (wantVisible) {
       requestAnimationFrame(() => {
         sendBounds();
@@ -1978,10 +2002,10 @@ export default function CobrowserPane({
     }
     return () => {
       try {
-        browser.setVisible(false, conversationId, "pane");
+        browser.setVisible(false, conversationId, "pane", "effect-cleanup");
       } catch (_e) {}
     };
-  }, [browser, conversationId, paneActive, isCross, presence.onScreen, stillReason, viewportStill, sendBounds, refreshState]);
+  }, [browser, conversationId, paneActive, isCross, presence.onScreen, stillReason, viewportStill, sendBounds, refreshState, activeId]);
 
   // 锚点尺寸/位置变化（含分隔条拖拽引起的 shell 宽度变化）→ 重新 setBounds。
   useEffect(() => {
@@ -3056,6 +3080,11 @@ export default function CobrowserPane({
           // 视口定格图，顶住背景让原生视图挪开。弹窗场景下页面**真的**静止（JS 线程冻着），
           // 静态图与实时画面没有视觉区别；浮层场景下页面仍在跑，这一两秒是静止的（已知取舍）。
           <img className="cobrowser-viewport-still" src={viewportStill} alt="" draggable={false} />
+        ) : null}
+        {stillReason && viewportStill === null ? (
+          <div role="status" style={{ position: "absolute", inset: 0, display: "grid", placeItems: "center", pointerEvents: "none", color: "var(--text-secondary)" }}>
+            关闭浮层后恢复网页显示
+          </div>
         ) : null}
         {pendingDialog ? (
           <div className="cobrowser-jsdialog" role="alertdialog" aria-modal="true">

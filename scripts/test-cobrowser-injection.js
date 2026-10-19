@@ -30,7 +30,8 @@ const http = require("http");
 const { app, BrowserWindow, webContents } = require("electron");
 
 const ROOT = path.resolve(__dirname, "..");
-const userData = fs.mkdtempSync(path.join(os.tmpdir(), "flops-cobrowser-inject-"));
+const userData = app.commandLine.getSwitchValue("user-data-dir");
+if (!userData.startsWith("/tmp/flops-probe-")) throw Error("isolated --user-data-dir required");
 app.setPath("userData", userData);
 app.setPath("sessionData", userData);
 
@@ -286,8 +287,8 @@ app
       }
       await waitMs(200);
       mainWin.contentView.addChildView = mount;
-      check(`mount failure (${guestPath ? "guest" : "no guest"}): caught without orphan tab`, injected && (await cmd("get_state")).tabs.length === before);
-      if (guestPath) check("failed guest is closed after Electron lifecycle setup", await modifierParent.executeJavaScript("!window.__failedPopup || window.__failedPopup.closed"));
+      check(`mount failure (${guestPath ? "guest" : "no guest"}): tab recovered`, injected && (await cmd("get_state")).tabs.length === before + 1);
+      if (guestPath) check("recovered guest preserves WindowProxy", await modifierParent.executeJavaScript("!!window.__failedPopup && !window.__failedPopup.closed"));
     }
 
     // Reproduce the payment pattern before other navigation tests.

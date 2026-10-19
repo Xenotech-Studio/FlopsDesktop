@@ -43,11 +43,11 @@ app.whenReady().then(async () => {
     entry: path.join(__dirname, 'fixtures/bookmark-pane.jsx'), plugins: [],
     output: { path: out, filename: 'pane.js' },
   }, (err, stats) => err || stats.hasErrors() ? reject(err || Error(stats.toString({ all: false, errors: true }))) : resolve()));
-  fs.writeFileSync(path.join(out, 'pane.html'), '<meta charset="utf-8"><div id="root"></div><script src="pane.js"></script>');
+  fs.writeFileSync(path.join(out, 'pane.html'), `<meta charset="utf-8"><div id="root"></div><script>window.__recoveryProbe=${process.env.BOOKMARK_RECOVERY_ONLY === '1'}</script><script src="pane.js"></script>`);
   shell = new BrowserWindow({ show: false, width: 1100, height: 650,
     webPreferences: { preload: path.join(ROOT, 'bridge/preload.js'), sandbox: true, contextIsolation: true, backgroundThrottling: false } });
   shell.showInactive();
-  browser.configure({ getMainWindow: () => shell, app, appRoot: ROOT });
+  browser.configure({ getMainWindow: () => shell, app, appRoot: process.env.COBROWSER_PROBE_APP_ROOT || ROOT });
   browser.registerIpcHandlers(ipcMain);
   ipcMain.removeHandler('browser:command');
   ipcMain.handle('browser:command', async (_e, p) => {
@@ -58,7 +58,8 @@ app.whenReady().then(async () => {
       if (failure === p.command) return { ok: true, result: { ok: false, error: 'Not Found: internal /private/debug-path' } };
     }
     let result;
-    if (p.command === 'bookmarks.list') result = { ok: true, bookmarks: records, stale: offline, warning: offline ? 'Not Found' : '' };
+    if (process.env.BOOKMARK_RECOVERY_ONLY === '1' && p.command === 'view.viewportStill') result = { ok: true, still: null };
+    else if (p.command === 'bookmarks.list') result = { ok: true, bookmarks: records, stale: offline, warning: offline ? 'Not Found' : '' };
     else if (p.command === 'bookmarks.upsert') {
       const item = { ...p.args, id: p.args.id || String(nextId++) };
       records = [...records.filter(x => x.id !== item.id), item]; result = { ok: true, bookmark: item, bookmarks: records };
@@ -92,6 +93,35 @@ app.whenReady().then(async () => {
     if (ready) break;
     if (attempt === 99) throw Error('bookmark fixture navigation did not become ready');
     await wait(100);
+  }
+  if (process.env.BOOKMARK_RECOVERY_ONLY === '1') {
+    const pageView = () => shell.contentView.children.find(v => v.webContents?.getURL() === page.url);
+    assert.ok(pageView()?.getVisible(), 'initial real pane visible');
+    await cmd('view.setVisible', { owner: 'pane', visible: false });
+    assert.equal(pageView().getVisible(), false);
+    await click(shell.webContents, '[data-cobrowser-tab]'); await wait(350);
+    assert.equal(pageView().getVisible(), true, 'same tab click renews lost pane owner');
+    // Keep a real claim and DOM overlay alive: renewal must NOT paint over it.
+    await shell.webContents.executeJavaScript(`(()=>{
+      window.recoveryClaim();const a=document.querySelector('.cobrowser-viewport-anchor').getBoundingClientRect();
+      const e=document.createElement('div');e.id='recovery-overlay';e.style.cssText='position:fixed;z-index:99999;background:white;width:80px;height:80px;left:'+a.x+'px;top:'+a.y+'px';document.body.append(e);
+    })()`);await wait(550);
+    assert.equal(pageView().getVisible(), false);
+    assert.equal(await shell.webContents.executeJavaScript("document.querySelector('[role=status]')?.textContent.includes('关闭浮层')"), true, 'snapshot failure has visible fallback');
+    await click(shell.webContents, '[data-cobrowser-tab]');
+    assert.equal(pageView().getVisible(), false, 'real overlay remains protected');
+    await shell.webContents.executeJavaScript("document.getElementById('recovery-overlay').remove();window.releaseRecoveryClaim()");
+    await click(shell.webContents, '[data-cobrowser-tab]');await wait(350);
+    assert.equal(pageView().getVisible(), true, 'overlay release and selection restore page');
+    await cmd('view.setVisible', { owner: 'pane', visible: false });
+    await click(shell.webContents, '[aria-label="新建标签页"]');await wait(1000);
+    const state=await cmd('get_state');
+    assert.ok(state.tabs.some(t=>t.special==='newtab'), 'UI created new tab');
+    const home=shell.contentView.children.find(v=>v.webContents?.getURL().includes('cobrowser-home'));
+    assert.ok(home?.getVisible(), 'new tab renews pane owner');
+    await require('../main/cobrowserViewLog').flush();
+    console.log('PASS actual React pane: lost owner/same tab, real overlay protected, null snapshot fallback, overlay release, new-tab owner recovery');
+    browser.destroyAll();shell.destroy();app.exit(0);return;
   }
   if (process.env.BOOKMARK_FOLDERS_ONLY === '1') {
     const folders = ['Nine', 'Three', 'Empty'].map(name => ({ id: name, type: 'folder', name, parentFolderId: null }));
@@ -251,7 +281,7 @@ app.whenReady().then(async () => {
       await screenshot(shell.webContents, `${theme}-${saved ? 'saved' : 'new'}-toolbar`);
       await screenshot(wc, `${theme}-${saved ? 'saved' : 'new'}-popup`);
       try { fs.writeFileSync(path.join(out, `${theme}-${saved ? 'saved' : 'new'}-window.png`), (await shell.capturePage()).toPNG()); } catch {}
-      if (systemPreferences.getMediaAccessStatus('screen') === 'granted') {
+      if (process.env.BOOKMARK_CAPTURE_NATIVE === '1' && systemPreferences.getMediaAccessStatus('screen') === 'granted') {
         const sources = await desktopCapturer.getSources({ types: ['window'], thumbnailSize: { width: 1100, height: 650 } });
         const own = sources.find(s => s.id === shell.getMediaSourceId());
         if (own && !own.thumbnail.isEmpty()) fs.writeFileSync(path.join(out, `${theme}-${saved ? 'saved' : 'new'}-native.png`), own.thumbnail.toPNG());

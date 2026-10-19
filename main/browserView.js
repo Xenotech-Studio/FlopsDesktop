@@ -66,6 +66,7 @@ const { consumedNewtabs, consumeNewtab } = require("./cobrowserNewtabConsumption
 const cobrowserProxy = require("./cobrowserProxy");
 const { createBookmarkManager, safeIconUrl } = require("./cobrowserBookmarks");
 const videoCodec = require("./cobrowserCodec");
+const { logView } = require("./cobrowserViewLog");
 const { DEFER_PLAYBACK_JS, RELEASE_PLAYBACK_JS } = require("./cobrowserPlayback");
 
 // ── 页面对话框统一通道（方案 Z 最小版）──────────────────────────────────────
@@ -246,8 +247,18 @@ function ensureCastHostWindow() {
     castHostWin.showInactive();
     castHostWin.setPosition(CAST_HOST_POS.x, CAST_HOST_POS.y);
   } catch (_e) {}
-  castHostWin.on("closed", () => {
+  const host = castHostWin;
+  host.on("closed", () => {
+    if (castHostWin !== host) return;
     castHostWin = null;
+    for (const wid of castHosted) {
+      const win = windows.get(wid);
+      if (win) {
+        win._castHosted = false;
+        logView("cast-host-closed", { wid, host: host.id });
+        scheduleMountRetry(win);
+      }
+    }
     castHosted.clear();
   });
   return castHostWin;
@@ -267,52 +278,119 @@ function destroyCastHostIfIdle() {
   } catch (_e) {}
 }
 
-/** 把窗口的 view 寄养进投屏宿主（保持合成）。已经在里面则只校准尺寸。 */
-function moveToCastHost(win) {
-  if (!win || !win.view) return false;
-  const host = ensureCastHostWindow();
-  const b = hiddenBoundsFor(win); // 沿用它当前的宽高，别在这里 resize 页面
-  const size = { width: b.width, height: b.height };
-  try {
-    if (!castHosted.has(win.id)) {
-      const mainWin = getMainWindow();
-      if (mainWin && !mainWin.isDestroyed()) {
-        try {
-          mainWin.contentView.removeChildView(win.view);
-        } catch (_e) {}
-      }
-      host.contentView.addChildView(win.view);
-      castHosted.add(win.id);
-      win._castHosted = true;
-    }
-    host.setBounds({ x: CAST_HOST_POS.x, y: CAST_HOST_POS.y, ...size });
-    win.view.setBounds({ x: 0, y: 0, ...size });
-    if (typeof win.view.setVisible === "function") win.view.setVisible(true);
-  } catch (_e) {
-    return false;
-  }
-  return true;
+function viewAttached(host, view) {
+  return !!host && !host.isDestroyed() && host.contentView.children.includes(view);
 }
 
-/** 把窗口的 view 送回主窗口（它要上屏了，或者没人看了）。bounds/显隐交回 applyBounds。 */
+function pageBounds(win, bounds, reason) {
+  const before = win.view.getBounds();
+  try { win.view.setBounds(bounds); }
+  catch (error) {
+    logView("bounds-failed", { wid: win.id, bounds, reason, error: String(error?.message || error) });
+    throw error;
+  }
+  if (Object.keys(bounds).some(k => before[k] !== bounds[k])) {
+    logView("bounds", { wid: win.id, before, bounds, reason });
+  }
+}
+
+function detachPage(host, win, reason) {
+  if (!viewAttached(host, win.view)) return;
+  try { host.contentView.removeChildView(win.view); }
+  catch (error) {
+    logView("detach-failed", { wid: win.id, host: host.id, reason, error: String(error?.message || error) });
+    throw error;
+  }
+  logView("detach", { wid: win.id, host: host.id, reason });
+}
+
+function markPageOrderDirty() {
+  cornerMasks.orderDirty = true;
+  splitterView.orderDirty = true;
+  deviceBarView.orderDirty = true;
+  if (chromeView.visible) chromeView.orderDirty = true;
+}
+
+/** Retry the current layout intent, never a captured destination that may be stale after a tab switch. */
+function scheduleMountRetry(win) {
+  if (win._mountRetryTimer) return;
+  const attempt = win._mountFailures || 1;
+  const delay = [50, 150, 300][attempt - 1] || 1000;
+  logView("attach-retry", { wid: win.id, attempt, delay });
+  win._mountRetryTimer = setTimeout(() => {
+    win._mountRetryTimer = null;
+    if (windows.get(win.id) === win && !win.view.webContents.isDestroyed()) applyBounds();
+  }, delay);
+}
+
+/** Preserve the WebContents and its page state, rebuilding only the parent-child attachment. */
+function mountPage(win, host, reason) {
+  if (!win || !win.view || win.view.webContents.isDestroyed()) return false;
+  if (viewAttached(host, win.view)) {
+    clearTimeout(win._mountRetryTimer);
+    win._mountRetryTimer = null;
+    win._mountFailures = 0;
+    return true;
+  }
+  // Do not turn unrelated layout calls into an unbounded hot retry loop.
+  if (win._mountRetryTimer) return false;
+  try {
+    if (!host || host.isDestroyed()) throw new Error("destination window unavailable");
+    const recovering = (win._mountFailures || 0) >= 3;
+    if (recovering) logView("attach-recovery", { wid: win.id, host: host.id, reason });
+    // Rebuild the attachment from actual parents, not cached cast flags. On recovery,
+    // detach any remaining native child relation before asking Electron to attach again.
+    for (const parent of BrowserWindow.getAllWindows()) {
+      if (parent !== host || recovering) detachPage(parent, win, reason);
+    }
+    host.contentView.addChildView(win.view);
+    if (!viewAttached(host, win.view)) throw new Error("addChildView did not attach page");
+    logView("attach", { wid: win.id, host: host.id, reason, recovered: recovering,
+      failures: win._mountFailures || 0 });
+    win._mountFailures = 0;
+    win._shown = false;
+    markPageOrderDirty();
+    return true;
+  } catch (error) {
+    win._mountFailures = (win._mountFailures || 0) + 1;
+    logView("ATTACH_FAILED", { wid: win.id, host: host?.id, reason,
+      attempt: win._mountFailures, error: String(error?.message || error) });
+    console.error("[cobrowser] page attachment failed", win.id, reason, error.message);
+    scheduleMountRetry(win);
+    return false;
+  }
+}
+
+/** Move an offscreen page to the rendering host; commit ownership only after attachment. */
+function moveToCastHost(win) {
+  if (!win || !win.view) return false;
+  try {
+    const host = ensureCastHostWindow();
+    if (!mountPage(win, host, "cast")) return false;
+    castHosted.add(win.id);
+    win._castHosted = true;
+    const b = hiddenBoundsFor(win);
+    const size = { width: b.width, height: b.height };
+    host.setBounds({ x: CAST_HOST_POS.x, y: CAST_HOST_POS.y, ...size });
+    pageBounds(win, { x: 0, y: 0, ...size }, "cast");
+    win.view.setVisible(true);
+    return true;
+  } catch (error) {
+    logView("cast-failed", { wid: win.id, error: String(error?.message || error) });
+    scheduleMountRetry(win);
+    return false;
+  }
+}
+
+/** Also repairs orphaned pages whose cached cast flags were already lost. */
 function returnFromCastHost(win) {
-  if (!win || !win.view || !castHosted.has(win.id)) return;
+  const wasCast = win._castHosted || castHosted.has(win.id);
+  if (!mountPage(win, getMainWindow(), wasCast ? "cast-return" : "main-reconcile")) return false;
   castHosted.delete(win.id);
   win._castHosted = false;
-  try {
-    if (castHostWin && !castHostWin.isDestroyed()) castHostWin.contentView.removeChildView(win.view);
-  } catch (_e) {}
-  try {
-    const mainWin = getMainWindow();
-    if (mainWin && !mainWin.isDestroyed()) {
-      mainWin.contentView.addChildView(win.view);
-      // 新加的子 view 在最上层，会盖住遮罩/chrome view —— 标脏让 applyBounds 重新提层。
-      cornerMasks.orderDirty = true;
-      splitterView.orderDirty = true;
-      if (chromeView.visible) chromeView.orderDirty = true;
-    }
-  } catch (_e) {}
+  if (wasCast) logView("cast-return", { wid: win.id, host: getMainWindow()?.id });
   destroyCastHostIfIdle();
+  return true;
 }
 
 const GLOBAL_GROUP = "__global__";
@@ -1983,11 +2061,11 @@ function nudgeDeviceView(win) {
   } catch (_e) {}
   if (!hasArea(b)) return;
   try {
-    win.view.setBounds({ ...b, width: Math.max(1, b.width - 1) });
+    pageBounds(win, { ...b, width: Math.max(1, b.width - 1) }, "devtools-refresh");
   } catch (_e) {}
   setTimeout(() => {
     try {
-      if (win.view && !win.view.webContents.isDestroyed()) win.view.setBounds(b);
+      if (win.view && !win.view.webContents.isDestroyed()) pageBounds(win, b, "devtools-restore");
     } catch (_e) {}
   }, 30);
 }
@@ -2586,7 +2664,10 @@ function applyDeviceShellBounds(area, shell, win) {
   // 遮罩/中缝/设备栏/chrome 依次再提回去。
   if (needRaise && win && win.view) {
     try {
-      if (mainWin) mainWin.contentView.addChildView(win.view);
+      if (mainWin) {
+        mainWin.contentView.addChildView(win.view);
+        logView("attach-reorder", { wid: win.id, host: mainWin.id, reason: "device-shell" });
+      }
     } catch (_e) {}
     deviceShellView.overWid = win.id;
     screenOverlay.orderDirty = true; // 网页 view 提层了，贴片要重新压回它上面
@@ -3168,7 +3249,19 @@ function applyDevToolsBounds(win, rect) {
   } catch (_e) {}
 }
 
+const presentationWindows = new WeakSet();
+function observePresentationWindow() {
+  const host = getMainWindow();
+  if (!host || host.isDestroyed() || presentationWindows.has(host)) return;
+  presentationWindows.add(host);
+  for (const event of ["show", "restore"]) host.on(event, () => {
+    logView("main-window-visible", { host: host.id, reason: event });
+    if (getMainWindow() === host && !host.isDestroyed()) applyBounds();
+  });
+}
+
 function applyBounds() {
+  observePresentationWindow();
   // 外壳侧 F12 的挂钩点之三：主窗口可能是**后建的/重建的**（关掉所有窗口再从 dock 拉起来），
   // 那时 configure 早跑完了、也未必有新网页要建。applyBounds 每次显隐/切标签都会走，
   // 拿它当兜底最稳；本体只是一次 WeakSet 查询，可忽略不计。
@@ -3200,23 +3293,31 @@ function applyBounds() {
       const wc = win.view.webContents;
       if (wc.getBackgroundThrottling() !== throttle) {
         wc.setBackgroundThrottling(throttle);
+        logView("throttle", { wid, throttle, onscreen, agentBusy, streaming: !!win._frameStream });
         // Electron 40 can retain 'visible' when re-enabling throttling while
         // already hidden. Refresh visibility off-screen, before final layout.
         if (throttle) {
-          win.view.setBounds(hiddenBoundsFor(win));
+          pageBounds(win, hiddenBoundsFor(win), "throttle-hidden");
           win.view.setVisible(true);
           win.view.setVisible(false);
         }
       }
-    } catch (_e) {}
+    } catch (error) { logView("throttle-failed", { wid, error: String(error?.message || error) }); }
     if ((onscreen && win._shown !== true) || (!onscreen && win._frameStream && !win._castHosted)) releasePresentedPlayback(win);
     // 远端观看或 agent 操作离屏页 → 寄养到屏外宿主保持合成；仅关节流仍可能让
     // 从未合成过的后台页 captureScreenshot 挂起。agent 租约不放行媒体播放。
     if (!onscreen && (win._frameStream || agentBusy)) {
-      if (moveToCastHost(win)) continue;
+      moveToCastHost(win);
+      continue;
     }
-    // 要上屏（或已不再被观看）→ 先接回主窗口，再照常布局。
-    if (win._castHosted) returnFromCastHost(win);
+    // Reconcile actual membership even when a failed return lost its cached flag.
+    if (onscreen && !viewAttached(getMainWindow(), win.view)) {
+      if (!win._mountRetryTimer) logView("VISIBLE_BUT_UNATTACHED", {
+        wid, bounds: win.view.getBounds(), castHosted: !!win._castHosted,
+        visible: win.view.getVisible(), owners: [...conv.visibleOwners],
+      });
+    }
+    if (!returnFromCastHost(win)) continue;
     // 上屏用对话列的锚点矩形；下屏只换坐标、沿用当前尺寸 —— 隐藏不是一次 resize。
     const anchor = onscreen ? roundRect(conv.bounds) : null;
     // 内嵌 devtools 开着 → 按停靠形态把锚点矩形一分为二（右/左/下），网页拿剩下那块。
@@ -3240,7 +3341,7 @@ function applyBounds() {
       seamFull = anchor; // 拖拽期间铺满这块，见 applySplitterBounds
     }
     try {
-      win.view.setBounds(real);
+      pageBounds(win, real, "layout");
       // 模拟中的视口尺寸必须与这块 view 一模一样，否则页面按更大的版面排、view 只露出左上角。
       if (onscreen && win._deviceEmulation) syncDeviceMetrics(win);
       // 浏览器视图自身的圆角。cobrowser 分栏现在传 0（铺满 + 顶部直角），底部两角由
@@ -3251,13 +3352,17 @@ function applyBounds() {
         win.view.setBorderRadius(radius);
         win._radius = radius;
       }
+      if (win.view.getVisible() !== onscreen) logView("visibility", { wid, visible: onscreen });
       if (typeof win.view.setVisible === "function") win.view.setVisible(onscreen);
       // 由隐藏切到显示时补一帧 setBounds，规避 WebContentsView 重显偶发黑帧（内容未合成）。
       if (onscreen && win._shown !== true) {
         setTimeout(() => {
           try {
             const c = presentingConvForWindow(wid);
-            if (c && hasArea(c.bounds)) win.view.setBounds(roundRect(c.bounds));
+            if (c && hasArea(c.bounds) && viewAttached(getMainWindow(), win.view)) {
+              const next = devtoolsLayout(roundRect(c.bounds), win);
+              pageBounds(win, roundRect(deviceFrameRect(next.page, win)), "show-refresh");
+            }
           } catch (_e) {}
         }, 0);
       }
@@ -3272,7 +3377,7 @@ function applyBounds() {
       //    不因 devtools 分走右侧而移动。
       if (onscreen && conv && conv.corners) maskTarget = { rect: anchor, corners: conv.corners };
       if (onscreen) chromeRect = anchor;
-    } catch (_e) {}
+    } catch (error) { logView("layout-failed", { wid, error: String(error?.message || error) }); }
   }
   // 遮罩重排（重复 addChildView 提顶）会压住 chrome view 与中缝 —— 记下来，好让它们在其后再提一次。
   const masksWereDirty = cornerMasks.orderDirty;
@@ -4079,7 +4184,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
 
   try {
     view.setVisible(false);
-    mainWin.contentView.addChildView(view);
+    mountPage(win, mainWin, "create");
     // 新加的子 view 在最顶层，会压住底部遮罩和中缝 —— 标记待重排，下一次 applyBounds 把它们提回去。
     // 中缝这条**必须**提回去：网页现在垫在它底下 2px（见 devtoolsLayout），被网页压住那条线就没了。
     cornerMasks.orderDirty = true;
@@ -4449,10 +4554,12 @@ function destroyWindow(wid, { forget = false } = {}) {
   try {
     if (win.debuggerAttached) win.view.webContents.debugger.detach();
   } catch (_e) {}
-  const mainWin = getMainWindow();
   try {
-    if (mainWin) mainWin.contentView.removeChildView(win.view);
-  } catch (_e) {}
+    clearTimeout(win._mountRetryTimer);
+    for (const host of BrowserWindow.getAllWindows()) detachPage(host, win, "destroy");
+    castHosted.delete(wid);
+    win._castHosted = false;
+  } catch (error) { logView("detach-failed", { wid, error: String(error?.message || error) }); }
   try {
     win.view.webContents.close();
   } catch (_e) {}
@@ -6999,6 +7106,8 @@ async function runCommand(command, a, gkey, ctx) {
       if (a.visible) conv.visibleOwners.add(owner);
       else conv.visibleOwners.delete(owner);
       conv.visible = conv.visibleOwners.size > 0;
+      logView("owner-visibility", { conversationId: gkey, owner, visible: !!a.visible,
+        owners: [...conv.visibleOwners], reason: String(a.reason || "unspecified") });
       applyBounds();
       return { ok: true, visible: conv.visible, owners: Array.from(conv.visibleOwners) };
     }

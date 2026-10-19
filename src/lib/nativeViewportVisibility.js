@@ -194,7 +194,7 @@ function observeMove(element, onMove) {
  * @returns {{ onScreen: boolean, occluded: boolean, rectKey: string }}
  *          rectKey 是锚点矩形的指纹，变了就说明该重新贴合原生视图（含纯平移）。
  */
-export function useNativeViewportPresence(anchorRef, { active = true } = {}) {
+export function useNativeViewportPresence(anchorRef, { active = true, refreshKey = null } = {}) {
   const [presence, setPresence] = useState(HIDDEN);
   const rafRef = useRef(0);
   const occludedRef = useRef(false);
@@ -290,5 +290,7 @@ export function useNativeViewportPresence(anchorRef, { active = true } = {}) {
     };
   }, [active, anchorRef, schedule]);
 
+  // Selection can change without geometry or input events (new tab / programmatic focus).
+  useEffect(() => { if (active) schedule(); }, [active, refreshKey, schedule]);
   return presence;
 }
