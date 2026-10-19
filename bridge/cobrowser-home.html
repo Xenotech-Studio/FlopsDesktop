@@ -20,6 +20,15 @@
     .bookmark-slot::after { content: '\00a0'; font-size: 12px; }
     .icon { width: 48px; height: 48px; border-radius: 12px; background: #eeeeee; display: grid; place-items: center; overflow: hidden; font-size: 21px; color: #777; }
     .icon img { width: 100%; height: 100%; object-fit: cover; }
+    .folder-icon { grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-rows: repeat(3, minmax(0, 1fr)); gap: 1px; padding: 3px; }
+    .folder-cell { width: 100%; height: 100%; min-width: 0; overflow: hidden; background: var(--slot-border); display: grid; place-items: center; font-size: 8px; }
+    .folder-cell .icon { width: 100%; height: 100%; border-radius: 0; font-size: 8px; }
+    .folder-cell img { width: 100% !important; height: 100% !important; object-fit: cover !important; }
+    .folder-nav { display: flex; align-items: center; gap: 12px; margin: 24px 6px 0; font-size: 13px; }
+    .folder-nav[hidden] { display: none; }
+    .folder-nav span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .folder-back { border: 1px solid var(--slot-border); border-radius: 8px; background: var(--slot-bg); color: inherit; padding: 6px 12px; font: inherit; cursor: pointer; }
+    .folder-back:hover { background: var(--slot-border); }
     .label { width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
     .empty { text-align: center; font-size: 13px; color: #929292; margin: 28px 0 0; }
     input { width: 100%; padding: 17px 22px; border: 1px solid #dedede; border-radius: 14px; background: #fff; color: inherit; font: inherit; font-size: 16px; box-shadow: 0 3px 16px #00000005; outline: none; }
@@ -39,6 +48,7 @@
   <form role="search">
     <input type="search" name="q" aria-label="搜索 Bing" placeholder="搜索 Bing" autocomplete="off" autofocus>
   </form>
+  <div class="folder-nav" hidden><button class="folder-back" type="button">返回</button><span></span></div>
   <nav class="bookmarks" aria-label="收藏夹"></nav>
   <p class="empty" hidden>收藏的网站会出现在这里</p>
   </main>
@@ -46,6 +56,14 @@
     const bridge = window.__flopsHomeBookmarks;
     const grid = document.querySelector('.bookmarks');
     let revision = 0;
+    let collection = [];
+    let currentFolder = null;
+    const folderNav = document.querySelector('.folder-nav');
+    folderNav.querySelector('button').addEventListener('click', () => {
+      currentFolder = collection.find(x => x.id === currentFolder)?.parentFolderId || null;
+      render({ bookmarks: collection });
+      window.scrollTo(0, 0);
+    });
     function fillSlots() {
       const columns = Math.max(1, Math.floor((grid.clientWidth + 12) / (88 + 12)));
       const count = Math.max(0, columns - grid.querySelectorAll('.bookmark').length);
@@ -62,13 +80,48 @@
     const cleanUrl = value => { try { const u = new URL(value); return /^https?:$/.test(u.protocol) && !u.username && !u.password ? u.href : ''; } catch (_) { return ''; } };
     function render(data) {
       if (!data || !Array.isArray(data.bookmarks)) return;
-      const items = data.bookmarks.filter(item => cleanUrl(item.url));
+      collection = data.bookmarks.filter(item => item.type === 'folder' || cleanUrl(item.url));
+      const folders = new Set(collection.filter(x => x.type === 'folder').map(x => x.id));
+      if (!folders.has(currentFolder)) currentFolder = null;
+      const items = collection.filter(item => (folders.has(item.parentFolderId) ? item.parentFolderId : null) === currentFolder);
+      folderNav.hidden = !currentFolder;
+      folderNav.querySelector('span').textContent = collection.find(x => x.id === currentFolder)?.name || '';
       grid.replaceChildren();
       document.querySelector('.empty').hidden = items.length > 0;
+      document.querySelector('.empty').textContent = currentFolder ? '文件夹里还没有收藏' : '收藏的网站会出现在这里';
       for (const item of items) {
         const button = document.createElement('button');
         button.className = 'bookmark';
-        button.title = item.title || item.url;
+        button.dataset.id = item.id;
+        const isFolder = item.type === 'folder';
+        button.title = item.name || item.title || item.url;
+        let icon;
+        if (isFolder) {
+          icon = document.createElement('span');
+          icon.className = 'icon folder-icon';
+          icon.setAttribute('aria-hidden', 'true');
+          const children = collection.filter(x => x.parentFolderId === item.id).slice(0, 9);
+          for (let i = 0; i < 9; i++) {
+            const cell = document.createElement('span'); cell.className = 'folder-cell';
+            const child = children[i];
+            if (child?.type === 'folder') cell.textContent = child.name?.charAt(0) || '□';
+            else if (child) cell.append(siteIcon(child));
+            icon.append(cell);
+          }
+        } else icon = siteIcon(item);
+        const label = document.createElement('span');
+        label.className = 'label';
+        label.textContent = button.title;
+        button.append(icon, label);
+        button.addEventListener('click', () => {
+          if (isFolder) { currentFolder = item.id; render({ bookmarks: collection }); window.scrollTo(0, 0); }
+          else bridge?.open(item.url).catch(() => {});
+        });
+        grid.append(button);
+      }
+      fillSlots();
+    }
+    function siteIcon(item) {
         const icon = document.createElement('span');
         icon.className = 'icon';
         icon.setAttribute('aria-hidden', 'true');
@@ -98,15 +151,8 @@
           };
           img.src = src;
         }
-        const label = document.createElement('span');
-        label.className = 'label';
-        label.textContent = item.title || item.url;
-        button.append(icon, label);
-        button.addEventListener('click', () => bridge?.open(item.url).catch(() => {}));
-        grid.append(button);
         loadIcon();
-      }
-      fillSlots();
+        return icon;
     }
     async function refresh() {
       const current = ++revision;

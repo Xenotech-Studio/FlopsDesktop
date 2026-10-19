@@ -28,7 +28,7 @@ app.whenReady().then(async () => {
       if (offline) { res.writeHead(500); res.end('internal error'); return; }
       if (req.method === 'POST') { data = { ...data, id: data.id || 'probe-added' }; records = [...records.filter(x => x.id !== data.id), data]; }
       data = { ok: true, bookmarks: records, bookmark: data };
-    } else if (req.url.startsWith('/api/cobrowser/bookmarks/')) { records = records.filter(x => x.id !== req.url.split('/').at(-1)); data = { ok: true, deleted: true }; }
+    } else if (req.url.startsWith('/api/cobrowser/bookmarks/')) { const id = req.url.split('/').at(-1); records = records.filter(x => x.id !== id).map(x => x.parentFolderId === id ? { ...x, parentFolderId: null } : x); data = { ok: true, deleted: true, bookmarks: records }; }
     else if (req.url === '/api/cobrowser/windows/open') data = { ok: true, window: { window_id: 'newtab-1234567890abcdef', special: 'newtab', url: 'flops://newtab', owner_conversation_id: ctx.conversationId } };
     else if (req.url.startsWith('/api/')) data = { ok: true, windows: [], window_ids: [] };
     else { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end('<title>Local bookmark destination</title><h1>Destination</h1>'); return; }
@@ -42,6 +42,44 @@ app.whenReady().then(async () => {
     { id: 'missing', title: '无图标 · 字母占位', url: base + '/missing', iconUrl: base + '/broken' },
     { id: 'old', title: '旧收藏：没有 iconUrl 字段的很长标题也不会撑开网格', url: base + '/old' },
   ];
+  async function testFolders() {
+  const folders = ['Nine', 'Three', 'Empty'].map(name => ({ id: name, type: 'folder', name, parentFolderId: null }));
+  const children = Array.from({ length: 13 }, (_, i) => ({ ...fixtures[i % 4], id: 'child-' + i, title: 'Site ' + i, url: base + '/child-' + i, parentFolderId: i < 10 ? 'Nine' : 'Three' }));
+  records = [...folders, ...children, fixtures[0]];
+  await js("(async()=>render(await window.__flopsHomeBookmarks.list()))()");
+  for (const theme of ['light', 'dark']) {
+    nativeTheme.themeSource = theme; await delay(200);
+    assert.equal(await js("document.querySelectorAll('.bookmark').length"), 4);
+    assert.equal(await js("document.querySelectorAll('.folder-cell').length"), 27);
+    assert.equal(await js("document.querySelector('[data-id=Nine]').querySelectorAll('.folder-cell .icon').length"), 9);
+    assert.equal(await js("document.querySelector('[data-id=Three]').querySelectorAll('.folder-cell .icon').length"), 3);
+    assert.equal(await js("document.querySelector('[data-id=Empty]').querySelectorAll('.folder-cell .icon').length"), 0);
+    await delay(200);
+    fs.writeFileSync(path.join(out, `${theme}-folders.png`), (await page.capturePage()).toPNG());
+    await js("document.querySelector('[data-id=Nine]').click()"); await delay(200);
+    assert.equal(page.isDestroyed(), false);
+    assert.equal(await js("document.querySelectorAll('.bookmark').length"), 10);
+    assert.equal(await js("document.querySelectorAll('.bookmark-slot').length"), 0);
+    fs.writeFileSync(path.join(out, `${theme}-folder-inside.png`), (await page.capturePage()).toPNG());
+    await js("document.querySelector('.folder-back').click(); document.querySelector('[data-id=Empty]').click()");
+    assert.equal(await js("document.querySelectorAll('.bookmark-slot').length"), 6);
+    assert.equal(await js("document.querySelector('.empty').textContent"), '文件夹里还没有收藏');
+    await delay(100);
+    fs.writeFileSync(path.join(out, `${theme}-folder-empty.png`), (await page.capturePage()).toPNG());
+    await js("document.querySelector('.folder-back').click()");
+  }
+  await cmd('view.setBounds', { x: 0, y: 0, width: 320, height: 500 }); await delay(200);
+  assert.equal(await js('document.documentElement.scrollWidth <= innerWidth'), true);
+  fs.writeFileSync(path.join(out, 'narrow-folders.png'), (await page.capturePage()).toPNG());
+  await cmd('view.setBounds', { x: 0, y: 0, width: 900, height: 660 }); await delay(200);
+  await cmd('bookmarks.upsert', { type: 'folder', id: 'Nine', name: 'Renamed', parentFolderId: null });
+  await until(() => js("document.querySelector('[data-id=Nine] .label').textContent === 'Renamed'"));
+  await cmd('bookmarks.upsert', { ...children[0], parentFolderId: 'Three' });
+  await until(() => js("document.querySelector('[data-id=Three]').querySelectorAll('.folder-cell .icon').length === 4"));
+  await js("document.querySelector('[data-id=Three]').click()");
+  await cmd('bookmarks.delete', { id: 'Three' });
+  await until(() => js("document.querySelector('.folder-nav').hidden && document.querySelectorAll('.bookmark').length === 7"));
+  }
   records = fixtures;
   shell = new BrowserWindow({ show: false, width: 900, height: 700 });
   await shell.loadURL('about:blank'); shell.showInactive();
@@ -71,6 +109,7 @@ app.whenReady().then(async () => {
       fs.writeFileSync(path.join(out, `${theme}-${count}-bookmarks.png`), image.toPNG());
     }
   }
+  await testFolders();
   records = fixtures;
   await js("(async()=>render(await window.__flopsHomeBookmarks.list()))()");
   offline = true;
@@ -111,6 +150,6 @@ app.whenReady().then(async () => {
   assert.equal(state.tabs.length, 1); assert(state.tabs[0].globalId.startsWith('probe-local:'));
   const destination = await until(() => webContents.getAllWebContents().find(w => w.getURL() === base + '/item-0'));
   assert.equal(await destination.executeJavaScript("typeof window.__flopsHomeBookmarks"), 'undefined');
-  console.log(JSON.stringify({ pass: true, screenshots: out, checks: ['light/dark populated/empty', 'large/small/missing icons', 'offline cache', 'edit/delete broadcast', '320px overflow', '80 items scroll', 'one local replacement tab', 'website has no bookmark capability'] }));
+  console.log(JSON.stringify({ pass: true, screenshots: out, checks: ['light/dark populated/empty', 'folder 9/3/0 mosaic', 'folder enter/back', 'rename/move/delete refresh', 'large/small/missing icons', 'offline cache', 'edit/delete broadcast', '320px overflow', '80 items scroll', 'one local replacement tab', 'website has no bookmark capability'] }));
   browser.destroyAll(); shell.destroy(); server.close(); app.exit(0);
 }).catch(error => { console.error(error); browser.destroyAll(); if (server) server.close(); app.exit(1); });
