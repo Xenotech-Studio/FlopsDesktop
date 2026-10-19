@@ -149,7 +149,7 @@ function setCobrowserZoomAll(value) {
   return cobrowserZoom;
 }
 
-const BROWSER_PARTITION = "persist:flopsbrowser";
+const { BROWSER_PARTITION } = require('./cobrowserSession');
 // Stable across executors and installations; only resolve at the navigation boundary.
 const HOME_URL = "flops://newtab";
 

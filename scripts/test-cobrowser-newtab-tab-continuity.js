@@ -164,7 +164,7 @@ app.whenReady().then(async () => {
     require('../main/siteIconAssets').clearAssetCache();
     shell.webContents.send('browser:iconVariants');
     let blockedIcons=0;
-    shell.webContents.session.webRequest.onBeforeRequest({urls:[base+'/icon-large.svg*']}, (_d, done)=>{blockedIcons++;done({cancel:true});});
+    require('../main/cobrowserSession').getBrowserSession().webRequest.onBeforeRequest({urls:[base+'/icon-large.svg*']}, (_d, done)=>{blockedIcons++;done({cancel:true});});
     await page.loadURL(base.replace('127.0.0.1','localhost')+'/no-icon');
     await page.loadURL(base+'/with-icon');
     await wait(600);
@@ -176,13 +176,13 @@ app.whenReady().then(async () => {
     catch(e){console.log('fallback-debug', {blockedIcons,tab:(await cmd('get_state')).tabs.find(t=>t.id===tab.id),ui:await js("document.querySelector('[data-cobrowser-tab].is-active').outerHTML")});throw e;}
     assert.equal(await js("/Not Found|internal error/.test(document.body.innerText)"),false);
     assert.ok(blockedIcons > 0);
-    shell.webContents.session.webRequest.onBeforeRequest({urls:[base+'/icon-*']}, (_d,done)=>done({cancel:true}));
+    require('../main/cobrowserSession').getBrowserSession().webRequest.onBeforeRequest({urls:[base+'/icon-*']}, (_d,done)=>done({cancel:true}));
     require('../main/siteIconAssets').clearAssetCache();
     shell.webContents.send('browser:iconVariants');
     page.emit('page-favicon-updated', {}, [base+'/icon-small.svg?all-fail=1',base+'/icon-large.svg?all-fail=1']);
     await until(async()=> (await cmd('get_state')).tabs.find(t=>t.id===tab.id).faviconUrls[0]?.includes('all-fail'));
     await until(async()=>await iconState()==='default');
-    shell.webContents.session.webRequest.onBeforeRequest(null);
+    require('../main/cobrowserSession').getBrowserSession().webRequest.onBeforeRequest(null);
     void page.loadURL(base+'/no-icon?stop').catch(()=>{});
     await until(async()=> (await cmd('get_state')).tabs.find(t=>t.id===tab.id).loading);
     page.stop();

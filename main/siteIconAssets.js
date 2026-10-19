@@ -1,9 +1,10 @@
 // Anonymous, bounded image transport for trusted UI only. Never persist image bytes.
-const { app, net } = require('electron');
+const { app } = require('electron');
+const { getBrowserSession } = require('./cobrowserSession');
 const fs = require('node:fs');
 const path = require('node:path');
 const { safeIconUrl } = require('./cobrowserBookmarks');
-const assets = new Map();
+let sessionAssets = new WeakMap();
 let variants;
 function registry() {
   if (!variants) {
@@ -31,7 +32,9 @@ function rememberVariants(page, urls, themeUrls, scheme = 'dark') {
   }, 250);
   rememberVariants.timer.unref();
 }
-async function fetchAsset(url) {
+async function fetchAsset(url, networkSession) {
+  let assets = sessionAssets.get(networkSession);
+  if (!assets) { assets = new Map(); sessionAssets.set(networkSession, assets); }
   if (assets.has(url)) return assets.get(url);
   const task = (async () => {
     const controller = new AbortController();
@@ -39,7 +42,8 @@ async function fetchAsset(url) {
     try {
       let target = url, response;
       for (let i = 0; i < 4; i++) {
-        response = await net.fetch(target, { signal: controller.signal, redirect: 'manual', credentials: 'omit' });
+        // net.fetch uses defaultSession, which does NOT have cobrowser's PAC/proxy.
+        response = await networkSession.fetch(target, { signal: controller.signal, redirect: 'manual', credentials: 'omit' });
         if (response.status >= 300 && response.status < 400) {
           const next = safeIconUrl(new URL(response.headers.get('location'), target).href);
           await response.body?.cancel();
@@ -64,7 +68,7 @@ async function fetchAsset(url) {
   assets.set(url, task);
   if (assets.size > 64) assets.delete(assets.keys().next().value);
   const result = await task;
-  if (!result) assets.delete(url);
+  if (!result && assets.get(url) === task) assets.delete(url);
   return result;
 }
 async function iconAsset({ url, pageUrl, dark, purpose } = {}) {
@@ -75,6 +79,7 @@ async function iconAsset({ url, pageUrl, dark, purpose } = {}) {
     ? (dark ? entry : []) : entry?.[dark ? 'dark' : 'light'] || [];
   // Returning candidates lets the shared decoder reject malformed images too.
   const urls = [...new Set([...alternatives, url])];
-  return { candidates: await Promise.all(urls.map(async src => ({ url: src, data: await fetchAsset(src) }))) };
+  const networkSession = getBrowserSession();
+  return { candidates: await Promise.all(urls.map(async src => ({ url: src, data: await fetchAsset(src, networkSession) }))) };
 }
-module.exports = { iconAsset, rememberVariants, clearAssetCache: () => assets.clear() };
+module.exports = { iconAsset, rememberVariants, clearAssetCache: () => { sessionAssets = new WeakMap(); } };

@@ -68,7 +68,10 @@
         if (!item.data) continue;
         try { return { ...await decode(item.data, isDark), url: item.url, colorScheme: isDark ? 'dark' : 'light' }; } catch {}
       }
-      return { ...await decode(url, isDark), url, colorScheme: isDark ? 'dark' : 'light' }; // original loading/fallback remains available offline
+      // A raw URL retry in shell chrome would use its default session and leak
+      // past the page's proxy. Let the caller try another icon/placeholder.
+      if (transport) throw Error('image unavailable');
+      return { ...await decode(url, isDark), url, colorScheme: isDark ? 'dark' : 'light' };
     })();
     cache.set(key, task); if (cache.size > 128) cache.delete(cache.keys().next().value);
     try { return await task; } catch (e) { if (cache.get(key) === task) cache.delete(key); throw e; }
