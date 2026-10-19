@@ -1,6 +1,14 @@
 // Narrow webpage capability. The main process independently validates senderFrame and JSON.
 const { contextBridge, ipcRenderer, webFrame } = require('electron');
 if (process.isMainFrame) {
+  if (location.protocol === 'file:' && location.pathname.endsWith('/cobrowser-home.html')) {
+    contextBridge.exposeInMainWorld('__flopsHomeBookmarks', {
+      cache: () => ipcRenderer.invoke('browser:homeBookmarks', 'cache'),
+      list: () => ipcRenderer.invoke('browser:homeBookmarks', 'list'),
+      open: url => ipcRenderer.invoke('browser:homeBookmarks', 'open', url),
+      onChanged: callback => { ipcRenderer.on('browser:bookmarks-changed', (_event, data) => callback({ bookmarks: data.bookmarks })); },
+    });
+  }
   // Native popup WebContents must retain Chromium's initial navigation/opener.
   // CDP registration is asynchronous; bridge the existing page scripts at preload
   // time instead. No IPC function or script source is exposed to the webpage.

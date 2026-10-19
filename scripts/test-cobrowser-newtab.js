@@ -9,7 +9,8 @@ const http = require("node:http");
 const { app, BrowserWindow, webContents, nativeTheme } = require("electron");
 const root = path.resolve(__dirname, "..");
 if (process.argv.includes("--packaged-home")) Object.defineProperty(app, "isPackaged", { value: true });
-const profile = fs.mkdtempSync(path.join(os.tmpdir(), "flops-newtab-test-"));
+const profile = app.commandLine.getSwitchValue('user-data-dir') || fs.mkdtempSync(path.join(os.tmpdir(), "flops-probe-"));
+if (!profile.startsWith('/tmp/flops-probe-') && !profile.startsWith(path.join(os.tmpdir(), 'flops-probe-'))) throw Error('isolated profile required');
 app.setPath("userData", profile);
 app.setPath("sessionData", profile);
 const browser = require("../main/browserView");
@@ -35,7 +36,8 @@ app.whenReady().then(async () => {
     const data = body ? JSON.parse(body) : {};
     const record = { window_id: gid, special: "newtab", executor_id: "", url: "flops://newtab", owner_conversation_id: ctx.conversationId };
     let reply = { ok: true };
-    if (req.url.startsWith("/api/cobrowser/windows?")) reply.windows = exists ? [record] : [];
+    if (req.url === "/api/cobrowser/bookmarks") reply.bookmarks = [];
+    else if (req.url.startsWith("/api/cobrowser/windows?")) reply.windows = exists ? [record] : [];
     else if (req.url === "/api/cobrowser/windows/open") { exists = true; reply.window = record; }
     else if (req.url === "/api/cobrowser/windows/close") { exists = false; reply.action = "removed"; }
     else if (req.url === "/api/cobrowser/windows/sync") syncs.push(data);

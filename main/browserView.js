@@ -2929,6 +2929,10 @@ const bookmarkManager = createBookmarkManager({ app, getServer: () => serverSync
 
 function broadcastBookmarksChanged(bookmarks) {
   try {
+    for (const win of windows.values()) {
+      const wc = win.view.webContents;
+      if (!wc.isDestroyed() && wc.getURL() === homePageUrl()) wc.send("browser:bookmarks-changed", { bookmarks });
+    }
     for (const w of BrowserWindow.getAllWindows()) {
       if (w && !w.isDestroyed()) w.webContents.send("browser:bookmarks-changed", { bookmarks });
     }
@@ -3838,6 +3842,18 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   windows.set(id, win);
 
   const wc = view.webContents;
+  // Local home document only; neither websites nor subframes can read the collection.
+  wc.ipc.handle("browser:homeBookmarks", (event, action, url) => {
+    if (event.senderFrame !== wc.mainFrame || wc.getURL() !== homePageUrl()) return null;
+    if (action === "cache") return { bookmarks: bookmarkManager.readCache() };
+    if (action === "list") return bookmarkManager.list();
+    if (action === "open" && safeIconUrl(url)) {
+      const child = openFromNewtab(win, url);
+      getMainWindow()?.webContents?.send("browser:bookmark-opened", { groupKey: groupKeyOf(win.ownerConversationId), windowId: child.id });
+      return { ok: true };
+    }
+    return null;
+  });
   wc.ipc.on("browser:pageIcons", (event, data) => {
     if (event.senderFrame !== wc.mainFrame || data?.pageUrl !== wc.getURL() || !Array.isArray(data.urls)) return;
     const urls = [...new Set(data.urls.slice(0, 12).map(safeIconUrl).filter(Boolean))];
