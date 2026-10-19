@@ -3425,6 +3425,7 @@ function windowSummary(win, conv) {
   return {
     id: win.id,
     globalId: globalWindowId(win.id),
+    metaSyncedAt: win._syncedAt || 0,
     iconCandidates: win.iconCandidates || [],
     special: win.special || "",
     title,
@@ -3745,7 +3746,10 @@ async function flushSync() {
     const at = nowMs();
     for (const wid of upsertIds) {
       const win = getWindow(wid);
-      if (win) win._syncedAt = at;
+      if (win) {
+        win._syncedAt = at;
+        broadcastWindowConvs(wid);
+      }
     }
   }
 }
@@ -4337,8 +4341,12 @@ async function bootstrapWindow(win, target, navigationOptions) {
 }
 
 function openFromNewtab(win, url, origin = "user", conversationId = win.ownerConversationId) {
+  // Several queued clicks can arrive before the home WebContents is destroyed.
+  const replacement = win._newtabReplacementId && getWindow(win._newtabReplacementId);
+  if (replacement) return replacement;
   if (!selfExecutorId) throw new Error("Local executor identity is required to navigate a default page");
   const child = createWindow({ ownerConvId: conversationId, url, passive: false });
+  win._newtabReplacementId = child.id;
   // Create first so a creation failure leaves the home page usable. Retire only this replica.
   consumeNewtab(selfExecutorId, globalWindowId(win.id));
   attachWindowToConv(conversationId, child.id, { active: true, origin });

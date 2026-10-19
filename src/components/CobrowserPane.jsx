@@ -279,7 +279,7 @@ export default function CobrowserPane({
   useEffect(() => setServerWindows([]), [conversationId]);
 
   /** 最近一次**成功**拉取的发起时刻。allTabs 用它判定「本地有、服务端没有」的窗口是新开的
-   *  还是已经被别处删掉的：若某次拉取是在这个窗口出现之后发起的、结果里仍然没有它，那它就是没了。 */
+   *  还是已经被别处删掉的：拉取必须晚于本地出现和服务端发布 ACK，缺席才构成删除证据。 */
   const [serverFetchedAt, setServerFetchedAt] = useState(0);
   useEffect(() => setServerFetchedAt(0), [conversationId]);
 
@@ -1192,7 +1192,7 @@ export default function CobrowserPane({
     // 还是**已经被别处删掉了**。此前不加区分一律显示，于是别人删掉的窗口在本机会一直挂着，
     // 刷新不掉、只能重启（渲染层重载不动主进程内存）。
     //
-    // 判据不用计时器，用「有没有被一轮拉取证伪」：若某次拉取**在这个窗口出现之后才发起**、
+    // 判据不用计时器，用「有没有被一轮拉取证伪」：若某次拉取**在窗口出现且发布 ACK 之后才发起**、
     // 结果里仍然没有它，那就是真没了，不再兜底显示。自纠正周期 = 一个轮询间隔，
     // 且随 serverWindows/serverFetchedAt 更新自然重算，不需要额外 tick。
     const firstSeen = firstSeenLiveRef.current;
@@ -1218,7 +1218,12 @@ export default function CobrowserPane({
         since = Date.now();
         firstSeen.set(gid, since);
       }
-      if (serverFetchedAt && serverFetchedAt > since) continue; // 已被证伪：别处删了
+      // A list fetched before publication ACK cannot disprove a new local tab.
+      // Bookmark clicks fetch meta immediately, ahead of the 800ms sync debounce.
+      // Older executors omit this capability: retain their existing fallback.
+      const publishedAt = t.metaSyncedAt;
+      const canDisprove = publishedAt == null || (publishedAt > 0 && serverFetchedAt > publishedAt);
+      if (canDisprove && serverFetchedAt && serverFetchedAt > since) continue;
       out.push({
         key: gid,
         globalId: gid,
@@ -1228,7 +1233,7 @@ export default function CobrowserPane({
         isCurrentDevice: t.special === "newtab" ? targetDeviceId === localDeviceId : true,
         live: true,
         title: t.title || "",
-        url: t.url || "",
+        url: (!t.url || t.url === "about:blank") ? (t.requested_url || t.url || "") : t.url,
         ownerConversationId: String(conversationId || ""),
         createdAt: Number.MAX_SAFE_INTEGER, // 尚未同步的新窗口排在最后
         sortKey: null,
