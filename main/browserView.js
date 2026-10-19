@@ -3426,6 +3426,7 @@ function windowSummary(win, conv) {
     id: win.id,
     globalId: globalWindowId(win.id),
     metaSyncedAt: win._syncedAt || 0,
+    metaSyncError: win._metaSyncError || "",
     iconCandidates: win.iconCandidates || [],
     special: win.special || "",
     title,
@@ -4394,9 +4395,72 @@ async function injectNewDocumentScriptsLate(win, url) {
   }
 }
 
-async function createDefaultSession(ownerConvId) {
+// Only explicit local '+' creates these jobs; normal replica sync never republishes
+// shared default pages. Stable IDs make retries safe after an ambiguous timeout.
+const pendingNewtabPublications = new Map();
+function publishLocalNewtab(win) {
+  const job = { win, cancelled: false, attempt: 0, record: null };
+  pendingNewtabPublications.set(win.id, job);
+  const run = async () => {
+    try {
+      if (!syncEnabled()) throw Error('offline');
+      const base = serverSync.baseUrl.replace(/\/+$/, '');
+      const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${serverSync.token}` };
+      if (!job.record) {
+        const res = await fetch(`${base}/api/cobrowser/windows/open`, {
+          method: 'POST', headers, signal: AbortSignal.timeout(5000),
+          body: JSON.stringify({ conversation_id: win.ownerConversationId, url: HOME_URL, window_id: win.id }),
+        });
+        if (!res.ok) throw Error('publish rejected');
+        job.record = (await res.json())?.window;
+      }
+      const rec = job.record;
+      if (rec?.window_id !== win.id || rec?.special !== 'newtab') {
+        // Old servers allocate another identity. Clean it up instead of showing
+        // duplicate tabs or pretending that the local identity was persisted.
+        if (isNewtabId(rec?.window_id)) {
+          const closed = await fetch(`${base}/api/cobrowser/windows/close`, {
+            method: 'POST', headers, signal: AbortSignal.timeout(5000),
+            body: JSON.stringify({ conversation_id: win.ownerConversationId, window_id: rec.window_id }),
+          });
+          if (!closed.ok) throw Error('old server cleanup pending');
+        }
+        win._metaSyncError = '新标签页尚未同步：请先更新服务端。';
+        pendingNewtabPublications.delete(win.id);
+        broadcastWindowConvs(win.id);
+        return;
+      }
+      if (job.cancelled) {
+        const closed = await fetch(`${base}/api/cobrowser/windows/close`, {
+          method: 'POST', headers, signal: AbortSignal.timeout(5000),
+          body: JSON.stringify({ conversation_id: win.ownerConversationId, window_id: win.id }),
+        });
+        if (!closed.ok) throw Error('close pending');
+      } else {
+        win._syncedAt = nowMs();
+        win._metaSyncError = '';
+        broadcastWindowConvs(win.id);
+      }
+      pendingNewtabPublications.delete(win.id);
+    } catch (_e) {
+      win._metaSyncError = '新标签页尚未同步，正在重试。';
+      broadcastWindowConvs(win.id);
+      setTimeout(run, Math.min(30000, 1000 * 2 ** Math.min(job.attempt++, 5))).unref();
+    }
+  };
+  void run();
+}
+
+async function createDefaultSession(ownerConvId, localFirst = false) {
   // No conversation means no shared tab-object (e.g. standalone bridge probes).
   if (ownerConvId === GLOBAL_GROUP) return createWindow({ ownerConvId, url: "about:blank", passive: false });
+  if (localFirst) {
+    const win = createWindow({ ownerConvId, url: HOME_URL, passive: false,
+      id: `newtab-${crypto.randomBytes(8).toString('hex')}` });
+    win._syncedAt = 0;
+    publishLocalNewtab(win);
+    return win;
+  }
   if (!syncEnabled()) throw new Error("创建默认页需要连接服务端");
   const res = await fetch(`${serverSync.baseUrl.replace(/\/+$/, "")}/api/cobrowser/windows/open`, {
     method: "POST",
@@ -7249,7 +7313,7 @@ async function runCommand(command, a, gkey, ctx) {
       const restoreOwner = String(a.ownerConversationId || "").trim();
       const ownerConvId = restoreOwner ? groupKeyOf(restoreOwner) : gkey;
       const win = !a.windowId && normalizeUrl(a.url) === homePageUrl()
-        ? await createDefaultSession(ownerConvId)
+        ? await createDefaultSession(ownerConvId, a.localFirst === true && ctx.origin === 'user')
         : ensureSession(a.windowId, { ownerConvId, url: a.url });
       // origin 决定新标签抢不抢用户前台：人点「＋」/点影子标签/切设备 → 抢（不受跟随开关影响）；
       // agent 的 local_browser_tabs(op=new) → 只动 agent 指针，视图由 execCommand 末尾按跟随决定。
@@ -7260,6 +7324,13 @@ async function runCommand(command, a, gkey, ctx) {
     case "tab.close": {
       const closeId = normalizeObjectId(a.id);
       if (isNewtabId(closeId)) {
+        const pending = pendingNewtabPublications.get(closeId);
+        if (pending || (getWindow(closeId) && !getWindow(closeId)._syncedAt)) {
+          if (pending) pending.cancelled = true;
+          detachWindowFromConv(gkey, closeId);
+          broadcastConvState(gkey);
+          return { ok: true, ...convWindowsPayload(conv) };
+        }
         if (!syncEnabled()) return { ok: false, error: "无法连接默认页的服务端记录" };
         const res = await fetch(`${serverSync.baseUrl.replace(/\/+$/, "")}/api/cobrowser/windows/close`, {
           method: "POST",
@@ -7368,6 +7439,8 @@ async function runCommand(command, a, gkey, ctx) {
       // 这条命令是**幂等**的：窗口早就不在（比如 60s 对账刚回收过、或用户连点两下）时回
       // ok:true / reaped:false，不当错误 —— 调用方本来就是 best-effort 发的，报错没有意义。
       const rid = normalizeObjectId(a.windowId != null ? a.windowId : a.id);
+      const publication = pendingNewtabPublications.get(rid);
+      if (publication) publication.cancelled = true;
       if (!rid) return { ok: false, error: "window.reap: windowId is required" };
       const target = getWindow(rid);
       // UI 指定的回落目标：标签条上那个"左邻"（见 CobrowserPane 的 pickFallbackTab）。

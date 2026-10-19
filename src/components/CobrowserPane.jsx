@@ -1178,6 +1178,7 @@ export default function CobrowserPane({
         special: special ? "newtab" : "",
         isCurrentDevice: special ? !!localDeviceId && targetDeviceId === localDeviceId : eid === String(targetDeviceId || ""),
         live: !!live,
+        metaSyncedAt: live?.metaSyncedAt,
         title: (live && live.title) || w.title || "",
         url: (live && live.url) || w.url || "",
         ownerConversationId: String(w.owner_conversation_id || ""),
@@ -1232,6 +1233,7 @@ export default function CobrowserPane({
         special: t.special || "",
         isCurrentDevice: t.special === "newtab" ? targetDeviceId === localDeviceId : true,
         live: true,
+        metaSyncedAt: t.metaSyncedAt,
         title: t.title || "",
         url: (!t.url || t.url === "about:blank") ? (t.requested_url || t.url || "") : t.url,
         ownerConversationId: String(conversationId || ""),
@@ -1475,6 +1477,12 @@ export default function CobrowserPane({
       if (!base || !tok || !cid || !gid) return;
       let action = "";
       try {
+        if (t.special === 'newtab' && t.isCurrentDevice && t.metaSyncedAt === 0 && browser) {
+          const raw = await browser.command('tab.close', { id: t.localId }, cid);
+          if (cmdPayload(raw)?.ok === false) return false;
+          closedTombstonesRef.current.set(gid, Date.now());
+          return true;
+        }
         const res = await fetch(`${base}/api/cobrowser/windows/close`, {
           method: "POST",
           headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
@@ -1532,7 +1540,7 @@ export default function CobrowserPane({
       });
       return true;
     },
-    [session?.server_base_url, session?.access_token, conversationId, relayTo, localDeviceId],
+    [session?.server_base_url, session?.access_token, conversationId, relayTo, localDeviceId, browser],
   );
 
   /** 关闭一批标签（单个叉、以及右键菜单的关闭其他/左侧/右侧/全部，走的都是这里）。
@@ -1646,6 +1654,24 @@ export default function CobrowserPane({
   /** 默认页只创建对话 meta，不绑定设备、也不由服务端推向某台执行端。
    * 当前查看端按需在本机恢复；无本机能力仍可保留标签，不能借用远端来冒充本机默认页。 */
   const openNewTab = useCallback(async () => {
+    // Native default pages are local presentation, not a remote browser action.
+    // Allocate/attach over IPC immediately; the same metaSyncedAt ACK used by
+    // bookmark replacements protects them while publication proceeds asynchronously.
+    if (localCanHostBrowser && browser) {
+      initialPageHandledRef.current = true;
+      setViewTargetOverride(localDeviceId);
+      void restorePresentationRef.current?.('newtab-local');
+      try {
+        const raw = await browser.command('tab.new', { url: HOME_URL, localFirst: true }, conversationId);
+        const result = cmdPayload(raw);
+        if (!result || result.ok === false) setCmdError('新建标签页失败。');
+        else {
+          setTabs(result.tabs || []);
+          setActiveId(result.activeId || null);
+        }
+      } catch (_e) { setCmdError('新建标签页失败。'); }
+      return;
+    }
     if (openingPageRef.current) return;
     initialPageHandledRef.current = true;
     openingPageRef.current = true;
@@ -1727,6 +1753,7 @@ export default function CobrowserPane({
     canHostBrowser,
     deviceNameOf,
     fetchServerWindows,
+    browser,
   ]);
 
   // 切设备落地：targetDeviceId 已经是目标机器了，这时才发激活命令（sendCmd 此刻按新 isCross 分流）。
@@ -1878,6 +1905,8 @@ export default function CobrowserPane({
       if (!data || data.groupKey !== myGroupKey) return;
       setTabs(data.tabs || []);
       setActiveId(data.activeId || null);
+      const syncError = data.tabs?.find(t => t.metaSyncError)?.metaSyncError;
+      if (syncError) setCmdError(syncError);
       setAgentActiveId(data.agentActiveId || null);
       if (typeof data.controlHolder === "string") setControlHolder(data.controlHolder);
       if (typeof data.followAgent === "boolean") setFollowAgentState(data.followAgent);

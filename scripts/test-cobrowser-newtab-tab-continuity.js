@@ -7,7 +7,13 @@ const profile = app.commandLine.getSwitchValue('user-data-dir');
 assert.ok(profile.startsWith('/tmp/flops-probe-'));
 app.setPath('userData', profile); app.setPath('sessionData', profile);
 Object.defineProperty(app, 'isPackaged', { value: true });
-const root = path.resolve(__dirname, '..'), browser = require('../main/browserView');
+const root = path.resolve(__dirname, '..');
+const Module = require('node:module');
+const moduleFile = path.join(root, 'main/browserView.js');
+const probeModule = new Module(moduleFile, module);
+probeModule.filename = moduleFile; probeModule.paths = Module._nodeModulePaths(path.dirname(moduleFile));
+probeModule._compile(fs.readFileSync(moduleFile, 'utf8') + '\nmodule.exports.probeWindows = windows;', moduleFile);
+const browser = probeModule.exports;
 const cid = 'bookmark-ui-probe', ctx = { origin: 'user', conversationId: cid };
 const cmd = (command, args = {}) => browser.execCommand(command, args, ctx);
 const wait = ms => new Promise(r => setTimeout(r, ms));
@@ -19,6 +25,7 @@ for (const [channel, value] of Object.entries({ 'app:getVersion': 'probe', 'core
 app.on('window-all-closed', () => {});
 setTimeout(() => app.exit(2), 120000).unref();
 let shell, server, base, serial = 0;
+let rejectNextOpen = false, legacyNextOpen = false;
 const records = new Map(), events = [];
 app.whenReady().then(async () => {
   server = http.createServer(async (req, res) => {
@@ -29,15 +36,21 @@ app.whenReady().then(async () => {
     const body = raw ? JSON.parse(raw) : {};
     let data = { ok: true };
     if (req.url === '/api/cobrowser/windows/open') {
-      const rec = { window_id: 'newtab-' + (++serial).toString(16).padStart(16, '0'), special: 'newtab',
+      if (process.env.PROBE_PLUS) await wait(600);
+      if (rejectNextOpen) { rejectNextOpen = false; res.writeHead(500); res.end('{}'); return; }
+      const rec = { window_id: (!legacyNextOpen && body.window_id) || 'newtab-' + (++serial).toString(16).padStart(16, '0'), special: 'newtab',
         url: 'flops://newtab', owner_conversation_id: cid };
+      legacyNextOpen = false;
       records.set(rec.window_id, rec); data.window = rec;
+      events.push({ event: 'open-ack', at: Date.now(), id: rec.window_id });
     } else if (req.url === '/api/cobrowser/windows/sync') {
       events.push({ event: 'sync-start', at: Date.now() });
       await wait(2200);
       for (const rec of body.upsert || []) records.set(rec.window_id, rec);
       for (const id of body.removed || []) records.delete(id);
       events.push({ event: 'sync-ack', at: Date.now() });
+    } else if (req.url === '/api/cobrowser/windows/close') {
+      records.delete(body.window_id); data.action = 'removed';
     } else if (req.url.startsWith('/api/cobrowser/windows?')) {
       data.windows = [...records.values()]; events.push({ event: 'meta-read', at: Date.now(), count: records.size });
     } else if (req.url === '/api/cobrowser/bookmarks') {
@@ -71,6 +84,78 @@ app.whenReady().then(async () => {
   await shell.loadFile(path.join(profile, 'pane.html')); shell.showInactive();
   const js = code => shell.webContents.executeJavaScript(code);
   await until(() => js("document.querySelector('[data-cobrowser-tab].is-active') !== null"));
+  if (process.env.PROBE_PLUS) {
+    await wait(500); // device capabilities/identity hydration is not part of a '+' click
+    const runs = [];
+    let current;
+    const send = shell.webContents.send.bind(shell.webContents);
+    shell.webContents.send = (channel, payload) => {
+      if (channel === 'browser:state' && current) {
+        const tab = payload.tabs.find(t => !current.ids.includes(t.id));
+        if (tab && !current.created) {
+          const win = browser.probeWindows.get(tab.id);
+          current.created = win.createdAt; current.id = tab.id;
+          current.attached = shell.contentView.children.includes(win.view) && win.view.getVisible() ? Date.now() : null;
+          const timing = current;
+          win.view.webContents.on('did-finish-load', () => {
+            if (win.view.webContents.getURL().endsWith('/cobrowser-home.html')) timing.homeReady ||= Date.now();
+          });
+        }
+      }
+      return send(channel, payload);
+    };
+    for (let i = 0; i < 5; i++) {
+      const st = await cmd('get_state');
+      current = { ids: st.tabs.map(t => t.id), contents: webContents.getAllWebContents().map(w => w.id) };
+      current.clicked = await js(`(()=>{window.plusTiming={};const ids=new Set([...document.querySelectorAll('[data-cobrowser-tab]')].map(e=>e.dataset.cobrowserTab));
+        window.plusObserver=new MutationObserver(()=>{const tab=[...document.querySelectorAll('[data-cobrowser-tab]')].find(e=>!ids.has(e.dataset.cobrowserTab));
+          if(tab){plusTiming.shown ||= Date.now();if(tab.classList.contains('is-active'))plusTiming.active ||= Date.now()}});
+        plusObserver.observe(document.body,{subtree:true,attributes:true,childList:true});const at=Date.now();document.querySelector('.browser-tab-new').click();return at})()`);
+      await until(() => js('!!plusTiming.active')).catch(async e => { console.log(JSON.stringify({ current, events, state: await cmd('get_state'), ui: await js('({timing:plusTiming,text:document.body.innerText})') })); throw e; });
+      await wait(750);
+      const ui = await js('plusObserver.disconnect();plusTiming');
+      const ack = events.find(e => e.event === 'open-ack' && e.at >= current.clicked);
+      runs.push({ created: current.created-current.clicked, shown: ui.shown-current.clicked, active: ui.active-current.clicked,
+        attached: current.attached == null ? null : current.attached-current.clicked, homeReady: current.homeReady-current.clicked, ack: ack?.at-current.clicked });
+    }
+    for (const r of runs) for (const k of ['created', 'shown', 'active', 'attached']) assert.ok(r[k] != null && r[k] <= 100, `${k}: ${r[k]}ms`);
+    const count = (await cmd('get_state')).tabs.length;
+    await js(`window.burstSamples=[];window.burstObserver=new MutationObserver(()=>burstSamples.push({count:document.querySelectorAll('[data-cobrowser-tab]').length,selected:document.querySelectorAll('[data-cobrowser-tab].is-active').length}));burstObserver.observe(document.body,{subtree:true,childList:true,attributes:true});for(let i=0;i<5;i++)document.querySelector('.browser-tab-new').click()`);
+    await until(async () => (await cmd('get_state')).tabs.length === count + 5);
+    await wait(900);
+    const burst = await js('burstObserver.disconnect();burstSamples');
+    assert.ok(burst.every(s => s.count >= count && s.selected === 1));
+    assert.equal(await js("document.querySelectorAll('[data-cobrowser-tab]').length"), count + 5);
+    const final = await cmd('get_state');
+    const active = browser.probeWindows.get(final.activeId);
+    assert.ok(shell.contentView.children.includes(active.view) && active.view.getVisible());
+    assert.equal(active.view.webContents.getBackgroundThrottling(), false);
+    shell.contentView.removeChildView(active.view);
+    await cmd('tab.activate', { id: active.id });
+    assert.ok(shell.contentView.children.includes(active.view) && active.view.getVisible(), 'newtab heals real detachment');
+    // Close while /open is pending; publication must not resurrect the page.
+    const pending = await cmd('tab.new', { localFirst: true, url: 'flops://newtab' });
+    await cmd('tab.close', { id: pending.id });
+    await wait(900);
+    assert.ok(!records.has(pending.id));
+    assert.ok(!browser.probeWindows.has(pending.id));
+    rejectNextOpen = true;
+    const retry = await cmd('tab.new', { localFirst: true, url: 'flops://newtab' });
+    await wait(700);
+    assert.equal(browser.probeWindows.get(retry.id)._syncedAt, 0);
+    assert.equal(await js(`!!document.querySelector('[data-cobrowser-tab="${retry.id}"].is-active')`), true);
+    await until(() => browser.probeWindows.get(retry.id)._syncedAt > 0);
+    assert.ok(records.has(retry.id), 'retry retains original identity');
+    const beforeLegacy = records.size;
+    legacyNextOpen = true;
+    const legacy = await cmd('tab.new', { localFirst: true, url: 'flops://newtab' });
+    await until(() => browser.probeWindows.get(legacy.id)._metaSyncError?.includes('更新服务端'));
+    assert.equal(records.size, beforeLegacy, 'old-server foreign identity cleaned');
+    await cmd('tab.close', { id: legacy.id });
+    fs.writeFileSync(path.join(profile, 'plus-timings.json'), JSON.stringify({ runs, burst }, null, 2));
+    console.log(JSON.stringify({ plus: true, runs, median: Object.fromEntries(Object.keys(runs[0]).map(k=>[k,runs.map(r=>r[k]).sort((a,b)=>a-b)[2]])), profile }));
+    browser.destroyAll(); shell.destroy(); server.close(); await wait(300); app.exit(0); return;
+  }
   const home = webContents.getAllWebContents().find(w => w.getURL().endsWith('/cobrowser-home.html'));
   assert.ok(home);
   await until(() => home.executeJavaScript("!!document.querySelector('.bookmark')"));
