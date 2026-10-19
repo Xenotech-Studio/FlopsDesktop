@@ -57,14 +57,18 @@ app.whenReady().then(async () => {
   for (const theme of ['light', 'dark']) {
     nativeTheme.themeSource = theme;
     await delay(150);
-    for (const empty of [false, true]) {
-      records = empty ? [] : fixtures;
+    for (const count of [0, 1, 6, 7]) {
+      records = Array.from({ length: count }, (_, i) => ({ ...fixtures[i % fixtures.length], id: String(i), url: base + '/fixture-' + i }));
       await js("(async()=>render(await window.__flopsHomeBookmarks.list()))()");
       await delay(250);
-      assert.equal(await js("document.querySelectorAll('.bookmark').length"), empty ? 0 : 4);
+      assert.equal(await js("document.querySelectorAll('.bookmark').length"), count);
+      assert.equal(await js("document.querySelectorAll('.bookmark-slot').length"), Math.max(0, 6 - count));
+      assert.equal(await js("[...document.querySelectorAll('.bookmark-slot')].every(e => e.tabIndex === -1 && e.getAttribute('aria-hidden') === 'true' && getComputedStyle(e).pointerEvents === 'none')"), true);
+      await js("document.querySelector('.bookmark-slot')?.click()");
+      assert.equal(page.isDestroyed(), false);
       assert.equal(await js("/Not Found|internal error|未保存/.test(document.body.innerText)"), false);
       const image = await page.capturePage();
-      fs.writeFileSync(path.join(out, `${theme}-${empty ? 'empty' : 'bookmarks'}.png`), image.toPNG());
+      fs.writeFileSync(path.join(out, `${theme}-${count}-bookmarks.png`), image.toPNG());
     }
   }
   records = fixtures;
@@ -75,8 +79,26 @@ app.whenReady().then(async () => {
   offline = false;
   await cmd('bookmarks.upsert', { url: base + '/added', title: 'Live update' });
   await until(() => js("document.querySelectorAll('.bookmark').length === 5"));
+  assert.equal(await js("document.querySelectorAll('.bookmark-slot').length"), 1);
   await cmd('bookmarks.delete', { id: 'probe-added' });
   await until(() => js("document.querySelectorAll('.bookmark').length === 4"));
+  assert.equal(await js("document.querySelectorAll('.bookmark-slot').length"), 2);
+  records = fixtures.slice(0, 1);
+  await js("(async()=>render(await window.__flopsHomeBookmarks.list()))()");
+  await cmd('view.setBounds', { x: 0, y: 0, width: 320, height: 500 });
+  await until(() => js("document.querySelectorAll('.bookmark-slot').length === 1"));
+  assert.equal(await js('document.documentElement.scrollWidth <= innerWidth'), true);
+  fs.writeFileSync(path.join(out, 'narrow-1-bookmark.png'), (await page.capturePage()).toPNG());
+  for (const count of [0, 2, 3]) {
+    records = fixtures.slice(0, count);
+    await js("(async()=>render(await window.__flopsHomeBookmarks.list()))()");
+    assert.equal(await js("document.querySelectorAll('.bookmark-slot').length"), Math.max(0, 2 - count));
+    assert.equal(await js('document.documentElement.scrollWidth <= innerWidth'), true);
+  }
+  records = fixtures.slice(0, 1);
+  await js("(async()=>render(await window.__flopsHomeBookmarks.list()))()");
+  await cmd('view.setBounds', { x: 0, y: 0, width: 900, height: 660 });
+  await until(() => js("document.querySelectorAll('.bookmark-slot').length === 5"));
   records = Array.from({ length: 80 }, (_, i) => ({ id: String(i), title: 'Bookmark ' + i, url: base + '/item-' + i }));
   await js("(async()=>render(await window.__flopsHomeBookmarks.list()))()");
   await cmd('view.setBounds', { x: 0, y: 0, width: 320, height: 500 });
