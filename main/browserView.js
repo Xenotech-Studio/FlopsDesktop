@@ -3427,7 +3427,10 @@ function windowSummary(win, conv) {
     const wc = win.view.webContents;
     title = wc.getTitle() || "";
     url = publicPageUrl(wc.getURL() || "");
-    loading = !!win.documentLoading;
+    const restoring = pendingRestorePresentation(win, url);
+    if (restoring) { url = win.url || win.requestedUrl || url; title = win.title || title; }
+    if ((!title || title === 'about:blank') && usableRestoreUrl(url)) title = win.title || '';
+    loading = !!win.documentLoading || (restoring && !win._bootstrapDone) || !!win._restoreLookup;
     // navigationHistory 是新 API，旧 Electron 上取 wc 自身的同名方法（与 get_state 同款兜底）。
     canGoBack = wc.navigationHistory ? wc.navigationHistory.canGoBack() : wc.canGoBack();
     canGoForward = wc.navigationHistory ? wc.navigationHistory.canGoForward() : wc.canGoForward();
@@ -3439,6 +3442,7 @@ function windowSummary(win, conv) {
     metaSyncError: win._metaSyncError || "",
     iconCandidates: win.iconCandidates || [],
     faviconUrls: win.faviconUrls || [],
+    needsRestore: !!win._restoreEligible && isBlankPage(win.view.webContents.getURL()) && !usableRestoreUrl(win.requestedUrl),
     special: win.special || "",
     title,
     url,
@@ -3627,10 +3631,10 @@ async function postSync(payload) {
 const convRecordsMiss = new Map(); // convId -> 记录此次 miss 的时间戳
 const CONV_RECORDS_MISS_TTL_MS = 30 * 1000;
 
-async function fetchConvRecords(convId) {
+async function fetchConvRecords(convId, { force = false } = {}) {
   if (!syncEnabled()) return [];
   const missAt = convRecordsMiss.get(convId) || 0;
-  if (nowMs() - missAt < CONV_RECORDS_MISS_TTL_MS) return [];
+  if (!force && nowMs() - missAt < CONV_RECORDS_MISS_TTL_MS) return [];
   const base = String(serverSync.baseUrl).replace(/\/+$/, "");
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 3000);
@@ -3651,6 +3655,10 @@ async function fetchConvRecords(convId) {
       .sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0));
     if (mine.length) convRecordsMiss.delete(convId);
     else convRecordsMiss.set(convId, nowMs());
+    for (const rec of mine) {
+      const live = getWindow(normalizeObjectId(rec.window_id));
+      if (!live || !usableRestoreUrl(live.url)) rememberRestoreInfo(rec.window_id, { url: rec.url, title: rec.title, ownerConvId: rec.owner_conversation_id });
+    }
     return mine;
   } catch (_e) {
     // 离线/超时也记 miss：否则每条 agent 命令都要白等满 3 秒。
@@ -3901,7 +3909,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     special: isNewtabId(id) ? "newtab" : "",
     ownerConversationId: ownerConvId,
     sharedWith: new Set(),
-    url: "",
+    url: publicPageUrl(normalizeUrl(url)),
     /** 建窗时**请求**的那个地址（url 字段只反映导航后的 wc.getURL()）。
      *
      *  为什么要单独记：下载型链接（target=_blank + Content-Disposition: attachment）会让
@@ -3909,6 +3917,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
      *  而**原始地址在系统里再无第二处留存**（元素侧也不给 href）。agent 因此彻底追不回
      *  "刚才那个链接指向哪"。记下来，windowSummary 在 url 为空/about:blank 时兜底暴露它。 */
     requestedUrl: String(url || ""),
+    _restoreTarget: usableRestoreUrl(url) ? publicPageUrl(normalizeUrl(url)) : null,
     title: "",
     passive: !!passive,
     createdAt: nowMs(),
@@ -3976,6 +3985,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
       if (wc.isDestroyed() || wc.getURL() !== pageUrl || seq !== win._navSeq || request !== win._faviconRequest) return;
       win.faviconUrls = ranked;
       win._faviconPageUrl = pageUrl;
+      rememberRestoreInfo(win.id, { url: publicPageUrl(pageUrl), title: win.title, faviconUrls: ranked, ownerConvId: win.ownerConversationId });
       broadcastWindowConvs(id);
     } catch { /* navigation/destruction or unavailable icons: silent fallback */ }
   });
@@ -4107,8 +4117,14 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
 
   const onNav = () => {
     try {
-      win.url = publicPageUrl(wc.getURL() || "");
-      win.title = wc.getTitle() || "";
+      const nextUrl = publicPageUrl(wc.getURL() || "");
+      if (!pendingRestorePresentation(win, nextUrl)) {
+        win.url = nextUrl;
+        const nextTitle = wc.getTitle();
+        win.title = nextTitle && nextTitle !== 'about:blank' ? nextTitle : win.title || '';
+        if (!isBlankPage(nextUrl)) win._restoreTarget = null;
+        rememberRestoreInfo(win.id, { url: win.url, title: win.title, ownerConvId: win.ownerConversationId, faviconUrls: win.faviconUrls });
+      }
     } catch (_e) {}
     // 每次导航都重设 zoom：Electron 的 zoom 按 origin 存，跨 origin 会回默认（100%），
     // 不在这里反复应用的话，用户设了 75%、点个外链跳到别的站又变回 100%。
@@ -4134,7 +4150,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     if (d.isMainFrame === false || d.isSameDocument) return;
     // Retain a known icon on reload, not on another document (even same origin).
     try {
-      if (new URL(d.url).href !== win._faviconPageUrl || !/^https?:/.test(d.url)) win.faviconUrls = [];
+      if (!(!win._bootstrapDone && d.url === 'about:blank') && (new URL(d.url).href !== win._faviconPageUrl || !/^https?:/.test(d.url))) win.faviconUrls = [];
     } catch { win.faviconUrls = []; }
     win.documentLoading = true;
     win.iconCandidates = [];
@@ -4400,7 +4416,10 @@ function openFromNewtab(win, url, origin = "user", conversationId = win.ownerCon
  *  bootstrap 未完成 → 记成 override，由 bootstrap 在注册完成后代发；返回的 promise 在那次导航
  *  已发出时 resolve。已完成 → 直接 loadURL。两种情况调用方都可以紧接着 waitForIdle。 */
 
-function requestNavigation(win, url) {
+function requestNavigation(win, url, { restore = false } = {}) {
+  win._restoreIntent = (win._restoreIntent || 0) + 1;
+  if (!restore) win._restoreTarget = null;
+  win.requestedUrl = String(url || '');
   if (isDefaultPageWindow(win) && normalizeUrl(url) !== homePageUrl()) {
     const child = openFromNewtab(win, url);
     return child._bootstrap || Promise.resolve();
@@ -4410,7 +4429,7 @@ function requestNavigation(win, url) {
     return win._bootstrap || Promise.resolve();
   }
   try {
-    win.view.webContents.loadURL(normalizeUrl(url));
+    void win.view.webContents.loadURL(normalizeUrl(url)).catch(() => {});
   } catch (_e) {}
   return Promise.resolve();
 }
@@ -4528,7 +4547,60 @@ async function createDefaultSession(ownerConvId, localFirst = false) {
  *  传入 legacy id（旧的进程内自增 win-N）时不可复用作身份：分配新 object id，
  *  换一个新的 object id 重开（旧记录的清理由一次性脚本负责，不在运行时做）。 */
 
-function ensureSession(rawObjectId, { ownerConvId, url, passive = false } = {}) {
+const restoreInfo = new Map();
+const pendingRestores = new Map();
+const isBlankPage = url => !url || url === 'about:blank';
+const usableRestoreUrl = url => !!url && url !== 'about:blank' && url !== HOME_URL && url !== homePageUrl();
+function pendingRestorePresentation(win, url) {
+  return isBlankPage(url) && (!!win._restoreTarget || (!win._bootstrapDone && usableRestoreUrl(win.requestedUrl)));
+}
+function rememberRestoreInfo(id, info) {
+  if (!usableRestoreUrl(info.url)) return;
+  const key = globalWindowId(normalizeObjectId(id));
+  const previous = restoreInfo.get(key) || {};
+  const old = previous.url === info.url ? previous : {};
+  restoreInfo.set(key, { ...old, ...info, title: info.title || old.title || '' });
+  if (restoreInfo.size > 1000) restoreInfo.delete(restoreInfo.keys().next().value);
+}
+function repairBlankSession(win, info) {
+  if (!win || win.special === 'newtab' || !usableRestoreUrl(info.url) ||
+      !isBlankPage(win.view.webContents.getURL()) || usableRestoreUrl(win.requestedUrl)) return;
+  win._restoreTarget = info.url;
+  win.url = info.url; win.title = info.title || win.title || '';
+  win.requestedUrl = info.url; // claim before awaiting: concurrent repairs become no-ops
+  win.documentLoading = true;
+  void requestNavigation(win, info.url, { restore: true });
+  broadcastWindowConvs(win.id);
+}
+async function restoreSession(id, info, conversationId) {
+  const wid = normalizeObjectId(id);
+  // An ordinary tab belongs to exactly one executor. Never clone a remote ID locally.
+  if (String(id).includes(':') && !isNewtabId(wid) && String(id) !== globalWindowId(wid)) throw Error('Restore must be routed to the owning executor');
+  const alive = getWindow(wid);
+  const intent = alive?._restoreIntent || 0;
+  const cached = restoreInfo.get(globalWindowId(wid)) || {};
+  let picked = { ...cached, ...info, url: usableRestoreUrl(info.url) ? info.url : cached.url || info.url };
+  if (!usableRestoreUrl(picked.url) && picked.url !== HOME_URL && !isNewtabId(wid) &&
+      (!alive || isBlankPage(alive.view.webContents.getURL()))) {
+    if (pendingRestores.has(wid)) return pendingRestores.get(wid).promise;
+    const job = { cancelled: false };
+    const task = (async () => {
+      const records = await fetchConvRecords(conversationId, { force: true });
+      const rec = records.find(r => normalizeObjectId(r.window_id) === wid);
+      if (rec) picked = { ...picked, url: rec.url, title: rec.title, ownerConvId: rec.owner_conversation_id || picked.ownerConvId };
+      // A later user navigation/close always wins over delayed metadata.
+      if (job.cancelled) return null;
+      if (getWindow(wid) !== alive || (alive && (alive._restoreIntent || 0) !== intent)) return getWindow(wid);
+      return ensureSession(id, picked);
+    })();
+    job.promise = task; pendingRestores.set(wid, job);
+    if (alive) { alive._restoreLookup = task; broadcastWindowConvs(wid); }
+    try { return await task; } finally { pendingRestores.delete(wid); if (alive) { alive._restoreLookup = null; broadcastWindowConvs(wid); } }
+  }
+  return ensureSession(id, picked);
+}
+
+function ensureSession(rawObjectId, { ownerConvId, url, passive = false, title = '', faviconUrls } = {}) {
   pruneDeadWindows();
   const objId = normalizeObjectId(rawObjectId);
   if (objId && consumedNewtabs(selfExecutorId).has(globalWindowId(objId))) {
@@ -4536,8 +4608,14 @@ function ensureSession(rawObjectId, { ownerConvId, url, passive = false } = {}) 
   }
   if (objId && !isLegacyWindowId(objId)) {
     const alive = getWindow(objId);
-    if (alive) return alive; // 复用
-    return createWindow({ ownerConvId, url, passive, id: objId }); // 重新绑定
+    const cached = restoreInfo.get(globalWindowId(objId)) || {};
+    const info = { ownerConvId: cached.ownerConvId || ownerConvId, url: usableRestoreUrl(url) || isNewtabId(objId) ? url : cached.url || url, title: title || cached.title || '', faviconUrls: faviconUrls || (cached.url === url ? cached.faviconUrls : []) };
+    rememberRestoreInfo(objId, info);
+    if (alive) { repairBlankSession(alive, info); return alive; }
+    const win = createWindow({ ownerConvId: info.ownerConvId, url: info.url, passive, id: objId });
+    win.title = info.title; win.faviconUrls = info.faviconUrls || []; win._restoreEligible = true;
+    win._faviconPageUrl = info.url;
+    return win;
   }
   // legacy id（早期的进程内自增 win-N）：不可复用作 object 身份，分配一个新的。
   // 这里**不做任何服务端清理** —— legacy 记录由一次性脚本
@@ -4771,7 +4849,8 @@ async function ensureActiveWindow(cid, { createIfMissing = true, includeDefaultP
   // 工作台会被静默换成一个全新的空窗口，而原 object 变成永远追不回的影子。
   const active = getWindow(conv.activeWindowId);
   if (active) return active;
-  const win = ensureSession(conv.activeWindowId, { ownerConvId: gkey, url: HOME_URL });
+  const win = await restoreSession(conv.activeWindowId, { ownerConvId: gkey }, gkey);
+  if (!win) return null;
   attachWindowToConv(gkey, win.id, { active: true });
   broadcastConvState(gkey);
   return win;
@@ -4806,7 +4885,7 @@ async function ensureAgentWindow(cid, opts = {}) {
     if (conv.windowIds.includes(wid)) {
       const alive = getWindow(wid);
       if (alive) return alive;
-      const win = ensureSession(wid, { ownerConvId: gkey, url: HOME_URL });
+      const win = await restoreSession(wid, { ownerConvId: gkey }, gkey);
       if (win) {
         attachWindowToConv(gkey, win.id, { active: true, origin: "agent" });
         broadcastConvState(gkey);
@@ -7399,7 +7478,9 @@ async function runCommand(command, a, gkey, ctx) {
       const ownerConvId = restoreOwner ? groupKeyOf(restoreOwner) : gkey;
       const win = !a.windowId && normalizeUrl(a.url) === homePageUrl()
         ? await createDefaultSession(ownerConvId, a.localFirst === true && ctx.origin === 'user')
+        : a.windowId ? await restoreSession(a.windowId, { ownerConvId, url: a.url, title: a.title, faviconUrls: a.faviconUrls }, gkey)
         : ensureSession(a.windowId, { ownerConvId, url: a.url });
+      if (!win) return { ok: false, error: 'Window closed during restoration' };
       // origin 决定新标签抢不抢用户前台：人点「＋」/点影子标签/切设备 → 抢（不受跟随开关影响）；
       // agent 的 local_browser_tabs(op=new) → 只动 agent 指针，视图由 execCommand 末尾按跟随决定。
       attachWindowToConv(gkey, win.id, { active: true, origin: ctx.origin });
@@ -7408,6 +7489,7 @@ async function runCommand(command, a, gkey, ctx) {
     }
     case "tab.close": {
       const closeId = normalizeObjectId(a.id);
+      if (pendingRestores.has(closeId)) pendingRestores.get(closeId).cancelled = true;
       if (isNewtabId(closeId)) {
         const pending = pendingNewtabPublications.get(closeId);
         if (pending || (getWindow(closeId) && !getWindow(closeId)._syncedAt)) {
@@ -7433,6 +7515,11 @@ async function runCommand(command, a, gkey, ctx) {
       // 同样容忍完整 id：agent 可能拿的是 local_browser_windows 给的那一个（见 normalizeObjectId）。
       const tid = normalizeObjectId(a.id);
       if (conv.windowIds.includes(tid) && !conv._closingIds?.has(tid)) {
+        const current = getWindow(tid);
+        if (!current || (isBlankPage(current.view.webContents.getURL()) && (a.url || current._restoreEligible))) {
+          const restored = await restoreSession(a.id, { ownerConvId: a.ownerConversationId || gkey, url: a.url, title: a.title }, gkey);
+          if (!restored) return { ok: false, error: 'Window closed during restoration' };
+        }
         if (isAgent) {
           // **agent 切标签只切它自己的工作指针**，不拽用户视图（跟随开着时由 execCommand 末尾切）。
           // 仍然回 ok:true —— 对 agent 而言这次切换是**成功**的：它接下来不带 window_id 的命令
@@ -7524,6 +7611,7 @@ async function runCommand(command, a, gkey, ctx) {
       // 这条命令是**幂等**的：窗口早就不在（比如 60s 对账刚回收过、或用户连点两下）时回
       // ok:true / reaped:false，不当错误 —— 调用方本来就是 best-effort 发的，报错没有意义。
       const rid = normalizeObjectId(a.windowId != null ? a.windowId : a.id);
+      if (pendingRestores.has(rid)) pendingRestores.get(rid).cancelled = true;
       const publication = pendingNewtabPublications.get(rid);
       if (publication) publication.cancelled = true;
       if (!rid) return { ok: false, error: "window.reap: windowId is required" };

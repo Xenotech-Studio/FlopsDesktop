@@ -16,7 +16,8 @@ const baselineSource = file => execFileSync('git', ['show', `bc471ae:${file}`], 
 const moduleFile = path.join(root, 'main/browserView.js');
 const probeModule = new Module(moduleFile, module);
 probeModule.filename = moduleFile; probeModule.paths = Module._nodeModulePaths(path.dirname(moduleFile));
-probeModule._compile((closeBaseline ? baselineSource('main/browserView.js') : fs.readFileSync(moduleFile, 'utf8')) + '\nmodule.exports.probeWindows = windows;', moduleFile);
+const restoreDelay = process.env.PROBE_RESTORE ? '\nconst install=installNewDocumentScripts; installNewDocumentScripts=async w=>{await new Promise(r=>setTimeout(r,1000));return install(w)};' : '';
+probeModule._compile((closeBaseline ? baselineSource('main/browserView.js') : fs.readFileSync(moduleFile, 'utf8')) + restoreDelay + '\nmodule.exports.probeWindows = windows;', moduleFile);
 const browser = probeModule.exports;
 const cid = 'bookmark-ui-probe', ctx = { origin: 'user', conversationId: cid };
 const cmd = (command, args = {}) => browser.execCommand(command, args, ctx);
@@ -37,7 +38,7 @@ app.whenReady().then(async () => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
     if (req.method === 'OPTIONS') { res.end(); return; }
-    if (process.env.PROBE_ICONS && !req.url.startsWith('/api/')) {
+    if ((process.env.PROBE_ICONS || process.env.PROBE_RESTORE) && !req.url.startsWith('/api/')) {
       if (req.url.startsWith('/icon-')) {
         const size = req.url.includes('large') ? 128 : 16;
         res.setHeader('Content-Type', 'image/svg+xml');
@@ -105,9 +106,30 @@ app.whenReady().then(async () => {
   }
   await cmd('env.identify', { executorId: cid, serverBaseUrl: base, accessToken: 'isolated' });
   await cmd('tab.new');
+  const ghostId = cid + ':win-eeeeeeeeeeeeeeee';
+  if (process.env.PROBE_RESTORE) records.set(ghostId, { window_id:ghostId,executor_id:cid,owner_conversation_id:cid,url:base+'/with-icon-restored',title:'Saved site title' });
   await shell.loadFile(path.join(profile, 'pane.html')); shell.showInactive();
   const js = code => shell.webContents.executeJavaScript(code);
   await until(() => js("document.querySelector('[data-cobrowser-tab].is-active') !== null"));
+  if (process.env.PROBE_RESTORE) {
+    await until(()=>js(`!!document.querySelector('[data-cobrowser-tab="${ghostId}"]')`));
+    assert.equal(browser.probeWindows.has('win-eeeeeeeeeeeeeeee'),false);
+    await js(`document.querySelector('[data-cobrowser-tab="${ghostId}"]').click()`);
+    await until(()=>js(`document.querySelector('[data-cobrowser-tab="${ghostId}"]').classList.contains('is-active')`));
+    const snapshots=[];
+    for(let i=0;i<15;i++){
+      snapshots.push(await js(`(()=>{const t=document.querySelector('[data-cobrowser-tab="${ghostId}"]');return{active:t.classList.contains('is-active'),title:t.querySelector('.browser-tab-label').textContent,icon:t.querySelector('[data-icon-state]').dataset.iconState,address:document.querySelector('.browser-address-input')?.value}})()`));await wait(40);
+    }
+    console.log('restore snapshots',JSON.stringify(snapshots));
+    assert.ok(snapshots.every(s=>s.active&&s.title==='Saved site title'&&s.icon==='loading'));
+    assert.ok(snapshots.every(s=>!s.address?.includes('about:blank')));
+    fs.writeFileSync(path.join(profile,'restoring.png'),(await shell.webContents.capturePage()).toPNG());
+    await until(()=>js(`document.querySelector('[data-cobrowser-tab="${ghostId}"] [data-icon-state]')?.dataset.iconState==='favicon'`));
+    assert.equal(browser.probeWindows.get('win-eeeeeeeeeeeeeeee').view.webContents.getURL(),base+'/with-icon-restored');
+    fs.writeFileSync(path.join(profile,'restored.png'),(await shell.webContents.capturePage()).toPNG());
+    console.log(JSON.stringify({restoreUI:true,profile,snapshots}));
+    browser.destroyAll();shell.destroy();server.close();app.exit(0);return;
+  }
   if (process.env.PROBE_ICONS) {
     const out = path.join(profile, 'screenshots'); fs.mkdirSync(out);
     await cmd('navigate', { new_tab:true, url:base+'/with-icon' });

@@ -1183,7 +1183,7 @@ export default function CobrowserPane({
         faviconUrls: live?.faviconUrls || [],
         loading: !!live?.loading,
         title: (live && live.title) || w.title || "",
-        url: (live && live.url) || w.url || "",
+        url: live?.url && live.url !== 'about:blank' ? live.url : (w.url || live?.requested_url || live?.url || ''),
         ownerConversationId: String(w.owner_conversation_id || ""),
         createdAt: Number(w.created_at || 0),
         // 用户排定的次序（服务端 sort_key）。null = 没排过，按创建时间排在已排序的之后。
@@ -1316,10 +1316,9 @@ export default function CobrowserPane({
   /** 点影子标签：在**当前所选设备**上重开该 URL（同机走 IPC，跨机走中继——sendCmd 已按 isCross 分流）。 */
   const onGhostClick = useCallback(
     async (g) => {
-      if (!g.url) return;
       // 带上 object id：主进程据此把新 session **绑回同一个 tab-object**，而不是新建一个。
       // 不带的话原记录会永远留作影子、旁边再多一个同 URL 的活标签（重复）。
-      await sendCmd("tab.new", { url: g.url, windowId: g.id, ownerConversationId: g.ownerConversationId });
+      await sendCmd("tab.new", { url: g.url, title: g.title, windowId: g.id, ownerConversationId: g.ownerConversationId });
       void fetchServerWindows();
     },
     [sendCmd, fetchServerWindows],
@@ -1342,8 +1341,8 @@ export default function CobrowserPane({
       }
       if (t.isCurrentDevice) {
         // 同一台机器：活着就切前台，没活 session 就按原 objectId 恢复（ensureSession 保证 1:1）。
-        if (t.live) sendCmd("tab.activate", { id: t.localId });
-        else void onGhostClick({ id: t.globalId, url: t.url, ownerConversationId: t.ownerConversationId });
+        if (t.live) sendCmd("tab.activate", { id: t.localId, url: t.url, title: t.title, ownerConversationId: t.ownerConversationId });
+        else void onGhostClick({ id: t.globalId, url: t.url, title: t.title, ownerConversationId: t.ownerConversationId });
         return;
       }
       const renderDeviceId = t.special === "newtab" ? localDeviceId : t.executorId;
@@ -1353,6 +1352,7 @@ export default function CobrowserPane({
         executorId: renderDeviceId,
         windowId: t.globalId,
         url: t.url,
+        title: t.title,
         ownerConversationId: t.ownerConversationId,
       });
     },
@@ -1368,6 +1368,15 @@ export default function CobrowserPane({
   }, [remoteDefaultPage, legacyDefaultPage, localCanHostBrowser, pendingFocus, allTabs, activeId, onTabClick]);
 
   const defaultRestoreRef = useRef(false);
+  // A metadata poll may finish after an empty replica was materialized. Reuse
+  // the activation command; the executor owns idempotence and navigation intent.
+  useEffect(() => {
+    const live = tabs.find(t => t.id === activeId && t.needsRestore);
+    const meta = live && serverWindows.find(w => w.window_id === live.globalId);
+    if (meta?.url && meta.url !== 'about:blank' && meta.url !== HOME_URL) {
+      void sendCmd('tab.activate', { id: live.id, url: meta.url, title: meta.title, ownerConversationId: meta.owner_conversation_id });
+    }
+  }, [tabs, serverWindows, activeId, sendCmd]);
   useEffect(() => {
     if (!paneActive || !serverFetchedAt || stateReadyFor !== `${conversationId}:${targetDeviceId}` ||
         activeId || pendingFocus || defaultRestoreRef.current ||
@@ -1794,6 +1803,7 @@ export default function CobrowserPane({
     (async () => {
       await sendCmd("tab.new", {
         url: p.url,
+        title: p.title,
         windowId: p.windowId,
         ownerConversationId: p.ownerConversationId,
       });
