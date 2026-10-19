@@ -11,14 +11,17 @@ async function main() {
   const app = { getPath: () => dir };
   let server = [{ id: "server-1", url: "https://example.com/", title: "Server", createdAt: 1, updatedAt: 2, folder: null, iconUrl: "" }];
   let online = true;
+  let nextId = 2;
   const fetchImpl = async (url, options = {}) => {
     if (!online) throw new Error("offline");
     if (options.method === "POST") {
       const input = JSON.parse(options.body);
-      const existing = server.find((x) => x.url === input.url || x.id === input.id);
-      const item = existing || { id: "server-2", createdAt: 3 };
+      const existing = server.find((x) => (input.url && x.url === input.url) || x.id === input.id);
+      const item = existing || { id: 'server-' + nextId++, createdAt: 3 };
       Object.assign(item, { url: input.url, title: input.title || input.url, updatedAt: 4, folder: input.folder || null });
       if (input.iconUrl !== undefined) item.iconUrl = input.iconUrl;
+      if (input.type === 'folder') Object.assign(item, { type: 'folder', name: input.name });
+      if (Object.hasOwn(input, 'parentFolderId')) item.parentFolderId = input.parentFolderId;
       if (!existing) server.unshift(item);
       return response({ ok: true, bookmark: item });
     }
@@ -31,7 +34,7 @@ async function main() {
   };
   const make = () => createBookmarkManager({ app, getServer: () => ({ baseUrl: "https://server", token: "t" }), fetchImpl });
   let manager = make();
-  assert.deepStrictEqual((await manager.list()).bookmarks, server, "server list replaces cache");
+  assert.deepStrictEqual((await manager.list()).bookmarks, normalize(server), "server list replaces cache");
   const dedup = await manager.upsert({ url: "https://example.com", title: "Renamed" });
   assert.strictEqual(dedup.bookmarks.length, 1, "duplicate URL does not create a second bookmark");
   assert.strictEqual(dedup.bookmark.id, "server-1");
@@ -68,6 +71,17 @@ async function main() {
 
   const filtered = normalize(cached.bookmarks).filter((x) => `${x.title}\n${x.url}`.toLowerCase().includes("flops"));
   assert.strictEqual(filtered.length, 1, "local title/URL substring search");
+  online = true;
+  const folderA = await manager.upsert({ type: 'folder', name: 'A', parentFolderId: null });
+  const folderB = await manager.upsert({ type: 'folder', name: 'B', parentFolderId: null });
+  assert.equal(folderB.bookmarks.filter(x => x.type === 'folder').length, 2, 'folders without URLs never deduplicate');
+  await manager.upsert({ url: 'https://flops.example/', title: 'Moved', parentFolderId: folderA.bookmark.id });
+  const restart = make().readCache();
+  assert.equal(restart.filter(x => x.type === 'folder').length, 2);
+  assert.equal(restart.find(x => x.url === 'https://flops.example/').parentFolderId, folderA.bookmark.id);
+  const removed = await manager.remove(folderA.bookmark.id);
+  assert.equal(removed.bookmarks.find(x => x.url === 'https://flops.example/').parentFolderId, null);
+  assert.equal(removed.bookmarks.filter(x => x.type === 'folder').length, 1);
 
   const browserView = fs.readFileSync(path.join(__dirname, "..", "main", "browserView.js"), "utf8");
   assert.match(browserView, /case "bookmarks\.open"[\s\S]*createWindow\(/, "open command creates a local WebContentsView");

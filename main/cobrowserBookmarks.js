@@ -7,8 +7,13 @@ function normalize(items) {
   if (!Array.isArray(items)) return [];
   const seen = new Set();
   return items
-    .filter((x) => x && x.id && x.url && !seen.has(String(x.url)) && seen.add(String(x.url)))
-    .map((x) => ({
+    .filter((x) => x && x.id && (x.type === 'folder' || (x.url && !seen.has(String(x.url)) && seen.add(String(x.url)))))
+    .map((x) => x.type === 'folder' ? {
+      id: String(x.id), type: 'folder', name: String(x.name || '未命名文件夹'),
+      parentFolderId: x.parentFolderId ? String(x.parentFolderId) : null,
+      createdAt: Number(x.createdAt || 0), updatedAt: Number(x.updatedAt || 0),
+    } : ({
+      type: 'bookmark', parentFolderId: x.parentFolderId ? String(x.parentFolderId) : null,
       id: String(x.id), url: String(x.url), title: String(x.title || x.url),
       createdAt: Number(x.createdAt || 0), updatedAt: Number(x.updatedAt || 0),
       folder: x.folder == null || x.folder === "" ? null : String(x.folder),
@@ -95,7 +100,7 @@ function createBookmarkManager({ app, getServer, fetchImpl = fetch, timeoutMs = 
       try { data = await res.json(); } catch (error) { if (error.name === 'TimeoutError') throw error; }
       if (!res.ok) throw failure('HTTP_ERROR', res.status);
       if (!data || data.ok === false) throw failure('INVALID_RESPONSE', res.status);
-      if (method === 'POST' && (!data.bookmark?.id || !normalizeBookmarkUrl(data.bookmark?.url))) throw failure('INVALID_RESPONSE', res.status);
+      if (method === 'POST' && (!data.bookmark?.id || (data.bookmark.type === 'folder' ? !data.bookmark.name : !normalizeBookmarkUrl(data.bookmark?.url)))) throw failure('INVALID_RESPONSE', res.status);
       if (method === 'GET' && !Array.isArray(data.bookmarks)) throw failure('INVALID_RESPONSE', res.status);
       if (method === 'DELETE' && data.deleted !== true) throw failure('INVALID_RESPONSE', res.status);
       return data;
@@ -114,17 +119,18 @@ function createBookmarkManager({ app, getServer, fetchImpl = fetch, timeoutMs = 
   };
   const upsert = async (input) => {
     const url = normalizeBookmarkUrl(input?.url);
-    if (!url) return { ok: false, error: "请输入有效的 HTTP/HTTPS 网址" };
+    const isFolder = input?.type === 'folder';
+    if (isFolder ? !String(input.name || '').trim() : !url) return { ok: false, error: isFolder ? "请输入文件夹名称" : "请输入有效的 HTTP/HTTPS 网址" };
     try {
       const data = await request("/api/cobrowser/bookmarks", { method: "POST", body: JSON.stringify({ ...input, url }) });
-      const current = readCache().filter((x) => x.id !== data.bookmark.id && x.url !== data.bookmark.url);
-      return { ok: true, bookmark: data.bookmark, bookmarks: writeCache([data.bookmark, ...current]) };
+      const current = readCache().filter((x) => x.id !== data.bookmark.id && (!data.bookmark.url || x.url !== data.bookmark.url));
+      return { ok: true, bookmark: data.bookmark, bookmarks: writeCache(data.bookmarks || [data.bookmark, ...current]) };
     } catch (e) { return publicError(e, 'save'); }
   };
   const remove = async (id) => {
     try {
-      await request(`/api/cobrowser/bookmarks/${encodeURIComponent(String(id || ""))}`, { method: "DELETE" });
-      return { ok: true, bookmarks: writeCache(readCache().filter((x) => x.id !== String(id || ""))) };
+      const data = await request(`/api/cobrowser/bookmarks/${encodeURIComponent(String(id || ""))}`, { method: "DELETE" });
+      return { ok: true, bookmarks: writeCache(data.bookmarks || readCache().filter((x) => x.id !== String(id || "")).map(x => x.parentFolderId === id ? { ...x, parentFolderId: null } : x)) };
     } catch (e) { return publicError(e, 'delete'); }
   };
   return { list, upsert, remove, readCache };

@@ -61,9 +61,9 @@ app.whenReady().then(async () => {
     if (p.command === 'bookmarks.list') result = { ok: true, bookmarks: records, stale: offline, warning: offline ? 'Not Found' : '' };
     else if (p.command === 'bookmarks.upsert') {
       const item = { ...p.args, id: p.args.id || String(nextId++) };
-      records = [...records.filter(x => x.id !== item.id), item]; result = { ok: true, bookmarks: records };
+      records = [...records.filter(x => x.id !== item.id), item]; result = { ok: true, bookmark: item, bookmarks: records };
     } else if (p.command === 'bookmarks.delete') {
-      records = records.filter(x => x.id !== p.args.id); result = { ok: true, bookmarks: records };
+      records = records.filter(x => x.id !== p.args.id).map(x => x.parentFolderId === p.args.id ? { ...x, parentFolderId: null } : x); result = { ok: true, bookmarks: records };
     } else result = await browser.execCommand(p.command, p.args, { origin: 'user', conversationId: p.conversationId });
     if (['bookmarks.upsert', 'bookmarks.delete'].includes(p.command)) shell.webContents.send('browser:bookmarks-changed', { bookmarks: records });
     return { ok: true, result };
@@ -92,6 +92,59 @@ app.whenReady().then(async () => {
     if (ready) break;
     if (attempt === 99) throw Error('bookmark fixture navigation did not become ready');
     await wait(100);
+  }
+  if (process.env.BOOKMARK_FOLDERS_ONLY === '1') {
+    const folders = ['Nine', 'Three', 'Empty'].map(name => ({ id: name, type: 'folder', name, parentFolderId: null }));
+    records = [...folders, ...Array.from({ length: 13 }, (_, i) => ({ id: 'child-' + i, title: 'Site ' + i, url: `https://example.test/site-${i}`, iconUrl: `https://example.test/icon-${i % 2 ? 'small' : 'large'}.svg`, parentFolderId: i < 10 ? 'Nine' : 'Three' })), { ...page, id: 'legacy' }];
+    shell.webContents.send('browser:bookmarks-changed', { bookmarks: records });
+    await click(shell.webContents, '[aria-label="收藏夹"]'); await wait(400);
+    const view = shell.contentView.children.find(v => v.webContents?.getURL().includes('cobrowser-chrome')), wc = view.webContents;
+    const edit = async (selector, value) => { await wc.executeJavaScript(`(()=>{const e=document.querySelector(${JSON.stringify(selector)});Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,${JSON.stringify(value)});e.dispatchEvent(new Event('input',{bubbles:true}))})()`); await wait(100); };
+    const select = async value => { await wc.executeJavaScript(`(()=>{const e=document.querySelector('select');e.value=${JSON.stringify(value)};e.dispatchEvent(new Event('change',{bubbles:true}))})()`); await wait(100); };
+    for (const theme of ['light', 'dark']) {
+      nativeTheme.themeSource = theme;
+      await shell.webContents.executeJavaScript(`document.documentElement.dataset.theme=${JSON.stringify(theme)}`); await wait(250);
+      assert.equal(await wc.executeJavaScript("document.querySelectorAll('.cbchrome-folder-cell').length"), 27);
+      assert.equal(await wc.executeJavaScript("document.querySelector('[data-id=Nine]').querySelectorAll('.cbchrome-folder-cell .cbchrome-site-icon').length"), 9);
+      assert.equal(await wc.executeJavaScript("document.querySelector('[data-id=Three]').querySelectorAll('.cbchrome-folder-cell .cbchrome-site-icon').length"), 3);
+      assert.equal(await wc.executeJavaScript("document.querySelector('[data-id=Empty]').querySelectorAll('.cbchrome-folder-cell .cbchrome-site-icon').length"), 0);
+      await screenshot(wc, `${theme}-folder-list`);
+      await click(wc, '[data-id=Nine] .cbchrome-bookmark-open'); await wait(150);
+      assert.equal(await wc.executeJavaScript("document.querySelectorAll('.cbchrome-bookmark-row').length"), 10);
+      assert.equal(await wc.executeJavaScript("document.body.innerText.includes('新建文件夹')"), false);
+      await screenshot(wc, `${theme}-folder-inside`);
+      await click(wc, '.cbchrome-breadcrumb button');
+      await wc.executeJavaScript('window.cobrowserChrome.dismiss()');
+      await click(shell.webContents, '.browser-address-star'); await wait(250);
+      assert.equal(await wc.executeJavaScript("document.querySelector('select').value"), '');
+      await screenshot(wc, `${theme}-folder-select`);
+      await select('__new__'); await edit('[aria-label="新文件夹名称"]', 'Draft folder');
+      const m = await wc.executeJavaScript("(()=>{const e=document.querySelector('.cbchrome-bookmark');return [e.clientHeight,e.scrollHeight]})()"); assert.equal(m[0], m[1]);
+      await screenshot(wc, `${theme}-folder-create`);
+      await wc.executeJavaScript('window.cobrowserChrome.dismiss()');
+      await click(shell.webContents, '[aria-label="收藏夹"]'); await wait(200);
+    }
+    await click(wc, '[data-id=Nine] [aria-label="重命名文件夹"]');
+    await edit('[aria-label="文件夹名称"]', 'Renamed'); await click(wc, '.cbchrome-folder-form .primary');
+    assert.equal(records.find(x => x.id === 'Nine').name, 'Renamed');
+    await click(wc, '[data-id=Three] [title="删除"]');
+    assert(records.filter(x => x.id.startsWith('child-') && Number(x.id.slice(6)) >= 10).every(x => x.parentFolderId === null));
+    assert.equal(records.length, 16);
+    await wc.executeJavaScript('window.cobrowserChrome.dismiss()'); await click(shell.webContents, '.browser-address-star'); await wait(250);
+    await select('Nine'); await click(wc, '.cbchrome-action.primary');
+    assert.equal(records.find(x => x.id === 'legacy').parentFolderId, 'Nine');
+    await click(shell.webContents, '.browser-address-star'); await wait(250);
+    assert.equal(await wc.executeJavaScript("document.querySelector('select').value"), 'Nine');
+    await select('__new__'); await edit('[aria-label="新文件夹名称"]', 'Created on save'); await click(wc, '.cbchrome-action.primary');
+    const created = records.find(x => x.name === 'Created on save'); assert(created);
+    assert.equal(records.find(x => x.id === 'legacy').parentFolderId, created.id);
+    await click(shell.webContents, '.browser-address-star'); await wait(250);
+    const viewport = commands.filter(c => c.command === 'view.setBounds').at(-1).args;
+    await cmd('view.setBounds', { ...viewport, width: 320 }); await wait(250);
+    assert.equal(await wc.executeJavaScript('document.documentElement.scrollWidth <= innerWidth'), true);
+    await screenshot(wc, 'folder-editor-narrow');
+    console.log('PASS folders: 9/3/0 mosaic, enter/back, rename/delete preserves children, move, select/create, legacy root, reopen refresh, 320px', out);
+    browser.destroyAll(); shell.destroy(); app.exit(0); return;
   }
   if (process.env.BOOKMARK_BASELINE === '1') {
     await click(shell.webContents, '.browser-address-star'); await wait(500);
@@ -191,7 +244,7 @@ app.whenReady().then(async () => {
       assert.equal(geometry.icon.y + geometry.icon.height / 2, geometry.fields.y + geometry.fields.height / 2);
       const styles = await wc.executeJavaScript(`(()=>{const n=document.querySelector('.cbchrome-input'),u=document.querySelector('.cbchrome-url-input'),b=document.querySelector('.cbchrome-action.primary');return{editable:!u.readOnly,nameBg:getComputedStyle(n).backgroundColor,urlBg:getComputedStyle(u).backgroundColor,nameRadius:getComputedStyle(n).borderRadius,urlRadius:getComputedStyle(u).borderRadius,buttonRadius:getComputedStyle(b).borderRadius,buttonBg:getComputedStyle(b).backgroundColor,urlCursor:u.selectionStart}})()`);
       assert.ok(styles.editable); assert.equal(styles.nameBg, styles.urlBg); assert.equal(styles.nameRadius, styles.urlRadius); assert.equal(styles.buttonRadius, '8px'); assert.equal(styles.urlCursor, 0);
-      const bounds = view.getBounds(); assert.equal(bounds.width, 436); assert.equal(bounds.height, 248);
+      const bounds = view.getBounds(); assert.equal(bounds.width, 436); assert.equal(bounds.height, 340);
       assert.ok(bounds.y + 28 >= toolbar.star.bottom);
       const viewport = commands.filter(c => c.command === 'view.setBounds').at(-1).args;
       assert.ok(Math.abs(bounds.x + 28 - Math.max(viewport.x, toolbar.star.right - 380)) <= 1);

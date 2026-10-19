@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import BookmarkIcon from "./BookmarkIcon";
+import BookmarkFolderIcon from "./BookmarkFolderIcon";
 import { normalizeBookmarkUrl } from "../../main/cobrowserBookmarkUrl";
 import CobrowserSettingsModal from "./CobrowserSettingsModal.jsx";
 
@@ -90,6 +91,16 @@ const CSS = `
 .cbchrome-site-icon img { position: absolute; width: 100%; height: 100%; object-fit: cover; }
 .cbchrome-bookmark-row .cbchrome-site-icon { flex-basis: 28px; width: 28px; height: 28px; border-radius: 6px; font-size: 14px; }
 .cbchrome-bookmark-row .cbchrome-site-icon img { max-width: 100%; max-height: 100%; }
+.cbchrome-folder-icon { box-sizing: border-box; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-rows: repeat(3, minmax(0, 1fr)); gap: 1px; width: 48px; height: 48px; flex: 0 0 48px; padding: 3px; border-radius: 10px; overflow: hidden; background: var(--cbchrome-hover-strong); }
+.cbchrome-folder-cell { display: grid; place-items: center; overflow: hidden; min-width: 0; background: var(--cbchrome-bg-muted); font-size: 8px; }
+.cbchrome-folder-icon .cbchrome-site-icon { width: 100%; height: 100%; min-width: 0; border-radius: 0; font-size: 8px; }
+.cbchrome-folder-icon .cbchrome-site-icon img { width: 100% !important; height: 100% !important; object-fit: cover !important; }
+.cbchrome-folder-picker { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.cbchrome-folder-picker select { flex: 1; min-width: 0; }
+.cbchrome-folder-form, .cbchrome-breadcrumb { display: flex; gap: 6px; align-items: center; margin: 8px 0; min-width: 0; }
+.cbchrome-folder-form .cbchrome-input { flex: 1; min-width: 0; width: 0; }
+.cbchrome-breadcrumb span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cbchrome-bookmark-open { display: flex; flex: 1; align-items: center; gap: 8px; min-width: 0; padding: 0; border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer; }
 .cbchrome-title { height: 28px; display: flex; align-items: center; padding: 0 10px; font-size: 12px; font-weight: 600; }
 .cbchrome-input { box-sizing: border-box; width: 100%; min-width: 0; height: 30px; border: 1px solid transparent; border-radius: 8px; padding: 0 10px; color: var(--cbchrome-text); background: var(--cbchrome-bg-muted); font: inherit; font-size: 12px; outline: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: ltr; }
 .cbchrome-input::placeholder { color: var(--cbchrome-muted); }
@@ -107,10 +118,10 @@ const CSS = `
 .cbchrome-action.cancel { margin-right: auto; background: transparent; color: var(--cbchrome-text); border-color: var(--cbchrome-border-strong); }
 .cbchrome-action.cancel:hover:not(:disabled) { background: var(--cbchrome-hover); }
 .cbchrome-error { margin-top: 8px; color: #b42318; font-size: 11px; }
-.cbchrome-list { display: flex; flex-direction: column; box-sizing: border-box; height: 100%; }
+.cbchrome-list { display: flex; flex-direction: column; box-sizing: border-box; width: calc(100% - 2 * var(--cbchrome-pad, 28px)); height: calc(100% - 2 * var(--cbchrome-pad, 28px)); min-width: 0; }
 .cbchrome-list .cbchrome-input { flex: 0 0 auto; }
 .cbchrome-list-scroll { min-height: 0; overflow: auto; margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--cbchrome-border); }
-.cbchrome-bookmark-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 42px; border: 0; border-radius: 8px; padding: 5px 8px 5px 10px; background: transparent; color: inherit; text-align: left; cursor: pointer; }
+.cbchrome-bookmark-row { box-sizing: border-box; display: flex; align-items: center; gap: 8px; width: 100%; min-height: 42px; border: 0; border-radius: 8px; padding: 5px 8px 5px 10px; background: transparent; color: inherit; text-align: left; cursor: pointer; }
 .cbchrome-bookmark-row:hover { background: var(--cbchrome-hover); }
 .cbchrome-bookmark-copy { min-width: 0; flex: 1; }
 .cbchrome-bookmark-name, .cbchrome-bookmark-url { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -297,6 +308,10 @@ export default function CobrowserChromeRoot() {
   const [bookmarkUrl, setBookmarkUrl] = useState("");
   const [bookmarkIcon, setBookmarkIcon] = useState(null);
   const [bookmarkQuery, setBookmarkQuery] = useState("");
+  const [bookmarkFolder, setBookmarkFolder] = useState('');
+  const [newFolderName, setNewFolderName] = useState('');
+  const [listFolder, setListFolder] = useState(null);
+  const [folderDraft, setFolderDraft] = useState(null);
   const bookmarkTitleRef = useRef(null);
   const bookmarkUrlRef = useRef(null);
   const activePage = (present && present.activePage) || null;
@@ -318,12 +333,18 @@ export default function CobrowserChromeRoot() {
   useEffect(() => {
     if (mode !== "bookmark" && mode !== "bookmarks") return;
     void loadBookmarks();
-  }, [mode, loadBookmarks]);
+  }, [mode, loadBookmarks, present?.openRevision]);
+
+  useEffect(() => {
+    if (listFolder && !bookmarks.some(x => x.id === listFolder && x.type === 'folder')) setListFolder(null);
+  }, [bookmarks, listFolder]);
 
   useEffect(() => {
     if (mode !== "bookmark" || !activePage) return;
     setBookmarkTitle(currentBookmark?.title || activePage.title || activePage.url || "");
     setBookmarkUrl(currentBookmark?.url || activePage.url || "");
+    setBookmarkFolder(currentBookmark?.parentFolderId || '');
+    setNewFolderName('');
     setBookmarkMessage("");
     requestAnimationFrame(() => {
       const titleInput = bookmarkTitleRef.current;
@@ -333,7 +354,7 @@ export default function CobrowserChromeRoot() {
       if (titleInput) titleInput.scrollLeft = 0;
       if (urlInput) urlInput.scrollLeft = 0;
     });
-  }, [mode, activePage?.url, activePage?.title, currentBookmark?.id]);
+  }, [mode, activePage?.url, activePage?.title, currentBookmark?.id, currentBookmark?.parentFolderId, present?.openRevision]);
 
   const saveBookmark = useCallback(async () => {
     if (!activePage?.url) return;
@@ -343,8 +364,18 @@ export default function CobrowserChromeRoot() {
     let sameSite = false;
     try { sameSite = new URL(url).origin === new URL(activePage.url).origin; } catch (_) {}
     try {
+      let parentFolderId = bookmarkFolder || null;
+      if (bookmarkFolder === '__new__') {
+        if (!newFolderName.trim()) { setBookmarkMessage('请输入文件夹名称'); return; }
+        const reply = await core?.browser?.command?.('bookmarks.upsert', { type: 'folder', name: newFolderName.trim(), parentFolderId: null }, groupKey);
+        const folder = reply?.result || reply;
+        if (!folder?.ok || !folder.bookmark?.id) { setBookmarkMessage('文件夹未保存，请重试'); return; }
+        parentFolderId = folder.bookmark.id;
+        setBookmarks(folder.bookmarks || []);
+        setBookmarkFolder(parentFolderId);
+      }
       const res = await core?.browser?.command?.("bookmarks.upsert", {
-        id: currentBookmark?.id, url, title: bookmarkTitle || url,
+        id: currentBookmark?.id, url, title: bookmarkTitle || url, parentFolderId,
         ...(!sameSite ? { iconUrl: "" } : bookmarkIcon !== null ? { iconUrl: bookmarkIcon } : {}),
       }, groupKey);
       const result = res?.result || res;
@@ -352,7 +383,17 @@ export default function CobrowserChromeRoot() {
       setBookmarks(result.bookmarks || []);
       dismiss();
     } catch (_e) { setBookmarkMessage("未保存，请重试"); }
-  }, [core, groupKey, activePage, currentBookmark, bookmarkTitle, bookmarkUrl, bookmarkIcon, dismiss]);
+  }, [core, groupKey, activePage, currentBookmark, bookmarkTitle, bookmarkUrl, bookmarkIcon, bookmarkFolder, newFolderName, dismiss]);
+
+  const saveFolder = async () => {
+    if (!folderDraft?.name.trim()) { setBookmarkMessage('请输入文件夹名称'); return; }
+    try {
+      const reply = await core?.browser?.command?.('bookmarks.upsert', { type: 'folder', id: folderDraft.id, name: folderDraft.name.trim(), ...(folderDraft.id ? {} : { parentFolderId: null }) }, groupKey);
+      const result = reply?.result || reply;
+      if (!result?.ok) { setBookmarkMessage('文件夹未保存，请重试'); return; }
+      setBookmarks(result.bookmarks || []); setFolderDraft(null); setBookmarkMessage('');
+    } catch (_) { setBookmarkMessage('文件夹未保存，请重试'); }
+  };
 
   const deleteBookmark = useCallback(async (item, closeAfter = false) => {
     if (!item) return;
@@ -373,9 +414,10 @@ export default function CobrowserChromeRoot() {
 
   const filteredBookmarks = useMemo(() => {
     const q = bookmarkQuery.trim().toLocaleLowerCase();
-    if (!q) return bookmarks;
-    return bookmarks.filter((x) => `${x.title || ""}\n${x.url || ""}`.toLocaleLowerCase().includes(q));
-  }, [bookmarks, bookmarkQuery]);
+    const items = bookmarks.filter(x => (x.parentFolderId || null) === listFolder);
+    if (!q) return items;
+    return items.filter((x) => `${x.name || x.title || ""}\n${x.url || ""}`.toLocaleLowerCase().includes(q));
+  }, [bookmarks, bookmarkQuery, listFolder]);
 
   const styleTag = <style>{CSS}</style>;
 
@@ -400,6 +442,14 @@ export default function CobrowserChromeRoot() {
           <input ref={bookmarkUrlRef} className="cbchrome-input cbchrome-url-input" value={bookmarkUrl} onChange={(e) => { setBookmarkUrl(e.target.value); setBookmarkMessage(""); }} onFocus={(e) => { e.currentTarget.setSelectionRange(0, 0); e.currentTarget.scrollLeft = 0; }} onBlur={(e) => { e.currentTarget.scrollLeft = 0; }} onKeyDown={(e) => { if (e.key === "Enter") void saveBookmark(); }} spellCheck={false} autoComplete="off" aria-label="网址" placeholder="https://" />
         </div>
       </div>
+      <label className="cbchrome-folder-picker">Folder
+        <select className="cbchrome-input" aria-label="收藏文件夹" value={bookmarkFolder} onChange={e => setBookmarkFolder(e.target.value)}>
+          <option value="">根级</option>
+          {bookmarks.filter(x => x.type === 'folder').map(x => <option key={x.id} value={x.id}>{x.name}</option>)}
+          <option value="__new__">新建文件夹…</option>
+        </select>
+      </label>
+      {bookmarkFolder === '__new__' && <input className="cbchrome-input" aria-label="新文件夹名称" placeholder="文件夹名称" maxLength={256} value={newFolderName} onChange={e => setNewFolderName(e.target.value)} />}
       {bookmarkMessage && <div className="cbchrome-bookmark-status" role="status">{bookmarkMessage}</div>}
       <div className="cbchrome-actions">
         <button className={`cbchrome-action ${currentBookmark ? "danger" : "cancel"}`} type="button" disabled={bookmarkLoading} onClick={() => void removeCurrentBookmark()}>{currentBookmark ? "删除" : "取消"}</button>
@@ -410,17 +460,22 @@ export default function CobrowserChromeRoot() {
 
   if (mode === "bookmarks") {
     return <>{styleTag}<div className="cbchrome-pad" onMouseDown={dismiss} /><div className="cbchrome-menu cbchrome-list">
-      <div className="cbchrome-title">收藏夹</div>
+      <div className="cbchrome-breadcrumb">{listFolder && <button className="cbchrome-action" onClick={() => { setListFolder(bookmarks.find(x => x.id === listFolder)?.parentFolderId || null); setBookmarkQuery(''); setFolderDraft(null); }}>返回</button>}<span>{listFolder ? bookmarks.find(x => x.id === listFolder)?.name : '收藏夹'}</span>
+        {!listFolder && <button className="cbchrome-action" onClick={() => setFolderDraft({ name: '' })}>新建文件夹</button>}</div>
+      {folderDraft && <div className="cbchrome-folder-form"><input className="cbchrome-input" aria-label="文件夹名称" maxLength={256} value={folderDraft.name} onChange={e => setFolderDraft({ ...folderDraft, name: e.target.value })} onKeyDown={e => { if (e.key === 'Enter') void saveFolder(); }} /><button className="cbchrome-action" onClick={() => setFolderDraft(null)}>取消</button><button className="cbchrome-action primary" onClick={() => void saveFolder()}>确认</button></div>}
       <input className="cbchrome-input" autoFocus value={bookmarkQuery} onChange={(e) => setBookmarkQuery(e.target.value)} placeholder="搜索标题或网址" />
       {bookmarkMessage ? <div className="cbchrome-error">{bookmarkMessage}</div> : null}
       <div className="cbchrome-list-scroll">
         {bookmarkLoading && !bookmarks.length ? <div className="cbchrome-url">正在加载…</div> : null}
         {!bookmarkLoading && !filteredBookmarks.length ? <div className="cbchrome-url">没有匹配的收藏</div> : null}
-        {filteredBookmarks.map((item) => <button key={item.id} type="button" className="cbchrome-bookmark-row" onClick={() => void core?.browser?.command?.("bookmarks.open", { url: item.url }, groupKey)}>
-          <BookmarkIcon url={item.url} iconUrl={item.iconUrl} />
-          <span className="cbchrome-bookmark-copy"><span className="cbchrome-bookmark-name">{item.title || item.url}</span><span className="cbchrome-bookmark-url">{item.url}</span></span>
-          <span className="cbchrome-delete" role="button" tabIndex={0} title="删除" onClick={(e) => { e.stopPropagation(); void deleteBookmark(item); }}>×</span>
-        </button>)}
+        {filteredBookmarks.map((item) => <div key={item.id} className="cbchrome-bookmark-row" data-id={item.id}>
+          <button type="button" className="cbchrome-bookmark-open" onClick={() => item.type === 'folder' ? (setListFolder(item.id), setBookmarkQuery(''), setFolderDraft(null)) : void core?.browser?.command?.("bookmarks.open", { url: item.url }, groupKey)}>
+            {item.type === 'folder' ? <BookmarkFolderIcon folder={item} items={bookmarks} /> : <BookmarkIcon url={item.url} iconUrl={item.iconUrl} />}
+            <span className="cbchrome-bookmark-copy"><span className="cbchrome-bookmark-name">{item.name || item.title || item.url}</span><span className="cbchrome-bookmark-url">{item.type === 'folder' ? `${bookmarks.filter(x => x.parentFolderId === item.id).length} 项` : item.url}</span></span>
+          </button>
+          {item.type === 'folder' && <button className="cbchrome-delete" aria-label="重命名文件夹" title="重命名" onClick={() => setFolderDraft({ id: item.id, name: item.name })}>✎</button>}
+          <button className="cbchrome-delete" aria-label={item.type === 'folder' ? '删除文件夹（内容移回根级）' : '删除收藏'} title="删除" onClick={() => void deleteBookmark(item)}>×</button>
+        </div>)}
       </div>
     </div></>;
   }

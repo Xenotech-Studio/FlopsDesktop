@@ -2471,7 +2471,7 @@ const CHROME_MENU_BASE_H = 88; // ⋮ 菜单：缩放一行 + 分隔线 + 设置
 // 3×30 + 9 + 30 + 上下 padding —— 这条 view 是透明的，覆盖多大就吃多大点击，不能给多。
 const CHROME_PROXY_H = 3 * 30 + 9 + 30 + 12;
 const CHROME_BOOKMARK_W = 380;
-const CHROME_BOOKMARK_H = 192;
+const CHROME_BOOKMARK_H = 284;
 const CHROME_BOOKMARKS_W = 420;
 const CHROME_BOOKMARKS_H = 480;
 const CHROME_MENU_MARGIN = 8; // 菜单距视口右缘
@@ -3008,6 +3008,7 @@ function sendChromePresent() {
   // 所以这里也不再推它的开关/形态。
   const payload = {
     mode: chromeView.mode,
+    openRevision: chromeView.openRevision || 0,
     zoom: cobrowserZoom,
     groupKey: chromeView.gkey || "",
     shadowPad: CHROME_SHADOW_PAD, // 页面按它内缩菜单本体（见 chromeBoundsFor）
@@ -3088,6 +3089,7 @@ function applyChromeBounds(rect) {
 
 function showChromeView(gkey, mode) {
   ensureChromeView();
+  chromeView.openRevision = (chromeView.openRevision || 0) + 1;
   if (gkey) chromeView.gkey = gkey;
   chromeView.mode = ["settings", "proxy", "bookmark", "bookmarks"].includes(mode) ? mode : "menu";
   chromeView.visible = true;
@@ -7025,7 +7027,7 @@ async function runCommand(command, a, gkey, ctx) {
     case "bookmarks.list":
       return bookmarkManager.list();
     case "bookmarks.upsert": {
-      const res = await bookmarkManager.upsert({ id: a.id, url: a.url, title: a.title, folder: a.folder, ...(a.iconUrl != null ? { iconUrl: safeIconUrl(a.iconUrl) } : {}) });
+      const res = await bookmarkManager.upsert({ id: a.id, type: a.type, name: a.name, url: a.url, title: a.title, folder: a.folder, ...(Object.hasOwn(a, 'parentFolderId') ? { parentFolderId: a.parentFolderId } : {}), ...(a.iconUrl != null ? { iconUrl: safeIconUrl(a.iconUrl) } : {}) });
       if (res.ok) broadcastBookmarksChanged(res.bookmarks);
       return res;
     }
