@@ -1,6 +1,7 @@
 // Real React pane/native views; isolated HTTP meta with deliberately delayed ACK.
 // electron scripts/test-cobrowser-newtab-tab-continuity.js --user-data-dir=/tmp/flops-probe-<uuid>
-const { app, BrowserWindow, ipcMain, webContents } = require('electron');
+// PROBE_ICONS=1 exercises tab favicons/spinners; PROBE_REAL_SITES=1 also visits Bilibili/GitHub.
+const { app, BrowserWindow, ipcMain, webContents, nativeTheme } = require('electron');
 const fs = require('node:fs'), path = require('node:path'), http = require('node:http');
 const assert = require('node:assert/strict');
 const profile = app.commandLine.getSwitchValue('user-data-dir');
@@ -26,7 +27,7 @@ for (const [channel, value] of Object.entries({ 'app:getVersion': 'probe', 'core
   'core:settings:getCobrowserWebApiGrants': [], 'core:settings:getCobrowserTrustedInsecureOrigins': [],
   'core:settings:getCobrowserDevtoolsEnhanced': false })) ipcMain.handle(channel, () => value);
 app.on('window-all-closed', () => {});
-setTimeout(() => app.exit(2), 120000).unref();
+setTimeout(() => app.exit(2), process.env.PROBE_REAL_SITES ? 240000 : 120000).unref();
 let shell, server, base, serial = 0;
 let rejectNextOpen = false, legacyNextOpen = false;
 let rejectNextClose = false;
@@ -36,6 +37,18 @@ app.whenReady().then(async () => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
     if (req.method === 'OPTIONS') { res.end(); return; }
+    if (process.env.PROBE_ICONS && !req.url.startsWith('/api/')) {
+      if (req.url.startsWith('/icon-')) {
+        const size = req.url.includes('large') ? 128 : 16;
+        res.setHeader('Content-Type', 'image/svg+xml');
+        res.end(`<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}"><rect width="100%" height="100%" fill="#18a6c9"/><text x="25%" y="75%" font-size="${size*.7}" fill="white">F</text></svg>`); return;
+      }
+      if (req.url.startsWith('/slow')) { await wait(2200); res.end('slow'); return; }
+      if (req.url === '/favicon.ico') { res.writeHead(404); res.end(); return; }
+      const icons = req.url.includes('with-icon');
+      res.setHeader('Content-Type', 'text/html');
+      res.end(`<title>${icons ? 'Favicon site' : 'No favicon'}</title>${icons ? '<link rel="icon" sizes="16x16" href="/icon-small.svg"><link rel="icon" sizes="128x128" href="/icon-large.svg">' : ''}<h1>Icon fixture</h1><img src="/slow-image">`); return;
+    }
     let raw = ''; for await (const chunk of req) raw += chunk;
     const body = raw ? JSON.parse(raw) : {};
     let data = { ok: true };
@@ -95,6 +108,81 @@ app.whenReady().then(async () => {
   await shell.loadFile(path.join(profile, 'pane.html')); shell.showInactive();
   const js = code => shell.webContents.executeJavaScript(code);
   await until(() => js("document.querySelector('[data-cobrowser-tab].is-active') !== null"));
+  if (process.env.PROBE_ICONS) {
+    const out = path.join(profile, 'screenshots'); fs.mkdirSync(out);
+    await cmd('navigate', { new_tab:true, url:base+'/with-icon' });
+    await until(async()=> (await cmd('get_state')).tabs.some(t=>t.faviconUrls?.length));
+    const tab = (await cmd('get_state')).tabs.find(t=>t.faviconUrls?.length);
+    const page = browser.probeWindows.get(tab.id).view.webContents;
+    assert.ok(tab.faviconUrls[0].includes('large'), 'largest decoded favicon first');
+    const iconState = () => js("document.querySelector('[data-cobrowser-tab].is-active [data-icon-state]')?.dataset.iconState");
+    const shot = async name => { await wait(80); fs.writeFileSync(path.join(out,name+'.png'), (await shell.webContents.capturePage()).toPNG()); };
+    for (const theme of ['light','dark']) {
+      nativeTheme.themeSource=theme;
+      await js(`document.documentElement.setAttribute('data-theme','${theme}')`);
+      await until(async()=>await iconState()==='favicon'); await shot(theme+'-favicon');
+      page.reload();
+      await until(async()=>await iconState()==='loading-icon'); await shot(theme+'-loading-icon');
+      const geometry = await js(`(()=>{const el=document.querySelector('.is-active .cobrowser-tab-site-icon');const img=el.querySelector('.cobrowser-tab-site-image');const ring=el.querySelector('.cobrowser-tab-loading-ring');return {box:el.getBoundingClientRect().width,ring:ring.offsetWidth,image:img.getBoundingClientRect().width,radius:getComputedStyle(img).borderRadius}})()`);
+      assert.equal(geometry.box,16); assert.equal(geometry.ring,16); assert.ok(Math.abs(geometry.image-11.2)<.1); assert.equal(geometry.radius,'50%');
+      await until(async()=>await iconState()==='favicon');
+      // Fetch and iframe navigation must not start the top-level spinner.
+      await page.executeJavaScript(`void fetch('/slow-fetch');const f=document.createElement('iframe');f.src='/slow-frame';document.body.append(f)`);
+      for(let i=0;i<8;i++){ await wait(100);assert.equal((await cmd('get_state')).tabs.find(t=>t.id===tab.id).loading,false); }
+      // Cross-origin navigation clears the old site's image immediately.
+      void page.loadURL(base.replace('127.0.0.1','localhost')+'/no-icon').catch(()=>{});
+      await until(async()=>await iconState()==='loading'); await shot(theme+'-loading');
+      await until(async()=>await iconState()==='default'); await shot(theme+'-default');
+      void page.loadURL(base+'/with-icon').catch(()=>{});
+      await until(async()=>await iconState()==='favicon');
+    }
+    // The shell has a separate session: simulate a URL that decoded on the page
+    // but cannot be fetched by the tab strip, and verify the next candidate wins.
+    await shell.webContents.session.clearCache();
+    let blockedIcons=0;
+    shell.webContents.session.webRequest.onBeforeRequest({urls:[base+'/icon-large.svg*']}, (_d, done)=>{blockedIcons++;done({cancel:true});});
+    await page.loadURL(base.replace('127.0.0.1','localhost')+'/no-icon');
+    await page.loadURL(base+'/with-icon');
+    await wait(600);
+    // Chromium may report only its preferred URL. Exercise the multi-candidate
+    // event contract explicitly, with the smaller URL first to test ranking too.
+    page.emit('page-favicon-updated', {}, [base+'/icon-small.svg?shell-failure=1',base+'/icon-large.svg?shell-failure=1']);
+    await until(async()=> (await cmd('get_state')).tabs.find(t=>t.id===tab.id).faviconUrls.length===2);
+    try { await until(()=>js("document.querySelector('.is-active .cobrowser-tab-site-image img')?.src.includes('icon-small')")); }
+    catch(e){console.log('fallback-debug', {blockedIcons,tab:(await cmd('get_state')).tabs.find(t=>t.id===tab.id),ui:await js("document.querySelector('[data-cobrowser-tab].is-active').outerHTML")});throw e;}
+    assert.equal(await js("/Not Found|internal error/.test(document.body.innerText)"),false);
+    assert.ok(blockedIcons > 0);
+    shell.webContents.session.webRequest.onBeforeRequest({urls:[base+'/icon-*']}, (_d,done)=>done({cancel:true}));
+    page.emit('page-favicon-updated', {}, [base+'/icon-small.svg?all-fail=1',base+'/icon-large.svg?all-fail=1']);
+    await until(async()=> (await cmd('get_state')).tabs.find(t=>t.id===tab.id).faviconUrls[0]?.includes('all-fail'));
+    await until(async()=>await iconState()==='default');
+    shell.webContents.session.webRequest.onBeforeRequest(null);
+    void page.loadURL(base+'/no-icon?stop').catch(()=>{});
+    await until(async()=> (await cmd('get_state')).tabs.find(t=>t.id===tab.id).loading);
+    page.stop();
+    await until(async()=> !(await cmd('get_state')).tabs.find(t=>t.id===tab.id).loading);
+    assert.equal((await cmd('get_state')).tabs.find(t=>t.id===tab.id).faviconUrls.length,0);
+    if (process.env.PROBE_REAL_SITES) {
+      for(const url of ['https://www.bilibili.com','https://github.com','about:blank']) {
+        const states=[];const timer=setInterval(()=>{const w=browser.probeWindows.get(tab.id);states.push({loading:w.documentLoading,icons:w.faviconUrls,url:w.url})},100);
+        await Promise.race([page.loadURL(url).catch(e=>console.log('site load',url,e.message)),wait(40000)]);
+        await wait(2800);clearInterval(timer);
+        await shot('real-'+new URL(url).hostname.replaceAll('.','-'));
+        console.log(JSON.stringify({url,states}));
+        if(url.includes('bilibili') && browser.probeWindows.get(tab.id).faviconUrls?.length) {
+          for (const theme of ['light','dark']) {
+            nativeTheme.themeSource=theme;await js(`document.documentElement.setAttribute('data-theme','${theme}')`);
+            page.reload();await until(async()=>await iconState()==='loading-icon');await shot(theme+'-bilibili-loading-icon');
+            await Promise.race([until(async()=>await iconState()==='favicon'),wait(10000)]);
+            await shot(theme+'-bilibili-favicon');
+          }
+        }
+        page.stop();
+      }
+    }
+    console.log(JSON.stringify({icons:true,profile,out,checks:['16px ring / 11.2px circular inset','largest decoded candidate','XHR and iframe excluded','failed candidate fallback','all failed default','stop clears loading','cross-document icon reset']}));
+    browser.destroyAll();shell.destroy();server.close();app.exit(0);return;
+  }
   if (process.env.PROBE_CLOSE) {
     await wait(500);
     for (let i = 0; i < 6; i++) await cmd('navigate', { new_tab: true, url: base + '/close-' + i });

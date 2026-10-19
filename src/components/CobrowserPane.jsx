@@ -1,8 +1,9 @@
 import ExternalReferenceCard from "./ExternalReferenceCard";
+import CobrowserTabIcon from "./CobrowserTabIcon";
 import { webApiGranted, webApiGrantSelection } from "../../main/cobrowserWebApiGrants.js";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, Monitor, MonitorOff, AtSign, MoreVertical, Minus, LocateFixed, LocateOff, Network, KeyRound, Star, LibraryBig } from "lucide-react";
+import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, MonitorOff, AtSign, MoreVertical, Minus, LocateFixed, LocateOff, Network, KeyRound, Star, LibraryBig } from "lucide-react";
 import CobrowserRelayStats, { createRelayStats, recordRelayFrame, measureRelayRequest } from "./CobrowserRelayStats.jsx";
 import { supportsRelayVp9, createRelayVideoDecoder } from "../lib/cobrowserVideo.js";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
@@ -1179,6 +1180,8 @@ export default function CobrowserPane({
         isCurrentDevice: special ? !!localDeviceId && targetDeviceId === localDeviceId : eid === String(targetDeviceId || ""),
         live: !!live,
         metaSyncedAt: live?.metaSyncedAt,
+        faviconUrls: live?.faviconUrls || [],
+        loading: !!live?.loading,
         title: (live && live.title) || w.title || "",
         url: (live && live.url) || w.url || "",
         ownerConversationId: String(w.owner_conversation_id || ""),
@@ -1234,6 +1237,8 @@ export default function CobrowserPane({
         isCurrentDevice: t.special === "newtab" ? targetDeviceId === localDeviceId : true,
         live: true,
         metaSyncedAt: t.metaSyncedAt,
+        faviconUrls: t.faviconUrls || [],
+        loading: !!t.loading,
         title: t.title || "",
         url: (!t.url || t.url === "about:blank") ? (t.requested_url || t.url || "") : t.url,
         ownerConversationId: String(conversationId || ""),
@@ -2861,9 +2866,8 @@ export default function CobrowserPane({
                   所以这里没有分行、没有设备徽标、没有二等公民样式，点哪个就打开哪个。
 
                   平级不等于长得一模一样。两个正交的视觉通道各表达一件事，互不侵占：
-                    · **图标 = 这个标签跑在哪儿**。本地快通路（同执行端，原生 WebContentsView 直接
-                      上屏）用地球仪；跑在另一台执行端上（画面走中继帧）用显示器图标。这是用户
-                      需要知道的事实：它决定跟手程度与画质，而不是把标签分成三六九等。
+                    · 本机显示网站 favicon 和主文档加载环；默认页/无图标回退地球仪。
+                      远端暂保留显示器图标，不把缺失的实时状态猜成加载完成。
                     · **虚线 + 降透明 = 还没加载**。＝我们确知它此刻没有活 session（只有当前正在
                       驱动的那台执行端能给出这个事实），点一下按原 URL 加载回来，与浏览器丢弃
                       休眠标签后重新加载同理。 */}
@@ -2932,11 +2936,7 @@ export default function CobrowserPane({
                     }}
                     title={[state, where, t.url || t.title || ""].filter(Boolean).join("\n")}
                   >
-                    {nearby ? (
-                      <Globe size={13} className="browser-tab-icon" aria-hidden />
-                    ) : (
-                      <Monitor size={13} className="browser-tab-icon" aria-hidden />
-                    )}
+                    <CobrowserTabIcon local={nearby} newtab={t.special === 'newtab'} loading={t.loading} urls={t.faviconUrls} />
                     {agentHere ? <span className="browser-tab-agent-dot" aria-label="Agent 正在用这个标签页" /> : null}
                     {/* 标题没到就显示 Untitled（不退回 URL）：等宽标签下，一格里塞半截 URL 既读不出
                         是什么站、又会在标题到达时整格文字跳变。URL 仍在 title 悬浮提示里，随时可查。 */}

@@ -7049,6 +7049,33 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.cobrowser-tab-site-icon {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  color: var(--color-text-muted, #737373);
+}
+.cobrowser-tab-site-image { width: 100%; height: 100%; overflow: hidden; }
+.cobrowser-tab-site-image img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.cobrowser-tab-site-icon.is-loading .cobrowser-tab-site-image {
+  transform: scale(0.7);
+  border-radius: 50%;
+}
+.cobrowser-tab-loading-ring {
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  border: 1.5px solid color-mix(in srgb, currentColor 22%, transparent);
+  border-top-color: currentColor;
+  border-right-color: currentColor;
+  border-radius: 50%;
+  animation: cobrowser-tab-loading 0.8s linear infinite;
+}
+@keyframes cobrowser-tab-loading { to { transform: rotate(360deg); } }
 .browser-tab-close {
   flex: 0 0 auto;
   display: inline-flex;

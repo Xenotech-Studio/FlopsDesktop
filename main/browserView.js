@@ -65,6 +65,7 @@ const externalRequests = createExternalReferenceRequests({
 const { consumedNewtabs, consumeNewtab } = require("./cobrowserNewtabConsumption");
 const cobrowserProxy = require("./cobrowserProxy");
 const { createBookmarkManager, safeIconUrl } = require("./cobrowserBookmarks");
+const { rankedFavicons } = require("./tabFavicons");
 const videoCodec = require("./cobrowserCodec");
 const { logView } = require("./cobrowserViewLog");
 const { DEFER_PLAYBACK_JS, RELEASE_PLAYBACK_JS } = require("./cobrowserPlayback");
@@ -3426,7 +3427,7 @@ function windowSummary(win, conv) {
     const wc = win.view.webContents;
     title = wc.getTitle() || "";
     url = publicPageUrl(wc.getURL() || "");
-    loading = wc.isLoading();
+    loading = !!win.documentLoading;
     // navigationHistory 是新 API，旧 Electron 上取 wc 自身的同名方法（与 get_state 同款兜底）。
     canGoBack = wc.navigationHistory ? wc.navigationHistory.canGoBack() : wc.canGoBack();
     canGoForward = wc.navigationHistory ? wc.navigationHistory.canGoForward() : wc.canGoForward();
@@ -3437,6 +3438,7 @@ function windowSummary(win, conv) {
     metaSyncedAt: win._syncedAt || 0,
     metaSyncError: win._metaSyncError || "",
     iconCandidates: win.iconCandidates || [],
+    faviconUrls: win.faviconUrls || [],
     special: win.special || "",
     title,
     url,
@@ -3964,6 +3966,19 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   windows.set(id, win);
 
   const wc = view.webContents;
+  win.documentLoading = wc.isLoadingMainFrame(); // adopted window.open guests may already be navigating
+  wc.on('page-favicon-updated', async (_event, urls) => {
+    const seq = win._navSeq;
+    const pageUrl = wc.getURL();
+    const request = win._faviconRequest = (win._faviconRequest || 0) + 1;
+    try {
+      const ranked = await rankedFavicons(wc, urls);
+      if (wc.isDestroyed() || wc.getURL() !== pageUrl || seq !== win._navSeq || request !== win._faviconRequest) return;
+      win.faviconUrls = ranked;
+      win._faviconPageUrl = pageUrl;
+      broadcastWindowConvs(id);
+    } catch { /* navigation/destruction or unavailable icons: silent fallback */ }
+  });
   // Local home document only; neither websites nor subframes can read the collection.
   wc.ipc.handle("browser:homeBookmarks", (event, action, url) => {
     if (event.senderFrame !== wc.mainFrame || wc.getURL() !== homePageUrl()) return null;
@@ -4014,7 +4029,11 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   } catch (_e) {}
 
   wc.on("destroyed", () => externalRequests.abort(win.id, true));
-  wc.on("render-process-gone", () => externalRequests.abort(win.id, true));
+  wc.on("render-process-gone", () => {
+    externalRequests.abort(win.id, true);
+    win.documentLoading = false;
+    broadcastWindowConvs(id);
+  });
 
   // 被动窗口：站点 window.open / target=_blank → 不弹独立 OS 窗口，纳入注册表作为“被动窗口”，
   // 客观归属本机，主观第一归属沿用父窗的 owner 对话；挂进窗口列，按 disposition 决定是否前台。
@@ -4113,10 +4132,16 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   wc.on("did-start-navigation", (details) => {
     const d = details && typeof details === "object" ? details : {};
     if (d.isMainFrame === false || d.isSameDocument) return;
+    // Retain a known icon on reload, not on another document (even same origin).
+    try {
+      if (new URL(d.url).href !== win._faviconPageUrl || !/^https?:/.test(d.url)) win.faviconUrls = [];
+    } catch { win.faviconUrls = []; }
+    win.documentLoading = true;
     win.iconCandidates = [];
     externalRequests.abort(win.id);
     win._lastNavStartAt = nowMs();
     win._navSeq += 1;
+    broadcastWindowConvs(id);
   });
   wc.on("did-navigate", (_e, navUrl) => {
     const u = String(navUrl || "");
@@ -4126,9 +4151,12 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   });
   wc.on("did-navigate-in-page", onNav);
   wc.on("did-navigate-in-page", () => wc.send("browser:requestIcons"));
-  wc.on("did-start-loading", onNav);
-  wc.on("did-stop-loading", onNav);
-  wc.on("did-finish-load", onNav);
+  wc.on("did-start-loading", () => {
+    if (wc.isLoadingMainFrame()) win.documentLoading = true;
+    onNav();
+  });
+  wc.on("did-stop-loading", () => { win.documentLoading = false; onNav(); });
+  wc.on("did-finish-load", () => { win.documentLoading = false; onNav(); });
   wc.on("dom-ready", () => releasePresentedPlayback(win));
   wc.on("did-frame-finish-load", () => releasePresentedPlayback(win));
 
