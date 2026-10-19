@@ -28,27 +28,50 @@
     return { transparent: transparent / 1024 >= 0.2 || edge / 124 >= 0.5, luminance,
       needsBacking: weight > 0 && (transparent / 1024 >= 0.2 || edge / 124 >= 0.5) && luminance < 0.42 };
   }
-  async function decode(src) {
+  async function decode(src, isDark) {
     return new Promise((resolve, reject) => {
-      const img = new Image(), timer = setTimeout(() => reject(Error('image timeout')), 4500);
-      img.onload = () => { clearTimeout(timer); let analysis = {}; try { analysis = measure(img); } catch {} resolve({ src, width: img.naturalWidth, height: img.naturalHeight, ...analysis }); };
-      img.onerror = () => { clearTimeout(timer); reject(Error('image unavailable')); };
+      const img = new Image();
+      const clean = () => { clearTimeout(timer); img.remove(); img.onload = img.onerror = null; };
+      const timer = setTimeout(() => { clean(); reject(Error('image timeout')); }, 4500);
+      // Embedded SVG media queries use the embedding element's color-scheme.
+      // Attach explicitly: detached Image defaults can differ from product theme.
+      img.style.cssText = `position:fixed;left:-10000px;top:0;visibility:hidden;color-scheme:${isDark ? 'dark' : 'light'}`;
+      document.body.append(img);
+      img.onload = () => {
+        try {
+          // Canvas reads the image element's computed embedding scheme. Flush
+          // styles before drawing (cached SVGs can load before a layout tick).
+          getComputedStyle(img).colorScheme;
+          const analysis = measure(img);
+          let rendered = src;
+          if (/^data:image\/svg\+xml/i.test(src)) {
+            const canvas = document.createElement('canvas');
+            const scale = Math.min(1, 512 / Math.max(img.naturalWidth, img.naturalHeight));
+            canvas.width = Math.max(1, Math.round(img.naturalWidth * scale)); canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+            canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+            rendered = canvas.toDataURL(); // Freeze the SAME theme pixels that were measured.
+          }
+          resolve({ src: rendered, width: img.naturalWidth, height: img.naturalHeight, ...analysis });
+        } catch { resolve({ src, width: img.naturalWidth, height: img.naturalHeight }); }
+        finally { clean(); }
+      };
+      img.onerror = () => { clean(); reject(Error('image unavailable')); };
       img.referrerPolicy = 'no-referrer'; img.src = src;
     });
   }
-  async function resolve(url, pageUrl, isDark, transport) {
-    const key = JSON.stringify([url, pageUrl, isDark]);
+  async function resolve(url, pageUrl, isDark, transport, purpose = 'bookmark') {
+    const key = JSON.stringify([url, pageUrl, isDark, purpose]);
     if (cache.has(key)) return cache.get(key);
     const task = (async () => {
-      let result; try { result = await transport?.({ url, pageUrl, dark: isDark }); } catch {}
+      let result; try { result = await transport?.({ url, pageUrl, dark: isDark, purpose }); } catch {}
       for (const item of result?.candidates || []) {
         if (!item.data) continue;
-        try { return { ...await decode(item.data), url: item.url }; } catch {}
+        try { return { ...await decode(item.data, isDark), url: item.url, colorScheme: isDark ? 'dark' : 'light' }; } catch {}
       }
-      return { ...await decode(url), url }; // original loading/fallback remains available offline
+      return { ...await decode(url, isDark), url, colorScheme: isDark ? 'dark' : 'light' }; // original loading/fallback remains available offline
     })();
     cache.set(key, task); if (cache.size > 128) cache.delete(cache.keys().next().value);
-    try { return await task; } catch (e) { cache.delete(key); throw e; }
+    try { return await task; } catch (e) { if (cache.get(key) === task) cache.delete(key); throw e; }
   }
   return { dark, observeTheme, measure, resolve, invalidate: () => cache.clear(), backing: '#f2f2f2' };
 });

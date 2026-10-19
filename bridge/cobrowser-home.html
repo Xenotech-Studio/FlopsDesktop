@@ -135,8 +135,11 @@
           const src = urls[index++];
           if (!src) return;
           try {
-            const image = await siteIconPresentation.resolve(src, item.url, siteIconPresentation.dark(), bridge.iconAsset);
+            const theme = siteIconPresentation.dark();
+            const image = await siteIconPresentation.resolve(src, item.url, theme, bridge.iconAsset);
+            if (!icon.isConnected || theme !== siteIconPresentation.dark()) return;
             const img = new Image(); img.alt = ''; img.referrerPolicy = 'no-referrer'; img.src = image.src;
+            img.style.colorScheme = image.colorScheme;
             const large = Math.min(image.width, image.height) >= 96;
             if (!large) { const scale = Math.min(1, 32 / Math.max(image.width, image.height)); img.style.width = image.width * scale + 'px'; img.style.height = image.height * scale + 'px'; img.style.objectFit = 'contain'; }
             const backing = siteIconPresentation.dark() && image.needsBacking;
@@ -154,7 +157,7 @@
       try { const data = await bridge.list(); if (current === revision) render(data); } catch (_) {}
     }
     if (bridge) {
-      siteIconPresentation.observeTheme(() => render({ bookmarks: collection }));
+      siteIconPresentation.observeTheme(() => { siteIconPresentation.invalidate(); render({ bookmarks: collection }); });
       bridge.onIconVariants?.(() => { siteIconPresentation.invalidate(); render({ bookmarks: collection }); });
       bridge.onChanged(data => { revision++; render(data); });
       (async () => { const current = revision; try { const data = await bridge.cache(); if (current === revision) render(data); } catch (_) {} await refresh(); })();

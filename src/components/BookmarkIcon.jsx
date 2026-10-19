@@ -17,7 +17,7 @@ export default function BookmarkIcon({ url, iconUrl, candidates = [], onResolved
   const scale = ready ? Math.min(1, 32 / Math.max(image.width, image.height)) : 1;
   return <span className="cbchrome-site-icon" style={{ backgroundColor: image?.backing }} data-icon-backing={!!image?.backing}
     aria-label={hostname ? `${hostname} 图标` : '网站图标'} data-icon-kind={ready ? large ? 'large' : 'favicon' : 'placeholder'}>
-    {ready ? <img src={image.src} data-icon-url={image.url} alt="" referrerPolicy="no-referrer" draggable={false} style={!large ? { width: image.width * scale, height: image.height * scale, objectFit: 'contain' } : undefined} />
+    {ready ? <img src={image.src} data-icon-url={image.url} alt="" referrerPolicy="no-referrer" draggable={false} style={{ colorScheme: image.colorScheme, ...(!large ? { width: image.width * scale, height: image.height * scale, objectFit: 'contain' } : {}) }} />
       : <span>{hostname.charAt(0).toUpperCase() || '☆'}</span>}
   </span>;
 }

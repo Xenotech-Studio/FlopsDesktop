@@ -40,11 +40,12 @@ app.whenReady().then(async()=>{
   browser.configure({getMainWindow:()=>shell,appRoot:root});browser.registerIpcHandlers(ipcMain);
   ipcMain.on('localSettings:hydrate',e=>{e.returnValue={}});
   await cmd('env.identify',{executorId:'icon-probe',serverBaseUrl:base,accessToken:'isolated'});
+  nativeTheme.themeSource='dark';
   const tab=await cmd('tab.new',{url:base+'/variant'});
   await until(async()=> (await cmd('get_state')).tabs.find(t=>t.id===tab.id)?.iconCandidates?.some(x=>x.endsWith('icon-default.svg')));
   // DOM metadata is persisted as URL references only; no manual registry seeding.
-  await until(()=>{try{return JSON.parse(fs.readFileSync(path.join(profile,'site-icon-variants.json')))[base+'/variant']?.includes(base+'/icon-dark.svg')}catch{return false}});
-  assert.ok(JSON.parse(fs.readFileSync(path.join(profile,'site-icon-variants.json')))[base+'/variant'].includes(base+'/icon-dark.svg'));
+  await until(()=>{try{return JSON.parse(fs.readFileSync(path.join(profile,'site-icon-variants.json')))[base+'/variant']?.dark?.includes(base+'/icon-dark.svg')}catch{return false}});
+  assert.ok(JSON.parse(fs.readFileSync(path.join(profile,'site-icon-variants.json')))[base+'/variant'].dark.includes(base+'/icon-dark.svg'));
   await shell.loadFile(path.join(profile,'icons.html'));shell.showInactive();
   const js=code=>shell.webContents.executeJavaScript(code),results=[];
   for(const theme of ['light','dark','light']){
@@ -55,8 +56,7 @@ app.whenReady().then(async()=>{
     const rows=await js(`JSON.stringify([...document.querySelectorAll('section')].map(row=>({kind:row.dataset.kind,backing:[...row.querySelectorAll('[data-icon-backing]')].map(x=>x.dataset.iconBacking),src:row.querySelector('img').src})))`);
     const data=JSON.parse(rows);results.push({theme,rows:data.map(({src,...r})=>r)});
     for(const row of data){assert.equal(row.backing.length,4);assert.ok(row.backing.every(x=>x===String(theme==='dark'&&row.kind==='black')),JSON.stringify({theme,row}));}
-    const variant=Buffer.from(data.find(x=>x.kind==='variant').src.split(',')[1],'base64').toString();
-    assert.ok(variant.includes(`fill="${theme==='dark'?'white':'black'}"`));
+    assert.ok(await js(`document.querySelector('[data-kind=variant] img').dataset.iconUrl.endsWith('${theme==='dark'?'icon-dark.svg':'icon-default.svg'}')`));
     fs.writeFileSync(path.join(profile,theme+'-four-surfaces.png'),(await shell.webContents.capturePage()).toPNG());
     for(const kind of ['black','white','opaque','color','variant']){
       const rect=await js(`(()=>{const r=document.querySelector('[data-kind="${kind}"]').getBoundingClientRect();return{x:Math.floor(r.x),y:Math.floor(r.y),width:Math.ceil(r.width),height:Math.ceil(r.height)}})()`);
@@ -68,13 +68,13 @@ app.whenReady().then(async()=>{
   const page=webContents.getAllWebContents().find(w=>w.getURL()===base+'/variant');
   nativeTheme.themeSource='dark';await js("document.documentElement.dataset.theme='dark'");
   await page.executeJavaScript("document.querySelector('link[media]').href='/icon-dark.png'");
-  await until(()=>js("document.querySelector('[data-kind=variant] img')?.src.startsWith('data:image/png')"));
+  await until(()=>js("document.querySelector('[data-kind=variant] .cbchrome-site-icon img')?.dataset.iconUrl.endsWith('icon-dark.png')"));
   fs.writeFileSync(path.join(profile,'dark-png-variant.png'),(await shell.webContents.capturePage()).toPNG());
   await page.executeJavaScript("document.querySelector('link[media]').href='/icon-broken.png'");
-  await until(()=>js("document.querySelector('[data-kind=variant] [data-icon-backing]')?.dataset.iconBacking==='true'"));
+  await until(()=>js("document.querySelector('[data-kind=variant] .cbchrome-site-icon')?.dataset.iconBacking==='true'"));
   assert.equal(await js("/Not Found|not an image|internal error/.test(document.body.innerText)"),false);
   await page.executeJavaScript("document.querySelector('link[media]').href='/icon-dark.svg'");
-  await until(()=>js("document.querySelector('[data-kind=variant] [data-icon-backing]')?.dataset.iconBacking==='false'"));
+  await until(()=>js("document.querySelector('[data-kind=variant] .cbchrome-site-icon')?.dataset.iconBacking==='false'"));
   const homeWindow=new BrowserWindow({show:false,width:700,height:600,webPreferences:{preload:path.join(root,'bridge/cobrowserWebApiPreload.js'),sandbox:true,contextIsolation:true}});
   const home=()=>homeWindow.webContents;
   home().ipc.handle('browser:homeBookmarks',(_e,action,payload)=>action==='icon'?require('../main/siteIconAssets').iconAsset(payload):{bookmarks:records});

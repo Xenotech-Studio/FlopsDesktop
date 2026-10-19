@@ -30,21 +30,23 @@ if (process.isMainFrame) {
     const collect = async () => {
       const gen = ++generation;
       const pageUrl = location.href;
-      const candidates = [...siteIcons];
-      const darkCandidates = [];
+      const scheme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      const candidates = siteIcons.filter(icon => !icon.media || matchMedia(icon.media).matches);
+      const themeCandidates = [];
       const add = (src, rank, pixels, base) => { const url = httpUrl(src, base); if (url) candidates.push({ url, rank, pixels }); };
       const publish = () => {
         if (gen !== generation || location.href !== pageUrl) return;
         candidates.sort((a, b) => a.rank - b.rank || b.pixels - a.pixels);
-        ipcRenderer.send('browser:pageIcons', { pageUrl, urls: [...new Set(candidates.map(x => x.url))].slice(0, 12), darkUrls: darkCandidates.sort((a,b) => b.pixels-a.pixels).map(x => x.url) });
+        ipcRenderer.send('browser:pageIcons', { pageUrl, urls: [...new Set(candidates.map(x => x.url))].slice(0, 12), scheme, themeUrls: themeCandidates.sort((a,b) => b.pixels-a.pixels).map(x => x.url) });
       };
       const manifestUrls = [...siteManifestUrls];
       document.querySelectorAll('link[rel][href]').forEach(link => {
         const rel = link.rel.toLowerCase().split(/\s+/);
         const pixels = size(link.getAttribute('sizes'));
         const media = link.getAttribute('media') || '';
-        if (rel.includes('icon') && /prefers-color-scheme\s*:\s*dark/i.test(media)) {
-          const url = httpUrl(link.href); if (url) darkCandidates.push({ url, pixels });
+        if (media && !matchMedia(media).matches) return;
+        if (rel.includes('icon') && media) {
+          const url = httpUrl(link.href); if (url) themeCandidates.push({ url, pixels });
           return;
         }
         if (rel.includes('apple-touch-icon') || rel.includes('apple-touch-icon-precomposed')) add(link.href, pixels && pixels < 128 ? 3 : 0, pixels);
@@ -74,7 +76,7 @@ if (process.isMainFrame) {
       }));
       publish();
     };
-    const schedule = () => { clearTimeout(timer); timer = setTimeout(() => void collect(), 80); };
+    const schedule = () => { generation++; clearTimeout(timer); timer = setTimeout(() => void collect(), 80); };
     // Subpages sometimes advertise a tiny article/video thumbnail as their touch
     // icon. On bookmark intent only, read same-origin home metadata, anonymously.
     // Parse inert HTML (never run scripts); retain URLs only, not image bytes.
@@ -97,12 +99,13 @@ if (process.isMainFrame) {
         const doc = new DOMParser().parseFromString(`${head}</head>`, 'text/html');
         const base = httpUrl(doc.querySelector('base[href]')?.getAttribute('href'), `${origin}/`) || `${origin}/`;
         doc.querySelectorAll('link[rel][href]').forEach(link => {
-          if (/prefers-color-scheme\s*:\s*dark/i.test(link.getAttribute('media') || '')) return;
+          const media = link.getAttribute('media') || '';
+          // Keep the query with cached homepage candidates; re-evaluate on theme changes.
           const rel = link.getAttribute('rel').toLowerCase().split(/\s+/);
           const url = httpUrl(link.getAttribute('href'), base); if (!url) return;
           const pixels = size(link.getAttribute('sizes'));
-          if ((rel.includes('apple-touch-icon') || rel.includes('apple-touch-icon-precomposed')) && (!pixels || pixels >= 128)) siteIcons.push({ url, rank: -1, pixels });
-          else if (rel.includes('icon') && pixels >= 128) siteIcons.push({ url, rank: 2, pixels });
+          if ((rel.includes('apple-touch-icon') || rel.includes('apple-touch-icon-precomposed')) && (!pixels || pixels >= 128)) siteIcons.push({ url, rank: -1, pixels, media });
+          else if (rel.includes('icon') && pixels >= 128) siteIcons.push({ url, rank: 2, pixels, media });
           if (rel.includes('manifest')) siteManifestUrls.push(url);
         });
         siteIcons = siteIcons.slice(0, 12); siteManifestUrls = siteManifestUrls.slice(0, 2);
@@ -113,6 +116,7 @@ if (process.isMainFrame) {
       if (records.some(r => r.type === 'attributes' ? /^(LINK|BASE)$/.test(r.target.tagName) : [...r.addedNodes, ...r.removedNodes].some(n => n.nodeType === 1 && (n.matches('link,base') || n.querySelector('link,base'))))) schedule();
     }).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['href', 'rel', 'sizes', 'purpose', 'media'] });
     document.addEventListener('DOMContentLoaded', schedule, { once: true });
+    matchMedia('(prefers-color-scheme: dark)').addEventListener('change', schedule);
     ipcRenderer.on('browser:requestIcons', (_event, options) => { schedule(); if (options?.includeSiteIcon) collectSiteIcons(); });
     schedule();
     const source = ipcRenderer.sendSync('browser:popupScripts');

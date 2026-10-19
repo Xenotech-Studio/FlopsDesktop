@@ -1320,11 +1320,20 @@ function windowForSeamLine() {
 /** 主题一变（外壳里切亮/暗会写进程级 nativeTheme.themeSource，见 ipcHandlers 的 setAppearance），
  *  devtools 自己就换色（不重载，实测 ~50ms 到位），中缝跟着重读。
  *  **整串跑完、不早停** —— 理由见 scheduleSeamLineColorSync。 */
+let iconThemeValue = nativeTheme.shouldUseDarkColors;
+let iconThemeEpoch = 0;
+function currentIconThemeEpoch() {
+  const value = nativeTheme.shouldUseDarkColors;
+  if (value !== iconThemeValue) { iconThemeValue = value; iconThemeEpoch++; }
+  return iconThemeEpoch;
+}
 function watchThemeForSeamLine() {
   if (watchThemeForSeamLine.wired) return;
   watchThemeForSeamLine.wired = true;
   try {
     nativeTheme.on("updated", () => {
+      // Event/updated delivery can interleave: don't cancel new-theme events.
+      currentIconThemeEpoch();
       const win = windowForSeamLine();
       if (win) scheduleSeamLineColorSync(win, [80, 250, 700, 1500], false);
     });
@@ -3981,11 +3990,14 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     const seq = win._navSeq;
     const pageUrl = wc.getURL();
     const request = win._faviconRequest = (win._faviconRequest || 0) + 1;
+    const theme = currentIconThemeEpoch();
     try {
+      // Coalesce JS replacing multiple links; invalidate old work at event arrival.
+      await new Promise(resolve => setTimeout(resolve, 40));
+      if (wc.isDestroyed() || request !== win._faviconRequest || theme !== currentIconThemeEpoch()) return;
       const ranked = await rankedFavicons(wc, urls);
-      if (wc.isDestroyed() || wc.getURL() !== pageUrl || seq !== win._navSeq || request !== win._faviconRequest) return;
+      if (wc.isDestroyed() || wc.getURL() !== pageUrl || seq !== win._navSeq || request !== win._faviconRequest || theme !== currentIconThemeEpoch()) return;
       win.faviconUrls = ranked;
-      rememberVariants(pageUrl, ranked, win.iconDarkCandidates || []);
       win._faviconPageUrl = pageUrl;
       rememberRestoreInfo(win.id, { url: publicPageUrl(pageUrl), title: win.title, faviconUrls: ranked, ownerConvId: win.ownerConversationId });
       broadcastWindowConvs(id);
@@ -4007,12 +4019,15 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   wc.ipc.on("browser:pageIcons", (event, data) => {
     if (event.senderFrame !== wc.mainFrame || data?.pageUrl !== wc.getURL() || !Array.isArray(data.urls)) return;
     const urls = [...new Set(data.urls.slice(0, 12).map(safeIconUrl).filter(Boolean))];
-    const darkUrls = [...new Set((Array.isArray(data.darkUrls) ? data.darkUrls : []).slice(0, 12).map(safeIconUrl).filter(Boolean))];
-    if (JSON.stringify([urls, darkUrls]) === JSON.stringify([win.iconCandidates || [], win.iconDarkCandidates || []])) return;
-    const refreshVariants = darkUrls.length > 0 || win.iconDarkCandidates?.length > 0;
+    const themeUrls = [...new Set((Array.isArray(data.themeUrls) ? data.themeUrls : []).slice(0, 12).map(safeIconUrl).filter(Boolean))];
+    const scheme = data.scheme === 'dark' ? 'dark' : 'light';
+    if (scheme !== (nativeTheme.shouldUseDarkColors ? 'dark' : 'light')) return;
+    if (JSON.stringify([urls, themeUrls, scheme]) === JSON.stringify([win.iconCandidates || [], win.iconThemeCandidates || [], win.iconScheme])) return;
+    const refreshVariants = themeUrls.length > 0 || win.iconThemeCandidates?.length > 0;
     win.iconCandidates = urls;
-    win.iconDarkCandidates = darkUrls;
-    rememberVariants(data.pageUrl, [...urls, ...(win.faviconUrls || [])], darkUrls);
+    win.iconThemeCandidates = themeUrls;
+    win.iconScheme = scheme;
+    rememberVariants(data.pageUrl, urls, themeUrls, scheme);
     if (refreshVariants) for (const target of [getMainWindow()?.webContents, chromeView.view?.webContents,
       ...[...windows.values()].filter(w => w.special === 'newtab').map(w => w.view?.webContents)]) {
       if (target && !target.isDestroyed()) target.send('browser:iconVariants');
@@ -4165,7 +4180,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     } catch { win.faviconUrls = []; }
     win.documentLoading = true;
     win.iconCandidates = [];
-    win.iconDarkCandidates = [];
+    win.iconThemeCandidates = [];
     externalRequests.abort(win.id);
     win._lastNavStartAt = nowMs();
     win._navSeq += 1;

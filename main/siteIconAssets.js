@@ -11,15 +11,16 @@ function registry() {
   }
   return variants;
 }
-function rememberVariants(page, urls, darkUrls) {
+function rememberVariants(page, urls, themeUrls, scheme = 'dark') {
   if (!safeIconUrl(page)) return;
-  const dark = [...new Set((darkUrls || []).map(safeIconUrl).filter(Boolean))].slice(0, 12);
+  const matching = [...new Set((themeUrls || []).map(safeIconUrl).filter(Boolean))].slice(0, 12);
   const records = registry();
   let changed = false;
   for (const key of [page, ...urls].map(safeIconUrl).filter(Boolean)) {
-    if (JSON.stringify(records[key] || []) === JSON.stringify(dark)) continue;
+    const previous = Array.isArray(records[key]) ? { dark: records[key] } : records[key] || {};
+    if (JSON.stringify(previous[scheme] || []) === JSON.stringify(matching)) continue;
     changed = true;
-    if (dark.length) records[key] = dark; else delete records[key];
+    records[key] = { ...previous, [scheme]: matching };
   }
   if (!changed) return;
   const keys = Object.keys(records);
@@ -66,9 +67,12 @@ async function fetchAsset(url) {
   if (!result) assets.delete(url);
   return result;
 }
-async function iconAsset({ url, pageUrl, dark } = {}) {
+async function iconAsset({ url, pageUrl, dark, purpose } = {}) {
   url = safeIconUrl(url); if (!url) return null;
-  const alternatives = dark ? registry()[safeIconUrl(pageUrl)] || registry()[url] || [] : [];
+  const entry = registry()[safeIconUrl(pageUrl)] || registry()[url];
+  // Bookmark metadata must never rewrite authoritative tab event candidates.
+  const alternatives = purpose === 'tab' ? [] : Array.isArray(entry)
+    ? (dark ? entry : []) : entry?.[dark ? 'dark' : 'light'] || [];
   // Returning candidates lets the shared decoder reject malformed images too.
   const urls = [...new Set([...alternatives, url])];
   return { candidates: await Promise.all(urls.map(async src => ({ url: src, data: await fetchAsset(src) }))) };
