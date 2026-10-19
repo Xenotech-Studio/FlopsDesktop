@@ -66,6 +66,7 @@ const { consumedNewtabs, consumeNewtab } = require("./cobrowserNewtabConsumption
 const cobrowserProxy = require("./cobrowserProxy");
 const { createBookmarkManager, safeIconUrl } = require("./cobrowserBookmarks");
 const { rankedFavicons } = require("./tabFavicons");
+const { iconAsset, rememberVariants } = require('./siteIconAssets');
 const videoCodec = require("./cobrowserCodec");
 const { logView } = require("./cobrowserViewLog");
 const { DEFER_PLAYBACK_JS, RELEASE_PLAYBACK_JS } = require("./cobrowserPlayback");
@@ -3984,6 +3985,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
       const ranked = await rankedFavicons(wc, urls);
       if (wc.isDestroyed() || wc.getURL() !== pageUrl || seq !== win._navSeq || request !== win._faviconRequest) return;
       win.faviconUrls = ranked;
+      rememberVariants(pageUrl, ranked, win.iconDarkCandidates || []);
       win._faviconPageUrl = pageUrl;
       rememberRestoreInfo(win.id, { url: publicPageUrl(pageUrl), title: win.title, faviconUrls: ranked, ownerConvId: win.ownerConversationId });
       broadcastWindowConvs(id);
@@ -3993,6 +3995,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   wc.ipc.handle("browser:homeBookmarks", (event, action, url) => {
     if (event.senderFrame !== wc.mainFrame || wc.getURL() !== homePageUrl()) return null;
     if (action === "cache") return { bookmarks: bookmarkManager.readCache() };
+    if (action === "icon") return iconAsset(url);
     if (action === "list") return bookmarkManager.list();
     if (action === "open" && safeIconUrl(url)) {
       const child = openFromNewtab(win, url);
@@ -4004,8 +4007,16 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   wc.ipc.on("browser:pageIcons", (event, data) => {
     if (event.senderFrame !== wc.mainFrame || data?.pageUrl !== wc.getURL() || !Array.isArray(data.urls)) return;
     const urls = [...new Set(data.urls.slice(0, 12).map(safeIconUrl).filter(Boolean))];
-    if (JSON.stringify(urls) === JSON.stringify(win.iconCandidates || [])) return;
+    const darkUrls = [...new Set((Array.isArray(data.darkUrls) ? data.darkUrls : []).slice(0, 12).map(safeIconUrl).filter(Boolean))];
+    if (JSON.stringify([urls, darkUrls]) === JSON.stringify([win.iconCandidates || [], win.iconDarkCandidates || []])) return;
+    const refreshVariants = darkUrls.length > 0 || win.iconDarkCandidates?.length > 0;
     win.iconCandidates = urls;
+    win.iconDarkCandidates = darkUrls;
+    rememberVariants(data.pageUrl, [...urls, ...(win.faviconUrls || [])], darkUrls);
+    if (refreshVariants) for (const target of [getMainWindow()?.webContents, chromeView.view?.webContents,
+      ...[...windows.values()].filter(w => w.special === 'newtab').map(w => w.view?.webContents)]) {
+      if (target && !target.isDestroyed()) target.send('browser:iconVariants');
+    }
     broadcastWindowConvs(id);
     markWindowDirty(id);
     if (chromeView.page?.url === data.pageUrl) chromeView.page = { ...chromeView.page, iconCandidates: urls };
@@ -4154,6 +4165,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     } catch { win.faviconUrls = []; }
     win.documentLoading = true;
     win.iconCandidates = [];
+    win.iconDarkCandidates = [];
     externalRequests.abort(win.id);
     win._lastNavStartAt = nowMs();
     win._navSeq += 1;
@@ -8629,6 +8641,11 @@ function destroyAll() {
 
 // ── 渲染层 IPC ───────────────────────────────────────────────────────────────
 function registerIpcHandlers(ipcMain) {
+  ipcMain.handle('browser:iconAsset', (event, payload) => {
+    if (event.senderFrame !== event.sender.mainFrame ||
+        ![getMainWindow()?.webContents, chromeView.view?.webContents].includes(event.sender)) return null;
+    return iconAsset(payload);
+  });
   // Local trusted shell only: never expose credentials via browser:command or relay.
   ipcMain.handle("browser:passwords:open", (event, payload) => {
     if (event.sender !== getMainWindow()?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false };

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import BookmarkIcon from "./BookmarkIcon";
 import BookmarkFolderIcon from "./BookmarkFolderIcon";
 import { normalizeBookmarkUrl } from "../../main/cobrowserBookmarkUrl";
@@ -339,7 +339,9 @@ export default function CobrowserChromeRoot() {
     if (listFolder && !bookmarks.some(x => x.id === listFolder && x.type === 'folder')) setListFolder(null);
   }, [bookmarks, listFolder]);
 
-  useEffect(() => {
+  // Commit initial controlled input values before the selection-reset frame.
+  // Async icon decoding can otherwise let that frame run ahead of React's update.
+  useLayoutEffect(() => {
     if (mode !== "bookmark" || !activePage) return;
     setBookmarkTitle(currentBookmark?.title || activePage.title || activePage.url || "");
     setBookmarkUrl(currentBookmark?.url || activePage.url || "");

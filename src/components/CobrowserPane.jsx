@@ -2946,7 +2946,7 @@ export default function CobrowserPane({
                     }}
                     title={[state, where, t.url || t.title || ""].filter(Boolean).join("\n")}
                   >
-                    <CobrowserTabIcon local={nearby} newtab={t.special === 'newtab'} loading={t.loading} urls={t.faviconUrls} />
+                    <CobrowserTabIcon local={nearby} newtab={t.special === 'newtab'} loading={t.loading} urls={t.faviconUrls} pageUrl={t.url} />
                     {agentHere ? <span className="browser-tab-agent-dot" aria-label="Agent 正在用这个标签页" /> : null}
                     {/* 标题没到就显示 Untitled（不退回 URL）：等宽标签下，一格里塞半截 URL 既读不出
                         是什么站、又会在标题到达时整格文字跳变。URL 仍在 title 悬浮提示里，随时可查。 */}

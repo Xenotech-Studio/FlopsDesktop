@@ -45,6 +45,11 @@ contextBridge.exposeInMainWorld("flopsCore", {
   // 内建浏览器（browser use）：渲染层控制标签页/导航/锚点跟随；agent 侧走 python_core 反向通道。
   // conversationId：Cobrowser 每会话独立标签组（Phase 3）；传空 → 全局组（agent 无对话上下文时）。
   browser: {
+    iconAsset: payload => ipcRenderer.invoke('browser:iconAsset', payload),
+    onIconVariants: callback => {
+      const listener = () => callback(); ipcRenderer.on('browser:iconVariants', listener);
+      return () => ipcRenderer.removeListener('browser:iconVariants', listener);
+    },
     openPasswords: (windowId) => ipcRenderer.invoke("browser:passwords:open", { windowId }),
     externalReferenceAction: (payload) => ipcRenderer.invoke("browser:externalReferenceAction", payload),
     onExternalReferences: (cb) => {

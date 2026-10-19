@@ -161,6 +161,8 @@ app.whenReady().then(async () => {
     // The shell has a separate session: simulate a URL that decoded on the page
     // but cannot be fetched by the tab strip, and verify the next candidate wins.
     await shell.webContents.session.clearCache();
+    require('../main/siteIconAssets').clearAssetCache();
+    shell.webContents.send('browser:iconVariants');
     let blockedIcons=0;
     shell.webContents.session.webRequest.onBeforeRequest({urls:[base+'/icon-large.svg*']}, (_d, done)=>{blockedIcons++;done({cancel:true});});
     await page.loadURL(base.replace('127.0.0.1','localhost')+'/no-icon');
@@ -170,11 +172,13 @@ app.whenReady().then(async () => {
     // event contract explicitly, with the smaller URL first to test ranking too.
     page.emit('page-favicon-updated', {}, [base+'/icon-small.svg?shell-failure=1',base+'/icon-large.svg?shell-failure=1']);
     await until(async()=> (await cmd('get_state')).tabs.find(t=>t.id===tab.id).faviconUrls.length===2);
-    try { await until(()=>js("document.querySelector('.is-active .cobrowser-tab-site-image img')?.src.includes('icon-small')")); }
+    try { await until(()=>js("document.querySelector('.is-active .cobrowser-tab-site-image img')?.dataset.iconUrl.includes('icon-small')")); }
     catch(e){console.log('fallback-debug', {blockedIcons,tab:(await cmd('get_state')).tabs.find(t=>t.id===tab.id),ui:await js("document.querySelector('[data-cobrowser-tab].is-active').outerHTML")});throw e;}
     assert.equal(await js("/Not Found|internal error/.test(document.body.innerText)"),false);
     assert.ok(blockedIcons > 0);
     shell.webContents.session.webRequest.onBeforeRequest({urls:[base+'/icon-*']}, (_d,done)=>done({cancel:true}));
+    require('../main/siteIconAssets').clearAssetCache();
+    shell.webContents.send('browser:iconVariants');
     page.emit('page-favicon-updated', {}, [base+'/icon-small.svg?all-fail=1',base+'/icon-large.svg?all-fail=1']);
     await until(async()=> (await cmd('get_state')).tabs.find(t=>t.id===tab.id).faviconUrls[0]?.includes('all-fail'));
     await until(async()=>await iconState()==='default');
