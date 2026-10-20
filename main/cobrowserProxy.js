@@ -29,6 +29,7 @@
 
 const { app, session } = require("electron");
 const settings = require("./settings");
+const failures = require('./cobrowserProxyFailures').createFailureTracker(() => notify());
 
 const MODES = new Set(["direct", "proxy", "auto"]);
 const ACTIONS = new Set(["proxy", "direct"]);
@@ -260,6 +261,7 @@ function publicState() {
     rules: state.rules.map((r) => ({ ...r })),
     fallback: state.fallback,
     buttonEnabled,
+    failures: failures.list(),
   };
 }
 
@@ -274,6 +276,7 @@ function configure(options) {
   deps = { ...deps, ...(options || {}) };
   loadFromSettings();
   wireAuth();
+  failures.wire(browserSession());
   void applyCurrent({ force: true });
 }
 
@@ -350,6 +353,46 @@ function registerIpcHandlers(ipcMain) {
   ipcMain.handle("cobrowserProxy:currentPac", () => ({ pac: applied.pac || "" }));
 }
 
+let additions = Promise.resolve();
+function upsertDomainRules(rows, action) {
+  const byPattern = new Map(rows.map(row => [row.pattern, { type: "host", pattern: row.pattern, action }]));
+  const handled = new Set();
+  const next = [];
+  for (const rule of state.rules) {
+    if (rule.type !== "host" || !byPattern.has(rule.pattern)) {
+      next.push(rule);
+      continue;
+    }
+    if (!handled.has(rule.pattern)) next.push(byPattern.get(rule.pattern));
+    handled.add(rule.pattern);
+  }
+  for (const row of rows) {
+    if (!handled.has(row.pattern)) next.push(byPattern.get(row.pattern));
+    handled.add(row.pattern);
+  }
+  return next;
+}
+
+/** Persist host choices without changing the current proxy mode. Existing host rules are updated in place. */
+function addProxyConditions(payload = {}) {
+  const task = additions.then(async () => {
+    if (!ACTIONS.has(payload.action) || !Array.isArray(payload.domains)) return { ok: false };
+    const selected = new Set(payload.domains.slice(0, 20).map(String));
+    const pending = failures.list();
+    const rows = payload.source === "current"
+      ? (Array.isArray(payload.rows) ? payload.rows : []).filter(row => selected.has(row.domain))
+      : pending.filter(row => selected.has(row.domain));
+    if (!rows.length) return { ok: false };
+    const rules = upsertDomainRules(rows, payload.action);
+    if (rules.length > 500) return { ok: false, reason: "limit" };
+    const ok = await saveConfig({ rules });
+    if (ok && payload.source !== "current") failures.acknowledge(rows);
+    return { ok, state: publicState() };
+  });
+  additions = task.catch(() => {});
+  return task;
+}
+
 module.exports = {
   configure,
   registerIpcHandlers,
@@ -357,6 +400,8 @@ module.exports = {
   setMode,
   saveConfig,
   setButtonEnabled,
+  trackPage: wc => failures.track(wc),
+  addProxyConditions,
   // 纯函数，给单测用
-  __test__: { compileAutoPac, normalizeConfig, normalizeRule, guessRuleType, proxyConfigOf, pacProxyTarget },
+  __test__: { compileAutoPac, normalizeConfig, normalizeRule, guessRuleType, proxyConfigOf, pacProxyTarget, upsertDomainRules },
 };

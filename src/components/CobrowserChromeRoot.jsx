@@ -3,6 +3,7 @@ import BookmarkIcon from "./BookmarkIcon";
 import BookmarkFolderIcon from "./BookmarkFolderIcon";
 import { normalizeBookmarkUrl } from "../../main/cobrowserBookmarkUrl";
 import CobrowserSettingsModal from "./CobrowserSettingsModal.jsx";
+import CobrowserProxyFailures from './CobrowserProxyFailures';
 
 /**
  * 内建浏览器「chrome view」的渲染根。
@@ -137,6 +138,23 @@ const CSS = `
 .cbchrome-proxy.is-on .dot { background: #1a73e8; }
 .cbchrome-proxy .grow { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cbchrome-proxy .kind { color: var(--cbchrome-muted); font-size: 11px; }
+.cbchrome-domain-choice { display: flex; align-items: center; gap: 8px; padding: 6px 12px; }
+.cbchrome-domain-choice span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cbchrome-domain-choice select { max-width: 98px; border: 0; border-radius: 6px; padding: 5px; color: inherit; background: var(--cbchrome-bg-muted); }
+.cbchrome-proxy-failures { width: calc(100% - 56px); padding: 16px; display: flex; flex-direction: column; gap: 12px; max-height: calc(100vh - 56px); box-sizing: border-box; overflow: auto; }
+.cbchrome-proxy-failures h3 { margin: 0; font-size: 15px; }
+.cbchrome-proxy-failures p { margin: 0; font-size: 12px; line-height: 1.5; color: var(--cbchrome-muted); }
+.cbchrome-failure-list { overflow: auto; max-height: 192px; flex-shrink: 1; min-height: 32px; }
+.cbchrome-failure-list label { display: flex; align-items: center; gap: 8px; min-height: 32px; }
+.cbchrome-failure-list span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cbchrome-failure-list small { color: var(--cbchrome-muted); white-space: nowrap; }
+.cbchrome-failure-action { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.cbchrome-failure-action select { min-width: 0; max-width: 100%; border: 0; padding: 6px; border-radius: 6px; color: inherit; background: var(--cbchrome-bg-muted); }
+.cbchrome-failure-actions { display: flex; justify-content: flex-end; gap: 8px; flex-shrink: 0; }
+.cbchrome-failure-actions button { border: 0; border-radius: 6px; padding: 7px 12px; font: inherit; color: inherit; background: var(--cbchrome-bg-muted); cursor: pointer; }
+.cbchrome-failure-actions button:hover { filter: brightness(.94); }
+.cbchrome-failure-actions button:disabled { opacity: .5; cursor: default; }
+.cbchrome-failure-actions .is-primary { background: var(--cbchrome-primary-bg); color: var(--cbchrome-primary-text); }
 @media (prefers-color-scheme: dark) {
   :root {
     --cbchrome-bg: #1e1e1e;
@@ -217,6 +235,7 @@ export default function CobrowserChromeRoot() {
       const z = Number(data && data.zoom);
       if (Number.isFinite(z) && z > 0) setZoom(z);
     });
+    void bridge.ready?.();
     return () => {
       try {
         offPresent && offPresent();
@@ -237,7 +256,7 @@ export default function CobrowserChromeRoot() {
   // 让 chrome view 失焦」）。settings 模式不在这里管：CobrowserSettingsModal 自带 Esc / 点暗底关闭，
   // 且它该常驻到用户显式关闭，不能因失焦（点了 textarea 之外）就消失。
   useEffect(() => {
-    if (!["menu", "proxy", "bookmark", "bookmarks"].includes(mode)) return undefined;
+    if (!["menu", "proxy", "proxyFailures", "bookmark", "bookmarks"].includes(mode)) return undefined;
     const onKey = (e) => {
       if (e.key === "Escape") dismiss();
     };
@@ -290,9 +309,17 @@ export default function CobrowserChromeRoot() {
     },
     [bridge, dismiss],
   );
+  const pickCurrentDomain = useCallback(async (action) => {
+    const row = present?.activeProxyDomain;
+    if (!row) return;
+    try {
+      await bridge?.addProxyConditions?.({ source: 'current', domains: [row.domain], action });
+    } catch (_e) {}
+  }, [bridge, present?.activeProxyDomain]);
   const serverLabel = proxy.server ? `${proxy.server.protocol === "socks5" ? "socks5" : "http"} ${proxy.server.host}:${proxy.server.port}` : "";
+  const proxyFailureCount = (proxy.failures || []).reduce((sum, row) => sum + Math.max(0, Number(row.count) || 0), 0);
   const PROXY_MODES = [
-    { id: "direct", label: "直接连接", kind: "" },
+    { id: "direct", label: "直连连接", kind: "" },
     { id: "proxy", label: "走代理", kind: serverLabel },
     { id: "auto", label: "自动切换", kind: "按规则" },
   ];
@@ -482,7 +509,9 @@ export default function CobrowserChromeRoot() {
     </div></>;
   }
 
-  // proxy 模式：功能区那颗代理按钮的下拉。固定三项（直连 / 走代理 / 自动切换）+「设置…」。
+  if (mode === 'proxyFailures') return <>{styleTag}<div className="cbchrome-pad" onMouseDown={dismiss} /><CobrowserProxyFailures key={present?.openRevision} proxy={proxy} bridge={bridge} dismiss={dismiss} /></>;
+
+  // proxy 模式：功能区那颗代理按钮的下拉。
   if (mode === "proxy") {
     return (
       <>
@@ -502,6 +531,8 @@ export default function CobrowserChromeRoot() {
               <span className="kind">{m.kind}</span>
             </button>
           ))}
+          {!!proxy.failures?.length && <button className="cbchrome-item" onClick={() => bridge?.setMode?.('proxyFailures')}>{proxyFailureCount} 个资源加载失败</button>}
+          {proxy.mode === 'auto' && present.activeProxyDomain && <label className="cbchrome-domain-choice"><span title={present.activeProxyDomain.domain}>当前域名: {present.activeProxyDomain.domain}</span><select aria-label={`当前域名 ${present.activeProxyDomain.domain}`} value={proxy.rules.find(r => r.type === 'host' && r.pattern === present.activeProxyDomain.pattern)?.action || ''} onChange={e => { if (e.target.value) void pickCurrentDomain(e.target.value); }}><option value="" disabled>选择…</option><option value="direct">直连</option><option value="proxy">走代理</option></select></label>}
           <div className="cbchrome-sep" />
           <button type="button" className="cbchrome-item" onClick={() => openSettings("proxy")}>
             设置…

@@ -64,6 +64,7 @@ const externalRequests = createExternalReferenceRequests({
 });
 const { consumedNewtabs, consumeNewtab } = require("./cobrowserNewtabConsumption");
 const cobrowserProxy = require("./cobrowserProxy");
+const { failureDomain } = require("./cobrowserProxyFailures");
 const { createBookmarkManager, safeIconUrl } = require("./cobrowserBookmarks");
 const { rankedFavicons } = require("./tabFavicons");
 const { iconAsset, rememberVariants, invalidatePageIcons } = require('./siteIconAssets');
@@ -632,6 +633,7 @@ function configure(options) {
   cobrowserProxy.configure({
     getPartition: () => BROWSER_PARTITION,
     onChange: (st) => {
+      applyBounds(); // Failure entry can change the proxy menu height.
       sendChromePresent(); // 代理下拉里那组要跟着高亮
       broadcastProxyState(st); // 地址栏那颗按钮要跟着变色/显隐
     },
@@ -3098,6 +3100,10 @@ function broadcastProxyState(st) {
 function sendChromePresent() {
   // 菜单里已经没有开发者工具那一组了（F12 开关 + devtools 自己顶栏的 Dock side 就够用），
   // 所以这里也不再推它的开关/形态。
+  const activePage = chromeView.page || (() => {
+    const w = activeWindowOf(chromeView.gkey || "");
+    return w ? { url: w.view?.webContents?.getURL?.() || w.url || "", title: w.view?.webContents?.getTitle?.() || w.title || "", iconCandidates: w.iconCandidates || [] } : null;
+  })();
   const payload = {
     mode: chromeView.mode,
     openRevision: chromeView.openRevision || 0,
@@ -3106,10 +3112,8 @@ function sendChromePresent() {
     shadowPad: CHROME_SHADOW_PAD, // 页面按它内缩菜单本体（见 chromeBoundsFor）
     proxy: cobrowserProxy.publicState(), // 代理：服务器 / 模式 / 规则 / 功能区按钮开关
     settingsPage: chromeView.settingsPage || "",
-    activePage: chromeView.page || (() => {
-      const w = activeWindowOf(chromeView.gkey || "");
-      return w ? { url: w.url || w.view?.webContents?.getURL?.() || "", title: w.title || w.view?.webContents?.getTitle?.() || "", iconCandidates: w.iconCandidates || [] } : null;
-    })(),
+    activePage,
+    activeProxyDomain: failureDomain(activePage?.url || ""),
   };
   if (!chromeView.view) return;
   if (chromeView.ready) {
@@ -3146,12 +3150,16 @@ function chromeBoundsFor(rect, mode) {
   if (mode === "settings") {
     return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
   }
-  const desiredW = mode === "bookmark" ? CHROME_BOOKMARK_W : mode === "bookmarks" ? CHROME_BOOKMARKS_W : CHROME_MENU_W;
+  const desiredW = mode === "proxyFailures" ? 400 : mode === "bookmark" ? CHROME_BOOKMARK_W : mode === "bookmarks" ? CHROME_BOOKMARKS_W : CHROME_MENU_W;
   const w = Math.min(desiredW, rect.width);
-  const desiredH = mode === "proxy" ? CHROME_PROXY_H : mode === "bookmark" ? CHROME_BOOKMARK_H : mode === "bookmarks" ? CHROME_BOOKMARKS_H : CHROME_MENU_BASE_H;
+  const proxyState = cobrowserProxy.publicState();
+  const failureRows = proxyState.failures.length;
+  const active = activeWindowOf(chromeView.gkey || "");
+  const hasCurrentDomain = proxyState.mode === "auto" && !!failureDomain(active?.view?.webContents?.getURL?.() || active?.url || "");
+  const desiredH = mode === "proxyFailures" ? (w < 360 ? 340 : 260) + Math.min(6, failureRows) * 32 : mode === "proxy" ? CHROME_PROXY_H + (failureRows ? 30 : 0) + (hasCurrentDomain ? 40 : 0) : mode === "bookmark" ? CHROME_BOOKMARK_H : mode === "bookmarks" ? CHROME_BOOKMARKS_H : CHROME_MENU_BASE_H;
   const h = Math.min(desiredH, rect.height);
   // 代理下拉挂在**触发它的那颗按钮**下面（外壳把按钮右缘的 x 传过来）；⋮ 菜单照旧右对齐视口。
-  const anchor = ["proxy", "bookmark", "bookmarks"].includes(mode) && Number.isFinite(Number(chromeView.anchorX)) ? Number(chromeView.anchorX) : null;
+  const anchor = ["proxy", "proxyFailures", "bookmark", "bookmarks"].includes(mode) && Number.isFinite(Number(chromeView.anchorX)) ? Number(chromeView.anchorX) : null;
   let x = anchor == null ? rect.x + rect.width - w - CHROME_MENU_MARGIN : rect.x + anchor - w;
   if (x < rect.x) x = rect.x;
   if (x + w > rect.x + rect.width) x = rect.x + rect.width - w;
@@ -3183,7 +3191,7 @@ function showChromeView(gkey, mode) {
   ensureChromeView();
   chromeView.openRevision = (chromeView.openRevision || 0) + 1;
   if (gkey) chromeView.gkey = gkey;
-  chromeView.mode = ["settings", "proxy", "bookmark", "bookmarks"].includes(mode) ? mode : "menu";
+  chromeView.mode = ["settings", "proxy", "proxyFailures", "bookmark", "bookmarks"].includes(mode) ? mode : "menu";
   chromeView.visible = true;
   chromeView.orderDirty = true;
   applyBounds(); // 由 applyBounds 据当前上屏视口贴 bounds + 提层
@@ -3213,7 +3221,7 @@ function toggleChromeView(gkey, mode) {
 /** 渲染层请求切模式（菜单里点「设置…」→ settings：把 view 从菜单小矩形放大到整块视口）。 */
 function chromeSetMode(mode, page) {
   if (!chromeView.view || !chromeView.visible) return;
-  chromeView.mode = ["settings", "proxy", "bookmark", "bookmarks"].includes(mode) ? mode : "menu";
+  chromeView.mode = ["settings", "proxy", "proxyFailures", "bookmark", "bookmarks"].includes(mode) ? mode : "menu";
   if (chromeView.mode === "settings") chromeView.settingsPage = String(page || "");
   chromeView.orderDirty = true;
   applyBounds();
@@ -3985,6 +3993,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   windows.set(id, win);
 
   const wc = view.webContents;
+  cobrowserProxy.trackPage(wc);
   const refreshIconBytes = (pageUrl, urls) => {
     invalidatePageIcons(pageUrl, urls);
     for (const target of [getMainWindow()?.webContents, chromeView.view?.webContents,
@@ -8716,6 +8725,21 @@ function registerIpcHandlers(ipcMain) {
     return { ok: true };
   });
   cobrowserProxy.registerIpcHandlers(ipcMain);
+  ipcMain.handle("cobrowserChrome:ready", (event) => {
+    if (event.sender !== chromeView.view?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false };
+    sendChromePresent();
+    return { ok: true };
+  });
+  ipcMain.handle('cobrowserChrome:addProxyConditions', async (event, payload) => {
+    if (event.sender !== chromeView.view?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false };
+    if (payload?.source === "current") {
+      const w = activeWindowOf(chromeView.gkey || "");
+      const row = failureDomain(w?.view?.webContents?.getURL?.() || w?.url || "");
+      if (!row || !payload.domains?.includes(row.domain)) return { ok: false };
+      return cobrowserProxy.addProxyConditions({ ...payload, rows: [row] });
+    }
+    return cobrowserProxy.addProxyConditions(payload);
+  });
   /** 代理下拉里切模式（direct / proxy / auto）。设置页那套整份保存走 cobrowserProxy 自己的通道。 */
   ipcMain.handle("cobrowserChrome:setProxyMode", async (_e, payload) => {
     try {
