@@ -509,7 +509,7 @@ export default function CobrowserChromeRoot() {
     </div></>;
   }
 
-  if (mode === 'proxyFailures') return <>{styleTag}<div className="cbchrome-pad" onMouseDown={dismiss} /><CobrowserProxyFailures key={present?.openRevision} proxy={proxy} bridge={bridge} dismiss={dismiss} /></>;
+  if (mode === 'proxyFailures') return <>{styleTag}<div className="cbchrome-pad" onMouseDown={dismiss} /><CobrowserProxyFailures key={`${present?.openRevision}:${proxy.failureTabId}`} proxy={proxy} bridge={bridge} dismiss={dismiss} /></>;
 
   // proxy 模式：功能区那颗代理按钮的下拉。
   if (mode === "proxy") {

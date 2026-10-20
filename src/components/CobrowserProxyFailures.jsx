@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 
 export default function CobrowserProxyFailures({ proxy, bridge, dismiss }) {
   // Snapshot selection on opening; live errors must not reselect unchecked rows.
-  const [rows] = useState(() => proxy.failures || []);
+  const rows = proxy.failures || [];
   const [selected, setSelected] = useState(() => rows.map(row => row.domain));
   const [action, setAction] = useState('proxy');
   const [busy, setBusy] = useState(false);
@@ -10,7 +10,7 @@ export default function CobrowserProxyFailures({ proxy, bridge, dismiss }) {
   async function add() {
     setBusy(true); setError('');
     try {
-      const result = await bridge.addProxyConditions({ domains: selected, action, source: 'failures' });
+      const result = await bridge.addProxyConditions({ domains: selected, action, source: 'failures', tabId: proxy.failureTabId });
       if (result?.ok) dismiss();
       else setError(result?.reason === 'limit' ? '规则已达上限，请先整理现有规则。' : '未能应用规则，请重试。');
     } catch { setError('未能应用规则，请重试。'); }

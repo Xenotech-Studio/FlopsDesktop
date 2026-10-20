@@ -247,7 +247,7 @@ function persist() {
   } catch (_e) {}
 }
 
-function publicState() {
+function publicState(tabId = null) {
   const s = state.server;
   return {
     server: {
@@ -261,7 +261,8 @@ function publicState() {
     rules: state.rules.map((r) => ({ ...r })),
     fallback: state.fallback,
     buttonEnabled,
-    failures: failures.list(),
+    failureTabId: tabId,
+    failures: failures.list(tabId),
   };
 }
 
@@ -378,7 +379,7 @@ function addProxyConditions(payload = {}) {
   const task = additions.then(async () => {
     if (!ACTIONS.has(payload.action) || !Array.isArray(payload.domains)) return { ok: false };
     const selected = new Set(payload.domains.slice(0, 20).map(String));
-    const pending = failures.list();
+    const pending = failures.list(payload.tabId);
     const rows = payload.source === "current"
       ? (Array.isArray(payload.rows) ? payload.rows : []).filter(row => selected.has(row.domain))
       : pending.filter(row => selected.has(row.domain));
@@ -386,8 +387,8 @@ function addProxyConditions(payload = {}) {
     const rules = upsertDomainRules(rows, payload.action);
     if (rules.length > 500) return { ok: false, reason: "limit" };
     const ok = await saveConfig({ rules });
-    if (ok && payload.source !== "current") failures.acknowledge(rows);
-    return { ok, state: publicState() };
+    if (ok && payload.source !== "current") failures.acknowledge(payload.tabId, rows);
+    return { ok, state: publicState(payload.tabId) };
   });
   additions = task.catch(() => {});
   return task;
@@ -400,7 +401,7 @@ module.exports = {
   setMode,
   saveConfig,
   setButtonEnabled,
-  trackPage: wc => failures.track(wc),
+  trackPage: (wc, tabId) => failures.track(wc, tabId),
   addProxyConditions,
   // 纯函数，给单测用
   __test__: { compileAutoPac, normalizeConfig, normalizeRule, guessRuleType, proxyConfigOf, pacProxyTarget, upsertDomainRules },

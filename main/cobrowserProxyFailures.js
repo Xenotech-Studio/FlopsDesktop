@@ -15,17 +15,22 @@ function failureDomain(raw) {
 }
 
 function createFailureTracker(onChange) {
-  const entries = new Map(), pages = new Set(), wired = new WeakSet();
+  const tabs = new Map(), pages = new Map(), wired = new WeakSet();
   let timer;
   const changed = () => { clearTimeout(timer); timer = setTimeout(onChange, 100); timer.unref(); };
-  const list = () => {
+  const list = (tabId) => {
+    const entries = tabs.get(tabId);
+    if (!entries) return [];
     for (const [key, row] of entries) if (Date.now() - row.lastSeen > 3600000) entries.delete(key);
     return [...entries.values()].reverse().map(row => ({ ...row }));
   };
-  const record = (url, error) => {
+  const record = (tabId, url, error) => {
+    if (tabId == null) return;
     if (String(error).includes('ERR_ABORTED') || error === -3) return;
     const item = failureDomain(url); if (!item) return;
-    list();
+    list(tabId);
+    if (!tabs.has(tabId)) tabs.set(tabId, new Map());
+    const entries = tabs.get(tabId);
     const old = entries.get(item.domain);
     entries.delete(item.domain);
     entries.set(item.domain, { ...item, count: (old?.count || 0) + 1, lastSeen: Date.now() });
@@ -34,27 +39,34 @@ function createFailureTracker(onChange) {
   };
   return {
     list,
-    acknowledge(rows) {
+    acknowledge(tabId, rows) {
+      const entries = tabs.get(tabId);
+      if (!entries) return;
       for (const row of rows) {
         const now = entries.get(row.domain);
         if (now?.count === row.count && now.lastSeen === row.lastSeen) entries.delete(row.domain);
       }
       changed();
     },
-    track(wc) {
+    track(wc, tabId) {
+      if (tabId == null) throw new Error('failure tracking requires a tab id');
       if (pages.has(wc.id)) return;
-      pages.add(wc.id);
-      wc.once('destroyed', () => pages.delete(wc.id));
+      pages.set(wc.id, tabId);
+      wc.once('destroyed', () => {
+        pages.delete(wc.id);
+        tabs.delete(tabId);
+        changed();
+      });
       // webRequest supplies resourceType; did-fail-load is only a frame fallback.
       wc.on('did-fail-load', (_event, code, _description, url, mainFrame) => {
-        if (mainFrame) record(url, code);
+        if (mainFrame && pages.has(wc.id)) record(tabId, url, code);
       });
     },
     wire(ses) {
       if (!ses || wired.has(ses)) return;
       wired.add(ses);
       ses.webRequest.onErrorOccurred(details => {
-        if (pages.has(details.webContentsId) && details.resourceType !== 'mainFrame') record(details.url, details.error);
+        if (pages.has(details.webContentsId) && details.resourceType !== 'mainFrame') record(pages.get(details.webContentsId), details.url, details.error);
       });
     },
   };

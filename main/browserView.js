@@ -3100,7 +3100,7 @@ function broadcastProxyState(st) {
 function sendChromePresent() {
   // 菜单里已经没有开发者工具那一组了（F12 开关 + devtools 自己顶栏的 Dock side 就够用），
   // 所以这里也不再推它的开关/形态。
-  const activePage = chromeView.page || (() => {
+  const activePage = (!["proxy", "proxyFailures"].includes(chromeView.mode) && chromeView.page) || (() => {
     const w = activeWindowOf(chromeView.gkey || "");
     return w ? { url: w.view?.webContents?.getURL?.() || w.url || "", title: w.view?.webContents?.getTitle?.() || w.title || "", iconCandidates: w.iconCandidates || [] } : null;
   })();
@@ -3110,7 +3110,7 @@ function sendChromePresent() {
     zoom: cobrowserZoom,
     groupKey: chromeView.gkey || "",
     shadowPad: CHROME_SHADOW_PAD, // 页面按它内缩菜单本体（见 chromeBoundsFor）
-    proxy: cobrowserProxy.publicState(), // 代理：服务器 / 模式 / 规则 / 功能区按钮开关
+    proxy: cobrowserProxy.publicState(activeWindowOf(chromeView.gkey || "")?.id),
     settingsPage: chromeView.settingsPage || "",
     activePage,
     activeProxyDomain: failureDomain(activePage?.url || ""),
@@ -3152,7 +3152,7 @@ function chromeBoundsFor(rect, mode) {
   }
   const desiredW = mode === "proxyFailures" ? 400 : mode === "bookmark" ? CHROME_BOOKMARK_W : mode === "bookmarks" ? CHROME_BOOKMARKS_W : CHROME_MENU_W;
   const w = Math.min(desiredW, rect.width);
-  const proxyState = cobrowserProxy.publicState();
+  const proxyState = cobrowserProxy.publicState(activeWindowOf(chromeView.gkey || "")?.id);
   const failureRows = proxyState.failures.length;
   const active = activeWindowOf(chromeView.gkey || "");
   const hasCurrentDomain = proxyState.mode === "auto" && !!failureDomain(active?.view?.webContents?.getURL?.() || active?.url || "");
@@ -3514,6 +3514,10 @@ function convWindowsPayload(conv) {
 
 /** 向渲染层广播某对话列的状态（窗口列表 / 导航态 / agent 瞬时态 / 视图跟随开关）。 */
 function broadcastConvState(gkey) {
+  if (chromeView.visible && chromeView.gkey === gkey && ["proxy", "proxyFailures"].includes(chromeView.mode)) {
+    applyBounds();
+    sendChromePresent();
+  }
   const win = getMainWindow();
   if (!win) return;
   const conv = convs.get(gkey);
@@ -3993,7 +3997,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   windows.set(id, win);
 
   const wc = view.webContents;
-  cobrowserProxy.trackPage(wc);
+  cobrowserProxy.trackPage(wc, id);
   const refreshIconBytes = (pageUrl, urls) => {
     invalidatePageIcons(pageUrl, urls);
     for (const target of [getMainWindow()?.webContents, chromeView.view?.webContents,
@@ -8738,7 +8742,10 @@ function registerIpcHandlers(ipcMain) {
       if (!row || !payload.domains?.includes(row.domain)) return { ok: false };
       return cobrowserProxy.addProxyConditions({ ...payload, rows: [row] });
     }
-    return cobrowserProxy.addProxyConditions(payload);
+    const tabId = activeWindowOf(chromeView.gkey || "")?.id;
+    // A click queued before a tab switch must never apply to the new tab.
+    if (!tabId || payload?.tabId !== tabId) return { ok: false };
+    return cobrowserProxy.addProxyConditions({ ...payload, tabId });
   });
   /** 代理下拉里切模式（direct / proxy / auto）。设置页那套整份保存走 cobrowserProxy 自己的通道。 */
   ipcMain.handle("cobrowserChrome:setProxyMode", async (_e, payload) => {
