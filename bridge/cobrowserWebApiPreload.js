@@ -1,5 +1,9 @@
 // Narrow webpage capability. The main process independently validates senderFrame and JSON.
 const { contextBridge, ipcRenderer, webFrame } = require('electron');
+// Decide in the main process using the actual sender frame, before site scripts.
+const policy = process.argv.includes('--flops-cobrowser') ? ipcRenderer.sendSync('browser:popupScripts') : null;
+if (policy?.isolated) void webFrame.executeJavaScriptInIsolatedWorld(1001, [{ code: policy.isolated }]).catch(() => {});
+if (policy?.source) void webFrame.executeJavaScript(policy.source).catch(() => {});
 if (process.isMainFrame) {
   if (location.protocol === 'file:' && location.pathname.endsWith('/cobrowser-home.html')) {
     contextBridge.exposeInMainWorld('__flopsHomeBookmarks', {
@@ -119,12 +123,12 @@ if (process.isMainFrame) {
     matchMedia('(prefers-color-scheme: dark)').addEventListener('change', schedule);
     ipcRenderer.on('browser:requestIcons', (_event, options) => { schedule(); if (options?.includeSiteIcon) collectSiteIcons(); });
     schedule();
-    const source = ipcRenderer.sendSync('browser:popupScripts');
-    if (typeof source === 'string' && source) {
-      webFrame.executeJavaScript(source).catch(() => {});
-    }
   }
-  contextBridge.exposeInMainWorld('__flopsReferenceBridge', {
+  let webApiInstalled = false;
+  const enableWebApi = source => {
+    if (webApiInstalled || typeof source !== 'string' || !source) return;
+    webApiInstalled = true;
+    contextBridge.exposeInMainWorld('__flopsReferenceBridge', {
     insert: async (params) => {
       let raw;
       try {
@@ -145,5 +149,9 @@ if (process.isMainFrame) {
       try { return await ipcRenderer.invoke('browser:insertReference', raw); }
       catch (_) { return { success: false, reason: 'unavailable' }; }
     },
-  });
+    });
+    void webFrame.executeJavaScript(source).catch(() => {});
+  };
+  enableWebApi(policy?.webApi);
+  ipcRenderer.on('browser:enableWebApi', (_event, source) => enableWebApi(source));
 }

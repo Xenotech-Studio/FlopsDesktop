@@ -71,6 +71,7 @@ const { iconAsset, rememberVariants, invalidatePageIcons } = require('./siteIcon
 const videoCodec = require("./cobrowserCodec");
 const { logView } = require("./cobrowserViewLog");
 const { DEFER_PLAYBACK_JS, RELEASE_PLAYBACK_JS } = require("./cobrowserPlayback");
+const COBROWSER_ISOLATED_WORLD = 1001;
 
 // ── 页面对话框统一通道（方案 Z 最小版）──────────────────────────────────────
 /** 覆盖层用来「同步问主进程」的自定义协议。
@@ -2307,7 +2308,7 @@ async function quoteSelectionToComposer(win, params) {
   const exactSel = String((params && params.selectionText) || "");
   let anchors = null;
   try {
-    anchors = await wc.executeJavaScript(SELECTION_ANCHOR_JS(exactSel, Number(params && params.x) || 0, Number(params && params.y) || 0));
+    anchors = await wc.executeJavaScriptInIsolatedWorld(COBROWSER_ISOLATED_WORLD, [{ code: SELECTION_ANCHOR_JS(exactSel, Number(params && params.x) || 0, Number(params && params.y) || 0) }]);
   } catch (_e) {}
   const exact = String((anchors && anchors.exact) || exactSel || "");
   if (!exact.trim()) return;
@@ -3828,6 +3829,12 @@ function buildPageContextMenu(win, params) {
     { label: "重新加载", accelerator: "CmdOrCtrl+R", registerAccelerator: false, click: () => reloadPage(win, false) },
     { label: "强制重新加载（忽略缓存）", accelerator: "Shift+CmdOrCtrl+R", registerAccelerator: false, click: () => reloadPage(win, true) },
   ];
+  if (/^https?:/.test(wc.getURL()) && !webApiEnabledForUrl(win, wc.getURL())) {
+    t.push({ label: "为当前站点启用网页 API", click: () => {
+      win._webApiOrigin = new URL(wc.getURL()).origin;
+      wc.send("browser:enableWebApi", WEB_API_JS(win._dialogNonce));
+    } });
+  }
   if (params.selectionText) {
     // 内容级引用入口：把选中文字连同多重锚点引用给 AI（browser_tab_selection）。
     t.push({ type: "separator" });
@@ -4063,10 +4070,12 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   // document start too: a foreground module awaiting play() must not deadlock
   // waiting for dom-ready to release its promise.
   wc.ipc.on("browser:popupScripts", (event) => {
-    if (event.senderFrame !== wc.mainFrame) { event.returnValue = ""; return; }
-    const sources = popupOptions ? newDocumentScripts(win) : [DEFER_PLAYBACK_JS];
-    if (presentingConvForWindow(win.id) || win._frameStream) sources.push(RELEASE_PLAYBACK_JS);
-    event.returnValue = sources.join(";\n");
+    const top = event.senderFrame === wc.mainFrame;
+    const sources = [];
+    if (!presentingConvForWindow(win.id) && !win._frameStream) sources.push(DEFER_PLAYBACK_JS);
+    if (win._dialogUsers || win._frameStream || convs.get(win.ownerConversationId)?._agentCmdInFlight) sources.push(DIALOG_OVERRIDE_JS(win._dialogNonce));
+    const webApi = top && webApiEnabledForUrl(win, event.senderFrame.url);
+    event.returnValue = { isolated: newDocumentScripts(win).join(";\n"), source: sources.join(";\n"), webApi: webApi ? WEB_API_JS(win._dialogNonce) : "" };
   });
   try {
     wc.setUserAgent(buildChromeUserAgent());
@@ -4352,16 +4361,18 @@ const MODIFIED_LINK_GESTURE_JS = `(() => {
   window.addEventListener('auxclick', preserveNativeLink, true);
 })();`;
 
-/** 注入到每个新文档的脚本（document-start，早于页面脚本）。顺序即注册顺序。
- *   · 对话框覆盖（alert/confirm/prompt → 我们自己的弹窗），见 DIALOG_OVERRIDE_JS；
- *   · 网页 → 外壳的公开 API（window.flops.showDocument），只装顶层 frame，见 WEB_API_JS；
- *   · 默认 color-scheme 兜底（不覆盖页面自己的声明），见 COLOR_SCHEME_DEFAULT_JS。
- *   · 修饰键/中键链接手势交给浏览器，避免站点同时做页内路由，见 MODIFIED_LINK_GESTURE_JS。
- *  都是幂等的（各自有 installed 标记），所以 CDP 注册与事后补注入可以叠加而不打架。
- *  注：⋮ 缩放菜单 / 设置弹窗已迁到独立的 chrome view（见 chromeView / CobrowserChromeRoot），
- *  不再往页面里注入任何菜单脚本（页面零感知、PDF/错误页同样可用）。 */
+/** Default utilities run in an isolated world. Public API, dialogs and media
+ * interception are separately enabled by document-start policy or an action. */
 function newDocumentScripts(win) {
-  return [DEFER_PLAYBACK_JS, DIALOG_OVERRIDE_JS(win._dialogNonce), WEB_API_JS(win._dialogNonce), COLOR_SCHEME_DEFAULT_JS, MODIFIED_LINK_GESTURE_JS];
+  return [COLOR_SCHEME_DEFAULT_JS, MODIFIED_LINK_GESTURE_JS];
+}
+
+function webApiEnabledForUrl(win, url) {
+  try {
+    const origin = new URL(url).origin;
+    if (!/^https?:/.test(url)) return false;
+    return win._webApiOrigin === origin || settings.normalizeWebApiGrants(settings.readWindowCloseSetting().cobrowserWebApiGrants).some(g => g.origin === origin && g.scopes.length);
+  } catch { return false; }
 }
 
 /** 经 CDP 把脚本注册到「之后创建的每个文档」。**全部确认注册**才返回 true 并记下时刻。
@@ -4371,9 +4382,11 @@ function newDocumentScripts(win) {
  *  注册失败的文档由 did-navigate 的兜底补注入接住（见 injectNewDocumentScriptsLate）。 */
 async function installNewDocumentScripts(win) {
   const results = [];
-  for (const source of newDocumentScripts(win)) {
-    results.push(await cdpBounded(win, "Page.addScriptToEvaluateOnNewDocument", { source }, 2000));
-  }
+  // The top-frame sandbox preload installs utilities in Electron world 1001.
+  // Subframes need only background playback gating; foreground frames stay native.
+  results.push(await cdpBounded(win, "Page.addScriptToEvaluateOnNewDocument", {
+    source: `if (window !== window.top && document.visibilityState === 'hidden') { ${DEFER_PLAYBACK_JS} }`,
+  }, 2000));
   const failed = results.filter((r) => !r || r.__timeout || r.__error || !r.identifier);
   if (failed.length) {
     console.warn(
@@ -4493,7 +4506,7 @@ async function injectNewDocumentScriptsLate(win, url) {
   const wc = win.view.webContents;
   if (!wc || wc.isDestroyed()) return;
   try {
-    await wc.executeJavaScript(newDocumentScripts(win).join(";\n"));
+    await wc.executeJavaScriptInIsolatedWorld(COBROWSER_ISOLATED_WORLD, [{ code: newDocumentScripts(win).join(";\n") }]);
     console.log(`[browser] late-injected page scripts on ${win.id} (${url.slice(0, 120)})`);
   } catch (e) {
     // 特殊文档（chrome-error:// / PDF 查看器等）不接受 executeJavaScript，这些页面本也用不上注入。
@@ -5212,9 +5225,10 @@ const DIALOG_OVERRIDE_JS = (nonce) => `(function () {
   if (window.__flopsDialogInstalled) return;   // 幂等：导航重放 / 重复注入都安全
   window.__flopsDialogInstalled = true;
   var NONCE = ${JSON.stringify(String(nonce || ""))};
-  var nativeAlert = window.alert ? window.alert.bind(window) : function () {};
-  var nativeConfirm = window.confirm ? window.confirm.bind(window) : function () { return false; };
-  var nativePrompt = window.prompt ? window.prompt.bind(window) : function () { return null; };
+  var originals = Object.fromEntries(['alert','confirm','prompt'].map(name => [name, Object.getOwnPropertyDescriptor(window, name)]));
+  var nativeAlert = window.alert;
+  var nativeConfirm = window.confirm;
+  var nativePrompt = window.prompt;
   // 'ask' = 交给我们的弹窗等人点；agent 派发动作前会临时写成 accept/dismiss 做快捷应答。
   window.__flopsDialogPolicy = 'ask';
   function policy() { return window.__flopsDialogPolicy || 'ask'; }
@@ -5251,11 +5265,23 @@ const DIALOG_OVERRIDE_JS = (nonce) => `(function () {
     try { r = ask('prompt', msg, dflt); } catch (e) { return nativePrompt(msg, dflt); }
     return r && r.result ? String(r.text == null ? '' : r.text) : null;
   });
+  var installed = { alert: window.alert, confirm: window.confirm, prompt: window.prompt };
+  window.__flopsRestoreDialogs = function () {
+    for (var name of ['alert','confirm','prompt']) {
+      if (window[name] === installed[name]) {
+        if (originals[name]) Object.defineProperty(window, name, originals[name]);
+        else delete window[name];
+      }
+    }
+    delete window.__flopsDialogInstalled;
+    delete window.__flopsDialogPolicy;
+    delete window.__flopsRestoreDialogs;
+  };
 })()`;
 
 // ── 网页 → 外壳：window.flops.showDocument ────────────────────────────────────
-/** 注入到**页面主世界**、只装在顶层 frame 的公开 API（经 Page.addScriptToEvaluateOnNewDocument，
- *  与对话框覆盖脚本同批注入，早于页面脚本）。
+/** 注入到**页面主世界**、只装在顶层 frame 的公开 API。
+ *  已授权 origin 由 preload 在 document-start 启用；首次使用需用户从站点菜单显式启用。
  *
  *  形状照 LSP 的 window/showDocument：
  *      window.flops.showDocument({ uri | path, deviceId?, selection? })
@@ -6023,7 +6049,19 @@ function fsPathWithin(childReal, rootReal) {
  *  对话框，覆盖函数读到的就是这个值，同步返回，原生 sheet 从不产生。 */
 async function setDialogPolicy(win, policy) {
   const v = JSON.stringify(String(policy || "ask"));
-  await jsInWinBounded(win, `(() => { window.__flopsDialogPolicy = ${v}; return true; })()`, 800);
+  // A frame may already be blocked by a native dialog; never wait indefinitely.
+  await Promise.race([
+    Promise.all(win.view.webContents.mainFrame.framesInSubtree.map(frame =>
+      frame.executeJavaScript(`${DIALOG_OVERRIDE_JS(win._dialogNonce)}; window.__flopsDialogPolicy = ${v}; void 0`).catch(() => {}))),
+    waitMs(800),
+  ]);
+}
+
+function restoreDialogs(win) {
+  if (win._dialogUsers || win._frameStream || win.view.webContents.isDestroyed()) return;
+  for (const frame of win.view.webContents.mainFrame.framesInSubtree) {
+    void frame.executeJavaScript("window.__flopsRestoreDialogs?.(); void 0").catch(() => {});
+  }
 }
 
 /** 读走「agent 预声明策略被就地应答掉」的那条记录（读后即清，避免下一次动作重复上报）。
@@ -6371,6 +6409,7 @@ async function startFrameStream(win, opts) {
   await ensureDebuggerReady(win); // Page 域事件没开起来就收不到 screencastFrame
   applyBounds(); // _frameStream 已置位：不在屏的窗口这一下会被搬进投屏宿主
   releasePresentedPlayback(win); // 也覆盖已因 agent 租约寄养、此刻才开始被远端观看的窗口
+  await setDialogPolicy(win, "ask");
   try {
     await cdp(win, "Page.startScreencast", {
       format: "jpeg",
@@ -6390,6 +6429,7 @@ function stopFrameStream(win) {
   const st = win && win._frameStream;
   if (!st) return;
   win._frameStream = null;
+  restoreDialogs(win);
   if (st.started) {
     try {
       cdp(win, "Page.stopScreencast").catch(() => {});
@@ -6619,11 +6659,8 @@ const SNAPSHOT_JS = (maxChars, maxEls) => `(() => {
   const MAX_SCAN = 4000;
   const T1 = ${JSON.stringify(TIER1_SEL)};
 
-  // **先清掉上一轮留下的 ref**。ref 每次快照从 1 重新编号，而属性此前从不清理：上一轮打过 ref
-  // 的元素若这轮没入选，属性就留在 DOM 上；rectForRef 用 querySelector('[data-flops-ref="N"]')
-  // 取**文档序第一个**匹配，很可能命中那个残留节点 —— 表现为「click 成功但点到了别的东西」，
-  // 且只在页面结构变化后偶发，极难复现。清空是唯一能从根上杜绝它的做法。
-  try { document.querySelectorAll('[data-flops-ref]').forEach((e) => e.removeAttribute('data-flops-ref')); } catch (e) {}
+  // References live only in this isolated world; never annotate the shared DOM.
+  globalThis.__flopsRefs = new Map();
 
   const rectOf = (el) => { try { return el.getBoundingClientRect(); } catch (e) { return null; } };
   const isVisible = (el) => {
@@ -6690,7 +6727,7 @@ const SNAPSHOT_JS = (maxChars, maxEls) => `(() => {
   // ── 阶段二：统一写 ref（与阶段一的读分开）
   const elements = take.map((c, idx) => {
     const ref = idx + 1;
-    try { c.el.setAttribute('data-flops-ref', String(ref)); } catch (e) {}
+    globalThis.__flopsRefs.set(ref, c.el);
     const tag = c.el.tagName.toLowerCase();
     const item = { ref, tag, via: c.via };
     let type = '';
@@ -6768,7 +6805,7 @@ const QUERY_JS = ({ selector, text, limit }) => `(() => {
   const LIMIT = ${Number(limit) || 50};
   const SEL = ${JSON.stringify(String(selector || ""))};
   const TXT = ${JSON.stringify(String(text || ""))};
-  try { document.querySelectorAll('[data-flops-ref]').forEach((e) => e.removeAttribute('data-flops-ref')); } catch (e) {}
+  globalThis.__flopsRefs = new Map();
   const rectOf = (el) => { try { return el.getBoundingClientRect(); } catch (e) { return null; } };
   const isVisible = (el) => {
     const r = rectOf(el);
@@ -6826,14 +6863,14 @@ const QUERY_JS = ({ selector, text, limit }) => `(() => {
   });
   const elements = measured.map((m, i) => {
     const ref = i + 1;
-    try { take[i].setAttribute('data-flops-ref', String(ref)); } catch (e) {}
+    globalThis.__flopsRefs.set(ref, take[i]);
     return { ref, ...m };
   });
   return { matched: total, returned: elements.length, truncated: total > elements.length, elements };
 })()`;
 
 async function jsInWin(win, script) {
-  return win.view.webContents.executeJavaScript(script, true);
+  return win.view.webContents.executeJavaScriptInIsolatedWorld(COBROWSER_ISOLATED_WORLD, [{ code: script }], true);
 }
 
 function refSelectorLiteral(ref) {
@@ -6841,7 +6878,7 @@ function refSelectorLiteral(ref) {
   if (!Number.isInteger(n) || n < 0) {
     throw new Error(`invalid ref: ${ref}（须为 read 返回的整数编号，先调用 read 获取）`);
   }
-  return JSON.stringify(`[data-flops-ref="${n}"]`);
+  return `(() => { const el = globalThis.__flopsRefs?.get(${n}); return el?.isConnected ? el : null; })()`;
 }
 
 // ── ref 代数编解码 ─────────────────────────────────────────────────────────────
@@ -6852,7 +6889,7 @@ function bumpSnapshotGen(win) {
 }
 
 /** 给一份快照结果里的 elements[].ref 打上代数标（number → "g<gen>:<n>" 字符串），并挂 snapshot_gen。
- *  DOM 里的 data-flops-ref 仍是纯数字 —— 代数只活在主进程 + 返回给 agent 的 ref 串里。 */
+ *  元素映射留在 isolated world；代数只活在主进程 + 返回给 agent 的 ref 串里。 */
 function encodeSnapshotRefs(gen, snapLike) {
   if (!snapLike || typeof snapLike !== "object") return snapLike;
   if (Array.isArray(snapLike.elements)) {
@@ -6892,7 +6929,7 @@ function assertRefFresh(win, rawRef) {
 async function rectForRef(win, ref) {
   const sel = refSelectorLiteral(ref);
   const js = `(() => {
-    const el = document.querySelector(${sel});
+    const el = ${sel};
     if (!el) return null;
     el.scrollIntoView({ block: 'center', inline: 'center' });
     const r = el.getBoundingClientRect();
@@ -6914,7 +6951,7 @@ async function highlightRef(win, ref) {
     await jsInWinBounded(
       win,
       `(() => {
-        const el = document.querySelector(${sel});
+        const el = ${sel};
         if (!el) return false;
         try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'smooth' }); } catch (e) {}
         const prev = el.getAttribute('style');
@@ -7018,7 +7055,7 @@ async function clickRef(win, ref) {
       // 落到 JS click
     }
   }
-  await jsInWin(win, `(() => { const el = document.querySelector(${sel}); if (el) el.click(); return !!el; })()`);
+  await jsInWin(win, `(() => { const el = ${sel}; if (el) el.click(); return !!el; })()`);
   return { ok: true, ref, via: "js", ...echo };
 }
 
@@ -7074,7 +7111,7 @@ async function hoverRef(win, ref) {
   await jsInWin(
     win,
     `(() => {
-      const el = document.querySelector(${sel});
+      const el = ${sel};
       if (!el) return false;
       const r = el.getBoundingClientRect();
       const opts = {
@@ -7097,7 +7134,7 @@ async function typeInto(win, ref, text, clear, submit) {
   if (ref != null && ref !== "") {
     const sel = refSelectorLiteral(ref);
     const focused = await jsInWin(win, `(() => {
-      const el = document.querySelector(${sel});
+      const el = ${sel};
       if (!el) return false;
       el.focus();
       ${clear ? "try { el.select && el.select(); } catch(e){}" : ""}
@@ -7201,11 +7238,14 @@ function waitMs(ms) {
  *  **复位一定要做**，否则策略会漏给下一次「人自己操作」，把他本该看见的弹窗直接吃掉。 */
 async function withDialogPolicy(win, onDialog, run) {
   const policy = onDialog === "accept" || onDialog === "dismiss" ? onDialog : "ask";
-  await setDialogPolicy(win, policy);
+  win._dialogUsers = (win._dialogUsers || 0) + 1;
   try {
+    await setDialogPolicy(win, policy);
     return await run();
   } finally {
-    await setDialogPolicy(win, "ask"); // 复位：人的回合 = 走我们自己的弹窗等他点
+    win._dialogUsers = Math.max(0, win._dialogUsers - 1);
+    if (win._frameStream) void setDialogPolicy(win, "ask");
+    else restoreDialogs(win);
   }
 }
 
@@ -7797,7 +7837,7 @@ async function runCommand(command, a, gkey, ctx) {
       if (resolved.error) return { ok: false, error: resolved.error };
       const win = resolved.win;
       if (isAgent) win.lastAgentAt = nowMs();
-      // **采样即令旧 ref 过期**：SNAPSHOT_JS 会清空并重编 data-flops-ref，所以在跑它之前就取新代数。
+      // 采样即令旧 ref 过期：SNAPSHOT_JS 会重建 isolated-world 元素映射。
       // 即便这次快照超时没取回来，DOM 也可能已被重编号，旧 ref 必须失效（宁可让 agent 重读，
       // 也不能放任旧 ref 静默指向别的元素）。
       const gen = bumpSnapshotGen(win);
@@ -7864,7 +7904,7 @@ async function runCommand(command, a, gkey, ctx) {
       if (resolved.error) return { ok: false, error: resolved.error };
       const win = resolved.win;
       if (isAgent) win.lastAgentAt = nowMs();
-      // 采样即令旧 ref 过期（同 read：QUERY_JS 也清空并重编 data-flops-ref）。
+      // 采样即令旧 ref 过期（同 read：QUERY_JS 也重建 isolated-world 元素映射）。
       const gen = bumpSnapshotGen(win);
       const res = await jsInWinBounded(
         win,
@@ -7915,7 +7955,7 @@ async function runCommand(command, a, gkey, ctx) {
         win.lastAgentAt = nowMs();
         await highlightRef(win, refN);
       }
-      const res = await hoverRef(win, refN);
+      const res = await withDialogPolicy(win, a.on_dialog, () => hoverRef(win, refN));
       // **hover 同样要过一遍对话框关**（此前只有 click / type / press_key 做了，是个漏网）。
       // 站点的 hover 处理器一样可能弹 confirm/alert —— 而弹窗被我们用同步 XHR 接管，它会把
       // 渲染器的 JS 主线程整个冻住：画面照常（菜单瞬间就弹出来了），但**此后任何
@@ -8504,6 +8544,10 @@ async function execCommand(command, args, ctx) {
       else await teardown();
     }
     conv._agentCmdInFlight = Math.max(0, (conv._agentCmdInFlight || 0) - 1);
+    if (!conv._agentCmdInFlight) for (const wid of conv.windowIds) {
+      const w = getWindow(wid);
+      if (w) restoreDialogs(w);
+    }
     applyBounds();
     conv._agentCmdEndedAt = nowMs();
     // **离屏如实告知**：判据是「操作期间那个窗口在不在用户屏幕上」，所以比的是**视图指针**
