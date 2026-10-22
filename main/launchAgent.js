@@ -160,7 +160,6 @@ function setCoreServiceStartupEnabled(enabled) {
   }
   app.setLoginItemSettings({
     openAtLogin: Boolean(enabled),
-    openAsHidden: true,
     path: process.execPath,
     args: [TRAY_STARTUP_ARG],
   });

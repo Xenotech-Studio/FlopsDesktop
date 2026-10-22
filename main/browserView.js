@@ -656,13 +656,11 @@ function getMainWindow() {
   }
 }
 
-/** 伪装成普通 Chrome UA，去掉 Electron/App 标记，最大化站点（尤其登录）兼容性。 */
+/** 保留运行时原生 UA（版本/平台/架构），只移除 Electron 产品标识。
+ * Electron 45 的 setUserAgent 同时填充原生 UA metadata；不要再用无 metadata 的 CDP
+ * 覆盖普通桌面页面，否则会清空 renderer 的 Client Hints。 */
 function buildChromeUserAgent() {
-  const chromeVer = process.versions.chrome || "120.0.0.0";
-  let platformToken = "Windows NT 10.0; Win64; x64";
-  if (process.platform === "darwin") platformToken = "Macintosh; Intel Mac OS X 10_15_7";
-  else if (process.platform === "linux") platformToken = "X11; Linux x86_64";
-  return `Mozilla/5.0 (${platformToken}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVer} Safari/537.36`;
+  return session.fromPartition(BROWSER_PARTITION).getUserAgent().replace(/\sElectron\/[^\s]+/g, "");
 }
 
 function roundRect(r) {
@@ -2136,7 +2134,9 @@ async function setDeviceEmulation(win, on) {
       await cdp(win, "Emulation.clearDeviceMetricsOverride");
       await cdp(win, "Emulation.setTouchEmulationEnabled", { enabled: false });
       await cdp(win, "Emulation.setEmitTouchEventsForMouse", { enabled: false, configuration: "desktop" }).catch(() => {});
-      await cdp(win, "Emulation.setUserAgentOverride", { userAgent: win._uaBeforeEmulation || win.view.webContents.getUserAgent() });
+      // Clear the device-only CDP override, then restore Electron's native metadata as well as UA.
+      await cdp(win, "Emulation.setUserAgentOverride", { userAgent: "" });
+      win.view.webContents.setUserAgent(win._uaBeforeEmulation || buildChromeUserAgent());
       applyZoom(win); // 回到全局缩放
     }
   } catch (_e) {}
@@ -3852,12 +3852,12 @@ function buildPageContextMenu(win, params) {
         } catch (_e) {}
       },
     });
-    t.push({ label: "复制链接地址", click: () => { try { clipboard.writeText(linkURL); } catch (_e) {} } });
+    t.push({ label: "复制链接地址", click: async () => { try { await clipboard.writeText(linkURL); } catch (_e) {} } });
   }
   if (isImage) {
     t.push({ type: "separator" });
     t.push({ label: "复制图片", click: () => { try { wc.copyImageAt(params.x, params.y); } catch (_e) {} } });
-    t.push({ label: "复制图片地址", click: () => { try { clipboard.writeText(params.srcURL); } catch (_e) {} } });
+    t.push({ label: "复制图片地址", click: async () => { try { await clipboard.writeText(params.srcURL); } catch (_e) {} } });
   }
   if (params.isEditable) {
     t.push({ type: "separator" });
