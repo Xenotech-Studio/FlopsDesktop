@@ -46,6 +46,7 @@ const DEFER_PLAYBACK_JS = `(() => {
       play.call(media).then(() => requests.forEach(r => r.resolve()), error => requests.forEach(r => r.reject(error)));
     }
     pending.clear();
+    delete globalThis.__flopsReleasePlayback;
   };
 })()`;
 

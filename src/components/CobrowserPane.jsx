@@ -1,8 +1,9 @@
 import ExternalReferenceCard from "./ExternalReferenceCard";
+import CobrowserTabIcon from "./CobrowserTabIcon";
 import { webApiGranted, webApiGrantSelection } from "../../main/cobrowserWebApiGrants.js";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, Monitor, MonitorOff, AtSign, MoreVertical, Minus, LocateFixed, LocateOff, Network, KeyRound, Star, LibraryBig } from "lucide-react";
+import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, MonitorOff, AtSign, MoreVertical, Minus, LocateFixed, LocateOff, Network, KeyRound, Star, LibraryBig } from "lucide-react";
 import CobrowserRelayStats, { createRelayStats, recordRelayFrame, measureRelayRequest } from "./CobrowserRelayStats.jsx";
 import { supportsRelayVp9, createRelayVideoDecoder } from "../lib/cobrowserVideo.js";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
@@ -1179,8 +1180,10 @@ export default function CobrowserPane({
         isCurrentDevice: special ? !!localDeviceId && targetDeviceId === localDeviceId : eid === String(targetDeviceId || ""),
         live: !!live,
         metaSyncedAt: live?.metaSyncedAt,
+        faviconUrls: live?.faviconUrls || [],
+        loading: !!live?.loading,
         title: (live && live.title) || w.title || "",
-        url: (live && live.url) || w.url || "",
+        url: live?.url && live.url !== 'about:blank' ? live.url : (w.url || live?.requested_url || live?.url || ''),
         ownerConversationId: String(w.owner_conversation_id || ""),
         createdAt: Number(w.created_at || 0),
         // 用户排定的次序（服务端 sort_key）。null = 没排过，按创建时间排在已排序的之后。
@@ -1234,6 +1237,8 @@ export default function CobrowserPane({
         isCurrentDevice: t.special === "newtab" ? targetDeviceId === localDeviceId : true,
         live: true,
         metaSyncedAt: t.metaSyncedAt,
+        faviconUrls: t.faviconUrls || [],
+        loading: !!t.loading,
         title: t.title || "",
         url: (!t.url || t.url === "about:blank") ? (t.requested_url || t.url || "") : t.url,
         ownerConversationId: String(conversationId || ""),
@@ -1311,10 +1316,9 @@ export default function CobrowserPane({
   /** 点影子标签：在**当前所选设备**上重开该 URL（同机走 IPC，跨机走中继——sendCmd 已按 isCross 分流）。 */
   const onGhostClick = useCallback(
     async (g) => {
-      if (!g.url) return;
       // 带上 object id：主进程据此把新 session **绑回同一个 tab-object**，而不是新建一个。
       // 不带的话原记录会永远留作影子、旁边再多一个同 URL 的活标签（重复）。
-      await sendCmd("tab.new", { url: g.url, windowId: g.id, ownerConversationId: g.ownerConversationId });
+      await sendCmd("tab.new", { url: g.url, title: g.title, windowId: g.id, ownerConversationId: g.ownerConversationId });
       void fetchServerWindows();
     },
     [sendCmd, fetchServerWindows],
@@ -1337,8 +1341,8 @@ export default function CobrowserPane({
       }
       if (t.isCurrentDevice) {
         // 同一台机器：活着就切前台，没活 session 就按原 objectId 恢复（ensureSession 保证 1:1）。
-        if (t.live) sendCmd("tab.activate", { id: t.localId });
-        else void onGhostClick({ id: t.globalId, url: t.url, ownerConversationId: t.ownerConversationId });
+        if (t.live) sendCmd("tab.activate", { id: t.localId, url: t.url, title: t.title, ownerConversationId: t.ownerConversationId });
+        else void onGhostClick({ id: t.globalId, url: t.url, title: t.title, ownerConversationId: t.ownerConversationId });
         return;
       }
       const renderDeviceId = t.special === "newtab" ? localDeviceId : t.executorId;
@@ -1348,6 +1352,7 @@ export default function CobrowserPane({
         executorId: renderDeviceId,
         windowId: t.globalId,
         url: t.url,
+        title: t.title,
         ownerConversationId: t.ownerConversationId,
       });
     },
@@ -1363,6 +1368,15 @@ export default function CobrowserPane({
   }, [remoteDefaultPage, legacyDefaultPage, localCanHostBrowser, pendingFocus, allTabs, activeId, onTabClick]);
 
   const defaultRestoreRef = useRef(false);
+  // A metadata poll may finish after an empty replica was materialized. Reuse
+  // the activation command; the executor owns idempotence and navigation intent.
+  useEffect(() => {
+    const live = tabs.find(t => t.id === activeId && t.needsRestore);
+    const meta = live && serverWindows.find(w => w.window_id === live.globalId);
+    if (meta?.url && meta.url !== 'about:blank' && meta.url !== HOME_URL) {
+      void sendCmd('tab.activate', { id: live.id, url: meta.url, title: meta.title, ownerConversationId: meta.owner_conversation_id });
+    }
+  }, [tabs, serverWindows, activeId, sendCmd]);
   useEffect(() => {
     if (!paneActive || !serverFetchedAt || stateReadyFor !== `${conversationId}:${targetDeviceId}` ||
         activeId || pendingFocus || defaultRestoreRef.current ||
@@ -1526,18 +1540,22 @@ export default function CobrowserPane({
       // 那边要按原 objectId + 原 url 就地恢复一个 session（与点影子标签同一套）。这两个字段
       // 只有这一层有——执行端手里没有服务端记录，自己恢复只能退化成 HOME_URL，等于把用户的
       // 页面换成一张空白页。
-      void relayTo(reapDeviceId, "window.reap", {
+      const reapArgs = {
         windowId: t.localId,
         activateAfter: activateAfter ? activateAfter.localId : "",
         activateAfterUrl: activateAfter ? activateAfter.url || "" : "",
         activateAfterOwner: activateAfter ? activateAfter.ownerConversationId || "" : "",
-      }).then((r) => {
+      };
+      const reap = reapDeviceId === localDeviceId && browser
+        ? browser.command('window.reap', reapArgs, conversationId)
+        : relayTo(reapDeviceId, 'window.reap', reapArgs);
+      void reap.then((r) => {
         if (!r || r.ok === false) {
           try {
             console.warn("[cobrowser] 实体回收未成功（已由 meta 关闭，等对账兜底）:", gid, r);
           } catch (_e) {}
         }
-      });
+      }).catch(error => console.warn('[cobrowser] local entity reap failed', error));
       return true;
     },
     [session?.server_base_url, session?.access_token, conversationId, relayTo, localDeviceId, browser],
@@ -1604,13 +1622,31 @@ export default function CobrowserPane({
       // 直到执行端把 reap 做完、广播回来才归位。那段空缺 = 一次「UI → 服务器 → 执行端」中继
       // 往返（服务器在公网上，几百毫秒到一秒都可能），足够看得清清楚楚。
       //
-      // 标签条的选中态是**纯 UI 事实**，本地就能立刻算对（回落目标是我们自己挑的），没有理由
-      // 让它排在网络往返后面。页面区不同：那是执行端的原生 WebContentsView，只能由它来切，
-      // 所以"旧页面残留到广播到达"消不掉——但那已经不是空缺，而是一个正常的加载过渡。
-      // 关闭失败时不用回滚：末尾的 refreshState / 执行端广播会把真值写回来。
+      // Native presentation follows the same optimistic transition as the strip.
+      // Retain (but detach) the old page until metadata confirms deletion, so a
+      // rejected close can restore it without a reload or lost form state.
       if (activeItem && fallback) setActiveId(fallback.localId);
       initialPageHandledRef.current = true;
+      const localItems = browser && targetDeviceId === localDeviceId ? items.filter(t => t.isCurrentDevice) : [];
+      const token = crypto.randomUUID();
+      let prepared = false;
+      if (localItems.length) {
+        try {
+          const raw = await browser.command('view.closeTransition', {
+            phase: 'prepare', token, ids: localItems.map(t => t.localId),
+            fallback: fallback ? { id: fallback.localId, url: fallback.url, ownerConversationId: fallback.ownerConversationId } : null,
+          }, conversationId);
+          prepared = cmdPayload(raw)?.ok === true;
+        } catch (error) { console.warn('[cobrowser] close presentation unavailable', error); }
+      }
       const closed = await Promise.all(items.map((t) => closeOne(t, t === activeItem ? fallback : null)));
+      if (prepared) {
+        try {
+          await browser.command('view.closeTransition', { phase: 'settle', token,
+            closedIds: items.filter((t, i) => closed[i] && localItems.includes(t)).map(t => t.localId),
+          }, conversationId);
+        } catch (error) { console.warn('[cobrowser] close settlement unavailable', error); }
+      }
       // 这里曾等 600ms 再重拉：那时记录是**执行端**关完窗口后回头删的，要留一个往返的余量。
       // 现在删记录就是 closeOne 那次 POST 的直接结果（响应回来时服务端已经删干净了），
       // 等待没有任何意义 —— 立刻重拉，标签条收敛快一拍。
@@ -1646,7 +1682,7 @@ export default function CobrowserPane({
         onClosePane?.();
       }
     },
-    [closeOne, fetchServerWindows, canHostBrowser, targetDeviceId, activeId, onClosePane, consumedNewtabIds],
+    [closeOne, fetchServerWindows, canHostBrowser, targetDeviceId, activeId, onClosePane, consumedNewtabIds, browser, localDeviceId, conversationId],
   );
 
   const onTabClose = useCallback((t) => closeTabs([t]), [closeTabs]);
@@ -1767,6 +1803,7 @@ export default function CobrowserPane({
     (async () => {
       await sendCmd("tab.new", {
         url: p.url,
+        title: p.title,
         windowId: p.windowId,
         ownerConversationId: p.ownerConversationId,
       });
@@ -2839,9 +2876,8 @@ export default function CobrowserPane({
                   所以这里没有分行、没有设备徽标、没有二等公民样式，点哪个就打开哪个。
 
                   平级不等于长得一模一样。两个正交的视觉通道各表达一件事，互不侵占：
-                    · **图标 = 这个标签跑在哪儿**。本地快通路（同执行端，原生 WebContentsView 直接
-                      上屏）用地球仪；跑在另一台执行端上（画面走中继帧）用显示器图标。这是用户
-                      需要知道的事实：它决定跟手程度与画质，而不是把标签分成三六九等。
+                    · 本机显示网站 favicon 和主文档加载环；默认页/无图标回退地球仪。
+                      远端暂保留显示器图标，不把缺失的实时状态猜成加载完成。
                     · **虚线 + 降透明 = 还没加载**。＝我们确知它此刻没有活 session（只有当前正在
                       驱动的那台执行端能给出这个事实），点一下按原 URL 加载回来，与浏览器丢弃
                       休眠标签后重新加载同理。 */}
@@ -2910,11 +2946,7 @@ export default function CobrowserPane({
                     }}
                     title={[state, where, t.url || t.title || ""].filter(Boolean).join("\n")}
                   >
-                    {nearby ? (
-                      <Globe size={13} className="browser-tab-icon" aria-hidden />
-                    ) : (
-                      <Monitor size={13} className="browser-tab-icon" aria-hidden />
-                    )}
+                    <CobrowserTabIcon local={nearby} newtab={t.special === 'newtab'} loading={t.loading} urls={t.faviconUrls} pageUrl={t.url} />
                     {agentHere ? <span className="browser-tab-agent-dot" aria-label="Agent 正在用这个标签页" /> : null}
                     {/* 标题没到就显示 Untitled（不退回 URL）：等宽标签下，一格里塞半截 URL 既读不出
                         是什么站、又会在标题到达时整格文字跳变。URL 仍在 title 悬浮提示里，随时可查。 */}

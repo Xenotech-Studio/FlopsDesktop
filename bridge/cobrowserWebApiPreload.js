@@ -1,9 +1,15 @@
 // Narrow webpage capability. The main process independently validates senderFrame and JSON.
 const { contextBridge, ipcRenderer, webFrame } = require('electron');
+// Decide in the main process using the actual sender frame, before site scripts.
+const policy = process.argv.includes('--flops-cobrowser') ? ipcRenderer.sendSync('browser:popupScripts') : null;
+if (policy?.isolated) void webFrame.executeJavaScriptInIsolatedWorld(1001, [{ code: policy.isolated }]).catch(() => {});
+if (policy?.source) void webFrame.executeJavaScript(policy.source).catch(() => {});
 if (process.isMainFrame) {
   if (location.protocol === 'file:' && location.pathname.endsWith('/cobrowser-home.html')) {
     contextBridge.exposeInMainWorld('__flopsHomeBookmarks', {
       cache: () => ipcRenderer.invoke('browser:homeBookmarks', 'cache'),
+      iconAsset: payload => ipcRenderer.invoke('browser:homeBookmarks', 'icon', payload),
+      onIconVariants: callback => { ipcRenderer.on('browser:iconVariants', () => callback()); },
       list: () => ipcRenderer.invoke('browser:homeBookmarks', 'list'),
       open: url => ipcRenderer.invoke('browser:homeBookmarks', 'open', url),
       onChanged: callback => { ipcRenderer.on('browser:bookmarks-changed', (_event, data) => callback({ bookmarks: data.bookmarks })); },
@@ -28,17 +34,25 @@ if (process.isMainFrame) {
     const collect = async () => {
       const gen = ++generation;
       const pageUrl = location.href;
-      const candidates = [...siteIcons];
+      const scheme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      const candidates = siteIcons.filter(icon => !icon.media || matchMedia(icon.media).matches);
+      const themeCandidates = [];
       const add = (src, rank, pixels, base) => { const url = httpUrl(src, base); if (url) candidates.push({ url, rank, pixels }); };
       const publish = () => {
         if (gen !== generation || location.href !== pageUrl) return;
         candidates.sort((a, b) => a.rank - b.rank || b.pixels - a.pixels);
-        ipcRenderer.send('browser:pageIcons', { pageUrl, urls: [...new Set(candidates.map(x => x.url))].slice(0, 12) });
+        ipcRenderer.send('browser:pageIcons', { pageUrl, urls: [...new Set(candidates.map(x => x.url))].slice(0, 12), scheme, themeUrls: themeCandidates.sort((a,b) => b.pixels-a.pixels).map(x => x.url) });
       };
       const manifestUrls = [...siteManifestUrls];
       document.querySelectorAll('link[rel][href]').forEach(link => {
         const rel = link.rel.toLowerCase().split(/\s+/);
         const pixels = size(link.getAttribute('sizes'));
+        const media = link.getAttribute('media') || '';
+        if (media && !matchMedia(media).matches) return;
+        if (rel.includes('icon') && media) {
+          const url = httpUrl(link.href); if (url) themeCandidates.push({ url, pixels });
+          return;
+        }
         if (rel.includes('apple-touch-icon') || rel.includes('apple-touch-icon-precomposed')) add(link.href, pixels && pixels < 128 ? 3 : 0, pixels);
         else if (rel.includes('icon')) add(link.href, pixels >= 128 ? 2 : 3, pixels);
         if (rel.includes('manifest')) { const url = httpUrl(link.href); if (url) manifestUrls.push(url); }
@@ -66,7 +80,7 @@ if (process.isMainFrame) {
       }));
       publish();
     };
-    const schedule = () => { clearTimeout(timer); timer = setTimeout(() => void collect(), 80); };
+    const schedule = () => { generation++; clearTimeout(timer); timer = setTimeout(() => void collect(), 80); };
     // Subpages sometimes advertise a tiny article/video thumbnail as their touch
     // icon. On bookmark intent only, read same-origin home metadata, anonymously.
     // Parse inert HTML (never run scripts); retain URLs only, not image bytes.
@@ -89,11 +103,13 @@ if (process.isMainFrame) {
         const doc = new DOMParser().parseFromString(`${head}</head>`, 'text/html');
         const base = httpUrl(doc.querySelector('base[href]')?.getAttribute('href'), `${origin}/`) || `${origin}/`;
         doc.querySelectorAll('link[rel][href]').forEach(link => {
+          const media = link.getAttribute('media') || '';
+          // Keep the query with cached homepage candidates; re-evaluate on theme changes.
           const rel = link.getAttribute('rel').toLowerCase().split(/\s+/);
           const url = httpUrl(link.getAttribute('href'), base); if (!url) return;
           const pixels = size(link.getAttribute('sizes'));
-          if ((rel.includes('apple-touch-icon') || rel.includes('apple-touch-icon-precomposed')) && (!pixels || pixels >= 128)) siteIcons.push({ url, rank: -1, pixels });
-          else if (rel.includes('icon') && pixels >= 128) siteIcons.push({ url, rank: 2, pixels });
+          if ((rel.includes('apple-touch-icon') || rel.includes('apple-touch-icon-precomposed')) && (!pixels || pixels >= 128)) siteIcons.push({ url, rank: -1, pixels, media });
+          else if (rel.includes('icon') && pixels >= 128) siteIcons.push({ url, rank: 2, pixels, media });
           if (rel.includes('manifest')) siteManifestUrls.push(url);
         });
         siteIcons = siteIcons.slice(0, 12); siteManifestUrls = siteManifestUrls.slice(0, 2);
@@ -102,16 +118,17 @@ if (process.isMainFrame) {
     };
     new MutationObserver(records => {
       if (records.some(r => r.type === 'attributes' ? /^(LINK|BASE)$/.test(r.target.tagName) : [...r.addedNodes, ...r.removedNodes].some(n => n.nodeType === 1 && (n.matches('link,base') || n.querySelector('link,base'))))) schedule();
-    }).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['href', 'rel', 'sizes', 'purpose'] });
+    }).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['href', 'rel', 'sizes', 'purpose', 'media'] });
     document.addEventListener('DOMContentLoaded', schedule, { once: true });
+    matchMedia('(prefers-color-scheme: dark)').addEventListener('change', schedule);
     ipcRenderer.on('browser:requestIcons', (_event, options) => { schedule(); if (options?.includeSiteIcon) collectSiteIcons(); });
     schedule();
-    const source = ipcRenderer.sendSync('browser:popupScripts');
-    if (typeof source === 'string' && source) {
-      webFrame.executeJavaScript(source).catch(() => {});
-    }
   }
-  contextBridge.exposeInMainWorld('__flopsReferenceBridge', {
+  let webApiInstalled = false;
+  const enableWebApi = source => {
+    if (webApiInstalled || typeof source !== 'string' || !source) return;
+    webApiInstalled = true;
+    contextBridge.exposeInMainWorld('__flopsReferenceBridge', {
     insert: async (params) => {
       let raw;
       try {
@@ -132,5 +149,9 @@ if (process.isMainFrame) {
       try { return await ipcRenderer.invoke('browser:insertReference', raw); }
       catch (_) { return { success: false, reason: 'unavailable' }; }
     },
-  });
+    });
+    void webFrame.executeJavaScript(source).catch(() => {});
+  };
+  enableWebApi(policy?.webApi);
+  ipcRenderer.on('browser:enableWebApi', (_event, source) => enableWebApi(source));
 }

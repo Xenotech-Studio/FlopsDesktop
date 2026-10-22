@@ -409,7 +409,7 @@ app.whenReady().then(async () => {
         await site.executeJavaScript(`(()=>{const l=document.createElement('link');l.rel='icon';l.href='/icon-small.svg';l.sizes='16x16';document.head.append(l)})()`);
         await wait(600);
       }
-      const icon = await wc.executeJavaScript(`(()=>{const e=document.querySelector('.cbchrome-site-icon'),i=e.querySelector('img');return{kind:e.dataset.iconKind,src:i?.src,rect:e.getBoundingClientRect().toJSON(),image:i?.getBoundingClientRect().toJSON()}})()`);
+      const icon = await wc.executeJavaScript(`(()=>{const e=document.querySelector('.cbchrome-site-icon'),i=e.querySelector('img');return{kind:e.dataset.iconKind,src:i?.dataset.iconUrl,rect:e.getBoundingClientRect().toJSON(),image:i?.getBoundingClientRect().toJSON()}})()`);
       assert.equal(icon.kind, ['large', 'manifest', 'dynamic'].includes(kind) ? 'large' : ['small', 'broken'].includes(kind) ? 'favicon' : 'placeholder');
       if (icon.kind === 'large') assert.equal(icon.image.width, 72);
       if (icon.kind === 'favicon') assert.equal(icon.image.width, 16);
@@ -438,7 +438,7 @@ app.whenReady().then(async () => {
       for (const theme of ['light', 'dark']) {
         nativeTheme.themeSource = theme;
         await click(shell.webContents, '.browser-address-star'); await wait(2500);
-        const icon = await wc.executeJavaScript(`(()=>{const e=document.querySelector('.cbchrome-site-icon'),i=e.querySelector('img');return{kind:e.dataset.iconKind,src:i?.src,naturalWidth:i?.naturalWidth,naturalHeight:i?.naturalHeight}})()`);
+        const icon = await wc.executeJavaScript(`(()=>{const e=document.querySelector('.cbchrome-site-icon'),i=e.querySelector('img');return{kind:e.dataset.iconKind,src:i?.dataset.iconUrl,naturalWidth:i?.naturalWidth,naturalHeight:i?.naturalHeight}})()`);
         const layout = await wc.executeJavaScript(`(()=>{const m=document.querySelector('.cbchrome-bookmark'),u=document.querySelector('.cbchrome-url-input');return{text:m.innerText,height:m.clientHeight,scrollHeight:m.scrollHeight,width:m.clientWidth,scrollWidth:m.scrollWidth,url:u.value,urlScroll:u.scrollLeft,buttons:[...m.querySelectorAll('button')].map(x=>({text:x.innerText,bottom:x.getBoundingClientRect().bottom})),bottom:m.getBoundingClientRect().bottom}})()`);
         assert.doesNotMatch(layout.text, /离线缓存|Not Found|internal|debug-path/);
         assert.equal(layout.height, layout.scrollHeight); assert.equal(layout.width, layout.scrollWidth);

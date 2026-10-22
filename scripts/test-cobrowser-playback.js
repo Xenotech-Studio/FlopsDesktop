@@ -84,9 +84,34 @@ app.whenReady().then(async () => {
   console.log('PASS selection resumes deferred media, cancellation stays cancelled', shown);
   await cmd('view.setVisible', { visible: false });
   await wait(100); assert.equal((await sample(child)).visibility, 'hidden');
-  await cmd('frame.start', { viewer_id: 'playback-test', codec: 'jpeg' });
+  const viewer = { origin: 'user', conversationId: 'playback-viewer' };
+  await cmd('window.share', { windowId: tab.id, conversationId: viewer.conversationId, active: true });
+  await cmd('frame.start', { viewer_id: 'playback-test', codec: 'jpeg' }, viewer);
   assert.equal(child.getBackgroundThrottling(), false);
-  const frame = await cmd('frame.next', { viewer_id: 'playback-test', timeout_ms: 1000 }); assert.ok(frame.base64);
+  const frame = await cmd('frame.next', { viewer_id: 'playback-test', timeout_ms: 1000 }, viewer); assert.ok(frame.base64);
+  const rate = async () => {
+    let frames = 0;
+    const onFrame = (_event, method) => { if (method === 'Page.screencastFrame') frames++; };
+    child.debugger.on('message', onFrame);
+    const start = Date.now(), a = await sample(child);
+    let delivered = 0;
+    while (Date.now()-start < 1100) {
+      const packet = await cmd('frame.next', { viewer_id: 'playback-test', timeout_ms: 200 }, viewer);
+      if (packet.base64) delivered++;
+    }
+    const b = await sample(child);
+    child.debugger.removeListener('message', onFrame);
+    const seconds = (Date.now()-start)/1000;
+    return { raf: (b.raf-a.raf)/seconds, captureFps: frames/seconds, deliveredFps: delivered/seconds };
+  };
+  const castBefore = await rate();
+  await cmd('view.closeTransition', { phase:'prepare', token:'cast-close-probe', ids:[tab.id] });
+  const castPendingClose = await rate();
+  assert.ok(castPendingClose.raf >= castBefore.raf * 0.8 && castPendingClose.raf > 30);
+  assert.ok(castPendingClose.captureFps >= castBefore.captureFps * 0.8 && castPendingClose.captureFps > 10);
+  assert.ok(castPendingClose.deliveredFps >= castBefore.deliveredFps * 0.8);
+  await cmd('view.closeTransition', { phase:'settle', token:'cast-close-probe', closedIds:[] });
+  console.log('PASS cast rendering/capture during pending local close', { castBefore, castPendingClose });
   await cmd('frame.stop', { viewer_id: 'playback-test' });
   await wait(100); assert.equal(child.getBackgroundThrottling(), true); assert.equal((await sample(child)).visibility, 'hidden');
   console.log('PASS cast-host full-speed rendering and cleanup back to hidden throttled state');

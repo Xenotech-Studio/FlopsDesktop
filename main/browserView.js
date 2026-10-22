@@ -64,10 +64,14 @@ const externalRequests = createExternalReferenceRequests({
 });
 const { consumedNewtabs, consumeNewtab } = require("./cobrowserNewtabConsumption");
 const cobrowserProxy = require("./cobrowserProxy");
+const { failureDomain } = require("./cobrowserProxyFailures");
 const { createBookmarkManager, safeIconUrl } = require("./cobrowserBookmarks");
+const { rankedFavicons } = require("./tabFavicons");
+const { iconAsset, rememberVariants, invalidatePageIcons } = require('./siteIconAssets');
 const videoCodec = require("./cobrowserCodec");
 const { logView } = require("./cobrowserViewLog");
 const { DEFER_PLAYBACK_JS, RELEASE_PLAYBACK_JS } = require("./cobrowserPlayback");
+const COBROWSER_ISOLATED_WORLD = 1001;
 
 // ── 页面对话框统一通道（方案 Z 最小版）──────────────────────────────────────
 /** 覆盖层用来「同步问主进程」的自定义协议。
@@ -147,7 +151,7 @@ function setCobrowserZoomAll(value) {
   return cobrowserZoom;
 }
 
-const BROWSER_PARTITION = "persist:flopsbrowser";
+const { BROWSER_PARTITION } = require('./cobrowserSession');
 // Stable across executors and installations; only resolve at the navigation boundary.
 const HOME_URL = "flops://newtab";
 
@@ -630,6 +634,7 @@ function configure(options) {
   cobrowserProxy.configure({
     getPartition: () => BROWSER_PARTITION,
     onChange: (st) => {
+      applyBounds(); // Failure entry can change the proxy menu height.
       sendChromePresent(); // 代理下拉里那组要跟着高亮
       broadcastProxyState(st); // 地址栏那颗按钮要跟着变色/显隐
     },
@@ -1318,11 +1323,20 @@ function windowForSeamLine() {
 /** 主题一变（外壳里切亮/暗会写进程级 nativeTheme.themeSource，见 ipcHandlers 的 setAppearance），
  *  devtools 自己就换色（不重载，实测 ~50ms 到位），中缝跟着重读。
  *  **整串跑完、不早停** —— 理由见 scheduleSeamLineColorSync。 */
+let iconThemeValue = nativeTheme.shouldUseDarkColors;
+let iconThemeEpoch = 0;
+function currentIconThemeEpoch() {
+  const value = nativeTheme.shouldUseDarkColors;
+  if (value !== iconThemeValue) { iconThemeValue = value; iconThemeEpoch++; }
+  return iconThemeEpoch;
+}
 function watchThemeForSeamLine() {
   if (watchThemeForSeamLine.wired) return;
   watchThemeForSeamLine.wired = true;
   try {
     nativeTheme.on("updated", () => {
+      // Event/updated delivery can interleave: don't cancel new-theme events.
+      currentIconThemeEpoch();
       const win = windowForSeamLine();
       if (win) scheduleSeamLineColorSync(win, [80, 250, 700, 1500], false);
     });
@@ -2264,7 +2278,7 @@ function ensureShellReloadShortcut() {
 
 function presentingConvForWindow(wid) {
   for (const [, conv] of convs) {
-    if (conv.visible && conv.activeWindowId === wid && hasArea(conv.bounds)) return conv;
+    if (conv.visible && conv.activeWindowId === wid && !conv._closingIds?.has(wid) && hasArea(conv.bounds)) return conv;
   }
   return null;
 }
@@ -2294,7 +2308,7 @@ async function quoteSelectionToComposer(win, params) {
   const exactSel = String((params && params.selectionText) || "");
   let anchors = null;
   try {
-    anchors = await wc.executeJavaScript(SELECTION_ANCHOR_JS(exactSel, Number(params && params.x) || 0, Number(params && params.y) || 0));
+    anchors = await wc.executeJavaScriptInIsolatedWorld(COBROWSER_ISOLATED_WORLD, [{ code: SELECTION_ANCHOR_JS(exactSel, Number(params && params.x) || 0, Number(params && params.y) || 0) }]);
   } catch (_e) {}
   const exact = String((anchors && anchors.exact) || exactSel || "");
   if (!exact.trim()) return;
@@ -3087,18 +3101,20 @@ function broadcastProxyState(st) {
 function sendChromePresent() {
   // 菜单里已经没有开发者工具那一组了（F12 开关 + devtools 自己顶栏的 Dock side 就够用），
   // 所以这里也不再推它的开关/形态。
+  const activePage = (!["proxy", "proxyFailures"].includes(chromeView.mode) && chromeView.page) || (() => {
+    const w = activeWindowOf(chromeView.gkey || "");
+    return w ? { url: w.view?.webContents?.getURL?.() || w.url || "", title: w.view?.webContents?.getTitle?.() || w.title || "", iconCandidates: w.iconCandidates || [] } : null;
+  })();
   const payload = {
     mode: chromeView.mode,
     openRevision: chromeView.openRevision || 0,
     zoom: cobrowserZoom,
     groupKey: chromeView.gkey || "",
     shadowPad: CHROME_SHADOW_PAD, // 页面按它内缩菜单本体（见 chromeBoundsFor）
-    proxy: cobrowserProxy.publicState(), // 代理：服务器 / 模式 / 规则 / 功能区按钮开关
+    proxy: cobrowserProxy.publicState(activeWindowOf(chromeView.gkey || "")?.id),
     settingsPage: chromeView.settingsPage || "",
-    activePage: chromeView.page || (() => {
-      const w = activeWindowOf(chromeView.gkey || "");
-      return w ? { url: w.url || w.view?.webContents?.getURL?.() || "", title: w.title || w.view?.webContents?.getTitle?.() || "", iconCandidates: w.iconCandidates || [] } : null;
-    })(),
+    activePage,
+    activeProxyDomain: failureDomain(activePage?.url || ""),
   };
   if (!chromeView.view) return;
   if (chromeView.ready) {
@@ -3135,12 +3151,16 @@ function chromeBoundsFor(rect, mode) {
   if (mode === "settings") {
     return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
   }
-  const desiredW = mode === "bookmark" ? CHROME_BOOKMARK_W : mode === "bookmarks" ? CHROME_BOOKMARKS_W : CHROME_MENU_W;
+  const desiredW = mode === "proxyFailures" ? 400 : mode === "bookmark" ? CHROME_BOOKMARK_W : mode === "bookmarks" ? CHROME_BOOKMARKS_W : CHROME_MENU_W;
   const w = Math.min(desiredW, rect.width);
-  const desiredH = mode === "proxy" ? CHROME_PROXY_H : mode === "bookmark" ? CHROME_BOOKMARK_H : mode === "bookmarks" ? CHROME_BOOKMARKS_H : CHROME_MENU_BASE_H;
+  const proxyState = cobrowserProxy.publicState(activeWindowOf(chromeView.gkey || "")?.id);
+  const failureRows = proxyState.failures.length;
+  const active = activeWindowOf(chromeView.gkey || "");
+  const hasCurrentDomain = proxyState.mode === "auto" && !!failureDomain(active?.view?.webContents?.getURL?.() || active?.url || "");
+  const desiredH = mode === "proxyFailures" ? (w < 360 ? 340 : 260) + Math.min(6, failureRows) * 32 : mode === "proxy" ? CHROME_PROXY_H + (failureRows ? 30 : 0) + (hasCurrentDomain ? 40 : 0) : mode === "bookmark" ? CHROME_BOOKMARK_H : mode === "bookmarks" ? CHROME_BOOKMARKS_H : CHROME_MENU_BASE_H;
   const h = Math.min(desiredH, rect.height);
   // 代理下拉挂在**触发它的那颗按钮**下面（外壳把按钮右缘的 x 传过来）；⋮ 菜单照旧右对齐视口。
-  const anchor = ["proxy", "bookmark", "bookmarks"].includes(mode) && Number.isFinite(Number(chromeView.anchorX)) ? Number(chromeView.anchorX) : null;
+  const anchor = ["proxy", "proxyFailures", "bookmark", "bookmarks"].includes(mode) && Number.isFinite(Number(chromeView.anchorX)) ? Number(chromeView.anchorX) : null;
   let x = anchor == null ? rect.x + rect.width - w - CHROME_MENU_MARGIN : rect.x + anchor - w;
   if (x < rect.x) x = rect.x;
   if (x + w > rect.x + rect.width) x = rect.x + rect.width - w;
@@ -3172,7 +3192,7 @@ function showChromeView(gkey, mode) {
   ensureChromeView();
   chromeView.openRevision = (chromeView.openRevision || 0) + 1;
   if (gkey) chromeView.gkey = gkey;
-  chromeView.mode = ["settings", "proxy", "bookmark", "bookmarks"].includes(mode) ? mode : "menu";
+  chromeView.mode = ["settings", "proxy", "proxyFailures", "bookmark", "bookmarks"].includes(mode) ? mode : "menu";
   chromeView.visible = true;
   chromeView.orderDirty = true;
   applyBounds(); // 由 applyBounds 据当前上屏视口贴 bounds + 提层
@@ -3202,7 +3222,7 @@ function toggleChromeView(gkey, mode) {
 /** 渲染层请求切模式（菜单里点「设置…」→ settings：把 view 从菜单小矩形放大到整块视口）。 */
 function chromeSetMode(mode, page) {
   if (!chromeView.view || !chromeView.visible) return;
-  chromeView.mode = ["settings", "proxy", "bookmark", "bookmarks"].includes(mode) ? mode : "menu";
+  chromeView.mode = ["settings", "proxy", "proxyFailures", "bookmark", "bookmarks"].includes(mode) ? mode : "menu";
   if (chromeView.mode === "settings") chromeView.settingsPage = String(page || "");
   chromeView.orderDirty = true;
   applyBounds();
@@ -3308,6 +3328,15 @@ function applyBounds() {
     // 从未合成过的后台页 captureScreenshot 挂起。agent 租约不放行媒体播放。
     if (!onscreen && (win._frameStream || agentBusy)) {
       moveToCastHost(win);
+      continue;
+    }
+    // A close awaiting metadata is reversible, but must not leave pixels in the
+    // local viewport. Do not let attachment recovery remount that retained view.
+    if (!onscreen && [...convs.values()].some(c => c._closingIds?.has(wid))) {
+      win.view.setVisible(false);
+      applyDevToolsBounds(win, null);
+      detachPage(getMainWindow(), win, 'close-pending');
+      win._shown = false;
       continue;
     }
     // Reconcile actual membership even when a failed return lost its cached flag.
@@ -3417,7 +3446,10 @@ function windowSummary(win, conv) {
     const wc = win.view.webContents;
     title = wc.getTitle() || "";
     url = publicPageUrl(wc.getURL() || "");
-    loading = wc.isLoading();
+    const restoring = pendingRestorePresentation(win, url);
+    if (restoring) { url = win.url || win.requestedUrl || url; title = win.title || title; }
+    if ((!title || title === 'about:blank') && usableRestoreUrl(url)) title = win.title || '';
+    loading = !!win.documentLoading || (restoring && !win._bootstrapDone) || !!win._restoreLookup;
     // navigationHistory 是新 API，旧 Electron 上取 wc 自身的同名方法（与 get_state 同款兜底）。
     canGoBack = wc.navigationHistory ? wc.navigationHistory.canGoBack() : wc.canGoBack();
     canGoForward = wc.navigationHistory ? wc.navigationHistory.canGoForward() : wc.canGoForward();
@@ -3428,6 +3460,8 @@ function windowSummary(win, conv) {
     metaSyncedAt: win._syncedAt || 0,
     metaSyncError: win._metaSyncError || "",
     iconCandidates: win.iconCandidates || [],
+    faviconUrls: win.faviconUrls || [],
+    needsRestore: !!win._restoreEligible && isBlankPage(win.view.webContents.getURL()) && !usableRestoreUrl(win.requestedUrl),
     special: win.special || "",
     title,
     url,
@@ -3460,6 +3494,7 @@ function windowSummary(win, conv) {
 function convWindowsPayload(conv) {
   const tabs = [];
   for (const wid of conv.windowIds) {
+    if (conv._closingIds?.has(wid)) continue;
     const win = getWindow(wid);
     if (win && !consumedNewtabs(selfExecutorId).has(globalWindowId(win.id))) tabs.push(windowSummary(win, conv));
   }
@@ -3480,6 +3515,10 @@ function convWindowsPayload(conv) {
 
 /** 向渲染层广播某对话列的状态（窗口列表 / 导航态 / agent 瞬时态 / 视图跟随开关）。 */
 function broadcastConvState(gkey) {
+  if (chromeView.visible && chromeView.gkey === gkey && ["proxy", "proxyFailures"].includes(chromeView.mode)) {
+    applyBounds();
+    sendChromePresent();
+  }
   const win = getMainWindow();
   if (!win) return;
   const conv = convs.get(gkey);
@@ -3615,10 +3654,10 @@ async function postSync(payload) {
 const convRecordsMiss = new Map(); // convId -> 记录此次 miss 的时间戳
 const CONV_RECORDS_MISS_TTL_MS = 30 * 1000;
 
-async function fetchConvRecords(convId) {
+async function fetchConvRecords(convId, { force = false } = {}) {
   if (!syncEnabled()) return [];
   const missAt = convRecordsMiss.get(convId) || 0;
-  if (nowMs() - missAt < CONV_RECORDS_MISS_TTL_MS) return [];
+  if (!force && nowMs() - missAt < CONV_RECORDS_MISS_TTL_MS) return [];
   const base = String(serverSync.baseUrl).replace(/\/+$/, "");
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 3000);
@@ -3639,6 +3678,10 @@ async function fetchConvRecords(convId) {
       .sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0));
     if (mine.length) convRecordsMiss.delete(convId);
     else convRecordsMiss.set(convId, nowMs());
+    for (const rec of mine) {
+      const live = getWindow(normalizeObjectId(rec.window_id));
+      if (!live || !usableRestoreUrl(live.url)) rememberRestoreInfo(rec.window_id, { url: rec.url, title: rec.title, ownerConvId: rec.owner_conversation_id });
+    }
     return mine;
   } catch (_e) {
     // 离线/超时也记 miss：否则每条 agent 命令都要白等满 3 秒。
@@ -3786,6 +3829,12 @@ function buildPageContextMenu(win, params) {
     { label: "重新加载", accelerator: "CmdOrCtrl+R", registerAccelerator: false, click: () => reloadPage(win, false) },
     { label: "强制重新加载（忽略缓存）", accelerator: "Shift+CmdOrCtrl+R", registerAccelerator: false, click: () => reloadPage(win, true) },
   ];
+  if (/^https?:/.test(wc.getURL()) && !webApiEnabledForUrl(win, wc.getURL())) {
+    t.push({ label: "为当前站点启用网页 API", click: () => {
+      win._webApiOrigin = new URL(wc.getURL()).origin;
+      wc.send("browser:enableWebApi", WEB_API_JS(win._dialogNonce));
+    } });
+  }
   if (params.selectionText) {
     // 内容级引用入口：把选中文字连同多重锚点引用给 AI（browser_tab_selection）。
     t.push({ type: "separator" });
@@ -3889,7 +3938,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     special: isNewtabId(id) ? "newtab" : "",
     ownerConversationId: ownerConvId,
     sharedWith: new Set(),
-    url: "",
+    url: publicPageUrl(normalizeUrl(url)),
     /** 建窗时**请求**的那个地址（url 字段只反映导航后的 wc.getURL()）。
      *
      *  为什么要单独记：下载型链接（target=_blank + Content-Disposition: attachment）会让
@@ -3897,6 +3946,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
      *  而**原始地址在系统里再无第二处留存**（元素侧也不给 href）。agent 因此彻底追不回
      *  "刚才那个链接指向哪"。记下来，windowSummary 在 url 为空/about:blank 时兜底暴露它。 */
     requestedUrl: String(url || ""),
+    _restoreTarget: usableRestoreUrl(url) ? publicPageUrl(normalizeUrl(url)) : null,
     title: "",
     passive: !!passive,
     createdAt: nowMs(),
@@ -3954,10 +4004,38 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   windows.set(id, win);
 
   const wc = view.webContents;
+  cobrowserProxy.trackPage(wc, id);
+  const refreshIconBytes = (pageUrl, urls) => {
+    invalidatePageIcons(pageUrl, urls);
+    for (const target of [getMainWindow()?.webContents, chromeView.view?.webContents,
+      ...[...windows.values()].filter(w => w.special === 'newtab').map(w => w.view?.webContents)]) {
+      if (target && !target.isDestroyed()) target.send('browser:iconVariants');
+    }
+  };
+  win.documentLoading = wc.isLoadingMainFrame(); // adopted window.open guests may already be navigating
+  wc.on('page-favicon-updated', async (_event, urls) => {
+    const seq = win._navSeq;
+    const pageUrl = wc.getURL();
+    const request = win._faviconRequest = (win._faviconRequest || 0) + 1;
+    const theme = currentIconThemeEpoch();
+    try {
+      // Coalesce JS replacing multiple links; invalidate old work at event arrival.
+      await new Promise(resolve => setTimeout(resolve, 40));
+      if (wc.isDestroyed() || request !== win._faviconRequest || theme !== currentIconThemeEpoch()) return;
+      const ranked = await rankedFavicons(wc, urls);
+      if (wc.isDestroyed() || wc.getURL() !== pageUrl || seq !== win._navSeq || request !== win._faviconRequest || theme !== currentIconThemeEpoch()) return;
+      win.faviconUrls = ranked;
+      win._faviconPageUrl = pageUrl;
+      rememberRestoreInfo(win.id, { url: publicPageUrl(pageUrl), title: win.title, faviconUrls: ranked, ownerConvId: win.ownerConversationId });
+      broadcastWindowConvs(id);
+      refreshIconBytes(pageUrl, ranked);
+    } catch { /* navigation/destruction or unavailable icons: silent fallback */ }
+  });
   // Local home document only; neither websites nor subframes can read the collection.
   wc.ipc.handle("browser:homeBookmarks", (event, action, url) => {
     if (event.senderFrame !== wc.mainFrame || wc.getURL() !== homePageUrl()) return null;
     if (action === "cache") return { bookmarks: bookmarkManager.readCache() };
+    if (action === "icon") return iconAsset(url);
     if (action === "list") return bookmarkManager.list();
     if (action === "open" && safeIconUrl(url)) {
       const child = openFromNewtab(win, url);
@@ -3969,8 +4047,19 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   wc.ipc.on("browser:pageIcons", (event, data) => {
     if (event.senderFrame !== wc.mainFrame || data?.pageUrl !== wc.getURL() || !Array.isArray(data.urls)) return;
     const urls = [...new Set(data.urls.slice(0, 12).map(safeIconUrl).filter(Boolean))];
-    if (JSON.stringify(urls) === JSON.stringify(win.iconCandidates || [])) return;
+    const themeUrls = [...new Set((Array.isArray(data.themeUrls) ? data.themeUrls : []).slice(0, 12).map(safeIconUrl).filter(Boolean))];
+    const scheme = data.scheme === 'dark' ? 'dark' : 'light';
+    if (scheme !== (nativeTheme.shouldUseDarkColors ? 'dark' : 'light')) return;
+    rememberVariants(data.pageUrl, urls, themeUrls, scheme);
+    if (JSON.stringify([urls, themeUrls, scheme]) === JSON.stringify([win.iconCandidates || [], win.iconThemeCandidates || [], win.iconScheme])) return;
+    const refreshVariants = themeUrls.length > 0 || win.iconThemeCandidates?.length > 0;
     win.iconCandidates = urls;
+    win.iconThemeCandidates = themeUrls;
+    win.iconScheme = scheme;
+    if (refreshVariants) for (const target of [getMainWindow()?.webContents, chromeView.view?.webContents,
+      ...[...windows.values()].filter(w => w.special === 'newtab').map(w => w.view?.webContents)]) {
+      if (target && !target.isDestroyed()) target.send('browser:iconVariants');
+    }
     broadcastWindowConvs(id);
     markWindowDirty(id);
     if (chromeView.page?.url === data.pageUrl) chromeView.page = { ...chromeView.page, iconCandidates: urls };
@@ -3981,10 +4070,12 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   // document start too: a foreground module awaiting play() must not deadlock
   // waiting for dom-ready to release its promise.
   wc.ipc.on("browser:popupScripts", (event) => {
-    if (event.senderFrame !== wc.mainFrame) { event.returnValue = ""; return; }
-    const sources = popupOptions ? newDocumentScripts(win) : [DEFER_PLAYBACK_JS];
-    if (presentingConvForWindow(win.id) || win._frameStream) sources.push(RELEASE_PLAYBACK_JS);
-    event.returnValue = sources.join(";\n");
+    const top = event.senderFrame === wc.mainFrame;
+    const sources = [];
+    if (!presentingConvForWindow(win.id) && !win._frameStream) sources.push(DEFER_PLAYBACK_JS);
+    if (win._dialogUsers || win._frameStream || convs.get(win.ownerConversationId)?._agentCmdInFlight) sources.push(DIALOG_OVERRIDE_JS(win._dialogNonce));
+    const webApi = top && webApiEnabledForUrl(win, event.senderFrame.url);
+    event.returnValue = { isolated: newDocumentScripts(win).join(";\n"), source: sources.join(";\n"), webApi: webApi ? WEB_API_JS(win._dialogNonce) : "" };
   });
   try {
     wc.setUserAgent(buildChromeUserAgent());
@@ -4004,7 +4095,11 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   } catch (_e) {}
 
   wc.on("destroyed", () => externalRequests.abort(win.id, true));
-  wc.on("render-process-gone", () => externalRequests.abort(win.id, true));
+  wc.on("render-process-gone", () => {
+    externalRequests.abort(win.id, true);
+    win.documentLoading = false;
+    broadcastWindowConvs(id);
+  });
 
   // 被动窗口：站点 window.open / target=_blank → 不弹独立 OS 窗口，纳入注册表作为“被动窗口”，
   // 客观归属本机，主观第一归属沿用父窗的 owner 对话；挂进窗口列，按 disposition 决定是否前台。
@@ -4078,8 +4173,14 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
 
   const onNav = () => {
     try {
-      win.url = publicPageUrl(wc.getURL() || "");
-      win.title = wc.getTitle() || "";
+      const nextUrl = publicPageUrl(wc.getURL() || "");
+      if (!pendingRestorePresentation(win, nextUrl)) {
+        win.url = nextUrl;
+        const nextTitle = wc.getTitle();
+        win.title = nextTitle && nextTitle !== 'about:blank' ? nextTitle : win.title || '';
+        if (!isBlankPage(nextUrl)) win._restoreTarget = null;
+        rememberRestoreInfo(win.id, { url: win.url, title: win.title, ownerConvId: win.ownerConversationId, faviconUrls: win.faviconUrls });
+      }
     } catch (_e) {}
     // 每次导航都重设 zoom：Electron 的 zoom 按 origin 存，跨 origin 会回默认（100%），
     // 不在这里反复应用的话，用户设了 75%、点个外链跳到别的站又变回 100%。
@@ -4103,10 +4204,18 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   wc.on("did-start-navigation", (details) => {
     const d = details && typeof details === "object" ? details : {};
     if (d.isMainFrame === false || d.isSameDocument) return;
+    refreshIconBytes(win._faviconPageUrl || win.url, [...(win.faviconUrls || []), ...(win.iconCandidates || [])]);
+    // Retain a known icon on reload, not on another document (even same origin).
+    try {
+      if (!(!win._bootstrapDone && d.url === 'about:blank') && (new URL(d.url).href !== win._faviconPageUrl || !/^https?:/.test(d.url))) win.faviconUrls = [];
+    } catch { win.faviconUrls = []; }
+    win.documentLoading = true;
     win.iconCandidates = [];
+    win.iconThemeCandidates = [];
     externalRequests.abort(win.id);
     win._lastNavStartAt = nowMs();
     win._navSeq += 1;
+    broadcastWindowConvs(id);
   });
   wc.on("did-navigate", (_e, navUrl) => {
     const u = String(navUrl || "");
@@ -4116,9 +4225,12 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   });
   wc.on("did-navigate-in-page", onNav);
   wc.on("did-navigate-in-page", () => wc.send("browser:requestIcons"));
-  wc.on("did-start-loading", onNav);
-  wc.on("did-stop-loading", onNav);
-  wc.on("did-finish-load", onNav);
+  wc.on("did-start-loading", () => {
+    if (wc.isLoadingMainFrame()) win.documentLoading = true;
+    onNav();
+  });
+  wc.on("did-stop-loading", () => { win.documentLoading = false; onNav(); });
+  wc.on("did-finish-load", () => { win.documentLoading = false; onNav(); });
   wc.on("dom-ready", () => releasePresentedPlayback(win));
   wc.on("did-frame-finish-load", () => releasePresentedPlayback(win));
 
@@ -4249,16 +4361,18 @@ const MODIFIED_LINK_GESTURE_JS = `(() => {
   window.addEventListener('auxclick', preserveNativeLink, true);
 })();`;
 
-/** 注入到每个新文档的脚本（document-start，早于页面脚本）。顺序即注册顺序。
- *   · 对话框覆盖（alert/confirm/prompt → 我们自己的弹窗），见 DIALOG_OVERRIDE_JS；
- *   · 网页 → 外壳的公开 API（window.flops.showDocument），只装顶层 frame，见 WEB_API_JS；
- *   · 默认 color-scheme 兜底（不覆盖页面自己的声明），见 COLOR_SCHEME_DEFAULT_JS。
- *   · 修饰键/中键链接手势交给浏览器，避免站点同时做页内路由，见 MODIFIED_LINK_GESTURE_JS。
- *  都是幂等的（各自有 installed 标记），所以 CDP 注册与事后补注入可以叠加而不打架。
- *  注：⋮ 缩放菜单 / 设置弹窗已迁到独立的 chrome view（见 chromeView / CobrowserChromeRoot），
- *  不再往页面里注入任何菜单脚本（页面零感知、PDF/错误页同样可用）。 */
+/** Default utilities run in an isolated world. Public API, dialogs and media
+ * interception are separately enabled by document-start policy or an action. */
 function newDocumentScripts(win) {
-  return [DEFER_PLAYBACK_JS, DIALOG_OVERRIDE_JS(win._dialogNonce), WEB_API_JS(win._dialogNonce), COLOR_SCHEME_DEFAULT_JS, MODIFIED_LINK_GESTURE_JS];
+  return [COLOR_SCHEME_DEFAULT_JS, MODIFIED_LINK_GESTURE_JS];
+}
+
+function webApiEnabledForUrl(win, url) {
+  try {
+    const origin = new URL(url).origin;
+    if (!/^https?:/.test(url)) return false;
+    return win._webApiOrigin === origin || settings.normalizeWebApiGrants(settings.readWindowCloseSetting().cobrowserWebApiGrants).some(g => g.origin === origin && g.scopes.length);
+  } catch { return false; }
 }
 
 /** 经 CDP 把脚本注册到「之后创建的每个文档」。**全部确认注册**才返回 true 并记下时刻。
@@ -4268,9 +4382,11 @@ function newDocumentScripts(win) {
  *  注册失败的文档由 did-navigate 的兜底补注入接住（见 injectNewDocumentScriptsLate）。 */
 async function installNewDocumentScripts(win) {
   const results = [];
-  for (const source of newDocumentScripts(win)) {
-    results.push(await cdpBounded(win, "Page.addScriptToEvaluateOnNewDocument", { source }, 2000));
-  }
+  // The top-frame sandbox preload installs utilities in Electron world 1001.
+  // Subframes need only background playback gating; foreground frames stay native.
+  results.push(await cdpBounded(win, "Page.addScriptToEvaluateOnNewDocument", {
+    source: `if (window !== window.top && document.visibilityState === 'hidden') { ${DEFER_PLAYBACK_JS} }`,
+  }, 2000));
   const failed = results.filter((r) => !r || r.__timeout || r.__error || !r.identifier);
   if (failed.length) {
     console.warn(
@@ -4362,7 +4478,10 @@ function openFromNewtab(win, url, origin = "user", conversationId = win.ownerCon
  *  bootstrap 未完成 → 记成 override，由 bootstrap 在注册完成后代发；返回的 promise 在那次导航
  *  已发出时 resolve。已完成 → 直接 loadURL。两种情况调用方都可以紧接着 waitForIdle。 */
 
-function requestNavigation(win, url) {
+function requestNavigation(win, url, { restore = false } = {}) {
+  win._restoreIntent = (win._restoreIntent || 0) + 1;
+  if (!restore) win._restoreTarget = null;
+  win.requestedUrl = String(url || '');
   if (isDefaultPageWindow(win) && normalizeUrl(url) !== homePageUrl()) {
     const child = openFromNewtab(win, url);
     return child._bootstrap || Promise.resolve();
@@ -4372,7 +4491,7 @@ function requestNavigation(win, url) {
     return win._bootstrap || Promise.resolve();
   }
   try {
-    win.view.webContents.loadURL(normalizeUrl(url));
+    void win.view.webContents.loadURL(normalizeUrl(url)).catch(() => {});
   } catch (_e) {}
   return Promise.resolve();
 }
@@ -4387,7 +4506,7 @@ async function injectNewDocumentScriptsLate(win, url) {
   const wc = win.view.webContents;
   if (!wc || wc.isDestroyed()) return;
   try {
-    await wc.executeJavaScript(newDocumentScripts(win).join(";\n"));
+    await wc.executeJavaScriptInIsolatedWorld(COBROWSER_ISOLATED_WORLD, [{ code: newDocumentScripts(win).join(";\n") }]);
     console.log(`[browser] late-injected page scripts on ${win.id} (${url.slice(0, 120)})`);
   } catch (e) {
     // 特殊文档（chrome-error:// / PDF 查看器等）不接受 executeJavaScript，这些页面本也用不上注入。
@@ -4490,7 +4609,60 @@ async function createDefaultSession(ownerConvId, localFirst = false) {
  *  传入 legacy id（旧的进程内自增 win-N）时不可复用作身份：分配新 object id，
  *  换一个新的 object id 重开（旧记录的清理由一次性脚本负责，不在运行时做）。 */
 
-function ensureSession(rawObjectId, { ownerConvId, url, passive = false } = {}) {
+const restoreInfo = new Map();
+const pendingRestores = new Map();
+const isBlankPage = url => !url || url === 'about:blank';
+const usableRestoreUrl = url => !!url && url !== 'about:blank' && url !== HOME_URL && url !== homePageUrl();
+function pendingRestorePresentation(win, url) {
+  return isBlankPage(url) && (!!win._restoreTarget || (!win._bootstrapDone && usableRestoreUrl(win.requestedUrl)));
+}
+function rememberRestoreInfo(id, info) {
+  if (!usableRestoreUrl(info.url)) return;
+  const key = globalWindowId(normalizeObjectId(id));
+  const previous = restoreInfo.get(key) || {};
+  const old = previous.url === info.url ? previous : {};
+  restoreInfo.set(key, { ...old, ...info, title: info.title || old.title || '' });
+  if (restoreInfo.size > 1000) restoreInfo.delete(restoreInfo.keys().next().value);
+}
+function repairBlankSession(win, info) {
+  if (!win || win.special === 'newtab' || !usableRestoreUrl(info.url) ||
+      !isBlankPage(win.view.webContents.getURL()) || usableRestoreUrl(win.requestedUrl)) return;
+  win._restoreTarget = info.url;
+  win.url = info.url; win.title = info.title || win.title || '';
+  win.requestedUrl = info.url; // claim before awaiting: concurrent repairs become no-ops
+  win.documentLoading = true;
+  void requestNavigation(win, info.url, { restore: true });
+  broadcastWindowConvs(win.id);
+}
+async function restoreSession(id, info, conversationId) {
+  const wid = normalizeObjectId(id);
+  // An ordinary tab belongs to exactly one executor. Never clone a remote ID locally.
+  if (String(id).includes(':') && !isNewtabId(wid) && String(id) !== globalWindowId(wid)) throw Error('Restore must be routed to the owning executor');
+  const alive = getWindow(wid);
+  const intent = alive?._restoreIntent || 0;
+  const cached = restoreInfo.get(globalWindowId(wid)) || {};
+  let picked = { ...cached, ...info, url: usableRestoreUrl(info.url) ? info.url : cached.url || info.url };
+  if (!usableRestoreUrl(picked.url) && picked.url !== HOME_URL && !isNewtabId(wid) &&
+      (!alive || isBlankPage(alive.view.webContents.getURL()))) {
+    if (pendingRestores.has(wid)) return pendingRestores.get(wid).promise;
+    const job = { cancelled: false };
+    const task = (async () => {
+      const records = await fetchConvRecords(conversationId, { force: true });
+      const rec = records.find(r => normalizeObjectId(r.window_id) === wid);
+      if (rec) picked = { ...picked, url: rec.url, title: rec.title, ownerConvId: rec.owner_conversation_id || picked.ownerConvId };
+      // A later user navigation/close always wins over delayed metadata.
+      if (job.cancelled) return null;
+      if (getWindow(wid) !== alive || (alive && (alive._restoreIntent || 0) !== intent)) return getWindow(wid);
+      return ensureSession(id, picked);
+    })();
+    job.promise = task; pendingRestores.set(wid, job);
+    if (alive) { alive._restoreLookup = task; broadcastWindowConvs(wid); }
+    try { return await task; } finally { pendingRestores.delete(wid); if (alive) { alive._restoreLookup = null; broadcastWindowConvs(wid); } }
+  }
+  return ensureSession(id, picked);
+}
+
+function ensureSession(rawObjectId, { ownerConvId, url, passive = false, title = '', faviconUrls } = {}) {
   pruneDeadWindows();
   const objId = normalizeObjectId(rawObjectId);
   if (objId && consumedNewtabs(selfExecutorId).has(globalWindowId(objId))) {
@@ -4498,8 +4670,14 @@ function ensureSession(rawObjectId, { ownerConvId, url, passive = false } = {}) 
   }
   if (objId && !isLegacyWindowId(objId)) {
     const alive = getWindow(objId);
-    if (alive) return alive; // 复用
-    return createWindow({ ownerConvId, url, passive, id: objId }); // 重新绑定
+    const cached = restoreInfo.get(globalWindowId(objId)) || {};
+    const info = { ownerConvId: cached.ownerConvId || ownerConvId, url: usableRestoreUrl(url) || isNewtabId(objId) ? url : cached.url || url, title: title || cached.title || '', faviconUrls: faviconUrls || (cached.url === url ? cached.faviconUrls : []) };
+    rememberRestoreInfo(objId, info);
+    if (alive) { repairBlankSession(alive, info); return alive; }
+    const win = createWindow({ ownerConvId: info.ownerConvId, url: info.url, passive, id: objId });
+    win.title = info.title; win.faviconUrls = info.faviconUrls || []; win._restoreEligible = true;
+    win._faviconPageUrl = info.url;
+    return win;
   }
   // legacy id（早期的进程内自增 win-N）：不可复用作 object 身份，分配一个新的。
   // 这里**不做任何服务端清理** —— legacy 记录由一次性脚本
@@ -4526,7 +4704,7 @@ function attachWindowToConv(cid, wid, { active = false, origin = "user" } = {}) 
   if (!win) return false;
   if (!conv.windowIds.includes(wid)) conv.windowIds.push(wid);
   if (win.ownerConversationId !== gkey) win.sharedWith.add(gkey);
-  if (active || !conv.activeWindowId) {
+  if (!conv._closingIds?.has(wid) && (active || !conv.activeWindowId)) {
     if (origin === "agent") {
       conv.agentWindowId = wid;
       if (!conv.activeWindowId) conv.activeWindowId = wid;
@@ -4562,7 +4740,7 @@ function attachWindowToConv(cid, wid, { active = false, origin = "user" } = {}) 
  *
  *  **调用点必须在从 windowIds 摘掉 wid 之前**：位置信息就在那个列表里，摘完就无从谈起"左邻"。 */
 function fallbackActiveWindowId(conv, wid) {
-  const list = Array.isArray(conv.windowIds) ? conv.windowIds : [];
+  const list = Array.isArray(conv.windowIds) ? conv.windowIds.filter(id => id === wid || !conv._closingIds?.has(id)) : [];
   const rest = list.filter((x) => x !== wid);
   if (!rest.length) return null;
   const i = list.indexOf(wid);
@@ -4699,6 +4877,7 @@ async function ensureActiveWindow(cid, { createIfMissing = true, includeDefaultP
   const gkey = groupKeyOf(cid);
   const conv = getConv(gkey);
   pruneDeadWindows();
+  if (conv.windowIds.length && conv.windowIds.every(id => conv._closingIds?.has(id))) return null;
   if (!conv.windowIds.length) {
     const recs = (await fetchConvRecords(gkey)).filter((r) => includeDefaultPages || r.special !== "newtab");
     // await 期间可能有并发命令已经恢复过了——重查一次，避免重复恢复。
@@ -4724,15 +4903,16 @@ async function ensureActiveWindow(cid, { createIfMissing = true, includeDefaultP
     broadcastConvState(gkey);
     return win;
   }
-  if (!conv.activeWindowId || !conv.windowIds.includes(conv.activeWindowId)) {
-    conv.activeWindowId = conv.windowIds[0];
+  if (!conv.activeWindowId || conv._closingIds?.has(conv.activeWindowId) || !conv.windowIds.includes(conv.activeWindowId)) {
+    conv.activeWindowId = conv.windowIds.find(id => !conv._closingIds?.has(id)) || null;
   }
   // conv.windowIds 里可能留着「object 还在、session 已死」的条目（进程重启后由服务端记录恢复
   // 挂回来的）。此时按同一个 object id 重新绑定一个 session，而不是另起炉灶——否则 agent 的
   // 工作台会被静默换成一个全新的空窗口，而原 object 变成永远追不回的影子。
   const active = getWindow(conv.activeWindowId);
   if (active) return active;
-  const win = ensureSession(conv.activeWindowId, { ownerConvId: gkey, url: HOME_URL });
+  const win = await restoreSession(conv.activeWindowId, { ownerConvId: gkey }, gkey);
+  if (!win) return null;
   attachWindowToConv(gkey, win.id, { active: true });
   broadcastConvState(gkey);
   return win;
@@ -4767,7 +4947,7 @@ async function ensureAgentWindow(cid, opts = {}) {
     if (conv.windowIds.includes(wid)) {
       const alive = getWindow(wid);
       if (alive) return alive;
-      const win = ensureSession(wid, { ownerConvId: gkey, url: HOME_URL });
+      const win = await restoreSession(wid, { ownerConvId: gkey }, gkey);
       if (win) {
         attachWindowToConv(gkey, win.id, { active: true, origin: "agent" });
         broadcastConvState(gkey);
@@ -5045,9 +5225,10 @@ const DIALOG_OVERRIDE_JS = (nonce) => `(function () {
   if (window.__flopsDialogInstalled) return;   // 幂等：导航重放 / 重复注入都安全
   window.__flopsDialogInstalled = true;
   var NONCE = ${JSON.stringify(String(nonce || ""))};
-  var nativeAlert = window.alert ? window.alert.bind(window) : function () {};
-  var nativeConfirm = window.confirm ? window.confirm.bind(window) : function () { return false; };
-  var nativePrompt = window.prompt ? window.prompt.bind(window) : function () { return null; };
+  var originals = Object.fromEntries(['alert','confirm','prompt'].map(name => [name, Object.getOwnPropertyDescriptor(window, name)]));
+  var nativeAlert = window.alert;
+  var nativeConfirm = window.confirm;
+  var nativePrompt = window.prompt;
   // 'ask' = 交给我们的弹窗等人点；agent 派发动作前会临时写成 accept/dismiss 做快捷应答。
   window.__flopsDialogPolicy = 'ask';
   function policy() { return window.__flopsDialogPolicy || 'ask'; }
@@ -5084,11 +5265,23 @@ const DIALOG_OVERRIDE_JS = (nonce) => `(function () {
     try { r = ask('prompt', msg, dflt); } catch (e) { return nativePrompt(msg, dflt); }
     return r && r.result ? String(r.text == null ? '' : r.text) : null;
   });
+  var installed = { alert: window.alert, confirm: window.confirm, prompt: window.prompt };
+  window.__flopsRestoreDialogs = function () {
+    for (var name of ['alert','confirm','prompt']) {
+      if (window[name] === installed[name]) {
+        if (originals[name]) Object.defineProperty(window, name, originals[name]);
+        else delete window[name];
+      }
+    }
+    delete window.__flopsDialogInstalled;
+    delete window.__flopsDialogPolicy;
+    delete window.__flopsRestoreDialogs;
+  };
 })()`;
 
 // ── 网页 → 外壳：window.flops.showDocument ────────────────────────────────────
-/** 注入到**页面主世界**、只装在顶层 frame 的公开 API（经 Page.addScriptToEvaluateOnNewDocument，
- *  与对话框覆盖脚本同批注入，早于页面脚本）。
+/** 注入到**页面主世界**、只装在顶层 frame 的公开 API。
+ *  已授权 origin 由 preload 在 document-start 启用；首次使用需用户从站点菜单显式启用。
  *
  *  形状照 LSP 的 window/showDocument：
  *      window.flops.showDocument({ uri | path, deviceId?, selection? })
@@ -5856,7 +6049,19 @@ function fsPathWithin(childReal, rootReal) {
  *  对话框，覆盖函数读到的就是这个值，同步返回，原生 sheet 从不产生。 */
 async function setDialogPolicy(win, policy) {
   const v = JSON.stringify(String(policy || "ask"));
-  await jsInWinBounded(win, `(() => { window.__flopsDialogPolicy = ${v}; return true; })()`, 800);
+  // A frame may already be blocked by a native dialog; never wait indefinitely.
+  await Promise.race([
+    Promise.all(win.view.webContents.mainFrame.framesInSubtree.map(frame =>
+      frame.executeJavaScript(`${DIALOG_OVERRIDE_JS(win._dialogNonce)}; window.__flopsDialogPolicy = ${v}; void 0`).catch(() => {}))),
+    waitMs(800),
+  ]);
+}
+
+function restoreDialogs(win) {
+  if (win._dialogUsers || win._frameStream || win.view.webContents.isDestroyed()) return;
+  for (const frame of win.view.webContents.mainFrame.framesInSubtree) {
+    void frame.executeJavaScript("window.__flopsRestoreDialogs?.(); void 0").catch(() => {});
+  }
 }
 
 /** 读走「agent 预声明策略被就地应答掉」的那条记录（读后即清，避免下一次动作重复上报）。
@@ -6204,6 +6409,7 @@ async function startFrameStream(win, opts) {
   await ensureDebuggerReady(win); // Page 域事件没开起来就收不到 screencastFrame
   applyBounds(); // _frameStream 已置位：不在屏的窗口这一下会被搬进投屏宿主
   releasePresentedPlayback(win); // 也覆盖已因 agent 租约寄养、此刻才开始被远端观看的窗口
+  await setDialogPolicy(win, "ask");
   try {
     await cdp(win, "Page.startScreencast", {
       format: "jpeg",
@@ -6223,6 +6429,7 @@ function stopFrameStream(win) {
   const st = win && win._frameStream;
   if (!st) return;
   win._frameStream = null;
+  restoreDialogs(win);
   if (st.started) {
     try {
       cdp(win, "Page.stopScreencast").catch(() => {});
@@ -6452,11 +6659,8 @@ const SNAPSHOT_JS = (maxChars, maxEls) => `(() => {
   const MAX_SCAN = 4000;
   const T1 = ${JSON.stringify(TIER1_SEL)};
 
-  // **先清掉上一轮留下的 ref**。ref 每次快照从 1 重新编号，而属性此前从不清理：上一轮打过 ref
-  // 的元素若这轮没入选，属性就留在 DOM 上；rectForRef 用 querySelector('[data-flops-ref="N"]')
-  // 取**文档序第一个**匹配，很可能命中那个残留节点 —— 表现为「click 成功但点到了别的东西」，
-  // 且只在页面结构变化后偶发，极难复现。清空是唯一能从根上杜绝它的做法。
-  try { document.querySelectorAll('[data-flops-ref]').forEach((e) => e.removeAttribute('data-flops-ref')); } catch (e) {}
+  // References live only in this isolated world; never annotate the shared DOM.
+  globalThis.__flopsRefs = new Map();
 
   const rectOf = (el) => { try { return el.getBoundingClientRect(); } catch (e) { return null; } };
   const isVisible = (el) => {
@@ -6523,7 +6727,7 @@ const SNAPSHOT_JS = (maxChars, maxEls) => `(() => {
   // ── 阶段二：统一写 ref（与阶段一的读分开）
   const elements = take.map((c, idx) => {
     const ref = idx + 1;
-    try { c.el.setAttribute('data-flops-ref', String(ref)); } catch (e) {}
+    globalThis.__flopsRefs.set(ref, c.el);
     const tag = c.el.tagName.toLowerCase();
     const item = { ref, tag, via: c.via };
     let type = '';
@@ -6601,7 +6805,7 @@ const QUERY_JS = ({ selector, text, limit }) => `(() => {
   const LIMIT = ${Number(limit) || 50};
   const SEL = ${JSON.stringify(String(selector || ""))};
   const TXT = ${JSON.stringify(String(text || ""))};
-  try { document.querySelectorAll('[data-flops-ref]').forEach((e) => e.removeAttribute('data-flops-ref')); } catch (e) {}
+  globalThis.__flopsRefs = new Map();
   const rectOf = (el) => { try { return el.getBoundingClientRect(); } catch (e) { return null; } };
   const isVisible = (el) => {
     const r = rectOf(el);
@@ -6659,14 +6863,14 @@ const QUERY_JS = ({ selector, text, limit }) => `(() => {
   });
   const elements = measured.map((m, i) => {
     const ref = i + 1;
-    try { take[i].setAttribute('data-flops-ref', String(ref)); } catch (e) {}
+    globalThis.__flopsRefs.set(ref, take[i]);
     return { ref, ...m };
   });
   return { matched: total, returned: elements.length, truncated: total > elements.length, elements };
 })()`;
 
 async function jsInWin(win, script) {
-  return win.view.webContents.executeJavaScript(script, true);
+  return win.view.webContents.executeJavaScriptInIsolatedWorld(COBROWSER_ISOLATED_WORLD, [{ code: script }], true);
 }
 
 function refSelectorLiteral(ref) {
@@ -6674,7 +6878,7 @@ function refSelectorLiteral(ref) {
   if (!Number.isInteger(n) || n < 0) {
     throw new Error(`invalid ref: ${ref}（须为 read 返回的整数编号，先调用 read 获取）`);
   }
-  return JSON.stringify(`[data-flops-ref="${n}"]`);
+  return `(() => { const el = globalThis.__flopsRefs?.get(${n}); return el?.isConnected ? el : null; })()`;
 }
 
 // ── ref 代数编解码 ─────────────────────────────────────────────────────────────
@@ -6685,7 +6889,7 @@ function bumpSnapshotGen(win) {
 }
 
 /** 给一份快照结果里的 elements[].ref 打上代数标（number → "g<gen>:<n>" 字符串），并挂 snapshot_gen。
- *  DOM 里的 data-flops-ref 仍是纯数字 —— 代数只活在主进程 + 返回给 agent 的 ref 串里。 */
+ *  元素映射留在 isolated world；代数只活在主进程 + 返回给 agent 的 ref 串里。 */
 function encodeSnapshotRefs(gen, snapLike) {
   if (!snapLike || typeof snapLike !== "object") return snapLike;
   if (Array.isArray(snapLike.elements)) {
@@ -6725,7 +6929,7 @@ function assertRefFresh(win, rawRef) {
 async function rectForRef(win, ref) {
   const sel = refSelectorLiteral(ref);
   const js = `(() => {
-    const el = document.querySelector(${sel});
+    const el = ${sel};
     if (!el) return null;
     el.scrollIntoView({ block: 'center', inline: 'center' });
     const r = el.getBoundingClientRect();
@@ -6747,7 +6951,7 @@ async function highlightRef(win, ref) {
     await jsInWinBounded(
       win,
       `(() => {
-        const el = document.querySelector(${sel});
+        const el = ${sel};
         if (!el) return false;
         try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'smooth' }); } catch (e) {}
         const prev = el.getAttribute('style');
@@ -6851,7 +7055,7 @@ async function clickRef(win, ref) {
       // 落到 JS click
     }
   }
-  await jsInWin(win, `(() => { const el = document.querySelector(${sel}); if (el) el.click(); return !!el; })()`);
+  await jsInWin(win, `(() => { const el = ${sel}; if (el) el.click(); return !!el; })()`);
   return { ok: true, ref, via: "js", ...echo };
 }
 
@@ -6907,7 +7111,7 @@ async function hoverRef(win, ref) {
   await jsInWin(
     win,
     `(() => {
-      const el = document.querySelector(${sel});
+      const el = ${sel};
       if (!el) return false;
       const r = el.getBoundingClientRect();
       const opts = {
@@ -6930,7 +7134,7 @@ async function typeInto(win, ref, text, clear, submit) {
   if (ref != null && ref !== "") {
     const sel = refSelectorLiteral(ref);
     const focused = await jsInWin(win, `(() => {
-      const el = document.querySelector(${sel});
+      const el = ${sel};
       if (!el) return false;
       el.focus();
       ${clear ? "try { el.select && el.select(); } catch(e){}" : ""}
@@ -7034,11 +7238,14 @@ function waitMs(ms) {
  *  **复位一定要做**，否则策略会漏给下一次「人自己操作」，把他本该看见的弹窗直接吃掉。 */
 async function withDialogPolicy(win, onDialog, run) {
   const policy = onDialog === "accept" || onDialog === "dismiss" ? onDialog : "ask";
-  await setDialogPolicy(win, policy);
+  win._dialogUsers = (win._dialogUsers || 0) + 1;
   try {
+    await setDialogPolicy(win, policy);
     return await run();
   } finally {
-    await setDialogPolicy(win, "ask"); // 复位：人的回合 = 走我们自己的弹窗等他点
+    win._dialogUsers = Math.max(0, win._dialogUsers - 1);
+    if (win._frameStream) void setDialogPolicy(win, "ask");
+    else restoreDialogs(win);
   }
 }
 
@@ -7133,6 +7340,52 @@ async function runCommand(command, a, gkey, ctx) {
   // GC 反而去看 hadUI —— 真正该决定寿命的信号被记下来然后扔掉了。
   if (isAgent) conv.lastAgentAt = nowMs();
   switch (command) {
+    // Local presentation transaction: metadata still decides deletion/unsharing.
+    // Retain the old page off-screen until ACK so a failed close is reversible.
+    case "view.closeTransition": {
+      conv._closingIds ||= new Set();
+      conv._closeTransitions ||= new Map();
+      const token = String(a.token || '');
+      if (!token) return { ok: false };
+      if (a.phase === 'prepare') {
+        if (conv._closeTransitions.has(token)) return { ok: true };
+        const ids = (a.ids || []).map(normalizeObjectId).filter(id => conv.windowIds.includes(id));
+        const before = conv.activeWindowId;
+        for (const id of ids) conv._closingIds.add(id);
+        if (ids.includes(before)) {
+          let next = normalizeObjectId(a.fallback?.id);
+          if (conv._closingIds.has(next)) next = null;
+          if (!next) next = fallbackActiveWindowId(conv, before);
+          if (next) {
+            const win = getWindow(next) || ensureSession(next, {
+              ownerConvId: a.fallback?.ownerConversationId || gkey, url: a.fallback?.url || HOME_URL,
+            });
+            if (!conv.windowIds.includes(win.id)) conv.windowIds.push(win.id);
+            conv.activeWindowId = win.id;
+            returnFromCastHost(win); // establish fallback membership before detaching the old page
+          } else conv.activeWindowId = null;
+          if (ids.includes(conv.agentWindowId)) conv.agentWindowId = conv.activeWindowId;
+        }
+        conv._closeTransitions.set(token, { before, after: conv.activeWindowId, ids });
+      } else if (a.phase === 'settle') {
+        const transition = conv._closeTransitions.get(token);
+        if (!transition) return { ok: true };
+        const success = new Set((a.closedIds || []).map(normalizeObjectId));
+        for (const id of transition.ids) {
+          conv._closingIds.delete(id);
+          if (success.has(id)) conv.windowIds = conv.windowIds.filter(wid => wid !== id);
+        }
+        // Do not steal selection from a newer close/new/switch gesture.
+        if (!success.has(transition.before) && getWindow(transition.before) &&
+            !conv._closingIds.has(transition.before) && conv.activeWindowId === transition.after) {
+          conv.activeWindowId = transition.before;
+        }
+        conv._closeTransitions.delete(token);
+      } else return { ok: false };
+      applyBounds();
+      broadcastConvState(gkey);
+      return { ok: true, ...convWindowsPayload(conv) };
+    }
     // 渲染层：锚点跟随 / 显隐（每对话列各自的 bounds/visible，互不影响别列）
     case "view.setBounds": {
       conv.bounds = { x: a.x || 0, y: a.y || 0, width: a.width || 0, height: a.height || 0 };
@@ -7292,7 +7545,7 @@ async function runCommand(command, a, gkey, ctx) {
       } catch (_e) {}
       // 刚打开跟随：立刻把视图对齐到 agent 当前工作的那个标签，别等它下一条命令 ——
       // 用户点"跟随"表达的就是"我现在要看 agent 在看什么"。
-      if (conv.followAgent && conv.agentWindowId && conv.windowIds.includes(conv.agentWindowId)) {
+      if (conv.followAgent && conv.agentWindowId && !conv._closingIds?.has(conv.agentWindowId) && conv.windowIds.includes(conv.agentWindowId)) {
         conv.activeWindowId = conv.agentWindowId;
         applyBounds();
       }
@@ -7314,7 +7567,9 @@ async function runCommand(command, a, gkey, ctx) {
       const ownerConvId = restoreOwner ? groupKeyOf(restoreOwner) : gkey;
       const win = !a.windowId && normalizeUrl(a.url) === homePageUrl()
         ? await createDefaultSession(ownerConvId, a.localFirst === true && ctx.origin === 'user')
+        : a.windowId ? await restoreSession(a.windowId, { ownerConvId, url: a.url, title: a.title, faviconUrls: a.faviconUrls }, gkey)
         : ensureSession(a.windowId, { ownerConvId, url: a.url });
+      if (!win) return { ok: false, error: 'Window closed during restoration' };
       // origin 决定新标签抢不抢用户前台：人点「＋」/点影子标签/切设备 → 抢（不受跟随开关影响）；
       // agent 的 local_browser_tabs(op=new) → 只动 agent 指针，视图由 execCommand 末尾按跟随决定。
       attachWindowToConv(gkey, win.id, { active: true, origin: ctx.origin });
@@ -7323,6 +7578,7 @@ async function runCommand(command, a, gkey, ctx) {
     }
     case "tab.close": {
       const closeId = normalizeObjectId(a.id);
+      if (pendingRestores.has(closeId)) pendingRestores.get(closeId).cancelled = true;
       if (isNewtabId(closeId)) {
         const pending = pendingNewtabPublications.get(closeId);
         if (pending || (getWindow(closeId) && !getWindow(closeId)._syncedAt)) {
@@ -7347,7 +7603,12 @@ async function runCommand(command, a, gkey, ctx) {
     case "tab.activate": {
       // 同样容忍完整 id：agent 可能拿的是 local_browser_windows 给的那一个（见 normalizeObjectId）。
       const tid = normalizeObjectId(a.id);
-      if (conv.windowIds.includes(tid)) {
+      if (conv.windowIds.includes(tid) && !conv._closingIds?.has(tid)) {
+        const current = getWindow(tid);
+        if (!current || (isBlankPage(current.view.webContents.getURL()) && (a.url || current._restoreEligible))) {
+          const restored = await restoreSession(a.id, { ownerConvId: a.ownerConversationId || gkey, url: a.url, title: a.title }, gkey);
+          if (!restored) return { ok: false, error: 'Window closed during restoration' };
+        }
         if (isAgent) {
           // **agent 切标签只切它自己的工作指针**，不拽用户视图（跟随开着时由 execCommand 末尾切）。
           // 仍然回 ok:true —— 对 agent 而言这次切换是**成功**的：它接下来不带 window_id 的命令
@@ -7439,6 +7700,7 @@ async function runCommand(command, a, gkey, ctx) {
       // 这条命令是**幂等**的：窗口早就不在（比如 60s 对账刚回收过、或用户连点两下）时回
       // ok:true / reaped:false，不当错误 —— 调用方本来就是 best-effort 发的，报错没有意义。
       const rid = normalizeObjectId(a.windowId != null ? a.windowId : a.id);
+      if (pendingRestores.has(rid)) pendingRestores.get(rid).cancelled = true;
       const publication = pendingNewtabPublications.get(rid);
       if (publication) publication.cancelled = true;
       if (!rid) return { ok: false, error: "window.reap: windowId is required" };
@@ -7575,7 +7837,7 @@ async function runCommand(command, a, gkey, ctx) {
       if (resolved.error) return { ok: false, error: resolved.error };
       const win = resolved.win;
       if (isAgent) win.lastAgentAt = nowMs();
-      // **采样即令旧 ref 过期**：SNAPSHOT_JS 会清空并重编 data-flops-ref，所以在跑它之前就取新代数。
+      // 采样即令旧 ref 过期：SNAPSHOT_JS 会重建 isolated-world 元素映射。
       // 即便这次快照超时没取回来，DOM 也可能已被重编号，旧 ref 必须失效（宁可让 agent 重读，
       // 也不能放任旧 ref 静默指向别的元素）。
       const gen = bumpSnapshotGen(win);
@@ -7642,7 +7904,7 @@ async function runCommand(command, a, gkey, ctx) {
       if (resolved.error) return { ok: false, error: resolved.error };
       const win = resolved.win;
       if (isAgent) win.lastAgentAt = nowMs();
-      // 采样即令旧 ref 过期（同 read：QUERY_JS 也清空并重编 data-flops-ref）。
+      // 采样即令旧 ref 过期（同 read：QUERY_JS 也重建 isolated-world 元素映射）。
       const gen = bumpSnapshotGen(win);
       const res = await jsInWinBounded(
         win,
@@ -7693,7 +7955,7 @@ async function runCommand(command, a, gkey, ctx) {
         win.lastAgentAt = nowMs();
         await highlightRef(win, refN);
       }
-      const res = await hoverRef(win, refN);
+      const res = await withDialogPolicy(win, a.on_dialog, () => hoverRef(win, refN));
       // **hover 同样要过一遍对话框关**（此前只有 click / type / press_key 做了，是个漏网）。
       // 站点的 hover 处理器一样可能弹 confirm/alert —— 而弹窗被我们用同步 XHR 接管，它会把
       // 渲染器的 JS 主线程整个冻住：画面照常（菜单瞬间就弹出来了），但**此后任何
@@ -8175,6 +8437,7 @@ async function execCommand(command, args, ctx) {
   const cx = { origin, conversationId: gkey };
 
   const isControlOrMeta =
+    command === "view.closeTransition" ||
     command === "view.setBounds" ||
     command === "view.setVisible" ||
     command === "view.setZoom" ||
@@ -8281,6 +8544,10 @@ async function execCommand(command, args, ctx) {
       else await teardown();
     }
     conv._agentCmdInFlight = Math.max(0, (conv._agentCmdInFlight || 0) - 1);
+    if (!conv._agentCmdInFlight) for (const wid of conv.windowIds) {
+      const w = getWindow(wid);
+      if (w) restoreDialogs(w);
+    }
     applyBounds();
     conv._agentCmdEndedAt = nowMs();
     // **离屏如实告知**：判据是「操作期间那个窗口在不在用户屏幕上」，所以比的是**视图指针**
@@ -8344,7 +8611,7 @@ async function execCommand(command, args, ctx) {
         (a.window_id && targetWin ? targetWin.id : null) ||
         conv.agentWindowId ||
         (targetWin ? targetWin.id : null);
-      if (touched && conv.activeWindowId !== touched && conv.windowIds.includes(touched)) {
+      if (touched && !conv._closingIds?.has(touched) && conv.activeWindowId !== touched && conv.windowIds.includes(touched)) {
         conv.activeWindowId = touched;
         applyBounds();
         broadcastConvState(gkey);
@@ -8455,6 +8722,11 @@ function destroyAll() {
 
 // ── 渲染层 IPC ───────────────────────────────────────────────────────────────
 function registerIpcHandlers(ipcMain) {
+  ipcMain.handle('browser:iconAsset', (event, payload) => {
+    if (event.senderFrame !== event.sender.mainFrame ||
+        ![getMainWindow()?.webContents, chromeView.view?.webContents].includes(event.sender)) return null;
+    return iconAsset(payload);
+  });
   // Local trusted shell only: never expose credentials via browser:command or relay.
   ipcMain.handle("browser:passwords:open", (event, payload) => {
     if (event.sender !== getMainWindow()?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false };
@@ -8501,6 +8773,24 @@ function registerIpcHandlers(ipcMain) {
     return { ok: true };
   });
   cobrowserProxy.registerIpcHandlers(ipcMain);
+  ipcMain.handle("cobrowserChrome:ready", (event) => {
+    if (event.sender !== chromeView.view?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false };
+    sendChromePresent();
+    return { ok: true };
+  });
+  ipcMain.handle('cobrowserChrome:addProxyConditions', async (event, payload) => {
+    if (event.sender !== chromeView.view?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false };
+    if (payload?.source === "current") {
+      const w = activeWindowOf(chromeView.gkey || "");
+      const row = failureDomain(w?.view?.webContents?.getURL?.() || w?.url || "");
+      if (!row || !payload.domains?.includes(row.domain)) return { ok: false };
+      return cobrowserProxy.addProxyConditions({ ...payload, rows: [row] });
+    }
+    const tabId = activeWindowOf(chromeView.gkey || "")?.id;
+    // A click queued before a tab switch must never apply to the new tab.
+    if (!tabId || payload?.tabId !== tabId) return { ok: false };
+    return cobrowserProxy.addProxyConditions({ ...payload, tabId });
+  });
   /** 代理下拉里切模式（direct / proxy / auto）。设置页那套整份保存走 cobrowserProxy 自己的通道。 */
   ipcMain.handle("cobrowserChrome:setProxyMode", async (_e, payload) => {
     try {

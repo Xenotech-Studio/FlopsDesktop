@@ -128,10 +128,10 @@ async function waitLoaded(wc, ms = 8000) {
 }
 function inspect(wc) {
   return wc.executeJavaScript(
-    `({ href: location.href, flops: !!window.flops, dlg: !!window.__flopsDialogInstalled, cs: !!window.__flopsColorSchemeInstalled, atStart: window.__atStart })`,
+    `({ href: location.href, flops: !!window.flops, dlg: !!window.__flopsDialogInstalled, cs: !!document.querySelector('meta[name="color-scheme"]'), globals: Object.getOwnPropertyNames(window).filter(k => /flops|cobrowser/i.test(k)), atStart: window.__atStart })`,
   );
 }
-const injectedEarly = (i) => !!(i && i.flops && i.dlg && i.cs && i.atStart && i.atStart.flops && i.atStart.dlg);
+const injectedEarly = (i) => !!(i && !i.flops && !i.dlg && i.cs && i.atStart && !i.atStart.flops && !i.atStart.dlg);
 const cmd = (command, args) => browserView.execCommand(command, args, ctx);
 
 app
@@ -404,7 +404,7 @@ app
           st = await cmd("get_state");
           if (st.pendingDialog) break;
         }
-        check("S2b confirm() routed to our dialog", !!(st && st.pendingDialog && st.pendingDialog.via === "override"), JSON.stringify(st && st.pendingDialog));
+        check("S2b native confirm() reported through CDP without rewriting", !!(st && st.pendingDialog && st.pendingDialog.via === "cdp"), JSON.stringify(st && st.pendingDialog));
         if (st && st.pendingDialog) {
           await cmd("dialog.handle", { accept: true });
           await waitMs(200);
@@ -425,7 +425,7 @@ app
         await waitLoaded(wc);
         const i = await inspect(wc);
         check("S3 external loadURL: not clobbered by bootstrap target", i.href === `${base}/s3-external`, i.href);
-        check("S3 external loadURL: scripts present (late fallback)", i.flops && i.dlg && i.cs, JSON.stringify(i));
+      check("S3 external loadURL: utilities isolated, public API absent", !i.flops && !i.dlg && i.cs, JSON.stringify(i));
       }
     }
 
@@ -477,7 +477,7 @@ app
         await waitLoaded(wc);
         const i = await inspect(wc);
         check("S7 external loadURL after blank: not clobbered", i.href === `${base}/s7-external`, i.href);
-        check("S7 external loadURL after blank: scripts present", i.flops && i.dlg && i.cs, JSON.stringify(i));
+      check("S7 external loadURL after blank: utilities isolated, public API absent", !i.flops && !i.dlg && i.cs, JSON.stringify(i));
       }
     }
 

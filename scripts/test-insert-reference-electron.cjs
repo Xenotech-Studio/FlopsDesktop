@@ -7,9 +7,10 @@ const path = require('node:path');
 const http = require('node:http');
 const { app, BrowserWindow, webContents, ipcMain } = require('electron');
 const root = path.resolve(__dirname, '..');
-const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'flops-reference-test-'));
-app.setPath('userData', path.join(temp, 'profile'));
-app.setPath('sessionData', path.join(temp, 'profile'));
+const temp = app.commandLine.getSwitchValue('user-data-dir');
+assert.ok(temp.startsWith('/tmp/flops-probe-'), 'isolated profile required');
+app.setPath('userData', temp);
+app.setPath('sessionData', temp);
 const browser = require('../main/browserView');
 const delay = ms => new Promise(r => setTimeout(r, ms));
 async function until(fn, label) {

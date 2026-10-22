@@ -4,7 +4,9 @@ const { app, BrowserWindow, session, webContents } = require('electron');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const assert = require('node:assert/strict');
 const { createPasswordManager } = require('../main/passwords/passwordManager');
-app.setPath('userData', fs.mkdtempSync(path.join(os.tmpdir(), 'flops-auto-login-')));
+const profile = app.commandLine.getSwitchValue('user-data-dir');
+assert.ok(profile.startsWith('/tmp/flops-probe-'), 'isolated profile required');
+app.setPath('userData', profile); app.setPath('sessionData', profile);
 const delay = ms => new Promise(r => setTimeout(r, ms));
 const results = [];
 function passed(check) { results.push(check); console.log('PASS', check); }
