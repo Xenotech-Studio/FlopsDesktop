@@ -14,7 +14,8 @@ import { useEffect } from "react";
  * 到 keyup 时 open 态已清，只有「keydown 未 arm ⇒ keyup 不开」这条路径能兜住。
  *
  * 子模块（flops-chat-ui / flowdoc-editor-core）不能 import 桌面端模块，
- * 经 window.__flopsEscClaim 访问；宿主没装该全局时（FlopsWeb / FlowDoc）静默 no-op。
+ * 新共享代码经 window.__overlayEscClaim 访问；旧共享模块仍临时兼容
+ * window.__flopsEscClaim。宿主没装该全局时（FlopsWeb / FlowDoc）静默 no-op。
  */
 
 let nextClaimId = 1;
@@ -90,7 +91,7 @@ const STALE_STRIKE_WINDOW_MS = 2000;
 let staleEscStrikes = 0;
 let lastStaleStrikeAt = 0;
 
-/** 活跃认领快照（devtools 里 __flopsEscClaim.dump() 查谁没放手） */
+/** 活跃认领快照（devtools 里 __overlayEscClaim.dump() 查谁没放手） */
 export function dumpEscClaims() {
   const now = Date.now();
   return Array.from(activeClaims, ([id, c]) => ({
@@ -126,12 +127,14 @@ function onEscLeakProbe(e) {
   }
 }
 
-if (typeof window !== "undefined" && !window.__flopsEscClaim) {
-  window.__flopsEscClaim = {
+if (typeof window !== "undefined" && !window.__overlayEscClaim) {
+  window.__overlayEscClaim = {
     acquire: acquireEscClaim,
     isActive: isEscClaimActive,
     dump: dumpEscClaims,
     forceClear: forceClearEscClaims,
   };
+  // 兼容尚未迁移的 flops-chat-ui / flowdoc-editor-core 调用点；两键共享同一注册表。
+  window.__flopsEscClaim ||= window.__overlayEscClaim;
   window.addEventListener("keydown", onEscLeakProbe, true);
 }
