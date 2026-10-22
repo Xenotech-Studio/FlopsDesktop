@@ -13,7 +13,7 @@ for (const file of files) {
 }
 if (migrations.length !== 10) throw Error('Expected 10 migrations, got '+migrations.length);
 const out = fs.mkdtempSync(path.join(os.tmpdir(), 'flops-overlay-'));
-fs.writeFileSync(path.join(out, 'entry.js'), `import {runOverlayTests} from '${root}/src/cocoder-ui-core/git-util-ui-core/tests/overlayEvents.browser.js'; window.run = () => runOverlayTests(${JSON.stringify(migrations)});`);
+fs.writeFileSync(path.join(out, 'entry.js'), `import {runOverlayTests} from '${root}/src/flowtask-core/ui/overlay/tests/overlayEvents.browser.js'; window.run = () => runOverlayTests(${JSON.stringify(migrations)});`);
 fs.writeFileSync(path.join(out, 'index.html'), '<meta charset="utf-8"><script src="bundle.js"></script>');
 const base = require('../config/webpack.config.js');
 webpack({ ...base, mode: 'development', entry: path.join(out, 'entry.js'), output: { path: out, filename: 'bundle.js' }, plugins: [], resolveLoader: { modules: [path.join(root, 'node_modules')] }, devtool: 'source-map', optimization: { minimize: false } }, (error, stats) => {

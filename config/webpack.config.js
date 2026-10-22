@@ -21,7 +21,7 @@ module.exports = {
         // 默认 extensions 不含 .jsx 会解析失败，补上。
         extensions: ['.js', '.jsx', '.json', '.wasm'],
         alias: {
-            '@flops/overlay-events': path.join(rootDir, 'src/cocoder-ui-core/git-util-ui-core/overlayEvents.js'),
+            '@flops/overlay-events': path.join(rootDir, 'src/flowtask-core/ui/overlay/overlayEvents.js'),
             '@': path.resolve(__dirname, '../src'),
         },
     },
