@@ -1,4 +1,5 @@
 import { LocateFixed } from 'lucide-react';
+import { createdTaskFields } from '../flowtask-core/utils/createdTaskFields.js';
 /**
  * 沉浸式任务图面板（ProjectGraphPanel）—— 从 ProjectWorkspace.jsx 抽出的独立文件。
  *
@@ -514,19 +515,20 @@ export function ProjectGraphPanel({ projectId, userId, unorganizedTopOffset = 0,
      *  逻辑一比一对齐独立站 App.handleAddNode 的建节点路径——先 taskApi.addTask 拿服务端 id，
      *  再把整条任务 append 进本地 tasks（diff-sync 只对已存在 id 发 update，纯本地新增不会持久化，
      *  故必须显式 addTask），最后选中新节点打开详情。type 支持 task/milestone/chore_area/periodic_group
-     *  （getNewTask 按 type 给默认形态）。project 默认负责人这里拿不到（projects 为空），略。 */
+     *  （getNewTask 按 type 给默认形态）。负责人使用服务端创建结果。 */
     const handleAddNode = useCallback(
         async (type, flowPosition) => {
             const x = flowPosition?.x ?? 0;
             const y = flowPosition?.y ?? 0;
             const newTaskBody = getNewTask(null, type, projectId, { x, y });
             if (userId) newTaskBody.creator = userId;
-            const newTaskId = await taskApi.addTask(newTaskBody);
+            const createdFields = createdTaskFields(await taskApi.addTask(newTaskBody));
+            const newTaskId = createdFields?.id;
             if (!newTaskId) {
                 console.error('[ProjectGraphPanel] handleAddNode: addTask failed');
                 return;
             }
-            const newTask = getNewTask(newTaskId, type, projectId, { x, y });
+            const newTask = { ...getNewTask(newTaskId, type, projectId, { x, y }), ...createdFields };
             if (userId) newTask.creator = userId;
             setTasks((prev) => [...prev, newTask]);
             setSelectedTask(newTask);

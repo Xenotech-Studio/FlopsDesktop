@@ -120,7 +120,7 @@ const addTask = async (taskBody) => {
             console.error('[flowtaskCoreInit] add_task: response missing task.id', data);
             return false;
         }
-        return createdId;
+        return { ...data.task, id: createdId };
     } catch (err) {
         console.error('[flowtaskCoreInit] add_task error:', err);
         return false;
