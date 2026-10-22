@@ -86,7 +86,9 @@ class PasswordService {
         p.suggestion = null;
         if (!this.vault || typeof m.focusId !== 'string' || m.focusId.length > 64 || typeof m.formId !== 'string') return;
         try {
-          const entries = this.vault.list(origin);
+          // Before explicit consent, offer the manager entry without touching
+          // safeStorage just because a website focuses a field.
+          const entries = this.vault.authorizationConfirmed === false ? [] : this.vault.list(origin);
           const s = { origin, token: p.token, epoch: p.epoch, forms: [{ id: m.formId }],
             focusId: m.focusId, expires: Date.now() + 30000, ids: new Set(entries.map(e => e.entryId)) };
           p.suggestion = s;
@@ -105,7 +107,10 @@ class PasswordService {
         const credential = this.vault.get(m.entryId);
         const permit = this.authorize(p.wc, s, s.forms[0].id);
         this.fill(p.wc, permit, credential, s.focusId).catch(() => {});
-      } catch { /* Stale selection never fills a different field or origin. */ }
+      } catch (error) {
+        if (['secure_storage_authorization_required', 'secure_storage_unavailable', 'vault_unavailable_or_corrupt'].includes(error.message)) this.onManage?.(p.wc, m.entryId);
+        // Stale selection never fills a different field or origin.
+      }
       finally { this.vault.lock?.(); }
       return;
     }

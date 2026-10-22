@@ -22,6 +22,33 @@ function setup(t) {
   return { vault, config, dir };
 }
 const credential = { origin: 'https://accounts.example.com', username: 'synthetic-user', password: 'synthetic-password-ONLY' };
+test('consent gates all safeStorage calls; retry proves decrypt and never creates plaintext', t => {
+  const { config, dir } = setup(t);
+  let available = false, decryptAllowed = false, calls = 0;
+  const storage = { ...config.safeStorage,
+    isEncryptionAvailable: () => { calls++; return available; },
+    decryptString: bytes => { if (!decryptAllowed) throw Error('denied'); return config.safeStorage.decryptString(bytes); },
+  };
+  const options = { ...config, safeStorage: storage, requireAuthorization: true, authorizationFile: path.join(dir, 'access') };
+  const vault = new PasswordVault(options);
+  assert.throws(() => vault.list(), /authorization_required/); assert.equal(calls, 0);
+  assert.throws(() => vault.authorize(), /secure_storage_unavailable/);
+  assert.equal(fs.existsSync(config.file), false);
+  available = true;
+  assert.throws(() => vault.authorize(), /vault_unavailable_or_corrupt/);
+  assert.equal(fs.existsSync(config.file), false, 'boolean true but decrypt denied must not persist');
+  decryptAllowed = true; vault.authorize(); vault.save(credential); vault.lock();
+  const bytes = fs.readFileSync(config.file);
+  for (const value of Object.values(credential)) assert.equal(bytes.includes(Buffer.from(value)), false);
+  const restarted = new PasswordVault(options);
+  assert.equal(restarted.authorizationConfirmed, true);
+  assert.equal(restarted.list().length, 1); restarted.lock();
+  decryptAllowed = false;
+  assert.throws(() => restarted.authorize(), /vault_unavailable_or_corrupt/);
+  assert.deepEqual(fs.readFileSync(config.file), bytes, 'denied retry preserves original vault');
+  assert.equal(fs.existsSync(options.authorizationFile), false);
+  decryptAllowed = true; restarted.authorize(); assert.equal(restarted.list().length, 1); restarted.lock();
+});
 test('encrypted persistence, restart, update, delete and exact-origin filtering', t => {
   const { vault, config, dir } = setup(t);
   const saved = vault.save(credential);

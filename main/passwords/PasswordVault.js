@@ -28,9 +28,17 @@ function validateCredential(c) {
   if (u.protocol !== 'https:' || u.origin !== c.origin || u.username || u.password) throw new Error('invalid_origin');
 }
 class PasswordVault {
-  constructor({ file, safeStorage, platform = process.platform }) {
+  constructor({ file, safeStorage, platform = process.platform, requireAuthorization = false, authorizationFile = null }) {
     this.file = file; this.safeStorage = safeStorage; this.platform = platform;
     this.data = null; this.dataKey = null;
+    this.authorizationConfirmed = !requireAuthorization;
+    this.authorizationFile = authorizationFile;
+    // This is only a notice acknowledgement, never a substitute for decryption.
+    if (requireAuthorization && authorizationFile) {
+      try { this.authorizationConfirmed = fs.readFileSync(authorizationFile, 'utf8') === 'verified-v1'; } catch {}
+    }
+    this.requireAuthorization = requireAuthorization;
+    this.authorizing = false;
   }
   available() {
     return this.safeStorage.isEncryptionAvailable() && !(this.platform === 'linux' &&
@@ -38,7 +46,9 @@ class PasswordVault {
   }
   unlock() {
     if (this.dataKey) return;
-    if (!this.available()) throw new Error('secure_storage_unavailable');
+    if (this.requireAuthorization && !this.authorizationConfirmed && !this.authorizing) throw new Error('secure_storage_authorization_required');
+    try { if (!this.available()) throw new Error('secure_storage_unavailable'); }
+    catch { this.setAuthorization(false); throw new Error('secure_storage_unavailable'); }
     let vaultKey;
     try {
       if (fs.existsSync(this.file)) {
@@ -63,14 +73,38 @@ class PasswordVault {
         vaultKey = crypto.randomBytes(32); this.dataKey = crypto.randomBytes(32);
         this.data = { schemaVersion: 1, vaultId: crypto.randomUUID(), keyId: crypto.randomUUID(),
           keyWraps: [{ kind: 'safeStorage-local', wrappedKey: this.safeStorage.encryptString(vaultKey.toString('base64')).toString('base64') }], entries: [] };
+        // Availability alone is not permission: prove the wrapped key can be read
+        // before creating any file. Never replace an unreadable existing vault.
+        const verified = decode(this.safeStorage.decryptString(decode(this.data.keyWraps[0].wrappedKey)), 32);
+        try { if (!verified.equals(vaultKey)) throw new Error('secure_storage_unavailable'); }
+        finally { verified.fill(0); }
         this.data.dataKeyWrap = seal(vaultKey, this.dataKey, [1, this.data.vaultId, this.data.keyId, 'data-key']);
         this.persist(this.data);
       }
     } catch (error) {
+      this.setAuthorization(false);
       this.lock();
       if (error.message === 'secure_storage_unavailable') throw error;
       throw new Error('vault_unavailable_or_corrupt');
     } finally { vaultKey?.fill(0); }
+  }
+  authorize() {
+    // Retry must not reuse an in-memory key: actually decrypt the local wrap.
+    this.lock(); this.authorizing = true;
+    try { this.unlock(); this.setAuthorization(true); }
+    finally { this.authorizing = false; }
+  }
+  setAuthorization(confirmed) {
+    this.authorizationConfirmed = confirmed;
+    if (!this.authorizationFile) return;
+    const temporary = `${this.authorizationFile}.${crypto.randomUUID()}.tmp`;
+    try {
+      if (!confirmed) { fs.unlinkSync(this.authorizationFile); return; }
+      fs.mkdirSync(path.dirname(this.authorizationFile), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(temporary, 'verified-v1', { flag: 'wx', mode: 0o600 });
+      fs.renameSync(temporary, this.authorizationFile);
+    } catch { /* Notice persistence failure may repeat the notice, never bypass encryption. */ }
+    finally { try { fs.unlinkSync(temporary); } catch {} }
   }
   persist(data) {
     fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });

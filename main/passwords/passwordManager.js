@@ -6,17 +6,18 @@ const { PasswordService, originOf } = require('./PasswordService');
 const UI_CHANNEL = 'cobrowser:password-manager';
 
 function createPasswordManager({ getParent, partition }) {
-  const vault = new PasswordVault({ file: path.join(app.getPath('userData'), 'cobrowser-password-vault.json'), safeStorage });
+  const vault = new PasswordVault({ file: path.join(app.getPath('userData'), 'cobrowser-password-vault.json'), safeStorage, requireAuthorization: true,
+    authorizationFile: path.join(app.getPath('userData'), 'cobrowser-password-access') });
   let panel = null, view = null, target = null, candidate = null, timer = null;
-  let uiGeneration = 0, promptOnly = false, saveMode = false;
-  const service = new PasswordService(ipcMain, { vault, onManage: wc => openPanel(wc), onCandidate: (wc, credential) => {
+  let uiGeneration = 0, promptOnly = false, saveMode = false, pendingFill = null;
+  const service = new PasswordService(ipcMain, { vault, onManage: (wc, entryId) => openPanel(wc, false, entryId), onCandidate: (wc, credential) => {
     if (candidate) return; // Never replace a confirmation being reviewed.
     // Decrypt only after the success heuristic; unchanged credentials never interrupt.
     try {
       if (vault.preferences().includes(credential.origin)) return;
       const existing = vault.list(credential.origin).find(e => e.username === credential.username);
       if (existing && vault.get(existing.entryId).password === credential.password) return;
-    } catch { return; } // OS keyring unavailable/corrupt: keep manual UI as the explicit fallback.
+    } catch { /* Preserve the candidate; the local panel explains authorization before any retry. */ }
     finally { if (!panel) vault.lock(); }
     candidate = { wcId: wc.id, ...credential, expires: Date.now() + 120000 };
     clearTimeout(timer); timer = setTimeout(() => { candidate = null; if (promptOnly) close(); else { saveMode = false; layout(); refresh(); } }, 120000);
@@ -43,7 +44,9 @@ function createPasswordManager({ getParent, partition }) {
     panel.setSize(saveMode && candidate ? 470 : 520, saveMode && candidate ? 480 : 650);
     panel.setTitle(saveMode && candidate ? '保存网站密码' : '本机浏览器密码');
   }
-  function openPanel(wc, prompt = false) {
+  function openPanel(wc, prompt = false, entryId = null) {
+    uiGeneration++;
+    pendingFill = entryId ? { entryId, wcId: wc.id, epoch: service.page(wc).epoch } : null;
     if (!prompt) { candidate = null; clearTimeout(timer); }
     target = wc; saveMode = prompt; promptOnly = prompt;
 
@@ -73,6 +76,15 @@ function createPasswordManager({ getParent, partition }) {
       const generation = uiGeneration;
       const assertActive = () => { if (generation !== uiGeneration || !view || view.webContents.isDestroyed()) throw new Error("document_changed"); };
       const { action, entryId } = request || {};
+      if (action === 'authorize') {
+        vault.authorize();
+        if (pendingFill) {
+          const selection = pendingFill; pendingFill = null;
+          if (!target || target.isDestroyed() || target.id !== selection.wcId || service.page(target).epoch !== selection.epoch) throw new Error('document_changed');
+          await service.fillAccount(target, selection.entryId, assertActive);
+        }
+        return { ok: true, ...state() };
+      }
       if (action === 'state') return { ok: true, ...state() };
       if (action === 'capture') {
         if (!pageOrigin()) throw new Error('https_page_required');
@@ -113,9 +125,9 @@ function createPasswordManager({ getParent, partition }) {
       return { ok: true, ...state() };
     } catch (e) {
       // Never forward exception details containing paths, plaintext or raw IPC payloads.
-      const known = new Set(['secure_storage_unavailable', 'vault_unavailable_or_corrupt', 'https_page_required',
+      const known = new Set(['secure_storage_authorization_required', 'secure_storage_unavailable', 'vault_unavailable_or_corrupt', 'https_page_required',
         'document_changed', 'ambiguous_or_missing_form', 'fill_rejected', 'candidate_expired', 'preload_rejected', 'document_not_ready']);
-      return { ok: false, error: known.has(e.message) ? e.message : 'password_operation_failed' };
+      return { ok: false, error: known.has(e.message) ? e.message : 'password_operation_failed', platform: process.platform };
     }
   };
   ipcMain.handle(UI_CHANNEL, handler);
