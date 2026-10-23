@@ -3,6 +3,12 @@ const fs = require('node:fs'), path = require('node:path'), http = require('node
 const profile = app.commandLine.getSwitchValue('user-data-dir');
 assert.ok(profile?.startsWith('/tmp/flops-probe-'));
 app.setPath('userData', profile); app.setPath('sessionData', profile);
+let appRoot = path.resolve(__dirname, '..');
+if (process.env.PROBE_DIST) {
+  appRoot = path.join(profile, 'app'); fs.mkdirSync(appRoot, { recursive: true });
+  fs.symlinkSync(path.resolve(__dirname, '../bridge'), path.join(appRoot, 'bridge'), 'dir');
+  fs.symlinkSync(path.resolve(process.env.PROBE_DIST), path.join(appRoot, 'dist'), 'dir');
+}
 app.commandLine.appendSwitch('host-resolver-rules', 'MAP *.example.test 127.0.0.1, MAP *.failure-one.test 127.0.0.1, MAP *.failure-two.test 127.0.0.1, MAP *.failure-three.test 127.0.0.1');
 Object.defineProperty(app, 'isPackaged', { value: true });
 app.on('window-all-closed', () => {}); setTimeout(() => app.exit(2), 90000).unref();
@@ -25,7 +31,7 @@ app.whenReady().then(async () => {
   const shell = new BrowserWindow({ show: false, width: 1000, height: 750, webPreferences: { sandbox: true, preload: path.resolve(__dirname, '../bridge/preload.js') } });
   ipcMain.on('localSettings:hydrate', event => { event.returnValue = {}; }); ipcMain.handle('app:getVersion', () => 'probe');
   for (const [name, value] of [['getCobrowserZoom', 1], ['getCobrowserWebApiGrants', []], ['getCobrowserTrustedInsecureOrigins', []], ['getCobrowserDevtoolsEnhanced', false]]) ipcMain.handle(`core:settings:${name}`, () => value);
-  browser.configure({ getMainWindow: () => shell, appRoot: path.resolve(__dirname, '..') }); browser.registerIpcHandlers(ipcMain);
+  browser.configure({ getMainWindow: () => shell, appRoot }); browser.registerIpcHandlers(ipcMain);
   await shell.loadURL('about:blank'); shell.showInactive();
   await command('env.identify', { executorId: 'proxy-probe', serverBaseUrl: `http://127.0.0.1:${port}`, accessToken: 'isolated' });
   await proxy.saveConfig({ mode: 'auto', server: { host: '127.0.0.1', port: proxyPort, protocol: 'http' }, rules: [], fallback: 'direct' });

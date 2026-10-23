@@ -38,6 +38,21 @@ const {
 } = require("electron");
 const settings = require("./settings");
 const { createPasswordManager } = require("./passwords/passwordManager");
+const proxyRefresh = require('./cobrowserProxyRefresh').createProxyRefresh({
+  current: () => [...windows.values()].find(w => presentingConvForWindow(w.id)) || null,
+  alive: w => windows.get(w.id) === w && ![...convs.values()].some(c => c._closingIds?.has(w.id)),
+  eligible: w => !isDefaultPageWindow(w),
+  reload: (w, { url, committed }) => {
+    if (!w._bootstrapDone) { w._pendingNavUrl = url; return; }
+    if (committed) w.view.webContents.reload();
+    else {
+      // Chromium can coalesce loadURL with the identical uncommitted request.
+      // Cancel that GET first, then reissue its target through the new proxy.
+      w.view.webContents.stop();
+      void w.view.webContents.loadURL(url).catch(() => {});
+    }
+  },
+});
 let passwordManager = null;
 function ensurePasswordManager() {
   if (!passwordManager) passwordManager = createPasswordManager({ getParent: getMainWindow,
@@ -633,6 +648,9 @@ function configure(options) {
   // 代理情景：读盘 + 挂 407 认证钩子 + 把上次那个情景应用回本分区（重启保持）。
   cobrowserProxy.configure({
     getPartition: () => BROWSER_PARTITION,
+    captureRefresh: () => proxyRefresh.capture(),
+    onApplied: context => proxyRefresh.applied(context),
+    onSettled: () => proxyRefresh.settled(),
     onChange: (st) => {
       applyBounds(); // Failure entry can change the proxy menu height.
       sendChromePresent(); // 代理下拉里那组要跟着高亮
@@ -3222,6 +3240,7 @@ function toggleChromeView(gkey, mode) {
 /** 渲染层请求切模式（菜单里点「设置…」→ settings：把 view 从菜单小矩形放大到整块视口）。 */
 function chromeSetMode(mode, page) {
   if (!chromeView.view || !chromeView.visible) return;
+  chromeView.openRevision = (chromeView.openRevision || 0) + 1;
   chromeView.mode = ["settings", "proxy", "proxyFailures", "bookmark", "bookmarks"].includes(mode) ? mode : "menu";
   if (chromeView.mode === "settings") chromeView.settingsPage = String(page || "");
   chromeView.orderDirty = true;
@@ -4002,6 +4021,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     _devtoolsDetached: false,
   };
   windows.set(id, win);
+  proxyRefresh.track(win, { url: String(url || ''), post: !!navigationOptions?.postData });
 
   const wc = view.webContents;
   cobrowserProxy.trackPage(wc, id);
@@ -4479,6 +4499,7 @@ function openFromNewtab(win, url, origin = "user", conversationId = win.ownerCon
  *  已发出时 resolve。已完成 → 直接 loadURL。两种情况调用方都可以紧接着 waitForIdle。 */
 
 function requestNavigation(win, url, { restore = false } = {}) {
+  proxyRefresh.intent(win);
   win._restoreIntent = (win._restoreIntent || 0) + 1;
   if (!restore) win._restoreTarget = null;
   win.requestedUrl = String(url || '');
@@ -4719,6 +4740,7 @@ function attachWindowToConv(cid, wid, { active = false, origin = "user" } = {}) 
   }
   touchConv(gkey);
   applyBounds();
+  if (origin === 'user' && active) proxyRefresh.activate(win);
   markWindowDirty(wid); // sharedWith 变了：服务端的对话索引要跟着长出这条引用
   // 这个对话从此有记录了：清掉负缓存，免得窗口稍后死掉时恢复被 30s 内的旧结论挡住。
   invalidateConvRecordsMiss(gkey);
@@ -7383,6 +7405,9 @@ async function runCommand(command, a, gkey, ctx) {
         conv._closeTransitions.delete(token);
       } else return { ok: false };
       applyBounds();
+      // Closing the foreground tab is also a user activation of its fallback;
+      // attachment recovery and agent presentation must not consume retries.
+      if (!isAgent && a.phase === 'prepare') proxyRefresh.activate(getWindow(conv.activeWindowId));
       broadcastConvState(gkey);
       return { ok: true, ...convWindowsPayload(conv) };
     }
@@ -7434,6 +7459,7 @@ async function runCommand(command, a, gkey, ctx) {
       logView("owner-visibility", { conversationId: gkey, owner, visible: !!a.visible,
         owners: [...conv.visibleOwners], reason: String(a.reason || "unspecified") });
       applyBounds();
+      if (a.visible && !isAgent) proxyRefresh.activate(getWindow(conv.activeWindowId));
       return { ok: true, visible: conv.visible, owners: Array.from(conv.visibleOwners) };
     }
 
@@ -7620,6 +7646,7 @@ async function runCommand(command, a, gkey, ctx) {
           // 理由同 attachWindowToConv 里那段注释（别把它进行中的操作甩到另一个窗口上）。
           if (!agentJustActed(conv) || !conv.agentWindowId) conv.agentWindowId = tid;
           applyBounds();
+          proxyRefresh.activate(getWindow(tid));
         }
         broadcastConvState(gkey);
         return { ok: true, ...convWindowsPayload(conv) };
@@ -8789,12 +8816,18 @@ function registerIpcHandlers(ipcMain) {
     const tabId = activeWindowOf(chromeView.gkey || "")?.id;
     // A click queued before a tab switch must never apply to the new tab.
     if (!tabId || payload?.tabId !== tabId) return { ok: false };
-    return cobrowserProxy.addProxyConditions({ ...payload, tabId });
+    const revision = chromeView.openRevision;
+    const result = await cobrowserProxy.addProxyConditions({ ...payload, tabId });
+    if (result.ok && chromeView.openRevision === revision && chromeView.mode === 'proxyFailures' && activeWindowOf(chromeView.gkey || '')?.id === tabId) {
+      hideChromeView('proxy-conditions-applied');
+    }
+    return result;
   });
   /** 代理下拉里切模式（direct / proxy / auto）。设置页那套整份保存走 cobrowserProxy 自己的通道。 */
   ipcMain.handle("cobrowserChrome:setProxyMode", async (_e, payload) => {
     try {
-      await cobrowserProxy.setMode(payload && payload.mode);
+      const ok = await cobrowserProxy.setMode(payload && payload.mode);
+      if (!ok) { sendChromePresent(); return { ok: false, state: cobrowserProxy.publicState() }; }
     } catch (_err) {
       return { ok: false };
     }

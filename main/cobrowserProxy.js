@@ -53,6 +53,7 @@ let state = { server: { ...DEFAULT_SERVER }, mode: "direct", rules: [], fallback
 /** 地址栏功能区那颗按钮显不显示。只管显示，不影响代理本身。 */
 let buttonEnabled = false;
 let applied = { key: "", pac: "" };
+let desired = state, changeVersion = 0, applyQueue = Promise.resolve();
 
 // ── 规范化 ───────────────────────────────────────────────────────────────────
 
@@ -196,10 +197,10 @@ function browserSession() {
 }
 
 /** 把当前配置应用到内建浏览器那条 session 上。算出来与上次一样就不重下。 */
-async function applyCurrent({ force = false } = {}) {
+async function applyCurrent({ force = false, cfg = state } = {}) {
   const ses = browserSession();
   if (!ses) return false;
-  const { config, pac } = proxyConfigOf(state);
+  const { config, pac } = proxyConfigOf(cfg);
   const key = JSON.stringify(config);
   if (!force && applied.key === key) return true;
   try {
@@ -276,43 +277,64 @@ function notify() {
 function configure(options) {
   deps = { ...deps, ...(options || {}) };
   loadFromSettings();
+  desired = state;
   wireAuth();
   failures.wire(browserSession());
-  void applyCurrent({ force: true });
+  applyQueue = applyQueue.then(() => applyCurrent({ force: true }));
+}
+
+// One ordered session mutation stream. Capture the page now, not after the
+// async proxy application (when the user may have selected/closed another tab).
+function changeConfig(next) {
+  desired = next;
+  const version = ++changeVersion;
+  const context = deps.captureRefresh?.();
+  const task = applyQueue.then(async () => {
+    if (version !== changeVersion) return false;
+    // A short quiet window coalesces actual rapid UI clicks, even when the
+    // native setProxy call itself resolves faster than the interval between clicks.
+    await new Promise(resolve => setTimeout(resolve, 100));
+    if (version !== changeVersion) return false;
+    const ok = await applyCurrent({ force: true, cfg: next });
+    if (version !== changeVersion) return false;
+    if (ok) {
+      state = next; persist();
+      try { deps.onApplied?.(context); } catch {} // Never turn a reload failure into proxy failure.
+    } else {
+      // Restore the last committed mode if an earlier superseded request applied.
+      await applyCurrent({ force: true, cfg: state });
+      if (version === changeVersion) desired = state;
+    }
+    if (version === changeVersion) deps.onSettled?.();
+    notify();
+    return ok;
+  });
+  applyQueue = task.catch(() => {});
+  return task;
 }
 
 /** 切模式（⋮ 下拉 / 设置页都走这条）。 */
 async function setMode(mode) {
-  const next = MODES.has(String(mode)) ? String(mode) : state.mode;
-  if (next !== state.mode) {
-    state.mode = next;
-    persist();
-  }
-  const ok = await applyCurrent({ force: true });
-  notify();
-  return ok;
+  if (!MODES.has(String(mode))) return false;
+  return changeConfig({ ...desired, mode: String(mode) });
 }
 
 /** 设置页整份保存（server / rules / fallback / mode）。
  *  密码字段：UI 传空串表示"不改"，传 null 表示"清掉" —— 密码本身不会回传给 UI，得这么约定。 */
 async function saveConfig(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
-  const next = normalizeConfig({ ...state, ...src, server: { ...state.server, ...(src.server || {}) } });
+  const next = normalizeConfig({ ...desired, ...src, server: { ...desired.server, ...(src.server || {}) } });
   const incomingAuth = src.server && src.server.auth;
   if (incomingAuth && typeof incomingAuth === "object") {
     const username = String(incomingAuth.username || "");
-    let password = state.server.auth ? state.server.auth.password : "";
+    let password = desired.server.auth ? desired.server.auth.password : "";
     if (incomingAuth.password === null) password = "";
     else if (typeof incomingAuth.password === "string" && incomingAuth.password) password = incomingAuth.password;
     next.server.auth = username || password ? { username, password } : undefined;
   } else if (src.server && "auth" in src.server && !incomingAuth) {
     next.server.auth = undefined;
   }
-  state = next;
-  persist();
-  const ok = await applyCurrent({ force: true });
-  notify();
-  return ok;
+  return changeConfig(next);
 }
 
 /** 功能区那颗按钮的显隐。落盘 + 广播。 */
@@ -359,7 +381,7 @@ function upsertDomainRules(rows, action) {
   const byPattern = new Map(rows.map(row => [row.pattern, { type: "host", pattern: row.pattern, action }]));
   const handled = new Set();
   const next = [];
-  for (const rule of state.rules) {
+  for (const rule of desired.rules) {
     if (rule.type !== "host" || !byPattern.has(rule.pattern)) {
       next.push(rule);
       continue;

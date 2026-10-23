@@ -63,7 +63,7 @@ const STATUS_TEXT = {
   idle: "改动会自动保存并立即生效",
   pending: "有改动，马上自动保存…",
   saving: "保存中…",
-  saved: "已自动保存 ✓ 已生效（已打开的页面刷新后走新线路）",
+  saved: "已自动保存 ✓ 已生效（当前本机页面自动刷新，表单提交页除外）",
   error: "保存失败",
 };
 
@@ -291,7 +291,7 @@ const CobrowserProxySettings = forwardRef(function CobrowserProxySettings(_props
       <h3 className="cobrowser-settings-section-title">代理</h3>
       <p className="cobrowser-settings-desc">
         与 ZeroOmega 同构：一台代理服务器，三种模式。作用于本机内建浏览器的<strong>全部</strong>页面
-        （代理是 session 级的，做不到每个标签各用各的）。改动自动保存、立即生效，已打开的页面刷新后走新线路。
+        （代理是 session 级的，做不到每个标签各用各的）。改动生效后自动刷新当前本机页面；后台正常页不刷新，后台网络错误页在激活时重试。表单提交页不会自动重放。
       </p>
 
       <label className="cobrowser-settings-check">
