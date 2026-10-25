@@ -1,4 +1,5 @@
-import React from "react";
+import React, { useEffect } from "react";
+import { useEscClaim } from "../lib/escClaimRegistry.js";
 
 import { marketIdOf } from "../utils/models.js";
 
@@ -14,6 +15,16 @@ export default function ModelPicker({
   onSelect,
   extraClassName = "",
 }) {
+  useEscClaim(isOpen);
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    const onKeyDown = (event) => {
+      if (event.key === "Escape") onOpenChange(false);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [isOpen, onOpenChange]);
+
   const rowClassName = `model-row${extraClassName ? ` ${extraClassName}` : ""}`;
   return (
     <div className={rowClassName}>

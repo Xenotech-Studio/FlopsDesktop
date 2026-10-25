@@ -5308,7 +5308,9 @@ button.executor-core-id-btn:hover .executor-core-id--full {
   border-radius: 10px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
   padding: 0;
-  z-index: 30;
+  /* 模型 / 助手 / 思考强度共用：高于 composer 控件(210)及提示浮层(220–260)。
+     菜单与控件在同一层叠上下文中比较，不能只提高菜单内部选项的层级。 */
+  z-index: 270;
   overflow-x: auto;
   overflow-y: hidden;
 }

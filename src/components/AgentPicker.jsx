@@ -1,4 +1,5 @@
-import React from "react";
+import React, { useEffect } from "react";
+import { useEscClaim } from "../lib/escClaimRegistry.js";
 
 /**
  * 与 ModelPicker 共用 composer 区样式：选择 agent；已建对话的确认与落库由对话面板处理。
@@ -13,6 +14,16 @@ export default function AgentPicker({
   selectedAgentId,
   onSelect,
 }) {
+  useEscClaim(isOpen && !readOnly);
+  useEffect(() => {
+    if (!isOpen || readOnly) return undefined;
+    const onKeyDown = (event) => {
+      if (event.key === "Escape") onOpenChange(false);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [isOpen, readOnly, onOpenChange]);
+
   if (readOnly) {
     return (
       <div className="agent-picker-row">
