@@ -1,3 +1,4 @@
+import { createRegenerateRequest, regenerateRequestBody } from '../utils/regenerateRequest.mjs';
 import { insertExternalReferenceIntoComposer } from "../utils/insertExternalReference";
 import '../flops-chat-ui/conversationReferences.css';
 import { ConversationReferencesProvider } from "../flops-chat-ui/ConversationReferences.jsx";
@@ -6923,31 +6924,20 @@ function ChatConversationPanel({
     }
   }
 
-  async function handleRegenerate(afterUserIndex, editedPayload, opts) {
+  async function handleRegenerate(request, { confirmNonLatestRegenerate = false } = {}) {
     if (agentSwitchBusyRef.current) {
       setAgentSwitchNotice("正在切换 agent，请稍后再发送。");
       return;
     }
-    // P1d：trigger task_event 的"重新处理"——按 task_event.task_id 锚定，afterUserIndex 可为 null
-    const reprocessTaskId =
-      opts && typeof opts.reprocessTaskId === "string" ? opts.reprocessTaskId.trim() : "";
-    if (!panelId || !coreApi?.runtimeBaseUrl || (afterUserIndex == null && !reprocessTaskId)) return;
-    let editedMessage = undefined;
-    let editedFlopsRefs = undefined;
-    if (editedPayload !== undefined) {
-      if (typeof editedPayload === "string") {
-        editedMessage = editedPayload;
-      } else if (editedPayload && typeof editedPayload === "object") {
-        editedMessage = editedPayload.message;
-        editedFlopsRefs = editedPayload.flops_refs;
-      }
-    }
-    const confirmNonLatestRegenerate = Boolean(opts && opts.confirmNonLatestRegenerate);
+    if (!panelId || request.convId !== panelId || !coreApi?.runtimeBaseUrl) return;
+    const { message: editedMessage, flops_refs: editedFlopsRefs,
+      regenerate_after_task_id: reprocessTaskId = '' } = request.payload;
+    const afterUserIndex = request.payload.after_user_index - (messageWindowMeta?.userCountBefore || 0);
     // 内部 confirm-retry 路径豁免 loading bail：外层 catch 把 loading 清掉了但闭包里
     // loading 还是 true（state 异步未刷新），不豁免就被这行直接 return 掉。
     if (editedMessage === undefined && loading && !confirmNonLatestRegenerate) return;
     const targetUser = messages.filter(m => m.role === 'user' && !m.isMeta)[afterUserIndex];
-    if (!reprocessTaskId && flopsRefsUnavailable(targetUser?.metadata)) {
+    if (!confirmNonLatestRegenerate && !reprocessTaskId && flopsRefsUnavailable(targetUser?.metadata)) {
       onError?.(FLOPS_REFS_UNAVAILABLE_TEXT);
       return;
     }
@@ -6961,7 +6951,7 @@ function ChatConversationPanel({
       await handleStopCurrentRun();
     }
 
-    setMessages((prev) => {
+    if (!confirmNonLatestRegenerate) setMessages((prev) => {
       let keepThroughIdx = -1;
       if (reprocessTaskId) {
         for (let i = 0; i < prev.length; i++) {
@@ -7059,22 +7049,7 @@ function ChatConversationPanel({
           coreApi.runtimeBaseUrl,
           {
             conversation_id: panelId,
-            initialPayload: {
-              regenerate: true,
-              ...(reprocessTaskId
-                ? { regenerate_after_task_id: reprocessTaskId }
-                : // server 的 after_user_index 按 conv 全量数非-meta user；本地 afterUserIndex 是窗口内数的，
-                  // 补回窗口前缀的 user 数还原成绝对序号（取经 FlopsWeb），否则窗口没含开头时会回退过早。
-                  { after_user_index: afterUserIndex + (messageWindowMeta?.userCountBefore || 0) }),
-              ...(editedMessage !== undefined ? { message: editedMessage } : {}),
-              ...(Array.isArray(editedFlopsRefs)
-                ? { flops_refs: editedFlopsRefs }
-                : {}),
-              ...(thinkingStrength ? { thinking_strength: thinkingStrength } : {}),
-              ...(confirmNonLatestRegenerate
-                ? { confirm_non_latest_regenerate: true }
-                : {}),
-            },
+            initialPayload: regenerateRequestBody(request, confirmNonLatestRegenerate),
           },
           session.onEvent,
           abortController.signal,
@@ -7115,12 +7090,12 @@ function ChatConversationPanel({
       ) {
         // server 安全闸：本次 regenerate target 不是最新 user，会丢中间消息。
         // 先把 UI 从乐观截断态拉回真实状态，再开自定义全屏 modal（共享自 flops-chat-ui）。
-        await hydrateFromServerConversation();
-        setRegenConfirmRequest({
-          detail: e.detail,
-          afterUserIndex,
-          editedPayload,
-        });
+        try {
+          await hydrateFromServerConversation();
+        } catch (reloadError) {
+          console.warn('重新回答确认前刷新失败，保留原请求供确认重试', reloadError);
+        }
+        setRegenConfirmRequest({ detail: e.detail, request });
       } else {
         const errMsg = e?.name === "AbortError" ? "已手动停止本轮执行。" : e.message || String(e);
         onError?.("");
@@ -7703,14 +7678,18 @@ function ChatConversationPanel({
   const handleRegenerateRef = useRef(handleRegenerate);
   handleRegenerateRef.current = handleRegenerate;
   const requestRegenerate = useCallback((afterUserIndex, editedMessage) => {
-    void handleRegenerateRef.current?.(afterUserIndex, editedMessage);
-  }, []);
-  /** trigger task_event 卡的"重新处理"：按 task_id 截断其后并让 agent 重新处理该后台事件 */
+    void handleRegenerateRef.current?.(createRegenerateRequest({
+      convId: panelId, afterUserIndex, editedPayload: editedMessage,
+      userCountBefore: messageWindowMeta?.userCountBefore || 0, thinkingStrength,
+    }));
+  }, [panelId, messageWindowMeta?.userCountBefore, thinkingStrength]);
   const requestReprocess = useCallback((taskId) => {
-    const tid = typeof taskId === "string" ? taskId.trim() : "";
+    const tid = typeof taskId === 'string' ? taskId.trim() : '';
     if (!tid) return;
-    void handleRegenerateRef.current?.(null, undefined, { reprocessTaskId: tid });
-  }, []);
+    void handleRegenerateRef.current?.(createRegenerateRequest({
+      convId: panelId, reprocessTaskId: tid, thinkingStrength,
+    }));
+  }, [panelId, thinkingStrength]);
 
   const handleContinueAgentRef = useRef(handleContinueAgent);
   handleContinueAgentRef.current = handleContinueAgent;
@@ -9364,8 +9343,7 @@ function ChatConversationPanel({
         if (payload) {
           markRegenerateConfirm();
           void handleRegenerateRef.current?.(
-            payload.afterUserIndex,
-            payload.editedPayload,
+            payload.request,
             { confirmNonLatestRegenerate: true },
           );
         }
