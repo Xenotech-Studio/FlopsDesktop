@@ -10,7 +10,10 @@ function createFullscreenController({ main, presented, casting, mount, layout, h
     if (!r) return;
     records.delete(win);
     if (local === r) local = null;
-    if (r.shell && r.onShellClosed) r.shell.removeListener('closed', r.onShellClosed);
+    clearTimeout(r.shellVisibilityTimer);
+    if (r.shell && r.onShellClosed) {
+      for (const event of ['closed', 'hide', 'minimize']) r.shell.removeListener(event, r.onShellClosed);
+    }
     if (r.onDisplayChanged) {
       screen.removeListener('display-metrics-changed', r.onDisplayChanged);
       screen.removeListener('display-removed', r.onDisplayChanged);
@@ -55,14 +58,22 @@ function createFullscreenController({ main, presented, casting, mount, layout, h
       backgroundColor: '#000000', webPreferences: { sandbox: true, contextIsolation: true } });
     const r = { win, host, shell, borrowed };
     records.set(win, r); local = r;
-    r.onShellClosed = () => exit(win, { restoreFocus: false });
-    shell.once('closed', r.onShellClosed);
+    r.onShellClosed = () => {
+      if (shell.isDestroyed()) { exit(win, { restoreFocus: false }); return; }
+      clearTimeout(r.shellVisibilityTimer);
+      // macOS can transiently report hide/show while assigning window Spaces.
+      r.shellVisibilityTimer = setTimeout(() => {
+        if (records.get(win) === r && (!shell.isVisible() || shell.isMinimized())) exit(win, { restoreFocus: false });
+      }, 100);
+    };
+    for (const event of ['closed', 'hide', 'minimize']) shell.on(event, r.onShellClosed);
     r.onDisplayChanged = () => layout();
     screen.on('display-metrics-changed', r.onDisplayChanged);
     screen.on('display-removed', r.onDisplayChanged);
     if (!borrowed) {
       host.setAlwaysOnTop(true, 'screen-saver');
-      if (process.platform === 'darwin') host.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+      // Stay in this Space. Native-fullscreen shells use the in-place branch;
+      // setVisibleOnAllWorkspaces would unnecessarily hide/show the whole app.
       host.on('close', event => { event.preventDefault(); exit(win); });
       host.on('closed', () => { if (records.get(win) === r) exit(win); });
       // Cmd+Tab must not leave a topmost cover over another app. Do not exit HTML

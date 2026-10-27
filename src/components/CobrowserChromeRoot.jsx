@@ -63,18 +63,19 @@ const CSS = `
 .cbchrome-pad { position: fixed; inset: 0; }
 .cbchrome-menu {
   position: fixed; top: var(--cbchrome-pad, 28px); right: var(--cbchrome-pad, 28px); padding: 6px;
+  max-width: calc(100vw - 2 * var(--cbchrome-pad, 28px)); box-sizing: border-box;
   border-radius: 12px; background: var(--cbchrome-bg); color: var(--cbchrome-text);
   border: 1px solid var(--cbchrome-border); box-shadow: 0 8px 28px rgba(0,0,0,.18);
   font: 13px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   -webkit-user-select: none; user-select: none;
 }
-.cbchrome-row { display: flex; align-items: center; gap: 8px; padding: 2px 4px; }
-.cbchrome-lbl { color: var(--cbchrome-muted); font-size: 12px; margin-right: 2px; }
-.cbchrome-ctrl { display: flex; align-items: center; gap: 2px; background: var(--cbchrome-bg-muted); border-radius: 999px; padding: 2px; }
-.cbchrome-btn { width: 28px; height: 28px; border: 0; border-radius: 999px; background: transparent; color: var(--cbchrome-text); font-size: 15px; line-height: 0; cursor: pointer; }
+.cbchrome-row { min-width: 0; display: flex; align-items: center; gap: 8px; padding: 2px 4px; }
+.cbchrome-lbl { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--cbchrome-muted); font-size: 12px; margin-right: 2px; }
+.cbchrome-ctrl { min-width: 0; display: flex; align-items: center; gap: 2px; background: var(--cbchrome-bg-muted); border-radius: 999px; padding: 2px; }
+.cbchrome-btn { min-width: 0; padding: 0; width: 28px; height: 28px; border: 0; border-radius: 999px; background: transparent; color: var(--cbchrome-text); font-size: 15px; line-height: 0; cursor: pointer; }
 .cbchrome-btn:hover:not(:disabled) { background: var(--cbchrome-hover-strong); }
 .cbchrome-btn:disabled { opacity: .4; cursor: default; }
-.cbchrome-val { min-width: 52px; height: 28px; border: 0; border-radius: 999px; background: transparent; color: var(--cbchrome-text); font-size: 12px; cursor: pointer; }
+.cbchrome-val { width: 52px; flex: 0 1 52px; min-width: 0; padding: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; height: 28px; border: 0; border-radius: 999px; background: transparent; color: var(--cbchrome-text); font-size: 12px; cursor: pointer; }
 .cbchrome-val:hover { background: var(--cbchrome-hover-strong); }
 .cbchrome-sep { height: 1px; margin: 4px 6px; background: var(--cbchrome-border); }
 .cbchrome-item { display: block; width: 100%; height: 28px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; color: var(--cbchrome-text); font-size: 12px; text-align: left; cursor: pointer; }
@@ -138,9 +139,9 @@ const CSS = `
 .cbchrome-proxy.is-on .dot { background: #1a73e8; }
 .cbchrome-proxy .grow { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cbchrome-proxy .kind { color: var(--cbchrome-muted); font-size: 11px; }
-.cbchrome-domain-choice { display: flex; align-items: center; gap: 8px; padding: 6px 12px; }
+.cbchrome-domain-choice { min-width: 0; display: flex; align-items: center; gap: 8px; padding: 6px 12px; }
 .cbchrome-domain-choice span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cbchrome-domain-choice select { max-width: 98px; border: 0; border-radius: 6px; padding: 5px; color: inherit; background: var(--cbchrome-bg-muted); }
+.cbchrome-domain-choice select { flex: 0 1 auto; min-width: 0; max-width: 98px; border: 0; border-radius: 6px; padding: 5px; color: inherit; background: var(--cbchrome-bg-muted); }
 .cbchrome-proxy-failures { width: calc(100% - 56px); padding: 16px; display: flex; flex-direction: column; gap: 12px; max-height: calc(100vh - 56px); box-sizing: border-box; overflow: auto; }
 .cbchrome-proxy-failures h3 { margin: 0; font-size: 15px; }
 .cbchrome-proxy-failures p { margin: 0; font-size: 12px; line-height: 1.5; color: var(--cbchrome-muted); }

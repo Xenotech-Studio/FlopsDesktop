@@ -40,6 +40,7 @@ app.whenReady().then(async()=>{
   shell=new BrowserWindow({width:900,height:650,show:true});
   await shell.loadURL('data:text/html,<body style="background:magenta">Flops shell</body>');
   browser.configure({getMainWindow:()=>shell,appRoot:path.resolve(__dirname,'..')});
+  browser.registerIpcHandlers(ipcMain);
   await cmd('view.setBounds',{...original,radius:14});await cmd('view.setVisible',{visible:true,owner:'pane'});
   const a=await cmd('tab.new',{url:'about:blank'}),w=p.windows.get(a.id);await w._bootstrap;await wait(100);
   await w.view.webContents.loadURL('data:text/html,<body>Fullscreen fixture</body>');
@@ -63,6 +64,8 @@ app.whenReady().then(async()=>{
   w.view.webContents.sendInputEvent({type:'keyDown',keyCode:'Escape'});w.view.webContents.sendInputEvent({type:'keyUp',keyCode:'Escape'});
   await until(()=>!p.htmlFullscreen.hostFor(w));await wait(150);restored(w);assert.deepEqual(shell.getBounds(),initialShell);assert.ok(host.isDestroyed());results.push({case:'Escape restores layout and shell',pass:true});
   await cmd('chrome.toggle',{mode:'proxy'});assert.equal(p.chromeView.visible,true);await cmd('chrome.toggle',{mode:'proxy'});
+  host=await enter(w);shell.hide();await until(()=>!p.htmlFullscreen.hostFor(w));assert.ok(host.isDestroyed());
+  shell.show();await wait(150);restored(w);results.push({case:'hiding shell removes fullscreen cover',pass:true});
   host=await enter(w);await w.view.webContents.executeJavaScript('document.exitFullscreen()');await until(()=>!p.htmlFullscreen.hostFor(w));restored(w);results.push({case:'page exits',pass:true});
   host=await enter(w);
   const b=await cmd('tab.new',{url:'about:blank'}),other=p.windows.get(b.id);await other._bootstrap;await wait(150);
