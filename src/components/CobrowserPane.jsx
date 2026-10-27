@@ -1,5 +1,6 @@
 import ExternalReferenceCard from "./ExternalReferenceCard";
 import CobrowserTabIcon from "./CobrowserTabIcon";
+import { projectInsertions } from "../../main/cobrowserTabOrder.js";
 import { webApiGranted, webApiGrantSelection } from "../../main/cobrowserWebApiGrants.js";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -1154,7 +1155,7 @@ export default function CobrowserPane({
     for (const w of recs) {
       const gid = String(w?.window_id || "");
       if (!gid) continue;
-      if (isDefaultPageTab(w) && consumedNewtabIds.has(gid)) continue;
+      // Retain consumed meta as a position anchor until replacements are placed.
       seen.add(gid);
       // 服务端记录里又有它了 → 关闭墓碑作废（被恢复 / 重新共享进本对话，是个真实存在的标签）。
       // 第一趟是唯一看得到"meta 全集"的地方，作废点必须在这里。
@@ -1274,11 +1275,19 @@ export default function CobrowserPane({
     });
     // justClosed 是乐观隐藏，但正在播动画的那几格要**继续渲染**（动画结束后从 closingTabs
     // 移除，那一刻才真正从列表消失，与乐观隐藏无缝交接）。
-    return out.filter((t) => closingTabs.has(t.globalId) || !justClosed.has(t.globalId));
+    return projectInsertions(out, tabs, known, pendingOrder).filter((t) =>
+      !consumedNewtabIds.has(t.globalId) && (closingTabs.has(t.globalId) || !justClosed.has(t.globalId)));
   }, [serverWindows, tabs, targetDeviceId, localDeviceId, conversationId, justClosed, serverFetchedAt, pendingOrder, pendingOpen, closingTabs, localNewtabsReady, consumedNewtabIds]);
 
   // 镜像同步：拖拽回调经 allTabsRef 读当前列表（见上面的声明注释）。
   allTabsRef.current = allTabs;
+  const presentedTabOrder = JSON.stringify(allTabs.map(t => t.globalId));
+  useEffect(() => {
+    if (!browser || !localCanHostBrowser || targetDeviceId !== localDeviceId) return;
+    // Mirror drag/meta order into the local registry without selecting a tab or
+    // touching its view. Older snapshots cannot drop newly-created local IDs.
+    void browser.command('tab.reorder', { order: JSON.parse(presentedTabOrder) }, conversationId).catch(() => {});
+  }, [presentedTabOrder, browser, conversationId, localCanHostBrowser, targetDeviceId, localDeviceId]);
 
   /** 右键命中的标签在**当前显示顺序**里的位置。「关闭左侧/右侧」只有相对这个顺序才有意义，
    *  所以必须现算，不能记在菜单 state 里 —— 菜单开着的时候顺序仍可能被轮询刷新改变。 */
@@ -1690,6 +1699,7 @@ export default function CobrowserPane({
   /** 默认页只创建对话 meta，不绑定设备、也不由服务端推向某台执行端。
    * 当前查看端按需在本机恢复；无本机能力仍可保留标签，不能借用远端来冒充本机默认页。 */
   const openNewTab = useCallback(async () => {
+    const anchor = allTabsRef.current.find(t => t.isCurrentDevice && t.localId === activeId)?.globalId || '';
     // Native default pages are local presentation, not a remote browser action.
     // Allocate/attach over IPC immediately; the same metaSyncedAt ACK used by
     // bookmark replacements protects them while publication proceeds asynchronously.
@@ -1698,7 +1708,12 @@ export default function CobrowserPane({
       setViewTargetOverride(localDeviceId);
       void restorePresentationRef.current?.('newtab-local');
       try {
-        const raw = await browser.command('tab.new', { url: HOME_URL, localFirst: true }, conversationId);
+        const raw = await browser.command('tab.new', { url: HOME_URL, localFirst: true,
+          // On the local executor use its current pointer (also correct for rapid
+          // consecutive clicks before React commits). Remote presentation needs
+          // the global anchor: the local executor cannot infer that selection.
+          insertAfter: targetDeviceId !== localDeviceId ? anchor : undefined,
+        }, conversationId);
         const result = cmdPayload(raw);
         if (!result || result.ok === false) setCmdError('新建标签页失败。');
         else {
@@ -1721,7 +1736,7 @@ export default function CobrowserPane({
         const res = await fetch(`${base}/api/cobrowser/windows/open`, {
           method: "POST",
           headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
-          body: JSON.stringify({ conversation_id: cid, url: HOME_URL }),
+          body: JSON.stringify({ conversation_id: cid, url: HOME_URL, insert_after: anchor }),
         });
         if (!res.ok) {
           setCmdError("新建标签页失败（服务器未接受）。");
@@ -1790,6 +1805,7 @@ export default function CobrowserPane({
     deviceNameOf,
     fetchServerWindows,
     browser,
+    activeId,
   ]);
 
   // 切设备落地：targetDeviceId 已经是目标机器了，这时才发激活命令（sendCmd 此刻按新 isCross 分流）。

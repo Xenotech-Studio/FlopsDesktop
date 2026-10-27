@@ -1,0 +1,99 @@
+// No Electron process, network, profile or user data: execute real attachment /
+// creation handlers with a fake view registry and test the renderer projection.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const { performance } = require('node:perf_hooks');
+const { parse } = require('@babel/parser');
+const { insertRelative, projectInsertions, alignLocalOrder } = require('../main/cobrowserTabOrder');
+const source = fs.readFileSync(require.resolve('../main/browserView'), 'utf8');
+const ast = parse(source, { sourceType: 'script' });
+function functionSource(name) {
+  const node = ast.program.body.find(n => n.type === 'FunctionDeclaration' && n.id.name === name);
+  assert(node, name);
+  return source.slice(node.start, node.end);
+}
+const conv = { windowIds: ['a', 'b', 'c', 'd', 'e'], activeWindowId: 'c' };
+const windows = new Map();
+const add = id => windows.set(id, { id, ownerConversationId: 'probe', sharedWith: new Set() });
+['a', 'b', 'c', 'd', 'e', 'new', 'child1', 'child2', 'replacement'].forEach(add);
+const sandbox = {
+  conv, windows, insertRelative, tabInsertionSequence: 0,
+  groupKeyOf: x => x, getConv: () => conv, getWindow: id => windows.get(id),
+  normalizeObjectId: id => id.replace(/^device:/, ''), globalWindowId: id => `device:${id}`,
+  agentJustActed: () => false, touchConv() {}, applyBounds() {},
+  proxyRefresh: { activate() {} }, markWindowDirty() {}, invalidateConvRecordsMiss() {},
+};
+vm.createContext(sandbox);
+vm.runInContext(functionSource('attachWindowToConv') + '\n' + functionSource('fallbackActiveWindowId'), sandbox);
+const attach = sandbox.attachWindowToConv;
+const start = performance.now();
+attach('probe', 'new', { active: true, insertAfter: 'device:c' });
+assert.deepEqual([...conv.windowIds], ['a', 'b', 'c', 'new', 'd', 'e']);
+assert.equal(conv.activeWindowId, 'new');
+const localMs = performance.now() - start;
+assert.equal(sandbox.fallbackActiveWindowId(conv, 'new'), 'c');
+attach('probe', 'child1', { active: false, insertAfter: 'device:c' });
+attach('probe', 'child2', { active: false, insertAfter: 'device:c' });
+assert.deepEqual([...conv.windowIds], ['a', 'b', 'c', 'child2', 'child1', 'new', 'd', 'e']);
+assert.equal(conv.activeWindowId, 'new', 'background popup must not steal focus');
+attach('probe', 'replacement', { active: true, insertBefore: 'device:new' });
+assert.equal(conv.windowIds.indexOf('replacement'), 5);
+const rows = ids => ids.map(id => ({ globalId: `device:${id}` }));
+const live = [...windows.values()].filter(w => w._insertion).map(w => ({
+  globalId: `device:${w.id}`, insertion: w._insertion,
+}));
+const known = new Set(rows(['a', 'b', 'c', 'd', 'e']).map(x => x.globalId));
+const projected = projectInsertions(rows(['a', 'b', 'c', 'd', 'e', 'new', 'child1', 'child2', 'replacement']), live, known);
+assert.deepEqual(projected.map(x => x.globalId), rows(conv.windowIds).map(x => x.globalId));
+const authoritative = rows(['e', 'replacement', 'b', 'a', 'new', 'c', 'd', 'child1', 'child2']);
+assert.deepEqual(projectInsertions(authoritative, live, new Set(authoritative.map(x => x.globalId))), authoritative,
+  'metadata/drag order wins permanently after publication');
+assert.deepEqual(projectInsertions(authoritative, live, new Set(), authoritative.map(x => x.globalId)), authoritative,
+  'pending manual drag wins over original creation intent');
+assert.deepEqual(insertRelative(['a', 'b'], 'n', 'b'), ['a', 'b', 'n']);
+assert.deepEqual(insertRelative(['a', 'b'], 'n', 'closed'), ['a', 'b', 'n']);
+assert.deepEqual(alignLocalOrder(['a', 'b', 'new'], ['b', 'remote', 'a']), ['b', 'a', 'new']);
+// Integration guards: both native popup branches share one attachment point;
+// '+' / Cmd+T go through the same tab.new handler; replacement uses before.
+assert.match(source, /attachWindowToConv\(win.ownerConversationId, child.id, \{ active, origin, insertAfter: globalWindowId\(win.id\) \}\)/);
+assert.match(functionSource('openFromNewtab'), /insertBefore: globalWindowId\(win.id\)/);
+assert.match(functionSource('createDefaultSession'), /win\._insertion[\s\S]*publishLocalNewtab\(win\)/);
+assert.match(source, /createDefaultSession\(ownerConvId, a.localFirst === true && ctx.origin === 'user', insertAfter\)/);
+async function commandChecks() {
+  conv.windowIds = ['a', 'b', 'c', 'd', 'e']; conv.activeWindowId = 'c';
+  let serial = 0;
+  const publications = [];
+  Object.assign(sandbox, { alignLocalOrder, selfExecutorId: 'device',
+    GLOBAL_GROUP: '__global__', HOME_URL: 'flops://newtab',
+    normalizeUrl: x => x, homePageUrl: () => 'flops://newtab',
+    crypto: { randomBytes: () => ({ toString: () => (++serial).toString(16).padStart(16, '0') }) },
+    createWindow: ({ id }) => { add(id); return windows.get(id); },
+    publishLocalNewtab: win => publications.push({ id: win.id, anchor: win._insertion?.anchor }),
+    broadcastConvState() {}, convWindowsPayload: c => ({ ids: [...c.windowIds], activeId: c.activeWindowId }),
+    isNewtabId: id => String(id).startsWith('newtab-'),
+  });
+  vm.runInContext(functionSource('isNewtabId') + '\n' + functionSource('globalWindowId') + '\n' + functionSource('normalizeObjectId'), sandbox);
+  vm.runInContext(functionSource('createDefaultSession') + '\n' + functionSource('runCommand'), sandbox);
+  const times = [];
+  let previous = 'c';
+  for (let i = 0; i < 5; i++) {
+    const begin = performance.now();
+    const result = await sandbox.runCommand('tab.new', { url: 'flops://newtab', localFirst: true }, 'probe', { origin: 'user' });
+    times.push(performance.now() - begin);
+    assert.equal(result.ids.indexOf(result.id), 3 + i);
+    assert.equal(result.activeId, result.id);
+    assert.equal(publications[i].anchor, sandbox.globalWindowId(previous));
+    previous = result.id;
+  }
+  const activeBefore = conv.activeWindowId;
+  await sandbox.runCommand('tab.reorder', { order: ['device:e', 'device:d', 'device:c', 'device:b', 'device:a'] }, 'probe', { origin: 'user' });
+  assert.deepEqual([...conv.windowIds].slice(0, 5), ['e', 'd', 'c', 'b', 'a']);
+  assert.equal(conv.activeWindowId, activeBefore);
+  console.log(JSON.stringify({ ok: true, localAttachmentMs: localMs, mockedCommandMs: times,
+  cases: ['middle + selection', 'last', 'background popup siblings', 'replacement position',
+    'left fallback', 'optimistic renderer matches registry', 'authoritative ACK wins', 'manual drag wins', 'missing anchor',
+    'five rapid tab.new commands', 'publication anchors captured before ACK', 'local order mirror preserves selection'],
+  scope: 'Node isolated registry; no Electron instance or real rendering started' }, null, 2));
+}
+commandChecks().catch(error => { console.error(error); process.exitCode = 1; });

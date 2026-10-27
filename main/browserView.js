@@ -37,6 +37,8 @@ const {
   nativeTheme,
 } = require("electron");
 const settings = require("./settings");
+const { insertRelative, alignLocalOrder } = require('./cobrowserTabOrder');
+let tabInsertionSequence = 0;
 const htmlFullscreen = require('./cobrowserFullscreen').createFullscreenController({
   main: () => getMainWindow(),
   presented: win => !!presentingConvForWindow(win.id),
@@ -3487,6 +3489,7 @@ function windowSummary(win, conv) {
     id: win.id,
     globalId: globalWindowId(win.id),
     metaSyncedAt: win._syncedAt || 0,
+    insertion: win._insertion || null,
     metaSyncError: win._metaSyncError || "",
     iconCandidates: win.iconCandidates || [],
     faviconUrls: win.faviconUrls || [],
@@ -3617,6 +3620,8 @@ function windowRecord(win) {
     passive: !!win.passive,
     created_at: win.createdAt || 0,
     updated_at: nowMs(),
+    insert_after: win._insertion && !win._insertion.before ? win._insertion.anchor : undefined,
+    insert_before: win._insertion?.before ? win._insertion.anchor : undefined,
   };
 }
 
@@ -3804,12 +3809,14 @@ async function flushSync() {
   for (const wid of syncDirty) {
     const win = getWindow(wid);
     if (syncableWindow(win)) {
+      const anchor = normalizeObjectId(win._insertion?.anchor || '');
+      if (pendingNewtabPublications.has(anchor)) { scheduleSync(); continue; }
       upsert.push(windowRecord(win));
       upsertIds.push(wid);
     }
   }
   const removed = Array.from(syncRemoved).map((wid) => `${selfExecutorId}:${wid}`);
-  syncDirty.clear();
+  for (const wid of upsertIds) syncDirty.delete(wid);
   syncRemoved.clear();
   if (!upsert.length && !removed.length) return;
   const res = await postSync({ upsert, removed });
@@ -3876,7 +3883,7 @@ function buildPageContextMenu(win, params) {
       click: () => {
         try {
           const child = createWindow({ ownerConvId: win.ownerConversationId, url: linkURL, passive: true });
-          attachWindowToConv(win.ownerConversationId, child.id, { active: true });
+          attachWindowToConv(win.ownerConversationId, child.id, { active: true, insertAfter: globalWindowId(win.id) });
           broadcastConvState(groupKeyOf(win.ownerConversationId));
         } catch (_e) {}
       },
@@ -4167,7 +4174,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
               // current view selected. Agent popups still advance its own pointer;
               // follow mode independently decides whether the user sees that tab.
               const active = origin === "agent" || details.disposition !== "background-tab";
-              attachWindowToConv(win.ownerConversationId, child.id, { active, origin });
+              attachWindowToConv(win.ownerConversationId, child.id, { active, origin, insertAfter: globalWindowId(win.id) });
               broadcastConvState(ownerKey);
               return child.view.webContents;
             } catch (error) {
@@ -4498,7 +4505,7 @@ function openFromNewtab(win, url, origin = "user", conversationId = win.ownerCon
   win._newtabReplacementId = child.id;
   // Create first so a creation failure leaves the home page usable. Retire only this replica.
   consumeNewtab(selfExecutorId, globalWindowId(win.id));
-  attachWindowToConv(conversationId, child.id, { active: true, origin });
+  attachWindowToConv(conversationId, child.id, { active: true, origin, insertBefore: globalWindowId(win.id) });
   // Defer destruction until Electron has returned from will-navigate/window-open callbacks.
   // The ledger already prevents stale polling/restoration from reviving it.
   setImmediate(() => destroyWindow(win.id, { forget: false }));
@@ -4559,9 +4566,17 @@ function publishLocalNewtab(win) {
       const base = serverSync.baseUrl.replace(/\/+$/, '');
       const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${serverSync.token}` };
       if (!job.record) {
+        // A rapid '+' can anchor on another unpublished default page. Preserve
+        // causal publication order without blocking local creation/attachment.
+        const parent = pendingNewtabPublications.get(normalizeObjectId(win._insertion?.anchor || ''));
+        if (parent && !parent.record && !parent.cancelled) {
+          setTimeout(run, 50).unref();
+          return;
+        }
         const res = await fetch(`${base}/api/cobrowser/windows/open`, {
           method: 'POST', headers, signal: AbortSignal.timeout(5000),
-          body: JSON.stringify({ conversation_id: win.ownerConversationId, url: HOME_URL, window_id: win.id }),
+          body: JSON.stringify({ conversation_id: win.ownerConversationId, url: HOME_URL, window_id: win.id,
+            insert_after: win._insertion?.anchor }),
         });
         if (!res.ok) throw Error('publish rejected');
         job.record = (await res.json())?.window;
@@ -4603,13 +4618,14 @@ function publishLocalNewtab(win) {
   void run();
 }
 
-async function createDefaultSession(ownerConvId, localFirst = false) {
+async function createDefaultSession(ownerConvId, localFirst = false, insertAfter = '') {
   // No conversation means no shared tab-object (e.g. standalone bridge probes).
   if (ownerConvId === GLOBAL_GROUP) return createWindow({ ownerConvId, url: "about:blank", passive: false });
   if (localFirst) {
     const win = createWindow({ ownerConvId, url: HOME_URL, passive: false,
       id: `newtab-${crypto.randomBytes(8).toString('hex')}` });
     win._syncedAt = 0;
+    if (insertAfter) win._insertion = { anchor: insertAfter, before: false, sequence: ++tabInsertionSequence };
     publishLocalNewtab(win);
     return win;
   }
@@ -4617,7 +4633,7 @@ async function createDefaultSession(ownerConvId, localFirst = false) {
   const res = await fetch(`${serverSync.baseUrl.replace(/\/+$/, "")}/api/cobrowser/windows/open`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${serverSync.token}` },
-    body: JSON.stringify({ conversation_id: ownerConvId, url: HOME_URL }),
+    body: JSON.stringify({ conversation_id: ownerConvId, url: HOME_URL, insert_after: insertAfter }),
     signal: AbortSignal.timeout(5000),
   });
   if (!res.ok) throw new Error("创建默认页失败");
@@ -4730,12 +4746,19 @@ function ensureSession(rawObjectId, { ownerConvId, url, passive = false, title =
  *
  *  `|| !conv.activeWindowId` 兜底对两种 origin 都保留：视图一个窗口都没有（空态）时，
  *  显示 agent 刚开的那个是净收益 —— 没有任何"正在看的页面"会被跳走。 */
-function attachWindowToConv(cid, wid, { active = false, origin = "user" } = {}) {
+function attachWindowToConv(cid, wid, { active = false, origin = "user", insertAfter = '', insertBefore = '' } = {}) {
   const gkey = groupKeyOf(cid);
   const conv = getConv(gkey);
   const win = getWindow(wid);
   if (!win) return false;
-  if (!conv.windowIds.includes(wid)) conv.windowIds.push(wid);
+  if (!conv.windowIds.includes(wid)) {
+    const anchor = insertBefore || insertAfter;
+    const at = conv.windowIds.indexOf(normalizeObjectId(anchor));
+    const previous = at > 0 ? globalWindowId(conv.windowIds[at - 1]) : '';
+    const next = at >= 0 && at + 1 < conv.windowIds.length ? globalWindowId(conv.windowIds[at + 1]) : '';
+    conv.windowIds = insertRelative(conv.windowIds, wid, normalizeObjectId(anchor), !!insertBefore);
+    if (anchor && !win._insertion) win._insertion = { anchor, before: !!insertBefore, previous, next, sequence: ++tabInsertionSequence };
+  }
   if (win.ownerConversationId !== gkey) win.sharedWith.add(gkey);
   if (!conv._closingIds?.has(wid) && (active || !conv.activeWindowId)) {
     if (origin === "agent") {
@@ -7597,6 +7620,14 @@ async function runCommand(command, a, gkey, ctx) {
     // 窗口（= 标签）
     case "tab.list":
       return { ok: true, ...convWindowsPayload(conv) };
+    case "tab.reorder": {
+      // Presentation-only mirror of the renderer's authoritative/optimistic order.
+      // Never create, select, navigate or persist entities through this command.
+      const ids = Array.isArray(a.order) ? a.order.filter(id => isNewtabId(id) ||
+        String(id).startsWith(`${selfExecutorId}:`)).map(normalizeObjectId) : [];
+      conv.windowIds = alignLocalOrder(conv.windowIds, ids);
+      return { ok: true };
+    }
     case "tab.new": {
       // windowId：恢复一个已存在的 tab-object（影子标签）。经 ensureSession 保证 1:1——
       // 该 object 若已有活 session（例如另一个对话刚恢复过它）就直接复用，不会重复开。
@@ -7604,14 +7635,15 @@ async function runCommand(command, a, gkey, ctx) {
       // 不能被「这次恰好是谁恢复了它」改写，否则服务端记录里的 owner 会随手漂移。
       const restoreOwner = String(a.ownerConversationId || "").trim();
       const ownerConvId = restoreOwner ? groupKeyOf(restoreOwner) : gkey;
+      const insertAfter = !a.windowId ? (a.insertAfter || (conv.activeWindowId ? globalWindowId(conv.activeWindowId) : '')) : '';
       const win = !a.windowId && normalizeUrl(a.url) === homePageUrl()
-        ? await createDefaultSession(ownerConvId, a.localFirst === true && ctx.origin === 'user')
+        ? await createDefaultSession(ownerConvId, a.localFirst === true && ctx.origin === 'user', insertAfter)
         : a.windowId ? await restoreSession(a.windowId, { ownerConvId, url: a.url, title: a.title, faviconUrls: a.faviconUrls }, gkey)
         : ensureSession(a.windowId, { ownerConvId, url: a.url });
       if (!win) return { ok: false, error: 'Window closed during restoration' };
       // origin 决定新标签抢不抢用户前台：人点「＋」/点影子标签/切设备 → 抢（不受跟随开关影响）；
       // agent 的 local_browser_tabs(op=new) → 只动 agent 指针，视图由 execCommand 末尾按跟随决定。
-      attachWindowToConv(gkey, win.id, { active: true, origin: ctx.origin });
+      attachWindowToConv(gkey, win.id, { active: true, origin: ctx.origin, insertAfter });
       broadcastConvState(gkey);
       return { ok: true, id: win.id, ...convWindowsPayload(conv) };
     }
@@ -8477,6 +8509,7 @@ async function execCommand(command, args, ctx) {
   const cx = { origin, conversationId: gkey };
 
   const isControlOrMeta =
+    command === "tab.reorder" ||
     command === "view.closeTransition" ||
     command === "view.setBounds" ||
     command === "view.setVisible" ||

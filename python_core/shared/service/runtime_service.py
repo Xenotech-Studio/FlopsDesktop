@@ -7278,6 +7278,7 @@ class RuntimeService:
             "input.type",
             "get_state",
             "tab.list",
+            "tab.reorder",
             "tab.activate",
             "tab.new",
             "tab.close",
