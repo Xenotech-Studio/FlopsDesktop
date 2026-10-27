@@ -37,6 +37,14 @@ const {
   nativeTheme,
 } = require("electron");
 const settings = require("./settings");
+const htmlFullscreen = require('./cobrowserFullscreen').createFullscreenController({
+  main: () => getMainWindow(),
+  presented: win => !!presentingConvForWindow(win.id),
+  casting: win => !!win._castHosted && !!win._frameStream,
+  mount: (...args) => mountPage(...args),
+  layout: () => applyBounds(),
+  hideChrome: () => hideChromeView('html-fullscreen'),
+});
 const { createPasswordManager } = require("./passwords/passwordManager");
 const proxyRefresh = require('./cobrowserProxyRefresh').createProxyRefresh({
   current: () => [...windows.values()].find(w => presentingConvForWindow(w.id)) || null,
@@ -285,7 +293,7 @@ function ensureCastHostWindow() {
 
 /** 这个 BrowserWindow 是不是投屏宿主？——main.js 的"隐藏所有窗口""有没有可见窗口"要排除它。 */
 function isCastHostWindow(w) {
-  return videoCodec.isCodecWindow(w) || !!(w && castHostWin && !castHostWin.isDestroyed() && w === castHostWin);
+  return htmlFullscreen.isHost(w) || videoCodec.isCodecWindow(w) || !!(w && castHostWin && !castHostWin.isDestroyed() && w === castHostWin);
 }
 
 function destroyCastHostIfIdle() {
@@ -3323,6 +3331,7 @@ function applyBounds() {
   /** 屏幕圆角/灵动岛那几块贴片。 */
   let overlayPlan = null;
   for (const [wid, win] of windows) {
+    if (htmlFullscreen.present(win)) { applyDevToolsBounds(win, null); continue; }
     const conv = presentingConvForWindow(wid);
     const onscreen = !!conv && hasArea(conv.bounds);
     // A rendering lease is not a tab selection: agent reads must not start media.
@@ -3443,6 +3452,7 @@ function applyBounds() {
   applySplitterBounds(seamRect, seamAxis, seamFull, seamSide);
   applyDeviceBarBounds(deviceBarRect);
   applyChromeBounds(chromeRect);
+  htmlFullscreen.raise(); // Native-fullscreen shell: page covers every auxiliary view.
 }
 
 // ── 广播 ─────────────────────────────────────────────────────────────────────
@@ -3909,6 +3919,7 @@ function browserPagePreferences() {
     contextIsolation: true,
     nodeIntegration: false,
     sandbox: true,
+    disableHtmlFullscreenWindowResize: true,
     backgroundThrottling: true,
     additionalArguments: ["--flops-cobrowser"],
     // 全机共用一个持久化分区：登录一次，这台机器上所有对话的窗口都认。
@@ -4021,6 +4032,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     _devtoolsDetached: false,
   };
   windows.set(id, win);
+  htmlFullscreen.track(win);
   proxyRefresh.track(win, { url: String(url || ''), post: !!navigationOptions?.postData });
 
   const wc = view.webContents;
@@ -4808,6 +4820,7 @@ function detachWindowFromConv(cid, wid) {
 function destroyWindow(wid, { forget = false } = {}) {
   const win = getWindow(wid);
   if (!win) return false;
+  htmlFullscreen.exit(win, { request: false, relayout: false });
   // 先取 owner——下面 windows.delete 之后就查不到了。
   if (forget && win.special !== "newtab") markWindowRemoved(wid, win.ownerConversationId);
   // 挂起的对话框请求先放行：windows.delete 之后 nonce 查不到该窗口，那些同步 XHR 就再也
