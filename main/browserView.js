@@ -4573,6 +4573,14 @@ function publishLocalNewtab(win) {
           setTimeout(run, 50).unref();
           return;
         }
+        const anchor = getWindow(normalizeObjectId(win._insertion?.anchor || ''));
+        if (syncableWindow(anchor) && globalWindowId(anchor.id) === win._insertion?.anchor && !anchor._syncedAt) {
+          // The current tab may itself be an unpublished popup/replacement.
+          // Its normal sync must ACK before a newtab can reference its position.
+          markWindowDirty(anchor.id);
+          setTimeout(run, 50).unref();
+          return;
+        }
         const res = await fetch(`${base}/api/cobrowser/windows/open`, {
           method: 'POST', headers, signal: AbortSignal.timeout(5000),
           body: JSON.stringify({ conversation_id: win.ownerConversationId, url: HOME_URL, window_id: win.id,

@@ -90,10 +90,36 @@ async function commandChecks() {
   await sandbox.runCommand('tab.reorder', { order: ['device:e', 'device:d', 'device:c', 'device:b', 'device:a'] }, 'probe', { origin: 'user' });
   assert.deepEqual([...conv.windowIds].slice(0, 5), ['e', 'd', 'c', 'b', 'a']);
   assert.equal(conv.activeWindowId, activeBefore);
+  // A '+' clicked immediately after opening a popup must not publish before
+  // that popup exists in metadata. Check the real async publication function.
+  const timers = [], requests = [], dirty = [];
+  Object.assign(sandbox, { pendingNewtabPublications: new Map(),
+    syncEnabled: () => true, serverSync: { baseUrl: 'http://isolated.invalid', token: 'probe' },
+    syncableWindow: w => !!w && !sandbox.isNewtabId(w.id),
+    markWindowDirty: id => dirty.push(id),
+    setTimeout: cb => { timers.push(cb); return { unref() {} }; },
+    AbortSignal, nowMs: () => 100, broadcastWindowConvs() {},
+    fetch: async (_url, options) => {
+      const body = JSON.parse(options.body); requests.push(body);
+      return { ok: true, json: async () => ({ window: { window_id: body.window_id, special: 'newtab' } }) };
+    },
+  });
+  vm.runInContext(functionSource('publishLocalNewtab'), sandbox);
+  const pending = { id: 'newtab-abcdef0123456789', ownerConversationId: 'probe',
+    _insertion: { anchor: 'device:c' } };
+  sandbox.publishLocalNewtab(pending);
+  assert.equal(requests.length, 0);
+  assert.deepEqual(dirty, ['c']);
+  windows.get('c')._syncedAt = 1;
+  await timers.shift()();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].insert_after, 'device:c');
+  assert.equal(pending._syncedAt, 100);
   console.log(JSON.stringify({ ok: true, localAttachmentMs: localMs, mockedCommandMs: times,
   cases: ['middle + selection', 'last', 'background popup siblings', 'replacement position',
     'left fallback', 'optimistic renderer matches registry', 'authoritative ACK wins', 'manual drag wins', 'missing anchor',
-    'five rapid tab.new commands', 'publication anchors captured before ACK', 'local order mirror preserves selection'],
+    'five rapid tab.new commands', 'publication anchors captured before ACK', 'local order mirror preserves selection',
+    'newtab waits for unpublished ordinary anchor ACK'],
   scope: 'Node isolated registry; no Electron instance or real rendering started' }, null, 2));
 }
 commandChecks().catch(error => { console.error(error); process.exitCode = 1; });
