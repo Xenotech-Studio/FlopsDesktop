@@ -1,3 +1,4 @@
+import { cancelAndRefreshInput, isPendingInput } from '../utils/queueCancellation.mjs';
 import { mergeDeliveredInput } from '../utils/inputOutbox.mjs';
 import { createRegenerateRequest, regenerateRequestBody, findRegenerateTarget } from '../utils/regenerateRequest.mjs';
 import { insertExternalReferenceIntoComposer } from "../utils/insertExternalReference";
@@ -7302,9 +7303,10 @@ function ChatConversationPanel({
         if (String(panelId || "").trim() !== id) return;
         const items = Array.isArray(data?.items) ? data.items : [];
         setSendQueue(
-          items.map((m) => ({
+          items.filter(isPendingInput).map((m) => ({
             id: m?.id,
             local_pending: Boolean(m?.local_pending),
+            state: m?.state,
             // content 原样留着：穿插乐观钉 / 兜底续发要按原样（含图片段）重发，不能只剩文本
             content: normalizeQueueContent(m?.content),
             text: m?.state === "waiting_key" ? "等待密钥，解锁后继续投递" : extractQueueText(m?.content),
@@ -7408,13 +7410,17 @@ function ChatConversationPanel({
       const id = String(panelId || "").trim();
       if (!id || !itemId || String(itemId).startsWith("tmp-") || !coreApi?.deleteSendQueueItem) return;
       try {
-        await coreApi.deleteSendQueueItem({ conversationId: id, itemId });
-        setSendQueue((q) => q.filter((it) => it.id !== itemId));
+        await cancelAndRefreshInput({ id: itemId,
+          cancel: () => coreApi.deleteSendQueueItem({ conversationId: id, itemId }),
+          refresh: () => fetchSendQueue(id),
+          remove: () => setSendQueue((q) => q.filter((it) => it.id !== itemId)),
+          notify: (message) => onError?.(message),
+        });
       } catch (error) {
         onError?.(error.message);
       }
     },
-    [coreApi, panelId, onError],
+    [coreApi, panelId, onError, fetchSendQueue],
   );
   /** 把某条待发改为「立刻穿插」：移出队列 → 注入当前活跃 run（乐观钉在流式末尾）。 */
   const injectQueueItem = useCallback(
@@ -9074,6 +9080,7 @@ function ChatConversationPanel({
                         </div>
                         <div className="send-queue-actions">
                           {it.local_pending ? <button type="button" onClick={() => retryPendingInput(it)}>未确认，重试</button> : null}
+                          {it.state === "processing" ? <span role="status">正在接收</span> : null}
                           {it.waiting_key ? <button type="button" onClick={() => claimSendQueueHead(panelId)}>供钥并继续</button> : null}
                           <button
                             type="button"

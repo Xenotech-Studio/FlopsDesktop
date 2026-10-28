@@ -93,3 +93,52 @@ def test_locked_conversation_never_persists_plaintext():
         service.enqueue_send_queue({'conversation_id':'locked','message':'secret draft','client_msg_id':'locked-id'})
     service.client_remote.enqueue_send_queue.assert_not_called()
     assert InputOutbox().list('https://test.invalid:test:locked')==[]
+
+
+@pytest.mark.parametrize("state", ["processing", "delivered", "completed", "cancelled", "failed"])
+def test_cancel_state_race_returns_receipt_without_ipc_error(state):
+    service=core_service()
+    outbox=InputOutbox()
+    scope='https://test.invalid:test:conv'
+    outbox.put(scope,'stable',{'content':'retained'})
+    result={'protocol':2,'cancelled':False,'receipt':{'client_msg_id':'stable','state':state}}
+    service.client_remote.delete_send_queue_item.return_value=result
+    assert service.delete_send_queue_item('conv','stable') == result
+    assert outbox.list(scope)==[]
+
+
+def test_cancel_network_failure_and_mismatched_receipt_preserve_outbox():
+    service=core_service(); outbox=InputOutbox(); scope='https://test.invalid:test:conv'
+    outbox.put(scope,'stable',{'content':'retained'})
+    service.client_remote.delete_send_queue_item.side_effect=OSError('offline')
+    with pytest.raises(OSError):service.delete_send_queue_item('conv','stable')
+    service.client_remote.delete_send_queue_item.side_effect=None
+    for result in [{'removed':False}, {'protocol':2,'receipt':{'client_msg_id':'other'}}]:
+        service.client_remote.delete_send_queue_item.return_value=result
+        with pytest.raises(Exception,match='匹配的取消回执'):service.delete_send_queue_item('conv','stable')
+        assert len(outbox.list(scope))==1
+
+
+def test_hydrate_reconciles_lost_ack_and_filters_already_delivered_rows():
+    service=core_service(); outbox=InputOutbox(); scope='https://test.invalid:test:conv'
+    for mid in ['running','finished','offline']:outbox.put(scope,mid,{'content':'same'})
+    service.client_remote.get_send_queue.return_value={'protocol':2,'items':[
+        {'id':'running','client_msg_id':'running','state':'delivered','message_id':'m','content':'same'},
+        {'id':'next','client_msg_id':'next','state':'pending','content':'same'}]}
+    def lookup(**kwargs):
+        if kwargs['item_id']=='finished':return {'protocol':2,'receipt':{'client_msg_id':'finished','state':'completed'}}
+        raise OSError('unknown')
+    service.client_remote.get_input_receipt.side_effect=lookup
+    assert [i['id'] for i in service.get_send_queue('conv')['items']]==['next','offline']
+    assert [i['id'] for i in outbox.list(scope)]==['offline']
+    assert [i['id'] for i in service.get_send_queue('conv')['items']]==['next','offline']
+
+
+@pytest.mark.parametrize('receipt',[None,{'client_msg_id':'stable','state':'cancelled'}])
+def test_cancel_local_or_already_cancelled_is_repeatable(receipt):
+    service=core_service(); scope='https://test.invalid:test:conv'
+    InputOutbox().put(scope,'stable',{'content':'draft'})
+    service.client_remote.delete_send_queue_item.return_value={'protocol':2,'cancelled':False,'receipt':receipt}
+    service.delete_send_queue_item('conv','stable')
+    service.delete_send_queue_item('conv','stable')
+    assert InputOutbox().list(scope)==[]

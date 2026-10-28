@@ -429,6 +429,12 @@ class ClientRemote:
             extra_headers={"X-Flops-Device-Id": device_id},
         )
 
+    def get_input_receipt(self, *, base_url: str, access_token: str, device_id: str,
+                          conversation_id: str, item_id: str) -> Dict[str, Any]:
+        return request_json(method="GET", base_url=base_url,
+            path=f"/api/conversations/{conversation_id}/inbound/{item_id}",
+            token=access_token, extra_headers={"X-Flops-Device-Id": device_id})
+
     def delete_send_queue_item(
         self, *, base_url: str, access_token: str, device_id: str, conversation_id: str, item_id: str
     ) -> Dict[str, Any]:

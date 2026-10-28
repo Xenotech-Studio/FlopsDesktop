@@ -2335,8 +2335,26 @@ class RuntimeService:
         from ...client.input_outbox import InputOutbox
         scope = f"{session.server_base_url}:{session.user_id}:{cid}"
         local = InputOutbox().list(scope, kconv)
-        ids = {it.get("id") for it in result.get("items", [])}
-        result["items"] = result.get("items", []) + [it for it in local if it["id"] not in ids]
+        remote_items = result.get("items", [])
+        by_id = {it.get("id"): it for it in remote_items}
+        unconfirmed = []
+        for item in local:
+            receipt = by_id.get(item["id"])
+            response = {"protocol": result.get("protocol"), "receipt": receipt}
+            if receipt is None and result.get("protocol") == 2:
+                try:
+                    response = self.client_remote.get_input_receipt(
+                        base_url=session.server_base_url, access_token=session.access_token,
+                        device_id=session.device_id, conversation_id=cid, item_id=item["id"])
+                except Exception:
+                    response = {}  # Unknown/offline is not acknowledgment; retain the draft.
+            if isinstance(response, dict) and response.get("protocol") == 2 and isinstance(response.get("receipt"), dict) and response["receipt"].get("client_msg_id") == item["id"]:
+                InputOutbox().acknowledge(scope, item["id"], response)
+            elif item["id"] not in by_id:
+                unconfirmed.append(item)
+        result["items"] = [it for it in remote_items if not it.get("message_id")
+            and not it.get("delivered_at") and it.get("state") not in
+            ("delivered", "completed", "failed", "cancelled")] + unconfirmed
         return result
 
     def delete_send_queue_item(self, conversation_id: str, item_id: str) -> Dict[str, Any]:
@@ -2354,10 +2372,19 @@ class RuntimeService:
         )
         from ...client.input_outbox import InputOutbox
         scope = f"{session.server_base_url}:{session.user_id}:{cid}"
-        if result.get("cancelled") or (result.get("protocol") == 2 and not result.get("receipt")):
-            InputOutbox().discard(scope, iid)
-            return result
-        raise RuntimeErrorResponse(409, "消息已投递，无法取消；请刷新状态")
+        receipt = result.get("receipt")
+        if result.get("protocol") != 2 or (receipt is not None and
+                (not isinstance(receipt, dict) or receipt.get("client_msg_id") != iid)):
+            raise RuntimeErrorResponse(502, "服务端未返回匹配的取消回执，消息已保留，请刷新或升级后重试")
+        if receipt is not None:
+            # Even a cancellation refusal proves durable acceptance. Do not keep a
+            # second local draft that hydration would resurrect after completion.
+            InputOutbox().acknowledge(scope, iid, result)
+        else:
+            InputOutbox().discard(scope, iid)  # Explicitly cancel a local-only draft.
+        # processing/delivered/already-cancelled are ordinary protocol outcomes,
+        # not transport errors. The renderer refreshes and explains their state.
+        return result
 
     def inject_send_queue_item(self, conversation_id: str, item_id: str) -> Dict[str, Any]:
         session = self._load_session_or_raise()
