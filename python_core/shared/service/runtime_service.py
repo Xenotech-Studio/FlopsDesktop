@@ -2262,6 +2262,7 @@ class RuntimeService:
             device_id=session.device_id,
             conversation_id=cid,
             message=message,
+            **({"drain_only": True} if payload.get("drain_only") else {}),
             flops_refs=flops_refs if isinstance(flops_refs, list) else None,
             **({"flops_ref_keys": ref_keys} if ref_keys else {}),
             k_conv_bytes=self._resolve_kconv_for_conv(session, cid),

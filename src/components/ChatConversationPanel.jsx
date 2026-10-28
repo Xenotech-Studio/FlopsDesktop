@@ -7534,37 +7534,17 @@ function ChatConversationPanel({
     },
     [loading, panelId, enqueueAndInject],
   );
-  /** 兜底续发第一步：GET 队首 → DELETE 原子认领（仅 removed=true 的胜者继续，多端/多路径天然互斥）→
-   *  返回明文 content（含图片段，原样重发）、文本与 refs（Core 已本机解密 content/metadata）。
-   *  认领失败/队列空返回 null。 */
+  // Clients only notify the server consumer; queue ownership never moves to a UI.
   const claimSendQueueHead = useCallback(
     async (cid) => {
       const id = String(cid || panelId || "").trim();
-      if (!id || !coreApi?.getSendQueue || !coreApi?.deleteSendQueueItem) return null;
+      if (!id || !coreApi?.enqueueSendQueue) return null;
       try {
-        const data = await coreApi.getSendQueue(id);
-        if (String(panelId || "").trim() !== id) return null;
-        const items = Array.isArray(data?.items) ? data.items : [];
-        if (items.length === 0) return null;
-        const raw = items[0];
-        const headId = raw?.id;
-        if (!headId) return null;
-        try {
-          requireReadableQueueMessage(raw);
-        } catch (error) {
-          window.alert(error.message);
-          return null;
-        }
-        const del = await coreApi.deleteSendQueueItem({ conversationId: id, itemId: headId });
-        if (!del?.removed) return null; // 被别端/别路径抢先认领
-        setSendQueue((q) => q.filter((it) => it.id !== headId));
-        const content = normalizeQueueContent(raw?.content);
-        const text = extractQueueText(content);
-        const refs = Array.isArray(raw?.metadata?.flops_refs) ? raw.metadata.flops_refs : undefined;
-        return { id: headId, content, text, refs };
+        await coreApi.enqueueSendQueue({ conversation_id: id, drain_only: true });
       } catch {
-        return null;
+        // A failed wakeup cannot remove the durable message.
       }
+      return null;
     },
     [coreApi, panelId],
   );

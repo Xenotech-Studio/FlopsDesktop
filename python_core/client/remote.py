@@ -359,6 +359,7 @@ class ClientRemote:
         device_id: str,
         conversation_id: str,
         message: Any,
+        drain_only: bool = False,
         flops_refs: Optional[Any] = None,
         flops_ref_keys: Optional[Dict[str, bytes]] = None,
         k_conv_bytes: Optional[bytes] = None,
@@ -366,6 +367,8 @@ class ClientRemote:
         """P2 待发队列入队（agent 在跑时用户发的消息）。加密对话：用 transport.pub 包 K_conv
         成 k_conv_wire 附 body，server 用它解 K_conv 把 content 加密落盘（明文不出本机）。"""
         body: Dict[str, Any] = {"message": message, "device_id": device_id}
+        if drain_only:
+            body["drain_only"] = True
         if flops_refs is not None and isinstance(flops_refs, list) and len(flops_refs) > 0:
             body["flops_refs"] = flops_refs
         if flops_ref_keys and k_conv_bytes is None:
