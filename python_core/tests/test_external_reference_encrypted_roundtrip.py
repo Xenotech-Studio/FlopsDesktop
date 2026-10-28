@@ -56,8 +56,9 @@ def test_external_send_storage_read_queue_edit_clear(monkeypatch, queue_api, sna
         'node', '-e', "const a=require('./main/externalReference'); console.log(JSON.stringify(a.buildExternalRef(a.parseExternalReference(process.argv[1]), 'https://source.example', 1000)))",
         json.dumps(payload),
     ], cwd=Path(__file__).resolve().parents[2], timeout=10))
-    session = SimpleNamespace(server_base_url='invalid', access_token='test', device_id='test-device')
+    session = SimpleNamespace(user_id='test-user', server_base_url='invalid', access_token='test', device_id='test-device')
     remote = Mock()
+    remote.get_send_queue.return_value = {'protocol':2,'items':[]}
     service = SimpleNamespace(_load_session_or_raise=lambda: session, client_remote=remote,
         _resolve_flops_ref_keys=lambda *args: {}, _resolve_kconv_for_conv=lambda *args: KEY,
         _resolve_kagent_for_conv=lambda *args: None)

@@ -2248,37 +2248,76 @@ class RuntimeService:
                 return {"success": False, "status": "credential_required", "error": "引用已锁定，请重新引用"}
         return result
 
+    def _input_storage_key(self, session: Session, cid: str) -> Optional[bytes]:
+        """Local persistence must not treat an unknown/missing encryption key as plaintext."""
+        key = self._resolve_kconv_for_conv(session, cid)
+        if key is not None:
+            return key
+        from ...client.srp_client import get_cached_conv_crypto_meta
+        cached = get_cached_conv_crypto_meta(cid)
+        if cached is not None and cached.get("conv_encrypted") is False:
+            return None
+        meta = self.client_remote.get_conversation_meta(base_url=session.server_base_url,
+            access_token=session.access_token, device_id=session.device_id, conversation_id=cid)
+        if isinstance(meta, dict) and meta.get("encrypted") is False:
+            return None
+        raise RuntimeErrorResponse(423, "待发内容需要会话密钥，请先解锁；输入框内容已保留")
+
     def enqueue_send_queue(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         session = self._load_session_or_raise()
         cid = str(payload.get("conversation_id") or "").strip()
         if not cid:
             raise RuntimeErrorResponse(400, "conversation_id is required")
-        message = payload.get("message")
-        flops_refs = payload.get("flops_refs")
+        from ...client.input_outbox import InputOutbox
+        import uuid
+        key = self._input_storage_key(session, cid)
+        mid = str(payload.get("client_msg_id") or uuid.uuid4().hex)
+        scope = f"{session.server_base_url}:{session.user_id}:{cid}"
+        outbox = InputOutbox()
+        if not payload.get("drain_only"):
+            outbox.put(scope, mid, {"content": payload.get("message"), "metadata": {"flops_refs": payload.get("flops_refs") or []}}, key)
+            protocol = self.client_remote.get_send_queue(base_url=session.server_base_url,
+                access_token=session.access_token, device_id=session.device_id, conversation_id=cid)
+            if protocol.get("protocol") != 2:
+                raise RuntimeErrorResponse(409, "服务端尚未支持可靠投递；消息已保留，请升级后重试")
+        original = next((entry for entry in outbox.list(scope,key) if entry['id'] == mid), {})
+        message = original.get("content", payload.get("message"))
+        flops_refs = original.get("metadata", {}).get("flops_refs", payload.get("flops_refs"))
         ref_keys = self._resolve_flops_ref_keys(session, cid, flops_refs)
-        return self.client_remote.enqueue_send_queue(
+        result = self.client_remote.enqueue_send_queue(
             base_url=session.server_base_url,
             access_token=session.access_token,
             device_id=session.device_id,
             conversation_id=cid,
             message=message,
+            client_msg_id=mid,
+            thinking_strength=original.get("thinking_strength"),
+            direct_input=bool(original.get("direct_input")),
+            k_agent_bytes=self._resolve_kagent_for_conv(session, cid),
             **({"drain_only": True} if payload.get("drain_only") else {}),
             flops_refs=flops_refs if isinstance(flops_refs, list) else None,
             **({"flops_ref_keys": ref_keys} if ref_keys else {}),
             k_conv_bytes=self._resolve_kconv_for_conv(session, cid),
         )
+        if not payload.get("drain_only"):
+            outbox.acknowledge(scope, mid, result)
+        return result
 
     def get_send_queue(self, conversation_id: str) -> Dict[str, Any]:
         session = self._load_session_or_raise()
         cid = str(conversation_id or "").strip()
         if not cid:
             raise RuntimeErrorResponse(400, "conversation_id is required")
-        result = self.client_remote.get_send_queue(
-            base_url=session.server_base_url,
-            access_token=session.access_token,
-            device_id=session.device_id,
-            conversation_id=cid,
-        )
+        try:
+            result = self.client_remote.get_send_queue(
+                base_url=session.server_base_url,
+                access_token=session.access_token,
+                device_id=session.device_id,
+                conversation_id=cid,
+            )
+        except Exception:
+            result = {"items": [], "offline": True}
+        result = dict(result)
         # 加密对话：item 的 content_ciphertext 本机解成明文，让 renderer 直接显示
         try:
             kconv = self._resolve_kconv_for_conv(session, cid)
@@ -2293,6 +2332,11 @@ class RuntimeService:
                 ]
             except Exception:
                 pass
+        from ...client.input_outbox import InputOutbox
+        scope = f"{session.server_base_url}:{session.user_id}:{cid}"
+        local = InputOutbox().list(scope, kconv)
+        ids = {it.get("id") for it in result.get("items", [])}
+        result["items"] = result.get("items", []) + [it for it in local if it["id"] not in ids]
         return result
 
     def delete_send_queue_item(self, conversation_id: str, item_id: str) -> Dict[str, Any]:
@@ -2301,13 +2345,19 @@ class RuntimeService:
         iid = str(item_id or "").strip()
         if not cid or not iid:
             raise RuntimeErrorResponse(400, "conversation_id and item_id are required")
-        return self.client_remote.delete_send_queue_item(
+        result = self.client_remote.delete_send_queue_item(
             base_url=session.server_base_url,
             access_token=session.access_token,
             device_id=session.device_id,
             conversation_id=cid,
             item_id=iid,
         )
+        from ...client.input_outbox import InputOutbox
+        scope = f"{session.server_base_url}:{session.user_id}:{cid}"
+        if result.get("cancelled") or (result.get("protocol") == 2 and not result.get("receipt")):
+            InputOutbox().discard(scope, iid)
+            return result
+        raise RuntimeErrorResponse(409, "消息已投递，无法取消；请刷新状态")
 
     def inject_send_queue_item(self, conversation_id: str, item_id: str) -> Dict[str, Any]:
         session = self._load_session_or_raise()
@@ -6993,6 +7043,24 @@ class RuntimeService:
             if not conversation_id:
                 raise RuntimeErrorResponse(502, "Failed to create conversation")
 
+        durable_outbox = None
+        durable_id = ""
+        durable_scope = ""
+        if not regenerate and not continue_agent:
+            from ...client.input_outbox import InputOutbox
+            import uuid
+            durable_id = str(payload.get("client_msg_id") or uuid.uuid4().hex)
+            durable_scope = f"{session.server_base_url}:{session.user_id}:{conversation_id}"
+            durable_outbox = InputOutbox()
+            durable_outbox.put(durable_scope, durable_id,
+                {"content": message, "metadata": {"flops_refs": flops_refs or []},
+                 "thinking_strength": thinking_strength, "direct_input": True},
+                RuntimeService._input_storage_key(self, session, conversation_id))
+            protocol = self.client_remote.get_send_queue(base_url=session.server_base_url,
+                access_token=session.access_token, device_id=session.device_id, conversation_id=conversation_id)
+            if protocol.get("protocol") != 2:
+                raise RuntimeErrorResponse(409, "服务端尚未支持可靠投递；消息已保留，请升级后重试")
+
         ref_keys = self._resolve_flops_ref_keys(session, conversation_id, flops_refs) if not continue_agent else {}
         after_user_index = payload.get("after_user_index")
         if after_user_index is not None:
@@ -7005,6 +7073,7 @@ class RuntimeService:
             access_token=session.access_token,
             conversation_id=conversation_id,
             message=message,
+            client_msg_id=durable_id,
             device_id=session.device_id,
             regenerate=regenerate,
             regenerate_after_task_id=regenerate_after_task_id,
@@ -7017,6 +7086,14 @@ class RuntimeService:
             k_conv_bytes=self._resolve_kconv_for_conv(session, conversation_id),
             k_agent_bytes=self._resolve_kagent_for_conv(session, conversation_id),
         )
+        if durable_outbox is not None:
+            upstream = event_iter
+            def acknowledged_events():
+                for event in upstream:
+                    if event.get("type") == "input_accepted":
+                        durable_outbox.acknowledge(durable_scope, durable_id, event)
+                    yield event
+            event_iter = acknowledged_events()
         return session, conversation_id, event_iter
 
     def upload_flowdoc_snapshot(self, doc_id: str, snapshot_bytes: bytes) -> Dict[str, Any]:

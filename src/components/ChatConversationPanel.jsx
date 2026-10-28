@@ -1,3 +1,4 @@
+import { mergeDeliveredInput } from '../utils/inputOutbox.mjs';
 import { createRegenerateRequest, regenerateRequestBody, findRegenerateTarget } from '../utils/regenerateRequest.mjs';
 import { insertExternalReferenceIntoComposer } from "../utils/insertExternalReference";
 import '../flops-chat-ui/conversationReferences.css';
@@ -6034,12 +6035,8 @@ function ChatConversationPanel({
           }
           // content 原样进消息（数组含 image_url 段时用户气泡才出得来图）；去重比对用抽出的纯文本
           const _tc = normalizeQueueContent(content);
-          const _tcText = extractQueueText(_tc);
-          setMessages((prev) => [
-            ...prev,
-            { role: "user", content: _tc, metadata: metadata || {}, arrival: "trigger" },
-          ]);
-          setSendQueue((q) => q.filter((it) => it.text !== _tcText));
+          setMessages((prev) => mergeDeliveredInput(prev, { role: "user", content: _tc, metadata: metadata || {}, arrival: "trigger" }));
+          setSendQueue((q) => q.filter((it) => it.id !== metadata?.client_msg_id));
         },
         onDone: markSendQueuePendingFromDone,
         setStreamingText,
@@ -6708,12 +6705,8 @@ function ChatConversationPanel({
     const userMessage = hasOverrideContentArray
       ? overrideContent
       : buildChatOutboundMessage(textPart, readyItems);
-    // override 续发不动 composer：避免清掉用户在本轮结束后新敲的输入
-    if (!hasOverride) {
-      composerRef.current?.clear();
-      refDataByKeyRef.current = new Map();
-      clearPendingAttachments();
-    }
+    const clientMessageId = crypto.randomUUID();
+    // Keep the composer until durable acknowledgement; Core failure must not erase it.
     onError?.("");
     setLoading(true);
     // 预填与心跳期同一文案：走 streamingText → currentAssistantEffective 那条现成渲染路径，
@@ -6721,7 +6714,7 @@ function ChatConversationPanel({
     setStreamingText("Thinking ...");
     setCurrentAssistantBlocks([]);
     setStreamStatus("thinking");
-    const optimisticMeta = { timestamp: new Date().toISOString() };
+    const optimisticMeta = { timestamp: new Date().toISOString(), client_msg_id: clientMessageId };
     if (refsSnapshot.length > 0) optimisticMeta.flops_refs = refsSnapshot;
     // 发送是用户主动行为：本次消息变化无条件贴底（loading 此刻已 true，否则会落到「距底<100」的流式
     // 跟随判断，而新用户气泡刚撑高 scrollHeight → 判为不在底部 → 不滚）
@@ -6731,6 +6724,7 @@ function ChatConversationPanel({
     setMessages((prev) => [...prev, optimisticUserMsg]);
 
     let session = null;
+    let acceptedOnly = false;
     try {
       const abortController = new AbortController();
       currentStreamAbortRef.current = abortController;
@@ -6760,12 +6754,8 @@ function ChatConversationPanel({
           }
           // content 原样进消息（数组含 image_url 段时用户气泡才出得来图）；去重比对用抽出的纯文本
           const _tc = normalizeQueueContent(content);
-          const _tcText = extractQueueText(_tc);
-          setMessages((prev) => [
-            ...prev,
-            { role: "user", content: _tc, metadata: metadata || {}, arrival: "trigger" },
-          ]);
-          setSendQueue((q) => q.filter((it) => it.text !== _tcText));
+          setMessages((prev) => mergeDeliveredInput(prev, { role: "user", content: _tc, metadata: metadata || {}, arrival: "trigger" }));
+          setSendQueue((q) => q.filter((it) => it.id !== metadata?.client_msg_id));
         },
         onDone: markSendQueuePendingFromDone,
         setStreamingText,
@@ -6781,6 +6771,15 @@ function ChatConversationPanel({
       });
       currentStreamSessionRef.current = session;
       const wrapOnEvent = (eventPayload) => {
+        if (eventPayload?.accepted_only) acceptedOnly = true;
+        if (eventPayload?.type === 'input_accepted' && eventPayload.receipt?.client_msg_id === clientMessageId
+          && !hasOverride && (composerRef.current?.getText() || '').trim() === textPart
+          && JSON.stringify(composerRef.current?.getRefKeys() || []) === JSON.stringify(editorRefKeys)) {
+          composerRef.current?.clear();
+          refDataByKeyRef.current = new Map();
+          clearPendingAttachments();
+        }
+
         if (sendingFromWelcome && eventPayload && typeof eventPayload === "object") {
           const cidFromEvent = String(eventPayload.conversation_id || "").trim();
           if (cidFromEvent && !assignedCidRef.current) {
@@ -6804,6 +6803,7 @@ function ChatConversationPanel({
           {
             ...(sendingFromWelcome ? {} : { conversation_id: panelId }),
             initialPayload: {
+              client_msg_id: clientMessageId,
               message: userMessage,
               ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
               ...(sendingFromWelcome && String(welcomeBoundAgentId || "").trim()
@@ -6833,7 +6833,7 @@ function ChatConversationPanel({
       markEotStage("pre-loading-false");
       setLoading(false);
       // 无条件用本地流式 blocks 落最后一条 assistant（对齐 web）；后台 hydrate 回来再用 canonical 覆盖/去重。
-      if (session.getStreamDone() || session.getFinalText().trim()) {
+      if (!acceptedOnly && (session.getStreamDone() || session.getFinalText().trim())) {
         setMessages((prev) => [
           ...prev,
           {
@@ -6868,6 +6868,7 @@ function ChatConversationPanel({
           try {
             const data = await coreApi.enqueueSendQueue({
               conversation_id: cidForQueue,
+              client_msg_id: clientMessageId,
               message: userMessage,
               ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
             });
@@ -7010,12 +7011,8 @@ function ChatConversationPanel({
           }
           // content 原样进消息（数组含 image_url 段时用户气泡才出得来图）；去重比对用抽出的纯文本
           const _tc = normalizeQueueContent(content);
-          const _tcText = extractQueueText(_tc);
-          setMessages((prev) => [
-            ...prev,
-            { role: "user", content: _tc, metadata: metadata || {}, arrival: "trigger" },
-          ]);
-          setSendQueue((q) => q.filter((it) => it.text !== _tcText));
+          setMessages((prev) => mergeDeliveredInput(prev, { role: "user", content: _tc, metadata: metadata || {}, arrival: "trigger" }));
+          setSendQueue((q) => q.filter((it) => it.id !== metadata?.client_msg_id));
         },
         onDone: markSendQueuePendingFromDone,
         setStreamingText,
@@ -7148,12 +7145,8 @@ function ChatConversationPanel({
           }
           // content 原样进消息（数组含 image_url 段时用户气泡才出得来图）；去重比对用抽出的纯文本
           const _tc = normalizeQueueContent(content);
-          const _tcText = extractQueueText(_tc);
-          setMessages((prev) => [
-            ...prev,
-            { role: "user", content: _tc, metadata: metadata || {}, arrival: "trigger" },
-          ]);
-          setSendQueue((q) => q.filter((it) => it.text !== _tcText));
+          setMessages((prev) => mergeDeliveredInput(prev, { role: "user", content: _tc, metadata: metadata || {}, arrival: "trigger" }));
+          setSendQueue((q) => q.filter((it) => it.id !== metadata?.client_msg_id));
         },
         onDone: markSendQueuePendingFromDone,
         setStreamingText,
@@ -7311,9 +7304,11 @@ function ChatConversationPanel({
         setSendQueue(
           items.map((m) => ({
             id: m?.id,
+            local_pending: Boolean(m?.local_pending),
             // content 原样留着：穿插乐观钉 / 兜底续发要按原样（含图片段）重发，不能只剩文本
             content: normalizeQueueContent(m?.content),
-            text: extractQueueText(m?.content),
+            text: m?.state === "waiting_key" ? "等待密钥，解锁后继续投递" : extractQueueText(m?.content),
+            waiting_key: m?.state === "waiting_key",
             refs: extractQueueRefs(m?.metadata),
             attachments: extractQueueAttachments(m?.content),
           })),
@@ -7351,7 +7346,7 @@ function ChatConversationPanel({
     const queuedText = extractQueueText(outbound);
     const queuedAttachments = extractQueueAttachments(outbound);
     queueSubmitPendingRef.current = true;
-    const tempId = `tmp-${Date.now()}`;
+    const tempId = crypto.randomUUID();
     setSendQueue((q) => [
       ...q,
       {
@@ -7367,6 +7362,7 @@ function ChatConversationPanel({
     try {
       const data = await coreApi.enqueueSendQueue({
         conversation_id: id,
+        client_msg_id: tempId,
         message: outbound,
         ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
       });
@@ -7393,25 +7389,32 @@ function ChatConversationPanel({
         ),
       );
     } catch (e) {
-      setSendQueue((q) => q.filter((it) => it.id !== tempId));
+      setSendQueue((q) => q.map((it) => it.id === tempId ? { ...it, pending: false, local_pending: true } : it));
       onError?.(e?.message || String(e));
     } finally { queueSubmitPendingRef.current = false; }
   }, [coreApi, panelId, onError, pendingAttachments, removePendingAttachmentsByIds]);
   /* enqueueMessage 定义在图卡回注 effect 之后：那边只能经 ref 取最新闭包（入 deps 会踩 TDZ） */
   const enqueueMessageRef = useRef(enqueueMessage);
   enqueueMessageRef.current = enqueueMessage;
+  const retryPendingInput = useCallback(async (item) => {
+    try {
+      await coreApi.enqueueSendQueue({ conversation_id: panelId, client_msg_id: item.id,
+        message: item.content, flops_refs: item.refs || [] });
+      await fetchSendQueue(panelId);
+    } catch (error) { onError?.(error.message); }
+  }, [coreApi, panelId, fetchSendQueue, onError]);
   const deleteQueueItem = useCallback(
     async (itemId) => {
       const id = String(panelId || "").trim();
-      setSendQueue((q) => q.filter((it) => it.id !== itemId));
       if (!id || !itemId || String(itemId).startsWith("tmp-") || !coreApi?.deleteSendQueueItem) return;
       try {
         await coreApi.deleteSendQueueItem({ conversationId: id, itemId });
-      } catch {
-        /* ignore */
+        setSendQueue((q) => q.filter((it) => it.id !== itemId));
+      } catch (error) {
+        onError?.(error.message);
       }
     },
-    [coreApi, panelId],
+    [coreApi, panelId, onError],
   );
   /** 把某条待发改为「立刻穿插」：移出队列 → 注入当前活跃 run（乐观钉在流式末尾）。 */
   const injectQueueItem = useCallback(
@@ -7548,6 +7551,9 @@ function ChatConversationPanel({
     },
     [coreApi, panelId],
   );
+  useEffect(() => {
+    if (!loading && sendQueue.length > 0) void claimSendQueueHead(panelId);
+  }, [loading, sendQueue.length, panelId, claimSendQueueHead]);
   // 打开对话 / 流式起止时同步待发队列（消费由服务端在回合收尾做，这里拉最新态）
   useEffect(() => {
     if (String(panelId || "").trim()) fetchSendQueue(panelId);
@@ -9067,6 +9073,8 @@ function ChatConversationPanel({
                           <SendQueueItemMeta refs={it.refs} attachments={it.attachments} />
                         </div>
                         <div className="send-queue-actions">
+                          {it.local_pending ? <button type="button" onClick={() => retryPendingInput(it)}>未确认，重试</button> : null}
+                          {it.waiting_key ? <button type="button" onClick={() => claimSendQueueHead(panelId)}>供钥并继续</button> : null}
                           <button
                             type="button"
                             className="send-queue-btn send-queue-btn--icon"

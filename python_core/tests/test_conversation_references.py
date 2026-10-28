@@ -53,9 +53,12 @@ def test_all_send_paths_wrap_keys_without_embedding_them_in_refs(monkeypatch, tr
 
 def service():
     svc = RuntimeService.__new__(RuntimeService)
-    session = SimpleNamespace(server_base_url='https://example.test', access_token='test-token', device_id='test-device')
+    session = SimpleNamespace(user_id='test-user', server_base_url='https://example.test', access_token='test-token', device_id='test-device')
     svc._load_session_or_raise = lambda: session
     svc.client_remote = Mock()
+    svc.client_remote.get_send_queue.return_value = {'protocol':2,'items':[]}
+    svc.client_remote.enqueue_send_queue.side_effect = lambda **kw: {'protocol':2,'id':kw['client_msg_id'],'receipt':{'client_msg_id':kw['client_msg_id']}}
+
     svc.client_remote.resolve_conversation_ref.return_value = {"success": False, "status": "work_replaced"}
     svc.client_remote.get_conversation_meta.side_effect = lambda **kw: {'encrypted': True, 'id': kw['conversation_id']}
     svc._resolve_kconv_for_conversation = Mock(side_effect=lambda _, cid, **kw: CURRENT if cid == 'current' else TARGET)

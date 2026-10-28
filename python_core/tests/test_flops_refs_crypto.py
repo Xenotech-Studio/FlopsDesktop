@@ -62,7 +62,7 @@ def test_pagination_and_queue_retain_metadata_and_report_missing_key(key, method
     remote = Mock()
     getattr(remote, method).return_value = {field: [message(), {'metadata': {'flops_refs': REFS}}]}
     service = SimpleNamespace(client_remote=remote,
-        _load_session_or_raise=lambda: SimpleNamespace(server_base_url='invalid', access_token='test', device_id='d'),
+        _load_session_or_raise=lambda: SimpleNamespace(user_id='test-user', server_base_url='invalid', access_token='test', device_id='d'),
         _resolve_kconv_for_conv=lambda *args: key)
     args = ('c', 10, 2) if field == 'messages' else ('c',)
     result = getattr(RuntimeService, method)(service, *args)
@@ -86,7 +86,7 @@ def test_main_get_uses_existing_login_cache_and_parent_key_paths(source, monkeyp
     if source == 'cache':
         crypto.set_cached_kconv('test', KEY)
     remote = Mock(); remote.get_conversation.return_value = conv
-    session = SimpleNamespace(server_base_url='invalid', access_token='test', device_id='d',
+    session = SimpleNamespace(user_id='test-user', server_base_url='invalid', access_token='test', device_id='d',
                               k_user_base64=base64.b64encode(user_key).decode())
     service = SimpleNamespace(client_remote=remote, _load_session_or_raise=lambda: session,
         _prime_conv_crypto_caches=lambda *args: None,
@@ -117,7 +117,7 @@ def test_meta_reports_resolved_key_state_without_loading_messages(source):
         crypto.set_cached_kconv('meta-test', KEY)
     remote = Mock()
     remote.get_conversation_meta.return_value = conv
-    session = SimpleNamespace(server_base_url='invalid', access_token='test', device_id='d',
+    session = SimpleNamespace(user_id='test-user', server_base_url='invalid', access_token='test', device_id='d',
                               k_user_base64=base64.b64encode(user_key).decode())
     def parent(*args):
         if source == 'parent':

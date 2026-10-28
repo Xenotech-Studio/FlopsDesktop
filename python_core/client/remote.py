@@ -360,6 +360,10 @@ class ClientRemote:
         conversation_id: str,
         message: Any,
         drain_only: bool = False,
+        client_msg_id: str = "",
+        thinking_strength: Any = None,
+        direct_input: bool = False,
+        k_agent_bytes: Optional[bytes] = None,
         flops_refs: Optional[Any] = None,
         flops_ref_keys: Optional[Dict[str, bytes]] = None,
         k_conv_bytes: Optional[bytes] = None,
@@ -367,6 +371,12 @@ class ClientRemote:
         """P2 待发队列入队（agent 在跑时用户发的消息）。加密对话：用 transport.pub 包 K_conv
         成 k_conv_wire 附 body，server 用它解 K_conv 把 content 加密落盘（明文不出本机）。"""
         body: Dict[str, Any] = {"message": message, "device_id": device_id}
+        if thinking_strength:
+            body["thinking_strength"] = thinking_strength
+        if direct_input:
+            body["_direct_input"] = True
+        if client_msg_id:
+            body["client_msg_id"] = client_msg_id
         if drain_only:
             body["drain_only"] = True
         if flops_refs is not None and isinstance(flops_refs, list) and len(flops_refs) > 0:
@@ -382,6 +392,9 @@ class ClientRemote:
                     {"conversation_id": cid, "target_k_conv_wire": wrap_kconv_for_wire(key, pem)}
                     for cid, key in flops_ref_keys.items()
                 ]
+        if k_agent_bytes is not None:
+            from .srp_client import fetch_transport_pubkey, wrap_kconv_for_wire
+            body["k_agent_wire"] = wrap_kconv_for_wire(k_agent_bytes, fetch_transport_pubkey(base_url, device_id))
         return request_json(
             method="POST",
             base_url=base_url,
@@ -420,9 +433,9 @@ class ClientRemote:
         self, *, base_url: str, access_token: str, device_id: str, conversation_id: str, item_id: str
     ) -> Dict[str, Any]:
         return request_json(
-            method="DELETE",
+            method="POST",
             base_url=base_url,
-            path=f"/api/conversations/{conversation_id}/send_queue/{item_id}",
+            path=f"/api/conversations/{conversation_id}/send_queue/{item_id}/cancel",
             token=access_token,
             extra_headers={"X-Flops-Device-Id": device_id},
         )
@@ -653,6 +666,7 @@ class ClientRemote:
         conversation_id: str,
         device_id: str,
         message: Any = "",
+        client_msg_id: str = "",
         regenerate: bool = False,
         regenerate_after_task_id: str = "",
         confirm_non_latest_regenerate: bool = False,
@@ -702,6 +716,8 @@ class ClientRemote:
             body["continue_agent"] = True
         else:
             body["message"] = message
+            if client_msg_id:
+                body["client_msg_id"] = client_msg_id
         if (
             not subscribe_only
             and not continue_agent

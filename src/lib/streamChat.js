@@ -255,6 +255,10 @@ export async function streamChatV2SubscribeLoop(runtimeBaseUrl, init, onEvent, s
               v2RunId = parsed.run_id;
             }
           }
+          if (parsed.type === "input_accepted") {
+            onEvent(parsed);
+            return; // Not a run-buffer event: do not advance its replay cursor.
+          }
           if (typeof parsed._replay_from === "number" && Number.isFinite(parsed._replay_from)) {
             replayFrom = parsed._replay_from;
           } else if (
