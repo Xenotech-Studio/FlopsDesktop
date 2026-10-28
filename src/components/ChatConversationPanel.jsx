@@ -6946,7 +6946,7 @@ function ChatConversationPanel({
     }
   }
 
-  async function handleRegenerate(request, { confirmNonLatestRegenerate = false } = {}) {
+  async function handleRegenerate(request, { confirmNonLatestRegenerate = false, optimisticState = null } = {}) {
     if (agentSwitchBusyRef.current) {
       setAgentSwitchNotice("正在切换 agent，请稍后再发送。");
       return;
@@ -6983,20 +6983,29 @@ function ChatConversationPanel({
       await handleStopCurrentRun();
     }
 
-    if (!confirmNonLatestRegenerate) setMessages((prev) => {
-      const sliced = prev.slice(0, keepThroughIdx + 1);
-      if (editedMessage === undefined) return sliced;
-      return sliced.map((m, i) => {
-        if (i !== keepThroughIdx || m.role !== "user") return m;
-        const nextMeta = { ...(m.metadata || {}) };
-        if (Array.isArray(editedFlopsRefs)) {
-          nextMeta.flops_refs = editedFlopsRefs;
-        } else {
-          delete nextMeta.flops_refs;
-        }
-        return { ...m, content: editedMessage, metadata: nextMeta };
-      });
-    });
+    // 409 reload may replace the window entirely. Keep the first attempt's edited
+    // projection and window cursor with the confirmation, separate from its wire body.
+    const retryOptimisticState = optimisticState || (!confirmNonLatestRegenerate ? structuredClone({
+      messages: (() => {
+        const sliced = messages.slice(0, keepThroughIdx + 1);
+        if (editedMessage === undefined) return sliced;
+        return sliced.map((m, i) => {
+          if (i !== keepThroughIdx || m.role !== "user") return m;
+          const nextMeta = { ...(m.metadata || {}) };
+          if (Array.isArray(editedFlopsRefs)) {
+            nextMeta.flops_refs = editedFlopsRefs;
+          } else {
+            delete nextMeta.flops_refs;
+          }
+          return { ...m, content: editedMessage, metadata: nextMeta };
+        });
+      })(),
+      messageWindowMeta: { ...messageWindowMeta },
+    }) : null);
+    if (retryOptimisticState) {
+      setMessages(structuredClone(retryOptimisticState.messages));
+      setMessageWindowMeta({ ...retryOptimisticState.messageWindowMeta });
+    }
     onError?.("");
     setLoading(true);
     // 预填与心跳期同一文案（见 handleSendMessage 同款注释）。
@@ -7100,7 +7109,7 @@ function ChatConversationPanel({
         } catch (reloadError) {
           console.warn('重新回答确认前刷新失败，保留原请求供确认重试', reloadError);
         }
-        setRegenConfirmRequest({ detail: e.detail, request });
+        setRegenConfirmRequest({ detail: e.detail, request, optimisticState: retryOptimisticState });
       } else {
         const errMsg = e?.name === "AbortError" ? "已手动停止本轮执行。" : e.message || String(e);
         onError?.("");
@@ -9341,7 +9350,7 @@ function ChatConversationPanel({
           markRegenerateConfirm();
           void handleRegenerateRef.current?.(
             payload.request,
-            { confirmNonLatestRegenerate: true },
+            { confirmNonLatestRegenerate: true, optimisticState: payload.optimisticState },
           );
         }
       }}
