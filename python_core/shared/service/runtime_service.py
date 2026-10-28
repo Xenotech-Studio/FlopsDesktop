@@ -2275,7 +2275,7 @@ class RuntimeService:
         scope = f"{session.server_base_url}:{session.user_id}:{cid}"
         outbox = InputOutbox()
         if not payload.get("drain_only"):
-            outbox.put(scope, mid, {"content": payload.get("message"), "metadata": {"flops_refs": payload.get("flops_refs") or []}}, key)
+            outbox.put(scope, mid, {"content": payload.get("message"), "metadata": {"flops_refs": payload.get("flops_refs") or []}, "direct_input": bool(payload.get("direct_input"))}, key)
             protocol = self.client_remote.get_send_queue(base_url=session.server_base_url,
                 access_token=session.access_token, device_id=session.device_id, conversation_id=cid)
             if protocol.get("protocol") != 2:

@@ -142,3 +142,27 @@ def test_cancel_local_or_already_cancelled_is_repeatable(receipt):
     service.delete_send_queue_item('conv','stable')
     service.delete_send_queue_item('conv','stable')
     assert InputOutbox().list(scope)==[]
+
+
+@pytest.mark.parametrize('direct', [True, False])
+def test_failed_multimodal_enqueue_preserves_presentation_and_full_retry_payload(direct):
+    service=core_service()
+    content=[{'type':'text','text':'hello @ref'},
+             {'type':'image_url','image_url':{'url':'https://test/image.png'}},
+             {'type':'flops_attachment','url':'https://test/report.pdf','filename':'report.pdf'}]
+    refs=[{'key':'fixture','kind':'conversation_message'}]
+    service.client_remote.enqueue_send_queue.side_effect=OSError('offline')
+    payload={'conversation_id':'conv','client_msg_id':'presentation','message':content,
+             'flops_refs':refs,'direct_input':direct}
+    with pytest.raises(OSError):service.enqueue_send_queue(payload)
+    pending=service.get_send_queue('conv')['items'][0]
+    assert pending['content']==content
+    assert pending['metadata']['flops_refs']==refs
+    assert pending['direct_input'] is direct
+    service.client_remote.enqueue_send_queue.side_effect=None
+    service.client_remote.enqueue_send_queue.return_value={'protocol':2,'receipt':{'client_msg_id':'presentation'}}
+    service.enqueue_send_queue(payload)
+    sent=service.client_remote.enqueue_send_queue.call_args.kwargs
+    assert sent['message']==content
+    assert sent['direct_input'] is direct
+    assert service.get_send_queue('conv')['items']==[]

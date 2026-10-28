@@ -1,3 +1,4 @@
+import { startInputPresentation, projectInputPresentation, reconcilePendingPresentation } from '../utils/inputPresentation.mjs';
 import { cancelAndRefreshInput, isPendingInput } from '../utils/queueCancellation.mjs';
 import { mergeDeliveredInput } from '../utils/inputOutbox.mjs';
 import { createRegenerateRequest, regenerateRequestBody, findRegenerateTarget } from '../utils/regenerateRequest.mjs';
@@ -968,6 +969,14 @@ function ChatConversationPanel({
   const [streamingContinuesLastAssistant, setStreamingContinuesLastAssistant] = useState(false);
   /** P2 待发队列（agent 在跑时用户发的消息排这里，服务端存、多端可见）+ 立刻穿插乐观钉 */
   const [sendQueue, setSendQueue] = useState([]);
+  const [directInputs, setDirectInputs] = useState([]);
+  const inputPresentation = projectInputPresentation(messages, sendQueue, directInputs, panelId);
+  useEffect(() => {
+    const deliveredIds = new Set(messages.map(message => message.metadata?.client_msg_id).filter(Boolean));
+    if (deliveredIds.size) setDirectInputs(current => current.filter(item =>
+      item.conversation_id !== (panelId || '') || !deliveredIds.has(item.id)));
+  }, [messages, panelId]);
+
   const [liveInjections, setLiveInjections] = useState([]);
   /** 待发条「复制」反馈：暂存刚复制的条目 id，短暂显示 ✓ 后自动清（每条独立反馈）。 */
   const [copiedQueueId, setCopiedQueueId] = useState("");
@@ -6670,7 +6679,7 @@ function ChatConversationPanel({
     if (streamingEnqueue) {
       // 图片能随消息一起入队 → 与普通发送同款上传门槛：还在传/传失败时先拦住，
       // 否则这张图会被留在待发行里、和它本该同行的文字分家。
-      const imageAtts = filesSnapshot.filter((a) => a.kind === "image");
+      const imageAtts = filesSnapshot;
       if (imageAtts.some((a) => a.status === "uploading")) {
         window.alert("附件仍在上传，请稍候再发送");
         return;
@@ -6679,7 +6688,7 @@ function ChatConversationPanel({
         window.alert("有附件上传失败，请移除后再发送");
         return;
       }
-      const hasQueueableImages = getQueueableImageAttachments(filesSnapshot).length > 0;
+      const hasQueueableImages = getReadyAttachmentsForSend(filesSnapshot).length > 0;
       if (textPart || hasRefs || hasQueueableImages) void enqueueMessage();
       return;
     }
@@ -6706,8 +6715,16 @@ function ChatConversationPanel({
     const userMessage = hasOverrideContentArray
       ? overrideContent
       : buildChatOutboundMessage(textPart, readyItems);
-    const clientMessageId = crypto.randomUUID();
-    // Keep the composer until durable acknowledgement; Core failure must not erase it.
+    const sendThinkingStrength = override && Object.prototype.hasOwnProperty.call(override, 'thinkingStrength')
+      ? override.thinkingStrength : thinkingStrength;
+    const clientMessageId = override?.clientMsgId || crypto.randomUUID();
+    startInputPresentation({ id: clientMessageId, content: userMessage, refs: refsSnapshot,
+      conversationId: panelId, direct: true, thinkingStrength: sendThinkingStrength,
+      clearComposer: () => { if (!hasOverride) {
+        composerRef.current?.clear(); refDataByKeyRef.current = new Map(); clearPendingAttachments();
+      } },
+      publish: snapshot => setDirectInputs(current => [...current.filter(item => item.id !== snapshot.id), snapshot]),
+    });
     onError?.("");
     setLoading(true);
     // 预填与心跳期同一文案：走 streamingText → currentAssistantEffective 那条现成渲染路径，
@@ -6715,17 +6732,15 @@ function ChatConversationPanel({
     setStreamingText("Thinking ...");
     setCurrentAssistantBlocks([]);
     setStreamStatus("thinking");
-    const optimisticMeta = { timestamp: new Date().toISOString(), client_msg_id: clientMessageId };
-    if (refsSnapshot.length > 0) optimisticMeta.flops_refs = refsSnapshot;
     // 发送是用户主动行为：本次消息变化无条件贴底（loading 此刻已 true，否则会落到「距底<100」的流式
     // 跟随判断，而新用户气泡刚撑高 scrollHeight → 判为不在底部 → 不滚）
     forceSnapOnceRef.current = true;
-    // 留住引用：服务端以「已有 run 在跑」拒收时要按身份撤掉这条乐观气泡（转入待发队列）。
-    const optimisticUserMsg = { role: "user", content: userMessage, metadata: optimisticMeta };
-    setMessages((prev) => [...prev, optimisticUserMsg]);
+
+    // The direct-input projection survives canonical hydration until its ID is delivered.
 
     let session = null;
     let acceptedOnly = false;
+    let inputAccepted = false;
     try {
       const abortController = new AbortController();
       currentStreamAbortRef.current = abortController;
@@ -6773,18 +6788,18 @@ function ChatConversationPanel({
       currentStreamSessionRef.current = session;
       const wrapOnEvent = (eventPayload) => {
         if (eventPayload?.accepted_only) acceptedOnly = true;
-        if (eventPayload?.type === 'input_accepted' && eventPayload.receipt?.client_msg_id === clientMessageId
-          && !hasOverride && (composerRef.current?.getText() || '').trim() === textPart
-          && JSON.stringify(composerRef.current?.getRefKeys() || []) === JSON.stringify(editorRefKeys)) {
-          composerRef.current?.clear();
-          refDataByKeyRef.current = new Map();
-          clearPendingAttachments();
+        if (eventPayload?.type === 'input_accepted' && eventPayload.receipt?.client_msg_id === clientMessageId) {
+          inputAccepted = true;
+          setDirectInputs(current => current.map(item => item.id === clientMessageId
+            ? { ...item, pending: false, local_pending: false } : item));
         }
 
         if (sendingFromWelcome && eventPayload && typeof eventPayload === "object") {
           const cidFromEvent = String(eventPayload.conversation_id || "").trim();
           if (cidFromEvent && !assignedCidRef.current) {
             assignedCidRef.current = cidFromEvent;
+            setDirectInputs(current => current.map(item => item.id === clientMessageId
+              ? { ...item, conversation_id: cidFromEvent } : item));
             try {
               onConversationCreated?.(cidFromEvent, {
                 boundAgentId: String(welcomeBoundAgentId || "").trim(),
@@ -6805,12 +6820,13 @@ function ChatConversationPanel({
             ...(sendingFromWelcome ? {} : { conversation_id: panelId }),
             initialPayload: {
               client_msg_id: clientMessageId,
+              direct_input: true,
               message: userMessage,
               ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
               ...(sendingFromWelcome && String(welcomeBoundAgentId || "").trim()
                 ? { bound_agent_id: String(welcomeBoundAgentId).trim() }
                 : {}),
-              ...(thinkingStrength ? { thinking_strength: thinkingStrength } : {}),
+              ...(sendThinkingStrength ? { thinking_strength: sendThinkingStrength } : {}),
             },
           },
           wrapOnEvent,
@@ -6851,11 +6867,13 @@ function ChatConversationPanel({
       // 后台对齐 canonical（不 await、不堵输入）。挂起态保留本地 awaiting 卡，跳过 hydrate。
       if (!suspendedSend) hydrateInBackground();
     } catch (e) {
+      if (!inputAccepted) setDirectInputs(current => current.map(item => item.id === clientMessageId
+        ? { ...item, pending: false, local_pending: true } : item));
       if (e?.name === "AbortError" && manualStopRef.current) {
         /* stop handler */
       } else if (isRunAlreadyActiveError(e) && String(panelId || "").trim()) {
         // 服务端已有 run 在跑而本面板没在跟（对账漏网的兜底）：这不是用户的错，不弹红气泡。
-        // 与「agent 在跑时发送」同一语义——转入待发队列（由那个 run 的收束点按序消费），撤掉乐观气泡，
+        // 服务端排队等待当前 run 收束；本次直发的可见位置仍保留在对话流，
         // 并立刻按服务端真值对账把面板接回正在跑的 run（输入框随之进入排队态）。
         setStreamingText("");
         setCurrentAssistantBlocks([]);
@@ -6870,6 +6888,7 @@ function ChatConversationPanel({
             const data = await coreApi.enqueueSendQueue({
               conversation_id: cidForQueue,
               client_msg_id: clientMessageId,
+              direct_input: true,
               message: userMessage,
               ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
             });
@@ -6877,7 +6896,8 @@ function ChatConversationPanel({
             setSendQueue((q) => [
               ...q,
               {
-                id: data?.id || `tmp-${Date.now()}`,
+                id: data?.id || clientMessageId,
+                direct_input: true,
                 content: queuedContent,
                 text: extractQueueText(queuedContent),
                 refs: refsSnapshot,
@@ -6890,7 +6910,7 @@ function ChatConversationPanel({
           }
         }
         if (queued) {
-          setMessages((prev) => prev.filter((m) => m !== optimisticUserMsg));
+          setDirectInputs(current => current.map(item => item.id === clientMessageId ? { ...item, pending: false, local_pending: false } : item));
         } else {
           // 连队列都进不去：退回原来的报错表现，气泡留着让用户能复制重发。
           setMessages((prev) => [...prev, { role: "error", content: e.message || String(e) }]);
@@ -7302,11 +7322,14 @@ function ChatConversationPanel({
         const data = await coreApi.getSendQueue(id);
         if (String(panelId || "").trim() !== id) return;
         const items = Array.isArray(data?.items) ? data.items : [];
-        setSendQueue(
+        setSendQueue(current => reconcilePendingPresentation(
           items.filter(isPendingInput).map((m) => ({
             id: m?.id,
             local_pending: Boolean(m?.local_pending),
             state: m?.state,
+            thinking_strength: m?.thinking_strength,
+            direct_input: m?.direct_input || m?.metadata?.supersede_suspension,
+            metadata: m?.metadata,
             // content 原样留着：穿插乐观钉 / 兜底续发要按原样（含图片段）重发，不能只剩文本
             content: normalizeQueueContent(m?.content),
             text: m?.state === "waiting_key" ? "等待密钥，解锁后继续投递" : extractQueueText(m?.content),
@@ -7314,7 +7337,8 @@ function ChatConversationPanel({
             refs: extractQueueRefs(m?.metadata),
             attachments: extractQueueAttachments(m?.content),
           })),
-        );
+          current,
+        ));
       } catch {
         /* ignore */
       }
@@ -7339,7 +7363,7 @@ function ChatConversationPanel({
     const refsSnapshot = editorRefKeys
       .map((k) => refDataByKeyRef.current.get(k))
       .filter((r) => r && typeof r === "object");
-    const queueableRaw = isOverride ? [] : getQueueableImageAttachments(pendingAttachments);
+    const queueableRaw = isOverride ? [] : pendingAttachments.filter(a => a.status === "ready" && a.cosUrl);
     const queueableImages = getReadyAttachmentsForSend(queueableRaw);
     if (!editorText && refsSnapshot.length === 0 && queueableImages.length === 0) return;
     // 空正文 + 有图时 buildChatOutboundMessage 会补一句默认引导语 → 队列条目展示的正文取回它，
@@ -7349,17 +7373,13 @@ function ChatConversationPanel({
     const queuedAttachments = extractQueueAttachments(outbound);
     queueSubmitPendingRef.current = true;
     const tempId = crypto.randomUUID();
-    setSendQueue((q) => [
-      ...q,
-      {
-        id: tempId,
-        content: outbound,
-        text: queuedText,
-        refs: refsSnapshot,
-        attachments: queuedAttachments,
-        pending: true,
-      },
-    ]);
+    startInputPresentation({ id: tempId, content: outbound, refs: refsSnapshot, conversationId: id, direct: false,
+      clearComposer: () => { if (!isOverride) {
+        composerRef.current?.clear?.(); refDataByKeyRef.current = new Map();
+        removePendingAttachmentsByIds(queueableRaw.map(a => a.id));
+      } },
+      publish: snapshot => setSendQueue(q => [...q, { ...snapshot, text: queuedText, attachments: queuedAttachments }]),
+    });
 
     try {
       const data = await coreApi.enqueueSendQueue({
@@ -7369,14 +7389,6 @@ function ChatConversationPanel({
         ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
       });
       const newId = data?.id;
-      if (!isOverride && panelIdRef.current === id
-        && (composerRef.current?.getText() || '').trim() === editorText
-        && JSON.stringify(composerRef.current?.getRefKeys() || []) === JSON.stringify(editorRefKeys)) {
-        composerRef.current?.clear?.();
-        refDataByKeyRef.current = new Map();
-        // 只清掉被带进队列的图片；非图片附件（服务端入队会丢）留在待发行里随下次真实发送走
-        removePendingAttachmentsByIds(queueableRaw.map((a) => a.id));
-      }
       setSendQueue((q) =>
         q.map((it) =>
           it.id === tempId
@@ -8995,7 +9007,7 @@ function ChatConversationPanel({
               panelId={panelId}
               onRequestCloseTab={onRequestCloseTab}
               bootLoading={bootLoading}
-              messages={messages}
+              messages={inputPresentation.messages}
               messageKeyOffset={
                 messageWindowMeta && Number.isFinite(messageWindowMeta.viewStart)
                   ? messageWindowMeta.viewStart
@@ -9064,9 +9076,12 @@ function ChatConversationPanel({
           <div className="chat-composer-chrome-parent">
             <div className="chat-composer-chrome">
               <div className="chat-input-container">
-                {sendQueue.length > 0 ? (
+                {inputPresentation.retries.map(item => <button key={item.id} type="button"
+                  disabled={loading} onClick={() => handleSendMessage(null, { overrideContent: item.content, overrideText: extractQueueText(item.content), overrideRefs: item.refs || item.metadata?.flops_refs || [], clientMsgId: item.id, thinkingStrength: item.thinking_strength })}>
+                  发送未确认，重试</button>)}
+                {inputPresentation.queue.length > 0 ? (
                   <div className="send-queue" aria-label="待发消息队列">
-                    {sendQueue.map((it) => (
+                    {inputPresentation.queue.map((it) => (
                       <div
                         key={it.id}
                         className={`send-queue-item${it.pending ? " send-queue-item--pending" : ""}`}
