@@ -7172,9 +7172,16 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
     0 0 32px color-mix(in srgb, var(--color-text, #111111) 5%, transparent);
 }
 html[data-theme="dark"] .cobrowser-bar .browser-tab.is-active {
-  box-shadow:
-    0 0 20px rgba(0, 0, 0, 0.5),
-    0 0 1px rgba(0, 0, 0, 0.55);
+  /* Match cocoder-search-tab--active's 14% white lift, resolved against
+     the track so the capsule stays distinct even when shadows are clipped. */
+  background: color-mix(in srgb, var(--cobrowser-tabs-track-bg) 86%, #fff);
+  color: var(--color-text, #ededed);
+  border-color: color-mix(in srgb, var(--cobrowser-tabs-track-bg) 80%, #fff);
+  box-shadow: none;
+}
+html[data-theme="dark"] .cobrowser-bar .browser-tab:not(.is-active):hover {
+  /* Hover is deliberately weaker than the persistent selected state. */
+  background: color-mix(in srgb, var(--cobrowser-tabs-track-bg) 94%, #fff);
 }
 /* 关闭键改圆形，对齐 .cowriter-doc-tab-segment-dismiss 的圆钮观感 */
 .cobrowser-bar .browser-tab-close {
@@ -7189,6 +7196,10 @@ html[data-theme="dark"] .cobrowser-bar .browser-tab.is-active {
 }
 html[data-theme="dark"] .cobrowser-bar .browser-tab-close:hover {
   background: color-mix(in srgb, color-mix(in srgb, var(--color-bg) 72%, var(--color-border)), #fff 12%);
+}
+html[data-theme="dark"] .cobrowser-bar .browser-tab.is-active .browser-tab-close:hover {
+  /* Beat the more-specific light-theme active/close rule (10% black). */
+  background: color-mix(in srgb, color-mix(in srgb, var(--cobrowser-tabs-track-bg) 86%, #fff) 88%, #fff);
 }
 
 /* ── 关闭动画：变暗 + 收窄消失（对齐 Chrome 关标签的手感）──────────────────────────
