@@ -804,9 +804,9 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
       case 'task-event': {
         const tmsg = messages[row.i];
         if (!tmsg || tmsg.role !== 'task_event') return null;
-        const tid = tmsg.task_event && tmsg.task_event.task_id ? String(tmsg.task_event.task_id) : '';
+        const messageId = tmsg._msg_id;
         const onReprocess =
-          tid && typeof requestReprocess === 'function' ? () => requestReprocess(tid) : undefined;
+          messageId && typeof requestReprocess === 'function' ? () => requestReprocess(messageId) : undefined;
         return (
           <TaskEventCard
             taskEvent={tmsg.task_event}

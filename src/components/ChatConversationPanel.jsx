@@ -1,4 +1,4 @@
-import { createRegenerateRequest, regenerateRequestBody } from '../utils/regenerateRequest.mjs';
+import { createRegenerateRequest, regenerateRequestBody, findRegenerateTarget } from '../utils/regenerateRequest.mjs';
 import { insertExternalReferenceIntoComposer } from "../utils/insertExternalReference";
 import '../flops-chat-ui/conversationReferences.css';
 import { ConversationReferencesProvider } from "../flops-chat-ui/ConversationReferences.jsx";
@@ -795,8 +795,8 @@ function ChatConversationPanel({
    *  用户以为卡死（web 有响应式 effect 故正常）。 */
   const [pendingSafetyReview, setPendingSafetyReview] = useState(null);
   const [rawServerMessages, setRawServerMessages] = useState([]);
-  /** 重新回复非最新 user 命中 server 409 安全闸时弹的自定义确认 modal；null = 关闭。
-   *  shape: { detail, afterUserIndex, editedPayload } */
+  /** 重新回复会删除后续独立 user 时，server 409 安全闸触发自定义确认 modal；null = 关闭。
+   *  shape: { detail, request } */
   const [regenConfirmRequest, setRegenConfirmRequest] = useState(null);
   // 消息详情弹窗：null 关闭；右键「显示消息详情」时置为该本地消息对象（含 llmCalls）
   const [messageDetailsTarget, setMessageDetailsTarget] = useState(null);
@@ -6930,16 +6930,26 @@ function ChatConversationPanel({
       return;
     }
     if (!panelId || request.convId !== panelId || !coreApi?.runtimeBaseUrl) return;
-    const { message: editedMessage, flops_refs: editedFlopsRefs,
-      regenerate_after_task_id: reprocessTaskId = '' } = request.payload;
-    const afterUserIndex = request.payload.after_user_index - (messageWindowMeta?.userCountBefore || 0);
+    const { message: editedMessage, flops_refs: editedFlopsRefs } = request.payload;
     // 内部 confirm-retry 路径豁免 loading bail：外层 catch 把 loading 清掉了但闭包里
     // loading 还是 true（state 异步未刷新），不豁免就被这行直接 return 掉。
     if (editedMessage === undefined && loading && !confirmNonLatestRegenerate) return;
-    const targetUser = messages.filter(m => m.role === 'user' && !m.isMeta)[afterUserIndex];
-    if (!confirmNonLatestRegenerate && !reprocessTaskId && flopsRefsUnavailable(targetUser?.metadata)) {
-      onError?.(FLOPS_REFS_UNAVAILABLE_TEXT);
-      return;
+    let keepThroughIdx = -1;
+    if (!confirmNonLatestRegenerate) {
+      try {
+        keepThroughIdx = findRegenerateTarget(messages, request, messageWindowMeta?.userCountBefore || 0);
+      } catch (error) {
+        onError?.(error.message);
+        return;
+      }
+      if (keepThroughIdx < 0) {
+        onError?.('重新回答目标不在当前窗口，请重新加载后重试');
+        return;
+      }
+      if (flopsRefsUnavailable(messages[keepThroughIdx]?.metadata)) {
+        onError?.(FLOPS_REFS_UNAVAILABLE_TEXT);
+        return;
+      }
     }
 
     // 计时起点：编辑后重发（edit & resend）语义上等同一次新发送 → chat 口径开表。所有 early-return guard
@@ -6952,29 +6962,6 @@ function ChatConversationPanel({
     }
 
     if (!confirmNonLatestRegenerate) setMessages((prev) => {
-      let keepThroughIdx = -1;
-      if (reprocessTaskId) {
-        for (let i = 0; i < prev.length; i++) {
-          const m = prev[i];
-          if (m?.role === "task_event" && m?.task_event && m.task_event.task_id === reprocessTaskId) {
-            keepThroughIdx = i;
-            break;
-          }
-        }
-      } else {
-        // afterUserIndex 数的是非 isMeta user（跟 server / VirtualMessageList 口径一致）
-        let userCount = 0;
-        for (let i = 0; i < prev.length; i++) {
-          if (prev[i].role === "user" && !prev[i].isMeta) {
-            userCount++;
-            if (userCount === afterUserIndex + 1) {
-              keepThroughIdx = i;
-              break;
-            }
-          }
-        }
-      }
-      if (keepThroughIdx < 0) return prev;
       const sliced = prev.slice(0, keepThroughIdx + 1);
       if (editedMessage === undefined) return sliced;
       return sliced.map((m, i) => {
@@ -7683,11 +7670,11 @@ function ChatConversationPanel({
       userCountBefore: messageWindowMeta?.userCountBefore || 0, thinkingStrength,
     }));
   }, [panelId, messageWindowMeta?.userCountBefore, thinkingStrength]);
-  const requestReprocess = useCallback((taskId) => {
-    const tid = typeof taskId === 'string' ? taskId.trim() : '';
-    if (!tid) return;
+  const requestReprocess = useCallback((messageId) => {
+    const mid = typeof messageId === 'string' ? messageId.trim() : '';
+    if (!mid) return;
     void handleRegenerateRef.current?.(createRegenerateRequest({
-      convId: panelId, reprocessTaskId: tid, thinkingStrength,
+      convId: panelId, reprocessMessageId: mid, thinkingStrength,
     }));
   }, [panelId, thinkingStrength]);
 
