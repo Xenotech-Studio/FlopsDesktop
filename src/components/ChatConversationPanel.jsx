@@ -6719,7 +6719,7 @@ function ChatConversationPanel({
       ? override.thinkingStrength : thinkingStrength;
     const clientMessageId = override?.clientMsgId || crypto.randomUUID();
     startInputPresentation({ id: clientMessageId, content: userMessage, refs: refsSnapshot,
-      conversationId: panelId, direct: true, thinkingStrength: sendThinkingStrength,
+      conversationId: panelId, direct: true, thinkingStrength: sendThinkingStrength, historyLength: override?.historyLength ?? messages.length,
       clearComposer: () => { if (!hasOverride) {
         composerRef.current?.clear(); refDataByKeyRef.current = new Map(); clearPendingAttachments();
       } },
@@ -9077,7 +9077,7 @@ function ChatConversationPanel({
             <div className="chat-composer-chrome">
               <div className="chat-input-container">
                 {inputPresentation.retries.map(item => <button key={item.id} type="button"
-                  disabled={loading} onClick={() => handleSendMessage(null, { overrideContent: item.content, overrideText: extractQueueText(item.content), overrideRefs: item.refs || item.metadata?.flops_refs || [], clientMsgId: item.id, thinkingStrength: item.thinking_strength })}>
+                  disabled={loading} onClick={() => handleSendMessage(null, { overrideContent: item.content, overrideText: extractQueueText(item.content), overrideRefs: item.refs || item.metadata?.flops_refs || [], clientMsgId: item.id, thinkingStrength: item.thinking_strength, historyLength: item.history_length })}>
                   发送未确认，重试</button>)}
                 {inputPresentation.queue.length > 0 ? (
                   <div className="send-queue" aria-label="待发消息队列">
