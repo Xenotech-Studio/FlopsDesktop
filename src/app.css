@@ -7161,6 +7161,15 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
 .cobrowser-bar .browser-tab:not(.is-active):hover {
   color: var(--color-text, #262626);
 }
+/* Pin inactive dark titles to the sidebar palette instead of inherited tokens. */
+html[data-theme="dark"] .cobrowser-bar .browser-tab:not(.is-active),
+html[data-theme="dark"] .cobrowser-bar .browser-tab:not(.is-active) .browser-tab-label {
+  color: #919191;
+}
+html[data-theme="dark"] .cobrowser-bar .browser-tab:not(.is-active):hover,
+html[data-theme="dark"] .cobrowser-bar .browser-tab:not(.is-active):hover .browser-tab-label {
+  color: #ededed;
+}
 .cobrowser-bar .browser-tab.is-active {
   background: var(--color-bg, #fff);
   color: var(--color-text-strong, #171717);
