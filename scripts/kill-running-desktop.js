@@ -10,6 +10,12 @@ const DEV_MARKER = "--flops-development-instance";
 const FORCE = process.argv.slice(2).includes("--force");
 const RUNTIME_PORT = Number(process.env.FLOPS_RUNTIME_PORT) || 18300;
 
+// 独立 fullscreen 测试不启动 Desktop/core，不能阻塞开发启动，也不能被清场。
+function isIsolatedFullscreenTest(command) {
+  return /(?:^|\s)(?:\S*[\\/])?scripts[\\/]test-cobrowser-fullscreen\.js(?:\s|$)/.test(command) &&
+    /(?:^|\s)--user-data-dir=\/tmp\/flops-probe-[^\s]+(?:\s|$)/.test(command);
+}
+
 function run(cmd, args) {
   try {
     return execFileSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
@@ -32,7 +38,7 @@ function parseWindowsProcesses(raw) {
     return (Array.isArray(parsed) ? parsed : [parsed]).map((entry) => ({
       pid: Number(entry.ProcessId),
       command: entry.CommandLine || "FlopsDesktop.exe",
-    }));
+    })).filter((entry) => !isIsolatedFullscreenTest(entry.command));
   } catch (_) {
     return [];
   }
@@ -46,7 +52,7 @@ function parseDarwinProcesses(raw) {
     const isPackaged = command.includes("FlopsDesktop.app/Contents/MacOS/FlopsDesktop");
     const isRepositoryDev = command.includes("/FlopsDesktop/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron");
     const isDesktop = isPackaged || isRepositoryDev;
-    if (!isDesktop || command.includes(" --type=")) return [];
+    if (!isDesktop || command.includes(" --type=") || isIsolatedFullscreenTest(command)) return [];
     return [{ pid: Number(match[1]), command }];
   });
 }
