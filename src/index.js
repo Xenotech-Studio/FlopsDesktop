@@ -27,6 +27,7 @@ import "./app.css";
 import "./flops-chat-ui/chat-ui.css";
 import "./cowriter-desktop.css";
 import "./theme-desktop.css";
+import "./composer-software-rendering.css";
 import changelogData from "./changelog.json";
 import { formatAgentDisplayLabel, resolveNewConversationAgentId } from "./utils/agentDisplay.js";
 import { setFlowdocRemoteBase } from "./apis/file_to_url.js";
@@ -39,6 +40,7 @@ import { reconcilePinTabSelection } from "./utils/pinTabSelection.js";
 import { refreshPinTabMetadata } from "./utils/pinTabMetadata.js";
 import { lsGet, lsSet, lsGetJSON, lsSetJSON, LS_KEYS } from "./lib/localSettings.js";
 import * as composerPerfDebug from "./lib/composerPerfDebug.js";
+import { initComposerRendering } from "./lib/composerRendering.js";
 import { decryptConvListTitles } from "./lib/convTitleDecrypt.js";
 import { createRuntimeInfoStore } from "./lib/runtimeInfoStore.js";
 
@@ -47,6 +49,7 @@ installClientCompat();
 
 // composer 性能诊断：恢复上次持久化的采样开关（默认关闭），见 lib/composerPerfDebug.js
 composerPerfDebug.initComposerPerfDebugFromStorage();
+initComposerRendering();
 
 // Desktop GUI 不再依赖 JS SDK；所有原本走 SDK 的操作（改密 / 会话 / 资料 / 头像 / 拉别人信息）
 // 都迁到 IPC → python_core (window.flopsCore.*)。本地 token 只保存在 core 的 session store。
