@@ -1,3 +1,4 @@
+import { injectionBlocks, reconcileInjections } from "../utils/injectionIdentity.mjs";
 import { resolveRegenerateAnchor } from '../utils/regenerateRequest.mjs';
 import { Fragment, useMemo, useState, useEffect, useCallback, forwardRef, useImperativeHandle } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
@@ -768,9 +769,11 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
 
   function renderLiveInjections(keyPrefix) {
     if (!Array.isArray(liveInjections) || liveInjections.length === 0) return null;
+    const pending = reconcileInjections(liveInjections,
+      [...injectionBlocks(messages), ...(streamBlocks || []), ...(currentAssistantBlocks || [])]);
     return (
       <div className="stream-live-injections">
-        {liveInjections.map((inj, i) =>
+        {pending.map((inj, i) =>
           renderBlock(
             // content 优先（穿插的可能是含图片段的多模态数组，块渲染器自己抽 text）
             { type: 'user_injection', content: inj.content ?? inj.text, arrival: 'injection' },

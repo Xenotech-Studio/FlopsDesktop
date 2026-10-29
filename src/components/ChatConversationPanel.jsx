@@ -1,3 +1,4 @@
+import { injectionBlocks, reconcileInjections } from "../utils/injectionIdentity.mjs";
 import { startInputPresentation, projectInputPresentation, reconcilePendingPresentation } from '../utils/inputPresentation.mjs';
 import { cancelAndRefreshInput, isPendingInput } from '../utils/queueCancellation.mjs';
 import { mergeDeliveredInput } from '../utils/inputOutbox.mjs';
@@ -6027,10 +6028,8 @@ function ChatConversationPanel({
         onConversationMetaUpdate: (...a) => resumeStreamCbRef.current.onConversationMetaUpdate?.(...a),
         setStreamStatus,
         setCurrentAssistantBlocks,
-        onUserInjection: (content) => {
-          // content 可能是多模态数组：按抽出的文本比对，别拿数组去和钉子的 text 比（永不相等 → 钉不掉）
-          const _uiText = extractQueueText(content);
-          setLiveInjections((p) => p.filter((it) => it.text !== _uiText));
+        onUserInjection: (event) => {
+          setLiveInjections((p) => reconcileInjections(p, [event]));
         },
         onSendQueueTrigger: ({ assistantBlocks, assistantText, content, metadata }) => {
           // 定格当前 assistant 回合 + 加 user trigger 气泡 + 移除已消费待发条（done 再 re-fetch 纠正）
@@ -6752,10 +6751,8 @@ function ChatConversationPanel({
         onConversationMetaUpdate,
         setStreamStatus,
         setCurrentAssistantBlocks,
-        onUserInjection: (content) => {
-          // content 可能是多模态数组：按抽出的文本比对，别拿数组去和钉子的 text 比（永不相等 → 钉不掉）
-          const _uiText = extractQueueText(content);
-          setLiveInjections((p) => p.filter((it) => it.text !== _uiText));
+        onUserInjection: (event) => {
+          setLiveInjections((p) => reconcileInjections(p, [event]));
         },
         onSendQueueTrigger: ({ assistantBlocks, assistantText, content, metadata }) => {
           // 定格当前 assistant 回合 + 加 user trigger 气泡 + 移除已消费待发条（done 再 re-fetch 纠正）
@@ -7023,10 +7020,8 @@ function ChatConversationPanel({
         onConversationMetaUpdate,
         setStreamStatus,
         setCurrentAssistantBlocks,
-        onUserInjection: (content) => {
-          // content 可能是多模态数组：按抽出的文本比对，别拿数组去和钉子的 text 比（永不相等 → 钉不掉）
-          const _uiText = extractQueueText(content);
-          setLiveInjections((p) => p.filter((it) => it.text !== _uiText));
+        onUserInjection: (event) => {
+          setLiveInjections((p) => reconcileInjections(p, [event]));
         },
         onSendQueueTrigger: ({ assistantBlocks, assistantText, content, metadata }) => {
           // 定格当前 assistant 回合 + 加 user trigger 气泡 + 移除已消费待发条（done 再 re-fetch 纠正）
@@ -7157,10 +7152,8 @@ function ChatConversationPanel({
         onConversationMetaUpdate,
         setStreamStatus,
         setCurrentAssistantBlocks,
-        onUserInjection: (content) => {
-          // content 可能是多模态数组：按抽出的文本比对，别拿数组去和钉子的 text 比（永不相等 → 钉不掉）
-          const _uiText = extractQueueText(content);
-          setLiveInjections((p) => p.filter((it) => it.text !== _uiText));
+        onUserInjection: (event) => {
+          setLiveInjections((p) => reconcileInjections(p, [event]));
         },
         onSendQueueTrigger: ({ assistantBlocks, assistantText, content, metadata }) => {
           // 定格当前 assistant 回合 + 加 user trigger 气泡 + 移除已消费待发条（done 再 re-fetch 纠正）
@@ -7523,14 +7516,13 @@ function ChatConversationPanel({
       });
       const newId = data?.id;
       if (!newId) throw new Error("enqueue returned no id");
+      setLiveInjections((p) => p.map((it) => (it.id === tempId ? { ...it, id: newId, client_msg_id: newId } : it)));
       try {
         await coreApi.injectSendQueueItem({ conversationId: id, itemId: newId });
-        // 对齐乐观钉 id → 真实 id（去重靠 text，此处仅保持一致）
-        setLiveInjections((p) => p.map((it) => (it.id === tempId ? { ...it, id: newId } : it)));
       } catch {
         // 穿插失败（如 run 恰好结束 → 409）：条目仍安全留在待发队列 → 撤乐观钉、落回待发队列 UI，
         // 交由续发/兜底发出，不丢消息。
-        setLiveInjections((p) => p.filter((it) => it.id !== tempId));
+        setLiveInjections((p) => p.filter((it) => it.id !== tempId && it.id !== newId));
         setSendQueue((q) => [
           ...q,
           {
@@ -7595,20 +7587,7 @@ function ChatConversationPanel({
   useEffect(() => {
     setLiveInjections((prev) => {
       if (prev.length === 0) return prev;
-      const persisted = new Set();
-      for (const m of messages) {
-        if (m && m.role === "assistant" && Array.isArray(m.blocks)) {
-          for (const b of m.blocks) {
-            if (b && b.type === "user_injection") {
-              // 持久化块的 content 也可能是多模态数组 → 同样按抽出的文本比对
-              persisted.add(extractQueueText(b.content));
-            }
-          }
-        }
-      }
-      if (persisted.size === 0) return prev;
-      const next = prev.filter((it) => !persisted.has(it.text));
-      return next.length === prev.length ? prev : next;
+      return reconcileInjections(prev, injectionBlocks(messages));
     });
   }, [messages]);
 

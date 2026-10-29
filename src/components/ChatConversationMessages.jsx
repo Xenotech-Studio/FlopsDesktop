@@ -1,3 +1,4 @@
+import { injectionText, withoutPersistedInjections } from "../utils/injectionIdentity.mjs";
 import { resolveRegenerateAnchor } from '../utils/regenerateRequest.mjs';
 import React, { Fragment, memo, useCallback, useMemo } from "react";
 import {
@@ -250,16 +251,9 @@ function ChatConversationMessagesInner({
         );
       }
       if (block.type === "user_injection") {
-        const _uiText =
-          typeof block.content === "string"
-            ? block.content
-            : Array.isArray(block.content)
-              ? block.content
-                  .filter((p) => p && p.type === "text" && typeof p.text === "string")
-                  .map((p) => p.text)
-                  .join("")
-              : "";
-        return (
+        const _uiText = injectionText(block);
+      if (!_uiText) return null;
+      return (
           <div key={`${keyPrefix}-userinj-${blockIdx}`} className="user-injection-inline">
             <span className="user-injection-tag">穿插</span>
             <span className="user-injection-text">{_uiText}</span>
@@ -403,8 +397,8 @@ function ChatConversationMessagesInner({
           loading={loading}
           streaming={loading}
           streamingFromResume={streamingFromResume}
-          currentAssistantBlocks={currentAssistantEffective}
-          streamBlocks={streamBlocksEffective}
+          currentAssistantBlocks={withoutPersistedInjections(currentAssistantEffective, messages)}
+          streamBlocks={withoutPersistedInjections(streamBlocksEffective, messages)}
           liveInjections={liveInjections}
           streamStatusLabel={streamStatusLabel}
           assistantBubbleName="Flops"

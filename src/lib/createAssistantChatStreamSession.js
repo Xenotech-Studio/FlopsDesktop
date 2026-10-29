@@ -1,3 +1,4 @@
+import { upsertInjection } from "../utils/injectionIdentity.mjs";
 import { mergeDocumentBlocks } from "../flops-chat-ui";
 import { saveDocumentToFlowdoc } from "./flowdocApi.js";
 import {
@@ -375,14 +376,11 @@ export function createAssistantChatStreamSession({
     }
     if (eventPayload.type === "user_injection") {
       // P2 用户「立刻穿插」：内联进当前流式工作块，并回调上层撤掉乐观钉
-      localAssistantBlocks = [
-        ...localAssistantBlocks,
-        { type: "user_injection", content: eventPayload.content, arrival: "injection" },
-      ];
+      localAssistantBlocks = upsertInjection(localAssistantBlocks, eventPayload);
       syncBlocks();
       if (typeof onUserInjection === "function") {
         try {
-          onUserInjection(eventPayload.content);
+          onUserInjection(eventPayload);
         } catch {
           /* ignore */
         }
