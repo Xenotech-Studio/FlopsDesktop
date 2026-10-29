@@ -99,7 +99,7 @@ export function serverMessageToLocal(msg, inheritedMetadata) {
     if (rawUserMessageIsMetaOnly(msg)) return null;
     // 旧 system 消息只补时间/设备；不能覆盖掉 Ref 明文或解密错误状态。
     const metadata = inheritedMetadata ? { ...(msg.metadata || {}), ...inheritedMetadata } : (msg.metadata || null);
-    return { role: "user", content, metadata, _msg_id: msg._msg_id ?? null };
+    return { role: "user", content, metadata, _msg_id: msg._msg_id ?? null, arrival: msg.arrival ?? null };
   }
   if (role === "assistant") {
     const text = typeof rawContent === "string" ? rawContent : "";
@@ -108,6 +108,7 @@ export function serverMessageToLocal(msg, inheritedMetadata) {
       role: "assistant",
       content: text,
       blocks: [{ type: "text", content: text }],
+      _msg_id: msg._msg_id ?? null,
       run_id: msg.run_id ?? null,
       ...(llm ? { llmCalls: [llm] } : null),
       // TTS 落库音频（metadata.audio）随消息带过来，供回放按钮读取；不带过来则 msg.metadata.audio 恒 undefined
@@ -219,6 +220,7 @@ export function coalesceAssistantTurn(messages) {
     role: "assistant",
     content: fullContent || "(empty)",
     blocks: mergedBlocks,
+    _msg_id: [...messages].reverse().find(m => m.role === 'assistant' && m._msg_id)?._msg_id ?? null,
     run_id: groupRunId,
     reasoning_content: reasoningRaw || null,
     reasoning_seconds: reasoningSeconds,

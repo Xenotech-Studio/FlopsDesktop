@@ -6964,7 +6964,7 @@ function ChatConversationPanel({
         onError?.(error.message);
         return;
       }
-      if (keepThroughIdx < 0) {
+      if (keepThroughIdx < 0 && !request.payload.regenerate_reply_message_id) {
         onError?.('重新回答目标不在当前窗口，请重新加载后重试');
         return;
       }
@@ -7677,9 +7677,11 @@ function ChatConversationPanel({
 
   const handleRegenerateRef = useRef(handleRegenerate);
   handleRegenerateRef.current = handleRegenerate;
-  const requestRegenerate = useCallback((afterUserIndex, editedMessage) => {
+  const requestRegenerate = useCallback((target, editedMessage) => {
     void handleRegenerateRef.current?.(createRegenerateRequest({
-      convId: panelId, afterUserIndex, editedPayload: editedMessage,
+      convId: panelId,
+      ...(typeof target === 'object' ? { replyMessageId: target.replyMessageId } : { afterUserIndex: target }),
+      editedPayload: editedMessage,
       userCountBefore: messageWindowMeta?.userCountBefore || 0, thinkingStrength,
     }));
   }, [panelId, messageWindowMeta?.userCountBefore, thinkingStrength]);
