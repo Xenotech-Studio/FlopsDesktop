@@ -154,7 +154,7 @@ function ChatConversationMessagesInner({
     return -1;
   }, [messages]);
 
-  // 末条是 assistant 才允许"继续生成"（与 web ChatMessagesThread 同款；按钮 disable 交给 regenDisabled）
+  // 末条是 assistant 才允许"继续生成"（与 web ChatMessagesThread 同款；按钮忙态交给 continueDisabled）
   const canContinueAgentTail =
     messages.length > 0 && messages[messages.length - 1]?.role === "assistant";
   // 继续生成进行中：流式接到最后一条 assistant 内，不另起底部气泡（streaming 在 desktop 即 loading）
