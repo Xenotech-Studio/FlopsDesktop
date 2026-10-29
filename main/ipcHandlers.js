@@ -432,6 +432,8 @@ function registerIpcHandlers(opts) {
     const win = getMainWindow();
     let gpuFeatureStatus = null;
     let gpuBasicInfo = null;
+    let gpuCompleteInfo = null;
+    let gpuInfoError = null;
     try {
       gpuFeatureStatus = app.getGPUFeatureStatus ? app.getGPUFeatureStatus() : null;
     } catch (_e) {
@@ -441,6 +443,12 @@ function registerIpcHandlers(opts) {
       gpuBasicInfo = app.getGPUInfo ? await app.getGPUInfo("basic") : null;
     } catch (_e) {
       gpuBasicInfo = null;
+    }
+    // basic 的 GL/Skia 字段可能是未初始化的默认值，不能据此判断软件渲染。
+    try {
+      gpuCompleteInfo = await app.getGPUInfo("complete");
+    } catch (error) {
+      gpuInfoError = String(error?.message || error);
     }
     let windowInfo = null;
     if (win && !win.isDestroyed()) {
@@ -455,7 +463,7 @@ function registerIpcHandlers(opts) {
       }
     }
     const forceDisableGpuAccel = Boolean(settings.readWindowCloseSetting().forceDisableGpuAccel);
-    return { gpuFeatureStatus, gpuBasicInfo, gpuProcessGoneCount, forceDisableGpuAccel, window: windowInfo };
+    return { gpuFeatureStatus, gpuBasicInfo, gpuCompleteInfo, gpuInfoError, gpuProcessGoneCount, forceDisableGpuAccel, window: windowInfo };
   });
   /** composer 性能诊断：渲染/GPU/主进程的 CPU%、渲染进程内存，轻量轮询用（2s 一拍，见 composerPerfDebug.js）。 */
   ipcMain.handle("app:diag:appMetrics", async () => {

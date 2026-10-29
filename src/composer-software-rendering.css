@@ -1,0 +1,17 @@
+/* 仅在完整 GPU 信息/特性状态确认软件合成时生效。正常 GPU 样式保持原样。 */
+html[data-software-rendering="true"] .composer-pill,
+html[data-software-rendering="true"] .chat-empty-stage .composer-pill:hover,
+html[data-software-rendering="true"] .chat-empty-stage .composer-centered:focus-within .composer-pill,
+html[data-software-rendering="true"] .composer-attach-menu,
+html[data-software-rendering="true"] .composer-mic-menu,
+html[data-software-rendering="true"] .slash-skill-menu {
+  box-shadow: 0 1px 3px rgb(0 0 0 / 12%);
+  transition-property: border-color, background-color;
+}
+
+html[data-software-rendering="true"] .composer-attach-menu,
+html[data-software-rendering="true"] .composer-mic-menu,
+html[data-software-rendering="true"] .slash-skill-menu {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}

@@ -4,11 +4,8 @@ import { lsGet, lsSet, LS_KEYS } from "./localSettings.js";
  * Composer 输入卡顿诊断：默认关闭、零成本。打开后采集——
  *  - 按键→上屏延迟（PerformanceObserver Event Timing，durationThreshold 已是浏览器允许的最小值
  *    16ms，故 count=0 不代表没打字，而是没有按键慢过 16ms；这本身就是有用信号，见 buildDiagnosticsText）
- *    每条样本额外拆出 jsDurationMs（本次按键触发的同步 JS 任务耗时：Slate 模型更新 + React 状态
- *    提交，用 window 捕获阶段监听器起计时、queueMicrotask 收尾——微任务保证在同一 task 内全部
- *    同步/微任务批处理的 React 更新都已提交之后才运行，不依赖具体是哪条更新通道）；
- *    duration - jsDurationMs 近似「JS 之后、上屏之前」的布局/绘制/合成耗时，用来分清是我们的
- *    JS/React 慢还是合成器/GPU 慢。
+ *    按浏览器 processingStart/processingEnd 拆分输入排队、事件处理、处理后等待呈现。
+ *    事件处理含同步布局，不等于全部 React 工作；呈现等待含后续 JS，不等于纯 GPU 耗时。
  *  - 全局 FPS（rAF 采样）+ 主线程长任务（Long Tasks API，固定 50ms 阈值，分「偶发大阻塞」还是
  *    FPS 一直上不去的「持续小开销」）
  *  - IME 组合期间的放大倍数：compositionupdate 原生事件计数（分母，不经 Event Timing——那些事件
@@ -26,8 +23,8 @@ import { lsGet, lsSet, LS_KEYS } from "./localSettings.js";
 const COMPOSER_SELECTOR = ".composer-field--slate";
 const EVENT_DURATION_THRESHOLD_MS = 16; // Event Timing 规范允许的最小 durationThreshold
 const MAX_KEY_SAMPLES = 1500;
-const MAX_FPS_SAMPLES = 3600; // ~60s @ 60fps
-const MAX_RECENT_KEYDOWNS = 60; // 用于把 EventTiming 样本与按键类型/jsDurationMs 对上号的滑动窗口
+const MAX_FPS_SAMPLES = 3600; // 最近 3600 帧，高刷新率下覆盖时间更短
+const MAX_RECENT_KEYDOWNS = 60; // 用于把 EventTiming 样本与按键类型对上号的滑动窗口
 const MAX_LONGTASK_SAMPLES = 500;
 const MAX_APP_METRICS_SAMPLES = 90; // 2s 一次，约 3 分钟
 const APP_METRICS_POLL_MS = 2000;
@@ -152,7 +149,9 @@ function handleEventTimingEntry(entry) {
   const inComposer = isNodeInComposer(entry.target) || Boolean(matched);
   keyLatencyBuf.push({
     duration: entry.duration,
-    jsDurationMs: matched && typeof matched.jsDurationMs === "number" ? matched.jsDurationMs : null,
+    jsDurationMs: Math.max(0, entry.processingEnd - entry.processingStart),
+    inputDelayMs: Math.max(0, entry.processingStart - entry.startTime),
+    presentationDelayMs: Math.max(0, entry.startTime + entry.duration - entry.processingEnd),
     inComposer,
     isStreaming: streamingActive,
     isIme: imeComposing,
@@ -187,15 +186,8 @@ function onGlobalKeydownCapture(e) {
   try {
     if (!isNodeInComposer(e.target)) return;
     keydownTotalCount += 1;
-    const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
-    const record = { ts: e.timeStamp, key: classifyKey(e.key), jsDurationMs: null };
+    const record = { ts: e.timeStamp, key: classifyKey(e.key) };
     recentKeydownsBuf.push(record);
-    // 微任务：同一 task 内所有同步/微任务批处理的 React 更新都已提交之后才会运行（不管 React
-    // 走的是同步 discrete flush 还是微任务 flush，都发生在本 task 的其余微任务之前），
-    // 所以这里量到的是「这次按键触发的全部 JS 工作」，不只是 composer 自己那一小段。
-    queueMicrotask(() => {
-      record.jsDurationMs = (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0;
-    });
   } catch (_e) {
     /* noop */
   }
@@ -405,10 +397,8 @@ export function getComposerPerfReport() {
   const fpsSamples = fpsBuf.toArray();
   const fpsFiltered = (pred) => computeStats(fpsSamples.filter(pred).map((s) => s.fps));
 
-  // jsDurationMs 只在对应的 microtask 已经回填时才有值（几乎总是——PerformanceObserver 的
-  // event 回调本身要等到上屏后才派发，比 microtask 晚得多），没回填的样本不计入这个细分。
-  const withJs = composerSamples.filter((s) => typeof s.jsDurationMs === "number");
-  const paintPipelineValues = withJs.map((s) => Math.max(0, s.duration - s.jsDurationMs));
+  const withJs = composerSamples.filter((s) => Number.isFinite(s.jsDurationMs));
+  const paintPipelineValues = withJs.map((s) => s.presentationDelayMs);
 
   const longTaskSamples = longTaskBuf.toArray();
   const longTaskDurations = longTaskSamples.map((s) => s.duration);
@@ -431,6 +421,7 @@ export function getComposerPerfReport() {
       jsPortion: computeStats(withJs.map((s) => s.jsDurationMs)),
       paintPipelinePortion: computeStats(paintPipelineValues),
       jsSampleCount: withJs.length,
+      inputDelay: computeStats(withJs.map((s) => s.inputDelayMs)),
     },
     fps: {
       overall: computeStats(fpsSamples.map((s) => s.fps)),
@@ -488,11 +479,11 @@ export async function buildComposerDiagnosticsText() {
   const report = getComposerPerfReport();
   const machine = await buildMachineSnapshot();
   const lines = [];
-  lines.push("Flops composer 性能诊断 v1");
+  lines.push("Flops composer 性能诊断 v2");
   lines.push(`导出时间：${new Date().toISOString()}`);
   lines.push(`采样时长：约 ${report.sampledSeconds}s；composer 内按键共 ${report.keydownTotalCount} 次`);
   lines.push("");
-  lines.push("[按键→上屏延迟]（composer 内，Event Timing API；硬性下限 16ms，count=0 代表没有按键慢过 16ms，本身也是信号）");
+  lines.push("[按键→上屏延迟]（composer 内，Event Timing API；下限 16ms，count=0 表示未收到慢事件，也可能 API 不支持或未采到）");
   lines.push(`  总体：${formatLatencyStats(report.keyLatency.overall)}`);
   lines.push(`  流式生成中：${formatLatencyStats(report.keyLatency.streaming)}`);
   lines.push(`  非流式：${formatLatencyStats(report.keyLatency.idle)}`);
@@ -505,18 +496,19 @@ export async function buildComposerDiagnosticsText() {
       : "（无慢按键样本）";
   lines.push(`  慢按键类型分布：${keyTypeStr}`);
   lines.push(
-    `  拆分「我们的 JS/React」vs「之后的布局绘制合成」（仅对上面这些 ≥16ms 的慢样本拆，` +
+    `  按浏览器事件时间戳拆分（v1 捕获微任务口径不可比较；仅 ≥16ms 慢事件，` +
       `样本数 ${report.keyLatency.jsSampleCount}）：`,
   );
-  lines.push(`    JS/React 部分：${formatLatencyStats(report.keyLatency.jsPortion)}`);
-  lines.push(`    之后的布局/绘制/合成部分：${formatLatencyStats(report.keyLatency.paintPipelinePortion)}`);
+  lines.push(`    输入排队：${formatLatencyStats(report.keyLatency.inputDelay)}`);
+  lines.push(`    事件处理（含同步布局，非全部 React 工作）：${formatLatencyStats(report.keyLatency.jsPortion)}`);
+  lines.push(`    处理后等待呈现（含后续 JS/布局/绘制/合成/垂直同步，非纯 GPU 耗时）：${formatLatencyStats(report.keyLatency.paintPipelinePortion)}`);
   lines.push("");
-  lines.push("[FPS]（全局 rAF 采样，越低越卡）");
+  lines.push("[FPS]（最近最多 3600 个 rAF 间隔的瞬时倒数；高刷新率可 >60，非整段平均 FPS）");
   lines.push(`  总体：${formatFpsStats(report.fps.overall)}`);
   lines.push(`  流式生成中：${formatFpsStats(report.fps.streaming)}`);
   lines.push(`  非流式：${formatFpsStats(report.fps.idle)}`);
   lines.push("");
-  lines.push("[主线程长任务]（Long Tasks API，固定 ≥50ms 才算一次；越多说明越接近「偶发大阻塞」而不是「持续小开销」）");
+  lines.push("[主线程长任务]（Long Tasks API ≥50ms；仅保留最近 500 条，累计为这些任务的总时长）");
   lines.push(
     `  次数=${report.longTask.count} 累计阻塞=${report.longTask.totalBlockingMs.toFixed(0)}ms ` +
       `${formatLatencyStats(report.longTask.stats)}`,
@@ -542,7 +534,7 @@ export async function buildComposerDiagnosticsText() {
   lines.push(`  平台：${machine.platform}`);
   lines.push(`  UA：${machine.userAgent}`);
   lines.push(`  CPU 核心数：${machine.hardwareConcurrency ?? "-"}`);
-  lines.push(`  内存(近似 GB)：${machine.deviceMemoryGB ?? "-"}`);
+  lines.push(`  浏览器内存估计(GB，可能封顶为 8，非物理内存)：${machine.deviceMemoryGB ?? "-"}`);
   lines.push(`  devicePixelRatio：${machine.devicePixelRatio}`);
   lines.push(
     `  屏幕：${machine.screen.width}x${machine.screen.height}（可用 ${machine.screen.availWidth}x${machine.screen.availHeight}）`,
@@ -563,8 +555,10 @@ export async function buildComposerDiagnosticsText() {
     if (fsKeys.length === 0) lines.push("    （取不到）");
     for (const k of fsKeys) lines.push(`    - ${k}: ${fs[k]}`);
     if (machine.ipc.gpuBasicInfo) {
-      lines.push(`  GPU 基本信息：${JSON.stringify(machine.ipc.gpuBasicInfo)}`);
+      lines.push(`  GPU 基本信息（仅设备枚举，非实际渲染后端）：${JSON.stringify(machine.ipc.gpuBasicInfo)}`);
     }
+    if (machine.ipc.gpuCompleteInfo) lines.push(`  GPU 完整信息：${JSON.stringify(machine.ipc.gpuCompleteInfo)}`);
+    if (machine.ipc.gpuInfoError) lines.push(`  GPU 完整信息读取失败：${machine.ipc.gpuInfoError}`);
   } else {
     lines.push(`  （未取到主进程 GPU/窗口信息${machine.ipc?.error ? `：${machine.ipc.error}` : ""}）`);
   }
