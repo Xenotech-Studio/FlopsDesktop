@@ -1,3 +1,4 @@
+import { resolveRegenerateAnchor } from '../utils/regenerateRequest.mjs';
 import React, { Fragment, memo, useCallback, useMemo } from "react";
 import {
   mergeDocumentBlocks,
@@ -325,16 +326,16 @@ function ChatConversationMessagesInner({
     (idx) => {
       const msg = messages[idx];
       if (!msg || msg.role !== "error") return null;
-      const afterUserIndexErr = messages.slice(0, idx).filter((m) => m.role === "user").length - 1;
+      const anchor = resolveRegenerateAnchor(messages, idx);
       return (
         <div key={`error-${idx}`} className="chat-error-item">
           <p className="error-message">{msg.content}</p>
-          {afterUserIndexErr >= 0 ? (
+          {anchor ? (
             <div className="markdown-content-toolbar markdown-content-toolbar-end">
               <button
                 type="button"
                 className="markdown-regenerate-btn"
-                onClick={() => requestRegenerate(afterUserIndexErr)}
+                onClick={() => requestRegenerate(anchor)}
                 disabled={!panelId || loading}
                 title="重新回答"
                 aria-label="重新回答"

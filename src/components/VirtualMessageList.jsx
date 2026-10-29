@@ -1,3 +1,4 @@
+import { resolveRegenerateAnchor } from '../utils/regenerateRequest.mjs';
 import { Fragment, useMemo, useState, useEffect, useCallback, forwardRef, useImperativeHandle } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { defaultRangeExtractor } from '@tanstack/virtual-core';
@@ -30,7 +31,7 @@ function askCardSignature(block) {
 
 /**
  * 与 resolveContextCompressDividerPlacement 结果对应，在 virtualRows 里找到要滚到的那一行（含分界的行）。
- * @param {Array<{ k: string, i?: number, noReplyJ?: number }>} virtualRows
+ * @param {Array<{ k: string, i?: number }>} virtualRows
  * @param {object | null} placement
  * @returns {number} 下标，找不到为 -1
  */
@@ -132,9 +133,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   useEffect(() => globalVoiceAudio.onPlaybackChange(setVoicePlayback), []);
   const handleStopLiveVoice = useCallback(() => globalVoiceAudio.stop(), []);
 
-  // 只数非 isMeta 的 user：跟 server 的 after_user_index 解释口径对齐
-  // （server 算 after_user_index 时跳 isMeta；前端要是把 @引用 / 附件等 isMeta
-  //  也算进去，发出去的 K 会偏移，可能丢中间消息）。
+  // Local ordinal is only an edit-selection key. Requests bind persisted IDs.
   const userCountBefore = useMemo(() => {
     const n = messages.length;
     const acc = new Array(n + 1);
@@ -173,10 +172,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
     }
     const showNo = n > 0 && !loading && !streaming && messages[n - 1]?.role === 'user';
     if (showNo) {
-      const noReplyJ = userCountBefore[n] - 1;
-      if (noReplyJ >= 0) {
-        rows.push({ k: 'no-reply', noReplyJ });
-      }
+      rows.push({ k: 'no-reply', i: n - 1 });
     }
     if (streaming && !mergeStreamIntoLastAssistant) {
       rows.push({ k: 'stream' });
@@ -189,7 +185,6 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
     loading,
     streaming,
     mergeStreamIntoLastAssistant,
-    userCountBefore,
     renderErrorRow,
   ]);
 
@@ -299,7 +294,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
       const kk = m && typeof m._key === 'number' ? messageKeyOffset + m._key : `l${r.i}`;
       return `${r.k}-${kk}`;
     }
-    if (r.k === 'no-reply') return `no-reply-${r.noReplyJ}`;
+    if (r.k === 'no-reply') return `no-reply-${r.i}`;
     return r.k;
   };
 
@@ -406,8 +401,9 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
         EditComposer={MiniSlateComposer}
         onContextMenu={(e) => openMenuAt(e, msg)}
         afterUserIndex={afterUserIndex}
-        requestRegenerate={requestRegenerate}
+        requestRegenerate={(_unusedIndex, edit) => requestRegenerate(resolveRegenerateAnchor(messages, idx), edit)}
         regenDisabled={
+          !msg._msg_id || msg.isMeta || msg.arrival === 'injection' ||
           !conversationId ||
           conversationFetchLoading ||
           (loading && !streaming) ||
@@ -476,9 +472,10 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
     const hasFollowingAssistantSameTurn =
       _adjAssistantRole(1) === 'assistant' ||
       (isLastAssistantInThread && streaming && streamingFromResume);
-    const regenDisabled = !conversationId || loading || streaming || conversationFetchLoading;
-    const onRegenerateForThis = msg._msg_id ? () => requestRegenerate({ replyMessageId: msg._msg_id }) : undefined;
-    const canRegenerate = Boolean(msg._msg_id);
+    const anchor = resolveRegenerateAnchor(messages, idx);
+    const regenDisabled = !anchor || !conversationId || loading || streaming || conversationFetchLoading;
+    const onRegenerateForThis = anchor ? () => requestRegenerate(anchor) : undefined;
+    const canRegenerate = Boolean(anchor);
     let lastTextBlockIdx = -1;
     // 最后一个「实体内容块」（工具卡 / 文档块 / 穿插等，thinking 属折叠辅助不计入）。用于判断正文是否
     // 以「文本之后的非文本块」收尾——若是，操作栏内嵌进靠前那个文本块会错排到末尾工具卡之前，须改到
@@ -822,9 +819,8 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
       case 'error':
         return typeof renderErrorRow === 'function' ? renderErrorRow(row.i) : null;
       case 'no-reply': {
-        const noReplyJ = row.noReplyJ;
-        const regenDisabled = !conversationId || loading || streaming || conversationFetchLoading;
-        if (noReplyJ < 0) return null;
+        const anchor = resolveRegenerateAnchor(messages, row.i);
+        const regenDisabled = !anchor || !conversationId || loading || streaming || conversationFetchLoading;
         return (
           <div className="assistant-bubble-wrap">
             <div className="bubble assistant-bubble">
@@ -834,7 +830,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                   <MarkdownContent
                     text="Flops未回复任何内容"
                     showRegenerateButton
-                    onRegenerate={() => requestRegenerate(noReplyJ)}
+                    onRegenerate={() => requestRegenerate(anchor)}
                     regenerateDisabled={regenDisabled}
                   />
                 </div>

@@ -6964,7 +6964,7 @@ function ChatConversationPanel({
         onError?.(error.message);
         return;
       }
-      if (keepThroughIdx < 0 && !request.payload.regenerate_reply_message_id) {
+      if (keepThroughIdx < 0 && !request.payload.regenerate_reply_message_id && !request.payload.regenerate_user_message_id) {
         onError?.('重新回答目标不在当前窗口，请重新加载后重试');
         return;
       }
@@ -7678,20 +7678,18 @@ function ChatConversationPanel({
   const handleRegenerateRef = useRef(handleRegenerate);
   handleRegenerateRef.current = handleRegenerate;
   const requestRegenerate = useCallback((target, editedMessage) => {
+    if (!target || typeof target !== 'object') return;
     void handleRegenerateRef.current?.(createRegenerateRequest({
       convId: panelId,
-      ...(typeof target === 'object' ? { replyMessageId: target.replyMessageId } : { afterUserIndex: target }),
+      ...target,
       editedPayload: editedMessage,
       userCountBefore: messageWindowMeta?.userCountBefore || 0, thinkingStrength,
     }));
   }, [panelId, messageWindowMeta?.userCountBefore, thinkingStrength]);
   const requestReprocess = useCallback((messageId) => {
     const mid = typeof messageId === 'string' ? messageId.trim() : '';
-    if (!mid) return;
-    void handleRegenerateRef.current?.(createRegenerateRequest({
-      convId: panelId, reprocessMessageId: mid, thinkingStrength,
-    }));
-  }, [panelId, thinkingStrength]);
+    if (mid) requestRegenerate({ reprocessMessageId: mid });
+  }, [requestRegenerate]);
 
   const handleContinueAgentRef = useRef(handleContinueAgent);
   handleContinueAgentRef.current = handleContinueAgent;
