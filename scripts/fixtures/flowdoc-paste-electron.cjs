@@ -1,0 +1,53 @@
+const { app, BrowserWindow } = require('electron');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+const out = process.argv[2];
+app.setPath('userData', path.join(out, 'profile'));
+app.disableHardwareAcceleration();
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+app.whenReady().then(async () => {
+  const win = new BrowserWindow({ show: false, webPreferences: { backgroundThrottling: false } });
+  const js = code => win.webContents.executeJavaScript(code);
+  await win.loadFile(path.join(out, 'index.html'));
+  for (let i = 0; i < 100 && !(await js('!!window.composer')); i++) await delay(50);
+  const copied = await js('copyFlowDoc()');
+  assert.ok(copied['application/x-slate-fragment']);
+  assert.equal(copied['text/plain'], 'FlowDoc 粗体链接');
+  await js('composer.setPlainText(""); composer.focus()');
+  await delay(100);
+  await js(`paste(${JSON.stringify(copied)})`);
+  await delay(100);
+  const result = await js('roundtrip()');
+  console.log('FlowDoc copy → Slate paste → outbound → stream/history transform:', JSON.stringify(result));
+  if (process.argv.includes('--baseline')) {
+    assert.notEqual(result.content, copied['text/plain']);
+    console.log('REPRODUCED: baseline drops pasted FlowDoc text');
+    app.quit();
+    return;
+  }
+  assert.equal(result.content, copied['text/plain']);
+  assert.deepEqual(result.live, [copied['text/plain']]);
+  assert.deepEqual(result.history, [copied['text/plain']]);
+  assert.deepEqual(result.pending, []);
+  await js('composer.clear(); paste({"text/plain":"普通文本\\n第二行"})');
+  await delay(50);
+  assert.equal(await js('composer.getText()'), '普通文本\n第二行');
+  await js('composer.clear(); composer.insertRefPill({key:"ref-fixture",mention_text:"@摘录",title:"摘录",kind:"flowdoc_selection"})');
+  await delay(50);
+  assert.equal(await js('composer.getText().trim()'), '@摘录');
+  assert.deepEqual(await js('composer.getRefKeys()'), ['ref-fixture']);
+  const imagePaste = await js(`(() => {
+    composer.clear();
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(['fixture'], 'image.png', {type:'image/png'}));
+    const event = new ClipboardEvent('paste', {clipboardData:transfer,bubbles:true,cancelable:true});
+    const editor = document.querySelectorAll('[contenteditable=true]')[1];
+    let uploaded = false;
+    document.addEventListener('paste', e => { uploaded = e.clipboardData.files.length === 1; e.preventDefault(); }, {once:true});
+    editor.dispatchEvent(event);
+    return {uploaded,text:composer.getText()};
+  })()`);
+  assert.deepEqual(imagePaste, {uploaded:true,text:''});
+  console.log('PASS FlowDoc rich fragment, plain multiline text, reference pill and image upload handoff');
+  app.quit();
+}).catch(error => { console.error(error); app.exit(1); });

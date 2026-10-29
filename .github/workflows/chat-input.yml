@@ -1,0 +1,27 @@
+name: chat input regression
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  chat-input:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          token: ${{ secrets.ORG_READ_TOKEN || github.token }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: corepack enable
+      - run: yarn install --frozen-lockfile --ignore-scripts
+      - run: node node_modules/electron/install.js
+      - run: node --test scripts/injection-identity.test.mjs scripts/regenerate-retry.test.mjs
+      - name: FlowDoc clipboard baseline and fix
+        run: |
+          xvfb-run -a node scripts/test-flowdoc-paste.cjs --baseline
+          xvfb-run -a node scripts/test-flowdoc-paste.cjs

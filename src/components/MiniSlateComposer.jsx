@@ -34,6 +34,20 @@ function isPillElement(node) {
   return Element.isElement(node) && PILL_TYPES.has(node.type);
 }
 
+function hasForeignSlateFragment(data) {
+  const encoded = data.getData('application/x-slate-fragment') ||
+    data.getData('text/html').match(/data-slate-fragment="([^"]+)"/)?.[1];
+  if (!encoded) return false;
+  try {
+    const fragment = JSON.parse(decodeURIComponent(atob(encoded)));
+    const supported = node => Text.isText(node) || (Element.isElement(node) &&
+      (node.type === 'paragraph' || PILL_TYPES.has(node.type)) && node.children.every(supported));
+    return !Array.isArray(fragment) || !fragment.every(supported);
+  } catch {
+    return true;
+  }
+}
+
 function withInlinesAndVoids(editor) {
   const { isInline, isVoid, isElementReadOnly, markableVoid } = editor;
   editor.isInline = (element) => (isPillElement(element) ? true : isInline(element));
@@ -64,6 +78,10 @@ function walkParagraph(paraNode, out) {
         out.push(`/${String(child.slug || "").trim()}\n`);
       } else if (child.type === "ref-pill") {
         if (!isPendingRef(child)) out.push(String(child.mention || ""));
+      } else {
+        // FlowDoc fragments contain textblock > paragraph and nested inline nodes.
+        // Never omit visible descendants when serializing a pasted fragment.
+        walkParagraph(child, out);
       }
     }
   }
@@ -671,7 +689,6 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
 
   const handlePaste = useCallback(
     (e) => {
-      if (typeof onPasteText !== "function") return;
       // 只看纯文本：剪贴板里若有图片/文件，交给 chat-body-main 的 onPaste 处理附件流程；
       // 也避免把图文混合的 HTML paste 误吞为 URL。
       const cd = e.clipboardData;
@@ -680,10 +697,16 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       if (files && files.length > 0) return;
       const text = cd.getData?.("text/plain") || "";
       if (!text) return;
-      const consumed = onPasteText(text, e);
+      const consumed = onPasteText?.(text, e);
       if (consumed) e.preventDefault();
+      else if (hasForeignSlateFragment(cd)) {
+        // The composer accepts paragraphs and its own pills, not FlowDoc's block
+        // schema. Slate otherwise prefers x-slate-fragment over text/plain.
+        e.preventDefault();
+        editor.insertTextData(cd);
+      }
     },
-    [onPasteText],
+    [editor, onPasteText],
   );
 
   const handleKeyDown = useCallback(

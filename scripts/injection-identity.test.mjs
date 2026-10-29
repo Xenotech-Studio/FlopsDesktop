@@ -32,3 +32,47 @@ test('history hydration and active stream select the persisted copy',()=>{
  assert.equal(withoutPersistedInjections(upsertInjection([],event),messages).length,0);
  assert.equal(reconcileInjections([{id:'input-a',text:'other'}],blocks).length,0);
 });
+
+test('structured content survives stream, reconciliation and history hydration', () => {
+ for (const content of [
+   [{type:'textblock',children:[{type:'paragraph',children:[{text:'FlowDoc 正文'}]}]}],
+   [{type:'ref-pill',refKey:'selection',mention:'@摘录',children:[{text:''}]}],
+   [{type:'flops_attachment',url:'fixture.pdf',filename:'fixture.pdf'}],
+   [{type:'future-content',payload:{id:'resource'}}],
+   {type:'document',children:[{text:'正文'}]},
+ ]) {
+   const frame = {...event,content};
+   const live = upsertInjection([],frame);
+   assert.equal(live.length,1);
+   assert.deepEqual(live[0].content,content);
+   assert.ok(injectionText(live[0]));
+   assert.equal(reconcileInjections([{id:'input-a',content}],live).length,0);
+   const saved = injectionBlocks(rawMessagesToLocal([
+     {role:'assistant',content:'answer'}, {...frame,role:'user',arrival:'injection'},
+   ]));
+   assert.equal(saved.length,1);
+   assert.deepEqual(saved[0].content,content);
+ }
+});
+
+test('empty receipts cannot remove visible input or overwrite a populated block', () => {
+ const live = upsertInjection([],event);
+ const empty = {...event,content:null};
+ assert.equal(upsertInjection(live,empty),live);
+ const pending = [{id:'input-a',text:'正文'}];
+ assert.equal(reconcileInjections(pending,[empty]),pending);
+ for (const content of [null,'','  ',[],[{type:'text',text:'  '}]]) {
+   assert.equal(upsertInjection([],{...event,content}).length,0);
+ }
+});
+
+test('nested text, pills, image and locked reference metadata remain readable', () => {
+ assert.equal(injectionText({content:[{type:'textblock',children:[{type:'paragraph',children:[{text:'正文'}]}]}]}),'正文');
+ assert.equal(injectionText({content:[{type:'ref-pill',mention:'@摘录',children:[{text:''}]}]}),'@摘录');
+ assert.equal(injectionText({content:'',metadata:{flops_refs:[{kind:'flowdoc_selection'}]}}),'引用消息');
+ assert.match(injectionText({content:'',metadata:{flops_refs_ciphertext:'opaque'}}),/解密/);
+ assert.match(injectionText({content:'',metadata:{flops_refs_decryption_error:true}}),/解密/);
+ const media={...event,content:[{type:'image_url',image_url:{url:'fixture'}}]};
+ assert.equal(injectionBlocks(rawMessagesToLocal([{role:'assistant',content:'answer'},
+   {...media,role:'user',arrival:'injection'}])).length,1);
+});
