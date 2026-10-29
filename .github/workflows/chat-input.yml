@@ -20,6 +20,10 @@ jobs:
       - run: corepack enable
       - run: yarn install --frozen-lockfile --ignore-scripts
       - run: node node_modules/electron/install.js
+      - name: Configure Electron sandbox
+        run: |
+          sudo chown root:root node_modules/electron/dist/chrome-sandbox
+          sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
       - run: node --test scripts/injection-identity.test.mjs scripts/regenerate-retry.test.mjs
       - name: FlowDoc clipboard baseline and fix
         run: |
