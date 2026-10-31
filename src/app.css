@@ -7166,8 +7166,9 @@ html[data-theme="dark"] .cobrowser-bar .browser-tab:not(.is-active):hover .brows
     0 0 32px color-mix(in srgb, var(--color-text, #111111) 5%, transparent);
 }
 html[data-theme="dark"] .cobrowser-bar .browser-tab.is-active {
-  /* Match cowriter's selected document: panel-colored surface above the lighter track. */
-  background: var(--color-bg, #fff);
+  /* Match the sidebar mode switcher's selected surface and border. */
+  background: color-mix(in srgb, var(--color-bg) 92%, #fff 8%);
+  border-color: color-mix(in srgb, var(--color-border) 72%, transparent);
   color: var(--color-text-strong);
   box-shadow:
     0 0 20px rgba(0, 0, 0, 0.5),

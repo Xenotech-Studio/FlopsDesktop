@@ -2,7 +2,7 @@ const SOURCE_CHANNEL = "conversation-audio:source-state";
 const RELEASE_CHANNEL = "conversation-audio:source-release";
 const SNAPSHOT_CHANNEL = "conversation-audio:snapshot";
 const CHANGED_CHANNEL = "conversation-audio:changed";
-const DEBOUNCE_MS = 120;
+const DEBOUNCE_MS = 120; // Stop-only grace period, shared by all audio sources.
 
 const sources = new Map();
 const ownerSources = new Map();
@@ -77,6 +77,13 @@ function report({ sourceId, conversationId, audible, ownerId = "main" } = {}) {
   if (source.desired === next && source.timer) return true;
   source.desired = next;
   clearTimeout(source.timer);
+  source.timer = null;
+  if (next) {
+    // Restore sound synchronously even when a delayed stop is pending. apply()
+    // deduplicates source state; adjustConversation() broadcasts only OR changes.
+    apply(source, true);
+    return true;
+  }
   source.timer = setTimeout(() => {
     source.timer = null;
     if (sources.get(sid) !== source) return;

@@ -4060,17 +4060,16 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   win.audible = readAudible();
   win._audioConversationId = null;
   let audibleTimer = null;
-  wc.on('audio-state-changed', (event) => {
-    // Use the state carried by the Chromium transition itself. Re-reading
-    // isCurrentlyAudible() while a WebContentsView is being moved offscreen can
-    // observe the transient presentation state instead of the continuing audio
-    // stream, which used to clear the background tab's indicator.
-    const audibleNow = Boolean(event?.audible) && !wc.isAudioMuted();
+  const scheduleAudioState = (audibleNow) => {
     if (audibleNow && !win._audioConversationId) {
-      win._audioConversationId = presentingConvKeyForWindow(id);
+      // Presentation is only an attribution preference, not a prerequisite:
+      // a hidden conversation can start/resume sound without becoming visible.
+      const cid = presentingConvKeyForWindow(id) || groupKeyOf(win.ownerConversationId);
+      if (cid !== GLOBAL_GROUP) win._audioConversationId = cid;
     }
     clearTimeout(audibleTimer);
-    audibleTimer = setTimeout(() => {
+    audibleTimer = null;
+    const applyAudioState = () => {
       audibleTimer = null;
       if (wc.isDestroyed() || windows.get(id) !== win) return;
       if (win._audioConversationId) {
@@ -4080,14 +4079,27 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
           audible: audibleNow,
           ownerId: `cobrowser:${id}`,
         });
-        if (!audibleNow) win._audioConversationId = null;
+        // Silence releases the registry's audible contribution, not attribution.
+        // Clearing this ID used to strand the next audible transition after a
+        // conversation switch: presentingConvKeyForWindow then returns null.
       }
       if (win.audible !== audibleNow) {
         win.audible = audibleNow;
         broadcastWindowConvs(id);
       }
-    }, 80);
+    };
+    // Sound starts immediately, including cancelling a pending registry stop.
+    // Only silence waits 80ms here to keep the per-tab indicator from flickering.
+    if (audibleNow) applyAudioState();
+    else audibleTimer = setTimeout(applyAudioState, 80);
+  };
+  wc.on('audio-state-changed', (event) => {
+    // Keep the transition's payload through the debounce; visibility/layout
+    // changes must not reassign the source or substitute a later sample.
+    scheduleAudioState(Boolean(event?.audible) && !wc.isAudioMuted());
   });
+  // Adopted window.open guests may already be audible before listeners attach.
+  scheduleAudioState(win.audible);
   wc.once('destroyed', () => {
     clearTimeout(audibleTimer);
     conversationAudioRegistry.release(`cobrowser:${id}`);
