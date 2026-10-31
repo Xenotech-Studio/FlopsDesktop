@@ -34,6 +34,7 @@ export function mountWorkspaceTabBadges(readState) {
     const nodes = [];
     workspaceFlatTabBadges(state).forEach((tab) => {
       if (tab.placeholder || tab.mode !== state.mode) return;
+      if (tab.number == null && !tab.direction) return;
       const attribute = attributes[tab.mode];
       for (const target of document.querySelectorAll(`[${attribute}]`)) {
         if (target.getAttribute(attribute) !== tab.id || !target.getClientRects().length) continue;
@@ -52,11 +53,13 @@ export function mountWorkspaceTabBadges(readState) {
         if (!visible) continue;
         const badge = document.createElement('span');
         badge.className = 'workspace-tab-cmd-badge';
-        badge.dataset.number = String(tab.number);
+        badge.dataset.number = tab.number == null ? '' : String(tab.number);
         badge.dataset.direction = tab.direction || '';
-        const number = document.createElement('span');
-        number.textContent = String(tab.number);
-        badge.append(number);
+        if (tab.number != null) {
+          const number = document.createElement('span');
+          number.textContent = String(tab.number);
+          badge.append(number);
+        }
         if (tab.direction) {
           const arrow = document.createElement('span');
           arrow.className = 'workspace-tab-cmd-arrow';

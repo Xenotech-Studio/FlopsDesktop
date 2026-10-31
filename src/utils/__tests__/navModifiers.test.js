@@ -11,7 +11,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { isConversationNavModifier, isWorkspaceNavModifier, parseNavDigit, createWorkspaceNumberInput } from "../navModifiers.js";
+import { isConversationNavModifier, isWorkspaceNavModifier, parseNavDigit } from "../navModifiers.js";
 
 const MAC = { isMac: true };
 const WIN = { isMac: false };
@@ -198,32 +198,4 @@ test("空事件不崩", () => {
   assert.equal(parseNavDigit(null), null);
   assert.equal(parseNavDigit(undefined), null);
   assert.equal(parseNavDigit({}), null);
-});
-
-
-test('workspace zero-prefix input preserves immediate digits, supports numpad and cancellation', () => {
-  let time = 0;
-  const jumps = [];
-  const input = createWorkspaceNumberInput(n => jumps.push(n), () => time);
-  const digit = n => input.handle({ code: `Digit${n}` });
-  for (let n = 1; n <= 9; n++) digit(n);
-  assert.deepEqual(jumps, [1,2,3,4,5,6,7,8,9]);
-  digit(0); digit(1); input.handle({ code: 'Numpad0', key: 'Insert' });
-  assert.equal(jumps.at(-1), 9);
-  assert(input.handle({ key: 'Enter' }));
-  assert.equal(jumps.at(-1), 10);
-  digit(0); digit(1); digit(0); digit(5); input.handle({ key: 'Enter' });
-  assert.equal(jumps.at(-1), 105);
-  for (const cancel of [() => input.reset(), () => input.handle({ key: 'Escape' }),
-    () => input.handle({ key: 'ArrowRight' }), () => { time += 2001; }]) {
-    const count = jumps.length;
-    digit(0); digit(1); cancel();
-    assert.equal(input.handle({ key: 'Enter' }), false);
-    assert.equal(jumps.length, count);
-  }
-  digit(0); input.handle({ code: 'Digit1', repeat: true }); digit(2); input.handle({ key: 'Enter' });
-  assert.equal(jumps.at(-1), 2);
-  digit(0); input.handle({ key: 'Enter' });
-  assert.equal(parseNavDigit({ code: 'Numpad0', key: 'Insert' }, { includeZero: true }), 0);
-  assert.equal(parseNavDigit({ code: 'Digit0' }), null);
 });
