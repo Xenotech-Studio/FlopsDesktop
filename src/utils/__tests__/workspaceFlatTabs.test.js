@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 
 import {
   WORKSPACE_FLAT_MODES,
-  FLAT_TAB_BADGE_MAX,
+  workspaceFlatTabBadges,
   flatTabKey,
   workspaceFlatTabs,
   activeFlatTabKey,
@@ -224,11 +224,11 @@ test("cobrowser 的基数与它自己有几个标签无关（它排在最后）"
   assert.equal(flatTabBaseIndex(withTabs, "cobrowser"), flatTabBaseIndex(noTabs, "cobrowser"));
 });
 
-test("角标数字 = base + i + 1，封顶 9", () => {
+test("角标数字 = base + i + 1，保留完整序号", () => {
   assert.equal(flatTabBadgeNumber(0, 0), 1);
   assert.equal(flatTabBadgeNumber(3, 1), 5);
-  assert.equal(flatTabBadgeNumber(8, 0), FLAT_TAB_BADGE_MAX);
-  assert.equal(flatTabBadgeNumber(9, 0), null, "第 10 格起没有快捷键，也就没有角标");
+  assert.equal(flatTabBadgeNumber(8, 0), 9);
+  assert.equal(flatTabBadgeNumber(9, 0), 10, "第 10 格保留完整编号");
   assert.equal(flatTabBadgeNumber(-1, 0), null, "mode 不在列表里");
 });
 
@@ -256,9 +256,9 @@ test("⌘⌃+N 越界 → 吞键但不动", () => {
   assert.deepEqual(planFlatTabJump(s, 7), { handled: true, tab: null });
 });
 
-test("⌘⌃+N 超出 1..9 或列表空 → 不归我们管", () => {
+test("非正整数或列表空不处理，有效序号越界吞键", () => {
   assert.deepEqual(planFlatTabJump(fullState(), 0), { handled: false, tab: null });
-  assert.deepEqual(planFlatTabJump(fullState(), 10), { handled: false, tab: null });
+  assert.deepEqual(planFlatTabJump(fullState(), 10), { handled: true, tab: null });
   assert.deepEqual(planFlatTabJump({ activeModes: [], mode: "default" }, 1), { handled: false, tab: null });
 });
 
@@ -312,4 +312,32 @@ test('单 Git 不跳号；重复回填同仓库仍复用一格，后续模式紧
   assert.equal(flatTabBadgeNumber(flatTabBaseIndex(s, 'cocoder'), 0), 1);
   assert.equal(flatTabBaseIndex(s, 'cobrowser'), 1);
   assert.equal(planFlatTabJump(s, 2).tab.id, 'window-a');
+});
+
+
+test('full numbers and adjacent arrows agree with navigation across all modes', () => {
+  const s = fullState({ cocoder: { ids: Array.from({ length: 110 }, (_, i) => `f${i}`), activeId: 'f0' } });
+  const tabs = workspaceFlatTabs(s);
+  for (const [index, tab] of tabs.entries()) {
+    const selected = { ...s, mode: tab.mode, [tab.mode]: { ...s[tab.mode], activeId: tab.id } };
+    const badges = workspaceFlatTabBadges(selected);
+    assert.equal(badges[index].number, index + 1);
+    assert.equal(badges[index].direction, null);
+    for (const [direction, delta] of [['left', -1], ['right', 1]]) {
+      const arrows = badges.filter(b => b.direction === direction);
+      const target = planFlatTabStep(selected, delta).tab;
+      assert.deepEqual(arrows.map(b => b.key), target ? [target.key] : []);
+    }
+    if (index > 0) assert.equal(planFlatTabJump(s, index + 1).tab.key, tab.key);
+  }
+  assert.equal(flatTabBadgeNumber(99, 0), 100);
+  for (const n of [0, -1, 1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(planFlatTabJump(s, n).handled, false);
+  }
+});
+
+test('single tab and missing anchor never have arrows', () => {
+  const s = { mode: 'cowriter', cowriter: { ids: ['one'], activeId: 'one' } };
+  assert.deepEqual(workspaceFlatTabBadges(s).map(b => b.direction), [null]);
+  assert(workspaceFlatTabBadges(fullState({ mode: 'default' })).every(b => b.direction === null));
 });

@@ -182,7 +182,7 @@ import {
   planFlatTabJump,
 } from "../utils/workspaceFlatTabs.js";
 import { mountWorkspaceTabBadges } from "../utils/workspaceTabBadges.js";
-import { isWorkspaceNavModifier, parseNavDigit } from "../utils/navModifiers.js";
+import { isWorkspaceNavModifier, createWorkspaceNumberInput } from "../utils/navModifiers.js";
 
 /** 与 FlopsWeb Chat.jsx 一致：外置目录宽度 localStorage、默认与偏置参数 */
 const COWRITER_EXTERNAL_TREE_WIDTH_STORAGE_KEY = "flopsCowriterExternalTreeWidth";
@@ -4578,29 +4578,28 @@ function ChatConversationPanel({
    * 列表为空（左区压根没开）时**不** preventDefault，原样放行 —— 那种情况这个键不归我们管。
    */
   useEffect(() => {
+    const input = createWorkspaceNumberInput(jumpWorkspaceFlatTab);
+    const resetUnlessHeld = (e) => { if (!isWorkspaceNavModifier(e)) input.reset(); };
     const onKey = (e) => {
-      if (!isActiveRef.current) return;
-      if (!isWorkspaceNavModifier(e)) return;
-      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
-        // 到头了动不了也照样吞掉（planFlatTabStep 在两端返回 handled:true / tab:null）：
-        // 漏下去会变成编辑器的「选到行首」，同一个键在最后一格上突然换个行为最费解。
+      if (!isActiveRef.current || !isWorkspaceNavModifier(e)) { input.reset(); return; }
+      // Parse physical numpad codes before ArrowLeft/Right (NumLock off).
+      if (input.handle(e)) {
+        // Digits are swallowed even when the target is outside the list.
+      } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
         if (!stepWorkspaceFlatTab(e.key === "ArrowLeft" ? -1 : 1)) return;
-        e.preventDefault();
-        e.stopPropagation();
-        return;
-      }
-      // ⌘⌃+1..9 直达第 N 格（N = tab 上的角标）。用 e.code（KeyboardEvent.code 不随修饰键变）
-      // 取物理数字键而不是 e.key：带修饰键时 e.key 可能是符号或死键，各平台/布局还不一样。
-      const n = parseNavDigit(e);
-      if (n == null) return;
-      // **识别出数字就吞**，哪怕这一格不存在 / 没有工作区可导航。理由同对话层：
-      // Windows 上 Ctrl+Alt+小键盘数字 一样会落进 legacy 的「Alt 码输入」，漏下去插字符。
+      } else return;
       e.preventDefault();
       e.stopPropagation();
-      jumpWorkspaceFlatTab(n);
     };
     window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
+    window.addEventListener("keyup", resetUnlessHeld, true);
+    window.addEventListener("blur", input.reset);
+    return () => {
+      input.reset();
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("keyup", resetUnlessHeld, true);
+      window.removeEventListener("blur", input.reset);
+    };
   }, [stepWorkspaceFlatTab, jumpWorkspaceFlatTab]);
 
   /** 焦点在内嵌浏览器的网页里时，按键被网页 webContents 吃掉，渲染层的 window 监听根本收不到。

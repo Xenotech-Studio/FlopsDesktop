@@ -91,10 +91,44 @@ const NAV_DIGIT_CODE = /^(?:Digit|Numpad)([1-9])$/;
  * `e.key` 只作回退，且要求它**整个**就是一位 1-9 —— 不能用裸 parseInt："1abc" 会被当成 1。
  * 回退这一层是留给报不出标准 `code` 的非常规键盘 / 输入法的。
  */
-export function parseNavDigit(e) {
+export function parseNavDigit(e, { includeZero = false } = {}) {
   if (!e) return null;
-  const m = NAV_DIGIT_CODE.exec(String(e.code || ""));
+  const pattern = includeZero ? /^(?:Digit|Numpad)([0-9])$/ : NAV_DIGIT_CODE;
+  const m = pattern.exec(String(e.code || ""));
   if (m) return Number(m[1]);
   const k = String(e.key || "");
-  return /^[1-9]$/.test(k) ? Number(k) : null;
+  return (includeZero ? /^[0-9]$/ : /^[1-9]$/).test(k) ? Number(k) : null;
+}
+
+/** 0 开始多位输入；2 秒无输入、松键、失焦或其他键取消。1–9 永远即时响应。 */
+export function createWorkspaceNumberInput(jump, now = Date.now) {
+  let digits = null;
+  let deadline = 0;
+  const reset = () => { digits = null; deadline = 0; };
+  return {
+    reset,
+    handle(event) {
+      if (now() >= deadline) reset();
+      const digit = parseNavDigit(event, { includeZero: true });
+      if (digit !== null) {
+        if (event.repeat) return true;
+        if (digits !== null) {
+          if (digits.length < 16) digits += String(digit);
+          deadline = now() + 2000;
+        } else if (digit === 0) {
+          digits = '';
+          deadline = now() + 2000;
+        } else jump(digit);
+        return true;
+      }
+      if (event.key === 'Enter' && digits !== null) {
+        const number = Number(digits);
+        if (digits && Number.isSafeInteger(number) && number > 0) jump(number);
+        reset();
+        return true;
+      }
+      reset();
+      return false;
+    },
+  };
 }

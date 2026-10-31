@@ -1,4 +1,18 @@
-import { workspaceFlatTabs, FLAT_TAB_BADGE_MAX } from './workspaceFlatTabs.js';
+import { workspaceFlatTabBadges } from './workspaceFlatTabs.js';
+import { __iconNode as arrowLeft } from 'lucide-react/dist/esm/icons/arrow-left.js';
+import { __iconNode as arrowRight } from 'lucide-react/dist/esm/icons/arrow-right.js';
+
+function createArrow(direction) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  const attrs = { width: 10, height: 10, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 2.5, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' };
+  for (const [key, value] of Object.entries(attrs)) svg.setAttribute(key, String(value));
+  for (const [tag, attributes] of direction === 'left' ? arrowLeft : arrowRight) {
+    const node = document.createElementNS(svg.namespaceURI, tag);
+    for (const [key, value] of Object.entries(attributes)) if (key !== 'key') node.setAttribute(key, value);
+    svg.append(node);
+  }
+  return svg;
+}
 
 const attributes = {
   coplanner: 'data-coplanner-tab',
@@ -18,7 +32,7 @@ export function mountWorkspaceTabBadges(readState) {
   const update = () => {
     const state = readState();
     const nodes = [];
-    workspaceFlatTabs(state).slice(0, FLAT_TAB_BADGE_MAX).forEach((tab, index) => {
+    workspaceFlatTabBadges(state).forEach((tab) => {
       if (tab.placeholder || tab.mode !== state.mode) return;
       const attribute = attributes[tab.mode];
       for (const target of document.querySelectorAll(`[${attribute}]`)) {
@@ -38,13 +52,23 @@ export function mountWorkspaceTabBadges(readState) {
         if (!visible) continue;
         const badge = document.createElement('span');
         badge.className = 'workspace-tab-cmd-badge';
-        badge.textContent = String(index + 1);
+        badge.dataset.number = String(tab.number);
+        badge.dataset.direction = tab.direction || '';
+        const number = document.createElement('span');
+        number.textContent = String(tab.number);
+        badge.append(number);
+        if (tab.direction) {
+          const arrow = document.createElement('span');
+          arrow.className = 'workspace-tab-cmd-arrow';
+          arrow.append(createArrow(tab.direction));
+          badge.append(arrow);
+        }
         badge.style.left = `${rect.right + 3}px`;
         badge.style.top = `${rect.bottom + 3}px`;
         nodes.push(badge);
       }
     });
-    const layout = nodes.map(node => `${node.textContent}:${node.style.left}:${node.style.top}`).join(";");
+    const layout = nodes.map(node => `${node.dataset.number}:${node.dataset.direction}:${node.style.left}:${node.style.top}`).join(";");
     if (layout !== previousLayout) {
       layer.replaceChildren(...nodes);
       previousLayout = layout;

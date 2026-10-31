@@ -2797,12 +2797,16 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   z-index: 10000;
 }
 .workspace-tab-cmd-badge-layer > .workspace-tab-cmd-badge {
-  display: block;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  white-space: nowrap;
   position: fixed;
   right: auto;
   bottom: auto;
   transform: translate(-100%, -100%);
 }
+.workspace-tab-cmd-arrow { display: flex; align-items: center; }
 
 /* 聊天区 header tab 右键菜单 */
 .conversation-tab-context-menu {

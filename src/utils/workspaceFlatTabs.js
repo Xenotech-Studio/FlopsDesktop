@@ -124,8 +124,8 @@ export function activeFlatTabKey(state) {
   return (hit || inMode[0]).key;
 }
 
-/** ⌘⌃+数字 只到 9，第 10 格起没有快捷键、也就不出角标（与对话 tab 的 Cmd+数字 同一口径）。 */
-export const FLAT_TAB_BADGE_MAX = 9;
+/** 完整正整数编号；1–9 即时跳转，0 前缀输入完整序号后 Enter 确认。 */
+export const FLAT_TAB_BADGE_MAX = Number.MAX_SAFE_INTEGER;
 
 /**
  * 某个 mode 的第一格在扁平列表里的 0-based 下标；该 mode 不在列表里则 -1。
@@ -144,14 +144,13 @@ export function flatTabBaseIndex(state, mode) {
   return workspaceFlatTabs(state).findIndex((t) => t.mode === m);
 }
 
-/** 某个 tab 条第 index 格该显示的角标数字；没有基数（mode 不在列表里）或超过 9 → null。
- *  「base + i + 1、封顶 9」这条规则只写在这里，三处 tab 条都调它，不各写一份。 */
+/** 某个 tab 条第 index 格的完整编号；没有有效基数或下标时返回 null。 */
 export function flatTabBadgeNumber(base, index) {
   const b = Math.floor(Number(base));
   const i = Math.floor(Number(index));
   if (!Number.isFinite(b) || b < 0 || !Number.isFinite(i) || i < 0) return null;
   const n = b + i + 1;
-  return n <= FLAT_TAB_BADGE_MAX ? n : null;
+  return Number.isSafeInteger(n) && n <= FLAT_TAB_BADGE_MAX ? n : null;
 }
 
 /**
@@ -165,8 +164,8 @@ export function flatTabBadgeNumber(base, index) {
 export function planFlatTabJump(state, n) {
   const tabs = workspaceFlatTabs(state);
   if (tabs.length === 0) return { handled: false, tab: null };
-  const i = Math.floor(Number(n));
-  if (!Number.isFinite(i) || i < 1 || i > FLAT_TAB_BADGE_MAX) return { handled: false, tab: null };
+  const i = Number(n);
+  if (!Number.isSafeInteger(i) || i < 1) return { handled: false, tab: null };
   const tab = tabs[i - 1];
   if (!tab) return { handled: true, tab: null };
   // 已经站在这一格上：不重复派发（省掉一次落库 + 一次无意义的 mode 切换）。
@@ -197,4 +196,16 @@ export function planFlatTabStep(state, delta) {
   const next = idx + (delta < 0 ? -1 : 1);
   if (next < 0 || next >= tabs.length) return { handled: true, tab: null };
   return { handled: true, tab: tabs[next] };
+}
+
+/** 数字与箭头共用导航列表及当前锚点，避免跨模式时提示与实际落点漂移。 */
+export function workspaceFlatTabBadges(state) {
+  const tabs = workspaceFlatTabs(state);
+  const key = activeFlatTabKey(state);
+  const active = tabs.findIndex(tab => tab.key === key);
+  return tabs.map((tab, index) => ({
+    ...tab,
+    number: flatTabBadgeNumber(0, index),
+    direction: active < 0 ? null : index === active - 1 ? 'left' : index === active + 1 ? 'right' : null,
+  }));
 }
