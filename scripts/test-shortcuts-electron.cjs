@@ -1,0 +1,135 @@
+// Real settings component, production CSS and settings IPC in an isolated Electron profile.
+const fs = require("fs"),
+  os = require("os"),
+  path = require("path"),
+  assert = require("assert/strict");
+const { spawnSync } = require("child_process");
+const root = path.resolve(__dirname, "..");
+const out = fs.mkdtempSync(path.join(os.tmpdir(), "flops-shortcuts-"));
+const screenshots = path.join(root, "artifacts", "shortcuts");
+fs.mkdirSync(screenshots, { recursive: true });
+fs.writeFileSync(
+  path.join(out, "entry.jsx"),
+  `
+import React from 'react';
+import {createRoot} from 'react-dom/client';
+import Panel from ${JSON.stringify(path.join(root, "src/components/ShortcutSettings.jsx"))};
+import {useShortcutHost,saveKeymap,getBinding} from ${JSON.stringify(path.join(root, "src/shortcuts/store.js"))};
+import ${JSON.stringify(path.join(root, "src/app.css"))};
+import ${JSON.stringify(path.join(root, "src/theme-desktop.css"))};
+window.testKeymap={saveKeymap,getBinding};
+function App(){useShortcutHost(window.flopsCore);return <div className="settings-page"><nav className="settings-sidebar"><h3 className="settings-sidebar-title">设置</h3><button className="settings-sidebar-item is-active">快捷键</button></nav><main className="settings-main"><h2 className="settings-main-section-heading">快捷键</h2><Panel/></main></div>;}
+document.getElementById('root').style.cssText='display:flex;padding-top:14px';
+createRoot(document.getElementById('root')).render(<App/>);
+`,
+);
+fs.writeFileSync(
+  path.join(out, "preload.cjs"),
+  `
+const {contextBridge,ipcRenderer}=require('electron');
+contextBridge.exposeInMainWorld('flopsCore',{platform:process.platform,getKeymap:()=>ipcRenderer.invoke('core:settings:getKeymap'),setKeymap:payload=>ipcRenderer.invoke('core:settings:setKeymap',payload)});
+`,
+);
+fs.writeFileSync(
+  path.join(out, "index.html"),
+  '<meta charset="utf-8"><div id="root"></div><script src="bundle.js"></script>',
+);
+fs.writeFileSync(
+  path.join(out, "electron.cjs"),
+  `
+const {app,BrowserWindow,ipcMain}=require('electron');
+const fs=require('fs'),path=require('path'),assert=require('assert/strict');
+app.disableHardwareAcceleration();app.setPath('userData',${JSON.stringify(out)});
+app.whenReady().then(async()=>{
+  const settings=require(${JSON.stringify(path.join(root, "main/settings.js"))});
+  const {registerIpcHandlers}=require(${JSON.stringify(path.join(root, "main/ipcHandlers.js"))});
+  const noop=()=>{};
+  registerIpcHandlers({app,ipcMain,settings,getMainWindow:()=>null,runtime:{requestRuntimeWithAutoStart:noop,requestRuntimeStatusOnly:noop,startCoreServiceFromUi:noop,restartCoreServiceFromUi:noop,stopCoreServiceFromUi:noop}});
+  const win=new BrowserWindow({show:false,width:1200,height:950,webPreferences:{preload:${JSON.stringify(path.join(out, "preload.cjs"))},backgroundThrottling:false}});
+  win.webContents.on('console-message',(_e,...args)=>console.log(...args));
+  await win.loadFile(${JSON.stringify(path.join(out, "index.html"))});
+  const js=code=>win.webContents.executeJavaScript(code);
+  const wait=()=>new Promise(r=>setTimeout(r,250));await wait();
+  assert.ok(await js('document.body.innerText.includes("折叠当前对话")'));
+  assert.equal(await js('document.querySelector("button").disabled'),false);
+  const click=text=>js('Array.from(document.querySelectorAll("button")).find(b=>b.textContent==='+JSON.stringify(text)+').click()');
+  await click('修改');await wait();
+  await js('window.dispatchEvent(new KeyboardEvent("keydown",{key:"c",ctrlKey:true,bubbles:true}))');await wait();
+  assert.ok(await js('document.body.innerText.includes("系统保留键不可使用")'));
+  assert.equal(await js('Array.from(document.querySelectorAll("button")).find(b=>b.textContent==="保存").disabled'),true);
+  await click('重新录制');await wait();
+  await js('window.dispatchEvent(new KeyboardEvent("keydown",{key:"r",ctrlKey:true,bubbles:true}))');await wait();
+  assert.ok(await js('document.body.innerText.includes("已被「刷新当前对话」占用")'));
+  for(const theme of ['light','dark']){
+    await js('document.documentElement.dataset.theme='+JSON.stringify(theme));await wait();
+    const overflow=await js('document.documentElement.scrollWidth>innerWidth');assert.equal(overflow,false);
+    fs.writeFileSync(path.join(${JSON.stringify(screenshots)},theme+'.png'),(await win.webContents.capturePage()).toPNG());
+  }
+  await click('保存');await wait();
+  assert.equal(settings.readWindowCloseSetting().keymap['chat.tab.collapse'],'Mod+r');
+  settings.writeWindowCloseSetting({appearance:'dark'});
+  assert.equal(settings.readWindowCloseSetting().keymap['chat.tab.collapse'],'Mod+r');
+  await win.reload();await new Promise(r=>win.webContents.once('did-finish-load',r));await wait();
+  assert.equal(await js('window.testKeymap.getBinding("chat.tab.collapse")'),'Mod+r');
+  await click('恢复默认');await wait();
+  assert.equal(await js('window.testKeymap.getBinding("chat.tab.collapse")'),'Mod+-');
+  await click('修改');await wait();
+  await js('window.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}))');await wait();
+  assert.equal(await js('Array.from(document.querySelectorAll("button")).some(b=>b.textContent==="保存")'),false);
+  await js('window.testKeymap.saveKeymap({"chat.tab.expand":"Mod+K Mod+S"})');
+  await js('window.exportedKeymap=null;window.originalAnchorClick=HTMLAnchorElement.prototype.click;HTMLAnchorElement.prototype.click=function(){window.exportedKeymap={url:this.href,name:this.download}};true');
+  await click('导出 JSON');
+  const exported=await js('fetch(window.exportedKeymap.url).then(r=>r.json())');
+  assert.equal(exported.version,1);assert.equal(exported.overrides['chat.tab.expand'],'Mod+K Mod+S');
+  await js('HTMLAnchorElement.prototype.click=window.originalAnchorClick;true');
+  await js('(()=>{const input=document.querySelector("input[type=file]");const transfer=new DataTransfer();transfer.items.add(new File([JSON.stringify({version:1,overrides:{"chat.tab.collapse":"Mod+J"}})],"keymap.json",{type:"application/json"}));input.files=transfer.files;input.dispatchEvent(new Event("change",{bubbles:true}));})()');await wait();
+  assert.equal(settings.readWindowCloseSetting().keymap['chat.tab.collapse'],'Mod+J');
+  await click('全部恢复默认');await wait();
+  await js('window.testKeymap.saveKeymap({})');await wait();
+  assert.equal(settings.readWindowCloseSetting().keymap['chat.tab.collapse'],undefined);
+  let rejected=false;try{await js('window.testKeymap.saveKeymap({"chat.tab.collapse":"Mod+C"})');}catch{rejected=true;}assert.ok(rejected);
+  let mainRejected=false;
+  try{await js('window.flopsCore.setKeymap({overrides:{"chat.tab.collapse":"Mod+C"}})');}catch{mainRejected=true;}
+  assert.ok(mainRejected,'main IPC must independently reject reserved keys');
+  console.log('PASS: recording, Esc cancel, reserved keys, conflicts, save/reload/reset, import/export, settings preservation, light/dark screenshots');app.exit(0);
+}).catch(e=>{console.error(e);app.exit(1);});
+`,
+);
+require("webpack")(
+  {
+    mode: "development",
+    entry: path.join(out, "entry.jsx"),
+    output: { path: out, filename: "bundle.js" },
+    resolve: { modules: [path.join(root, "node_modules")] },
+    resolveLoader: { modules: [path.join(root, "node_modules")] },
+    module: {
+      rules: [
+        {
+          test: /\.[cm]?jsx?$/,
+          exclude: /node_modules/,
+          use: {
+            loader: "babel-loader",
+            options: { presets: [require.resolve("@babel/preset-react")] },
+          },
+        },
+        { test: /\.css$/, use: ["style-loader", "css-loader"] },
+      ],
+    },
+    devtool: false,
+  },
+  (error, stats) => {
+    if (error || stats.hasErrors()) {
+      console.error(error || stats.toString());
+      process.exitCode = 1;
+      return;
+    }
+    const env = { ...process.env };
+    delete env.ELECTRON_RUN_AS_NODE;
+    const run = spawnSync(
+      require("electron"),
+      [path.join(out, "electron.cjs")],
+      { env, stdio: "inherit" },
+    );
+    process.exitCode = run.status ?? 1;
+  },
+);

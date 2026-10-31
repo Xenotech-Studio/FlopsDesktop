@@ -1,3 +1,4 @@
+import ShortcutSettings from './ShortcutSettings.jsx';
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   ArrowUpDown,
@@ -623,6 +624,7 @@ export default function SettingsTab({
 
   /** 侧栏图标与 FlopsWeb `SETTINGS_SECTIONS` 对齐：同类目用同一 lucide 图标 */
   const sections = [
+    { id: "shortcuts", label: "\u5feb\u6377\u952e", Icon: SlidersHorizontal },
     { id: "general", label: "偏好设置", Icon: SlidersHorizontal },
     { id: "models", label: "模型", Icon: Cpu },
     { id: "usage", label: "用量统计", Icon: ChartColumn },
@@ -714,6 +716,7 @@ export default function SettingsTab({
           <h2 className="settings-main-section-heading">{activeSectionLabel}</h2>
         ) : null}
         <div className="settings-sections">
+          {activeSection === "shortcuts" ? <ShortcutSettings /> : null}
           {activeSection === "models" ? (
             <section className="settings-section settings-section--models-allowlist">
               <h4 className="settings-section-title">模型 allowlist</h4>

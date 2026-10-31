@@ -1,0 +1,224 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  actions,
+  canonical,
+  eventBinding,
+  reserved,
+  validateOverrides,
+  createDispatcher,
+  conversationCollapseMutation,
+} from "../main/shortcuts.mjs";
+
+function event(binding, mac = false, input = false) {
+  const parts = canonical(binding, mac).split("+"),
+    key = parts.pop();
+  return {
+    key: key === "=" && parts.includes("Shift") ? "+" : key,
+    code:
+      key === "="
+        ? "Equal"
+        : key === "-"
+          ? "Minus"
+          : /^[1-9]$/.test(key)
+            ? "Digit" + key
+            : "",
+    metaKey: parts.includes("Meta"),
+    ctrlKey: parts.includes("Ctrl"),
+    altKey: parts.includes("Alt"),
+    shiftKey: parts.includes("Shift"),
+    target: { closest: () => (input ? {} : null) },
+    preventDefault() {
+      this.defaultPrevented = true;
+    },
+    stopPropagation() {},
+  };
+}
+for (const mac of [false, true]) {
+  test(`${mac ? "macOS" : "Windows"}: all actions support defaults, rebind, disable and reset`, () => {
+    for (const action of actions) {
+      let overrides = {},
+        hits = 0;
+      const d = createDispatcher({
+        mac,
+        getBinding: (id) =>
+          overrides[id] ?? actions.find((a) => a.id === id).defaultBinding,
+      });
+      d.pushScope("chat");
+      d.register(action.id, () => hits++);
+      const trigger = (b) => {
+        d.setEscapeHeld(b.startsWith("EscapeHold+"));
+        return d.dispatch(event(b.replace("EscapeHold+", ""), mac));
+      };
+      assert.equal(trigger(action.defaultBinding), true, action.id);
+      assert.equal(hits, 1);
+      overrides[action.id] = "Mod+Shift+J";
+      assert.equal(trigger(action.defaultBinding), false, action.id);
+      assert.equal(trigger(overrides[action.id]), true);
+      assert.equal(hits, 2);
+      overrides[action.id] = "";
+      assert.equal(trigger("Mod+Shift+J"), false);
+      delete overrides[action.id];
+      assert.equal(trigger(action.defaultBinding), true);
+      assert.equal(hits, 3);
+    }
+  });
+  test(`${mac ? "macOS" : "Windows"}: plus key, composer scope and strict collapse/expand`, () => {
+    const rows = [
+      { id: "a", collapsed: false },
+      { id: "b", collapsed: false },
+    ];
+    let active = "a";
+    const d = createDispatcher({
+      mac,
+      getBinding: (id) => actions.find((a) => a.id === id).defaultBinding,
+    });
+    d.register(
+      "chat.tab.collapse",
+      () => (rows.find((r) => r.id === active).collapsed = true),
+    );
+    d.register(
+      "chat.tab.expand",
+      () => (rows.find((r) => r.id === active).collapsed = false),
+    );
+    assert.equal(d.dispatch(event("Mod+-", mac)), false);
+    const release = d.pushScope("chat");
+    d.dispatch(event("Mod+-", mac));
+    d.dispatch(event("Mod+-", mac));
+    assert.equal(rows[0].collapsed, true);
+    assert.equal(d.dispatch(event("Mod+Shift+=", mac, true)), false);
+    assert.equal(rows[0].collapsed, true);
+    assert.equal(d.dispatch(event("Mod+=", mac)), false);
+    d.dispatch(event("Mod+Shift+=", mac));
+    d.dispatch(event("Mod+Shift+=", mac));
+    assert.equal(rows[0].collapsed, false);
+    active = "b";
+    d.dispatch(event("Mod+-", mac));
+    assert.deepEqual(
+      rows.map((r) => r.collapsed),
+      [false, true],
+    );
+    release();
+    assert.equal(d.dispatch(event("Mod+-", mac)), false);
+    assert.equal(eventBinding(event("Mod+Shift+=", mac), mac), "Mod+Shift+=");
+  });
+}
+test("validation rejects reserved bindings, malformed imports, unknown actions on both platforms", () => {
+  for (const mod of ["Mod", "Ctrl", "Meta"])
+    for (const key of ["C", "V", "X", "Q", "W", "Z", "A"]) {
+      assert.equal(reserved(`${mod}+${key}`), true);
+      assert.throws(() =>
+        validateOverrides({ "chat.tab.collapse": `${mod}+${key}` }),
+      );
+    }
+  for (const value of [
+    null,
+    [],
+    { unknown: "Mod+J" },
+    { "chat.tab.collapse": 32 },
+    { "chat.tab.collapse": "Mod+Nope" },
+    { "chat.tab.collapse": "Mod+K Mod+S Mod+J" },
+  ])
+    assert.throws(() => validateOverrides(value));
+  assert.deepEqual(validateOverrides({ "chat.tab.collapse": "Mod+K Mod+S" }), {
+    "chat.tab.collapse": "Mod+K Mod+S",
+  });
+});
+test("chords expire, restart on mismatch, clear on blur, respect recording and IME", () => {
+  let time = 0,
+    hits = 0;
+  const d = createDispatcher({
+    now: () => time,
+    getBinding: () => "Mod+K Mod+S",
+  });
+  d.pushScope("chat");
+  d.register("chat.tab.collapse", () => hits++);
+  d.dispatch(event("Mod+K"));
+  d.dispatch(event("Mod+S"));
+  assert.equal(hits, 1);
+  d.dispatch(event("Mod+K"));
+  time = 1600;
+  assert.equal(d.dispatch(event("Mod+S")), false);
+  d.dispatch(event("Mod+K"));
+  d.clear();
+  assert.equal(d.dispatch(event("Mod+S")), false);
+  const release = d.pushScope("recording");
+  assert.equal(d.dispatch(event("Mod+K")), false);
+  release();
+  assert.equal(d.dispatch({ ...event("Mod+K"), isComposing: true }), false);
+  assert.equal(d.dispatch({ ...event("Mod+K"), repeat: true }), false);
+  d.dispatch(event("Mod+K"));
+  d.dispatch(event("Mod+K"));
+  d.dispatch(event("Mod+S"));
+  assert.equal(hits, 2);
+});
+test("scope precedence and stable conflict winner, disposed handlers do not fire", () => {
+  const d = createDispatcher({ getBinding: () => "Mod+J" });
+  const hits = [];
+  d.register("app.theme.toggle", () => hits.push("global"));
+  const dispose = d.register("chat.tab.collapse", () => hits.push("chat"));
+  d.register("chat.tab.expand", () => hits.push("expand"));
+  d.pushScope("chat");
+  d.dispatch(event("Mod+J"));
+  assert.deepEqual(hits, ["chat"]);
+  dispose();
+  d.dispatch(event("Mod+J"));
+  assert.deepEqual(hits, ["chat", "expand"]);
+});
+test("held Escape expires and is cleared when released", () => {
+  let time = 0,
+    hits = 0;
+  const d = createDispatcher({
+    now: () => time,
+    getBinding: () => "EscapeHold+1",
+  });
+  d.register("workspace.project.select.1", () => hits++);
+  d.setEscapeHeld(true);
+  d.dispatch(event("1"));
+  d.dispatch(event("1"));
+  assert.equal(hits, 2);
+  time = 5001;
+  assert.equal(d.dispatch(event("1")), false);
+  d.setEscapeHeld(true);
+  d.setEscapeHeld(false);
+  assert.equal(d.dispatch(event("1")), false);
+});
+test("plain printable rebindings never steal composer text even for navigation actions", () => {
+  const d = createDispatcher({ getBinding: () => "J" });
+  d.pushScope("chat");
+  d.register("chat.tab.select.1", () => assert.fail("must not navigate"));
+  assert.equal(d.dispatch(event("J", false, true)), false);
+});
+test("native shell menu accelerators cannot be assigned renderer actions", () => {
+  for (const key of ["Mod+Shift+R", "Ctrl+Shift+I", "Meta+Alt+I", "F12"])
+    assert.throws(() => validateOverrides({ "chat.tab.collapse": key }));
+});
+test("real Pin mutation helper keeps explicit collapse/expand idempotent and preserves toggle callers", () => {
+  const rows = [
+    { id: "a", collapsed: false },
+    { id: "b", collapsed: true },
+  ];
+  assert.equal(conversationCollapseMutation(rows, "missing", true), null);
+  assert.equal(conversationCollapseMutation(rows, "a", false), null);
+  assert.equal(conversationCollapseMutation(rows, "b", true), null);
+  assert.deepEqual(conversationCollapseMutation(rows, "a", true), {
+    op: "set_collapsed",
+    id: "a",
+    collapsed: true,
+  });
+  assert.deepEqual(conversationCollapseMutation(rows, "b", false), {
+    op: "set_collapsed",
+    id: "b",
+    collapsed: false,
+  });
+  assert.deepEqual(conversationCollapseMutation(rows, "a"), {
+    op: "set_collapsed",
+    id: "a",
+    collapsed: true,
+  });
+  assert.deepEqual(conversationCollapseMutation(rows, "b"), {
+    op: "set_collapsed",
+    id: "b",
+    collapsed: false,
+  });
+});

@@ -483,6 +483,7 @@ function readWindowCloseSetting() {
       destroyWindowOnClose: typeof data.destroyWindowOnClose === "boolean" ? data.destroyWindowOnClose : true,
       showModelPriceInDropdown: data.showModelPriceInDropdown !== false,
       appIcon: typeof data.appIcon === "string" && data.appIcon.trim() ? data.appIcon.trim() : "tray-icon",
+      keymap: data.keymap && typeof data.keymap === "object" && !Array.isArray(data.keymap) ? data.keymap : {},
       appearance: normalizeAppearanceMode(data.appearance),
       cobrowserZoom: normalizeCobrowserZoom(data.cobrowserZoom),
       cobrowserTrustedInsecureOrigins: normalizeTrustedInsecureOrigins(data.cobrowserTrustedInsecureOrigins),

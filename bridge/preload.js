@@ -190,6 +190,8 @@ contextBridge.exposeInMainWorld("flopsCore", {
   startupSet: (payload) => ipcRenderer.invoke("core:startup:set", payload),
   getWindowCloseBehavior: () => ipcRenderer.invoke("core:settings:getWindowCloseBehavior"),
   setWindowCloseBehavior: (payload) => ipcRenderer.invoke("core:settings:setWindowCloseBehavior", payload),
+  getKeymap: () => ipcRenderer.invoke("core:settings:getKeymap"),
+  setKeymap: (payload) => ipcRenderer.invoke("core:settings:setKeymap", payload),
   getAppearance: () => ipcRenderer.invoke("core:settings:getAppearance"),
   setAppearance: (payload) => ipcRenderer.invoke("core:settings:setAppearance", payload),
   getCobrowserZoom: () => ipcRenderer.invoke("core:settings:getCobrowserZoom"),

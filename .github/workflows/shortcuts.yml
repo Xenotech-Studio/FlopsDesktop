@@ -1,0 +1,30 @@
+name: shortcuts regression
+on:
+  push:
+  pull_request:
+jobs:
+  shortcuts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          token: ${{ secrets.ORG_READ_TOKEN || github.token }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: corepack enable
+      - run: yarn install --frozen-lockfile --ignore-scripts
+      - run: node node_modules/electron/install.js
+      - name: Configure Electron sandbox
+        run: |
+          sudo chown root:root node_modules/electron/dist/chrome-sandbox
+          sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
+      - run: node --test tests/shortcuts.test.mjs
+      - run: xvfb-run -a node scripts/test-shortcuts-electron.cjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shortcuts-screenshots
+          path: artifacts/shortcuts/*.png

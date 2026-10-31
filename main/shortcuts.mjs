@@ -1,0 +1,269 @@
+const action = (id, title, defaultBinding, scope, category, extra = {}) => ({
+  id,
+  title,
+  defaultBinding,
+  scope,
+  category,
+  ...extra,
+});
+// Keep this module dependency-free: main-process IPC validates the same schema
+// as the renderer, and Electron packages it under main/**/*.
+export const actions = [
+  action("chat.tab.collapse", "折叠当前对话 tab", "Mod+-", "chat", "对话"),
+  action("chat.tab.expand", "展开当前对话 tab", "Mod+Shift+=", "chat", "对话"),
+  action("chat.refresh", "刷新当前对话", "Mod+R", "chat", "对话", {
+    allowInInput: true,
+  }),
+  action("chat.tab.previous", "上一个对话", "Nav+ArrowLeft", "chat", "对话", {
+    allowInInput: true,
+  }),
+  action("chat.tab.next", "下一个对话", "Nav+ArrowRight", "chat", "对话", {
+    allowInInput: true,
+  }),
+  ...Array.from({ length: 9 }, (_, i) =>
+    action(
+      `chat.tab.select.${i + 1}`,
+      `切换到第 ${i + 1} 个对话`,
+      `Nav+${i + 1}`,
+      "chat",
+      "对话",
+      { allowInInput: true },
+    ),
+  ),
+  ...Array.from({ length: 3 }, (_, i) =>
+    action(
+      `workspace.tab.select.${i + 1}`,
+      `切换到第 ${i + 1} 个顶部 tab`,
+      `F${i + 1}`,
+      "global",
+      "工作区",
+      { allowInInput: true },
+    ),
+  ),
+  ...Array.from({ length: 9 }, (_, i) =>
+    action(
+      `workspace.project.select.${i + 1}`,
+      `切换到第 ${i + 1} 个项目`,
+      `EscapeHold+${i + 1}`,
+      "global",
+      "工作区",
+      { allowInInput: true },
+    ),
+  ),
+  action(
+    "workspace.docs.open",
+    "打开 Docs 工作区",
+    "EscapeHold+`",
+    "global",
+    "工作区",
+    { allowInInput: true },
+  ),
+  action("app.theme.toggle", "切换亮色 / 暗色", "Mod+F1", "global", "应用", {
+    allowInInput: true,
+  }),
+];
+export const isMac = () =>
+  typeof window !== "undefined" &&
+  (window.flopsCore?.platform === "darwin" ||
+    /Mac/i.test(globalThis.navigator?.platform || ""));
+export function conversationCollapseMutation(rows, id, collapsed) {
+  const row = rows.find((item) => item.id === id);
+  if (!row) return null;
+  const next = typeof collapsed === "boolean" ? collapsed : !row.collapsed;
+  return !!row.collapsed === next
+    ? null
+    : { op: "set_collapsed", id, collapsed: next };
+}
+export function canonical(binding, mac = isMac()) {
+  return binding
+    .trim()
+    .split(/\s+/)
+    .map((stroke) => {
+      const parts = stroke
+        .replace(/^Nav\+/, mac ? "Meta+" : "Alt+")
+        .replace(/Mod/g, mac ? "Meta" : "Ctrl")
+        .split("+");
+      const key = parts.pop().toLowerCase();
+      if (
+        !/^(?:[a-z0-9`=\-.,/;\[\]\\']|f(?:[1-9]|1[0-2])|arrow(?:left|right|up|down)|escape|enter|space|tab|backspace|delete|home|end|pageup|pagedown)$/.test(
+          key,
+        )
+      )
+        throw new Error("不支持的按键");
+      if (
+        parts.some(
+          (p) => !["EscapeHold", "Meta", "Ctrl", "Alt", "Shift"].includes(p),
+        ) ||
+        new Set(parts).size !== parts.length
+      )
+        throw new Error("无效修饰键");
+      return ["EscapeHold", "Meta", "Ctrl", "Alt", "Shift"]
+        .filter((p) => parts.includes(p))
+        .concat(key)
+        .join("+");
+    })
+    .join(" ");
+}
+export function eventBinding(e, mac = isMac()) {
+  if (["Control", "Meta", "Alt", "Shift"].includes(e.key)) return "";
+  let key = e.key === " " ? "Space" : e.key;
+  if (/^(Digit|Numpad)[1-9]$/.test(e.code || "")) key = e.code.slice(-1);
+  if (e.code === "Equal" || key === "+") key = "=";
+  if (e.code === "Minus") key = "-";
+  const binding = [
+    e.metaKey && (mac ? "Mod" : "Meta"),
+    e.ctrlKey && (mac ? "Ctrl" : "Mod"),
+    e.altKey && "Alt",
+    e.shiftKey && "Shift",
+    key,
+  ]
+    .filter(Boolean)
+    .join("+");
+  try {
+    canonical(binding, mac);
+    return binding;
+  } catch {
+    return "";
+  }
+}
+export const reserved = (binding) =>
+  [false, true].some((mac) =>
+    binding
+      .split(/\s+/)
+      .some(
+        (s) =>
+          /^(Meta|Ctrl)\+(?:Shift\+)?[cvxqwza]$/.test(canonical(s, mac)) ||
+          [
+            "Meta+Shift+r",
+            "Ctrl+Shift+r",
+            "Ctrl+Shift+i",
+            "Meta+Alt+i",
+            "Meta+Shift+i",
+            "f12",
+          ].includes(canonical(s, mac)),
+      ),
+  );
+export function validateOverrides(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new Error("键位必须是 JSON 对象");
+  const out = {};
+  for (const [id, binding] of Object.entries(value)) {
+    if (
+      !actions.some((a) => a.id === id) ||
+      typeof binding !== "string" ||
+      binding.length > 100
+    )
+      throw new Error(`无效动作或键位：${id}`);
+    if (binding) {
+      if (binding.trim().split(/\s+/).length > 2)
+        throw new Error("最多支持两段快捷键");
+      canonical(binding);
+      if (reserved(binding)) throw new Error("系统保留键不可使用");
+    }
+    out[id] = binding;
+  }
+  return out;
+}
+export function formatBinding(binding) {
+  return (
+    binding
+      .replace(/Mod\+Shift\+=/g, "Mod++")
+      .replace(/EscapeHold/g, "Esc（按住）")
+      .replace(/Nav/g, isMac() ? "Command" : "Alt")
+      .replace(/Mod/g, isMac() ? "Command" : "Ctrl") || "未设置"
+  );
+}
+export function createDispatcher({
+  getBinding,
+  mac = isMac(),
+  now = Date.now,
+}) {
+  const handlers = new Map(),
+    scopes = ["global"];
+  let pending = null,
+    escapeAt = null;
+  return {
+    register(id, run, enabled = () => true) {
+      const entry = { run, enabled };
+      handlers.set(id, entry);
+      return () => {
+        if (handlers.get(id) === entry) handlers.delete(id);
+      };
+    },
+    pushScope(scope) {
+      scopes.push(scope);
+      return () => {
+        const i = scopes.lastIndexOf(scope);
+        if (i > 0) scopes.splice(i, 1);
+      };
+    },
+    setEscapeHeld(held) {
+      escapeAt = held ? now() : null;
+      pending = null;
+    },
+    clear() {
+      pending = null;
+      escapeAt = null;
+    },
+    dispatch(e) {
+      if (
+        e.defaultPrevented ||
+        e.isComposing ||
+        e.repeat ||
+        scopes.at(-1) === "recording"
+      )
+        return false;
+      const raw = eventBinding(e, mac);
+      if (!raw) return false;
+      const held = escapeAt !== null && now() - escapeAt <= 5000;
+      const stroke = canonical((held ? "EscapeHold+" : "") + raw, mac),
+        input = !!e.target?.closest?.(
+          'input,textarea,select,[contenteditable]:not([contenteditable="false"]),.cm-editor,.xterm',
+        );
+      if (pending && now() - pending.at > 1500) pending = null;
+      const candidates = actions
+        .filter(
+          (a) =>
+            a.enabled !== false &&
+            handlers.get(a.id)?.enabled() &&
+            (a.scope === "global" || scopes.includes(a.scope)) &&
+            (!input ||
+              (a.allowInInput &&
+                (e.metaKey ||
+                  e.ctrlKey ||
+                  e.altKey ||
+                  /^F\d+$/i.test(e.key) ||
+                  held ||
+                  pending))),
+        )
+        .sort(
+          (a, b) => scopes.lastIndexOf(b.scope) - scopes.lastIndexOf(a.scope),
+        );
+      const find = (sequence) =>
+        candidates.filter((a) => {
+          const b = getBinding(a.id);
+          if (!b) return false;
+          const c = canonical(b, mac);
+          return c === sequence || c.startsWith(sequence + " ");
+        });
+      let sequence = pending ? `${pending.stroke} ${stroke}` : stroke,
+        matches = find(sequence);
+      if (!matches.length && pending) {
+        pending = null;
+        sequence = stroke;
+        matches = find(sequence);
+      }
+      if (!matches.length) return false;
+      e.preventDefault();
+      e.stopPropagation?.();
+      const complete = matches.find(
+        (a) => canonical(getBinding(a.id), mac) === sequence,
+      );
+      if (complete) {
+        pending = null;
+        handlers.get(complete.id).run(e);
+      } else pending = { stroke: sequence, at: now() };
+      return true;
+    },
+  };
+}

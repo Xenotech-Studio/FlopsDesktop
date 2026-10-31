@@ -128,6 +128,15 @@ function registerIpcHandlers(opts) {
     settings.writeWindowCloseSetting({ destroyWindowOnClose: v });
     return { destroyWindowOnClose: v };
   });
+  ipcMain.handle("core:settings:getKeymap", () => ({ overrides: settings.readWindowCloseSetting().keymap || {} }));
+  ipcMain.handle("core:settings:setKeymap", async (_event, payload) => {
+    const { validateOverrides } = await import('./shortcuts.mjs');
+    const overrides = validateOverrides(payload?.overrides);
+    settings.writeWindowCloseSetting({ keymap: overrides });
+    const persisted = settings.readWindowCloseSetting().keymap || {};
+    if (JSON.stringify(persisted) !== JSON.stringify(overrides)) throw new Error('Keymap persistence failed');
+    return { overrides: persisted };
+  });
   ipcMain.handle("core:settings:getAppearance", () => {
     const s = settings.readWindowCloseSetting();
     return { appearance: settings.normalizeAppearanceMode(s.appearance) };

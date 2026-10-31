@@ -498,7 +498,7 @@ function setupMainMenu() {
     {
       label: "View",
       submenu: [
-        { role: "reload" },
+        { role: "reload", accelerator: null },
         { role: "forceReload" },
         {
           label: "Toggle Developer Tools",

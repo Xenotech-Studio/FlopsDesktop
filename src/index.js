@@ -1,3 +1,5 @@
+import { dispatcher, useShortcut, useShortcutHost } from './shortcuts/store.js';
+import { conversationCollapseMutation } from './shortcuts/core.mjs';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
 import { createPortal } from "react-dom";
@@ -138,6 +140,7 @@ function writeCachedTtsAutoplay(enabled) {
 
 function App() {
   const coreApi = window.flopsCore;
+  useShortcutHost(coreApi);
   const [activeTab, setActiveTab] = useState("chat");
   /**
    * 当前选中的项目（来自 ChatTab 内 ConversationSidebar 的项目行点击）；null = 全局 Chat 视图。
@@ -689,11 +692,8 @@ function App() {
    * 注意这只是数字消费的其中一条路径：ConversationSidebar.jsx 自己还有一条不需要 Esc 的独立
    * 「侧边栏开着 + 按数字」监听（选项目，不依赖这里的 held），那条路径自己挡输入法/搜索框打字。
    */
-  const projectJumpEscHeldRef = useRef(false);
   /** 跨组件信号：ChatTab Esc keyup 检查此标记，若已被 index.js 数字消费则跳过开侧栏 */
   const projectJumpEscConsumedRef = useRef(false);
-  /** Esc keydown 时刻；配合 ESC_HOLD_MAX_MS 判定「这次 keyup 已经丢了」 */
-  const projectJumpEscDownAtRef = useRef(0);
   /**
    * 侧边栏开关的 ref 镜像。刻意**不**把 historyDropdownOpen 写进下面 effect 的 deps：
    * 开侧边栏是 ChatTab 的 Esc keyup 监听触发的，两个监听之间栈清空会触发微任务检查点，React 对
@@ -704,52 +704,33 @@ function App() {
   const historyDropdownOpenRef = useRef(historyDropdownOpen);
   historyDropdownOpenRef.current = historyDropdownOpen;
   useEffect(() => {
-    /** 真人按住 Esc 再按数字不会超过这个量级；超了就认定 keyup 已丢失 */
-    const ESC_HOLD_MAX_MS = 5000;
+    // 按住态和 5 秒超时由 dispatcher 管理；此处保留与侧边栏 keyup 的协调。
     const clearEscHold = () => {
-      projectJumpEscHeldRef.current = false;
-      projectJumpEscDownAtRef.current = 0;
+      dispatcher.setEscapeHeld(false);
     };
     const onDown = (e) => {
       if (e.key === "Escape") {
-        projectJumpEscHeldRef.current = true;
-        projectJumpEscDownAtRef.current = Date.now();
+        dispatcher.setEscapeHeld(true);
         projectJumpEscConsumedRef.current = false;
         return;
       }
-      if (!projectJumpEscHeldRef.current) return;
-      // 防线 1：侧边栏开着 ⇒ 用户在搜索框打字。真「按住 Esc」会先被 ChatTab 的 keydown 用来收起
-      // 侧边栏（ChatTab.jsx 的 historyDropdownOpen 分支），所以能走到这里的 held 恒为残留态。
-      if (historyDropdownOpenRef.current) {
-        clearEscHold();
-        return;
-      }
-      // 防线 2：按住时长上限——keyup 丢失后的自愈，不依赖任何具体丢失原因。
-      if (Date.now() - projectJumpEscDownAtRef.current > ESC_HOLD_MAX_MS) {
-        clearEscHold();
-        return;
-      }
-      // Esc + ` → 打开 Docs（用 code 避开输入法中英文差异）
-      if (e.code === "Backquote") {
-        e.preventDefault();
-        clearEscHold();
-        projectJumpEscConsumedRef.current = true;
-        setSelectedProject(null);
-        setDocsOpen(true);
-        return;
-      }
-      const n = parseInt(e.key, 10);
-      if (isNaN(n) || n < 1 || n > 9) return;
-      const proj = projectMenuList[n - 1];
-      if (!proj) return;
-      e.preventDefault();
-      // 不清 held——按住 Esc 可以继续按数字切换到别的项目，直到松开 Esc
-      projectJumpEscConsumedRef.current = true;
-      if (activeTab !== "chat") setActiveTab("chat");
-      setDocsOpen(false);
-      setSelectedProject(proj);
-      setProjectSubTab(lsGet(LS_KEYS.projectSubtab, "") || PROJECT_SUBTABS[0].key);
+
     };
+    const canJump = () => {
+      if (!historyDropdownOpenRef.current) return true;
+      clearEscHold();
+      return false;
+    };
+    const releaseProjects = Array.from({length:9}, (_,i) => dispatcher.register(`workspace.project.select.${i+1}`, () => {
+      const proj=projectMenuList[i];if(!proj)return;
+      projectJumpEscConsumedRef.current=true;
+      setActiveTab('chat');setDocsOpen(false);setSelectedProject(proj);
+      setProjectSubTab(lsGet(LS_KEYS.projectSubtab, '') || PROJECT_SUBTABS[0].key);
+    }, canJump));
+    const releaseDocs = dispatcher.register('workspace.docs.open', () => {
+      clearEscHold();projectJumpEscConsumedRef.current=true;
+      setSelectedProject(null);setDocsOpen(true);
+    }, canJump);
     const onUp = (e) => {
       if (e.key === "Escape") {
         clearEscHold();
@@ -764,6 +745,7 @@ function App() {
     // 防线 3：焦点离开本渲染层（切到 WebContentsView / 别的窗口）后 keyup 必然收不到，就地清残留。
     window.addEventListener("blur", clearEscHold);
     return () => {
+      releaseProjects.forEach(fn=>fn());releaseDocs();
       window.removeEventListener("keydown", onDown);
       window.removeEventListener("keyup", onUp);
       window.removeEventListener("blur", clearEscHold);
@@ -775,13 +757,7 @@ function App() {
    *  Project 态：F1=Chats, F2=Tasks, F3=Info
    *  Docs 态 / Settings 页：不响应 */
   useEffect(() => {
-    const onDown = (e) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
-      const m = e.key.match(/^F(\d+)$/);
-      if (!m) return;
-      const n = parseInt(m[1], 10);
-      if (isNaN(n) || n < 1) return;
-      e.preventDefault();
+    const cleanups = [1,2,3].map(n => dispatcher.register(`workspace.tab.select.${n}`, () => {
       // 项目工作区（chat 页 + 选中 project）：切项目子 tab
       if (activeTab === "chat" && selectedProject) {
         const idx = n - 1;
@@ -799,9 +775,8 @@ function App() {
         if (n === 1) setActiveTab("chat");
         return;
       }
-    };
-    window.addEventListener("keydown", onDown);
-    return () => window.removeEventListener("keydown", onDown);
+    }));
+    return () => cleanups.forEach(fn => fn());
   }, [activeTab, selectedProject, docsOpen]);
 
   useEffect(() => {
@@ -1497,10 +1472,10 @@ function App() {
    *
    * collapsed 由服务端 Pin 保存，经同一队列同步；被动快照不产生写入。
    */
-  const toggleConversationTabCollapsed = useCallback((id) => {
+  const toggleConversationTabCollapsed = useCallback((id, collapsed) => {
     if (!id) return;
-    const row = conversationListRef.current.find(c => c.id === id);
-    if (row) pinSyncRef.current?.mutate([{ op: 'set_collapsed', id, collapsed: !row.collapsed }]);
+    const mutation = conversationCollapseMutation(conversationListRef.current, id, collapsed);
+    if (mutation) pinSyncRef.current?.mutate([mutation]);
   }, []);
 
   const closeConversationTab = useCallback((id) => {
@@ -1707,23 +1682,10 @@ function App() {
   }, [appearanceMode]);
 
   /* Cmd/Ctrl+F1 切换亮色/暗色。自动（system）时按系统实际主题取反；不会切到 system */
-  useEffect(() => {
-    const onKey = (e) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === "F1") {
-        e.preventDefault();
-        let next;
-        if (appearanceMode === "system") {
-          next = window.matchMedia("(prefers-color-scheme: dark)").matches ? "light" : "dark";
-        } else {
-          next = appearanceMode === "light" ? "dark" : "light";
-        }
-        handleAppearanceModeChange(next);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-    // appearanceMode 始终从 state 读最新值（闭包），handleAppearanceModeChange 引用稳定
-  }, [appearanceMode, handleAppearanceModeChange]);
+  useShortcut('app.theme.toggle', () => {
+    const dark = appearanceMode === 'system' ? window.matchMedia('(prefers-color-scheme: dark)').matches : appearanceMode === 'dark';
+    handleAppearanceModeChange(dark ? 'light' : 'dark');
+  });
 
   useEffect(() => {
     if (!coreApi || typeof coreApi.getAppVersion !== "function") return;

@@ -1,3 +1,5 @@
+import { dispatcher, useShortcut, useShortcutScope, useKeymap } from '../shortcuts/store.js';
+import { formatBinding } from '../shortcuts/core.mjs';
 import { copyConversationRef } from '../flops-chat-ui/conversationReferences.js';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -22,7 +24,7 @@ import ProjectChatDock from "./ProjectChatDock.jsx";
 import DocsWorkspace from "./DocsWorkspace.jsx";
 import ConversationTabHoverCard from "./ConversationTabHoverCard.jsx";
 import { loadConversationHoverTasks } from "../utils/conversationHoverTasks.js";
-import { isConversationNavModifier, parseNavDigit } from "../utils/navModifiers.js";
+import { isConversationNavModifier } from "../utils/navModifiers.js";
 
 /** FlopsWeb 网页访问域，用于 tab 右键菜单「在浏览器打开」外链（对话页路由 /c/:conversationId）。 */
 const CHAT_WEB_ORIGIN = "https://flops.xenotech.studio";
@@ -343,25 +345,8 @@ export default function ChatTab({
   const sidebarRestorePendingRef = useRef(false);
 
   /** 对话层 ← → 切换已打开对话（mac ⌘、Windows Alt；见 utils/navModifiers.js） */
-  useEffect(() => {
-    const onKey = (e) => {
-      // 对话层：mac 是 ⌘、Windows 是 Alt（键位物理位置与 ⌘ 对齐，肌肉记忆一致）。
-      // 判据里已排掉工作区层多按的那颗（mac 的 ⌃ / Windows 的 Ctrl），两层互斥，
-      // 见 utils/navModifiers.js。不排的话工作区的组合会连带被这里吃掉并 preventDefault，
-      // 工作区那套永远轮不上。
-      if (!isConversationNavModifier(e)) return;
-      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
-      if (!conversationList.length) return;
-      const idx = conversationList.findIndex((c) => c.id === conversationId);
-      if (idx < 0) return;
-      const next = e.key === 'ArrowLeft' ? idx - 1 : idx + 1;
-      if (next < 0 || next >= conversationList.length) return;
-      e.preventDefault();
-      openOrSelectConversation(conversationList[next].id, conversationList[next]);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [conversationList, conversationId, openOrSelectConversation]);
+  useShortcut('chat.tab.previous', () => remoteMicSwitch(-1), !hidden);
+  useShortcut('chat.tab.next', () => remoteMicSwitch(1), !hidden);
 
   /** 手机录音页左侧手柄左右推 → 切换已打开对话（SSE event=navigate, axis=x）。
    *  与上面 Cmd+←→ 同一套语义：按 conversationList 顺序走一格、两端不循环。刻意不跟键盘处理器
@@ -400,9 +385,23 @@ export default function ChatTab({
   }, [numberedConversations]);
 
   /** 按住对话层修饰键（mac ⌘ / Windows Alt）期间在 tab 上显示角标数字（松开即消失）。
-   *  与下面的数字跳转同一个 keydown 监听：修饰键状态只有一个来源，
-   *  不会出现「角标说 3、按下去跳到 4」。 */
+   *  数字跳转由 dispatcher 统一处理；改过键的动作不再显示默认数字角标。 */
   const [cmdBadgeVisible, setCmdBadgeVisible] = useState(false);
+  const { getBinding } = useKeymap();
+  useShortcutScope('chat', !hidden);
+  const canCollapse = !hidden && !selectedProject && !docsOpen && !!conversationId;
+  useShortcut('chat.tab.collapse', () => toggleConversationTabCollapsed?.(conversationId, true), canCollapse);
+  useShortcut('chat.tab.expand', () => toggleConversationTabCollapsed?.(conversationId, false), canCollapse);
+  useShortcut('chat.refresh', () => handleRefreshConversation(), !hidden);
+  useEffect(() => {
+    if(hidden) return;
+    const cleanups = Array.from({length:9}, (_,i) => dispatcher.register(`chat.tab.select.${i+1}`, () => {
+      const c = numberedConversations[i];
+      if(c) openOrSelectConversation(c.id,c);
+    }));
+    return () => cleanups.forEach(fn => fn());
+  },[hidden,numberedConversations,openOrSelectConversation]);
+
 
   /** 对话层 + 数字 1-9 跳转到第 N 个已打开对话（mac ⌘、Windows Alt；顺序 = numberedConversations） */
   useEffect(() => {
@@ -413,17 +412,7 @@ export default function ChatTab({
       // 按住 Shift 时也不出对话序号角标：Shift+数字 在 mac 上是 !@#$… 这些符号，本来就跳不了，
       // 亮着一排数字反而误导。
       setCmdBadgeVisible(held && !e.shiftKey);
-      if (!held) return;
-      // 主键盘数字排 + 小键盘都认（parseNavDigit 走 e.code，不受 NumLock / 布局影响）。
-      const n = parseNavDigit(e);
-      if (n == null) return;
-      // **识别出数字就吞**，哪怕没有第 n 个对话可跳。
-      // Windows 上尤其要紧：Alt+小键盘数字 是 legacy 的「Alt 码输入」，漏下去会往输入框里
-      // 插字符（Alt+1 → ☺）。少了这一行，「按了没反应」就会变成「按了插了个怪字符」。
-      e.preventDefault();
-      if (n > numberedConversations.length) return;
-      const c = numberedConversations[n - 1];
-      openOrSelectConversation(c.id, c);
+
     };
     // 松开修饰键的那个 keyup 自身 metaKey/altKey 已为 false（修饰键 keyup 反映的是键后状态），
     // 故这里同样只看修饰键状态，无需按 e.key 分辨是哪颗键。
@@ -441,16 +430,6 @@ export default function ChatTab({
     };
   }, [numberedConversations, openOrSelectConversation]);
 
-  /** Cmd/Ctrl+R 拦截 Electron 页面刷新 → 改为刷新当前对话 */
-  useEffect(() => {
-    const onKey = (e) => {
-      if (!(e.metaKey || e.ctrlKey) || e.key !== 'r') return;
-      e.preventDefault();
-      handleRefreshConversation();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [handleRefreshConversation]);
 
   /* 「对话信息」是 ChatTab 内嵌 overlay（无 aria-modal），在这里认领 Esc；
      其余浮层各自认领（useEscClaim）或带 aria-modal 由 DOM 兜底覆盖。 */
@@ -972,7 +951,7 @@ export default function ChatTab({
                 Boolean(panelUnreadById?.[c.id]);
               const tabCollapsed = Boolean(c.collapsed);
               // 折叠 tab 不在 numberedConversations 里，查表天然拿不到号，无需另加判断
-              const tabCmdBadge = cmdBadgeVisible ? cmdBadgeNumberById.get(c.id) : undefined;
+              const tabCmdBadge = cmdBadgeVisible && getBinding(`chat.tab.select.${cmdBadgeNumberById.get(c.id)}`) === `Nav+${cmdBadgeNumberById.get(c.id)}` ? cmdBadgeNumberById.get(c.id) : undefined;
               const tabStatusLabel = tabStreaming
                 ? "回复生成中"
                 : tabHasTasks
@@ -1166,6 +1145,7 @@ export default function ChatTab({
                 ? <PanelLeftOpen size={14} strokeWidth={2} aria-hidden />
                 : <PanelLeftClose size={14} strokeWidth={2} aria-hidden />}
               {conversationList.find((c) => c.id === tabContextMenu.id)?.collapsed ? "展开" : "折叠"}
+              <span style={{ marginLeft: 'auto', opacity: 0.6 }}>{formatBinding(getBinding(conversationList.find(c => c.id === tabContextMenu.id)?.collapsed ? 'chat.tab.expand' : 'chat.tab.collapse'))}</span>
             </button>
             <div className="cowriter-doc-tab-context-menu__sep" role="separator" />
             <button
