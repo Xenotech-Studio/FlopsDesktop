@@ -2618,6 +2618,9 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   width: 14px;
   color: var(--color-text-strong, #171717);
 }
+.conversation-tab-label + .conversation-tab-audio {
+  margin-left: 6px;
+}
 .conversation-tab.is-active .conversation-tab-audio {
   color: currentColor;
 }
