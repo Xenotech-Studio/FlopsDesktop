@@ -1353,10 +1353,9 @@ html[data-theme="dark"] .coplanner-detail-card {
   border-radius: 999px;
   border-style: solid;
   border-color: var(--color-bg-muted, #f3f4f6);
-  /* 左侧不描边：最左恒是 sticky 的目录胶囊（或滚动条自身圆角灰底）提供左端帽，
-     这条 2px 左描边（z-index:5）会盖在「切换」按钮 hover 灰底圆的左缘上，
-     视觉上像 hover 圆离胶囊左边缘有段距离。右/上/下仍描边收紧外沿。 */
-  border-width: 1px 2px 1px 0;
+  /* This overlay sits above the tabs. Top/bottom strokes painted over their
+     curved edges; retain only the right scroll-end trim, not a horizontal cap. */
+  border-width: 0 2px 0 0;
   pointer-events: none;
 }
 
@@ -1533,6 +1532,17 @@ html[data-theme="dark"] .cowriter-doc-tab-segment--active {
   cursor: pointer;
   text-align: center;
   transition: color 0.15s ease;
+}
+
+/* Coplanner starts with placeholder titles, then receives project names.
+   A stable line box avoids font-dependent `normal` height changes. No fixed
+   tab height: larger accessible content may still grow the track naturally. */
+.cowriter-doc-pane.left-pane-placeholder--coplanner {
+  --cowriter-doc-tab-capsule-height: 30px;
+}
+.left-pane-placeholder--coplanner .cowriter-doc-tab-segment-main,
+.left-pane-placeholder--coplanner .sidebar-mode-switcher__seg {
+  line-height: 17px;
 }
 
 .cowriter-doc-tabs-scroll--overflowing .cowriter-doc-tab-segment-main {
