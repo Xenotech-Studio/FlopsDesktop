@@ -690,19 +690,31 @@ export default function ChatTab({
     const measure = () => {
       const el = tabContextMenuRef?.current;
       if (!el) return;
-      // Match the FlowDoc anchor; clamp measured dimensions before claiming occlusion.
+      // 锚点元素可能已随标签关闭而卸载：直接收起菜单，避免菜单停在旧位置。
+      const anchor = tabContextMenu.anchor;
+      if (anchor && !anchor.isConnected) {
+        setTabContextMenu(null);
+        return;
+      }
+      // 每次重取锚点位置（而非用点击时的死坐标）：标签栏横向滚动/窗口变化时菜单跟着标签走。
+      const aRect = anchor ? anchor.getBoundingClientRect() : null;
+      const desiredX = aRect ? aRect.left : tabContextMenu.x;
+      const desiredY = aRect ? aRect.bottom + 4 : tabContextMenu.y;
       const rect = el.getBoundingClientRect();
-      el.style.left = `${Math.max(8, Math.min(tabContextMenu.x, window.innerWidth - rect.width - 8))}px`;
-      el.style.top = `${Math.max(8, Math.min(tabContextMenu.y, window.innerHeight - rect.height - 8))}px`;
+      el.style.left = `${Math.max(8, Math.min(desiredX, window.innerWidth - rect.width - 8))}px`;
+      el.style.top = `${Math.max(8, Math.min(desiredY, window.innerHeight - rect.height - 8))}px`;
       setContextMenuOverlapsCobrowser(anyCobrowserAnchorOverlaps(el.getBoundingClientRect()));
     };
     measure();
     window.addEventListener("resize", measure);
+    // 捕获阶段监听滚动：标签栏自身横向滚动（以及任何祖先滚动）都能让菜单跟随。
+    window.addEventListener("scroll", measure, true);
     // 菜单开着期间 cobrowser 锚点仍可能挪动（侧边栏切换等与菜单无关的操作）；菜单存活期短，
     // 轮询兜底代价可忽略（与 hover 卡片同一取舍）。
     const poll = window.setInterval(measure, 300);
     return () => {
       window.removeEventListener("resize", measure);
+      window.removeEventListener("scroll", measure, true);
       window.clearInterval(poll);
     };
   }, [tabContextMenu, tabContextMenuRef]);
@@ -981,8 +993,8 @@ export default function ChatTab({
                 onContextMenu={(e) => {
                   e.preventDefault();
                   hideTabHoverCard();
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  setTabContextMenu({ id: c.id, x: rect.left + 18, y: rect.bottom + 4 });
+                  // 存锚点元素而非死坐标：标签栏横向滚动时按下方的 measure 重取位置，菜单跟着标签走。
+                  setTabContextMenu({ id: c.id, anchor: e.currentTarget });
                 }}
                 draggable
                 onDragStart={(e) => {
