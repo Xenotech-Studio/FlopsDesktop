@@ -7383,6 +7383,14 @@ html[data-theme="dark"] .cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scr
  * --cobrowser-corner 是这一处的唯一可调点：外壳下两角、定格图下两角、以及主进程那两个遮罩
  * 全都跟着它走（遮罩是由渲染层读**解析后**的 border-bottom-*-radius 下发的，见 readCornerConfig）。
  * 想让左下角回到贴窗口的 12px，把它改成 12px 即可，三处会一起变。 */
+/* Cocoder's 12px line-height + padding previously only reached the 28px minimum.
+   Match the browser's explicit capsule geometry; dependent headers use this token. */
+.cowriter-doc-pane.left-pane-cocoder {
+  --cowriter-doc-tab-capsule-height: 30.5px;
+}
+.left-pane-cocoder .cocoder-file-tab {
+  height: var(--cowriter-doc-tab-capsule-height);
+}
 .cowriter-doc-pane.left-pane-placeholder--cobrowser {
   --cobrowser-corner: var(--cowriter-doc-pane-radius, 27px);
   border-bottom-left-radius: var(--cobrowser-corner);

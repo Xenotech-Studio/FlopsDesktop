@@ -244,6 +244,18 @@ html[data-theme="dark"] .docs-workspace__doc > .cowriter-doc-pane {
     font-weight: 600;
 }
 
+/* Keep the flat document design above the more-specific shared dark capsule rules.
+ * Use an inset underline: horizontal overflow may clip an outer shadow. */
+html[data-theme="dark"] .docs-workspace .cowriter-doc-tabs-scroll,
+html[data-theme="dark"] .docs-workspace .cowriter-doc-tabs-scroll-shell {
+    background: transparent;
+}
+html[data-theme="dark"] .docs-workspace .cowriter-doc-tab-segment--active {
+    background: transparent;
+    border: none;
+    box-shadow: inset 0 -2px 0 var(--color-text, #ededed);
+}
+
 /* ── 正文：版心居中 + 独立站留白；顶栏带是叠层，正文从它下面滚过 ── */
 .docs-workspace .cowriter-doc-pane-body--rich,
 .docs-workspace .cowriter-doc-pane-body--paper {

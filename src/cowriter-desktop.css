@@ -1511,6 +1511,8 @@ html[data-theme="dark"] .cowriter-doc-tabs-scroll:not(:has(.cowriter-doc-tab-seg
 }
 
 html[data-theme="dark"] .cowriter-doc-tab-segment--active {
+  background: color-mix(in srgb, var(--color-bg) 80%, #fff 20%);
+  border-color: color-mix(in srgb, var(--color-bg) 72%, #fff 28%);
   box-shadow:
     0 0 20px rgba(0, 0, 0, 0.5),
     0 0 1px rgba(0, 0, 0, 0.55);
@@ -1539,6 +1541,9 @@ html[data-theme="dark"] .cowriter-doc-tab-segment--active {
 
 .cowriter-doc-tab-segment--active .cowriter-doc-tab-segment-main {
   color: var(--color-text-strong);
+}
+html[data-theme="dark"] .cowriter-doc-tab-segment--active .cowriter-doc-tab-segment-main {
+  color: var(--color-text);
 }
 
 .cowriter-doc-tab-segment:not(.cowriter-doc-tab-segment--active) .cowriter-doc-tab-segment-main:hover {
