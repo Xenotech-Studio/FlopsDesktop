@@ -344,7 +344,6 @@ html[data-theme="dark"] .voice-toggle-btn.is-disconnected:hover:not(:disabled) {
   background: rgba(220, 38, 38, 0.34);
 }
 
-html[data-theme="dark"] .conversation-tab-context-menu,
 html[data-theme="dark"] .tool-card-context-menu {
   background: var(--dt-raised);
   border-color: var(--dt-border);
@@ -372,12 +371,10 @@ html[data-theme="dark"] .conversation-tab-hover-unread {
   color: #4ade80;
 }
 
-html[data-theme="dark"] .conversation-tab-context-menu-item,
 html[data-theme="dark"] .tool-card-context-menu-item {
   color: var(--dt-text);
 }
 
-html[data-theme="dark"] .conversation-tab-context-menu-item:hover,
 html[data-theme="dark"] .tool-card-context-menu-item:hover:not(:disabled) {
   background: var(--dt-muted);
 }

@@ -2827,15 +2827,9 @@ body.workspace-tab-cmd-badge-on .cowriter-doc-tabs-scroll--overflowing {
 
 /* 聊天区 header tab 右键菜单 */
 .conversation-tab-context-menu {
-  position: fixed;
-  z-index: 100;
-  min-width: 120px;
-  background: #ffffff;
-  border: 1px solid #e5e5e5;
-  border-radius: 8px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
-  padding: 4px 0;
-  overflow: hidden;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow: auto;
 }
 
 /* 内容决定尺寸；portal 避开 tab 滚动裁剪，实际尺寸由组件测量并 clamp。 */
@@ -2951,7 +2945,6 @@ body.workspace-tab-cmd-badge-on .cowriter-doc-tabs-scroll--overflowing {
   padding: 4px 0;
   overflow: hidden;
 }
-.conversation-tab-context-menu-item,
 .tool-card-context-menu-item {
   display: block;
   width: 100%;
@@ -2964,7 +2957,6 @@ body.workspace-tab-cmd-badge-on .cowriter-doc-tabs-scroll--overflowing {
   cursor: pointer;
   outline: none;
 }
-.conversation-tab-context-menu-item:hover,
 .tool-card-context-menu-item:hover:not(:disabled) {
   background: #f3f4f6;
 }

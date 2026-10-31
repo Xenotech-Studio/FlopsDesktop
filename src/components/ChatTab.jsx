@@ -1,7 +1,7 @@
 import { copyConversationRef } from '../flops-chat-ui/conversationReferences.js';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Quote } from "lucide-react";
+import { Quote, Info, ExternalLink, Pencil, PanelLeftClose, PanelLeftOpen, X, Trash2 } from "lucide-react";
 import { isEscClaimActive, hasVisibleAriaModal, useEscClaim } from "../lib/escClaimRegistry.js";
 import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry.js";
 import { anyCobrowserAnchorOverlaps } from "../lib/nativeViewportVisibility.js";
@@ -689,7 +689,12 @@ export default function ChatTab({
     }
     const measure = () => {
       const el = tabContextMenuRef?.current;
-      setContextMenuOverlapsCobrowser(el ? anyCobrowserAnchorOverlaps(el.getBoundingClientRect()) : false);
+      if (!el) return;
+      // Match the FlowDoc anchor; clamp measured dimensions before claiming occlusion.
+      const rect = el.getBoundingClientRect();
+      el.style.left = `${Math.max(8, Math.min(tabContextMenu.x, window.innerWidth - rect.width - 8))}px`;
+      el.style.top = `${Math.max(8, Math.min(tabContextMenu.y, window.innerHeight - rect.height - 8))}px`;
+      setContextMenuOverlapsCobrowser(anyCobrowserAnchorOverlaps(el.getBoundingClientRect()));
     };
     measure();
     window.addEventListener("resize", measure);
@@ -976,7 +981,8 @@ export default function ChatTab({
                 onContextMenu={(e) => {
                   e.preventDefault();
                   hideTabHoverCard();
-                  setTabContextMenu({ id: c.id, x: e.clientX, y: e.clientY });
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  setTabContextMenu({ id: c.id, x: rect.left + 18, y: rect.bottom + 4 });
                 }}
                 draggable
                 onDragStart={(e) => {
@@ -1066,15 +1072,15 @@ export default function ChatTab({
               document.body,
             )
           : null}
-        {tabContextMenu ? (
+        {tabContextMenu ? createPortal(
           <div
             ref={tabContextMenuRef}
-            className="conversation-tab-context-menu"
+            className="webpage-header-subtab-dropdown cowriter-doc-tab-context-menu conversation-tab-context-menu"
             style={{ left: tabContextMenu.x, top: tabContextMenu.y }}
             role="menu"
             aria-label="对话 tab 菜单"
           >
-            <button type="button" role="menuitem" className="conversation-tab-context-menu-item"
+            <button type="button" role="menuitem" className="webpage-header-subtab-dropdown__item"
               onClick={async () => {
                 const id = tabContextMenu.id;
                 try {
@@ -1082,23 +1088,25 @@ export default function ChatTab({
                   setTabContextMenu(null);
                 } catch { onPanelError?.('复制引用失败，请重试'); }
               }}>
+              <Quote className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
               复制此对话的引用
             </button>
             <button
               type="button"
               role="menuitem"
-              className="conversation-tab-context-menu-item"
+              className="webpage-header-subtab-dropdown__item"
               onClick={() => {
                 setConversationInfoModalId(tabContextMenu.id);
                 setTabContextMenu(null);
               }}
             >
+              <Info className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
               查看对话信息
             </button>
             <button
               type="button"
               role="menuitem"
-              className="conversation-tab-context-menu-item"
+              className="webpage-header-subtab-dropdown__item"
               onClick={() => {
                 const id = tabContextMenu.id;
                 setTabContextMenu(null);
@@ -1114,12 +1122,14 @@ export default function ChatTab({
                 }
               }}
             >
+              <ExternalLink className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
               在浏览器打开
             </button>
+            <div className="cowriter-doc-tab-context-menu__sep" role="separator" />
             <button
               type="button"
               role="menuitem"
-              className="conversation-tab-context-menu-item"
+              className="webpage-header-subtab-dropdown__item"
               onClick={() => {
                 const id = tabContextMenu.id;
                 setTabContextMenu(null);
@@ -1127,43 +1137,51 @@ export default function ChatTab({
                 setRenameTarget({ id, title: cur });
               }}
             >
+              <Pencil className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
               重命名
             </button>
             {/* 折叠/展开：折叠态窄条上没有关闭钮，右键菜单是它唯一的操作入口（本项+关闭+删除） */}
             <button
               type="button"
               role="menuitem"
-              className="conversation-tab-context-menu-item"
+              className="webpage-header-subtab-dropdown__item"
               onClick={() => {
                 toggleConversationTabCollapsed?.(tabContextMenu.id);
                 setTabContextMenu(null);
               }}
             >
+              {conversationList.find((c) => c.id === tabContextMenu.id)?.collapsed
+                ? <PanelLeftOpen size={14} strokeWidth={2} aria-hidden />
+                : <PanelLeftClose size={14} strokeWidth={2} aria-hidden />}
               {conversationList.find((c) => c.id === tabContextMenu.id)?.collapsed ? "展开" : "折叠"}
             </button>
+            <div className="cowriter-doc-tab-context-menu__sep" role="separator" />
             <button
               type="button"
               role="menuitem"
-              className="conversation-tab-context-menu-item"
+              className="webpage-header-subtab-dropdown__item"
               onClick={() => {
                 closeConversationTab(tabContextMenu.id);
                 setTabContextMenu(null);
               }}
             >
+              <X className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
               关闭
             </button>
             <button
               type="button"
               role="menuitem"
-              className="conversation-tab-context-menu-item"
+              className="webpage-header-subtab-dropdown__item"
               onClick={() => {
                 handleDeleteConversation(tabContextMenu.id);
                 setTabContextMenu(null);
               }}
             >
+              <Trash2 className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
               删除
             </button>
-          </div>
+          </div>,
+          document.body,
         ) : null}
         <div className="conversation-bar-actions">
           {activeConversation ? (

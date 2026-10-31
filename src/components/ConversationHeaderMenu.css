@@ -34,47 +34,9 @@
   color: #111111;
 }
 
-.conv-header-menu-dropdown {
+.webpage-header-subtab-dropdown.conv-header-menu-dropdown {
   position: absolute;
-  top: calc(100% + 6px);
+  top: calc(100% + 4px);
   right: 0;
   min-width: 200px;
-  z-index: 1100;
-  background: var(--color-bg);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md, 8px);
-  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14);
-  padding: 4px;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.conv-header-menu-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 10px;
-  border: none;
-  background: transparent;
-  color: var(--color-text);
-  font-size: var(--text-sm, 0.875rem);
-  text-align: left;
-  cursor: pointer;
-  border-radius: var(--radius-sm, 4px);
-  white-space: nowrap;
-}
-
-.conv-header-menu-item-icon {
-  flex-shrink: 0;
-  color: var(--color-text-muted);
-}
-
-.conv-header-menu-item:hover .conv-header-menu-item-icon {
-  color: var(--color-text-strong);
-}
-
-.conv-header-menu-item:hover {
-  background: var(--color-bg-muted);
-  color: var(--color-text-strong);
 }

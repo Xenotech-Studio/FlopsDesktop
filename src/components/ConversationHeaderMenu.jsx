@@ -3,7 +3,7 @@ import { Bug, GitBranch, Info, Lock, RefreshCw } from "lucide-react";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
 import "./ConversationHeaderMenu.css";
 
-const ITEM_ICON_PX = 15;
+const ITEM_ICON_PX = 14;
 
 /**
  * 对话 header 的 ⋯ 菜单：当前对话的本地操作（区别于 page 级 nav）。
@@ -90,24 +90,24 @@ export default function ConversationHeaderMenu({
         </svg>
       </button>
       {open ? (
-        <div ref={menuRef} className="conv-header-menu-dropdown" role="menu">
+        <div ref={menuRef} className="webpage-header-subtab-dropdown cowriter-doc-tab-context-menu conv-header-menu-dropdown" role="menu">
           <button
             type="button"
             role="menuitem"
-            className="conv-header-menu-item"
+            className="webpage-header-subtab-dropdown__item"
             onClick={handleItem(onOpenInfo)}
           >
-            <Info size={ITEM_ICON_PX} strokeWidth={2} aria-hidden className="conv-header-menu-item-icon" />
+            <Info size={ITEM_ICON_PX} strokeWidth={2} aria-hidden className="cowriter-doc-tab-context-menu__item-icon" />
             <span>对话信息</span>
           </button>
           {onRefresh ? (
             <button
               type="button"
               role="menuitem"
-              className="conv-header-menu-item"
+              className="webpage-header-subtab-dropdown__item"
               onClick={handleItem(onRefresh)}
             >
-              <RefreshCw size={ITEM_ICON_PX} strokeWidth={2} aria-hidden className="conv-header-menu-item-icon" />
+              <RefreshCw size={ITEM_ICON_PX} strokeWidth={2} aria-hidden className="cowriter-doc-tab-context-menu__item-icon" />
               <span>刷新对话</span>
             </button>
           ) : null}
@@ -115,30 +115,30 @@ export default function ConversationHeaderMenu({
             <button
               type="button"
               role="menuitem"
-              className="conv-header-menu-item"
+              className="webpage-header-subtab-dropdown__item"
               onClick={handleItem(onContinue)}
             >
-              <GitBranch size={ITEM_ICON_PX} strokeWidth={2} aria-hidden className="conv-header-menu-item-icon" />
+              <GitBranch size={ITEM_ICON_PX} strokeWidth={2} aria-hidden className="cowriter-doc-tab-context-menu__item-icon" />
               <span>在新对话续聊</span>
             </button>
           ) : null}
           <button
             type="button"
             role="menuitem"
-            className="conv-header-menu-item"
+            className="webpage-header-subtab-dropdown__item"
             onClick={handleItem(onOpenDiag)}
           >
-            <Bug size={ITEM_ICON_PX} strokeWidth={2} aria-hidden className="conv-header-menu-item-icon" />
+            <Bug size={ITEM_ICON_PX} strokeWidth={2} aria-hidden className="cowriter-doc-tab-context-menu__item-icon" />
             <span>复制诊断资料发给开发者</span>
           </button>
           {canShowUpgrade ? (
             <button
               type="button"
               role="menuitem"
-              className="conv-header-menu-item"
+              className="webpage-header-subtab-dropdown__item"
               onClick={handleItem(onUpgrade)}
             >
-              <Lock size={ITEM_ICON_PX} strokeWidth={2} aria-hidden className="conv-header-menu-item-icon" />
+              <Lock size={ITEM_ICON_PX} strokeWidth={2} aria-hidden className="cowriter-doc-tab-context-menu__item-icon" />
               <span>升级为端到端加密</span>
             </button>
           ) : null}
