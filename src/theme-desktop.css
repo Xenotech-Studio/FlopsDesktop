@@ -46,6 +46,27 @@ html[data-theme="dark"] {
   --error: #ff6b6b;
 }
 
+/* Cocoder's shared file/Git/disk-lens tab strip: keep desktop palette scoped
+   here rather than changing the shared Web styles or the empty-strip behavior. */
+html[data-theme="dark"] .left-pane-cocoder .cowriter-doc-tabs-scroll:has(.cocoder-file-tab) {
+  background-color: color-mix(in srgb, var(--color-bg) 72%, var(--color-border));
+}
+
+html[data-theme="dark"] .left-pane-cocoder .cocoder-file-tab.cowriter-doc-tab-segment--active {
+  background-color: var(--color-bg);
+  border-color: color-mix(in srgb, var(--color-border) 72%, transparent);
+  box-shadow: 0 0 20px rgba(0, 0, 0, 0.5), 0 0 1px rgba(0, 0, 0, 0.55);
+}
+
+html[data-theme="dark"] .left-pane-cocoder .cocoder-file-tab:not(.cowriter-doc-tab-segment--active) .cowriter-doc-tab-segment-main {
+  color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .left-pane-cocoder .cocoder-file-tab.cowriter-doc-tab-segment--active .cowriter-doc-tab-segment-main,
+html[data-theme="dark"] .left-pane-cocoder .cocoder-file-tab:not(.cowriter-doc-tab-segment--active) .cowriter-doc-tab-segment-main:hover {
+  color: var(--color-text);
+}
+
 html[data-theme="dark"] body,
 html[data-theme="dark"] .app-page,
 html[data-theme="dark"] .app-shell {
