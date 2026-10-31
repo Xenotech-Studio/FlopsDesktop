@@ -2792,59 +2792,21 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   color: inherit;
 }
 
-/* 工作区 tab 角标：默认不显示，只有按住 ⌘⌃（body class 由 ChatConversationPanel 挂）才现身。
-   走 CSS 而不是 React state：修饰键一按一放就重渲染整个工作区（底下挂着编辑器/终端/
-   WebContentsView）代价太大，角标 DOM 常驻、显隐交给这一句。 */
-.workspace-tab-cmd-badge {
-  display: none;
-  /* 压过 tab 条的描边叠层。那条「白线」不是选中 tab 的 border，是**整行**的描边环——
-     .cowriter-doc-tabs-scroll(-shell)::after，inset:0 + z-index:5 + 上下各 1px、颜色取
-     --color-bg-muted（浅色下 rgb(243,244,246)，就是看到的那道近白线）。它铺在整行之上，
-     角标探出 tab 底部时正好被它的下边框横切一道。
-     角标从与对话角标共用的那个声明块里继承到 z-index:3，5 > 3，所以之前调多少 offset 都没用
-     ——不是位置问题，是层叠问题。 */
-  z-index: 6;
+/* Workspace badges live outside all tab scroll/clip contexts. */
+.workspace-tab-cmd-badge { display: none; }
+.workspace-tab-cmd-badge-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 10000;
 }
-body.workspace-tab-cmd-badge-on .workspace-tab-cmd-badge {
+.workspace-tab-cmd-badge-layer > .workspace-tab-cmd-badge {
   display: block;
+  position: fixed;
+  right: auto;
+  bottom: auto;
+  transform: translate(-100%, -100%);
 }
-/* 选中 tab 自己带 z-index（未溢出态 3、溢出态 1）+ position:relative，于是**自成层叠上下文**，
-   里面的角标再高也出不去那一层，仍在环之下。所以得把整个选中 tab 抬到环之上。
-   只在按住 ⌘⌃（角标可见）时抬：平时层叠关系一点不变，描边环照旧收紧外沿，零回归。
-   选择器要带上滚动容器那一层：设 z-index:3 的那条是
-   `.cowriter-doc-tabs-scroll:not(...--overflowing) .cowriter-doc-tab-segment--active` (0,3,0)，
-   少写一层就是 (0,2,1) 压不过它（实测过，角标照切不误）。这里 (0,3,1) 稳赢。 */
-body.workspace-tab-cmd-badge-on .cowriter-doc-tabs-scroll .cowriter-doc-tab-segment--active,
-body.workspace-tab-cmd-badge-on .cowriter-doc-tabs-scroll-shell .cowriter-doc-tab-segment--active {
-  z-index: 6;
-}
-/* 溢出态还要再抬一层：那时描边环挂在 **shell** 的 ::after 上（不随滚动条走），而滚动容器带
-   clip-path —— clip-path 本身就会**新建一个层叠上下文**，于是容器里的东西（包括上面抬到 6 的
-   选中 tab）全被封在这一层里，再高也压不过外面 shell 的那个环。只能把滚动容器整个抬上去。
-   代价很小：滚动容器自己的 clip-path:inset(0 round 999px) 已经把内容裁成同样的圆角了，
-   环那层描边本来就是锦上添花的收边；何况同样只在按住 ⌘⌃ 时生效。 */
-body.workspace-tab-cmd-badge-on .cowriter-doc-tabs-scroll--overflowing {
-  z-index: 6;
-}
-/* 探出量要按 tab 的**边框盒**算，而绝对定位的 right/bottom 相对的是**内边距盒**：工作区这三种
-   tab 的右/下都带 1px 边框（对话 tab 是 border:none，所以那边 -2px 正好就是 2px），照抄 -2px
-   只会探出 1px。补回这 1px，三处才都是货真价实的 2px。
-   边框宽度是用无头布局实测出来的（.cowriter-doc-tab-segment 与 .cobrowser-bar .browser-tab
-   都是 1px/1px），不是照 CSS 眼估的。 */
-.cowriter-doc-tab-segment > .workspace-tab-cmd-badge,
-.browser-tab > .workspace-tab-cmd-badge {
-  right: -3px;
-  bottom: -3px;
-  /* 选中 tab 有 1px 白描边（--active 的 border 画在边框盒上），角标探出时会与它相交，
-     视觉上像被一条白线横切。子元素 z 再高也压不过所属元素自己的边框层（同一层叠上下文），
-     唯一干净的解法：探出段绕过边框区——offset 加大到 -4px，让角标整体落到边框之外，
-     与描边线之间自然留出 1px 缝隙，不再相交。 */
-  right: -4px;
-  bottom: -4px;
-}
-/* 刻意不给选中 tab 做特判：一律中灰胶囊同一套配色。对话 tab 那边有一条 is-active 的
-   inherit 是它自己的历史，工作区这边三处 tab 条的选中底色各不相同，跟着变只会让同一
-   颗角标在三个地方长得不一样——统一中灰反而最好认。 */
 
 /* 聊天区 header tab 右键菜单 */
 .conversation-tab-context-menu {

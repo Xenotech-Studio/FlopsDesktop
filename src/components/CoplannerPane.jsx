@@ -72,6 +72,7 @@ function CoplannerProjectTab({ pid, name, isActive, onSelect, onCloseTab, allowC
     <div
       className={`cowriter-doc-tab-segment${isActive ? " cowriter-doc-tab-segment--active" : ""}`}
       role="none"
+      data-coplanner-tab={pid}
       onContextMenu={handleContextMenu}
     >
       <button

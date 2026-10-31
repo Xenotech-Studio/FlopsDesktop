@@ -25,7 +25,11 @@ jobs:
         run: |
           sudo chown root:root node_modules/electron/dist/chrome-sandbox
           sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
-      - run: node --test tests/shortcuts.test.mjs
+      - run: node --test tests/shortcuts.test.mjs src/utils/__tests__/workspaceFlatTabs.test.js
+      - run: xvfb-run -a node scripts/test-workspace-badges-electron.cjs
+        if: runner.os == 'Linux'
+      - run: node scripts/test-workspace-badges-electron.cjs
+        if: runner.os == 'Windows'
       - run: xvfb-run -a node scripts/test-shortcuts-electron.cjs
         if: runner.os == 'Linux'
       - run: node scripts/test-shortcuts-electron.cjs --native-input
@@ -34,4 +38,6 @@ jobs:
         if: always()
         with:
           name: shortcuts-screenshots-${{ runner.os }}
-          path: artifacts/shortcuts/*
+          path: |
+            artifacts/shortcuts/*
+            artifacts/workspace-badges/*
