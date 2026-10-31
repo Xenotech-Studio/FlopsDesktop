@@ -13,10 +13,12 @@ fs.writeFileSync(
   `
 import React from 'react';
 import {createRoot} from 'react-dom/client';
-import Panel from ${JSON.stringify(path.join(root, "src/components/ShortcutSettings.jsx"))};
+import Panel from ${JSON.stringify(path.join(root, "src/components/SettingsTab.jsx"))};
 import {useShortcutHost,saveKeymap,getBinding,dispatcher} from ${JSON.stringify(path.join(root, "src/shortcuts/store.js"))};
 import {eventBinding,canonical,conversationCollapseMutation} from ${JSON.stringify(path.join(root, "main/shortcuts.mjs"))};
 import ${JSON.stringify(path.join(root, "src/app.css"))};
+import ${JSON.stringify(path.join(root, "src/flops-chat-ui/chat-ui.css"))};
+import ${JSON.stringify(path.join(root, "src/cowriter-desktop.css"))};
 import ${JSON.stringify(path.join(root, "src/theme-desktop.css"))};
 window.testKeymap={saveKeymap,getBinding};
 window.startShortcutInputTest=()=>{
@@ -30,7 +32,8 @@ window.startShortcutInputTest=()=>{
   window.addEventListener('keydown',e=>eventBinding(e)&&window.shortcutInput.events.push({key:e.key,code:e.code,shiftKey:e.shiftKey,ctrlKey:e.ctrlKey,handled:e.defaultPrevented,binding:eventBinding(e),canonical:canonical(eventBinding(e)||e.key),registered:getBinding("chat.tab.expand")}),true);
   document.activeElement?.blur();
 };
-function App(){useShortcutHost(window.flopsCore);return <div className="settings-page"><nav className="settings-sidebar"><h3 className="settings-sidebar-title">设置</h3><button className="settings-sidebar-item is-active">快捷键</button></nav><main className="settings-main"><h2 className="settings-main-section-heading">快捷键</h2><Panel/></main></div>;}
+const runtimeInfoStore={subscribe:()=>()=>{},getSnapshot:()=>null};
+function App(){const [section,setSection]=React.useState('shortcuts');useShortcutHost(window.flopsCore);return <Panel coreApi={window.flopsCore} activeSection={section} onSectionChange={setSection} runtimeInfoStore={runtimeInfoStore}/>;}
 document.getElementById('root').style.cssText='display:flex;padding-top:14px';
 createRoot(document.getElementById('root')).render(<App/>);
 `,
@@ -66,6 +69,10 @@ app.whenReady().then(async()=>{
   assert.equal(await js('document.querySelector("button").disabled'),false);
   const click=text=>js('Array.from(document.querySelectorAll("button")).find(b=>b.textContent==='+JSON.stringify(text)+').click()');
   await click('修改');await wait();
+  const navigation=await js('Array.from(document.querySelectorAll(".settings-sidebar-item")).map(b=>({label:b.textContent,icon:b.querySelector("svg").getAttribute("class")}))');
+  assert.deepEqual(navigation.map(item=>item.label),['偏好设置','模型','用量统计','身份与记忆','桌宠','技能','快捷键','应用更新','账号','Executor']);
+  assert.equal(new Set(navigation.map(item=>item.icon)).size,navigation.length,'settings sections must have distinct icons');
+  assert.ok(navigation.find(item=>item.label==='快捷键').icon.includes('lucide-keyboard'));
   await js('window.dispatchEvent(new KeyboardEvent("keydown",{key:"c",ctrlKey:true,bubbles:true}))');await wait();
   assert.ok(await js('document.body.innerText.includes("系统保留键不可使用")'));
   assert.equal(await js('Array.from(document.querySelectorAll("button")).find(b=>b.textContent==="保存").disabled'),true);
@@ -74,6 +81,8 @@ app.whenReady().then(async()=>{
   assert.ok(await js('document.body.innerText.includes("已被「刷新当前对话」占用")'));
   for(const theme of ['light','dark']){
     await js('document.documentElement.dataset.theme='+JSON.stringify(theme));await wait();
+    const iconColor=await js('getComputedStyle(document.querySelector(".settings-sidebar-item.is-active svg")).color');
+    assert.equal(iconColor,theme==='dark'?'rgb(237, 237, 237)':'rgb(17, 17, 17)');
     const overflow=await js('document.documentElement.scrollWidth>innerWidth');assert.equal(overflow,false);
     fs.writeFileSync(path.join(${JSON.stringify(screenshots)},theme+'.png'),(await win.webContents.capturePage()).toPNG());
   }
@@ -158,10 +167,11 @@ require("webpack")(
     mode: "development",
     entry: path.join(out, "entry.jsx"),
     output: { path: out, filename: "bundle.js" },
-    resolve: { modules: [path.join(root, "node_modules")] },
+    resolve: { ...require("../config/webpack.config.js").resolve, modules: [path.join(root, "node_modules")] },
     resolveLoader: { modules: [path.join(root, "node_modules")] },
     module: {
       rules: [
+        { test: /\.(png|jpe?g|gif|webp|svg|woff2?|ttf)$/i, type: "asset/resource" },
         {
           test: /\.[cm]?jsx?$/,
           exclude: /node_modules/,

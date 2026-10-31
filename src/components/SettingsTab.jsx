@@ -10,6 +10,7 @@ import {
   Cpu,
   Download,
   GripVertical,
+  Keyboard,
   PawPrint,
   Monitor,
   Plus,
@@ -624,13 +625,13 @@ export default function SettingsTab({
 
   /** 侧栏图标与 FlopsWeb `SETTINGS_SECTIONS` 对齐：同类目用同一 lucide 图标 */
   const sections = [
-    { id: "shortcuts", label: "\u5feb\u6377\u952e", Icon: SlidersHorizontal },
     { id: "general", label: "偏好设置", Icon: SlidersHorizontal },
     { id: "models", label: "模型", Icon: Cpu },
     { id: "usage", label: "用量统计", Icon: ChartColumn },
     { id: "agents", label: "身份与记忆", Icon: BrainCog },
     { id: "deskPet", label: "桌宠", Icon: PawPrint },
     { id: "skills", label: "技能", Icon: Zap },
+    { id: "shortcuts", label: "快捷键", Icon: Keyboard },
     { id: "updates", label: "应用更新", Icon: Download },
     { id: "account", label: "账号", Icon: User },
   ];
