@@ -4060,28 +4060,32 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   win.audible = readAudible();
   win._audioConversationId = null;
   let audibleTimer = null;
-  wc.on('audio-state-changed', () => {
-    const audibleNow = readAudible();
+  wc.on('audio-state-changed', (event) => {
+    // Use the state carried by the Chromium transition itself. Re-reading
+    // isCurrentlyAudible() while a WebContentsView is being moved offscreen can
+    // observe the transient presentation state instead of the continuing audio
+    // stream, which used to clear the background tab's indicator.
+    const audibleNow = Boolean(event?.audible) && !wc.isAudioMuted();
     if (audibleNow && !win._audioConversationId) {
       win._audioConversationId = presentingConvKeyForWindow(id);
-    }
-    if (win._audioConversationId) {
-      conversationAudioRegistry.report({
-        sourceId: `cobrowser:${id}`,
-        conversationId: win._audioConversationId,
-        audible: audibleNow,
-        ownerId: `cobrowser:${id}`,
-      });
-      if (!audibleNow) win._audioConversationId = null;
     }
     clearTimeout(audibleTimer);
     audibleTimer = setTimeout(() => {
       audibleTimer = null;
       if (wc.isDestroyed() || windows.get(id) !== win) return;
-      const audible = readAudible();
-      if (win.audible === audible) return;
-      win.audible = audible;
-      broadcastWindowConvs(id);
+      if (win._audioConversationId) {
+        conversationAudioRegistry.report({
+          sourceId: `cobrowser:${id}`,
+          conversationId: win._audioConversationId,
+          audible: audibleNow,
+          ownerId: `cobrowser:${id}`,
+        });
+        if (!audibleNow) win._audioConversationId = null;
+      }
+      if (win.audible !== audibleNow) {
+        win.audible = audibleNow;
+        broadcastWindowConvs(id);
+      }
     }, 80);
   });
   wc.once('destroyed', () => {
