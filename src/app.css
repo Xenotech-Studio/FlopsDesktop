@@ -2807,6 +2807,19 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   transform: translate(-100%, -100%);
 }
 .workspace-tab-cmd-arrow { display: flex; align-items: center; }
+.workspace-tab-cmd-badge > span + .workspace-tab-cmd-arrow { position: relative; }
+/* Draw inside the existing 2px gap without changing badge geometry. */
+.workspace-tab-cmd-badge > span + .workspace-tab-cmd-arrow::before {
+  content: "";
+  position: absolute;
+  left: -1.5px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 1px;
+  height: 7px;
+  background: var(--color-border);
+  opacity: 0.5;
+}
 
 /* 聊天区 header tab 右键菜单 */
 .conversation-tab-context-menu {

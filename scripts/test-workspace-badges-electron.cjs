@@ -33,6 +33,15 @@ window.badges=mountWorkspaceTabBadges(()=>state);window.state=state;window.flat=
 fs.writeFileSync(path.join(out, 'index.html'), '<meta charset="utf-8"><body><script src="bundle.js"></script>');
 const extendedChecks = `
 for (const theme of ['light','dark']) {
+  await run('document.documentElement.dataset.theme='+JSON.stringify(theme)+';window.state.coplanner.ids=["one","two","three","four"];window.state.coplanner.activeId="three";window.renderMode("coplanner");document.querySelector(".cowriter-doc-tabs").style.width="700px";document.querySelector(".cowriter-doc-tabs-scroll").style.width="700px";document.querySelectorAll(".cowriter-doc-tab-segment").forEach(t=>t.style.width="140px")');
+  await tick();
+  const metrics = await run('(() => {const badges=[...document.querySelectorAll(".workspace-tab-cmd-badge-layer > span")];const combined=badges.find(b=>b.dataset.direction);const arrow=combined.querySelector(".workspace-tab-cmd-arrow");const divider=getComputedStyle(arrow,"::before");const result={content:divider.content,width:divider.width,height:divider.height,opacity:divider.opacity};result.after=badges.map(b=>b.getBoundingClientRect().toJSON());const override=document.createElement("style");override.textContent=".workspace-tab-cmd-arrow::before {content:none !important}";document.head.append(override);result.baseline=badges.map(b=>b.getBoundingClientRect().toJSON());override.remove();result.numberOnly=badges.filter(b=>!b.dataset.direction).every(b=>!b.querySelector(".workspace-tab-cmd-arrow"));const lone=combined.cloneNode(true);lone.firstElementChild.remove();combined.parentElement.append(lone);result.arrowOnly=getComputedStyle(lone.firstElementChild,"::before").content;lone.remove();return result})()');
+  assert.equal(metrics.content,'""'); assert.equal(metrics.width,'1px'); assert.equal(metrics.height,'7px');
+  assert.equal(metrics.opacity,'0.5'); assert.deepEqual(metrics.after,metrics.baseline);
+  assert(metrics.numberOnly); assert.equal(metrics.arrowOnly,'none');
+  fs.writeFileSync(${JSON.stringify(art)}+'/separator-'+theme+'.png',(await win.webContents.capturePage()).toPNG());
+}
+for (const theme of ['light','dark']) {
   await run('document.documentElement.dataset.theme='+JSON.stringify(theme));
   for (const mode of ['coplanner','cowriter','cocoder','cobrowser']) {
     await run('Object.values(window.state).forEach(v=>{if(v&&v.ids){v.ids=v.ids.slice(0,2);v.activeId=v.ids[0]}});window.state['+JSON.stringify(mode)+'].ids=Array.from({length:12},(_,i)=>"tab-"+i);window.state['+JSON.stringify(mode)+'].activeId="tab-8";window.renderMode('+JSON.stringify(mode)+');document.querySelector(".cowriter-doc-tabs").style.width="700px";document.querySelector(".cowriter-doc-tabs-scroll").style.width="700px";document.querySelector(".cowriter-doc-tabs-scroll").scrollLeft=310');
