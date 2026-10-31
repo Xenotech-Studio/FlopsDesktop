@@ -43,7 +43,13 @@ async function worker() {
       await until(() => homes().length === 1 && !homes()[0].isLoading());
       const home = homes()[0];
       home.session.webRequest.onBeforeRequest({ urls: ['https://www.bing.com/search*'] }, (_request, callback) => callback({ redirectURL: base + '/result' }));
-      await home.executeJavaScript("document.querySelector('input').value='restart';document.querySelector('form').requestSubmit()", true);
+      try {
+        await home.executeJavaScript("document.querySelector('input').value='restart';document.querySelector('form').requestSubmit()", true);
+      } catch (error) {
+        // Submitting consumes this page and destroys its frame. That can race the
+        // executeJavaScript reply; the lifecycle and persisted result are checked below.
+        assert.match(String(error), /Render frame was disposed before the request completed/);
+      }
       await until(() => home.isDestroyed());
       assert.equal(homes().length, 0, 'consumed WebContents really closed');
       await until(async () => (await (await fetch(base + '/fixture')).json()).some((r) => r.executor_id === device));
