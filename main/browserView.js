@@ -825,7 +825,7 @@ function isWorkspaceNavChord(input) {
       ? input.meta && input.control && !input.alt
       : input.alt && input.control && !input.meta;
   if (!hit) return false;
-  return input.key === "ArrowLeft" || input.key === "ArrowRight";
+  return ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(input.key);
 }
 
 function isDevToolsChord(input) {
@@ -4364,7 +4364,10 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     try {
       const mw = getMainWindow();
       if (mw && mw.webContents && !mw.webContents.isDestroyed()) {
-        mw.webContents.send("browser:workspace-nav", { dir: input.key === "ArrowLeft" ? -1 : 1 });
+        mw.webContents.send("browser:workspace-nav", {
+          dir: input.key === "ArrowLeft" || input.key === "ArrowUp" ? -1 : 1,
+          axis: input.key === "ArrowUp" || input.key === "ArrowDown" ? "mode" : "tab",
+        });
       }
     } catch (_e) {}
   });

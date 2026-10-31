@@ -25,7 +25,7 @@ jobs:
         run: |
           sudo chown root:root node_modules/electron/dist/chrome-sandbox
           sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
-      - run: node --test tests/shortcuts.test.mjs src/utils/__tests__/workspaceFlatTabs.test.js src/utils/__tests__/navModifiers.test.js
+      - run: node --test tests/workspace-mode-navigation.test.mjs tests/shortcuts.test.mjs src/utils/__tests__/workspaceFlatTabs.test.js src/utils/__tests__/navModifiers.test.js
       - run: xvfb-run -a node scripts/test-workspace-badges-electron.cjs
         if: runner.os == 'Linux'
       - run: node scripts/test-workspace-badges-electron.cjs

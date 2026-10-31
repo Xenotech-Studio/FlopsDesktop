@@ -10,9 +10,16 @@ const root = path.resolve(__dirname, '..'),
 fs.mkdirSync(art, {
   recursive: true
 });
+// Exercise the production capture handler, including modifier and numeric dispatch.
+const panelSource = fs.readFileSync(path.join(root, 'src/components/ChatConversationPanel.jsx'), 'utf8');
+const modifierGuard = panelSource.indexOf('if (!isWorkspaceNavModifier(e)) return;');
+const handlerStart = panelSource.lastIndexOf('    const onKey = (e) => {', modifierGuard);
+const handlerEnd = panelSource.indexOf('    window.addEventListener("keydown", onKey, true);', modifierGuard);
+const workspaceKeyHandler = panelSource.slice(handlerStart, handlerEnd);
 fs.writeFileSync(path.join(out, 'entry.js'), `
 import {mountWorkspaceTabBadges} from ${JSON.stringify(path.join(root, 'src/utils/workspaceTabBadges.js'))};
-import {workspaceFlatTabs,planFlatTabStep,planFlatTabJump} from ${JSON.stringify(path.join(root, 'src/utils/workspaceFlatTabs.js'))};
+import {workspaceFlatTabs,planFlatTabStep,planFlatTabJump,planWorkspaceModeStep} from ${JSON.stringify(path.join(root, 'src/utils/workspaceFlatTabs.js'))};
+import {isWorkspaceNavModifier,parseNavDigit} from ${JSON.stringify(path.join(root, 'src/utils/navModifiers.js'))};
 import ${JSON.stringify(path.join(root, 'src/app.css'))};
 import ${JSON.stringify(path.join(root, 'src/cowriter-desktop.css'))};
 import ${JSON.stringify(path.join(root, 'src/theme-desktop.css'))};
@@ -22,16 +29,38 @@ Object.keys(attrs).forEach((m,i)=>state[m]={ids:[m+'-a',m+'-b'],activeId:m+'-a'}
 const bar=document.createElement('div');bar.className='cowriter-doc-tabs';bar.style.cssText='margin:100px 60px;width:250px';document.body.append(bar);
 window.renderMode=(mode)=>{state.mode=mode;bar.innerHTML='<div class="cowriter-doc-tabs-scroll cowriter-doc-tabs-scroll--overflowing" style="width:250px"><div class="cowriter-doc-tabs-track" style="width:450px;display:flex"></div></div>';const track=bar.firstChild.firstChild;state[mode].ids.forEach((id,i)=>{const tab=document.createElement('div');tab.className='cowriter-doc-tab-segment'+(i?'':' cowriter-doc-tab-segment--active');tab.setAttribute(attrs[mode],id);tab.style.cssText='flex:none;width:'+ (i?50:210)+'px;height:30px';tab.textContent=i?'◆':mode;track.append(tab)});};
 window.focusTab=tab=>{if(!tab)return;state.mode=tab.mode;state[tab.mode].activeId=tab.id;window.renderMode(tab.mode)};
-window.addEventListener('keydown',e=>{
-  if(!e.ctrlKey||!e.altKey)return;
-  if(e.key==='ArrowLeft'||e.key==='ArrowRight'){window.focusTab(planFlatTabStep(state,e.key==='ArrowLeft'?-1:1).tab);return}
-  const n=Number(e.key);
-  if(Number.isInteger(n)&&n>=1&&n<=9)window.focusTab(planFlatTabJump(state,n).tab);
-});
+const isActiveRef={current:true};
+const stepWorkspaceFlatTab=(delta,axis='tab')=>{const result=(axis==='mode'?planWorkspaceModeStep:planFlatTabStep)(state,delta);window.focusTab(result.tab);return result.handled};
+const jumpWorkspaceFlatTab=n=>{const result=planFlatTabJump(state,n);window.focusTab(result.tab);return result.handled};
+${workspaceKeyHandler}
+window.addEventListener('keydown',onKey,true);
 window.badges=mountWorkspaceTabBadges(()=>state);window.state=state;window.flat=()=>workspaceFlatTabs(state);window.jump=n=>planFlatTabJump({...state,mode:'default'},n);window.renderMode('coplanner');window.badges.setVisible(true);
 `);
 fs.writeFileSync(path.join(out, 'index.html'), '<meta charset="utf-8"><body><script src="bundle.js"></script>');
 const extendedChecks = `
+// Native Electron input through the production renderer handler.
+for (const theme of ['light','dark']) {
+  await run('document.documentElement.dataset.theme='+JSON.stringify(theme)+';Object.keys(window.state).forEach(m=>{if(window.state[m]?.ids)window.state[m]={ids:[m+"-a",m+"-b",m+"-c"],activeId:m+"-c"}});window.renderMode("coplanner")');
+  const modes=['coplanner','cowriter','cocoder','cobrowser'];
+  for (const key of ['Down','Up']) {
+    for(let i=0;i<4;i++) {
+      win.webContents.sendInputEvent({type:'keyDown',keyCode:key,modifiers:['control','alt']});
+      await tick();
+      const index=key==='Down'?Math.min(i+1,3):Math.max(2-i,0);
+      assert.equal(await run('window.state.mode'),modes[index]);
+      assert.equal(await run('window.state[window.state.mode].activeId'),modes[index]+'-c');
+    }
+  }
+  // Missing memory and empty mode; skip unopened modes.
+  await run('window.state.activeModes=["coplanner","cocoder"];window.state.cocoder={ids:["first","second"],activeId:null};window.renderMode("coplanner")');
+  win.webContents.sendInputEvent({type:'keyDown',keyCode:'Down',modifiers:['control','alt']});await tick();
+  assert.equal(await run('window.state.mode'),'cocoder');assert.equal(await run('window.state.cocoder.activeId'),'first');
+  await run('window.state.cocoder={ids:[],activeId:null};window.renderMode("coplanner")');
+  win.webContents.sendInputEvent({type:'keyDown',keyCode:'Down',modifiers:['control','alt']});await tick();
+  assert.equal(await run('window.state.mode'),'cocoder');
+  await run('window.state.activeModes=["coplanner","cowriter","cocoder","cobrowser"];Object.keys(window.state).forEach(m=>{if(window.state[m]?.ids)window.state[m]={ids:[m+"-a",m+"-b"],activeId:m+"-a"}})');
+}
+
 for (const theme of ['light','dark']) {
   await run('document.documentElement.dataset.theme='+JSON.stringify(theme)+';window.state.coplanner.ids=["one","two","three","four"];window.state.coplanner.activeId="three";window.renderMode("coplanner");document.querySelector(".cowriter-doc-tabs").style.width="700px";document.querySelector(".cowriter-doc-tabs-scroll").style.width="700px";document.querySelectorAll(".cowriter-doc-tab-segment").forEach(t=>t.style.width="140px")');
   await tick();

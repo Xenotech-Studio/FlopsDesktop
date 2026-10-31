@@ -212,3 +212,18 @@ export function workspaceFlatTabBadges(state) {
     direction: active < 0 ? null : index === active - 1 ? 'left' : index === active + 1 ? 'right' : null,
   }));
 }
+
+/** Step between opened modes, restoring the persisted activeId or the first tab.
+ * Empty modes retain a placeholder; unopened modes are skipped; endpoints clamp.
+ */
+export function planWorkspaceModeStep(state, delta) {
+  const tabs = workspaceFlatTabs(state);
+  const modes = WORKSPACE_FLAT_MODES.filter(mode => tabs.some(tab => tab.mode === mode));
+  const index = modes.indexOf(state?.mode);
+  if (index < 0) return { handled: false, tab: null };
+  const mode = modes[index + (delta < 0 ? -1 : 1)];
+  if (!mode) return { handled: true, tab: null };
+  const candidates = tabs.filter(tab => tab.mode === mode);
+  const remembered = String(state?.[mode]?.activeId ?? '').trim();
+  return { handled: true, tab: candidates.find(tab => tab.id === remembered) || candidates[0] };
+}

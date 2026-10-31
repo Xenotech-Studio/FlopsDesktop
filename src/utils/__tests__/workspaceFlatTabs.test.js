@@ -16,6 +16,7 @@ import {
   workspaceFlatTabs,
   activeFlatTabKey,
   planFlatTabStep,
+  planWorkspaceModeStep,
   planFlatTabJump,
   flatTabBaseIndex,
   flatTabBadgeNumber,
@@ -342,4 +343,42 @@ test('single tab and missing anchor never have arrows', () => {
   const s = { mode: 'cowriter', cowriter: { ids: ['one'], activeId: 'one' } };
   assert.deepEqual(workspaceFlatTabBadges(s).map(b => b.direction), [null]);
   assert(workspaceFlatTabBadges(fullState({ mode: 'default' })).every(b => b.direction === null));
+});
+
+for (const [index, mode] of WORKSPACE_FLAT_MODES.entries()) {
+  test(`mode step restores third tab in both directions: ${mode}`, () => {
+    const state = fullState({ mode });
+    for (const m of WORKSPACE_FLAT_MODES) state[m] = { ids: ['one', 'two', 'three'], activeId: 'three' };
+    for (const delta of [-1, 1]) {
+      const nextMode = WORKSPACE_FLAT_MODES[index + delta];
+      const result = planWorkspaceModeStep(state, delta);
+      assert.equal(result.handled, true);
+      if (!nextMode) assert.equal(result.tab, null);
+      else {
+        assert.equal(result.tab.mode, nextMode);
+        assert.equal(result.tab.id, 'three');
+        assert.equal(planWorkspaceModeStep({ ...state, mode: nextMode }, -delta).tab.id, 'three');
+      }
+    }
+  });
+}
+test('mode step uses first tab when memory is absent or closed', () => {
+  for (const activeId of [null, '', 'closed']) {
+    const state = fullState({ cowriter: { ids: ['first', 'second'], activeId } });
+    assert.equal(planWorkspaceModeStep(state, 1).tab.id, 'first');
+  }
+});
+test('mode step skips unopened modes and enters opened empty placeholders', () => {
+  const state = fullState({ activeModes: ['coplanner', 'cocoder'], cocoder: { ids: [], activeId: null } });
+  assert.deepEqual(planWorkspaceModeStep(state, 1).tab, { mode: 'cocoder', id: '', key: 'cocoder:', placeholder: true });
+  assert.equal(planWorkspaceModeStep({ ...state, mode: 'cocoder' }, -1).tab.mode, 'coplanner');
+  assert.equal(planWorkspaceModeStep({ ...state, mode: 'cocoder' }, 1).tab, null);
+  assert.equal(planWorkspaceModeStep({ ...state, mode: 'default' }, 1).handled, false);
+});
+test('mode and flat tab navigation remain orthogonal', () => {
+  const state = fullState();
+  assert.equal(planFlatTabStep(state, 1).tab.id, 'p2');
+  assert.equal(planWorkspaceModeStep(state, 1).tab.mode, 'cowriter');
+  for (let n = 1; n <= workspaceFlatTabs(state).length; n++)
+    assert.equal(planFlatTabJump(state, n).tab?.key || activeFlatTabKey(state), workspaceFlatTabs(state)[n - 1].key);
 });

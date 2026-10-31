@@ -179,6 +179,7 @@ import {
 import { userMessageRegenDisabledConversationPanel } from "../utils/userMessageEditAvailability.js";
 import {
   planFlatTabStep,
+  planWorkspaceModeStep,
   planFlatTabJump,
 } from "../utils/workspaceFlatTabs.js";
 import { mountWorkspaceTabBadges } from "../utils/workspaceTabBadges.js";
@@ -4467,11 +4468,17 @@ function ChatConversationPanel({
    *  一次（标签标题变一下都算）就重渲染整个对话面板，纯属白烧。
    *
    *  CobrowserPane 只在 cobrowser 可见时挂载，切走后这里留的是最后一次快照 —— 这正合用：
-   *  cobrowserOpen 仍为真时它得在列表里占对应格数，而真要落进某一格时 select 找不到旧 key
-   *  也只是不选，switchLeftPaneMode 已经把人带进 cobrowser，它会显示自己的 active 标签。 */
+   *  cobrowserOpen 仍为真时它得在列表里占对应格数。跨模式选中先排队，等重新挂载的 pane
+   *  上报新列表后再派发，避免旧 select 闭包把命令发给已卸载的 pane。 */
+  const pendingWorkspaceBrowserTabRef = useRef(null);
   const cobrowserNavRef = useRef({ keys: [], activeKey: null, select: null });
   const onCobrowserNavStateChange = useCallback((s) => {
     cobrowserNavRef.current = s && typeof s === "object" ? s : { keys: [], activeKey: null, select: null };
+    const pending = pendingWorkspaceBrowserTabRef.current;
+    if (pending && s?.keys?.length && typeof s.select === "function") {
+      pendingWorkspaceBrowserTabRef.current = null;
+      s.select(s.keys.includes(pending) ? pending : s.keys[0]);
+    }
   }, []);
 
   /** 组装扁平列表要的状态快照。全部走 ref：见上面 chatLayoutModeRef 的说明。
@@ -4501,7 +4508,13 @@ function ChatConversationPanel({
   const focusWorkspaceFlatTab = useCallback(
     (tab) => {
       if (!tab) return;
-      if (tab.mode !== chatLayoutModeRef.current) switchLeftPaneMode(tab.mode);
+      pendingWorkspaceBrowserTabRef.current = null;
+      if (tab.mode !== chatLayoutModeRef.current) {
+        if (tab.mode === "cobrowser" && !tab.placeholder) pendingWorkspaceBrowserTabRef.current = tab.id;
+        switchLeftPaneMode(tab.mode);
+        // Browser selection must run against the newly mounted pane, not its old closure.
+        if (pendingWorkspaceBrowserTabRef.current) return;
+      }
       // placeholder = 该模式一项都没打开，切过去就是全部，没有「具体哪一格」可选。
       if (tab.placeholder) return;
       if (tab.mode === "coplanner") openCoplannerProject(tab.id);
@@ -4518,8 +4531,9 @@ function ChatConversationPanel({
   /** 走一步。抽出来是因为有两个入口：本地 window keydown，以及焦点在内嵌浏览器网页里时
    *  由主进程 before-input-event 转发回来的那一路（见 main/browserView.js）。 */
   const stepWorkspaceFlatTab = useCallback(
-    (delta) => {
-      const { handled, tab } = planFlatTabStep(readWorkspaceFlatState(), delta);
+    (delta, axis = "tab") => {
+      const plan = axis === "mode" ? planWorkspaceModeStep : planFlatTabStep;
+      const { handled, tab } = plan(readWorkspaceFlatState(), delta);
       if (tab) focusWorkspaceFlatTab(tab);
       return handled;
     },
@@ -4566,7 +4580,7 @@ function ChatConversationPanel({
   }, [isActive, readWorkspaceFlatState]);
 
   /**
-   * ⌘⌃← / ⌘⌃→ 全局监听。
+   * 工作区导航全局监听：左右走扁平标签，上下走模式，数字直达标签。
    *
    * **capture 阶段**：CodeMirror（Cocoder 代码编辑器）把 ⌘⌃←→ 绑成了「选到行首/行尾」并
    * preventDefault，Slate 文档区则会走 contenteditable 的原生选区扩展 —— 两者都挂在编辑器
@@ -4581,10 +4595,11 @@ function ChatConversationPanel({
     const onKey = (e) => {
       if (!isActiveRef.current) return;
       if (!isWorkspaceNavModifier(e)) return;
-      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) {
         // 到头了动不了也照样吞掉（planFlatTabStep 在两端返回 handled:true / tab:null）：
         // 漏下去会变成编辑器的「选到行首」，同一个键在最后一格上突然换个行为最费解。
-        if (!stepWorkspaceFlatTab(e.key === "ArrowLeft" ? -1 : 1)) return;
+        const axis = e.key === "ArrowUp" || e.key === "ArrowDown" ? "mode" : "tab";
+        if (!stepWorkspaceFlatTab(e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 1, axis)) return;
         e.preventDefault();
         e.stopPropagation();
         return;
@@ -4613,7 +4628,7 @@ function ChatConversationPanel({
       if (!isActiveRef.current) return;
       const dir = Number(data?.dir);
       if (dir !== 1 && dir !== -1) return;
-      stepWorkspaceFlatTab(dir);
+      stepWorkspaceFlatTab(dir, data?.axis === "mode" ? "mode" : "tab");
     });
     return () => {
       try {
@@ -8264,6 +8279,7 @@ function ChatConversationPanel({
     const onKeyDown = (e) => {
       if (e.key === 'Shift') { shiftHeld = true; return; }
       if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+      if (isWorkspaceNavModifier(e)) return;
       // 输入框焦点守卫：焦点在输入框/文本域/可编辑区 → 放行原生（光标/选区），不劫持。
       // 裸箭头由此接管消息区滚动；Cmd/Ctrl+箭头作为别名走同一路径（顺带 preventDefault 掉 macOS 原生跳顶/底）。
       const t = e.target;

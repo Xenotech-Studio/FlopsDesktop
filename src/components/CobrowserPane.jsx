@@ -1457,9 +1457,8 @@ export default function CobrowserPane({
       const list = (allTabsRef.current || []).filter((t) => t.isCurrentDevice);
       if (!list.length) return;
       const remembered = String(lsGet(activeTabKey, "") || "");
-      // 记过就回到那一格；没记过（或那一格已经关了）就选**本机最右边那个** —— 标签条是按
-      // sort_key/创建时间排的，最右边就是最近打开的那个，符合"接着上次"的直觉。
-      const target = (remembered && list.find((t) => t.globalId === remembered)) || list[list.length - 1];
+      // 记过就回到那一格；没记过（或那一格已经关了）就选本机第一格，与模式导航的回落规则一致。
+      const target = (remembered && list.find((t) => t.globalId === remembered)) || list[0];
       restoredRef.current = activeTabKey;
       if (target) onTabClick(target); // 没有实体也没关系：这条路会按原 windowId 把它恢复出来
     }, 400);
