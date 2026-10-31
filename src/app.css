@@ -2648,12 +2648,9 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
 .conversation-tab-status > .conversation-tab-stream-spinner {
   flex-shrink: 0;
 }
-/* tab 右内边距 12px，状态右缘距边缘 8px：预留图标宽度即可留下 4px 间隔。
+/* 恢复音频指示器首版的 13px 状态预留，给转圈/对勾留回原有呼吸空间。
    有喇叭时只在喇叭后预留，避免标题 padding 与喇叭 margin 重复挤占文字空间。 */
 .conversation-tab:is(.is-streaming, .is-tasks-running, .is-unread):not(.is-collapsed) {
-  --conversation-tab-status-space: 11px;
-}
-.conversation-tab.is-tasks-running:not(.is-collapsed) {
   --conversation-tab-status-space: 13px;
 }
 .conversation-tab:is(.is-streaming, .is-tasks-running, .is-unread):not(:has(> .conversation-tab-audio)) .conversation-tab-label {
@@ -2667,12 +2664,12 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
     transform: rotate(360deg);
   }
 }
-/* 流式进行中：右侧小转圈，保留细描边。 */
+/* 流式进行中：右侧小转圈，恢复音频指示器首版的 2px 描边。 */
 .conversation-tab-stream-spinner {
   width: 11px;
   height: 11px;
   box-sizing: border-box;
-  border: 1.5px solid rgba(82, 82, 82, 0.35);
+  border: 2px solid rgba(82, 82, 82, 0.35);
   border-top-color: rgba(82, 82, 82, 0.95);
   border-radius: 50%;
   animation: conversation-tab-spin 0.7s linear infinite;
