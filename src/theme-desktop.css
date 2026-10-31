@@ -53,8 +53,10 @@ html[data-theme="dark"] .left-pane-cocoder .cowriter-doc-tabs-scroll:has(.cocode
 }
 
 html[data-theme="dark"] .left-pane-cocoder .cocoder-file-tab.cowriter-doc-tab-segment--active {
-  background: color-mix(in srgb, var(--color-bg) 92%, #fff 8%);
-  border-color: color-mix(in srgb, var(--color-border) 72%, transparent);
+  /* Keep selection visible even when overflow clips the shadow: the old 8%
+     lift was only #303030 against a #272727 track. */
+  background: color-mix(in srgb, var(--color-bg) 80%, #fff 20%);
+  border-color: color-mix(in srgb, var(--color-bg) 72%, #fff 28%);
   box-shadow: 0 0 20px rgba(0, 0, 0, 0.5), 0 0 1px rgba(0, 0, 0, 0.55);
 }
 
