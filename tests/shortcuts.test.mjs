@@ -54,13 +54,13 @@ for (const mac of [false, true]) {
       assert.equal(d.dispatch(e), true, JSON.stringify({ key, code, shiftKey }));
     }
     assert.equal(hits, 11);
-    assert.equal(d.dispatch({ ...event("Mod+=", mac), key: "=", code: "Equal" }), false);
+    assert.equal(d.dispatch({ ...event("Mod+=", mac), key: "=", code: "Equal" }), true);
     const letters = createDispatcher({ mac, getBinding: () => "Mod+Shift+F" });
     letters.pushScope("chat");
     letters.register("chat.tab.expand", () => hits++);
     for (const key of ["f", "F"])
       assert.equal(letters.dispatch({ ...event("Mod+Shift+F", mac), key, code: "KeyF" }), true);
-    assert.equal(hits, 13);
+    assert.equal(hits, 14);
     for (const [key, code, base] of [
       ["_", "Minus", "-"], ["?", "Slash", "/"], [":", "Semicolon", ";"],
       ["{", "BracketLeft", "["], ["!", "Digit1", "1"], [")", "Digit0", "0"],
@@ -130,7 +130,7 @@ for (const mac of [false, true]) {
     assert.equal(rows[0].collapsed, true);
     assert.equal(d.dispatch(event("Mod+Shift+=", mac, true)), false);
     assert.equal(rows[0].collapsed, true);
-    assert.equal(d.dispatch(event("Mod+=", mac)), false);
+    assert.equal(d.dispatch(event("Mod+=", mac)), true);
     d.dispatch(event("Mod+Shift+=", mac));
     d.dispatch(event("Mod+Shift+=", mac));
     assert.equal(rows[0].collapsed, false);
@@ -264,3 +264,27 @@ test("real Pin mutation helper keeps explicit collapse/expand idempotent and pre
     collapsed: false,
   });
 });
+
+for (const mac of [false, true]) {
+  test(`${mac ? "macOS" : "Windows"}: shifted punctuation fallback respects explicit bindings and chords`, () => {
+    let bindings = { "chat.tab.collapse": "Mod+/", "chat.tab.expand": "Mod+Shift+/" };
+    const hits = [];
+    const d = createDispatcher({ mac, getBinding: id => bindings[id] || "" });
+    d.pushScope("chat");
+    d.register("chat.tab.collapse", () => hits.push("base"));
+    d.register("chat.tab.expand", () => hits.push("shift"));
+    const question = { ...event("Mod+Shift+/", mac), key: "?", code: "Slash" };
+    assert.equal(d.dispatch(question), true);
+    assert.deepEqual(hits, ["shift"]);
+    delete bindings["chat.tab.expand"];
+    assert.equal(d.dispatch({ ...question, defaultPrevented: false }), true);
+    assert.deepEqual(hits, ["shift", "base"]);
+    bindings["chat.tab.collapse"] = "Mod+J";
+    assert.equal(d.dispatch(event("Mod+Shift+J", mac)), false);
+    bindings["chat.tab.collapse"] = "Mod+K Mod+/";
+    assert.equal(d.dispatch(event("Mod+K", mac)), true);
+    assert.equal(d.dispatch({ ...question, defaultPrevented: false }), true);
+    assert.deepEqual(hits, ["shift", "base", "base"]);
+    assert.equal(eventBinding({ ...event("Mod+=", mac), key: "+", code: "NumpadAdd" }, mac), "Mod+=");
+  });
+}

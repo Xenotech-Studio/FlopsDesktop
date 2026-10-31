@@ -10,7 +10,7 @@ const action = (id, title, defaultBinding, scope, category, extra = {}) => ({
 // as the renderer, and Electron packages it under main/**/*.
 export const actions = [
   action("chat.tab.collapse", "折叠当前对话 tab", "Mod+-", "chat", "对话"),
-  action("chat.tab.expand", "展开当前对话 tab", "Mod+Shift+=", "chat", "对话"),
+  action("chat.tab.expand", "展开当前对话 tab", "Mod+=", "chat", "对话"),
   action("chat.refresh", "刷新当前对话", "Mod+R", "chat", "对话", {
     allowInInput: true,
   }),
@@ -127,7 +127,7 @@ export function eventBinding(e, mac = isMac()) {
     e.metaKey && (mac ? "Mod" : "Meta"),
     e.ctrlKey && (mac ? "Ctrl" : "Mod"),
     e.altKey && "Alt",
-    (e.shiftKey || e.key === "+") && "Shift",
+    e.shiftKey && "Shift",
     key,
   ]
     .filter(Boolean)
@@ -260,12 +260,23 @@ export function createDispatcher({
           const c = canonical(b, mac);
           return c === sequence || c.startsWith(sequence + " ");
         });
-      let sequence = pending ? `${pending.stroke} ${stroke}` : stroke,
-        matches = find(sequence);
+      // Prefer explicit Shift shortcuts. For printable punctuation only, allow
+      // Shift to produce the upper symbol of an unshifted physical-key binding.
+      // Keep letters/digits strict so Ctrl+Shift+J never invokes Ctrl+J.
+      const findStroke = (prefix) => {
+        const exact = prefix + stroke;
+        const matches = find(exact);
+        if (matches.length) return { sequence: exact, matches };
+        if (e.shiftKey && Object.values(punctuationCodes).includes(stroke.split("+").at(-1))) {
+          const fallback = prefix + stroke.replace(/Shift\+/, "");
+          return { sequence: fallback, matches: find(fallback) };
+        }
+        return { sequence: exact, matches };
+      };
+      let { sequence, matches } = findStroke(pending ? pending.stroke + " " : "");
       if (!matches.length && pending) {
         pending = null;
-        sequence = stroke;
-        matches = find(sequence);
+        ({ sequence, matches } = findStroke(""));
       }
       if (!matches.length) return false;
       e.preventDefault();

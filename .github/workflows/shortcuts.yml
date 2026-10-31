@@ -28,10 +28,10 @@ jobs:
       - run: node --test tests/shortcuts.test.mjs
       - run: xvfb-run -a node scripts/test-shortcuts-electron.cjs
         if: runner.os == 'Linux'
-      - run: node scripts/test-shortcuts-electron.cjs
+      - run: node scripts/test-shortcuts-electron.cjs --native-input
         if: runner.os == 'Windows'
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: shortcuts-screenshots-${{ runner.os }}
-          path: artifacts/shortcuts/*.png
+          path: artifacts/shortcuts/*

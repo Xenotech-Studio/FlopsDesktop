@@ -15,7 +15,7 @@ import React from 'react';
 import {createRoot} from 'react-dom/client';
 import Panel from ${JSON.stringify(path.join(root, "src/components/ShortcutSettings.jsx"))};
 import {useShortcutHost,saveKeymap,getBinding,dispatcher} from ${JSON.stringify(path.join(root, "src/shortcuts/store.js"))};
-import {conversationCollapseMutation} from ${JSON.stringify(path.join(root, "main/shortcuts.mjs"))};
+import {eventBinding,canonical,conversationCollapseMutation} from ${JSON.stringify(path.join(root, "main/shortcuts.mjs"))};
 import ${JSON.stringify(path.join(root, "src/app.css"))};
 import ${JSON.stringify(path.join(root, "src/theme-desktop.css"))};
 window.testKeymap={saveKeymap,getBinding};
@@ -27,7 +27,7 @@ window.startShortcutInputTest=()=>{
       const mutation=conversationCollapseMutation(window.shortcutInput.rows,'active',collapsed);
       if(mutation)window.shortcutInput.rows[0].collapsed=mutation.collapsed;
     });
-  window.addEventListener('keydown',e=>window.shortcutInput.events.push({key:e.key,code:e.code,shift:e.shiftKey,ctrl:e.ctrlKey,handled:e.defaultPrevented}),true);
+  window.addEventListener('keydown',e=>eventBinding(e)&&window.shortcutInput.events.push({key:e.key,code:e.code,shiftKey:e.shiftKey,ctrlKey:e.ctrlKey,handled:e.defaultPrevented,binding:eventBinding(e),canonical:canonical(eventBinding(e)||e.key),registered:getBinding("chat.tab.expand")}),true);
   document.activeElement?.blur();
 };
 function App(){useShortcutHost(window.flopsCore);return <div className="settings-page"><nav className="settings-sidebar"><h3 className="settings-sidebar-title">设置</h3><button className="settings-sidebar-item is-active">快捷键</button></nav><main className="settings-main"><h2 className="settings-main-section-heading">快捷键</h2><Panel/></main></div>;}
@@ -110,13 +110,13 @@ app.whenReady().then(async()=>{
       assert.equal(process.platform,'win32');
       win.show();win.focus();await wait();
       const handle=win.getNativeWindowHandle().readBigUInt64LE().toString();
-      const ps=\`Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class ShortcutKeys { [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra); }';
+      const ps=\`Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class ShortcutKeys { [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint code, uint type); [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra); }';
         if(-not [ShortcutKeys]::SetForegroundWindow([IntPtr]::new(\${handle}))){throw "Cannot focus test window"};
         Start-Sleep -Milliseconds 200;
         [ShortcutKeys]::keybd_event(17,0,0,[UIntPtr]::Zero);
         \${shift?'[ShortcutKeys]::keybd_event(16,0,0,[UIntPtr]::Zero);':''}
-        [ShortcutKeys]::keybd_event(\${key==='-'?189:187},0,0,[UIntPtr]::Zero);
-        [ShortcutKeys]::keybd_event(\${key==='-'?189:187},0,2,[UIntPtr]::Zero);
+        [ShortcutKeys]::keybd_event(\${key==='-'?189:187},[byte][ShortcutKeys]::MapVirtualKey(\${key==='-'?189:187},0),0,[UIntPtr]::Zero);
+        [ShortcutKeys]::keybd_event(\${key==='-'?189:187},[byte][ShortcutKeys]::MapVirtualKey(\${key==='-'?189:187},0),2,[UIntPtr]::Zero);
         \${shift?'[ShortcutKeys]::keybd_event(16,0,2,[UIntPtr]::Zero);':''}
         [ShortcutKeys]::keybd_event(17,0,2,[UIntPtr]::Zero);\`;
       const {spawn}=require('child_process');
@@ -133,12 +133,21 @@ app.whenReady().then(async()=>{
   };
   await press('-');
   assert.equal(await js('window.shortcutInput.rows[0].collapsed'),true);
+  await press('=');
+  assert.equal(await js('window.shortcutInput.rows[0].collapsed'),false);
+  console.log('PROBE plain',JSON.stringify(await js('window.shortcutInput')));
+  await press('-');
+  assert.equal(await js('window.shortcutInput.rows[0].collapsed'),true);
   await press('=',true);
+  console.log('PROBE shifted',JSON.stringify(await js('window.shortcutInput')));
   assert.equal(await js('window.shortcutInput.rows[0].collapsed'),false);
   await press('-');
   assert.equal(await js('window.shortcutInput.rows[0].collapsed'),true);
   const inputEvents=await js('window.shortcutInput.events');
-  assert.ok(inputEvents.some(e=>(e.key==='+'||e.key==='=')&&e.shift&&e.ctrl&&e.handled));
+  assert.ok(inputEvents.some(e=>e.key==='='&&!e.shiftKey&&e.ctrlKey&&e.handled));
+  assert.ok(inputEvents.some(e=>e.key==='+'&&e.shiftKey&&e.ctrlKey&&e.handled));
+  if(nativeInput)assert.ok(inputEvents.filter(e=>e.key==='='||e.key==='+').every(e=>e.code==='Equal'));
+  fs.writeFileSync(path.join(${JSON.stringify(screenshots)},'input-events.json'),JSON.stringify(inputEvents,null,2));
   console.log('PASS: '+(nativeInput?'Windows OS keyboard input':'Chromium input')+' collapse/expand/collapse',JSON.stringify(inputEvents));
   console.log('PASS: recording, Esc cancel, reserved keys, conflicts, save/reload/reset, import/export, settings preservation, light/dark screenshots');app.exit(0);
 }).catch(e=>{console.error(e);app.exit(1);});
