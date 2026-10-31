@@ -16,7 +16,6 @@ import { lsGet, lsSet, LS_KEYS } from "../lib/localSettings.js";
 import { useNativeViewportPresence, probeAnchor } from "../lib/nativeViewportVisibility.js";
 import { deriveBrowserTarget, groupWindowsByExecutor, isCrossTarget, isDefaultPageTab } from "../lib/cobrowserRouting.js";
 import { localNewtabSnapshot } from "../lib/cobrowserLocalNewtabs.js";
-import { flatTabBadgeNumber } from "../utils/workspaceFlatTabs.js";
 
 let relayTimingSequence = 0;
 
@@ -234,11 +233,6 @@ export default function CobrowserPane({
   reflowSignal = 0,
   /** 会话（用于跨机检测：session.device_id = 本机 executor id；并拉取在线执行端能力） */
   session = null,
-  /** 本 mode 第一格在工作区扁平列表里的下标（见 utils/workspaceFlatTabs.js）；-1 = 不出角标。 */
-  cmdBadgeBase = -1,
-  /** 上报标签条给宿主的工作区导航（⌘⌃←→ 把四个 coxx 模式当整体列表走，见 utils/workspaceFlatTabs.js）。
-   *  形参：{ keys: globalId[], activeKey: globalId|null, select(globalId) }。
-   *  标签条的真身在主进程（按 conversationId 分组广播），宿主拿不到，只能由本组件递上去。 */
   onNavStateChange = null,
   /** Cocoder 当前打开的根 [{ deviceId, path }]：网页 showDocument 请求的路径沙箱（见 showDoc 一节）。 */
   cocoderRoots = [],
@@ -2902,7 +2896,6 @@ export default function CobrowserPane({
               {allTabs.map((t, tabIndex) => {
                 // ⌘⌃ 按住时的快捷键角标（⌘⌃+N 直达）。cobrowser 排在工作区扁平列表最后，
                 // 基数由宿主给，这里只按本地顺序续号 —— 与 ⌘⌃←→ 走的步数天然一致。
-                const cmdBadge = flatTabBadgeNumber(cmdBadgeBase, tabIndex);
                 // **选中不要求 live**：回落目标可能是影子标签（记录在、实体还没建出来），
                 // 关标签时 UI 会立刻把选中态乐观切过去，而它的实体要等执行端恢复完才回来。
                 // 要求 live 的话，那段时间里这一格照样不高亮 —— 正是要消除的"无选中"空缺。
@@ -2974,11 +2967,7 @@ export default function CobrowserPane({
                         <Volume2 size={16} strokeWidth={2} aria-hidden="true" />
                       </span>
                     ) : null}
-                    {cmdBadge != null ? (
-                      <span className="workspace-tab-cmd-badge" aria-hidden="true">
-                        {cmdBadge}
-                      </span>
-                    ) : null}
+
                     <button
                       type="button"
                       className="browser-tab-close"
