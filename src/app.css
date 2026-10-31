@@ -7039,6 +7039,7 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
 }
 .browser-tab-label {
   flex: 1;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -7070,6 +7071,15 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
   animation: cobrowser-tab-loading 0.8s linear infinite;
 }
 @keyframes cobrowser-tab-loading { to { transform: rotate(360deg); } }
+.browser-tab-audible {
+  flex: 0 0 20px;
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: inherit;
+}
 .browser-tab-close {
   flex: 0 0 auto;
   display: inline-flex;

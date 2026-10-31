@@ -4,7 +4,7 @@ import { projectInsertions } from "../../main/cobrowserTabOrder.js";
 import { webApiGranted, webApiGrantSelection } from "../../main/cobrowserWebApiGrants.js";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, MonitorOff, AtSign, MoreVertical, Minus, LocateFixed, LocateOff, Network, KeyRound, Star, LibraryBig } from "lucide-react";
+import { ArrowLeft, ArrowRight, RotateCw, Plus, X, XCircle, ChevronLeft, ChevronRight, Copy, Globe, MonitorOff, AtSign, MoreVertical, Minus, LocateFixed, LocateOff, Network, KeyRound, Star, LibraryBig, Volume2 } from "lucide-react";
 import CobrowserRelayStats, { createRelayStats, recordRelayFrame, measureRelayRequest } from "./CobrowserRelayStats.jsx";
 import { supportsRelayVp9, createRelayVideoDecoder } from "../lib/cobrowserVideo.js";
 import LeftPaneLeadControls from "./LeftPaneLeadControls.jsx";
@@ -1183,6 +1183,7 @@ export default function CobrowserPane({
         metaSyncedAt: live?.metaSyncedAt,
         faviconUrls: live?.faviconUrls || [],
         loading: !!live?.loading,
+        audible: !!live?.audible,
         title: (live && live.title) || w.title || "",
         url: live?.url && live.url !== 'about:blank' ? live.url : (w.url || live?.requested_url || live?.url || ''),
         ownerConversationId: String(w.owner_conversation_id || ""),
@@ -1240,6 +1241,7 @@ export default function CobrowserPane({
         metaSyncedAt: t.metaSyncedAt,
         faviconUrls: t.faviconUrls || [],
         loading: !!t.loading,
+        audible: !!t.audible,
         title: t.title || "",
         url: (!t.url || t.url === "about:blank") ? (t.requested_url || t.url || "") : t.url,
         ownerConversationId: String(conversationId || ""),
@@ -2967,6 +2969,11 @@ export default function CobrowserPane({
                     {/* 标题没到就显示 Untitled（不退回 URL）：等宽标签下，一格里塞半截 URL 既读不出
                         是什么站、又会在标题到达时整格文字跳变。URL 仍在 title 悬浮提示里，随时可查。 */}
                     <span className="browser-tab-label">{t.title || UNTITLED_LABEL}</span>
+                    {nearby && t.special !== 'newtab' && t.audible ? (
+                      <span className="browser-tab-audible" role="img" aria-label="正在播放声音" title="正在播放声音">
+                        <Volume2 size={16} strokeWidth={2} aria-hidden="true" />
+                      </span>
+                    ) : null}
                     {cmdBadge != null ? (
                       <span className="workspace-tab-cmd-badge" aria-hidden="true">
                         {cmdBadge}
