@@ -104,17 +104,30 @@ export function canonical(binding, mac = isMac()) {
     })
     .join(" ");
 }
+// Printable punctuation bindings name the unshifted physical key. Letters
+// remain layout-aware; canonical() handles Shift/Caps Lock case differences.
+const punctuationCodes = {
+  Backquote: "`", Minus: "-", Equal: "=", BracketLeft: "[",
+  BracketRight: "]", Backslash: "\\", Semicolon: ";", Quote: "'",
+  Comma: ",", Period: ".", Slash: "/",
+};
+const shiftedKeys = Object.fromEntries(
+  [...'~!@#$%^&*()_+{}|:"<>?'].map((key, i) =>
+    [key, [..."`1234567890-=[]\\;',./"][i]]),
+);
 export function eventBinding(e, mac = isMac()) {
   if (["Control", "Meta", "Alt", "Shift"].includes(e.key)) return "";
   let key = e.key === " " ? "Space" : e.key;
-  if (/^(Digit|Numpad)[1-9]$/.test(e.code || "")) key = e.code.slice(-1);
-  if (e.code === "Equal" || key === "+") key = "=";
-  if (e.code === "Minus") key = "-";
+  if (key !== "+" && key !== "=" && /^(Digit|Numpad)[0-9]$/.test(e.code || ""))
+    key = e.code.slice(-1);
+  // Accept the printed plus sign on layouts where it is not on Equal.
+  if (key === "+" || key === "=") key = "=";
+  else key = punctuationCodes[e.code] || (e.shiftKey && shiftedKeys[key]) || key;
   const binding = [
     e.metaKey && (mac ? "Mod" : "Meta"),
     e.ctrlKey && (mac ? "Ctrl" : "Mod"),
     e.altKey && "Alt",
-    e.shiftKey && "Shift",
+    (e.shiftKey || e.key === "+") && "Shift",
     key,
   ]
     .filter(Boolean)
@@ -167,10 +180,11 @@ export function validateOverrides(value) {
 export function formatBinding(binding) {
   return (
     binding
-      .replace(/Mod\+Shift\+=/g, "Mod++")
       .replace(/EscapeHold/g, "Esc（按住）")
       .replace(/Nav/g, isMac() ? "Command" : "Alt")
-      .replace(/Mod/g, isMac() ? "Command" : "Ctrl") || "未设置"
+      .replace(/Mod/g, isMac() ? "Command" : "Ctrl")
+      .replace(/Shift/g, "⇧")
+      .replace(/\+/g, " ") || "未设置"
   );
 }
 export function createDispatcher({

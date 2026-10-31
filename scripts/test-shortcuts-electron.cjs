@@ -14,10 +14,22 @@ fs.writeFileSync(
 import React from 'react';
 import {createRoot} from 'react-dom/client';
 import Panel from ${JSON.stringify(path.join(root, "src/components/ShortcutSettings.jsx"))};
-import {useShortcutHost,saveKeymap,getBinding} from ${JSON.stringify(path.join(root, "src/shortcuts/store.js"))};
+import {useShortcutHost,saveKeymap,getBinding,dispatcher} from ${JSON.stringify(path.join(root, "src/shortcuts/store.js"))};
+import {conversationCollapseMutation} from ${JSON.stringify(path.join(root, "main/shortcuts.mjs"))};
 import ${JSON.stringify(path.join(root, "src/app.css"))};
 import ${JSON.stringify(path.join(root, "src/theme-desktop.css"))};
 window.testKeymap={saveKeymap,getBinding};
+window.startShortcutInputTest=()=>{
+  window.shortcutInput={rows:[{id:'active',collapsed:false}],events:[]};
+  dispatcher.pushScope('chat');
+  for(const [id,collapsed] of [['chat.tab.collapse',true],['chat.tab.expand',false]])
+    dispatcher.register(id,()=>{
+      const mutation=conversationCollapseMutation(window.shortcutInput.rows,'active',collapsed);
+      if(mutation)window.shortcutInput.rows[0].collapsed=mutation.collapsed;
+    });
+  window.addEventListener('keydown',e=>window.shortcutInput.events.push({key:e.key,code:e.code,shift:e.shiftKey,ctrl:e.ctrlKey,handled:e.defaultPrevented}),true);
+  document.activeElement?.blur();
+};
 function App(){useShortcutHost(window.flopsCore);return <div className="settings-page"><nav className="settings-sidebar"><h3 className="settings-sidebar-title">设置</h3><button className="settings-sidebar-item is-active">快捷键</button></nav><main className="settings-main"><h2 className="settings-main-section-heading">快捷键</h2><Panel/></main></div>;}
 document.getElementById('root').style.cssText='display:flex;padding-top:14px';
 createRoot(document.getElementById('root')).render(<App/>);
@@ -91,6 +103,43 @@ app.whenReady().then(async()=>{
   let mainRejected=false;
   try{await js('window.flopsCore.setKeymap({overrides:{"chat.tab.collapse":"Mod+C"}})');}catch{mainRejected=true;}
   assert.ok(mainRejected,'main IPC must independently reject reserved keys');
+  await js('window.startShortcutInputTest()');
+  const nativeInput=${JSON.stringify(process.argv.includes("--native-input"))};
+  const press=async(key,shift=false)=>{
+    if(nativeInput){
+      assert.equal(process.platform,'win32');
+      win.show();win.focus();await wait();
+      const handle=win.getNativeWindowHandle().readBigUInt64LE().toString();
+      const ps=\`Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class ShortcutKeys { [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra); }';
+        if(-not [ShortcutKeys]::SetForegroundWindow([IntPtr]::new(\${handle}))){throw "Cannot focus test window"};
+        Start-Sleep -Milliseconds 200;
+        [ShortcutKeys]::keybd_event(17,0,0,[UIntPtr]::Zero);
+        \${shift?'[ShortcutKeys]::keybd_event(16,0,0,[UIntPtr]::Zero);':''}
+        [ShortcutKeys]::keybd_event(\${key==='-'?189:187},0,0,[UIntPtr]::Zero);
+        [ShortcutKeys]::keybd_event(\${key==='-'?189:187},0,2,[UIntPtr]::Zero);
+        \${shift?'[ShortcutKeys]::keybd_event(16,0,2,[UIntPtr]::Zero);':''}
+        [ShortcutKeys]::keybd_event(17,0,2,[UIntPtr]::Zero);\`;
+      const {spawn}=require('child_process');
+      await new Promise((resolve,reject)=>{
+        const child=spawn('powershell.exe',['-NoProfile','-NonInteractive','-Command',ps],{windowsHide:true,stdio:'inherit'});
+        child.on('error',reject);child.on('exit',code=>code===0?resolve():reject(new Error('Native input failed: '+code)));
+      });
+    }else{
+      const modifiers=['control',...(shift?['shift']:[])];
+      win.webContents.sendInputEvent({type:'keyDown',keyCode:key,modifiers});
+      win.webContents.sendInputEvent({type:'keyUp',keyCode:key,modifiers});
+    }
+    await wait();
+  };
+  await press('-');
+  assert.equal(await js('window.shortcutInput.rows[0].collapsed'),true);
+  await press('=',true);
+  assert.equal(await js('window.shortcutInput.rows[0].collapsed'),false);
+  await press('-');
+  assert.equal(await js('window.shortcutInput.rows[0].collapsed'),true);
+  const inputEvents=await js('window.shortcutInput.events');
+  assert.ok(inputEvents.some(e=>(e.key==='+'||e.key==='=')&&e.shift&&e.ctrl&&e.handled));
+  console.log('PASS: '+(nativeInput?'Windows OS keyboard input':'Chromium input')+' collapse/expand/collapse',JSON.stringify(inputEvents));
   console.log('PASS: recording, Esc cancel, reserved keys, conflicts, save/reload/reset, import/export, settings preservation, light/dark screenshots');app.exit(0);
 }).catch(e=>{console.error(e);app.exit(1);});
 `,
@@ -127,7 +176,7 @@ require("webpack")(
     delete env.ELECTRON_RUN_AS_NODE;
     const run = spawnSync(
       require("electron"),
-      [path.join(out, "electron.cjs")],
+      [path.join(out, "electron.cjs"), `--user-data-dir=${out}`],
       { env, stdio: "inherit" },
     );
     process.exitCode = run.status ?? 1;

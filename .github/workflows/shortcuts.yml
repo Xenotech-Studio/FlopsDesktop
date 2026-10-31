@@ -4,7 +4,10 @@ on:
   pull_request:
 jobs:
   shortcuts:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -18,13 +21,17 @@ jobs:
       - run: yarn install --frozen-lockfile --ignore-scripts
       - run: node node_modules/electron/install.js
       - name: Configure Electron sandbox
+        if: runner.os == 'Linux'
         run: |
           sudo chown root:root node_modules/electron/dist/chrome-sandbox
           sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
       - run: node --test tests/shortcuts.test.mjs
       - run: xvfb-run -a node scripts/test-shortcuts-electron.cjs
+        if: runner.os == 'Linux'
+      - run: node scripts/test-shortcuts-electron.cjs
+        if: runner.os == 'Windows'
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: shortcuts-screenshots
+          name: shortcuts-screenshots-${{ runner.os }}
           path: artifacts/shortcuts/*.png

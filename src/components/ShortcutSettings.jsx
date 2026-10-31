@@ -257,7 +257,7 @@ export default function ShortcutSettings() {
         <p className="settings-section-desc">
           复制、粘贴、剪切、退出、关闭、撤销、全选及对应 Shift
           变体不可分配给其他动作。
-          原生强制刷新（Mod+Shift+R）及开发者工具（F12、Ctrl+Shift+I、Command+Alt+I）也受保护，由主进程管理。
+          原生强制刷新（Mod ⇧ R）及开发者工具（F12、Ctrl ⇧ I、Command Alt I）也受保护，由主进程管理。
         </p>
         {["C", "V", "X", "Q", "W", "Z", "A"].map((key) => (
           <button

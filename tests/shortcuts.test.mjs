@@ -4,6 +4,7 @@ import {
   actions,
   canonical,
   eventBinding,
+  formatBinding,
   reserved,
   validateOverrides,
   createDispatcher,
@@ -14,7 +15,8 @@ function event(binding, mac = false, input = false) {
   const parts = canonical(binding, mac).split("+"),
     key = parts.pop();
   return {
-    key: key === "=" && parts.includes("Shift") ? "+" : key,
+    key: key === "=" && parts.includes("Shift") ? "+"
+      : parts.includes("Shift") ? key.toUpperCase() : key,
     code:
       key === "="
         ? "Equal"
@@ -34,6 +36,46 @@ function event(binding, mac = false, input = false) {
     stopPropagation() {},
   };
 }
+for (const mac of [false, true]) {
+  test(`${mac ? "macOS" : "Windows"}: literal DOM keys match shifted bindings and layout plus keys`, () => {
+    let hits = 0;
+    const d = createDispatcher({ mac, getBinding: (id) => actions.find(a => a.id === id).defaultBinding });
+    d.pushScope("chat");
+    d.register("chat.tab.expand", () => hits++);
+    for (const [key, code, shiftKey] of [
+      ["+", "Equal", true], ["=", "Equal", true],
+      ["+", "BracketRight", true], ["=", "Digit0", true],
+      ["=", "BracketRight", true],
+      ["+", "Digit1", true], ["=", "Digit1", true],
+      ["+", "NumpadAdd", false], ["+", "BracketRight", false],
+      ["+", "", true], ["=", "", true],
+    ]) {
+      const e = { ...event("Mod+Shift+=", mac), key, code, shiftKey };
+      assert.equal(d.dispatch(e), true, JSON.stringify({ key, code, shiftKey }));
+    }
+    assert.equal(hits, 11);
+    assert.equal(d.dispatch({ ...event("Mod+=", mac), key: "=", code: "Equal" }), false);
+    const letters = createDispatcher({ mac, getBinding: () => "Mod+Shift+F" });
+    letters.pushScope("chat");
+    letters.register("chat.tab.expand", () => hits++);
+    for (const key of ["f", "F"])
+      assert.equal(letters.dispatch({ ...event("Mod+Shift+F", mac), key, code: "KeyF" }), true);
+    assert.equal(hits, 13);
+    for (const [key, code, base] of [
+      ["_", "Minus", "-"], ["?", "Slash", "/"], [":", "Semicolon", ";"],
+      ["{", "BracketLeft", "["], ["!", "Digit1", "1"], [")", "Digit0", "0"],
+    ]) {
+      for (const physicalCode of [code, ""])
+        assert.equal(canonical(eventBinding({ ...event("Mod+Shift+F", mac), key, code: physicalCode }, mac), mac),
+          canonical(`Mod+Shift+${base}`, mac));
+    }
+  });
+}
+test("shortcut labels preserve Shift and use spaces between key names", () => {
+  assert.equal(formatBinding("Mod+Shift+="), "Ctrl ⇧ =");
+  assert.equal(formatBinding("Mod+-"), "Ctrl -");
+  assert.equal(formatBinding("Mod+K Mod+Shift+F"), "Ctrl K Ctrl ⇧ F");
+});
 for (const mac of [false, true]) {
   test(`${mac ? "macOS" : "Windows"}: all actions support defaults, rebind, disable and reset`, () => {
     for (const action of actions) {
