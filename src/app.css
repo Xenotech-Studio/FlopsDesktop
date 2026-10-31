@@ -2619,7 +2619,7 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   color: var(--color-text-strong, #171717);
 }
 .conversation-tab-label + .conversation-tab-audio {
-  margin-left: 2px;
+  margin-left: 4px;
 }
 .conversation-tab.is-active .conversation-tab-audio {
   color: currentColor;
@@ -2629,28 +2629,45 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   flex-basis: 12px;
 }
 /* 统一状态槽：转圈 / 时钟 / 对勾 共用固定宽度容器，无论显示哪个状态都占同样宽度，
-   放在标题左侧，与右侧的音频状态分开；这里表示对话状态，不是网页加载状态。 */
+   位于标题和喇叭右侧，hover 关闭钮仍覆盖原来的右侧槽位。 */
 .conversation-tab-status {
-  order: -1;
-  flex: 0 0 13px;
-  width: 13px;
-  margin-right: 4px;
+  position: absolute;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  width: 18px;
+  padding-right: 8px;
   box-sizing: border-box;
   display: inline-flex;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-end;
+  flex-shrink: 0;
 }
 /* 保留各图标的固有尺寸，切换状态时槽位宽度不变。 */
 .conversation-tab-status > svg,
 .conversation-tab-status > .conversation-tab-stream-spinner {
   flex-shrink: 0;
 }
+/* tab 右内边距 12px，状态右缘距边缘 8px：预留图标宽度即可留下 4px 间隔。
+   有喇叭时只在喇叭后预留，避免标题 padding 与喇叭 margin 重复挤占文字空间。 */
+.conversation-tab:is(.is-streaming, .is-tasks-running, .is-unread):not(.is-collapsed) {
+  --conversation-tab-status-space: 11px;
+}
+.conversation-tab.is-tasks-running:not(.is-collapsed) {
+  --conversation-tab-status-space: 13px;
+}
+.conversation-tab:is(.is-streaming, .is-tasks-running, .is-unread):not(:has(> .conversation-tab-audio)) .conversation-tab-label {
+  padding-right: var(--conversation-tab-status-space);
+}
+.conversation-tab:is(.is-streaming, .is-tasks-running, .is-unread):not(.is-collapsed) > .conversation-tab-audio {
+  margin-right: var(--conversation-tab-status-space);
+}
 @keyframes conversation-tab-spin {
   to {
     transform: rotate(360deg);
   }
 }
-/* 流式进行中：标题左侧的小转圈，细描边降低动态视觉重量。 */
+/* 流式进行中：右侧小转圈，保留细描边。 */
 .conversation-tab-stream-spinner {
   width: 11px;
   height: 11px;
