@@ -1511,8 +1511,8 @@ html[data-theme="dark"] .cowriter-doc-tabs-scroll:not(:has(.cowriter-doc-tab-seg
 }
 
 html[data-theme="dark"] .cowriter-doc-tab-segment--active {
-  background: color-mix(in srgb, var(--color-bg) 80%, #fff 20%);
-  border-color: color-mix(in srgb, var(--color-bg) 72%, #fff 28%);
+  background: color-mix(in srgb, var(--color-bg) 92%, #fff 8%);
+  border-color: color-mix(in srgb, var(--color-border) 72%, transparent);
   box-shadow:
     0 0 20px rgba(0, 0, 0, 0.5),
     0 0 1px rgba(0, 0, 0, 0.55);
