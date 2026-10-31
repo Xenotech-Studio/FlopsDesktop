@@ -4068,7 +4068,8 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
       if (cid !== GLOBAL_GROUP) win._audioConversationId = cid;
     }
     clearTimeout(audibleTimer);
-    audibleTimer = setTimeout(() => {
+    audibleTimer = null;
+    const applyAudioState = () => {
       audibleTimer = null;
       if (wc.isDestroyed() || windows.get(id) !== win) return;
       if (win._audioConversationId) {
@@ -4086,7 +4087,11 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
         win.audible = audibleNow;
         broadcastWindowConvs(id);
       }
-    }, 80);
+    };
+    // Sound starts immediately, including cancelling a pending registry stop.
+    // Only silence waits 80ms here to keep the per-tab indicator from flickering.
+    if (audibleNow) applyAudioState();
+    else audibleTimer = setTimeout(applyAudioState, 80);
   };
   wc.on('audio-state-changed', (event) => {
     // Keep the transition's payload through the debounce; visibility/layout
