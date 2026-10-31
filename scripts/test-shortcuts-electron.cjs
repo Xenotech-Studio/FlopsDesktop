@@ -33,7 +33,7 @@ window.startShortcutInputTest=()=>{
   document.activeElement?.blur();
 };
 const runtimeInfoStore={subscribe:()=>()=>{},getSnapshot:()=>null};
-function App(){const [section,setSection]=React.useState('shortcuts');useShortcutHost(window.flopsCore);return <Panel coreApi={window.flopsCore} activeSection={section} onSectionChange={setSection} runtimeInfoStore={runtimeInfoStore}/>;}
+function App(){const [section,setSection]=React.useState('shortcuts');useShortcutHost(window.flopsCore);return <Panel coreApi={window.flopsCore} activeSection={section} onSectionChange={setSection} runtimeInfoStore={runtimeInfoStore} startupSetting={{enabled:false,supported:false}} windowCloseBehavior={{destroyWindowOnClose:false}} appIcon={{appIcon:'default'}} appIconOptions={[]} allowlistSelectedIds={[]} allowlistProviderKeys={[]} allowlistProvidersExpanded={{}} versionHistory={[]}/>;}
 document.getElementById('root').style.cssText='display:flex;padding-top:14px';
 createRoot(document.getElementById('root')).render(<App/>);
 `,
@@ -63,16 +63,28 @@ app.whenReady().then(async()=>{
   const win=new BrowserWindow({show:false,width:1200,height:950,webPreferences:{preload:${JSON.stringify(path.join(out, "preload.cjs"))},backgroundThrottling:false}});
   win.webContents.on('console-message',(_e,...args)=>console.log(...args));
   await win.loadFile(${JSON.stringify(path.join(out, "index.html"))});
+  await win.webContents.insertCSS('*,*::before,*::after{transition:none!important;animation:none!important}');
+  win.showInactive();
   const js=code=>win.webContents.executeJavaScript(code);
   const wait=()=>new Promise(r=>setTimeout(r,250));await wait();
   assert.ok(await js('document.body.innerText.includes("折叠当前对话")'));
   assert.equal(await js('document.querySelector("button").disabled'),false);
   const click=text=>js('Array.from(document.querySelectorAll("button")).find(b=>b.textContent==='+JSON.stringify(text)+').click()');
-  await click('修改');await wait();
   const navigation=await js('Array.from(document.querySelectorAll(".settings-sidebar-item")).map(b=>({label:b.textContent,icon:b.querySelector("svg").getAttribute("class")}))');
-  assert.deepEqual(navigation.map(item=>item.label),['偏好设置','模型','用量统计','身份与记忆','桌宠','技能','快捷键','应用更新','账号','Executor']);
+  assert.deepEqual(navigation.map(item=>item.label),['偏好设置','模型','用量统计','身份与记忆','桌宠','技能','快捷键','账号','应用更新','Executor']);
   assert.equal(new Set(navigation.map(item=>item.icon)).size,navigation.length,'settings sections must have distinct icons');
   assert.ok(navigation.find(item=>item.label==='快捷键').icon.includes('lucide-keyboard'));
+  for(const theme of ['light','dark']){
+    await js('document.documentElement.dataset.theme='+JSON.stringify(theme));await wait();
+    for(const item of navigation){
+      await js('Array.from(document.querySelectorAll(".settings-sidebar-item")).find(b=>b.textContent==='+JSON.stringify(item.label)+').click()');await wait();
+      assert.equal(await js('document.querySelector(".settings-main-section-heading").textContent'),item.label);
+      assert.equal(await js('document.querySelector(".settings-sidebar-item.is-active").textContent'),item.label);
+      assert.ok(await js('document.querySelector(".settings-sections").textContent.trim().length>0'),'section must render: '+item.label);
+    }
+  }
+  await js('Array.from(document.querySelectorAll(".settings-sidebar-item")).find(b=>b.textContent==="快捷键").click()');await wait();
+  await click('修改');await wait();
   await js('window.dispatchEvent(new KeyboardEvent("keydown",{key:"c",ctrlKey:true,bubbles:true}))');await wait();
   assert.ok(await js('document.body.innerText.includes("系统保留键不可使用")'));
   assert.equal(await js('Array.from(document.querySelectorAll("button")).find(b=>b.textContent==="保存").disabled'),true);

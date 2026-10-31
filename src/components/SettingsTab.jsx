@@ -632,8 +632,8 @@ export default function SettingsTab({
     { id: "deskPet", label: "桌宠", Icon: PawPrint },
     { id: "skills", label: "技能", Icon: Zap },
     { id: "shortcuts", label: "快捷键", Icon: Keyboard },
-    { id: "updates", label: "应用更新", Icon: Download },
     { id: "account", label: "账号", Icon: User },
+    { id: "updates", label: "应用更新", Icon: Download },
   ];
 
   const activeSectionLabel = useMemo(
