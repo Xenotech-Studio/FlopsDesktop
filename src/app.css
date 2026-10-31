@@ -7181,8 +7181,8 @@ html[data-theme="dark"] .cobrowser-bar .browser-tab:not(.is-active):hover .brows
     0 0 32px color-mix(in srgb, var(--color-text, #111111) 5%, transparent);
 }
 html[data-theme="dark"] .cobrowser-bar .browser-tab.is-active {
-  /* Use cowriter's combo capsule background and selected document title color. */
-  background: color-mix(in srgb, var(--color-bg) 72%, var(--color-border));
+  /* Match cowriter's selected document: panel-colored surface above the lighter track. */
+  background: var(--color-bg, #fff);
   color: var(--color-text-strong);
   box-shadow:
     0 0 20px rgba(0, 0, 0, 0.5),
@@ -7331,6 +7331,11 @@ html[data-theme="dark"] .cobrowser-bar {
 }
 .cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scroll {
   background: var(--cobrowser-tabs-track-bg);
+}
+html[data-theme="dark"] .cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scroll {
+  /* Browser tabs lack .cowriter-doc-tab-segment: beat cowriter's dark no-document
+     transparent rule (0,3,1) with (0,4,1). Longhand preserves overflow background-clip. */
+  background-color: var(--cobrowser-tabs-track-bg);
 }
 .browser-addressbar {
   display: flex;
