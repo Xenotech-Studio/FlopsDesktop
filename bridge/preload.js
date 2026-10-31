@@ -33,6 +33,16 @@ ipcRenderer.on("app:main-navigate", (_e, data) => {
 contextBridge.exposeInMainWorld("flopsCore", {
   runtimeBaseUrl: RUNTIME_BASE_URL,
   platform: process.platform,
+  conversationAudio: {
+    report: (payload) => ipcRenderer.send("conversation-audio:source-state", payload),
+    release: (sourceId) => ipcRenderer.send("conversation-audio:source-release", sourceId),
+    snapshot: () => ipcRenderer.invoke("conversation-audio:snapshot"),
+    onChanged: (cb) => {
+      const listener = (_event, payload) => cb(payload);
+      ipcRenderer.on("conversation-audio:changed", listener);
+      return () => ipcRenderer.removeListener("conversation-audio:changed", listener);
+    },
+  },
   // 拖入/选择的 File 取本地绝对路径（Electron 30+ 已移除 File.path，须经 webUtils）。
   // 用于「拖文件→左区作为本地地址引用」：不上传内容，仅把路径作为引用交给 agent。
   getDroppedFilePath: (file) => {

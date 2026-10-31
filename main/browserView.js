@@ -37,6 +37,7 @@ const {
   nativeTheme,
 } = require("electron");
 const settings = require("./settings");
+const conversationAudioRegistry = require("./conversationAudioRegistry");
 const { insertRelative, alignLocalOrder } = require('./cobrowserTabOrder');
 let tabInsertionSequence = 0;
 const htmlFullscreen = require('./cobrowserFullscreen').createFullscreenController({
@@ -4057,8 +4058,22 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   // event covers actual sound (including Web Audio), without polling each tab.
   const readAudible = () => !wc.isDestroyed() && wc.isCurrentlyAudible() && !wc.isAudioMuted();
   win.audible = readAudible();
+  win._audioConversationId = null;
   let audibleTimer = null;
   wc.on('audio-state-changed', () => {
+    const audibleNow = readAudible();
+    if (audibleNow && !win._audioConversationId) {
+      win._audioConversationId = presentingConvKeyForWindow(id);
+    }
+    if (win._audioConversationId) {
+      conversationAudioRegistry.report({
+        sourceId: `cobrowser:${id}`,
+        conversationId: win._audioConversationId,
+        audible: audibleNow,
+        ownerId: `cobrowser:${id}`,
+      });
+      if (!audibleNow) win._audioConversationId = null;
+    }
     clearTimeout(audibleTimer);
     audibleTimer = setTimeout(() => {
       audibleTimer = null;
@@ -4069,7 +4084,11 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
       broadcastWindowConvs(id);
     }, 80);
   });
-  wc.once('destroyed', () => { clearTimeout(audibleTimer); });
+  wc.once('destroyed', () => {
+    clearTimeout(audibleTimer);
+    conversationAudioRegistry.release(`cobrowser:${id}`);
+    win._audioConversationId = null;
+  });
   wc.on('page-favicon-updated', async (_event, urls) => {
     const seq = win._navSeq;
     const pageUrl = wc.getURL();
@@ -4869,6 +4888,8 @@ function detachWindowFromConv(cid, wid) {
 function destroyWindow(wid, { forget = false } = {}) {
   const win = getWindow(wid);
   if (!win) return false;
+  conversationAudioRegistry.release(`cobrowser:${wid}`);
+  win._audioConversationId = null;
   htmlFullscreen.exit(win, { request: false, relayout: false });
   // 先取 owner——下面 windows.delete 之后就查不到了。
   if (forget && win.special !== "newtab") markWindowRemoved(wid, win.ownerConversationId);

@@ -3,7 +3,7 @@ import { formatBinding } from '../shortcuts/core.mjs';
 import { copyConversationRef } from '../flops-chat-ui/conversationReferences.js';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Quote, Info, ExternalLink, Pencil, PanelLeftClose, PanelLeftOpen, X, Trash2 } from "lucide-react";
+import { Quote, Info, ExternalLink, Pencil, PanelLeftClose, PanelLeftOpen, X, Trash2, Volume2 } from "lucide-react";
 import { isEscClaimActive, hasVisibleAriaModal, useEscClaim } from "../lib/escClaimRegistry.js";
 import { useBrowserOcclusionClaim } from "../lib/browserOcclusionRegistry.js";
 import { anyCobrowserAnchorOverlaps } from "../lib/nativeViewportVisibility.js";
@@ -325,6 +325,32 @@ export default function ChatTab({
   const [voiceConnState, setVoiceConnState] = useState("idle");
   useEffect(() => {
     return globalVoiceAudio.onStateChange(setVoiceConnState);
+  }, []);
+
+  const [audibleConversations, setAudibleConversations] = useState(() => new Set());
+  useEffect(() => {
+    const api = window.flopsCore?.conversationAudio;
+    if (!api) return undefined;
+    let alive = true;
+    let revision = -1;
+    const apply = (payload) => {
+      if (!alive || !payload || Number(payload.revision) < revision) return;
+      revision = Number(payload.revision) || 0;
+      const id = String(payload.conversationId || "");
+      if (!id) return;
+      setAudibleConversations((prev) => {
+        const next = new Set(prev);
+        if (payload.audible) next.add(id); else next.delete(id);
+        return next;
+      });
+    };
+    const off = api.onChanged?.(apply);
+    api.snapshot?.().then((snap) => {
+      if (!alive || !snap || Number(snap.revision) < revision) return;
+      revision = Number(snap.revision) || 0;
+      setAudibleConversations(new Set(Object.entries(snap.conversations || {}).filter(([, value]) => value?.audible).map(([id]) => id)));
+    }).catch(() => {});
+    return () => { alive = false; off?.(); };
   }, []);
 
   /* 侧边栏回调用 useCallback 稳定引用：否则每次 ChatTab 重渲染（如流式 token）都会
@@ -950,6 +976,7 @@ export default function ChatTab({
                 c.id !== conversationId &&
                 Boolean(panelUnreadById?.[c.id]);
               const tabCollapsed = Boolean(c.collapsed);
+              const tabAudible = audibleConversations.has(String(c.id));
               // 折叠 tab 不在 numberedConversations 里，查表天然拿不到号，无需另加判断
               const tabCmdBadge = cmdBadgeVisible && getBinding(`chat.tab.select.${cmdBadgeNumberById.get(c.id)}`) === `Nav+${cmdBadgeNumberById.get(c.id)}` ? cmdBadgeNumberById.get(c.id) : undefined;
               const tabStatusLabel = tabStreaming
@@ -993,10 +1020,16 @@ export default function ChatTab({
                 {tabCollapsed ? (
                   /* 折叠态：无标题/状态图标/关闭钮，只保留一个状态点——后台还在跑的对话被折叠后
                      仍要有存在感，否则等于失去感知。无状态时窄条内是空的。 */
-                  tabStatusLabel ? <span className="conversation-tab-collapsed-dot" aria-hidden="true" /> : null
+                  tabAudible ? <Volume2 size={12} strokeWidth={2.2} className="conversation-tab-audio is-collapsed" aria-label="正在播放声音" role="img" />
+                    : tabStatusLabel ? <span className="conversation-tab-collapsed-dot" aria-hidden="true" /> : null
                 ) : (
                 <>
                 <span className="conversation-tab-label">{c.title}</span>
+                {tabAudible ? (
+                  <span className="conversation-tab-audio" role="img" aria-label="正在播放声音" title="正在播放声音">
+                    <Volume2 size={14} strokeWidth={2.2} aria-hidden="true" />
+                  </span>
+                ) : null}
                 {tabStreaming || tabHasTasks || tabUnread ? (
                   /* 三种状态（转圈 / 时钟 / 对勾）共用固定宽度状态槽，切换状态不改变布局宽度、消除抖动 */
                   <span

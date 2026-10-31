@@ -1,3 +1,5 @@
+import { createConversationAudioReporter } from './conversationAudio.js';
+
 /**
  * Desktop 全局 TTS 音频订阅者（单例）。
  *
@@ -55,6 +57,7 @@ class GlobalVoiceAudio {
     this._playingRun = null;
     this._playbackCbs = new Set(); // Set<cb({playing, conversationId, runId})>
     this._stopFallbackTimer = null; // stop() 后等后端 speak_end 落态的兜底定时器
+    this._conversationAudioReporter = null;
 
     // 压制状态：后端 channel_status 控制帧告知本端是否为获胜渠道。Mobile 在场时 Desktop 被压制
     // （连着但收不到音频），此时开关按钮该显示"被手机压制"。
@@ -196,6 +199,20 @@ class GlobalVoiceAudio {
     this._burstEnded = true;
     this._stopActiveSources();
     this._setPlaying(false);
+    this._stopConversationAudioIndicator();
+  }
+
+  _startConversationAudioIndicator() {
+    if (!this._audible || !this._currentConv) return;
+    if (!this._conversationAudioReporter) {
+      this._conversationAudioReporter = createConversationAudioReporter('tts', String(this._currentConv));
+    }
+    this._conversationAudioReporter.setAudible(true);
+  }
+
+  _stopConversationAudioIndicator() {
+    this._conversationAudioReporter?.release();
+    this._conversationAudioReporter = null;
   }
 
   /** 订阅播放态变化（实时流式朗读到某 conv/run）。立即用当前态回调一次；返回取消函数。 */
@@ -319,6 +336,7 @@ class GlobalVoiceAudio {
       if (this._currentRunId && msg.run_id && msg.run_id !== this._currentRunId) {
         this._stopActiveSources();
       }
+      this._stopConversationAudioIndicator();
       this._currentConv = String(msg.conversation_id || '');
       this._currentRunId = msg.run_id || null;
       // 出声判定锁存一次：只在 burst 开始时按当时聚焦对话决定 PCM 要不要排程出声。之后切 tab 不改。
@@ -337,7 +355,10 @@ class GlobalVoiceAudio {
     if (msg.type === 'speak_end') {
       // 让尾音自然播完：无更多 PCM，等最后一个音源 onended 落 _playing；已放空则立刻落。
       this._burstEnded = true;
-      if (this._activeSources.size === 0) this._setPlaying(false);
+      if (this._activeSources.size === 0) {
+        this._setPlaying(false);
+        this._stopConversationAudioIndicator();
+      }
       return;
     }
     if (msg.type === 'audio_saved') {
@@ -378,10 +399,14 @@ class GlobalVoiceAudio {
     if (this._playhead < now + 0.05) this._playhead = now + 0.05;
     const startAt = this._playhead;
     this._activeSources.add(src);
+    this._startConversationAudioIndicator();
     src.onended = () => {
       this._activeSources.delete(src);
       // 尾音放完（speak_end 已到且音源全空）→ 落播放态，回放按钮从 ⏹ 变回 ▶。
-      if (this._burstEnded && this._activeSources.size === 0) this._setPlaying(false);
+      if (this._burstEnded && this._activeSources.size === 0) {
+        this._setPlaying(false);
+        this._stopConversationAudioIndicator();
+      }
     };
     try { src.start(startAt); } catch { /* ctx 已关 */ }
     this._playhead = startAt + buffer.duration;
@@ -392,6 +417,7 @@ class GlobalVoiceAudio {
       try { src.onended = null; src.stop(); } catch { /* ignore */ }
     }
     this._activeSources.clear();
+    this._stopConversationAudioIndicator();
     this._byteCarry = new Uint8Array(0);
     this._playhead = this._audioCtx ? this._audioCtx.currentTime : 0;
   }
@@ -402,6 +428,7 @@ class GlobalVoiceAudio {
     this._audible = false;
     this._burstEnded = false;
     this._setPlaying(false); // 断连：回放按钮回落 ▶
+    this._stopConversationAudioIndicator();
     this._currentConv = null;
     this._currentRunId = null;
     // 断连后压制状态未知：回落为"未压制"（重连后后端会重发 channel_status 校正）。

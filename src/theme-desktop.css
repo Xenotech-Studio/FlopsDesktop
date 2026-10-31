@@ -256,6 +256,14 @@ html[data-theme="dark"] button.conversation-tab.is-active .conversation-tab-labe
   color: inherit;
 }
 
+html[data-theme="dark"] .conversation-tab-audio {
+  color: var(--color-text);
+}
+
+html[data-theme="dark"] button.conversation-tab.is-active .conversation-tab-audio {
+  color: var(--chat-user-bubble-fg);
+}
+
 html[data-theme="dark"] .conversation-tab-stream-spinner {
   border-color: rgba(184, 184, 184, 0.25);
   border-top-color: rgba(204, 204, 204, 0.65);

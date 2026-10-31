@@ -20,6 +20,7 @@ const settings = require("./main/settings");
 const launchAgent = require("./main/launchAgent");
 const runtime = require("./main/runtime");
 const { registerIpcHandlers } = require("./main/ipcHandlers");
+const conversationAudioRegistry = require("./main/conversationAudioRegistry");
 const { installExternalUrlGuard, routeToRenderer } = require("./main/externalUrlGuard");
 const browserView = require("./main/browserView");
 const { warmupMacosFilesystemPrivacyProbes } = require("./main/macosFilesystemPrivacyProbe");
@@ -1293,6 +1294,7 @@ app.whenReady().then(async () => {
     });
     floatBall.registerIpcHandlers(ipcMain);
     browserView.registerIpcHandlers(ipcMain);
+    conversationAudioRegistry.registerIpcHandlers(ipcMain, { getMainWindow });
     setupMainMenu();
     registerGlobalQuickOpenShortcut();
     floatBall.showIfEnabled();
@@ -1328,6 +1330,7 @@ app.whenReady().then(async () => {
   });
   floatBall.registerIpcHandlers(ipcMain);
   browserView.registerIpcHandlers(ipcMain);
+  conversationAudioRegistry.registerIpcHandlers(ipcMain, { getMainWindow });
   setupMainMenu();
   setupSystemResumeBroadcast();
   createWindow();
@@ -1337,6 +1340,7 @@ app.whenReady().then(async () => {
 });
 
 app.on("will-quit", () => {
+  conversationAudioRegistry.clear();
   globalShortcut.unregisterAll();
   browserView.destroyAll();
 });

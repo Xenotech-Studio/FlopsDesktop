@@ -63,6 +63,7 @@ import { withTimeout, streamChatMessage, streamChatV2SubscribeLoop } from "../li
 import { subscribeAppForeground, getForegroundEpoch } from "../lib/appForeground.js";
 import { createAssistantChatStreamSession } from "../lib/createAssistantChatStreamSession.js";
 import { globalVoiceAudio } from "../utils/globalVoiceAudio.js";
+import { ConversationAudioProvider } from "../utils/conversationAudio.js";
 import { markRegenerateConfirm, markChatSend, reportEotUiReady, markEotStage, markEotGetConv, markStopClick, markStopStage, reportStopReady } from "../lib/regenerateTimer.js";
 import CowriterDocPane from "./CowriterDocPane.jsx";
 import CoplannerPane from "./CoplannerPane.jsx";
@@ -8479,6 +8480,7 @@ function ChatConversationPanel({
   }
 
   return (
+    <ConversationAudioProvider conversationId={panelId} active={isActive}>
     <FlowDocItemMetaProvider conversationId={panelId} fetchItemName={fetchFlowDocItemName}>
     {/* 提到最外层：composer（.chat-composer-wrap，在 .chat-area 之外）里的 ref pill 也要能跳 Cocoder */}
     <ConversationReferencesProvider key={panelId} api={conversationRefsApi}>
@@ -9363,6 +9365,7 @@ function ChatConversationPanel({
     </CocoderRefContext.Provider>
     </ConversationReferencesProvider>
     </FlowDocItemMetaProvider>
+    </ConversationAudioProvider>
   );
 }
 
