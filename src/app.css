@@ -2628,52 +2628,34 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   width: 12px;
   flex-basis: 12px;
 }
-.conversation-tab:is(.is-streaming, .is-tasks-running, .is-unread) .conversation-tab-audio {
-  margin-right: 9px;
-}
 /* 统一状态槽：转圈 / 时钟 / 对勾 共用固定宽度容器，无论显示哪个状态都占同样宽度，
-   消除三者在流式↔任务↔未读切换时的布局抖动（旧版 spinner 绝对定位=0 宽、点/时钟各不同宽）。 */
+   放在标题左侧，与右侧的音频状态分开；这里表示对话状态，不是网页加载状态。 */
 .conversation-tab-status {
-  /* 状态图标与 hover 关闭 × 对齐：复用 .conversation-tab-close-hit 的定位盒
-     （absolute / right:0 / width:18px / padding-right:8px / flex-end），
-     使图标右缘与 × 同落在距 tab 右缘 8px 处。hover 时 × 替换图标刚好无缝、不跳。
-     绝对定位后不再占流内宽度，长标题的省略号空位改由 label 的 padding-right 预留。 */
-  position: absolute;
-  right: 0;
-  top: 0;
-  bottom: 0;
-  width: 18px;
-  padding-right: 8px;
+  order: -1;
+  flex: 0 0 13px;
+  width: 13px;
+  margin-right: 4px;
   box-sizing: border-box;
   display: inline-flex;
   align-items: center;
-  justify-content: flex-end;
-  flex-shrink: 0;
+  justify-content: center;
 }
-/* 关键：status 内容盒仅 18-8=10px 宽，flex 默认 flex-shrink:1 会把大于 10px 的图标压缩回 ~10px
-   （SVG 保持比例，height 一并缩小）——这就是 width/height 从 11→30 都无变化、且没裁切的真因。
-   给图标 flex-shrink:0，其 width/height 才真正生效；justify-end 下超出部分向左溢出、右缘仍与 × 对齐。 */
+/* 保留各图标的固有尺寸，切换状态时槽位宽度不变。 */
 .conversation-tab-status > svg,
 .conversation-tab-status > .conversation-tab-stream-spinner {
   flex-shrink: 0;
-}
-/* status 出流后由 label 预留右侧空位，避免长标题省略号文字滑到图标下方 */
-.conversation-tab.is-streaming .conversation-tab-label,
-.conversation-tab.is-tasks-running .conversation-tab-label,
-.conversation-tab.is-unread .conversation-tab-label {
-  padding-right: 9px;
 }
 @keyframes conversation-tab-spin {
   to {
     transform: rotate(360deg);
   }
 }
-/* 流式进行中：右侧小转圈 */
+/* 流式进行中：标题左侧的小转圈，细描边降低动态视觉重量。 */
 .conversation-tab-stream-spinner {
   width: 11px;
   height: 11px;
   box-sizing: border-box;
-  border: 2px solid rgba(82, 82, 82, 0.35);
+  border: 1.5px solid rgba(82, 82, 82, 0.35);
   border-top-color: rgba(82, 82, 82, 0.95);
   border-radius: 50%;
   animation: conversation-tab-spin 0.7s linear infinite;
