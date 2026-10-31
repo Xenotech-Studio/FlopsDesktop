@@ -30,6 +30,10 @@ jobs:
         if: runner.os == 'Linux'
       - run: node scripts/test-workspace-badges-electron.cjs
         if: runner.os == 'Windows'
+      - run: xvfb-run -a node scripts/test-cocoder-tab-identities.cjs
+        if: runner.os == 'Linux'
+      - run: node scripts/test-cocoder-tab-identities.cjs
+        if: runner.os == 'Windows'
       - run: xvfb-run -a node scripts/test-shortcuts-electron.cjs
         if: runner.os == 'Linux'
       - run: node scripts/test-shortcuts-electron.cjs --native-input
@@ -41,3 +45,4 @@ jobs:
           path: |
             artifacts/shortcuts/*
             artifacts/workspace-badges/*
+            artifacts/git-tabs/*

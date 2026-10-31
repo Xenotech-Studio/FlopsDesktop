@@ -33,6 +33,10 @@ function fullState(overrides = {}) {
   };
 }
 
+// Exercise the persisted Cocoder key codecs rather than invented file IDs.
+import { gitTabKeyFor, parseGitTabKey } from '../../cocoder-ui-core/lib/cocoderGitTab.js';
+import { lensTabKeyFor, lensPendingTabKeyFor, parseLensTabKey } from '../../cocoder-ui-core/lib/cocoderLensTab.js';
+
 const keys = (state) => workspaceFlatTabs(state).map((t) => t.key);
 
 // ── 顺序 ─────────────────────────────────────────────────────────────────────
@@ -256,4 +260,56 @@ test("⌘⌃+N 超出 1..9 或列表空 → 不归我们管", () => {
   assert.deepEqual(planFlatTabJump(fullState(), 0), { handled: false, tab: null });
   assert.deepEqual(planFlatTabJump(fullState(), 10), { handled: false, tab: null });
   assert.deepEqual(planFlatTabJump({ activeModes: [], mode: "default" }, 1), { handled: false, tab: null });
+});
+
+test('同类多实例：不同仓库、同名仓库、跨设备及同路径的不同 tab 类型不丢格', () => {
+  const ids = [
+    'device-a:/work/repo/README.md',
+    gitTabKeyFor('device-a', '/work/repo'),
+    gitTabKeyFor('device-a', '/other/repo'),
+    gitTabKeyFor('device-b', '/work/repo'),
+    lensTabKeyFor('device-a', '/work/repo'),
+    lensPendingTabKeyFor('device-a', '/other/repo'),
+  ];
+  const state = {
+    activeModes: WORKSPACE_FLAT_MODES,
+    mode: 'default',
+    coplanner: { ids: ['project'], activeId: 'project' },
+    cowriter: { ids: ['doc'], activeId: 'doc' },
+    cocoder: { ids, activeId: ids[0] },
+    cobrowser: { ids: ['device-a:window-1'], activeId: 'device-a:window-1' },
+  };
+  const tabs = workspaceFlatTabs(state);
+  assert.equal(tabs.length, 9);
+  assert.equal(new Set(tabs.map(t => t.key)).size, 9);
+  ids.forEach((id, index) => {
+    const badge = flatTabBadgeNumber(flatTabBaseIndex(state, 'cocoder'), index);
+    assert.equal(badge, index + 3);
+    assert.equal(planFlatTabJump(state, badge).tab.id, id);
+    const selected = { ...state, mode: 'cocoder', cocoder: { ids, activeId: id } };
+    assert.equal(activeFlatTabKey(selected), flatTabKey('cocoder', id));
+    assert.equal(planFlatTabStep(selected, 1).tab.key, tabs[index + 3].key);
+  });
+  assert.equal(planFlatTabJump(state, 9).tab.key, 'cobrowser:device-a:window-1');
+  // Persistence round-trip must keep identities/order; no position-derived IDs.
+  assert.deepEqual(workspaceFlatTabs(JSON.parse(JSON.stringify(state))), tabs);
+  for (const id of ids.filter(id => id.startsWith('git:'))) {
+    const parsed = parseGitTabKey(id);
+    assert.equal(gitTabKeyFor(parsed.deviceId, parsed.path), id);
+  }
+  for (const id of ids.filter(id => id.startsWith('lens'))) {
+    const parsed = parseLensTabKey(id);
+    assert.equal((parsed.pending ? lensPendingTabKeyFor : lensTabKeyFor)(parsed.deviceId, parsed.path), id);
+  }
+});
+
+test('单 Git 不跳号；重复回填同仓库仍复用一格，后续模式紧接编号', () => {
+  const id = gitTabKeyFor('device-a', '/work/repo');
+  const s = { activeModes: ['cocoder', 'cobrowser'], mode: 'cocoder',
+    cocoder: { ids: [id, id], activeId: id },
+    cobrowser: { ids: ['window-a', 'window-b'], activeId: 'window-a' } };
+  assert.deepEqual(workspaceFlatTabs(s).map(t => t.id), [id, 'window-a', 'window-b']);
+  assert.equal(flatTabBadgeNumber(flatTabBaseIndex(s, 'cocoder'), 0), 1);
+  assert.equal(flatTabBaseIndex(s, 'cobrowser'), 1);
+  assert.equal(planFlatTabJump(s, 2).tab.id, 'window-a');
 });
