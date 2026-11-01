@@ -2808,13 +2808,13 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
 }
 .workspace-tab-cmd-arrow { display: flex; align-items: center; }
 .workspace-tab-cmd-badge > span + .workspace-tab-cmd-arrow { position: relative; }
-/* Draw inside the existing 2px gap without changing badge geometry. */
+/* A subtle slash between alternative shortcuts; keep badge geometry unchanged. */
 .workspace-tab-cmd-badge > span + .workspace-tab-cmd-arrow::before {
   content: "";
   position: absolute;
   left: -1.5px;
   top: 50%;
-  transform: translateY(-50%);
+  transform: translateY(-50%) rotate(18deg);
   width: 1px;
   height: 7px;
   background: var(--color-border);
