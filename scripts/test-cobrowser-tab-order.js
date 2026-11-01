@@ -268,4 +268,52 @@ async function handoffChecks() {
   assert.equal(events.at(-1), 'retire:home2', 'closing a pending target releases its retained cover');
   console.log('PASS: cover precedes selection; bootstrap/redirect/detachment cannot release it; painted attached target retires it');
 }
-commandChecks().then(rendererChecks).then(handoffChecks).catch(error => { console.error(error); process.exitCode = 1; });
+async function firstPaintChecks() {
+  const { EventEmitter } = require('node:events');
+  const { createFirstPaintGate } = require('../main/cobrowserFirstPaint');
+  for (const kind of ['newtab', 'bookmark']) {
+    const wc = new EventEmitter();
+    const win = { _navSeq: 0, view: { webContents: wc, getVisible: () => true } };
+    const cover = { setVisible(v) { this.visible = v; }, setBackgroundColor(c) { this.color = c; }, setBounds() {} };
+    let bootstrapped = false, resolveFrame, requests = 0, removed = 0;
+    const gate = createFirstPaintGate({
+      createCover: () => cover, mountCover: () => true,
+      removeCover: () => { removed++; cover.setVisible(false); }, attached: () => true,
+      eligible: () => bootstrapped,
+      frame: () => { requests++; return new Promise(resolve => { resolveFrame = resolve; }); },
+      layout() {}, color: () => '#191919',
+    });
+    gate.track(win);
+    const prepare = () => gate.prepare(win, { x: 0, y: 0, width: 800, height: 600 }, true);
+    prepare(); gate.afterLayout();
+    assert(cover.visible, `${kind}: native pixels cover bootstrap before showing the page`);
+    assert.equal(cover.color, '#191919');
+    assert.equal(requests, 0, 'bootstrap about:blank is ineligible');
+    bootstrapped = true; win._navSeq++;
+    wc.emit('dom-ready'); prepare(); gate.afterLayout();
+    await Promise.resolve();
+    resolveFrame(false); // DOM ready / a nonempty blank capture is not first paint.
+    await new Promise(setImmediate);
+    assert(!gate.ready(win)); assert(cover.visible);
+    prepare(); gate.afterLayout(); await Promise.resolve();
+    win._navSeq++; // Navigation while the readback is in flight.
+    resolveFrame(true); await new Promise(setImmediate);
+    assert(!gate.ready(win)); assert(cover.visible);
+    prepare(); gate.afterLayout(); await Promise.resolve();
+    resolveFrame(true); await new Promise(setImmediate);
+    assert(cover.visible, 'paint result cannot remove cover before the layout commit');
+    prepare(); gate.afterLayout();
+    assert(gate.ready(win)); assert(!cover.visible); assert.equal(removed, 1);
+    assert.equal(wc.listenerCount('dom-ready'), 0);
+  }
+  const creation = functionSource('createWindow');
+  assert(creation.indexOf('pageFirstPaint.track(win)') < creation.indexOf('mountPage(win, mainWin'),
+    'all page creation paths register the gate before mounting');
+  const layout = functionSource('applyBounds');
+  assert(layout.indexOf('pageFirstPaint.prepare(') < layout.indexOf('win.view.setVisible(true)'),
+    'opaque cover precedes even the throttle visibility refresh');
+  assert(layout.indexOf('win.view.setVisible(onscreen)') < layout.indexOf('pageFirstPaint.afterLayout()'),
+    'remove covers only after applying native page visibility');
+  console.log('PASS: both newtab and bookmark stay covered through bootstrap, unpainted DOM, stale readback and layout commit');
+}
+commandChecks().then(rendererChecks).then(handoffChecks).then(firstPaintChecks).catch(error => { console.error(error); process.exitCode = 1; });

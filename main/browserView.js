@@ -28,6 +28,7 @@ const {
   app,
   BrowserWindow,
   WebContentsView,
+  View,
   webContents: electronWebContents,
   protocol,
   session,
@@ -40,6 +41,45 @@ const settings = require("./settings");
 const conversationAudioRegistry = require("./conversationAudioRegistry");
 const { insertRelative, alignLocalOrder } = require('./cobrowserTabOrder');
 let tabInsertionSequence = 0;
+const pageFirstPaint = require('./cobrowserFirstPaint').createFirstPaintGate({
+  createCover: () => new View(),
+  color: () => nativeTheme.shouldUseDarkColors ? '#191919' : '#fafafa', // cobrowser-home.html
+  mountCover: (cover, win) => {
+    const host = getMainWindow();
+    if (!host || host.isDestroyed()) return false;
+    const children = host.contentView.children;
+    if (!children.includes(cover) || children.indexOf(cover) < children.indexOf(win.view)) {
+      // Bookmark replacement already has real newtab pixels on top. Insert the
+      // solid fallback beneath those pixels, never flash it over the old page.
+      const previous = newtabHandoff.previousFor(win);
+      const previousIndex = children.indexOf(previous?.view);
+      host.contentView.addChildView(cover, previousIndex >= 0 ? previousIndex : undefined);
+      markPageOrderDirty();
+    }
+    return true;
+  },
+  removeCover: cover => {
+    cover.setVisible(false);
+    for (const host of BrowserWindow.getAllWindows()) {
+      if (host.contentView.children.includes(cover)) host.contentView.removeChildView(cover);
+    }
+  },
+  attached: win => viewAttached(getMainWindow(), win.view),
+  eligible: win => win._bootstrapDone && !!win.view.webContents.getURL() &&
+    (win.view.webContents.getURL() !== 'about:blank' || win.requestedUrl === 'about:blank'),
+  frame: async win => {
+    const wc = win.view.webContents;
+    // Readback requests composition even if the native page is occluded by our
+    // cover. Nonempty alone is insufficient: bootstrap/blank buffers count too.
+    await wc.capturePage();
+    const painted = await wc.executeJavaScriptInIsolatedWorld(COBROWSER_ISOLATED_WORLD, [{
+      code: `document.readyState !== 'loading' && (performance.getEntriesByType('paint').some(e => e.name === 'first-paint') || ${win.requestedUrl === 'about:blank'} && location.href === 'about:blank')`,
+    }]);
+    if (!painted) return false;
+    return !(await wc.capturePage()).isEmpty();
+  },
+  layout: () => applyBounds(),
+});
 const newtabHandoff = require('./cobrowserNewtabHandoff').createNewtabHandoff({
   presentation: win => presentingConvForWindow(win.id),
   attached: win => viewAttached(getMainWindow(), win.view),
@@ -59,14 +99,7 @@ const newtabHandoff = require('./cobrowserNewtabHandoff').createNewtabHandoff({
     }
   },
   frame: async win => {
-    const wc = win.view.webContents;
-    // Wait across a paint, then fence against Chromium's compositor. The image is
-    // discarded, never stored/sent; it confirms pixels exist beneath the cover.
-    await wc.executeJavaScriptInIsolatedWorld(COBROWSER_ISOLATED_WORLD, [{
-      code: 'new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))',
-    }]);
-    const image = await wc.capturePage();
-    if (image.isEmpty()) throw new Error('replacement frame unavailable');
+    if (!pageFirstPaint.ready(win)) throw new Error('replacement first paint pending');
   },
   retire: win => setImmediate(() => destroyWindow(win.id, { forget: false })),
   layout: () => applyBounds(),
@@ -3364,6 +3397,14 @@ function applyBounds() {
   let deviceShellWin = null;
   /** 屏幕圆角/灵动岛那几块贴片。 */
   let overlayPlan = null;
+  // Install opaque native pixels before the old selection is hidden and before
+  // any new WebContentsView is made visible (including bootstrap about:blank).
+  for (const [wid, win] of windows) {
+    const conv = presentingConvForWindow(wid);
+    const onscreen = !!conv && hasArea(conv.bounds);
+    const page = onscreen ? devtoolsLayout(roundRect(conv.bounds), win).page : null;
+    pageFirstPaint.prepare(win, onscreen ? roundRect(deviceFrameRect(page, win)) : hiddenBoundsFor(win), onscreen);
+  }
   for (const [wid, win] of windows) {
     if (htmlFullscreen.present(win)) { applyDevToolsBounds(win, null); continue; }
     const conv = presentingConvForWindow(wid) || newtabHandoff.coverFor(win);
@@ -3432,6 +3473,9 @@ function applyBounds() {
       seamFull = anchor; // 拖拽期间铺满这块，见 applySplitterBounds
     }
     try {
+      // Returning from the cast host/recovering a lost attachment can put the
+      // page above the prepass cover. Restore cover order before showing it.
+      pageFirstPaint.prepare(win, real, onscreen);
       pageBounds(win, real, "layout");
       // 模拟中的视口尺寸必须与这块 view 一模一样，否则页面按更大的版面排、view 只露出左上角。
       if (onscreen && win._deviceEmulation) syncDeviceMetrics(win);
@@ -3470,6 +3514,7 @@ function applyBounds() {
       if (onscreen) chromeRect = anchor;
     } catch (error) { logView("layout-failed", { wid, error: String(error?.message || error) }); }
   }
+  pageFirstPaint.afterLayout();
   newtabHandoff.afterLayout();
   // 遮罩重排（重复 addChildView 提顶）会压住 chrome view 与中缝 —— 记下来，好让它们在其后再提一次。
   const masksWereDirty = cornerMasks.orderDirty;
@@ -3998,6 +4043,10 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     ...(guest ? { webContents: guest } : {}),
     webPreferences: { ...popupOptions?.webPreferences, ...browserPagePreferences() },
   });
+  // Native newtab uses the cover's theme color; ordinary transparent documents
+  // keep the browser's white default rather than getting black text on dark gray.
+  view.setBackgroundColor(normalizeUrl(url) === homePageUrl()
+    ? (nativeTheme.shouldUseDarkColors ? '#191919' : '#fafafa') : '#ffffff');
 
   passwords.bind(view.webContents);
   const id = presetId || newWindowObjectId();
@@ -4073,6 +4122,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     _devtoolsDetached: false,
   };
   windows.set(id, win);
+  pageFirstPaint.track(win);
   htmlFullscreen.track(win);
   proxyRefresh.track(win, { url: String(url || ''), post: !!navigationOptions?.postData });
 

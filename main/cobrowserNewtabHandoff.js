@@ -69,7 +69,7 @@ function createNewtabHandoff({ presentation, attached, raise, frame, retire, lay
       });
     }
   }
-  return { begin, coverFor, afterLayout };
+  return { begin, coverFor, afterLayout, previousFor: child => records.get(child)?.old };
 }
 
 module.exports = { createNewtabHandoff };
