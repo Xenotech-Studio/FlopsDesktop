@@ -1,6 +1,7 @@
 import ExternalReferenceCard from "./ExternalReferenceCard";
 import CobrowserTabIcon from "./CobrowserTabIcon";
 import { projectInsertions } from "../../main/cobrowserTabOrder.js";
+import { selectionRestoreTarget } from "../../main/cobrowserSelectionRestore.js";
 import { webApiGranted, webApiGrantSelection } from "../../main/cobrowserWebApiGrants.js";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -1374,7 +1375,6 @@ export default function CobrowserPane({
     if (tab) onTabClick(tab);
   }, [remoteDefaultPage, legacyDefaultPage, localCanHostBrowser, pendingFocus, allTabs, activeId, onTabClick]);
 
-  const defaultRestoreRef = useRef(false);
   // A metadata poll may finish after an empty replica was materialized. Reuse
   // the activation command; the executor owns idempotence and navigation intent.
   useEffect(() => {
@@ -1384,17 +1384,6 @@ export default function CobrowserPane({
       void sendCmd('tab.activate', { id: live.id, url: meta.url, title: meta.title, ownerConversationId: meta.owner_conversation_id });
     }
   }, [tabs, serverWindows, activeId, sendCmd]);
-  useEffect(() => {
-    if (!paneActive || !serverFetchedAt || stateReadyFor !== `${conversationId}:${targetDeviceId}` ||
-        activeId || pendingFocus || defaultRestoreRef.current ||
-        !localCanHostBrowser || targetDeviceId !== localDeviceId) return;
-    const tab = allTabs.find((t) => t.special === "newtab" && !justClosed.has(t.globalId));
-    if (!tab) return;
-    defaultRestoreRef.current = true;
-    void onGhostClick({ id: tab.globalId, url: HOME_URL, ownerConversationId: tab.ownerConversationId })
-      .finally(() => { defaultRestoreRef.current = false; });
-  }, [paneActive, serverFetchedAt, stateReadyFor, conversationId, activeId, pendingFocus, localCanHostBrowser, targetDeviceId,
-      localDeviceId, allTabs, justClosed, onGhostClick]);
 
   /** 按 globalId 选中某个标签（宿主的 ⌘⌃←→ 走到 cobrowser 的某一格时下发）。
    *  刻意复用 onTabClick 而不是直接发 tab.activate：本机 / 远端 / 影子三种标签的落点逻辑
@@ -1437,35 +1426,39 @@ export default function CobrowserPane({
   // 只记**本机**的标签：记住远端那一格的话，一开对话就会自动把查看目标切到别的设备去，太意外。
   const activeTabKey = myGroupKey ? `${LS_KEYS.cobrowserActiveTabPrefix}${myGroupKey}` : "";
   useEffect(() => {
-    if (!activeTabKey || isCross) return;
-    const cur = allTabs.find((t) => t.isCurrentDevice && t.localId === activeId);
+    if (!activeTabKey || isCross || stateReadyFor !== `${conversationId}:${targetDeviceId}`) return;
+    const cur = allTabs.find((t) => t.isCurrentDevice && t.live && t.localId === activeId);
     if (cur) lsSet(activeTabKey, cur.globalId);
-  }, [activeTabKey, isCross, allTabs, activeId]);
+  }, [activeTabKey, isCross, allTabs, activeId, stateReadyFor, conversationId, targetDeviceId]);
 
-  /** 复原只在"确实没有任何选中"时做一次，之后一律听主进程的（跟随 agent、回落左邻都在那边）。 */
-  const restoredRef = useRef("");
+  // One local recovery path for ordinary pages AND newtabs. Wait for actual
+  // readiness, not a cancellable 400ms timer; a failed bridge call is retryable.
+  const selectionRestoreRef = useRef(null);
   useEffect(() => {
-    if (!activeTabKey || isCross || !canHostBrowser()) return undefined;
-    if (restoredRef.current === activeTabKey) return undefined;
-    if (activeId) {
-      restoredRef.current = activeTabKey; // 主进程已有选中态，不必也不该插手
-      return undefined;
+    if (!activeTabKey || !paneActive || isCross || !localCanHostBrowser || !localNewtabsReady ||
+        targetDeviceId !== localDeviceId || pendingFocus || !serverFetchedAt ||
+        selectionRestoreRef.current === activeTabKey) return;
+    if (stateReadyFor !== `${conversationId}:${targetDeviceId}`) {
+      // The first read may precede core's bridge rebind. Retry as metadata or
+      // capability becomes ready instead of permanently waiting on that read.
+      void refreshStateRef.current?.();
+      return;
     }
-    const mine = allTabs.filter((t) => t.isCurrentDevice);
-    if (!mine.length || !serverFetchedAt) return undefined; // 等服务端那份 meta 到齐再说
-    // 慢一拍再落子：刚挂载时 get_state 与 meta 拉取谁先到不一定，抢在前面选会选到半截的列表上。
-    const timer = setTimeout(() => {
-      if (restoredRef.current === activeTabKey) return;
-      const list = (allTabsRef.current || []).filter((t) => t.isCurrentDevice);
-      if (!list.length) return;
-      const remembered = String(lsGet(activeTabKey, "") || "");
-      // 记过就回到那一格；没记过（或那一格已经关了）就选本机第一格，与模式导航的回落规则一致。
-      const target = (remembered && list.find((t) => t.globalId === remembered)) || list[0];
-      restoredRef.current = activeTabKey;
-      if (target) onTabClick(target); // 没有实体也没关系：这条路会按原 windowId 把它恢复出来
-    }, 400);
-    return () => clearTimeout(timer);
-  }, [activeTabKey, isCross, canHostBrowser, activeId, allTabs, serverFetchedAt, onTabClick]);
+    const target = selectionRestoreTarget(allTabs, activeId, String(lsGet(activeTabKey, "") || ""), justClosed);
+    if (!target) return;
+    selectionRestoreRef.current = activeTabKey;
+    void sendCmd(target.live ? 'tab.activate' : 'tab.new', {
+      id: target.localId, windowId: target.globalId, url: target.url,
+      title: target.title, ownerConversationId: target.ownerConversationId,
+    }).then(raw => {
+      if (cmdPayload(raw)?.ok) void refreshStateRef.current?.();
+    }).catch(() => {}).finally(() => {
+      if (selectionRestoreRef.current === activeTabKey) selectionRestoreRef.current = null;
+      // A successful native broadcast confirms selection. Failure does not mark
+      // restoration complete: the next metadata/readiness update retries it.
+    });
+  }, [activeTabKey, paneActive, isCross, localCanHostBrowser, localNewtabsReady, targetDeviceId,
+      localDeviceId, pendingFocus, serverFetchedAt, stateReadyFor, conversationId, allTabs, activeId, justClosed, sendCmd]);
 
   /** 标签条统一「叉」入口：**meta 先行**——先让服务端删记录，再给执行端补一条实体回收。
    *
@@ -1929,7 +1922,7 @@ export default function CobrowserPane({
     const epoch = nativeStateEpochRef.current;
     try {
       const r = cmdPayload(await sendCmd("get_state"));
-      if (r && epoch === nativeStateEpochRef.current) {
+      if (r && r.ok !== false && epoch === nativeStateEpochRef.current) {
         setStateReadyFor(`${conversationId}:${targetDeviceId}`);
         setTabs(r.tabs || []);
         setActiveId(r.activeId || null);
@@ -1993,7 +1986,9 @@ export default function CobrowserPane({
     // 用户切过去只能看到一句空态文案，还得自己去点虚线标签 —— 而 agent 那条路早就自动恢复了。
     let cancelled = false;
     (async () => {
-      await sendCmd("conversation.activate", { includeDefaultPages: targetDeviceId === localDeviceId });
+      // Local recovery waits for metadata and the remembered selection above.
+      // Selecting recs[0] here would overwrite that preference before it is read.
+      if (isCross) await sendCmd("conversation.activate", { includeDefaultPages: false });
       if (!cancelled) refreshState();
     })();
     return () => {

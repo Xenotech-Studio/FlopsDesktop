@@ -186,6 +186,51 @@ async function rendererChecks() {
   resolveRead({ tabs: [{ id: 'replacement' }], activeId: 'replacement' });
   await currentRead;
   assert.equal(updates[1], 'replacement');
+  const { selectionRestoreTarget } = require('../main/cobrowserSelectionRestore');
+  const home = { globalId: 'home', localId: 'home', special: 'newtab', isCurrentDevice: true, live: false };
+  const page = { globalId: 'mac:page', localId: 'page', isCurrentDevice: true, live: false };
+  const remote = { globalId: 'pc:page', localId: 'page', isCurrentDevice: false, live: false };
+  assert.equal(selectionRestoreTarget([home, page, remote], null, page.globalId), page);
+  assert.equal(selectionRestoreTarget([page, home], null, home.globalId), home, 'remembered newtab is also restored in place');
+  assert.equal(selectionRestoreTarget([home, page, remote], 'stale', remote.globalId), home);
+  assert.equal(selectionRestoreTarget([home, page], null, home.globalId, new Set(['home'])), page);
+  assert.equal(selectionRestoreTarget([remote], null, remote.globalId), null);
+  assert.equal(selectionRestoreTarget([{ ...page, live: true }], 'page', home.globalId), null);
+  const recovery = nodes.find(n => n.type === 'CallExpression' && n.callee.name === 'useEffect' &&
+    code(n.arguments[0]).includes('const target = selectionRestoreTarget'));
+  const restoreCalls = [];
+  let finishRestore;
+  Object.assign(state, {
+    selectionRestoreTarget, activeTabKey: 'saved', localCanHostBrowser: true,
+    localNewtabsReady: true, localDeviceId: 'device', pendingFocus: null,
+    serverFetchedAt: 0, stateReadyFor: 'probe:device', selectionRestoreRef: { current: null },
+    allTabs: [home, page, remote], activeId: null, justClosed: new Set(),
+    lsGet: () => page.globalId, refreshStateRef: { current() {} },
+    sendCmd: (command, args) => { restoreCalls.push([command, args]); return new Promise(resolve => { finishRestore = resolve; }); },
+  });
+  const recover = () => vm.runInContext(`(${code(recovery.arguments[0])})()`, state);
+  recover(); assert.equal(restoreCalls.length, 0, 'wait for metadata');
+  state.serverFetchedAt = 1; state.stateReadyFor = '';
+  let rereads = 0;
+  state.refreshStateRef.current = () => { rereads++; };
+  recover(); assert.equal(rereads, 1, 'retry initial read after bridge readiness changes');
+  assert.equal(restoreCalls.length, 0, 'do not select before native state is known');
+  state.stateReadyFor = 'probe:device';
+  state.serverFetchedAt = 1; state.localCanHostBrowser = false;
+  recover(); assert.equal(restoreCalls.length, 0, 'wait for local capability');
+  state.localCanHostBrowser = true; recover(); recover();
+  assert.equal(restoreCalls.length, 1, 'only one request while bridge is in flight');
+  assert.equal(restoreCalls[0][0], 'tab.new');
+  assert.equal(restoreCalls[0][1].windowId, page.globalId, 'restore remembered object, not first newtab');
+  finishRestore({ ok: false }); await new Promise(setImmediate);
+  recover(); assert.equal(restoreCalls.length, 2, 'failed bridge is retryable on next update');
+  state.allTabs = [home, { ...page, live: true }]; state.activeId = 'page';
+  finishRestore({ ok: true }); await new Promise(setImmediate);
+  recover(); assert.equal(restoreCalls.length, 2, 'confirmed native selection ends recovery');
+  assert(!pane.includes('!canHostBrowser()'), 'capability checks must identify a device');
+  assert.match(pane, /if \(isCross\) await sendCmd\("conversation.activate"/,
+    'local startup must not race remembered selection with newest-record activation');
+  console.log('PASS: restart selection waits for readiness, restores remembered object, retries failure and falls back locally');
   console.log('PASS: replacement commit keeps native visibility; delayed old read cannot rewind selection');
 }
 async function handoffChecks() {
