@@ -468,6 +468,8 @@ export default function CobrowserPane({
 
   const [tabs, setTabs] = useState([]);
   const [activeId, setActiveId] = useState(null);
+  // Native broadcasts supersede reads/creation replies already in flight.
+  const nativeStateEpochRef = useRef(0);
   /** agent 的工作标签（主进程 conv.agentWindowId）。跟随关掉时它可以不是 activeId ——
    *  标签条据此点一颗小点，否则「agent 在后台标签里干活」对用户就是全然不可见的。 */
   const [agentActiveId, setAgentActiveId] = useState(null);
@@ -1702,6 +1704,7 @@ export default function CobrowserPane({
       initialPageHandledRef.current = true;
       setViewTargetOverride(localDeviceId);
       void restorePresentationRef.current?.('newtab-local');
+      const epoch = nativeStateEpochRef.current;
       try {
         const raw = await browser.command('tab.new', { url: HOME_URL, localFirst: true,
           // On the local executor use its current pointer (also correct for rapid
@@ -1711,7 +1714,7 @@ export default function CobrowserPane({
         }, conversationId);
         const result = cmdPayload(raw);
         if (!result || result.ok === false) setCmdError('新建标签页失败。');
-        else {
+        else if (epoch === nativeStateEpochRef.current) {
           setTabs(result.tabs || []);
           setActiveId(result.activeId || null);
         }
@@ -1923,9 +1926,10 @@ export default function CobrowserPane({
 
   const refreshState = useCallback(async () => {
     // 与所有命令一样走统一通路：读的永远是「当前查看的那台设备」的状态，本机远端同一套代码。
+    const epoch = nativeStateEpochRef.current;
     try {
       const r = cmdPayload(await sendCmd("get_state"));
-      if (r) {
+      if (r && epoch === nativeStateEpochRef.current) {
         setStateReadyFor(`${conversationId}:${targetDeviceId}`);
         setTabs(r.tabs || []);
         setActiveId(r.activeId || null);
@@ -1951,6 +1955,8 @@ export default function CobrowserPane({
     if (!browser || isCross) return undefined;
     const off = browser.onState((data) => {
       if (!data || data.groupKey !== myGroupKey) return;
+      nativeStateEpochRef.current += 1;
+      setStateReadyFor(`${conversationId}:${targetDeviceId}`);
       setTabs(data.tabs || []);
       setActiveId(data.activeId || null);
       const syncError = data.tabs?.find(t => t.metaSyncError)?.metaSyncError;
@@ -1960,7 +1966,7 @@ export default function CobrowserPane({
       if (typeof data.followAgent === "boolean") setFollowAgentState(data.followAgent);
     });
     return off;
-  }, [browser, myGroupKey, isCross]);
+  }, [browser, myGroupKey, isCross, conversationId, targetDeviceId]);
 
   // 查看目标（哪台执行端）变化时：先丢弃上一台的标签，**紧接着按新目标重新读一次**。
   //
@@ -1973,6 +1979,7 @@ export default function CobrowserPane({
   // 清空本身是必要的：标签属于某台执行端上的 tab-object，留着上一台的列表会让 liveGlobalIds
   // 用新设备前缀去套旧 id，把两台机器的 object 张冠李戴。
   useEffect(() => {
+    nativeStateEpochRef.current += 1;
     setTabs([]);
     setActiveId(null);
     setAgentActiveId(null);
@@ -2076,18 +2083,22 @@ export default function CobrowserPane({
     // 面板收起 全部一次覆盖，将来新增的顶层界面也不用回来补判断。
     const wantVisible = !!paneActive && !isCross && presence.onScreen && !yieldViewport;
     browser.setVisible(wantVisible, conversationId, "pane", yieldViewport ? `yield:${stillReason}` : "presence");
+    let frame = 0;
     if (wantVisible) {
-      requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
         sendBounds();
         refreshState();
       });
     }
     return () => {
+      cancelAnimationFrame(frame);
       try {
         browser.setVisible(false, conversationId, "pane", "effect-cleanup");
       } catch (_e) {}
     };
-  }, [browser, conversationId, paneActive, isCross, presence.onScreen, stillReason, viewportStill, sendBounds, refreshState, activeId]);
+    // Selection is applied by the main process before its broadcast. Renewing
+    // this lease on activeId would hide that freshly selected page for a frame.
+  }, [browser, conversationId, paneActive, isCross, presence.onScreen, stillReason, viewportStill, sendBounds, refreshState]);
 
   // 锚点尺寸/位置变化（含分隔条拖拽引起的 shell 宽度变化）→ 重新 setBounds。
   useEffect(() => {

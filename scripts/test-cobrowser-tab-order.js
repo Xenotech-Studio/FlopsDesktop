@@ -125,4 +125,67 @@ async function commandChecks() {
     'newtab waits for unpublished ordinary anchor ACK'],
   scope: 'Node isolated registry; no Electron instance or real rendering started' }, null, 2));
 }
-commandChecks().catch(error => { console.error(error); process.exitCode = 1; });
+async function rendererChecks() {
+  const pane = fs.readFileSync(require.resolve('../src/components/CobrowserPane.jsx'), 'utf8');
+  const tree = parse(pane, { sourceType: 'module', plugins: ['jsx'] });
+  const nodes = [];
+  function walk(node) {
+    if (!node || typeof node !== 'object') return;
+    if (node.type) nodes.push(node);
+    for (const [key, value] of Object.entries(node)) {
+      if (key === 'loc') continue;
+      if (Array.isArray(value)) value.forEach(walk);
+      else if (value && typeof value === 'object') walk(value);
+    }
+  }
+  walk(tree.program);
+  const code = node => pane.slice(node.start, node.end);
+  const visibility = nodes.find(n => n.type === 'CallExpression' && n.callee.name === 'useEffect' &&
+    code(n.arguments[0]).includes('const wantVisible ='));
+  const calls = [], frames = new Map();
+  const state = {
+    browser: { setVisible: visible => calls.push(visible) }, conversationId: 'probe',
+    paneActive: true, isCross: false, presence: { onScreen: true }, stillReason: '', viewportStill: undefined,
+    sendBounds() {}, refreshState() {}, activeId: 'home',
+    requestAnimationFrame: cb => { frames.set(1, cb); return 1; },
+    cancelAnimationFrame: id => frames.delete(id),
+  };
+  vm.createContext(state);
+  const dependencies = () => vm.runInContext(code(visibility.arguments[1]), state);
+  let deps = dependencies();
+  let cleanup = vm.runInContext(`(${code(visibility.arguments[0])})()`, state);
+  // Model React's effect lifecycle for the replacement broadcast commit.
+  state.activeId = 'replacement';
+  const next = dependencies();
+  if (next.some((x, i) => !Object.is(x, deps[i]))) {
+    cleanup();
+    cleanup = vm.runInContext(`(${code(visibility.arguments[0])})()`, state);
+  }
+  assert.deepEqual(calls, [true], 'replacement selection must not release/reacquire the native view');
+  cleanup();
+  assert.deepEqual(calls, [true, false], 'unmount still releases the native view');
+  assert.equal(frames.size, 0, 'unmount cancels queued reads/bounds');
+
+  const refresh = nodes.find(n => n.type === 'VariableDeclarator' && n.id.name === 'refreshState');
+  let resolveRead;
+  const updates = [];
+  Object.assign(state, {
+    nativeStateEpochRef: { current: 0 }, targetDeviceId: 'device', cmdPayload: x => x,
+    sendCmd: () => new Promise(resolve => { resolveRead = resolve; }),
+    setStateReadyFor() {}, setTabs: tabs => updates.push(tabs), setActiveId: id => updates.push(id),
+    setAgentActiveId() {}, setControlHolder() {}, setFollowAgentState() {},
+  });
+  const refreshFn = vm.runInContext(`(${code(refresh.init.arguments[0])})`, state);
+  const pendingRead = refreshFn();
+  // Replacement broadcast arrives before the earlier get_state reply.
+  state.nativeStateEpochRef.current += 1;
+  resolveRead({ tabs: [{ id: 'home' }], activeId: 'home' });
+  await pendingRead;
+  assert.deepEqual(updates, [], 'old reply must not overwrite the replacement broadcast');
+  const currentRead = refreshFn();
+  resolveRead({ tabs: [{ id: 'replacement' }], activeId: 'replacement' });
+  await currentRead;
+  assert.equal(updates[1], 'replacement');
+  console.log('PASS: replacement commit keeps native visibility; delayed old read cannot rewind selection');
+}
+commandChecks().then(rendererChecks).catch(error => { console.error(error); process.exitCode = 1; });
