@@ -66,6 +66,7 @@ export default function SidebarModeSwitcher({ mode, onSelectMode, activeModes, l
             key={key}
             type="button"
             role="tab"
+            data-workspace-mode={key}
             aria-selected={active}
             className={`sidebar-mode-switcher__seg${active ? " sidebar-mode-switcher__seg--active" : ""}`}
             title={label}

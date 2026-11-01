@@ -12,6 +12,7 @@ import {
   WORKSPACE_FLAT_MODES,
   FLAT_TAB_BADGE_MAX,
   workspaceFlatTabBadges,
+  workspaceModeBadges,
   flatTabKey,
   workspaceFlatTabs,
   activeFlatTabKey,
@@ -381,4 +382,34 @@ test('mode and flat tab navigation remain orthogonal', () => {
   assert.equal(planWorkspaceModeStep(state, 1).tab.mode, 'cowriter');
   for (let n = 1; n <= workspaceFlatTabs(state).length; n++)
     assert.equal(planFlatTabJump(state, n).tab?.key || activeFlatTabKey(state), workspaceFlatTabs(state)[n - 1].key);
+});
+
+test('mode badges match reachable up/down destinations in all four modes', () => {
+  for (const [index, mode] of WORKSPACE_FLAT_MODES.entries()) {
+    const state = fullState({ mode });
+    const expected = [];
+    if (index > 0) expected.push({ mode: WORKSPACE_FLAT_MODES[index - 1], direction: 'up' });
+    if (index < 3) expected.push({ mode: WORKSPACE_FLAT_MODES[index + 1], direction: 'down' });
+    assert.deepEqual(workspaceModeBadges(state), expected);
+    for (const hint of workspaceModeBadges(state)) {
+      assert.equal(planWorkspaceModeStep(state, hint.direction === 'up' ? -1 : 1).tab.mode, hint.mode);
+      assert.equal(hint.number, undefined);
+    }
+  }
+});
+
+test('mode badges skip unopened modes, include empty modes and retain current anchor', () => {
+  assert.deepEqual(workspaceModeBadges({ mode: 'cowriter', activeModes: ['coplanner', 'cobrowser'] }), [
+    { mode: 'coplanner', direction: 'up' }, { mode: 'cobrowser', direction: 'down' },
+  ]);
+  assert.deepEqual(workspaceModeBadges({ mode: 'coplanner', activeModes: ['cocoder'] }), [
+    { mode: 'cocoder', direction: 'down' },
+  ]);
+});
+
+test('mode badges disappear without reachable destinations', () => {
+  for (const state of [undefined, {}, { mode: 'default', activeModes: WORKSPACE_FLAT_MODES },
+    { mode: 'cowriter', activeModes: ['cowriter'] }, { mode: 'coplanner', activeModes: [] }]) {
+    assert.deepEqual(workspaceModeBadges(state), []);
+  }
 });

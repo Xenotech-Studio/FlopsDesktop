@@ -1,12 +1,16 @@
-import { workspaceFlatTabBadges } from './workspaceFlatTabs.js';
+import { workspaceFlatTabBadges, workspaceModeBadges } from './workspaceFlatTabs.js';
 import { __iconNode as arrowLeft } from 'lucide-react/dist/esm/icons/arrow-left.js';
 import { __iconNode as arrowRight } from 'lucide-react/dist/esm/icons/arrow-right.js';
+import { __iconNode as arrowUp } from 'lucide-react/dist/esm/icons/arrow-up.js';
+import { __iconNode as arrowDown } from 'lucide-react/dist/esm/icons/arrow-down.js';
+
+const arrows = { left: arrowLeft, right: arrowRight, up: arrowUp, down: arrowDown };
 
 function createArrow(direction) {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   const attrs = { width: 10, height: 10, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 2.5, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' };
   for (const [key, value] of Object.entries(attrs)) svg.setAttribute(key, String(value));
-  for (const [tag, attributes] of direction === 'left' ? arrowLeft : arrowRight) {
+  for (const [tag, attributes] of arrows[direction]) {
     const node = document.createElementNS(svg.namespaceURI, tag);
     for (const [key, value] of Object.entries(attributes)) if (key !== 'key') node.setAttribute(key, value);
     svg.append(node);
@@ -32,12 +36,18 @@ export function mountWorkspaceTabBadges(readState) {
   const update = () => {
     const state = readState();
     const nodes = [];
-    workspaceFlatTabBadges(state).forEach((tab) => {
-      if (tab.placeholder || tab.mode !== state.mode) return;
+    const hints = [
+      ...workspaceFlatTabBadges(state)
+        .filter(tab => !tab.placeholder && tab.mode === state.mode)
+        .map(tab => ({ ...tab, attribute: attributes[tab.mode], targetId: tab.id })),
+      ...workspaceModeBadges(state)
+        .map(tab => ({ ...tab, attribute: 'data-workspace-mode', targetId: tab.mode })),
+    ];
+    hints.forEach((tab) => {
       if (tab.number == null && !tab.direction) return;
-      const attribute = attributes[tab.mode];
-      for (const target of document.querySelectorAll(`[${attribute}]`)) {
-        if (target.getAttribute(attribute) !== tab.id || !target.getClientRects().length) continue;
+      const attribute = tab.attribute;
+      for (const target of document.querySelectorAll(`${attribute === 'data-workspace-mode' ? 'button' : ''}[${attribute}]`)) {
+        if (target.getAttribute(attribute) !== tab.targetId || !target.getClientRects().length) continue;
         const rect = target.getBoundingClientRect();
         if (!rect.width || !rect.height) continue;
         // Hide tabs whose trailing edge is scrolled out, but allow the badge
@@ -55,6 +65,7 @@ export function mountWorkspaceTabBadges(readState) {
         badge.className = 'workspace-tab-cmd-badge';
         badge.dataset.number = tab.number == null ? '' : String(tab.number);
         badge.dataset.direction = tab.direction || '';
+        if (attribute === 'data-workspace-mode') badge.dataset.workspaceMode = tab.mode;
         if (tab.number != null) {
           const number = document.createElement('span');
           number.textContent = String(tab.number);
@@ -71,7 +82,7 @@ export function mountWorkspaceTabBadges(readState) {
         nodes.push(badge);
       }
     });
-    const layout = nodes.map(node => `${node.dataset.number}:${node.dataset.direction}:${node.style.left}:${node.style.top}`).join(";");
+    const layout = nodes.map(node => `${node.dataset.workspaceMode || ""}:${node.dataset.number}:${node.dataset.direction}:${node.style.left}:${node.style.top}`).join(";");
     if (layout !== previousLayout) {
       layer.replaceChildren(...nodes);
       previousLayout = layout;

@@ -227,3 +227,11 @@ export function planWorkspaceModeStep(state, delta) {
   const remembered = String(state?.[mode]?.activeId ?? '').trim();
   return { handled: true, tab: candidates.find(tab => tab.id === remembered) || candidates[0] };
 }
+
+/** Mode hints describe actual one-key destinations, including skipped/empty modes. */
+export function workspaceModeBadges(state) {
+  return [[-1, 'up'], [1, 'down']].flatMap(([delta, direction]) => {
+    const { tab } = planWorkspaceModeStep(state, delta);
+    return tab ? [{ mode: tab.mode, direction }] : [];
+  });
+}

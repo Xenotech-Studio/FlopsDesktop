@@ -102,6 +102,7 @@ export default function LeftPaneModeMenu({
                   key={key}
                   type="button"
                   role="menuitemradio"
+                  data-workspace-mode={key}
                   aria-checked={mode === key}
                   className={`cowriter-doc-mode-menu-item${
                     mode === key ? " cowriter-doc-mode-menu-item--active" : ""
