@@ -76,16 +76,19 @@ async function commandChecks() {
   vm.runInContext(functionSource('isNewtabId') + '\n' + functionSource('globalWindowId') + '\n' + functionSource('normalizeObjectId'), sandbox);
   vm.runInContext(functionSource('createDefaultSession') + '\n' + functionSource('runCommand'), sandbox);
   const times = [];
-  let previous = 'c';
   for (let i = 0; i < 5; i++) {
     const begin = performance.now();
     const result = await sandbox.runCommand('tab.new', { url: 'flops://newtab', localFirst: true }, 'probe', { origin: 'user' });
     times.push(performance.now() - begin);
-    assert.equal(result.ids.indexOf(result.id), 3 + i);
+    assert.equal(result.ids.indexOf(result.id), 5 + i, 'explicit new tab appends even with a middle selection');
     assert.equal(result.activeId, result.id);
-    assert.equal(publications[i].anchor, sandbox.globalWindowId(previous));
-    previous = result.id;
+    assert.equal(publications[i].anchor, undefined, 'append must not publish an adjacent sort-key anchor');
   }
+  const adjacent = await sandbox.runCommand('tab.new', {
+    url: 'flops://newtab', localFirst: true, insertAfter: 'device:c',
+  }, 'probe', { origin: 'user' });
+  assert.equal(adjacent.ids.indexOf(adjacent.id), 3, 'explicit opener anchor still inserts adjacent');
+  assert.equal(publications[5].anchor, 'device:c');
   const activeBefore = conv.activeWindowId;
   await sandbox.runCommand('tab.reorder', { order: ['device:e', 'device:d', 'device:c', 'device:b', 'device:a'] }, 'probe', { origin: 'user' });
   assert.deepEqual([...conv.windowIds].slice(0, 5), ['e', 'd', 'c', 'b', 'a']);
@@ -118,7 +121,7 @@ async function commandChecks() {
   console.log(JSON.stringify({ ok: true, localAttachmentMs: localMs, mockedCommandMs: times,
   cases: ['middle + selection', 'last', 'background popup siblings', 'replacement position',
     'left fallback', 'optimistic renderer matches registry', 'authoritative ACK wins', 'manual drag wins', 'missing anchor',
-    'five rapid tab.new commands', 'publication anchors captured before ACK', 'local order mirror preserves selection',
+    'five rapid tab.new commands append and select', 'append publishes no anchor', 'explicit opener remains adjacent', 'local order mirror preserves selection',
     'newtab waits for unpublished ordinary anchor ACK'],
   scope: 'Node isolated registry; no Electron instance or real rendering started' }, null, 2));
 }

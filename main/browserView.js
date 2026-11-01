@@ -7701,7 +7701,9 @@ async function runCommand(command, a, gkey, ctx) {
       // 不能被「这次恰好是谁恢复了它」改写，否则服务端记录里的 owner 会随手漂移。
       const restoreOwner = String(a.ownerConversationId || "").trim();
       const ownerConvId = restoreOwner ? groupKeyOf(restoreOwner) : gkey;
-      const insertAfter = !a.windowId ? (a.insertAfter || (conv.activeWindowId ? globalWindowId(conv.activeWindowId) : '')) : '';
+      // Explicit new-tab commands append by default. Only a caller supplying a
+      // real opener anchor requests adjacency; selection alone is not provenance.
+      const insertAfter = !a.windowId ? (a.insertAfter || '') : '';
       const win = !a.windowId && normalizeUrl(a.url) === homePageUrl()
         ? await createDefaultSession(ownerConvId, a.localFirst === true && ctx.origin === 'user', insertAfter)
         : a.windowId ? await restoreSession(a.windowId, { ownerConvId, url: a.url, title: a.title, faviconUrls: a.faviconUrls }, gkey)
