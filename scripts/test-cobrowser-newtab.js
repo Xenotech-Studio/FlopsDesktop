@@ -1,5 +1,7 @@
 /* Isolated Electron integration test; no real account/server or running desktop state.
  * Run: ./node_modules/.bin/electron scripts/test-cobrowser-newtab.js
+ * Add --native-submit to exercise the form fallback without its submit listener.
+ * Add --enter to submit with an actual Enter key event.
  */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -81,9 +83,25 @@ app.whenReady().then(async () => {
   page.on("will-navigate", () => { homeNavigations++; });
   const query = "中文 & local search";
   const consumedId = gid;
-  await page.executeJavaScript(`document.querySelector('input').value = ${JSON.stringify(query)}; document.querySelector('form').requestSubmit()`, true);
+  if (process.argv.includes("--native-submit")) {
+    // Simulate a missing/blocked home script: native GET must still target Bing.
+    await page.executeJavaScript("const form = document.querySelector('form'); form.replaceWith(form.cloneNode(true));");
+  }
+  await page.executeJavaScript(`document.querySelector('input').value = ${JSON.stringify(query)}; document.querySelector('input').focus()`, true);
+  if (process.argv.includes("--enter")) {
+    page.focus();
+    page.sendInputEvent({ type: "keyDown", keyCode: "Return" });
+    page.sendInputEvent({ type: "char", keyCode: "Return" });
+    page.sendInputEvent({ type: "keyUp", keyCode: "Return" });
+  } else {
+    await page.executeJavaScript("document.querySelector('form').requestSubmit()", true);
+  }
   await until(() => page.isDestroyed() && searchRequests.length === 1);
-  assert.equal(searchRequests[0], "https://www.bing.com/search?q=" + encodeURIComponent(query));
+  // Native GET encodes spaces as '+', while encodeURIComponent uses '%20'.
+  const encodedQuery = process.argv.includes("--native-submit")
+    ? new URLSearchParams({ q: query }).toString()
+    : "q=" + encodeURIComponent(query);
+  assert.equal(searchRequests[0], "https://www.bing.com/search?" + encodedQuery);
   assert.equal(homeNavigations, 0, "search does not navigate the shared default entity");
   const state = await cmd("get_state");
   assert.equal(state.tabs.length, 1, "search replaces the local default with exactly one result");
