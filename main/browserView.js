@@ -40,6 +40,37 @@ const settings = require("./settings");
 const conversationAudioRegistry = require("./conversationAudioRegistry");
 const { insertRelative, alignLocalOrder } = require('./cobrowserTabOrder');
 let tabInsertionSequence = 0;
+const newtabHandoff = require('./cobrowserNewtabHandoff').createNewtabHandoff({
+  presentation: win => presentingConvForWindow(win.id),
+  attached: win => viewAttached(getMainWindow(), win.view),
+  raise: (old, child) => {
+    const host = getMainWindow();
+    if (!host || host.isDestroyed()) return false;
+    const children = host.contentView.children;
+    try {
+      if (children.indexOf(old.view) < children.indexOf(child.view)) {
+        host.contentView.addChildView(old.view); // Reorder in place, never detach the cover.
+        markPageOrderDirty();
+      }
+      return true;
+    } catch (error) {
+      logView('newtab-cover-raise-failed', { wid: old.id, error: String(error?.message || error) });
+      return false;
+    }
+  },
+  frame: async win => {
+    const wc = win.view.webContents;
+    // Wait across a paint, then fence against Chromium's compositor. The image is
+    // discarded, never stored/sent; it confirms pixels exist beneath the cover.
+    await wc.executeJavaScriptInIsolatedWorld(COBROWSER_ISOLATED_WORLD, [{
+      code: 'new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))',
+    }]);
+    const image = await wc.capturePage();
+    if (image.isEmpty()) throw new Error('replacement frame unavailable');
+  },
+  retire: win => setImmediate(() => destroyWindow(win.id, { forget: false })),
+  layout: () => applyBounds(),
+});
 const htmlFullscreen = require('./cobrowserFullscreen').createFullscreenController({
   main: () => getMainWindow(),
   presented: win => !!presentingConvForWindow(win.id),
@@ -3335,7 +3366,7 @@ function applyBounds() {
   let overlayPlan = null;
   for (const [wid, win] of windows) {
     if (htmlFullscreen.present(win)) { applyDevToolsBounds(win, null); continue; }
-    const conv = presentingConvForWindow(wid);
+    const conv = presentingConvForWindow(wid) || newtabHandoff.coverFor(win);
     const onscreen = !!conv && hasArea(conv.bounds);
     // A rendering lease is not a tab selection: agent reads must not start media.
     const agentBusy = [...convs.values()].some(c => c._agentCmdInFlight > 0 && c.windowIds.includes(wid));
@@ -3439,6 +3470,7 @@ function applyBounds() {
       if (onscreen) chromeRect = anchor;
     } catch (error) { logView("layout-failed", { wid, error: String(error?.message || error) }); }
   }
+  newtabHandoff.afterLayout();
   // 遮罩重排（重复 addChildView 提顶）会压住 chrome view 与中缝 —— 记下来，好让它们在其后再提一次。
   const masksWereDirty = cornerMasks.orderDirty;
   applyCornerMasks(maskTarget);
@@ -4559,12 +4591,12 @@ function openFromNewtab(win, url, origin = "user", conversationId = win.ownerCon
   if (!selfExecutorId) throw new Error("Local executor identity is required to navigate a default page");
   const child = createWindow({ ownerConvId: conversationId, url, passive: false });
   win._newtabReplacementId = child.id;
+  newtabHandoff.begin(win, child);
   // Create first so a creation failure leaves the home page usable. Retire only this replica.
   consumeNewtab(selfExecutorId, globalWindowId(win.id));
   attachWindowToConv(conversationId, child.id, { active: true, origin, insertBefore: globalWindowId(win.id) });
-  // Defer destruction until Electron has returned from will-navigate/window-open callbacks.
-  // The ledger already prevents stale polling/restoration from reviving it.
-  setImmediate(() => destroyWindow(win.id, { forget: false }));
+  // The consumed replica stays as a visual cover until the mounted replacement
+  // has painted its target document. Metadata ACK does not control this handoff.
   broadcastConvState(conversationId);
   return child;
 }

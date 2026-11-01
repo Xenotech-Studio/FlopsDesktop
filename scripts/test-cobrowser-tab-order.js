@@ -188,4 +188,84 @@ async function rendererChecks() {
   assert.equal(updates[1], 'replacement');
   console.log('PASS: replacement commit keeps native visibility; delayed old read cannot rewind selection');
 }
-commandChecks().then(rendererChecks).catch(error => { console.error(error); process.exitCode = 1; });
+async function handoffChecks() {
+  const { EventEmitter } = require('node:events');
+  const { createNewtabHandoff } = require('../main/cobrowserNewtabHandoff');
+  const events = [];
+  const make = id => {
+    const wc = new EventEmitter(); wc.getURL = () => wc.url || 'about:blank';
+    return { id, view: { webContents: wc, getVisible: () => true }, attached: true };
+  };
+  const old = make('home'), child = make('page');
+  let selected = old, visible = true, painted;
+  const controller = createNewtabHandoff({
+    presentation: win => visible && selected === win ? conv : null,
+    attached: win => win.attached,
+    raise: () => { events.push('cover-on-top'); return true; },
+    frame: () => new Promise(resolve => { events.push('await-frame'); painted = resolve; }),
+    retire: win => events.push(`retire:${win.id}`), layout() {},
+  });
+  const deferredDestruction = [];
+  const opening = {
+    selfExecutorId: 'device', newtabHandoff: controller, createWindow: () => child,
+    getWindow: id => id === child.id ? child : old, globalWindowId: id => id,
+    consumeNewtab() {}, broadcastConvState() {},
+    attachWindowToConv: () => {
+      assert.deepEqual(events, ['cover-on-top'], 'cover must precede logical selection');
+      selected = child;
+      controller.afterLayout();
+    },
+    setImmediate: callback => deferredDestruction.push(callback), destroyWindow() {},
+  };
+  vm.createContext(opening);
+  vm.runInContext(functionSource('openFromNewtab'), opening);
+  assert.equal(opening.openFromNewtab(old, 'https://fixture.invalid/destination', 'user', 'probe'), child);
+  assert.equal(deferredDestruction.length, 0, 'openFromNewtab must not destroy the old view on the next event-loop turn');
+  assert.equal(controller.coverFor(old), conv, 'old pixels keep their foreground bounds/throttling');
+  child.view.webContents.emit('dom-ready'); // bootstrap, not the destination
+  controller.afterLayout();
+  assert(!events.includes('await-frame'));
+  child._bootstrapDone = true;
+  child.view.webContents.url = 'https://fixture.invalid/destination'; // fake only, no navigation
+  child.view.webContents.emit('dom-ready');
+  controller.afterLayout();
+  await Promise.resolve();
+  assert(events.includes('await-frame'));
+  assert(!events.includes('retire:home'), 'DOM ready alone cannot retire old pixels');
+  // A redirect invalidates an in-flight frame from the previous document.
+  child.view.webContents.emit('did-start-navigation', { isMainFrame: true });
+  painted();
+  await new Promise(setImmediate);
+  controller.afterLayout();
+  assert(!events.includes('retire:home'));
+  child.view.webContents.emit('dom-ready');
+  controller.afterLayout();
+  await Promise.resolve();
+  painted();
+  await new Promise(setImmediate);
+  child.attached = false;
+  controller.afterLayout();
+  assert(!events.includes('retire:home'), 'frame alone cannot retire cover while target is detached');
+  child.attached = true;
+  visible = false;
+  assert.equal(controller.coverFor(old), null, 'hiding the pane hides the cover too');
+  controller.afterLayout();
+  assert(!events.includes('retire:home'));
+  visible = true;
+  controller.afterLayout();
+  await Promise.resolve();
+  assert(!events.includes('retire:home'), 'reattachment requires a fresh composited frame');
+  painted();
+  await new Promise(setImmediate);
+  controller.afterLayout();
+  assert.equal(events.at(-1), 'retire:home');
+  assert.equal(controller.coverFor(old), null);
+  assert.equal(child.view.webContents.listenerCount('dom-ready'), 0);
+  assert.equal(old.view.webContents.listenerCount('destroyed'), 0);
+  const old2 = make('home2'), child2 = make('page2');
+  controller.begin(old2, child2);
+  child2.view.webContents.emit('destroyed');
+  assert.equal(events.at(-1), 'retire:home2', 'closing a pending target releases its retained cover');
+  console.log('PASS: cover precedes selection; bootstrap/redirect/detachment cannot release it; painted attached target retires it');
+}
+commandChecks().then(rendererChecks).then(handoffChecks).catch(error => { console.error(error); process.exitCode = 1; });
