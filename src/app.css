@@ -2806,9 +2806,15 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   bottom: auto;
   transform: translate(-100%, -100%);
 }
+.conversation-tab-cmd-badge { display: flex; align-items: center; gap: 2px; white-space: nowrap; }
+/* A collapsed tab is only 12px wide; keep its arrow clear of the preceding badge. */
+.conversation-tab.is-collapsed .conversation-tab-cmd-badge { padding-inline: 2px; }
+.conversation-tab-cmd-arrow,
 .workspace-tab-cmd-arrow { display: flex; align-items: center; }
+.conversation-tab-cmd-badge > span + .conversation-tab-cmd-arrow,
 .workspace-tab-cmd-badge > span + .workspace-tab-cmd-arrow { position: relative; }
 /* A subtle slash between alternative shortcuts; keep badge geometry unchanged. */
+.conversation-tab-cmd-badge > span + .conversation-tab-cmd-arrow::before,
 .workspace-tab-cmd-badge > span + .workspace-tab-cmd-arrow::before {
   content: "";
   position: absolute;

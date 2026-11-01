@@ -22,6 +22,8 @@ import RenameConversationModal from "./RenameConversationModal.jsx";
 import ProjectWorkspaceBody from "./ProjectWorkspace.jsx";
 import ProjectChatDock from "./ProjectChatDock.jsx";
 import DocsWorkspace from "./DocsWorkspace.jsx";
+import ConversationTabBadge from "./ConversationTabBadge.jsx";
+import { adjacentConversation, conversationTabBadges } from "../utils/conversationTabNavigation.js";
 import ConversationTabHoverCard from "./ConversationTabHoverCard.jsx";
 import { loadConversationHoverTasks } from "../utils/conversationHoverTasks.js";
 import { isConversationNavModifier } from "../utils/navModifiers.js";
@@ -383,12 +385,8 @@ export default function ChatTab({
   const { setActiveSwitcher, clearActiveSwitcher } = useRemoteMicRegistry();
   const remoteMicSwitch = useCallback(
     (delta) => {
-      if (!conversationList.length) return;
-      const idx = conversationList.findIndex((c) => c.id === conversationId);
-      if (idx < 0) return;
-      const next = idx + (delta < 0 ? -1 : 1);
-      if (next < 0 || next >= conversationList.length) return; // 两端不循环，对齐 Cmd+←→
-      openOrSelectConversation(conversationList[next].id, conversationList[next]);
+      const next = adjacentConversation(conversationList, conversationId, delta);
+      if (next) openOrSelectConversation(next.id, next);
     },
     [conversationList, conversationId, openOrSelectConversation],
   );
@@ -403,17 +401,11 @@ export default function ChatTab({
     () => conversationList.filter((c) => !c.collapsed),
     [conversationList],
   );
-  /** 上面那份的反查表：tab id → 角标数字。Cmd+N 只到 9，第 10 个起没有快捷键也就没有角标。 */
-  const cmdBadgeNumberById = useMemo(() => {
-    const map = new Map();
-    numberedConversations.slice(0, 9).forEach((c, i) => map.set(c.id, i + 1));
-    return map;
-  }, [numberedConversations]);
-
-  /** 按住对话层修饰键（mac ⌘ / Windows Alt）期间在 tab 上显示角标数字（松开即消失）。
+  /** 按住对话层修饰键（mac ⌘ / Windows Alt）期间在 tab 上显示数字与相邻箭头角标（松开即消失）。
    *  数字跳转由 dispatcher 统一处理；改过键的动作不再显示默认数字角标。 */
   const [cmdBadgeVisible, setCmdBadgeVisible] = useState(false);
   const { getBinding } = useKeymap();
+  const tabBadges = cmdBadgeVisible ? conversationTabBadges(conversationList, conversationId, getBinding) : null;
   useShortcutScope('chat', !hidden);
   const canCollapse = !hidden && !selectedProject && !docsOpen && !!conversationId;
   useShortcut('chat.tab.collapse', () => toggleConversationTabCollapsed?.(conversationId, true), canCollapse);
@@ -977,8 +969,6 @@ export default function ChatTab({
                 Boolean(panelUnreadById?.[c.id]);
               const tabCollapsed = Boolean(c.collapsed);
               const tabAudible = audibleConversations.has(String(c.id));
-              // 折叠 tab 不在 numberedConversations 里，查表天然拿不到号，无需另加判断
-              const tabCmdBadge = cmdBadgeVisible && getBinding(`chat.tab.select.${cmdBadgeNumberById.get(c.id)}`) === `Nav+${cmdBadgeNumberById.get(c.id)}` ? cmdBadgeNumberById.get(c.id) : undefined;
               const tabStatusLabel = tabStreaming
                 ? "回复生成中"
                 : tabHasTasks
@@ -1069,15 +1059,9 @@ export default function ChatTab({
                   </span>
                   <span className="conversation-tab-close-gradient" />
                 </span>
-                {tabCmdBadge ? (
-                  /* 按住 Cmd/Ctrl 时的快捷键角标：右下角小胶囊，纯悬挂叠加、不占位，
-                     不触发任何排版变化（见 app.css .conversation-tab-cmd-badge）。 */
-                  <span className="conversation-tab-cmd-badge" aria-hidden="true">
-                    {tabCmdBadge}
-                  </span>
-                ) : null}
                 </>
                 )}
+                {cmdBadgeVisible && <ConversationTabBadge {...tabBadges.get(c.id)} />}
               </button>
             );
             })}
