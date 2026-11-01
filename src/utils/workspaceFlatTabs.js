@@ -228,10 +228,25 @@ export function planWorkspaceModeStep(state, delta) {
   return { handled: true, tab: candidates.find(tab => tab.id === remembered) || candidates[0] };
 }
 
-/** Mode hints describe actual one-key destinations, including skipped/empty modes. */
+/** Only the current mode's previous/next reachable destinations (at most two).
+ * Never return the current or non-adjacent modes; endpoints do not wrap.
+ * Use the navigation planner so skipped/empty modes follow the same rules.
+ */
 export function workspaceModeBadges(state) {
   return [[-1, 'up'], [1, 'down']].flatMap(([delta, direction]) => {
     const { tab } = planWorkspaceModeStep(state, delta);
     return tab ? [{ mode: tab.mode, direction }] : [];
+  });
+}
+
+/** Project cross-mode horizontal destinations onto their visible mode buttons.
+ * Up/down still restore mode memory; left/right enter the boundary tab instead.
+ * A mode hint may advertise both keys without claiming their tab IDs are equal.
+ */
+export function workspaceModeShortcutBadges(state) {
+  const crossings = [-1, 1].map(delta => ({ delta, tab: planFlatTabStep(state, delta).tab }));
+  return workspaceModeBadges(state).map(hint => {
+    const crossing = crossings.find(({ tab }) => tab?.mode === hint.mode);
+    return { ...hint, tabDirection: crossing ? (crossing.delta < 0 ? 'left' : 'right') : null };
   });
 }

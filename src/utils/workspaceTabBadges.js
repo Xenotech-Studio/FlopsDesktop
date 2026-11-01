@@ -1,4 +1,4 @@
-import { workspaceFlatTabBadges, workspaceModeBadges } from './workspaceFlatTabs.js';
+import { workspaceFlatTabBadges, workspaceModeShortcutBadges } from './workspaceFlatTabs.js';
 import { __iconNode as arrowLeft } from 'lucide-react/dist/esm/icons/arrow-left.js';
 import { __iconNode as arrowRight } from 'lucide-react/dist/esm/icons/arrow-right.js';
 import { __iconNode as arrowUp } from 'lucide-react/dist/esm/icons/arrow-up.js';
@@ -40,7 +40,7 @@ export function mountWorkspaceTabBadges(readState) {
       ...workspaceFlatTabBadges(state)
         .filter(tab => !tab.placeholder && tab.mode === state.mode)
         .map(tab => ({ ...tab, attribute: attributes[tab.mode], targetId: tab.id })),
-      ...workspaceModeBadges(state)
+      ...workspaceModeShortcutBadges(state)
         .map(tab => ({ ...tab, attribute: 'data-workspace-mode', targetId: tab.mode })),
     ];
     hints.forEach((tab) => {
@@ -48,6 +48,11 @@ export function mountWorkspaceTabBadges(readState) {
       const attribute = tab.attribute;
       for (const target of document.querySelectorAll(`${attribute === 'data-workspace-mode' ? 'button' : ''}[${attribute}]`)) {
         if (target.getAttribute(attribute) !== tab.targetId || !target.getClientRects().length) continue;
+        // Inactive chat panels keep their layout with visibility:hidden. Their
+        // rectangles still exist, but projecting them into the body overlay
+        // makes invisible buttons' badges appear over the active switcher.
+        if (!target.checkVisibility({ visibilityProperty: true, opacityProperty: true }) ||
+            target.closest('[inert], [aria-hidden="true"]')) continue;
         const rect = target.getBoundingClientRect();
         if (!rect.width || !rect.height) continue;
         // Hide tabs whose trailing edge is scrolled out, but allow the badge
@@ -61,20 +66,26 @@ export function mountWorkspaceTabBadges(readState) {
           }
         }
         if (!visible) continue;
+        // A portal menu can cover a tab without hiding its layout. Do not paint
+        // that tab's badge above the menu; the overlay itself ignores hit tests.
+        // Probe inside the rounded trailing cap, not its clipped corner.
+        const hit = document.elementFromPoint(rect.right - Math.min(rect.width, rect.height) / 2, rect.top + rect.height / 2);
+        if (!hit || !target.contains(hit)) continue;
         const badge = document.createElement('span');
         badge.className = 'workspace-tab-cmd-badge';
         badge.dataset.number = tab.number == null ? '' : String(tab.number);
         badge.dataset.direction = tab.direction || '';
+        badge.dataset.tabDirection = tab.tabDirection || '';
         if (attribute === 'data-workspace-mode') badge.dataset.workspaceMode = tab.mode;
         if (tab.number != null) {
           const number = document.createElement('span');
           number.textContent = String(tab.number);
           badge.append(number);
         }
-        if (tab.direction) {
+        for (const direction of [tab.direction, tab.tabDirection].filter(Boolean)) {
           const arrow = document.createElement('span');
           arrow.className = 'workspace-tab-cmd-arrow';
-          arrow.append(createArrow(tab.direction));
+          arrow.append(createArrow(direction));
           badge.append(arrow);
         }
         badge.style.left = `${rect.right + 3}px`;
@@ -82,7 +93,7 @@ export function mountWorkspaceTabBadges(readState) {
         nodes.push(badge);
       }
     });
-    const layout = nodes.map(node => `${node.dataset.workspaceMode || ""}:${node.dataset.number}:${node.dataset.direction}:${node.style.left}:${node.style.top}`).join(";");
+    const layout = nodes.map(node => `${node.dataset.workspaceMode || ""}:${node.dataset.number}:${node.dataset.direction}:${node.dataset.tabDirection}:${node.style.left}:${node.style.top}`).join(";");
     if (layout !== previousLayout) {
       layer.replaceChildren(...nodes);
       previousLayout = layout;

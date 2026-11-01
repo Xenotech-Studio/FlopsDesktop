@@ -13,6 +13,7 @@ import {
   FLAT_TAB_BADGE_MAX,
   workspaceFlatTabBadges,
   workspaceModeBadges,
+  workspaceModeShortcutBadges,
   flatTabKey,
   workspaceFlatTabs,
   activeFlatTabKey,
@@ -391,6 +392,9 @@ test('mode badges match reachable up/down destinations in all four modes', () =>
     if (index > 0) expected.push({ mode: WORKSPACE_FLAT_MODES[index - 1], direction: 'up' });
     if (index < 3) expected.push({ mode: WORKSPACE_FLAT_MODES[index + 1], direction: 'down' });
     assert.deepEqual(workspaceModeBadges(state), expected);
+    assert.equal(workspaceModeBadges(state).length, index === 0 || index === 3 ? 1 : 2,
+      '只有相邻两个模式有角标，首尾只有一个');
+    assert(!workspaceModeBadges(state).some(hint => hint.mode === mode), '当前模式绝不标');
     for (const hint of workspaceModeBadges(state)) {
       assert.equal(planWorkspaceModeStep(state, hint.direction === 'up' ? -1 : 1).tab.mode, hint.mode);
       assert.equal(hint.number, undefined);
@@ -412,4 +416,60 @@ test('mode badges disappear without reachable destinations', () => {
     { mode: 'cowriter', activeModes: ['cowriter'] }, { mode: 'coplanner', activeModes: [] }]) {
     assert.deepEqual(workspaceModeBadges(state), []);
   }
+});
+
+test('所有打开模式组合：只返回当前的相邻可达模式，跳过未打开模式且不重复', () => {
+  for (let mask = 0; mask < 16; mask++) {
+    const activeModes = WORKSPACE_FLAT_MODES.filter((_, index) => mask & (1 << index));
+    for (const mode of WORKSPACE_FLAT_MODES) {
+      const reachable = WORKSPACE_FLAT_MODES.filter(m => m === mode || activeModes.includes(m));
+      const index = reachable.indexOf(mode);
+      const expected = [];
+      if (index > 0) expected.push({ mode: reachable[index - 1], direction: 'up' });
+      if (index < reachable.length - 1) expected.push({ mode: reachable[index + 1], direction: 'down' });
+      const actual = workspaceModeBadges(fullState({ mode, activeModes }));
+      assert.deepEqual(actual, expected);
+      assert(actual.length <= 2);
+      assert(!actual.some(hint => hint.mode === mode));
+      assert.equal(new Set(actual.map(hint => hint.mode)).size, actual.length);
+    }
+  }
+});
+
+
+test('跨模式双箭头与实际左右落点一致：所有打开组合、首尾、中间、单格及空模式', () => {
+  for (let mask = 0; mask < 16; mask++) {
+    const activeModes = WORKSPACE_FLAT_MODES.filter((_, i) => mask & (1 << i));
+    for (const count of [0, 1, 3]) for (const mode of WORKSPACE_FLAT_MODES) {
+      const state = { activeModes, mode };
+      for (const m of WORKSPACE_FLAT_MODES) state[m] = { ids: Array.from({ length: count }, (_, i) => `${m}-${i}`), activeId: null };
+      for (const id of state[mode].ids.length ? state[mode].ids : ['']) {
+        state[mode].activeId = id;
+        const hints = workspaceModeShortcutBadges(state);
+        assert.deepEqual(hints.map(({ tabDirection, ...hint }) => hint), workspaceModeBadges(state));
+        for (const [delta, direction] of [[-1, 'left'], [1, 'right']]) {
+          const target = planFlatTabStep(state, delta).tab;
+          assert.deepEqual(hints.filter(h => h.tabDirection === direction).map(h => h.mode),
+            target && target.mode !== mode ? [target.mode] : []);
+          if (target && target.mode !== mode && count) assert.equal(target.id, `${target.mode}-${delta < 0 ? count - 1 : 0}`);
+        }
+        const flat = workspaceFlatTabBadges(state);
+        for (const hint of hints.filter(h => h.tabDirection)) {
+          const destination = flat.find(t => t.direction === hint.tabDirection);
+          assert.equal(destination.mode, hint.mode);
+          assert.equal(destination.number, flat.indexOf(destination) < 9 ? flat.indexOf(destination) + 1 : null);
+        }
+      }
+    }
+  }
+});
+
+test('双箭头指向同一模式但保持上下记忆与左右边界落点的区别', () => {
+  const state = fullState({ mode: 'cowriter' });
+  assert.equal(planWorkspaceModeStep(state, -1).tab.id, 'p1');
+  assert.equal(planFlatTabStep(state, -1).tab.id, 'p2');
+  assert.deepEqual(workspaceModeShortcutBadges(state), [
+    { mode: 'coplanner', direction: 'up', tabDirection: 'left' },
+    { mode: 'cocoder', direction: 'down', tabDirection: 'right' },
+  ]);
 });

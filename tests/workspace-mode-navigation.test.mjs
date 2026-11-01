@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import { selectionRestoreTarget } from '../main/cobrowserSelectionRestore.js';
 
 const source = readFileSync(new URL('../main/browserView.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const chord = source.slice(source.indexOf('function isWorkspaceNavChord('), source.indexOf('function isDevToolsChord('));
@@ -47,14 +48,23 @@ test('browser remount applies queued selection once using fresh tab identities',
   assert.deepEqual(selected, ['third', 'first']);
 });
 
-test('browser persisted selection restores memory or first tab', () => {
+test('browser persisted selection restores memory or first tab', async () => {
   const browser = readFileSync(new URL('../src/components/CobrowserPane.jsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
-  const start = browser.indexOf('      const remembered = String(lsGet(activeTabKey');
-  const end = browser.indexOf('    }, 400);', start);
+  const start = browser.indexOf('    const target = selectionRestoreTarget(');
+  const end = browser.indexOf('  }, [activeTabKey, paneActive', start);
+  assert(start >= 0 && end > start, 'production restoration callback must exist');
   for (const [remembered, expected] of [['third', 'third'], ['', 'first'], ['closed', 'first']]) {
     const selected = [];
-    const context = vm.createContext({ list: ['first', 'second', 'third'].map(globalId => ({ globalId })), lsGet: () => remembered, activeTabKey: 'conversation', restoredRef: { current: '' }, onTabClick: tab => selected.push(tab.globalId) });
-    vm.runInContext(browser.slice(start, end), context);
-    assert.deepEqual(selected, [expected]);
+    const context = vm.createContext({
+      selectionRestoreTarget,
+      allTabs: ['first', 'second', 'third'].map(globalId => ({ globalId, localId: globalId, isCurrentDevice: true, live: false })),
+      activeId: null, justClosed: new Set(), lsGet: () => remembered, activeTabKey: 'conversation',
+      selectionRestoreRef: { current: null }, refreshStateRef: { current: () => {} }, cmdPayload: raw => raw,
+      sendCmd: async (command, args) => { selected.push([command, args.windowId]); return { ok: true }; },
+    });
+    vm.runInContext('(function(){' + browser.slice(start, end) + '})()', context);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(selected, [['tab.new', expected]]);
+    assert.equal(context.selectionRestoreRef.current, null);
   }
 });

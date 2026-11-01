@@ -26,3 +26,36 @@
 `workspaceTabBadges.js` 原有 attributes 映射定位的是各模式内部的普通标签，不是模式切换器。此次增加模式目标描述，复用同一个 body 浮层、逐帧位置同步、可见性过滤和显隐生命周期。模式目标限定为 button，避免浮层自身的标记再次被当作锚点。沿用 `.workspace-tab-cmd-badge` 胶囊、Lucide 箭头和明暗配色；单箭头没有分隔线，数字与左右箭头之间的细分隔线保留。浮层 `pointer-events:none`，不改变按钮点击、hover 或选中样式。
 
 验证：新增 3 项模式角标单测；全量 `node --test $(rg --files tests src scripts | rg '\.test\.(js|mjs|cjs)$')` 从基线 279 通过 / 10 失败 / 2 跳过变为 282 / 10 / 2，失败集合完全一致，均为子模块测试缺少 vitest。Electron 夹具使用真实模式组件、生产捕获 handler 与生产显隐监听，覆盖四模式、首尾、跳过未打开模式、空模式、两主题、自动折叠/全图标/菜单、点击穿透、同步显示/释放和失焦清理。截图位于 `artifacts/workspace-badges/mode-*.png`；这是组件集成夹具截图，不是完整应用人工验收。
+
+## 隐藏对话角标泄漏修复（df48449 回归）
+
+`workspaceModeBadges(state)` 原来就只返回当前模式的前后可达目标，并非每个模式各自的邻居；计算语义无需改变。错误在 DOM 投影层：全局匹配按钮时，只检查 `getClientRects()` 和尺寸。后台 `.chat-panel-layer` 使用 `visibility:hidden` 保留布局，隐藏按钮仍有矩形；这些按钮的角标被挂到可见的 body 浮层，按后台对话各自的折叠布局落在前台其它格子上，产生多余、错位与重复箭头。
+
+修复在投影前调用 `checkVisibility`（检查 visibility 与 opacity），并排除 inert / aria-hidden 子树。数字标签与模式角标共同使用此过滤；邻居计算继续与实际导航同源。单测新增全部 16 种打开模式组合 × 4 种当前模式的精确结果断言，并明确中间只有两个、首尾只有一个、当前模式不标。
+
+Electron 集成夹具使用生产模式组件、生产 CSS 和键盘监听，同时挂载三个保留布局的后台对话切换器。新断言在旧代码上失败：当前 Coplanner 时应只有一个 Cowriter ↓，实际出现四个；修复后通过。覆盖 4 当前模式 × 3 外形 × 2 主题，以及仅 Coplanner/Cocoder 打开时的双向跳跃，共 36 张新增截图：`artifacts/workspace-badges/adjacent-{auto,collapsed,menu}-{mode}-{light,dark}.png` 与 `skip-{auto,collapsed,menu}-{mode}-{light,dark}.png`。这是本机 Electron 组件集成截图，不是完整应用人工验收。
+
+| 当前模式 | 仅有的模式角标 | 亮色截图 |
+| --- | --- | --- |
+| Coplanner | FlowDoc ↓ | [截图](../artifacts/workspace-badges/adjacent-auto-coplanner-light.png) |
+| FlowDoc | Coplanner ↑、Cocoder ↓ | [截图](../artifacts/workspace-badges/adjacent-auto-cowriter-light.png) |
+| Cocoder | FlowDoc ↑、Cobrowser ↓ | [截图](../artifacts/workspace-badges/adjacent-auto-cocoder-light.png) |
+| Cobrowser | Cocoder ↑ | [截图](../artifacts/workspace-badges/adjacent-auto-cobrowser-light.png) |
+
+补充：[暗色 Cocoder](../artifacts/workspace-badges/adjacent-auto-cocoder-dark.png)、[窄版菜单](../artifacts/workspace-badges/adjacent-menu-cocoder-light.png)、[跳过 FlowDoc](../artifacts/workspace-badges/skip-auto-coplanner-light.png)。
+
+本次以开始时 HEAD `71f6de8` 在独立 worktree 作基线，链接相同子模块与依赖。全量 `node --test $(rg --files tests src scripts | rg '\.test\.(js|mjs|cjs)$')`：基线 287 通过 / 15 失败 / 2 跳过；角标修改后 290 / 15 / 2，失败名称集合完全一致。14 项为子模块缺少 vitest；另 1 项是 `browser persisted selection restores memory or first tab` 仍截取已在 `71f6de8` 删除的定时恢复代码。为使快捷键 CI 可通过，同步更新该测试去执行当前生产恢复回调，最终 291 / 14 / 2，无新增失败。
+
+## 跨模式边界双箭头
+
+左右跨模式是既有行为，无需修改导航：`workspaceFlatTabs()` 按 `WORKSPACE_FLAT_MODES` 的模式顺序，再按每个模式的 ids 顺序拼接；`planFlatTabStep()` 对完整列表做 index ± 1，仅在整个列表首尾返回 null。`ChatConversationPanel.jsx` 的 `stepWorkspaceFlatTab` 将左右键交给这个 planner，再通过同一个聚焦函数切换模式和选中项。
+
+新增 `workspaceModeShortcutBadges()`：保留相邻模式的 ↑/↓，当 `planFlatTabStep()` 的落点在该模式时再附加 ←/→。模式按钮显示 `↑ | ←` 或 `↓ | →`，复用数字加箭头胶囊及细分隔线；普通 tab 继续显示数字与左右箭头。上下键恢复目标模式的记忆选中项，左右键进入其最后/第一项，两个箭头表示同一目标模式，不要求两个按键选中同一个 tab。
+
+- [Cocoder 首格：前一模式 ↑ | ←，数字与普通 → 共存](../artifacts/workspace-badges/boundary-auto-cocoder-first-light.png)
+- [Cocoder 末格：后一模式 ↓ | →（暗色菜单）](../artifacts/workspace-badges/boundary-menu-cocoder-last-dark.png)
+- [暗色折叠态](../artifacts/workspace-badges/boundary-collapsed-cocoder-first-dark.png)
+
+Electron 覆盖四模式 × 首尾 × 三形态 × 明暗主题的 48 张边界截图，并发送原生左右按键核对目标模式和目标 tab；另验单格、空占位、跳过关闭模式、全局两端不循环、数字大于 9、普通左右箭头共存。菜单遮挡下不投影被覆盖的标签；命中检测取圆角内部，避免把正常胶囊的裁切角当成遮挡。单测穷举 16 种打开组合及空/单/多项模式。截图均为真实组件与生产监听组成的 Electron 集成夹具，并非完整应用人工验收。
+
+本地验证：导航相关 95 项单测通过；角标 Electron 夹具通过；生产 webpack 构建通过（3 项包体积提示）。旧版角标模块运行新增后台面板断言可复现多余 Cowriter ↓，新版通过。
