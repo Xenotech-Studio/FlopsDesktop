@@ -15,7 +15,7 @@ window.flops.showDocument(params: {
   uri?: string;        // file URI，如 "file:///Users/me/proj/src/a.ts"；非 null/undefined 时优先于 path，空串也优先
   path?: string;       // 绝对路径，如 "/Users/me/proj/src/a.ts" 或 "C:\\proj\\a.ts"
   deviceId?: string;   // 可选：路径所在的 Flops 执行端 id；不填 = 默认按"本标签页所在的设备"解析（见第 4 节）
-  selection?: {        // 可选：打开后定位到的行范围，**零基**（同 LSP）
+  selection?: {        // 可选：打开后定位到的行范围，零基（同 LSP）
     start: { line: number; character: number };
     end:   { line: number; character: number };
   };
