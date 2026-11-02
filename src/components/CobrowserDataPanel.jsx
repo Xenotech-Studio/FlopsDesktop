@@ -46,6 +46,7 @@ export default function CobrowserDataPanel({ bridge, currentOrigin, onClose }) {
   return <div className="cb-data-backdrop"><style>{dataPanelStyle}</style><section className="cb-data-panel" role="dialog" aria-modal="true" aria-label="浏览数据管理" tabIndex={-1} ref={panel}>
     <div className="cb-data-tools"><h2>浏览数据管理 · 此设备</h2><button className="cbchrome-action" disabled={busy} onClick={close}>关闭</button></div>
     <p className="cb-data-hint">仅管理 Cobrowser 分区，不删除收藏、密码或对话。这里不是浏览历史。时间范围：全部时间。</p>
+    <button className="cbchrome-action" disabled={busy || !!plan} onClick={() => bridge.setMode('permissions')}>网站权限…</button>
     {error && <p role="alert" className="cbchrome-error">{error}</p>}
     {plan ? <div className="cb-data-confirm" role="alertdialog" aria-label="确认清理范围"><h2>{labels[plan.action]}</h2><p>{plan.message}</p><p>确认期间本机 agent 浏览操作已暂停（2 分钟后确认过期）。</p>
       {plan.tabs.map(t => <div key={t.id}>受影响标签 #{t.id} · {t.origin}</div>)}

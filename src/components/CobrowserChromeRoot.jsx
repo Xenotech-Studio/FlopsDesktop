@@ -5,6 +5,7 @@ import { normalizeBookmarkUrl } from "../../main/cobrowserBookmarkUrl";
 import CobrowserSettingsModal from "./CobrowserSettingsModal.jsx";
 import CobrowserProxyFailures from './CobrowserProxyFailures';
 import CobrowserDataPanel from './CobrowserDataPanel';
+import CobrowserPermissionsPanel from './CobrowserPermissionsPanel';
 
 /**
  * 内建浏览器「chrome view」的渲染根。
@@ -454,6 +455,7 @@ export default function CobrowserChromeRoot() {
 
   if (!present) return styleTag;
 
+  if (mode === 'permissions') return <>{styleTag}<CobrowserPermissionsPanel bridge={bridge} onClose={dismiss} /></>;
   if (mode === 'data' || mode === 'site') {
     let currentOrigin = '';
     try { if (mode === 'site') currentOrigin = new URL(present?.activePage?.url).origin; } catch {}
@@ -588,6 +590,7 @@ export default function CobrowserChromeRoot() {
         <div className="cbchrome-sep" />
         <button type="button" className="cbchrome-item" onClick={() => bridge.setMode('site')}>当前网站数据…</button>
         <button type="button" className="cbchrome-item" onClick={() => bridge.setMode('data')}>浏览数据管理…</button>
+        <button type="button" className="cbchrome-item" onClick={() => bridge.setMode('permissions')}>网站权限…</button>
         <button type="button" className="cbchrome-item" onClick={() => openSettings("")}>
           设置…
         </button>

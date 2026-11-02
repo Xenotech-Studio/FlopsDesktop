@@ -36,9 +36,82 @@ const {
   clipboard,
   shell,
   nativeTheme,
+  desktopCapturer,
 } = require("electron");
 const settings = require("./settings");
 const { createDataManager, originOf: dataOrigin } = require('./cobrowserData');
+const { createPermissionManager } = require('./cobrowserPermissions');
+const permissionFile = path.join(app.getPath('userData'), 'cobrowser-permissions.json');
+const browserPermissions = createPermissionManager({
+  profile: 'persist:flopsbrowser',
+  read: () => JSON.parse(fs.readFileSync(permissionFile, 'utf8')),
+  write: records => {
+    const tmp = `${permissionFile}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(records), { mode: 0o600 });
+    fs.chmodSync(tmp, 0o600); fs.renameSync(tmp, permissionFile);
+  },
+  allowedPage: wc => [...windows.values()].some(w => w.view.webContents === wc),
+  notify: () => {
+    const first = browserPermissions.list().requests[0];
+    if (first && (!chromeView.visible || !['data', 'site'].includes(chromeView.mode))) {
+      const win = [...windows.values()].find(w => w.view.webContents.id === first.wcId);
+      const conv = win && presentingConvForWindow(win.id);
+      if (conv) showChromeView(presentingConvKeyForWindow(win.id) || groupKeyOf(win.ownerConversationId), 'permissions');
+    }
+  },
+  stop: async pages => {
+    for (const wc of pages) {
+      if (wc.isDestroyed()) continue;
+      const win = [...windows.values()].find(w => w.view.webContents === wc);
+      if (!win) continue;
+      rememberRestoreInfo(win.id, { url: wc.getURL(), title: wc.getTitle(), ownerConvId: win.ownerConversationId });
+      const stopped = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(Error('capture stop not confirmed')), 5000);
+        wc.once('destroyed', () => { clearTimeout(timer); resolve(); });
+      });
+      // Terminate the document, not just its grant or JS-visible tracks. Preserve server tab metadata.
+      destroyWindow(win.id, { forget: false });
+      await stopped;
+    }
+  },
+});
+let permissionsInstalled = false;
+function ensureBrowserPermissions() {
+  if (permissionsInstalled) return;
+  const ses = session.fromPartition(BROWSER_PARTITION);
+  ses.setPermissionCheckHandler((wc, permission, origin, details) => {
+    try { return browserPermissions.check(wc, permission, origin, details); } catch { return false; }
+  });
+  ses.setPermissionRequestHandler((wc, permission, callback, details) => {
+    let answered = false;
+    const reply = granted => { if (!answered) { answered = true; callback(granted === true); } };
+    try { browserPermissions.request(wc, permission, reply, details); } catch { reply(false); }
+  });
+  ses.setDevicePermissionHandler(() => false);
+  ses.setDisplayMediaRequestHandler(async (request, callback) => {
+    let answered = false;
+    const reply = streams => { if (!answered) { answered = true; callback(streams); } };
+    try {
+      if (!request.frame || !request.userGesture || !request.videoRequested) { reply({}); return; }
+      const win = [...windows.values()].find(w => w.view.webContents.mainFrame.framesInSubtree.includes(request.frame));
+      if (!win) { reply({}); return; }
+      const wc = win.view.webContents, frameUrl = request.frame.url;
+      let navigated = false;
+      const invalidate = () => { navigated = true; };
+      wc.on('did-start-navigation', invalidate);
+      // No thumbnails and no implicit first-screen selection. Audio sharing is intentionally not enabled.
+      let sources;
+      try { sources = await desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 0, height: 0 }, fetchWindowIcons: false }); }
+      finally { wc.removeListener('did-start-navigation', invalidate); }
+      if (navigated || wc.isDestroyed() || !request.frame || request.frame.url !== frameUrl) { reply({}); return; }
+      browserPermissions.chooseScreen(wc, { securityOrigin: request.securityOrigin }, sources, id => {
+        const source = sources.find(s => s.id === id);
+        reply(source ? { video: source } : {});
+      });
+    } catch { reply({}); }
+  }, { useSystemPicker: false });
+  permissionsInstalled = true;
+}
 let dataInspector = null;
 const browserData = createDataManager({
   session: () => session.fromPartition(BROWSER_PARTITION),
@@ -749,6 +822,7 @@ const COMMAND_LABELS = {
 
 function configure(options) {
   deps = { ...deps, ...options };
+  ensureBrowserPermissions();
   // 协议处理器要在**任何页面加载之前**就位。configure 由 main.js 在 whenReady 里第一时间调用，
   // 早于 startBridgeServer 与任何 createWindow，正合适。
   ensureDialogProtocol();
@@ -2697,7 +2771,7 @@ function destroyCornerMasks() {
  *  chrome root 直接拿到 window.flopsCore（缩放/设置数据复用现有 API），无需另造桥。 */
 const CHROME_ROUTE_HASH = "cobrowser-chrome";
 const CHROME_MENU_W = 240;
-const CHROME_MENU_BASE_H = 160; // 缩放、当前站点、数据管理、设置
+const CHROME_MENU_BASE_H = 188; // 缩放、当前站点、数据管理、权限、设置
 // 代理下拉是固定三项（直连 / 走代理 / 自动切换）+ 分隔线 + 「设置…」：
 // 3×30 + 9 + 30 + 上下 padding —— 这条 view 是透明的，覆盖多大就吃多大点击，不能给多。
 const CHROME_PROXY_H = 3 * 30 + 9 + 30 + 12;
@@ -9053,6 +9127,18 @@ function registerIpcHandlers(ipcMain) {
       else return { ok: false, error: 'unsupported' };
       return { ok: true, result };
     } catch { return { ok: false, error: '操作未完成：可能仍有 agent 操作、数据正在使用或接口不可用。部分清理可能已生效；请刷新检查，不要假定已全部清空。' }; }
+  });
+  ipcMain.handle('cobrowserChrome:permissions', async (event, request) => {
+    if (event.sender !== chromeView.view?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false };
+    try {
+      if (request?.operation === 'list') return { ok: true, result: browserPermissions.list() };
+      if (request?.operation === 'answer') return { ok: browserPermissions.answer(request) };
+      if (request?.operation === 'revoke' || request?.operation === 'reset') {
+        if (request.confirm !== true) return { ok: false };
+        return { ok: await browserPermissions[request.operation](request.id) };
+      }
+      return { ok: false };
+    } catch { return { ok: false, error: '权限操作未完成。已拒绝新请求；请检查相关标签是否已停止。' }; }
   });
   ipcMain.handle('cobrowserChrome:addProxyConditions', async (event, payload) => {
     if (event.sender !== chromeView.view?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false };
