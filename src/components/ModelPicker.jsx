@@ -16,6 +16,7 @@ export default function ModelPicker({
   modelCapabilitiesMap = {},
   modelThinkingStrengthsMap = {},
   compactCapabilities = true,
+  showCapabilities = true,
   disabled = false,
   id,
   describedBy,
@@ -131,12 +132,12 @@ export default function ModelPicker({
                   }}
                 >
                   <span className="model-option-label">{model.label}</span>
-                  <ModelCapabilityIcons
+                  {showCapabilities ? <ModelCapabilityIcons
                     capabilities={modelCapabilitiesMap?.[marketIdOf(model.value)]}
                     supportedThinkingStrengths={modelThinkingStrengthsMap?.[marketIdOf(model.value)]}
                     size={compactCapabilities ? 12 : 14}
                     compact={compactCapabilities}
-                  />
+                  /> : null}
                   {priceLine ? (
                     <span className="model-option-price">{priceLine}</span>
                   ) : null}

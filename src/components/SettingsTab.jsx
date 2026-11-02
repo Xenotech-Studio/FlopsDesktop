@@ -1,4 +1,5 @@
 import ModelPicker from "./ModelPicker.jsx";
+import ModelCapabilityIcons from "./ModelCapabilityIcons.jsx";
 import ShortcutSettings from './ShortcutSettings.jsx';
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
@@ -817,7 +818,14 @@ export default function SettingsTab({
                               onChange={() => onAllowlistModelToggle(modelId, checked)}
                             />
                           </span>
-                          <span className="allowlist-checkbox-label">{label}</span>
+                          <span className="allowlist-model-info">
+                            <span className="allowlist-checkbox-label">{label}</span>
+                            <ModelCapabilityIcons
+                              capabilities={modelConfigForSettings.model_capabilities?.[marketIdOf(modelId)]}
+                              supportedThinkingStrengths={modelConfigForSettings.model_thinking_strengths?.[marketIdOf(modelId)]}
+                              size={14}
+                            />
+                          </span>
                           <span className="allowlist-price-wrap">
                             {isFree ? (
                               <span className="allowlist-price-badge is-free">免费</span>

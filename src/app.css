@@ -1594,8 +1594,18 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   cursor: pointer;
 }
 
-.allowlist-checkbox-label {
+.allowlist-model-info {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
   flex: 1;
+  min-width: 0;
+  gap: 4px 8px;
+}
+
+.allowlist-checkbox-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-weight: 500;
   color: #404040;
   line-height: 1;
