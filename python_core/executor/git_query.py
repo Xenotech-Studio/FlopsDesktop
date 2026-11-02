@@ -39,8 +39,8 @@ def validate_command(args: list) -> list[str]:
     for arg in args[1:]:
         if arg in {'--ext-diff', '--textconv', '--no-index'} or arg.startswith(('--output', '--exec', '--open-files-in-pager')):
             raise ValueError('External programs and output files are not supported')
-    if command in {'diff', 'show', 'log', 'diff-tree'}:
-        args = [command, '--no-ext-diff', '--no-textconv', *args[1:]]
+    # Preserve installed Git's normal diff/textconv configuration. Helpers inherit
+    # the discovered PATH; callers cannot inject -c settings or arbitrary shell text.
     return args
 
 

@@ -181,6 +181,21 @@ class GitQueryTests(unittest.TestCase):
         self.assertTrue(result['cancelled'])
         self.assertLess(time.monotonic() - started, 2)
 
+    @unittest.skipUnless(os.name == 'posix', 'POSIX helper fixture')
+    def test_configured_diff_helper_receives_discovered_path(self):
+        helpers = self.root / 'helpers'
+        helpers.mkdir()
+        helper = helpers / 'fixture-diff'
+        helper.write_text('#!/bin/sh\nprintf "helper from discovered PATH\\n"\n')
+        helper.chmod(0o700)
+        subprocess.run(['git', '-C', str(self.repo), 'add', '.'], check=True)
+        (self.repo / '中文 file.txt').write_text('changed\n')
+        subprocess.run(['git', '-C', str(self.repo), 'config', 'diff.external', 'fixture-diff'], check=True)
+        self.service.environments['native']._cached = dict(self.value, PATH=str(helpers) + os.pathsep + self.value['PATH'])
+        result = self.query([{'args': ['diff', '--', '中文 file.txt']}])
+        self.assertEqual(result['results'][0]['code'], 0)
+        self.assertIn('helper from discovered PATH', result['results'][0]['out'])
+
     def test_dependencies_and_immutable_diff(self):
         subprocess.run(['git', '-C', str(self.repo), 'add', '.'], check=True)
         subprocess.run(['git', '-C', str(self.repo), '-c', 'user.name=Test', '-c', 'user.email=test@example.test',
