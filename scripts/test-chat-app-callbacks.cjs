@@ -6,7 +6,11 @@ const babel = require('@babel/core');
 const source = fs.readFileSync('src/index.js', 'utf8');
 const names = ['selectConversation', 'openOrSelectConversation', 'handleSelectModel'];
 const expressions = {};
+let defaultModelChangeSource;
 babel.traverse(babel.parseSync(source, { filename: 'app.jsx' }), {
+  FunctionDeclaration(p) {
+    if (p.node.id.name === 'handleDefaultModelChange') defaultModelChangeSource = source.slice(p.node.start, p.node.end);
+  },
   VariableDeclarator(p) {
     if (names.includes(p.node.id.name)) expressions[p.node.id.name] = source.slice(p.node.init.start, p.node.init.end);
   },
@@ -40,6 +44,46 @@ function render() {
   });
 }
 (async () => {
+  assert.ok(defaultModelChangeSource);
+  const defaultState = { selectedModel: 'default0', defaultModelSaving: false, defaultModelLoading: false };
+  const defaultErrors = [], defaultCalls = [];
+  let failDefault = false;
+  function renderDefault() {
+    return vm.runInNewContext(defaultModelChangeSource + '\nhandleDefaultModelChange', {
+      ...defaultState, conversationId: 'existing-chat',
+      availableModels: { First: 'default0', Second: 'default1' },
+      setDefaultModelSaving: value => { defaultState.defaultModelSaving = value; },
+      setDefaultModelError: value => defaultErrors.push(value),
+      setSelectedModel: value => { defaultState.selectedModel = value; },
+      refreshModelSwitcherFromAllowlistResponse() {},
+      coreApi: { setModel: async payload => {
+        defaultCalls.push(JSON.parse(JSON.stringify(payload)));
+        if (failDefault) throw Error('offline');
+        return {}; // 兼容响应缺少 selected_model。
+      } },
+    });
+  }
+  const save = renderDefault()('default1');
+  assert.equal(defaultState.defaultModelSaving, true);
+  await renderDefault()('default1');
+  await save;
+  assert.deepEqual(defaultCalls, [{ model: 'default1' }]); // 已有对话也不传 conversation_id。
+  assert.equal(defaultState.selectedModel, 'default1');
+  assert.equal(defaultState.defaultModelSaving, false);
+  failDefault = true;
+  await renderDefault()('default0');
+  assert.equal(defaultState.selectedModel, 'default1');
+  assert.match(defaultErrors.at(-1), /offline/);
+  assert.equal(defaultState.defaultModelSaving, false);
+  failDefault = false;
+  await renderDefault()('default0'); // 失败后可重试。
+  assert.equal(defaultState.selectedModel, 'default0');
+  const defaultCallCount = defaultCalls.length;
+  await renderDefault()('unavailable');
+  defaultState.defaultModelLoading = true;
+  await renderDefault()('default1');
+  assert.equal(defaultCalls.length, defaultCallCount);
+  console.log('Settings default model: user scope / save failure / retry / missing field / unavailable model / busy guards passed');
   let r = render();
   const unchanged = render();
   for (const name of names) assert.equal(r[name], unchanged[name]);

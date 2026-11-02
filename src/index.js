@@ -232,6 +232,9 @@ function App() {
   const [availableModels, setAvailableModels] = useState({});
   const [modelPriceReference, setModelPriceReference] = useState({});
   const [selectedModel, setSelectedModel] = useState("");
+  const [defaultModelLoading, setDefaultModelLoading] = useState(false);
+  const [defaultModelSaving, setDefaultModelSaving] = useState(false);
+  const [defaultModelError, setDefaultModelError] = useState("");
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [agentMenuOpen, setAgentMenuOpen] = useState(false);
   const [agentIds, setAgentIds] = useState([]);
@@ -899,9 +902,12 @@ function App() {
       return;
     }
     setAllowlistSaveError("");
+    setDefaultModelLoading(true);
+    setDefaultModelError("");
     coreApi
       .getModelConfig()
       .then((res) => {
+        refreshModelSwitcherFromAllowlistResponse(res);
         const allModels = res?.all_models && typeof res.all_models === "object" ? res.all_models : {};
         const ids = Array.isArray(res?.allowlist_ids) ? res.allowlist_ids : [];
         const prov = providerKeysFromConfigResponse(res);
@@ -938,7 +944,9 @@ function App() {
         setModelConfigForSettings(null);
         setAllowlistSelectedIds([]);
         setAllowlistSaveError(e?.message || String(e));
-      });
+        setDefaultModelError("模型列表加载失败，请重新进入设置页重试。");
+      })
+      .finally(() => setDefaultModelLoading(false));
   }, [activeTab, session, coreApi]);
 
   /** 把列表里的 cowriter_layout 合进 id→layout 映射（boot 骨架 + 历史下拉刷新共用） */
@@ -2539,6 +2547,28 @@ function App() {
     });
   }, [agentIds]);
 
+  async function handleDefaultModelChange(modelName) {
+    const model = String(modelName || "").trim();
+    if (!model || model === selectedModel || defaultModelSaving || defaultModelLoading) return;
+    if (!Object.values(availableModels).includes(model)) return;
+    setDefaultModelSaving(true);
+    setDefaultModelError("");
+    try {
+      if (typeof coreApi?.setModel !== "function") {
+        throw new Error("当前 Core 不支持更改默认模型，请更新后重试。");
+      }
+      // 不传 conversation_id：始终修改用户默认，即使当前有打开的对话。
+      const res = await coreApi.setModel({ model });
+      if (res?.ok === false) throw new Error(res.error || "保存默认模型失败");
+      setSelectedModel(model);
+      refreshModelSwitcherFromAllowlistResponse(res);
+    } catch (e) {
+      setDefaultModelError(`保存默认模型失败：${e?.message || String(e)}`);
+    } finally {
+      setDefaultModelSaving(false);
+    }
+  }
+
   const handleSelectModel = useCallback(async (modelName) => {
     const model = String(modelName || "").trim();
     if (!model) {
@@ -2908,6 +2938,12 @@ function App() {
               onShowModelPriceChange={handleShowModelPriceChange}
               allowlistSaveError={allowlistSaveError}
               modelConfigForSettings={modelConfigForSettings}
+              defaultModel={selectedModel}
+              defaultModelOptions={Object.keys(availableModels).length > 0 ? effectiveModelOptions : []}
+              defaultModelLoading={defaultModelLoading}
+              defaultModelSaving={defaultModelSaving}
+              defaultModelError={defaultModelError}
+              onDefaultModelChange={handleDefaultModelChange}
               allowlistSelectedIds={allowlistSelectedIds}
               allowlistProviderKeys={allowlistProviderKeys}
               onAllowlistProviderKeyToggle={handleAllowlistProviderKeyToggle}

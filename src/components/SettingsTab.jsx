@@ -89,6 +89,12 @@ export default function SettingsTab({
   onShowModelPriceChange,
   allowlistSaveError,
   modelConfigForSettings,
+  defaultModel,
+  defaultModelOptions = [],
+  defaultModelLoading,
+  defaultModelSaving,
+  defaultModelError,
+  onDefaultModelChange,
   allowlistSelectedIds,
   allowlistProviderKeys,
   onAllowlistProviderKeyToggle,
@@ -719,6 +725,36 @@ export default function SettingsTab({
         <div className="settings-sections">
           {activeSection === "shortcuts" ? <ShortcutSettings /> : null}
           {activeSection === "models" ? (
+            <>
+            <section className="settings-section settings-section--models-allowlist">
+              <h4 className="settings-section-title">默认模型</h4>
+              <p className="settings-section-desc" id="default-model-description">
+                选择后自动保存，新建对话将使用此模型。已有对话仍可在聊天页单独切换模型。
+              </p>
+              <div className="startup-toggle-row">
+                <label className="startup-toggle-label" htmlFor="default-model-select">更改默认模型</label>
+                <select
+                  id="default-model-select"
+                  className="app-icon-select"
+                  aria-describedby="default-model-description"
+                  value={defaultModelOptions.some((option) => option.value === defaultModel) ? defaultModel : ""}
+                  disabled={defaultModelLoading || defaultModelSaving || modelConfigForSettings == null || defaultModelOptions.length === 0 || !coreApi?.setModel}
+                  onChange={(e) => onDefaultModelChange(e.target.value)}
+                >
+                  {!defaultModelOptions.some((option) => option.value === defaultModel) ? (
+                    <option value="" disabled>{defaultModelLoading ? "加载中…" : defaultModelOptions.length === 0 ? "暂无可用模型" : "请选择默认模型"}</option>
+                  ) : null}
+                  {defaultModelOptions.map((option) => (
+                    <option key={option.value} value={option.value}>{option.label}</option>
+                  ))}
+                </select>
+              </div>
+              {defaultModelSaving ? <p className="settings-section-desc" role="status">保存中…</p> : null}
+              {defaultModelError ? <p className="error-message settings-error" role="alert">{defaultModelError}</p> : null}
+              {!defaultModelLoading && !defaultModelError && defaultModelOptions.length === 0 ? (
+                <p className="settings-section-desc">暂无可用模型，请在下方检查供应商配置与模型勾选。</p>
+              ) : null}
+            </section>
             <section className="settings-section settings-section--models-allowlist">
               <h4 className="settings-section-title">模型 allowlist</h4>
               <p className="settings-section-desc">
@@ -1078,6 +1114,7 @@ export default function SettingsTab({
                 </>
               )}
             </section>
+            </>
           ) : null}
 
           {activeSection === "general" ? (
