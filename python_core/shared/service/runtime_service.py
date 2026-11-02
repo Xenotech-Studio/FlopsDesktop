@@ -54,6 +54,7 @@ from ...executor import tree_grep
 from ...executor.remote import ExecutorRemote
 from ...executor.shell_runner import run_via_user_shell, wsl_executable
 from ...executor.bg_task_registry import get_registry as get_bg_task_registry, default_task_log_dir
+from ...executor.git_query import GitQueryService
 from ...executor.terminal import get_terminal_manager
 from ...executor.disk_scan import DiskScanRegistry
 from ..subprocess_stream import windows_subprocess_kwargs
@@ -1144,6 +1145,7 @@ class RuntimeService:
         self.config_store = config_store
         self.client_remote = ClientRemote()
         self.executor_remote = ExecutorRemote()
+        self._git_queries = GitQueryService(getattr(store, "_file", Path.home() / ".flops-desktop" / "session.json").parent)
         self._executor_state: Dict[str, Any] = {
             "registered": False,
             "connection_state": "starting",
@@ -1236,6 +1238,7 @@ class RuntimeService:
         但平台检测（terminal / agent / conda / wsl）集中在一处，杜绝岔开。"""
         caps: List[str] = [
             "executor.command.exec",
+            "executor.git.query.v1",
             "executor.command.env_profile",
             "executor.files.list",
             "executor.files.search",
@@ -7437,6 +7440,15 @@ class RuntimeService:
         if tool_name.startswith("local_browser_"):
             _bcid = ((task or {}).get("conversation_id") if isinstance(task, dict) else "") or ""
             return self._run_local_browser_tool(tool_name, arguments, conversation_id=_bcid)
+        if tool_name == "local_git_query":
+            tid = str((task or {}).get("task_id") or "")
+            try:
+                if arguments.get("_git_superseded") or tid in self._cancelled_tool_task_ids:
+                    return {"ok": False, "cancelled": True, "error": "Git query superseded before execution"}
+                return self._git_queries.query(arguments, self._resolve_workspace_path,
+                    cancelled=lambda: tid in self._cancelled_tool_task_ids)
+            finally:
+                self._cancelled_tool_task_ids.discard(tid)
         if tool_name == "local_exec_command":
             tid = (task or {}).get("task_id") if isinstance(task, dict) else None
             # background 分支需要 conversation_id 以便服务端反查归属；通过 payload 私字段透传
@@ -7669,7 +7681,7 @@ class RuntimeService:
         # 防御性清理：极端情况下若某个 task_id 复用了历史已被标记取消的 id，
         # 一启动就 discard，避免新任务一进来就被判为 cancelled（正常路径由 finally 块清理）。
         tid = str(task_id or "").strip()
-        if tid:
+        if tid and tool_name != "local_git_query":
             with self._active_process_lock:
                 self._cancelled_tool_task_ids.discard(tid)
         device = self._device_info()
@@ -8054,9 +8066,11 @@ class RuntimeService:
 
         self._executor_thread = threading.Thread(target=_supervise, name="executor-ws", daemon=True)
         self._executor_thread.start()
+        self._git_queries.warmup()
 
     def stop_executor_presence_loop(self) -> None:
         self._stop_event.set()
+        self._git_queries.close()
         self._wsl_keepalive_stop.set()  # 停 WSL 保活线程
         # 关停时一并杀掉自己起的后台任务，避免泄露孤儿进程；atexit 也兜底但前置做更稳妥。
         try:

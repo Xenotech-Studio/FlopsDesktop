@@ -95,6 +95,7 @@ class ExecutorRemote:
             disconnect_reason = "disconnected"
             file_streams = None
             pool = None
+            git_pool = None
             try:
                 if on_state:
                     on_state({"connection_state": "connecting", "retry_attempt": attempt, "retry_in_seconds": 0})
@@ -245,6 +246,9 @@ class ExecutorRemote:
                     _send_update_capabilities()
                     _send_update_workspace_skills()
 
+                git_latest: Dict[str, str] = {}
+                git_latest_lock = threading.Lock()
+
                 def _run_one_tool(
                     tid: str,
                     tname: str,
@@ -275,9 +279,15 @@ class ExecutorRemote:
                     # Phase 5.B：result/failed 必须先进 outbox 再尝试发送，让"ws.send 抛错或 ACK 没回来"
                     # 也能在 server 重新上线后通过 replay_outbox 上送。
                     try:
-                        result = on_run_tool(
-                            _send_chunk, tid, tname, args, _send_meta, conversation_id
-                        )
+                        query_key = str(args.get("supersede_key") or "") if tname == "local_git_query" else ""
+                        with git_latest_lock:
+                            stale = bool(query_key and git_latest.get(query_key) != tid)
+                        if stale:
+                            args = {**args, "_git_superseded": True}
+                        result = on_run_tool(_send_chunk, tid, tname, args, _send_meta, conversation_id)
+                        with git_latest_lock:
+                            if query_key and git_latest.get(query_key) == tid:
+                                git_latest.pop(query_key, None)
                         payload = {"type": "result", "task_id": tid, "result": result}
                     except Exception as e:
                         payload = {"type": "failed", "task_id": tid, "error": str(e)}
@@ -304,6 +314,7 @@ class ExecutorRemote:
                         ws.send(json.dumps(payload))
                 file_streams = FileStreams(resolve_file_path, send_file_frame) if resolve_file_path else None
                 pool = ThreadPoolExecutor(max_workers=_EXECUTOR_POOL_MAX_WORKERS)
+                git_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="git-request")
                 ws.settimeout(1)
                 while stop_event is None or not stop_event.is_set():
                     now = time.monotonic()
@@ -423,7 +434,16 @@ class ExecutorRemote:
                         with ws_send_lock:
                             ws.send(json.dumps({"type": "failed", "task_id": task_id, "error": "missing task_id or tool_name"}))
                         continue
-                    pool.submit(_run_one_tool, task_id, tool_name, arguments, conv_id)
+                    if tool_name == "local_git_query":
+                        query_key = str(arguments.get("supersede_key") or "")
+                        if query_key:
+                            with git_latest_lock:
+                                previous = git_latest.get(query_key)
+                                git_latest[query_key] = task_id
+                            if previous and on_cancel_tool:
+                                on_cancel_tool(previous)
+                    target_pool = git_pool if tool_name == "local_git_query" else pool
+                    target_pool.submit(_run_one_tool, task_id, tool_name, arguments, conv_id)
             except Exception as e:
                 print(f"[executor] Disconnected: {e}", file=sys.stderr)
                 disconnect_reason = str(e)
@@ -434,6 +454,8 @@ class ExecutorRemote:
                     file_streams.close()
                 if pool is not None:
                     pool.shutdown(wait=False)
+                if git_pool is not None:
+                    git_pool.shutdown(wait=False, cancel_futures=True)
                 # 断线先解绑 async event sender，避免守护线程对已关闭 socket 发送
                 if set_async_event_sender:
                     try:
