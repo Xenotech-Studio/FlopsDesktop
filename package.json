@@ -7,6 +7,7 @@
     "postinstall": "node scripts/init-submodules.js && node scripts/write-bundled-manifest.js",
     "start": "webpack serve --config config/webpack.config.js --mode development",
     "electron": "electron .",
+    "fuse:dev": "node scripts/fuse-dev.cjs",
     "predev": "node scripts/kill-running-desktop.js",
     "dev": "concurrently \"yarn start\" \"wait-on http://localhost:4000 && electron . --flops-development-instance\"",
     "dev:force": "node scripts/kill-running-desktop.js --force && yarn dev",
@@ -62,6 +63,7 @@
     "yjs": "^13.6.15"
   },
   "devDependencies": {
+    "@electron/fuses": "^1.8.0",
     "@babel/core": "^7.29.0",
     "@babel/preset-env": "^7.29.0",
     "@babel/preset-react": "^7.28.5",
