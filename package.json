@@ -79,6 +79,9 @@
     "webpack-dev-server": "^5.2.3"
   },
   "build": {
+    "electronFuses": {
+      "enableCookieEncryption": true
+    },
     "appId": "studio.xenotech.flopsdesktop",
     "productName": "FlopsDesktop",
     "icon": "assets/icon.png",

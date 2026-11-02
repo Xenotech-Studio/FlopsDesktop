@@ -103,6 +103,12 @@ if (isWin) {
   toUpload.push({ path: path.join(releaseDir, dmgFile), filename: dmgFile, platform: macPlatform, artifact: "dmg" });
 }
 
+// Validate the actual update ZIP before any upload, not merely a build directory.
+if (!isWin) {
+  run(process.execPath, [path.join(rootDir, 'scripts', 'verify-browser-release.cjs'),
+    toUpload.find(x => x.artifact === 'zip').path, toUpload.find(x => x.artifact === 'dmg').path]);
+}
+
 if (!baseUrl || !token) {
   console.error("Missing FLOPS_SERVER_URL or FLOPS_ACCESS_TOKEN.");
   console.error("Create FlopsDesktop/upload-config.json (see Web 管理后台「桌面端版本」一键复制) or set env.");
