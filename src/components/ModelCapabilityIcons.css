@@ -1,0 +1,117 @@
+/* Desktop 的显式主题变量同时覆盖图标与 portal 提示，不跟随系统主题。 */
+.desktop-capability-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: 0 0 auto;
+  vertical-align: middle;
+}
+
+.desktop-capability-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--dt-text-dim, #737373);
+}
+
+.desktop-capability-wrap--on {
+  color: var(--dt-text, #262626);
+}
+
+.desktop-capability {
+  display: block;
+  flex-shrink: 0;
+  color: inherit;
+}
+
+.desktop-capability-wrap--struck::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: var(--desktop-capability-size, 16px);
+  height: 1px;
+  background: currentColor;
+  transform: translate(-50%, -50%) rotate(-45deg);
+  pointer-events: none;
+}
+
+.desktop-capability-tooltip {
+  position: fixed;
+  transform: translate(-50%, -100%);
+  padding: 5px 8px;
+  border: 1px solid var(--dt-border, #e5e5e5);
+  border-radius: 6px;
+  background: var(--dt-raised, #fff);
+  color: var(--dt-text, #262626);
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  width: max-content;
+  max-width: min(420px, calc(100vw - 16px));
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.16);
+  pointer-events: none;
+  z-index: 100000;
+}
+
+.model-option.desktop-capability-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.desktop-capability-option .model-option-label {
+  flex: 1 0 auto;
+}
+
+.desktop-capability-option:is(:hover, :focus-visible, .is-selected) .desktop-capability-wrap {
+  color: var(--dt-text, #171717);
+}
+
+.desktop-default-model-picker .model-trigger {
+  border: 1px solid var(--dt-border, #d4d4d4);
+  border-radius: 6px;
+  padding: 6px 10px;
+  color: var(--dt-text, #262626);
+  background: var(--dt-raised, #fff);
+  max-width: 100%;
+}
+
+.desktop-default-model-picker .model-trigger:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.desktop-default-model-picker .model-menu {
+  top: calc(100% + 6px);
+  bottom: auto;
+  left: auto;
+  right: 0;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.model-row.desktop-default-model-picker {
+  width: auto;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.desktop-default-model-picker .model-select-wrap {
+  max-width: 100%;
+}
+
+.desktop-default-model-picker .model-value {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.desktop-default-model-picker .model-trigger:focus-visible,
+.desktop-capability-option:focus-visible {
+  outline: 2px solid var(--dt-text-dim, #737373);
+  outline-offset: -2px;
+}

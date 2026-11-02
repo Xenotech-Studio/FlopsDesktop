@@ -8424,6 +8424,8 @@ function ChatConversationPanel({
               selectedModelLabel={selectedModelLabel}
               options={effectiveModelOptions}
               modelPriceReference={modelPriceReference}
+              modelCapabilitiesMap={modelCapabilities}
+              modelThinkingStrengthsMap={modelThinkingStrengths}
               showModelPriceInDropdown={showModelPriceInDropdown}
               onSelect={handleSelectModel}
               extraClassName="model-row-empty"
@@ -9187,6 +9189,8 @@ function ChatConversationPanel({
                         selectedModelLabel={selectedModelLabel}
                         options={effectiveModelOptions}
                         modelPriceReference={modelPriceReference}
+                        modelCapabilitiesMap={modelCapabilities}
+                        modelThinkingStrengthsMap={modelThinkingStrengths}
                         showModelPriceInDropdown={showModelPriceInDropdown}
                         onSelect={handleSelectModel}
                       />

@@ -1,3 +1,4 @@
+import ModelPicker from "./ModelPicker.jsx";
 import ShortcutSettings from './ShortcutSettings.jsx';
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
@@ -212,6 +213,8 @@ export default function SettingsTab({
       window.location.reload();
     } catch (_e) {}
   }, []);
+
+  const [defaultModelMenuOpen, setDefaultModelMenuOpen] = useState(false);
 
   // BYOK「添加订阅 / 配置」弹窗：step=''(关) | 'pick'(选供应商) | 'new'(新建填 key) | 'manage'(管理已配置)
   const [addProviderStep, setAddProviderStep] = useState("");
@@ -733,21 +736,22 @@ export default function SettingsTab({
               </p>
               <div className="startup-toggle-row">
                 <label className="startup-toggle-label" htmlFor="default-model-select">更改默认模型</label>
-                <select
+                <ModelPicker
                   id="default-model-select"
-                  className="app-icon-select"
-                  aria-describedby="default-model-description"
-                  value={defaultModelOptions.some((option) => option.value === defaultModel) ? defaultModel : ""}
+                  describedBy="default-model-description"
+                  extraClassName="desktop-default-model-picker"
+                  isOpen={defaultModelMenuOpen}
+                  onOpenChange={setDefaultModelMenuOpen}
+                  selectedModel={defaultModel}
+                  selectedModelLabel={defaultModelOptions.find((option) => option.value === defaultModel)?.label
+                    || (defaultModelLoading ? "加载中…" : defaultModelOptions.length === 0 ? "暂无可用模型" : "请选择默认模型")}
+                  options={defaultModelOptions}
                   disabled={defaultModelLoading || defaultModelSaving || modelConfigForSettings == null || defaultModelOptions.length === 0 || !coreApi?.setModel}
-                  onChange={(e) => onDefaultModelChange(e.target.value)}
-                >
-                  {!defaultModelOptions.some((option) => option.value === defaultModel) ? (
-                    <option value="" disabled>{defaultModelLoading ? "加载中…" : defaultModelOptions.length === 0 ? "暂无可用模型" : "请选择默认模型"}</option>
-                  ) : null}
-                  {defaultModelOptions.map((option) => (
-                    <option key={option.value} value={option.value}>{option.label}</option>
-                  ))}
-                </select>
+                  modelCapabilitiesMap={modelConfigForSettings?.model_capabilities}
+                  modelThinkingStrengthsMap={modelConfigForSettings?.model_thinking_strengths}
+                  compactCapabilities={false}
+                  onSelect={onDefaultModelChange}
+                />
               </div>
               {defaultModelSaving ? <p className="settings-section-desc" role="status">保存中…</p> : null}
               {defaultModelError ? <p className="error-message settings-error" role="alert">{defaultModelError}</p> : null}

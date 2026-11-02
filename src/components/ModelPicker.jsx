@@ -1,5 +1,7 @@
-import React, { useEffect } from "react";
+import React, { useEffect, useLayoutEffect, useRef } from "react";
 import { useEscClaim } from "../lib/escClaimRegistry.js";
+
+import ModelCapabilityIcons from "./ModelCapabilityIcons.jsx";
 
 import { marketIdOf } from "../utils/models.js";
 
@@ -10,26 +12,84 @@ export default function ModelPicker({
   selectedModel,
   selectedModelLabel,
   options,
-  modelPriceReference,
+  modelPriceReference = {},
+  modelCapabilitiesMap = {},
+  modelThinkingStrengthsMap = {},
+  compactCapabilities = true,
+  disabled = false,
+  id,
+  describedBy,
   showModelPriceInDropdown,
   onSelect,
   extraClassName = "",
 }) {
+  const localMenuRef = useRef(null);
+  const pickerRef = menuRef || localMenuRef;
+  const triggerRef = useRef(null);
+  const listRef = useRef(null);
+  useLayoutEffect(() => {
+    const menu = listRef.current;
+    if (!isOpen || !menu) return;
+    // 设置页的菜单比触发按钮宽；把左右边缘限制在视口内。
+    menu.style.transform = "";
+    const bounds = menu.getBoundingClientRect();
+    const shift = bounds.left < 8 ? 8 - bounds.left
+      : bounds.right > window.innerWidth - 8 ? window.innerWidth - 8 - bounds.right : 0;
+    menu.style.transform = `translateX(${shift}px)`;
+  }, [isOpen, options]);
   useEscClaim(isOpen);
+  useEffect(() => {
+    if (disabled && isOpen) onOpenChange(false);
+  }, [disabled, isOpen, onOpenChange]);
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    const onPointerDown = (event) => {
+      if (!pickerRef.current?.contains(event.target)) onOpenChange(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [isOpen, onOpenChange, pickerRef]);
   useEffect(() => {
     if (!isOpen) return undefined;
     const onKeyDown = (event) => {
-      if (event.key === "Escape") onOpenChange(false);
+      if (event.key === "Escape") {
+        onOpenChange(false);
+        triggerRef.current?.focus();
+      }
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [isOpen, onOpenChange]);
 
+  const handleKeyDown = (event) => {
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    if (!isOpen) {
+      onOpenChange(true);
+      requestAnimationFrame(() => {
+        const rows = pickerRef.current?.querySelectorAll('[role="option"]');
+        rows?.[event.key === "ArrowUp" || event.key === "End" ? rows.length - 1 : 0]?.focus();
+      });
+      return;
+    }
+    const rows = Array.from(pickerRef.current?.querySelectorAll('[role="option"]') || []);
+    const current = rows.indexOf(document.activeElement);
+    const next = event.key === "Home" ? 0 : event.key === "End" ? rows.length - 1
+      : (current + (event.key === "ArrowDown" ? 1 : -1) + rows.length) % rows.length;
+    rows[next]?.focus();
+  };
   const rowClassName = `model-row${extraClassName ? ` ${extraClassName}` : ""}`;
   return (
     <div className={rowClassName}>
-      <div className="model-select-wrap" ref={menuRef}>
+      <div className="model-select-wrap" ref={pickerRef} onKeyDown={handleKeyDown}
+        onBlur={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget)) onOpenChange(false);
+        }}>
         <button
+          ref={triggerRef}
+          id={id}
+          aria-describedby={describedBy}
+          disabled={disabled}
           type="button"
           className="model-trigger"
           onClick={() => onOpenChange(!isOpen)}
@@ -45,8 +105,8 @@ export default function ModelPicker({
             <path d="M2.25 4.25L6 8L9.75 4.25" />
           </svg>
         </button>
-        {isOpen ? (
-          <div className="model-menu" role="listbox" aria-label="选择模型">
+        {isOpen && !disabled ? (
+          <div ref={listRef} className="model-menu" role="listbox" aria-label="选择模型">
             {options.map((model) => {
               const priceRef = modelPriceReference[marketIdOf(model.value)];
               const priceLine =
@@ -61,10 +121,22 @@ export default function ModelPicker({
                 <button
                   key={model.value}
                   type="button"
-                  className={`model-option${selectedModel === model.value ? " is-selected" : ""}${priceLine ? " has-price" : ""}`}
-                  onClick={() => onSelect(model.value)}
+                  className={`model-option desktop-capability-option${selectedModel === model.value ? " is-selected" : ""}${priceLine ? " has-price" : ""}`}
+                  role="option"
+                  aria-selected={selectedModel === model.value}
+                  onClick={() => {
+                    onSelect(model.value);
+                    onOpenChange(false);
+                    triggerRef.current?.focus();
+                  }}
                 >
                   <span className="model-option-label">{model.label}</span>
+                  <ModelCapabilityIcons
+                    capabilities={modelCapabilitiesMap?.[marketIdOf(model.value)]}
+                    supportedThinkingStrengths={modelThinkingStrengthsMap?.[marketIdOf(model.value)]}
+                    size={compactCapabilities ? 12 : 14}
+                    compact={compactCapabilities}
+                  />
                   {priceLine ? (
                     <span className="model-option-price">{priceLine}</span>
                   ) : null}
