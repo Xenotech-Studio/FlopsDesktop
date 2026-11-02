@@ -15,11 +15,12 @@ const cmd = (name, args = {}, ctx = user) => browser.execCommand(name, args, ctx
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function until(fn) { for (let i=0;i<150;i++) { if (await fn()) return; await wait(50); } throw Error('timeout'); }
 const inspect = `(() => ({
-  globals: Object.getOwnPropertyNames(window).filter(k => /flops|cobrowser/i.test(k)),
+  globals: Object.getOwnPropertyNames(window).filter(k => /flops|cobrowser/i.test(k)).sort(),
   refs: document.querySelectorAll('[data-flops-ref]').length,
   shield: !!document.getElementById('__flops_agent_shield__'),
   functions: [alert, confirm, prompt, HTMLMediaElement.prototype.play, HTMLMediaElement.prototype.pause, HTMLMediaElement.prototype.load].map(f => Function.prototype.toString.call(f))
 }))()`;
+const apiGlobals = ['__flopsReferenceBridge', 'flops'];
 let shell, control, server;
 app.on('window-all-closed', () => {});
 setTimeout(() => app.exit(2), 90000).unref();
@@ -45,12 +46,13 @@ app.whenReady().then(async () => {
   const page = webContents.getAllWebContents().find(w=>w.getURL()===base+'/normal');
   const clean = async label => {
     const result = await page.executeJavaScript(inspect);
-    assert.deepEqual(result,{globals:[],refs:0,shield:false,functions:native},label);
+    assert.deepEqual(result,{globals:apiGlobals,refs:0,shield:false,functions:native},label);
+    assert.deepEqual(await page.executeJavaScript('Object.keys(window.flops).sort()'), ['insertReference', 'showDocument', 'version']);
     console.log('PASS',label);
   };
-  await clean('ordinary manual page: zero globals/DOM markers, native functions');
+  await clean('ordinary manual page: minimal API only, zero DOM markers, native functions');
   const atStart = await page.executeJavaScript('startState');
-  assert.deepEqual(atStart.globals,[]); assert.deepEqual(atStart.functions,native);
+  assert.deepEqual(atStart.globals,apiGlobals); assert.deepEqual(atStart.functions,native);
   // A probe window may be occluded by the real desktop; allow its compositor to paint.
   page.setBackgroundThrottling(false);
   const capture = await Promise.race([
@@ -102,20 +104,20 @@ app.whenReady().then(async () => {
   await until(()=>page.executeJavaScript("!window.__flopsDialogInstalled"));
   await cmd('view.setVisible',{visible:true});
   await clean('remote dialog and cast stop restore native functions');
-  // First-time integration opt-in must remain reachable without exposing a default API.
+  // Discovery requires no site opt-in and must not create an execution grant.
   let menu;
   const build = Menu.buildFromTemplate;
   Menu.buildFromTemplate = template => { menu=template; return {popup(){}}; };
   try {
     page.emit('context-menu',{}, {editFlags:{}});
-    const enable=menu.find(item=>item.label==='为当前站点启用网页 API'); assert.ok(enable);
-    enable.click();
+    assert.equal(menu.some(item=>item.label==='为当前站点启用网页 API'), false);
   } finally { Menu.buildFromTemplate=build; }
   await until(()=>page.executeJavaScript("typeof window.flops?.insertReference==='function'"));
   assert.equal(await page.executeJavaScript('window.flops.version'),1);
   await cmd('navigate',{url:base+'/opt-in-reload'});
   assert.equal(await page.executeJavaScript('typeof window.flops.showDocument'),'function');
-  console.log('PASS explicit site opt-in and same-origin reload');
+  assert.deepEqual(settings.readWindowCloseSetting().cobrowserWebApiGrants || [], []);
+  console.log('PASS public API discovery and same-origin reload without granting execution');
   settings.writeWindowCloseSetting({cobrowserWebApiGrants:[{origin:base,scopes:['showDocument'],at:Date.now()}]});
   const granted=await cmd('navigate',{new_tab:true,url:base+'/granted'});
   const grantedPage=webContents.getAllWebContents().find(w=>w.getURL()===base+'/granted');
@@ -132,7 +134,7 @@ app.whenReady().then(async () => {
     const livePage=webContents.getAllWebContents().find(w=>w.getURL().startsWith('https://chatgpt.com/'));
     assert.ok(livePage,JSON.stringify(live));
     const result=await livePage.executeJavaScript(inspect);
-    assert.deepEqual(result.globals,[]); assert.equal(result.refs,0);
+    assert.deepEqual(result.globals,apiGlobals); assert.equal(result.refs,0); assert.equal(result.shield,false);
     assert.deepEqual(result.functions,native);
     const image = await Promise.race([livePage.capturePage().catch(()=>null),wait(2000).then(()=>null)]);
     if (image) fs.writeFileSync(path.join(profile,'chatgpt.png'),image.toPNG());

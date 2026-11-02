@@ -3944,12 +3944,6 @@ function buildPageContextMenu(win, params) {
     { label: "重新加载", accelerator: "CmdOrCtrl+R", registerAccelerator: false, click: () => reloadPage(win, false) },
     { label: "强制重新加载（忽略缓存）", accelerator: "Shift+CmdOrCtrl+R", registerAccelerator: false, click: () => reloadPage(win, true) },
   ];
-  if (/^https?:/.test(wc.getURL()) && !webApiEnabledForUrl(win, wc.getURL())) {
-    t.push({ label: "为当前站点启用网页 API", click: () => {
-      win._webApiOrigin = new URL(wc.getURL()).origin;
-      wc.send("browser:enableWebApi", WEB_API_JS(win._dialogNonce));
-    } });
-  }
   if (params.selectionText) {
     // 内容级引用入口：把选中文字连同多重锚点引用给 AI（browser_tab_selection）。
     t.push({ type: "separator" });
@@ -4248,7 +4242,8 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     const sources = [];
     if (!presentingConvForWindow(win.id) && !win._frameStream) sources.push(DEFER_PLAYBACK_JS);
     if (win._dialogUsers || win._frameStream || convs.get(win.ownerConversationId)?._agentCmdInFlight) sources.push(DIALOG_OVERRIDE_JS(win._dialogNonce));
-    const webApi = top && webApiEnabledForUrl(win, event.senderFrame.url);
+    // Discovery is public; method execution retains its own origin/scope checks.
+    const webApi = top && !!originOfUrl(event.senderFrame.url);
     event.returnValue = { isolated: newDocumentScripts(win).join(";\n"), source: sources.join(";\n"), webApi: webApi ? WEB_API_JS(win._dialogNonce) : "" };
   });
   try {
@@ -4542,14 +4537,6 @@ const MODIFIED_LINK_GESTURE_JS = `(() => {
  * interception are separately enabled by document-start policy or an action. */
 function newDocumentScripts(win) {
   return [COLOR_SCHEME_DEFAULT_JS, MODIFIED_LINK_GESTURE_JS];
-}
-
-function webApiEnabledForUrl(win, url) {
-  try {
-    const origin = new URL(url).origin;
-    if (!/^https?:/.test(url)) return false;
-    return win._webApiOrigin === origin || settings.normalizeWebApiGrants(settings.readWindowCloseSetting().cobrowserWebApiGrants).some(g => g.origin === origin && g.scopes.length);
-  } catch { return false; }
 }
 
 /** 经 CDP 把脚本注册到「之后创建的每个文档」。**全部确认注册**才返回 true 并记下时刻。
@@ -5487,7 +5474,7 @@ const DIALOG_OVERRIDE_JS = (nonce) => `(function () {
 
 // ── 网页 → 外壳：window.flops.showDocument ────────────────────────────────────
 /** 注入到**页面主世界**、只装在顶层 frame 的公开 API。
- *  已授权 origin 由 preload 在 document-start 启用；首次使用需用户从站点菜单显式启用。
+ *  普通 HTTP(S) 顶层网页由 preload 在 document-start 安装；调用时仍按 origin/scope 授权。
  *
  *  形状照 LSP 的 window/showDocument：
  *      window.flops.showDocument({ uri | path, deviceId?, selection? })

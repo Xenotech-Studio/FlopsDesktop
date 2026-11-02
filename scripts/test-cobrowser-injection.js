@@ -131,7 +131,7 @@ function inspect(wc) {
     `({ href: location.href, flops: !!window.flops, dlg: !!window.__flopsDialogInstalled, cs: !!document.querySelector('meta[name="color-scheme"]'), globals: Object.getOwnPropertyNames(window).filter(k => /flops|cobrowser/i.test(k)), atStart: window.__atStart })`,
   );
 }
-const injectedEarly = (i) => !!(i && !i.flops && !i.dlg && i.cs && i.atStart && !i.atStart.flops && !i.atStart.dlg);
+const injectedEarly = (i) => !!(i && i.flops && !i.dlg && i.cs && i.atStart && i.atStart.flops && !i.atStart.dlg);
 const cmd = (command, args) => browserView.execCommand(command, args, ctx);
 
 app
@@ -425,7 +425,7 @@ app
         await waitLoaded(wc);
         const i = await inspect(wc);
         check("S3 external loadURL: not clobbered by bootstrap target", i.href === `${base}/s3-external`, i.href);
-      check("S3 external loadURL: utilities isolated, public API absent", !i.flops && !i.dlg && i.cs, JSON.stringify(i));
+      check("S3 external loadURL: utilities isolated, public API present", i.flops && !i.dlg && i.cs, JSON.stringify(i));
       }
     }
 
@@ -477,7 +477,7 @@ app
         await waitLoaded(wc);
         const i = await inspect(wc);
         check("S7 external loadURL after blank: not clobbered", i.href === `${base}/s7-external`, i.href);
-      check("S7 external loadURL after blank: utilities isolated, public API absent", !i.flops && !i.dlg && i.cs, JSON.stringify(i));
+      check("S7 external loadURL after blank: utilities isolated, public API present", i.flops && !i.dlg && i.cs, JSON.stringify(i));
       }
     }
 

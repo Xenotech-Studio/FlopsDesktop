@@ -153,5 +153,4 @@ if (process.isMainFrame) {
     void webFrame.executeJavaScript(source).catch(() => {});
   };
   enableWebApi(policy?.webApi);
-  ipcRenderer.on('browser:enableWebApi', (_event, source) => enableWebApi(source));
 }
