@@ -4,6 +4,7 @@ import BookmarkFolderIcon from "./BookmarkFolderIcon";
 import { normalizeBookmarkUrl } from "../../main/cobrowserBookmarkUrl";
 import CobrowserSettingsModal from "./CobrowserSettingsModal.jsx";
 import CobrowserProxyFailures from './CobrowserProxyFailures';
+import CobrowserDataPanel from './CobrowserDataPanel';
 
 /**
  * 内建浏览器「chrome view」的渲染根。
@@ -453,6 +454,11 @@ export default function CobrowserChromeRoot() {
 
   if (!present) return styleTag;
 
+  if (mode === 'data' || mode === 'site') {
+    let currentOrigin = '';
+    try { if (mode === 'site') currentOrigin = new URL(present?.activePage?.url).origin; } catch {}
+    return <>{styleTag}<CobrowserDataPanel key={`${mode}:${present?.openRevision}`} bridge={bridge} currentOrigin={currentOrigin} onClose={dismiss} /></>;
+  }
   if (mode === "settings") {
     // 复用外壳同款设置弹窗（零改动）：暗底只覆盖浏览器视口——本 view 已是整块视口尺寸。
     return (
@@ -580,6 +586,8 @@ export default function CobrowserChromeRoot() {
           </span>
         </div>
         <div className="cbchrome-sep" />
+        <button type="button" className="cbchrome-item" onClick={() => bridge.setMode('site')}>当前网站数据…</button>
+        <button type="button" className="cbchrome-item" onClick={() => bridge.setMode('data')}>浏览数据管理…</button>
         <button type="button" className="cbchrome-item" onClick={() => openSettings("")}>
           设置…
         </button>

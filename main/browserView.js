@@ -38,6 +38,52 @@ const {
   nativeTheme,
 } = require("electron");
 const settings = require("./settings");
+const { createDataManager, originOf: dataOrigin } = require('./cobrowserData');
+let dataInspector = null;
+const browserData = createDataManager({
+  session: () => session.fromPartition(BROWSER_PARTITION),
+  userData: app.getPath('userData'),
+  tabs: () => [...windows.values()].filter(w => !w.view.webContents.isDestroyed()).map(w => ({ id: w.id, url: w.view.webContents.getURL() })),
+  measure: async origin => {
+    if (!dataInspector || dataInspector.webContents.isDestroyed()) {
+      dataInspector = new WebContentsView({ webPreferences: { partition: BROWSER_PARTITION, sandbox: true, contextIsolation: true, nodeIntegration: false } });
+      dataInspector.webContents.debugger.attach('1.3');
+    }
+    // No loadURL: query storage without contacting the website.
+    const query = async (method, params) => {
+      let timer;
+      try { return await Promise.race([dataInspector.webContents.debugger.sendCommand(method, params), new Promise((_, reject) => { timer = setTimeout(() => reject(Error('storage query timeout')), 2500); })]); }
+      finally { clearTimeout(timer); }
+    };
+    const result = await query('Storage.getUsageAndQuota', { origin });
+    const breakdown = (result.usageBreakdown || []).map(x => ({ type: x.storageType, bytes: x.usage }));
+    try {
+      const local = await query('DOMStorage.getDOMStorageItems', { storageId: { securityOrigin: origin, isLocalStorage: true } });
+      breakdown.push({ type: 'LocalStorage（UTF-16 估算）', bytes: (local.entries || []).reduce((n, pair) => n + pair.reduce((s, x) => s + String(x).length * 2, 0), 0) });
+    } catch { breakdown.push({ type: 'LocalStorage', bytes: null }); }
+    breakdown.push({ type: 'SessionStorage / 活跃 Blob', bytes: null });
+    return { usage: result.usage, breakdown };
+  },
+  clearSessionStorage: async origin => {
+    for (const w of windows.values()) {
+      const wc = w.view.webContents;
+      if (wc.isDestroyed() || !wc.mainFrame.framesInSubtree.some(frame => dataOrigin(frame.url) === origin)) continue;
+      if (!ensureDebugger(w)) throw Error('无法验证 SessionStorage');
+      const storageId = { securityOrigin: origin, isLocalStorage: false };
+      await cdpBounded(w, 'DOMStorage.clear', { storageId });
+      const result = await cdpBounded(w, 'DOMStorage.getDOMStorageItems', { storageId });
+      if (result.entries?.length) throw Error('SessionStorage 已被重新写入');
+    }
+  },
+  trash: file => shell.trashItem(file),
+  legacyInUse: async file => {
+    if (electronWebContents.getAllWebContents().some(wc => wc.session.getStoragePath() === file)) return true;
+    if (process.platform !== 'darwin') return true;
+    const { spawnSync } = require('node:child_process');
+    const result = spawnSync('/usr/sbin/lsof', ['-t', '+D', file], { encoding: 'utf8', timeout: 5000 });
+    return !!result.error || result.status !== 1 || !!result.stdout.trim() || !!result.stderr.trim();
+  },
+});
 const conversationAudioRegistry = require("./conversationAudioRegistry");
 const { insertRelative, alignLocalOrder } = require('./cobrowserTabOrder');
 let tabInsertionSequence = 0;
@@ -2651,7 +2697,7 @@ function destroyCornerMasks() {
  *  chrome root 直接拿到 window.flopsCore（缩放/设置数据复用现有 API），无需另造桥。 */
 const CHROME_ROUTE_HASH = "cobrowser-chrome";
 const CHROME_MENU_W = 240;
-const CHROME_MENU_BASE_H = 88; // ⋮ 菜单：缩放一行 + 分隔线 + 设置…
+const CHROME_MENU_BASE_H = 160; // 缩放、当前站点、数据管理、设置
 // 代理下拉是固定三项（直连 / 走代理 / 自动切换）+ 分隔线 + 「设置…」：
 // 3×30 + 9 + 30 + 上下 padding —— 这条 view 是透明的，覆盖多大就吃多大点击，不能给多。
 const CHROME_PROXY_H = 3 * 30 + 9 + 30 + 12;
@@ -3241,7 +3287,7 @@ function raiseChromeView() {
 
 /** 菜单矩形：右上角、上移探出视口顶；settings 矩形 = 整块视口。 */
 function chromeBoundsFor(rect, mode) {
-  if (mode === "settings") {
+  if (["settings", "data", "site", "permissions"].includes(mode)) {
     return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
   }
   const desiredW = mode === "proxyFailures" ? 400 : mode === "bookmark" ? CHROME_BOOKMARK_W : mode === "bookmarks" ? CHROME_BOOKMARKS_W : CHROME_MENU_W;
@@ -3285,7 +3331,7 @@ function showChromeView(gkey, mode) {
   ensureChromeView();
   chromeView.openRevision = (chromeView.openRevision || 0) + 1;
   if (gkey) chromeView.gkey = gkey;
-  chromeView.mode = ["settings", "proxy", "proxyFailures", "bookmark", "bookmarks"].includes(mode) ? mode : "menu";
+  chromeView.mode = ["settings", "data", "site", "permissions", "proxy", "proxyFailures", "bookmark", "bookmarks"].includes(mode) ? mode : "menu";
   chromeView.visible = true;
   chromeView.orderDirty = true;
   applyBounds(); // 由 applyBounds 据当前上屏视口贴 bounds + 提层
@@ -3316,7 +3362,7 @@ function toggleChromeView(gkey, mode) {
 function chromeSetMode(mode, page) {
   if (!chromeView.view || !chromeView.visible) return;
   chromeView.openRevision = (chromeView.openRevision || 0) + 1;
-  chromeView.mode = ["settings", "proxy", "proxyFailures", "bookmark", "bookmarks"].includes(mode) ? mode : "menu";
+  chromeView.mode = ["settings", "data", "site", "permissions", "proxy", "proxyFailures", "bookmark", "bookmarks"].includes(mode) ? mode : "menu";
   if (chromeView.mode === "settings") chromeView.settingsPage = String(page || "");
   chromeView.orderDirty = true;
   applyBounds();
@@ -8639,6 +8685,12 @@ async function runCommand(command, a, gkey, ctx) {
  *  见下面 finally 里「视图跟随」那一段，那是 conv.followAgent 唯一的执行点。
  */
 async function execCommand(command, args, ctx) {
+  const end = ctx?.origin === 'agent' ? browserData.beginAgent() : () => {};
+  try { return await execCommandWithoutMaintenance(command, args, ctx); }
+  finally { end(); }
+}
+
+async function execCommandWithoutMaintenance(command, args, ctx) {
   const a = args && typeof args === "object" ? args : {};
   const c = ctx && typeof ctx === "object" ? ctx : {};
   const origin = c.origin === "agent" ? "agent" : "user";
@@ -8987,6 +9039,20 @@ function registerIpcHandlers(ipcMain) {
     if (event.sender !== chromeView.view?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false };
     sendChromePresent();
     return { ok: true };
+  });
+  ipcMain.handle('cobrowserChrome:data', async (event, request) => {
+    if (event.sender !== chromeView.view?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false, error: 'forbidden' };
+    try {
+      const action = request?.operation;
+      let result;
+      if (action === 'list') result = await browserData.inventory();
+      else if (action === 'disk') result = await browserData.disk();
+      else if (action === 'prepare') result = browserData.prepare(request);
+      else if (action === 'commit') result = await browserData.commit(request.token);
+      else if (action === 'cancel') result = browserData.cancel(request.token);
+      else return { ok: false, error: 'unsupported' };
+      return { ok: true, result };
+    } catch { return { ok: false, error: '操作未完成：可能仍有 agent 操作、数据正在使用或接口不可用。部分清理可能已生效；请刷新检查，不要假定已全部清空。' }; }
   });
   ipcMain.handle('cobrowserChrome:addProxyConditions', async (event, payload) => {
     if (event.sender !== chromeView.view?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false };

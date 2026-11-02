@@ -10,6 +10,7 @@ const VARIANT_TTL = 24 * 60 * 60 * 1000;
 let variants;
 function registry() {
   if (!variants) {
+    try { fs.chmodSync(path.join(app.getPath('userData'), 'site-icon-variants.json'), 0o600); } catch {}
     try { variants = JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'site-icon-variants.json'), 'utf8')); } catch { variants = {}; }
   }
   return variants;
@@ -29,7 +30,11 @@ function rememberVariants(page, urls, themeUrls, scheme = 'dark') {
   for (const key of keys.slice(0, Math.max(0, keys.length - 1000))) delete records[key];
   clearTimeout(rememberVariants.timer);
   rememberVariants.timer = setTimeout(() => {
-    try { fs.writeFileSync(path.join(app.getPath('userData'), 'site-icon-variants.json'), JSON.stringify(records)); } catch {}
+    try {
+      const file = path.join(app.getPath('userData'), 'site-icon-variants.json');
+      fs.writeFileSync(file, JSON.stringify(records), { mode: 0o600 });
+      fs.chmodSync(file, 0o600);
+    } catch {}
   }, 250);
   rememberVariants.timer.unref();
 }

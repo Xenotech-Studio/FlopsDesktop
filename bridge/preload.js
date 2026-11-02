@@ -478,6 +478,7 @@ contextBridge.exposeInMainWorld("flopsCore", {
 // （开发者工具那一组入口已撤：F12 开关 + devtools 自带 Dock side 菜单已经够用。）
 // 缩放/设置数据仍复用 window.flopsCore 现有 API，不在这里重复。
 contextBridge.exposeInMainWorld("cobrowserChrome", {
+  data: request => ipcRenderer.invoke('cobrowserChrome:data', request),
   onPresent: (cb) => {
     const listener = (_e, data) => {
       try {
