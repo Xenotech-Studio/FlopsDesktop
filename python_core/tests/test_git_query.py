@@ -156,6 +156,31 @@ class GitQueryTests(unittest.TestCase):
         result = self.service.query({'repo_path': str(self.repo), 'cmds': [{'args': ['status']}]}, Path, lambda: True)
         self.assertTrue(result['cancelled'])
 
+    def test_failed_executable_invalidates_and_next_request_rediscovers(self):
+        environment = self.service.environments['native']
+        with patch.object(self.service, '_run', side_effect=OSError('bad executable')):
+            with self.assertRaisesRegex(GitEnvironmentError, '失效'):
+                self.query([{'args': ['status']}])
+        self.assertIsNone(environment._cached)
+        with patch.object(environment, '_probe', return_value=self.value) as probe:
+            self.assertTrue(self.query([{'args': ['status']}])['ok'])
+            probe.assert_called_once()
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX process-group cancellation')
+    def test_running_query_cancellation_stops_its_children(self):
+        executable = self.root / 'slow-git'
+        executable.write_text('#!/bin/sh\nsleep 10\n')
+        executable.chmod(0o700)
+        self.service.environments['native']._cached = dict(self.value, git=str(executable))
+        cancelled = threading.Event()
+        timer = threading.Timer(.05, cancelled.set)
+        timer.start()
+        started = time.monotonic()
+        result = self.service.query({'repo_path': str(self.repo), 'cmds': [{'args': ['status']}]}, Path, cancelled.is_set)
+        timer.join()
+        self.assertTrue(result['cancelled'])
+        self.assertLess(time.monotonic() - started, 2)
+
     def test_dependencies_and_immutable_diff(self):
         subprocess.run(['git', '-C', str(self.repo), 'add', '.'], check=True)
         subprocess.run(['git', '-C', str(self.repo), '-c', 'user.name=Test', '-c', 'user.email=test@example.test',
