@@ -37,7 +37,7 @@ const { warmupMacosFilesystemPrivacyProbes } = require("./main/macosFilesystemPr
 const forceDisableGpuAccel = Boolean(settings.readWindowCloseSetting().forceDisableGpuAccel);
 if (forceDisableGpuAccel) {
   app.disableHardwareAcceleration();
-} else {
+} else if (process.platform === "darwin") {
   app.commandLine.appendSwitch("ignore-gpu-blocklist");
   app.commandLine.appendSwitch("enable-gpu-rasterization");
   app.commandLine.appendSwitch("enable-oop-rasterization");
@@ -952,7 +952,17 @@ function rebuildTrayMenu(isRuntimeRunning) {
   ]);
 }
 
+// 托盘当前已应用的状态。轮询每 2 秒调一次这里，若无条件 setImage + rebuildTrayMenu，
+// Windows 上会持续触发外壳 UI 重绘，表现为整个应用窗口周期性掉帧。
+// 只在状态（运行中 / 悬浮球开关）真正变化时才重建图标与菜单。
+let trayStateToken = null;
+
 function ensureTrayVisible(isRuntimeRunning) {
+  const floatBallOn = settings.readWindowCloseSetting().floatBallEnabled === true;
+  const token = `${isRuntimeRunning ? "running" : "stopped"}|fb=${floatBallOn ? 1 : 0}`;
+  if (trayStateToken === token) return;
+  trayStateToken = token;
+
   if (!isRuntimeRunning) {
     destroyTray();
     return;
