@@ -7474,6 +7474,15 @@ html[data-theme="dark"] .cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scr
    position:static（cowriter-desktop.css，同为 (0,3,0) 且晚于 app.css 加载）——横向滚时它会随标签
    滚走。这里用 4 类选择器 (0,4,0) 稳压过去；灰底由 --combo 那条规则提供。 */
 .cobrowser-group-host { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; width: 100%; height: 100%; }
+/* The group wrapper breaks shell > .cowriter-doc-pane (cowriter-desktop.css).
+   Both branches must inherit its flex sizing explicitly. display:contents on the
+   ordinary branch changes the box tree, NOT CSS child-selector matching. */
+.cobrowser-group-host > .cowriter-doc-pane,
+.cobrowser-group-host > .cobrowser-ordinary-branch > .cowriter-doc-pane {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+}
 .cobrowser-bar .cobrowser-tabs-track .cobrowser-lead-controls {
   display: flex; align-items: center; flex: 0 0 auto; position: sticky; left: 0; z-index: 5;
   background: var(--bg-secondary, #f3f4f6); border-radius: 8px; gap: 2px;

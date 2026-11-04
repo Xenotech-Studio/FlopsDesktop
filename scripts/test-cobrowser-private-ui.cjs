@@ -18,6 +18,23 @@ function load(file) {
 const { default: Pane, PrivateGroupToggle } = load('CobrowserPrivatePane.jsx');
 const component = fs.readFileSync(path.join(dir, 'CobrowserPrivatePane.jsx'), 'utf8');
 const ordinary = fs.readFileSync(path.join(dir, 'CobrowserPane.jsx'), 'utf8').split('function OrdinaryCobrowserPane(')[1];
+for (const [branch, selector] of [
+  ['private', '.cobrowser-group-host > .cowriter-doc-pane'],
+  ['ordinary', '.cobrowser-group-host > .cobrowser-ordinary-branch > .cowriter-doc-pane'],
+]) test(`${branch}: wrapped pane explicitly fills group height without the old shell child selector`, () => {
+  const postcss = require('postcss');
+  const css = postcss.parse(fs.readFileSync(path.join(dir, '../app.css'), 'utf8'));
+  let matched = false;
+  css.walkRules(rule => {
+    if (!rule.selectors.includes(selector)) return;
+    const values = Object.fromEntries(rule.nodes.filter(n => n.type === 'decl').map(n => [n.prop, n.value]));
+    assert.equal(values.flex, '1 1 0');
+    assert.equal(values['min-height'], '0');
+    assert.equal(values['min-width'], '0');
+    matched = true;
+  });
+  assert(matched, `missing sizing for ${branch} branch`);
+});
 test('hidden ordinary dialogs neither steal focus nor consume private Escape keys', () => {
   assert(ordinary.includes('if (!paneActive || !dialogKey) return;'));
   assert(ordinary.includes('if (!paneActive || !dialogKey) return undefined;'));
