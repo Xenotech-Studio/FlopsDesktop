@@ -1,0 +1,64 @@
+{
+  "package": "release/icon-validation/FlopsDesktop-0.4.2-mac.zip",
+  "CFBundleIconFile": "icon.icns",
+  "packagedIconEqualsAssets": true,
+  "sha256": "1817c252541e20ea337aca48f96c7b21c591049b99dc3538811a15a171c2edbf",
+  "decodedIcnsSizes": [
+    [
+      512,
+      512,
+      2
+    ],
+    [
+      512,
+      512,
+      1
+    ],
+    [
+      256,
+      256,
+      2
+    ],
+    [
+      256,
+      256,
+      1
+    ],
+    [
+      128,
+      128,
+      2
+    ],
+    [
+      128,
+      128,
+      1
+    ],
+    [
+      64,
+      64,
+      1
+    ],
+    [
+      32,
+      32,
+      2
+    ],
+    [
+      32,
+      32,
+      1
+    ],
+    [
+      16,
+      16,
+      2
+    ],
+    [
+      16,
+      16,
+      1
+    ]
+  ],
+  "signed": false
+}

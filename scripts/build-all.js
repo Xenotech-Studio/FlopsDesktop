@@ -86,7 +86,7 @@ if (target === "desktop") {
   runNodeScript("build-runtime.js");
   runNodeScript("write-bundled-manifest.js");
   runRendererBuild();
-  runNodeScript("generate-icon-ico.js");
+  runNodeScript("generate-app-icons.js");
   runDesktopBuild();
   process.exit(0);
 }
@@ -95,7 +95,7 @@ if (target === "quick") {
   runNodeScript("build-runtime.js");
   runNodeScript("write-bundled-manifest.js");
   runRendererBuild();
-  runNodeScript("generate-icon-ico.js");
+  runNodeScript("generate-app-icons.js");
   runDesktopBuild({ quick: true });
   process.exit(0);
 }
@@ -105,7 +105,7 @@ if (target === "desktop-mac-x64") {
   runNodeScript("build-runtime.js");
   runNodeScript("write-bundled-manifest.js");
   runRendererBuild();
-  runNodeScript("generate-icon-ico.js");
+  runNodeScript("generate-app-icons.js");
   runDesktopBuild({ macElectronArch: "x64" });
   process.exit(0);
 }

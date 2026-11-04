@@ -19,7 +19,8 @@
     "cli:build-upload": "node ./scripts/build-cli-upload.js",
     "build:install": "node ./scripts/build-and-install.js",
     "builded:install": "node ./scripts/install-silent.js",
-    "prebuild-deps": "powershell -ExecutionPolicy Bypass -File ./scripts/pre-download-builder-deps.ps1"
+    "prebuild-deps": "powershell -ExecutionPolicy Bypass -File ./scripts/pre-download-builder-deps.ps1",
+    "generate-app-icons": "node scripts/generate-app-icons.js"
   },
   "dependencies": {
     "@codemirror/commands": "^6.10.4",
@@ -63,16 +64,17 @@
     "yjs": "^13.6.15"
   },
   "devDependencies": {
-    "@electron/fuses": "^1.8.0",
     "@babel/core": "^7.29.0",
     "@babel/preset-env": "^7.29.0",
     "@babel/preset-react": "^7.28.5",
+    "@electron/fuses": "^1.8.0",
     "babel-loader": "^10.0.0",
     "css-loader": "^7.1.3",
     "electron": "45.0.0",
     "electron-builder": "^26.0.12",
     "form-data": "^4.0.0",
     "html-webpack-plugin": "^5.6.6",
+    "sharp": "0.34.5",
     "style-loader": "^4.0.0",
     "to-ico": "^1.1.5",
     "wait-on": "^9.0.4",
@@ -125,7 +127,8 @@
       "identity": "CAB14B72C96070944B0DB28A01452A05B9F4D923",
       "hardenedRuntime": true,
       "entitlements": "secrets/entitlements.mac.plist",
-      "notarize": true
+      "notarize": true,
+      "icon": "assets/icon.icns"
     },
     "win": {
       "icon": "assets/icon.ico",

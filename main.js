@@ -524,36 +524,19 @@ const TRAY_ICON_PATH = path.join(ASSETS_DIR, "tray-icon.png");
 const TRAY_ICON_LINED_PATH = path.join(ASSETS_DIR, "icon-thin.png");
 const TRAY_ICON_SIZE = process.platform === "darwin" ? 20 : 48;
 
-const APP_ICON_LABELS = {
-  "tray-icon": "默认",
-  "icon-alt": "彩色",
-  "icon-thin": "细体无边框",
-};
-
+// 保留 tray-icon 设置 ID，兼容已保存的默认选项；窗口图标使用 iOS 同款源图。
+const APP_ICON_PATH = path.join(ASSETS_DIR, "icon.png");
 function getAppIconOptions() {
-  const options = [];
-  try {
-    if (!fs.existsSync(ASSETS_DIR)) return options;
-    const names = fs.readdirSync(ASSETS_DIR);
-    for (const name of names) {
-      if (!/\.png$/i.test(name)) continue;
-      const id = name.replace(/\.png$/i, "");
-      const fullPath = path.join(ASSETS_DIR, name);
-      if (!fs.existsSync(fullPath)) continue;
-      options.push({ id, label: APP_ICON_LABELS[id] || id, path: fullPath });
-    }
-  } catch (_e) {}
-  if (options.length === 0) {
-    options.push({ id: "tray-icon", label: "默认", path: TRAY_ICON_PATH });
-  }
-  return options;
+  return [
+    { id: "tray-icon", label: "默认", path: APP_ICON_PATH },
+    { id: "icon-thin", label: "细体无边框", path: TRAY_ICON_LINED_PATH },
+  ].filter(option => fs.existsSync(option.path));
 }
 
 function getSelectedIconPath() {
   const setting = settings.readWindowCloseSetting();
-  const options = getAppIconOptions();
-  const found = options.find((o) => o.id === setting.appIcon);
-  return found ? found.path : TRAY_ICON_PATH;
+  const found = getAppIconOptions().find(option => option.id === setting.appIcon);
+  return found ? found.path : APP_ICON_PATH;
 }
 
 /**
@@ -636,13 +619,11 @@ function windowsTrayUsesDarkTaskbar() {
 
 /**
  * 托盘位图：设置「默认」或「细体无边框」时都使用 icon-thin.png（存在时）。
- * 窗口图标仍用 getSelectedIconPath()（默认仍显示粗线稿、细体仍显示细线稿）。
+ * 窗口图标仍用 getSelectedIconPath()（默认显示 iOS 白底图标、细体仍显示透明细线稿）。
  */
 function getEffectiveTrayIconPath() {
-  const setting = settings.readWindowCloseSetting();
   const basePath = getSelectedIconPath();
-  const useLinedTray = setting.appIcon === "tray-icon" || setting.appIcon === "icon-thin";
-  if (useLinedTray && fs.existsSync(TRAY_ICON_LINED_PATH)) {
+  if (fs.existsSync(TRAY_ICON_LINED_PATH)) {
     return TRAY_ICON_LINED_PATH;
   }
   return basePath;
@@ -654,8 +635,6 @@ function getEffectiveTrayIconPath() {
  */
 function windowsTrayMonochromeTint(resizedImg) {
   if (process.platform !== "win32") return resizedImg;
-  const winSettings = settings.readWindowCloseSetting();
-  if (winSettings.appIcon !== "tray-icon" && winSettings.appIcon !== "icon-thin") return resizedImg;
   const preferLightGlyph = windowsTrayUsesDarkTaskbar();
   const size = resizedImg.getSize();
   const width = size.width;
@@ -733,10 +712,7 @@ function makeTrayImage(isRunning) {
     out = nativeImage.createFromDataURL(dataUrl);
   }
   if (out && process.platform === "darwin" && typeof out.setTemplateImage === "function") {
-    const s = settings.readWindowCloseSetting();
-    if (s.appIcon === "tray-icon" || s.appIcon === "icon-thin") {
-      out.setTemplateImage(true);
-    }
+    out.setTemplateImage(true);
   }
   return out;
 }
