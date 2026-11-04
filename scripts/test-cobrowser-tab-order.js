@@ -64,7 +64,7 @@ async function commandChecks() {
   conv.windowIds = ['a', 'b', 'c', 'd', 'e']; conv.activeWindowId = 'c';
   let serial = 0;
   const publications = [];
-  Object.assign(sandbox, { alignLocalOrder, selfExecutorId: 'device',
+  Object.assign(sandbox, { alignLocalOrder, selfExecutorId: 'device', historyIntent: win => win,
     GLOBAL_GROUP: '__global__', HOME_URL: 'flops://newtab',
     normalizeUrl: x => x, homePageUrl: () => 'flops://newtab',
     crypto: { randomBytes: () => ({ toString: () => (++serial).toString(16).padStart(16, '0') }) },

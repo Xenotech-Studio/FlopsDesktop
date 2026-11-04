@@ -594,7 +594,7 @@ export default function CobrowserChromeRoot() {
         <button type="button" className="cbchrome-item" onClick={() => bridge.setMode('site')}>当前网站数据…</button>
         <button type="button" className="cbchrome-item" onClick={() => bridge.setMode('data')}>浏览数据管理…</button>
         <button type="button" className="cbchrome-item" onClick={() => bridge.setMode('history')}>浏览历史…</button>
-        <button type="button" className="cbchrome-item" title={privateError || '在独立本机窗口中打开，共享临时会话'} onClick={async () => {
+        <button type="button" className="cbchrome-item" title={privateError || '在本对话打开仅本机可见的无痕标签组'} onClick={async () => {
           try { const result = await bridge.openPrivate(); setPrivateError(result?.ok ? '' : '无法打开无痕，请重试'); }
           catch { setPrivateError('无法打开无痕，请重试'); }
         }}>{privateError || '新建无痕标签…'}</button>

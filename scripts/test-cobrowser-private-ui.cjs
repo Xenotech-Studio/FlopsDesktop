@@ -1,0 +1,60 @@
+'use strict';
+// Render real React components to strings; no DOM browser, Electron or network.
+const test = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
+const React = require('react'), { renderToStaticMarkup } = require('react-dom/server'), babel = require('@babel/core');
+const dir = path.join(__dirname, '../src/components');
+function load(file) {
+  const code = babel.transformSync(fs.readFileSync(path.join(dir, file), 'utf8'), { configFile: false, babelrc: false,
+    presets: [['@babel/preset-env', { targets: { node: 'current' } }], '@babel/preset-react'] }).code;
+  const module = { exports: {} };
+  vm.runInNewContext(code, { module, exports: module.exports, require: id => {
+    if (id === './ModeSwitchIcon') return load('ModeSwitchIcon.jsx');
+    if (id === './LeftPaneLeadControls') return { __esModule: true, default: () => React.createElement('span', { 'data-mode-switcher': true }) };
+    if (id.startsWith('../lib/')) return {};
+    return require(id);
+  } });
+  return module.exports;
+}
+const { default: Pane, PrivateGroupToggle } = load('CobrowserPrivatePane.jsx');
+const component = fs.readFileSync(path.join(dir, 'CobrowserPrivatePane.jsx'), 'utf8');
+const ordinary = fs.readFileSync(path.join(dir, 'CobrowserPane.jsx'), 'utf8').split('function OrdinaryCobrowserPane(')[1];
+test('hidden ordinary dialogs neither steal focus nor consume private Escape keys', () => {
+  assert(ordinary.includes('if (!paneActive || !dialogKey) return;'));
+  assert(ordinary.includes('if (!paneActive || !dialogKey) return undefined;'));
+  assert(ordinary.includes('if (!paneActive || !showDocCardVisible) return undefined;'));
+  assert(ordinary.includes('[paneActive, dialogKey]'));
+});
+test('no private tabs means no switcher; icon has no visible label but is accessible', () => {
+  assert.equal(renderToStaticMarkup(React.createElement(PrivateGroupToggle, { available: false })), '');
+  for (const selected of [false, true]) {
+    const html = renderToStaticMarkup(React.createElement(PrivateGroupToggle, { available: true, selected, command() {} }));
+    assert(html.includes('aria-label="当前：')); assert(html.includes('<svg')); assert(!html.includes('>普通浏览<')); assert(!html.includes('>无痕浏览<'));
+  }
+});
+test('private tab branch orders mode switcher, group switcher and tabs; enhanced warning stays visible', () => {
+  const state = { selected: true, enhanced: true, tabs: [{ id: 'private-id', title: 'PRIVATE-TITLE', url: 'https://private.invalid' }], active: 'private-id', permissions: { requests: [], labels: {} } };
+  const html = renderToStaticMarkup(React.createElement(Pane, { group: { state, command() {}, viewportRef: { current: null } }, paneProps: {},
+    toggle: React.createElement(PrivateGroupToggle, { available: true, selected: true, command() {} }) }));
+  assert(html.indexOf('data-mode-switcher') < html.indexOf('cobrowser-group-toggle'));
+  assert(html.indexOf('cobrowser-group-toggle') < html.indexOf('PRIVATE-TITLE'));
+  assert(html.includes('当前不保证 agent 不可见')); assert(html.includes('新建无痕标签'));
+  assert(!html.includes('data-cobrowser-tab')); assert(!html.includes('draggable="true"'));
+});
+for (const mode of ['private-only','mixed','switching']) {
+  test(`${mode}: ordinary flat navigation snapshot only contains allTabs`, () => {
+    assert.match(ordinary, /keys: allTabs.map\(\(t\) => t.globalId\)/);
+    assert(!ordinary.includes('state.tabs')); assert(!ordinary.includes('privateId'));
+  });
+  test(`${mode}: private UI has no relay, ordinary reducer, drag or reference output`, () => {
+    for (const forbidden of ['sendCmd(', 'relayTo(', 'allTabs', 'onInsertRef=', 'onInsertExternalReference=', 'dataTransfer.', 'console.log(', 'localStorage.', 'lsSet(']) {
+      // allTabs is mentioned only in the design comment, never as an expression.
+      if (forbidden === 'allTabs') assert(!/\ballTabs\s*[.(=]/.test(component));
+      else assert(!component.includes(forbidden), forbidden);
+    }
+  });
+  test(`${mode}: UI uses private IPC only, geometry is versioned and unmount only hides`, () => {
+    assert(component.includes('window.cobrowserPrivate')); assert(component.includes("action: 'unbind'"));
+    assert(component.includes('sequence: ++sequence.current')); assert(!component.includes("action: 'dispose'"));
+    assert(!component.includes('flopsCore'));
+  });
+}

@@ -477,6 +477,16 @@ contextBridge.exposeInMainWorld("flopsCore", {
 // chrome → 主进程：setMode（菜单→设置，把 view 放大到整块视口）、dismiss（收起 view）。
 // （开发者工具那一组入口已撤：F12 开关 + devtools 自带 Dock side 菜单已经够用。）
 // 缩放/设置数据仍复用 window.flopsCore 现有 API，不在这里重复。
+// Only the local main-frame shell is accepted by the private controller. This
+// capability has no browser:command, HTTP bridge or cross-device relay counterpart.
+contextBridge.exposeInMainWorld('cobrowserPrivate', {
+  command: payload => ipcRenderer.invoke('cobrowserPrivate:embedded', payload),
+  onState: callback => {
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('cobrowserPrivate:state', listener);
+    return () => ipcRenderer.removeListener('cobrowserPrivate:state', listener);
+  },
+});
 contextBridge.exposeInMainWorld("cobrowserChrome", {
   permissions: request => ipcRenderer.invoke('cobrowserChrome:permissions', request),
   data: request => ipcRenderer.invoke('cobrowserChrome:data', request),

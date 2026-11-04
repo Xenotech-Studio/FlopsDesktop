@@ -1,4 +1,5 @@
 import ExternalReferenceCard from "./ExternalReferenceCard";
+import CobrowserPrivatePane, { usePrivateGroup, PrivateGroupToggle } from './CobrowserPrivatePane';
 import CobrowserTabIcon from "./CobrowserTabIcon";
 import { projectInsertions } from "../../main/cobrowserTabOrder.js";
 import { selectionRestoreTarget } from "../../main/cobrowserSelectionRestore.js";
@@ -217,7 +218,28 @@ function dialogOriginHint(url) {
   }
 }
 
-export default function CobrowserPane({
+export default function CobrowserPane(props) {
+  const group = usePrivateGroup(props.conversationId, props.paneActive !== false, props.reflowSignal);
+  const { state, command, hostRef } = group;
+  // The ordinary branch receives only a boolean/icon, never private IDs or URLs.
+  const toggle = <PrivateGroupToggle available={state.tabs.length > 0} selected={state.selected} command={command} />;
+  const onNavStateChange = useCallback(snapshot => {
+    // Only ordinary keys reach the existing cross-mode flat navigator.
+    props.onNavStateChange?.({ ...snapshot, select: key => {
+      if (state.tabs.length) void command('select', { selected: false }); snapshot.select?.(key);
+    } });
+  }, [props.onNavStateChange, command, state.tabs.length]);
+  return <div className="cobrowser-group-host" ref={hostRef}>
+    <div className="cobrowser-ordinary-branch" style={{ display: state.selected ? 'none' : 'contents' }}>
+      <OrdinaryCobrowserPane {...props} paneActive={props.paneActive !== false && !state.selected}
+        privacySwitcher={toggle} onNavStateChange={onNavStateChange} />
+    </div>
+    {state.selected && <CobrowserPrivatePane group={group} paneProps={props} toggle={toggle} />}
+  </div>;
+}
+
+function OrdinaryCobrowserPane({
+  privacySwitcher = null,
   conversationId,
   layoutMode,
   onSelectLayoutMode,
@@ -884,9 +906,9 @@ export default function CobrowserPane({
   // ── 标签右键菜单 ────────────────────────────────────────────────────────────
   const [tabMenu, setTabMenu] = useState(null); // { tab, placement: { top, left } }
   const tabMenuRef = useRef(null);
-  useEscClaim(!!tabMenu);
+  useEscClaim(!!paneActive && !!tabMenu);
   // 右键菜单从标签条往下弹，正压在网页视口上；不认领就会被原生视图整个吃掉。
-  useBrowserOcclusionClaim(!!tabMenu);
+  useBrowserOcclusionClaim(!!paneActive && !!tabMenu);
   useEffect(() => setTabMenu(null), [conversationId]);
 
   // 位置跟随（窗口 resize / 滚动时同步到 tab 底部左对齐）
@@ -933,12 +955,12 @@ export default function CobrowserPane({
   /** 本机 ⋮ 菜单是否开着（画在独立的 chrome view 里，见 CobrowserChromeRoot）。仅用于外壳补发
    *  dismiss（方案 b）：chrome view 盖住的点击进不了外壳，点外壳其它地方才要外壳这边关它。 */
   const [chromeMenuOpen, setChromeMenuOpen] = useState(false);
-  useEscClaim(!!moreMenu);
+  useEscClaim(!!paneActive && !!moreMenu);
   // 菜单从地址栏往下弹，压在网页视口上；不认领遮挡就会被原生 WebContentsView 整个吃掉。
   // 仅**降级路径**（跨机）会用外壳下拉，那时才认领遮挡。本机 ⋮ 菜单与设置弹窗都已搬进独立的
   // chrome view（见 CobrowserChromeRoot / 主进程 chromeView）：那是网页 view 的兄弟视图，不需要
   // 挪开原生视图、也不冻结页面，所以本机路径不再认领遮挡（设置弹窗的 settingsOpen 一并退役）。
-  useBrowserOcclusionClaim(!!moreMenu);
+  useBrowserOcclusionClaim(!!paneActive && !!moreMenu);
   useEffect(() => setMoreMenu(null), [conversationId]);
   useEffect(() => setChromeMenuOpen(false), [conversationId]);
 
@@ -2746,11 +2768,11 @@ export default function CobrowserPane({
     void settleShowDoc(showDocReq.tab, showDocReq.req, { success: false, reason: "declined", expose: false });
   }, [showDocCard, showDocReq, settleShowDoc]);
   const showDocCardVisible = !!showDocCard && showDocCard.phase === "ask" && !pendingDialog;
-  useEscClaim(showDocCardVisible);
+  useEscClaim(!!paneActive && showDocCardVisible);
   const cancelShowDocRef = useRef(cancelShowDoc);
   cancelShowDocRef.current = cancelShowDoc;
   useEffect(() => {
-    if (!showDocCardVisible) return undefined;
+    if (!paneActive || !showDocCardVisible) return undefined;
     const onKey = (ev) => {
       if (ev.key !== "Escape" || ev.repeat) return;
       if (tabMenu) return;
@@ -2759,7 +2781,7 @@ export default function CobrowserPane({
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [showDocCardVisible, tabMenu]);
+  }, [paneActive, showDocCardVisible, tabMenu]);
   /** 卡上那行"这条路径怎么样"的判定文案。 */
   const showDocStatus = useMemo(() => {
     const c = showDocCard;
@@ -2783,25 +2805,25 @@ export default function CobrowserPane({
    *
    *  监听挂 document 冒泡阶段，与本文件里标签右键菜单那段一致；菜单叠在上层时先让它关
    *  （同 FeishuSyncModal 的 `if (compressPrompt) return` 写法）。 */
-  useEscClaim(!!pendingDialog);
+  useEscClaim(!!paneActive && !!pendingDialog);
   /** 弹窗出现时把 DOM 焦点落到卡片上。
    *  主进程那一句 webContents.focus() 解决的是"焦点在哪个 webContents"，这里解决的是
    *  "在文档内落到哪个元素"：Tab 能走到两个按钮上，读屏也能正确播报 alertdialog。 */
   const dialogCardRef = useRef(null);
   useEffect(() => {
-    if (!dialogKey) return;
+    if (!paneActive || !dialogKey) return;
     const t = setTimeout(() => {
       try {
         dialogCardRef.current?.focus({ preventScroll: true });
       } catch (_e) {}
     }, 0);
     return () => clearTimeout(t);
-  }, [dialogKey]);
+  }, [paneActive, dialogKey]);
   const answerDialogRef = useRef(answerDialog);
   answerDialogRef.current = answerDialog;
   const dialogIsAlert = pendingDialog?.type === "alert";
   useEffect(() => {
-    if (!dialogKey) return undefined;
+    if (!paneActive || !dialogKey) return undefined;
     const onKey = (ev) => {
       if (ev.key !== "Escape" || ev.repeat) return;
       if (tabMenu) return; // 标签右键菜单在上层，先让它关
@@ -2813,7 +2835,7 @@ export default function CobrowserPane({
     return () => document.removeEventListener("keydown", onKey);
     // answerDialog 走 ref 镜像：它依赖 sendCmd/refreshState，那两个的身份每轮轮询都会变，
     // 直接进依赖数组会让监听反复增删（本文件别处已因这类 churn 出过抽搐问题）。
-  }, [dialogKey, dialogIsAlert, tabMenu]);
+  }, [paneActive, dialogKey, dialogIsAlert, tabMenu]);
 
   /** extra：随 action 一起带给 navigate 的附加参数（目前只有 reload 的 ignore_cache＝强制刷新）。 */
   const navAction = useCallback(
@@ -2878,6 +2900,7 @@ export default function CobrowserPane({
               {dropLeft != null ? <div className="cobrowser-tab-drop-line" style={{ left: dropLeft }} aria-hidden /> : null}
               {/* 模式切换器留在滚动轨道里（保留其全部既有样式），靠 sticky:left 钉在滚动视口左端
                   ——标签太多横向滚时它不随之滚走，与 Cowriter 目录列同款做法（灰底自遮挡下方掠过的标签）。 */}
+              <div className="cobrowser-lead-controls">
               {!hideModeSwitcher ? (
                 <LeftPaneLeadControls
                   mode={layoutMode}
@@ -2887,6 +2910,8 @@ export default function CobrowserPane({
                   switcher={leadSwitcher}
                 />
               ) : null}
+              {privacySwitcher}
+              </div>
               {/* **tab 就是 tab**：这个对话的全部标签页排成一行，都是同一种东西、彼此平级。
                   没有「本地浏览器的标签」和「远程浏览器的标签」两个物种之分 —— 系统本身也不区分
                   远程/本地，只区分「恰好落在同一个执行端上，于是能走近路直连」这一条通路差异。
@@ -3359,7 +3384,7 @@ export default function CobrowserPane({
 
       {/* 标签右键菜单：portal 到 body，对齐 tab 底部左沿（非跟随鼠标 —— 与 cocoder 文件 tab 一致）。
           portal 是必须的：标签条所在的浮动栏有自己的层叠上下文与 overflow，就地渲染会被裁掉。 */}
-      {tabMenu
+      {paneActive && tabMenu
         ? createPortal(
             <div
               ref={tabMenuRef}
@@ -3476,7 +3501,7 @@ export default function CobrowserPane({
 
       {/* 地址栏「⋮」菜单：portal 到 body（同 tab 右键菜单，就地渲染会被浮动栏 overflow 裁掉）。
           目前只含「显示比例」步进器；比例是全局设置（跨对话共享）。 */}
-      {moreMenu && moreMenu.placement
+      {paneActive && moreMenu && moreMenu.placement
         ? createPortal(
             <div
               ref={moreMenuRef}

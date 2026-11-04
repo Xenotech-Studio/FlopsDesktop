@@ -9122,20 +9122,11 @@ function registerIpcHandlers(ipcMain) {
     applyProxy: ses => cobrowserProxy.applyToTemporarySession(ses),
     presentationChanged: () => { if (embeddedPrivateBrowser?.blocksOrdinary()) hideChromeView('private-presentation'); applyBounds(); },
   });
-  const privateBrowser = require('./cobrowserPrivate').createPrivateBrowser({
-    electron: require('electron'),
-    enhanced: () => settings.getAppliedDevtoolsEnhanced() === true || app.commandLine.hasSwitch('remote-debugging-port') || app.commandLine.hasSwitch('remote-debugging-pipe'),
-    dark: () => {
-      const appearance = settings.readWindowCloseSetting().appearance;
-      return appearance === 'dark' || (appearance !== 'light' && require('electron').nativeTheme.shouldUseDarkColors);
-    },
-    applyProxy: ses => cobrowserProxy.applyToTemporarySession(ses),
-  });
   // User-only entry: no browser:command / HTTP bridge / relay route. Private views
   // never enter windows/convs, so all agent consumers see the ordinary registry only.
   ipcMain.handle('cobrowserChrome:private', async event => {
     if (event.sender !== chromeView.view?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false };
-    try { await privateBrowser.open(); hideChromeView('private'); return { ok: true }; }
+    try { await embeddedPrivateBrowser.openFor(chromeView.gkey); hideChromeView('private'); return { ok: true }; }
     catch { return { ok: false, error: '无法打开临时浏览会话' }; }
   });
   ipcMain.handle('browser:iconAsset', (event, payload) => {

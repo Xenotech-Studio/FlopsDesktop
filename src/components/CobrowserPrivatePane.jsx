@@ -1,0 +1,120 @@
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { ArrowLeft, ArrowRight, RotateCw, Plus, X, Globe, VenetianMask, Wrench } from 'lucide-react';
+import ModeSwitchIcon from './ModeSwitchIcon';
+import LeftPaneLeadControls from './LeftPaneLeadControls';
+import { useNativeViewportPresence } from '../lib/nativeViewportVisibility';
+import { useIsBrowserOccluded } from '../lib/browserOcclusionRegistry';
+
+const EMPTY = { selected: false, tabs: [], active: null, permissions: { requests: [], labels: {} } };
+// Private state never enters allTabs, server reducers, drag payloads, flat workspace
+// navigation, reference insertion, telemetry or persistent renderer storage.
+export function usePrivateGroup(conversationId, paneActive, reflowSignal) {
+  const bridge = window.cobrowserPrivate;
+  const cid = String(conversationId || '__global__');
+  const [state, setState] = useState(EMPTY), [error, setError] = useState('');
+  const hostRef = useRef(null), viewportRef = useRef(null), binding = useRef(null), sequence = useRef(0);
+  const presence = useNativeViewportPresence(hostRef, { active: !!paneActive, refreshKey: `${state.selected}:${reflowSignal}` });
+  const occluded = useIsBrowserOccluded();
+  useEffect(() => {
+    if (!bridge) return undefined;
+    let alive = true;
+    // A new owner per mount/effect, including React StrictMode replays. Retired
+    // owners cannot revive a view through an old queued resize / reveal message.
+    const lease = { conversationId: cid, owner: crypto.randomUUID() };
+    const accept = data => { if (alive && data?.conversationId === cid) setState(old => (data.revision >= (old.revision || 0) ? data : old)); };
+    setState(EMPTY); setError(''); sequence.current = 0;
+    const off = bridge.onState(accept);
+    lease.ready = bridge.command({ ...lease, action: 'bind' }).then(result => { if (result?.state) accept(result.state); return result; });
+    binding.current = lease;
+    return () => {
+      alive = false; off();
+      void bridge.command({ conversationId: cid, owner: lease.owner, action: 'unbind', sequence: ++sequence.current });
+      if (binding.current === lease) binding.current = null;
+    };
+  }, [bridge, cid]);
+  const command = useCallback(async (action, args = {}) => {
+    const lease = binding.current;
+    if (!lease || !bridge) return;
+    await lease.ready;
+    if (binding.current !== lease) return;
+    const result = await bridge.command({ conversationId: lease.conversationId, owner: lease.owner, action, ...args });
+    if (!result?.ok) setError('操作不可用，请重试'); else setError('');
+    return result;
+  }, [bridge]);
+  useLayoutEffect(() => {
+    const lease = binding.current;
+    if (!lease || !bridge) return;
+    const send = () => {
+      if (binding.current !== lease) return;
+      const rect = viewportRef.current?.getBoundingClientRect();
+      void bridge.command({ conversationId: cid, owner: lease.owner, action: 'layout', sequence: ++sequence.current,
+        visible: !!paneActive && presence.onScreen, pageVisible: !presence.occluded && !occluded,
+        bounds: rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null });
+    };
+    send();
+    const observer = new ResizeObserver(send);
+    if (viewportRef.current) observer.observe(viewportRef.current);
+    window.addEventListener('resize', send); window.addEventListener('scroll', send, true);
+    return () => { observer.disconnect(); window.removeEventListener('resize', send); window.removeEventListener('scroll', send, true); };
+  }, [bridge, cid, paneActive, presence.onScreen, presence.occluded, presence.rectKey, occluded, state.selected, state.revision, reflowSignal]);
+  return { state, error, command, hostRef, viewportRef };
+}
+
+export function PrivateGroupToggle({ available, selected, command }) {
+  if (!available) return null;
+  const label = selected ? '当前：无痕浏览；切换到普通浏览' : '当前：普通浏览；切换到无痕浏览';
+  return <button type="button" className="browser-nav-btn cobrowser-group-toggle" title={label} aria-label={label}
+    aria-pressed={selected} onClick={() => void command('select', { selected: !selected })}>
+    <ModeSwitchIcon Icon={selected ? VenetianMask : Globe} size={15} />
+  </button>;
+}
+
+export default function CobrowserPrivatePane({ group, paneProps, toggle }) {
+  const { state, command, error, viewportRef } = group;
+  const [address, setAddress] = useState('');
+  const active = state.tabs.find(t => t.id === state.active);
+  useEffect(() => { setAddress(active?.url === 'about:blank' ? '' : active?.url || ''); }, [active?.url, active?.id]);
+  const requests = state.permissions.requests;
+  return <aside className="cowriter-doc-pane left-pane-placeholder left-pane-placeholder--cobrowser cobrowser-private-pane" aria-label="本对话无痕浏览">
+    <div className="cowriter-doc-floating-bar cobrowser-bar"><div className="cowriter-doc-tabs" role="tablist" aria-label="无痕标签页">
+      <div className="cowriter-doc-tabs-scroll cowriter-doc-tabs-scroll--overflowing"><div className="cowriter-doc-tabs-track cobrowser-tabs-track">
+        <div className="cobrowser-lead-controls">
+          {!paneProps.hideModeSwitcher && <LeftPaneLeadControls mode={paneProps.layoutMode} onSelectMode={paneProps.onSelectLayoutMode}
+            activeModes={paneProps.activeLayoutModes} catalogMode="menu" switcher={paneProps.leadSwitcher || 'menu'} />}
+          {toggle}
+        </div>
+        {state.tabs.map(t => <div key={t.id} role="tab" aria-selected={state.active === t.id} tabIndex={0}
+          className={`browser-tab${state.active === t.id ? ' active is-active' : ''}`} onClick={() => void command('activate', { id: t.id })}
+          onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void command('activate', { id: t.id }); } }}>
+          <VenetianMask size={14} /><span className="browser-tab-label">{t.title}</span>
+          <button type="button" className="browser-tab-close" aria-label={`关闭 ${t.title}`} onClick={e => { e.stopPropagation(); void command('close', { id: t.id }); }}><X size={12} /></button>
+        </div>)}
+        <button type="button" className="browser-tab-new" title="新建无痕标签" aria-label="新建无痕标签" onClick={() => void command('new')}><Plus size={15} /></button>
+      </div></div>
+    </div><div className="cowriter-doc-close-slot cobrowser-actions"><button type="button" className="cowriter-doc-pane-close" title="收起浏览器工作区" aria-label="收起浏览器工作区" onClick={paneProps.onClosePane}><X size={16} /></button></div></div>
+    <div className="browser-addressbar cobrowser-addressbar">
+      <button className="browser-nav-btn" aria-label="后退" disabled={!active?.canGoBack} onClick={() => void command('back')}><ArrowLeft size={16} /></button>
+      <button className="browser-nav-btn" aria-label="前进" disabled={!active?.canGoForward} onClick={() => void command('forward')}><ArrowRight size={16} /></button>
+      <button className="browser-nav-btn" aria-label="刷新" onClick={() => void command('reload')}><RotateCw size={16} /></button>
+      <form className="browser-address-form" onSubmit={e => { e.preventDefault(); const text = address.trim(); void command('navigate', { url: /^[a-z][a-z\d+.-]*:/i.test(text) ? text : `https://${text}` }); }}>
+        <input className="browser-address-input" value={address} onChange={e => setAddress(e.target.value)} placeholder="输入 HTTP(S) 网址" aria-label="无痕网址" autoComplete="off" spellCheck={false} />
+      </form>
+      <button className="browser-nav-btn" title="开发者工具" aria-label="开发者工具" onClick={() => void command('devtools')}><Wrench size={16} /></button>
+    </div>
+    <div className="cobrowser-private-notice" role="note">{state.enhanced
+      ? '增强模式已开启，进程级调试接口仍可访问这些页面；当前不保证 agent 不可见。'
+      : '无痕浏览 · 仅本对话本机可见，不记录历史；关闭最后一个无痕标签后丢弃数据。'}
+      <span> 不隐藏网络身份；暂不支持下载、屏幕共享、密码填充和 Web API。</span>
+    </div>
+    {(error || state.error) && <div className="cobrowser-private-notice" role="status">{error || state.error}</div>}
+    <div className="cobrowser-viewport-wrap" ref={viewportRef}>
+      {requests.map(r => <div className="cobrowser-jsdialog" key={r.id} role="dialog" aria-label="无痕网站权限">
+        <div className="cobrowser-jsdialog-card"><div className="cobrowser-jsdialog-title">请求使用{r.types.map(t => state.permissions.labels[t]).join('、')}</div>
+          <p>{r.origin}</p><p className="cobrowser-jsdialog-hint">顶层站点：{r.topSite}；授权仅保留在本次无痕会话。</p>
+          <div className="cobrowser-jsdialog-actions">{[['cancel','拒绝本次'],['once','仅此文档'],['session','本会话允许']].map(([decision, label]) =>
+            <button className="cobrowser-jsdialog-btn" key={decision} onClick={() => void command('permission', { id: r.id, decision })}>{label}</button>)}</div>
+        </div>
+      </div>)}
+    </div>
+  </aside>;
+}

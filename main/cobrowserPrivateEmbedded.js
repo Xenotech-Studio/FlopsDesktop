@@ -10,6 +10,10 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
   const { WebContentsView, session, ipcMain, dialog } = electron;
   const groups = new Map(), surfaces = new Map(), queues = new Map(), observed = new WeakSet();
   let revision = 0;
+  let quitting = false;
+  // Do not introduce a late cancellable dialog after the application's existing
+  // before-quit handlers have already flushed/closed encrypted stores.
+  electron.app?.on('before-quit', event => { quitting = !event.defaultPrevented; });
   const validHost = h => h && !h.isDestroyed();
   const trusted = e => validHost(getHost()) && e.sender === getHost().webContents && e.senderFrame === e.sender.mainFrame;
   function snapshot(cid) {
@@ -63,6 +67,19 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
   function observe(host) {
     if (observed.has(host)) return;
     observed.add(host);
+    let confirmingClose = false, closeApproved = false;
+    host.on('close', event => {
+      // The app's existing close-to-background handler runs first. Hiding is not
+      // destruction and must not discard a conversation's temporary identity.
+      if (quitting || event.defaultPrevented || closeApproved || ![...groups.values()].some(g => g.host === host)) return;
+      event.preventDefault();
+      if (confirmingClose) return;
+      confirmingClose = true;
+      void dialog.showMessageBox(host, { type: 'question', buttons: ['取消', '关闭'], defaultId: 0, cancelId: 0,
+        message: '关闭窗口并结束无痕会话？', detail: '将丢弃此窗口内各对话的无痕数据，普通浏览不受影响。' }).then(({ response }) => {
+        if (response === 1 && validHost(host)) { closeApproved = true; host.close(); }
+      }).catch(() => {}).finally(() => { confirmingClose = false; });
+    });
     host.once('closed', () => {
       for (const [cid, s] of surfaces) if (s.host === host) { surfaces.delete(cid); void dispose(cid); }
       changed();
@@ -108,6 +125,9 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
     g.tabs.set(t.id, t); g.active = t.id; g.selected = true;
     const update = () => { if (g.closed || wc.isDestroyed()) return; t.url = wc.getURL(); t.title = wc.getTitle() || '新无痕标签'; publish(g.cid); };
     for (const event of ['did-navigate', 'did-navigate-in-page', 'page-title-updated']) wc.on(event, update);
+    wc.on('before-input-event', (event, input) => {
+      if (input.type === 'keyDown' && input.key === 'F12') { event.preventDefault(); wc.openDevTools({ mode: 'detach' }); }
+    });
     wc.on('will-navigate', (event, url) => { if (!webUrl(url)) event.preventDefault(); });
     wc.on('will-redirect', (event, url) => { if (!webUrl(url)) event.preventDefault(); });
     wc.setWindowOpenHandler(({ url }) => { const target = webUrl(url); if (target) add(g, target); return { action: 'deny' }; });

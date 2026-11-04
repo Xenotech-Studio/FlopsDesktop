@@ -149,3 +149,16 @@ test('late proxy creation cannot resurrect a retired owner', async () => {
   await f.call('bind'); const opening = f.call('new'); await new Promise(r => setImmediate(r));
   await f.call('unbind', { sequence: 1 }); release(); assert.equal((await opening).ok, false); assert.equal(f.pages.length, 0);
 });
+test('late ordinary layout stays offscreen while private group is selected; casting retains ordinary geometry', async () => {
+  const { f, sandbox: s, ordinary, conv } = await setup('mixed');
+  const hidden = { x: -10000, y: -10000, width: 800, height: 600 };
+  Object.assign(s, { embeddedPrivateBrowser: f.controller, hiddenBoundsFor: () => hidden, logView() {}, hasArea: () => true });
+  let actual; ordinary.view.getBounds = () => actual || hidden; ordinary.view.setBounds = b => { actual = b; };
+  vm.runInContext(functionSource('pageBounds') + functionSource('presentingConvForWindow') + functionSource('presentedWindow'), s);
+  conv.visible = true; conv.bounds = { width: 800, height: 600 };
+  const visible = { x: 0, y: 0, width: 800, height: 600 };
+  s.pageBounds(ordinary, visible, 'late-recovery'); assert.equal(actual.x, -10000);
+  assert.equal(s.presentingConvForWindow('ordinary'), null); assert.equal(s.presentedWindow(), ordinary);
+  ordinary._castHosted = true; s.pageBounds(ordinary, visible, 'cast'); assert.equal(actual.x, 0);
+  assert(f.pages[0].visible); // Following ordinary agent operations never selects ordinary UI.
+});
