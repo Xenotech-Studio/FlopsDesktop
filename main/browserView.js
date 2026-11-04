@@ -37,7 +37,19 @@ const {
   shell,
   nativeTheme,
   desktopCapturer,
+  safeStorage,
 } = require("electron");
+const { AsyncLocalStorage } = require('node:async_hooks');
+const { HistoryStore } = require('./cobrowserHistory');
+const { bindHistory } = require('./cobrowserHistoryNavigation');
+const historyContext = new AsyncLocalStorage();
+let browserHistory = null; // Resolve userData after main.js has set the application name.
+let historyLifecycleInstalled = false;
+function historyIntent(win) {
+  const intent = historyContext.getStore();
+  if (win && intent?.mutating) win._historySource = intent.origin;
+  return win;
+}
 const settings = require("./settings");
 const { createDataManager, originOf: dataOrigin } = require('./cobrowserData');
 const { createPermissionManager } = require('./cobrowserPermissions');
@@ -706,7 +718,7 @@ async function resolveWindow(gkey, windowId, opts = {}) {
   const wid = normalizeObjectId(windowId);
   if (!wid) {
     const win = opts.origin === "agent" ? await ensureAgentWindow(gkey, opts) : await ensureActiveWindow(gkey, opts);
-    return { win };
+    return { win: historyIntent(win) };
   }
 
   const conv = getConv(gkey);
@@ -720,7 +732,7 @@ async function resolveWindow(gkey, windowId, opts = {}) {
     if (!conv.windowIds.includes(wid)) {
       return { error: `window not in this conversation: ${windowId}（该窗口属于别的对话；用 local_browser_windows 查看本对话有哪些窗口）` };
     }
-    return { win: alive };
+    return { win: historyIntent(alive) };
   }
 
   // 没有活 session：查服务端记录拿 url 再恢复。fetchConvRecords 只返回**本对话**的记录，
@@ -736,7 +748,7 @@ async function resolveWindow(gkey, windowId, opts = {}) {
   // 恢复出来必须**纳入本对话**：否则它不在 conv.windowIds 里，下一条命令会被上面那道归属
   // 校验拒掉 —— 恢复完却用不了。active:false：唤醒一个后台标签不该抢走用户正在看的那一个。
   if (restored) attachWindowToConv(gkey, restored.id, { active: false });
-  return restored ? { win: restored } : { error: `no such window: ${windowId}` };
+  return restored ? { win: historyIntent(restored) } : { error: `no such window: ${windowId}` };
 }
 
 // ── 对话视图态（消费者列，每对话一列）─────────────────────────────────────────
@@ -822,6 +834,19 @@ const COMMAND_LABELS = {
 
 function configure(options) {
   deps = { ...deps, ...options };
+  if (!historyLifecycleInstalled) {
+    historyLifecycleInstalled = true;
+    browserHistory = new HistoryStore({ directory: path.join(app.getPath('userData'), 'cobrowser-history'), safeStorage });
+    void browserHistory.flush().catch(() => {});
+    const retentionTimer = setInterval(() => { void browserHistory.flush().catch(() => {}); }, 3600000);
+    retentionTimer.unref();
+    let flushedForQuit = false;
+    app.on('before-quit', event => {
+      if (event.defaultPrevented || flushedForQuit) return;
+      event.preventDefault(); clearInterval(retentionTimer);
+      void browserHistory.close().catch(() => {}).finally(() => { flushedForQuit = true; app.quit(); });
+    });
+  }
   ensureBrowserPermissions();
   // 协议处理器要在**任何页面加载之前**就位。configure 由 main.js 在 whenReady 里第一时间调用，
   // 早于 startBridgeServer 与任何 createWindow，正合适。
@@ -2771,7 +2796,7 @@ function destroyCornerMasks() {
  *  chrome root 直接拿到 window.flopsCore（缩放/设置数据复用现有 API），无需另造桥。 */
 const CHROME_ROUTE_HASH = "cobrowser-chrome";
 const CHROME_MENU_W = 240;
-const CHROME_MENU_BASE_H = 188; // 缩放、当前站点、数据管理、权限、设置
+const CHROME_MENU_BASE_H = 220; // 缩放、当前站点、数据管理、历史、权限、设置
 // 代理下拉是固定三项（直连 / 走代理 / 自动切换）+ 分隔线 + 「设置…」：
 // 3×30 + 9 + 30 + 上下 padding —— 这条 view 是透明的，覆盖多大就吃多大点击，不能给多。
 const CHROME_PROXY_H = 3 * 30 + 9 + 30 + 12;
@@ -3361,7 +3386,7 @@ function raiseChromeView() {
 
 /** 菜单矩形：右上角、上移探出视口顶；settings 矩形 = 整块视口。 */
 function chromeBoundsFor(rect, mode) {
-  if (["settings", "data", "site", "permissions"].includes(mode)) {
+  if (["settings", "data", "site", "permissions", "history"].includes(mode)) {
     return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
   }
   const desiredW = mode === "proxyFailures" ? 400 : mode === "bookmark" ? CHROME_BOOKMARK_W : mode === "bookmarks" ? CHROME_BOOKMARKS_W : CHROME_MENU_W;
@@ -3405,7 +3430,7 @@ function showChromeView(gkey, mode) {
   ensureChromeView();
   chromeView.openRevision = (chromeView.openRevision || 0) + 1;
   if (gkey) chromeView.gkey = gkey;
-  chromeView.mode = ["settings", "data", "site", "permissions", "proxy", "proxyFailures", "bookmark", "bookmarks"].includes(mode) ? mode : "menu";
+  chromeView.mode = ["settings", "data", "site", "permissions", "history", "proxy", "proxyFailures", "bookmark", "bookmarks"].includes(mode) ? mode : "menu";
   chromeView.visible = true;
   chromeView.orderDirty = true;
   applyBounds(); // 由 applyBounds 据当前上屏视口贴 bounds + 提层
@@ -3436,7 +3461,7 @@ function toggleChromeView(gkey, mode) {
 function chromeSetMode(mode, page) {
   if (!chromeView.view || !chromeView.visible) return;
   chromeView.openRevision = (chromeView.openRevision || 0) + 1;
-  chromeView.mode = ["settings", "data", "site", "permissions", "proxy", "proxyFailures", "bookmark", "bookmarks"].includes(mode) ? mode : "menu";
+  chromeView.mode = ["settings", "data", "site", "permissions", "history", "proxy", "proxyFailures", "bookmark", "bookmarks"].includes(mode) ? mode : "menu";
   if (chromeView.mode === "settings") chromeView.settingsPage = String(page || "");
   chromeView.orderDirty = true;
   applyBounds();
@@ -4143,7 +4168,7 @@ function popupNavigationOptions({ referrer, postBody }) {
   };
 }
 
-function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, navigationOptions }) {
+function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, navigationOptions, recordHistory = true }) {
   const passwords = ensurePasswordManager();
   const mainWin = getMainWindow();
   if (!mainWin) throw new Error("main window not available");
@@ -4419,7 +4444,9 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
                 passive: true,
                 popupOptions: options,
                 navigationOptions: popupNavigationOptions(details),
+                recordHistory: win.recordHistory !== false,
               });
+              child._historySource = origin;
               // Cmd/middle-click requests a background tab: keep the user's
               // current view selected. Agent popups still advance its own pointer;
               // follow mode independently decides whether the user sees that tab.
@@ -4480,6 +4507,15 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     broadcastWindowConvs(id);
     markWindowDirty(id); // 防抖合并后上报（一次导航会连打多个事件）
   };
+  // Local-only fields: never add history entries to tab metadata or relay payloads.
+  win._historySource ||= historyContext.getStore()?.origin || 'user';
+  // Future private sessions set this false BEFORE navigation/binding.
+  win.recordHistory = recordHistory && !!wc.session.getStoragePath();
+  const humanInput = () => { if (!agentJustActed(convs.get(groupKeyOf(win.ownerConversationId)))) win._historySource = 'user'; };
+  wc.on('before-input-event', humanInput);
+  wc.on('before-mouse-event', humanInput);
+  bindHistory(wc, { store: browserHistory, tab: win.id, source: () => win._historySource,
+    allowed: () => win.recordHistory !== false && !isDefaultPageWindow(win) });
   wc.on("page-title-updated", onNav);
   wc.on("did-navigate", onNav);
   // 顶层换了文档：发起 showDocument 的那个页面已经不在了，挂着的请求按中止放行（查看端的卡也随之消失）。
@@ -4746,7 +4782,8 @@ function openFromNewtab(win, url, origin = "user", conversationId = win.ownerCon
   const replacement = win._newtabReplacementId && getWindow(win._newtabReplacementId);
   if (replacement) return replacement;
   if (!selfExecutorId) throw new Error("Local executor identity is required to navigate a default page");
-  const child = createWindow({ ownerConvId: conversationId, url, passive: false });
+  const child = createWindow({ ownerConvId: conversationId, url, passive: false, recordHistory: win.recordHistory !== false });
+  child._historySource = origin === 'agent' ? 'agent' : 'user';
   win._newtabReplacementId = child.id;
   newtabHandoff.begin(win, child);
   // Create first so a creation failure leaves the home page usable. Retire only this replica.
@@ -7646,6 +7683,7 @@ async function waitForIdle(win, timeoutMs) {
 
 // ── 命令分发（渲染层 IPC + agent 反向通道共用）───────────────────────────────
 async function runCommand(command, a, gkey, ctx) {
+  historyIntent(ctx.targetWin);
   const isAgent = ctx.origin === "agent";
   const conv = getConv(gkey);
   touchConv(gkey);
@@ -8760,7 +8798,7 @@ async function runCommand(command, a, gkey, ctx) {
  */
 async function execCommand(command, args, ctx) {
   const end = ctx?.origin === 'agent' ? browserData.beginAgent() : () => {};
-  try { return await execCommandWithoutMaintenance(command, args, ctx); }
+  try { return await historyContext.run({ origin: ctx?.origin === 'agent' ? 'agent' : 'user', mutating: MUTATING_COMMANDS.has(command) }, () => execCommandWithoutMaintenance(command, args, ctx)); }
   finally { end(); }
 }
 
@@ -9127,6 +9165,16 @@ function registerIpcHandlers(ipcMain) {
       else return { ok: false, error: 'unsupported' };
       return { ok: true, result };
     } catch { return { ok: false, error: '操作未完成：可能仍有 agent 操作、数据正在使用或接口不可用。部分清理可能已生效；请刷新检查，不要假定已全部清空。' }; }
+  });
+  ipcMain.handle('cobrowserChrome:history', async (event, request) => {
+    if (event.sender !== chromeView.view?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false, error: 'forbidden' };
+    try {
+      if (request?.operation === 'list') return { ok: true, result: await browserHistory.list(request) };
+      if (request?.operation === 'pause') await browserHistory.pause(request.paused);
+      else if (request?.operation === 'remove' && request.confirm === true) await browserHistory.remove(request);
+      else return { ok: false, error: 'unsupported' };
+      return { ok: true };
+    } catch { return { ok: false, error: '历史操作未完成：请检查系统加密授权或磁盘状态，然后刷新重试。没有明文存储回退。' }; }
   });
   ipcMain.handle('cobrowserChrome:permissions', async (event, request) => {
     if (event.sender !== chromeView.view?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false };

@@ -176,4 +176,4 @@ class PasswordVault {
   }
   lock() { this.dataKey?.fill(0); this.dataKey = null; this.data = null; }
 }
-module.exports = { PasswordVault, validateCredential };
+module.exports = { PasswordVault, validateCredential, seal, open };

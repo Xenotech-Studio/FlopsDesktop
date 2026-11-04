@@ -480,6 +480,7 @@ contextBridge.exposeInMainWorld("flopsCore", {
 contextBridge.exposeInMainWorld("cobrowserChrome", {
   permissions: request => ipcRenderer.invoke('cobrowserChrome:permissions', request),
   data: request => ipcRenderer.invoke('cobrowserChrome:data', request),
+  history: request => ipcRenderer.invoke('cobrowserChrome:history', request),
   onPresent: (cb) => {
     const listener = (_e, data) => {
       try {
