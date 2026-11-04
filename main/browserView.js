@@ -5715,6 +5715,7 @@ const DIALOG_ANSWER_TIMEOUT_MS = 120 * 1000;
  *  **只有子 view**，BrowserWindow 自己的 webContents 不在其中 —— 它是窗口底层，任何 addChildView
  *  的 view 都合成在它之上，没有哪个 index 能把浏览器视图塞到 DOM 底下。 */
 async function captureViewportStill(win) {
+  if (!win || windows.get(win.id) !== win) return null;
   try {
     const img = await Promise.race([win.view.webContents.capturePage(), waitMs(1000).then(() => null)]);
     if (!img || img.isEmpty()) return null;
@@ -5732,6 +5733,7 @@ async function captureViewportStill(win) {
  *  同理），能抓到缩放后的新画面。**仅限页面未冻结的场景**（overlay/缩放）——弹窗冻结时 CDP 会永久
  *  挂起（见 captureViewportStill 注释），那条路仍走 capturePage。 */
 async function captureViewportStillFresh(win) {
+  if (!win || windows.get(win.id) !== win) return null;
   try {
     if (ensureDebugger(win)) {
       const res = await Promise.race([
@@ -6487,6 +6489,8 @@ function clearDialogTimer(win) {
  *  都不会 resolve（实测 4s 仍 pending），agent 的所有命令一路超时——这正是「点了删除之后
  *  agent 就卡住、只能人工点确认」的机制。 */
 function ensureDebugger(win) {
+  // Defense in depth: private WebContents are never ordinary registry members.
+  if (!win || windows.get(win.id) !== win) return false;
   if (win.debuggerAttached) return true;
   try {
     const dbg = win.view.webContents.debugger;
@@ -6589,6 +6593,7 @@ async function ensureDebuggerReady(win) {
 }
 
 async function cdp(win, method, params) {
+  if (!win || windows.get(win.id) !== win) throw Error('window unavailable');
   return win.view.webContents.debugger.sendCommand(method, params || {});
 }
 
@@ -6977,6 +6982,7 @@ async function takeVideoFrame(win, client, args) {
  *  超时后那个 promise 会一直挂到对话框被应答；挂个空 catch 免得它日后 reject 变成
  *  unhandled rejection。 */
 async function cdpBounded(win, method, params, ms = 1500) {
+  if (!win || windows.get(win.id) !== win) return { __error: 'window unavailable' };
   // **reject 必须转成值**，不能只挂 .catch()：`.catch()` 返回的是**新** promise，原 promise 仍会
   // 把下面的 Promise.race 一起带崩。后果不是理论上的 —— 派发若 reject（例如「No dialog is
   // showing」这类），clickRef 会掉进它的 catch、回落到 `el.click()`，**同一个按钮被点第二次**。
@@ -7231,6 +7237,7 @@ const QUERY_JS = ({ selector, text, limit }) => `(() => {
 })()`;
 
 async function jsInWin(win, script) {
+  if (!win || windows.get(win.id) !== win) throw Error('window unavailable');
   return win.view.webContents.executeJavaScriptInIsolatedWorld(COBROWSER_ISOLATED_WORLD, [{ code: script }], true);
 }
 
@@ -7341,6 +7348,7 @@ async function highlightRef(win, ref) {
  *  这不是弹窗专属的问题：任何让渲染器卡住的情况（死循环脚本、debugger 断点、极慢的同步 XHR）
  *  都会踩到同一处。所以上限加在这里，而不是在弹窗那条路上打补丁。 */
 async function jsInWinBounded(win, script, ms = 3000) {
+  if (!win || windows.get(win.id) !== win) return { __error: 'window unavailable' };
   let timer = null;
   try {
     return await Promise.race([
@@ -7573,6 +7581,7 @@ async function scrollWin(win, direction, amount) {
 }
 
 async function capturePng(win) {
+  if (!win || windows.get(win.id) !== win) throw Error('window unavailable');
   if (ensureDebugger(win)) {
     try {
       const res = await cdp(win, "Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
