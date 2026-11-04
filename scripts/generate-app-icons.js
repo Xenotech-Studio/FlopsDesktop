@@ -6,7 +6,7 @@ const sharp = require('sharp');
 const ROOT = path.resolve(__dirname, '..');
 const OUT = path.join(ROOT, 'artifacts/app-icons/final');
 const SIZES = [16, 32, 48, 64, 128, 256, 512, 1024];
-const PREVIEW = SIZES;
+const WINDOWS_SIZES = [16, 32, 48, 64, 128, 256];
 
 // 使用 PNG 压缩帧，保留每档独立缩采样结果及 alpha。
 function ico(frames) {
@@ -43,20 +43,28 @@ async function macMask() {
   }
   return sharp(data, { raw: { width: size, height: size, channels: 4 } }).png().toBuffer();
 }
+async function windowsFrame(frame, size) {
+  // 每档单独抗锯齿遮罩，只裁四角，不再次缩放线稿；小图标略增圆角以保持可辨。
+  const scale = 8, radius = size * (size <= 32 ? 0.25 : 0.22);
+  const mask = await sharp(Buffer.from(`<svg width="${size * scale}" height="${size * scale}"><rect width="${size * scale}" height="${size * scale}" rx="${radius * scale}" fill="white"/></svg>`))
+    .resize(size, size, { kernel: 'lanczos3' }).png().toBuffer();
+  return sharp(frame).composite([{ input: mask, blend: 'dest-in' }]).png().toBuffer();
+}
 async function preview(dir, variant, platform, frames, theme) {
   const bg = theme === 'light' ? '#eeeeee' : '#202328';
   const fg = theme === 'light' ? '#202328' : '#eeeeee';
-  const width = 2424, height = 1140;
+  const sizes = platform === 'windows' ? WINDOWS_SIZES : SIZES;
+  const width = platform === 'windows' ? 840 : 2424, height = platform === 'windows' ? 380 : 1140;
   let x = 24; const overlays = [];
   const labels = [];
-  for (const size of PREVIEW) {
+  for (const size of sizes) {
     const slot = Math.max(size, 72);
     const left = x + Math.floor((slot-size)/2);
     overlays.push({ input: frames.get(size), left, top: 72 });
     labels.push(`<text x="${x}" y="48">${size}px</text>`);
     x += slot + 24;
   }
-  const svg = `<svg width="${width}" height="${height}"><g font-family="sans-serif" font-size="16" fill="${fg}">${labels.join('')}<text x="24" y="1120">${variant} / ${platform} / ${theme} — native pixel sizes</text></g></svg>`;
+  const svg = `<svg width="${width}" height="${height}"><g font-family="sans-serif" font-size="16" fill="${fg}">${labels.join('')}<text x="24" y="${height - 20}">${variant} / ${platform} / ${theme} — native pixel sizes</text></g></svg>`;
   overlays.push({ input: Buffer.from(svg), left: 0, top: 0 });
   await sharp({ create: { width, height, channels: 4, background: bg } }).composite(overlays).png().toFile(path.join(dir, `${platform}-${theme}.png`));
 }
@@ -67,25 +75,29 @@ async function main() {
   const source = fs.readFileSync(file);
   const meta = await sharp(source).metadata();
   if (meta.width !== 1024 || meta.height !== 1024) throw new Error('源图必须为 1024×1024');
-  // 原图构图和白底保持不变；仅 ICNS 的四角增加透明遮罩。
+  // 原图构图和白底保持不变；ICO 与 ICNS 使用各自的四角透明遮罩。
   const mac = await sharp(source).composite([{ input: await macMask(), blend: 'dest-in' }]).png().toBuffer();
-  const frames = new Map(), macFrames = new Map();
+  const frames = new Map(), macFrames = new Map(), windowsFrames = new Map();
   for (const size of SIZES) {
     frames.set(size, size === 1024 ? source : await sharp(source).resize(size, size, { kernel:'lanczos3' }).png().toBuffer());
     macFrames.set(size, await sharp(mac).resize(size, size, { kernel:'lanczos3' }).png().toBuffer());
     fs.writeFileSync(path.join(dir, `icon-${size}.png`), frames.get(size));
     fs.writeFileSync(path.join(dir, `mac-${size}.png`), macFrames.get(size));
   }
-  const outputs = { png: source, ico: ico(SIZES.filter(s=>s<=256).map(size=>({size,data:frames.get(size)}))), icns: icns(macFrames) };
+  for (const size of WINDOWS_SIZES) {
+    windowsFrames.set(size, await windowsFrame(frames.get(size), size));
+    fs.writeFileSync(path.join(dir, `windows-${size}.png`), windowsFrames.get(size));
+  }
+  const outputs = { png: source, ico: ico(WINDOWS_SIZES.map(size=>({size,data:windowsFrames.get(size)}))), icns: icns(macFrames) };
   for (const [ext, data] of Object.entries(outputs)) fs.writeFileSync(path.join(ROOT, 'assets', `icon.${ext}`), data);
   for (const theme of ['light','dark']) {
-    await preview(dir, 'iOS original', 'windows', frames, theme);
+    await preview(dir, 'rounded white background', 'windows', windowsFrames, theme);
     await preview(dir, 'iOS original', 'macos', macFrames, theme);
     // 单独的小尺寸截图：左侧原始像素，右侧最近邻放大，便于审阅真实细节。
     const overlays = [];
     for (const [i, size] of [16,32].entries()) {
-      overlays.push({ input: frames.get(size), left:24, top:24+i*160 });
-      overlays.push({ input: await sharp(frames.get(size)).resize(size*4,size*4,{kernel:'nearest'}).png().toBuffer(), left:96, top:24+i*160 });
+      overlays.push({ input: windowsFrames.get(size), left:24, top:24+i*160 });
+      overlays.push({ input: await sharp(windowsFrames.get(size)).resize(size*4,size*4,{kernel:'nearest'}).png().toBuffer(), left:96, top:24+i*160 });
     }
     await sharp({create:{width:256,height:336,channels:4,background:theme==='light'?'#eeeeee':'#202328'}}).composite(overlays).png().toFile(path.join(dir,`small-${theme}.png`));
   }

@@ -21,7 +21,18 @@ async function main() {
     assert.equal(ico[p] || 256, size); assert.equal(ico[p+1] || 256, size);
     const frame = ico.subarray(offset,offset+length);
     await checkFrame(frame, size);
-    assert.deepEqual(frame, read(`artifacts/app-icons/final/icon-${size}.png`));
+    const pixels = await sharp(frame).ensureAlpha().raw().toBuffer();
+    const alpha = (x, y) => pixels[(y * size + x) * 4 + 3];
+    for (const [x, y] of [[0,0],[size-1,0],[0,size-1],[size-1,size-1]]) assert.equal(alpha(x,y), 0);
+    assert.equal(alpha(size >> 1, size >> 1), 255);
+    assert.ok(pixels.some((value, index) => index % 4 === 3 && value > 0 && value < 255), '圆角边缘须抗锯齿');
+    // 中央区域必须逐像素保留原线稿和白底。
+    const original = await sharp(read(`artifacts/app-icons/final/icon-${size}.png`)).ensureAlpha().raw().toBuffer();
+    for (let y = Math.ceil(size * .25); y < Math.floor(size * .75); y++) {
+      assert.deepEqual(pixels.subarray(y * size * 4, (y + 1) * size * 4), original.subarray(y * size * 4, (y + 1) * size * 4));
+    }
+    console.log(`ICO: ${size}×${size}, 32-bit RGBA, 圆角透明 / 内部不透明`);
+    assert.deepEqual(frame, read(`artifacts/app-icons/final/windows-${size}.png`));
   }
   const icns = read('assets/icon.icns');
   assert.equal(icns.toString('ascii',0,4),'icns'); assert.equal(icns.readUInt32BE(4),icns.length);
