@@ -7491,6 +7491,7 @@ html[data-theme="dark"] .cobrowser-bar .cowriter-doc-tabs .cowriter-doc-tabs-scr
 .cobrowser-group-toggle { flex: 0 0 auto; }
 .cobrowser-group-toggle:focus-visible { outline: 2px solid var(--accent-color, #7187ce); outline-offset: -2px; }
 .cobrowser-private-notice { color: var(--text-secondary); font-size: 12px; line-height: 1.5; padding: 4px 10px; flex: 0 0 auto; }
+.cobrowser-private-start { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 24px; background: var(--color-bg, #fff); color: var(--text-secondary); text-align: center; }
 .cobrowser-private-pane .browser-tab-title { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 html[data-theme="dark"] .cobrowser-bar .cobrowser-lead-controls { background: var(--bg-secondary, #303030); }
 .cobrowser-bar .cowriter-doc-tabs-scroll .cobrowser-tabs-track .cowriter-doc-catalog-in-track {

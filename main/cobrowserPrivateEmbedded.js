@@ -43,6 +43,9 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
     if (!g?.selected || !b || !surface.pageVisible || g.permissions.list().requests.length || g.confirming) return;
     const t = g.tabs.get(g.active);
     if (!t || t.wc.isDestroyed() || epoch !== revision) return;
+    // Blank private tabs use the shell's data-free start surface, never the
+    // ordinary home document / its bookmark preload or cached native pixels.
+    if (!t.url || t.url === 'about:blank') return;
     if (t.host !== surface.host) {
       if (validHost(t.host)) t.host.contentView.removeChildView(t.view);
       surface.host.contentView.addChildView(t.view); t.host = surface.host;
@@ -123,7 +126,7 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
     const wc = view.webContents;
     const t = { id: crypto.randomUUID(), view, wc, host: null, title: '新无痕标签', url: '', recordHistory: false };
     g.tabs.set(t.id, t); g.active = t.id; g.selected = true;
-    const update = () => { if (g.closed || wc.isDestroyed()) return; t.url = wc.getURL(); t.title = wc.getTitle() || '新无痕标签'; publish(g.cid); };
+    const update = () => { if (g.closed || wc.isDestroyed()) return; t.url = wc.getURL(); t.title = wc.getTitle() || '新无痕标签'; changed(g.cid); };
     for (const event of ['did-navigate', 'did-navigate-in-page', 'page-title-updated']) wc.on(event, update);
     wc.on('before-input-event', (event, input) => {
       if (input.type === 'keyDown' && input.key === 'F12') { event.preventDefault(); wc.openDevTools({ mode: 'detach' }); }

@@ -555,6 +555,13 @@ function scheduleMountRetry(win) {
 /** Preserve the WebContents and its page state, rebuilding only the parent-child attachment. */
 function mountPage(win, host, reason) {
   if (!win || !win.view || win.view.webContents.isDestroyed()) return false;
+  // Ordinary home pages contain real bookmarks. A delayed recovery must never
+  // attach one above private UI, even while the private page has no native pixels.
+  if (host === getMainWindow() && embeddedPrivateBrowser?.blocksOrdinary()) {
+    win.view.setVisible(false);
+    detachPage(host, win, 'private-presentation');
+    return false;
+  }
   if (viewAttached(host, win.view)) {
     clearTimeout(win._mountRetryTimer);
     win._mountRetryTimer = null;
@@ -3420,6 +3427,7 @@ function chromeBoundsFor(rect, mode) {
 
 /** 把 chrome view 贴到当前上屏视口矩形上；无上屏视口 → 隐藏。由 applyBounds 统一调度。 */
 function applyChromeBounds(rect) {
+  if (embeddedPrivateBrowser?.blocksOrdinary()) { hideChromeView('private-presentation'); return; }
   if (!chromeView.view || !chromeView.visible) return;
   if (!rect || !hasArea(rect)) {
     hideChromeView("no-viewport");
@@ -3433,6 +3441,7 @@ function applyChromeBounds(rect) {
 }
 
 function showChromeView(gkey, mode) {
+  if (embeddedPrivateBrowser?.blocksOrdinary()) { hideChromeView('private-presentation'); return; }
   ensureChromeView();
   chromeView.openRevision = (chromeView.openRevision || 0) + 1;
   if (gkey) chromeView.gkey = gkey;
@@ -3586,6 +3595,13 @@ function applyBounds() {
     // 从未合成过的后台页 captureScreenshot 挂起。agent 租约不放行媒体播放。
     if (!onscreen && (win._frameStream || agentBusy)) {
       moveToCastHost(win);
+      continue;
+    }
+    if (privatePresented) {
+      win.view.setVisible(false);
+      applyDevToolsBounds(win, null);
+      detachPage(getMainWindow(), win, 'private-presentation');
+      win._shown = false;
       continue;
     }
     // A close awaiting metadata is reversible, but must not leave pixels in the

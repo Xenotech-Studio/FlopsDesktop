@@ -15,7 +15,17 @@ function load(file) {
   } });
   return module.exports;
 }
-const { default: Pane, PrivateGroupToggle } = load('CobrowserPrivatePane.jsx');
+const { default: Pane, PrivateGroupToggle, privateInputUrl } = load('CobrowserPrivatePane.jsx');
+test('private start renders no ordinary collection or suggestion data', () => {
+  const sentinel = 'ORDINARY-BOOKMARK-HISTORY-SENTINEL';
+  const state = { tabs: [{ id: 'blank', url: 'about:blank' }], active: 'blank', permissions: { requests: [], labels: {} }, bookmarks: [sentinel], history: [sentinel] };
+  const html = renderToStaticMarkup(React.createElement(Pane, { group: { state, command() {}, viewportRef: { current: null } }, paneProps: { bookmarks: [sentinel] } }));
+  assert(html.includes('cobrowser-private-start')); assert(!html.includes(sentinel));
+  assert(html.includes('autoComplete="off"')); assert(!html.includes('datalist'));
+  assert.equal(privateInputUrl('hello world'), 'https://www.bing.com/search?q=hello%20world');
+  assert.equal(privateInputUrl('example.invalid'), 'https://example.invalid');
+  assert.equal(privateInputUrl('  '), null);
+});
 const component = fs.readFileSync(path.join(dir, 'CobrowserPrivatePane.jsx'), 'utf8');
 const ordinary = fs.readFileSync(path.join(dir, 'CobrowserPane.jsx'), 'utf8').split('function OrdinaryCobrowserPane(')[1];
 for (const [branch, selector] of [

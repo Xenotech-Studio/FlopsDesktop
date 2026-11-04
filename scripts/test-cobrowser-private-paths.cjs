@@ -6,6 +6,31 @@ const source = fs.readFileSync(require.resolve('../main/browserView'), 'utf8');
 const ast = acorn.parse(source, { ecmaVersion: 'latest' });
 const functionSource = name => { const n = ast.body.find(n => n.type === 'FunctionDeclaration' && n.id.name === name); assert(n, name); return source.slice(n.start, n.end); };
 const PRIVATE_URL = 'https://private-sentinel.invalid/never-relay';
+test('delayed ordinary bookmark/history menus cannot open over private UI', () => {
+  let hidden = 0;
+  const s = { embeddedPrivateBrowser: { blocksOrdinary: () => true }, hideChromeView: () => hidden++,
+    ensureChromeView: () => assert.fail('ordinary UI must not be created'), sendChromePresent: () => assert.fail('ordinary data must not be presented') };
+  vm.createContext(s);
+  vm.runInContext(functionSource('showChromeView') + functionSource('applyChromeBounds'), s);
+  for (const mode of ['bookmarks', 'bookmark', 'history', 'menu']) s.showChromeView('a', mode);
+  s.applyChromeBounds({ width: 800, height: 600 });
+  assert.equal(hidden, 5);
+});
+test('ordinary home cannot remain mounted or recover over a blank private start', async () => {
+  const f = fixture(); await f.call('bind'); await f.call('new'); await f.layout(1);
+  const ordinary = { view: { webContents: { isDestroyed: () => false }, setVisible(v) { this.visible = v; } } };
+  f.host.contentView.addChildView(ordinary.view);
+  const s = { embeddedPrivateBrowser: f.controller, getMainWindow: () => f.host,
+    viewAttached: (h, v) => h.contentView.children.includes(v), logView() {} };
+  vm.createContext(s);
+  vm.runInContext(functionSource('detachPage') + functionSource('mountPage'), s);
+  assert.equal(s.mountPage(ordinary, f.host, 'late-recovery'), false);
+  assert.equal(ordinary.view.visible, false);
+  assert(!f.host.contentView.children.includes(ordinary.view));
+  assert.equal(s.mountPage(ordinary, f.host, 'second-recovery'), false);
+  assert(!f.host.contentView.children.includes(ordinary.view));
+  assert(f.controller.blocksOrdinary()); // blank native view is hidden, reservation remains
+});
 async function setup(mode) {
   const f = fixture(); await f.call('bind'); await f.call('new'); await f.layout(1);
   const privateId = f.state().active;

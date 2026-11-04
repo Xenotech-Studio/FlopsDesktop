@@ -6,6 +6,15 @@ import { useNativeViewportPresence } from '../lib/nativeViewportVisibility';
 import { useIsBrowserOccluded } from '../lib/browserOcclusionRegistry';
 
 const EMPTY = { selected: false, tabs: [], active: null, permissions: { requests: [], labels: {} } };
+// No ordinary history, suggestions or search settings are consulted. Searches
+// are sent only on explicit submission, using the same provider as normal home.
+export function privateInputUrl(value) {
+  const text = value.trim();
+  if (!text) return null;
+  if (/^[a-z][a-z\d+.-]*:/i.test(text)) return text;
+  if (!/\s/.test(text) && /^(localhost(?::\d+)?|[^/]+\.[^/]+)(\/.*)?$/.test(text)) return `https://${text}`;
+  return `https://www.bing.com/search?q=${encodeURIComponent(text)}`;
+}
 // Private state never enters allTabs, server reducers, drag payloads, flat workspace
 // navigation, reference insertion, telemetry or persistent renderer storage.
 export function usePrivateGroup(conversationId, paneActive, reflowSignal) {
@@ -96,8 +105,8 @@ export default function CobrowserPrivatePane({ group, paneProps, toggle }) {
       <button className="browser-nav-btn" aria-label="后退" disabled={!active?.canGoBack} onClick={() => void command('back')}><ArrowLeft size={16} /></button>
       <button className="browser-nav-btn" aria-label="前进" disabled={!active?.canGoForward} onClick={() => void command('forward')}><ArrowRight size={16} /></button>
       <button className="browser-nav-btn" aria-label="刷新" onClick={() => void command('reload')}><RotateCw size={16} /></button>
-      <form className="browser-address-form" onSubmit={e => { e.preventDefault(); const text = address.trim(); void command('navigate', { url: /^[a-z][a-z\d+.-]*:/i.test(text) ? text : `https://${text}` }); }}>
-        <input className="browser-address-input" value={address} onChange={e => setAddress(e.target.value)} placeholder="输入 HTTP(S) 网址" aria-label="无痕网址" autoComplete="off" spellCheck={false} />
+      <form className="browser-address-form" onSubmit={e => { e.preventDefault(); const url = privateInputUrl(address); if (url) void command('navigate', { url }); }}>
+        <input className="browser-address-input" value={address} onChange={e => setAddress(e.target.value)} placeholder="输入网址或搜索" aria-label="无痕网址或搜索" autoComplete="off" spellCheck={false} />
       </form>
       <button className="browser-nav-btn" title="开发者工具" aria-label="开发者工具" onClick={() => void command('devtools')}><Wrench size={16} /></button>
     </div>
@@ -108,6 +117,10 @@ export default function CobrowserPrivatePane({ group, paneProps, toggle }) {
     </div>
     {(error || state.error) && <div className="cobrowser-private-notice" role="status">{error || state.error}</div>}
     <div className="cobrowser-viewport-wrap" ref={viewportRef}>
+      {(!active?.url || active.url === 'about:blank') && <div className="cobrowser-private-start" role="status">
+        <VenetianMask size={32} aria-hidden="true" /><p>无痕浏览</p>
+        <p>在上方地址栏输入网址开始浏览。本页不展示普通浏览的收藏、历史或建议。</p>
+      </div>}
       {requests.map(r => <div className="cobrowser-jsdialog" key={r.id} role="dialog" aria-label="无痕网站权限">
         <div className="cobrowser-jsdialog-card"><div className="cobrowser-jsdialog-title">请求使用{r.types.map(t => state.permissions.labels[t]).join('、')}</div>
           <p>{r.origin}</p><p className="cobrowser-jsdialog-hint">顶层站点：{r.topSite}；授权仅保留在本次无痕会话。</p>

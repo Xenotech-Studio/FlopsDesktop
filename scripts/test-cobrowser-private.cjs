@@ -2,6 +2,16 @@
 const test = require('node:test'), assert = require('node:assert/strict');
 const { fixture } = require('./private-browser-fixture.cjs');
 const { webUrl } = require('../main/cobrowserPrivate');
+test('private start is blank with no preload or native home; HTTP navigation resumes its own view', async () => {
+  const f = fixture(); await f.call('bind'); await f.call('new'); await f.layout(1);
+  assert.equal(f.pages[0].webContents.getURL(), 'about:blank');
+  assert.equal(f.pages[0].options.webPreferences.preload, undefined);
+  assert.equal(f.pages[0].visible, false);
+  assert.equal(f.controller.blocksOrdinary(), true);
+  assert.equal((await f.call('navigate', { url: 'flops://newtab' })).ok, false);
+  await f.call('navigate', { url: 'https://private.invalid' });
+  assert.equal(f.pages[0].visible, true);
+});
 test('private tabs share one memory session within a conversation, never a preload', async () => {
   const f = fixture(); await f.call('bind'); await f.call('new'); await f.call('new');
   assert.equal(f.sessions.length, 1); assert(!f.sessions[0].partition.startsWith('persist:'));
