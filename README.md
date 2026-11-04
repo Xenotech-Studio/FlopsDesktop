@@ -4,6 +4,8 @@ Electron 桌面端，聊天界面 + 本机执行器。
 
 ## 开发者说明
 
+macOS 正式构建与首次签名/公证配置见 [macOS 构建与公证](docs/build-mac.md)。每台 Mac 首次配置本地忽略文件 `upload-config.json` 后，后续直接运行 `yarn build`。
+
 ### macOS dev Cookie 加密（手动启用）
 
 先自行退出使用本仓 Electron 的 dev 进程及 Helper，然后在本仓执行 `yarn fuse:dev`。

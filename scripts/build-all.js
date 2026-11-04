@@ -46,6 +46,9 @@ function runDesktopBuild(options = {}) {
   const nodeOpts = [baseEnv.NODE_OPTIONS, "--dns-result-order=ipv4first"].filter(Boolean).join(" ");
   const env = { ...baseEnv, NODE_OPTIONS: nodeOpts };
   const ebArgs = [require.resolve("electron-builder/cli.js"), "--publish", "never"];
+  if (process.platform === "darwin" && quick) {
+    ebArgs.push("-c.mac.identity=null", "-c.mac.notarize=false", "-c.mac.forceCodeSigning=false");
+  }
   if (process.platform === "darwin" && macElectronArch === "x64") {
     ebArgs.push("--x64");
   } else if (process.platform === "darwin" && macElectronArch === "arm64") {
@@ -86,7 +89,6 @@ if (target === "desktop") {
   runNodeScript("build-runtime.js");
   runNodeScript("write-bundled-manifest.js");
   runRendererBuild();
-  runNodeScript("generate-app-icons.js");
   runDesktopBuild();
   process.exit(0);
 }
@@ -95,7 +97,6 @@ if (target === "quick") {
   runNodeScript("build-runtime.js");
   runNodeScript("write-bundled-manifest.js");
   runRendererBuild();
-  runNodeScript("generate-app-icons.js");
   runDesktopBuild({ quick: true });
   process.exit(0);
 }
@@ -105,7 +106,6 @@ if (target === "desktop-mac-x64") {
   runNodeScript("build-runtime.js");
   runNodeScript("write-bundled-manifest.js");
   runRendererBuild();
-  runNodeScript("generate-app-icons.js");
   runDesktopBuild({ macElectronArch: "x64" });
   process.exit(0);
 }

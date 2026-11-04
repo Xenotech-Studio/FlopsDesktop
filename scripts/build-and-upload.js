@@ -33,7 +33,7 @@ if (fs.existsSync(configPath)) {
     baseUrl = (data.FLOPS_SERVER_URL || data.serverUrl || baseUrl).trim().replace(/\/$/, "");
     token = (data.FLOPS_ACCESS_TOKEN || data.accessToken || token).trim();
   } catch (e) {
-    console.warn("Warning: could not parse upload-config.json, using env:", e.message);
+    console.warn("Warning: could not parse upload-config.json, using env (configuration values omitted).");
   }
 }
 

@@ -83,6 +83,10 @@
     "webpack-dev-server": "^5.2.3"
   },
   "build": {
+    "beforePack": "scripts/mac-notarization.cjs",
+    "afterSign": "scripts/mac-notarization.cjs",
+    "artifactBuildCompleted": "scripts/mac-notarization.cjs",
+    "afterAllArtifactBuild": "scripts/mac-notarization.cjs",
     "electronFuses": {
       "enableCookieEncryption": true
     },
@@ -128,7 +132,12 @@
       "hardenedRuntime": true,
       "entitlements": "secrets/entitlements.mac.plist",
       "notarize": true,
+      "forceCodeSigning": true,
       "icon": "assets/icon.icns"
+    },
+    "dmg": {
+      "sign": true,
+      "writeUpdateInfo": false
     },
     "win": {
       "icon": "assets/icon.ico",
