@@ -417,6 +417,9 @@ function addProxyConditions(payload = {}) {
 }
 
 module.exports = {
+  // Copy only proxy routing, never cookies, failure tracking or page metadata.
+  // A private session uses the current configuration at creation time.
+  applyToTemporarySession: ses => ses.setProxy(proxyConfigOf(state).config),
   configure,
   registerIpcHandlers,
   publicState,

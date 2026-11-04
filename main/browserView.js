@@ -2796,7 +2796,7 @@ function destroyCornerMasks() {
  *  chrome root 直接拿到 window.flopsCore（缩放/设置数据复用现有 API），无需另造桥。 */
 const CHROME_ROUTE_HASH = "cobrowser-chrome";
 const CHROME_MENU_W = 240;
-const CHROME_MENU_BASE_H = 220; // 缩放、当前站点、数据管理、历史、权限、设置
+const CHROME_MENU_BASE_H = 252; // 缩放、当前站点、数据管理、历史、无痕、权限、设置
 // 代理下拉是固定三项（直连 / 走代理 / 自动切换）+ 分隔线 + 「设置…」：
 // 3×30 + 9 + 30 + 上下 padding —— 这条 view 是透明的，覆盖多大就吃多大点击，不能给多。
 const CHROME_PROXY_H = 3 * 30 + 9 + 30 + 12;
@@ -9096,6 +9096,22 @@ function destroyAll() {
 
 // ── 渲染层 IPC ───────────────────────────────────────────────────────────────
 function registerIpcHandlers(ipcMain) {
+  const privateBrowser = require('./cobrowserPrivate').createPrivateBrowser({
+    electron: require('electron'),
+    enhanced: () => settings.getAppliedDevtoolsEnhanced() === true || app.commandLine.hasSwitch('remote-debugging-port') || app.commandLine.hasSwitch('remote-debugging-pipe'),
+    dark: () => {
+      const appearance = settings.readWindowCloseSetting().appearance;
+      return appearance === 'dark' || (appearance !== 'light' && require('electron').nativeTheme.shouldUseDarkColors);
+    },
+    applyProxy: ses => cobrowserProxy.applyToTemporarySession(ses),
+  });
+  // User-only entry: no browser:command / HTTP bridge / relay route. Private views
+  // never enter windows/convs, so all agent consumers see the ordinary registry only.
+  ipcMain.handle('cobrowserChrome:private', async event => {
+    if (event.sender !== chromeView.view?.webContents || event.senderFrame !== event.sender.mainFrame) return { ok: false };
+    try { await privateBrowser.open(); hideChromeView('private'); return { ok: true }; }
+    catch { return { ok: false, error: '无法打开临时浏览会话' }; }
+  });
   ipcMain.handle('browser:iconAsset', (event, payload) => {
     if (event.senderFrame !== event.sender.mainFrame ||
         ![getMainWindow()?.webContents, chromeView.view?.webContents].includes(event.sender)) return null;

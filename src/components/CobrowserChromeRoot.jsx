@@ -216,6 +216,7 @@ export default function CobrowserChromeRoot() {
   }, []);
 
   const [present, setPresent] = useState(null);
+  const [privateError, setPrivateError] = useState('');
   const mode = present ? present.mode : null;
   const groupKey = present ? present.groupKey || "" : "";
   const [zoom, setZoom] = useState(ZOOM_DEFAULT);
@@ -593,6 +594,10 @@ export default function CobrowserChromeRoot() {
         <button type="button" className="cbchrome-item" onClick={() => bridge.setMode('site')}>当前网站数据…</button>
         <button type="button" className="cbchrome-item" onClick={() => bridge.setMode('data')}>浏览数据管理…</button>
         <button type="button" className="cbchrome-item" onClick={() => bridge.setMode('history')}>浏览历史…</button>
+        <button type="button" className="cbchrome-item" title={privateError || '在独立本机窗口中打开，共享临时会话'} onClick={async () => {
+          try { const result = await bridge.openPrivate(); setPrivateError(result?.ok ? '' : '无法打开无痕，请重试'); }
+          catch { setPrivateError('无法打开无痕，请重试'); }
+        }}>{privateError || '新建无痕标签…'}</button>
         <button type="button" className="cbchrome-item" onClick={() => bridge.setMode('permissions')}>网站权限…</button>
         <button type="button" className="cbchrome-item" onClick={() => openSettings("")}>
           设置…

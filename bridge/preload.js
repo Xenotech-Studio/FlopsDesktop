@@ -501,6 +501,7 @@ contextBridge.exposeInMainWorld("cobrowserChrome", {
   },
   /** page：settings 模式打开时先落在哪一页（"proxy" | "security"）。 */
   setMode: (mode, page) => ipcRenderer.invoke("cobrowserChrome:setMode", { mode, page }),
+  openPrivate: () => ipcRenderer.invoke('cobrowserChrome:private'),
   ready: () => ipcRenderer.invoke("cobrowserChrome:ready"),
   /** 代理下拉里切模式：direct | proxy | auto（当前状态随 present 一起下发）。 */
   setProxyMode: (mode) => ipcRenderer.invoke("cobrowserChrome:setProxyMode", { mode }),
