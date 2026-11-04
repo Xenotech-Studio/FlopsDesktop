@@ -1,7 +1,8 @@
 'use strict';
 const crypto = require('node:crypto');
 const { originOf, domainOf } = require('./cobrowserData');
-const LABELS = { camera: '摄像头', microphone: '麦克风', geolocation: '位置', notifications: '通知', clipboard: '剪贴板', screen: '屏幕共享' };
+// Keep the stored `clipboard` key for existing read grants/denials; write never uses it.
+const LABELS = { camera: '摄像头', microphone: '麦克风', geolocation: '位置', notifications: '通知', clipboard: '读取剪贴板', screen: '屏幕共享' };
 function capabilities(permission, details = {}) {
   if (permission === 'media') {
     const types = details.mediaTypes || [details.mediaType];
@@ -9,7 +10,7 @@ function capabilities(permission, details = {}) {
     return [...new Set(types.map(t => t === 'audio' ? 'microphone' : 'camera'))];
   }
   if (permission === 'display-capture') return ['screen'];
-  if (['clipboard-read', 'clipboard-sanitized-write', 'deprecated-sync-clipboard-read'].includes(permission)) return ['clipboard'];
+  if (['clipboard-read', 'deprecated-sync-clipboard-read'].includes(permission)) return ['clipboard'];
   return ['geolocation', 'notifications'].includes(permission) ? [permission] : [];
 }
 function siteOf(url) { const origin = originOf(url); return origin ? `${new URL(origin).protocol}//${domainOf(origin)}` : null; }
@@ -48,6 +49,7 @@ function createPermissionManager({ profile, read = () => [], write = () => {}, n
   }
   function check(wc, permission, requestingOrigin, details = {}) {
     const c = context(wc, details, requestingOrigin), types = capabilities(permission, details);
+    if (permission === 'clipboard-sanitized-write') return !!c;
     const allowed = !!c && !!types.length && types.every(type => value(c, type) === 'allow');
     if (allowed) track(wc);
     return allowed;
@@ -68,6 +70,14 @@ function createPermissionManager({ profile, read = () => [], write = () => {}, n
   }
   function request(wc, permission, callback, details = {}) {
     const c = context(wc, details), types = capabilities(permission, details);
+    // Chrome's ClipboardSanitizedWritePermissionContext defaults to ALLOW:
+    // https://chromium.googlesource.com/chromium/src/+/156.0.8078.48/components/permissions/contexts/clipboard_sanitized_write_permission_context.cc
+    // SECURITY: a focused page can overwrite the clipboard (e.g. a payment address).
+    // Chromium does NOT universally require transient activation once write is allowed.
+    // Leave Blink's secure-context/focus/Permissions Policy and any API-specific gesture
+    // checks intact; never grant clipboard-read or deprecated-sync-clipboard-read here.
+    // Only known HTTP(S) Cobrowser documents qualify, identically to check(). No grant saved.
+    if (permission === 'clipboard-sanitized-write') { callback(!!c); return; }
     if (!c || !types.length || types.some(type => value(c, type) === 'deny')) { callback(false); return; }
     if (types.every(type => value(c, type) === 'allow')) { track(wc); callback(true); return; }
     enqueue(wc, c, types, callback);

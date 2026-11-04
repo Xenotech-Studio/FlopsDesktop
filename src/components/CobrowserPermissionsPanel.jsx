@@ -25,7 +25,7 @@ export default function CobrowserPermissionsPanel({ bridge, onClose }) {
   };
   return <div className="cb-data-backdrop"><style>{dataPanelStyle}</style><section className="cb-data-panel" ref={panel} tabIndex={-1} role={req ? 'alertdialog' : 'dialog'} aria-modal="true" aria-label="网站权限" onKeyDown={e => { if (e.key === 'Escape' && !busy) onClose(); }}>
     <div className="cb-data-tools"><h2>网站权限 · 此设备 / 默认 Profile</h2><button className="cbchrome-action" disabled={busy} onClick={onClose}>关闭</button></div>
-    <p className="cb-data-hint">摄像头、麦克风、位置、通知、剪贴板、屏幕共享按来源与顶层站点授权。未接入的权限默认拒绝。操作系统仍可拒绝访问。</p>
+    <p className="cb-data-hint">摄像头、麦克风、位置、通知、读取剪贴板、屏幕共享按来源与顶层站点授权。普通写入剪贴板不询问，仍受浏览器安全限制。未接入的权限默认拒绝。操作系统仍可拒绝访问。</p>
     {error && <p role="alert" className="cbchrome-error">{error}</p>}
     {req && <div className="cb-data-confirm"><h2>网页请求使用{req.types.map(t => state.labels[t]).join('、')}</h2><p>来源：{req.origin}<br />所在站点：{req.topSite}</p>
       <p className="cb-data-hint">仅本次指当前页面文档；导航后失效。本会话到应用退出为止；长期授权只保存在本机。无论是否长期允许，屏幕共享每次仍需选择画面，不共享系统音频。</p>
