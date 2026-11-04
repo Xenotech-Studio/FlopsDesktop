@@ -507,7 +507,11 @@ function viewAttached(host, view) {
   return !!host && !host.isDestroyed() && host.contentView.children.includes(view);
 }
 
+let embeddedPrivateBrowser = null;
 function pageBounds(win, bounds, reason) {
+  // Delayed ordinary mount/recovery callbacks must not cover a private surface.
+  // Off-screen casting retains its own geometry and ordinary capture target.
+  if (embeddedPrivateBrowser?.blocksOrdinary() && !win._castHosted) bounds = hiddenBoundsFor(win);
   const before = win.view.getBounds();
   try { win.view.setBounds(bounds); }
   catch (error) {
@@ -2515,6 +2519,7 @@ function ensureShellReloadShortcut() {
 }
 
 function presentingConvForWindow(wid) {
+  if (embeddedPrivateBrowser?.blocksOrdinary()) return null;
   for (const [, conv] of convs) {
     if (conv.visible && conv.activeWindowId === wid && !conv._closingIds?.has(wid) && hasArea(conv.bounds)) return conv;
   }
@@ -2532,6 +2537,7 @@ function releasePresentedPlayback(win) {
 
 /** 与 presentingConvForWindow 同判据，但返回**对话 key**（供把选区引用路由回正在看它的那个对话的 composer）。 */
 function presentingConvKeyForWindow(wid) {
+  if (embeddedPrivateBrowser?.blocksOrdinary()) return null;
   for (const [cid, conv] of convs) {
     if (conv.visible && conv.activeWindowId === wid && hasArea(conv.bounds)) return cid;
   }
@@ -3521,6 +3527,10 @@ function observePresentationWindow() {
 
 function applyBounds() {
   observePresentationWindow();
+  const privatePresented = embeddedPrivateBrowser?.blocksOrdinary() === true;
+  if (privatePresented) {
+    for (const win of windows.values()) htmlFullscreen.exit(win, { relayout: false, restoreFocus: false });
+  }
   // 外壳侧 F12 的挂钩点之三：主窗口可能是**后建的/重建的**（关掉所有窗口再从 dock 拉起来），
   // 那时 configure 早跑完了、也未必有新网页要建。applyBounds 每次显隐/切标签都会走，
   // 拿它当兜底最稳；本体只是一次 WeakSet 查询，可忽略不计。
@@ -3552,7 +3562,7 @@ function applyBounds() {
   }
   for (const [wid, win] of windows) {
     if (htmlFullscreen.present(win)) { applyDevToolsBounds(win, null); continue; }
-    const conv = presentingConvForWindow(wid) || newtabHandoff.coverFor(win);
+    const conv = privatePresented ? null : presentingConvForWindow(wid) || newtabHandoff.coverFor(win);
     const onscreen = !!conv && hasArea(conv.bounds);
     // A rendering lease is not a tab selection: agent reads must not start media.
     const agentBusy = [...convs.values()].some(c => c._agentCmdInFlight > 0 && c.windowIds.includes(wid));
@@ -3678,6 +3688,7 @@ function applyBounds() {
   applyDeviceBarBounds(deviceBarRect);
   applyChromeBounds(chromeRect);
   htmlFullscreen.raise(); // Native-fullscreen shell: page covers every auxiliary view.
+  embeddedPrivateBrowser?.reconcile();
 }
 
 // ── 广播 ─────────────────────────────────────────────────────────────────────
@@ -9096,6 +9107,12 @@ function destroyAll() {
 
 // ── 渲染层 IPC ───────────────────────────────────────────────────────────────
 function registerIpcHandlers(ipcMain) {
+  embeddedPrivateBrowser = require('./cobrowserPrivateEmbedded').createEmbeddedPrivateBrowser({
+    electron: require('electron'), getHost: getMainWindow,
+    enhanced: () => settings.getAppliedDevtoolsEnhanced() === true || app.commandLine.hasSwitch('remote-debugging-port') || app.commandLine.hasSwitch('remote-debugging-pipe'),
+    applyProxy: ses => cobrowserProxy.applyToTemporarySession(ses),
+    presentationChanged: () => { if (embeddedPrivateBrowser?.blocksOrdinary()) hideChromeView('private-presentation'); applyBounds(); },
+  });
   const privateBrowser = require('./cobrowserPrivate').createPrivateBrowser({
     electron: require('electron'),
     enhanced: () => settings.getAppliedDevtoolsEnhanced() === true || app.commandLine.hasSwitch('remote-debugging-port') || app.commandLine.hasSwitch('remote-debugging-pipe'),

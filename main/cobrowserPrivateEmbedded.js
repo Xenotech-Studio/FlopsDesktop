@@ -1,0 +1,202 @@
+'use strict';
+const crypto = require('node:crypto');
+const { createPermissionManager } = require('./cobrowserPermissions');
+const { webUrl } = require('./cobrowserPrivate');
+
+// Local presentation only. NEVER register these views in browserView windows/convs,
+// metadata, history, icons, relay, capture or CDP helpers. This is an application
+// boundary, NOT an OS sandbox against arbitrary same-user commands / global CDP.
+function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy, presentationChanged }) {
+  const { WebContentsView, session, ipcMain, dialog } = electron;
+  const groups = new Map(), surfaces = new Map(), queues = new Map(), observed = new WeakSet();
+  let revision = 0;
+  const validHost = h => h && !h.isDestroyed();
+  const trusted = e => validHost(getHost()) && e.sender === getHost().webContents && e.senderFrame === e.sender.mainFrame;
+  function snapshot(cid) {
+    const g = groups.get(cid);
+    return { conversationId: cid, revision, selected: !!g?.selected, enhanced: enhanced(), error: g?.error || '',
+      active: g?.active || null, tabs: g ? [...g.tabs.values()].map(t => ({ id: t.id, title: t.title, url: t.url,
+        canGoBack: t.wc.navigationHistory.canGoBack(), canGoForward: t.wc.navigationHistory.canGoForward() })) : [],
+      permissions: g?.permissions.list() || { requests: [], labels: {} } };
+  }
+  function publish(cid) {
+    const host = surfaces.get(cid)?.host;
+    if (validHost(host)) host.webContents.send('cobrowserPrivate:state', snapshot(cid));
+  }
+  function presenting() {
+    // One local viewport owner. Visibility comes ONLY from trusted shell leases,
+    // never from an ordinary/agent view.setVisible or a conversation's active ID.
+    return [...surfaces.values()].reverse().find(s => s.visible && validHost(s.host)) || null;
+  }
+  function blocksOrdinary() { const s = presenting(); return !!s && !!groups.get(s.cid)?.selected; }
+  function reconcile() {
+    // Synchronous hide -> bounds -> show transaction, no asynchronous native show.
+    // Every delayed callback re-enters here and reads the latest revision/owner.
+    const epoch = revision, surface = presenting();
+    for (const g of groups.values()) for (const t of g.tabs.values()) t.view.setVisible(false);
+    if (!surface) return;
+    const g = groups.get(surface.cid), b = surface.bounds;
+    if (!g?.selected || !b || !surface.pageVisible || g.permissions.list().requests.length || g.confirming) return;
+    const t = g.tabs.get(g.active);
+    if (!t || t.wc.isDestroyed() || epoch !== revision) return;
+    if (t.host !== surface.host) {
+      if (validHost(t.host)) t.host.contentView.removeChildView(t.view);
+      surface.host.contentView.addChildView(t.view); t.host = surface.host;
+    }
+    t.view.setBounds(b);
+    if (epoch === revision && g.selected) t.view.setVisible(true);
+  }
+  function changed(cid) { revision++; presentationChanged(); reconcile(); if (cid) publish(cid); }
+  async function dispose(cid) {
+    const g = groups.get(cid);
+    if (!g || g.closed) return;
+    g.closed = true; groups.delete(cid); changed(cid);
+    for (const t of [...g.tabs.values()]) {
+      try { if (validHost(t.host)) t.host.contentView.removeChildView(t.view); } catch {}
+      if (!t.wc.isDestroyed()) t.wc.close({ waitForBeforeUnload: false });
+    }
+    g.tabs.clear();
+    // Electron has no Session.destroy(). Clear and retire this unique memory
+    // partition; never reuse it, even if one native cleanup promise fails.
+    await Promise.allSettled(['clearStorageData', 'clearCache', 'clearAuthCache', 'closeAllConnections'].map(name => Promise.resolve().then(() => g.session[name]())));
+  }
+  function observe(host) {
+    if (observed.has(host)) return;
+    observed.add(host);
+    host.once('closed', () => {
+      for (const [cid, s] of surfaces) if (s.host === host) { surfaces.delete(cid); void dispose(cid); }
+      changed();
+    });
+    host.webContents.once('render-process-gone', () => {
+      for (const s of surfaces.values()) if (s.host === host) s.visible = false;
+      changed(); // Hide on shell crash; no private pixels on a stale geometry lease.
+    });
+  }
+  async function ensure(cid, owner) {
+    if (groups.has(cid)) return groups.get(cid);
+    const s = surfaces.get(cid);
+    if (!s || s.owner !== owner || !validHost(s.host)) throw Error('unavailable');
+    const partition = `flops-private-${crypto.randomUUID()}`;
+    const ses = session.fromPartition(partition, { cache: false });
+    const g = { cid, host: s.host, session: ses, tabs: new Map(), selected: false, active: null, closed: false };
+    g.permissions = createPermissionManager({ profile: partition,
+      allowedPage: wc => !g.closed && [...g.tabs.values()].some(t => t.wc === wc),
+      notify: () => changed(cid) });
+    ses.setPermissionCheckHandler((...args) => { try { return g.permissions.check(...args); } catch { return false; } });
+    ses.setPermissionRequestHandler((wc, permission, callback, details) => {
+      let replied = false;
+      const reply = v => { if (!replied) { replied = true; callback(v === true); } };
+      try { g.permissions.request(wc, permission, reply, details); } catch { reply(false); }
+    });
+    ses.setDevicePermissionHandler(() => false);
+    ses.setDisplayMediaRequestHandler((_r, callback) => callback({}));
+    ses.on('will-download', event => { event.preventDefault(); g.error = '本版无痕不支持下载；未保存文件。'; publish(cid); });
+    try {
+      await applyProxy(ses);
+      if (surfaces.get(cid)?.owner !== owner || !validHost(s.host)) throw Error('unavailable');
+      groups.set(cid, g); return g;
+    } catch {
+      await Promise.allSettled([ses.clearStorageData(), ses.clearCache(), ses.closeAllConnections()]);
+      throw Error('unavailable');
+    }
+  }
+  function add(g, url = 'about:blank') {
+    if (g.closed) return;
+    const view = new WebContentsView({ webPreferences: { session: g.session, sandbox: true, contextIsolation: true, nodeIntegration: false } });
+    const wc = view.webContents;
+    const t = { id: crypto.randomUUID(), view, wc, host: null, title: '新无痕标签', url: '', recordHistory: false };
+    g.tabs.set(t.id, t); g.active = t.id; g.selected = true;
+    const update = () => { if (g.closed || wc.isDestroyed()) return; t.url = wc.getURL(); t.title = wc.getTitle() || '新无痕标签'; publish(g.cid); };
+    for (const event of ['did-navigate', 'did-navigate-in-page', 'page-title-updated']) wc.on(event, update);
+    wc.on('will-navigate', (event, url) => { if (!webUrl(url)) event.preventDefault(); });
+    wc.on('will-redirect', (event, url) => { if (!webUrl(url)) event.preventDefault(); });
+    wc.setWindowOpenHandler(({ url }) => { const target = webUrl(url); if (target) add(g, target); return { action: 'deny' }; });
+    wc.on('destroyed', () => {
+      g.tabs.delete(t.id);
+      try { if (validHost(t.host)) t.host.contentView.removeChildView(view); } catch {}
+      if (g.closed) return;
+      if (g.active === t.id) g.active = g.tabs.keys().next().value;
+      if (!g.tabs.size) void dispose(g.cid); else changed(g.cid);
+    });
+    changed(g.cid);
+    void wc.loadURL(url).catch(() => { if (!g.closed) { g.error = '页面未能加载，请检查地址或网络。'; publish(g.cid); } });
+  }
+  function enqueue(cid, task) {
+    const next = (queues.get(cid) || Promise.resolve()).catch(() => {}).then(task);
+    queues.set(cid, next);
+    void next.finally(() => { if (queues.get(cid) === next) queues.delete(cid); }).catch(() => {});
+    return next;
+  }
+  async function openFor(cid) {
+    const owner = surfaces.get(cid)?.owner;
+    if (!owner) throw Error('unavailable');
+    return enqueue(cid, async () => { const g = await ensure(cid, owner); add(g); });
+  }
+  ipcMain.handle('cobrowserPrivate:embedded', async (event, payload = {}) => {
+    const unavailable = { ok: false, error: '未找到或不可用' };
+    if (!trusted(event)) return unavailable;
+    const cid = typeof payload.conversationId === 'string' ? payload.conversationId : '';
+    const owner = typeof payload.owner === 'string' ? payload.owner : '';
+    if (!cid || cid.length > 200 || !owner || owner.length > 100) return unavailable;
+    const host = getHost();
+    // Control-plane leases are applied synchronously, even while close confirmation
+    // or navigation is awaiting a promise. Retired owners cannot resurrect a pane.
+    if (payload.action === 'bind') {
+      const old = surfaces.get(cid);
+      if (old?.retired?.has(owner)) return unavailable;
+      const retired = old?.retired || new Set();
+      if (old?.owner && old.owner !== owner) retired.add(old.owner);
+      surfaces.delete(cid);
+      surfaces.set(cid, { cid, owner, host, retired, sequence: -1, visible: false, pageVisible: false, bounds: null });
+      observe(host); changed(cid); return { ok: true, state: snapshot(cid) };
+    }
+    const s = surfaces.get(cid);
+    if (!s || s.host !== host || s.owner !== owner) return unavailable;
+    if (payload.action === 'layout' || payload.action === 'unbind') {
+      if (!Number.isSafeInteger(payload.sequence) || payload.sequence <= s.sequence) return unavailable;
+      s.sequence = payload.sequence;
+      if (payload.action === 'unbind') { s.visible = false; s.retired.add(owner); s.owner = null; }
+      else {
+        const b = payload.bounds;
+        s.visible = payload.visible === true;
+        s.pageVisible = payload.pageVisible === true;
+        s.bounds = b && ['x','y','width','height'].every(k => Number.isFinite(b[k])) && b.width > 0 && b.height > 0
+          ? { x: Math.round(b.x), y: Math.round(b.y), width: Math.round(b.width), height: Math.round(b.height) } : null;
+      }
+      changed(); return { ok: true };
+    }
+    try {
+      return await enqueue(cid, async () => {
+        if (surfaces.get(cid)?.owner !== owner) return unavailable;
+        if (payload.action === 'new') { add(await ensure(cid, owner)); return { ok: true }; }
+        const g = groups.get(cid), t = g?.tabs.get(payload.id || g.active);
+        if (!g || g.closed) return unavailable;
+        switch (payload.action) {
+          case 'select': g.selected = payload.selected === true; changed(cid); break;
+          case 'activate': if (!t) return unavailable; g.active = t.id; changed(cid); break;
+          case 'permission': g.permissions.answer(payload); break;
+          case 'close': {
+            if (!t) return unavailable;
+            g.confirming = true; changed(cid);
+            let response;
+            try { ({ response } = await dialog.showMessageBox(host, { type: 'question', buttons: ['取消','关闭'], defaultId: 0, cancelId: 0,
+              message: '关闭无痕标签？', detail: g.tabs.size === 1 ? '将丢弃本对话无痕会话的数据，普通浏览不受影响。' : '最后一个无痕标签关闭时将丢弃本会话数据。' })); }
+            finally { g.confirming = false; changed(cid); }
+            if (response === 1 && !g.closed && surfaces.get(cid)?.owner === owner) t.wc.close({ waitForBeforeUnload: false });
+            break;
+          }
+          case 'navigate': { const url = webUrl(payload.url); if (!t || !url) return unavailable; g.error = ''; void t.wc.loadURL(url).catch(() => { if (!g.closed) { g.error = '页面未能加载'; publish(cid); } }); break; }
+          case 'back': if (t?.wc.navigationHistory.canGoBack()) t.wc.navigationHistory.goBack(); break;
+          case 'forward': if (t?.wc.navigationHistory.canGoForward()) t.wc.navigationHistory.goForward(); break;
+          case 'reload': t?.wc.reload(); break;
+          case 'devtools': t?.wc.openDevTools({ mode: 'detach' }); break;
+          default: return unavailable;
+        }
+        return { ok: true };
+      });
+    } catch { return unavailable; }
+  });
+  // Internal presentation controls only; never export IDs/views/lookup to a bridge.
+  return { openFor, blocksOrdinary, reconcile };
+}
+module.exports = { createEmbeddedPrivateBrowser };
