@@ -17,3 +17,7 @@ Pillow>=10.0.0
 # build-runtime.js 先装好的这份环境，故声明在这里而非 python_cli/requirements.txt。
 appdirs>=1.4.4
 packaging>=24.0
+
+# Read-only PDF/DOCX document extraction.
+PyMuPDF>=1.24.0
+python-docx>=1.1.0

@@ -51,6 +51,7 @@ from ...executor import claude_cli
 from ...executor import codex_cli
 from ...executor import run_summary
 from ...executor import tree_grep
+from ...executor.document_parse import parse_document
 from ...executor.remote import ExecutorRemote
 from ...executor.shell_runner import run_via_user_shell, wsl_executable
 from ...executor.bg_task_registry import get_registry as get_bg_task_registry, default_task_log_dir
@@ -1243,6 +1244,7 @@ class RuntimeService:
             "executor.files.list",
             "executor.files.search",
             "executor.files.read",
+            "executor.document.parse",
             "executor.files.read_stream.v1",
             "executor.files.write",
             "executor.files.delete",
@@ -7563,6 +7565,8 @@ class RuntimeService:
         if tool_name == "local_search_files":
             tid = (task or {}).get("task_id") if isinstance(task, dict) else None
             return self.search_workspace_files(arguments, task_id=tid)
+        if tool_name == "local_document_parse":
+            return parse_document(arguments, self._resolve_workspace_path)
         if tool_name == "local_read_file":
             return self.read_workspace_text(arguments)
         if tool_name == "local_stat_file":

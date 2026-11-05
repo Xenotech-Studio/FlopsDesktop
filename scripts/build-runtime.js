@@ -102,6 +102,9 @@ run(py, [
   // PyInstaller AST 扫描会漏 PIL 内部插件子模块 (JpegImagePlugin / PngImagePlugin / ...)。
   // 显式 collect-all PIL,确保 local_read_file 读图分支在 bundled 包里能跑。
   "--collect-all=PIL",
+  "--collect-all=pymupdf",
+  "--hidden-import=fitz",
+  "--collect-all=docx",
   // SRP 登录链路（client/srp_client.py: from argon2.low_level import ...）。
   // argon2-cffi 22.x 起把 C bindings 拆到独立 _argon2_cffi_bindings 包,
   // 通过 cffi 运行时动态加载扩展,PyInstaller AST 追不到 → bundled core 在
