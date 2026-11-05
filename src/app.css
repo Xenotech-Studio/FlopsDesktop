@@ -1390,7 +1390,8 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
 .allowlist-modal {
   width: 100%;
   max-width: 420px;
-  background: #fff;
+  background: var(--color-bg);
+  color: var(--color-text);
   border-radius: 12px;
   padding: 20px;
   box-shadow: 0 16px 48px rgba(0, 0, 0, 0.24);
@@ -1399,20 +1400,21 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   margin: 0 0 14px;
   font-size: 16px;
   font-weight: 600;
-  color: #171717;
+  color: var(--color-text-strong);
 }
 .allowlist-modal-label {
   display: block;
   margin: 12px 0 5px;
   font-size: 12px;
-  color: #6b7280;
+  color: var(--color-text-muted);
 }
 .allowlist-modal-input {
   width: 100%;
   padding: 9px 11px;
-  border: 1px solid #d4d4d4;
+  border: 1px solid var(--color-border-strong);
   border-radius: 8px;
-  background: #f9fafb;
+  background: var(--color-bg-muted);
+  color: var(--color-text);
   font-size: 13px;
   box-sizing: border-box;
 }
@@ -1440,12 +1442,12 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   border: none;
   border-radius: 8px;
   background: transparent;
-  color: #374151;
+  color: var(--color-text-body);
   font-size: 14px;
   cursor: pointer;
 }
 .allowlist-modal-picker-item:hover {
-  background: #f3f4f6;
+  background: var(--color-bg-muted);
 }
 .allowlist-modal-status {
   display: flex;
@@ -1459,16 +1461,16 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   word-break: break-all;
 }
 .allowlist-modal-status.is-testing {
-  background: #eff6ff;
-  color: #1d4ed8;
+  background: color-mix(in srgb, #3b82f6 12%, var(--color-bg));
+  color: var(--color-text);
 }
 .allowlist-modal-status.is-ok {
-  background: #f0fdf4;
-  color: #15803d;
+  background: color-mix(in srgb, #22c55e 12%, var(--color-bg));
+  color: var(--color-text);
 }
 .allowlist-modal-status.is-err {
-  background: #fef2f2;
-  color: #b91c1c;
+  background: color-mix(in srgb, var(--error, #b91c1c) 12%, var(--color-bg));
+  color: var(--error, #b91c1c);
 }
 .allowlist-modal-status-icon {
   flex-shrink: 0;
@@ -1497,7 +1499,7 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
   width: 16px;
   height: 16px;
   border: 2px solid rgba(29, 78, 216, 0.25);
-  border-top-color: #1d4ed8;
+  border-top-color: var(--color-text);
   border-radius: 50%;
   animation: allowlist-spin 0.7s linear infinite;
 }
@@ -1515,23 +1517,23 @@ html.electron-macos-inset-titlebar .app-content > .tabs {
 .allowlist-modal-actions-spacer {
   flex: 1 1 auto;
 }
-/* 弹窗主按钮（创建/保存）：实心黑，与桌面端主操作风格一致 */
-.app-update-check-btn.allowlist-modal-primary {
-  background: #171717;
-  color: #fff;
-  border-color: #171717;
+/* 弹窗主按钮（创建/保存）：随主题反色，保持操作对比度 */
+.allowlist-modal .app-update-check-btn.allowlist-modal-primary {
+  background: var(--color-text-strong);
+  color: var(--color-bg);
+  border-color: var(--color-text-strong);
 }
-.app-update-check-btn.allowlist-modal-primary:hover:not(:disabled) {
-  background: #000;
+.allowlist-modal .app-update-check-btn.allowlist-modal-primary:hover:not(:disabled) {
+  background: var(--color-text);
 }
 /* 删除订阅：危险态 */
-.app-update-check-btn.allowlist-modal-danger {
-  color: #b91c1c;
+.allowlist-modal .app-update-check-btn.allowlist-modal-danger {
+  color: var(--error, #b91c1c);
   border-color: transparent;
   background: transparent;
 }
-.app-update-check-btn.allowlist-modal-danger:hover:not(:disabled) {
-  background: #fef2f2;
+.allowlist-modal .app-update-check-btn.allowlist-modal-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--error, #b91c1c) 12%, var(--color-bg));
 }
 .allowlist-checkbox-list {
   display: flex;
