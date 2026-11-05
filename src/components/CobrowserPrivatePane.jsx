@@ -72,7 +72,7 @@ export function usePrivateGroup(conversationId, paneActive, reflowSignal) {
 export function PrivateGroupToggle({ available, selected, command }) {
   if (!available) return null;
   const label = selected ? '当前：无痕浏览；切换到普通浏览' : '当前：普通浏览；切换到无痕浏览';
-  return <button type="button" className="browser-nav-btn cobrowser-group-toggle" title={label} aria-label={label}
+  return <button type="button" className="cowriter-doc-catalog-inline-btn cobrowser-group-toggle" title={label} aria-label={label}
     aria-pressed={selected} onClick={() => void command('select', { selected: !selected })}>
     <ModeSwitchIcon Icon={selected ? VenetianMask : Globe} size={15} />
   </button>;
