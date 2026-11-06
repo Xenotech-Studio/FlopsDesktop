@@ -5569,7 +5569,7 @@ const SELECTION_ANCHOR_JS = (exact, cx, cy) => `(function () {
   } catch (e) { return null; }
 })()`;
 
-/** 注入到**页面主世界**的对话框覆盖脚本（经 Page.addScriptToEvaluateOnNewDocument，早于页面脚本）。
+/** 注入到**页面主世界**的对话框覆盖脚本（活跃能力由 preload 安装，动作前再次确认）。
  *
  *  **为什么非覆盖不可**：Electron 的 alert/confirm 在 macOS 上是挂在窗口上的原生 sheet。CDP 的
  *  Page.handleJavaScriptDialog 只解决 **Chromium 层**的对话框状态 —— 页面 JS 会解冻、返回值也正确
@@ -5596,16 +5596,13 @@ const SELECTION_ANCHOR_JS = (exact, cx, cy) => `(function () {
  *  `TypeError: Atomics.wait cannot be called in this context`（window agent 的 [[CanBlock]] 恒为
  *  false，规范如此）。拿到隔离也没有收益，只有对第三方站点的破坏。
  *
- *  失败回落到原函数（弹原生框）：通道断了（协议没注册上、窗口正在销毁）时，宁可给一个丑但能用的
- *  原生框，也不能静默返回 false —— 那会让用户点了删除却什么都没发生，且毫无解释。 */
+ *  接管后通道失败必须显式抛错，不能再调用原生框：请求可能已经登记了 pendingDialog，
+ *  此时 native fallback 会制造第二份确认 UI。也不能伪造 true/false 冒充用户决定。 */
 const DIALOG_OVERRIDE_JS = (nonce) => `(function () {
-  if (window.__flopsDialogInstalled) return;   // 幂等：导航重放 / 重复注入都安全
-  window.__flopsDialogInstalled = true;
+  var previous = window.__flopsDialogInstalled;
+  if (previous && ['alert','confirm','prompt'].every(name => window[name] === previous[name])) return;
   var NONCE = ${JSON.stringify(String(nonce || ""))};
-  var originals = Object.fromEntries(['alert','confirm','prompt'].map(name => [name, Object.getOwnPropertyDescriptor(window, name)]));
-  var nativeAlert = window.alert;
-  var nativeConfirm = window.confirm;
-  var nativePrompt = window.prompt;
+  var originals = previous?.originals || Object.fromEntries(['alert','confirm','prompt'].map(name => [name, Object.getOwnPropertyDescriptor(window, name)]));
   // 'ask' = 交给我们的弹窗等人点；agent 派发动作前会临时写成 accept/dismiss 做快捷应答。
   window.__flopsDialogPolicy = 'ask';
   function policy() { return window.__flopsDialogPolicy || 'ask'; }
@@ -5628,21 +5625,22 @@ const DIALOG_OVERRIDE_JS = (nonce) => `(function () {
   }
   def('alert', function (msg) {
     // alert 无返回值，但**仍然要阻塞**：页面预期"用户已经看到了"才继续往下走。
-    try { ask('alert', msg, null); } catch (e) { return nativeAlert(msg); }
+    try { ask('alert', msg, null); } catch (e) { throw new Error('Flops dialog channel unavailable'); }
     return undefined;
   });
   def('confirm', function (msg) {
     var r;
-    try { r = ask('confirm', msg, null); } catch (e) { return nativeConfirm(msg); }
+    try { r = ask('confirm', msg, null); } catch (e) { throw new Error('Flops dialog channel unavailable'); }
     return !!(r && r.result);
   });
   def('prompt', function (msg, dflt) {
     // Electron 本来根本没实现 window.prompt（页面调用直接抛错，实测过）。收编之后反而能用了。
     var r;
-    try { r = ask('prompt', msg, dflt); } catch (e) { return nativePrompt(msg, dflt); }
+    try { r = ask('prompt', msg, dflt); } catch (e) { throw new Error('Flops dialog channel unavailable'); }
     return r && r.result ? String(r.text == null ? '' : r.text) : null;
   });
-  var installed = { alert: window.alert, confirm: window.confirm, prompt: window.prompt };
+  var installed = { alert: window.alert, confirm: window.confirm, prompt: window.prompt, originals };
+  window.__flopsDialogInstalled = installed;
   window.__flopsRestoreDialogs = function () {
     for (var name of ['alert','confirm','prompt']) {
       if (window[name] === installed[name]) {
@@ -6429,10 +6427,10 @@ function fsPathWithin(childReal, rootReal) {
 async function setDialogPolicy(win, policy) {
   const v = JSON.stringify(String(policy || "ask"));
   // A frame may already be blocked by a native dialog; never wait indefinitely.
-  await Promise.race([
+  return await Promise.race([
     Promise.all(win.view.webContents.mainFrame.framesInSubtree.map(frame =>
-      frame.executeJavaScript(`${DIALOG_OVERRIDE_JS(win._dialogNonce)}; window.__flopsDialogPolicy = ${v}; void 0`).catch(() => {}))),
-    waitMs(800),
+      frame.executeJavaScript(`${DIALOG_OVERRIDE_JS(win._dialogNonce)}; window.__flopsDialogPolicy = ${v}; !!window.__flopsDialogInstalled && ['alert','confirm','prompt'].every(name => window[name] === window.__flopsDialogInstalled[name])`).catch(() => false))).then(results => results.length > 0 && results.every(x => x === true)),
+    waitMs(800).then(() => false),
   ]);
 }
 
@@ -6441,6 +6439,12 @@ function restoreDialogs(win) {
   for (const frame of win.view.webContents.mainFrame.framesInSubtree) {
     void frame.executeJavaScript("window.__flopsRestoreDialogs?.(); void 0").catch(() => {});
   }
+}
+
+// Recheck immediately before remote input, not just at stream.start: navigation,
+// a new iframe or a website replacing confirm can invalidate that earlier setup.
+async function prepareRemoteDialogInput(win) {
+  return await ensureDebuggerReady(win) && await setDialogPolicy(win, 'ask');
 }
 
 /** 读走「agent 预声明策略被就地应答掉」的那条记录（读后即清，避免下一次动作重复上报）。
@@ -6497,9 +6501,9 @@ function clearDialogTimer(win) {
 /** 挂 debugger 并接管 JS 对话框。
  *
  *  **Page.enable 是有副作用的**（已实测，Electron 40.10.6 / Chromium 144）：一旦启用，
- *  window.alert/confirm 不再弹 Electron 原生模态，而是发 Page.javascriptDialogOpening
- *  交给 CDP 客户端应答。这意味着接管之后**人类用户也看不到原生弹窗了** —— 所以
- *  CobrowserPane 必须把 pendingDialog 渲染成页内确认条，否则等于把人的能力一起砍掉。
+ *  Page.enable 只让 Page.javascriptDialogOpening 可被观察，不保证 Electron 不显示
+ *  原生模态。只有主世界 override 能在调用前阻止原生框；这里保留漏网事件供 agent
+ *  观察/应答，不能把收到 CDP 事件误认为 override 已安装成功。
  *
  *  不接管的代价更大：不 enable 时原生模态会**阻塞渲染器**，此后每一条 executeJavaScript
  *  都不会 resolve（实测 4s 仍 pending），agent 的所有命令一路超时——这正是「点了删除之后
@@ -6791,7 +6795,7 @@ async function startFrameStream(win, opts) {
   await ensureDebuggerReady(win); // Page 域事件没开起来就收不到 screencastFrame
   applyBounds(); // _frameStream 已置位：不在屏的窗口这一下会被搬进投屏宿主
   releasePresentedPlayback(win); // 也覆盖已因 agent 租约寄养、此刻才开始被远端观看的窗口
-  await setDialogPolicy(win, "ask");
+  if (!await setDialogPolicy(win, "ask")) return false;
   try {
     await cdp(win, "Page.startScreencast", {
       format: "jpeg",
@@ -7626,7 +7630,7 @@ async function withDialogPolicy(win, onDialog, run) {
   const policy = onDialog === "accept" || onDialog === "dismiss" ? onDialog : "ask";
   win._dialogUsers = (win._dialogUsers || 0) + 1;
   try {
-    await setDialogPolicy(win, policy);
+    if (!await setDialogPolicy(win, policy)) throw Error('dialog interception unavailable; action not dispatched');
     return await run();
   } finally {
     win._dialogUsers = Math.max(0, win._dialogUsers - 1);
@@ -8702,7 +8706,7 @@ async function runCommand(command, a, gkey, ctx) {
       const win = activeWindowOf(gkey);
       if (!win || isDefaultPageWindow(win)) return { ok: false, error: "default page has no remote input" };
       if (a.windowId && normalizeObjectId(a.windowId) !== win.id) return { ok: false, error: "input window changed" };
-      if (!ensureDebugger(win)) return { ok: false, error: "debugger unavailable" };
+      if (!await prepareRemoteDialogInput(win)) return { ok: false, error: "dialog interception unavailable; input not dispatched" };
       const x = Number(a.x) || 0;
       const y = Number(a.y) || 0;
       const button = a.button === "right" ? "right" : a.button === "middle" ? "middle" : "left";
@@ -8720,7 +8724,7 @@ async function runCommand(command, a, gkey, ctx) {
       const win = activeWindowOf(gkey);
       if (!win || isDefaultPageWindow(win)) return { ok: false, error: "default page has no remote input" };
       if (a.windowId && normalizeObjectId(a.windowId) !== win.id) return { ok: false, error: "input window changed" };
-      if (!ensureDebugger(win)) return { ok: false, error: "debugger unavailable" };
+      if (!await prepareRemoteDialogInput(win)) return { ok: false, error: "dialog interception unavailable; input not dispatched" };
       try {
         await cdp(win, "Input.dispatchMouseEvent", { type: "mouseMoved", x: Number(a.x) || 0, y: Number(a.y) || 0 });
         return { ok: true };
@@ -8732,7 +8736,7 @@ async function runCommand(command, a, gkey, ctx) {
       const win = activeWindowOf(gkey);
       if (!win || isDefaultPageWindow(win)) return { ok: false, error: "default page has no remote input" };
       if (a.windowId && normalizeObjectId(a.windowId) !== win.id) return { ok: false, error: "input window changed" };
-      if (!ensureDebugger(win)) return { ok: false, error: "debugger unavailable" };
+      if (!await prepareRemoteDialogInput(win)) return { ok: false, error: "dialog interception unavailable; input not dispatched" };
       try {
         await cdp(win, "Input.dispatchMouseEvent", {
           type: "mouseWheel",
@@ -8750,7 +8754,7 @@ async function runCommand(command, a, gkey, ctx) {
       const win = activeWindowOf(gkey);
       if (!win || isDefaultPageWindow(win)) return { ok: false, error: "default page has no remote input" };
       if (a.windowId && normalizeObjectId(a.windowId) !== win.id) return { ok: false, error: "input window changed" };
-      if (!ensureDebugger(win)) return { ok: false, error: "debugger unavailable" };
+      if (!await prepareRemoteDialogInput(win)) return { ok: false, error: "dialog interception unavailable; input not dispatched" };
       try {
         const type = ["keyDown", "keyUp", "rawKeyDown", "char"].includes(a.type) ? a.type : "keyDown";
         const params = { type, key: a.key, code: a.code, windowsVirtualKeyCode: Number(a.keyCode) || 0, modifiers: Number(a.modifiers) || 0 };
@@ -8765,7 +8769,7 @@ async function runCommand(command, a, gkey, ctx) {
       const win = activeWindowOf(gkey);
       if (!win || isDefaultPageWindow(win)) return { ok: false, error: "default page has no remote input" };
       if (a.windowId && normalizeObjectId(a.windowId) !== win.id) return { ok: false, error: "input window changed" };
-      if (!ensureDebugger(win)) return { ok: false, error: "debugger unavailable" };
+      if (!await prepareRemoteDialogInput(win)) return { ok: false, error: "dialog interception unavailable; input not dispatched" };
       try {
         await cdp(win, "Input.insertText", { text: String(a.text || "") });
         return { ok: true };
