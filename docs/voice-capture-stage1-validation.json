@@ -1,0 +1,171 @@
+{
+  "date": "2026-11-06",
+  "stage": 1,
+  "status": "stopped-acoustic-validation-not-passed",
+  "committed": false,
+  "implementation": "Work in progress. AUVoiceProcessingIO processed mono uplink, 16000 Hz s16le. Original prototype used AVAudioEngine; these paths have not been shown equivalent acoustically.",
+  "transport": {
+    "events": [
+      {
+        "type": "window-ready",
+        "time": 1793946509130
+      },
+      {
+        "type": "click-start",
+        "time": 1793946510631
+      },
+      {
+        "type": "recording",
+        "time": 1793946511735
+      },
+      {
+        "type": "click-stop",
+        "time": 1793946519735
+      },
+      {
+        "type": "ws-finish",
+        "time": 1793946519912
+      }
+    ],
+    "pcmBytes": 256718,
+    "finish": true,
+    "rms": 0.011441758111000757,
+    "peak": 0.086883544921875,
+    "renderer": [
+      {
+        "type": "正在启动",
+        "detail": "",
+        "time": 1793946510635
+      },
+      {
+        "type": "正在录音",
+        "detail": "",
+        "time": 1793946511720
+      },
+      {
+        "type": "正在停止",
+        "detail": "",
+        "time": 1793946519737
+      },
+      {
+        "type": "录音结束",
+        "detail": "",
+        "time": 1793946522414
+      }
+    ]
+  },
+  "acoustic": {
+    "before": [
+      {
+        "rms_dBFS": -26.11267852783203,
+        "music_bands_dBFS": -31.31534258928642
+      }
+    ],
+    "min-before": [
+      {
+        "rms_dBFS": -67.49777221679688,
+        "music_bands_dBFS": -75.62798709757384
+      },
+      {
+        "rms_dBFS": -75.3867416381836,
+        "music_bands_dBFS": -83.54198237966942
+      },
+      {
+        "rms_dBFS": -64.57615661621094,
+        "music_bands_dBFS": -72.6430060191102
+      }
+    ],
+    "max": [
+      {
+        "rms_dBFS": -68.93346405029297,
+        "music_bands_dBFS": -79.73934352539015
+      },
+      {
+        "rms_dBFS": -76.77832794189453,
+        "music_bands_dBFS": -87.72105004525596
+      },
+      {
+        "rms_dBFS": -66.06147003173828,
+        "music_bands_dBFS": -76.7990845428064
+      }
+    ],
+    "min-after": [
+      {
+        "rms_dBFS": -72.62970733642578,
+        "music_bands_dBFS": -89.09382283745757
+      },
+      {
+        "rms_dBFS": -80.30963134765625,
+        "music_bands_dBFS": -96.93379331328546
+      },
+      {
+        "rms_dBFS": -69.64057159423828,
+        "music_bands_dBFS": -86.03348574898023
+      }
+    ],
+    "after": [
+      {
+        "rms_dBFS": -25.757976531982422,
+        "music_bands_dBFS": -37.52837408511796
+      }
+    ]
+  },
+  "acoustic_events": [
+    {
+      "type": "play",
+      "time": 1793946539.513
+    },
+    {
+      "type": "ready",
+      "time": 1793946546.813
+    },
+    {
+      "type": "min-before",
+      "time": 1793946546.813
+    },
+    {
+      "type": "max",
+      "time": 1793946552.813
+    },
+    {
+      "type": "min-after",
+      "time": 1793946558.813
+    },
+    {
+      "type": "stop",
+      "time": 1793946564.813
+    },
+    {
+      "type": "released",
+      "time": 1793946565.045
+    }
+  ],
+  "interpretation": "Fixed configuration min/max/min test did not reproduce the original approximately 30 dB relative music-band reduction. Observed max-minus-min: -4.11/-4.18/-4.16 dB. Return-to-min also failed to recover the initial spectral baseline, so this is NOT a calibrated attenuation estimate. Before/after stop RMS delta +0.35 dB; do not compare before/during across channel configuration changes.",
+  "artifacts": [
+    "/tmp/flops-voice-integration-acoustic",
+    "/tmp/flops-probe-voice-20261106-1",
+    "/tmp/flops-ducking-prototype/REPORT.txt"
+  ],
+  "not_verified": [
+    "real ASR transcript",
+    "actual product composer click",
+    "strong ducking in integrated implementation",
+    "startup/stop race suite",
+    "permission denial",
+    "device mapping and switching",
+    "Bluetooth and unplug",
+    "complete teardown matrix",
+    "packaging and nested signing",
+    "Intel hardware",
+    "clean installation"
+  ],
+  "known_wip_limits": [
+    "Explicit Chromium device selections currently fall back to browser capture, rather than native UID mapping.",
+    "Mid-session native failure stops dictation; automatic restart is not implemented.",
+    "Development helper requires node scripts/build-voice-capture.cjs; packaging is not wired.",
+    "New lifecycle and continuous-mode changes need regression tests and review before release."
+  ],
+  "next_investigation": "旧记录仅保留历史；扬声器外放与麦克风回采无法区分 AEC 与系统压低，不再用于声学判断。后续只做静默自动验证，主观效果留给用户验收。",
+  "historical_only": true,
+  "superseded_by": "docs/voice-capture.md"
+}

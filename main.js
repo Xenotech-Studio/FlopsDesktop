@@ -10,11 +10,15 @@ const {
   nativeTheme,
   globalShortcut,
   powerMonitor,
+  systemPreferences,
 } = require("electron");
 const { spawnSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 const autoUpdater = require("electron-updater").autoUpdater;
+
+const { registerVoiceCapture } = require("./main/voiceCapture");
+registerVoiceCapture({ app, ipcMain, systemPreferences });
 
 const settings = require("./main/settings");
 const launchAgent = require("./main/launchAgent");

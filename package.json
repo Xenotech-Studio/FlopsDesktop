@@ -20,7 +20,9 @@
     "build:install": "node ./scripts/build-and-install.js",
     "builded:install": "node ./scripts/install-silent.js",
     "prebuild-deps": "powershell -ExecutionPolicy Bypass -File ./scripts/pre-download-builder-deps.ps1",
-    "generate-app-icons": "node scripts/generate-app-icons.js"
+    "generate-app-icons": "node scripts/generate-app-icons.js",
+    "build:voice-capture": "node scripts/build-voice-capture.cjs",
+    "test:voice-capture": "node --test scripts/test-voice-capture.cjs scripts/test-voice-capture-packaging.cjs"
   },
   "dependencies": {
     "@codemirror/commands": "^6.10.4",
@@ -83,7 +85,7 @@
     "webpack-dev-server": "^5.2.3"
   },
   "build": {
-    "beforePack": "scripts/mac-notarization.cjs",
+    "beforePack": "scripts/mac-before-pack.cjs",
     "afterSign": "scripts/mac-notarization.cjs",
     "artifactBuildCompleted": "scripts/mac-notarization.cjs",
     "afterAllArtifactBuild": "scripts/mac-notarization.cjs",
@@ -133,7 +135,20 @@
       "entitlements": "secrets/entitlements.mac.plist",
       "notarize": true,
       "forceCodeSigning": true,
-      "icon": "assets/icon.icns"
+      "icon": "assets/icon.icns",
+      "extraResources": [
+        {
+          "from": "build/voice-capture/flops-voice-capture",
+          "to": "voice-capture/flops-voice-capture"
+        }
+      ],
+      "binaries": [
+        "Contents/Resources/voice-capture/flops-voice-capture"
+      ],
+      "entitlementsInherit": "secrets/entitlements.mac.plist",
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "用于语音输入；录音期间可压低其它应用声音，停止后立即恢复。"
+      }
     },
     "dmg": {
       "sign": true,

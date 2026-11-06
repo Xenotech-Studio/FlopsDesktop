@@ -1,0 +1,230 @@
+import Foundation
+import AVFoundation
+import AudioToolbox
+import Darwin
+
+// One process owns one session. stdout: [uint32 BE JSON length][JSON][bytes PCM].
+// stdin: bounded newline JSON commands. Diagnostics never share stdout.
+func diagnostic(_ message: String) {
+    FileHandle.standardError.write(Data((message + "\n").utf8))
+}
+enum CaptureError: Error { case audio(String, OSStatus), protocolError(String) }
+func check(_ status: OSStatus, _ operation: String) throws {
+    if status != noErr { throw CaptureError.audio(operation, status) }
+}
+
+final class Capture {
+    let session: String
+    var engine: AVAudioEngine?
+    var converter: AVAudioConverter?
+    var observer: NSObjectProtocol?
+    var tapped = false
+    var formatChanged: Int32 = 0
+    let lock = NSLock()
+    var ring: [Data] = []
+    var overflow = false
+    var active = false
+    var stopping = false
+    var output = Data()
+    var outputOffset = 0
+    var commands = Data()
+    var sequence = 0
+    var acknowledged = 0
+    var deadline = Date().addingTimeInterval(10)
+    var stopDeadline: Date?
+    var ended = false
+    let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
+
+    init(session: String) { self.session = session }
+
+    func frame(_ fields: [String: Any], pcm: Data = Data()) {
+        var header = fields
+        header["session"] = session
+        header["bytes"] = pcm.count
+        let json = try! JSONSerialization.data(withJSONObject: header, options: [.sortedKeys])
+        var length = UInt32(json.count).bigEndian
+        output.append(Data(bytes: &length, count: 4))
+        output.append(json)
+        output.append(pcm)
+    }
+
+    func start() throws {
+        guard !active && !stopping && engine == nil else { return }
+        guard #available(macOS 14.0, *) else { throw CaptureError.protocolError("unsupported-os") }
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            throw CaptureError.protocolError("microphone-permission-required")
+        }
+        let engine = AVAudioEngine()
+        self.engine = engine
+        let input = engine.inputNode
+        try input.setVoiceProcessingEnabled(true)
+        input.voiceProcessingOtherAudioDuckingConfiguration =
+            AVAudioVoiceProcessingOtherAudioDuckingConfiguration(enableAdvancedDucking: false, duckingLevel: .max)
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0,
+              let converter = AVAudioConverter(from: format, to: target) else {
+            throw CaptureError.protocolError("invalid-input-format")
+        }
+        // Voice processing can expose additional reference channels. Use the
+        // processed microphone channel, never mix the reference into dictation.
+        converter.channelMap = [0]
+        self.converter = converter
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+            guard let self = self else { return }
+            guard buffer.format == format else {
+                OSAtomicOr32Barrier(1, &self.formatChanged); return
+            }
+            // Consumer only removes one Data reference under this lock; JSON
+            // encoding and pipe I/O happen outside it. Do not drop a callback
+            // merely because the consumer was briefly scheduled concurrently.
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            var supplied = false
+            self.convert { _, status in
+                if supplied { status.pointee = .noDataNow; return nil }
+                supplied = true
+                status.pointee = .haveData
+                return buffer
+            }
+        }
+        tapped = true
+        engine.prepare()
+        try engine.start()
+        observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange,
+            object: engine, queue: nil) { [weak self] _ in
+                guard let self = self else { return }
+                OSAtomicOr32Barrier(1, &self.formatChanged)
+            }
+        active = true
+        deadline = Date().addingTimeInterval(5)
+        frame(["type": "ready", "version": 1, "sampleRate": 16000, "channels": 1,
+            "encoding": "s16le", "ducking": true, "advancedDucking": false])
+        diagnostic("capture-start session=\(session) processed-uplink=mono/16000/s16le ducking=max advanced=false")
+    }
+
+    // Called only under lock, or after the engine/tap have stopped.
+    func convert(_ input: AVAudioConverterInputBlock) {
+        guard let converter = converter else { return }
+        while true {
+            let buffer = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: 4096)!
+            var error: NSError?
+            let status = converter.convert(to: buffer, error: &error, withInputFrom: input)
+            if error != nil || status == .error { overflow = true; return }
+            if buffer.frameLength > 0 {
+                if ring.count >= 32 { overflow = true; return }
+                ring.append(Data(bytes: buffer.int16ChannelData![0], count: Int(buffer.frameLength) * 2))
+            }
+            if status != .haveData { return }
+        }
+    }
+
+    func release() {
+        if let observer = observer { NotificationCenter.default.removeObserver(observer) }
+        observer = nil
+        if let engine = engine {
+            engine.stop()
+            if tapped { engine.inputNode.removeTap(onBus: 0); tapped = false }
+            try? engine.inputNode.setVoiceProcessingEnabled(false)
+            engine.reset()
+        }
+        engine = nil
+        lock.lock()
+        if active { convert { _, status in status.pointee = .endOfStream; return nil } }
+        converter = nil
+        lock.unlock()
+        active = false
+    }
+
+    func stop() {
+        guard !stopping else { return }
+        stopping = true
+        release() // Restore other apps now; draining never holds the microphone.
+        stopDeadline = Date().addingTimeInterval(2)
+        diagnostic("capture-released session=\(session)")
+    }
+
+    func command(_ message: [String: Any]) throws {
+        guard message["session"] as? String == session else { throw CaptureError.protocolError("session-mismatch") }
+        switch message["type"] as? String {
+        case "start": try start()
+        case "stop": stop()
+        case "cancel": release(); exit(0)
+        case "ack":
+            guard let seq = message["sequence"] as? Int, seq >= acknowledged, seq <= sequence else {
+                throw CaptureError.protocolError("invalid-ack")
+            }
+            acknowledged = seq
+            deadline = Date().addingTimeInterval(5)
+        default: throw CaptureError.protocolError("unknown-command")
+        }
+    }
+
+    func tick() throws {
+        var bytes = [UInt8](repeating: 0, count: 4096)
+        let count = read(STDIN_FILENO, &bytes, bytes.count)
+        if count == 0 { release(); exit(0) }
+        if count > 0 {
+            commands.append(contentsOf: bytes.prefix(count))
+            guard commands.count <= 8192 else { throw CaptureError.protocolError("command-too-large") }
+            while let newline = commands.firstIndex(of: 10) {
+                let line = commands.prefix(upTo: newline)
+                let object = try JSONSerialization.jsonObject(with: line)
+                commands.removeSubrange(...newline)
+                guard let message = object as? [String: Any] else { throw CaptureError.protocolError("bad-command") }
+                try command(message)
+            }
+        } else if errno != EAGAIN && errno != EINTR { release(); exit(1) }
+        guard getppid() != 1 else { release(); exit(0) }
+        var nextPcm: Data?
+        lock.lock()
+        let failed = overflow
+        if output.isEmpty && sequence - acknowledged < 8 && !ring.isEmpty {
+            nextPcm = ring.removeFirst()
+        }
+        let drained = ring.isEmpty
+        lock.unlock()
+        if formatChanged != 0 { throw CaptureError.protocolError("input-device-or-format-changed") }
+        if failed { throw CaptureError.protocolError("capture-conversion-or-backpressure-error") }
+        if let pcm = nextPcm {
+            sequence += 1
+            frame(["type": "pcm", "sequence": sequence], pcm: pcm)
+        }
+        if stopping && drained && acknowledged == sequence && output.isEmpty && !ended {
+            frame(["type": "ended", "sequence": sequence])
+            ended = true
+        }
+        if !output.isEmpty {
+            let written = output.withUnsafeBytes { raw in
+                write(STDOUT_FILENO, raw.baseAddress!.advanced(by: outputOffset), output.count - outputOffset)
+            }
+            if written > 0 { outputOffset += written }
+            else if written < 0 && errno != EAGAIN && errno != EINTR { release(); exit(1) }
+            if outputOffset == output.count { output.removeAll(keepingCapacity: true); outputOffset = 0 }
+        }
+        if ended && output.isEmpty { exit(0) }
+        if let until = stopDeadline, Date() > until { release(); exit(1) }
+        if !stopping && Date() > deadline { throw CaptureError.protocolError("parent-ack-timeout") }
+    }
+}
+
+guard CommandLine.arguments.count == 2, UUID(uuidString: CommandLine.arguments[1]) != nil else { exit(64) }
+signal(SIGPIPE, SIG_IGN)
+signal(SIGTERM, SIG_IGN)
+signal(SIGINT, SIG_IGN)
+_ = fcntl(STDIN_FILENO, F_SETFL, O_NONBLOCK)
+_ = fcntl(STDOUT_FILENO, F_SETFL, O_NONBLOCK)
+let capture = Capture(session: CommandLine.arguments[1])
+let signals = [SIGTERM, SIGINT].map { number -> DispatchSourceSignal in
+    let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+    source.setEventHandler { capture.release(); exit(0) }
+    source.resume()
+    return source
+}
+let timer = DispatchSource.makeTimerSource(queue: .main)
+timer.schedule(deadline: .now(), repeating: .milliseconds(5))
+timer.setEventHandler {
+    do { try capture.tick() }
+    catch { capture.release(); diagnostic("capture-error \(error)"); exit(1) }
+}
+timer.resume()
+dispatchMain()

@@ -1,0 +1,124 @@
+// Silent: fake child pipes and browser bridge only. Never opens an audio device.
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const { PassThrough } = require('node:stream');
+const { FrameDecoder, CaptureProcess } = require('../main/voiceCapture');
+const session = '00000000-0000-4000-8000-000000000001';
+const ready = { type: 'ready', version: 1, sampleRate: 16000, channels: 1, encoding: 's16le', ducking: true, advancedDucking: false };
+function frame(fields, pcm = Buffer.alloc(0)) {
+  const json = Buffer.from(JSON.stringify({ session, bytes: pcm.length, ...fields }));
+  const size = Buffer.alloc(4); size.writeUInt32BE(json.length);
+  return Buffer.concat([size, json, pcm]);
+}
+function fixture(options = {}) {
+  const child = new EventEmitter();
+  child.stdin = new PassThrough(); child.stdout = new PassThrough(); child.stderr = new PassThrough();
+  const commands = []; child.stdin.on('data', b => commands.push(JSON.parse(b)));
+  child.kill = () => { child.emit('close', null, 'SIGKILL'); };
+  const frames = [], failures = [];
+  const capture = new CaptureProcess({ executable: 'never-executed', session, spawnProcess: () => child,
+    onFrame: f => frames.push(f), onFailure: f => failures.push(f), killTimeout: 10, ...options });
+  return { child, capture, frames, failures, commands };
+}
+test('framing survives every split and coalesced PCM; rejects foreign sessions/oversize', () => {
+  const data = Buffer.concat([frame(ready), frame({type:'pcm', sequence:1}, Buffer.from([1,0,255,127]))]);
+  for (let i = 0; i <= data.length; i++) {
+    const frames = []; const d = new FrameDecoder(session, (h,b) => frames.push([h,b]));
+    d.push(data.subarray(0,i)); d.push(data.subarray(i));
+    assert.equal(frames.length,2); assert.equal(frames[1][1].readInt16LE(2),32767);
+  }
+  assert.throws(() => new FrameDecoder(session,()=>{}).push(frame({session:'foreign'})), /invalid-frame/);
+  assert.throws(() => new FrameDecoder(session,()=>{}).push(Buffer.from([0,1,0,0])), /header-size/);
+});
+test('stop drains sequential PCM then closes; repeated stop is idempotent', async () => {
+  const f = fixture(); f.child.stdout.write(frame(ready)); await f.capture.started;
+  const done = f.capture.stop(); assert.equal(f.capture.stop(), done);
+  f.child.stdout.write(frame({type:'pcm', sequence:1},Buffer.alloc(6400)));
+  f.capture.ack(1);
+  f.child.stdout.write(frame({type:'ended',sequence:1})); f.child.emit('close',0);
+  assert.equal((await done).ok,true); assert.equal(f.frames[0].pcm.length,6400);
+  assert.equal(f.commands.filter(c=>c.type==='stop').length,1);
+});
+test('startup cancellation, timeout, crash, truncated tail and invalid PCM close safely', async () => {
+  const cancelled = fixture(); const closing = cancelled.capture.stop(true); cancelled.child.emit('close',0);
+  await assert.rejects(cancelled.capture.started); assert.equal((await closing).released,true);
+  const timeout = fixture({startTimeout:5}); await assert.rejects(timeout.capture.started,/timeout/); await timeout.capture.closed;
+  for (const mode of ['crash','truncated','sequence','odd']) {
+    const f = fixture(); f.child.stdout.write(frame(ready)); await f.capture.started;
+    if (mode === 'truncated') { f.capture.stop(); f.child.stdout.write(Buffer.from([0])); }
+    if (mode === 'sequence' || mode === 'odd') f.child.stdout.write(frame({type:'pcm',sequence:mode==='sequence'?2:1},Buffer.alloc(mode==='odd'?1:2)));
+    f.child.emit('close',1); assert.equal((await f.capture.closed).ok,false);
+  }
+});
+
+// Execute the production renderer module with storage/imports stubbed, no Electron.
+function renderer() {
+  const fs = require('node:fs'), vm = require('node:vm');
+  const source = fs.readFileSync(require.resolve('../src/utils/voiceDictation.js'),'utf8').replace(/^import .*;$/gm,'');
+  const compiled = require('@babel/core').transformSync(source,{presets:[['@babel/preset-env',{targets:{node:'current'}}]]}).code;
+  const listeners = {}; const sends = []; let resolveStart, resolveStop, gum = 0;
+  const bridge = {
+    onFrame: cb => {listeners.frame=cb;return ()=>{delete listeners.frame;};},
+    onFailure: cb => {listeners.failure=cb;return ()=>{delete listeners.failure;};},
+    start: () => new Promise(r=>{resolveStart=r;}), stop: () => new Promise(r=>{resolveStop=r;}), ack:()=>{},
+  };
+  class WS { static OPEN=1; constructor(){this.readyState=1;this.bufferedAmount=0;} send(x){sends.push(x);} close(){} }
+  const context = {exports:{}, require, console, Uint8Array,Int16Array,Float32Array,ArrayBuffer,URL,
+    setTimeout,clearTimeout,crypto:{randomUUID:()=>session}, WebSocket:WS,
+    lsGet:(_k,d)=>d,lsSet:()=>{},window:{flopsCore:{platform:'darwin',voiceCapture:bridge},location:{protocol:'http:',host:'localhost'}},
+    navigator:{mediaDevices:{getUserMedia:async()=>{gum++; return {getTracks:()=>[]};}}}};
+  vm.runInNewContext(compiled,context);
+  return { ...context.exports, listeners,sends,bridge, start:()=>resolveStart(),stop:(value={ok:true})=>resolveStop(value),gum:()=>gum };
+}
+test('renderer drains tail into WebSocket before finish and ignores old-session PCM',async()=>{
+  const f=renderer(), s=new f.VoiceDictationSession(); const starting=s.start(); f.start(); await starting;
+  s._onWsMessage({data:'{"type":"ready"}'});
+  const stopping=s.stop();
+  f.listeners.frame({session:'foreign',pcm:new Uint8Array(12),sequence:1});
+  f.listeners.frame({session,pcm:new Uint8Array(6410),sequence:1});
+  assert.equal(f.sends.length,1); f.stop(); await stopping;
+  assert.deepEqual(f.sends.filter(x=>typeof x!=='string').map(x=>x.byteLength),[6400,10]);
+  assert.equal(JSON.parse(f.sends.at(-1)).type,'finish'); s.cancel();
+});
+test('renderer stop while native start pending never opens browser capture or WebSocket',async()=>{
+  const f=renderer(), s=new f.VoiceDictationSession(); const starting=s.start(); const stopping=s.stop();
+  f.stop(); await stopping; f.start(); await starting;
+  assert.equal(s.state,'closed'); assert.equal(f.gum(),0); assert.equal(f.sends.length,0);
+});
+test('native startup rejection waits for confirmed release before browser fallback',async()=>{
+  const f=renderer(); f.bridge.start=async()=>{throw Error('unsupported-os');};
+  const s=new f.VoiceDictationSession(); s._openBrowserPipeline=async()=>{};
+  const starting=s.start(); await new Promise(r=>setImmediate(r)); assert.equal(f.gum(),0);
+  f.stop({ok:true}); await starting; assert.equal(f.gum(),1);
+  assert.equal(f.getDictationCaptureStatus().mode,'fallback'); s.cancel();
+});
+
+function mainFixture(permission) {
+  const vm=require('node:vm'),fs=require('node:fs');
+  const handlers={}; const ipc=new EventEmitter(); ipc.handle=(name,fn)=>{handlers[name]=fn;};
+  const app=new EventEmitter(); app.isPackaged=false; app.quit=()=>{app.didQuit=true;};
+  const owner=new EventEmitter(); owner.id=1; owner.isDestroyed=()=>false; owner.send=()=>{};
+  let spawned=0;
+  const context={module:{exports:{}},__dirname:require('node:path').resolve(__dirname,'../main'),
+    process:{platform:'darwin'},Buffer,Uint8Array,console,setTimeout,clearTimeout,
+    require:name=>name==='child_process'?{spawn:()=>{spawned++;throw Error('unexpected spawn');}}:
+      name==='fs'?{existsSync:()=>true}:require(name)};
+  vm.runInNewContext(fs.readFileSync(require.resolve('../main/voiceCapture'),'utf8'),context);
+  context.module.exports.registerVoiceCapture({app,ipcMain:ipc,systemPreferences:{askForMediaAccess:permission}});
+  return {handlers,app,owner,event:{sender:owner},spawned:()=>spawned};
+}
+test('permission denial and pending-permission stop/quit never spawn a helper',async()=>{
+  const denied=mainFixture(async()=>false);
+  await assert.rejects(denied.handlers['voice-capture:start'](denied.event,{session}),/permission-denied/);
+  assert.equal(denied.spawned(),0);
+  for (const mode of ['stop','quit','destroyed','render-process-gone','did-start-navigation']) {
+    let allow;const f=mainFixture(()=>new Promise(r=>{allow=r;}));
+    const starting=f.handlers['voice-capture:start'](f.event,{session});
+    if(mode==='stop') await f.handlers['voice-capture:stop'](f.event,{session});
+    else if(mode==='quit') f.app.emit('before-quit',{preventDefault(){}});
+    else f.owner.emit(mode);
+    allow(true); await assert.rejects(starting,/cancelled/);assert.equal(f.spawned(),0);
+    assert.equal(f.owner.listenerCount('destroyed'),0);
+  }
+});

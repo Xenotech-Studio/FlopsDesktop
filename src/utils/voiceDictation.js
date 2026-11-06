@@ -85,6 +85,21 @@ export async function enumerateMicDevices({ requestPermission = false } = {}) {
   }
 }
 
+const DUCKING_KEY = 'uiState.dictationDuckingEnabled';
+let captureStatus = { mode: 'idle', reason: '' };
+const captureStatusListeners = new Set();
+export function getDictationDuckingEnabled() { return String(lsGet(DUCKING_KEY, true)) !== 'false'; }
+export function setDictationDuckingEnabled(enabled) { lsSet(DUCKING_KEY, Boolean(enabled)); }
+export function getDictationCaptureStatus() { return captureStatus; }
+export function subscribeDictationCaptureStatus(callback) {
+  captureStatusListeners.add(callback);
+  return () => captureStatusListeners.delete(callback);
+}
+function reportCaptureStatus(mode, reason = '') {
+  captureStatus = { mode, reason };
+  for (const callback of captureStatusListeners) { try { callback(captureStatus); } catch {} }
+}
+
 const WORKLET_SOURCE = `
 class FlopsAsrTap extends AudioWorkletProcessor {
   process(inputs) {
@@ -173,7 +188,66 @@ export class VoiceDictationSession {
   async start() {
     if (this.state !== 'idle') return;
     this.state = 'starting';
+    this._noiseFloor = VAD_NOISE_SEED;
     try {
+      await this._openCapture();
+      if (this.state !== 'starting') return;
+      if (this.continuous) this._micLive = true;
+      else this._openWebSocket();
+      if (this.state === 'starting') this.state = 'recording';
+    } catch (e) {
+      if (this.state !== 'starting') return;
+      const denied = e && (e.name === 'NotAllowedError' || e.name === 'SecurityError');
+      this._fail(denied ? '麦克风权限被拒绝' : `无法打开麦克风:${e?.message || e}`);
+    }
+  }
+
+  async _openCapture() {
+    const bridge = window.flopsCore?.voiceCapture;
+    const native = window.flopsCore?.platform === 'darwin' && bridge && getDictationDuckingEnabled();
+    // Chromium deviceId is opaque. Until native mapping is verified, preserve the
+    // user's explicit device selection using browser capture, never pass it as a UID.
+    if (native && (!this.deviceId || this.deviceId === 'default')) {
+      const session = crypto.randomUUID();
+      const source = { session, bridge, draining: false, stopPromise: null };
+      this._nativeCapture = source;
+      source.offFrame = bridge.onFrame((frame) => {
+        if (frame.session !== session || this._nativeCapture !== source) return;
+        try {
+          if (this.state === 'starting' || this.state === 'recording' || source.draining) {
+            const bytes = new Uint8Array(frame.pcm);
+            const pcm = new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 2);
+            if (this.continuous && !source.draining) {
+              this._vadFeed(Float32Array.from(pcm, (v) => v / 32768), TARGET_SAMPLE_RATE);
+            }
+            this._pushPcm(pcm);
+          }
+        } finally { bridge.ack(session, frame.sequence); }
+      });
+      source.offFailure = bridge.onFailure((failure) => {
+        if (failure.session === session && this._nativeCapture === source && !source.stopPromise) {
+          reportCaptureStatus('failed', failure.reason);
+          // A mid-session gap must not masquerade as seamless dictation.
+          this._fail('麦克风采集中断，请重新开始录音');
+        }
+      });
+      reportCaptureStatus('starting');
+      try {
+        await bridge.start(session);
+        if (this.state !== 'starting') { await this._stopNativeCapture(true); return; }
+        reportCaptureStatus('native');
+        return;
+      } catch (error) {
+        const released = await this._stopNativeCapture(true);
+        if (this.state !== 'starting') return;
+        // Main start rejects only after the child has closed. An IPC failure
+        // cannot establish release, so fail closed instead of opening a second mic.
+        if (!released.ok && !released.released) throw error;
+        reportCaptureStatus('fallback', String(error?.message || error));
+      }
+    } else {
+      reportCaptureStatus(native ? 'fallback' : 'browser', native ? '所选麦克风暂未验证原生映射，使用无压低录音' : '');
+    }
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new Error('当前浏览器不支持麦克风采集(需 HTTPS)');
       }
@@ -195,52 +269,40 @@ export class VoiceDictationSession {
           throw inner;
         }
       }
-    } catch (e) {
-      this._teardown();
-      this.state = 'closed';
-      const denied = e && (e.name === 'NotAllowedError' || e.name === 'SecurityError');
-      this.onError(denied ? '麦克风权限被拒绝' : `无法打开麦克风:${e?.message || e}`);
-      return;
-    }
 
-    if (this.continuous) {
-      // 锁定模式:先只开麦克风管线并常驻。ASR 段由 VAD 在检测到说话时懒开
-      // （见 _vadFeed→_openLeg），静音期不占识别连接。
-      try {
-        await this._openAudioPipeline();
-      } catch (e) {
-        this._fail(`音频管线初始化失败:${e?.message || e}`);
-        return;
-      }
-      this._micLive = true;
-      this._noiseFloor = VAD_NOISE_SEED; // 冷启动阈值定在下限,首帧即使是说话也不漏
-      this._speaking = false;
-      this._silenceMs = 0;
-      if (this.state === 'starting') this.state = 'recording';
-      return;
-    }
+    if (this.state !== 'starting') { this._stopCapture(); return; }
+    await this._openBrowserPipeline();
+    if (this.state !== 'starting') this._stopCapture();
+  }
 
-    // WS 与音频管线并行建立;音频先攒,ready 后冲刷
-    this._openWebSocket();
-    try {
-      await this._openAudioPipeline();
-    } catch (e) {
-      this._fail(`音频管线初始化失败:${e?.message || e}`);
-      return;
+  _stopNativeCapture(cancel = false) {
+    const source = this._nativeCapture;
+    if (!source) return Promise.resolve({ ok: true });
+    if (!source.stopPromise) {
+      source.draining = !cancel;
+      source.stopPromise = source.bridge.stop(source.session, cancel).catch(error => ({ ok: false, reason: String(error) })).finally(() => {
+        source.offFrame(); source.offFailure();
+        if (captureStatus.mode === 'native' || captureStatus.mode === 'starting') reportCaptureStatus('idle');
+        if (this._nativeCapture === source) this._nativeCapture = null;
+      });
     }
-    if (this.state === 'starting') this.state = 'recording';
+    return source.stopPromise;
   }
 
   /** 说完了:停采集,把尾巴和 finish 发出去,等服务端回最终结果 */
-  stop() {
+  async stop() {
     if (this.state !== 'recording' && this.state !== 'starting') return;
+
+    this.state = 'finalizing';
+    const released = await this._stopCapture();
+    if (this.state === 'closed') return;
+    if (released && !released.ok) { this._fail('录音尾段未能完整排空，请重新录音'); return; }
 
     if (this.continuous) {
       // 锁定模式收尾（解锁/退出）:停麦克风常驻,把进行中的一段定稿后整会话 done。
       this.state = 'finalizing';
       this._finalizingSession = true;
       this._micLive = false;
-      this._stopCapture();
       if (this._legDoneTimer) {
         clearTimeout(this._legDoneTimer);
         this._legDoneTimer = null;
@@ -266,7 +328,7 @@ export class VoiceDictationSession {
     }
 
     this.state = 'finalizing';
-    this._stopCapture();
+    if (!this._ws) { this._finish(); return; }
     if (this._wsReady) {
       this._flushCarry();
       this._wsSendJson({ type: 'finish' });
@@ -409,7 +471,7 @@ export class VoiceDictationSession {
     }
   }
 
-  async _openAudioPipeline() {
+  async _openBrowserPipeline() {
     let ctx;
     try {
       ctx = new AudioContext({ sampleRate: TARGET_SAMPLE_RATE });
@@ -420,6 +482,7 @@ export class VoiceDictationSession {
     if (ctx.state === 'suspended') {
       try { await ctx.resume(); } catch { /* 用户手势内调用,一般不会失败 */ }
     }
+    if (this.state !== 'starting') return;
     this._sourceNode = ctx.createMediaStreamSource(this._stream);
 
     const onFloatChunk = (float32) => {
@@ -436,6 +499,7 @@ export class VoiceDictationSession {
       } finally {
         URL.revokeObjectURL(blobUrl);
       }
+      if (this.state !== 'starting') return;
       const node = new AudioWorkletNode(ctx, 'flops-asr-tap', { numberOfOutputs: 0 });
       node.port.onmessage = (ev) => onFloatChunk(ev.data);
       this._sourceNode.connect(node);
@@ -482,8 +546,10 @@ export class VoiceDictationSession {
       return;
     }
     if (this._wsReady && this._ws?.readyState === WebSocket.OPEN) {
+      if (this._ws.bufferedAmount > 320000) { this._fail('听写网络拥塞，录音已停止'); return; }
       this._ws.send(arrayBuffer);
     } else {
+      if (this._pendingBeforeReady.length >= 50) { this._fail('听写服务未就绪，录音已停止'); return; }
       this._pendingBeforeReady.push(arrayBuffer);
     }
   }
@@ -637,7 +703,8 @@ export class VoiceDictationSession {
     this.onError(message);
   }
 
-  _stopCapture() {
+  _stopCapture(cancel = false) {
+    const released = this._stopNativeCapture(cancel);
     try { this._stream?.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
     try { this._tapNode?.disconnect(); } catch { /* ignore */ }
     try { this._sourceNode?.disconnect(); } catch { /* ignore */ }
@@ -645,6 +712,7 @@ export class VoiceDictationSession {
     const ctx = this._audioCtx;
     this._audioCtx = null;
     if (ctx && ctx.state !== 'closed') ctx.close().catch(() => {});
+    return released;
   }
 
   _teardown() {
@@ -659,7 +727,7 @@ export class VoiceDictationSession {
     this._micLive = false;
     this._leg = 'idle';
     this._preroll = [];
-    this._stopCapture();
+    this._stopCapture(true).catch(() => {});
     const ws = this._ws;
     this._ws = null;
     this._wsReady = false;

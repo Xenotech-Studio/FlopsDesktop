@@ -37,6 +37,7 @@ import useAgentMemory from "../hooks/useAgentMemory.js";
 
 import UsageStatsPanel from "./UsageStatsPanel.jsx";
 import SettingsSkillsHub from "./SettingsSkillsHub.jsx";
+import DictationDuckingSettings from "./DictationDuckingSettings.jsx";
 import ComposerPerfDiagSettings from "./ComposerPerfDiagSettings.jsx";
 import ExecuterTab from "./ExecuterTab.jsx";
 import EditProfileModal from "./userAuth/EditProfileModal.jsx";
@@ -1424,6 +1425,7 @@ export default function SettingsTab({
                   重置分栏宽度 / 视口 / 视图模式等
                 </span>
               </div>
+              <DictationDuckingSettings />
               <ComposerPerfDiagSettings />
               </section>
             </div>
