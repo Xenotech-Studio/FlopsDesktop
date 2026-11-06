@@ -129,7 +129,7 @@ final class Capture {
     }
 
     // Called only under lock, or after the engine/tap have stopped.
-    func convert(_ input: AVAudioConverterInputBlock) {
+    func convert(_ input: @escaping AVAudioConverterInputBlock) {
         guard let converter = converter else { return }
         while true {
             let buffer = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: 4096)!
