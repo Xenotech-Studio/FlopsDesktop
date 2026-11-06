@@ -1,6 +1,6 @@
 # macOS 录音期间压低其它应用音频
 
-默认开启；设置 → 语音输入可关闭，下次录音生效。macOS 14 及以上、默认麦克风使用独立 Swift helper，配置 AVAudioEngine 的 voice processing：`enableAdvancedDucking = false`、`duckingLevel = .max`。不播放任何测试音或远端音频。强度由系统决定，不承诺特定 dB 数值。
+默认开启；设置 → 语音输入可关闭，下次录音生效。macOS 14 及以上、默认麦克风（包括与默认项具有相同非空 groupId 的具体设备选择）使用独立 Swift helper，配置 AVAudioEngine 的 voice processing：`enableAdvancedDucking = false`、`duckingLevel = .max`。不播放任何测试音或远端音频。强度由系统决定，不承诺特定 dB 数值。
 
 ## 生命周期与降级
 
@@ -9,13 +9,13 @@
 - 停止首先停止引擎、移除 tap、关闭 voice processing；然后排空转换器和 PCM 队列。helper 等待 renderer 对全部尾段的 ACK 后结束，renderer 才发送识别 `finish`。恢复不等待服务端识别结果。
 - 启动中停止、取消、页面导航/销毁、renderer 崩溃、stdin EOF、父进程退出、信号、管道错误均释放资源。应用退出等待子进程关闭；不响应时主进程 2.5 秒后强杀。helper 无 ACK 5 秒超时，停止排空上限 2 秒，启动主进程上限 10 秒。
 - 权限拒绝、旧系统、helper 缺失、设备初始化失败：主进程确认子进程退出后才能回退 getUserMedia。IPC 错误导致无法确认释放时，终止录音，不叠加第二路采集。
-- 非 macOS、关闭设置：保持 getUserMedia。显式选择的 Chromium 麦克风 ID 尚未映射原生 UID，使用普通录音并显示降级原因。
+- 非 macOS、关闭设置：保持 getUserMedia。具体设备与 Chromium 默认项具有相同非空 groupId 时使用原生采集；其它设备 ID 尚未映射原生 UID，使用普通录音并在麦克风旁和设置页显示原因。
 - 录音中设备/格式变化、队列溢出或 helper 崩溃会安全终止并提示重新开始；不在缺帧后悄悄继续。下次录音重新读取设备与格式。
 - 设置页显示启动中、原生压低、普通录音、降级原因或中断；正常原生停止后回到待录音。
 
 ## 构建与签名
 
-开发环境先运行 `npm run build:voice-capture`。脚本分别编译 arm64 / x86_64，再以 lipo 合并，并检查两个架构均存在。部署目标 macOS 12，功能在 macOS 14 以下主动回退。
+开发环境 `start` / `electron` 的前置脚本自动构建 helper，也可运行 `npm run build:voice-capture`。脚本分别编译 arm64 / x86_64，再以 lipo 合并，并检查两个架构均存在。部署目标 macOS 12，功能在 macOS 14 以下主动回退。
 
 electron-builder 的 beforePack 包装器先调用现有 mac-notarization 凭据门禁，再构建 helper。mac.extraResources 将 helper 放在 `Contents/Resources/voice-capture/flops-voice-capture`，位于 asar 外；mac.binaries 将其显式纳入嵌套签名。builder 的 osx-sign 按深度先签内部可执行文件，最后签应用。主应用及继承 entitlement 均含 audio-input，Info.plist 有中文麦克风使用说明。App / DMG 公证仍使用原有 mac-notarization 流程，不复制或输出 upload-config 中的凭据。
 
@@ -43,3 +43,15 @@ electron-builder 的 beforePack 包装器先调用现有 mac-notarization 凭据
 - [ ] 蓝牙耳机、拔插/切换默认设备：出现中断时释放干净，重新开始能使用当前设备。
 - [ ] 连续/锁定听写：跨段录音正常；解锁停止恢复音量，末段不丢字。
 - [ ] 正式 arm64 / x64 公证安装包分别完成安装、首次授权、录音与退出验收。
+
+
+## 2026-11-07 实机故障定位与修复
+
+- 产品内点击真实麦克风按钮（Electron sendInputEvent 鼠标按下/抬起）复现：主进程麦克风权限 granted，但原生 ACK 为 0。保存的是 MacBook Pro Microphone 具体 ID，它与 default 项的非空 groupId 相同；旧代码仍无条件把具体 ID 降级。这是本机“完全没有压低”的已确认根因。
+- 保持原设备偏好不变，修复后再次点击相同产品按钮，收到 157 个原生 PCM ACK；停止后无 helper 残留。录音入口出现“原生录音 · 已启用音频压低”。其它设备降级说明如何恢复原生模式，启动失败显示具体原因，普通录音也失败则显示“录音不可用”。原生停止后设置页保留上次使用模式。
+- helper 并非传 UUID 即录音，必须向 stdin 写入同 session 的 start JSON 行；stdin EOF 会退出。stderr 使用 FileHandle.write，不经过 stdio 缓冲。本轮增加启动、EOF、权限原始值诊断，避免把无命令退出误判为权限拒绝。
+- 真实 Electron 子进程 stderr：`capture-permission status=3 authorized=true`，随后 `capture-start ... processed-uplink=mono/16000/s16le ducking=max advanced=false` 和 `capture-released`。这否定“裸可执行文件必然无法授权”。保留主应用申请权限、直接 spawn 嵌套签名 helper 的方案；不改变 TCC、不重置权限、不以另建 app 或 N-API 作为未经证实的修复。
+- TCC 的归属涉及 responsible process，不能概括为所有子进程独立授权，也不能保证任意启动方式都复用授权。打包程序仍需正确的使用说明、audio-input entitlement 与签名。参考 [Qt 对 responsible process 的实测说明](https://www.qt.io/blog/the-curious-case-of-the-responsible-process)、[Apple 麦克风授权要求](https://developer.apple.com/documentation/bundleresources/requesting-authorization-for-media-capture-on-macos)。
+- 真实麦克风集成脚本通过：48000 字节 PCM 经 Swift → main → preload → `_pushPcm` → 本地 WebSocket，finish 正常。只统计音频，不将 PCM 纳入仓库。该脚本验证传输，不代表服务端识别准确性。
+- 全程未主动播放声音；音乐实际衰减与停止恢复仍须用户听感验收。Apple 的 [voice processing 说明](https://developer.apple.com/videos/play/wwdc2023/10235/) 定义 ducking 配置，但成功设置属性不等于本轮已测得声学衰减。
+- ChatGPT 的内部 ducking 实现未获得可核实证据，不能以其安装包结构断定使用 A 或 C。正式签名安装包首次授权、Intel、非默认输入设备与声学效果仍按上方清单验收。

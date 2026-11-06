@@ -8,7 +8,7 @@ import React, {
   useState,
 } from "react";
 import { useRemoteMicRegistry } from "./remoteMicStore.jsx";
-import { VoiceDictationSession, getPreferredMicDeviceId } from "../utils/voiceDictation.js";
+import { VoiceDictationSession, getPreferredMicDeviceId, getDictationCaptureStatus, subscribeDictationCaptureStatus, describeDictationCapture } from "../utils/voiceDictation.js";
 
 /**
  * 本地（内置电脑麦克风）语音听写的**全局单例**状态，与 remoteMicStore（手机麦克风）同构。
@@ -62,6 +62,9 @@ export function LocalDictationProvider({ session, children }) {
 
   // 复用 remoteMicStore 的活跃 composer 注册（panel 已在那儿注册；此处只读）。
   const { getActiveComposer } = useRemoteMicRegistry();
+
+  const [captureStatus, setCaptureStatus] = useState(getDictationCaptureStatus);
+  useEffect(() => subscribeDictationCaptureStatus(setCaptureStatus), []);
 
   const [dictationState, setDictationState] = useState("idle");
   const dictationStateRef = useRef("idle");
@@ -334,6 +337,7 @@ export function LocalDictationProvider({ session, children }) {
   const value = useMemo(
     () => ({
       dictationState,
+      captureNotice: captureStatus.mode === "idle" ? "" : describeDictationCapture(captureStatus),
       dictationError,
       locked,
       dictationSpeaking,
@@ -345,6 +349,7 @@ export function LocalDictationProvider({ session, children }) {
       flushDictationForSend,
     }),
     [
+      captureStatus,
       dictationState,
       dictationError,
       locked,

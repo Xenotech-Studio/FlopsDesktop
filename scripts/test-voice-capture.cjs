@@ -53,7 +53,7 @@ test('startup cancellation, timeout, crash, truncated tail and invalid PCM close
 });
 
 // Execute the production renderer module with storage/imports stubbed, no Electron.
-function renderer() {
+function renderer(devices = []) {
   const fs = require('node:fs'), vm = require('node:vm');
   const source = fs.readFileSync(require.resolve('../src/utils/voiceDictation.js'),'utf8').replace(/^import .*;$/gm,'');
   const compiled = require('@babel/core').transformSync(source,{presets:[['@babel/preset-env',{targets:{node:'current'}}]]}).code;
@@ -67,7 +67,7 @@ function renderer() {
   const context = {exports:{}, require, console, Uint8Array,Int16Array,Float32Array,ArrayBuffer,URL,
     setTimeout,clearTimeout,crypto:{randomUUID:()=>session}, WebSocket:WS,
     lsGet:(_k,d)=>d,lsSet:()=>{},window:{flopsCore:{platform:'darwin',voiceCapture:bridge},location:{protocol:'http:',host:'localhost'}},
-    navigator:{mediaDevices:{getUserMedia:async()=>{gum++; return {getTracks:()=>[]};}}}};
+    navigator:{mediaDevices:{enumerateDevices:async()=>devices,getUserMedia:async()=>{gum++; return {getTracks:()=>[]};}}}};
   vm.runInNewContext(compiled,context);
   return { ...context.exports, listeners,sends,bridge, start:()=>resolveStart(),stop:(value={ok:true})=>resolveStop(value),gum:()=>gum };
 }
@@ -121,4 +121,42 @@ test('permission denial and pending-permission stop/quit never spawn a helper',a
     allow(true); await assert.rejects(starting,/cancelled/);assert.equal(f.spawned(),0);
     assert.equal(f.owner.listenerCount('destroyed'),0);
   }
+});
+
+
+test('concrete default microphone uses native capture; unrelated/hidden IDs do not match', async () => {
+  const f = renderer([
+    {kind:'audioinput',deviceId:'default',groupId:'builtin'},
+    {kind:'audioinput',deviceId:'saved-builtin',groupId:'builtin'},
+    {kind:'audioinput',deviceId:'usb',groupId:'usb'},
+    {kind:'audioinput',deviceId:'hidden',groupId:''},
+  ]);
+  assert.equal(await f.isSystemDefaultMic('saved-builtin'), true);
+  for (const id of ['usb','hidden','removed']) assert.equal(await f.isSystemDefaultMic(id), false);
+  const s = new f.VoiceDictationSession({deviceId:'saved-builtin'});
+  const pending = s.start(); await new Promise(r=>setImmediate(r)); f.start(); await pending;
+  assert.equal(f.getDictationCaptureStatus().mode, 'native'); assert.equal(f.gum(), 0);
+  s.cancel(); f.stop();
+});
+test('non-default microphone fallback explains how to enable ducking', async () => {
+  const f = renderer(); const s = new f.VoiceDictationSession({deviceId:'usb'});
+  s._openBrowserPipeline=async()=>{}; await s.start();
+  assert.equal(f.gum(),1);
+  assert.match(f.describeDictationCapture(f.getDictationCaptureStatus()), /压低未生效.*系统默认/);
+  s.cancel();
+});
+test('helper permission error survives stderr chunk boundaries and reaches caller', async () => {
+  const f = fixture();
+  f.child.stderr.write('capture-error main.CaptureError.protocolError("microphone-permission-');
+  f.child.stderr.write('required")\n'); f.child.emit('close',1);
+  await assert.rejects(f.capture.started, /microphone-permission-required/);
+});
+test('stopping during device identity lookup never starts either microphone', async () => {
+  let resolveDevices;
+  const f = renderer(new Promise(r=>{resolveDevices=r;}));
+  const s = new f.VoiceDictationSession({deviceId:'saved'});
+  const pending = s.start(); await s.stop();
+  resolveDevices([{kind:'audioinput',deviceId:'default',groupId:'same'}, {kind:'audioinput',deviceId:'saved',groupId:'same'}]);
+  await pending;
+  assert.equal(s.state,'closed'); assert.equal(f.gum(),0); assert.equal(f.listeners.frame,undefined);
 });

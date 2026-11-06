@@ -66,12 +66,18 @@ class CaptureProcess {
       try { this.decoder.push(chunk); } catch (error) { this.fail(error); }
     });
     // Keep diagnostics bounded and out of audio/renderer IPC.
-    this.child.stderr.on('data', chunk => console.warn('[voice-capture]', chunk.toString('utf8').slice(0, 4096).trim()));
+    this.diagnostics = '';
+    this.child.stderr.on('data', chunk => {
+      const message = chunk.toString('utf8');
+      this.diagnostics = (this.diagnostics + message).slice(-8192);
+      console.warn('[voice-capture]', message.slice(0, 4096).trim());
+    });
     this.child.stdin.on('error', error => { if (!this.stopping) this.fail(error); });
     this.child.on('error', error => this.fail(error));
     this.child.on('close', (code, signal) => {
       clearTimeout(this.startTimer); clearTimeout(this.killTimer);
-      if (!this.ready) this.rejectStart(this.failure || new Error('helper-closed-before-ready'));
+      const nativeError = this.diagnostics.match(/capture-error [^\n]*protocolError\("([a-z0-9-]+)"\)/)?.[1];
+      if (!this.ready) this.rejectStart(this.failure || new Error(nativeError || `helper-closed-before-ready:${code ?? signal}`));
       const ok = this.stopping && this.ended && code === 0 && !this.decoder.buffer.length && !this.failure;
       if (!ok && !this.failure) this.failure = new Error(`helper-exited:${code ?? signal}`);
       this.resolveClose({ ok, released: true, reason: this.failure?.message });

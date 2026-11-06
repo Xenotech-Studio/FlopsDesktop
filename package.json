@@ -5,9 +5,9 @@
   "license": "MIT",
   "scripts": {
     "postinstall": "node scripts/init-submodules.js && node scripts/write-bundled-manifest.js",
-    "prestart": "node scripts/build-native-scroll.cjs",
+    "prestart": "node scripts/build-native-scroll.cjs && node scripts/build-voice-capture.cjs",
     "start": "webpack serve --config config/webpack.config.js --mode development",
-    "preelectron": "node scripts/build-native-scroll.cjs",
+    "preelectron": "node scripts/build-native-scroll.cjs && node scripts/build-voice-capture.cjs",
     "build:native-scroll": "node scripts/build-native-scroll.cjs",
     "electron": "electron .",
     "fuse:dev": "node scripts/fuse-dev.cjs",

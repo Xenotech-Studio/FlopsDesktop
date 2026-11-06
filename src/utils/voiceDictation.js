@@ -100,6 +100,34 @@ function reportCaptureStatus(mode, reason = '') {
   for (const callback of captureStatusListeners) { try { callback(captureStatus); } catch {} }
 }
 
+// Chromium's default alias and the concrete device share a nonempty groupId.
+// Never infer identity from a translated label or pass an opaque ID to CoreAudio.
+export async function isSystemDefaultMic(deviceId) {
+  if (!deviceId || deviceId === 'default') return true;
+  try {
+    const devices = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput');
+    const selected = devices.find(d => d.deviceId === deviceId);
+    const system = devices.find(d => d.deviceId === 'default');
+    return Boolean(selected?.groupId && selected.groupId === system?.groupId);
+  } catch { return false; }
+}
+
+export function describeDictationCapture(status) {
+  const labels = {
+    idle: '待开始录音', starting: '正在启动原生麦克风', native: '原生录音 · 已启用音频压低',
+    fallback: '普通录音 · 音频压低未生效', browser: '普通录音 · 未启用音频压低', failed: '录音不可用',
+  };
+  const reasons = {
+    'helper-not-built': '原生采集组件缺失，请重新构建或安装应用',
+    'microphone-permission-denied': '麦克风权限被拒绝，请在系统设置中允许此应用访问麦克风',
+    'microphone-permission-required': '原生进程未获得麦克风权限，请检查系统隐私设置后重试',
+    'unsupported-os': '音频压低需要 macOS 14 或更高版本',
+    'helper-start-timeout': '原生麦克风启动超时，请重试',
+  };
+  const reason = Object.keys(reasons).find(key => status.reason?.includes(key));
+  return (labels[status.mode] || status.mode) + (status.reason ? `：${reason ? reasons[reason] : status.reason}` : '');
+}
+
 const WORKLET_SOURCE = `
 class FlopsAsrTap extends AudioWorkletProcessor {
   process(inputs) {
@@ -197,6 +225,7 @@ export class VoiceDictationSession {
       if (this.state === 'starting') this.state = 'recording';
     } catch (e) {
       if (this.state !== 'starting') return;
+      reportCaptureStatus('failed', String(e?.message || e));
       const denied = e && (e.name === 'NotAllowedError' || e.name === 'SecurityError');
       this._fail(denied ? '麦克风权限被拒绝' : `无法打开麦克风:${e?.message || e}`);
     }
@@ -204,10 +233,13 @@ export class VoiceDictationSession {
 
   async _openCapture() {
     const bridge = window.flopsCore?.voiceCapture;
-    const native = window.flopsCore?.platform === 'darwin' && bridge && getDictationDuckingEnabled();
+    const wantsNative = window.flopsCore?.platform === 'darwin' && getDictationDuckingEnabled();
+    const native = wantsNative && bridge;
     // Chromium deviceId is opaque. Until native mapping is verified, preserve the
     // user's explicit device selection using browser capture, never pass it as a UID.
-    if (native && (!this.deviceId || this.deviceId === 'default')) {
+    const useNative = native && (!this.deviceId || this.deviceId === 'default' || await isSystemDefaultMic(this.deviceId));
+    if (this.state !== 'starting') return;
+    if (useNative) {
       const session = crypto.randomUUID();
       const source = { session, bridge, draining: false, stopPromise: null };
       this._nativeCapture = source;
@@ -246,7 +278,8 @@ export class VoiceDictationSession {
         reportCaptureStatus('fallback', String(error?.message || error));
       }
     } else {
-      reportCaptureStatus(native ? 'fallback' : 'browser', native ? '所选麦克风暂未验证原生映射，使用无压低录音' : '');
+      reportCaptureStatus(wantsNative ? 'fallback' : 'browser', wantsNative
+        ? (bridge ? '所选麦克风不是系统默认设备；请选择系统默认麦克风以启用压低' : '原生采集接口不可用，请重启或更新桌面应用') : '');
     }
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new Error('当前浏览器不支持麦克风采集(需 HTTPS)');
@@ -282,7 +315,9 @@ export class VoiceDictationSession {
       source.draining = !cancel;
       source.stopPromise = source.bridge.stop(source.session, cancel).catch(error => ({ ok: false, reason: String(error) })).finally(() => {
         source.offFrame(); source.offFailure();
-        if (captureStatus.mode === 'native' || captureStatus.mode === 'starting') reportCaptureStatus('idle');
+        if (captureStatus.mode === 'native' || captureStatus.mode === 'starting') {
+          reportCaptureStatus('idle', captureStatus.mode === 'native' ? '上次使用原生压低，麦克风已释放' : '');
+        }
         if (this._nativeCapture === source) this._nativeCapture = null;
       });
     }

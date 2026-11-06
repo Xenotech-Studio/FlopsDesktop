@@ -20,5 +20,5 @@ function buildVoiceCapture() {
   fs.chmodSync(binary, 0o755);
   return binary;
 }
-if (require.main === module) buildVoiceCapture();
+if (require.main === module && process.platform === 'darwin') buildVoiceCapture();
 module.exports = { buildVoiceCapture };

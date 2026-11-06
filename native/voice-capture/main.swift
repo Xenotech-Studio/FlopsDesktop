@@ -51,7 +51,9 @@ final class Capture {
     func start() throws {
         guard !active && !stopping && engine == nil else { return }
         guard #available(macOS 14.0, *) else { throw CaptureError.protocolError("unsupported-os") }
-        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+        let permission = AVCaptureDevice.authorizationStatus(for: .audio)
+        diagnostic("capture-permission status=\(permission.rawValue) authorized=\(permission == .authorized) pid=\(getpid()) parent=\(getppid())")
+        guard permission == .authorized else {
             throw CaptureError.protocolError("microphone-permission-required")
         }
         let engine = AVAudioEngine()
@@ -162,7 +164,7 @@ final class Capture {
     func tick() throws {
         var bytes = [UInt8](repeating: 0, count: 4096)
         let count = read(STDIN_FILENO, &bytes, bytes.count)
-        if count == 0 { release(); exit(0) }
+        if count == 0 { diagnostic("capture-stdin-eof"); release(); exit(0) }
         if count > 0 {
             commands.append(contentsOf: bytes.prefix(count))
             guard commands.count <= 8192 else { throw CaptureError.protocolError("command-too-large") }
@@ -207,7 +209,11 @@ final class Capture {
     }
 }
 
-guard CommandLine.arguments.count == 2, UUID(uuidString: CommandLine.arguments[1]) != nil else { exit(64) }
+guard CommandLine.arguments.count == 2, UUID(uuidString: CommandLine.arguments[1]) != nil else {
+    diagnostic("usage: flops-voice-capture <uuid>; send newline JSON start/ack/stop commands on stdin")
+    exit(64)
+}
+diagnostic("capture-launched waiting-for-start")
 signal(SIGPIPE, SIG_IGN)
 signal(SIGTERM, SIG_IGN)
 signal(SIGINT, SIG_IGN)

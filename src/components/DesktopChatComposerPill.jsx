@@ -216,6 +216,7 @@ function DesktopChatComposerPill({
   const {
     dictationState,
     dictationError,
+    captureNotice,
     locked: dictationLocked,
     dictationSpeaking,
     startLocalDictation,
@@ -614,6 +615,9 @@ function DesktopChatComposerPill({
           </div>
         ) : null}
         {/* 本地听写错误（本 pill）或全局手机语音错误（store，仅活跃窗可见）合并展示 */}
+        {captureNotice && !remoteMic && !dictationError && !remoteMicError ? (
+          <div className="composer-dictation-error composer-capture-status" role="status" aria-live="polite">{captureNotice}</div>
+        ) : null}
         {dictationError || remoteMicError ? (
           <div className="composer-dictation-error" role="alert">
             {dictationError || remoteMicError}
