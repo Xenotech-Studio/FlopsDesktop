@@ -1,0 +1,10 @@
+<!doctype html><meta charset="utf-8"><title>Isolated native canvas smoke</title>
+<style>#canvas{position:fixed;inset:0;background:#e8eff7}#excluded{position:absolute;left:400px;top:20px;width:200px;height:200px;background:white}</style>
+<div id="canvas"><h1>原生画布输入 · 隔离自动化冒烟</h1><div class="nowheel" id="excluded">内嵌内容门控</div></div>
+<script type="module">
+import { bindCanvasWheel } from '../src/flowtask-core/components/FlowChart/canvasWheel.js';
+let viewport={x:0,y:0,zoom:1};
+window.canvasSmoke={read:()=>({...viewport}),reset:()=>{viewport={x:0,y:0,zoom:1};}};
+bindCanvasWheel({surface:document.getElementById('canvas'),nativeSource:window.flopsNativeScroll,
+  getViewport:()=>viewport,setViewport:v=>{viewport=v;},sensitivity:0.45,isApple:true});
+</script>

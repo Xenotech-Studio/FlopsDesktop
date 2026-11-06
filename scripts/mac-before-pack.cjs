@@ -3,4 +3,8 @@
 module.exports = function beforePack(context) {
   require('./mac-notarization.cjs').beforePack(context);
   if (context.electronPlatformName === 'darwin') require('./build-voice-capture.cjs').buildVoiceCapture();
+  if (context.electronPlatformName === 'darwin') {
+    const arch = typeof context.arch === 'string' ? context.arch : require('builder-util').Arch[context.arch];
+    require('./build-native-scroll.cjs').buildNativeScroll(arch);
+  }
 };

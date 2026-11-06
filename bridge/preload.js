@@ -1,6 +1,19 @@
 const { contextBridge, ipcRenderer, webUtils } = require("electron");
 const RUNTIME_BASE_URL = process.env.FLOPS_RUNTIME_URL || "http://127.0.0.1:18300";
 
+// Capability is established before the main window loads. No arbitrary IPC or
+// native handles cross this read-only, main-frame-only subscription boundary.
+const nativeScrollAvailable = ipcRenderer.sendSync('native-scroll:available') === true;
+contextBridge.exposeInMainWorld('flopsNativeScroll', {
+  available: nativeScrollAvailable,
+  onEvent: callback => {
+    if (!nativeScrollAvailable || typeof callback !== 'function') return () => {};
+    const listener = (_event, sample) => callback(sample);
+    ipcRenderer.on('native-scroll:event', listener);
+    return () => { ipcRenderer.removeListener('native-scroll:event', listener); };
+  },
+});
+
 let replayWelcomeEntrancePending = false;
 const replayWelcomeEntranceListeners = new Set();
 ipcRenderer.on("app:replay-welcome-entrance", () => {

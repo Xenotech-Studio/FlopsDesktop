@@ -28,6 +28,8 @@ const conversationAudioRegistry = require("./main/conversationAudioRegistry");
 const { installExternalUrlGuard, routeToRenderer } = require("./main/externalUrlGuard");
 const browserView = require("./main/browserView");
 const { warmupMacosFilesystemPrivacyProbes } = require("./main/macosFilesystemPrivacyProbe");
+const { registerNativeScroll } = require("./main/nativeScroll");
+let nativeScroll;
 
 // GPU 加速: Electron 默认 blocklist 会关掉 M 芯片的硬件合成，强制软件渲染
 // 导致 FlowTask 画布平移/网页渲染严重卡顿；三条 flag 恢复 Metal 硬件路径。
@@ -1054,6 +1056,8 @@ function createWindow(options = {}) {
     },
   });
 
+  nativeScroll?.attach(mainWindow);
+
   if (win32DeferredShow) {
     mainWindow.once("ready-to-show", () => {
       if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -1222,6 +1226,7 @@ function setupSystemResumeBroadcast() {
 }
 
 app.whenReady().then(async () => {
+  nativeScroll = registerNativeScroll({ app, ipcMain, getMainWindow });
   reportOtherPathInstancesBestEffort();
   // 内建浏览器反向通道：须在 spawn python_core 之前起好（await 确保 env 已写入），
   // 端口/token 才能随 env 继承给 Core。

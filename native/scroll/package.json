@@ -1,0 +1,7 @@
+{
+  "name": "flops-native-scroll",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": { "node-addon-api": "8.9.2" },
+  "scripts": { "install": "node -e \"console.log('Built explicitly by build-native-scroll.cjs')\"" }
+}

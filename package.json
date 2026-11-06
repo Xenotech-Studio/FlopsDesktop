@@ -5,7 +5,10 @@
   "license": "MIT",
   "scripts": {
     "postinstall": "node scripts/init-submodules.js && node scripts/write-bundled-manifest.js",
+    "prestart": "node scripts/build-native-scroll.cjs",
     "start": "webpack serve --config config/webpack.config.js --mode development",
+    "preelectron": "node scripts/build-native-scroll.cjs",
+    "build:native-scroll": "node scripts/build-native-scroll.cjs",
     "electron": "electron .",
     "fuse:dev": "node scripts/fuse-dev.cjs",
     "predev": "node scripts/kill-running-desktop.js",
@@ -85,6 +88,7 @@
     "webpack-dev-server": "^5.2.3"
   },
   "build": {
+    "asarUnpack": ["native/scroll/bin/**/*.node"],
     "beforePack": "scripts/mac-before-pack.cjs",
     "afterSign": "scripts/mac-notarization.cjs",
     "artifactBuildCompleted": "scripts/mac-notarization.cjs",
@@ -106,6 +110,7 @@
     "files": [
       "main.js",
       "main/**/*",
+      "native/scroll/bin/**/*.node",
       "assets/**/*",
       "bridge/**/*",
       "dist/**/*",
