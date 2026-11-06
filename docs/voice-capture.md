@@ -4,13 +4,13 @@
 
 ## 生命周期与降级
 
-- 主进程先申请麦克风权限，再创建每次会话独立的 helper；仅录音期间启动引擎。
+- 主进程先申请麦克风权限，再按需创建 helper；正常停止后最多复用 60 秒的已停止引擎，仅录音期间启动引擎，不做启动预热。
 - 输入格式在启用 voice processing 后获取，使用 processed microphone 的第一个通道，经 AVAudioConverter 转为 16 kHz 单声道 Int16 PCM。管道头包含会话、长度、递增序号；主进程验证后交给 renderer 的 `_pushPcm`，沿用 WebSocket/VAD。
-- 停止首先停止引擎、移除 tap、关闭 voice processing；然后排空转换器和 PCM 队列。helper 等待 renderer 对全部尾段的 ACK 后结束，renderer 才发送识别 `finish`。恢复不等待服务端识别结果。
+- 停止首先停止引擎、移除 tap；然后排空并释放转换器和 PCM 队列。helper 等待 renderer 对全部尾段的 ACK 后发送 `ended`，renderer 才发送识别 `finish`。正常停止保留已初始化的 voice processing 单元，空闲超时、取消、异常或退出才销毁。恢复不等待服务端识别结果。
 - 启动中停止、取消、页面导航/销毁、renderer 崩溃、stdin EOF、父进程退出、信号、管道错误均释放资源。应用退出等待子进程关闭；不响应时主进程 2.5 秒后强杀。helper 无 ACK 5 秒超时，停止排空上限 2 秒，启动主进程上限 10 秒。
 - 权限拒绝、旧系统、helper 缺失、设备初始化失败：主进程确认子进程退出后才能回退 getUserMedia。IPC 错误导致无法确认释放时，终止录音，不叠加第二路采集。
 - 非 macOS、关闭设置：保持 getUserMedia。具体设备与 Chromium 默认项具有相同非空 groupId 时使用原生采集；其它设备 ID 尚未映射原生 UID，使用普通录音并在麦克风旁和设置页显示原因。
-- 录音中设备/格式变化、队列溢出或 helper 崩溃会安全终止并提示重新开始；不在缺帧后悄悄继续。下次录音重新读取设备与格式。
+- 录音中设备/格式变化、队列溢出或 helper 崩溃会安全终止并提示重新开始；不在缺帧后悄悄继续。空闲期间继续监听引擎配置变化，每次启动额外核对 CoreAudio 默认输入/输出设备 ID；任一变化后重建引擎；每次重新读取格式并创建转换器，避免重用上一段的转换状态。
 - 设置页显示启动中、原生压低、普通录音、降级原因或中断；正常原生停止后回到待录音。
 
 ## 构建与签名
@@ -55,3 +55,40 @@ electron-builder 的 beforePack 包装器先调用现有 mac-notarization 凭据
 - 真实麦克风集成脚本通过：48000 字节 PCM 经 Swift → main → preload → `_pushPcm` → 本地 WebSocket，finish 正常。只统计音频，不将 PCM 纳入仓库。该脚本验证传输，不代表服务端识别准确性。
 - 全程未主动播放声音；音乐实际衰减与停止恢复仍须用户听感验收。Apple 的 [voice processing 说明](https://developer.apple.com/videos/play/wwdc2023/10235/) 定义 ducking 配置，但成功设置属性不等于本轮已测得声学衰减。
 - ChatGPT 的内部 ducking 实现未获得可核实证据，不能以其安装包结构断定使用 A 或 C。正式签名安装包首次授权、Intel、非默认输入设备与声学效果仍按上方清单验收。
+
+## 2026-11-07 启动延迟优化与静默测量
+
+选择录音后短时保留 **已停止的引擎**。正常停止后最多 60 秒复用 helper 和 voice processing 单元；超时或异常销毁，下次重新初始化。无应用启动预热，不提前显示“录音中”。converter 初始化不足 0.3 ms，继续每次重建，以隔离格式和转换器尾段。空闲期由 stdin 事件唤醒，计时器仅每秒检查一次；录音期保持原来的 5 ms 调度。
+
+### 测量方法与边界
+
+- 临时 Swift 打点覆盖 main、engine 创建及 voice processing、format/converter、tap/prepare/start、ready 入队与写出；最终源码已去掉全部临时计时。原始分项记录见 [startup-validation](voice-capture-startup-validation.json)。
+- “首次”是重新编译后 helper 首次进程启动；“热”是同一测试会话第二、三次录音，旧版每次仍重新 spawn，新版复用同一 PID。未重启电脑或系统音频服务，不能保证系统音频栈完全冷，也不能宣称改善了绝对冷启动。
+- 各组三次，ready 到达后立即 stop，PCM 为 0。分项使用 Swift 单调时钟差值；spawn→main 使用同机墙钟（约 1 ms 精度），端到端使用父进程单调时钟。不能直接相减 Swift uptime 与 Node hrtime，二者在本机有睡眠时钟偏移。
+- 冷进程启动另有 OS 加载缓存波动：两轮优化版首次为 1704 / 1583 ms，旧版为 1778 / 1569 ms。首次加载后，同一 Electron 会话的新进程首次录音测得 1008 ms。这些不是重启系统后的受控实验。
+
+下表采用有完整墙钟打点的一组，单位 ms；热启动为第二、三次的均值。
+
+| 阶段 | 优化前首次 | 优化后首次 | 优化前热 | 优化后热 |
+| --- | ---: | ---: | ---: | ---: |
+| spawn → main | 603.29 | 621.85 | 8.55 | 0（复用） |
+| main → engine 开始（命令、权限等） | 23.81 | 27.75 | 26.75 | 不经过 main |
+| engine + voice processing 配置 | 882.98 | 870.84 | 884.67 | 0.07 |
+| format + converter | 0.17 | 0.21 | 0.18 | 0.17 |
+| installTap + prepare + start | 58.46 | 61.74 | 58.20 | 62.52 |
+| start 完成 → ready 入队 | 0.27 | 0.30 | 0.32 | 0.06 |
+| ready 入队 → write 完成 | 未单独打点 | 0.01 | 未单独打点 | 0.01 |
+| 父进程发起 → 收到 ready | **1569.06** | **1582.93** | **978.44** | **84.59** |
+| stop → 释放确认（旧版等进程退出） | 288.17 | 4.50 | 286.51 | 4.68 |
+
+热启动减少约 **91.4%**；首次启动没有实质改善。端到端还包含权限查询、管道调度等，热启动分项不含每次权限查询约 20 ms，因此不是分项简单相加。60 秒后、取消后、设备配置变化后均需要再次支付初始化成本。
+
+### 回归与隐私
+
+- 移除计时后的最终 universal helper 编译通过。隔离的隐藏 Electron 窗口按钮回调 → 正式 preload → 正式主进程 → ready：新编译首次 **1758.5 ms**，热 **85.9 / 87.5 / 98.9 ms**；停止确认 **5.6 / 3.7 / 4.9 / 5.2 ms**。这是 IPC 按钮测试，不包含产品 React 按钮前的设备身份枚举，不是完整产品 UI 实测。
+- 每次 stop 后读取 CoreAudio `kAudioDevicePropertyDeviceIsRunningSomewhere`，默认输入设备均为 **0**；保留进程和 voice processing 单元没有让本机输入设备继续运行。没有后台 tap、转换器或未排空的 PCM 留到下一次会话。只在已有会话正常停止后缓存引擎，不预先请求录音权限。
+- 仅 PCM 回归那次允许等待首批 PCM（150 ms 硬上限），收到 **2 帧 / 3200 字节**，验证单声道 16 kHz s16le、连续序号、ACK 和排空。未播放音频，未保存 PCM。前三次性能测量拿到 ready 立即停止。
+- `.max` ducking / `enableAdvancedDucking=false` 配置每次重新设置，ready 握手与处理后的第 0 通道保持原样。没有播放测试音，因此本轮不声称测得衰减 dB 或完成听感验收；保留此前用户确认的配置。
+- 真 helper 的空闲淘汰（测试将父端空闲上限缩短为 100 ms）、cancel、stdin EOF 验证通过，结束后默认输入运行状态均为 0；隔离 Electron 退出后无 helper 残留。
+- 自动测试覆盖复用前尾段 ACK、会话状态重置、旧 listener/ACK 清理、非法尾帧不复用、空闲子进程退出、超时 SIGKILL、应用退出，以及既有权限拒绝、启动取消、崩溃、分帧与 renderer 尾段顺序。CI 增加语音静默测试及 macOS universal helper 编译，不在 CI 打开麦克风。
+- 新副作用仅为正常停止后最多 60 秒保留 helper/已停止引擎的内存；本机未观察到持续麦克风占用。其它声卡、蓝牙设备、正式签名安装包仍需各自验收，不将本机结果泛化为全部设备保证。

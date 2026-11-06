@@ -160,3 +160,57 @@ test('stopping during device identity lookup never starts either microphone', as
   await pending;
   assert.equal(s.state,'closed'); assert.equal(f.gum(),0); assert.equal(f.listeners.frame,undefined);
 });
+
+test('persistent session returns only a drained engine and detaches old session listeners', async () => {
+  const idle = [];
+  const f = fixture({ onIdle: child => idle.push(child) });
+  f.child.stdout.write(frame(ready)); await f.capture.started;
+  const closing = f.capture.stop();
+  f.child.stdout.write(frame({ type: 'pcm', sequence: 1 }, Buffer.alloc(320)));
+  assert.equal(idle.length, 0);
+  f.capture.ack(1);
+  f.child.stdout.write(frame({ type: 'ended', sequence: 1 }));
+  assert.equal((await closing).ok, true);
+  assert.deepEqual(idle, [f.child]);
+  assert.equal(f.child.stdout.listenerCount('data'), 0);
+  const commands = f.commands.length;
+  f.capture.ack(1); assert.equal(f.commands.length, commands);
+  const nextSession = '00000000-0000-4000-8000-000000000002';
+  const next = new CaptureProcess({ child: f.child, session: nextSession, onIdle: () => {}, onFrame: () => {}, onFailure: () => {} });
+  f.child.stdout.write(frame({ ...ready, session: nextSession })); await next.started;
+  assert.equal(next.sequence, 0);
+  const done = next.stop(); f.child.stdout.write(frame({ type: 'ended', sequence: 0, session: nextSession }));
+  assert.equal((await done).ok, true);
+});
+test('persistent sessions reject extra end bytes and never recycle a failed helper', async () => {
+  let reused = false;
+  const f = fixture({ onIdle: () => { reused = true; } });
+  f.child.stdout.write(frame(ready)); await f.capture.started;
+  const done = f.capture.stop();
+  f.child.stdout.write(Buffer.concat([frame({ type: 'ended', sequence: 0 }), Buffer.from([0])]));
+  assert.equal((await done).ok, false); assert.equal(reused, false);
+});
+test('pool reuses live idle children, expires them, and reaps hung children on quit', async () => {
+  const { CapturePool } = require('../main/voiceCapture');
+  const children = [];
+  const pool = new CapturePool('fake', { idleTimeout: 5, killTimeout: 5, spawnProcess: (_file, args) => {
+    assert.equal(args[1], '--persistent');
+    const child = new EventEmitter(); child.stdin = new PassThrough(); child.signals = [];
+    child.kill = signal => { child.signals.push(signal); child.killed = true;
+      if (signal === 'SIGKILL') { child.signalCode = signal; child.emit('close', null, signal); }
+    };
+    children.push(child); return child;
+  } });
+  const first = pool.take(session); pool.put(first);
+  assert.equal(pool.take(session), first); pool.put(first);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.deepEqual(first.signals, ['SIGTERM', 'SIGKILL']);
+  assert.equal(pool.children.size, 0);
+  const second = pool.take(session); pool.put(second);
+  second.exitCode = 1; second.emit('close', 1);
+  const third = pool.take(session); assert.notEqual(third, second);
+  await pool.close();
+  assert.equal(pool.children.size, 0);
+  assert.deepEqual(third.signals, ['SIGTERM', 'SIGKILL']);
+  assert.throws(() => pool.take(session), /pool-closed/);
+});

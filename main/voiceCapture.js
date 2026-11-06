@@ -28,7 +28,7 @@ class FrameDecoder {
 }
 
 class CaptureProcess {
-  constructor({ executable, session, onFrame, onFailure, spawnProcess = spawn, startTimeout = 10000, killTimeout = 2500 }) {
+  constructor({ executable, session, onFrame, onFailure, spawnProcess = spawn, child = null, onIdle = null, startTimeout = 10000, killTimeout = 2500 }) {
     this.session = session;
     this.sequence = 0;
     this.ready = false;
@@ -41,7 +41,12 @@ class CaptureProcess {
     this.started.catch(() => {});
     this.closed = new Promise(resolve => { this.resolveClose = resolve; });
     this.killTimeout = killTimeout;
-    this.child = spawnProcess(executable, [session], { stdio: ['pipe', 'pipe', 'pipe'] });
+    this.child = child || spawnProcess(executable, [session], { stdio: ['pipe', 'pipe', 'pipe'] });
+    this.onIdle = onIdle;
+    this.listeners = [];
+    const listen = (target, event, callback) => {
+      target.on(event, callback); this.listeners.push([target, event, callback]);
+    };
     this.decoder = new FrameDecoder(session, (header, pcm) => {
       if (header.type === 'ready') {
         if (this.ready || header.version !== 1 || header.sampleRate !== 16000 || header.channels !== 1 ||
@@ -62,20 +67,30 @@ class CaptureProcess {
         this.ended = true;
       } else throw new Error('unknown-frame');
     });
-    this.child.stdout.on('data', chunk => {
-      try { this.decoder.push(chunk); } catch (error) { this.fail(error); }
+    listen(this.child.stdout, 'data', chunk => {
+      try {
+        this.decoder.push(chunk);
+        if (this.ended && this.onIdle && !this.failure) {
+          if (this.decoder.buffer.length) throw new Error('unexpected-end-tail');
+          clearTimeout(this.startTimer); clearTimeout(this.killTimer);
+          this.detach();
+          this.onIdle(this.child);
+          this.resolveClose({ ok: true, released: true });
+        }
+      } catch (error) { this.fail(error); }
     });
     // Keep diagnostics bounded and out of audio/renderer IPC.
     this.diagnostics = '';
-    this.child.stderr.on('data', chunk => {
+    listen(this.child.stderr, 'data', chunk => {
       const message = chunk.toString('utf8');
       this.diagnostics = (this.diagnostics + message).slice(-8192);
       console.warn('[voice-capture]', message.slice(0, 4096).trim());
     });
-    this.child.stdin.on('error', error => { if (!this.stopping) this.fail(error); });
-    this.child.on('error', error => this.fail(error));
-    this.child.on('close', (code, signal) => {
+    listen(this.child.stdin, 'error', error => { if (!this.stopping) this.fail(error); });
+    listen(this.child, 'error', error => this.fail(error));
+    listen(this.child, 'close', (code, signal) => {
       clearTimeout(this.startTimer); clearTimeout(this.killTimer);
+      this.detach();
       const nativeError = this.diagnostics.match(/capture-error [^\n]*protocolError\("([a-z0-9-]+)"\)/)?.[1];
       if (!this.ready) this.rejectStart(this.failure || new Error(nativeError || `helper-closed-before-ready:${code ?? signal}`));
       const ok = this.stopping && this.ended && code === 0 && !this.decoder.buffer.length && !this.failure;
@@ -86,8 +101,13 @@ class CaptureProcess {
     this.startTimer = setTimeout(() => this.fail(new Error('helper-start-timeout')), startTimeout);
     this.send('start');
   }
+  detach() {
+    this.finished = true;
+    for (const [target, event, callback] of this.listeners) target.removeListener(event, callback);
+    this.listeners = [];
+  }
   send(type, fields = {}) {
-    if (this.child.stdin.destroyed || this.child.stdin.writableEnded) return;
+    if (this.finished || this.child.stdin.destroyed || this.child.stdin.writableEnded) return;
     if (this.child.stdin.writableLength > 8192) { this.fail(new Error('control-backpressure')); return; }
     this.child.stdin.write(JSON.stringify({ type, session: this.session, ...fields }) + '\n');
   }
@@ -115,11 +135,67 @@ class CaptureProcess {
   }
 }
 
+// Only a normally drained session can lend its stopped engine to another session.
+// No prewarming, microphone, converter, or PCM queue lives across the idle period.
+class CapturePool {
+  constructor(executable, { spawnProcess = spawn, idleTimeout = 60000, killTimeout = 2500 } = {}) {
+    this.executable = executable;
+    this.spawnProcess = spawnProcess;
+    this.idleTimeout = idleTimeout;
+    this.killTimeout = killTimeout;
+    this.children = new Set();
+    this.idle = null;
+    this.closing = false;
+  }
+  take(session) {
+    if (this.closing) throw new Error('capture-pool-closed');
+    clearTimeout(this.idleTimer);
+    const idle = this.idle;
+    this.idle = null;
+    if (idle && idle.exitCode == null && idle.signalCode == null && !idle.killed && !idle.stdin.destroyed) return idle;
+    if (idle) idle.kill('SIGKILL');
+    const child = this.spawnProcess(this.executable, [session, '--persistent'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    this.children.add(child);
+    // Idle exits/errors must be handled even when no CaptureProcess is attached.
+    child.on('error', () => {});
+    child.stdin.on('error', () => {});
+    child.on('close', () => {
+      this.children.delete(child);
+      if (this.idle === child) { this.idle = null; clearTimeout(this.idleTimer); }
+    });
+    return child;
+  }
+  put(child) {
+    if (this.closing || child.killed || child.stdin.destroyed || child.exitCode != null || child.signalCode != null) { child.kill('SIGKILL'); return; }
+    this.idle = child;
+    this.idleTimer = setTimeout(() => {
+      if (this.idle === child) this.idle = null;
+      // The engine is already stopped. Termination also destroys its audio unit.
+      this.terminate(child);
+    }, this.idleTimeout);
+    this.idleTimer.unref?.();
+  }
+  terminate(child) {
+    return new Promise(resolve => {
+      const timer = setTimeout(() => child.kill('SIGKILL'), this.killTimeout);
+      child.once('close', () => { clearTimeout(timer); resolve(); });
+      child.kill('SIGTERM');
+    });
+  }
+  async close() {
+    this.closing = true;
+    clearTimeout(this.idleTimer);
+    this.idle = null;
+    await Promise.all([...this.children].map(child => this.terminate(child)));
+  }
+}
+
 function registerVoiceCapture({ app, ipcMain, systemPreferences }) {
   const sessions = new Map();
   const executable = app.isPackaged
     ? path.join(process.resourcesPath, 'voice-capture', 'flops-voice-capture')
     : path.join(__dirname, '..', 'build', 'voice-capture', 'flops-voice-capture');
+  const pool = new CapturePool(executable);
   const owned = (event, session) => {
     const entry = sessions.get(event.sender.id);
     return entry?.session === session ? entry : null;
@@ -147,6 +223,7 @@ function registerVoiceCapture({ app, ipcMain, systemPreferences }) {
       if (entry.cancelled || owner.isDestroyed()) throw new Error('capture-cancelled');
       if (!allowed) throw new Error('microphone-permission-denied');
       entry.capture = new CaptureProcess({ executable, session,
+        child: pool.take(session), onIdle: child => pool.put(child),
         onFrame: frame => { if (!owner.isDestroyed()) owner.send('voice-capture:frame', frame); },
         onFailure: reason => { if (!owner.isDestroyed()) owner.send('voice-capture:failure', { session, reason }); },
       });
@@ -168,15 +245,15 @@ function registerVoiceCapture({ app, ipcMain, systemPreferences }) {
   ipcMain.on('voice-capture:ack', (event, { session, sequence } = {}) => owned(event, session)?.capture?.ack(sequence));
   let quitting = false;
   app.on('before-quit', event => {
-    if (quitting || !sessions.size) return;
+    if (quitting || (!sessions.size && !pool.children.size)) return;
     event.preventDefault();
     quitting = true;
     const pending = [...sessions.values()].map(entry => {
       entry.cancelled = true;
       return entry.capture?.stop(true);
     });
-    Promise.allSettled(pending).then(() => app.quit());
+    Promise.allSettled(pending).then(() => pool.close()).then(() => app.quit());
   });
 }
 
-module.exports = { FrameDecoder, CaptureProcess, registerVoiceCapture };
+module.exports = { FrameDecoder, CaptureProcess, CapturePool, registerVoiceCapture };

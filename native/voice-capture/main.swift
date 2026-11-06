@@ -1,9 +1,10 @@
 import Foundation
 import AVFoundation
 import AudioToolbox
+import CoreAudio
 import Darwin
 
-// One process owns one session. stdout: [uint32 BE JSON length][JSON][bytes PCM].
+// A persistent process may reuse a stopped engine between isolated sessions. stdout: [uint32 BE JSON length][JSON][bytes PCM].
 // stdin: bounded newline JSON commands. Diagnostics never share stdout.
 func diagnostic(_ message: String) {
     FileHandle.standardError.write(Data((message + "\n").utf8))
@@ -13,9 +14,24 @@ func check(_ status: OSStatus, _ operation: String) throws {
     if status != noErr { throw CaptureError.audio(operation, status) }
 }
 
+// A stopped engine can retain its old device. Detect default-route changes even
+// if an idle engine did not post a configuration notification.
+func defaultDevice(_ selector: AudioObjectPropertySelector) throws -> AudioDeviceID {
+    var address = AudioObjectPropertyAddress(mSelector: selector,
+        mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    var device = AudioDeviceID(0)
+    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    try check(AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject),
+        &address, 0, nil, &size, &device), "default-device")
+    return device
+}
+
 final class Capture {
-    let session: String
+    var session: String
+    let persistent: Bool
     var engine: AVAudioEngine?
+    var inputDevice: AudioDeviceID?
+    var outputDevice: AudioDeviceID?
     var converter: AVAudioConverter?
     var observer: NSObjectProtocol?
     var tapped = false
@@ -35,7 +51,7 @@ final class Capture {
     var ended = false
     let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
 
-    init(session: String) { self.session = session }
+    init(session: String, persistent: Bool) { self.session = session; self.persistent = persistent }
 
     func frame(_ fields: [String: Any], pcm: Data = Data()) {
         var header = fields
@@ -49,17 +65,24 @@ final class Capture {
     }
 
     func start() throws {
-        guard !active && !stopping && engine == nil else { return }
+        guard !active && !stopping else { throw CaptureError.protocolError("already-started") }
+        if formatChanged != 0 { release(); formatChanged = 0 }
         guard #available(macOS 14.0, *) else { throw CaptureError.protocolError("unsupported-os") }
         let permission = AVCaptureDevice.authorizationStatus(for: .audio)
         diagnostic("capture-permission status=\(permission.rawValue) authorized=\(permission == .authorized) pid=\(getpid()) parent=\(getppid())")
         guard permission == .authorized else {
             throw CaptureError.protocolError("microphone-permission-required")
         }
-        let engine = AVAudioEngine()
+        let currentInput = try defaultDevice(kAudioHardwarePropertyDefaultInputDevice)
+        let currentOutput = try defaultDevice(kAudioHardwarePropertyDefaultOutputDevice)
+        if engine != nil && (inputDevice != currentInput || outputDevice != currentOutput) {
+            release(); formatChanged = 0
+        }
+        inputDevice = currentInput; outputDevice = currentOutput
+        let engine = self.engine ?? AVAudioEngine()
         self.engine = engine
         let input = engine.inputNode
-        try input.setVoiceProcessingEnabled(true)
+        if !input.isVoiceProcessingEnabled { try input.setVoiceProcessingEnabled(true) }
         input.voiceProcessingOtherAudioDuckingConfiguration =
             AVAudioVoiceProcessingOtherAudioDuckingConfiguration(enableAdvancedDucking: false, duckingLevel: .max)
         let format = input.outputFormat(forBus: 0)
@@ -92,6 +115,7 @@ final class Capture {
         tapped = true
         engine.prepare()
         try engine.start()
+        if let observer = observer { NotificationCenter.default.removeObserver(observer) }
         observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange,
             object: engine, queue: nil) { [weak self] _ in
                 guard let self = self else { return }
@@ -120,16 +144,22 @@ final class Capture {
         }
     }
 
-    func release() {
-        if let observer = observer { NotificationCenter.default.removeObserver(observer) }
-        observer = nil
+    func release(keepEngine: Bool = false) {
+        if !keepEngine {
+            if let observer = observer { NotificationCenter.default.removeObserver(observer) }
+            observer = nil
+        }
         if let engine = engine {
+            // stop() releases the device even while the initialized voice unit is
+            // retained. Keeping a running engine (or just muting its tap) is forbidden.
             engine.stop()
             if tapped { engine.inputNode.removeTap(onBus: 0); tapped = false }
-            try? engine.inputNode.setVoiceProcessingEnabled(false)
-            engine.reset()
+            if !keepEngine {
+                try? engine.inputNode.setVoiceProcessingEnabled(false)
+                engine.reset()
+            }
         }
-        engine = nil
+        if !keepEngine { engine = nil }
         lock.lock()
         if active { convert { _, status in status.pointee = .endOfStream; return nil } }
         converter = nil
@@ -140,12 +170,18 @@ final class Capture {
     func stop() {
         guard !stopping else { return }
         stopping = true
-        release() // Restore other apps now; draining never holds the microphone.
+        release(keepEngine: persistent) // Restore other apps now; draining never holds the microphone.
         stopDeadline = Date().addingTimeInterval(2)
         diagnostic("capture-released session=\(session)")
     }
 
     func command(_ message: [String: Any]) throws {
+        if persistent && !active && !stopping && message["type"] as? String == "start" {
+            guard let next = message["session"] as? String, UUID(uuidString: next) != nil else {
+                throw CaptureError.protocolError("invalid-session")
+            }
+            session = next
+        }
         guard message["session"] as? String == session else { throw CaptureError.protocolError("session-mismatch") }
         switch message["type"] as? String {
         case "start": try start()
@@ -185,7 +221,7 @@ final class Capture {
         }
         let drained = ring.isEmpty
         lock.unlock()
-        if formatChanged != 0 { throw CaptureError.protocolError("input-device-or-format-changed") }
+        if active && formatChanged != 0 { throw CaptureError.protocolError("input-device-or-format-changed") }
         if failed { throw CaptureError.protocolError("capture-conversion-or-backpressure-error") }
         if let pcm = nextPcm {
             sequence += 1
@@ -203,13 +239,19 @@ final class Capture {
             else if written < 0 && errno != EAGAIN && errno != EINTR { release(); exit(1) }
             if outputOffset == output.count { output.removeAll(keepingCapacity: true); outputOffset = 0 }
         }
-        if ended && output.isEmpty { exit(0) }
+        if ended && output.isEmpty {
+            if !persistent { exit(0) }
+            // No PCM or converter crosses a session boundary. The engine is stopped.
+            stopping = false; ended = false; stopDeadline = nil
+            sequence = 0; acknowledged = 0; overflow = false
+            deadline = Date().addingTimeInterval(60)
+        }
         if let until = stopDeadline, Date() > until { release(); exit(1) }
         if !stopping && Date() > deadline { throw CaptureError.protocolError("parent-ack-timeout") }
     }
 }
 
-guard CommandLine.arguments.count == 2, UUID(uuidString: CommandLine.arguments[1]) != nil else {
+guard (CommandLine.arguments.count == 2 || (CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--persistent")), UUID(uuidString: CommandLine.arguments[1]) != nil else {
     diagnostic("usage: flops-voice-capture <uuid>; send newline JSON start/ack/stop commands on stdin")
     exit(64)
 }
@@ -219,7 +261,7 @@ signal(SIGTERM, SIG_IGN)
 signal(SIGINT, SIG_IGN)
 _ = fcntl(STDIN_FILENO, F_SETFL, O_NONBLOCK)
 _ = fcntl(STDOUT_FILENO, F_SETFL, O_NONBLOCK)
-let capture = Capture(session: CommandLine.arguments[1])
+let capture = Capture(session: CommandLine.arguments[1], persistent: CommandLine.arguments.count == 3)
 let signals = [SIGTERM, SIGINT].map { number -> DispatchSourceSignal in
     let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
     source.setEventHandler { capture.release(); exit(0) }
@@ -227,10 +269,21 @@ let signals = [SIGTERM, SIGINT].map { number -> DispatchSourceSignal in
     return source
 }
 let timer = DispatchSource.makeTimerSource(queue: .main)
-timer.schedule(deadline: .now(), repeating: .milliseconds(5))
-timer.setEventHandler {
+var fastPolling = false
+func service() {
     do { try capture.tick() }
     catch { capture.release(); diagnostic("capture-error \(error)"); exit(1) }
+    let needsFastPolling = capture.active || capture.stopping
+    if needsFastPolling != fastPolling {
+        fastPolling = needsFastPolling
+        timer.schedule(deadline: .now(), repeating: needsFastPolling ? .milliseconds(5) : .seconds(1))
+    }
 }
+// Commands wake an idle helper immediately without polling it 200 times/second.
+let inputSource = DispatchSource.makeReadSource(fileDescriptor: STDIN_FILENO, queue: .main)
+inputSource.setEventHandler(handler: service)
+inputSource.resume()
+timer.schedule(deadline: .now(), repeating: .seconds(1))
+timer.setEventHandler(handler: service)
 timer.resume()
 dispatchMain()

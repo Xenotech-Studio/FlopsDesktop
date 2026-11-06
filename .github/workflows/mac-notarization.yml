@@ -12,4 +12,13 @@ jobs:
           node-version: 22
       - run: corepack enable
       - run: yarn install --frozen-lockfile --ignore-scripts
-      - run: node --test scripts/test-mac-notarization.cjs scripts/test-cookie-release.cjs
+      - run: node --test scripts/test-mac-notarization.cjs scripts/test-cookie-release.cjs scripts/test-voice-capture.cjs scripts/test-voice-capture-packaging.cjs
+
+  voice-helper-build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node scripts/build-voice-capture.cjs

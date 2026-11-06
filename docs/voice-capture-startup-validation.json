@@ -1,0 +1,278 @@
+{
+  "date": "2026-11-07",
+  "method": "Ready then immediate stop, no playback; first launch after rebuild and two session-warm repeats. No reboot/coreaudiod restart, so system-cold not guaranteed. Swift monotonic deltas only within Swift; spawn-to-main uses wall clocks, parent totals use parent monotonic clock. No raw PCM saved.",
+  "before": [
+    {
+      "spawnToMainMs": 603.2861328125,
+      "mainToEngineMs": 23.8115829997696,
+      "engineVoiceProcessingMs": 882.9756670002826,
+      "formatConverterMs": 0.17116699973121285,
+      "tapPrepareStartMs": 58.46437499998137,
+      "readyQueueMs": 0.2707910002209246,
+      "readyWriteMs": null,
+      "parentToReadyMs": 1569.059291,
+      "stopConfirmedMs": 288.17225
+    },
+    {
+      "spawnToMainMs": 9.5810546875,
+      "mainToEngineMs": 30.095790999941528,
+      "engineVoiceProcessingMs": 897.4102090001106,
+      "formatConverterMs": 0.23325000004842877,
+      "tapPrepareStartMs": 56.534624999854714,
+      "readyQueueMs": 0.3027499997988343,
+      "readyWriteMs": null,
+      "parentToReadyMs": 993.664125,
+      "stopConfirmedMs": 286.181041
+    },
+    {
+      "spawnToMainMs": 7.514892578125,
+      "mainToEngineMs": 23.396292000077665,
+      "engineVoiceProcessingMs": 871.9389169998467,
+      "formatConverterMs": 0.12908300012350082,
+      "tapPrepareStartMs": 59.8566250000149,
+      "readyQueueMs": 0.346667000092566,
+      "readyWriteMs": null,
+      "parentToReadyMs": 963.221333,
+      "stopConfirmedMs": 286.838
+    }
+  ],
+  "after": [
+    {
+      "spawnToMainMs": 621.85400390625,
+      "mainToEngineMs": 27.754958000034094,
+      "engineVoiceProcessingMs": 870.8411250002682,
+      "formatConverterMs": 0.21416699886322021,
+      "tapPrepareStartMs": 61.73750000074506,
+      "readyQueueMs": 0.2978749983012676,
+      "readyWriteMs": 0.012250002473592758,
+      "parentToReadyMs": 1582.925042,
+      "stopConfirmedMs": 4.5005
+    },
+    {
+      "spawnToMainMs": null,
+      "mainToEngineMs": null,
+      "engineVoiceProcessingMs": 0.0776670016348362,
+      "formatConverterMs": 0.18245799839496613,
+      "tapPrepareStartMs": 63.645082999020815,
+      "readyQueueMs": 0.06445899978280067,
+      "readyWriteMs": 0.013415999710559845,
+      "parentToReadyMs": 82.342,
+      "stopConfirmedMs": 5.650875
+    },
+    {
+      "spawnToMainMs": null,
+      "mainToEngineMs": null,
+      "engineVoiceProcessingMs": 0.06004200130701065,
+      "formatConverterMs": 0.1620829999446869,
+      "tapPrepareStartMs": 61.39333299919963,
+      "readyQueueMs": 0.0456249974668026,
+      "readyWriteMs": 0.010625001043081284,
+      "parentToReadyMs": 86.833084,
+      "stopConfirmedMs": 3.708083
+    }
+  ],
+  "electronFinal": [
+    {
+      "readyMs": 1758.5,
+      "stopMs": 5.600000001490116,
+      "ready": {
+        "advancedDucking": false,
+        "bytes": 0,
+        "channels": 1,
+        "ducking": true,
+        "encoding": "s16le",
+        "sampleRate": 16000,
+        "session": "9013d1b7-209b-4ea5-8f09-e0018edd8b62",
+        "type": "ready",
+        "version": 1
+      },
+      "stopped": {
+        "ok": true,
+        "released": true
+      },
+      "frames": 0,
+      "bytes": 0,
+      "deviceAfterStop": {
+        "status": 0,
+        "running": 0
+      }
+    },
+    {
+      "readyMs": 85.89999999850988,
+      "stopMs": 3.699999999254942,
+      "ready": {
+        "advancedDucking": false,
+        "bytes": 0,
+        "channels": 1,
+        "ducking": true,
+        "encoding": "s16le",
+        "sampleRate": 16000,
+        "session": "6df9503e-3b86-4964-8421-caa3ddb0deb9",
+        "type": "ready",
+        "version": 1
+      },
+      "stopped": {
+        "ok": true,
+        "released": true
+      },
+      "frames": 0,
+      "bytes": 0,
+      "deviceAfterStop": {
+        "status": 0,
+        "running": 0
+      }
+    },
+    {
+      "readyMs": 87.5,
+      "stopMs": 4.900000002235174,
+      "ready": {
+        "advancedDucking": false,
+        "bytes": 0,
+        "channels": 1,
+        "ducking": true,
+        "encoding": "s16le",
+        "sampleRate": 16000,
+        "session": "f59ea977-650a-4ead-9867-2bca6f4459bf",
+        "type": "ready",
+        "version": 1
+      },
+      "stopped": {
+        "ok": true,
+        "released": true
+      },
+      "frames": 0,
+      "bytes": 0,
+      "deviceAfterStop": {
+        "status": 0,
+        "running": 0
+      }
+    },
+    {
+      "readyMs": 98.90000000223517,
+      "stopMs": 5.199999999254942,
+      "ready": {
+        "advancedDucking": false,
+        "bytes": 0,
+        "channels": 1,
+        "ducking": true,
+        "encoding": "s16le",
+        "sampleRate": 16000,
+        "session": "d26069bc-c3b7-4e42-8796-df7c3035c2e7",
+        "type": "ready",
+        "version": 1
+      },
+      "stopped": {
+        "ok": true,
+        "released": true
+      },
+      "frames": 2,
+      "bytes": 3200,
+      "deviceAfterStop": {
+        "status": 0,
+        "running": 0
+      }
+    }
+  ],
+  "electronBeforeRouteCheck": [
+    {
+      "readyMs": 1916.2000000029802,
+      "stopMs": 3.7999999970197678,
+      "ready": {
+        "advancedDucking": false,
+        "bytes": 0,
+        "channels": 1,
+        "ducking": true,
+        "encoding": "s16le",
+        "sampleRate": 16000,
+        "session": "36da5272-d454-400c-b18e-0d0604a661b3",
+        "type": "ready",
+        "version": 1
+      },
+      "stopped": {
+        "ok": true,
+        "released": true
+      },
+      "frames": 0,
+      "bytes": 0,
+      "deviceAfterStop": {
+        "status": 0,
+        "running": 0
+      }
+    },
+    {
+      "readyMs": 108.40000000223517,
+      "stopMs": 4.800000000745058,
+      "ready": {
+        "advancedDucking": false,
+        "bytes": 0,
+        "channels": 1,
+        "ducking": true,
+        "encoding": "s16le",
+        "sampleRate": 16000,
+        "session": "3d7cc495-a05c-44e8-b129-a55559c7393e",
+        "type": "ready",
+        "version": 1
+      },
+      "stopped": {
+        "ok": true,
+        "released": true
+      },
+      "frames": 0,
+      "bytes": 0,
+      "deviceAfterStop": {
+        "status": 0,
+        "running": 0
+      }
+    },
+    {
+      "readyMs": 91.60000000149012,
+      "stopMs": 4.899999998509884,
+      "ready": {
+        "advancedDucking": false,
+        "bytes": 0,
+        "channels": 1,
+        "ducking": true,
+        "encoding": "s16le",
+        "sampleRate": 16000,
+        "session": "635c0451-098e-4ede-b9a7-fbc471f6f987",
+        "type": "ready",
+        "version": 1
+      },
+      "stopped": {
+        "ok": true,
+        "released": true
+      },
+      "frames": 0,
+      "bytes": 0,
+      "deviceAfterStop": {
+        "status": 0,
+        "running": 0
+      }
+    },
+    {
+      "readyMs": 84.09999999776483,
+      "stopMs": 6.699999999254942,
+      "ready": {
+        "advancedDucking": false,
+        "bytes": 0,
+        "channels": 1,
+        "ducking": true,
+        "encoding": "s16le",
+        "sampleRate": 16000,
+        "session": "822b05dc-08f2-4a49-9841-42a3fe3fbc1b",
+        "type": "ready",
+        "version": 1
+      },
+      "stopped": {
+        "ok": true,
+        "released": true
+      },
+      "frames": 2,
+      "bytes": 3200,
+      "deviceAfterStop": {
+        "status": 0,
+        "running": 0
+      }
+    }
+  ]
+}
