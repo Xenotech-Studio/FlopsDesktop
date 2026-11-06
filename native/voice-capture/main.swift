@@ -4,7 +4,7 @@ import AudioToolbox
 import CoreAudio
 import Darwin
 
-// A persistent process may reuse a stopped engine between isolated sessions. stdout: [uint32 BE JSON length][JSON][bytes PCM].
+// A persistent process reuses only its process, never an audio engine between isolated sessions. stdout: [uint32 BE JSON length][JSON][bytes PCM].
 // stdin: bounded newline JSON commands. Diagnostics never share stdout.
 func diagnostic(_ message: String) {
     FileHandle.standardError.write(Data((message + "\n").utf8))
@@ -144,22 +144,30 @@ final class Capture {
         }
     }
 
-    func release(keepEngine: Bool = false) {
-        if !keepEngine {
-            if let observer = observer { NotificationCenter.default.removeObserver(observer) }
-            observer = nil
-        }
+    // All stop/error/exit paths revoke voice processing before draining PCM.
+    // A stopped voice-processing unit can still duck other applications.
+    func release() {
+        if let observer = observer { NotificationCenter.default.removeObserver(observer) }
+        observer = nil
         if let engine = engine {
-            // stop() releases the device even while the initialized voice unit is
-            // retained. Keeping a running engine (or just muting its tap) is forbidden.
             engine.stop()
             if tapped { engine.inputNode.removeTap(onBus: 0); tapped = false }
-            if !keepEngine {
-                try? engine.inputNode.setVoiceProcessingEnabled(false)
-                engine.reset()
+            do {
+                try engine.inputNode.setVoiceProcessingEnabled(false)
+                guard !engine.inputNode.isVoiceProcessingEnabled,
+                      !engine.outputNode.isVoiceProcessingEnabled else {
+                    throw CaptureError.protocolError("voice-processing-still-enabled")
+                }
+                diagnostic("capture-ducking-revoked session=\(session) input=false output=false")
+            } catch {
+                // Never acknowledge release or pool an engine whose revocation failed.
+                // Process termination is the final audio-unit disposal boundary.
+                diagnostic("capture-release-failed \(error)")
+                exit(1)
             }
+            engine.reset()
         }
-        if !keepEngine { engine = nil }
+        engine = nil
         lock.lock()
         if active { convert { _, status in status.pointee = .endOfStream; return nil } }
         converter = nil
@@ -170,7 +178,7 @@ final class Capture {
     func stop() {
         guard !stopping else { return }
         stopping = true
-        release(keepEngine: persistent) // Restore other apps now; draining never holds the microphone.
+        release() // Revoke ducking now, before waiting for tail ACKs.
         stopDeadline = Date().addingTimeInterval(2)
         diagnostic("capture-released session=\(session)")
     }
@@ -228,7 +236,8 @@ final class Capture {
             frame(["type": "pcm", "sequence": sequence], pcm: pcm)
         }
         if stopping && drained && acknowledged == sequence && output.isEmpty && !ended {
-            frame(["type": "ended", "sequence": sequence])
+            frame(["type": "ended", "sequence": sequence,
+                "voiceProcessingEnabled": false, "engineReleased": engine == nil])
             ended = true
         }
         if !output.isEmpty {
@@ -241,7 +250,7 @@ final class Capture {
         }
         if ended && output.isEmpty {
             if !persistent { exit(0) }
-            // No PCM or converter crosses a session boundary. The engine is stopped.
+            // No PCM or converter crosses a session boundary. The engine and voice-processing unit have been destroyed.
             stopping = false; ended = false; stopDeadline = nil
             sequence = 0; acknowledged = 0; overflow = false
             deadline = Date().addingTimeInterval(60)

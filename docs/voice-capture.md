@@ -4,13 +4,13 @@
 
 ## 生命周期与降级
 
-- 主进程先申请麦克风权限，再按需创建 helper；正常停止后最多复用 60 秒的已停止引擎，仅录音期间启动引擎，不做启动预热。
+- 主进程先申请麦克风权限，再按需创建 helper；正常停止后最多复用 60 秒的空 helper 进程，每次重新创建引擎，仅录音期间启动引擎，不做启动预热。
 - 输入格式在启用 voice processing 后获取，使用 processed microphone 的第一个通道，经 AVAudioConverter 转为 16 kHz 单声道 Int16 PCM。管道头包含会话、长度、递增序号；主进程验证后交给 renderer 的 `_pushPcm`，沿用 WebSocket/VAD。
-- 停止首先停止引擎、移除 tap；然后排空并释放转换器和 PCM 队列。helper 等待 renderer 对全部尾段的 ACK 后发送 `ended`，renderer 才发送识别 `finish`。正常停止保留已初始化的 voice processing 单元，空闲超时、取消、异常或退出才销毁。恢复不等待服务端识别结果。
+- 停止首先停止引擎、移除 tap；然后排空并释放转换器和 PCM 队列。helper 等待 renderer 对全部尾段的 ACK 后发送 `ended`，renderer 才发送识别 `finish`。每次停止都关闭并验证 voice processing，销毁引擎，禁止保留音频单元。恢复不等待服务端识别结果。
 - 启动中停止、取消、页面导航/销毁、renderer 崩溃、stdin EOF、父进程退出、信号、管道错误均释放资源。应用退出等待子进程关闭；不响应时主进程 2.5 秒后强杀。helper 无 ACK 5 秒超时，停止排空上限 2 秒，启动主进程上限 10 秒。
 - 权限拒绝、旧系统、helper 缺失、设备初始化失败：主进程确认子进程退出后才能回退 getUserMedia。IPC 错误导致无法确认释放时，终止录音，不叠加第二路采集。
 - 非 macOS、关闭设置：保持 getUserMedia。具体设备与 Chromium 默认项具有相同非空 groupId 时使用原生采集；其它设备 ID 尚未映射原生 UID，使用普通录音并在麦克风旁和设置页显示原因。
-- 录音中设备/格式变化、队列溢出或 helper 崩溃会安全终止并提示重新开始；不在缺帧后悄悄继续。空闲期间继续监听引擎配置变化，每次启动额外核对 CoreAudio 默认输入/输出设备 ID；任一变化后重建引擎；每次重新读取格式并创建转换器，避免重用上一段的转换状态。
+- 录音中设备/格式变化、队列溢出或 helper 崩溃会安全终止并提示重新开始；不在缺帧后悄悄继续。空闲期间没有引擎，每次启动重新读取 CoreAudio 默认输入/输出设备 ID；每次重新读取格式并创建转换器，避免重用上一段的转换状态。
 - 设置页显示启动中、原生压低、普通录音、降级原因或中断；正常原生停止后回到待录音。
 
 ## 构建与签名
@@ -56,7 +56,9 @@ electron-builder 的 beforePack 包装器先调用现有 mac-notarization 凭据
 - 全程未主动播放声音；音乐实际衰减与停止恢复仍须用户听感验收。Apple 的 [voice processing 说明](https://developer.apple.com/videos/play/wwdc2023/10235/) 定义 ducking 配置，但成功设置属性不等于本轮已测得声学衰减。
 - ChatGPT 的内部 ducking 实现未获得可核实证据，不能以其安装包结构断定使用 A 或 C。正式签名安装包首次授权、Intel、非默认输入设备与声学效果仍按上方清单验收。
 
-## 2026-11-07 启动延迟优化与静默测量
+## 2026-11-07 启动延迟优化与静默测量（历史方案，已撤回引擎复用）
+
+**下述输入运行状态检查未验证 ducking 释放，结论不足。引擎复用造成停止后持续压低，已由下方释放契约替代；85 ms 指标不再适用于当前实现。**
 
 选择录音后短时保留 **已停止的引擎**。正常停止后最多 60 秒复用 helper 和 voice processing 单元；超时或异常销毁，下次重新初始化。无应用启动预热，不提前显示“录音中”。converter 初始化不足 0.3 ms，继续每次重建，以隔离格式和转换器尾段。空闲期由 stdin 事件唤醒，计时器仅每秒检查一次；录音期保持原来的 5 ms 调度。
 
@@ -92,3 +94,18 @@ electron-builder 的 beforePack 包装器先调用现有 mac-notarization 凭据
 - 真 helper 的空闲淘汰（测试将父端空闲上限缩短为 100 ms）、cancel、stdin EOF 验证通过，结束后默认输入运行状态均为 0；隔离 Electron 退出后无 helper 残留。
 - 自动测试覆盖复用前尾段 ACK、会话状态重置、旧 listener/ACK 清理、非法尾帧不复用、空闲子进程退出、超时 SIGKILL、应用退出，以及既有权限拒绝、启动取消、崩溃、分帧与 renderer 尾段顺序。CI 增加语音静默测试及 macOS universal helper 编译，不在 CI 打开麦克风。
 - 新副作用仅为正常停止后最多 60 秒保留 helper/已停止引擎的内存；本机未观察到持续麦克风占用。其它声卡、蓝牙设备、正式签名安装包仍需各自验收，不将本机结果泛化为全部设备保证。
+
+
+## Ducking 的释放契约（2026-11-07 回归修复）
+
+- 责任边界：Swift helper 拥有 AVAudioEngine 与 voice-processing 单元，Electron 仅管理子进程。`engine.stop()` / 输入设备运行状态为 0 / helper 消失，均不能单独作为正常 stop 已撤销 ducking 的证据。系统主音量也不等价于其它应用的实际 ducking 增益。
+- 每次 stop 必须在尾段 ACK、`ended` 和识别 finish 之前执行统一 `release()`：停止 engine、移除 tap、调用 `setVoiceProcessingEnabled(false)`，读取并确认输入与输出节点 `isVoiceProcessingEnabled == false`，reset 并清空 engine 引用。转换器随后排空并释放。不得缓存引擎或 voice-processing 单元。
+- 成功读取属性后才输出 `capture-ducking-revoked ... input=false output=false`；正常 `ended` 必须携带 `voiceProcessingEnabled:false` 与 `engineReleased:true`，主进程缺任一字段即拒绝复用并取消/强杀。关闭抛错或属性仍为 true 时 helper 退出失败，不发送正常释放确认，不进入池。
+- cancel、stdin EOF/读错误、stdout 写错误、父进程消失、SIGTERM/SIGINT、配置变化、转换/背压错误、ACK 超时和停止排空超时共用 release。启动中失败也走外层 catch 释放。崩溃/SIGKILL 无法执行 Swift 清理，由操作系统回收进程音频单元；主进程等待 close，卡死 2.5 秒强杀。此硬退出路径不能宣称读到了 false。
+- 空闲池只容纳已撤销并销毁音频单元的进程；60 秒淘汰不承担“延迟撤销”职责。应用 before-quit 先取消会话，再关闭池并等待子进程退出。异常父进程退出由 stdin EOF / getppid 检测兜底。
+- 自动回归：`npm run test:voice-capture` 检查 stop 调用撤销、双节点属性断言、失败退出，以及缺失/错误释放确认时禁止复用；覆盖尾段、取消、崩溃、超时、空闲淘汰、退出等既有协议行为。CI 不打开麦克风。
+- 真实静默检查：用户授权后运行 `FLOPS_ALLOW_MIC_TEST=1 node_modules/.bin/electron scripts/test-voice-capture-release.cjs --user-data-dir=/tmp/flops-probe-ducking-release`。无窗口、无播放、不保存 PCM，不改音量、不申请新权限；同 PID 三次 start → stop，逐次断言实际双节点属性为 false 和引擎已释放，再验证空闲淘汰、cancel、EOF、SIGTERM、非法命令及不 ACK 导致的背压退出。该检查验证音频单元状态；声学恢复仍由上方用户验收清单确认，不能宣称测得实际输出增益。
+- 首轮实机：三次均读到 input=false/output=false 且 engineReleased=true；首次 ready 1258.7 ms，复用进程后 390.4 / 372.6 ms；stop 确认 353.6 / 313.2 / 328.3 ms。相比历史 85 ms 热启动牺牲约 0.3 秒，换取每次释放。保留进程池仍有价值，但历史 spawn 首次约 600 ms、热进程约 9 ms 有缓存波动，不能保证每次省 600 ms。
+- 旧版已存活 helper 不会被源码更新热替换；用户需重启应用加载重建后的 helper。本次不终止用户正在使用的应用，不修改当前音量。
+
+实机异常验证结果：cancel、stdin EOF、SIGTERM、非法命令、不 ACK 导致背压退出均在退出前读到双节点 false；三轮正常停止和空闲淘汰也通过。ACK 超时、父进程崩溃、SIGKILL 与整应用退出属于代码路径审查/模拟测试覆盖，未冒充本轮真实硬件测量。

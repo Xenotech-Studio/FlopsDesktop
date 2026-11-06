@@ -1,0 +1,63 @@
+{
+  "results": [
+    {
+      "cycle": 1,
+      "pid": 73324,
+      "readyMs": 505.53845800000005,
+      "stopMs": 329.16770799999995,
+      "inputVoiceProcessingEnabled": false,
+      "outputVoiceProcessingEnabled": false,
+      "engineReleased": true
+    },
+    {
+      "cycle": 2,
+      "pid": 73324,
+      "readyMs": 385.215958,
+      "stopMs": 353.13641699999994,
+      "inputVoiceProcessingEnabled": false,
+      "outputVoiceProcessingEnabled": false,
+      "engineReleased": true
+    },
+    {
+      "cycle": 3,
+      "pid": 73324,
+      "readyMs": 389.7792500000003,
+      "stopMs": 363.0864160000001,
+      "inputVoiceProcessingEnabled": false,
+      "outputVoiceProcessingEnabled": false,
+      "engineReleased": true
+    }
+  ],
+  "abnormal": [
+    {
+      "mode": "cancel",
+      "inputVoiceProcessingEnabled": false,
+      "outputVoiceProcessingEnabled": false
+    },
+    {
+      "mode": "stdin-eof",
+      "inputVoiceProcessingEnabled": false,
+      "outputVoiceProcessingEnabled": false
+    },
+    {
+      "mode": "sigterm",
+      "inputVoiceProcessingEnabled": false,
+      "outputVoiceProcessingEnabled": false
+    },
+    {
+      "mode": "bad-command",
+      "inputVoiceProcessingEnabled": false,
+      "outputVoiceProcessingEnabled": false
+    },
+    {
+      "mode": "backpressure",
+      "inputVoiceProcessingEnabled": false,
+      "outputVoiceProcessingEnabled": false
+    }
+  ],
+  "idleEvicted": true,
+  "audioPlayed": false,
+  "pcmSaved": false,
+  "date": "2026-11-07",
+  "scope": "Native property verification; no acoustic gain measurement"
+}
