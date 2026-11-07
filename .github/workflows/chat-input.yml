@@ -43,4 +43,4 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: node --test scripts/test-dictation-integrity.cjs
+      - run: node --test scripts/test-dictation-integrity.cjs scripts/test-dictation-tab-audio.cjs

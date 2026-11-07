@@ -25,7 +25,7 @@
     "prebuild-deps": "powershell -ExecutionPolicy Bypass -File ./scripts/pre-download-builder-deps.ps1",
     "generate-app-icons": "node scripts/generate-app-icons.js",
     "build:voice-capture": "node scripts/build-voice-capture.cjs",
-    "test:voice-capture": "node --test scripts/test-voice-capture.cjs scripts/test-voice-capture-packaging.cjs scripts/test-system-volume.cjs scripts/test-dictation-integrity.cjs"
+    "test:voice-capture": "node --test scripts/test-voice-capture.cjs scripts/test-voice-capture-packaging.cjs scripts/test-system-volume.cjs scripts/test-dictation-integrity.cjs scripts/test-dictation-tab-audio.cjs"
   },
   "dependencies": {
     "@codemirror/commands": "^6.10.4",

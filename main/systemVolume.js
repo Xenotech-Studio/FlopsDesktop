@@ -106,9 +106,9 @@ class VolumeController {
   stop() { trace('controller-stop'); this.active = false; this.device = null; this.tick(); return { ok: true }; }
 }
 
-function registerSystemVolume({ app, ipcMain }) {
+function registerSystemVolume({ app, ipcMain, setDictationMuted = () => {} }) {
   let controller, owner, session;
-  const end = () => { controller?.stop(); if (owner) {
+  const end = () => { setDictationMuted(false); controller?.stop(); if (owner) {
     for (const name of ['destroyed', 'render-process-gone', 'did-start-navigation']) owner.removeListener(name, end);
   } owner = null; session = null; };
   app.whenReady().then(() => {
@@ -126,10 +126,11 @@ function registerSystemVolume({ app, ipcMain }) {
   ipcMain.handle('system-volume:start', (event, args = {}) => {
     trace('system-volume:start', { session: args.session, owner: owner?.id, sender: event.sender.id });
     if (typeof args.session !== 'string' || args.session.length > 128 || owner) return { ok: false };
-    if (!controller) return { ok: false };
     owner = event.sender; session = args.session;
     for (const name of ['destroyed', 'render-process-gone', 'did-start-navigation']) owner.once(name, end);
-    return controller.start();
+    // Source mute works even when the optional native helper is unavailable.
+    setDictationMuted(true);
+    return controller?.start() || { ok: true, systemVolume: false };
   });
   ipcMain.handle('system-volume:stop', (event, args = {}) => {
     trace('system-volume:stop', { session: args.session, sender: event.sender.id });

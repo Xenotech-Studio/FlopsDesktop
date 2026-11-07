@@ -200,8 +200,17 @@ export class VoiceDictationSession {
     if (['darwin', 'win32'].includes(window.flopsCore?.platform) && getDictationDuckingEnabled() && bridge) {
       const session = crypto.randomUUID();
       this._volume = { bridge, session };
-      // Send before getUserMedia, but never gate microphone startup on attenuation.
-      try { Promise.resolve(bridge.start(session)).catch(() => {}); } catch { /* optional attenuation */ }
+      // Main mutes cobrowser playback before acknowledging. No calibration sleep:
+      // wait only for that operation, bounded if an IPC reply is lost.
+      let timeout;
+      try {
+        await Promise.race([
+          Promise.resolve(bridge.start(session)),
+          new Promise(resolve => { timeout = setTimeout(resolve, 200); }),
+        ]);
+      } catch { /* optional attenuation */ }
+      finally { clearTimeout(timeout); }
+      if (this.state !== 'starting') return;
     }
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error('当前浏览器不支持麦克风采集(需 HTTPS)');

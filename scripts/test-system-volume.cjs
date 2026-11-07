@@ -74,7 +74,7 @@ test('volume IPC failure never blocks mic; cancellation restores without awaitin
 test('microphone failure and cancellation during permission prompt restore volume',async()=>{
   for(const fail of [true,false]) {
     const f=renderer();let resolve;f.context.navigator.mediaDevices.getUserMedia=()=>fail?Promise.reject(Error('denied')):new Promise(r=>{resolve=r;});
-    const s=new f.VoiceDictationSession();const pending=s.start();if(!fail){s.cancel();resolve({getTracks:()=>[]});}await pending;await new Promise(r=>setImmediate(r));
+    const s=new f.VoiceDictationSession();const pending=s.start();if(!fail){await new Promise(r=>setImmediate(r));s.cancel();resolve({getTracks:()=>[]});}await pending;await new Promise(r=>setImmediate(r));
     assert.equal(s.state,'closed');assert.equal(f.calls.filter(c=>c[0]==='stop').length,1);
   }
 });
@@ -94,17 +94,19 @@ test('main IPC restores on renderer loss, navigation, disable, normal quit; stal
     const context={module:{exports:{}},__dirname:path.resolve(__dirname,'../main'),process:proc,console,Date,
       setInterval:()=>({unref(){}}),require:name=>name==='./windowsSystemVolume'?{createWindowsVolumeApi:()=>f.api}:name.endsWith('.node')?f.api:require(name)};
     vm.runInNewContext(fs.readFileSync(require.resolve('../main/systemVolume'),'utf8'),context);
-    context.module.exports.registerSystemVolume({app,ipcMain:{handle:(k,fn)=>{handlers[k]=fn;}}});
+    const muted=[];
+    context.module.exports.registerSystemVolume({app,ipcMain:{handle:(k,fn)=>{handlers[k]=fn;}},setDictationMuted:value=>muted.push(value)});
     await Promise.resolve();const owner=new EventEmitter(),event={sender:owner};
     // This harness controller uses its own production journal name.
     const originalSet=f.api.set;f.api.set=(id,v)=>{f.values[0].value=Math.fround(v);};
     handlers['system-volume:start'](event,{session:'a'});assert.equal(f.values[0].value,Math.fround(original * (proc.platform === 'win32' ? .05 : .10)));
-    handlers['system-volume:stop'](event,{session:'old'});assert.equal(f.values[0].value,Math.fround(original * (proc.platform === 'win32' ? .05 : .10)));
+    assert.deepEqual(muted,[true]);
+    handlers['system-volume:stop'](event,{session:'old'});assert.deepEqual(muted,[true]);assert.equal(f.values[0].value,Math.fround(original * (proc.platform === 'win32' ? .05 : .10)));
     if(reason==='disable') handlers['system-volume:set-enabled'](event,{enabled:false});
     else if(reason==='exit') proc.emit(reason);
     else if(reason.includes('quit')) app.emit(reason);
     else owner.emit(reason);
-    assert.equal(f.values[0].value,original);assert.equal(owner.listenerCount('destroyed'),0);
+    assert.equal(f.values[0].value,original);assert.equal(owner.listenerCount('destroyed'),0);assert.deepEqual(muted,[true,false]);
     f.api.set=originalSet;
   }
 });
@@ -136,4 +138,31 @@ test('Windows uses 5% without a target floor, preserving quiet/mute, manual volu
   f.values[0].value=original;f.c.start();new VolumeController(f.api,f.journal,{platform:'win32'});assert.equal(f.values[0].value,original);
   for(const [value,muted] of [[0,false],[.05,false],[.08,false],[.8,true]]) { const g=fixture(t,undefined,'win32');Object.assign(g.values[0],{value,muted});g.c.start();g.c.stop();assert.equal(g.writes.length,0); }
   const g=fixture(t,undefined,'win32');g.values[0].value=Math.fround(.081);g.c.start();assert.equal(g.values[0].value,Math.fround(Math.fround(.081)*.05));g.c.stop();assert.equal(g.values[0].value,Math.fround(.081));
+});
+
+test('capture waits for source mute acknowledgement, but cancellation never opens the microphone', async () => {
+  for (const cancel of [false, true]) {
+    const f=renderer(); let acknowledge;
+    f.bridge.start=()=>new Promise(resolve=>{acknowledge=resolve;});
+    const session=new f.VoiceDictationSession();session._openBrowserPipeline=async()=>{};
+    const pending=session.start();assert.equal(f.gum(),0);
+    if(cancel)session.cancel();acknowledge({ok:true});await pending;
+    assert.equal(f.gum(),cancel?0:1);
+    session.cancel();assert.equal(f.calls.filter(c=>c[0]==='stop').length,1);
+  }
+});
+
+test('missing native helper still mutes tabs; rejected owners and stale stops cannot restore them', async () => {
+  const {EventEmitter}=require('node:events'), vm=require('node:vm');
+  const app=new EventEmitter(), proc=new EventEmitter(), handlers={}, muted=[];
+  app.whenReady=()=>Promise.resolve(); proc.platform='linux';
+  const context={module:{exports:{}},__dirname:path.resolve(__dirname,'../main'),process:proc,console,require};
+  vm.runInNewContext(fs.readFileSync(require.resolve('../main/systemVolume'),'utf8'),context);
+  context.module.exports.registerSystemVolume({app,ipcMain:{handle:(k,f)=>handlers[k]=f},setDictationMuted:value=>muted.push(value)});
+  await Promise.resolve(); const owner=new EventEmitter(), other=new EventEmitter();
+  assert.equal(handlers['system-volume:start']({sender:owner},{session:'one'}).ok,true);
+  assert.equal(handlers['system-volume:start']({sender:other},{session:'two'}).ok,false);
+  handlers['system-volume:stop']({sender:other},{session:'one'});
+  handlers['system-volume:stop']({sender:owner},{session:'old'});assert.deepEqual(muted,[true]);
+  handlers['system-volume:stop']({sender:owner},{session:'one'});assert.deepEqual(muted,[true,false]);
 });

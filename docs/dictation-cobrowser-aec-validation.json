@@ -1,0 +1,1045 @@
+{
+  "date": "2026-11-07",
+  "baseline_commit": "50c26bf",
+  "environment": {
+    "platform": "macOS 27.2 arm64",
+    "electron": "45",
+    "chromium": "156"
+  },
+  "method": {
+    "input": "Same 8s synthetic 48kHz mono WAV: Chinese TTS RMS .002 (quiet) or .04 (loud), starts at .8s; English background mixed RMS .008 then .0008 at 35ms. Chromium fake media device feeds real getUserMedia processing.",
+    "reference": "Separate Electron WebContentsView actually renders English background.wav through Audio element, audibleBefore=true. This exercises the cobrowser playback primitive, not the full application browser UI.",
+    "silence_guard": "System output mute set and verified before any playback; native scalar manually set to 10% of original while muted; original scalar and mute restored after closing playback. No acoustic playback, no physical microphone input.",
+    "fixed": "Actual updated VoiceDictationSession with DictationTabAudio, mute at bridge start, unmute at stop. Native VolumeController replaced in probe because a muted device intentionally skips attenuation; production VolumeController unchanged and separately tested.",
+    "asr": "Actual backend VolcASRSession/VolcASRSettings, real-time 200ms packets; both capture-before-VAD and transport PCM replayed. Synthetic audio only.",
+    "metric_window": "PCM .800–5.088s; RMS derived from 128-sample worklet frame curves. No internal AEC/NS/AGC state is exposed by getSettings."
+  },
+  "capture_trials": [
+    {
+      "trial": "trial-1",
+      "case": "transition-loud-fixed",
+      "voice_rms": 0.23537183523327912,
+      "voice_peak": 0.999969482421875,
+      "voice_clipped_samples": 5,
+      "vad_threshold_min": 0.008,
+      "vad_threshold_max": 0.008,
+      "speech_frames": 532,
+      "total_voice_frames": 536,
+      "capture_seconds": 8.2,
+      "upload_seconds": 7.0,
+      "settings": {
+        "autoGainControl": true,
+        "channelCount": 1,
+        "echoCancellation": true,
+        "latency": 0.01,
+        "noiseSuppression": true,
+        "sampleRate": 48000,
+        "sampleSize": 16,
+        "voiceIsolation": false
+      },
+      "capabilities": {
+        "autoGainControl": [
+          true,
+          false
+        ],
+        "channelCount": {
+          "max": 2,
+          "min": 1
+        },
+        "echoCancellation": [
+          true,
+          false,
+          "remote-only",
+          "all"
+        ],
+        "latency": {
+          "max": 0.01,
+          "min": 0.01
+        },
+        "noiseSuppression": [
+          true,
+          false
+        ],
+        "sampleRate": {
+          "max": 48000,
+          "min": 44100
+        },
+        "sampleSize": {
+          "max": 16,
+          "min": 16
+        },
+        "voiceIsolation": [
+          false
+        ]
+      },
+      "context_sample_rate": 16000,
+      "playback": {
+        "duringMuted": true,
+        "audibleBefore": true,
+        "muted": false,
+        "state": {
+          "time": 1.898168,
+          "paused": false
+        }
+      },
+      "volume_restored": true,
+      "errors": [],
+      "start_ack_ms": 0,
+      "ack_to_gum_ms": 1
+    },
+    {
+      "trial": "trial-1",
+      "case": "transition-quiet-aec-off",
+      "voice_rms": 0.04507902985364486,
+      "voice_peak": 0.341278076171875,
+      "voice_clipped_samples": 0,
+      "vad_threshold_min": 0.008,
+      "vad_threshold_max": 0.008,
+      "speech_frames": 531,
+      "total_voice_frames": 536,
+      "capture_seconds": 8.168,
+      "upload_seconds": 7.768,
+      "settings": {
+        "autoGainControl": true,
+        "channelCount": 1,
+        "echoCancellation": false,
+        "latency": 0.01,
+        "noiseSuppression": true,
+        "sampleRate": 48000,
+        "sampleSize": 16,
+        "voiceIsolation": false
+      },
+      "capabilities": {
+        "autoGainControl": [
+          true,
+          false
+        ],
+        "channelCount": {
+          "max": 2,
+          "min": 1
+        },
+        "echoCancellation": [
+          true,
+          false,
+          "remote-only",
+          "all"
+        ],
+        "latency": {
+          "max": 0.01,
+          "min": 0.01
+        },
+        "noiseSuppression": [
+          true,
+          false
+        ],
+        "sampleRate": {
+          "max": 48000,
+          "min": 44100
+        },
+        "sampleSize": {
+          "max": 16,
+          "min": 16
+        },
+        "voiceIsolation": [
+          false
+        ]
+      },
+      "context_sample_rate": 16000,
+      "playback": {
+        "duringMuted": false,
+        "audibleBefore": true,
+        "muted": false,
+        "state": {
+          "time": 1.805057,
+          "paused": false
+        }
+      },
+      "volume_restored": true,
+      "errors": [],
+      "start_ack_ms": 0,
+      "ack_to_gum_ms": 0
+    },
+    {
+      "trial": "trial-1",
+      "case": "transition-quiet-aec-on",
+      "voice_rms": 0.007071511291907244,
+      "voice_peak": 0.069915771484375,
+      "voice_clipped_samples": 0,
+      "vad_threshold_min": 0.008,
+      "vad_threshold_max": 0.008,
+      "speech_frames": 443,
+      "total_voice_frames": 536,
+      "capture_seconds": 8.216,
+      "upload_seconds": 7.216,
+      "settings": {
+        "autoGainControl": true,
+        "channelCount": 1,
+        "echoCancellation": true,
+        "latency": 0.01,
+        "noiseSuppression": true,
+        "sampleRate": 48000,
+        "sampleSize": 16,
+        "voiceIsolation": false
+      },
+      "capabilities": {
+        "autoGainControl": [
+          true,
+          false
+        ],
+        "channelCount": {
+          "max": 2,
+          "min": 1
+        },
+        "echoCancellation": [
+          true,
+          false,
+          "remote-only",
+          "all"
+        ],
+        "latency": {
+          "max": 0.01,
+          "min": 0.01
+        },
+        "noiseSuppression": [
+          true,
+          false
+        ],
+        "sampleRate": {
+          "max": 48000,
+          "min": 44100
+        },
+        "sampleSize": {
+          "max": 16,
+          "min": 16
+        },
+        "voiceIsolation": [
+          false
+        ]
+      },
+      "context_sample_rate": 16000,
+      "playback": {
+        "duringMuted": false,
+        "audibleBefore": true,
+        "muted": false,
+        "state": {
+          "time": 1.848689,
+          "paused": false
+        }
+      },
+      "volume_restored": true,
+      "errors": [],
+      "start_ack_ms": 0,
+      "ack_to_gum_ms": 0
+    },
+    {
+      "trial": "trial-1",
+      "case": "transition-quiet-fixed",
+      "voice_rms": 0.04726203574934258,
+      "voice_peak": 0.3546142578125,
+      "voice_clipped_samples": 0,
+      "vad_threshold_min": 0.008,
+      "vad_threshold_max": 0.008,
+      "speech_frames": 529,
+      "total_voice_frames": 536,
+      "capture_seconds": 8.216,
+      "upload_seconds": 7.816,
+      "settings": {
+        "autoGainControl": true,
+        "channelCount": 1,
+        "echoCancellation": true,
+        "latency": 0.01,
+        "noiseSuppression": true,
+        "sampleRate": 48000,
+        "sampleSize": 16,
+        "voiceIsolation": false
+      },
+      "capabilities": {
+        "autoGainControl": [
+          true,
+          false
+        ],
+        "channelCount": {
+          "max": 2,
+          "min": 1
+        },
+        "echoCancellation": [
+          true,
+          false,
+          "remote-only",
+          "all"
+        ],
+        "latency": {
+          "max": 0.01,
+          "min": 0.01
+        },
+        "noiseSuppression": [
+          true,
+          false
+        ],
+        "sampleRate": {
+          "max": 48000,
+          "min": 44100
+        },
+        "sampleSize": {
+          "max": 16,
+          "min": 16
+        },
+        "voiceIsolation": [
+          false
+        ]
+      },
+      "context_sample_rate": 16000,
+      "playback": {
+        "duringMuted": true,
+        "audibleBefore": true,
+        "muted": false,
+        "state": {
+          "time": 1.913572,
+          "paused": false
+        }
+      },
+      "volume_restored": true,
+      "errors": [],
+      "start_ack_ms": 0,
+      "ack_to_gum_ms": 1
+    },
+    {
+      "trial": "trial-2",
+      "case": "transition-loud-fixed",
+      "voice_rms": 0.23537183523327912,
+      "voice_peak": 0.999969482421875,
+      "voice_clipped_samples": 5,
+      "vad_threshold_min": 0.008,
+      "vad_threshold_max": 0.008,
+      "speech_frames": 532,
+      "total_voice_frames": 536,
+      "capture_seconds": 8.2,
+      "upload_seconds": 7.0,
+      "settings": {
+        "autoGainControl": true,
+        "channelCount": 1,
+        "echoCancellation": true,
+        "latency": 0.01,
+        "noiseSuppression": true,
+        "sampleRate": 48000,
+        "sampleSize": 16,
+        "voiceIsolation": false
+      },
+      "capabilities": {
+        "autoGainControl": [
+          true,
+          false
+        ],
+        "channelCount": {
+          "max": 2,
+          "min": 1
+        },
+        "echoCancellation": [
+          true,
+          false,
+          "remote-only",
+          "all"
+        ],
+        "latency": {
+          "max": 0.01,
+          "min": 0.01
+        },
+        "noiseSuppression": [
+          true,
+          false
+        ],
+        "sampleRate": {
+          "max": 48000,
+          "min": 44100
+        },
+        "sampleSize": {
+          "max": 16,
+          "min": 16
+        },
+        "voiceIsolation": [
+          false
+        ]
+      },
+      "context_sample_rate": 16000,
+      "playback": {
+        "duringMuted": true,
+        "audibleBefore": true,
+        "muted": false,
+        "state": {
+          "time": 1.890883,
+          "paused": false
+        }
+      },
+      "volume_restored": true,
+      "errors": [],
+      "start_ack_ms": 0,
+      "ack_to_gum_ms": 1
+    },
+    {
+      "trial": "trial-2",
+      "case": "transition-quiet-aec-off",
+      "voice_rms": 0.04507902985364486,
+      "voice_peak": 0.341278076171875,
+      "voice_clipped_samples": 0,
+      "vad_threshold_min": 0.008,
+      "vad_threshold_max": 0.008,
+      "speech_frames": 531,
+      "total_voice_frames": 536,
+      "capture_seconds": 8.168,
+      "upload_seconds": 7.768,
+      "settings": {
+        "autoGainControl": true,
+        "channelCount": 1,
+        "echoCancellation": false,
+        "latency": 0.01,
+        "noiseSuppression": true,
+        "sampleRate": 48000,
+        "sampleSize": 16,
+        "voiceIsolation": false
+      },
+      "capabilities": {
+        "autoGainControl": [
+          true,
+          false
+        ],
+        "channelCount": {
+          "max": 2,
+          "min": 1
+        },
+        "echoCancellation": [
+          true,
+          false,
+          "remote-only",
+          "all"
+        ],
+        "latency": {
+          "max": 0.01,
+          "min": 0.01
+        },
+        "noiseSuppression": [
+          true,
+          false
+        ],
+        "sampleRate": {
+          "max": 48000,
+          "min": 44100
+        },
+        "sampleSize": {
+          "max": 16,
+          "min": 16
+        },
+        "voiceIsolation": [
+          false
+        ]
+      },
+      "context_sample_rate": 16000,
+      "playback": {
+        "duringMuted": false,
+        "audibleBefore": true,
+        "muted": false,
+        "state": {
+          "time": 1.812876,
+          "paused": false
+        }
+      },
+      "volume_restored": true,
+      "errors": [],
+      "start_ack_ms": 0,
+      "ack_to_gum_ms": 0
+    },
+    {
+      "trial": "trial-2",
+      "case": "transition-quiet-aec-on",
+      "voice_rms": 0.007071511291907244,
+      "voice_peak": 0.069915771484375,
+      "voice_clipped_samples": 0,
+      "vad_threshold_min": 0.008,
+      "vad_threshold_max": 0.008,
+      "speech_frames": 443,
+      "total_voice_frames": 536,
+      "capture_seconds": 8.216,
+      "upload_seconds": 7.216,
+      "settings": {
+        "autoGainControl": true,
+        "channelCount": 1,
+        "echoCancellation": true,
+        "latency": 0.01,
+        "noiseSuppression": true,
+        "sampleRate": 48000,
+        "sampleSize": 16,
+        "voiceIsolation": false
+      },
+      "capabilities": {
+        "autoGainControl": [
+          true,
+          false
+        ],
+        "channelCount": {
+          "max": 2,
+          "min": 1
+        },
+        "echoCancellation": [
+          true,
+          false,
+          "remote-only",
+          "all"
+        ],
+        "latency": {
+          "max": 0.01,
+          "min": 0.01
+        },
+        "noiseSuppression": [
+          true,
+          false
+        ],
+        "sampleRate": {
+          "max": 48000,
+          "min": 44100
+        },
+        "sampleSize": {
+          "max": 16,
+          "min": 16
+        },
+        "voiceIsolation": [
+          false
+        ]
+      },
+      "context_sample_rate": 16000,
+      "playback": {
+        "duringMuted": false,
+        "audibleBefore": true,
+        "muted": false,
+        "state": {
+          "time": 1.856414,
+          "paused": false
+        }
+      },
+      "volume_restored": true,
+      "errors": [],
+      "start_ack_ms": 0,
+      "ack_to_gum_ms": 0
+    },
+    {
+      "trial": "trial-2",
+      "case": "transition-quiet-fixed",
+      "voice_rms": 0.04726204141269797,
+      "voice_peak": 0.3546142578125,
+      "voice_clipped_samples": 0,
+      "vad_threshold_min": 0.008,
+      "vad_threshold_max": 0.008,
+      "speech_frames": 529,
+      "total_voice_frames": 536,
+      "capture_seconds": 8.2,
+      "upload_seconds": 7.8,
+      "settings": {
+        "autoGainControl": true,
+        "channelCount": 1,
+        "echoCancellation": true,
+        "latency": 0.01,
+        "noiseSuppression": true,
+        "sampleRate": 48000,
+        "sampleSize": 16,
+        "voiceIsolation": false
+      },
+      "capabilities": {
+        "autoGainControl": [
+          true,
+          false
+        ],
+        "channelCount": {
+          "max": 2,
+          "min": 1
+        },
+        "echoCancellation": [
+          true,
+          false,
+          "remote-only",
+          "all"
+        ],
+        "latency": {
+          "max": 0.01,
+          "min": 0.01
+        },
+        "noiseSuppression": [
+          true,
+          false
+        ],
+        "sampleRate": {
+          "max": 48000,
+          "min": 44100
+        },
+        "sampleSize": {
+          "max": 16,
+          "min": 16
+        },
+        "voiceIsolation": [
+          false
+        ]
+      },
+      "context_sample_rate": 16000,
+      "playback": {
+        "duringMuted": true,
+        "audibleBefore": true,
+        "muted": false,
+        "state": {
+          "time": 1.902971,
+          "paused": false
+        }
+      },
+      "volume_restored": true,
+      "errors": [],
+      "start_ack_ms": 0,
+      "ack_to_gum_ms": 2
+    },
+    {
+      "trial": "trial-3",
+      "case": "transition-loud-fixed",
+      "voice_rms": 0.23537183404975476,
+      "voice_peak": 0.999969482421875,
+      "voice_clipped_samples": 5,
+      "vad_threshold_min": 0.008,
+      "vad_threshold_max": 0.008,
+      "speech_frames": 532,
+      "total_voice_frames": 536,
+      "capture_seconds": 8.2,
+      "upload_seconds": 7.0,
+      "settings": {
+        "autoGainControl": true,
+        "channelCount": 1,
+        "echoCancellation": true,
+        "latency": 0.01,
+        "noiseSuppression": true,
+        "sampleRate": 48000,
+        "sampleSize": 16,
+        "voiceIsolation": false
+      },
+      "capabilities": {
+        "autoGainControl": [
+          true,
+          false
+        ],
+        "channelCount": {
+          "max": 2,
+          "min": 1
+        },
+        "echoCancellation": [
+          true,
+          false,
+          "remote-only",
+          "all"
+        ],
+        "latency": {
+          "max": 0.01,
+          "min": 0.01
+        },
+        "noiseSuppression": [
+          true,
+          false
+        ],
+        "sampleRate": {
+          "max": 48000,
+          "min": 44100
+        },
+        "sampleSize": {
+          "max": 16,
+          "min": 16
+        },
+        "voiceIsolation": [
+          false
+        ]
+      },
+      "context_sample_rate": 16000,
+      "playback": {
+        "duringMuted": true,
+        "audibleBefore": true,
+        "muted": false,
+        "state": {
+          "time": 1.907316,
+          "paused": false
+        }
+      },
+      "volume_restored": true,
+      "errors": [],
+      "start_ack_ms": 0,
+      "ack_to_gum_ms": 2
+    },
+    {
+      "trial": "trial-3",
+      "case": "transition-quiet-aec-off",
+      "voice_rms": 0.04507902985364486,
+      "voice_peak": 0.341278076171875,
+      "voice_clipped_samples": 0,
+      "vad_threshold_min": 0.008,
+      "vad_threshold_max": 0.008,
+      "speech_frames": 531,
+      "total_voice_frames": 536,
+      "capture_seconds": 8.168,
+      "upload_seconds": 7.768,
+      "settings": {
+        "autoGainControl": true,
+        "channelCount": 1,
+        "echoCancellation": false,
+        "latency": 0.01,
+        "noiseSuppression": true,
+        "sampleRate": 48000,
+        "sampleSize": 16,
+        "voiceIsolation": false
+      },
+      "capabilities": {
+        "autoGainControl": [
+          true,
+          false
+        ],
+        "channelCount": {
+          "max": 2,
+          "min": 1
+        },
+        "echoCancellation": [
+          true,
+          false,
+          "remote-only",
+          "all"
+        ],
+        "latency": {
+          "max": 0.01,
+          "min": 0.01
+        },
+        "noiseSuppression": [
+          true,
+          false
+        ],
+        "sampleRate": {
+          "max": 48000,
+          "min": 44100
+        },
+        "sampleSize": {
+          "max": 16,
+          "min": 16
+        },
+        "voiceIsolation": [
+          false
+        ]
+      },
+      "context_sample_rate": 16000,
+      "playback": {
+        "duringMuted": false,
+        "audibleBefore": true,
+        "muted": false,
+        "state": {
+          "time": 1.80002,
+          "paused": false
+        }
+      },
+      "volume_restored": true,
+      "errors": [],
+      "start_ack_ms": 0,
+      "ack_to_gum_ms": 0
+    },
+    {
+      "trial": "trial-3",
+      "case": "transition-quiet-aec-on",
+      "voice_rms": 0.003926737581764553,
+      "voice_peak": 0.0367431640625,
+      "voice_clipped_samples": 0,
+      "vad_threshold_min": 0.008,
+      "vad_threshold_max": 0.008,
+      "speech_frames": 391,
+      "total_voice_frames": 536,
+      "capture_seconds": 8.216,
+      "upload_seconds": 4.744,
+      "settings": {
+        "autoGainControl": true,
+        "channelCount": 1,
+        "echoCancellation": true,
+        "latency": 0.01,
+        "noiseSuppression": true,
+        "sampleRate": 48000,
+        "sampleSize": 16,
+        "voiceIsolation": false
+      },
+      "capabilities": {
+        "autoGainControl": [
+          true,
+          false
+        ],
+        "channelCount": {
+          "max": 2,
+          "min": 1
+        },
+        "echoCancellation": [
+          true,
+          false,
+          "remote-only",
+          "all"
+        ],
+        "latency": {
+          "max": 0.01,
+          "min": 0.01
+        },
+        "noiseSuppression": [
+          true,
+          false
+        ],
+        "sampleRate": {
+          "max": 48000,
+          "min": 44100
+        },
+        "sampleSize": {
+          "max": 16,
+          "min": 16
+        },
+        "voiceIsolation": [
+          false
+        ]
+      },
+      "context_sample_rate": 16000,
+      "playback": {
+        "duringMuted": false,
+        "audibleBefore": true,
+        "muted": false,
+        "state": {
+          "time": 1.876854,
+          "paused": false
+        }
+      },
+      "volume_restored": true,
+      "errors": [],
+      "start_ack_ms": 0,
+      "ack_to_gum_ms": -1
+    },
+    {
+      "trial": "trial-3",
+      "case": "transition-quiet-fixed",
+      "voice_rms": 0.04726203574934258,
+      "voice_peak": 0.3546142578125,
+      "voice_clipped_samples": 0,
+      "vad_threshold_min": 0.008,
+      "vad_threshold_max": 0.008,
+      "speech_frames": 529,
+      "total_voice_frames": 536,
+      "capture_seconds": 8.2,
+      "upload_seconds": 7.8,
+      "settings": {
+        "autoGainControl": true,
+        "channelCount": 1,
+        "echoCancellation": true,
+        "latency": 0.01,
+        "noiseSuppression": true,
+        "sampleRate": 48000,
+        "sampleSize": 16,
+        "voiceIsolation": false
+      },
+      "capabilities": {
+        "autoGainControl": [
+          true,
+          false
+        ],
+        "channelCount": {
+          "max": 2,
+          "min": 1
+        },
+        "echoCancellation": [
+          true,
+          false,
+          "remote-only",
+          "all"
+        ],
+        "latency": {
+          "max": 0.01,
+          "min": 0.01
+        },
+        "noiseSuppression": [
+          true,
+          false
+        ],
+        "sampleRate": {
+          "max": 48000,
+          "min": 44100
+        },
+        "sampleSize": {
+          "max": 16,
+          "min": 16
+        },
+        "voiceIsolation": [
+          false
+        ]
+      },
+      "context_sample_rate": 16000,
+      "playback": {
+        "duringMuted": true,
+        "audibleBefore": true,
+        "muted": false,
+        "state": {
+          "time": 1.917524,
+          "paused": false
+        }
+      },
+      "volume_restored": true,
+      "errors": [],
+      "start_ack_ms": 0,
+      "ack_to_gum_ms": 1
+    }
+  ],
+  "transcripts": [
+    {
+      "file": "trial-1-transition-loud-fixed-upload.wav",
+      "seconds": 7.0,
+      "text": "明天下午3点开会，请记得带上笔记本。",
+      "last": true,
+      "finish_at": 7.231820402201265,
+      "done_at": 7.982119109015912,
+      "final_wait": 0.7502987068146467
+    },
+    {
+      "file": "trial-1-transition-quiet-aec-off-upload.wav",
+      "seconds": 7.768,
+      "text": "明天下午3点开会，请记得带上笔记本。",
+      "last": true,
+      "finish_at": 8.004009103868157,
+      "done_at": 8.482743002008647,
+      "final_wait": 0.47873389814049006
+    },
+    {
+      "file": "trial-1-transition-quiet-aec-on-upload.wav",
+      "seconds": 7.216,
+      "text": "下午3点开会，请记得带上笔记本。",
+      "last": true,
+      "finish_at": 7.428500832058489,
+      "done_at": 8.064831296913326,
+      "final_wait": 0.6363304648548365
+    },
+    {
+      "file": "trial-1-transition-quiet-aec-on-capture.wav",
+      "seconds": 8.216,
+      "text": "下午3点开会，请记得带上笔记本。",
+      "last": true,
+      "finish_at": 8.441972511820495,
+      "done_at": 8.838307073805481,
+      "final_wait": 0.39633456198498607
+    },
+    {
+      "file": "trial-2-transition-loud-fixed-upload.wav",
+      "seconds": 7.0,
+      "text": "明天下午3点开会，请记得带上笔记本。",
+      "last": true,
+      "finish_at": 7.197970893699676,
+      "done_at": 7.749793933704495,
+      "final_wait": 0.5518230400048196
+    },
+    {
+      "file": "trial-1-transition-quiet-fixed-upload.wav",
+      "seconds": 7.816,
+      "text": "明天下午3点开会，请记得带上笔记本。",
+      "last": true,
+      "finish_at": 8.026919069699943,
+      "done_at": 8.443776966072619,
+      "final_wait": 0.4168578963726759
+    },
+    {
+      "file": "trial-2-transition-quiet-aec-off-upload.wav",
+      "seconds": 7.768,
+      "text": "明天下午3点开会，请记得带上笔记本。",
+      "last": true,
+      "finish_at": 7.978293242864311,
+      "done_at": 8.44959557801485,
+      "final_wait": 0.4713023351505399
+    },
+    {
+      "file": "trial-2-transition-quiet-aec-on-capture.wav",
+      "seconds": 8.216,
+      "text": "下午3点开会，请记得带上笔记本。",
+      "last": true,
+      "finish_at": 8.434242939110845,
+      "done_at": 8.974039976019412,
+      "final_wait": 0.539797036908567
+    },
+    {
+      "file": "trial-2-transition-quiet-aec-on-upload.wav",
+      "seconds": 7.216,
+      "text": "下午3点开会，请记得带上笔记本。",
+      "last": true,
+      "finish_at": 7.431816426571459,
+      "done_at": 7.9492149646393955,
+      "final_wait": 0.5173985380679369
+    },
+    {
+      "file": "trial-2-transition-quiet-fixed-upload.wav",
+      "seconds": 7.8,
+      "text": "明天下午3点开会，请记得带上笔记本。",
+      "last": true,
+      "finish_at": 7.9996164930053055,
+      "done_at": 8.522101050242782,
+      "final_wait": 0.5224845572374761
+    },
+    {
+      "file": "trial-3-transition-loud-fixed-upload.wav",
+      "seconds": 7.0,
+      "text": "明天下午3点开会，请记得带上笔记本。",
+      "last": true,
+      "finish_at": 7.204870811197907,
+      "done_at": 7.633190500084311,
+      "final_wait": 0.42831968888640404
+    },
+    {
+      "file": "trial-3-transition-quiet-aec-off-upload.wav",
+      "seconds": 7.768,
+      "text": "明天下午3点开会，请记得带上笔记本。",
+      "last": true,
+      "finish_at": 8.002032020129263,
+      "done_at": 8.686550874263048,
+      "final_wait": 0.6845188541337848
+    },
+    {
+      "file": "trial-3-transition-quiet-aec-on-upload.wav",
+      "seconds": 4.744,
+      "text": "",
+      "last": true,
+      "finish_at": 4.949038461782038,
+      "done_at": 5.2207208489999175,
+      "final_wait": 0.2716823872178793
+    },
+    {
+      "file": "trial-3-transition-quiet-aec-on-capture.wav",
+      "seconds": 8.216,
+      "text": "",
+      "last": true,
+      "finish_at": 8.431768685113639,
+      "done_at": 8.657773028127849,
+      "final_wait": 0.22600434301421046
+    },
+    {
+      "file": "trial-3-transition-quiet-fixed-upload.wav",
+      "seconds": 7.8,
+      "text": "明天下午3点开会，请记得带上笔记本。",
+      "last": true,
+      "finish_at": 8.00663466611877,
+      "done_at": 8.578657212201506,
+      "final_wait": 0.5720225460827351
+    }
+  ],
+  "conclusions": [
+    "With identical input, app-rendered audio and AEC on suppress quiet speech to RMS .003927–.007072. AEC off restores .045079; source mute with AEC retained restores .047262.",
+    "AEC-on raw capture as well as uploaded audio loses words in ASR; therefore VAD/transport loss alone does not explain this reproduction.",
+    "The AEC processing path is implicated by intervention. Internal filter divergence, exact reference routing and hardware-volume mismatch as the sole cause were not measured.",
+    "300ms wait with no rendered reference did not fix capture and is not implemented. The fix waits only for source mute acknowledgement, with 200ms fallback on lost IPC."
+  ],
+  "validation": {
+    "unit_tests": 45,
+    "prior_integrity_tests": 11,
+    "composer_electron": "PASS",
+    "webpack": "PASS",
+    "prior_ab_pcm": "Both after-0.wav and after-1.wav byte-identical to prior verified ASR A/B artifacts; 11 integrity tests retain all three fixes.",
+    "volume": "Unchanged macOS 10% / Windows 5%; restores on stop/cancel/renderer loss/navigation/disable/quit; preexisting tab mute survives; new tabs muted.",
+    "backend": "Unchanged preexisting 33 collection errors due missing configuration/files; server golden lacks transport key config; steward golden PASS. No backend changes."
+  },
+  "remaining": [
+    "Real acoustic user acceptance on macOS and Windows (no external sound was emitted).",
+    "External Chrome acoustic case is user-provided evidence; system ducking is covered by controller tests, not a new physical loudspeaker run.",
+    "NS/AGC internals and AEC reference topology not introspected. Very low signals below fixed VAD threshold can still be rejected in continuous mode independently of this fix.",
+    "Full user-perceived restoration needs the user's quiet-speech scenario on the built version."
+  ],
+  "references": [
+    "https://www.electronjs.org/docs/latest/api/web-contents",
+    "https://chromium.googlesource.com/chromium/src/+/8858e5e41e7b17ab4e1dff58298e37854adc1989/media/base/media_switches.cc"
+  ]
+}

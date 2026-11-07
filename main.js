@@ -155,7 +155,7 @@ if (!IS_TRAY_STARTUP_MODE) {
   if (!gotUiLock) {
     app.quit();
   } else {
-    registerSystemVolume({ app, ipcMain });
+    registerSystemVolume({ app, ipcMain, setDictationMuted: browserView.setDictationMuted });
   }
 }
 

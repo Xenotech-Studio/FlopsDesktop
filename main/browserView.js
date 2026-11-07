@@ -172,6 +172,8 @@ const browserData = createDataManager({
   },
 });
 const conversationAudioRegistry = require("./conversationAudioRegistry");
+const { DictationTabAudio } = require("./dictationTabAudio");
+const dictationTabAudio = new DictationTabAudio();
 const { insertRelative, alignLocalOrder } = require('./cobrowserTabOrder');
 let tabInsertionSequence = 0;
 const pageFirstPaint = require('./cobrowserFirstPaint').createFirstPaintGate({
@@ -3762,6 +3764,7 @@ function windowSummary(win, conv) {
     iconCandidates: win.iconCandidates || [],
     faviconUrls: win.faviconUrls || [],
     audible: !!win.audible,
+    dictationMuted: !!win.dictationMuted,
     needsRestore: !!win._restoreEligible && isBlankPage(win.view.webContents.getURL()) && !usableRestoreUrl(win.requestedUrl),
     special: win.special || "",
     title,
@@ -4384,6 +4387,11 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   });
   // Adopted window.open guests may already be audible before listeners attach.
   scheduleAudioState(win.audible);
+  dictationTabAudio.register(wc, (muted) => {
+    win.dictationMuted = muted;
+    scheduleAudioState(readAudible());
+    broadcastWindowConvs(id);
+  });
   wc.once('destroyed', () => {
     clearTimeout(audibleTimer);
     conversationAudioRegistry.release(`cobrowser:${id}`);
@@ -9479,6 +9487,7 @@ function registerIpcHandlers(ipcMain) {
 }
 
 module.exports = {
+  setDictationMuted: (muted) => dictationTabAudio.setActive(muted),
   configure,
   startBridgeServer,
   stopBridgeServer,
