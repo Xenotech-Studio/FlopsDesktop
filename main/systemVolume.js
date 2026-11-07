@@ -10,9 +10,15 @@ function trace(event, details = {}) {
 // This is far below a user volume step; do not accept coarse quantization.
 const sameVolume = (a, b) => Number.isFinite(a) && Math.abs(a - b) <= 1e-6;
 
+// Windows scalar is audio-tapered: 25% remained too audible in user testing.
+// Keep these named separately so Windows tuning never changes the accepted macOS behavior.
+const WINDOWS_ATTENUATION_RATIO = 0.10;
+const MACOS_ATTENUATION_RATIO = 0.25;
+
 // Write-ahead journal: never change hardware unless its original Float32 is durable.
 class VolumeController {
-  constructor(api, journal) {
+  constructor(api, journal, { platform = process.platform } = {}) {
+    this.attenuationRatio = platform === 'win32' ? WINDOWS_ATTENUATION_RATIO : MACOS_ATTENUATION_RATIO;
     this.api = api; this.journal = journal; this.active = false; this.device = null;
     this.entries = [];
     if (fs.existsSync(journal)) {
@@ -70,7 +76,8 @@ class VolumeController {
           const d = devices.find(d => d.default);
           // Do not raise quiet outputs or touch mute. Pending recovery blocks all new attenuation.
           if (d && !d.muted && d.value > 0.08 && !this.entries.length) {
-            const entry = { uid: d.uid, original: d.value, target: Math.fround(d.value * 0.25), created: Date.now(), confirmed: false };
+            // No target floor: quiet originals are skipped above; eligible outputs keep the requested ratio.
+            const entry = { uid: d.uid, original: d.value, target: Math.fround(d.value * this.attenuationRatio), created: Date.now(), confirmed: false };
             this.entries.push(entry);
             this.save();
             try {

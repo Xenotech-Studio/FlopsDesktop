@@ -1,0 +1,107 @@
+{
+  "rounds": [
+    {
+      "round": 1,
+      "before": {
+        "scalar": 0.4000000059604645
+      },
+      "recording": {
+        "scalar": 0.040000006556510925
+      },
+      "after": {
+        "scalar": 0.4000000059604645
+      },
+      "mic": [
+        {
+          "state": "live",
+          "settings": {
+            "autoGainControl": true,
+            "channelCount": 1,
+            "deviceId": "default",
+            "echoCancellation": true,
+            "groupId": "2ea0e85bd73eaecdef277ee4f2a213e8cbe0df78c22840305b37425d8ace67f6",
+            "latency": 0.01,
+            "noiseSuppression": true,
+            "sampleRate": 48000,
+            "sampleSize": 16,
+            "voiceIsolation": false
+          }
+        }
+      ]
+    },
+    {
+      "round": 2,
+      "before": {
+        "scalar": 0.4000000059604645
+      },
+      "recording": {
+        "scalar": 0.040000006556510925
+      },
+      "after": {
+        "scalar": 0.4000000059604645
+      },
+      "mic": [
+        {
+          "state": "live",
+          "settings": {
+            "autoGainControl": true,
+            "channelCount": 1,
+            "deviceId": "default",
+            "echoCancellation": true,
+            "groupId": "2ea0e85bd73eaecdef277ee4f2a213e8cbe0df78c22840305b37425d8ace67f6",
+            "latency": 0.01,
+            "noiseSuppression": true,
+            "sampleRate": 48000,
+            "sampleSize": 16,
+            "voiceIsolation": false
+          }
+        }
+      ]
+    },
+    {
+      "round": 3,
+      "before": {
+        "scalar": 0.4000000059604645
+      },
+      "recording": {
+        "scalar": 0.040000006556510925
+      },
+      "after": {
+        "scalar": 0.4000000059604645
+      },
+      "mic": [
+        {
+          "state": "live",
+          "settings": {
+            "autoGainControl": true,
+            "channelCount": 1,
+            "deviceId": "default",
+            "echoCancellation": true,
+            "groupId": "2ea0e85bd73eaecdef277ee4f2a213e8cbe0df78c22840305b37425d8ace67f6",
+            "latency": 0.01,
+            "noiseSuppression": true,
+            "sampleRate": 48000,
+            "sampleSize": 16,
+            "voiceIsolation": false
+          }
+        }
+      ]
+    }
+  ],
+  "manual": 0.33000001311302185,
+  "crash_recovery": 0.4000000059604645,
+  "original": {
+    "volume": 0.27000001072883606,
+    "mute": 0
+  },
+  "restored": {
+    "volume": 0.27000001072883606,
+    "mute": 0
+  },
+  "child_processes_closed": true,
+  "windows_ratio": 0.1,
+  "macos_ratio_unchanged": 0.25,
+  "quiet_threshold": 0.08,
+  "target_floor": null,
+  "acoustic_validation": "Not repeated: loopback cannot observe endpoint master gain on this device. Listening acceptance remains with the user."
+}
