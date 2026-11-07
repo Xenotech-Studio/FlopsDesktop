@@ -6,7 +6,7 @@ function setup(platform='darwin', failure=false) {
   const wc={mainFrame:{},isDestroyed:()=>false,getZoomFactor:()=>2,send:(...args)=>sent.push(args)};
   const win={webContents:wc,webContentsView:{},contentView:{children:[]},isDestroyed:()=>false,isVisible:()=>true,getNativeWindowHandle:()=>Buffer.alloc(8)};
   const app={once:(name,cb)=>handlers[name]=cb};
-  const service=registerNativeScroll({app,ipcMain:{on:(name,cb)=>handlers[name]=cb},getMainWindow:()=>win,platform,
+  const service=registerNativeScroll({app,ipcMain:{on:(name,cb)=>handlers[name]=cb,handle:(name,cb)=>handlers[name]=cb},getMainWindow:()=>win,platform,
     load:()=>{if(failure)throw Error('fixture missing binary');return{start:cb=>{callback=cb;return true;},stop:()=>{stopped=true;},setWindow:()=>{attached=true;return 7;}};}});
   return {service,handlers,wc,win,sent,event:data=>callback({windowNumber:7,...data}),get stopped(){return stopped;},get attached(){return attached;}};
 }

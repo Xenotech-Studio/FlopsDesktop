@@ -86,6 +86,10 @@ static Napi::Value Start(const Napi::CallbackInfo& info) {
 static Napi::Object Init(Napi::Env env, Napi::Object exports) {
   exports.Set("start", Napi::Function::New(env, Start));
   exports.Set("setWindow", Napi::Function::New(env, SetWindow));
+  exports.Set("setTimingEnabled", Napi::Function::New(env, [](const Napi::CallbackInfo& info) {
+    collectTiming = info.Length() == 1 && info[0].IsBoolean() && info[0].As<Napi::Boolean>().Value();
+    return info.Env().Undefined();
+  }));
   exports.Set("stop", Napi::Function::New(env, [](const Napi::CallbackInfo& info) { Stop(); return info.Env().Undefined(); }));
   env.AddCleanupHook([]() { Stop(); });
   return exports;

@@ -1,9 +1,47 @@
 # Scroll latency diagnostic (development only)
 
+## Normal dev app — no extra windows
+
+Open the FlowTask canvas in the normal dev app. In its renderer Console:
+
+```js
+window.__FT_SCROLL_PERF = true
+// Pan normally for several seconds, including momentum.
+window.__FT_SCROLL_PERF = false
+```
+
+Stopping prints a human-readable table and the absolute JSON path. The fixed
+file is `<Electron userData>/diagnostics/scroll-perf/latest.json`; each sample
+overwrites the previous sample. No task titles or project contents are recorded.
+`window.__FT_SCROLL_PERF_RESULT` contains the last summary and path.
+The native timing flag is toggled by IPC: no environment variable or rebuild
+is needed between samples. The initial code update still needs the usual dev
+restart to load the updated native addon/preload.
+
+```js
+window.__FT_PAN_SCALE = 1.0 // immediate; try 0.5 / 1.0 / 1.2 / 1.5
+```
+
+This is an **absolute multiplier**, not a multiplier on the old 0.5. The new
+default is 1.0; 0.5 reproduces the old extra halving for comparison.
+The main process converts AppKit deltas to renderer CSS coordinates by dividing
+by page zoom. Core previously multiplied those deltas by 0.5. A scale of 1.0 removes
+that extra halving; AppKit deltas are OS-processed scrolling distances, not a
+measurement of physical finger distance. Do not claim 0.5 proves the stutter's
+cause. Invalid/nonfinite/nonpositive/>4 values fall back to 1.0.
+Apple's `scrollingDeltaY` documentation says to scroll by the returned amount
+when precise deltas are available:
+https://developer.apple.com/documentation/appkit/nsevent/scrollingdeltay
+
+The diagnostic bridge is exposed only by the unpackaged dev host, only to its
+main frame. Production and Web fallback semantics remain unchanged. Measurement
+does not create a window and is not auto-started by yarn dev. The old standalone
+fixture below now requires the additional explicit `--open-window` argument.
+
 Run from FlopsDesktop, with the installed Electron 45 and Node 22:
 
 ```sh
-node scripts/build-native-scroll.cjs && ./node_modules/.bin/electron scripts/scroll-perf/run.cjs -ApplePersistenceIgnoreState YES
+node scripts/build-native-scroll.cjs && ./node_modules/.bin/electron scripts/scroll-perf/run.cjs --open-window -ApplePersistenceIgnoreState YES
 ```
 
 Click **开始真实触控板记录**, pan over the canvas for about two seconds including
@@ -19,8 +57,8 @@ measurement of the user's full Desktop shell/project.
 Reproducible synthetic comparison (run sequentially, same display/settings):
 
 ```sh
-./node_modules/.bin/electron scripts/scroll-perf/run.cjs --auto -ApplePersistenceIgnoreState YES
-./node_modules/.bin/electron scripts/scroll-perf/run.cjs --auto --batch -ApplePersistenceIgnoreState YES
+./node_modules/.bin/electron scripts/scroll-perf/run.cjs --open-window --auto -ApplePersistenceIgnoreState YES
+./node_modules/.bin/electron scripts/scroll-perf/run.cjs --open-window --auto --batch -ApplePersistenceIgnoreState YES
 node scripts/scroll-perf/trace-summary.cjs <printed-directory>/trace.json
 ```
 

@@ -1,5 +1,9 @@
 // Isolated development renderer, actual FlowChart with synthetic tasks. No API,
 // database, account or running user's application is used or terminated.
+if (!process.argv.includes('--open-window')) {
+  console.log('不会打开测量窗口。请在正常 dev app Console 使用 window.__FT_SCROLL_PERF；仅手动实验需显式传 --open-window。');
+  process.exit(0);
+}
 const {app,BrowserWindow,ipcMain}=require('electron');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 const webpack=require('webpack'),DevServer=require('webpack-dev-server');

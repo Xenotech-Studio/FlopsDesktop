@@ -8,11 +8,19 @@ contextBridge.exposeInMainWorld('flopsNativeScroll', {
   available: nativeScrollAvailable,
   onEvent: callback => {
     if (!nativeScrollAvailable || typeof callback !== 'function') return () => {};
-    const listener = (_event, sample) => callback(sample);
+    const listener = (_event, sample) => callback(Number.isFinite(sample.perfSentAt)
+      ? { ...sample, perfReceivedAt: performance.timeOrigin + performance.now() } : sample);
     ipcRenderer.on('native-scroll:event', listener);
     return () => { ipcRenderer.removeListener('native-scroll:event', listener); };
   },
 });
+if (ipcRenderer.sendSync('scroll-perf:available') === true) {
+  contextBridge.exposeInMainWorld('flopsScrollDiagnostics', {
+    start: () => ipcRenderer.invoke('scroll-perf:start'),
+    clock: () => ipcRenderer.invoke('scroll-perf:clock'),
+    finish: report => ipcRenderer.invoke('scroll-perf:finish', report),
+  });
+}
 
 let replayWelcomeEntrancePending = false;
 const replayWelcomeEntranceListeners = new Set();

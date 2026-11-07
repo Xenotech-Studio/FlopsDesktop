@@ -33,9 +33,9 @@ app.whenReady().then(async()=>{
   await win.webContents.executeJavaScript('window.canvasSmoke.reset()');
   await emit({phase:4,deltaX:10,deltaY:20});
   await emit({momentumPhase:4,deltaX:2,deltaY:100});
-  assert.deepEqual(await win.webContents.executeJavaScript('window.canvasSmoke.read()'),{x:6,y:60,zoom:1});
+  assert.deepEqual(await win.webContents.executeJavaScript('window.canvasSmoke.read()'),{x:12,y:120,zoom:1});
   assert.equal(await win.webContents.executeJavaScript('!document.getElementById("canvas").dispatchEvent(new WheelEvent("wheel",{bubbles:true,cancelable:true,clientX:300,clientY:300,deltaY:100}))'),true);
-  assert.deepEqual(await win.webContents.executeJavaScript('window.canvasSmoke.read()'),{x:6,y:60,zoom:1});
+  assert.deepEqual(await win.webContents.executeJavaScript('window.canvasSmoke.read()'),{x:12,y:120,zoom:1});
   await emit({wheelDeltaY:-100});
   assert.ok((await win.webContents.executeJavaScript('window.canvasSmoke.read()')).zoom>1);
   const before=await win.webContents.executeJavaScript('window.canvasSmoke.read()');
