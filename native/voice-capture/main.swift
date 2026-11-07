@@ -4,7 +4,7 @@ import AudioToolbox
 import CoreAudio
 import Darwin
 
-// A persistent process retains one stopped engine with voice processing disabled between sessions. stdout: [uint32 BE JSON length][JSON][bytes PCM].
+// A persistent process retains one stopped engine with voice processing enabled and ducking minimized between sessions. stdout: [uint32 BE JSON length][JSON][bytes PCM].
 // stdin: bounded newline JSON commands. Diagnostics never share stdout.
 func diagnostic(_ message: String) {
     FileHandle.standardError.write(Data((message + "\n").utf8))
@@ -42,6 +42,22 @@ final class Capture {
             let status = AudioUnitGetProperty(unit, kAudioOutputUnitProperty_IsRunning,
                 kAudioUnitScope_Global, 0, &running, &size)
             fields["inputUnitRunning"] = status == noErr ? Int(running) : -1
+        }
+        if #available(macOS 14.2, *) {
+            var pid = getpid()
+            var process = AudioObjectID(kAudioObjectUnknown)
+            var size = UInt32(MemoryLayout<AudioObjectID>.size)
+            var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyTranslatePIDToProcessObject,
+                mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            let translated = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address,
+                UInt32(MemoryLayout<pid_t>.size), &pid, &size, &process)
+            if translated == noErr && process != kAudioObjectUnknown {
+                var running: UInt32 = 1
+                address.mSelector = kAudioProcessPropertyIsRunningInput
+                size = UInt32(MemoryLayout<UInt32>.size)
+                let status = AudioObjectGetPropertyData(process, &address, 0, nil, &size, &running)
+                fields["processInputRunning"] = status == noErr ? Int(running) : -1
+            }
         }
         if let device = inputDevice {
             var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
@@ -187,31 +203,56 @@ final class Capture {
         }
     }
 
-    // All stop/error/exit paths revoke voice processing before draining PCM.
-    // A stopped voice-processing unit can still duck other applications.
+    // Minimum ducking is not a zero-gain guarantee. Validate configuration and
+    // local hardware inactivity separately before allowing process reuse.
+    func idleEvidence() throws -> [String: Any] {
+        guard #available(macOS 14.0, *), let engine = engine,
+              let unit = engine.inputNode.audioUnit else {
+            throw CaptureError.protocolError("missing-idle-audio-unit")
+        }
+        let config = engine.inputNode.voiceProcessingOtherAudioDuckingConfiguration
+        var running: UInt32 = 1
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        try check(AudioUnitGetProperty(unit, kAudioOutputUnitProperty_IsRunning,
+            kAudioUnitScope_Global, 0, &running, &size), "input-unit-running")
+        guard config.duckingLevel == .min, !config.enableAdvancedDucking.boolValue,
+              engine.inputNode.isVoiceProcessingEnabled, engine.outputNode.isVoiceProcessingEnabled,
+              !engine.isRunning, running == 0, !tapped else {
+            throw CaptureError.protocolError("unsafe-idle-audio-state")
+        }
+        return ["duckingLevel": Int(config.duckingLevel.rawValue),
+            "advancedDucking": config.enableAdvancedDucking.boolValue,
+            "voiceProcessingEnabled": engine.inputNode.isVoiceProcessingEnabled,
+            "outputVoiceProcessingEnabled": engine.outputNode.isVoiceProcessingEnabled,
+            "engineStopped": !engine.isRunning, "inputUnitStopped": running == 0]
+    }
+
+    // All stop/error/exit paths lower ducking BEFORE stopping the audio unit.
+    // Never toggle VP, reset or destroy the engine during a reusable stop.
     func release() {
         probe("release-begin")
         if let observer = observer { NotificationCenter.default.removeObserver(observer) }
         observer = nil
         if let engine = engine {
-            // AVAudioIONode requires a stopped engine before changing voice processing.
-            if engine.isRunning { engine.stop() }
-            probe("engine-stopped")
+            if #available(macOS 14.0, *), engine.inputNode.isVoiceProcessingEnabled {
+                let input = engine.inputNode
+                let config = input.voiceProcessingOtherAudioDuckingConfiguration
+                if config.duckingLevel != .min || config.enableAdvancedDucking.boolValue {
+                    input.voiceProcessingOtherAudioDuckingConfiguration =
+                        .init(enableAdvancedDucking: false, duckingLevel: .min)
+                }
+            }
+            probe("ducking-minimized")
             if tapped { engine.inputNode.removeTap(onBus: 0); tapped = false }
             probe("tap-removed")
+            if engine.isRunning { engine.stop() }
+            probe("engine-stopped")
             do {
-                if engine.inputNode.isVoiceProcessingEnabled || engine.outputNode.isVoiceProcessingEnabled {
-                    try engine.inputNode.setVoiceProcessingEnabled(false)
-                }
-                probe("vp-disabled")
-                guard !engine.inputNode.isVoiceProcessingEnabled,
-                      !engine.outputNode.isVoiceProcessingEnabled else {
-                    throw CaptureError.protocolError("voice-processing-still-enabled")
-                }
-                diagnostic("capture-ducking-revoked session=\(session) input=false output=false")
+                _ = try idleEvidence()
+                diagnostic("capture-ducking-minimized session=\(session) level=min advanced=false input=true output=true inputUnitRunning=0")
             } catch {
-                // Never acknowledge release or pool an engine whose revocation failed.
-                // Process termination is the final audio-unit disposal boundary.
+                // No normal acknowledgement or pooling on failed readback. Process
+                // exit disposes the unit even if minimum ducking could not be set.
                 diagnostic("capture-release-failed \(error)")
                 exit(1)
             }
@@ -228,7 +269,7 @@ final class Capture {
     func stop() {
         guard !stopping else { return }
         stopping = true
-        release() // Revoke ducking now, before waiting for tail ACKs.
+        release() // Minimize ducking now, before waiting for tail ACKs.
         stopDeadline = Date().addingTimeInterval(2)
         diagnostic("capture-released session=\(session)")
     }
@@ -290,10 +331,10 @@ final class Capture {
             frame(["type": "pcm", "sequence": sequence], pcm: pcm)
         }
         if stopping && drained && acknowledged == sequence && output.isEmpty && !ended {
-            frame(["type": "ended", "sequence": sequence,
-                "voiceProcessingEnabled": engine?.inputNode.isVoiceProcessingEnabled ?? false,
-                "outputVoiceProcessingEnabled": engine?.outputNode.isVoiceProcessingEnabled ?? false,
-                "engineStopped": !(engine?.isRunning ?? false)])
+            var evidence = try idleEvidence()
+            evidence["type"] = "ended"
+            evidence["sequence"] = sequence
+            frame(evidence)
             ended = true
         }
         if !output.isEmpty {
@@ -306,12 +347,14 @@ final class Capture {
         }
         if ended && output.isEmpty {
             if !persistent { exit(0) }
-            // No PCM or converter crosses a session boundary. The retained engine is stopped and both nodes have voice processing disabled.
+            // No PCM or converter crosses a session boundary. The retained engine is stopped and VP stays enabled at minimum ducking; the input unit is stopped.
             stopping = false; ended = false; stopDeadline = nil
             sequence = 0; acknowledged = 0; overflow = false
             deadline = Date().addingTimeInterval(60)
         }
-        if let until = stopDeadline, Date() > until { release(); exit(1) }
+        if let until = stopDeadline, Date() > until {
+            diagnostic("capture-stop-drain-timeout"); release(); exit(1)
+        }
         if !stopping && Date() > deadline { throw CaptureError.protocolError("parent-ack-timeout") }
     }
 }

@@ -11,7 +11,7 @@ app.whenReady().then(async () => {
   // Do not prompt for or alter permissions during this check.
   assert.equal(systemPreferences.getMediaAccessStatus('microphone'), 'granted');
   let pid;
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 4; i++) {
     const session = randomUUID();
     const child = pool.take(session);
     if (pid) assert.equal(child.pid, pid);
@@ -24,11 +24,11 @@ app.whenReady().then(async () => {
     const readyMs = performance.now() - start;
     const stop = performance.now();
     assert.equal((await capture.stop()).ok, true);
-    // Native diagnostic follows actual input AND output property reads after disabling.
-    assert.match(capture.diagnostics, /capture-ducking-revoked .* input=false output=false/);
+    // Native diagnostic follows minimum ducking and local input-unit readback.
+    assert.match(capture.diagnostics, /capture-ducking-minimized .* level=min advanced=false input=true output=true inputUnitRunning=0/);
     assert.equal(capture.engineStopped, true);
     results.push({ cycle: i + 1, pid, readyMs, stopMs: performance.now() - stop,
-      inputVoiceProcessingEnabled: false, outputVoiceProcessingEnabled: false, engineStopped: true });
+      inputVoiceProcessingEnabled: true, outputVoiceProcessingEnabled: true, duckingLevel: 10, inputUnitStopped: true, engineStopped: true });
   }
   await new Promise(resolve => setTimeout(resolve, 1500));
   assert.equal(pool.children.size, 0);
@@ -44,9 +44,9 @@ app.whenReady().then(async () => {
     if (mode === 'pool-close') await pool.close();
     if (mode === 'bad-command') child.stdin.write(JSON.stringify({session, type: 'invalid'}) + '\n');
     await capture.closed;
-    assert.match(capture.diagnostics, /capture-ducking-revoked .* input=false output=false/);
+    assert.match(capture.diagnostics, /capture-ducking-minimized .* level=min advanced=false input=true output=true inputUnitRunning=0/);
     if (mode === 'backpressure') assert.match(capture.diagnostics, /capture-conversion-or-backpressure-error/);
-    abnormal.push({mode, inputVoiceProcessingEnabled: false, outputVoiceProcessingEnabled: false});
+    abnormal.push({mode, inputVoiceProcessingEnabled: true, outputVoiceProcessingEnabled: true, duckingLevel: 10, inputUnitStopped: true});
   }
   console.log(JSON.stringify({ results, abnormal, idleEvicted: true, audioPlayed: false, pcmSaved: false }, null, 2));
   await pool.close(); app.quit();

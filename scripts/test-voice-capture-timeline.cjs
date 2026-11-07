@@ -12,7 +12,7 @@ const executable = process.env.FLOPS_PROBE_BINARY || path.resolve(__dirname, '..
 const results = [];
 let child;
 async function run(mode, cycles) {
-  let session = randomUUID(), resolveReady, resolveEnded, rejectPending;
+  let session = randomUUID(), resolveReady, resolveEnded, resolvePCM, rejectPending;
   let samples = [], stderr = '';
   child = spawn(executable, [session, '--persistent'], {env: {...process.env, FLOPS_VOICE_PROBE: '1'}});
   child.stdin.on('error', () => {});
@@ -28,18 +28,22 @@ async function run(mode, cycles) {
     session = randomUUID();
     const ready = new Promise((r, reject) => {resolveReady = r; rejectPending = reject;});
     const ended = new Promise(r => {resolveEnded = r;});
+    const firstPCM = new Promise(r => {resolvePCM = r;});
     decoder = new FrameDecoder(session, header => {
       if (header.type === 'ready') resolveReady(header);
       if (header.type === 'ended') resolveEnded(header);
+      if (header.type === 'pcm') resolvePCM();
       if (header.type === 'pcm' && mode !== 'backpressure' && mode !== 'drain-timeout') send('ack', {sequence: header.sequence});
     });
     const start = performance.now(); send('start'); await ready;
     const readyMs = performance.now() - start;
     // Ensure the device actually ran, instead of stopping before its first callback.
-    await delay(150);
+    if (mode === 'drain-timeout') await Promise.race([firstPCM, closed.then(() => { throw new Error('Closed before PCM\n' + stderr); }),
+      delay(6000).then(() => { throw new Error('No PCM for drain-timeout test'); })]);
+    else await delay(150);
     const stop = performance.now();
     if (mode === 'normal' || mode === 'idle-timeout') {
-      send('stop'); const evidence = await Promise.race([ended, closed.then(() => { throw new Error('Closed before ended'); })]);
+      send('stop'); const evidence = await Promise.race([ended, closed.then(() => { throw new Error('Closed before ended\n' + stderr); })]);
       const stopMs = performance.now() - stop;
       await delay(3200);
       samples.push({cycle, session, readyMs, stopMs, evidence});
@@ -47,6 +51,7 @@ async function run(mode, cycles) {
       if (mode === 'cancel') send('cancel');
       if (mode === 'stdin-eof') child.stdin.end();
       if (mode === 'sigterm' || mode === 'shutdown-signal') child.kill('SIGTERM');
+      if (mode === 'sigint') child.kill('SIGINT');
       if (mode === 'stdout-broken') child.stdout.destroy();
       if (mode === 'drain-timeout') send('stop');
       if (mode === 'bad-command') send('invalid');
@@ -67,24 +72,29 @@ async function run(mode, cycles) {
       const idle = tail.filter(p => p.stage === 'idle-sample');
       assert.ok(idle.length >= 50);
       assert.ok(idle.at(-1).ms - idle[0].ms >= 2800);
-      assert.ok(idle.every(p => !p.inputVP && !p.outputVP && !p.running && p.deviceRunning === 0));
+      assert.ok(idle.every(p => p.inputVP && p.outputVP && !p.running && p.inputUnitRunning === 0 && p.duckingLevel === 10 && p.advancedDucking === false));
+      if ('processInputRunning' in idle[0]) assert.ok(idle.every(p => p.processInputRunning === 0));
       assert.ok(tail[0].inputVP && tail[0].outputVP);
-      let transitions = 0, outputTransitions = 0;
+      let transitions = 0;
       for (let i = 1; i < tail.length; i++) {
-        if (tail[i].inputVP !== tail[i - 1].inputVP) transitions++;
-        if (tail[i].outputVP !== tail[i - 1].outputVP) outputTransitions++;
+        assert.ok(tail[i].inputVP && tail[i].outputVP);
+        if (tail[i].duckingLevel !== tail[i - 1].duckingLevel) transitions++;
       }
       assert.equal(transitions, 1);
-      assert.equal(outputTransitions, 1);
+      assert.equal(tail[0].duckingLevel, 30);
       sample.stateTransitions = transitions;
       sample.idleSampleCount = idle.length;
     }
   } else {
+    assert.doesNotMatch(stderr, /input-device-or-format-changed/);
+    if (['cancel', 'stdin-eof', 'sigterm', 'sigint', 'shutdown-signal'].includes(mode)) assert.equal(exit.code, 0);
+    if (mode === 'backpressure') assert.match(stderr, /capture-conversion-or-backpressure-error/);
+    if (mode === 'bad-command') assert.match(stderr, /unknown-command/);
     if (mode === 'idle-timeout') assert.match(stderr, /parent-ack-timeout/);
-    if (mode === 'drain-timeout') assert.equal(exit.code, 1);
-    assert.match(stderr, /capture-ducking-revoked .* input=false output=false/);
+    if (mode === 'drain-timeout') { assert.equal(exit.code, 1); assert.match(stderr, /capture-stop-drain-timeout/); }
+    assert.match(stderr, /capture-ducking-minimized .* level=min advanced=false input=true output=true inputUnitRunning=0/);
     const final = timeline.filter(p => p.stage === 'release-end').at(-1);
-    assert.ok(final && !final.inputVP && !final.outputVP && !final.running && (mode === 'idle-timeout' ? final.inputUnitRunning === 0 : final.deviceRunning === 0), JSON.stringify(final));
+    assert.ok(final && final.inputVP && final.outputVP && !final.running && final.inputUnitRunning === 0 && final.duckingLevel === 10 && final.advancedDucking === false, JSON.stringify(final));
   }
   child = null;
 }
@@ -92,9 +102,9 @@ const watchdog = setTimeout(() => { child?.kill('SIGKILL'); app.exit(1); }, 1800
 app.whenReady().then(async () => {
   if (systemPreferences.getMediaAccessStatus('microphone') !== 'granted') throw new Error('Microphone permission is not already granted');
   if (process.env.FLOPS_PROBE_MODE) await run(process.env.FLOPS_PROBE_MODE, 1);
-  else for (let i = 0; i < 3; i++) await run('normal', 2);
-  if (process.env.FLOPS_PROBE_ABNORMAL === '1') {
-    for (const mode of ['cancel', 'stdin-eof', 'sigterm', 'stdout-broken', 'drain-timeout', 'bad-command', 'backpressure', 'shutdown-signal']) await run(mode, 1);
+  else if (process.env.FLOPS_PROBE_ABNORMAL_ONLY !== '1') await run('normal', 4);
+  if (process.env.FLOPS_PROBE_ABNORMAL === '1' || process.env.FLOPS_PROBE_ABNORMAL_ONLY === '1') {
+    for (const mode of ['cancel', 'stdin-eof', 'sigterm', 'sigint', 'stdout-broken', 'drain-timeout', 'bad-command', 'backpressure', 'shutdown-signal']) await run(mode, 1);
   }
   fs.writeFileSync(process.env.FLOPS_PROBE_OUTPUT || '/tmp/flops-voice-timeline.json', JSON.stringify({audioPlayed: false, pcmSaved: false, results}, null, 2) + '\n');
   clearTimeout(watchdog); app.quit();

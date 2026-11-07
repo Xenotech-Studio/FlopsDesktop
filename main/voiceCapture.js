@@ -64,7 +64,10 @@ class CaptureProcess {
         onFrame({ ...header, pcm: new Uint8Array(pcm) });
       } else if (header.type === 'ended') {
         if (!this.stopping || this.ended || pcm.length || header.sequence !== this.sequence) throw new Error('invalid-end');
-        if (header.voiceProcessingEnabled !== false || header.outputVoiceProcessingEnabled !== false || header.engineStopped !== true) throw new Error('unconfirmed-ducking-release');
+        // Apple's minimum level is 10; it is not a promise of zero attenuation.
+        if (header.duckingLevel !== 10 || header.advancedDucking !== false ||
+            header.voiceProcessingEnabled !== true || header.outputVoiceProcessingEnabled !== true ||
+            header.engineStopped !== true || header.inputUnitStopped !== true) throw new Error('unconfirmed-ducking-minimum');
         this.engineStopped = true;
         this.ended = true;
       } else throw new Error('unknown-frame');
@@ -138,7 +141,7 @@ class CaptureProcess {
 }
 
 // Only a normally drained session can lend its process to another session.
-// Only the stopped engine survives idle, with both voice-processing nodes disabled; no prewarming, capture, converter or PCM.
+// Only the stopped engine survives idle, with VP enabled at minimum ducking and its input audio unit stopped; no prewarming, capture, converter or PCM.
 class CapturePool {
   constructor(executable, { spawnProcess = spawn, idleTimeout = 60000, killTimeout = 2500 } = {}) {
     this.executable = executable;
@@ -172,7 +175,7 @@ class CapturePool {
     this.idle = child;
     this.idleTimer = setTimeout(() => {
       if (this.idle === child) this.idle = null;
-      // Voice processing was already disabled and the engine stopped before pooling.
+      // Ducking was already minimized and the input unit stopped before pooling.
       this.terminate(child);
     }, this.idleTimeout);
     this.idleTimer.unref?.();
