@@ -17,6 +17,8 @@ if (!process.versions.electron) {
   });
 } else {
   const {app,BrowserWindow} = require('electron');
+  // Xvfb has no reliable GPU compositor; capturePage otherwise rejects with UnknownVizError.
+  if (process.platform === 'linux') app.disableHardwareAcceleration();
   const {WebSocketServer} = require('ws');
   app.setPath('userData',path.join(out,'profile'));
   app.commandLine.appendSwitch('use-fake-device-for-media-stream');
