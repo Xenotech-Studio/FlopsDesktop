@@ -1,0 +1,520 @@
+{
+  "pool": {
+    "results": [
+      {
+        "cycle": 1,
+        "pid": 24689,
+        "readyMs": 2159.559291,
+        "stopMs": 513.0263330000002,
+        "inputVoiceProcessingEnabled": false,
+        "outputVoiceProcessingEnabled": false,
+        "engineStopped": true
+      },
+      {
+        "cycle": 2,
+        "pid": 24689,
+        "readyMs": 2369.546083,
+        "stopMs": 1110.0823330000003,
+        "inputVoiceProcessingEnabled": false,
+        "outputVoiceProcessingEnabled": false,
+        "engineStopped": true
+      },
+      {
+        "cycle": 3,
+        "pid": 24689,
+        "readyMs": 1620.5451670000002,
+        "stopMs": 321.1155000000008,
+        "inputVoiceProcessingEnabled": false,
+        "outputVoiceProcessingEnabled": false,
+        "engineStopped": true
+      },
+      {
+        "cycle": 4,
+        "pid": 24689,
+        "readyMs": 1807.060125,
+        "stopMs": 333.96679199999926,
+        "inputVoiceProcessingEnabled": false,
+        "outputVoiceProcessingEnabled": false,
+        "engineStopped": true
+      },
+      {
+        "disableCleanupMs": 3.40441600000122
+      }
+    ],
+    "abnormal": [
+      {
+        "mode": "cancel",
+        "inputVoiceProcessingEnabled": false,
+        "outputVoiceProcessingEnabled": false,
+        "releaseReadbackObserved": true
+      },
+      {
+        "mode": "stdin-eof",
+        "inputVoiceProcessingEnabled": false,
+        "outputVoiceProcessingEnabled": false,
+        "releaseReadbackObserved": true
+      },
+      {
+        "mode": "sigterm",
+        "inputVoiceProcessingEnabled": false,
+        "outputVoiceProcessingEnabled": false,
+        "releaseReadbackObserved": true
+      },
+      {
+        "mode": "bad-command",
+        "inputVoiceProcessingEnabled": false,
+        "outputVoiceProcessingEnabled": false,
+        "releaseReadbackObserved": true
+      },
+      {
+        "mode": "backpressure",
+        "inputVoiceProcessingEnabled": false,
+        "outputVoiceProcessingEnabled": false,
+        "releaseReadbackObserved": true
+      },
+      {
+        "mode": "stdout-broken",
+        "inputVoiceProcessingEnabled": false,
+        "outputVoiceProcessingEnabled": false,
+        "releaseReadbackObserved": true
+      },
+      {
+        "mode": "stderr-broken",
+        "releaseReadbackObserved": false,
+        "exitCode": 0,
+        "signal": null
+      },
+      {
+        "mode": "pool-close",
+        "inputVoiceProcessingEnabled": false,
+        "outputVoiceProcessingEnabled": false,
+        "releaseReadbackObserved": true
+      }
+    ],
+    "idleEvicted": true,
+    "audioPlayed": false,
+    "pcmSaved": false
+  },
+  "defaultPath": "Production renderer executed with unset/false preference: getUserMedia=1, every helper bridge method throws if touched; lazy main registration/disable/stop/ack import counter=0.",
+  "audibleValidation": "Not performed: no audio played; API release evidence does not measure mixer gain.",
+  "timelineChecks": [
+    {
+      "mode": "normal",
+      "exit": {
+        "code": 0,
+        "signal": null
+      },
+      "samples": [
+        {
+          "cycle": 0,
+          "session": "aa61287c-1147-4194-93ab-4446ce58e552",
+          "readyMs": 2152.100959,
+          "stopMs": 1110.8769590000002,
+          "evidence": {
+            "bytes": 0,
+            "engineStopped": true,
+            "outputVoiceProcessingEnabled": false,
+            "sequence": 2,
+            "session": "aa61287c-1147-4194-93ab-4446ce58e552",
+            "type": "ended",
+            "voiceProcessingEnabled": false
+          },
+          "stateTransitions": 1,
+          "idleSampleCount": 133
+        },
+        {
+          "cycle": 1,
+          "session": "a1ad67ba-757b-48b3-b2e3-067f4fb5563f",
+          "readyMs": 1424.529207999999,
+          "stopMs": 375.7989170000001,
+          "evidence": {
+            "bytes": 0,
+            "engineStopped": true,
+            "outputVoiceProcessingEnabled": false,
+            "sequence": 0,
+            "session": "a1ad67ba-757b-48b3-b2e3-067f4fb5563f",
+            "type": "ended",
+            "voiceProcessingEnabled": false
+          },
+          "stateTransitions": 1,
+          "idleSampleCount": 135
+        },
+        {
+          "cycle": 2,
+          "session": "40e59904-17a8-48bb-b765-421a30d7d158",
+          "readyMs": 1380.1107920000013,
+          "stopMs": 379.53958299999977,
+          "evidence": {
+            "bytes": 0,
+            "engineStopped": true,
+            "outputVoiceProcessingEnabled": false,
+            "sequence": 0,
+            "session": "40e59904-17a8-48bb-b765-421a30d7d158",
+            "type": "ended",
+            "voiceProcessingEnabled": false
+          },
+          "stateTransitions": 1,
+          "idleSampleCount": 131
+        },
+        {
+          "cycle": 3,
+          "session": "7d02ae16-3f22-4188-a6d7-58785902f241",
+          "readyMs": 1430.6902919999993,
+          "stopMs": 386.1977079999997,
+          "evidence": {
+            "bytes": 0,
+            "engineStopped": true,
+            "outputVoiceProcessingEnabled": false,
+            "sequence": 0,
+            "session": "7d02ae16-3f22-4188-a6d7-58785902f241",
+            "type": "ended",
+            "voiceProcessingEnabled": false
+          },
+          "stateTransitions": 1,
+          "idleSampleCount": 130
+        }
+      ],
+      "releaseReadbacks": [
+        {
+          "deviceRunning": 0,
+          "enginePresent": true,
+          "inputUnitRunning": 0,
+          "inputVP": false,
+          "ms": 5988742.69525,
+          "outputVP": false,
+          "processInputRunning": 0,
+          "running": false,
+          "session": "aa61287c-1147-4194-93ab-4446ce58e552",
+          "stage": "release-end"
+        },
+        {
+          "deviceRunning": 0,
+          "enginePresent": true,
+          "inputUnitRunning": 0,
+          "inputVP": false,
+          "ms": 5993899.307916666,
+          "outputVP": false,
+          "processInputRunning": 0,
+          "running": false,
+          "session": "a1ad67ba-757b-48b3-b2e3-067f4fb5563f",
+          "stage": "release-end"
+        },
+        {
+          "deviceRunning": 0,
+          "enginePresent": true,
+          "inputUnitRunning": 0,
+          "inputVP": false,
+          "ms": 5999012.711375001,
+          "outputVP": false,
+          "processInputRunning": 0,
+          "running": false,
+          "session": "40e59904-17a8-48bb-b765-421a30d7d158",
+          "stage": "release-end"
+        },
+        {
+          "deviceRunning": 0,
+          "enginePresent": true,
+          "inputUnitRunning": 0,
+          "inputVP": false,
+          "ms": 6004183.671083334,
+          "outputVP": false,
+          "processInputRunning": 0,
+          "running": false,
+          "session": "7d02ae16-3f22-4188-a6d7-58785902f241",
+          "stage": "release-end"
+        },
+        {
+          "deviceRunning": 0,
+          "enginePresent": true,
+          "inputUnitRunning": 0,
+          "inputVP": false,
+          "ms": 6007389.897083334,
+          "outputVP": false,
+          "processInputRunning": 0,
+          "running": false,
+          "session": "7d02ae16-3f22-4188-a6d7-58785902f241",
+          "stage": "release-end"
+        }
+      ],
+      "idleSamples": 529
+    },
+    {
+      "mode": "cancel",
+      "exit": {
+        "code": 0,
+        "signal": null
+      },
+      "samples": [
+        {
+          "cycle": 0,
+          "session": "e0c9005c-94d2-4feb-84fb-3a8cc116db74",
+          "readyMs": 1640.9513750000006
+        }
+      ],
+      "releaseReadbacks": [
+        {
+          "deviceRunning": 0,
+          "enginePresent": true,
+          "inputUnitRunning": 0,
+          "inputVP": false,
+          "ms": 6009579.507041667,
+          "outputVP": false,
+          "processInputRunning": 0,
+          "running": false,
+          "session": "e0c9005c-94d2-4feb-84fb-3a8cc116db74",
+          "stage": "release-end"
+        }
+      ],
+      "idleSamples": 0
+    },
+    {
+      "mode": "stdin-eof",
+      "exit": {
+        "code": 0,
+        "signal": null
+      },
+      "samples": [
+        {
+          "cycle": 0,
+          "session": "ab914fc9-9e73-4479-b29e-56e796c90d72",
+          "readyMs": 2163.500167000002
+        }
+      ],
+      "releaseReadbacks": [
+        {
+          "deviceRunning": 0,
+          "enginePresent": true,
+          "inputUnitRunning": 0,
+          "inputVP": false,
+          "ms": 6012234.600916667,
+          "outputVP": false,
+          "processInputRunning": 0,
+          "running": false,
+          "session": "ab914fc9-9e73-4479-b29e-56e796c90d72",
+          "stage": "release-end"
+        }
+      ],
+      "idleSamples": 0
+    },
+    {
+      "mode": "sigterm",
+      "exit": {
+        "code": 0,
+        "signal": null
+      },
+      "samples": [
+        {
+          "cycle": 0,
+          "session": "3643eb12-cab6-4d83-8a79-765e0a70fa6c",
+          "readyMs": 2127.854707999999
+        }
+      ],
+      "releaseReadbacks": [
+        {
+          "deviceRunning": 0,
+          "enginePresent": true,
+          "inputUnitRunning": 0,
+          "inputVP": false,
+          "ms": 6014902.073291667,
+          "outputVP": false,
+          "processInputRunning": 0,
+          "running": false,
+          "session": "3643eb12-cab6-4d83-8a79-765e0a70fa6c",
+          "stage": "release-end"
+        }
+      ],
+      "idleSamples": 0
+    },
+    {
+      "mode": "sigint",
+      "exit": {
+        "code": 0,
+        "signal": null
+      },
+      "samples": [
+        {
+          "cycle": 0,
+          "session": "5380ebaf-8712-466f-b47a-d82b8bb38ea6",
+          "readyMs": 2284.2077919999974
+        }
+      ],
+      "releaseReadbacks": [
+        {
+          "deviceRunning": 0,
+          "enginePresent": true,
+          "inputUnitRunning": 0,
+          "inputVP": false,
+          "ms": 6017664.331041667,
+          "outputVP": false,
+          "processInputRunning": 0,
+          "running": false,
+          "session": "5380ebaf-8712-466f-b47a-d82b8bb38ea6",
+          "stage": "release-end"
+        }
+      ],
+      "idleSamples": 0
+    },
+    {
+      "mode": "stdout-broken",
+      "exit": {
+        "code": 1,
+        "signal": null
+      },
+      "samples": [
+        {
+          "cycle": 0,
+          "session": "b08d2153-07dd-4e15-8544-9b65a2e7ada5",
+          "readyMs": 2124.1714999999967
+        }
+      ],
+      "releaseReadbacks": [
+        {
+          "deviceRunning": 0,
+          "enginePresent": true,
+          "inputUnitRunning": 0,
+          "inputVP": false,
+          "ms": 6021740.038208334,
+          "outputVP": false,
+          "processInputRunning": 0,
+          "running": false,
+          "session": "b08d2153-07dd-4e15-8544-9b65a2e7ada5",
+          "stage": "release-end"
+        }
+      ],
+      "idleSamples": 0
+    },
+    {
+      "mode": "drain-timeout",
+      "exit": {
+        "code": 1,
+        "signal": null
+      },
+      "samples": [
+        {
+          "cycle": 0,
+          "session": "58253e35-5330-432d-9ea1-7d479ef7fe84",
+          "readyMs": 2092.681666999997
+        }
+      ],
+      "releaseReadbacks": [
+        {
+          "deviceRunning": 0,
+          "enginePresent": true,
+          "inputUnitRunning": 0,
+          "inputVP": false,
+          "ms": 6024516.907291667,
+          "outputVP": false,
+          "processInputRunning": 0,
+          "running": false,
+          "session": "58253e35-5330-432d-9ea1-7d479ef7fe84",
+          "stage": "release-end"
+        },
+        {
+          "deviceRunning": 0,
+          "enginePresent": true,
+          "inputUnitRunning": 0,
+          "inputVP": false,
+          "ms": 6026522.786625001,
+          "outputVP": false,
+          "processInputRunning": 0,
+          "running": false,
+          "session": "58253e35-5330-432d-9ea1-7d479ef7fe84",
+          "stage": "release-end"
+        }
+      ],
+      "idleSamples": 91
+    },
+    {
+      "mode": "bad-command",
+      "exit": {
+        "code": 1,
+        "signal": null
+      },
+      "samples": [
+        {
+          "cycle": 0,
+          "session": "54c1c31f-59bf-4af8-8f45-24ced992d383",
+          "readyMs": 2164.7963330000057
+        }
+      ],
+      "releaseReadbacks": [
+        {
+          "deviceRunning": 0,
+          "enginePresent": true,
+          "inputUnitRunning": 0,
+          "inputVP": false,
+          "ms": 6029479.594791668,
+          "outputVP": false,
+          "processInputRunning": 0,
+          "running": false,
+          "session": "54c1c31f-59bf-4af8-8f45-24ced992d383",
+          "stage": "release-end"
+        }
+      ],
+      "idleSamples": 0
+    },
+    {
+      "mode": "backpressure",
+      "exit": {
+        "code": 1,
+        "signal": null
+      },
+      "samples": [
+        {
+          "cycle": 0,
+          "session": "1e266f64-c478-4cda-b3f8-78e8e21aca65",
+          "readyMs": 3020.4102090000015
+        }
+      ],
+      "releaseReadbacks": [
+        {
+          "deviceRunning": 0,
+          "enginePresent": true,
+          "inputUnitRunning": 0,
+          "inputVP": false,
+          "ms": 6032931.0043750005,
+          "outputVP": false,
+          "processInputRunning": 0,
+          "running": false,
+          "session": "1e266f64-c478-4cda-b3f8-78e8e21aca65",
+          "stage": "release-end"
+        }
+      ],
+      "idleSamples": 0
+    }
+  ],
+  "interruptedProbeRuns": "First backpressure and retry stdin-eof probes preempted by input-device-or-format-changed; release still read both VP false. Not counted as respective mode passes.",
+  "backpressureRetry": {
+    "exit": {
+      "code": 1,
+      "signal": null
+    },
+    "diagnostics": [
+      "capture-launched waiting-for-start",
+      "capture-permission status=3 authorized=true pid=25188 parent=25185",
+      "capture-start session=fe266ee0-e9b5-46ea-9713-00f22a2f21c8 processed-uplink=mono/16000/s16le ducking=max advanced=false",
+      "capture-ducking-revoked session=fe266ee0-e9b5-46ea-9713-00f22a2f21c8 input=false output=false",
+      "capture-error protocolError(\"capture-conversion-or-backpressure-error\")",
+      ""
+    ],
+    "releaseReadbacks": [
+      {
+        "deviceRunning": 0,
+        "enginePresent": true,
+        "inputUnitRunning": 0,
+        "inputVP": false,
+        "ms": 6082905.222,
+        "outputVP": false,
+        "processInputRunning": 0,
+        "running": false,
+        "session": "fe266ee0-e9b5-46ea-9713-00f22a2f21c8",
+        "stage": "release-end"
+      }
+    ]
+  },
+  "checks": {
+    "ciEquivalentTests": 35,
+    "universalHelperBuild": "passed",
+    "webpackProduction": "passed, three size/performance warnings"
+  }
+}

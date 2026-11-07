@@ -88,8 +88,11 @@ export async function enumerateMicDevices({ requestPermission = false } = {}) {
 const DUCKING_KEY = 'uiState.dictationDuckingEnabled';
 let captureStatus = { mode: 'idle', reason: '' };
 const captureStatusListeners = new Set();
-export function getDictationDuckingEnabled() { return String(lsGet(DUCKING_KEY, true)) !== 'false'; }
-export function setDictationDuckingEnabled(enabled) { lsSet(DUCKING_KEY, Boolean(enabled)); }
+export function getDictationDuckingEnabled() { return String(lsGet(DUCKING_KEY, false)) === 'true'; }
+export async function setDictationDuckingEnabled(enabled) {
+  lsSet(DUCKING_KEY, Boolean(enabled));
+  await window.flopsCore?.voiceCapture?.setEnabled?.(Boolean(enabled));
+}
 export function getDictationCaptureStatus() { return captureStatus; }
 export function subscribeDictationCaptureStatus(callback) {
   captureStatusListeners.add(callback);

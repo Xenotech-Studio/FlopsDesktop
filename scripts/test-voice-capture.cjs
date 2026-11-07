@@ -36,7 +36,7 @@ test('stop drains sequential PCM then closes; repeated stop is idempotent', asyn
   const done = f.capture.stop(); assert.equal(f.capture.stop(), done);
   f.child.stdout.write(frame({type:'pcm', sequence:1},Buffer.alloc(6400)));
   f.capture.ack(1);
-  f.child.stdout.write(frame({type:'ended',voiceProcessingEnabled:true,outputVoiceProcessingEnabled:true,engineStopped:true,inputUnitStopped:true,duckingLevel:10,advancedDucking:false,sequence:1})); f.child.emit('close',0);
+  f.child.stdout.write(frame({type:'ended',voiceProcessingEnabled:false,outputVoiceProcessingEnabled:false,engineStopped:true,sequence:1})); f.child.emit('close',0);
   assert.equal((await done).ok,true); assert.equal(f.frames[0].pcm.length,6400);
   assert.equal(f.commands.filter(c=>c.type==='stop').length,1);
 });
@@ -53,7 +53,7 @@ test('startup cancellation, timeout, crash, truncated tail and invalid PCM close
 });
 
 // Execute the production renderer module with storage/imports stubbed, no Electron.
-function renderer(devices = []) {
+function renderer(devices = [], enabled = true) {
   const fs = require('node:fs'), vm = require('node:vm');
   const source = fs.readFileSync(require.resolve('../src/utils/voiceDictation.js'),'utf8').replace(/^import .*;$/gm,'');
   const compiled = require('@babel/core').transformSync(source,{presets:[['@babel/preset-env',{targets:{node:'current'}}]]}).code;
@@ -66,7 +66,7 @@ function renderer(devices = []) {
   class WS { static OPEN=1; constructor(){this.readyState=1;this.bufferedAmount=0;} send(x){sends.push(x);} close(){} }
   const context = {exports:{}, require, console, Uint8Array,Int16Array,Float32Array,ArrayBuffer,URL,
     setTimeout,clearTimeout,crypto:{randomUUID:()=>session}, WebSocket:WS,
-    lsGet:(_k,d)=>d,lsSet:()=>{},window:{flopsCore:{platform:'darwin',voiceCapture:bridge},location:{protocol:'http:',host:'localhost'}},
+    lsGet:(k,d)=>k==='uiState.dictationDuckingEnabled' ? (enabled ?? d) : d,lsSet:(_k,v)=>{enabled=v;},window:{flopsCore:{platform:'darwin',voiceCapture:bridge},location:{protocol:'http:',host:'localhost'}},
     navigator:{mediaDevices:{enumerateDevices:async()=>devices,getUserMedia:async()=>{gum++; return {getTracks:()=>[]};}}}};
   vm.runInNewContext(compiled,context);
   return { ...context.exports, listeners,sends,bridge, start:()=>resolveStart(),stop:(value={ok:true})=>resolveStop(value),gum:()=>gum };
@@ -169,7 +169,7 @@ test('persistent session returns only a released, drained process and detaches o
   f.child.stdout.write(frame({ type: 'pcm', sequence: 1 }, Buffer.alloc(320)));
   assert.equal(idle.length, 0);
   f.capture.ack(1);
-  f.child.stdout.write(frame({ type: 'ended', voiceProcessingEnabled: true, outputVoiceProcessingEnabled: true, engineStopped: true, inputUnitStopped: true, duckingLevel: 10, advancedDucking: false, sequence: 1 }));
+  f.child.stdout.write(frame({ type: 'ended', voiceProcessingEnabled: false, outputVoiceProcessingEnabled: false, engineStopped: true, sequence: 1 }));
   assert.equal((await closing).ok, true);
   assert.deepEqual(idle, [f.child]);
   assert.equal(f.child.stdout.listenerCount('data'), 0);
@@ -179,7 +179,7 @@ test('persistent session returns only a released, drained process and detaches o
   const next = new CaptureProcess({ child: f.child, session: nextSession, onIdle: () => {}, onFrame: () => {}, onFailure: () => {} });
   f.child.stdout.write(frame({ ...ready, session: nextSession })); await next.started;
   assert.equal(next.sequence, 0);
-  const done = next.stop(); f.child.stdout.write(frame({ type: 'ended', voiceProcessingEnabled: true, outputVoiceProcessingEnabled: true, engineStopped: true, inputUnitStopped: true, duckingLevel: 10, advancedDucking: false, sequence: 0, session: nextSession }));
+  const done = next.stop(); f.child.stdout.write(frame({ type: 'ended', voiceProcessingEnabled: false, outputVoiceProcessingEnabled: false, engineStopped: true, sequence: 0, session: nextSession }));
   assert.equal((await done).ok, true);
 });
 test('persistent sessions reject extra end bytes and never recycle a failed helper', async () => {
@@ -187,7 +187,7 @@ test('persistent sessions reject extra end bytes and never recycle a failed help
   const f = fixture({ onIdle: () => { reused = true; } });
   f.child.stdout.write(frame(ready)); await f.capture.started;
   const done = f.capture.stop();
-  f.child.stdout.write(Buffer.concat([frame({ type: 'ended', voiceProcessingEnabled: true, outputVoiceProcessingEnabled: true, engineStopped: true, inputUnitStopped: true, duckingLevel: 10, advancedDucking: false, sequence: 0 }), Buffer.from([0])]));
+  f.child.stdout.write(Buffer.concat([frame({ type: 'ended', voiceProcessingEnabled: false, outputVoiceProcessingEnabled: false, engineStopped: true, sequence: 0 }), Buffer.from([0])]));
   assert.equal((await done).ok, false); assert.equal(reused, false);
 });
 test('pool reuses live idle children, expires them, and reaps hung children on quit', async () => {
@@ -215,13 +215,10 @@ test('pool reuses live idle children, expires them, and reaps hung children on q
   assert.throws(() => pool.take(session), /pool-closed/);
 });
 
-// Missing evidence includes older helpers that stopped without lowering ducking.
-const idleEvidence = {voiceProcessingEnabled: true, outputVoiceProcessingEnabled: true,
-  engineStopped: true, inputUnitStopped: true, duckingLevel: 10, advancedDucking: false};
-test('stop cannot pool a helper without minimum ducking and stopped input evidence', async () => {
-  const invalid = [{}, {voiceProcessingEnabled: false, outputVoiceProcessingEnabled: false, engineStopped: true}];
-  for (const [key, wrong] of Object.entries({voiceProcessingEnabled: false, outputVoiceProcessingEnabled: false,
-    engineStopped: false, inputUnitStopped: false, duckingLevel: 30, advancedDucking: true})) {
+const idleEvidence = {voiceProcessingEnabled: false, outputVoiceProcessingEnabled: false, engineStopped: true};
+test('stop rejects missing or enabled VP evidence and never pools', async () => {
+  const invalid = [{}];
+  for (const [key, wrong] of Object.entries({voiceProcessingEnabled: true, outputVoiceProcessingEnabled: true, engineStopped: false})) {
     const missing = {...idleEvidence}; delete missing[key];
     invalid.push(missing, {...idleEvidence, [key]: wrong});
   }
@@ -231,18 +228,65 @@ test('stop cannot pool a helper without minimum ducking and stopped input eviden
     f.child.stdout.write(frame(ready)); await f.capture.started;
     const done = f.capture.stop();
     f.child.stdout.write(frame({type: 'ended', sequence: 0, ...evidence}));
-    assert.equal((await done).ok, false);
-    assert.equal(pooled, false);
-    assert.ok(f.commands.some(c => c.type === 'cancel'));
-    assert.match(f.capture.failure.message, /unconfirmed-ducking-minimum/);
+    assert.equal((await done).ok, false); assert.equal(pooled, false);
+    assert.match(f.capture.failure.message, /unconfirmed-voice-processing-release/);
   }
 });
-
-test('native release minimizes ducking before removing tap and stopping input', () => {
+test('native release stops engine then disables VP and asserts before pooling', () => {
   const source = require('node:fs').readFileSync(require.resolve('../native/voice-capture/main.swift'), 'utf8');
   const release = source.slice(source.indexOf('    func release()'), source.indexOf('    func stop()'));
-  assert.match(release, /duckingLevel: \.min[\s\S]*removeTap[\s\S]*engine\.stop\(\)[\s\S]*try idleEvidence\(\)/);
+  assert.match(release, /engine\.stop\(\)[\s\S]*setVoiceProcessingEnabled\(false\)[\s\S]*try idleEvidence\(\)/);
   assert.match(release, /catch[\s\S]*exit\(1\)/);
-  assert.doesNotMatch(release, /engine = nil|engine\.reset\(|setVoiceProcessingEnabled/);
-  assert.match(source, /func stop\(\)[\s\S]*release\(\)[\s\S]*stopDeadline =/);
+  assert.doesNotMatch(release, /duckingLevel|engine = nil|engine\.reset\(/);
+  assert.doesNotMatch(source, /FileHandle.standardError.write/);
+});
+test('unset and disabled preferences record through getUserMedia without touching helper bridge', async () => {
+  for (const enabled of [null, false]) {
+    const f = renderer([], enabled);
+    for (const key of Object.keys(f.bridge)) f.bridge[key] = () => { throw Error('helper path touched'); };
+    assert.equal(f.getDictationDuckingEnabled(), false);
+    const s = new f.VoiceDictationSession(); s._openBrowserPipeline = async () => {};
+    await s.start(); assert.equal(s.state, 'recording'); assert.equal(f.gum(), 1);
+    s.cancel();
+  }
+});
+test('lazy main bridge never imports helper for registration, disable, stop or ack', async () => {
+  const handlers = {}, vm = require('node:vm'), fs = require('node:fs');
+  let imports = 0;
+  const context = {module:{exports:{}}, require:()=>{imports++; throw Error('helper imported');}};
+  vm.runInNewContext(fs.readFileSync(require.resolve('../main/voiceCaptureBridge'), 'utf8'), context);
+  context.module.exports.registerVoiceCapture({ipcMain:{handle:(k,f)=>handlers[k]=f,on:(k,f)=>handlers[k]=f}});
+  await handlers['voice-capture:set-enabled']({}, {enabled:false});
+  await handlers['voice-capture:stop']({}, {}); handlers['voice-capture:ack']({}, {});
+  assert.equal(imports, 0);
+});
+test('disable immediately terminates idle helper, retains stderr, and rejects later pool returns', async () => {
+  const { CapturePool } = require('../main/voiceCapture');
+  const pool = new CapturePool('fake', {spawnProcess:()=>{
+    const child = new EventEmitter(); child.stdin = new PassThrough(); child.stderr = new PassThrough(); child.signals = [];
+    child.kill = signal => { child.signals.push(signal); child.emit('close', 0, null); };
+    return child;
+  }});
+  const child = pool.take(session); pool.put(child);
+  child.stderr.write('idle diagnostic');
+  const disabled = pool.setEnabled(false);
+  assert.deepEqual(child.signals, ['SIGTERM']); await disabled;
+  assert.equal(child.voiceDiagnostics, 'idle diagnostic'); assert.equal(pool.children.size, 0);
+  const active = pool.take(session); pool.put(active);
+  assert.deepEqual(active.signals, ['SIGTERM']);
+  await pool.setEnabled(true); const next = pool.take(session); pool.put(next);
+  assert.equal(pool.idle, next); await pool.close();
+});
+
+test('preference changes affect the very next recording without restart', async () => {
+  const f = renderer([], null);
+  let changes = [];
+  f.bridge.setEnabled = async enabled => { changes.push(enabled); };
+  await f.setDictationDuckingEnabled(true);
+  const native = new f.VoiceDictationSession(); const starting = native.start(); f.start(); await starting;
+  assert.equal(f.getDictationCaptureStatus().mode, 'native'); native.cancel(); f.stop();
+  await f.setDictationDuckingEnabled(false);
+  const browser = new f.VoiceDictationSession(); browser._openBrowserPipeline = async () => {};
+  await browser.start(); assert.equal(f.gum(), 1); assert.equal(f.getDictationCaptureStatus().mode, 'browser');
+  assert.deepEqual(changes, [true, false]); browser.cancel();
 });

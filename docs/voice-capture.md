@@ -1,16 +1,16 @@
 # macOS 录音期间压低其它应用音频
 
-默认开启；设置 → 语音输入可关闭，下次录音生效。macOS 14 及以上、默认麦克风（包括与默认项具有相同非空 groupId 的具体设备选择）使用独立 Swift helper，配置 AVAudioEngine 的 voice processing：`enableAdvancedDucking = false`、`duckingLevel = .max`。不播放任何测试音或远端音频。强度由系统决定，不承诺特定 dB 数值。
+默认关闭，使用原有 getUserMedia；不加载原生采集模块、不创建或预热 helper、不申请原生额外权限。设置 → 语音输入主动开启后，下次录音生效，每次启动约慢 1.5 秒。关闭时立即 SIGTERM 清理 idle helper，并等待退出；活动录音停止后不会再入池。macOS 14 及以上、默认麦克风（包括与默认项具有相同非空 groupId 的具体设备选择）使用独立 Swift helper，配置 AVAudioEngine 的 voice processing：`enableAdvancedDucking = false`、`duckingLevel = .max`。不播放任何测试音或远端音频。强度由系统决定，不承诺特定 dB 数值。
 
 ## 生命周期与降级
 
 - 主进程先申请麦克风权限，再按需创建 helper；正常停止后最多复用 60 秒的 helper 与已停止引擎；每个 helper 按需只创建一次引擎，仅录音期间启动引擎，不做启动预热。
 - 输入格式在启用 voice processing 后获取，使用 processed microphone 的第一个通道，经 AVAudioConverter 转为 16 kHz 单声道 Int16 PCM。管道头包含会话、长度、递增序号；主进程验证后交给 renderer 的 `_pushPcm`，沿用 WebSocket/VAD。
-- 停止首先降至最小 ducking、移除 tap、停止引擎；然后排空并释放转换器和 PCM 队列。helper 等待 renderer 对全部尾段的 ACK 后发送 `ended`，renderer 才发送识别 `finish`。停止先把 ducking 降至 `.min`（advanced=false），再移除 tap 并停止引擎；VP 和 engine 保留，不 reset、不置 nil。读回最小等级、双节点 VP 开启、engine 停止及本地输入单元停止后才允许入池。`.min` 不承诺零衰减。恢复不等待服务端识别结果。
+- 停止先停引擎、移除 tap、关闭 voice processing，断言输入/输出节点均为 false 且引擎停止；失败立即退出，不发送 ended、不入池。不使用 duckingLevel 释放。尾段排空和 ACK 后才发送 ended，恢复不依赖服务端识别。
 - 启动中停止、取消、页面导航/销毁、renderer 崩溃、stdin EOF、父进程退出、信号、管道错误均释放资源。应用退出等待子进程关闭；不响应时主进程 2.5 秒后强杀。helper 无 ACK 5 秒超时，停止排空上限 2 秒，启动主进程上限 10 秒。
 - 权限拒绝、旧系统、helper 缺失、设备初始化失败：主进程确认子进程退出后才能回退 getUserMedia。IPC 错误导致无法确认释放时，终止录音，不叠加第二路采集。
 - 非 macOS、关闭设置：保持 getUserMedia。具体设备与 Chromium 默认项具有相同非空 groupId 时使用原生采集；其它设备 ID 尚未映射原生 UID，使用普通录音并在麦克风旁和设置页显示原因。
-- 录音中设备/格式变化、队列溢出或 helper 崩溃会安全终止并提示重新开始；不在缺帧后悄悄继续。空闲期间引擎及输入单元已停止，VP 保留开启且 ducking 为最小等级，每次启动重新读取 CoreAudio 默认输入/输出设备 ID；默认路由发生变化时退出旧 helper，禁止重用旧设备，下一次请求创建新 helper；每次重新读取格式并创建转换器，避免重用上一段的转换状态。
+- 录音中设备/格式变化、队列溢出或 helper 崩溃会安全终止并提示重新开始；不在缺帧后悄悄继续。空闲期间引擎已停止，双节点 VP 已关闭，每次启动重新读取 CoreAudio 默认输入/输出设备 ID；默认路由发生变化时退出旧 helper，禁止重用旧设备，下一次请求创建新 helper；每次重新读取格式并创建转换器，避免重用上一段的转换状态。
 - 设置页显示启动中、原生压低、普通录音、降级原因或中断；正常原生停止后回到待录音。
 
 ## 构建与签名
@@ -19,7 +19,7 @@
 
 electron-builder 的 beforePack 包装器先调用现有 mac-notarization 凭据门禁，再构建 helper。mac.extraResources 将 helper 放在 `Contents/Resources/voice-capture/flops-voice-capture`，位于 asar 外；mac.binaries 将其显式纳入嵌套签名。builder 的 osx-sign 按深度先签内部可执行文件，最后签应用。主应用及继承 entitlement 均含 audio-input，Info.plist 有中文麦克风使用说明。App / DMG 公证仍使用原有 mac-notarization 流程，不复制或输出 upload-config 中的凭据。
 
-## 本轮静默验证（2026-11-06）
+## 历史验证（2026-11-06；以下历史方案已由方案 C 替代）
 
 全程没有播放声音，没有启动麦克风，没有启动/安装产品应用。
 
@@ -216,3 +216,22 @@ Apple 文档只将 [`.min`](https://developer.apple.com/documentation/avfaudio/a
 - 本地与 mac notarization guards 工作流相同的 31 项测试通过，最终 universal 编译通过。父仓另外要求的后端检查：steward golden 通过；pytest 收集阶段 33 个错误，server golden 缺少本地 transport key 配置，无法完成；没有改动后端或放宽隔离/钩子。
 
 完整数据见 [minimum-validation](voice-capture-minimum-validation.json)，包括最小实验、正式时间序列、异常、超时、PID 隐私探针和无探针池数据。最小实验的 start 是 Swift 内部区间，不含 spawn/权限查询；正式 helper 的 ready 是父进程端到端。所有设备运行读数都保留，未删除全局值为 1 的样本。当前使用中的旧 helper 不会随源码更新热替换，需重启应用加载新构建。
+
+## 方案 C + B 释放策略（2026-11-07，当前实现）
+
+以上 min ducking 留驻策略已撤回。现在默认关闭；只有用户主动开启后的录音才懒加载 native 模块并创建 helper。没有设置值等同关闭，已明确保存的开关值继续保留。主进程轻量 IPC bridge 在注册、关闭开关、stop、ack 时均不导入 native 模块。模拟执行生产 renderer 的未设置/关闭路径，所有 helper bridge 方法设为调用即失败，仍能进入 recording 且仅调用一次 getUserMedia；覆盖切换后下一次录音立即使用新路径。
+
+停止顺序为 engine.stop → removeTap → setVoiceProcessingEnabled(false) → 双节点 false/engine stopped 断言。只有通过断言的 ended 才能入池；失败立即退出。关闭开关立即 SIGTERM 清理 idle helper，等待 close，2.5 秒无响应才 SIGKILL；已在录音的 helper 停止后也禁止入池。池全生命周期保留最近 8192 字节 stderr，记录淘汰原因、PID、退出码、信号与强杀超时。
+
+`diagnostic()` 改用非阻塞 POSIX write；第一条诊断前忽略 SIGPIPE，处理 EINTR，断管/满管直接放弃诊断，避免 Foundation FileHandle 写异常导致 SIGABRT 或阻塞释放。真实 stderr 断管 + SIGTERM 测试正常 code=0 退出；此场景无法读取释放诊断，不虚称观察到了节点状态。
+
+静默原生池测试四次启停均读到双节点 false，启动 2159.56 / 2369.55 / 1620.55 / 1807.06ms，停止 513.03 / 1110.08 / 321.12 / 333.97ms；耗时不作为通过标准。关闭开关清理约 3.40ms，children 集合为空。取消、stdin EOF、SIGTERM、非法命令、背压、stdout 断管、stderr 断管及 pool.close 均通过；应用 before-quit 用模拟覆盖，未退出用户运行中的产品。原始汇总见 [方案 C 验证](voice-capture-option-c-validation.json)。全程不播放或保存音频，不能用静默节点状态替代实际混音音量、听写识别或麦克风指示灯验收。
+
+用户验收：
+
+- 默认关闭：正常听写，播放中的音乐音量无变化，无 flops-voice-capture 进程。
+- 开启后连续录音至少三轮：录音时压低，停止后完全恢复，空闲无残余；接受每次约 1.5 秒额外启动开销，实际依设备而变。
+- 停止后立即关闭开关：helper 立即退出；无需重启，下次录音走普通路径；重新开启后再次压低。
+- 快速取消、录音中退出应用、切换蓝牙/默认设备后无残余压低，句首句尾与连续听写正常。
+
+补充时间序列：四轮 stop 后持续约 3 秒采样均为双 VP false、engine stopped，进程输入活动为 0；取消、EOF、SIGTERM/SIGINT、stdout 断管、排空超时及非法命令通过。第一次背压与整组重跑的 EOF 被设备/格式变化抢先终止，仍成功撤销 VP，但不计作对应路径通过；背压单独重跑通过。35 项 CI 同款检查、universal helper 编译及 webpack production 构建通过（仅三条体积/性能警告）。

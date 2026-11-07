@@ -17,7 +17,7 @@ const fs = require("fs");
 const path = require("path");
 const autoUpdater = require("electron-updater").autoUpdater;
 
-const { registerVoiceCapture } = require("./main/voiceCapture");
+const { registerVoiceCapture } = require("./main/voiceCaptureBridge");
 registerVoiceCapture({ app, ipcMain, systemPreferences });
 
 const settings = require("./main/settings");

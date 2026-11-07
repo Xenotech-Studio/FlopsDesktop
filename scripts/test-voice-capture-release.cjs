@@ -24,29 +24,37 @@ app.whenReady().then(async () => {
     const readyMs = performance.now() - start;
     const stop = performance.now();
     assert.equal((await capture.stop()).ok, true);
-    // Native diagnostic follows minimum ducking and local input-unit readback.
-    assert.match(capture.diagnostics, /capture-ducking-minimized .* level=min advanced=false input=true output=true inputUnitRunning=0/);
+    // Native diagnostic follows both node readbacks.
+    assert.match(capture.diagnostics, /capture-ducking-revoked .* input=false output=false/);
     assert.equal(capture.engineStopped, true);
     results.push({ cycle: i + 1, pid, readyMs, stopMs: performance.now() - stop,
-      inputVoiceProcessingEnabled: true, outputVoiceProcessingEnabled: true, duckingLevel: 10, inputUnitStopped: true, engineStopped: true });
+      inputVoiceProcessingEnabled: false, outputVoiceProcessingEnabled: false, engineStopped: true });
   }
-  await new Promise(resolve => setTimeout(resolve, 1500));
+  const disableStart = performance.now();
+  await pool.setEnabled(false);
+  results.push({ disableCleanupMs: performance.now() - disableStart });
+  await pool.setEnabled(true);
   assert.equal(pool.children.size, 0);
   const abnormal = [];
-  for (const mode of ['cancel', 'stdin-eof', 'sigterm', 'bad-command', 'backpressure', 'pool-close']) {
+  for (const mode of ['cancel', 'stdin-eof', 'sigterm', 'bad-command', 'backpressure', 'stdout-broken', 'stderr-broken', 'pool-close']) {
     const session = randomUUID();
     const child = pool.take(session);
     const capture = new CaptureProcess({ session, child, onFrame: () => {}, onFailure: () => {} });
     await capture.started;
+    if (mode === 'stdout-broken') child.stdout.destroy();
+    if (mode === 'stderr-broken') { child.stderr.destroy(); child.kill('SIGTERM'); }
     if (mode === 'cancel') capture.stop(true);
     if (mode === 'stdin-eof') child.stdin.end();
     if (mode === 'sigterm') child.kill('SIGTERM');
     if (mode === 'pool-close') await pool.close();
     if (mode === 'bad-command') child.stdin.write(JSON.stringify({session, type: 'invalid'}) + '\n');
     await capture.closed;
-    assert.match(capture.diagnostics, /capture-ducking-minimized .* level=min advanced=false input=true output=true inputUnitRunning=0/);
+    if (mode !== 'stderr-broken') assert.match(capture.diagnostics, /capture-ducking-revoked .* input=false output=false/);
     if (mode === 'backpressure') assert.match(capture.diagnostics, /capture-conversion-or-backpressure-error/);
-    abnormal.push({mode, inputVoiceProcessingEnabled: true, outputVoiceProcessingEnabled: true, duckingLevel: 10, inputUnitStopped: true});
+    assert.notEqual(child.signalCode, 'SIGABRT');
+    abnormal.push({mode, exitCode: child.exitCode, signal: child.signalCode,
+      releaseReadbackObserved: mode !== 'stderr-broken',
+      ...(mode !== 'stderr-broken' ? {inputVoiceProcessingEnabled: false, outputVoiceProcessingEnabled: false} : {})});
   }
   console.log(JSON.stringify({ results, abnormal, idleEvicted: true, audioPlayed: false, pcmSaved: false }, null, 2));
   await pool.close(); app.quit();

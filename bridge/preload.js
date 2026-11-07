@@ -47,6 +47,7 @@ contextBridge.exposeInMainWorld("flopsCore", {
   runtimeBaseUrl: RUNTIME_BASE_URL,
   platform: process.platform,
   voiceCapture: {
+    setEnabled: (enabled) => ipcRenderer.invoke('voice-capture:set-enabled', { enabled }),
     start: (session) => ipcRenderer.invoke('voice-capture:start', { session }),
     stop: (session, cancel = false) => ipcRenderer.invoke('voice-capture:stop', { session, cancel }),
     ack: (session, sequence) => ipcRenderer.send('voice-capture:ack', { session, sequence }),

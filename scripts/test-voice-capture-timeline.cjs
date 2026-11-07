@@ -72,13 +72,12 @@ async function run(mode, cycles) {
       const idle = tail.filter(p => p.stage === 'idle-sample');
       assert.ok(idle.length >= 50);
       assert.ok(idle.at(-1).ms - idle[0].ms >= 2800);
-      assert.ok(idle.every(p => p.inputVP && p.outputVP && !p.running && p.inputUnitRunning === 0 && p.duckingLevel === 10 && p.advancedDucking === false));
+      assert.ok(idle.every(p => !p.inputVP && !p.outputVP && !p.running));
       if ('processInputRunning' in idle[0]) assert.ok(idle.every(p => p.processInputRunning === 0));
       assert.ok(tail[0].inputVP && tail[0].outputVP);
       let transitions = 0;
       for (let i = 1; i < tail.length; i++) {
-        assert.ok(tail[i].inputVP && tail[i].outputVP);
-        if (tail[i].duckingLevel !== tail[i - 1].duckingLevel) transitions++;
+        if (tail[i].inputVP !== tail[i - 1].inputVP) transitions++;
       }
       assert.equal(transitions, 1);
       assert.equal(tail[0].duckingLevel, 30);
@@ -92,9 +91,9 @@ async function run(mode, cycles) {
     if (mode === 'bad-command') assert.match(stderr, /unknown-command/);
     if (mode === 'idle-timeout') assert.match(stderr, /parent-ack-timeout/);
     if (mode === 'drain-timeout') { assert.equal(exit.code, 1); assert.match(stderr, /capture-stop-drain-timeout/); }
-    assert.match(stderr, /capture-ducking-minimized .* level=min advanced=false input=true output=true inputUnitRunning=0/);
+    assert.match(stderr, /capture-ducking-revoked .* input=false output=false/);
     const final = timeline.filter(p => p.stage === 'release-end').at(-1);
-    assert.ok(final && final.inputVP && final.outputVP && !final.running && final.inputUnitRunning === 0 && final.duckingLevel === 10 && final.advancedDucking === false, JSON.stringify(final));
+    assert.ok(final && !final.inputVP && !final.outputVP && !final.running, JSON.stringify(final));
   }
   child = null;
 }

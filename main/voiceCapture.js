@@ -64,10 +64,8 @@ class CaptureProcess {
         onFrame({ ...header, pcm: new Uint8Array(pcm) });
       } else if (header.type === 'ended') {
         if (!this.stopping || this.ended || pcm.length || header.sequence !== this.sequence) throw new Error('invalid-end');
-        // Apple's minimum level is 10; it is not a promise of zero attenuation.
-        if (header.duckingLevel !== 10 || header.advancedDucking !== false ||
-            header.voiceProcessingEnabled !== true || header.outputVoiceProcessingEnabled !== true ||
-            header.engineStopped !== true || header.inputUnitStopped !== true) throw new Error('unconfirmed-ducking-minimum');
+        if (header.voiceProcessingEnabled !== false || header.outputVoiceProcessingEnabled !== false ||
+            header.engineStopped !== true) throw new Error('unconfirmed-voice-processing-release');
         this.engineStopped = true;
         this.ended = true;
       } else throw new Error('unknown-frame');
@@ -123,16 +121,23 @@ class CaptureProcess {
   fail(error) {
     if (this.failure) return;
     this.failure = error;
+    this.child.evictionReason = error.message;
+    console.debug('[voice-capture] failure', { pid: this.child.pid, reason: error.message });
     this.rejectStart(error);
     this.send('cancel');
     this.armKill();
   }
   armKill() {
-    if (!this.killTimer) this.killTimer = setTimeout(() => this.child.kill('SIGKILL'), this.killTimeout);
+    if (!this.killTimer) this.killTimer = setTimeout(() => {
+      this.child.evictionReason ||= 'stop-timeout';
+      console.debug('[voice-capture] kill-timeout', { pid: this.child.pid, reason: this.child.evictionReason });
+      this.child.kill('SIGKILL');
+    }, this.killTimeout);
   }
   stop(cancel = false) {
     if (!this.stopping) {
       this.stopping = true;
+      if (cancel) this.child.evictionReason ||= 'cancelled';
       this.send(cancel ? 'cancel' : 'stop');
       this.armKill();
     }
@@ -141,7 +146,7 @@ class CaptureProcess {
 }
 
 // Only a normally drained session can lend its process to another session.
-// Only the stopped engine survives idle, with VP enabled at minimum ducking and its input audio unit stopped; no prewarming, capture, converter or PCM.
+// Only the stopped engine survives idle, with VP disabled on both nodes; no prewarming, capture, converter or PCM.
 class CapturePool {
   constructor(executable, { spawnProcess = spawn, idleTimeout = 60000, killTimeout = 2500 } = {}) {
     this.executable = executable;
@@ -151,6 +156,7 @@ class CapturePool {
     this.children = new Set();
     this.idle = null;
     this.closing = false;
+    this.enabled = true;
   }
   take(session) {
     if (this.closing) throw new Error('capture-pool-closed');
@@ -158,40 +164,66 @@ class CapturePool {
     const idle = this.idle;
     this.idle = null;
     if (idle && idle.exitCode == null && idle.signalCode == null && !idle.killed && !idle.stdin.destroyed) return idle;
-    if (idle) idle.kill('SIGKILL');
+    if (idle) this.terminate(idle, 'invalid-idle');
     const child = this.spawnProcess(this.executable, [session, '--persistent'], { stdio: ['pipe', 'pipe', 'pipe'] });
     this.children.add(child);
     // Idle exits/errors must be handled even when no CaptureProcess is attached.
-    child.on('error', () => {});
+    child.voiceDiagnostics = '';
+    child.stderr?.on('data', chunk => {
+      child.voiceDiagnostics = (child.voiceDiagnostics + chunk.toString('utf8')).slice(-8192);
+    });
+    child.on('error', error => console.debug('[voice-capture] process-error', child.pid, error.message));
     child.stdin.on('error', () => {});
-    child.on('close', () => {
+    child.on('close', (code, signal) => {
+      console.debug('[voice-capture] exit', { pid: child.pid, reason: child.evictionReason || 'native-exit', code, signal,
+        diagnostics: child.voiceDiagnostics });
       this.children.delete(child);
       if (this.idle === child) { this.idle = null; clearTimeout(this.idleTimer); }
     });
     return child;
   }
   put(child) {
-    if (this.closing || child.killed || child.stdin.destroyed || child.exitCode != null || child.signalCode != null) { child.kill('SIGKILL'); return; }
+    if (this.closing || !this.enabled || child.killed || child.stdin.destroyed || child.exitCode != null || child.signalCode != null) {
+      this.terminate(child, this.closing ? 'app-quit' : !this.enabled ? 'ducking-disabled' : 'invalid-return'); return;
+    }
     this.idle = child;
     this.idleTimer = setTimeout(() => {
       if (this.idle === child) this.idle = null;
-      // Ducking was already minimized and the input unit stopped before pooling.
-      this.terminate(child);
+      // Both nodes have already revoked voice processing.
+      this.terminate(child, 'idle-timeout');
     }, this.idleTimeout);
     this.idleTimer.unref?.();
   }
-  terminate(child) {
-    return new Promise(resolve => {
-      const timer = setTimeout(() => child.kill('SIGKILL'), this.killTimeout);
+  async setEnabled(enabled) {
+    this.enabled = enabled;
+    if (!enabled) {
+      clearTimeout(this.idleTimer);
+      const child = this.idle;
+      this.idle = null;
+      if (child) await this.terminate(child, 'ducking-disabled');
+    }
+    return { ok: true };
+  }
+  terminate(child, reason) {
+    if (child.termination) return child.termination;
+    child.evictionReason = reason;
+    console.debug('[voice-capture] evict', { pid: child.pid, reason });
+    if (!this.children.has(child)) return Promise.resolve();
+    child.termination = new Promise(resolve => {
+      const timer = setTimeout(() => {
+        console.debug('[voice-capture] kill-timeout', { pid: child.pid, reason });
+        child.kill('SIGKILL');
+      }, this.killTimeout);
       child.once('close', () => { clearTimeout(timer); resolve(); });
       child.kill('SIGTERM');
     });
+    return child.termination;
   }
   async close() {
     this.closing = true;
     clearTimeout(this.idleTimer);
     this.idle = null;
-    await Promise.all([...this.children].map(child => this.terminate(child)));
+    await Promise.all([...this.children].map(child => this.terminate(child, 'app-quit')));
   }
 }
 
@@ -209,6 +241,7 @@ function registerVoiceCapture({ app, ipcMain, systemPreferences }) {
     if (process.platform !== 'darwin' || !UUID.test(session || '')) throw new Error('unsupported-capture');
     if (sessions.size) throw new Error('microphone-busy');
     if (!fs.existsSync(executable)) throw new Error('helper-not-built');
+    pool.enabled = true;
     const owner = event.sender;
     const entry = { session, capture: null, cancelled: false };
     sessions.set(owner.id, entry);
@@ -240,6 +273,7 @@ function registerVoiceCapture({ app, ipcMain, systemPreferences }) {
       throw error;
     }
   });
+  ipcMain.handle('voice-capture:set-enabled', (_event, { enabled } = {}) => pool.setEnabled(enabled === true));
   ipcMain.handle('voice-capture:stop', async (event, { session, cancel } = {}) => {
     const entry = owned(event, session);
     if (!entry) return { ok: true };
