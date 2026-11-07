@@ -13,4 +13,4 @@ jobs:
       - run: corepack enable
       - run: yarn install --frozen-lockfile --ignore-scripts
       - run: node scripts/build-windows-system-volume.cjs
-      - run: node --test scripts/test-system-volume.cjs scripts/test-windows-system-volume.cjs scripts/test-voice-capture-packaging.cjs
+      - run: node --test scripts/test-system-volume.cjs scripts/test-windows-system-volume.cjs scripts/test-voice-capture-packaging.cjs scripts/test-dictation-integrity.cjs

@@ -1,0 +1,187 @@
+{
+  "date": "2026-11-07",
+  "baseline": "0.4.2 (b3df9bc)",
+  "before": "2591684",
+  "scope": "macOS 27.2 arm64; Electron 45.0.0; silent synthetic input; real deployed Volc ASR; no product backend changes",
+  "finding": "连续听写有可复现的漏句机制：finalizing 期间滚动覆盖下一句话；若下一句话也已说完，done 后不会再开段。VAD 还会把持续高于阈值的人声能量学成底噪。延迟 ready 时旧段尾包也会被错误地当作下一段 preroll。",
+  "attribution": "三项均在 0.4.2 已存在；不能据此证明新版本独有的回归原因，也不能宣称用户实机体感已验收。压低系统输出与此链路没有代码依赖。",
+  "reproduction": {
+    "input": [
+      "第一项已经完成。",
+      "明天下午三点开会。"
+    ],
+    "format": "Tingting via say -o then afconvert, mono s16le 16kHz; never played",
+    "timeline": "first.wav; 1600ms silence; second.wav (2175.0625ms); 1600ms silence; deliver first done. This is an injected finalization delay, not measured production latency.",
+    "exportCommand": "node scripts/export-dictation-asr.cjs /tmp/flops-asr-integrity",
+    "baselineSource": "git show 2591684:src/utils/voiceDictation.js > /tmp/flops-asr-integrity/before.js",
+    "transcription": "Replay each exported WS payload through deployed VolcASRSession at realtime 200ms cadence; 3 interleaved trials. Server result last=true required.",
+    "syntheticOnly": true
+  },
+  "exports": [
+    {
+      "ref": "before",
+      "phase": "finalizing",
+      "sockets": 1,
+      "seconds": [
+        2.8581875
+      ],
+      "secondInputSeconds": 2.1750625,
+      "errors": []
+    },
+    {
+      "ref": "after",
+      "phase": "finalizing",
+      "sockets": 2,
+      "seconds": [
+        3.0501875,
+        4.0710625
+      ],
+      "secondInputSeconds": 2.1750625,
+      "errors": []
+    },
+    {
+      "ref": "0.4.2",
+      "phase": "finalizing",
+      "sockets": 1,
+      "seconds": [
+        2.8581875
+      ],
+      "secondInputSeconds": 2.1750625,
+      "errors": []
+    }
+  ],
+  "transcripts": [
+    {
+      "file": "before-0.wav",
+      "seconds": 2.8581875,
+      "text": "第一项已经完成。",
+      "last": true,
+      "finish_at": 3.0654848064295948,
+      "done_at": 3.135800446383655,
+      "final_wait": 0.07031563995406032,
+      "trial": 0
+    },
+    {
+      "file": "after-0.wav",
+      "seconds": 3.0501875,
+      "text": "第一项已经完成。",
+      "last": true,
+      "finish_at": 3.2246532910503447,
+      "done_at": 3.2982244552113116,
+      "final_wait": 0.07357116416096687,
+      "trial": 0
+    },
+    {
+      "file": "after-1.wav",
+      "seconds": 4.0710625,
+      "text": "明天下午3点开会。",
+      "last": true,
+      "finish_at": 4.2524410570040345,
+      "done_at": 4.326276197563857,
+      "final_wait": 0.07383514055982232,
+      "trial": 0
+    },
+    {
+      "file": "before-0.wav",
+      "seconds": 2.8581875,
+      "text": "第一项已经完成。",
+      "last": true,
+      "finish_at": 3.0284204720519483,
+      "done_at": 3.100823923945427,
+      "final_wait": 0.07240345189347863,
+      "trial": 1
+    },
+    {
+      "file": "after-0.wav",
+      "seconds": 3.0501875,
+      "text": "第一项已经完成。",
+      "last": true,
+      "finish_at": 3.232145698275417,
+      "done_at": 3.325075402855873,
+      "final_wait": 0.09292970458045602,
+      "trial": 1
+    },
+    {
+      "file": "after-1.wav",
+      "seconds": 4.0710625,
+      "text": "明天下午3点开会。",
+      "last": true,
+      "finish_at": 4.2497083260677755,
+      "done_at": 4.326349812094122,
+      "final_wait": 0.07664148602634668,
+      "trial": 1
+    },
+    {
+      "file": "before-0.wav",
+      "seconds": 2.8581875,
+      "text": "第一项已经完成。",
+      "last": true,
+      "finish_at": 3.036625036969781,
+      "done_at": 3.1100910250097513,
+      "final_wait": 0.0734659880399704,
+      "trial": 2
+    },
+    {
+      "file": "after-0.wav",
+      "seconds": 3.0501875,
+      "text": "第一项已经完成。",
+      "last": true,
+      "finish_at": 3.22867442201823,
+      "done_at": 3.3004340631887317,
+      "final_wait": 0.07175964117050171,
+      "trial": 2
+    },
+    {
+      "file": "after-1.wav",
+      "seconds": 4.0710625,
+      "text": "明天下午3点开会。",
+      "last": true,
+      "finish_at": 4.258026348892599,
+      "done_at": 4.332573296967894,
+      "final_wait": 0.0745469480752945,
+      "trial": 2
+    }
+  ],
+  "checks": {
+    "integrityBefore": {
+      "pass": 2,
+      "fail": 9
+    },
+    "integrityAfter": {
+      "pass": 11,
+      "fail": 0
+    },
+    "voiceCaptureAndVolumeSuite": {
+      "pass": 40,
+      "fail": 0
+    },
+    "composerElectron": "PASS: start/stop, long press slide lock, send, unlock, cancel, attachment, screenshots",
+    "macWindows": "State machine and volume IPC tested for darwin and win32; actual Windows hardware speech not tested",
+    "parentBackend": "33 collection errors on unchanged parent workspace, including missing FLOPS_TRANSPORT_PRIVATE_KEY_PATH and local files; server golden same config blocker; steward golden passed"
+  },
+  "previousCaptureEvidence": {
+    "location": "/Users/steven/Downloads/flops-asr-regression-20261107",
+    "comparison": "5 runs including 0.4.2 and master duck on/off: 335744 PCM samples identical. First run slightly different and retained.",
+    "settings": "EC/NS/AGC true; 48k mono track; 16k AudioContext; 10ms track latency. Real input capabilities equal across cases; AVFoundation modes Standard.",
+    "ducking": "37.66183% -> 3.76618% -> restored; actual VolumeController used",
+    "limitation": "Isolated actual modules, not two packaged app builds; fake input excludes physical acoustic AEC; no historical ASR service snapshot"
+  },
+  "fixTradeoffs": [
+    "Only non-speech frames raise the noise estimate; sustained loud noise can keep ASR active longer because this remains an energy-based VAD.",
+    "Retain up to 50 200ms chunks (~320kB) after speech resumes during finalization; explicit error on overflow instead of silent truncation.",
+    "On unlock, release microphone and restore volume immediately; flush queued utterance through a following ASR connection before onDone."
+  ],
+  "manualAcceptance": [
+    "Same real microphone and input mode, ordinary and locked dictation; long phrase, short pause and immediate next phrase, unlock immediately after speech.",
+    "Verify macOS and Windows microphone release and volume restoration, including cancel and failure.",
+    "In a suitable private environment verify speaker playback plus dictation: output remains attenuated without missing words; no speaker test was performed here."
+  ],
+  "sha256": {
+    "before-0.wav": "557bf09fcf67cca86c7b51c728fa97363650f2bdd43807e4bd007a113e8f56b6",
+    "0.4.2-0.wav": "557bf09fcf67cca86c7b51c728fa97363650f2bdd43807e4bd007a113e8f56b6",
+    "first.wav": "cb3a400b1b74f21e620aa6aa59a9b8b6e7855777d7b176d6b28b450c5585ded6",
+    "after-0.wav": "268f8bfcd608f7822c82c69873fa270bed56c6f78c29889ab6819a9bfb041de4",
+    "after-1.wav": "333fa9b1f083e298d4bf4fa565bf62c00780d01461202a8b0e5e5db1acf588b0",
+    "second.wav": "ab530f60c94f94c12e1b5e78fcccadf4f9d0df96ffb5bf142c590977b556c01a"
+  }
+}

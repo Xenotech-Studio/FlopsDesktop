@@ -24,6 +24,7 @@ const CHUNK_BYTES = 6400; // 200ms @ 16k/16bit/mono
 const VAD_SILENCE_MS = 1500; // 说话后静音多久收束当前 ASR 段
 const VAD_MIN_SPEECH_RMS = 0.008; // 说话判定绝对下限（防 AGC 把底噪抬过自适应阈值误判成说话）
 const VAD_SPEECH_MULT = 3.2; // 自适应说话阈值 = 底噪 RMS × 此倍数
+const MAX_BUFFERED_CHUNKS = 50; // 10s @ 200ms; fail explicitly instead of silently dropping speech
 const VAD_PREROLL_CHUNKS = 2; // 开段前保留的 200ms 片数，补回 openLeg 之前的字头
 // 底噪种子：让初始阈值恰好落在 VAD_MIN_SPEECH_RMS，避免冷启动第一帧恰是说话时把底噪抬过头
 // 反而漏掉字头（随后底噪会在真实静音期自适应下探）。
@@ -173,7 +174,8 @@ export class VoiceDictationSession {
     this._speaking = false; // VAD 当前判定：说话中
     this._silenceMs = 0; // 说话后累计静音时长
     this._noiseFloor = 0; // 自适应底噪 RMS（0=未初始化）
-    this._preroll = []; // idle 期最近的 200ms 片，开段时冲刷补字头
+    this._preroll = []; // idle 期预录；finalizing 时保留下一句，直到上一段定稿
+    this._nextSpeech = false;
   }
 
   async start() {
@@ -258,13 +260,17 @@ export class VoiceDictationSession {
         // 有在识别的一段:发 finish 等它最后一帧,done 时因 _finalizingSession 走 onDone。
         // 若已在 finalizing（解锁前刚好静音收束中），finish 早发过,别重发,只等 done。
         if (this._leg === 'active') {
+          this._flushCarry();
+          if (this.state === 'closed') return;
           if (this._wsReady) {
-            this._flushCarry();
             this._wsSendJson({ type: 'finish' });
           } else if (this._ws) {
             this._finishQueued = true;
           }
         }
+        // Already finalizing: the carry belongs to the next utterance.
+        if (this._leg === 'finalizing' && this._nextSpeech) this._flushCarry();
+        if (this.state === 'closed') return;
         this._leg = 'finalizing';
         this._doneTimer = setTimeout(() => this._finishContinuous(), 8000);
       } else {
@@ -276,8 +282,9 @@ export class VoiceDictationSession {
 
     this.state = 'finalizing';
     if (!this._ws) { this._finish(); return; }
+    this._flushCarry();
+    if (this.state === 'closed') return;
     if (this._wsReady) {
-      this._flushCarry();
       this._wsSendJson({ type: 'finish' });
     } else if (this._ws) {
       // 还没 ready 就停:等 ready 回调里补发(见 _onWsMessage)
@@ -306,6 +313,7 @@ export class VoiceDictationSession {
     this.lastText = '';
     this._speaking = false; // 逼 VAD 重新做说话起点检测
     this._silenceMs = 0;
+    this._nextSpeech = false;
     this._preroll = []; // 丢掉旧字头,避免把已发音频重识别
     this._byteCarry = new Uint8Array(0);
   }
@@ -385,7 +393,8 @@ export class VoiceDictationSession {
       for (const buf of this._pendingBeforeReady) this._ws?.send(buf);
       this._pendingBeforeReady = [];
       if (this._finishQueued) {
-        this._flushCarry();
+        // The completed segment's carry was queued before its boundary.
+        // The current carry may already belong to the following utterance.
         this._wsSendJson({ type: 'finish' });
         this._finishQueued = false;
       }
@@ -399,9 +408,7 @@ export class VoiceDictationSession {
       return;
     }
     if (msg.type === 'done') {
-      if (this._finalizingSession) {
-        this._finishContinuous();
-      } else if (this.continuous) {
+      if (this.continuous) {
         this._completeLeg();
       } else {
         this._finish();
@@ -487,16 +494,20 @@ export class VoiceDictationSession {
 
   _sendAudio(arrayBuffer) {
     if (this.continuous && this._leg !== 'active') {
-      // 段未开（idle）或已发 finish（finalizing）:不入 WS,只滚动留最近几片补字头
+      // Once speech resumes during finalization, retain the entire next utterance,
+      // including when it finishes before the previous ASR result arrives.
+      if (this._nextSpeech && this._preroll.length >= MAX_BUFFERED_CHUNKS) {
+        this._fail('听写定稿超时，录音已停止，请重试'); return;
+      }
       this._preroll.push(arrayBuffer);
-      if (this._preroll.length > VAD_PREROLL_CHUNKS) this._preroll.shift();
+      if (!this._nextSpeech && this._preroll.length > VAD_PREROLL_CHUNKS) this._preroll.shift();
       return;
     }
     if (this._wsReady && this._ws?.readyState === WebSocket.OPEN) {
       if (this._ws.bufferedAmount > 320000) { this._fail('听写网络拥塞，录音已停止'); return; }
       this._ws.send(arrayBuffer);
     } else {
-      if (this._pendingBeforeReady.length >= 50) { this._fail('听写服务未就绪，录音已停止'); return; }
+      if (this._pendingBeforeReady.length >= MAX_BUFFERED_CHUNKS) { this._fail('听写服务未就绪，录音已停止'); return; }
       this._pendingBeforeReady.push(arrayBuffer);
     }
   }
@@ -520,12 +531,14 @@ export class VoiceDictationSession {
     const rms = Math.sqrt(sum / n);
     const chunkMs = (n / (sampleRate || TARGET_SAMPLE_RATE)) * 1000;
 
-    // 自适应底噪:安静时快速贴近当前 RMS,有声时极慢上抬(跟持续背景又不被说话带偏)
+    // 自适应底噪:安静时快速下探，只用低于语音阈值的帧缓慢上抬
     if (this._noiseFloor <= 0) {
       this._noiseFloor = VAD_NOISE_SEED;
     } else if (rms < this._noiseFloor) {
       this._noiseFloor = this._noiseFloor * 0.9 + rms * 0.1;
-    } else {
+    } else if (rms < Math.max(VAD_MIN_SPEECH_RMS, this._noiseFloor * VAD_SPEECH_MULT)) {
+      // Do not learn detected speech as background noise: that raises the
+      // threshold above an ongoing phrase and eventually truncates it.
       this._noiseFloor = this._noiseFloor * 0.995 + rms * 0.005;
     }
     const speechThreshold = Math.max(VAD_MIN_SPEECH_RMS, this._noiseFloor * VAD_SPEECH_MULT);
@@ -546,6 +559,8 @@ export class VoiceDictationSession {
       }
     }
 
+    if (this._speaking && this._leg === 'finalizing') this._nextSpeech = true;
+
     // 段驱动:说话且当前无段→开段;静音落定且段在识别→收束定稿
     if (this._speaking && this._leg === 'idle') {
       this._openLeg();
@@ -564,6 +579,7 @@ export class VoiceDictationSession {
     // preroll(说话前最近几片)先入待发队列,ready 后随其它音频一起冲刷,补回字头
     this._pendingBeforeReady = this._preroll.slice();
     this._preroll = [];
+    this._nextSpeech = false;
     this._openWebSocket();
     try {
       this.onSegmentStart();
@@ -576,8 +592,9 @@ export class VoiceDictationSession {
   _finalizeLeg() {
     if (this._leg !== 'active') return;
     // 先趁 _leg 还是 active 把尾巴冲进 WS（改 finalizing 后 _sendAudio 会改路由到 preroll），再发 finish
+    this._flushCarry();
+    if (this.state === 'closed') return;
     if (this._wsReady) {
-      this._flushCarry();
       this._wsSendJson({ type: 'finish' });
     } else if (this._ws) {
       this._finishQueued = true;
@@ -595,6 +612,8 @@ export class VoiceDictationSession {
       clearTimeout(this._legDoneTimer);
       this._legDoneTimer = null;
     }
+    const hasNext = this._nextSpeech;
+    if (this._finalizingSession && !hasNext) { this._finishContinuous(); return; }
     const text = this.lastText;
     this._closeLegWs();
     this._leg = 'idle';
@@ -605,7 +624,16 @@ export class VoiceDictationSession {
       /* store 回调抛错不影响管线 */
     }
     // 掉线场景可能仍在说话:立刻重开段续接(preroll 补字头)
-    if (this._speaking && this._micLive && this.state === 'recording') this._openLeg();
+    if (this.state === 'closed') return;
+    if (hasNext || (this._speaking && this._micLive && this.state === 'recording')) {
+      this._openLeg();
+      // Unlock may have stopped capture while this utterance was queued.
+      if (this._finalizingSession) {
+        clearTimeout(this._doneTimer);
+        this._doneTimer = null;
+        this._finalizeLeg();
+      }
+    }
   }
 
   /** 只关当前段的 WS(不动麦克风),用于段切换/收束 */
@@ -674,6 +702,7 @@ export class VoiceDictationSession {
     this._micLive = false;
     this._leg = 'idle';
     this._preroll = [];
+    this._nextSpeech = false;
     this._stopCapture(true).catch(() => {});
     const ws = this._ws;
     this._ws = null;
