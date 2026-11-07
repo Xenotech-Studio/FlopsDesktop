@@ -1,0 +1,1647 @@
+{
+  "date": "2026-11-07T16:10:04.273Z",
+  "baseline": "31262db",
+  "status": "validated_with_continuous_VAD_limitation",
+  "conclusion": "Windows 存在同类 AEC 抑制：更小声输入下，AEC 开且应用内页面播放时采集 RMS 明显下降，直接送真实 Flops ASR 的目标句三轮均不完整；关闭 AEC 或静音页面恢复主要人声内容。源静音修复在 Windows 生效，但本次极小声压力输入经连续 VAD 后三组均漏传目标句，不能声称修复覆盖所有小声/连续听写边界。",
+  "environment": {
+    "platform": "win32",
+    "os": "10.0.26200",
+    "electron": "45.0.0",
+    "chromium": "156.0.8078.48"
+  },
+  "method": {
+    "input": {
+      "voiceRms": 0.002,
+      "voiceStart": 0.8,
+      "voiceEnd": 5.1134375,
+      "referenceRms": 0.08,
+      "echoScaleBefore": 0.1,
+      "echoScaleAfter": 0.005,
+      "transitionSeconds": 0.035,
+      "text": "Please remember to bring the blue notebook to our meeting tomorrow morning."
+    },
+    "tts": "Microsoft Zira Desktop (voice), Microsoft David Desktop (background), System.Speech SetOutputToWaveFile; no acoustic input",
+    "capture": "Chromium fake-device WAV feeds real getUserMedia processing. Actual VoiceDictationSession._openBrowserPipeline at 16 kHz; PCM tapped at _pushPcm before VAD.",
+    "reference": "Actual separate Electron WebContentsView Audio element; isCurrentlyAudible true before capture. Same primitive as cobrowser, not full application UI.",
+    "silence": "All active render endpoints muted and verified before playback. Default scalar manually set to original * 0.05 while muted, because production controller intentionally skips muted endpoints. Close playback before restoring original mute and scalar.",
+    "metric": "RMS over injected voice window .8 to 5.1134375 seconds; includes residual synthetic echo, not isolated clean voice RMS.",
+    "controls": "Same synthetic WAV, AEC on/off only; noise suppression and AGC stay on. Fixed condition uses actual DictationTabAudio. No macOS source changes.",
+    "limitations": [
+      "Synthetic input, one Windows machine/default endpoint, English TTS; not a physical microphone or all Windows hardware survey.",
+      "No direct access to internal AEC reference signal; causal interpretation comes from controlled AEC/mute comparison.",
+      "Nine initial trials call production browser capture pipeline directly; separate bridge trials exercise actual _openCapture / _stopCapture through production preload and registerSystemVolume.",
+      "Some ASR results include residual background English from the deliberately identical injected microphone WAV. Target-sentence completeness and extra background are reported separately; page mute does not edit the injected WAV.",
+      "Extreme-quiet VAD transport is an offline replay of actual production VAD with immediate deterministic ready/done responses, not a full live authenticated renderer session. Cloud recognition of the resulting PCM is real."
+    ],
+    "asr": "Actual Flops /api/ws/asr endpoint via current local runtime login session, credentials only in memory. Replay synthetic pre-VAD capture and production VoiceDictationSession continuous VAD transport PCM, 200 ms packets in real time. No alternative recognizer used for acceptance."
+  },
+  "trials": [
+    {
+      "mode": "aec-on",
+      "trial": "1",
+      "rms": 0.014652023546214313,
+      "peak": 0.11297607421875,
+      "seconds": 8.208,
+      "settings": {
+        "autoGainControl": true,
+        "channelCount": 1,
+        "deviceId": "default",
+        "echoCancellation": true,
+        "groupId": "84f156583b0cf6c9bfbc257954d14a02581bf1ecaf2c01d4c35d271d37c92683",
+        "latency": 0.01,
+        "noiseSuppression": true,
+        "sampleRate": 48000,
+        "sampleSize": 16,
+        "voiceIsolation": false
+      },
+      "audibleBefore": true,
+      "mutedDuring": false,
+      "newTabMuted": false,
+      "tabRestored": true,
+      "newTabRestored": true,
+      "userMutePreserved": true,
+      "outputsRestored": true,
+      "volume": [
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        },
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        },
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        }
+      ]
+    },
+    {
+      "mode": "aec-on",
+      "trial": "2",
+      "rms": 0.013138231181858265,
+      "peak": 0.096343994140625,
+      "seconds": 8.208,
+      "settings": {
+        "autoGainControl": true,
+        "channelCount": 1,
+        "deviceId": "default",
+        "echoCancellation": true,
+        "groupId": "18b5bed5bf8aa2c9f38ab52114e9a60b6317d26121f39d3df133f9d3663e6100",
+        "latency": 0.01,
+        "noiseSuppression": true,
+        "sampleRate": 48000,
+        "sampleSize": 16,
+        "voiceIsolation": false
+      },
+      "audibleBefore": true,
+      "mutedDuring": false,
+      "newTabMuted": false,
+      "tabRestored": true,
+      "newTabRestored": true,
+      "userMutePreserved": true,
+      "outputsRestored": true,
+      "volume": [
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        },
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        },
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        }
+      ]
+    },
+    {
+      "mode": "aec-on",
+      "trial": "3",
+      "rms": 0.01313823088245378,
+      "peak": 0.096343994140625,
+      "seconds": 8.208,
+      "settings": {
+        "autoGainControl": true,
+        "channelCount": 1,
+        "deviceId": "default",
+        "echoCancellation": true,
+        "groupId": "cef18f09b17b978571049c282acc5bf0fb60b2138efac5d9e185dcdaef53b566",
+        "latency": 0.01,
+        "noiseSuppression": true,
+        "sampleRate": 48000,
+        "sampleSize": 16,
+        "voiceIsolation": false
+      },
+      "audibleBefore": true,
+      "mutedDuring": false,
+      "newTabMuted": false,
+      "tabRestored": true,
+      "newTabRestored": true,
+      "userMutePreserved": true,
+      "outputsRestored": true,
+      "volume": [
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        },
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        },
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        }
+      ]
+    },
+    {
+      "mode": "aec-off",
+      "trial": "1",
+      "rms": 0.03820699795266298,
+      "peak": 0.270111083984375,
+      "seconds": 8.184,
+      "settings": {
+        "autoGainControl": true,
+        "channelCount": 1,
+        "deviceId": "default",
+        "echoCancellation": false,
+        "groupId": "3786acabbbb77ee6e46f0758940d029dcba93644c12fba62159b56cb659bb761",
+        "latency": 0.01,
+        "noiseSuppression": true,
+        "sampleRate": 48000,
+        "sampleSize": 16,
+        "voiceIsolation": false
+      },
+      "audibleBefore": true,
+      "mutedDuring": false,
+      "newTabMuted": false,
+      "tabRestored": true,
+      "newTabRestored": true,
+      "userMutePreserved": true,
+      "outputsRestored": true,
+      "volume": [
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        },
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        },
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        }
+      ]
+    },
+    {
+      "mode": "aec-off",
+      "trial": "2",
+      "rms": 0.03820699795266298,
+      "peak": 0.270111083984375,
+      "seconds": 8.184,
+      "settings": {
+        "autoGainControl": true,
+        "channelCount": 1,
+        "deviceId": "default",
+        "echoCancellation": false,
+        "groupId": "87f2aa17dea2d3cfa0a8ef97f7e246722812f8e92282cbf4122a33cb6d1ba0be",
+        "latency": 0.01,
+        "noiseSuppression": true,
+        "sampleRate": 48000,
+        "sampleSize": 16,
+        "voiceIsolation": false
+      },
+      "audibleBefore": true,
+      "mutedDuring": false,
+      "newTabMuted": false,
+      "tabRestored": true,
+      "newTabRestored": true,
+      "userMutePreserved": true,
+      "outputsRestored": true,
+      "volume": [
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        },
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        },
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        }
+      ]
+    },
+    {
+      "mode": "aec-off",
+      "trial": "3",
+      "rms": 0.03820699795266298,
+      "peak": 0.270111083984375,
+      "seconds": 8.184,
+      "settings": {
+        "autoGainControl": true,
+        "channelCount": 1,
+        "deviceId": "default",
+        "echoCancellation": false,
+        "groupId": "31d3d07605a5a91cb57cdd2dad8b0211b61f504fb10e7210d5cca1fd6a279dea",
+        "latency": 0.01,
+        "noiseSuppression": true,
+        "sampleRate": 48000,
+        "sampleSize": 16,
+        "voiceIsolation": false
+      },
+      "audibleBefore": true,
+      "mutedDuring": false,
+      "newTabMuted": false,
+      "tabRestored": true,
+      "newTabRestored": true,
+      "userMutePreserved": true,
+      "outputsRestored": true,
+      "volume": [
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        },
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        },
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        }
+      ]
+    },
+    {
+      "mode": "fixed",
+      "trial": "1",
+      "rms": 0.04146789284107668,
+      "peak": 0.277191162109375,
+      "seconds": 8.208,
+      "settings": {
+        "autoGainControl": true,
+        "channelCount": 1,
+        "deviceId": "default",
+        "echoCancellation": true,
+        "groupId": "e8fe581a98d78ef3d4ef03c26572d51da701f6fef8cb03951ab60a6997434ad2",
+        "latency": 0.01,
+        "noiseSuppression": true,
+        "sampleRate": 48000,
+        "sampleSize": 16,
+        "voiceIsolation": false
+      },
+      "audibleBefore": true,
+      "mutedDuring": true,
+      "newTabMuted": true,
+      "tabRestored": true,
+      "newTabRestored": true,
+      "userMutePreserved": true,
+      "outputsRestored": true,
+      "volume": [
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        },
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        },
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        }
+      ]
+    },
+    {
+      "mode": "fixed",
+      "trial": "2",
+      "rms": 0.04119904381742331,
+      "peak": 0.276336669921875,
+      "seconds": 8.2,
+      "settings": {
+        "autoGainControl": true,
+        "channelCount": 1,
+        "deviceId": "default",
+        "echoCancellation": true,
+        "groupId": "a811b4bfba53d214f7ceeeefd14ba53b95d9544183c932108c535350c856bd19",
+        "latency": 0.01,
+        "noiseSuppression": true,
+        "sampleRate": 48000,
+        "sampleSize": 16,
+        "voiceIsolation": false
+      },
+      "audibleBefore": true,
+      "mutedDuring": true,
+      "newTabMuted": true,
+      "tabRestored": true,
+      "newTabRestored": true,
+      "userMutePreserved": true,
+      "outputsRestored": true,
+      "volume": [
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        },
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        },
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        }
+      ]
+    },
+    {
+      "mode": "fixed",
+      "trial": "3",
+      "rms": 0.04119904381742331,
+      "peak": 0.276336669921875,
+      "seconds": 8.208,
+      "settings": {
+        "autoGainControl": true,
+        "channelCount": 1,
+        "deviceId": "default",
+        "echoCancellation": true,
+        "groupId": "c80e61e13e2483cc07186c15ccb772b004fe5ad41cd1a6717a9f2c2a44f250cf",
+        "latency": 0.01,
+        "noiseSuppression": true,
+        "sampleRate": 48000,
+        "sampleSize": 16,
+        "voiceIsolation": false
+      },
+      "audibleBefore": true,
+      "mutedDuring": true,
+      "newTabMuted": true,
+      "tabRestored": true,
+      "newTabRestored": true,
+      "userMutePreserved": true,
+      "outputsRestored": true,
+      "volume": [
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        },
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        },
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        }
+      ]
+    }
+  ],
+  "regression": {
+    "nodeTests": {
+      "passed": 34,
+      "failed": 0,
+      "command": "node --test scripts/test-system-volume.cjs scripts/test-windows-system-volume.cjs scripts/test-dictation-tab-audio.cjs scripts/test-dictation-integrity.cjs scripts/test-voice-capture-packaging.cjs"
+    },
+    "backendChecks": "pytest and both golden harnesses blocked before test execution: redis-server missing; test database isolation was not bypassed.",
+    "productionWindowsHelper": {
+      "results": [
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896
+        },
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896
+        },
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896
+        }
+      ],
+      "restored": true
+    }
+  },
+  "productionChanges": "none; Windows mute implementation gap not observed",
+  "asr": {
+    "date": "2026-11-07T16:16:31.553Z",
+    "server": "https://flops.xenotech.studio",
+    "engine": "Flops /api/ws/asr (production backend)",
+    "results": [
+      {
+        "stem": "aec-on-1",
+        "capture": {
+          "text": "Please remember to bring the blue notebook to our meeting tomorrow morning.  There are many interesting.",
+          "seconds": 8.208,
+          "done": true,
+          "targetComplete": true
+        },
+        "transport": [
+          {
+            "text": "Please remember to bring the blue notebook to our meeting tomorrow morning.",
+            "seconds": 5.184,
+            "done": true,
+            "targetComplete": true
+          },
+          {
+            "text": "There are many interesting.",
+            "seconds": 1.824,
+            "done": true,
+            "targetComplete": false
+          }
+        ],
+        "transportTargetComplete": true
+      },
+      {
+        "stem": "aec-on-2",
+        "capture": {
+          "text": "Please remember to bring the blue notebook to our meeting tomorrow morning.",
+          "seconds": 8.208,
+          "done": true,
+          "targetComplete": true
+        },
+        "transport": [
+          {
+            "text": "Please remember to bring the blue notebook to our meeting tomorrow morning.",
+            "seconds": 5.184,
+            "done": true,
+            "targetComplete": true
+          },
+          {
+            "text": "",
+            "seconds": 0.624,
+            "done": true,
+            "targetComplete": false
+          }
+        ],
+        "transportTargetComplete": true
+      },
+      {
+        "stem": "aec-on-3",
+        "capture": {
+          "text": "Please remember to bring the blue notebook to our meeting tomorrow morning.",
+          "seconds": 8.208,
+          "done": true,
+          "targetComplete": true
+        },
+        "transport": [
+          {
+            "text": "Please remember to bring the blue notebook to our meeting tomorrow morning.",
+            "seconds": 5.192,
+            "done": true,
+            "targetComplete": true
+          },
+          {
+            "text": "",
+            "seconds": 0.616,
+            "done": true,
+            "targetComplete": false
+          }
+        ],
+        "transportTargetComplete": true
+      },
+      {
+        "stem": "aec-off-1",
+        "capture": {
+          "text": "Please remember to bring the blue notebook to our meeting tomorrow morning.  There are many interesting.",
+          "seconds": 8.184,
+          "done": true,
+          "targetComplete": true
+        },
+        "transport": [
+          {
+            "text": "Please remember to bring the blue notebook to our meeting tomorrow morning.  There are many interesting.",
+            "seconds": 7.784,
+            "done": true,
+            "targetComplete": true
+          }
+        ],
+        "transportTargetComplete": true
+      },
+      {
+        "stem": "aec-off-2",
+        "capture": {
+          "text": "Please remember to bring the blue notebook to our meeting tomorrow morning.  There are many interesting.",
+          "seconds": 8.184,
+          "done": true,
+          "targetComplete": true
+        },
+        "transport": [
+          {
+            "text": "Please remember to bring the blue notebook to our meeting tomorrow morning.  There are many interesting.",
+            "seconds": 7.784,
+            "done": true,
+            "targetComplete": true
+          }
+        ],
+        "transportTargetComplete": true
+      },
+      {
+        "stem": "aec-off-3",
+        "capture": {
+          "text": "Please remember to bring the blue notebook to our meeting tomorrow morning.  There are many interesting.",
+          "seconds": 8.184,
+          "done": true,
+          "targetComplete": true
+        },
+        "transport": [
+          {
+            "text": "Please remember to bring the blue notebook to our meeting tomorrow morning.  There are many interesting.",
+            "seconds": 7.784,
+            "done": true,
+            "targetComplete": true
+          }
+        ],
+        "transportTargetComplete": true
+      },
+      {
+        "stem": "fixed-1",
+        "capture": {
+          "text": "Please remember to bring the blue notebook to our meeting tomorrow morning.  There are many interesting.",
+          "seconds": 8.208,
+          "done": true,
+          "targetComplete": true
+        },
+        "transport": [
+          {
+            "text": "Please remember to bring the blue notebook to our meeting tomorrow morning.  There are many interesting.",
+            "seconds": 7.808,
+            "done": true,
+            "targetComplete": true
+          }
+        ],
+        "transportTargetComplete": true
+      },
+      {
+        "stem": "fixed-2",
+        "capture": {
+          "text": "Please remember to bring the blue notebook to our meeting tomorrow morning.  There are many interesting.",
+          "seconds": 8.2,
+          "done": true,
+          "targetComplete": true
+        },
+        "transport": [
+          {
+            "text": "Please remember to bring the blue notebook to our meeting tomorrow morning.  There are many interesting.",
+            "seconds": 7.8,
+            "done": true,
+            "targetComplete": true
+          }
+        ],
+        "transportTargetComplete": true
+      },
+      {
+        "stem": "fixed-3",
+        "capture": {
+          "text": "Please remember to bring the blue notebook to our meeting tomorrow morning.  There are many interesting.",
+          "seconds": 8.208,
+          "done": true,
+          "targetComplete": true
+        },
+        "transport": [
+          {
+            "text": "Please remember to bring the blue notebook to our meeting tomorrow morning.  There are many interesting.",
+            "seconds": 7.808,
+            "done": true,
+            "targetComplete": true
+          }
+        ],
+        "transportTargetComplete": true
+      }
+    ]
+  },
+  "bridgeTrials": [
+    {
+      "mode": "aec-on",
+      "rms": 0.017445430917988815,
+      "bridgeEvents": [
+        {
+          "active": true,
+          "time": 1794067771483
+        },
+        {
+          "active": false,
+          "time": 1794067779962
+        },
+        {
+          "active": false,
+          "time": 1794067780263
+        },
+        {
+          "active": false,
+          "time": 1794067780379
+        },
+        {
+          "active": false,
+          "time": 1794067780463
+        }
+      ],
+      "mutedDuring": false,
+      "newTabMuted": false,
+      "tabRestored": true,
+      "newTabRestored": true,
+      "userMutePreserved": true,
+      "released": {
+        "ok": true
+      },
+      "outputsRestored": true,
+      "volume": [
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        },
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        },
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        }
+      ]
+    },
+    {
+      "mode": "aec-off",
+      "rms": 0.038207002012101796,
+      "bridgeEvents": [
+        {
+          "active": true,
+          "time": 1794067786690
+        },
+        {
+          "active": false,
+          "time": 1794067795161
+        },
+        {
+          "active": false,
+          "time": 1794067795754
+        },
+        {
+          "active": false,
+          "time": 1794067795913
+        },
+        {
+          "active": false,
+          "time": 1794067796134
+        }
+      ],
+      "mutedDuring": false,
+      "newTabMuted": false,
+      "tabRestored": true,
+      "newTabRestored": true,
+      "userMutePreserved": true,
+      "released": {
+        "ok": true
+      },
+      "outputsRestored": true,
+      "volume": [
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        },
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        },
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        }
+      ]
+    },
+    {
+      "mode": "fixed",
+      "rms": 0.04119904381742331,
+      "bridgeEvents": [
+        {
+          "active": true,
+          "time": 1794067705504
+        },
+        {
+          "active": false,
+          "time": 1794067713955
+        },
+        {
+          "active": false,
+          "time": 1794067714626
+        },
+        {
+          "active": false,
+          "time": 1794067714851
+        },
+        {
+          "active": false,
+          "time": 1794067715093
+        }
+      ],
+      "mutedDuring": true,
+      "newTabMuted": true,
+      "tabRestored": true,
+      "newTabRestored": true,
+      "userMutePreserved": true,
+      "released": {
+        "ok": true
+      },
+      "outputsRestored": true,
+      "volume": [
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        },
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        },
+        {
+          "before": 0.1300000101327896,
+          "during": 0.0065000057220458984,
+          "after": 0.1300000101327896,
+          "muted": false
+        }
+      ]
+    }
+  ],
+  "reproduce": {
+    "prepare": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-windows-aec.ps1 -EvidenceDir <directory>",
+    "capture": "node_modules/electron/dist/electron.exe scripts/probe-windows-cobrowser-aec.cjs <directory> <aec-on|aec-off|fixed> <trial> --user-data-dir=<unique TEMP/flops-probe-... directory>",
+    "replay": "node scripts/replay-windows-aec-asr.cjs <directory> [capture-stem ...] [--reuse-capture]",
+    "quiet": "python scripts/fixtures/windows-aec-audio.py <directory> 0.0005 (then capture and replay in a separate evidence directory)",
+    "requirements": "Windows desktop, System.Speech David/Zira voices, ffmpeg, Python, Visual Studio C++ tools, repository Node dependencies, logged-in local Flops runtime for ASR"
+  },
+  "quiet": {
+    "input": {
+      "voiceRms": 0.0005,
+      "voiceStart": 0.8,
+      "voiceEnd": 5.1134375,
+      "referenceRms": 0.08,
+      "echoScaleBefore": 0.1,
+      "echoScaleAfter": 0.005,
+      "transitionSeconds": 0.035,
+      "text": "Please remember to bring the blue notebook to our meeting tomorrow morning."
+    },
+    "trials": [
+      {
+        "mode": "aec-on",
+        "trial": "1",
+        "rms": 0.008858371150033306,
+        "peak": 0.093109130859375,
+        "seconds": 8.176,
+        "settings": {
+          "autoGainControl": true,
+          "channelCount": 1,
+          "deviceId": "default",
+          "echoCancellation": true,
+          "groupId": "ea1e1d3addea5f955c1fef8188633068fe384d8351bd46e2938ec7d9ecf0ef4e",
+          "latency": 0.01,
+          "noiseSuppression": true,
+          "sampleRate": 48000,
+          "sampleSize": 16,
+          "voiceIsolation": false
+        },
+        "audibleBefore": true,
+        "mutedDuring": false,
+        "newTabMuted": false,
+        "tabRestored": true,
+        "newTabRestored": true,
+        "userMutePreserved": true,
+        "outputsRestored": true,
+        "bridgeEvents": [
+          {
+            "active": true,
+            "time": 1794067970346
+          },
+          {
+            "active": false,
+            "time": 1794067979366
+          },
+          {
+            "active": false,
+            "time": 1794067980849
+          },
+          {
+            "active": false,
+            "time": 1794067980908
+          },
+          {
+            "active": false,
+            "time": 1794067980969
+          }
+        ],
+        "volume": [
+          {
+            "before": 0.1300000101327896,
+            "during": 0.0065000057220458984,
+            "after": 0.1300000101327896,
+            "muted": false
+          },
+          {
+            "before": 0.1300000101327896,
+            "during": 0.0065000057220458984,
+            "after": 0.1300000101327896,
+            "muted": false
+          },
+          {
+            "before": 0.1300000101327896,
+            "during": 0.0065000057220458984,
+            "after": 0.1300000101327896,
+            "muted": false
+          }
+        ]
+      },
+      {
+        "mode": "aec-on",
+        "trial": "2",
+        "rms": 0.001729025452307236,
+        "peak": 0.018890380859375,
+        "seconds": 8.192,
+        "settings": {
+          "autoGainControl": true,
+          "channelCount": 1,
+          "deviceId": "default",
+          "echoCancellation": true,
+          "groupId": "d94de4a2429171c0459986dab01f78cf88250687d45d1725c1772cc0558a0a29",
+          "latency": 0.01,
+          "noiseSuppression": true,
+          "sampleRate": 48000,
+          "sampleSize": 16,
+          "voiceIsolation": false
+        },
+        "audibleBefore": true,
+        "mutedDuring": false,
+        "newTabMuted": false,
+        "tabRestored": true,
+        "newTabRestored": true,
+        "userMutePreserved": true,
+        "outputsRestored": true,
+        "bridgeEvents": [
+          {
+            "active": true,
+            "time": 1794068163032
+          },
+          {
+            "active": false,
+            "time": 1794068171532
+          },
+          {
+            "active": false,
+            "time": 1794068172022
+          },
+          {
+            "active": false,
+            "time": 1794068172224
+          },
+          {
+            "active": false,
+            "time": 1794068172383
+          }
+        ],
+        "volume": [
+          {
+            "before": 0.1300000101327896,
+            "during": 0.0065000057220458984,
+            "after": 0.1300000101327896,
+            "muted": false
+          },
+          {
+            "before": 0.1300000101327896,
+            "during": 0.0065000057220458984,
+            "after": 0.1300000101327896,
+            "muted": false
+          },
+          {
+            "before": 0.1300000101327896,
+            "during": 0.0065000057220458984,
+            "after": 0.1300000101327896,
+            "muted": false
+          }
+        ]
+      },
+      {
+        "mode": "aec-on",
+        "trial": "3",
+        "rms": 0.0018691570223629487,
+        "peak": 0.021881103515625,
+        "seconds": 8.208,
+        "settings": {
+          "autoGainControl": true,
+          "channelCount": 1,
+          "deviceId": "default",
+          "echoCancellation": true,
+          "groupId": "d7637eeea2b54b758d54f7f1c8501ede8ad6cd457907fbc6af2cc00399311b05",
+          "latency": 0.01,
+          "noiseSuppression": true,
+          "sampleRate": 48000,
+          "sampleSize": 16,
+          "voiceIsolation": false
+        },
+        "audibleBefore": true,
+        "mutedDuring": false,
+        "newTabMuted": false,
+        "tabRestored": true,
+        "newTabRestored": true,
+        "userMutePreserved": true,
+        "outputsRestored": true,
+        "bridgeEvents": [
+          {
+            "active": true,
+            "time": 1794068222941
+          },
+          {
+            "active": false,
+            "time": 1794068231440
+          },
+          {
+            "active": false,
+            "time": 1794068232119
+          },
+          {
+            "active": false,
+            "time": 1794068232297
+          },
+          {
+            "active": false,
+            "time": 1794068232601
+          }
+        ],
+        "volume": [
+          {
+            "before": 0.1300000101327896,
+            "during": 0.0065000057220458984,
+            "after": 0.1300000101327896,
+            "muted": false
+          },
+          {
+            "before": 0.1300000101327896,
+            "during": 0.0065000057220458984,
+            "after": 0.1300000101327896,
+            "muted": false
+          },
+          {
+            "before": 0.1300000101327896,
+            "during": 0.0065000057220458984,
+            "after": 0.1300000101327896,
+            "muted": false
+          }
+        ]
+      },
+      {
+        "mode": "aec-off",
+        "trial": "1",
+        "rms": 0.01214323597225259,
+        "peak": 0.13238525390625,
+        "seconds": 8.184,
+        "settings": {
+          "autoGainControl": true,
+          "channelCount": 1,
+          "deviceId": "default",
+          "echoCancellation": false,
+          "groupId": "616261b8c5154c2e94ab72cd947150d37085ca1c063fefadbd33facbd6630739",
+          "latency": 0.01,
+          "noiseSuppression": true,
+          "sampleRate": 48000,
+          "sampleSize": 16,
+          "voiceIsolation": false
+        },
+        "audibleBefore": true,
+        "mutedDuring": false,
+        "newTabMuted": false,
+        "tabRestored": true,
+        "newTabRestored": true,
+        "userMutePreserved": true,
+        "outputsRestored": true,
+        "bridgeEvents": [
+          {
+            "active": true,
+            "time": 1794067985822
+          },
+          {
+            "active": false,
+            "time": 1794067994246
+          },
+          {
+            "active": false,
+            "time": 1794068001234
+          },
+          {
+            "active": false,
+            "time": 1794068001289
+          },
+          {
+            "active": false,
+            "time": 1794068001345
+          }
+        ],
+        "volume": [
+          {
+            "before": 0.1300000101327896,
+            "during": 0.0065000057220458984,
+            "after": 0.1300000101327896,
+            "muted": false
+          },
+          {
+            "before": 0.1300000101327896,
+            "during": 0.0065000057220458984,
+            "after": 0.1300000101327896,
+            "muted": false
+          },
+          {
+            "before": 0.1300000101327896,
+            "during": 0.0065000057220458984,
+            "after": 0.1300000101327896,
+            "muted": false
+          }
+        ]
+      },
+      {
+        "mode": "aec-off",
+        "trial": "2",
+        "rms": 0.012143389311909267,
+        "peak": 0.13238525390625,
+        "seconds": 8.2,
+        "settings": {
+          "autoGainControl": true,
+          "channelCount": 1,
+          "deviceId": "default",
+          "echoCancellation": false,
+          "groupId": "185b80acfbf80571493a9ec24adf377d9dd9228e7c7465b738b641d666e01bbd",
+          "latency": 0.01,
+          "noiseSuppression": true,
+          "sampleRate": 48000,
+          "sampleSize": 16,
+          "voiceIsolation": false
+        },
+        "audibleBefore": true,
+        "mutedDuring": false,
+        "newTabMuted": false,
+        "tabRestored": true,
+        "newTabRestored": true,
+        "userMutePreserved": true,
+        "outputsRestored": true,
+        "bridgeEvents": [
+          {
+            "active": true,
+            "time": 1794068183444
+          },
+          {
+            "active": false,
+            "time": 1794068191902
+          },
+          {
+            "active": false,
+            "time": 1794068192979
+          },
+          {
+            "active": false,
+            "time": 1794068193179
+          },
+          {
+            "active": false,
+            "time": 1794068193366
+          }
+        ],
+        "volume": [
+          {
+            "before": 0.1300000101327896,
+            "during": 0.0065000057220458984,
+            "after": 0.1300000101327896,
+            "muted": false
+          },
+          {
+            "before": 0.1300000101327896,
+            "during": 0.0065000057220458984,
+            "after": 0.1300000101327896,
+            "muted": false
+          },
+          {
+            "before": 0.1300000101327896,
+            "during": 0.0065000057220458984,
+            "after": 0.1300000101327896,
+            "muted": false
+          }
+        ]
+      },
+      {
+        "mode": "aec-off",
+        "trial": "3",
+        "rms": 0.01214323597225259,
+        "peak": 0.13238525390625,
+        "seconds": 8.192,
+        "settings": {
+          "autoGainControl": true,
+          "channelCount": 1,
+          "deviceId": "default",
+          "echoCancellation": false,
+          "groupId": "e9b24f08a31331ae560dbe3cad62807cfe7870eb5e26bba5eede9bbd578c8bde",
+          "latency": 0.01,
+          "noiseSuppression": true,
+          "sampleRate": 48000,
+          "sampleSize": 16,
+          "voiceIsolation": false
+        },
+        "audibleBefore": true,
+        "mutedDuring": false,
+        "newTabMuted": false,
+        "tabRestored": true,
+        "newTabRestored": true,
+        "userMutePreserved": true,
+        "outputsRestored": true,
+        "bridgeEvents": [
+          {
+            "active": true,
+            "time": 1794068243279
+          },
+          {
+            "active": false,
+            "time": 1794068251722
+          },
+          {
+            "active": false,
+            "time": 1794068252576
+          },
+          {
+            "active": false,
+            "time": 1794068252813
+          },
+          {
+            "active": false,
+            "time": 1794068253071
+          }
+        ],
+        "volume": [
+          {
+            "before": 0.1300000101327896,
+            "during": 0.0065000057220458984,
+            "after": 0.1300000101327896,
+            "muted": false
+          },
+          {
+            "before": 0.1300000101327896,
+            "during": 0.0065000057220458984,
+            "after": 0.1300000101327896,
+            "muted": false
+          },
+          {
+            "before": 0.1300000101327896,
+            "during": 0.0065000057220458984,
+            "after": 0.1300000101327896,
+            "muted": false
+          }
+        ]
+      },
+      {
+        "mode": "fixed",
+        "trial": "1",
+        "rms": 0.013278153528849774,
+        "peak": 0.142791748046875,
+        "seconds": 8.208,
+        "settings": {
+          "autoGainControl": true,
+          "channelCount": 1,
+          "deviceId": "default",
+          "echoCancellation": true,
+          "groupId": "8af33710524833537dcdc4385c32be0018966bb37198fe3a3675c9ab40065c73",
+          "latency": 0.01,
+          "noiseSuppression": true,
+          "sampleRate": 48000,
+          "sampleSize": 16,
+          "voiceIsolation": false
+        },
+        "audibleBefore": true,
+        "mutedDuring": true,
+        "newTabMuted": true,
+        "tabRestored": true,
+        "newTabRestored": true,
+        "userMutePreserved": true,
+        "outputsRestored": true,
+        "bridgeEvents": [
+          {
+            "active": true,
+            "time": 1794068006293
+          },
+          {
+            "active": false,
+            "time": 1794068014849
+          },
+          {
+            "active": false,
+            "time": 1794068018370
+          },
+          {
+            "active": false,
+            "time": 1794068018555
+          },
+          {
+            "active": false,
+            "time": 1794068018752
+          }
+        ],
+        "volume": [
+          {
+            "before": 0.1300000101327896,
+            "during": 0.0065000057220458984,
+            "after": 0.1300000101327896,
+            "muted": false
+          },
+          {
+            "before": 0.1300000101327896,
+            "during": 0.0065000057220458984,
+            "after": 0.1300000101327896,
+            "muted": false
+          },
+          {
+            "before": 0.1300000101327896,
+            "during": 0.0065000057220458984,
+            "after": 0.1300000101327896,
+            "muted": false
+          }
+        ]
+      },
+      {
+        "mode": "fixed",
+        "trial": "2",
+        "rms": 0.013278153528849774,
+        "peak": 0.142791748046875,
+        "seconds": 8.208,
+        "settings": {
+          "autoGainControl": true,
+          "channelCount": 1,
+          "deviceId": "default",
+          "echoCancellation": true,
+          "groupId": "c00983d4a74fd8d6935dbaa9b0c7416e047216716b231e2a05274b75e9cabcec",
+          "latency": 0.01,
+          "noiseSuppression": true,
+          "sampleRate": 48000,
+          "sampleSize": 16,
+          "voiceIsolation": false
+        },
+        "audibleBefore": true,
+        "mutedDuring": true,
+        "newTabMuted": true,
+        "tabRestored": true,
+        "newTabRestored": true,
+        "userMutePreserved": true,
+        "outputsRestored": true,
+        "bridgeEvents": [
+          {
+            "active": true,
+            "time": 1794068203157
+          },
+          {
+            "active": false,
+            "time": 1794068211632
+          },
+          {
+            "active": false,
+            "time": 1794068212267
+          },
+          {
+            "active": false,
+            "time": 1794068212554
+          },
+          {
+            "active": false,
+            "time": 1794068212780
+          }
+        ],
+        "volume": [
+          {
+            "before": 0.1300000101327896,
+            "during": 0.0065000057220458984,
+            "after": 0.1300000101327896,
+            "muted": false
+          },
+          {
+            "before": 0.1300000101327896,
+            "during": 0.0065000057220458984,
+            "after": 0.1300000101327896,
+            "muted": false
+          },
+          {
+            "before": 0.1300000101327896,
+            "during": 0.0065000057220458984,
+            "after": 0.1300000101327896,
+            "muted": false
+          }
+        ]
+      },
+      {
+        "mode": "fixed",
+        "trial": "3",
+        "rms": 0.013278149615104696,
+        "peak": 0.142791748046875,
+        "seconds": 8.208,
+        "settings": {
+          "autoGainControl": true,
+          "channelCount": 1,
+          "deviceId": "default",
+          "echoCancellation": true,
+          "groupId": "389e15ed43d9ad1d5fc43f321e8161c5719e00f9b7d580ace20cafa4ed484168",
+          "latency": 0.01,
+          "noiseSuppression": true,
+          "sampleRate": 48000,
+          "sampleSize": 16,
+          "voiceIsolation": false
+        },
+        "audibleBefore": true,
+        "mutedDuring": true,
+        "newTabMuted": true,
+        "tabRestored": true,
+        "newTabRestored": true,
+        "userMutePreserved": true,
+        "outputsRestored": true,
+        "bridgeEvents": [
+          {
+            "active": true,
+            "time": 1794068263873
+          },
+          {
+            "active": false,
+            "time": 1794068272322
+          },
+          {
+            "active": false,
+            "time": 1794068279658
+          },
+          {
+            "active": false,
+            "time": 1794068279858
+          },
+          {
+            "active": false,
+            "time": 1794068280015
+          }
+        ],
+        "volume": [
+          {
+            "before": 0.1300000101327896,
+            "during": 0.0065000057220458984,
+            "after": 0.1300000101327896,
+            "muted": false
+          },
+          {
+            "before": 0.1300000101327896,
+            "during": 0.0065000057220458984,
+            "after": 0.1300000101327896,
+            "muted": false
+          },
+          {
+            "before": 0.1300000101327896,
+            "during": 0.0065000057220458984,
+            "after": 0.1300000101327896,
+            "muted": false
+          }
+        ]
+      }
+    ],
+    "asr": {
+      "date": "2026-11-07T16:18:09.372Z",
+      "server": "https://flops.xenotech.studio",
+      "engine": "Flops /api/ws/asr (production backend)",
+      "results": [
+        {
+          "stem": "aec-on-1",
+          "capture": {
+            "text": "Today we explore the latest discoveries in science and technology.  There are many interesting.",
+            "seconds": 8.176,
+            "done": true,
+            "targetComplete": false
+          },
+          "transport": [
+            {
+              "text": "Today we explore the latest discoveries in science and technology.  There are many interesting.",
+              "seconds": 6.776,
+              "done": true,
+              "targetComplete": false
+            }
+          ],
+          "transportTargetComplete": false
+        },
+        {
+          "stem": "aec-off-1",
+          "capture": {
+            "text": "Welcome to our program. Please remember to bring the blue notebook to our meeting tomorrow morning.  There are many interesting.",
+            "seconds": 8.184,
+            "done": true,
+            "targetComplete": true
+          },
+          "transport": [
+            {
+              "text": "Today we explore the latest discoveries in science and technology.  There are many interesting.",
+              "seconds": 6.384,
+              "done": true,
+              "targetComplete": false
+            }
+          ],
+          "transportTargetComplete": false
+        },
+        {
+          "stem": "fixed-1",
+          "capture": {
+            "text": "Welcome to our program. Please remember to bring the blue notebook to our meeting tomorrow morning.  There are many interesting.",
+            "seconds": 8.208,
+            "done": true,
+            "targetComplete": true
+          },
+          "transport": [
+            {
+              "text": "Today we explore the latest discoveries in science and technology.  There are many interesting.",
+              "seconds": 6.408,
+              "done": true,
+              "targetComplete": false
+            }
+          ],
+          "transportTargetComplete": false
+        },
+        {
+          "stem": "aec-on-2",
+          "capture": {
+            "text": "Please remember to bring the blue",
+            "seconds": 8.192,
+            "done": true,
+            "targetComplete": false
+          },
+          "transport": [],
+          "transportTargetComplete": false
+        },
+        {
+          "stem": "aec-on-3",
+          "capture": {
+            "text": "Please remember to bring the blue.",
+            "seconds": 8.208,
+            "done": true,
+            "targetComplete": false
+          },
+          "transport": [
+            {
+              "text": "",
+              "seconds": 1.936,
+              "done": true,
+              "targetComplete": false
+            },
+            {
+              "text": "",
+              "seconds": 0.472,
+              "done": true,
+              "targetComplete": false
+            }
+          ],
+          "transportTargetComplete": false
+        },
+        {
+          "stem": "aec-off-2",
+          "capture": {
+            "text": "Welcome to our program. Please remember to bring the blue notebook to our meeting tomorrow morning.  There are many interesting.",
+            "seconds": 8.2,
+            "done": true,
+            "targetComplete": true
+          },
+          "transport": [
+            {
+              "text": "Today we explore the latest discoveries in science and technology.  There are many interesting.",
+              "seconds": 6.4,
+              "done": true,
+              "targetComplete": false
+            }
+          ],
+          "transportTargetComplete": false
+        },
+        {
+          "stem": "aec-off-3",
+          "capture": {
+            "text": "Welcome to our program. Please remember to bring the blue notebook to our meeting tomorrow morning.  There are many interesting.",
+            "seconds": 8.192,
+            "done": true,
+            "targetComplete": true
+          },
+          "transport": [
+            {
+              "text": "Today we explore the latest discoveries in science and technology.  There are many interesting.",
+              "seconds": 6.392,
+              "done": true,
+              "targetComplete": false
+            }
+          ],
+          "transportTargetComplete": false
+        },
+        {
+          "stem": "fixed-2",
+          "capture": {
+            "text": "Welcome to our program. Please remember to bring the blue notebook to our meeting tomorrow morning.  There are many interesting.",
+            "seconds": 8.208,
+            "done": true,
+            "targetComplete": true
+          },
+          "transport": [
+            {
+              "text": "Today we explore the latest discoveries in science and technology.  There are many interesting.",
+              "seconds": 6.408,
+              "done": true,
+              "targetComplete": false
+            }
+          ],
+          "transportTargetComplete": false
+        },
+        {
+          "stem": "fixed-3",
+          "capture": {
+            "text": "Welcome to our program. Please remember to bring the blue notebook to the meeting tomorrow morning.  There are many interesting.",
+            "seconds": 8.208,
+            "done": true,
+            "targetComplete": false
+          },
+          "transport": [
+            {
+              "text": "Today we explore the latest discoveries in science and technology.  There are many interesting.",
+              "seconds": 6.408,
+              "done": true,
+              "targetComplete": false
+            }
+          ],
+          "transportTargetComplete": false
+        }
+      ]
+    },
+    "interpretation": "Direct capture ASR: aec-on 0/3 exact target (one absent, two truncated); aec-off 3/3 exact; fixed 2/3 exact and one minor substitution to the meeting instead of to our meeting. Continuous VAD transport: 0/3 target in all groups. Muting remedies reference-induced capture suppression, while the extreme-quiet continuous-VAD boundary remains."
+  },
+  "cleanup": {
+    "allOutputScalarsAndMutesRestored": true,
+    "probePagesClosed": true,
+    "probeProcessesClosed": true,
+    "processCheck": "Get-CimInstance electron.exe command lines with flops-probe- returned none",
+    "profileDeletion": "Automatic approval rejected both bounded cleanup and a literal single-profile Remove-Item with blocked by policy. Own TEMP/flops-probe-(quiet-)?(aec-on|aec-off|fixed)-(1b?|2|3|bridge) profiles remain.",
+    "rawEvidence": "out/windows-cobrowser-aec-20261108 (synthetic WAV/PCM and complete event logs; not committed)"
+  }
+}
