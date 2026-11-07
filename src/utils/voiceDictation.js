@@ -195,7 +195,7 @@ export class VoiceDictationSession {
 
   async _openCapture() {
     const bridge = window.flopsCore?.systemVolume;
-    if (window.flopsCore?.platform === 'darwin' && getDictationDuckingEnabled() && bridge) {
+    if (['darwin', 'win32'].includes(window.flopsCore?.platform) && getDictationDuckingEnabled() && bridge) {
       const session = crypto.randomUUID();
       this._volume = { bridge, session };
       // Send before getUserMedia, but never gate microphone startup on attenuation.

@@ -1,0 +1,16 @@
+name: Windows system volume
+on:
+  push:
+  pull_request:
+jobs:
+  volume:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: corepack enable
+      - run: yarn install --frozen-lockfile --ignore-scripts
+      - run: node scripts/build-windows-system-volume.cjs
+      - run: node --test scripts/test-system-volume.cjs scripts/test-windows-system-volume.cjs scripts/test-voice-capture-packaging.cjs

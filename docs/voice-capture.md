@@ -237,3 +237,17 @@ Apple 文档只将 [`.min`](https://developer.apple.com/documentation/avfaudio/a
 补充时间序列：四轮 stop 后持续约 3 秒采样均为双 VP false、engine stopped，进程输入活动为 0；取消、EOF、SIGTERM/SIGINT、stdout 断管、排空超时及非法命令通过。第一次背压与整组重跑的 EOF 被设备/格式变化抢先终止，仍成功撤销 VP，但不计作对应路径通过；背压单独重跑通过。35 项 CI 同款检查、universal helper 编译及 webpack production 构建通过（仅三条体积/性能警告）。
 
 最新时序、释放修复和听感验收见 [启动/停止跳变调查](voice-capture-transition-validation.md)。
+
+## Windows 主音量实现与实测（2026-11-07）
+
+Windows 与 macOS 共用 `VolumeController` 和 `system-volume:start/stop` IPC，浏览器仍直接采集麦克风。Windows 使用随安装包分发的独立 C++ COM helper，直接调用 `IMMDeviceEnumerator` / `IAudioEndpointVolume`，而非系统通信衰减。helper 使用 `/MT` 静态运行库，构建机需要 Visual Studio C++ 工具和 Windows SDK，用户不需要安装额外依赖。相比 N-API，独立进程隔离原生崩溃，且无需 Electron ABI 适配；不引入第三方音量 npm 包。开发启动与 beforePack 自动编译，安装时放在 `resources/system-volume/system-volume.exe`。
+
+设备使用 `IMMDevice::GetId` 返回的 endpoint ID；以 UTF-16 hex 传输，防止本地编码和分隔符歧义。读取 master Float32 scalar，用 9 位有效数字传输，再 `Math.fround` 精确还原。设置前持久化恢复日志，硬件回读使用 `1e-6` 容差，日志保存实际接受值。Windows 跳过目录 fsync（该操作不受 Windows 文件句柄支持），保留临时文件内容 fsync 和同目录原子 rename。此保证针对进程崩溃/强杀，不承诺断电时的目录元数据持久性。
+
+原控制器继续处理低音量（≤0.08）、静音、手动调整、设备切换及拔出后重新插入。不存在的旧 endpoint 保留恢复条目，不向新 endpoint 写旧值；恢复未完成时保守跳过新一轮压低。关闭设置、录音失败、取消、渲染进程退出和正常退出均走 stop。API 不可用时录音继续。采样接口只枚举 active render endpoints；拔出设备恢复等待其重新出现。Windows 当前只构建发布 x64，其他架构明确拒绝构建。
+
+实测原始数据见 `windows-system-volume-validation.json`。使用真实 WinMM 循环播放、Chromium getUserMedia 与 WASAPI loopback 连续五轮，主音量均为 `0.4000000059604645 → 0.10000000894069672 → 0.4000000059604645`。录音中模拟系统手动设置 0.33，停止后保留 `0.33000001311302185`；强杀独立 Electron 测试进程后，重启读取落盘日志恢复为 `0.4000000059604645`。测试结束恢复 master=0、mute=1，所有本次启动的播放和测试子进程结束，保留原开发实例。
+
+**电平验收限制：** 五轮 loopback RMS 约 0.08483644，录音中没有可测的下降。额外校准将主音量设为 0.4、0.1、0，loopback RMS 始终相同，说明本设备 loopback 采样不能观测硬件主音量增益。物理麦克风测试音信噪比不足且不稳定，同样不能提供可接受的声学证据。不能将五轮 scalar 验证表述为“实测约 -12 dB 通过”；实际声学衰减仍需可测的物理回路。Windows scalar 是 audio-tapered，25% scalar 本来也不保证严格 -12 dB。未额外修改播放器 session 音量，以保持指定的 master scalar 契约。
+
+相关自动测试覆盖恢复日志、不同设备 UID、Float32 回读偏差、Windows 录音调用、helper 缺失与安装包资源。macOS 原生代码未修改；macOS 构建和回归由原 CI 继续检查。实际蓝牙/耳机插拔未做硬件操作，使用控制器设备切换测试覆盖。

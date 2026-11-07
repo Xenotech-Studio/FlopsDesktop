@@ -42,7 +42,7 @@ test('failed restore is retained and retried; journal failure prevents lowering'
 test('unsupported and failing hardware do not block recording callers',t=>{
   const f=fixture(t,[]);assert.equal(f.c.start().ok,true);f.api.snapshot=()=>{throw Error('unavailable');};assert.equal(f.c.stop().ok,true);
 });
-function renderer(enabled=true) {
+function renderer(enabled=true, platform='darwin') {
   const vm=require('node:vm');
   const source=fs.readFileSync(require.resolve('../src/utils/voiceDictation.js'),'utf8').replace(/^import .*;$/gm,'');
   const compiled=require('@babel/core').transformSync(source,{presets:[['@babel/preset-env',{targets:{node:'current'}}]]}).code;
@@ -50,7 +50,7 @@ function renderer(enabled=true) {
   const bridge={start:async id=>{calls.push(['start',id]);},stop:async id=>{calls.push(['stop',id]);},setEnabled:async v=>calls.push(['enabled',v])};
   class WS {static OPEN=1;constructor(){this.readyState=1;this.bufferedAmount=0;}send(v){sends.push(v);}close(){}}
   const context={exports:{},require,console,Uint8Array,Int16Array,Float32Array,ArrayBuffer,URL,setTimeout,clearTimeout,crypto:require('node:crypto'),WebSocket:WS,
-    lsGet:(_k,d)=>enabled??d,lsSet:(_k,v)=>{enabled=v;},window:{flopsCore:{platform:'darwin',systemVolume:bridge,voiceCapture:new Proxy({},{get(){throw Error('legacy helper touched');}})},location:{protocol:'http:',host:'localhost'}},
+    lsGet:(_k,d)=>enabled??d,lsSet:(_k,v)=>{enabled=v;},window:{flopsCore:{platform,systemVolume:bridge,voiceCapture:new Proxy({},{get(){throw Error('legacy helper touched');}})},location:{protocol:'http:',host:'localhost'}},
     navigator:{mediaDevices:{getUserMedia:async()=>{gum++;return {getTracks:()=>[{stop(){}}]};}}}};
   vm.runInNewContext(compiled,context);
   return {...context.exports,context,calls,sends,bridge,gum:()=>gum};
@@ -90,9 +90,9 @@ test('main IPC restores on renderer loss, navigation, disable, normal quit; stal
   for(const reason of ['destroyed','render-process-gone','did-start-navigation','before-quit','will-quit','exit','disable']) {
     const f=fixture(t), original=f.values[0].value,handlers={};
     const app=new EventEmitter();app.whenReady=()=>Promise.resolve();app.getPath=()=>path.dirname(f.journal);
-    const proc=new EventEmitter();proc.platform='darwin';proc.arch=process.arch;
+    const proc=new EventEmitter();proc.platform=process.platform === 'win32' ? 'win32' : 'darwin';proc.arch=process.arch;
     const context={module:{exports:{}},__dirname:path.resolve(__dirname,'../main'),process:proc,console,Date,
-      setInterval:()=>({unref(){}}),require:name=>name.endsWith('.node')?f.api:require(name)};
+      setInterval:()=>({unref(){}}),require:name=>name==='./windowsSystemVolume'?{createWindowsVolumeApi:()=>f.api}:name.endsWith('.node')?f.api:require(name)};
     vm.runInNewContext(fs.readFileSync(require.resolve('../main/systemVolume'),'utf8'),context);
     context.module.exports.registerSystemVolume({app,ipcMain:{handle:(k,fn)=>{handlers[k]=fn;}}});
     await Promise.resolve();const owner=new EventEmitter(),event={sender:owner};
@@ -126,3 +126,5 @@ test('Float32 HAL rounding holds attenuation across ticks and restores on stop',
   assert.equal(f.writes.length, 2);
   assert.deepEqual(f.c.entries, []);
 });
+
+test('Windows browser recording starts and stops the shared volume bridge', async()=> { const f=renderer(true,'win32'); const s=new f.VoiceDictationSession();s._openBrowserPipeline=async()=>{};await s.start();s.cancel();await new Promise(r=>setImmediate(r));assert.deepEqual(f.calls.map(c=>c[0]),['start','stop']); });

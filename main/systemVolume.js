@@ -29,6 +29,7 @@ class VolumeController {
     const fd = fs.openSync(temp, 'w', 0o600);
     try { fs.writeFileSync(fd, JSON.stringify(this.entries)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     fs.renameSync(temp, this.journal);
+    if (process.platform === 'win32') return; // Windows cannot fsync directory handles; file is flushed before rename.
     const dir = fs.openSync(path.dirname(this.journal), 'r');
     try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
   }
@@ -102,9 +103,13 @@ function registerSystemVolume({ app, ipcMain }) {
     for (const name of ['destroyed', 'render-process-gone', 'did-start-navigation']) owner.removeListener(name, end);
   } owner = null; session = null; };
   app.whenReady().then(() => {
-    if (process.platform !== 'darwin') return;
+    if (!['darwin', 'win32'].includes(process.platform)) return;
     try {
-      const api = require(path.join(__dirname, '../native/system-volume/bin', process.arch, 'system_volume.node'));
+      const api = process.platform === 'win32'
+        ? require('./windowsSystemVolume').createWindowsVolumeApi(app.isPackaged
+          ? path.join(process.resourcesPath, 'system-volume', 'system-volume.exe')
+          : path.join(__dirname, '../native/system-volume/bin', process.arch, 'system-volume.exe'))
+        : require(path.join(__dirname, '../native/system-volume/bin', process.arch, 'system_volume.node'));
       controller = new VolumeController(api, path.join(app.getPath('userData'), 'system-volume-recovery.json'));
       const timer = setInterval(() => controller.tick(), 200); timer.unref();
     } catch (error) { console.warn('[system-volume] unavailable:', error.message); }

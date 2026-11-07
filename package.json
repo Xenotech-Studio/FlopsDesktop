@@ -163,6 +163,7 @@
     "win": {
       "icon": "assets/icon.ico",
       "executableName": "FlopsDesktop",
+      "extraResources": [{ "from": "native/system-volume/bin/x64/system-volume.exe", "to": "system-volume/system-volume.exe" }],
       "forceCodeSigning": false,
       "signAndEditExecutable": true,
       "target": [

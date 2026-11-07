@@ -2,6 +2,7 @@ const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 function buildSystemVolume(arch = process.arch) {
+  if (process.platform === 'win32') return require('./build-windows-system-volume.cjs').buildWindowsSystemVolume(arch);
   if (process.platform !== 'darwin') return;
   if (!['arm64', 'x64'].includes(arch)) throw Error('Unsupported system-volume architecture');
   const root = path.resolve(__dirname, '..');

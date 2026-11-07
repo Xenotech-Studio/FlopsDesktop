@@ -6,7 +6,7 @@ import {
 export default function DictationDuckingSettings() {
   const [enabled, setEnabled] = useState(getDictationDuckingEnabled);
   const [error, setError] = useState('');
-  if (window.flopsCore?.platform !== 'darwin') return null;
+  if (!['darwin', 'win32'].includes(window.flopsCore?.platform)) return null;
   return <section className="settings-section">
     <h4 className="settings-section-title">语音输入</h4>
     <label>
