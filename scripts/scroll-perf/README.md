@@ -1,5 +1,63 @@
 # Scroll latency diagnostic (development only)
 
+## Busy renderer / DOM-input experiment — 2026-11-08 (NOT deployed)
+
+```sh
+./node_modules/.bin/electron scripts/scroll-perf/run.cjs --load-benchmark
+```
+
+Explicit hidden/offscreen Electron 45.0.0 experiment; never runs with normal dev.
+Runs IPC idle, browser-input idle, IPC busy and browser-input busy, twice each.
+Each trial sends 200 inputs at 100Hz to the same 372-node canvas, with the same
+viewport, direction and total displacement. Busy means 500 React list rows update
+every 200ms plus an **explicit simulated 40ms non-yielding layout-effect/commit**.
+This is a controlled stress load, not a measurement of a real application's update.
+
+IPC goes through the fixture preload and current product canvas binder. Browser
+input uses `webContents.sendInputEvent(mouseWheel)`, not `dispatchEvent`; every
+received wheel is asserted `isTrusted=true`. The experimental listener does the
+same gates/preventDefault and directly calls the same ReactFlow setViewport.
+Classification is **pre-established as pan**, the most favorable case: no classifier
+IPC delay, expiry or ambiguity. This is NOT a complete hybrid implementation.
+Neither path measures device/OS/TSFN latency or physical display presentation.
+
+Electron's injected browser input coalesces here. We reconstruct source-to-DOM
+latencies from conserved delta units, retaining each receiver's source timestamps
+in raw JSON. Both modes are asserted to end at `{x:400,y:200,zoom:0.6}`, all 200
+source units must reach DOM, and all pending records must drain. Thus coalescing
+cannot masquerade as faster handling by silently dropping inputs. Start timestamps
+are captured in main before injection/send; clocks use the same calibration.
+
+Pooled two trials, milliseconds (median / p95 / maximum):
+
+| Scenario | Source → viewport DOM |
+| --- | ---: |
+| IPC idle | 2.092 / 2.985 / 8.279 |
+| Browser wheel idle | 23.930 / 32.700 / 34.069 |
+| IPC busy (current product path) | 1.557 / 42.719 / 45.675 |
+| Browser wheel busy (optimistic hybrid candidate) | 24.373 / 60.810 / 63.391 |
+
+Browser callbacks per 200 inputs: idle 123/121, busy 110/110; all deltas conserved.
+The busy DOM candidate did not approach idle latency. **Stop condition met: do
+not deploy a hybrid on the assumption that DOM JS input can bypass a running
+React commit.** Chromium may prioritize queued input but cannot preempt running
+main-thread JS. The canvas cancels native scrolling and transforms with JS, so
+compositor-native scrolling is not an interchangeable fast path.
+
+Important limit: offscreen `sendInputEvent` is browser-injected trusted input,
+not a physical trackpad. Its coalescing/delivery cadence is not proof that physical
+wheel events have identical latency, nor that IPC always beats DOM input. This
+experiment demonstrates failure of the proposed acceptance criterion in this
+fixture, not a universal benchmark of Chromium input priority. A real classifier
+would additionally have to address stale state and first-event misclassification.
+
+Raw final artifacts:
+`/var/folders/fv/tzzxbnq16jd3n3rqpxj3lp2h0000gn/T/flops-scroll-perf-5XNIoA`
+
+References:
+https://web.dev/articles/optimize-input-delay
+https://www.electronjs.org/docs/latest/api/web-contents#contentssendinputeventinputevent
+
 ## Synthetic pinch comparison — 2026-11-08
 
 Explicit, **hidden/offscreen** benchmark (never started by normal dev):

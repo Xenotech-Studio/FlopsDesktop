@@ -1,5 +1,6 @@
-import React,{Profiler,useState} from 'react';
+import React,{Profiler,useState,useEffect,useLayoutEffect} from 'react';
 import {createRoot} from 'react-dom/client';
+import {flushSync} from 'react-dom';
 import {ReactFlowProvider} from '@xyflow/react';
 import FlowChart from '../../src/flowtask-core/components/FlowChart/FlowChart.jsx';
 import {getNewTask} from '../../src/flowtask-core/graph/taskUtils.jsx';
@@ -11,6 +12,7 @@ let records=[],frames=[],commits=[],pending=[],active=false,lastFrame=0,nodeMuta
 let nodeRenders=0;
 window.__perfBenchmark=new URLSearchParams(location.search).has('benchmark');
 let applies=[],lastDOM=null,stoppedAt=null;
+let loadSamples=[],sourceLatencies=[],sourceCount=0;
 window.__perfApplied=cost=>{if(active)applies.push({at:wall(),cost});};
 let clock={offset:0,errorBound:null};
 const wall=()=>performance.timeOrigin+performance.now();
@@ -21,6 +23,11 @@ window.__perfReady=(async()=>{
   }
 })();
 window.__perfCountNode=()=>{if(active)nodeRenders++;};
+window.__perfRecordDOM=e=>{
+  if(!active)return;
+  const record={kind:'wheel',trusted:e.isTrusted,deltaX:e.deltaX,deltaY:e.deltaY,deltaMode:e.deltaMode,receivedAt:wall(),browserAt:performance.timeOrigin+e.timeStamp};
+  records.push(record);pending.push(record);return record;
+};
 const original=window.flopsNativeScroll;
 // Bridge is immutable. Expose timing through a proxy selected by this fixture's
 // webpack alias (not a product capability or production optimization).
@@ -42,13 +49,14 @@ const observer=new MutationObserver(changes=>{
 observer.observe(document.body,{attributes:true,attributeFilter:['style'],subtree:true});
 function frame(t){if(active){if(lastFrame)frames.push(t-lastFrame);lastFrame=t;}requestAnimationFrame(frame);}requestAnimationFrame(frame);
 const stats=a=>{a=a.filter(Number.isFinite).sort((a,b)=>a-b);return{n:a.length,median:a[Math.floor(a.length*.5)]??null,p95:a[Math.min(a.length-1,Math.floor(a.length*.95))]??null,max:a.at(-1)??null};};
-function begin(){records=[];frames=[];commits=[];pending=[];applies=[];lastDOM=null;stoppedAt=null;lastFrame=0;nodeMutations=0;nodeRenders=0;performance.mark('scroll-perf:start');active=true;}
+function begin(){records=[];frames=[];commits=[];pending=[];applies=[];loadSamples=[];sourceLatencies=[];sourceCount=0;lastDOM=null;stoppedAt=null;lastFrame=0;nodeMutations=0;nodeRenders=0;performance.mark('scroll-perf:start');active=true;}
 async function finish(){
   active=false;
   performance.mark('scroll-perf:end');
   const frameIntervals=stats(frames);
   const result={
     label:document.querySelector('#label').value,
+    loadComparison:sourceCount?{sourceCount,sourceLatency:stats(sourceLatencies),loadSamples,trusted:records.every(e=>e.trusted===true),domMode:window.__perfDOM}:undefined,
     fixture:'372 real FlowChart task nodes, development, synthetic tasks; backgroundThrottling=false in fixture only',
     events:records.length,frameCount:frames.length,
     nativeToMain:stats(records.map(e=>e.nativeToMainMs)),
@@ -72,6 +80,34 @@ async function finish(){
   return result;
 }
 window.perfHarness={begin,finish};
+window.perfHarness.loadTrial=async mode=>{
+  await window.__perfReady;window.__perfDOM=mode.startsWith('dom');window.__perfReset();
+  window.__perfSetLoad(mode.endsWith('busy'));await new Promise(r=>setTimeout(r,500));
+  document.querySelector('#label').value=mode;begin();
+  const input=await window.scrollPerf.run(window.__perfDOM?'dom':'pan');stoppedAt=input.stoppedAt;
+  await new Promise(r=>setTimeout(r,1500));window.__perfSetLoad(false);
+  let index=0;
+  for(const e of records){
+    const count=window.__perfDOM?Math.abs(e.deltaY):1;
+    if(!Number.isInteger(count)||count<1)throw Error('Unexpected DOM coalescing units');
+    if(window.__perfDOM && (e.deltaMode!==0 || !e.trusted || e.deltaX!==2*e.deltaY))throw Error('Unexpected browser wheel');
+    e.sourceTimes=input.sources.slice(index,index+count);
+    for(let i=0;i<count;i++)sourceLatencies.push(e.domAt+clock.offset-input.sources[index++]);
+  }
+  sourceCount=input.sources.length;
+  if(index!==sourceCount)throw Error(`Input conservation failed: ${index}/${sourceCount}`);
+  return finish();
+};
+function LoadProbe(){
+  const [enabled,setEnabled]=useState(false),[tick,setTick]=useState(0);window.__perfSetLoad=setEnabled;
+  useEffect(()=>{if(!enabled)return;const timer=setInterval(()=>flushSync(()=>setTick(t=>t+1)),200);return()=>clearInterval(timer);},[enabled]);
+  useLayoutEffect(()=>{if(!enabled)return;const start=performance.now();
+    // Explicit stress fixture: emulate 40ms of non-yielding commit work.
+    while(performance.now()-start<40){}if(active)loadSamples.push(performance.now()-start);
+  },[enabled,tick]);
+  return <div className="nowheel" style={{position:'fixed',right:0,top:0,width:150,height:300,overflow:'hidden',zIndex:100000}}>
+    {enabled&&Array.from({length:500},(_,i)=><div key={i}>{i}: {tick}</div>)}</div>;
+}
 window.perfHarness.trial=async kind=>{
   await window.__perfReady;window.__perfBatch=kind.endsWith('-batch');window.__perfReset();
   await new Promise(r=>setTimeout(r,500));document.querySelector('#label').value=kind;
@@ -80,4 +116,4 @@ window.perfHarness.trial=async kind=>{
 };
 function App(){const[tasks,setTasks]=useState(fixtures);return <><div className="nowheel" style={{position:'fixed',zIndex:99999,background:'white',padding:8}}><input id="label" defaultValue={location.search?'raf-candidate':'baseline'}/><button onClick={async()=>{begin();await window.scrollPerf.run();await finish();}}>合成 100Hz · 2 秒</button><button onClick={begin}>开始真实触控板记录</button><button onClick={finish}>停止并保存</button><span id="status">真实采样：点开始，在下方画布连续平移约 2 秒，再点停止。</span></div><Profiler id="flow" onRender={(_id,_phase,duration)=>{if(active)commits.push(duration);}}><ReactFlowProvider><FlowChart projectId="perf" tasks={tasks} setTasks={setTasks} userOptions={[]} projects={[]} requestUserInfo={()=>{}} sideBarWidth={0}/></ReactFlowProvider></Profiler></>;}
 document.body.style.margin='0';document.body.style.height='100vh';
-const root=document.createElement('div');root.style.height='100vh';document.body.append(root);createRoot(root).render(<App/>);
+const root=document.createElement('div');root.style.height='100vh';document.body.append(root);createRoot(root).render(<><App/>{new URLSearchParams(location.search).has('load')&&<LoadProbe/>}</>);

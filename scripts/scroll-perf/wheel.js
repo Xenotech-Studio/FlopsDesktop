@@ -1,10 +1,25 @@
 export * from '../../src/flowtask-core/components/FlowChart/canvasWheel.js';
-import {bindCanvasWheel as bind,nativeCanvasAction} from '../../src/flowtask-core/components/FlowChart/canvasWheel.js';
+import {bindCanvasWheel as bind,nativeCanvasAction,canvasWheelAction} from '../../src/flowtask-core/components/FlowChart/canvasWheel.js';
 export function bindCanvasWheel(options){
   window.__perfReset=()=>options.setViewport({x:0,y:0,zoom:0.6},{duration:0});
   window.__perfReadViewport=options.getViewport;
   const applied=options.setViewport;
   options={...options,setViewport:(...args)=>{const start=performance.now();const result=applied(...args);window.__perfApplied?.(performance.now()-start);return result;}};
+  if(new URLSearchParams(location.search).has('load')){
+    // Optimistic experimental hybrid: classification is already correct (pan).
+    // Measures the best-case scheduling benefit WITHOUT classification IPC waits.
+    const wheel=e=>{
+      if(!window.__perfDOM || canvasWheelAction(e)==='skip')return;
+      e.preventDefault();e.stopImmediatePropagation();
+      const record=window.__perfRecordDOM(e),start=performance.now();
+      const before=options.getViewport();
+      options.setViewport({...before,x:before.x-e.deltaX,y:before.y-e.deltaY},{duration:0});
+      if(record){record.processMs=performance.now()-start;record.processedAt=performance.timeOrigin+performance.now();}
+    };
+    options.surface.addEventListener('wheel',wheel,{passive:false,capture:true});
+    const dispose=bind({...options,nativeSource:window.__perfSource});
+    return()=>{options.surface.removeEventListener('wheel',wheel,{capture:true});dispose();};
+  }
   if(!location.search && !window.__perfBenchmark)return bind({...options,nativeSource:window.__perfSource});
   // Measurement-only candidate. Not shipped in the product. Each event still
   // passes the real core gates; only accepted pan updates are deferred.
