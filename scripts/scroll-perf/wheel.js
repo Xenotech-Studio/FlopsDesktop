@@ -5,6 +5,7 @@ export function bindCanvasWheel(options){
   window.__perfReadViewport=options.getViewport;
   const applied=options.setViewport;
   options={...options,setViewport:(...args)=>{const start=performance.now();const result=applied(...args);window.__perfApplied?.(performance.now()-start);return result;}};
+  if(new URLSearchParams(location.search).has('stream'))return bind({...options,nativeSource:window.__perfSource});
   if(new URLSearchParams(location.search).has('load')){
     // Optimistic experimental hybrid: classification is already correct (pan).
     // Measures the best-case scheduling benefit WITHOUT classification IPC waits.

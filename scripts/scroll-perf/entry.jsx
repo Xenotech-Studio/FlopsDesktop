@@ -6,10 +6,13 @@ import FlowChart from '../../src/flowtask-core/components/FlowChart/FlowChart.js
 import {getNewTask} from '../../src/flowtask-core/graph/taskUtils.jsx';
 import {configureFlowTaskCore} from '../../src/flowtask-core/core/deps.jsx';
 import {CANVAS_WHEEL_EXCLUSIONS,nativeCanvasAction} from '../../src/flowtask-core/components/FlowChart/canvasWheel.js';
+import StreamFixture from './stream-fixture.jsx';
 configureFlowTaskCore({preferenceStore:{get:(_k,d)=>d,set(){},remove(){}}});
 const fixtures=Array.from({length:372},(_,i)=>({...getNewTask(String(i),'task','perf',{x:(i%20)*260,y:Math.floor(i/20)*120,unorganized:false}),title:`测量任务 ${i} · 固定负载，不含用户数据`}));
 let records=[],frames=[],commits=[],pending=[],active=false,lastFrame=0,nodeMutations=0;
 let nodeRenders=0;
+let componentCommits=[];
+window.__perfComponentCommit=(id,phase,duration,_base,start,commit)=>{if(active)componentCommits.push({id,phase,duration,start,commit});};
 window.__perfBenchmark=new URLSearchParams(location.search).has('benchmark');
 let applies=[],lastDOM=null,stoppedAt=null;
 let loadSamples=[],sourceLatencies=[],sourceCount=0;
@@ -49,13 +52,14 @@ const observer=new MutationObserver(changes=>{
 observer.observe(document.body,{attributes:true,attributeFilter:['style'],subtree:true});
 function frame(t){if(active){if(lastFrame)frames.push(t-lastFrame);lastFrame=t;}requestAnimationFrame(frame);}requestAnimationFrame(frame);
 const stats=a=>{a=a.filter(Number.isFinite).sort((a,b)=>a-b);return{n:a.length,median:a[Math.floor(a.length*.5)]??null,p95:a[Math.min(a.length-1,Math.floor(a.length*.95))]??null,max:a.at(-1)??null};};
-function begin(){records=[];frames=[];commits=[];pending=[];applies=[];loadSamples=[];sourceLatencies=[];sourceCount=0;lastDOM=null;stoppedAt=null;lastFrame=0;nodeMutations=0;nodeRenders=0;performance.mark('scroll-perf:start');active=true;}
+function begin(){componentCommits=[];records=[];frames=[];commits=[];pending=[];applies=[];loadSamples=[];sourceLatencies=[];sourceCount=0;lastDOM=null;stoppedAt=null;lastFrame=0;nodeMutations=0;nodeRenders=0;performance.mark('scroll-perf:start');active=true;}
 async function finish(){
   active=false;
   performance.mark('scroll-perf:end');
   const frameIntervals=stats(frames);
   const result={
     label:document.querySelector('#label').value,
+    componentCommits,
     loadComparison:sourceCount?{sourceCount,sourceLatency:stats(sourceLatencies),loadSamples,trusted:records.every(e=>e.trusted===true),domMode:window.__perfDOM}:undefined,
     fixture:'372 real FlowChart task nodes, development, synthetic tasks; backgroundThrottling=false in fixture only',
     events:records.length,frameCount:frames.length,
@@ -80,6 +84,19 @@ async function finish(){
   return result;
 }
 window.perfHarness={begin,finish};
+window.perfHarness.streamTrial=async mode=>{
+  await window.__perfReady;window.__perfReset();window.__perfSetStream(mode.startsWith('stream'));
+  await new Promise(r=>setTimeout(r,500));document.querySelector('#label').value=mode;begin();
+  ({stoppedAt}=await window.scrollPerf.run(mode.endsWith('magnify')?'magnify':'pan'));
+  window.__perfSetStream(false);await new Promise(r=>setTimeout(r,200));return finish();
+};
+window.perfHarness.realAgentTrial=async()=>{
+  window.__perfReset();window.__perfSetStream(true,true);await new Promise(r=>setTimeout(r,500));
+  document.querySelector('#label').value='real-agent';begin();let done=false,error;
+  const agent=window.scrollPerf.agent().catch(e=>{error=e.message;}).finally(()=>{done=true;});
+  let i=0;while(!done){window.__perfReset();await window.scrollPerf.run(i++%2?'magnify':'pan');}
+  await agent;await new Promise(r=>setTimeout(r,300));const result=await finish();if(error)throw Error(error);return result;
+};
 window.perfHarness.loadTrial=async mode=>{
   await window.__perfReady;window.__perfDOM=mode.startsWith('dom');window.__perfReset();
   window.__perfSetLoad(mode.endsWith('busy'));await new Promise(r=>setTimeout(r,500));
@@ -116,4 +133,4 @@ window.perfHarness.trial=async kind=>{
 };
 function App(){const[tasks,setTasks]=useState(fixtures);return <><div className="nowheel" style={{position:'fixed',zIndex:99999,background:'white',padding:8}}><input id="label" defaultValue={location.search?'raf-candidate':'baseline'}/><button onClick={async()=>{begin();await window.scrollPerf.run();await finish();}}>合成 100Hz · 2 秒</button><button onClick={begin}>开始真实触控板记录</button><button onClick={finish}>停止并保存</button><span id="status">真实采样：点开始，在下方画布连续平移约 2 秒，再点停止。</span></div><Profiler id="flow" onRender={(_id,_phase,duration)=>{if(active)commits.push(duration);}}><ReactFlowProvider><FlowChart projectId="perf" tasks={tasks} setTasks={setTasks} userOptions={[]} projects={[]} requestUserInfo={()=>{}} sideBarWidth={0}/></ReactFlowProvider></Profiler></>;}
 document.body.style.margin='0';document.body.style.height='100vh';
-const root=document.createElement('div');root.style.height='100vh';document.body.append(root);createRoot(root).render(<><App/>{new URLSearchParams(location.search).has('load')&&<LoadProbe/>}</>);
+const root=document.createElement('div');root.style.height='100vh';document.body.append(root);createRoot(root).render(<><App/>{new URLSearchParams(location.search).has('load')&&<LoadProbe/>}{new URLSearchParams(location.search).has('stream')&&<StreamFixture/>}</>);

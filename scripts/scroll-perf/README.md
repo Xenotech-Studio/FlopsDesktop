@@ -1,5 +1,82 @@
 # Scroll latency diagnostic (development only)
 
+## Streaming Markdown / canvas — 2026-11-08
+
+```sh
+./node_modules/.bin/electron scripts/scroll-perf/run.cjs --stream-benchmark
+# Explicitly creates a NEW real agent conversation through the logged-in local
+# Core bridge (no tools requested, no existing conversation touched):
+./node_modules/.bin/electron scripts/scroll-perf/run.cjs --stream-benchmark --real-agent
+```
+
+Hidden fixture: real 372-node FlowChart plus shared ChatMessageList, MarkdownContent
+and ReactMarkdown. History has 30 synthetic messages; the synthetic live response
+starts with 60 Markdown sections and appends one section every 50ms. No artificial
+busy loop. Real mode uses actual model SSE text from the Core bridge, batched with
+rAF to match the existing host stream publication policy, starting from empty.
+Input is synthetic 100Hz pan/pinch through the existing IPC path; gestures, gain,
+gates and pan implementation are unchanged. This is real network + shared UI,
+NOT a full ChatConversationPanel/ProjectChatDock/voice/activities integration test.
+
+Both baseline and optimized synthetic runs use the same data, two trials per
+streaming gesture. Numbers are main-send→viewport DOM median/p95/max in ms:
+
+| Scenario | Before | After | Long rAF intervals before → after |
+| --- | ---: | ---: | ---: |
+| Idle pinch | 2.394 / 3.006 / 8.025 | 2.186 / 2.924 / 8.731 | 1 → 1 |
+| Streaming pinch (400 inputs) | 2.550 / 13.024 / 16.188 | 2.249 / 4.394 / 6.293 | 1/548 → 0/548 |
+| Streaming pan (400 inputs) | 2.377 / 11.271 / 16.476 | 2.119 / 3.272 / 7.328 | 2/547 → 0/548 |
+| Idle pan | 2.170 / 2.985 / 5.190 | 2.113 / 2.943 / 9.793 | 0 → 0 |
+
+Long rAF means >1.5× median callback interval, not compositor dropped frames.
+Measurement includes the 100ms source drain and 200ms finish drain. All 200 input
+events per synthetic trial reach a viewport commit; no task body rerenders.
+
+React Profiler component/subtree `actualDuration` (render work attributed to a
+commit, NOT DOM commit/layout/paint wall time), synthetic streaming pinch:
+
+| Component/subtree | Before median/p95/max | After median/p95/max |
+| --- | ---: | ---: |
+| ReactMarkdown (changing body) | 8.0 / 9.6 / 14.0 | 0.6 / 0.7 / 1.0 |
+| ChatMessageList (inclusive) | 8.7 / 10.7 / 14.8 | 2.3 / 2.7 / 2.9 |
+
+ChatMessageList commits about 20/s (86 callbacks in two trials including finishes).
+Nested profiler durations must not be added. Historical MarkdownContent wrappers
+still receive inexpensive callbacks; their unchanged ReactMarkdown subtrees already
+bail out. This is repeated full parsing of the growing live body, NOT evidence
+that every historical message reparses, and not a 30–50ms commit in this fixture.
+The host already rAF-batches token publication, so adding another rAF would not
+address this dominant cost. Fix: reuse safe completed Markdown sections in shared
+flops-chat-ui. Risky cross-section syntax uses the original whole-document path.
+
+Real-agent runs (different generated content, therefore observational corroboration,
+NOT a controlled identical-text before/after comparison):
+
+- Before: conversation `bef2dcf470b7409bb9d68ab7af024bec`, 3171 text chunks;
+  ChatMessageList ~41 commits/s, render median/p95/max 3.0/5.0/9.6ms;
+  ReactMarkdown 2.3/4.2/8.6ms. Mixed pan/pinch DOM latency 2.321/6.734/23.571ms.
+- After: conversation `cecfa1ed6d4f4835b55dc6e90f3e8fb2`, 3065 text chunks;
+  ChatMessageList ~41 commits/s, render 1.4/2.0/2.7ms;
+  ReactMarkdown 0.4/0.6/0.9ms. Mixed pan/pinch DOM latency 2.254/4.354/8.415ms.
+- Each real run has 3000 input samples, zero long rAF intervals. Real gestures,
+  complete host tree, auto-scroll layout effects and activity/voice updates remain
+  unverified; do not extrapolate this fix to all high-frequency UI sources.
+
+Static audit: host stream session already batches via rAF; MarkdownContent already
+memoizes unchanged historical bodies. ChatConversationPanel's follow-scroll layout
+effect and file-card scrollHeight reads still run on stream state changes; no
+isolated evidence here assigns them a cost, so they were not blindly modified.
+
+Raw artifacts:
+
+- Baseline: `/var/folders/fv/tzzxbnq16jd3n3rqpxj3lp2h0000gn/T/flops-scroll-perf-OSbahO`
+- Optimized: `/var/folders/fv/tzzxbnq16jd3n3rqpxj3lp2h0000gn/T/flops-scroll-perf-rs5gZw`
+
+Earlier warm-ups used an old fixture-only pan rAF branch and/or unbatched real SSE;
+those runs are excluded from this comparison. Temporary real-agent JSON stores
+only this test's generated text/timing. Test conversations are left in the account,
+not silently deleted. No credentials or existing messages are recorded.
+
 ## Busy renderer / DOM-input experiment — 2026-11-08 (NOT deployed)
 
 ```sh
