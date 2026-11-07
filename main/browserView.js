@@ -42,6 +42,7 @@ const {
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { HistoryStore } = require('./cobrowserHistory');
 const { bindHistory } = require('./cobrowserHistoryNavigation');
+const { createNavigation, navigationOverlay, navigationFailure } = require('./cobrowserNavigation');
 const historyContext = new AsyncLocalStorage();
 let browserHistory = null; // Resolve userData after main.js has set the application name.
 let historyLifecycleInstalled = false;
@@ -255,7 +256,7 @@ const proxyRefresh = require('./cobrowserProxyRefresh').createProxyRefresh({
       // Chromium can coalesce loadURL with the identical uncommitted request.
       // Cancel that GET first, then reissue its target through the new proxy.
       w.view.webContents.stop();
-      void w.view.webContents.loadURL(url).catch(() => {});
+      w.navigation.load(url);
     }
   },
 });
@@ -555,6 +556,7 @@ function scheduleMountRetry(win) {
 /** Preserve the WebContents and its page state, rebuilding only the parent-child attachment. */
 function mountPage(win, host, reason) {
   if (!win || !win.view || win.view.webContents.isDestroyed()) return false;
+  if (navigationOverlay(win.navigation?.snapshot())) { win.view.setVisible(false); return false; }
   // Ordinary home pages contain real bookmarks. A delayed recovery must never
   // attach one above private UI, even while the private page has no native pixels.
   if (host === getMainWindow() && embeddedPrivateBrowser?.blocksOrdinary()) {
@@ -1081,6 +1083,7 @@ function reloadPage(win, hard) {
   const wc = win && win.view && win.view.webContents;
   if (!wc || wc.isDestroyed()) return false;
   try {
+    if (win.navigation) return win.navigation.retry(hard).ok;
     if (hard) wc.reloadIgnoringCache();
     else wc.reload();
     return true;
@@ -3564,12 +3567,24 @@ function applyBounds() {
   // Install opaque native pixels before the old selection is hidden and before
   // any new WebContentsView is made visible (including bootstrap about:blank).
   for (const [wid, win] of windows) {
+    if (navigationOverlay(win.navigation?.snapshot())) { pageFirstPaint.cancel(win); continue; }
     const conv = presentingConvForWindow(wid);
     const onscreen = !!conv && hasArea(conv.bounds);
     const page = onscreen ? devtoolsLayout(roundRect(conv.bounds), win).page : null;
     pageFirstPaint.prepare(win, onscreen ? roundRect(deviceFrameRect(page, win)) : hiddenBoundsFor(win), onscreen);
   }
   for (const [wid, win] of windows) {
+    if (navigationOverlay(win.navigation?.snapshot())) {
+      htmlFullscreen.exit(win, { relayout: false, restoreFocus: false });
+      pageFirstPaint.cancel(win);
+      newtabHandoff.cancel(win);
+      win.view.setVisible(false);
+      applyDevToolsBounds(win, null);
+      win._shown = false;
+      const visibleConv = privatePresented ? null : presentingConvForWindow(wid);
+      if (visibleConv && hasArea(visibleConv.bounds)) chromeRect = roundRect(visibleConv.bounds);
+      continue; // No cast-host, native cover or recovery callback may obscure error UI.
+    }
     if (htmlFullscreen.present(win)) { applyDevToolsBounds(win, null); continue; }
     const conv = privatePresented ? null : presentingConvForWindow(wid) || newtabHandoff.coverFor(win);
     const onscreen = !!conv && hasArea(conv.bounds);
@@ -3718,6 +3733,7 @@ function applyBounds() {
  *  此前只有 get_state 带这两个字段，而 get_state 只在挂载/切执行端时被调一次，
  *  页面内导航根本不会触发它 —— 于是按钮永远停在「新窗口没有历史」那一刻的 false。 */
 function windowSummary(win, conv) {
+  const navigation = win.navigation?.snapshot() || null;
   let title = "";
   let url = "";
   let loading = false;
@@ -3737,6 +3753,7 @@ function windowSummary(win, conv) {
   } catch (_e) {}
   return {
     id: win.id,
+    navigation,
     globalId: globalWindowId(win.id),
     metaSyncedAt: win._syncedAt || 0,
     insertion: win._insertion || null,
@@ -3747,7 +3764,7 @@ function windowSummary(win, conv) {
     needsRestore: !!win._restoreEligible && isBlankPage(win.view.webContents.getURL()) && !usableRestoreUrl(win.requestedUrl),
     special: win.special || "",
     title,
-    url,
+    url: navigationOverlay(navigation) ? navigation.requestedUrl || url : url,
     // 页面是空白（下载型链接把导航转成了下载）时，把**建窗时请求的那个地址**兜底给出来。
     // 否则 agent 只看得到一个 about:blank，永远追不回那个链接。
     ...((!url || url === "about:blank") && win.requestedUrl && win.requestedUrl !== "about:blank"
@@ -4293,6 +4310,24 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   proxyRefresh.track(win, { url: String(url || ''), post: !!navigationOptions?.postData });
 
   const wc = view.webContents;
+  win.navigation = createNavigation(wc, {
+    enabled: () => win._bootstrapDone && !isDefaultPageWindow(win),
+    changed: state => {
+      win.documentLoading = state.loading;
+      if (navigationOverlay(state) || state.status === 'cancelled') {
+        pageFirstPaint.cancel(win);
+        newtabHandoff.cancel(win);
+        win._dialogStill = null;
+        if (navigationFailure(state)) stopFrameStream(win);
+      } else if (state.status === 'loading' && win._navigationSequence !== state.sequence) {
+        pageFirstPaint.cancel(win); pageFirstPaint.track(win);
+      }
+      win._navigationSequence = state.sequence;
+      // State goes only through live normal-tab payloads, never markWindowDirty
+      // or restore/history stores. Private controllers have a different callback.
+      queueMicrotask(() => { if (!wc.isDestroyed()) { applyBounds(); broadcastWindowConvs(id); } });
+    },
+  });
   cobrowserProxy.trackPage(wc, id);
   const refreshIconBytes = (pageUrl, urls) => {
     invalidatePageIcons(pageUrl, urls);
@@ -4515,6 +4550,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   });
 
   const onNav = () => {
+    if (navigationFailure(win.navigation?.snapshot())) { broadcastWindowConvs(id); return; }
     try {
       const nextUrl = publicPageUrl(wc.getURL() || "");
       if (!pendingRestorePresentation(win, nextUrl)) {
@@ -4542,7 +4578,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
   wc.on('before-input-event', humanInput);
   wc.on('before-mouse-event', humanInput);
   bindHistory(wc, { store: browserHistory, tab: win.id, source: () => win._historySource,
-    allowed: () => win.recordHistory !== false && !isDefaultPageWindow(win) });
+    allowed: () => win.recordHistory !== false && !isDefaultPageWindow(win) && win.navigation.historyAllowed() });
   wc.on("page-title-updated", onNav);
   wc.on("did-navigate", onNav);
   // 顶层换了文档：发起 showDocument 的那个页面已经不在了，挂着的请求按中止放行（查看端的卡也随之消失）。
@@ -4678,6 +4714,7 @@ function createWindow({ ownerConvId, url, passive, id: presetId, popupOptions, n
     // Popup navigation cannot wait for asynchronous CDP registration. Its sandbox
     // preload obtains only its own scripts, before page scripts run.
     win._bootstrapDone = true;
+    win.navigation.begin(wc.getURL() || target, navigationOptions?.postData ? 'POST' : null);
     ensureDebugger(win);
     win._bootstrap = installNewDocumentScripts(win).catch((e) => {
       console.warn(`[browser] popup script registration failed: ${e.message}`);
@@ -4800,7 +4837,8 @@ async function bootstrapWindow(win, target, navigationOptions) {
     return;
   }
   try {
-    void wc.loadURL(normalizeUrl(dest), override ? undefined : navigationOptions).catch(() => {});
+    if (isDefaultPageWindow(win)) void wc.loadURL(normalizeUrl(dest), override ? undefined : navigationOptions).catch(() => {});
+    else win.navigation.load(normalizeUrl(dest), override ? undefined : navigationOptions);
   } catch (_e) {}
 }
 
@@ -4840,7 +4878,7 @@ function requestNavigation(win, url, { restore = false } = {}) {
     return win._bootstrap || Promise.resolve();
   }
   try {
-    void win.view.webContents.loadURL(normalizeUrl(url)).catch(() => {});
+    win.navigation.load(normalizeUrl(url));
   } catch (_e) {}
   return Promise.resolve();
 }
@@ -5730,9 +5768,11 @@ const DIALOG_ANSWER_TIMEOUT_MS = 120 * 1000;
  *  的 view 都合成在它之上，没有哪个 index 能把浏览器视图塞到 DOM 底下。 */
 async function captureViewportStill(win) {
   if (!win || windows.get(win.id) !== win) return null;
+  const sequence = win.navigation?.snapshot().sequence;
+  if (navigationOverlay(win.navigation?.snapshot())) return null;
   try {
     const img = await Promise.race([win.view.webContents.capturePage(), waitMs(1000).then(() => null)]);
-    if (!img || img.isEmpty()) return null;
+    if (!img || img.isEmpty() || navigationOverlay(win.navigation?.snapshot()) || sequence !== win.navigation?.snapshot().sequence) return null;
     // JPEG 而非 PNG：一次性背景板，体积远比保真重要（1280×800 的 PNG 动辄几百 KB）。
     return "data:image/jpeg;base64," + img.toJPEG(72).toString("base64");
   } catch (_e) {
@@ -5748,13 +5788,15 @@ async function captureViewportStill(win) {
  *  挂起（见 captureViewportStill 注释），那条路仍走 capturePage。 */
 async function captureViewportStillFresh(win) {
   if (!win || windows.get(win.id) !== win) return null;
+  const sequence = win.navigation?.snapshot().sequence;
+  if (navigationOverlay(win.navigation?.snapshot())) return null;
   try {
     if (ensureDebugger(win)) {
       const res = await Promise.race([
         cdp(win, "Page.captureScreenshot", { format: "jpeg", quality: 72, captureBeyondViewport: false }),
         waitMs(1000).then(() => null),
       ]);
-      if (res && res.data) return "data:image/jpeg;base64," + res.data;
+      if (res && res.data && !navigationOverlay(win.navigation?.snapshot()) && sequence === win.navigation?.snapshot().sequence) return "data:image/jpeg;base64," + res.data;
     }
   } catch (_e) {}
   return captureViewportStill(win); // 兜底：debugger 不可用 / CDP 失败
@@ -6435,9 +6477,11 @@ async function setDialogPolicy(win, policy) {
 }
 
 function restoreDialogs(win) {
-  if (win._dialogUsers || win._frameStream || win.view.webContents.isDestroyed()) return;
-  for (const frame of win.view.webContents.mainFrame.framesInSubtree) {
-    void frame.executeJavaScript("window.__flopsRestoreDialogs?.(); void 0").catch(() => {});
+  const wc = win?.view?.webContents;
+  if (!wc || win._dialogUsers || win._frameStream || wc.isDestroyed()) return;
+  // render-process-gone can remove mainFrame before stream teardown runs.
+  for (const frame of wc.mainFrame?.framesInSubtree || []) {
+    try { void frame.executeJavaScript("window.__flopsRestoreDialogs?.(); void 0").catch(() => {}); } catch {}
   }
 }
 
@@ -6783,6 +6827,7 @@ function ackFrames(win, frames) {
 
 /** 开流（幂等）。窗口不在屏时顺带寄养到投屏宿主——不然一帧都不会来。 */
 async function startFrameStream(win, opts) {
+  if (navigationOverlay(win.navigation?.snapshot())) return false;
   const st = streamStateOf(win);
   st.opts = {
     quality: Math.max(20, Math.min(90, Number(opts && opts.quality) || st.opts.quality)),
@@ -6793,9 +6838,11 @@ async function startFrameStream(win, opts) {
   if (st.started) return true;
   if (!ensureDebugger(win)) return false;
   await ensureDebuggerReady(win); // Page 域事件没开起来就收不到 screencastFrame
+  if (navigationOverlay(win.navigation?.snapshot())) return false;
   applyBounds(); // _frameStream 已置位：不在屏的窗口这一下会被搬进投屏宿主
   releasePresentedPlayback(win); // 也覆盖已因 agent 租约寄养、此刻才开始被远端观看的窗口
   if (!await setDialogPolicy(win, "ask")) return false;
+  if (navigationOverlay(win.navigation?.snapshot())) return false;
   try {
     await cdp(win, "Page.startScreencast", {
       format: "jpeg",
@@ -6803,6 +6850,11 @@ async function startFrameStream(win, opts) {
       everyNthFrame: 1, // 节流交给懒 ack，不在这里砍（砍了就是固定降帧，看起来一卡一卡）
     });
     st.started = true;
+    if (navigationOverlay(win.navigation?.snapshot()) || win._frameStream !== st) {
+      if (win._frameStream === st) stopFrameStream(win);
+      else if (!win._frameStream) void cdp(win, "Page.stopScreencast").catch(() => {});
+      return false;
+    }
   } catch (_e) {
     return false;
   }
@@ -7258,6 +7310,7 @@ const QUERY_JS = ({ selector, text, limit }) => `(() => {
 
 async function jsInWin(win, script) {
   if (!win || windows.get(win.id) !== win) throw Error('window unavailable');
+  if (navigationFailure(win.navigation?.snapshot())) throw Error('navigation_failed');
   return win.view.webContents.executeJavaScriptInIsolatedWorld(COBROWSER_ISOLATED_WORLD, [{ code: script }], true);
 }
 
@@ -7602,13 +7655,17 @@ async function scrollWin(win, direction, amount) {
 
 async function capturePng(win) {
   if (!win || windows.get(win.id) !== win) throw Error('window unavailable');
+  const sequence = win.navigation?.snapshot().sequence;
+  if (navigationFailure(win.navigation?.snapshot())) return '';
   if (ensureDebugger(win)) {
     try {
       const res = await cdp(win, "Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
-      if (res && res.data) return res.data;
+      if (res && res.data && !navigationFailure(win.navigation?.snapshot()) && sequence === win.navigation?.snapshot().sequence) return res.data;
     } catch (_e) {}
   }
+  if (navigationFailure(win.navigation?.snapshot()) || sequence !== win.navigation?.snapshot().sequence) return '';
   const image = await win.view.webContents.capturePage();
+  if (navigationFailure(win.navigation?.snapshot()) || sequence !== win.navigation?.snapshot().sequence) return '';
   return image.toPNG().toString("base64");
 }
 
@@ -7669,6 +7726,7 @@ async function settleDialog(win, ms = 150) {
  *  jsInWinBounded 的超时只是**我们不等了**，底层那次调用仍排在渲染器队列里（没有取消 API），
  *  所以光加超时治不了级联，必须把真正的原因告诉调用方——而对话框这种是**一句话就能解开的**。 */
 function rendererStuckResult(win, extra) {
+  if (navigationFailure(win.navigation?.snapshot())) return { ...extra, ok: false, error: 'navigation_failed', navigation: win.navigation.snapshot() };
   const pending = (win && win.pendingDialog) || null;
   if (pending) {
     return {
@@ -7715,6 +7773,7 @@ async function waitForIdle(win, timeoutMs) {
   const wc = win.view.webContents;
   const deadline = Date.now() + Math.min(30000, timeoutMs || 10000);
   while (Date.now() < deadline) {
+    if (navigationFailure(win.navigation?.snapshot())) return true;
     if (!wc.isLoading()) return true;
     await waitMs(150);
   }
@@ -7730,6 +7789,15 @@ async function runCommand(command, a, gkey, ctx) {
   // agent 活动是 GC 的主判据（见 gcSweep）。旧实现只在窗口上记 lastAgentAt 却从不读，
   // GC 反而去看 hadUI —— 真正该决定寿命的信号被记下来然后扔掉了。
   if (isAgent) conv.lastAgentAt = nowMs();
+  // Ordinary-only lookup, no private registry. Never operate on the stale
+  // previous document underneath an error surface.
+  if (['read','query','click','hover','type','press_key','scroll','wait.change',
+    'input.click','input.move','input.scroll','input.key','input.type'].includes(command)) {
+    const explicit = a.window_id || a.windowId;
+    const target = explicit ? (ctx.targetWin?.id === normalizeObjectId(explicit) ? ctx.targetWin : null)
+      : ctx.targetWin || activeWindowOf(gkey);
+    if (navigationFailure(target?.navigation?.snapshot())) return { ok: false, error: 'navigation_failed', navigation: target.navigation.snapshot() };
+  }
   switch (command) {
     // Local presentation transaction: metadata still decides deletion/unsharing.
     // Retain the old page off-screen until ACK so a failed close is reversible.
@@ -7887,6 +7955,7 @@ async function runCommand(command, a, gkey, ctx) {
     case "view.viewportStill": {
       const dw = activeWindowOf(gkey);
       if (!dw) return { ok: true, still: null };
+      if (navigationOverlay(dw.navigation?.snapshot())) return { ok: true, still: null, navigation: dw.navigation.snapshot() };
       // 弹窗挂起时页面是**冻住**的，那一刻已经抓过一张（onDialogRequest 里），直接复用：
       // 重抓一次内容完全相同，纯属浪费；更要紧的是别让两条让位路径各抓各的、互相覆盖。
       if (dw._dialogStill) return { ok: true, still: dw._dialogStill };
@@ -8225,13 +8294,17 @@ async function runCommand(command, a, gkey, ctx) {
       } else if (action === "reload") {
         // ignore_cache：强制刷新（绕过 HTTP 缓存，等于 ⇧⌘R）。走 navigate 的既有参数通道，跨机中继
         // 白名单按命令名放行、args 原样透传，不必另加命令。
-        if (a.ignore_cache) wc.reloadIgnoringCache();
-        else wc.reload();
+        const retry = win.navigation.retry(!!a.ignore_cache);
+        if (!retry.ok) return retry;
       } else if (action === "stop") {
-        wc.stop();
+        win.navigation.stop();
       }
-      if (a.wait !== false) await waitForIdle(win, a.timeout_ms);
-      return { ok: true, id: win.id, url: wc.getURL(), title: wc.getTitle() };
+      const waited = a.wait !== false;
+      const complete = waited ? await waitForIdle(win, a.timeout_ms) : false;
+      const result = win.navigation.outcome(waited, complete);
+      return { ok: result.outcome !== 'failed' && result.outcome !== 'timeout', accepted: true,
+        ...(result.outcome === 'failed' ? { error: 'navigation_failed' } : result.outcome === 'timeout' ? { error: 'navigation_wait_timeout' } : {}),
+        id: win.id, url: result.navigation.requestedUrl || wc.getURL(), title: wc.getTitle(), ...result };
     }
     case "read": {
       // window_id 缺省＝**agent 自己的工作窗口**（人调用时是视图窗口）；传了就按它定位，
@@ -8243,6 +8316,7 @@ async function runCommand(command, a, gkey, ctx) {
       const resolved = await resolveWindow(gkey, a.window_id, { origin: ctx.origin });
       if (resolved.error) return { ok: false, error: resolved.error };
       const win = resolved.win;
+      if (navigationFailure(win.navigation?.snapshot())) return { ok: false, error: 'navigation_failed', navigation: win.navigation.snapshot() };
       if (isAgent) win.lastAgentAt = nowMs();
       // 采样即令旧 ref 过期：SNAPSHOT_JS 会重建 isolated-world 元素映射。
       // 即便这次快照超时没取回来，DOM 也可能已被重编号，旧 ref 必须失效（宁可让 agent 重读，
@@ -8310,6 +8384,7 @@ async function runCommand(command, a, gkey, ctx) {
       const resolved = await resolveWindow(gkey, a.window_id, { origin: ctx.origin });
       if (resolved.error) return { ok: false, error: resolved.error };
       const win = resolved.win;
+      if (navigationFailure(win.navigation?.snapshot())) return { ok: false, error: 'navigation_failed', navigation: win.navigation.snapshot() };
       if (isAgent) win.lastAgentAt = nowMs();
       // 采样即令旧 ref 过期（同 read：QUERY_JS 也重建 isolated-world 元素映射）。
       const gen = bumpSnapshotGen(win);
@@ -8464,8 +8539,10 @@ async function runCommand(command, a, gkey, ctx) {
       const resolved = await resolveWindow(gkey, a.window_id, { origin: ctx.origin });
       if (resolved.error) return { ok: false, error: resolved.error };
       const win = resolved.win;
+      if (navigationFailure(win.navigation?.snapshot())) return { ok: false, error: 'navigation_failed', navigation: win.navigation.snapshot() };
       if (isAgent) win.lastAgentAt = nowMs();
       const base64 = await capturePng(win);
+      if (!base64) return { ok: false, error: 'page_unavailable', navigation: win.navigation?.snapshot() };
       return {
         ok: true,
         id: win.id,
@@ -8481,6 +8558,7 @@ async function runCommand(command, a, gkey, ctx) {
       const resolved = await resolveWindow(gkey, a.window_id, { origin: ctx.origin });
       if (resolved.error) return { ok: false, error: resolved.error };
       const win = resolved.win;
+      if (navigationFailure(win.navigation?.snapshot())) return { ok: false, error: 'navigation_failed', navigation: win.navigation.snapshot() };
       if (isAgent) win.lastAgentAt = nowMs();
       const u = a.until && typeof a.until === "object" ? a.until : {};
       // 缺省条件：url + 文本。两者都便宜，且覆盖"跳转"与"弹层消失/内容刷新"两大类。
@@ -8550,7 +8628,8 @@ async function runCommand(command, a, gkey, ctx) {
         followAgent: !!conv.followAgent,
         tab: {
           id: win.id,
-          url: wc.getURL(),
+          navigation: win.navigation?.snapshot() || null,
+          url: windowSummary(win, conv).url,
           title: wc.getTitle(),
           loading: wc.isLoading(),
           canGoBack: wc.navigationHistory ? wc.navigationHistory.canGoBack() : wc.canGoBack(),
@@ -8569,6 +8648,8 @@ async function runCommand(command, a, gkey, ctx) {
       pruneDeadWindows();
       let win = activeWindowOf(gkey);
       if (!win && conv.windowIds.length) win = getWindow(conv.windowIds[0]);
+      if (navigationOverlay(win?.navigation?.snapshot())) return { ok: true, pageUnavailable: true, base64: '',
+        id: win.id, navigation: win.navigation.snapshot(), ...convWindowsPayload(conv) };
       if (!win || isDefaultPageWindow(win)) {
         return {
           ok: true,
@@ -8585,6 +8666,7 @@ async function runCommand(command, a, gkey, ctx) {
           ...convWindowsPayload(conv),
         };
       }
+      const navigationSequence = win.navigation?.snapshot().sequence;
       let size = { w: 0, h: 0 };
       try {
         size = await jsInWin(win, "({ w: window.innerWidth, h: window.innerHeight })");
@@ -8604,6 +8686,8 @@ async function runCommand(command, a, gkey, ctx) {
         } catch (_e) {}
       }
       const wc = win.view.webContents;
+      if (navigationOverlay(win.navigation?.snapshot()) || navigationSequence !== win.navigation?.snapshot().sequence)
+        return { ok: true, pageUnavailable: true, base64: '', id: win.id, ...convWindowsPayload(conv) };
       return {
         ok: true,
         id: win.id,
@@ -8666,6 +8750,12 @@ async function runCommand(command, a, gkey, ctx) {
           ...convWindowsPayload(conv),
         };
       }
+      if (navigationOverlay(win.navigation?.snapshot())) {
+        // No compositor dependency. Keep long-poll pacing even on an error page.
+        await waitMs(command === 'frame.next' ? 400 : 0);
+        return { ok: true, streaming: true, pageUnavailable: true, base64: '', id: win.id,
+          navigation: win.navigation.snapshot(), ...convWindowsPayload(conv) };
+      }
       // 切标签 / 跟随 agent 换窗口：流要跟着当前活动窗口走，旧窗口上的流就地停掉。
       for (const wid of conv.windowIds) {
         const w = getWindow(wid);
@@ -8673,7 +8763,11 @@ async function runCommand(command, a, gkey, ctx) {
       }
       const client = await frameClient(win, a);
       const ok = await startFrameStream(win, a);
-      if (!ok) return { ok: false, error: "screencast unavailable" };
+      if (!ok) {
+        await waitMs(command === 'frame.next' ? 400 : 0);
+        return { ok: true, streaming: true, pageUnavailable: true, captureError: "screencast unavailable", base64: '',
+          id: win.id, ...convWindowsPayload(conv) };
+      }
       const wc = win.view.webContents;
       const base = () => ({
         ok: true,
@@ -8694,8 +8788,11 @@ async function runCommand(command, a, gkey, ctx) {
           bitrate: client?.codec === "vp9" ? VP9_BITRATES[client.step] : null, fallbackReason: client?.fallbackReason || null };
       };
       if (command === "frame.start") return { ...base(), streaming: true, ...ladder() };
+      const navigationSequence = win.navigation?.snapshot().sequence;
       const f = client?.codec === "vp9" ? await takeVideoFrame(win, client, a)
         : await takeFrame(win, a.timeout_ms == null ? 400 : a.timeout_ms, a.transport_ms);
+      if (navigationOverlay(win.navigation?.snapshot()) || navigationSequence !== win.navigation?.snapshot().sequence)
+        return { ...base(), pageUnavailable: true, base64: '' };
       if (!f) return { ...base(), streaming: true, unchanged: true, base64: "", cssW: 0, cssH: 0, ...ladder() };
       // cssW/cssH：screencast 的 metadata 给的就是 CSS 像素视口，不必再 executeJavaScript 问一次
       // （老路径每帧都要问一次，虽只 ~1ms，但那是一次额外的渲染器往返）。

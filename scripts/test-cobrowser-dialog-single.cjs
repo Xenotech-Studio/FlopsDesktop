@@ -1,5 +1,6 @@
 'use strict';
 const test = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
+const { navigationFailure } = require('../main/cobrowserNavigation');
 const source = fs.readFileSync(require.resolve('../main/browserView'), 'utf8');
 const ast = require('acorn').parse(source, { ecmaVersion: 'latest' });
 const fn = name => { const n = ast.body.find(n => n.type === 'FunctionDeclaration' && n.id.name === name); return source.slice(n.start, n.end); };
@@ -26,7 +27,7 @@ test('reinstallation repairs a page replacing confirm and preserves original res
 });
 for (const command of ['input.click','input.move','input.scroll','input.key','input.type']) test(`${command}: no remote event before confirmed dialog installation`, async () => {
   let events = 0, checked = false;
-  const s = { historyIntent() {}, getConv: () => ({}), touchConv() {}, activeWindowOf: () => ({ id: 'w' }), isDefaultPageWindow: () => false,
+  const s = { navigationFailure, historyIntent() {}, getConv: () => ({}), touchConv() {}, activeWindowOf: () => ({ id: 'w' }), isDefaultPageWindow: () => false,
     prepareRemoteDialogInput: async () => { checked = true; return false; }, cdp: async () => { events++; } };
   vm.createContext(s); vm.runInContext(fn('runCommand'), s);
   const result = await s.runCommand(command, {}, 'c', { origin: 'user' });

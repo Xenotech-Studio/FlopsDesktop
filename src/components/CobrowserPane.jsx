@@ -1,4 +1,6 @@
 import ExternalReferenceCard from "./ExternalReferenceCard";
+import CobrowserNavigationStatus, { hasNavigationStatus } from './CobrowserNavigationStatus';
+import { olderNavigation, mergeNavigationTabs } from '../../main/cobrowserNavigationProjection';
 import CobrowserPrivatePane, { usePrivateGroup, PrivateGroupToggle } from './CobrowserPrivatePane';
 import CobrowserTabIcon from "./CobrowserTabIcon";
 import { projectInsertions } from "../../main/cobrowserTabOrder.js";
@@ -446,7 +448,8 @@ function OrdinaryCobrowserPane({
             ? String(res.error)
             : "请求未成功（网络 / 非 2xx / 执行端不在线）";
         try {
-          console.warn("[cobrowser] 命令失败:", command, "→", where, "|", why, res);
+          // Navigation diagnostics are memory-only; do not log URLs or response state.
+          if (!res?.navigation) console.warn("[cobrowser] 命令失败:", command, "→", where, "|", why);
         } catch (_e) {}
         setCmdError(`${COMMAND_CN[command] || command}失败：${why}`);
       }
@@ -1730,7 +1733,7 @@ function OrdinaryCobrowserPane({
         const result = cmdPayload(raw);
         if (!result || result.ok === false) setCmdError('新建标签页失败。');
         else if (epoch === nativeStateEpochRef.current) {
-          setTabs(result.tabs || []);
+          setTabs(previous => mergeNavigationTabs(previous, result.tabs || []));
           setActiveId(result.activeId || null);
         }
       } catch (_e) { setCmdError('新建标签页失败。'); }
@@ -1946,7 +1949,7 @@ function OrdinaryCobrowserPane({
       const r = cmdPayload(await sendCmd("get_state"));
       if (r && r.ok !== false && epoch === nativeStateEpochRef.current) {
         setStateReadyFor(`${conversationId}:${targetDeviceId}`);
-        setTabs(r.tabs || []);
+        setTabs(previous => mergeNavigationTabs(previous, r.tabs || []));
         setActiveId(r.activeId || null);
         setAgentActiveId(r.agentActiveId || null);
         if (typeof r.controlHolder === "string") setControlHolder(r.controlHolder);
@@ -1972,7 +1975,7 @@ function OrdinaryCobrowserPane({
       if (!data || data.groupKey !== myGroupKey) return;
       nativeStateEpochRef.current += 1;
       setStateReadyFor(`${conversationId}:${targetDeviceId}`);
-      setTabs(data.tabs || []);
+      setTabs(previous => mergeNavigationTabs(previous, data.tabs || []));
       setActiveId(data.activeId || null);
       const syncError = data.tabs?.find(t => t.metaSyncError)?.metaSyncError;
       if (syncError) setCmdError(syncError);
@@ -2189,6 +2192,23 @@ function OrdinaryCobrowserPane({
         if (!stopped && result) {
           Object.assign(stats, timing);
           stats.rttAt = performance.now();
+          // Independent control plane: a hung/unavailable compositor must not
+          // prevent the viewer receiving DNS/TLS/crash/slow-navigation state.
+          if (Array.isArray(result.tabs)) {
+            setTabs(previous => mergeNavigationTabs(previous, result.tabs));
+            setActiveId(result.activeId || null);
+            setAgentActiveId(result.agentActiveId || null);
+            const active = result.tabs.find(t => t.id === result.activeId);
+            if (active && !olderNavigation(receivedNavigation.get(active.id), active.navigation)) {
+              if (active.navigation) receivedNavigation.set(active.id, active.navigation);
+              if (hasNavigationStatus(active.navigation)) {
+                pageUnavailable = true; pixelEpoch++; video.reset();
+                setRelayConnected(true);
+                const c = canvasRef.current;
+                if (c) c.getContext('2d').clearRect(0, 0, c.width, c.height);
+              }
+            }
+          }
         }
       } catch (_e) {}
       if (!stopped) rttTimer = setTimeout(probeRtt, 3000);
@@ -2200,8 +2220,9 @@ function OrdinaryCobrowserPane({
     let requestKeyframe = true;
     let decoderFailures = 0;
     let jpegSecondPump = false;
+    let pageUnavailable = false;
     const video = createRelayVideoDecoder((frame, packet, decodeMs) => {
-      if (stopped || !canvasRef.current) return;
+      if (stopped || pageUnavailable || !canvasRef.current) return;
       const canvas = canvasRef.current;
       if (canvas.width !== frame.displayWidth) canvas.width = frame.displayWidth;
       if (canvas.height !== frame.displayHeight) canvas.height = frame.displayHeight;
@@ -2212,6 +2233,8 @@ function OrdinaryCobrowserPane({
     });
     /** 已绘制的最大 seq：两条 next 并发时乱序到达，旧帧直接丢。 */
     let drawnSeq = 0;
+    const receivedNavigation = new Map();
+    let pixelEpoch = 0;
     /** 上一帧的 transportMs = 往返耗时 − 执行端自报的等待耗时（waitMs）。
      *  **必须扣掉 waitMs**：长轮询在页面静止时会在执行端一直等到 400ms 超时，不扣的话
      *  "页面没动"会被当成"网络慢"，画质白白掉档。执行端拿它自校准往返下限并升降档
@@ -2219,15 +2242,22 @@ function OrdinaryCobrowserPane({
     let pendingTransport = -1;
     /** 画一帧 + 同步随帧回来的标签条/接管态。seq 只在推流路径上有（轮询路径恒为 0，不参与排序）。 */
     const applyResult = (r, seq) => {
+      const incomingNavigation = r.navigation || r.tabs?.find(t => t.id === r.id)?.navigation;
+      if (r.id && olderNavigation(receivedNavigation.get(r.id), incomingNavigation)) return;
+      if (r.id && incomingNavigation) receivedNavigation.set(r.id, incomingNavigation);
+      pageUnavailable = !!r.pageUnavailable || !!r.empty;
+      if (pageUnavailable) video.reset();
+      if (r.pageUnavailable || r.empty) pixelEpoch++;
+      const epoch = pixelEpoch;
       // 拿到任意一次成功回包 = 「前端 → 服务器 → 执行端 → 浏览器」整条链是通的，
       // 据此收起"正在连接"。不必等到有像素：远端没有活窗口时回的是 empty，
       // 那也是一个明确结论，该显示空态而不是继续转圈。
       setRelayConnected(true);
-      setRelayError("");
+      setRelayError(r.captureError || "");
       // 远端该对话没有活窗口：主进程如实回报 empty（不再凭空造 about:blank 来截图）。
       // 清掉画布，避免停留在上一台设备的残帧上。
       setRemoteEmpty(!!r.empty);
-      if (r.empty && canvasRef.current) {
+      if ((r.empty || r.pageUnavailable) && canvasRef.current) {
         try {
           const c = canvasRef.current;
           c.getContext("2d").clearRect(0, 0, c.width, c.height);
@@ -2240,7 +2270,7 @@ function OrdinaryCobrowserPane({
         const img = new Image();
         img.onload = () => {
           // 解码是异步的：等到这里时可能已经有更新的帧画过了，别用旧帧盖掉新帧。
-          if (stopped || seq < drawnSeq) return;
+          if (stopped || seq < drawnSeq || epoch !== pixelEpoch) return;
           try {
             const ctx = canvas.getContext("2d");
             if (canvas.width !== img.width) canvas.width = img.width;
@@ -2256,7 +2286,7 @@ function OrdinaryCobrowserPane({
       if (typeof r.controlHolder === "string") setControlHolder(r.controlHolder);
       if (typeof r.followAgent === "boolean") setFollowAgentState(r.followAgent);
       if (Array.isArray(r.tabs)) {
-        setTabs(r.tabs);
+        setTabs(previous => mergeNavigationTabs(previous, r.tabs));
         setActiveId(r.activeId || null);
         setAgentActiveId(r.agentActiveId || null);
       }
@@ -3179,6 +3209,9 @@ function OrdinaryCobrowserPane({
 
       {/* 视口：同机 = 原生 WebContentsView 覆盖锚点；跨机 = server 中继帧渲染到 canvas + 输入回传 */}
       <div className="cobrowser-viewport-wrap">
+        {(!isCross || !crossOffline) && <CobrowserNavigationStatus navigation={activeTab?.navigation}
+          device={isCross ? crossDeviceName : '本机'} onRetry={() => navAction('reload')}
+          onStop={() => navAction('stop')} onBack={() => navAction('back')} canGoBack={activeTab?.canGoBack} />}
         {/* 页内 JS 对话框的应答入口 —— **本机、跨机一律渲染**。
             页面的 alert/confirm/prompt 已在注入层被全部收编（不再有原生框这条分叉），所以无论
             触发者是人还是 agent、浏览器在本机还是别的设备，这里都是唯一的应答入口。
@@ -3303,8 +3336,8 @@ function OrdinaryCobrowserPane({
             <canvas
               ref={canvasRef}
               className="cobrowser-remote-canvas"
-              style={remoteDefaultPage ? { visibility: "hidden" } : undefined}
-              tabIndex={remoteDefaultPage ? -1 : 0}
+              style={remoteDefaultPage || hasNavigationStatus(activeTab?.navigation) ? { visibility: "hidden" } : undefined}
+              tabIndex={remoteDefaultPage || hasNavigationStatus(activeTab?.navigation) ? -1 : 0}
               onMouseDown={onCanvasClick}
               onContextMenu={(e) => e.preventDefault()}
               onWheel={onCanvasWheel}
@@ -3328,6 +3361,9 @@ function OrdinaryCobrowserPane({
                   这个标签页在那台机器上，画面无法中继过来。等它重新上线即可查看；或点「＋」在本机新建一个。
                 </p>
               </div>
+            ) : hasNavigationStatus(activeTab?.navigation) ? null : relayError && relayConnected ? (
+              <div className="cobrowser-remote-empty" role="status"><p>网站状态可达，但画面暂时不可用</p>
+                <p className="cobrowser-remote-empty-hint">投屏暂时无法提供画面，正在重试。这不等于网站加载失败。</p></div>
             ) : !relayConnected ? (
               <div className="cobrowser-remote-empty">
                 <RotateCw size={22} strokeWidth={1.5} className="cobrowser-connecting-spin" aria-hidden />

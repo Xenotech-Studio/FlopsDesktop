@@ -1,0 +1,21 @@
+.cobrowser-navigation-status {
+  position: absolute;
+  inset: 0;
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: auto;
+  padding: 24px;
+  box-sizing: border-box;
+  background: var(--color-bg, #fafafa);
+  color: var(--color-text, inherit);
+}
+.cobrowser-navigation-card { width: min(100%, 520px); margin: auto; overflow-wrap: anywhere; font-size: 13px; line-height: 1.7; }
+.cobrowser-navigation-card h2 { font-size: 20px; margin: 12px 0 8px; }
+.cobrowser-navigation-card code { display: block; margin: 12px 0; opacity: .75; }
+.cobrowser-navigation-card details { margin-top: 16px; }
+.cobrowser-navigation-card summary { cursor: pointer; }
+.cobrowser-navigation-card button:disabled { opacity: .45; cursor: not-allowed; }
+.cobrowser-navigation-card button:focus-visible, .cobrowser-navigation-card summary:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+.cobrowser-navigation-site { font-weight: 600; }

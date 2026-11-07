@@ -7,15 +7,19 @@ function createNewtabHandoff({ presentation, attached, raise, frame, retire, lay
     if (records.get(r.child) !== r) return;
     records.delete(r.child);
     clearTimeout(r.retry);
-    const wc = r.child.view.webContents;
-    for (const event of ['dom-ready', 'did-finish-load', 'did-stop-loading']) wc.removeListener(event, r.loaded);
-    wc.removeListener('did-start-navigation', r.navigating);
-    wc.removeListener('destroyed', r.closed);
-    r.old.view.webContents.removeListener('destroyed', r.closed);
+    const wc = r.wc;
+    for (const event of ['dom-ready', 'did-finish-load', 'did-stop-loading']) wc?.removeListener?.(event, r.loaded);
+    wc?.removeListener?.('did-start-navigation', r.navigating);
+    wc?.removeListener?.('destroyed', r.closed);
+    r.oldWc?.removeListener?.('destroyed', r.closed);
+    // Hide immediately, before asynchronous retirement: no old newtab pixels
+    // may cover the shell's navigation failure surface.
+    try { r.old.view.setVisible(false); } catch {}
     retire(r.old);
   }
   function begin(old, child) {
-    const r = { old, child, document: 0, attachment: 0, loadedDocument: -1, paintedDocument: -1, pending: false };
+    const r = { old, child, wc: child.view.webContents, oldWc: old.view.webContents,
+      document: 0, attachment: 0, loadedDocument: -1, paintedDocument: -1, pending: false };
     records.set(child, r);
     const wc = child.view.webContents;
     // createWindow mounted the child hidden. Put the existing pixels above it
@@ -69,7 +73,8 @@ function createNewtabHandoff({ presentation, attached, raise, frame, retire, lay
       });
     }
   }
-  return { begin, coverFor, afterLayout, previousFor: child => records.get(child)?.old };
+  return { begin, coverFor, afterLayout, cancel: child => { const r = records.get(child); if (r) finish(r); },
+    previousFor: child => records.get(child)?.old };
 }
 
 module.exports = { createNewtabHandoff };

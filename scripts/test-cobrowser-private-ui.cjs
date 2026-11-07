@@ -9,10 +9,12 @@ function load(file) {
   const module = { exports: {} };
   vm.runInNewContext(code, { module, exports: module.exports, require: id => {
     if (id === './ModeSwitchIcon') return load('ModeSwitchIcon.jsx');
+    if (id === './CobrowserNavigationStatus') return load('CobrowserNavigationStatus.jsx');
+    if (id.endsWith('.css')) return {};
     if (id === './LeftPaneLeadControls') return { __esModule: true, default: () => React.createElement('span', { 'data-mode-switcher': true }) };
     if (id.startsWith('../lib/')) return {};
     return require(id);
-  } });
+  }, URL });
   return module.exports;
 }
 const { default: Pane, PrivateGroupToggle, privateInputUrl } = load('CobrowserPrivatePane.jsx');

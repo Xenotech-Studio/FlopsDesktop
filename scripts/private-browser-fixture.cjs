@@ -6,7 +6,10 @@ function fixture({ enhanced = false, applyProxy = async () => {} } = {}) {
   class WC extends EventEmitter {
     constructor() { super(); this.id = ++id; this.mainFrame = {}; this.navigationHistory = { canGoBack: () => false, canGoForward: () => false }; }
     isDestroyed() { return !!this.dead; } getURL() { return this.url || ''; } getTitle() { return 'PRIVATE-SENTINEL-TITLE'; }
-    async loadURL(url) { this.url = url; this.emit('did-navigate'); }
+    async loadURL(url) { this.emit('did-start-navigation', { isMainFrame: true, url }); this.url = url;
+      this.emit('did-navigate', {}, url); this.emit('did-finish-load'); this.emit('did-stop-loading'); }
+    stop() { this.emit('did-stop-loading'); }
+    reload() { return this.loadURL(this.url); }
     setWindowOpenHandler(fn) { this.popup = fn; }
     close() { if (!this.dead) { this.dead = true; this.emit('destroyed'); } }
     send(channel, value) { messages.push({ channel, value }); }
@@ -20,6 +23,7 @@ function fixture({ enhanced = false, applyProxy = async () => {} } = {}) {
   const electron = { WebContentsView: View, ipcMain: { handle: (channel, fn) => handlers.set(channel, fn) },
     dialog: { showMessageBox: async () => ({ response: 1 }) }, session: { fromPartition(partition, options) {
       const s = { partition, options, cleared: [] }; sessions.push(s);
+      s.webRequest = { onBeforeRequest: fn => { s.beforeRequest = fn; } };
       for (const key of ['clearStorageData','clearCache','clearAuthCache','closeAllConnections']) s[key] = async () => { s.cleared.push(key); };
       for (const key of ['setPermissionCheckHandler','setPermissionRequestHandler','setDevicePermissionHandler','setDisplayMediaRequestHandler']) s[key] = fn => { s[key + 'Fn'] = fn; };
       s.on = (key, fn) => { s[key] = fn; }; return s;

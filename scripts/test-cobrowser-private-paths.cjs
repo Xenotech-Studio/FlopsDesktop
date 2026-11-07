@@ -2,6 +2,7 @@
 const test = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
 const acorn = require('acorn');
 const { fixture } = require('./private-browser-fixture.cjs');
+const { navigationOverlay, navigationFailure } = require('../main/cobrowserNavigation');
 const source = fs.readFileSync(require.resolve('../main/browserView'), 'utf8');
 const ast = acorn.parse(source, { ecmaVersion: 'latest' });
 const functionSource = name => { const n = ast.body.find(n => n.type === 'FunctionDeclaration' && n.id.name === name); assert(n, name); return source.slice(n.start, n.end); };
@@ -20,7 +21,7 @@ test('ordinary home cannot remain mounted or recover over a blank private start'
   const f = fixture(); await f.call('bind'); await f.call('new'); await f.layout(1);
   const ordinary = { view: { webContents: { isDestroyed: () => false }, setVisible(v) { this.visible = v; } } };
   f.host.contentView.addChildView(ordinary.view);
-  const s = { embeddedPrivateBrowser: f.controller, getMainWindow: () => f.host,
+  const s = { navigationOverlay, embeddedPrivateBrowser: f.controller, getMainWindow: () => f.host,
     viewAttached: (h, v) => h.contentView.children.includes(v), logView() {} };
   vm.createContext(s);
   vm.runInContext(functionSource('detachPage') + functionSource('mountPage'), s);
@@ -45,7 +46,7 @@ async function setup(mode) {
   const conv = { windowIds: [...windows.keys()], activeWindowId: windows.size ? 'ordinary' : null, agentWindowId: windows.size ? 'ordinary' : null, visible: false, followAgent: true };
   const target = () => windows.get(conv.activeWindowId) || null;
   const guard = win => { assert.equal(win, ordinary, 'ordinary operation must never receive a private view'); effects.push(win.id); };
-  const sandbox = { Buffer, console, Set, Map, Promise, windows, convs: new Map([['a', conv]]), selfExecutorId: 'test', GLOBAL_GROUP: 'global',
+  const sandbox = { navigationOverlay, navigationFailure, Buffer, console, Set, Map, Promise, windows, convs: new Map([['a', conv]]), selfExecutorId: 'test', GLOBAL_GROUP: 'global',
     normalizeObjectId: x => String(x || '').replace(/^test:/, ''), groupKeyOf: x => x, globalWindowId: x => `test:${x}`,
     getConv: () => conv, touchConv() {}, nowMs: () => 1000, historyIntent: x => x, fetchConvRecords: async () => [],
     activeWindowOf: target, agentWindowOf: target, ensureAgentWindow: async () => target(), ensureActiveWindow: async () => target(),

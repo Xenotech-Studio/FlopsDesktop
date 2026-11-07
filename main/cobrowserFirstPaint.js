@@ -99,7 +99,12 @@ function createFirstPaintGate({ createCover, mountCover, removeCover, attached, 
       });
     }
   }
-  return { track, prepare, afterLayout, ready: win => ready.has(win) };
+  function cancel(win) {
+    const r = pending.get(win);
+    if (r) dispose(win, r);
+    ready.delete(win);
+  }
+  return { track, prepare, afterLayout, cancel, ready: win => ready.has(win) };
 }
 
 module.exports = { createFirstPaintGate };

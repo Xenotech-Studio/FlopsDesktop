@@ -2,6 +2,7 @@
 const crypto = require('node:crypto');
 const { createPermissionManager } = require('./cobrowserPermissions');
 const { webUrl } = require('./cobrowserPrivate');
+const { createNavigation, navigationOverlay } = require('./cobrowserNavigation');
 
 // Local presentation only. NEVER register these views in browserView windows/convs,
 // metadata, history, icons, relay, capture or CDP helpers. This is an application
@@ -19,7 +20,9 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
   function snapshot(cid) {
     const g = groups.get(cid);
     return { conversationId: cid, revision, selected: !!g?.selected, enhanced: enhanced(), error: g?.error || '',
-      active: g?.active || null, tabs: g ? [...g.tabs.values()].map(t => ({ id: t.id, title: t.title, url: t.url,
+      active: g?.active || null, tabs: g ? [...g.tabs.values()].map(t => ({ id: t.id, title: t.title,
+        url: navigationOverlay(t.navigation?.snapshot()) ? t.navigation.snapshot().requestedUrl || t.url : t.url,
+        navigation: t.navigation?.snapshot() || null,
         canGoBack: t.wc.navigationHistory.canGoBack(), canGoForward: t.wc.navigationHistory.canGoForward() })) : [],
       permissions: g?.permissions.list() || { requests: [], labels: {} } };
   }
@@ -43,6 +46,7 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
     if (!g?.selected || !b || !surface.pageVisible || g.permissions.list().requests.length || g.confirming) return;
     const t = g.tabs.get(g.active);
     if (!t || t.wc.isDestroyed() || epoch !== revision) return;
+    if (navigationOverlay(t.navigation?.snapshot())) return;
     // Blank private tabs use the shell's data-free start surface, never the
     // ordinary home document / its bookmark preload or cached native pixels.
     if (!t.url || t.url === 'about:blank') return;
@@ -99,6 +103,10 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
     const partition = `flops-private-${crypto.randomUUID()}`;
     const ses = session.fromPartition(partition, { cache: false });
     const g = { cid, host: s.host, session: ses, tabs: new Map(), selected: false, active: null, closed: false };
+    ses.webRequest.onBeforeRequest((details, callback) => {
+      for (const t of g.tabs.values()) if (t.wc.id === details.webContentsId) t.navigation.request(details);
+      callback({});
+    });
     g.permissions = createPermissionManager({ profile: partition,
       allowedPage: wc => !g.closed && [...g.tabs.values()].some(t => t.wc === wc),
       notify: () => changed(cid) });
@@ -126,6 +134,7 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
     const wc = view.webContents;
     const t = { id: crypto.randomUUID(), view, wc, host: null, title: '新无痕标签', url: '', recordHistory: false };
     g.tabs.set(t.id, t); g.active = t.id; g.selected = true;
+    t.navigation = createNavigation(wc, { changed: () => { if (!g.closed) changed(g.cid); } });
     const update = () => { if (g.closed || wc.isDestroyed()) return; t.url = wc.getURL(); t.title = wc.getTitle() || '新无痕标签'; changed(g.cid); };
     for (const event of ['did-navigate', 'did-navigate-in-page', 'page-title-updated']) wc.on(event, update);
     wc.on('before-input-event', (event, input) => {
@@ -142,7 +151,7 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
       if (!g.tabs.size) void dispose(g.cid); else changed(g.cid);
     });
     changed(g.cid);
-    void wc.loadURL(url).catch(() => { if (!g.closed) { g.error = '页面未能加载，请检查地址或网络。'; publish(g.cid); } });
+    t.navigation.load(url);
   }
   function enqueue(cid, task) {
     const next = (queues.get(cid) || Promise.resolve()).catch(() => {}).then(task);
@@ -208,10 +217,11 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
             if (response === 1 && !g.closed && surfaces.get(cid)?.owner === owner) t.wc.close({ waitForBeforeUnload: false });
             break;
           }
-          case 'navigate': { const url = webUrl(payload.url); if (!t || !url) return unavailable; g.error = ''; void t.wc.loadURL(url).catch(() => { if (!g.closed) { g.error = '页面未能加载'; publish(cid); } }); break; }
+          case 'navigate': { const url = webUrl(payload.url); if (!t || !url) return unavailable; t.navigation.load(url); break; }
           case 'back': if (t?.wc.navigationHistory.canGoBack()) t.wc.navigationHistory.goBack(); break;
           case 'forward': if (t?.wc.navigationHistory.canGoForward()) t.wc.navigationHistory.goForward(); break;
-          case 'reload': t?.wc.reload(); break;
+          case 'reload': if (!t) return unavailable; return t.navigation.retry();
+          case 'stop': if (!t) return unavailable; t.navigation.stop(); break;
           case 'devtools': t?.wc.openDevTools({ mode: 'detach' }); break;
           default: return unavailable;
         }

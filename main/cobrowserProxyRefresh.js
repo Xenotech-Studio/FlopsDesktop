@@ -12,6 +12,7 @@ function createProxyRefresh({ current, alive, eligible, reload }) {
       // Observe the method before DNS/connect can fail; leave requests unchanged.
       wc.session.webRequest.onBeforeRequest((details, callback) => {
         const r = pages.get(details.webContentsId);
+        r?.win.navigation?.request(details);
         if (r && details.resourceType === 'mainFrame' && details.url === r.url) {
           // Fail closed if concurrent requests leave any doubt about replay safety.
           if (r.method !== 'POST' && r.method !== 'UNSAFE') r.method = details.method === 'GET' ? 'GET' : 'UNSAFE';
