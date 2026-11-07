@@ -1,0 +1,11 @@
+{"time":1794046776230,"pid":34048,"event":"journal-read","entries":[]}
+{"time":1794046835762,"pid":34048,"event":"system-volume:start","session":"243b105a-8322-4d64-a800-8e9fd95aedb8","sender":1}
+{"time":1794046835762,"pid":34048,"event":"controller-start"}
+{"time":1794046835765,"pid":34048,"event":"journal-write","entries":[{"uid":"BuiltInSpeakerDevice","original":0.6036359071731567,"target":0.15090897679328918,"created":1794046835765,"confirmed":false}]}
+{"time":1794046835778,"pid":34048,"event":"attenuate-write","entry":{"uid":"BuiltInSpeakerDevice","original":0.6036359071731567,"target":0.15090897679328918,"created":1794046835765,"confirmed":false}}
+{"time":1794046835901,"pid":34048,"event":"attenuate-error","error":"volume-readback-unconfirmed","devices":[{"uid":"BuiltInSpeakerDevice","id":112,"value":0.150908961892128,"muted":false,"default":true},{"uid":"ImmersedAudioDriver","id":75,"value":0.7340745329856873,"muted":false,"default":false},{"uid":"OrayVirtualAudioDevice_UID","id":87,"value":1,"muted":false,"default":false}]}
+{"time":1794046836914,"pid":34048,"event":"journal-write","entries":[{"uid":"BuiltInSpeakerDevice","original":0.6036359071731567,"target":0.15090897679328918,"created":1794046835765,"confirmed":false,"restoring":true}]}
+{"time":1794046836926,"pid":34048,"event":"restore-write","entry":{"uid":"BuiltInSpeakerDevice","original":0.6036359071731567,"target":0.15090897679328918,"created":1794046835765,"confirmed":false,"restoring":true},"observed":0.150908961892128}
+{"time":1794046836940,"pid":34048,"event":"journal-write","entries":[]}
+{"time":1794046846913,"pid":34048,"event":"system-volume:stop","session":"243b105a-8322-4d64-a800-8e9fd95aedb8","sender":1}
+{"time":1794046846914,"pid":34048,"event":"controller-stop"}

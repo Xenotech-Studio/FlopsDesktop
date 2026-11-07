@@ -44,10 +44,11 @@ static napi_value Set(napi_env e,napi_callback_info info) {
   }
   Float32 scalar=value; auto a=addr(kAudioDevicePropertyVolumeScalar);
   if(AudioObjectSetPropertyData(id,&a,0,nullptr,sizeof(scalar),&scalar)!=noErr) { napi_throw_error(e,nullptr,"set-volume"); return nullptr; }
-  // HAL setters may complete asynchronously. Confirm exact Float32 before ownership is committed.
+  // HAL setters may complete asynchronously and scalar/dB conversion can round
+  // by a few Float32 ULPs. Match the controller tolerance, not bitwise equality.
   for (int attempt=0; attempt<50; ++attempt) {
     Float32 actual;
-    if(read(id,a,actual) && actual==scalar) { napi_value v; napi_get_undefined(e,&v); return v; }
+    if(read(id,a,actual) && std::fabs(actual-scalar)<=1e-6f) { napi_value v; napi_get_undefined(e,&v); return v; }
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
   napi_throw_error(e,nullptr,"volume-readback-unconfirmed"); return nullptr;

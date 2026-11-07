@@ -1,6 +1,15 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
+function trace(event, details = {}) {
+  if (!process.env?.FLOPS_VOLUME_TRACE) return;
+  try { fs.appendFileSync(process.env.FLOPS_VOLUME_TRACE, JSON.stringify({ time: Date.now(), pid: process.pid, event, ...details }) + '\n'); } catch {}
+}
+
+// CoreAudio scalar ↔ dB conversion may round by a few Float32 ULPs.
+// This is far below a user volume step; do not accept coarse quantization.
+const sameVolume = (a, b) => Number.isFinite(a) && Math.abs(a - b) <= 1e-6;
+
 // Write-ahead journal: never change hardware unless its original Float32 is durable.
 class VolumeController {
   constructor(api, journal) {
@@ -10,11 +19,12 @@ class VolumeController {
       const data = JSON.parse(fs.readFileSync(journal, 'utf8'));
       if (!Array.isArray(data) || data.some(e => typeof e.uid !== 'string' ||
         ![e.original, e.target].every(n => Number.isFinite(n) && n >= 0 && n <= 1))) throw Error('invalid-volume-journal');
-      this.entries = data;
+      this.entries = data; trace('journal-read', { entries: data });
     }
     this.tick();
   }
   save() {
+    trace('journal-write', { entries: this.entries });
     const temp = this.journal + '.tmp';
     const fd = fs.openSync(temp, 'w', 0o600);
     try { fs.writeFileSync(fd, JSON.stringify(this.entries)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
@@ -29,16 +39,20 @@ class VolumeController {
       if (!d) return true; // unplugged: retain until this UID returns, even across restarts
       // An interrupted, unconfirmed HAL write may still be settling after restart.
       if (!entry.confirmed && Date.now() - entry.created < 1000) return true;
-      if (d.value === entry.original) { changed = true; return false; }
-      if (entry.confirmed && !entry.restoring && d.value !== entry.target) { changed = true; return false; } // user owns the new value
+      if (sameVolume(d.value, entry.original)) { changed = true; return false; }
+      if (entry.confirmed && !entry.restoring && !sameVolume(d.value, entry.target)) {
+        trace('preserve-external-volume', { uid: entry.uid, observed: d.value, target: entry.target });
+        changed = true; return false;
+      } // user owns the new value
       try {
         entry.restoring = true;
         this.save();
+        trace('restore-write', { entry, observed: d.value });
         this.api.set(d.id, entry.original);
         // HAL writes can be asynchronous. Keep the journal until readback confirms restoration.
         const after = this.api.snapshot().find(d => d.uid === entry.uid);
-        if (after?.value === entry.original) { changed = true; return false; }
-      } catch { /* retry on next tick/start */ }
+        if (sameVolume(after?.value, entry.original)) { changed = true; return false; }
+      } catch (error) { trace('restore-error', { error: error.message }); /* retry on next tick/start */ }
       return true;
     });
     if (changed) this.save();
@@ -59,19 +73,27 @@ class VolumeController {
             this.entries.push(entry);
             this.save();
             try {
+              trace('attenuate-write', { entry });
               this.api.set(d.id, entry.target);
-              if (this.api.snapshot().find(device => device.uid === entry.uid)?.value !== entry.target) throw Error('volume-readback');
+              const actual = this.api.snapshot().find(device => device.uid === entry.uid)?.value;
+              if (!sameVolume(actual, entry.target)) throw Error('volume-readback');
+              entry.target = actual; // Remember the hardware's accepted scalar for ownership checks.
               entry.confirmed = true;
+              trace('attenuate-confirmed', { entry });
               this.save();
             }
-            catch { this.active = false; this.restore(this.api.snapshot()); }
+            catch (error) {
+              this.active = false;
+              trace('attenuate-error', { error: error.message });
+              this.restore(this.api.snapshot());
+            }
           }
         }
       }
-    } catch { /* persistence / hardware failures must never break capture */ }
+    } catch (error) { trace('tick-error', { error: error.message }); /* must never break capture */ }
   }
-  start() { if (!this.active) { this.active = true; this.device = null; this.tick(); } return { ok: true }; }
-  stop() { this.active = false; this.device = null; this.tick(); return { ok: true }; }
+  start() { trace('controller-start'); if (!this.active) { this.active = true; this.device = null; this.tick(); } return { ok: true }; }
+  stop() { trace('controller-stop'); this.active = false; this.device = null; this.tick(); return { ok: true }; }
 }
 
 function registerSystemVolume({ app, ipcMain }) {
@@ -88,6 +110,7 @@ function registerSystemVolume({ app, ipcMain }) {
     } catch (error) { console.warn('[system-volume] unavailable:', error.message); }
   });
   ipcMain.handle('system-volume:start', (event, args = {}) => {
+    trace('system-volume:start', { session: args.session, owner: owner?.id, sender: event.sender.id });
     if (typeof args.session !== 'string' || args.session.length > 128 || owner) return { ok: false };
     if (!controller) return { ok: false };
     owner = event.sender; session = args.session;
@@ -95,6 +118,7 @@ function registerSystemVolume({ app, ipcMain }) {
     return controller.start();
   });
   ipcMain.handle('system-volume:stop', (event, args = {}) => {
+    trace('system-volume:stop', { session: args.session, sender: event.sender.id });
     if (owner === event.sender && session === args.session) end();
     return { ok: true };
   });

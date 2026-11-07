@@ -1,0 +1,23 @@
+[
+  {
+    "uid": "BuiltInSpeakerDevice",
+    "id": 112,
+    "value": 0.6036359071731567,
+    "muted": false,
+    "default": true
+  },
+  {
+    "uid": "ImmersedAudioDriver",
+    "id": 75,
+    "value": 0.7340745329856873,
+    "muted": false,
+    "default": false
+  },
+  {
+    "uid": "OrayVirtualAudioDevice_UID",
+    "id": 87,
+    "value": 1,
+    "muted": false,
+    "default": false
+  }
+]

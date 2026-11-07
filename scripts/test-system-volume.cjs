@@ -108,3 +108,21 @@ test('main IPC restores on renderer loss, navigation, disable, normal quit; stal
     f.api.set=originalSet;
   }
 });
+test('Float32 HAL rounding holds attenuation across ticks and restores on stop', t => {
+  const f = fixture(t), original = f.values[0].value;
+  f.api.set = (id, value) => {
+    // Real built-in speaker repro: target/readback differ by one Float32 ULP.
+    f.values[0].value = value === original ? original : Math.fround(value - 1.49e-8);
+    f.writes.push([id, f.values[0].value]);
+  };
+  f.c.start();
+  assert.equal(f.c.active, true);
+  assert.equal(f.c.entries[0].confirmed, true);
+  assert.equal(f.c.entries[0].target, f.values[0].value);
+  for (let i = 0; i < 60; i++) f.c.tick();
+  assert.equal(f.writes.length, 1, 'no rollback while recording');
+  f.c.stop();
+  assert.equal(f.values[0].value, original);
+  assert.equal(f.writes.length, 2);
+  assert.deepEqual(f.c.entries, []);
+});
