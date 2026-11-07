@@ -2,11 +2,13 @@
 #include <napi.h>
 #include <memory>
 #include <cstring>
+#include <cstdlib>
 
 // Main-process, application-local observation only. Never suppress NSEvents.
 static id monitor = nil;
 static __weak NSView* targetView = nil;
 static Napi::ThreadSafeFunction callback;
+static bool collectTiming = false;
 struct Sample {
   bool magnify, precise, control, meta;
   NSUInteger phase, momentum;
@@ -38,6 +40,7 @@ static Napi::Value Start(const Napi::CallbackInfo& info) {
     Napi::Error::New(env, "Expected one main-thread callback and no active monitor").ThrowAsJavaScriptException(); return env.Undefined();
   }
   callback = Napi::ThreadSafeFunction::New(env, info[0].As<Napi::Function>(), "Flops native scroll", 0, 1);
+  collectTiming = std::getenv("FLOPS_SCROLL_PERF") != nullptr;
   monitor = [NSEvent addLocalMonitorForEventsMatchingMask:(NSEventMaskScrollWheel | NSEventMaskMagnify) handler:^NSEvent*(NSEvent* event) {
     NSView* view = targetView;
     if (!view || !view.window || event.window != view.window) return event;
@@ -66,6 +69,11 @@ static Napi::Value Start(const Napi::CallbackInfo& info) {
       value.Set("clientX", sample->x); value.Set("clientY", sample->y);
       value.Set("ctrlKey", sample->control); value.Set("metaKey", sample->meta);
       value.Set("timestamp", sample->timestamp);
+      // Diagnostic only: same AppKit uptime clock as NSEvent.timestamp; do not
+      // subtract renderer performance.now() from an NSEvent timestamp.
+      if (collectTiming) {
+        value.Set("nativeToMainMs", (NSProcessInfo.processInfo.systemUptime - sample->timestamp) * 1000.0);
+      }
       value.Set("windowNumber", double(sample->windowNumber));
       fn.Call({value});
     });

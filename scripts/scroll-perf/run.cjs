@@ -1,0 +1,60 @@
+// Isolated development renderer, actual FlowChart with synthetic tasks. No API,
+// database, account or running user's application is used or terminated.
+const {app,BrowserWindow,ipcMain}=require('electron');
+const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
+const webpack=require('webpack'),DevServer=require('webpack-dev-server');
+const HtmlWebpackPlugin=require('html-webpack-plugin');
+const directory=fs.mkdtempSync(path.join(os.tmpdir(),'flops-scroll-perf-'));
+app.setPath('userData',path.join(directory,'profile'));
+process.env.FLOPS_SCROLL_PERF='1';
+let win,server,deliver,windowNumber,syntheticRunning=false;
+const now=()=>performance.timeOrigin+performance.now();
+app.whenReady().then(async()=>{
+  const base=require('../../config/webpack.config.js');
+  const compiler=webpack({...base,mode:'development',devtool:false,module:{rules:[...base.module.rules,{test:/EditableNode\.jsx$/,enforce:'pre',use:path.join(__dirname,'node-counter.cjs')}]},entry:path.join(__dirname,'entry.jsx'),output:{path:path.join(directory,'dist'),filename:'bundle.js'},plugins:[new HtmlWebpackPlugin({title:'FlowTask 滚动性能 · 隔离开发窗口'}),new webpack.NormalModuleReplacementPlugin(/^\.\/canvasWheel\.js$/,r=>{if(r.context.endsWith('/FlowChart'))r.request=path.join(__dirname,'wheel.js');})]});
+  server=new DevServer({host:'127.0.0.1',port:0,hot:false,client:false},compiler);
+  await server.start();
+  const port=server.server.address().port;
+  const {registerNativeScroll}=require('../../main/nativeScroll');
+  const service=registerNativeScroll({app,ipcMain,getMainWindow:()=>win,load:p=>{
+    const addon=require(p);return{start:cb=>{deliver=cb;return addon.start(e=>{if(!syntheticRunning)cb(e);});},stop:()=>addon.stop(),setWindow:handle=>{windowNumber=addon.setWindow(handle);return windowNumber;}};
+  }});
+  win=new BrowserWindow({width:1400,height:950,webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,backgroundThrottling:false}});
+  const send=win.webContents.send.bind(win.webContents);
+  win.webContents.send=(channel,sample)=>send(channel,channel==='native-scroll:event'?{...sample,sentAt:now()}:sample);
+  service.attach(win);
+  ipcMain.handle('perf:clock',()=>now());
+  ipcMain.handle('perf:run',async()=>{
+    syntheticRunning=true;
+    const start=performance.now();
+    for(let i=0;i<200;i++){
+      await new Promise(resolve=>setTimeout(resolve,Math.max(0,start+i*10-performance.now())));
+      deliver({windowNumber,kind:'wheel',phase:i<150?4:0,momentumPhase:i<150?0:4,deltaX:2,deltaY:1,clientX:700,clientY:450,wheelDeltaY:0,synthetic:true});
+    }
+    await new Promise(resolve=>setTimeout(resolve,100));
+    syntheticRunning=false;
+  });
+  ipcMain.handle('perf:save',(_event,result)=>{
+    const file=path.join(directory,`${String(result.label).replace(/[^a-z0-9-]/gi,'_')}-${Date.now()}.json`);
+    fs.writeFileSync(file,JSON.stringify(result,null,2));
+    const {records,frames,commits,...summary}=result;console.log('MEASUREMENT',JSON.stringify(summary));console.log('RESULT',file);return file;
+  });
+  await win.loadURL(`http://127.0.0.1:${port}/${process.argv.includes('--batch')?'?batch=1':''}`);
+  console.log('READY',directory);
+  if(process.argv.includes('--auto')){
+    await new Promise(resolve=>setTimeout(resolve,8000));
+    console.log('NODES',await win.webContents.executeJavaScript('document.querySelectorAll(".react-flow__node").length'));
+    win.webContents.debugger.attach('1.3');
+    const trace=[];
+    win.webContents.debugger.on('message',(_event,method,params)=>{if(method==='Tracing.dataCollected')trace.push(...params.value);});
+    await win.webContents.debugger.sendCommand('Tracing.start',{categories:'devtools.timeline,blink.user_timing',transferMode:'ReportEvents'});
+    await win.webContents.executeJavaScript('document.querySelector("button").click();true');
+    setTimeout(async()=>{
+      const done=new Promise(resolve=>{const listener=(_e,method)=>{if(method==='Tracing.tracingComplete'){win.webContents.debugger.removeListener('message',listener);resolve();}};win.webContents.debugger.on('message',listener);});
+      await win.webContents.debugger.sendCommand('Tracing.end');await done;
+      const file=path.join(directory,'trace.json');fs.writeFileSync(file,JSON.stringify({traceEvents:trace}));console.log('TRACE',file);app.quit();
+    },5000);
+  }
+}).catch(e=>{console.error(e);app.exit(1);});
+app.on('window-all-closed',()=>app.quit());
+app.on('will-quit',()=>{server?.stop();});
