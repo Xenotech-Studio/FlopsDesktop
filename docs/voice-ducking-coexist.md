@@ -57,3 +57,9 @@ FLOPS_ALLOW_MIC_TEST=1 FLOPS_COEXIST_MODE=interleaved \
 ## 改动范围
 
 只新增独立实验、聚合数据和本报告。没有修改 `_openCapture`、产品 helper、生命周期、默认设置或状态 UI；不把未通过门槛的方案交付为功能。工作区原有未提交录音和浏览器改动保持原样，不纳入本次提交。
+
+## 验证结果
+
+- 真实硬件共执行 15 轮，包括最终 6 轮交错对照；最终 3 个 control 均连续，3 个 VP 轮均有大于 100ms 的缺口。结论为连续性失败，不是测试程序启动失败。
+- `node --check scripts/test-voice-ducking-coexist.cjs` 和无授权环境变量时的拒绝执行检查通过；Swift 实验 helper 已实际编译运行。
+- 既有 `test-voice-capture.cjs` / `test-voice-capture-packaging.cjs` 共 18 项通过。未运行麦克风之外的整产品声学验收或打包公证。
