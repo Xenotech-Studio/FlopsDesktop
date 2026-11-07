@@ -66,6 +66,7 @@ class CaptureProcess {
         if (!this.stopping || this.ended || pcm.length || header.sequence !== this.sequence) throw new Error('invalid-end');
         if (header.voiceProcessingEnabled !== false || header.outputVoiceProcessingEnabled !== false ||
             header.engineStopped !== true) throw new Error('unconfirmed-voice-processing-release');
+        if (!this.ready) this.rejectStart(new Error('helper-stopped-before-ready'));
         this.engineStopped = true;
         this.ended = true;
       } else throw new Error('unknown-frame');
@@ -146,7 +147,7 @@ class CaptureProcess {
 }
 
 // Only a normally drained session can lend its process to another session.
-// Only the stopped engine survives idle, with VP disabled on both nodes; no prewarming, capture, converter or PCM.
+// Idle helpers retain no engine, audio nodes, converter or PCM; no prewarming.
 class CapturePool {
   constructor(executable, { spawnProcess = spawn, idleTimeout = 60000, killTimeout = 2500 } = {}) {
     this.executable = executable;

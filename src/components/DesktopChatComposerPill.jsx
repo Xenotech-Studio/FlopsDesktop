@@ -659,10 +659,11 @@ function DesktopChatComposerPill({
             onPointerCancel={endMicPress}
             onContextMenu={(e) => { e.preventDefault(); void openMicMenu(); }}
             disabled={disabled || dictationState === "finalizing"}
+            aria-busy={dictationState === "starting"}
             aria-pressed={dictationActive}
             aria-haspopup="menu"
             aria-expanded={micMenuOpen}
-            className={`composer-mic-button${slideActive ? " is-sliding" : ""}${
+            className={`composer-mic-button${dictationState === "starting" ? " is-preparing" : ""}${slideActive ? " is-sliding" : ""}${
               dictationLocked
                 ? ` is-locked${dictationSpeaking ? " is-locked-speaking" : ""}`
                 : dictationActive
@@ -682,12 +683,16 @@ function DesktopChatComposerPill({
                 ? remoteMic.phase === "inviting" || remoteMic.phase === "pending"
                   ? "取消手机邀请"
                   : `${remoteMic.phoneName} 已连接 · 点击断开`
-                : dictationLocked
-                  ? "连续语音输入已锁定 · 点击解锁"
+                : dictationState === "starting"
+                  ? "准备中，请稍候 · 点击取消"
+                  : dictationState === "finalizing"
+                    ? "正在定稿…"
+                    : dictationLocked
+                  ? "可以说话 · 连续语音输入已锁定 · 点击解锁"
                   : dictationActive
                     ? dictationState === "finalizing"
                       ? "正在定稿…"
-                      : "结束语音输入"
+                      : "可以说话 · 点击结束语音输入"
                     : "语音输入（长按锁定 / 选择麦克风）"
             }
             title={
@@ -695,10 +700,14 @@ function DesktopChatComposerPill({
                 ? remoteMic.phase === "inviting" || remoteMic.phase === "pending"
                   ? "取消手机邀请"
                   : `${remoteMic.phoneName} 已连接 · 点击断开`
-                : dictationLocked
-                  ? "连续语音输入已锁定 · 点击解锁"
+                : dictationState === "starting"
+                  ? "准备中，请稍候 · 点击取消"
+                  : dictationState === "finalizing"
+                    ? "正在定稿…"
+                    : dictationLocked
+                  ? "可以说话 · 连续语音输入已锁定 · 点击解锁"
                   : dictationActive
-                    ? "结束语音输入"
+                    ? "可以说话 · 点击结束语音输入"
                     : "语音输入（长按锁定 / 选择麦克风）"
             }
           >

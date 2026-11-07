@@ -337,7 +337,9 @@ export function LocalDictationProvider({ session, children }) {
   const value = useMemo(
     () => ({
       dictationState,
-      captureNotice: captureStatus.mode === "idle" ? "" : describeDictationCapture(captureStatus),
+      captureNotice: dictationState === "starting" ? "准备中，请稍候…"
+        : dictationState === "finalizing" ? "正在结束录音…"
+        : captureStatus.mode === "idle" ? "" : describeDictationCapture(captureStatus),
       dictationError,
       locked,
       dictationSpeaking,

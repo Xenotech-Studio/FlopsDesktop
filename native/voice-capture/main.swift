@@ -4,7 +4,7 @@ import AudioToolbox
 import CoreAudio
 import Darwin
 
-// A persistent process retains one stopped engine with voice processing disabled between sessions. stdout: [uint32 BE JSON length][JSON][bytes PCM].
+// A persistent process retains no audio engine between sessions. stdout: [uint32 BE JSON length][JSON][bytes PCM].
 // stdin: bounded newline JSON commands. Diagnostics never share stdout.
 func diagnostic(_ message: String) {
     // Best effort only: a closed/full diagnostic pipe must never abort or block release.
@@ -46,6 +46,20 @@ final class Capture {
             "session": session, "enginePresent": engine != nil, "running": engine?.isRunning ?? false,
             "inputVP": engine?.inputNode.isVoiceProcessingEnabled ?? false,
             "outputVP": engine?.outputNode.isVoiceProcessingEnabled ?? false]
+        lock.lock()
+        fields["firstCallbackMs"] = firstCallbackMs
+        fields["lastCallbackMs"] = lastCallbackMs
+        fields["callbackCount"] = callbackCount
+        fields["stableSinceMs"] = stableSinceMs
+        lock.unlock()
+        if let engine = engine {
+            let format = engine.inputNode.outputFormat(forBus: 0)
+            fields["channels"] = format.channelCount
+            fields["sampleRate"] = format.sampleRate
+            let hardware = engine.inputNode.inputFormat(forBus: 0)
+            fields["deviceChannels"] = hardware.channelCount
+            fields["deviceSampleRate"] = hardware.sampleRate
+        }
         if let unit = engine?.inputNode.audioUnit {
             var running: UInt32 = 0
             var size = UInt32(MemoryLayout<UInt32>.size)
@@ -98,6 +112,12 @@ final class Capture {
     let lock = NSLock()
     var ring: [Data] = []
     var overflow = false
+    var firstCallbackMs: Double = 0
+    var firstPCMReported = false
+    var readySent = false
+    var stableSinceMs: Double = 0
+    var lastCallbackMs: Double = 0
+    var callbackCount = 0
     var active = false
     var stopping = false
     var output = Data()
@@ -124,9 +144,11 @@ final class Capture {
     }
 
     func start() throws {
-        probeUntil = 0
-        probe("start-command")
         guard !active && !stopping else { throw CaptureError.protocolError("already-started") }
+        firstCallbackMs = 0; firstPCMReported = false; readySent = false
+        stableSinceMs = 0; lastCallbackMs = 0; callbackCount = 0
+        probeUntil = 0; nextProbe = 0
+        probe("start-command")
         if formatChanged != 0 { throw CaptureError.protocolError("input-device-or-format-changed") }
         guard #available(macOS 14.0, *) else { throw CaptureError.protocolError("unsupported-os") }
         let permission = AVCaptureDevice.authorizationStatus(for: .audio)
@@ -145,11 +167,14 @@ final class Capture {
         self.engine = engine
         probe("engine-created")
         let input = engine.inputNode
+        probe("before-vp-enable")
         if !input.isVoiceProcessingEnabled { try input.setVoiceProcessingEnabled(true) }
+        probe("vp-enable-returned")
         input.voiceProcessingOtherAudioDuckingConfiguration =
-            AVAudioVoiceProcessingOtherAudioDuckingConfiguration(enableAdvancedDucking: false, duckingLevel: .max)
+            AVAudioVoiceProcessingOtherAudioDuckingConfiguration(enableAdvancedDucking: false, duckingLevel: .mid)
         probe("vp-enabled")
         let format = input.outputFormat(forBus: 0)
+        probe("format-read")
         guard format.sampleRate > 0, format.channelCount > 0,
               let converter = AVAudioConverter(from: format, to: target) else {
             throw CaptureError.protocolError("invalid-input-format")
@@ -164,11 +189,17 @@ final class Capture {
             guard buffer.format == format else {
                 OSAtomicOr32Barrier(1, &self.formatChanged); return
             }
+            guard buffer.frameLength > 0 else { return }
             // Consumer only removes one Data reference under this lock; JSON
             // encoding and pipe I/O happen outside it. Do not drop a callback
             // merely because the consumer was briefly scheduled concurrently.
             self.lock.lock()
             defer { self.lock.unlock() }
+            let now = ProcessInfo.processInfo.systemUptime * 1000
+            if self.firstCallbackMs == 0 { self.firstCallbackMs = now }
+            if self.lastCallbackMs == 0 || now - self.lastCallbackMs > 150 { self.stableSinceMs = now }
+            self.lastCallbackMs = now
+            self.callbackCount += 1
             var supplied = false
             self.convert { _, status in
                 if supplied { status.pointee = .noDataNow; return nil }
@@ -179,8 +210,10 @@ final class Capture {
         }
         tapped = true
         probe("tap-installed")
+        probe("before-prepare")
         engine.prepare()
         probe("prepared")
+        probe("before-start")
         try engine.start()
         probe("engine-started")
         if let observer = observer { NotificationCenter.default.removeObserver(observer) }
@@ -191,10 +224,7 @@ final class Capture {
             }
         active = true
         deadline = Date().addingTimeInterval(5)
-        frame(["type": "ready", "version": 1, "sampleRate": 16000, "channels": 1,
-            "encoding": "s16le", "ducking": true, "advancedDucking": false])
-        probe("ready")
-        diagnostic("capture-start session=\(session) processed-uplink=mono/16000/s16le ducking=max advanced=false")
+        diagnostic("capture-start session=\(session) waiting-for-pcm ducking=mid advanced=false")
     }
 
     // Called only under lock, or after the engine/tap have stopped.
@@ -213,37 +243,34 @@ final class Capture {
         }
     }
 
-    // Both nodes must revoke VP before an ended frame permits reuse.
+    // Dropping the entire graph releases VP without constructing replacement
+    // non-VP I/O units. No engine or audio node may be retained by idle helpers.
     func idleEvidence() throws -> [String: Any] {
-        guard let engine = engine, !engine.isRunning, !tapped,
-              !engine.inputNode.isVoiceProcessingEnabled,
-              !engine.outputNode.isVoiceProcessingEnabled else {
+        guard engine == nil, !tapped else {
             throw CaptureError.protocolError("unsafe-idle-audio-state")
         }
         return ["voiceProcessingEnabled": false, "outputVoiceProcessingEnabled": false,
-            "engineStopped": true]
+            "engineStopped": true, "engineDisposed": true]
     }
 
     func release() {
         probe("release-begin")
         if let observer = observer { NotificationCenter.default.removeObserver(observer) }
         observer = nil
-        if let engine = engine {
-            if engine.isRunning { engine.stop() }
-            probe("engine-stopped")
-            if tapped { engine.inputNode.removeTap(onBus: 0); tapped = false }
-            probe("tap-removed")
-            do {
-                if engine.inputNode.isVoiceProcessingEnabled || engine.outputNode.isVoiceProcessingEnabled {
-                    try engine.inputNode.setVoiceProcessingEnabled(false)
-                }
-                probe("vp-disabled")
-                _ = try idleEvidence()
-                diagnostic("capture-ducking-revoked session=\(session) input=false output=false")
-            } catch {
-                diagnostic("capture-release-failed \(error)")
-                exit(1)
-            }
+        if engine?.isRunning == true { engine?.stop() }
+        probe("engine-stopped")
+        if tapped { engine?.inputNode.removeTap(onBus: 0); tapped = false }
+        probe("tap-removed")
+        // Do not call setVoiceProcessingEnabled(false): that rebuilds ordinary
+        // I/O units only to keep them unused until the next recording.
+        engine = nil
+        probe("engine-disposed")
+        do {
+            _ = try idleEvidence()
+            diagnostic("capture-ducking-revoked session=\(session) engine=disposed input=false output=false")
+        } catch {
+            diagnostic("capture-release-failed \(error)")
+            exit(1)
         }
         lock.lock()
         if active { convert { _, status in status.pointee = .endOfStream; return nil } }
@@ -286,8 +313,9 @@ final class Capture {
 
     func tick() throws {
         let now = ProcessInfo.processInfo.systemUptime
-        if probing && now < probeUntil && now >= nextProbe {
-            probe("idle-sample"); nextProbe = now + 0.02
+        if probing && now >= nextProbe {
+            if active { probe("capture-sample"); nextProbe = now + 0.1 }
+            else if now < probeUntil { probe("idle-sample"); nextProbe = now + 0.02 }
         }
         var bytes = [UInt8](repeating: 0, count: 4096)
         let count = read(STDIN_FILENO, &bytes, bytes.count)
@@ -306,15 +334,30 @@ final class Capture {
         guard getppid() != 1 else { release(); exit(0) }
         var nextPcm: Data?
         lock.lock()
+        let callbackMs = firstCallbackMs
+        let stablePCM = callbackCount >= 3 && lastCallbackMs - stableSinceMs >= 200
+            && ProcessInfo.processInfo.systemUptime * 1000 - lastCallbackMs <= 150
+        let callbacks = callbackCount
         let failed = overflow
-        if output.isEmpty && sequence - acknowledged < 8 && !ring.isEmpty {
+        if (readySent || stablePCM || stopping) && output.isEmpty && sequence - acknowledged < 8 && !ring.isEmpty {
             nextPcm = ring.removeFirst()
         }
         let drained = ring.isEmpty
         lock.unlock()
         if active && formatChanged != 0 { throw CaptureError.protocolError("input-device-or-format-changed") }
         if failed { throw CaptureError.protocolError("capture-conversion-or-backpressure-error") }
+        if callbackMs > 0 && !firstPCMReported {
+            firstPCMReported = true
+            diagnostic("capture-first-callback ms=\(callbackMs) callbacks=\(callbacks)")
+            probe("first-pcm")
+        }
         if let pcm = nextPcm {
+            if !readySent {
+                readySent = true
+                frame(["type": "ready", "version": 1, "sampleRate": 16000, "channels": 1,
+                    "encoding": "s16le", "ducking": true, "advancedDucking": false])
+                probe("ready")
+            }
             sequence += 1
             frame(["type": "pcm", "sequence": sequence], pcm: pcm)
         }
@@ -335,7 +378,7 @@ final class Capture {
         }
         if ended && output.isEmpty {
             if !persistent { exit(0) }
-            // No PCM or converter crosses a session boundary. The retained engine is stopped and VP is disabled on both nodes.
+            // No engine, PCM or converter crosses a session boundary.
             stopping = false; ended = false; stopDeadline = nil
             sequence = 0; acknowledged = 0; overflow = false
             deadline = Date().addingTimeInterval(60)

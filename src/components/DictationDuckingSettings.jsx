@@ -18,7 +18,7 @@ export default function DictationDuckingSettings() {
         setDictationDuckingEnabled(value).catch(() => setStatus({ mode: 'failed', reason: '原生采集清理失败，请重试关闭' }));
       }} /> 录音时压低其它应用音频
     </label>
-    <p className="settings-section-desc">默认关闭。开启后每次录音启动会变慢约 1.5 秒，停止后恢复音量。关闭时立即清理空闲采集进程，下次录音即生效。</p>
+    <p className="settings-section-desc">默认关闭。开启后每次录音需要数秒准备；看到“可以说话”再开始。使用中等压低强度，停止后释放音频引擎。关闭时立即清理空闲采集进程，下次录音即生效。</p>
     <p role="status" aria-live="polite" className="settings-section-desc">{enabled ? '开关已开启 · ' : '开关已关闭 · '}{describeDictationCapture(status)}</p>
   </section>;
 }

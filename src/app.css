@@ -8589,3 +8589,10 @@ html[data-theme="dark"] .cobrowser-settings-restart {
   color: var(--color-text-secondary, #475569);
   border-color: var(--color-border, #cbd5e1);
 }
+
+/* 准备阶段不显示已采集的红色状态；实际 PCM 就绪后由 store 切换。 */
+.composer-mic-button.is-preparing {
+  color: #a66b00;
+  background: rgba(199, 137, 24, 0.12);
+  animation: none;
+}

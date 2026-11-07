@@ -232,13 +232,37 @@ test('stop rejects missing or enabled VP evidence and never pools', async () => 
     assert.match(f.capture.failure.message, /unconfirmed-voice-processing-release/);
   }
 });
-test('native release stops engine then disables VP and asserts before pooling', () => {
+test('native release disposes the graph without rebuilding non-VP units', () => {
   const source = require('node:fs').readFileSync(require.resolve('../native/voice-capture/main.swift'), 'utf8');
   const release = source.slice(source.indexOf('    func release()'), source.indexOf('    func stop()'));
-  assert.match(release, /engine\.stop\(\)[\s\S]*setVoiceProcessingEnabled\(false\)[\s\S]*try idleEvidence\(\)/);
+  assert.match(release, /engine\?\.stop\(\)[\s\S]*engine = nil[\s\S]*try idleEvidence\(\)/);
   assert.match(release, /catch[\s\S]*exit\(1\)/);
-  assert.doesNotMatch(release, /duckingLevel|engine = nil|engine\.reset\(/);
+  assert.doesNotMatch(release, /try .*setVoiceProcessingEnabled|duckingLevel|engine\.reset\(/);
   assert.doesNotMatch(source, /FileHandle.standardError.write/);
+});
+test('stop before PCM settles the pending start even when helper is pooled', async () => {
+  let pooled = false;
+  const f = fixture({onIdle: () => { pooled = true; }});
+  const stopped = f.capture.stop();
+  f.child.stdout.write(frame({type:'ended', sequence:0, voiceProcessingEnabled:false,
+    outputVoiceProcessingEnabled:false, engineStopped:true}));
+  await assert.rejects(f.capture.started, /stopped-before-ready/);
+  assert.equal((await stopped).ok, true);
+  assert.equal(pooled, true);
+});
+test('native UI stays preparing until capture readiness and retains initial PCM', async () => {
+  const f = renderer(), s = new f.VoiceDictationSession();
+  const starting = s.start();
+  assert.equal(s.state, 'starting');
+  assert.match(f.describeDictationCapture(f.getDictationCaptureStatus()), /准备中/);
+  f.listeners.frame({session, pcm:new Uint8Array(6400), sequence:1});
+  assert.equal(s.state, 'starting');
+  f.start(); await starting;
+  assert.equal(s.state, 'recording');
+  assert.match(f.describeDictationCapture(f.getDictationCaptureStatus()), /可以说话/);
+  s._onWsMessage({data:'{"type":"ready"}'});
+  assert.equal(f.sends[0].byteLength, 6400);
+  s.cancel(); f.stop();
 });
 test('unset and disabled preferences record through getUserMedia without touching helper bridge', async () => {
   for (const enabled of [null, false]) {

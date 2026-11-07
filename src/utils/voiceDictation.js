@@ -117,7 +117,7 @@ export async function isSystemDefaultMic(deviceId) {
 
 export function describeDictationCapture(status) {
   const labels = {
-    idle: '待开始录音', starting: '正在启动原生麦克风', native: '原生录音 · 已启用音频压低',
+    idle: '待开始录音', starting: '准备中，请稍候…', native: '可以说话 · 已启用音频压低',
     fallback: '普通录音 · 音频压低未生效', browser: '普通录音 · 未启用音频压低', failed: '录音不可用',
   };
   const reasons = {
