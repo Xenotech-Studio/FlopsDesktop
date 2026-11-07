@@ -10,6 +10,8 @@ function load(file) {
   vm.runInNewContext(code, { module, exports: module.exports, require: id => {
     if (id === './ModeSwitchIcon') return load('ModeSwitchIcon.jsx');
     if (id === './CobrowserNavigationStatus') return load('CobrowserNavigationStatus.jsx');
+    if (id === '../lib/useBrowserAddress') return load('../lib/useBrowserAddress.js');
+    if (id === '../../main/cobrowserNavigationProjection') return require('../main/cobrowserNavigationProjection');
     if (id.endsWith('.css')) return {};
     if (id === './LeftPaneLeadControls') return { __esModule: true, default: () => React.createElement('span', { 'data-mode-switcher': true }) };
     if (id.startsWith('../lib/')) return {};

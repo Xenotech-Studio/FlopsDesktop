@@ -1,6 +1,7 @@
 import ExternalReferenceCard from "./ExternalReferenceCard";
 import CobrowserNavigationStatus, { hasNavigationStatus } from './CobrowserNavigationStatus';
 import { olderNavigation, mergeNavigationTabs } from '../../main/cobrowserNavigationProjection';
+import useBrowserAddress from '../lib/useBrowserAddress';
 import CobrowserPrivatePane, { usePrivateGroup, PrivateGroupToggle } from './CobrowserPrivatePane';
 import CobrowserTabIcon from "./CobrowserTabIcon";
 import { projectInsertions } from "../../main/cobrowserTabOrder.js";
@@ -499,9 +500,7 @@ function OrdinaryCobrowserPane({
   /** agent 的工作标签（主进程 conv.agentWindowId）。跟随关掉时它可以不是 activeId ——
    *  标签条据此点一颗小点，否则「agent 在后台标签里干活」对用户就是全然不可见的。 */
   const [agentActiveId, setAgentActiveId] = useState(null);
-  const [address, setAddress] = useState("");
   const [bookmarks, setBookmarks] = useState([]);
-  const [editingAddress, setEditingAddress] = useState(false);
   const [controlHolder, setControlHolder] = useState("idle");
   /** 视图是否跟随 agent（per-对话，主进程权威 + 本机落盘）。默认 true —— 与主进程 getConv 一致，
    *  免得首帧显示"不跟随"、拿到广播后又跳回"跟随"。 */
@@ -510,6 +509,8 @@ function OrdinaryCobrowserPane({
   const [agentBusy, setAgentBusy] = useState(false);
 
   const activeTab = tabs.find((t) => t.id === activeId) || null;
+  const addressInput = useBrowserAddress(JSON.stringify([conversationId, targetDeviceId, activeId]), activeTab);
+  const address = addressInput.value;
   const remoteDefaultPage = isCross && isDefaultPageTab(activeTab);
   const legacyDefaultPage = isDefaultPageTab(activeTab) && activeTab?.special !== "newtab";
 
@@ -2437,15 +2438,9 @@ function OrdinaryCobrowserPane({
     [relay, remoteDefaultPage, pendingFocus, activeId],
   );
 
-  // 地址栏跟随当前 tab（非编辑态时）。
-  useEffect(() => {
-    if (!editingAddress) setAddress(activeTab ? activeTab.url || "" : "");
-  }, [activeTab, editingAddress]);
-
   const go = useCallback(
     (url) => {
       sendCmd("navigate", { url, wait: false });
-      setEditingAddress(false);
     },
     [sendCmd],
   );
@@ -3108,19 +3103,19 @@ function OrdinaryCobrowserPane({
           className="browser-address-form"
           onSubmit={(e) => {
             e.preventDefault();
-            go(address);
+            go(addressInput.submit());
           }}
         >
           <input
             className="browser-address-input"
             value={address}
             placeholder="输入网址或搜索内容"
-            onChange={(e) => setAddress(e.target.value)}
+            onChange={(e) => addressInput.edit(e.target.value)}
             onFocus={(e) => {
-              setEditingAddress(true);
+              addressInput.edit(address);
               e.target.select();
             }}
-            onBlur={() => setEditingAddress(false)}
+            onBlur={addressInput.blur}
             spellCheck={false}
           />
           <button ref={bookmarkBtnRef} type="button"

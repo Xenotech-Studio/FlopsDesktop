@@ -5,6 +5,7 @@ import LeftPaneLeadControls from './LeftPaneLeadControls';
 import CobrowserNavigationStatus, { hasNavigationStatus } from './CobrowserNavigationStatus';
 import { useNativeViewportPresence } from '../lib/nativeViewportVisibility';
 import { useIsBrowserOccluded } from '../lib/browserOcclusionRegistry';
+import useBrowserAddress from '../lib/useBrowserAddress';
 
 const EMPTY = { selected: false, tabs: [], active: null, permissions: { requests: [], labels: {} } };
 // No ordinary history, suggestions or search settings are consulted. Searches
@@ -81,9 +82,10 @@ export function PrivateGroupToggle({ available, selected, command }) {
 
 export default function CobrowserPrivatePane({ group, paneProps, toggle }) {
   const { state, command, error, viewportRef } = group;
-  const [address, setAddress] = useState('');
   const active = state.tabs.find(t => t.id === state.active);
-  useEffect(() => { setAddress(active?.url === 'about:blank' ? '' : active?.url || ''); }, [active?.url, active?.id]);
+  const addressInput = useBrowserAddress(JSON.stringify([state.conversationId, active?.id]),
+    active ? { ...active, url: active.url === 'about:blank' ? '' : active.url } : null);
+  const address = addressInput.value;
   const requests = state.permissions.requests;
   return <aside className="cowriter-doc-pane left-pane-placeholder left-pane-placeholder--cobrowser cobrowser-private-pane" aria-label="本对话无痕浏览">
     <div className="cowriter-doc-floating-bar cobrowser-bar"><div className="cowriter-doc-tabs" role="tablist" aria-label="无痕标签页">
@@ -106,8 +108,8 @@ export default function CobrowserPrivatePane({ group, paneProps, toggle }) {
       <button className="browser-nav-btn" aria-label="后退" disabled={!active?.canGoBack} onClick={() => void command('back')}><ArrowLeft size={16} /></button>
       <button className="browser-nav-btn" aria-label="前进" disabled={!active?.canGoForward} onClick={() => void command('forward')}><ArrowRight size={16} /></button>
       <button className="browser-nav-btn" aria-label="刷新" onClick={() => void command('reload')}><RotateCw size={16} /></button>
-      <form className="browser-address-form" onSubmit={e => { e.preventDefault(); const url = privateInputUrl(address); if (url) void command('navigate', { url }); }}>
-        <input className="browser-address-input" value={address} onChange={e => setAddress(e.target.value)} placeholder="输入网址或搜索" aria-label="无痕网址或搜索" autoComplete="off" spellCheck={false} />
+      <form className="browser-address-form" onSubmit={e => { e.preventDefault(); const url = privateInputUrl(address); if (url) { addressInput.submit(); void command('navigate', { url }); } }}>
+        <input className="browser-address-input" value={address} onFocus={() => addressInput.edit(address)} onBlur={addressInput.blur} onChange={e => addressInput.edit(e.target.value)} placeholder="输入网址或搜索" aria-label="无痕网址或搜索" autoComplete="off" spellCheck={false} />
       </form>
       <button className="browser-nav-btn" title="开发者工具" aria-label="开发者工具" onClick={() => void command('devtools')}><Wrench size={16} /></button>
     </div>

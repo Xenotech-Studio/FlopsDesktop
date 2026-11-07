@@ -43,6 +43,7 @@ const { AsyncLocalStorage } = require('node:async_hooks');
 const { HistoryStore } = require('./cobrowserHistory');
 const { bindHistory } = require('./cobrowserHistoryNavigation');
 const { createNavigation, navigationOverlay, navigationFailure } = require('./cobrowserNavigation');
+const { navigationAddress } = require('./cobrowserNavigationProjection');
 const historyContext = new AsyncLocalStorage();
 let browserHistory = null; // Resolve userData after main.js has set the application name.
 let historyLifecycleInstalled = false;
@@ -3764,7 +3765,7 @@ function windowSummary(win, conv) {
     needsRestore: !!win._restoreEligible && isBlankPage(win.view.webContents.getURL()) && !usableRestoreUrl(win.requestedUrl),
     special: win.special || "",
     title,
-    url: navigationOverlay(navigation) ? navigation.requestedUrl || url : url,
+    url: publicPageUrl(navigationAddress(navigation, url, !win._bootstrapDone ? win.requestedUrl : '')),
     // 页面是空白（下载型链接把导航转成了下载）时，把**建窗时请求的那个地址**兜底给出来。
     // 否则 agent 只看得到一个 about:blank，永远追不回那个链接。
     ...((!url || url === "about:blank") && win.requestedUrl && win.requestedUrl !== "about:blank"

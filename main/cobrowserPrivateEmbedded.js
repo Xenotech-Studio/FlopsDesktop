@@ -3,6 +3,7 @@ const crypto = require('node:crypto');
 const { createPermissionManager } = require('./cobrowserPermissions');
 const { webUrl } = require('./cobrowserPrivate');
 const { createNavigation, navigationOverlay } = require('./cobrowserNavigation');
+const { navigationAddress } = require('./cobrowserNavigationProjection');
 
 // Local presentation only. NEVER register these views in browserView windows/convs,
 // metadata, history, icons, relay, capture or CDP helpers. This is an application
@@ -21,7 +22,7 @@ function createEmbeddedPrivateBrowser({ electron, getHost, enhanced, applyProxy,
     const g = groups.get(cid);
     return { conversationId: cid, revision, selected: !!g?.selected, enhanced: enhanced(), error: g?.error || '',
       active: g?.active || null, tabs: g ? [...g.tabs.values()].map(t => ({ id: t.id, title: t.title,
-        url: navigationOverlay(t.navigation?.snapshot()) ? t.navigation.snapshot().requestedUrl || t.url : t.url,
+        url: navigationAddress(t.navigation?.snapshot(), t.url),
         navigation: t.navigation?.snapshot() || null,
         canGoBack: t.wc.navigationHistory.canGoBack(), canGoForward: t.wc.navigationHistory.canGoForward() })) : [],
       permissions: g?.permissions.list() || { requests: [], labels: {} } };
