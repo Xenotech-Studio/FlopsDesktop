@@ -26,14 +26,14 @@ app.whenReady().then(async () => {
     assert.equal((await capture.stop()).ok, true);
     // Native diagnostic follows actual input AND output property reads after disabling.
     assert.match(capture.diagnostics, /capture-ducking-revoked .* input=false output=false/);
-    assert.equal(capture.engineReleased, true);
+    assert.equal(capture.engineStopped, true);
     results.push({ cycle: i + 1, pid, readyMs, stopMs: performance.now() - stop,
-      inputVoiceProcessingEnabled: false, outputVoiceProcessingEnabled: false, engineReleased: true });
+      inputVoiceProcessingEnabled: false, outputVoiceProcessingEnabled: false, engineStopped: true });
   }
   await new Promise(resolve => setTimeout(resolve, 1500));
   assert.equal(pool.children.size, 0);
   const abnormal = [];
-  for (const mode of ['cancel', 'stdin-eof', 'sigterm', 'bad-command', 'backpressure']) {
+  for (const mode of ['cancel', 'stdin-eof', 'sigterm', 'bad-command', 'backpressure', 'pool-close']) {
     const session = randomUUID();
     const child = pool.take(session);
     const capture = new CaptureProcess({ session, child, onFrame: () => {}, onFailure: () => {} });
@@ -41,6 +41,7 @@ app.whenReady().then(async () => {
     if (mode === 'cancel') capture.stop(true);
     if (mode === 'stdin-eof') child.stdin.end();
     if (mode === 'sigterm') child.kill('SIGTERM');
+    if (mode === 'pool-close') await pool.close();
     if (mode === 'bad-command') child.stdin.write(JSON.stringify({session, type: 'invalid'}) + '\n');
     await capture.closed;
     assert.match(capture.diagnostics, /capture-ducking-revoked .* input=false output=false/);

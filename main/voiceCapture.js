@@ -64,8 +64,8 @@ class CaptureProcess {
         onFrame({ ...header, pcm: new Uint8Array(pcm) });
       } else if (header.type === 'ended') {
         if (!this.stopping || this.ended || pcm.length || header.sequence !== this.sequence) throw new Error('invalid-end');
-        if (header.voiceProcessingEnabled !== false || header.engineReleased !== true) throw new Error('unconfirmed-ducking-release');
-        this.engineReleased = true;
+        if (header.voiceProcessingEnabled !== false || header.outputVoiceProcessingEnabled !== false || header.engineStopped !== true) throw new Error('unconfirmed-ducking-release');
+        this.engineStopped = true;
         this.ended = true;
       } else throw new Error('unknown-frame');
     });
@@ -138,7 +138,7 @@ class CaptureProcess {
 }
 
 // Only a normally drained session can lend its process to another session.
-// No prewarming, engine, voice-processing unit, microphone, converter, or PCM queue lives across the idle period.
+// Only the stopped engine survives idle, with both voice-processing nodes disabled; no prewarming, capture, converter or PCM.
 class CapturePool {
   constructor(executable, { spawnProcess = spawn, idleTimeout = 60000, killTimeout = 2500 } = {}) {
     this.executable = executable;
@@ -172,7 +172,7 @@ class CapturePool {
     this.idle = child;
     this.idleTimer = setTimeout(() => {
       if (this.idle === child) this.idle = null;
-      // The engine and voice-processing unit were already destroyed before pooling.
+      // Voice processing was already disabled and the engine stopped before pooling.
       this.terminate(child);
     }, this.idleTimeout);
     this.idleTimer.unref?.();

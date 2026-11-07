@@ -4,7 +4,7 @@ import AudioToolbox
 import CoreAudio
 import Darwin
 
-// A persistent process reuses only its process, never an audio engine between isolated sessions. stdout: [uint32 BE JSON length][JSON][bytes PCM].
+// A persistent process retains one stopped engine with voice processing disabled between sessions. stdout: [uint32 BE JSON length][JSON][bytes PCM].
 // stdin: bounded newline JSON commands. Diagnostics never share stdout.
 func diagnostic(_ message: String) {
     FileHandle.standardError.write(Data((message + "\n").utf8))
@@ -27,6 +27,39 @@ func defaultDevice(_ selector: AudioObjectPropertySelector) throws -> AudioDevic
 }
 
 final class Capture {
+    let probing = ProcessInfo.processInfo.environment["FLOPS_VOICE_PROBE"] == "1"
+    var probeUntil: TimeInterval = 0
+    var nextProbe: TimeInterval = 0
+    func probe(_ stage: String) {
+        guard probing else { return }
+        var fields: [String: Any] = ["stage": stage, "ms": ProcessInfo.processInfo.systemUptime * 1000,
+            "session": session, "enginePresent": engine != nil, "running": engine?.isRunning ?? false,
+            "inputVP": engine?.inputNode.isVoiceProcessingEnabled ?? false,
+            "outputVP": engine?.outputNode.isVoiceProcessingEnabled ?? false]
+        if let unit = engine?.inputNode.audioUnit {
+            var running: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            let status = AudioUnitGetProperty(unit, kAudioOutputUnitProperty_IsRunning,
+                kAudioUnitScope_Global, 0, &running, &size)
+            fields["inputUnitRunning"] = status == noErr ? Int(running) : -1
+        }
+        if let device = inputDevice {
+            var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            var running: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            let status = AudioObjectGetPropertyData(device, &address, 0, nil, &size, &running)
+            fields["deviceRunning"] = status == noErr ? Int(running) : -1
+        }
+        if #available(macOS 14.0, *), let input = engine?.inputNode, input.isVoiceProcessingEnabled {
+            let config = input.voiceProcessingOtherAudioDuckingConfiguration
+            fields["advancedDucking"] = config.enableAdvancedDucking.boolValue
+            fields["duckingLevel"] = Int(config.duckingLevel.rawValue)
+        }
+        let data = try! JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])
+        diagnostic("capture-probe " + String(data: data, encoding: .utf8)!)
+    }
+
     var session: String
     let persistent: Bool
     var engine: AVAudioEngine?
@@ -65,8 +98,10 @@ final class Capture {
     }
 
     func start() throws {
+        probeUntil = 0
+        probe("start-command")
         guard !active && !stopping else { throw CaptureError.protocolError("already-started") }
-        if formatChanged != 0 { release(); formatChanged = 0 }
+        if formatChanged != 0 { throw CaptureError.protocolError("input-device-or-format-changed") }
         guard #available(macOS 14.0, *) else { throw CaptureError.protocolError("unsupported-os") }
         let permission = AVCaptureDevice.authorizationStatus(for: .audio)
         diagnostic("capture-permission status=\(permission.rawValue) authorized=\(permission == .authorized) pid=\(getpid()) parent=\(getppid())")
@@ -76,15 +111,18 @@ final class Capture {
         let currentInput = try defaultDevice(kAudioHardwarePropertyDefaultInputDevice)
         let currentOutput = try defaultDevice(kAudioHardwarePropertyDefaultOutputDevice)
         if engine != nil && (inputDevice != currentInput || outputDevice != currentOutput) {
-            release(); formatChanged = 0
+            throw CaptureError.protocolError("input-device-or-format-changed")
         }
         inputDevice = currentInput; outputDevice = currentOutput
+        probe("before-engine")
         let engine = self.engine ?? AVAudioEngine()
         self.engine = engine
+        probe("engine-created")
         let input = engine.inputNode
         if !input.isVoiceProcessingEnabled { try input.setVoiceProcessingEnabled(true) }
         input.voiceProcessingOtherAudioDuckingConfiguration =
             AVAudioVoiceProcessingOtherAudioDuckingConfiguration(enableAdvancedDucking: false, duckingLevel: .max)
+        probe("vp-enabled")
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0,
               let converter = AVAudioConverter(from: format, to: target) else {
@@ -94,6 +132,7 @@ final class Capture {
         // processed microphone channel, never mix the reference into dictation.
         converter.channelMap = [0]
         self.converter = converter
+        probe("converter-created")
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             guard let self = self else { return }
             guard buffer.format == format else {
@@ -113,8 +152,11 @@ final class Capture {
             }
         }
         tapped = true
+        probe("tap-installed")
         engine.prepare()
+        probe("prepared")
         try engine.start()
+        probe("engine-started")
         if let observer = observer { NotificationCenter.default.removeObserver(observer) }
         observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange,
             object: engine, queue: nil) { [weak self] _ in
@@ -125,6 +167,7 @@ final class Capture {
         deadline = Date().addingTimeInterval(5)
         frame(["type": "ready", "version": 1, "sampleRate": 16000, "channels": 1,
             "encoding": "s16le", "ducking": true, "advancedDucking": false])
+        probe("ready")
         diagnostic("capture-start session=\(session) processed-uplink=mono/16000/s16le ducking=max advanced=false")
     }
 
@@ -147,13 +190,20 @@ final class Capture {
     // All stop/error/exit paths revoke voice processing before draining PCM.
     // A stopped voice-processing unit can still duck other applications.
     func release() {
+        probe("release-begin")
         if let observer = observer { NotificationCenter.default.removeObserver(observer) }
         observer = nil
         if let engine = engine {
-            engine.stop()
+            // AVAudioIONode requires a stopped engine before changing voice processing.
+            if engine.isRunning { engine.stop() }
+            probe("engine-stopped")
             if tapped { engine.inputNode.removeTap(onBus: 0); tapped = false }
+            probe("tap-removed")
             do {
-                try engine.inputNode.setVoiceProcessingEnabled(false)
+                if engine.inputNode.isVoiceProcessingEnabled || engine.outputNode.isVoiceProcessingEnabled {
+                    try engine.inputNode.setVoiceProcessingEnabled(false)
+                }
+                probe("vp-disabled")
                 guard !engine.inputNode.isVoiceProcessingEnabled,
                       !engine.outputNode.isVoiceProcessingEnabled else {
                     throw CaptureError.protocolError("voice-processing-still-enabled")
@@ -165,14 +215,14 @@ final class Capture {
                 diagnostic("capture-release-failed \(error)")
                 exit(1)
             }
-            engine.reset()
         }
-        engine = nil
         lock.lock()
         if active { convert { _, status in status.pointee = .endOfStream; return nil } }
         converter = nil
         lock.unlock()
         active = false
+        probe("release-end")
+        if probing { probeUntil = ProcessInfo.processInfo.systemUptime + 3; nextProbe = 0 }
     }
 
     func stop() {
@@ -206,6 +256,10 @@ final class Capture {
     }
 
     func tick() throws {
+        let now = ProcessInfo.processInfo.systemUptime
+        if probing && now < probeUntil && now >= nextProbe {
+            probe("idle-sample"); nextProbe = now + 0.02
+        }
         var bytes = [UInt8](repeating: 0, count: 4096)
         let count = read(STDIN_FILENO, &bytes, bytes.count)
         if count == 0 { diagnostic("capture-stdin-eof"); release(); exit(0) }
@@ -237,7 +291,9 @@ final class Capture {
         }
         if stopping && drained && acknowledged == sequence && output.isEmpty && !ended {
             frame(["type": "ended", "sequence": sequence,
-                "voiceProcessingEnabled": false, "engineReleased": engine == nil])
+                "voiceProcessingEnabled": engine?.inputNode.isVoiceProcessingEnabled ?? false,
+                "outputVoiceProcessingEnabled": engine?.outputNode.isVoiceProcessingEnabled ?? false,
+                "engineStopped": !(engine?.isRunning ?? false)])
             ended = true
         }
         if !output.isEmpty {
@@ -250,7 +306,7 @@ final class Capture {
         }
         if ended && output.isEmpty {
             if !persistent { exit(0) }
-            // No PCM or converter crosses a session boundary. The engine and voice-processing unit have been destroyed.
+            // No PCM or converter crosses a session boundary. The retained engine is stopped and both nodes have voice processing disabled.
             stopping = false; ended = false; stopDeadline = nil
             sequence = 0; acknowledged = 0; overflow = false
             deadline = Date().addingTimeInterval(60)
@@ -282,7 +338,7 @@ var fastPolling = false
 func service() {
     do { try capture.tick() }
     catch { capture.release(); diagnostic("capture-error \(error)"); exit(1) }
-    let needsFastPolling = capture.active || capture.stopping
+    let needsFastPolling = capture.active || capture.stopping || (capture.probing && ProcessInfo.processInfo.systemUptime < capture.probeUntil)
     if needsFastPolling != fastPolling {
         fastPolling = needsFastPolling
         timer.schedule(deadline: .now(), repeating: needsFastPolling ? .milliseconds(5) : .seconds(1))

@@ -4,13 +4,13 @@
 
 ## 生命周期与降级
 
-- 主进程先申请麦克风权限，再按需创建 helper；正常停止后最多复用 60 秒的空 helper 进程，每次重新创建引擎，仅录音期间启动引擎，不做启动预热。
+- 主进程先申请麦克风权限，再按需创建 helper；正常停止后最多复用 60 秒的 helper 与已停止引擎；每个 helper 按需只创建一次引擎，仅录音期间启动引擎，不做启动预热。
 - 输入格式在启用 voice processing 后获取，使用 processed microphone 的第一个通道，经 AVAudioConverter 转为 16 kHz 单声道 Int16 PCM。管道头包含会话、长度、递增序号；主进程验证后交给 renderer 的 `_pushPcm`，沿用 WebSocket/VAD。
-- 停止首先停止引擎、移除 tap；然后排空并释放转换器和 PCM 队列。helper 等待 renderer 对全部尾段的 ACK 后发送 `ended`，renderer 才发送识别 `finish`。每次停止都关闭并验证 voice processing，销毁引擎，禁止保留音频单元。恢复不等待服务端识别结果。
+- 停止首先停止引擎、移除 tap；然后排空并释放转换器和 PCM 队列。helper 等待 renderer 对全部尾段的 ACK 后发送 `ended`，renderer 才发送识别 `finish`。每次停止都关闭并验证双节点 voice processing，保留已停止的 engine 对象，不 reset、不置 nil。恢复不等待服务端识别结果。
 - 启动中停止、取消、页面导航/销毁、renderer 崩溃、stdin EOF、父进程退出、信号、管道错误均释放资源。应用退出等待子进程关闭；不响应时主进程 2.5 秒后强杀。helper 无 ACK 5 秒超时，停止排空上限 2 秒，启动主进程上限 10 秒。
 - 权限拒绝、旧系统、helper 缺失、设备初始化失败：主进程确认子进程退出后才能回退 getUserMedia。IPC 错误导致无法确认释放时，终止录音，不叠加第二路采集。
 - 非 macOS、关闭设置：保持 getUserMedia。具体设备与 Chromium 默认项具有相同非空 groupId 时使用原生采集；其它设备 ID 尚未映射原生 UID，使用普通录音并在麦克风旁和设置页显示原因。
-- 录音中设备/格式变化、队列溢出或 helper 崩溃会安全终止并提示重新开始；不在缺帧后悄悄继续。空闲期间没有引擎，每次启动重新读取 CoreAudio 默认输入/输出设备 ID；每次重新读取格式并创建转换器，避免重用上一段的转换状态。
+- 录音中设备/格式变化、队列溢出或 helper 崩溃会安全终止并提示重新开始；不在缺帧后悄悄继续。空闲期间引擎已停止且 voice processing 关闭，每次启动重新读取 CoreAudio 默认输入/输出设备 ID；默认路由发生变化时退出旧 helper，禁止重用旧设备，下一次请求创建新 helper；每次重新读取格式并创建转换器，避免重用上一段的转换状态。
 - 设置页显示启动中、原生压低、普通录音、降级原因或中断；正常原生停止后回到待录音。
 
 ## 构建与签名
@@ -96,7 +96,7 @@ electron-builder 的 beforePack 包装器先调用现有 mac-notarization 凭据
 - 新副作用仅为正常停止后最多 60 秒保留 helper/已停止引擎的内存；本机未观察到持续麦克风占用。其它声卡、蓝牙设备、正式签名安装包仍需各自验收，不将本机结果泛化为全部设备保证。
 
 
-## Ducking 的释放契约（2026-11-07 回归修复）
+## Ducking 的释放契约（046f6a8 历史记录，现行契约见下一节）
 
 - 责任边界：Swift helper 拥有 AVAudioEngine 与 voice-processing 单元，Electron 仅管理子进程。`engine.stop()` / 输入设备运行状态为 0 / helper 消失，均不能单独作为正常 stop 已撤销 ducking 的证据。系统主音量也不等价于其它应用的实际 ducking 增益。
 - 每次 stop 必须在尾段 ACK、`ended` 和识别 finish 之前执行统一 `release()`：停止 engine、移除 tap、调用 `setVoiceProcessingEnabled(false)`，读取并确认输入与输出节点 `isVoiceProcessingEnabled == false`，reset 并清空 engine 引用。转换器随后排空并释放。不得缓存引擎或 voice-processing 单元。
@@ -109,3 +109,46 @@ electron-builder 的 beforePack 包装器先调用现有 mac-notarization 凭据
 - 旧版已存活 helper 不会被源码更新热替换；用户需重启应用加载重建后的 helper。本次不终止用户正在使用的应用，不修改当前音量。
 
 实机异常验证结果：cancel、stdin EOF、SIGTERM、非法命令、不 ACK 导致背压退出均在退出前读到双节点 false；三轮正常停止和空闲淘汰也通过。ACK 超时、父进程崩溃、SIGKILL 与整应用退出属于代码路径审查/模拟测试覆盖，未冒充本轮真实硬件测量。
+
+## 现行生命周期与静默复测（2026-11-07，保留引擎）
+
+正常 stop 保留同一个 AVAudioEngine；每个 helper 只在首次 start 创建一次。每次 start 重新启用 voice processing、读取格式、创建 converter、安装 tap、prepare/start。每次 release 移除配置 observer，停止正在运行的 engine、移除 tap、关闭 voice processing，并读取输入/输出节点确认都为 false；不再 reset，也不清空 engine 引用。重复 release 不重复 stop 或切换已关闭的语音处理。默认输入/输出路由变化或收到配置变化时退出旧 helper，下一次请求用新进程创建引擎，避免重用旧设备。
+
+**顺序约束**：Apple SDK 的 AVAudioIONode.h 明确规定 “Voice processing can only be be enabled or disabled when the engine is in a stopped state.” 因此不能在运行中关闭 VP 再 stop；本次保留必需的 stop → disable，移除 reset/dealloc。参见 [Apple API](https://developer.apple.com/documentation/avfaudio/avaudioionode/setvoiceprocessingenabled(_:))。这个约束也意味着保留 AVAudioEngine 对象不等于保留已启用的 VoiceProcessingIO 单元。
+
+释放契约现在是 `voiceProcessingEnabled:false`、`outputVoiceProcessingEnabled:false`、`engineStopped:true`，三个字段均由实际属性读取生成；主进程缺任一项即拒绝入池。关闭抛错或任一节点仍为 true，helper 直接失败退出，不发送正常结束确认。converter 尾段仍在撤销之后排空，等待 PCM ACK 后才发 ended。取消、EOF、信号、读写错误、超时和应用关闭继续共用 release；进程退出由 OS 销毁最后保留的对象。空闲池最多 60 秒，不承担延迟撤销职责。
+
+为什么可以保留引擎：engine 是图对象，停止后不运行采集，且本轮明确关闭了双节点 VP；没有 tap、converter 或跨会话 PCM。保留对象本身不应被当作麦克风正在运行，也不能把“对象仍在”当作“VP 初始化成本已经缓存”。硬件运行状态和 VP 释放状态必须分别验证。
+
+### 测量方法与结果
+
+系统 macOS 27.2 (26B123)，同机默认输入/输出，全程不播放、不修改音量、不保存 PCM。基线为 046f6a8 加相同探针，前后都以 arm64 / macOS 12 deployment target 编译；修改后另编译 universal。每组 3 个新 helper，每个两次 start，共冷进程 3 次、同 PID 热启动 3 次。ready 后等待 150ms，确保采集实际运行，再 stop；每次 stop 后采样 3 秒，名义间隔 20ms，实际受调度影响约 20–30ms。这里“冷”指新进程，不是重启系统音频服务后的冷机。前后非交错运行，缓存与系统负载有波动，不能把冷启动差值全归因于修改。
+
+探针通过 `FLOPS_VOICE_PROBE=1` 开启，正常运行没有采样计时器。启动分项使用 Swift monotonic uptime，端到端使用父进程 performance.now；没有跨时钟相减。读取属性本身有开销，分项包括相邻探针的开销。
+
+| 阶段（ms，3 次均值） | 修改前冷 | 修改后冷 | 修改前热 | 修改后热 |
+| --- | ---: | ---: | ---: | ---: |
+| 命令、权限、默认设备查询 | 102.36 | 93.66 | 22.77 | 24.43 |
+| engine 创建/取回 | 0.63 | 0.61 | 0.14 | 0.11 |
+| 启用 VP 并设置 ducking | 1163.94 | 1133.44 | 1117.28 | 1024.92 |
+| format/converter | 0.24 | 0.22 | 0.22 | 0.16 |
+| tap/prepare/start | 617.31 | 363.11 | 362.58 | 373.55 |
+| 父进程请求 → ready | 2068.91 | 1597.80 | 1503.84 | 1425.26 |
+| stop → ended | 502.51 | 640.52 | 708.95 | 657.75 |
+
+逐次端到端：修改前冷 2179.28 / 2204.88 / 1822.58，热 1492.20 / 1512.45 / 1506.89；修改后冷 1579.08 / 1612.52 / 1601.79，热 1443.97 / 1392.51 / 1439.29。
+
+**100ms 目标未达成。** 耗时主要落在重新启用 VP，而不是创建 engine。本机保留对象只带来有限改善，不能声称恢复了历史 85ms；历史方案跳过了关闭/重新启用 VP，释放保证不同。关闭探针后的正式 CapturePool 实测 ready 1707 / 2409 / 1504ms，也排除了“延迟完全来自探针”的解释。当前方案没有解决启动前语音丢失的问题；不能通过后台常开麦克风或跳过 VP 撤销掩盖这一点。
+
+### 状态序列、隐私与异常
+
+- 修改后 6 次正常 stop，每次输入/输出 VP 均只出现一次 true → false，之后 3 秒无反跳；每次 125–132 个空闲样本，合计 778 个。全部 enginePresent=true、running=false、inputVP=false、outputVP=false、deviceRunning=0。
+- 每个停止的阶段序列为：运行/VP 双 true → engineStopped/VP 双 true → VP 双 false → 3 秒稳定 false。运行时 ducking 配置为 advanced=false / level=30（max）；关闭 VP 后不再查询仅适用于 VP 单元的配置。
+- **这些属性不是实际其它应用音量的时间序列。旧版探针也只有一次 VP true → false，所以无法用该属性排除旧版的听感抖动，亦无法证明新版抖动消失。** 本次去掉 reset/dealloc，减少可控切换，但其是否是听感抖动根因仍未证实。公开 ducking 配置不提供实际混音增益，静默测试不能冒充声学验收。
+- 输入设备运行状态全为 0，未发现保留 engine 导致持续采集；**没有直接观察菜单栏麦克风指示灯**。设备停止可作为隐私证据，但不能冒称肉眼确认了灯灭（系统可能保留最近使用提示）。
+- 实机取消、stdin EOF、SIGTERM、stdout 管道断开、停止排空超时、非法命令、背压错误、关闭信号均在 release-end 读到双节点 false、engineStopped、deviceRunning=0。正式 CapturePool 的空闲淘汰、活动会话 pool.close 也通过。整产品 before-quit 和启动超时的取消/强杀由既有模拟测试覆盖，未关闭用户正在使用的产品实例；SIGKILL 不会产生属性读取证据。
+- 自动语音/打包测试 18 项通过；macOS universal helper 编译通过；公证门禁回归通过。未重新执行整包签名/公证。
+
+复现：`FLOPS_ALLOW_MIC_TEST=1 FLOPS_PROBE_ABNORMAL=1 node_modules/.bin/electron scripts/test-voice-capture-timeline.cjs --user-data-dir=/tmp/flops-voice-timeline`。输出默认 `/tmp/flops-voice-timeline.json`，可用 FLOPS_PROBE_OUTPUT 指定；FLOPS_PROBE_BINARY 可对比基线。`FLOPS_PROBE_MODE=idle-timeout` 单独等待 native 的 60 秒空闲超时；池淘汰与 pool.close 用 test-voice-capture-release.cjs。探针失败即非零退出。采样原始状态和分项见 [本轮记录](voice-capture-retained-validation.json)。
+
+补充：真实等待 native 60 秒空闲超时，退出前再次读取 inputVP=false/outputVP=false、engine.isRunning=false、inputUnitRunning=0、deviceRunning=0，通过。第一次长等待检查的全局 DeviceIsRunningSomewhere 非零，无法区分音频使用者，故增加当前 helper 的 AudioUnit `kAudioOutputUnitProperty_IsRunning` 探针再验证；不将全局值直接归因为本 helper。记录中早期没有该探针的样本为 null。此原生超时返回失败码 1（parent-ack-timeout），属于预期超时退出，不是正常 ended 回池。

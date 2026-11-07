@@ -36,7 +36,7 @@ test('stop drains sequential PCM then closes; repeated stop is idempotent', asyn
   const done = f.capture.stop(); assert.equal(f.capture.stop(), done);
   f.child.stdout.write(frame({type:'pcm', sequence:1},Buffer.alloc(6400)));
   f.capture.ack(1);
-  f.child.stdout.write(frame({type:'ended',voiceProcessingEnabled:false,engineReleased:true,sequence:1})); f.child.emit('close',0);
+  f.child.stdout.write(frame({type:'ended',voiceProcessingEnabled:false,outputVoiceProcessingEnabled:false,engineStopped:true,sequence:1})); f.child.emit('close',0);
   assert.equal((await done).ok,true); assert.equal(f.frames[0].pcm.length,6400);
   assert.equal(f.commands.filter(c=>c.type==='stop').length,1);
 });
@@ -169,7 +169,7 @@ test('persistent session returns only a released, drained process and detaches o
   f.child.stdout.write(frame({ type: 'pcm', sequence: 1 }, Buffer.alloc(320)));
   assert.equal(idle.length, 0);
   f.capture.ack(1);
-  f.child.stdout.write(frame({ type: 'ended', voiceProcessingEnabled: false, engineReleased: true, sequence: 1 }));
+  f.child.stdout.write(frame({ type: 'ended', voiceProcessingEnabled: false, outputVoiceProcessingEnabled: false, engineStopped: true, sequence: 1 }));
   assert.equal((await closing).ok, true);
   assert.deepEqual(idle, [f.child]);
   assert.equal(f.child.stdout.listenerCount('data'), 0);
@@ -179,7 +179,7 @@ test('persistent session returns only a released, drained process and detaches o
   const next = new CaptureProcess({ child: f.child, session: nextSession, onIdle: () => {}, onFrame: () => {}, onFailure: () => {} });
   f.child.stdout.write(frame({ ...ready, session: nextSession })); await next.started;
   assert.equal(next.sequence, 0);
-  const done = next.stop(); f.child.stdout.write(frame({ type: 'ended', voiceProcessingEnabled: false, engineReleased: true, sequence: 0, session: nextSession }));
+  const done = next.stop(); f.child.stdout.write(frame({ type: 'ended', voiceProcessingEnabled: false, outputVoiceProcessingEnabled: false, engineStopped: true, sequence: 0, session: nextSession }));
   assert.equal((await done).ok, true);
 });
 test('persistent sessions reject extra end bytes and never recycle a failed helper', async () => {
@@ -187,7 +187,7 @@ test('persistent sessions reject extra end bytes and never recycle a failed help
   const f = fixture({ onIdle: () => { reused = true; } });
   f.child.stdout.write(frame(ready)); await f.capture.started;
   const done = f.capture.stop();
-  f.child.stdout.write(Buffer.concat([frame({ type: 'ended', voiceProcessingEnabled: false, engineReleased: true, sequence: 0 }), Buffer.from([0])]));
+  f.child.stdout.write(Buffer.concat([frame({ type: 'ended', voiceProcessingEnabled: false, outputVoiceProcessingEnabled: false, engineStopped: true, sequence: 0 }), Buffer.from([0])]));
   assert.equal((await done).ok, false); assert.equal(reused, false);
 });
 test('pool reuses live idle children, expires them, and reaps hung children on quit', async () => {
@@ -217,8 +217,9 @@ test('pool reuses live idle children, expires them, and reaps hung children on q
 
 // Missing evidence includes older helpers that retained their voice-processing unit.
 test('stop cannot pool a helper without explicit ducking revocation evidence', async () => {
-  for (const evidence of [{}, {voiceProcessingEnabled: true, engineReleased: true},
-    {voiceProcessingEnabled: false, engineReleased: false}]) {
+  for (const evidence of [{}, {voiceProcessingEnabled: false, engineStopped: true},
+    {voiceProcessingEnabled: false, outputVoiceProcessingEnabled: true, engineStopped: true}, {voiceProcessingEnabled: true, outputVoiceProcessingEnabled: false, engineStopped: true},
+    {voiceProcessingEnabled: false, outputVoiceProcessingEnabled: false, engineStopped: false}]) {
     let pooled = false;
     const f = fixture({onIdle: () => { pooled = true; }});
     f.child.stdout.write(frame(ready)); await f.capture.started;
@@ -237,6 +238,6 @@ test('native stop revokes and verifies voice processing before acknowledging rel
   assert.doesNotMatch(source, /keepEngine/);
   assert.match(release, /engine\.stop\(\)[\s\S]*setVoiceProcessingEnabled\(false\)[\s\S]*!engine\.inputNode\.isVoiceProcessingEnabled[\s\S]*!engine\.outputNode\.isVoiceProcessingEnabled/);
   assert.match(release, /catch[\s\S]*exit\(1\)/);
-  assert.match(release, /engine = nil/);
+  assert.doesNotMatch(release, /engine = nil|engine\.reset\(/);
   assert.match(source, /func stop\(\)[\s\S]*release\(\)[\s\S]*stopDeadline =/);
 });
