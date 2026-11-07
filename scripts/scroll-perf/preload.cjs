@@ -5,6 +5,6 @@ contextBridge.exposeInMainWorld('flopsNativeScroll',{
 });
 contextBridge.exposeInMainWorld('scrollPerf',{
   clock:()=>ipcRenderer.invoke('perf:clock'),
-  run:()=>ipcRenderer.invoke('perf:run'),
+  run:kind=>ipcRenderer.invoke('perf:run',kind),
   save:data=>ipcRenderer.invoke('perf:save',data),
 });

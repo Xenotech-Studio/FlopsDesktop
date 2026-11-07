@@ -9,6 +9,9 @@ configureFlowTaskCore({preferenceStore:{get:(_k,d)=>d,set(){},remove(){}}});
 const fixtures=Array.from({length:372},(_,i)=>({...getNewTask(String(i),'task','perf',{x:(i%20)*260,y:Math.floor(i/20)*120,unorganized:false}),title:`测量任务 ${i} · 固定负载，不含用户数据`}));
 let records=[],frames=[],commits=[],pending=[],active=false,lastFrame=0,nodeMutations=0;
 let nodeRenders=0;
+window.__perfBenchmark=new URLSearchParams(location.search).has('benchmark');
+let applies=[],lastDOM=null,stoppedAt=null;
+window.__perfApplied=cost=>{if(active)applies.push({at:wall(),cost});};
 let clock={offset:0,errorBound:null};
 const wall=()=>performance.timeOrigin+performance.now();
 window.__perfReady=(async()=>{
@@ -24,13 +27,14 @@ const original=window.flopsNativeScroll;
 window.__perfSource={available:true,onEvent(cb){return original.onEvent(e=>{
   const target=document.elementFromPoint(e.clientX,e.clientY);
   if(active&&target?.closest('.react-flow')&&!target.closest(CANVAS_WHEEL_EXCLUSIONS)&&nativeCanvasAction(e)!=='skip'){records.push(e);pending.push(e);}
-  cb(e);
+  const start=performance.now();cb(e);e.processMs=performance.now()-start;e.processedAt=wall();
 });}};
 const observer=new MutationObserver(changes=>{
   if(!active)return;
   nodeMutations+=changes.filter(c=>c.target.classList?.contains('react-flow__node')).length;
   if(changes.some(c=>c.target.classList?.contains('react-flow__viewport'))){
     const at=performance.timeOrigin+performance.now();
+    lastDOM=at;
     for(const e of pending)e.domAt=at;
     pending=[];
   }
@@ -38,7 +42,7 @@ const observer=new MutationObserver(changes=>{
 observer.observe(document.body,{attributes:true,attributeFilter:['style'],subtree:true});
 function frame(t){if(active){if(lastFrame)frames.push(t-lastFrame);lastFrame=t;}requestAnimationFrame(frame);}requestAnimationFrame(frame);
 const stats=a=>{a=a.filter(Number.isFinite).sort((a,b)=>a-b);return{n:a.length,median:a[Math.floor(a.length*.5)]??null,p95:a[Math.min(a.length-1,Math.floor(a.length*.95))]??null,max:a.at(-1)??null};};
-function begin(){records=[];frames=[];commits=[];pending=[];lastFrame=0;nodeMutations=0;nodeRenders=0;performance.mark('scroll-perf:start');active=true;}
+function begin(){records=[];frames=[];commits=[];pending=[];applies=[];lastDOM=null;stoppedAt=null;lastFrame=0;nodeMutations=0;nodeRenders=0;performance.mark('scroll-perf:start');active=true;}
 async function finish(){
   active=false;
   performance.mark('scroll-perf:end');
@@ -54,12 +58,26 @@ async function finish(){
     nodeStyleMutations:nodeMutations,eventsPerFrame:records.length/frames.length,
     longFrames:frames.filter(t=>t>frameIntervals.median*1.5).length,
     uncommitted:pending.length,records,frames,commits,
+    viewport:window.__perfReadViewport?.(),
+    processMs:stats(records.map(e=>e.processMs)),applyMs:stats(applies.map(e=>e.cost)),applies,
+    stopToDOM:stoppedAt!==null&&lastDOM!==null?Math.max(0,lastDOM+clock.offset-stoppedAt):null,
+    processedAfterStop:records.filter(e=>stoppedAt!==null&&e.processedAt+clock.offset>stoppedAt).length,
+    sendToDOM:stats(records.map(e=>e.domAt+clock.offset-e.sentAt)),
+    inputHz:records.length>1?(records.length-1)*1000/(records.at(-1).sentAt-records[0].sentAt):null,
+    appliedHz:applies.length>1?(applies.length-1)*1000/(applies.at(-1).at-applies[0].at):null,
+    pendingPeak:Math.max(0,...records.map(e=>records.filter(x=>x.sentAt<=e.sentAt&&x.processedAt+clock.offset>e.sentAt).length)),
   };
   const output=await window.scrollPerf.save(result);
   document.querySelector('#status').textContent=output;
   return result;
 }
 window.perfHarness={begin,finish};
+window.perfHarness.trial=async kind=>{
+  await window.__perfReady;window.__perfBatch=kind.endsWith('-batch');window.__perfReset();
+  await new Promise(r=>setTimeout(r,500));document.querySelector('#label').value=kind;
+  begin();({stoppedAt}=await window.scrollPerf.run(kind.startsWith('magnify')?'magnify':'pan'));
+  await new Promise(r=>setTimeout(r,1500));return finish();
+};
 function App(){const[tasks,setTasks]=useState(fixtures);return <><div className="nowheel" style={{position:'fixed',zIndex:99999,background:'white',padding:8}}><input id="label" defaultValue={location.search?'raf-candidate':'baseline'}/><button onClick={async()=>{begin();await window.scrollPerf.run();await finish();}}>合成 100Hz · 2 秒</button><button onClick={begin}>开始真实触控板记录</button><button onClick={finish}>停止并保存</button><span id="status">真实采样：点开始，在下方画布连续平移约 2 秒，再点停止。</span></div><Profiler id="flow" onRender={(_id,_phase,duration)=>{if(active)commits.push(duration);}}><ReactFlowProvider><FlowChart projectId="perf" tasks={tasks} setTasks={setTasks} userOptions={[]} projects={[]} requestUserInfo={()=>{}} sideBarWidth={0}/></ReactFlowProvider></Profiler></>;}
 document.body.style.margin='0';document.body.style.height='100vh';
 const root=document.createElement('div');root.style.height='100vh';document.body.append(root);createRoot(root).render(<App/>);

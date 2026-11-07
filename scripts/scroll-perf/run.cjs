@@ -1,6 +1,6 @@
 // Isolated development renderer, actual FlowChart with synthetic tasks. No API,
 // database, account or running user's application is used or terminated.
-if (!process.argv.includes('--open-window')) {
+if (!process.argv.includes('--open-window') && !process.argv.includes('--pinch-benchmark')) {
   console.log('不会打开测量窗口。请在正常 dev app Console 使用 window.__FT_SCROLL_PERF；仅手动实验需显式传 --open-window。');
   process.exit(0);
 }
@@ -23,28 +23,50 @@ app.whenReady().then(async()=>{
   const service=registerNativeScroll({app,ipcMain,getMainWindow:()=>win,load:p=>{
     const addon=require(p);return{start:cb=>{deliver=cb;return addon.start(e=>{if(!syntheticRunning)cb(e);});},stop:()=>addon.stop(),setWindow:handle=>{windowNumber=addon.setWindow(handle);return windowNumber;}};
   }});
-  win=new BrowserWindow({width:1400,height:950,webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,backgroundThrottling:false}});
+  const benchmark=process.argv.includes('--pinch-benchmark');
+  win=new BrowserWindow({show:!benchmark,width:1400,height:950,webPreferences:{offscreen:benchmark,preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,backgroundThrottling:false}});
+  if(benchmark)win.webContents.setFrameRate(120);
   const send=win.webContents.send.bind(win.webContents);
   win.webContents.send=(channel,sample)=>send(channel,channel==='native-scroll:event'?{...sample,sentAt:now()}:sample);
   service.attach(win);
   ipcMain.handle('perf:clock',()=>now());
-  ipcMain.handle('perf:run',async()=>{
+  ipcMain.handle('perf:run',async(_event,kind='pan')=>{
     syntheticRunning=true;
     const start=performance.now();
     for(let i=0;i<200;i++){
       await new Promise(resolve=>setTimeout(resolve,Math.max(0,start+i*10-performance.now())));
-      deliver({windowNumber,kind:'wheel',phase:i<150?4:0,momentumPhase:i<150?0:4,deltaX:2,deltaY:1,clientX:700,clientY:450,wheelDeltaY:0,synthetic:true});
+      const sample={windowNumber,kind:kind==='magnify'?'magnify':'wheel',phase:benchmark?(i===0?1:i===199?8:4):(i<150?4:0),momentumPhase:benchmark?0:(i<150?0:4),deltaX:2,deltaY:1,magnification:0.001,clientX:700,clientY:450,wheelDeltaY:0,synthetic:true,eventId:i};
+      // Hidden benchmark bypasses only native observation/window visibility.
+      // Main -> preload -> real FlowChart stays intact; no sensor/TSFN claim.
+      if(benchmark)win.webContents.send('native-scroll:event',sample);else deliver(sample);
     }
+    const stoppedAt=now();
     await new Promise(resolve=>setTimeout(resolve,100));
     syntheticRunning=false;
+    return {stoppedAt};
   });
   ipcMain.handle('perf:save',(_event,result)=>{
     const file=path.join(directory,`${String(result.label).replace(/[^a-z0-9-]/gi,'_')}-${Date.now()}.json`);
     fs.writeFileSync(file,JSON.stringify(result,null,2));
-    const {records,frames,commits,...summary}=result;console.log('MEASUREMENT',JSON.stringify(summary));console.log('RESULT',file);return file;
+    const {records,frames,commits,applies,...summary}=result;console.log('MEASUREMENT',JSON.stringify(summary));console.log('RESULT',file);return file;
   });
-  await win.loadURL(`http://127.0.0.1:${port}/${process.argv.includes('--batch')?'?batch=1':''}`);
+  await win.loadURL(`http://127.0.0.1:${port}/${benchmark?'?benchmark=1':process.argv.includes('--batch')?'?batch=1':''}`);
   console.log('READY',directory);
+  if(benchmark){
+    await new Promise(resolve=>setTimeout(resolve,8000));
+    console.log('NODES',await win.webContents.executeJavaScript('document.querySelectorAll(".react-flow__node").length'));
+    for(const kind of ['pan','magnify','magnify-batch','pan','magnify','magnify-batch']){
+      const result=await win.webContents.executeJavaScript(`window.perfHarness.trial(${JSON.stringify(kind)})`);
+      if(process.argv.includes('--assert-optimized')){
+        const assert=require('node:assert/strict');
+        assert.equal(result.events,200);assert.equal(result.uncommitted,0);assert.equal(result.nodeRenders,0);
+        const expected=kind==='pan'?0.6:0.6*Math.pow(1.001,200*0.9*Math.LN2*2);
+        assert.ok(Math.abs(result.viewport.zoom-expected)<1e-10,'all magnify deltas conserved');
+        if(kind==='magnify')assert.ok(result.stopToDOM<16,`tail ${result.stopToDOM}ms >=16ms`);
+      }
+    }
+    app.quit();return;
+  }
   if(process.argv.includes('--auto')){
     await new Promise(resolve=>setTimeout(resolve,8000));
     console.log('NODES',await win.webContents.executeJavaScript('document.querySelectorAll(".react-flow__node").length'));

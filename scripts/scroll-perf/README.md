@@ -1,5 +1,64 @@
 # Scroll latency diagnostic (development only)
 
+## Synthetic pinch comparison — 2026-11-08
+
+Explicit, **hidden/offscreen** benchmark (never started by normal dev):
+
+```sh
+./node_modules/.bin/electron scripts/scroll-perf/run.cjs --pinch-benchmark --assert-optimized
+```
+
+Uses the same 372 real task nodes, development build, fixed starting viewport
+`{x:0,y:0,zoom:0.6}`, and 200 events at 100 Hz for two seconds. Magnification is
+0.001 each event, below the zoom limit. Runs pan / magnify / experimental magnify
+rAF candidate twice. No real project, edges, media or groups. Frame rate requested
+at 120 Hz; measured rAF median 8.3ms. Main sends through the fixture preload to
+the actual canvas binder; native sensor/TSFN and production shell are NOT tested.
+The visibility check is bypassed only for synthetic IPC to the hidden fixture.
+
+The stop timestamp is captured in main immediately after the final send (not
+after renderer acknowledgement). We wait 1.6s to observe draining. `stopToDOM`
+is the last viewport style mutation minus that timestamp, clock-calibrated.
+`pendingPeak` retrospectively counts sent events not yet processed; it is not
+an OS queue measurement. A final event processed after stop is normal IPC latency,
+not evidence of a sustained queue. Synchronous callback time excludes later
+React work. rAF samples include drain; DOM commit is not display presentation.
+
+Two trials pooled for median/p95; tails list the two trials. All units ms:
+
+| Metric | Pan before | Magnify before | Pan after | Magnify after |
+| --- | ---: | ---: | ---: | ---: |
+| Synchronous event handling | 0.7 / 1.3 | 0.6 / 1.0 | 0.5 / 1.0 | 0.5 / 0.8 |
+| Main send → viewport DOM | 1.639 / 2.556 | 6.416 / 12.683 | 1.483 / 2.395 | 1.435 / 2.278 |
+| React commit duration | 0.1 / 0.3 | 1.8 / 4.9 | 0.1 / 0.3 | 0.1 / 0.3 |
+| rAF intervals | 8.3 / 8.4 | 8.3 / 8.4 | 8.3 / 8.4 | 8.3 / 8.4 |
+| Maximum rAF interval | 8.5 | 25.0 | 8.5 | 8.5 |
+| Stop → final viewport DOM | 1.823, 1.228 | 5.780, 6.486 | 1.467, 1.309 | 1.762, 1.318 |
+| Task body renders per 200 events | 0 | 74400 | 0 | 0 |
+
+Input and applied rates stay about 100Hz before and after. Pending peak was 1–2;
+one event processed after the final send in every immediate trial. All 200 events
+reach a DOM commit. This fixture did NOT reproduce a long sustained backlog;
+it did prove avoidable React work: every task subscribed to zoom although only
+the milestone icon used it. The fix isolates that subscription in the icon,
+preserving all style formulas, deltas, zoom gain, pan, gating and phase semantics.
+No events are dropped. `--assert-optimized` verifies 200 events, no pending records,
+zero task-body rerenders, exact accumulated zoom, and immediate pinch tail <16ms.
+
+rAF candidate was rejected: magnify send→DOM median/p95 **10.897/19.124** before
+and **5.738/9.312** after, versus immediate **6.416/12.683** and **1.435/2.278**.
+Its stop tails were 10.598–15.477ms before and 4.527–9.051ms after. At 120Hz display
+and 100Hz input there is little to coalesce, so deferral mostly adds waiting.
+The candidate is fixture-only, not a product optimization.
+
+Raw local artifacts (temporary, synthetic data):
+
+- Before: `/var/folders/fv/tzzxbnq16jd3n3rqpxj3lp2h0000gn/T/flops-scroll-perf-qxBtoN`
+- After: `/var/folders/fv/tzzxbnq16jd3n3rqpxj3lp2h0000gn/T/flops-scroll-perf-zS5My3`
+
+These data demonstrate the scoped cost reduction, not full reproduction or proof
+of physical pinch-to-display responsiveness in a user's project.
+
 ## Normal dev app — no extra windows
 
 Open the FlowTask canvas in the normal dev app. In its renderer Console:
