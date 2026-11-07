@@ -74,7 +74,9 @@ app.whenReady().then(async () => {
   await waitFor('window.voiceProbe.status().state === "closed"', 'closed');
   clearInterval(volumeTimer); sampleVolume();
   const scalars = evidence.volumeTransitions.map(s => s.scalar);
-  assert.deepEqual(scalars, [scalars[0], Math.fround(scalars[0] / 4), scalars[0]]);
+  assert.equal(scalars.length, 3);
+  assert.ok(Math.abs(scalars[1] - Math.fround(scalars[0] * 0.10)) <= 1e-6);
+  assert.equal(scalars[2], scalars[0]);
   assert.ok(evidence.pcmBytes >= 32000);
   assert.ok(evidence.finish);
   const pcm = Buffer.concat(chunks);

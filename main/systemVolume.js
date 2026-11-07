@@ -15,7 +15,7 @@ const sameVolume = (a, b) => Number.isFinite(a) && Math.abs(a - b) <= 1e-6;
 // for all endpoint audio, including Flops notification sounds.
 // Keep these named separately so Windows tuning never changes the accepted macOS behavior.
 const WINDOWS_ATTENUATION_RATIO = 0.05;
-const MACOS_ATTENUATION_RATIO = 0.25;
+const MACOS_ATTENUATION_RATIO = 0.10;
 
 // Write-ahead journal: never change hardware unless its original Float32 is durable.
 class VolumeController {

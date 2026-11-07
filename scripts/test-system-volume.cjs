@@ -13,14 +13,14 @@ function fixture(t, values = [{ uid:'speaker', id:1, value:Math.fround(0.4037896
   }};
   const c=new VolumeController(api,journal,{platform}); return {c,api,values,writes,journal};
 }
-test('20 cycles restore exact Float32, repeated stop/start do not compound',t=>{
+test('macOS uses 10%: 20 cycles restore exact Float32, repeated stop/start do not compound',t=>{
   const f=fixture(t), original=f.values[0].value;
-  for(let i=0;i<20;i++) { f.c.start();f.c.start();assert.equal(f.values[0].value,Math.fround(original/4));f.c.stop();f.c.stop();assert.equal(f.values[0].value,original); }
+  for(let i=0;i<20;i++) { f.c.start();f.c.start();assert.equal(f.values[0].value,Math.fround(original*0.10));f.c.stop();f.c.stop();assert.equal(f.values[0].value,original); }
   assert.equal(f.writes.length,40); assert.deepEqual(JSON.parse(fs.readFileSync(f.journal)),[]);
 });
 test('manual changes including zero are preserved; initially quiet/muted outputs never change',t=>{
   for(const value of [0,0.03,0.6]) { const f=fixture(t);f.c.start();f.values[0].value=value;f.c.stop();assert.equal(f.values[0].value,value); }
-  for(const [value,muted] of [[0,false],[0.05,false],[0.8,true]]) { const f=fixture(t);Object.assign(f.values[0],{value,muted});f.c.start();f.c.stop();assert.equal(f.writes.length,0); }
+  for(const [value,muted] of [[0,false],[0.05,false],[0.08,false],[0.8,true]]) { const f=fixture(t);Object.assign(f.values[0],{value,muted});f.c.start();f.c.stop();assert.equal(f.writes.length,0); }
 });
 test('crash recovery restores by UID after ID changes and retains disconnected device records',t=>{
   const f=fixture(t), original=f.values[0].value;f.c.start();const disconnected=f.values.pop();
@@ -30,7 +30,7 @@ test('crash recovery restores by UID after ID changes and retains disconnected d
 test('device switch restores old output and never applies its original to another device',t=>{
   const f=fixture(t), original=f.values[0].value;f.c.start();f.values[0].default=false;
   f.values.push({uid:'headphones',id:2,value:Math.fround(0.8),muted:false,default:true});f.c.tick();
-  assert.equal(f.values[0].value,original);assert.equal(f.values[1].value,Math.fround(0.2));
+  assert.equal(f.values[0].value,original);assert.equal(f.values[1].value,Math.fround(Math.fround(0.8)*0.10));
   f.c.stop();assert.equal(f.values[1].value,0.8 === Math.fround(0.8)?0.8:Math.fround(0.8));
 });
 test('failed restore is retained and retried; journal failure prevents lowering',t=>{
@@ -98,8 +98,8 @@ test('main IPC restores on renderer loss, navigation, disable, normal quit; stal
     await Promise.resolve();const owner=new EventEmitter(),event={sender:owner};
     // This harness controller uses its own production journal name.
     const originalSet=f.api.set;f.api.set=(id,v)=>{f.values[0].value=Math.fround(v);};
-    handlers['system-volume:start'](event,{session:'a'});assert.equal(f.values[0].value,Math.fround(original * (proc.platform === 'win32' ? .05 : .25)));
-    handlers['system-volume:stop'](event,{session:'old'});assert.equal(f.values[0].value,Math.fround(original * (proc.platform === 'win32' ? .05 : .25)));
+    handlers['system-volume:start'](event,{session:'a'});assert.equal(f.values[0].value,Math.fround(original * (proc.platform === 'win32' ? .05 : .10)));
+    handlers['system-volume:stop'](event,{session:'old'});assert.equal(f.values[0].value,Math.fround(original * (proc.platform === 'win32' ? .05 : .10)));
     if(reason==='disable') handlers['system-volume:set-enabled'](event,{enabled:false});
     else if(reason==='exit') proc.emit(reason);
     else if(reason.includes('quit')) app.emit(reason);
