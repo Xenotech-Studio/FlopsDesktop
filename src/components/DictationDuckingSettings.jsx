@@ -15,10 +15,10 @@ export default function DictationDuckingSettings() {
       <input type="checkbox" checked={enabled} onChange={(event) => {
         const value = event.target.checked;
         setEnabled(value);
-        setDictationDuckingEnabled(value).catch(() => setStatus({ mode: 'failed', reason: '原生采集清理失败，请重试关闭' }));
-      }} /> 录音时压低其它应用音频
+        setDictationDuckingEnabled(value).catch(() => setStatus({ mode: 'failed', reason: '系统音量恢复请求失败，请重试关闭' }));
+      }} /> 录音时自动降低系统音量
     </label>
-    <p className="settings-section-desc">默认关闭。开启后每次录音需要数秒准备；看到“可以说话”再开始。使用中等压低强度，停止后释放音频引擎。关闭时立即清理空闲采集进程，下次录音即生效。</p>
+    <p className="settings-section-desc">默认开启。录音时将系统音量降至原值的 25%，系统音量滑块会随之变化；停止后恢复。很低的音量和静音保持不变，录音中手动调整音量则保留您的选择。不支持的设备直接正常录音。</p>
     <p role="status" aria-live="polite" className="settings-section-desc">{enabled ? '开关已开启 · ' : '开关已关闭 · '}{describeDictationCapture(status)}</p>
   </section>;
 }

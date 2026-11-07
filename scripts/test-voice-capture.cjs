@@ -52,48 +52,6 @@ test('startup cancellation, timeout, crash, truncated tail and invalid PCM close
   }
 });
 
-// Execute the production renderer module with storage/imports stubbed, no Electron.
-function renderer(devices = [], enabled = true) {
-  const fs = require('node:fs'), vm = require('node:vm');
-  const source = fs.readFileSync(require.resolve('../src/utils/voiceDictation.js'),'utf8').replace(/^import .*;$/gm,'');
-  const compiled = require('@babel/core').transformSync(source,{presets:[['@babel/preset-env',{targets:{node:'current'}}]]}).code;
-  const listeners = {}; const sends = []; let resolveStart, resolveStop, gum = 0;
-  const bridge = {
-    onFrame: cb => {listeners.frame=cb;return ()=>{delete listeners.frame;};},
-    onFailure: cb => {listeners.failure=cb;return ()=>{delete listeners.failure;};},
-    start: () => new Promise(r=>{resolveStart=r;}), stop: () => new Promise(r=>{resolveStop=r;}), ack:()=>{},
-  };
-  class WS { static OPEN=1; constructor(){this.readyState=1;this.bufferedAmount=0;} send(x){sends.push(x);} close(){} }
-  const context = {exports:{}, require, console, Uint8Array,Int16Array,Float32Array,ArrayBuffer,URL,
-    setTimeout,clearTimeout,crypto:{randomUUID:()=>session}, WebSocket:WS,
-    lsGet:(k,d)=>k==='uiState.dictationDuckingEnabled' ? (enabled ?? d) : d,lsSet:(_k,v)=>{enabled=v;},window:{flopsCore:{platform:'darwin',voiceCapture:bridge},location:{protocol:'http:',host:'localhost'}},
-    navigator:{mediaDevices:{enumerateDevices:async()=>devices,getUserMedia:async()=>{gum++; return {getTracks:()=>[]};}}}};
-  vm.runInNewContext(compiled,context);
-  return { ...context.exports, listeners,sends,bridge, start:()=>resolveStart(),stop:(value={ok:true})=>resolveStop(value),gum:()=>gum };
-}
-test('renderer drains tail into WebSocket before finish and ignores old-session PCM',async()=>{
-  const f=renderer(), s=new f.VoiceDictationSession(); const starting=s.start(); f.start(); await starting;
-  s._onWsMessage({data:'{"type":"ready"}'});
-  const stopping=s.stop();
-  f.listeners.frame({session:'foreign',pcm:new Uint8Array(12),sequence:1});
-  f.listeners.frame({session,pcm:new Uint8Array(6410),sequence:1});
-  assert.equal(f.sends.length,1); f.stop(); await stopping;
-  assert.deepEqual(f.sends.filter(x=>typeof x!=='string').map(x=>x.byteLength),[6400,10]);
-  assert.equal(JSON.parse(f.sends.at(-1)).type,'finish'); s.cancel();
-});
-test('renderer stop while native start pending never opens browser capture or WebSocket',async()=>{
-  const f=renderer(), s=new f.VoiceDictationSession(); const starting=s.start(); const stopping=s.stop();
-  f.stop(); await stopping; f.start(); await starting;
-  assert.equal(s.state,'closed'); assert.equal(f.gum(),0); assert.equal(f.sends.length,0);
-});
-test('native startup rejection waits for confirmed release before browser fallback',async()=>{
-  const f=renderer(); f.bridge.start=async()=>{throw Error('unsupported-os');};
-  const s=new f.VoiceDictationSession(); s._openBrowserPipeline=async()=>{};
-  const starting=s.start(); await new Promise(r=>setImmediate(r)); assert.equal(f.gum(),0);
-  f.stop({ok:true}); await starting; assert.equal(f.gum(),1);
-  assert.equal(f.getDictationCaptureStatus().mode,'fallback'); s.cancel();
-});
-
 function mainFixture(permission) {
   const vm=require('node:vm'),fs=require('node:fs');
   const handlers={}; const ipc=new EventEmitter(); ipc.handle=(name,fn)=>{handlers[name]=fn;};
@@ -124,42 +82,15 @@ test('permission denial and pending-permission stop/quit never spawn a helper',a
 });
 
 
-test('concrete default microphone uses native capture; unrelated/hidden IDs do not match', async () => {
-  const f = renderer([
-    {kind:'audioinput',deviceId:'default',groupId:'builtin'},
-    {kind:'audioinput',deviceId:'saved-builtin',groupId:'builtin'},
-    {kind:'audioinput',deviceId:'usb',groupId:'usb'},
-    {kind:'audioinput',deviceId:'hidden',groupId:''},
-  ]);
-  assert.equal(await f.isSystemDefaultMic('saved-builtin'), true);
-  for (const id of ['usb','hidden','removed']) assert.equal(await f.isSystemDefaultMic(id), false);
-  const s = new f.VoiceDictationSession({deviceId:'saved-builtin'});
-  const pending = s.start(); await new Promise(r=>setImmediate(r)); f.start(); await pending;
-  assert.equal(f.getDictationCaptureStatus().mode, 'native'); assert.equal(f.gum(), 0);
-  s.cancel(); f.stop();
-});
-test('non-default microphone fallback explains how to enable ducking', async () => {
-  const f = renderer(); const s = new f.VoiceDictationSession({deviceId:'usb'});
-  s._openBrowserPipeline=async()=>{}; await s.start();
-  assert.equal(f.gum(),1);
-  assert.match(f.describeDictationCapture(f.getDictationCaptureStatus()), /压低未生效.*系统默认/);
-  s.cancel();
-});
+
+
 test('helper permission error survives stderr chunk boundaries and reaches caller', async () => {
   const f = fixture();
   f.child.stderr.write('capture-error main.CaptureError.protocolError("microphone-permission-');
   f.child.stderr.write('required")\n'); f.child.emit('close',1);
   await assert.rejects(f.capture.started, /microphone-permission-required/);
 });
-test('stopping during device identity lookup never starts either microphone', async () => {
-  let resolveDevices;
-  const f = renderer(new Promise(r=>{resolveDevices=r;}));
-  const s = new f.VoiceDictationSession({deviceId:'saved'});
-  const pending = s.start(); await s.stop();
-  resolveDevices([{kind:'audioinput',deviceId:'default',groupId:'same'}, {kind:'audioinput',deviceId:'saved',groupId:'same'}]);
-  await pending;
-  assert.equal(s.state,'closed'); assert.equal(f.gum(),0); assert.equal(f.listeners.frame,undefined);
-});
+
 
 test('persistent session returns only a released, drained process and detaches old session listeners', async () => {
   const idle = [];
@@ -250,30 +181,8 @@ test('stop before PCM settles the pending start even when helper is pooled', asy
   assert.equal((await stopped).ok, true);
   assert.equal(pooled, true);
 });
-test('native UI stays preparing until capture readiness and retains initial PCM', async () => {
-  const f = renderer(), s = new f.VoiceDictationSession();
-  const starting = s.start();
-  assert.equal(s.state, 'starting');
-  assert.match(f.describeDictationCapture(f.getDictationCaptureStatus()), /准备中/);
-  f.listeners.frame({session, pcm:new Uint8Array(6400), sequence:1});
-  assert.equal(s.state, 'starting');
-  f.start(); await starting;
-  assert.equal(s.state, 'recording');
-  assert.match(f.describeDictationCapture(f.getDictationCaptureStatus()), /可以说话/);
-  s._onWsMessage({data:'{"type":"ready"}'});
-  assert.equal(f.sends[0].byteLength, 6400);
-  s.cancel(); f.stop();
-});
-test('unset and disabled preferences record through getUserMedia without touching helper bridge', async () => {
-  for (const enabled of [null, false]) {
-    const f = renderer([], enabled);
-    for (const key of Object.keys(f.bridge)) f.bridge[key] = () => { throw Error('helper path touched'); };
-    assert.equal(f.getDictationDuckingEnabled(), false);
-    const s = new f.VoiceDictationSession(); s._openBrowserPipeline = async () => {};
-    await s.start(); assert.equal(s.state, 'recording'); assert.equal(f.gum(), 1);
-    s.cancel();
-  }
-});
+
+
 test('lazy main bridge never imports helper for registration, disable, stop or ack', async () => {
   const handlers = {}, vm = require('node:vm'), fs = require('node:fs');
   let imports = 0;
@@ -300,17 +209,4 @@ test('disable immediately terminates idle helper, retains stderr, and rejects la
   assert.deepEqual(active.signals, ['SIGTERM']);
   await pool.setEnabled(true); const next = pool.take(session); pool.put(next);
   assert.equal(pool.idle, next); await pool.close();
-});
-
-test('preference changes affect the very next recording without restart', async () => {
-  const f = renderer([], null);
-  let changes = [];
-  f.bridge.setEnabled = async enabled => { changes.push(enabled); };
-  await f.setDictationDuckingEnabled(true);
-  const native = new f.VoiceDictationSession(); const starting = native.start(); f.start(); await starting;
-  assert.equal(f.getDictationCaptureStatus().mode, 'native'); native.cancel(); f.stop();
-  await f.setDictationDuckingEnabled(false);
-  const browser = new f.VoiceDictationSession(); browser._openBrowserPipeline = async () => {};
-  await browser.start(); assert.equal(f.gum(), 1); assert.equal(f.getDictationCaptureStatus().mode, 'browser');
-  assert.deepEqual(changes, [true, false]); browser.cancel();
 });

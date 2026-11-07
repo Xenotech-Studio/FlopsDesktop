@@ -74,3 +74,5 @@ pip-wheel-metadata/
 .coverage.*
 htmlcov/
 .flops/
+
+native/system-volume/bin/

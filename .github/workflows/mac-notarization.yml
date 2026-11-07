@@ -12,7 +12,7 @@ jobs:
           node-version: 22
       - run: corepack enable
       - run: yarn install --frozen-lockfile --ignore-scripts
-      - run: node --test scripts/test-mac-notarization.cjs scripts/test-cookie-release.cjs scripts/test-voice-capture.cjs scripts/test-voice-capture-packaging.cjs
+      - run: node --test scripts/test-mac-notarization.cjs scripts/test-cookie-release.cjs scripts/test-voice-capture.cjs scripts/test-voice-capture-packaging.cjs scripts/test-system-volume.cjs
 
   voice-helper-build:
     runs-on: macos-latest
@@ -22,3 +22,7 @@ jobs:
         with:
           node-version: 22
       - run: node scripts/build-voice-capture.cjs
+      - run: corepack enable
+      - run: yarn install --frozen-lockfile --ignore-scripts
+      - run: node scripts/build-system-volume.cjs arm64
+      - run: node scripts/build-system-volume.cjs x64

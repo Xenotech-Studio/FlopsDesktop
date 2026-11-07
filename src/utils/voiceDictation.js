@@ -88,10 +88,10 @@ export async function enumerateMicDevices({ requestPermission = false } = {}) {
 const DUCKING_KEY = 'uiState.dictationDuckingEnabled';
 let captureStatus = { mode: 'idle', reason: '' };
 const captureStatusListeners = new Set();
-export function getDictationDuckingEnabled() { return String(lsGet(DUCKING_KEY, false)) === 'true'; }
+export function getDictationDuckingEnabled() { return String(lsGet(DUCKING_KEY, true)) === 'true'; }
 export async function setDictationDuckingEnabled(enabled) {
   lsSet(DUCKING_KEY, Boolean(enabled));
-  await window.flopsCore?.voiceCapture?.setEnabled?.(Boolean(enabled));
+  await window.flopsCore?.systemVolume?.setEnabled?.(Boolean(enabled));
 }
 export function getDictationCaptureStatus() { return captureStatus; }
 export function subscribeDictationCaptureStatus(callback) {
@@ -103,32 +103,9 @@ function reportCaptureStatus(mode, reason = '') {
   for (const callback of captureStatusListeners) { try { callback(captureStatus); } catch {} }
 }
 
-// Chromium's default alias and the concrete device share a nonempty groupId.
-// Never infer identity from a translated label or pass an opaque ID to CoreAudio.
-export async function isSystemDefaultMic(deviceId) {
-  if (!deviceId || deviceId === 'default') return true;
-  try {
-    const devices = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput');
-    const selected = devices.find(d => d.deviceId === deviceId);
-    const system = devices.find(d => d.deviceId === 'default');
-    return Boolean(selected?.groupId && selected.groupId === system?.groupId);
-  } catch { return false; }
-}
-
 export function describeDictationCapture(status) {
-  const labels = {
-    idle: '待开始录音', starting: '准备中，请稍候…', native: '可以说话 · 已启用音频压低',
-    fallback: '普通录音 · 音频压低未生效', browser: '普通录音 · 未启用音频压低', failed: '录音不可用',
-  };
-  const reasons = {
-    'helper-not-built': '原生采集组件缺失，请重新构建或安装应用',
-    'microphone-permission-denied': '麦克风权限被拒绝，请在系统设置中允许此应用访问麦克风',
-    'microphone-permission-required': '原生进程未获得麦克风权限，请检查系统隐私设置后重试',
-    'unsupported-os': '音频压低需要 macOS 14 或更高版本',
-    'helper-start-timeout': '原生麦克风启动超时，请重试',
-  };
-  const reason = Object.keys(reasons).find(key => status.reason?.includes(key));
-  return (labels[status.mode] || status.mode) + (status.reason ? `：${reason ? reasons[reason] : status.reason}` : '');
+  const labels = { idle: '待开始录音', browser: '语音输入', failed: '录音不可用' };
+  return (labels[status.mode] || status.mode) + (status.reason ? `：${status.reason}` : '');
 }
 
 const WORKLET_SOURCE = `
@@ -235,96 +212,47 @@ export class VoiceDictationSession {
   }
 
   async _openCapture() {
-    const bridge = window.flopsCore?.voiceCapture;
-    const wantsNative = window.flopsCore?.platform === 'darwin' && getDictationDuckingEnabled();
-    const native = wantsNative && bridge;
-    // Chromium deviceId is opaque. Until native mapping is verified, preserve the
-    // user's explicit device selection using browser capture, never pass it as a UID.
-    const useNative = native && (!this.deviceId || this.deviceId === 'default' || await isSystemDefaultMic(this.deviceId));
-    if (this.state !== 'starting') return;
-    if (useNative) {
+    const bridge = window.flopsCore?.systemVolume;
+    if (window.flopsCore?.platform === 'darwin' && getDictationDuckingEnabled() && bridge) {
       const session = crypto.randomUUID();
-      const source = { session, bridge, draining: false, stopPromise: null };
-      this._nativeCapture = source;
-      source.offFrame = bridge.onFrame((frame) => {
-        if (frame.session !== session || this._nativeCapture !== source) return;
-        try {
-          if (this.state === 'starting' || this.state === 'recording' || source.draining) {
-            const bytes = new Uint8Array(frame.pcm);
-            const pcm = new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 2);
-            if (this.continuous && !source.draining) {
-              this._vadFeed(Float32Array.from(pcm, (v) => v / 32768), TARGET_SAMPLE_RATE);
-            }
-            this._pushPcm(pcm);
-          }
-        } finally { bridge.ack(session, frame.sequence); }
-      });
-      source.offFailure = bridge.onFailure((failure) => {
-        if (failure.session === session && this._nativeCapture === source && !source.stopPromise) {
-          reportCaptureStatus('failed', failure.reason);
-          // A mid-session gap must not masquerade as seamless dictation.
-          this._fail('麦克风采集中断，请重新开始录音');
-        }
-      });
-      reportCaptureStatus('starting');
-      try {
-        await bridge.start(session);
-        if (this.state !== 'starting') { await this._stopNativeCapture(true); return; }
-        reportCaptureStatus('native');
-        return;
-      } catch (error) {
-        const released = await this._stopNativeCapture(true);
-        if (this.state !== 'starting') return;
-        // Main start rejects only after the child has closed. An IPC failure
-        // cannot establish release, so fail closed instead of opening a second mic.
-        if (!released.ok && !released.released) throw error;
-        reportCaptureStatus('fallback', String(error?.message || error));
-      }
-    } else {
-      reportCaptureStatus(wantsNative ? 'fallback' : 'browser', wantsNative
-        ? (bridge ? '所选麦克风不是系统默认设备；请选择系统默认麦克风以启用压低' : '原生采集接口不可用，请重启或更新桌面应用') : '');
+      this._volume = { bridge, session };
+      // Send before getUserMedia, but never gate microphone startup on attenuation.
+      try { Promise.resolve(bridge.start(session)).catch(() => {}); } catch { /* optional attenuation */ }
     }
-      if (!navigator.mediaDevices?.getUserMedia) {
-        throw new Error('当前浏览器不支持麦克风采集(需 HTTPS)');
+    reportCaptureStatus('browser');
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error('当前浏览器不支持麦克风采集(需 HTTPS)');
+    }
+    const baseAudio = {
+      channelCount: 1,
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    };
+    try {
+      this._stream = await navigator.mediaDevices.getUserMedia({
+        audio: this.deviceId ? { ...baseAudio, deviceId: { exact: this.deviceId } } : baseAudio,
+      });
+    } catch (inner) {
+      // 选定设备已拔出/不可用（Overconstrained/NotFound）→ 退回系统默认设备
+      if (this.deviceId && (inner?.name === 'OverconstrainedError' || inner?.name === 'NotFoundError')) {
+        this._stream = await navigator.mediaDevices.getUserMedia({ audio: baseAudio });
+      } else {
+        throw inner;
       }
-      const baseAudio = {
-        channelCount: 1,
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      };
-      try {
-        this._stream = await navigator.mediaDevices.getUserMedia({
-          audio: this.deviceId ? { ...baseAudio, deviceId: { exact: this.deviceId } } : baseAudio,
-        });
-      } catch (inner) {
-        // 选定设备已拔出/不可用（Overconstrained/NotFound）→ 退回系统默认设备
-        if (this.deviceId && (inner?.name === 'OverconstrainedError' || inner?.name === 'NotFoundError')) {
-          this._stream = await navigator.mediaDevices.getUserMedia({ audio: baseAudio });
-        } else {
-          throw inner;
-        }
-      }
+    }
 
     if (this.state !== 'starting') { this._stopCapture(); return; }
     await this._openBrowserPipeline();
     if (this.state !== 'starting') this._stopCapture();
   }
 
-  _stopNativeCapture(cancel = false) {
-    const source = this._nativeCapture;
-    if (!source) return Promise.resolve({ ok: true });
-    if (!source.stopPromise) {
-      source.draining = !cancel;
-      source.stopPromise = source.bridge.stop(source.session, cancel).catch(error => ({ ok: false, reason: String(error) })).finally(() => {
-        source.offFrame(); source.offFailure();
-        if (captureStatus.mode === 'native' || captureStatus.mode === 'starting') {
-          reportCaptureStatus('idle', captureStatus.mode === 'native' ? '上次使用原生压低，麦克风已释放' : '');
-        }
-        if (this._nativeCapture === source) this._nativeCapture = null;
-      });
-    }
-    return source.stopPromise;
+  _restoreVolume() {
+    const volume = this._volume;
+    if (!volume) return;
+    this._volume = null;
+    // IPC is ordered from this renderer; do not wait for a possibly lost start reply.
+    try { Promise.resolve(volume.bridge.stop(volume.session)).catch(() => {}); } catch { /* main lifecycle recovery */ }
   }
 
   /** 说完了:停采集,把尾巴和 finish 发出去,等服务端回最终结果 */
@@ -742,7 +670,7 @@ export class VoiceDictationSession {
   }
 
   _stopCapture(cancel = false) {
-    const released = this._stopNativeCapture(cancel);
+    this._restoreVolume();
     try { this._stream?.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
     try { this._tapNode?.disconnect(); } catch { /* ignore */ }
     try { this._sourceNode?.disconnect(); } catch { /* ignore */ }
@@ -750,7 +678,7 @@ export class VoiceDictationSession {
     const ctx = this._audioCtx;
     this._audioCtx = null;
     if (ctx && ctx.state !== 'closed') ctx.close().catch(() => {});
-    return released;
+    return Promise.resolve({ ok: true });
   }
 
   _teardown() {

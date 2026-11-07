@@ -1,0 +1,110 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { VolumeController } = require('../main/systemVolume');
+function fixture(t, values = [{ uid:'speaker', id:1, value:Math.fround(0.40378967), muted:false, default:true }]) {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'flops-volume-')); t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const journal=path.join(dir,'journal.json'); const writes=[];
+  const api={snapshot:()=>structuredClone(values),set:(id,value)=>{
+    assert.ok(fs.existsSync(journal),'write-ahead journal exists before hardware change');
+    values.find(d=>d.id===id).value=Math.fround(value); writes.push([id,Math.fround(value)]);
+  }};
+  const c=new VolumeController(api,journal); return {c,api,values,writes,journal};
+}
+test('20 cycles restore exact Float32, repeated stop/start do not compound',t=>{
+  const f=fixture(t), original=f.values[0].value;
+  for(let i=0;i<20;i++) { f.c.start();f.c.start();assert.equal(f.values[0].value,Math.fround(original/4));f.c.stop();f.c.stop();assert.equal(f.values[0].value,original); }
+  assert.equal(f.writes.length,40); assert.deepEqual(JSON.parse(fs.readFileSync(f.journal)),[]);
+});
+test('manual changes including zero are preserved; initially quiet/muted outputs never change',t=>{
+  for(const value of [0,0.03,0.6]) { const f=fixture(t);f.c.start();f.values[0].value=value;f.c.stop();assert.equal(f.values[0].value,value); }
+  for(const [value,muted] of [[0,false],[0.05,false],[0.8,true]]) { const f=fixture(t);Object.assign(f.values[0],{value,muted});f.c.start();f.c.stop();assert.equal(f.writes.length,0); }
+});
+test('crash recovery restores by UID after ID changes and retains disconnected device records',t=>{
+  const f=fixture(t), original=f.values[0].value;f.c.start();const disconnected=f.values.pop();
+  const restarted=new VolumeController(f.api,f.journal);assert.equal(restarted.entries.length,1);
+  disconnected.id=99;f.values.push(disconnected);restarted.tick();assert.equal(disconnected.value,original);assert.equal(restarted.entries.length,0);
+});
+test('device switch restores old output and never applies its original to another device',t=>{
+  const f=fixture(t), original=f.values[0].value;f.c.start();f.values[0].default=false;
+  f.values.push({uid:'headphones',id:2,value:Math.fround(0.8),muted:false,default:true});f.c.tick();
+  assert.equal(f.values[0].value,original);assert.equal(f.values[1].value,Math.fround(0.2));
+  f.c.stop();assert.equal(f.values[1].value,0.8 === Math.fround(0.8)?0.8:Math.fround(0.8));
+});
+test('failed restore is retained and retried; journal failure prevents lowering',t=>{
+  const f=fixture(t), original=f.values[0].value;f.c.start();const set=f.api.set;
+  f.api.set=()=>{throw Error('device temporarily unavailable');};f.c.stop();assert.equal(f.c.entries.length,1);
+  f.api.set=set;f.c.tick();assert.equal(f.values[0].value,original);assert.equal(f.c.entries.length,0);
+  const g=fixture(t);g.c.save=()=>{throw Error('disk full');};g.c.start();assert.equal(g.writes.length,0);
+});
+test('unsupported and failing hardware do not block recording callers',t=>{
+  const f=fixture(t,[]);assert.equal(f.c.start().ok,true);f.api.snapshot=()=>{throw Error('unavailable');};assert.equal(f.c.stop().ok,true);
+});
+function renderer(enabled=true) {
+  const vm=require('node:vm');
+  const source=fs.readFileSync(require.resolve('../src/utils/voiceDictation.js'),'utf8').replace(/^import .*;$/gm,'');
+  const compiled=require('@babel/core').transformSync(source,{presets:[['@babel/preset-env',{targets:{node:'current'}}]]}).code;
+  const calls=[],sends=[]; let gum=0;
+  const bridge={start:async id=>{calls.push(['start',id]);},stop:async id=>{calls.push(['stop',id]);},setEnabled:async v=>calls.push(['enabled',v])};
+  class WS {static OPEN=1;constructor(){this.readyState=1;this.bufferedAmount=0;}send(v){sends.push(v);}close(){}}
+  const context={exports:{},require,console,Uint8Array,Int16Array,Float32Array,ArrayBuffer,URL,setTimeout,clearTimeout,crypto:require('node:crypto'),WebSocket:WS,
+    lsGet:(_k,d)=>enabled??d,lsSet:(_k,v)=>{enabled=v;},window:{flopsCore:{platform:'darwin',systemVolume:bridge,voiceCapture:new Proxy({},{get(){throw Error('legacy helper touched');}})},location:{protocol:'http:',host:'localhost'}},
+    navigator:{mediaDevices:{getUserMedia:async()=>{gum++;return {getTracks:()=>[{stop(){}}]};}}}};
+  vm.runInNewContext(compiled,context);
+  return {...context.exports,context,calls,sends,bridge,gum:()=>gum};
+}
+test('default enabled and disabled both use fast browser path; PCM and recognition protocol remain intact',async()=>{
+  for(const enabled of [null,false,true]) {
+    const f=renderer(enabled),results=[];const s=new f.VoiceDictationSession({deviceId:'usb',onResult:t=>results.push(t)});
+    s._openBrowserPipeline=async()=>{};await s.start();assert.equal(f.gum(),1);assert.equal(s.state,'recording');
+    s._pushPcm(new Int16Array(3205));s._onWsMessage({data:'{"type":"ready"}'});
+    s._onWsMessage({data:'{"type":"result","text":"测试文本","last":true}'});await s.stop();
+    assert.deepEqual(f.sends.filter(x=>typeof x!=='string').map(x=>x.byteLength),[6400,10]);assert.deepEqual(results,['测试文本']);
+    assert.equal(JSON.parse(f.sends.at(-1)).type,'finish');s.cancel();await new Promise(r=>setImmediate(r));
+    assert.equal(f.calls.filter(c=>c[0]==='start').length,enabled===false?0:1);assert.equal(f.calls.filter(c=>c[0]==='stop').length,enabled===false?0:1);
+  }
+});
+test('volume IPC failure never blocks mic; cancellation restores without awaiting a lost start reply',async()=>{
+  const f=renderer();let resolve;f.bridge.start=()=>new Promise(r=>{resolve=r;});
+  const s=new f.VoiceDictationSession();s._openBrowserPipeline=async()=>{};await s.start();assert.equal(s.state,'recording');s.cancel();resolve();await new Promise(r=>setImmediate(r));assert.equal(f.calls[0][0],'stop');
+  const g=renderer();g.bridge.start=async()=>{throw Error('IPC unavailable');};const next=new g.VoiceDictationSession();next._openBrowserPipeline=async()=>{};await next.start();assert.equal(next.state,'recording');next.cancel();
+});
+test('microphone failure and cancellation during permission prompt restore volume',async()=>{
+  for(const fail of [true,false]) {
+    const f=renderer();let resolve;f.context.navigator.mediaDevices.getUserMedia=()=>fail?Promise.reject(Error('denied')):new Promise(r=>{resolve=r;});
+    const s=new f.VoiceDictationSession();const pending=s.start();if(!fail){s.cancel();resolve({getTracks:()=>[]});}await pending;await new Promise(r=>setImmediate(r));
+    assert.equal(s.state,'closed');assert.equal(f.calls.filter(c=>c[0]==='stop').length,1);
+  }
+});
+test('unconfirmed/quantized HAL writes retain rollback until original readback succeeds',t=>{
+  const f=fixture(t), original=f.values[0].value;
+  const set=f.api.set;f.api.set=(id,v)=>{f.values[0].value=Math.round(v*100)/100;};
+  f.c.start();assert.equal(f.c.active,false);assert.equal(f.c.entries.length,1);
+  f.c.entries[0].created=Date.now()-2000;f.c.tick();assert.equal(f.c.entries.length,1);
+  f.api.set=set;f.c.tick();assert.equal(f.values[0].value,original);assert.equal(f.c.entries.length,0);
+});
+test('main IPC restores on renderer loss, navigation, disable, normal quit; stale sessions cannot stop another',async t=>{
+  const {EventEmitter}=require('node:events'),vm=require('node:vm');
+  for(const reason of ['destroyed','render-process-gone','did-start-navigation','before-quit','will-quit','exit','disable']) {
+    const f=fixture(t), original=f.values[0].value,handlers={};
+    const app=new EventEmitter();app.whenReady=()=>Promise.resolve();app.getPath=()=>path.dirname(f.journal);
+    const proc=new EventEmitter();proc.platform='darwin';proc.arch=process.arch;
+    const context={module:{exports:{}},__dirname:path.resolve(__dirname,'../main'),process:proc,console,Date,
+      setInterval:()=>({unref(){}}),require:name=>name.endsWith('.node')?f.api:require(name)};
+    vm.runInNewContext(fs.readFileSync(require.resolve('../main/systemVolume'),'utf8'),context);
+    context.module.exports.registerSystemVolume({app,ipcMain:{handle:(k,fn)=>{handlers[k]=fn;}}});
+    await Promise.resolve();const owner=new EventEmitter(),event={sender:owner};
+    // This harness controller uses its own production journal name.
+    const originalSet=f.api.set;f.api.set=(id,v)=>{f.values[0].value=Math.fround(v);};
+    handlers['system-volume:start'](event,{session:'a'});assert.equal(f.values[0].value,Math.fround(original/4));
+    handlers['system-volume:stop'](event,{session:'old'});assert.equal(f.values[0].value,Math.fround(original/4));
+    if(reason==='disable') handlers['system-volume:set-enabled'](event,{enabled:false});
+    else if(reason==='exit') proc.emit(reason);
+    else if(reason.includes('quit')) app.emit(reason);
+    else owner.emit(reason);
+    assert.equal(f.values[0].value,original);assert.equal(owner.listenerCount('destroyed'),0);
+    f.api.set=originalSet;
+  }
+});

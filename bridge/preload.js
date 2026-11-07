@@ -46,21 +46,10 @@ ipcRenderer.on("app:main-navigate", (_e, data) => {
 contextBridge.exposeInMainWorld("flopsCore", {
   runtimeBaseUrl: RUNTIME_BASE_URL,
   platform: process.platform,
-  voiceCapture: {
-    setEnabled: (enabled) => ipcRenderer.invoke('voice-capture:set-enabled', { enabled }),
-    start: (session) => ipcRenderer.invoke('voice-capture:start', { session }),
-    stop: (session, cancel = false) => ipcRenderer.invoke('voice-capture:stop', { session, cancel }),
-    ack: (session, sequence) => ipcRenderer.send('voice-capture:ack', { session, sequence }),
-    onFrame: (callback) => {
-      const listener = (_event, frame) => callback(frame);
-      ipcRenderer.on('voice-capture:frame', listener);
-      return () => ipcRenderer.removeListener('voice-capture:frame', listener);
-    },
-    onFailure: (callback) => {
-      const listener = (_event, failure) => callback(failure);
-      ipcRenderer.on('voice-capture:failure', listener);
-      return () => ipcRenderer.removeListener('voice-capture:failure', listener);
-    },
+  systemVolume: {
+    setEnabled: (enabled) => ipcRenderer.invoke('system-volume:set-enabled', { enabled }),
+    start: (session) => ipcRenderer.invoke('system-volume:start', { session }),
+    stop: (session) => ipcRenderer.invoke('system-volume:stop', { session }),
   },
   conversationAudio: {
     report: (payload) => ipcRenderer.send("conversation-audio:source-state", payload),

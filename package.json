@@ -5,9 +5,9 @@
   "license": "MIT",
   "scripts": {
     "postinstall": "node scripts/init-submodules.js && node scripts/write-bundled-manifest.js",
-    "prestart": "node scripts/build-native-scroll.cjs && node scripts/build-voice-capture.cjs",
+    "prestart": "node scripts/build-native-scroll.cjs && node scripts/build-system-volume.cjs",
     "start": "webpack serve --config config/webpack.config.js --mode development",
-    "preelectron": "node scripts/build-native-scroll.cjs && node scripts/build-voice-capture.cjs",
+    "preelectron": "node scripts/build-native-scroll.cjs && node scripts/build-system-volume.cjs",
     "build:native-scroll": "node scripts/build-native-scroll.cjs",
     "electron": "electron .",
     "fuse:dev": "node scripts/fuse-dev.cjs",
@@ -25,7 +25,7 @@
     "prebuild-deps": "powershell -ExecutionPolicy Bypass -File ./scripts/pre-download-builder-deps.ps1",
     "generate-app-icons": "node scripts/generate-app-icons.js",
     "build:voice-capture": "node scripts/build-voice-capture.cjs",
-    "test:voice-capture": "node --test scripts/test-voice-capture.cjs scripts/test-voice-capture-packaging.cjs"
+    "test:voice-capture": "node --test scripts/test-voice-capture.cjs scripts/test-voice-capture-packaging.cjs scripts/test-system-volume.cjs"
   },
   "dependencies": {
     "@codemirror/commands": "^6.10.4",
@@ -88,7 +88,7 @@
     "webpack-dev-server": "^5.2.3"
   },
   "build": {
-    "asarUnpack": ["native/scroll/bin/**/*.node"],
+    "asarUnpack": ["native/scroll/bin/**/*.node", "native/system-volume/bin/**/*.node"],
     "beforePack": "scripts/mac-before-pack.cjs",
     "afterSign": "scripts/mac-notarization.cjs",
     "artifactBuildCompleted": "scripts/mac-notarization.cjs",
@@ -111,6 +111,7 @@
       "main.js",
       "main/**/*",
       "native/scroll/bin/**/*.node",
+      "native/system-volume/bin/**/*.node",
       "assets/**/*",
       "bridge/**/*",
       "dist/**/*",

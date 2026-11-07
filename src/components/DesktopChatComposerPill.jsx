@@ -684,7 +684,7 @@ function DesktopChatComposerPill({
                   ? "取消手机邀请"
                   : `${remoteMic.phoneName} 已连接 · 点击断开`
                 : dictationState === "starting"
-                  ? "准备中，请稍候 · 点击取消"
+                  ? "语音输入 · 点击取消"
                   : dictationState === "finalizing"
                     ? "正在定稿…"
                     : dictationLocked
@@ -701,7 +701,7 @@ function DesktopChatComposerPill({
                   ? "取消手机邀请"
                   : `${remoteMic.phoneName} 已连接 · 点击断开`
                 : dictationState === "starting"
-                  ? "准备中，请稍候 · 点击取消"
+                  ? "语音输入 · 点击取消"
                   : dictationState === "finalizing"
                     ? "正在定稿…"
                     : dictationLocked

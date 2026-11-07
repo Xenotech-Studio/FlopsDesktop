@@ -11,8 +11,8 @@ test('packaging keeps universal helper outside asar and preserves notarization h
 });
 test('beforePack runs notarization gate before mac compilation and skips compilation on Windows',()=>{
   const vm=require('node:vm'),fs=require('node:fs');const calls=[];
-  const context={module:{exports:{}}, require:name=>name==='./mac-notarization.cjs'?{beforePack:()=>calls.push('notary')}:name==='./build-native-scroll.cjs'?{buildNativeScroll:arch=>calls.push(`scroll:${arch}`)}:{buildVoiceCapture:()=>calls.push('build')}};
+  const context={module:{exports:{}}, require:name=>name==='./mac-notarization.cjs'?{beforePack:()=>calls.push('notary')}:name==='./build-system-volume.cjs'?{buildSystemVolume:arch=>calls.push(`volume:${arch}`)}:name==='./build-native-scroll.cjs'?{buildNativeScroll:arch=>calls.push(`scroll:${arch}`)}:{buildVoiceCapture:()=>calls.push('build')}};
   vm.runInNewContext(fs.readFileSync(require.resolve('./mac-before-pack.cjs'),'utf8'),context);
-  context.module.exports({electronPlatformName:'darwin',arch:'arm64'});assert.deepEqual(calls,['notary','build','scroll:arm64']);
+  context.module.exports({electronPlatformName:'darwin',arch:'arm64'});assert.deepEqual(calls,['notary','build','scroll:arm64','volume:arm64']);
   calls.length=0;context.module.exports({electronPlatformName:'win32'});assert.deepEqual(calls,['notary']);
 });

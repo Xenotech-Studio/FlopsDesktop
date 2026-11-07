@@ -17,8 +17,7 @@ const fs = require("fs");
 const path = require("path");
 const autoUpdater = require("electron-updater").autoUpdater;
 
-const { registerVoiceCapture } = require("./main/voiceCaptureBridge");
-registerVoiceCapture({ app, ipcMain, systemPreferences });
+const { registerSystemVolume } = require("./main/systemVolume");
 
 const settings = require("./main/settings");
 const launchAgent = require("./main/launchAgent");
@@ -155,6 +154,8 @@ if (!IS_TRAY_STARTUP_MODE) {
   const gotUiLock = app.requestSingleInstanceLock({ role: "ui" });
   if (!gotUiLock) {
     app.quit();
+  } else {
+    registerSystemVolume({ app, ipcMain });
   }
 }
 
