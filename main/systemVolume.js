@@ -10,9 +10,11 @@ function trace(event, details = {}) {
 // This is far below a user volume step; do not accept coarse quantization.
 const sameVolume = (a, b) => Number.isFinite(a) && Math.abs(a - b) <= 1e-6;
 
-// Windows scalar is audio-tapered: 25% remained too audible in user testing.
+// Windows scalar is audio-tapered: user testing found even 10% too audible.
+// 5% means a 0.4 original becomes 0.02; further tuning approaches silence
+// for all endpoint audio, including Flops notification sounds.
 // Keep these named separately so Windows tuning never changes the accepted macOS behavior.
-const WINDOWS_ATTENUATION_RATIO = 0.10;
+const WINDOWS_ATTENUATION_RATIO = 0.05;
 const MACOS_ATTENUATION_RATIO = 0.25;
 
 // Write-ahead journal: never change hardware unless its original Float32 is durable.

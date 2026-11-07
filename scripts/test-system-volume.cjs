@@ -98,8 +98,8 @@ test('main IPC restores on renderer loss, navigation, disable, normal quit; stal
     await Promise.resolve();const owner=new EventEmitter(),event={sender:owner};
     // This harness controller uses its own production journal name.
     const originalSet=f.api.set;f.api.set=(id,v)=>{f.values[0].value=Math.fround(v);};
-    handlers['system-volume:start'](event,{session:'a'});assert.equal(f.values[0].value,Math.fround(original * (proc.platform === 'win32' ? .1 : .25)));
-    handlers['system-volume:stop'](event,{session:'old'});assert.equal(f.values[0].value,Math.fround(original * (proc.platform === 'win32' ? .1 : .25)));
+    handlers['system-volume:start'](event,{session:'a'});assert.equal(f.values[0].value,Math.fround(original * (proc.platform === 'win32' ? .05 : .25)));
+    handlers['system-volume:stop'](event,{session:'old'});assert.equal(f.values[0].value,Math.fround(original * (proc.platform === 'win32' ? .05 : .25)));
     if(reason==='disable') handlers['system-volume:set-enabled'](event,{enabled:false});
     else if(reason==='exit') proc.emit(reason);
     else if(reason.includes('quit')) app.emit(reason);
@@ -129,11 +129,11 @@ test('Float32 HAL rounding holds attenuation across ticks and restores on stop',
 
 test('Windows browser recording starts and stops the shared volume bridge', async()=> { const f=renderer(true,'win32'); const s=new f.VoiceDictationSession();s._openBrowserPipeline=async()=>{};await s.start();s.cancel();await new Promise(r=>setImmediate(r));assert.deepEqual(f.calls.map(c=>c[0]),['start','stop']); });
 
-test('Windows uses 10% without a target floor, preserving quiet/mute, manual volume and recovery', t => {
+test('Windows uses 5% without a target floor, preserving quiet/mute, manual volume and recovery', t => {
   const f=fixture(t,undefined,'win32'), original=f.values[0].value;
-  for(let i=0;i<3;i++) { f.c.start();assert.equal(f.values[0].value,Math.fround(original*.1));f.c.stop();assert.equal(f.values[0].value,original); }
+  for(let i=0;i<3;i++) { f.c.start();assert.equal(f.values[0].value,Math.fround(original*.05));f.c.stop();assert.equal(f.values[0].value,original); }
   f.c.start();f.values[0].value=Math.fround(.33);f.c.stop();assert.equal(f.values[0].value,Math.fround(.33));
   f.values[0].value=original;f.c.start();new VolumeController(f.api,f.journal,{platform:'win32'});assert.equal(f.values[0].value,original);
   for(const [value,muted] of [[0,false],[.05,false],[.08,false],[.8,true]]) { const g=fixture(t,undefined,'win32');Object.assign(g.values[0],{value,muted});g.c.start();g.c.stop();assert.equal(g.writes.length,0); }
-  const g=fixture(t,undefined,'win32');g.values[0].value=Math.fround(.081);g.c.start();assert.equal(g.values[0].value,Math.fround(Math.fround(.081)*.1));g.c.stop();assert.equal(g.values[0].value,Math.fround(.081));
+  const g=fixture(t,undefined,'win32');g.values[0].value=Math.fround(.081);g.c.start();assert.equal(g.values[0].value,Math.fround(Math.fround(.081)*.05));g.c.stop();assert.equal(g.values[0].value,Math.fround(.081));
 });

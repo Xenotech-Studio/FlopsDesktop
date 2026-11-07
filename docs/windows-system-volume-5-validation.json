@@ -1,0 +1,107 @@
+{
+  "rounds": [
+    {
+      "round": 1,
+      "before": {
+        "scalar": 0.4000000059604645
+      },
+      "recording": {
+        "scalar": 0.019999995827674866
+      },
+      "after": {
+        "scalar": 0.4000000059604645
+      },
+      "mic": [
+        {
+          "state": "live",
+          "settings": {
+            "autoGainControl": true,
+            "channelCount": 1,
+            "deviceId": "default",
+            "echoCancellation": true,
+            "groupId": "e0a200467629886165b40639f4a16fd9345844662f48f4d2d2febcc504dbf423",
+            "latency": 0.01,
+            "noiseSuppression": true,
+            "sampleRate": 48000,
+            "sampleSize": 16,
+            "voiceIsolation": false
+          }
+        }
+      ]
+    },
+    {
+      "round": 2,
+      "before": {
+        "scalar": 0.4000000059604645
+      },
+      "recording": {
+        "scalar": 0.019999995827674866
+      },
+      "after": {
+        "scalar": 0.4000000059604645
+      },
+      "mic": [
+        {
+          "state": "live",
+          "settings": {
+            "autoGainControl": true,
+            "channelCount": 1,
+            "deviceId": "default",
+            "echoCancellation": true,
+            "groupId": "e0a200467629886165b40639f4a16fd9345844662f48f4d2d2febcc504dbf423",
+            "latency": 0.01,
+            "noiseSuppression": true,
+            "sampleRate": 48000,
+            "sampleSize": 16,
+            "voiceIsolation": false
+          }
+        }
+      ]
+    },
+    {
+      "round": 3,
+      "before": {
+        "scalar": 0.4000000059604645
+      },
+      "recording": {
+        "scalar": 0.019999995827674866
+      },
+      "after": {
+        "scalar": 0.4000000059604645
+      },
+      "mic": [
+        {
+          "state": "live",
+          "settings": {
+            "autoGainControl": true,
+            "channelCount": 1,
+            "deviceId": "default",
+            "echoCancellation": true,
+            "groupId": "e0a200467629886165b40639f4a16fd9345844662f48f4d2d2febcc504dbf423",
+            "latency": 0.01,
+            "noiseSuppression": true,
+            "sampleRate": 48000,
+            "sampleSize": 16,
+            "voiceIsolation": false
+          }
+        }
+      ]
+    }
+  ],
+  "manual": 0.33000001311302185,
+  "crash_recovery": 0.4000000059604645,
+  "original": {
+    "volume": 0.27000001072883606,
+    "mute": 0
+  },
+  "restored": {
+    "volume": 0.27000001072883606,
+    "mute": 0
+  },
+  "child_processes_closed": true,
+  "windows_ratio": 0.05,
+  "macos_ratio_unchanged": 0.25,
+  "quiet_threshold": 0.08,
+  "target_floor": null,
+  "acoustic_validation": "Listening acceptance remains with the user; loopback was not repeated."
+}
