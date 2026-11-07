@@ -14,7 +14,8 @@ fs.mkdirSync(temp, { recursive: true });
 app.setPath('userData', temp);
 app.setPath('sessionData', temp);
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-let window, server;
+let window, server, volumeTimer;
+const volumeApi = require(`../native/system-volume/bin/${process.arch}/system_volume.node`);
 const chunks = [];
 const evidence = { events: [], pcmBytes: 0, finish: false };
 const mark = type => { evidence.events.push({ type, time: Date.now() }); console.log(type); };
@@ -59,6 +60,12 @@ app.whenReady().then(async () => {
   await waitFor('!!window.voiceProbe', 'renderer');
   mark('window-ready');
   await delay(1500);
+  evidence.volumeTransitions = [];
+  const sampleVolume = () => {
+    const scalar = volumeApi.snapshot().find(d => d.default)?.value;
+    if (evidence.volumeTransitions.at(-1)?.scalar !== scalar) evidence.volumeTransitions.push({ time: Date.now(), scalar });
+  };
+  sampleVolume(); volumeTimer = setInterval(sampleVolume, 5);
   mark('click-start'); await click('#start');
   await waitFor('window.voiceProbe.status().state === "recording"', 'recording');
   assert.equal((await window.webContents.executeJavaScript('window.voiceProbe.status()')).capture.mode, 'browser');
@@ -66,6 +73,9 @@ app.whenReady().then(async () => {
   await delay(Number(process.env.FLOPS_VOICE_PROBE_MS || 2000));
   mark('click-stop'); await click('#stop');
   await waitFor('window.voiceProbe.status().state === "closed"', 'closed');
+  clearInterval(volumeTimer); sampleVolume();
+  const scalars = evidence.volumeTransitions.map(s => s.scalar);
+  assert.deepEqual(scalars, [scalars[0], Math.fround(scalars[0] / 4), scalars[0]]);
   assert.ok(evidence.pcmBytes >= 32000);
   assert.ok(evidence.finish);
   const pcm = Buffer.concat(chunks);
@@ -73,9 +83,11 @@ app.whenReady().then(async () => {
   for (let i = 0; i < pcm.length; i += 2) { const value = pcm.readInt16LE(i) / 32768; power += value * value; peak = Math.max(peak, Math.abs(value)); }
   evidence.rms = Math.sqrt(power / (pcm.length / 2)); evidence.peak = peak;
   assert.ok(evidence.rms > 0);
+  evidence.scope = '真实麦克风与生产录音模块；本地 WebSocket 验证 PCM 传输，不代表云端语音识别准确率';
+  evidence.soundPlayed = false;
   evidence.renderer = await window.webContents.executeJavaScript('window.voiceProbe.events');
   // No raw microphone audio is retained.
   fs.writeFileSync(path.join(__dirname, '../docs/system-volume-pcm-validation.json'), JSON.stringify(evidence, null, 2));
   console.log('PASS real microphone → getUserMedia → AudioWorklet → _pushPcm → WebSocket; evidence:', temp);
   window.destroy(); server.close(); app.quit();
-}).catch(error => { console.error(error); window?.destroy(); server?.close(); process.exitCode = 1; app.quit(); });
+}).catch(error => { console.error(error); clearInterval(volumeTimer); window?.destroy(); server?.close(); process.exitCode = 1; app.quit(); });
