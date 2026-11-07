@@ -68,7 +68,6 @@ app.whenReady().then(async () => {
   sampleVolume(); volumeTimer = setInterval(sampleVolume, 5);
   mark('click-start'); await click('#start');
   await waitFor('window.voiceProbe.status().state === "recording"', 'recording');
-  assert.equal((await window.webContents.executeJavaScript('window.voiceProbe.status()')).capture.mode, 'browser');
   mark('recording');
   await delay(Number(process.env.FLOPS_VOICE_PROBE_MS || 2000));
   mark('click-stop'); await click('#stop');

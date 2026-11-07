@@ -1,8 +1,8 @@
-import { VoiceDictationSession, getDictationCaptureStatus } from '../../src/utils/voiceDictation.js';
+import { VoiceDictationSession } from '../../src/utils/voiceDictation.js';
 
 document.body.innerHTML = '<h1>语音压低真机验证</h1><button id="start">开始录音</button> <button id="stop">停止录音</button><pre id="status">待开始</pre>';
 let session;
-window.voiceProbe = { events: [], status: () => ({ state: session?.state, capture: getDictationCaptureStatus() }) };
+window.voiceProbe = { events: [], status: () => ({ state: session?.state }) };
 function event(type, detail = '') {
   window.voiceProbe.events.push({ type, detail, time: Date.now() });
   document.querySelector('#status').textContent = `${type}\n${detail}`;

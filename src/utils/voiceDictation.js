@@ -86,28 +86,11 @@ export async function enumerateMicDevices({ requestPermission = false } = {}) {
 }
 
 const DUCKING_KEY = 'uiState.dictationDuckingEnabled';
-let captureStatus = { mode: 'idle', reason: '' };
-const captureStatusListeners = new Set();
 export function getDictationDuckingEnabled() { return String(lsGet(DUCKING_KEY, true)) === 'true'; }
 export async function setDictationDuckingEnabled(enabled) {
   lsSet(DUCKING_KEY, Boolean(enabled));
   await window.flopsCore?.systemVolume?.setEnabled?.(Boolean(enabled));
 }
-export function getDictationCaptureStatus() { return captureStatus; }
-export function subscribeDictationCaptureStatus(callback) {
-  captureStatusListeners.add(callback);
-  return () => captureStatusListeners.delete(callback);
-}
-function reportCaptureStatus(mode, reason = '') {
-  captureStatus = { mode, reason };
-  for (const callback of captureStatusListeners) { try { callback(captureStatus); } catch {} }
-}
-
-export function describeDictationCapture(status) {
-  const labels = { idle: '待开始录音', browser: '语音输入', failed: '录音不可用' };
-  return (labels[status.mode] || status.mode) + (status.reason ? `：${status.reason}` : '');
-}
-
 const WORKLET_SOURCE = `
 class FlopsAsrTap extends AudioWorkletProcessor {
   process(inputs) {
@@ -205,7 +188,6 @@ export class VoiceDictationSession {
       if (this.state === 'starting') this.state = 'recording';
     } catch (e) {
       if (this.state !== 'starting') return;
-      reportCaptureStatus('failed', String(e?.message || e));
       const denied = e && (e.name === 'NotAllowedError' || e.name === 'SecurityError');
       this._fail(denied ? '麦克风权限被拒绝' : `无法打开麦克风:${e?.message || e}`);
     }
@@ -219,7 +201,6 @@ export class VoiceDictationSession {
       // Send before getUserMedia, but never gate microphone startup on attenuation.
       try { Promise.resolve(bridge.start(session)).catch(() => {}); } catch { /* optional attenuation */ }
     }
-    reportCaptureStatus('browser');
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error('当前浏览器不支持麦克风采集(需 HTTPS)');
     }

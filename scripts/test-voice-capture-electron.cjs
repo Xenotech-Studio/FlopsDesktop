@@ -1,6 +1,6 @@
 // Manual opt-in only. Do not run unattended; opens the real microphone.
 if (process.env.FLOPS_ALLOW_MIC_TEST !== '1') throw new Error('仅供用户在场验收：需显式设置 FLOPS_ALLOW_MIC_TEST=1；静默测试请运行 test:voice-capture');
-// Real microphone + real helper + production preload/VoiceDictationSession.
+// Real microphone + browser capture + production preload/VoiceDictationSession.
 // Local WS validates transport only; it does NOT certify speech recognition.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -60,7 +60,6 @@ app.whenReady().then(async () => {
   await delay(1500);
   mark('click-start'); await click('#start');
   await waitFor('window.voiceProbe.status().state === "recording"', 'recording');
-  assert.equal((await window.webContents.executeJavaScript('window.voiceProbe.status()')).capture.mode, 'native');
   mark('recording');
   await delay(Number(process.env.FLOPS_VOICE_PROBE_MS || 8000));
   mark('click-stop'); await click('#stop');
@@ -75,6 +74,6 @@ app.whenReady().then(async () => {
   evidence.renderer = await window.webContents.executeJavaScript('window.voiceProbe.events');
   fs.writeFileSync(path.join(temp, 'capture.pcm'), pcm);
   fs.writeFileSync(path.join(temp, 'evidence.json'), JSON.stringify(evidence, null, 2));
-  console.log('PASS real microphone → Swift → main → preload → _pushPcm → WebSocket; evidence:', temp);
+  console.log('PASS real microphone → browser capture → _pushPcm → WebSocket; evidence:', temp);
   window.destroy(); server.close(); app.quit();
 }).catch(error => { console.error(error); window?.destroy(); server?.close(); app.exit(1); });
